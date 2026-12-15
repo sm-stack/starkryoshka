@@ -7,7 +7,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .field import PROTH191, verify_field
-from .sizes import FRONTIER, PIOP_CLAIMS, PIOP_ROUNDS
+from .sizes import FRONTIER, PIOP_CLAIMS, piop_rounds
 from .whir_jbr import WHIR, ExplicitBounds, JohnsonBoundRegime, WHIRConfig, integer
 
 PACKAGE = Path(__file__).resolve().parent
@@ -51,13 +51,19 @@ class Profile:
 
 
 def piop_errors(log_degree, field):
-    """Provisional GKR + multivariate LogUp-GKR envelopes (see README)."""
+    """One gate batch and one scalar lookup. Mask PCS instances are separate."""
     n = 2**log_degree
-    rows, lookups, columns = 2 * n, n, 8
-    nm = 2 * log_degree + 1  # log2(rows) + log2(lookups)
+    layers = log_degree + 1
+    rounds = piop_rounds(log_degree) - log_degree
+    # Degree-255 gate batching, row equality, cubic rounds, PCS batching
+    # and the private mask linear-combination challenges (nonzero).
     return {
-        "GKR": Fraction(3 * PIOP_ROUNDS + PIOP_CLAIMS, field.F),
-        "LogUp-GKR": Fraction(lookups * rows * columns + nm * (3 * nm + 1) // 2 + rows, field.F),
+        "GKR": Fraction(255 + 4 * log_degree + PIOP_CLAIMS, field.F)
+        + Fraction(1, field.F - 1),
+        # Reserve the previous conservative 8-column collision envelope,
+        # plus poles, cubic rounds, lambda and branch reductions.
+        "LogUp-GKR": Fraction(16 * n * n + 2 * n + 3 * rounds + 2 * layers, field.F)
+        + Fraction(2 * log_degree - 1, field.F - 1),
     }
 
 
@@ -118,6 +124,24 @@ def analyze(profile, field=PROTH191):
     return Analysis(whir, errors, oods, piop, union)
 
 
+# Logical 2^10 packed coefficients expand to 2^11 physical WHIR entries.
+MASK = Profile(10, 9, 3, [3, 3], [1, 1], [28, 24], [26, 24], 256, False)
+
+
+def mask_schedule():
+    """Witness-only linear opening. Check the exact expanded algebraic union."""
+    config = replace(MASK.config(), log_degree=MASK.log_degree + 1, batch_size=1)
+    whir = WHIR(config)
+    regime = ExplicitBounds(PROTH191, MASK.explicit_m)
+    errors = whir.errors(regime)
+    errors.update(whir.conservative_oods(regime))
+    union = sum(errors.values())
+    if (MASK.insecure_test_only or MASK.grinding_bits_queries != [26, 24]
+            or union > LIMIT or MASK.explicit_m < 3):
+        raise ValueError("invalid GKR mask schedule")
+    return whir, union
+
+
 def verify(profile, *, expanded=False):
     """Only production profiles can pass this entry point."""
     verify_field()
@@ -127,6 +151,10 @@ def verify(profile, *, expanded=False):
         raise ValueError("unsupported circuit size")
     # Private WHIR adds one low variable without changing the rate or fold schedule.
     result = analyze(replace(profile, log_degree=profile.log_degree+1) if expanded else profile)
+    if expanded:
+        # Separate roots for the gate batch and the entire lookup tree.
+        _, mask_error = mask_schedule()
+        result = replace(result, union=result.union + 2 * mask_error)
     if profile.grinding_bits_queries != [26] + [24] * (result.whir.config.num_iterations - 1):
         raise ValueError("production requires 26/24 query grinding")
     for key, error in {**result.errors, **result.piop}.items():

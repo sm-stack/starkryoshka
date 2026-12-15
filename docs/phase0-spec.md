@@ -100,36 +100,99 @@ strings. Use Rust `WrapMode::init` and Solidity `Transcript.initWithMode`.
 The original six-part `init` (omitting mode) remains only for Phase 1A
 primitive vectors. Never try that format as a fallback.
 
-### Enclosing GKR and lookup sumchecks
+### GKR reductions and transcript
 
-This section applies to the future PIOP. The PCS sumcheck uses the
-committed expansion described below.
+[The Rust verifier](../crates/gkr/src/lib.rs) and
+[the L1 verifier](../contracts/src/GkrVerifier.sol) return **obligations**.
+The enclosing circuit pins the mode, dimensions, gates, column order and PCS
+parameters. Its context digest must bind the public statement and all fixed
+and witness roots, including the multiplicity column, before deriving coins.
+Use separate contexts for repeated instances. Authenticate every output
+column at the returned point against those roots, binding the reduction's
+final state into the PCS context. A successful reduction alone cannot
+establish membership or gate validity. Rust `Reduction::claim` pairs one
+witness with an optional setup column for WHIR.
 
-For each sumcheck over $\ell$ Boolean variables with individual degrees
-$d_i\ge1$, draw independent uniform $a_{ij}\in F$ for $1\le j\le d_i$.
-Use a fresh mask for each instance, including lookup reductions.
+Use low-bit-first Boolean tables. For $1\le n\le20$, start with
+`mode.init(0, 0, context, zero32, "gkr/v1")`, absorb `shape` at counter 0
+with three bytes (kind, n, width), then in private mode read and absorb the
+32-byte packed mask root as `mask` at 0. Unless specified otherwise, counters
+are zero. Field messages are canonical 24-byte values, arrays are concatenated
+in order and absorbed as one message. No vector lengths or mode flags appear
+in the proof. Reject truncation, noncanonical fields and any trailing data.
+
+- **Product** uses kind 1 and width $d\in\{2,3\}$. Absorb the external
+  claimed sum as `sum`. Run one degree-$d$ sumcheck over the product of the
+  $d$ columns. Read all $d$ terminal factors and check their product.
+- **Zerocheck** uses kind 2 and width 1–64. Absorb each public monomial as
+  `term` at its zero-based index with bytes (gate, left, right) and a field
+  coefficient. Operand 255 means constant one. Draw `gate` $\beta$ and
+  `row` coordinates $z_j$ at counters $j=0,\ldots,n-1$. Run cubic sumcheck
+  from zero on $\mathrm{eq}(z,X)\sum_a\beta^{a.\mathrm{gate}} c_a L_a R_a$.
+  Here $\mathrm{eq}(z,X)=\prod_j((1-z_j)(1-X_j)+z_j X_j)$. Check this
+  expression at the sampled point using the width terminal columns. A
+  selector times two witness variables is cubic even for a fixed selector
+  column. Introduce $t=ab$ in one gate and use $s_{mul}t$ in another.
+- **LogUp-GKR** uses kind 3 and width 3. Draw `gamma`. At row $j$, leaves
+  $2j,2j+1$ are $(M_j,\gamma-T_j),(-1,\gamma-Q_j)$. The root message
+  `root` has two fields $(0,q)$ with $q\ne0$. A pole anywhere makes the
+  product denominator zero. Start with the empty point $z$ and descend
+  through parent depths $i=0,\ldots,n$. Draw `lambda` at $i$. From claim
+  $p+\lambda q$ run $i$ cubic rounds on
+  $\mathrm{eq}(z,X)(p_L q_R+p_R q_L+\lambda q_L q_R)$.
+  Read the four terminal values in order $p_L,q_L,p_R,q_R$ and check the
+  expression at the new point $r$. Depth zero is a direct check. Draw
+  `branch` at $i$ and interpolate both children at this coin $u$. Continue
+  with their interpolated claims at $(u,r)$. At the last layer enforce
+  $p_R=-1$ and return $M=p_L,T=\gamma-q_L,Q=\gamma-q_R$ at $r$ and
+  the fraction at $(u,r)$. No fractional columns are committed.
+
+Each degree-$d$ round $j$ sends $h(0),h(2)$ and, for a cubic, $h(3)$ as
+`round` at $j$. Recover $h(1)=C-h(0)$, draw `coin` at $j$ and interpolate
+to update $C$. Counters restart at zero in each instance. Absorb terminal
+values as `terminal` at the instance dimension $\ell$. An n16 gate batch and
+one lookup use $16+\sum_{i=0}^{16} i=152$ cubic rounds.
+
+### Private sumcheck masks
+
+Before any coins, independently sample $1+d\ell$ uniform field elements
+from the OS for each nonempty instance. In execution order concatenate
+$c_0$ then $c_{jt}$ in variable-major, increasing-power order. Pad the end
+with zeros and commit once per reduction using private witness-only WHIR.
+The mask and Boolean sum are
 
 $$
-g_i(X)=\sum_{j=1}^{d_i}a_{ij}(X^j-1/2),\qquad
-g_{\rm mask}(X)=\sum_{i=1}^{\ell}g_i(X_i).
+g(X)=c_0+\sum_{j=0}^{\ell-1}\sum_{t=1}^d c_{jt}X_j^t,\qquad
+H_g=2^\ell c_0+2^{\ell-1}\sum_{j,t}c_{jt}.
 $$
 
-Each $g_i(0)+g_i(1)=0$, so the Boolean sum of the mask is zero. Commit
-to the mask coefficients with a hiding, binding commitment and absorb the
-commitment with label `zk/mask` and the scheduled instance number. After the
-witness and mask are fixed, draw $\rho_{\rm zk}\in F^*$ with label `zk/rho`
-and the same number, retrying zero. Run sumcheck on
-$f+\rho_{\rm zk}g_{\rm mask}$ with the original claimed sum. At round $i$
-the added polynomial is
-$\rho_{\rm zk}2^{\ell-i}(g_i(X)+\sum_{j<i}g_j(r_j))$.
-The fresh coefficients span the $d_i$ free directions left by the endpoint
-sum. Reserve $\sum_i d_i$ fresh dimensions separately per sumcheck.
+Here $j$ ranges over the $\ell$ variables. Immediately before that instance
+send $H_g$ as `mask-sum`, draw `rho` and reject zero, both at counter
+$\ell$. Start with $C+\rho H_g$ and use $F+\rho g$. Round $j$ contributes
+$\rho 2^{\ell-j-1}$ times the sum of the constant, fixed prefix, current
+univariate mask and half the sum of all future coefficients. After the
+last round and **before** the terminal columns send $y_g=g(r)$ as
+`mask-eval` at $\ell$. Require $C_{final}=F(r)+\rho y_g$.
 
-At the terminal point authenticate the **combined** evaluation and enforce
-the committed mask basis, degree bounds and zero-sum constraint. Do not
-reveal a separate mask evaluation that unmasks a private claim. Include
-all auxiliary openings in the joint analysis. The round argument alone
-does not prove hiding of the terminal check or of commitments.
+After all terminals and branch draws sample nonzero `mask-batch` $\eta$
+(abort on zero). For instance $i$ in nonempty order take $a=\eta^{2i}$,
+$b=a\eta$. Authenticate $\sum_i(aH_i+by_i)$ with one linear WHIR opening
+appended to the proof. Its weights in each coefficient block are
+$a2^\ell+b$ followed by $a2^{\ell-1}+b r_j^t$. Omit zero padding.
+WHIR uses the post-batch digest as context, substitutes `linear` for
+`point` with the weights as payload, and uses the ordinary private projection
+$(w_j,-10^j w_j)$ and value pair (aggregate, zero). The packed schedule
+uses 1,024 logical slots, log blowup 9, folds (3,3), shrinks (1,1),
+queries (28,24), one OOD, grinding (26,24) and minimum DOF 525.
+The lookup needs 424 coefficients at n16. Never reuse a mask commitment.
+
+The free round directions are hidden conditional on the Boolean sum and
+fixed coins. The transmitted $y_g$ unmasks the terminal expression. Layer
+fractions, the root denominator and column evaluations remain visible.
+For instance, a public table and the root denominator expose a product
+over queries. **This mode does not establish statistical ZK for a private
+circuit.** Prove those disclosures simulatable or change the terminal
+protocol before using it on secrets. Fixtures use public synthetic inputs.
 
 ### WHIR witness blinding
 

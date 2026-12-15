@@ -58,4 +58,17 @@ library WrapperParams {
     bytes internal constant N20_NUM_QUERIES = hex"1e191411";
     bytes internal constant N20_GRINDING_BITS_QUERIES = hex"1a181818";
     bytes internal constant N20_NUM_OOD_SAMPLES = hex"010101";
+
+    uint32 internal constant MASK_LOG_DEGREE = 10;
+    uint32 internal constant MASK_EXPANDED_MIN_BLINDING_DOF = 525;
+    uint32 internal constant MASK_LOG_INV_RATE = 9;
+    uint32 internal constant MASK_JBR_M = 3;
+    uint32 internal constant MASK_HASH_SIZE_BITS = 256;
+    uint32 internal constant MASK_BATCH_SIZE = 1;
+    uint32 internal constant MASK_CONSTRAINT_DEGREE = 3;
+    bytes internal constant MASK_FOLDING_FACTORS = hex"0303";
+    bytes internal constant MASK_DOMAIN_SHRINK = hex"0101";
+    bytes internal constant MASK_NUM_QUERIES = hex"1c18";
+    bytes internal constant MASK_GRINDING_BITS_QUERIES = hex"1a18";
+    bytes internal constant MASK_NUM_OOD_SAMPLES = hex"01";
 }

@@ -150,3 +150,31 @@ pub mod fast {
     /// Num ood samples.
     pub const NUM_OOD_SAMPLES: [u8; 2] = [1, 1];
 }
+
+/// WHIR schedule for 2^10 entries.
+pub mod mask {
+    /// Log degree.
+    pub const LOG_DEGREE: u32 = 10;
+    /// Expanded min blinding dof.
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 525;
+    /// Log inv rate.
+    pub const LOG_INV_RATE: u32 = 9;
+    /// Jbr m.
+    pub const JBR_M: u32 = 3;
+    /// Hash size bits.
+    pub const HASH_SIZE_BITS: u32 = 256;
+    /// Batch size.
+    pub const BATCH_SIZE: u32 = 1;
+    /// Constraint degree.
+    pub const CONSTRAINT_DEGREE: u32 = 3;
+    /// Folding factors.
+    pub const FOLDING_FACTORS: [u8; 2] = [3, 3];
+    /// Domain shrink.
+    pub const DOMAIN_SHRINK: [u8; 2] = [1, 1];
+    /// Num queries.
+    pub const NUM_QUERIES: [u8; 2] = [28, 24];
+    /// Grinding bits queries.
+    pub const GRINDING_BITS_QUERIES: [u8; 2] = [26, 24];
+    /// Num ood samples.
+    pub const NUM_OOD_SAMPLES: [u8; 1] = [1];
+}

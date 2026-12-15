@@ -212,8 +212,26 @@ fn terminal<H: Hasher>(
     coins: &[Fp],
     poly: &[Fp],
     terms: &[Term],
+    linear: bool,
 ) -> Result<()> {
-    let mut check = initial_inner(params, statement, st.beta, coins, poly);
+    let mut check = if linear {
+        // Fold the sparse public weights against the final table. Private
+        // coordinates project as (1, -10^i) on the first variable.
+        let mut total = Fp::ZERO;
+        let mut factor = Fp::ONE;
+        for (mut i, &w) in statement.claims[0].point.iter().enumerate() {
+            let mut v = w * interpolate(Fp::ONE, -factor, coins[0]);
+            for &r in &coins[1..] {
+                v *= if i & 1 == 0 { Fp::ONE - r } else { r };
+                i >>= 1;
+            }
+            total += v * poly[i];
+            factor *= Fp::PRIMITIVE_ROOT;
+        }
+        total
+    } else {
+        initial_inner(params, statement, st.beta, coins, poly)
+    };
     for term in terms {
         check += term.evaluate(coins, poly);
     }
@@ -236,7 +254,46 @@ impl<H: Hasher> WhirVerifier<H> {
         frontier: Option<&[Digest]>,
         proof: &[u8],
     ) -> Result<()> {
-        let mut st = start::<H>(params, statement)?;
+        Self::verify_inner(params, statement, frontier, proof, false)
+    }
+    /// Verify a private witness inner product with implicit trailing zero weights.
+    ///
+    /// # Errors
+    /// Fails if the schedule, weights, proof or relation is invalid.
+    pub fn verify_linear(
+        params: WhirParams,
+        context: Digest,
+        witness_root: Digest,
+        weights: &[Fp],
+        value: Fp,
+        proof: &[u8],
+    ) -> Result<()> {
+        let claims = [super::Claim {
+            point: weights,
+            value,
+            setup: Fp::ZERO,
+        }];
+        Self::verify_inner(
+            params,
+            Statement {
+                context,
+                setup_root: [0; 32],
+                witness_root,
+                claims: &claims,
+            },
+            None,
+            proof,
+            true,
+        )
+    }
+    fn verify_inner(
+        params: WhirParams,
+        statement: Statement,
+        frontier: Option<&[Digest]>,
+        proof: &[u8],
+        linear: bool,
+    ) -> Result<()> {
+        let mut st = start::<H>(params, statement, linear)?;
         if frontier.is_some() != (params.frontier_depth == 9) {
             return Err(Error::Params);
         }
@@ -272,6 +329,7 @@ impl<H: Hasher> WhirVerifier<H> {
                     &coins[..used],
                     poly,
                     &terms[..nterms],
+                    linear,
                 )?;
             } else {
                 next = input.word()?;

@@ -9,7 +9,7 @@ from soundcalc_wrapper import cli, codegen
 from soundcalc_wrapper.field import PROTH191, Field, P, verify_field
 from soundcalc_wrapper.gas_model import FRONTIER_BYTES, estimate, keccak, memory_cost
 from soundcalc_wrapper.profiles import LIMIT, PARAMS, analyze, load_profiles, verify
-from soundcalc_wrapper.sizes import PIOP_BYTES, multiproof_bits, proof_size
+from soundcalc_wrapper.sizes import piop_bytes, piop_rounds, multiproof_bits, proof_size
 from soundcalc_wrapper.whir_jbr import WHIR, JohnsonBoundRegime
 
 PROFILES = load_profiles()
@@ -38,7 +38,7 @@ def test_production(profile):
     assert expected.single < expected.dual <= worst.dual
     assert 0 < expected.saved and 0 < worst.saved
     assert worst.dual == worst.fields * 24 + worst.digests * 32 + worst.nonces * 8
-    assert worst.dual - worst.whir_bytes == PIOP_BYTES
+    assert worst.dual - worst.whir_bytes == piop_bytes(profile.log_degree)
     g = estimate(a.whir)
     assert g.total_bytes == 164 + 32 * math.ceil(worst.dual / 32)
     assert g.standard_tx_gas == 21_000 + 16 * g.total_bytes + g.execution
@@ -178,3 +178,11 @@ def test_stage_b_search():
 
     assert stage_b(10) == PROFILES["comparison/n14_b10.json"]
     assert stage_b(12) == N14
+
+def test_gkr_wire_budget():
+    assert piop_rounds(16) == 152
+    assert piop_bytes(16) == 1224 + 11472
+    assert piop_bytes(16, private=True) == 1304 + 12272
+    assert piop_bytes(12, width=5) == 24 * (3 * 12 + 5) + 6912
+    with pytest.raises(ValueError):
+        piop_bytes(21)

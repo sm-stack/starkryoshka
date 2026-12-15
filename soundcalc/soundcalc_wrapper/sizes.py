@@ -7,12 +7,24 @@ from functools import lru_cache
 FRONTIER = 9
 FIELD_BYTES = 24
 DIGEST_BYTES = 32
-# Provisional PIOP envelope: three transmitted evaluations per cubic round,
-# plus terminal claims. Replace with the measured circuit schedule before use.
-PIOP_ROUNDS = 64
+# The PCS claim cap is independent of intermediate tree messages.
 PIOP_CLAIMS = 64
-PIOP_FIELDS = 3 * PIOP_ROUNDS + PIOP_CLAIMS
-PIOP_BYTES = FIELD_BYTES * PIOP_FIELDS
+
+
+def piop_rounds(n):
+    """One zerocheck and one combined table/query tree."""
+    return n + n * (n + 1) // 2
+
+
+def piop_bytes(n, *, width=3, private=False):
+    """GKR wires excluding the two schedule-dependent mask WHIR openings."""
+    if not 1 <= n <= 20 or not 1 <= width <= 64:
+        raise ValueError("unsupported GKR dimensions")
+    fields = 3 * piop_rounds(n) + width + 2 + 4 * (n + 1)
+    # One packed root per reduction and two fields per nonempty instance.
+    if private:
+        return FIELD_BYTES * (fields + 2 * (n + 1)) + 2 * DIGEST_BYTES
+    return FIELD_BYTES * fields
 
 
 @lru_cache(maxsize=8192)
@@ -57,6 +69,18 @@ def message_fields(whir):
     )
 
 
+def mask_tail_bytes(whir, expected):
+    """One packed WHIR linear proof. Its initial root is already charged."""
+    c = whir.config
+    if c.batch_size != 1:
+        raise ValueError("mask opening requires witness-only WHIR")
+    fixed = (FIELD_BYTES * message_fields(whir) + DIGEST_BYTES * (c.num_iterations - 1)
+             + 8 * c.num_iterations)
+    bits = sum(multiproof_bits(depth, q, width * FIELD_BYTES * 8, expected)
+               for depth, q, width in trees(whir))
+    return fixed + (bits + 7) // 8
+
+
 def reference_bits(whir, expected):
     """Upstream counts bit-packed field elements and one batched initial tree."""
     c = whir.config
@@ -76,17 +100,19 @@ class Proof:
     fields: int
     digests: int
     nonces: int
+    piop: int
 
     @property
     def whir_bytes(self):
-        return self.dual - PIOP_BYTES
+        return self.dual - self.piop
 
 
 def proof_size(whir, expected):
     """Two initial polynomials. Setup root is pinned, later trees are shared."""
     if whir.config.batch_size != 2:
         raise ValueError("dual-tree wrapper requires witness and setup")
-    fields = message_fields(whir) + PIOP_FIELDS
+    piop = piop_bytes(whir.config.log_degree)
+    fields = message_fields(whir) + piop // FIELD_BYTES
     digest_bits = 256 * whir.config.num_iterations
     nonces = sum(w > 0 for w in whir.grinding)
     for i, (depth, q, block) in enumerate(trees(whir)):
@@ -103,4 +129,4 @@ def proof_size(whir, expected):
     dual = fixed + (digest_bits + setup + 7) // 8
     saved = fixed + (digest_bits + unpruned + 7) // 8 - dual
     hashes = (digest_bits + setup - setup_fields * FIELD_BYTES * 8) / 256
-    return Proof(dual, single, saved, fields + setup_fields, math.ceil(hashes), nonces)
+    return Proof(dual, single, saved, fields + setup_fields, math.ceil(hashes), nonces, piop)

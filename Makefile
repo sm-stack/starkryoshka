@@ -6,6 +6,7 @@ check:
 	cargo check --workspace --all-targets
 	cargo check -p starkryoshka-wrapper-core --no-default-features
 	cargo check -p starkryoshka-wrapper-core --no-default-features --target wasm32-unknown-unknown
+	cargo check -p starkryoshka-gkr --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-whir --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-wrapper-core --features prover
 
@@ -15,6 +16,7 @@ test:
 	cargo run -p starkryoshka-cli -- emit-phase1b-vectors --check
 	cargo run -p starkryoshka-cli --no-default-features -- verify-phase1b-vectors
 	cargo run -p starkryoshka-cli --no-default-features -- verify-whir
+	cargo run -p starkryoshka-cli --no-default-features -- verify-gkr
 
 lint:
 	cargo fmt --all -- --check

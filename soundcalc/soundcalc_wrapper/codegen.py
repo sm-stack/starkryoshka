@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .zk import zk_dof_requirement
-from .profiles import DEGREES, analyze, load_profiles, verify
+from .profiles import DEGREES, MASK, analyze, load_profiles, mask_schedule, verify
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT / "crates/wrapper-core/src/generated_params.rs"
@@ -27,6 +27,8 @@ def render(profiles, *, test_only=None):
         if test_only.insecure_test_only is not True:
             raise ValueError("expected a test-only schedule")
         checked.append((test_only, analyze(test_only).whir))
+    packed, _ = mask_schedule()
+    checked.append((MASK, packed))
     for p, whir in checked:
         c = whir.config
         if p.insecure_test_only:
@@ -37,7 +39,7 @@ def render(profiles, *, test_only=None):
                 "pub mod fast {",
             ]
         else:
-            name = f"N{p.log_degree}"
+            name = "MASK" if p is MASK else f"N{p.log_degree}"
             rust += [
                 "",
                 f"/// WHIR schedule for 2^{p.log_degree} entries.",
@@ -45,12 +47,18 @@ def render(profiles, *, test_only=None):
             ]
             if len(sol) > 5:
                 sol.append("")
-        private = (analyze(replace(p, log_degree=p.log_degree+1)) if p.insecure_test_only
-                   else verify(p, expanded=True))
+        if p is MASK:
+            dof = {"EXPANDED_MIN_BLINDING_DOF": zk_dof_requirement(whir, blinding_dof=2**p.log_degree)}
+        else:
+            private = (analyze(replace(p, log_degree=p.log_degree+1)) if p.insecure_test_only
+                       else verify(p, expanded=True))
+            dof = {
+                "MIN_BLINDING_DOF": zk_dof_requirement(whir),
+                "EXPANDED_MIN_BLINDING_DOF": zk_dof_requirement(private.whir),
+            }
         values = {
-            "LOG_DEGREE": c.log_degree,
-            "MIN_BLINDING_DOF": zk_dof_requirement(whir),
-            "EXPANDED_MIN_BLINDING_DOF": zk_dof_requirement(private.whir),
+            "LOG_DEGREE": p.log_degree,
+            **dof,
             "LOG_INV_RATE": c.log_inv_rate,
             "JBR_M": p.explicit_m,
             "HASH_SIZE_BITS": c.hash_size_bits,
@@ -78,7 +86,7 @@ def render(profiles, *, test_only=None):
 
 def generate(check=False):
     profiles = load_profiles()
-    # Verify the alternative too, but emit exactly the four selected profiles.
+    # Verify the alternative too, but emit only the selected profiles and mask schedule.
     verify(profiles["comparison/n14_b10.json"])
     outputs = render(
         [profiles[f"n{n}_128bit_jbr.json"] for n in DEGREES],

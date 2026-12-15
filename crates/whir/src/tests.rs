@@ -202,7 +202,7 @@ fn mutations<H: Hasher>(params: WhirParams, statement: Statement, proof: &[u8]) 
     let reject = |data: &[u8]| WhirVerifier::<H>::verify(params, statement, None, data);
     // Two fold batches, one root and OOD. Locate the final table by
     // replaying the first transcript to count its canonical siblings.
-    let mut st = start::<H>(params, statement)?;
+    let mut st = start::<H>(params, statement, false)?;
     let mut wire = verifier::Reader(proof);
     wire.folds(&mut st, 0, &mut [Fp::ZERO; 3], false)?;
     st.t.absorb_digest(b"root", 1, &wire.word()?)?;

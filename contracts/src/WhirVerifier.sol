@@ -156,7 +156,7 @@ library WhirVerifier {
         assembly ("memory-safe") { mstore(data, sub(mload(data), 8)) }
     }
 
-    function init(Params memory p, Statement memory s) private pure returns (State memory st) {
+    function init(Params memory p, Statement memory s, bool linear) private pure returns (State memory st) {
         validate(p);
         if (s.claims.length == 0 || s.claims.length > 64 || (p.batchSize == 1 && s.setupRoot != 0)) {
             revert InvalidClaim();
@@ -170,8 +170,15 @@ library WhirVerifier {
         uint256[] memory pair = new uint256[](2);
         for (uint32 j; j < s.claims.length; ++j) {
             Claim memory c = s.claims[j];
-            if (c.point.length != p.logDegree || (p.batchSize == 1 && c.setup != 0)) revert InvalidClaim();
-            t = T.absorb(t, "point", j, pack(c.point));
+            if (linear) {
+                if (
+                    p.mode != 1 || p.batchSize != 1 || s.claims.length != 1 || c.point.length == 0
+                        || c.point.length > uint256(1) << p.logDegree || c.setup != 0
+                ) revert InvalidClaim();
+            } else if (c.point.length != p.logDegree || (p.batchSize == 1 && c.setup != 0)) {
+                revert InvalidClaim();
+            }
+            t = T.absorb(t, linear ? bytes("linear") : bytes("point"), j, pack(c.point));
             pair[0] = c.value;
             pair[1] = c.setup;
             t = T.absorb(t, "values", j, pack(pair));
@@ -268,13 +275,35 @@ library WhirVerifier {
         }
     }
 
-    function terminal(State memory st, Statement memory s, uint8 mode) private pure {
+    function linearInner(State memory st, uint256[] memory weights) private pure returns (uint256 result) {
+        uint256 factor = 1;
+        uint256 len = weights.length;
+        for (uint256 i; i < len; ++i) {
+            weights[i] = F.mulMod(weights[i], lerp(1, F.negMod(factor), st.coins[0]));
+            factor = F.mulMod(factor, 10);
+        }
+        for (uint256 j = 1; j < st.used; ++j) {
+            for (uint256 i; i < len; i += 2) {
+                weights[i / 2] = lerp(weights[i], i + 1 < len ? weights[i + 1] : 0, st.coins[j]);
+            }
+            len = (len + 1) / 2;
+        }
+        for (uint256 i; i < len; ++i) {
+            result = F.addMod(result, F.mulMod(weights[i], st.finalPoly[i]));
+        }
+    }
+
+    function terminal(State memory st, Statement memory s, uint8 mode, bool linear) private pure {
         uint256 total;
-        for (uint256 j = s.claims.length; j != 0;) {
-            uint256[] memory z = s.claims[--j].point;
-            uint256 val = initial(st, z, mode, false);
-            if (mode != 0) val = lerp(val, F.negMod(initial(st, z, mode, true)), st.coins[0]);
-            total = F.addMod(F.mulMod(total, st.beta), val);
+        if (linear) {
+            total = linearInner(st, s.claims[0].point);
+        } else {
+            for (uint256 j = s.claims.length; j != 0;) {
+                uint256[] memory z = s.claims[--j].point;
+                uint256 val = initial(st, z, mode, false);
+                if (mode != 0) val = lerp(val, F.negMod(initial(st, z, mode, true)), st.coins[0]);
+                total = F.addMod(F.mulMod(total, st.beta), val);
+            }
         }
         for (uint256 j; j < st.count; ++j) {
             Term memory t = st.terms[j];
@@ -429,7 +458,32 @@ library WhirVerifier {
 
     /// @notice Verify one compact proof, reverting on any malformed or inconsistent input.
     function verify(Params memory p, Statement memory s, bytes calldata proof) internal view returns (bool) {
-        State memory st = init(p, s);
+        return verifyInner(p, s, proof, false);
+    }
+
+    /// @dev Consumes the weights array as folding scratch.
+    function verifyLinear(
+        Params memory p,
+        bytes32 context,
+        bytes32 root,
+        uint256[] memory weights,
+        uint256 value,
+        bytes calldata proof
+    ) internal view returns (bool) {
+        Statement memory s;
+        s.witnessRoot = root;
+        s.context = context;
+        s.claims = new Claim[](1);
+        s.claims[0] = Claim(weights, value, 0);
+        return verifyInner(p, s, proof, true);
+    }
+
+    function verifyInner(Params memory p, Statement memory s, bytes calldata proof, bool linear)
+        private
+        view
+        returns (bool)
+    {
+        State memory st = init(p, s, linear);
         for (uint32 i; i < p.folds.length; ++i) {
             Round memory rd;
             rd.index = i;
@@ -450,7 +504,7 @@ library WhirVerifier {
                     st.finalPoly[j] = field(st, proof);
                 }
                 st.t = T.absorb(st.t, "final", i, proof[pos:st.cursor]);
-                terminal(st, s, p.mode);
+                terminal(st, s, p.mode, linear);
             } else {
                 next = bytes32(proof[st.cursor:st.cursor + 32]);
                 st.cursor += 32;

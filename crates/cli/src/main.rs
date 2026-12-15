@@ -1,5 +1,6 @@
 //! Cross-language conformance fixtures for wrapper primitives and WHIR.
 
+mod gkr;
 mod whir;
 use starkryoshka_field::Fp;
 use starkryoshka_merkle::{
@@ -193,6 +194,9 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         #[cfg(feature = "prover")]
+        Some("emit-gkr") => return gkr::emit(),
+        Some("verify-gkr") => return gkr::verify_all(),
+        #[cfg(feature = "prover")]
         Some("emit-whir") => return whir::emit(args.get(1).ok_or("missing profile")?),
         Some("verify-whir") => return whir::verify_all(),
         #[cfg(feature = "prover")]
@@ -211,7 +215,7 @@ fn main() -> Result<()> {
             }
         }
         Some("verify-phase1b-vectors") => verify(&serde_json::from_slice(&fs::read(path)?)?)?,
-        _ => return Err("use emit-phase1b-vectors [--check], verify-phase1b-vectors, emit-whir PROFILE or verify-whir".into()),
+        _ => return Err("use emit-phase1b-vectors [--check], verify-phase1b-vectors, emit-whir PROFILE verify-whir, emit-gkr or verify-gkr".into()),
     }
     println!("Phase 1B vectors verified");
     Ok(())

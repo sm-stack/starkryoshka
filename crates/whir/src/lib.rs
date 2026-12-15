@@ -238,7 +238,7 @@ struct Start<H: Hasher> {
     beta: Fp,
     claim: Fp,
 }
-fn start<H: Hasher>(p: WhirParams, s: Statement) -> Result<Start<H>> {
+fn start<H: Hasher>(p: WhirParams, s: Statement, linear: bool) -> Result<Start<H>> {
     p.validate()?;
     if s.claims.is_empty() || s.claims.len() > 64 || (p.batch_size == 1 && s.setup_root != [0; 32])
     {
@@ -264,10 +264,22 @@ fn start<H: Hasher>(p: WhirParams, s: Statement) -> Result<Start<H>> {
         .wrap_mode
         .init::<H>(0, 0, base, s.setup_root, &s.witness_root)?;
     for (j, c) in (0u32..).zip(s.claims) {
-        if c.point.len() != p.log_degree as usize || (p.batch_size == 1 && c.setup != Fp::ZERO) {
+        if linear {
+            if !p.zk()
+                || p.batch_size != 1
+                || s.claims.len() != 1
+                || c.point.is_empty()
+                || c.point.len() > 1 << p.log_degree
+                || c.setup != Fp::ZERO
+            {
+                return Err(Error::Claim);
+            }
+        } else if c.point.len() != p.log_degree as usize
+            || (p.batch_size == 1 && c.setup != Fp::ZERO)
+        {
             return Err(Error::Claim);
         }
-        t.absorb_fields(b"point", j, c.point)?;
+        t.absorb_fields(if linear { b"linear" } else { b"point" }, j, c.point)?;
         t.absorb_fields(b"values", j, &[c.value, c.setup])?;
     }
     let alpha = t.challenge_field(b"alpha", 0)?;

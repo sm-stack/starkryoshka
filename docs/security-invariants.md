@@ -1,7 +1,7 @@
 # Security invariants
 
 These are acceptance criteria for the [Phase 0 design](phase0-spec.md).
-Phase 1C-1 implements standalone WHIR parity. The complete wrapper and masking proof
+Phase 1C-2 implements WHIR and GKR reduction parity. The complete wrapper and masking proof
 remain release gates.
 
 ## Soundness and proof of work
@@ -82,9 +82,12 @@ before accepting a circuit.
   missing or undersized budgets. Recompute for the actual number of terminal
   claims, OOD points, folded queries, final coefficients and extra openings.
   Reserve masks for the enclosing PIOP separately. Never reuse masks.
-- Bind each enclosing sumcheck mask before the nonzero combination challenge. Enforce
-  the zero Boolean sum and verify the combined terminal claim. Check
+- Bind each enclosing sumcheck mask before the nonzero combination challenge. Authenticate
+  both its Boolean sum and terminal value with the packed mask PCS. Check
   commitment hiding, linkage and all auxiliary openings in the same view.
+  The current protocol exposes terminal evaluations and lookup fractions.
+  Keep private inputs out until these disclosures are covered by a simulation
+  argument or hidden by an additional protocol.
 - For fixed public inputs and every permitted adaptive history, build the
   observation matrices over the exact field. Include every round, all
   polynomials, correlations between mask uses, and private terminal claims.

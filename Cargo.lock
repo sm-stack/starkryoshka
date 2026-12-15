@@ -235,6 +235,7 @@ dependencies = [
  "serde_json",
  "starkryoshka-adapter-zisk",
  "starkryoshka-field",
+ "starkryoshka-gkr",
  "starkryoshka-merkle",
  "starkryoshka-transcript",
  "starkryoshka-whir",
@@ -254,6 +255,7 @@ version = "0.1.0"
 dependencies = [
  "starkryoshka-field",
  "starkryoshka-transcript",
+ "starkryoshka-whir",
 ]
 
 [[package]]

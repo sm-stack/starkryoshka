@@ -106,11 +106,15 @@ pub struct Committed<'a, H: Hasher> {
     setup: Option<Oracle<H>>,
 }
 
-fn weights(p: WhirParams, claims: &[Claim], beta: Fp) -> Vec<Fp> {
+fn weights(p: WhirParams, claims: &[Claim], beta: Fp, linear: bool) -> Vec<Fp> {
     let mut weights = vec![Fp::ZERO; 1 << p.n()];
     for claim in claims.iter().rev() {
-        let mut eq = vec![Fp::ONE];
-        for &z in claim.point {
+        let mut eq = if linear {
+            claim.point.to_vec()
+        } else {
+            vec![Fp::ONE]
+        };
+        for &z in if linear { &[] } else { claim.point } {
             let len = eq.len();
             for j in 0..len {
                 let high = eq[j] * z;
@@ -216,6 +220,27 @@ impl<'a, H: Hasher> Committed<'a, H> {
     /// # Errors
     /// Rejects inconsistent claims, failed openings or deficient mask rank.
     pub fn prove(self, context: Digest, claims: &[Claim]) -> Result<Proof> {
+        self.open_batch(context, claims, false)
+    }
+
+    /// Authenticate one public inner product on a private witness. Omitted
+    /// trailing weights are zero. Uses a separate transcript label.
+    ///
+    /// # Errors
+    /// Fails on invalid weights, schedule, opening or privacy rank.
+    pub fn prove_linear(self, context: Digest, weights: &[Fp], value: Fp) -> Result<Proof> {
+        self.open_batch(
+            context,
+            &[Claim {
+                point: weights,
+                value,
+                setup: Fp::ZERO,
+            }],
+            true,
+        )
+    }
+
+    fn open_batch(self, context: Digest, claims: &[Claim], linear: bool) -> Result<Proof> {
         let p = self.params;
         let (witness_root, setup_root) = self.roots();
         let mut st = start::<H>(
@@ -226,6 +251,7 @@ impl<'a, H: Hasher> Committed<'a, H> {
                 witness_root,
                 claims,
             },
+            linear,
         )?;
         let mut oracle = self.witness;
         let mut table = oracle.table.clone();
@@ -234,7 +260,7 @@ impl<'a, H: Hasher> Committed<'a, H> {
                 *v += st.alpha * fixed;
             }
         }
-        let mut weight = weights(p, claims, st.beta);
+        let mut weight = weights(p, claims, st.beta, linear);
         if table.iter().zip(&weight).map(|(&x, &y)| x * y).sum::<Fp>() != st.claim {
             return Err(Error::Claim);
         }

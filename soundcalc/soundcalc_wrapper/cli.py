@@ -6,9 +6,9 @@ import sys
 
 from .field import verify_field
 from .gas_model import estimate
-from .profiles import analyze, load_profiles, verify
+from .profiles import analyze, load_profiles, mask_schedule, verify
 from .zk import zk_dof_requirement
-from .sizes import PIOP_BYTES, proof_size
+from .sizes import mask_tail_bytes, piop_bytes, piop_rounds, proof_size
 
 
 def table(header, rows):
@@ -22,6 +22,8 @@ def table(header, rows):
 def report(profiles, details=False):
     summary, sizes, gas, components, rounds = [], [], [], [], []
     expanded = []
+    mask, error = mask_schedule()
+    tails = 2 * mask_tail_bytes(mask, expected=False)
     for filename, p in sorted(
         profiles.items(),
         key=lambda item: (item[1].insecure_test_only, item[1].log_degree, item[1].log_inv_rate),
@@ -58,6 +60,10 @@ def report(profiles, details=False):
         sizes.append(
             [
                 label,
+                piop_rounds(p.log_degree),
+                worst.piop,
+                piop_bytes(p.log_degree, private=True),
+                piop_bytes(p.log_degree, private=True) + tails,
                 expected.dual,
                 worst.dual,
                 worst.whir_bytes,
@@ -101,7 +107,7 @@ def report(profiles, details=False):
     print("# Proth191_3 · WHIR JBR · Keccak-256\n")
     print(
         "Production query PoW 26/24 bits. Fast uses 8 bits for testing only. "
-        "Union includes conservative OODS and the provisional GKR + LogUp-GKR budget.\n"
+        "Union includes conservative OODS, one gate batch and one lookup. Private bounds include both mask openings.\n"
     )
     table(
         [
@@ -120,11 +126,17 @@ def report(profiles, details=False):
         summary,
     )
     print("## Expanded private WHIR schedules (interactive bounds)\n")
+    print(f"Each packed mask opening has {-math.log2(error):.6f} bits "
+          f"and requires {zk_dof_requirement(mask)} WHIR mask dimensions.\n")
     table(["Schedule", "Log dimension", "Min bits", "Union bits", "Min mask DOF"], expanded)
-    print(f"## Proof bytes including {PIOP_BYTES} PIOP bytes and grinding nonces\n")
+    print("## Public proof bytes including GKR and nonces. Private GKR max includes both mask PCS tails.\n")
     table(
         [
             "Profile",
+            "Rounds",
+            "GKR",
+            "Private prefix",
+            "Private GKR max",
             "Dual avg",
             "Dual max",
             "WHIR max",

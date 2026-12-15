@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .sizes import FRONTIER, PIOP_CLAIMS, PIOP_ROUNDS, proof_size, trees
+from .sizes import FRONTIER, piop_rounds, proof_size, trees
 
 FRONTIER_BYTES = 32 * 2**FRONTIER
 EIP170_LIMIT = 24_576
@@ -102,15 +102,17 @@ def estimate(whir):
     oods = sum(c.num_ood_samples)
     final = 2 ** whir.log_degrees[-1]
     # Sixteen-byte label allowance. Reserve eight tries per field draw.
-    draws = 8 * (folds + oods + PIOP_ROUNDS + PIOP_CLAIMS + 3 * c.num_iterations) + queries
+    rounds = piop_rounds(c.log_degree)
+    claims = 5 + 4 * (c.log_degree + 1)
+    draws = 8 * (folds + oods + rounds + claims + 3 * c.num_iterations) + queries
     transcript = keccak(len("starkryoshka/params/v1"), 32, 1)
     transcript += keccak(len("starkryoshka/v1"), 1, 1, 1, 32, 32, 65)
     transcript += draws * keccak(32, 16, 4, 4, 4)
     transcript += proof.nonces * keccak(32, 4, 8)
     transcript += c.num_iterations * keccak(32, 16, 4, 32)
     transcript += folds * keccak(32, 16, 4, 24 * (c.constraint_degree - 1))
-    transcript += PIOP_ROUNDS * keccak(32, 16, 4, 3 * 24)
-    transcript += (oods + PIOP_CLAIMS) * keccak(32, 16, 4, 24)
+    transcript += rounds * keccak(32, 16, 4, 3 * 24)
+    transcript += (oods + claims) * keccak(32, 16, 4, 24)
     transcript += keccak(32, 16, 4, final * 24)
 
     # Simultaneous proof copy, hash/index pairs, cosets, three batch inversion
@@ -133,7 +135,7 @@ def estimate(whir):
     )
     # Batch inversion via Fermat (at most 382 multiplies), OODS, interpolation.
     sumcheck = op * (382 * c.num_iterations + 16 * (queries + oods) + 24 * folds)
-    piop = op * (40 * PIOP_ROUNDS + 24 * PIOP_CLAIMS)
+    piop = op * (40 * rounds + 24 * claims)
     overhead = 75_000 + 120 * (node_count + queries + accesses) + 80 * draws
     return Gas(
         total_bytes,

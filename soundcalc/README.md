@@ -39,14 +39,22 @@ counts even when the checkout is absent.
   down by $k$ and the inverse-rate log up by $k-\Delta$. All selected schedules
   use the upstream $\Delta=1$. Generalized $\Delta=2$ is a modeling extension.
   Its protocol reduction needs separate justification before deployment.
-- The **provisional PIOP budget** allows 64 cubic sumcheck rounds and 64
-  opening or terminal values, costing $(64\cdot3+64)\cdot24=6144$ bytes.
-  GKR contributes $(3\cdot64+64)/p$. For LogUp-GKR use the upstream multivariate
-  lookup model with $H=2N$ combined rows, $K=N$ lookups, eight columns and
-  $u=\log_2(HK)$. Charge $(8KH+u(3u+1)/2+H)/p$ including a pole allowance.
-  These are assumed caps. Recompute counts, degrees and reduction errors
-  from the actual circuit before relying on the result. In particular n18
-  models a capacity scenario and does not relax the Phase 2 sizing gate.
+- The Phase 1C-2 budget covers one width-three quadratic gate batch and
+  one scalar lookup at $N=2^n$. There are $R=n+n(n+1)/2$ cubic rounds,
+  three gate terminals, two root fields and four fields per lookup layer.
+  Public GKR costs $24(3R+5+4(n+1))$ bytes. Private GKR adds two roots
+  and two scalars per nonempty instance, plus two WHIR tails. At n16
+  this is 12,696 or 13,576 bytes before the tails. The separate 64-claim
+  WHIR cap remains in force. Recompute for the final circuit's actual
+  column packing, instance count and number of PCS openings.
+- Reserve $(255+4n+64)/p$ for gate batching, row checking, cubic rounds
+  and claim batching. Retain the conservative $16N^2/p$ collision allowance
+  and add $2N/p$ for poles, $3n(n+1)/(2p)$ for lookup sumchecks and
+  $2(n+1)/p$ for layer batching and interpolation. Reserve $2n/(p-1)$
+  for the two mask aggregations. The expanded report conservatively uses
+  $n+1$ for these terms and adds two witness-only packed-mask WHIR unions
+  at physical log dimension 11, log blowup 9 and explicit JBR $m=3$.
+  The [schedule](soundcalc_wrapper/profiles.py) is checked before codegen.
 - These are interactive algebraic bounds with the reference grinding model.
   Quantum Fiat–Shamir losses, the inner proof and two-stage composition still
   require analysis under the [security invariants](../docs/security-invariants.md).

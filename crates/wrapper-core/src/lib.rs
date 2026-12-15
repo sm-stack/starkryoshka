@@ -118,3 +118,27 @@ schedule!(n14);
 schedule!(n16);
 schedule!(n18);
 schedule!(n20);
+
+/// Private witness-only WHIR schedule for packed GKR masks.
+#[must_use]
+pub const fn gkr_mask() -> WhirParams<'static> {
+    use generated_params::mask as profile;
+    const {
+        assert!(profile::BATCH_SIZE == 1 && profile::CONSTRAINT_DEGREE == 3);
+    }
+    WhirParams {
+        log_degree: profile::LOG_DEGREE,
+        log_inv_rate: profile::LOG_INV_RATE,
+        folding_factors: &profile::FOLDING_FACTORS,
+        domain_shrink: &profile::DOMAIN_SHRINK,
+        num_queries: &profile::NUM_QUERIES,
+        grinding_bits_queries: &profile::GRINDING_BITS_QUERIES,
+        num_ood_samples: &profile::NUM_OOD_SAMPLES,
+        batch_size: 1,
+        constraint_degree: 3,
+        hash_size_bits: profile::HASH_SIZE_BITS,
+        wrap_mode: WrapMode::Zk,
+        frontier_depth: 0,
+        min_zk_blinding_dof: profile::EXPANDED_MIN_BLINDING_DOF,
+    }
+}

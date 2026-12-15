@@ -6,10 +6,12 @@ publish.workspace = true
 
 [features]
 default = []
-std = ["starkryoshka-field/std", "starkryoshka-transcript/std"]
-prover = ["std"]
+alloc = []
+std = ["alloc", "starkryoshka-field/std", "starkryoshka-transcript/std"]
+prover = ["std", "starkryoshka-whir/prover"]
 
 [dependencies]
+starkryoshka-whir.workspace = true
 starkryoshka-field.workspace = true
 starkryoshka-transcript.workspace = true
 

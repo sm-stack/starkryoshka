@@ -52,3 +52,20 @@ def test_expanded_whir(n, minimum):
     assert zk_dof_requirement(private.whir, blinding_dof=2**n) == minimum
     with pytest.raises(ValueError, match="insufficient"):
         zk_dof_requirement(private.whir, blinding_dof=minimum - 1)
+
+
+def test_gkr_mask_opening_union():
+    from dataclasses import replace
+    from soundcalc_wrapper.profiles import analyze, mask_schedule
+
+    packed, error = mask_schedule()
+    assert packed.config.batch_size == 1 and packed.log_degrees == [11, 8, 5]
+    assert zk_dof_requirement(packed, blinding_dof=1024) == 525
+    assert 0 < error < 2**-145
+    profile = load_profiles()["n16_128bit_jbr.json"]
+    private = verify(profile, expanded=True)
+    assert private.union == analyze(replace(profile, log_degree=17)).union + 2 * error
+    from soundcalc_wrapper.sizes import mask_tail_bytes
+
+    assert mask_tail_bytes(packed, expected=False) == 30696
+    assert mask_tail_bytes(packed, expected=True) < 30696
