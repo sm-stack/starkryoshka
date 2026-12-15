@@ -1,0 +1,15 @@
+[package]
+name = "starkryoshka-merkle"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+std = ["starkryoshka-transcript/std"]
+
+[dependencies]
+starkryoshka-transcript.workspace = true
+
+[lints]
+workspace = true

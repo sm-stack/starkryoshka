@@ -1,0 +1,16 @@
+[package]
+name = "starkryoshka-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "starkryoshka"
+path = "src/main.rs"
+
+[dependencies]
+starkryoshka-adapter-zisk.workspace = true
+starkryoshka-wrapper-core.workspace = true
+
+[lints]
+workspace = true

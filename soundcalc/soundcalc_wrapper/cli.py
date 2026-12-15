@@ -1,0 +1,171 @@
+"""Check every profile and print Markdown tables for review."""
+
+import argparse
+import math
+import sys
+
+from .field import verify_field
+from .gas_model import estimate
+from .profiles import analyze, load_profiles, verify
+from .sizes import PIOP_BYTES, proof_size
+
+
+def table(header, rows):
+    print("| " + " | ".join(header) + " |")
+    print("|" + "---|" * len(header))
+    for row in rows:
+        print("| " + " | ".join(map(str, row)) + " |")
+    print()
+
+
+def report(profiles, details=False):
+    summary, sizes, gas, components, rounds = [], [], [], [], []
+    for filename, p in sorted(
+        profiles.items(),
+        key=lambda item: (item[1].insecure_test_only, item[1].log_degree, item[1].log_inv_rate),
+    ):
+        try:
+            a = analyze(p) if p.insecure_test_only else verify(p)
+            w = a.whir
+            expected, worst = proof_size(w, True), proof_size(w, False)
+            g = estimate(w)
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise ValueError(f"{filename}: {exc}") from exc
+        label = "fast (INSECURE)" if p.insecure_test_only else f"n{p.log_degree}"
+        if filename.startswith("comparison/"):
+            label += " alt"
+        summary.append(
+            [
+                label,
+                p.log_inv_rate,
+                p.explicit_m,
+                p.folding_factors,
+                p.domain_shrink,
+                p.num_queries,
+                a.minimum,
+                f"{a.oods_bits:.3f}",
+                f"{a.bits:.3f}",
+                f"{w.log_grinding_overhead:.2f}",
+            ]
+        )
+        sizes.append(
+            [
+                label,
+                expected.dual,
+                worst.dual,
+                worst.whir_bytes,
+                expected.single,
+                worst.single,
+                expected.saved,
+                worst.saved,
+            ]
+        )
+        gas.append(
+            [
+                label,
+                g.total_bytes,
+                g.calldata,
+                g.execution,
+                g.standard_tx_gas,
+                g.eip7623_floor,
+                g.safety_margin,
+                g.eip7623_absorbed,
+                g.l1_gas,
+            ]
+        )
+        components.append(
+            [
+                label,
+                g.decoding,
+                g.memory,
+                g.leaves,
+                g.nodes,
+                g.transcript,
+                g.folding,
+                g.sumcheck,
+                g.piop,
+                g.frontier,
+                g.overhead,
+            ]
+        )
+        if details:
+            for term, e in {**a.errors, **a.piop}.items():
+                rounds.append([label, term, f"{float(e):.14e}", f"{-math.log2(e):.6f}"])
+    print("# Proth191_3 · WHIR JBR · Keccak-256\n")
+    print(
+        "Production query PoW 26/24 bits. Fast uses 8 bits for testing only. "
+        "Union includes conservative OODS and the provisional GKR + LogUp-GKR budget.\n"
+    )
+    table(
+        [
+            "Profile",
+            "b0",
+            "m",
+            "k",
+            "Δ",
+            "Queries",
+            "Min bits",
+            "OODS bits",
+            "Union bits",
+            "log2 work",
+        ],
+        summary,
+    )
+    print(f"## Proof bytes including {PIOP_BYTES} PIOP bytes and grinding nonces\n")
+    table(
+        [
+            "Profile",
+            "Dual avg",
+            "Dual max",
+            "WHIR max",
+            "Single avg",
+            "Single max",
+            "L9 saved avg",
+            "L9 saved max",
+        ],
+        sizes,
+    )
+    print("## Gas estimate for worst-case dual proof including ABI overhead\n")
+    table(
+        [
+            "Profile",
+            "Tx bytes",
+            "Base + data",
+            "Execution",
+            "Standard",
+            "Floor",
+            "Margin",
+            "Absorbed",
+            "L1",
+        ],
+        gas,
+    )
+    table(
+        [
+            "Profile",
+            "Decode",
+            "Memory",
+            "Leaves",
+            "Nodes",
+            "Transcript",
+            "Folding",
+            "OODS + SC",
+            "PIOP",
+            "Frontier",
+            "Overhead",
+        ],
+        components,
+    )
+    if details:
+        table(["Profile", "Term", "Error", "Bits"], rounds)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--details", action="store_true", help="include every error term")
+    args = parser.parse_args()
+    try:
+        verify_field()
+        report(load_profiles(), args.details)
+    except (OSError, TypeError, ValueError, ArithmeticError) as exc:
+        sys.exit(f"soundcalc: {exc}")

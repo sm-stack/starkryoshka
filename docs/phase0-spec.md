@@ -1,0 +1,147 @@
+# Phase 0 · starkryoshka
+
+The wrapper proves on Ethereum L1 that a selected zkVM verifier accepts an inner
+STARK for a specific guest key and public-values hash. The inner proof is a
+witness. The outer system uses multilinear GKR, sumcheck, LogUp-GKR and WHIR
+over `Proth191_3`. The first L1 hash suite is full 32-byte Keccak-256.
+
+This document specifies the design. Task 1 supplies type boundaries, an ABI
+and build checks. The [Task 2 calculator](../soundcalc/README.md)
+checks candidate schedules under explicit circuit budgets. The [field crate](../crates/field/src/lib.rs)
+implements the arithmetic and transforms. The [security invariants](security-invariants.md)
+apply before any production security claim.
+
+## Field and domains
+
+Let $F = \mathbb F_p$ with $p = 3 \cdot 2^{189} + 1$. The table uses hexadecimal
+words in most-significant-first order except for the explicit limb array.
+
+| Quantity | Value |
+| --- | --- |
+| Modulus | `0x6000000000000000_0000000000000000_0000000000000001` |
+| Rust limbs, least significant first | `[1, 0, 0x6000_0000_0000_0000]` (3 × u64) |
+| Bit length / spare capacity | 191 bits / 1 bit |
+| Two-adicity $v_2(p-1)$ | 189 |
+| Montgomery factor $-p^{-1} \bmod 2^{64}$ | `0xffff_ffff_ffff_ffff` (−1, since the low limb is 1) |
+| $R = 2^{192} \bmod p$ | `0x3fffffffffffffff_ffffffffffffffff_fffffffffffffffe` |
+| $R^2 \bmod p$ | `0x3555555555555555_5555555555555555_555555555555555d` |
+
+**Primality and generators.** Proth's theorem applies because 3 is odd and
+$3 < 2^{189}$. The certificate $a=5$ satisfies $5^{(p-1)/2} \equiv -1 \pmod p$.
+Direct modular exponentiation gives $5^{2^{188}}=-1$ in $F$, so 5 has exact
+order $2^{189}$. The smallest primitive root is $g=10$. Its powers at
+$(p-1)/2$ and $(p-1)/3$ both differ from 1, which tests every prime divisor
+of $p-1$. Each smaller positive candidate fails at least one test.
+
+**Single-shift coset.** For $0 \le k \le 189$, set $\omega_k = 5^{2^{189-k}}$ and
+$H_k = \langle \omega_k \rangle$. Use the coset $2H_k$ in increasing exponent
+order for the shifted evaluation domain. Since $2^{(p-1)/2}=1$,
+$2^{(p-1)/4}=-1$ and $2^{(p-1)/3}\ne 1$ in $F$, the order of 2 is exactly
+$3\cdot 2^{188}$. Thus $2 \notin H_{189}$ and $2H_k$ misses every power-of-two
+subgroup. Squaring preserves the order's factor of 3. After $s$ successive
+squarings the induced shift is $2^{2^s}$.
+
+**Root indexing.** For log size 32 the canonical root is
+`0x34b45ced50a7b28140953a30a7c61cea9de7916551145354`.
+The alternative $5^{(p-1)/2^{32}}$ is its cube,
+`0x3dfea3c8447832cc50fdb606780e24f7d77c485f614dcef9`.
+Both have order $2^{32}$. The cubed root maps index $i$ to $3i \bmod 2^{32}$,
+so substituting it would change the evaluation order and Merkle commitments.
+
+## Statement and protocol boundaries
+
+The ABI is `verify(uint8 zkvmId, bytes32 programVkey, bytes32 publicValuesHash, bytes proof)`
+with selector `0xdbce17ff`. The Rust `PublicInputs` fields map in order to
+the first three arguments. Encode the ID in one byte (0 ZisK, 1 SP1,
+2 Airbender), followed by two opaque 32-byte strings. This gives a 65-byte
+transcript statement independent of ABI word padding and Rust memory layout.
+An assigned ID alone does not enable an adapter.
+
+1. The host adapter describes the pinned inner verifier in `circuit-dsl`.
+   Constrain verification success and equality to all three public inputs.
+   Commit to the witness and fixed circuit data before deriving their challenges.
+2. Represent each padded layer of $N=2^n$ values by its unique multilinear
+   extension on $\{0,1\}^n$. GKR reduces output claims layer by layer.
+   Sumcheck checks the round polynomials and reduces sums to evaluations.
+   LogUp-GKR enforces lookup multiplicities through rational identities.
+3. WHIR binds the remaining evaluations to committed polynomials. For initial
+   log blowup $b_0$, $|D_0|=N2^{b_0}$ and the initial rate is $2^{-b_0}$.
+   Authenticate queried leaves, check folds and out-of-domain samples, and
+   verify the final low-degree claim. The parameter set fixes all schedules.
+4. `wrapper-core` coordinates the same statement and checks in Rust as the
+   Solidity/Yul verifier. The CLI and circuit construction run on the host.
+   Field, transcript, Merkle, WHIR, GKR, wrapper core and common adapter types
+   default to `no_std`. Field allocation is opt-in. The WHIR, GKR and wrapper
+   `prover` features enable `std` and the wrapper forwards them to both protocols.
+
+## Encoding and domain separation
+
+Encode each field element as exactly **24 big-endian bytes** of its least
+nonnegative residue, including leading zeros. Thus one is 23 zero bytes and
+`01`. Reject values $\ge p$ even when the spare bit is clear. Keep Montgomery
+values internal. Digests are exactly 32 bytes and never pass through a field
+reduction for storage or equality.
+
+`transcript` owns `Digest = [u8; 32]`, `Domain` and `Hasher`.
+`Transcript<H>`, `MerkleVerifier<H>` and `WhirVerifier<H>` use the same
+$H$ within a stage. The verifier fixes the suite. For the initial suite,
+`H(tag, parts)` hashes the following concatenation with Ethereum Keccak-256.
+All counts and lengths are unsigned big-endian 32-bit integers. Reject overflow.
+
+```text
+tag:u8 || count:u32 || (length_in_bytes:u32 || part_bytes)*
+```
+
+| Tag | Rust variant | Ordered parts |
+| --- | --- | --- |
+| `01` | `Init` | ASCII `starkryoshka/v1`, stage ID, suite ID, parameter digest, setup root, public statement |
+| `02` | `Absorb` | prior state, message label, round, message bytes |
+| `03` | `Challenge` | prior state, challenge label, round, draw index, retry index |
+| `04` | `Leaf` | tree ID, leaf index, canonical payload |
+| `05` | `Node` | tree ID, parent depth, left digest, right digest |
+| `06` | `Grind` | prior state, round, nonce |
+
+Tags are hexadecimal. Stage and suite IDs are one byte each (both zero for
+the initial single-stage Keccak suite). Use big-endian u32 for rounds, depths
+and draw/retry counters. Nonces and leaf indices use 8-byte big-endian `u64`.
+Leaf indices must be below $2^{32}$. Check part counts and sizes before hashing.
+The parameter digest binds the circuit, mode, tree IDs, labels, message order,
+domain sizes and proof schedule. Freeze this registry with each parameter set.
+Start with `Init` and replace the state with each `Absorb` or accepted
+`Challenge` digest. Start retries at zero. For field draws, read the first
+24 digest bytes, clear the high bit and retry if the candidate is outside
+the permitted set. For $2^k$ positions take the first $k$ bits, MSB first.
+Absorb a valid grinding nonce before deriving the protected queries.
+
+## Setup frontier
+
+For the binary tree of fixed setup data, number the root at depth 0.
+Store level 9 in left-to-right order in a dedicated L1 data contract.
+The payload is $2^9=512$ nodes × 32 bytes = **16,384 B**, below EIP-170's
+24,576 B limit. Verify the reconstructed root against the pinned setup root
+and bind the deployed code hash and payload offset. For a tree of height
+$h \ge 9$, leaf $i$ authenticates through $h-9$ siblings to frontier entry
+$\lfloor i/2^{h-9}\rfloor$. This optimization applies only to fixed setup
+data. Witness trees still authenticate to their transcript-bound roots.
+
+## Milestones
+
+- **Phase 1** runs a Goldilocks ($2^{64}-2^{32}+1$) arithmetic and Poseidon2
+  mini-circuit at $N=2^{16}$. Check against native reference outputs and
+  record proving time, peak memory, proof bytes, verifier time and L1 gas.
+  Use the Apple M4 Pro (12 cores, 24 GB RAM) as the local baseline. Label
+  test-only `fast` runs separately from production PoW (R0 26 bits, R1+ 24 bits).
+- **Before Phase 2**, pin the ZisK `vadcop_final` version and parameters
+  (Goldilocks, Poseidon2, univariate FRI). Inventory columns by type, FRI
+  queries and path depths by round, and Poseidon2 calls for both transcript
+  and authentication. Apply measured Phase 1 gate costs, include range
+  checks, lookups and padding, and report per-layer widths and peak padded
+  $N$. Proceed only with a documented fit at $2^{16}$ or $2^{17}$. Missing
+  counts or a larger circuit block implementation until the design is resized
+  and the security budget rechecked.
+- **Future two-stage micro-wrap.** Stage A can instantiate $H$ with
+  `Proth191_3` Poseidon2. Since $\gcd(5,p-1)=1$, $x\mapsto x^5$ permutes $F$.
+  Specify and analyze its parameters, byte packing and full digest extraction
+  separately. Stage B verifies Stage A against the same public statement
+  with Keccak-256, targeting $N=2^{14}$ and $b_0\in\{10,12\}$. Bind the
+  stage and suite IDs separately and evaluate the composed security bound.

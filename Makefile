@@ -1,0 +1,30 @@
+PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
+
+.PHONY: check test lint soundcalc forge-test forge-lint ci
+
+check:
+	cargo check --workspace --all-targets
+	cargo check -p starkryoshka-wrapper-core --no-default-features
+	cargo check -p starkryoshka-wrapper-core --features prover
+
+test:
+	cargo test --workspace
+
+lint:
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
+
+soundcalc:
+	cd soundcalc && $(PYTHON) -m soundcalc_wrapper
+	$(PYTHON) -m pytest soundcalc/tests
+	cd soundcalc && $(PYTHON) -m soundcalc_wrapper.codegen --check
+
+forge-test:
+	forge test
+
+forge-lint:
+	forge fmt --check
+	forge build --sizes --deny warnings
+	forge lint --deny warnings
+
+ci: soundcalc check lint test forge-lint forge-test

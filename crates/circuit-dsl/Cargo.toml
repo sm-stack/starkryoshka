@@ -1,0 +1,12 @@
+[package]
+name = "starkryoshka-circuit-dsl"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+starkryoshka-field.workspace = true
+starkryoshka-gkr.workspace = true
+
+[lints]
+workspace = true

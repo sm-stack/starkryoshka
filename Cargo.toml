@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/field",
+    "crates/transcript",
+    "crates/merkle",
+    "crates/whir",
+    "crates/gkr",
+    "crates/circuit-dsl",
+    "crates/wrapper-core",
+    "crates/adapters/common",
+    "crates/adapters/zisk",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+starkryoshka-field = { path = "crates/field", default-features = false }
+starkryoshka-transcript = { path = "crates/transcript", default-features = false }
+starkryoshka-merkle = { path = "crates/merkle", default-features = false }
+starkryoshka-whir = { path = "crates/whir", default-features = false }
+starkryoshka-gkr = { path = "crates/gkr", default-features = false }
+starkryoshka-circuit-dsl = { path = "crates/circuit-dsl" }
+starkryoshka-wrapper-core = { path = "crates/wrapper-core", default-features = false }
+starkryoshka-adapter-common = { path = "crates/adapters/common", default-features = false }
+starkryoshka-adapter-zisk = { path = "crates/adapters/zisk", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

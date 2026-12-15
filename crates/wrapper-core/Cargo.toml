@@ -1,0 +1,24 @@
+[package]
+name = "starkryoshka-wrapper-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+std = [
+    "starkryoshka-adapter-common/std",
+    "starkryoshka-gkr/std",
+    "starkryoshka-transcript/std",
+    "starkryoshka-whir/std",
+]
+prover = ["std", "starkryoshka-gkr/prover", "starkryoshka-whir/prover"]
+
+[dependencies]
+starkryoshka-adapter-common.workspace = true
+starkryoshka-gkr.workspace = true
+starkryoshka-whir.workspace = true
+starkryoshka-transcript.workspace = true
+
+[lints]
+workspace = true

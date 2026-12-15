@@ -1,0 +1,107 @@
+# Security invariants
+
+These are acceptance criteria for the [Phase 0 design](phase0-spec.md).
+The scaffold has no prover, verifier implementation or certified parameter set.
+
+## Soundness and proof of work
+
+- Require **at least 128 bits of provable round-by-round soundness** under
+  the Johnson bound regime (JBR) of [ethereum/soundcalc](https://github.com/ethereum/soundcalc).
+  Pin the revision, theorem references and parameters. For each code rate
+  $\rho$, check $(1-\rho)/2 < \theta < 1-\sqrt{\rho}$ and every applicable
+  theorem hypothesis. The analysis chooses $\theta$ independently of proof data.
+- Report each round's error $\epsilon_r$ and require
+  $\min_r(-\log_2 \epsilon_r) \ge 128$ before rounding. Account for all
+  relevant errors within a round, including batching, GKR/sumcheck degrees,
+  lookup compression and poles, WHIR proximity and list sizes, folds, shifts,
+  out-of-domain sampling (OODS), queries and the final check. Document the
+  composition argument and any additional losses. Fail on missing terms,
+  heuristic substitutions, unsupported parameter ranges or nonfinite results.
+- In each OODS round sample uniformly outside the excluded sets of sizes
+  $N$ and $|D|$. Use the conservative denominator **$|F| - N - |D|$** with
+  that round's sizes. Check positivity before division. For two distinct
+  degree-below-$N$ candidates the single-sample agreement probability is at
+  most $N/(|F|-N-|D|)$. Account for all candidate pairs and justify
+  independence before exponentiating for repeated samples.
+- Production query grinding requires **26 leading zero bits at R0 and 24 at
+  each R1+** in the full `Grind` digest. Verify the nonce against the current
+  state and round. Credit grinding only to the challenge it protects under
+  the applicable theorem. The separate `fast` profile is test-only. Bind it
+  to a distinct parameter digest and reject it in production, including on L1.
+- The **128-bit post-quantum** target also requires a separate analysis of
+  Fiat–Shamir in the quantum random oracle model, hash security, grinding and
+  composition with the inner proof. The [upstream scope](https://github.com/ethereum/soundcalc/blob/aa654545cf8ce168d08a585a0e05876580e8bb21/README.md#non-interactive-vs-interactive-security)
+  covers the interactive argument. A passing JBR report alone cannot establish
+  the end-to-end claim. Track the inner proof's own security assumptions and
+  any extra wrapping stage explicitly.
+
+## Binding and verification
+
+- Pin the allowed adapter, circuit, verification parameters, hash suite and
+  setup root. Reject unsupported IDs and versions. Constrain the inner proof
+  to accept the exact public key and public-values hash bound at initialization.
+  Treat the proof and every witness-provided index, flag and length as untrusted.
+- Enforce the [canonical wire format](phase0-spec.md#encoding-and-domain-separation).
+  Reject noncanonical field elements, missing or extra bytes, oversized counts,
+  counter wraparound and out-of-bounds reads before use. Check exact lengths
+  before Yul calldata loads, which can silently zero-pad. Bound allocations
+  and loops by verified parameters. Reject malformed inputs without panicking.
+- Use full **32-byte Ethereum Keccak-256** throughout the L1 suite. SHA3-256
+  has different padding. Never truncate commitments, compare partial digests
+  or accept a proof-selected hasher. Keep tags, framing, labels, state updates,
+  counters and rejection sampling identical across implementations. Derive
+  each challenge after the corresponding commitments are fixed.
+- Check canonical residues after arithmetic, account for carries and require
+  nonzero divisors. Constrain non-native Goldilocks ranges, quotient bounds
+  and reductions so modular wraparound in the outer field cannot forge an
+  inner equality. Enforce the pinned Poseidon2 parameters and full FRI checks.
+- In sumcheck, enforce the round count, degree bounds and
+  $q_i(0)+q_i(1)=c_i$ before updating $c_{i+1}=q_i(r_i)$. Check the terminal
+  evaluation against the layer wiring and authenticated openings. Constrain
+  all padding, selectors, lookup tables and multiplicities. Reject zero
+  lookup denominators and verify the LogUp-GKR terminal identities.
+- Verify WHIR domain sizes, coset shifts, fold relations, OODS identities
+  and final degree/evaluation checks. Authenticate every requested opening
+  at its derived index. Preserve query multiplicities when sharing paths.
+  Enforce ordered children, exact depths and complete consumption of siblings.
+  Bind the setup frontier to its expected code hash, length, offset and root.
+  Never substitute a setup entry for a dynamic commitment.
+
+## Zero knowledge
+
+Enable ZK mode only with an explicit masking argument. Count independent
+random field elements after constraints and reuse. For linear observations
+$y=Aw+Br+c$ of witness $w$ and uniform masks $r$, compute the **exact rank
+over $F$** of the joint observation matrix for every allowed query pattern.
+Restrict $A$ to witness differences consistent with the same public statement.
+Require $\operatorname{rank}([B\;A])=\operatorname{rank}(B)$ so every secret
+variation lies in the mask image. With $m$ independent mask variables the
+remaining degrees of freedom are $m-\operatorname{rank}(B)$. Track conditional
+rank across rounds, repeated openings, folds, OODS values and sumcheck messages.
+Account separately for nonlinear leakage, commitment hiding and adaptive
+queries. Raw randomness counts alone cannot certify ZK.
+
+Draw fresh independent masks for every proof from `OsRng` using unbiased
+sampling. Fail closed on entropy failure. Restrict deterministic seeds to
+test fixtures. Keep secrets and masks out of logs and proof metadata.
+
+## Parity and release gates
+
+- Require three-way parity among the prover, default `no_std` Rust verifier
+  and Solidity/Yul verifier. Share vectors for field boundaries, public inputs,
+  transcript states, rejection retries, PoW, indices, roots, openings and
+  final decisions. Include valid proofs and mutations of every component.
+  Both verifiers must reject malformed proofs and mismatched statements.
+- Run `cargo check --workspace --all-targets`, `cargo test --workspace` and
+  `cargo clippy --workspace --all-targets -- -D warnings`. Keep verifier
+  dependencies free of default `std` and prover features. Exercise the prover
+  configuration separately.
+- Require zero warnings from `forge build` and `forge lint`, and passing
+  `forge test`. Check deployed runtime bytecode with `forge build --sizes`.
+  Every contract, including each generated helper and frontier data contract,
+  must fit **EIP-170 ≤ 24,576 B**, including metadata and any data prefix.
+  Measure final linked artifacts with production compiler settings.
+- `make ci` runs parameter verification, Python tests, code generation drift
+  checks and the Rust and Foundry gates. The [calculator](../soundcalc/README.md)
+  uses provisional circuit budgets. Replace them with measured circuit counts,
+  check the parity suite and measure deployed bytecode before release.
