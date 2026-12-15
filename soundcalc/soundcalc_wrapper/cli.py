@@ -21,12 +21,17 @@ def table(header, rows):
 
 def report(profiles, details=False):
     summary, sizes, gas, components, rounds = [], [], [], [], []
+    expanded = []
     for filename, p in sorted(
         profiles.items(),
         key=lambda item: (item[1].insecure_test_only, item[1].log_degree, item[1].log_inv_rate),
     ):
         try:
             a = analyze(p) if p.insecure_test_only else verify(p)
+            if not p.insecure_test_only:
+                private = verify(p, expanded=True)
+                expanded.append([filename, private.whir.log_degrees[0], private.minimum,
+                                 f"{private.bits:.6f}", zk_dof_requirement(private.whir)])
             w = a.whir
             expected, worst = proof_size(w, True), proof_size(w, False)
             g = estimate(w)
@@ -114,6 +119,8 @@ def report(profiles, details=False):
         ],
         summary,
     )
+    print("## Expanded private WHIR schedules (interactive bounds)\n")
+    table(["Schedule", "Log dimension", "Min bits", "Union bits", "Min mask DOF"], expanded)
     print(f"## Proof bytes including {PIOP_BYTES} PIOP bytes and grinding nonces\n")
     table(
         [
@@ -128,7 +135,7 @@ def report(profiles, details=False):
         ],
         sizes,
     )
-    print("## Gas estimate for worst-case dual proof including ABI overhead\n")
+    print("## Planning model for unexpanded dual proofs (not measured verifier gas)\n")
     table(
         [
             "Profile",

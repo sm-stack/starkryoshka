@@ -21,7 +21,7 @@ contract FrontierData {
 
 /// @dev External call boundaries for typed revert assertions and isolated gas traces.
 contract Phase1BHarness {
-    function inverse(uint256 x) external pure returns (uint256) {
+    function inverse(uint256 x) external view returns (uint256) {
         return F.inv(x);
     }
 
@@ -41,7 +41,7 @@ contract Phase1BHarness {
         }
     }
 
-    function batch(uint256[] memory values) external pure returns (uint256[] memory) {
+    function batch(uint256[] memory values) external view returns (uint256[] memory) {
         return F.batchInv(values);
     }
 

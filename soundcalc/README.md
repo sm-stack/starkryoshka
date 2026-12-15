@@ -82,7 +82,10 @@ modular operation including stack and loop overhead. See [gas_model.py](soundcal
 for operation counts and dispatcher allowances. The charged estimate is the
 larger of the EIP-7623 floor and standard calldata plus execution. The margin
 is floor minus standard. Actual zero bytes may reduce that margin. These are
-planning estimates until measured against the deployed verifier.
+planning estimates for an optimized implementation. The Phase 1C-1
+Solidity verifier exceeds the model's execution budget, including the n16
+calldata floor. Use the Foundry measurements for the current implementation.
+The model does not certify EIP-7623 absorption on the deployed bytecode.
 
 ## Private wrapper sizing
 
@@ -93,3 +96,10 @@ minimum from [the dual mode specification](../docs/phase0-spec.md#dual-wrap-mode
 the exact field. Profile checks do not instantiate the full circuit, certify
 hiding or price additional ZK commitments and linkage proofs. The gas model
 includes the mode digest and seven-part initialization in both modes.
+
+
+`verify(profile, expanded=True)` reruns the interactive bounds with one
+extra low variable, including the larger OOD exclusions and a conservatively
+resized PIOP envelope. Code generation checks both dimensions before writing
+production constants. Use `EXPANDED_MIN_BLINDING_DOF` for private proofs.
+The proof size and gas tables describe the unexpanded case.

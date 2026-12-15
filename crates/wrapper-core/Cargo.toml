@@ -14,14 +14,12 @@ std = [
 ]
 prover = [
     "std",
-    "dep:getrandom",
     "dep:starkryoshka-field",
     "starkryoshka-gkr/prover",
     "starkryoshka-whir/prover",
 ]
 
 [dependencies]
-getrandom = { version = "0.3", optional = true }
 starkryoshka-field = { workspace = true, optional = true }
 starkryoshka-adapter-common.workspace = true
 starkryoshka-gkr.workspace = true

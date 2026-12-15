@@ -1,6 +1,7 @@
 """Generate checked production-only parameters into both verifier trees."""
 
 import argparse
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -44,9 +45,12 @@ def render(profiles, *, test_only=None):
             ]
             if len(sol) > 5:
                 sol.append("")
+        private = (analyze(replace(p, log_degree=p.log_degree+1)) if p.insecure_test_only
+                   else verify(p, expanded=True))
         values = {
             "LOG_DEGREE": c.log_degree,
             "MIN_BLINDING_DOF": zk_dof_requirement(whir),
+            "EXPANDED_MIN_BLINDING_DOF": zk_dof_requirement(private.whir),
             "LOG_INV_RATE": c.log_inv_rate,
             "JBR_M": p.explicit_m,
             "HASH_SIZE_BITS": c.hash_size_bits,

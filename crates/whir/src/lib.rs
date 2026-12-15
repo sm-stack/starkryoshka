@@ -1,9 +1,385 @@
-//! WHIR polynomial commitment scheme.
+//! WHIR over low-bit-first multilinear tables and shifted Reed–Solomon codes.
+//! Parameters, claims and commitment roots are trusted verifier inputs.
 #![cfg_attr(not(feature = "std"), no_std)]
 
-use core::marker::PhantomData;
-use starkryoshka_merkle::MerkleVerifier;
-use starkryoshka_transcript::{Hasher, Transcript};
+#[cfg(feature = "alloc")]
+extern crate alloc;
+mod mode;
+#[cfg(feature = "prover")]
+mod prover;
+#[cfg(feature = "prover")]
+mod rank;
+mod verifier;
+#[cfg(feature = "prover")]
+pub use mode::sample_zk_mask;
+pub use mode::{BlindingError, WrapMode, ZkBlindingBudget, validate_zk_dof};
+#[cfg(feature = "prover")]
+pub use prover::{Committed, evaluate};
+pub use verifier::WhirVerifier;
 
-/// WHIR verifier placeholder tying both components to one hash suite.
-pub struct WhirVerifier<H: Hasher>(PhantomData<(Transcript<H>, MerkleVerifier<H>)>);
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+use starkryoshka_field::Fp;
+use starkryoshka_merkle::MerkleError;
+use starkryoshka_transcript::{Digest, Domain, Hasher, Transcript, TranscriptError};
+
+const MAX_Q: usize = 32;
+const MAX_M: usize = 4;
+const MAX_N: usize = 21;
+const MAX_BLOCK: usize = 16;
+const MAX_FINAL: usize = 256;
+const SETUP: u8 = 128;
+
+/// Public schedule. Use generated values for production. Structural checks
+/// cannot certify a custom schedule's soundness.
+#[derive(Debug, Clone, Copy)]
+pub struct WhirParams<'a> {
+    /// Logarithm of the logical input table length.
+    pub log_degree: u32,
+    /// Initial log blowup.
+    pub log_inv_rate: u32,
+    /// Variables eliminated per iteration.
+    pub folding_factors: &'a [u8],
+    /// Logarithmic domain reductions.
+    pub domain_shrink: &'a [u8],
+    /// Number of draws before deduplication.
+    pub num_queries: &'a [u8],
+    /// Leading zero bits per query phase.
+    pub grinding_bits_queries: &'a [u8],
+    /// OOD counts per transition.
+    pub num_ood_samples: &'a [u8],
+    /// One witness or witness plus setup.
+    pub batch_size: u8,
+    /// Upper bound on sumcheck degree.
+    pub constraint_degree: u8,
+    /// Digest width in bits.
+    pub hash_size_bits: u32,
+    /// Pinned privacy policy.
+    pub wrap_mode: WrapMode,
+    /// Zero for a full path or nine for setup pruning.
+    pub frontier_depth: u8,
+    /// Required mask dimension for this encoding.
+    pub min_zk_blinding_dof: u32,
+}
+
+/// Public multilinear evaluation at a common point. Use zero for absent setup.
+#[derive(Clone, Copy)]
+pub struct Claim<'a> {
+    /// Point in least significant variable first order.
+    pub point: &'a [Fp],
+    /// Claimed witness evaluation.
+    pub value: Fp,
+    /// Claimed setup evaluation.
+    pub setup: Fp,
+}
+
+/// External binding for the PCS instance.
+#[derive(Clone, Copy)]
+pub struct Statement<'a> {
+    /// Pinned digest of the enclosing protocol and public statement.
+    pub context: Digest,
+    /// Pinned fixed tree root, zero for witness only.
+    pub setup_root: Digest,
+    /// Previously committed witness root.
+    pub witness_root: Digest,
+    /// Public evaluation claims.
+    pub claims: &'a [Claim<'a>],
+}
+
+#[cfg(feature = "alloc")]
+/// Canonical proof, excluding the public statement and commitments.
+pub struct Proof(Vec<u8>);
+#[cfg(feature = "alloc")]
+impl Proof {
+    /// Decode using the statement and transcript, authenticating every opening.
+    ///
+    /// # Errors
+    /// Returns the same errors as the allocation-free verifier.
+    pub fn decode<H: Hasher>(
+        params: WhirParams,
+        statement: Statement,
+        frontier: Option<&[Digest]>,
+        bytes: Vec<u8>,
+    ) -> Result<Self> {
+        WhirVerifier::<H>::verify(params, statement, frontier, &bytes)?;
+        Ok(Self(bytes))
+    }
+    /// Take the compact wire bytes.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        self.0
+    }
+    #[cfg(feature = "prover")]
+    fn field(&mut self, v: Fp) {
+        self.0.extend(v.to_be_bytes());
+    }
+}
+
+/// A protocol, wire, entropy or authentication failure.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Error {
+    /// Unsupported or inconsistent configuration.
+    Params,
+    /// Incorrect input shape or evaluation.
+    Claim,
+    /// Truncated, noncanonical or trailing proof data.
+    Encoding,
+    /// Authentication failed.
+    Merkle(MerkleError),
+    /// Challenge or nonce failed.
+    Transcript(TranscriptError),
+    /// A sumcheck or final opening failed.
+    Relation,
+    /// The required independent mask span could not be certified.
+    MaskRank,
+    /// OS entropy unavailable.
+    Entropy,
+}
+impl From<MerkleError> for Error {
+    fn from(e: MerkleError) -> Self {
+        Self::Merkle(e)
+    }
+}
+impl From<TranscriptError> for Error {
+    fn from(e: TranscriptError) -> Self {
+        Self::Transcript(e)
+    }
+}
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "WHIR {self:?}")
+    }
+}
+impl core::error::Error for Error {}
+type Result<T> = core::result::Result<T, Error>;
+
+impl WhirParams<'_> {
+    fn zk(self) -> bool {
+        self.wrap_mode == WrapMode::Zk
+    }
+    fn n(self) -> u32 {
+        self.log_degree + u32::from(self.zk())
+    }
+    fn domain(self, i: usize) -> u32 {
+        self.n() + self.log_inv_rate
+            - self.domain_shrink[..i]
+                .iter()
+                .map(|&x| u32::from(x))
+                .sum::<u32>()
+    }
+    fn k(self, i: usize) -> u32 {
+        u32::from(self.folding_factors[i])
+    }
+    fn height(self, i: usize) -> u32 {
+        self.domain(i) - self.k(i)
+    }
+    fn rounds(self) -> usize {
+        self.folding_factors.len()
+    }
+    /// Check dimensions, local resource bounds and the expanded private budget.
+    ///
+    /// # Errors
+    /// Rejects malformed shapes, unsupported sizes and insufficient masks.
+    pub fn validate(self) -> Result<()> {
+        let m = self.rounds();
+        if !(2..=MAX_M).contains(&m)
+            || self.num_queries.len() != m
+            || self.grinding_bits_queries.len() != m
+            || self.domain_shrink.len() != m
+            || self.num_ood_samples.len() != m - 1
+            || self.num_ood_samples.iter().any(|&s| s != 1)
+            || !(1..=20).contains(&self.log_degree)
+            || !(1..=12).contains(&self.log_inv_rate)
+            || !matches!(self.batch_size, 1 | 2)
+            || self.constraint_degree != 3
+            || self.hash_size_bits != 256
+            || !matches!((self.batch_size, self.frontier_depth), (1 | 2, 0) | (2, 9))
+        {
+            return Err(Error::Params);
+        }
+        let mut degree = self.n();
+        let mut exposure = 64;
+        for i in 0..m {
+            let k = self.k(i);
+            let delta = self.domain_shrink[i];
+            let q = self.num_queries[i];
+            if !(1..=4).contains(&k)
+                || k > degree
+                || !matches!(delta, 1 | 2)
+                || u32::from(delta) > k
+                || self.height(i) > 32
+                || q == 0
+                || usize::from(q) > MAX_Q
+                || u64::from(q) > 1u64 << self.height(i)
+                || self.grinding_bits_queries[i] > 63
+            {
+                return Err(Error::Params);
+            }
+            degree -= k;
+            exposure += (u32::from(q) << k) + 2 * k + u32::from(i > 0);
+        }
+        if degree > 8 || self.height(0) < u32::from(self.frontier_depth) {
+            return Err(Error::Params);
+        }
+        exposure += 1 << degree;
+        if self.zk()
+            && (self.min_zk_blinding_dof < exposure
+                || ZkBlindingBudget::new(1 << self.log_degree, self.min_zk_blinding_dof).is_err())
+        {
+            return Err(Error::Params);
+        }
+        Ok(())
+    }
+}
+
+struct Start<H: Hasher> {
+    t: Transcript<H>,
+    alpha: Fp,
+    beta: Fp,
+    claim: Fp,
+}
+fn start<H: Hasher>(p: WhirParams, s: Statement) -> Result<Start<H>> {
+    p.validate()?;
+    if s.claims.is_empty() || s.claims.len() > 64 || (p.batch_size == 1 && s.setup_root != [0; 32])
+    {
+        return Err(Error::Claim);
+    }
+    let base = H::hash(
+        Domain::Init,
+        &[
+            b"whir/v1",
+            &s.context,
+            &p.log_degree.to_be_bytes(),
+            &p.log_inv_rate.to_be_bytes(),
+            &[p.batch_size, p.constraint_degree, p.frontier_depth],
+            &p.min_zk_blinding_dof.to_be_bytes(),
+            p.folding_factors,
+            p.domain_shrink,
+            p.num_queries,
+            p.grinding_bits_queries,
+            p.num_ood_samples,
+        ],
+    )?;
+    let mut t = p
+        .wrap_mode
+        .init::<H>(0, 0, base, s.setup_root, &s.witness_root)?;
+    for (j, c) in (0u32..).zip(s.claims) {
+        if c.point.len() != p.log_degree as usize || (p.batch_size == 1 && c.setup != Fp::ZERO) {
+            return Err(Error::Claim);
+        }
+        t.absorb_fields(b"point", j, c.point)?;
+        t.absorb_fields(b"values", j, &[c.value, c.setup])?;
+    }
+    let alpha = t.challenge_field(b"alpha", 0)?;
+    let beta = t.challenge_field(b"beta", 0)?;
+    let claim = s
+        .claims
+        .iter()
+        .rev()
+        .fold(Fp::ZERO, |acc, c| acc * beta + c.value + alpha * c.setup);
+    Ok(Start {
+        t,
+        alpha,
+        beta,
+        claim,
+    })
+}
+
+fn interpolate(a: Fp, b: Fp, r: Fp) -> Fp {
+    a + r * (b - a)
+}
+fn horner(f: &[Fp], x: Fp) -> Fp {
+    f.iter().rev().fold(Fp::ZERO, |v, &c| v * x + c)
+}
+fn root(log: u32) -> Result<Fp> {
+    Fp::two_adic_root_of_unity(log).map_err(|_| Error::Params)
+}
+fn base_point(p: WhirParams, i: usize, index: u64) -> Result<Fp> {
+    Ok(Fp::COSET_SHIFT * root(p.domain(i))?.pow_u64(index))
+}
+
+fn ood<H: Hasher>(t: &mut Transcript<H>, round: u32, degree: u32, domain: u32) -> Result<Fp> {
+    let shift = Fp::coset_shift_after_squarings(domain);
+    Ok(t.challenge_field_with_filter(b"ood", round, |x| {
+        x.pow_u64(1 << degree) != Fp::ONE && x.pow_u64(1 << domain) != shift
+    })?)
+}
+
+fn sumcheck<H: Hasher>(
+    transcript: &mut Transcript<H>,
+    step: u32,
+    values: [Fp; 2],
+    claim: &mut Fp,
+    zk: bool,
+) -> Result<Fp> {
+    transcript.absorb_fields(b"sc", step, &values)?;
+    let r = transcript.challenge_field(if zk && step == 0 { b"rho_zk" } else { b"fold" }, step)?;
+    if zk && (r == Fp::ZERO || r == Fp::ONE) {
+        return Err(Error::MaskRank);
+    }
+    let [h0, h2] = values;
+    let h1 = *claim - h0;
+    let half = Fp::from_canonical_limbs([1, 0, 0x3000_0000_0000_0000]).ok_or(Error::Params)?;
+    *claim = interpolate(h0, h1, r) + r * (r - Fp::ONE) * (h0 + h2 - h1.double()) * half;
+    Ok(r)
+}
+
+struct Queries {
+    draws: [u64; MAX_Q],
+    sorted: [u64; MAX_Q],
+    unique: usize,
+    count: usize,
+}
+impl Queries {
+    fn sample<H: Hasher>(t: &mut Transcript<H>, p: WhirParams, i: usize) -> Result<Self> {
+        let count = usize::from(p.num_queries[i]);
+        let mut draws = [0; MAX_Q];
+        t.challenge_indices(b"query", round(i), p.height(i), &mut draws[..count])?;
+        let mut sorted = draws;
+        sorted[..count].sort_unstable();
+        let mut unique = 0;
+        for j in 0..count {
+            if unique == 0 || sorted[j] != sorted[unique - 1] {
+                sorted[unique] = sorted[j];
+                unique += 1;
+            }
+        }
+        Ok(Self {
+            draws,
+            sorted,
+            unique,
+            count,
+        })
+    }
+    fn indices(&self) -> &[u64] {
+        &self.sorted[..self.unique]
+    }
+    fn position(&self, j: usize) -> Result<usize> {
+        self.indices()
+            .binary_search(&self.draws[j])
+            .map_err(|_| Error::Encoding)
+    }
+}
+
+// All callers use a validated iteration or variable index below 32.
+fn round(i: usize) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+fn tree_id(i: usize) -> u8 {
+    round(i).to_le_bytes()[0]
+}
+
+fn fold_coset(values: &mut [Fp], x: Fp, r: &[Fp]) -> Result<Fp> {
+    starkryoshka_field::coset_intt_in_place(values, x).map_err(|_| Error::Relation)?;
+    let mut n = values.len();
+    for &v in r {
+        for j in 0..n / 2 {
+            values[j] = interpolate(values[2 * j], values[2 * j + 1], v);
+        }
+        n /= 2;
+    }
+    Ok(values[0])
+}
+
+#[cfg(all(test, feature = "prover"))]
+mod tests;

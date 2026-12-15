@@ -65,7 +65,7 @@ An assigned ID alone does not enable an adapter.
    Sumcheck checks the round polynomials and reduces sums to evaluations.
    LogUp-GKR enforces lookup multiplicities through rational identities.
 3. WHIR binds the remaining evaluations to committed polynomials. For initial
-   log blowup $b_0$, $|D_0|=N2^{b_0}$ and the initial rate is $2^{-b_0}$.
+   log blowup $b_0$ and encoded dimension $N_{enc}$, $|D_0|=N_{enc}2^{b_0}$ and the initial rate is $2^{-b_0}$.
    Authenticate queried leaves, check folds and out-of-domain samples, and
    verify the final low-degree claim. The parameter set fixes all schedules.
 4. `wrapper-core` coordinates the same statement and checks in Rust as the
@@ -100,7 +100,10 @@ strings. Use Rust `WrapMode::init` and Solidity `Transcript.initWithMode`.
 The original six-part `init` (omitting mode) remains only for Phase 1A
 primitive vectors. Never try that format as a fallback.
 
-### Masked sumcheck
+### Enclosing GKR and lookup sumchecks
+
+This section applies to the future PIOP. The PCS sumcheck uses the
+committed expansion described below.
 
 For each sumcheck over $\ell$ Boolean variables with individual degrees
 $d_i\ge1$, draw independent uniform $a_{ij}\in F$ for $1\le j\le d_i$.
@@ -130,53 +133,152 @@ does not prove hiding of the terminal check or of commitments.
 
 ### WHIR witness blinding
 
-Reserve $m$ independent random coordinates in the padded witness table
-of size $N$. For $L$ live coordinates require $L+m\le N$. In the
-`Zk` encoding use the Lagrange basis $\lambda_j$ on $H_n$ in the pinned
-root order. Commit on the shifted domain to the degree-below-$N$ polynomial
+The PCS takes a length-$N=2^n$ multilinear evaluation table $f$. In
+`NonZk`, use $A=f$ and $S=s$ for the optional fixed setup. In `Zk`,
+independently sample $N$ uniform masks $b_j$ by OS rejection sampling and set
 
 $$
-W'(X)=\sum_{j<L}w_j\lambda_j(X)+\sum_{j<m}b_j\lambda_{L+j}(X),
-\qquad b_j\gets F\text{ independently and uniformly}.
+(A_{2j},A_{2j+1})=(f_j+10^j b_j,b_j),\qquad
+(S_{2j},S_{2j+1})=(s_j,0).
 $$
 
-Unused table entries are zero. If WHIR works in coefficient order, first
-apply the inverse NTT to this padded table. Translate multilinear claims
-on table entries to coefficient claims with the transpose of the forward
-NTT. Enforce the linkage and live-coordinate selectors in the circuit.
-Do not open an unmasked private table entry. If padding is insufficient,
-resize and rerun soundness, sizing and rank checks.
-
-For a fixed challenge history a point $x$ contributes mask row
-$(\lambda_L(x),\ldots,\lambda_{L+m-1}(x))$. Apply the same linear fold,
-interpolation or multilinear evaluation map to witness and mask columns.
-Even if the initial coset rows are independent, later folds may lose rank.
-Charge each potentially independent scalar response to the conservative cap
+The witness root commits to both coordinates before any PCS challenge.
+Every committed table defines a unique logical witness by the projection
+$A_{2j}-10^j A_{2j+1}$. Lift a logical claim weight $e_j$ to the pair
+$(e_j,-10^j e_j)$. Thus the mask contribution to the Boolean sum vanishes
+pairwise. Its contribution to the first round polynomial at $X$ is
 
 $$
-E=t_0 2^{k_0}+\sum_i s_{\mathrm{OOD},i}
- +\sum_{i>0} t_i 2^{k_i}
- +(d-1)\sum_i k_i+2^{n-\sum_i k_i}+c_{\rm piop}.
+\sum_j b_j e_j ((1-X)10^j+X)((1-X)-X10^j).
 $$
 
-The terms count initial coset elements, all OOD samples, later opened cosets,
-WHIR fold messages at constraint degree $d$, the entire final polynomial,
-and GKR / LogUp-GKR terminal claims. Count repeated draws even when they
-share an opening. The public setup contributes no private coordinates.
-Use $d=3$ and the provisional $c_{\rm piop}=64$ for the current schedules.
+The first challenge $\rho_{\rm zk}$ mixes these coordinates after the
+prover sends the masked round message. Subsequent folds propagate the
+same committed randomness. Private proofs abort on any fold coin 0 or 1.
+There is no separate mask opening. The first variable uses one of the
+scheduled folds. The code dimension, every RS domain and the final table
+double. Leaf widths and query counts stay fixed. The private setup requires
+its own root and frontier. Never open the same private commitment twice.
 
-| Profile | Initial | OOD | Later | Fold messages | Final | Terminal | Minimum $m$ |
+Charge the following conservative number of field elements, with
+$\nu_0=n+\mathrm{mode}$, $d=3$ and $c_{\rm piop}=64$ reserved for the
+enclosing argument.
+
+$$
+E=\sum_i t_i 2^{k_i}+\sum_i s_{\mathrm{OOD},i}
+ +(d-1)\sum_i k_i+2^{\nu_0-\sum_i k_i}+c_{\rm piop}.
+$$
+
+| Schedule | Initial | OOD | Later | Fold messages | Private final | Reserved | Private minimum |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| n14 | 144 | 1 | 256 | 14 | 128 | 64 | 607 |
-| n16 | 208 | 2 | 320 | 18 | 128 | 64 | 740 |
-| n18 | 216 | 2 | 624 | 22 | 128 | 64 | 1,056 |
-| n20 | 240 | 3 | 632 | 26 | 128 | 64 | 1,093 |
+| n14 | 144 | 1 | 256 | 14 | 256 | 64 | 735 |
+| n16 | 208 | 2 | 320 | 18 | 256 | 64 | 868 |
+| n18 | 216 | 2 | 624 | 22 | 256 | 64 | 1,184 |
+| n20 | 240 | 3 | 632 | 26 | 256 | 64 | 1,221 |
+| fast (tests only) | 32 | 2 | 40 | 18 | 256 | 64 | 412 |
 
-Require $m\ge E$ with $m$ measured **after** masking constraints. Equality
-suffices for a full-row-rank mask map with exactly $E$ rows. Dependent rows
-require the exact joint test in the [ZK gate](security-invariants.md#zero-knowledge).
-Increasing the count alone cannot correct a deficient span. Any additional
-private responses must be budgeted and checked before enabling the mode.
+Count repeated draws even when they share an opening. Require
+$N\ge\texttt{minDof}\ge E$ in private mode. The calculator checks the
+expanded dimension separately and generates `EXPANDED_MIN_BLINDING_DOF`.
+The unexpanded schedule uses `MIN_BLINDING_DOF` in its transcript.
+
+**Linear disclosure check.** For fixed public claims and verifier coins,
+differentiate all PCS field responses with respect to the independent
+masks. The initial derivative in column $j$ is $(10^j,1)$ at pair $j$
+and zero elsewhere. Propagate each column through the actual folds,
+sumcheck messages, OOD evaluations and final coefficients. Transform
+each unique opened coset to the invertible inverse-NTT basis
+$u_l=\sum_h A_{l+Bh}(x^B)^h$ for width $B$. Shift values are functions
+of these openings. On the last oracle omit $u_{B-1}$ per coset because
+its coefficient in the fold is the product of nonzero round coins and
+the final table fixes that fold. Omit the last $h(2)$ because the final
+inner product fixes it with coefficient $r(r-1)/2$. These omitted values
+are still transmitted and verified.
+
+If one parity slice of the weights vanishes then $h(0)$ is zero or the
+running claim. If both slices are nonzero and $W_1=cW_0$, then
+$h(2)=(2c-1)(2h(1)/c-h(0))$. Omit those determined rows from the check.
+Include additional initial mask blocks for sparse claims such as Boolean
+points.
+
+The prover checks full row rank of the remaining responses over $F$
+using a subset of mask columns. Full rank on a subset suffices for the
+whole map. Abort on failure, including degenerate claim batches for which
+this sufficient test fails. With fixed coins a surjective map of uniform masks
+gives a uniform linear view for every witness satisfying the public claims.
+The responses that were omitted from elimination are determined by this
+view and public information. See the [privacy limits](security-invariants.md#zero-knowledge)
+for commitments, adaptive histories and the enclosing PIOP.
+
+### WHIR transcript and compact proof
+
+All indices below start at zero. A table is simultaneously a Boolean
+evaluation table (low bit first) and the coefficient vector of
+$P(X)=\sum_l A_l X^l$. The caller binds the enclosing statement and
+protocol in a 32-byte `context`, supplies the previously fixed witness
+root, and pins the setup. For witness-only proofs use a zero setup root
+and zero setup values. The proof body excludes these external inputs.
+
+1. Compute `base = H(Init, parts)` with the eleven parts in order
+   `"whir/v1"`, context, logical log degree (u32), initial log inverse
+   rate (u32), the three bytes `[batchSize, 3, frontierDepth]`, minimum
+   DOF (u32), then five byte arrays for folds, domain shrinks, queries,
+   grinding bits and OOD counts. Use the seven-part mode initialization
+   above with stage and suite zero, setup root and the witness root as
+   the PCS statement. Absorb `point` and `values` at each claim index
+   (the latter is the ordered witness/setup pair). Draw `alpha` then
+   `beta` at round zero. Use $A+\alpha S$, claimed sum
+   $\sum_j\beta^j(y_j+\alpha y_{s,j})$ and weights
+   $\sum_j\beta^j\operatorname{eq}(z_j,\cdot)$ lifted as above.
+   Each bit contributes $z$ if set and $1-z$ otherwise.
+2. At iteration $i$, let $B=2^{k_i}$, $d_i=\nu_0+b_0-\sum_{a<i}\Delta_a$.
+   Commitments use tree ID $i$ (128 for setup). Leaf $j$ contains
+   $P_i(x\omega_{k_i}^l)$ in increasing $0\le l<B$, where
+   $x=2\omega_{d_i}^j$ and $0\le j<2^{d_i-k_i}$.
+   Send $k_i$ pairs $h(0),h(2)$, where $h(X)$ sums the products of
+   linearly interpolated adjacent table and weight pairs. Derive
+   $h(1)=\mathrm{claim}-h(0)$. Absorb each pair as `sc` at the global
+   fold index. Draw `fold` at that index (use `rho_zk` for private index
+   zero), update the claim to the quadratic interpolation $h(r)$, and
+   fold both tables by $(a,b)\mapsto (1-r)a+rb$.
+3. Unless last, send the next root and absorb `root` at $i+1$. Draw
+   `ood` at $i+1$ outside $H_{\nu_{i+1}}\cup 2H_{d_{i+1}}$, where
+   $\nu_{i+1}=\nu_i-k_i$. Send $P_{i+1}(z)$ and absorb `answer` at
+   $i+1$. All supported profiles use one sample. On the last iteration
+   instead send all $2^{\nu_M}$ coefficients, absorb `final` at $i$
+   and check their inner product with the fully folded weights against
+   the running claim.
+4. Send the eight-byte grinding nonce at $i$. Draw `query` at $i$ with
+   width $d_i-k_i$, preserving order and repetitions. Send the canonical
+   Merkle opening below, followed at $i=0$ in dual mode by the setup
+   opening at the same indices. Only setup paths may stop at depth 9.
+   Combine initial leaf values by $1,\alpha$. Invert each coset NTT
+   and fold the $B$ residues with this iteration's coins to obtain the
+   next polynomial's claimed value at $x^B$. On the last iteration
+   check each value directly by Horner evaluation.
+5. Otherwise absorb `shift` at $i$ with the folded values in draw order
+   and draw `gamma` at $i$. For the OOD pair followed by the shift
+   pairs $(x_j,v_j)$, add $\gamma^{j+1}v_j$ to the claim and
+   $\gamma^{j+1}x_j^l$ to weight slot $l$. Continue at step 2.
+   To evaluate a power weight at the terminal check, each later fold
+   multiplies it by $1-r+rx$ and replaces $x$ with $x^2$. Finish with
+   the final polynomial evaluated at the resulting point.
+
+Concatenate only the sent items, using 24-byte canonical fields, 32-byte
+digests and big-endian nonces. Reject any unread or missing bytes. For
+each tree the sibling count is the sum of twice the active parent count
+minus the active child count at each traversed level. No indices, challenges,
+lengths, flags or implicit padding are serialized. The bounded verifier
+supports 1–64 claims, 2–4 iterations, 1–4 folds and 1–32 draws per iteration,
+a final table of at most 256 elements and tree heights at most 32.
+Only pinned schedules are eligible for deployment.
+
+`N16WhirVerifier` fixes the schedule, mode and setup in the constructor.
+Zero setup root selects single-tree mode. Zero frontier address selects
+full paths. Otherwise deploy `STOP || frontier` and authenticate its
+level against the root at construction. Each proof checks the pinned
+code hash and reads only touched slots. The Rust verifier checks the
+entire supplied level against the root.
 
 ## Encoding and domain separation
 

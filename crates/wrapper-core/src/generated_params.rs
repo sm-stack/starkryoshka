@@ -6,6 +6,8 @@ pub mod n14 {
     pub const LOG_DEGREE: u32 = 14;
     /// Min blinding dof.
     pub const MIN_BLINDING_DOF: u32 = 607;
+    /// Expanded min blinding dof.
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 735;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 12;
     /// Jbr m.
@@ -34,6 +36,8 @@ pub mod n16 {
     pub const LOG_DEGREE: u32 = 16;
     /// Min blinding dof.
     pub const MIN_BLINDING_DOF: u32 = 740;
+    /// Expanded min blinding dof.
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 868;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 8;
     /// Jbr m.
@@ -62,6 +66,8 @@ pub mod n18 {
     pub const LOG_DEGREE: u32 = 18;
     /// Min blinding dof.
     pub const MIN_BLINDING_DOF: u32 = 1056;
+    /// Expanded min blinding dof.
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 1184;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 8;
     /// Jbr m.
@@ -90,6 +96,8 @@ pub mod n20 {
     pub const LOG_DEGREE: u32 = 20;
     /// Min blinding dof.
     pub const MIN_BLINDING_DOF: u32 = 1093;
+    /// Expanded min blinding dof.
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 1221;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 7;
     /// Jbr m.
@@ -119,6 +127,8 @@ pub mod fast {
     pub const LOG_DEGREE: u32 = 16;
     /// Min blinding dof.
     pub const MIN_BLINDING_DOF: u32 = 284;
+    /// Expanded min blinding dof.
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 412;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 8;
     /// Jbr m.

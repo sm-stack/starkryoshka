@@ -6,10 +6,13 @@ publish.workspace = true
 
 [features]
 default = []
-std = ["starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
-prover = ["std", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
+alloc = ["starkryoshka-merkle/alloc", "starkryoshka-field/alloc"]
+std = ["alloc", "starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
+prover = ["std", "dep:getrandom", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
 
 [dependencies]
+getrandom = { version = "0.3", optional = true }
+rayon = { version = "1.12", optional = true }
 starkryoshka-field.workspace = true
 starkryoshka-merkle.workspace = true
 starkryoshka-transcript.workspace = true

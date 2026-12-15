@@ -1,0 +1,236 @@
+use super::*;
+use starkryoshka_transcript::Keccak256Hasher as K;
+
+#[derive(Default)]
+struct Alternate(K);
+impl Hasher for Alternate {
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    fn finalize(mut self) -> Digest {
+        self.0.update(b"alternate suite");
+        self.0.finalize()
+    }
+}
+
+fn schedule(mode: WrapMode, batch_size: u8, frontier_depth: u8) -> WhirParams<'static> {
+    WhirParams {
+        log_degree: 10,
+        log_inv_rate: 2,
+        folding_factors: &[3, 3],
+        domain_shrink: &[2, 1],
+        num_queries: &[3, 2],
+        grinding_bits_queries: &[4, 3],
+        num_ood_samples: &[1],
+        batch_size,
+        constraint_degree: 3,
+        hash_size_bits: 256,
+        wrap_mode: mode,
+        frontier_depth,
+        min_zk_blinding_dof: 149,
+    }
+}
+fn exercise<H: Hasher>(params: WhirParams) -> Result<Digest> {
+    let table: Vec<_> = (0..1024).map(|i| Fp::from_u64(i * i + 7)).collect();
+    let setup: Vec<_> = (0..1024).map(|i| Fp::from_u64(i * 17 + 3)).collect();
+    let point: Vec<_> = (2..12).map(Fp::from_u64).collect();
+    let fixed = (params.batch_size == 2).then_some(setup.as_slice());
+    let claim = Claim {
+        point: &point,
+        value: evaluate(&table, &point)?,
+        setup: if let Some(data) = fixed {
+            evaluate(data, &point)?
+        } else {
+            Fp::ZERO
+        },
+    };
+    let committed = Committed::<H>::new(params, &table, fixed)?;
+    let (witness_root, setup_root) = committed.roots();
+    let frontier = committed.frontier()?;
+    let statement = Statement {
+        context: [7; 32],
+        setup_root,
+        witness_root,
+        claims: &[claim],
+    };
+    let proof = committed
+        .prove(statement.context, statement.claims)?
+        .encode();
+    let decoded = Proof::decode::<H>(params, statement, frontier.as_deref(), proof.clone())?;
+    assert_eq!(decoded.encode(), proof);
+    if params.batch_size == 1 && !params.zk() {
+        mutations::<H>(params, statement, &proof)?;
+    }
+    let wrong = Claim {
+        value: claim.value + Fp::ONE,
+        ..claim
+    };
+    assert!(
+        WhirVerifier::<H>::verify(
+            params,
+            Statement {
+                claims: &[wrong],
+                ..statement
+            },
+            frontier.as_deref(),
+            &proof
+        )
+        .is_err()
+    );
+    let other = if params.zk() {
+        WrapMode::NonZk
+    } else {
+        WrapMode::Zk
+    };
+    assert!(
+        WhirVerifier::<H>::verify(
+            WhirParams {
+                wrap_mode: other,
+                ..params
+            },
+            statement,
+            frontier.as_deref(),
+            &proof
+        )
+        .is_err()
+    );
+    if let Some(mut nodes) = frontier {
+        nodes[0][0] ^= 1;
+        assert!(WhirVerifier::<H>::verify(params, statement, Some(&nodes), &proof).is_err());
+    }
+    Ok(witness_root)
+}
+
+#[test]
+fn private_and_public_roundtrips() -> Result<()> {
+    for mode in [WrapMode::NonZk, WrapMode::Zk] {
+        for (batch, depth) in [(1, 0), (2, 0), (2, 9)] {
+            exercise::<K>(schedule(mode, batch, depth))?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn alternate_suite_and_fresh_masks() -> Result<()> {
+    let params = schedule(WrapMode::Zk, 2, 9);
+    assert_ne!(
+        exercise::<Alternate>(params)?,
+        exercise::<Alternate>(params)?
+    );
+    exercise::<Alternate>(schedule(WrapMode::NonZk, 2, 0))?;
+    Ok(())
+}
+#[test]
+fn invalid_schedules() {
+    let good = schedule(WrapMode::Zk, 2, 9);
+    for bad in [
+        WhirParams {
+            hash_size_bits: 200,
+            ..good
+        },
+        WhirParams {
+            min_zk_blinding_dof: 148,
+            ..good
+        },
+        WhirParams {
+            min_zk_blinding_dof: 1025,
+            ..good
+        },
+        WhirParams {
+            batch_size: 1,
+            ..good
+        },
+        WhirParams {
+            num_ood_samples: &[],
+            ..good
+        },
+        WhirParams {
+            grinding_bits_queries: &[8],
+            ..good
+        },
+        WhirParams {
+            num_queries: &[0, 2],
+            ..good
+        },
+        WhirParams {
+            num_queries: &[33, 2],
+            ..good
+        },
+        WhirParams {
+            domain_shrink: &[3, 1],
+            ..good
+        },
+        WhirParams {
+            folding_factors: &[5, 1],
+            ..good
+        },
+        WhirParams {
+            log_degree: u32::MAX,
+            ..good
+        },
+        WhirParams {
+            log_degree: 2,
+            ..good
+        },
+    ] {
+        assert_eq!(bad.validate(), Err(Error::Params));
+    }
+}
+
+#[test]
+fn private_boolean_claim() -> Result<()> {
+    let params = schedule(WrapMode::Zk, 1, 0);
+    let oracle = Committed::<K>::new(params, &vec![Fp::ONE; 1024], None)?;
+    let claim = Claim {
+        point: &[Fp::ZERO; 10],
+        value: Fp::ONE,
+        setup: Fp::ZERO,
+    };
+    let (witness_root, setup_root) = oracle.roots();
+    let statement = Statement {
+        context: [0; 32],
+        setup_root,
+        witness_root,
+        claims: &[claim],
+    };
+    let proof = oracle.prove(statement.context, statement.claims)?;
+    WhirVerifier::<K>::verify(params, statement, None, &proof.encode())?;
+    Ok(())
+}
+
+fn mutations<H: Hasher>(params: WhirParams, statement: Statement, proof: &[u8]) -> Result<()> {
+    let reject = |data: &[u8]| WhirVerifier::<H>::verify(params, statement, None, data);
+    // Two fold batches, one root and OOD. Locate the final table by
+    // replaying the first transcript to count its canonical siblings.
+    let mut st = start::<H>(params, statement)?;
+    let mut wire = verifier::Reader(proof);
+    wire.folds(&mut st, 0, &mut [Fp::ZERO; 3], false)?;
+    st.t.absorb_digest(b"root", 1, &wire.word()?)?;
+    let _ = ood(&mut st.t, 1, 7, 10)?;
+    st.t.absorb_field(b"answer", 1, wire.field()?)?;
+    st.t.verify_grinding(0, 4, u64::from_be_bytes(wire.word()?))?;
+    let q = Queries::sample(&mut st.t, params, 0)?;
+    let sibling = 208 + q.unique * 192;
+    let final_start = sibling + 32 * verifier::sibling_count(q.indices(), 9, 0) + 144;
+    for offset in [
+        23,
+        47,
+        144,
+        199,
+        207,
+        208,
+        sibling,
+        final_start + 23,
+        proof.len() - 1,
+    ] {
+        let mut bad = proof.to_vec();
+        bad[offset] ^= 1;
+        assert!(reject(&bad).is_err(), "offset {offset}");
+    }
+    let mut bad = proof.to_vec();
+    bad[..24].copy_from_slice(&starkryoshka_field::MODULUS_BE_BYTES);
+    assert_eq!(reject(&bad), Err(Error::Encoding));
+    assert!(reject(&proof[..proof.len() - 1]).is_err());
+    assert_eq!(reject(&[proof, &[0]].concat()), Err(Error::Encoding));
+    Ok(())
+}

@@ -40,3 +40,15 @@ def test_shifted_lagrange_openings():
     # A live table opening leaks even with three independent mask seeds.
     with pytest.raises(ValueError, match="span"):
         check_mask_rank([[1]], [[0, 0, 0]])
+
+
+@pytest.mark.parametrize("n,minimum", [(14, 735), (16, 868), (18, 1184), (20, 1221)])
+def test_expanded_whir(n, minimum):
+    profile = load_profiles()[f"n{n}_128bit_jbr.json"]
+    private = verify(profile, expanded=True)
+    assert private.whir.log_degrees[0] == n + 1
+    assert private.whir.log_domain_sizes[0] == n + 1 + profile.log_inv_rate
+    assert private.bits >= 128 and private.minimum >= 128 and private.oods_bits >= 128
+    assert zk_dof_requirement(private.whir, blinding_dof=2**n) == minimum
+    with pytest.raises(ValueError, match="insufficient"):
+        zk_dof_requirement(private.whir, blinding_dof=minimum - 1)

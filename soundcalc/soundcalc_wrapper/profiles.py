@@ -2,7 +2,7 @@
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -118,14 +118,15 @@ def analyze(profile, field=PROTH191):
     return Analysis(whir, errors, oods, piop, union)
 
 
-def verify(profile):
+def verify(profile, *, expanded=False):
     """Only production profiles can pass this entry point."""
     verify_field()
     if profile.insecure_test_only is not False:
         raise ValueError("insecure test profile forbidden in production")
     if profile.log_degree not in DEGREES:
         raise ValueError("unsupported circuit size")
-    result = analyze(profile)
+    # Private WHIR adds one low variable without changing the rate or fold schedule.
+    result = analyze(replace(profile, log_degree=profile.log_degree+1) if expanded else profile)
     if profile.grinding_bits_queries != [26] + [24] * (result.whir.config.num_iterations - 1):
         raise ValueError("production requires 26/24 query grinding")
     for key, error in {**result.errors, **result.piop}.items():

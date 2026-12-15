@@ -1,7 +1,7 @@
 # Security invariants
 
 These are acceptance criteria for the [Phase 0 design](phase0-spec.md).
-Phase 1B implements primitive parity. The complete wrapper and masking proof
+Phase 1C-1 implements standalone WHIR parity. The complete wrapper and masking proof
 remain release gates.
 
 ## Soundness and proof of work
@@ -77,12 +77,12 @@ under a different mode or the six-part primitive frame is allowed.
 Mode 0 offers no outer privacy guarantee. For mode 1 require the following
 before accepting a circuit.
 
-- Use the generated `MIN_BLINDING_DOF` for the verified schedule and
+- Use the generated `EXPANDED_MIN_BLINDING_DOF` for the verified schedule and
   `ZkBlindingBudget::new` on the independent WHIR mask dimension. Reject
   missing or undersized budgets. Recompute for the actual number of terminal
   claims, OOD points, folded queries, final coefficients and extra openings.
-  Reserve the independent sumcheck-mask basis separately. Never reuse masks.
-- Bind each sumcheck mask before the nonzero combination challenge. Enforce
+  Reserve masks for the enclosing PIOP separately. Never reuse masks.
+- Bind each enclosing sumcheck mask before the nonzero combination challenge. Enforce
   the zero Boolean sum and verify the combined terminal claim. Check
   commitment hiding, linkage and all auxiliary openings in the same view.
 - For fixed public inputs and every permitted adaptive history, build the
@@ -119,8 +119,19 @@ alone provides no statistical hiding theorem.
 Draw fresh independent masks for every proof from `OsRng` or its direct OS
 source `getrandom`. Sample 24 bytes, clear bit 191, and redraw on values
 $\ge p$. Fail closed on entropy failure. Never accept a seed or deterministic
-RNG in private proving. Parity fixtures contain public primitive inputs only.
+RNG in private proving. Private fixtures use synthetic public test tables
+and freeze one OS-random proof for reproducible verification.
 Keep secrets and masks out of logs and proof metadata.
+
+The [WHIR prover](../crates/whir/src/rank.rs) checks a sufficient
+full-row-rank condition for the PCS field responses for the realized
+coins. It can conservatively abort for degenerate points. The verifier
+checks the public budget and algebraic relations. It cannot enforce
+prover entropy or infer privacy from a valid proof. The public claims
+themselves are outside the hiding guarantee. A full statistical ZK
+claim still needs an analysis of Fiat–Shamir conditioning, abort
+probabilities, the nonlinear hash view and integration with GKR and
+LogUp-GKR. Do not treat the private profile as a certified ZK wrapper.
 
 ## Parity and release gates
 

@@ -63,7 +63,7 @@ contract Phase1BParityTest is Phase1BFixture {
         assert(F.cosetShiftAfterSquarings(type(uint32).max) == cases[4].shift);
     }
 
-    function testFuzzInverse(uint256 value) external pure {
+    function testFuzzInverse(uint256 value) external view {
         uint256 x = 1 + value % (F.P - 1);
         assert(F.mulMod(x, F.inv(x)) == 1);
     }

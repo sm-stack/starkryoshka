@@ -29,40 +29,30 @@ library Proth192 {
         assembly ("memory-safe") { result := mul(iszero(iszero(a)), sub(P, a)) }
     }
 
-    /// @dev A(k) = (x^3)^(2^k - 1). A(189)*x^2 = x^(P-2).
-    function inv(uint256 x) internal pure returns (uint256 result) {
+    error ModexpFailed();
+
+    /// @dev 24-byte operands and a 24-byte result at the modexp precompile.
+    function inv(uint256 x) internal view returns (uint256 result) {
         if (x == 0) revert ZeroInverse();
+        if (x >= P) revert NonCanonical();
+        bool ok;
         assembly ("memory-safe") {
-            function sq3(v, p) -> r {
-                r := mulmod(v, v, p)
-                r := mulmod(r, r, p)
-                r := mulmod(r, r, p)
-            }
-            function sq7(v, p) -> r {
-                r := sq3(sq3(v, p), p)
-                r := mulmod(r, r, p)
-            }
-            function sq14(v, p) -> r { r := sq7(sq7(v, p), p) }
-            function sq28(v, p) -> r { r := sq14(sq14(v, p), p) }
-            function sq63(v, p) -> r { r := sq7(sq28(sq28(v, p), p), p) }
-            let x2 := mulmod(x, x, P)
-            let a1 := mulmod(x2, x, P)
-            let a2 := mulmod(mulmod(a1, a1, P), a1, P)
-            let a3 := mulmod(mulmod(a2, a2, P), a1, P)
-            let a6 := mulmod(sq3(a3, P), a3, P)
-            let a7 := mulmod(mulmod(a6, a6, P), a1, P)
-            let a14 := mulmod(sq7(a7, P), a7, P)
-            let a28 := mulmod(sq14(a14, P), a14, P)
-            let a56 := mulmod(sq28(a28, P), a28, P)
-            let a63 := mulmod(sq7(a56, P), a7, P)
-            let a126 := mulmod(sq63(a63, P), a63, P)
-            let a189 := mulmod(sq63(a126, P), a63, P)
-            result := mulmod(a189, x2, P)
+            let ptr := mload(0x40)
+            mstore(ptr, 24)
+            mstore(add(ptr, 32), 24)
+            mstore(add(ptr, 64), 24)
+            mstore(add(ptr, 96), shl(64, x))
+            mstore(add(ptr, 120), shl(64, sub(P, 2)))
+            mstore(add(ptr, 144), shl(64, P))
+            ok := staticcall(gas(), 5, ptr, 168, 0, 24)
+            ok := and(ok, eq(returndatasize(), 24))
+            result := shr(64, mload(0))
         }
+        if (!ok) revert ModexpFailed();
     }
 
     /// @dev Return a fresh array, reusing its slots for prefix products.
-    function batchInv(uint256[] memory values) internal pure returns (uint256[] memory out) {
+    function batchInv(uint256[] memory values) internal view returns (uint256[] memory out) {
         uint256 n = values.length;
         out = new uint256[](n);
         if (n == 0) return out;

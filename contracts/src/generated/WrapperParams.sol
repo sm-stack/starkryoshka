@@ -5,6 +5,7 @@ pragma solidity 0.8.28;
 library WrapperParams {
     uint32 internal constant N14_LOG_DEGREE = 14;
     uint32 internal constant N14_MIN_BLINDING_DOF = 607;
+    uint32 internal constant N14_EXPANDED_MIN_BLINDING_DOF = 735;
     uint32 internal constant N14_LOG_INV_RATE = 12;
     uint32 internal constant N14_JBR_M = 5;
     uint32 internal constant N14_HASH_SIZE_BITS = 256;
@@ -18,6 +19,7 @@ library WrapperParams {
 
     uint32 internal constant N16_LOG_DEGREE = 16;
     uint32 internal constant N16_MIN_BLINDING_DOF = 740;
+    uint32 internal constant N16_EXPANDED_MIN_BLINDING_DOF = 868;
     uint32 internal constant N16_LOG_INV_RATE = 8;
     uint32 internal constant N16_JBR_M = 15;
     uint32 internal constant N16_HASH_SIZE_BITS = 256;
@@ -31,6 +33,7 @@ library WrapperParams {
 
     uint32 internal constant N18_LOG_DEGREE = 18;
     uint32 internal constant N18_MIN_BLINDING_DOF = 1056;
+    uint32 internal constant N18_EXPANDED_MIN_BLINDING_DOF = 1184;
     uint32 internal constant N18_LOG_INV_RATE = 8;
     uint32 internal constant N18_JBR_M = 8;
     uint32 internal constant N18_HASH_SIZE_BITS = 256;
@@ -44,6 +47,7 @@ library WrapperParams {
 
     uint32 internal constant N20_LOG_DEGREE = 20;
     uint32 internal constant N20_MIN_BLINDING_DOF = 1093;
+    uint32 internal constant N20_EXPANDED_MIN_BLINDING_DOF = 1221;
     uint32 internal constant N20_LOG_INV_RATE = 7;
     uint32 internal constant N20_JBR_M = 10;
     uint32 internal constant N20_HASH_SIZE_BITS = 256;
