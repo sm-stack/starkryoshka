@@ -7,7 +7,7 @@ publish.workspace = true
 [features]
 default = []
 std = ["starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
-prover = ["std"]
+prover = ["std", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
 
 [dependencies]
 starkryoshka-field.workspace = true

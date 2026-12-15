@@ -51,8 +51,8 @@ def test_gas_formulas_and_choice():
     assert FRONTIER_BYTES == 16384
     assert FRONTIER_BYTES <= 24576
     assert memory_cost(1024) == 5120
-    assert keccak(4, 4, 32, 32) == 30 + 6 * 3
-    assert keccak(4, 8, 8 * 24) == 30 + 6 * 7
+    assert keccak(1, 4, 32, 32) == 30 + 6 * 3
+    assert keccak(1, 8, 8 * 24) == 30 + 6 * 7
     chosen = estimate(verify(N14).whir)
     alternative = estimate(verify(PROFILES["comparison/n14_b10.json"]).whir)
     assert chosen.l1_gas < alternative.l1_gas

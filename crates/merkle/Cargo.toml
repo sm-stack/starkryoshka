@@ -6,7 +6,12 @@ publish.workspace = true
 
 [features]
 default = []
-std = ["starkryoshka-transcript/std"]
+alloc = ["starkryoshka-transcript/alloc"]
+std = ["alloc", "starkryoshka-transcript/std"]
+prover = ["std", "starkryoshka-transcript/prover"]
+
+[dev-dependencies]
+hex-literal.workspace = true
 
 [dependencies]
 starkryoshka-transcript.workspace = true

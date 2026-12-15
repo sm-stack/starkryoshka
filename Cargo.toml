@@ -19,6 +19,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+tiny-keccak = { version = "2.0.2", default-features = false, features = ["keccak"] }
+hex-literal = "1.1"
 starkryoshka-field = { path = "crates/field", default-features = false }
 starkryoshka-transcript = { path = "crates/transcript", default-features = false }
 starkryoshka-merkle = { path = "crates/merkle", default-features = false }

@@ -58,7 +58,8 @@ The L1 model uses 24-byte elements, 32-byte digests, one 8-byte nonce per
 nonzero grinding step and the PIOP budget above. Two separate initial trees
 share query indices. The setup root is pinned and its paths stop at level 9.
 The single-tree comparison omits setup openings. Later rounds use one tree.
-Each query carries its leaf even on a repeated draw. Sibling hashes are shared.
+The model budgets a leaf per draw, conservatively counting repeats. The wire
+format shares both the payload and authentication path of a repeated index.
 Expected sizes use independent uniform draws with replacement and round
 sibling bits up per tree, then the total to bytes. Worst sizes maximize the
 sibling sum over spread paths. Level-9 savings compare against a full setup tree.

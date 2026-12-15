@@ -9,6 +9,7 @@ check:
 
 test:
 	cargo test --workspace
+	cargo test --workspace --all-features
 
 lint:
 	cargo fmt --all -- --check

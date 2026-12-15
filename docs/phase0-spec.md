@@ -71,8 +71,10 @@ An assigned ID alone does not enable an adapter.
 4. `wrapper-core` coordinates the same statement and checks in Rust as the
    Solidity/Yul verifier. The CLI and circuit construction run on the host.
    Field, transcript, Merkle, WHIR, GKR, wrapper core and common adapter types
-   default to `no_std`. Field allocation is opt-in. The WHIR, GKR and wrapper
-   `prover` features enable `std` and the wrapper forwards them to both protocols.
+   default to `no_std`. The Merkle verifier needs one caller-owned scratch
+   slot per unique leaf. The `alloc` feature adds tree construction and
+   allocating verification helpers. The `prover` feature enables `std` and
+   nonce search through WHIR's transcript dependency.
 
 ## Encoding and domain separation
 
@@ -83,8 +85,9 @@ values internal. Digests are exactly 32 bytes and never pass through a field
 reduction for storage or equality.
 
 `transcript` owns `Digest = [u8; 32]`, `Domain` and `Hasher`.
-`Transcript<H>`, `MerkleVerifier<H>` and `WhirVerifier<H>` use the same
-$H$ within a stage. The verifier fixes the suite. For the initial suite,
+`Transcript<H>`, `MerkleTree<H>`, `MerkleMultiProof<H>`, `MerkleVerifier<H>`
+and `WhirVerifier<H>` use the same $H$ within a stage. The verifier fixes
+the suite. For the initial suite,
 `H(tag, parts)` hashes the following concatenation with Ethereum Keccak-256.
 All counts and lengths are unsigned big-endian 32-bit integers. Reject overflow.
 
@@ -101,27 +104,83 @@ tag:u8 || count:u32 || (length_in_bytes:u32 || part_bytes)*
 | `05` | `Node` | tree ID, parent depth, left digest, right digest |
 | `06` | `Grind` | prior state, round, nonce |
 
-Tags are hexadecimal. Stage and suite IDs are one byte each (both zero for
-the initial single-stage Keccak suite). Use big-endian u32 for rounds, depths
-and draw/retry counters. Nonces and leaf indices use 8-byte big-endian `u64`.
+Tags are hexadecimal. Stage, suite and tree IDs are one byte each. The
+initial single-stage Keccak suite uses stage and suite zero. Use big-endian
+`u32` for rounds, depths and draw/retry counters. Nonces and leaf indices
+use 8-byte big-endian `u64`.
 Leaf indices must be below $2^{32}$. Check part counts and sizes before hashing.
 The parameter digest binds the circuit, mode, tree IDs, labels, message order,
 domain sizes and proof schedule. Freeze this registry with each parameter set.
-Start with `Init` and replace the state with each `Absorb` or accepted
-`Challenge` digest. Start retries at zero. For field draws, read the first
-24 digest bytes, clear the high bit and retry if the candidate is outside
-the permitted set. For $2^k$ positions take the first $k$ bits, MSB first.
-Absorb a valid grinding nonce before deriving the protected queries.
+
+### Transcript transitions
+
+Start with the full `Init` digest. Each successful operation replaces the
+state with its full digest. Labels are exact byte strings without terminators.
+For `Absorb`, a vector of fields is one message of $24m$ bytes for $m$ fields
+in order, with no inner lengths. An empty vector is one empty message.
+
+- **Bytes and fields.** Start each call with draw index 0 and retry index 0.
+  A byte challenge accepts all 32 bytes immediately. For a field challenge,
+  read the first 24 bytes as big-endian and clear bit 191. If the result is
+  $\ge p$ or fails the prescribed filter (e.g. OODS exclusion), increment
+  only the retry index and hash again against the unchanged state. Reject
+  counter overflow. Commit the accepted digest with its original high bit
+  and all eight trailing bytes intact.
+- **Grinding.** Compute `G = H(Grind, [state, round, nonce])`. Require
+  $0 \le w \le 256$ and the first $w$ bits of $G$ zero, MSB first.
+  Failure leaves the state unchanged. On success set `state = G` directly
+  before drawing queries. There is no additional `Absorb`. An explicit
+  zero-bit check still binds the nonce. A schedule omitting a grinding
+  step sends no nonce and makes no transition.
+- **Indices.** For a batch of $q$ draws ($q$ fits u32), use draw indices
+  $0,\ldots,q-1$, retry 0, the same label and round, and the state from
+  the preceding transition. Each draw accepts one digest and returns its
+  first $k$ bits as an unsigned big-endian index, equivalently
+  `shr(sub(256, k), digest)` in Yul. The sampler supports $0 \le k \le 64$.
+  Width 0 still advances the state and returns zero. An empty batch leaves
+  it unchanged. Draw **with replacement** and preserve order and
+  multiplicities for WHIR. Sort and deduplicate only the indices used for
+  Merkle authentication.
+
+### Canonical Merkle openings
+
+Use a complete binary tree of height $0 \le h \le 32$. Number each level
+from zero, left to right. Leaves have depth $h$ and the root has depth 0.
+The verifier derives a nonempty, strictly increasing list of leaf indices
+below $2^h$. Supply exactly one canonical payload per distinct index in
+that order, then the sibling stream of raw 32-byte digests. The schedule
+fixes payload widths. No direction flags, indices or per-level counts are
+needed on the wire.
+
+1. Hash the opened leaves into an ascending queue of (position, digest) pairs.
+2. At depth $d$, scan left to right. If the next two positions are an even
+   $i$ and $i+1$, consume both children without reading a sibling. Otherwise
+   consume one child $i$ and the next proof digest at position `i XOR 1`.
+   The even position is always the left child.
+3. Emit one parent per pair at position $\lfloor i/2\rfloor$ using
+   `Node` with absolute parent depth $d-1$. Finish the level before
+   processing any parent. Stop at depth 0 for a root or the pinned depth
+   for a frontier. Reject missing or trailing siblings and partial bytes.
+   Compare every remaining digest with its trusted entry in ascending order.
+
+For example, opening leaves `[0, 1, 6]` at height 3 requires exactly
+`(depth, position) = [(3, 7), (2, 1), (2, 2)]`. The
+[Merkle vectors](../crates/merkle/src/tests.rs) and
+[transcript vectors](../crates/transcript/src/tests.rs) pin Ethereum Keccak
+outputs for Solidity parity.
 
 ## Setup frontier
 
 For the binary tree of fixed setup data, number the root at depth 0.
 Store level 9 in left-to-right order in a dedicated L1 data contract.
+Concatenate the digests unchanged, with entry $j$ at payload offset $32j$.
 The payload is $2^9=512$ nodes × 32 bytes = **16,384 B**, below EIP-170's
 24,576 B limit. Verify the reconstructed root against the pinned setup root
 and bind the deployed code hash and payload offset. For a tree of height
 $h \ge 9$, leaf $i$ authenticates through $h-9$ siblings to frontier entry
-$\lfloor i/2^{h-9}\rfloor$. This optimization applies only to fixed setup
+$\lfloor i/2^{h-9}\rfloor$. For multiple leaves, omit exactly the sibling
+stream that would authenticate the distinct touched frontier positions
+through the top nine levels. This optimization applies only to fixed setup
 data. Witness trees still authenticate to their transcript-bound roots.
 
 ## Milestones

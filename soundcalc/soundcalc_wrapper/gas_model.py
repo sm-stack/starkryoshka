@@ -91,12 +91,12 @@ def estimate(whir):
 
     leaf_gas = node_count = pairs = index_ops = 0
     for i, (height, q, block) in enumerate(trees(whir)):
-        # Four-byte tree IDs. Bound path hashing by counting unshared paths.
-        leaf_gas += q * keccak(4, 8, block * 24) * (2 if i == 0 else 1)
+        # One-byte tree IDs. Bound path hashing by counting unshared paths.
+        leaf_gas += q * keccak(1, 8, block * 24) * (2 if i == 0 else 1)
         node_count += q * (height + (height - FRONTIER if i == 0 else 0))
         pairs += q * (block - 1)
         index_ops += 2 * height * q
-    node_gas = node_count * keccak(4, 4, 32, 32)
+    node_gas = node_count * keccak(1, 4, 32, 32)
 
     folds = sum(c.folding_factors)
     oods = sum(c.num_ood_samples)
@@ -105,7 +105,7 @@ def estimate(whir):
     draws = 8 * (folds + oods + PIOP_ROUNDS + PIOP_CLAIMS + 3 * c.num_iterations) + queries
     transcript = keccak(len("starkryoshka/v1"), 1, 1, 32, 32, 65)
     transcript += draws * keccak(32, 16, 4, 4, 4)
-    transcript += proof.nonces * (keccak(32, 4, 8) + keccak(32, 16, 4, 8))
+    transcript += proof.nonces * keccak(32, 4, 8)
     transcript += c.num_iterations * keccak(32, 16, 4, 32)
     transcript += folds * keccak(32, 16, 4, 24 * (c.constraint_degree - 1))
     transcript += PIOP_ROUNDS * keccak(32, 16, 4, 3 * 24)

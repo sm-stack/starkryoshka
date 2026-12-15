@@ -2,6 +2,8 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use core::marker::PhantomData;
+use starkryoshka_field::{FIELD_BYTES, Proth191};
+use tiny_keccak::{Hasher as _, Keccak};
 
 /// Full commitment or transcript digest.
 pub type Digest = [u8; 32];
@@ -24,29 +26,357 @@ pub enum Domain {
     Grind = 0x06,
 }
 
-/// Hash suite selected by the protocol version.
-pub trait Hasher {
-    /// Hash the domain and length-framed parts as specified in docs/phase0-spec.md.
-    fn hash(domain: Domain, parts: &[&[u8]]) -> Digest;
+/// A wire limit, sampling limit or proof-of-work check failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranscriptError {
+    /// A part count or byte length exceeds the u32 framing limit.
+    FrameOverflow,
+    /// The requested indices do not fit in u64.
+    InvalidDomainSize,
+    /// A draw count or retry counter would overflow u32.
+    CounterOverflow,
+    /// A digest contains only 256 bits.
+    InvalidDifficulty,
+    /// The nonce does not meet the required difficulty.
+    InvalidNonce,
+    /// The prover tried every u64 nonce.
+    #[cfg(feature = "prover")]
+    NonceExhausted,
 }
 
-/// Fiat–Shamir transcript placeholder parameterized by the hash suite.
-pub struct Transcript<H: Hasher>(PhantomData<H>);
-
-#[cfg(test)]
-mod tests {
-    use super::Domain;
-
-    #[test]
-    fn domain_tags_match_phase_zero() {
-        let tags = [
-            Domain::Init,
-            Domain::Absorb,
-            Domain::Challenge,
-            Domain::Leaf,
-            Domain::Node,
-            Domain::Grind,
-        ];
-        assert_eq!(tags.map(|tag| tag as u8), [1, 2, 3, 4, 5, 6]);
+impl core::fmt::Display for TranscriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::FrameOverflow => "frame count or length exceeds u32",
+            Self::InvalidDomainSize => "query width exceeds 64 bits",
+            Self::CounterOverflow => "draw or retry counter overflow",
+            Self::InvalidDifficulty => "grinding difficulty exceeds 256 bits",
+            Self::InvalidNonce => "nonce fails the grinding check",
+            #[cfg(feature = "prover")]
+            Self::NonceExhausted => "no valid u64 nonce",
+        })
     }
 }
+
+impl core::error::Error for TranscriptError {}
+
+/// A streaming hash suite. Default constructs a fresh, empty hash.
+/// Splitting a byte string across updates must leave the digest unchanged.
+pub trait Hasher: Default {
+    /// Append raw bytes, without padding or framing this chunk.
+    fn update(&mut self, bytes: &[u8]);
+    /// Finish the stream and return the full digest.
+    fn finalize(self) -> Digest;
+
+    /// Hash the domain and the ordered, length-framed parts.
+    ///
+    /// # Errors
+    /// Returns a framing error if the part count or a length exceeds u32.
+    fn hash(domain: Domain, parts: &[&[u8]]) -> Result<Digest, TranscriptError> {
+        Ok(frame::<Self>(domain, parts, None)?.finalize())
+    }
+}
+
+/// Ethereum Keccak-256 with the original Keccak padding.
+pub struct Keccak256Hasher(Keccak);
+
+impl Default for Keccak256Hasher {
+    fn default() -> Self {
+        Self(Keccak::v256())
+    }
+}
+
+impl Hasher for Keccak256Hasher {
+    fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finalize(self) -> Digest {
+        let mut digest = [0; 32];
+        self.0.finalize(&mut digest);
+        digest
+    }
+}
+
+fn size(n: usize) -> Result<u32, TranscriptError> {
+    n.try_into().map_err(|_| TranscriptError::FrameOverflow)
+}
+
+// A final part of known length can be streamed without a contiguous buffer.
+fn frame<H: Hasher>(
+    domain: Domain,
+    parts: &[&[u8]],
+    tail_len: Option<u32>,
+) -> Result<H, TranscriptError> {
+    let count = size(parts.len())?
+        .checked_add(u32::from(tail_len.is_some()))
+        .ok_or(TranscriptError::FrameOverflow)?;
+    for part in parts {
+        size(part.len())?;
+    }
+    let mut h = H::default();
+    h.update(&[domain as u8]);
+    h.update(&count.to_be_bytes());
+    for part in parts {
+        h.update(&size(part.len())?.to_be_bytes());
+        h.update(part);
+    }
+    if let Some(len) = tail_len {
+        h.update(&len.to_be_bytes());
+    }
+    Ok(h)
+}
+
+/// A Fiat–Shamir state bound to one hash suite and public statement.
+pub struct Transcript<H: Hasher> {
+    state: Digest,
+    suite: PhantomData<H>,
+}
+
+impl<H: Hasher> Transcript<H> {
+    /// Bind the protocol version, suite, schedule, setup and public statement.
+    ///
+    /// # Errors
+    /// Returns a framing error for an oversized statement.
+    pub fn init(
+        stage_id: u8,
+        suite_id: u8,
+        param_digest: Digest,
+        setup_root: Digest,
+        statement: &[u8],
+    ) -> Result<Self, TranscriptError> {
+        let state = H::hash(
+            Domain::Init,
+            &[
+                b"starkryoshka/v1",
+                &[stage_id],
+                &[suite_id],
+                &param_digest,
+                &setup_root,
+                statement,
+            ],
+        )?;
+        Ok(Self {
+            state,
+            suite: PhantomData,
+        })
+    }
+
+    /// Full digest of the most recent accepted transition.
+    #[must_use]
+    pub const fn state(&self) -> Digest {
+        self.state
+    }
+
+    /// Append a single labeled message.
+    ///
+    /// # Errors
+    /// Returns a framing error for an oversized label or message.
+    pub fn absorb(
+        &mut self,
+        label: &[u8],
+        round: u32,
+        message: &[u8],
+    ) -> Result<(), TranscriptError> {
+        self.state = H::hash(
+            Domain::Absorb,
+            &[&self.state, label, &round.to_be_bytes(), message],
+        )?;
+        Ok(())
+    }
+
+    /// Append one canonical field encoding.
+    ///
+    /// # Errors
+    /// Returns a framing error for an oversized label.
+    pub fn absorb_field(
+        &mut self,
+        label: &[u8],
+        round: u32,
+        value: Proth191,
+    ) -> Result<(), TranscriptError> {
+        self.absorb(label, round, &value.to_be_bytes())
+    }
+
+    /// Append concatenated canonical field encodings as one message.
+    ///
+    /// # Errors
+    /// Returns a framing error for an oversized label or encoded message.
+    pub fn absorb_fields(
+        &mut self,
+        label: &[u8],
+        round: u32,
+        values: &[Proth191],
+    ) -> Result<(), TranscriptError> {
+        let len = size(
+            values
+                .len()
+                .checked_mul(FIELD_BYTES)
+                .ok_or(TranscriptError::FrameOverflow)?,
+        )?;
+        let mut h = frame::<H>(
+            Domain::Absorb,
+            &[&self.state, label, &round.to_be_bytes()],
+            Some(len),
+        )?;
+        for value in values {
+            h.update(&value.to_be_bytes());
+        }
+        self.state = h.finalize();
+        Ok(())
+    }
+
+    /// Append one full digest.
+    ///
+    /// # Errors
+    /// Returns a framing error for an oversized label.
+    pub fn absorb_digest(
+        &mut self,
+        label: &[u8],
+        round: u32,
+        digest: &Digest,
+    ) -> Result<(), TranscriptError> {
+        self.absorb(label, round, digest)
+    }
+
+    fn draw(
+        &self,
+        label: &[u8],
+        round: u32,
+        draw: u32,
+        retry: u32,
+    ) -> Result<Digest, TranscriptError> {
+        H::hash(
+            Domain::Challenge,
+            &[
+                &self.state,
+                label,
+                &round.to_be_bytes(),
+                &draw.to_be_bytes(),
+                &retry.to_be_bytes(),
+            ],
+        )
+    }
+
+    /// Draw a full digest and advance the state.
+    ///
+    /// # Errors
+    /// Returns a framing error for an oversized label.
+    pub fn challenge_bytes(&mut self, label: &[u8], round: u32) -> Result<Digest, TranscriptError> {
+        self.state = self.draw(label, round, 0, 0)?;
+        Ok(self.state)
+    }
+
+    /// Draw an unbiased field element by rejection sampling.
+    ///
+    /// # Errors
+    /// Fails on label or retry overflow.
+    pub fn challenge_field(
+        &mut self,
+        label: &[u8],
+        round: u32,
+    ) -> Result<Proth191, TranscriptError> {
+        self.challenge_field_with_filter(label, round, |_| true)
+    }
+
+    /// Draw from the subset accepted by a deterministic protocol predicate.
+    /// Rejections change only the retry counter. The predicate must admit
+    /// enough values for rejection sampling to terminate efficiently.
+    ///
+    /// # Errors
+    /// Fails on label or retry overflow.
+    pub fn challenge_field_with_filter<F: Fn(Proth191) -> bool>(
+        &mut self,
+        label: &[u8],
+        round: u32,
+        accept: F,
+    ) -> Result<Proth191, TranscriptError> {
+        let mut retry = 0_u32;
+        loop {
+            let digest = self.draw(label, round, 0, retry)?;
+            if let Some(x) = Proth191::from_transcript_sample(&digest).filter(|&x| accept(x)) {
+                self.state = digest;
+                return Ok(x);
+            }
+            retry = retry
+                .checked_add(1)
+                .ok_or(TranscriptError::CounterOverflow)?;
+        }
+    }
+
+    /// Draw with replacement, taking the high bits of each successive digest.
+    /// Each output advances the state, even for a singleton domain.
+    ///
+    /// # Errors
+    /// Rejects widths above 64, counts above u32 and oversized labels.
+    pub fn challenge_indices(
+        &mut self,
+        label: &[u8],
+        round: u32,
+        log_domain_size: u32,
+        out: &mut [u64],
+    ) -> Result<(), TranscriptError> {
+        if log_domain_size > 64 {
+            return Err(TranscriptError::InvalidDomainSize);
+        }
+        size(label.len())?;
+        let count = u32::try_from(out.len()).map_err(|_| TranscriptError::CounterOverflow)?;
+        for (draw, index) in (0..count).zip(out) {
+            self.state = self.draw(label, round, draw, 0)?;
+            let mut high = [0; 8];
+            high.copy_from_slice(&self.state[..8]);
+            *index = u64::from_be_bytes(high).unbounded_shr(64 - log_domain_size);
+        }
+        Ok(())
+    }
+
+    /// Check the leading zero bits and bind the accepted nonce before queries.
+    ///
+    /// # Errors
+    /// Rejects difficulty above 256 or an invalid nonce without advancing.
+    pub fn verify_grinding(
+        &mut self,
+        round: u32,
+        pow_bits: u32,
+        nonce: u64,
+    ) -> Result<(), TranscriptError> {
+        if pow_bits > 256 {
+            return Err(TranscriptError::InvalidDifficulty);
+        }
+        let digest = H::hash(
+            Domain::Grind,
+            &[&self.state, &round.to_be_bytes(), &nonce.to_be_bytes()],
+        )?;
+        let mut leading = 0;
+        for byte in digest {
+            leading += byte.leading_zeros();
+            if byte != 0 {
+                break;
+            }
+        }
+        if leading < pow_bits {
+            return Err(TranscriptError::InvalidNonce);
+        }
+        self.state = digest;
+        Ok(())
+    }
+
+    /// Search in ascending nonce order and advance exactly as the verifier does.
+    ///
+    /// # Errors
+    /// Rejects difficulty above 256 or exhaustion of the nonce space.
+    #[cfg(feature = "prover")]
+    pub fn grind(&mut self, round: u32, pow_bits: u32) -> Result<u64, TranscriptError> {
+        for nonce in 0..=u64::MAX {
+            match self.verify_grinding(round, pow_bits, nonce) {
+                Ok(()) => return Ok(nonce),
+                Err(TranscriptError::InvalidNonce) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(TranscriptError::NonceExhausted)
+    }
+}
+
+#[cfg(test)]
+mod tests;
