@@ -12,9 +12,17 @@ std = [
     "starkryoshka-transcript/std",
     "starkryoshka-whir/std",
 ]
-prover = ["std", "starkryoshka-gkr/prover", "starkryoshka-whir/prover"]
+prover = [
+    "std",
+    "dep:getrandom",
+    "dep:starkryoshka-field",
+    "starkryoshka-gkr/prover",
+    "starkryoshka-whir/prover",
+]
 
 [dependencies]
+getrandom = { version = "0.3", optional = true }
+starkryoshka-field = { workspace = true, optional = true }
 starkryoshka-adapter-common.workspace = true
 starkryoshka-gkr.workspace = true
 starkryoshka-whir.workspace = true

@@ -29,6 +29,8 @@ pub enum Domain {
 /// A wire limit, sampling limit or proof-of-work check failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TranscriptError {
+    /// Unsupported wrapper privacy mode.
+    InvalidMode,
     /// A part count or byte length exceeds the u32 framing limit.
     FrameOverflow,
     /// The requested indices do not fit in u64.
@@ -47,6 +49,7 @@ pub enum TranscriptError {
 impl core::fmt::Display for TranscriptError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::InvalidMode => "unknown wrap mode",
             Self::FrameOverflow => "frame count or length exceeds u32",
             Self::InvalidDomainSize => "query width exceeds 64 bits",
             Self::CounterOverflow => "draw or retry counter overflow",
@@ -151,6 +154,40 @@ impl<H: Hasher> Transcript<H> {
                 b"starkryoshka/v1",
                 &[stage_id],
                 &[suite_id],
+                &param_digest,
+                &setup_root,
+                statement,
+            ],
+        )?;
+        Ok(Self {
+            state,
+            suite: PhantomData,
+        })
+    }
+
+    /// Initialize the seven-part wrapper frame with a mode-bound parameter digest.
+    /// The six-part [`Self::init`] is the original primitive vector format.
+    ///
+    /// # Errors
+    /// Rejects unsupported modes or oversized statements.
+    pub fn init_with_mode(
+        stage_id: u8,
+        suite_id: u8,
+        mode: u8,
+        param_digest: Digest,
+        setup_root: Digest,
+        statement: &[u8],
+    ) -> Result<Self, TranscriptError> {
+        if mode > 1 {
+            return Err(TranscriptError::InvalidMode);
+        }
+        let state = H::hash(
+            Domain::Init,
+            &[
+                b"starkryoshka/v1",
+                &[stage_id],
+                &[suite_id],
+                &[mode],
                 &param_digest,
                 &setup_root,
                 statement,

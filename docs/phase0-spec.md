@@ -76,6 +76,108 @@ An assigned ID alone does not enable an adapter.
    allocating verification helpers. The `prover` feature enables `std` and
    nonce search through WHIR's transcript dependency.
 
+## Dual wrap mode
+
+The verifier pins a mode for each parameter set. The 65-byte public statement
+and external ABI stay unchanged. A proof cannot downgrade a private circuit.
+
+| Mode byte | Policy | Intended use |
+| --- | --- | --- |
+| `00` (`NonZk`) | No wrapper hiding claim | Public validity or an already hiding inner proof, e.g. a suitably configured RISC Zero succinct proof or Airbender ZK compression exit |
+| `01` (`Zk`) | Private inner proof, target statistical distance at most $2^{-128}$ | Non-hiding inputs such as ZisK `vadcop_final` or SP1 `shrink` |
+
+Confirm the inner verifier and privacy configuration for each adapter. Reject
+other mode bytes. The Phase 1B foundation provides binding, sizing and entropy
+checks. Private proving requires the [release gates](security-invariants.md#zero-knowledge).
+
+Let `base` be the trusted 32-byte digest of the versioned circuit, adapter,
+schedule, labels, tree identifiers, masking basis and budget. Using the
+framing below, compute
+`param_digest = H(Init, [ASCII "starkryoshka/params/v1", base, mode])`.
+Initialize with the **seven** parts in the table, including the mode again.
+The three-part and seven-part frames have different counts and protocol
+strings. Use Rust `WrapMode::init` and Solidity `Transcript.initWithMode`.
+The original six-part `init` (omitting mode) remains only for Phase 1A
+primitive vectors. Never try that format as a fallback.
+
+### Masked sumcheck
+
+For each sumcheck over $\ell$ Boolean variables with individual degrees
+$d_i\ge1$, draw independent uniform $a_{ij}\in F$ for $1\le j\le d_i$.
+Use a fresh mask for each instance, including lookup reductions.
+
+$$
+g_i(X)=\sum_{j=1}^{d_i}a_{ij}(X^j-1/2),\qquad
+g_{\rm mask}(X)=\sum_{i=1}^{\ell}g_i(X_i).
+$$
+
+Each $g_i(0)+g_i(1)=0$, so the Boolean sum of the mask is zero. Commit
+to the mask coefficients with a hiding, binding commitment and absorb the
+commitment with label `zk/mask` and the scheduled instance number. After the
+witness and mask are fixed, draw $\rho_{\rm zk}\in F^*$ with label `zk/rho`
+and the same number, retrying zero. Run sumcheck on
+$f+\rho_{\rm zk}g_{\rm mask}$ with the original claimed sum. At round $i$
+the added polynomial is
+$\rho_{\rm zk}2^{\ell-i}(g_i(X)+\sum_{j<i}g_j(r_j))$.
+The fresh coefficients span the $d_i$ free directions left by the endpoint
+sum. Reserve $\sum_i d_i$ fresh dimensions separately per sumcheck.
+
+At the terminal point authenticate the **combined** evaluation and enforce
+the committed mask basis, degree bounds and zero-sum constraint. Do not
+reveal a separate mask evaluation that unmasks a private claim. Include
+all auxiliary openings in the joint analysis. The round argument alone
+does not prove hiding of the terminal check or of commitments.
+
+### WHIR witness blinding
+
+Reserve $m$ independent random coordinates in the padded witness table
+of size $N$. For $L$ live coordinates require $L+m\le N$. In the
+`Zk` encoding use the Lagrange basis $\lambda_j$ on $H_n$ in the pinned
+root order. Commit on the shifted domain to the degree-below-$N$ polynomial
+
+$$
+W'(X)=\sum_{j<L}w_j\lambda_j(X)+\sum_{j<m}b_j\lambda_{L+j}(X),
+\qquad b_j\gets F\text{ independently and uniformly}.
+$$
+
+Unused table entries are zero. If WHIR works in coefficient order, first
+apply the inverse NTT to this padded table. Translate multilinear claims
+on table entries to coefficient claims with the transpose of the forward
+NTT. Enforce the linkage and live-coordinate selectors in the circuit.
+Do not open an unmasked private table entry. If padding is insufficient,
+resize and rerun soundness, sizing and rank checks.
+
+For a fixed challenge history a point $x$ contributes mask row
+$(\lambda_L(x),\ldots,\lambda_{L+m-1}(x))$. Apply the same linear fold,
+interpolation or multilinear evaluation map to witness and mask columns.
+Even if the initial coset rows are independent, later folds may lose rank.
+Charge each potentially independent scalar response to the conservative cap
+
+$$
+E=t_0 2^{k_0}+\sum_i s_{\mathrm{OOD},i}
+ +\sum_{i>0} t_i 2^{k_i}
+ +(d-1)\sum_i k_i+2^{n-\sum_i k_i}+c_{\rm piop}.
+$$
+
+The terms count initial coset elements, all OOD samples, later opened cosets,
+WHIR fold messages at constraint degree $d$, the entire final polynomial,
+and GKR / LogUp-GKR terminal claims. Count repeated draws even when they
+share an opening. The public setup contributes no private coordinates.
+Use $d=3$ and the provisional $c_{\rm piop}=64$ for the current schedules.
+
+| Profile | Initial | OOD | Later | Fold messages | Final | Terminal | Minimum $m$ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| n14 | 144 | 1 | 256 | 14 | 128 | 64 | 607 |
+| n16 | 208 | 2 | 320 | 18 | 128 | 64 | 740 |
+| n18 | 216 | 2 | 624 | 22 | 128 | 64 | 1,056 |
+| n20 | 240 | 3 | 632 | 26 | 128 | 64 | 1,093 |
+
+Require $m\ge E$ with $m$ measured **after** masking constraints. Equality
+suffices for a full-row-rank mask map with exactly $E$ rows. Dependent rows
+require the exact joint test in the [ZK gate](security-invariants.md#zero-knowledge).
+Increasing the count alone cannot correct a deficient span. Any additional
+private responses must be budgeted and checked before enabling the mode.
+
 ## Encoding and domain separation
 
 Encode each field element as exactly **24 big-endian bytes** of its least
@@ -97,7 +199,7 @@ tag:u8 || count:u32 || (length_in_bytes:u32 || part_bytes)*
 
 | Tag | Rust variant | Ordered parts |
 | --- | --- | --- |
-| `01` | `Init` | ASCII `starkryoshka/v1`, stage ID, suite ID, parameter digest, setup root, public statement |
+| `01` | `Init` | ASCII `starkryoshka/v1`, stage ID, suite ID, mode byte, parameter digest, setup root, public statement |
 | `02` | `Absorb` | prior state, message label, round, message bytes |
 | `03` | `Challenge` | prior state, challenge label, round, draw index, retry index |
 | `04` | `Leaf` | tree ID, leaf index, canonical payload |
@@ -109,8 +211,8 @@ initial single-stage Keccak suite uses stage and suite zero. Use big-endian
 `u32` for rounds, depths and draw/retry counters. Nonces and leaf indices
 use 8-byte big-endian `u64`.
 Leaf indices must be below $2^{32}$. Check part counts and sizes before hashing.
-The parameter digest binds the circuit, mode, tree IDs, labels, message order,
-domain sizes and proof schedule. Freeze this registry with each parameter set.
+Freeze the base parameter registry including message order and domain sizes
+with each parameter set.
 
 ### Transcript transitions
 

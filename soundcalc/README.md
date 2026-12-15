@@ -83,3 +83,13 @@ for operation counts and dispatcher allowances. The charged estimate is the
 larger of the EIP-7623 floor and standard calldata plus execution. The margin
 is floor minus standard. Actual zero bytes may reduce that margin. These are
 planning estimates until measured against the deployed verifier.
+
+## Private wrapper sizing
+
+The report and generated constants include the conservative WHIR mask
+minimum from [the dual mode specification](../docs/phase0-spec.md#dual-wrap-mode).
+`zk_dof_requirement(whir, blinding_dof=m)` rejects an insufficient budget.
+`check_mask_rank(A, B)` checks the span for one supplied linear view over
+the exact field. Profile checks do not instantiate the full circuit, certify
+hiding or price additional ZK commitments and linkage proofs. The gas model
+includes the mode digest and seven-part initialization in both modes.

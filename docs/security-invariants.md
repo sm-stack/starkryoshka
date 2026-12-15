@@ -1,7 +1,8 @@
 # Security invariants
 
 These are acceptance criteria for the [Phase 0 design](phase0-spec.md).
-The scaffold has no prover, verifier implementation or certified parameter set.
+Phase 1B implements primitive parity. The complete wrapper and masking proof
+remain release gates.
 
 ## Soundness and proof of work
 
@@ -69,6 +70,27 @@ The scaffold has no prover, verifier implementation or certified parameter set.
 
 ## Zero knowledge
 
+Pin the [dual wrap mode](phase0-spec.md#dual-wrap-mode) in the parameter
+digest and the seven-part Init frame. Only 0 (public) and 1 (private) are
+defined. Reject an unexpected mode before accepting any proof. No retry
+under a different mode or the six-part primitive frame is allowed.
+Mode 0 offers no outer privacy guarantee. For mode 1 require the following
+before accepting a circuit.
+
+- Use the generated `MIN_BLINDING_DOF` for the verified schedule and
+  `ZkBlindingBudget::new` on the independent WHIR mask dimension. Reject
+  missing or undersized budgets. Recompute for the actual number of terminal
+  claims, OOD points, folded queries, final coefficients and extra openings.
+  Reserve the independent sumcheck-mask basis separately. Never reuse masks.
+- Bind each sumcheck mask before the nonzero combination challenge. Enforce
+  the zero Boolean sum and verify the combined terminal claim. Check
+  commitment hiding, linkage and all auxiliary openings in the same view.
+- For fixed public inputs and every permitted adaptive history, build the
+  observation matrices over the exact field. Include every round, all
+  polynomials, correlations between mask uses, and private terminal claims.
+  A private linear response with a zero mask row fails unless constant
+  across allowed witnesses.
+
 Enable ZK mode only with an explicit masking argument. Count independent
 random field elements after constraints and reuse. For linear observations
 $y=Aw+Br+c$ of witness $w$ and uniform masks $r$, compute the **exact rank
@@ -81,9 +103,24 @@ rank across rounds, repeated openings, folds, OODS values and sumcheck messages.
 Account separately for nonlinear leakage, commitment hiding and adaptive
 queries. Raw randomness counts alone cannot certify ZK.
 
-Draw fresh independent masks for every proof from `OsRng` using unbiased
-sampling. Fail closed on entropy failure. Restrict deterministic seeds to
-test fixtures. Keep secrets and masks out of logs and proof metadata.
+If the rank test holds, each allowed witness translates the uniform
+distribution on the same image of $B$. Its linear view has statistical
+distance zero even when no mask dimensions remain. The exact elimination
+helper `check_mask_rank` checks one supplied pair of matrices. A few tested
+histories cannot certify a circuit. Bound the sum of exceptional-history
+probabilities and all other statistical simulation errors by $2^{-128}$
+over the entire proof. For example, a nonzero degree-$D$ minor over
+independent uniform field challenges fails with probability at most $D/p$.
+Justify the distribution, adjust for exclusions and union-bound every event
+before using that estimate. Account separately for nonlinear lookups,
+adaptive challenges, commitments and the hash model. A binding Merkle root
+alone provides no statistical hiding theorem.
+
+Draw fresh independent masks for every proof from `OsRng` or its direct OS
+source `getrandom`. Sample 24 bytes, clear bit 191, and redraw on values
+$\ge p$. Fail closed on entropy failure. Never accept a seed or deterministic
+RNG in private proving. Parity fixtures contain public primitive inputs only.
+Keep secrets and masks out of logs and proof metadata.
 
 ## Parity and release gates
 

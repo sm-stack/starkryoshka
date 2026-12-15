@@ -7,6 +7,7 @@ import sys
 from .field import verify_field
 from .gas_model import estimate
 from .profiles import analyze, load_profiles, verify
+from .zk import zk_dof_requirement
 from .sizes import PIOP_BYTES, proof_size
 
 
@@ -46,6 +47,7 @@ def report(profiles, details=False):
                 f"{a.oods_bits:.3f}",
                 f"{a.bits:.3f}",
                 f"{w.log_grinding_overhead:.2f}",
+                zk_dof_requirement(w),
             ]
         )
         sizes.append(
@@ -108,6 +110,7 @@ def report(profiles, details=False):
             "OODS bits",
             "Union bits",
             "log2 work",
+            "Min WHIR mask DOF",
         ],
         summary,
     )

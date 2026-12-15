@@ -103,7 +103,8 @@ def estimate(whir):
     final = 2 ** whir.log_degrees[-1]
     # Sixteen-byte label allowance. Reserve eight tries per field draw.
     draws = 8 * (folds + oods + PIOP_ROUNDS + PIOP_CLAIMS + 3 * c.num_iterations) + queries
-    transcript = keccak(len("starkryoshka/v1"), 1, 1, 32, 32, 65)
+    transcript = keccak(len("starkryoshka/params/v1"), 32, 1)
+    transcript += keccak(len("starkryoshka/v1"), 1, 1, 1, 32, 32, 65)
     transcript += draws * keccak(32, 16, 4, 4, 4)
     transcript += proof.nonces * keccak(32, 4, 8)
     transcript += c.num_iterations * keccak(32, 16, 4, 32)

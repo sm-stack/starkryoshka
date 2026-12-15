@@ -5,15 +5,19 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 check:
 	cargo check --workspace --all-targets
 	cargo check -p starkryoshka-wrapper-core --no-default-features
+	cargo check -p starkryoshka-wrapper-core --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-wrapper-core --features prover
 
 test:
 	cargo test --workspace
 	cargo test --workspace --all-features
+	cargo run -p starkryoshka-cli -- emit-phase1b-vectors --check
+	cargo run -p starkryoshka-cli --no-default-features -- verify-phase1b-vectors
 
 lint:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 soundcalc:
 	cd soundcalc && $(PYTHON) -m soundcalc_wrapper
