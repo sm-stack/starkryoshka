@@ -1,6 +1,6 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 
-.PHONY: check test lint soundcalc forge-test forge-lint ci
+.PHONY: check test lint soundcalc forge-test forge-lint ci bench-e2e wasm-e2e
 
 check:
 	cargo check --workspace --all-targets
@@ -18,6 +18,20 @@ test:
 	cargo run -p starkryoshka-cli --no-default-features -- verify-whir
 	cargo run -p starkryoshka-cli --no-default-features -- verify-gkr
 	cargo run -p starkryoshka-cli --no-default-features -- verify-unified
+	cargo run -p starkryoshka-cli --no-default-features -- verify-e2e fast
+	cargo test -p starkryoshka-wrapper-core --no-default-features --features test-vectors --test mini
+
+wasm-e2e:
+	cargo build --release --target wasm32-unknown-unknown -p starkryoshka-wrapper-core --no-default-features --features test-vectors --example wasm_replay
+	node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("target/wasm32-unknown-unknown/release/examples/wasm_replay.wasm")); process.exitCode = new WebAssembly.Instance(m).exports.main(0, 0)'
+
+# Explicit opt-in. Generating private fixtures always replaces their random masks.
+PROFILE ?= fast
+bench-e2e:
+	cargo run --release -p starkryoshka-cli -- bench-e2e $(PROFILE)
+	cargo run --release -p starkryoshka-cli --no-default-features -- verify-e2e $(PROFILE)
+	WRAPPER_N16=$(if $(filter n16,$(PROFILE)),true,false) forge test --match-contract WrapperE2ETest -vv
+	forge build --sizes --deny warnings
 
 lint:
 	cargo fmt --all -- --check

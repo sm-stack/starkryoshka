@@ -1,8 +1,12 @@
 # Security invariants
 
 These are acceptance criteria for the [Phase 0 design](phase0-spec.md).
-Phase 1D-1 implements shared WHIR authentication for GKR reductions.
-The complete wrapper and masking proof remain release gates.
+The [Phase 1D-2 mini-circuit](phase0-spec.md#phase-1d-2-mini-circuit)
+uses a public deterministic permutation, including in masked mode. Its
+adapter ID is a demonstration only. The inner zkVM verifier and a general
+private-witness simulation proof remain release gates. Deploy the wrapper
+only with the reviewed GKR and WHIR implementations. The deployment pins
+their addresses, so supplying different code changes the trust assumptions.
 
 ## Soundness and proof of work
 

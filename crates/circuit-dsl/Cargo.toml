@@ -6,7 +6,11 @@ publish.workspace = true
 
 [dependencies]
 starkryoshka-field.workspace = true
+starkryoshka-transcript.workspace = true
 starkryoshka-gkr.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+prover = ["starkryoshka-gkr/prover"]

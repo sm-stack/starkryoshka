@@ -272,14 +272,27 @@ library WhirVerifier {
         pure
         returns (uint256 v)
     {
-        uint256[] memory weights = new uint256[](st.finalPoly.length);
+        // Boolean high bits select one contiguous block of final coefficients.
+        // Avoid expanding the equality tensor over its zero suffix branches.
+        uint256 free = st.used - mode;
+        uint256 end = point.length;
+        uint256 offset;
+        while (end > free && point[end - 1] <= 1) {
+            --end;
+            offset = offset * 2 + point[end];
+        }
+        offset <<= end - free;
+        uint256[] memory weights = new uint256[](uint256(1) << (end - free));
         weights[0] = 1;
         uint256 len = 1;
         uint256 factor = 10;
+        uint256 scale = 1;
         for (uint256 j; j < point.length; ++j) {
             uint256 lo = F.subMod(1, point[j]);
             uint256 hi = scaled ? F.mulMod(factor, point[j]) : point[j];
-            if (j + mode < st.used) {
+            if (j >= end) {
+                if (scaled && point[j] == 1) scale = F.mulMod(scale, factor);
+            } else if (j + mode < st.used) {
                 weights[0] = F.mulMod(weights[0], lerp(lo, hi, st.coins[j + mode]));
             } else {
                 for (uint256 l; l < len; ++l) {
@@ -291,8 +304,9 @@ library WhirVerifier {
             factor = F.mulMod(factor, factor);
         }
         for (uint256 j; j < len; ++j) {
-            v = F.addMod(v, F.mulMod(weights[j], st.finalPoly[j]));
+            v = F.addMod(v, F.mulMod(weights[j], st.finalPoly[offset + j]));
         }
+        v = F.mulMod(v, scale);
     }
 
     // Fold only the live interval. An odd left edge has an implicit zero

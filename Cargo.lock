@@ -225,6 +225,7 @@ version = "0.1.0"
 dependencies = [
  "starkryoshka-field",
  "starkryoshka-gkr",
+ "starkryoshka-transcript",
 ]
 
 [[package]]
@@ -234,6 +235,7 @@ dependencies = [
  "hex",
  "serde_json",
  "starkryoshka-adapter-zisk",
+ "starkryoshka-circuit-dsl",
  "starkryoshka-field",
  "starkryoshka-gkr",
  "starkryoshka-merkle",
@@ -290,7 +292,11 @@ dependencies = [
 name = "starkryoshka-wrapper-core"
 version = "0.1.0"
 dependencies = [
+ "hex",
+ "hex-literal",
+ "serde_json",
  "starkryoshka-adapter-common",
+ "starkryoshka-circuit-dsl",
  "starkryoshka-field",
  "starkryoshka-gkr",
  "starkryoshka-transcript",

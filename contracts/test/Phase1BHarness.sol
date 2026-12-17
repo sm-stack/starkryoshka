@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.28;
 
+import {FrontierData} from "../src/FrontierData.sol";
 import {Proth192 as F} from "../src/Proth192.sol";
 import {Transcript as T} from "../src/Transcript.sol";
 import {MerkleMultiProof as M} from "../src/MerkleMultiProof.sol";
@@ -10,13 +11,6 @@ interface VmPhase1B {
     function parseJsonBytes(string calldata json, string calldata key) external pure returns (bytes memory);
     function expectRevert(bytes4 selector) external;
     function cool(address target) external;
-}
-
-contract FrontierData {
-    constructor(bytes memory payload) {
-        bytes memory runtime = bytes.concat(hex"00", payload);
-        assembly ("memory-safe") { return(add(runtime, 32), mload(runtime)) }
-    }
 }
 
 /// @dev External call boundaries for typed revert assertions and isolated gas traces.

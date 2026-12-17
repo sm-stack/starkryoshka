@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = ["prover"]
-prover = ["starkryoshka-gkr/prover", "starkryoshka-whir/prover", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
+prover = ["starkryoshka-wrapper-core/prover", "starkryoshka-gkr/prover", "starkryoshka-whir/prover", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
 
 [dependencies]
 starkryoshka-gkr.workspace = true
@@ -21,7 +21,8 @@ starkryoshka-field.workspace = true
 starkryoshka-merkle.workspace = true
 starkryoshka-transcript.workspace = true
 starkryoshka-adapter-zisk.workspace = true
-starkryoshka-wrapper-core.workspace = true
+starkryoshka-wrapper-core = { workspace = true, features = ["test-vectors"] }
+starkryoshka-circuit-dsl.workspace = true
 
 [lints]
 workspace = true

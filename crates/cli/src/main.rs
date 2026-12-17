@@ -1,5 +1,6 @@
 //! Cross-language conformance fixtures for wrapper primitives and WHIR.
 
+mod e2e;
 mod gkr;
 mod unified;
 mod whir;
@@ -195,6 +196,13 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         #[cfg(feature = "prover")]
+        Some("bench-e2e") if args.len() == 2 => return e2e::bench(&args[1]),
+        #[cfg(feature = "prover")]
+        Some("emit-e2e") if args.len() == 3 => return e2e::emit(&args[1], &args[2]),
+        Some("verify-e2e") if (2..=3).contains(&args.len()) => {
+            return e2e::verify(&args[1], args.get(2).map(String::as_str));
+        }
+        #[cfg(feature = "prover")]
         Some("emit-unified") => return unified::emit(args.get(1).map(String::as_str)),
         Some("verify-unified") => return unified::verify_all(),
         #[cfg(feature = "prover")]
@@ -219,7 +227,7 @@ fn main() -> Result<()> {
             }
         }
         Some("verify-phase1b-vectors") => verify(&serde_json::from_slice(&fs::read(path)?)?)?,
-        _ => return Err("use emit-phase1b-vectors [--check], verify-phase1b-vectors, emit-whir PROFILE, verify-whir, emit-gkr, verify-gkr, emit-unified [PROFILE] or verify-unified".into()),
+        _ => return Err("use bench-e2e PROFILE, emit-e2e PROFILE CASE, verify-e2e PROFILE [CASE], emit-phase1b-vectors [--check], verify-phase1b-vectors, emit-whir PROFILE, verify-whir, emit-gkr, verify-gkr, emit-unified [PROFILE] or verify-unified".into()),
     }
     println!("Phase 1B vectors verified");
     Ok(())

@@ -56,7 +56,13 @@ contract N16WhirVerifier {
         W.LinearClaim memory linear,
         bytes calldata proof
     ) private view returns (bool) {
-        W.Params memory params = W.Params(
+        return W.verify(
+            schedule(), W.Statement(context, setupRoot, witnessRoot, claims, linear, frontier, codeHash), proof
+        );
+    }
+
+    function schedule() internal view virtual returns (W.Params memory) {
+        return W.Params(
             P.N16_LOG_DEGREE,
             P.N16_LOG_INV_RATE,
             P.N16_FOLDING_FACTORS,
@@ -69,6 +75,5 @@ contract N16WhirVerifier {
             frontier == address(0) ? 0 : 9,
             mode == 0 ? P.N16_MIN_BLINDING_DOF : P.N16_EXPANDED_MIN_BLINDING_DOF
         );
-        return W.verify(params, W.Statement(context, setupRoot, witnessRoot, claims, linear, frontier, codeHash), proof);
     }
 }

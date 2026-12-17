@@ -49,6 +49,8 @@ counts even when the checkout is absent.
   parity vectors use three gate terminals, so their GKR portions are
   312 bytes shorter. The circuit must reserve mask slots within its
   logical capacity and may use directly evaluated fixed columns.
+  The Phase 1D-2 mini-circuit uses 28 periodic gate terminals and thus
+  8448 and 9072 GKR bytes, 288 more than the 16-terminal projection.
 - Both reductions defer their mask claims to one shared witness opening.
   Reserve $(255+4n+64+1)/p$ for gate batching, row checking, cubic rounds,
   up to 64 point claims followed by the sparse claim, and setup batching.
@@ -56,6 +58,8 @@ counts even when the checkout is absent.
   for poles, $3n(n+1)/(2p)$ for lookup sumchecks and $2(n+1)/p$ for layer
   batching and interpolation. Budget $(2n+1)/(p-1)$ for both local mask
   aggregations and their nonzero merge challenge, even in public mode.
+  Include $688/(p-1)$ for the mini-circuit wiring polynomial and $180/p$
+  for up to twelve padding evaluations of degree at most 15.
 - These are interactive algebraic bounds with the reference grinding model.
   Quantum Fiat–Shamir losses, the inner proof and two-stage composition still
   require analysis under the [security invariants](../docs/security-invariants.md).

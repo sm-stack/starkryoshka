@@ -128,7 +128,93 @@ column leaves fifteen data columns. The calculator's width-16 terminal
 budget can also include directly evaluated fixed columns. The synthetic
 [parity fixture](../crates/cli/src/unified.rs) uses three gate terminals,
 a multiplicity column, and a mask block beginning at $15\cdot4096+3$.
-It exercises the core protocol independently of the planned circuit DSL.
+It exercises the core protocol independently of the circuit DSL.
+
+### Phase 1D-2 mini-circuit
+
+The [DSL](../crates/circuit-dsl/src/lib.rs) proves one width-four Goldilocks
+Poseidon2 permutation. For this circuit only, ID 0 selects the demonstration.
+Decode each of the key and public-values hash as four big-endian canonical
+Goldilocks words. The former is the initial state and the latter must equal
+the final state. This demo makes no claim about a ZisK proof. A real
+adapter must have its own circuit digest.
+
+Apply the initial external matrix, four full rounds, 22 partial rounds
+and four full rounds. Each round adds constants, applies the seventh
+power to the active lanes, then applies the corresponding matrix. Partial
+rounds activate only lane zero. The external matrix has rows
+`[5,7,1,3]`, `[4,6,1,1]`, `[1,3,5,7]`, `[1,1,4,6]`. The internal matrix
+adds diagonal `[1,2,3,4]` to the all-ones matrix. For S-box index
+$i=0,\ldots,53$ in round and lane order, reduce the full big-endian
+Keccak-256 digest of `"starkryoshka/poseidon2/gl4/v1" || u8(i)`
+modulo $p_{GL}$. This generates field constants only. All commitment
+and transcript digests retain 256 bits. The permutation is a test
+parameterization without a separate hash security claim.
+
+| Column | Logical entries | Contents |
+| --- | --- | --- |
+| 0 | 0–4095 | Zero except in Zk, where 3813–3849 hold 37 gate mask coefficients and 3850–4095 hold 246 lookup mask coefficients |
+| 1 | 4096–8191 | 256-row blocks 16–26 for operands A and B, quotient, remainder, linear quotient, constants, four canonicality auxiliaries and raw product. Blocks 27–31 are zero |
+| 2 | 8192–12287 | One 4096-entry query column comprising 16 blocks of limbs, scaled high limbs and checks |
+| 3 | 12288–16383 | Histogram committed before the lookup challenge |
+| 4–15 | 16384–65535 | Zero padding |
+
+View blocks 0–15 of the query column and blocks 16–26 of the arithmetic
+column as periodic columns on 4096 rows. Gate terminal 27 is a fixed
+selector for low-byte indices below 216. Thus the 28 gate terminals
+use eight free coordinates and eight Boolean address bits. Lookup
+terminals use twelve free coordinates and four address bits. DirectEval
+checks the selector, 54 constants and identity table by their MLEs.
+CommittedTree places them in setup blocks 16 and 21 and setup column 3,
+respectively, with all other setup slots zero. Pair these three fixed
+evaluations with the witness claims at exactly the same points. Private
+setup expansion interleaves zeros, yielding a distinct pinned root.
+
+The first 216 rows of each arithmetic block cover 54 groups of four
+products computing $x^2,x^4,x^3,x^7$. Rows 216–242 pack two canonical
+S-box inputs per row in the quotient and remainder blocks. Rows 243–255
+encode zeros. For each product check $A B=v$ and $v=p_{GL} q+r$ using
+the selector on the second identity to preserve quadratic degree.
+Each of the two numbers has five 12-bit limbs and one high limb. Query
+all six limbs and 256 times the high limb. Query block 14 holds the
+remainder canonicality check. Block 15 holds the linear quotients for
+the first 124 rows, zeros up to row 216, and then the first number's
+canonicality check. The same block is copied to arithmetic block 20.
+
+For canonicality let $d=2^{28}-1-\lfloor v/2^{36}\rfloor$ for the number
+being decomposed. Require a table member $c=\ell_2+256-e-du$ and
+$e(v-(p_{GL}-1))=0$. For $d\ne0$ one may take $u=256/d,e=0$.
+For $d=0$ this excludes $\ell_2\ge3840$ except for exactly $p_{GL}-1$,
+where $e=1$ works. Product quotients need only the limb bound since
+canonical operands and the integer identity already imply $q<p_{GL}$.
+All products and reconstructed right sides are below $2^{129}$.
+Linear states between S-boxes may use signed representatives. Each
+step grows their maximum absolute value by at most a factor of 16 plus
+$4096\cdot2^{64}$ for the constant and quotient. Even over all 31
+layers the tighter partial-round factor of 8 bounds the result below
+$2^{180}$, so equality in Proth191 implies integer equality here.
+
+After both GKR reductions, derive a fresh nonzero wiring coin. The
+[wrapper](../crates/wrapper-core/src/mini.rs) walks transposed diffusion
+matrices backwards, starting at the public output and ending at the
+public input. Assign successive powers 1–688 to four output, 54 S-box
+input, 432 operand copy and 198 padding equations. The merged mask
+obligation uses power zero. This gives one contiguous linear claim
+ending at 5632 exclusive. A fresh 15-coordinate point supplies prefixes
+for up to twelve aligned zero subcubes covering unused regions. All
+34 public or 41 private point claims and the one linear claim use
+one WHIR opening.
+
+The wrapper base is Keccak-256 of the exact `VERSION` bytes in Rust and
+Solidity, with `/test-only-8` appended only for fast tests. Apply the v2
+parameter frame above, initialize stage and suite zero with the full
+65-byte statement and fixed root, then absorb the witness digest under
+`witness` at round zero. The wire concatenates a 32-byte witness root,
+1536/1584 bytes of zerocheck, 6912/7488 bytes of LogUp-GKR and the
+compact WHIR body, in NonZk/Zk order. Require exact consumption. Setup
+data and policy bytes are external to the proof. The Solidity ABI returns
+false for a different adapter ID, reverts for malformed or invalid proofs
+under the selected ID, and returns true on success.
 
 ### GKR reductions and transcript
 

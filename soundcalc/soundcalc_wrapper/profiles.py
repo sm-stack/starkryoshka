@@ -59,7 +59,9 @@ def piop_errors(log_degree, field):
     # and the private mask linear-combination challenges (nonzero).
     return {
         "GKR": Fraction(255 + 4 * log_degree + PIOP_CLAIMS + 1, field.F)
-        + Fraction(2, field.F - 1),  # gate mask and cross-reduction merge
+        + Fraction(2, field.F - 1)  # gate mask and cross-reduction merge
+        + Fraction(688, field.F - 1)  # mini-circuit wiring, including padding
+        + Fraction(12 * 15, field.F),  # up to 12 zero subcubes of dimension <= 15
         # Reserve the previous conservative 8-column collision envelope,
         # plus poles, cubic rounds, lambda and branch reductions.
         "LogUp-GKR": Fraction(16 * n * n + 2 * n + 3 * rounds + 2 * layers, field.F)
