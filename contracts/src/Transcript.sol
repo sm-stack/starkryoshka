@@ -27,6 +27,25 @@ library Transcript {
         );
     }
 
+    /// @dev Phase 1D wrapper digest. Pin both policies before deriving GKR contexts.
+    function paramDigest(bytes32 base, uint8 mode, uint8 setupMode) internal pure returns (bytes32) {
+        if (mode > 1 || setupMode > 1) revert InvalidMode();
+        return keccak256(
+            abi.encodePacked(
+                hex"01",
+                uint32(4),
+                uint32(22),
+                "starkryoshka/params/v2",
+                uint32(32),
+                base,
+                uint32(1),
+                mode,
+                uint32(1),
+                setupMode
+            )
+        );
+    }
+
     /// @dev Original six-part Phase 1A primitive for reference vectors.
     function init(uint8 stageId, uint8 suiteId, bytes32 params, bytes32 setupRoot, bytes memory statement)
         internal
@@ -62,7 +81,19 @@ library Transcript {
         bytes32 setupRoot,
         bytes memory statement
     ) internal pure returns (bytes32) {
-        bytes32 params = paramDigest(base, mode);
+        return initWithParams(stageId, suiteId, mode, paramDigest(base, mode), setupRoot, statement);
+    }
+
+    /// @dev Seven-part frame using an already policy-bound digest.
+    function initWithParams(
+        uint8 stageId,
+        uint8 suiteId,
+        uint8 mode,
+        bytes32 params,
+        bytes32 setupRoot,
+        bytes memory statement
+    ) internal pure returns (bytes32) {
+        if (mode > 1) revert InvalidMode();
         return keccak256(
             abi.encodePacked(
                 hex"01",

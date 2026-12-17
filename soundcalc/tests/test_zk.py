@@ -54,18 +54,19 @@ def test_expanded_whir(n, minimum):
         zk_dof_requirement(private.whir, blinding_dof=minimum - 1)
 
 
-def test_gkr_mask_opening_union():
+@pytest.mark.parametrize("n", [14, 16, 18, 20])
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("private", [False, True])
+def test_unified_union(n, batch, private):
     from dataclasses import replace
-    from soundcalc_wrapper.profiles import analyze, mask_schedule
+    from soundcalc_wrapper.profiles import LIMIT, analyze
 
-    packed, error = mask_schedule()
-    assert packed.config.batch_size == 1 and packed.log_degrees == [11, 8, 5]
-    assert zk_dof_requirement(packed, blinding_dof=1024) == 525
-    assert 0 < error < 2**-145
-    profile = load_profiles()["n16_128bit_jbr.json"]
-    private = verify(profile, expanded=True)
-    assert private.union == analyze(replace(profile, log_degree=17)).union + 2 * error
-    from soundcalc_wrapper.sizes import mask_tail_bytes
-
-    assert mask_tail_bytes(packed, expected=False) == 30696
-    assert mask_tail_bytes(packed, expected=True) < 30696
+    profile = load_profiles()[f"n{n}_128bit_jbr.json"]
+    for rows in ({n, 12} if n == 16 else {n}):
+        result = verify(profile, expanded=private, batch_size=batch, row_log=rows)
+        physical = replace(profile, log_degree=n + int(private))
+        assert result.union == analyze(physical, batch_size=batch, row_log=rows).union
+        assert result.union <= LIMIT
+        assert ("batching" in result.errors) == (batch == 2)
+        assert result.whir.config.hash_size_bits == 256
+        assert result.piop == verify(profile, row_log=rows).piop

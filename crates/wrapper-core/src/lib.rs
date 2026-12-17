@@ -14,6 +14,48 @@ pub use starkryoshka_whir::{
     BlindingError, WhirParams, WrapMode, ZkBlindingBudget, validate_zk_dof,
 };
 
+/// Verifier-pinned representation of the fixed circuit data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SetupMode {
+    /// Compute fixed evaluations from the circuit description.
+    DirectEval = 0,
+    /// Authenticate fixed evaluations against a separate setup tree.
+    CommittedTree = 1,
+}
+
+impl SetupMode {
+    /// Select the initial tree count and disable pruning for direct evaluation.
+    #[must_use]
+    pub const fn schedule(self, mut params: WhirParams<'_>) -> WhirParams<'_> {
+        params.batch_size = 1 + self as u8;
+        if matches!(self, Self::DirectEval) {
+            params.frontier_depth = 0;
+        }
+        params
+    }
+
+    /// Bind the wrapper circuit digest to both verifier policies before GKR.
+    ///
+    /// # Errors
+    /// Propagates hash framing failures.
+    pub fn param_digest<H: Hasher>(
+        self,
+        mode: WrapMode,
+        base: Digest,
+    ) -> Result<Digest, starkryoshka_transcript::TranscriptError> {
+        H::hash(
+            starkryoshka_transcript::Domain::Init,
+            &[
+                b"starkryoshka/params/v2",
+                &base,
+                &[mode as u8],
+                &[self as u8],
+            ],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -58,11 +100,27 @@ mod tests {
 
     #[test]
     fn mode_binding() -> Result<(), TranscriptError> {
+        use super::SetupMode::{CommittedTree, DirectEval};
         let base = [3; 32];
         assert!(matches!(
             super::Transcript::<K>::init_with_mode(0, 0, 2, base, [0; 32], b"s"),
             Err(TranscriptError::InvalidMode)
         ));
+        for mode in [WrapMode::NonZk, WrapMode::Zk] {
+            let p = super::n16(mode, true);
+            let direct = DirectEval.schedule(p);
+            assert_eq!((direct.batch_size, direct.frontier_depth), (1, 0));
+            assert_eq!(direct.validate(), Ok(()));
+            assert_eq!(CommittedTree.schedule(p).batch_size, 2);
+            assert_ne!(
+                DirectEval.param_digest::<K>(mode, base)?,
+                CommittedTree.param_digest::<K>(mode, base)?
+            );
+        }
+        assert_ne!(
+            DirectEval.param_digest::<K>(WrapMode::Zk, base)?,
+            DirectEval.param_digest::<K>(WrapMode::NonZk, base)?
+        );
         let public = WrapMode::NonZk;
         let private = WrapMode::Zk;
         assert_ne!(
@@ -118,27 +176,3 @@ schedule!(n14);
 schedule!(n16);
 schedule!(n18);
 schedule!(n20);
-
-/// Private witness-only WHIR schedule for packed GKR masks.
-#[must_use]
-pub const fn gkr_mask() -> WhirParams<'static> {
-    use generated_params::mask as profile;
-    const {
-        assert!(profile::BATCH_SIZE == 1 && profile::CONSTRAINT_DEGREE == 3);
-    }
-    WhirParams {
-        log_degree: profile::LOG_DEGREE,
-        log_inv_rate: profile::LOG_INV_RATE,
-        folding_factors: &profile::FOLDING_FACTORS,
-        domain_shrink: &profile::DOMAIN_SHRINK,
-        num_queries: &profile::NUM_QUERIES,
-        grinding_bits_queries: &profile::GRINDING_BITS_QUERIES,
-        num_ood_samples: &profile::NUM_OOD_SAMPLES,
-        batch_size: 1,
-        constraint_degree: 3,
-        hash_size_bits: profile::HASH_SIZE_BITS,
-        wrap_mode: WrapMode::Zk,
-        frontier_depth: 0,
-        min_zk_blinding_dof: profile::EXPANDED_MIN_BLINDING_DOF,
-    }
-}

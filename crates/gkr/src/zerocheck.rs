@@ -69,14 +69,15 @@ impl<H: Hasher> GkrVerifier<H> {
         let n = usize::from(c.n);
         let len = 1 + 3 * n;
         let mut input = Reader(proof);
-        let mut st = Session::<H>::read(c, 2, gates.width, len, &mut input)?;
+        c.validate(len)?;
+        let mut st = Session::<H>::new(c, 2, gates.width)?;
         let (r, beta) = gates.bind(&mut st, c.n)?;
         let values = &mut [Fp::ZERO; MAX_COLUMNS][..usize::from(gates.width)];
         let point = st.verify_rounds(&mut input, n, 3, Fp::ZERO, values, |x, v| {
             mle::eq_eval(r.slice(), x) * gates.evaluate(v, beta)
         })?;
         let result = st.reduce(&point, values)?;
-        st.finish(c, &input, len, result)
+        st.finish(&input, len, result)
     }
 }
 /// Prove batched quadratic gate identities.
@@ -84,12 +85,17 @@ impl<H: Hasher> GkrVerifier<H> {
 /// # Errors
 /// Rejects inconsistent columns, false relations and masking failures.
 #[cfg(feature = "prover")]
-pub fn prove<H: Hasher>(c: Config, gates: Gates, columns: &[&[Fp]]) -> Result<super::Proof> {
+pub fn prove<H: Hasher>(
+    c: Config,
+    gates: Gates,
+    columns: &[&[Fp]],
+    masks: super::ProverMasks,
+) -> Result<super::Proof> {
     if columns.len() != usize::from(gates.width) {
         return Err(Error::Shape);
     }
-    let mut out = super::prover::Writer::<H>::new(c, 2, gates.width, 1 + 3 * usize::from(c.n))?;
-    let mut st = out.session(c)?;
+    let mut out = super::prover::Writer::new(c, masks, 1 + 3 * usize::from(c.n))?;
+    let mut st = Session::<H>::new(c, 2, gates.width)?;
     let (r, beta) = gates.bind(&mut st, c.n)?;
     let mut cols = super::prover::columns(c, columns)?;
     cols.push(mle::eq_table(r.slice()));

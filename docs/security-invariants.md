@@ -1,8 +1,8 @@
 # Security invariants
 
 These are acceptance criteria for the [Phase 0 design](phase0-spec.md).
-Phase 1C-2 implements WHIR and GKR reduction parity. The complete wrapper and masking proof
-remain release gates.
+Phase 1D-1 implements shared WHIR authentication for GKR reductions.
+The complete wrapper and masking proof remain release gates.
 
 ## Soundness and proof of work
 
@@ -42,6 +42,17 @@ remain release gates.
   setup root. Reject unsupported IDs and versions. Constrain the inner proof
   to accept the exact public key and public-values hash bound at initialization.
   Treat the proof and every witness-provided index, flag and length as untrusted.
+- Pin `SetupMode` alongside `WrapMode` in the v2 wrapper parameter digest.
+  DirectEval requires one tree and zero setup root, frontier and PCS setup
+  values. Check the fixed MLEs independently, including the identity table
+  $\sum_i 2^i r_i$ and each periodic Poseidon2 selector or constant block.
+  CommittedTree requires two trees and a trusted setup root. Never fall back
+  between these modes. The PCS transcript also binds the batch size.
+- For wide-row layer fusion, fix the 12 low row bits, four high column bits,
+  and the 12-bit range table. Authenticate each returned evaluation at
+  the correct packed point. Enforce the logical $2^{16}$ capacity including
+  mask slots. Exclude those slots from circuit data, ordinary openings and
+  zero-padding constraints. Recompute budgets if the layout changes.
 - Enforce the [canonical wire format](phase0-spec.md#encoding-and-domain-separation).
   Reject noncanonical field elements, missing or extra bytes, oversized counts,
   counter wraparound and out-of-bounds reads before use. Check exact lengths
@@ -82,9 +93,21 @@ before accepting a circuit.
   missing or undersized budgets. Recompute for the actual number of terminal
   claims, OOD points, folded queries, final coefficients and extra openings.
   Reserve masks for the enclosing PIOP separately. Never reuse masks.
-- Bind each enclosing sumcheck mask before the nonzero combination challenge. Authenticate
-  both its Boolean sum and terminal value with the packed mask PCS. Check
-  commitment hiding, linkage and all auxiliary openings in the same view.
+- For unified single-WHIR masking, sample every sumcheck coefficient before
+  committing the witness. Use fresh OS randomness independent of the paired
+  WHIR masks. The two families share no variables. Bind the root, exact
+  disjoint layout, statements and multiplicities before any GKR coin.
+  Check each Boolean sum and terminal mask evaluation via the deferred
+  obligations. Combine only verified reductions in pinned order, with a
+  nonzero merge coin after all responses. Require the resulting linear
+  claim alongside all point claims in the one opening of that same root.
+  In dual mode bind the corresponding setup scalar before $\alpha,\beta$.
+  The new beta term has degree at most 64. Account for the extra merge
+  challenge and the setup mixing error in the algebraic union.
+- Check the PCS response matrix on independent WHIR masks using the combined
+  point and sparse weights at absolute logical indices. Include the support
+  blocks and propagate through the actual folds. Independence alone cannot
+  certify the rank or hide the enclosing protocol's nonlinear disclosures.
   The current protocol exposes terminal evaluations and lookup fractions.
   Keep private inputs out until these disclosures are covered by a simulation
   argument or hidden by an additional protocol.

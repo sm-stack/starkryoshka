@@ -50,6 +50,7 @@ fn exercise<H: Hasher>(params: WhirParams) -> Result<Digest> {
     let statement = Statement {
         context: [7; 32],
         setup_root,
+        linear: None,
         witness_root,
         claims: &[claim],
     };
@@ -190,6 +191,7 @@ fn private_boolean_claim() -> Result<()> {
     let statement = Statement {
         context: [0; 32],
         setup_root,
+        linear: None,
         witness_root,
         claims: &[claim],
     };
@@ -202,7 +204,7 @@ fn mutations<H: Hasher>(params: WhirParams, statement: Statement, proof: &[u8]) 
     let reject = |data: &[u8]| WhirVerifier::<H>::verify(params, statement, None, data);
     // Two fold batches, one root and OOD. Locate the final table by
     // replaying the first transcript to count its canonical siblings.
-    let mut st = start::<H>(params, statement, false)?;
+    let mut st = start::<H>(params, statement, None)?;
     let mut wire = verifier::Reader(proof);
     wire.folds(&mut st, 0, &mut [Fp::ZERO; 3], false)?;
     st.t.absorb_digest(b"root", 1, &wire.word()?)?;
@@ -232,5 +234,105 @@ fn mutations<H: Hasher>(params: WhirParams, statement: Statement, proof: &[u8]) 
     assert_eq!(reject(&bad), Err(Error::Encoding));
     assert!(reject(&proof[..proof.len() - 1]).is_err());
     assert_eq!(reject(&[proof, &[0]].concat()), Err(Error::Encoding));
+    Ok(())
+}
+
+#[test]
+fn sparse_batches() -> Result<()> {
+    let table: Vec<_> = (0..1024).map(Fp::from_u64).collect();
+    let setup = table.clone();
+    let offset = 957;
+    let point: Vec<_> = (2..12).map(Fp::from_u64).collect();
+    let weights: Vec<_> = (1..=67).map(Fp::from_u64).collect();
+    let value = weights
+        .iter()
+        .zip(&table[offset..])
+        .map(|(&w, &v)| w * v)
+        .sum::<Fp>();
+    let linear = LinearClaim {
+        offset,
+        weights: &weights,
+        value,
+    };
+    for mode in [WrapMode::NonZk, WrapMode::Zk] {
+        for (batch, depth) in [(1, 0), (2, 9)] {
+            let p = schedule(mode, batch, depth);
+            let fixed = (batch == 2).then_some(setup.as_slice());
+            let oracle = Committed::<K>::new(p, &table, fixed)?;
+            let (witness_root, setup_root) = oracle.roots();
+            let frontier = oracle.frontier()?;
+            let claims = [Claim {
+                point: &point,
+                value: evaluate(&table, &point)?,
+                setup: if batch == 2 {
+                    evaluate(&setup, &point)?
+                } else {
+                    Fp::ZERO
+                },
+            }];
+            let s = Statement {
+                context: [1; 32],
+                witness_root,
+                setup_root,
+                claims: &claims,
+                linear: Some(linear),
+            };
+            let wire = oracle.prove_batch(s.context, s.claims, s.linear)?.encode();
+            if batch == 2 {
+                assert_eq!(wire[..24], value.to_be_bytes());
+                let mut bad = wire.clone();
+                bad[23] ^= 1;
+                assert!(WhirVerifier::<K>::verify(p, s, frontier.as_deref(), &bad).is_err());
+            }
+            let verify = |l| {
+                WhirVerifier::<K>::verify(
+                    p,
+                    Statement { linear: l, ..s },
+                    frontier.as_deref(),
+                    &wire,
+                )
+            };
+            verify(Some(linear))?;
+            assert!(verify(None).is_err());
+            let mut wrong = weights.clone();
+            wrong[1] = Fp::from_u64(3);
+            let mut changed = value.to_be_bytes();
+            changed[23] ^= 1;
+            for bad in [
+                LinearClaim {
+                    offset: offset ^ 1,
+                    ..linear
+                },
+                LinearClaim {
+                    weights: &wrong,
+                    ..linear
+                },
+                LinearClaim {
+                    value: Fp::from_be_bytes(&changed).ok_or(Error::Claim)?,
+                    ..linear
+                },
+            ] {
+                assert!(verify(Some(bad)).is_err());
+            }
+            for bad in [
+                LinearClaim {
+                    offset: usize::MAX,
+                    ..linear
+                },
+                LinearClaim {
+                    offset: offset + 1,
+                    ..linear
+                },
+                LinearClaim {
+                    weights: &[],
+                    ..linear
+                },
+            ] {
+                assert_eq!(verify(Some(bad)), Err(Error::Claim));
+            }
+            let other = schedule(mode, 3 - batch, 0);
+            assert!(WhirVerifier::<K>::verify(other, s, None, &wire).is_err());
+        }
+    }
     Ok(())
 }

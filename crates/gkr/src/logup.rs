@@ -3,7 +3,7 @@ use super::{
     Config, Error, Fp, GkrVerifier, Hasher, Point, Reader, Reduction, Result, Session, lerp, mle,
     small,
 };
-fn mask_len(n: usize) -> usize {
+pub(super) fn mask_len(n: usize) -> usize {
     n + 3 * n * (n + 1) / 2
 }
 fn combine(v: &[Fp], lambda: Fp) -> Fp {
@@ -53,12 +53,13 @@ impl<H: Hasher> GkrVerifier<H> {
     /// The context must bind multiplicity before drawing gamma.
     ///
     /// # Errors
-    /// Rejects invalid roots, layers, framing and mask openings.
+    /// Rejects invalid roots, layers, framing and mask messages.
     pub fn verify_logup_gkr(c: Config, proof: &[u8]) -> Result<Reduction> {
         let n = usize::from(c.n);
         let len = mask_len(n);
         let mut input = Reader(proof);
-        let mut st = Session::<H>::read(c, 3, 3, len, &mut input)?;
+        c.validate(len)?;
+        let mut st = Session::<H>::new(c, 3, 3)?;
         let gamma = st.t.challenge_field(b"gamma", 0)?;
         let mut root = [Fp::ZERO; 2];
         input.fields(&mut root)?;
@@ -77,7 +78,7 @@ impl<H: Hasher> GkrVerifier<H> {
                 let mut result = st.reduce(&point, &[v[0], gamma - v[1], gamma - v[3]])?;
                 result.fraction = Some(layer.frac);
                 result.selector = Some(u);
-                return st.finish(c, &input, len, result);
+                return st.finish(&input, len, result);
             }
         }
         Err(Error::Shape)
@@ -93,16 +94,17 @@ pub fn prove<H: Hasher>(
     multiplicity: &[Fp],
     table: &[Fp],
     query: &[Fp],
+    masks: super::ProverMasks,
 ) -> Result<super::Proof> {
     let n = usize::from(c.n);
-    let mut out = super::prover::Writer::<H>::new(c, 3, 3, mask_len(n))?;
+    let mut out = super::prover::Writer::new(c, masks, mask_len(n))?;
     if [multiplicity, table, query]
         .iter()
         .any(|v| v.len() != 1 << n)
     {
         return Err(Error::Shape);
     }
-    let mut st = out.session(c)?;
+    let mut st = Session::<H>::new(c, 3, 3)?;
     let gamma = st.t.challenge_field(b"gamma", 0)?;
     let mut nodes = Vec::with_capacity(2 << n);
     for ((&m, &t), &q) in multiplicity.iter().zip(table).zip(query) {

@@ -1,21 +1,44 @@
 use super::{Config, Error, Fp, Hasher, Result, Session};
-use starkryoshka_whir::{Committed, sample_zk_mask};
+use starkryoshka_whir::sample_zk_mask;
 
-/// Compact proof with the optional private WHIR opening appended.
-pub struct Proof {
-    bytes: Vec<u8>,
-    prefix: usize,
+/// Single-use coefficients. Pack each reduction into disjoint witness slots
+/// before committing, then bind that root into the proving configuration.
+pub struct ProverMasks(Vec<Fp>);
+
+impl super::Statement<'_> {
+    /// Fill the exact reserved slice with fresh OS samples and retain a
+    /// single-use copy for proving. Public proofs require an empty slice.
+    ///
+    /// # Errors
+    /// Fails on invalid dimensions, wrong slice length or OS entropy failure.
+    pub fn pack_masks(
+        self,
+        n: u8,
+        mode: super::WrapMode,
+        reserved: &mut [Fp],
+    ) -> Result<ProverMasks> {
+        if reserved.len() != self.mask_len(n, mode)? {
+            return Err(Error::Shape);
+        }
+        for x in &mut *reserved {
+            *x = sample_zk_mask().map_err(|_| Error::Pcs(starkryoshka_whir::Error::Entropy))?;
+        }
+        Ok(ProverMasks(reserved.to_vec()))
+    }
 }
+
+/// Compact reduction bytes. The enclosing protocol appends one shared WHIR proof.
+pub struct Proof(Vec<u8>);
 impl Proof {
-    /// Length of the GKR part, including the private root when present.
+    /// Size of this reduction in bytes.
     #[must_use]
     pub fn piop_bytes(&self) -> usize {
-        self.prefix
+        self.0.len()
     }
     /// Consume and return the canonical bytes.
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
-        self.bytes
+        self.0
     }
 }
 pub(super) fn columns(c: Config, cols: &[&[Fp]]) -> Result<Vec<Vec<Fp>>> {
@@ -24,49 +47,27 @@ pub(super) fn columns(c: Config, cols: &[&[Fp]]) -> Result<Vec<Vec<Fp>>> {
     }
     Ok(cols.iter().map(|v| v.to_vec()).collect())
 }
-pub(super) struct Writer<'a, H: Hasher> {
+pub(super) struct Writer {
     bytes: Vec<u8>,
     coeff: Vec<Fp>,
     used: usize,
-    oracle: Option<Committed<'a, H>>,
-    kind: u8,
-    width: u8,
 }
-impl<'a, H: Hasher> Writer<'a, H> {
-    pub fn new(c: Config<'a>, kind: u8, width: u8, len: usize) -> Result<Self> {
+impl Writer {
+    pub fn new(c: Config, masks: ProverMasks, len: usize) -> Result<Self> {
         c.validate(len)?;
-        let mut bytes = Vec::new();
-        let mut coeff = Vec::new();
-        let oracle = if let Some(p) = c.mask_params {
-            for _ in 0..len {
-                coeff.push(
-                    sample_zk_mask().map_err(|_| Error::Pcs(starkryoshka_whir::Error::Entropy))?,
-                );
-            }
-            coeff.resize(1 << p.log_degree, Fp::ZERO);
-            let oracle = Committed::<H>::new(p, &coeff, None)?;
-            coeff.truncate(len);
-            bytes.extend(oracle.roots().0);
-            Some(oracle)
+        let expected = if c.mode == super::WrapMode::Zk {
+            len
         } else {
-            None
+            0
         };
+        if masks.0.len() != expected {
+            return Err(Error::Shape);
+        }
         Ok(Self {
-            bytes,
-            coeff,
+            bytes: Vec::new(),
+            coeff: masks.0,
             used: 0,
-            oracle,
-            kind,
-            width,
         })
-    }
-    pub fn session(&self, c: Config) -> Result<Session<H>> {
-        Session::new(
-            c,
-            self.kind,
-            self.width,
-            self.oracle.as_ref().map(|o| o.roots().0),
-        )
     }
     pub fn next_mask(&mut self, len: usize) -> Result<&[Fp]> {
         let start = self.used;
@@ -78,17 +79,23 @@ impl<'a, H: Hasher> Writer<'a, H> {
             self.bytes.extend(x.to_be_bytes());
         }
     }
-    pub fn finish(mut self, mut st: Session<H>) -> Result<Proof> {
-        let prefix = self.bytes.len();
-        if let Some(oracle) = self.oracle {
-            let mut weights = vec![Fp::ZERO; self.coeff.len()];
-            let value = st.batch(&mut weights)?;
-            self.bytes
-                .extend(oracle.prove_linear(st.t.state(), &weights, value)?.encode());
+    pub fn finish<H: Hasher>(self, mut st: Session<H>) -> Result<Proof> {
+        if self.used != self.coeff.len() {
+            return Err(Error::Shape);
         }
-        Ok(Proof {
-            bytes: self.bytes,
-            prefix,
-        })
+        if st.private {
+            let mut weights = vec![Fp::ZERO; self.used];
+            let value = st.batch(&mut weights)?;
+            if weights
+                .iter()
+                .zip(self.coeff)
+                .map(|(&w, c)| w * c)
+                .sum::<Fp>()
+                != value
+            {
+                return Err(Error::Relation);
+            }
+        }
+        Ok(Proof(self.bytes))
     }
 }

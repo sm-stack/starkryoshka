@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from soundcalc_wrapper.field import PROTH191, P
-from soundcalc_wrapper.profiles import load_profiles
+from soundcalc_wrapper.profiles import load_profiles, verify
 from soundcalc_wrapper.sizes import multiproof_bits, reference_bits
 from soundcalc_wrapper.whir_jbr import WHIR, JohnsonBoundRegime
 
@@ -166,3 +166,23 @@ def test_reference_sibling_widths(reference):
                             2**depth, q, 1, width, 256, expected
                         )
                     )
+
+@pytest.mark.parametrize("n", [14, 16, 18, 20])
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("private", [False, True])
+def test_unified_reference(reference, n, batch, private):
+    """Compare the actual one- and two-tree physical schedules to upstream."""
+    whir, johnson, field, _ = reference
+    p = PROFILES[f"n{n}_128bit_jbr.json"]
+    result = verify(p, expanded=private, batch_size=batch)
+    params = dict(vars(result.whir.config))
+    assert params.pop("domain_shrink") == [1] * params["num_iterations"]
+    assert params["log_degree"] == n + int(private)
+    assert params["batch_size"] == batch
+    params["field"] = field
+    ref = whir.WHIR(whir.WHIRConfig(**params))
+    regime = johnson.JohnsonBoundRegime(field, explicit_m=p.explicit_m)
+    ours = JohnsonBoundRegime(PROTH191, explicit_m=p.explicit_m)
+    assert ref.get_pcs_security_levels(regime) == result.whir.get_pcs_security_levels(ours)
+    assert ref.get_proof_size_bits() == reference_bits(result.whir, False)
+    assert ref.get_expected_proof_size_bits() == reference_bits(result.whir, True)

@@ -15,8 +15,7 @@ contract GkrNegativeTest is GkrFixture {
     function testLookupMutations() public {
         for (uint8 i; i < 2; ++i) {
             bytes memory proof = fixture(i, "lookup");
-            uint256 start = i == 0 ? 0 : 32;
-            uint256[4] memory positions = [start + 23, start + 47, start + 71, start + 144 + (i == 0 ? 0 : 24) + 23];
+            uint256[4] memory positions = [uint256(23), 47, 71, 167 + (i == 0 ? 0 : 24)];
             for (uint256 j; j < positions.length; ++j) {
                 proof[positions[j]] ^= 0x01;
                 rejectLookup(i, proof);
@@ -24,19 +23,20 @@ contract GkrNegativeTest is GkrFixture {
             }
             rejectLookup(1 - i, proof);
             rejectLookup(i, bytes.concat(proof, hex"00"));
-            for (uint256 j = start + 24; j < start + 48; ++j) {
+            for (uint256 j = 24; j < 48; ++j) {
                 proof[j] = 0;
             }
             rejectLookup(i, proof);
         }
     }
 
-    function testMaskOpeningRequired() public {
+    function testPrivateLength() public {
         bytes memory proof = fixture(1, "lookup");
         proof[proof.length - 1] ^= 0x01;
         rejectLookup(1, proof);
-        // Remove the entire mask PCS while retaining the full masked PIOP.
-        assembly ("memory-safe") { mstore(proof, 12272) }
+        proof[proof.length - 1] ^= 0x01;
+        assert(proof.length == 12240);
+        assembly ("memory-safe") { mstore(proof, sub(mload(proof), 1)) }
         rejectLookup(1, proof);
     }
 
@@ -44,7 +44,7 @@ contract GkrNegativeTest is GkrFixture {
         for (uint8 i; i < 2; ++i) {
             G.Config memory c = config(i);
             bytes memory proof = fixture(i, "zero");
-            proof[i == 0 ? 23 : 79] ^= 0x01;
+            proof[i == 0 ? 23 : 47] ^= 0x01;
             VM.expectRevert(G.Relation.selector);
             verifier.verifyZerocheck(c, 3, terms(), proof);
         }

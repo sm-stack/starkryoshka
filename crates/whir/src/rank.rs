@@ -1,6 +1,6 @@
 //! Certify a full-row-rank minor of the linear response map on private masks.
 //! Restricting columns is conservative. Failure causes an abort, never a retry.
-use super::{Error, Fp, Result, WhirParams};
+use super::{Error, Fp, LinearClaim, Result, WhirParams};
 
 #[derive(Clone, Copy)]
 pub(super) struct Column {
@@ -15,7 +15,7 @@ pub(super) struct Rank {
     remaining: u32,
 }
 impl Rank {
-    pub fn new(params: WhirParams, weights: &[Fp]) -> Self {
+    pub fn new(params: WhirParams, weights: &[Fp], linear: Option<LinearClaim>) -> Self {
         let remaining = params
             .folding_factors
             .iter()
@@ -42,6 +42,17 @@ impl Rank {
             .take(4)
         {
             indices.extend(j * block..(j + 1) * block);
+        }
+        // Dense equality tensors can hide the sparse support from the scan
+        // above. Include every intersecting block for GKR-sized claims.
+        // Bound wider inputs by sampling blocks, still requiring full rank.
+        if let Some(l) = linear {
+            let first = l.offset / block;
+            let end = (l.offset + l.weights.len()).div_ceil(block);
+            let step = (end - first).div_ceil(1024 / block);
+            for j in (first..end).step_by(step) {
+                indices.extend(j * block..(j + 1) * block);
+            }
         }
         indices.sort_unstable();
         indices.dedup();

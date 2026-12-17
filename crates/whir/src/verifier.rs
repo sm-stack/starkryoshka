@@ -9,6 +9,26 @@ use starkryoshka_merkle::{ScratchNode, verify_multi_proof, verify_multi_proof_to
 
 pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 impl<'a> Reader<'a> {
+    fn initialize<H: Hasher>(
+        &mut self,
+        params: WhirParams,
+        statement: Statement,
+        frontier: Option<&[Digest]>,
+    ) -> Result<super::Start<H>> {
+        let fixed = if params.batch_size == 2 && statement.linear.is_some() {
+            Some(self.field()?)
+        } else {
+            None
+        };
+        let st = start::<H>(params, statement, fixed)?;
+        if frontier.is_some() != (params.frontier_depth == 9) {
+            return Err(Error::Params);
+        }
+        if let Some(nodes) = frontier {
+            starkryoshka_merkle::verify_frontier_root::<H>(SETUP, 9, nodes, &statement.setup_root)?;
+        }
+        Ok(st)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (bytes, tail) = self.0.split_at_checked(n).ok_or(Error::Encoding)?;
         self.0 = tail;
@@ -172,6 +192,21 @@ fn initial_inner(
     poly: &[Fp],
 ) -> Fp {
     let mut total = Fp::ZERO;
+    if let Some(l) = statement.linear {
+        let mut factor = Fp::PRIMITIVE_ROOT.pow_u64(l.offset as u64);
+        for (mut i, &w) in (l.offset..).zip(l.weights) {
+            let mut v = w;
+            if params.zk() {
+                v *= interpolate(Fp::ONE, -factor, coins[0]);
+                factor *= Fp::PRIMITIVE_ROOT;
+            }
+            for &r in &coins[usize::from(params.zk())..] {
+                v *= if i & 1 == 0 { Fp::ONE - r } else { r };
+                i >>= 1;
+            }
+            total += v * poly[i];
+        }
+    }
     for claim in statement.claims.iter().rev() {
         let mut inner = Fp::ZERO;
         for (i, &coef) in poly.iter().enumerate() {
@@ -212,26 +247,8 @@ fn terminal<H: Hasher>(
     coins: &[Fp],
     poly: &[Fp],
     terms: &[Term],
-    linear: bool,
 ) -> Result<()> {
-    let mut check = if linear {
-        // Fold the sparse public weights against the final table. Private
-        // coordinates project as (1, -10^i) on the first variable.
-        let mut total = Fp::ZERO;
-        let mut factor = Fp::ONE;
-        for (mut i, &w) in statement.claims[0].point.iter().enumerate() {
-            let mut v = w * interpolate(Fp::ONE, -factor, coins[0]);
-            for &r in &coins[1..] {
-                v *= if i & 1 == 0 { Fp::ONE - r } else { r };
-                i >>= 1;
-            }
-            total += v * poly[i];
-            factor *= Fp::PRIMITIVE_ROOT;
-        }
-        total
-    } else {
-        initial_inner(params, statement, st.beta, coins, poly)
-    };
+    let mut check = initial_inner(params, statement, st.beta, coins, poly);
     for term in terms {
         check += term.evaluate(coins, poly);
     }
@@ -254,53 +271,8 @@ impl<H: Hasher> WhirVerifier<H> {
         frontier: Option<&[Digest]>,
         proof: &[u8],
     ) -> Result<()> {
-        Self::verify_inner(params, statement, frontier, proof, false)
-    }
-    /// Verify a private witness inner product with implicit trailing zero weights.
-    ///
-    /// # Errors
-    /// Fails if the schedule, weights, proof or relation is invalid.
-    pub fn verify_linear(
-        params: WhirParams,
-        context: Digest,
-        witness_root: Digest,
-        weights: &[Fp],
-        value: Fp,
-        proof: &[u8],
-    ) -> Result<()> {
-        let claims = [super::Claim {
-            point: weights,
-            value,
-            setup: Fp::ZERO,
-        }];
-        Self::verify_inner(
-            params,
-            Statement {
-                context,
-                setup_root: [0; 32],
-                witness_root,
-                claims: &claims,
-            },
-            None,
-            proof,
-            true,
-        )
-    }
-    fn verify_inner(
-        params: WhirParams,
-        statement: Statement,
-        frontier: Option<&[Digest]>,
-        proof: &[u8],
-        linear: bool,
-    ) -> Result<()> {
-        let mut st = start::<H>(params, statement, linear)?;
-        if frontier.is_some() != (params.frontier_depth == 9) {
-            return Err(Error::Params);
-        }
-        if let Some(nodes) = frontier {
-            starkryoshka_merkle::verify_frontier_root::<H>(SETUP, 9, nodes, &statement.setup_root)?;
-        }
         let mut input = Reader(proof);
+        let mut st = input.initialize::<H>(params, statement, frontier)?;
         let mut root = statement.witness_root;
         let mut coins = [Fp::ZERO; MAX_N];
         let mut used = 0;
@@ -329,7 +301,6 @@ impl<H: Hasher> WhirVerifier<H> {
                     &coins[..used],
                     poly,
                     &terms[..nterms],
-                    linear,
                 )?;
             } else {
                 next = input.word()?;

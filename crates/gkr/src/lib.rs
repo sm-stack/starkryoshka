@@ -11,11 +11,11 @@ pub mod sumcheck;
 pub mod zerocheck;
 use core::marker::PhantomData;
 #[cfg(feature = "prover")]
-pub use prover::Proof;
+pub use prover::{Proof, ProverMasks};
 use starkryoshka_field::Fp;
 use starkryoshka_transcript::{Digest, Hasher, Transcript, TranscriptError};
+use starkryoshka_whir::LinearClaim;
 pub use starkryoshka_whir::WrapMode;
-use starkryoshka_whir::{WhirParams, WhirVerifier};
 
 const MAX_N: usize = 20;
 const MAX_COLUMNS: usize = 64;
@@ -24,15 +24,13 @@ const MAX_MASK: usize = MAX_N + 3 * MAX_N * (MAX_N + 1) / 2;
 /// Trusted configuration. Bind all witness and setup commitments, public
 /// inputs and the circuit to `context` before sampling any GKR coins.
 #[derive(Clone, Copy)]
-pub struct Config<'a> {
+pub struct Config {
     /// Logarithm of the number of rows.
     pub n: u8,
     /// Verifier-selected policy.
     pub mode: WrapMode,
     /// External statement digest.
     pub context: Digest,
-    /// Pinned private witness-only WHIR schedule, absent for public proofs.
-    pub mask_params: Option<WhirParams<'a>>,
 }
 /// Malformed input, false relation or commitment failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +47,7 @@ pub enum Error {
     Challenge,
     /// Transcript failure.
     Transcript(TranscriptError),
-    /// Mask commitment failure.
+    /// Private randomness failure.
     Pcs(starkryoshka_whir::Error),
 }
 impl From<TranscriptError> for Error {
@@ -73,15 +71,15 @@ type Result<T> = core::result::Result<T, Error>;
 /// One reduced batch. This is a partial verification result until the
 /// caller checks `values()` at `point()` against the committed columns.
 #[derive(Debug, PartialEq, Eq)]
-#[must_use = "authenticate the terminal column evaluations"]
+#[must_use = "authenticate the terminal columns and any deferred masks"]
 pub struct Reduction {
     point: Point,
     values: [Fp; MAX_COLUMNS],
     len: usize,
     /// Final transcript digest for the enclosing PCS.
     pub context: Digest,
-    /// Authenticated private mask root, if present.
-    pub mask_root: Option<Digest>,
+    /// Private linear obligation against the same precommitted witness.
+    pub mask: Option<DeferredMask>,
     /// Interpolated leaf numerator and denominator for lookup reductions.
     pub fraction: Option<[Fp; 2]>,
     /// Leaf selector, prepended to the column point for the fraction.
@@ -115,6 +113,35 @@ impl Reduction {
         })
     }
 }
+/// A complete reduction's mask obligations, batched after its last response.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeferredMask {
+    weights: [Fp; MAX_MASK],
+    len: usize,
+    value: Fp,
+}
+
+impl DeferredMask {
+    /// Place the obligation at the circuit's reserved logical offset.
+    #[must_use]
+    pub fn claim(&self, offset: usize) -> LinearClaim<'_> {
+        LinearClaim {
+            offset,
+            weights: &self.weights[..self.len],
+            value: self.value,
+        }
+    }
+}
+
+/// Combined context and optional WHIR obligation for ordered reductions.
+#[must_use = "pass the context and linear claim to the same WHIR opening"]
+pub struct Batch<'a> {
+    /// Transcript after binding every reduction and the reserved offset.
+    pub context: Digest,
+    /// One linear claim over consecutive mask blocks, absent in public mode.
+    pub linear: Option<LinearClaim<'a>>,
+}
+
 /// Stateless, bounded, allocation-free verifier.
 pub struct GkrVerifier<H: Hasher>(PhantomData<H>);
 
@@ -151,7 +178,7 @@ struct Mask {
 }
 struct Session<H: Hasher> {
     t: Transcript<H>,
-    root: Option<Digest>,
+    private: bool,
     masks: [Mask; MAX_N],
     count: usize,
 }
@@ -161,46 +188,24 @@ fn small(i: usize) -> u32 {
 fn lerp(a: Fp, b: Fp, r: Fp) -> Fp {
     a + r * (b - a)
 }
-impl Config<'_> {
+impl Config {
     fn validate(self, len: usize) -> Result<()> {
         if !(1..=MAX_N).contains(&usize::from(self.n)) || len > MAX_MASK {
             return Err(Error::Shape);
         }
-        match (self.mode, self.mask_params) {
-            (WrapMode::NonZk, None) => Ok(()),
-            (WrapMode::Zk, Some(p)) => {
-                p.validate()?;
-                if p.batch_size != 1 || p.wrap_mode != WrapMode::Zk || len > 1 << p.log_degree {
-                    return Err(Error::Shape);
-                }
-                Ok(())
-            }
-            _ => Err(Error::Shape),
-        }
+        Ok(())
     }
 }
 impl<H: Hasher> Session<H> {
-    fn new(c: Config, kind: u8, width: u8, root: Option<Digest>) -> Result<Self> {
-        let mut t = c.mode.init::<H>(0, 0, c.context, [0; 32], b"gkr/v1")?;
+    fn new(c: Config, kind: u8, width: u8) -> Result<Self> {
+        let mut t = c.mode.init::<H>(0, 0, c.context, [0; 32], b"gkr/v2")?;
         t.absorb(b"shape", 0, &[kind, c.n, width])?;
-        if let Some(ref digest) = root {
-            t.absorb_digest(b"mask", 0, digest)?;
-        }
         Ok(Self {
             t,
-            root,
+            private: c.mode == WrapMode::Zk,
             masks: [Mask::default(); MAX_N],
             count: 0,
         })
-    }
-    fn read(c: Config, kind: u8, width: u8, len: usize, input: &mut Reader) -> Result<Self> {
-        c.validate(len)?;
-        let root = if c.mode == WrapMode::Zk {
-            Some(input.word()?)
-        } else {
-            None
-        };
-        Self::new(c, kind, width, root)
     }
     fn reduce(&self, point: &Point, values: &[Fp]) -> Result<Reduction> {
         let mut result = Reduction {
@@ -208,7 +213,7 @@ impl<H: Hasher> Session<H> {
             values: [Fp::ZERO; MAX_COLUMNS],
             len: values.len(),
             context: self.t.state(),
-            mask_root: self.root,
+            mask: None,
             fraction: None,
             selector: None,
         };
@@ -250,21 +255,19 @@ impl<H: Hasher> Session<H> {
         }
         Ok(total)
     }
-    fn finish(
-        mut self,
-        c: Config,
-        input: &Reader,
-        len: usize,
-        mut result: Reduction,
-    ) -> Result<Reduction> {
-        if let (Some(root), Some(p)) = (self.root, c.mask_params) {
-            let mut buf = [Fp::ZERO; MAX_MASK];
-            let w = &mut buf[..len];
-            let value = self.batch(w)?;
-            result.context = self.t.state();
-            WhirVerifier::<H>::verify_linear(p, result.context, root, w, value, input.0)?;
-        } else if !input.0.is_empty() {
+    fn finish(mut self, input: &Reader, len: usize, mut result: Reduction) -> Result<Reduction> {
+        if !input.0.is_empty() {
             return Err(Error::Encoding);
+        }
+        if self.private {
+            let mut weights = [Fp::ZERO; MAX_MASK];
+            let value = self.batch(&mut weights[..len])?;
+            result.context = self.t.state();
+            result.mask = Some(DeferredMask {
+                weights,
+                len,
+                value,
+            });
         }
         Ok(result)
     }
@@ -283,9 +286,90 @@ pub enum Statement<'a> {
     Lookup,
 }
 
+impl Statement<'_> {
+    /// Required logical slots in the witness, before WHIR expansion.
+    ///
+    /// # Errors
+    /// Rejects unsupported dimensions or product degrees.
+    pub fn mask_len(self, n: u8, mode: WrapMode) -> Result<usize> {
+        let n = usize::from(n);
+        if !(1..=MAX_N).contains(&n) {
+            return Err(Error::Shape);
+        }
+        let len = match self {
+            Self::Product(d @ (2 | 3), _) => 1 + n * usize::from(d),
+            Self::Product(..) => return Err(Error::Shape),
+            Self::Gates(_) => 1 + 3 * n,
+            Self::Lookup => logup::mask_len(n),
+        };
+        Ok(if mode == WrapMode::Zk { len } else { 0 })
+    }
+}
+
 impl<H: Hasher> GkrVerifier<H> {
-    /// Decode a complete canonical proof and check the reduction, including
-    /// any private mask opening. Authenticate the returned columns separately.
+    /// Bind ordered reduction digests and combine their contiguous private
+    /// mask blocks by successive powers of one fresh nonzero challenge.
+    /// The caller pins the order, offset and common witness via the contexts.
+    ///
+    /// # Errors
+    /// Rejects empty or mixed batches, invalid offsets and wrong scratch lengths.
+    pub fn batch_reductions<'a>(
+        mode: WrapMode,
+        reductions: &[&Reduction],
+        offset: usize,
+        weights: &'a mut [Fp],
+    ) -> Result<Batch<'a>> {
+        let offset32 = u32::try_from(offset).map_err(|_| Error::Shape)?;
+        if reductions.is_empty()
+            || reductions.len() > MAX_COLUMNS
+            || (mode == WrapMode::NonZk && offset != 0)
+        {
+            return Err(Error::Shape);
+        }
+        let mut t = mode.init::<H>(0, 0, [0; 32], [0; 32], b"gkr/batch/v1")?;
+        t.absorb(b"offset", 0, &offset32.to_be_bytes())?;
+        let mut len = 0;
+        for (i, r) in reductions.iter().enumerate() {
+            if r.mask.is_some() != (mode == WrapMode::Zk) {
+                return Err(Error::Shape);
+            }
+            len += r.mask.as_ref().map_or(0, |m| m.len);
+            t.absorb_digest(b"reduction", small(i), &r.context)?;
+        }
+        if weights.len() != len || offset.checked_add(len).is_none_or(|end| end > 1 << MAX_N) {
+            return Err(Error::Shape);
+        }
+        let linear = if mode == WrapMode::Zk {
+            let eta = t.challenge_field(b"mask-merge", 0)?;
+            if eta == Fp::ZERO {
+                return Err(Error::Challenge);
+            }
+            let mut power = Fp::ONE;
+            let mut value = Fp::ZERO;
+            let mut dst = weights.iter_mut();
+            for r in reductions {
+                let m = r.mask.as_ref().ok_or(Error::Shape)?.claim(0);
+                for (slot, &w) in dst.by_ref().take(m.weights.len()).zip(m.weights) {
+                    *slot = power * w;
+                }
+                value += power * m.value;
+                power *= eta;
+            }
+            Some(LinearClaim {
+                offset,
+                weights,
+                value,
+            })
+        } else {
+            None
+        };
+        Ok(Batch {
+            context: t.state(),
+            linear,
+        })
+    }
+
+    /// Check the reduction. Authenticate all columns and deferred masks separately.
     ///
     /// # Errors
     /// Rejects malformed statements, wire data and failed relations.

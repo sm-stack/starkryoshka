@@ -17,6 +17,7 @@ test:
 	cargo run -p starkryoshka-cli --no-default-features -- verify-phase1b-vectors
 	cargo run -p starkryoshka-cli --no-default-features -- verify-whir
 	cargo run -p starkryoshka-cli --no-default-features -- verify-gkr
+	cargo run -p starkryoshka-cli --no-default-features -- verify-unified
 
 lint:
 	cargo fmt --all -- --check

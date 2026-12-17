@@ -179,10 +179,49 @@ def test_stage_b_search():
     assert stage_b(10) == PROFILES["comparison/n14_b10.json"]
     assert stage_b(12) == N14
 
+
 def test_gkr_wire_budget():
     assert piop_rounds(16) == 152
     assert piop_bytes(16) == 1224 + 11472
-    assert piop_bytes(16, private=True) == 1304 + 12272
+    assert piop_bytes(16, private=True) == 1272 + 12240
     assert piop_bytes(12, width=5) == 24 * (3 * 12 + 5) + 6912
     with pytest.raises(ValueError):
         piop_bytes(21)
+
+    assert piop_bytes(12, width=16, private=True) == 8784
+    assert piop_bytes(12, width=16) == 8160
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("private", [False, True])
+def test_wide_gas_and_sizes(batch, private):
+    w = verify(N16, expanded=private, batch_size=batch, row_log=12).whir
+    opts = dict(private=private, row_log=12, width=16)
+    proof = proof_size(w, False, **opts)
+    assert proof.total == (proof.single if batch == 1 else proof.dual)
+    assert proof.total == proof.fields * 24 + proof.digests * 32 + 8 * proof.nonces
+    sparse = proof_size(w, False, linear=True, **opts)
+    assert sparse.single == proof.single
+    assert sparse.dual == proof.dual + (0 if private else 24)
+    assert sparse.fields == proof.fields + int(batch == 2 and not private)
+    assert proof.nonces == 3
+    assert proof.piop == piop_bytes(12, width=16, private=private)
+    g = estimate(w, **opts)
+    assert (g.frontier == 0) == (batch == 1)
+    assert g.total_bytes == 164 + 32 * math.ceil(proof.total / 32)
+    assert g.eip7976_floor == 21_000 + 64 * g.total_bytes
+    assert g.eip7976_margin == g.safety_margin + 24 * g.total_bytes
+    assert g.eip7976_absorbed == (g.execution <= 48 * g.total_bytes)
+    assert g.glamsterdam_gas == max(g.standard_tx_gas, g.eip7976_floor)
+    expensive = replace(g, overhead=g.overhead + g.eip7976_margin + 1)
+    assert not expensive.eip7976_absorbed and expensive.eip7976_margin == -1
+    assert expensive.glamsterdam_gas == expensive.standard_tx_gas
+
+
+def test_report(capsys):
+    cli.report({"n16": N16})
+    output = capsys.readouterr().out
+    for setup in ("DirectEval", "CommittedTree"):
+        for mode in ("NonZk", "Zk"):
+            assert f"n16 wide | {mode} | {setup} | 12 | 16 | 90" in output
+    assert "Pectra EIP-7623" in output and "Glamsterdam EIP-7976" in output

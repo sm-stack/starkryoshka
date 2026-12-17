@@ -33,6 +33,29 @@ contract N16WhirVerifier {
         view
         returns (bool)
     {
+        W.LinearClaim memory empty;
+        return check(context, witnessRoot, claims, empty, proof);
+    }
+
+    /// @notice Include a witness-only claim over a reserved logical slice.
+    function verifyBatch(
+        bytes32 context,
+        bytes32 witnessRoot,
+        W.Claim[] calldata claims,
+        W.LinearClaim calldata linear,
+        bytes calldata proof
+    ) external view returns (bool) {
+        if (linear.weights.length == 0) revert W.InvalidClaim();
+        return check(context, witnessRoot, claims, linear, proof);
+    }
+
+    function check(
+        bytes32 context,
+        bytes32 witnessRoot,
+        W.Claim[] calldata claims,
+        W.LinearClaim memory linear,
+        bytes calldata proof
+    ) private view returns (bool) {
         W.Params memory params = W.Params(
             P.N16_LOG_DEGREE,
             P.N16_LOG_INV_RATE,
@@ -46,6 +69,6 @@ contract N16WhirVerifier {
             frontier == address(0) ? 0 : 9,
             mode == 0 ? P.N16_MIN_BLINDING_DOF : P.N16_EXPANDED_MIN_BLINDING_DOF
         );
-        return W.verify(params, W.Statement(context, setupRoot, witnessRoot, claims, frontier, codeHash), proof);
+        return W.verify(params, W.Statement(context, setupRoot, witnessRoot, claims, linear, frontier, codeHash), proof);
     }
 }

@@ -73,6 +73,18 @@ pub struct Claim<'a> {
     pub setup: Fp,
 }
 
+/// Inner product with a contiguous slice of the logical witness. Dual
+/// proofs bind the corresponding setup inner product before batching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinearClaim<'a> {
+    /// First logical index, before private expansion.
+    pub offset: usize,
+    /// Nonempty coefficients, with implicit zeros outside the slice.
+    pub weights: &'a [Fp],
+    /// Claimed witness inner product.
+    pub value: Fp,
+}
+
 /// External binding for the PCS instance.
 #[derive(Clone, Copy)]
 pub struct Statement<'a> {
@@ -84,6 +96,8 @@ pub struct Statement<'a> {
     pub witness_root: Digest,
     /// Public evaluation claims.
     pub claims: &'a [Claim<'a>],
+    /// Optional final functional, batched after all point claims.
+    pub linear: Option<LinearClaim<'a>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -238,8 +252,11 @@ struct Start<H: Hasher> {
     beta: Fp,
     claim: Fp,
 }
-fn start<H: Hasher>(p: WhirParams, s: Statement, linear: bool) -> Result<Start<H>> {
+fn start<H: Hasher>(p: WhirParams, s: Statement, linear_setup: Option<Fp>) -> Result<Start<H>> {
     p.validate()?;
+    if linear_setup.is_some() != (p.batch_size == 2 && s.linear.is_some()) {
+        return Err(Error::Claim);
+    }
     if s.claims.is_empty() || s.claims.len() > 64 || (p.batch_size == 1 && s.setup_root != [0; 32])
     {
         return Err(Error::Claim);
@@ -264,31 +281,35 @@ fn start<H: Hasher>(p: WhirParams, s: Statement, linear: bool) -> Result<Start<H
         .wrap_mode
         .init::<H>(0, 0, base, s.setup_root, &s.witness_root)?;
     for (j, c) in (0u32..).zip(s.claims) {
-        if linear {
-            if !p.zk()
-                || p.batch_size != 1
-                || s.claims.len() != 1
-                || c.point.is_empty()
-                || c.point.len() > 1 << p.log_degree
-                || c.setup != Fp::ZERO
-            {
-                return Err(Error::Claim);
-            }
-        } else if c.point.len() != p.log_degree as usize
-            || (p.batch_size == 1 && c.setup != Fp::ZERO)
+        if c.point.len() != p.log_degree as usize || (p.batch_size == 1 && c.setup != Fp::ZERO) {
+            return Err(Error::Claim);
+        }
+        t.absorb_fields(b"point", j, c.point)?;
+        t.absorb_fields(b"values", j, &[c.value, c.setup])?;
+    }
+    if let Some(l) = s.linear {
+        if l.weights.is_empty()
+            || l.offset
+                .checked_add(l.weights.len())
+                .is_none_or(|end| end > 1 << p.log_degree)
         {
             return Err(Error::Claim);
         }
-        t.absorb_fields(if linear { b"linear" } else { b"point" }, j, c.point)?;
-        t.absorb_fields(b"values", j, &[c.value, c.setup])?;
+        let j = round(s.claims.len());
+        t.absorb(b"offset", j, &round(l.offset).to_be_bytes())?;
+        t.absorb_fields(b"linear", j, l.weights)?;
+        t.absorb_field(b"value", j, l.value)?;
+        if let Some(fixed) = linear_setup {
+            t.absorb_field(b"linear-setup", j, fixed)?;
+        }
     }
     let alpha = t.challenge_field(b"alpha", 0)?;
     let beta = t.challenge_field(b"beta", 0)?;
-    let claim = s
-        .claims
-        .iter()
-        .rev()
-        .fold(Fp::ZERO, |acc, c| acc * beta + c.value + alpha * c.setup);
+    let linear_value =
+        s.linear.map_or(Fp::ZERO, |l| l.value) + alpha * linear_setup.unwrap_or_default();
+    let claim = s.claims.iter().rev().fold(linear_value, |acc, c| {
+        acc * beta + c.value + alpha * c.setup
+    });
     Ok(Start {
         t,
         alpha,

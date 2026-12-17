@@ -13,27 +13,15 @@ impl Hasher for Alternate {
         self.0.finalize()
     }
 }
-fn config(n: u8, mode: WrapMode) -> Config<'static> {
+fn config(n: u8, mode: WrapMode) -> Config {
     Config {
         n,
         mode,
         context: [42; 32],
-        mask_params: (mode == WrapMode::Zk).then_some(WhirParams {
-            log_degree: 10,
-            log_inv_rate: 3,
-            folding_factors: &[4, 3],
-            domain_shrink: &[1, 1],
-            num_queries: &[4, 3],
-            grinding_bits_queries: &[8, 8],
-            num_ood_samples: &[1],
-            batch_size: 1,
-            constraint_degree: 3,
-            hash_size_bits: 256,
-            wrap_mode: WrapMode::Zk,
-            frontier_depth: 0,
-            min_zk_blinding_dof: 183,
-        }),
     }
+}
+fn masks(c: Config, s: Statement) -> Result<ProverMasks> {
+    s.pack_masks(c.n, c.mode, &mut vec![Fp::ZERO; s.mask_len(c.n, c.mode)?])
 }
 const MODES: [WrapMode; 2] = [WrapMode::NonZk, WrapMode::Zk];
 
@@ -66,11 +54,13 @@ fn products<H: Hasher>(mode: WrapMode) -> Result<()> {
         let claim = (0..32)
             .map(|i| factors.iter().map(|v| v[i]).product::<Fp>())
             .sum();
-        let mut bytes = sumcheck::prove::<H>(c, factors, claim)?.encode();
+        let mut bytes =
+            sumcheck::prove::<H>(c, factors, claim, masks(c, Statement::Product(d, claim))?)?
+                .encode();
         let result = GkrVerifier::<H>::verify_sumcheck(c, d, claim, &bytes)?;
         check_columns(&result, factors);
         assert!(GkrVerifier::<H>::verify_sumcheck(c, d, claim + Fp::ONE, &bytes).is_err());
-        let pos = if mode == WrapMode::Zk { 79 } else { 23 };
+        let pos = if mode == WrapMode::Zk { 47 } else { 23 };
         bytes[pos] ^= 1;
         assert!(GkrVerifier::<H>::verify_sumcheck(c, d, claim, &bytes).is_err());
     }
@@ -90,12 +80,21 @@ fn products<H: Hasher>(mode: WrapMode) -> Result<()> {
         width: 3,
         terms: &terms,
     };
-    let proof = zerocheck::prove::<H>(c, gates, &cols)?.encode();
+    let proof =
+        zerocheck::prove::<H>(c, gates, &cols, masks(c, Statement::Gates(gates))?)?.encode();
     let r = GkrVerifier::<H>::verify_zerocheck(c, gates, &proof)?;
     check_columns(&r, &cols);
     assert_eq!(r.claim(0, Some(1))?.setup, r.values()[1]);
     assert!(r.claim(3, None).is_err());
-    assert!(zerocheck::prove::<H>(c, gates, &[&first, &second, &second]).is_err());
+    assert!(
+        zerocheck::prove::<H>(
+            c,
+            gates,
+            &[&first, &second, &second],
+            masks(c, Statement::Gates(gates))?
+        )
+        .is_err()
+    );
     let mut changed = c;
     changed.context[0] ^= 1;
     assert!(GkrVerifier::<H>::verify_zerocheck(changed, gates, &proof).is_err());
@@ -119,18 +118,19 @@ fn lookup<H: Hasher>(n: u8, mode: WrapMode) -> Result<()> {
         .map(|i| table[2 * i % table.len()])
         .collect();
     let start = std::time::Instant::now();
-    let proof = logup::prove::<H>(c, &multiplicity, &table, &query)?;
+    let proof = logup::prove::<H>(
+        c,
+        &multiplicity,
+        &table,
+        &query,
+        masks(c, Statement::Lookup)?,
+    )?;
     let time = start.elapsed();
     let depth = usize::from(n);
     let fields = 2 + 4 * (depth + 1) + 3 * depth * (depth + 1) / 2;
     assert_eq!(
         proof.piop_bytes(),
-        24 * fields
-            + if mode == WrapMode::Zk {
-                32 + 48 * depth
-            } else {
-                0
-            }
+        24 * fields + if mode == WrapMode::Zk { 48 * depth } else { 0 }
     );
     let bytes = proof.encode();
     println!("n{n} {mode:?} lookup prove {time:?}, {} bytes", bytes.len());
@@ -175,17 +175,35 @@ fn invalid_inputs() -> Result<()> {
     let mut query = table;
     query[0] = Fp::from_u64(4);
     assert!(matches!(
-        logup::prove::<K>(c, &[Fp::ONE; 4], &table, &query),
+        logup::prove::<K>(
+            c,
+            &[Fp::ONE; 4],
+            &table,
+            &query,
+            masks(c, Statement::Lookup)?
+        ),
         Err(Error::Relation)
     ));
     assert!(matches!(
-        logup::prove::<K>(c, &[Fp::TWO; 4], &table, &table),
+        logup::prove::<K>(
+            c,
+            &[Fp::TWO; 4],
+            &table,
+            &table,
+            masks(c, Statement::Lookup)?
+        ),
         Err(Error::Relation)
     ));
-    let mut st = Session::<K>::new(c, 3, 3, None)?;
+    let mut st = Session::<K>::new(c, 3, 3)?;
     table[0] = st.t.challenge_field(b"gamma", 0)?;
     assert!(matches!(
-        logup::prove::<K>(c, &[Fp::ONE; 4], &table, &table),
+        logup::prove::<K>(
+            c,
+            &[Fp::ONE; 4],
+            &table,
+            &table,
+            masks(c, Statement::Lookup)?
+        ),
         Err(Error::Pole)
     ));
     assert!(GkrVerifier::<K>::verify_logup_gkr(config(21, WrapMode::Zk), &[]).is_err());
@@ -197,20 +215,19 @@ fn tampering_and_freshness() -> Result<()> {
     let table: Vec<_> = (0..32).map(Fp::from_u64).collect();
     for mode in MODES {
         let c = config(5, mode);
-        let prove = || logup::prove::<K>(c, &[Fp::ONE; 32], &table, &table);
+        let prove = || {
+            logup::prove::<K>(
+                c,
+                &[Fp::ONE; 32],
+                &table,
+                &table,
+                masks(c, Statement::Lookup)?,
+            )
+        };
         let proof = prove()?;
-        let prefix = proof.piop_bytes();
         let mut bytes = proof.encode();
-        let offset = if mode == WrapMode::Zk { 32 } else { 0 };
         assert_eq!(bytes == prove()?.encode(), mode == WrapMode::NonZk);
-        for pos in [
-            offset + 23,
-            offset + 47,
-            offset + 71,
-            offset + 167,
-            prefix - 1,
-            bytes.len() - 1,
-        ] {
+        for pos in [23, 47, 71, 167, bytes.len() - 1] {
             bytes[pos] ^= 1;
             assert!(GkrVerifier::<K>::verify_logup_gkr(c, &bytes).is_err());
             bytes[pos] ^= 1;
@@ -223,12 +240,9 @@ fn tampering_and_freshness() -> Result<()> {
             .is_err()
         );
         assert!(GkrVerifier::<K>::verify_logup_gkr(c, &bytes[..bytes.len() - 1]).is_err());
-        if mode == WrapMode::Zk {
-            assert!(GkrVerifier::<K>::verify_logup_gkr(c, &bytes[..prefix]).is_err());
-        }
         bytes.push(0);
         assert!(GkrVerifier::<K>::verify_logup_gkr(c, &bytes).is_err());
-        bytes[offset..offset + 24].fill(255);
+        bytes[..24].fill(255);
         assert_eq!(
             GkrVerifier::<K>::verify_logup_gkr(c, &bytes),
             Err(Error::Encoding)
@@ -238,60 +252,140 @@ fn tampering_and_freshness() -> Result<()> {
 }
 
 #[test]
-fn lookup_opens_against_precommitted_columns() -> Result<()> {
-    use starkryoshka_transcript::Domain;
-    use starkryoshka_whir::{Committed, Statement as Opening};
-    let table: Vec<_> = (0..1024).map(Fp::from_u64).collect();
+fn unified_masks_and_terminals() -> Result<()> {
+    type V = GkrVerifier<K>;
+    use starkryoshka_whir::{Claim, Committed, Statement as Opening, WhirVerifier};
+    let table: Vec<_> = (0..128).map(Fp::from_u64).collect();
     let query: Vec<_> = table.iter().rev().copied().collect();
-    let multiplicity = vec![Fp::ONE; 1024];
+    let ones = [Fp::ONE; 128];
     for mode in MODES {
-        let mut cfg = config(10, mode);
-        let mut params = config(10, WrapMode::Zk).mask_params.ok_or(Error::Shape)?;
-        params.wrap_mode = mode;
-        let dual = WhirParams {
-            batch_size: 2,
-            frontier_depth: 9,
-            ..params
+        let params = test_schedule(mode);
+        let gates = boolean_gate();
+        let mut cfg = config(7, mode);
+        let mut w = vec![Fp::ZERO; 1024];
+        w[..128].copy_from_slice(&ones);
+        w[128..256].copy_from_slice(&table);
+        w[256..384].copy_from_slice(&query);
+        let z = Statement::Gates(gates);
+        let l = Statement::Lookup;
+        let nz = z.mask_len(7, mode)?;
+        let len = nz + l.mask_len(7, mode)?;
+        let offset = if mode == WrapMode::Zk { 899 } else { 0 };
+        let (gate_slots, lookup_slots) = w[offset..offset + len].split_at_mut(nz);
+        let zm = z.pack_masks(7, mode, gate_slots)?;
+        let lm = l.pack_masks(7, mode, lookup_slots)?;
+        let oracle = Committed::<K>::new(params, &w, None)?;
+        let (witness_root, setup_root) = oracle.roots();
+        cfg.context = witness_root;
+        let zero = zerocheck::prove::<K>(cfg, gates, &[&ones], zm)?.encode();
+        let lookup = logup::prove::<K>(cfg, &ones, &table, &query, lm)?.encode();
+
+        let zr = V::decode(cfg, z, &zero)?;
+        let lr = V::decode(cfg, l, &lookup)?;
+        let mut changed = cfg;
+        changed.context[0] ^= 1;
+        assert!(V::decode(changed, l, &lookup).is_err());
+        let mut buf = vec![Fp::ZERO; len];
+        let batch = V::batch_reductions(mode, &[&zr, &lr], offset, &mut buf)?;
+        if let Some(linear) = batch.linear {
+            assert_eq!(
+                linear.value,
+                linear
+                    .weights
+                    .iter()
+                    .zip(&w[offset..])
+                    .map(|(&x, &y)| x * y)
+                    .sum::<Fp>()
+            );
+            assert!(V::batch_reductions(mode, &[&zr, &lr], offset, &mut []).is_err());
+        }
+        let points = [
+            (zr.point(), 0),
+            (lr.point(), 0),
+            (lr.point(), 1),
+            (lr.point(), 2),
+        ]
+        .map(|(r, col)| {
+            let mut point = r.to_vec();
+            point.extend((0..3).map(|i| Fp::from_u64((col >> i) & 1u64)));
+            point
+        });
+        let claims = [0, 1, 2, 3].map(|i| Claim {
+            point: &points[i],
+            value: if i == 0 {
+                zr.values()[0]
+            } else {
+                lr.values()[i - 1]
+            },
+            setup: Fp::ZERO,
+        });
+        let opening = Opening {
+            context: batch.context,
+            witness_root,
+            setup_root,
+            claims: &claims,
+            linear: batch.linear,
         };
-        let queries = Committed::<K>::new(dual, &query, Some(&table))?;
-        let counts = Committed::<K>::new(params, &multiplicity, None)?;
-        let (q_root, t_root) = queries.roots();
-        let m_root = counts.roots().0;
-        cfg.context = K::hash(Domain::Init, &[b"lookup-test", &q_root, &t_root, &m_root])?;
-        let proof = logup::prove::<K>(cfg, &multiplicity, &table, &query)?.encode();
-        let reduced = GkrVerifier::<K>::decode(cfg, Statement::Lookup, &proof)?;
-        for (oracle, schedule, claim) in [
-            (queries, dual, reduced.claim(2, Some(1))?),
-            (counts, params, reduced.claim(0, None)?),
-        ] {
-            let (witness_root, setup_root) = oracle.roots();
-            let frontier = oracle.frontier()?;
-            let claims = [claim];
-            let opening = Opening {
-                context: reduced.context,
-                witness_root,
-                setup_root,
-                claims: &claims,
-            };
-            let bytes = oracle.prove(reduced.context, &claims)?.encode();
-            WhirVerifier::<K>::verify(schedule, opening, frontier.as_deref(), &bytes)?;
-            let wrong = [starkryoshka_whir::Claim {
-                value: claim.value + Fp::ONE,
-                ..claim
-            }];
+        let proof = oracle
+            .prove_batch(batch.context, &claims, batch.linear)?
+            .encode();
+        WhirVerifier::<K>::verify(params, opening, None, &proof)?;
+        let verify = |s| WhirVerifier::<K>::verify(params, s, None, &proof);
+        let mut wrong = claims;
+        wrong[1].value += Fp::ONE;
+        assert!(
+            verify(Opening {
+                claims: &wrong,
+                ..opening
+            })
+            .is_err()
+        );
+        if mode == WrapMode::Zk {
             assert!(
-                WhirVerifier::<K>::verify(
-                    schedule,
-                    Opening {
-                        claims: &wrong,
-                        ..opening
-                    },
-                    frontier.as_deref(),
-                    &bytes
-                )
+                verify(Opening {
+                    linear: None,
+                    ..opening
+                })
                 .is_err()
             );
         }
     }
     Ok(())
+}
+
+fn boolean_gate() -> Gates<'static> {
+    Gates {
+        width: 1,
+        terms: &[
+            Term {
+                gate: 0,
+                left: 0,
+                right: 0,
+                coefficient: Fp::ONE,
+            },
+            Term {
+                gate: 0,
+                left: 0,
+                right: ONE,
+                coefficient: Fp::MINUS_ONE,
+            },
+        ],
+    }
+}
+fn test_schedule(mode: WrapMode) -> starkryoshka_whir::WhirParams<'static> {
+    starkryoshka_whir::WhirParams {
+        log_degree: 10,
+        log_inv_rate: 3,
+        folding_factors: &[4, 3],
+        domain_shrink: &[1, 1],
+        num_queries: &[4, 3],
+        grinding_bits_queries: &[8, 8],
+        num_ood_samples: &[1],
+        batch_size: 1,
+        constraint_degree: 3,
+        hash_size_bits: 256,
+        wrap_mode: mode,
+        frontier_depth: 0,
+        min_zk_blinding_dof: 183,
+    }
 }

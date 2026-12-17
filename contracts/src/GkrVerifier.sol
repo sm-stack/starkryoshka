@@ -5,25 +5,10 @@ import {Proth192 as F} from "./Proth192.sol";
 import {Transcript as T} from "./Transcript.sol";
 import {WhirVerifier as W} from "./WhirVerifier.sol";
 
-/// @dev Separate runtime so each verifier fits EIP-170.
-contract GkrMaskVerifier {
-    function verify(
-        W.Params memory params,
-        bytes32 context,
-        bytes32 root,
-        uint256[] memory weights,
-        uint256 value,
-        bytes calldata proof
-    ) external view returns (bool) {
-        return W.verifyLinear(params, context, root, weights, value, proof);
-    }
-}
-
 /// @notice Sumcheck and fractional GKR reductions. The enclosing verifier
 /// must pin the configuration, gates and context and authenticate the
-/// returned column evaluations against the commitments in that context.
+/// returned columns and deferred mask claims in the shared WHIR proof.
 contract GkrVerifier {
-    GkrMaskVerifier private immutable masks = new GkrMaskVerifier();
     error Shape();
     error Relation();
     error Encoding();
@@ -33,7 +18,6 @@ contract GkrVerifier {
         uint8 n;
         uint8 mode;
         bytes32 context;
-        W.Params maskParams;
     }
 
     struct Term {
@@ -45,7 +29,8 @@ contract GkrVerifier {
 
     struct Reduction {
         bytes32 context;
-        bytes32 root;
+        uint256[] maskWeights;
+        uint256 maskValue;
         uint256[] point;
         uint256[] values;
         uint256 selector;
@@ -62,24 +47,16 @@ contract GkrVerifier {
 
     struct Session {
         bytes32 t;
-        bytes32 root;
         uint256 pos;
         Mask[] openings;
         uint256 count;
     }
 
-    function init(Config memory c, uint8 kind, uint8 width, bytes calldata proof)
-        private
-        pure
-        returns (Session memory s)
-    {
+    function init(Config memory c, uint8 kind, uint8 width) private pure returns (Session memory s) {
         if (c.n == 0 || c.n > 20 || c.mode > 1) revert Shape();
-        s.t = T.initWithMode(0, 0, c.mode, c.context, 0, "gkr/v1");
+        s.t = T.initWithMode(0, 0, c.mode, c.context, 0, "gkr/v2");
         s.t = T.absorb(s.t, "shape", 0, abi.encodePacked(kind, c.n, width));
         if (c.mode == 1) {
-            s.root = bytes32(proof[:32]);
-            s.pos = 32;
-            s.t = T.absorbDigest(s.t, "mask", 0, s.root);
             s.openings = new Mask[](c.n);
         }
     }
@@ -185,25 +162,56 @@ contract GkrVerifier {
         }
     }
 
-    function finish(Session memory s, Config memory c, bytes calldata proof, Reduction memory result) private view {
-        if (c.mode == 1) {
-            (uint256[] memory weights, uint256 value) = batch(s);
-            if (!masks.verify(c.maskParams, s.t, s.root, weights, value, proof[s.pos:])) revert Relation();
-        } else if (s.pos != proof.length) {
-            revert Encoding();
-        }
+    function finish(Session memory s, Config memory c, bytes calldata proof, Reduction memory result) private pure {
+        if (s.pos != proof.length) revert Encoding();
+        if (c.mode == 1) (result.maskWeights, result.maskValue) = batch(s);
         result.context = s.t;
-        result.root = s.root;
+    }
+
+    /// @notice Combine verified reductions in circuit order. Only pass results
+    /// derived by this verifier with the same precommitted witness.
+    function batchReductions(uint8 mode, Reduction[] calldata reductions, uint32 offset)
+        external
+        pure
+        returns (bytes32 context, W.LinearClaim memory linear)
+    {
+        if (reductions.length == 0 || reductions.length > 64 || (mode == 0 && offset != 0)) revert Shape();
+        context = T.initWithMode(0, 0, mode, 0, 0, "gkr/batch/v1");
+        context = T.absorb(context, "offset", 0, abi.encodePacked(offset));
+        uint256 len;
+        for (uint32 i; i < reductions.length; ++i) {
+            Reduction calldata r = reductions[i];
+            if ((r.maskWeights.length != 0) != (mode == 1) || r.maskWeights.length > 650) revert Shape();
+            len += r.maskWeights.length;
+            context = T.absorbDigest(context, "reduction", i, r.context);
+        }
+        if (len + offset > 1 << 20) revert Shape();
+        if (mode == 0) return (context, linear);
+        uint256 eta;
+        (context, eta) = T.challengeField(context, "mask-merge", 0);
+        if (eta == 0) revert Challenge();
+        linear.offset = offset;
+        linear.weights = new uint256[](len);
+        uint256 power = 1;
+        uint256 dst;
+        for (uint256 i; i < reductions.length; ++i) {
+            Reduction calldata r = reductions[i];
+            for (uint256 j; j < r.maskWeights.length; ++j) {
+                linear.weights[dst++] = F.mulMod(power, r.maskWeights[j]);
+            }
+            linear.value = F.addMod(linear.value, F.mulMod(power, r.maskValue));
+            power = F.mulMod(power, eta);
+        }
     }
 
     /// @notice Reduce a degree-two or degree-three product sum.
     function verifySumcheck(Config memory c, uint8 d, uint256 claim, bytes calldata proof)
         external
-        view
+        pure
         returns (Reduction memory result)
     {
         if (d != 2 && d != 3) revert Shape();
-        Session memory s = init(c, 1, d, proof);
+        Session memory s = init(c, 1, d);
         s.t = T.absorbField(s.t, "sum", 0, claim);
         uint256 terminal;
         (result.point, terminal) = rounds(s, proof, c.n, d, claim);
@@ -238,11 +246,11 @@ contract GkrVerifier {
     /// @notice Batch quadratic gates. Operand 255 denotes constant one.
     function verifyZerocheck(Config memory c, uint8 width, Term[] calldata terms, bytes calldata proof)
         external
-        view
+        pure
         returns (Reduction memory result)
     {
         if (width == 0 || width > 64 || terms.length == 0) revert Shape();
-        Session memory s = init(c, 2, width, proof);
+        Session memory s = init(c, 2, width);
         for (uint32 j; j < terms.length; ++j) {
             Term calldata a = terms[j];
             if (a.coefficient >= F.P) revert Shape();
@@ -265,8 +273,8 @@ contract GkrVerifier {
     }
 
     /// @notice Reduce the lookup to multiplicity, table and query evaluations.
-    function verifyLogUpGkr(Config memory c, bytes calldata proof) external view returns (Reduction memory result) {
-        Session memory s = init(c, 3, 3, proof);
+    function verifyLogUpGkr(Config memory c, bytes calldata proof) external pure returns (Reduction memory result) {
+        Session memory s = init(c, 3, 3);
         uint256 gamma = coin(s, "gamma", 0);
         uint256[] memory root = fields(s, proof, 2, "root", 0);
         if (root[0] != 0 || root[1] == 0) revert Relation();

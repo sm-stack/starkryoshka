@@ -122,6 +122,7 @@ fn verify(name: &str, f: &Fixture) -> Result<()> {
         context: [0; 32],
         witness_root: roots[0],
         setup_root: roots[1],
+        linear: None,
         claims: &claims,
     };
     WhirVerifier::<K>::verify(

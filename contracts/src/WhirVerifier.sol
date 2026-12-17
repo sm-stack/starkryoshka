@@ -35,11 +35,19 @@ library WhirVerifier {
         uint256 setup;
     }
 
+    /// @dev Empty weights with zero offset and value denote absence.
+    struct LinearClaim {
+        uint32 offset;
+        uint256[] weights;
+        uint256 value;
+    }
+
     struct Statement {
         bytes32 context;
         bytes32 setupRoot;
         bytes32 witnessRoot;
         Claim[] claims;
+        LinearClaim linear;
         address frontier;
         bytes32 codeHash;
     }
@@ -156,7 +164,7 @@ library WhirVerifier {
         assembly ("memory-safe") { mstore(data, sub(mload(data), 8)) }
     }
 
-    function init(Params memory p, Statement memory s, bool linear) private pure returns (State memory st) {
+    function init(Params memory p, Statement memory s, bytes calldata proof) private pure returns (State memory st) {
         validate(p);
         if (s.claims.length == 0 || s.claims.length > 64 || (p.batchSize == 1 && s.setupRoot != 0)) {
             revert InvalidClaim();
@@ -170,21 +178,33 @@ library WhirVerifier {
         uint256[] memory pair = new uint256[](2);
         for (uint32 j; j < s.claims.length; ++j) {
             Claim memory c = s.claims[j];
-            if (linear) {
-                if (
-                    p.mode != 1 || p.batchSize != 1 || s.claims.length != 1 || c.point.length == 0
-                        || c.point.length > uint256(1) << p.logDegree || c.setup != 0
-                ) revert InvalidClaim();
-            } else if (c.point.length != p.logDegree || (p.batchSize == 1 && c.setup != 0)) {
-                revert InvalidClaim();
-            }
-            t = T.absorb(t, linear ? bytes("linear") : bytes("point"), j, pack(c.point));
+            if (c.point.length != p.logDegree || (p.batchSize == 1 && c.setup != 0)) revert InvalidClaim();
+            t = T.absorb(t, "point", j, pack(c.point));
             pair[0] = c.value;
             pair[1] = c.setup;
             t = T.absorb(t, "values", j, pack(pair));
         }
+        uint256 fixedInner;
+        LinearClaim memory l = s.linear;
+        if (l.weights.length != 0) {
+            if (l.weights.length + l.offset > uint256(1) << p.logDegree) revert InvalidClaim();
+            // At most 64 point claims.
+            // forge-lint: disable-next-line(unsafe-typecast)
+            uint32 j = uint32(s.claims.length);
+            t = T.absorb(t, "offset", j, abi.encodePacked(l.offset));
+            t = T.absorb(t, "linear", j, pack(l.weights));
+            t = T.absorbField(t, "value", j, l.value);
+            if (p.batchSize == 2) {
+                fixedInner = field(st, proof);
+                t = T.absorbField(t, "linear-setup", j, fixedInner);
+            }
+            st.claim = l.value;
+        } else if (l.offset != 0 || l.value != 0) {
+            revert InvalidClaim();
+        }
         (t, st.alpha) = T.challengeField(t, "alpha", 0);
         (st.t, st.beta) = T.challengeField(t, "beta", 0);
+        st.claim = F.addMod(st.claim, F.mulMod(st.alpha, fixedInner));
         for (uint256 j = s.claims.length; j > 0;) {
             Claim memory c = s.claims[--j];
             st.claim = F.addMod(F.mulMod(st.beta, st.claim), F.addMod(c.value, F.mulMod(st.alpha, c.setup)));
@@ -275,35 +295,45 @@ library WhirVerifier {
         }
     }
 
-    function linearInner(State memory st, uint256[] memory weights) private pure returns (uint256 result) {
-        uint256 factor = 1;
-        uint256 len = weights.length;
+    // Fold only the live interval. An odd left edge has an implicit zero
+    // sibling, and the first private coin handles the paired projection.
+    function linearInner(State memory st, LinearClaim memory l, uint8 mode) private pure returns (uint256 result) {
+        uint256 first = l.offset;
+        uint256 len = l.weights.length;
+        if (len == 0) return 0;
+        uint256[] memory w = new uint256[](len);
+        uint256 factor = power(10, first);
         for (uint256 i; i < len; ++i) {
-            weights[i] = F.mulMod(weights[i], lerp(1, F.negMod(factor), st.coins[0]));
-            factor = F.mulMod(factor, 10);
-        }
-        for (uint256 j = 1; j < st.used; ++j) {
-            for (uint256 i; i < len; i += 2) {
-                weights[i / 2] = lerp(weights[i], i + 1 < len ? weights[i + 1] : 0, st.coins[j]);
+            w[i] = l.weights[i];
+            if (mode == 1) {
+                w[i] = F.mulMod(w[i], lerp(1, F.negMod(factor), st.coins[0]));
+                factor = F.mulMod(factor, 10);
             }
-            len = (len + 1) / 2;
+        }
+        for (uint256 j = mode; j < st.used; ++j) {
+            uint256 i;
+            uint256 dst;
+            if (first & 1 != 0) {
+                w[dst++] = F.mulMod(w[i++], st.coins[j]);
+            }
+            for (; i < len; i += 2) {
+                w[dst++] = lerp(w[i], i + 1 < len ? w[i + 1] : 0, st.coins[j]);
+            }
+            first >>= 1;
+            len = dst;
         }
         for (uint256 i; i < len; ++i) {
-            result = F.addMod(result, F.mulMod(weights[i], st.finalPoly[i]));
+            result = F.addMod(result, F.mulMod(w[i], st.finalPoly[first + i]));
         }
     }
 
-    function terminal(State memory st, Statement memory s, uint8 mode, bool linear) private pure {
-        uint256 total;
-        if (linear) {
-            total = linearInner(st, s.claims[0].point);
-        } else {
-            for (uint256 j = s.claims.length; j != 0;) {
-                uint256[] memory z = s.claims[--j].point;
-                uint256 val = initial(st, z, mode, false);
-                if (mode != 0) val = lerp(val, F.negMod(initial(st, z, mode, true)), st.coins[0]);
-                total = F.addMod(F.mulMod(total, st.beta), val);
-            }
+    function terminal(State memory st, Statement memory s, uint8 mode) private pure {
+        uint256 total = linearInner(st, s.linear, mode);
+        for (uint256 j = s.claims.length; j != 0;) {
+            uint256[] memory z = s.claims[--j].point;
+            uint256 val = initial(st, z, mode, false);
+            if (mode != 0) val = lerp(val, F.negMod(initial(st, z, mode, true)), st.coins[0]);
+            total = F.addMod(F.mulMod(total, st.beta), val);
         }
         for (uint256 j; j < st.count; ++j) {
             Term memory t = st.terms[j];
@@ -458,32 +488,7 @@ library WhirVerifier {
 
     /// @notice Verify one compact proof, reverting on any malformed or inconsistent input.
     function verify(Params memory p, Statement memory s, bytes calldata proof) internal view returns (bool) {
-        return verifyInner(p, s, proof, false);
-    }
-
-    /// @dev Consumes the weights array as folding scratch.
-    function verifyLinear(
-        Params memory p,
-        bytes32 context,
-        bytes32 root,
-        uint256[] memory weights,
-        uint256 value,
-        bytes calldata proof
-    ) internal view returns (bool) {
-        Statement memory s;
-        s.witnessRoot = root;
-        s.context = context;
-        s.claims = new Claim[](1);
-        s.claims[0] = Claim(weights, value, 0);
-        return verifyInner(p, s, proof, true);
-    }
-
-    function verifyInner(Params memory p, Statement memory s, bytes calldata proof, bool linear)
-        private
-        view
-        returns (bool)
-    {
-        State memory st = init(p, s, linear);
+        State memory st = init(p, s, proof);
         for (uint32 i; i < p.folds.length; ++i) {
             Round memory rd;
             rd.index = i;
@@ -504,7 +509,7 @@ library WhirVerifier {
                     st.finalPoly[j] = field(st, proof);
                 }
                 st.t = T.absorb(st.t, "final", i, proof[pos:st.cursor]);
-                terminal(st, s, p.mode, linear);
+                terminal(st, s, p.mode);
             } else {
                 next = bytes32(proof[st.cursor:st.cursor + 32]);
                 st.cursor += 32;

@@ -90,15 +90,45 @@ Confirm the inner verifier and privacy configuration for each adapter. Reject
 other mode bytes. The Phase 1B foundation provides binding, sizing and entropy
 checks. Private proving requires the [release gates](security-invariants.md#zero-knowledge).
 
-Let `base` be the trusted 32-byte digest of the versioned circuit, adapter,
-schedule, labels, tree identifiers, masking basis and budget. Using the
-framing below, compute
-`param_digest = H(Init, [ASCII "starkryoshka/params/v1", base, mode])`.
-Initialize with the **seven** parts in the table, including the mode again.
-The three-part and seven-part frames have different counts and protocol
-strings. Use Rust `WrapMode::init` and Solidity `Transcript.initWithMode`.
-The original six-part `init` (omitting mode) remains only for Phase 1A
-primitive vectors. Never try that format as a fallback.
+### Setup mode and wide-row layer fusion
+
+The verifier fixes a second policy, `SetupMode`, independently of privacy.
+Let `base` be the trusted 32-byte digest of the circuit, adapter, schedule,
+labels, tree identifiers, column layout, mask offsets, basis and budget.
+Use `SetupMode::param_digest` or Solidity `Transcript.paramDigest(base, mode, setupMode)`
+to compute
+`H(Init, [ASCII "starkryoshka/params/v2", base, mode, setupMode])`.
+Each mode occupies its own one-byte part. Pass that digest to the seven-part
+frame below, with the privacy byte repeated. Bind the public inputs, setup
+root and witness root before any GKR challenge. The internal GKR and WHIR
+sessions still use `WrapMode::init` with
+`H(Init, [ASCII "starkryoshka/params/v1", sessionBase, mode])`.
+The WHIR base independently binds the tree count. Never retry under another
+policy, parameter version or the six-part Phase 1A primitive frame.
+
+- **DirectEval (0)** sets `batchSize = 1`, setup root and frontier depth zero.
+  Compute each structured $\Phi_{setup}$ at the actual reduction point and
+  check it before accepting. For a 12-bit identity table,
+  $\widetilde T(r)=\sum_{i=0}^{11}2^i r_i$. For a repeating block of
+  $2^b$ Poseidon2 constants or selectors $c_j$, evaluate
+  $\sum_{j<2^b} c_j\operatorname{eq}(r_{<b},j)$. Multiply by the high-bit
+  block selector for a restricted repetition and sum disjoint blocks.
+  Pin the constants, block boundaries and any exceptional rows.
+- **CommittedTree (1)** sets `batchSize = 2` and pins the fixed root.
+  Open setup at the same query indices, optionally pruning to level 9.
+  This supports irregular fixed data. No proof byte selects the mode.
+
+For **wide-row layer fusion**, pack column $c$ at indices $4096c+j$,
+$0\le j<4096$, $0\le c<16$. A column opening appends four low-bit-first
+Boolean column bits to the twelve row coordinates. GKR operates on 4096
+rows with a 12-bit range table. One gate batch and lookup use 90 cubic
+rounds. WHIR still uses $N_{total}=2^{16}$ logical entries. Reserve space
+*inside* that total for masks and constrain all other padding. A full mask
+column leaves fifteen data columns. The calculator's width-16 terminal
+budget can also include directly evaluated fixed columns. The synthetic
+[parity fixture](../crates/cli/src/unified.rs) uses three gate terminals,
+a multiplicity column, and a mask block beginning at $15\cdot4096+3$.
+It exercises the core protocol independently of the planned circuit DSL.
 
 ### GKR reductions and transcript
 
@@ -106,18 +136,17 @@ primitive vectors. Never try that format as a fallback.
 [the L1 verifier](../contracts/src/GkrVerifier.sol) return **obligations**.
 The enclosing circuit pins the mode, dimensions, gates, column order and PCS
 parameters. Its context digest must bind the public statement and all fixed
-and witness roots, including the multiplicity column, before deriving coins.
-Use separate contexts for repeated instances. Authenticate every output
+and witness roots, including the multiplicity and reserved mask columns,
+before deriving coins. Use separate contexts for repeated instances. Authenticate every output
 column at the returned point against those roots, binding the reduction's
 final state into the PCS context. A successful reduction alone cannot
 establish membership or gate validity. Rust `Reduction::claim` pairs one
 witness with an optional setup column for WHIR.
 
 Use low-bit-first Boolean tables. For $1\le n\le20$, start with
-`mode.init(0, 0, context, zero32, "gkr/v1")`, absorb `shape` at counter 0
-with three bytes (kind, n, width), then in private mode read and absorb the
-32-byte packed mask root as `mask` at 0. Unless specified otherwise, counters
-are zero. Field messages are canonical 24-byte values, arrays are concatenated
+`mode.init(0, 0, context, zero32, "gkr/v2")`, absorb `shape` at counter 0
+with three bytes (kind, n, width). There is no per-reduction root or PCS
+tail. Unless specified otherwise, counters are zero. Field messages are canonical 24-byte values, arrays are concatenated
 in order and absorbed as one message. No vector lengths or mode flags appear
 in the proof. Reject truncation, noncanonical fields and any trailing data.
 
@@ -153,12 +182,15 @@ to update $C$. Counters restart at zero in each instance. Absorb terminal
 values as `terminal` at the instance dimension $\ell$. An n16 gate batch and
 one lookup use $16+\sum_{i=0}^{16} i=152$ cubic rounds.
 
-### Private sumcheck masks
+### Unified single-WHIR private sumcheck masks
 
 Before any coins, independently sample $1+d\ell$ uniform field elements
 from the OS for each nonempty instance. In execution order concatenate
-$c_0$ then $c_{jt}$ in variable-major, increasing-power order. Pad the end
-with zeros and commit once per reduction using private witness-only WHIR.
+$c_0$ then $c_{jt}$ in variable-major, increasing-power order. Use `Statement::pack_masks` to fill
+disjoint consecutive logical slots in $W$ before `Committed::new`. Each
+single-use coefficient copy is consumed by its own reduction. The paired
+WHIR masks are fresh, independent OS draws for every slot, including these
+coefficients. Commit once to the entire expanded witness.
 The mask and Boolean sum are
 
 $$
@@ -174,17 +206,23 @@ univariate mask and half the sum of all future coefficients. After the
 last round and **before** the terminal columns send $y_g=g(r)$ as
 `mask-eval` at $\ell$. Require $C_{final}=F(r)+\rho y_g$.
 
-After all terminals and branch draws sample nonzero `mask-batch` $\eta$
-(abort on zero). For instance $i$ in nonempty order take $a=\eta^{2i}$,
-$b=a\eta$. Authenticate $\sum_i(aH_i+by_i)$ with one linear WHIR opening
-appended to the proof. Its weights in each coefficient block are
-$a2^\ell+b$ followed by $a2^{\ell-1}+b r_j^t$. Omit zero padding.
-WHIR uses the post-batch digest as context, substitutes `linear` for
-`point` with the weights as payload, and uses the ordinary private projection
-$(w_j,-10^j w_j)$ and value pair (aggregate, zero). The packed schedule
-uses 1,024 logical slots, log blowup 9, folds (3,3), shrinks (1,1),
-queries (28,24), one OOD, grinding (26,24) and minimum DOF 525.
-The lookup needs 424 coefficients at n16. Never reuse a mask commitment.
+Within each reduction, after all terminals and branch draws sample nonzero
+`mask-batch` $u$ (abort on zero). For instance $i$ in nonempty order take
+$a=u^{2i}$, $b=au$. Return a deferred linear obligation with value
+$\sum_i(aH_i+by_i)$. In each coefficient block its weights are
+$a2^\ell+b$ followed by $a2^{\ell-1}+b r_j^t$. At row log 12 the gate
+batch consumes 37 slots and the lookup 246. At row log 16 they consume
+49 and 424. Every obligation must be authenticated.
+
+For 1–64 ordered reductions, `batch_reductions` starts
+`mode.init(0, 0, zero32, zero32, "gkr/batch/v1")`, absorbs `offset` (u32)
+at zero and each post-reduction digest as `reduction` at its index. In
+private mode draw nonzero `mask-merge` $\eta$ at zero. Concatenate blocks
+scaled by $\eta^i$ and sum the correspondingly scaled values. Use the
+post-merge state as the WHIR context. In public mode the merge offset is
+zero and there is no merge coin or mask obligation. Bind the same ordered
+roots and layout for every reduction. Derive all weights and values locally.
+The compact wire has one witness root, the reductions, then one WHIR body.
 
 The free round directions are hidden conditional on the Boolean sum and
 fixed coins. The transmitted $y_g$ unmasks the terminal expression. Layer
@@ -261,8 +299,11 @@ are still transmitted and verified.
 If one parity slice of the weights vanishes then $h(0)$ is zero or the
 running claim. If both slices are nonzero and $W_1=cW_0$, then
 $h(2)=(2c-1)(2h(1)/c-h(0))$. Omit those determined rows from the check.
-Include additional initial mask blocks for sparse claims such as Boolean
-points.
+Use the combined initial weights for all derivatives. Alongside the
+cyclic minor and Boolean support blocks, include every first-fold block
+touching the reserved mask slice for the gate and lookup schedules. For
+larger intervals sample blocks within a 1024-column budget. The exact rank
+test still applies to the selected minor.
 
 The prover checks full row rank of the remaining responses over $F$
 using a subset of mask columns. Full rank on a subset suffices for the
@@ -289,11 +330,22 @@ and zero setup values. The proof body excludes these external inputs.
    grinding bits and OOD counts. Use the seven-part mode initialization
    above with stage and suite zero, setup root and the witness root as
    the PCS statement. Absorb `point` and `values` at each claim index
-   (the latter is the ordered witness/setup pair). Draw `alpha` then
-   `beta` at round zero. Use $A+\alpha S$, claimed sum
+   (the latter is the ordered witness/setup pair). For an optional sparse
+   claim $(o,w,y)$ require $0<|w|$ and $o+|w|\le N$ with checked addition.
+   At counter $m$ equal to the number of point claims absorb `offset` (u32),
+   `linear` (packed field weights), then `value` (one field). In dual mode
+   read one canonical field $y_s$ at the start of the proof body and absorb
+   it as `linear-setup` at $m$. This is the same inner product on the fixed
+   table, which can be nonzero. In single mode set $y_s=0$ implicitly.
+   Draw `alpha` then `beta` at round zero. Use $A+\alpha S$, claimed sum
    $\sum_j\beta^j(y_j+\alpha y_{s,j})$ and weights
    $\sum_j\beta^j\operatorname{eq}(z_j,\cdot)$ lifted as above.
-   Each bit contributes $z$ if set and $1-z$ otherwise.
+   Each bit contributes $z$ if set and $1-z$ otherwise. When present add
+   $\beta^m(y+\alpha y_s)$ to the sum and $\beta^m w_j$ to logical weight
+   $o+j$ before lifting. Thus both tables use the same folded weights, and
+   $y_s$ is fixed before the mixing coins. The private projection uses
+   $10^{o+j}$ at that slot. Fold omitted weights as zeros, including the
+   sibling of an odd left boundary.
 2. At iteration $i$, let $B=2^{k_i}$, $d_i=\nu_0+b_0-\sum_{a<i}\Delta_a$.
    Commitments use tree ID $i$ (128 for setup). Leaf $j$ contains
    $P_i(x\omega_{k_i}^l)$ in increasing $0\le l<B$, where
@@ -332,8 +384,8 @@ digests and big-endian nonces. Reject any unread or missing bytes. For
 each tree the sibling count is the sum of twice the active parent count
 minus the active child count at each traversed level. No indices, challenges,
 lengths, flags or implicit padding are serialized. The bounded verifier
-supports 1–64 claims, 2–4 iterations, 1–4 folds and 1–32 draws per iteration,
-a final table of at most 256 elements and tree heights at most 32.
+supports 1–64 point claims and one optional sparse claim, 2–4 iterations,
+1–4 folds and 1–32 draws per iteration, a final table of at most 256 elements and tree heights at most 32.
 Only pinned schedules are eligible for deployment.
 
 `N16WhirVerifier` fixes the schedule, mode and setup in the constructor.

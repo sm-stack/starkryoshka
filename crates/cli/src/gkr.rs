@@ -8,7 +8,7 @@ use starkryoshka_gkr::{
 use std::path::{Path, PathBuf};
 
 const NAMES: [&str; 4] = ["two", "three", "zero", "lookup"];
-fn config(private: bool) -> Config<'static> {
+fn config(private: bool) -> Config {
     Config {
         n: 16,
         context: [0; 32],
@@ -17,10 +17,9 @@ fn config(private: bool) -> Config<'static> {
         } else {
             WrapMode::NonZk
         },
-        mask_params: private.then(starkryoshka_wrapper_core::gkr_mask),
     }
 }
-fn gates() -> Gates<'static> {
+pub(super) fn gates() -> Gates<'static> {
     Gates {
         width: 3,
         terms: &[
@@ -56,7 +55,17 @@ fn check(c: Config, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             bytes,
         )?,
     };
-    let mut out = vec![r.context, r.mask_root.unwrap_or_default()];
+    let mut out = vec![
+        r.context,
+        if let Some(m) = &r.mask {
+            use starkryoshka_transcript::{Domain, Hasher};
+            let l = m.claim(0);
+            let packed: Vec<u8> = l.weights.iter().flat_map(|x| field_word(*x)).collect();
+            K::hash(Domain::Init, &[&packed, &field_word(l.value)])?
+        } else {
+            [0; 32]
+        },
+    ];
     out.extend(r.point().iter().chain(r.values()).copied().map(field_word));
     if let (Some(x), Some([p, q])) = (r.selector, r.fraction) {
         out.extend([x, p, q].map(field_word));
@@ -85,7 +94,7 @@ pub fn verify_all() -> Result<()> {
 #[cfg(feature = "prover")]
 pub fn emit() -> Result<()> {
     use super::encoded;
-    use starkryoshka_gkr::{logup, sumcheck, zerocheck};
+    use starkryoshka_gkr::{Statement, logup, sumcheck, zerocheck};
     let table: Vec<_> = (0..65536).map(Fp::from_u64).collect();
     let ones = vec![Fp::ONE; 65536];
     let query: Vec<_> = table.iter().copied().rev().collect();
@@ -96,11 +105,19 @@ pub fn emit() -> Result<()> {
         let c = config(private);
         for name in NAMES {
             let now = std::time::Instant::now();
+            let statement = match name {
+                "zero" => Statement::Gates(gates()),
+                "lookup" => Statement::Lookup,
+                "two" => Statement::Product(2, sum),
+                _ => Statement::Product(3, sum),
+            };
+            let mut reserved = vec![Fp::ZERO; statement.mask_len(c.n, c.mode)?];
+            let masks = statement.pack_masks(c.n, c.mode, &mut reserved)?;
             let proof = match name {
-                "zero" => zerocheck::prove::<K>(c, gates(), &[&table, &query, &product])?,
-                "lookup" => logup::prove::<K>(c, &ones, &table, &query)?,
-                "two" => sumcheck::prove::<K>(c, &[&table, &ones], sum)?,
-                _ => sumcheck::prove::<K>(c, &[&table, &ones, &ones], sum)?,
+                "zero" => zerocheck::prove::<K>(c, gates(), &[&table, &query, &product], masks)?,
+                "lookup" => logup::prove::<K>(c, &ones, &table, &query, masks)?,
+                "two" => sumcheck::prove::<K>(c, &[&table, &ones], sum, masks)?,
+                _ => sumcheck::prove::<K>(c, &[&table, &ones, &ones], sum, masks)?,
             };
             println!(
                 "{name} {:?} proving {:?}, {} PIOP bytes",

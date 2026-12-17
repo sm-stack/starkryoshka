@@ -1,8 +1,8 @@
 //! Host-side WHIR commitments and compact proof writer.
 use super::{
-    Claim, Digest, Error, Fp, Hasher, Proof, Queries, Result, SETUP, Statement, WhirParams,
-    base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask, start, sumcheck,
-    tree_id,
+    Claim, Digest, Error, Fp, Hasher, LinearClaim, Proof, Queries, Result, SETUP, Statement,
+    WhirParams, base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask,
+    start, sumcheck, tree_id,
 };
 use rayon::prelude::*;
 use starkryoshka_merkle::{MerkleTree, hash_leaf};
@@ -106,15 +106,14 @@ pub struct Committed<'a, H: Hasher> {
     setup: Option<Oracle<H>>,
 }
 
-fn weights(p: WhirParams, claims: &[Claim], beta: Fp, linear: bool) -> Vec<Fp> {
-    let mut weights = vec![Fp::ZERO; 1 << p.n()];
-    for claim in claims.iter().rev() {
-        let mut eq = if linear {
-            claim.point.to_vec()
-        } else {
-            vec![Fp::ONE]
-        };
-        for &z in if linear { &[] } else { claim.point } {
+fn weights(p: WhirParams, s: Statement, beta: Fp) -> Vec<Fp> {
+    let mut weights = vec![Fp::ZERO; 1 << p.log_degree];
+    if let Some(l) = s.linear {
+        weights[l.offset..l.offset + l.weights.len()].copy_from_slice(l.weights);
+    }
+    for claim in s.claims.iter().rev() {
+        let mut eq = vec![Fp::ONE];
+        for &z in claim.point {
             let len = eq.len();
             for j in 0..len {
                 let high = eq[j] * z;
@@ -122,18 +121,21 @@ fn weights(p: WhirParams, claims: &[Claim], beta: Fp, linear: bool) -> Vec<Fp> {
                 eq.push(high);
             }
         }
-        if p.zk() {
-            let mut factor = Fp::ONE;
-            for (pair, e) in weights.as_chunks_mut::<2>().0.iter_mut().zip(eq) {
-                pair[0] = pair[0] * beta + e;
-                pair[1] = pair[1] * beta - factor * e;
-                factor *= Fp::PRIMITIVE_ROOT;
-            }
-        } else {
-            for (w, e) in weights.iter_mut().zip(eq) {
-                *w = *w * beta + e;
-            }
+        for (w, e) in weights.iter_mut().zip(eq) {
+            *w = *w * beta + e;
         }
+    }
+    if p.zk() {
+        // Lift once, using the absolute logical index even for sparse terms.
+        let mut factor = Fp::ONE;
+        return weights
+            .into_iter()
+            .flat_map(|e| {
+                let pair = [e, -factor * e];
+                factor *= Fp::PRIMITIVE_ROOT;
+                pair
+            })
+            .collect();
     }
     weights
 }
@@ -220,53 +222,71 @@ impl<'a, H: Hasher> Committed<'a, H> {
     /// # Errors
     /// Rejects inconsistent claims, failed openings or deficient mask rank.
     pub fn prove(self, context: Digest, claims: &[Claim]) -> Result<Proof> {
-        self.open_batch(context, claims, false)
+        self.prove_batch(context, claims, None)
     }
 
-    /// Authenticate one public inner product on a private witness. Omitted
-    /// trailing weights are zero. Uses a separate transcript label.
-    ///
-    /// # Errors
-    /// Fails on invalid weights, schedule, opening or privacy rank.
-    pub fn prove_linear(self, context: Digest, weights: &[Fp], value: Fp) -> Result<Proof> {
-        self.open_batch(
-            context,
-            &[Claim {
-                point: weights,
-                value,
-                setup: Fp::ZERO,
-            }],
-            true,
-        )
-    }
-
-    fn open_batch(self, context: Digest, claims: &[Claim], linear: bool) -> Result<Proof> {
-        let p = self.params;
-        let (witness_root, setup_root) = self.roots();
-        let mut st = start::<H>(
-            p,
-            Statement {
-                context,
-                setup_root,
-                witness_root,
-                claims,
-            },
-            linear,
-        )?;
-        let mut oracle = self.witness;
-        let mut table = oracle.table.clone();
+    fn combined_table(&self, alpha: Fp) -> Vec<Fp> {
+        let mut table = self.witness.table.clone();
         if let Some(setup) = &self.setup {
             for (v, &fixed) in table.iter_mut().zip(&setup.table) {
-                *v += st.alpha * fixed;
+                *v += alpha * fixed;
             }
         }
-        let mut weight = weights(p, claims, st.beta, linear);
+        table
+    }
+
+    fn setup_inner(&self, linear: Option<LinearClaim>) -> Result<Option<Fp>> {
+        let (Some(l), Some(setup)) = (linear, &self.setup) else {
+            return Ok(None);
+        };
+        let stride = 1 << usize::from(self.params.zk());
+        let end = l.offset.checked_add(l.weights.len()).ok_or(Error::Claim)?;
+        if end > 1 << self.params.log_degree {
+            return Err(Error::Claim);
+        }
+        Ok(Some(
+            setup.table[stride * l.offset..stride * end]
+                .iter()
+                .step_by(stride)
+                .zip(l.weights)
+                .map(|(&x, &w)| x * w)
+                .sum(),
+        ))
+    }
+
+    /// Open point claims and an optional logical witness slice in one proof.
+    ///
+    /// # Errors
+    /// Rejects invalid claims, failed openings or deficient private rank.
+    pub fn prove_batch(
+        self,
+        context: Digest,
+        claims: &[Claim],
+        linear: Option<LinearClaim>,
+    ) -> Result<Proof> {
+        let p = self.params;
+        let (witness_root, setup_root) = self.roots();
+        let statement = Statement {
+            context,
+            setup_root,
+            witness_root,
+            claims,
+            linear,
+        };
+        let fixed = self.setup_inner(linear)?;
+        let mut st = start::<H>(p, statement, fixed)?;
+        let mut table = self.combined_table(st.alpha);
+        let mut oracle = self.witness;
+        let mut weight = weights(p, statement, st.beta);
         if table.iter().zip(&weight).map(|(&x, &y)| x * y).sum::<Fp>() != st.claim {
             return Err(Error::Claim);
         }
         let mut out = Proof(Vec::new());
+        if let Some(value) = fixed {
+            out.field(value);
+        }
         let mut used = 0;
-        let mut rank = p.zk().then(|| Rank::new(p, &weight));
+        let mut rank = p.zk().then(|| Rank::new(p, &weight, linear));
         for i in 0..p.rounds() {
             let last = i + 1 == p.rounds();
             let before = rank.as_ref().map(Rank::snapshot);

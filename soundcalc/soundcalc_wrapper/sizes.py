@@ -17,13 +17,13 @@ def piop_rounds(n):
 
 
 def piop_bytes(n, *, width=3, private=False):
-    """GKR wires excluding the two schedule-dependent mask WHIR openings."""
+    """GKR messages only. Both reductions use the initial witness root."""
     if not 1 <= n <= 20 or not 1 <= width <= 64:
         raise ValueError("unsupported GKR dimensions")
     fields = 3 * piop_rounds(n) + width + 2 + 4 * (n + 1)
-    # One packed root per reduction and two fields per nonempty instance.
+    # Boolean sum and terminal evaluation per nonempty instance.
     if private:
-        return FIELD_BYTES * (fields + 2 * (n + 1)) + 2 * DIGEST_BYTES
+        return FIELD_BYTES * (fields + 2 * (n + 1))
     return FIELD_BYTES * fields
 
 
@@ -69,18 +69,6 @@ def message_fields(whir):
     )
 
 
-def mask_tail_bytes(whir, expected):
-    """One packed WHIR linear proof. Its initial root is already charged."""
-    c = whir.config
-    if c.batch_size != 1:
-        raise ValueError("mask opening requires witness-only WHIR")
-    fixed = (FIELD_BYTES * message_fields(whir) + DIGEST_BYTES * (c.num_iterations - 1)
-             + 8 * c.num_iterations)
-    bits = sum(multiproof_bits(depth, q, width * FIELD_BYTES * 8, expected)
-               for depth, q, width in trees(whir))
-    return fixed + (bits + 7) // 8
-
-
 def reference_bits(whir, expected):
     """Upstream counts bit-packed field elements and one batched initial tree."""
     c = whir.config
@@ -94,6 +82,7 @@ def reference_bits(whir, expected):
 
 @dataclass(frozen=True)
 class Proof:
+    total: int
     dual: int
     single: int
     saved: int
@@ -104,16 +93,20 @@ class Proof:
 
     @property
     def whir_bytes(self):
-        return self.dual - self.piop
+        return self.total - self.piop
 
 
-def proof_size(whir, expected):
-    """Two initial polynomials. Setup root is pinned, later trees are shared."""
-    if whir.config.batch_size != 2:
-        raise ValueError("dual-tree wrapper requires witness and setup")
-    piop = piop_bytes(whir.config.log_degree)
+def proof_size(whir, expected, *, private=False, row_log=None, width=3, linear=False):
+    """Use the physical WHIR schedule. GKR runs on logical rows only."""
+    if whir.config.batch_size not in (1, 2):
+        raise ValueError("expected one or two trees")
+    logical = whir.config.log_degree - int(private)
+    rows = logical if row_log is None else row_log
+    if rows > logical:
+        raise ValueError("row domain exceeds logical witness")
+    piop = piop_bytes(rows, width=width, private=private)
     fields = message_fields(whir) + piop // FIELD_BYTES
-    digest_bits = 256 * whir.config.num_iterations
+    digest_bits = 8 * DIGEST_BYTES * whir.config.num_iterations
     nonces = sum(w > 0 for w in whir.grinding)
     for i, (depth, q, block) in enumerate(trees(whir)):
         leaf = block * FIELD_BYTES * 8
@@ -126,7 +119,14 @@ def proof_size(whir, expected):
             setup_fields = q * block
     fixed = fields * FIELD_BYTES + 8 * nonces
     single = fixed + (digest_bits + 7) // 8
+    # A dual sparse opening sends the setup inner product before alpha.
+    extra = int(private or linear)
+    fixed += extra * FIELD_BYTES
     dual = fixed + (digest_bits + setup + 7) // 8
     saved = fixed + (digest_bits + unpruned + 7) // 8 - dual
-    hashes = (digest_bits + setup - setup_fields * FIELD_BYTES * 8) / 256
-    return Proof(dual, single, saved, fields + setup_fields, math.ceil(hashes), nonces, piop)
+    total = single
+    if whir.config.batch_size == 2:
+        total = dual
+        fields += setup_fields + extra
+        digest_bits += setup - setup_fields * FIELD_BYTES * 8
+    return Proof(total, dual, single, saved, fields, (digest_bits + 255) // 256, nonces, piop)

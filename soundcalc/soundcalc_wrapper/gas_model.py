@@ -55,6 +55,22 @@ class Gas:
         return 21_000 + 40 * self.total_bytes
 
     @property
+    def eip7976_floor(self):
+        return 21_000 + 64 * self.total_bytes
+
+    @property
+    def eip7976_margin(self):
+        return self.eip7976_floor - self.standard_tx_gas
+
+    @property
+    def eip7976_absorbed(self):
+        return self.eip7976_margin >= 0
+
+    @property
+    def glamsterdam_gas(self):
+        return max(self.standard_tx_gas, self.eip7976_floor)
+
+    @property
     def calldata(self):
         return 21_000 + 16 * self.total_bytes
 
@@ -75,25 +91,26 @@ class Gas:
         return max(self.standard_tx_gas, self.eip7623_floor)
 
 
-def estimate(whir):
-    """Price the worst dual proof, including ABI head, length and tail padding."""
+def estimate(whir, *, private=False, row_log=None, width=3):
+    """Price the worst proof, including ABI head, length and tail padding."""
     if FRONTIER_BYTES > EIP170_LIMIT:
         raise ValueError("setup frontier exceeds EIP-170")
-    proof = proof_size(whir, expected=False)
+    proof = proof_size(whir, expected=False, private=private, row_log=row_log, width=width)
     c = whir.config
-    total_bytes = 4 + 5 * 32 + words(proof.dual) * 32
+    dual = c.batch_size == 2
+    total_bytes = 4 + 5 * 32 + words(proof.total) * 32
     # CALLDATALOAD, shift/mask, canonical comparison/branch, bounds and cursor.
     decoding = proof.fields * (3 + 6 + 20 + 36) + (proof.digests + proof.nonces) * (3 + 36)
     queries = sum(c.num_queries)
-    accesses = min(2**FRONTIER, c.num_queries[0])
+    accesses = min(2**FRONTIER, c.num_queries[0]) if dual else 0
     # One cold EXTCODEHASH, warm hash/copy per index, one copied word and addressing.
-    frontier = 2600 + accesses * (100 + 100 + 3 + 100)
+    frontier = 2600 + accesses * (100 + 100 + 3 + 100) if dual else 0
 
     leaf_gas = node_count = pairs = index_ops = 0
     for i, (height, q, block) in enumerate(trees(whir)):
         # One-byte tree IDs. Bound path hashing by counting unshared paths.
-        leaf_gas += q * keccak(1, 8, block * 24) * (2 if i == 0 else 1)
-        node_count += q * (height + (height - FRONTIER if i == 0 else 0))
+        leaf_gas += q * keccak(1, 8, block * 24) * (2 if dual and i == 0 else 1)
+        node_count += q * (height + (height - FRONTIER if dual and i == 0 else 0))
         pairs += q * (block - 1)
         index_ops += 2 * height * q
     node_gas = node_count * keccak(1, 4, 32, 32)
@@ -102,10 +119,17 @@ def estimate(whir):
     oods = sum(c.num_ood_samples)
     final = 2 ** whir.log_degrees[-1]
     # Sixteen-byte label allowance. Reserve eight tries per field draw.
-    rounds = piop_rounds(c.log_degree)
-    claims = 5 + 4 * (c.log_degree + 1)
+    rows = c.log_degree - int(private) if row_log is None else row_log
+    rounds = piop_rounds(rows)
+    claims = width + 2 + 4 * (rows + 1)
+    masks = 3 * rounds + rows + 1 if private else 0
     draws = 8 * (folds + oods + rounds + claims + 3 * c.num_iterations) + queries
-    transcript = keccak(len("starkryoshka/params/v1"), 32, 1)
+    if private:
+        draws += 8 * (rows + 1 + 3)  # rho per instance, two local batches and one merge
+    transcript = keccak(len("starkryoshka/params/v2"), 32, 1, 1)
+    if private:
+        transcript += (2 * (rows + 1) + 1 + dual) * keccak(32, 16, 4, 24)
+        transcript += keccak(32, 16, 4, 4) + keccak(32, 16, 4, 24 * masks)
     transcript += keccak(len("starkryoshka/v1"), 1, 1, 1, 32, 32, 65)
     transcript += draws * keccak(32, 16, 4, 4, 4)
     transcript += proof.nonces * keccak(32, 4, 8)
@@ -123,6 +147,7 @@ def estimate(whir):
         + 2 * 2 ** max(c.folding_factors)
         + 3 * (queries + oods)
         + final
+        + 3 * masks
         + 256
     )
     # Price each ADDMOD/MULMOD (8) with stack, loop and memory allowance (32).
@@ -130,12 +155,14 @@ def estimate(whir):
     folding = op * (
         8 * pairs
         + index_ops
-        + 2 * c.num_queries[0] * 2 ** c.folding_factors[0]
+        + 2 * dual * c.num_queries[0] * 2 ** c.folding_factors[0]
         + 2 * final * c.num_queries[-1]
     )
     # Batch inversion via Fermat (at most 382 multiplies), OODS, interpolation.
     sumcheck = op * (382 * c.num_iterations + 16 * (queries + oods) + 24 * folds)
-    piop = op * (40 * rounds + 24 * claims)
+    # Per coefficient allow 3 operations for aggregation/merge, 5 for
+    # projection and 4 for folding. Direct identity evaluation takes 2 per bit.
+    piop = op * (40 * rounds + 24 * claims + 12 * masks + (0 if dual else 2 * rows))
     overhead = 75_000 + 120 * (node_count + queries + accesses) + 80 * draws
     return Gas(
         total_bytes,

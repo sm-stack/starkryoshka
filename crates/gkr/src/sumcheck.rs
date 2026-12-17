@@ -23,7 +23,7 @@ impl Round {
 impl<H: Hasher> Session<H> {
     fn begin(&mut self, n: usize, d: usize, mut claim: Fp, sum: Fp) -> Result<Round> {
         let mut rho = Fp::ZERO;
-        if self.root.is_some() && n != 0 {
+        if self.private && n != 0 {
             self.t.absorb_field(b"mask-sum", small(n), sum)?;
             rho = self.t.challenge_field(b"rho", small(n))?;
             if rho == Fp::ZERO {
@@ -85,7 +85,7 @@ impl<H: Hasher> Session<H> {
         values: &mut [Fp],
         f: impl FnOnce(&[Fp], &[Fp]) -> Fp,
     ) -> Result<Point> {
-        let private = self.root.is_some() && n != 0;
+        let private = self.private && n != 0;
         let mut mask = [Fp::ZERO];
         if private {
             input.fields(&mut mask)?;
@@ -108,7 +108,7 @@ impl<H: Hasher> GkrVerifier<H> {
     /// Reduce a product sum to evaluations of its factors.
     ///
     /// # Errors
-    /// Rejects bad degree, framing, mask authentication or terminal identity.
+    /// Rejects bad degree, framing, mask encoding or terminal identity.
     pub fn verify_sumcheck(c: Config, d: u8, claim: Fp, proof: &[u8]) -> Result<Reduction> {
         if !matches!(d, 2 | 3) {
             return Err(Error::Shape);
@@ -116,14 +116,15 @@ impl<H: Hasher> GkrVerifier<H> {
         let mut input = Reader(proof);
         let n = usize::from(c.n);
         let len = 1 + n * usize::from(d);
-        let mut st = Session::<H>::read(c, 1, d, len, &mut input)?;
+        c.validate(len)?;
+        let mut st = Session::<H>::new(c, 1, d)?;
         st.t.absorb_field(b"sum", 0, claim)?;
         let values = &mut [Fp::ZERO; 3][..usize::from(d)];
         let point = st.verify_rounds(&mut input, n, d.into(), claim, values, |_, v| {
             v.iter().copied().product()
         })?;
         let result = st.reduce(&point, values)?;
-        st.finish(c, &input, len, result)
+        st.finish(&input, len, result)
     }
 }
 
@@ -138,7 +139,7 @@ impl<H: Hasher> Session<H> {
     // Last column, when present, is the public equality weight.
     pub(super) fn prove_rounds(
         &mut self,
-        out: &mut Writer<H>,
+        out: &mut Writer,
         mut cols: Vec<Vec<Fp>>,
         d: usize,
         claim: Fp,
@@ -147,7 +148,7 @@ impl<H: Hasher> Session<H> {
     ) -> Result<(Point, Vec<Fp>)> {
         let n = cols[0].len().trailing_zeros() as usize;
         let width = cols.len() - usize::from(weighted);
-        let private = self.root.is_some() && n != 0;
+        let private = self.private && n != 0;
         let coeff = out.next_mask(if private { 1 + d * n } else { 0 })?.to_vec();
         let mut prefix = coeff.first().copied().unwrap_or_default();
         let mut tail: Fp = coeff.iter().skip(1).copied().sum();
@@ -215,18 +216,18 @@ impl<H: Hasher> Session<H> {
 /// # Errors
 /// Fails for invalid inputs, false sum, entropy or PCS errors.
 #[cfg(feature = "prover")]
-pub fn prove<H: Hasher>(c: Config, columns: &[&[Fp]], claim: Fp) -> Result<Proof> {
+pub fn prove<H: Hasher>(
+    c: Config,
+    columns: &[&[Fp]],
+    claim: Fp,
+    masks: super::ProverMasks,
+) -> Result<Proof> {
     let d = columns.len();
     if !matches!(d, 2 | 3) {
         return Err(Error::Shape);
     }
-    let mut out = Writer::<H>::new(
-        c,
-        1,
-        u8::try_from(d).map_err(|_| Error::Shape)?,
-        1 + usize::from(c.n) * d,
-    )?;
-    let mut st = out.session(c)?;
+    let mut out = super::prover::Writer::new(c, masks, 1 + usize::from(c.n) * d)?;
+    let mut st = Session::<H>::new(c, 1, u8::try_from(d).map_err(|_| Error::Shape)?)?;
     st.t.absorb_field(b"sum", 0, claim)?;
     let cols = super::prover::columns(c, columns)?;
     st.prove_rounds(&mut out, cols, d, claim, false, |v| {

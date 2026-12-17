@@ -2,9 +2,8 @@
 pragma solidity 0.8.28;
 
 import {GkrVerifier as G} from "../src/GkrVerifier.sol";
+import {Transcript as T} from "../src/Transcript.sol";
 import {Proth192 as F} from "../src/Proth192.sol";
-import {WhirVerifier as W} from "../src/WhirVerifier.sol";
-import {WrapperParams as P} from "../src/generated/WrapperParams.sol";
 import {VmPhase1B} from "./Phase1BHarness.sol";
 
 interface VmGkr {
@@ -23,22 +22,6 @@ abstract contract GkrFixture {
     function config(uint8 mode) internal pure returns (G.Config memory c) {
         c.n = 16;
         c.mode = mode;
-        // Packed mask schedule checked by soundcalc.
-        if (mode == 1) {
-            c.maskParams = W.Params(
-                P.MASK_LOG_DEGREE,
-                P.MASK_LOG_INV_RATE,
-                P.MASK_FOLDING_FACTORS,
-                P.MASK_DOMAIN_SHRINK,
-                P.MASK_NUM_QUERIES,
-                P.MASK_GRINDING_BITS_QUERIES,
-                P.MASK_NUM_OOD_SAMPLES,
-                1,
-                1,
-                0,
-                P.MASK_EXPANDED_MIN_BLINDING_DOF
-            );
-        }
     }
 
     function fixture(uint8 mode, string memory key) internal view returns (bytes memory) {
@@ -56,7 +39,15 @@ abstract contract GkrFixture {
 
 contract GkrParityTest is GkrFixture {
     function compareOutput(uint8 mode, string memory key, G.Reduction memory r, bool lookup) private view {
-        bytes memory output = abi.encodePacked(r.context, r.root, r.point, r.values);
+        bytes32 digest;
+        if (mode == 1) {
+            bytes memory weights = abi.encodePacked(r.maskWeights);
+            digest =
+                keccak256(abi.encodePacked(hex"01", uint32(2), T.length32(weights), weights, uint32(32), r.maskValue));
+        } else {
+            assert(r.maskWeights.length == 0 && r.maskValue == 0);
+        }
+        bytes memory output = abi.encodePacked(r.context, digest, r.point, r.values);
         if (lookup) output = abi.encodePacked(output, r.selector, r.numerator, r.denominator);
         assert(keccak256(output) == keccak256(fixture(mode, string.concat(key, "Output"))));
     }
