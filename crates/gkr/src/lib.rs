@@ -13,7 +13,10 @@ use core::marker::PhantomData;
 #[cfg(feature = "prover")]
 pub use prover::{Proof, ProverMasks};
 use starkryoshka_field::Fp;
-use starkryoshka_transcript::{Digest, Hasher, Transcript, TranscriptError};
+use starkryoshka_transcript::{
+    Digest, TranscriptError,
+    protocol::{Coins, Suite},
+};
 use starkryoshka_whir::LinearClaim;
 pub use starkryoshka_whir::WrapMode;
 
@@ -24,13 +27,13 @@ const MAX_MASK: usize = MAX_N + 3 * MAX_N * (MAX_N + 1) / 2;
 /// Trusted configuration. Bind all witness and setup commitments, public
 /// inputs and the circuit to `context` before sampling any GKR coins.
 #[derive(Clone, Copy)]
-pub struct Config {
+pub struct Config<D = Digest> {
     /// Logarithm of the number of rows.
     pub n: u8,
     /// Verifier-selected policy.
     pub mode: WrapMode,
     /// External statement digest.
-    pub context: Digest,
+    pub context: D,
 }
 /// Malformed input, false relation or commitment failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,12 +75,12 @@ type Result<T> = core::result::Result<T, Error>;
 /// caller checks `values()` at `point()` against the committed columns.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "authenticate the terminal columns and any deferred masks"]
-pub struct Reduction {
+pub struct Reduction<D = Digest> {
     point: Point,
     values: [Fp; MAX_COLUMNS],
     len: usize,
     /// Final transcript digest for the enclosing PCS.
-    pub context: Digest,
+    pub context: D,
     /// Private linear obligation against the same precommitted witness.
     pub mask: Option<DeferredMask>,
     /// Interpolated leaf numerator and denominator for lookup reductions.
@@ -85,7 +88,7 @@ pub struct Reduction {
     /// Leaf selector, prepended to the column point for the fraction.
     pub selector: Option<Fp>,
 }
-impl Reduction {
+impl<D> Reduction<D> {
     /// Column evaluation point, least significant coordinate first.
     #[must_use]
     pub fn point(&self) -> &[Fp] {
@@ -135,15 +138,15 @@ impl DeferredMask {
 
 /// Combined context and optional WHIR obligation for ordered reductions.
 #[must_use = "pass the context and linear claim to the same WHIR opening"]
-pub struct Batch<'a> {
+pub struct Batch<'a, D = Digest> {
     /// Transcript after binding every reduction and the reserved offset.
-    pub context: Digest,
+    pub context: D,
     /// One linear claim over consecutive mask blocks, absent in public mode.
     pub linear: Option<LinearClaim<'a>>,
 }
 
 /// Stateless, bounded, allocation-free verifier.
-pub struct GkrVerifier<H: Hasher>(PhantomData<H>);
+pub struct GkrVerifier<H: Suite>(PhantomData<H>);
 
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
@@ -176,8 +179,8 @@ struct Mask {
     sum: Fp,
     value: Fp,
 }
-struct Session<H: Hasher> {
-    t: Transcript<H>,
+struct Session<H: Suite> {
+    t: H::Channel,
     private: bool,
     masks: [Mask; MAX_N],
     count: usize,
@@ -188,7 +191,7 @@ fn small(i: usize) -> u32 {
 fn lerp(a: Fp, b: Fp, r: Fp) -> Fp {
     a + r * (b - a)
 }
-impl Config {
+impl<D> Config<D> {
     fn validate(self, len: usize) -> Result<()> {
         if !(1..=MAX_N).contains(&usize::from(self.n)) || len > MAX_MASK {
             return Err(Error::Shape);
@@ -196,9 +199,9 @@ impl Config {
         Ok(())
     }
 }
-impl<H: Hasher> Session<H> {
-    fn new(c: Config, kind: u8, width: u8) -> Result<Self> {
-        let mut t = c.mode.init::<H>(0, 0, c.context, [0; 32], b"gkr/v2")?;
+impl<H: Suite> Session<H> {
+    fn new(c: Config<H::Digest>, kind: u8, width: u8) -> Result<Self> {
+        let mut t = H::session(c.mode as u8, c.context, b"gkr/v2")?;
         t.absorb(b"shape", 0, &[kind, c.n, width])?;
         Ok(Self {
             t,
@@ -207,7 +210,7 @@ impl<H: Hasher> Session<H> {
             count: 0,
         })
     }
-    fn reduce(&self, point: &Point, values: &[Fp]) -> Result<Reduction> {
+    fn reduce(&self, point: &Point, values: &[Fp]) -> Result<Reduction<H::Digest>> {
         let mut result = Reduction {
             point: *point,
             values: [Fp::ZERO; MAX_COLUMNS],
@@ -255,7 +258,12 @@ impl<H: Hasher> Session<H> {
         }
         Ok(total)
     }
-    fn finish(mut self, input: &Reader, len: usize, mut result: Reduction) -> Result<Reduction> {
+    fn finish(
+        mut self,
+        input: &Reader,
+        len: usize,
+        mut result: Reduction<H::Digest>,
+    ) -> Result<Reduction<H::Digest>> {
         if !input.0.is_empty() {
             return Err(Error::Encoding);
         }
@@ -272,6 +280,8 @@ impl<H: Hasher> Session<H> {
         Ok(result)
     }
 }
+#[cfg(all(test, feature = "prover"))]
+use starkryoshka_transcript::Hasher;
 #[cfg(all(test, feature = "prover"))]
 mod tests;
 
@@ -306,7 +316,7 @@ impl Statement<'_> {
     }
 }
 
-impl<H: Hasher> GkrVerifier<H> {
+impl<H: Suite> GkrVerifier<H> {
     /// Bind ordered reduction digests and combine their contiguous private
     /// mask blocks by successive powers of one fresh nonzero challenge.
     /// The caller pins the order, offset and common witness via the contexts.
@@ -315,10 +325,10 @@ impl<H: Hasher> GkrVerifier<H> {
     /// Rejects empty or mixed batches, invalid offsets and wrong scratch lengths.
     pub fn batch_reductions<'a>(
         mode: WrapMode,
-        reductions: &[&Reduction],
+        reductions: &[&Reduction<H::Digest>],
         offset: usize,
         weights: &'a mut [Fp],
-    ) -> Result<Batch<'a>> {
+    ) -> Result<Batch<'a, H::Digest>> {
         let offset32 = u32::try_from(offset).map_err(|_| Error::Shape)?;
         if reductions.is_empty()
             || reductions.len() > MAX_COLUMNS
@@ -326,7 +336,7 @@ impl<H: Hasher> GkrVerifier<H> {
         {
             return Err(Error::Shape);
         }
-        let mut t = mode.init::<H>(0, 0, [0; 32], [0; 32], b"gkr/batch/v1")?;
+        let mut t = H::session(mode as u8, Default::default(), b"gkr/batch/v1")?;
         t.absorb(b"offset", 0, &offset32.to_be_bytes())?;
         let mut len = 0;
         for (i, r) in reductions.iter().enumerate() {
@@ -373,7 +383,11 @@ impl<H: Hasher> GkrVerifier<H> {
     ///
     /// # Errors
     /// Rejects malformed statements, wire data and failed relations.
-    pub fn decode(c: Config, statement: Statement, bytes: &[u8]) -> Result<Reduction> {
+    pub fn decode(
+        c: Config<H::Digest>,
+        statement: Statement,
+        bytes: &[u8],
+    ) -> Result<Reduction<H::Digest>> {
         match statement {
             Statement::Product(d, sum) => Self::verify_sumcheck(c, d, sum, bytes),
             Statement::Gates(gates) => Self::verify_zerocheck(c, gates, bytes),

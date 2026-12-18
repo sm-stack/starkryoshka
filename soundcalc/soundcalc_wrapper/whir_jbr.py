@@ -114,10 +114,11 @@ class WHIRConfig:
 
 
 class WHIR:
-    def __init__(self, config: WHIRConfig):
+    def __init__(self, config: WHIRConfig, *, algebraic=False):
         c = self.config = config
         m = c.num_iterations
-        integer(c.hash_size_bits, 256, 256)
+        digest_bits = 382 if algebraic else 256
+        integer(c.hash_size_bits, digest_bits, digest_bits)
         integer(c.log_degree, 1, 32)
         integer(c.log_inv_rate, 1, 32)
         integer(m, 1, c.log_degree)

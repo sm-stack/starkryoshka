@@ -9,24 +9,27 @@ mod mode;
 mod prover;
 #[cfg(feature = "prover")]
 mod rank;
+mod suite;
 mod verifier;
 #[cfg(feature = "prover")]
 pub use mode::sample_zk_mask;
 pub use mode::{BlindingError, WrapMode, ZkBlindingBudget, validate_zk_dof};
 #[cfg(feature = "prover")]
 pub use prover::{Committed, evaluate};
+pub use suite::StageA;
 pub use verifier::WhirVerifier;
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use starkryoshka_field::Fp;
 use starkryoshka_merkle::MerkleError;
-use starkryoshka_transcript::{Digest, Domain, Hasher, Transcript, TranscriptError};
+use starkryoshka_transcript::{Digest, Hasher, TranscriptError, protocol::Coins};
+use suite::Backend;
 
 const MAX_Q: usize = 32;
 const MAX_M: usize = 4;
 const MAX_N: usize = 21;
-const MAX_BLOCK: usize = 16;
+const MAX_BLOCK: usize = 32;
 const MAX_FINAL: usize = 256;
 const SETUP: u8 = 128;
 
@@ -87,13 +90,13 @@ pub struct LinearClaim<'a> {
 
 /// External binding for the PCS instance.
 #[derive(Clone, Copy)]
-pub struct Statement<'a> {
+pub struct Statement<'a, D = Digest> {
     /// Pinned digest of the enclosing protocol and public statement.
-    pub context: Digest,
+    pub context: D,
     /// Pinned fixed tree root, zero for witness only.
-    pub setup_root: Digest,
+    pub setup_root: D,
     /// Previously committed witness root.
-    pub witness_root: Digest,
+    pub witness_root: D,
     /// Public evaluation claims.
     pub claims: &'a [Claim<'a>],
     /// Optional final functional, batched after all point claims.
@@ -195,6 +198,9 @@ impl WhirParams<'_> {
     /// # Errors
     /// Rejects malformed shapes, unsupported sizes and insufficient masks.
     pub fn validate(self) -> Result<()> {
+        self.validate_suite(self.hash_size_bits == 382)
+    }
+    fn validate_suite(self, algebraic: bool) -> Result<()> {
         let m = self.rounds();
         if !(2..=MAX_M).contains(&m)
             || self.num_queries.len() != m
@@ -206,7 +212,8 @@ impl WhirParams<'_> {
             || !(1..=12).contains(&self.log_inv_rate)
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3
-            || self.hash_size_bits != 256
+            || self.hash_size_bits != if algebraic { 382 } else { 256 }
+            || (algebraic && self.batch_size != 1)
             || !matches!((self.batch_size, self.frontier_depth), (1 | 2, 0) | (2, 9))
         {
             return Err(Error::Params);
@@ -217,11 +224,12 @@ impl WhirParams<'_> {
             let k = self.k(i);
             let delta = self.domain_shrink[i];
             let q = self.num_queries[i];
-            if !(1..=4).contains(&k)
+            if !(1..=if algebraic { 5 } else { 4 }).contains(&k)
                 || k > degree
                 || !matches!(delta, 1 | 2)
                 || u32::from(delta) > k
                 || self.height(i) > 32
+                || (algebraic && !self.height(i).is_multiple_of(2))
                 || q == 0
                 || usize::from(q) > MAX_Q
                 || u64::from(q) > 1u64 << self.height(i)
@@ -246,46 +254,36 @@ impl WhirParams<'_> {
     }
 }
 
-struct Start<H: Hasher> {
-    t: Transcript<H>,
+struct Start<H: Backend> {
+    t: H::Channel,
     alpha: Fp,
     beta: Fp,
     claim: Fp,
 }
-fn start<H: Hasher>(p: WhirParams, s: Statement, linear_setup: Option<Fp>) -> Result<Start<H>> {
-    p.validate()?;
+fn start<H: Backend>(
+    p: WhirParams,
+    s: Statement<H::Digest>,
+    linear_setup: Option<Fp>,
+) -> Result<Start<H>> {
+    p.validate_suite(H::ALGEBRAIC)?;
     if linear_setup.is_some() != (p.batch_size == 2 && s.linear.is_some()) {
         return Err(Error::Claim);
     }
-    if s.claims.is_empty() || s.claims.len() > 64 || (p.batch_size == 1 && s.setup_root != [0; 32])
+    if s.claims.is_empty()
+        || s.claims.len() > 64
+        || (p.batch_size == 1 && s.setup_root != H::Digest::default())
     {
         return Err(Error::Claim);
     }
-    let base = H::hash(
-        Domain::Init,
-        &[
-            b"whir/v1",
-            &s.context,
-            &p.log_degree.to_be_bytes(),
-            &p.log_inv_rate.to_be_bytes(),
-            &[p.batch_size, p.constraint_degree, p.frontier_depth],
-            &p.min_zk_blinding_dof.to_be_bytes(),
-            p.folding_factors,
-            p.domain_shrink,
-            p.num_queries,
-            p.grinding_bits_queries,
-            p.num_ood_samples,
-        ],
-    )?;
-    let mut t = p
-        .wrap_mode
-        .init::<H>(0, 0, base, s.setup_root, &s.witness_root)?;
+    let mut t = H::channel(p, s)?;
     for (j, c) in (0u32..).zip(s.claims) {
         if c.point.len() != p.log_degree as usize || (p.batch_size == 1 && c.setup != Fp::ZERO) {
             return Err(Error::Claim);
         }
-        t.absorb_fields(b"point", j, c.point)?;
-        t.absorb_fields(b"values", j, &[c.value, c.setup])?;
+        if !H::ALGEBRAIC {
+            t.absorb_fields(b"point", j, c.point)?;
+            t.absorb_fields(b"values", j, &[c.value, c.setup])?;
+        }
     }
     if let Some(l) = s.linear {
         if l.weights.is_empty()
@@ -295,12 +293,14 @@ fn start<H: Hasher>(p: WhirParams, s: Statement, linear_setup: Option<Fp>) -> Re
         {
             return Err(Error::Claim);
         }
-        let j = round(s.claims.len());
-        t.absorb(b"offset", j, &round(l.offset).to_be_bytes())?;
-        t.absorb_fields(b"linear", j, l.weights)?;
-        t.absorb_field(b"value", j, l.value)?;
-        if let Some(fixed) = linear_setup {
-            t.absorb_field(b"linear-setup", j, fixed)?;
+        if !H::ALGEBRAIC {
+            let j = round(s.claims.len());
+            t.absorb(b"offset", j, &round(l.offset).to_be_bytes())?;
+            t.absorb_fields(b"linear", j, l.weights)?;
+            t.absorb_field(b"value", j, l.value)?;
+            if let Some(fixed) = linear_setup {
+                t.absorb_field(b"linear-setup", j, fixed)?;
+            }
         }
     }
     let alpha = t.challenge_field(b"alpha", 0)?;
@@ -331,15 +331,15 @@ fn base_point(p: WhirParams, i: usize, index: u64) -> Result<Fp> {
     Ok(Fp::COSET_SHIFT * root(p.domain(i))?.pow_u64(index))
 }
 
-fn ood<H: Hasher>(t: &mut Transcript<H>, round: u32, degree: u32, domain: u32) -> Result<Fp> {
+fn ood(t: &mut impl Coins, round: u32, degree: u32, domain: u32) -> Result<Fp> {
     let shift = Fp::coset_shift_after_squarings(domain);
     Ok(t.challenge_field_with_filter(b"ood", round, |x| {
         x.pow_u64(1 << degree) != Fp::ONE && x.pow_u64(1 << domain) != shift
     })?)
 }
 
-fn sumcheck<H: Hasher>(
-    transcript: &mut Transcript<H>,
+fn sumcheck(
+    transcript: &mut impl Coins,
     step: u32,
     values: [Fp; 2],
     claim: &mut Fp,
@@ -364,7 +364,7 @@ struct Queries {
     count: usize,
 }
 impl Queries {
-    fn sample<H: Hasher>(t: &mut Transcript<H>, p: WhirParams, i: usize) -> Result<Self> {
+    fn sample(t: &mut impl Coins, p: WhirParams, i: usize) -> Result<Self> {
         let count = usize::from(p.num_queries[i]);
         let mut draws = [0; MAX_Q];
         t.challenge_indices(b"query", round(i), p.height(i), &mut draws[..count])?;

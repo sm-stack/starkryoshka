@@ -1,8 +1,9 @@
 //! Batched quadratic relations over ordered witness and fixed columns.
 use super::{
-    Config, Error, Fp, GkrVerifier, Hasher, MAX_COLUMNS, Point, Reader, Reduction, Result, Session,
-    mle, small,
+    Config, Error, Fp, GkrVerifier, MAX_COLUMNS, Point, Reader, Reduction, Result, Session, Suite,
+    mle,
 };
+use starkryoshka_transcript::protocol::Coins as _;
 /// Constant operand for linear terms.
 pub const ONE: u8 = 255;
 /// One monomial. Equal gate IDs are summed before batching.
@@ -26,7 +27,7 @@ pub struct Gates<'a> {
     pub terms: &'a [Term],
 }
 impl Gates<'_> {
-    fn bind<H: Hasher>(self, st: &mut Session<H>, n: u8) -> Result<(Point, Fp)> {
+    fn bind<H: Suite>(self, st: &mut Session<H>, n: u8) -> Result<(Point, Fp)> {
         if !(1..=MAX_COLUMNS).contains(&usize::from(self.width)) || self.terms.is_empty() {
             return Err(Error::Shape);
         }
@@ -47,9 +48,7 @@ impl Gates<'_> {
             n: n.into(),
             ..Point::default()
         };
-        for j in 0..point.n {
-            point.x[j] = st.t.challenge_field(b"row", small(j))?;
-        }
+        st.t.challenge_fields(b"row", 0, &mut point.x[..point.n])?;
         Ok((point, beta))
     }
     fn evaluate(self, v: &[Fp], beta: Fp) -> Fp {
@@ -60,12 +59,16 @@ impl Gates<'_> {
             .sum()
     }
 }
-impl<H: Hasher> GkrVerifier<H> {
+impl<H: Suite> GkrVerifier<H> {
     /// Reduce gates to ordered column evaluations.
     ///
     /// # Errors
     /// Rejects invalid gates, framing, masks or terminal identity.
-    pub fn verify_zerocheck(c: Config, gates: Gates, proof: &[u8]) -> Result<Reduction> {
+    pub fn verify_zerocheck(
+        c: Config<H::Digest>,
+        gates: Gates,
+        proof: &[u8],
+    ) -> Result<Reduction<H::Digest>> {
         let n = usize::from(c.n);
         let len = 1 + 3 * n;
         let mut input = Reader(proof);
@@ -85,8 +88,8 @@ impl<H: Hasher> GkrVerifier<H> {
 /// # Errors
 /// Rejects inconsistent columns, false relations and masking failures.
 #[cfg(feature = "prover")]
-pub fn prove<H: Hasher>(
-    c: Config,
+pub fn prove<H: Suite>(
+    c: Config<H::Digest>,
     gates: Gates,
     columns: &[&[Fp]],
     masks: super::ProverMasks,

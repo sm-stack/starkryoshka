@@ -1,9 +1,10 @@
 //! Degree-two and degree-three sumcheck. Standalone instances sum a
 //! product of two or three multilinear columns.
 use super::{
-    Config, Error, Fp, GkrVerifier, Hasher, Mask, Point, Reader, Reduction, Result, Session, lerp,
+    Config, Error, Fp, GkrVerifier, Mask, Point, Reader, Reduction, Result, Session, Suite, lerp,
     small,
 };
+use starkryoshka_transcript::protocol::Coins as _;
 
 pub(crate) struct Round {
     claim: Fp,
@@ -20,7 +21,7 @@ impl Round {
         Ok(())
     }
 }
-impl<H: Hasher> Session<H> {
+impl<H: Suite> Session<H> {
     fn begin(&mut self, n: usize, d: usize, mut claim: Fp, sum: Fp) -> Result<Round> {
         let mut rho = Fp::ZERO;
         if self.private && n != 0 {
@@ -104,12 +105,17 @@ impl<H: Hasher> Session<H> {
         self.end(state, mask[0], values, terminal)
     }
 }
-impl<H: Hasher> GkrVerifier<H> {
+impl<H: Suite> GkrVerifier<H> {
     /// Reduce a product sum to evaluations of its factors.
     ///
     /// # Errors
     /// Rejects bad degree, framing, mask encoding or terminal identity.
-    pub fn verify_sumcheck(c: Config, d: u8, claim: Fp, proof: &[u8]) -> Result<Reduction> {
+    pub fn verify_sumcheck(
+        c: Config<H::Digest>,
+        d: u8,
+        claim: Fp,
+        proof: &[u8],
+    ) -> Result<Reduction<H::Digest>> {
         if !matches!(d, 2 | 3) {
             return Err(Error::Shape);
         }
@@ -135,7 +141,7 @@ fn eval(coeff: &[Fp], x: Fp) -> Fp {
     x * coeff.iter().rev().fold(Fp::ZERO, |acc, &c| acc * x + c)
 }
 #[cfg(feature = "prover")]
-impl<H: Hasher> Session<H> {
+impl<H: Suite> Session<H> {
     // Last column, when present, is the public equality weight.
     pub(super) fn prove_rounds(
         &mut self,
@@ -216,8 +222,8 @@ impl<H: Hasher> Session<H> {
 /// # Errors
 /// Fails for invalid inputs, false sum, entropy or PCS errors.
 #[cfg(feature = "prover")]
-pub fn prove<H: Hasher>(
-    c: Config,
+pub fn prove<H: Suite>(
+    c: Config<H::Digest>,
     columns: &[&[Fp]],
     claim: Fp,
     masks: super::ProverMasks,

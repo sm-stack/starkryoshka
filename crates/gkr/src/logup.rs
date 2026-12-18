@@ -1,8 +1,9 @@
 //! Adjacent leaves are table and query fractions at a common row.
 use super::{
-    Config, Error, Fp, GkrVerifier, Hasher, Point, Reader, Reduction, Result, Session, lerp, mle,
+    Config, Error, Fp, GkrVerifier, Point, Reader, Reduction, Result, Session, Suite, lerp, mle,
     small,
 };
+use starkryoshka_transcript::protocol::Coins as _;
 pub(super) fn mask_len(n: usize) -> usize {
     n + 3 * n * (n + 1) / 2
 }
@@ -14,7 +15,7 @@ struct Layer {
     point: Point,
 }
 impl Layer {
-    fn root<H: Hasher>(st: &mut Session<H>, frac: [Fp; 2]) -> Result<Self> {
+    fn root<H: Suite>(st: &mut Session<H>, frac: [Fp; 2]) -> Result<Self> {
         if frac[1] == Fp::ZERO {
             return Err(Error::Pole);
         }
@@ -27,11 +28,11 @@ impl Layer {
             point: Point::default(),
         })
     }
-    fn mix<H: Hasher>(&self, st: &mut Session<H>) -> Result<(Fp, Fp)> {
+    fn mix<H: Suite>(&self, st: &mut Session<H>) -> Result<(Fp, Fp)> {
         let lambda = st.t.challenge_field(b"lambda", small(self.point.n))?;
         Ok((lambda, self.frac[0] + lambda * self.frac[1]))
     }
-    fn descend<H: Hasher>(
+    fn descend<H: Suite>(
         &mut self,
         st: &mut Session<H>,
         point: &Point,
@@ -48,13 +49,13 @@ impl Layer {
         Ok(u)
     }
 }
-impl<H: Hasher> GkrVerifier<H> {
+impl<H: Suite> GkrVerifier<H> {
     /// Reduce a rational zero sum to multiplicity, table and query claims.
     /// The context must bind multiplicity before drawing gamma.
     ///
     /// # Errors
     /// Rejects invalid roots, layers, framing and mask messages.
-    pub fn verify_logup_gkr(c: Config, proof: &[u8]) -> Result<Reduction> {
+    pub fn verify_logup_gkr(c: Config<H::Digest>, proof: &[u8]) -> Result<Reduction<H::Digest>> {
         let n = usize::from(c.n);
         let len = mask_len(n);
         let mut input = Reader(proof);
@@ -89,8 +90,8 @@ impl<H: Hasher> GkrVerifier<H> {
 /// # Errors
 /// Rejects malformed inputs, poles, nonzero rational sums and masking failures.
 #[cfg(feature = "prover")]
-pub fn prove<H: Hasher>(
-    c: Config,
+pub fn prove<H: Suite>(
+    c: Config<H::Digest>,
     multiplicity: &[Fp],
     table: &[Fp],
     query: &[Fp],

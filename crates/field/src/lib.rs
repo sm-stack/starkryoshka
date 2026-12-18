@@ -11,6 +11,8 @@ extern crate alloc;
 mod arithmetic;
 mod encoding;
 pub mod ntt;
+/// Stage A parameter table.
+pub mod poseidon2_keys;
 
 use core::fmt;
 

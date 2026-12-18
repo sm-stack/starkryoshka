@@ -1,12 +1,10 @@
 //! Host-side WHIR commitments and compact proof writer.
 use super::{
-    Claim, Digest, Error, Fp, Hasher, LinearClaim, Proof, Queries, Result, SETUP, Statement,
+    Backend, Claim, Coins, Error, Fp, LinearClaim, Proof, Queries, Result, SETUP, Statement,
     WhirParams, base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask,
     start, sumcheck, tree_id,
 };
 use rayon::prelude::*;
-use starkryoshka_merkle::{MerkleTree, hash_leaf};
-
 fn fold(table: &mut Vec<Fp>, coin: Fp) {
     for j in 0..table.len() / 2 {
         table[j] = interpolate(table[2 * j], table[2 * j + 1], coin);
@@ -31,11 +29,13 @@ pub fn evaluate(table: &[Fp], point: &[Fp]) -> Result<Fp> {
 
 // Each column is a complete NTT on a different shift. Natural domain
 // index j lies in column j % rate, row j / rate.
-fn commit<H: Hasher>(p: WhirParams, i: usize, id: u8, table: &[Fp]) -> Result<MerkleTree<H>> {
+fn commit<H: Backend>(p: WhirParams, i: usize, id: u8, table: &[Fp]) -> Result<H::Tree> {
     let size = 1usize.checked_shl(p.domain(i)).ok_or(Error::Params)?;
     let rate = size / table.len();
     let width = 1 << p.k(i);
     let omega = root(p.domain(i))?;
+    // Hash each transformed column while hot. Keeping the entire n17/b12
+    // LDE alive would require 12 GiB before building any tree.
     let columns = (0..rate)
         .into_par_iter()
         .map(|col| {
@@ -45,29 +45,31 @@ fn commit<H: Hasher>(p: WhirParams, i: usize, id: u8, table: &[Fp]) -> Result<Me
                 Fp::COSET_SHIFT * omega.pow_u64(col as u64),
             )
             .map_err(|_| Error::Params)?;
-            Ok(values)
+            let rows = table.len() / width;
+            let mut payload = [Fp::ZERO; super::MAX_BLOCK];
+            (0..rows)
+                .map(|row| {
+                    for l in 0..width {
+                        payload[l] = values[row + l * rows];
+                    }
+                    H::leaf(id, (row * rate + col) as u64, &payload[..width])
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
     let leaves = (0..size / width)
         .into_par_iter()
-        .map(|j| {
-            let mut payload = [0; 24 * super::MAX_BLOCK];
-            for l in 0..width {
-                let value = columns[j % rate][j / rate + l * (table.len() / width)];
-                payload[l * 24..(l + 1) * 24].copy_from_slice(&value.to_be_bytes());
-            }
-            hash_leaf::<H>(id, j as u64, &payload[..24 * width]).map_err(Error::from)
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .map(|j| columns[j % rate][j / rate])
+        .collect();
     drop(columns);
-    Ok(MerkleTree::from_leaf_digests(id, &leaves)?)
+    H::build(id, leaves)
 }
 
-struct Oracle<H: Hasher> {
+struct Oracle<H: Backend> {
     table: Vec<Fp>,
-    tree: MerkleTree<H>,
+    tree: H::Tree,
 }
-impl<H: Hasher> Oracle<H> {
+impl<H: Backend> Oracle<H> {
     fn new(p: WhirParams, i: usize, id: u8, table: Vec<Fp>) -> Result<Self> {
         Ok(Self {
             tree: commit::<H>(p, i, id, &table)?,
@@ -90,23 +92,19 @@ impl<H: Hasher> Oracle<H> {
                 x *= omega;
             }
         }
-        out.0.extend_from_slice(
-            self.tree
-                .open_multi_to_frontier(indices, stop)?
-                .as_flattened(),
-        );
+        H::open(&self.tree, indices, stop, out)?;
         Ok(())
     }
 }
 
 /// A single-use commitment. Consuming it prevents reusing masks across openings.
-pub struct Committed<'a, H: Hasher> {
+pub struct Committed<'a, H: Backend> {
     params: WhirParams<'a>,
     witness: Oracle<H>,
     setup: Option<Oracle<H>>,
 }
 
-fn weights(p: WhirParams, s: Statement, beta: Fp) -> Vec<Fp> {
+fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Fp) -> Vec<Fp> {
     let mut weights = vec![Fp::ZERO; 1 << p.log_degree];
     if let Some(l) = s.linear {
         weights[l.offset..l.offset + l.weights.len()].copy_from_slice(l.weights);
@@ -154,14 +152,14 @@ fn messages(table: &[Fp], weights: &[Fp]) -> [Fp; 2] {
     result
 }
 
-impl<'a, H: Hasher> Committed<'a, H> {
+impl<'a, H: Backend> Committed<'a, H> {
     /// Commit to the logical witness and optional fixed setup. Private mode
     /// independently samples every odd coordinate from the OS.
     ///
     /// # Errors
     /// Rejects invalid dimensions, entropy failures or tree construction errors.
     pub fn new(params: WhirParams<'a>, witness: &[Fp], setup: Option<&[Fp]>) -> Result<Self> {
-        params.validate()?;
+        params.validate_suite(H::ALGEBRAIC)?;
         if witness.len() != 1 << params.log_degree
             || setup.is_some() != (params.batch_size == 2)
             || setup.is_some_and(|s| s.len() != witness.len())
@@ -199,29 +197,31 @@ impl<'a, H: Hasher> Committed<'a, H> {
     }
     /// Public witness and setup roots, respectively.
     #[must_use]
-    pub fn roots(&self) -> (Digest, Digest) {
+    pub fn roots(&self) -> (H::Digest, H::Digest) {
         (
-            self.witness.tree.root(),
-            self.setup.as_ref().map_or([0; 32], |s| s.tree.root()),
+            H::root(&self.witness.tree),
+            self.setup
+                .as_ref()
+                .map_or_else(Default::default, |s| H::root(&s.tree)),
         )
     }
     /// Extract the setup frontier for deployment or replay.
     ///
     /// # Errors
     /// Fails if the requested level cannot be copied.
-    pub fn frontier(&self) -> Result<Option<Vec<Digest>>> {
+    pub fn frontier(&self) -> Result<Option<Vec<H::Digest>>> {
         if self.params.frontier_depth == 0 {
             return Ok(None);
         }
-        Ok(Some(
-            self.setup.as_ref().ok_or(Error::Params)?.tree.frontier(9)?,
-        ))
+        Ok(Some(H::get_frontier(
+            &self.setup.as_ref().ok_or(Error::Params)?.tree,
+        )?))
     }
     /// Prove the evaluation batch and check private response rank before release.
     ///
     /// # Errors
     /// Rejects inconsistent claims, failed openings or deficient mask rank.
-    pub fn prove(self, context: Digest, claims: &[Claim]) -> Result<Proof> {
+    pub fn prove(self, context: H::Digest, claims: &[Claim]) -> Result<Proof> {
         self.prove_batch(context, claims, None)
     }
 
@@ -260,7 +260,7 @@ impl<'a, H: Hasher> Committed<'a, H> {
     /// Rejects invalid claims, failed openings or deficient private rank.
     pub fn prove_batch(
         self,
-        context: Digest,
+        context: H::Digest,
         claims: &[Claim],
         linear: Option<LinearClaim>,
     ) -> Result<Proof> {
@@ -315,8 +315,8 @@ impl<'a, H: Hasher> Committed<'a, H> {
                 }
             } else {
                 let committed = Oracle::<H>::new(p, i + 1, tree_id(i + 1), table.clone())?;
-                let digest = committed.tree.root();
-                out.0.extend(digest);
+                let digest = H::root(&committed.tree);
+                H::write_root(&mut out, digest);
                 st.t.absorb_digest(b"root", round(i + 1), &digest)?;
                 next = Some(committed);
                 let point = ood(&mut st.t, round(i + 1), p.n() - used, p.domain(i + 1))?;

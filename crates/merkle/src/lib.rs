@@ -7,6 +7,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod quaternary;
 #[cfg(feature = "alloc")]
 mod tree;
 #[cfg(feature = "alloc")]

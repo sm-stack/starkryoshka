@@ -5,6 +5,7 @@ from dataclasses import replace
 import sys
 from pathlib import Path
 
+from . import poseidon2, stages
 from .zk import zk_dof_requirement
 from .profiles import DEGREES, analyze, load_profiles, verify
 
@@ -92,6 +93,8 @@ def generate(check=False):
         [profiles[f"n{n}_128bit_jbr.json"] for n in DEGREES],
         test_only=profiles["fast_test_only.json"],
     )
+    outputs[ROOT / "crates/field/src/poseidon2_keys.rs"] = poseidon2.rust_keys()
+    outputs[ROOT / "crates/wrapper-core/src/stage_a/generated.rs"] = stages.rust_params()
     for path, source in outputs.items():
         if check:
             if not path.exists() or path.read_bytes() != source.encode():

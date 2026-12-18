@@ -1,6 +1,8 @@
 //! Shared hash interface for Fiat–Shamir, Merkle trees and WHIR.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod poseidon2;
+pub mod protocol;
 use core::marker::PhantomData;
 use starkryoshka_field::{FIELD_BYTES, Proth191};
 use tiny_keccak::{Hasher as _, Keccak};

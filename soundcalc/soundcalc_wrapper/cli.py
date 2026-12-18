@@ -5,6 +5,7 @@ import math
 import sys
 
 from .field import verify_field
+from . import stages
 from .gas_model import estimate
 from .profiles import analyze, load_profiles, verify
 from .zk import zk_dof_requirement
@@ -142,5 +143,6 @@ def main():
     try:
         verify_field()
         report(load_profiles(), args.details)
+        stages.report(args.details)
     except (OSError, TypeError, ValueError, ArithmeticError) as exc:
         sys.exit(f"soundcalc: {exc}")

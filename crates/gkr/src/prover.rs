@@ -1,4 +1,4 @@
-use super::{Config, Error, Fp, Hasher, Result, Session};
+use super::{Config, Error, Fp, Result, Session, Suite};
 use starkryoshka_whir::sample_zk_mask;
 
 /// Single-use coefficients. Pack each reduction into disjoint witness slots
@@ -41,7 +41,7 @@ impl Proof {
         self.0
     }
 }
-pub(super) fn columns(c: Config, cols: &[&[Fp]]) -> Result<Vec<Vec<Fp>>> {
+pub(super) fn columns<D: Copy>(c: Config<D>, cols: &[&[Fp]]) -> Result<Vec<Vec<Fp>>> {
     if cols.iter().any(|v| v.len() != 1 << c.n) {
         return Err(Error::Shape);
     }
@@ -53,7 +53,7 @@ pub(super) struct Writer {
     used: usize,
 }
 impl Writer {
-    pub fn new(c: Config, masks: ProverMasks, len: usize) -> Result<Self> {
+    pub fn new<D: Copy>(c: Config<D>, masks: ProverMasks, len: usize) -> Result<Self> {
         c.validate(len)?;
         let expected = if c.mode == super::WrapMode::Zk {
             len
@@ -79,7 +79,7 @@ impl Writer {
             self.bytes.extend(x.to_be_bytes());
         }
     }
-    pub fn finish<H: Hasher>(self, mut st: Session<H>) -> Result<Proof> {
+    pub fn finish<H: Suite>(self, mut st: Session<H>) -> Result<Proof> {
         if self.used != self.coeff.len() {
             return Err(Error::Shape);
         }

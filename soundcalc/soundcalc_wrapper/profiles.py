@@ -12,6 +12,8 @@ from .whir_jbr import WHIR, ExplicitBounds, JohnsonBoundRegime, WHIRConfig, inte
 
 PACKAGE = Path(__file__).resolve().parent
 PARAMS = PACKAGE / "params" if (PACKAGE / "params").is_dir() else PACKAGE.parent / "params"
+STAGE_A = "stage_a_n16_poseidon2.json"
+STAGE_B = "stage_b_n14_keccak.json"
 DEGREES = (14, 16, 18, 20)
 LIMIT = Fraction(1, 2**128)
 
@@ -90,7 +92,7 @@ class Analysis:
         return -math.log2(max(self.oods.values()))
 
 
-def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None):
+def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None, algebraic=False):
     integer(profile.explicit_m, 1, 2**32 - 1)
     for seq in (
         profile.folding_factors,
@@ -108,7 +110,7 @@ def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None):
     if row_log is None:
         row_log = profile.log_degree
     integer(row_log, 1, profile.log_degree)
-    whir = WHIR(replace(profile.config(field), batch_size=batch_size))
+    whir = WHIR(replace(profile.config(field), batch_size=batch_size), algebraic=algebraic)
     if (
         whir.config.num_iterations < 2
         or whir.log_domain_sizes[0] - profile.folding_factors[0] < FRONTIER
@@ -158,7 +160,8 @@ def load_profiles(directory=PARAMS):
     files = {f"n{n}_128bit_jbr.json": n for n in DEGREES}
     files["fast_test_only.json"] = 16
     files["comparison/n14_b10.json"] = 14
-    if {str(p.relative_to(directory)) for p in directory.rglob("*.json")} != set(files):
+    expected = set(files) | {STAGE_A, STAGE_B}
+    if {str(p.relative_to(directory)) for p in directory.rglob("*.json")} != expected:
         raise ValueError("missing or unexpected profile in params/")
     profiles = {}
     for name, n in files.items():

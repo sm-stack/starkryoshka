@@ -588,6 +588,194 @@ stream that would authenticate the distinct touched frontier positions
 through the top nine levels. This optimization applies only to fixed setup
 data. Witness trees still authenticate to their transcript-bound roots.
 
+## Stage A inner wrapper
+
+Step 2A runs the [Phase 1 mini-circuit](#phase-1d-2-mini-circuit) with
+`stage_a::Policy`, DirectEval and one logical n16 witness. Its proofs are
+off-chain inputs to a proposed second verifier. **The measured verifier
+exceeds n14 in both modes.** This section defines a separate suite. The
+Keccak ABI, wire format and Solidity contracts above remain unchanged.
+
+### Field permutation
+
+The [parameter checker](../soundcalc/soundcalc_wrapper/poseidon2.py)
+implements the statistical, interpolation and four Gröbner bounds in
+[the Poseidon2 reference script](https://github.com/HorizenLabs/poseidon2/blob/main/poseidon2_rust_params.sage),
+including the [2023/537 bound](https://eprint.iacr.org/2023/537).
+For width 8, exponent 5 and a 128-bit target, six full rounds need at least
+53 partial rounds. Interpolation requires $R_F+R_P \ge 1+56+2$.
+Adding two full rounds and rounding $53 \cdot 1.075$ up gives **8 full
+and 57 partial rounds**. The exponent is coprime to $p-1$.
+
+Start with external diffusion. Each of four initial and four final full
+rounds adds eight keys, takes all fifth powers, then applies external
+diffusion. Between them, each partial round adds one key to lane 0, takes
+its fifth power, then applies internal diffusion. The external matrix is
+`[[2M,M],[M,2M]]` with rows of M equal to `[5,7,1,3]`, `[4,6,1,1]`,
+`[1,3,5,7]`, `[1,1,4,6]`. All square minors of M are nonzero. The
+8-by-8 matrix is invertible with determinant $3^4\det(M)^2$, but has
+zero minors. Internal diffusion adds the sum of all inputs to each
+coordinate scaled by the corresponding entry of `[1,2,3,4,5,6,8,16]`.
+The checker verifies distinct nonzero diagonal offsets, invertibility
+and irreducible degree-eight minimal polynomials for powers 1 through 16.
+
+Initialize Grain with MSB-first fields `1:2, 0:4, 191:12, 8:12, 8:10,
+57:10` (value and bit width) followed by 30 ones. Shift out the oldest
+bit and append the XOR at zero-based positions 62, 51, 38, 23, 13 and 0.
+Discard 160 steps. Of each pair of appended bits keep the second only
+when the first is one. Read 191 bits MSB first and reject integers at
+least $p$. The 121 accepted keys are in round and lane order.
+Code generation converts them to Montgomery form. Independent Python
+and Rust tests pin all eight output lanes for inputs 0 through 7.
+
+### Field transcript
+
+Use eight lanes, additive rate six and capacity two. Start with six zeros
+and `(0x5354414745410001, domain)`. Before adding a seventh field, permute
+and restart at lane 0. For each squeeze add the number of occupied slots
+plus one to lane 6, permute and reset the cursor. Read at most six
+successive rate lanes per squeeze. For a context digest, copy the duplex,
+increment lane 7 and squeeze the first two fields on the copy.
+
+A frame begins with one field encoded as `(op | label_length) u8 ||
+round u32be || length u32be || label[15]`, right-padding the label with
+zeros. Labels longer than 15 bytes fail. The length unit depends on the op.
+
+- `0x10` binds bytes. Append 16-byte big-endian chunks as fields, padding
+  the last chunk on the right with zeros. The length counts original bytes.
+- `0x20` binds a field count followed by native field elements, including
+  both lanes for a digest. `0x30` requests a specified number of challenge
+  fields. Squeeze until filled. Filtered draws repeat the request on rejection.
+- `0x40` uses label `grind`, iteration and difficulty $w$. Append the
+  u64 nonce as one field, squeeze and require lane 0 below
+  $\lfloor p/2^w\rfloor$ for $1\le w\le63$. This requires at least $w$
+  leading zero bits in the 191-bit value and bounds acceptance by $2^{-w}$.
+  Difficulty zero accepts any nonce. Continue from the accepted state.
+- `0x50` binds the query count, followed by the index width $h$ as one
+  field. For each group of up to $\lfloor189/h\rfloor$ draws, request one
+  `bits` field at the same iteration and reject $p-1$. Its low 189 bits
+  are uniform because $p-1=3\cdot2^{189}$. Take successive low $h$-bit
+  chunks, discarding unused bits. Preserve repetitions in WHIR.
+
+Domain 0 binds `mini/v3` with the ASCII value
+`gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v1`, then
+`policy` with bytes [mode, 0, fast flag, adapter ID]. Bind byte arrays
+`folds`, `shrink`, `queries`, `work` with round numbers $b_0$, 16, the
+generated mask budget and 0 respectively. Bind `key`, `output` and
+`witness` (the root) in order. Unspecified round numbers are zero.
+
+Domain 1 begins each subprotocol by binding the mode byte under its name
+and the two-field `context`. Use the GKR frames above with names `gkr/v2`,
+`gkr/batch/v1` and `mini/wiring/v1`. Draw the 12 row coordinates and 15
+padding coordinates as single vector requests. Start `whir/stage-a` from
+the wiring context, absorb `witness`, then `degree` (round 16, payload
+$b_0$ as u32be), then `schedule` at each iteration with four bytes
+[folds, shrink, queries, work]. Draw alpha and beta as above. This
+specialization requires the enclosing context to bind **every** point,
+value, offset and linear weight before batching. The mini-circuit derives
+them deterministically from the public statement, pinned layout, GKR
+messages and coins. Never supply independent claims under this context.
+
+### Commitment and proof layout
+
+Use two canonical 24-byte big-endian fields per digest. For a leaf in tree
+$i$ at index $j$, initialize the last two lanes to
+`((0x4c45414600000000 XOR (i << 32)) | j, field_count)` and the rest to
+zero. Add consecutive blocks of up to six fields into the rate, permuting
+after each block, at least once. Return lanes 0 and 1. A parent at depth
+$d$ (root depth zero) flattens its four ordered child digests into $v$,
+adds `0x4e4f440000000000 | (i << 32) | d` to lane 7, and returns
+$((P(v)_0+v_0),(P(v)_1+v_1))$ using **one** permutation $P$.
+
+Sort and deduplicate openings only. Send the unique coset payloads first.
+At each level from leaves to root visit active parents in ascending order
+and emit only missing child digests in lane order. Replace the active set
+by those parents. Reject empty, repeated, unsorted or out-of-bounds leaf
+lists, noncanonical words, leftover bytes and missing siblings. For $L$
+unique leaves and $U$ distinct internal nodes the sibling count telescopes
+to $3U+1-L$ per tree. The verifier uses one scratch slot per unique leaf.
+
+Concatenate the 48-byte witness root, Phase 1 Zerocheck and LogUp bodies,
+then [WHIR steps 2–5](#whir-transcript-and-compact-proof) with the above
+duplex, four-way openings and 48-byte roots. Use one OOD answer and two
+u64be nonces. The final polynomial has 128 coefficients in NonZk and 256 in Zk.
+
+| Mode | Physical log degree | $b_0$ | JBR m | Folds | Shrink | Queries | Work | Four-way heights | Budget |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | ---: |
+| NonZk | 16 | 12 | 4 | 4,5 | 1,1 | 18,15 | 26,24 | 12,11 | 979 |
+| Zk | 17 | 12 | 3 | 5,4 | 1,1 | 18,14 | 26,24 | 12,12 | 1,139 |
+
+The budget counts potential WHIR field disclosures. Zk uses 65,536
+independent paired masks and the separate 283 GKR coefficients, subject
+to the existing [privacy limits](security-invariants.md#zero-knowledge).
+The test-only policy changes $b_0$ to 4, queries to 4,3 and work to 8,8.
+
+### Measured cost and the n14 limit
+
+The [production fixtures](../crates/wrapper-core/tests/stage_a_vectors)
+use public input [1,2,3,4] on an Apple M4 Pro. Each row is one run.
+Fresh masks and parallel grinding can change the paths and counts.
+T, L and U count transcript permutations including work checks, leaf
+permutations and distinct parent compressions. Products include squarings
+and constant products outside Poseidon2. GKR includes wiring and fixed
+evaluations. WHIR includes inverse transforms and terminal arithmetic.
+
+| Policy | Proof B | T | L | U | Total permutations | GKR products | WHIR products | Fifth powers | Direct cells |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast NonZk | 21,736 | 205 | 30 | 42 | 277 | 4,279 | 22,414 | 33,517 | 60,210 |
+| Fast Zk | 26,968 | 258 | 33 | 50 | 341 | 4,914 | 32,305 | 41,261 | 78,480 |
+| Production NonZk | 72,664 | 211 | 144 | 303 | 658 | 4,279 | 44,843 | 79,618 | 128,740 |
+| Production Zk | 78,904 | 264 | 150 | 315 | 729 | 4,914 | 57,339 | 88,209 | 150,462 |
+
+Both production proofs have distinct indices within each round. The
+NonZk paths contain $3(303)+2-33=878$ sibling pairs and 768 opened
+fields. The Zk paths contain $3(315)+2-32=915$ sibling pairs and 800
+opened fields. Including two roots and two nonces gives the following
+independent size checks.
+
+- NonZk uses $96+16+8448+24(18+1+128+768)+48(878)=72{,}664$ bytes.
+- Zk uses $96+16+9072+24(18+1+256+800)+48(915)=78{,}904$ bytes.
+
+One degree-five output cell per S-box costs $8\cdot8+57=121$ cells
+per permutation. The n14 capacity allows only 135 permutations before
+any other work. **The transcript alone exceeds that limit.** Even ignoring
+the transcript, the measured production parent counts exceed it. Direct
+cells add one per non-hash product. A compiled circuit could simplify
+constant products and inversions, and would also need wiring, canonical
+bit decomposition and padding. No complete outer circuit has been sized.
+
+The first tree alone rules out a worst-case n14 fit across the search
+space. At $b_0 \le 12$, 17 draws contribute strictly less than
+$17 \cdot 6 + 26 = 128$ bits with a positive JBR gap. At least 18 draws
+are necessary. With $b_0 \ge 7$ and $k_0 \le 5$, the first tree has at
+least nine levels. Spread 18 distinct paths over its top levels. They
+require at least $1+4+16+6\cdot18=129$ parent compressions and 18 leaf
+permutations, or 17,787 fifth powers before later rounds or Fiat–Shamir.
+
+### Conditional Stage B estimate
+
+The [calculator](../soundcalc/soundcalc_wrapper/stages.py) adds the two
+interactive error bounds without assuming independence. For the proposed
+n14 DirectEval NonZk Keccak verifier, use $b_0=12$, m=5, folds 3,4,
+shrink 1,1, queries 18,16 and work 26,24. Replace lookup and quadratic
+gate costs by a single 10-variable degree-six Zerocheck with error budget
+$(2^{14}+10+60+64)/p$. Stage B yields 130.792987 bits. Stage A yields
+129.760048 bits for NonZk and 128.985781 bits for Zk. The corresponding
+unions yield 129.185982 and 128.623178 bits. Separately, two field
+elements have 382 nominal bits, with generic birthday work of
+$\log_2 p=190.584963$ bits. Full Keccak-256 limits the classical generic
+collision estimate to 128 bits. These estimates assume the hash security
+and grinding model and do not establish noninteractive or quantum security.
+
+Assuming 60 transmitted fields (1,440 B), zero lookup and no additional
+terminal responses, the expected-size model gives 31,741 B for WHIR
+including the root and 33,181 B (32.40 KiB) total. The padded ABI is
+33,348 B for an all-nonzero Pectra floor of 1,354,920 gas and a
+Glamsterdam floor of 2,155,272 gas. Maximum spread gives 34,072 B total,
+34,244 B ABI and floors of 1,390,760 and 2,212,616 gas. These are
+conditional calldata projections. The n14 capacity failure prevents
+claiming these as achieved proof sizes or execution costs.
+
 ## Milestones
 
 - **Phase 1** runs a Goldilocks ($2^{64}-2^{32}+1$) arithmetic and Poseidon2
@@ -603,9 +791,6 @@ data. Witness trees still authenticate to their transcript-bound roots.
   $N$. Proceed only with a documented fit at $2^{16}$ or $2^{17}$. Missing
   counts or a larger circuit block implementation until the design is resized
   and the security budget rechecked.
-- **Future two-stage micro-wrap.** Stage A can instantiate $H$ with
-  `Proth191_3` Poseidon2. Since $\gcd(5,p-1)=1$, $x\mapsto x^5$ permutes $F$.
-  Specify and analyze its parameters, byte packing and full digest extraction
-  separately. Stage B verifies Stage A against the same public statement
-  with Keccak-256, targeting $N=2^{14}$ and $b_0\in\{10,12\}$. Bind the
-  stage and suite IDs separately and evaluate the composed security bound.
+- **Two-stage micro-wrap.** Stage A is implemented. Revisit the
+  [outer circuit capacity](#measured-cost-and-the-n14-limit) and rerun the
+  composition and calldata calculations before selecting a Stage B schedule.

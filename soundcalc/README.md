@@ -18,6 +18,24 @@ reads the reviewed JSON files. Rust uses byte arrays and Solidity uses packed
 unit tests can access the `fast` module. A production caller cannot override
 the verifier's minimum security level or hash width.
 
+## Two-stage profiles
+
+The report checks both modes of `params/stage_a_n16_poseidon2.json` against
+`params/stage_b_n14_keccak.json`. The [specification](../docs/phase0-spec.md#stage-a-inner-wrapper)
+gives the measured counts, capacity failure and the conditional Stage B
+transport assumptions. Code generation also verifies the Poseidon2
+parameters and emits the Grain keys and both Rust Stage A schedules.
+
+`stages.search` minimizes the total number of permutations for maximally
+spread paths without rejection retries. Pytest compares its result with
+both pinned profiles. It searches two or three rounds with $7 \le b_0
+\le 12$, one shared multiplicity from 1 to 32, folds from 1 to 5, domain
+halving, even index widths, at most 32 draws per round and at most 256
+final coefficients. Query-only lower bounds and monotone costs prune
+the search. The composed rational union must pass before cost comparison.
+Supply the original per-round draws to `stages.permutations` for an exact
+deduplicated tree count. Rust replay counts actual transcript retries.
+
 ## Bound and scope
 
 The reference is [ethereum/soundcalc at aa654545cf8c](https://github.com/ethereum/soundcalc/tree/aa654545cf8ce168d08a585a0e05876580e8bb21).
@@ -61,7 +79,7 @@ counts even when the checkout is absent.
   Include $688/(p-1)$ for the mini-circuit wiring polynomial and $180/p$
   for up to twelve padding evaluations of degree at most 15.
 - These are interactive algebraic bounds with the reference grinding model.
-  Quantum Fiat–Shamir losses, the inner proof and two-stage composition still
+  Quantum Fiat–Shamir losses, the inner proof and noninteractive composition still
   require analysis under the [security invariants](../docs/security-invariants.md).
 
 ## Size and gas assumptions

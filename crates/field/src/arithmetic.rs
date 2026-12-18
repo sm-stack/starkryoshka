@@ -4,6 +4,9 @@ use crate::{MODULUS_LIMBS, Proth191};
 use core::iter::{Product, Sum};
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+#[cfg(feature = "metrics")]
+std::thread_local! { static PRODUCTS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)}; }
+
 type Limbs = [u64; 3];
 
 #[inline]
@@ -73,6 +76,13 @@ pub(super) fn multiply([lhs0, lhs1, lhs2]: Limbs, [rhs0, rhs1, rhs2]: Limbs) -> 
 }
 
 impl Proth191 {
+    /// Thread-local product and square count, excluding encoding conversions.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn products() -> u64 {
+        PRODUCTS.get()
+    }
+
     /// Double this element modulo p.
     #[inline]
     pub fn double(&self) -> Self {
@@ -82,6 +92,8 @@ impl Proth191 {
     /// Square using three off-diagonal and three diagonal products.
     #[inline]
     pub fn square(&self) -> Self {
+        #[cfg(feature = "metrics")]
+        PRODUCTS.set(PRODUCTS.get().wrapping_add(1));
         let [a, b, c] = self.0;
         // First form ab + ac B + bc B², B = 2^64. The top bit of x4
         // is clear because c < 2^63. Double before adding the diagonal.
@@ -128,6 +140,8 @@ impl Mul for Proth191 {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
+        #[cfg(feature = "metrics")]
+        PRODUCTS.set(PRODUCTS.get().wrapping_add(1));
         Self(multiply(self.0, rhs.0))
     }
 }

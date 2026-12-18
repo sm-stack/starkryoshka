@@ -1,19 +1,18 @@
 //! Bounded verification without heap allocation.
 use super::{
-    Digest, Error, Fp, Hasher, MAX_BLOCK, MAX_FINAL, MAX_M, MAX_N, MAX_Q, Queries, Result, SETUP,
+    Backend, Coins, Error, Fp, MAX_BLOCK, MAX_FINAL, MAX_M, MAX_N, MAX_Q, Queries, Result, SETUP,
     Statement, WhirParams, base_point, fold_coset, horner, interpolate, ood, round, start,
     sumcheck, tree_id,
 };
 use core::marker::PhantomData;
-use starkryoshka_merkle::{ScratchNode, verify_multi_proof, verify_multi_proof_to_frontier};
 
-pub(super) struct Reader<'a>(pub(super) &'a [u8]);
+pub struct Reader<'a>(pub(super) &'a [u8]);
 impl<'a> Reader<'a> {
-    fn initialize<H: Hasher>(
+    fn initialize<H: Backend>(
         &mut self,
         params: WhirParams,
-        statement: Statement,
-        frontier: Option<&[Digest]>,
+        statement: Statement<H::Digest>,
+        frontier: Option<&[H::Digest]>,
     ) -> Result<super::Start<H>> {
         let fixed = if params.batch_size == 2 && statement.linear.is_some() {
             Some(self.field()?)
@@ -25,11 +24,11 @@ impl<'a> Reader<'a> {
             return Err(Error::Params);
         }
         if let Some(nodes) = frontier {
-            starkryoshka_merkle::verify_frontier_root::<H>(SETUP, 9, nodes, &statement.setup_root)?;
+            H::frontier(nodes, &statement.setup_root)?;
         }
         Ok(st)
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (bytes, tail) = self.0.split_at_checked(n).ok_or(Error::Encoding)?;
         self.0 = tail;
         Ok(bytes)
@@ -40,7 +39,7 @@ impl<'a> Reader<'a> {
     pub(super) fn field(&mut self) -> Result<Fp> {
         Fp::from_be_bytes(&self.word()?).ok_or(Error::Encoding)
     }
-    pub(super) fn folds<H: Hasher>(
+    pub(super) fn folds<H: Backend>(
         &mut self,
         st: &mut super::Start<H>,
         begin: usize,
@@ -58,14 +57,14 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
-    fn setup<H: Hasher>(
+    fn setup<H: Backend>(
         &mut self,
         p: WhirParams,
-        s: Statement,
+        s: Statement<H::Digest>,
         i: usize,
         width: usize,
         q: &Queries,
-        frontier: Option<&[Digest]>,
+        frontier: Option<&[H::Digest]>,
     ) -> Result<Option<[&'a [u8]; MAX_Q]>> {
         Ok(if i == 0 && p.batch_size == 2 {
             Some(self.opening::<H>(
@@ -83,52 +82,28 @@ impl<'a> Reader<'a> {
             None
         })
     }
-    fn opening<H: Hasher>(
+    fn opening<H: Backend>(
         &mut self,
-        tree: Tree,
+        tree: Tree<H::Digest>,
         indices: &[u64],
-        frontier: Option<&[Digest]>,
+        frontier: Option<&[H::Digest]>,
     ) -> Result<[&'a [u8]; MAX_Q]> {
         let mut payloads = [&[][..]; MAX_Q];
         let opened = &mut payloads[..indices.len()];
         for payload in &mut *opened {
             *payload = self.take(tree.width * 24)?;
         }
-        let count = sibling_count(indices, tree.height, tree.stop);
-        let siblings = self.take(count * 32)?.as_chunks::<32>().0;
-        let mut scratch = [ScratchNode::default(); MAX_Q];
-        if let Some(nodes) = frontier {
-            verify_multi_proof_to_frontier::<H, _>(
-                tree.id,
-                tree.height,
-                tree.stop,
-                |i| nodes.get(usize::try_from(i).ok()?).copied(),
-                indices,
-                opened,
-                siblings,
-                &mut scratch,
-            )?;
-        } else {
-            verify_multi_proof::<H>(
-                tree.id,
-                tree.height,
-                &tree.root,
-                indices,
-                opened,
-                siblings,
-                &mut scratch,
-            )?;
-        }
+        H::authenticate(self, tree, indices, opened, frontier)?;
         Ok(payloads)
     }
 }
 #[derive(Clone, Copy)]
-struct Tree {
-    id: u8,
-    height: u32,
-    stop: u32,
-    width: usize,
-    root: Digest,
+pub struct Tree<D> {
+    pub(super) id: u8,
+    pub(super) height: u32,
+    pub(super) stop: u32,
+    pub(super) width: usize,
+    pub(super) root: D,
 }
 
 fn read_fold(
@@ -184,9 +159,25 @@ impl Term {
     }
 }
 
-fn initial_inner(
+// At most eight high bits remain. Boolean column coordinates select
+// a single subcube, including all the fixed padding addresses.
+fn multilinear(values: &[Fp], point: &[Fp]) -> Fp {
+    let Some((&last, low)) = point.split_last() else {
+        return values[0];
+    };
+    let (left, right) = values.split_at(values.len() / 2);
+    if last == Fp::ZERO {
+        return multilinear(left, low);
+    }
+    if last == Fp::ONE {
+        return multilinear(right, low);
+    }
+    interpolate(multilinear(left, low), multilinear(right, low), last)
+}
+
+fn initial_inner<D: Copy>(
     params: WhirParams,
-    statement: Statement,
+    statement: Statement<D>,
     beta: Fp,
     coins: &[Fp],
     poly: &[Fp],
@@ -207,42 +198,48 @@ fn initial_inner(
             total += v * poly[i];
         }
     }
-    for claim in statement.claims.iter().rev() {
-        let mut inner = Fp::ZERO;
-        for (i, &coef) in poly.iter().enumerate() {
-            let mut normal = Fp::ONE;
-            let mut scaled = Fp::ONE;
-            let mut factor = Fp::PRIMITIVE_ROOT;
-            for (j, &z) in claim.point.iter().enumerate() {
-                let bit = j + usize::from(params.zk());
-                let bit_value = if bit < coins.len() {
-                    coins[bit]
-                } else if i >> (bit - coins.len()) & 1 == 0 {
-                    Fp::ZERO
-                } else {
-                    Fp::ONE
-                };
-                normal *= interpolate(Fp::ONE - z, z, bit_value);
-                if params.zk() {
-                    scaled *= interpolate(Fp::ONE - z, factor * z, bit_value);
-                    factor = factor.square();
-                }
-            }
-            inner += coef
-                * if params.zk() {
-                    interpolate(normal, -scaled, coins[0])
-                } else {
-                    normal
-                };
+    // Factor the low-coordinate equality polynomial out of the final
+    // inner product. High coordinates evaluate the residual multilinear
+    // table directly. The private copy scales entry i by g^(i * 2^low).
+    let low = &coins[usize::from(params.zk())..];
+    let mut scaled = [Fp::ZERO; MAX_FINAL];
+    if params.zk() {
+        let stride = Fp::PRIMITIVE_ROOT.pow_u64(1 << low.len());
+        let mut power = Fp::ONE;
+        for (slot, &v) in scaled.iter_mut().zip(poly) {
+            *slot = v * power;
+            power *= stride;
         }
+    }
+    for claim in statement.claims.iter().rev() {
+        let (prefix, high) = claim.point.split_at(low.len());
+        let mut normal = multilinear(poly, high);
+        let mut private = if params.zk() {
+            multilinear(&scaled[..poly.len()], high)
+        } else {
+            Fp::ZERO
+        };
+        let mut factor = Fp::PRIMITIVE_ROOT;
+        for (&z, &r) in prefix.iter().zip(low) {
+            normal *= interpolate(Fp::ONE - z, z, r);
+            if params.zk() {
+                private *= interpolate(Fp::ONE - z, factor * z, r);
+                factor = factor.square();
+            }
+        }
+        let inner = if params.zk() {
+            interpolate(normal, -private, coins[0])
+        } else {
+            normal
+        };
         total = total * beta + inner;
     }
     total
 }
 
-fn terminal<H: Hasher>(
+fn terminal<H: Backend>(
     params: WhirParams,
-    statement: Statement,
+    statement: Statement<H::Digest>,
     st: &super::Start<H>,
     coins: &[Fp],
     poly: &[Fp],
@@ -258,8 +255,8 @@ fn terminal<H: Hasher>(
     Ok(())
 }
 /// Stateless WHIR verifier with fixed-size work buffers.
-pub struct WhirVerifier<H: Hasher>(PhantomData<H>);
-impl<H: Hasher> WhirVerifier<H> {
+pub struct WhirVerifier<H>(PhantomData<H>);
+impl<H: Backend> WhirVerifier<H> {
     /// Decode and authenticate a compact proof. A supplied frontier is reconstructed
     /// against the trusted setup root before authenticating any shortened path.
     ///
@@ -267,8 +264,8 @@ impl<H: Hasher> WhirVerifier<H> {
     /// Rejects malformed statements, wire data, commitments or failed relations.
     pub fn verify(
         params: WhirParams,
-        statement: Statement,
-        frontier: Option<&[Digest]>,
+        statement: Statement<H::Digest>,
+        frontier: Option<&[H::Digest]>,
         proof: &[u8],
     ) -> Result<()> {
         let mut input = Reader(proof);
@@ -285,7 +282,7 @@ impl<H: Hasher> WhirVerifier<H> {
             input.folds(&mut st, begin, &mut coins[begin..used], params.zk())?;
             let final_round = i + 1 == params.rounds();
             let degree = params.n() - round(used);
-            let mut next = [0; 32];
+            let mut next = H::Digest::default();
             let mut points = [Fp::ZERO; MAX_Q + 1];
             let mut answers = points;
             if final_round {
@@ -303,7 +300,7 @@ impl<H: Hasher> WhirVerifier<H> {
                     &terms[..nterms],
                 )?;
             } else {
-                next = input.word()?;
+                next = H::read_root(&mut input)?;
                 st.t.absorb_digest(b"root", round(i + 1), &next)?;
                 points[0] = ood(&mut st.t, round(i + 1), degree, params.domain(i + 1))?;
                 answers[0] = input.field()?;

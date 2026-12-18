@@ -2,10 +2,12 @@
 //! Only the fixture loader needs std. The verifier stays allocation-free.
 #[path = "../tests/common/mod.rs"]
 mod common;
+#[path = "../tests/stage_a_vectors/mod.rs"]
+mod stage_a_vectors;
 
 fn main() -> common::Result {
     for case in 0..4 {
         common::check(case)?;
     }
-    Ok(())
+    stage_a_vectors::replay()
 }

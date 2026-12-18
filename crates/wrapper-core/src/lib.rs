@@ -4,6 +4,7 @@
 /// Verified production WHIR schedules.
 pub mod generated_params;
 pub mod mini;
+pub mod stage_a;
 
 pub use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 pub use starkryoshka_transcript::{Digest, Hasher, Transcript};

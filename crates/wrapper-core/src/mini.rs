@@ -6,6 +6,7 @@ use super::{
 use starkryoshka_circuit_dsl::{self as dsl, ROWS, WIDTH, WIRES};
 use starkryoshka_field::Fp;
 use starkryoshka_gkr::{Config, GkrVerifier, zerocheck::Gates};
+use starkryoshka_transcript::protocol::{Coins, Suite};
 use starkryoshka_transcript::{Keccak256Hasher as K, TranscriptError};
 use starkryoshka_whir::{Claim, LinearClaim, Statement};
 const MASK: usize = 283;
@@ -80,32 +81,31 @@ impl From<starkryoshka_whir::Error> for Error {
     }
 }
 type Result<T> = core::result::Result<T, Error>;
-type V = GkrVerifier<K>;
 
-struct Opening {
+pub(crate) struct Opening<D = Digest> {
     points: [[Fp; 16]; COUNT],
     values: [Fp; COUNT],
     fixed: [Fp; COUNT],
-    context: Digest,
+    pub(crate) context: D,
     weights: [Fp; MASK + WIRES],
     value: Fp,
 }
-impl Opening {
-    fn claims(&self) -> [Claim<'_>; COUNT] {
+impl<D> Opening<D> {
+    pub(crate) fn claims(&self) -> [Claim<'_>; COUNT] {
         core::array::from_fn(|i| Claim {
             point: &self.points[i],
             value: self.values[i],
             setup: self.fixed[i],
         })
     }
-    fn count(mode: WrapMode) -> usize {
+    pub(crate) fn count(mode: WrapMode) -> usize {
         if mode == WrapMode::Zk {
             COUNT
         } else {
             TERMINALS + UNUSED.len() + 1
         }
     }
-    fn linear(&self, mode: WrapMode) -> LinearClaim<'_> {
+    pub(crate) fn linear(&self, mode: WrapMode) -> LinearClaim<'_> {
         let skip = if mode == WrapMode::Zk { 0 } else { MASK };
         LinearClaim {
             offset: ROWS - MASK + skip,
@@ -212,21 +212,21 @@ impl Policy {
             context: t.state(),
         })
     }
-    fn opening(
+    pub(crate) fn opening<H: Suite>(
         self,
-        c: Config,
+        c: Config<H::Digest>,
         public: PublicInputs,
         zero: &[u8],
         lookup: &[u8],
-    ) -> Result<Opening> {
+    ) -> Result<Opening<H::Digest>> {
         let input = dsl::decode(public.program_vkey).ok_or(Error::Statement)?;
         let output = dsl::decode(public.public_values_hash).ok_or(Error::Statement)?;
         let gates = Gates {
             width: 28,
             terms: &dsl::terms(),
         };
-        let z = V::verify_zerocheck(c, gates, zero)?;
-        let l = V::verify_logup_gkr(c, lookup)?;
+        let z = GkrVerifier::<H>::verify_zerocheck(c, gates, zero)?;
+        let l = GkrVerifier::<H>::verify_logup_gkr(c, lookup)?;
         #[expect(
             clippy::large_stack_arrays,
             reason = "bounded 43,656-byte scratch for allocation-free WASM verification"
@@ -235,7 +235,7 @@ impl Policy {
             points: [[Fp::ZERO; 16]; COUNT],
             values: [Fp::ZERO; COUNT],
             fixed: [Fp::ZERO; COUNT],
-            context: [0; 32],
+            context: H::Digest::default(),
             weights: [Fp::ZERO; MASK + WIRES],
             value: Fp::ZERO,
         };
@@ -260,19 +260,20 @@ impl Policy {
         } else {
             (0, 0)
         };
-        let batch = V::batch_reductions(self.mode, &[&z, &l], offset, &mut out.weights[..len])?;
-        let mut t = self
-            .mode
-            .init::<K>(0, 0, batch.context, [0; 32], b"mini/wiring/v1")?;
+        let batch = GkrVerifier::<H>::batch_reductions(
+            self.mode,
+            &[&z, &l],
+            offset,
+            &mut out.weights[..len],
+        )?;
+        let mut t = H::session(self.mode as u8, batch.context, b"mini/wiring/v1")?;
         let coin = t.challenge_field(b"wire", 0)?;
         if coin == Fp::ZERO {
             return Err(Error::Statement);
         }
         out.value = batch.linear.map_or(Fp::ZERO, |m| m.value);
         let mut pad = [Fp::ZERO; 15];
-        for (i, x) in (0u32..).zip(&mut pad) {
-            *x = t.challenge_field(b"padding", i)?;
-        }
+        t.challenge_fields(b"padding", 0, &mut pad)?;
         let prefix: &[_] = if self.mode == WrapMode::Zk {
             &PREFIX
         } else {
@@ -304,7 +305,7 @@ impl Policy {
         let (a, b) = self.lengths();
         let (zero, tail) = tail.split_at_checked(a).ok_or(Error::Encoding)?;
         let (lookup, pcs) = tail.split_at_checked(b).ok_or(Error::Encoding)?;
-        let o = self.opening(
+        let o = self.opening::<K>(
             self.config(public, *root, fixed.root)?,
             public,
             zero,
@@ -314,7 +315,7 @@ impl Policy {
             context: o.context,
             witness_root: *root,
             setup_root: fixed.root,
-            claims: &o.claims()[..Opening::count(self.mode)],
+            claims: &o.claims()[..Opening::<Digest>::count(self.mode)],
             linear: Some(o.linear(self.mode)),
         };
         Ok(WhirVerifier::<K>::verify(
@@ -338,13 +339,16 @@ pub struct Proof {
 }
 #[cfg(feature = "prover")]
 impl Policy {
-    /// Generate one proof with fresh, independent private masks.
-    ///
-    /// # Errors
-    /// Fails on inconsistent public input, entropy failure or invalid reductions.
-    pub fn prove(self, public: PublicInputs) -> Result<Proof> {
-        use starkryoshka_gkr::{Statement as Relation, logup, zerocheck};
-        use starkryoshka_whir::Committed;
+    pub(crate) fn trace(
+        self,
+        public: PublicInputs,
+    ) -> Result<(
+        dsl::Trace,
+        starkryoshka_gkr::ProverMasks,
+        starkryoshka_gkr::ProverMasks,
+    )> {
+        use starkryoshka_gkr::Statement as Relation;
+
         let input = dsl::decode(public.program_vkey).ok_or(Error::Statement)?;
         let mut trace = dsl::Trace::build(input);
         if dsl::encode(trace.output) != public.public_values_hash || public.zkvm_id != ZkVmId::Zisk
@@ -361,15 +365,24 @@ impl Policy {
         let (zs, ls) = trace.witness[ROWS - len..ROWS].split_at_mut(n);
         let zm = z.pack_masks(12, self.mode, zs)?;
         let lm = Relation::Lookup.pack_masks(12, self.mode, ls)?;
-        let setup = (self.setup == SetupMode::CommittedTree).then(dsl::Trace::setup);
-        let oracle = Committed::<K>::new(self.schedule(), &trace.witness, setup.as_deref())?;
-        let (witness, root) = oracle.roots();
-        let frontier = oracle.frontier()?.unwrap_or_default();
-        let c = self.config(public, witness, root)?;
+
+        Ok((trace, zm, lm))
+    }
+    pub(crate) fn reductions<H: Suite>(
+        c: Config<H::Digest>,
+        trace: &dsl::Trace,
+        zm: starkryoshka_gkr::ProverMasks,
+        lm: starkryoshka_gkr::ProverMasks,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        use starkryoshka_gkr::{logup, zerocheck};
+        let gates = Gates {
+            width: 28,
+            terms: &dsl::terms(),
+        };
         let columns = trace.columns();
         let refs: Vec<_> = columns.iter().map(Vec::as_slice).collect();
-        let zero = zerocheck::prove::<K>(c, gates, &refs, zm)?.encode();
-        let lookup = logup::prove::<K>(
+        let zero = zerocheck::prove::<H>(c, gates, &refs, zm)?.encode();
+        let lookup = logup::prove::<H>(
             c,
             &trace.witness[dsl::MULT..dsl::MULT + ROWS],
             &dsl::Trace::table(),
@@ -377,11 +390,27 @@ impl Policy {
             lm,
         )?
         .encode();
-        let o = self.opening(c, public, &zero, &lookup)?;
+
+        Ok((zero, lookup))
+    }
+    /// Generate one proof with fresh, independent private masks.
+    ///
+    /// # Errors
+    /// Fails on inconsistent public input, entropy failure or invalid reductions.
+    pub fn prove(self, public: PublicInputs) -> Result<Proof> {
+        use starkryoshka_whir::Committed;
+        let (trace, zm, lm) = self.trace(public)?;
+        let setup = (self.setup == SetupMode::CommittedTree).then(dsl::Trace::setup);
+        let oracle = Committed::<K>::new(self.schedule(), &trace.witness, setup.as_deref())?;
+        let (witness, root) = oracle.roots();
+        let frontier = oracle.frontier()?.unwrap_or_default();
+        let c = self.config(public, witness, root)?;
+        let (zero, lookup) = Self::reductions::<K>(c, &trace, zm, lm)?;
+        let o = self.opening::<K>(c, public, &zero, &lookup)?;
         let pcs = oracle
             .prove_batch(
                 o.context,
-                &o.claims()[..Opening::count(self.mode)],
+                &o.claims()[..Opening::<Digest>::count(self.mode)],
                 Some(o.linear(self.mode)),
             )?
             .encode();
@@ -434,7 +463,7 @@ mod tests {
             let (root, tail) = proof.split_first_chunk::<32>().ok_or(Error::Encoding)?;
             let (zero_len, lookup_len) = policy.lengths();
             let config = policy.config(public, *root, policy.setup_root())?;
-            let mut opening = policy.opening(
+            let mut opening = policy.opening::<K>(
                 config,
                 public,
                 &tail[..zero_len],

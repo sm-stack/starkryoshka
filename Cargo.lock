@@ -265,6 +265,8 @@ name = "starkryoshka-merkle"
 version = "0.1.0"
 dependencies = [
  "hex-literal",
+ "rayon",
+ "starkryoshka-field",
  "starkryoshka-transcript",
 ]
 
@@ -273,6 +275,7 @@ name = "starkryoshka-transcript"
 version = "0.1.0"
 dependencies = [
  "hex-literal",
+ "rayon",
  "starkryoshka-field",
  "tiny-keccak",
 ]
@@ -299,6 +302,7 @@ dependencies = [
  "starkryoshka-circuit-dsl",
  "starkryoshka-field",
  "starkryoshka-gkr",
+ "starkryoshka-merkle",
  "starkryoshka-transcript",
  "starkryoshka-whir",
 ]

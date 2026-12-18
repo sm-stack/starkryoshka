@@ -62,6 +62,26 @@ The floor is a lower bound on transaction cost, never an additional charge.
 | CommittedTree L9 | NonZk | 5846804 | 21380 | 307556 | 789890 | 876200 | 1389320 |
 | CommittedTree L9 | Zk | 9142597 | 25668 | 406560 | 1037400 | 1047720 | 1663752 |
 
+### Production n16 measurements
+
+Apple M4 Pro, v3 mini-circuit, 26/22/18 queries and 26/24/24-bit grinding.
+The proof components and totals are in bytes. Each total includes the
+32-byte root. The same timing and calldata conventions apply as above.
+
+| Setup | Mode | Prove (s) | Peak RSS (B) | MiB | Verify (ms) | Root | Zerocheck | LogUp | WHIR | Total | KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DirectEval | NonZk | 48.50 | 829,456,384 | 791 | 2.52 | 32 | 1,536 | 6,912 | 47,640 | 56,120 | 54.80 |
+| DirectEval | Zk | 40.33 | 1,158,725,632 | 1,105 | 9.19 | 32 | 1,584 | 7,488 | 53,176 | 62,280 | 60.82 |
+| CommittedTree L9 | NonZk | 33.47 | 922,386,432 | 880 | 2.64 | 32 | 1,536 | 6,912 | 62,480 | 70,960 | 69.30 |
+| CommittedTree L9 | Zk | 12.36 | 1,437,335,552 | 1,371 | 9.21 | 32 | 1,584 | 7,488 | 68,688 | 77,792 | 75.97 |
+
+| Setup | Mode | Foundry verify gas | Tx bytes | Pectra | Pectra at 40/B | Glamsterdam |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DirectEval | NonZk | 9,712,176 | 56,292 | 2,182,860 | 2,272,680 | 3,623,688 |
+| DirectEval | Zk | 14,010,316 | 62,468 | 2,504,810 | 2,519,720 | 4,018,952 |
+| CommittedTree L9 | NonZk | 10,237,469 | 71,140 | 2,773,720 | 2,866,600 | 4,573,960 |
+| CommittedTree L9 | Zk | 14,582,111 | 77,956 | 3,123,190 | 3,139,240 | 5,010,184 |
+
 For the production schedule, deploy the reviewed `GkrVerifier` and
 `N16WhirVerifier(mode, root, data)`, then
 `WrapperVerifier(mode, setup, gkr, pcs)`. Use zero root and zero data
@@ -70,6 +90,25 @@ address in DirectEval. In CommittedTree deploy `FrontierData` with the
 prefix and the payload, so the deployed length is 16,385 bytes. The
 PCS reconstructs the root and the wrapper checks the circuit-specific
 root. Verify the helper implementations before pinning their addresses.
+
+## Stage A inner wrapper
+
+The [off-chain wrapper](docs/phase0-spec.md#stage-a-inner-wrapper) uses
+width-eight Proth191 Poseidon2 with 8 full and 57 partial rounds, four-way
+Merkle trees and DirectEval. Both production profiles pass the calculator's
+interactive union bound. Both exceed the proposed n14 cell budget even
+when counting only fifth powers. The 32.40 KiB L1 estimate remains conditional.
+
+Replay the two production proofs with operation counters, run the fast
+provers, or generate fresh proofs with 26/24-bit work. The last command
+can take several minutes. `make wasm-e2e` also replays both production
+proofs with the verifier built without prover features.
+
+```sh
+cargo test --release -p starkryoshka-wrapper-core --features metrics --test stage_a -- --nocapture
+cargo test --release -p starkryoshka-wrapper-core --all-features --test stage_a fast -- --nocapture
+cargo test --release -p starkryoshka-wrapper-core --all-features --test stage_a -- --ignored --nocapture
+```
 
 ## Standalone WHIR
 
