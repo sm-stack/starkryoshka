@@ -164,7 +164,11 @@ library WhirVerifier {
         assembly ("memory-safe") { mstore(data, sub(mload(data), 8)) }
     }
 
-    function init(Params memory p, Statement memory s, bytes calldata proof) private pure returns (State memory st) {
+    function init(Params memory p, Statement memory s, bytes calldata proof, bool direct)
+        private
+        pure
+        returns (State memory st)
+    {
         validate(p);
         if (s.claims.length == 0 || s.claims.length > 64 || (p.batchSize == 1 && s.setupRoot != 0)) {
             revert InvalidClaim();
@@ -186,7 +190,12 @@ library WhirVerifier {
         }
         uint256 fixedInner;
         LinearClaim memory l = s.linear;
-        if (l.weights.length != 0) {
+        if (direct) {
+            // The enclosing verifier derives a single linear functional
+            // from context, in addition to the unit slot claim.
+            t = T.absorbField(t, "direct", 0, l.value);
+            st.claim = l.value;
+        } else if (l.weights.length != 0) {
             if (l.weights.length + l.offset > uint256(1) << p.logDegree) revert InvalidClaim();
             // At most 64 point claims.
             // forge-lint: disable-next-line(unsafe-typecast)
@@ -341,8 +350,8 @@ library WhirVerifier {
         }
     }
 
-    function terminal(State memory st, Statement memory s, uint8 mode) private pure {
-        uint256 total = linearInner(st, s.linear, mode);
+    function terminal(State memory st, Statement memory s, uint8 mode) private pure returns (uint256 total) {
+        total = linearInner(st, s.linear, mode);
         for (uint256 j = s.claims.length; j != 0;) {
             uint256[] memory z = s.claims[--j].point;
             uint256 val = initial(st, z, mode, false);
@@ -359,7 +368,6 @@ library WhirVerifier {
             }
             total = F.addMod(total, F.mulMod(w, horner(st.finalPoly, x)));
         }
-        if (total != st.claim) revert InvalidRelation();
     }
 
     function unique(uint64[] memory draws) private pure returns (uint64[] memory sorted) {
@@ -502,7 +510,18 @@ library WhirVerifier {
 
     /// @notice Verify one compact proof, reverting on any malformed or inconsistent input.
     function verify(Params memory p, Statement memory s, bytes calldata proof) internal view returns (bool) {
-        State memory st = init(p, s, proof);
+        replay(p, s, proof, false);
+        return true;
+    }
+
+    /// @dev With direct=true the caller MUST check residual = beta * projection
+    /// on the returned fold coins and final polynomial before accepting.
+    function replay(Params memory p, Statement memory s, bytes calldata proof, bool direct)
+        internal
+        view
+        returns (State memory st, uint256 residual)
+    {
+        st = init(p, s, proof, direct);
         for (uint32 i; i < p.folds.length; ++i) {
             Round memory rd;
             rd.index = i;
@@ -523,7 +542,8 @@ library WhirVerifier {
                     st.finalPoly[j] = field(st, proof);
                 }
                 st.t = T.absorb(st.t, "final", i, proof[pos:st.cursor]);
-                terminal(st, s, p.mode);
+                residual = F.subMod(st.claim, terminal(st, s, p.mode));
+                if (!direct && residual != 0) revert InvalidRelation();
             } else {
                 next = bytes32(proof[st.cursor:st.cursor + 32]);
                 st.cursor += 32;
@@ -538,6 +558,5 @@ library WhirVerifier {
             st.domain -= uint8(p.shrink[i]);
         }
         if (st.cursor != proof.length) revert InvalidLength();
-        return true;
     }
 }

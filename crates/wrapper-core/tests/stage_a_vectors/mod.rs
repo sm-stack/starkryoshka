@@ -23,7 +23,7 @@ pub fn replay() -> Result<(), Box<dyn std::error::Error>> {
             let stats = policy.verify_with_stats(public, proof)?;
             let expected = match mode {
                 WrapMode::NonZk => (73720, 183, 144, 308, 4279, 6496),
-                WrapMode::Zk => (79000, 235, 150, 313, 4914, 9417),
+                WrapMode::Zk => (79432, 235, 150, 316, 4914, 9417),
             };
             assert_eq!(
                 (

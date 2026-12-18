@@ -378,6 +378,13 @@ impl Program {
                 None
             };
             for (j, draw) in draws[..q].iter().enumerate() {
+                e.query(Some(
+                    j + if i == 0 {
+                        0
+                    } else {
+                        usize::from(p.num_queries[0])
+                    },
+                ));
                 #[cfg(feature = "prover")]
                 let mut hint = paths.as_ref().map(|paths| paths[j].iter());
                 #[cfg(not(feature = "prover"))]
@@ -399,6 +406,7 @@ impl Program {
                 let [x, v] = fold(domain, bits, &coins[begin..used], leaf)?;
                 terms[count + j + 1 - i][0] = x;
                 answers[j + 1] = v;
+                e.query(None);
             }
             t.fields(b"shift", i, &answers[1..=q])?;
             let gamma = t.coin(b"gamma", i)?;

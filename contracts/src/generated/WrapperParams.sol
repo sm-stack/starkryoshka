@@ -58,4 +58,16 @@ library WrapperParams {
     bytes internal constant N20_NUM_QUERIES = hex"1e191411";
     bytes internal constant N20_GRINDING_BITS_QUERIES = hex"1a181818";
     bytes internal constant N20_NUM_OOD_SAMPLES = hex"010101";
+
+    uint32 internal constant B_LOG_DEGREE = 17;
+    uint32 internal constant B_LOG_INV_RATE = 9;
+    bytes internal constant B_FOLDS = hex"040303";
+    bytes internal constant B_SHRINK = hex"010101";
+    bytes internal constant B_QUERIES = hex"181210";
+    bytes internal constant B_WORK = hex"1a1818";
+    bytes internal constant B_OODS = hex"0101";
+    bytes internal constant A_NONZK = hex"0000000c00000002040500000002120f000000021a18";
+    bytes32 internal constant B_NONZK = 0x4d75a85b8ce3404d78fa8281f47c9a357240648866a5c4fd396c9b4d78975d4e;
+    bytes internal constant A_ZK = hex"0000000c00000002050400000002120e000000021a18";
+    bytes32 internal constant B_ZK = 0x68e874c95ba6603278df1a18829bc96bd63c48f9598d0054695b0220f581caa4;
 }

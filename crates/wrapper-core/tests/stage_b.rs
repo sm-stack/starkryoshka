@@ -46,8 +46,8 @@ mod prover {
             };
             assert_eq!((c.cells, c.rows, c.fifth, c.products, c.bits), expected);
             assert!(c.fifth > SIZE / 2);
-            // Slot 0 is the unit, 1..=2 are root limbs and 3 is the first S-box.
-            for i in [0, 1, 3, trace.counts.cells - 1] {
+            // Slot 0 is the unit, 1..=2 are root limbs and 128 * 224 starts the first S-box tile.
+            for i in [0, 1, 128 * 224, 10752] {
                 trace.witness[i] += Fp::ONE;
                 assert!(trace.columns().is_err());
                 trace.witness[i] -= Fp::ONE;

@@ -27,6 +27,15 @@ uses one degree-six Zerocheck, four terminal responses and no lookup.
 The inner budget includes a final batch of shifts and the residual
 quadratic sumcheck. Code generation also verifies the Poseidon2
 parameters and emits the Grain keys and all three Rust schedules.
+Generation and drift checking require Cargo and Foundry's `cast`.
+[projection.py](soundcalc_wrapper/projection.py) compiles the Rust affine
+basis into the two binary maps shared by Rust, Wasm and Solidity and pins
+their ordered page digests in `WrapperParams.sol`. Keep the generated
+maps in the checkout when rebuilding the verifier. The build reports
+the live multiply-add counts per tensor contraction and rejects register
+overflow or excess cost. Run `pytest tests/test_stages.py` here to check
+`stages.exact_size` against both production vectors and `stages.calldata`
+against the measured ABI gas floors. Execution gas comes from Foundry.
 
 `stages.search` minimizes fixed witness cells, including full paths per draw,
 bit decompositions, products, proof fields and fifth powers. The separate

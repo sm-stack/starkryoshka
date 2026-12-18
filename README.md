@@ -97,14 +97,73 @@ The [off-chain wrapper](docs/phase0-spec.md#stage-a-inner-wrapper) uses
 width-eight Proth191 Poseidon2 with 8 full and 57 partial rounds, four-way
 Merkle trees and DirectEval. The [native Stage B circuit](docs/phase0-spec.md#stage-b-native-verifier)
 fits n17 with one degree-six Zerocheck, no lookup and a single Keccak
-witness tree. Both production proofs replay in Rust and Wasm. Stage B
-uses public mode in both cases. The Solidity verifier currently supports
-the sextic reduction. Full outer EVM verification remains future work.
+witness tree. Rust, Wasm and [Solidity](contracts/src/StageBWrapperVerifier.sol)
+verify both production policies with the same [compiled projection](docs/phase0-spec.md#compiled-stage-b-projection).
+Stage B uses public mode in both cases.
 
-| Inner mode | Stage B cells | Stage B rows | Fast outer bytes | Production outer bytes | Interactive union bits |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 101,552 | 98,080 | 13,016 | 53,272 | 128.525100 |
-| Zk | 112,674 | 108,994 | 13,048 | 52,856 | 128.144608 |
+### Production comparison
+
+DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The one-stage rows
+use the Phase 1 n16 measurements above. The two-stage rows use an n16
+inner circuit and a public n17 outer circuit. Only the outer proof goes
+to L1. The timings include production grinding. The two-stage runs use
+separate processes, so peak RSS is the larger of the two peaks. Rust
+verification is the mean of ten replays of the transmitted bytes for
+the two-stage rows. Fresh masks and proof of work can change the results.
+
+| Path | Mode | Prove s | Peak RSS B | Rust ms | Proof B | KiB | Foundry verify gas | JBR union bits |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 9,712,176 | 128.251214 |
+| One stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 14,010,316 | 128.075425 |
+| Two stages n17 | NonZk | 119.652 + 24.615 | 2,350,940,160 | 0.609 | 52,600 | 51.37 | 12,501,140 | 128.525100 |
+| Two stages n17 | Zk | 174.199 + 8.595 | 2,463,678,464 | 0.655 | 52,184 | 50.96 | 14,306,998 | 128.144608 |
+
+| Path | Mode | Tx B | Pectra actual mix | Pectra at 40/B | Glamsterdam at 64/B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| One stage n16 | NonZk | 56,292 | 2,182,860 | 2,272,680 | 3,623,688 |
+| One stage n16 | Zk | 62,468 | 2,504,810 | 2,519,720 | 4,018,952 |
+| Two stages n17 | NonZk | 52,772 | 2,112,890 | 2,131,880 | 3,398,408 |
+| Two stages n17 | Zk | 52,356 | 2,102,610 | 2,115,240 | 3,371,784 |
+
+The two-stage proofs save 3,520 and 10,096 bytes respectively. Both
+increase execution gas. The floors include 21,000 gas.
+The Foundry harness starts with cold helpers and forwards 15.5M gas.
+Actual 4/16 calldata charges are 836,756 and 832,644 gas. In a separate
+local Anvil 1.7.1 run with `--hardfork osaka --enable-tx-gas-limit`, each
+direct verification succeeded in one transaction. Receipts including
+intrinsic gas measured **13,469,935** and **15,272,176** gas respectively.
+Deploying the NonZk stack took 43,586,750 gas across 11 transactions,
+including a 3,095,888-gas shared GKR deployment. Adding the Zk stack
+took 48,431,895 gas across 12 more transactions.
+The interactive JBR bounds assume the documented grinding model.
+Generic classical collision security is capped at 128 bits by Keccak-256.
+
+| Deployed component | Runtime bytes |
+| --- | ---: |
+| GkrVerifier (shared) | 14,072 |
+| WrapperVerifier (one stage) | 14,147 |
+| N16WhirVerifier (one stage) | 18,337 |
+| StageBWrapperVerifier | 3,199 |
+| StageBWhirVerifier | 17,346 |
+| StageBProjection | 2,805 |
+| NonZk data pages | 6 × 24,576 + 13,760 |
+| Zk data pages | 8 × 24,576 + 704 |
+
+See [deployment](docs/phase0-spec.md#fixed-data-and-deployment) for page
+encoding and the two compiler profiles. Each full data page reaches
+EIP-170 exactly. The setup requires several deployment transactions.
+The verification transaction uses the same four-argument ABI as Phase 1.
+
+Run the on-chain measurements or produce a fresh pair in a scratch
+directory. Replace `zk` with `nonzk` for the public policy.
+
+```sh
+forge test --match-contract 'StageB(E2E|Negative)Test' -vv
+cargo build --release -p starkryoshka-wrapper-core --features prover --example bench_stages
+mkdir -p .context/tmp/bench
+/usr/bin/time -l target/release/examples/bench_stages .context/tmp/bench a zk
+/usr/bin/time -l target/release/examples/bench_stages .context/tmp/bench b zk
+```
 
 Replay the two production proofs with operation counters, run the fast
 provers, or generate fresh proofs with 26/24-bit work. The last command

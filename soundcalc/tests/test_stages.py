@@ -1,5 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 
@@ -124,3 +125,60 @@ def test_invalid_inner(change):
 def test_first_tree_capacity():
     assert stages.first_tree_floor() == 147
     assert stages.first_tree_floor() * (p2.WIDTH * p2.RF + p2.RP) > 2**14
+
+# Transcript draws recorded during production replay. The verifier derives
+# its own indices. These only exercise the independent transport model.
+DRAWS = {
+    "nonzk": [
+        [
+            3598992, 1695348, 1343811, 2621980, 1667135, 2750752, 3489111, 835022,
+            3438335, 3707268, 1012682, 4085023, 1940238, 305691, 23915, 1123874,
+            1491045, 1823741, 2776864, 2556810, 3671562, 919908, 3965852, 2846181,
+        ],
+        [
+            2524544, 1864932, 1714515, 1075367, 1611154, 2819026, 3220348, 656477,
+            172583, 2860579, 2467393, 3164523, 3743487, 3215079, 2851779, 1990932,
+            672913, 473093,
+        ],
+        [
+            944635, 162734, 1589921, 1491077, 1888089, 1408046, 1536175, 940227,
+            270648, 1222156, 847079, 884926, 18018, 1491482, 196247, 1485074,
+        ],
+    ],
+    "zk": [
+        [
+            3040558, 39542, 2041128, 2826889, 2474230, 2562242, 3132607, 2035697,
+            2774713, 3105259, 2787325, 2286241, 2474418, 232932, 4042309, 1178867,
+            376079, 799101, 12115, 179759, 2361392, 274284, 47132, 4008091,
+        ],
+        [
+            120092, 586415, 232446, 3831254, 1921659, 2161132, 4112884, 3007512,
+            2246475, 127210, 3125080, 2711011, 1365787, 628920, 3427380, 2941920,
+            2190634, 2880368,
+        ],
+        [
+            1233182, 1450790, 1611060, 1130821, 44865, 360157, 671331, 1348211,
+            1612106, 794605, 1119590, 1668089, 229330, 782009, 1341891, 890928,
+        ],
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "mode, size, gas",
+    [
+        ("nonzk", 52600, (52772, 836756, 2112890, 2131880, 3398408)),
+        ("zk", 52184, (52356, 832644, 2102610, 2115240, 3371784)),
+    ],
+)
+def test_production_transport(mode, size, gas):
+    vectors = Path(__file__).resolve().parents[2] / "crates/wrapper-core/tests/stage_b_vectors"
+    proof = (vectors / f"{mode}.bin").read_bytes()
+    key = b"".join(i.to_bytes(8, "big") for i in range(1, 5))
+    output = bytes.fromhex("c1c07d98f51843ad98d5c7645fbf80ebd5c65f041929a8ee74f3fa5931d8a9cf")
+    outer = stages.stage_b(B)
+    assert stages.exact_size(outer, DRAWS[mode]) == len(proof) == size
+    assert stages.calldata(proof, key, output) == gas
+    assert size <= stages.transport(outer)[0]
+    with pytest.raises(ValueError):
+        stages.exact_size(outer, DRAWS[mode][1:])

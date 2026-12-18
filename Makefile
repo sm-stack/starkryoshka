@@ -51,4 +51,4 @@ forge-lint:
 	forge build --sizes --deny warnings
 	forge lint --deny warnings
 
-ci: soundcalc check lint test forge-lint forge-test
+ci: soundcalc check lint test wasm-e2e forge-lint forge-test

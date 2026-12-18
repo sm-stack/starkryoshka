@@ -11,6 +11,8 @@ fn main() -> common::Result {
     for case in 0..4 {
         common::check(case)?;
     }
+    // Replay both production inner policies and their corresponding
+    // n17 openings, including the same mutations exercised by Foundry.
     stage_a_vectors::replay()?;
     stage_b_vectors::replay(stage_a_vectors::inputs())
 }

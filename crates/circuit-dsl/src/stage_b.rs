@@ -1,8 +1,8 @@
 //! Stage B's fixed arithmetic program. Each row checks X^5 + A B = Y.
 //! The four columns are linear maps of a single witness with slot zero
 //! fixed to one. The prover applies their transposes to the terminal
-//! equality vector. The verifier evaluates the same maps forward on the
-//! WHIR terminal tensor, without receiving a wiring table.
+//! equality vector. The reference projection evaluates the maps forward.
+//! Production verifies their compiled tensor contraction in wrapper-core.
 mod channel;
 mod inner;
 mod pcs;
@@ -85,6 +85,58 @@ pub struct Counts {
     pub bits: usize,
 }
 
+// Disjoint 128-slot SIMD tiles. Each call uses 121 slots. The two
+// query loops share 32 groups of sixteen tiles, with overflow before
+// group zero. The NonZk schedule needs a 33rd group.
+#[derive(Default, Clone, Copy)]
+struct Layout {
+    control: usize,
+    assertions: usize,
+    transcript: usize,
+    query: Option<(usize, usize, usize)>,
+    last: usize,
+    overflow: bool,
+}
+impl Layout {
+    fn allocate(&mut self, fifth: bool) -> usize {
+        let slot = if let Some((j, c, p)) = &mut self.query {
+            self.overflow |= *j > 32;
+            if fifth {
+                let lane = *p % 121;
+                let call = *p / 121;
+                self.overflow |= call >= 18;
+                *p += 1;
+                let tile = if call >= 16 {
+                    464 + 2 * (*j % 18) + call - 16
+                } else if *j == 32 {
+                    448 + call
+                } else {
+                    512 + 16 * *j + call
+                };
+                128 * tile + lane
+            } else {
+                let i = 10752 + 512 * *j + *c;
+                self.overflow |= *c >= 512;
+                *c += 1;
+                i
+            }
+        } else if fifth {
+            let i = 224 * 128 + self.transcript / 121 * 128 + self.transcript % 121;
+            self.overflow |= i >= 464 * 128;
+            self.transcript += 1;
+            i
+        } else {
+            self.overflow |= self.control >= 10752;
+            self.control += 1;
+            self.control - 1
+        };
+        // Invalid schedules must fail closed, including in the dry run.
+        self.overflow |= slot >= SIZE;
+        let slot = slot.min(SIZE - 1);
+        self.last = slot;
+        slot
+    }
+}
 struct Projection<'a> {
     low: &'a [Fp],
     poly: &'a [Fp],
@@ -94,6 +146,7 @@ struct Projection<'a> {
 }
 struct Engine<'a> {
     counts: Cell<Counts>,
+    layout: Cell<Layout>,
     projection: Option<Projection<'a>>,
     #[cfg(feature = "prover")]
     trace: core::cell::RefCell<Trace>,
@@ -117,6 +170,7 @@ impl<'a> Engine<'a> {
     fn new(projection: Option<Projection<'a>>) -> Self {
         Self {
             counts: Cell::new(Counts::default()),
+            layout: Cell::default(),
             projection,
             #[cfg(feature = "prover")]
             trace: core::cell::RefCell::new(Trace::default()),
@@ -131,7 +185,17 @@ impl<'a> Engine<'a> {
         self.counts.set(n);
     }
     fn input(&'a self, value: Fp) -> W<'a> {
-        let i = self.counts.get().cells;
+        self.allocate(value, false)
+    }
+    fn query(&self, j: Option<usize>) {
+        let mut l = self.layout.get();
+        l.query = j.map(|i| (i, 0, 0));
+        self.layout.set(l);
+    }
+    fn allocate(&'a self, value: Fp, fifth: bool) -> W<'a> {
+        let mut l = self.layout.get();
+        let i = l.allocate(fifth);
+        self.layout.set(l);
         self.count(|c| c.cells += 1);
         let v = self.projection.as_ref().map_or(value, |p| {
             p.low[i % p.low.len()] * p.poly.get(i / p.low.len()).copied().unwrap_or_default()
@@ -141,7 +205,7 @@ impl<'a> Engine<'a> {
             v,
             #[cfg(feature = "prover")]
             id: if self.projection.is_none() {
-                self.trace.borrow_mut().input(v)
+                self.trace.borrow_mut().input(i, v)
             } else {
                 0
             },
@@ -170,14 +234,24 @@ impl<'a> Engine<'a> {
         self.one() * x
     }
     fn row(&self, cols: [W; WIDTH]) {
+        let mut l = self.layout.get();
+        let i = 27648 + l.assertions;
+        l.overflow |= l.assertions >= 1024;
+        l.assertions += 1;
+        self.layout.set(l);
+        self.at(i, cols);
+    }
+    fn output(&self, cols: [W; WIDTH]) {
+        self.at(self.layout.get().last, cols);
+    }
+    fn at(&self, i: usize, cols: [W; WIDTH]) {
         if let Some(p) = &self.projection {
             let v: Fp = cols.iter().zip(p.mix).map(|(w, m)| w.v * m).sum();
-            p.sum
-                .set(p.sum.get() + eq(self.counts.get().rows, p.point) * v);
+            p.sum.set(p.sum.get() + eq(i, p.point) * v);
         }
         #[cfg(feature = "prover")]
         if self.projection.is_none() {
-            self.trace.borrow_mut().rows.push(cols.map(|x| x.id));
+            self.trace.borrow_mut().rows.push((i, cols.map(|x| x.id)));
         }
         self.count(|c| c.rows += 1);
     }
@@ -198,7 +272,7 @@ impl<'a> Engine<'a> {
         let mut sum = self.zero();
         for i in (0..n).rev() {
             let b = self.input(Fp::from_u64((limbs[i / 64] >> (i % 64)) & 1));
-            self.row([self.zero(), b, self.one() - b, self.zero()]);
+            self.output([self.zero(), b, self.one() - b, self.zero()]);
             bits[i] = b;
             sum = sum + sum + b;
         }
@@ -210,8 +284,8 @@ impl<'a> Engine<'a> {
 impl W<'_> {
     fn fifth(self) -> Self {
         let z = self.e.zero();
-        let y = self.e.input(self.v.square().square() * self.v);
-        self.e.row([self, z, z, y]);
+        let y = self.e.allocate(self.v.square().square() * self.v, true);
+        self.e.output([self, z, z, y]);
         self.e.count(|c| c.fifth += 1);
         y
     }
@@ -256,7 +330,7 @@ impl Mul for W<'_> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
         let y = self.e.input(self.v * b.v);
-        self.e.row([self.e.zero(), self, b, y]);
+        self.e.output([self.e.zero(), self, b, y]);
         self.e.count_product();
         y
     }
@@ -322,7 +396,11 @@ impl Program {
         let opening = self.inner(e, &mut r, root)?;
         self.pcs(e, &mut r, root, &opening)?;
         let n = e.counts.get();
-        if n.cells > SIZE || n.rows > SIZE || r.bytes.is_some_and(|b| !b.is_empty()) {
+        if e.layout.get().overflow
+            || n.cells > SIZE
+            || n.rows > SIZE
+            || r.bytes.is_some_and(|b| !b.is_empty())
+        {
             return Err(Invalid);
         }
         Ok(n)

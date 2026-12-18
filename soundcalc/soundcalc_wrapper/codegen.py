@@ -5,7 +5,7 @@ from dataclasses import replace
 import sys
 from pathlib import Path
 
-from . import poseidon2, stages
+from . import poseidon2, stages, projection
 from .zk import zk_dof_requirement
 from .profiles import DEGREES, analyze, load_profiles, verify
 
@@ -93,6 +93,28 @@ def generate(check=False):
         [profiles[f"n{n}_128bit_jbr.json"] for n in DEGREES],
         test_only=profiles["fast_test_only.json"],
     )
+    modes, b = stages.profiles()
+    outer = stages.stage_b(b).whir.config
+    roots = projection.generate(check)
+    sol = outputs[SOLIDITY].removesuffix("}\n")
+    sol += f"""
+    uint32 internal constant B_LOG_DEGREE = {b.log_degree};
+    uint32 internal constant B_LOG_INV_RATE = {b.log_inv_rate};
+    bytes internal constant B_FOLDS = hex"{bytes(b.folding_factors).hex()}";
+    bytes internal constant B_SHRINK = hex"{bytes(b.domain_shrink).hex()}";
+    bytes internal constant B_QUERIES = hex"{bytes(b.num_queries).hex()}";
+    bytes internal constant B_WORK = hex"{bytes(b.grinding_bits_queries).hex()}";
+    bytes internal constant B_OODS = hex"{bytes(outer.num_ood_samples).hex()}";
+"""
+    for mode, root in zip(("NonZk", "Zk"), roots, strict=True):
+        p = modes[mode]
+        name = mode.upper()
+        frame = p.log_inv_rate.to_bytes(4, "big")
+        for xs in (p.folding_factors, p.num_queries, p.grinding_bits_queries):
+            frame += len(xs).to_bytes(4, "big") + bytes(xs)
+        sol += f'    bytes internal constant A_{name} = hex"{frame.hex()}";\n'
+        sol += f"    bytes32 internal constant B_{name} = 0x{root};\n"
+    outputs[SOLIDITY] = sol + "}\n"
     outputs[ROOT / "crates/field/src/poseidon2_keys.rs"] = poseidon2.rust_keys()
     outputs[ROOT / "crates/wrapper-core/src/stage_a/generated.rs"] = stages.rust_params()
     for path, source in outputs.items():

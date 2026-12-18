@@ -41,3 +41,11 @@ hex = "0.4"
 [[example]]
 name = "wasm_replay"
 required-features = ["test-vectors"]
+
+[[example]]
+name = "bench_stages"
+required-features = ["prover"]
+
+[[example]]
+name = "export_wiring"
+required-features = ["prover"]

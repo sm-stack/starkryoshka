@@ -9,20 +9,23 @@ enum Op {
 #[derive(Default)]
 pub struct Trace {
     ops: Vec<Op>,
-    pub(super) rows: Vec<[usize; WIDTH]>,
+    pub(super) rows: Vec<(usize, [usize; WIDTH])>,
     /// Single committed table.
     pub witness: Vec<Fp>,
     /// Dimensions before padding.
     pub counts: Counts,
 }
 impl Trace {
-    pub(super) fn input(&mut self, v: Fp) -> usize {
+    pub(super) fn input(&mut self, index: usize, v: Fp) -> usize {
         let id = self.ops.len();
-        self.ops.push(Op::Input(self.witness.len()));
+        self.ops.push(Op::Input(index));
         if id == 0 {
             self.ops.push(Op::Zero);
         }
-        self.witness.push(v);
+        if self.witness.is_empty() {
+            self.witness.resize(SIZE, Fp::ZERO);
+        }
+        self.witness[index] = v;
         id
     }
     pub(super) fn linear(&mut self, a: usize, b: usize, f: Fp) -> usize {
@@ -46,7 +49,7 @@ impl Trace {
             });
         }
         let mut cols = core::array::from_fn(|_| vec![Fp::ZERO; SIZE]);
-        for (i, row) in self.rows.iter().enumerate() {
+        for &(i, row) in &self.rows {
             let [x, a, b, y] = row.map(|j| values[j]);
             if x.square().square() * x + a * b != y {
                 return Err(Invalid);
@@ -65,7 +68,7 @@ impl Trace {
             return Err(Invalid);
         }
         let mut adj = vec![Fp::ZERO; self.ops.len()];
-        for (i, row) in self.rows.iter().enumerate() {
+        for &(i, row) in &self.rows {
             let e = eq(i, point);
             for (&idx, m) in row.iter().zip(mix) {
                 adj[idx] += m * e;
@@ -94,8 +97,58 @@ impl Program {
         let e = Engine::new(None);
         let counts = self.run(&e, Some(proof))?;
         let mut trace = e.trace.into_inner();
+        let mut used = vec![false; SIZE];
+        for op in &trace.ops {
+            if let Op::Input(i) = op
+                && core::mem::replace(&mut used[*i], true)
+            {
+                return Err(Invalid);
+            }
+        }
+        used.fill(false);
+        for &(i, _) in &trace.rows {
+            if core::mem::replace(&mut used[i], true) {
+                return Err(Invalid);
+            }
+        }
         trace.counts = counts;
         trace.witness.resize(SIZE, Fp::ZERO);
         Ok(trace)
+    }
+}
+
+impl Program {
+    /// Export the fixed map for the offline tensor compiler. The S-box
+    /// interiors are translations of the first tile, emitted only once.
+    /// # Errors
+    /// Rejects invalid schedules or statements.
+    pub fn wiring(self) -> Result<Vec<(usize, usize, usize, Fp)>> {
+        use std::collections::BTreeMap;
+        let e = Engine::new(None);
+        self.run(&e, None)?;
+        let trace = e.trace.into_inner();
+        let mut entries = Vec::new();
+        for (i, row) in trace.rows {
+            if i >= 225 * 128 && i % 128 >= 8 {
+                continue;
+            }
+            for (col, j) in row.into_iter().enumerate() {
+                let mut pending = BTreeMap::from([(j, Fp::ONE)]);
+                while let Some((id, c)) = pending.pop_last() {
+                    if c == Fp::ZERO {
+                        continue;
+                    }
+                    match trace.ops[id] {
+                        Op::Zero => {}
+                        Op::Input(x) => entries.push((i, col, x, c)),
+                        Op::Linear(a, b, k) => {
+                            *pending.entry(a).or_default() += c;
+                            *pending.entry(b).or_default() += c * k;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(entries)
     }
 }

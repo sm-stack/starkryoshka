@@ -101,6 +101,28 @@ their addresses, so supplying different code changes the trust assumptions.
   the terminal batching coin. Include the extra sumcheck error in Stage A
   and sum both interactive bounds before rounding. Report generic hash
   work separately. Stage B is public regardless of the inner policy.
+- Pin the v2 outer tag and full generated schedules. The only outer
+  policy is public, with one witness tree and no setup openings. Verify
+  the terminal WHIR residual against the direct projection times the
+  batching coin. A successful WHIR replay alone is insufficient.
+- Rebuild the [projection](phase0-spec.md#compiled-stage-b-projection)
+  from the fixed affine public basis. Check disjoint slot and row
+  allocations, the full-map differential test, code generation drift
+  and both production vectors. Reassess the basis if public values
+  influence layout or enter coefficients nonlinearly.
+- Use the reviewed, immutable helper addresses. Check the ordered
+  Keccak-256 chain of page code hashes at deployment and on every
+  verification. A page must start with STOP, including the last partial
+  page. No data address, instruction or coefficient is proof-selected.
+  Check actual deployed page lengths, including ABI headers, against
+  EIP-170. The compiler's default runtime for `FrontierData` does not
+  describe the data returned by its constructor.
+- Require cold verification in a separate transaction from deployment.
+  The [production comparison](phase0-spec.md#production-comparison)
+  reports both n16 and n17 benchmarks and the [deployed sizes](phase0-spec.md#fixed-data-and-deployment).
+  Enforce the 15M call budget and 2^24 transaction cap including
+  intrinsic gas and calldata on both production vectors. Re-measure
+  after any compiler, schedule or layout change.
 
 ## Zero knowledge
 

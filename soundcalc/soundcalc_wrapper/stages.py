@@ -17,7 +17,7 @@ from .profiles import (
     Profile,
     analyze,
 )
-from .sizes import proof_size, trees
+from .sizes import message_fields, proof_size, trees
 from .whir_jbr import WHIR, integer
 from .zk import zk_dof_requirement
 
@@ -231,6 +231,36 @@ def transport(outer, expected=False):
     proof = pcs + (17 * 6 + 4) * 24
     tx = 164 + 32 * words(proof)
     return proof, tx, 21_000 + 40 * tx, 21_000 + 64 * tx
+
+
+def exact_size(outer, draws):
+    """Compute bytes for actual query paths, sharing leaves and siblings."""
+    w = outer.whir
+    if w.config.hash_size_bits != 256 or w.config.batch_size != 1:
+        raise ValueError("expected single Keccak tree")
+    size = 24 * (17 * 6 + 4 + message_fields(w))
+    for (height, q, width), indices, work in zip(trees(w), draws, w.config.grinding_bits_queries, strict=True):
+        if len(indices) != q or any(not 0 <= i < 1 << height for i in indices):
+            raise ValueError("invalid Stage B draws")
+        active = set(indices)
+        size += 32 + 8 * (work > 0) + len(active) * width * 24
+        for _ in range(height):
+            parents = {i >> 1 for i in active}
+            size += 32 * (2 * len(parents) - len(active))
+            active = parents
+    return size
+
+
+def calldata(proof, key, output):
+    """Actual verify(0,key,output,proof) ABI size, calldata gas and floors."""
+    if len(key) != 32 or len(output) != 32:
+        raise ValueError("invalid public statement")
+    header = bytes.fromhex("dbce17ff") + bytes(32) + key + output
+    data = (header + (128).to_bytes(32, "big") + len(proof).to_bytes(32, "big")
+            + proof + bytes(-len(proof) % 32))
+    tokens = 4 * len(data) - 3 * data.count(0)
+    return (len(data), 4 * tokens, 21_000 + 10 * tokens,
+            21_000 + 40 * len(data), 21_000 + 64 * len(data))
 
 
 def first_tree_floor():

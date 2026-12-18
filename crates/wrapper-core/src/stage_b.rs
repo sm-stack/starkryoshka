@@ -1,5 +1,6 @@
 //! Single-tree Keccak opening of the native Stage A verifier circuit.
-use super::{Digest, PublicInputs, WhirParams, WrapMode, mini::Error, stage_a};
+mod projection;
+use super::{Digest, PublicInputs, WhirParams, WrapMode, ZkVmId, mini::Error, stage_a};
 use starkryoshka_circuit_dsl::stage_b::{LOG, Program, WIDTH, gates};
 use starkryoshka_field::Fp;
 use starkryoshka_gkr::{Config, GkrVerifier};
@@ -63,7 +64,7 @@ impl Policy {
         let context = K::hash(
             Domain::Init,
             &[
-                b"starkryoshka/stage-b/n17/v1/mini-v2",
+                b"starkryoshka/stage-b/n17/v2/mini-v2",
                 &[self.inner as u8, u8::from(self.fast)],
                 &program.public,
                 &p.log_inv_rate.to_be_bytes(),
@@ -108,9 +109,8 @@ impl Policy {
             o.value,
             pcs,
             |coins, poly| {
-                program
-                    .project(&o.point, o.mix, coins, poly)
-                    .map_err(|_| starkryoshka_whir::Error::Relation)
+                projection::evaluate(self.inner, public, &o.point, o.mix, coins, poly)
+                    .ok_or(starkryoshka_whir::Error::Relation)
             },
         )?)
     }
