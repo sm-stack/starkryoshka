@@ -260,12 +260,33 @@ struct Start<H: Backend> {
     beta: Fp,
     claim: Fp,
 }
+#[cfg(all(test, feature = "prover"))]
 fn start<H: Backend>(
     p: WhirParams,
     s: Statement<H::Digest>,
     linear_setup: Option<Fp>,
 ) -> Result<Start<H>> {
+    initialize::<H>(p, s, linear_setup, None)
+}
+
+// The direct variant binds a functional derived entirely from the context.
+// The point claim fixes slot zero to one for homogeneous affine wiring.
+fn initialize<H: Backend>(
+    p: WhirParams,
+    s: Statement<H::Digest>,
+    linear_setup: Option<Fp>,
+    direct: Option<Fp>,
+) -> Result<Start<H>> {
     p.validate_suite(H::ALGEBRAIC)?;
+    if direct.is_some()
+        && (p.batch_size != 1
+            || p.zk()
+            || s.linear.is_some()
+            || s.claims.len() != 1
+            || H::ALGEBRAIC)
+    {
+        return Err(Error::Params);
+    }
     if linear_setup.is_some() != (p.batch_size == 2 && s.linear.is_some()) {
         return Err(Error::Claim);
     }
@@ -303,10 +324,21 @@ fn start<H: Backend>(
             }
         }
     }
-    let alpha = t.challenge_field(b"alpha", 0)?;
-    let beta = t.challenge_field(b"beta", 0)?;
-    let linear_value =
-        s.linear.map_or(Fp::ZERO, |l| l.value) + alpha * linear_setup.unwrap_or_default();
+    if let Some(value) = direct {
+        t.absorb_field(b"direct", 0, value)?;
+    }
+    let [alpha, beta] = if H::COMPACT {
+        let mut coins = [Fp::ZERO; 2];
+        t.challenge_fields(b"alpha-beta", 0, &mut coins)?;
+        coins
+    } else {
+        [
+            t.challenge_field(b"alpha", 0)?,
+            t.challenge_field(b"beta", 0)?,
+        ]
+    };
+    let linear_value = s.linear.map_or(direct.unwrap_or_default(), |l| l.value)
+        + alpha * linear_setup.unwrap_or_default();
     let claim = s.claims.iter().rev().fold(linear_value, |acc, c| {
         acc * beta + c.value + alpha * c.setup
     });
@@ -327,6 +359,7 @@ fn horner(f: &[Fp], x: Fp) -> Fp {
 fn root(log: u32) -> Result<Fp> {
     Fp::two_adic_root_of_unity(log).map_err(|_| Error::Params)
 }
+#[cfg(feature = "prover")]
 fn base_point(p: WhirParams, i: usize, index: u64) -> Result<Fp> {
     Ok(Fp::COSET_SHIFT * root(p.domain(i))?.pow_u64(index))
 }
@@ -400,18 +433,6 @@ fn round(i: usize) -> u32 {
 }
 fn tree_id(i: usize) -> u8 {
     round(i).to_le_bytes()[0]
-}
-
-fn fold_coset(values: &mut [Fp], x: Fp, r: &[Fp]) -> Result<Fp> {
-    starkryoshka_field::coset_intt_in_place(values, x).map_err(|_| Error::Relation)?;
-    let mut n = values.len();
-    for &v in r {
-        for j in 0..n / 2 {
-            values[j] = interpolate(values[2 * j], values[2 * j + 1], v);
-        }
-        n /= 2;
-    }
-    Ok(values[0])
 }
 
 #[cfg(all(test, feature = "prover"))]

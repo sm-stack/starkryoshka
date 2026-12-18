@@ -83,6 +83,25 @@ their addresses, so supplying different code changes the trust assumptions.
   Bind the setup frontier to its expected code hash, length, offset and root.
   Never substitute a setup entry for a dynamic commitment.
 
+## Two-stage verification
+
+- Pin the Stage A v2 circuit and privacy policy, the adapter, both public
+  words and the Stage B witness root before deriving row challenges. Keep
+  the virtual wiring independent of all witness values. Authenticate slot
+  zero as one and the random combination of all four column terminals
+  against the same commitment. Recompute the direct functional from the
+  fixed program, including all constants and public inputs.
+- Check both limbs of every derived digest. Expand the compact proof into
+  full paths and enforce each path at the transcript-derived address,
+  including repeated draws. Bound nonce, work and query witnesses with
+  Boolean constraints and reject noncanonical aliases. The circuit accepts
+  only first-try query and OOD draws. Exclude both forbidden OOD sets.
+- Never reuse a challenge across dependent prover messages. Bind the last
+  coefficient vector before grinding and the ordered folded answers before
+  the terminal batching coin. Include the extra sumcheck error in Stage A
+  and sum both interactive bounds before rounding. Report generic hash
+  work separately. Stage B is public regardless of the inner policy.
+
 ## Zero knowledge
 
 Pin the [dual wrap mode](phase0-spec.md#dual-wrap-mode) in the parameter

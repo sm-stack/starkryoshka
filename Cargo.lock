@@ -225,7 +225,9 @@ version = "0.1.0"
 dependencies = [
  "starkryoshka-field",
  "starkryoshka-gkr",
+ "starkryoshka-merkle",
  "starkryoshka-transcript",
+ "starkryoshka-whir",
 ]
 
 [[package]]

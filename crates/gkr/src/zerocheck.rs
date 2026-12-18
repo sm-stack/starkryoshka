@@ -1,11 +1,13 @@
-//! Batched quadratic relations over ordered witness and fixed columns.
+//! Batched quadratic and quintic relations over ordered witness and fixed columns.
 use super::{
     Config, Error, Fp, GkrVerifier, MAX_COLUMNS, Point, Reader, Reduction, Result, Session, Suite,
     mle,
 };
-use starkryoshka_transcript::protocol::Coins as _;
+use starkryoshka_transcript::{Hasher, Keccak256Hasher, protocol::Coins as _};
 /// Constant operand for linear terms.
 pub const ONE: u8 = 255;
+/// Right operand marking the fifth power of the left column.
+pub const POWER5: u8 = 254;
 /// One monomial. Equal gate IDs are summed before batching.
 #[derive(Clone, Copy)]
 pub struct Term {
@@ -13,7 +15,7 @@ pub struct Term {
     pub gate: u8,
     /// Left column index or ONE.
     pub left: u8,
-    /// Right column index or ONE.
+    /// Right column index, ONE or POWER5.
     pub right: u8,
     /// Constant scalar.
     pub coefficient: Fp,
@@ -27,21 +29,38 @@ pub struct Gates<'a> {
     pub terms: &'a [Term],
 }
 impl Gates<'_> {
+    /// Sumcheck degree after the row equality factor.
+    #[must_use]
+    pub fn degree(self) -> usize {
+        if self.terms.iter().any(|a| a.right == POWER5) {
+            6
+        } else {
+            3
+        }
+    }
     fn bind<H: Suite>(self, st: &mut Session<H>, n: u8) -> Result<(Point, Fp)> {
         if !(1..=MAX_COLUMNS).contains(&usize::from(self.width)) || self.terms.is_empty() {
             return Err(Error::Shape);
         }
+        let mut hash = Keccak256Hasher::default();
         for (i, a) in self.terms.iter().enumerate() {
-            if [a.left, a.right]
-                .iter()
-                .any(|&v| v != ONE && v >= self.width)
+            if (a.left != ONE && a.left >= self.width)
+                || (a.right != ONE && a.right != POWER5 && a.right >= self.width)
+                || (a.right == POWER5 && a.left == ONE)
             {
                 return Err(Error::Shape);
             }
             let mut term = [0; 27];
             term[..3].copy_from_slice(&[a.gate, a.left, a.right]);
             term[3..].copy_from_slice(&a.coefficient.to_be_bytes());
-            st.t.absorb(b"term", u32::try_from(i).map_err(|_| Error::Shape)?, &term)?;
+            if H::COMPACT {
+                hash.update(&term);
+            } else {
+                st.t.absorb(b"term", u32::try_from(i).map_err(|_| Error::Shape)?, &term)?;
+            }
+        }
+        if H::COMPACT {
+            st.t.absorb(b"terms", 0, &hash.finalize())?;
         }
         let beta = st.t.challenge_field(b"gate", 0)?;
         let mut point = Point {
@@ -55,7 +74,15 @@ impl Gates<'_> {
         let get = |i: u8| if i == ONE { Fp::ONE } else { v[usize::from(i)] };
         self.terms
             .iter()
-            .map(|a| a.coefficient * beta.pow_u64(a.gate.into()) * get(a.left) * get(a.right))
+            .map(|a| {
+                let x = get(a.left);
+                let y = if a.right == POWER5 {
+                    x.square().square()
+                } else {
+                    get(a.right)
+                };
+                a.coefficient * beta.pow_u64(a.gate.into()) * x * y
+            })
             .sum()
     }
 }
@@ -70,20 +97,20 @@ impl<H: Suite> GkrVerifier<H> {
         proof: &[u8],
     ) -> Result<Reduction<H::Digest>> {
         let n = usize::from(c.n);
-        let len = 1 + 3 * n;
+        let len = 1 + gates.degree() * n;
         let mut input = Reader(proof);
         c.validate(len)?;
         let mut st = Session::<H>::new(c, 2, gates.width)?;
         let (r, beta) = gates.bind(&mut st, c.n)?;
         let values = &mut [Fp::ZERO; MAX_COLUMNS][..usize::from(gates.width)];
-        let point = st.verify_rounds(&mut input, n, 3, Fp::ZERO, values, |x, v| {
+        let point = st.verify_rounds(&mut input, n, gates.degree(), Fp::ZERO, values, |x, v| {
             mle::eq_eval(r.slice(), x) * gates.evaluate(v, beta)
         })?;
         let result = st.reduce(&point, values)?;
         st.finish(&input, len, result)
     }
 }
-/// Prove batched quadratic gate identities.
+/// Prove batched quadratic and quintic gate identities.
 ///
 /// # Errors
 /// Rejects inconsistent columns, false relations and masking failures.
@@ -97,12 +124,12 @@ pub fn prove<H: Suite>(
     if columns.len() != usize::from(gates.width) {
         return Err(Error::Shape);
     }
-    let mut out = super::prover::Writer::new(c, masks, 1 + 3 * usize::from(c.n))?;
+    let mut out = super::prover::Writer::new(c, masks, 1 + gates.degree() * usize::from(c.n))?;
     let mut st = Session::<H>::new(c, 2, gates.width)?;
     let (r, beta) = gates.bind(&mut st, c.n)?;
     let mut cols = super::prover::columns(c, columns)?;
     cols.push(mle::eq_table(r.slice()));
-    st.prove_rounds(&mut out, cols, 3, Fp::ZERO, true, |v| {
+    st.prove_rounds(&mut out, cols, gates.degree(), Fp::ZERO, true, |v| {
         gates.evaluate(v, beta)
     })?;
     out.finish(st)

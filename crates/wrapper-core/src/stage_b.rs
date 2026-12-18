@@ -1,0 +1,145 @@
+//! Single-tree Keccak opening of the native Stage A verifier circuit.
+use super::{Digest, PublicInputs, WhirParams, WrapMode, mini::Error, stage_a};
+use starkryoshka_circuit_dsl::stage_b::{LOG, Program, WIDTH, gates};
+use starkryoshka_field::Fp;
+use starkryoshka_gkr::{Config, GkrVerifier};
+use starkryoshka_transcript::{Domain, Hasher, Keccak256Hasher as K, Transcript};
+use starkryoshka_whir::WhirVerifier;
+type Result<T> = core::result::Result<T, Error>;
+
+/// Size of the sole degree-six reduction, including its four terminal values.
+pub const ZERO_BYTES: usize = (LOG as usize * 6 + WIDTH) * 24;
+
+/// Verifier-selected inner privacy policy. The outer layer is always public.
+#[derive(Clone, Copy)]
+pub struct Policy {
+    inner: WrapMode,
+    fast: bool,
+}
+struct Opening {
+    point: [Fp; LOG as usize],
+    mix: [Fp; WIDTH],
+    value: Fp,
+    context: Digest,
+}
+impl Policy {
+    /// Select production parameters for both stages.
+    #[must_use]
+    pub const fn new(inner: WrapMode) -> Self {
+        Self { inner, fast: false }
+    }
+    /// Test-only outer schedule. The inner circuit still verifies production proofs.
+    #[cfg(feature = "test-vectors")]
+    #[must_use]
+    pub const fn test_only(inner: WrapMode) -> Self {
+        Self { inner, fast: true }
+    }
+    /// Generated single-tree schedule.
+    #[must_use]
+    pub fn schedule(self) -> WhirParams<'static> {
+        let mut p = stage_a::generated::OUTER;
+        if self.fast {
+            p.log_inv_rate = 4;
+            p.num_queries = &[4, 3, 2];
+            p.grinding_bits_queries = &[8; 3];
+        }
+        p
+    }
+    /// Fixed native circuit and its public constants.
+    #[must_use]
+    pub fn program(self, public: PublicInputs) -> Program {
+        let mut bytes = [0; 65];
+        bytes[0] = public.zkvm_id as u8;
+        bytes[1..33].copy_from_slice(&public.program_vkey);
+        bytes[33..].copy_from_slice(&public.public_values_hash);
+        Program {
+            params: stage_a::Policy::new(self.inner).schedule(),
+            fast: false,
+            public: bytes,
+        }
+    }
+    fn config(self, program: Program, root: Digest) -> Result<Config> {
+        let p = program.params;
+        let context = K::hash(
+            Domain::Init,
+            &[
+                b"starkryoshka/stage-b/n17/v1/mini-v2",
+                &[self.inner as u8, u8::from(self.fast)],
+                &program.public,
+                &p.log_inv_rate.to_be_bytes(),
+                p.folding_factors,
+                p.num_queries,
+                p.grinding_bits_queries,
+                &root,
+            ],
+        )?;
+        Ok(Config {
+            context,
+            mode: WrapMode::NonZk,
+            n: LOG,
+        })
+    }
+    fn opening(config: Config, zero: &[u8]) -> Result<Opening> {
+        let z = GkrVerifier::<K>::verify_zerocheck(config, gates(), zero)?;
+        let mut t =
+            Transcript::<K>::init_with_mode(0, 0, 0, z.context, [0; 32], b"stage-b/wiring/v1")?;
+        let a = t.challenge_field(b"columns", 0)?;
+        let mix = [Fp::ONE, a, a.square(), a.square() * a];
+        let value = z.values().iter().zip(mix).map(|(&x, c)| x * c).sum();
+        Ok(Opening {
+            point: z.point().try_into().map_err(|_| Error::Encoding)?,
+            mix,
+            value,
+            context: t.state(),
+        })
+    }
+    /// Verify the outer proof without allocating or receiving the inner proof.
+    /// # Errors
+    /// Rejects invalid public inputs, reductions, projections or PCS proofs.
+    pub fn verify(self, public: PublicInputs, bytes: &[u8]) -> Result<()> {
+        let (root, tail) = bytes.split_first_chunk().ok_or(Error::Encoding)?;
+        let (zero, pcs) = tail.split_at_checked(ZERO_BYTES).ok_or(Error::Encoding)?;
+        let program = self.program(public);
+        let o = Self::opening(self.config(program, *root)?, zero)?;
+        Ok(WhirVerifier::<K>::verify_direct(
+            self.schedule(),
+            o.context,
+            *root,
+            o.value,
+            pcs,
+            |coins, poly| {
+                program
+                    .project(&o.point, o.mix, coins, poly)
+                    .map_err(|_| starkryoshka_whir::Error::Relation)
+            },
+        )?)
+    }
+    /// Assign, constrain and wrap a compact production Stage A proof.
+    /// # Errors
+    /// Rejects malformed or unsatisfied traces and failed reductions or openings.
+    #[cfg(feature = "prover")]
+    pub fn prove(self, public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
+        use starkryoshka_gkr::{Statement, zerocheck};
+        use starkryoshka_whir::Committed;
+        let program = self.program(public);
+        let trace = program.trace(inner).map_err(|_| Error::Encoding)?;
+        let columns = trace.columns().map_err(|_| Error::Statement)?;
+        let oracle = Committed::<K>::new(self.schedule(), &trace.witness, None)?;
+        let root = oracle.roots().0;
+        let config = self.config(program, root)?;
+        let masks = Statement::Gates(gates()).pack_masks(LOG, WrapMode::NonZk, &mut [])?;
+        let zero = zerocheck::prove::<K>(
+            config,
+            gates(),
+            &columns.each_ref().map(Vec::as_slice),
+            masks,
+        )?
+        .encode();
+        let o = Self::opening(config, &zero)?;
+        let weights = trace
+            .weights(&o.point, o.mix)
+            .map_err(|_| Error::Statement)?;
+        let pcs = oracle.prove_direct(o.context, &weights, o.value)?.encode();
+        Ok([root.as_slice(), &zero, &pcs].concat())
+    }
+}

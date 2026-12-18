@@ -13,6 +13,7 @@ fn combine(v: &[Fp], lambda: Fp) -> Fp {
 struct Layer {
     frac: [Fp; 2],
     point: Point,
+    next_lambda: Option<Fp>,
 }
 impl Layer {
     fn root<H: Suite>(st: &mut Session<H>, frac: [Fp; 2]) -> Result<Self> {
@@ -26,10 +27,14 @@ impl Layer {
         Ok(Self {
             frac,
             point: Point::default(),
+            next_lambda: None,
         })
     }
     fn mix<H: Suite>(&self, st: &mut Session<H>) -> Result<(Fp, Fp)> {
-        let lambda = st.t.challenge_field(b"lambda", small(self.point.n))?;
+        let lambda = match self.next_lambda {
+            Some(x) => x,
+            None => st.t.challenge_field(b"lambda", small(self.point.n))?,
+        };
         Ok((lambda, self.frac[0] + lambda * self.frac[1]))
     }
     fn descend<H: Suite>(
@@ -39,7 +44,14 @@ impl Layer {
         v: &[Fp],
         last: bool,
     ) -> Result<Fp> {
-        let u = st.t.challenge_field(b"branch", small(point.n))?;
+        let u = if H::COMPACT && !last {
+            let mut pair = [Fp::ZERO; 2];
+            st.t.challenge_fields(b"branch-lambda", small(point.n), &mut pair)?;
+            self.next_lambda = Some(pair[1]);
+            pair[0]
+        } else {
+            st.t.challenge_field(b"branch", small(point.n))?
+        };
         self.frac = [lerp(v[0], v[2], u), lerp(v[1], v[3], u)];
         if !last {
             self.point.n = point.n + 1;

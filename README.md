@@ -91,23 +91,38 @@ prefix and the payload, so the deployed length is 16,385 bytes. The
 PCS reconstructs the root and the wrapper checks the circuit-specific
 root. Verify the helper implementations before pinning their addresses.
 
-## Stage A inner wrapper
+## Two-stage mini-circuit wrapper
 
 The [off-chain wrapper](docs/phase0-spec.md#stage-a-inner-wrapper) uses
 width-eight Proth191 Poseidon2 with 8 full and 57 partial rounds, four-way
-Merkle trees and DirectEval. Both production profiles pass the calculator's
-interactive union bound. Both exceed the proposed n14 cell budget even
-when counting only fifth powers. The 32.40 KiB L1 estimate remains conditional.
+Merkle trees and DirectEval. The [native Stage B circuit](docs/phase0-spec.md#stage-b-native-verifier)
+fits n17 with one degree-six Zerocheck, no lookup and a single Keccak
+witness tree. Both production proofs replay in Rust and Wasm. Stage B
+uses public mode in both cases. The Solidity verifier currently supports
+the sextic reduction. Full outer EVM verification remains future work.
+
+| Inner mode | Stage B cells | Stage B rows | Fast outer bytes | Production outer bytes | Interactive union bits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 101,552 | 98,080 | 13,016 | 53,272 | 128.525100 |
+| Zk | 112,674 | 108,994 | 13,048 | 52,856 | 128.144608 |
 
 Replay the two production proofs with operation counters, run the fast
 provers, or generate fresh proofs with 26/24-bit work. The last command
-can take several minutes. `make wasm-e2e` also replays both production
+can take several minutes. `make wasm-e2e` also replays all four production
 proofs with the verifier built without prover features.
 
 ```sh
 cargo test --release -p starkryoshka-wrapper-core --features metrics --test stage_a -- --nocapture
 cargo test --release -p starkryoshka-wrapper-core --all-features --test stage_a fast -- --nocapture
 cargo test --release -p starkryoshka-wrapper-core --all-features --test stage_a -- --ignored --nocapture
+```
+
+Run the outer prover on the saved production Stage A inputs with the
+test-only schedule or production grinding.
+
+```sh
+cargo test --release -p starkryoshka-wrapper-core --all-features --test stage_b -- --nocapture
+cargo test --release -p starkryoshka-wrapper-core --all-features --test stage_b -- --ignored --nocapture
 ```
 
 ## Standalone WHIR

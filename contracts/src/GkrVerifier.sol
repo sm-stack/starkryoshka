@@ -99,6 +99,20 @@ contract GkrVerifier {
         uint256 second = F.subMod(F.addMod(h[1], h[0]), F.addMod(b, b));
         uint256 rr = F.mulMod(r, F.subMod(r, 1));
         result = F.addMod(lerp(h[0], b, r), F.mulMod(rr, F.mulMod((F.P + 1) / 2, second)));
+        if (h.length == 6) {
+            uint256[7] memory diff = [h[0], b, h[1], h[2], h[3], h[4], h[5]];
+            uint256[4] memory inv =
+                [(5 * F.P + 1) / 6, (23 * F.P + 1) / 24, (47 * F.P + 1) / 120, (527 * F.P + 1) / 720];
+            for (uint256 i = 1; i <= 6; ++i) {
+                for (uint256 j; j < 7 - i; ++j) {
+                    diff[j] = F.subMod(diff[j + 1], diff[j]);
+                }
+                if (i >= 3) {
+                    rr = F.mulMod(rr, F.subMod(r, i - 1));
+                    result = F.addMod(result, F.mulMod(rr, F.mulMod(diff[0], inv[i - 3])));
+                }
+            }
+        }
         if (h.length == 3) {
             uint256 third = F.subMod(F.subMod(F.addMod(h[2], b), F.addMod(h[1], h[1])), second);
             result = F.addMod(result, F.mulMod(F.mulMod(rr, F.subMod(r, 2)), F.mulMod((5 * F.P + 1) / 6, third)));
@@ -204,13 +218,13 @@ contract GkrVerifier {
         }
     }
 
-    /// @notice Reduce a degree-two or degree-three product sum.
+    /// @notice Reduce a degree-two, degree-three or degree-six product sum.
     function verifySumcheck(Config memory c, uint8 d, uint256 claim, bytes calldata proof)
         external
         pure
         returns (Reduction memory result)
     {
-        if (d != 2 && d != 3) revert Shape();
+        if (d != 2 && d != 3 && d != 6) revert Shape();
         Session memory s = init(c, 1, d);
         s.t = T.absorbField(s.t, "sum", 0, claim);
         uint256 terminal;
@@ -239,11 +253,20 @@ contract GkrVerifier {
                 if (g & 1 != 0) scalar = F.mulMod(scalar, power);
                 power = F.mulMod(power, power);
             }
-            total = F.addMod(total, F.mulMod(scalar, F.mulMod(operand(v, term.left), operand(v, term.right))));
+            uint256 x = operand(v, term.left);
+            uint256 y;
+            if (term.right == 254) {
+                if (term.left == 255) revert Shape();
+                y = F.mulMod(x, x);
+                y = F.mulMod(y, y);
+            } else {
+                y = operand(v, term.right);
+            }
+            total = F.addMod(total, F.mulMod(scalar, F.mulMod(x, y)));
         }
     }
 
-    /// @notice Batch quadratic gates. Operand 255 denotes constant one.
+    /// @notice Operand 255 denotes one. Right operand 254 raises the left column to power five.
     function verifyZerocheck(Config memory c, uint8 width, Term[] calldata terms, bytes calldata proof)
         external
         pure
@@ -251,8 +274,10 @@ contract GkrVerifier {
     {
         if (width == 0 || width > 64 || terms.length == 0) revert Shape();
         Session memory s = init(c, 2, width);
+        uint8 d = 3;
         for (uint32 j; j < terms.length; ++j) {
             Term calldata a = terms[j];
+            if (a.right == 254) d = 6;
             if (a.coefficient >= F.P) revert Shape();
             s.t = T.absorb(s.t, "term", j, abi.encodePacked(a.gate, a.left, a.right, a.coefficient));
         }
@@ -262,7 +287,7 @@ contract GkrVerifier {
             r[j] = coin(s, "row", j);
         }
         uint256 terminal;
-        (result.point, terminal) = rounds(s, proof, c.n, 3, 0);
+        (result.point, terminal) = rounds(s, proof, c.n, d, 0);
         result.values = fields(s, proof, width, "terminal", c.n);
         if (terminal != F.mulMod(eq(r, result.point), gates(terms, result.values, beta))) revert Relation();
         finish(s, c, proof, result);

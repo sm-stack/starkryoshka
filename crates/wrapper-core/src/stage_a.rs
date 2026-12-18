@@ -1,5 +1,5 @@
 //! Field-native inner wrapper for the public Goldilocks demonstration.
-mod generated;
+pub(crate) mod generated;
 use super::{
     PublicInputs, SetupMode, WhirParams, WrapMode, ZkVmId,
     mini::{Error, Opening, Policy as Mini},
@@ -55,7 +55,7 @@ impl Policy {
         t.absorb(
             b"mini/v3",
             0,
-            b"gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v1",
+            b"gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v2",
         )?;
         t.absorb(
             b"policy",

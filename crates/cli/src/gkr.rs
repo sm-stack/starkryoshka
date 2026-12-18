@@ -7,7 +7,7 @@ use starkryoshka_gkr::{
 
 use std::path::{Path, PathBuf};
 
-const NAMES: [&str; 4] = ["two", "three", "zero", "lookup"];
+const NAMES: [&str; 5] = ["quintic", "two", "three", "zero", "lookup"];
 fn config(private: bool) -> Config {
     Config {
         n: 16,
@@ -38,6 +38,31 @@ pub(super) fn gates() -> Gates<'static> {
         ],
     }
 }
+fn quintic() -> Gates<'static> {
+    Gates {
+        width: 3,
+        terms: &[
+            Term {
+                gate: 0,
+                left: 0,
+                right: starkryoshka_gkr::zerocheck::POWER5,
+                coefficient: Fp::ONE,
+            },
+            Term {
+                gate: 0,
+                left: 0,
+                right: 1,
+                coefficient: Fp::ONE,
+            },
+            Term {
+                gate: 0,
+                left: 2,
+                right: ONE,
+                coefficient: Fp::MINUS_ONE,
+            },
+        ],
+    }
+}
 fn path(private: bool) -> PathBuf {
     let name = if private { "private" } else { "public" };
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -46,6 +71,7 @@ fn path(private: bool) -> PathBuf {
 fn check(c: Config, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     type V = GkrVerifier<K>;
     let r: Reduction = match name {
+        "quintic" => V::verify_zerocheck(c, quintic(), bytes)?,
         "zero" => V::verify_zerocheck(c, gates(), bytes)?,
         "lookup" => V::verify_logup_gkr(c, bytes)?,
         _ => V::verify_sumcheck(
@@ -99,6 +125,11 @@ pub fn emit() -> Result<()> {
     let ones = vec![Fp::ONE; 65536];
     let query: Vec<_> = table.iter().copied().rev().collect();
     let product: Vec<_> = table.iter().zip(&query).map(|(&x, &y)| x * y).collect();
+    let fifth: Vec<_> = table
+        .iter()
+        .zip(&product)
+        .map(|(x, &p)| x.pow_u64(5) + p)
+        .collect();
     let sum = Fp::from_u64(2_147_450_880);
     for private in [false, true] {
         let mut fixture = Fixture::new();
@@ -106,6 +137,7 @@ pub fn emit() -> Result<()> {
         for name in NAMES {
             let now = std::time::Instant::now();
             let statement = match name {
+                "quintic" => Statement::Gates(quintic()),
                 "zero" => Statement::Gates(gates()),
                 "lookup" => Statement::Lookup,
                 "two" => Statement::Product(2, sum),
@@ -114,6 +146,7 @@ pub fn emit() -> Result<()> {
             let mut reserved = vec![Fp::ZERO; statement.mask_len(c.n, c.mode)?];
             let masks = statement.pack_masks(c.n, c.mode, &mut reserved)?;
             let proof = match name {
+                "quintic" => zerocheck::prove::<K>(c, quintic(), &[&table, &query, &fifth], masks)?,
                 "zero" => zerocheck::prove::<K>(c, gates(), &[&table, &query, &product], masks)?,
                 "lookup" => logup::prove::<K>(c, &ones, &table, &query, masks)?,
                 "two" => sumcheck::prove::<K>(c, &[&table, &ones], sum, masks)?,

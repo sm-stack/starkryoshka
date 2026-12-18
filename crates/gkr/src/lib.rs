@@ -215,7 +215,11 @@ impl<H: Suite> Session<H> {
             point: *point,
             values: [Fp::ZERO; MAX_COLUMNS],
             len: values.len(),
-            context: self.t.state(),
+            context: if self.private {
+                H::Digest::default()
+            } else {
+                self.t.state()
+            },
             mask: None,
             fraction: None,
             selector: None,
@@ -290,7 +294,7 @@ mod tests;
 pub enum Statement<'a> {
     /// Product degree and claimed Boolean sum.
     Product(u8, Fp),
-    /// Quadratic gates with claimed sum zero.
+    /// Quadratic or quintic gates with claimed sum zero.
     Gates(zerocheck::Gates<'a>),
     /// One table and one query column.
     Lookup,
@@ -307,9 +311,9 @@ impl Statement<'_> {
             return Err(Error::Shape);
         }
         let len = match self {
-            Self::Product(d @ (2 | 3), _) => 1 + n * usize::from(d),
+            Self::Product(d @ (2 | 3 | 6), _) => 1 + n * usize::from(d),
             Self::Product(..) => return Err(Error::Shape),
-            Self::Gates(_) => 1 + 3 * n,
+            Self::Gates(g) => 1 + g.degree() * n,
             Self::Lookup => logup::mask_len(n),
         };
         Ok(if mode == WrapMode::Zk { len } else { 0 })

@@ -1,6 +1,9 @@
 from dataclasses import replace
+from fractions import Fraction
 
 import pytest
+
+from soundcalc_wrapper.field import P
 
 from soundcalc_wrapper import poseidon2 as p2, stages
 from soundcalc_wrapper.profiles import LIMIT
@@ -43,8 +46,8 @@ def test_invalid_poseidon(change):
 @pytest.mark.parametrize(
     "mode,counts",
     [
-        ("NonZk", (211, 144, 323)),
-        ("Zk", (264, 150, 328)),
+        ("NonZk", (183, 144, 323)),
+        ("Zk", (235, 150, 328)),
     ],
 )
 def test_composition(mode, counts):
@@ -59,7 +62,15 @@ def test_composition(mode, counts):
         9,
         24 if private else 23,
     )
-    assert counts[0] * (64 + p2.RP) > 16384
+    lower = stages.permutation_floor(private)
+    assert lower == (611 if private else 564)
+    assert sum(counts) * (64 + p2.RP) >= lower * (64 + p2.RP) > 65536
+    assert inner.piop["Terminal"] == Fraction(30 if private else 29, P)
+    layout = stages.circuit(inner.whir, private)
+    assert (layout.cells, layout.rows, layout.permutations, layout.products, layout.bits) == (
+        (112674, 108994, 769, 13592, 1415) if private else (101552, 98080, 708, 10096, 1415)
+    )
+    assert 2**16 < layout.fifth < max(layout.cells, layout.rows) < 2**17
     assert set(outer.piop) == {"Zerocheck"}
     assert outer.whir.config.batch_size == inner.whir.config.batch_size == 1
     result = stages.compose(inner, outer)
@@ -75,10 +86,14 @@ def test_composition(mode, counts):
 
 def test_outer():
     outer = stages.stage_b(B)
-    assert stages.transport(outer) == (34072, 34244, 1390760, 2212616)
-    assert stages.transport(outer, True) == (33181, 33348, 1354920, 2155272)
+    assert stages.transport(outer) == (54264, 54436, 2198440, 3504904)
+    assert stages.transport(outer, True) == (52775, 52964, 2139560, 3410696)
     with pytest.raises(ValueError):
         stages.stage_b(replace(B, hash_size_bits=224))
+    with pytest.raises(ValueError):
+        stages.stage_b(replace(B, num_queries=[22, 18, 16]))
+    with pytest.raises(ValueError):
+        stages.stage_b(replace(B, log_degree=16))
 
 
 def test_compression():

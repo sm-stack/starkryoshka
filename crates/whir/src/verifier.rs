@@ -1,8 +1,7 @@
 //! Bounded verification without heap allocation.
 use super::{
     Backend, Coins, Error, Fp, MAX_BLOCK, MAX_FINAL, MAX_M, MAX_N, MAX_Q, Queries, Result, SETUP,
-    Statement, WhirParams, base_point, fold_coset, horner, interpolate, ood, round, start,
-    sumcheck, tree_id,
+    Statement, WhirParams, horner, interpolate, ood, round, sumcheck, tree_id,
 };
 use core::marker::PhantomData;
 
@@ -13,13 +12,14 @@ impl<'a> Reader<'a> {
         params: WhirParams,
         statement: Statement<H::Digest>,
         frontier: Option<&[H::Digest]>,
+        direct: Option<Fp>,
     ) -> Result<super::Start<H>> {
         let fixed = if params.batch_size == 2 && statement.linear.is_some() {
             Some(self.field()?)
         } else {
             None
         };
-        let st = start::<H>(params, statement, fixed)?;
+        let st = super::initialize::<H>(params, statement, fixed, direct)?;
         if frontier.is_some() != (params.frontier_depth == 9) {
             return Err(Error::Params);
         }
@@ -106,26 +106,114 @@ pub struct Tree<D> {
     pub(super) root: D,
 }
 
-fn read_fold(
-    leaf_bytes: &[u8],
-    setup: Option<&[u8]>,
-    alpha: Fp,
-    x: Fp,
-    coins: &[Fp],
-) -> Result<Fp> {
-    let width = 1 << coins.len();
-    let mut buf = [Fp::ZERO; MAX_BLOCK];
-    let mut leaf = Reader(leaf_bytes);
-    for v in &mut buf[..width] {
-        *v = leaf.field()?;
-    }
-    if let Some(payload) = setup {
-        let mut fixed = Reader(payload);
-        for v in &mut buf[..width] {
-            *v += alpha * fixed.field()?;
+// Derive the two roots from their order-2^32 ancestors. A four-bit
+// window table is shared by all draws. The complement gives the inverse
+// since omega^(2^height) is the width-th root.
+struct Coset {
+    windows: [[Fp; 16]; 8],
+    complement: Fp,
+    twiddles: [Fp; MAX_BLOCK / 2],
+    normalize: Fp,
+}
+impl Coset {
+    fn new(p: WhirParams, i: usize) -> Result<Self> {
+        let height = p.height(i);
+        let domain = p.domain(i);
+        let mut omega = Fp::from_canonical_limbs([
+            0x9de7_9165_5114_5354,
+            0x4095_3a30_a7c6_1cea,
+            0x34b4_5ced_50a7_b281,
+        ])
+        .ok_or(Error::Params)?;
+        let mut inverse = Fp::from_canonical_limbs([
+            0x29b2_1dba_08d0_aa07,
+            0x01d7_4f93_b1b0_8f86,
+            0x2108_69ca_7066_7a83,
+        ])
+        .ok_or(Error::Params)?;
+        if domain > 32 {
+            omega = super::root(domain)?;
+        } else {
+            omega = omega.pow_u64(1 << (32 - domain));
         }
+        inverse = inverse.pow_u64(1 << (32 - p.k(i)));
+        let mut twiddles = [Fp::ONE; MAX_BLOCK / 2];
+        for j in 1..1 << (p.k(i) - 1) {
+            twiddles[j] = twiddles[j - 1] * inverse;
+        }
+        let complement = omega * inverse * Fp::HALF;
+        let mut windows = [[Fp::ONE; 16]; 8];
+        for table in &mut windows[..height.div_ceil(4) as usize] {
+            table[1] = omega;
+            for j in 2..16 {
+                table[j] = table[j - 1] * omega;
+            }
+            omega = table[15] * omega;
+        }
+        Ok(Self {
+            windows,
+            complement,
+            twiddles,
+            normalize: Fp::HALF.pow_u64(p.k(i).into()),
+        })
     }
-    fold_coset(&mut buf[..width], x, coins)
+    fn pair(&self, draw: u64, height: u32) -> (Fp, Fp) {
+        let mut x = Fp::COSET_SHIFT;
+        let mut inv = self.complement;
+        let index = usize::try_from(draw).unwrap_or_default();
+        let other = index ^ usize::try_from((1u64 << height) - 1).unwrap_or_default();
+        for (i, table) in self.windows[..height.div_ceil(4) as usize]
+            .iter()
+            .enumerate()
+        {
+            x *= table[(index >> (4 * i)) & 15];
+            inv *= table[(other >> (4 * i)) & 15];
+        }
+        (x, inv)
+    }
+    fn read_fold(
+        &self,
+        leaf_bytes: &[u8],
+        setup: Option<&[u8]>,
+        alpha: Fp,
+        mut inverse: Fp,
+        coins: &[Fp],
+    ) -> Result<Fp> {
+        let width = 1 << coins.len();
+        let mut buf = [Fp::ZERO; MAX_BLOCK];
+        let mut leaf = Reader(leaf_bytes);
+        for v in &mut buf[..width] {
+            *v = leaf.field()?;
+        }
+        if let Some(payload) = setup {
+            let mut fixed = Reader(payload);
+            for v in &mut buf[..width] {
+                *v += alpha * fixed.field()?;
+            }
+        }
+        // Pair f(z), f(-z). The next table evaluates (1-r) even + r odd at z².
+        // Share inverse twiddles across the entire query batch.
+        let mut half = width / 2;
+        for (i, &r) in coins.iter().enumerate() {
+            let left = Fp::ONE - r;
+            let right = r * inverse;
+            for j in 0..half {
+                let a = buf[j];
+                let b = buf[j + half];
+                buf[j] = left * (a + b)
+                    + (if j == 0 {
+                        right
+                    } else {
+                        right * self.twiddles[j << i]
+                    }) * (a - b);
+            }
+            if half > 1 {
+                inverse = inverse.square();
+            }
+            half /= 2;
+        }
+        Ok(buf[0] * self.normalize)
+    }
 }
 
 pub(super) fn sibling_count(indices: &[u64], height: u32, stop: u32) -> usize {
@@ -155,7 +243,11 @@ impl Term {
             w *= interpolate(Fp::ONE, x, v);
             x = x.square();
         }
-        w * horner(final_poly, x)
+        w * if final_poly.len() == 1 {
+            final_poly[0]
+        } else {
+            horner(final_poly, x)
+        }
     }
 }
 
@@ -175,6 +267,67 @@ fn multilinear(values: &[Fp], point: &[Fp]) -> Fp {
     interpolate(multilinear(left, low), multilinear(right, low), last)
 }
 
+fn segment(w: &[Fp], pos: usize, r: &[Fp], leaf: &mut impl FnMut(Fp) -> Fp) -> Fp {
+    if w.is_empty() {
+        return Fp::ZERO;
+    }
+    let Some((&last, low)) = r.split_last() else {
+        return leaf(w[0]);
+    };
+    let mid = 1usize << low.len();
+    let (a, b) = w.split_at(mid.saturating_sub(pos).min(w.len()));
+    interpolate(
+        segment(a, pos, low, leaf),
+        segment(b, pos.saturating_sub(mid), low, leaf),
+        last,
+    )
+}
+
+// Consecutive mini-circuit claims share prefixes. Reuse both equality
+// products and evaluate Boolean suffixes without general interpolation.
+fn point_weight<D: Copy>(p: WhirParams, s: Statement<D>, beta: Fp, coins: &[Fp]) -> Fp {
+    let low = &coins[usize::from(p.zk())..];
+    let mut scaled = [Fp::ZERO; MAX_N];
+    if p.zk() {
+        let mut factor = Fp::PRIMITIVE_ROOT;
+        for (dst, &r) in scaled.iter_mut().zip(low) {
+            *dst = r * factor;
+            factor = factor.square();
+        }
+    }
+    let mut normal = [Fp::ONE; MAX_N + 1];
+    let mut private = normal;
+    let mut prev: &[Fp] = &[];
+    let mut total = Fp::ZERO;
+    for c in s.claims.iter().rev() {
+        let skip = c.point.iter().zip(prev).take_while(|(a, b)| a == b).count();
+        for (j, (&z, &r)) in c.point.iter().zip(low).enumerate().skip(skip) {
+            let factor = |right| {
+                if z == Fp::ZERO {
+                    Fp::ONE - r
+                } else if z == Fp::ONE {
+                    right
+                } else {
+                    interpolate(Fp::ONE - r, right, z)
+                }
+            };
+            normal[j + 1] = normal[j] * factor(r);
+            if p.zk() {
+                private[j + 1] = private[j] * factor(scaled[j]);
+            }
+        }
+        prev = c.point;
+        let n = low.len();
+        total = total * beta
+            + if p.zk() {
+                interpolate(normal[n], -private[n], coins[0])
+            } else {
+                normal[n]
+            };
+    }
+    total
+}
+
 fn initial_inner<D: Copy>(
     params: WhirParams,
     statement: Statement<D>,
@@ -184,19 +337,37 @@ fn initial_inner<D: Copy>(
 ) -> Fp {
     let mut total = Fp::ZERO;
     if let Some(l) = statement.linear {
-        let mut factor = Fp::PRIMITIVE_ROOT.pow_u64(l.offset as u64);
-        for (mut i, &w) in (l.offset..).zip(l.weights) {
-            let mut v = w;
-            if params.zk() {
-                v *= interpolate(Fp::ONE, -factor, coins[0]);
-                factor *= Fp::PRIMITIVE_ROOT;
-            }
-            for &r in &coins[usize::from(params.zk())..] {
-                v *= if i & 1 == 0 { Fp::ONE - r } else { r };
-                i >>= 1;
-            }
-            total += v * poly[i];
+        // Fold each contiguous low-bit block once, sharing the prefix
+        // products across its entries and applying the private lift at leaves.
+        let low = &coins[usize::from(params.zk())..];
+        let mut factor = if params.zk() {
+            Fp::PRIMITIVE_ROOT.pow_u64(l.offset as u64) * coins[0]
+        } else {
+            Fp::ZERO
+        };
+        let mut weights = l.weights;
+        let mut offset = l.offset;
+        while !weights.is_empty() {
+            let block = 1usize << low.len();
+            let pos = offset % block;
+            let take = (block - pos).min(weights.len());
+            let mut leaf = |w: Fp| {
+                if !params.zk() {
+                    return w;
+                }
+                let v = w * (Fp::ONE - coins[0] - factor);
+                let twice = factor.double();
+                factor = twice.double().double() + twice;
+                v
+            };
+            total += poly[offset / block] * segment(&weights[..take], pos, low, &mut leaf);
+            weights = &weights[take..];
+            offset += take;
         }
+    }
+    if poly.len() == 1 {
+        return total * beta.pow_u64(statement.claims.len() as u64)
+            + poly[0] * point_weight(params, statement, beta, coins);
     }
     // Factor the low-coordinate equality polynomial out of the final
     // inner product. High coordinates evaluate the residual multilinear
@@ -237,6 +408,20 @@ fn initial_inner<D: Copy>(
     total
 }
 
+fn mix(terms: &mut [Term], points: &[Fp], answers: &[Fp], start: usize, gamma: Fp) -> Fp {
+    let mut power = gamma;
+    let mut sum = Fp::ZERO;
+    for ((term, &point), &value) in terms.iter_mut().zip(points).zip(answers) {
+        *term = Term {
+            point,
+            weight: power,
+            start,
+        };
+        sum += power * value;
+        power *= gamma;
+    }
+    sum
+}
 fn terminal<H: Backend>(
     params: WhirParams,
     statement: Statement<H::Digest>,
@@ -244,8 +429,12 @@ fn terminal<H: Backend>(
     coins: &[Fp],
     poly: &[Fp],
     terms: &[Term],
+    projection: Option<Fp>,
 ) -> Result<()> {
     let mut check = initial_inner(params, statement, st.beta, coins, poly);
+    if let Some(v) = projection {
+        check += st.beta * v;
+    }
     for term in terms {
         check += term.evaluate(coins, poly);
     }
@@ -254,6 +443,7 @@ fn terminal<H: Backend>(
     }
     Ok(())
 }
+type Projection<'a> = dyn Fn(&[Fp], &[Fp]) -> Result<Fp> + 'a;
 /// Stateless WHIR verifier with fixed-size work buffers.
 pub struct WhirVerifier<H>(PhantomData<H>);
 impl<H: Backend> WhirVerifier<H> {
@@ -268,8 +458,51 @@ impl<H: Backend> WhirVerifier<H> {
         frontier: Option<&[H::Digest]>,
         proof: &[u8],
     ) -> Result<()> {
+        Self::replay(params, statement, frontier, proof, None)
+    }
+
+    /// Verify a context-derived linear opening with slot zero fixed to one.
+    /// The callback evaluates the verifier's functional against the tensor
+    /// product of low equality weights and the remaining coefficient table.
+    /// # Errors
+    /// Rejects invalid proofs, dimensions, projection or unsupported profiles.
+    pub fn verify_direct(
+        params: WhirParams,
+        context: H::Digest,
+        root: H::Digest,
+        value: Fp,
+        proof: &[u8],
+        project: impl Fn(&[Fp], &[Fp]) -> Result<Fp>,
+    ) -> Result<()> {
+        params.validate()?;
+        let point = [Fp::ZERO; MAX_N];
+        let claims = [super::Claim {
+            point: &point[..params.log_degree as usize],
+            value: Fp::ONE,
+            setup: Fp::ZERO,
+        }];
+        let s = Statement {
+            context,
+            witness_root: root,
+            setup_root: H::Digest::default(),
+            linear: None,
+            claims: &claims,
+        };
+        Self::replay(params, s, None, proof, Some((value, &project)))
+    }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep transcript state transitions in wire order"
+    )]
+    fn replay(
+        params: WhirParams,
+        statement: Statement<H::Digest>,
+        frontier: Option<&[H::Digest]>,
+        proof: &[u8],
+        direct: Option<(Fp, &Projection)>,
+    ) -> Result<()> {
         let mut input = Reader(proof);
-        let mut st = input.initialize::<H>(params, statement, frontier)?;
+        let mut st = input.initialize::<H>(params, statement, frontier, direct.map(|(v, _)| v))?;
         let mut root = statement.witness_root;
         let mut coins = [Fp::ZERO; MAX_N];
         let mut used = 0;
@@ -291,14 +524,17 @@ impl<H: Backend> WhirVerifier<H> {
                     *value = input.field()?;
                 }
                 st.t.absorb_fields(b"final", round(i), poly)?;
-                terminal(
-                    params,
-                    statement,
-                    &st,
-                    &coins[..used],
-                    poly,
-                    &terms[..nterms],
-                )?;
+                if !H::ALGEBRAIC {
+                    terminal(
+                        params,
+                        statement,
+                        &st,
+                        &coins[..used],
+                        poly,
+                        &terms[..nterms],
+                        direct.map(|(_, f)| f(&coins[..used], poly)).transpose()?,
+                    )?;
+                }
             } else {
                 next = H::read_root(&mut input)?;
                 st.t.absorb_digest(b"root", round(i + 1), &next)?;
@@ -322,39 +558,56 @@ impl<H: Backend> WhirVerifier<H> {
             };
             let leaves = input.opening::<H>(tree, queries.indices(), None)?;
             let setup = input.setup::<H>(params, statement, i, width, &queries, frontier)?;
+            let coset = Coset::new(params, i)?;
             for j in 0..queries.count {
                 let pos = queries.position(j)?;
-                let x = base_point(params, i, queries.draws[j])?;
-                let value = read_fold(
+                let (x, inverse) = coset.pair(queries.draws[j], params.height(i));
+                let value = coset.read_fold(
                     leaves[pos],
                     setup.as_ref().map(|a| a[pos]),
                     st.alpha,
-                    x,
+                    inverse,
                     &coins[begin..used],
                 )?;
                 let point = x.pow_u64(width as u64);
-                if final_round && horner(&final_poly[..1 << degree], point) != value {
+                if !H::ALGEBRAIC
+                    && final_round
+                    && horner(&final_poly[..1 << degree], point) != value
+                {
                     return Err(Error::Relation);
                 }
                 points[j + 1] = point;
                 answers[j + 1] = value;
             }
-            if !final_round {
+            if !final_round || H::ALGEBRAIC {
+                let first = usize::from(final_round);
+                let len = queries.count + 1 - first;
                 st.t.absorb_fields(b"shift", round(i), &answers[1..=queries.count])?;
                 let gamma = st.t.challenge_field(b"gamma", round(i))?;
-                let mut power = gamma;
-                for j in 0..=queries.count {
-                    terms[nterms] = Term {
-                        point: points[j],
-                        weight: power,
-                        start: used,
-                    };
-                    nterms += 1;
-                    st.claim += power * answers[j];
-                    power *= gamma;
-                }
+                st.claim += mix(
+                    &mut terms[nterms..nterms + len],
+                    &points[first..],
+                    &answers[first..],
+                    used,
+                    gamma,
+                );
+                nterms += len;
             }
             root = next;
+        }
+        if H::ALGEBRAIC {
+            let n = params.n() as usize;
+            input.folds(&mut st, used, &mut coins[used..n], false)?;
+            let v = multilinear(&final_poly[..1 << (n - used)], &coins[used..n]);
+            terminal(
+                params,
+                statement,
+                &st,
+                &coins[..n],
+                &[v],
+                &terms[..nterms],
+                None,
+            )?;
         }
         if !input.0.is_empty() {
             return Err(Error::Encoding);

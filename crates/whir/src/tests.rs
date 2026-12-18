@@ -336,3 +336,32 @@ fn sparse_batches() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn direct_projection_and_unit_are_both_bound() -> Result<()> {
+    let p = schedule(WrapMode::NonZk, 1, 0);
+    let table: Vec<_> = (1..=1024).map(Fp::from_u64).collect();
+    let mut weights = vec![Fp::ZERO; table.len()];
+    weights[1023] = Fp::ONE;
+    let oracle = Committed::<K>::new(p, &table, None)?;
+    let root = oracle.roots().0;
+    let value = table[1023];
+    let context = [91; 32];
+    let proof = oracle.prove_direct(context, &weights, value)?.encode();
+    // The last slot has all low and high coordinate bits set.
+    let verify = |claim, error| {
+        WhirVerifier::<K>::verify_direct(p, context, root, claim, &proof, |coins, poly| {
+            Ok(coins.iter().product::<Fp>() * poly[poly.len() - 1] + error)
+        })
+    };
+    verify(value, Fp::ZERO)?;
+    assert!(verify(value + Fp::ONE, Fp::ZERO).is_err());
+    assert!(verify(value, Fp::ONE).is_err());
+    let mut wrong = table;
+    wrong[0] = Fp::ZERO;
+    assert!(matches!(
+        Committed::<K>::new(p, &wrong, None)?.prove_direct(context, &weights, value),
+        Err(Error::Claim)
+    ));
+    Ok(())
+}

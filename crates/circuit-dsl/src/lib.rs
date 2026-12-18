@@ -5,6 +5,7 @@ use starkryoshka_field::Fp;
 use starkryoshka_gkr::zerocheck::{ONE, Term};
 use starkryoshka_transcript::{Hasher, Keccak256Hasher as K};
 
+pub mod stage_b;
 #[cfg(feature = "prover")]
 mod trace;
 #[cfg(feature = "prover")]
@@ -202,18 +203,37 @@ pub fn terms() -> [Term; TERMS] {
 /// Walk diffusion layers backwards, propagating coefficients through their
 /// transposes. The caller supplies the post-commitment batching challenge.
 pub fn wiring(input: [u64; 4], output: [u64; 4], coin: Fp, w: &mut [Fp; WIRES]) -> Fp {
-    w.fill(Fp::ZERO);
-    let mut power = Fp::ONE;
+    wiring_over(input, output, coin, w, Fp::ZERO, Fp::ONE)
+}
+
+fn wiring_over<T>(
+    input: [u64; 4],
+    output: [u64; 4],
+    coin: T,
+    w: &mut [T; WIRES],
+    zero: T,
+    one: T,
+) -> T
+where
+    T: Copy
+        + core::ops::MulAssign
+        + core::ops::Mul<Fp, Output = T>
+        + core::ops::AddAssign
+        + core::ops::SubAssign
+        + core::ops::Add<Output = T>,
+{
+    w.fill(zero);
+    let mut power = one;
     let mut next = || {
         power *= coin;
         power
     };
     let mut adj = output.map(|_| next());
-    let mut rhs: Fp = adj
+    let mut rhs = adj
         .iter()
         .zip(output)
         .map(|(&a, x)| a * Fp::from_u64(x))
-        .sum();
+        .fold(zero, |a, b| a + b);
     for layer in (0..=30).rev() {
         for (i, &a) in adj.iter().enumerate() {
             w[4 * LANES + 4 * layer + i] -= a * Fp::from_u64(GL);
@@ -221,7 +241,7 @@ pub fn wiring(input: [u64; 4], output: [u64; 4], coin: Fp, w: &mut [Fp; WIRES]) 
         adj = core::array::from_fn(|j| {
             (0..4)
                 .map(|i| adj[i] * Fp::from_u64(matrix(layer, i, j)))
-                .sum()
+                .fold(zero, |a, b| a + b)
         });
         if layer == 0 {
             break;

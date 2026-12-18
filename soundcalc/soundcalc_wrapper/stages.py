@@ -16,7 +16,6 @@ from .profiles import (
     Analysis,
     Profile,
     analyze,
-    verify,
 )
 from .sizes import proof_size, trees
 from .whir_jbr import WHIR, integer
@@ -31,6 +30,14 @@ def profiles():
         {k: Profile(**v) for k, v in inner.items()},
         Profile(**json.loads((PARAMS / STAGE_B).read_text())),
     )
+
+
+def _inner(physical):
+    a = analyze(physical, batch_size=1, row_log=12, algebraic=True)
+    # Batch the final shifts with the residual inner product, then finish
+    # the quadratic sumcheck on the public terminal coefficients.
+    extra = Fraction(physical.num_queries[-1] + 2 * a.whir.log_degrees[-1], P)
+    return replace(a, piop={**a.piop, "Terminal": extra}, union=a.union + extra)
 
 
 def stage_a(p, private):
@@ -48,7 +55,7 @@ def stage_a(p, private):
     ):
         raise ValueError("invalid Stage A policy")
     physical = replace(p, log_degree=16 + int(private))
-    a = analyze(physical, batch_size=1, row_log=12, algebraic=True)
+    a = _inner(physical)
     if a.whir.log_degrees[-1] > 8 or any(h % 2 for h, _, _ in trees(a.whir)):
         raise ValueError("unsupported final polynomial or four-way height")
     if private:
@@ -59,15 +66,26 @@ def stage_a(p, private):
 
 
 def stage_b(p):
-    if p.log_degree != 14 or p.log_inv_rate != 12 or p.domain_shrink != [1, 1]:
-        raise ValueError("expected n14 b0=12")
-    a = verify(p, batch_size=1, row_log=10)
-    # Replace the Phase 1 gate and lookup budget. Allow a batching polynomial
-    # of degree < 2^14, ten equality coordinates, ten sextics and 64 PCS claims.
-    piop = {"Zerocheck": Fraction(2**14 + 10 + 6 * 10 + 64, P)}
-    return replace(
-        a, piop=piop, union=a.union - sum(a.piop.values()) + sum(piop.values())
-    )
+    """Single tree with one unit claim and one derived linear functional."""
+    verify_field()
+    if (
+        p.log_degree != 17
+        or p.log_inv_rate != 9
+        or p.folding_factors != [4, 3, 3]
+        or p.domain_shrink != [1, 1, 1]
+        or p.grinding_bits_queries != [26, 24, 24]
+        or p.hash_size_bits != 256
+        or p.insecure_test_only is not False
+        or max(p.num_queries, default=0) > 32
+    ):
+        raise ValueError("expected n17 b0=9 single-tree Stage B")
+    a = analyze(p, batch_size=1, row_log=17)
+    # Equality batching, 17 sextics, four terminals, and the unit claim.
+    piop = {"Zerocheck": Fraction(17 + 6 * 17 + 3 + 1, P)}
+    union = a.union - sum(a.piop.values()) + sum(piop.values())
+    if union > LIMIT:
+        raise ValueError("Stage B below 128 bits")
+    return replace(a, piop=piop, union=union)
 
 
 def transcript_permutations(whir, private):
@@ -77,17 +95,16 @@ def transcript_permutations(whir, private):
         return (n + 5) // 6
 
     init = blocks(5 + 2 + 4 * 2 + 2 * 3 + 3)
-    # Session, shape, 50 terms, beta, row vector, mask, rounds and terminal.
-    gate = blocks(5 + 2 + 50 * 3 + 1) + 2 + private + 12 + blocks(29 + 2 * private)
+    # Session, shape, fixed gate digest, beta, row vector, mask, rounds and terminal.
+    gate = blocks(5 + 2 + 3 + 1) + 2 + private + 12 + blocks(29 + 2 * private)
     if private:
-        gate += 2  # mask batch and context, five terminal blocks already flushed
-    # Gamma, root, 13 lambdas, 78 cubics, terminal/branch, mask sum/rho.
-    lookup = blocks(5 + 2 + 1) + 13 + 78 + 13 + 24 * private + 1 + 2 * private
+        gate += 1  # private digest follows mask batching
+    # Gamma, root, first lambda, 78 cubics, terminal/branch, mask sum/rho.
+    lookup = blocks(5 + 2 + 1) + 1 + 78 + 13 + 24 * private + 1 + private
     merge = blocks(5 + 2 + 6 + private) + private
     wiring = 1 + 3 + 1
     pcs = (
         blocks(5 + 3 + 2 + 2 * whir.config.num_iterations + 1)
-        + 1
         + sum(whir.config.folding_factors)
     )
     for q in whir.config.num_queries[:-1]:
@@ -95,7 +112,67 @@ def transcript_permutations(whir, private):
     pcs += blocks((1 << whir.log_degrees[-1]) + 3)  # final polynomial and work
     for height, q, _ in trees(whir):
         pcs += math.ceil(q / (189 // height))
+    pcs += blocks(whir.config.num_queries[-1] + 2) + whir.log_degrees[-1]
     return init + gate + lookup + merge + wiring + pcs
+
+
+@dataclass(frozen=True)
+class Circuit:
+    permutations: int
+    products: int
+    bits: int
+    inputs: int
+    assertions: int
+
+    @property
+    def fifth(self):
+        return self.permutations * (poseidon2.WIDTH * poseidon2.RF + poseidon2.RP)
+
+    @property
+    def cells(self):
+        return self.fifth + self.products + self.bits + self.inputs
+
+    @property
+    def rows(self):
+        return self.fifth + self.products + self.bits + self.assertions
+
+
+def circuit(whir, private):
+    """Fixed expanded paths. Count every wire allocated by stage_b, before padding."""
+    n = whir.config.log_degree
+    final = 1 << whir.log_degrees[-1]
+    # Unit, root, reduction messages, inverse witnesses and quadratic responses.
+    inputs = 3 + 352 + 26 * private + 2 + 16 * private + 2 * n + final
+    assertions = 3 + 2 + 13 + 2 + 1 + 16 * private + 1
+    # Gate batch, lookup tree, wiring, private masks and merge.
+    products = 12 * 4 + 24 + 63 + 1 + 255
+    products += 13 * 6 + 78 * 6 + 24 + 688
+    products += private * (2 * 13 + 4 * 13 + 270 + 246 + 1)
+    # Sparse functional, grouped point prefixes, suffixes and beta batching.
+    products += 255 + (1536 + 283 * private) * (1 + private) + 9 * (6 + 2 * private)
+    suffix = 17 + 8 + 27 * 8 + (sum(16 - x for x in (11, 10, 9, 7, 6, 5, 2, 0)) if private else 4)
+    claims = 34 + 7 * private
+    products += (2 * (12 + 15 + 12 + 8) + suffix + claims) * (1 + private) + claims
+    products += 3 * n + final - 1 + 1  # quadratic steps, MLE and terminal
+    bits = 0
+    perms = transcript_permutations(whir, private)
+    for i, (height, q, width) in enumerate(trees(whir)):
+        k = whir.config.folding_factors[i]
+        residual = whir.log_degrees[i + 1]
+        samples = math.ceil(q / (189 // height))
+        bits += 64 + 191 - whir.config.grinding_bits_queries[i] + 191 * samples
+        perms += q * (height // 2 + math.ceil(width / 6))
+        inputs += 1 + q * (width + 8 * (height // 2) + 1) + private * 2 * k
+        assertions += 3 + 2 * samples + q * (height + 3) + private * 2 * k
+        # Select children, derive coset points, fold and reduce shift terms.
+        products += q * (3 * height + height + 3 * k + 2 * (width - 1))
+        ood = i + 1 < whir.config.num_iterations
+        products += (q + ood) * (2 + max(3 * residual - 1, 0))
+        if ood:
+            inputs += 5  # root, OOD answer, two exclusions
+            assertions += 2
+            products += whir.log_domain_sizes[i + 1]
+    return Circuit(perms, products, bits, inputs, assertions)
 
 
 def permutations(a, private, draws=None):
@@ -147,11 +224,11 @@ def compose(inner, outer):
 
 
 def transport(outer, expected=False):
-    """Conditional projection with 60 field messages, no additional terminals."""
+    """One sextic per row variable and four terminal values. WHIR includes the root."""
     if outer.whir.config.hash_size_bits != 256 or outer.whir.config.batch_size != 1:
         raise ValueError("expected single Keccak tree")
     pcs = proof_size(outer.whir, expected).whir_bytes
-    proof = pcs + 10 * 6 * 24
+    proof = pcs + (17 * 6 + 4) * 24
     tx = 164 + 32 * words(proof)
     return proof, tx, 21_000 + 40 * tx, 21_000 + 64 * tx
 
@@ -165,10 +242,41 @@ def first_tree_floor():
     return draws + parents  # At least one permutation per distinct leaf.
 
 
+def permutation_floor(private):
+    """Lower bound on worst-case permutations, independent of the outer schedule.
+
+    Relax the final polynomial cap and even allow four iterations. At rate
+    2^-b each draw contributes strictly less than b/2 bits under strict JBR.
+    Count only dependent GKR coins, final fields and compact openings.
+    """
+    from itertools import product
+
+    n = 16 + int(private)
+    bounds = []
+    for rounds, b0 in product((2, 3, 4), range(7, 13)):
+        for folds in product(range(1, 6), repeat=rounds):
+            remaining = n - sum(folds)
+            if remaining < 0:
+                continue
+            cost = 12 + 78 + math.ceil(2**remaining / 6)
+            for i, k in enumerate(folds):
+                height = n + b0 - i - k
+                rate_log = b0 + sum(folds[:i]) - i
+                work = 26 if i == 0 else 24
+                q = 2 * (128 - work) // rate_log + 1
+                if q > 32 or height % 2:
+                    break
+                cost += q * math.ceil(2**k / 6)
+                cost += sum(min(q, 4**d) for d in range(height // 2))
+            else:
+                bounds.append(cost)
+    return min(bounds)
+
+
 def report(details=False):
     modes, b = profiles()
     outer = stage_b(b)
-    print(f"\n## Conditional two-stage estimate, RF={poseidon2.RF} RP={poseidon2.RP}")
+    print(f"\n## Two-stage estimate, RF={poseidon2.RF} RP={poseidon2.RP}")
     sboxes = poseidon2.WIDTH * poseidon2.RF + poseidon2.RP
     print(
         f"First tree alone requires at least {first_tree_floor()} permutations "
@@ -180,13 +288,17 @@ def report(details=False):
         c = compose(inner, outer)
         counts = permutations(inner, private)
         cells = sum(counts) * sboxes
-        fit = "S-boxes exceed n14" if cells > 2**14 else "S-boxes alone fit n14"
+        fit = "S-boxes exceed n16" if cells > 2**16 else "S-boxes alone fit n16"
         print(
             f"{mode} A {inner.bits:.6f}, B {outer.bits:.6f}, union {c.bits:.6f} bits, "
             f"generic hash {c.hash_bits:.1f} bits. Transcript/leaves/parents (max spread, "
             f"no retries) {counts}, {sum(counts)} permutations, "
             f"{cells} fifth powers. {fit}."
         )
+        print(f"Even with relaxed final size, worst-case lower bound "
+              f"{permutation_floor(private) * sboxes} fifth powers")
+        layout = circuit(inner.whir, private)
+        print(f"Fixed expanded paths {layout}, {layout.cells} cells, {layout.rows} rows")
         if details:
             for label, stage in (("A", inner), ("B", outer)):
                 for term, e in {**stage.errors, **stage.oods, **stage.piop}.items():
@@ -198,7 +310,7 @@ def report(details=False):
 
 
 def search(private, outer):
-    """Minimize maximal-spread permutations, then union error, over two or three rounds."""
+    """Minimize fixed witness cells, then union error, over two or three rounds."""
     from itertools import product
 
     best = None
@@ -234,11 +346,11 @@ def search(private, outer):
                     whir = WHIR(
                         replace(physical.config(), batch_size=1), algebraic=True
                     )
-                    cost = sum(_counts(whir, private))
+                    cost = circuit(whir, private).cells
                     # More queries only increase cost. Smaller m cannot lower the minimum.
                     if best and cost > best[0][0]:
                         continue
-                    a = analyze(physical, batch_size=1, row_log=12, algebraic=True)
+                    a = _inner(physical)
                     if a.union + outer.union <= LIMIT:
                         key = cost, a.union
                         if best is None or key < best[0]:
@@ -263,25 +375,30 @@ def rust_params():
         "use super::{WhirParams, WrapMode};",
         "",
     ]
-    for mode, p in modes.items():
-        inner = stage_a(p, mode == "Zk")
-        compose(inner, outer)
+    for mode, p in [*modes.items(), ("Outer", b)]:
+        if mode != "Outer":
+            inner = stage_a(p, mode == "Zk")
+            compose(inner, outer)
+            layout = circuit(inner.whir, mode == "Zk")
+            if max(layout.cells, layout.rows) > 1 << b.log_degree:
+                raise ValueError("inner verifier exceeds outer capacity")
+        private = mode == "Zk"
         lines.extend(
             [
-                f"pub(super) const {mode.upper()}: WhirParams<'static> = WhirParams {{",
+                f"pub(crate) const {mode.upper()}: WhirParams<'static> = WhirParams {{",
                 f"    log_degree: {p.log_degree},",
                 f"    log_inv_rate: {p.log_inv_rate},",
                 f"    folding_factors: &{p.folding_factors},",
                 f"    domain_shrink: &{p.domain_shrink},",
                 f"    num_queries: &{p.num_queries},",
                 f"    grinding_bits_queries: &{p.grinding_bits_queries},",
-                "    num_ood_samples: &[1],",
+                f"    num_ood_samples: &{[1] * (len(p.folding_factors) - 1)},",
                 "    batch_size: 1,",
                 "    constraint_degree: 3,",
                 f"    hash_size_bits: {p.hash_size_bits},",
-                f"    wrap_mode: WrapMode::{mode},",
+                f"    wrap_mode: WrapMode::{'Zk' if private else 'NonZk'},",
                 "    frontier_depth: 0,",
-                f"    min_zk_blinding_dof: {zk_dof_requirement(inner.whir)},",
+                f"    min_zk_blinding_dof: {0 if mode == 'Outer' else zk_dof_requirement(inner.whir)},",
                 "};",
                 "",
             ]

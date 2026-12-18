@@ -389,3 +389,62 @@ fn test_schedule(mode: WrapMode) -> starkryoshka_whir::WhirParams<'static> {
         min_zk_blinding_dof: 183,
     }
 }
+
+#[test]
+fn sextic_product_and_mixed_gates() -> Result<()> {
+    let base: Vec<_> = (1..=16).map(Fp::from_u64).collect();
+    let output: Vec<_> = base.iter().map(|x| x.pow_u64(5) + x.square()).collect();
+    let columns = [base.as_slice(), &output];
+    let gates = Gates {
+        width: 2,
+        terms: &[
+            Term {
+                gate: 0,
+                left: 0,
+                right: zerocheck::POWER5,
+                coefficient: Fp::ONE,
+            },
+            Term {
+                gate: 0,
+                left: 0,
+                right: 0,
+                coefficient: Fp::ONE,
+            },
+            Term {
+                gate: 0,
+                left: 1,
+                right: ONE,
+                coefficient: Fp::MINUS_ONE,
+            },
+        ],
+    };
+    for mode in MODES {
+        let c = config(4, mode);
+        let statement = Statement::Gates(gates);
+        let private = usize::from(mode == WrapMode::Zk);
+        assert_eq!(statement.mask_len(c.n, mode)?, 25 * private);
+        let mut proof = zerocheck::prove::<K>(c, gates, &columns, masks(c, statement)?)?.encode();
+        assert_eq!(proof.len(), 24 * (24 + 2 + 2 * private));
+        check_columns(
+            &GkrVerifier::<K>::verify_zerocheck(c, gates, &proof)?,
+            &columns,
+        );
+        for i in 0..6 {
+            let pos = 24 * (private + i) + 23;
+            proof[pos] ^= 1;
+            assert!(GkrVerifier::<K>::verify_zerocheck(c, gates, &proof).is_err());
+            proof[pos] ^= 1;
+        }
+        assert!(zerocheck::prove::<K>(c, gates, &[&base, &base], masks(c, statement)?).is_err());
+        let factors = [base.as_slice(); 6];
+        let claim = base.iter().map(|x| x.pow_u64(6)).sum();
+        let proof =
+            sumcheck::prove::<K>(c, &factors, claim, masks(c, Statement::Product(6, claim))?)?
+                .encode();
+        check_columns(
+            &GkrVerifier::<K>::verify_sumcheck(c, 6, claim, &proof)?,
+            &factors,
+        );
+    }
+    Ok(())
+}

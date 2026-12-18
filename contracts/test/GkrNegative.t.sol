@@ -50,6 +50,21 @@ contract GkrNegativeTest is GkrFixture {
         }
     }
 
+    function testQuinticMutations() public {
+        for (uint8 i; i < 2; ++i) {
+            bytes memory proof = fixture(i, "quintic");
+            for (uint256 j; j < 6; ++j) {
+                uint256 pos = 24 * (j + i) + 23;
+                proof[pos] ^= 0x01;
+                VM.expectRevert(G.Relation.selector);
+                verifier.verifyZerocheck(config(i), 3, quintic(), proof);
+                proof[pos] ^= 0x01;
+            }
+            VM.expectRevert(G.Encoding.selector);
+            verifier.verifyZerocheck(config(i), 3, quintic(), bytes.concat(proof, hex"00"));
+        }
+    }
+
     function testNonCanonical() public {
         bytes memory proof = fixture(0, "two");
         for (uint256 i; i < 24; ++i) {

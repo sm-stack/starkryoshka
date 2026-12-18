@@ -1,5 +1,5 @@
-//! Degree-two and degree-three sumcheck. Standalone instances sum a
-//! product of two or three multilinear columns.
+//! Degree-two, degree-three and degree-six sumcheck. Standalone instances sum a
+//! product of two, three or six multilinear columns.
 use super::{
     Config, Error, Fp, GkrVerifier, Mask, Point, Reader, Reduction, Result, Session, Suite, lerp,
     small,
@@ -57,6 +57,38 @@ impl<H: Suite> Session<H> {
             state.claim +=
                 rr * (r - Fp::TWO) * sixth * (message[2] - message[1].double() + b - second);
         }
+        if state.d == 6 {
+            // Extend the Newton basis from the quadratic prefix through 6.
+            let mut diff = [
+                a, b, message[1], message[2], message[3], message[4], message[5],
+            ];
+            let mut falling = rr;
+            let inverse_factorials = [
+                [1, 0, 0x5000_0000_0000_0000],
+                [1, 0, 0x5c00_0000_0000_0000],
+                [
+                    0x9999_9999_9999_999a,
+                    0x9999_9999_9999_9999,
+                    0x2599_9999_9999_9999,
+                ],
+                [
+                    0x4444_4444_4444_4445,
+                    0x4444_4444_4444_4444,
+                    0x4644_4444_4444_4444,
+                ],
+            ];
+            for i in 1..=6 {
+                for j in 0..7 - i {
+                    diff[j] = diff[j + 1] - diff[j];
+                }
+                if i >= 3 {
+                    falling *= r - Fp::from_u64(i as u64 - 1);
+                    let inv =
+                        Fp::from_canonical_limbs(inverse_factorials[i - 3]).ok_or(Error::Shape)?;
+                    state.claim += falling * inv * diff[0];
+                }
+            }
+        }
         state.point.x[state.point.n] = r;
         state.point.n += 1;
         Ok(r)
@@ -92,7 +124,7 @@ impl<H: Suite> Session<H> {
             input.fields(&mut mask)?;
         }
         let mut state = self.begin(n, d, claim, mask[0])?;
-        let mut message = [Fp::ZERO; 3];
+        let mut message = [Fp::ZERO; 6];
         for _ in 0..n {
             input.fields(&mut message[..d])?;
             let _ = self.step(&mut state, &message[..d])?;
@@ -116,7 +148,7 @@ impl<H: Suite> GkrVerifier<H> {
         claim: Fp,
         proof: &[u8],
     ) -> Result<Reduction<H::Digest>> {
-        if !matches!(d, 2 | 3) {
+        if !matches!(d, 2 | 3 | 6) {
             return Err(Error::Shape);
         }
         let mut input = Reader(proof);
@@ -125,7 +157,7 @@ impl<H: Suite> GkrVerifier<H> {
         c.validate(len)?;
         let mut st = Session::<H>::new(c, 1, d)?;
         st.t.absorb_field(b"sum", 0, claim)?;
-        let values = &mut [Fp::ZERO; 3][..usize::from(d)];
+        let values = &mut [Fp::ZERO; 6][..usize::from(d)];
         let point = st.verify_rounds(&mut input, n, d.into(), claim, values, |_, v| {
             v.iter().copied().product()
         })?;
@@ -177,10 +209,10 @@ impl<H: Suite> Session<H> {
             };
             tail -= terms.iter().copied().sum::<Fp>();
             let rows = cols[0].len() / 2;
-            let mut message = [Fp::ZERO; 3];
+            let mut message = [Fp::ZERO; 6];
             for (v, x) in message[..d]
                 .iter_mut()
-                .zip([Fp::ZERO, Fp::TWO, Fp::TWO + Fp::ONE])
+                .zip([0, 2, 3, 4, 5, 6].map(Fp::from_u64))
             {
                 for i in 0..rows {
                     for (cell, col) in row.iter_mut().zip(&cols) {
@@ -217,7 +249,7 @@ impl<H: Suite> Session<H> {
         Ok((self.end(state, prefix, &row, terminal)?, row))
     }
 }
-/// Prove a sum of products of two or three multilinear factors.
+/// Prove a sum of products of two, three or six multilinear factors.
 ///
 /// # Errors
 /// Fails for invalid inputs, false sum, entropy or PCS errors.
@@ -229,7 +261,7 @@ pub fn prove<H: Suite>(
     masks: super::ProverMasks,
 ) -> Result<Proof> {
     let d = columns.len();
-    if !matches!(d, 2 | 3) {
+    if !matches!(d, 2 | 3 | 6) {
         return Err(Error::Shape);
     }
     let mut out = super::prover::Writer::new(c, masks, 1 + usize::from(c.n) * d)?;

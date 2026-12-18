@@ -30,6 +30,13 @@ abstract contract GkrFixture {
         return VM.parseJsonBytes(json, string.concat(".", key));
     }
 
+    function quintic() internal pure returns (G.Term[] memory list) {
+        list = new G.Term[](3);
+        list[0] = G.Term(0, 0, 254, 1);
+        list[1] = G.Term(0, 0, 1, 1);
+        list[2] = G.Term(0, 2, 255, uint192(F.P - 1));
+    }
+
     function terms() internal pure returns (G.Term[] memory list) {
         list = new G.Term[](2);
         list[0] = G.Term(0, 0, 1, 1);
@@ -66,6 +73,31 @@ contract GkrParityTest is GkrFixture {
             t = F.addMod(t, F.mulMod(uint256(1) << i, r.point[i]));
         }
         assert(r.values[0] == 1 && r.values[1] == t && r.values[2] == F.subMod(65535, t));
+    }
+
+    function testQuintic() public view {
+        for (uint8 i; i < 2; ++i) {
+            G.Reduction memory r = verifier.verifyZerocheck(config(i), 3, quintic(), fixture(i, "quintic"));
+            compareOutput(i, "quintic", r, false);
+            // Compute the MLEs of x^k on the Boolean cube independently of
+            // the prover. Adding bit j shifts x by 2^j with weight point[j].
+            uint256[6] memory moments;
+            moments[0] = 1;
+            for (uint256 j; j < 16; ++j) {
+                for (uint256 k = 5; k > 0; --k) {
+                    uint256 delta;
+                    uint256 choose = 1;
+                    for (uint256 l = 1; l <= k; ++l) {
+                        choose = choose * (k + 1 - l) / l;
+                        delta = F.addMod(delta, F.mulMod(choose * 2 ** (j * l), moments[k - l]));
+                    }
+                    moments[k] = F.addMod(moments[k], F.mulMod(r.point[j], delta));
+                }
+            }
+            assert(r.values[0] == moments[1] && r.values[1] == F.subMod(65535, moments[1]));
+            uint256 product = F.subMod(F.mulMod(65535, moments[1]), moments[2]);
+            assert(r.values[2] == F.addMod(moments[5], product));
+        }
     }
 
     function testZeroPublic() public view {

@@ -157,6 +157,7 @@ impl<H: Hasher> Backend for H {
 /// Do not use this backend for externally supplied claims.
 pub struct StageA;
 impl Suite for StageA {
+    const COMPACT: bool = true;
     type Digest = poseidon2::Digest;
     type Channel = StageATranscript;
     fn session(

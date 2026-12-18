@@ -2,7 +2,7 @@
 use super::{
     Backend, Claim, Coins, Error, Fp, LinearClaim, Proof, Queries, Result, SETUP, Statement,
     WhirParams, base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask,
-    start, sumcheck, tree_id,
+    sumcheck, tree_id,
 };
 use rayon::prelude::*;
 fn fold(table: &mut Vec<Fp>, coin: Fp) {
@@ -264,6 +264,36 @@ impl<'a, H: Backend> Committed<'a, H> {
         claims: &[Claim],
         linear: Option<LinearClaim>,
     ) -> Result<Proof> {
+        self.open_batch(context, claims, linear, None)
+    }
+
+    /// Open a context-derived full linear functional and the constant in slot zero.
+    /// The verifier must independently derive the functional from the context.
+    /// # Errors
+    /// Rejects mismatched dimensions, false relations and private or dual profiles.
+    pub fn prove_direct(self, context: H::Digest, weights: &[Fp], value: Fp) -> Result<Proof> {
+        let point = [Fp::ZERO; super::MAX_N];
+        if weights.len() != self.witness.table.len() {
+            return Err(Error::Claim);
+        }
+        let claims = [Claim {
+            point: &point[..self.params.log_degree as usize],
+            value: Fp::ONE,
+            setup: Fp::ZERO,
+        }];
+        self.open_batch(context, &claims, None, Some((weights, value)))
+    }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep transcript state transitions in wire order"
+    )]
+    fn open_batch(
+        self,
+        context: H::Digest,
+        claims: &[Claim],
+        linear: Option<LinearClaim>,
+        direct: Option<(&[Fp], Fp)>,
+    ) -> Result<Proof> {
         let p = self.params;
         let (witness_root, setup_root) = self.roots();
         let statement = Statement {
@@ -274,10 +304,15 @@ impl<'a, H: Backend> Committed<'a, H> {
             linear,
         };
         let fixed = self.setup_inner(linear)?;
-        let mut st = start::<H>(p, statement, fixed)?;
+        let mut st = super::initialize::<H>(p, statement, fixed, direct.map(|(_, v)| v))?;
         let mut table = self.combined_table(st.alpha);
         let mut oracle = self.witness;
         let mut weight = weights(p, statement, st.beta);
+        if let Some((w, _)) = direct {
+            for (dst, &v) in weight.iter_mut().zip(w) {
+                *dst += st.beta * v;
+            }
+        }
         if table.iter().zip(&weight).map(|(&x, &y)| x * y).sum::<Fp>() != st.claim {
             return Err(Error::Claim);
         }
@@ -344,16 +379,23 @@ impl<'a, H: Backend> Committed<'a, H> {
             }
             if let Some(committed) = next {
                 oracle = committed;
-                let mut answers = Vec::new();
-                for &index in &queries.draws[..queries.count] {
-                    let point = base_point(p, i, index)?.pow_u64(1 << p.k(i));
-                    let value = horner(&table, point);
-                    constraints.push((point, value));
-                    answers.push(value);
-                }
-                st.t.absorb_fields(b"shift", round(i), &answers)?;
-                let gamma = st.t.challenge_field(b"gamma", round(i))?;
-                combine(&mut st.claim, &mut weight, gamma, constraints);
+            } else if !H::ALGEBRAIC {
+                continue;
+            }
+            let mut answers = Vec::new();
+            for &index in &queries.draws[..queries.count] {
+                let point = base_point(p, i, index)?.pow_u64(1 << p.k(i));
+                let value = horner(&table, point);
+                constraints.push((point, value));
+                answers.push(value);
+            }
+            st.t.absorb_fields(b"shift", round(i), &answers)?;
+            let gamma = st.t.challenge_field(b"gamma", round(i))?;
+            combine(&mut st.claim, &mut weight, gamma, constraints);
+            if last {
+                // Only public data remain. Reduce the final evaluations and
+                // the residual inner product together, with no new oracle.
+                finish(&mut st, &mut out, used, &mut table, &mut weight)?;
             }
         }
         if let Some(check) = rank {
@@ -374,4 +416,27 @@ fn combine(claim: &mut Fp, weight: &mut [Fp], gamma: Fp, constraints: Vec<(Fp, F
             scale *= point;
         }
     }
+}
+
+fn finish<H: Backend>(
+    st: &mut super::Start<H>,
+    out: &mut Proof,
+    mut used: u32,
+    table: &mut Vec<Fp>,
+    weight: &mut Vec<Fp>,
+) -> Result<()> {
+    while table.len() > 1 {
+        let msg = messages(table, weight);
+        for v in msg {
+            out.field(v);
+        }
+        let x = sumcheck(&mut st.t, used, msg, &mut st.claim, false)?;
+        fold(table, x);
+        fold(weight, x);
+        used += 1;
+    }
+    if table[0] * weight[0] != st.claim {
+        return Err(Error::Relation);
+    }
+    Ok(())
 }

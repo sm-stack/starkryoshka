@@ -18,7 +18,13 @@ fn fifth(x: Fp) -> Fp {
     x.square().square() * x
 }
 
-fn external(state: &mut [Fp; 8]) {
+trait Double: Copy + core::ops::Add<Output = Self> {
+    fn double(self) -> Self {
+        self + self
+    }
+}
+impl<T: Copy + core::ops::Add<Output = T>> Double for T {}
+fn external<T: Copy + core::ops::Add<Output = T>>(state: &mut [T; 8]) {
     for block in state.as_chunks_mut::<4>().0 {
         let [x, y, z, w] = *block;
         let xy = x + y;
@@ -34,13 +40,13 @@ fn external(state: &mut [Fp; 8]) {
     }
     for j in 0..4 {
         let sum = state[j] + state[j + 4];
-        state[j] += sum;
-        state[j + 4] += sum;
+        state[j] = state[j] + sum;
+        state[j + 4] = state[j + 4] + sum;
     }
 }
 
-fn internal(s: &mut [Fp; 8]) {
-    let sum: Fp = s.iter().sum();
+fn internal<T: Copy + core::ops::Add<Output = T>>(s: &mut [T; 8]) {
+    let sum = s[1..].iter().fold(s[0], |x, &y| x + y);
     let [lane0, lane1, lane2, lane3, lane4, lane5, lane6, lane7] = *s;
     *s = [
         lane0 + sum,
@@ -59,6 +65,14 @@ impl Poseidon2 {
     pub fn permute(s: &mut [Fp; 8]) {
         #[cfg(feature = "metrics")]
         PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(1));
+        Self::rounds(s, |x, k| fifth(x + k));
+    }
+    /// Apply the same diffusion and round constants to native or circuit wires.
+    /// The callback must compute the fifth power of the sum of its inputs.
+    pub fn rounds<T: Copy + core::ops::Add<Output = T>>(
+        s: &mut [T; 8],
+        mut sbox: impl FnMut(T, Fp) -> T,
+    ) {
         external(s);
         for (i, keys) in [&ROUND_KEYS[..32], &ROUND_KEYS[32 + PARTIAL..]]
             .into_iter()
@@ -66,13 +80,13 @@ impl Poseidon2 {
         {
             if i == 1 {
                 for &k in &ROUND_KEYS[32..32 + PARTIAL] {
-                    s[0] = fifth(s[0] + k);
+                    s[0] = sbox(s[0], k);
                     internal(s);
                 }
             }
             for row in keys.as_chunks::<8>().0 {
                 for (x, &k) in s.iter_mut().zip(row) {
-                    *x = fifth(*x + k);
+                    *x = sbox(*x, k);
                 }
                 external(s);
             }
@@ -151,6 +165,13 @@ impl StageATranscript {
     // All protocol labels are at most 15 bytes. Include their lengths, the
     // operation, message length and round in one injective 191-bit header.
     fn frame(&mut self, op: u8, label: &[u8], round: u32, len: usize) -> Result<()> {
+        self.push(Self::header(op, label, round, len)?);
+        Ok(())
+    }
+    /// Encode an injective framing word for the circuit and native transcript.
+    /// # Errors
+    /// Rejects a label or length that exceeds its slot.
+    pub fn header(op: u8, label: &[u8], round: u32, len: usize) -> Result<Fp> {
         if label.len() > 15 {
             return Err(TranscriptError::FrameOverflow);
         }
@@ -160,8 +181,7 @@ impl StageATranscript {
         word[5..9].copy_from_slice(&crate::size(len)?.to_be_bytes());
         word[9..9 + label.len()].copy_from_slice(label);
         word[0] |= u8::try_from(label.len()).map_err(|_| TranscriptError::FrameOverflow)?;
-        self.push(Fp::from_be_bytes(&word).ok_or(TranscriptError::FrameOverflow)?);
-        Ok(())
+        Fp::from_be_bytes(&word).ok_or(TranscriptError::FrameOverflow)
     }
     fn squeeze(&mut self) {
         self.state[6] += Fp::from_u64(self.cursor as u64 + 1);

@@ -236,13 +236,16 @@ tail. Unless specified otherwise, counters are zero. Field messages are canonica
 in order and absorbed as one message. No vector lengths or mode flags appear
 in the proof. Reject truncation, noncanonical fields and any trailing data.
 
-- **Product** uses kind 1 and width $d\in\{2,3\}$. Absorb the external
+- **Product** uses kind 1 and width $d\in\{2,3,6\}$. Absorb the external
   claimed sum as `sum`. Run one degree-$d$ sumcheck over the product of the
   $d$ columns. Read all $d$ terminal factors and check their product.
 - **Zerocheck** uses kind 2 and width 1–64. Absorb each public monomial as
   `term` at its zero-based index with bytes (gate, left, right) and a field
-  coefficient. Operand 255 means constant one. Draw `gate` $\beta$ and
-  `row` coordinates $z_j$ at counters $j=0,\ldots,n-1$. Run cubic sumcheck
+  coefficient. Operand 255 means constant one. Right operand 254 replaces
+  the product by the fifth power of the left column, which must be an
+  actual column. Any such term raises the sumcheck degree from 3 to 6.
+  Draw `gate` $\beta$ and
+  `row` coordinates $z_j$ at counters $j=0,\ldots,n-1$. Run sumcheck
   from zero on $\mathrm{eq}(z,X)\sum_a\beta^{a.\mathrm{gate}} c_a L_a R_a$.
   Here $\mathrm{eq}(z,X)=\prod_j((1-z_j)(1-X_j)+z_j X_j)$. Check this
   expression at the sampled point using the width terminal columns. A
@@ -262,7 +265,7 @@ in the proof. Reject truncation, noncanonical fields and any trailing data.
   $p_R=-1$ and return $M=p_L,T=\gamma-q_L,Q=\gamma-q_R$ at $r$ and
   the fraction at $(u,r)$. No fractional columns are committed.
 
-Each degree-$d$ round $j$ sends $h(0),h(2)$ and, for a cubic, $h(3)$ as
+Each degree-$d$ round $j$ sends $h(0),h(2),\ldots,h(d)$ as
 `round` at $j$. Recover $h(1)=C-h(0)$, draw `coin` at $j$ and interpolate
 to update $C$. Counters restart at zero in each instance. Absorb terminal
 values as `terminal` at the instance dimension $\ell$. An n16 gate batch and
@@ -590,11 +593,11 @@ data. Witness trees still authenticate to their transcript-bound roots.
 
 ## Stage A inner wrapper
 
-Step 2A runs the [Phase 1 mini-circuit](#phase-1d-2-mini-circuit) with
+Stage A runs the [Phase 1 mini-circuit](#phase-1d-2-mini-circuit) with
 `stage_a::Policy`, DirectEval and one logical n16 witness. Its proofs are
-off-chain inputs to a proposed second verifier. **The measured verifier
-exceeds n14 in both modes.** This section defines a separate suite. The
-Keccak ABI, wire format and Solidity contracts above remain unchanged.
+off-chain inputs to the [native Stage B circuit](#stage-b-native-verifier).
+Stage A v2 replaces v1 proofs. The existing Phase 1 Keccak encoding is
+unchanged.
 
 ### Field permutation
 
@@ -658,7 +661,7 @@ zeros. Labels longer than 15 bytes fail. The length unit depends on the op.
   chunks, discarding unused bits. Preserve repetitions in WHIR.
 
 Domain 0 binds `mini/v3` with the ASCII value
-`gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v1`, then
+`gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v2`, then
 `policy` with bytes [mode, 0, fast flag, adapter ID]. Bind byte arrays
 `folds`, `shrink`, `queries`, `work` with round numbers $b_0$, 16, the
 generated mask budget and 0 respectively. Bind `key`, `output` and
@@ -667,10 +670,15 @@ generated mask budget and 0 respectively. Bind `key`, `output` and
 Domain 1 begins each subprotocol by binding the mode byte under its name
 and the two-field `context`. Use the GKR frames above with names `gkr/v2`,
 `gkr/batch/v1` and `mini/wiring/v1`. Draw the 12 row coordinates and 15
-padding coordinates as single vector requests. Start `whir/stage-a` from
+padding coordinates as single vector requests. For this suite only,
+absorb the Keccak-256 digest of the concatenated 50 public 27-byte
+monomials once as `terms` at zero. This is a fixed circuit constant.
+After the first lookup lambda, request the branch and next lambda together
+as `branch-lambda` at the current depth, except for the last branch which
+uses `branch`. Start `whir/stage-a` from
 the wiring context, absorb `witness`, then `degree` (round 16, payload
 $b_0$ as u32be), then `schedule` at each iteration with four bytes
-[folds, shrink, queries, work]. Draw alpha and beta as above. This
+[folds, shrink, queries, work]. Draw two fields under `alpha-beta` at zero. This
 specialization requires the enclosing context to bind **every** point,
 value, offset and linear weight before batching. The mini-circuit derives
 them deterministically from the public statement, pinned layout, GKR
@@ -700,6 +708,20 @@ then [WHIR steps 2–5](#whir-transcript-and-compact-proof) with the above
 duplex, four-way openings and 48-byte roots. Use one OOD answer and two
 u64be nonces. The final polynomial has 128 coefficients in NonZk and 256 in Zk.
 
+In v2, after binding the final coefficients and authenticating the last
+queries, append a terminal sumcheck. Compute the folded answers in draw
+order, absorb them as `shift` and draw `gamma` at the final iteration.
+For answer $a_j$ at folded point $x_j$, add $\gamma^{j+1} a_j$ to the
+current claim and $\gamma^{j+1}(1,x_j,x_j^2,\ldots)$ to the remaining
+weight, starting at $j=0$. No OOD randomizer occupies the first power in
+this iteration. Finish the inner product with 7 or 8 quadratic rounds
+using `sc` and `fold` at consecutive global steps starting at 9. This
+adds 336 or 384 bytes. Multiply the MLE of the final coefficient table at
+the new coins by the evaluation of the entire weight at the appropriate
+fold coordinates. Check equality to the final claim. These extra messages
+are functions of already disclosed data. Charge an additional
+$(q_{last}+2\log_2 |f_{last}|)/p$ for batching and sumcheck.
+
 | Mode | Physical log degree | $b_0$ | JBR m | Folds | Shrink | Queries | Work | Four-way heights | Budget |
 | --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | ---: |
 | NonZk | 16 | 12 | 4 | 4,5 | 1,1 | 18,15 | 26,24 | 12,11 | 979 |
@@ -710,71 +732,134 @@ independent paired masks and the separate 283 GKR coefficients, subject
 to the existing [privacy limits](security-invariants.md#zero-knowledge).
 The test-only policy changes $b_0$ to 4, queries to 4,3 and work to 8,8.
 
-### Measured cost and the n14 limit
+### Measured Stage A costs
 
 The [production fixtures](../crates/wrapper-core/tests/stage_a_vectors)
-use public input [1,2,3,4] on an Apple M4 Pro. Each row is one run.
-Fresh masks and parallel grinding can change the paths and counts.
-T, L and U count transcript permutations including work checks, leaf
-permutations and distinct parent compressions. Products include squarings
-and constant products outside Poseidon2. GKR includes wiring and fixed
-evaluations. WHIR includes inverse transforms and terminal arithmetic.
+use input [1,2,3,4] on an Apple M4 Pro. T, L and U count transcript
+permutations including work, leaf permutations and distinct parent
+compressions. Products count native field multiplications including
+squares and constant products outside the permutation. Fresh randomness
+and grinding can change the paths. Fast measurements are illustrative.
 
-| Policy | Proof B | T | L | U | Total permutations | GKR products | WHIR products | Fifth powers | Direct cells |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast NonZk | 21,736 | 205 | 30 | 42 | 277 | 4,279 | 22,414 | 33,517 | 60,210 |
-| Fast Zk | 26,968 | 258 | 33 | 50 | 341 | 4,914 | 32,305 | 41,261 | 78,480 |
-| Production NonZk | 72,664 | 211 | 144 | 303 | 658 | 4,279 | 44,843 | 79,618 | 128,740 |
-| Production Zk | 78,904 | 264 | 150 | 315 | 729 | 4,914 | 57,339 | 88,209 | 150,462 |
+| Inner policy | Proof bytes | T | L | U | Permutations | GKR and wiring products | WHIR products | Fifth powers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast NonZk | 22,504 | 175 | 30 | 45 | 250 | 4,279 | 3,284 | 30,250 |
+| Fast Zk | 26,632 | 227 | 33 | 45 | 305 | 4,914 | 6,161 | 36,905 |
+| Production NonZk | 73,720 | 183 | 144 | 308 | 635 | 4,279 | 6,496 | 76,835 |
+| Production Zk | 79,000 | 235 | 150 | 313 | 698 | 4,914 | 9,417 | 84,458 |
 
-Both production proofs have distinct indices within each round. The
-NonZk paths contain $3(303)+2-33=878$ sibling pairs and 768 opened
-fields. The Zk paths contain $3(315)+2-32=915$ sibling pairs and 800
-opened fields. Including two roots and two nonces gives the following
-independent size checks.
+The verifier shares four-bit root tables and inverse twiddles across
+queries. Each butterfly on $a=f(z), b=f(-z)$ at coin $r$ computes
+$((1-r)(a+b)+r(a-b)/z)/2$ at $z^2$. Native verification moves the
+normalization to the end. The terminal evaluation shares common point
+prefixes and folds the sparse wiring interval directly.
 
-- NonZk uses $96+16+8448+24(18+1+128+768)+48(878)=72{,}664$ bytes.
-- Zk uses $96+16+9072+24(18+1+256+800)+48(915)=78{,}904$ bytes.
+The duplex already buffered absorbs across frame boundaries in v1.
+In v2 compact framing and joint independent draws reduce the number of
+permutations, but 12 gate and 78 lookup rounds each need a fresh squeeze
+after a prover message. Caching those coins in advance would change
+Fiat–Shamir dependencies. Folds 3,4 would leave 512 or 1,024 final
+coefficients, exceeding the 256-coefficient bound. The
+[search](../soundcalc/README.md#two-stage-profiles) minimizes fixed
+witness cells over two and three rounds. Both original fold schedules
+remain optimal in that space. Even the compact production fixtures need
+more than 65,536 S-box output cells. An independent lower bound
+rules out n16 throughout this layout family. At log inverse rate $b_i$,
+strict JBR requires at least $1+\lfloor 2(128-w_i)/b_i\rfloor$ draws for
+work $w_i$. Even removing the final size limit and allowing two to four
+iterations, enumerate 7–12 initial rate bits, folds 1–5, halving, even
+index widths and up to 32 draws. Count only the 90 dependent GKR coins,
+the final coefficients at rate six and maximally spread compact paths
+with their leaves. The minima are 564 and 611 permutations respectively,
+or 68,244 and 73,931 fifth powers before other constraints.
 
-One degree-five output cell per S-box costs $8\cdot8+57=121$ cells
-per permutation. The n14 capacity allows only 135 permutations before
-any other work. **The transcript alone exceeds that limit.** Even ignoring
-the transcript, the measured production parent counts exceed it. Direct
-cells add one per non-hash product. A compiled circuit could simplify
-constant products and inversions, and would also need wiring, canonical
-bit decomposition and padding. No complete outer circuit has been sized.
+## Stage B native verifier
 
-The first tree alone rules out a worst-case n14 fit across the search
-space. At $b_0 \le 12$, 17 draws contribute strictly less than
-$17 \cdot 6 + 26 = 128$ bits with a positive JBR gap. At least 18 draws
-are necessary. With $b_0 \ge 7$ and $k_0 \le 5$, the first tree has at
-least nine levels. Spread 18 distinct paths over its top levels. They
-require at least $1+4+16+6\cdot18=129$ parent compressions and 18 leaf
-permutations, or 17,787 fifth powers before later rounds or Fiat–Shamir.
+The [program](../crates/circuit-dsl/src/stage_b.rs) has one n17 witness
+and four virtual columns $(X,A,B,Y)$ with one relation $X^5+AB-Y=0$.
+Use zero product inputs for a fifth power and zero X for quadratic rows.
+Each linear expression references committed cells, with constants multiples
+of slot zero. The PCS opens that slot as one. Zero-pad the row domain.
+The public policy fixes both schedules, adapter ID, key and output.
 
-### Conditional Stage B estimate
+Replay the inner transcript, reductions, lookup, private mask equations,
+fixed polynomials, copy constraints and full WHIR verification. Check
+nonzero values by inverse witnesses. Require each nonce to fit 64 bits.
+Constrain each bit by $b(1-b)=0$ and recompose the field element. Use
+$191-w$ bits for work and 191 for each query sample. Exclude the high
+pair 11 in both cases to enforce the exact work threshold and a unique
+integer below $p-1$ for queries. The circuit accepts first-try query and
+OOD draws only. It rejects a draw in either forbidden OOD set. In the
+exceptional retry case an inner proof may verify natively but require
+regeneration for wrapping.
 
-The [calculator](../soundcalc/soundcalc_wrapper/stages.py) adds the two
-interactive error bounds without assuming independence. For the proposed
-n14 DirectEval NonZk Keccak verifier, use $b_0=12$, m=5, folds 3,4,
-shrink 1,1, queries 18,16 and work 26,24. Replace lookup and quadratic
-gate costs by a single 10-variable degree-six Zerocheck with error budget
-$(2^{14}+10+60+64)/p$. Stage B yields 130.792987 bits. Stage A yields
-129.760048 bits for NonZk and 128.985781 bits for Zk. The corresponding
-unions yield 129.185982 and 128.623178 bits. Separately, two field
-elements have 382 nominal bits, with generic birthday work of
-$\log_2 p=190.584963$ bits. Full Keccak-256 limits the classical generic
-collision estimate to 128 bits. These estimates assume the hash security
-and grinding model and do not establish noninteractive or quantum security.
+The prover expands the compact multiproof into one path per draw. Each
+parent witnesses all eight fields in order. Six products select the two
+active fields from the constrained index bits. Check both against the
+preceding digest, compress once and link both final lanes to the committed
+root. Every index has a fixed number of rows regardless of shared prefixes.
+Consistent paths follow from collision resistance. Compact byte parsing
+and exact consumption occur when assigning the trace. The circuit proves
+existence of authenticated openings and does not take a compact byte string
+as a public input.
 
-Assuming 60 transmitted fields (1,440 B), zero lookup and no additional
-terminal responses, the expected-size model gives 31,741 B for WHIR
-including the root and 33,181 B (32.40 KiB) total. The padded ABI is
-33,348 B for an all-nonzero Pectra floor of 1,354,920 gas and a
-Glamsterdam floor of 2,155,272 gas. Maximum spread gives 34,072 B total,
-34,244 B ABI and floors of 1,390,760 and 2,212,616 gas. These are
-conditional calldata projections. The n14 capacity failure prevents
-claiming these as achieved proof sizes or execution costs.
+| Inner mode | T + L + expanded parents | Fifth powers | Products | Bits | Other cells | Cells | Rows | Spare cells |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 183 + 144 + 381 | 85,668 | 10,096 | 1,415 | 4,373 | 101,552 | 98,080 | 29,520 |
+| Zk | 235 + 150 + 384 | 93,049 | 13,592 | 1,415 | 4,618 | 112,674 | 108,994 | 18,398 |
+
+Other cells cover the unit, proof fields, paths and inverse witnesses.
+Rows include 901 or 938 assertions without a fresh output. The [calculator](../soundcalc/soundcalc_wrapper/stages.py)
+and Rust trace check the two dimensions independently.
+
+### Stage B opening and transport
+
+Use full Keccak-256, NonZk, DirectEval and one tree per iteration.
+The initial context hashes the tag `starkryoshka/stage-b/n17/v1/mini-v2`
+with the inner mode and outer test flag, the 65 public bytes, inner rate
+log as u32be, folds, queries, work and outer root under Init. Run the
+degree-six Zerocheck on 17 variables. Bind its context in
+`stage-b/wiring/v1` and draw `columns` at zero. Combine the four terminal
+values with successive powers starting at one. Absorb that value under
+`direct` at zero after the unit point claim and before WHIR batching.
+
+For the four fixed linear maps $M_i$, row challenge point $z$ and mixing
+coin $a$, the prover derives the functional
+$L=\sum_i a^i M_i^T \mathrm{eq}(z,\cdot)$. The verifier evaluates its
+inner product with the WHIR terminal tensor by running the linear maps
+forward. Replace each witness read at $j$ by
+$\mathrm{eq}(r,j\bmod 1024) f[\lfloor j/1024\rfloor]$ for the ten
+fold coins $r$ and 128 final coefficients $f$. Combine the four row values
+and accumulate with the same row weights. This evaluates the fixed setup
+without a setup commitment or LogUp. It takes linear work in the circuit
+size. Solidity implementation and execution gas for this projection remain
+open.
+
+The [production profile](../soundcalc/params/stage_b_n17_keccak.json)
+uses $b_0=9$, JBR m=7, folds 4,3,3, domain halving, 24,18,16 queries
+and 26,24,24 work. The wire concatenates a 32-byte root, 2,544 bytes for
+$17\cdot6+4$ fields, and the WHIR body. The test profile reduces only
+outer blowup, queries and work to 4, 4/3/2 and 8/8/8 respectively.
+
+| Inner mode | Fast outer bytes | Production WHIR body | Production total bytes | KiB |
+| --- | ---: | ---: | ---: | ---: |
+| NonZk | 13,016 | 50,696 | 53,272 | 52.02 |
+| Zk | 13,048 | 50,280 | 52,856 | 51.62 |
+
+The model estimates 52,775 bytes on average and 54,264 at maximum spread.
+Assuming 164 ABI overhead bytes plus padded proof bytes, expected-size
+all-nonzero Pectra and Glamsterdam floors are 2,139,560 and 3,410,696 gas.
+The corresponding maxima are 2,198,440 and 3,504,904. These are calldata
+projections only.
+
+Charge $(17+6\cdot17+3+1)/p$ for row equality, sextic rounds, column
+mixing and unit batching. The outer interactive bound is 129.323109 bits.
+Adding the inner errors (129.760048 or 128.985781 bits) yields 128.525100
+or 128.144608 bits without an independence assumption. Generic classical
+collision work is separately limited by Keccak to 128 bits, with
+$\log_2 p=190.584963$ bits for the two-field digest. The estimates assume
+the hash and grinding model. They do not establish quantum security,
+noninteractive security or privacy for arbitrary inner witnesses.
 
 ## Milestones
 
@@ -791,6 +876,6 @@ claiming these as achieved proof sizes or execution costs.
   $N$. Proceed only with a documented fit at $2^{16}$ or $2^{17}$. Missing
   counts or a larger circuit block implementation until the design is resized
   and the security budget rechecked.
-- **Two-stage micro-wrap.** Stage A is implemented. Revisit the
-  [outer circuit capacity](#measured-cost-and-the-n14-limit) and rerun the
-  composition and calldata calculations before selecting a Stage B schedule.
+- **Two-stage micro-wrap.** Rust and Wasm verify both production policies
+  with the [n17 circuit](#stage-b-native-verifier). Measure the outer EVM
+  projection and PCS before claiming an L1 execution budget.

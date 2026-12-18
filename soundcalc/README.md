@@ -12,7 +12,7 @@ python3 -m soundcalc_wrapper.codegen
 python3 -m soundcalc_wrapper.codegen --check
 ```
 
-The search prints both Stage B schedules without changing files. Code generation
+The standalone search prints both legacy n14 comparison schedules without changing files. Code generation
 reads the reviewed JSON files. Rust uses byte arrays and Solidity uses packed
 `bytes` constants with one byte per round in chronological order. Only Rust
 unit tests can access the `fast` module. A production caller cannot override
@@ -21,13 +21,16 @@ the verifier's minimum security level or hash width.
 ## Two-stage profiles
 
 The report checks both modes of `params/stage_a_n16_poseidon2.json` against
-`params/stage_b_n14_keccak.json`. The [specification](../docs/phase0-spec.md#stage-a-inner-wrapper)
-gives the measured counts, capacity failure and the conditional Stage B
-transport assumptions. Code generation also verifies the Poseidon2
-parameters and emits the Grain keys and both Rust Stage A schedules.
+`params/stage_b_n17_keccak.json`. The [specification](../docs/phase0-spec.md#stage-a-inner-wrapper)
+gives measured counts and Stage B proof sizes. The single-tree outer
+uses one degree-six Zerocheck, four terminal responses and no lookup.
+The inner budget includes a final batch of shifts and the residual
+quadratic sumcheck. Code generation also verifies the Poseidon2
+parameters and emits the Grain keys and all three Rust schedules.
 
-`stages.search` minimizes the total number of permutations for maximally
-spread paths without rejection retries. Pytest compares its result with
+`stages.search` minimizes fixed witness cells, including full paths per draw,
+bit decompositions, products, proof fields and fifth powers. The separate
+compact replay estimate uses maximal path spread without retries. Pytest compares its result with
 both pinned profiles. It searches two or three rounds with $7 \le b_0
 \le 12$, one shared multiplicity from 1 to 32, folds from 1 to 5, domain
 halving, even index widths, at most 32 draws per round and at most 256
@@ -99,7 +102,7 @@ Expected sizes use independent uniform draws with replacement and round
 sibling bits up per tree, then the total to bytes. Worst sizes maximize the
 sibling sum over spread paths. Level-9 savings compare against a full setup tree.
 
-The Stage B search minimizes worst dual bytes among passing, floor-absorbed
+The standalone n14 comparison search minimizes worst dual bytes among passing, floor-absorbed
 schedules, breaking ties by expected bytes and then union error. It checks
 $b_0\in\{10,12\}$, two to five iterations, $k_i\in[2,5]$, final log degree
 4–7, $\Delta_i\in\{1,2\}$ (last fixed at 1), one shared multiplicity 1–32,

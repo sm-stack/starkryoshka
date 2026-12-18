@@ -5,6 +5,8 @@ type Result<T> = core::result::Result<T, TranscriptError>;
 
 /// A protocol suite with a fixed transcript representation.
 pub trait Suite: Sized {
+    /// Stage A v2 batches independent coins and binds fixed gate tables by digest.
+    const COMPACT: bool = false;
     /// Full commitment and context.
     type Digest: Copy + Default + Eq;
     /// Fiat–Shamir implementation.

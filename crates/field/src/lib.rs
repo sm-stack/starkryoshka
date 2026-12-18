@@ -92,7 +92,8 @@ impl fmt::Debug for Proth191 {
 
 impl Proth191 {
     // R mod p is even, so dividing its integer representative by two is exact.
-    const HALF: Self = Self([u64::MAX, u64::MAX, 0x1fff_ffff_ffff_ffff]);
+    /// Inverse of two.
+    pub const HALF: Self = Self([u64::MAX, u64::MAX, 0x1fff_ffff_ffff_ffff]);
     /// Additive identity.
     pub const ZERO: Self = Self([0; 3]);
     /// Multiplicative identity.

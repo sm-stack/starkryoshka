@@ -13,7 +13,7 @@ from .whir_jbr import WHIR, ExplicitBounds, JohnsonBoundRegime, WHIRConfig, inte
 PACKAGE = Path(__file__).resolve().parent
 PARAMS = PACKAGE / "params" if (PACKAGE / "params").is_dir() else PACKAGE.parent / "params"
 STAGE_A = "stage_a_n16_poseidon2.json"
-STAGE_B = "stage_b_n14_keccak.json"
+STAGE_B = "stage_b_n17_keccak.json"
 DEGREES = (14, 16, 18, 20)
 LIMIT = Fraction(1, 2**128)
 
