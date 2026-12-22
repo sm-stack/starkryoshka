@@ -1,11 +1,11 @@
-"""Check v2 schedules and generate G1 permutation constants."""
+"""Generate checked production-only parameters into both verifier trees."""
 
 import argparse
 import sys
 from dataclasses import replace
 from pathlib import Path
 
-from . import poseidon2, stages
+from . import poseidon2, projection, stages
 from .profiles import DEGREES, analyze, load_profiles, verify
 from .zk import zk_dof_requirement
 
@@ -95,7 +95,7 @@ def generate(check=False):
     profiles = load_profiles()
     # Verify the alternative too, but emit only the selected profiles.
     verify(profiles["comparison/n14_b10.json"])
-    render(
+    outputs = render(
         [profiles[f"n{n}_128bit_jbr.json"] for n in DEGREES],
         test_only=profiles["fast_test_only.json"],
     )
@@ -104,15 +104,42 @@ def generate(check=False):
         inner = stages.stage_a(profile, mode == "Zk")
         for candidate in [b, *stages.gpu_profiles()]:
             stages.compose(inner, stages.stage_b(candidate, gpu=candidate != b))
-    # Downstream verifier generators must wait for the native G2 layout.
-    outputs = {ROOT / "crates/field/src/poseidon2_keys.rs": poseidon2.rust_keys()}
+    outer = stages.stage_b(b).whir.config
+    maps = projection.generate([stages.ACTIVE[m] for m in stages.MODES], check)
+    sol = outputs[SOLIDITY].removesuffix("}\n")
+    sol += f"""
+    uint32 internal constant B_LOG_DEGREE = {b.log_degree};
+    uint32 internal constant B_LOG_INV_RATE = {b.log_inv_rate};
+    bytes internal constant B_FOLDS = hex"{bytes(b.folding_factors).hex()}";
+    bytes internal constant B_SHRINK = hex"{bytes(b.domain_shrink).hex()}";
+    bytes internal constant B_QUERIES = hex"{bytes(b.num_queries).hex()}";
+    bytes internal constant B_WORK = hex"{bytes(b.grinding_bits_queries).hex()}";
+    bytes internal constant B_OODS = hex"{bytes(outer.num_ood_samples).hex()}";
+"""
+    for mode, (_, root, pages, words) in zip(stages.MODES, maps, strict=True):
+        p = modes[mode]
+        name = mode.upper()
+        sol += f"    uint256 internal constant B_{name}_BLOCKS = {stages.ACTIVE[mode]};\n"
+        frame = p.log_inv_rate.to_bytes(4, "big")
+        for xs in (p.folding_factors, p.num_queries, p.grinding_bits_queries):
+            frame += len(xs).to_bytes(4, "big") + bytes(xs)
+        sol += f'    bytes internal constant A_{name} = hex"{frame.hex()}";\n'
+        sol += f"    uint256 internal constant B_{name}_PAGES = {pages};\n"
+        sol += f"    uint256 internal constant B_{name}_WORDS = {words};\n"
+        sol += f"    bytes32 internal constant B_{name} = 0x{root};\n"
+    outputs[SOLIDITY] = sol + "}\n"
+    outputs[ROOT / "crates/field/src/poseidon2_keys.rs"] = poseidon2.rust_keys()
+    outputs[ROOT / "crates/wrapper-core/src/stage_a/generated.rs"] = (
+        stages.rust_params()
+    )
     for path, source in outputs.items():
         if check:
             if not path.exists() or path.read_bytes() != source.encode():
                 raise ValueError(f"stale generated parameters: {path}")
         else:
             path.write_text(source)
-        print(f"{'Checked' if check else 'Generated'} {path.relative_to(ROOT)}")
+        name = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        print(f"{'Checked' if check else 'Generated'} {name}")
 
 
 def main():

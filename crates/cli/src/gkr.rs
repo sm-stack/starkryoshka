@@ -1,5 +1,6 @@
 //! Frozen parity fixtures. Private proofs always use fresh OS randomness.
-use super::{Fixture, Fp, K, Result, WrapMode, field_word, fs};
+use super::{Fixture, K, Result, WrapMode, ext_words, fs};
+use starkryoshka_field::Ef;
 use starkryoshka_gkr::{
     Config, GkrVerifier, Reduction,
     zerocheck::{Gates, ONE, Term},
@@ -27,13 +28,13 @@ pub(super) fn gates() -> Gates<'static> {
                 gate: 0,
                 left: 0,
                 right: 1,
-                coefficient: Fp::ONE,
+                coefficient: Ef::ONE,
             },
             Term {
                 gate: 0,
                 left: 2,
                 right: ONE,
-                coefficient: Fp::MINUS_ONE,
+                coefficient: Ef::MINUS_ONE,
             },
         ],
     }
@@ -46,19 +47,19 @@ fn quintic() -> Gates<'static> {
                 gate: 0,
                 left: 0,
                 right: starkryoshka_gkr::zerocheck::POWER5,
-                coefficient: Fp::ONE,
+                coefficient: Ef::ONE,
             },
             Term {
                 gate: 0,
                 left: 0,
                 right: 1,
-                coefficient: Fp::ONE,
+                coefficient: Ef::ONE,
             },
             Term {
                 gate: 0,
                 left: 2,
                 right: ONE,
-                coefficient: Fp::MINUS_ONE,
+                coefficient: Ef::MINUS_ONE,
             },
         ],
     }
@@ -77,7 +78,7 @@ fn check(c: Config, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         _ => V::verify_sumcheck(
             c,
             if name == "two" { 2 } else { 3 },
-            Fp::from_u64(2_147_450_880),
+            Ef::from_u64(2_147_450_880),
             bytes,
         )?,
     };
@@ -85,16 +86,28 @@ fn check(c: Config, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         r.context,
         if let Some(m) = &r.mask {
             use starkryoshka_transcript::{Domain, Hasher};
-            let l = m.claim(0);
-            let packed: Vec<u8> = l.weights.iter().flat_map(|x| field_word(*x)).collect();
-            K::hash(Domain::Init, &[&packed, &field_word(l.value)])?
+            let mut weights = vec![Ef::ZERO; m.slots()];
+            let l = m.claim(0, &mut weights)?;
+            let packed: Vec<u8> = l
+                .weights
+                .iter()
+                .flat_map(|&x| ext_words(x))
+                .flatten()
+                .collect();
+            K::hash(Domain::Init, &[&packed, ext_words(l.value).as_flattened()])?
         } else {
             [0; 32]
         },
     ];
-    out.extend(r.point().iter().chain(r.values()).copied().map(field_word));
+    out.extend(
+        r.point()
+            .iter()
+            .chain(r.values())
+            .copied()
+            .flat_map(ext_words),
+    );
     if let (Some(x), Some([p, q])) = (r.selector, r.fraction) {
-        out.extend([x, p, q].map(field_word));
+        out.extend([x, p, q].into_iter().flat_map(ext_words));
     }
     println!("GKR {name} {:?} verified ({} bytes)", c.mode, bytes.len());
     Ok(out.concat())
@@ -120,9 +133,10 @@ pub fn verify_all() -> Result<()> {
 #[cfg(feature = "prover")]
 pub fn emit() -> Result<()> {
     use super::encoded;
+    use starkryoshka_field::Fp;
     use starkryoshka_gkr::{Statement, logup, sumcheck, zerocheck};
-    let table: Vec<_> = (0..65536).map(Fp::from_u64).collect();
-    let ones = vec![Fp::ONE; 65536];
+    let table: Vec<_> = (0..65536).map(Ef::from_u64).collect();
+    let ones = vec![Ef::ONE; 65536];
     let query: Vec<_> = table.iter().copied().rev().collect();
     let product: Vec<_> = table.iter().zip(&query).map(|(&x, &y)| x * y).collect();
     let fifth: Vec<_> = table
@@ -130,7 +144,7 @@ pub fn emit() -> Result<()> {
         .zip(&product)
         .map(|(x, &p)| x.pow_u64(5) + p)
         .collect();
-    let sum = Fp::from_u64(2_147_450_880);
+    let sum = Ef::from_u64(2_147_450_880);
     for private in [false, true] {
         let mut fixture = Fixture::new();
         let c = config(private);

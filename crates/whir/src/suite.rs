@@ -2,7 +2,7 @@
 #[cfg(feature = "prover")]
 use super::Proof;
 use super::{
-    Digest, Error, Fp, Hasher, Result, SETUP, Statement, WhirParams,
+    Digest, Ef, Error, Fp, Hasher, Result, SETUP, Statement, WhirParams,
     verifier::{Reader, Tree, sibling_count},
 };
 #[cfg(feature = "prover")]
@@ -13,7 +13,7 @@ use starkryoshka_merkle::{
 use starkryoshka_transcript::{
     Domain, Transcript,
     poseidon2::{self, Poseidon2, StageATranscript},
-    protocol::{Coins, Suite},
+    protocol::Suite,
 };
 
 pub trait Backend: Suite<Digest: Send + Sync> {
@@ -31,7 +31,11 @@ pub trait Backend: Suite<Digest: Send + Sync> {
     #[cfg(feature = "prover")]
     type Tree;
     #[cfg(feature = "prover")]
-    fn leaf(id: u8, index: u64, values: &[Fp]) -> Result<Self::Digest>;
+    fn leaf<T: starkryoshka_field::Element>(
+        id: u8,
+        index: u64,
+        values: &[T],
+    ) -> Result<Self::Digest>;
     #[cfg(feature = "prover")]
     fn parent(_id: u8, _depth: u32, _l: Self::Digest, _r: Self::Digest) -> Result<Self::Digest> {
         Err(Error::Params)
@@ -54,7 +58,7 @@ impl<H: Hasher> Backend for H {
         let base = H::hash(
             Domain::Init,
             &[
-                b"whir/v1",
+                b"whir/v2",
                 &s.context,
                 &p.log_degree.to_be_bytes(),
                 &p.log_inv_rate.to_be_bytes(),
@@ -119,15 +123,9 @@ impl<H: Hasher> Backend for H {
     #[cfg(feature = "prover")]
     type Tree = MerkleTree<H>;
     #[cfg(feature = "prover")]
-    fn leaf(id: u8, index: u64, values: &[Fp]) -> Result<Digest> {
-        let mut buf = [0; 24 * super::MAX_BLOCK];
-        for (x, v) in buf.as_chunks_mut::<24>().0.iter_mut().zip(values) {
-            *x = v.to_be_bytes();
-        }
-        Ok(starkryoshka_merkle::hash_leaf::<H>(
-            id,
-            index,
-            &buf[..values.len() * 24],
+    fn leaf<T: starkryoshka_field::Element>(id: u8, index: u64, values: &[T]) -> Result<Digest> {
+        Ok(starkryoshka_merkle::hash_field_leaf::<H, _>(
+            id, index, values,
         )?)
     }
     #[cfg(feature = "prover")]
@@ -160,8 +158,9 @@ impl<H: Hasher> Backend for H {
 
 /// Algebraic WHIR for the Stage A mini-circuit only.
 ///
-/// The enclosing transcript must already bind all points, answers, sparse
-/// coefficients, offsets and their order before deriving the batching coins.
+/// The enclosing transcript must already bind the witness root, all points,
+/// answers, sparse coefficients, offsets and their order before deriving the
+/// batching coins.
 /// Do not use this backend for externally supplied claims.
 pub struct StageA;
 impl Suite for StageA {
@@ -175,28 +174,40 @@ impl Suite for StageA {
     ) -> core::result::Result<Self::Channel, starkryoshka_transcript::TranscriptError> {
         Poseidon2::session(mode, base, kind)
     }
+    fn session_with(
+        mode: u8,
+        base: Self::Digest,
+        kind: &[u8],
+        params: &[u8],
+    ) -> core::result::Result<Self::Channel, starkryoshka_transcript::TranscriptError> {
+        Poseidon2::session_with(mode, base, kind, params)
+    }
 }
 impl Backend for StageA {
     const ALGEBRAIC: bool = true;
     fn channel(p: WhirParams, s: Statement<Self::Digest>) -> Result<StageATranscript> {
-        // Stage A only. The enclosing GKR context must already bind every
-        // point, answer and linear functional before this reduction.
-        let mut t = Self::session(p.wrap_mode as u8, s.context, b"whir/stage-a")?;
-        t.absorb_digest(b"witness", 0, &s.witness_root)?;
-        t.absorb(b"degree", p.log_degree, &p.log_inv_rate.to_be_bytes())?;
-        for (i, k) in p.folding_factors.iter().enumerate() {
-            t.absorb(
-                b"schedule",
-                super::round(i),
-                &[
-                    *k,
-                    p.domain_shrink[i],
-                    p.num_queries[i],
-                    p.grinding_bits_queries[i],
-                ],
-            )?;
+        // Stage A only. The enclosing GKR context must already bind the
+        // root, every point, every answer and the linear functional.
+        let mut params = [0; 2 + 4 * super::MAX_M];
+        params[0] = p.log_degree.to_le_bytes()[0];
+        params[1] = p.log_inv_rate.to_le_bytes()[0];
+        for (i, dst) in params[2..].as_chunks_mut::<4>().0[..p.rounds()]
+            .iter_mut()
+            .enumerate()
+        {
+            *dst = [
+                p.folding_factors[i],
+                p.domain_shrink[i],
+                p.num_queries[i],
+                p.grinding_bits_queries[i],
+            ];
         }
-        Ok(t)
+        Ok(Self::session_with(
+            p.wrap_mode as u8,
+            s.context,
+            b"whir/a",
+            &params[..2 + 4 * p.rounds()],
+        )?)
     }
     fn read_root(input: &mut Reader) -> Result<Self::Digest> {
         poseidon2::decode(&input.word()?).ok_or(Error::Encoding)
@@ -212,9 +223,17 @@ impl Backend for StageA {
         _: Option<&[Self::Digest]>,
     ) -> Result<()> {
         let mut leaves = [Self::Digest::default(); super::MAX_Q];
-        let mut values = [Fp::ZERO; super::MAX_BLOCK];
+        let mut values = [Ef::ZERO; super::MAX_BLOCK];
         for ((dst, &index), &bytes) in leaves.iter_mut().zip(indices).zip(opened) {
             let mut r = Reader(bytes);
+            if tree.id == 0 {
+                let mut base = [Fp::ZERO; super::MAX_BLOCK];
+                for x in &mut base[..tree.width] {
+                    *x = r.base()?;
+                }
+                *dst = quaternary::leaf(tree.id, index, &base[..tree.width])?;
+                continue;
+            }
             for x in &mut values[..tree.width] {
                 *x = r.field()?;
             }
@@ -230,7 +249,7 @@ impl Backend for StageA {
             count += 4 * parents - children;
             children = parents;
         }
-        let siblings = input.take(count * 48)?.as_chunks::<48>().0;
+        let siblings = input.take(count * 32)?.as_chunks::<32>().0;
         quaternary::Tree {
             id: tree.id,
             height: tree.height / 2,
@@ -247,7 +266,11 @@ impl Backend for StageA {
     #[cfg(feature = "prover")]
     type Tree = quaternary::Poseidon2Merkle4;
     #[cfg(feature = "prover")]
-    fn leaf(id: u8, index: u64, values: &[Fp]) -> Result<Self::Digest> {
+    fn leaf<T: starkryoshka_field::Element>(
+        id: u8,
+        index: u64,
+        values: &[T],
+    ) -> Result<Self::Digest> {
         Ok(quaternary::leaf(id, index, values)?)
     }
     #[cfg(feature = "prover")]

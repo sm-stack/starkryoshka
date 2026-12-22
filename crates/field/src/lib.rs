@@ -15,6 +15,8 @@ mod tests;
 use core::fmt;
 pub use ntt::*;
 
+/// First invalid big-endian base word.
+pub const MODULUS_BE_BYTES: [u8; 8] = MODULUS.to_be_bytes();
 /// Prime characteristic.
 pub const MODULUS: u64 = 0xffff_ffff_0000_0001;
 /// Bytes per canonical base element.
@@ -102,6 +104,20 @@ impl Fp {
 }
 
 impl Ef {
+    /// Two.
+    pub const TWO: Self = Self::from_base(Fp::TWO);
+    /// Negative one.
+    pub const MINUS_ONE: Self = Self::from_base(Fp::MINUS_ONE);
+    /// Inverse of two.
+    pub const HALF: Self = Self::from_base(Fp::HALF);
+    /// Embedded base generator.
+    pub const BASE_GENERATOR: Self = Self::from_base(Fp::PRIMITIVE_ROOT);
+    /// Embed an integer.
+    #[must_use]
+    pub const fn from_u64(x: u64) -> Self {
+        Self::from_base(Fp::from_u64(x))
+    }
+
     /// Embed a constant.
     #[must_use]
     pub const fn from_base(x: Fp) -> Self {
@@ -125,7 +141,23 @@ impl Ef {
 }
 macro_rules! common {
     ($t:ty,$zero:expr,$one:expr) => {
+        impl core::iter::Sum for $t {
+            fn sum<I: Iterator<Item = Self>>(i: I) -> Self {
+                i.fold(Self::ZERO, core::ops::Add::add)
+            }
+        }
+        impl core::iter::Product for $t {
+            fn product<I: Iterator<Item = Self>>(i: I) -> Self {
+                i.fold(Self::ONE, core::ops::Mul::mul)
+            }
+        }
         impl $t {
+            /// Double this element.
+            #[must_use]
+            pub fn double(self) -> Self {
+                self + self
+            }
+
             /// Additive identity.
             pub const ZERO: Self = $zero;
             /// Multiplicative identity.

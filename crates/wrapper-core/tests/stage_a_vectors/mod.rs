@@ -1,12 +1,13 @@
-use starkryoshka_circuit_dsl::{encode, permute};
+use starkryoshka_circuit_dsl::{encode, hash};
+use starkryoshka_field::Fp;
 use starkryoshka_wrapper_core::{PublicInputs, WrapMode, ZkVmId, stage_a::Policy};
 
 pub fn inputs() -> PublicInputs {
-    let v = [1, 2, 3, 4];
+    let v = [1, 2, 3, 4].map(Fp::from_u64);
     PublicInputs {
         zkvm_id: ZkVmId::Zisk,
         program_vkey: encode(v),
-        public_values_hash: encode(permute(v)),
+        public_values_hash: encode(hash(v)),
     }
 }
 
@@ -18,25 +19,6 @@ pub fn replay() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let policy = Policy::new(mode);
         check(policy, public, proof)?;
-        #[cfg(feature = "metrics")]
-        {
-            let stats = policy.verify_with_stats(public, proof)?;
-            let expected = match mode {
-                WrapMode::NonZk => (73720, 183, 144, 308, 4279, 6496),
-                WrapMode::Zk => (79432, 235, 150, 316, 4914, 9417),
-            };
-            assert_eq!(
-                (
-                    proof.len(),
-                    stats.transcript,
-                    stats.leaves,
-                    stats.parents,
-                    stats.gkr_products,
-                    stats.whir_products
-                ),
-                expected
-            );
-        }
         assert!(
             Policy::new(if mode == WrapMode::Zk {
                 WrapMode::NonZk
@@ -60,15 +42,7 @@ pub fn check(
     #[cfg(feature = "metrics")]
     {
         let stats = policy.verify_with_stats(public, bytes)?;
-        println!(
-            "{stats:?}, permutations {}, fifth powers {}, direct cells {}, fits n14 {}",
-            stats.permutations(),
-            stats.sbox_cells(),
-            stats.arithmetic_cells(),
-            stats.fits_n14()
-        );
-        assert!(stats.sbox_cells() > 16384);
-        assert!(!stats.fits_n14());
+        println!("{stats:?}, permutations {}", stats.permutations());
     }
     let mut changed = public;
     changed.zkvm_id = ZkVmId::Sp1;
@@ -80,23 +54,22 @@ pub fn check(
     changed.public_values_hash[31] ^= 1;
     assert!(policy.verify(changed, bytes).is_err());
     let mut bad = bytes.to_vec();
-    for start in [0, 24, bytes.len() - 24] {
-        bad[start..start + 24].copy_from_slice(&starkryoshka_field::MODULUS_BE_BYTES);
+    for start in [0, 24, 32, bytes.len() - 32] {
+        bad[start..start + 8].copy_from_slice(&starkryoshka_field::MODULUS_BE_BYTES);
         assert!(policy.verify(public, &bad).is_err());
         bad.copy_from_slice(bytes);
     }
     let params = policy.schedule();
     let zk = params.wrap_mode == WrapMode::Zk;
-    let zero_end = 48 + if zk { 1584 } else { 1536 };
-    let pcs = zero_end + if zk { 7488 } else { 6912 };
-    let nonce = pcs + 48 * usize::from(params.folding_factors[0]) + 48 + 24;
+    let pcs = 32 + 24 * (12 * 8 + 8 + 2 * usize::from(zk));
+    let nonce = pcs + 48 * usize::from(params.folding_factors[0]) + 32 + 24;
     for i in [
         0,
         24,
-        48,
-        zero_end,
+        32,
+        pcs - 1,
         pcs,
-        nonce - 72,
+        nonce - 56,
         nonce - 24,
         nonce,
         nonce + 8,

@@ -1,6 +1,7 @@
 //! Generate and replay complete mini-circuit proofs.
 use super::{Digest, Fixture, Result, WrapMode, fs, words};
-use starkryoshka_circuit_dsl::{encode, permute};
+use starkryoshka_circuit_dsl::{encode, hash};
+use starkryoshka_field::Fp;
 use starkryoshka_wrapper_core::{
     PublicInputs, SetupMode, ZkVmId,
     mini::{Fixed, Policy},
@@ -11,11 +12,11 @@ use std::{
 };
 const CASES: [&str; 4] = ["direct", "direct-zk", "tree", "tree-zk"];
 fn public() -> PublicInputs {
-    let input = [1, 0x1234_5678_9abc_def0, 0xfeed_face, 0xffff_ffff_0000_0000];
+    let input = [1, 0x1234_5678_9abc_def0, 0xfeed_face, 0xffff_ffff_0000_0000].map(Fp::from_u64);
     PublicInputs {
         zkvm_id: ZkVmId::Zisk,
         program_vkey: encode(input),
-        public_values_hash: encode(permute(input)),
+        public_values_hash: encode(hash(input)),
     }
 }
 fn params(profile: &str, name: &str) -> Result<(Policy, PathBuf)> {
@@ -72,10 +73,10 @@ fn replay(p: Policy, f: &Fixture) -> Result<()> {
     let start = Instant::now();
     p.verify(public, fixed, &bytes)?;
     let elapsed = start.elapsed();
-    let (a, b) = p.lengths();
+    let zero = p.zero_len();
     println!(
-        "verified {elapsed:?}, 32 + {a} + {b} + {} = {} B",
-        bytes.len() - 32 - a - b,
+        "verified {elapsed:?}, 32 + {zero} + {} = {} B",
+        bytes.len().saturating_sub(32 + zero),
         bytes.len()
     );
     Ok(())

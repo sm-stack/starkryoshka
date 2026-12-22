@@ -1,5 +1,6 @@
 //! Synthetic 4096-row gate and lookup reductions sharing one production n16 opening.
-use super::{Digest, Fixture, Fp, K, Result, WrapMode, fs, gkr::gates, words};
+use super::{Digest, Fixture, K, Result, WrapMode, fs, gkr::gates, words};
+use starkryoshka_field::Ef;
 use starkryoshka_gkr::{Config, GkrVerifier, Statement};
 use starkryoshka_transcript::Transcript;
 use starkryoshka_whir::{Claim, LinearClaim, Statement as Opening, WhirVerifier};
@@ -23,11 +24,11 @@ fn config(mode: WrapMode, setup: SetupMode, roots: [Digest; 2]) -> Result<Config
 
 struct Inputs {
     context: Digest,
-    weights: Vec<Fp>,
-    value: Fp,
-    points: [Vec<Fp>; 5],
-    values: [Fp; 5],
-    fixed: Fp,
+    weights: Vec<Ef>,
+    value: Ef,
+    points: [Vec<Ef>; 5],
+    values: [Ef; 5],
+    fixed: Ef,
 }
 
 impl Inputs {
@@ -36,7 +37,7 @@ impl Inputs {
         let l = V::verify_logup_gkr(c, lookup)?;
         let len = Statement::Gates(gates()).mask_len(N, c.mode)?
             + Statement::Lookup.mask_len(N, c.mode)?;
-        let mut weights = vec![Fp::ZERO; len];
+        let mut weights = vec![Ef::ZERO; len];
         let batch = V::batch_reductions(
             c.mode,
             &[&z, &l],
@@ -44,10 +45,10 @@ impl Inputs {
             &mut weights,
         )?;
         let context = batch.context;
-        let value = batch.linear.map_or(Fp::ZERO, |m| m.value);
+        let value = batch.linear.map_or(Ef::ZERO, |m| m.value);
         if len == 0 {
             // Exercise public linear claims on five reserved zero slots too.
-            weights.extend((1..=5).map(Fp::from_u64));
+            weights.extend((1..=5).map(Ef::from_u64));
         }
         let points = [
             (z.point(), 0),
@@ -58,7 +59,7 @@ impl Inputs {
         ]
         .map(|(r, col)| {
             let mut point = r.to_vec();
-            point.extend((0..4).map(|j| Fp::from_u64((col >> j) & 1u64)));
+            point.extend((0..4).map(|j| Ef::from_u64((col >> j) & 1u64)));
             point
         });
         let mut fixed = l.values()[1];
@@ -67,11 +68,11 @@ impl Inputs {
                 .point()
                 .iter()
                 .rev()
-                .fold(Fp::ZERO, |v, &r| v.double() + r);
+                .fold(Ef::ZERO, |v, &r| v.double() + r);
             if fixed != identity {
                 return Err("identity table mismatch".into());
             }
-            fixed = Fp::ZERO;
+            fixed = Ef::ZERO;
         }
         let values = [
             z.values()[0],
@@ -93,7 +94,7 @@ impl Inputs {
         core::array::from_fn(|i| Claim {
             point: &self.points[i],
             value: self.values[i],
-            setup: if i == 3 { self.fixed } else { Fp::ZERO },
+            setup: if i == 3 { self.fixed } else { Ef::ZERO },
         })
     }
     fn linear(&self) -> LinearClaim<'_> {
@@ -119,6 +120,7 @@ const CASES: [(&str, WrapMode, SetupMode); 4] = [
 #[cfg(feature = "prover")]
 pub fn emit(filter: Option<&str>) -> Result<()> {
     use super::encoded;
+    use starkryoshka_field::Fp;
     use starkryoshka_gkr::{logup, zerocheck};
     use starkryoshka_whir::Committed;
     if filter.is_some_and(|key| !CASES.iter().any(|case| case.0 == key)) {
@@ -128,6 +130,9 @@ pub fn emit(filter: Option<&str>) -> Result<()> {
     let query: Vec<_> = table.iter().rev().copied().collect();
     let product: Vec<_> = table.iter().zip(&query).map(|(&x, &y)| x * y).collect();
     let ones = vec![Fp::ONE; ROWS];
+    let lift = |v: &[Fp]| -> Vec<Ef> { v.iter().copied().map(Ef::from_base).collect() };
+    let (ext_table, ext_query, ext_product, ext_ones) =
+        (lift(&table), lift(&query), lift(&product), lift(&ones));
     let mut fixed = vec![Fp::ZERO; 16 * ROWS];
     fixed[3 * ROWS..4 * ROWS].copy_from_slice(&table);
     // Nonzero setup on the reserved witness block exercises alpha batching.
@@ -159,8 +164,9 @@ pub fn emit(filter: Option<&str>) -> Result<()> {
         let roots = [witness_root, setup_root];
         let frontier = oracle.frontier()?.unwrap_or_default();
         let c = config(mode, setup, roots)?;
-        let zero = zerocheck::prove::<K>(c, gates(), &[&table, &query, &product], zm)?.encode();
-        let lookup = logup::prove::<K>(c, &ones, &table, &query, lm)?.encode();
+        let zero = zerocheck::prove::<K>(c, gates(), &[&ext_table, &ext_query, &ext_product], zm)?
+            .encode();
+        let lookup = logup::prove::<K>(c, &ext_ones, &ext_table, &ext_query, lm)?.encode();
         let inputs = Inputs::reduce(c, setup, &zero, &lookup)?;
         let proof = oracle
             .prove_batch(inputs.context, &inputs.claims(), Some(inputs.linear()))?

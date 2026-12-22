@@ -1,11 +1,11 @@
 //! Host-side WHIR commitments and compact proof writer.
 use super::{
-    Backend, Claim, Coins, Error, Fp, LinearClaim, Proof, Queries, Result, SETUP, Statement,
+    Backend, Claim, Coins, Ef, Error, Fp, LinearClaim, Proof, Queries, Result, SETUP, Statement,
     WhirParams, base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask,
     sumcheck, tree_id,
 };
 use rayon::prelude::*;
-fn fold(table: &mut Vec<Fp>, coin: Fp) {
+fn fold(table: &mut Vec<Ef>, coin: Ef) {
     for j in 0..table.len() / 2 {
         table[j] = interpolate(table[2 * j], table[2 * j + 1], coin);
     }
@@ -16,11 +16,11 @@ fn fold(table: &mut Vec<Fp>, coin: Fp) {
 ///
 /// # Errors
 /// Fails for an inconsistent dimension.
-pub fn evaluate(table: &[Fp], point: &[Fp]) -> Result<Fp> {
+pub fn evaluate<T: Copy + Into<Ef>>(table: &[T], point: &[Ef]) -> Result<Ef> {
     if !table.len().is_power_of_two() || table.len().trailing_zeros() as usize != point.len() {
         return Err(Error::Claim);
     }
-    let mut values = table.to_vec();
+    let mut values = table.iter().copied().map(Into::into).collect();
     for &coin in point {
         fold(&mut values, coin);
     }
@@ -31,11 +31,14 @@ pub fn evaluate(table: &[Fp], point: &[Fp]) -> Result<Fp> {
 // index j lies in column j % rate, row j / rate.
 // Four consecutive columns form a binary subtree in every row. For
 // large single-tree commitments, hash those two levels before transposing.
-fn commit<H: Backend, const COLUMNS: usize>(
+trait Scalar: starkryoshka_field::Coefficient + Sync + Send + core::ops::Add<Output = Self> {}
+impl Scalar for Fp {}
+impl Scalar for Ef {}
+fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     p: WhirParams,
     i: usize,
     id: u8,
-    table: &[Fp],
+    table: &[T],
 ) -> Result<H::Tree> {
     let size = 1usize.checked_shl(p.domain(i)).ok_or(Error::Params)?;
     let rate = size / table.len();
@@ -47,12 +50,12 @@ fn commit<H: Backend, const COLUMNS: usize>(
     columns.par_chunks_mut(rows).enumerate().try_for_each_init(
         || {
             (
-                vec![Fp::ZERO; table.len()],
+                vec![T::default(); table.len()],
                 vec![H::Digest::default(); if COLUMNS == 4 { rows } else { 0 }],
             )
         },
         |(values, left), (group, roots)| -> Result<()> {
-            let mut payload = [Fp::ZERO; super::MAX_BLOCK];
+            let mut payload = [T::default(); super::MAX_BLOCK];
             for offset in 0..COLUMNS {
                 let col = group * COLUMNS + offset;
                 values.copy_from_slice(table);
@@ -94,10 +97,16 @@ fn commit<H: Backend, const COLUMNS: usize>(
 
 // Reduce modulo X^width - x^width, then evaluate on the tiny coset.
 // This takes one coefficient scan per row instead of width Horner scans.
-fn row_at(table: &[Fp], p: WhirParams, i: usize, index: u64, row: &mut [Fp]) -> Result<()> {
+fn row_at<T: Scalar>(
+    table: &[T],
+    p: WhirParams,
+    i: usize,
+    index: u64,
+    row: &mut [T],
+) -> Result<()> {
     let x = base_point(p, i, index)?;
     let jump = x.pow_u64(row.len() as u64);
-    row.fill(Fp::ZERO);
+    row.fill(T::default());
     for chunk in table.rchunks_exact(row.len()) {
         for (dst, &v) in row.iter_mut().zip(chunk) {
             *dst = *dst * jump + v;
@@ -114,18 +123,18 @@ enum Storage {
     Dense,
 }
 
-struct Oracle<H: Backend> {
-    table: Vec<Fp>,
+struct Oracle<H: Backend, T: Scalar> {
+    table: Vec<T>,
     tree: H::Tree,
     storage: Storage,
 }
-impl<H: Backend> Oracle<H> {
-    fn new(p: WhirParams, i: usize, id: u8, table: Vec<Fp>, storage: Storage) -> Result<Self> {
+impl<H: Backend, T: Scalar> Oracle<H, T> {
+    fn new(p: WhirParams, i: usize, id: u8, table: Vec<T>, storage: Storage) -> Result<Self> {
         let tree = match storage {
-            Storage::Full => commit::<H, 1>(p, i, id, &table)?,
-            Storage::Pruned => commit::<H, 4>(p, i, id, &table)?,
+            Storage::Full => commit::<H, T, 1>(p, i, id, &table)?,
+            Storage::Pruned => commit::<H, T, 4>(p, i, id, &table)?,
             #[cfg(test)]
-            Storage::Dense => dense::<H>(p, i, &table)?,
+            Storage::Dense => dense::<H, T>(p, i, &table)?,
         };
         Ok(Self {
             table,
@@ -141,12 +150,14 @@ impl<H: Backend> Oracle<H> {
         stop: u32,
         out: &mut Proof,
     ) -> Result<()> {
-        let mut buf = [Fp::ZERO; super::MAX_BLOCK];
+        let mut buf = [T::default(); super::MAX_BLOCK];
         let row = &mut buf[..1 << p.k(i)];
         for &index in indices {
             row_at(&self.table, p, i, index, row)?;
             for &v in row.iter() {
-                out.field(v);
+                for x in v.coefficients() {
+                    out.0.extend(x.to_be_bytes());
+                }
             }
         }
         if !matches!(self.storage, Storage::Pruned) {
@@ -185,9 +196,9 @@ impl<H: Backend> Oracle<H> {
 }
 
 #[cfg(test)]
-fn dense<H: Backend>(p: WhirParams, i: usize, table: &[Fp]) -> Result<H::Tree> {
+fn dense<H: Backend, T: Scalar>(p: WhirParams, i: usize, table: &[T]) -> Result<H::Tree> {
     let mut values = table.to_vec();
-    values.resize(1 << p.domain(i), Fp::ZERO);
+    values.resize(1 << p.domain(i), T::default());
     starkryoshka_field::coset_ntt_in_place(&mut values, Fp::COSET_SHIFT)
         .map_err(|_| Error::Params)?;
     let n = values.len() >> p.k(i);
@@ -202,17 +213,17 @@ fn dense<H: Backend>(p: WhirParams, i: usize, table: &[Fp]) -> Result<H::Tree> {
 /// A single-use commitment. Consuming it prevents reusing masks across openings.
 pub struct Committed<'a, H: Backend> {
     params: WhirParams<'a>,
-    witness: Oracle<H>,
-    setup: Option<Oracle<H>>,
+    witness: Oracle<H, Fp>,
+    setup: Option<Oracle<H, Fp>>,
 }
 
-fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Fp) -> Vec<Fp> {
-    let mut weights = vec![Fp::ZERO; 1 << p.log_degree];
+fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Ef) -> Vec<Ef> {
+    let mut weights = vec![Ef::ZERO; 1 << p.log_degree];
     if let Some(l) = s.linear {
         weights[l.offset..l.offset + l.weights.len()].copy_from_slice(l.weights);
     }
     for claim in s.claims.iter().rev() {
-        let mut eq = vec![Fp::ONE];
+        let mut eq = vec![Ef::ONE];
         for &z in claim.point {
             let len = eq.len();
             for j in 0..len {
@@ -227,12 +238,12 @@ fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Fp) -> Vec<Fp> {
     }
     if p.zk() {
         // Lift once, using the absolute logical index even for sparse terms.
-        let mut factor = Fp::ONE;
+        let mut factor = Ef::ONE;
         return weights
             .into_iter()
             .flat_map(|e| {
                 let pair = [e, -factor * e];
-                factor *= Fp::PRIMITIVE_ROOT;
+                factor *= Ef::BASE_GENERATOR;
                 pair
             })
             .collect();
@@ -240,8 +251,8 @@ fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Fp) -> Vec<Fp> {
     weights
 }
 
-fn messages(table: &[Fp], weights: &[Fp]) -> [Fp; 2] {
-    let mut result = [Fp::ZERO; 2];
+fn messages(table: &[Ef], weights: &[Ef]) -> [Ef; 2] {
+    let mut result = [Ef::ZERO; 2];
     for (a, b) in table
         .as_chunks::<2>()
         .0
@@ -338,8 +349,14 @@ impl<'a, H: Backend> Committed<'a, H> {
         self.prove_batch(context, claims, None)
     }
 
-    fn combined_table(&self, alpha: Fp) -> Vec<Fp> {
-        let mut table = self.witness.table.clone();
+    fn combined_table(&self, alpha: Ef) -> Vec<Ef> {
+        let mut table: Vec<_> = self
+            .witness
+            .table
+            .iter()
+            .copied()
+            .map(Ef::from_base)
+            .collect();
         if let Some(setup) = &self.setup {
             for (v, &fixed) in table.iter_mut().zip(&setup.table) {
                 *v += alpha * fixed;
@@ -348,7 +365,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         table
     }
 
-    fn setup_inner(&self, linear: Option<LinearClaim>) -> Result<Option<Fp>> {
+    fn setup_inner(&self, linear: Option<LinearClaim>) -> Result<Option<Ef>> {
         let (Some(l), Some(setup)) = (linear, &self.setup) else {
             return Ok(None);
         };
@@ -362,7 +379,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                 .iter()
                 .step_by(stride)
                 .zip(l.weights)
-                .map(|(&x, &w)| x * w)
+                .map(|(&x, &w)| w * x)
                 .sum(),
         ))
     }
@@ -384,7 +401,7 @@ impl<'a, H: Backend> Committed<'a, H> {
     /// The verifier must independently derive the functional from the context.
     /// # Errors
     /// Rejects mismatched dimensions, false relations and private or dual profiles.
-    pub fn prove_direct(self, context: H::Digest, weights: &[Fp], value: Fp) -> Result<Proof> {
+    pub fn prove_direct(self, context: H::Digest, weights: &[Ef], value: Ef) -> Result<Proof> {
         self.prove_direct_prefix(context, weights, value, None)
     }
 
@@ -395,18 +412,18 @@ impl<'a, H: Backend> Committed<'a, H> {
     pub fn prove_direct_prefix(
         self,
         context: H::Digest,
-        weights: &[Fp],
-        value: Fp,
+        weights: &[Ef],
+        value: Ef,
         prefix: Option<usize>,
     ) -> Result<Proof> {
-        let point = [Fp::ZERO; super::MAX_N];
+        let point = [Ef::ZERO; super::MAX_N];
         if weights.len() != self.witness.table.len() {
             return Err(Error::Claim);
         }
         let claims = [Claim {
             point: &point[..self.params.log_degree as usize],
-            value: Fp::ONE,
-            setup: Fp::ZERO,
+            value: Ef::ONE,
+            setup: Ef::ZERO,
         }];
         self.open_batch(context, &claims, None, Some((weights, value, prefix)))
     }
@@ -419,7 +436,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         context: H::Digest,
         claims: &[Claim],
         linear: Option<LinearClaim>,
-        direct: Option<(&[Fp], Fp, Option<usize>)>,
+        direct: Option<(&[Ef], Ef, Option<usize>)>,
     ) -> Result<Proof> {
         let p = self.params;
         let (witness_root, setup_root) = self.roots();
@@ -433,14 +450,16 @@ impl<'a, H: Backend> Committed<'a, H> {
         let fixed = self.setup_inner(linear)?;
         let mut st = super::initialize::<H>(p, statement, fixed, direct.map(|(_, v, _)| v))?;
         let mut table = self.combined_table(st.alpha);
-        let mut oracle = self.witness;
+        let storage = self.witness.storage;
+        let mut first = Some(self.witness);
+        let mut oracle: Option<Oracle<H, Ef>> = None;
         let mut weight = weights(p, statement, st.beta);
         if let Some((w, _, _)) = direct {
             for (dst, &v) in weight.iter_mut().zip(w) {
                 *dst += st.beta * v;
             }
         }
-        if table.iter().zip(&weight).map(|(&x, &y)| x * y).sum::<Fp>() != st.claim {
+        if table.iter().zip(&weight).map(|(&x, &y)| x * y).sum::<Ef>() != st.claim {
             return Err(Error::Claim);
         }
         let mut out = Proof(Vec::new());
@@ -469,7 +488,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             let mut next = None;
             if last {
                 let len = direct.and_then(|d| d.2).unwrap_or(table.len());
-                if len == 0 || len > table.len() || table[len..].iter().any(|&v| v != Fp::ZERO) {
+                if len == 0 || len > table.len() || table[len..].iter().any(|&v| v != Ef::ZERO) {
                     return Err(Error::Claim);
                 }
                 for &value in &table[..len] {
@@ -481,7 +500,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                 }
             } else {
                 let committed =
-                    Oracle::<H>::new(p, i + 1, tree_id(i + 1), table.clone(), oracle.storage)?;
+                    Oracle::<H, Ef>::new(p, i + 1, tree_id(i + 1), table.clone(), storage)?;
                 let digest = H::root(&committed.tree);
                 H::write_root(&mut out, digest);
                 st.t.absorb_digest(b"root", round(i + 1), &digest)?;
@@ -498,7 +517,17 @@ impl<'a, H: Backend> Committed<'a, H> {
             let nonce = st.t.grind(round(i), p.grinding_bits_queries[i].into())?;
             out.0.extend(nonce.to_be_bytes());
             let queries = Queries::sample(&mut st.t, p, i)?;
-            oracle.open(p, i, queries.indices(), 0, &mut out)?;
+            if i == 0 {
+                first
+                    .take()
+                    .ok_or(Error::Params)?
+                    .open(p, i, queries.indices(), 0, &mut out)?;
+            } else {
+                oracle
+                    .take()
+                    .ok_or(Error::Params)?
+                    .open(p, i, queries.indices(), 0, &mut out)?;
+            }
             if i == 0
                 && let Some(setup) = &self.setup
             {
@@ -510,13 +539,13 @@ impl<'a, H: Backend> Committed<'a, H> {
                 }
             }
             if let Some(committed) = next {
-                oracle = committed;
+                oracle = Some(committed);
             } else if !H::ALGEBRAIC {
                 continue;
             }
             let mut answers = Vec::new();
             for &index in &queries.draws[..queries.count] {
-                let point = base_point(p, i, index)?.pow_u64(1 << p.k(i));
+                let point = Ef::from_base(base_point(p, i, index)?.pow_u64(1 << p.k(i)));
                 let value = horner(&table, point);
                 constraints.push((point, value));
                 answers.push(value);
@@ -537,8 +566,8 @@ impl<'a, H: Backend> Committed<'a, H> {
     }
 }
 
-fn combine(claim: &mut Fp, weight: &mut [Fp], gamma: Fp, constraints: Vec<(Fp, Fp)>) {
-    let mut power = Fp::ONE;
+fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, Ef)>) {
+    let mut power = Ef::ONE;
     for (point, value) in constraints {
         power *= gamma;
         *claim += power * value;
@@ -554,8 +583,8 @@ fn finish<H: Backend>(
     st: &mut super::Start<H>,
     out: &mut Proof,
     mut used: u32,
-    table: &mut Vec<Fp>,
-    weight: &mut Vec<Fp>,
+    table: &mut Vec<Ef>,
+    weight: &mut Vec<Ef>,
 ) -> Result<()> {
     while table.len() > 1 {
         let msg = messages(table, weight);
@@ -593,14 +622,14 @@ fn streaming_matches_dense_ntt() -> Result<()> {
         min_zk_blinding_dof: 0,
     };
     let table: Vec<_> = (1..=4096).map(Fp::from_u64).collect();
-    let point = [Fp::from_u64(7); 12];
+    let point = [Ef::from_u64(7); 12];
     let claims = [Claim {
         point: &point,
         value: evaluate(&table, &point)?,
-        setup: Fp::ZERO,
+        setup: Ef::ZERO,
     }];
     let run = |storage| -> Result<_> {
-        let witness = Oracle::<K>::new(params, 0, 0, table.clone(), storage)?;
+        let witness = Oracle::<K, Fp>::new(params, 0, 0, table.clone(), storage)?;
         let mut siblings = Proof(Vec::new());
         witness.open(
             params,
@@ -624,10 +653,12 @@ fn streaming_matches_dense_ntt() -> Result<()> {
     assert_eq!(reference, run(Storage::Full)?);
     assert_eq!(reference, run(Storage::Pruned)?);
     let x = base_point(params, 0, 37)?;
+    let step = root(4)?;
     let mut row = [Fp::ZERO; 16];
     row_at(&table, params, 0, 37, &mut row)?;
     for (j, y) in row.into_iter().enumerate() {
-        assert_eq!(y, horner(&table, x * root(4)?.pow_u64(j as u64)));
+        let x = x * step.pow(j as u64);
+        assert_eq!(y, table.iter().rev().fold(Fp::ZERO, |a, &v| a * x + v));
     }
     Ok(())
 }

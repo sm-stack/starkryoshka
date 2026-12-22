@@ -663,116 +663,145 @@ layout and the limits of its capacity estimate.
 
 ## Stage B native verifier
 
-> Historical implementation at `b66be7f`. Its deployment tables, wire sizes
-> and measurements do not apply to Goldilocks³.
+The [program](../crates/circuit-dsl/src/stage_b.rs) has one n17 Goldilocks
+witness and four virtual columns $(X,A,B,Y)$ with one relation
+$X^7+AB-Y=0$. Every row has one of five shapes.
 
-The [program](../crates/circuit-dsl/src/stage_b.rs) has one n17 witness
-and four virtual columns $(X,A,B,Y)$ with one relation $X^5+AB-Y=0$.
-Use zero product inputs for a fifth power and zero X for quadratic rows.
-Each linear expression references committed cells, with constants multiples
-of slot zero. The PCS opens that slot as one. Zero-pad the row domain.
-The public policy fixes both schedules, adapter ID, key and output.
+| Row | X | A | B | Y |
+| --- | --- | --- | --- | --- |
+| S-box | input plus key | 0 | 0 | output |
+| Product | 0 | left | right | output |
+| Bit | 0 | $b$ | $1-b$ | 0 |
+| Inverse | 0 | $x$ | witness | 1 |
+| Assertion | 0 | 0 | 0 | difference |
 
-Replay the inner transcript, reductions, lookup, private mask equations,
-fixed polynomials, copy constraints and full WHIR verification. Check
-nonzero values by inverse witnesses. Require each nonce to fit 64 bits.
-Constrain each bit by $b(1-b)=0$ and recompose the field element. Use
-$191-w$ bits for work and 191 for each query sample. Exclude the high
-pair 11 in both cases to enforce the exact work threshold and a unique
-integer below $p-1$ for queries. The circuit accepts first-try query and
-OOD draws only. It rejects a draw in either forbidden OOD set. In the
+Each linear expression references committed cells. Constants are multiples
+of slot zero, which the PCS opens as one. Zero-pad the row domain. The
+public policy fixes both inner schedules, the adapter ID, the key and the
+output. An extension element is three base wires. The circuit has no limb
+decomposition and no lookup.
+
+#### Extension products
+
+Multiply $a,b\in\mathbb{F}_p[u]/(u^3-u-1)$ in quotient form. Commit five
+cells $c_0,c_1,c_2,t_0,t_1$ in an aligned octet and check
+$a(x)b(x)=c(x)+(x^3-x-1)(t_0+t_1x)$ at $x\in\{0,1,-1,2,\infty\}$ with
+five product rows. The right sides are $c_0-t_0$,
+$c_0+c_1+c_2-t_0-t_1$, $c_0-c_1+c_2-t_0+t_1$,
+$c_0+2c_1+4c_2+5t_0+10t_1$ and $t_1$. Both sides have degree at most four,
+so five points determine the identity. The honest assignment uses the
+schoolbook coefficients $p_0,\ldots,p_4$ with $t_0=p_3$, $t_1=p_4$,
+$c_0=p_0+t_0$, $c_1=p_1+t_0+t_1$ and $c_2=p_2+t_1$. In the control
+stream, an operand with more than 12 terms per coordinate is first
+materialized as three cells with equality rows.
+
+#### Inner replay
+
+Replay the Stage A transcript, the Zerocheck and mask equations, the
+fixed polynomials, the copy constraints and full WHIR verification over
+the native width-sixteen Poseidon2 duplex. Fully constant permutations
+are evaluated during compilation. Check nonzero values with inverse
+witnesses. Constrain each bit by $b(1-b)=0$ and recompose the field element.
+
+For work of $w$ bits, decompose both 32-bit nonce halves and lane zero
+into $64-w$ bits. The low $32-w$ bits are unconstrained, so lane zero is
+below $\lfloor p/2^w\rfloor=2^{64-w}-2^{32-w}$ exactly when its top 32
+bits are not all ones. Each query lane gets a canonical 64-bit
+decomposition whose high word is not $2^{32}-1$. This excludes $p-1$,
+which the native sampler rejects. The circuit accepts first-try query
+and OOD draws only and rejects either forbidden OOD set. In the
 exceptional retry case an inner proof may verify natively but require
 regeneration for wrapping.
 
-The prover expands the compact multiproof into one path per draw. Each
-parent witnesses all eight fields in order. Six products select the two
-active fields from the constrained index bits. Check both against the
-preceding digest, compress once and link both final lanes to the committed
-root. Every index has a fixed number of rows regardless of shared prefixes.
-Consistent paths follow from collision resistance. Compact byte parsing
-and exact consumption occur when assigning the trace. The circuit proves
-existence of authenticated openings and does not take a compact byte string
-as a public input.
+#### Merkle paths
 
-| Inner mode | T + L + expanded parents | Fifth powers | Products | Bits | Other cells | Cells | Rows | Spare cells |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 183 + 144 + 381 | 85,668 | 10,162 | 1,415 | 4,373 | 101,618 | 98,146 | 29,454 |
-| Zk | 235 + 150 + 384 | 93,049 | 13,658 | 1,415 | 4,618 | 112,740 | 109,060 | 18,332 |
+The prover expands the compact four-way multiproof into one path per
+draw. Each path stops at a cap of sixteen digests at depth two. The
+circuit hashes the cap once per tree. Each of the four depth-one nodes
+comes from either the four cap digests or a witnessed upper node,
+selected by a live bit. The resulting top must equal the committed root.
+The leaf sponge absorbs the index bits in its capacity. At each level two
+index bits route the running digest and three witnessed siblings by
+conditional swaps, using three products per lane. A sixteen-way
+multiplexer on the top four bits matches the cap, and the live bit of
+the selected subtree must be one. Every index has a fixed number of rows
+regardless of shared prefixes. Compact byte parsing and exact consumption
+occur when assigning the trace. The circuit proves existence of
+authenticated openings and does not take a compact byte string as a
+public input.
 
-Other cells cover the unit, proof fields, paths and inverse witnesses.
-Rows include 901 or 938 assertions without a fresh output. The [calculator](../soundcalc/soundcalc_wrapper/stages.py)
-and Rust trace check the two dimensions independently.
+#### Folds
+
+Round 0 opens 32 base values per leaf. Write $m=m_1+8m_2$ for radix 4.
+Commit the partial transforms $G[m_1][h \bmod 4]$ over $m_2$, then
+combine them with the twiddles $\omega^{hm_1}$. Each fold coefficient
+$D_h$ reads eight cells. Round 1 opens 16 extension values and uses the
+radix-2 butterflies of the native `read_fold`. Each butterfly takes one
+extension product by the inverse point and one by the coin.
+
+| Inner mode | Cells | Rows | S-boxes | Products | Bits | Permutations | Blocks of 512 | Spare cells |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 111,785 | 105,907 | 84,450 | 17,928 | 2,454 | 563 | 223 | 19,287 |
+| Zk | 117,410 | 111,170 | 88,800 | 19,104 | 2,262 | 592 | 256 | 13,662 |
+
+The [stage test](../crates/wrapper-core/tests/stage_b.rs) pins these counts.
+It also checks that no witness cell beyond the active prefix is nonzero
+and that sampled mutations break the columns. The
+[calculator](../soundcalc/soundcalc_wrapper/stages.py) projects 124,772
+and 129,072 cells with a coarser model.
 
 ### Stage B opening and transport
 
 Use full Keccak-256, NonZk, DirectEval and one tree per iteration.
-The initial context hashes the tag `starkryoshka/stage-b/n17/v4/mini-v2`
-with the inner mode and outer test flag, the 65 public bytes, inner rate
-log as u32be, folds, queries, work and outer root under Init. Run the
-degree-six Zerocheck on 17 variables. Bind its context in
-`stage-b/wiring/v1` and draw `columns` at zero. Combine the four terminal
-values with successive powers starting at one. Absorb that value under
-`direct` at zero after the unit point claim and before WHIR batching.
+The initial context hashes the tag `starkryoshka/stage-b/n17/v5/goldilocks`
+with the inner mode and outer test flag, the 65 public bytes, and the
+outer rate log as u32be, folds, queries, work and root under Init. Run the
+degree-eight Zerocheck on 17 variables. Bind its context in
+`stage-b/wiring/v2` and draw `columns` at zero. Combine the four terminal
+values with $1,a,a^2,a^3$. The resulting claim is the WHIR value.
 
 For the four fixed linear maps $M_i$, row challenge point $z$ and mixing
 coin $a$, the prover derives the functional
-$L=\sum_i a^i M_i^T \mathrm{eq}(z,\cdot)$. The reference implementation evaluates its
-inner product with the WHIR terminal tensor by running the linear maps
-forward. Replace each witness read at $j$ by
-$\mathrm{eq}(r,j\bmod 512) f[\lfloor j/512\rfloor]$ for the nine
-fold coins $r$ and 256 final coefficients $f$. Combine the four row values
-and accumulate with the same row weights. This evaluates the fixed setup
-without a setup commitment or LogUp. Production verifiers use the
-[compiled projection](#compiled-stage-b-projection) of this same functional.
+$L=\sum_i a^i M_i^T \mathrm{eq}(z,\cdot)$ by running the transposed maps.
+Verifiers evaluate its inner product with the WHIR terminal tensor through
+the [compiled projection](#compiled-stage-b-projection). Each witness read
+at $j$ becomes $\mathrm{eq}(r,j\bmod 512) f[\lfloor j/512\rfloor]$ for the
+nine fold coins $r$ and 256 final coefficients $f$. This evaluates the
+fixed setup without a setup commitment or LogUp.
 
 The [production profile](../soundcalc/params/stage_b_n17_keccak.json)
-uses $b_0=12$, JBR $m=3$, folds 4,5, domain halving, 18,15 queries
-and 26,24 bits of work. The wire concatenates a 32-byte root, 2,544 bytes
-for $17\cdot6+4$ fields, and the WHIR body. The test profile reduces
-outer blowup, queries and work to 4, 4/3 and 8/8 respectively.
+uses $b_0=12$, JBR $m=3$, folds 5,4, domain halving, 18,14 queries
+and 26,24 bits of work. The wire concatenates a 32-byte root, 3,360 bytes
+for $17\cdot8+4$ extension elements, and the WHIR body. The test profile
+reduces outer blowup, queries and work to 4, 4/3 and 8/8.
 
-The fixed layout reserves the first 224 tiles of 128 slots for control,
-queries and assertions. It then uses 708 or 769 consecutive permutation
-tiles. Each of the nine low-bit folds combines adjacent entries, so
-terminal coefficient $j$ depends only on slots $512j$ through $512j+511$.
-No assignment touches the blocks after the first
-$\lceil(224+708)/4\rceil=233$ or $\lceil(224+769)/4\rceil=249$.
-The honest trace initializes unused slots to zero. Alignment and gaps
-inside tiles explain why dividing the live cell count by 512 would give
-too short a prefix.
-
-The prover checks every omitted coefficient is zero. The inner policy
-fixes the prefix length without a length field. Restore zeros to 256
-coefficients before absorbing `final`, grinding, checking the claim,
-evaluating the polynomial or projecting. Expanding a valid short proof
-yields a full proof with exactly the same transcript. The accepted terminal
-polynomials form a subset of those allowed by the original degree bound,
-so the same JBR upper bound holds. The suffix saves 552 or 168 bytes.
+Terminal coefficient $j$ depends only on slots $512j$ through $512j+511$.
+The honest trace leaves every block after the first 223 or 256 at zero.
+The inner policy fixes the prefix length without a length field. The
+prover checks that every omitted coefficient is zero. The verifier
+restores zeros to 256 coefficients before absorbing `final`, grinding,
+checking the claim, evaluating the polynomial or projecting. Expanding
+a valid short proof yields a full proof with exactly the same
+transcript, so the same JBR upper bound holds. NonZk saves 792 bytes.
+Zk uses every block.
 
 | Inner mode | Fast outer bytes | Production WHIR body | Production total bytes | KiB |
 | --- | ---: | ---: | ---: | ---: |
-| NonZk | 15,648 | 44,784 | 47,360 | 46.25 |
-| Zk | 16,032 | 45,168 | 47,744 | 46.625 |
+| NonZk | 14,368 | 35,776 | 39,168 | 38.25 |
+| Zk | 15,224 | 36,408 | 39,800 | 38.867 |
 
-The measured paths have 359/274 and 357/276 missing siblings respectively.
-All 33 draws are distinct within their rounds. The
-[transport test](../soundcalc/tests/test_stages.py) recomputes the
-multiproof size from recorded draws and prices the complete ABI bytes.
-The model estimates 47,374 and 47,758 bytes on average and 48,224 and
-48,608 at maximum spread. With 164 ABI overhead bytes and word padding,
-the expected-size all-nonzero Pectra floors are 1,923,240 and 1,938,600
-gas. The corresponding Glamsterdam floors are 3,064,584 and 3,089,160.
-The [GPU schedules](../soundcalc/README.md#two-stage-profiles) are
-estimates with separate grinding assumptions.
+The calculator estimates 39,628 bytes on average and 40,440 at maximum
+spread. With 164 ABI bytes and word padding, the all-nonzero Pectra
+floors are 1,594,280 and 1,619,880 gas. The Glamsterdam floors at 64
+gas per byte are 2,538,248 and 2,579,208.
 
-Charge $(17+6\cdot17+3+1)/p$ for row equality, sextic rounds, column
-mixing and unit batching. The outer interactive bound is 129.461255 bits.
-Adding the inner errors (129.760048 or 128.985781 bits) yields 128.602930
-or 128.204018 bits without an independence assumption. Generic classical
-collision work is separately limited by Keccak to 128 bits, with
-$\log_2 p=190.584963$ bits for the two-field digest. The estimates assume
-the hash and grinding model. They do not establish quantum security,
-noninteractive security or privacy for arbitrary inner witnesses.
+The outer interactive bound is 129.445877 bits, with the Zerocheck term
+at 184.705379. Stage A contributes 131.589943 or 129.445877 bits. Their
+union is 129.151634 or 128.445877 bits without an independence
+assumption. Keccak caps generic classical collision work at 128 bits.
+The estimates assume the hash and grinding model. They do not establish
+quantum security, noninteractive security or privacy for arbitrary inner
+witnesses.
 
 ### Streaming the WHIR commitments
 
@@ -800,122 +829,79 @@ against a dense NTT and checks row values by Horner evaluation.
 
 ### Compiled Stage B projection
 
-Version 3 changes the slot permutation, terminal encoding and initial tag. Earlier
-proofs cannot replay under this layout. The offline [compiler](../soundcalc/soundcalc_wrapper/projection.py)
-exports the four linear maps from the Rust circuit at zero and each
-of eight unit public lanes. This is exact because the framed key and
-output chunks are pairs of big-endian lanes and the public terms in
-`wiring_over` multiply fixed expressions by one lane at a time. No public
-lane controls a branch after canonicality checks. All nonlinear results
-are fresh committed slots. Consequently each matrix entry is affine in
-the lanes, even when the computation on the actual witness is nonlinear.
+The offline [compiler](../soundcalc/soundcalc_wrapper/projection.py)
+exports the four linear maps from the Rust circuit at zero and at each
+of eight unit public lanes. Both uses of the public words go through
+public wires, so the structure and term counts do not depend on the
+statement. All nonlinear results are fresh committed slots. Consequently
+each matrix entry is affine in the lanes.
 
-S3-B aligns the repeated operations of the inner verifier before
-contracting their wiring. Slots 0–1535 contain control values. Equality
-reductions, mask powers and merges, and two 255-product equality tables
-occupy bands below 3072. Each of the 90 cubic rounds gets eight slots
-starting at 3072. Wiring powers start at 3840, 256-slot bit groups at
-4608 and nonce bits at 6400. Materialize three inactive lanes in each of
-22 partial layers of the mini-circuit wiring transpose, starting at 6528.
-Each new wire has a product-by-one constraint. These 66 extra rows per
-mode prevent long products of fixed diffusion matrices in the projection.
-The terminal polynomial and its MLE reduction start at 6656 and 6912.
-The sparse functional uses one product per ordinary term or two for a
-lifted term, ending before slot 11264.
+#### Layout
 
-Draw $j$ uses slots $11264+512j$ through $11775+512j$. Its leaf starts
-at offset zero. Level $l$ begins at $32+16l$ with eight child limbs and
-six selection products. The fold starts at 224, shift terms at 352,
-claim suffixes at 416, powers at 448 and assertion rows at 480.
-Control assertion rows begin at 28160. Row and witness allocations are
-checked independently for collisions.
+The witness is a sequence of 512-slot blocks in the order control,
+transcript permutations, round-0 query groups and round-1 query groups.
+Every query group is block-aligned with the same internal layout. Each
+block holds three permutations. Permutation $k$ puts the 64 S-boxes of
+its first four full rounds at $128k$, the 64 of its last four at
+$128k+64$ and its 22 partial S-boxes at $384+32k$. Each S-box output
+and its gate row share an index. Extension products take five slots of
+an aligned octet. Single cells fill the three spare slots of earlier
+octets at positions fixed by a dry run, so the numbering depends only on
+the schedule and mode.
 
-A permutation occupies the first 121 positions of an aligned 128-slot
-tile. Its S-box output and gate row share an index. Transcript tiles
-start at 224. Leaf sponges start at 407 or 459. Draw $j$ gets twelve
-consecutive path tiles starting at $536+12j$ or $609+12j$. For an
-eleven-level path, tile eleven stores the last partial leaf permutation.
-The occupied tile intervals remain $[224,932)$ and $[224,993)$.
-This numbering depends only on the schedule and mode.
+#### Contraction
 
-Split the row and witness indices into 7 low bits, 2 tile bits and 8
-coefficient bits. For a tile at position $m$ in block $b$, write $R$
-and $S$ for the row and low witness equality tensors. The multiplier for
-the common, within-tile wiring is
+The row weight is $\rho(r)=\mathrm{eq}_{lo}(r\bmod 512)\,\mathrm{eq}_{hi}(\lfloor r/512\rfloor)$
+and the witness weight is $w(x)=\mathrm{eq}(c,x\bmod 512)f[\lfloor x/512\rfloor]$.
+Each permutation contributes the same interior wiring at its tile
+offsets. Simulate that interior forward once per tile position on the
+low tensors, including the external diffusion on the first and last
+layers and the round keys. Group the permutations by block occupancy and
+multiply by the high row weight and terminal coefficient. The remaining
+sparse map is grouped by all indices except one digit. The compiler takes
+the dot product in that digit and shares identical expressions. The
+elimination order is column and public coefficient, low row bits, two
+groups of low witness bits, middle row bits, the tile factors, the
+terminal polynomial and the high row weights. The prover still applies the full transpose.
+Rust checks the compiled contraction against the forward map on a
+separate statement.
 
-$$
-\sum_b R_{hi}(b) f[b] \sum_{m\text{ active in }b} R_{mid}(m) S_{mid}(m).
-$$
+The compiler then reassociates products, emits long sums in chunks of
+ten and schedules ready operations within a window of 48 nodes. It packs
+them into the S3 bundle shapes within 2,048 registers of 11 bits.
 
-Evaluate the internal diffusion on the low witness tensor once, replacing
-each S-box output by its own low coordinate. The Y diagonal uses the same
-multiplier. Round constants use only the row sum times the slot-zero
-tensor value. The first eight input rows stay in the sparse map. Move
-the first and last external diffusion matrices to the two low tensors
-using the inverse matrices on the map. Fold contiguous geometric runs
-of powers of two and signed powers of ten by multiplying binomials
-$1+u_i(g^{2^i}-1)$ on aligned intervals, reversing the ratio for descending
-powers. This preserves both the private lifting offset and fixed low bit.
+| Inner | Live FMAs | Padded | Registers | Literals | Bundles | Words | Bytes | Pages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 14,877 | 14,892 | 1,825 | 596 | 2,003 | 2,154 | 68,928 | 3 |
+| Zk | 16,418 | 16,502 | 1,854 | 856 | 2,220 | 2,436 | 77,952 | 4 |
 
-For the remaining map, group terms by all indices except one digit,
-take the dot product in that digit and share identical expressions.
-The elimination order is column/public coefficient, low three row bits,
-low three witness bits, paired bits 3–6, paired bits 7–8, final polynomial
-and high row weights. Construct the high row tensor from two four-bit
-tensors and share common suffixes of geometric runs. This factors repeated wiring without a lookup bus
-or a second tree. No additional proof or random check is needed.
-The prover still applies the full transpose. Rust checks the compiled
-contraction against the original forward map on a separate statement.
-
-The compiler factors common operands out of sums, then runs six passes
-of product reassociation. It only expands single-use chains. A list
-scheduler packs ready products and partial sums into fixed shapes.
-Inputs are read before their last-use registers become destinations.
-Counts include the template and row and witness tensors. Padding issues
-real operations on register zero.
-
-| Inner | S2 live FMAs | S3 live FMAs | S3 executed | Bundles | Registers | Padded literals |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 21,128 | 11,048 | 11,723 | 1,539 | 1,612 | 524 |
-| Zk | 25,990 | 13,174 | 13,851 | 1,820 | 1,721 | 608 |
-
-The [S3-A sizing experiment](../soundcalc/soundcalc_wrapper/compare_projection.py)
-routes 90 triples from the cubic rounds to the transcript using a 512-slot
-tagged scalar bus. The two vector terminals require 768 additional FMAs
-including the final addition. The remaining map costs 11,068 or 13,194
-FMAs, before the lookup verifier. The existing public scalar codec adds
-$24(2+3d(d+1)/2+4(d+1))$ bytes, or 4,248 at $d=9$ and 5,064 at $d=10$.
-Even the smaller option raises the CPU maxima to 52,472 and 52,856 bytes,
-above 51,712. Charging the existing conservative lookup error plus
-$6/p$ for terminal batching leaves the composed bounds at 128.602930
-and 128.204018 bits to six decimals. These costs apply to this placement
-and codec only.
-
-A second placement packs each triple into one tagged record with
-post-commitment powers of a fresh challenge. It uses the three empty
-slots starting at offset 121 of each absorbing permutation tile.
-At $d=7$ the extra 2,832 bytes keep the maxima at 51,056 and 51,440.
-The residual contractions cost 10,931 and 13,056 FMAs. Adding 660
-terminal FMAs per mode makes both more expensive than the pure map
-even before verifying the lookup. The same conservative collision
-envelope covers compression of these tagged triples. S3-B retains the
-original single-tree protocol.
+Proth191 S3 needed 11,048 and 13,174 live FMAs in three pages each.
+The Zk map exceeds three pages by 138 words.
 
 The projection costs one linear scan of the compiled bundles and
-literals. For bounded digit width and $W$ live operations per contraction,
-this is $O(W\log N)$ including the bounded template. Generation caps the
-register file at 2,048 and the packed program at 2,298 words.
-With $q_i$ draws, path height $h_i$, fold width
-$2^{k_i}$ and final length $F$, the remaining work is
-$O(\log N + \sum_i q_i(h_i + q_i + 2^{k_i} + F + \log N))$
-in field and hash operations, including sorting and evaluating shifts.
-Here $F=256$, heights are 25/23, and queries are 18/15.
-The verifier is logarithmic for bounded contraction width, fixed
-query counts, folds and terminal length. The generator processes the
-full graph offline. This analysis gives no width guarantee for an
-arbitrary new circuit or a larger inner schedule.
+literals. With $q_i$ draws, path height $h_i$, fold width $2^{k_i}$ and
+final length $F$, the remaining work is
+$O(\log N + \sum_i q_i(h_i + q_i + 2^{k_i} + F + \log N))$ field and
+hash operations. Here $F=256$ and queries are 18/14. The generator
+processes the full graph offline. This analysis gives no width guarantee
+for an arbitrary new circuit or a larger inner schedule.
 
 ### Fixed data and deployment
+
+> The Solidity contracts and runtime sizes in this section implement
+> Proth191 S3 at `b66be7f`. Step G3 ports them to the G2 map format.
+
+The G2 maps are 68,928 and 77,952 bytes, or 2,154 and 2,436 words. Split
+them into pages of 766 words (24,512 bytes). NonZk needs three pages and
+Zk four. The register layout is the same. Registers 0..295 hold zero,
+one, the 17 row challenges, the nine fold coins, the 256 terminal
+coefficients, four column weights and eight public words, all as cubic
+extension elements. Literals start at register 296 as big-endian 8-byte
+base-field elements, four per word. The count must be a multiple of four
+and every literal must be canonical. The bundle tags and 11-bit operand
+encoding below are unchanged. The Rust [reference](../crates/wrapper-core/src/stage_b/projection.rs)
+reads `contracts/src/generated/{nonzk,zk}.bin`, and `WrapperParams.sol`
+records the generated page counts, word counts and ordered page digests.
 
 Compile with Solc 0.8.28 and the checked-in Foundry profiles. Only
 `StageBProjection` uses the legacy code generator with 10,000 optimizer
@@ -968,6 +954,12 @@ a verification transaction.
 
 ### Production comparison
 
+> The G2 measurements are in the [README](../README.md#production-comparison).
+> The Goldilocks³ two-stage proofs take 22.611 + 39.494 s and 65.079 +
+> 25.346 s, peak at 951,451,648 and 1,642,659,840 bytes, verify in 0.656
+> and 0.700 ms and send 39,168 and 39,800 bytes. The Proth191 S3 tables
+> below are kept for comparison.
+
 DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The one-stage rows
 use the [Phase 1 n16 measurements](../README.md#production-n16-measurements). The two-stage rows use an n16
 inner circuit and a public n17 outer circuit. Only the outer proof goes
@@ -1009,6 +1001,9 @@ The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.
 
 ### Tarn core and trust boundary
+
+> This subsection and its measurements describe the Proth191 S3 core at
+> `b66be7f`. Step G3 ports Tarn to Goldilocks³.
 
 The [facade](../contracts/src/StageBTarnWrapperVerifier.sol) implements the
 same four-argument interface. It returns false for an unsupported adapter.

@@ -1,323 +1,174 @@
-//! Mini-circuit reductions, deferred masks and wiring.
+//! Stage A statement, Zerocheck reduction and the wiring challenge.
 #![expect(
     clippy::many_single_char_names,
-    reason = "match the algebraic notation for sumcheck points and terms"
+    reason = "match the algebraic notation of the verifier"
 )]
-use super::{Channel, Engine, Fp, Invalid, Pair, Program, Reader, Result, W, WrapMode, lerp};
-use crate::{TERMS, WIRES, constant, decode, terms, wiring_over};
+use super::{
+    Program, Result,
+    channel::Channel,
+    engine::{E, Engine, Reader, W},
+};
+use crate::{LANES, ROUNDS, key, matrix};
 use starkryoshka_transcript::{Hasher, Keccak256Hasher};
+use starkryoshka_whir::WrapMode;
 
-pub(super) const MASK: usize = 283;
-type Point<'a> = [W<'a>; 12];
+/// Variables and gate columns of the Stage A mini-circuit.
+pub(super) const N: usize = crate::ROW_LOG as usize;
+const COLUMNS: usize = crate::WIDTH;
+const DEGREE: usize = 8;
+
 pub(super) struct Opening<'a> {
-    pub context: Pair<'a>,
-    pub z: Point<'a>,
-    pub l: Point<'a>,
-    pub pad: [W<'a>; 15],
-    pub values: [W<'a>; 29],
-    pub weights: [W<'a>; MASK + WIRES],
-    pub value: W<'a>,
+    pub context: [W<'a>; 4],
+    pub z: [E<'a>; N],
+    pub values: [E<'a>; COLUMNS],
+    pub wire: [E<'a>; 2],
+    pub eta: Option<E<'a>>,
+    pub value: E<'a>,
 }
-#[derive(Clone, Copy)]
-struct Mask<'a> {
-    point: Point<'a>,
-    sum: W<'a>,
-    value: W<'a>,
-}
-impl<'a> Mask<'a> {
-    fn empty(e: &'a Engine<'a>) -> Self {
-        Self {
-            point: [e.zero(); 12],
-            sum: e.zero(),
-            value: e.zero(),
-        }
-    }
-}
-fn batch<'a>(t: &mut Channel<'a>, masks: &[Mask<'a>], weights: &mut [W<'a>]) -> Result<W<'a>> {
-    let e = t.e;
-    let eta = t.coin(b"mask-batch", 0)?;
-    e.nonzero(eta);
-    let mut a = e.one();
-    let mut total = e.zero();
-    let mut dst = weights.iter_mut();
-    for (i, m) in masks.iter().enumerate() {
-        let n = if masks.len() == 1 { 12 } else { i + 1 };
-        let b = a * eta;
-        total += a * m.sum + b * m.value;
-        let half = a * Fp::from_u64(1 << (n - 1));
-        *dst.next().ok_or(Invalid)? = half + half + b;
-        for &x in &m.point[..n] {
-            let mut l = e.layout.get();
-            l.powers += 1;
-            l.overflow |= l.powers > 90;
-            e.layout.set(l);
-            e.band(1792 + 4 * (l.powers - 1), 4);
-            let mut v = b;
-            for _ in 0..3 {
-                v *= x;
-                *dst.next().ok_or(Invalid)? = half + v;
-            }
-            e.resume();
-        }
-        a = b * eta;
-    }
-    if dst.next().is_some() {
-        return Err(Invalid);
-    }
-    Ok(total)
-}
-fn rounds<'a, const N: usize>(
-    t: &mut Channel<'a>,
-    r: &mut Reader,
-    n: usize,
-    private: bool,
-    mut claim: W<'a>,
-) -> Result<(Mask<'a>, [W<'a>; N], W<'a>)> {
-    let e = t.e;
-    let mut m = Mask::empty(e);
-    let mut rho = e.zero();
-    if private && n != 0 {
-        m.sum = r.field(e)?;
-        t.fields(b"mask-sum", n, &[m.sum])?;
-        rho = t.coin(b"rho", n)?;
-        e.nonzero(rho);
-        claim += rho * m.sum;
-    }
-    let sixth = Fp::from_canonical_limbs([1, 0, 0x5000_0000_0000_0000]).ok_or(Invalid)?;
-    for j in 0..n {
-        let mut l = e.layout.get();
-        l.cubic += 1;
-        l.overflow |= l.cubic > 90;
-        e.layout.set(l);
-        e.band(3072 + 8 * (l.cubic - 1), 8);
-        let h = r.fields::<3>(e)?;
-        t.fields(b"round", j, &h)?;
-        let x = t.coin(b"coin", j)?;
-        m.point[j] = x;
-        let b = claim - h[0];
-        let second = h[1] - b - b + h[0];
-        let third = h[2] - h[1] - h[1] + b - second;
-        claim = lerp(h[0], b, x)
-            + x * (x - e.one()) * (second * Fp::HALF + (x - e.one() - e.one()) * third * sixth);
-        e.resume();
-    }
-    if private && n != 0 {
-        m.value = r.field(e)?;
-        t.fields(b"mask-eval", n, &[m.value])?;
-        claim -= rho * m.value;
-    }
-    let v = r.fields(e)?;
-    t.fields(b"terminal", n, &v)?;
-    Ok((m, v, claim))
-}
-fn equality<'a>(e: &'a Engine<'a>, a: &[W<'a>], b: &[W<'a>]) -> W<'a> {
-    let end = e.layout.get().cubic;
-    e.band(1536 + 2 * (end - a.len()), 2 * a.len());
-    let value = a
-        .iter()
-        .zip(b)
-        .fold(e.one(), |v, (&x, &y)| v * lerp(e.one() - x, x, y));
-    e.resume();
-    value
-}
-fn gate_eval<'a>(v: &[W<'a>; 28], beta: W<'a>) -> W<'a> {
-    let e = beta.e;
-    let get = |i: u8| if i == 255 { e.one() } else { v[usize::from(i)] };
-    let mut gates = [e.zero(); 13];
-    for a in terms() {
-        gates[usize::from(a.gate)] += get(a.left) * get(a.right) * a.coefficient;
-    }
-    gates.into_iter().rev().fold(e.zero(), |x, y| x * beta + y)
-}
+
 fn term_digest() -> [u8; 32] {
     let mut h = Keccak256Hasher::default();
-    let terms: [_; TERMS] = terms();
-    for a in terms {
+    for a in crate::terms() {
         h.update(&[a.gate, a.left, a.right]);
         h.update(&a.coefficient.to_be_bytes());
     }
     h.finalize()
 }
-fn fixed<'a>(x: &Point<'a>, v: &[W<'a>; 28]) {
-    let e = x[0].e;
-    let mut eq = [e.one(); 256];
-    for (j, &r) in x[..8].iter().enumerate() {
-        for i in 0..1 << j {
-            let hi = eq[i] * r;
-            eq[i] -= hi;
-            eq[i + (1 << j)] = hi;
-        }
-    }
-    let mut active = e.zero();
-    let mut rc = e.zero();
-    for (i, &a) in eq[..crate::PRODUCTS].iter().enumerate() {
-        active += a;
-        if i < crate::BOXES {
-            rc += a * Fp::from_u64(constant(i));
-        }
-    }
-    e.equal(active, v[27]);
-    e.equal(rc, v[21]);
+fn seventh(x: E) -> E {
+    let x2 = x.square();
+    let x3 = x2 * x;
+    x3.square() * x
 }
-fn lookup<'a>(
-    t: &mut Channel<'a>,
-    r: &mut Reader,
-    private: bool,
-    weights: &mut [W<'a>],
-) -> Result<(Point<'a>, Pair<'a>, W<'a>)> {
-    let e = t.e;
-    let gamma = t.coin(b"gamma", 0)?;
-    let mut frac = r.fields::<2>(e)?;
-    e.equal(frac[0], e.zero());
-    e.nonzero(frac[1]);
-    t.fields(b"root", 0, &frac)?;
-    let mut lambda = t.coin(b"lambda", 0)?;
-    let mut point = [e.zero(); 12];
-    let mut masks = [Mask::empty(e); 12];
-    for i in 0..=12 {
-        let (m, [a, b, c, d], term) = rounds(t, r, i, private, frac[0] + lambda * frac[1])?;
-        if i != 0 {
-            masks[i - 1] = m;
-        }
-        e.equal(
-            term,
-            equality(e, &point[..i], &m.point) * (a * d + c * b + lambda * b * d),
-        );
-        if i == 12 {
-            let _selector = t.coin(b"branch", i)?;
-            e.equal(c, -e.one());
-            let identity = m.point.iter().rev().fold(e.zero(), |x, &y| x + x + y);
-            e.equal(identity, gamma - b);
-            let value = if private {
-                batch(t, &masks, weights)?
-            } else {
-                e.zero()
-            };
-            return Ok((m.point, [a, gamma - d], value));
-        }
-        let [u, next] = t.coins(b"branch-lambda", i)?;
-        lambda = next;
-        frac = [lerp(a, c, u), lerp(b, d, u)];
-        point[0] = u;
-        point[1..=i].copy_from_slice(&m.point[..i]);
-    }
-    Err(Invalid)
+// Gate g is X_g^7 - Y_g, batched by powers of beta.
+fn gate_eval<'a>(v: &[E<'a>; COLUMNS], beta: E<'a>) -> E<'a> {
+    let e = beta.e();
+    let gates: Vec<_> = v.chunks(2).map(|p| seventh(p[0]) - p[1]).collect();
+    gates
+        .into_iter()
+        .rev()
+        .fold(E::zero(e), |acc, g| acc * beta + g)
 }
+pub(super) fn eq_eval<'a>(a: &[E<'a>], b: &[E<'a>]) -> E<'a> {
+    let e = a[0].e();
+    a.iter().zip(b).fold(E::one(e), |acc, (&x, &y)| {
+        let xy = x * y;
+        acc * (E::one(e) - x - y + xy.double())
+    })
+}
+
 impl Program {
-    fn config<'a>(self, e: &'a Engine<'a>, root: Pair<'a>) -> Result<Pair<'a>> {
-        let p = self.params;
-        if self.public[0] != 0 {
-            return Err(Invalid);
-        }
-        let mut t = Channel::new(e, 0);
-        t.bytes(
-            b"mini/v3",
-            0,
-            b"gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v2",
-        )?;
-        t.bytes(
-            b"policy",
-            0,
-            &[p.wrap_mode as u8, 0, u8::from(self.fast), self.public[0]],
-        )?;
-        t.bytes(b"folds", p.log_inv_rate, p.folding_factors)?;
-        t.bytes(b"shrink", p.log_degree, p.domain_shrink)?;
-        t.bytes(b"queries", p.min_zk_blinding_dof, p.num_queries)?;
-        t.bytes(b"work", 0, p.grinding_bits_queries)?;
-        t.bytes(b"key", 0, &self.public[1..33])?;
-        t.bytes(b"output", 0, &self.public[33..])?;
-        t.fields(b"witness", 0, &root)?;
-        Ok(t.digest())
+    pub(super) fn mode(self) -> u8 {
+        self.params.wrap_mode as u8
     }
-    #[expect(
-        clippy::large_stack_arrays,
-        reason = "bounded wiring coefficients for the no-alloc verifier"
-    )]
+    pub(super) fn zk(self) -> bool {
+        self.params.wrap_mode == WrapMode::Zk
+    }
+    fn config<'a>(self, e: &'a Engine<'a>, root: [W<'a>; 4]) -> Result<[W<'a>; 4]> {
+        let p = self.params;
+        let mut t = Channel::new(e, 0);
+        t.absorb(b"mini/v4", 0, crate::STAGE_A_VERSION)?;
+        // Direct evaluation and the ZisK adapter are both encoded as zero.
+        t.absorb(b"policy", 0, &[self.mode(), 0, u8::from(self.fast), 0])?;
+        t.absorb(b"folds", p.log_inv_rate, p.folding_factors)?;
+        t.absorb(b"shrink", p.log_degree, p.domain_shrink)?;
+        t.absorb(b"queries", p.min_zk_blinding_dof, p.num_queries)?;
+        t.absorb(b"work", 0, p.grinding_bits_queries)?;
+        let words: [W; 8] = core::array::from_fn(|j| e.public(j));
+        t.absorb_base(b"public", 0, &words)?;
+        t.absorb_digest(b"witness", 0, &root)?;
+        Ok(t.state())
+    }
     pub(super) fn inner<'a>(
         self,
         e: &'a Engine<'a>,
         r: &mut Reader,
-        root: Pair<'a>,
+        root: [W<'a>; 4],
     ) -> Result<Opening<'a>> {
         let context = self.config(e, root)?;
-        let mode = self.params.wrap_mode as u8;
-        let private = self.params.wrap_mode == WrapMode::Zk;
-        let mut weights = [e.zero(); MASK + WIRES];
-        let mut t = Channel::session(e, mode, context, b"gkr/v2")?;
-        t.bytes(b"shape", 0, &[2, 12, 28])?;
-        t.bytes(b"terms", 0, &term_digest())?;
-        let beta = t.coin(b"gate", 0)?;
-        let row = t.coins::<12>(b"row", 0)?;
-        let (m, v, term) = rounds(&mut t, r, 12, private, e.zero())?;
-        e.equal(term, equality(e, &row, &m.point) * gate_eval(&v, beta));
-        e.band(2561, 255);
-        fixed(&m.point, &v);
-        e.resume();
-        let mut value = if private {
-            batch(&mut t, &[m], &mut weights[..37])?
-        } else {
-            e.zero()
-        };
-        let z_digest = t.digest();
-        let mut t = Channel::session(e, mode, context, b"gkr/v2")?;
-        t.bytes(b"shape", 0, &[3, 12, 3])?;
-        let (l, pair, lookup_value) = lookup(&mut t, r, private, &mut weights[37..MASK])?;
-        let l_digest = t.digest();
-        let mut values = [e.zero(); 29];
-        values[..27].copy_from_slice(&v[..27]);
-        values[27..].copy_from_slice(&pair);
-        let mut t = Channel::session(e, mode, [e.zero(); 2], b"gkr/batch/v1")?;
-        t.bytes(
-            b"offset",
-            0,
-            &(if private { 3813u32 } else { 0 }).to_be_bytes(),
-        )?;
-        t.fields(b"reduction", 0, &z_digest)?;
-        t.fields(b"reduction", 1, &l_digest)?;
-        if private {
-            let eta = t.coin(b"mask-merge", 0)?;
-            e.nonzero(eta);
-            e.band(2304, 256);
-            for w in &mut weights[37..MASK] {
-                *w *= eta;
-            }
-            e.resume();
-            value += eta * lookup_value;
+        let zk = self.zk();
+        let zero = E::zero(e);
+        let mut params = [0; 35];
+        params[..3].copy_from_slice(&[2, crate::ROW_LOG, 8]);
+        params[3..].copy_from_slice(&term_digest());
+        let mut t = Channel::session(e, self.mode(), context, b"gkr/v3", &params)?;
+        let beta = t.challenge(b"gate", 0)?;
+        let mut row = [zero; N];
+        t.challenges(b"row", 0, &mut row)?;
+        let mut claim = zero;
+        let mut sum = zero;
+        let mut rho = zero;
+        if zk {
+            sum = r.ext(e)?;
+            t.absorb_ext(b"mask-sum", N, &[sum])?;
+            rho = t.challenge(b"rho", N)?;
+            e.nonzero(rho.0[1]);
+            claim = rho * sum;
         }
-        let mut t = Channel::session(e, mode, t.digest(), b"mini/wiring/v1")?;
-        let coin = t.coin(b"wire", 0)?;
-        e.nonzero(coin);
-        let pad = t.coins(b"padding", 0)?;
-        let public = |bytes: &[u8]| decode(bytes.try_into().ok()?);
-        e.band(3840, 688);
-        let mut lane = 0;
-        value += wiring_over(
-            public(&self.public[1..33]).ok_or(Invalid)?,
-            public(&self.public[33..]).ok_or(Invalid)?,
-            coin,
-            weights.last_chunk_mut().ok_or(Invalid)?,
-            e.zero(),
-            e.one(),
-            |x| {
-                let restore = e.layout.get().band;
-                e.band(6528 + (lane / 3) * 4 + lane % 3, 1);
-                let y = x * e.one();
-                lane += 1;
-                let mut l = e.layout.get();
-                l.band = restore;
-                e.layout.set(l);
-                y
-            },
-        );
-        e.resume();
+        let mut z = [zero; N];
+        for (j, x) in z.iter_mut().enumerate() {
+            let msg: [E; DEGREE] = r.exts(e)?;
+            t.absorb_ext(b"round", j, &msg)?;
+            *x = t.challenge(b"coin", j)?;
+            let (&c0, high) = msg.split_first().ok_or(super::Invalid)?;
+            let linear = high.iter().fold(claim - c0.double(), |acc, &c| acc - c);
+            let tail = high.iter().rev().fold(zero, |v, &c| (v + c) * *x);
+            claim = (tail + linear) * *x + c0;
+        }
+        let value = if zk { r.ext(e)? } else { zero };
+        let values: [E; COLUMNS] = r.exts(e)?;
+        if zk {
+            t.absorb_ext(b"mask-eval", N, &[value])?;
+        }
+        t.absorb_ext(b"terminal", N, &values)?;
+        let terminal = eq_eval(&row, &z) * gate_eval(&values, beta);
+        e.equal_e(claim, terminal + rho * value);
+        let mut eta = None;
+        let mut total = zero;
+        if zk {
+            let x = t.challenge(b"mask-batch", 0)?;
+            e.nonzero(x.0[1]);
+            total = sum + x * value;
+            eta = Some(x);
+        }
+        let context = t.state();
+        let mut w = Channel::session(e, self.mode(), context, b"mini/wiring/v2", &[])?;
+        let mut wire = [zero; 2];
+        w.challenges(b"wire", 0, &mut wire)?;
         Ok(Opening {
-            context: t.digest(),
-            z: m.point,
-            l,
-            pad,
+            context: w.state(),
+            z,
             values,
-            weights,
-            value,
+            wire,
+            eta,
+            value: total + Self::wiring_value(e, wire),
         })
+    }
+    // Round constants and public boundary terms of the batched wiring.
+    fn wiring_value<'a>(e: &'a Engine<'a>, [a, b]: [E<'a>; 2]) -> E<'a> {
+        let mut lanes = [E::one(e); LANES];
+        for l in 1..LANES {
+            lanes[l] = lanes[l - 1] * b;
+        }
+        let combine = |c: &dyn Fn(usize) -> starkryoshka_field::Fp| {
+            lanes
+                .iter()
+                .enumerate()
+                .fold(E::zero(e), |acc, (l, &x)| acc + x.scale(c(l)))
+        };
+        let mut constants = E::zero(e);
+        for t in (0..=ROUNDS).rev() {
+            constants = constants * a + combine(&|l| key(t, l));
+        }
+        let mut public = E::zero(e);
+        for j in 0..4 {
+            public += combine(&|l| matrix(false, l, j)).mul_w(e.public(j));
+        }
+        let mut a32 = a;
+        for _ in 0..5 {
+            a32 = a32.square();
+        }
+        // Public wires keep the row layout independent of the statement.
+        let output = (0..4).fold(E::zero(e), |acc, l| acc + lanes[l].mul_w(e.public(4 + l)));
+        (constants + public) * a + output * a32
     }
 }

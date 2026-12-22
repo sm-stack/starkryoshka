@@ -5,13 +5,13 @@ pub mod n14 {
     /// Log degree.
     pub const LOG_DEGREE: u32 = 14;
     /// Min blinding dof.
-    pub const MIN_BLINDING_DOF: u32 = 607;
+    pub const MIN_BLINDING_DOF: u32 = 1347;
     /// Expanded min blinding dof.
-    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 735;
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 1539;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 12;
     /// Jbr m.
-    pub const JBR_M: u32 = 5;
+    pub const JBR_M: u32 = 4;
     /// Hash size bits.
     pub const HASH_SIZE_BITS: u32 = 256;
     /// Batch size.
@@ -19,11 +19,11 @@ pub mod n14 {
     /// Constraint degree.
     pub const CONSTRAINT_DEGREE: u32 = 3;
     /// Folding factors.
-    pub const FOLDING_FACTORS: [u8; 2] = [3, 4];
+    pub const FOLDING_FACTORS: [u8; 2] = [5, 3];
     /// Domain shrink.
     pub const DOMAIN_SHRINK: [u8; 2] = [1, 1];
     /// Num queries.
-    pub const NUM_QUERIES: [u8; 2] = [18, 16];
+    pub const NUM_QUERIES: [u8; 2] = [18, 14];
     /// Grinding bits queries.
     pub const GRINDING_BITS_QUERIES: [u8; 2] = [26, 24];
     /// Num ood samples.
@@ -35,9 +35,9 @@ pub mod n16 {
     /// Log degree.
     pub const LOG_DEGREE: u32 = 16;
     /// Min blinding dof.
-    pub const MIN_BLINDING_DOF: u32 = 740;
+    pub const MIN_BLINDING_DOF: u32 = 2329;
     /// Expanded min blinding dof.
-    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 868;
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 2713;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 8;
     /// Jbr m.
@@ -49,15 +49,15 @@ pub mod n16 {
     /// Constraint degree.
     pub const CONSTRAINT_DEGREE: u32 = 3;
     /// Folding factors.
-    pub const FOLDING_FACTORS: [u8; 3] = [3, 3, 3];
+    pub const FOLDING_FACTORS: [u8; 2] = [5, 4];
     /// Domain shrink.
-    pub const DOMAIN_SHRINK: [u8; 3] = [1, 1, 1];
+    pub const DOMAIN_SHRINK: [u8; 2] = [1, 1];
     /// Num queries.
-    pub const NUM_QUERIES: [u8; 3] = [26, 22, 18];
+    pub const NUM_QUERIES: [u8; 2] = [26, 18];
     /// Grinding bits queries.
-    pub const GRINDING_BITS_QUERIES: [u8; 3] = [26, 24, 24];
+    pub const GRINDING_BITS_QUERIES: [u8; 2] = [26, 24];
     /// Num ood samples.
-    pub const NUM_OOD_SAMPLES: [u8; 2] = [1, 1];
+    pub const NUM_OOD_SAMPLES: [u8; 1] = [1];
 }
 
 /// WHIR schedule for 2^18 entries.
@@ -65,13 +65,13 @@ pub mod n18 {
     /// Log degree.
     pub const LOG_DEGREE: u32 = 18;
     /// Min blinding dof.
-    pub const MIN_BLINDING_DOF: u32 = 1056;
+    pub const MIN_BLINDING_DOF: u32 = 2550;
     /// Expanded min blinding dof.
-    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 1184;
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 2742;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 8;
     /// Jbr m.
-    pub const JBR_M: u32 = 8;
+    pub const JBR_M: u32 = 6;
     /// Hash size bits.
     pub const HASH_SIZE_BITS: u32 = 256;
     /// Batch size.
@@ -79,11 +79,11 @@ pub mod n18 {
     /// Constraint degree.
     pub const CONSTRAINT_DEGREE: u32 = 3;
     /// Folding factors.
-    pub const FOLDING_FACTORS: [u8; 3] = [3, 4, 4];
+    pub const FOLDING_FACTORS: [u8; 3] = [5, 4, 3];
     /// Domain shrink.
     pub const DOMAIN_SHRINK: [u8; 3] = [1, 1, 1];
     /// Num queries.
-    pub const NUM_QUERIES: [u8; 3] = [27, 22, 17];
+    pub const NUM_QUERIES: [u8; 3] = [27, 18, 15];
     /// Grinding bits queries.
     pub const GRINDING_BITS_QUERIES: [u8; 3] = [26, 24, 24];
     /// Num ood samples.
@@ -95,13 +95,13 @@ pub mod n20 {
     /// Log degree.
     pub const LOG_DEGREE: u32 = 20;
     /// Min blinding dof.
-    pub const MIN_BLINDING_DOF: u32 = 1093;
+    pub const MIN_BLINDING_DOF: u32 = 3380;
     /// Expanded min blinding dof.
-    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 1221;
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 3764;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 7;
     /// Jbr m.
-    pub const JBR_M: u32 = 10;
+    pub const JBR_M: u32 = 6;
     /// Hash size bits.
     pub const HASH_SIZE_BITS: u32 = 256;
     /// Batch size.
@@ -109,15 +109,15 @@ pub mod n20 {
     /// Constraint degree.
     pub const CONSTRAINT_DEGREE: u32 = 3;
     /// Folding factors.
-    pub const FOLDING_FACTORS: [u8; 4] = [3, 3, 3, 4];
+    pub const FOLDING_FACTORS: [u8; 3] = [5, 4, 4];
     /// Domain shrink.
-    pub const DOMAIN_SHRINK: [u8; 4] = [1, 1, 1, 1];
+    pub const DOMAIN_SHRINK: [u8; 3] = [1, 1, 1];
     /// Num queries.
-    pub const NUM_QUERIES: [u8; 4] = [30, 25, 20, 17];
+    pub const NUM_QUERIES: [u8; 3] = [31, 20, 16];
     /// Grinding bits queries.
-    pub const GRINDING_BITS_QUERIES: [u8; 4] = [26, 24, 24, 24];
+    pub const GRINDING_BITS_QUERIES: [u8; 3] = [26, 24, 24];
     /// Num ood samples.
-    pub const NUM_OOD_SAMPLES: [u8; 3] = [1, 1, 1];
+    pub const NUM_OOD_SAMPLES: [u8; 2] = [1, 1];
 }
 
 /// Insecure low-work schedule for unit tests only.
@@ -126,9 +126,9 @@ pub mod fast {
     /// Log degree.
     pub const LOG_DEGREE: u32 = 16;
     /// Min blinding dof.
-    pub const MIN_BLINDING_DOF: u32 = 284;
+    pub const MIN_BLINDING_DOF: u32 = 905;
     /// Expanded min blinding dof.
-    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 412;
+    pub const EXPANDED_MIN_BLINDING_DOF: u32 = 1289;
     /// Log inv rate.
     pub const LOG_INV_RATE: u32 = 8;
     /// Jbr m.
@@ -140,13 +140,13 @@ pub mod fast {
     /// Constraint degree.
     pub const CONSTRAINT_DEGREE: u32 = 3;
     /// Folding factors.
-    pub const FOLDING_FACTORS: [u8; 3] = [3, 3, 3];
+    pub const FOLDING_FACTORS: [u8; 2] = [5, 4];
     /// Domain shrink.
-    pub const DOMAIN_SHRINK: [u8; 3] = [1, 1, 1];
+    pub const DOMAIN_SHRINK: [u8; 2] = [1, 1];
     /// Num queries.
-    pub const NUM_QUERIES: [u8; 3] = [4, 3, 2];
+    pub const NUM_QUERIES: [u8; 2] = [4, 3];
     /// Grinding bits queries.
-    pub const GRINDING_BITS_QUERIES: [u8; 3] = [8, 8, 8];
+    pub const GRINDING_BITS_QUERIES: [u8; 2] = [8, 8];
     /// Num ood samples.
-    pub const NUM_OOD_SAMPLES: [u8; 2] = [1, 1];
+    pub const NUM_OOD_SAMPLES: [u8; 1] = [1];
 }

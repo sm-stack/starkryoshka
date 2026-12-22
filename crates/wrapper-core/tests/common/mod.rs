@@ -102,25 +102,27 @@ pub fn check(case: usize) -> Result {
     bad.public_values_hash[31] ^= 1;
     assert!(p.verify(bad, fixed, &v.proof).is_err());
 
-    let (zero, lookup) = p.lengths();
+    // Root, zerocheck rounds and values (plus the two ZK masks), then WHIR.
+    let zk = usize::from(p.mode == WrapMode::Zk);
+    let pcs = 32 + 24 * (12 * 8 + 8 + 2 * zk);
     let mut proof = v.proof.clone();
     let mut flip = |i: usize| {
         proof[i] ^= 1;
-        assert!(p.verify(public, fixed, &proof).is_err());
+        assert!(p.verify(public, fixed, &proof).is_err(), "accepted {i}");
         proof[i] ^= 1;
     };
     for i in [
         31,
         32 + 47,
-        32 + zero + 47,
-        32 + zero + lookup + 23,
+        pcs - 1,
+        pcs + 23,
+        v.proof.len() / 2,
         v.proof.len() - 1,
     ] {
         flip(i);
     }
-    if p.mode == WrapMode::Zk {
+    if zk == 1 {
         flip(32 + 23);
-        flip(32 + 38 * 24 - 1);
     }
     assert!(p.verify(public, fixed, &proof[..proof.len() - 1]).is_err());
     assert!(p.verify(public, fixed, &proof[..31]).is_err());

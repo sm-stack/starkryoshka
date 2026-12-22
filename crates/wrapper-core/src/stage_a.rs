@@ -2,8 +2,9 @@
 pub(crate) mod generated;
 use super::{
     PublicInputs, SetupMode, WhirParams, WrapMode, ZkVmId,
-    mini::{Error, Opening, Policy as Mini},
+    mini::{Error, Policy as Mini},
 };
+use starkryoshka_field::Fp;
 use starkryoshka_gkr::Config;
 use starkryoshka_transcript::{
     poseidon2::{self, Digest, StageATranscript},
@@ -41,7 +42,7 @@ impl Policy {
             WrapMode::Zk => generated::ZK,
         };
         if self.fast {
-            params.log_inv_rate = 4;
+            params.log_inv_rate -= 8;
             params.num_queries = &[4, 3];
             params.grinding_bits_queries = &[8, 8];
         }
@@ -51,12 +52,12 @@ impl Policy {
         if public.zkvm_id != ZkVmId::Zisk {
             return Err(Error::Statement);
         }
+        let key = poseidon2::decode(&public.program_vkey).ok_or(Error::Statement)?;
+        let output = poseidon2::decode(&public.public_values_hash).ok_or(Error::Statement)?;
+        // Everything up to the statement is a constant sponge prefix.
         let mut t = StageATranscript::new(0);
-        t.absorb(
-            b"mini/v3",
-            0,
-            b"gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v2",
-        )?;
+        t.absorb(b"mini/v4", 0, starkryoshka_circuit_dsl::STAGE_A_VERSION)?;
+        let p = self.schedule();
         t.absorb(
             b"policy",
             0,
@@ -67,16 +68,17 @@ impl Policy {
                 public.zkvm_id as u8,
             ],
         )?;
-        let p = self.schedule();
         t.absorb(b"folds", p.log_inv_rate, p.folding_factors)?;
         t.absorb(b"shrink", p.log_degree, p.domain_shrink)?;
         t.absorb(b"queries", p.min_zk_blinding_dof, p.num_queries)?;
         t.absorb(b"work", 0, p.grinding_bits_queries)?;
-        t.absorb(b"key", 0, &public.program_vkey)?;
-        t.absorb(b"output", 0, &public.public_values_hash)?;
+        let mut words = [Fp::ZERO; 8];
+        words[..4].copy_from_slice(&key);
+        words[4..].copy_from_slice(&output);
+        t.absorb_base_fields(b"public", 0, &words)?;
         t.absorb_digest(b"witness", 0, &root)?;
         Ok(Config {
-            n: 12,
+            n: starkryoshka_circuit_dsl::ROW_LOG,
             mode: self.mode,
             context: t.state(),
         })
@@ -85,23 +87,18 @@ impl Policy {
     /// # Errors
     /// Rejects wrong policies, malformed bytes, failed relations and invalid paths.
     pub fn verify(self, public: PublicInputs, proof: &[u8]) -> Result<()> {
-        self.replay(public, proof, || {})
-    }
-    fn replay(self, public: PublicInputs, proof: &[u8], after_gkr: impl FnOnce()) -> Result<()> {
         let (word, tail) = proof.split_first_chunk().ok_or(Error::Encoding)?;
         let root = poseidon2::decode(word).ok_or(Error::Encoding)?;
-        let (a, b) = self.mini().lengths();
-        let (zero, tail) = tail.split_at_checked(a).ok_or(Error::Encoding)?;
-        let (lookup, pcs) = tail.split_at_checked(b).ok_or(Error::Encoding)?;
-        let o = self
-            .mini()
-            .opening::<StageA>(self.config(public, root)?, public, zero, lookup)?;
-        after_gkr();
+        let (zero, pcs) = tail
+            .split_at_checked(self.mini().zero_len())
+            .ok_or(Error::Encoding)?;
+        let c = self.config(public, root)?;
+        let o = self.mini().opening::<StageA>(c, public, zero, None)?;
         let statement = Statement {
             context: o.context,
             setup_root: Digest::default(),
             witness_root: root,
-            claims: &o.claims()[..Opening::<Digest>::count(self.mode)],
+            claims: &o.claims(),
             linear: Some(o.linear(self.mode)),
         };
         Ok(WhirVerifier::<StageA>::verify(
@@ -117,60 +114,36 @@ impl Policy {
     #[cfg(feature = "prover")]
     pub fn prove(self, public: PublicInputs) -> Result<Vec<u8>> {
         use starkryoshka_whir::Committed;
-        let (trace, zm, lm) = self.mini().trace(public)?;
+        let (trace, masks) = self.mini().trace(public)?;
         let oracle = Committed::<StageA>::new(self.schedule(), &trace.witness, None)?;
         let root = oracle.roots().0;
         let c = self.config(public, root)?;
-        let (zero, lookup) = Mini::reductions::<StageA>(c, &trace, zm, lm)?;
-        let o = self.mini().opening::<StageA>(c, public, &zero, &lookup)?;
+        let zero = self.mini().reduction::<StageA>(c, &trace, masks)?;
+        let o = self.mini().opening::<StageA>(c, public, &zero, None)?;
         let pcs = oracle
-            .prove_batch(
-                o.context,
-                &o.claims()[..Opening::<Digest>::count(self.mode)],
-                Some(o.linear(self.mode)),
-            )?
+            .prove_batch(o.context, &o.claims(), Some(o.linear(self.mode)))?
             .encode();
-        Ok([poseidon2::encode(root).as_slice(), &zero, &lookup, &pcs].concat())
+        Ok([poseidon2::encode(root).as_slice(), &zero, &pcs].concat())
     }
 }
 
-/// Exact operation counts for one successful replay. Products include
-/// squarings and constant products, excluding representation conversions
-/// and the products internal to the separately counted permutation.
+/// Exact permutation counts for one successful replay.
+#[cfg(feature = "metrics")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageAStats {
     /// All Fiat–Shamir sessions, including work checks.
     pub transcript: u64,
-    /// Rate-six permutations on unique cosets.
+    /// Rate-twelve permutations on unique cosets.
     pub leaves: u64,
     /// Unique internal four-way nodes.
     pub parents: u64,
-    /// GKR, fixed evaluations and wiring.
-    pub gkr_products: u64,
-    /// WHIR verification including NTTs, inversions and terminal checks.
-    pub whir_products: u64,
 }
+#[cfg(feature = "metrics")]
 impl StageAStats {
     /// Complete permutation count.
     #[must_use]
     pub const fn permutations(self) -> u64 {
         self.transcript + self.leaves + self.parents
-    }
-    /// One witness cell per fifth power. Excludes all other work.
-    #[must_use]
-    pub const fn sbox_cells(self) -> u64 {
-        self.permutations() * poseidon2::SBOXES as u64
-    }
-    /// Direct arithmetic trace with one cell per product or fifth power.
-    /// Includes neither wiring nor bit decomposition.
-    #[must_use]
-    pub const fn arithmetic_cells(self) -> u64 {
-        self.sbox_cells() + self.gkr_products + self.whir_products
-    }
-    /// Necessary capacity check for that direct trace, before other constraints.
-    #[must_use]
-    pub const fn fits_n14(self) -> bool {
-        self.arithmetic_cells() <= 1 << 14
     }
 }
 
@@ -180,26 +153,22 @@ impl Policy {
     /// # Errors
     /// Returns the same failures as [`Self::verify`].
     pub fn verify_with_stats(self, public: PublicInputs, proof: &[u8]) -> Result<StageAStats> {
-        use starkryoshka_field::Fp;
         use starkryoshka_merkle::quaternary;
-        let snapshot = || (Fp::products(), poseidon2::permutations());
-        let products = |(x, p): (u64, u64), (y, q): (u64, u64)| {
-            y.wrapping_sub(x) - q.wrapping_sub(p) * 3 * poseidon2::SBOXES as u64
+        let snapshot = || {
+            [
+                poseidon2::permutations(),
+                quaternary::leaves(),
+                quaternary::parents(),
+            ]
         };
         let start = snapshot();
-        let mut middle = start;
-        let leaves = quaternary::leaves();
-        let parents = quaternary::parents();
-        self.replay(public, proof, || middle = snapshot())?;
+        self.verify(public, proof)?;
         let end = snapshot();
-        let leaves = quaternary::leaves().wrapping_sub(leaves);
-        let parents = quaternary::parents().wrapping_sub(parents);
+        let [all, leaves, parents] = core::array::from_fn(|i| end[i].wrapping_sub(start[i]));
         Ok(StageAStats {
-            transcript: end.1.wrapping_sub(start.1) - leaves - parents,
+            transcript: all - leaves - parents,
             leaves,
             parents,
-            gkr_products: products(start, middle),
-            whir_products: products(middle, end),
         })
     }
 }

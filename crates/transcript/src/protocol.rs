@@ -15,6 +15,20 @@ pub trait Suite: Sized {
     /// # Errors
     /// Returns a framing error for invalid inputs.
     fn session(mode: u8, base: Self::Digest, kind: &[u8]) -> Result<Self::Channel>;
+    /// Bind verifier-fixed parameters too. Algebraic suites place them ahead
+    /// of the context, which leaves a constant sponge prefix.
+    /// # Errors
+    /// Returns a framing error for invalid inputs.
+    fn session_with(
+        mode: u8,
+        base: Self::Digest,
+        kind: &[u8],
+        params: &[u8],
+    ) -> Result<Self::Channel> {
+        let mut t = Self::session(mode, base, kind)?;
+        t.absorb(b"shape", 0, params)?;
+        Ok(t)
+    }
 }
 impl<H: Hasher> Suite for H {
     type Digest = Digest;

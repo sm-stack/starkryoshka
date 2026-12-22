@@ -1,5 +1,6 @@
 //! Replayable WHIR conformance vectors. Private proofs are never seeded.
-use super::{Fixture, Fp, K, Result, fs, words};
+use super::{Fixture, K, Result, ext, fs, words};
+use starkryoshka_field::Ef;
 use starkryoshka_whir::{Claim, Statement, WhirParams, WhirVerifier, WrapMode};
 use std::path::{Path, PathBuf};
 
@@ -17,9 +18,9 @@ fn params(name: &str) -> Result<WhirParams<'static>> {
     match name {
         "n16" | "n16-private" => {}
         "fast" | "private" | "single" | "full" => {
-            p.num_queries = &[4, 3, 2];
-            p.grinding_bits_queries = &[8; 3];
-            p.min_zk_blinding_dof = if mode == WrapMode::Zk { 412 } else { 284 };
+            // The production blinding budget covers the smaller fast exposure.
+            p.num_queries = &[4, 3];
+            p.grinding_bits_queries = &[8; 2];
             // Keep insecure constants confined to the test vector tool. Refuse
             // to replay a fixture if the audited fixture schedule has changed.
             let profile: serde_json::Value = serde_json::from_str(include_str!(
@@ -47,12 +48,12 @@ fn params(name: &str) -> Result<WhirParams<'static>> {
     }
     Ok(p)
 }
-fn points() -> [Vec<Fp>; 2] {
-    [2, 19].map(|start| (start..start + 16).map(Fp::from_u64).collect())
+fn points() -> [Vec<Ef>; 2] {
+    [2, 19].map(|start| (start..start + 16).map(Ef::from_u64).collect())
 }
 #[cfg(feature = "prover")]
 pub fn emit(name: &str) -> Result<()> {
-    use super::{encoded, field_word};
+    use super::{Fp, encoded, ext_words};
     use starkryoshka_whir::{Committed, evaluate};
     use std::time::Instant;
     let p = params(name)?;
@@ -68,14 +69,15 @@ pub fn emit(name: &str) -> Result<()> {
         let fixed = if p.batch_size == 2 {
             evaluate(&setup, point)?
         } else {
-            Fp::ZERO
+            Ef::ZERO
         };
         claims.push(Claim {
             point,
             value,
             setup: fixed,
         });
-        values.extend([field_word(value), field_word(fixed)]);
+        values.extend(ext_words(value));
+        values.extend(ext_words(fixed));
     }
     let timer = Instant::now();
     let oracle = Committed::<K>::new(p, &witness, (p.batch_size == 2).then_some(setup.as_slice()))?;
@@ -109,14 +111,15 @@ fn verify(name: &str, f: &Fixture) -> Result<()> {
             .and_then(|s| s.strip_prefix("0x"))
             .ok_or("bad proof hex")?,
     )?;
-    if roots.len() != 2 || values.len() != 4 {
+    if roots.len() != 2 || values.len() != 12 {
         return Err("bad fixture length".into());
     }
     let points = points();
+    let decoded = values.chunks(3).map(ext).collect::<Result<Vec<_>>>()?;
     let claims = [0, 1].map(|i| Claim {
         point: &points[i],
-        value: Fp::from_be_bytes_mod_order(&values[2 * i]),
-        setup: Fp::from_be_bytes_mod_order(&values[2 * i + 1]),
+        value: decoded[2 * i],
+        setup: decoded[2 * i + 1],
     });
     let s = Statement {
         context: [0; 32],

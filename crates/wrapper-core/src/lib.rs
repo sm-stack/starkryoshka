@@ -140,10 +140,7 @@ mod tests {
     #[cfg(feature = "prover")]
     #[test]
     fn os_mask_is_canonical() {
-        assert!(
-            super::sample_zk_mask()
-                .is_ok_and(|v| v.to_be_bytes() < starkryoshka_field::MODULUS_BE_BYTES)
-        );
+        assert!(super::sample_zk_mask().is_ok_and(|v| v.as_u64() < starkryoshka_field::MODULUS));
     }
 }
 

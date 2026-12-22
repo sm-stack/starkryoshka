@@ -1,26 +1,30 @@
 //! Adjacent leaves are table and query fractions at a common row.
 use super::{
-    Config, Error, Fp, GkrVerifier, Point, Reader, Reduction, Result, Session, Suite, lerp, mle,
+    Config, Ef, Error, GkrVerifier, Point, Reader, Reduction, Result, Session, Suite, lerp, mle,
     small,
 };
 use starkryoshka_transcript::protocol::Coins as _;
-pub(super) fn mask_len(n: usize) -> usize {
-    n + 3 * n * (n + 1) / 2
+pub(super) fn shape(n: usize) -> super::Shape {
+    super::Shape {
+        first: 1,
+        last: n,
+        degree: 3,
+    }
 }
-fn combine(v: &[Fp], lambda: Fp) -> Fp {
+fn combine(v: &[Ef], lambda: Ef) -> Ef {
     v[0] * v[3] + v[2] * v[1] + lambda * v[1] * v[3]
 }
 struct Layer {
-    frac: [Fp; 2],
+    frac: [Ef; 2],
     point: Point,
-    next_lambda: Option<Fp>,
+    next_lambda: Option<Ef>,
 }
 impl Layer {
-    fn root<H: Suite>(st: &mut Session<H>, frac: [Fp; 2]) -> Result<Self> {
-        if frac[1] == Fp::ZERO {
+    fn root<H: Suite>(st: &mut Session<H>, frac: [Ef; 2]) -> Result<Self> {
+        if frac[1] == Ef::ZERO {
             return Err(Error::Pole);
         }
-        if frac[0] != Fp::ZERO {
+        if frac[0] != Ef::ZERO {
             return Err(Error::Relation);
         }
         st.t.absorb_fields(b"root", 0, &frac)?;
@@ -30,7 +34,7 @@ impl Layer {
             next_lambda: None,
         })
     }
-    fn mix<H: Suite>(&self, st: &mut Session<H>) -> Result<(Fp, Fp)> {
+    fn mix<H: Suite>(&self, st: &mut Session<H>) -> Result<(Ef, Ef)> {
         let lambda = match self.next_lambda {
             Some(x) => x,
             None => st.t.challenge_field(b"lambda", small(self.point.n))?,
@@ -41,11 +45,11 @@ impl Layer {
         &mut self,
         st: &mut Session<H>,
         point: &Point,
-        v: &[Fp],
+        v: &[Ef],
         last: bool,
-    ) -> Result<Fp> {
+    ) -> Result<Ef> {
         let u = if H::COMPACT && !last {
-            let mut pair = [Fp::ZERO; 2];
+            let mut pair = [Ef::ZERO; 2];
             st.t.challenge_fields(b"branch-lambda", small(point.n), &mut pair)?;
             self.next_lambda = Some(pair[1]);
             pair[0]
@@ -69,29 +73,29 @@ impl<H: Suite> GkrVerifier<H> {
     /// Rejects invalid roots, layers, framing and mask messages.
     pub fn verify_logup_gkr(c: Config<H::Digest>, proof: &[u8]) -> Result<Reduction<H::Digest>> {
         let n = usize::from(c.n);
-        let len = mask_len(n);
+        let shape = shape(n);
         let mut input = Reader(proof);
-        c.validate(len)?;
-        let mut st = Session::<H>::new(c, 3, 3)?;
+        c.validate(shape)?;
+        let mut st = Session::<H>::new(c, 3, 3, &[])?;
         let gamma = st.t.challenge_field(b"gamma", 0)?;
-        let mut root = [Fp::ZERO; 2];
+        let mut root = [Ef::ZERO; 2];
         input.fields(&mut root)?;
         let mut layer = Layer::root(&mut st, root)?;
         for i in 0..=n {
             let (lambda, claim) = layer.mix(&mut st)?;
-            let mut v = [Fp::ZERO; 4];
+            let mut v = [Ef::ZERO; 4];
             let point = st.verify_rounds(&mut input, i, 3, claim, &mut v, |x, v| {
                 mle::eq_eval(layer.point.slice(), x) * combine(v, lambda)
             })?;
             let u = layer.descend(&mut st, &point, &v, i == n)?;
             if i == n {
-                if v[2] != Fp::MINUS_ONE {
+                if v[2] != Ef::MINUS_ONE {
                     return Err(Error::Relation);
                 }
                 let mut result = st.reduce(&point, &[v[0], gamma - v[1], gamma - v[3]])?;
                 result.fraction = Some(layer.frac);
                 result.selector = Some(u);
-                return st.finish(&input, len, result);
+                return st.finish(&input, shape, result);
             }
         }
         Err(Error::Shape)
@@ -104,24 +108,24 @@ impl<H: Suite> GkrVerifier<H> {
 #[cfg(feature = "prover")]
 pub fn prove<H: Suite>(
     c: Config<H::Digest>,
-    multiplicity: &[Fp],
-    table: &[Fp],
-    query: &[Fp],
+    multiplicity: &[Ef],
+    table: &[Ef],
+    query: &[Ef],
     masks: super::ProverMasks,
 ) -> Result<super::Proof> {
     let n = usize::from(c.n);
-    let mut out = super::prover::Writer::new(c, masks, mask_len(n))?;
+    let mut out = super::prover::Writer::new(c, masks, shape(n))?;
     if [multiplicity, table, query]
         .iter()
         .any(|v| v.len() != 1 << n)
     {
         return Err(Error::Shape);
     }
-    let mut st = Session::<H>::new(c, 3, 3)?;
+    let mut st = Session::<H>::new(c, 3, 3, &[])?;
     let gamma = st.t.challenge_field(b"gamma", 0)?;
     let mut nodes = Vec::with_capacity(2 << n);
     for ((&m, &t), &q) in multiplicity.iter().zip(table).zip(query) {
-        nodes.extend([[m, gamma - t], [Fp::MINUS_ONE, gamma - q]]);
+        nodes.extend([[m, gamma - t], [Ef::MINUS_ONE, gamma - q]]);
     }
     let mut levels = Vec::with_capacity(n + 1);
     while nodes.len() > 1 {

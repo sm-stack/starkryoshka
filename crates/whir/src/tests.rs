@@ -13,6 +13,11 @@ impl Hasher for Alternate {
     }
 }
 
+// Base-valued points make later messages redundant and fail the rank gate.
+fn extension(i: u64) -> Ef {
+    Ef([i, i * i + 1, i + 9].map(Fp::from_u64))
+}
+
 fn schedule(mode: WrapMode, batch_size: u8, frontier_depth: u8) -> WhirParams<'static> {
     WhirParams {
         log_degree: 10,
@@ -27,13 +32,13 @@ fn schedule(mode: WrapMode, batch_size: u8, frontier_depth: u8) -> WhirParams<'s
         hash_size_bits: 256,
         wrap_mode: mode,
         frontier_depth,
-        min_zk_blinding_dof: 149,
+        min_zk_blinding_dof: 399,
     }
 }
 fn exercise<H: Hasher>(params: WhirParams) -> Result<Digest> {
     let table: Vec<_> = (0..1024).map(|i| Fp::from_u64(i * i + 7)).collect();
     let setup: Vec<_> = (0..1024).map(|i| Fp::from_u64(i * 17 + 3)).collect();
-    let point: Vec<_> = (2..12).map(Fp::from_u64).collect();
+    let point: Vec<_> = (2..12).map(extension).collect();
     let fixed = (params.batch_size == 2).then_some(setup.as_slice());
     let claim = Claim {
         point: &point,
@@ -41,7 +46,7 @@ fn exercise<H: Hasher>(params: WhirParams) -> Result<Digest> {
         setup: if let Some(data) = fixed {
             evaluate(data, &point)?
         } else {
-            Fp::ZERO
+            Ef::ZERO
         },
     };
     let committed = Committed::<H>::new(params, &table, fixed)?;
@@ -63,7 +68,7 @@ fn exercise<H: Hasher>(params: WhirParams) -> Result<Digest> {
         mutations::<H>(params, statement, &proof)?;
     }
     let wrong = Claim {
-        value: claim.value + Fp::ONE,
+        value: claim.value + Ef::ONE,
         ..claim
     };
     assert!(
@@ -130,7 +135,7 @@ fn invalid_schedules() {
             ..good
         },
         WhirParams {
-            min_zk_blinding_dof: 148,
+            min_zk_blinding_dof: 398,
             ..good
         },
         WhirParams {
@@ -178,25 +183,18 @@ fn invalid_schedules() {
     }
 }
 
+// A Boolean point touches one logical entry. The next fold message would
+// expose three coordinates protected by a single base-field mask.
 #[test]
-fn private_boolean_claim() -> Result<()> {
+fn private_boolean_claim_aborts() -> Result<()> {
     let params = schedule(WrapMode::Zk, 1, 0);
     let oracle = Committed::<K>::new(params, &vec![Fp::ONE; 1024], None)?;
     let claim = Claim {
-        point: &[Fp::ZERO; 10],
-        value: Fp::ONE,
-        setup: Fp::ZERO,
+        point: &[Ef::ZERO; 10],
+        value: Ef::ONE,
+        setup: Ef::ZERO,
     };
-    let (witness_root, setup_root) = oracle.roots();
-    let statement = Statement {
-        context: [0; 32],
-        setup_root,
-        linear: None,
-        witness_root,
-        claims: &[claim],
-    };
-    let proof = oracle.prove(statement.context, statement.claims)?;
-    WhirVerifier::<K>::verify(params, statement, None, &proof.encode())?;
+    assert_eq!(oracle.prove([0; 32], &[claim]).err(), Some(Error::MaskRank));
     Ok(())
 }
 
@@ -206,13 +204,13 @@ fn mutations<H: Hasher>(params: WhirParams, statement: Statement, proof: &[u8]) 
     // replaying the first transcript to count its canonical siblings.
     let mut st = start::<H>(params, statement, None)?;
     let mut wire = verifier::Reader(proof);
-    wire.folds(&mut st, 0, &mut [Fp::ZERO; 3], false)?;
+    wire.folds(&mut st, 0, &mut [Ef::ZERO; 3], false)?;
     st.t.absorb_digest(b"root", 1, &wire.word()?)?;
     let _ = ood(&mut st.t, 1, 7, 10)?;
     st.t.absorb_field(b"answer", 1, wire.field()?)?;
     st.t.verify_grinding(0, 4, u64::from_be_bytes(wire.word()?))?;
     let q = Queries::sample(&mut st.t, params, 0)?;
-    let sibling = 208 + q.unique * 192;
+    let sibling = 208 + q.unique * 64;
     let final_start = sibling + 32 * verifier::sibling_count(q.indices(), 9, 0) + 144;
     for offset in [
         23,
@@ -230,7 +228,7 @@ fn mutations<H: Hasher>(params: WhirParams, statement: Statement, proof: &[u8]) 
         assert!(reject(&bad).is_err(), "offset {offset}");
     }
     let mut bad = proof.to_vec();
-    bad[..24].copy_from_slice(&starkryoshka_field::MODULUS_BE_BYTES);
+    bad[8..16].copy_from_slice(&starkryoshka_field::MODULUS_BE_BYTES);
     assert_eq!(reject(&bad), Err(Error::Encoding));
     assert!(reject(&proof[..proof.len() - 1]).is_err());
     assert_eq!(reject(&[proof, &[0]].concat()), Err(Error::Encoding));
@@ -242,13 +240,13 @@ fn sparse_batches() -> Result<()> {
     let table: Vec<_> = (0..1024).map(Fp::from_u64).collect();
     let setup = table.clone();
     let offset = 957;
-    let point: Vec<_> = (2..12).map(Fp::from_u64).collect();
-    let weights: Vec<_> = (1..=67).map(Fp::from_u64).collect();
+    let point: Vec<_> = (2..12).map(extension).collect();
+    let weights: Vec<_> = (1..=67).map(Ef::from_u64).collect();
     let value = weights
         .iter()
         .zip(&table[offset..])
         .map(|(&w, &v)| w * v)
-        .sum::<Fp>();
+        .sum::<Ef>();
     let linear = LinearClaim {
         offset,
         weights: &weights,
@@ -267,7 +265,7 @@ fn sparse_batches() -> Result<()> {
                 setup: if batch == 2 {
                     evaluate(&setup, &point)?
                 } else {
-                    Fp::ZERO
+                    Ef::ZERO
                 },
             }];
             let s = Statement {
@@ -295,7 +293,7 @@ fn sparse_batches() -> Result<()> {
             verify(Some(linear))?;
             assert!(verify(None).is_err());
             let mut wrong = weights.clone();
-            wrong[1] = Fp::from_u64(3);
+            wrong[1] = Ef::from_u64(3);
             let mut changed = value.to_be_bytes();
             changed[23] ^= 1;
             for bad in [
@@ -308,7 +306,7 @@ fn sparse_batches() -> Result<()> {
                     ..linear
                 },
                 LinearClaim {
-                    value: Fp::from_be_bytes(&changed).ok_or(Error::Claim)?,
+                    value: Ef::from_be_bytes(&changed).ok_or(Error::Claim)?,
                     ..linear
                 },
             ] {
@@ -341,22 +339,22 @@ fn sparse_batches() -> Result<()> {
 fn direct_projection_and_unit_are_both_bound() -> Result<()> {
     let p = schedule(WrapMode::NonZk, 1, 0);
     let table: Vec<_> = (1..=1024).map(Fp::from_u64).collect();
-    let mut weights = vec![Fp::ZERO; table.len()];
-    weights[1023] = Fp::ONE;
+    let mut weights = vec![Ef::ZERO; table.len()];
+    weights[1023] = Ef::ONE;
     let oracle = Committed::<K>::new(p, &table, None)?;
     let root = oracle.roots().0;
-    let value = table[1023];
+    let value = Ef::from_base(table[1023]);
     let context = [91; 32];
     let proof = oracle.prove_direct(context, &weights, value)?.encode();
     // The last slot has all low and high coordinate bits set.
     let verify = |claim, error| {
         WhirVerifier::<K>::verify_direct(p, context, root, claim, &proof, |coins, poly| {
-            Ok(coins.iter().product::<Fp>() * poly[poly.len() - 1] + error)
+            Ok(coins.iter().copied().product::<Ef>() * poly[poly.len() - 1] + error)
         })
     };
-    verify(value, Fp::ZERO)?;
-    assert!(verify(value + Fp::ONE, Fp::ZERO).is_err());
-    assert!(verify(value, Fp::ONE).is_err());
+    verify(value, Ef::ZERO)?;
+    assert!(verify(value + Ef::ONE, Ef::ZERO).is_err());
+    assert!(verify(value, Ef::ONE).is_err());
     let mut wrong = table;
     wrong[0] = Fp::ZERO;
     assert!(matches!(
@@ -374,8 +372,8 @@ fn terminal_prefix_is_canonical() -> Result<()> {
     table[0] = Fp::ONE;
     // Six folds leave sixteen blocks. Use the final slot of block seven.
     table[511] = Fp::ONE;
-    let weights = table.clone();
-    let value = Fp::from_u64(2);
+    let weights: Vec<_> = table.iter().copied().map(Ef::from_base).collect();
+    let value = Ef::from_u64(2);
     let commit = || Committed::<K>::new(p, &table, None);
     let root = commit()?.roots().0;
     let prove = |n| commit()?.prove_direct_prefix(context, &weights, value, n);
@@ -384,9 +382,11 @@ fn terminal_prefix_is_canonical() -> Result<()> {
     assert_eq!(full.len(), short.len() + 8 * 24);
     let verify = |bytes: &[u8], n| {
         WhirVerifier::<K>::verify_direct_prefix(p, context, root, value, bytes, n, |coins, poly| {
-            assert!(poly[8..].iter().all(|&x| x == Fp::ZERO));
-            let low: Fp = coins.iter().map(|&x| Fp::ONE - x).product();
-            Ok(low * poly[0] + coins.iter().product::<Fp>() * poly[7])
+            if poly[8..].iter().any(|&x| x != Ef::ZERO) {
+                return Err(Error::Relation);
+            }
+            let low: Ef = coins.iter().map(|&x| Ef::ONE - x).product();
+            Ok(low * poly[0] + coins.iter().copied().product::<Ef>() * poly[7])
         })
     };
     verify(&short, Some(8))?;

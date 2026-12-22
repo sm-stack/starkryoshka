@@ -131,9 +131,8 @@ impl ZkBlindingBudget {
 #[cfg(feature = "prover")]
 pub fn sample_zk_mask() -> Result<starkryoshka_field::Fp, BlindingError> {
     loop {
-        let mut bytes = [0; 24];
+        let mut bytes = [0; 8];
         getrandom::fill(&mut bytes).map_err(|_| BlindingError::EntropyUnavailable)?;
-        bytes[0] &= 0x7f;
         if let Some(x) = starkryoshka_field::Fp::from_be_bytes(&bytes) {
             return Ok(x);
         }

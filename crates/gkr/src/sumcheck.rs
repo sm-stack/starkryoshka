@@ -1,20 +1,30 @@
-//! Degree-two, degree-three and degree-six sumcheck. Standalone instances sum a
-//! product of two, three or six multilinear columns.
+//! Sumcheck of degree two, three, four, six or eight. Each round sends the
+//! monomial coefficients of its polynomial except the linear one, which
+//! follows from the incoming Boolean sum. Verifiers need only Horner's rule.
+#[cfg(feature = "prover")]
+use super::lerp;
 use super::{
-    Config, Error, Fp, GkrVerifier, Mask, Point, Reader, Reduction, Result, Session, Suite, lerp,
-    small,
+    Config, Ef, Error, GkrVerifier, Mask, Point, Reader, Reduction, Result, Session, Suite, small,
 };
 use starkryoshka_transcript::protocol::Coins as _;
 
+pub(super) fn shape(n: usize, degree: usize) -> super::Shape {
+    super::Shape {
+        first: n,
+        last: n,
+        degree,
+    }
+}
+
 pub(crate) struct Round {
-    claim: Fp,
-    rho: Fp,
-    sum: Fp,
+    claim: Ef,
+    rho: Ef,
+    sum: Ef,
     d: usize,
     point: Point,
 }
 impl Round {
-    pub fn check(self, value: Fp, terminal: Fp) -> Result<()> {
+    pub fn check(self, value: Ef, terminal: Ef) -> Result<()> {
         if self.claim != terminal + self.rho * value {
             return Err(Error::Relation);
         }
@@ -22,12 +32,12 @@ impl Round {
     }
 }
 impl<H: Suite> Session<H> {
-    fn begin(&mut self, n: usize, d: usize, mut claim: Fp, sum: Fp) -> Result<Round> {
-        let mut rho = Fp::ZERO;
+    fn begin(&mut self, n: usize, d: usize, mut claim: Ef, sum: Ef) -> Result<Round> {
+        let mut rho = Ef::ZERO;
         if self.private && n != 0 {
             self.t.absorb_field(b"mask-sum", small(n), sum)?;
             rho = self.t.challenge_field(b"rho", small(n))?;
-            if rho == Fp::ZERO {
+            if rho == Ef::ZERO {
                 return Err(Error::Challenge);
             }
             claim += rho * sum;
@@ -40,62 +50,21 @@ impl<H: Suite> Session<H> {
             point: Point::default(),
         })
     }
-    fn step(&mut self, state: &mut Round, message: &[Fp]) -> Result<Fp> {
+    fn step(&mut self, state: &mut Round, message: &[Ef]) -> Result<Ef> {
         let j = small(state.point.n);
         self.t.absorb_fields(b"round", j, message)?;
         let r = self.t.challenge_field(b"coin", j)?;
-        // Newton forward differences at 0,1,2,3.
-        let a = message[0];
-        let b = state.claim - a;
-        let second = message[1] - b.double() + a;
-        let rr = r * (r - Fp::ONE);
-        let half = Fp::from_canonical_limbs([1, 0, 0x3000_0000_0000_0000]).ok_or(Error::Shape)?;
-        state.claim = lerp(a, b, r) + rr * half * second;
-        if state.d == 3 {
-            let sixth =
-                Fp::from_canonical_limbs([1, 0, 0x5000_0000_0000_0000]).ok_or(Error::Shape)?;
-            state.claim +=
-                rr * (r - Fp::TWO) * sixth * (message[2] - message[1].double() + b - second);
-        }
-        if state.d == 6 {
-            // Extend the Newton basis from the quadratic prefix through 6.
-            let mut diff = [
-                a, b, message[1], message[2], message[3], message[4], message[5],
-            ];
-            let mut falling = rr;
-            let inverse_factorials = [
-                [1, 0, 0x5000_0000_0000_0000],
-                [1, 0, 0x5c00_0000_0000_0000],
-                [
-                    0x9999_9999_9999_999a,
-                    0x9999_9999_9999_9999,
-                    0x2599_9999_9999_9999,
-                ],
-                [
-                    0x4444_4444_4444_4445,
-                    0x4444_4444_4444_4444,
-                    0x4644_4444_4444_4444,
-                ],
-            ];
-            for i in 1..=6 {
-                for j in 0..7 - i {
-                    diff[j] = diff[j + 1] - diff[j];
-                }
-                if i >= 3 {
-                    falling *= r - Fp::from_u64(i as u64 - 1);
-                    let inv =
-                        Fp::from_canonical_limbs(inverse_factorials[i - 3]).ok_or(Error::Shape)?;
-                    state.claim += falling * inv * diff[0];
-                }
-            }
-        }
+        let (&constant, high) = message.split_first().ok_or(Error::Shape)?;
+        let linear = state.claim - constant.double() - high.iter().copied().sum::<Ef>();
+        let tail = high.iter().rev().fold(Ef::ZERO, |v, &c| (v + c) * r);
+        state.claim = (tail + linear) * r + constant;
         state.point.x[state.point.n] = r;
         state.point.n += 1;
         Ok(r)
     }
-    fn end(&mut self, state: Round, value: Fp, values: &[Fp], terminal: Fp) -> Result<Point> {
+    fn end(&mut self, state: Round, value: Ef, values: &[Ef], terminal: Ef) -> Result<Point> {
         let point = state.point;
-        if state.rho != Fp::ZERO {
+        if state.rho != Ef::ZERO {
             self.t.absorb_field(b"mask-eval", small(point.n), value)?;
             self.masks[self.count] = Mask {
                 point,
@@ -114,17 +83,17 @@ impl<H: Suite> Session<H> {
         input: &mut Reader,
         n: usize,
         d: usize,
-        claim: Fp,
-        values: &mut [Fp],
-        f: impl FnOnce(&[Fp], &[Fp]) -> Fp,
+        claim: Ef,
+        values: &mut [Ef],
+        f: impl FnOnce(&[Ef], &[Ef]) -> Ef,
     ) -> Result<Point> {
         let private = self.private && n != 0;
-        let mut mask = [Fp::ZERO];
+        let mut mask = [Ef::ZERO];
         if private {
             input.fields(&mut mask)?;
         }
         let mut state = self.begin(n, d, claim, mask[0])?;
-        let mut message = [Fp::ZERO; 6];
+        let mut message = [Ef::ZERO; 8];
         for _ in 0..n {
             input.fields(&mut message[..d])?;
             let _ = self.step(&mut state, &message[..d])?;
@@ -145,32 +114,55 @@ impl<H: Suite> GkrVerifier<H> {
     pub fn verify_sumcheck(
         c: Config<H::Digest>,
         d: u8,
-        claim: Fp,
+        claim: Ef,
         proof: &[u8],
     ) -> Result<Reduction<H::Digest>> {
-        if !matches!(d, 2 | 3 | 6) {
+        if !matches!(d, 2 | 3 | 4 | 6 | 8) {
             return Err(Error::Shape);
         }
         let mut input = Reader(proof);
         let n = usize::from(c.n);
-        let len = 1 + n * usize::from(d);
-        c.validate(len)?;
-        let mut st = Session::<H>::new(c, 1, d)?;
+        let shape = shape(n, d.into());
+        c.validate(shape)?;
+        let mut st = Session::<H>::new(c, 1, d, &[])?;
         st.t.absorb_field(b"sum", 0, claim)?;
-        let values = &mut [Fp::ZERO; 6][..usize::from(d)];
+        let values = &mut [Ef::ZERO; 8][..usize::from(d)];
         let point = st.verify_rounds(&mut input, n, d.into(), claim, values, |_, v| {
             v.iter().copied().product()
         })?;
         let result = st.reduce(&point, values)?;
-        st.finish(&input, len, result)
+        st.finish(&input, shape, result)
     }
 }
 
 #[cfg(feature = "prover")]
 use super::{Proof, prover::Writer};
 #[cfg(feature = "prover")]
-fn eval(coeff: &[Fp], x: Fp) -> Fp {
-    x * coeff.iter().rev().fold(Fp::ZERO, |acc, &c| acc * x + c)
+use rayon::prelude::*;
+// Interpolate values at 0..=d in place, through Newton's divided differences.
+#[cfg(feature = "prover")]
+fn interpolate(v: &mut [Ef]) -> Result<()> {
+    let d = v.len() - 1;
+    for i in 1..=d {
+        let inverse = starkryoshka_field::Fp::from_u64(i as u64)
+            .inv()
+            .ok_or(Error::Shape)?;
+        for j in (i..=d).rev() {
+            v[j] = (v[j] - v[j - 1]) * inverse;
+        }
+    }
+    for i in (0..d).rev() {
+        let node = starkryoshka_field::Fp::from_u64(i as u64);
+        for j in i..d {
+            let high = v[j + 1];
+            v[j] -= high * node;
+        }
+    }
+    Ok(())
+}
+#[cfg(feature = "prover")]
+fn eval(coeff: &[Ef], x: Ef) -> Ef {
+    x * coeff.iter().rev().fold(Ef::ZERO, |acc, &c| acc * x + c)
 }
 #[cfg(feature = "prover")]
 impl<H: Suite> Session<H> {
@@ -178,64 +170,78 @@ impl<H: Suite> Session<H> {
     pub(super) fn prove_rounds(
         &mut self,
         out: &mut Writer,
-        mut cols: Vec<Vec<Fp>>,
+        mut cols: Vec<Vec<Ef>>,
         d: usize,
-        claim: Fp,
+        claim: Ef,
         weighted: bool,
-        f: impl Fn(&[Fp]) -> Fp,
-    ) -> Result<(Point, Vec<Fp>)> {
+        f: impl Fn(&[Ef]) -> Ef + Sync,
+    ) -> Result<(Point, Vec<Ef>)> {
         let n = cols[0].len().trailing_zeros() as usize;
         let width = cols.len() - usize::from(weighted);
         let private = self.private && n != 0;
         let coeff = out.next_mask(if private { 1 + d * n } else { 0 })?.to_vec();
         let mut prefix = coeff.first().copied().unwrap_or_default();
-        let mut tail: Fp = coeff.iter().skip(1).copied().sum();
+        let mut tail: Ef = coeff.iter().skip(1).copied().sum();
         let sum = if private {
-            (prefix.double() + tail) * Fp::from_u64(1 << (n - 1))
+            (prefix.double() + tail) * Ef::from_u64(1 << (n - 1))
         } else {
-            Fp::ZERO
+            Ef::ZERO
         };
         if private {
             out.fields(&[sum]);
         }
         let mut state = self.begin(n, d, claim, sum)?;
-        let mut row = vec![Fp::ZERO; cols.len()];
-        let relation = |r: &[Fp]| f(&r[..width]) * if weighted { r[width] } else { Fp::ONE };
+        let mut row = vec![Ef::ZERO; cols.len()];
+        let relation = |r: &[Ef]| f(&r[..width]) * if weighted { r[width] } else { Ef::ONE };
         for j in 0..n {
             let terms = if private {
                 &coeff[1 + j * d..=(j + 1) * d]
             } else {
                 &[]
             };
-            tail -= terms.iter().copied().sum::<Fp>();
+            tail -= terms.iter().copied().sum::<Ef>();
             let rows = cols[0].len() / 2;
-            let mut message = [Fp::ZERO; 6];
-            for (v, x) in message[..d]
-                .iter_mut()
-                .zip([0, 2, 3, 4, 5, 6].map(Fp::from_u64))
-            {
-                for i in 0..rows {
-                    for (cell, col) in row.iter_mut().zip(&cols) {
-                        *cell = lerp(col[2 * i], col[2 * i + 1], x);
-                    }
-                    *v += relation(&row);
+            let mut values = [Ef::ZERO; 9];
+            let future = if rows == 1 {
+                Ef::ZERO
+            } else {
+                Ef::from_u64((rows / 2) as u64) * tail
+            };
+            for (i, v) in values.iter_mut().enumerate().take(d + 1) {
+                if i == 1 {
+                    continue;
                 }
-                let future = if rows == 1 {
-                    Fp::ZERO
-                } else {
-                    Fp::from_u64((rows / 2) as u64) * tail
-                };
-                *v += state.rho * (Fp::from_u64(rows as u64) * (prefix + eval(terms, x)) + future);
+                let x = Ef::from_u64(i as u64);
+                let sum: Ef = (0..rows)
+                    .into_par_iter()
+                    .with_min_len(256)
+                    .map_init(
+                        || vec![Ef::ZERO; cols.len()],
+                        |row, i| {
+                            for (cell, col) in row.iter_mut().zip(&cols) {
+                                *cell = lerp(col[2 * i], col[2 * i + 1], x);
+                            }
+                            relation(row)
+                        },
+                    )
+                    .reduce(|| Ef::ZERO, core::ops::Add::add);
+                *v = sum
+                    + state.rho * (Ef::from_u64(rows as u64) * (prefix + eval(terms, x)) + future);
             }
-            out.fields(&message[..d]);
-            let coin = self.step(&mut state, &message[..d])?;
+            values[1] = state.claim - values[0];
+            interpolate(&mut values[..=d])?;
+            // Drop the linear coefficient.
+            values.copy_within(2..=d, 1);
+            let message = &values[..d];
+            out.fields(message);
+            let coin = self.step(&mut state, message)?;
             prefix += eval(terms, coin);
-            for col in &mut cols {
+            cols.par_iter_mut().for_each(|col| {
                 for i in 0..rows {
                     col[i] = lerp(col[2 * i], col[2 * i + 1], coin);
                 }
                 col.truncate(rows);
-            }
+            });
         }
         for (v, col) in row.iter_mut().zip(cols) {
             *v = col[0];
@@ -249,23 +255,23 @@ impl<H: Suite> Session<H> {
         Ok((self.end(state, prefix, &row, terminal)?, row))
     }
 }
-/// Prove a sum of products of two, three or six multilinear factors.
+/// Prove a sum of products of two, three, four, six or eight multilinear factors.
 ///
 /// # Errors
 /// Fails for invalid inputs, false sum, entropy or PCS errors.
 #[cfg(feature = "prover")]
 pub fn prove<H: Suite>(
     c: Config<H::Digest>,
-    columns: &[&[Fp]],
-    claim: Fp,
+    columns: &[&[Ef]],
+    claim: Ef,
     masks: super::ProverMasks,
 ) -> Result<Proof> {
     let d = columns.len();
-    if !matches!(d, 2 | 3 | 6) {
+    if !matches!(d, 2 | 3 | 4 | 6 | 8) {
         return Err(Error::Shape);
     }
-    let mut out = super::prover::Writer::new(c, masks, 1 + usize::from(c.n) * d)?;
-    let mut st = Session::<H>::new(c, 1, u8::try_from(d).map_err(|_| Error::Shape)?)?;
+    let mut out = super::prover::Writer::new(c, masks, shape(c.n.into(), d))?;
+    let mut st = Session::<H>::new(c, 1, u8::try_from(d).map_err(|_| Error::Shape)?, &[])?;
     st.t.absorb_field(b"sum", 0, claim)?;
     let cols = super::prover::columns(c, columns)?;
     st.prove_rounds(&mut out, cols, d, claim, false, |v| {

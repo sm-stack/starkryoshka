@@ -1,6 +1,6 @@
-//! Batched quadratic and quintic relations over ordered witness and fixed columns.
+//! Batched low-degree relations over ordered witness and fixed columns.
 use super::{
-    Config, Error, Fp, GkrVerifier, MAX_COLUMNS, Point, Reader, Reduction, Result, Session, Suite,
+    Config, Ef, Error, GkrVerifier, MAX_COLUMNS, Point, Reader, Reduction, Result, Session, Suite,
     mle,
 };
 use starkryoshka_transcript::{Hasher, Keccak256Hasher, protocol::Coins as _};
@@ -8,6 +8,10 @@ use starkryoshka_transcript::{Hasher, Keccak256Hasher, protocol::Coins as _};
 pub const ONE: u8 = 255;
 /// Right operand marking the fifth power of the left column.
 pub const POWER5: u8 = 254;
+/// Right operand marking the seventh power of the left column.
+pub const POWER7: u8 = 253;
+/// Right operand marking the cube of the left column.
+pub const POWER3: u8 = 252;
 /// One monomial. Equal gate IDs are summed before batching.
 #[derive(Clone, Copy)]
 pub struct Term {
@@ -15,10 +19,10 @@ pub struct Term {
     pub gate: u8,
     /// Left column index or ONE.
     pub left: u8,
-    /// Right column index, ONE or POWER5.
+    /// Right column index, ONE or a power marker.
     pub right: u8,
     /// Constant scalar.
-    pub coefficient: Fp,
+    pub coefficient: Ef,
 }
 /// Trusted circuit description.
 #[derive(Clone, Copy)]
@@ -32,54 +36,69 @@ impl Gates<'_> {
     /// Sumcheck degree after the row equality factor.
     #[must_use]
     pub fn degree(self) -> usize {
-        if self.terms.iter().any(|a| a.right == POWER5) {
-            6
-        } else {
-            3
-        }
+        self.terms
+            .iter()
+            .map(|a| match a.right {
+                POWER7 => 8,
+                POWER5 => 6,
+                POWER3 => 4,
+                _ => 3,
+            })
+            .max()
+            .unwrap_or(3)
     }
-    fn bind<H: Suite>(self, st: &mut Session<H>, n: u8) -> Result<(Point, Fp)> {
+    fn session<H: Suite>(self, c: Config<H::Digest>) -> Result<(Session<H>, Point, Ef)> {
         if !(1..=MAX_COLUMNS).contains(&usize::from(self.width)) || self.terms.is_empty() {
             return Err(Error::Shape);
         }
-        let mut hash = Keccak256Hasher::default();
-        for (i, a) in self.terms.iter().enumerate() {
-            if (a.left != ONE && a.left >= self.width)
-                || (a.right != ONE && a.right != POWER5 && a.right >= self.width)
-                || (a.right == POWER5 && a.left == ONE)
-            {
-                return Err(Error::Shape);
-            }
+        let encode = |a: &Term| {
             let mut term = [0; 27];
             term[..3].copy_from_slice(&[a.gate, a.left, a.right]);
             term[3..].copy_from_slice(&a.coefficient.to_be_bytes());
-            if H::COMPACT {
-                hash.update(&term);
-            } else {
-                st.t.absorb(b"term", u32::try_from(i).map_err(|_| Error::Shape)?, &term)?;
+            term
+        };
+        for a in self.terms {
+            let power = matches!(a.right, POWER3 | POWER5 | POWER7);
+            if (a.left == ONE && power)
+                || (a.left != ONE && a.left >= self.width)
+                || (a.right != ONE && !power && a.right >= self.width)
+            {
+                return Err(Error::Shape);
             }
         }
-        if H::COMPACT {
-            st.t.absorb(b"terms", 0, &hash.finalize())?;
-        }
+        let mut st = if H::COMPACT {
+            let mut hash = Keccak256Hasher::default();
+            for a in self.terms {
+                hash.update(&encode(a));
+            }
+            Session::<H>::new(c, 2, self.width, &hash.finalize())?
+        } else {
+            let mut st = Session::<H>::new(c, 2, self.width, &[])?;
+            for (i, a) in self.terms.iter().enumerate() {
+                let i = u32::try_from(i).map_err(|_| Error::Shape)?;
+                st.t.absorb(b"term", i, &encode(a))?;
+            }
+            st
+        };
         let beta = st.t.challenge_field(b"gate", 0)?;
         let mut point = Point {
-            n: n.into(),
+            n: c.n.into(),
             ..Point::default()
         };
         st.t.challenge_fields(b"row", 0, &mut point.x[..point.n])?;
-        Ok((point, beta))
+        Ok((st, point, beta))
     }
-    fn evaluate(self, v: &[Fp], beta: Fp) -> Fp {
-        let get = |i: u8| if i == ONE { Fp::ONE } else { v[usize::from(i)] };
+    fn evaluate(self, v: &[Ef], beta: Ef) -> Ef {
+        let get = |i: u8| if i == ONE { Ef::ONE } else { v[usize::from(i)] };
         self.terms
             .iter()
             .map(|a| {
                 let x = get(a.left);
-                let y = if a.right == POWER5 {
-                    x.square().square()
-                } else {
-                    get(a.right)
+                let y = match a.right {
+                    POWER3 => x.square(),
+                    POWER5 => x.square().square(),
+                    POWER7 => (x.square() * x).square(),
+                    i => get(i),
                 };
                 a.coefficient * beta.pow_u64(a.gate.into()) * x * y
             })
@@ -97,20 +116,19 @@ impl<H: Suite> GkrVerifier<H> {
         proof: &[u8],
     ) -> Result<Reduction<H::Digest>> {
         let n = usize::from(c.n);
-        let len = 1 + gates.degree() * n;
+        let shape = super::sumcheck::shape(n, gates.degree());
         let mut input = Reader(proof);
-        c.validate(len)?;
-        let mut st = Session::<H>::new(c, 2, gates.width)?;
-        let (r, beta) = gates.bind(&mut st, c.n)?;
-        let values = &mut [Fp::ZERO; MAX_COLUMNS][..usize::from(gates.width)];
-        let point = st.verify_rounds(&mut input, n, gates.degree(), Fp::ZERO, values, |x, v| {
+        c.validate(shape)?;
+        let (mut st, r, beta) = gates.session::<H>(c)?;
+        let values = &mut [Ef::ZERO; MAX_COLUMNS][..usize::from(gates.width)];
+        let point = st.verify_rounds(&mut input, n, gates.degree(), Ef::ZERO, values, |x, v| {
             mle::eq_eval(r.slice(), x) * gates.evaluate(v, beta)
         })?;
         let result = st.reduce(&point, values)?;
-        st.finish(&input, len, result)
+        st.finish(&input, shape, result)
     }
 }
-/// Prove batched quadratic and quintic gate identities.
+/// Prove batched gate identities.
 ///
 /// # Errors
 /// Rejects inconsistent columns, false relations and masking failures.
@@ -118,18 +136,18 @@ impl<H: Suite> GkrVerifier<H> {
 pub fn prove<H: Suite>(
     c: Config<H::Digest>,
     gates: Gates,
-    columns: &[&[Fp]],
+    columns: &[&[Ef]],
     masks: super::ProverMasks,
 ) -> Result<super::Proof> {
     if columns.len() != usize::from(gates.width) {
         return Err(Error::Shape);
     }
-    let mut out = super::prover::Writer::new(c, masks, 1 + gates.degree() * usize::from(c.n))?;
-    let mut st = Session::<H>::new(c, 2, gates.width)?;
-    let (r, beta) = gates.bind(&mut st, c.n)?;
+    let shape = super::sumcheck::shape(c.n.into(), gates.degree());
+    let mut out = super::prover::Writer::new(c, masks, shape)?;
+    let (mut st, r, beta) = gates.session::<H>(c)?;
     let mut cols = super::prover::columns(c, columns)?;
     cols.push(mle::eq_table(r.slice()));
-    st.prove_rounds(&mut out, cols, gates.degree(), Fp::ZERO, true, |v| {
+    st.prove_rounds(&mut out, cols, gates.degree(), Ef::ZERO, true, |v| {
         gates.evaluate(v, beta)
     })?;
     out.finish(st)

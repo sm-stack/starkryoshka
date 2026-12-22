@@ -3,30 +3,14 @@ use super::{
     Digest, Hasher, PublicInputs, SetupMode, Transcript, WhirParams, WhirVerifier, WrapMode,
     ZkVmId, n16,
 };
-use starkryoshka_circuit_dsl::{self as dsl, ROWS, WIDTH, WIRES};
-use starkryoshka_field::Fp;
+use starkryoshka_circuit_dsl::{self as dsl, BLOCK, MASK, WIDTH, WIRES};
+use starkryoshka_field::Ef;
 use starkryoshka_gkr::{Config, GkrVerifier, zerocheck::Gates};
 use starkryoshka_transcript::protocol::{Coins, Suite};
 use starkryoshka_transcript::{Keccak256Hasher as K, TranscriptError};
 use starkryoshka_whir::{Claim, LinearClaim, Statement};
-const MASK: usize = 283;
-const TERMINALS: usize = WIDTH + 1;
-// Aligned zero subcubes (free low bits, fixed high bits) covering
-// blocks 27..31, columns 4..15, and the prefix before the mask.
-const UNUSED: [(usize, usize); 4] = [(8, 27), (10, 7), (14, 1), (15, 1)];
-const PREFIX: [(usize, usize); 8] = [
-    (11, 0),
-    (10, 2),
-    (9, 6),
-    (7, 28),
-    (6, 58),
-    (5, 118),
-    (2, 952),
-    (0, 3812),
-];
-const COUNT: usize = TERMINALS + UNUSED.len() + PREFIX.len();
 const VERSION: &[u8] =
-    b"starkryoshka/mini/v3/gl4-rf8-rp22-m4-d1234/12x16/3813/keccak256/n16-26-24-24";
+    b"starkryoshka/mini/v4/goldilocks-t12-d7-rf8-rp22/x7/12x8/keccak256/n16-q26.18-w26.24";
 
 /// Trusted policy. The circuit reserves adapter ID zero for this demo.
 #[derive(Clone, Copy)]
@@ -83,47 +67,28 @@ impl From<starkryoshka_whir::Error> for Error {
 type Result<T> = core::result::Result<T, Error>;
 
 pub(crate) struct Opening<D = Digest> {
-    points: [[Fp; 16]; COUNT],
-    values: [Fp; COUNT],
-    fixed: [Fp; COUNT],
+    points: [[Ef; 16]; WIDTH],
+    values: [Ef; WIDTH],
+    fixed: Ef,
     pub(crate) context: D,
-    weights: [Fp; MASK + WIRES],
-    value: Fp,
+    weights: [Ef; BLOCK + WIRES],
+    value: Ef,
 }
 impl<D> Opening<D> {
-    pub(crate) fn claims(&self) -> [Claim<'_>; COUNT] {
+    pub(crate) fn claims(&self) -> [Claim<'_>; WIDTH] {
         core::array::from_fn(|i| Claim {
             point: &self.points[i],
             value: self.values[i],
-            setup: self.fixed[i],
+            setup: if i == 0 { self.fixed } else { Ef::ZERO },
         })
     }
-    pub(crate) fn count(mode: WrapMode) -> usize {
-        if mode == WrapMode::Zk {
-            COUNT
-        } else {
-            TERMINALS + UNUSED.len() + 1
-        }
-    }
     pub(crate) fn linear(&self, mode: WrapMode) -> LinearClaim<'_> {
-        let skip = if mode == WrapMode::Zk { 0 } else { MASK };
+        let skip = if mode == WrapMode::Zk { 0 } else { BLOCK };
         LinearClaim {
-            offset: ROWS - MASK + skip,
+            offset: MASK + skip,
             weights: &self.weights[skip..],
             value: self.value,
         }
-    }
-    fn set(&mut self, i: usize, point: &[Fp], block: usize, value: Fp) {
-        let p = &mut self.points[i];
-        p[..point.len()].copy_from_slice(point);
-        for (j, x) in p[point.len()..].iter_mut().enumerate() {
-            *x = if block >> j & 1 == 1 {
-                Fp::ONE
-            } else {
-                Fp::ZERO
-            };
-        }
-        self.values[i] = value;
     }
 }
 impl Policy {
@@ -149,9 +114,8 @@ impl Policy {
     fn schedule(self) -> WhirParams<'static> {
         let mut p = self.setup.schedule(n16(self.mode, true));
         if self.fast {
-            p.num_queries = &[4, 3, 2];
-            p.grinding_bits_queries = &[8; 3];
-            p.min_zk_blinding_dof = if self.mode == WrapMode::Zk { 412 } else { 284 };
+            p.num_queries = &[4, 3];
+            p.grinding_bits_queries = &[8, 8];
         }
         p
     }
@@ -167,13 +131,14 @@ impl Policy {
         }
         Ok(self.setup.param_digest::<K>(self.mode, h.finalize())?)
     }
-    /// Zerocheck and lookup body lengths, excluding the root and WHIR.
+    /// Zerocheck length, excluding the root and WHIR.
     #[must_use]
-    pub const fn lengths(self) -> (usize, usize) {
-        (
-            24 * (36 + WIDTH + 2 * self.mode as usize),
-            6912 + 576 * self.mode as usize,
-        )
+    pub const fn zero_len(self) -> usize {
+        24 * (8 * dsl::ROW_LOG as usize + WIDTH + self.setup as usize + 2 * self.mode as usize)
+    }
+    // The tree policy appends the fixed column as a ninth terminal.
+    fn width(self) -> u8 {
+        8 + self.setup as u8
     }
     /// Fixed commitment to the mini-circuit setup. The private schedule
     /// interleaves zeros, so it has a distinct, deterministic root.
@@ -182,10 +147,10 @@ impl Policy {
         match (self.setup, self.mode) {
             (SetupMode::DirectEval, _) => [0; 32],
             (SetupMode::CommittedTree, WrapMode::NonZk) => hex_literal::hex!(
-                "4b5962142243eeb7141a30f2ed24ead2bbc44ec26bc47eae08fa874c38bf93bb"
+                "aef61f2eeb30268063cf1e6f119d0086c090e7d002a48b310ad401d44d2009e0"
             ),
             (SetupMode::CommittedTree, WrapMode::Zk) => hex_literal::hex!(
-                "15dd67ba45a4dffc64dca57b16302b31910722418404faf7923ede08ad2cc29c"
+                "acb3ef833bf53ea5aea51bbf684ee8ecc313b6a37043954afad8457595c18b1b"
             ),
         }
     }
@@ -207,90 +172,62 @@ impl Policy {
         )?;
         t.absorb_digest(b"witness", 0, &root)?;
         Ok(Config {
-            n: 12,
+            n: dsl::ROW_LOG,
             mode: self.mode,
             context: t.state(),
         })
     }
+    // The tree policy takes the fixed inner product from the PCS message.
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "fixed 36 KiB opening keeps no_std replay allocation-free"
+    )]
     pub(crate) fn opening<H: Suite>(
         self,
         c: Config<H::Digest>,
         public: PublicInputs,
         zero: &[u8],
-        lookup: &[u8],
+        fixed: Option<Ef>,
     ) -> Result<Opening<H::Digest>> {
-        let input = dsl::decode(public.program_vkey).ok_or(Error::Statement)?;
-        let output = dsl::decode(public.public_values_hash).ok_or(Error::Statement)?;
+        let input = dsl::decode(&public.program_vkey).ok_or(Error::Statement)?;
+        let output = dsl::decode(&public.public_values_hash).ok_or(Error::Statement)?;
         let gates = Gates {
-            width: 28,
+            width: self.width(),
             terms: &dsl::terms(),
         };
         let z = GkrVerifier::<H>::verify_zerocheck(c, gates, zero)?;
-        let l = GkrVerifier::<H>::verify_logup_gkr(c, lookup)?;
-        #[expect(
-            clippy::large_stack_arrays,
-            reason = "bounded 43,656-byte scratch for allocation-free WASM verification"
-        )]
         let mut out = Opening {
-            points: [[Fp::ZERO; 16]; COUNT],
-            values: [Fp::ZERO; COUNT],
-            fixed: [Fp::ZERO; COUNT],
+            points: [[Ef::ZERO; 16]; WIDTH],
+            values: [Ef::ZERO; WIDTH],
+            fixed: z.values().get(WIDTH).copied().unwrap_or_default(),
             context: H::Digest::default(),
-            weights: [Fp::ZERO; MASK + WIRES],
-            value: Fp::ZERO,
+            weights: [Ef::ZERO; BLOCK + WIRES],
+            value: Ef::ZERO,
         };
-        for i in 0..27 {
-            let block = if i < 16 { 32 + i } else { i };
-            out.set(i, &z.point()[..8], block, z.values()[i]);
-        }
-        out.set(27, l.point(), 3, l.values()[0]);
-        out.set(28, l.point(), 2, l.values()[2]);
-        let fixed = [z.values()[27], z.values()[21]];
-        if self.setup == SetupMode::DirectEval {
-            if fixed != dsl::fixed(z.point()) || dsl::identity(l.point()) != l.values()[1] {
-                return Err(Error::Statement);
+        let (low, high) = z.point().split_at(9);
+        for (i, (p, v)) in out.points.iter_mut().zip(&mut out.values).enumerate() {
+            p[..9].copy_from_slice(low);
+            for (j, x) in p[9..12].iter_mut().enumerate() {
+                *x = Ef::from_u64((i >> j & 1) as u64);
             }
-        } else {
-            out.fixed[16] = fixed[0];
-            out.fixed[21] = fixed[1];
-            out.fixed[27] = l.values()[1];
+            p[12..15].copy_from_slice(high);
+            p[15] = Ef::ONE;
+            *v = z.values()[i];
         }
-        let (len, offset) = if self.mode == WrapMode::Zk {
-            (MASK, ROWS - MASK)
-        } else {
-            (0, 0)
-        };
-        let batch = GkrVerifier::<H>::batch_reductions(
-            self.mode,
-            &[&z, &l],
-            offset,
-            &mut out.weights[..len],
-        )?;
-        let mut t = H::session(self.mode as u8, batch.context, b"mini/wiring/v1")?;
-        let coin = t.challenge_field(b"wire", 0)?;
-        if coin == Fp::ZERO {
-            return Err(Error::Statement);
+        let (mask, wires) = out.weights.split_at_mut(BLOCK);
+        if let Some(m) = &z.mask {
+            let slots = m.slots();
+            out.value = m.claim(MASK, &mut mask[..slots])?.value;
         }
-        out.value = batch.linear.map_or(Fp::ZERO, |m| m.value);
-        let mut pad = [Fp::ZERO; 15];
-        t.challenge_fields(b"padding", 0, &mut pad)?;
-        let prefix: &[_] = if self.mode == WrapMode::Zk {
-            &PREFIX
-        } else {
-            &[(12, 0)]
-        };
-        for (i, &(bits, block)) in UNUSED.iter().chain(prefix).enumerate() {
-            out.set(TERMINALS + i, &pad[..bits], block, Fp::ZERO);
-        }
+        // The mask functional keeps unit weight. Every wire has a positive
+        // power of the first coin.
+        let mut t = H::session(self.mode as u8, z.context, b"mini/wiring/v2")?;
+        let mut coins = [Ef::ZERO; 2];
+        t.challenge_fields(b"wire", 0, &mut coins)?;
         out.context = t.state();
-        out.value += dsl::wiring(
-            input,
-            output,
-            coin,
-            out.weights
-                .last_chunk_mut::<WIRES>()
-                .ok_or(Error::Encoding)?,
-        );
+        let wires = wires.first_chunk_mut().ok_or(Error::Encoding)?;
+        let [constants, public] = dsl::wiring(input, output, coins, wires);
+        out.value += public + fixed.unwrap_or(constants);
         Ok(out)
     }
     /// Authenticate the compact proof with the exact trusted setup.
@@ -298,24 +235,27 @@ impl Policy {
     /// # Errors
     /// Rejects malformed data, wrong policies, false relations or failed openings.
     pub fn verify(self, public: PublicInputs, fixed: Fixed, proof: &[u8]) -> Result<()> {
-        if fixed.frontier.is_some() != (self.setup == SetupMode::CommittedTree) {
+        let tree = self.setup == SetupMode::CommittedTree;
+        if fixed.frontier.is_some() != tree {
             return Err(Error::Statement);
         }
         let (root, tail) = proof.split_first_chunk::<32>().ok_or(Error::Encoding)?;
-        let (a, b) = self.lengths();
-        let (zero, tail) = tail.split_at_checked(a).ok_or(Error::Encoding)?;
-        let (lookup, pcs) = tail.split_at_checked(b).ok_or(Error::Encoding)?;
-        let o = self.opening::<K>(
-            self.config(public, *root, fixed.root)?,
-            public,
-            zero,
-            lookup,
-        )?;
+        let (zero, pcs) = tail
+            .split_at_checked(self.zero_len())
+            .ok_or(Error::Encoding)?;
+        let constants = if tree {
+            let word = pcs.first_chunk().ok_or(Error::Encoding)?;
+            Some(Ef::from_be_bytes(word).ok_or(Error::Encoding)?)
+        } else {
+            None
+        };
+        let c = self.config(public, *root, fixed.root)?;
+        let o = self.opening::<K>(c, public, zero, constants)?;
         let s = Statement {
             context: o.context,
             witness_root: *root,
             setup_root: fixed.root,
-            claims: &o.claims()[..Opening::<Digest>::count(self.mode)],
+            claims: &o.claims(),
             linear: Some(o.linear(self.mode)),
         };
         Ok(WhirVerifier::<K>::verify(
@@ -342,56 +282,41 @@ impl Policy {
     pub(crate) fn trace(
         self,
         public: PublicInputs,
-    ) -> Result<(
-        dsl::Trace,
-        starkryoshka_gkr::ProverMasks,
-        starkryoshka_gkr::ProverMasks,
-    )> {
-        use starkryoshka_gkr::Statement as Relation;
-
-        let input = dsl::decode(public.program_vkey).ok_or(Error::Statement)?;
+    ) -> Result<(dsl::Trace, starkryoshka_gkr::ProverMasks)> {
+        let input = dsl::decode(&public.program_vkey).ok_or(Error::Statement)?;
         let mut trace = dsl::Trace::build(input);
         if dsl::encode(trace.output) != public.public_values_hash || public.zkvm_id != ZkVmId::Zisk
         {
             return Err(Error::Statement);
         }
-        let gates = Gates {
-            width: 28,
+        let gates = starkryoshka_gkr::Statement::Gates(Gates {
+            width: self.width(),
             terms: &dsl::terms(),
-        };
-        let z = Relation::Gates(gates);
-        let n = z.mask_len(12, self.mode)?;
-        let len = n + Relation::Lookup.mask_len(12, self.mode)?;
-        let (zs, ls) = trace.witness[ROWS - len..ROWS].split_at_mut(n);
-        let zm = z.pack_masks(12, self.mode, zs)?;
-        let lm = Relation::Lookup.pack_masks(12, self.mode, ls)?;
-
-        Ok((trace, zm, lm))
+        });
+        let len = gates.mask_len(dsl::ROW_LOG, self.mode)?;
+        let masks = gates.pack_masks(
+            dsl::ROW_LOG,
+            self.mode,
+            &mut trace.witness[MASK..MASK + len],
+        )?;
+        Ok((trace, masks))
     }
-    pub(crate) fn reductions<H: Suite>(
+    pub(crate) fn reduction<H: Suite>(
+        self,
         c: Config<H::Digest>,
         trace: &dsl::Trace,
-        zm: starkryoshka_gkr::ProverMasks,
-        lm: starkryoshka_gkr::ProverMasks,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        use starkryoshka_gkr::{logup, zerocheck};
+        masks: starkryoshka_gkr::ProverMasks,
+    ) -> Result<Vec<u8>> {
         let gates = Gates {
-            width: 28,
+            width: self.width(),
             terms: &dsl::terms(),
         };
-        let columns = trace.columns();
+        let mut columns = trace.columns();
+        if self.setup == SetupMode::CommittedTree {
+            columns.push(dsl::Trace::column(&dsl::Trace::setup(), 0));
+        }
         let refs: Vec<_> = columns.iter().map(Vec::as_slice).collect();
-        let zero = zerocheck::prove::<H>(c, gates, &refs, zm)?.encode();
-        let lookup = logup::prove::<H>(
-            c,
-            &trace.witness[dsl::MULT..dsl::MULT + ROWS],
-            &dsl::Trace::table(),
-            &trace.witness[dsl::QUERY..dsl::QUERY + ROWS],
-            lm,
-        )?
-        .encode();
-
-        Ok((zero, lookup))
+        Ok(starkryoshka_gkr::zerocheck::prove::<H>(c, gates, &refs, masks)?.encode())
     }
     /// Generate one proof with fresh, independent private masks.
     ///
@@ -399,23 +324,19 @@ impl Policy {
     /// Fails on inconsistent public input, entropy failure or invalid reductions.
     pub fn prove(self, public: PublicInputs) -> Result<Proof> {
         use starkryoshka_whir::Committed;
-        let (trace, zm, lm) = self.trace(public)?;
+        let (trace, masks) = self.trace(public)?;
         let setup = (self.setup == SetupMode::CommittedTree).then(dsl::Trace::setup);
         let oracle = Committed::<K>::new(self.schedule(), &trace.witness, setup.as_deref())?;
         let (witness, root) = oracle.roots();
         let frontier = oracle.frontier()?.unwrap_or_default();
         let c = self.config(public, witness, root)?;
-        let (zero, lookup) = Self::reductions::<K>(c, &trace, zm, lm)?;
-        let o = self.opening::<K>(c, public, &zero, &lookup)?;
+        let zero = self.reduction::<K>(c, &trace, masks)?;
+        let o = self.opening::<K>(c, public, &zero, None)?;
         let pcs = oracle
-            .prove_batch(
-                o.context,
-                &o.claims()[..Opening::<Digest>::count(self.mode)],
-                Some(o.linear(self.mode)),
-            )?
+            .prove_batch(o.context, &o.claims(), Some(o.linear(self.mode)))?
             .encode();
         Ok(Proof {
-            bytes: [witness.as_slice(), &zero, &lookup, &pcs].concat(),
+            bytes: [witness.as_slice(), &zero, &pcs].concat(),
             root,
             frontier,
         })
@@ -461,14 +382,13 @@ mod tests {
             };
             let proof = get("proof")?;
             let (root, tail) = proof.split_first_chunk::<32>().ok_or(Error::Encoding)?;
-            let (zero_len, lookup_len) = policy.lengths();
+            let zero_len = policy.zero_len();
+            let word = tail[zero_len..].first_chunk().ok_or(Error::Encoding)?;
+            let constants = (setup == SetupMode::CommittedTree)
+                .then(|| Ef::from_be_bytes(word).ok_or(Error::Encoding))
+                .transpose()?;
             let config = policy.config(public, *root, policy.setup_root())?;
-            let mut opening = policy.opening::<K>(
-                config,
-                public,
-                &tail[..zero_len],
-                &tail[zero_len..zero_len + lookup_len],
-            )?;
+            let mut opening = policy.opening::<K>(config, public, &tail[..zero_len], constants)?;
             let frontier = get("frontier")?;
             let nodes = frontier.as_chunks::<32>().0;
             let verify = |opening: &Opening| {
@@ -482,15 +402,13 @@ mod tests {
                         linear: Some(opening.linear(policy.mode)),
                     },
                     (!nodes.is_empty()).then_some(nodes),
-                    &tail[zero_len + lookup_len..],
+                    &tail[zero_len..],
                 )
             };
             verify(&opening)?;
-            for i in [0, 37, MASK - 1] {
+            for i in [0, 37, 386] {
                 let original = opening.weights[i];
-                let mut bytes = original.to_be_bytes();
-                bytes[23] ^= 1;
-                opening.weights[i] = Fp::from_be_bytes(&bytes).ok_or(Error::Encoding)?;
+                opening.weights[i] += Ef::ONE;
                 assert!(verify(&opening).is_err());
                 opening.weights[i] = original;
             }

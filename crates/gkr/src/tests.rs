@@ -27,17 +27,17 @@ const MODES: [WrapMode; 2] = [WrapMode::NonZk, WrapMode::Zk];
 
 #[test]
 fn cube_order() {
-    let r = [Fp::TWO, Fp::from_u64(7), Fp::from_u64(9)];
+    let r = [Ef::TWO, Ef::from_u64(7), Ef::from_u64(9)];
     let v = mle::eq_table(&r);
     for (i, &x) in v.iter().enumerate() {
-        let point = [0, 1, 2].map(|j| Fp::from_u64(((i >> j) & 1usize) as u64));
+        let point = [0, 1, 2].map(|j| Ef::from_u64(((i >> j) & 1usize) as u64));
         assert_eq!(x, mle::eq_eval(&r, &point));
         assert_eq!(x, mle::mle_eval(&v, &point));
     }
     assert_eq!(mle::mle_eval(&v, &r), mle::eq_eval(&r, &r));
-    assert_eq!(mle::eq_eval(&[], &[]), Fp::ONE);
+    assert_eq!(mle::eq_eval(&[], &[]), Ef::ONE);
 }
-fn check_columns(r: &Reduction, cols: &[&[Fp]]) {
+fn check_columns(r: &Reduction, cols: &[&[Ef]]) {
     assert_eq!(r.values().len(), cols.len());
     for (col, &v) in cols.iter().zip(r.values()) {
         assert_eq!(mle::mle_eval(col, r.point()), v);
@@ -45,21 +45,21 @@ fn check_columns(r: &Reduction, cols: &[&[Fp]]) {
 }
 fn products<H: Hasher>(mode: WrapMode) -> Result<()> {
     let c = config(5, mode);
-    let first: Vec<_> = (0..32).map(Fp::from_u64).collect();
-    let second: Vec<_> = first.iter().map(Fp::square).collect();
+    let first: Vec<_> = (0..32).map(Ef::from_u64).collect();
+    let second: Vec<_> = first.iter().map(|x| x.square()).collect();
     let third: Vec<_> = first.iter().zip(&second).map(|(&a, &b)| a * b).collect();
     let cols = [first.as_slice(), &second, &third];
     for d in [2u8, 3] {
         let factors = &cols[..usize::from(d)];
         let claim = (0..32)
-            .map(|i| factors.iter().map(|v| v[i]).product::<Fp>())
+            .map(|i| factors.iter().map(|v| v[i]).product::<Ef>())
             .sum();
         let mut bytes =
             sumcheck::prove::<H>(c, factors, claim, masks(c, Statement::Product(d, claim))?)?
                 .encode();
         let result = GkrVerifier::<H>::verify_sumcheck(c, d, claim, &bytes)?;
         check_columns(&result, factors);
-        assert!(GkrVerifier::<H>::verify_sumcheck(c, d, claim + Fp::ONE, &bytes).is_err());
+        assert!(GkrVerifier::<H>::verify_sumcheck(c, d, claim + Ef::ONE, &bytes).is_err());
         let pos = if mode == WrapMode::Zk { 47 } else { 23 };
         bytes[pos] ^= 1;
         assert!(GkrVerifier::<H>::verify_sumcheck(c, d, claim, &bytes).is_err());
@@ -71,10 +71,10 @@ fn products<H: Hasher>(mode: WrapMode) -> Result<()> {
         coefficient,
     };
     let terms = [
-        term(0, 0, 0, Fp::ONE),
-        term(0, 1, ONE, Fp::MINUS_ONE),
-        term(1, 0, 1, Fp::ONE),
-        term(1, 2, ONE, Fp::MINUS_ONE),
+        term(0, 0, 0, Ef::ONE),
+        term(0, 1, ONE, Ef::MINUS_ONE),
+        term(1, 0, 1, Ef::ONE),
+        term(1, 2, ONE, Ef::MINUS_ONE),
     ];
     let gates = Gates {
         width: 3,
@@ -110,9 +110,9 @@ fn product_and_batched_gate() -> Result<()> {
 
 fn lookup<H: Hasher>(n: u8, mode: WrapMode) -> Result<()> {
     let c = config(n, mode);
-    let table: Vec<_> = (0..1 << n).map(Fp::from_u64).collect();
+    let table: Vec<_> = (0..1 << n).map(Ef::from_u64).collect();
     let multiplicity: Vec<_> = (0..table.len())
-        .map(|i| if i % 2 == 0 { Fp::TWO } else { Fp::ZERO })
+        .map(|i| if i % 2 == 0 { Ef::TWO } else { Ef::ZERO })
         .collect();
     let query: Vec<_> = (0..table.len())
         .map(|i| table[2 * i % table.len()])
@@ -140,7 +140,7 @@ fn lookup<H: Hasher>(n: u8, mode: WrapMode) -> Result<()> {
         r.fraction.ok_or(Error::Shape)?[0],
         lerp(
             r.values()[0],
-            Fp::MINUS_ONE,
+            Ef::MINUS_ONE,
             r.selector.ok_or(Error::Shape)?
         )
     );
@@ -171,13 +171,13 @@ fn alternate_suite() -> Result<()> {
 #[test]
 fn invalid_inputs() -> Result<()> {
     let c = config(2, WrapMode::NonZk);
-    let mut table = [Fp::ZERO, Fp::ONE, Fp::TWO, Fp::MINUS_ONE];
+    let mut table = [Ef::ZERO, Ef::ONE, Ef::TWO, Ef::MINUS_ONE];
     let mut query = table;
-    query[0] = Fp::from_u64(4);
+    query[0] = Ef::from_u64(4);
     assert!(matches!(
         logup::prove::<K>(
             c,
-            &[Fp::ONE; 4],
+            &[Ef::ONE; 4],
             &table,
             &query,
             masks(c, Statement::Lookup)?
@@ -187,19 +187,19 @@ fn invalid_inputs() -> Result<()> {
     assert!(matches!(
         logup::prove::<K>(
             c,
-            &[Fp::TWO; 4],
+            &[Ef::TWO; 4],
             &table,
             &table,
             masks(c, Statement::Lookup)?
         ),
         Err(Error::Relation)
     ));
-    let mut st = Session::<K>::new(c, 3, 3)?;
+    let mut st = Session::<K>::new(c, 3, 3, &[])?;
     table[0] = st.t.challenge_field(b"gamma", 0)?;
     assert!(matches!(
         logup::prove::<K>(
             c,
-            &[Fp::ONE; 4],
+            &[Ef::ONE; 4],
             &table,
             &table,
             masks(c, Statement::Lookup)?
@@ -207,18 +207,18 @@ fn invalid_inputs() -> Result<()> {
         Err(Error::Pole)
     ));
     assert!(GkrVerifier::<K>::verify_logup_gkr(config(21, WrapMode::Zk), &[]).is_err());
-    assert!(GkrVerifier::<K>::verify_sumcheck(c, 4, Fp::ZERO, &[]).is_err());
+    assert!(GkrVerifier::<K>::verify_sumcheck(c, 5, Ef::ZERO, &[]).is_err());
     Ok(())
 }
 #[test]
 fn tampering_and_freshness() -> Result<()> {
-    let table: Vec<_> = (0..32).map(Fp::from_u64).collect();
+    let table: Vec<_> = (0..32).map(Ef::from_u64).collect();
     for mode in MODES {
         let c = config(5, mode);
         let prove = || {
             logup::prove::<K>(
                 c,
-                &[Fp::ONE; 32],
+                &[Ef::ONE; 32],
                 &table,
                 &table,
                 masks(c, Statement::Lookup)?,
@@ -255,25 +255,25 @@ fn tampering_and_freshness() -> Result<()> {
 fn unified_masks_and_terminals() -> Result<()> {
     type V = GkrVerifier<K>;
     use starkryoshka_whir::{Claim, Committed, Statement as Opening, WhirVerifier};
-    let table: Vec<_> = (0..128).map(Fp::from_u64).collect();
+    let table: Vec<_> = (0..64).map(Ef::from_u64).collect();
     let query: Vec<_> = table.iter().rev().copied().collect();
-    let ones = [Fp::ONE; 128];
+    let ones = [Ef::ONE; 64];
     for mode in MODES {
         let params = test_schedule(mode);
         let gates = boolean_gate();
-        let mut cfg = config(7, mode);
+        let mut cfg = config(6, mode);
         let mut w = vec![Fp::ZERO; 1024];
-        w[..128].copy_from_slice(&ones);
-        w[128..256].copy_from_slice(&table);
-        w[256..384].copy_from_slice(&query);
+        for (dst, v) in w.iter_mut().zip(ones.iter().chain(&table).chain(&query)) {
+            *dst = v.0[0];
+        }
         let z = Statement::Gates(gates);
         let l = Statement::Lookup;
-        let nz = z.mask_len(7, mode)?;
-        let len = nz + l.mask_len(7, mode)?;
-        let offset = if mode == WrapMode::Zk { 899 } else { 0 };
+        let nz = z.mask_len(6, mode)?;
+        let len = nz + l.mask_len(6, mode)?;
+        let offset = if mode == WrapMode::Zk { 479 } else { 0 };
         let (gate_slots, lookup_slots) = w[offset..offset + len].split_at_mut(nz);
-        let zm = z.pack_masks(7, mode, gate_slots)?;
-        let lm = l.pack_masks(7, mode, lookup_slots)?;
+        let zm = z.pack_masks(6, mode, gate_slots)?;
+        let lm = l.pack_masks(6, mode, lookup_slots)?;
         let oracle = Committed::<K>::new(params, &w, None)?;
         let (witness_root, setup_root) = oracle.roots();
         cfg.context = witness_root;
@@ -285,7 +285,7 @@ fn unified_masks_and_terminals() -> Result<()> {
         let mut changed = cfg;
         changed.context[0] ^= 1;
         assert!(V::decode(changed, l, &lookup).is_err());
-        let mut buf = vec![Fp::ZERO; len];
+        let mut buf = vec![Ef::ZERO; len];
         let batch = V::batch_reductions(mode, &[&zr, &lr], offset, &mut buf)?;
         if let Some(linear) = batch.linear {
             assert_eq!(
@@ -295,7 +295,7 @@ fn unified_masks_and_terminals() -> Result<()> {
                     .iter()
                     .zip(&w[offset..])
                     .map(|(&x, &y)| x * y)
-                    .sum::<Fp>()
+                    .sum::<Ef>()
             );
             assert!(V::batch_reductions(mode, &[&zr, &lr], offset, &mut []).is_err());
         }
@@ -307,7 +307,7 @@ fn unified_masks_and_terminals() -> Result<()> {
         ]
         .map(|(r, col)| {
             let mut point = r.to_vec();
-            point.extend((0..3).map(|i| Fp::from_u64((col >> i) & 1u64)));
+            point.extend((0..4).map(|i| Ef::from_u64((col >> i) & 1u64)));
             point
         });
         let claims = [0, 1, 2, 3].map(|i| Claim {
@@ -317,7 +317,7 @@ fn unified_masks_and_terminals() -> Result<()> {
             } else {
                 lr.values()[i - 1]
             },
-            setup: Fp::ZERO,
+            setup: Ef::ZERO,
         });
         let opening = Opening {
             context: batch.context,
@@ -332,7 +332,7 @@ fn unified_masks_and_terminals() -> Result<()> {
         WhirVerifier::<K>::verify(params, opening, None, &proof)?;
         let verify = |s| WhirVerifier::<K>::verify(params, s, None, &proof);
         let mut wrong = claims;
-        wrong[1].value += Fp::ONE;
+        wrong[1].value += Ef::ONE;
         assert!(
             verify(Opening {
                 claims: &wrong,
@@ -361,13 +361,13 @@ fn boolean_gate() -> Gates<'static> {
                 gate: 0,
                 left: 0,
                 right: 0,
-                coefficient: Fp::ONE,
+                coefficient: Ef::ONE,
             },
             Term {
                 gate: 0,
                 left: 0,
                 right: ONE,
-                coefficient: Fp::MINUS_ONE,
+                coefficient: Ef::MINUS_ONE,
             },
         ],
     }
@@ -386,65 +386,105 @@ fn test_schedule(mode: WrapMode) -> starkryoshka_whir::WhirParams<'static> {
         hash_size_bits: 256,
         wrap_mode: mode,
         frontier_depth: 0,
-        min_zk_blinding_dof: 183,
+        min_zk_blinding_dof: 421,
     }
 }
 
-#[test]
-fn sextic_product_and_mixed_gates() -> Result<()> {
-    let base: Vec<_> = (1..=16).map(Fp::from_u64).collect();
-    let output: Vec<_> = base.iter().map(|x| x.pow_u64(5) + x.square()).collect();
+fn powers(degree: usize, right: u8) -> Result<()> {
+    let base: Vec<_> = (1..=16)
+        .map(|i| Ef([i, i + 3, i * i].map(Fp::from_u64)))
+        .collect();
+    let power = degree as u64 - 1;
+    let output: Vec<_> = base.iter().map(|x| x.pow_u64(power) + x.square()).collect();
     let columns = [base.as_slice(), &output];
+    let terms = [
+        (0, right, Ef::ONE),
+        (0, 0, Ef::ONE),
+        (1, ONE, Ef::MINUS_ONE),
+    ]
+    .map(|(left, right, coefficient)| Term {
+        gate: 0,
+        left,
+        right,
+        coefficient,
+    });
     let gates = Gates {
         width: 2,
-        terms: &[
-            Term {
-                gate: 0,
-                left: 0,
-                right: zerocheck::POWER5,
-                coefficient: Fp::ONE,
-            },
-            Term {
-                gate: 0,
-                left: 0,
-                right: 0,
-                coefficient: Fp::ONE,
-            },
-            Term {
-                gate: 0,
-                left: 1,
-                right: ONE,
-                coefficient: Fp::MINUS_ONE,
-            },
-        ],
+        terms: &terms,
     };
+    assert_eq!(gates.degree(), degree);
     for mode in MODES {
         let c = config(4, mode);
         let statement = Statement::Gates(gates);
         let private = usize::from(mode == WrapMode::Zk);
-        assert_eq!(statement.mask_len(c.n, mode)?, 25 * private);
+        let stride = 4 * degree.next_power_of_two();
+        assert_eq!(statement.mask_len(c.n, mode)?, 5 * stride * private);
         let mut proof = zerocheck::prove::<K>(c, gates, &columns, masks(c, statement)?)?.encode();
-        assert_eq!(proof.len(), 24 * (24 + 2 + 2 * private));
+        assert_eq!(proof.len(), 24 * (4 * degree + 2 + 2 * private));
         check_columns(
             &GkrVerifier::<K>::verify_zerocheck(c, gates, &proof)?,
             &columns,
         );
-        for i in 0..6 {
+        for i in 0..degree {
             let pos = 24 * (private + i) + 23;
             proof[pos] ^= 1;
             assert!(GkrVerifier::<K>::verify_zerocheck(c, gates, &proof).is_err());
             proof[pos] ^= 1;
         }
         assert!(zerocheck::prove::<K>(c, gates, &[&base, &base], masks(c, statement)?).is_err());
-        let factors = [base.as_slice(); 6];
-        let claim = base.iter().map(|x| x.pow_u64(6)).sum();
-        let proof =
-            sumcheck::prove::<K>(c, &factors, claim, masks(c, Statement::Product(6, claim))?)?
-                .encode();
+        let factors = vec![base.as_slice(); degree];
+        let claim = base.iter().map(|x| x.pow_u64(degree as u64)).sum();
+        let d = u8::try_from(degree).map_err(|_| Error::Shape)?;
+        let product = Statement::Product(d, claim);
+        let proof = sumcheck::prove::<K>(c, &factors, claim, masks(c, product)?)?.encode();
         check_columns(
-            &GkrVerifier::<K>::verify_sumcheck(c, 6, claim, &proof)?,
+            &GkrVerifier::<K>::verify_sumcheck(c, d, claim, &proof)?,
             &factors,
         );
+    }
+    Ok(())
+}
+#[test]
+fn cubic_quintic_and_septic_gates() -> Result<()> {
+    powers(4, zerocheck::POWER3)?;
+    powers(6, zerocheck::POWER5)?;
+    powers(8, zerocheck::POWER7)
+}
+
+// Every coefficient has three distinct aligned slots. The expanded weights
+// must reproduce the extension inner product on the base-field witness.
+#[test]
+fn mask_layout() -> Result<()> {
+    for (statement, n) in [
+        (Statement::Product(8, Ef::ZERO), 12),
+        (Statement::Product(6, Ef::ZERO), 3),
+        (Statement::Lookup, 5),
+    ] {
+        let shape = statement.shape(n)?;
+        let mut used = vec![false; shape.len()];
+        for slot in shape.slots() {
+            for used in &mut used[slot..slot + 3] {
+                assert!(!core::mem::replace(used, true));
+            }
+        }
+        assert_eq!(shape.slots().count(), shape.coefficients());
+        let mut slots = vec![Fp::ONE; shape.len()];
+        let masks = statement.pack_masks(n, WrapMode::Zk, &mut slots)?;
+        let mut weights = [Ef::ZERO; MAX_MASK];
+        let mut x = Ef([3, 5, 7].map(Fp::from_u64));
+        for w in &mut weights[..shape.coefficients()] {
+            x = x.square() + Ef::ONE;
+            *w = x;
+        }
+        let deferred = DeferredMask {
+            weights,
+            shape,
+            value: masks.inner(&weights),
+        };
+        let mut out = vec![Ef::ZERO; shape.len()];
+        let claim = deferred.claim(0, &mut out)?;
+        let sum: Ef = claim.weights.iter().zip(&slots).map(|(&w, &v)| w * v).sum();
+        assert_eq!(sum, claim.value);
     }
     Ok(())
 }

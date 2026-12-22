@@ -19,9 +19,12 @@ The search compares first folds of five and six with fixed initial rates,
 one-bit domain shrink and two or three iterations. It minimizes expanded
 dual-tree bytes, then public dual-tree bytes, then error. The JSON files
 pin the selected profiles. The fast profile is insecure and test-only.
-G1 codegen validates profiles and emits only the field permutation tables.
-The old circuit map generator and deployment measurements are archived
-at `b66be7f`. Generating new verifier artifacts depends on G2 and G3.
+Codegen validates profiles and emits the field permutation tables, the
+Stage A schedule constants, `WrapperParams.sol` and the compiled Stage B
+maps. The [projection compiler](soundcalc_wrapper/projection.py) runs the
+Rust `export_wiring` example, so it needs Cargo and Foundry's `cast`.
+The Proth191 deployment measurements are archived at `b66be7f`. The
+Solidity and Tarn ports are Step G3.
 
 ## Accounting
 
@@ -47,8 +50,10 @@ Each schedule halves the domain and uses folds [5, 4], one OOD sample
 and zero fold grinding. Stage A has logical degree log 16, increased
 to 17 for Zk. The 4-ary Poseidon2 tree heights are 11 and 11 in NonZk,
 12 and 12 in Zk. Stage B uses one binary Keccak-256 tree per iteration
-and sends all 256 terminal coefficients, 17 degree-eight rounds and
-four terminal values. L1 proof sizes exclude the ABI envelope.
+and the estimates charge all 256 terminal coefficients, 17 degree-eight
+rounds and four terminal values. L1 proof sizes exclude the ABI envelope.
+The production proofs are 39,168 bytes in NonZk, which sends a
+223-coefficient prefix, and 39,800 bytes in Zk.
 
 | Profile | b0 | m | Queries | Work | Stage bits | Composed NonZk / Zk | Expected / max B |
 |---|---:|---:|---|---|---:|---|---|
@@ -80,7 +85,10 @@ frame groups.
 | NonZk | 627 | 94,050 | 21,425 | 2,446 | 6,851 | 124,772 | 118,232 |
 | Zk | 651 | 97,650 | 22,048 | 2,254 | 7,120 | 129,072 | 122,248 |
 
-These are exact totals for the specified model. G2 must validate the
-transcript, wiring, gate counts and padding against a compiled circuit.
-The Zk layout has 2,000 spare cells. The expanded Merkle paths alone
-rule out n16 in this layout.
+These are exact totals for the specified model, which is an upper bound
+for the compiled G2 circuit. That circuit uses 111,785 and 117,410 cells
+with 105,907 and 111,170 rows. It saves cells by stopping each path at a
+sixteen-digest cap per tree, evaluating constant permutations during
+compilation and using a two-level DFT for the round-0 fold. Extension
+products keep the five-point quotient form above. The expanded Merkle
+paths alone rule out n16 in this layout.

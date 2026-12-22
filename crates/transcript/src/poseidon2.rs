@@ -208,11 +208,19 @@ impl Suite for Poseidon2 {
     type Digest = Digest;
     type Channel = StageATranscript;
     fn session(mode: u8, base: Digest, kind: &[u8]) -> Result<StageATranscript> {
+        Self::session_with(mode, base, kind, &[])
+    }
+    fn session_with(
+        mode: u8,
+        base: Digest,
+        kind: &[u8],
+        params: &[u8],
+    ) -> Result<StageATranscript> {
         if mode > 1 {
             return Err(TranscriptError::InvalidMode);
         }
         let mut t = StageATranscript::new(1);
-        t.absorb(kind, 0, &[mode])?;
+        t.absorb(kind, u32::from(mode), params)?;
         t.absorb_digest(b"context", 0, &base)?;
         Ok(t)
     }

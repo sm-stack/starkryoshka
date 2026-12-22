@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-metrics = ["std", "starkryoshka-field/metrics", "starkryoshka-transcript/metrics", "starkryoshka-merkle/metrics"]
+metrics = ["std", "starkryoshka-transcript/metrics", "starkryoshka-merkle/metrics"]
 default = []
 test-vectors = []
 std = [

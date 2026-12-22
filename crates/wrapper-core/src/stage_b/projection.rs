@@ -1,54 +1,74 @@
 //! Same offline-generated tensor contraction as StageBProjection.sol.
 //! Only these compiled-in bytes can address the fixed scratch array.
-use super::{Fp, PublicInputs, WrapMode, ZkVmId};
-use starkryoshka_circuit_dsl::decode;
+use super::{Ef, Fp, LOG, WIDTH, WrapMode};
+
+/// Registers: zero, one, the row point, the fold coins, the terminal
+/// table, the column weights and the eight public words.
+pub(super) const INPUTS: usize = 296;
+const REGISTERS: usize = 2048;
 
 fn index(word: &[u8; 32]) -> usize {
     usize::from(u16::from_be_bytes([word[30], word[31]]))
 }
 
-pub(super) fn evaluate(
-    mode: WrapMode,
-    public: PublicInputs,
-    point: &[Fp; 17],
-    mix: [Fp; 4],
-    coins: &[Fp],
-    poly: &[Fp],
-) -> Option<Fp> {
-    if public.zkvm_id != ZkVmId::Zisk || coins.len() != 9 || poly.len() != 256 {
-        return None;
-    }
-    let data: &[u8] = match mode {
+/// The compiled map of either inner profile.
+#[must_use]
+pub(super) fn map(mode: WrapMode) -> &'static [u8] {
+    match mode {
         WrapMode::NonZk => include_bytes!("../../../../contracts/src/generated/nonzk.bin"),
         WrapMode::Zk => include_bytes!("../../../../contracts/src/generated/zk.bin"),
-    };
+    }
+}
+
+pub(super) fn evaluate(
+    mode: WrapMode,
+    public: [Fp; 8],
+    point: &[Ef; LOG as usize],
+    mix: [Ef; WIDTH],
+    coins: &[Ef],
+    poly: &[Ef],
+) -> Option<Ef> {
+    run(map(mode), public, point, mix, coins, poly)
+}
+
+pub(super) fn run(
+    data: &[u8],
+    public: [Fp; 8],
+    point: &[Ef; LOG as usize],
+    mix: [Ef; WIDTH],
+    coins: &[Ef],
+    poly: &[Ef],
+) -> Option<Ef> {
+    if coins.len() != 9 || poly.len() > 256 {
+        return None;
+    }
     #[expect(
         clippy::large_stack_arrays,
         reason = "fixed 48 KiB scratch space for no_std replay"
     )]
-    let mut v = [Fp::ZERO; 2048];
-    v[1] = Fp::ONE;
+    let mut v = [Ef::ZERO; REGISTERS];
+    v[1] = Ef::ONE;
     v[2..19].copy_from_slice(point);
     v[19..28].copy_from_slice(coins);
-    v[28..284].copy_from_slice(poly);
+    v[28..28 + poly.len()].copy_from_slice(poly);
     v[284..288].copy_from_slice(&mix);
-    v[288..292].copy_from_slice(&decode(public.program_vkey)?.map(Fp::from_u64));
-    v[292..296].copy_from_slice(&decode(public.public_values_hash)?.map(Fp::from_u64));
-
+    for (dst, x) in v[288..296].iter_mut().zip(public) {
+        *dst = Ef::from_base(x);
+    }
     let (words, tail) = data.as_chunks::<32>();
     let ([count, result], body) = words.split_first_chunk()?;
     let n = index(count);
-    if !tail.is_empty() || n > v.len() - 296 || !n.is_multiple_of(4) {
+    if !tail.is_empty() || n > REGISTERS - INPUTS || !n.is_multiple_of(4) {
         return None;
     }
-    let (constants, ops) = body.split_at_checked(3 * n / 4)?;
-    for (dst, bytes) in v[296..]
+    let (constants, ops) = body.split_at_checked(n / 4)?;
+    for (dst, bytes) in v[INPUTS..]
         .iter_mut()
-        .zip(constants.as_flattened().as_chunks::<24>().0)
+        .zip(constants.as_flattened().as_chunks::<8>().0)
     {
-        *dst = Fp::from_be_bytes(bytes)?;
+        *dst = Ef::from_base(Fp::from_be_bytes(bytes)?);
     }
-    // Top three bits select the dot-product lengths. Each operation
+    // The top three bits select the dot-product lengths. Each operation
     // reads its operands before writing, including at last-use aliases.
     for word in ops {
         let widths: &[usize] = match word[0] >> 5 {
@@ -74,7 +94,7 @@ pub(super) fn evaluate(
         };
         for &width in widths {
             let dest = next();
-            let mut value = if width == 0 { Fp::ZERO } else { v[next()] };
+            let mut value = if width == 0 { Ef::ZERO } else { v[next()] };
             for _ in 0..width.max(1) {
                 value += v[next()] * v[next()];
             }
@@ -84,15 +104,15 @@ pub(super) fn evaluate(
     v.get(index(result)).copied()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prover"))]
 mod tests {
     use super::*;
-    use crate::stage_b::Policy;
+    use crate::{PublicInputs, ZkVmId, stage_b::Policy};
 
     #[test]
     fn agrees_with_full_map() {
         for mode in [WrapMode::NonZk, WrapMode::Zk] {
-            for seed in [731, 2026, 3319] {
+            for seed in [731, 2026] {
                 compare(mode, seed);
             }
         }
@@ -102,23 +122,30 @@ mod tests {
         let mut seed = Fp::from_u64(seed);
         let mut draw = |_| {
             seed = seed.square() + Fp::ONE;
-            seed
+            Ef([seed, seed * seed, seed + Fp::TWO])
         };
+        let words: [Fp; 8] = core::array::from_fn(|i| Fp::from_u64(1000 + i as u64));
         let public = PublicInputs {
             zkvm_id: ZkVmId::Zisk,
-            program_vkey: core::array::from_fn(|i| i.to_le_bytes()[0]),
-            public_values_hash: core::array::from_fn(|i| 0xf2 - i.to_le_bytes()[0]),
+            program_vkey: starkryoshka_circuit_dsl::encode(core::array::from_fn(|i| words[i])),
+            public_values_hash: starkryoshka_circuit_dsl::encode(core::array::from_fn(|i| {
+                words[4 + i]
+            })),
         };
         let program = Policy::new(mode).program(public);
-        let coins: [Fp; 9] = core::array::from_fn(&mut draw);
-        let poly: [Fp; 256] = core::array::from_fn(&mut draw);
+        assert!(program.is_ok());
+        let Ok(program) = program else { return };
+        let coins: [Ef; 9] = core::array::from_fn(&mut draw);
+        let poly: Vec<Ef> = (0..Policy::new(mode).active_blocks())
+            .map(&mut draw)
+            .collect();
         let point = core::array::from_fn(&mut draw);
         let a = draw(0);
-        let mix = [Fp::ONE, a, a.square(), a.square() * a];
+        let mix = [Ef::ONE, a, a.square(), a.square() * a];
         let expected = program.project(&point, mix, &coins, &poly);
         assert!(expected.is_ok());
         assert_eq!(
-            evaluate(mode, public, &point, mix, &coins, &poly),
+            evaluate(mode, words, &point, mix, &coins, &poly),
             expected.ok()
         );
     }

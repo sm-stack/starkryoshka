@@ -257,6 +257,7 @@ dependencies = [
 name = "starkryoshka-gkr"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "starkryoshka-field",
  "starkryoshka-transcript",
  "starkryoshka-whir",

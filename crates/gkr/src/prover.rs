@@ -1,9 +1,15 @@
-use super::{Config, Error, Fp, Result, Session, Suite};
+use super::{Config, Ef, Error, Fp, Result, Session, Shape, Suite};
 use starkryoshka_whir::sample_zk_mask;
 
 /// Single-use coefficients. Pack each reduction into disjoint witness slots
 /// before committing, then bind that root into the proving configuration.
-pub struct ProverMasks(Vec<Fp>);
+pub struct ProverMasks(Vec<Ef>);
+#[cfg(test)]
+impl ProverMasks {
+    pub(super) fn inner(&self, weights: &[Ef]) -> Ef {
+        self.0.iter().zip(weights).map(|(&a, &b)| a * b).sum()
+    }
+}
 
 impl super::Statement<'_> {
     /// Fill the exact reserved slice with fresh OS samples and retain a
@@ -20,10 +26,21 @@ impl super::Statement<'_> {
         if reserved.len() != self.mask_len(n, mode)? {
             return Err(Error::Shape);
         }
-        for x in &mut *reserved {
-            *x = sample_zk_mask().map_err(|_| Error::Pcs(starkryoshka_whir::Error::Entropy))?;
+        if reserved.is_empty() {
+            return Ok(ProverMasks(Vec::new()));
         }
-        Ok(ProverMasks(reserved.to_vec()))
+        reserved.fill(Fp::ZERO);
+        let mut masks = Vec::new();
+        for slot in self.shape(n)?.slots() {
+            let mut mask = Ef::ZERO;
+            for (word, dst) in mask.0.iter_mut().zip(&mut reserved[slot..slot + 3]) {
+                *word =
+                    sample_zk_mask().map_err(|_| Error::Pcs(starkryoshka_whir::Error::Entropy))?;
+                *dst = *word;
+            }
+            masks.push(mask);
+        }
+        Ok(ProverMasks(masks))
     }
 }
 
@@ -41,7 +58,7 @@ impl Proof {
         self.0
     }
 }
-pub(super) fn columns<D: Copy>(c: Config<D>, cols: &[&[Fp]]) -> Result<Vec<Vec<Fp>>> {
+pub(super) fn columns<D: Copy>(c: Config<D>, cols: &[&[Ef]]) -> Result<Vec<Vec<Ef>>> {
     if cols.iter().any(|v| v.len() != 1 << c.n) {
         return Err(Error::Shape);
     }
@@ -49,14 +66,14 @@ pub(super) fn columns<D: Copy>(c: Config<D>, cols: &[&[Fp]]) -> Result<Vec<Vec<F
 }
 pub(super) struct Writer {
     bytes: Vec<u8>,
-    coeff: Vec<Fp>,
+    coeff: Vec<Ef>,
     used: usize,
 }
 impl Writer {
-    pub fn new<D: Copy>(c: Config<D>, masks: ProverMasks, len: usize) -> Result<Self> {
-        c.validate(len)?;
+    pub fn new<D: Copy>(c: Config<D>, masks: ProverMasks, shape: Shape) -> Result<Self> {
+        c.validate(shape)?;
         let expected = if c.mode == super::WrapMode::Zk {
-            len
+            shape.coefficients()
         } else {
             0
         };
@@ -69,12 +86,12 @@ impl Writer {
             used: 0,
         })
     }
-    pub fn next_mask(&mut self, len: usize) -> Result<&[Fp]> {
+    pub fn next_mask(&mut self, len: usize) -> Result<&[Ef]> {
         let start = self.used;
         self.used += len;
         self.coeff.get(start..self.used).ok_or(Error::Shape)
     }
-    pub fn fields(&mut self, v: &[Fp]) {
+    pub fn fields(&mut self, v: &[Ef]) {
         for x in v {
             self.bytes.extend(x.to_be_bytes());
         }
@@ -84,13 +101,13 @@ impl Writer {
             return Err(Error::Shape);
         }
         if st.private {
-            let mut weights = vec![Fp::ZERO; self.used];
+            let mut weights = vec![Ef::ZERO; self.used];
             let value = st.batch(&mut weights)?;
             if weights
                 .iter()
                 .zip(self.coeff)
                 .map(|(&w, c)| w * c)
-                .sum::<Fp>()
+                .sum::<Ef>()
                 != value
             {
                 return Err(Error::Relation);

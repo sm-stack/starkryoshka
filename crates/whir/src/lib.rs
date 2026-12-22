@@ -21,7 +21,7 @@ pub use verifier::WhirVerifier;
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use starkryoshka_field::Fp;
+use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::MerkleError;
 use starkryoshka_transcript::{Digest, Hasher, TranscriptError, protocol::Coins};
 use suite::Backend;
@@ -69,11 +69,11 @@ pub struct WhirParams<'a> {
 #[derive(Clone, Copy)]
 pub struct Claim<'a> {
     /// Point in least significant variable first order.
-    pub point: &'a [Fp],
+    pub point: &'a [Ef],
     /// Claimed witness evaluation.
-    pub value: Fp,
+    pub value: Ef,
     /// Claimed setup evaluation.
-    pub setup: Fp,
+    pub setup: Ef,
 }
 
 /// Inner product with a contiguous slice of the logical witness. Dual
@@ -83,9 +83,9 @@ pub struct LinearClaim<'a> {
     /// First logical index, before private expansion.
     pub offset: usize,
     /// Nonempty coefficients, with implicit zeros outside the slice.
-    pub weights: &'a [Fp],
+    pub weights: &'a [Ef],
     /// Claimed witness inner product.
-    pub value: Fp,
+    pub value: Ef,
 }
 
 /// External binding for the PCS instance.
@@ -127,7 +127,7 @@ impl Proof {
         self.0
     }
     #[cfg(feature = "prover")]
-    fn field(&mut self, v: Fp) {
+    fn field(&mut self, v: Ef) {
         self.0.extend(v.to_be_bytes());
     }
 }
@@ -198,7 +198,7 @@ impl WhirParams<'_> {
     /// # Errors
     /// Rejects malformed shapes, unsupported sizes and insufficient masks.
     pub fn validate(self) -> Result<()> {
-        self.validate_suite(self.hash_size_bits == 382)
+        self.validate_suite(false)
     }
     fn validate_suite(self, algebraic: bool) -> Result<()> {
         let m = self.rounds();
@@ -212,14 +212,17 @@ impl WhirParams<'_> {
             || !(1..=12).contains(&self.log_inv_rate)
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3
-            || self.hash_size_bits != if algebraic { 382 } else { 256 }
+            || self.hash_size_bits != 256
             || (algebraic && self.batch_size != 1)
             || !matches!((self.batch_size, self.frontier_depth), (1 | 2, 0) | (2, 9))
         {
             return Err(Error::Params);
         }
         let mut degree = self.n();
-        let mut exposure = 64;
+        let mut exposure = 3 * 64;
+        if self.domain(0) > 32 {
+            return Err(Error::Params);
+        }
         for i in 0..m {
             let k = self.k(i);
             let delta = self.domain_shrink[i];
@@ -238,12 +241,13 @@ impl WhirParams<'_> {
                 return Err(Error::Params);
             }
             degree -= k;
-            exposure += (u32::from(q) << k) + 2 * k + u32::from(i > 0);
+            exposure +=
+                (u32::from(q) << k) * if i == 0 { 1 } else { 3 } + 3 * (2 * k + u32::from(i > 0));
         }
         if degree > 8 || self.height(0) < u32::from(self.frontier_depth) {
             return Err(Error::Params);
         }
-        exposure += 1 << degree;
+        exposure += 3 << degree;
         if self.zk()
             && (self.min_zk_blinding_dof < exposure
                 || ZkBlindingBudget::new(1 << self.log_degree, self.min_zk_blinding_dof).is_err())
@@ -256,15 +260,15 @@ impl WhirParams<'_> {
 
 struct Start<H: Backend> {
     t: H::Channel,
-    alpha: Fp,
-    beta: Fp,
-    claim: Fp,
+    alpha: Ef,
+    beta: Ef,
+    claim: Ef,
 }
 #[cfg(all(test, feature = "prover"))]
 fn start<H: Backend>(
     p: WhirParams,
     s: Statement<H::Digest>,
-    linear_setup: Option<Fp>,
+    linear_setup: Option<Ef>,
 ) -> Result<Start<H>> {
     initialize::<H>(p, s, linear_setup, None)
 }
@@ -274,8 +278,8 @@ fn start<H: Backend>(
 fn initialize<H: Backend>(
     p: WhirParams,
     s: Statement<H::Digest>,
-    linear_setup: Option<Fp>,
-    direct: Option<Fp>,
+    linear_setup: Option<Ef>,
+    direct: Option<Ef>,
 ) -> Result<Start<H>> {
     p.validate_suite(H::ALGEBRAIC)?;
     if direct.is_some()
@@ -298,7 +302,7 @@ fn initialize<H: Backend>(
     }
     let mut t = H::channel(p, s)?;
     for (j, c) in (0u32..).zip(s.claims) {
-        if c.point.len() != p.log_degree as usize || (p.batch_size == 1 && c.setup != Fp::ZERO) {
+        if c.point.len() != p.log_degree as usize || (p.batch_size == 1 && c.setup != Ef::ZERO) {
             return Err(Error::Claim);
         }
         if !H::ALGEBRAIC {
@@ -328,7 +332,7 @@ fn initialize<H: Backend>(
         t.absorb_field(b"direct", 0, value)?;
     }
     let [alpha, beta] = if H::COMPACT {
-        let mut coins = [Fp::ZERO; 2];
+        let mut coins = [Ef::ZERO; 2];
         t.challenge_fields(b"alpha-beta", 0, &mut coins)?;
         coins
     } else {
@@ -350,11 +354,11 @@ fn initialize<H: Backend>(
     })
 }
 
-fn interpolate(a: Fp, b: Fp, r: Fp) -> Fp {
+fn interpolate(a: Ef, b: Ef, r: Ef) -> Ef {
     a + r * (b - a)
 }
-fn horner(f: &[Fp], x: Fp) -> Fp {
-    f.iter().rev().fold(Fp::ZERO, |v, &c| v * x + c)
+fn horner(f: &[Ef], x: Ef) -> Ef {
+    f.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c)
 }
 fn root(log: u32) -> Result<Fp> {
     Fp::two_adic_root_of_unity(log).map_err(|_| Error::Params)
@@ -364,29 +368,29 @@ fn base_point(p: WhirParams, i: usize, index: u64) -> Result<Fp> {
     Ok(Fp::COSET_SHIFT * root(p.domain(i))?.pow_u64(index))
 }
 
-fn ood(t: &mut impl Coins, round: u32, degree: u32, domain: u32) -> Result<Fp> {
-    let shift = Fp::coset_shift_after_squarings(domain);
+fn ood(t: &mut impl Coins, round: u32, degree: u32, domain: u32) -> Result<Ef> {
+    let shift = Ef::BASE_GENERATOR.pow(1 << domain);
     Ok(t.challenge_field_with_filter(b"ood", round, |x| {
-        x.pow_u64(1 << degree) != Fp::ONE && x.pow_u64(1 << domain) != shift
+        x.pow_u64(1 << degree) != Ef::ONE && x.pow_u64(1 << domain) != shift
     })?)
 }
 
 fn sumcheck(
     transcript: &mut impl Coins,
     step: u32,
-    values: [Fp; 2],
-    claim: &mut Fp,
+    values: [Ef; 2],
+    claim: &mut Ef,
     zk: bool,
-) -> Result<Fp> {
+) -> Result<Ef> {
     transcript.absorb_fields(b"sc", step, &values)?;
     let r = transcript.challenge_field(if zk && step == 0 { b"rho_zk" } else { b"fold" }, step)?;
-    if zk && (r == Fp::ZERO || r == Fp::ONE) {
+    if zk && (r == Ef::ZERO || r == Ef::ONE) {
         return Err(Error::MaskRank);
     }
     let [h0, h2] = values;
     let h1 = *claim - h0;
-    let half = Fp::from_canonical_limbs([1, 0, 0x3000_0000_0000_0000]).ok_or(Error::Params)?;
-    *claim = interpolate(h0, h1, r) + r * (r - Fp::ONE) * (h0 + h2 - h1.double()) * half;
+    let half = Ef::HALF;
+    *claim = interpolate(h0, h1, r) + r * (r - Ef::ONE) * (h0 + h2 - h1.double()) * half;
     Ok(r)
 }
 
