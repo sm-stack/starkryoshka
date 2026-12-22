@@ -129,6 +129,12 @@ their addresses, so supplying different code changes the trust assumptions.
   Check actual deployed page lengths, including ABI headers, against
   EIP-170. The compiler's default runtime for `FrontierData` does not
   describe the data returned by its constructor.
+- For the [Tarn path](phase0-spec.md#tarn-core-and-trust-boundary), use
+  the facade as the sole public acceptance boundary. The raw core
+  evaluates caller-supplied instructions. Pin the exact exported runtime
+  and authenticate the pages before every static call. Require the full
+  return word to equal one. Check both proof modes against the reference.
+  Repeat the fresh kernel audit after any Lean or build input change.
 - Require cold verification in a separate transaction from deployment.
   The [production comparison](phase0-spec.md#production-comparison)
   reports both n16 and n17 benchmarks and the [deployed sizes](phase0-spec.md#fixed-data-and-deployment).

@@ -1063,6 +1063,147 @@ took 49,341,078 gas across 12 more transactions.
 The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.
 
+### Tarn core and trust boundary
+
+The [facade](../contracts/src/StageBTarnWrapperVerifier.sol) implements the
+same four-argument interface. It returns false for an unsupported adapter.
+It fixes the mode, core address and seven or nine page addresses in
+immutables. Deployment and every call check the core's EXTCODEHASH and
+the ordered chain of page hashes. Only a successful static call returning
+exactly one 32-byte word equal to one counts as acceptance.
+
+The [Lean entry](../tarn/stage-b/src/Main.lean) implements `verify(bytes)`
+with selector `0x8e760afe`. It checks zero call value, offset 32, the
+exact padded length and zero padding. The inner payload is a 32-byte mode
+word (0 or 1), key, output, the original proof, then the full ordered page
+runtimes. Those pages add 165,056 or 200,736 bytes to the internal call
+only. At depth $d$ from the root, at most $\min(2^d,q)$ nodes are active.
+Summing twice the active parent counts less the active child counts
+bounds the two sibling lists by 374 and 286 digests. The largest proof
+is therefore 48,608 bytes, giving a maximum payload length of 249,440
+before the 68-byte ABI header. The caller never submits the pages as
+transaction data.
+
+The core consumes checked 24-byte fields, derives challenges with u32
+retries and checks the sextic identity, unit claim, all WHIR relations,
+OOD exclusions and both nonces. The four terminal columns are batched
+after the Zerocheck. The two query stages keep repeated draws in
+transcript order for the shifts and sort distinct indices for the
+multiproof. Each distinct leaf uses one modexp inversion and a product
+check. The 62-byte final transcript header plus the complete 6,144-byte
+padded terminal are hashed together. The packed hash uses fixed
+ranges for the first 233 fields (174 words and 24 bytes), the 16
+additional Zk fields (12 words masked to zero in NonZk), and 168
+constant zero bytes. Horner evaluation reads only the transmitted prefix
+since all omitted high coefficients are zero.
+
+The bounds for the array kernels follow from the fixed schedule. There are
+17 row coordinates, nine fold coins, at most 18 draws, 19 terms including
+the OOD pair, at most 32 leaf values and 256 terminal slots. Insertion
+into the sorted set adds at most one index per draw. At each Merkle
+level every parent consumes at least one child and the output cursor
+never passes the input cursor. Proof positions increase by fixed amounts
+or bounded counts. Equality of the final cursor with the first page
+offset enforces exact consumption, including on zero-extending EVM reads.
+
+The [projection](../tarn/stage-b/src/Projection.lean) loads the public
+lanes, 916 or 1,055 constants and 4,226 or 5,198 instruction words.
+Logical map word $j$ is at byte $64+32j+64\lfloor j/766\rfloor$ in the
+page region. The core skips the ABI headers and reads five operations at
+a time using CALLDATALOAD. Its local register array covers all 4,096
+possible 12-bit addresses, including on arbitrary calls. The generated
+programs use 2,506 and 3,027 registers. Each product and sum is reduced
+with MULMOD and ADDMOD. The final residual must equal the projected value
+times the WHIR batching challenge.
+
+**Only the facade authenticates the program.** Never use a direct core
+return as proof acceptance. The translation theorem establishes agreement
+of the selected runtime with the Lean entry for every call in Tarn's
+gasless EVM semantics. It assumes chain hash and precompile behavior.
+The correctness of the verifier algorithm, the page compiler, deployment
+and Solidity facade are separate obligations. Differential tests use the
+unchanged Solidity verifier and real Rust vectors. Osaka transactions
+check gas, stack and memory feasibility on those inputs.
+
+#### Solidity and Tarn measurements
+
+The two production proofs are unchanged at 47,712 and 47,648 bytes.
+Foundry measures a cold `verify` call. The Osaka receipts include
+intrinsic gas and transaction calldata. Ratios use the actual Pectra
+byte mix and the 64 gas/byte Glamsterdam estimate.
+
+| Inner | Foundry Solidity | Foundry Tarn | Osaka Solidity | Osaka Tarn | Tarn / Pectra | Tarn / Glamsterdam |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 12,093,231 | 6,321,441 | 12,925,956 | 7,134,614 | 3.717× | 2.313× |
+| Zk | 13,891,693 | 7,261,368 | 14,725,396 | 8,075,520 | 4.203× | 2.621× |
+
+Tarn reduced cold verification gas by 47.7% in both modes. The Osaka
+receipts fell by 44.8% and 45.2%. Projection still takes 59.2% of core
+gas, and both calls exceed the 3–5M target.
+
+| Path | Executable runtime bytes per mode | Validation |
+| --- | --- | --- |
+| Solidity reference | Wrapper 3,199 + GKR 14,072 + WHIR 18,108 + projection 2,811 | Rust production vectors and Foundry tests |
+| Tarn | Facade 2,420 + shared core 15,960, zero satellites | Differential Foundry tests plus fresh Lean kernel replay for the core |
+
+The release command ran `tarn ship` through audit, then `tarn export --sol`.
+Lean 4.36.0 checked 95 proof modules and the theorem
+`∀ cd, Tarn.Runs cd Verified.code (Tarn.Outcome.of (verify.asWords cd))`.
+The exact axiom list was `[propext, Quot.sound]`. Both altered runtimes
+were rejected. The compiled kernel type check and `leanchecker --fresh
+AuditReplay` passed for the complete import closure. The runtime SHA-256
+is `59e1600e01a546801a38191aa49386ff23bc64a97ad9ee1b1a7345d234a35dc1`.
+The deployment test checks the actual returned code against its Keccak
+pin because the Solidity constructor returns the verified bytes directly.
+
+`make tarn-osaka` deploys a fresh local stack with transaction gas limits
+enabled, shares each mode's pages across the two implementations and
+checks for a true return before sending each transaction. The following
+gas costs include deployment transactions. Standalone totals charge each
+mode for all its dependencies.
+
+| Contract | Runtime B | NonZk gas | Zk gas |
+| --- | ---: | ---: | ---: |
+| GkrVerifier | 14,072 | 3,095,888 | 3,095,888 |
+| StageBProjection | 2,811 | 871,807 | 923,105 |
+| StageBWhirVerifier | 18,108 | 3,973,948 | 3,973,948 |
+| StageBWrapperVerifier | 3,199 | 766,980 | 767,004 |
+| StageBCore | 15,960 | 3,526,907 | 3,526,907 |
+| StageBTarnWrapperVerifier | 2,420 | 616,587 | 623,692 |
+| FrontierData pages | 165,056 / 200,736 total | 35,881,178 | 43,677,009 |
+| Solidity standalone | | 44,589,801 | 52,436,954 |
+| Tarn standalone | | 40,024,672 | 47,827,608 |
+
+The NonZk program occupies six 24,576-byte pages and a 17,600-byte tail.
+Zk uses eight full pages and a 4,128-byte tail. Every runtime meets EIP-170.
+Deploying both Tarn facades with one core and all 16 pages costs 84,325,373
+gas across 19 transactions. Existing reference deployments can reuse the
+same data pages.
+
+#### Profile-guided layout
+
+Tarn v0.1.0-beta.1 at `7dfdba89cf34b5ce9296c695442741264a1a5208`
+ranks layouts using the two production packets with equal weight.
+With 10,000 optimizer runs, bounded layout and automatic splitting, 11
+candidates passed the benchmark filter. The cascade layout fit a shared
+15,960-byte runtime without satellites. The selected core used 5,979,231
+and 6,786,001 gas in revm, down from 6,543,192 and 7,430,800 in the fast
+build. These figures exclude the facade and intrinsic transaction gas.
+
+| Combined `tarn profile` category | Gas for both calls |
+| --- | ---: |
+| Copies | 6,522,835 |
+| Compute | 4,416,007 |
+| Memory | 969,930 |
+| Control | 558,524 |
+| Calls | 207,240 |
+| Hash | 90,696 |
+| Total | 12,765,232 |
+
+The 9,424 projection iterations across both calls account for 7,558,048
+gas (59.2%). Constant loading takes another 277,911 gas in 1,971
+iterations. These loop figures overlap the opcode categories above.
+
 ## Milestones
 
 - **Phase 1** runs a Goldilocks ($2^{64}-2^{32}+1$) arithmetic and Poseidon2

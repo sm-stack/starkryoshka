@@ -51,4 +51,16 @@ forge-lint:
 	forge build --sizes --deny warnings
 	forge lint --deny warnings
 
-ci: soundcalc check lint test wasm-e2e forge-lint forge-test
+ci: tarn-check soundcalc check lint test wasm-e2e forge-lint forge-test
+
+.PHONY: tarn-ship tarn-check tarn-osaka
+
+tarn-ship:
+	LEAN_NUM_THREADS=2 CHECK_JOBS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 $(PYTHON) scripts/tarn_stage_b.py export
+
+tarn-check:
+	$(PYTHON) scripts/tarn_stage_b.py check
+
+tarn-osaka:
+	forge build --deny warnings
+	$(PYTHON) scripts/tarn_osaka.py

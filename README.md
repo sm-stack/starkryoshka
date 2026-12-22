@@ -104,6 +104,58 @@ uses folds 4 and 5, 18 and 15 queries and 26 and 24 bits of work.
 The [GPU profiles](soundcalc/README.md#two-stage-profiles) are estimates.
 Only the CPU profile is enabled for production verification.
 
+### Verified Stage B EVM core
+
+The [Tarn project](tarn/stage-b) implements the complete n17 verification
+algorithm for both inner modes. Call [StageBTarnWrapperVerifier](contracts/src/StageBTarnWrapperVerifier.sol)
+through `IWrapperVerifier`. It pins the shared runtime and checks the
+ordered code hashes of the same immutable pages as the reference. The
+packet between contracts adds no transaction calldata. **A direct call to
+the raw core does not authenticate its program.**
+
+Tarn verifies translation of the Lean entry to EVM. The algorithm,
+Solidity facade and setup generator remain subject to review and testing.
+See the [proof scope and packet layout](docs/phase0-spec.md#tarn-core-and-trust-boundary).
+
+The two production proofs are unchanged at 47,712 and 47,648 bytes.
+Foundry measures a cold `verify` call. The Osaka receipts include
+intrinsic gas and transaction calldata. Ratios use the actual Pectra
+byte mix and the 64 gas/byte Glamsterdam estimate.
+
+| Inner | Foundry Solidity | Foundry Tarn | Osaka Solidity | Osaka Tarn | Tarn / Pectra | Tarn / Glamsterdam |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 12,093,231 | 6,321,441 | 12,925,956 | 7,134,614 | 3.717× | 2.313× |
+| Zk | 13,891,693 | 7,261,368 | 14,725,396 | 8,075,520 | 4.203× | 2.621× |
+
+Tarn reduced cold verification gas by 47.7% in both modes. The Osaka
+receipts fell by 44.8% and 45.2%. Projection still takes 59.2% of core
+gas, and both calls exceed the 3–5M target.
+
+| Path | Executable runtime bytes per mode | Validation |
+| --- | --- | --- |
+| Solidity reference | Wrapper 3,199 + GKR 14,072 + WHIR 18,108 + projection 2,811 | Rust production vectors and Foundry tests |
+| Tarn | Facade 2,420 + shared core 15,960, zero satellites | Differential Foundry tests plus fresh Lean kernel replay for the core |
+
+The core passed `tarn ship` with exactly `[propext, Quot.sound]`, both
+tamper checks and `leanchecker --fresh`. Including the unchanged program
+pages, a standalone deployment costs 40,024,672 gas for NonZk or 47,827,608
+for Zk. See the [deployment breakdown](docs/phase0-spec.md#solidity-and-tarn-measurements).
+
+Use the checked-in Solidity export for Foundry and CI. The CI drift check
+compares the Lean and manifest fingerprint, runtime SHA-256 and facade
+Keccak pin. To repeat the full proof and regenerate the export, put
+Tarn v0.1.0-beta.1 and Lean 4.36.0 on PATH. The release target packs both
+production fixtures, runs the optimizer and `tarn ship`, then exports the
+constructor containing the verified runtime. The new path uses assembly
+only in Tarn's generated constructor. The facade uses Solidity 0.8.28.
+
+```sh
+forge test --match-contract 'StageBTarn(E2E|Negative)Test' -vv
+make tarn-osaka
+make tarn-ship
+(cd tarn/stage-b && tarn profile)
+```
+
 ### Production comparison
 
 DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The one-stage rows
