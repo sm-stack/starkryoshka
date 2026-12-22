@@ -15,7 +15,7 @@ pub(super) fn evaluate(
     coins: &[Fp],
     poly: &[Fp],
 ) -> Option<Fp> {
-    if public.zkvm_id != ZkVmId::Zisk || coins.len() != 10 || poly.len() != 128 {
+    if public.zkvm_id != ZkVmId::Zisk || coins.len() != 9 || poly.len() != 256 {
         return None;
     }
     let data: &[u8] = match mode {
@@ -29,19 +29,19 @@ pub(super) fn evaluate(
     let mut v = [Fp::ZERO; 4096];
     v[1] = Fp::ONE;
     v[2..19].copy_from_slice(point);
-    v[19..29].copy_from_slice(coins);
-    v[29..157].copy_from_slice(poly);
-    v[157..161].copy_from_slice(&mix);
-    v[161..165].copy_from_slice(&decode(public.program_vkey)?.map(Fp::from_u64));
-    v[165..169].copy_from_slice(&decode(public.public_values_hash)?.map(Fp::from_u64));
+    v[19..28].copy_from_slice(coins);
+    v[28..284].copy_from_slice(poly);
+    v[284..288].copy_from_slice(&mix);
+    v[288..292].copy_from_slice(&decode(public.program_vkey)?.map(Fp::from_u64));
+    v[292..296].copy_from_slice(&decode(public.public_values_hash)?.map(Fp::from_u64));
 
     let (words, tail) = data.as_chunks::<32>();
     let ([count, result], body) = words.split_first_chunk()?;
     let (constants, ops) = body.split_at_checked(index(count))?;
-    if !tail.is_empty() || index(count) > v.len() - 169 {
+    if !tail.is_empty() || index(count) > v.len() - 296 {
         return None;
     }
-    for (dst, word) in v[169..].iter_mut().zip(constants) {
+    for (dst, word) in v[296..].iter_mut().zip(constants) {
         *dst = Fp::from_be_bytes(word.last_chunk()?)?;
     }
     // Five 48-bit instructions per word, least significant first.
@@ -76,8 +76,8 @@ mod tests {
                 public_values_hash: core::array::from_fn(|i| 0xf2 - i.to_le_bytes()[0]),
             };
             let program = Policy::new(mode).program(public);
-            let coins: [Fp; 10] = core::array::from_fn(&mut draw);
-            let poly: [Fp; 128] = core::array::from_fn(&mut draw);
+            let coins: [Fp; 9] = core::array::from_fn(&mut draw);
+            let poly: [Fp; 256] = core::array::from_fn(&mut draw);
             let point = core::array::from_fn(&mut draw);
             let a = draw(0);
             let mix = [Fp::ONE, a, a.square(), a.square() * a];

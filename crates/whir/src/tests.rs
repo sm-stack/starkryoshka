@@ -162,7 +162,7 @@ fn invalid_schedules() {
             ..good
         },
         WhirParams {
-            folding_factors: &[5, 1],
+            folding_factors: &[6, 1],
             ..good
         },
         WhirParams {
@@ -363,5 +363,39 @@ fn direct_projection_and_unit_are_both_bound() -> Result<()> {
         Committed::<K>::new(p, &wrong, None)?.prove_direct(context, &weights, value),
         Err(Error::Claim)
     ));
+    Ok(())
+}
+
+#[test]
+fn terminal_prefix_is_canonical() -> Result<()> {
+    let p = schedule(WrapMode::NonZk, 1, 0);
+    let context = [42; 32];
+    let mut table = vec![Fp::ZERO; 1024];
+    table[0] = Fp::ONE;
+    // Six folds leave sixteen blocks. Use the final slot of block seven.
+    table[511] = Fp::ONE;
+    let weights = table.clone();
+    let value = Fp::from_u64(2);
+    let commit = || Committed::<K>::new(p, &table, None);
+    let root = commit()?.roots().0;
+    let prove = |n| commit()?.prove_direct_prefix(context, &weights, value, n);
+    let full = prove(None)?.encode();
+    let short = prove(Some(8))?.encode();
+    assert_eq!(full.len(), short.len() + 8 * 24);
+    let verify = |bytes: &[u8], n| {
+        WhirVerifier::<K>::verify_direct_prefix(p, context, root, value, bytes, n, |coins, poly| {
+            assert!(poly[8..].iter().all(|&x| x == Fp::ZERO));
+            let low: Fp = coins.iter().map(|&x| Fp::ONE - x).product();
+            Ok(low * poly[0] + coins.iter().product::<Fp>() * poly[7])
+        })
+    };
+    verify(&short, Some(8))?;
+    verify(&full, None)?;
+    assert!(verify(&full, Some(8)).is_err());
+    assert!(verify(&short, None).is_err());
+    for n in [0, 7, 17] {
+        assert!(prove(Some(n)).is_err());
+        assert!(verify(&short, Some(n)).is_err());
+    }
     Ok(())
 }

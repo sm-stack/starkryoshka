@@ -37,6 +37,24 @@ overflow or excess cost. Run `pytest tests/test_stages.py` here to check
 `stages.exact_size` against both production vectors and `stages.calldata`
 against the measured ABI gas floors. Execution gas comes from Foundry.
 
+All outer profiles use n17, two folds of widths 16 and 32, domain halving
+and full Keccak-256. Each pair below gives NonZk then Zk. Expected sizes
+include the 233 or 249 terminal coefficients selected by the circuit layout.
+The report adds the two rational interactive errors before rounding.
+Keccak limits the separate generic collision bound to 128 bits.
+
+| Profile | m | Queries | Query work | Work per fold | Outer bits | Composed bits | Expected proof B | Maximum proof B |
+| --- | ---: | --- | --- | ---: | ---: | --- | --- | --- |
+| CPU b₀ = 12 | 3 | 18, 15 | 26, 24 | 0 | 129.461255 | 128.602930 / 128.204018 | 47,374 / 47,758 | 48,224 / 48,608 |
+| GPU b₀ = 13 | 3 | 16, 14 | 34, 32 | 0 | 129.025949 | 128.346802 / 128.005725 | 45,071 / 45,455 | 45,856 / 46,240 |
+| GPU b₀ = 14 | 5 | 14, 12 | 34, 32 | 12 | 129.772374 | 128.766198 / 128.326120 | 41,256 / 41,640 | 41,896 / 42,280 |
+
+The GPU files `params/stage_b_n17_gpu_b13.json` and
+`params/stage_b_n17_gpu_b14.json` are projections only. Only the CPU
+profile generates verifier schedules. Optional `grinding_bits_folding`
+has one array per round and one work factor per folded variable. At
+b₀ = 14 the model includes nine additional eight-byte nonces.
+
 `stages.search` minimizes fixed witness cells, including full paths per draw,
 bit decompositions, products, proof fields and fifth powers. The separate
 compact replay estimate uses maximal path spread without retries. Pytest compares its result with
@@ -57,7 +75,7 @@ counts even when the checkout is absent.
 
 - WHIR uses one polynomial for DirectEval and a power batch of two for
   CommittedTree. Both use constraint degree 3, one OOD
-  sample per transition and query-only grinding. Work is the reference
+  sample per transition and query-only grinding in deployed profiles. Work is the reference
   $\log_2\sum 2^w$, including zero-bit phases. A shift uses the preceding
   query count and work factor. The final check uses the last query set.
 - The official calculation uses binary64, including the default-gap ceiling

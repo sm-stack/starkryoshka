@@ -36,7 +36,7 @@ contract StageBProjection {
         if (digest(data) != mapHash) revert InvalidMap();
         uint256 remaining;
         uint256 result;
-        uint256 next = 169;
+        uint256 next = 296;
         for (uint256 i; i < data.length; ++i) {
             uint256[] memory words = abi.decode(data[i].code, (uint256[]));
             uint256 j;
@@ -70,27 +70,27 @@ contract StageBProjection {
         bytes32 key,
         bytes32 output
     ) external view returns (uint256) {
-        if (z.length != 17 || coins.length != 17 || poly.length != 128) revert InvalidMap();
+        if (z.length != 17 || coins.length != 17 || poly.length != 256) revert InvalidMap();
         uint256[4096] memory v;
         v[1] = 1;
         for (uint256 i; i < 17; ++i) {
             v[2 + i] = z[i];
         }
-        for (uint256 i; i < 10; ++i) {
+        for (uint256 i; i < 9; ++i) {
             v[19 + i] = coins[i];
         }
-        for (uint256 i; i < 128; ++i) {
-            v[29 + i] = poly[i];
+        for (uint256 i; i < 256; ++i) {
+            v[28 + i] = poly[i];
         }
-        v[157] = 1;
+        v[284] = 1;
         for (uint256 i = 1; i < 4; ++i) {
-            v[157 + i] = mulmod(v[156 + i], a, F.P);
+            v[284 + i] = mulmod(v[283 + i], a, F.P);
         }
         for (uint256 i; i < 8; ++i) {
             bytes32 x = i < 4 ? key : output;
             uint256 lane = (uint256(x) >> (192 - 64 * (i % 4))) & type(uint64).max;
             if (lane >= 0xffffffff00000001) revert InvalidMap();
-            v[161 + i] = lane;
+            v[288 + i] = lane;
         }
         return evaluate(v);
     }

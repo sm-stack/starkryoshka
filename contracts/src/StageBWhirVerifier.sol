@@ -10,7 +10,10 @@ import {Proth192 as F} from "./Proth192.sol";
 contract StageBWhirVerifier {
     StageBProjection public immutable projection;
 
+    uint256 public immutable activeBlocks;
+
     constructor(StageBProjection map) {
+        activeBlocks = map.innerMode() == 0 ? P.B_NONZK_BLOCKS : P.B_ZK_BLOCKS;
         projection = map;
     }
 
@@ -35,7 +38,7 @@ contract StageBWhirVerifier {
         s.claims = new W.Claim[](1);
         s.claims[0] = W.Claim(new uint256[](P.B_LOG_DEGREE), 1, 0);
         s.linear.value = o.value;
-        (W.State memory st, uint256 residual) = W.replay(p, s, proof, true);
+        (W.State memory st, uint256 residual) = W.replay(p, s, proof, activeBlocks);
         uint256 value = projection.project(o.point, o.mix, st.coins, st.finalPoly, o.key, o.output);
         if (residual != F.mulMod(st.beta, value)) revert W.InvalidRelation();
         return true;

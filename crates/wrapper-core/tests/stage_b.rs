@@ -39,6 +39,9 @@ mod prover {
             println!("{mode:?} {:?}", trace.counts);
             trace.columns()?;
             assert!(trace.counts.cells <= SIZE && trace.counts.rows <= SIZE);
+            let end = policy.active_blocks() * 512;
+            assert!(trace.witness[end..].iter().all(|v| *v == Fp::ZERO));
+            assert!(trace.witness[end - 512..end].iter().any(|v| *v != Fp::ZERO));
             let c = trace.counts;
             let expected = match mode {
                 WrapMode::NonZk => (101_552, 98_080, 708 * 121, 10_096, 1415),

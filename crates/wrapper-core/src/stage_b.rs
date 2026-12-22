@@ -35,14 +35,22 @@ impl Policy {
     pub const fn test_only(inner: WrapMode) -> Self {
         Self { inner, fast: true }
     }
+    /// Number of occupied 512-slot blocks in the fixed layout.
+    #[must_use]
+    pub const fn active_blocks(self) -> usize {
+        match self.inner {
+            WrapMode::NonZk => stage_a::generated::NONZK_BLOCKS,
+            WrapMode::Zk => stage_a::generated::ZK_BLOCKS,
+        }
+    }
     /// Generated single-tree schedule.
     #[must_use]
     pub fn schedule(self) -> WhirParams<'static> {
         let mut p = stage_a::generated::OUTER;
         if self.fast {
             p.log_inv_rate = 4;
-            p.num_queries = &[4, 3, 2];
-            p.grinding_bits_queries = &[8; 3];
+            p.num_queries = &[4, 3];
+            p.grinding_bits_queries = &[8; 2];
         }
         p
     }
@@ -64,7 +72,7 @@ impl Policy {
         let context = K::hash(
             Domain::Init,
             &[
-                b"starkryoshka/stage-b/n17/v2/mini-v2",
+                b"starkryoshka/stage-b/n17/v3/mini-v2",
                 &[self.inner as u8, u8::from(self.fast)],
                 &program.public,
                 &p.log_inv_rate.to_be_bytes(),
@@ -102,12 +110,13 @@ impl Policy {
         let (zero, pcs) = tail.split_at_checked(ZERO_BYTES).ok_or(Error::Encoding)?;
         let program = self.program(public);
         let o = Self::opening(self.config(program, *root)?, zero)?;
-        Ok(WhirVerifier::<K>::verify_direct(
+        Ok(WhirVerifier::<K>::verify_direct_prefix(
             self.schedule(),
             o.context,
             *root,
             o.value,
             pcs,
+            Some(self.active_blocks()),
             |coins, poly| {
                 projection::evaluate(self.inner, public, &o.point, o.mix, coins, poly)
                     .ok_or(starkryoshka_whir::Error::Relation)
@@ -139,7 +148,9 @@ impl Policy {
         let weights = trace
             .weights(&o.point, o.mix)
             .map_err(|_| Error::Statement)?;
-        let pcs = oracle.prove_direct(o.context, &weights, o.value)?.encode();
+        let pcs = oracle
+            .prove_direct_prefix(o.context, &weights, o.value, Some(self.active_blocks()))?
+            .encode();
         Ok([root.as_slice(), &zero, &pcs].concat())
     }
 }

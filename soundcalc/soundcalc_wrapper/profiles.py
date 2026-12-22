@@ -14,6 +14,7 @@ PACKAGE = Path(__file__).resolve().parent
 PARAMS = PACKAGE / "params" if (PACKAGE / "params").is_dir() else PACKAGE.parent / "params"
 STAGE_A = "stage_a_n16_poseidon2.json"
 STAGE_B = "stage_b_n17_keccak.json"
+GPU = ("stage_b_n17_gpu_b13.json", "stage_b_n17_gpu_b14.json")
 DEGREES = (14, 16, 18, 20)
 LIMIT = Fraction(1, 2**128)
 
@@ -29,9 +30,15 @@ class Profile:
     grinding_bits_queries: list[int]
     hash_size_bits: int
     insecure_test_only: bool
+    grinding_bits_folding: list[list[int]] | None = None
 
     def config(self, field=PROTH191):
         m = len(self.folding_factors)
+        folds = self.grinding_bits_folding
+        if folds is None:
+            folds = [[0] * k for k in self.folding_factors]
+        elif type(folds) is not list or any(type(row) is not list for row in folds):
+            raise ValueError("fold grinding requires nested arrays")
         return WHIRConfig(
             hash_size_bits=self.hash_size_bits,
             log_inv_rate=self.log_inv_rate,
@@ -43,7 +50,7 @@ class Profile:
             power_batching=True,
             grinding_batching_phase=0,
             constraint_degree=3,
-            grinding_bits_folding=[[0] * k for k in self.folding_factors],
+            grinding_bits_folding=folds,
             num_queries=self.num_queries,
             grinding_bits_queries=self.grinding_bits_queries,
             num_ood_samples=[1] * (m - 1),
@@ -135,7 +142,7 @@ def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None, algebraic=Fa
 def verify(profile, *, expanded=False, batch_size=2, row_log=None):
     """Only production profiles can pass this entry point."""
     verify_field()
-    if profile.insecure_test_only is not False:
+    if profile.insecure_test_only is not False or profile.grinding_bits_folding is not None:
         raise ValueError("insecure test profile forbidden in production")
     if profile.log_degree not in DEGREES:
         raise ValueError("unsupported circuit size")
@@ -160,7 +167,7 @@ def load_profiles(directory=PARAMS):
     files = {f"n{n}_128bit_jbr.json": n for n in DEGREES}
     files["fast_test_only.json"] = 16
     files["comparison/n14_b10.json"] = 14
-    expected = set(files) | {STAGE_A, STAGE_B}
+    expected = set(files) | {STAGE_A, STAGE_B, *GPU}
     if {str(p.relative_to(directory)) for p in directory.rglob("*.json")} != expected:
         raise ValueError("missing or unexpected profile in params/")
     profiles = {}

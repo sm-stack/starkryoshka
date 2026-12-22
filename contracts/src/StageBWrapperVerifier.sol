@@ -16,7 +16,7 @@ contract StageBWrapperVerifier is IWrapperVerifier {
     G public immutable gkr;
     PCS public immutable pcs;
     bytes32 public immutable mapHash;
-    string private constant VERSION = "starkryoshka/stage-b/n17/v2/mini-v2";
+    string private constant VERSION = "starkryoshka/stage-b/n17/v3/mini-v2";
 
     constructor(uint8 mode, G reduction, PCS whir) {
         bytes32 digest = mode == 0 ? P.B_NONZK : P.B_ZK;

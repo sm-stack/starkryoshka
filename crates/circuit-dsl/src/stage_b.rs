@@ -85,35 +85,27 @@ pub struct Counts {
     pub bits: usize,
 }
 
-// Disjoint 128-slot SIMD tiles. Each call uses 121 slots. The two
-// query loops share 32 groups of sixteen tiles, with overflow before
-// group zero. The NonZk schedule needs a 33rd group.
+// Transcript permutations occupy a fixed prefix. All query permutations
+// follow in execution order, independently of Merkle path deduplication.
 #[derive(Default, Clone, Copy)]
 struct Layout {
     control: usize,
     assertions: usize,
     transcript: usize,
-    query: Option<(usize, usize, usize)>,
+    query_start: usize,
+    query_fifths: usize,
+    query: Option<(usize, usize)>,
     last: usize,
     overflow: bool,
 }
 impl Layout {
     fn allocate(&mut self, fifth: bool) -> usize {
-        let slot = if let Some((j, c, p)) = &mut self.query {
+        let slot = if let Some((j, c)) = &mut self.query {
             self.overflow |= *j > 32;
             if fifth {
-                let lane = *p % 121;
-                let call = *p / 121;
-                self.overflow |= call >= 18;
-                *p += 1;
-                let tile = if call >= 16 {
-                    464 + 2 * (*j % 18) + call - 16
-                } else if *j == 32 {
-                    448 + call
-                } else {
-                    512 + 16 * *j + call
-                };
-                128 * tile + lane
+                let p = self.query_fifths;
+                self.query_fifths += 1;
+                128 * (self.query_start + p / 121) + p % 121
             } else {
                 let i = 10752 + 512 * *j + *c;
                 self.overflow |= *c >= 512;
@@ -122,7 +114,7 @@ impl Layout {
             }
         } else if fifth {
             let i = 224 * 128 + self.transcript / 121 * 128 + self.transcript % 121;
-            self.overflow |= i >= 464 * 128;
+            self.overflow |= i >= self.query_start * 128;
             self.transcript += 1;
             i
         } else {
@@ -189,7 +181,7 @@ impl<'a> Engine<'a> {
     }
     fn query(&self, j: Option<usize>) {
         let mut l = self.layout.get();
-        l.query = j.map(|i| (i, 0, 0));
+        l.query = j.map(|i| (i, 0));
         self.layout.set(l);
     }
     fn allocate(&'a self, value: Fp, fifth: bool) -> W<'a> {
@@ -390,6 +382,14 @@ impl Program {
         {
             return Err(Invalid);
         }
+        e.layout.set(Layout {
+            query_start: if self.params.wrap_mode == WrapMode::Zk {
+                459
+            } else {
+                407
+            },
+            ..Layout::default()
+        });
         let mut r = Reader { bytes };
         let _unit = e.input(Fp::ONE);
         let root = r.fields(e)?;

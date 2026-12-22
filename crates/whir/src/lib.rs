@@ -224,7 +224,7 @@ impl WhirParams<'_> {
             let k = self.k(i);
             let delta = self.domain_shrink[i];
             let q = self.num_queries[i];
-            if !(1..=if algebraic { 5 } else { 4 }).contains(&k)
+            if !(1..=5).contains(&k)
                 || k > degree
                 || !matches!(delta, 1 | 2)
                 || u32::from(delta) > k

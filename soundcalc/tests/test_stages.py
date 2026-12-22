@@ -87,14 +87,54 @@ def test_composition(mode, counts):
 
 def test_outer():
     outer = stages.stage_b(B)
-    assert stages.transport(outer) == (54264, 54436, 2198440, 3504904)
-    assert stages.transport(outer, True) == (52775, 52964, 2139560, 3410696)
+    assert stages.transport(outer, "NonZk")[0] == 48224
+    assert stages.transport(outer, "Zk", True)[0] == 47758
+    assert outer.whir.log_domain_sizes[:2] == [29, 28]
+    assert outer.whir.log_degrees == [17, 13, 8]
+    assert B.folding_factors == [4, 5] and B.num_queries == [18, 15]
+    assert B.explicit_m == 3
     with pytest.raises(ValueError):
         stages.stage_b(replace(B, hash_size_bits=224))
     with pytest.raises(ValueError):
-        stages.stage_b(replace(B, num_queries=[22, 18, 16]))
+        stages.stage_b(replace(B, num_queries=[17, 15]))
     with pytest.raises(ValueError):
         stages.stage_b(replace(B, log_degree=16))
+
+
+@pytest.mark.parametrize(
+    "profile, rate, m, queries, bits, expected, maximum",
+    [
+        (B, 12, 3, [18, 15], (128.602930, 128.204018), 47926, 48776),
+        (stages.gpu_profiles()[0], 13, 3, [16, 14], (128.346802, 128.005725), 45623, 46408),
+        (stages.gpu_profiles()[1], 14, 5, [14, 12], (128.766198, 128.326120), 41808, 42448),
+    ],
+)
+def test_schedules(profile, rate, m, queries, bits, expected, maximum):
+    assert (profile.log_inv_rate, profile.explicit_m, profile.num_queries) == (rate, m, queries)
+    outer = stages.stage_b(profile, gpu=rate > 12)
+    assert sum(w > 0 for w in outer.whir.grinding) == (11 if rate == 14 else 2)
+    draws = [[0] * q for q in queries]
+    for mode, target, saved in zip(("NonZk", "Zk"), bits, (552, 168), strict=True):
+        inner = stages.stage_a(MODES[mode], mode == "Zk")
+        result = stages.compose(inner, outer)
+        assert result.union <= LIMIT and round(result.bits, 6) == target
+        assert stages.transport(outer, mode, True)[0] == expected - saved
+        assert stages.transport(outer, mode)[0] == maximum - saved
+        # One path per tree, including all nonzero query and folding nonces.
+        fixed = 24 * (106 + 18 + 1 + 256 + 16 + 32) + 32 * (2 + 25 + 23 + 2 * (rate - 12))
+        assert stages.exact_size(outer, mode, draws) == fixed + (88 if rate == 14 else 16) - saved
+    if rate > 12:
+        with pytest.raises(ValueError):
+            stages.stage_b(profile)
+
+
+def test_folding_work_policy():
+    _, gpu = stages.gpu_profiles()
+    for work in (None, [[12] * 4], [[12] * 4, [0] * 5]):
+        with pytest.raises(ValueError):
+            stages.stage_b(replace(gpu, grinding_bits_folding=work), gpu=True)
+    with pytest.raises(ValueError):
+        stages.stage_b(replace(B, grinding_bits_folding=gpu.grinding_bits_folding))
 
 
 def test_compression():
@@ -129,36 +169,28 @@ def test_first_tree_capacity():
 # Transcript draws recorded during production replay. The verifier derives
 # its own indices. These only exercise the independent transport model.
 DRAWS = {
-    "nonzk": [
+    "NonZk": [
         [
-            3598992, 1695348, 1343811, 2621980, 1667135, 2750752, 3489111, 835022,
-            3438335, 3707268, 1012682, 4085023, 1940238, 305691, 23915, 1123874,
-            1491045, 1823741, 2776864, 2556810, 3671562, 919908, 3965852, 2846181,
+            30872323, 17149776, 16732783, 11406903, 25794571, 21220162, 15067522,
+            18073762, 19805546, 1462744, 24591644, 23495538, 24673245, 23871691,
+            4255387, 20046651, 32067338, 5600751,
         ],
         [
-            2524544, 1864932, 1714515, 1075367, 1611154, 2819026, 3220348, 656477,
-            172583, 2860579, 2467393, 3164523, 3743487, 3215079, 2851779, 1990932,
-            672913, 473093,
-        ],
-        [
-            944635, 162734, 1589921, 1491077, 1888089, 1408046, 1536175, 940227,
-            270648, 1222156, 847079, 884926, 18018, 1491482, 196247, 1485074,
+            102599, 770543, 2129844, 6126007, 5358329, 1057786, 6802891,
+            3219050, 3607870, 1086177, 4566719, 199274, 460328, 1749303,
+            3034937,
         ],
     ],
-    "zk": [
+    "Zk": [
         [
-            3040558, 39542, 2041128, 2826889, 2474230, 2562242, 3132607, 2035697,
-            2774713, 3105259, 2787325, 2286241, 2474418, 232932, 4042309, 1178867,
-            376079, 799101, 12115, 179759, 2361392, 274284, 47132, 4008091,
+            21705690, 10286593, 31121717, 22899747, 24194598, 32081222, 13351203,
+            21009920, 15026453, 26552294, 11692076, 19273674, 15580997, 27814308,
+            31950155, 22571177, 12272993, 26236741,
         ],
         [
-            120092, 586415, 232446, 3831254, 1921659, 2161132, 4112884, 3007512,
-            2246475, 127210, 3125080, 2711011, 1365787, 628920, 3427380, 2941920,
-            2190634, 2880368,
-        ],
-        [
-            1233182, 1450790, 1611060, 1130821, 44865, 360157, 671331, 1348211,
-            1612106, 794605, 1119590, 1668089, 229330, 782009, 1341891, 890928,
+            3427760, 6291334, 2472237, 4617603, 7200412, 5745810, 4675455,
+            4364762, 3109368, 728007, 5147123, 2851922, 4274324, 6045559,
+            2804726,
         ],
     ],
 }
@@ -167,18 +199,18 @@ DRAWS = {
 @pytest.mark.parametrize(
     "mode, size, gas",
     [
-        ("nonzk", 52600, (52772, 836756, 2112890, 2131880, 3398408)),
-        ("zk", 52184, (52356, 832644, 2102610, 2115240, 3371784)),
+        ("NonZk", 47712, (47876, 759308, 1919270, 1936040, 3085064)),
+        ("Zk", 47648, (47812, 760216, 1921540, 1933480, 3080968)),
     ],
 )
 def test_production_transport(mode, size, gas):
     vectors = Path(__file__).resolve().parents[2] / "crates/wrapper-core/tests/stage_b_vectors"
-    proof = (vectors / f"{mode}.bin").read_bytes()
+    proof = (vectors / f"{mode.lower()}.bin").read_bytes()
     key = b"".join(i.to_bytes(8, "big") for i in range(1, 5))
     output = bytes.fromhex("c1c07d98f51843ad98d5c7645fbf80ebd5c65f041929a8ee74f3fa5931d8a9cf")
     outer = stages.stage_b(B)
-    assert stages.exact_size(outer, DRAWS[mode]) == len(proof) == size
+    assert stages.exact_size(outer, mode, DRAWS[mode]) == len(proof) == size
     assert stages.calldata(proof, key, output) == gas
-    assert size <= stages.transport(outer)[0]
+    assert size <= stages.transport(outer, mode)[0]
     with pytest.raises(ValueError):
-        stages.exact_size(outer, DRAWS[mode][1:])
+        stages.exact_size(outer, mode, DRAWS[mode][1:])

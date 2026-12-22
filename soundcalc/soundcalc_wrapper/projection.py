@@ -1,8 +1,8 @@
 """Exact factorization of Stage B's fixed multilinear wiring into field FMAs.
 
 This is offline deployment data. The prover never supplies an instruction.
-Index order is little endian, with bits 0..6 local to a permutation, 7..9
-selecting a tile in a WHIR block, and 10..16 indexing the final polynomial.
+Index order is little endian, with bits 0..6 local to a permutation, 7..8
+selecting a tile in a WHIR block, and 9..16 indexing the final polynomial.
 """
 
 import subprocess
@@ -49,9 +49,9 @@ class Circuit:
     """Hash-cons arithmetic, then recycle registers at their last read."""
 
     def __init__(self):
-        # zero, one, 17 row coins, 10 fold coins, 128 coefficients,
+        # zero, one, 17 row coins, 9 fold coins, 256 coefficients,
         # four column weights and eight Goldilocks lanes.
-        self.ops = [0, 1] + list(range(-1, -168, -1))
+        self.ops = [0, 1] + list(range(-1, -295, -1))
         self.ids = {k: i for i, k in enumerate(self.ops)}
 
     def intern(self, op):
@@ -116,7 +116,7 @@ class Circuit:
         # Sum the row and joint row/witness weights over occupied tiles.
         by_block = defaultdict(list)
         for t in sorted(tiles):
-            by_block[t >> 3].append(t % 8)
+            by_block[t >> 2].append(t % 4)
         joint = self.dot(
             (self.fma(high[b], poly[b]), self.dot(mid[i] for i in indices))
             for b, indices in by_block.items()
@@ -157,7 +157,7 @@ class Circuit:
                     first, exp = terms[at]
                     width = 0
                     while (
-                        width + stride < 10
+                        width + stride < 9
                         and not (first >> (width + stride)) & 1
                         and at + (2 << width) <= len(terms)
                         and terms[at + (2 << width) - 1][0]
@@ -195,11 +195,12 @@ class Circuit:
             a[r, c, x, j] = v
         transform(a, False)
         transform(a, True)
-        r0, r1, r2, r3 = (self.eq(i, w) for i, w in [(2, 3), (5, 4), (9, 3), (12, 7)])
-        x0, x1, x2 = (self.eq(i, w) for i, w in [(19, 3), (22, 4), (26, 3)])
-        poly = list(range(29, 157))
-        mix = [1, 158, 159, 160]
-        public = [1] + list(range(161, 169))
+        r0, r1, r2 = (self.eq(i, w) for i, w in [(2, 3), (5, 4), (9, 2)])
+        r3 = [self.fma(i, j) for j in self.eq(15, 4) for i in self.eq(11, 4)]
+        x0, x1, x2 = (self.eq(i, w) for i, w in [(19, 3), (22, 4), (26, 2)])
+        poly = list(range(28, 284))
+        mix = [1, 285, 286, 287]
+        public = [1] + list(range(288, 296))
         rlow = [self.fma(i, j) for j in r1 for i in r0]
         xlow = [self.fma(i, j) for j in x1 for i in x0]
         unit = self.fma(self.fma(xlow[0], x2[0]), poly[0])
@@ -207,31 +208,30 @@ class Circuit:
         left = self.diffusion(r0, True)
         right = self.diffusion(xlow[113:121])
 
+        def suffix(start, i, width, stride):
+            weight = self.eq(start, 1)[i % 2] if stride else 1
+            for bit in range(width + stride, 9):
+                weight = self.fma(weight, self.eq(start + bit, 1)[(i >> bit) & 1])
+            return weight
+
         def row(i, width, stride):
-            h = r3[i >> 10]
+            h = r3[i >> 9]
             if i >= 28672:
                 if width or stride:
                     raise ValueError("geometric interval crosses input diffusion")
                 return self.fma(
-                    left[i % 8], self.fma(r1[0], self.fma(r2[i // 128 % 8], h))
+                    left[i % 8], self.fma(r1[0], self.fma(r2[i // 128 % 4], h))
                 )
-            if stride:
-                h = self.fma(h, self.eq(2, 1)[i % 2])
-            for bit in range(width + stride, 10):
-                h = self.fma(h, self.eq(2 + bit, 1)[(i >> bit) & 1])
-            return h
+            return self.fma(h, suffix(2, i, width, stride))
 
         def witness(i, width):
             if i >= 28672 and 113 <= i % 128 < 121:
                 if width:
                     raise ValueError("geometric interval crosses output diffusion")
                 return self.fma(
-                    right[i % 128 - 113], self.fma(x2[i // 128 % 8], poly[i >> 10])
+                    right[i % 128 - 113], self.fma(x2[i // 128 % 4], poly[i >> 9])
                 )
-            h = poly[i >> 10]
-            for bit in range(width, 10):
-                h = self.fma(h, self.eq(19 + bit, 1)[(i >> bit) & 1])
-            return h
+            return self.fma(poly[i >> 9], suffix(19, i, width, 0))
 
         body = self.fma(1, body, self.geometric(a, row, witness, mix))
         # Eliminate one group of bits at a time. Identical sparse slices
@@ -247,9 +247,9 @@ class Circuit:
                 t,
                 u,
                 self.fma(w, r1[r // 8 % 16]),
-                self.fma(x2[x // 128 % 8], r2[r // 128 % 8]),
-                poly[x >> 10],
-                r3[r >> 10],
+                self.fma(x2[x // 128 % 4], r2[r // 128 % 4]),
+                poly[x >> 9],
+                r3[r >> 9],
             )
             if key in table:
                 raise ValueError("ambiguous sparse tensor key")
@@ -276,10 +276,10 @@ class Circuit:
             if isinstance(self.ops[i], tuple)
             for j in self.ops[i]
         )
-        regs = {i: i for i in range(169)}
+        regs = {i: i for i in range(296)}
         values = []
         for i in sorted(used):
-            if i >= 169 and isinstance(self.ops[i], int):
+            if i >= 296 and isinstance(self.ops[i], int):
                 regs[i] = len(regs)
                 values.append(self.ops[i])
         free = []
@@ -292,7 +292,7 @@ class Circuit:
             code = regs[a] | regs[b] << 12 | regs[c] << 24
             for j in (a, b, c):
                 refs[j] -= 1
-                if not refs[j] and j >= 169:
+                if not refs[j] and j >= 296:
                     free.append(regs[j])
             if not free:
                 free.append(size)
@@ -358,7 +358,7 @@ def generate(check):
     for m, entries in enumerate(maps):
         circuit = Circuit()
         tiles = {r >> 7 for r, _, _, _ in entries if r >= 28672}
-        if len(tiles) != (708, 769)[m]:
+        if tiles != set(range(224, 224 + (708, 769)[m])):
             raise ValueError("unexpected SIMD layout")
         words = circuit.pack(circuit.build(entries))
         data = b"".join(w.to_bytes(32, "big") for w in words)

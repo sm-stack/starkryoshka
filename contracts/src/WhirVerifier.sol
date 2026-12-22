@@ -104,7 +104,7 @@ library WhirVerifier {
             uint32 delta = uint8(p.shrink[i]);
             uint256 q = uint8(p.queries[i]);
             if (
-                k == 0 || k > 4 || k > degree || delta < 1 || delta > 2 || delta > k || domain - k > 32
+                k == 0 || k > 5 || k > degree || delta < 1 || delta > 2 || delta > k || domain - k > 32
                     || (i == 0 && domain - k < p.frontierDepth) || q == 0 || q > 32 || q > uint256(1) << (domain - k)
                     || uint8(p.grinding[i]) > 63 || (i + 1 < m && p.oods[i] != 0x01)
             ) revert InvalidParams();
@@ -510,17 +510,18 @@ library WhirVerifier {
 
     /// @notice Verify one compact proof, reverting on any malformed or inconsistent input.
     function verify(Params memory p, Statement memory s, bytes calldata proof) internal view returns (bool) {
-        replay(p, s, proof, false);
+        replay(p, s, proof, 0);
         return true;
     }
 
-    /// @dev With direct=true the caller MUST check residual = beta * projection
+    /// @dev A nonzero trusted terminal prefix selects direct mode. In this mode the caller MUST check residual = beta * projection
     /// on the returned fold coins and final polynomial before accepting.
-    function replay(Params memory p, Statement memory s, bytes calldata proof, bool direct)
+    function replay(Params memory p, Statement memory s, bytes calldata proof, uint256 prefix)
         internal
         view
         returns (State memory st, uint256 residual)
     {
+        bool direct = prefix != 0;
         st = init(p, s, proof, direct);
         for (uint32 i; i < p.folds.length; ++i) {
             Round memory rd;
@@ -538,10 +539,15 @@ library WhirVerifier {
             if (last) {
                 uint256 pos = st.cursor;
                 st.finalPoly = new uint256[](uint256(1) << st.degree);
-                for (uint256 j; j < st.finalPoly.length; ++j) {
+                uint256 count = direct ? prefix : st.finalPoly.length;
+                if (count > st.finalPoly.length) revert InvalidParams();
+                for (uint256 j; j < count; ++j) {
                     st.finalPoly[j] = field(st, proof);
                 }
-                st.t = T.absorb(st.t, "final", i, proof[pos:st.cursor]);
+                // Omitted coefficients are canonical zeros, including in the transcript.
+                bytes memory encoded = proof[pos:st.cursor];
+                if (direct) encoded = bytes.concat(encoded, new bytes(24 * (st.finalPoly.length - count)));
+                st.t = T.absorb(st.t, "final", i, encoded);
                 residual = F.subMod(st.claim, terminal(st, s, p.mode));
                 if (!direct && residual != 0) revert InvalidRelation();
             } else {

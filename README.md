@@ -99,42 +99,55 @@ Merkle trees and DirectEval. The [native Stage B circuit](docs/phase0-spec.md#st
 fits n17 with one degree-six Zerocheck, no lookup and a single Keccak
 witness tree. Rust, Wasm and [Solidity](contracts/src/StageBWrapperVerifier.sol)
 verify both production policies with the same [compiled projection](docs/phase0-spec.md#compiled-stage-b-projection).
-Stage B uses public mode in both cases.
+Stage B uses public mode in both cases. Its [two-round WHIR opening](docs/phase0-spec.md#stage-b-opening-and-transport)
+uses folds 4 and 5, 18 and 15 queries and 26 and 24 bits of work.
+The [GPU profiles](soundcalc/README.md#two-stage-profiles) are estimates.
+Only the CPU profile is enabled for production verification.
 
 ### Production comparison
 
 DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The one-stage rows
 use the Phase 1 n16 measurements above. The two-stage rows use an n16
 inner circuit and a public n17 outer circuit. Only the outer proof goes
-to L1. The timings include production grinding. The two-stage runs use
-separate processes, so peak RSS is the larger of the two peaks. Rust
-verification is the mean of ten replays of the transmitted bytes for
-the two-stage rows. Fresh masks and proof of work can change the results.
+to L1. The first time in each pair is the original Stage A measurement.
+The second is a fresh Stage B run on that same production inner proof.
+Both include grinding. Peak RSS is the larger of the two separate process
+peaks. Two-stage Rust verification averages ten replays of the outer proof.
+Fresh masks and the number of grinding attempts affect timings.
 
 | Path | Mode | Prove s | Peak RSS B | Rust ms | Proof B | KiB | Foundry verify gas | JBR union bits |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | One stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 9,712,176 | 128.251214 |
 | One stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 14,010,316 | 128.075425 |
-| Two stages n17 | NonZk | 119.652 + 24.615 | 2,350,940,160 | 0.609 | 52,600 | 51.37 | 12,501,140 | 128.525100 |
-| Two stages n17 | Zk | 174.199 + 8.595 | 2,463,678,464 | 0.655 | 52,184 | 50.96 | 14,306,998 | 128.144608 |
+| Two stages n17 | NonZk | 119.652 + 33.481 | 2,350,940,160 | 0.572 | 47,712 | 46.59 | 12,093,231 | 128.602930 |
+| Two stages n17 | Zk | 174.199 + 27.024 | 2,463,678,464 | 0.593 | 47,648 | 46.53 | 13,891,693 | 128.204018 |
 
 | Path | Mode | Tx B | Pectra actual mix | Pectra at 40/B | Glamsterdam at 64/B |
 | --- | --- | ---: | ---: | ---: | ---: |
 | One stage n16 | NonZk | 56,292 | 2,182,860 | 2,272,680 | 3,623,688 |
 | One stage n16 | Zk | 62,468 | 2,504,810 | 2,519,720 | 4,018,952 |
-| Two stages n17 | NonZk | 52,772 | 2,112,890 | 2,131,880 | 3,398,408 |
-| Two stages n17 | Zk | 52,356 | 2,102,610 | 2,115,240 | 3,371,784 |
+| Two stages n17 | NonZk | 47,876 | 1,919,270 | 1,936,040 | 3,085,064 |
+| Two stages n17 | Zk | 47,812 | 1,921,540 | 1,933,480 | 3,080,968 |
 
-The two-stage proofs save 3,520 and 10,096 bytes respectively. Both
-increase execution gas. The floors include 21,000 gas.
+The outer proofs save 8,408 and 14,632 bytes over one stage. The new
+two-round schedule saves 4,888 and 4,536 bytes over the previous n17
+schedule. Streaming the cosets keeps the 2²⁹-point domain within the
+following Stage B process peaks.
+
+| Inner mode | Previous b₀ = 9 s | Peak RSS B | S1 b₀ = 12 s | Peak RSS B | Terminal fields sent | Terminal bytes saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 24.615 | 1,207,566,336 | 33.481 | 1,553,907,712 | 233 of 256 | 552 |
+| Zk | 8.595 | 1,216,266,240 | 27.024 | 1,566,720,000 | 249 of 256 | 168 |
+
+The floors include 21,000 gas.
 The Foundry harness starts with cold helpers and forwards 15.5M gas.
-Actual 4/16 calldata charges are 836,756 and 832,644 gas. In a separate
+Actual 4/16 calldata charges are 759,308 and 760,216 gas. In a separate
 local Anvil 1.7.1 run with `--hardfork osaka --enable-tx-gas-limit`, each
 direct verification succeeded in one transaction. Receipts including
-intrinsic gas measured **13,469,935** and **15,272,176** gas respectively.
-Deploying the NonZk stack took 43,586,750 gas across 11 transactions,
+intrinsic gas measured **12,925,956** and **14,725,396** gas respectively.
+Deploying the NonZk stack took 44,589,801 gas across 11 transactions,
 including a 3,095,888-gas shared GKR deployment. Adding the Zk stack
-took 48,431,895 gas across 12 more transactions.
+took 49,341,078 gas across 12 more transactions.
 The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.
 
@@ -142,12 +155,12 @@ Generic classical collision security is capped at 128 bits by Keccak-256.
 | --- | ---: |
 | GkrVerifier (shared) | 14,072 |
 | WrapperVerifier (one stage) | 14,147 |
-| N16WhirVerifier (one stage) | 18,337 |
+| N16WhirVerifier (one stage) | 18,319 |
 | StageBWrapperVerifier | 3,199 |
-| StageBWhirVerifier | 17,346 |
-| StageBProjection | 2,805 |
-| NonZk data pages | 6 × 24,576 + 13,760 |
-| Zk data pages | 8 × 24,576 + 704 |
+| StageBWhirVerifier | 18,108 |
+| StageBProjection | 2,811 |
+| NonZk data pages | 6 × 24,576 + 17,600 |
+| Zk data pages | 8 × 24,576 + 4,128 |
 
 See [deployment](docs/phase0-spec.md#fixed-data-and-deployment) for page
 encoding and the two compiler profiles. Each full data page reaches
@@ -163,6 +176,20 @@ cargo build --release -p starkryoshka-wrapper-core --features prover --example b
 mkdir -p .context/tmp/bench
 /usr/bin/time -l target/release/examples/bench_stages .context/tmp/bench a zk
 /usr/bin/time -l target/release/examples/bench_stages .context/tmp/bench b zk
+```
+
+To reproduce just the S1 measurement, use the production inner fixtures
+as inputs to the release binary above. The byte comparisons check the
+complete outer proofs, including both nonces and Merkle openings.
+
+```sh
+mkdir -p .context/tmp/s1-replay
+for mode in nonzk zk
+do
+    cp "crates/wrapper-core/tests/stage_a_vectors/$mode.bin" ".context/tmp/s1-replay/a-$mode.bin"
+    /usr/bin/time -l target/release/examples/bench_stages .context/tmp/s1-replay b "$mode"
+    cmp ".context/tmp/s1-replay/b-$mode.bin" "crates/wrapper-core/tests/stage_b_vectors/$mode.bin"
+done
 ```
 
 Replay the two production proofs with operation counters, run the fast

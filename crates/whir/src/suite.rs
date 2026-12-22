@@ -33,6 +33,10 @@ pub trait Backend: Suite<Digest: Send + Sync> {
     #[cfg(feature = "prover")]
     fn leaf(id: u8, index: u64, values: &[Fp]) -> Result<Self::Digest>;
     #[cfg(feature = "prover")]
+    fn parent(_id: u8, _depth: u32, _l: Self::Digest, _r: Self::Digest) -> Result<Self::Digest> {
+        Err(Error::Params)
+    }
+    #[cfg(feature = "prover")]
     fn build(id: u8, leaves: Vec<Self::Digest>) -> Result<Self::Tree>;
     #[cfg(feature = "prover")]
     fn root(tree: &Self::Tree) -> Self::Digest;
@@ -116,7 +120,7 @@ impl<H: Hasher> Backend for H {
     type Tree = MerkleTree<H>;
     #[cfg(feature = "prover")]
     fn leaf(id: u8, index: u64, values: &[Fp]) -> Result<Digest> {
-        let mut buf = [0; 24 * 16];
+        let mut buf = [0; 24 * super::MAX_BLOCK];
         for (x, v) in buf.as_chunks_mut::<24>().0.iter_mut().zip(values) {
             *x = v.to_be_bytes();
         }
@@ -125,6 +129,10 @@ impl<H: Hasher> Backend for H {
             index,
             &buf[..values.len() * 24],
         )?)
+    }
+    #[cfg(feature = "prover")]
+    fn parent(id: u8, depth: u32, l: Digest, r: Digest) -> Result<Digest> {
+        Ok(starkryoshka_merkle::hash_node::<H>(id, depth, &l, &r)?)
     }
     #[cfg(feature = "prover")]
     fn build(id: u8, leaves: Vec<Digest>) -> Result<Self::Tree> {

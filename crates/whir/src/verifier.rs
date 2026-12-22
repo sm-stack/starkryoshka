@@ -474,6 +474,22 @@ impl<H: Backend> WhirVerifier<H> {
         proof: &[u8],
         project: impl Fn(&[Fp], &[Fp]) -> Result<Fp>,
     ) -> Result<()> {
+        Self::verify_direct_prefix(params, context, root, value, proof, None, project)
+    }
+
+    /// Verify a direct opening with a trusted terminal prefix length.
+    /// The transcript and all polynomial identities use the zero-extended table.
+    /// # Errors
+    /// Rejects invalid prefix lengths and all ordinary direct verification failures.
+    pub fn verify_direct_prefix(
+        params: WhirParams,
+        context: H::Digest,
+        root: H::Digest,
+        value: Fp,
+        proof: &[u8],
+        prefix: Option<usize>,
+        project: impl Fn(&[Fp], &[Fp]) -> Result<Fp>,
+    ) -> Result<()> {
         params.validate()?;
         let point = [Fp::ZERO; MAX_N];
         let claims = [super::Claim {
@@ -488,7 +504,7 @@ impl<H: Backend> WhirVerifier<H> {
             linear: None,
             claims: &claims,
         };
-        Self::replay(params, s, None, proof, Some((value, &project)))
+        Self::replay(params, s, None, proof, Some((value, &project, prefix)))
     }
     #[expect(
         clippy::too_many_lines,
@@ -499,10 +515,11 @@ impl<H: Backend> WhirVerifier<H> {
         statement: Statement<H::Digest>,
         frontier: Option<&[H::Digest]>,
         proof: &[u8],
-        direct: Option<(Fp, &Projection)>,
+        direct: Option<(Fp, &Projection, Option<usize>)>,
     ) -> Result<()> {
         let mut input = Reader(proof);
-        let mut st = input.initialize::<H>(params, statement, frontier, direct.map(|(v, _)| v))?;
+        let mut st =
+            input.initialize::<H>(params, statement, frontier, direct.map(|(v, _, _)| v))?;
         let mut root = statement.witness_root;
         let mut coins = [Fp::ZERO; MAX_N];
         let mut used = 0;
@@ -520,7 +537,11 @@ impl<H: Backend> WhirVerifier<H> {
             let mut answers = points;
             if final_round {
                 let poly = &mut final_poly[..1 << degree];
-                for value in &mut *poly {
+                let len = direct.and_then(|d| d.2).unwrap_or(poly.len());
+                if len == 0 || len > poly.len() {
+                    return Err(Error::Params);
+                }
+                for value in &mut poly[..len] {
                     *value = input.field()?;
                 }
                 st.t.absorb_fields(b"final", round(i), poly)?;
@@ -532,7 +553,9 @@ impl<H: Backend> WhirVerifier<H> {
                         &coins[..used],
                         poly,
                         &terms[..nterms],
-                        direct.map(|(_, f)| f(&coins[..used], poly)).transpose()?,
+                        direct
+                            .map(|(_, f, _)| f(&coins[..used], poly))
+                            .transpose()?,
                     )?;
                 }
             } else {

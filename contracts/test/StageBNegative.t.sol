@@ -22,9 +22,11 @@ contract StageBNegativeTest is StageBFixture {
         reject(verifier, KEY, OUTPUT ^ bytes32(uint256(1)), proof);
         reject(verifier, KEY, OUTPUT, proofFor(1 - mode));
 
-        // Root, sextic, column terminal, WHIR sumcheck, nonce and last sibling.
+        // Root, sextic, column terminal, WHIR sumcheck, nonce, terminal and last sibling.
         // The wiring itself is fixed by the map digest, outside the proof.
-        uint256[6] memory positions = [uint256(31), 55, 2575, 2599, 2576 + 4 * 48 + 56 + 7, proof.length - 1];
+        // The terminal precedes the nonce, 15 rows of 32 fields and the final multiproof.
+        uint256 lastField = proof.length - (mode == 0 ? uint256(277) : 272) * 32 - 15 * 32 * 24 - 8 - 1;
+        uint256[7] memory positions = [uint256(31), 55, 2575, 2599, 2576 + 4 * 48 + 56 + 7, lastField, proof.length - 1];
         for (uint256 i; i < positions.length; ++i) {
             proof[positions[i]] ^= 0x01;
             reject(verifier, KEY, OUTPUT, proof);

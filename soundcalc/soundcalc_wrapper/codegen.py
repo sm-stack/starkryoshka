@@ -109,6 +109,7 @@ def generate(check=False):
     for mode, root in zip(("NonZk", "Zk"), roots, strict=True):
         p = modes[mode]
         name = mode.upper()
+        sol += f"    uint256 internal constant B_{name}_BLOCKS = {stages.ACTIVE[mode]};\n"
         frame = p.log_inv_rate.to_bytes(4, "big")
         for xs in (p.folding_factors, p.num_queries, p.grinding_bits_queries):
             frame += len(xs).to_bytes(4, "big") + bytes(xs)

@@ -101,10 +101,22 @@ their addresses, so supplying different code changes the trust assumptions.
   the terminal batching coin. Include the extra sumcheck error in Stage A
   and sum both interactive bounds before rounding. Report generic hash
   work separately. Stage B is public regardless of the inner policy.
-- Pin the v2 outer tag and full generated schedules. The only outer
+- Pin the v3 outer tag and full generated CPU schedules. The only outer
   policy is public, with one witness tree and no setup openings. Verify
   the terminal WHIR residual against the direct projection times the
   batching coin. A successful WHIR replay alone is insufficient.
+- Derive the terminal prefix from the pinned inner mode, never from a
+  proof length. The prover checks every omitted field is zero. Reconstruct
+  all 256 fields from 233 (NonZk) or 249 (Zk) before transcript absorption,
+  grinding, evaluation and projection. Reject trailing bytes. Nine low-bit
+  folds preserve each aligned 512-slot block. Recompute the prefix and
+  regenerate the maps whenever assignments, alignment or folds change.
+- Streaming must preserve absolute leaf indices, tree identifiers, depths
+  and left-to-right sibling order. Compare roots and complete proof bytes
+  with dense NTTs. Recompute missing lower levels from the same coefficients.
+  Keep the 32-byte Keccak digests at every depth.
+- Treat GPU schedules as estimates only. Charge each nonzero folding work
+  entry separately. Never use their bounds to authorize CPU proofs.
 - Rebuild the [projection](phase0-spec.md#compiled-stage-b-projection)
   from the fixed affine public basis. Check disjoint slot and row
   allocations, the full-map differential test, code generation drift

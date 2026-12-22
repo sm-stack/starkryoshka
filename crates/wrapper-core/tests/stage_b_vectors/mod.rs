@@ -6,9 +6,9 @@ use starkryoshka_wrapper_core::{
 pub fn replay(public: PublicInputs) -> Result<(), Box<dyn std::error::Error>> {
     let plain = Policy::new(WrapMode::NonZk);
     let private = Policy::new(WrapMode::Zk);
-    for (policy, other, proof) in [
-        (plain, private, &include_bytes!("nonzk.bin")[..]),
-        (private, plain, &include_bytes!("zk.bin")[..]),
+    for (policy, other, proof, siblings) in [
+        (plain, private, &include_bytes!("nonzk.bin")[..], 277),
+        (private, plain, &include_bytes!("zk.bin")[..], 272),
     ] {
         policy.verify(public, proof)?;
         assert!(other.verify(public, proof).is_err());
@@ -30,6 +30,8 @@ pub fn replay(public: PublicInputs) -> Result<(), Box<dyn std::error::Error>> {
             pcs - 1,
             pcs + 23,
             pcs + 4 * 48 + 63,
+            // Last terminal byte before the nonce, 15 rows and final multiproof.
+            proof.len() - 8 - 15 * 32 * 24 - siblings * 32 - 1,
             proof.len() - 1,
         ] {
             bad[index] ^= 1;

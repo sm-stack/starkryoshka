@@ -9,6 +9,7 @@ from . import poseidon2
 from .field import P, verify_field
 from .gas_model import words
 from .profiles import (
+    GPU,
     LIMIT,
     PARAMS,
     STAGE_A,
@@ -20,6 +21,10 @@ from .profiles import (
 from .sizes import message_fields, proof_size, trees
 from .whir_jbr import WHIR, integer
 from .zk import zk_dof_requirement
+
+
+# 224 control tiles, followed by four 128-slot permutations per block.
+ACTIVE = {"NonZk": 233, "Zk": 249}
 
 
 def profiles():
@@ -49,6 +54,7 @@ def stage_a(p, private):
         or p.insecure_test_only is not False
         or p.grinding_bits_queries != [26, 24]
         or p.domain_shrink != [1, 1]
+        or p.grinding_bits_folding is not None
         or p.log_inv_rate > 12
         or max(p.folding_factors) > 5
         or max(p.num_queries) > 32
@@ -65,20 +71,25 @@ def stage_a(p, private):
     return a
 
 
-def stage_b(p):
+def gpu_profiles():
+    return [Profile(**json.loads((PARAMS / path).read_text())) for path in GPU]
+
+
+def stage_b(p, *, gpu=False):
     """Single tree with one unit claim and one derived linear functional."""
     verify_field()
     if (
         p.log_degree != 17
-        or p.log_inv_rate != 9
-        or p.folding_factors != [4, 3, 3]
-        or p.domain_shrink != [1, 1, 1]
-        or p.grinding_bits_queries != [26, 24, 24]
+        or p.log_inv_rate not in ((13, 14) if gpu else (12,))
+        or p.folding_factors != [4, 5]
+        or p.domain_shrink != [1, 1]
+        or p.grinding_bits_queries != ([34, 32] if gpu else [26, 24])
+        or p.grinding_bits_folding != ([[12] * 4, [12] * 5] if p.log_inv_rate == 14 else None)
         or p.hash_size_bits != 256
         or p.insecure_test_only is not False
         or max(p.num_queries, default=0) > 32
     ):
-        raise ValueError("expected n17 b0=9 single-tree Stage B")
+        raise ValueError("invalid single-tree Stage B schedule")
     a = analyze(p, batch_size=1, row_log=17)
     # Equality batching, 17 sextics, four terminals, and the unit claim.
     piop = {"Zerocheck": Fraction(17 + 6 * 17 + 3 + 1, P)}
@@ -223,27 +234,35 @@ def compose(inner, outer):
     return Composition(inner, outer, union, min(poseidon2.verify(), 128))
 
 
-def transport(outer, expected=False):
+def omitted_bytes(mode):
+    """The terminal remains length 256 algebraically in every profile."""
+    if mode not in ACTIVE:
+        raise ValueError("unknown inner policy")
+    return 24 * (256 - ACTIVE[mode])
+
+
+def transport(outer, mode, expected=False):
     """One sextic per row variable and four terminal values. WHIR includes the root."""
     if outer.whir.config.hash_size_bits != 256 or outer.whir.config.batch_size != 1:
         raise ValueError("expected single Keccak tree")
     pcs = proof_size(outer.whir, expected).whir_bytes
-    proof = pcs + (17 * 6 + 4) * 24
+    proof = pcs + (17 * 6 + 4) * 24 - omitted_bytes(mode)
     tx = 164 + 32 * words(proof)
     return proof, tx, 21_000 + 40 * tx, 21_000 + 64 * tx
 
 
-def exact_size(outer, draws):
+def exact_size(outer, mode, draws):
     """Compute bytes for actual query paths, sharing leaves and siblings."""
     w = outer.whir
     if w.config.hash_size_bits != 256 or w.config.batch_size != 1:
         raise ValueError("expected single Keccak tree")
-    size = 24 * (17 * 6 + 4 + message_fields(w))
-    for (height, q, width), indices, work in zip(trees(w), draws, w.config.grinding_bits_queries, strict=True):
+    size = 24 * (17 * 6 + 4 + message_fields(w)) - omitted_bytes(mode)
+    size += 8 * sum(bits > 0 for bits in w.grinding)
+    for (height, q, width), indices in zip(trees(w), draws, strict=True):
         if len(indices) != q or any(not 0 <= i < 1 << height for i in indices):
             raise ValueError("invalid Stage B draws")
         active = set(indices)
-        size += 32 + 8 * (work > 0) + len(active) * width * 24
+        size += 32 + len(active) * width * 24
         for _ in range(height):
             parents = {i >> 1 for i in active}
             size += 32 * (2 * len(parents) - len(active))
@@ -333,10 +352,22 @@ def report(details=False):
             for label, stage in (("A", inner), ("B", outer)):
                 for term, e in {**stage.errors, **stage.oods, **stage.piop}.items():
                     print(f"{label} {term} {float(e):.14e} {-math.log2(e):.6f} bits")
-    print(
-        "Stage B only (proof B, ABI B, all-nonzero Pectra, Glamsterdam), "
-        f"expected-size estimate {transport(outer, True)}, maximum {transport(outer)}"
-    )
+    print("Stage B (proof B, ABI B, all-nonzero Pectra, Glamsterdam)")
+    for profile in [b, *gpu_profiles()]:
+        gpu = profile != b
+        result = stage_b(profile, gpu=gpu)
+        print(
+            f"{'GPU estimate' if gpu else 'CPU'} b0={profile.log_inv_rate}, "
+            f"m={profile.explicit_m}, q={profile.num_queries}, "
+            f"work={profile.grinding_bits_queries}, folds={result.whir.config.grinding_bits_folding}, "
+            f"outer {result.bits:.6f} bits"
+        )
+        for mode, p in modes.items():
+            composed = compose(stage_a(p, mode == "Zk"), result)
+            print(
+                f"{mode} union {composed.bits:.6f} bits, prefix {ACTIVE[mode]}, "
+                f"expected {transport(result, mode, True)}, maximum {transport(result, mode)}"
+            )
 
 
 def search(private, outer):
@@ -410,6 +441,9 @@ def rust_params():
             inner = stage_a(p, mode == "Zk")
             compose(inner, outer)
             layout = circuit(inner.whir, mode == "Zk")
+            if (224 + layout.permutations + 3) // 4 != ACTIVE[mode]:
+                raise ValueError("terminal prefix disagrees with circuit")
+            lines.append(f"pub(crate) const {mode.upper()}_BLOCKS: usize = {ACTIVE[mode]};")
             if max(layout.cells, layout.rows) > 1 << b.log_degree:
                 raise ValueError("inner verifier exceeds outer capacity")
         private = mode == "Zk"

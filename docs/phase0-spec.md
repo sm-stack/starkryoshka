@@ -449,7 +449,8 @@ and zero setup values. The proof body excludes these external inputs.
    `ood` at $i+1$ outside $H_{\nu_{i+1}}\cup 2H_{d_{i+1}}$, where
    $\nu_{i+1}=\nu_i-k_i$. Send $P_{i+1}(z)$ and absorb `answer` at
    $i+1$. All supported profiles use one sample. On the last iteration
-   instead send all $2^{\nu_M}$ coefficients, absorb `final` at $i$
+   send all $2^{\nu_M}$ coefficients (with the fixed zero suffix implicit
+   for [Stage B](#stage-b-opening-and-transport)), absorb `final` at $i$
    and check their inner product with the fully folded weights against
    the running claim.
 4. Send the eight-byte grinding nonce at $i$. Draw `query` at $i$ with
@@ -474,7 +475,7 @@ each tree the sibling count is the sum of twice the active parent count
 minus the active child count at each traversed level. No indices, challenges,
 lengths, flags or implicit padding are serialized. The bounded verifier
 supports 1–64 point claims and one optional sparse claim, 2–4 iterations,
-1–4 folds and 1–32 draws per iteration, a final table of at most 256 elements and tree heights at most 32.
+1–5 folds and 1–32 draws per iteration, a final table of at most 256 elements and tree heights at most 32.
 Only pinned schedules are eligible for deployment.
 
 `N16WhirVerifier` fixes the schedule, mode and setup in the constructor.
@@ -815,7 +816,7 @@ and Rust trace check the two dimensions independently.
 ### Stage B opening and transport
 
 Use full Keccak-256, NonZk, DirectEval and one tree per iteration.
-The initial context hashes the tag `starkryoshka/stage-b/n17/v2/mini-v2`
+The initial context hashes the tag `starkryoshka/stage-b/n17/v3/mini-v2`
 with the inner mode and outer test flag, the 65 public bytes, inner rate
 log as u32be, folds, queries, work and outer root under Init. Run the
 degree-six Zerocheck on 17 variables. Bind its context in
@@ -828,45 +829,88 @@ coin $a$, the prover derives the functional
 $L=\sum_i a^i M_i^T \mathrm{eq}(z,\cdot)$. The reference implementation evaluates its
 inner product with the WHIR terminal tensor by running the linear maps
 forward. Replace each witness read at $j$ by
-$\mathrm{eq}(r,j\bmod 1024) f[\lfloor j/1024\rfloor]$ for the ten
-fold coins $r$ and 128 final coefficients $f$. Combine the four row values
+$\mathrm{eq}(r,j\bmod 512) f[\lfloor j/512\rfloor]$ for the nine
+fold coins $r$ and 256 final coefficients $f$. Combine the four row values
 and accumulate with the same row weights. This evaluates the fixed setup
 without a setup commitment or LogUp. Production verifiers use the
 [compiled projection](#compiled-stage-b-projection) of this same functional.
 
 The [production profile](../soundcalc/params/stage_b_n17_keccak.json)
-uses $b_0=9$, JBR m=7, folds 4,3,3, domain halving, 24,18,16 queries
-and 26,24,24 work. The wire concatenates a 32-byte root, 2,544 bytes for
-$17\cdot6+4$ fields, and the WHIR body. The test profile reduces only
-outer blowup, queries and work to 4, 4/3/2 and 8/8/8 respectively.
+uses $b_0=12$, JBR $m=3$, folds 4,5, domain halving, 18,15 queries
+and 26,24 bits of work. The wire concatenates a 32-byte root, 2,544 bytes
+for $17\cdot6+4$ fields, and the WHIR body. The test profile reduces
+outer blowup, queries and work to 4, 4/3 and 8/8 respectively.
+
+The fixed layout reserves the first 224 tiles of 128 slots for control,
+queries and assertions. It then uses 708 or 769 consecutive permutation
+tiles. Each of the nine low-bit folds combines adjacent entries, so
+terminal coefficient $j$ depends only on slots $512j$ through $512j+511$.
+No assignment touches the blocks after the first
+$\lceil(224+708)/4\rceil=233$ or $\lceil(224+769)/4\rceil=249$.
+The honest trace initializes unused slots to zero. Alignment and gaps
+inside tiles explain why dividing the live cell count by 512 would give
+too short a prefix.
+
+The prover checks every omitted coefficient is zero. The inner policy
+fixes the prefix length without a length field. Restore zeros to 256
+coefficients before absorbing `final`, grinding, checking the claim,
+evaluating the polynomial or projecting. Expanding a valid short proof
+yields a full proof with exactly the same transcript. The accepted terminal
+polynomials form a subset of those allowed by the original degree bound,
+so the same JBR upper bound holds. The suffix saves 552 or 168 bytes.
 
 | Inner mode | Fast outer bytes | Production WHIR body | Production total bytes | KiB |
 | --- | ---: | ---: | ---: | ---: |
-| NonZk | 13,048 | 50,024 | 52,600 | 51.37 |
-| Zk | 12,792 | 49,608 | 52,184 | 50.96 |
+| NonZk | 15,648 | 45,136 | 47,712 | 46.59 |
+| Zk | 15,808 | 45,072 | 47,648 | 46.53 |
 
-The measured paths have 404/300/252 and 379/307/257 missing siblings,
-respectively. All 58 indices are distinct within their rounds. The
+The measured paths have 367/277 and 358/272 missing siblings respectively.
+All 33 draws are distinct within their rounds. The
 [transport test](../soundcalc/tests/test_stages.py) recomputes the
 multiproof size from recorded draws and prices the complete ABI bytes.
-The model estimates 52,775 bytes on average and 54,264 at maximum spread.
-Assuming 164 ABI overhead bytes plus padded proof bytes, expected-size
-all-nonzero Pectra and Glamsterdam floors are 2,139,560 and 3,410,696 gas.
-The corresponding maxima are 2,198,440 and 3,504,904. These are calldata
-projections only.
+The model estimates 47,374 and 47,758 bytes on average and 48,224 and
+48,608 at maximum spread. With 164 ABI overhead bytes and word padding,
+the expected-size all-nonzero Pectra floors are 1,923,240 and 1,938,600
+gas. The corresponding Glamsterdam floors are 3,064,584 and 3,089,160.
+The [GPU schedules](../soundcalc/README.md#two-stage-profiles) are
+estimates with separate grinding assumptions.
 
 Charge $(17+6\cdot17+3+1)/p$ for row equality, sextic rounds, column
-mixing and unit batching. The outer interactive bound is 129.323109 bits.
-Adding the inner errors (129.760048 or 128.985781 bits) yields 128.525100
-or 128.144608 bits without an independence assumption. Generic classical
+mixing and unit batching. The outer interactive bound is 129.461255 bits.
+Adding the inner errors (129.760048 or 128.985781 bits) yields 128.602930
+or 128.204018 bits without an independence assumption. Generic classical
 collision work is separately limited by Keccak to 128 bits, with
 $\log_2 p=190.584963$ bits for the two-field digest. The estimates assume
 the hash and grinding model. They do not establish quantum security,
 noninteractive security or privacy for arbitrary inner witnesses.
 
+### Streaming the WHIR commitments
+
+For a Keccak single-tree schedule with initial domain at least $2^{24}$
+and expansion at least four, the [prover](../crates/whir/src/prover.rs)
+streams every round. Let $D$ be the domain size, $L$ the coefficient count,
+$R=D/L$ and $w=2^k$ the leaf width. Run an $L$-point NTT on each coset
+shifted by $2\omega_{d_i}^c$ for $0\le c<R$, where $D=2^{d_i}$.
+Row $r$ uses positions $r+\ell L/w$ for $0\le\ell<w$ in column $c$.
+These are exactly the evaluations for leaf $rR+c$ of the dense transform.
+
+Rayon workers reuse a coefficient-sized buffer and hash four consecutive
+columns per group. Reduce the first two binary levels at depths $h-1$
+and $h-2$ before transposing the group roots into natural order. The
+retained trees take approximately 512 MiB and 128 MiB for the two rounds.
+RSS also includes the transpose, scratch space and circuit. Neither the
+$2^{29}$ nor the $2^{28}$ evaluation vector is materialized.
+
+For each queried row and any needed lower sibling, reduce the original
+polynomial modulo $X^w-x^w$ at the leaf base point $x$, then evaluate
+the remainder with a width-$w$ coset NTT. Emit missing siblings in the
+same bottom-up order, deduplicating before continuing in the retained
+tree. The n12 differential test compares both roots and full proof bytes
+against a dense NTT and checks row values by Horner evaluation.
+
 ### Compiled Stage B projection
 
-Version 2 changes the slot permutation and the initial tag. Version 1
+Version 3 changes the slot permutation, terminal encoding and initial tag. Earlier
 proofs cannot replay under this layout. The offline [compiler](../soundcalc/soundcalc_wrapper/projection.py)
 exports the four linear maps from the Rust circuit at zero and each
 of eight unit public lanes. This is exact because the framed key and
@@ -880,11 +924,12 @@ Control cells precede slot 10,752. Each query receives 512 ordinary
 slots starting there. Assertions start at 27,648. A permutation occupies
 the first 121 positions in an aligned tile of 128, with the S-box output
 and gate row assigned the same index. Transcript tiles start at 224.
-Queries 0–31 use groups of 16 from tile 512. Query 32 uses tile 448
-onward in NonZk. Longer paths spill into pairs from tile 464 in both modes.
+Query permutations follow in execution order from tile 407 (NonZk) or
+459 (Zk). The compiler checks that the occupied tile intervals are
+$[224,932)$ and $[224,993)$ respectively.
 The trace rejects overlapping cells and overlapping rows independently.
 
-Split the row and witness indices into 7 low bits, 3 tile bits and 7
+Split the row and witness indices into 7 low bits, 2 tile bits and 8
 coefficient bits. For a tile at position $m$ in block $b$, write $R$
 and $S$ for the row and low witness equality tensors. The multiplier for
 the common, within-tile wiring is
@@ -906,16 +951,17 @@ powers. This preserves both the private lifting offset and fixed low bit.
 For the remaining map, group terms by all indices except one digit,
 take the dot product in that digit and share identical expressions.
 The elimination order is column/public coefficient, low three row bits,
-low three witness bits, paired bits 3–6, paired bits 7–9, final polynomial
-and high row weights. This factors repeated wiring without a lookup bus
+low three witness bits, paired bits 3–6, paired bits 7–8, final polynomial
+and high row weights. Construct the high row tensor from two four-bit
+tensors and share common suffixes of geometric runs. This factors repeated wiring without a lookup bus
 or a second tree. No additional proof or random check is needed.
 The prover still applies the full transpose. Rust checks the compiled
 contraction against the original forward map on a separate statement.
 
 | Inner | Template and setup | Seven contraction costs | Final add | Live FMAs | Padded FMAs | Registers |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| NonZk | 4,603 | 596 / 2,106 / 3,477 / 7,233 / 1,923 / 469 / 118 | 1 | 20,526 | 20,530 | 2,319 |
-| Zk | 5,414 | 627 / 2,553 / 3,882 / 9,880 / 2,408 / 559 / 127 | 1 | 25,451 | 25,455 | 2,827 |
+| NonZk | 4,553 | 596 / 2,106 / 3,477 / 7,233 / 1,957 / 979 / 226 | 1 | 21,128 | 21,130 | 2,506 |
+| Zk | 5,280 | 627 / 2,553 / 3,882 / 9,880 / 2,377 / 1,142 / 248 | 1 | 25,990 | 25,990 | 3,027 |
 
 The exact projection cost is linear in the compiled instruction count.
 For bounded digit width and at most $W$ distinct live multiply-adds
@@ -925,7 +971,7 @@ for these layouts. With $q_i$ draws, path height $h_i$, fold width
 $2^{k_i}$ and final length $F$, the remaining work is
 $O(\log N + \sum_i q_i(h_i + q_i + 2^{k_i} + F + \log N))$
 in field and hash operations, including sorting and evaluating shifts.
-Here $F=128$, heights are 22/22/21, and queries are 24/18/16.
+Here $F=256$, heights are 25/23, and queries are 18/15.
 The verifier is logarithmic for bounded contraction width, fixed
 query counts, folds and terminal length. The generator processes the
 full graph offline. This analysis gives no width guarantee for an
@@ -937,7 +983,7 @@ Compile with Solc 0.8.28 and the checked-in Foundry profiles. Only
 `StageBProjection` uses the legacy code generator with 10,000 optimizer
 runs. The default via-IR profile applies to the other verifiers.
 For each mode split `contracts/src/generated/{nonzk,zk}.bin` into
-24,512-byte chunks. The map sizes are 160,768 and 196,736 bytes.
+24,512-byte chunks. The map sizes are 164,608 and 200,160 bytes.
 Deploy each chunk separately with `FrontierData` as shown in
 [the harness](../contracts/test/StageBE2E.t.sol). Its STOP prefix is
 the first zero byte of the ABI offset word. Supply the remaining 31
@@ -949,10 +995,10 @@ verification enforce the ordered digest.
 Deploy `StageBProjection(mode, pages)`, `StageBWhirVerifier(projection)`
 and `StageBWrapperVerifier(mode, gkr, pcs)` with the reviewed helpers.
 The wrapper checks the map mode and generated digest. The first two
-map words are the constant count and result register. Registers 0..168
+map words are the constant count and result register. Registers 0..295
 hold zero, one, the row and fold challenges, the terminal polynomial,
 four column weights and eight public lanes. Load constants from register
-169. Each remaining word holds five 48-bit multiply-adds, low first,
+296. Each remaining word holds five 48-bit multiply-adds, low first,
 with 12-bit addresses for the two factors, addend and destination.
 Padding writes zero to register zero. The PCS checks the residual after
 the unit claim and shifts against $\beta$ times this projection.
@@ -963,47 +1009,57 @@ a verification transaction.
 | --- | ---: |
 | GkrVerifier (shared) | 14,072 |
 | WrapperVerifier (one stage) | 14,147 |
-| N16WhirVerifier (one stage) | 18,337 |
+| N16WhirVerifier (one stage) | 18,319 |
 | StageBWrapperVerifier | 3,199 |
-| StageBWhirVerifier | 17,346 |
-| StageBProjection | 2,805 |
-| NonZk data pages | 6 × 24,576 + 13,760 |
-| Zk data pages | 8 × 24,576 + 704 |
+| StageBWhirVerifier | 18,108 |
+| StageBProjection | 2,811 |
+| NonZk data pages | 6 × 24,576 + 17,600 |
+| Zk data pages | 8 × 24,576 + 4,128 |
 
 ### Production comparison
 
 DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The one-stage rows
 use the [Phase 1 n16 measurements](../README.md#production-n16-measurements). The two-stage rows use an n16
 inner circuit and a public n17 outer circuit. Only the outer proof goes
-to L1. The timings include production grinding. The two-stage runs use
-separate processes, so peak RSS is the larger of the two peaks. Rust
-verification is the mean of ten replays of the transmitted bytes for
-the two-stage rows. Fresh masks and proof of work can change the results.
+to L1. The first time in each pair is the original Stage A measurement.
+The second is a fresh Stage B run on that same production inner proof.
+Both include grinding. Peak RSS is the larger of the two separate process
+peaks. Two-stage Rust verification averages ten replays of the outer proof.
+Fresh masks and the number of grinding attempts affect timings.
 
 | Path | Mode | Prove s | Peak RSS B | Rust ms | Proof B | KiB | Foundry verify gas | JBR union bits |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | One stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 9,712,176 | 128.251214 |
 | One stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 14,010,316 | 128.075425 |
-| Two stages n17 | NonZk | 119.652 + 24.615 | 2,350,940,160 | 0.609 | 52,600 | 51.37 | 12,501,140 | 128.525100 |
-| Two stages n17 | Zk | 174.199 + 8.595 | 2,463,678,464 | 0.655 | 52,184 | 50.96 | 14,306,998 | 128.144608 |
+| Two stages n17 | NonZk | 119.652 + 33.481 | 2,350,940,160 | 0.572 | 47,712 | 46.59 | 12,093,231 | 128.602930 |
+| Two stages n17 | Zk | 174.199 + 27.024 | 2,463,678,464 | 0.593 | 47,648 | 46.53 | 13,891,693 | 128.204018 |
 
 | Path | Mode | Tx B | Pectra actual mix | Pectra at 40/B | Glamsterdam at 64/B |
 | --- | --- | ---: | ---: | ---: | ---: |
 | One stage n16 | NonZk | 56,292 | 2,182,860 | 2,272,680 | 3,623,688 |
 | One stage n16 | Zk | 62,468 | 2,504,810 | 2,519,720 | 4,018,952 |
-| Two stages n17 | NonZk | 52,772 | 2,112,890 | 2,131,880 | 3,398,408 |
-| Two stages n17 | Zk | 52,356 | 2,102,610 | 2,115,240 | 3,371,784 |
+| Two stages n17 | NonZk | 47,876 | 1,919,270 | 1,936,040 | 3,085,064 |
+| Two stages n17 | Zk | 47,812 | 1,921,540 | 1,933,480 | 3,080,968 |
 
-The two-stage proofs save 3,520 and 10,096 bytes respectively. Both
-increase execution gas. The floors include 21,000 gas.
+The outer proofs save 8,408 and 14,632 bytes over one stage. The new
+two-round schedule saves 4,888 and 4,536 bytes over the previous n17
+schedule. Streaming the cosets keeps the 2²⁹-point domain within the
+following Stage B process peaks.
+
+| Inner mode | Previous b₀ = 9 s | Peak RSS B | S1 b₀ = 12 s | Peak RSS B | Terminal fields sent | Terminal bytes saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 24.615 | 1,207,566,336 | 33.481 | 1,553,907,712 | 233 of 256 | 552 |
+| Zk | 8.595 | 1,216,266,240 | 27.024 | 1,566,720,000 | 249 of 256 | 168 |
+
+The floors include 21,000 gas.
 The Foundry harness starts with cold helpers and forwards 15.5M gas.
-Actual 4/16 calldata charges are 836,756 and 832,644 gas. In a separate
+Actual 4/16 calldata charges are 759,308 and 760,216 gas. In a separate
 local Anvil 1.7.1 run with `--hardfork osaka --enable-tx-gas-limit`, each
 direct verification succeeded in one transaction. Receipts including
-intrinsic gas measured **13,469,935** and **15,272,176** gas respectively.
-Deploying the NonZk stack took 43,586,750 gas across 11 transactions,
+intrinsic gas measured **12,925,956** and **14,725,396** gas respectively.
+Deploying the NonZk stack took 44,589,801 gas across 11 transactions,
 including a 3,095,888-gas shared GKR deployment. Adding the Zk stack
-took 48,431,895 gas across 12 more transactions.
+took 49,341,078 gas across 12 more transactions.
 The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.
 
