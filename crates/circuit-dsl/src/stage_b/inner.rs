@@ -47,11 +47,17 @@ fn batch<'a>(t: &mut Channel<'a>, masks: &[Mask<'a>], weights: &mut [W<'a>]) -> 
         let half = a * Fp::from_u64(1 << (n - 1));
         *dst.next().ok_or(Invalid)? = half + half + b;
         for &x in &m.point[..n] {
+            let mut l = e.layout.get();
+            l.powers += 1;
+            l.overflow |= l.powers > 90;
+            e.layout.set(l);
+            e.band(1792 + 4 * (l.powers - 1), 4);
             let mut v = b;
             for _ in 0..3 {
                 v *= x;
                 *dst.next().ok_or(Invalid)? = half + v;
             }
+            e.resume();
         }
         a = b * eta;
     }
@@ -79,6 +85,11 @@ fn rounds<'a, const N: usize>(
     }
     let sixth = Fp::from_canonical_limbs([1, 0, 0x5000_0000_0000_0000]).ok_or(Invalid)?;
     for j in 0..n {
+        let mut l = e.layout.get();
+        l.cubic += 1;
+        l.overflow |= l.cubic > 90;
+        e.layout.set(l);
+        e.band(3072 + 8 * (l.cubic - 1), 8);
         let h = r.fields::<3>(e)?;
         t.fields(b"round", j, &h)?;
         let x = t.coin(b"coin", j)?;
@@ -88,6 +99,7 @@ fn rounds<'a, const N: usize>(
         let third = h[2] - h[1] - h[1] + b - second;
         claim = lerp(h[0], b, x)
             + x * (x - e.one()) * (second * Fp::HALF + (x - e.one() - e.one()) * third * sixth);
+        e.resume();
     }
     if private && n != 0 {
         m.value = r.field(e)?;
@@ -99,9 +111,14 @@ fn rounds<'a, const N: usize>(
     Ok((m, v, claim))
 }
 fn equality<'a>(e: &'a Engine<'a>, a: &[W<'a>], b: &[W<'a>]) -> W<'a> {
-    a.iter()
+    let end = e.layout.get().cubic;
+    e.band(1536 + 2 * (end - a.len()), 2 * a.len());
+    let value = a
+        .iter()
         .zip(b)
-        .fold(e.one(), |v, (&x, &y)| v * lerp(e.one() - x, x, y))
+        .fold(e.one(), |v, (&x, &y)| v * lerp(e.one() - x, x, y));
+    e.resume();
+    value
 }
 fn gate_eval<'a>(v: &[W<'a>; 28], beta: W<'a>) -> W<'a> {
     let e = beta.e;
@@ -233,7 +250,9 @@ impl Program {
         let row = t.coins::<12>(b"row", 0)?;
         let (m, v, term) = rounds(&mut t, r, 12, private, e.zero())?;
         e.equal(term, equality(e, &row, &m.point) * gate_eval(&v, beta));
+        e.band(2561, 255);
         fixed(&m.point, &v);
+        e.resume();
         let mut value = if private {
             batch(&mut t, &[m], &mut weights[..37])?
         } else {
@@ -258,9 +277,11 @@ impl Program {
         if private {
             let eta = t.coin(b"mask-merge", 0)?;
             e.nonzero(eta);
+            e.band(2304, 256);
             for w in &mut weights[37..MASK] {
                 *w *= eta;
             }
+            e.resume();
             value += eta * lookup_value;
         }
         let mut t = Channel::session(e, mode, t.digest(), b"mini/wiring/v1")?;
@@ -268,6 +289,8 @@ impl Program {
         e.nonzero(coin);
         let pad = t.coins(b"padding", 0)?;
         let public = |bytes: &[u8]| decode(bytes.try_into().ok()?);
+        e.band(3840, 688);
+        let mut lane = 0;
         value += wiring_over(
             public(&self.public[1..33]).ok_or(Invalid)?,
             public(&self.public[33..]).ok_or(Invalid)?,
@@ -275,7 +298,18 @@ impl Program {
             weights.last_chunk_mut().ok_or(Invalid)?,
             e.zero(),
             e.one(),
+            |x| {
+                let restore = e.layout.get().band;
+                e.band(6528 + (lane / 3) * 4 + lane % 3, 1);
+                let y = x * e.one();
+                lane += 1;
+                let mut l = e.layout.get();
+                l.band = restore;
+                e.layout.set(l);
+                y
+            },
         );
+        e.resume();
         Ok(Opening {
             context: t.digest(),
             z: m.point,

@@ -68,8 +68,8 @@ library WrapperParams {
     bytes internal constant B_OODS = hex"01";
     uint256 internal constant B_NONZK_BLOCKS = 233;
     bytes internal constant A_NONZK = hex"0000000c00000002040500000002120f000000021a18";
-    bytes32 internal constant B_NONZK = 0x5858993b819e3eea436b33e817e29c9203bdb82abc68c3fa7b24c4fd7ed4b2f9;
+    bytes32 internal constant B_NONZK = 0x993c017e5d07f89ec457f13356671fc1f98c1835d27ae1f95dbfbe5e655a3dfe;
     uint256 internal constant B_ZK_BLOCKS = 249;
     bytes internal constant A_ZK = hex"0000000c00000002050400000002120e000000021a18";
-    bytes32 internal constant B_ZK = 0x41fb2b32b62e0cf8f4c002d3bd915a23cce850f0a43e46a5db9aa07e45c97736;
+    bytes32 internal constant B_ZK = 0xb8b94f5ca37a08efdf3941c86531ec2c55e4dde473f82b1f440798b7b1a7b21f;
 }

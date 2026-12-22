@@ -203,7 +203,15 @@ pub fn terms() -> [Term; TERMS] {
 /// Walk diffusion layers backwards, propagating coefficients through their
 /// transposes. The caller supplies the post-commitment batching challenge.
 pub fn wiring(input: [u64; 4], output: [u64; 4], coin: Fp, w: &mut [Fp; WIRES]) -> Fp {
-    wiring_over(input, output, coin, w, Fp::ZERO, Fp::ONE)
+    wiring_over(
+        input,
+        output,
+        coin,
+        w,
+        Fp::ZERO,
+        Fp::ONE,
+        core::convert::identity,
+    )
 }
 
 fn wiring_over<T>(
@@ -213,6 +221,7 @@ fn wiring_over<T>(
     w: &mut [T; WIRES],
     zero: T,
     one: T,
+    mut checkpoint: impl FnMut(T) -> T,
 ) -> T
 where
     T: Copy
@@ -243,6 +252,13 @@ where
                 .map(|i| adj[i] * Fp::from_u64(matrix(layer, i, j)))
                 .fold(zero, |a, b| a + b)
         });
+        // A native wrapper may materialize the three inactive lanes.
+        // This keeps repeated partial-round matrix powers out of its map.
+        if (5..=26).contains(&layer) {
+            for a in &mut adj[1..] {
+                *a = checkpoint(*a);
+            }
+        }
         if layer == 0 {
             break;
         }

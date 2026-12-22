@@ -69,7 +69,7 @@ def test_composition(mode, counts):
     assert inner.piop["Terminal"] == Fraction(30 if private else 29, P)
     layout = stages.circuit(inner.whir, private)
     assert (layout.cells, layout.rows, layout.permutations, layout.products, layout.bits) == (
-        (112674, 108994, 769, 13592, 1415) if private else (101552, 98080, 708, 10096, 1415)
+        (112740, 109060, 769, 13658, 1415) if private else (101618, 98146, 708, 10162, 1415)
     )
     assert 2**16 < layout.fifth < max(layout.cells, layout.rows) < 2**17
     assert set(outer.piop) == {"Zerocheck"}
@@ -171,26 +171,24 @@ def test_first_tree_capacity():
 DRAWS = {
     "NonZk": [
         [
-            30872323, 17149776, 16732783, 11406903, 25794571, 21220162, 15067522,
-            18073762, 19805546, 1462744, 24591644, 23495538, 24673245, 23871691,
-            4255387, 20046651, 32067338, 5600751,
+            32121328, 29964751, 7225890, 24526354, 4027895, 2636666, 3152950, 832893,
+            27131192, 3356662, 25873268, 16452679, 10774528, 2030526, 26538230,
+            14287161, 14648049, 6409132,
         ],
         [
-            102599, 770543, 2129844, 6126007, 5358329, 1057786, 6802891,
-            3219050, 3607870, 1086177, 4566719, 199274, 460328, 1749303,
-            3034937,
+            2525211, 1375430, 2219096, 5239376, 3838501, 5671065, 3764033, 1255114,
+            597616, 7080333, 4803581, 5651116, 7771743, 6873985, 1545345,
         ],
     ],
     "Zk": [
         [
-            21705690, 10286593, 31121717, 22899747, 24194598, 32081222, 13351203,
-            21009920, 15026453, 26552294, 11692076, 19273674, 15580997, 27814308,
-            31950155, 22571177, 12272993, 26236741,
+            4789203, 4645602, 10801120, 951894, 28140687, 11113603, 21163516, 17105559,
+            2991570, 26606144, 12185470, 16900592, 14419520, 6952889, 27243365,
+            1518940, 12328702, 28275531,
         ],
         [
-            3427760, 6291334, 2472237, 4617603, 7200412, 5745810, 4675455,
-            4364762, 3109368, 728007, 5147123, 2851922, 4274324, 6045559,
-            2804726,
+            5935150, 1562547, 2040760, 4247361, 7563701, 2259711, 6389100, 6705177,
+            3822189, 6297588, 7796107, 4444551, 8380570, 5168473, 7462068,
         ],
     ],
 }
@@ -199,8 +197,8 @@ DRAWS = {
 @pytest.mark.parametrize(
     "mode, size, gas",
     [
-        ("NonZk", 47712, (47876, 759308, 1919270, 1936040, 3085064)),
-        ("Zk", 47648, (47812, 760216, 1921540, 1933480, 3080968)),
+        ("NonZk", 47360, (47524, 753880, 1905700, 1921960, 3062536)),
+        ("Zk", 47744, (47908, 761848, 1925620, 1937320, 3087112)),
     ],
 )
 def test_production_transport(mode, size, gas):
@@ -214,3 +212,16 @@ def test_production_transport(mode, size, gas):
     assert size <= stages.transport(outer, mode)[0]
     with pytest.raises(ValueError):
         stages.exact_size(outer, mode, DRAWS[mode][1:])
+
+
+@pytest.mark.parametrize("log_slots, extra", [(7, 2832), (9, 4248), (10, 5064)])
+def test_scalar_bus_budget(log_slots, extra):
+    outer = stages.stage_b(B)
+    bus, cost = stages.bus_estimate(outer, log_slots)
+    assert cost == extra
+    assert bus.union == outer.union + bus.piop["Bus"] > outer.union
+    for mode, profile in MODES.items():
+        inner = stages.stage_a(profile, mode == "Zk")
+        assert stages.compose(inner, bus).union <= LIMIT
+        assert stages.transport(outer, mode)[0] <= 51_712
+        assert (stages.transport(bus, mode)[0] + cost <= 51_712) == (log_slots == 7)

@@ -101,7 +101,7 @@ their addresses, so supplying different code changes the trust assumptions.
   the terminal batching coin. Include the extra sumcheck error in Stage A
   and sum both interactive bounds before rounding. Report generic hash
   work separately. Stage B is public regardless of the inner policy.
-- Pin the v3 outer tag and full generated CPU schedules. The only outer
+- Pin the v4 outer tag and full generated CPU schedules. The only outer
   policy is public, with one witness tree and no setup openings. Verify
   the terminal WHIR residual against the direct projection times the
   batching coin. A successful WHIR replay alone is insufficient.
@@ -122,6 +122,16 @@ their addresses, so supplying different code changes the trust assumptions.
   allocations, the full-map differential test, code generation drift
   and both production vectors. Reassess the basis if public values
   influence layout or enter coefficients nonlinearly.
+- The S3 layout replaces the S2 layout under a new transcript tag.
+  Constrain all 66 diffusion checkpoints with a product by one. Keep
+  the same witness commitment, unit claim and four column terminals.
+  The scalar bus in the sizing comparison has no production encoding.
+  Recompute the CPU and GPU union bounds before changing any profile.
+- Only reassociate field products and sums. Read a whole dot before
+  overwriting a last-use operand. Keep register zero fixed, bound every
+  address to 11 bits, and verify the shapes and lengths against both
+  pinned maps. S3 uses three authenticated pages per mode, down from
+  seven or nine. A short final page still includes both ABI words.
 - Use the reviewed, immutable helper addresses. Check the ordered
   Keccak-256 chain of page code hashes at deployment and on every
   verification. A page must start with STOP, including the last partial

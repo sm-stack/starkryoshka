@@ -72,7 +72,7 @@ impl Policy {
         let context = K::hash(
             Domain::Init,
             &[
-                b"starkryoshka/stage-b/n17/v3/mini-v2",
+                b"starkryoshka/stage-b/n17/v4/mini-v2",
                 &[self.inner as u8, u8::from(self.fast)],
                 &program.public,
                 &p.log_inv_rate.to_be_bytes(),

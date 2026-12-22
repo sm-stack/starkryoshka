@@ -6,18 +6,18 @@ set_option maxRecDepth 32000
 def verify : Pure (List Nat) := Pure.withCall <| tarn_do
   require! (← Pure.callValue) == 0
   -- verify(bytes) with one canonical dynamic tail. The largest packet
-  -- fits in 250000 bytes, including the authenticated page headers.
+  -- fits in 122000 bytes, including the authenticated page headers.
   require! loadWord 0 >>> 224 == 0x8e760afe
   require! loadWord 4 == 32
   let length := loadWord 36
-  require! length <= 250000
+  require! length <= 122000
   let len := length+68
   let padding := (32-(length &&& 31)) &&& 31
   require! len+padding == (← Pure.calldataLength)
   require! loadWord len == 0
   let mode := loadWord 68
   require! mode < 2
-  let mapBytes := Tarn.choose mode 200736 165056
+  let mapBytes := Tarn.choose mode 73088 62080
   require! len >= mapBytes+proofAt+2576
   -- All state transitions preserve the exact size of S.zeros (464).
   -- Fixed reads are S.ok, cursor, beta, nextRoot and the first node.

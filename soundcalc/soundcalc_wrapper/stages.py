@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 
 from . import poseidon2
-from .field import P, verify_field
+from .field import P, PROTH191, verify_field
 from .gas_model import words
 from .profiles import (
     GPU,
@@ -17,8 +17,9 @@ from .profiles import (
     Analysis,
     Profile,
     analyze,
+    piop_errors,
 )
-from .sizes import message_fields, proof_size, trees
+from .sizes import FIELD_BYTES, message_fields, piop_bytes, proof_size, trees
 from .whir_jbr import WHIR, integer
 from .zk import zk_dof_requirement
 
@@ -99,6 +100,21 @@ def stage_b(p, *, gpu=False):
     return replace(a, piop=piop, union=union)
 
 
+def bus_estimate(outer, log_slots):
+    """Counterfactual S3-A using the existing scalar public lookup codec.
+
+    One tagged table and one query vector, sharing the witness root.
+    Reuse the conservative lookup collision allowance and budget six
+    extra degrees for batching the two terminals with the four columns.
+    This estimate does not authorize a different production verifier.
+    """
+    integer(log_slots, 7, 10)
+    lookup = piop_errors(log_slots, PROTH191)["LogUp-GKR"] + Fraction(6, P)
+    # Remove the redundant cubic Zerocheck and its single terminal.
+    extra = piop_bytes(log_slots, width=1) - FIELD_BYTES * (3 * log_slots + 1)
+    return replace(outer, piop={**outer.piop, "Bus": lookup}, union=outer.union + lookup), extra
+
+
 def transcript_permutations(whir, private):
     """Count header + payload slots between squeezes. No rejection retries."""
 
@@ -158,6 +174,7 @@ def circuit(whir, private):
     # Gate batch, lookup tree, wiring, private masks and merge.
     products = 12 * 4 + 24 + 63 + 1 + 255
     products += 13 * 6 + 78 * 6 + 24 + 688
+    products += 22 * 3  # materialized inactive lanes in the mini wiring transpose
     products += private * (2 * 13 + 4 * 13 + 270 + 246 + 1)
     # Sparse functional, grouped point prefixes, suffixes and beta batching.
     products += 255 + (1536 + 283 * private) * (1 + private) + 9 * (6 + 2 * private)

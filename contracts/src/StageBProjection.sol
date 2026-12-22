@@ -26,36 +26,79 @@ contract StageBProjection {
         }
     }
 
-    /// @dev One field multiply-add. Each address fits in 12 bits.
-    function step(uint256[4096] memory v, uint256 op) private pure {
-        v[(op >> 36) & 4095] = addmod(mulmod(v[op & 4095], v[(op >> 12) & 4095], F.P), v[(op >> 24) & 4095], F.P);
+    // Each bundle operates in order, so a later dot may reuse a
+    // register written by the preceding one. All indices are 11 bits.
+    function product(uint256[2048] memory v, uint256 op) private pure returns (uint256) {
+        return mulmod(v[op & 2047], v[(op >> 11) & 2047], F.P);
     }
 
-    function evaluate(uint256[4096] memory v) private view returns (uint256) {
+    function multiply(uint256[2048] memory v, uint256 op) private pure {
+        v[op & 2047] = product(v, op >> 11);
+    }
+
+    function dot(uint256[2048] memory v, uint256 op, uint256 n) private pure {
+        uint256 dst = op & 2047;
+        uint256 acc = v[(op >> 11) & 2047];
+        for (uint256 j; j < n; ++j) {
+            op >>= 22;
+            acc = addmod(acc, product(v, op), F.P);
+        }
+        v[dst] = acc;
+    }
+
+    function execute(uint256[2048] memory v, uint256 word) private pure {
+        uint256 kind = word >> 253;
+        if (kind == 0) {
+            for (uint256 j; j < 7; ++j) {
+                multiply(v, word);
+                word >>= 33;
+            }
+        } else if (kind == 1) {
+            for (uint256 j; j < 5; ++j) {
+                dot(v, word, 1);
+                word >>= 44;
+            }
+            multiply(v, word);
+        } else if (kind == 2) {
+            dot(v, word, 2);
+            dot(v, word >> 66, 2);
+            dot(v, word >> 132, 2);
+            multiply(v, word >> 198);
+        } else if (kind == 3) {
+            dot(v, word, 4);
+            dot(v, word >> 110, 4);
+            multiply(v, word >> 220);
+        } else if (kind == 4) {
+            dot(v, word, 10);
+        } else {
+            revert InvalidMap();
+        }
+    }
+
+    function evaluate(uint256[2048] memory v) private view returns (uint256) {
         address[] memory data = pages;
         if (digest(data) != mapHash) revert InvalidMap();
-        uint256 remaining;
         uint256 result;
-        uint256 next = 296;
         for (uint256 i; i < data.length; ++i) {
             uint256[] memory words = abi.decode(data[i].code, (uint256[]));
             uint256 j;
             if (i == 0) {
-                remaining = words[0];
+                // The literal pool fits on the first page in both modes.
+                uint256 end = 296 + words[0];
                 result = words[1];
                 j = 2;
-            }
-            for (; j < words.length && remaining != 0; ++j) {
-                v[next++] = words[j];
-                --remaining;
+                for (uint256 dst = 296; dst < end; dst += 4) {
+                    uint256 a = words[j++];
+                    uint256 b = words[j++];
+                    uint256 c = words[j++];
+                    v[dst] = a >> 64;
+                    v[dst + 1] = (a & type(uint64).max) << 128 | b >> 128;
+                    v[dst + 2] = (b & type(uint128).max) << 64 | c >> 192;
+                    v[dst + 3] = c & type(uint192).max;
+                }
             }
             for (; j < words.length; ++j) {
-                uint256 word = words[j];
-                step(v, word);
-                step(v, word >> 48);
-                step(v, word >> 96);
-                step(v, word >> 144);
-                step(v, word >> 192);
+                execute(v, words[j]);
             }
         }
         return v[result];
@@ -71,7 +114,7 @@ contract StageBProjection {
         bytes32 output
     ) external view returns (uint256) {
         if (z.length != 17 || coins.length != 17 || poly.length != 256) revert InvalidMap();
-        uint256[4096] memory v;
+        uint256[2048] memory v;
         v[1] = 1;
         for (uint256 i; i < 17; ++i) {
             v[2 + i] = z[i];

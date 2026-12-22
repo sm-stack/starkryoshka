@@ -85,40 +85,61 @@ pub struct Counts {
     pub bits: usize,
 }
 
-// Transcript permutations occupy a fixed prefix. All query permutations
-// follow in execution order, independently of Merkle path deduplication.
+// Transcript and leaf permutations occupy fixed prefixes. Each original
+// draw gets a 12-tile path, independently of Merkle deduplication. Short
+// paths use their spare tile for the last permutation of the leaf sponge.
+// Bands align ordinary product rows with their output witness slots.
 #[derive(Default, Clone, Copy)]
 struct Layout {
     control: usize,
     assertions: usize,
     transcript: usize,
     query_start: usize,
-    query_fifths: usize,
+    path_start: usize,
+    path_tile: Option<usize>,
+    path_lane: usize,
+    pending: usize,
+    band: Option<(usize, usize)>,
+    cubic: usize,
+    powers: usize,
+    wide_bits: usize,
+    nonces: usize,
+    query_row: usize,
     query: Option<(usize, usize)>,
     last: usize,
     overflow: bool,
 }
 impl Layout {
     fn allocate(&mut self, fifth: bool) -> usize {
-        let slot = if let Some((j, c)) = &mut self.query {
-            self.overflow |= *j > 32;
-            if fifth {
-                let p = self.query_fifths;
-                self.query_fifths += 1;
-                128 * (self.query_start + p / 121) + p % 121
+        let slot = if fifth {
+            let i = if let Some(tile) = self.path_tile {
+                self.overflow |= self.path_lane >= 121;
+                self.path_lane += 1;
+                128 * tile + self.path_lane - 1
+            } else if self.query.is_some() {
+                let p = self.query_start * 128 + self.pending / 121 * 128 + self.pending % 121;
+                self.overflow |= p >= self.path_start * 128;
+                p
             } else {
-                let i = 10752 + 512 * *j + *c;
-                self.overflow |= *c >= 512;
-                *c += 1;
+                let i = 224 * 128 + self.transcript / 121 * 128 + self.transcript % 121;
+                self.overflow |= i >= self.query_start * 128;
+                self.transcript += 1;
                 i
+            };
+            if self.query.is_some() && self.path_tile.is_none() {
+                self.pending += 1;
             }
-        } else if fifth {
-            let i = 224 * 128 + self.transcript / 121 * 128 + self.transcript % 121;
-            self.overflow |= i >= self.query_start * 128;
-            self.transcript += 1;
             i
+        } else if let Some((pos, limit)) = &mut self.band {
+            self.overflow |= *pos >= *limit;
+            *pos += 1;
+            *pos - 1
+        } else if let Some((j, c)) = &mut self.query {
+            self.overflow |= *j > 32 || *c >= 384;
+            *c += 1;
+            QUERY_BASE + 512 * *j + *c - 1
         } else {
-            self.overflow |= self.control >= 10752;
+            self.overflow |= self.control >= 1536;
             self.control += 1;
             self.control - 1
         };
@@ -129,6 +150,7 @@ impl Layout {
         slot
     }
 }
+const QUERY_BASE: usize = 11264;
 struct Projection<'a> {
     low: &'a [Fp],
     poly: &'a [Fp],
@@ -181,7 +203,19 @@ impl<'a> Engine<'a> {
     }
     fn query(&self, j: Option<usize>) {
         let mut l = self.layout.get();
+        l.path_tile = None;
+        l.query_row = 0;
         l.query = j.map(|i| (i, 0));
+        self.layout.set(l);
+    }
+    fn band(&self, start: usize, width: usize) {
+        let mut l = self.layout.get();
+        l.band = Some((start, start + width));
+        self.layout.set(l);
+    }
+    fn resume(&self) {
+        let mut l = self.layout.get();
+        l.band = None;
         self.layout.set(l);
     }
     fn allocate(&'a self, value: Fp, fifth: bool) -> W<'a> {
@@ -227,9 +261,15 @@ impl<'a> Engine<'a> {
     }
     fn row(&self, cols: [W; WIDTH]) {
         let mut l = self.layout.get();
-        let i = 27648 + l.assertions;
-        l.overflow |= l.assertions >= 1024;
-        l.assertions += 1;
+        let i = if let Some((j, _)) = l.query {
+            l.overflow |= l.query_row >= 32;
+            l.query_row += 1;
+            QUERY_BASE + 512 * j + 480 + l.query_row - 1
+        } else {
+            l.overflow |= l.assertions >= 512;
+            l.assertions += 1;
+            28160 + l.assertions - 1
+        };
         self.layout.set(l);
         self.at(i, cols);
     }
@@ -259,6 +299,17 @@ impl<'a> Engine<'a> {
         self.row([self.zero(), x, inv, self.one()]);
     }
     fn bits(&'a self, x: W<'a>, n: usize) -> [W<'a>; 191] {
+        let mut l = self.layout.get();
+        let (offset, width) = if n == 64 {
+            l.nonces += 1;
+            (6400 + 64 * (l.nonces - 1), 64)
+        } else {
+            l.wide_bits += 1;
+            (4608 + 256 * (l.wide_bits - 1), 256)
+        };
+        l.overflow |= l.nonces > 2 || l.wide_bits > 7;
+        self.layout.set(l);
+        self.band(offset, width);
         let limbs = x.v.to_canonical_limbs();
         let mut bits = [self.zero(); 191];
         let mut sum = self.zero();
@@ -268,6 +319,7 @@ impl<'a> Engine<'a> {
             bits[i] = b;
             sum = sum + sum + b;
         }
+        self.resume();
         self.count(|c| c.bits += n);
         self.equal(sum, x);
         bits
@@ -383,6 +435,11 @@ impl Program {
             return Err(Invalid);
         }
         e.layout.set(Layout {
+            path_start: if self.params.wrap_mode == WrapMode::Zk {
+                609
+            } else {
+                536
+            },
             query_start: if self.params.wrap_mode == WrapMode::Zk {
                 459
             } else {

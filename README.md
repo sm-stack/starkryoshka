@@ -117,29 +117,43 @@ Tarn verifies translation of the Lean entry to EVM. The algorithm,
 Solidity facade and setup generator remain subject to review and testing.
 See the [proof scope and packet layout](docs/phase0-spec.md#tarn-core-and-trust-boundary).
 
-The two production proofs are unchanged at 47,712 and 47,648 bytes.
-Foundry measures a cold `verify` call. The Osaka receipts include
-intrinsic gas and transaction calldata. Ratios use the actual Pectra
-byte mix and the 64 gas/byte Glamsterdam estimate.
+S3-B keeps a single degree-six Zerocheck and a single witness tree.
+The new layout aligns the inner verifier's repeated operations and
+contracts their wiring directly. The v4 transcript binds the layout
+change. Each table column uses a real production proof. S2 and S3
+share a schedule but have different roots, nonces and Merkle paths.
 
-| Inner | Foundry Solidity | Foundry Tarn | Osaka Solidity | Osaka Tarn | Tarn / Pectra | Tarn / Glamsterdam |
+| Metric | NonZk S2 | NonZk S3 | Zk S2 | Zk S3 |
+| --- | ---: | ---: | ---: | ---: |
+| Live FMAs | 21,128 | 11,048 | 25,990 | 13,174 |
+| Map B before headers | 164,608 | 61,888 | 200,160 | 72,896 |
+| Data pages | 7 | 3 | 9 | 3 |
+| Proof B | 47,712 | 47,360 | 47,648 | 47,744 |
+| Tarn revm core gas | 5,979,231 | 4,715,181 | 6,786,001 | 5,152,317 |
+| Tarn Foundry verify gas | 6,321,441 | 4,785,937 | 7,261,368 | 5,243,421 |
+| Tarn Osaka receipt gas | 7,134,614 | 5,594,069 | 8,075,520 | 6,059,100 |
+| Tarn standalone deploy gas | 40,024,672 | 18,300,864 | 47,827,608 | 20,684,579 |
+
+The combined projection loop fell from 59.2% to 48.6% of core gas.
+Cold verification fell 24.3% and 27.8%. The 3.8M and 4.3M Foundry
+targets and 4.6M and 5.2M Osaka targets remain unmet. Three pages per
+mode also exceed the two-page target. The pages alone exceed the 12M
+standalone deployment budget.
+
+Osaka receipts include intrinsic gas and calldata. Ratios use the
+actual Pectra byte mix and the 64 gas/byte Glamsterdam estimate.
+
+| S3 inner | Foundry Solidity | Foundry Tarn | Osaka Solidity | Osaka Tarn | Tarn / Pectra | Tarn / Glamsterdam |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 12,093,231 | 6,321,441 | 12,925,956 | 7,134,614 | 3.717× | 2.313× |
-| Zk | 13,891,693 | 7,261,368 | 14,725,396 | 8,075,520 | 4.203× | 2.621× |
+| NonZk | 9,042,524 | 4,785,937 | 9,870,208 | 5,594,069 | 2.935× | 1.827× |
+| Zk | 9,878,812 | 5,243,421 | 10,714,042 | 6,059,100 | 3.147× | 1.963× |
 
-Tarn reduced cold verification gas by 47.7% in both modes. The Osaka
-receipts fell by 44.8% and 45.2%. Projection still takes 59.2% of core
-gas, and both calls exceed the 3–5M target.
-
-| Path | Executable runtime bytes per mode | Validation |
-| --- | --- | --- |
-| Solidity reference | Wrapper 3,199 + GKR 14,072 + WHIR 18,108 + projection 2,811 | Rust production vectors and Foundry tests |
-| Tarn | Facade 2,420 + shared core 15,960, zero satellites | Differential Foundry tests plus fresh Lean kernel replay for the core |
-
-The core passed `tarn ship` with exactly `[propext, Quot.sound]`, both
-tamper checks and `leanchecker --fresh`. Including the unchanged program
-pages, a standalone deployment costs 40,024,672 gas for NonZk or 47,827,608
-for Zk. See the [deployment breakdown](docs/phase0-spec.md#solidity-and-tarn-measurements).
+The shared Tarn runtime grew from 15,960 to 19,745 bytes and the
+facade shrank from 2,420 to 1,516 bytes. There are no satellites.
+`make tarn-ship` checked 70 proof modules, confirmed exactly
+`[propext, Quot.sound]`, rejected two altered runtimes and passed
+`leanchecker --fresh`. See the [deployment breakdown](docs/phase0-spec.md#solidity-and-tarn-measurements)
+and [comparison with two LogUp bus placements](docs/phase0-spec.md#compiled-stage-b-projection).
 
 Use the checked-in Solidity export for Foundry and CI. The CI drift check
 compares the Lean and manifest fingerprint, runtime SHA-256 and facade
@@ -171,35 +185,30 @@ Fresh masks and the number of grinding attempts affect timings.
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | One stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 9,712,176 | 128.251214 |
 | One stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 14,010,316 | 128.075425 |
-| Two stages n17 | NonZk | 119.652 + 33.481 | 2,350,940,160 | 0.572 | 47,712 | 46.59 | 12,093,231 | 128.602930 |
-| Two stages n17 | Zk | 174.199 + 27.024 | 2,463,678,464 | 0.593 | 47,648 | 46.53 | 13,891,693 | 128.204018 |
+| Two stages n17 | NonZk | 119.652 + 46.548 | 2,350,940,160 | 0.487 | 47,360 | 46.25 | 9,042,524 | 128.602930 |
+| Two stages n17 | Zk | 174.199 + 59.150 | 2,463,678,464 | 0.525 | 47,744 | 46.625 | 9,878,812 | 128.204018 |
 
 | Path | Mode | Tx B | Pectra actual mix | Pectra at 40/B | Glamsterdam at 64/B |
 | --- | --- | ---: | ---: | ---: | ---: |
 | One stage n16 | NonZk | 56,292 | 2,182,860 | 2,272,680 | 3,623,688 |
 | One stage n16 | Zk | 62,468 | 2,504,810 | 2,519,720 | 4,018,952 |
-| Two stages n17 | NonZk | 47,876 | 1,919,270 | 1,936,040 | 3,085,064 |
-| Two stages n17 | Zk | 47,812 | 1,921,540 | 1,933,480 | 3,080,968 |
+| Two stages n17 | NonZk | 47,524 | 1,905,700 | 1,921,960 | 3,062,536 |
+| Two stages n17 | Zk | 47,908 | 1,925,620 | 1,937,320 | 3,087,112 |
 
-The outer proofs save 8,408 and 14,632 bytes over one stage. The new
-two-round schedule saves 4,888 and 4,536 bytes over the previous n17
-schedule. Streaming the cosets keeps the 2²⁹-point domain within the
-following Stage B process peaks.
+The outer proofs save 8,760 and 14,536 bytes over one stage.
+The table above uses the Solidity reference for every Foundry call.
+The S3 outer prover uses the same streaming schedule as S1 and S2.
+The new tag and root change the query paths and nonce search. Timings
+are single runs with some concurrent compilation.
 
-| Inner mode | Previous b₀ = 9 s | Peak RSS B | S1 b₀ = 12 s | Peak RSS B | Terminal fields sent | Terminal bytes saved |
+| Inner | S2 outer s | S2 RSS B | S3 outer s | S3 RSS B | Terminal fields sent | Terminal bytes saved |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 24.615 | 1,207,566,336 | 33.481 | 1,553,907,712 | 233 of 256 | 552 |
-| Zk | 8.595 | 1,216,266,240 | 27.024 | 1,566,720,000 | 249 of 256 | 168 |
+| NonZk | 33.481 | 1,553,907,712 | 46.548 | 1,553,383,424 | 233 of 256 | 552 |
+| Zk | 27.024 | 1,566,720,000 | 59.150 | 1,561,296,896 | 249 of 256 | 168 |
 
-The floors include 21,000 gas.
-The Foundry harness starts with cold helpers and forwards 15.5M gas.
-Actual 4/16 calldata charges are 759,308 and 760,216 gas. In a separate
-local Anvil 1.7.1 run with `--hardfork osaka --enable-tx-gas-limit`, each
-direct verification succeeded in one transaction. Receipts including
-intrinsic gas measured **12,925,956** and **14,725,396** gas respectively.
-Deploying the NonZk stack took 44,589,801 gas across 11 transactions,
-including a 3,095,888-gas shared GKR deployment. Adding the Zk stack
-took 49,341,078 gas across 12 more transactions.
+The floors include 21,000 gas. Actual 4/16 calldata charges are
+753,880 and 761,848 gas. Foundry forwards 15.5M gas with cold helpers.
+The Osaka runs use `--hardfork osaka --enable-tx-gas-limit`.
 The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.
 
@@ -210,9 +219,9 @@ Generic classical collision security is capped at 128 bits by Keccak-256.
 | N16WhirVerifier (one stage) | 18,319 |
 | StageBWrapperVerifier | 3,199 |
 | StageBWhirVerifier | 18,108 |
-| StageBProjection | 2,811 |
-| NonZk data pages | 6 × 24,576 + 17,600 |
-| Zk data pages | 8 × 24,576 + 4,128 |
+| StageBProjection | 3,389 |
+| NonZk data pages | 2 × 24,576 + 12,928 |
+| Zk data pages | 2 × 24,576 + 23,936 |
 
 See [deployment](docs/phase0-spec.md#fixed-data-and-deployment) for page
 encoding and the two compiler profiles. Each full data page reaches
@@ -230,17 +239,17 @@ mkdir -p .context/tmp/bench
 /usr/bin/time -l target/release/examples/bench_stages .context/tmp/bench b zk
 ```
 
-To reproduce just the S1 measurement, use the production inner fixtures
+To reproduce just the S3 outer measurement, use the production inner fixtures
 as inputs to the release binary above. The byte comparisons check the
 complete outer proofs, including both nonces and Merkle openings.
 
 ```sh
-mkdir -p .context/tmp/s1-replay
+mkdir -p .context/tmp/s3-replay
 for mode in nonzk zk
 do
-    cp "crates/wrapper-core/tests/stage_a_vectors/$mode.bin" ".context/tmp/s1-replay/a-$mode.bin"
-    /usr/bin/time -l target/release/examples/bench_stages .context/tmp/s1-replay b "$mode"
-    cmp ".context/tmp/s1-replay/b-$mode.bin" "crates/wrapper-core/tests/stage_b_vectors/$mode.bin"
+    cp "crates/wrapper-core/tests/stage_a_vectors/$mode.bin" ".context/tmp/s3-replay/a-$mode.bin"
+    /usr/bin/time -l target/release/examples/bench_stages .context/tmp/s3-replay b "$mode"
+    cmp ".context/tmp/s3-replay/b-$mode.bin" "crates/wrapper-core/tests/stage_b_vectors/$mode.bin"
 done
 ```
 

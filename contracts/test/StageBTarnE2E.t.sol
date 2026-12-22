@@ -36,7 +36,7 @@ contract StageBTarnE2ETest is StageBTarnFixture {
         bool accepted = verifier.verify{gas: 15500000}(0, KEY, OUTPUT, proof);
         uint256 used = beforeGas - gasleft();
         emit log_named_uint("Tarn verify gas", used);
-        assert(accepted && used < (mode == 0 ? 12093231 : 13891693));
+        assert(accepted && used < (mode == 0 ? 6321441 : 7261368));
         assert(used + 21000 + 16 * (164 + (proof.length + 31) / 32 * 32) < 2 ** 24);
         IWrapperVerifier referenceVerifier = load(mode);
         assert(referenceVerifier.verify(0, KEY, OUTPUT, proof) == accepted);

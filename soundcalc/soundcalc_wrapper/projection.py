@@ -5,8 +5,10 @@ Index order is little endian, with bits 0..6 local to a permutation, 7..8
 selecting a tile in a WHIR block, and 9..16 indexing the final polynomial.
 """
 
+import heapq
 import subprocess
 from collections import Counter, defaultdict
+from itertools import combinations
 from pathlib import Path
 
 from .field import P
@@ -254,70 +256,238 @@ class Circuit:
             if key in table:
                 raise ValueError("ambiguous sparse tensor key")
             table[key] = self.intern(v)
-        # Record the online width of each contraction. The offline table
-        # may be large, but only distinct live operations are emitted.
-        self.boundaries = [len(self.ops)]
         while len(next(iter(table))):
             groups = defaultdict(list)
             for k, v in table.items():
                 groups[k[1:]].append((k[0], v))
             table = {k: self.dot(terms) for k, terms in groups.items()}
-            self.boundaries.append(len(self.ops))
         return self.fma(1, table[()], body)
 
-    def pack(self, result):
-        used = {result}
-        for i in reversed(range(len(self.ops))):
-            if i in used and isinstance(self.ops[i], tuple):
-                used.update(self.ops[i])
-        refs = Counter(
-            j
-            for i in sorted(used)
-            if isinstance(self.ops[i], tuple)
-            for j in self.ops[i]
+
+class Factor(Circuit):
+    """Fold repeated operands in a dot product before materializing its sum."""
+
+    def dot(self, terms):
+        t = sorted((min(a, b), max(a, b)) for a, b in terms if a and b)
+        if len(t) < 2:
+            return Circuit.dot(self, t)
+        if len(t) == 2 and t[0][0] == 1:
+            return self.fma(*t[1], t[0][1])
+        # combine repeated products by most frequent operand
+        counter = Counter(k for a, b in t for k in dict.fromkeys((a, b)) if k != 1)
+        while counter:
+            v, n = counter.most_common(1)[0]
+            if n < 2:
+                break
+            group = [b if a == v else a for a, b in t if v in (a, b)]
+            for k in set(group):
+                if k in counter:
+                    counter[k] -= group.count(k)
+            del counter[v]
+            t = [(a, b) for a, b in t if v not in (a, b)]
+            t.append((v, Circuit.dot(self, [(1, x) for x in group])))
+        return Circuit.dot(self, t)
+
+
+def rewrite(c, r):
+    """Reassociate single-use chains. Never duplicate a shared subexpression.
+
+    Flatten only pure products and the additive spine of a multiply-add.
+    Prefer factors that already have a register in the new DAG.
+    """
+    ops = c.ops
+    refs = Counter([r])
+    for i in reversed(range(len(ops))):
+        if refs[i] and isinstance(ops[i], tuple):
+            refs.update(ops[i])
+
+    def expand(i):
+        if not isinstance(ops[i], tuple):
+            return [i]
+        a, b, z = ops[i]
+        if not z and refs[i] == 1:
+            return expand(a) + expand(b)
+        return [i]
+
+    def flatten(i):
+        a, b, z = ops[i]
+        return [tuple(sorted(j for j in expand(a) + expand(b) if j != 1))] + (
+            flatten(z)
+            if z and refs[z] == 1 and isinstance(ops[z], tuple)
+            else [(z,)] if z else []
         )
-        regs = {i: i for i in range(296)}
-        values = []
-        for i in sorted(used):
-            if i >= 296 and isinstance(self.ops[i], int):
-                regs[i] = len(regs)
-                values.append(self.ops[i])
-        free = []
-        size = len(regs)
-        instructions = []
-        for i in sorted(used):
-            if not isinstance(self.ops[i], tuple):
+
+    val = {0: 0, 1: 1}
+    out = Factor()
+
+    def resolve(i):
+        if i not in val:
+            if isinstance(ops[i], int):
+                val[i] = out.intern(ops[i])
+            else:
+                pairs = []
+                for term in flatten(i):
+                    t = sorted(resolve(j) for j in term)
+                    if not t:
+                        t = [1]
+                    while len(t) > 2:
+                        a, b = max(
+                            combinations(t, 2),
+                            key=lambda pair: ((min(pair), max(pair), 0) in out.ids),
+                        )
+                        t.remove(a)
+                        t.remove(b)
+                        t.append(out.fma(a, b))
+                    pairs.append((t[0], t[1] if len(t) > 1 else 1))
+                val[i] = out.dot(pairs)
+        return val[i]
+
+    return out, resolve(r)
+
+
+def graph(ops, r):
+    """Keep unshared partial sums on the stack within a dot product."""
+    refs = Counter([r])
+    for i in reversed(range(len(ops))):
+        if refs[i] and isinstance(ops[i], tuple):
+            refs.update(ops[i])
+    order = {}
+
+    def visit(i):
+        if i in order or not isinstance(ops[i], tuple):
+            return
+        acc = i
+        terms = []
+        while True:
+            a, b, acc = ops[acc]
+            terms.append((a, b))
+            if acc == 0 or refs[acc] > 1 or not isinstance(ops[acc], tuple):
+                break
+        for j in [acc] + [j for t in terms[::-1] for j in t]:
+            visit(j)
+        order[i] = [acc, *[j for t in terms[::-1] for j in t]]
+
+    visit(r)
+    return order
+
+
+# Tag in bits 253..255. Each inner product is [dst, initial, a0, b0, ...].
+# A plain product (0) omits the initial register. The other tags pack
+# multiple independent dot products plus a spare multiply where it fits.
+SHAPES = [(0,) * 7, (1,) * 5 + (0,), (2,) * 3 + (0,), (4,) * 2 + (0,), (10,)]
+
+
+def schedule(ops, r):
+    """List-schedule ready expressions with stable topological tie breaking."""
+    dots = graph(ops, r)
+    batches = []
+    nodes = {}
+    for i, (acc, *operands) in dots.items():
+        n = len(operands) // 2
+        while n:
+            j = next(k for k in (10, 4, 2, 1) if k <= n)
+            # Negative IDs denote partial sums internal to this dot.
+            dest = i if j == n else -len(nodes) - 1
+            nodes[dest] = (0 if j == 1 and not acc else j, [acc, *operands[: 2 * j]])
+            operands = operands[2 * j :]
+            n -= j
+            acc = dest
+    pending = {i: sum(j in nodes for j in t) for i, (k, t) in nodes.items()}
+    users = defaultdict(list)
+    order = {i: idx for idx, i in enumerate(nodes)}
+    ready = {k: [] for k in [0, 1, 2, 4, 10]}
+    for i, (k, t) in nodes.items():
+        for j in t:
+            users[j].append(i)
+        if not pending[i]:
+            heapq.heappush(ready[k], (order[i], i))
+    shapes = {shape[0]: shape for shape in SHAPES}
+    while any(ready.values()):
+
+        # Prefer full bundles, saving multiplies for spare slots.
+        def rank(k):
+            return (len(ready[k]) < shapes[k].count(k), k == 0, ready[k][0][0])
+
+        k = min((k for k in ready if ready[k]), key=rank)
+        batch = []
+        for lane in shapes[k]:
+            if not ready[lane]:
+                batch.append(None)
                 continue
-            a, b, c = self.ops[i]
-            code = regs[a] | regs[b] << 12 | regs[c] << 24
-            for j in (a, b, c):
+            _, i = heapq.heappop(ready[lane])
+            batch.append(i)
+            for user in users[i]:
+                pending[user] -= 1
+                if not pending[user]:
+                    heapq.heappush(ready[nodes[user][0]], (order[user], user))
+        batches.append((SHAPES.index(shapes[k]), batch))
+
+    if sum(i is not None for _, batch in batches for i in batch) != len(nodes):
+        raise ValueError("incomplete projection schedule")
+    return batches, nodes
+
+
+def pack(ops, result):
+    batches, nodes = schedule(ops, result)
+    refs = Counter(j for _, t in nodes.values() for j in t)
+    regs = {i: i for i in range(296)}
+    literals = [i for i in sorted(refs) if i >= 296 and i not in nodes]
+    # Four 192-bit field constants in three words. All constants fit
+    # inside page zero. Zero padding is never addressed.
+    values = [ops[i] for i in literals]
+    if any(not 0 <= v < P for v in values):
+        raise ValueError("noncanonical projection literal")
+    values.extend([0] * (-len(values) % 4))
+    for i, node in enumerate(literals):
+        regs[node] = 296 + i
+    free = []
+    size = 296 + len(values)
+    code = []
+    for tag, batch in batches:
+        lanes = []
+        for width, node in zip(SHAPES[tag], batch, strict=True):
+            if node is None:
+                lanes.extend([0] * (3 if width == 0 else 2 + 2 * width))
+                continue
+            kind, inputs = nodes[node]
+            if kind != width:
+                raise ValueError("wrong dot shape")
+            slots = [regs[j] for j in inputs]
+            for j in inputs:
                 refs[j] -= 1
-                if not refs[j] and j >= 296:
+                if not refs[j] and j not in (0, 1):
                     free.append(regs[j])
             if not free:
                 free.append(size)
                 size += 1
-            regs[i] = free.pop()
-            instructions.append(code | regs[i] << 36)
-        if size > 4096:
-            raise ValueError("projection overflows 12-bit register file")
-        widths = [
-            sum(i in used and isinstance(self.ops[i], tuple) for i in range(lo, hi))
-            for lo, hi in zip([0, *self.boundaries], [*self.boundaries, len(self.ops)])
-        ]
-        # Reject expansion into a dense per-wire program. Count live
-        # multiply-adds, including the fixed template and setup arithmetic.
-        if max(widths) > 10_000 or len(instructions) > 26_000:
-            raise ValueError("compiled projection exceeds n17 contraction budget")
-        print("Live FMAs by contraction", widths)
-        print(len(values), "constants", len(instructions), "FMAs", size, "registers")
-        while len(instructions) % 5:
-            instructions.append(0)
-        words = [
-            sum(v << (48 * j) for j, v in enumerate(instructions[i : i + 5]))
-            for i in range(0, len(instructions), 5)
-        ]
-        return [len(values), regs[result], *values, *words]
+            regs[node] = free.pop()
+            lanes.extend([regs[node], *slots[int(width == 0) :]])
+        if len(lanes) > 23 or size > 2048:
+            raise ValueError("projection exceeds packed register format")
+        code.append((tag << 253) + sum(v << (11 * i) for i, v in enumerate(lanes)))
+    live = sum(max(1, k) for k, _ in nodes.values())
+    padded = sum(sum(max(k, 1) for k in SHAPES[tag]) for tag, _ in batches)
+    print(
+        f"{live} live, {padded} padded FMAs, {size} registers, {len(values)} constants, {len(code)} bundles"
+    )
+    raw = b"".join(v.to_bytes(24, "big") for v in values)
+    constants = [int.from_bytes(raw[i : i + 32], "big") for i in range(0, len(raw), 32)]
+    if len(constants) + 2 > 766 or len(code) + len(constants) + 2 > 2298:
+        raise ValueError("projection exceeds three data pages")
+    return [len(values), regs[result], *constants, *code]
+
+
+def optimize(entries):
+    circuit = Factor()
+    root = circuit.build(entries)
+    for _ in range(6):
+        circuit, root = rewrite(circuit, root)
+    return circuit, root
+
+
+def compile_map(entries):
+    circuit, root = optimize(entries)
+    return pack(circuit.ops, root)
 
 
 def digest(data):
@@ -328,13 +498,8 @@ def digest(data):
     )
 
 
-def generate(check):
-    """Pin the ordered codehash chain of STOP-prefixed ABI pages.
-
-    The high byte of the ABI offset 32 doubles as STOP. A page carries
-    24,512 payload bytes plus two words under EIP-170.
-    """
-    roots = []
+def entries_by_mode():
+    """Export the exact sparse affine map for each production layout."""
     raw = subprocess.check_output(
         [
             "cargo",
@@ -355,12 +520,26 @@ def generate(check):
     for line in raw.splitlines():
         m, j, r, c, x, v = line.split()
         maps[int(m)][int(r), int(c), int(x), int(j)] = int(v, 16)
-    for m, entries in enumerate(maps):
-        circuit = Circuit()
+    return maps
+
+
+def generate(check):
+    """Pin the ordered codehash chain of STOP-prefixed ABI pages.
+
+    The high byte of the ABI offset 32 doubles as STOP. A page carries
+    24,512 payload bytes plus two words under EIP-170.
+    """
+    roots = []
+    for m, entries in enumerate(entries_by_mode()):
         tiles = {r >> 7 for r, _, _, _ in entries if r >= 28672}
         if tiles != set(range(224, 224 + (708, 769)[m])):
             raise ValueError("unexpected SIMD layout")
-        words = circuit.pack(circuit.build(entries))
+        words = compile_map(entries)
+        # The bounded Lean decoder fixes its trip counts by mode. Reject
+        # drift even when the resulting map would still fit three pages.
+        count, bundles = ((524, 1539), (608, 1820))[m]
+        if words[0] != count or len(words) != 2 + 3 * count // 4 + bundles:
+            raise ValueError("update Stage B decoder dimensions before regenerating")
         data = b"".join(w.to_bytes(32, "big") for w in words)
         path = ROOT / "contracts/src/generated" / ("zk.bin" if m else "nonzk.bin")
         if check:

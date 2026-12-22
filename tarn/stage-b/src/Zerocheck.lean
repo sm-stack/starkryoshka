@@ -14,14 +14,14 @@ def parameters (base : Nat) : Pure Nat := tarn_do
     (0x010000000300000016737461726b72796f73686b612f706172616d732f763100,0,32),
     (32,29,3),(base,0,32),(0x100,27,5)]
 
--- Init with the v3 tag, public statement, inner WHIR schedule and root.
+-- Init with the v4 tag, public statement, inner WHIR schedule and root.
 def start : Pure Nat := Pure.withCall <| tarn_do
   let mode := loadWord 68
   let schedule := choose mode 0x0000000c00000002050400000002120e000000021a18
     0x0000000c00000002040500000002120f000000021a18
   let base ← Pure.keccakPacked [
     (0x010000000800000023737461726b72796f73686b612f73746167652d622f6e31,0,32),
-    (0x372f76332f6d696e692d763200000002,16,16),(mode,31,1),(0x4100,26,6),
+    (0x372f76342f6d696e692d763200000002,16,16),(mode,31,1),(0x4100,26,6),
     (loadWord 100,0,32),(loadWord 132,0,32),(4,28,4),(schedule,10,22),(32,28,4),(loadWord proofAt,0,32)]
   let params ← parameters base
   let t ← Pure.keccakPacked [(initHead,0,32),(initTail,21,11),(params,0,32),

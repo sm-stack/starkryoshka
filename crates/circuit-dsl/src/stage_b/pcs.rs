@@ -30,6 +30,14 @@ fn authenticate<'a>(
         for (w, &v) in s.iter_mut().zip(part) {
             *w += v;
         }
+        // With 11 levels, place the final partial leaf block in tile 11.
+        if bits.len() == 22 && part.len() < 6 {
+            let mut layout = e.layout.get();
+            let (j, _) = layout.query.ok_or(Invalid)?;
+            layout.path_tile = Some(layout.path_start + 12 * j + 11);
+            layout.path_lane = 0;
+            e.layout.set(layout);
+        }
         permute(&mut s);
     }
     let mut digest = [s[0], s[1]];
@@ -37,6 +45,12 @@ fn authenticate<'a>(
         let depth = bits.len() / 2 - 1 - level;
         // Witness the full ordered group. Select the active child using
         // two constrained bits and link it to the preceding digest.
+        let mut layout = e.layout.get();
+        let (j, _) = layout.query.ok_or(Invalid)?;
+        layout.query = Some((j, 32 + 16 * level));
+        layout.path_tile = Some(layout.path_start + 12 * j + level);
+        layout.path_lane = 0;
+        e.layout.set(layout);
         for v in &mut s {
             *v = sibling()?;
         }
@@ -168,6 +182,7 @@ fn linear<'a>(o: &Opening<'a>, low: &[W<'a>], lift: Option<W<'a>>) -> W<'a> {
     let offset = 4096 - MASK + start;
     let mut factor = Fp::PRIMITIVE_ROOT.pow_u64(offset as u64);
     let (low, high) = low.split_at(8);
+    e.band(2817, 255);
     let mut eq = [e.one(); 256];
     for (j, &x) in low.iter().enumerate() {
         for i in 0..1 << j {
@@ -176,16 +191,26 @@ fn linear<'a>(o: &Opening<'a>, low: &[W<'a>], lift: Option<W<'a>>) -> W<'a> {
             eq[i + (1 << j)] = v;
         }
     }
+    e.resume();
     let mut total = e.zero();
     let mut block = e.zero();
     let width = 1 << low.len();
     for (i, &w) in (offset..).zip(&o.weights[start..]) {
+        // Zk allocates an extra product for the lift. Anchor both layouts
+        // at the same 512-slot boundaries as the equality tensor.
+        let (slot, width_per_term) = if lift.is_some() {
+            (2 * i, 2)
+        } else {
+            (i + 4096, 1)
+        };
+        e.band(slot, width_per_term);
         let mut v = w;
         if let Some(r) = lift {
             v *= e.one() - r * (Fp::ONE + factor);
             factor *= Fp::PRIMITIVE_ROOT;
         }
         block += v * eq[i % width];
+        e.resume();
         if i % width == width - 1 {
             let mut weight = e.one();
             for (j, &x) in high.iter().enumerate() {
@@ -222,7 +247,11 @@ fn terminal<'a>(o: &Opening<'a>, beta: W<'a>, coins: &[W<'a>], private: bool) ->
                 prefix[j + 1][1] = prefix[j][1] * lerp(e.one() - low[j], scaled[j], z);
             }
         }
-        for &(n, block) in blocks.iter().rev() {
+        for (slot, &(n, block)) in blocks.iter().rev().enumerate() {
+            if blocks.len() == 27 {
+                let width = if private { 32 } else { 16 };
+                e.band(super::QUERY_BASE + 512 * slot + 416, width);
+            }
             let [mut v, mut u] = prefix[n];
             for (j, &r) in low.iter().enumerate().skip(n) {
                 let high = block >> (j - n) & 1 != 0;
@@ -232,6 +261,7 @@ fn terminal<'a>(o: &Opening<'a>, beta: W<'a>, coins: &[W<'a>], private: bool) ->
                 }
             }
             total = total * beta + if private { lerp(v, -u, coins[0]) } else { v };
+            e.resume();
         }
     };
     let unused = [(8, 27), (10, 7), (14, 1), (15, 1)];
@@ -360,10 +390,12 @@ impl Program {
                 answers[0] = r.field(e)?;
                 t.fields(b"answer", 1, &answers[..1])?;
             } else {
+                e.band(6656, 256);
                 let f = &mut poly[..1 << degree];
                 for v in &mut *f {
                     *v = r.field(e)?;
                 }
+                e.resume();
                 t.fields(b"final", i, f)?;
             }
             let nonce = e.input(Fp::from_u64(u64::from_be_bytes(r.take()?)));
@@ -403,7 +435,12 @@ impl Program {
                 }
                 let bits = &draw[..height];
                 authenticate(root, id, bits, leaf, read)?;
+                e.band(
+                    super::QUERY_BASE + 512 * (e.layout.get().query.ok_or(Invalid)?.0) + 224,
+                    128,
+                );
                 let [x, v] = fold(domain, bits, &coins[begin..used], leaf)?;
+                e.resume();
                 terms[count + j + 1 - i][0] = x;
                 answers[j + 1] = v;
                 e.query(None);
@@ -412,10 +449,14 @@ impl Program {
             let gamma = t.coin(b"gamma", i)?;
             let mut power = gamma;
             for &v in &answers[i..=q] {
+                if count > 0 {
+                    e.band(super::QUERY_BASE + 512 * (count - 1) + 448, 2);
+                }
                 terms[count][1] = power;
                 count += 1;
                 claim += power * v;
                 power *= gamma;
+                e.resume();
             }
             root = next;
         }
@@ -423,7 +464,9 @@ impl Program {
         for (j, c) in (used..).zip(&mut coins[used..]) {
             *c = sumcheck(&mut t, r, j, &mut claim, false)?;
         }
+        e.band(6912, 256);
         let final_eval = mle(&poly[..1 << (coins.len() - used)], &coins[used..]);
+        e.resume();
         let mut check = terminal(o, beta, coins, private);
         for (j, &[mut x, mut w]) in terms[..count].iter().enumerate() {
             let start = if j <= usize::from(p.num_queries[0]) {
@@ -431,12 +474,16 @@ impl Program {
             } else {
                 used
             };
+            if j > 0 {
+                e.band(super::QUERY_BASE + 512 * (j - 1) + 352, 64);
+            }
             for (i, &v) in coins.iter().enumerate().skip(start) {
                 w *= lerp(e.one(), x, v);
                 if i + 1 < coins.len() {
                     x *= x;
                 }
             }
+            e.resume();
             check += w;
         }
         e.equal(check * final_eval, claim);

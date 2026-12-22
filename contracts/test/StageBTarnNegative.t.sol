@@ -27,7 +27,7 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
         // Root, sextic, columns, sumcheck, next root, OOD, both work nonces,
         // both leaf payloads, terminal coefficient and last Merkle sibling.
         uint256 nonce = 2576 + 4 * 48 + 56;
-        uint256 last = proof.length - (mode == 0 ? uint256(277) : 272) * 32 - 15 * 32 * 24 - 8;
+        uint256 last = proof.length - (mode == 0 ? uint256(274) : 276) * 32 - 15 * 32 * 24 - 8;
         uint256[12] memory offsets = [
             uint256(31),
             55,
@@ -100,6 +100,8 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
 
     function testDeploymentPins() external {
         address[] memory pages = this.deployPages(VM.readFileBinary("contracts/src/generated/nonzk.bin"));
+        assert(pages.length == 3);
+        badConfiguration(0, sharedCore, new address[](2));
         badConfiguration(2, sharedCore, pages);
         badConfiguration(1, sharedCore, pages);
         badConfiguration(0, address(facades[0]), pages);

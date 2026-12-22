@@ -32,8 +32,31 @@ Generation and drift checking require Cargo and Foundry's `cast`.
 basis into the two binary maps shared by Rust, Wasm and Solidity and pins
 their ordered page digests in `WrapperParams.sol`. Keep the generated
 maps in the checkout when rebuilding the verifier. The build reports
-the live multiply-add counts per tensor contraction and rejects register
-overflow or excess cost. Run `pytest tests/test_stages.py` here to check
+live and padded multiply-add counts and rejects register or page overflow.
+Run `python -m soundcalc_wrapper.compare_projection` here to compare the
+pure S3-B map with 128-slot and 512-slot tagged S3-A buses on both
+Rust exports. This charges lookup error and terminal batching in the bus
+estimate. Only the smaller bus fits 50.5 KiB at maximum spread. Both
+need more projection operations than S3-B. Add `--families` to measure
+the effect of each wiring band on the pure map. This diagnostic omits one
+band at a time from the cost model, retains the shared S-box template and
+recompiles. The marginal savings overlap.
+
+| Wiring band | NonZk marginal FMAs | Zk marginal FMAs |
+| --- | ---: | ---: |
+| Control | 1,334 | 2,186 |
+| Equality and masks | 458 | 944 |
+| Cubic rounds | 232 | 256 |
+| Powers and bits | 93 | 87 |
+| Checkpoints and terminal | 389 | 560 |
+| Linear functional | 983 | 1,254 |
+| Query bands | 1,861 | 1,714 |
+| Assertions | 422 | 561 |
+| Transcript inputs | 1,062 | 1,230 |
+| Leaf inputs | 567 | 612 |
+| Path inputs | 275 | 309 |
+
+Run `pytest tests/test_stages.py` here to check
 `stages.exact_size` against both production vectors and `stages.calldata`
 against the measured ABI gas floors. Execution gas comes from Foundry.
 

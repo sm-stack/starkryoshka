@@ -7,8 +7,8 @@ pub fn replay(public: PublicInputs) -> Result<(), Box<dyn std::error::Error>> {
     let plain = Policy::new(WrapMode::NonZk);
     let private = Policy::new(WrapMode::Zk);
     for (policy, other, proof, siblings) in [
-        (plain, private, &include_bytes!("nonzk.bin")[..], 277),
-        (private, plain, &include_bytes!("zk.bin")[..], 272),
+        (plain, private, &include_bytes!("nonzk.bin")[..], 274),
+        (private, plain, &include_bytes!("zk.bin")[..], 276),
     ] {
         policy.verify(public, proof)?;
         assert!(other.verify(public, proof).is_err());

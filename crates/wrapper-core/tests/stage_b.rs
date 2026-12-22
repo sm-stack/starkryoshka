@@ -44,13 +44,13 @@ mod prover {
             assert!(trace.witness[end - 512..end].iter().any(|v| *v != Fp::ZERO));
             let c = trace.counts;
             let expected = match mode {
-                WrapMode::NonZk => (101_552, 98_080, 708 * 121, 10_096, 1415),
-                WrapMode::Zk => (112_674, 108_994, 769 * 121, 13_592, 1415),
+                WrapMode::NonZk => (101_618, 98_146, 708 * 121, 10_162, 1415),
+                WrapMode::Zk => (112_740, 109_060, 769 * 121, 13_658, 1415),
             };
             assert_eq!((c.cells, c.rows, c.fifth, c.products, c.bits), expected);
             assert!(c.fifth > SIZE / 2);
             // Slot 0 is the unit, 1..=2 are root limbs and 128 * 224 starts the first S-box tile.
-            for i in [0, 1, 128 * 224, 10752] {
+            for i in [0, 1, 128 * 224, 3072, 6528, 11264, 11264 + 224, 11264 + 352] {
                 trace.witness[i] += Fp::ONE;
                 assert!(trace.columns().is_err());
                 trace.witness[i] -= Fp::ONE;
