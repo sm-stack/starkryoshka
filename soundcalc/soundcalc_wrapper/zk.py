@@ -9,10 +9,16 @@ def zk_dof_requirement(whir, *, c_piop=PIOP_CLAIMS, blinding_dof=None):
     """Count every potentially independent witness response, including folds."""
     integer(c_piop, 0, 2**32 - 1)
     c = whir.config
-    openings = sum(t << k for t, k in zip(c.num_queries, c.folding_factors, strict=True))
+    openings = sum(
+        t << k for t, k in zip(c.num_queries, c.folding_factors, strict=True)
+    )
     fold_messages = (c.constraint_degree - 1) * sum(c.folding_factors)
     final = 1 << whir.log_degrees[-1]
-    required = openings + sum(c.num_ood_samples) + fold_messages + final + c_piop
+    # One Ef observation can expose three independent Fp coordinates.
+    base = c.num_queries[0] << c.folding_factors[0]
+    required = base + 3 * (
+        openings - base + sum(c.num_ood_samples) + fold_messages + final + c_piop
+    )
     integer(required, 1, 2**32 - 1)
     if blinding_dof is not None:
         integer(blinding_dof, 0, 2**32 - 1)

@@ -1,6 +1,6 @@
 use super::{Digest, Domain, Hasher, Keccak256Hasher as K, Transcript, TranscriptError as Error};
 use hex_literal::hex;
-use starkryoshka_field::Fp;
+use starkryoshka_field::{Ef, Fp};
 
 fn init<H: Hasher>() -> Result<Transcript<H>, Error> {
     let mut statement = [0; 65];
@@ -45,47 +45,41 @@ fn ethereum_keccak_and_framing() -> Result<(), Error> {
 
 // Independent preimages packed big-endian and hashed with Foundry's cast keccak.
 #[test]
-fn evm_state_chain_and_retry() -> Result<(), Error> {
+fn evm_state_chain() -> Result<(), Error> {
     let mut t = init::<K>()?;
     assert_eq!(
         t.state(),
-        hex!("e98666601cfbb45103cc8a45a9e1efd5ba39c4cd8649c518882e5b44b26bca81")
+        hex!("4b7909d64c447fd46c2694848c33af2bc8c523849e03e0be385b7295908e0ee9")
     );
     t.absorb_fields(b"vals", 42, &[Fp::ONE, Fp::TWO])?;
     assert_eq!(
         t.state(),
-        hex!("75a711b13563bd9fbabb5528c0504af3fc66e628f3bc80d220cbd71bfd7a3012")
+        hex!("aa8c80c4a515a24205c067813e7940448d7b3f81837d98cac422c8bad3867358")
     );
-    let rejected = t.draw(b"field", 1, 0, 0)?;
-    assert_eq!(
-        rejected,
-        hex!("728220ecf895f24ef6bf80427184043d650f83ece9e9a318278b84acd82d4a3f")
-    );
-    assert_eq!(Fp::from_transcript_sample(&rejected), None);
     let value = t.challenge_field(b"field", 1)?;
     assert_eq!(
         value.to_be_bytes(),
-        hex!("3ce6f7b28c147deaef1586d64f04360dda28363e4719d436")
+        hex!("502846a4f6d1fd79c78b3ae22cc956c50ebd2d0f9b74b08d")
     );
     assert_eq!(
         t.state(),
-        hex!("bce6f7b28c147deaef1586d64f04360dda28363e4719d436d5da2a07c4a5518e")
+        hex!("502846a4f6d1fd79c78b3ae22cc956c50ebd2d0f9b74b08dd6d1769e871a6d34")
     );
     t.verify_grinding(3, 0, 0x0102_0304_0506_0708)?;
     assert_eq!(
         t.state(),
-        hex!("b9c6b49ef3251f31b7fb80a70c0277fd2b4873aac1a902ba1eca67b98fa0a633")
+        hex!("d290ad1c45d3bac2c30f9bfcbb688175ead78ca1a3ffcb6dc493e908290caa44")
     );
     let mut indices = [0; 5];
     t.challenge_indices(b"idx", 3, 13, &mut indices)?;
-    assert_eq!(indices, [6442, 2196, 2286, 7129, 2302]);
+    assert_eq!(indices, [805, 3902, 2965, 5365, 1396]);
     assert_eq!(
         t.state(),
-        hex!("47f245df453a82eb09cbc6e268980c809062b0582237e43b518ac348e1b53668")
+        hex!("2ba7ab0c8854a1f8acd5ad08a8eae1e6ec895c14129b38e68f8e5a3d9b34c3cb")
     );
     assert_eq!(
         t.challenge_bytes(b"end", 4)?,
-        hex!("c20ea1b5f5a7971329d5648cb38998f8121ea339a31531af8e1f8ba2dbd27256")
+        hex!("79b74176c54ef626bd19c4364b5b2c1215c4af25c869448c540cd35d002e46df")
     );
     Ok(())
 }
@@ -98,10 +92,10 @@ fn convenience_messages_are_single_parts() -> Result<(), Error> {
     b.absorb(b"one", 0, &Fp::ONE.to_be_bytes())?;
     a.absorb_digest(b"d", 1, &[7; 32])?;
     b.absorb(b"d", 1, &[7; 32])?;
-    a.absorb_fields(b"empty", 2, &[])?;
+    a.absorb_fields(b"empty", 2, &[] as &[Fp])?;
     b.absorb(b"empty", 2, &[])?;
     a.absorb_fields(b"many", 3, &[Fp::ZERO; 20])?;
-    b.absorb(b"many", 3, &[0; 480])?;
+    b.absorb(b"many", 3, &[0; 160])?;
     assert_eq!(a.challenge_field(b"c", 4)?, b.challenge_field(b"c", 4)?);
     assert_eq!(a.state(), b.state());
     Ok(())
@@ -118,7 +112,7 @@ impl Hasher for LastByte {
     }
     fn finalize(self) -> Digest {
         let mut digest = [0; 32];
-        digest[23] = self.0;
+        digest[7] = self.0;
         digest
     }
 }
@@ -126,14 +120,14 @@ impl Hasher for LastByte {
 #[test]
 fn alternate_suite_filter_and_exact_difficulty() -> Result<(), Error> {
     let mut t = init::<LastByte>()?;
-    let x = t.challenge_field_with_filter(b"oods", 1, |x| x != Fp::ZERO && x != Fp::ONE)?;
-    assert_eq!(x, Fp::TWO);
-    assert_eq!(t.state()[23], 2);
+    let x = t.challenge_field_with_filter(b"oods", 1, |x| x != Ef::ZERO && x != Ef::ONE)?;
+    assert_eq!(x, Ef::from_base(Fp::TWO));
+    assert_eq!(t.state()[7], 2);
     let before = t.state();
-    assert_eq!(t.verify_grinding(1, 192, 1), Err(Error::InvalidNonce));
+    assert_eq!(t.verify_grinding(1, 64, 1), Err(Error::InvalidNonce));
     assert_eq!(t.state(), before);
-    t.verify_grinding(1, 191, 1)?;
-    assert_eq!(t.state()[23], 1);
+    t.verify_grinding(1, 63, 1)?;
+    assert_eq!(t.state()[7], 1);
     t.verify_grinding(1, 256, 0)?;
     assert_eq!(t.state(), [0; 32]);
     Ok(())
@@ -182,14 +176,14 @@ fn evm_grinding_threshold_and_round_binding() -> Result<(), Error> {
     // First 8-bit nonce for this state and round, checked with cast keccak.
     let mut t = init::<K>()?;
     let before = t.state();
-    assert_eq!(t.verify_grinding(7, 8, 235), Err(Error::InvalidNonce));
-    assert_eq!(t.verify_grinding(8, 8, 236), Err(Error::InvalidNonce));
-    assert_eq!(t.verify_grinding(7, 12, 236), Err(Error::InvalidNonce));
+    assert_eq!(t.verify_grinding(7, 8, 897), Err(Error::InvalidNonce));
+    assert_eq!(t.verify_grinding(8, 8, 898), Err(Error::InvalidNonce));
+    assert_eq!(t.verify_grinding(7, 9, 898), Err(Error::InvalidNonce));
     assert_eq!(t.state(), before);
-    t.verify_grinding(7, 11, 236)?;
+    t.verify_grinding(7, 8, 898)?;
     assert_eq!(
         t.state(),
-        hex!("0012caf0067212c52ce4186c297612223708a1437a9ee9433a8e06db84a046e7")
+        hex!("00d212a94540c23bc89879920c5b126a5d6aba8c575ec9f4104f9e93b0497afd")
     );
     Ok(())
 }
@@ -215,7 +209,7 @@ fn grinding_binds_queries() -> Result<(), Error> {
         let mut verifier = init::<K>()?;
         let nonce = prover.grind(7, bits)?;
         if bits == 8 {
-            assert_eq!(nonce, 236);
+            assert_eq!(nonce, 898);
         }
         if bits == 0 {
             assert_eq!(nonce, 0);
@@ -236,5 +230,65 @@ fn grinding_binds_queries() -> Result<(), Error> {
     }
     let mut t = init::<K>()?;
     assert_eq!(t.grind(0, 257), Err(Error::InvalidDifficulty));
+    Ok(())
+}
+
+#[derive(Default)]
+struct RejectFirst(u8);
+impl Hasher for RejectFirst {
+    fn update(&mut self, bytes: &[u8]) {
+        if let Some(&x) = bytes.last() {
+            self.0 = x;
+        }
+    }
+    fn finalize(self) -> Digest {
+        let mut digest = [0; 32];
+        if self.0 == 0 {
+            digest[8..16].copy_from_slice(&starkryoshka_field::MODULUS.to_be_bytes());
+        }
+        digest[23] = self.0;
+        digest
+    }
+}
+#[test]
+fn retry_and_cubic_encoding() -> Result<(), Error> {
+    let mut channel = init::<RejectFirst>()?;
+    assert_eq!(
+        channel.challenge_field(b"c", 0)?,
+        Ef([Fp::ZERO, Fp::ZERO, Fp::ONE])
+    );
+    assert_eq!(channel.state()[23], 1);
+    let mut a = init::<K>()?;
+    let mut b = init::<K>()?;
+    let x = Ef([Fp::ONE, Fp::TWO, Fp::MINUS_ONE]);
+    a.absorb_field(b"cubic", 1, x)?;
+    b.absorb(b"cubic", 1, &x.to_be_bytes())?;
+    assert_eq!(a.state(), b.state());
+    Ok(())
+}
+
+#[test]
+fn algebraic_frames() -> Result<(), Error> {
+    use crate::{
+        poseidon2::{StageATranscript, decode, encode},
+        protocol::Coins,
+    };
+    let mut a = StageATranscript::new(u64::MAX);
+    let mut b = a.clone();
+    let x = Ef([Fp::ONE, Fp::TWO, Fp::MINUS_ONE]);
+    a.absorb_base_fields(b"w", 2, &x.0)?;
+    b.absorb_fields(b"w", 2, &[x])?;
+    assert_ne!(a.state(), b.state());
+    let mut bytes = encode(a.state());
+    assert_eq!(decode(&bytes), Some(a.state()));
+    bytes[24..].copy_from_slice(&starkryoshka_field::MODULUS.to_be_bytes());
+    assert_eq!(decode(&bytes), None);
+    let mut coins = [Ef::ZERO; 5];
+    a.challenge_fields(b"round", 2, &mut coins)?;
+    assert_ne!(coins[0], coins[4]);
+    let mut other = a.clone();
+    a.verify_grinding(1, 0, 0)?;
+    other.verify_grinding(1, 0, starkryoshka_field::MODULUS)?;
+    assert_ne!(a.state(), other.state());
     Ok(())
 }

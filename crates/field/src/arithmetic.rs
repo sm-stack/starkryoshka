@@ -1,187 +1,140 @@
-//! Radix 2^64 arithmetic. Limb arrays are always least significant first.
-
-use crate::{MODULUS_LIMBS, Proth191};
-use core::iter::{Product, Sum};
+use super::{Ef, Fp, MODULUS};
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
-#[cfg(feature = "metrics")]
-std::thread_local! { static PRODUCTS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)}; }
-
-type Limbs = [u64; 3];
-
-#[inline]
-fn add([lhs0, lhs1, lhs2]: Limbs, [rhs0, rhs1, rhs2]: Limbs) -> Limbs {
-    let (lo, carry) = lhs0.overflowing_add(rhs0);
-    let (mid, carry) = lhs1.carrying_add(rhs1, carry);
-    let (hi, _) = lhs2.carrying_add(rhs2, carry);
-    [lo, mid, hi]
-}
-
-#[inline]
-pub(super) fn subtract([lhs0, lhs1, lhs2]: Limbs, [rhs0, rhs1, rhs2]: Limbs) -> (Limbs, bool) {
-    let (lo, borrow) = lhs0.overflowing_sub(rhs0);
-    let (mid, borrow) = lhs1.borrowing_sub(rhs1, borrow);
-    let (hi, borrow) = lhs2.borrowing_sub(rhs2, borrow);
-    ([lo, mid, hi], borrow)
-}
-
-/// Requires x < 2p. Select the original value on underflow.
-#[inline]
-fn sub_if_ge_modulus(x: Limbs) -> Limbs {
-    let (diff, borrow) = subtract(x, MODULUS_LIMBS);
-    let mask = 0u64.wrapping_sub(u64::from(borrow));
-    core::array::from_fn(|i| (x[i] & mask) | (diff[i] & !mask))
-}
-
-/// Cancel one low limb. The previous step's overflow belongs at this
-/// window's fourth limb, so no carry chain across the untouched suffix is needed.
-#[inline]
-fn cancel([t0, t1, t2]: Limbs, t3: u64, overflow: bool) -> (Limbs, bool) {
-    let q = t0.wrapping_neg();
-    // q * (3 << 61) = (q << 61) + (q << 62) in two limbs.
-    let (low, carry) = (q << 61).overflowing_add(q << 62);
-    let high = (q >> 3) + (q >> 2) + u64::from(carry) + u64::from(overflow);
-    // t0 + q is either zero or exactly 2^64. The middle modulus limb is zero.
-    let (t1, carry) = t1.overflowing_add(u64::from(t0 != 0));
-    let (t2, carry) = t2.carrying_add(low, carry);
-    let (t3, carry) = t3.carrying_add(high, carry);
-    ([t1, t2, t3], carry)
-}
-
-/// REDC for 0 <= t < pR. Since t + qp < 2pR < R^2 for q < R,
-/// the last carry is zero and a single conditional subtraction suffices.
-#[inline]
-pub(super) fn reduce([t0, t1, t2, t3, t4, t5]: [u64; 6]) -> Limbs {
-    let (t, carry) = cancel([t0, t1, t2], t3, false);
-    let (t, carry) = cancel(t, t4, carry);
-    let (t, _) = cancel(t, t5, carry);
-    sub_if_ge_modulus(t)
-}
-
-/// Three rows of three widening products with fused accumulation.
-#[inline]
-pub(super) fn multiply([lhs0, lhs1, lhs2]: Limbs, [rhs0, rhs1, rhs2]: Limbs) -> Limbs {
-    let (t0, carry) = lhs0.carrying_mul(rhs0, 0);
-    let (t1, carry) = lhs0.carrying_mul(rhs1, carry);
-    let (t2, t3) = lhs0.carrying_mul(rhs2, carry);
-
-    let (t1, carry) = lhs1.carrying_mul(rhs0, t1);
-    let (t2, carry) = lhs1.carrying_mul_add(rhs1, t2, carry);
-    let (t3, t4) = lhs1.carrying_mul_add(rhs2, t3, carry);
-
-    let (t2, carry) = lhs2.carrying_mul(rhs0, t2);
-    let (t3, carry) = lhs2.carrying_mul_add(rhs1, t3, carry);
-    let (t4, t5) = lhs2.carrying_mul_add(rhs2, t4, carry);
-    reduce([t0, t1, t2, t3, t4, t5])
-}
-
-impl Proth191 {
-    /// Thread-local product and square count, excluding encoding conversions.
-    #[cfg(feature = "metrics")]
+// 2^64 = epsilon and 2^96 = -1 in Fp.
+const EPSILON: u64 = 0xffff_ffff;
+impl Fp {
+    /// Reduce a machine word.
     #[must_use]
-    pub fn products() -> u64 {
-        PRODUCTS.get()
+    pub const fn from_u64(x: u64) -> Self {
+        Self(if x >= MODULUS { x - MODULUS } else { x })
     }
-
-    /// Double this element modulo p.
-    #[inline]
-    pub fn double(&self) -> Self {
-        *self + *self
+    /// Canonical unsigned representative.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
     }
-
-    /// Square using three off-diagonal and three diagonal products.
-    #[inline]
-    pub fn square(&self) -> Self {
-        #[cfg(feature = "metrics")]
-        PRODUCTS.set(PRODUCTS.get().wrapping_add(1));
+    /// Reduce a double-width product without division.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Extract the low word of the product"
+    )]
+    pub fn from_u128(x: u128) -> Self {
+        let hi = (x >> 64) as u64;
+        let (lo, borrow) = (x as u64).overflowing_sub(hi >> 32);
+        let adjusted = lo - u64::from(borrow) * EPSILON;
+        Self::from_u64(adjusted) + Self((hi & EPSILON) * EPSILON)
+    }
+}
+impl Add for Fp {
+    type Output = Self;
+    fn add(self, r: Self) -> Self {
+        let (x, carry) = self.0.overflowing_add(r.0);
+        if carry {
+            Self(x + EPSILON)
+        } else {
+            Self::from_u64(x)
+        }
+    }
+}
+impl Sub for Fp {
+    type Output = Self;
+    fn sub(self, r: Self) -> Self {
+        let (x, borrow) = self.0.overflowing_sub(r.0);
+        Self(x - u64::from(borrow) * EPSILON)
+    }
+}
+impl Mul for Fp {
+    type Output = Self;
+    fn mul(self, r: Self) -> Self {
+        Self::from_u128(u128::from(self.0) * u128::from(r.0))
+    }
+}
+impl Add for Ef {
+    type Output = Self;
+    fn add(self, r: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] + r.0[i]))
+    }
+}
+impl Sub for Ef {
+    type Output = Self;
+    fn sub(self, r: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] - r.0[i]))
+    }
+}
+impl Mul for Ef {
+    type Output = Self;
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "Standard cubic coefficient notation"
+    )]
+    fn mul(self, r: Self) -> Self {
         let [a, b, c] = self.0;
-        // First form ab + ac B + bc B², B = 2^64. The top bit of x4
-        // is clear because c < 2^63. Double before adding the diagonal.
-        let (x1, carry) = a.carrying_mul(b, 0);
-        let (x2, carry) = a.carrying_mul(c, carry);
-        let (x3, x4) = b.carrying_mul(c, carry);
-        let (t0, t1) = a.carrying_mul(a, 0);
-        let (t1, carry) = t1.overflowing_add(x1 << 1);
-        let (t2, t3) = b.carrying_mul_add(b, (x2 << 1) | (x1 >> 63), u64::from(carry));
-        let (t3, carry) = t3.overflowing_add((x3 << 1) | (x2 >> 63));
-        let (t4, t5) = c.carrying_mul_add(c, (x4 << 1) | (x3 >> 63), u64::from(carry));
-        Self(reduce([t0, t1, t2, t3, t4, t5]))
+        let [d, e, f] = r.0;
+        let (ad, be, cf) = (a * d, b * e, c * f);
+        let t1 = (a + b) * (d + e) - ad - be;
+        let t2 = (a + c) * (d + f) - ad - cf + be;
+        let t3 = (b + c) * (e + f) - be - cf;
+        Self([ad + t3, t1 + t3 + cf, t2 + cf])
     }
 }
-
-impl Add for Proth191 {
-    type Output = Self;
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        // The spare bit guarantees the sum fits in three limbs.
-        Self(sub_if_ge_modulus(add(self.0, rhs.0)))
+impl From<Fp> for Ef {
+    fn from(x: Fp) -> Self {
+        Self::from_base(x)
     }
 }
-
-impl Sub for Proth191 {
+impl Add<Fp> for Ef {
     type Output = Self;
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        let (diff, borrow) = subtract(self.0, rhs.0);
-        let mask = 0u64.wrapping_sub(u64::from(borrow));
-        Self(add(diff, [mask & 1, 0, mask & MODULUS_LIMBS[2]]))
+    fn add(mut self, r: Fp) -> Self {
+        self.0[0] += r;
+        self
     }
 }
-
-impl Neg for Proth191 {
+impl Sub<Fp> for Ef {
     type Output = Self;
-    #[inline]
+    fn sub(mut self, r: Fp) -> Self {
+        self.0[0] -= r;
+        self
+    }
+}
+impl Mul<Fp> for Ef {
+    type Output = Self;
+    fn mul(self, r: Fp) -> Self {
+        Self(self.0.map(|x| x * r))
+    }
+}
+macro_rules! assign {
+    ($t:ty,$r:ty) => {
+        impl AddAssign<$r> for $t {
+            fn add_assign(&mut self, r: $r) {
+                *self = *self + r;
+            }
+        }
+        impl SubAssign<$r> for $t {
+            fn sub_assign(&mut self, r: $r) {
+                *self = *self - r;
+            }
+        }
+        impl MulAssign<$r> for $t {
+            fn mul_assign(&mut self, r: $r) {
+                *self = *self * r;
+            }
+        }
+    };
+}
+assign!(Fp, Fp);
+assign!(Ef, Ef);
+assign!(Ef, Fp);
+impl Neg for Fp {
+    type Output = Self;
     fn neg(self) -> Self {
         Self::ZERO - self
     }
 }
-
-impl Mul for Proth191 {
+impl Neg for Ef {
     type Output = Self;
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        #[cfg(feature = "metrics")]
-        PRODUCTS.set(PRODUCTS.get().wrapping_add(1));
-        Self(multiply(self.0, rhs.0))
-    }
-}
-
-impl AddAssign for Proth191 {
-    #[inline]
-    fn add_assign(&mut self, rhs: Self) {
-        *self = *self + rhs;
-    }
-}
-impl SubAssign for Proth191 {
-    #[inline]
-    fn sub_assign(&mut self, rhs: Self) {
-        *self = *self - rhs;
-    }
-}
-impl MulAssign for Proth191 {
-    #[inline]
-    fn mul_assign(&mut self, rhs: Self) {
-        *self = *self * rhs;
-    }
-}
-
-impl Sum for Proth191 {
-    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.fold(Self::ZERO, Add::add)
-    }
-}
-impl Product for Proth191 {
-    fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.fold(Self::ONE, Mul::mul)
-    }
-}
-impl<'a> Sum<&'a Self> for Proth191 {
-    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
-        iter.copied().sum()
-    }
-}
-impl<'a> Product<&'a Self> for Proth191 {
-    fn product<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
-        iter.copied().product()
+    fn neg(self) -> Self {
+        Self::ZERO - self
     }
 }

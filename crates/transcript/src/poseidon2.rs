@@ -3,111 +3,106 @@ use crate::{
     TranscriptError,
     protocol::{Coins, Suite},
 };
-use starkryoshka_field::{Fp, poseidon2_keys::ROUND_KEYS};
+use starkryoshka_field::{
+    Ef, Fp, MODULUS,
+    poseidon2_keys::{DIAG_12, DIAG_16, KEYS_12, KEYS_16},
+};
 
-/// Two full field elements, serialized as two canonical 24-byte words.
-pub type Digest = [Fp; 2];
-/// Width-eight Poseidon2 with four full rounds on each side.
+/// Four canonical base elements.
+pub type Digest = [Fp; 4];
+/// Goldilocks Poseidon2.
 pub struct Poseidon2;
-/// Number of partial rounds after the security margin.
-pub const PARTIAL: usize = 57;
-/// Degree-five gates per permutation.
-pub const SBOXES: usize = 64 + PARTIAL;
+/// Number of partial rounds.
+pub const PARTIAL: usize = 22;
+/// Seventh powers per width-16 permutation.
+pub const SBOXES: usize = 128 + PARTIAL;
+/// Number of rate lanes.
+pub const RATE: usize = 12;
 
-fn fifth(x: Fp) -> Fp {
-    x.square().square() * x
-}
-
-trait Double: Copy + core::ops::Add<Output = Self> {
-    fn double(self) -> Self {
-        self + self
-    }
-}
-impl<T: Copy + core::ops::Add<Output = T>> Double for T {}
-fn external<T: Copy + core::ops::Add<Output = T>>(state: &mut [T; 8]) {
+fn external<T: Copy + core::ops::Add<Output = T>, const N: usize>(state: &mut [T; N]) {
     for block in state.as_chunks_mut::<4>().0 {
-        let [x, y, z, w] = *block;
-        let xy = x + y;
-        let zw = z + w;
-        let lane1 = xy.double().double() + zw + y.double();
-        let lane3 = zw.double().double() + xy + w.double();
-        *block = [
-            lane1 + xy + w.double(),
-            lane1,
-            lane3 + zw + y.double(),
-            lane3,
-        ];
+        let [a, b, c, d] = *block;
+        let ab = a + b;
+        let cd = c + d;
+        let sum = ab + cd;
+        *block = [sum + b + ab, sum + b + c + c, sum + d + cd, sum + d + a + a];
     }
     for j in 0..4 {
-        let sum = state[j] + state[j + 4];
-        state[j] = state[j] + sum;
-        state[j + 4] = state[j + 4] + sum;
+        let sum = state[j + 4..]
+            .iter()
+            .step_by(4)
+            .fold(state[j], |x, &y| x + y);
+        for x in state[j..].iter_mut().step_by(4) {
+            *x = *x + sum;
+        }
     }
 }
-
-fn internal<T: Copy + core::ops::Add<Output = T>>(s: &mut [T; 8]) {
-    let sum = s[1..].iter().fold(s[0], |x, &y| x + y);
-    let [lane0, lane1, lane2, lane3, lane4, lane5, lane6, lane7] = *s;
-    *s = [
-        lane0 + sum,
-        lane1.double() + sum,
-        lane2.double() + lane2 + sum,
-        lane3.double().double() + sum,
-        lane4.double().double() + lane4 + sum,
-        (lane5.double() + lane5).double() + sum,
-        lane6.double().double().double() + sum,
-        lane7.double().double().double().double() + sum,
-    ];
-}
-
-impl Poseidon2 {
-    /// Apply the initial diffusion and all 65 rounds in place.
-    pub fn permute(s: &mut [Fp; 8]) {
-        #[cfg(feature = "metrics")]
-        PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(1));
-        Self::rounds(s, |x, k| fifth(x + k));
-    }
-    /// Apply the same diffusion and round constants to native or circuit wires.
-    /// The callback must compute the fifth power of the sum of its inputs.
-    pub fn rounds<T: Copy + core::ops::Add<Output = T>>(
-        s: &mut [T; 8],
-        mut sbox: impl FnMut(T, Fp) -> T,
-    ) {
-        external(s);
-        for (i, keys) in [&ROUND_KEYS[..32], &ROUND_KEYS[32 + PARTIAL..]]
-            .into_iter()
-            .enumerate()
-        {
-            if i == 1 {
-                for &k in &ROUND_KEYS[32..32 + PARTIAL] {
-                    s[0] = sbox(s[0], k);
-                    internal(s);
-                }
+fn rounds<T: Copy + core::ops::Add<Output = T> + core::ops::Mul<Fp, Output = T>, const N: usize>(
+    s: &mut [T; N],
+    keys: &[Fp],
+    diag: &[Fp; N],
+    mut sbox: impl FnMut(T, Fp) -> T,
+) {
+    external(s);
+    for (i, &key) in keys.iter().enumerate() {
+        if (4 * N..4 * N + PARTIAL).contains(&i) {
+            s[0] = sbox(s[0], key);
+            let sum = s[1..].iter().fold(s[0], |x, &y| x + y);
+            for (x, &d) in s.iter_mut().zip(diag) {
+                *x = sum + *x * d;
             }
-            for row in keys.as_chunks::<8>().0 {
-                for (x, &k) in s.iter_mut().zip(row) {
-                    *x = sbox(*x, k);
-                }
+        } else {
+            let j = if i < 4 * N { i } else { i - PARTIAL } % N;
+            s[j] = sbox(s[j], key);
+            if j == N - 1 {
                 external(s);
             }
         }
     }
 }
+fn seventh(x: Fp, k: Fp) -> Fp {
+    let a = x + k;
+    let b = a.square();
+    b.square() * b * a
+}
+impl Poseidon2 {
+    /// Stage A permutation.
+    pub fn permute(s: &mut [Fp; 16]) {
+        #[cfg(feature = "metrics")]
+        PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(1));
+        Self::rounds(s, seventh);
+    }
+    /// Application permutation with eight rate lanes.
+    pub fn permute12(s: &mut [Fp; 12]) {
+        rounds(s, &KEYS_12, &DIAG_12, seventh);
+    }
+    /// Apply linear layers to circuit wires, delegating (x+k)^7 to the caller.
+    pub fn rounds<T: Copy + core::ops::Add<Output = T> + core::ops::Mul<Fp, Output = T>>(
+        s: &mut [T; 16],
+        sbox: impl FnMut(T, Fp) -> T,
+    ) {
+        rounds(s, &KEYS_16, &DIAG_16, sbox);
+    }
+}
 
 /// Encode a full Stage A commitment.
 #[must_use]
-pub fn encode(root: Digest) -> [u8; 48] {
-    let mut out = [0; 48];
-    for (part, x) in out.as_chunks_mut::<24>().0.iter_mut().zip(root) {
+pub fn encode(root: Digest) -> [u8; 32] {
+    let mut out = [0; 32];
+    for (part, x) in out.as_chunks_mut::<8>().0.iter_mut().zip(root) {
         *part = x.to_be_bytes();
     }
     out
 }
-/// Reject a noncanonical word in either lane.
+/// Reject a noncanonical word in any lane.
 #[must_use]
-pub fn decode(bytes: &[u8; 48]) -> Option<Digest> {
-    let parts = bytes.as_chunks::<24>().0;
-    Some([Fp::from_be_bytes(&parts[0])?, Fp::from_be_bytes(&parts[1])?])
+pub fn decode(bytes: &[u8; 32]) -> Option<Digest> {
+    let parts = bytes.as_chunks::<8>().0;
+    let mut d = [Fp::ZERO; 4];
+    for (x, p) in d.iter_mut().zip(parts) {
+        *x = Fp::from_be_bytes(p)?;
+    }
+    Some(d)
 }
 
 #[cfg(feature = "metrics")]
@@ -121,75 +116,77 @@ pub fn permutations() -> u64 {
 }
 type Result<T> = core::result::Result<T, TranscriptError>;
 
-/// Duplex state. Lanes six and seven are reserved for capacity.
+/// Duplex state. Lanes 12 through 15 are reserved for capacity.
 #[derive(Clone)]
 pub struct StageATranscript {
-    state: [Fp; 8],
+    state: [Fp; 16],
     cursor: usize,
 }
 
 fn packed(bytes: &[u8]) -> Fp {
-    let mut word = [0; 16];
-    word[..bytes.len()].copy_from_slice(bytes);
-    Fp::from_u128(u128::from_be_bytes(word))
+    let mut word = [0; 8];
+    word[1..=bytes.len()].copy_from_slice(bytes);
+    Fp::from_u64(u64::from_be_bytes(word))
 }
 
-// For 1..=63 bits the threshold floor(p / 2^bits) is a multiple
-// of 2^64. Compare the top two limbs, including across the limb boundary.
 fn meets_work(x: Fp, bits: u32) -> bool {
-    let [_, mid, hi] = x.to_canonical_limbs();
-    let top = (u128::from(hi) << 64) | u128::from(mid);
-    bits == 0 || top < (3u128 << (125 - bits))
+    x.as_u64() < (MODULUS >> bits)
 }
 
 impl StageATranscript {
     /// Start a new Stage A session with a protocol-specific domain.
     #[must_use]
     pub fn new(domain: u64) -> Self {
-        let mut state = [Fp::ZERO; 8];
-        state[6] = Fp::from_u64(0x5354_4147_4541_0001);
-        state[7] = Fp::from_u64(domain);
+        let mut state = [Fp::ZERO; 16];
+        state[12] = Fp::from_u64(0x5354_4147_4541_0002);
+        state[13] = Fp::from_u64(domain >> 32);
+        state[14] = Fp::from_u64(domain & 0xffff_ffff);
         Self { state, cursor: 0 }
+    }
+    /// Bind an explicit vector of base elements.
+    /// # Errors
+    /// Rejects oversized frames.
+    pub fn absorb_base_fields(&mut self, label: &[u8], round: u32, values: &[Fp]) -> Result<()> {
+        self.frame(0x22, label, round, values.len())?;
+        for &x in values {
+            self.push(x);
+        }
+        Ok(())
     }
     fn flush(&mut self) {
         Poseidon2::permute(&mut self.state);
         self.cursor = 0;
     }
     fn push(&mut self, x: Fp) {
-        if self.cursor == 6 {
+        if self.cursor == RATE {
             self.flush();
         }
         self.state[self.cursor] += x;
         self.cursor += 1;
     }
-    // All protocol labels are at most 15 bytes. Include their lengths, the
-    // operation, message length and round in one injective 191-bit header.
+    // The first word binds operation, label length and round. The second binds length.
     fn frame(&mut self, op: u8, label: &[u8], round: u32, len: usize) -> Result<()> {
-        self.push(Self::header(op, label, round, len)?);
-        Ok(())
-    }
-    /// Encode an injective framing word for the circuit and native transcript.
-    /// # Errors
-    /// Rejects a label or length that exceeds its slot.
-    pub fn header(op: u8, label: &[u8], round: u32, len: usize) -> Result<Fp> {
         if label.len() > 15 {
             return Err(TranscriptError::FrameOverflow);
         }
-        let mut word = [0; 24];
-        word[0] = op;
-        word[1..5].copy_from_slice(&round.to_be_bytes());
-        word[5..9].copy_from_slice(&crate::size(len)?.to_be_bytes());
-        word[9..9 + label.len()].copy_from_slice(label);
-        word[0] |= u8::try_from(label.len()).map_err(|_| TranscriptError::FrameOverflow)?;
-        Fp::from_be_bytes(&word).ok_or(TranscriptError::FrameOverflow)
+        let len = crate::size(len)?;
+        self.push(Fp::from_u64(
+            (u64::from(op) << 40) | ((label.len() as u64) << 32) | u64::from(round),
+        ));
+        self.push(Fp::from_u64(len.into()));
+        for part in label.chunks(7) {
+            self.push(packed(part));
+        }
+        Ok(())
     }
     fn squeeze(&mut self) {
-        self.state[6] += Fp::from_u64(self.cursor as u64 + 1);
+        self.state[12] += Fp::from_u64(self.cursor as u64 + 1);
         self.flush();
     }
     fn trial(&self, nonce: u64, bits: u32) -> Option<Self> {
         let mut t = self.clone();
-        t.push(Fp::from_u64(nonce));
+        t.push(Fp::from_u64(nonce >> 32));
+        t.push(Fp::from_u64(nonce & 0xffff_ffff));
         t.squeeze();
         meets_work(t.state[0], bits).then_some(t)
     }
@@ -199,7 +196,7 @@ impl StageATranscript {
         }
         let mut t = self.clone();
         t.frame(0x40, b"grind", round, bits as usize)?;
-        if t.cursor == 6 {
+        if t.cursor == RATE {
             t.flush();
         }
         Ok(t)
@@ -207,9 +204,13 @@ impl StageATranscript {
 }
 
 impl Suite for Poseidon2 {
+    const COMPACT: bool = true;
     type Digest = Digest;
     type Channel = StageATranscript;
     fn session(mode: u8, base: Digest, kind: &[u8]) -> Result<StageATranscript> {
+        if mode > 1 {
+            return Err(TranscriptError::InvalidMode);
+        }
         let mut t = StageATranscript::new(1);
         t.absorb(kind, 0, &[mode])?;
         t.absorb_digest(b"context", 0, &base)?;
@@ -221,43 +222,51 @@ impl Coins for StageATranscript {
     type Digest = Digest;
     fn state(&self) -> Digest {
         let mut t = self.clone();
-        t.state[7] += Fp::ONE;
+        t.state[15] += Fp::ONE;
         t.squeeze();
-        [t.state[0], t.state[1]]
+        core::array::from_fn(|i| t.state[i])
     }
     fn absorb(&mut self, label: &[u8], round: u32, bytes: &[u8]) -> Result<()> {
         self.frame(0x10, label, round, bytes.len())?;
-        for part in bytes.chunks(16) {
+        for part in bytes.chunks(7) {
             self.push(packed(part));
         }
         Ok(())
     }
-    fn absorb_fields(&mut self, label: &[u8], round: u32, values: &[Fp]) -> Result<()> {
+    fn absorb_fields(&mut self, label: &[u8], round: u32, values: &[Ef]) -> Result<()> {
+        self.frame(0x21, label, round, values.len())?;
+        for x in values {
+            for c in x.0 {
+                self.push(c);
+            }
+        }
+        Ok(())
+    }
+    fn absorb_digest(&mut self, label: &[u8], round: u32, values: &Digest) -> Result<()> {
         self.frame(0x20, label, round, values.len())?;
         for &x in values {
             self.push(x);
         }
         Ok(())
     }
-    fn absorb_digest(&mut self, label: &[u8], round: u32, d: &Digest) -> Result<()> {
-        self.absorb_fields(label, round, d)
-    }
-    fn challenge_fields(&mut self, label: &[u8], round: u32, out: &mut [Fp]) -> Result<()> {
+    fn challenge_fields(&mut self, label: &[u8], round: u32, out: &mut [Ef]) -> Result<()> {
         self.frame(0x30, label, round, out.len())?;
-        for part in out.chunks_mut(6) {
+        for part in out.chunks_mut(4) {
             self.squeeze();
-            part.copy_from_slice(&self.state[..part.len()]);
+            for (x, cs) in part.iter_mut().zip(self.state.as_chunks::<3>().0) {
+                *x = Ef(*cs);
+            }
         }
         Ok(())
     }
-    fn challenge_field_with_filter<F: Fn(Fp) -> bool>(
+    fn challenge_field_with_filter<F: Fn(Ef) -> bool>(
         &mut self,
         label: &[u8],
         round: u32,
         accept: F,
-    ) -> Result<Fp> {
+    ) -> Result<Ef> {
         for _ in 0..=u32::MAX {
-            let mut out = [Fp::ZERO];
+            let mut out = [Ef::ZERO];
             self.challenge_fields(label, round, &mut out)?;
             if accept(out[0]) {
                 return Ok(out[0]);
@@ -277,19 +286,20 @@ impl Coins for StageATranscript {
         }
         self.frame(0x50, label, round, out.len())?;
         self.push(Fp::from_u64(width.into()));
-        let count = 189 / width.max(1);
-        for chunk in out.chunks_mut(count as usize) {
-            let sample =
-                self.challenge_field_with_filter(b"bits", round, |x| x != Fp::MINUS_ONE)?;
-            let mut limbs = sample.to_canonical_limbs();
-            for v in chunk {
-                *v = limbs[0] & ((1 << width) - 1);
-                if width > 0 {
-                    for j in 0..2 {
-                        limbs[j] = (limbs[j] >> width) | (limbs[j + 1] << (64 - width));
-                    }
-                    limbs[2] >>= width;
+        // p-1 is a multiple of every supported domain size.
+        for chunk in out.chunks_mut(RATE) {
+            self.squeeze();
+            for (i, v) in chunk.iter_mut().enumerate() {
+                let mut x = self.state[i];
+                let mut retries = 0_u32;
+                while x == Fp::MINUS_ONE {
+                    retries = retries
+                        .checked_add(1)
+                        .ok_or(TranscriptError::CounterOverflow)?;
+                    self.squeeze();
+                    x = self.state[i];
                 }
+                *v = x.as_u64() & ((1 << width) - 1);
             }
         }
         Ok(())
@@ -322,58 +332,84 @@ impl Coins for StageATranscript {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hex_literal::hex;
+    // p3-goldilocks 0.8.0 src/poseidon2.rs default vectors.
     #[test]
-    fn grain_vector() {
+    fn plonky3_vectors() {
         let mut v = core::array::from_fn(|i| Fp::from_u64(i as u64));
-        Poseidon2::permute(&mut v);
-        let expected = hex!(
-            "327666d02b7cf10d4fc27d7cad687ff3164c7e17f57f0d66
-        22e93a629a0f0522a3e103b343fea929b3dd30fb359f8bf9
-        56550c42e770a24e0953472fb06eb955cfffd91118570822
-        19c756405e3a77439661f2e55e0e39c003766bf6b26682ff
-        5f8281542d532e13e6f529c3a73ad738a72ad7515d98d70f
-        21749fac976bb65167d68582ee9b98f1145a9976d0310e54
-        3b34c4b211128c49b189a555de5b5e9648ff03741e18be57
-        4eade4fef668d61cf771587afed621ba13881b7781f3d2e4"
+        Poseidon2::permute12(&mut v);
+        assert_eq!(
+            v.map(Fp::as_u64),
+            [
+                0xf292_ab67_c0f1_4b03,
+                0x0a32_f1b3_7656_544c,
+                0x053c_61ab_8954_98de,
+                0x02ff_92e5_5b19_6ffb,
+                0x5817_6e8f_6f58_cab2,
+                0xb0aa_1206_e7ae_c0f8,
+                0xe90c_13f3_dce8_3ca4,
+                0xf4da_1533_3edf_39c2,
+                0x23b7_01c0_53c2_ca6c,
+                0xd233_d593_dcdf_bf58,
+                0x4eff_a5f9_516f_b52e,
+                0x0aaf_4489_f1f4_0166
+            ]
         );
-        assert_eq!(v.map(|x| x.to_be_bytes()).as_flattened(), expected);
+        let mut v = [
+            0x4d3f_967f_ab9d_4979,
+            0x57e1_fba5_5677_697e,
+            0x5742_9a86_e75a_3774,
+            0x31d3_79f3_a592_b5eb,
+            0x4972_32e1_b648_e3f1,
+            0x325a_7db5_7173_c39e,
+            0xa802_252d_78be_e916,
+            0x8920_f55e_154a_def8,
+            0xa122_5bc9_c791_3658,
+            0xd687_be50_97ff_d038,
+            0x89f5_14ef_0c91_3e48,
+            0x21fd_4a9c_f548_cd84,
+            0x570a_1586_ada4_36ff,
+            0x46bf_bf38_ccd7_40ae,
+            0x2365_1b3f_3ab2_6484,
+            0xe90f_3b02_127f_a552,
+        ]
+        .map(Fp::from_u64);
+        Poseidon2::permute(&mut v);
+        assert_eq!(
+            v.map(Fp::as_u64),
+            [
+                0xf0f7_7178_37c7_032a,
+                0xf12f_bcc8_38fe_b15b,
+                0xd866_1f6f_a416_5ad8,
+                0x351c_dc54_6760_d1a9,
+                0x9947_4334_bf02_445f,
+                0x46fc_4e9c_eb37_6d6a,
+                0x4601_8083_21fc_d920,
+                0xc58b_fd03_42dc_60df,
+                0xb7f3_acd4_3f3c_029c,
+                0x5c7a_fa6a_6997_dfc5,
+                0xecbe_f8b8_2906_c887,
+                0xd490_e3b4_e945_d87c,
+                0x3186_6766_b83e_be0b,
+                0xb32d_52f6_e7a5_bea2,
+                0x9522_4316_67b3_c5f9,
+                0xeaf5_638a_6951_8f65
+            ]
+        );
     }
-
-    #[test]
-    fn inverse_exponent() {
-        let inverse = [
-            0xcccc_cccc_cccc_cccd,
-            0xcccc_cccc_cccc_cccc,
-            0x4ccc_cccc_cccc_cccc,
-        ];
-        for x in [
-            Fp::ZERO,
-            Fp::ONE,
-            Fp::MINUS_ONE,
-            Fp::from_u64(42),
-            ROUND_KEYS[0],
-        ] {
-            assert_eq!(fifth(x).pow_limbs(&inverse), x);
-        }
-    }
-
     #[test]
     fn work_boundary() {
-        assert!(meets_work(Fp::MINUS_ONE, 0));
-        let mut threshold = Fp::MINUS_ONE;
-        let half = Fp::TWO.inv().unwrap_or_default();
-        for bits in 1..=63 {
-            threshold *= half;
-            assert!(!meets_work(threshold, bits));
-            assert!(meets_work(threshold - Fp::ONE, bits));
+        for bits in 0..=63 {
+            let threshold = MODULUS >> bits;
+            assert!(meets_work(Fp::from_u64(threshold - 1), bits));
+            if bits > 0 {
+                assert!(!meets_work(Fp::from_u64(threshold), bits));
+            }
         }
     }
-
     #[test]
     fn framing() -> Result<()> {
         let mut t = StageATranscript::new(4);
-        t.absorb_fields(b"message", 7, &[Fp::ONE; 6])?;
+        t.absorb_fields(b"message", 7, &[Ef::ONE; 6])?;
         let digest = t.state();
         for (domain, label, round, len) in [
             (3, b"message", 7, 6),
@@ -382,7 +418,7 @@ mod tests {
             (4, b"message", 7, 5),
         ] {
             let mut other = StageATranscript::new(domain);
-            other.absorb_fields(label, round, &[Fp::ONE; 6][..len])?;
+            other.absorb_fields(label, round, &[Ef::ONE; 6][..len])?;
             assert_ne!(digest, other.state());
         }
         let mut indices = [0; 18];

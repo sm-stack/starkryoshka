@@ -95,12 +95,16 @@ def estimate(whir, *, private=False, row_log=None, width=3):
     """Price the worst proof, including ABI head, length and tail padding."""
     if FRONTIER_BYTES > EIP170_LIMIT:
         raise ValueError("setup frontier exceeds EIP-170")
-    proof = proof_size(whir, expected=False, private=private, row_log=row_log, width=width)
+    proof = proof_size(
+        whir, expected=False, private=private, row_log=row_log, width=width
+    )
     c = whir.config
     dual = c.batch_size == 2
     total_bytes = 4 + 5 * 32 + words(proof.total) * 32
     # CALLDATALOAD, shift/mask, canonical comparison/branch, bounds and cursor.
-    decoding = proof.fields * (3 + 6 + 20 + 36) + (proof.digests + proof.nonces) * (3 + 36)
+    decoding = (proof.base_fields + proof.fields) * (3 + 6 + 20 + 36) + (
+        proof.digests + proof.nonces
+    ) * (3 + 36)
     queries = sum(c.num_queries)
     accesses = min(2**FRONTIER, c.num_queries[0]) if dual else 0
     # One cold EXTCODEHASH, warm hash/copy per index, one copied word and addressing.
@@ -109,7 +113,11 @@ def estimate(whir, *, private=False, row_log=None, width=3):
     leaf_gas = node_count = pairs = index_ops = 0
     for i, (height, q, block) in enumerate(trees(whir)):
         # One-byte tree IDs. Bound path hashing by counting unshared paths.
-        leaf_gas += q * keccak(1, 8, block * 24) * (2 if dual and i == 0 else 1)
+        leaf_gas += (
+            q
+            * keccak(1, 8, block * (8 if i == 0 else 24))
+            * (2 if dual and i == 0 else 1)
+        )
         node_count += q * (height + (height - FRONTIER if dual and i == 0 else 0))
         pairs += q * (block - 1)
         index_ops += 2 * height * q
@@ -130,12 +138,14 @@ def estimate(whir, *, private=False, row_log=None, width=3):
     if private:
         transcript += (2 * (rows + 1) + 1 + dual) * keccak(32, 16, 4, 24)
         transcript += keccak(32, 16, 4, 4) + keccak(32, 16, 4, 24 * masks)
-    transcript += keccak(len("starkryoshka/v1"), 1, 1, 1, 32, 32, 65)
+    transcript += keccak(len("starkryoshka/v2"), 1, 1, 1, 32, 32, 65)
     transcript += draws * keccak(32, 16, 4, 4, 4)
     transcript += proof.nonces * keccak(32, 4, 8)
     transcript += c.num_iterations * keccak(32, 16, 4, 32)
     transcript += folds * keccak(32, 16, 4, 24 * (c.constraint_degree - 1))
-    transcript += rounds * keccak(32, 16, 4, 3 * 24)
+    transcript += (rounds - rows) * keccak(32, 16, 4, 3 * 24) + rows * keccak(
+        32, 16, 4, 8 * 24
+    )
     transcript += (oods + claims) * keccak(32, 16, 4, 24)
     transcript += keccak(32, 16, 4, final * 24)
 

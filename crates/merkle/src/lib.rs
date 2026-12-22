@@ -95,6 +95,21 @@ pub fn hash_leaf<H: Hasher>(
     .map_err(|_| MerkleError::FrameOverflow)
 }
 
+/// Hash a vector of canonical base or extension elements as one byte payload.
+/// # Errors
+/// Rejects oversized indices and frames.
+pub fn hash_field_leaf<H: Hasher, T: starkryoshka_field::Element>(
+    tree_id: u8,
+    index: u64,
+    values: &[T],
+) -> Result<Digest, MerkleError> {
+    if index >= 1 << MAX_HEIGHT {
+        return Err(MerkleError::IndexOutOfBounds);
+    }
+    H::hash_fields(Domain::Leaf, &[&[tree_id], &index.to_be_bytes()], values)
+        .map_err(|_| MerkleError::FrameOverflow)
+}
+
 /// Hash an ordered pair at the absolute depth of the parent (root = 0).
 ///
 /// # Errors

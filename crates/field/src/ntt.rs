@@ -9,9 +9,22 @@ fn log_size(len: usize) -> Result<u32, FieldError> {
     Ok(len.trailing_zeros())
 }
 
+/// Coefficients supporting base-field twiddles.
+pub trait Coefficient:
+    crate::Element
+    + Default
+    + core::ops::AddAssign
+    + core::ops::Sub<Output = Self>
+    + core::ops::Mul<Fp, Output = Self>
+    + core::ops::MulAssign<Fp>
+{
+}
+impl Coefficient for Fp {}
+impl Coefficient for crate::Ef {}
+
 /// Gentleman–Sande decimation in frequency. Each stage squares the root
 /// to halve its order. The final permutation restores increasing exponents.
-fn transform(values: &mut [Fp], log_n: u32, mut root: Fp) {
+fn transform<T: Coefficient>(values: &mut [T], log_n: u32, mut root: Fp) {
     if log_n == 0 {
         return;
     }
@@ -45,7 +58,27 @@ fn transform(values: &mut [Fp], log_n: u32, mut root: Fp) {
     }
 }
 
-fn scale_powers(values: &mut [Fp], mut power: Fp, base: Fp) {
+/// Base or extension shift for an evaluation coset.
+pub trait CosetShift: crate::Element + From<Fp> + core::ops::MulAssign + PartialEq {
+    /// Return the reciprocal, rejecting zero.
+    fn reciprocal(self) -> Option<Self>;
+}
+impl CosetShift for Fp {
+    fn reciprocal(self) -> Option<Self> {
+        self.inv()
+    }
+}
+impl CosetShift for crate::Ef {
+    fn reciprocal(self) -> Option<Self> {
+        self.inv()
+    }
+}
+
+fn scale_powers<S: CosetShift, T: core::ops::MulAssign<S>>(
+    values: &mut [T],
+    mut power: S,
+    base: S,
+) {
     for value in values {
         *value *= power;
         power *= base;
@@ -61,7 +94,7 @@ fn inverse_size(log_n: u32) -> Fp {
 ///
 /// # Errors
 /// Returns [`FieldError::InvalidDomainSize`] for an empty or non-power-of-two slice.
-pub fn ntt_in_place(values: &mut [Fp]) -> Result<(), FieldError> {
+pub fn ntt_in_place<T: Coefficient>(values: &mut [T]) -> Result<(), FieldError> {
     let log_n = log_size(values.len())?;
     transform(values, log_n, Fp::two_adic_root_of_unity(log_n)?);
     Ok(())
@@ -71,7 +104,7 @@ pub fn ntt_in_place(values: &mut [Fp]) -> Result<(), FieldError> {
 ///
 /// # Errors
 /// Returns [`FieldError::InvalidDomainSize`] for an empty or non-power-of-two slice.
-pub fn intt_in_place(values: &mut [Fp]) -> Result<(), FieldError> {
+pub fn intt_in_place<T: Coefficient>(values: &mut [T]) -> Result<(), FieldError> {
     let log_n = log_size(values.len())?;
     let inverse = inverse_size(log_n);
     transform(values, log_n, Fp::inv_two_adic_root_of_unity(log_n)?);
@@ -86,13 +119,16 @@ pub fn intt_in_place(values: &mut [Fp]) -> Result<(), FieldError> {
 /// # Errors
 /// Returns [`FieldError::InvalidDomainSize`] for invalid lengths or
 /// [`FieldError::ZeroCosetShift`] for a zero shift.
-pub fn coset_ntt_in_place(values: &mut [Fp], shift: Fp) -> Result<(), FieldError> {
+pub fn coset_ntt_in_place<S: CosetShift, T: Coefficient + core::ops::MulAssign<S>>(
+    values: &mut [T],
+    shift: S,
+) -> Result<(), FieldError> {
     let log_n = log_size(values.len())?;
-    if shift == Fp::ZERO {
+    if shift == S::from(Fp::ZERO) {
         return Err(FieldError::ZeroCosetShift);
     }
     let root = Fp::two_adic_root_of_unity(log_n)?;
-    scale_powers(values, Fp::ONE, shift);
+    scale_powers(values, S::from(Fp::ONE), shift);
     transform(values, log_n, root);
     Ok(())
 }
@@ -102,12 +138,15 @@ pub fn coset_ntt_in_place(values: &mut [Fp], shift: Fp) -> Result<(), FieldError
 /// # Errors
 /// Returns [`FieldError::InvalidDomainSize`] for invalid lengths or
 /// [`FieldError::ZeroCosetShift`] for a zero shift.
-pub fn coset_intt_in_place(values: &mut [Fp], shift: Fp) -> Result<(), FieldError> {
+pub fn coset_intt_in_place<S: CosetShift, T: Coefficient + core::ops::MulAssign<S>>(
+    values: &mut [T],
+    shift: S,
+) -> Result<(), FieldError> {
     let log_n = log_size(values.len())?;
-    let inverse = shift.inv().ok_or(FieldError::ZeroCosetShift)?;
+    let inverse = shift.reciprocal().ok_or(FieldError::ZeroCosetShift)?;
     transform(values, log_n, Fp::inv_two_adic_root_of_unity(log_n)?);
     // Normalize and undo the shift in a single pass.
-    scale_powers(values, inverse_size(log_n), inverse);
+    scale_powers(values, S::from(inverse_size(log_n)), inverse);
     Ok(())
 }
 
@@ -119,11 +158,11 @@ pub fn coset_intt_in_place(values: &mut [Fp], shift: Fp) -> Result<(), FieldErro
 /// [`FieldError::ZeroCosetShift`] for zero shift or [`FieldError::AllocationFailed`]
 /// if the output cannot be reserved.
 #[cfg(feature = "alloc")]
-pub fn coset_lde(
-    values: &[Fp],
+pub fn coset_lde<S: CosetShift, T: Coefficient + core::ops::MulAssign<S>>(
+    values: &[T],
     log_blowup: u32,
-    shift: Fp,
-) -> Result<alloc::vec::Vec<Fp>, FieldError> {
+    shift: S,
+) -> Result<alloc::vec::Vec<T>, FieldError> {
     let log_n = log_size(values.len())?;
     let log_size = log_n
         .checked_add(log_blowup)
@@ -132,10 +171,14 @@ pub fn coset_lde(
     let size = 1usize
         .checked_shl(log_size)
         .ok_or(FieldError::InvalidDomainSize)?;
-    if shift == Fp::ZERO {
+    if shift == S::from(Fp::ZERO) {
         return Err(FieldError::ZeroCosetShift);
     }
-    let mut output = Fp::buffer(size)?;
+    let mut output = alloc::vec::Vec::new();
+    output
+        .try_reserve_exact(size)
+        .map_err(|_| FieldError::AllocationFailed)?;
+    output.resize(size, T::default());
     let coefficients = &mut output[..values.len()];
     coefficients.copy_from_slice(values);
     intt_in_place(coefficients)?;

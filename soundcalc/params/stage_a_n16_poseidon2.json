@@ -1,13 +1,13 @@
 {
   "NonZk": {
     "log_degree": 16,
-    "log_inv_rate": 12,
+    "log_inv_rate": 11,
     "explicit_m": 4,
-    "folding_factors": [4, 5],
+    "folding_factors": [5, 4],
     "domain_shrink": [1, 1],
-    "num_queries": [18, 15],
+    "num_queries": [20, 15],
     "grinding_bits_queries": [26, 24],
-    "hash_size_bits": 382,
+    "hash_size_bits": 256,
     "insecure_test_only": false
   },
   "Zk": {
@@ -18,7 +18,7 @@
     "domain_shrink": [1, 1],
     "num_queries": [18, 14],
     "grinding_bits_queries": [26, 24],
-    "hash_size_bits": 382,
+    "hash_size_bits": 256,
     "insecure_test_only": false
   }
 }

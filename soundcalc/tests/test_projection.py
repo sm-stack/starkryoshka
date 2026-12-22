@@ -7,13 +7,13 @@ from soundcalc_wrapper.projection import Circuit, pack, rewrite
 def replay(words, inputs):
     count, result, *body = words
     assert count % 4 == 0
-    pool = b"".join(word.to_bytes(32, "big") for word in body[: 3 * count // 4])
+    pool = b"".join(word.to_bytes(32, "big") for word in body[: count // 4])
     values = [None] * 2048
     values[:296] = inputs
-    for offset in range(0, len(pool), 24):
-        values[296 + offset // 24] = int.from_bytes(pool[offset : offset + 24], "big")
+    for offset in range(0, len(pool), 8):
+        values[296 + offset // 8] = int.from_bytes(pool[offset : offset + 8], "big")
     shapes = [(0,) * 7, (1,) * 5 + (0,), (2,) * 3 + (0,), (4, 4, 0), (10,)]
-    for word in body[3 * count // 4 :]:
+    for word in body[count // 4 :]:
         lanes = iter((word >> (11 * i)) & 2047 for i in range(23))
         for n in shapes[word >> 253]:
             destination = next(lanes)

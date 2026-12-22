@@ -373,3 +373,22 @@ mod trees {
         Ok(())
     }
 }
+
+#[test]
+fn typed_leaves() -> Result<(), super::MerkleError> {
+    use starkryoshka_field::{Ef, Fp};
+    let x = Ef([Fp::ONE, Fp::TWO, Fp::MINUS_ONE]);
+    assert_eq!(
+        super::hash_field_leaf::<K, _>(1, 0, &[x])?,
+        super::hash_leaf::<K>(1, 0, &x.to_be_bytes())?
+    );
+    assert_eq!(
+        super::hash_field_leaf::<K, _>(1, 0, &[Fp::ONE])?,
+        super::hash_leaf::<K>(1, 0, &Fp::ONE.to_be_bytes())?
+    );
+    assert_ne!(
+        super::quaternary::leaf(1, 0, &[x])?,
+        super::quaternary::leaf(1, 0, &x.0)?
+    );
+    Ok(())
+}

@@ -1,11 +1,11 @@
 {
   "log_degree": 20,
   "log_inv_rate": 7,
-  "explicit_m": 10,
-  "folding_factors": [3, 3, 3, 4],
-  "domain_shrink": [1, 1, 1, 1],
-  "num_queries": [30, 25, 20, 17],
-  "grinding_bits_queries": [26, 24, 24, 24],
+  "explicit_m": 6,
+  "folding_factors": [5, 4, 4],
+  "domain_shrink": [1, 1, 1],
+  "num_queries": [31, 20, 16],
+  "grinding_bits_queries": [26, 24, 24],
   "hash_size_bits": 256,
   "insecure_test_only": false
 }

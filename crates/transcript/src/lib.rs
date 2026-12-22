@@ -4,7 +4,7 @@
 pub mod poseidon2;
 pub mod protocol;
 use core::marker::PhantomData;
-use starkryoshka_field::{FIELD_BYTES, Proth191};
+use starkryoshka_field::{BASE_BYTES, Ef, Element};
 use tiny_keccak::{Hasher as _, Keccak};
 
 /// Full commitment or transcript digest.
@@ -80,6 +80,29 @@ pub trait Hasher: Default {
     fn hash(domain: Domain, parts: &[&[u8]]) -> Result<Digest, TranscriptError> {
         Ok(frame::<Self>(domain, parts, None)?.finalize())
     }
+
+    /// Append a canonical field vector as the final length-framed part.
+    /// # Errors
+    /// Returns an error on frame length overflow.
+    fn hash_fields<T: Element>(
+        domain: Domain,
+        parts: &[&[u8]],
+        values: &[T],
+    ) -> Result<Digest, TranscriptError> {
+        let len = size(
+            values
+                .len()
+                .checked_mul(T::DEGREE * BASE_BYTES)
+                .ok_or(TranscriptError::FrameOverflow)?,
+        )?;
+        let mut h = frame::<Self>(domain, parts, Some(len))?;
+        for value in values {
+            for x in value.coefficients() {
+                h.update(&x.to_be_bytes());
+            }
+        }
+        Ok(h.finalize())
+    }
 }
 
 /// Ethereum Keccak-256 with the original Keccak padding.
@@ -153,7 +176,7 @@ impl<H: Hasher> Transcript<H> {
         let state = H::hash(
             Domain::Init,
             &[
-                b"starkryoshka/v1",
+                b"starkryoshka/v2",
                 &[stage_id],
                 &[suite_id],
                 &param_digest,
@@ -186,7 +209,7 @@ impl<H: Hasher> Transcript<H> {
         let state = H::hash(
             Domain::Init,
             &[
-                b"starkryoshka/v1",
+                b"starkryoshka/v2",
                 &[stage_id],
                 &[suite_id],
                 &[mode],
@@ -228,40 +251,30 @@ impl<H: Hasher> Transcript<H> {
     ///
     /// # Errors
     /// Returns a framing error for an oversized label.
-    pub fn absorb_field(
+    pub fn absorb_field<T: Element>(
         &mut self,
         label: &[u8],
         round: u32,
-        value: Proth191,
+        value: T,
     ) -> Result<(), TranscriptError> {
-        self.absorb(label, round, &value.to_be_bytes())
+        self.absorb_fields(label, round, &[value])
     }
 
     /// Append concatenated canonical field encodings as one message.
     ///
     /// # Errors
     /// Returns a framing error for an oversized label or encoded message.
-    pub fn absorb_fields(
+    pub fn absorb_fields<T: Element>(
         &mut self,
         label: &[u8],
         round: u32,
-        values: &[Proth191],
+        values: &[T],
     ) -> Result<(), TranscriptError> {
-        let len = size(
-            values
-                .len()
-                .checked_mul(FIELD_BYTES)
-                .ok_or(TranscriptError::FrameOverflow)?,
-        )?;
-        let mut h = frame::<H>(
+        self.state = H::hash_fields(
             Domain::Absorb,
             &[&self.state, label, &round.to_be_bytes()],
-            Some(len),
+            values,
         )?;
-        for value in values {
-            h.update(&value.to_be_bytes());
-        }
-        self.state = h.finalize();
         Ok(())
     }
 
@@ -310,11 +323,7 @@ impl<H: Hasher> Transcript<H> {
     ///
     /// # Errors
     /// Fails on label or retry overflow.
-    pub fn challenge_field(
-        &mut self,
-        label: &[u8],
-        round: u32,
-    ) -> Result<Proth191, TranscriptError> {
+    pub fn challenge_field(&mut self, label: &[u8], round: u32) -> Result<Ef, TranscriptError> {
         self.challenge_field_with_filter(label, round, |_| true)
     }
 
@@ -324,16 +333,16 @@ impl<H: Hasher> Transcript<H> {
     ///
     /// # Errors
     /// Fails on label or retry overflow.
-    pub fn challenge_field_with_filter<F: Fn(Proth191) -> bool>(
+    pub fn challenge_field_with_filter<F: Fn(Ef) -> bool>(
         &mut self,
         label: &[u8],
         round: u32,
         accept: F,
-    ) -> Result<Proth191, TranscriptError> {
+    ) -> Result<Ef, TranscriptError> {
         let mut retry = 0_u32;
         loop {
             let digest = self.draw(label, round, 0, retry)?;
-            if let Some(x) = Proth191::from_transcript_sample(&digest).filter(|&x| accept(x)) {
+            if let Some(x) = Ef::from_transcript_sample(&digest).filter(|&x| accept(x)) {
                 self.state = digest;
                 return Ok(x);
             }

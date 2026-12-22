@@ -60,7 +60,9 @@ class JohnsonBoundRegime:
         return self.get_error_linear(rate, dimension) * (num_functions - 1)
 
     def get_error_multilinear(self, rate, dimension, num_functions):
-        return self.get_error_linear(rate, dimension) * math.ceil(math.log2(num_functions))
+        return self.get_error_linear(rate, dimension) * math.ceil(
+            math.log2(num_functions)
+        )
 
 
 class ExplicitBounds(JohnsonBoundRegime):
@@ -117,8 +119,8 @@ class WHIR:
     def __init__(self, config: WHIRConfig, *, algebraic=False):
         c = self.config = config
         m = c.num_iterations
-        digest_bits = 382 if algebraic else 256
-        integer(c.hash_size_bits, digest_bits, digest_bits)
+        self.arity = 4 if algebraic else 2
+        integer(c.hash_size_bits, 256, 256)
         integer(c.log_degree, 1, 32)
         integer(c.log_inv_rate, 1, 32)
         integer(m, 1, c.log_degree)
@@ -175,7 +177,9 @@ class WHIR:
         ]
         for w in self.grinding:
             integer(w, 0, 63)
-        self.log_grinding_overhead = round(math.log2(sum(2**w for w in self.grinding)), 2)
+        self.log_grinding_overhead = round(
+            math.log2(sum(2**w for w in self.grinding)), 2
+        )
 
     def errors(self, regime: JohnsonBoundRegime) -> dict[str, float | Fraction]:
         """Official labels and unrounded probabilities, with one rate per iteration."""
@@ -205,7 +209,9 @@ class WHIR:
             for s in range(1, k + 1):
                 fold = c.constraint_degree * size / c.field.F
                 fold += regime.get_error_powers(rate, n >> s, 2)
-                errors[f"fold(i={i},s={s})"] = fold / 2 ** c.grinding_bits_folding[i][s - 1]
+                errors[f"fold(i={i},s={s})"] = (
+                    fold / 2 ** c.grinding_bits_folding[i][s - 1]
+                )
             previous_miss = (1 - gamma) ** c.num_queries[i]
         errors["fin"] = previous_miss / 2 ** c.grinding_bits_queries[-1]
         if any(not math.isfinite(e) or e <= 0 for e in errors.values()):
@@ -213,7 +219,9 @@ class WHIR:
         return errors
 
     def get_pcs_security_levels(self, regime):
-        return {key: math.floor(-math.log2(e)) for key, e in self.errors(regime).items()}
+        return {
+            key: math.floor(-math.log2(e)) for key, e in self.errors(regime).items()
+        }
 
     def conservative_oods(self, regime):
         """Union over list pairs once. Keep the excluded-set subtraction exact."""

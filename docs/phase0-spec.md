@@ -3,7 +3,7 @@
 The wrapper proves on Ethereum L1 that a selected zkVM verifier accepts an inner
 STARK for a specific guest key and public-values hash. The inner proof is a
 witness. The outer system uses multilinear GKR, sumcheck, LogUp-GKR and WHIR
-over `Proth191_3`. The first L1 hash suite is full 32-byte Keccak-256.
+over Goldilocks and its cubic extension. The first L1 hash suite is full 32-byte Keccak-256.
 
 This document specifies the design. Task 1 supplies type boundaries, an ABI
 and build checks. The [Task 2 calculator](../soundcalc/README.md)
@@ -13,40 +13,39 @@ apply before any production security claim.
 
 ## Field and domains
 
-Let $F = \mathbb F_p$ with $p = 3 \cdot 2^{189} + 1$. The table uses hexadecimal
-words in most-significant-first order except for the explicit limb array.
+**G1 scope.** The field, transcript, Merkle and schedule definitions here
+supersede the corresponding sections of the archived implementation at
+`b66be7f`. The downstream circuit, WHIR, deployment and measurement sections
+describe that earlier implementation until G2 and G3 replace them.
 
-| Quantity | Value |
+| Quantity | Goldilocks v2 |
 | --- | --- |
-| Modulus | `0x6000000000000000_0000000000000000_0000000000000001` |
-| Rust limbs, least significant first | `[1, 0, 0x6000_0000_0000_0000]` (3 × u64) |
-| Bit length / spare capacity | 191 bits / 1 bit |
-| Two-adicity $v_2(p-1)$ | 189 |
-| Montgomery factor $-p^{-1} \bmod 2^{64}$ | `0xffff_ffff_ffff_ffff` (−1, since the low limb is 1) |
-| $R = 2^{192} \bmod p$ | `0x3fffffffffffffff_ffffffffffffffff_fffffffffffffffe` |
-| $R^2 \bmod p$ | `0x3555555555555555_5555555555555555_555555555555555d` |
+| Base field | $p=2^{64}-2^{32}+1$, `0xffffffff00000001` |
+| Representation | Canonical unsigned 64-bit integer strictly below $p$ |
+| Extension | $E=\mathbb F_p[u]/(u^3-u-1)$, order $p^3$ |
+| Generator | $g=7$ in the base field |
+| Two-adicity | 32 in both fields |
+| Wire formats | `Fp` is 8 bytes, `Ef` is 24 bytes |
 
-**Primality and generators.** Proth's theorem applies because 3 is odd and
-$3 < 2^{189}$. The certificate $a=5$ satisfies $5^{(p-1)/2} \equiv -1 \pmod p$.
-Direct modular exponentiation gives $5^{2^{188}}=-1$ in $F$, so 5 has exact
-order $2^{189}$. The smallest primitive root is $g=10$. Its powers at
-$(p-1)/2$ and $(p-1)/3$ both differ from 1, which tests every prime divisor
-of $p-1$. Each smaller positive candidate fails at least one test.
+Use big-endian words. The encoding of $a+bu+cu^2$ is
+`be64(a) || be64(b) || be64(c)`. Reject the entire value if any coefficient
+is at least $p$. Multiplication uses $2^{64}=2^{32}-1$ and $2^{96}=-1$
+in the base field. Reduce the cubic product with $u^3=u+1$ and $u^4=u^2+u$.
+The [field certificate](../soundcalc/soundcalc_wrapper/field.py) checks
+the prime divisors of $p-1=2^{32}\cdot3\cdot5\cdot17\cdot257\cdot65537$,
+the order of 7 and the Frobenius identities $u^{p^3}=u$, $u^p\ne u$.
+The cubic therefore divides a square-free polynomial whose irreducible
+factors have degree one or three, and it does not split into linear factors.
 
-**Single-shift coset.** For $0 \le k \le 189$, set $\omega_k = 5^{2^{189-k}}$ and
-$H_k = \langle \omega_k \rangle$. Use the coset $2H_k$ in increasing exponent
-order for the shifted evaluation domain. Since $2^{(p-1)/2}=1$,
-$2^{(p-1)/4}=-1$ and $2^{(p-1)/3}\ne 1$ in $F$, the order of 2 is exactly
-$3\cdot 2^{188}$. Thus $2 \notin H_{189}$ and $2H_k$ misses every power-of-two
-subgroup. Squaring preserves the order's factor of 3. After $s$ successive
-squarings the induced shift is $2^{2^s}$.
-
-**Root indexing.** For log size 32 the canonical root is
-`0x34b45ced50a7b28140953a30a7c61cea9de7916551145354`.
-The alternative $5^{(p-1)/2^{32}}$ is its cube,
-`0x3dfea3c8447832cc50fdb606780e24f7d77c485f614dcef9`.
-Both have order $2^{32}$. The cubed root maps index $i$ to $3i \bmod 2^{32}$,
-so substituting it would change the evaluation order and Merkle commitments.
+For $0\le k\le32$, use $\omega_k=7^{(p-1)/2^k}$, with
+$\omega_{32}=$ `0x185629dcda58878c`. Evaluate low-degree-first
+coefficients at $s\omega_k^i$ in increasing index order. The default
+shift $s=7$ lies outside all two-adic subgroups. Its odd-order component
+survives repeated squaring. Both transforms use base-field twiddles.
+Round 0 commits the base-field witness and setup on base-field cosets.
+Folded leaves, OOD answers, sumcheck messages, challenges and the final
+polynomial use the cubic extension. For Zk, budget up to three independent
+base-field observations per extension response.
 
 ## Statement and protocol boundaries
 
@@ -102,7 +101,7 @@ Each mode occupies its own one-byte part. Pass that digest to the seven-part
 frame below, with the privacy byte repeated. Bind the public inputs, setup
 root and witness root before any GKR challenge. The internal GKR and WHIR
 sessions still use `WrapMode::init` with
-`H(Init, [ASCII "starkryoshka/params/v1", sessionBase, mode])`.
+`H(Init, [ASCII "starkryoshka/params/v2", sessionBase, mode])`.
 The WHIR base independently binds the tree count. Never retry under another
 policy, parameter version or the six-part Phase 1A primitive frame.
 
@@ -469,8 +468,8 @@ and zero setup values. The proof body excludes these external inputs.
    multiplies it by $1-r+rx$ and replaces $x$ with $x^2$. Finish with
    the final polynomial evaluated at the resulting point.
 
-Concatenate only the sent items, using 24-byte canonical fields, 32-byte
-digests and big-endian nonces. Reject any unread or missing bytes. For
+Concatenate only the sent items, using 8-byte base-field leaves in Round 0,
+24-byte extension values elsewhere, 32-byte digests and big-endian nonces. Reject any unread or missing bytes. For
 each tree the sibling count is the sum of twice the active parent count
 minus the active child count at each traversed level. No indices, challenges,
 lengths, flags or implicit padding are serialized. The bounded verifier
@@ -487,11 +486,9 @@ entire supplied level against the root.
 
 ## Encoding and domain separation
 
-Encode each field element as exactly **24 big-endian bytes** of its least
-nonnegative residue, including leading zeros. Thus one is 23 zero bytes and
-`01`. Reject values $\ge p$ even when the spare bit is clear. Keep Montgomery
-values internal. Digests are exactly 32 bytes and never pass through a field
-reduction for storage or equality.
+Use the canonical encodings above for all field messages. The schedule
+fixes each payload type. Keep all 32 bytes of every Keccak-256 digest,
+including leading zero bytes. Never reduce a digest for storage or equality.
 
 `transcript` owns `Digest = [u8; 32]`, `Domain` and `Hasher`.
 `Transcript<H>`, `MerkleTree<H>`, `MerkleMultiProof<H>`, `MerkleVerifier<H>`
@@ -506,7 +503,7 @@ tag:u8 || count:u32 || (length_in_bytes:u32 || part_bytes)*
 
 | Tag | Rust variant | Ordered parts |
 | --- | --- | --- |
-| `01` | `Init` | ASCII `starkryoshka/v1`, stage ID, suite ID, mode byte, parameter digest, setup root, public statement |
+| `01` | `Init` | ASCII `starkryoshka/v2`, stage ID, suite ID, mode byte, parameter digest, setup root, public statement |
 | `02` | `Absorb` | prior state, message label, round, message bytes |
 | `03` | `Challenge` | prior state, challenge label, round, draw index, retry index |
 | `04` | `Leaf` | tree ID, leaf index, canonical payload |
@@ -525,13 +522,13 @@ with each parameter set.
 
 Start with the full `Init` digest. Each successful operation replaces the
 state with its full digest. Labels are exact byte strings without terminators.
-For `Absorb`, a vector of fields is one message of $24m$ bytes for $m$ fields
+For `Absorb`, a vector of fields is one message of $8m$ base or $24m$ extension bytes for $m$ elements
 in order, with no inner lengths. An empty vector is one empty message.
 
 - **Bytes and fields.** Start each call with draw index 0 and retry index 0.
   A byte challenge accepts all 32 bytes immediately. For a field challenge,
-  read the first 24 bytes as big-endian and clear bit 191. If the result is
-  $\ge p$ or fails the prescribed filter (e.g. OODS exclusion), increment
+  parse the first 24 bytes as three canonical big-endian coefficients. If any
+  coefficient is $\ge p$ or the extension element fails the prescribed filter (e.g. OODS exclusion), increment
   only the retry index and hash again against the unchanged state. Reject
   counter overflow. Commit the accepted digest with its original high bit
   and all eight trailing bytes intact.
@@ -594,187 +591,80 @@ data. Witness trees still authenticate to their transcript-bound roots.
 
 ## Stage A inner wrapper
 
-Stage A runs the [Phase 1 mini-circuit](#phase-1d-2-mini-circuit) with
-`stage_a::Policy`, DirectEval and one logical n16 witness. Its proofs are
-off-chain inputs to the [native Stage B circuit](#stage-b-native-verifier).
-Stage A v2 replaces v1 proofs. The existing Phase 1 Keccak encoding is
-unchanged.
-
 ### Field permutation
 
-The [parameter checker](../soundcalc/soundcalc_wrapper/poseidon2.py)
-implements the statistical, interpolation and four Gröbner bounds in
-[the Poseidon2 reference script](https://github.com/HorizenLabs/poseidon2/blob/main/poseidon2_rust_params.sage),
-including the [2023/537 bound](https://eprint.iacr.org/2023/537).
-For width 8, exponent 5 and a 128-bit target, six full rounds need at least
-53 partial rounds. Interpolation requires $R_F+R_P \ge 1+56+2$.
-Adding two full rounds and rounding $53 \cdot 1.075$ up gives **8 full
-and 57 partial rounds**. The exponent is coprime to $p-1$.
+The reference is `p3-goldilocks` 0.8.0, functions
+`default_goldilocks_poseidon2_12` and `default_goldilocks_poseidon2_16`.
+Width 12 is the application helper. Stage A uses width 16, rate 12 and
+four capacity lanes. Both use $x^7$ since $\gcd(7,p-1)=1$. Apply initial
+external diffusion, four external rounds, 22 internal rounds and four
+external rounds. Add a constant before each active power, then diffuse.
+Only lane zero is active in internal rounds. This costs 118 and 150
+S-boxes respectively. The four-word digest has 32 wire bytes. Its generic
+birthday exponent is $2\log_2 p$ (approximately 128). This estimate is
+separate from the algebraic error bound.
 
-Start with external diffusion. Each of four initial and four final full
-rounds adds eight keys, takes all fifth powers, then applies external
-diffusion. Between them, each partial round adds one key to lane 0, takes
-its fifth power, then applies internal diffusion. The external matrix is
-`[[2M,M],[M,2M]]` with rows of M equal to `[5,7,1,3]`, `[4,6,1,1]`,
-`[1,3,5,7]`, `[1,1,4,6]`. All square minors of M are nonzero. The
-8-by-8 matrix is invertible with determinant $3^4\det(M)^2$, but has
-zero minors. Internal diffusion adds the sum of all inputs to each
-coordinate scaled by the corresponding entry of `[1,2,3,4,5,6,8,16]`.
-The checker verifies distinct nonzero diagonal offsets, invertibility
-and irreducible degree-eight minimal polynomials for powers 1 through 16.
+Generate keys as in [poseidon2.py](../soundcalc/soundcalc_wrapper/poseidon2.py).
+Initialize the 80-bit Grain state by concatenating unsigned MSB-first
+values `1:2, 0:4, 64:12, width:12, 8:10, 22:10` and thirty ones, where
+each suffix gives the bit width. Shift out the first bit and append the
+XOR of old positions 62, 51, 38, 23, 13 and 0. Discard 160 steps. Read
+appended bits in pairs, retaining the second exactly when the first is
+one. Assemble 64-bit candidates MSB first, discarding candidates at least
+$p$. Assign accepted keys in round order and ascending active lane order.
 
-Initialize Grain with MSB-first fields `1:2, 0:4, 191:12, 8:12, 8:10,
-57:10` (value and bit width) followed by 30 ones. Shift out the oldest
-bit and append the XOR at zero-based positions 62, 51, 38, 23, 13 and 0.
-Discard 160 steps. Of each pair of appended bits keep the second only
-when the first is one. Read 191 bits MSB first and reject integers at
-least $p$. The 121 accepted keys are in round and lane order.
-Code generation converts them to Montgomery form. Independent Python
-and Rust tests pin all eight output lanes for inputs 0 through 7.
+External diffusion multiplies each four-lane column by the matrix with
+rows `[2,3,1,1]`, `[1,2,3,1]`, `[1,1,2,3]`, `[3,1,1,2]`. Add the sum of
+all resulting columns to every column. Internal diffusion adds the
+all-ones matrix to a diagonal whose common prefix is
+`[-2,1,2,1/2,3,4,-1/2,-3,-4]`. Append `[1/4,-1/4,1/8]` at width 12 or
+`[1/8,1/16,1/32,-1/8,-1/16,-1/32,1/2^32]` at width 16. Fractions use
+field inverses. Both Rust permutations have full Plonky3 test vectors.
+An adapter must separately pin its ZisK version and check its vectors.
 
 ### Field transcript
 
-Use eight lanes, additive rate six and capacity two. Start with six zeros
-and `(0x5354414745410001, domain)`. Before adding a seventh field, permute
-and restart at lane 0. For each squeeze add the number of occupied slots
-plus one to lane 6, permute and reset the cursor. Read at most six
-successive rate lanes per squeeze. For a context digest, copy the duplex,
-increment lane 7 and squeeze the first two fields on the copy.
+Initialize the rate to zero and the capacity to
+`[0x5354414745410002, domain >> 32, domain & 0xffffffff, 0]`.
+Add each word to the next rate lane. Permute before absorbing beyond
+the rate. To squeeze, add one plus the number of occupied rate lanes to
+lane 12, permute and reset the cursor. To read a context digest, clone
+the state, increment lane 15, squeeze and return lanes 0 through 3.
 
-A frame begins with one field encoded as `(op | label_length) u8 ||
-round u32be || length u32be || label[15]`, right-padding the label with
-zeros. Labels longer than 15 bytes fail. The length unit depends on the op.
-
-- `0x10` binds bytes. Append 16-byte big-endian chunks as fields, padding
-  the last chunk on the right with zeros. The length counts original bytes.
-- `0x20` binds a field count followed by native field elements, including
-  both lanes for a digest. `0x30` requests a specified number of challenge
-  fields. Squeeze until filled. Filtered draws repeat the request on rejection.
-- `0x40` uses label `grind`, iteration and difficulty $w$. Append the
-  u64 nonce as one field, squeeze and require lane 0 below
-  $\lfloor p/2^w\rfloor$ for $1\le w\le63$. This requires at least $w$
-  leading zero bits in the 191-bit value and bounds acceptance by $2^{-w}$.
-  Difficulty zero accepts any nonce. Continue from the accepted state.
-- `0x50` binds the query count, followed by the index width $h$ as one
-  field. For each group of up to $\lfloor189/h\rfloor$ draws, request one
-  `bits` field at the same iteration and reject $p-1$. Its low 189 bits
-  are uniform because $p-1=3\cdot2^{189}$. Take successive low $h$-bit
-  chunks, discarding unused bits. Preserve repetitions in WHIR.
-
-Domain 0 binds `mini/v3` with the ASCII value
-`gl4-rf8-rp22-m4-d1234/12x16/3813/p191-t8-rf8-rp57/4ary/v2`, then
-`policy` with bytes [mode, 0, fast flag, adapter ID]. Bind byte arrays
-`folds`, `shrink`, `queries`, `work` with round numbers $b_0$, 16, the
-generated mask budget and 0 respectively. Bind `key`, `output` and
-`witness` (the root) in order. Unspecified round numbers are zero.
-
-Domain 1 begins each subprotocol by binding the mode byte under its name
-and the two-field `context`. Use the GKR frames above with names `gkr/v2`,
-`gkr/batch/v1` and `mini/wiring/v1`. Draw the 12 row coordinates and 15
-padding coordinates as single vector requests. For this suite only,
-absorb the Keccak-256 digest of the concatenated 50 public 27-byte
-monomials once as `terms` at zero. This is a fixed circuit constant.
-After the first lookup lambda, request the branch and next lambda together
-as `branch-lambda` at the current depth, except for the last branch which
-uses `branch`. Start `whir/stage-a` from
-the wiring context, absorb `witness`, then `degree` (round 16, payload
-$b_0$ as u32be), then `schedule` at each iteration with four bytes
-[folds, shrink, queries, work]. Draw two fields under `alpha-beta` at zero. This
-specialization requires the enclosing context to bind **every** point,
-value, offset and linear weight before batching. The mini-circuit derives
-them deterministically from the public statement, pinned layout, GKR
-messages and coins. Never supply independent claims under this context.
+Each frame begins with `(op << 40) | (label_length << 32) | round`,
+then a u32 count, then the label (up to 15 bytes). Pack labels and byte
+payloads in seven-byte big-endian chunks with right zero padding.
+The operations are bytes (0x10), digest (0x20), cubic elements (0x21),
+base elements (0x22), cubic challenges (0x30), work (0x40) and indices
+(0x50). Counts measure bytes, field elements, requested draws or work bits
+as appropriate. A digest has four words. Each cubic squeeze returns up
+to four consecutive coefficient triples. Query frames append the index
+width. Use the low $k\le32$ bits of each rate lane, squeezing again on
+$p-1$, since $2^k$ divides $p-1$. Work binds the high and low u32 nonce
+halves in order and requires lane zero below $\lfloor p/2^w\rfloor$.
 
 ### Commitment and proof layout
 
-Use two canonical 24-byte big-endian fields per digest. For a leaf in tree
-$i$ at index $j$, initialize the last two lanes to
-`((0x4c45414600000000 XOR (i << 32)) | j, field_count)` and the rest to
-zero. Add consecutive blocks of up to six fields into the rate, permuting
-after each block, at least once. Return lanes 0 and 1. A parent at depth
-$d$ (root depth zero) flattens its four ordered child digests into $v$,
-adds `0x4e4f440000000000 | (i << 32) | d` to lane 7, and returns
-$((P(v)_0+v_0),(P(v)_1+v_1))$ using **one** permutation $P$.
+Serialize all four digest lanes as canonical big-endian words. For leaf
+index $i<2^{32}$ in tree $t$, initialize the capacity to
+`[(0x4c45414600000000 XOR (t << 32)) | i, count, degree, 0]`, with degree
+1 or 3. Add up to 12 successive base coefficients to the rate per
+permutation, permuting at least once. Keep the first four lanes.
 
-Sort and deduplicate openings only. Send the unique coset payloads first.
-At each level from leaves to root visit active parents in ascending order
-and emit only missing child digests in lane order. Replace the active set
-by those parents. Reject empty, repeated, unsorted or out-of-bounds leaf
-lists, noncanonical words, leftover bytes and missing siblings. For $L$
-unique leaves and $U$ distinct internal nodes the sibling count telescopes
-to $3U+1-L$ per tree. The verifier uses one scratch slot per unique leaf.
+For an internal node concatenate its four ordered children. Add
+`0x4e4f440000000000 | (t << 32) | depth` to lane 15, permute once and
+add the first child to the first four outputs. Root depth is zero.
+Consume missing children in level, parent and lane order. A four-way
+level consumes two index bits. The level-9 setup frontier applies to
+the binary Keccak suite only.
 
-Concatenate the 48-byte witness root, Phase 1 Zerocheck and LogUp bodies,
-then [WHIR steps 2–5](#whir-transcript-and-compact-proof) with the above
-duplex, four-way openings and 48-byte roots. Use one OOD answer and two
-u64be nonces. The final polynomial has 128 coefficients in NonZk and 256 in Zk.
-
-In v2, after binding the final coefficients and authenticating the last
-queries, append a terminal sumcheck. Compute the folded answers in draw
-order, absorb them as `shift` and draw `gamma` at the final iteration.
-For answer $a_j$ at folded point $x_j$, add $\gamma^{j+1} a_j$ to the
-current claim and $\gamma^{j+1}(1,x_j,x_j^2,\ldots)$ to the remaining
-weight, starting at $j=0$. No OOD randomizer occupies the first power in
-this iteration. Finish the inner product with 7 or 8 quadratic rounds
-using `sc` and `fold` at consecutive global steps starting at 9. This
-adds 336 or 384 bytes. Multiply the MLE of the final coefficient table at
-the new coins by the evaluation of the entire weight at the appropriate
-fold coordinates. Check equality to the final claim. These extra messages
-are functions of already disclosed data. Charge an additional
-$(q_{last}+2\log_2 |f_{last}|)/p$ for batching and sumcheck.
-
-| Mode | Physical log degree | $b_0$ | JBR m | Folds | Shrink | Queries | Work | Four-way heights | Budget |
-| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- | ---: |
-| NonZk | 16 | 12 | 4 | 4,5 | 1,1 | 18,15 | 26,24 | 12,11 | 979 |
-| Zk | 17 | 12 | 3 | 5,4 | 1,1 | 18,14 | 26,24 | 12,12 | 1,139 |
-
-The budget counts potential WHIR field disclosures. Zk uses 65,536
-independent paired masks and the separate 283 GKR coefficients, subject
-to the existing [privacy limits](security-invariants.md#zero-knowledge).
-The test-only policy changes $b_0$ to 4, queries to 4,3 and work to 8,8.
-
-### Measured Stage A costs
-
-The [production fixtures](../crates/wrapper-core/tests/stage_a_vectors)
-use input [1,2,3,4] on an Apple M4 Pro. T, L and U count transcript
-permutations including work, leaf permutations and distinct parent
-compressions. Products count native field multiplications including
-squares and constant products outside the permutation. Fresh randomness
-and grinding can change the paths. Fast measurements are illustrative.
-
-| Inner policy | Proof bytes | T | L | U | Permutations | GKR and wiring products | WHIR products | Fifth powers |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fast NonZk | 22,504 | 175 | 30 | 45 | 250 | 4,279 | 3,284 | 30,250 |
-| Fast Zk | 26,632 | 227 | 33 | 45 | 305 | 4,914 | 6,161 | 36,905 |
-| Production NonZk | 73,720 | 183 | 144 | 308 | 635 | 4,279 | 6,496 | 76,835 |
-| Production Zk | 79,432 | 235 | 150 | 316 | 701 | 4,914 | 9,417 | 84,821 |
-
-The verifier shares four-bit root tables and inverse twiddles across
-queries. Each butterfly on $a=f(z), b=f(-z)$ at coin $r$ computes
-$((1-r)(a+b)+r(a-b)/z)/2$ at $z^2$. Native verification moves the
-normalization to the end. The terminal evaluation shares common point
-prefixes and folds the sparse wiring interval directly.
-
-The duplex already buffered absorbs across frame boundaries in v1.
-In v2 compact framing and joint independent draws reduce the number of
-permutations, but 12 gate and 78 lookup rounds each need a fresh squeeze
-after a prover message. Caching those coins in advance would change
-Fiat–Shamir dependencies. Folds 3,4 would leave 512 or 1,024 final
-coefficients, exceeding the 256-coefficient bound. The
-[search](../soundcalc/README.md#two-stage-profiles) minimizes fixed
-witness cells over two and three rounds. Both original fold schedules
-remain optimal in that space. Even the compact production fixtures need
-more than 65,536 S-box output cells. An independent lower bound
-rules out n16 throughout this layout family. At log inverse rate $b_i$,
-strict JBR requires at least $1+\lfloor 2(128-w_i)/b_i\rfloor$ draws for
-work $w_i$. Even removing the final size limit and allowing two to four
-iterations, enumerate 7–12 initial rate bits, folds 1–5, halving, even
-index widths and up to 32 draws. Count only the 90 dependent GKR coins,
-the final coefficients at rate six and maximally spread compact paths
-with their leaves. The minima are 564 and 611 permutations respectively,
-or 68,244 and 73,931 fifth powers before other constraints.
+See the [G1 schedules](../soundcalc/README.md) for the proposed native
+layout and the limits of its capacity estimate.
 
 ## Stage B native verifier
+
+> Historical implementation at `b66be7f`. Its deployment tables, wire sizes
+> and measurements do not apply to Goldilocks³.
 
 The [program](../crates/circuit-dsl/src/stage_b.rs) has one n17 witness
 and four virtual columns $(X,A,B,Y)$ with one relation $X^5+AB-Y=0$.

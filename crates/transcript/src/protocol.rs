@@ -1,6 +1,6 @@
 //! Shared protocol operations. The suite fixes both the channel and digest width.
 use crate::{Digest, Hasher, Transcript, TranscriptError};
-use starkryoshka_field::Fp;
+use starkryoshka_field::Ef;
 type Result<T> = core::result::Result<T, TranscriptError>;
 
 /// A protocol suite with a fixed transcript representation.
@@ -22,7 +22,7 @@ impl<H: Hasher> Suite for H {
     fn session(mode: u8, base: Digest, kind: &[u8]) -> Result<Self::Channel> {
         let param = H::hash(
             crate::Domain::Init,
-            &[b"starkryoshka/params/v1", &base, &[mode]],
+            &[b"starkryoshka/params/v2", &base, &[mode]],
         )?;
         Transcript::init_with_mode(0, 0, mode, param, [0; 32], kind)
     }
@@ -45,32 +45,32 @@ pub trait Coins {
     /// Bind a field vector.
     /// # Errors
     /// Rejects oversized frames.
-    fn absorb_fields(&mut self, label: &[u8], round: u32, values: &[Fp]) -> Result<()>;
+    fn absorb_fields(&mut self, label: &[u8], round: u32, values: &[Ef]) -> Result<()>;
     /// Bind a scalar.
     /// # Errors
     /// Rejects oversized frames.
-    fn absorb_field(&mut self, label: &[u8], round: u32, value: Fp) -> Result<()> {
+    fn absorb_field(&mut self, label: &[u8], round: u32, value: Ef) -> Result<()> {
         self.absorb_fields(label, round, &[value])
     }
     /// Draw a scalar.
     /// # Errors
     /// Rejects framing or retry overflow.
-    fn challenge_field(&mut self, label: &[u8], round: u32) -> Result<Fp> {
+    fn challenge_field(&mut self, label: &[u8], round: u32) -> Result<Ef> {
         self.challenge_field_with_filter(label, round, |_| true)
     }
     /// Draw a vector starting at a given round.
     /// # Errors
     /// Rejects framing or counter overflow.
-    fn challenge_fields(&mut self, label: &[u8], round: u32, out: &mut [Fp]) -> Result<()>;
+    fn challenge_fields(&mut self, label: &[u8], round: u32, out: &mut [Ef]) -> Result<()>;
     /// Draw from an accepted subset.
     /// # Errors
     /// Rejects framing or retry overflow.
-    fn challenge_field_with_filter<F: Fn(Fp) -> bool>(
+    fn challenge_field_with_filter<F: Fn(Ef) -> bool>(
         &mut self,
         label: &[u8],
         round: u32,
         accept: F,
-    ) -> Result<Fp>;
+    ) -> Result<Ef>;
     /// Draw indices with replacement.
     /// # Errors
     /// Rejects invalid widths or counter overflow.
@@ -100,13 +100,13 @@ impl<H: Hasher> Coins for Transcript<H> {
     fn absorb(&mut self, l: &[u8], r: u32, b: &[u8]) -> Result<()> {
         self.absorb(l, r, b)
     }
-    fn absorb_fields(&mut self, l: &[u8], r: u32, v: &[Fp]) -> Result<()> {
+    fn absorb_fields(&mut self, l: &[u8], r: u32, v: &[Ef]) -> Result<()> {
         self.absorb_fields(l, r, v)
     }
     fn absorb_digest(&mut self, l: &[u8], r: u32, d: &Digest) -> Result<()> {
         self.absorb_digest(l, r, d)
     }
-    fn challenge_fields(&mut self, l: &[u8], r: u32, out: &mut [Fp]) -> Result<()> {
+    fn challenge_fields(&mut self, l: &[u8], r: u32, out: &mut [Ef]) -> Result<()> {
         for (i, x) in out.iter_mut().enumerate() {
             *x = self.challenge_field(
                 l,
@@ -116,12 +116,12 @@ impl<H: Hasher> Coins for Transcript<H> {
         }
         Ok(())
     }
-    fn challenge_field_with_filter<F: Fn(Fp) -> bool>(
+    fn challenge_field_with_filter<F: Fn(Ef) -> bool>(
         &mut self,
         l: &[u8],
         r: u32,
         f: F,
-    ) -> Result<Fp> {
+    ) -> Result<Ef> {
         self.challenge_field_with_filter(l, r, f)
     }
     fn challenge_indices(&mut self, l: &[u8], r: u32, w: u32, out: &mut [u64]) -> Result<()> {

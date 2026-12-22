@@ -6,12 +6,14 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
-from .field import PROTH191, verify_field
+from .field import GOLDILOCKS3, verify_field
 from .sizes import FRONTIER, PIOP_CLAIMS, piop_rounds
 from .whir_jbr import WHIR, ExplicitBounds, JohnsonBoundRegime, WHIRConfig, integer
 
 PACKAGE = Path(__file__).resolve().parent
-PARAMS = PACKAGE / "params" if (PACKAGE / "params").is_dir() else PACKAGE.parent / "params"
+PARAMS = (
+    PACKAGE / "params" if (PACKAGE / "params").is_dir() else PACKAGE.parent / "params"
+)
 STAGE_A = "stage_a_n16_poseidon2.json"
 STAGE_B = "stage_b_n17_keccak.json"
 GPU = ("stage_b_n17_gpu_b13.json", "stage_b_n17_gpu_b14.json")
@@ -32,7 +34,7 @@ class Profile:
     insecure_test_only: bool
     grinding_bits_folding: list[list[int]] | None = None
 
-    def config(self, field=PROTH191):
+    def config(self, field=GOLDILOCKS3):
         m = len(self.folding_factors)
         folds = self.grinding_bits_folding
         if folds is None:
@@ -64,10 +66,10 @@ def piop_errors(log_degree, field):
     n = 2**log_degree
     layers = log_degree + 1
     rounds = piop_rounds(log_degree) - log_degree
-    # Degree-255 gate batching, row equality, cubic rounds, beta and alpha batching
+    # Degree-255 gate batching, row equality, degree-eight rounds, beta and alpha batching
     # and the private mask linear-combination challenges (nonzero).
     return {
-        "GKR": Fraction(255 + 4 * log_degree + PIOP_CLAIMS + 1, field.F)
+        "GKR": Fraction(255 + 9 * log_degree + PIOP_CLAIMS + 1, field.F)
         + Fraction(2, field.F - 1)  # gate mask and cross-reduction merge
         + Fraction(688, field.F - 1)  # mini-circuit wiring, including padding
         + Fraction(12 * 15, field.F),  # up to 12 zero subcubes of dimension <= 15
@@ -99,7 +101,7 @@ class Analysis:
         return -math.log2(max(self.oods.values()))
 
 
-def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None, algebraic=False):
+def analyze(profile, field=GOLDILOCKS3, *, batch_size=2, row_log=None, algebraic=False):
     integer(profile.explicit_m, 1, 2**32 - 1)
     for seq in (
         profile.folding_factors,
@@ -117,7 +119,9 @@ def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None, algebraic=Fa
     if row_log is None:
         row_log = profile.log_degree
     integer(row_log, 1, profile.log_degree)
-    whir = WHIR(replace(profile.config(field), batch_size=batch_size), algebraic=algebraic)
+    whir = WHIR(
+        replace(profile.config(field), batch_size=batch_size), algebraic=algebraic
+    )
     if (
         whir.config.num_iterations < 2
         or whir.log_domain_sizes[0] - profile.folding_factors[0] < FRONTIER
@@ -142,16 +146,23 @@ def analyze(profile, field=PROTH191, *, batch_size=2, row_log=None, algebraic=Fa
 def verify(profile, *, expanded=False, batch_size=2, row_log=None):
     """Only production profiles can pass this entry point."""
     verify_field()
-    if profile.insecure_test_only is not False or profile.grinding_bits_folding is not None:
+    if (
+        profile.insecure_test_only is not False
+        or profile.grinding_bits_folding is not None
+    ):
         raise ValueError("insecure test profile forbidden in production")
     if profile.log_degree not in DEGREES:
         raise ValueError("unsupported circuit size")
     # Private WHIR adds one low variable without changing the rate or fold schedule.
     rows = profile.log_degree if row_log is None else row_log
     integer(rows, 1, profile.log_degree)
-    physical = replace(profile, log_degree=profile.log_degree + 1) if expanded else profile
+    physical = (
+        replace(profile, log_degree=profile.log_degree + 1) if expanded else profile
+    )
     result = analyze(physical, batch_size=batch_size, row_log=rows)
-    if profile.grinding_bits_queries != [26] + [24] * (result.whir.config.num_iterations - 1):
+    if profile.grinding_bits_queries != [26] + [24] * (
+        result.whir.config.num_iterations - 1
+    ):
         raise ValueError("production requires 26/24 query grinding")
     for key, error in {**result.errors, **result.piop}.items():
         if error > LIMIT:

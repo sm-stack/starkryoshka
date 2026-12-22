@@ -1,6 +1,6 @@
 //! Ordered four-way authentication. Height counts pairs of index bits.
 use super::{MerkleError as Error, validate_indices};
-use starkryoshka_field::Fp;
+use starkryoshka_field::{Element, Fp};
 use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, decode};
 
 #[cfg(feature = "metrics")]
@@ -27,43 +27,43 @@ type Result<T> = core::result::Result<T, Error>;
 /// Hash a length-bound field payload at an absolute leaf index.
 /// # Errors
 /// Rejects oversized indices and payloads.
-pub fn leaf(id: u8, index: u64, values: &[Fp]) -> Result<Digest> {
+pub fn leaf<T: Element>(id: u8, index: u64, values: &[T]) -> Result<Digest> {
     if index >= 1 << 32 {
         return Err(Error::IndexOutOfBounds);
     }
+    let lanes = values
+        .len()
+        .checked_mul(T::DEGREE)
+        .ok_or(Error::FrameOverflow)?;
     #[cfg(feature = "metrics")]
-    LEAVES.set(
-        LEAVES
-            .get()
-            .wrapping_add(values.len().div_ceil(6).max(1) as u64),
-    );
-    let mut s = [Fp::ZERO; 8];
-    s[6] = Fp::from_u64(0x4c45_4146_0000_0000 ^ u64::from(id) << 32 | index);
-    s[7] = Fp::from_u64(
+    LEAVES.set(LEAVES.get().wrapping_add(lanes.div_ceil(12).max(1) as u64));
+    let mut s = [Fp::ZERO; 16];
+    s[12] = Fp::from_u64(0x4c45_4146_0000_0000 ^ u64::from(id) << 32 | index);
+    s[13] = Fp::from_u64(
         u32::try_from(values.len())
             .map_err(|_| Error::FrameOverflow)?
             .into(),
     );
-    if values.is_empty() {
-        Poseidon2::permute(&mut s);
-    }
-    for part in values.chunks(6) {
-        for (x, &v) in s.iter_mut().zip(part) {
+    s[14] = Fp::from_u64(T::DEGREE as u64);
+    let mut elements = values.iter().flat_map(Element::coefficients);
+    for _ in 0..lanes.div_ceil(12).max(1) {
+        for (x, &v) in s[..12].iter_mut().zip(&mut elements) {
             *x += v;
         }
         Poseidon2::permute(&mut s);
     }
-    Ok([s[0], s[1]])
+    Ok(core::array::from_fn(|i| s[i]))
 }
 
 /// Compress four ordered digests at an absolute parent depth in one permutation.
+#[must_use]
 pub fn node(id: u8, depth: u32, children: [Digest; 4]) -> Digest {
     #[cfg(feature = "metrics")]
     PARENTS.set(PARENTS.get().wrapping_add(1));
-    let mut s = core::array::from_fn(|i| children[i / 2][i % 2]);
-    s[7] += Fp::from_u64(0x4e4f_4400_0000_0000 | u64::from(id) << 32 | u64::from(depth));
+    let mut s = core::array::from_fn(|i| children[i / 4][i % 4]);
+    s[15] += Fp::from_u64(0x4e4f_4400_0000_0000 | u64::from(id) << 32 | u64::from(depth));
     Poseidon2::permute(&mut s);
-    [s[0] + children[0][0], s[1] + children[0][1]]
+    core::array::from_fn(|i| s[i] + children[0][i])
 }
 
 /// One slot per opened leaf.
@@ -94,10 +94,10 @@ impl Tree {
     /// Verify full field payloads and a canonical sibling stream.
     /// # Errors
     /// Rejects malformed paths, scratch shortages and root mismatches.
-    pub fn verify(
+    pub fn verify<T: Element>(
         self,
         indices: &[u64],
-        payloads: &[&[Fp]],
+        payloads: &[&[T]],
         siblings: &[Digest],
         scratch: &mut [Scratch],
     ) -> Result<()> {
@@ -112,7 +112,7 @@ impl Tree {
         )
     }
 
-    /// Authenticate pre-hashed leaves against canonical big-endian sibling pairs.
+    /// Authenticate pre-hashed leaves against canonical big-endian siblings.
     /// The caller binds the exact indices and tree ID with [`leaf`].
     /// # Errors
     /// Rejects malformed paths, scratch shortages and root mismatches.
@@ -120,7 +120,7 @@ impl Tree {
         self,
         indices: &[u64],
         leaves: &[Digest],
-        siblings: &[[u8; 48]],
+        siblings: &[[u8; 32]],
         scratch: &mut [Scratch],
     ) -> Result<()> {
         if indices.len() != leaves.len() {
@@ -210,7 +210,8 @@ impl Poseidon2Merkle4 {
         }
         Ok(Self(levels))
     }
-    /// Return the two-word root.
+    /// Return the four-word root.
+    #[must_use]
     pub fn root(&self) -> Digest {
         self.0[self.0.len() - 1][0]
     }
@@ -244,11 +245,11 @@ mod tests {
     use super::*;
     #[test]
     fn compression_vector() {
-        let children = [[1, 2], [3, 4], [5, 6], [7, 8]].map(|pair| pair.map(Fp::from_u64));
-        let expected = hex_literal::hex!(
-            "15a4d1b6faf1c42b919cbca2a851d0181751ef30c49ce749
-             534341d37eb7f125ec82c7b18ec1f73664523e1b74b415b4"
-        );
+        let children = core::array::from_fn(|i| {
+            core::array::from_fn(|j| Fp::from_u64((4 * i + j + 1) as u64))
+        });
+        let expected =
+            hex_literal::hex!("ab91ab8ab99b043699393af23def3be2da943d11002dcc658fed924dcfe00532");
         assert_eq!(Some(node(7, 3, children)), decode(&expected));
     }
 
