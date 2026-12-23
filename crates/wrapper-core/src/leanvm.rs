@@ -35,8 +35,8 @@ pub const AUX_COLS: usize = 18;
 pub const OPENINGS: usize = MAIN_COLS + AUX_COLS + 3;
 /// Maximum degree of the Plonkish AIR-LogUp constraint polynomial in the row variable.
 pub const DEGREE: usize = 3;
-/// Maximum supported `row_log` for fixed-size `no_std` verifier buffers (`log_degree <= 23`).
-pub const MAX_ROW_LOG: usize = 18;
+/// Maximum supported `row_log` for fixed-size `no_std` verifier buffers (`log_degree <= 24`).
+pub const MAX_ROW_LOG: usize = 19;
 
 const STAGE_A_LEANVM_VERSION: &[u8] = b"starkryoshka/stage-a/leanvm-air-logup/v1/goldilocks3";
 
@@ -50,7 +50,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Production 128-bit JBR policy for `row_log` (`16`, `17`, or `18`).
+    /// Production 128-bit JBR policy for `row_log` (`16`, `17`, `18`, or `19`).
     #[must_use]
     pub const fn production(row_log: usize) -> Self {
         Self {
@@ -59,7 +59,7 @@ impl Policy {
         }
     }
 
-    /// Test-only fast policy (low blowup, 8-bit grinding, small query counts) for `row_log` `16..=18`.
+    /// Test-only fast policy (low blowup, 8-bit grinding, small query counts) for `row_log` `16..=19`.
     #[must_use]
     pub const fn test_only(row_log: usize) -> Self {
         Self {
@@ -74,86 +74,79 @@ impl Policy {
     /// and `log_degree - sum(k) <= 8`.
     ///
     /// # Errors
-    /// Rejects unsupported `row_log` outside `16..=18`.
+    /// Rejects unsupported `row_log` outside `16..=19`.
     pub fn schedule(self) -> Result<WhirParams<'static>> {
         if !(16..=MAX_ROW_LOG).contains(&self.row_log) {
             return Err(Error::Statement);
         }
         let log_degree = u32::try_from(self.row_log + COL_LOG).map_err(|_| Error::Statement)?;
+        let make = |b0, folds, shrink, qs, ws, oods| WhirParams {
+            log_degree,
+            log_inv_rate: b0,
+            folding_factors: folds,
+            domain_shrink: shrink,
+            num_queries: qs,
+            grinding_bits_queries: ws,
+            num_ood_samples: oods,
+            batch_size: 1,
+            constraint_degree: 3,
+            hash_size_bits: 256,
+            wrap_mode: WrapMode::NonZk,
+            frontier_depth: 0,
+            min_zk_blinding_dof: 0,
+        };
         if self.fast {
-            let (b0, folds, shrink): (u32, &'static [u8], &'static [u8]) = match self.row_log {
-                // n=21, b0=2 -> dom=[23,22,21], k=[5,4,5] -> h=[18,18,16], final=7
-                16 => (2, &[5, 4, 5], &[1, 1, 1]),
-                // n=22, b0=3 -> dom=[25,24,23], k=[5,4,5] -> h=[20,20,18], final=8
-                17 => (3, &[5, 4, 5], &[1, 1, 1]),
-                // n=23, b0=2 -> dom=[25,23,21], k=[5,5,5] -> h=[20,18,16], final=8
-                _ => (2, &[5, 5, 5], &[2, 2, 1]),
-            };
-            return Ok(WhirParams {
-                log_degree,
-                log_inv_rate: b0,
-                folding_factors: folds,
-                domain_shrink: shrink,
-                num_queries: &[4, 3, 2],
-                grinding_bits_queries: &[8, 8, 8],
-                num_ood_samples: &[1, 1],
-                batch_size: 1,
-                constraint_degree: 3,
-                hash_size_bits: 256,
-                wrap_mode: WrapMode::NonZk,
-                frontier_depth: 0,
-                min_zk_blinding_dof: 0,
+            return Ok(match self.row_log {
+                16 => make(2, &[5, 4, 5], &[1, 1, 1], &[4, 3, 2], &[8, 8, 8], &[1, 1]),
+                17 => make(3, &[5, 4, 5], &[1, 1, 1], &[4, 3, 2], &[8, 8, 8], &[1, 1]),
+                18 => make(2, &[5, 5, 5], &[2, 2, 1], &[4, 3, 2], &[8, 8, 8], &[1, 1]),
+                _ => make(
+                    2,
+                    &[4, 4, 4, 4],
+                    &[2, 2, 2, 1],
+                    &[4, 3, 2, 2],
+                    &[8, 8, 8, 8],
+                    &[1, 1, 1],
+                ),
             });
         }
         match self.row_log {
             // soundcalc leanvm_r16_n21: wrapper 129.39b, 3-way 128.66b
-            16 => Ok(WhirParams {
-                log_degree,
-                log_inv_rate: 9,
-                folding_factors: &[4, 5, 4],
-                domain_shrink: &[1, 1, 1],
-                num_queries: &[31, 22, 17],
-                grinding_bits_queries: &[18, 16, 16],
-                num_ood_samples: &[1, 1],
-                batch_size: 1,
-                constraint_degree: 3,
-                hash_size_bits: 256,
-                wrap_mode: WrapMode::NonZk,
-                frontier_depth: 0,
-                min_zk_blinding_dof: 0,
-            }),
+            16 => Ok(make(
+                9,
+                &[4, 5, 4],
+                &[1, 1, 1],
+                &[31, 22, 17],
+                &[18, 16, 16],
+                &[1, 1],
+            )),
             // soundcalc leanvm_r17_n22: wrapper 129.32b, 3-way 128.62b
-            17 => Ok(WhirParams {
-                log_degree,
-                log_inv_rate: 9,
-                folding_factors: &[5, 4, 5],
-                domain_shrink: &[1, 1, 1],
-                num_queries: &[30, 22, 16],
-                grinding_bits_queries: &[18, 16, 16],
-                num_ood_samples: &[1, 1],
-                batch_size: 1,
-                constraint_degree: 3,
-                hash_size_bits: 256,
-                wrap_mode: WrapMode::NonZk,
-                frontier_depth: 0,
-                min_zk_blinding_dof: 0,
-            }),
+            17 => Ok(make(
+                9,
+                &[5, 4, 5],
+                &[1, 1, 1],
+                &[30, 22, 16],
+                &[18, 16, 16],
+                &[1, 1],
+            )),
             // soundcalc leanvm_r18_n23: wrapper 129.44b, 3-way 128.69b
-            18 => Ok(WhirParams {
-                log_degree,
-                log_inv_rate: 8,
-                folding_factors: &[5, 5, 5],
-                domain_shrink: &[2, 2, 1],
-                num_queries: &[32, 24, 19],
-                grinding_bits_queries: &[20, 18, 16],
-                num_ood_samples: &[1, 1],
-                batch_size: 1,
-                constraint_degree: 3,
-                hash_size_bits: 256,
-                wrap_mode: WrapMode::NonZk,
-                frontier_depth: 0,
-                min_zk_blinding_dof: 0,
-            }),
+            18 => Ok(make(
+                8,
+                &[5, 5, 5],
+                &[2, 2, 1],
+                &[32, 24, 19],
+                &[20, 18, 16],
+                &[1, 1],
+            )),
+            // soundcalc leanvm_r19_n24: wrapper 129.43b, 3-way 128.69b
+            19 => Ok(make(
+                8,
+                &[4, 4, 4, 4],
+                &[2, 2, 2, 1],
+                &[32, 26, 22, 18],
+                &[22, 18, 16, 16],
+                &[1, 1, 1],
+            )),
             _ => Err(Error::Statement),
         }
     }
@@ -837,3 +830,33 @@ mod prover_impl {
 
 #[cfg(feature = "prover")]
 pub use prover_impl::prove;
+
+/// Measure exact Goldilocks Poseidon2 permutation counts during Stage A `leanVM` verification
+/// (for Stage B-v2 trace sizing).
+///
+/// # Errors
+/// Returns the same errors as [`verify`].
+#[cfg(feature = "metrics")]
+pub fn verify_with_stats(
+    policy: Policy,
+    public: PublicInputs,
+    proof: &[u8],
+) -> Result<super::stage_a::StageAStats> {
+    use starkryoshka_merkle::quaternary;
+    let snapshot = || {
+        [
+            poseidon2::permutations(),
+            quaternary::leaves(),
+            quaternary::parents(),
+        ]
+    };
+    let start = snapshot();
+    verify(policy, public, proof)?;
+    let end = snapshot();
+    let [all, leaves, parents] = core::array::from_fn(|i| end[i].wrapping_sub(start[i]));
+    Ok(super::stage_a::StageAStats {
+        transcript: all - leaves - parents,
+        leaves,
+        parents,
+    })
+}

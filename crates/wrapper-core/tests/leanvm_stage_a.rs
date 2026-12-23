@@ -104,6 +104,18 @@ fn leanvm_case_a_stage_a_e2e_and_tamper_checks() -> TestResult {
     verify(policy, public, &proof)?;
     let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
 
+    #[cfg(feature = "metrics")]
+    {
+        let stats = starkryoshka_wrapper_core::leanvm::verify_with_stats(policy, public, &proof)?;
+        eprintln!(
+            "[leanvm stage-a fast metrics] perms={} (transcript={}, leaves={}, parents={})",
+            stats.permutations(),
+            stats.transcript,
+            stats.leaves,
+            stats.parents
+        );
+    }
+
     eprintln!(
         "[leanvm stage-a fast] row_log={} rows={} lookups=(xor={}, clmul={}) proof={} B prove={:.1} ms verify={:.2} ms",
         row_log,
@@ -158,6 +170,18 @@ fn leanvm_stage_a_production_128bit_bench() -> TestResult {
     verify(policy, public, &proof)?;
     let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
 
+    #[cfg(feature = "metrics")]
+    {
+        let stats = starkryoshka_wrapper_core::leanvm::verify_with_stats(policy, public, &proof)?;
+        eprintln!(
+            "[leanvm stage-a fast metrics] perms={} (transcript={}, leaves={}, parents={})",
+            stats.permutations(),
+            stats.transcript,
+            stats.leaves,
+            stats.parents
+        );
+    }
+
     eprintln!(
         "[leanvm stage-a prod 128b] row_log={} proof={} B prove={:.2} s verify={:.2} ms",
         compiled.stats.row_log,
@@ -170,7 +194,7 @@ fn leanvm_stage_a_production_128bit_bench() -> TestResult {
 
 #[test]
 fn leanvm_production_schedules_are_whir_valid() -> TestResult {
-    for row_log in 16..=18 {
+    for row_log in 16..=19 {
         let sched = Policy::production(row_log).schedule()?;
         sched.validate()?;
         // Verify even 4-ary heights directly.

@@ -119,9 +119,59 @@ pub mod prover {
             [p0[0], p0[1], r2, r3, r4, r5, p1[2], p1[3]]
         }
 
+        /// Reduce a 16-byte carry-less product modulo `x^64 + 0x1B`.
+        fn reduce_k(&mut self, full: [u8; 16]) -> K {
+            // hi * 0x1B has 9 bytes (bytes 0..8 + carry byte 8 < 16); fold byte 8 * 0x1B into byte 0.
+            let mut acc = [0u8; 8];
+            acc.copy_from_slice(&full[..8]);
+            let mut spill = 0u8;
+            for i in 0..8 {
+                let prod = self.clmul8_bytes(full[8 + i], 0x1b);
+                acc[i] = self.xor8(acc[i], prod[0]);
+                if i + 1 < 8 {
+                    acc[i + 1] = self.xor8(acc[i + 1], prod[1]);
+                } else {
+                    spill = prod[1];
+                }
+            }
+            if spill != 0 {
+                let fold = self.clmul8_bytes(spill, 0x1b);
+                acc[0] = self.xor8(acc[0], fold[0]);
+            }
+            K(u64::from_le_bytes(acc))
+        }
+
+        /// Emit `64`-bit `K` squaring via 8 `CLMUL_8(b_i, b_i)` lookups + `0x1B` reduction
+        /// (linear in characteristic 2: `(sum b_i x^(8i))^2 = sum clmul8(b_i, b_i) x^(16i)`).
+        fn square_k(&mut self, a: K) -> K {
+            if a.0 == 0 || a.0 == 1 {
+                return a;
+            }
+            let ab = a.0.to_le_bytes();
+            let mut full = [0u8; 16];
+            for i in 0..8 {
+                let sq = self.clmul8_bytes(ab[i], ab[i]);
+                full[2 * i] = sq[0];
+                full[2 * i + 1] = sq[1];
+            }
+            self.reduce_k(full)
+        }
+
         /// Emit `64×64 -> 128`-bit carry-less multiplication using 3-way Karatsuba (`27` `CLMUL_8`),
         /// then reduce modulo `x^64 + x^4 + x^3 + x + 1` using byte-wise `CLMUL_8(_, 0x1B)` + `XOR_8`.
         fn mul_k(&mut self, a: K, b: K) -> K {
+            if a.0 == 0 || b.0 == 0 {
+                return K::ZERO;
+            }
+            if a.0 == 1 {
+                return b;
+            }
+            if b.0 == 1 {
+                return a;
+            }
+            if a == b {
+                return self.square_k(a);
+            }
             let ab = a.0.to_le_bytes();
             let bb = b.0.to_le_bytes();
             let p0 = self.clmul32([ab[0], ab[1], ab[2], ab[3]], [bb[0], bb[1], bb[2], bb[3]]);
@@ -145,28 +195,17 @@ pub mod prover {
                 let m_hi = self.xor8(m_hi, p1[4 + i]);
                 full[8 + i] = self.xor8(p1[i], m_hi);
             }
-
-            // Reduce high 8 bytes modulo x^64 + 0x1B:
-            // hi * 0x1B has 9 bytes (bytes 0..8 + carry byte 8 < 16); fold byte 8 * 0x1B into byte 0!
-            let mut acc = [0u8; 8];
-            acc.copy_from_slice(&full[..8]);
-            let mut spill = 0u8;
-            for i in 0..8 {
-                let prod = self.clmul8_bytes(full[8 + i], 0x1b);
-                acc[i] = self.xor8(acc[i], prod[0]);
-                if i + 1 < 8 {
-                    acc[i + 1] = self.xor8(acc[i + 1], prod[1]);
-                } else {
-                    spill = prod[1];
-                }
-            }
-            let fold = self.clmul8_bytes(spill, 0x1b);
-            acc[0] = self.xor8(acc[0], fold[0]);
-            K(u64::from_le_bytes(acc))
+            self.reduce_k(full)
         }
 
         /// Emit `64`-bit `K` addition (XOR) via 8 `XOR_8` lookups.
         fn add_k(&mut self, a: K, b: K) -> K {
+            if a.0 == 0 {
+                return b;
+            }
+            if b.0 == 0 {
+                return a;
+            }
             let ab = a.0.to_le_bytes();
             let bb = b.0.to_le_bytes();
             let mut out = [0u8; 8];
@@ -178,6 +217,12 @@ pub mod prover {
 
         /// Emit `E = K[y]/(y^3 + y + 1)` addition via 3 `K`-XORs (`24` `XOR_8` lookups).
         fn add_e(&mut self, a: E, b: E) -> E {
+            if a == E::ZERO {
+                return b;
+            }
+            if b == E::ZERO {
+                return a;
+            }
             E::new(
                 self.add_k(K(a.c0), K(b.c0)).0,
                 self.add_k(K(a.c1), K(b.c1)).0,
@@ -185,8 +230,48 @@ pub mod prover {
             )
         }
 
-        /// Emit `E = K[y]/(y^3 + y + 1)` Karatsuba multiplication (`6` `K`-muls + `15` `K`-XORs).
+        /// Emit `E` squaring in `K[y]/(y^3 + y + 1)`:
+        /// `(a0 + a1 y + a2 y^2)^2 = a0^2 + a2^2 y + (a1^2 + a2^2) y^2` (`3` `K`-squares + `1` `K`-XOR).
+        fn square_e(&mut self, a: E) -> E {
+            let s0 = self.square_k(K(a.c0));
+            let s1 = self.square_k(K(a.c1));
+            let s2 = self.square_k(K(a.c2));
+            let c2 = self.add_k(s1, s2);
+            E::new(s0.0, s2.0, c2.0)
+        }
+
+        /// Emit `E = K[y]/(y^3 + y + 1)` multiplication with fast paths for zero/one,
+        /// `E` squaring (`3` `K`-squares), and base-field `E * K` (`3` `K`-muls), falling back
+        /// to 3-way Karatsuba (`6` `K`-muls + `15` `K`-XORs).
         fn mul_e(&mut self, a: E, b: E) -> E {
+            if a == E::ZERO || b == E::ZERO {
+                return E::ZERO;
+            }
+            if a == E::ONE {
+                return b;
+            }
+            if b == E::ONE {
+                return a;
+            }
+            if a == b {
+                return self.square_e(a);
+            }
+            if b.c1 == 0 && b.c2 == 0 {
+                let s = K(b.c0);
+                return E::new(
+                    self.mul_k(K(a.c0), s).0,
+                    self.mul_k(K(a.c1), s).0,
+                    self.mul_k(K(a.c2), s).0,
+                );
+            }
+            if a.c1 == 0 && a.c2 == 0 {
+                let s = K(a.c0);
+                return E::new(
+                    self.mul_k(K(b.c0), s).0,
+                    self.mul_k(K(b.c1), s).0,
+                    self.mul_k(K(b.c2), s).0,
+                );
+            }
             let (a0, a1, a2) = (K(a.c0), K(a.c1), K(a.c2));
             let (b0, b1, b2) = (K(b.c0), K(b.c1), K(b.c2));
 
@@ -229,6 +314,13 @@ pub mod prover {
     pub fn compile_leanvm_trace(trace: &LeanVmTrace) -> Option<CompiledLeanVmTrace> {
         let mut emitter = LookupEmitter::new();
 
+        for perm in &trace.perms {
+            let mut state = perm.input;
+            starkryoshka_transcript::poseidon2::Poseidon2::permute(&mut state);
+            if state != perm.output {
+                return None;
+            }
+        }
         for rec in &trace.k_muls {
             if emitter.mul_k(rec.a, rec.b) != rec.out {
                 return None;
@@ -421,5 +513,98 @@ mod tests {
         let mut bad_sum = aux;
         bad_sum.sums[1] += Ef::ONE;
         assert!(verify_compiled_air_with_aux(&compiled.query_rows, &bad_sum, gamma).is_err());
+    }
+
+    #[test]
+    #[ignore = "full 64x depth=12 Hashcaster Keccak GKR trace (16.7M rows, run with --release -- --ignored --nocapture)"]
+    fn real_leanvm_full_execution_with_keccak_ring_switch_and_bytecode_compiles() {
+        use starkryoshka_adapter_leanvm::{
+            bytecode, keccak, prove_case_a_full_execution, verify_case_a_full_execution,
+        };
+
+        let n_inst = 8usize;
+        let mut stacked = vec![0u64; n_inst << bytecode::BUS_BITS];
+        for pc in 0..n_inst {
+            if pc % 2 == 0 {
+                stacked[3 * n_inst + pc] = 1u64 << bytecode::OP_KECCAK;
+                stacked[bytecode::KECCAK_BYTECODE_FLAG_SLOT * n_inst + pc] =
+                    1u64 << bytecode::KECCAK_FLAG_STATE;
+            } else {
+                stacked[3 * n_inst + pc] = 1u64 << bytecode::OP_XOR;
+                stacked[4 * n_inst + pc] = (pc as u64) + 1;
+            }
+        }
+        let bc = bytecode::Bytecode::new(&stacked).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let pub_in = [
+            Fp::from_u64(0x111),
+            Fp::from_u64(0x222),
+            Fp::from_u64(0x333),
+            Fp::from_u64(0x444),
+        ];
+        // 64 real 24-round Ethereum Keccak-f[1600] permutations with depth=12 (2 segments -> stack_log=12).
+        let keccak_shape = keccak::KeccakShape {
+            log_steps: 6,
+            depth: 12,
+        };
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+        let keccak_inputs: Vec<[u64; keccak::STATE_LANES]> = (0..(1usize
+            << keccak_shape.log_steps))
+            .map(|_| core::array::from_fn(|_| next_u64()))
+            .collect();
+        let stack_log = keccak_shape.log_steps + keccak_shape.slot_bits();
+        let bus_depth = 4;
+        let lanes = 64;
+        let config = whir::test_config(stack_log, 2, vec![6, 4], 8);
+        let push: Vec<E> = (0..(1usize << bus_depth))
+            .map(|i| E::new(i as u64 + 7, i as u64 * 13 + 5, 19))
+            .collect();
+        let mut pull = push.clone();
+        pull.reverse();
+        let count = vec![E::ONE; 1usize << bus_depth];
+
+        let (public, proof) = prove_case_a_full_execution(
+            &bc,
+            pub_in,
+            &keccak_inputs,
+            keccak_shape,
+            [&push, &pull, &count],
+            bus_depth,
+            lanes,
+            &config,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let mut trace = LeanVmTrace::full();
+        let out = verify_case_a_full_execution(
+            &bc,
+            public,
+            keccak_shape,
+            bus_depth,
+            lanes,
+            &config,
+            &proof,
+            &mut trace,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+
+        let compiled =
+            compile_leanvm_trace(&trace).unwrap_or_else(|| unreachable!("compile failed"));
+        let gamma = Ef([
+            Fp::from_u64(0x1111_2222_3333_4444),
+            Fp::from_u64(0x5555_6666_7777_8888),
+            Fp::from_u64(0x9999_aaaa_bbbb_cccc),
+        ]);
+        let _aux = verify_compiled_air(&compiled, gamma)
+            .unwrap_or_else(|row| unreachable!("AIR failed at row {row}"));
+        println!(
+            "leanVM FULL (64x Keccak-f1600 depth=12 + RingSwitch + Bus + WHIR + Bytecode): {:?} -> {:?}",
+            out.stats, compiled.stats
+        );
     }
 }

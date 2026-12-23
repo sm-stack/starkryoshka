@@ -32,6 +32,8 @@ pub const DOMAIN_LEAF: u64 = 0x4c45_414e_0000_0001;
 pub const DOMAIN_NODE: u64 = 0x4c45_414e_0000_0002;
 /// Domain tag for `leanVM` Case A Fiat-Shamir sponge init (`"LEAN"` || 3).
 pub const DOMAIN_SPONGE: u64 = 0x4c45_414e_0000_0003;
+/// Domain tag for `leanVM` Case A stacked bytecode IV hashing (`"LEAN"` || 4).
+pub const DOMAIN_BYTECODE: u64 = 0x4c45_414e_0000_0004;
 
 /// Observation tag matching `leanVM`'s `DS_OBSERVE`.
 pub const DS_OBSERVE: u64 = 1;
@@ -116,6 +118,36 @@ pub fn encode_digest(digest: Digest) -> [u8; 32] {
 #[must_use]
 pub fn decode_digest(bytes: &[u8; 32]) -> Option<Digest> {
     starkryoshka_transcript::poseidon2::decode(bytes)
+}
+
+/// Domain-separated Goldilocks Poseidon2 sponge hash over arbitrary bytes (6 bytes = 48 bits/lane).
+#[must_use]
+pub fn hash_bytes_domain(domain: u64, data: &[u8], sink: &mut dyn PermSink) -> Digest {
+    let mut state = [Fp::ZERO; WIDTH];
+    state[RATE] = Fp::from_u64(DOMAIN_BYTECODE);
+    state[RATE + 1] = Fp::from_u64(domain);
+    state[RATE + 2] = Fp::from_u64(data.len() as u64);
+
+    let mut lane = 0usize;
+    for chunk in data.chunks(6) {
+        let mut v = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            v |= u64::from(b) << (8 * i);
+        }
+        state[lane] = Fp::from_u64(v);
+        lane += 1;
+        if lane == RATE {
+            permute_with(&mut state, sink);
+            lane = 0;
+        }
+    }
+    if lane > 0 || data.is_empty() {
+        for slot in &mut state[lane..RATE] {
+            *slot = Fp::ZERO;
+        }
+        permute_with(&mut state, sink);
+    }
+    [state[0], state[1], state[2], state[3]]
 }
 
 /// Convert a digest into two 128-bit `E` halves (matching `leanVM`'s `Digest::halves`).

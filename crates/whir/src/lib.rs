@@ -208,7 +208,7 @@ impl WhirParams<'_> {
             || self.domain_shrink.len() != m
             || self.num_ood_samples.len() != m - 1
             || self.num_ood_samples.iter().any(|&s| s != 1)
-            || !(1..=23).contains(&self.log_degree)
+            || !(1..=24).contains(&self.log_degree)
             || !(1..=12).contains(&self.log_inv_rate)
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3

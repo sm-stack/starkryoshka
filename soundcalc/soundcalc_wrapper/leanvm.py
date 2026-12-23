@@ -83,6 +83,21 @@ PROFILES = (
             insecure_test_only=False,
         ),
     ),
+    LeanVmStageAProfile(
+        name="leanvm_r19_n24",
+        row_log=19,
+        profile=Profile(
+            log_degree=24,
+            log_inv_rate=8,
+            explicit_m=2,
+            folding_factors=[4, 4, 4, 4],
+            domain_shrink=[2, 2, 2, 1],
+            num_queries=[32, 26, 22, 18],
+            grinding_bits_queries=[22, 18, 16, 16],
+            hash_size_bits=256,
+            insecure_test_only=False,
+        ),
+    ),
 )
 
 

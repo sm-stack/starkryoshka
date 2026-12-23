@@ -279,32 +279,42 @@ profile regenerates all four. These synthetic tests use production grinding
 and public inputs. See the [privacy limits](docs/security-invariants.md#zero-knowledge)
 before using private mode.
 
-## Phase 2A: leanVM Case A adapter and Stage A AIR-LogUp
+## Phase 2: leanVM Case A adapter and Stage A AIR-LogUp
 
-Phase 2A adds the first real external zkVM adapter (`ZkVmId::LeanVm = 3`),
+Phase 2A–2B adds the first real external zkVM adapter (`ZkVmId::LeanVm = 3`),
 pinned to `leanEthereum/leanVM@521e2b2` under **Case A** (binary tower
-$K = \mathrm{GF}(2^{64}) \to E = \mathrm{GF}(2^{192})$, binary WHIR/Ligerito
-PCS, and 3-tree Bus GKR, swapping only the outer Merkle tree and Fiat-Shamir
-sponge to Goldilocks Poseidon2).
+$K = \mathrm{GF}(2^{64}) \to E = \mathrm{GF}(2^{192})$, swapping only the
+outer Merkle tree and Fiat-Shamir sponge to Goldilocks Poseidon2 while keeping
+VM-internal `KECCAK` instructions 100% Ethereum Keccak-256).
 
 - [`crates/adapters/leanvm`](crates/adapters/leanvm): `#![no_std]` Case A
-  binary tower, Goldilocks Poseidon2 Merkle/sponge, binary WHIR and Bus GKR
-  prover/verifier, and exact trace recorder (`LeanVmTrace`).
+  implementation of all five `leanVM` verifier/prover components with exact
+  op tracing (`LeanVmTrace`):
+  - Binary tower `K`/`E` + Goldilocks Poseidon2 binary Merkle & duplex sponge,
+  - Binary WHIR/Ligerito PCS + 3-tree Bus GKR,
+  - **Hashcaster 2 12-layer RMFE Keccak-f\[1600\] GKR** (`keccak.rs`),
+  - **Ring-Switching** (`ring_switch.rs`, 64 bit-slices → 1 dense stack claim),
+  - **`leanISA` `Bytecode`** (`bytecode.rs`, Case A Poseidon2 IV + `evaluate`),
+  - End-to-end `leanXMSS`-style 16-step Ethereum Keccak-256 hash-chain test.
 - [`crates/circuit-dsl/src/leanvm`](crates/circuit-dsl/src/leanvm):
   Goldilocks³ Plonkish AIR-LogUp (`8` queries/row, `5` pairwise-batched `Ef`
-  inverses, max degree 3), 2-level Karatsuba `GF(2^64)`/`GF(2^192)` chip, and
-  closed-form `DirectEval` MLEs for `XOR_8` and `CLMUL_8` (zero setup trees).
+  inverses, max degree 3), fast-pathed Karatsuba `GF(2^64)`/`GF(2^192)` chip
+  (`E::square`, `E * K`, zero/one shortcuts, plus `Poseidon2::permute` check),
+  and closed-form `DirectEval` MLEs for `XOR_8` and `CLMUL_8` (zero setup trees).
 - [`crates/wrapper-core/src/leanvm.rs`](crates/wrapper-core/src/leanvm.rs):
-  `#![no_std]` Stage A verifier (`0.57 ms` on `row_log=16`) and parallel
-  prover using algebraic 4-ary Goldilocks Poseidon2 direct WHIR openings.
+  `#![no_std]` Stage A verifier (`0.57 ms` on `row_log=16`), Poseidon2
+  permutation metrics (`verify_with_stats`), and parallel prover using
+  algebraic 4-ary Goldilocks Poseidon2 direct WHIR openings (`row_log = 16..=19`).
 - [`soundcalc/soundcalc_wrapper/leanvm.py`](soundcalc/soundcalc_wrapper/leanvm.py):
   BCHKS25 JBR 128-bit composition for `leanvm_r16_n21` (`129.39b` wrapper /
-  `128.66b` 3-way), `leanvm_r17_n22` (`129.32b` / `128.62b`), and
-  `leanvm_r18_n23` (`129.44b` / `128.69b`).
+  `128.66b` 3-way), `leanvm_r17_n22` (`129.32b` / `128.62b`), `leanvm_r18_n23`
+  (`129.44b` / `128.69b`), and `leanvm_r19_n24` (`129.43b` / `128.69b`).
 
-Run the fast Stage A end-to-end test or the opt-in 128-bit production benchmark:
+Run the fast Stage A end-to-end test, Poseidon2 permutation stats, or opt-in
+full 64× Keccak-f\[1600\] / 128-bit production benchmarks:
 
 ```sh
-cargo test --release -p starkryoshka-wrapper-core --features prover --test leanvm_stage_a -- --nocapture
+cargo test --release -p starkryoshka-wrapper-core --all-features --test leanvm_stage_a -- --nocapture
 cargo test --release -p starkryoshka-wrapper-core --features prover --test leanvm_stage_a -- --ignored --nocapture
+cargo test --release -p starkryoshka-circuit-dsl --features prover leanvm -- --ignored --nocapture
 ```

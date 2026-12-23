@@ -25,6 +25,7 @@ def test_case_a_work_inflation():
         (leanvm.PROFILES[0], 129.35, 128.60),
         (leanvm.PROFILES[1], 129.30, 128.60),
         (leanvm.PROFILES[2], 129.40, 128.65),
+        (leanvm.PROFILES[3], 129.40, 128.65),
     ],
 )
 def test_leanvm_stage_a_and_composition(spec, min_wrapper_bits, min_e2e_bits):
@@ -46,10 +47,10 @@ def test_leanvm_stage_a_and_composition(spec, min_wrapper_bits, min_e2e_bits):
 
 def test_leanvm_rejects_invalid_profiles():
     base = leanvm.PROFILES[0]
-    # Exceeds Goldilocks 32 two-adicity (23 + 10 = 33 > 32)
+    # Exceeds Goldilocks 32 two-adicity (24 + 9 = 33 > 32)
     too_wide = replace(
-        leanvm.PROFILES[2],
-        profile=replace(leanvm.PROFILES[2].profile, log_inv_rate=10),
+        leanvm.PROFILES[3],
+        profile=replace(leanvm.PROFILES[3].profile, log_inv_rate=9),
     )
     with pytest.raises(ValueError):
         leanvm.stage_a_leanvm(too_wide)
