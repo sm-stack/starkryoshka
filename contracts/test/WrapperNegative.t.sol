@@ -24,7 +24,7 @@ contract AlterMask {
         W.LinearClaim memory linear,
         bytes calldata proof
     ) external view returns (bool) {
-        assert(linear.offset == 3813 && linear.weights.length == 1819);
+        assert(linear.offset == 32256 && linear.weights.length == 1536);
         linear.weights[37] ^= 1;
         return pcs.verifyBatch(context, root, claims, linear, proof);
     }
@@ -54,11 +54,14 @@ contract WrapperNegativeTest is WrapperFixture {
 
     function check(uint8 mode, uint8 setup) private {
         Case memory x = load(mode, setup, false);
-        uint256 lookup = mode == 0 ? 1568 : 1616;
-        uint256 pcs = lookup + (mode == 0 ? 6912 : 7488);
+        uint256 pcs = 32 + MiniVerifier(address(x.verifier)).zeroLength();
+        assert(pcs == 32 + 24 * (12 * 8 + 8 + uint256(setup) + 2 * uint256(mode)));
         assert(!x.verifier.verify(1, x.key, x.output, x.proof));
         reject(x.verifier, x.key ^ bytes32(uint256(1)), x.output, x.proof);
         reject(x.verifier, x.key, x.output ^ bytes32(uint256(1)), x.proof);
+        // Noncanonical public words.
+        reject(x.verifier, x.key | bytes32(uint256(type(uint64).max)), x.output, x.proof);
+        reject(x.verifier, x.key, bytes32(type(uint256).max), x.proof);
         reject(load(1 - mode, setup, false).verifier, x.key, x.output, x.proof);
         reject(load(mode, 1 - setup, false).verifier, x.key, x.output, x.proof);
 
@@ -72,18 +75,24 @@ contract WrapperNegativeTest is WrapperFixture {
         reject(IWrapperVerifier(production), x.key, x.output, x.proof);
         flip(x, 31);
         flip(x, 32 + 47);
-        flip(x, lookup + 47);
+        flip(x, pcs - 1);
         flip(x, pcs + 23);
         flip(x, x.proof.length - 1);
         if (mode == 1) {
             flip(x, 32 + 23); // mask sum
-            flip(x, 32 + 38 * 24 - 1); // mask evaluation
+            flip(x, 32 + (1 + 12 * 8 + 1) * 24 - 1); // mask evaluation
             address proxy = address(new AlterMask(base.WHIR_VERIFIER()));
             address altered = deployer.deployCode(
                 "WrapperE2E.t.sol:FastWrapper", abi.encode(mode, setup, base.GKR_VERIFIER(), proxy)
             );
             reject(IWrapperVerifier(altered), x.key, x.output, x.proof);
         }
+        // A noncanonical coefficient in the first PCS word (the tree's fixed inner product).
+        bytes memory bad = bytes.concat(x.proof);
+        for (uint256 i; i < 8; ++i) {
+            bad[pcs + i] = 0xff;
+        }
+        reject(x.verifier, x.key, x.output, bad);
         VM.expectRevert(W.InvalidLength.selector);
         x.verifier.verify(0, x.key, x.output, bytes.concat(x.proof, hex"00"));
         reject(x.verifier, x.key, x.output, hex"00");

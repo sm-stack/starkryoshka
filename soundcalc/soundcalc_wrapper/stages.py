@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 
 from . import poseidon2
-from .field import BASE_BYTES, GOLDILOCKS3, verify_field
+from .field import BASE_BYTES, GOLDILOCKS3, P, verify_field
 from .gas_model import words
 from .profiles import (
     GPU,
@@ -24,8 +24,13 @@ from .zk import zk_dof_requirement
 
 MODES = ("NonZk", "Zk")
 GATE_DEGREE = 8
-# Terminal coefficients that depend on nonzero witness blocks.
-ACTIVE = {"NonZk": 223, "Zk": 256}
+# Narrow Stage B AIR: 2^11 rows of 64 columns, one permutation per three rows.
+ROW_LOG = 11
+COLUMNS = 64
+AIR_CONSTRAINTS = 252
+AIR_DEGREE = 8
+# Current, next-row and three-rows-ahead openings.
+OPENINGS = COLUMNS + 20 + 5
 
 
 def profiles():
@@ -47,7 +52,12 @@ def _inner(physical):
     )
     # Native Goldilocks gates need no range lookup.
     piop = {"GKR": a.piop["GKR"], "Terminal": extra}
-    return replace(a, piop=piop, union=a.union - a.piop["LogUp-GKR"] + extra)
+    union = a.union - a.piop["LogUp-GKR"] + extra
+    # A work output has its low w bits zero with probability
+    # 2^-w (1 + (2^w - 1)/p). Inflate the whole bound by that factor.
+    work = union * Fraction(2 ** max(physical.grinding_bits_queries) - 1, P)
+    piop["Work"] = work
+    return replace(a, piop=piop, union=union + work)
 
 
 def stage_a(p, private):
@@ -96,112 +106,68 @@ def stage_b(p, *, gpu=False):
     ):
         raise ValueError("invalid single-tree Stage B schedule")
     a = analyze(p, batch_size=1, row_log=17)
-    # Equality batching, 17 degree-eight rounds, four terminals, and the unit claim.
-    piop = {"Zerocheck": Fraction(17 + GATE_DEGREE * 17 + 3 + 1, GOLDILOCKS3.F)}
+    # Constraint batching, row equality, eleven degree-eight rounds, then the
+    # batched openings and linear claims and the WHIR slot-zero claim.
+    piop = {
+        "Zerocheck": Fraction(
+            AIR_CONSTRAINTS - 1 + ROW_LOG + AIR_DEGREE * ROW_LOG, GOLDILOCKS3.F
+        ),
+        "Functional": Fraction(functional_degree() + 1, GOLDILOCKS3.F),
+    }
     union = a.union - sum(a.piop.values()) + sum(piop.values())
     if union > LIMIT:
         raise ValueError("Stage B below 128 bits")
     return replace(a, piop=piop, union=union)
 
 
+def functional_degree():
+    """Largest power of the single opening and claim batching coin."""
+    modes, _ = profiles()
+    return OPENINGS - 1 + max(
+        layout(stage_a(p, m == "Zk").whir, m == "Zk").claims for m, p in modes.items()
+    )
+
+
 def transcript_permutations(whir, private):
-    """G2 planning layout. Count rate blocks between dependent squeezes.
+    """Overwrite-duplex blocks of the Stage A verifier after its description.
 
-    Use three lanes for short fold labels (at most seven bytes),
-    four for other labels (at most fourteen bytes). Each squeeze
-    produces four extension challenges or twelve query indices.
+    Each absorption starts a block of twelve lanes. A block yields four
+    extension challenges. A new session discards unread outputs.
     """
-
-    def blocks(lanes):
-        return math.ceil(lanes / poseidon2.RATE)
-
-    # Context, statement, witness root, row point, mask and gate reduction.
-    init = blocks(5 + 8 + 14 + 8 + 4) + 3 + private
-    gates = 12 * blocks(4 + 3 * GATE_DEGREE + 4) + blocks(
-        4 + 3 * (16 + 2 * private) + 4
-    )
-    # Wiring point and batching, then WHIR session and fold messages.
-    pcs = (
-        4 + blocks(5 + 8 + 8 + 4) + sum(whir.config.folding_factors) * blocks(3 + 6 + 3)
-    )
-    for i, q in enumerate(whir.config.num_queries):
-        if i == 0:
-            pcs += blocks(8 + 4) + blocks(7 + 6)  # next root, OOD and work
-        else:
-            pcs += blocks(4 + 3 * (1 << whir.log_degrees[-1]) + 6)
-        pcs += blocks(q) + blocks(4 + 3 * q + 4)
-    return init + gates + pcs + whir.log_degrees[-1]
+    q0, q1 = whir.config.num_queries
+    final = whir.log_degrees[-1]
+    zk = int(private)
+    # Public words, root, 13 gate and row coins, rounds, terminals, wiring, batching.
+    total = 2 + 4 + zk + 24 + zk + 2 + 1 + 1
+    total += 5 + 1 + 1 + q0 // 4 + 1 + math.ceil(q0 / 4)
+    total += 4 + 2**final // 4 + q1 // 4 + 1 + math.ceil(q1 / 4) + final
+    return total
 
 
 @dataclass(frozen=True)
-class Circuit:
+class Layout:
+    transcript: int
     permutations: int
-    base_products: int
-    extension_products: int
-    bits: int
-    inputs: int
-    assertions: int
-
-    @property
-    def products(self):
-        return self.base_products + 5 * self.extension_products
-
-    @property
-    def seventh(self):
-        return self.permutations * (poseidon2.WIDTH * poseidon2.RF + poseidon2.RP)
-
-    @property
-    def cells(self):
-        return self.seventh + self.products + self.bits + self.inputs
-
-    @property
-    def rows(self):
-        return self.seventh + self.products + self.bits + self.assertions
+    rows: int
+    claims: int
 
 
-def circuit(whir, private):
-    """Projected scalar cells for a fixed-path native verifier, before padding.
-
-    One cell per nonlinear output. Linear combinations are free. Five
-    evaluation products at 0, ±1, 2 and infinity per Ef multiplication and three for mixed products.
-    The wiring reduction and transcript remain G2 layout assumptions.
-    """
+def layout(whir, private):
+    """Rows of the narrow AIR and batching powers of its linear claims."""
     n = whir.config.log_degree
-    final = 1 << whir.log_degrees[-1]
-    # Unit, two roots, gate messages, terminals, quadratic responses, OOD,
-    # final polynomial, and two inverse witnesses for excluded OOD sets.
-    inputs = 1 + 8 + 3 * (12 * GATE_DEGREE + 16 + 2 * private + 2 * n + 3 + final)
-    assertions = 3 * (12 + n + 2 + 1)
-    # Horner interpolation, row equality, gate batch and 16 column MLEs.
-    extension = 12 * (GATE_DEGREE + 1) + 255 + 15 + 12 * 16
-    extension += private * (12 * GATE_DEGREE + 16)
-    extension += 3 * n + final - 1 + 1
-    products = bits = 0
-    perms = transcript_permutations(whir, private)
-    for i, (height, q, width) in enumerate(trees(whir)):
-        k = whir.config.folding_factors[i]
-        residual = whir.log_degrees[i + 1]
-        levels = height // 2
-        lanes = width * (3 if i else 1)
-        # 64 nonce bits, bounded work output and one canonical u64 per draw.
-        bits += 64 + 64 - whir.config.grinding_bits_queries[i] + 64 * q
-        perms += q * (levels + math.ceil(lanes / poseidon2.RATE))
-        # For each work output and index, exclude an all-ones high word
-        # with an inverse witness. Work uses the top 32 of its 64-w bits.
-        inputs += 1 + q * (lanes + 12 * levels + 1)
-        assertions += 4 + q * (4 + 2)
-        # Insert the digest among three sibling inputs by conditional
-        # swaps (01 for the low bit, 02 and 13 for the high bit), point derivation and
-        # one high-word exclusion check per query.
-        products += q * (12 * levels + height + 1)
-        # Precompute inverse coset powers, then apply a mixed twiddle and
-        # challenge multiplication at each butterfly.
-        products += q * (k + 3 * (width - 1))
-        extension += q * (width - 1)
-        extension += (q + int(i == 0)) * (2 + max(3 * residual - 1, 0))
-        if i == 0:
-            extension += whir.log_domain_sizes[i + 1]
-    return Circuit(perms, products, extension, bits, inputs, assertions)
+    heights = [h for h, _, _ in trees(whir)]
+    if len(set(heights)) != 1 or heights[0] % 2:
+        raise ValueError("both trees need one even height")
+    levels = heights[0] // 2
+    q0, q1 = whir.config.num_queries
+    nt = transcript_permutations(whir, private)
+    perms = nt + q0 * (3 + levels) + q1 * (4 + levels)
+    rows = 3 * perms + 2 * (q0 + q1 + 2)
+    draws = 1 + 12 + 12 + 2 + 1 + n + 1 + 2 + 2 * int(private)
+    # Words, capacity, roots, draws, terminals, chain boundaries, three chains.
+    fixed = 7 + 4 + 8 + draws + 8 + 8 + 2 + 3
+    claims = fixed + q0 * (32 + 4) + q1 * (48 + 4) + 4
+    return Layout(nt, perms, rows, claims)
 
 
 def stage_a_opening_bytes(inner, expected):
@@ -258,25 +224,31 @@ def compose(inner, outer):
         256,
     ):
         raise ValueError("unexpected hash suite")
-    layout = circuit(inner.whir, inner.whir.config.log_degree == 17)
-    if max(layout.cells, layout.rows) > 1 << outer.whir.config.log_degree:
-        raise ValueError("projected verifier exceeds outer capacity")
+    air = layout(inner.whir, inner.whir.config.log_degree == 17)
+    if air.rows > 1 << ROW_LOG or COLUMNS << ROW_LOG != 1 << outer.whir.config.log_degree:
+        raise ValueError("verifier trace exceeds outer capacity")
     return Composition(inner, outer, union, min(poseidon2.verify(), 128))
 
 
-def gate_fields(outer, mode):
-    """Full terminal polynomial in both modes until a layout proves padding."""
+def public_fields(mode):
+    """Published Stage A challenges and terminal values."""
     if mode not in MODES:
         raise ValueError("unknown inner policy")
-    return outer.whir.config.log_degree * GATE_DEGREE + 4
+    private = mode == "Zk"
+    return 40 + 16 + int(private) + 2 * int(private)
+
+
+def piop_bytes(mode):
+    """Public values, roots, zerocheck messages and openings."""
+    return EXT_BYTES * (public_fields(mode) + ROW_LOG * AIR_DEGREE + OPENINGS) + 64
 
 
 def transport(outer, mode, expected=False):
-    """One degree-eight polynomial per row variable and four terminal values. WHIR includes the root."""
+    """Zerocheck, openings and publics. WHIR includes the root."""
     if outer.whir.config.hash_size_bits != 256 or outer.whir.config.batch_size != 1:
         raise ValueError("expected single Keccak tree")
     pcs = proof_size(outer.whir, expected).whir_bytes
-    proof = pcs + gate_fields(outer, mode) * EXT_BYTES
+    proof = pcs + piop_bytes(mode)
     tx = 164 + 32 * words(proof)
     return proof, tx, 21_000 + 40 * tx, 21_000 + 64 * tx
 
@@ -286,7 +258,7 @@ def exact_size(outer, mode, draws):
     w = outer.whir
     if w.config.hash_size_bits != 256 or w.config.batch_size != 1:
         raise ValueError("expected single Keccak tree")
-    size = EXT_BYTES * (gate_fields(outer, mode) + message_fields(w))
+    size = piop_bytes(mode) + EXT_BYTES * message_fields(w)
     size += 8 * sum(bits > 0 for bits in w.grinding)
     for i, ((height, q, width), indices) in enumerate(
         zip(trees(w), draws, strict=True)
@@ -329,10 +301,11 @@ def report(details=False):
     for mode, profile in modes.items():
         private = mode == "Zk"
         inner = stage_a(profile, private)
-        layout = circuit(inner.whir, private)
+        air = layout(inner.whir, private)
         print(
-            f"{mode} Stage A {inner.bits:.6f} bits, projected {layout.cells} cells, "
-            f"{layout.rows} rows, {layout.permutations} permutations, "
+            f"{mode} Stage A {inner.bits:.6f} bits, AIR {air.rows}/{1 << ROW_LOG} rows, "
+            f"{air.permutations} permutations ({air.transcript} transcript), "
+            f"{air.claims} claim powers, "
             f"expected inner openings {stage_a_opening_bytes(inner, True)} B"
         )
         for p in [cpu, *gpu_profiles()]:
@@ -373,9 +346,6 @@ def rust_params():
             inner = stage_a(p, private)
             compose(inner, outer)
             dof = zk_dof_requirement(inner.whir)
-            lines.append(
-                f"pub(crate) const {mode.upper()}_BLOCKS: usize = {ACTIVE[mode]};"
-            )
         lines += [
             f"pub(crate) const {mode.upper()}: WhirParams<'static> = WhirParams {{",
             f"    log_degree: {p.log_degree},",

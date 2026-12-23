@@ -17,7 +17,7 @@ pub use mode::{BlindingError, WrapMode, ZkBlindingBudget, validate_zk_dof};
 #[cfg(feature = "prover")]
 pub use prover::{Committed, evaluate};
 pub use suite::StageA;
-pub use verifier::WhirVerifier;
+pub use verifier::{WhirVerifier, algebraic_inner};
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;

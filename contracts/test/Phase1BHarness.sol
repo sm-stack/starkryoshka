@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {FrontierData} from "../src/FrontierData.sol";
-import {Proth192 as F} from "../src/Proth192.sol";
+import {Goldilocks3 as F} from "../src/Goldilocks3.sol";
 import {Transcript as T} from "../src/Transcript.sol";
 import {MerkleMultiProof as M} from "../src/MerkleMultiProof.sol";
 
@@ -16,31 +16,55 @@ interface VmPhase1B {
 /// @dev External call boundaries for typed revert assertions and isolated gas traces.
 contract Phase1BHarness {
     function inverse(uint256 x) external view returns (uint256) {
+        return F.baseInv(x);
+    }
+
+    function extInverse(uint256 x) external view returns (uint256) {
         return F.inv(x);
     }
 
     function modexp(uint256 x) external view returns (uint256 result) {
-        // Match 24-byte base, exponent and modulus. The precompile returns 24 bytes.
+        // Independent 8-byte base, exponent and modulus. The precompile returns 8 bytes.
         uint256 p = F.P;
         assembly ("memory-safe") {
             let ptr := mload(0x40)
-            mstore(ptr, 24)
-            mstore(add(ptr, 32), 24)
-            mstore(add(ptr, 64), 24)
-            mstore(add(ptr, 96), shl(64, x))
-            mstore(add(ptr, 120), shl(64, sub(p, 2)))
-            mstore(add(ptr, 144), shl(64, p))
-            if iszero(staticcall(gas(), 5, ptr, 168, 0, 24)) { revert(0, 0) }
-            result := shr(64, mload(0))
+            mstore(ptr, 8)
+            mstore(add(ptr, 32), 8)
+            mstore(add(ptr, 64), 8)
+            mstore(add(ptr, 96), shl(192, x))
+            mstore(add(ptr, 104), shl(192, sub(p, 2)))
+            mstore(add(ptr, 112), shl(192, p))
+            if iszero(staticcall(gas(), 5, ptr, 120, 0, 8)) { revert(0, 0) }
+            result := shr(192, mload(0))
         }
     }
 
     function batch(uint256[] memory values) external view returns (uint256[] memory) {
-        return F.batchInv(values);
+        return F.baseBatchInv(values);
     }
 
     function decode(bytes calldata data, uint256 offset) external pure returns (uint256) {
-        return F.decodeCanonical24(data, offset);
+        return F.decodeBase(data, offset);
+    }
+
+    function decodeExt(bytes calldata data, uint256 offset) external pure returns (uint256) {
+        return F.decodeExt(data, offset);
+    }
+
+    function absorbExt(bytes32 state, uint256 value) external pure returns (bytes32) {
+        return T.absorbField(state, "f", 1, value);
+    }
+
+    function absorbBase(bytes32 state, uint256 value) external pure returns (bytes32) {
+        return T.absorbBase(state, "f", 1, value);
+    }
+
+    function twoAdicRoot(uint32 logN) external pure returns (uint256) {
+        return F.twoAdicRootOfUnity(logN);
+    }
+
+    function cosetShift(uint32 steps) external pure returns (uint256) {
+        return F.cosetShiftPow2(steps);
     }
 
     function grind(bytes32 state, uint32 round, uint32 bits, uint64 nonce) external pure returns (bytes32) {
@@ -56,7 +80,7 @@ contract Phase1BHarness {
         bytes32 setup = bytes32(2 * (type(uint256).max / 255));
         state = T.initWithMode(0, 0, mode, base, setup, new bytes(65));
         state = T.absorb(state, "msg", 0, "phase1b");
-        state = T.absorbField(state, "f", 1, F.P - 1);
+        state = T.absorbBase(state, "f", 1, F.P - 1);
         state = T.absorbDigest(state, "root", 2, setup);
         (state,) = T.challengeField(state, "field", round);
         state = T.verifyGrinding(state, 7, 8, nonce);

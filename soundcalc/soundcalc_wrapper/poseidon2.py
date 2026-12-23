@@ -81,16 +81,17 @@ def permute(state):
     return v
 
 
-def compress(children, tree_id, depth):
-    """Four ordered digests with a parent-depth tweak in the last lane."""
-    if not (0 <= tree_id < 256 and 0 <= depth < 2**32):
-        raise ValueError("invalid node address")
+NODE = 0x4E4F444500000001
+
+
+def compress(children):
+    """Four ordered digests. Fixed heights need no address, only a node tweak."""
     if len(children) != 4 or any(len(child) != DIGEST for child in children):
         raise ValueError("expected four digests")
     lanes = [x for pair in children for x in pair]
     if any(not 0 <= x < P for x in lanes):
         raise ValueError("noncanonical digest")
-    lanes[-1] = (lanes[-1] + (0x4E4F440000000000 | tree_id << 32 | depth)) % P
+    lanes[-1] = (lanes[-1] + NODE) % P
     return tuple((x + y) % P for x, y in zip(permute(lanes), children[0]))
 
 

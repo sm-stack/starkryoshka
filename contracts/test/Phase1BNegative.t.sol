@@ -2,26 +2,74 @@
 pragma solidity 0.8.28;
 
 import {Phase1BFixture, FrontierData} from "./Phase1BHarness.sol";
-import {Proth192 as F} from "../src/Proth192.sol";
+import {Goldilocks3 as F} from "../src/Goldilocks3.sol";
 import {Transcript as T} from "../src/Transcript.sol";
 import {MerkleMultiProof as M} from "../src/MerkleMultiProof.sol";
 
 contract Phase1BNegativeTest is Phase1BFixture {
     function testNonCanonicalAndTruncated() external {
-        uint256[4] memory bad = [F.P, F.P + 1, 2 ** 191 - 1, 2 ** 192 - 1];
+        uint64[4] memory bad = [uint64(F.P), uint64(F.P + 1), type(uint64).max - 1, type(uint64).max];
         for (uint256 i; i < bad.length; ++i) {
             VM.expectRevert(F.NonCanonical.selector);
-            harness.decode(abi.encode(bad[i]), 8);
+            harness.decode(abi.encodePacked(bad[i]), 0);
+            VM.expectRevert(F.NonCanonical.selector);
+            harness.decode(abi.encode(bad[i]), 24);
+            // Each coefficient position independently.
+            for (uint256 j; j < 3; ++j) {
+                uint256 e = uint256(bad[i]) << (128 - 64 * j);
+                VM.expectRevert(F.NonCanonical.selector);
+                // casting to 'uint192' is safe because e is one coefficient below 2^64 shifted by at most 128
+                // forge-lint: disable-next-line(unsafe-typecast)
+                harness.decodeExt(abi.encodePacked(uint192(e)), 0);
+                VM.expectRevert(F.NonCanonical.selector);
+                harness.absorbExt(0, e);
+                (bool ok,) = F.sampleFromDigest(bytes32(e << 64));
+                assert(!ok);
+            }
+            VM.expectRevert(F.NonCanonical.selector);
+            harness.absorbBase(0, bad[i]);
         }
+        // Words above 192 bits are never packed extension elements.
+        VM.expectRevert(F.NonCanonical.selector);
+        harness.absorbExt(0, 1 << 192);
+        VM.expectRevert(F.NonCanonical.selector);
+        harness.inverse(F.P);
         VM.expectRevert(F.ShortField.selector);
-        harness.decode(new bytes(23), 0);
+        harness.decode(new bytes(7), 0);
         VM.expectRevert(F.ShortField.selector);
-        harness.decode(new bytes(24), type(uint256).max);
+        harness.decode(new bytes(8), 1);
+        VM.expectRevert(F.ShortField.selector);
+        harness.decode(new bytes(8), type(uint256).max);
+        VM.expectRevert(F.ShortField.selector);
+        harness.decodeExt(new bytes(23), 0);
+        VM.expectRevert(F.ShortField.selector);
+        harness.decodeExt(new bytes(24), type(uint256).max);
+        VM.expectRevert(F.InvalidOrder.selector);
+        harness.twoAdicRoot(33);
+        VM.expectRevert(F.InvalidOrder.selector);
+        harness.cosetShift(64);
+    }
+
+    function testNoncanonicalSampleRejected() external pure {
+        // The trailing eight digest bytes are ignored; any high coefficient at or above P rejects.
+        (bool ok, uint256 v) = F.sampleFromDigest(bytes32(uint256(F.P - 1) << 192 | type(uint64).max));
+        assert(ok && v == (F.P - 1) << 128);
+        (ok,) = F.sampleFromDigest(bytes32(type(uint256).max));
+        assert(!ok);
+        (ok,) = F.sampleFromDigest(bytes32(uint256(F.P) << 64));
+        assert(!ok);
+        // Exactly P in the last coefficient is the smallest rejected value there.
+        (ok,) = F.sampleFromDigest(bytes32(uint256(F.P) << 64));
+        assert(!ok);
+        (ok, v) = F.sampleFromDigest(bytes32(uint256(F.P - 1) << 64));
+        assert(ok && v == F.P - 1);
     }
 
     function testZeroInverse() external {
         VM.expectRevert(F.ZeroInverse.selector);
         harness.inverse(0);
+        VM.expectRevert(F.ZeroInverse.selector);
+        harness.extInverse(0);
         uint256[] memory batch = new uint256[](3);
         batch[0] = 2;
         batch[2] = 3;
@@ -30,15 +78,25 @@ contract Phase1BNegativeTest is Phase1BFixture {
     }
 
     function testGrindingAndMode() external {
-        // The Rust fixture's nonce gives 0x0030..., exactly ten leading zero bits.
-        bytes32 state = 0xcf1f1562ab6a7808d4f5b908cd4b0fb89fbd2966ce41b20631cae7bf5dd0d342;
-        assert(harness.grind(state, 7, 10, 391) == 0x003069cbfb1aa6b7c1d64038e559464708ebd4e8fdb65aff02998262eba541fe);
+        uint256[22] memory v = abi.decode(fixture(".transcript"), (uint256[22]));
+        bytes32 state = bytes32(v[10]);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nonce = uint64(v[14]);
+        bytes32 ground = bytes32(v[15]);
+        uint32 zeros;
+        while (uint256(ground) >> (255 - zeros) == 0) {
+            ++zeros;
+        }
+        assert(zeros >= 8);
+        assert(harness.grind(state, 7, zeros, nonce) == ground);
         VM.expectRevert(T.InvalidNonce.selector);
-        harness.grind(state, 7, 11, 391);
+        harness.grind(state, 7, zeros + 1, nonce);
+        VM.expectRevert(T.InvalidNonce.selector);
+        harness.grind(state, 6, zeros, nonce);
         VM.expectRevert(T.InvalidDifficulty.selector);
-        harness.grind(state, 7, 257, 391);
+        harness.grind(state, 7, 257, nonce);
         VM.expectRevert(T.InvalidMode.selector);
-        harness.flow(2, 0, 391);
+        harness.flow(2, 0, nonce);
     }
 
     function testLeafSiblingRootAndTreeId() external {

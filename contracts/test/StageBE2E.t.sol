@@ -2,9 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IWrapperVerifier} from "../src/IWrapperVerifier.sol";
-import {FrontierData} from "../src/FrontierData.sol";
 import {VmDeploy} from "./WhirHarness.sol";
-import {VmGkr} from "./GkrParity.t.sol";
 
 interface VmStageB {
     function readFileBinary(string calldata path) external view returns (bytes memory);
@@ -14,20 +12,7 @@ interface VmStageB {
 abstract contract StageBFixture {
     VmStageB internal constant VM = VmStageB(address(uint160(uint256(keccak256("hevm cheat code")))));
     bytes32 internal constant KEY = 0x0000000000000001000000000000000200000000000000030000000000000004;
-    bytes32 internal constant OUTPUT = 0xc1c07d98f51843ad98d5c7645fbf80ebd5c65f041929a8ee74f3fa5931d8a9cf;
-    address internal page;
-
-    function deployPages(bytes calldata raw) external returns (address[] memory pages) {
-        pages = new address[]((raw.length + 24511) / 24512);
-        for (uint256 i; i < pages.length; ++i) {
-            uint256 start = 24512 * i;
-            uint256 end = start + 24512;
-            if (end > raw.length) end = raw.length;
-            bytes memory payload = bytes.concat(bytes31(uint248(32)), bytes32((end - start) / 32), raw[start:end]);
-            pages[i] = address(new FrontierData(payload));
-            assert(pages[i].code.length == end - start + 64 && pages[i].code.length <= 24576);
-        }
-    }
+    bytes32 internal constant OUTPUT = 0x20a932be9f5b36db9fd0a50b6c39b7a0e9ff3a112e3608ceb591625ee551dc9c;
 
     function proofFor(uint8 mode) internal view returns (bytes memory) {
         return VM.readFileBinary(
@@ -36,16 +21,13 @@ abstract contract StageBFixture {
     }
 
     function load(uint8 mode) internal returns (IWrapperVerifier) {
-        address[] memory pages = this.deployPages(
-            VM.readFileBinary(string.concat("contracts/src/generated/", mode == 0 ? "nonzk.bin" : "zk.bin"))
-        );
-        page = pages[0];
         VmDeploy d = VmDeploy(address(VM));
-        address map = d.deployCode("StageBProjection.sol:StageBProjection", abi.encode(mode, pages));
-        address g = VmGkr(address(VM)).deployCode("GkrVerifier.sol:GkrVerifier");
-        address pcs = d.deployCode("StageBWhirVerifier.sol:StageBWhirVerifier", abi.encode(map));
-        address wrapper = d.deployCode("StageBWrapperVerifier.sol:StageBWrapperVerifier", abi.encode(mode, g, pcs));
-        address[4] memory all = [g, pcs, map, wrapper];
+        address air = d.deployCode("StageBAir.sol:StageBAir", "");
+        address claims = d.deployCode("StageBClaims.sol:StageBClaims", "");
+        address pcs = d.deployCode("StageBWhirVerifier.sol:StageBWhirVerifier", "");
+        address wrapper =
+            d.deployCode("StageBWrapperVerifier.sol:StageBWrapperVerifier", abi.encode(mode, air, claims, pcs));
+        address[4] memory all = [air, claims, pcs, wrapper];
         for (uint256 i; i < 4; ++i) {
             assert(all[i].code.length <= 24576);
         }

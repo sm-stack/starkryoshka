@@ -386,9 +386,10 @@ fn typed_leaves() -> Result<(), super::MerkleError> {
         super::hash_field_leaf::<K, _>(1, 0, &[Fp::ONE])?,
         super::hash_leaf::<K>(1, 0, &Fp::ONE.to_be_bytes())?
     );
-    assert_ne!(
-        super::quaternary::leaf(1, 0, &[x])?,
-        super::quaternary::leaf(1, 0, &x.0)?
+    // Leaves are fixed-shape field payloads, so no type tag is hashed.
+    assert_eq!(
+        super::quaternary::leaf(1, &[x])?,
+        super::quaternary::leaf(1, &x.0)?
     );
     Ok(())
 }

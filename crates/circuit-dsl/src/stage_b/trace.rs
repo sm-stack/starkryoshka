@@ -1,383 +1,519 @@
-//! Host-side assignment, hint expansion, transposed wiring and export.
+//! Assign the table from a compact Stage A proof by replaying its verifier.
+#![allow(
+    clippy::many_single_char_names,
+    clippy::needless_range_loop,
+    reason = "protocol notation indexes lanes and coordinates"
+)]
 use super::{
-    Counts, Invalid, LOG, Program, Result, SIZE, WIDTH,
-    engine::{Engine, Layout, Mode, Op, Plan, Projection, Reader, W, eq_table},
-    pcs::Hints,
+    Invalid, Publics,
+    air::{self, external, full, internal, partial_key, sbox},
+    claims::Statement,
+    layout::{
+        A, ACC, B, B0, B1, CARRY, COLS, DIGITS, F1, F2, F3, F4, F5, F6, F7, FA, FB, INV, LEAF_CAP,
+        NDIGITS, NODE, OUT, PARTIAL, POW, REM, S_IN, SIZE, Shape, TA, TB, TERM, VALUE, WIDTH, X,
+        X4, X16, XQ, Y, slot,
+    },
 };
-use core::cell::Cell;
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_merkle::quaternary::{leaf, node};
-use starkryoshka_transcript::poseidon2::decode;
-use starkryoshka_whir::WrapMode;
+use starkryoshka_merkle::quaternary;
+use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, decode};
 use std::collections::BTreeMap;
 
-/// Exported affine map with the permutation interiors factored out.
-pub struct Wiring {
-    /// Sparse `(row, column, slot, coefficient)` entries.
-    pub entries: Vec<(usize, usize, usize, Fp)>,
-    /// Full-tile base slot of every permutation.
-    pub perms: Vec<usize>,
+type Result<T> = core::result::Result<T, Invalid>;
+
+/// Assigned table and the public Stage A values.
+pub struct Witness {
+    /// Committed table, slot `row + 2048 col`.
+    pub table: Vec<Fp>,
+    /// Published challenges.
+    pub publics: Publics,
 }
 
-/// Linear circuit and assigned witness. Only the witness is committed.
-/// The verifier reproduces the wiring and the gate order.
-#[derive(Default)]
-pub struct Trace {
-    pub(super) ops: Vec<Op>,
-    pub(super) rows: Vec<(u32, [u32; WIDTH])>,
-    pub(super) perms: Vec<(u32, [u32; 16])>,
-    /// Single committed table.
-    pub witness: Vec<Fp>,
-    /// Fixed dimensions.
-    pub counts: Counts,
+struct Reader<'a>(&'a [u8]);
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (w, tail) = self.0.split_first_chunk::<N>().ok_or(Invalid)?;
+        self.0 = tail;
+        Ok(*w)
+    }
+    fn base(&mut self) -> Result<Fp> {
+        Fp::from_be_bytes(&self.take()?).ok_or(Invalid)
+    }
+    fn ef(&mut self) -> Result<Ef> {
+        Ef::from_be_bytes(&self.take()?).ok_or(Invalid)
+    }
+    fn efs(&mut self, n: usize) -> Result<Vec<Ef>> {
+        (0..n).map(|_| self.ef()).collect()
+    }
+    fn digest(&mut self) -> Result<Digest> {
+        decode(&self.take()?).ok_or(Invalid)
+    }
 }
 
-fn digest(w: &[W; 4]) -> [Fp; 4] {
-    w.map(|x| x.v.0[0])
+struct Duplex {
+    state: [Fp; 16],
+    cursor: usize,
+    inputs: Vec<[Fp; 16]>,
+}
+impl Duplex {
+    fn block(&mut self, lanes: &[Fp]) {
+        let mut chunks = lanes.chunks(12);
+        loop {
+            let chunk = chunks.next().unwrap_or(&[]);
+            self.state[..12].fill(Fp::ZERO);
+            self.state[..chunk.len()].copy_from_slice(chunk);
+            self.inputs.push(self.state);
+            Poseidon2::permute(&mut self.state);
+            self.cursor = 0;
+            if chunks.len() == 0 {
+                return;
+            }
+        }
+    }
+    fn fields(&mut self, values: &[Ef]) {
+        let lanes: Vec<Fp> = values.iter().flat_map(|x| x.0).collect();
+        self.block(&lanes);
+    }
+    fn draw(&mut self) -> Ef {
+        if self.cursor == 4 {
+            self.block(&[]);
+        }
+        let i = 3 * self.cursor;
+        self.cursor += 1;
+        Ef([self.state[i], self.state[i + 1], self.state[i + 2]])
+    }
+    fn reset(&mut self) {
+        self.cursor = 4;
+    }
 }
 
-/// Expand a canonical multiproof into one path per draw and the cap hints.
-pub(super) fn expand(
+// One query: its index, opened leaf lanes, chain inputs and coset point.
+struct Query {
+    index: u64,
+    lane: Fp,
+    lanes: Vec<Fp>,
+    perms: Vec<[Fp; 16]>,
+    x: Fp,
+    value: Ef,
+}
+
+struct Round {
+    work: Fp,
+    queries: Vec<Query>,
+}
+
+#[expect(clippy::too_many_lines, reason = "one opening of a fixed round")]
+fn round(
     r: &mut Reader,
-    id: u8,
-    k: usize,
-    levels: usize,
-    draws: &[u64],
-    root: [W; 4],
-) -> Result<Hints> {
-    let width = 1 << k;
-    let mut indices = draws.to_vec();
-    indices.sort_unstable();
-    indices.dedup();
+    t: &mut Duplex,
+    shape: &Shape,
+    i: usize,
+    root: Digest,
+    coins: &[Ef],
+    work: usize,
+) -> Result<(Round, Vec<Ef>)> {
+    let h = 2 * shape.levels;
+    let nonce = u64::from_be_bytes(r.take()?);
+    if nonce >= starkryoshka_field::MODULUS {
+        return Err(Invalid);
+    }
+    t.block(&[Fp::from_u64(nonce)]);
+    let lane = t.draw().0[0];
+    if usize::try_from(lane.as_u64().trailing_zeros()).unwrap_or(0) < work {
+        return Err(Invalid);
+    }
+    let mut draws = Vec::new();
+    for _ in 0..shape.q[i] {
+        let x = t.draw().0[0];
+        if x == Fp::MINUS_ONE {
+            return Err(Invalid);
+        }
+        draws.push((x.as_u64() & ((1 << h) - 1), x));
+    }
+    let mut sorted: Vec<u64> = draws.iter().map(|d| d.0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let width = WIDTH[i];
     let mut payloads = BTreeMap::new();
     let mut queue = Vec::new();
-    for &i in &indices {
-        let (values, d) = if id == 0 {
-            let v = (0..width)
-                .map(|_| Fp::from_be_bytes(&r.take()?).ok_or(Invalid))
-                .collect::<Result<Vec<_>>>()?;
-            let d = leaf(id, i, &v).map_err(|_| Invalid)?;
-            (v, d)
+    for &index in &sorted {
+        let lanes: Vec<Fp> = if i == 0 {
+            (0..width).map(|_| r.base()).collect::<Result<_>>()?
         } else {
-            let v = (0..width)
-                .map(|_| Ef::from_be_bytes(&r.take()?).ok_or(Invalid))
-                .collect::<Result<Vec<_>>>()?;
-            let d = leaf(id, i, &v).map_err(|_| Invalid)?;
-            (v.iter().flat_map(|x| x.0).collect(), d)
+            r.efs(width)?.iter().flat_map(|x| x.0).collect()
         };
-        payloads.insert(i, values);
-        queue.push((i, d));
+        let digest = if i == 0 {
+            quaternary::leaf(index, &lanes)
+        } else {
+            let v: Vec<Ef> = lanes.chunks(3).map(|c| Ef([c[0], c[1], c[2]])).collect();
+            quaternary::leaf(index, &v)
+        }
+        .map_err(|_| Invalid)?;
+        payloads.insert(index, lanes);
+        queue.push((index, digest));
     }
-    let mut children: Vec<BTreeMap<u64, [[Fp; 4]; 4]>> = vec![BTreeMap::new(); levels];
-    for depth in (0..levels).rev() {
+    let mut groups: Vec<BTreeMap<u64, [Digest; 4]>> = vec![BTreeMap::new(); shape.levels];
+    for level in &mut groups {
         let mut next = Vec::new();
         let mut read = 0;
         while read < queue.len() {
             let parent = queue[read].0 / 4;
-            let mut group = [[Fp::ZERO; 4]; 4];
-            for (j, g) in (4 * parent..).zip(&mut group) {
+            let mut children = [Digest::default(); 4];
+            for (j, c) in (4 * parent..).zip(&mut children) {
                 if read < queue.len() && queue[read].0 == j {
-                    *g = queue[read].1;
+                    *c = queue[read].1;
                     read += 1;
                 } else {
-                    *g = decode(&r.take()?).ok_or(Invalid)?;
+                    *c = r.digest()?;
                 }
             }
-            let depth32 = u32::try_from(depth).map_err(|_| Invalid)?;
-            next.push((parent, node(id, depth32, group)));
-            children[depth].insert(parent, group);
+            level.insert(parent, children);
+            next.push((parent, quaternary::node(children)));
         }
         queue = next;
     }
-    if queue.first().map(|x| x.1) != Some(digest(&root)) {
+    if queue.len() != 1 || queue[0].1 != root {
         return Err(Invalid);
     }
-    let mut out = Hints::default();
-    for &x in draws {
-        out.leaves.push(payloads.get(&x).cloned().ok_or(Invalid)?);
-        let mut path = Vec::new();
-        for level in 0..levels - 2 {
-            let depth = levels - 1 - level;
-            let pos = (x >> (2 * level) & 3) as usize;
-            let ch = children[depth]
-                .get(&(x >> (2 * level + 2)))
-                .ok_or(Invalid)?;
-            let pair = if pos < 2 {
-                [ch[2], ch[3]]
-            } else {
-                [ch[0], ch[1]]
-            };
-            path.push([ch[pos ^ 1], pair[0], pair[1]]);
+    let omega = shape.omega(i);
+    let mut queries = Vec::new();
+    for &(index, lane) in &draws {
+        let lanes = payloads.get(&index).ok_or(Invalid)?.clone();
+        let mut perms = Vec::new();
+        let mut cap = LEAF_CAP;
+        for block in lanes.chunks(12) {
+            let mut s = [Fp::ZERO; 16];
+            s[..block.len()].copy_from_slice(block);
+            s[12..].copy_from_slice(&cap);
+            perms.push(s);
+            let mut o = s;
+            Poseidon2::permute(&mut o);
+            cap = [o[12], o[13], o[14], o[15]];
         }
-        out.siblings.push(path);
-    }
-    let top = children[0].get(&0).ok_or(Invalid)?;
-    out.upper = *top;
-    for m in 0..4 {
-        if let Some(g) = children[1].get(&(m as u64)) {
-            out.active[m] = true;
-            out.cap[4 * m..4 * m + 4].copy_from_slice(g);
+        for (level, g) in groups.iter().enumerate() {
+            let children = g.get(&(index >> (2 * level + 2))).ok_or(Invalid)?;
+            let mut s: [Fp; 16] = core::array::from_fn(|k| children[k / 4][k % 4]);
+            s[15] += NODE;
+            perms.push(s);
         }
+        let x = Fp::COSET_SHIFT * omega.pow(index);
+        let inverse = x.inv().ok_or(Invalid)?;
+        let mut xs = [Ef::from_base(inverse); 5];
+        for k in 1..5 {
+            xs[k] = xs[k - 1].square();
+        }
+        let mut leaf: Vec<Ef> = if i == 0 {
+            lanes.iter().map(|&v| Ef::from_base(v)).collect()
+        } else {
+            lanes.chunks(3).map(|c| Ef([c[0], c[1], c[2]])).collect()
+        };
+        let value = air::fold(&mut leaf, &xs, coins);
+        queries.push(Query {
+            index,
+            lane,
+            lanes,
+            perms,
+            x,
+            value,
+        });
     }
-    Ok(out)
+    let answers = queries.iter().map(|q| q.value).collect();
+    Ok((
+        Round {
+            work: lane,
+            queries,
+        },
+        answers,
+    ))
 }
 
-impl Trace {
-    /// Slot of the first full-round S-box of every permutation, in order.
-    pub fn permutations(&self) -> impl Iterator<Item = usize> + '_ {
-        self.perms.iter().map(|&(f, _)| f as usize)
+struct Table(Vec<Fp>);
+impl Table {
+    fn set(&mut self, row: usize, col: usize, v: Fp) {
+        self.0[slot(row, col)] = v;
     }
-    fn values(&self) -> Result<Vec<Fp>> {
-        if self.witness.len() != SIZE || self.witness[0] != Fp::ONE {
-            return Err(Invalid);
+    fn set_ef(&mut self, row: usize, col: usize, v: Ef) {
+        for (k, x) in v.0.into_iter().enumerate() {
+            self.set(row, col + k, x);
         }
-        let mut values: Vec<Fp> = Vec::with_capacity(self.ops.len());
-        for op in &self.ops {
-            values.push(match *op {
-                Op::Input(i) => self.witness[i as usize],
-                Op::Zero => Fp::ZERO,
-                Op::Linear(a, b, f) => values[a as usize] + values[b as usize] * f,
-                Op::Virtual(a, _) => values[a as usize],
-            });
-        }
-        Ok(values)
     }
-    /// Evaluate every virtual row from the committed cells.
-    /// # Errors
-    /// Rejects any failed assertion, product, bit or S-box.
-    pub fn columns(&self) -> Result<[Vec<Ef>; WIDTH]> {
-        let values = self.values()?;
-        let mut cols = core::array::from_fn(|_| vec![Ef::ZERO; SIZE]);
-        for &(i, row) in &self.rows {
-            let [x, a, b, y] = row.map(|j| values[j as usize]);
-            let x2 = x.square();
-            if x2.square() * x2 * x + a * b != y {
-                return Err(Invalid);
-            }
-            for (dst, v) in cols.iter_mut().zip([x, a, b, y]) {
-                dst[i as usize] = Ef::from_base(v);
-            }
+    // All rounds of one permutation. Returns the output.
+    fn perm(&mut self, p: usize, input: [Fp; 16]) -> Result<[Fp; 16]> {
+        let row = 3 * p;
+        let base = |v: &[Ef]| -> [Fp; 16] { core::array::from_fn(|l| v[l].0[0]) };
+        let mut s0 = input.map(Ef::from_base);
+        external(&mut s0);
+        let f1 = full(&s0, 0);
+        let f2 = full(&f1, 1);
+        let f3 = full(&f2, 2);
+        let f4 = full(&f3, 3);
+        let mut z = f4;
+        let mut partials = [Fp::ZERO; 22];
+        for (j, dst) in partials.iter_mut().enumerate() {
+            let y = sbox(z[0] + partial_key(j));
+            *dst = y.0[0];
+            z[0] = y;
+            internal(&mut z);
         }
-        Ok(cols)
-    }
-    /// Index of the first unsatisfied row, for diagnostics.
-    #[must_use]
-    pub fn first_failure(&self) -> Option<usize> {
-        let values = self.values().ok()?;
-        self.rows.iter().position(|&(_, row)| {
-            let [x, a, b, y] = row.map(|j| values[j as usize]);
-            let x2 = x.square();
-            x2.square() * x2 * x + a * b != y
-        })
-    }
-    /// Transpose the fixed wiring against a random combination of terminals.
-    /// # Errors
-    /// Rejects wrong row dimension.
-    pub fn weights(&self, point: &[Ef], mix: [Ef; WIDTH]) -> Result<Vec<Ef>> {
-        if point.len() != LOG as usize {
-            return Err(Invalid);
-        }
-        let (rlo, rhi) = (eq_table(&point[..9]), eq_table(&point[9..]));
-        let mut adj = vec![Ef::ZERO; self.ops.len()];
-        for &(i, row) in &self.rows {
-            let i = i as usize;
-            let e = rlo[i % 512] * rhi[i / 512];
-            for (&idx, m) in row.iter().zip(mix) {
-                adj[idx as usize] += m * e;
-            }
-        }
-        let mut weights = vec![Ef::ZERO; SIZE];
-        for (i, op) in self.ops.iter().enumerate().rev() {
-            let x = adj[i];
-            if x == Ef::ZERO {
-                continue;
-            }
-            match *op {
-                Op::Input(j) => weights[j as usize] += x,
-                Op::Linear(a, b, f) => {
-                    adj[a as usize] += x;
-                    adj[b as usize] += x * f;
+        let f5 = full(&z, 4);
+        let f6 = full(&f5, 5);
+        let f7 = full(&f6, 6);
+        let out = full(&f7, 7);
+        let rows: [&[(usize, [Fp; 16])]; 3] = [
+            &[
+                (S_IN, input),
+                (F1, base(&f1)),
+                (F2, base(&f2)),
+                (F3, base(&f3)),
+            ],
+            &[(F4, base(&f4)), (F5, base(&f5))],
+            &[(F6, base(&f6)), (F7, base(&f7)), (OUT, base(&out))],
+        ];
+        for (k, cells) in rows.iter().enumerate() {
+            for &(col, v) in *cells {
+                for (l, &x) in v.iter().enumerate() {
+                    self.set(row + k, col + l, x);
                 }
-                Op::Virtual(a, _) => adj[a as usize] += x,
-                Op::Zero => {}
             }
         }
-        Ok(weights)
+        for (j, &v) in partials.iter().enumerate() {
+            self.set(row + 1, PARTIAL + j, v);
+        }
+        for l in 0..4 {
+            self.set(row + 1, CARRY + l, input[l]);
+            self.set(row + 2, CARRY + l, input[l]);
+        }
+        let mut check = input;
+        Poseidon2::permute(&mut check);
+        let out = base(&out);
+        if out != check {
+            return Err(Invalid);
+        }
+        Ok(out)
     }
 }
 
-impl Program {
-    fn validate(self) -> Result<()> {
-        let p = self.params;
-        p.validate().map_err(|_| Invalid)?;
-        if p.log_degree != 16
-            || p.folding_factors.len() != 2
-            || p.domain_shrink != [1, 1]
-            || p.batch_size != 1
-            || p.frontier_depth != 0
-            || p.grinding_bits_queries
-                .iter()
-                .any(|&w| !(1..=32).contains(&w))
-        {
+/// Replay a compact Stage A proof and assign the full table.
+/// # Errors
+/// Rejects malformed proofs, failed paths, rejected draws and layout overflow.
+#[expect(clippy::too_many_lines, reason = "follows the Stage A wire order")]
+pub fn build(shape: &Shape, st: &Statement, proof: &[u8]) -> Result<Witness> {
+    let s = shape;
+    let mut r = Reader(proof);
+    let mut p = Publics::default();
+    let mut t = Duplex {
+        state: [Fp::ZERO; 16],
+        cursor: 4,
+        inputs: Vec::new(),
+    };
+    t.state[12..].copy_from_slice(&st.capacity);
+    t.block(&st.words);
+    p.roots[0] = r.digest()?;
+    t.block(&p.roots[0]);
+    t.reset();
+    p.gate = t.draw();
+    for x in &mut p.row {
+        *x = t.draw();
+    }
+    if s.zk {
+        let sum = r.ef()?;
+        t.fields(&[sum]);
+        p.rho = t.draw();
+    }
+    for j in 0..12 {
+        let msg = r.efs(8)?;
+        t.fields(&msg);
+        p.z[j] = t.draw();
+    }
+    if s.zk {
+        let eval = r.ef()?;
+        t.fields(&[eval]);
+    }
+    let values = r.efs(8)?;
+    p.values.copy_from_slice(&values);
+    t.fields(&values);
+    if s.zk {
+        p.eta = t.draw();
+    }
+    t.reset();
+    p.wire = [t.draw(), t.draw()];
+    t.reset();
+    let _alpha = t.draw();
+    p.beta = t.draw();
+    let sumcheck = |r: &mut Reader, t: &mut Duplex, i: usize| -> Result<Ef> {
+        let h = r.efs(2)?;
+        t.fields(&h);
+        let c = t.draw();
+        if s.zk && i == 0 && (c == Ef::ZERO || c == Ef::ONE) {
             return Err(Invalid);
         }
-        let n = p.log_degree + u32::from(self.private());
-        for (i, &k) in p.folding_factors.iter().enumerate() {
-            let height = n + p.log_inv_rate - u32::from(i == 1) - u32::from(k);
-            if !height.is_multiple_of(2) || height < 6 {
-                return Err(Invalid);
-            }
-        }
-        Ok(())
-    }
-    fn queries(self) -> [usize; 2] {
-        [0, 1].map(|i| usize::from(self.params.num_queries[i]))
-    }
-    fn run(self, e: &Engine, bytes: Option<&[u8]>) -> Result<()> {
-        self.validate()?;
-        let mut r = Reader { bytes };
-        let root = r.digest(e)?;
-        let o = self.inner(e, &mut r, root)?;
-        self.pcs(e, &mut r, root, &o)?;
-        if e.failed.get() || e.layout.borrow().overflow {
-            return Err(Invalid);
-        }
-        Ok(())
-    }
-    fn plan(self) -> Result<Plan> {
-        let e = Engine::new(
-            Mode::Dry,
-            Layout::new(self.queries(), None),
-            None,
-            self.public,
-        );
-        self.run(&e, None)?;
-        e.layout.borrow().plan()
-    }
-    fn engine(self, mode: Mode, proj: Option<Projection<'_>>) -> Result<Engine<'_>> {
-        let plan = self.plan()?;
-        Ok(Engine::new(
-            mode,
-            Layout::new(self.queries(), Some(plan)),
-            proj,
-            self.public,
-        ))
-    }
-    /// Fixed dimensions of the program.
-    /// # Errors
-    /// Rejects unsupported schedules and layouts beyond `2^17` slots.
-    pub fn counts(self) -> Result<Counts> {
-        let plan = self.plan()?;
-        let e = self.engine(Mode::Dry, None)?;
-        self.run(&e, None)?;
-        let mut c = e.counts();
-        c.cells += 1;
-        c.blocks = plan.blocks();
         Ok(c)
+    };
+    for i in 0..5 {
+        p.coins[i] = sumcheck(&mut r, &mut t, i)?;
     }
-    /// Assign a compact Stage A proof to the fixed circuit.
-    /// # Errors
-    /// Rejects malformed encoding or layout overflow. Call `columns` to check identities.
-    pub fn trace(self, proof: &[u8]) -> Result<Trace> {
-        let e = self.engine(Mode::Trace, None)?;
-        self.run(&e, Some(proof))?;
-        let mut c = e.counts();
-        c.cells += 1;
-        c.blocks = self.plan()?.blocks();
-        let mut trace = e.trace.into_inner();
-        let mut used = vec![false; SIZE];
-        used[0] = true;
-        for op in &trace.ops[1..] {
-            if let Op::Input(i) = op
-                && core::mem::replace(&mut used[*i as usize], true)
-            {
-                return Err(Invalid);
-            }
-        }
-        used.fill(false);
-        for &(i, _) in &trace.rows {
-            if core::mem::replace(&mut used[i as usize], true) {
-                return Err(Invalid);
-            }
-        }
-        trace.counts = c;
-        Ok(trace)
+    p.roots[1] = r.digest()?;
+    t.block(&p.roots[1]);
+    p.ood = t.draw();
+    let degree = s.n - 5;
+    let shift = Ef::BASE_GENERATOR.pow(1 << s.domain[1]);
+    if p.ood.pow(1 << degree) == Ef::ONE || p.ood.pow(1 << s.domain[1]) == shift {
+        return Err(Invalid);
     }
-    /// Evaluate the batched wiring on the WHIR terminal tensor.
-    /// # Errors
-    /// Rejects wrong dimensions or invalid schedules.
-    pub fn project(self, point: &[Ef], mix: [Ef; WIDTH], coins: &[Ef], poly: &[Ef]) -> Result<Ef> {
-        if point.len() != LOG as usize || coins.len() != 9 || poly.len() > SIZE >> 9 {
-            return Err(Invalid);
-        }
-        let proj = Projection {
-            low: eq_table(coins),
-            poly,
-            rlo: eq_table(&point[..9]),
-            rhi: eq_table(&point[9..]),
-            mix,
-            sum: Cell::new(Ef::ZERO),
-        };
-        let e = self.engine(Mode::Project, Some(proj))?;
-        self.run(&e, None)?;
-        Ok(e.proj.as_ref().ok_or(Invalid)?.sum.get())
+    let answer = r.ef()?;
+    t.fields(&[answer]);
+    let coins0: Vec<Ef> = p.coins[..5].to_vec();
+    let (round0, answers) = round(&mut r, &mut t, s, 0, p.roots[0], &coins0, s.work[0])?;
+    t.fields(&answers);
+    p.gamma[0] = t.draw();
+    for i in 5..9 {
+        p.coins[i] = sumcheck(&mut r, &mut t, i)?;
     }
-    /// Export the fixed affine map outside the permutation interiors.
-    ///
-    /// Returns sparse `(row, column, slot, coefficient)` entries and the
-    /// full-tile base of every permutation. S-box rows are omitted. Virtual
-    /// row `SIZE + f + m` carries input lane `m` of the permutation at `f`
-    /// and virtual slot `SIZE + f + 112 + m` its output lane `m`.
-    /// # Errors
-    /// Rejects invalid schedules.
-    pub fn wiring(self) -> Result<Wiring> {
-        let e = self.engine(Mode::Trace, None)?;
-        self.run(&e, None)?;
-        let trace = e.trace.into_inner();
-        let mut sbox = vec![false; SIZE];
-        for &(f, _) in &trace.perms {
-            let f = f as usize;
-            let p = f / 512 * 512 + 384 + (f % 512) / 128 * 32;
-            for i in (f..f + 128).chain(p..p + 22) {
-                sbox[i] = true;
-            }
+    let finals = r.efs(1 << s.final_log())?;
+    t.fields(&finals);
+    let coins1: Vec<Ef> = p.coins[5..9].to_vec();
+    let (round1, answers) = round(&mut r, &mut t, s, 1, p.roots[1], &coins1, s.work[1])?;
+    t.fields(&answers);
+    p.gamma[1] = t.draw();
+    for i in 9..s.n {
+        p.coins[i] = sumcheck(&mut r, &mut t, i)?;
+    }
+    if !r.0.is_empty() || t.inputs.len() != s.nt {
+        return Err(Invalid);
+    }
+    let mut table = finals;
+    for &c in &p.coins[9..s.n] {
+        let half = table.len() / 2;
+        for k in 0..half {
+            table[k] = table[2 * k] + c * (table[2 * k + 1] - table[2 * k]);
         }
-        let resolve = |row: usize, col: usize, j: u32, out: &mut Vec<(usize, usize, usize, Fp)>| {
-            let mut pending = BTreeMap::from([(j, Fp::ONE)]);
-            while let Some((id, c)) = pending.pop_last() {
-                if c == Fp::ZERO {
-                    continue;
+        table.truncate(half);
+    }
+    p.v = table[0];
+    // Permutation rows.
+    let mut w = Table(vec![Fp::ZERO; SIZE]);
+    for (k, &input) in t.inputs.iter().enumerate() {
+        w.perm(k, input)?;
+    }
+    let opened = [&round0, &round1];
+    for (i, rd) in opened.iter().enumerate() {
+        let omega = s.omega(i);
+        for (j, q) in rd.queries.iter().enumerate() {
+            let f = s.chain(i, j);
+            let absorb = s.leaf[i] - 1;
+            let mut routed = 0usize;
+            let mut prev_cap: Option<[Fp; 4]> = None;
+            for (k, &input) in q.perms.iter().enumerate() {
+                let mut input = input;
+                if let Some(cap) = prev_cap
+                    && k < s.leaf[i]
+                {
+                    input[12..].copy_from_slice(&cap);
                 }
-                match trace.ops[id as usize] {
-                    Op::Zero => {}
-                    Op::Input(x) | Op::Virtual(_, x) => out.push((row, col, x as usize, c)),
-                    Op::Linear(a, b, k) => {
-                        *pending.entry(a).or_default() += c;
-                        *pending.entry(b).or_default() += c * k;
-                    }
+                let out = w.perm(f + k, input)?;
+                prev_cap = Some([out[12], out[13], out[14], out[15]]);
+                let row = 3 * (f + k) + 2;
+                let mask = (1u64 << (2 * routed)) - 1;
+                let (fa, fb) = if k < absorb {
+                    (1, 0)
+                } else if k + 1 < s.chain_len(i) {
+                    (0, 1)
+                } else {
+                    (0, 0)
+                };
+                let bits = if fb == 1 {
+                    (q.index >> (2 * routed)) & 3
+                } else {
+                    0
+                };
+                let cells = [
+                    (REM, Fp::from_u64(q.index >> (2 * routed))),
+                    (A, Fp::from_u64(absorb.saturating_sub(k) as u64)),
+                    (B, Fp::from_u64((s.levels - routed) as u64)),
+                    (ACC, Fp::COSET_SHIFT * omega.pow(q.index & mask)),
+                    (POW, omega.pow(1 << (2 * routed))),
+                    (FA, Fp::from_u64(fa)),
+                    (FB, Fp::from_u64(fb)),
+                    (B0, Fp::from_u64(bits & 1)),
+                    (B1, Fp::from_u64(bits >> 1)),
+                ];
+                for (col, v) in cells {
+                    w.set(row, col, v);
                 }
-            }
-        };
-        let mut entries = Vec::new();
-        for &(i, row) in &trace.rows {
-            if sbox[i as usize] {
-                continue;
-            }
-            for (col, j) in row.into_iter().enumerate() {
-                resolve(i as usize, col, j, &mut entries);
+                routed += usize::try_from(fb).map_err(|_| Invalid)?;
             }
         }
-        for &(f, inputs) in &trace.perms {
-            for (m, j) in inputs.into_iter().enumerate() {
-                resolve(SIZE + f as usize + m, 0, j, &mut entries);
+    }
+    // Query rows.
+    let factor = |c: Ef, y: Ef| Ef::ONE + c * (y - Ef::ONE);
+    let n = s.n;
+    for (i, rd) in opened.iter().enumerate() {
+        for j in 0..=s.q[i] {
+            let fq = s.fold_row(i, j);
+            let tq = fq + 1;
+            let (x, lane) = if let Some(q) = rd.queries.get(j) {
+                for (c, &v) in q.lanes.iter().enumerate() {
+                    w.set(fq, c, v);
+                }
+                w.set_ef(fq, VALUE, q.value);
+                (q.x, q.lane)
+            } else {
+                (Fp::ONE, rd.work)
+            };
+            let mut inverse = x.inv().ok_or(Invalid)?;
+            for k in 0..5 {
+                w.set(fq, X + k, inverse);
+                inverse = inverse.square();
             }
+            let x4 = x.square().square();
+            let x16 = x4.square().square();
+            w.set(tq, XQ, x);
+            w.set(tq, X4, x4);
+            w.set(tq, X16, x16);
+            let mut y = [Fp::ZERO; 12];
+            y[0] = x16.square();
+            for m in 1..12 {
+                y[m] = y[m - 1].square();
+            }
+            for (m, &v) in y.iter().enumerate() {
+                w.set(tq, Y + m, v);
+            }
+            let bits = lane.as_u64();
+            for k in 0..NDIGITS {
+                w.set(tq, DIGITS + k, Fp::from_u64((bits >> (2 * k)) & 3));
+            }
+            let top = Fp::from_u64(bits >> 32) - Fp::from_u64(u64::from(u32::MAX));
+            w.set(tq, INV, top.inv().ok_or(Invalid)?);
+            let ye = y.map(Ef::from_base);
+            let z: [Ef; 13] = core::array::from_fn(|m| {
+                if m == 0 {
+                    Ef::from_base(x16)
+                } else {
+                    ye[m - 1]
+                }
+            });
+            let (ta, tb) = if i == 0 {
+                (
+                    (0..6).map(|m| factor(p.coins[5 + m], ye[m])).product(),
+                    (6..n - 5).map(|m| factor(p.coins[5 + m], ye[m])).product(),
+                )
+            } else {
+                (
+                    (0..6).map(|m| factor(p.coins[9 + m], z[m])).product(),
+                    (6..n - 9)
+                        .map(|m| factor(p.coins[9 + m], z[m]))
+                        .product::<Ef>(),
+                )
+            };
+            w.set_ef(tq, TA, ta);
+            w.set_ef(tq, TB, tb);
+            w.set_ef(tq, TERM, ta * tb);
         }
-        let perms = trace.perms.iter().map(|&(f, _)| f as usize).collect();
-        Ok(Wiring { entries, perms })
     }
-    /// Whether the Stage A schedule is private.
-    #[must_use]
-    pub fn private(self) -> bool {
-        self.params.wrap_mode == WrapMode::Zk
-    }
+    debug_assert_eq!(w.0.len(), SIZE);
+    let _ = COLS;
+    Ok(Witness {
+        table: w.0,
+        publics: p,
+    })
 }

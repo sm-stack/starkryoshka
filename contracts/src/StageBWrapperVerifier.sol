@@ -2,55 +2,124 @@
 pragma solidity 0.8.28;
 
 import {IWrapperVerifier} from "./IWrapperVerifier.sol";
-import {GkrVerifier as G} from "./GkrVerifier.sol";
 import {Transcript as T} from "./Transcript.sol";
-import {Proth192 as F} from "./Proth192.sol";
+import {Goldilocks3 as F} from "./Goldilocks3.sol";
+import {StageBAir} from "./StageBAir.sol";
+import {StageBClaims} from "./StageBClaims.sol";
 import {StageBWhirVerifier as PCS} from "./StageBWhirVerifier.sol";
 import {WrapperParams as P} from "./generated/WrapperParams.sol";
 
-/// @notice Native Stage A verifier circuit. Deploy with the reviewed GKR, PCS and map contracts.
+/// @notice Reference verifier of the narrow Stage B AIR proof of a production Stage A proof.
+/// @dev Wire format: root, Stage A publics, 11 zerocheck messages of 8 coefficients,
+/// 89 openings, then one direct WHIR opening of the 64-column table.
 contract StageBWrapperVerifier is IWrapperVerifier {
     error InvalidConfiguration();
     error InvalidLength();
-    uint8 public immutable innerMode;
-    G public immutable gkr;
-    PCS public immutable pcs;
-    bytes32 public immutable mapHash;
-    string private constant VERSION = "starkryoshka/stage-b/n17/v4/mini-v2";
+    error InvalidStatement();
 
-    constructor(uint8 mode, G reduction, PCS whir) {
-        bytes32 digest = mode == 0 ? P.B_NONZK : P.B_ZK;
+    uint8 public immutable innerMode;
+    StageBAir public immutable air;
+    StageBClaims public immutable claims;
+    PCS public immutable pcs;
+    string private constant VERSION = "starkryoshka/stage-b/air/v1/goldilocks3";
+    uint256 private constant ROUNDS = 11;
+    uint256 private constant OPENINGS = 89;
+    uint256 private constant ZERO_BYTES = (ROUNDS * 8 + OPENINGS) * 24;
+
+    constructor(uint8 mode, StageBAir constraints, StageBClaims functional, PCS whir) {
         if (
-            mode > 1 || address(reduction).code.length == 0 || whir.projection().innerMode() != mode
-                || whir.projection().mapHash() != digest
+            mode > 1 || address(constraints).code.length == 0 || address(functional).code.length == 0
+                || address(whir).code.length == 0
         ) revert InvalidConfiguration();
         innerMode = mode;
-        gkr = reduction;
+        air = constraints;
+        claims = functional;
         pcs = whir;
-        mapHash = digest;
     }
 
+    function publicsLength() private view returns (uint256) {
+        return 24 * (56 + 3 * uint256(innerMode)) + 64;
+    }
+
+    // Bind the policy, statement, both schedules and the root before any coin.
     function context(bytes32 key, bytes32 output, bytes32 root) private view returns (bytes32) {
-        bytes memory schedule = innerMode == 0 ? P.A_NONZK : P.A_ZK;
-        return keccak256(
-            abi.encodePacked(
-                hex"01",
-                uint32(8),
-                T.length32(bytes(VERSION)),
-                VERSION,
-                uint32(2),
-                innerMode,
-                uint8(0),
-                uint32(65),
-                uint8(0),
-                key,
-                output,
-                uint32(4),
-                schedule,
-                uint32(32),
-                root
-            )
+        bytes memory head =
+            abi.encodePacked(hex"01", uint32(11), T.length32(bytes(VERSION)), VERSION, uint32(2), innerMode, uint8(0));
+        head = bytes.concat(head, abi.encodePacked(uint32(65), uint8(0), key, output));
+        bytes memory outer = abi.encodePacked(
+            uint32(4), P.B_LOG_INV_RATE, uint32(2), P.B_FOLDS, uint32(2), P.B_QUERIES, uint32(2), P.B_WORK
         );
+        bytes memory inner = innerMode == 0 ? P.A_NONZK : P.A_ZK;
+        return keccak256(bytes.concat(head, outer, inner, abi.encodePacked(uint32(32), root)));
+    }
+
+    // Each public word is one canonical 8-byte base element.
+    function canonical(bytes32 word) private pure returns (bool ok) {
+        ok = true;
+        for (uint256 i; i < 4; ++i) {
+            if ((uint256(word) >> (192 - 64 * i)) & type(uint64).max >= F.P) ok = false;
+        }
+    }
+
+    // Canonical publics, then the native verifier's rejections of degenerate challenges.
+    function admissible(bytes calldata raw) private view {
+        uint256 fields = 56 + 3 * uint256(innerMode);
+        for (uint256 i; i < fields; ++i) {
+            F.decodeExt(raw, 24 * i);
+        }
+        for (uint256 i; i < 8; ++i) {
+            if (uint64(bytes8(raw[24 * fields + 8 * i:24 * fields + 8 * i + 8])) >= F.P) revert InvalidStatement();
+        }
+        uint256 n = 16 + uint256(innerMode);
+        // Field order: gate, row[12], [rho], z[12], [eta], wire[2], beta, coins[n], ood.
+        uint256 zk = innerMode;
+        uint256 ood = F.decodeExt(raw, 24 * (29 + 2 * zk + n));
+        uint256 d1 = innerMode == 0 ? 26 : 28;
+        uint256 shift = F.basePow(7, uint256(1) << d1) << 128;
+        bool bad = F.pow2k(ood, n - 5) == F.ONE || F.pow2k(ood, d1) == shift;
+        if (zk == 1) {
+            uint256 c0 = F.decodeExt(raw, 24 * 31);
+            bad = bad || F.decodeExt(raw, 24 * 13) == 0 || F.decodeExt(raw, 24 * 26) == 0 || c0 == 0 || c0 == F.ONE;
+        }
+        if (bad) revert InvalidStatement();
+    }
+
+    struct Run {
+        bytes32 t;
+        uint256 alpha;
+        uint256 delta;
+        uint256 claim;
+        uint256 value;
+        uint256[] point;
+        uint256[] open;
+    }
+
+    function reduce(Run memory run, bytes calldata zero) private pure {
+        uint256[] memory rho = new uint256[](ROUNDS);
+        (run.t, run.alpha) = T.challengeField(run.t, "alpha", 0);
+        for (uint32 j; j < ROUNDS; ++j) {
+            (run.t, rho[j]) = T.challengeField(run.t, "rho", j);
+        }
+        uint256[] memory msg_ = new uint256[](8);
+        run.point = new uint256[](ROUNDS);
+        for (uint32 j; j < ROUNDS; ++j) {
+            for (uint256 m; m < 8; ++m) {
+                msg_[m] = F.decodeExt(zero, 24 * (8 * j + m));
+            }
+            run.t = T.absorbFields(run.t, "round", j, msg_);
+            uint256 r;
+            (run.t, r) = T.challengeField(run.t, "coin", j);
+            uint256 power = F.ONE;
+            for (uint256 m; m < 8; ++m) {
+                power = F.mul(power, r);
+                run.claim = F.add(run.claim, F.mul(msg_[m], F.sub(power, rho[j])));
+            }
+            run.point[j] = r;
+        }
+        run.open = new uint256[](OPENINGS);
+        for (uint256 c; c < OPENINGS; ++c) {
+            run.open[c] = F.decodeExt(zero, 24 * (88 + c));
+        }
     }
 
     /// @inheritdoc IWrapperVerifier
@@ -61,21 +130,48 @@ contract StageBWrapperVerifier is IWrapperVerifier {
         returns (bool)
     {
         if (zkvmId != 0) return false;
-        if (proof.length <= 2576) revert InvalidLength();
+        if (!canonical(programVkey) || !canonical(publicValuesHash)) revert InvalidStatement();
+        uint256 plen = publicsLength();
+        uint256 zeroAt = 32 + plen;
+        if (proof.length <= zeroAt + ZERO_BYTES) revert InvalidLength();
         bytes32 root = bytes32(proof[:32]);
-        G.Config memory config = G.Config(17, 0, context(programVkey, publicValuesHash, root));
-        G.Term[] memory gates = new G.Term[](3);
-        gates[0] = G.Term(0, 0, 254, 1);
-        gates[1] = G.Term(0, 1, 2, 1);
-        gates[2] = G.Term(0, 3, 255, uint192(F.P - 1));
-        G.Reduction memory z = gkr.verifyZerocheck(config, 4, gates, proof[32:2576]);
-        bytes32 t = T.initWithParams(0, 0, 0, z.context, 0, "stage-b/wiring/v1");
-        uint256 a;
-        (t, a) = T.challengeField(t, "columns", 0);
-        uint256 value;
-        for (uint256 i = 4; i != 0;) {
-            value = F.addMod(z.values[--i], F.mulMod(value, a));
+        bytes calldata raw = proof[32:zeroAt];
+        admissible(raw);
+        Run memory run;
+        run.t = T.initWithParams(0, 0, 0, context(programVkey, publicValuesHash, root), 0, "stage-b/air");
+        run.t = T.absorb(run.t, "publics", 0, raw);
+        reduce(run, proof[zeroAt:zeroAt + ZERO_BYTES]);
+        {
+            // Openings, point, Stage A coins (zero tail) and root words.
+            uint256[] memory data = new uint256[](125);
+            for (uint256 c; c < OPENINGS; ++c) {
+                data[c] = run.open[c];
+            }
+            for (uint256 j; j < ROUNDS; ++j) {
+                data[89 + j] = run.point[j];
+            }
+            uint256 at = 24 * (28 + 2 * uint256(innerMode));
+            for (uint256 i; i < 16 + uint256(innerMode); ++i) {
+                data[100 + i] = F.decodeExt(raw, at + 24 * i);
+            }
+            for (uint256 i; i < 8; ++i) {
+                data[117 + i] = uint64(bytes8(raw[plen - 64 + 8 * i:plen - 56 + 8 * i]));
+            }
+            if (air.check(innerMode, data, run.alpha) != run.claim) revert InvalidStatement();
         }
-        return pcs.verify(PCS.Opening(t, root, z.point, a, value, programVkey, publicValuesHash), proof[2576:]);
+        run.t = T.absorbFields(run.t, "stage-b/opening", 0, run.open);
+        (run.t, run.delta) = T.challengeField(run.t, "delta", 0);
+        uint256 power = F.ONE;
+        for (uint256 c; c < OPENINGS; ++c) {
+            run.value = F.add(run.value, F.mul(power, run.open[c]));
+            power = F.mul(power, run.delta);
+        }
+        run.value = F.add(run.value, claims.values(innerMode, raw, programVkey, publicValuesHash, power, run.delta));
+        uint256 first = (uint256(programVkey) >> 192) << 128;
+        (uint256 residual, uint256 beta, uint256[] memory coins9, uint256[] memory poly) =
+            pcs.replay(run.t, root, first, run.value, proof[zeroAt + ZERO_BYTES:]);
+        uint256 projected = claims.project(innerMode, raw, run.point, run.delta, coins9, poly);
+        if (residual != F.mul(beta, projected)) revert InvalidStatement();
+        return true;
     }
 }

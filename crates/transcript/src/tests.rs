@@ -273,10 +273,13 @@ fn algebraic_frames() -> Result<(), Error> {
         poseidon2::{StageATranscript, decode, encode},
         protocol::Coins,
     };
-    let mut a = StageATranscript::new(u64::MAX);
+    let mut a = StageATranscript::new([Fp::ONE; 4]);
     let mut b = a.clone();
     let x = Ef([Fp::ONE, Fp::TWO, Fp::MINUS_ONE]);
-    a.absorb_base_fields(b"w", 2, &x.0)?;
+    // Extension elements are flattened, with zero padding in the last block.
+    a.absorb_base_fields(&x.0);
+    b.absorb_fields(b"w", 2, &[x, Ef::ZERO])?;
+    assert_eq!(a.state(), b.state());
     b.absorb_fields(b"w", 2, &[x])?;
     assert_ne!(a.state(), b.state());
     let mut bytes = encode(a.state());
@@ -288,7 +291,12 @@ fn algebraic_frames() -> Result<(), Error> {
     assert_ne!(coins[0], coins[4]);
     let mut other = a.clone();
     a.verify_grinding(1, 0, 0)?;
-    other.verify_grinding(1, 0, starkryoshka_field::MODULUS)?;
+    assert!(
+        other
+            .verify_grinding(1, 0, starkryoshka_field::MODULUS)
+            .is_err()
+    );
+    other.verify_grinding(1, 0, 1)?;
     assert_ne!(a.state(), other.state());
     Ok(())
 }

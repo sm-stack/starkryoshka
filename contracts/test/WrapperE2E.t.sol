@@ -22,9 +22,9 @@ contract FastWhir is N16WhirVerifier {
 
     function schedule() internal view override returns (W.Params memory p) {
         p = super.schedule();
-        p.queries = hex"040302";
-        p.grinding = hex"080808";
-        p.minDof = mode == 0 ? 284 : 412;
+        // The production blinding budget covers the smaller fast exposure.
+        p.queries = hex"0403";
+        p.grinding = hex"0808";
     }
 }
 

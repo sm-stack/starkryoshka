@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {N16WhirVerifier} from "../src/N16WhirVerifier.sol";
 import {WhirVerifier as W} from "../src/WhirVerifier.sol";
+import {Goldilocks3 as F} from "../src/Goldilocks3.sol";
 import {WrapperParams as P} from "../src/generated/WrapperParams.sol";
 import {MerkleMultiProof as M} from "../src/MerkleMultiProof.sol";
 import {FrontierData, VmPhase1B} from "./Phase1BHarness.sol";
@@ -39,6 +40,10 @@ abstract contract WhirFixture {
         );
     }
 
+    function ext(uint256[12] memory w, uint256 at) internal pure returns (uint256) {
+        return w[at] << 128 | w[at + 1] << 64 | w[at + 2];
+    }
+
     function load(string memory name, bool production, uint8 mode, uint8 batch, uint8 depth)
         internal
         returns (Vector memory v)
@@ -58,20 +63,20 @@ abstract contract WhirFixture {
             mode == 0 ? P.N16_MIN_BLINDING_DOF : P.N16_EXPANDED_MIN_BLINDING_DOF
         );
         if (!production) {
-            v.params.queries = hex"040302";
-            v.params.grinding = hex"080808";
-            v.params.minDof = mode == 0 ? 284 : 412;
+            // The production blinding budget covers the smaller fast exposure.
+            v.params.queries = hex"0403";
+            v.params.grinding = hex"0808";
         }
         W.Statement memory s;
         (s.witnessRoot, s.setupRoot) = abi.decode(VM.parseJsonBytes(data, ".roots"), (bytes32, bytes32));
-        uint256[4] memory values = abi.decode(VM.parseJsonBytes(data, ".values"), (uint256[4]));
+        uint256[12] memory values = abi.decode(VM.parseJsonBytes(data, ".values"), (uint256[12]));
         s.claims = new W.Claim[](2);
         for (uint256 i; i < 2; ++i) {
             uint256[] memory point = new uint256[](16);
             for (uint256 j; j < 16; ++j) {
-                point[j] = 2 + 17 * i + j;
+                point[j] = F.fromBase(2 + 17 * i + j);
             }
-            s.claims[i] = W.Claim(point, values[2 * i], values[2 * i + 1]);
+            s.claims[i] = W.Claim(point, ext(values, 6 * i), ext(values, 6 * i + 3));
         }
         if (depth != 0) {
             s.frontier = address(new FrontierData(VM.parseJsonBytes(data, ".frontier")));

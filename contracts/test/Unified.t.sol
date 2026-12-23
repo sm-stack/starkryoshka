@@ -8,7 +8,7 @@ import {GkrVerifier as G} from "../src/GkrVerifier.sol";
 import {WhirVerifier as W} from "../src/WhirVerifier.sol";
 import {N16WhirVerifier} from "../src/N16WhirVerifier.sol";
 import {Transcript as T} from "../src/Transcript.sol";
-import {Proth192 as F} from "../src/Proth192.sol";
+import {Goldilocks3 as F} from "../src/Goldilocks3.sol";
 
 contract UnifiedTest is GkrFixture {
     uint32 private constant OFFSET = 15 * 4096 + 3;
@@ -24,7 +24,7 @@ contract UnifiedTest is GkrFixture {
             point[i] = r.point[i];
         }
         for (uint256 i; i < 4; ++i) {
-            point[12 + i] = (col >> i) & 1;
+            point[12 + i] = (col >> i) & 1 == 0 ? 0 : F.ONE;
         }
         return W.Claim(point, r.values[index], fixedValue);
     }
@@ -45,11 +45,12 @@ contract UnifiedTest is GkrFixture {
             s.linear.offset = OFFSET;
             s.linear.weights = new uint256[](5);
             for (uint256 i; i < 5; ++i) {
-                s.linear.weights[i] = i + 1;
+                s.linear.weights[i] = F.fromBase(i + 1);
             }
         } else {
-            assert(r[0].maskWeights.length == 37 && r[1].maskWeights.length == 246);
-            assert(s.linear.weights.length == 283);
+            // Degree three: 13 slots of stride 16 for the gates and sum (n + 1) * 16 over n = 1..12.
+            assert(r[0].maskWeights.length == 208 && r[1].maskWeights.length == 1440);
+            assert(s.linear.weights.length == 1648);
         }
         s.claims = new W.Claim[](5);
         for (uint256 i; i < 3; ++i) {
@@ -59,7 +60,7 @@ contract UnifiedTest is GkrFixture {
         if (setup == 0) {
             uint256 identity;
             for (uint256 i; i < 12; ++i) {
-                identity = F.addMod(identity, F.mulMod(uint256(1) << i, r[1].point[i]));
+                identity = F.add(identity, F.scale(r[1].point[i], uint256(1) << i));
             }
             assert(identity == table);
             table = 0;
@@ -104,6 +105,12 @@ contract UnifiedTest is GkrFixture {
         s.linear.weights[2] ^= 1;
         reject(pcs, s, proof);
         s.linear.weights[2] ^= 1;
+        // A noncanonical weight coefficient is rejected before any coin.
+        uint256 kept = s.linear.weights[2];
+        s.linear.weights[2] = F.P << 64;
+        VM.expectRevert(F.NonCanonical.selector);
+        pcs.verifyBatch(s.context, s.witnessRoot, s.claims, s.linear, proof);
+        s.linear.weights[2] = kept;
         s.linear.offset ^= 1;
         reject(pcs, s, proof);
         s.linear.offset = 65535;

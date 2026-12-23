@@ -223,6 +223,7 @@ dependencies = [
 name = "starkryoshka-circuit-dsl"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "starkryoshka-field",
  "starkryoshka-gkr",
  "starkryoshka-merkle",

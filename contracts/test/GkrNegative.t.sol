@@ -3,7 +3,8 @@ pragma solidity 0.8.28;
 
 import {GkrFixture, VmGkr} from "./GkrParity.t.sol";
 import {GkrVerifier as G} from "../src/GkrVerifier.sol";
-import {Proth192 as F} from "../src/Proth192.sol";
+import {WhirVerifier as W} from "../src/WhirVerifier.sol";
+import {Goldilocks3 as F} from "../src/Goldilocks3.sol";
 
 contract GkrNegativeTest is GkrFixture {
     function rejectLookup(uint8 mode, bytes memory proof) private {
@@ -66,11 +67,83 @@ contract GkrNegativeTest is GkrFixture {
     }
 
     function testNonCanonical() public {
+        uint256 sum = 2147450880 << 128;
         bytes memory proof = fixture(0, "two");
-        for (uint256 i; i < 24; ++i) {
-            proof[i] = 0xff;
+        // Any single coefficient at or above P rejects, wherever it sits.
+        for (uint256 limb; limb < 3; ++limb) {
+            bytes memory bad = bytes.concat(proof);
+            for (uint256 i = 8 * limb; i < 8 * limb + 8; ++i) {
+                bad[i] = 0xff;
+            }
+            VM.expectRevert(F.NonCanonical.selector);
+            verifier.verifySumcheck(config(0), 2, sum, bad);
+        }
+        // Exactly P in the last terminal coefficient.
+        bytes memory edge = bytes.concat(proof);
+        uint256 at = edge.length - 8;
+        bytes8 modulus = bytes8(uint64(F.P));
+        for (uint256 i; i < 8; ++i) {
+            edge[at + i] = modulus[i];
         }
         VM.expectRevert(F.NonCanonical.selector);
-        verifier.verifySumcheck(config(0), 2, 2147450880, proof);
+        verifier.verifySumcheck(config(0), 2, sum, edge);
+        VM.expectRevert(F.NonCanonical.selector);
+        verifier.verifySumcheck(config(0), 2, 1 << 192, proof);
+    }
+
+    function testShapes() public {
+        bytes memory proof = fixture(0, "zero");
+        G.Term[] memory t = terms();
+        VM.expectRevert(G.Shape.selector);
+        verifier.verifySumcheck(config(0), 5, 0, fixture(0, "two"));
+        VM.expectRevert(G.Shape.selector);
+        verifier.verifyZerocheck(config(0), 2, t, proof);
+        VM.expectRevert(G.Shape.selector);
+        verifier.verifyZerocheck(config(0), 3, new G.Term[](0), proof);
+        G.Config memory c = config(0);
+        c.n = 21;
+        VM.expectRevert(G.Shape.selector);
+        verifier.verifyZerocheck(c, 3, t, proof);
+        c.n = 16;
+        c.mode = 2;
+        VM.expectRevert(G.Shape.selector);
+        verifier.verifyZerocheck(c, 3, t, proof);
+        // A power marker needs a column operand.
+        t[0] = G.Term(0, 255, 253, F.ONE);
+        VM.expectRevert(G.Shape.selector);
+        verifier.verifyZerocheck(config(0), 3, t, proof);
+        t[0] = G.Term(0, 0, 1, F.P << 128);
+        VM.expectRevert(F.NonCanonical.selector);
+        verifier.verifyZerocheck(config(0), 3, t, proof);
+        // A seventh power raises the degree to eight, so the longer messages overrun the proof.
+        t[0] = G.Term(0, 0, 253, F.ONE);
+        VM.expectRevert(F.ShortField.selector);
+        verifier.verifyZerocheck(config(0), 3, t, proof);
+    }
+
+    function testWrongContextAndMode() public {
+        G.Config memory c = config(0);
+        c.context = bytes32(uint256(1));
+        VM.expectRevert(G.Relation.selector);
+        verifier.verifyZerocheck(c, 3, terms(), fixture(0, "zero"));
+        VmGkr(address(VM)).expectRevert();
+        verifier.verifyZerocheck(config(1), 3, terms(), fixture(0, "zero"));
+        VmGkr(address(VM)).expectRevert();
+        verifier.verifyZerocheck(config(0), 3, terms(), fixture(1, "zero"));
+    }
+
+    function testBatchShape() public {
+        G.Reduction[] memory r = new G.Reduction[](1);
+        r[0] = verifier.verifyZerocheck(config(1), 3, terms(), fixture(1, "zero"));
+        VM.expectRevert(G.Shape.selector);
+        verifier.batchReductions(0, r, 0);
+        VM.expectRevert(G.Shape.selector);
+        verifier.batchReductions(1, r, uint32(1 << 20));
+        VM.expectRevert(G.Shape.selector);
+        verifier.batchReductions(1, new G.Reduction[](0), 0);
+        (, W.LinearClaim memory l) = verifier.batchReductions(1, r, 7);
+        assert(l.offset == 7 && l.weights.length == 272);
+        // A single reduction keeps unit weight.
+        assert(l.value == r[0].maskValue && l.weights[256] == r[0].maskWeights[256] && l.weights[256] != 0);
     }
 }

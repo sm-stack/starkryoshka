@@ -71,7 +71,8 @@ pub const fn slot(column: usize, row: usize) -> usize {
 }
 
 /// Stage A statement framing, shared by the native and in-circuit verifiers.
-pub const STAGE_A_VERSION: &[u8] = b"goldilocks-t12-d7-rf8-rp22/x7/12x8/p2-t16-d7-rf8-rp22/4ary/v3";
+pub const STAGE_A_VERSION: &[u8] =
+    b"goldilocks-t12-d7-rf8-rp22/x7/12x8/p2-t16-d7-rf8-rp22/4ary/v4/overwrite";
 
 /// Hash four words with one permutation.
 #[must_use]

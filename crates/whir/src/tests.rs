@@ -376,18 +376,27 @@ fn terminal_prefix_is_canonical() -> Result<()> {
     let value = Ef::from_u64(2);
     let commit = || Committed::<K>::new(p, &table, None);
     let root = commit()?.roots().0;
-    let prove = |n| commit()?.prove_direct_prefix(context, &weights, value, n);
+    let prove = |n| commit()?.prove_direct_prefix(context, &weights, Ef::ONE, value, n);
     let full = prove(None)?.encode();
     let short = prove(Some(8))?.encode();
     assert_eq!(full.len(), short.len() + 8 * 24);
     let verify = |bytes: &[u8], n| {
-        WhirVerifier::<K>::verify_direct_prefix(p, context, root, value, bytes, n, |coins, poly| {
-            if poly[8..].iter().any(|&x| x != Ef::ZERO) {
-                return Err(Error::Relation);
-            }
-            let low: Ef = coins.iter().map(|&x| Ef::ONE - x).product();
-            Ok(low * poly[0] + coins.iter().copied().product::<Ef>() * poly[7])
-        })
+        WhirVerifier::<K>::verify_direct_prefix(
+            p,
+            context,
+            root,
+            Ef::ONE,
+            value,
+            bytes,
+            n,
+            |coins, poly| {
+                if poly[8..].iter().any(|&x| x != Ef::ZERO) {
+                    return Err(Error::Relation);
+                }
+                let low: Ef = coins.iter().map(|&x| Ef::ONE - x).product();
+                Ok(low * poly[0] + coins.iter().copied().product::<Ef>() * poly[7])
+            },
+        )
     };
     verify(&short, Some(8))?;
     verify(&full, None)?;

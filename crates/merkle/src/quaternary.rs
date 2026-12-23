@@ -24,44 +24,56 @@ pub fn leaves() -> u64 {
 }
 type Result<T> = core::result::Result<T, Error>;
 
-/// Hash a length-bound field payload at an absolute leaf index.
+/// Capacity of a leaf sponge.
+pub const LEAF: Digest = [
+    Fp::from_u64(0x4c45_4146_0000_0001),
+    Fp::ZERO,
+    Fp::ZERO,
+    Fp::ZERO,
+];
+/// Added to the last lane of an internal node.
+pub const NODE: Fp = Fp::from_u64(0x4e4f_4445_0000_0001);
+
+/// Hash a field payload with an overwrite sponge, twelve lanes per block.
+/// The digest adds the first four lanes of the last block to the output, as
+/// in [`node`]. The enclosing protocol fixes the payload length and height
+/// of every tree, and binds each root, so neither is hashed.
 /// # Errors
-/// Rejects oversized indices and payloads.
-pub fn leaf<T: Element>(id: u8, index: u64, values: &[T]) -> Result<Digest> {
+/// Rejects oversized indices and empty payloads.
+pub fn leaf<T: Element>(index: u64, values: &[T]) -> Result<Digest> {
     if index >= 1 << 32 {
         return Err(Error::IndexOutOfBounds);
+    }
+    if values.is_empty() {
+        return Err(Error::FrameOverflow);
     }
     let lanes = values
         .len()
         .checked_mul(T::DEGREE)
         .ok_or(Error::FrameOverflow)?;
     #[cfg(feature = "metrics")]
-    LEAVES.set(LEAVES.get().wrapping_add(lanes.div_ceil(12).max(1) as u64));
+    LEAVES.set(LEAVES.get().wrapping_add(lanes.div_ceil(12) as u64));
     let mut s = [Fp::ZERO; 16];
-    s[12] = Fp::from_u64(0x4c45_4146_0000_0000 ^ u64::from(id) << 32 | index);
-    s[13] = Fp::from_u64(
-        u32::try_from(values.len())
-            .map_err(|_| Error::FrameOverflow)?
-            .into(),
-    );
-    s[14] = Fp::from_u64(T::DEGREE as u64);
+    s[12..].copy_from_slice(&LEAF);
     let mut elements = values.iter().flat_map(Element::coefficients);
-    for _ in 0..lanes.div_ceil(12).max(1) {
-        for (x, &v) in s[..12].iter_mut().zip(&mut elements) {
-            *x += v;
+    let mut digest = Digest::default();
+    for _ in 0..lanes.div_ceil(12) {
+        for x in &mut s[..12] {
+            *x = elements.next().copied().unwrap_or_default();
         }
+        digest.copy_from_slice(&s[..4]);
         Poseidon2::permute(&mut s);
     }
-    Ok(core::array::from_fn(|i| s[i]))
+    Ok(core::array::from_fn(|i| s[i] + digest[i]))
 }
 
-/// Compress four ordered digests at an absolute parent depth in one permutation.
+/// Compress four ordered digests in one permutation.
 #[must_use]
-pub fn node(id: u8, depth: u32, children: [Digest; 4]) -> Digest {
+pub fn node(children: [Digest; 4]) -> Digest {
     #[cfg(feature = "metrics")]
     PARENTS.set(PARENTS.get().wrapping_add(1));
     let mut s = core::array::from_fn(|i| children[i / 4][i % 4]);
-    s[15] += Fp::from_u64(0x4e4f_4400_0000_0000 | u64::from(id) << 32 | u64::from(depth));
+    s[15] += NODE;
     Poseidon2::permute(&mut s);
     core::array::from_fn(|i| s[i] + children[0][i])
 }
@@ -83,8 +95,6 @@ fn validate(height: u32, indices: &[u64]) -> Result<()> {
 /// Trusted tree description.
 #[derive(Clone, Copy)]
 pub struct Tree {
-    /// Commitment namespace.
-    pub id: u8,
     /// Number of four-way levels.
     pub height: u32,
     /// Full commitment.
@@ -106,14 +116,14 @@ impl Tree {
         }
         self.authenticate(
             indices,
-            |i| leaf(self.id, indices[i], payloads[i]),
+            |i| leaf(indices[i], payloads[i]),
             siblings.iter().copied().map(Ok),
             scratch,
         )
     }
 
     /// Authenticate pre-hashed leaves against canonical big-endian siblings.
-    /// The caller binds the exact indices and tree ID with [`leaf`].
+    /// The path binds each index.
     /// # Errors
     /// Rejects malformed paths, scratch shortages and root mismatches.
     pub fn verify_encoded(
@@ -152,7 +162,7 @@ impl Tree {
                 digest: hash(i)?,
             };
         }
-        for depth in (0..self.height).rev() {
+        for _ in 0..self.height {
             let (mut read, mut write) = (0, 0);
             while read < count {
                 let index = queue[read].index / 4;
@@ -167,7 +177,7 @@ impl Tree {
                 }
                 queue[write] = Scratch {
                     index,
-                    digest: node(self.id, depth, children),
+                    digest: node(children),
                 };
                 write += 1;
             }
@@ -191,20 +201,20 @@ impl Poseidon2Merkle4 {
     /// Consume a power of four pre-hashed leaves.
     /// # Errors
     /// Rejects unsupported sizes.
-    pub fn build(id: u8, leaves: Vec<Digest>) -> Result<Self> {
+    pub fn build(leaves: Vec<Digest>) -> Result<Self> {
         use rayon::prelude::*;
         let bits = leaves.len().trailing_zeros();
         if !leaves.len().is_power_of_two() || bits > 32 || !bits.is_multiple_of(2) {
             return Err(Error::InvalidTreeSize);
         }
         let mut levels = vec![leaves];
-        for depth in (0..bits / 2).rev() {
+        for _ in 0..bits / 2 {
             let prev = levels.last().ok_or(Error::InvalidTreeSize)?;
             levels.push(
                 prev.as_chunks::<4>()
                     .0
                     .par_iter()
-                    .map(|&g| node(id, depth, g))
+                    .map(|&g| node(g))
                     .collect(),
             );
         }
@@ -249,8 +259,8 @@ mod tests {
             core::array::from_fn(|j| Fp::from_u64((4 * i + j + 1) as u64))
         });
         let expected =
-            hex_literal::hex!("ab91ab8ab99b043699393af23def3be2da943d11002dcc658fed924dcfe00532");
-        assert_eq!(Some(node(7, 3, children)), decode(&expected));
+            hex_literal::hex!("79b2125a4e5cf1cda45a3560f2a51d9f4f38889c493d2f1e6caf39801da336fa");
+        assert_eq!(Some(node(children)), decode(&expected));
     }
 
     #[cfg(feature = "prover")]
@@ -260,11 +270,10 @@ mod tests {
         let leaves = values
             .iter()
             .enumerate()
-            .map(|(i, v)| leaf(7, i as u64, v))
+            .map(|(i, v)| leaf(i as u64, v))
             .collect::<Result<Vec<_>>>()?;
-        let tree = Poseidon2Merkle4::build(7, leaves)?;
+        let tree = Poseidon2Merkle4::build(leaves)?;
         let verifier = Tree {
-            id: 7,
             height: 3,
             root: tree.root(),
         };
@@ -293,12 +302,10 @@ mod tests {
         siblings[0][1] -= Fp::ONE;
         siblings.push(Digest::default());
         assert_eq!(check(&ids, &siblings), Err(Error::TrailingSibling));
-        assert_ne!(leaf(0, 0, &values[0])?, leaf(2, 0, &values[0])?);
-        assert_ne!(leaf(0, 0, &values[0])?, leaf(0, 1, &values[0])?);
-        assert_ne!(
-            node(0, 0, [Digest::default(); 4]),
-            node(0, 1, [Digest::default(); 4])
-        );
+        // A digest of children is not a leaf digest of the same lanes.
+        let lanes: [Fp; 16] = core::array::from_fn(|i| Fp::from_u64(i as u64));
+        let children = core::array::from_fn(|i| core::array::from_fn(|j| lanes[4 * i + j]));
+        assert_ne!(leaf(0, &lanes)?, node(children));
         Ok(())
     }
 }

@@ -1,7 +1,4 @@
-use starkryoshka_wrapper_core::{
-    PublicInputs, WrapMode, ZkVmId,
-    stage_b::{Policy, ZERO_BYTES},
-};
+use starkryoshka_wrapper_core::{PublicInputs, WrapMode, ZkVmId, stage_b::Policy};
 
 pub fn replay(public: PublicInputs) -> Result<(), Box<dyn std::error::Error>> {
     let plain = Policy::new(WrapMode::NonZk);
@@ -22,16 +19,14 @@ pub fn replay(public: PublicInputs) -> Result<(), Box<dyn std::error::Error>> {
         changed.public_values_hash[31] ^= 1;
         assert!(policy.verify(changed, proof).is_err());
         assert!(policy.verify(public, &proof[..proof.len() - 1]).is_err());
-        let pcs = 32 + ZERO_BYTES;
         let mut bad = proof.to_vec();
-        // Trace root, first zerocheck message, column values, the WHIR
-        // body and its final bytes.
+        // Root, publics, zerocheck, openings, the WHIR body and its end.
         for index in [
             31,
             55,
-            pcs - 1,
-            pcs + 23,
-            pcs + 4 * 48 + 63,
+            32 + 24 * 40 + 7,
+            1500,
+            3000,
             proof.len() / 2,
             proof.len() - 9,
             proof.len() - 1,

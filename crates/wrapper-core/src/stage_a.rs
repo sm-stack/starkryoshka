@@ -48,34 +48,53 @@ impl Policy {
         }
         params
     }
-    fn config(self, public: PublicInputs, root: Digest) -> Result<Config<Digest>> {
-        if public.zkvm_id != ZkVmId::Zisk {
-            return Err(Error::Statement);
-        }
-        let key = poseidon2::decode(&public.program_vkey).ok_or(Error::Statement)?;
-        let output = poseidon2::decode(&public.public_values_hash).ok_or(Error::Statement)?;
-        // Everything up to the statement is a constant sponge prefix.
-        let mut t = StageATranscript::new(0);
-        t.absorb(b"mini/v4", 0, starkryoshka_circuit_dsl::STAGE_A_VERSION)?;
+    /// Initial capacity. It binds the circuit, gates, schedule and policy,
+    /// which fix every later message and draw of the transcript.
+    /// # Errors
+    /// Propagates framing errors.
+    pub fn capacity(self) -> Result<Digest> {
         let p = self.schedule();
-        t.absorb(
-            b"policy",
-            0,
+        let mut gates = [0; 27 * starkryoshka_circuit_dsl::WIDTH];
+        for (dst, a) in gates
+            .as_chunks_mut::<27>()
+            .0
+            .iter_mut()
+            .zip(starkryoshka_circuit_dsl::terms())
+        {
+            dst[..3].copy_from_slice(&[a.gate, a.left, a.right]);
+            dst[3..].copy_from_slice(&a.coefficient.to_be_bytes());
+        }
+        Ok(StageATranscript::description(&[
+            starkryoshka_circuit_dsl::STAGE_A_VERSION,
             &[
                 self.mode as u8,
                 SetupMode::DirectEval as u8,
                 u8::from(self.fast),
-                public.zkvm_id as u8,
+                ZkVmId::Zisk as u8,
+                starkryoshka_circuit_dsl::ROW_LOG,
             ],
-        )?;
-        t.absorb(b"folds", p.log_inv_rate, p.folding_factors)?;
-        t.absorb(b"shrink", p.log_degree, p.domain_shrink)?;
-        t.absorb(b"queries", p.min_zk_blinding_dof, p.num_queries)?;
-        t.absorb(b"work", 0, p.grinding_bits_queries)?;
+            &gates,
+            &p.log_degree.to_be_bytes(),
+            &p.log_inv_rate.to_be_bytes(),
+            &p.min_zk_blinding_dof.to_be_bytes(),
+            p.folding_factors,
+            p.domain_shrink,
+            p.num_queries,
+            p.grinding_bits_queries,
+        ])?)
+    }
+    fn config(self, public: PublicInputs, root: Digest) -> Result<Config<Digest>> {
+        if public.zkvm_id != ZkVmId::Zisk {
+            return Err(Error::Statement);
+        }
         let mut words = [Fp::ZERO; 8];
-        words[..4].copy_from_slice(&key);
-        words[4..].copy_from_slice(&output);
-        t.absorb_base_fields(b"public", 0, &words)?;
+        words[..4]
+            .copy_from_slice(&poseidon2::decode(&public.program_vkey).ok_or(Error::Statement)?);
+        words[4..].copy_from_slice(
+            &poseidon2::decode(&public.public_values_hash).ok_or(Error::Statement)?,
+        );
+        let mut t = StageATranscript::new(self.capacity()?);
+        t.absorb_base_fields(&words);
         t.absorb_digest(b"witness", 0, &root)?;
         Ok(Config {
             n: starkryoshka_circuit_dsl::ROW_LOG,

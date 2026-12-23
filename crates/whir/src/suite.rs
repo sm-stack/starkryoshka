@@ -186,28 +186,9 @@ impl Suite for StageA {
 impl Backend for StageA {
     const ALGEBRAIC: bool = true;
     fn channel(p: WhirParams, s: Statement<Self::Digest>) -> Result<StageATranscript> {
-        // Stage A only. The enclosing GKR context must already bind the
-        // root, every point, every answer and the linear functional.
-        let mut params = [0; 2 + 4 * super::MAX_M];
-        params[0] = p.log_degree.to_le_bytes()[0];
-        params[1] = p.log_inv_rate.to_le_bytes()[0];
-        for (i, dst) in params[2..].as_chunks_mut::<4>().0[..p.rounds()]
-            .iter_mut()
-            .enumerate()
-        {
-            *dst = [
-                p.folding_factors[i],
-                p.domain_shrink[i],
-                p.num_queries[i],
-                p.grinding_bits_queries[i],
-            ];
-        }
-        Ok(Self::session_with(
-            p.wrap_mode as u8,
-            s.context,
-            b"whir/a",
-            &params[..2 + 4 * p.rounds()],
-        )?)
+        // Stage A only. The enclosing context must already bind the schedule,
+        // the root, every point, every answer and the linear functional.
+        Ok(Self::session(p.wrap_mode as u8, s.context, b"whir/a")?)
     }
     fn read_root(input: &mut Reader) -> Result<Self::Digest> {
         poseidon2::decode(&input.word()?).ok_or(Error::Encoding)
@@ -231,13 +212,13 @@ impl Backend for StageA {
                 for x in &mut base[..tree.width] {
                     *x = r.base()?;
                 }
-                *dst = quaternary::leaf(tree.id, index, &base[..tree.width])?;
+                *dst = quaternary::leaf(index, &base[..tree.width])?;
                 continue;
             }
             for x in &mut values[..tree.width] {
                 *x = r.field()?;
             }
-            *dst = quaternary::leaf(tree.id, index, &values[..tree.width])?;
+            *dst = quaternary::leaf(index, &values[..tree.width])?;
         }
         let mut count = 0;
         let mut children = indices.len();
@@ -251,7 +232,6 @@ impl Backend for StageA {
         }
         let siblings = input.take(count * 32)?.as_chunks::<32>().0;
         quaternary::Tree {
-            id: tree.id,
             height: tree.height / 2,
             root: tree.root,
         }
@@ -267,15 +247,15 @@ impl Backend for StageA {
     type Tree = quaternary::Poseidon2Merkle4;
     #[cfg(feature = "prover")]
     fn leaf<T: starkryoshka_field::Element>(
-        id: u8,
+        _: u8,
         index: u64,
         values: &[T],
     ) -> Result<Self::Digest> {
-        Ok(quaternary::leaf(id, index, values)?)
+        Ok(quaternary::leaf(index, values)?)
     }
     #[cfg(feature = "prover")]
-    fn build(id: u8, leaves: Vec<Self::Digest>) -> Result<Self::Tree> {
-        Ok(Self::Tree::build(id, leaves)?)
+    fn build(_: u8, leaves: Vec<Self::Digest>) -> Result<Self::Tree> {
+        Ok(Self::Tree::build(leaves)?)
     }
     #[cfg(feature = "prover")]
     fn root(tree: &Self::Tree) -> Self::Digest {

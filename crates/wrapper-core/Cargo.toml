@@ -45,7 +45,3 @@ required-features = ["test-vectors"]
 [[example]]
 name = "bench_stages"
 required-features = ["prover"]
-
-[[example]]
-name = "export_wiring"
-required-features = ["prover"]

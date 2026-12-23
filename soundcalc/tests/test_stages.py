@@ -33,16 +33,17 @@ def test_poseidon2():
         0x0AAF4489F1F40166,
     ]
     children = [range(i, i + 4) for i in (1, 5, 9, 13)]
-    assert p2.compress(children, 7, 3) == (
-        0xAB91AB8AB99B0436,
-        0x99393AF23DEF3BE2,
-        0xDA943D11002DCC65,
-        0x8FED924DCFE00532,
+    # crates/merkle quaternary::tests::compression_vector.
+    assert p2.compress(children) == (
+        8769091603514847693,
+        11842836860628180383,
+        5708462732517125918,
+        7831541499436414714,
     )
     with pytest.raises(ValueError):
-        p2.compress(children[:3], 7, 3)
+        p2.compress(children[:3])
     with pytest.raises(ValueError):
-        p2.compress([[P] * 4] * 4, 7, 3)
+        p2.compress([[P] * 4] * 4)
 
 
 @pytest.mark.parametrize("change", [{"partial": 21}, {"digest": 3}, {"diag": [1] * 16}])
@@ -52,13 +53,14 @@ def test_invalid_poseidon(change):
 
 
 @pytest.mark.parametrize(
-    "mode,counts,cells,rows",
+    "mode,counts,air",
     [
-        ("NonZk", (122, 120, 321), 124772, 118232),
-        ("Zk", (157, 110, 328), 129072, 122248),
+        # The native verifier also hashes its 12-block description each run.
+        ("NonZk", (103, 120, 321), (103, 608, 1898, 1591)),
+        ("Zk", (137, 110, 328), (137, 631, 1961, 1470)),
     ],
 )
-def test_composition(mode, counts, cells, rows):
+def test_composition(mode, counts, air):
     private = mode == "Zk"
     inner = stages.stage_a(MODES[mode], private)
     outer = stages.stage_b(B)
@@ -69,12 +71,21 @@ def test_composition(mode, counts, cells, rows):
         7,
         24 if private else 22,
     )
-    assert set(inner.piop) == {"GKR", "Terminal"}
+    assert set(inner.piop) == {"GKR", "Terminal", "Work"}
     assert inner.piop["Terminal"] == Fraction(30 if private else 29, GOLDILOCKS3.F)
-    layout = stages.circuit(inner.whir, private)
-    assert (layout.cells, layout.rows) == (cells, rows)
-    assert 2**16 < layout.seventh < max(cells, rows) < 2**17
-    assert set(outer.piop) == {"Zerocheck"}
+    assert inner.piop["Work"] < inner.union * Fraction(1, 2**37)
+    layout = stages.layout(inner.whir, private)
+    assert (
+        layout.transcript,
+        layout.permutations,
+        layout.rows,
+        layout.claims,
+    ) == air
+    assert layout.rows <= 2**stages.ROW_LOG
+    assert set(outer.piop) == {"Zerocheck", "Functional"}
+    assert outer.piop["Functional"] == Fraction(
+        stages.OPENINGS + 1591, GOLDILOCKS3.F
+    )
     assert outer.whir.config.batch_size == inner.whir.config.batch_size == 1
     result = stages.compose(inner, outer)
     assert result.union == inner.union + outer.union <= LIMIT
@@ -87,15 +98,15 @@ def test_composition(mode, counts, cells, rows):
 @pytest.mark.parametrize(
     "profile,rate,m,queries,bits,expected,maximum",
     [
-        (B, 12, 3, [18, 14], (129.151634, 128.445877), 39628, 40440),
+        (B, 12, 3, [18, 14], (129.151634, 128.445877), 41924, 42736),
         (
             stages.gpu_profiles()[0],
             13,
             2,
             [16, 12],
             (129.210463, 128.481660),
-            36969,
-            37688,
+            39265,
+            39984,
         ),
         (
             stages.gpu_profiles()[1],
@@ -103,8 +114,8 @@ def test_composition(mode, counts, cells, rows):
             1,
             [15, 12],
             (129.446879, 128.619632),
-            36978,
-            37656,
+            39274,
+            39952,
         ),
     ],
 )
@@ -121,11 +132,13 @@ def test_schedules(profile, rate, m, queries, bits, expected, maximum):
         inner = stages.stage_a(MODES[mode], mode == "Zk")
         result = stages.compose(inner, outer)
         assert result.union <= LIMIT and round(result.bits, 6) == target
-        assert stages.transport(outer, mode, True)[0] == expected
-        assert stages.transport(outer, mode)[0] == maximum
+        # Two private coins and one more WHIR coin.
+        extra = 72 if mode == "Zk" else 0
+        assert stages.transport(outer, mode, True)[0] == expected + extra
+        assert stages.transport(outer, mode)[0] == maximum + extra
         # One distinct opening per tree. Each path has height n+b-5.
         draws = [[0] * q for q in queries]
-        fixed = 24 * (140 + 18 + 1 + 256) + 16 + 32 * 2
+        fixed = stages.piop_bytes(mode) + 24 * (18 + 1 + 256) + 16 + 32 * 2
         assert stages.exact_size(
             outer, mode, draws
         ) == fixed + 32 * 8 + 16 * 24 + 64 * (rate + 12)
@@ -134,7 +147,7 @@ def test_schedules(profile, rate, m, queries, bits, expected, maximum):
         spread = [
             [int(f"{i:0{rate + 12}b}"[::-1], 2) for i in range(q)] for q in queries
         ]
-        assert stages.exact_size(outer, mode, spread) == maximum
+        assert stages.exact_size(outer, mode, spread) == maximum + extra
     if rate > 12:
         with pytest.raises(ValueError):
             stages.stage_b(profile)
@@ -181,15 +194,10 @@ def test_abi_transport():
 
 @pytest.mark.parametrize("mode", MODES)
 def test_path_model(mode):
-    from soundcalc_wrapper.compare_projection import comparison
     from soundcalc_wrapper.sizes import trees
 
     private = mode == "Zk"
     inner = stages.stage_a(MODES[mode], private)
-    sizes = comparison(inner, private)
-    assert min(sizes.values()) < 2**17
-    if private:
-        assert sizes["six-product with full children"] > 2**17
     # A maximally spread quaternary opening uses 4 parent slots per
     # visited node, minus every child already computed along a path.
     _, _, parents = stages.permutations(inner, private)

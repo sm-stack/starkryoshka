@@ -116,12 +116,26 @@ pub fn permutations() -> u64 {
 }
 type Result<T> = core::result::Result<T, TranscriptError>;
 
-/// Duplex state. Lanes 12 through 15 are reserved for capacity.
+/// Overwrite-mode duplex with block-aligned messages.
+///
+/// Every message starts a fresh block: up to twelve lanes replace the rate,
+/// padded with zeros, and one permutation follows. A long message takes
+/// several blocks. The twelve output lanes hold four extension challenges.
+/// Drawing past them processes an empty block. A session continues from the
+/// four capacity lanes, which are also the context digest.
+///
+/// There are no labels or lengths in the state. The enclosing policy fixes
+/// the whole sequence of messages and draws, and must bind its description
+/// into the initial capacity with [`StageATranscript::description`].
 #[derive(Clone)]
 pub struct StageATranscript {
     state: [Fp; 16],
+    /// Consumed output triples.
     cursor: usize,
 }
+
+/// Extension challenges per permutation.
+pub const DRAWS: usize = RATE / 3;
 
 fn packed(bytes: &[u8]) -> Fp {
     let mut word = [0; 8];
@@ -129,77 +143,71 @@ fn packed(bytes: &[u8]) -> Fp {
     Fp::from_u64(u64::from_be_bytes(word))
 }
 
+/// The low `bits` bits of the canonical representative are zero.
 fn meets_work(x: Fp, bits: u32) -> bool {
-    x.as_u64() < (MODULUS >> bits)
+    x.as_u64().trailing_zeros() >= bits
 }
 
 impl StageATranscript {
-    /// Start a new Stage A session with a protocol-specific domain.
+    /// Continue from a capacity value.
     #[must_use]
-    pub fn new(domain: u64) -> Self {
+    pub fn new(capacity: Digest) -> Self {
         let mut state = [Fp::ZERO; 16];
-        state[12] = Fp::from_u64(0x5354_4147_4541_0002);
-        state[13] = Fp::from_u64(domain >> 32);
-        state[14] = Fp::from_u64(domain & 0xffff_ffff);
-        Self { state, cursor: 0 }
+        state[RATE..].copy_from_slice(&capacity);
+        Self {
+            state,
+            cursor: DRAWS,
+        }
+    }
+    /// Hash the length-prefixed parts of a fixed protocol description.
+    /// # Errors
+    /// Rejects oversized parts.
+    pub fn description(parts: &[&[u8]]) -> Result<Digest> {
+        let mut t = Self::new([
+            Fp::from_u64(0x5354_4147_4541_0003),
+            Fp::from_u64(parts.len() as u64),
+            Fp::ZERO,
+            Fp::ZERO,
+        ]);
+        for part in parts {
+            t.absorb(b"", 0, part)?;
+        }
+        Ok(t.state())
     }
     /// Bind an explicit vector of base elements.
-    /// # Errors
-    /// Rejects oversized frames.
-    pub fn absorb_base_fields(&mut self, label: &[u8], round: u32, values: &[Fp]) -> Result<()> {
-        self.frame(0x22, label, round, values.len())?;
-        for &x in values {
-            self.push(x);
-        }
-        Ok(())
+    pub fn absorb_base_fields(&mut self, values: &[Fp]) {
+        self.message(values.iter().copied());
     }
-    fn flush(&mut self) {
+    fn permute(&mut self) {
         Poseidon2::permute(&mut self.state);
         self.cursor = 0;
     }
-    fn push(&mut self, x: Fp) {
-        if self.cursor == RATE {
-            self.flush();
+    fn message(&mut self, mut lanes: impl Iterator<Item = Fp>) {
+        let mut next = lanes.next();
+        loop {
+            for x in &mut self.state[..RATE] {
+                *x = next.unwrap_or_default();
+                next = next.and_then(|_| lanes.next());
+            }
+            self.permute();
+            if next.is_none() {
+                return;
+            }
         }
-        self.state[self.cursor] += x;
+    }
+    fn draw(&mut self) -> Ef {
+        if self.cursor == DRAWS {
+            self.message(core::iter::empty());
+        }
+        let i = 3 * self.cursor;
         self.cursor += 1;
+        Ef([self.state[i], self.state[i + 1], self.state[i + 2]])
     }
-    // The first word binds operation, label length and round. The second binds length.
-    fn frame(&mut self, op: u8, label: &[u8], round: u32, len: usize) -> Result<()> {
-        if label.len() > 15 {
-            return Err(TranscriptError::FrameOverflow);
-        }
-        let len = crate::size(len)?;
-        self.push(Fp::from_u64(
-            (u64::from(op) << 40) | ((label.len() as u64) << 32) | u64::from(round),
-        ));
-        self.push(Fp::from_u64(len.into()));
-        for part in label.chunks(7) {
-            self.push(packed(part));
-        }
-        Ok(())
-    }
-    fn squeeze(&mut self) {
-        self.state[12] += Fp::from_u64(self.cursor as u64 + 1);
-        self.flush();
-    }
+    // The work lane belongs to the first triple, which is consumed.
     fn trial(&self, nonce: u64, bits: u32) -> Option<Self> {
         let mut t = self.clone();
-        t.push(Fp::from_u64(nonce >> 32));
-        t.push(Fp::from_u64(nonce & 0xffff_ffff));
-        t.squeeze();
-        meets_work(t.state[0], bits).then_some(t)
-    }
-    fn prepare(&self, round: u32, bits: u32) -> Result<Self> {
-        if bits > 63 {
-            return Err(TranscriptError::InvalidDifficulty);
-        }
-        let mut t = self.clone();
-        t.frame(0x40, b"grind", round, bits as usize)?;
-        if t.cursor == RATE {
-            t.flush();
-        }
-        Ok(t)
+        t.message(core::iter::once(Fp::from_u64(nonce)));
+        meets_work(t.draw().0[0], bits).then_some(t)
     }
 }
 
@@ -207,134 +215,98 @@ impl Suite for Poseidon2 {
     const COMPACT: bool = true;
     type Digest = Digest;
     type Channel = StageATranscript;
-    fn session(mode: u8, base: Digest, kind: &[u8]) -> Result<StageATranscript> {
-        Self::session_with(mode, base, kind, &[])
-    }
-    fn session_with(
-        mode: u8,
-        base: Digest,
-        kind: &[u8],
-        params: &[u8],
-    ) -> Result<StageATranscript> {
+    /// Continue the enclosing sponge. The base must already bind the mode,
+    /// the relation and its parameters.
+    fn session(mode: u8, base: Digest, _: &[u8]) -> Result<StageATranscript> {
         if mode > 1 {
             return Err(TranscriptError::InvalidMode);
         }
-        let mut t = StageATranscript::new(1);
-        t.absorb(kind, u32::from(mode), params)?;
-        t.absorb_digest(b"context", 0, &base)?;
-        Ok(t)
+        Ok(StageATranscript::new(base))
+    }
+    fn session_with(mode: u8, base: Digest, kind: &[u8], _: &[u8]) -> Result<StageATranscript> {
+        Self::session(mode, base, kind)
     }
 }
 
 impl Coins for StageATranscript {
     type Digest = Digest;
     fn state(&self) -> Digest {
-        let mut t = self.clone();
-        t.state[15] += Fp::ONE;
-        t.squeeze();
-        core::array::from_fn(|i| t.state[i])
+        core::array::from_fn(|i| self.state[RATE + i])
     }
-    fn absorb(&mut self, label: &[u8], round: u32, bytes: &[u8]) -> Result<()> {
-        self.frame(0x10, label, round, bytes.len())?;
-        for part in bytes.chunks(7) {
-            self.push(packed(part));
-        }
+    fn absorb(&mut self, _: &[u8], _: u32, bytes: &[u8]) -> Result<()> {
+        let len = Fp::from_u64(crate::size(bytes.len())?.into());
+        self.message(core::iter::once(len).chain(bytes.chunks(7).map(packed)));
         Ok(())
     }
-    fn absorb_fields(&mut self, label: &[u8], round: u32, values: &[Ef]) -> Result<()> {
-        self.frame(0x21, label, round, values.len())?;
-        for x in values {
-            for c in x.0 {
-                self.push(c);
-            }
-        }
+    fn absorb_fields(&mut self, _: &[u8], _: u32, values: &[Ef]) -> Result<()> {
+        self.message(values.iter().flat_map(|x| x.0));
         Ok(())
     }
-    fn absorb_digest(&mut self, label: &[u8], round: u32, values: &Digest) -> Result<()> {
-        self.frame(0x20, label, round, values.len())?;
-        for &x in values {
-            self.push(x);
-        }
+    fn absorb_digest(&mut self, _: &[u8], _: u32, values: &Digest) -> Result<()> {
+        self.message(values.iter().copied());
         Ok(())
     }
-    fn challenge_fields(&mut self, label: &[u8], round: u32, out: &mut [Ef]) -> Result<()> {
-        self.frame(0x30, label, round, out.len())?;
-        for part in out.chunks_mut(4) {
-            self.squeeze();
-            for (x, cs) in part.iter_mut().zip(self.state.as_chunks::<3>().0) {
-                *x = Ef(*cs);
-            }
-        }
+    fn challenge_fields(&mut self, _: &[u8], _: u32, out: &mut [Ef]) -> Result<()> {
+        out.fill_with(|| self.draw());
         Ok(())
     }
     fn challenge_field_with_filter<F: Fn(Ef) -> bool>(
         &mut self,
-        label: &[u8],
-        round: u32,
+        _: &[u8],
+        _: u32,
         accept: F,
     ) -> Result<Ef> {
         for _ in 0..=u32::MAX {
-            let mut out = [Ef::ZERO];
-            self.challenge_fields(label, round, &mut out)?;
-            if accept(out[0]) {
-                return Ok(out[0]);
+            let x = self.draw();
+            if accept(x) {
+                return Ok(x);
             }
         }
         Err(TranscriptError::CounterOverflow)
     }
-    fn challenge_indices(
-        &mut self,
-        label: &[u8],
-        round: u32,
-        width: u32,
-        out: &mut [u64],
-    ) -> Result<()> {
+    /// One output triple per index, using the low bits of its first lane.
+    fn challenge_indices(&mut self, _: &[u8], _: u32, width: u32, out: &mut [u64]) -> Result<()> {
         if width > 32 {
             return Err(TranscriptError::InvalidDomainSize);
         }
-        self.frame(0x50, label, round, out.len())?;
-        self.push(Fp::from_u64(width.into()));
         // p-1 is a multiple of every supported domain size.
-        for chunk in out.chunks_mut(RATE) {
-            self.squeeze();
-            for (i, v) in chunk.iter_mut().enumerate() {
-                let mut x = self.state[i];
-                let mut retries = 0_u32;
-                while x == Fp::MINUS_ONE {
-                    retries = retries
-                        .checked_add(1)
-                        .ok_or(TranscriptError::CounterOverflow)?;
-                    self.squeeze();
-                    x = self.state[i];
-                }
-                *v = x.as_u64() & ((1 << width) - 1);
-            }
+        for v in out {
+            let x = self.challenge_field_with_filter(b"", 0, |x| x.0[0] != Fp::MINUS_ONE)?;
+            *v = x.0[0].as_u64() & ((1 << width) - 1);
         }
         Ok(())
     }
-    fn verify_grinding(&mut self, round: u32, bits: u32, nonce: u64) -> Result<()> {
+    fn verify_grinding(&mut self, _: u32, bits: u32, nonce: u64) -> Result<()> {
+        if bits > 63 {
+            return Err(TranscriptError::InvalidDifficulty);
+        }
+        if nonce >= MODULUS {
+            return Err(TranscriptError::InvalidNonce);
+        }
         *self = self
-            .prepare(round, bits)?
             .trial(nonce, bits)
             .ok_or(TranscriptError::InvalidNonce)?;
         Ok(())
     }
     #[cfg(feature = "prover")]
-    fn grind(&mut self, round: u32, bits: u32) -> Result<u64> {
+    fn grind(&mut self, _: u32, bits: u32) -> Result<u64> {
         use rayon::prelude::*;
-        let t = self.prepare(round, bits)?;
+        if bits > 63 {
+            return Err(TranscriptError::InvalidDifficulty);
+        }
         let mut lo = 0u64;
-        loop {
-            let hi = lo.saturating_add(262_143);
+        while lo < MODULUS - 262_144 {
+            let hi = lo + 262_143;
             if let Some((n, state)) = (lo..=hi)
                 .into_par_iter()
-                .find_map_any(|n| t.trial(n, bits).map(|s| (n, s)))
+                .find_map_any(|n| self.trial(n, bits).map(|s| (n, s)))
             {
                 *self = state;
                 return Ok(n);
             }
-            lo = hi.checked_add(1).ok_or(TranscriptError::NonceExhausted)?;
+            lo = hi + 1;
         }
+        Err(TranscriptError::NonceExhausted)
     }
 }
 #[cfg(test)]
@@ -406,29 +378,36 @@ mod tests {
     }
     #[test]
     fn work_boundary() {
-        for bits in 0..=63 {
-            let threshold = MODULUS >> bits;
-            assert!(meets_work(Fp::from_u64(threshold - 1), bits));
-            if bits > 0 {
-                assert!(!meets_work(Fp::from_u64(threshold), bits));
-            }
+        for bits in 1..=63 {
+            assert!(meets_work(Fp::from_u64(1 << bits), bits));
+            assert!(!meets_work(Fp::from_u64(1 << (bits - 1)), bits));
         }
+        assert!(meets_work(Fp::ONE, 0));
     }
     #[test]
-    fn framing() -> Result<()> {
-        let mut t = StageATranscript::new(4);
-        t.absorb_fields(b"message", 7, &[Ef::ONE; 6])?;
-        let digest = t.state();
-        for (domain, label, round, len) in [
-            (3, b"message", 7, 6),
-            (4, b"message", 8, 6),
-            (4, b"messagE", 7, 6),
-            (4, b"message", 7, 5),
-        ] {
-            let mut other = StageATranscript::new(domain);
-            other.absorb_fields(label, round, &[Ef::ONE; 6][..len])?;
-            assert_ne!(digest, other.state());
+    fn blocks() -> Result<()> {
+        let base = StageATranscript::description(&[b"test", b""])?;
+        assert_ne!(base, StageATranscript::description(&[b"", b"test"])?);
+        assert_ne!(base, StageATranscript::description(&[b"test"])?);
+        let mut t = StageATranscript::new(base);
+        // Two permutations absorb six elements, whose output is the last state.
+        let mut s = [Fp::ONE; 16];
+        s[12..].copy_from_slice(&base);
+        for lanes in [&[Ef::ONE; 4][..], &[Ef::ONE; 2]] {
+            s[..RATE].fill(Fp::ZERO);
+            for (x, v) in s.iter_mut().zip(lanes.iter().flat_map(|x| x.0)) {
+                *x = v;
+            }
+            Poseidon2::permute(&mut s);
         }
+        t.absorb_fields(b"", 0, &[Ef::ONE; 6])?;
+        assert_eq!(t.state(), [s[12], s[13], s[14], s[15]]);
+        let mut out = [Ef::ZERO; 5];
+        t.challenge_fields(b"", 0, &mut out)?;
+        assert_eq!(out[3], Ef([s[9], s[10], s[11]]));
+        s[..RATE].fill(Fp::ZERO);
+        Poseidon2::permute(&mut s);
+        assert_eq!(out[4], Ef([s[0], s[1], s[2]]));
         let mut indices = [0; 18];
         t.challenge_indices(b"query", 0, 24, &mut indices)?;
         assert!(indices.iter().all(|&i| i < 1 << 24));
@@ -436,6 +415,10 @@ mod tests {
         assert_eq!(
             t.verify_grinding(0, 64, 0),
             Err(TranscriptError::InvalidDifficulty)
+        );
+        assert_eq!(
+            t.verify_grinding(0, 0, MODULUS),
+            Err(TranscriptError::InvalidNonce)
         );
         assert_eq!(state, t.state());
         assert_eq!(

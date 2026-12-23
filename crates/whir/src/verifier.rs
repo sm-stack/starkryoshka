@@ -433,6 +433,26 @@ fn terminal<H: Backend>(
     }
     Ok(())
 }
+/// Terminal inner product of an algebraic statement with a constant final
+/// table `v`, for recursive verifiers that receive the folding coins publicly.
+#[must_use]
+pub fn algebraic_inner(
+    params: WhirParams,
+    claims: &[super::Claim],
+    linear: Option<super::LinearClaim>,
+    beta: Ef,
+    coins: &[Ef],
+    v: Ef,
+) -> Ef {
+    let s = Statement {
+        context: [0u8; 32],
+        setup_root: [0; 32],
+        witness_root: [0; 32],
+        claims,
+        linear,
+    };
+    initial_inner(params, s, beta, coins, &[v])
+}
 type Projection<'a> = dyn Fn(&[Ef], &[Ef]) -> Result<Ef> + 'a;
 /// Stateless WHIR verifier with fixed-size work buffers.
 pub struct WhirVerifier<H>(PhantomData<H>);
@@ -464,17 +484,20 @@ impl<H: Backend> WhirVerifier<H> {
         proof: &[u8],
         project: impl Fn(&[Ef], &[Ef]) -> Result<Ef>,
     ) -> Result<()> {
-        Self::verify_direct_prefix(params, context, root, value, proof, None, project)
+        Self::verify_direct_prefix(params, context, root, Ef::ONE, value, proof, None, project)
     }
 
-    /// Verify a direct opening with a trusted terminal prefix length.
+    /// Verify a direct opening with a trusted terminal prefix length and a
+    /// verifier-known value `first` of slot zero.
     /// The transcript and all polynomial identities use the zero-extended table.
     /// # Errors
     /// Rejects invalid prefix lengths and all ordinary direct verification failures.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the wire statement")]
     pub fn verify_direct_prefix(
         params: WhirParams,
         context: H::Digest,
         root: H::Digest,
+        first: Ef,
         value: Ef,
         proof: &[u8],
         prefix: Option<usize>,
@@ -484,7 +507,7 @@ impl<H: Backend> WhirVerifier<H> {
         let point = [Ef::ZERO; MAX_N];
         let claims = [super::Claim {
             point: &point[..params.log_degree as usize],
-            value: Ef::ONE,
+            value: first,
             setup: Ef::ZERO,
         }];
         let s = Statement {
@@ -534,7 +557,7 @@ impl<H: Backend> WhirVerifier<H> {
                 for value in &mut poly[..len] {
                     *value = input.field()?;
                 }
-                st.t.absorb_fields(b"final", round(i), poly)?;
+                st.t.absorb_fields(b"closing", round(i), poly)?;
                 if !H::ALGEBRAIC {
                     terminal(
                         params,

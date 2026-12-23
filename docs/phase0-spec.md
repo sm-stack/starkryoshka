@@ -13,10 +13,9 @@ apply before any production security claim.
 
 ## Field and domains
 
-**G1 scope.** The field, transcript, Merkle and schedule definitions here
-supersede the corresponding sections of the archived implementation at
-`b66be7f`. The downstream circuit, WHIR, deployment and measurement sections
-describe that earlier implementation until G2 and G3 replace them.
+**Scope.** Every section describes the Goldilocks³ implementation. The
+Proth191 implementation is archived at `b66be7f`. Its S3 measurements
+appear only in the comparison tables.
 
 | Quantity | Goldilocks v2 |
 | --- | --- |
@@ -448,8 +447,8 @@ and zero setup values. The proof body excludes these external inputs.
    `ood` at $i+1$ outside $H_{\nu_{i+1}}\cup 2H_{d_{i+1}}$, where
    $\nu_{i+1}=\nu_i-k_i$. Send $P_{i+1}(z)$ and absorb `answer` at
    $i+1$. All supported profiles use one sample. On the last iteration
-   send all $2^{\nu_M}$ coefficients (with the fixed zero suffix implicit
-   for [Stage B](#stage-b-opening-and-transport)), absorb `final` at $i$
+   send all $2^{\nu_M}$ coefficients (a caller may fix a zero suffix,
+   which is then implicit), absorb `closing` at $i$
    and check their inner product with the fully folded weights against
    the running claim.
 4. Send the eight-byte grinding nonce at $i$. Draw `query` at $i$ with
@@ -624,184 +623,173 @@ An adapter must separately pin its ZisK version and check its vectors.
 
 ### Field transcript
 
-Initialize the rate to zero and the capacity to
-`[0x5354414745410002, domain >> 32, domain & 0xffffffff, 0]`.
-Add each word to the next rate lane. Permute before absorbing beyond
-the rate. To squeeze, add one plus the number of occupied rate lanes to
-lane 12, permute and reset the cursor. To read a context digest, clone
-the state, increment lane 15, squeeze and return lanes 0 through 3.
+The channel is an overwrite-mode duplex with 12 rate and 4 capacity lanes.
+Every message starts a fresh block. Up to twelve lanes replace the rate,
+padded with zeros, and one permutation follows. A long message takes
+several blocks. The twelve output lanes hold four extension challenges
+in order. Drawing past them processes an empty block. A new session
+continues from the four capacity lanes, which are also the context digest.
 
-Each frame begins with `(op << 40) | (label_length << 32) | round`,
-then a u32 count, then the label (up to 15 bytes). Pack labels and byte
-payloads in seven-byte big-endian chunks with right zero padding.
-The operations are bytes (0x10), digest (0x20), cubic elements (0x21),
-base elements (0x22), cubic challenges (0x30), work (0x40) and indices
-(0x50). Counts measure bytes, field elements, requested draws or work bits
-as appropriate. A digest has four words. Each cubic squeeze returns up
-to four consecutive coefficient triples. Query frames append the index
-width. Use the low $k\le32$ bits of each rate lane, squeezing again on
-$p-1$, since $2^k$ divides $p-1$. Work binds the high and low u32 nonce
-halves in order and requires lane zero below $\lfloor p/2^w\rfloor$.
+The state holds no labels, counts or operation tags. The policy fixes the
+whole sequence of messages and draws, so the
+[initial capacity](../crates/wrapper-core/src/stage_a.rs) must bind its
+description. `StageATranscript::description` hashes the length-prefixed
+parts of that description from the capacity
+`[0x5354414745410003, parts, 0, 0]`. A byte part starts with its length
+and packs seven big-endian bytes per lane. Never use this channel for a
+protocol whose message lengths depend on proof data.
+
+Work absorbs the canonical nonce as one lane and requires the low $w$ bits
+of output lane zero to be zero, which consumes the first triple. Since
+$2^w$ divides $p-1$, this has probability $2^{-w}(1+(2^w-1)/p)$. The
+calculator inflates the Stage A bound by that factor. Each query index
+takes the low bits of the first lane of one triple and redraws on $p-1$.
 
 ### Commitment and proof layout
 
-Serialize all four digest lanes as canonical big-endian words. For leaf
-index $i<2^{32}$ in tree $t$, initialize the capacity to
-`[(0x4c45414600000000 XOR (t << 32)) | i, count, degree, 0]`, with degree
-1 or 3. Add up to 12 successive base coefficients to the rate per
-permutation, permuting at least once. Keep the first four lanes.
+Serialize all four digest lanes as canonical big-endian words. A leaf is
+an overwrite sponge with capacity `[0x4c45414600000001, 0, 0, 0]` and
+twelve base lanes per block. A node concatenates its four ordered children,
+adds `0x4e4f444500000001` to lane 15 and permutes once. Both add the first
+four input lanes of the last permutation to its first four output lanes.
 
-For an internal node concatenate its four ordered children. Add
-`0x4e4f440000000000 | (t << 32) | depth` to lane 15, permute once and
-add the first child to the first four outputs. Root depth is zero.
-Consume missing children in level, parent and lane order. A four-way
-level consumes two index bits. The level-9 setup frontier applies to
-the binary Keccak suite only.
+Neither hash includes the leaf index, the tree number or the depth. The
+policy fixes the height and the leaf width of each tree and the transcript
+binds each root in a fixed position. The path bits bind the index, so
+the capacity only separates leaves from nodes. Consume missing children in
+level, parent and lane order. A four-way level consumes two index bits.
+The level-9 setup frontier applies to the binary Keccak suite only.
 
-See the [G1 schedules](../soundcalc/README.md) for the proposed native
-layout and the limits of its capacity estimate.
+See the [G1 schedules](../soundcalc/README.md) for the query counts.
+The framing change does not alter the WHIR schedule or its error terms.
 
 ## Stage B native verifier
 
-The [program](../crates/circuit-dsl/src/stage_b.rs) has one n17 Goldilocks
-witness and four virtual columns $(X,A,B,Y)$ with one relation
-$X^7+AB-Y=0$. Every row has one of five shapes.
+Stage B proves that the Stage A verifier accepts. Its witness is a
+[trace](../crates/circuit-dsl/src/stage_b.rs) of 2,048 rows by 64
+Goldilocks columns. Slot $\text{row}+2048\cdot\text{column}$ of one n17
+multilinear polynomial holds each cell. There is one Keccak witness tree
+and no setup commitment, preprocessed column, permutation argument or
+lookup. Unused rows and columns are zero in an honest trace. No constraint
+reads them, so their values are free.
 
-| Row | X | A | B | Y |
-| --- | --- | --- | --- | --- |
-| S-box | input plus key | 0 | 0 | output |
-| Product | 0 | left | right | output |
-| Bit | 0 | $b$ | $1-b$ | 0 |
-| Inverse | 0 | $x$ | witness | 1 |
-| Assertion | 0 | 0 | 0 | difference |
+The Stage A challenges, terminal values and roots are public values of
+the Stage B proof. Each is then a field constant during verification. This
+makes every relation between distant rows linear in the committed cells,
+so one batched linear functional replaces a wiring argument. They are the
+Fiat–Shamir outputs and prover messages of a proof that is zero knowledge
+in private mode, so publishing them reveals nothing beyond that proof.
+The [privacy limits](security-invariants.md#zero-knowledge) of Stage A
+still apply.
 
-Each linear expression references committed cells. Constants are multiples
-of slot zero, which the PCS opens as one. Zero-pad the row domain. The
-public policy fixes both inner schedules, the adapter ID, the key and the
-output. An extension element is three base wires. The circuit has no limb
-decomposition and no lookup.
+#### Rows
 
-#### Extension products
+Permutation $i$ occupies rows $3i$ to $3i+2$. The states below follow
+each linear layer.
 
-Multiply $a,b\in\mathbb{F}_p[u]/(u^3-u-1)$ in quotient form. Commit five
-cells $c_0,c_1,c_2,t_0,t_1$ in an aligned octet and check
-$a(x)b(x)=c(x)+(x^3-x-1)(t_0+t_1x)$ at $x\in\{0,1,-1,2,\infty\}$ with
-five product rows. The right sides are $c_0-t_0$,
-$c_0+c_1+c_2-t_0-t_1$, $c_0-c_1+c_2-t_0+t_1$,
-$c_0+2c_1+4c_2+5t_0+10t_1$ and $t_1$. Both sides have degree at most four,
-so five points determine the identity. The honest assignment uses the
-schoolbook coefficients $p_0,\ldots,p_4$ with $t_0=p_3$, $t_1=p_4$,
-$c_0=p_0+t_0$, $c_1=p_1+t_0+t_1$ and $c_2=p_2+t_1$. In the control
-stream, an operand with more than 12 terms per coordinate is first
-materialized as three cells with equality rows.
+| Row | Columns |
+| --- | --- |
+| $3i$ | input 0–15, full rounds one to three 16–63 |
+| $3i+1$ | full round four 0–15, 22 partial S-boxes 16–37, round five 38–53, input carry 54–57 |
+| $3i+2$ | rounds six to eight 0–47, chain state 48–53 and 58–60, input carry 54–57 |
+| Fold row | leaf 0–47, $x^{-1}$ and four squarings 48–52, folded value 53–55 |
+| Term row | $x$, $x^4$, $x^{16}$ 0–2, $x^{32},\ldots,x^{65536}$ 3–14, 32 base-four digits 15–46, inverse 47, two partial products and their product 48–56 |
 
-#### Inner replay
+The transcript comes first. One authentication chain per draw follows,
+round zero before round one, each with its leaf blocks and then its
+levels. Repeated draws repeat the chain. One fold and term pair per draw
+and one pair per work check end the trace.
 
-Replay the Stage A transcript, the Zerocheck and mask equations, the
-fixed polynomials, the copy constraints and full WHIR verification over
-the native width-sixteen Poseidon2 duplex. Fully constant permutations
-are evaluated during compilation. Check nonzero values with inverse
-witnesses. Constrain each bit by $b(1-b)=0$ and recompose the field element.
+| Inner | Transcript | Chains | Permutations | Used rows | Claim powers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 103 | 505 | 608 | 1,898 | 1,591 |
+| Zk | 137 | 494 | 631 | 1,961 | 1,470 |
 
-For work of $w$ bits, decompose both 32-bit nonce halves and lane zero
-into $64-w$ bits. The low $32-w$ bits are unconstrained, so lane zero is
-below $\lfloor p/2^w\rfloor=2^{64-w}-2^{32-w}$ exactly when its top 32
-bits are not all ones. Each query lane gets a canonical 64-bit
-decomposition whose high word is not $2^{32}-1$. This excludes $p-1$,
-which the native sampler rejects. The circuit accepts first-try query
-and OOD draws only and rejects either forbidden OOD set. In the
-exceptional retry case an inner proof may verify natively but require
-regeneration for wrapping.
+#### Constraints
 
-#### Merkle paths
+The [constraint polynomial](../crates/circuit-dsl/src/stage_b/air.rs) has
+252 constraints of total degree at most eight including one public
+selector. The rows open their own 64 columns, 20 columns of the next row
+and five columns three rows ahead. All twelve
+[selectors](../crates/circuit-dsl/src/stage_b/select.rs) are arithmetic
+progressions of rows with step two or three. The verifier evaluates
+their multilinear extensions from prefix sums by residue.
 
-The prover expands the compact four-way multiproof into one path per
-draw. Each path stops at a cap of sixteen digests at depth two. The
-circuit hashes the cap once per tree. Each of the four depth-one nodes
-comes from either the four cap digests or a witnessed upper node,
-selected by a live bit. The resulting top must equal the committed root.
-The leaf sponge absorbs the index bits in its capacity. At each level two
-index bits route the running digest and three witnessed siblings by
-conditional swaps, using three products per lane. A sixteen-way
-multiplexer on the top four bits matches the cap, and the live bit of
-the selected subtree must be one. Every index has a fixed number of rows
-regardless of shared prefixes. Compact byte parsing and exact consumption
-occur when assigning the trace. The circuit proves existence of
-authenticated openings and does not take a compact byte string as a
-public input.
+Three Boolean-constrained flags drive a chain. Absorb steps keep the
+capacity and count down the remaining blocks. Route steps select the child
+at the two low bits of the remaining index, multiply the coset point by
+the matching power of the domain generator and count down the levels. The
+remaining flag ends the chain, where the digest must equal the public root
+and the next chain starts. The counters force each flag, so no
+per-query constant is needed. Both flags of the last chain row are pinned
+to zero.
 
-#### Folds
+A fold row proves $x\cdot x^{-1}=1$ and applies the native WHIR fold to
+the whole leaf with the public coins. A term row evaluates
+$\prod_t(1+c_t(x^{2^t}-1))$ as two products. It decomposes the transcript
+lane into 32 base-four digits. Their upper 16 may not form $2^{32}-1$,
+which makes the decomposition canonical and also excludes $p-1$, as the
+native sampler does. The circuit has no redraws. If Stage A redraws an
+index the outer prover fails and Stage A must be proved again.
 
-Round 0 opens 32 base values per leaf. Write $m=m_1+8m_2$ for radix 4.
-Commit the partial transforms $G[m_1][h \bmod 4]$ over $m_2$, then
-combine them with the twiddles $\omega^{hm_1}$. Each fold coefficient
-$D_h$ reads eight cells. Round 1 opens 16 extension values and uses the
-radix-2 butterflies of the native `read_fold`. Each butterfly takes one
-extension product by the inverse point and one by the coin.
+#### Linear claims
 
-| Inner mode | Cells | Rows | S-boxes | Products | Bits | Permutations | Blocks of 512 | Spare cells |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 111,785 | 105,907 | 84,450 | 17,928 | 2,454 | 563 | 223 | 19,287 |
-| Zk | 117,410 | 111,170 | 88,800 | 19,104 | 2,262 | 592 | 256 | 13,662 |
+The [claims](../crates/circuit-dsl/src/stage_b/claims.rs) have one fixed
+order. They pin the public words, the initial capacity, both roots, every
+published challenge and terminal value to their transcript cells. They
+fix the first and last chain rows and check the Stage A Zerocheck, the
+WHIR sumcheck chain with its terminal identity and the final polynomial.
+For each draw they link the leaf, the answer, the coset point and the
+index lane between the transcript, the chain and its query rows. A work
+check links the nonce output and requires its low digits to be zero.
 
-The [stage test](../crates/wrapper-core/tests/stage_b.rs) pins these counts.
-It also checks that no witness cell beyond the active prefix is nonzero
-and that sampled mutations break the columns. The
-[calculator](../soundcalc/soundcalc_wrapper/stages.py) projects 124,772
-and 129,072 cells with a coarser model.
+The verifier rejects the OOD points and the private coins that the native
+Stage A verifier rejects. The
+[stage test](../crates/wrapper-core/tests/stage_b.rs) checks that
+mutated cells, publics and claims fail.
 
 ### Stage B opening and transport
 
-Use full Keccak-256, NonZk, DirectEval and one tree per iteration.
-The initial context hashes the tag `starkryoshka/stage-b/n17/v5/goldilocks`
-with the inner mode and outer test flag, the 65 public bytes, and the
-outer rate log as u32be, folds, queries, work and root under Init. Run the
-degree-eight Zerocheck on 17 variables. Bind its context in
-`stage-b/wiring/v2` and draw `columns` at zero. Combine the four terminal
-values with $1,a,a^2,a^3$. The resulting claim is the WHIR value.
+Use full Keccak-256, NonZk, DirectEval and one tree per iteration. The
+Init context hashes `starkryoshka/stage-b/air/v1/goldilocks3`, the inner
+mode and outer test flag, the 65 public bytes, both schedules and the
+root. Absorb the public values as `publics`, then draw `alpha` and eleven
+row coins `rho`.
 
-For the four fixed linear maps $M_i$, row challenge point $z$ and mixing
-coin $a$, the prover derives the functional
-$L=\sum_i a^i M_i^T \mathrm{eq}(z,\cdot)$ by running the transposed maps.
-Verifiers evaluate its inner product with the WHIR terminal tensor through
-the [compiled projection](#compiled-stage-b-projection). Each witness read
-at $j$ becomes $\mathrm{eq}(r,j\bmod 512) f[\lfloor j/512\rfloor]$ for the
-nine fold coins $r$ and 256 final coefficients $f$. This evaluates the
-fixed setup without a setup commitment or LogUp.
+Batch the constraints with powers of $\alpha$. The Zerocheck keeps
+$\mathrm{eq}(\rho,\cdot)$ outside the round polynomial. Each of the eleven
+rounds sends the coefficients $c_1,\ldots,c_8$ and updates the claim by
+$\sum_k c_k(r^k-\rho_j)$. This enforces the sum rule without sending
+$c_0$. Then send the 89 openings and draw `delta`. Its powers batch the
+openings and all linear claims into the single direct functional of
+WHIR. The WHIR point claim is slot zero, which holds the first word of
+the program key.
+
+WHIR folds the nine low row bits. The final polynomial keeps two row bits
+and all six column bits, so a verifier evaluates each claim term from one
+of 512 equality weights and at most 64 of the 256 final coefficients.
+Openings one or three rows ahead use the shifted equality kernel, which
+is a carry recursion over the nine bits. This evaluation replaces the
+compiled projection and its data pages.
+
+| Inner | Root | Public values | Rounds | Openings | WHIR body | Total B | KiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NonZk | 32 | 1,408 | 2,112 | 2,136 | 36,344 | 42,032 | 41.05 |
+| Zk | 32 | 1,480 | 2,112 | 2,136 | 36,184 | 41,944 | 40.96 |
 
 The [production profile](../soundcalc/params/stage_b_n17_keccak.json)
 uses $b_0=12$, JBR $m=3$, folds 5,4, domain halving, 18,14 queries
-and 26,24 bits of work. The wire concatenates a 32-byte root, 3,360 bytes
-for $17\cdot8+4$ extension elements, and the WHIR body. The test profile
-reduces outer blowup, queries and work to 4, 4/3 and 8/8.
+and 26,24 bits of work. All 256 final coefficients are sent. The test
+profile reduces outer blowup, queries and work to 4, 4/3 and 8/8.
 
-Terminal coefficient $j$ depends only on slots $512j$ through $512j+511$.
-The honest trace leaves every block after the first 223 or 256 at zero.
-The inner policy fixes the prefix length without a length field. The
-prover checks that every omitted coefficient is zero. The verifier
-restores zeros to 256 coefficients before absorbing `final`, grinding,
-checking the claim, evaluating the polynomial or projecting. Expanding
-a valid short proof yields a full proof with exactly the same
-transcript, so the same JBR upper bound holds. NonZk saves 792 bytes.
-Zk uses every block.
-
-| Inner mode | Fast outer bytes | Production WHIR body | Production total bytes | KiB |
-| --- | ---: | ---: | ---: | ---: |
-| NonZk | 14,368 | 35,776 | 39,168 | 38.25 |
-| Zk | 15,224 | 36,408 | 39,800 | 38.867 |
-
-The calculator estimates 39,628 bytes on average and 40,440 at maximum
-spread. With 164 ABI bytes and word padding, the all-nonzero Pectra
-floors are 1,594,280 and 1,619,880 gas. The Glamsterdam floors at 64
-gas per byte are 2,538,248 and 2,579,208.
-
-The outer interactive bound is 129.445877 bits, with the Zerocheck term
-at 184.705379. Stage A contributes 131.589943 or 129.445877 bits. Their
-union is 129.151634 or 128.445877 bits without an independence
-assumption. Keccak caps generic classical collision work at 128 bits.
-The estimates assume the hash and grinding model. They do not establish
-quantum security, noninteractive security or privacy for arbitrary inner
-witnesses.
+The outer interactive bound is 129.445877 bits. The Zerocheck term is
+183.548789 bits for $(251+11+88)/p^3$ and the batching term 181.285754.
+Stage A contributes 131.589943 or 129.445877 bits. Their union is
+**129.151634 bits for NonZk and 128.445877 for Zk** without an
+independence assumption. Keccak caps generic classical collision work at
+128 bits. The estimates assume the hash and grinding model. They do not
+establish quantum security, noninteractive security or privacy for
+arbitrary inner witnesses.
 
 ### Streaming the WHIR commitments
 
@@ -827,342 +815,215 @@ same bottom-up order, deduplicating before continuing in the retained
 tree. The n12 differential test compares both roots and full proof bytes
 against a dense NTT and checks row values by Horner evaluation.
 
-### Compiled Stage B projection
+### Solidity reference and deployment
 
-The offline [compiler](../soundcalc/soundcalc_wrapper/projection.py)
-exports the four linear maps from the Rust circuit at zero and at each
-of eight unit public lanes. Both uses of the public words go through
-public wires, so the structure and term counts do not depend on the
-statement. All nonlinear results are fresh committed slots. Consequently
-each matrix entry is affine in the lanes.
+The reference [wrapper](../contracts/src/StageBWrapperVerifier.sol)
+replays the transcript and the Zerocheck, then calls
+[StageBAir](../contracts/src/StageBAir.sol) for the constraint value and
+[StageBClaims](../contracts/src/StageBClaims.sol) for the claim values
+and the functional. [StageBWhirVerifier](../contracts/src/StageBWhirVerifier.sol)
+checks the direct opening. [StageBShape](../contracts/src/StageBShape.sol)
+fixes both layouts. There is no data contract, page chain or setup root.
+Deploy the three helpers once, then
+`StageBWrapperVerifier(mode, air, claims, pcs)` per inner mode.
 
-#### Layout
+Compile with Solc 0.8.28 and the checked-in Foundry profile.
 
-The witness is a sequence of 512-slot blocks in the order control,
-transcript permutations, round-0 query groups and round-1 query groups.
-Every query group is block-aligned with the same internal layout. Each
-block holds three permutations. Permutation $k$ puts the 64 S-boxes of
-its first four full rounds at $128k$, the 64 of its last four at
-$128k+64$ and its 22 partial S-boxes at $384+32k$. Each S-box output
-and its gate row share an index. Extension products take five slots of
-an aligned octet. Single cells fill the three spare slots of earlier
-octets at positions fixed by a dry run, so the numbering depends only on
-the schedule and mode.
-
-#### Contraction
-
-The row weight is $\rho(r)=\mathrm{eq}_{lo}(r\bmod 512)\,\mathrm{eq}_{hi}(\lfloor r/512\rfloor)$
-and the witness weight is $w(x)=\mathrm{eq}(c,x\bmod 512)f[\lfloor x/512\rfloor]$.
-Each permutation contributes the same interior wiring at its tile
-offsets. Simulate that interior forward once per tile position on the
-low tensors, including the external diffusion on the first and last
-layers and the round keys. Group the permutations by block occupancy and
-multiply by the high row weight and terminal coefficient. The remaining
-sparse map is grouped by all indices except one digit. The compiler takes
-the dot product in that digit and shares identical expressions. The
-elimination order is column and public coefficient, low row bits, two
-groups of low witness bits, middle row bits, the tile factors, the
-terminal polynomial and the high row weights. The prover still applies the full transpose.
-Rust checks the compiled contraction against the forward map on a
-separate statement.
-
-The compiler then reassociates products, emits long sums in chunks of
-ten and schedules ready operations within a window of 48 nodes. It packs
-them into the S3 bundle shapes within 2,048 registers of 11 bits.
-
-| Inner | Live FMAs | Padded | Registers | Literals | Bundles | Words | Bytes | Pages |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 14,877 | 14,892 | 1,825 | 596 | 2,003 | 2,154 | 68,928 | 3 |
-| Zk | 16,418 | 16,502 | 1,854 | 856 | 2,220 | 2,436 | 77,952 | 4 |
-
-Proth191 S3 needed 11,048 and 13,174 live FMAs in three pages each.
-The Zk map exceeds three pages by 138 words.
-
-The projection costs one linear scan of the compiled bundles and
-literals. With $q_i$ draws, path height $h_i$, fold width $2^{k_i}$ and
-final length $F$, the remaining work is
-$O(\log N + \sum_i q_i(h_i + q_i + 2^{k_i} + F + \log N))$ field and
-hash operations. Here $F=256$ and queries are 18/14. The generator
-processes the full graph offline. This analysis gives no width guarantee
-for an arbitrary new circuit or a larger inner schedule.
-
-### Fixed data and deployment
-
-> The Solidity contracts and runtime sizes in this section implement
-> Proth191 S3 at `b66be7f`. Step G3 ports them to the G2 map format.
-
-The G2 maps are 68,928 and 77,952 bytes, or 2,154 and 2,436 words. Split
-them into pages of 766 words (24,512 bytes). NonZk needs three pages and
-Zk four. The register layout is the same. Registers 0..295 hold zero,
-one, the 17 row challenges, the nine fold coins, the 256 terminal
-coefficients, four column weights and eight public words, all as cubic
-extension elements. Literals start at register 296 as big-endian 8-byte
-base-field elements, four per word. The count must be a multiple of four
-and every literal must be canonical. The bundle tags and 11-bit operand
-encoding below are unchanged. The Rust [reference](../crates/wrapper-core/src/stage_b/projection.rs)
-reads `contracts/src/generated/{nonzk,zk}.bin`, and `WrapperParams.sol`
-records the generated page counts, word counts and ordered page digests.
-
-Compile with Solc 0.8.28 and the checked-in Foundry profiles. Only
-`StageBProjection` uses the legacy code generator with 10,000 optimizer
-runs. The default via-IR profile applies to the other verifiers.
-For each mode split `contracts/src/generated/{nonzk,zk}.bin` into
-24,512-byte chunks. The map sizes are 61,888 and 72,896 bytes.
-Deploy each chunk separately with `FrontierData` as shown in
-[the harness](../contracts/test/StageBE2E.t.sol). Its STOP prefix is
-the first zero byte of the ABI offset word. Supply the remaining 31
-offset bytes, the array length in words and the chunk. Starting with
-32 zero bytes, repeatedly hash the previous digest concatenated with
-each page's full code hash using Keccak-256. Both construction and
-verification enforce the ordered digest.
-
-Deploy `StageBProjection(mode, pages)`, `StageBWhirVerifier(projection)`
-and `StageBWrapperVerifier(mode, gkr, pcs)` with the reviewed helpers.
-The wrapper checks the map mode and generated digest. The first two
-map words are the constant count and result register. Registers 0..295
-hold zero, one, the row and fold challenges, the terminal polynomial,
-four column weights and eight public lanes. Load constants from register
-296 in big-endian 24-byte groups, padded with zeros to a multiple of
-four literals. Each subsequent word uses bits 253–255 as the tag and
-packs 11-bit addresses from the low bit up. A product is encoded as
-destination and two sources. A dot stores destination, initial value and
-one pair per term. Execute each bundle in order.
-
-| Tag | Bundle |
-| --- | --- |
-| 0 | Seven products |
-| 1 | Five one-term dots and one product |
-| 2 | Three two-term dots and one product |
-| 3 | Two four-term dots and one product |
-| 4 | One ten-term dot |
-
-Padding writes zero to register zero. The PCS checks the residual after
-the unit claim and shifts against $\beta$ times this projection.
-The setup pages have a one-time deployment cost and add no calldata to
-a verification transaction.
-
-| Deployed component | Runtime bytes |
+| Deployed component | Runtime B |
 | --- | ---: |
-| GkrVerifier (shared) | 14,072 |
-| WrapperVerifier (one stage) | 14,147 |
-| N16WhirVerifier (one stage) | 18,319 |
-| StageBWrapperVerifier | 3,199 |
-| StageBWhirVerifier | 18,108 |
-| StageBProjection | 3,389 |
-| NonZk data pages | 2 × 24,576 + 12,928 |
-| Zk data pages | 2 × 24,576 + 23,936 |
+| GkrVerifier (one stage) | 13,259 |
+| N16WhirVerifier (one stage) | 20,581 |
+| StageBWrapperVerifier | 8,205 |
+| StageBAir | 13,293 |
+| StageBClaims | 24,508 |
+| StageBWhirVerifier | 19,477 |
 
 ### Production comparison
 
-> The G2 measurements are in the [README](../README.md#production-comparison).
-> The Goldilocks³ two-stage proofs take 22.611 + 39.494 s and 65.079 +
-> 25.346 s, peak at 951,451,648 and 1,642,659,840 bytes, verify in 0.656
-> and 0.700 ms and send 39,168 and 39,800 bytes. The Proth191 S3 tables
-> below are kept for comparison.
+DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The two-stage rows use
+an n16 inner circuit and a public n17 outer circuit. Only the outer proof
+goes to L1. Each time pair is Stage A followed by Stage B on that same
+inner proof. Both include grinding. Peak RSS is the larger of the two
+process peaks. Rust verification averages ten replays of the outer proof.
 
-DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The one-stage rows
-use the [Phase 1 n16 measurements](../README.md#production-n16-measurements). The two-stage rows use an n16
-inner circuit and a public n17 outer circuit. Only the outer proof goes
-to L1. The first time in each pair is the original Stage A measurement.
-The second is a fresh Stage B run on that same production inner proof.
-Both include grinding. Peak RSS is the larger of the two separate process
-peaks. Two-stage Rust verification averages ten replays of the outer proof.
-Fresh masks and the number of grinding attempts affect timings.
+| Path | Mode | Prove s | Peak RSS B | Rust ms | Proof B | KiB | JBR union bits |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Proth191 one stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 128.251214 |
+| Proth191 one stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 128.075425 |
+| Proth191 S3 two stages | NonZk | 119.652 + 46.548 | 2,350,940,160 | 0.487 | 47,360 | 46.25 | 128.602930 |
+| Proth191 S3 two stages | Zk | 174.199 + 59.150 | 2,463,678,464 | 0.525 | 47,744 | 46.625 | 128.204018 |
+| Goldilocks³ G3 two stages | NonZk | 16.682 + 11.780 | 856,047,616 | 0.930 | 42,032 | 41.05 | 129.151634 |
+| Goldilocks³ G3 two stages | Zk | 55.299 + 17.242 | 2,069,168,128 | 1.067 | 42,168 | 41.18 | 128.445877 |
 
-| Path | Mode | Prove s | Peak RSS B | Rust ms | Proof B | KiB | Foundry verify gas | JBR union bits |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| One stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 9,712,176 | 128.251214 |
-| One stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 14,010,316 | 128.075425 |
-| Two stages n17 | NonZk | 119.652 + 46.548 | 2,350,940,160 | 0.487 | 47,360 | 46.25 | 9,042,524 | 128.602930 |
-| Two stages n17 | Zk | 174.199 + 59.150 | 2,463,678,464 | 0.525 | 47,744 | 46.625 | 9,878,812 | 128.204018 |
+The Goldilocks³ rows are single runs with one unrelated single-threaded
+process running. The NonZk Stage A and Stage B proofs matched the
+checked-in vectors byte for byte. Zk Stage A draws fresh masks, so its
+48,968-byte inner proof gave a 42,168-byte outer proof. On the checked-in
+Zk inner proof, Stage B took 17.173 s and reproduced the 41,944-byte
+vector. Fewer shared Merkle siblings explain the 224-byte difference.
 
-| Path | Mode | Tx B | Pectra actual mix | Pectra at 40/B | Glamsterdam at 64/B |
+Proving is 5.84 and 3.22 times faster than the Proth191 S3 sums and 2.18
+and 1.25 times faster than G2. Stage B alone takes 11.8 and 17.2 s,
+against 39.5 and 25.3 s in G2. Peak RSS falls by 64% and 16% from S3.
+Zk Stage A dominates, and it peaks at 2,069,168,128 bytes. Rust
+verification takes about twice as long as in S3, mainly for the 252
+constraints and the claim walk.
+
+| Path | Mode | Tx B | Pectra actual bytes | Pectra at 40/B | Glamsterdam at 64/B |
 | --- | --- | ---: | ---: | ---: | ---: |
-| One stage n16 | NonZk | 56,292 | 2,182,860 | 2,272,680 | 3,623,688 |
-| One stage n16 | Zk | 62,468 | 2,504,810 | 2,519,720 | 4,018,952 |
-| Two stages n17 | NonZk | 47,524 | 1,905,700 | 1,921,960 | 3,062,536 |
-| Two stages n17 | Zk | 47,908 | 1,925,620 | 1,937,320 | 3,087,112 |
+| Proth191 S3 two stages | NonZk | 47,524 | 1,905,700 | 1,921,960 | 3,062,536 |
+| Proth191 S3 two stages | Zk | 47,908 | 1,925,620 | 1,937,320 | 3,087,112 |
+| Goldilocks³ G3 two stages | NonZk | 42,212 | 1,695,920 | 1,709,480 | 2,722,568 |
+| Goldilocks³ G3 two stages | Zk | 42,116 | 1,692,560 | 1,705,640 | 2,716,424 |
 
-The outer proofs save 8,760 and 14,536 bytes over one stage.
-The table above uses the Solidity reference for every Foundry call.
-The S3 outer prover uses the same streaming schedule as S1 and S2.
-The new tag and root change the query paths and nonce search. Timings
-are single runs with some concurrent compilation.
-
-| Inner | S2 outer s | S2 RSS B | S3 outer s | S3 RSS B | Terminal fields sent | Terminal bytes saved |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 33.481 | 1,553,907,712 | 46.548 | 1,553,383,424 | 233 of 256 | 552 |
-| Zk | 27.024 | 1,566,720,000 | 59.150 | 1,561,296,896 | 249 of 256 | 168 |
-
-The floors include 21,000 gas. Actual 4/16 calldata charges are
-753,880 and 761,848 gas. Foundry forwards 15.5M gas with cold helpers.
-The Osaka runs use `--hardfork osaka --enable-tx-gas-limit`.
-The interactive JBR bounds assume the documented grinding model.
-Generic classical collision security is capped at 128 bits by Keccak-256.
+The G3 transaction rows use the checked-in proofs. The floors include
+21,000 gas. A floor is a lower bound on transaction cost, never an
+additional charge. The interactive JBR bounds assume the documented
+grinding model. Generic classical collision security is capped at 128
+bits by Keccak-256.
 
 ### Tarn core and trust boundary
 
-> This subsection and its measurements describe the Proth191 S3 core at
-> `b66be7f`. Step G3 ports Tarn to Goldilocks³.
-
-The [facade](../contracts/src/StageBTarnWrapperVerifier.sol) implements the
-same four-argument interface. It returns false for an unsupported adapter.
-It fixes the mode, core address and three page addresses in
-immutables. Deployment and every call check the core's EXTCODEHASH and
-the ordered chain of page hashes. Only a successful static call returning
-exactly one 32-byte word equal to one counts as acceptance.
+The [facade](../contracts/src/StageBTarnWrapperVerifier.sol) implements
+the same four-argument interface and returns false for an unsupported
+adapter. It fixes the mode and the core address. Every call checks the
+core's EXTCODEHASH against `STAGE_B_CORE_HASH`, then makes one static
+call. Only a successful call returning exactly one 32-byte word equal to
+one counts as acceptance.
 
 The [Lean entry](../tarn/stage-b/src/Main.lean) implements `verify(bytes)`
-with selector `0x8e760afe`. It checks zero call value, offset 32, the
-exact padded length and zero padding. The inner payload is a 32-byte mode
-word (0 or 1), key, output, the original proof, then the full ordered page
-runtimes. Those pages add 62,080 or 73,088 bytes to the internal call
-only. At depth $d$ from the root, at most $\min(2^d,q)$ nodes are active.
-Summing twice the active parent counts less the active child counts
-bounds the two sibling lists by 374 and 286 digests. The largest proof
-is therefore 48,608 bytes, giving a maximum payload length of 121,792
-before the 68-byte ABI header. The caller never submits the pages as
-transaction data.
+with selector `0x8e760afe`. It checks zero call value, offset 32, a length
+of at most 65,536, the exact padded length and zero padding. The payload
+is a 32-byte mode word (0 or 1), key, output and the original proof. The
+core decodes every field canonically, replays the Keccak transcript,
+checks the Zerocheck rounds, evaluates the 252 constraints and the twelve
+selectors at the row point, evaluates every claim, and runs the full
+WHIR check with OOD exclusions, both nonces and both multiproofs. It
+then evaluates the functional on the final polynomial and requires the
+residual to equal $\beta$ times that value. The final cursor must equal
+the payload length.
 
-The core consumes checked 24-byte fields, derives challenges with u32
-retries and checks the sextic identity, unit claim, all WHIR relations,
-OOD exclusions and both nonces. The four terminal columns are batched
-after the Zerocheck. The two query stages keep repeated draws in
-transcript order for the shifts and sort distinct indices for the
-multiproof. Each distinct leaf uses one modexp inversion and a product
-check. The 62-byte final transcript header plus the complete 6,144-byte
-padded terminal are hashed together. The packed hash uses fixed
-ranges for the first 233 fields (174 words and 24 bytes), the 16
-additional Zk fields (12 words masked to zero in NonZk), and 168
-constant zero bytes. Horner evaluation reads only the transmitted prefix
-since all omitted high coefficients are zero.
+Registers hold an extension element as three 80-bit limbs at bits 160,
+80 and 0. Products reduce each limb with MULMOD. Sums of reduced values
+are plain additions. Packed lane words place lanes at bit 134. The
+[bound theorems](../tarn/stage-b/src/Bounds.lean) prove every unreduced
+accumulation and subtraction bias in Lean, so no wrapped or unchecked
+arithmetic depends on an informal bound.
 
-The bounds for the array kernels follow from the fixed schedule. There are
-17 row coordinates, nine fold coins, at most 18 draws, 19 terms including
-the OOD pair, at most 32 leaf values and 256 terminal slots. Insertion
-into the sorted set adds at most one index per draw. At each Merkle
-level every parent consumes at least one child and the output cursor
-never passes the input cursor. Proof positions increase by fixed amounts
-or bounded counts. Equality of the final cursor with the first page
-offset enforces exact consumption, including on zero-extending EVM reads.
+Tarn splits the program into a bundle of three contracts. The main
+contract replays the transcript, the Zerocheck and WHIR. It calls each
+satellite at a fixed CREATE2 address with a zero salt. One satellite
+evaluates the constraints and the claims, the other the final polynomial
+and the functional. The translation theorem covers the whole
+bundle under the assumption that each address holds the verified code.
 
-The [projection](../tarn/stage-b/src/Projection.lean) loads the public
-lanes, 524 or 608 padded constants and 1,539 or 1,820 instruction words.
-Logical map word $j$ is at byte $64+32j+64\lfloor j/766\rfloor$ in the
-page region. The core skips the ABI headers and reads one bundle at
-a time using CALLDATALOAD. Its local register array covers all 2,048
-possible 11-bit addresses, including on arbitrary calls. The generated
-programs use 1,612 and 1,721 registers. Each product and sum is reduced
-with MULMOD and ADDMOD. The final residual must equal the projected value
-times the WHIR batching challenge.
+**The facade must check every satellite at deployment.** A call to an
+account without code succeeds and returns nothing, which an unchecked
+caller may read as a result. The constructor therefore calls
+`stageBCoreReady`, which compares the code hashes of the core and of
+every satellite with the generated pins. A CREATE2 address commits to its
+creation code, and the runtimes cannot self-destruct or change, so one
+check at deployment remains valid. The per-call check covers only the
+core. Deploy the bundle with the generated
+[deployment library](../contracts/src/generated/tarn/StageBCoreDeploy.sol)
+before the facade.
 
-**Only the facade authenticates the program.** Never use a direct core
-return as proof acceptance. The translation theorem establishes agreement
-of the selected runtime with the Lean entry for every call in Tarn's
-gasless EVM semantics. It assumes chain hash and precompile behavior.
-The correctness of the verifier algorithm, the page compiler, deployment
-and Solidity facade are separate obligations. Differential tests use the
-Solidity reference interpreter and real Rust vectors. Osaka transactions
-check gas, stack and memory feasibility on those inputs.
+**Only the facade is a public verifier.** The raw core reads the mode
+from the caller. Never use a direct core return as proof acceptance.
+The translation theorem establishes agreement of the runtime with the
+Lean entry for every call in Tarn's gasless EVM semantics. It assumes
+chain hash and precompile behavior. The correctness of the verifier
+algorithm, deployment and Solidity facade are separate obligations.
+Differential tests use the Solidity reference and real Rust vectors.
+Osaka transactions check gas, stack and memory feasibility on those inputs.
 
 #### Solidity and Tarn measurements
 
-S3-B keeps a single degree-six Zerocheck and a single witness tree.
-The new layout aligns the inner verifier's repeated operations and
-contracts their wiring directly. The v4 transcript binds the layout
-change. Each table column uses a real production proof. S2 and S3
-share a schedule but have different roots, nonces and Merkle paths.
+Each column uses the checked-in production proof of that inner mode.
+The core gas is the execution of a direct call to the main contract in
+revm with Osaka rules, excluding intrinsic and calldata gas. Foundry
+measures the cold facade call. `make tarn-osaka` deploys everything on
+a fresh Osaka Anvil with transaction gas limits enabled, checks for a
+true return and sends one verification transaction per implementation.
+Execution gas there is the traced total less intrinsic and calldata gas.
 
-| Metric | NonZk S2 | NonZk S3 | Zk S2 | Zk S3 |
-| --- | ---: | ---: | ---: | ---: |
-| Live FMAs | 21,128 | 11,048 | 25,990 | 13,174 |
-| Map B before headers | 164,608 | 61,888 | 200,160 | 72,896 |
-| Data pages | 7 | 3 | 9 | 3 |
-| Proof B | 47,712 | 47,360 | 47,648 | 47,744 |
-| Tarn revm core gas | 5,979,231 | 4,715,181 | 6,786,001 | 5,152,317 |
-| Tarn Foundry verify gas | 6,321,441 | 4,785,937 | 7,261,368 | 5,243,421 |
-| Tarn Osaka receipt gas | 7,134,614 | 5,594,069 | 8,075,520 | 6,059,100 |
-| Tarn standalone deploy gas | 40,024,672 | 18,300,864 | 47,827,608 | 20,684,579 |
+| Metric | NonZk | Zk |
+| --- | ---: | ---: |
+| Tarn core execution gas, revm | 3,446,118 | 3,704,069 |
+| Tarn Foundry verify gas | 3,489,839 | 3,747,661 |
+| Tarn Osaka execution gas | 3,461,763 | 3,719,681 |
+| Tarn Osaka receipt gas | 4,152,731 | 4,409,305 |
+| Solidity Foundry verify gas | 11,623,049 | 12,896,695 |
+| Solidity Osaka execution gas | 11,653,082 | 12,926,738 |
+| Solidity Osaka receipt gas | 12,344,050 | 13,616,362 |
+| Transaction bytes | 42,212 | 42,116 |
+| Pectra floor, actual bytes | 1,695,920 | 1,692,560 |
+| Glamsterdam floor, 64 gas/B | 2,722,568 | 2,716,424 |
+| Tarn receipt / Pectra floor | 2.449× | 2.605× |
+| Tarn receipt / Glamsterdam floor | 1.525× | 1.623× |
 
-The combined projection loop fell from 59.2% to 48.6% of core gas.
-Cold verification fell 24.3% and 27.8%. The 3.8M and 4.3M Foundry
-targets and 4.6M and 5.2M Osaka targets remain unmet. Three pages per
-mode also exceed the two-page target. The pages alone exceed the 12M
-standalone deployment budget.
+The Solidity reference evaluates the constraints and claims with generic
+loops and memory arrays. It serves as the differential oracle and is not
+tuned for gas.
 
-Osaka receipts include intrinsic gas and calldata. Ratios use the
-actual Pectra byte mix and the 64 gas/byte Glamsterdam estimate.
+| Contract | Runtime B | Deployment gas |
+| --- | ---: | ---: |
+| StageBCore main | 20,714 | 4,530,733 |
+| Satellite, constraints and claims | 21,952 | 4,792,495 |
+| Satellite, final polynomial and functional | 19,582 | 4,287,443 |
+| StageBTarnWrapperVerifier | 932 | 267,667 |
+| StageBAir | 13,293 | 2,925,855 |
+| StageBClaims | 24,508 | 5,351,957 |
+| StageBWhirVerifier | 19,477 | 4,261,516 |
+| StageBWrapperVerifier | 8,205 | 1,833,645 |
+| Tarn standalone, one mode | | 13,878,338 |
+| Solidity standalone, one mode | | 14,372,973 |
 
-| S3 inner | Foundry Solidity | Foundry Tarn | Osaka Solidity | Osaka Tarn | Tarn / Pectra | Tarn / Glamsterdam |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 9,042,524 | 4,785,937 | 9,870,208 | 5,594,069 | 2.935× | 1.827× |
-| Zk | 9,878,812 | 5,243,421 | 10,714,042 | 6,059,100 | 3.147× | 1.963× |
+All runtimes meet EIP-170. Both facades share one bundle. The Zk facade
+costs 12 more deployment gas because of its mode byte.
 
-The release command ran `tarn ship` through audit, then `tarn export --sol`.
-Lean 4.36.0 checked 70 proof modules and the theorem
-`∀ cd, Tarn.Runs cd Verified.code (Tarn.Outcome.of (verify.asWords cd))`.
-The exact axiom list was `[propext, Quot.sound]`. Both altered runtimes
-were rejected. The compiled kernel type check and `leanchecker --fresh
-AuditReplay` passed for the complete import closure. The runtime SHA-256
-is `ff4065b06e0f41fc50c793e9ba1110f2b8f00dbffd8a11de9045286df45e937f`.
-The deployment test checks the actual returned code against its Keccak
-pin because the Solidity constructor returns the verified bytes directly.
+`make tarn-ship` ran `tarn build` and `tarn ship` with Tarn
+v0.1.0-beta.1 at `7dfdba89cf34b5ce9296c695442741264a1a5208` and Lean
+4.36.0. Lean checked 301 proof modules and the compositional bundle theorem
 
-`make tarn-osaka` deploys a fresh local stack with transaction gas limits
-enabled, shares each mode's pages across the two implementations and
-checks for a true return before sending each transaction. The following
-gas costs include deployment transactions. Standalone totals charge each
-mode for all its dependencies.
+```
+∀ cd (pin0 : cd.chain.codeAt 0x9c89…998f = ArtifactSat0.code)
+     (pin1 : cd.chain.codeAt 0xa7c5…48d2 = ArtifactSat1.code),
+  Tarn.Runs cd Verified.code (Tarn.Outcome.of (verify.asWords cd))
+```
 
-| Contract | Runtime B | NonZk gas | Zk gas |
-| --- | ---: | ---: | ---: |
-| GkrVerifier | 14,072 | 3,095,888 | 3,095,888 |
-| StageBProjection | 3,389 | 893,581 | 893,615 |
-| StageBWhirVerifier | 18,108 | 3,973,948 | 3,973,960 |
-| StageBWrapperVerifier | 3,199 | 766,980 | 767,004 |
-| StageBCore | 19,745 | 4,337,434 | 4,337,434 |
-| StageBTarnWrapperVerifier | 1,516 | 405,792 | 405,828 |
-| FrontierData pages | 62,080 / 73,088 total | 13,557,638 | 15,941,317 |
-| Solidity standalone | | 22,288,035 | 24,671,784 |
-| Tarn standalone | | 18,300,864 | 20,684,579 |
-
-Both modes have two 24,576-byte pages. The tail is 12,928 bytes in
-NonZk and 23,936 in Zk. All deployed runtimes meet EIP-170. The core
-grew from 15,960 to 19,745 bytes while the facade shrank from 2,420
-to 1,516. Deploying both facades with one core and all six pages costs
-34,648,009 gas across nine transactions. Both implementations can use
-the same S3 data pages. The page hashes differ from S2.
+with exactly the axioms `[propext, Quot.sound]`. Both tamper checks
+rejected altered runtimes. The compiled kernel type check and the fresh
+replay of all modules passed, and the audit found the 20,714-byte runtime
+identical to `Verified.code`. All 22 bound theorems in `Tarn.toml` use
+`[propext, Quot.sound]` or no axioms. The main runtime SHA-256 is
+`ca66cb2e2ded6e16d3cc0ad39166f48c190c3ca27f942ebdee127f93a9c16a95`.
+The project contains no handwritten Yul.
 
 #### Profile-guided layout
 
-Tarn v0.1.0-beta.1 at `7dfdba89cf34b5ce9296c695442741264a1a5208`
-ranks layouts using the two production packets with equal weight.
-With 10,000 optimizer runs, bounded layout and automatic splitting, 11
-candidates passed the benchmark filter. Tarn selected the cascade layout
-in a shared 19,745-byte runtime with no satellites. The fast build used
-4,876,740 and 5,315,378 gas in revm. The table compares selected releases
-and excludes the facade and transaction intrinsic gas.
+The build uses `split = "auto"` with at most four contracts,
+`inline = "never"`, bounded layout and 10,000 optimizer runs, ranking
+candidates on both production packets with equal weight. The 61,762-byte
+monolith became a main contract and two satellites. Split PGO improved
+the combined revm gas of the two packets from 9,323,300 to 7,150,187.
+All 15 trial layouts were accepted by the bundle proof. A satellite runs
+its stage on a private array allocated inside a total array transform and
+copies back only its results. Each contract keeps its own copies of the
+small field frames, so no call crosses contracts inside a hot loop.
 
-| Metric | S2 | S3 |
+| Metric | Proth191 S3 | Goldilocks³ G3 |
 | --- | ---: | ---: |
-| NonZk revm gas | 5,979,231 | 4,715,181 |
-| Zk revm gas | 6,786,001 | 5,152,317 |
-| Combined copies | 6,522,835 | 5,453,764 |
-| Compute | 4,416,007 | 2,520,397 |
-| Memory | 969,930 | 624,510 |
-| Control | 558,524 | 970,939 |
-| Calls | 207,240 | 207,240 |
-| Hash | 90,696 | 90,648 |
-| Combined gas | 12,765,232 | 9,867,498 |
-| Projection loop gas | 7,558,048 | 4,798,625 |
-| Projection share | 59.2% | 48.6% |
-| Constant loads | 277,911 | 135,840 |
+| NonZk core gas, revm | 4,715,181 | 3,446,118 |
+| Zk core gas, revm | 5,152,317 | 3,704,069 |
+| Contracts | 1 | 3 |
+| Runtime bytes | 19,745 | 62,248 |
+| Data pages | 3 per mode | 0 |
+| Standalone deployment gas, NonZk | 18,300,864 | 13,878,338 |
+| Standalone deployment gas, Zk | 20,684,579 | 13,878,350 |
 
-The last three rows overlap the opcode categories. The projection loop
-ran 3,359 iterations across the two packets, down from 9,424. Literal
-loading fell from 1,971 to 1,132 iterations. Fewer operations saved
-compute and copy gas, but the five bundle shapes increased dispatch
-cost. The loop alone still accounts for nearly half the measured gas.
+Removing the pages cut standalone deployment by 24% and 33% even though
+the code tripled.
 
 ## Milestones
 
@@ -1180,5 +1041,6 @@ cost. The loop alone still accounts for nearly half the measured gas.
   counts or a larger circuit block implementation until the design is resized
   and the security budget rechecked.
 - **Two-stage micro-wrap.** Rust, Wasm and Solidity verify both production
-  policies with the [n17 circuit](#stage-b-native-verifier). Recheck the
-  contraction width and transaction budget for every new layout.
+  policies with the [n17 trace](#stage-b-native-verifier), and the Tarn
+  bundle verifies both on L1. Recheck the row budget, the error terms and
+  the transaction budget for every new layout.

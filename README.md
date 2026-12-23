@@ -40,8 +40,8 @@ proof uses fresh OS entropy, so proof length and gas can change.
 ### Fast fixture measurements
 
 The Phase 1 tables in this section were measured on Proth191 at `b66be7f`.
-The regenerated G2 fixtures have different sizes. Their timing and gas
-measurements are pending.
+The regenerated Goldilocks³ fixtures have different sizes. Their timing
+and gas measurements are pending.
 
 One Apple M4 Pro run with the v3 circuit. These measurements apply only
 to the checked-in test parameters. Sizes are bytes and include a separate
@@ -98,105 +98,94 @@ root. Verify the helper implementations before pinning their addresses.
 
 ## Two-stage mini-circuit wrapper
 
-Step G2 moves both stages to Goldilocks³, using $p=2^{64}-2^{32}+1$ and
-the cubic extension $X^3-X-1$. The [off-chain wrapper](docs/phase0-spec.md#stage-a-inner-wrapper)
-uses width-sixteen Goldilocks Poseidon2 with rate 12, four-way Merkle trees
-and DirectEval. WHIR round 0 commits base-field leaves of 8 B and later
-rounds commit extension leaves of 24 B. The [native Stage B circuit](docs/phase0-spec.md#stage-b-native-verifier)
-fits n17 with one degree-eight Zerocheck $X^7+AB-Y=0$. It needs no limb
-decomposition, no lookup and a single Keccak witness tree. Rust and
-`#![no_std]` Wasm verify both production policies with the same
-[compiled projection](docs/phase0-spec.md#compiled-stage-b-projection).
-Stage B uses public mode in both cases. Its [two-round WHIR opening](docs/phase0-spec.md#stage-b-opening-and-transport)
+Step G3 completes the move of both stages to Goldilocks³, using
+$p=2^{64}-2^{32}+1$ and the cubic extension $X^3-X-1$. The
+[off-chain wrapper](docs/phase0-spec.md#stage-a-inner-wrapper) uses
+width-sixteen Goldilocks Poseidon2 with rate 12 in an overwrite duplex,
+four-way Merkle trees and DirectEval. Stage B proves a
+[narrow trace](docs/phase0-spec.md#stage-b-native-verifier) of the
+Stage A verifier. It has 2,048 rows of 64 base columns at n17, 252
+constraints of degree at most eight, and one Keccak witness tree. The
+Stage A challenges are public values, so every link between rows is a
+linear claim. One direct WHIR functional batches the claims with the 89
+row openings. This removes the compiled projection and all of its data
+pages. Rust, `#![no_std]` Wasm, the Solidity reference and the formally
+verified Tarn bundle verify both production policies. Stage B always
+uses public mode. Its [WHIR opening](docs/phase0-spec.md#stage-b-opening-and-transport)
 uses $b_0=12$, folds 5 and 4, 18 and 14 queries and 26 and 24 bits of work.
 
-The Solidity verifiers, the Tarn core and the Foundry harnesses still
-implement the Proth191 S3 protocol archived at `b66be7f`. Step G3 ports
-them. Until then every gas figure below is a Proth191 measurement, and
-the on-chain path does not accept Goldilocks proofs.
+The table compares the archived Proth191 S3 release at `b66be7f` with G3.
+Both use the production schedules. Gas figures use the checked-in proofs.
 
-| Metric | NonZk Proth191 S3 | NonZk Goldilocks³ G2 | Zk Proth191 S3 | Zk Goldilocks³ G2 |
+| Metric | NonZk S3 | NonZk G3 | Zk S3 | Zk G3 |
 | --- | ---: | ---: | ---: | ---: |
-| Stage B cells of 131,072 | 101,618 | 111,785 | 112,740 | 117,410 |
-| Stage B rows | 98,146 | 105,907 | 109,060 | 111,170 |
-| Active 512-slot blocks of 256 | 233 | 223 | 249 | 256 |
-| Projection live FMAs | 11,048 | 14,877 | 13,174 | 16,418 |
-| Map bytes before headers | 61,888 | 68,928 | 72,896 | 77,952 |
-| Data pages of 24,512 B | 3 | 3 | 3 | 4 |
-| L1 proof B | 47,360 | 39,168 | 47,744 | 39,800 |
+| Stage B trace | 98,146 gate rows | 2,048 × 64 | 109,060 gate rows | 2,048 × 64 |
+| Projection data pages | 3 | 0 | 3 | 0 |
+| L1 proof B | 47,360 | 42,032 | 47,744 | 41,944 |
 | Composed JBR bits | 128.602930 | 129.151634 | 128.204018 | 128.445877 |
+| Prove s, Stage A + Stage B | 119.652 + 46.548 | 16.682 + 11.780 | 174.199 + 59.150 | 55.299 + 17.242 |
+| Peak RSS B | 2,350,940,160 | 856,047,616 | 2,463,678,464 | 2,069,168,128 |
+| Rust verification ms | 0.487 | 0.930 | 0.525 | 1.067 |
+| Tarn core execution gas, revm | 4,715,181 | 3,446,118 | 5,152,317 | 3,704,069 |
+| Tarn Foundry verify gas | 4,785,937 | 3,489,839 | 5,243,421 | 3,747,661 |
+| Tarn Osaka receipt gas | 5,594,069 | 4,152,731 | 6,059,100 | 4,409,305 |
+| Solidity Foundry verify gas | 9,042,524 | 11,623,049 | 9,878,812 | 12,896,695 |
+| Solidity Osaka receipt gas | 9,870,208 | 12,344,050 | 10,714,042 | 13,616,362 |
+| Tarn contracts | 1 | 3 | 1 | 3 |
+| Tarn standalone deployment gas | 18,300,864 | 13,878,338 | 20,684,579 | 13,878,350 |
+| Transaction bytes | 47,524 | 42,212 | 47,908 | 42,116 |
+| Glamsterdam floor at 64 gas/B | 3,062,536 | 2,722,568 | 3,087,112 | 2,716,424 |
 
-Each live FMA in the Goldilocks projection is an extension-field
-multiply-add. The Zk map exceeds the three-page
-target by 138 of 2,436 words.
+Tarn core gas falls by 26.9% and 28.1%, and the cold Foundry call by
+27.1% and 28.5%. Proving is 5.84 and 3.22 times faster than S3. The
+proofs are 5,328 and 5,800 bytes smaller and the composed bounds stay
+above 128 bits. Two numbers got worse. Rust verification is about twice
+as slow, and the Solidity reference costs 28.5% and 30.5% more gas. The
+reference uses generic loops and serves as the differential oracle.
+The Zk proof time and RSS are single runs with fresh masks.
 
-### Verified Stage B EVM core (Proth191 S3)
+### Verified Stage B EVM core
 
-The following describes the archived Proth191 deployment. The
-[Tarn project](tarn/stage-b) implements the complete Proth191 n17
-verification algorithm for both inner modes. Call [StageBTarnWrapperVerifier](contracts/src/StageBTarnWrapperVerifier.sol)
-through `IWrapperVerifier`. It pins the shared runtime and checks the
-ordered code hashes of the same immutable pages as the reference. The
-packet between contracts adds no transaction calldata. **A direct call to
-the raw core does not authenticate its program.**
+The [Tarn project](tarn/stage-b) implements the complete G3 verification
+algorithm for both inner modes. Tarn splits it into a main contract of
+20,714 bytes and two satellites of 21,952 and 19,582 bytes at fixed
+CREATE2 addresses. Deploy the bundle with the generated
+[deployment library](contracts/src/generated/tarn/StageBCoreDeploy.sol),
+then call [StageBTarnWrapperVerifier](contracts/src/StageBTarnWrapperVerifier.sol)
+through `IWrapperVerifier`. The facade constructor checks the code hash
+of the core and of both satellites. A call to an empty account succeeds,
+so this check is required. Every call checks the core's code hash and
+makes one static call. **A direct call to the raw core does not fix the
+inner mode.**
 
-Tarn verifies translation of the Lean entry to EVM. The algorithm,
-Solidity facade and setup generator remain subject to review and testing.
-See the [proof scope and packet layout](docs/phase0-spec.md#tarn-core-and-trust-boundary).
-
-| Proth191 metric | NonZk S2 | NonZk S3 | Zk S2 | Zk S3 |
-| --- | ---: | ---: | ---: | ---: |
-| Tarn revm core gas | 5,979,231 | 4,715,181 | 6,786,001 | 5,152,317 |
-| Tarn Foundry verify gas | 6,321,441 | 4,785,937 | 7,261,368 | 5,243,421 |
-| Tarn Osaka receipt gas | 7,134,614 | 5,594,069 | 8,075,520 | 6,059,100 |
-| Tarn standalone deploy gas | 40,024,672 | 18,300,864 | 47,827,608 | 20,684,579 |
-
-Osaka receipts include intrinsic gas and calldata.
-
-| Proth191 S3 inner | Foundry Solidity | Foundry Tarn | Osaka Solidity | Osaka Tarn |
-| --- | ---: | ---: | ---: | ---: |
-| NonZk | 9,042,524 | 4,785,937 | 9,870,208 | 5,594,069 |
-| Zk | 9,878,812 | 5,243,421 | 10,714,042 | 6,059,100 |
+Tarn proves that the bundle's bytecode runs the Lean entry for every
+call, given the verified code at both satellite addresses. The proof uses
+only the axioms `[propext, Quot.sound]` and passed `leanchecker --fresh`.
+The algorithm, the Solidity facade and the deployment remain subject to
+review and testing. See the [proof scope](docs/phase0-spec.md#tarn-core-and-trust-boundary).
 
 Use the checked-in Solidity export for Foundry and CI. The CI drift check
-compares the Lean and manifest fingerprint, runtime SHA-256 and facade
-Keccak pin. To repeat the full proof and regenerate the export, put
+compares the Lean and manifest fingerprint and the code hashes of all
+three contracts. To repeat the full proof and regenerate the export, put
 Tarn v0.1.0-beta.1 and Lean 4.36.0 on PATH.
 
 ```sh
 forge test --match-contract 'StageBTarn(E2E|Negative)Test' -vv
 make tarn-osaka
 make tarn-ship
-(cd tarn/stage-b && tarn profile)
 ```
 
 ### Production comparison
 
-DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. The two-stage rows use
-an n16 inner circuit and a public n17 outer circuit. Only the outer proof
+DirectEval, Apple M4 Pro, 12 cores and 24 GB RAM. Only the outer proof
 goes to L1. Each time pair is Stage A followed by Stage B on that same
 inner proof, and both include grinding. Peak RSS is the larger of the two
 process peaks. Rust verification averages ten replays of the outer proof.
-
-The Goldilocks³ rows are single runs on an idle machine. Stage B is
-deterministic and reproduced the checked-in vectors byte for byte.
-The NonZk Stage A rerun also matched its vector. Zk Stage A draws fresh
-masks, so its rerun took 65.079 s for a different 48,872-byte proof.
-The Stage B Zk row wraps the checked-in 49,352-byte inner proof.
-
-| Path | Mode | Prove s | Peak RSS B | Rust ms | Proof B | KiB | JBR union bits |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Proth191 one stage n16 | NonZk | 48.50 | 829,456,384 | 2.52 | 56,120 | 54.80 | 128.251214 |
-| Proth191 one stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 128.075425 |
-| Proth191 S3 two stages | NonZk | 119.652 + 46.548 | 2,350,940,160 | 0.487 | 47,360 | 46.25 | 128.602930 |
-| Proth191 S3 two stages | Zk | 174.199 + 59.150 | 2,463,678,464 | 0.525 | 47,744 | 46.625 | 128.204018 |
-| Goldilocks³ G2 two stages | NonZk | 22.611 + 39.494 | 951,451,648 | 0.656 | 39,168 | 38.25 | 129.151634 |
-| Goldilocks³ G2 two stages | Zk | 65.079 + 25.346 | 1,642,659,840 | 0.700 | 39,800 | 38.867 | 128.445877 |
-
-Proving is 2.68 and 2.58 times faster than the Proth191 S3 sums. Peak
-RSS falls by 59% and 33%. The outer proofs are 8,192 and 7,944 bytes
-smaller. Rust verification is 35% and 33% slower because the projection
-has more FMAs and each one multiplies in the extension field.
+The G3 rows are single runs. NonZk reproduced both checked-in vectors
+byte for byte. Zk Stage A draws fresh masks, so the Zk row wraps a new
+48,968-byte inner proof into a 42,168-byte outer proof. On the checked-in
+Zk inner proof Stage B took 17.173 s and reproduced the 41,944-byte vector.
+See the [full tables](docs/phase0-spec.md#production-comparison).
 
 Transaction bytes add 164 ABI bytes to the word-padded proof. The floors
 include 21,000 gas. Pectra uses 40 gas per byte and Glamsterdam models a
@@ -206,8 +195,8 @@ uniform 64. A floor is a lower bound on transaction cost.
 | --- | --- | ---: | ---: | ---: |
 | Proth191 S3 two stages | NonZk | 47,524 | 1,921,960 | 3,062,536 |
 | Proth191 S3 two stages | Zk | 47,908 | 1,937,320 | 3,087,112 |
-| Goldilocks³ G2 two stages | NonZk | 39,332 | 1,594,280 | 2,538,248 |
-| Goldilocks³ G2 two stages | Zk | 39,972 | 1,619,880 | 2,579,208 |
+| Goldilocks³ G3 two stages | NonZk | 42,212 | 1,709,480 | 2,722,568 |
+| Goldilocks³ G3 two stages | Zk | 42,116 | 1,705,640 | 2,716,424 |
 
 The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.

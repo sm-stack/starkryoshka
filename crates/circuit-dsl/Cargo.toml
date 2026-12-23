@@ -11,8 +11,10 @@ starkryoshka-field.workspace = true
 starkryoshka-transcript.workspace = true
 starkryoshka-gkr.workspace = true
 
+rayon = { version = "1.12", optional = true }
+
 [lints]
 workspace = true
 
 [features]
-prover = ["starkryoshka-gkr/prover"]
+prover = ["starkryoshka-gkr/prover", "starkryoshka-merkle/prover", "starkryoshka-whir/prover", "dep:rayon"]

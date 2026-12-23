@@ -52,10 +52,10 @@ their addresses, so supplying different code changes the trust assumptions.
   $\sum_i 2^i r_i$ and each periodic Poseidon2 selector or constant block.
   CommittedTree requires two trees and a trusted setup root. Never fall back
   between these modes. The PCS transcript also binds the batch size.
-- For wide-row layer fusion, fix the 12 low row bits, four high column bits,
-  and the 12-bit range table. Authenticate each returned evaluation at
-  the correct packed point. Enforce the logical $2^{16}$ capacity including
-  mask slots. Exclude those slots from circuit data, ordinary openings and
+- For the native mini-circuit, fix the 12 gate-row bits, the eight gate
+  columns, the 512-slot blocks and the mask block below the gated half.
+  Authenticate each returned evaluation at the correct packed point.
+  Enforce the logical $2^{16}$ capacity including mask slots. Exclude those slots from circuit data, ordinary openings and
   zero-padding constraints. Recompute budgets if the layout changes.
 - Enforce the [canonical wire format](phase0-spec.md#encoding-and-domain-separation).
   Reject noncanonical field elements, missing or extra bytes, oversized counts,
@@ -68,9 +68,11 @@ their addresses, so supplying different code changes the trust assumptions.
   counters and rejection sampling identical across implementations. Derive
   each challenge after the corresponding commitments are fixed.
 - Check canonical residues after arithmetic, account for carries and require
-  nonzero divisors. Constrain non-native Goldilocks ranges, quotient bounds
-  and reductions so modular wraparound in the outer field cannot forge an
-  inner equality. Enforce the pinned Poseidon2 parameters and full FRI checks.
+  nonzero divisors. Both stages are native over Goldilocks³, so no limb or
+  range decomposition remains. An EVM verifier may accumulate unreduced
+  64-bit products in a 256-bit word only under a proven bound below
+  $2^{256}$, reducing modulo $p$ before any comparison, encoding or hash.
+  Enforce the pinned Poseidon2 parameters and full FRI checks.
 - In sumcheck, enforce the round count, degree bounds and
   $q_i(0)+q_i(1)=c_i$ before updating $c_{i+1}=q_i(r_i)$. Check the terminal
   evaluation against the layer wiring and authenticated openings. Constrain
@@ -85,69 +87,70 @@ their addresses, so supplying different code changes the trust assumptions.
 
 ## Two-stage verification
 
-- Pin the Stage A v2 circuit and privacy policy, the adapter, both public
-  words and the Stage B witness root before deriving row challenges. Keep
-  the virtual wiring independent of all witness values. Authenticate slot
-  zero as one and the random combination of all four column terminals
-  against the same commitment. Recompute the direct functional from the
-  fixed program, including all constants and public inputs.
-- Check both limbs of every derived digest. Expand the compact proof into
-  full paths and enforce each path at the transcript-derived address,
-  including repeated draws. Bound nonce, work and query witnesses with
-  Boolean constraints and reject noncanonical aliases. The circuit accepts
-  only first-try query and OOD draws. Exclude both forbidden OOD sets.
+- Pin the Stage A circuit and privacy policy, the adapter, both public
+  words, the Stage B witness root and the published Stage A values before
+  deriving row challenges. The WHIR point claim is slot zero, which must
+  hold the first program key word. Recompute the direct functional from
+  the fixed layout, including all constants and public inputs.
+- Check all four lanes of every derived Poseidon2 digest. Expand the
+  compact proof into full paths and enforce each path at the
+  transcript-derived address, including repeated draws. Decompose each
+  index lane into canonical base-four digits, excluding $p-1$, and require
+  the low digits of each work output to be zero.
 - Never reuse a challenge across dependent prover messages. Bind the last
   coefficient vector before grinding and the ordered folded answers before
   the terminal batching coin. Include the extra sumcheck error in Stage A
   and sum both interactive bounds before rounding. Report generic hash
   work separately. Stage B is public regardless of the inner policy.
-- Pin the v4 outer tag and full generated CPU schedules. The only outer
-  policy is public, with one witness tree and no setup openings. Verify
-  the terminal WHIR residual against the direct projection times the
-  batching coin. A successful WHIR replay alone is insufficient.
-- Derive the terminal prefix from the pinned inner mode, never from a
-  proof length. The prover checks every omitted field is zero. Reconstruct
-  all 256 fields from 233 (NonZk) or 249 (Zk) before transcript absorption,
-  grinding, evaluation and projection. Reject trailing bytes. Nine low-bit
-  folds preserve each aligned 512-slot block. Recompute the prefix and
-  regenerate the maps whenever assignments, alignment or folds change.
+- Pin the outer tag `starkryoshka/stage-b/air/v1/goldilocks3`, both
+  generated schedules and the Stage A capacity. The only outer policy is
+  public, with one witness tree and no setup openings. Bind the root and
+  every public value before `alpha`. Verify the WHIR residual against the
+  direct functional times the batching coin. A successful WHIR replay
+  alone is insufficient.
+- The Stage A transcript has no labels or counts, so its initial capacity
+  must bind the whole script: circuit, gates, schedule, mode and policy.
+  Never reuse that channel for a protocol whose message lengths depend on
+  proof data. Leaf and node hashes omit the index, tree and depth, which
+  is sound only because the policy fixes every tree height and leaf width
+  and the transcript binds each root in a fixed position.
+- Stage B publishes the Stage A challenges and terminal values. Pin each
+  to its transcript cell with a linear claim. Reject every degenerate OOD
+  point and private coin that the native verifier rejects, before using
+  them. The circuit accepts first-try index draws only.
+- Keep the 252 constraints, 12 selectors, 89 openings and the claim order
+  identical in Rust, Solidity and Lean. The calculator charges $(251+11+88)/p^3$
+  for the Zerocheck and the largest batching power plus one over $p^3$
+  for the functional. Recompute both whenever a constraint, opening or
+  claim changes. Cells outside the used rows and columns are free, so no
+  constraint or claim may read them.
+- Chains need no per-query constants. The counters and three flags force
+  the route at every row, and both flags of the last chain row are zero.
+  Check that every claim names the exact row and column of the cell it
+  links, including repeated draws, the work rows and round-one corrections.
 - Streaming must preserve absolute leaf indices, tree identifiers, depths
   and left-to-right sibling order. Compare roots and complete proof bytes
   with dense NTTs. Recompute missing lower levels from the same coefficients.
   Keep the 32-byte Keccak digests at every depth.
 - Treat GPU schedules as estimates only. Charge each nonzero folding work
   entry separately. Never use their bounds to authorize CPU proofs.
-- Rebuild the [projection](phase0-spec.md#compiled-stage-b-projection)
-  from the fixed affine public basis. Check disjoint slot and row
-  allocations, the full-map differential test, code generation drift
-  and both production vectors. Reassess the basis if public values
-  influence layout or enter coefficients nonlinearly.
-- The S3 layout replaces the S2 layout under a new transcript tag.
-  Constrain all 66 diffusion checkpoints with a product by one. Keep
-  the same witness commitment, unit claim and four column terminals.
-  The scalar bus in the sizing comparison has no production encoding.
-  Recompute the CPU and GPU union bounds before changing any profile.
-- Only reassociate field products and sums. Read a whole dot before
-  overwriting a last-use operand. Keep register zero fixed, bound every
-  address to 11 bits, and verify the shapes and lengths against both
-  pinned maps. S3 uses three authenticated pages per mode, down from
-  seven or nine. A short final page still includes both ABI words.
-- Use the reviewed, immutable helper addresses. Check the ordered
-  Keccak-256 chain of page code hashes at deployment and on every
-  verification. A page must start with STOP, including the last partial
-  page. No data address, instruction or coefficient is proof-selected.
-  Check actual deployed page lengths, including ABI headers, against
-  EIP-170. The compiler's default runtime for `FrontierData` does not
-  describe the data returned by its constructor.
 - For the [Tarn path](phase0-spec.md#tarn-core-and-trust-boundary), use
-  the facade as the sole public acceptance boundary. The raw core
-  evaluates caller-supplied instructions. Pin the exact exported runtime
-  and authenticate the pages before every static call. Require the full
-  return word to equal one. Check both proof modes against the reference.
-  Repeat the fresh kernel audit after any Lean or build input change.
+  the facade as the sole public acceptance boundary. The raw core takes
+  the mode from its caller. Require the full return word to equal one.
+  Check both proof modes against the Solidity reference. Prove every
+  unreduced accumulation bound in Lean rather than silencing checked
+  arithmetic. Repeat the fresh kernel audit after any Lean or build
+  input change.
+- The Tarn core is a bundle that calls satellites at fixed CREATE2
+  addresses. A static call to an account without code succeeds, so the
+  facade constructor must compare the code hash of the core and of every
+  satellite with the generated pins. Regenerate the pins with the bundle.
+  Deploy the satellites before the facade, and never accept a bundle whose
+  satellite set differs from the pins. The translation theorem assumes the
+  verified code at each address.
 - Require cold verification in a separate transaction from deployment.
   The [production comparison](phase0-spec.md#production-comparison)
-  reports both n16 and n17 benchmarks and the [deployed sizes](phase0-spec.md#fixed-data-and-deployment).
+  reports both n16 and n17 benchmarks and the [deployed sizes](phase0-spec.md#solidity-reference-and-deployment).
   Enforce the 15M call budget and 2^24 transaction cap including
   intrinsic gas and calldata on both production vectors. Re-measure
   after any compiler, schedule or layout change.
@@ -216,7 +219,7 @@ adaptive challenges, commitments and the hash model. A binding Merkle root
 alone provides no statistical hiding theorem.
 
 Draw fresh independent masks for every proof from `OsRng` or its direct OS
-source `getrandom`. Sample 24 bytes, clear bit 191, and redraw on values
+source `getrandom`. Sample 8 big-endian bytes and redraw on values
 $\ge p$. Fail closed on entropy failure. Never accept a seed or deterministic
 RNG in private proving. Private fixtures use synthetic public test tables
 and freeze one OS-random proof for reproducible verification.

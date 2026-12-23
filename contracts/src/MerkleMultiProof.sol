@@ -65,6 +65,7 @@ library MerkleMultiProof {
     }
 
     /// @dev Keep inputs immutable. Compact parents over consumed children.
+    /// Frames are built in scratch memory above the free memory pointer.
     function ascend(
         uint8 treeId,
         uint32 height,
@@ -76,34 +77,106 @@ library MerkleMultiProof {
         uint256 n = indices.length;
         if (height > 32 || height < stop || n == 0 || n != payloads.length) revert InvalidOpening();
         q = Queue(new uint64[](n), new bytes32[](n), n);
-        for (uint256 i; i < n; ++i) {
-            uint64 pos = indices[i];
-            if (pos >= uint256(1) << height || (i != 0 && indices[i - 1] >= pos)) revert InvalidIndex();
-            q.positions[i] = pos;
-            q.hashes[i] = hashLeaf(treeId, pos, payloads[i]);
-        }
-        uint256 cursor;
-        while (height > stop) {
-            --height;
-            uint256 read;
-            uint256 written;
-            while (read < q.count) {
-                uint64 pos = q.positions[read];
-                bytes32 child = q.hashes[read++];
-                bytes32 other;
-                if (read < q.count && q.positions[read] == (pos ^ 1)) {
-                    other = q.hashes[read++];
-                } else {
-                    if (cursor == siblings.length) revert MissingSibling();
-                    other = siblings[cursor++];
+        uint64[] memory positions = q.positions;
+        bytes32[] memory hashes = q.hashes;
+        uint256 floor = stop;
+        uint256 status;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            let limit := shl(height, 1)
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } {
+                let pos := mload(add(indices, shl(5, add(i, 1))))
+                if or(iszero(lt(pos, limit)), and(gt(i, 0), iszero(lt(mload(add(indices, shl(5, i))), pos)))) {
+                    status := 1
+                    break
                 }
-                q.positions[written] = pos >> 1;
-                q.hashes[written++] =
-                    (pos & 1) == 0 ? hashNode(treeId, height, child, other) : hashNode(treeId, height, other, child);
+                let payload := mload(add(payloads, shl(5, add(i, 1))))
+                let len := mload(payload)
+                if gt(len, 0xffffffff) {
+                    status := 4
+                    break
+                }
+                // 0x04 || u32 3 || u32 1 || treeId || u32 8 || leaf index || u32 len || payload.
+                mstore(ptr, shl(184, 0x040000000300000001))
+                mstore8(add(ptr, 9), treeId)
+                mstore(add(ptr, 10), shl(224, 8))
+                mstore(add(ptr, 14), shl(192, pos))
+                mstore(add(ptr, 22), shl(224, len))
+                for { let k := 0 } lt(k, len) { k := add(k, 32) } {
+                    mstore(add(add(ptr, 26), k), mload(add(add(payload, 32), k)))
+                }
+                mstore(add(positions, shl(5, add(i, 1))), pos)
+                mstore(add(hashes, shl(5, add(i, 1))), keccak256(ptr, add(26, len)))
             }
-            q.count = written;
         }
-        if (cursor != siblings.length) revert TrailingSibling();
+        if (status == 0) status = climb(treeId, height, floor, q, siblings);
+        if (status == 1) revert InvalidIndex();
+        if (status == 2) revert MissingSibling();
+        if (status == 3) revert TrailingSibling();
+        if (status == 4) revert Transcript.FrameOverflow();
+    }
+
+    // Hash level by level until the floor, compacting parents in place.
+    function climb(uint8 treeId, uint256 height, uint256 floor, Queue memory q, bytes32[] memory siblings)
+        private
+        pure
+        returns (uint256 status)
+    {
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            let positions := add(mload(q), 32)
+            // Hashes are addressed relative to positions to bound stack depth.
+            mstore(0x20, sub(add(mload(add(q, 32)), 32), positions))
+            let cursor := add(siblings, 32)
+            mstore(0x00, add(cursor, shl(5, mload(siblings))))
+            let end := add(positions, shl(5, mload(add(q, 64))))
+            mstore(ptr, shl(184, 0x050000000400000001))
+            mstore8(add(ptr, 9), treeId)
+            mstore(add(ptr, 10), shl(224, 4))
+            for {} and(iszero(status), gt(height, floor)) {} {
+                height := sub(height, 1)
+                let w := positions
+                for { let r := positions } lt(r, end) {} {
+                    let pos := mload(r)
+                    let child := mload(add(r, mload(0x20)))
+                    r := add(r, 32)
+                    let other := 0
+                    switch and(lt(r, end), eq(mload(r), xor(pos, 1)))
+                    case 1 {
+                        other := mload(add(r, mload(0x20)))
+                        r := add(r, 32)
+                    }
+                    default {
+                        if eq(cursor, mload(0x00)) {
+                            status := 2
+                            break
+                        }
+                        other := mload(cursor)
+                        cursor := add(cursor, 32)
+                    }
+                    // 90-byte frame, length words before the corresponding data.
+                    mstore(add(ptr, 14), shl(224, height))
+                    mstore(add(ptr, 18), shl(224, 32))
+                    switch and(pos, 1)
+                    case 0 {
+                        mstore(add(ptr, 22), child)
+                        mstore(add(ptr, 54), shl(224, 32))
+                        mstore(add(ptr, 58), other)
+                    }
+                    default {
+                        mstore(add(ptr, 22), other)
+                        mstore(add(ptr, 54), shl(224, 32))
+                        mstore(add(ptr, 58), child)
+                    }
+                    mstore(w, shr(1, pos))
+                    mstore(add(w, mload(0x20)), keccak256(ptr, 90))
+                    w := add(w, 32)
+                }
+                end := w
+            }
+            if and(iszero(status), iszero(eq(cursor, mload(0x00)))) { status := 3 }
+            mstore(add(q, 64), shr(5, sub(end, positions)))
+        }
     }
 
     function checkCode(address frontierAddr, bytes32 expectedCodeHash, uint256 dataOffset) private view {

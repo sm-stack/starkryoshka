@@ -402,17 +402,19 @@ impl<'a, H: Backend> Committed<'a, H> {
     /// # Errors
     /// Rejects mismatched dimensions, false relations and private or dual profiles.
     pub fn prove_direct(self, context: H::Digest, weights: &[Ef], value: Ef) -> Result<Proof> {
-        self.prove_direct_prefix(context, weights, value, None)
+        self.prove_direct_prefix(context, weights, Ef::ONE, value, None)
     }
 
     /// Encode only a verifier-fixed prefix of the terminal polynomial.
     /// Absorb the full coefficient vector, including the omitted zeros.
+    /// `first` is the verifier-known value of slot zero.
     /// # Errors
     /// Rejects nonzero omitted coefficients, bad lengths and invalid direct claims.
     pub fn prove_direct_prefix(
         self,
         context: H::Digest,
         weights: &[Ef],
+        first: Ef,
         value: Ef,
         prefix: Option<usize>,
     ) -> Result<Proof> {
@@ -422,7 +424,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         }
         let claims = [Claim {
             point: &point[..self.params.log_degree as usize],
-            value: Ef::ONE,
+            value: first,
             setup: Ef::ZERO,
         }];
         self.open_batch(context, &claims, None, Some((weights, value, prefix)))
@@ -494,7 +496,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                 for &value in &table[..len] {
                     out.field(value);
                 }
-                st.t.absorb_fields(b"final", round(i), &table)?;
+                st.t.absorb_fields(b"closing", round(i), &table)?;
                 if let Some(check) = &mut rank {
                     check.terminal(table.len());
                 }

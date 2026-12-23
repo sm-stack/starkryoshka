@@ -2,7 +2,9 @@
 pragma solidity 0.8.28;
 
 import {IWrapperVerifier} from "../src/IWrapperVerifier.sol";
+import {Goldilocks3 as F} from "../src/Goldilocks3.sol";
 import {StageBTarnWrapperVerifier} from "../src/StageBTarnWrapperVerifier.sol";
+import {stageBSatellites} from "../src/generated/tarn/StageBCoreHash.sol";
 import {StageBTarnFixture} from "./StageBTarnE2E.t.sol";
 
 contract StageBTarnNegativeTest is StageBTarnFixture {
@@ -22,24 +24,27 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
         reject(v, KEY ^ bytes32(uint256(1)), OUTPUT, proof, bad);
         reject(v, KEY, OUTPUT ^ bytes32(uint256(1)), proof, bad);
         reject(v, bytes32(type(uint256).max), OUTPUT, proof, bad);
+        reject(v, KEY | bytes32(F.P << 128), OUTPUT, proof, bad);
+        reject(v, KEY, OUTPUT | bytes32(F.P), proof, bad);
         reject(v, KEY, OUTPUT, proofFor(1 - mode), bad);
 
-        // Root, sextic, columns, sumcheck, next root, OOD, both work nonces,
-        // both leaf payloads, terminal coefficient and last Merkle sibling.
-        uint256 nonce = 2576 + 4 * 48 + 56;
-        uint256 last = proof.length - (mode == 0 ? uint256(274) : 276) * 32 - 15 * 32 * 24 - 8;
+        // Root, publics (first field, a coin, a terminal value, v, a root word), a zerocheck
+        // message, an opening, the WHIR body and its last byte.
+        uint256 publics = 24 * (56 + 3 * uint256(mode)) + 64;
+        uint256 zero = 32 + publics;
+        uint256 whir = zero + 177 * 24;
         uint256[12] memory offsets = [
             uint256(31),
             55,
-            2575,
-            2599,
-            nonce - 25,
-            nonce - 1,
-            nonce + 7,
-            nonce + 31,
-            last - 1,
-            last + 7,
-            last + 31,
+            32 + 24 * 30 + 23,
+            32 + publics - 24 * 3 - 64 - 1,
+            32 + publics - 64 - 1,
+            32 + publics - 1,
+            zero + 24 * 40 + 9,
+            zero + 24 * 100 + 23,
+            whir + 23,
+            whir + 400,
+            whir + (proof.length - whir) / 2,
             proof.length - 1
         ];
         for (uint256 i; i < offsets.length; ++i) {
@@ -47,14 +52,18 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
             reject(v, KEY, OUTPUT, proof, bad);
             proof[offsets[i]] ^= 0x01;
         }
+        // A coefficient equal to P in the publics, a zerocheck message and an opening.
+        uint256[3] memory words = [uint256(32 + 24 * 5), zero + 24 * 7, zero + 24 * 120];
+        for (uint256 i; i < words.length; ++i) {
+            bytes memory mutated = bytes.concat(proof);
+            for (uint256 j; j < 8; ++j) {
+                mutated[words[i] + j] = bytes8(uint64(F.P))[j];
+            }
+            reject(v, KEY, OUTPUT, mutated, bad);
+        }
         reject(v, KEY, OUTPUT, bytes.concat(proof, hex"00"), bad);
         reject(v, KEY, OUTPUT, this.truncate(proof), bad);
-        bytes memory original = firstPage[mode].code;
-        original[original.length - 1] ^= 0x01;
-        VM.etch(firstPage[mode], original);
-        reject(v, KEY, OUTPUT, proof, StageBTarnWrapperVerifier.InvalidConfiguration.selector);
-        original[original.length - 1] ^= 0x01;
-        VM.etch(firstPage[mode], original);
+        reject(v, KEY, OUTPUT, this.prefix(proof, zero + 177 * 24), bad);
         VM.etch(sharedCore, hex"00");
         reject(v, KEY, OUTPUT, proof, StageBTarnWrapperVerifier.InvalidConfiguration.selector);
     }
@@ -63,8 +72,12 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
         return proof[:proof.length - 1];
     }
 
-    function badConfiguration(uint8 mode, address runtime, address[] memory pages) private {
-        try new StageBTarnWrapperVerifier(mode, runtime, pages) {
+    function prefix(bytes calldata proof, uint256 len) external pure returns (bytes memory) {
+        return proof[:len];
+    }
+
+    function badConfiguration(uint8 mode, address runtime) private {
+        try new StageBTarnWrapperVerifier(mode, runtime) {
             revert("invalid deployment accepted");
         } catch (bytes memory reason) {
             assert(
@@ -74,12 +87,8 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
         }
     }
 
-    function testCoreFraming() external {
-        address[] memory pages = this.deployPages(VM.readFileBinary("contracts/src/generated/nonzk.bin"));
+    function testCoreFraming() external view {
         bytes memory payload = bytes.concat(bytes32(0), KEY, OUTPUT, proofFor(0));
-        for (uint256 i; i < pages.length; ++i) {
-            payload = bytes.concat(payload, pages[i].code);
-        }
         bytes memory packet = abi.encodeWithSignature("verify(bytes)", payload);
         (bool success, bytes memory result) = sharedCore.staticcall(packet);
         assert(success && abi.decode(result, (bool)));
@@ -99,14 +108,29 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
     }
 
     function testDeploymentPins() external {
-        address[] memory pages = this.deployPages(VM.readFileBinary("contracts/src/generated/nonzk.bin"));
-        assert(pages.length == 3);
-        badConfiguration(0, sharedCore, new address[](2));
-        badConfiguration(2, sharedCore, pages);
-        badConfiguration(1, sharedCore, pages);
-        badConfiguration(0, address(facades[0]), pages);
-        (pages[0], pages[1]) = (pages[1], pages[0]);
-        badConfiguration(0, sharedCore, pages);
+        badConfiguration(2, sharedCore);
+        badConfiguration(0, address(facades[0]));
+        badConfiguration(1, address(0));
+    }
+
+    /// The core without its satellites: a static call to an empty account succeeds, so the facade
+    /// must refuse the deployment. A satellite with other code is refused as well.
+    function testMissingSatellites() external {
+        bytes memory code = sharedCore.code;
+        address[] memory satellites = stageBSatellites();
+        assert(satellites.length > 0);
+        for (uint256 i; i < satellites.length; ++i) {
+            bytes memory original = satellites[i].code;
+            VM.etch(satellites[i], hex"");
+            badConfiguration(0, sharedCore);
+            VM.etch(satellites[i], hex"00");
+            badConfiguration(1, sharedCore);
+            VM.etch(satellites[i], original);
+        }
+        // The address of the core itself is free, as only its code counts.
+        address moved = address(0xC0DE);
+        VM.etch(moved, code);
+        assert(new StageBTarnWrapperVerifier(0, moved).verify(0, KEY, OUTPUT, proofFor(0)));
     }
 
     function testRejectNonZk() external {

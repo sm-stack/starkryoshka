@@ -66,14 +66,6 @@ library WrapperParams {
     bytes internal constant B_QUERIES = hex"120e";
     bytes internal constant B_WORK = hex"1a18";
     bytes internal constant B_OODS = hex"01";
-    uint256 internal constant B_NONZK_BLOCKS = 223;
-    bytes internal constant A_NONZK = hex"0000000b00000002050400000002140f000000021a18";
-    uint256 internal constant B_NONZK_PAGES = 3;
-    uint256 internal constant B_NONZK_WORDS = 2154;
-    bytes32 internal constant B_NONZK = 0x3a83cee9e92a6c98bd021b858c906ba88d67617287e6ef7e7bd1e8dac2f7c0ec;
-    uint256 internal constant B_ZK_BLOCKS = 256;
-    bytes internal constant A_ZK = hex"0000000c00000002050400000002120e000000021a18";
-    uint256 internal constant B_ZK_PAGES = 4;
-    uint256 internal constant B_ZK_WORDS = 2436;
-    bytes32 internal constant B_ZK = 0xc4912d9ffd86387298a14d74fefb96f09ffe3365471c393c664c662565bc6268;
+    bytes internal constant A_NONZK = hex"000000040000000b00000002140f000000021a18";
+    bytes internal constant A_ZK = hex"000000040000000c00000002120e000000021a18";
 }

@@ -1,4 +1,4 @@
-"""Prepare Tarn production fixtures and maintain the Foundry runtime pin."""
+"""Prepare Tarn production fixtures and maintain the Foundry copy of the runtime bundle."""
 
 import argparse
 import hashlib
@@ -10,54 +10,84 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "tarn/stage-b"
 OUT = PROJECT / ".tarn/fixtures"
 DEST = ROOT / "contracts/src/generated/tarn"
+# The deterministic CREATE2 deployer that Tarn bundles are installed through.
+PROXY = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
 KEY = b"".join(i.to_bytes(8, "big") for i in range(1, 5))
-OUTPUT = bytes.fromhex("c1c07d98f51843ad98d5c7645fbf80ebd5c65f041929a8ee74f3fa5931d8a9cf")
-
-
-def page_runtimes(program):
-    """Mirror FrontierData's STOP-prefixed ABI words, including the short last page."""
-    if not program or len(program) % 32:
-        raise ValueError("expected a nonempty whole number of projection words")
-    for i in range(0, len(program), 24512):
-        chunk = program[i:i + 24512]
-        yield (32).to_bytes(32, "big") + (len(chunk) // 32).to_bytes(32, "big") + chunk
+OUTPUT = bytes.fromhex("20a932be9f5b36db9fd0a50b6c39b7a0e9ff3a112e3608ceb591625ee551dc9c")
 
 
 def fixtures():
     OUT.mkdir(parents=True, exist_ok=True)
     for mode, name in enumerate(("nonzk.bin", "zk.bin")):
         proof = (ROOT / "crates/wrapper-core/tests/stage_b_vectors" / name).read_bytes()
-        program = (ROOT / "contracts/src/generated" / name).read_bytes()
-        packet = bytearray(mode.to_bytes(32, "big") + KEY + OUTPUT + proof)
-        for page in page_runtimes(program):
-            packet.extend(page)
+        packet = mode.to_bytes(32, "big") + KEY + OUTPUT + proof
         header = bytes.fromhex("8e760afe") + (32).to_bytes(32, "big") + len(packet).to_bytes(32, "big")
         (OUT / name).write_bytes(header + packet + bytes(-len(packet) % 32))
 
 
+def keccak(data):
+    return bytes.fromhex(subprocess.check_output(["cast", "keccak", "0x" + data.hex()], text=True).strip()[2:])
+
+
+def bundle(source):
+    """Creation code and pinned code hash of every contract in a Tarn deployment library, Main last."""
+    pairs = re.findall(r'install\(\s*hex"([0-9a-f]+)",\s*hex"([0-9a-f]{64})"\s*\)', source)
+    if not pairs or len(pairs) != source.count("install(") - 1:
+        raise ValueError("unexpected Tarn deployment library")
+    return [(bytes.fromhex(init), bytes.fromhex(code)) for init, code in pairs]
+
+
+def runtime(init, code):
+    """The runtime that creation code returns, checked against its hash and the EIP-170 limit."""
+    # PUSH2 length, DUP1, PUSH2 or PUSH1 offset, PUSH0, CODECOPY, PUSH0, RETURN.
+    match = re.search(rb"\x61(..)\x80(?:\x60(.)|\x61(..))\x5f\x39\x5f\xf3", init, re.S)
+    size, offset = int.from_bytes(match[1], "big"), int.from_bytes(match[2] or match[3], "big")
+    body = init[offset:]
+    if offset != match.end() or len(body) != size or not 0 < size <= 24576 or keccak(body) != code:
+        raise ValueError("creation code differs from the pinned runtime")
+    return body
+
+
 def pin(source):
-    """Check the exported SHA-256 and pin EXTCODEHASH and source drift separately."""
-    match = re.search(r'bytes memory runtime\s*=\s*hex"([0-9a-f]+)"', source)
-    if not match:
-        raise ValueError("expected single-runtime Tarn export")
-    runtime = bytes.fromhex(match[1])
-    if not 0 < len(runtime) <= 24576:
-        raise ValueError("invalid EIP-170 size")
-    sha = hashlib.sha256(runtime).hexdigest()
-    if f"Runtime SHA-256 {sha}" not in source:
-        raise ValueError("runtime differs from Tarn export digest")
-    codehash = subprocess.check_output(["cast", "keccak", "0x" + match[1]], text=True).strip()
+    """Pin the code hashes of Main and its satellites, and the inputs for drift detection."""
+    *satellites, (main_init, main_hash) = bundle(source)
+    runtime(main_init, main_hash)
+    checks, addresses = ["core.codehash == STAGE_B_CORE_HASH"], []
+    for init, code in satellites:
+        runtime(init, code)
+        address = keccak(b"\xff" + PROXY + bytes(32) + keccak(init))[12:]
+        # Main calls this address and its creation code demands this hash.
+        if address not in runtime(main_init, main_hash) + b"".join(runtime(*s) for s in satellites):
+            raise ValueError("satellite address is not called by the bundle")
+        if b"\x73" + address + b"\x3f\x7f" + code not in main_init:
+            raise ValueError("Main does not pin the satellite at deployment")
+        checksum = subprocess.check_output(["cast", "to-check-sum-address", "0x" + address.hex()], text=True).strip()
+        addresses.append(checksum)
+        checks.append(f"{checksum}.codehash == 0x{code.hex()}")
     inputs = [PROJECT / "Tarn.toml", PROJECT / "lean-toolchain", *sorted(PROJECT.glob("src/*.lean"))]
     digest = hashlib.sha256()
     for path in inputs:
         digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
-    return f"""// SPDX-License-Identifier: UNLICENSED
+    condition = " && ".join(checks)
+    slots = " ".join(f"all[{i}] = {address};" for i, address in enumerate(addresses))
+    return subprocess.run(["forge", "fmt", "--raw", "-"], cwd=ROOT, check=True, text=True, capture_output=True, input=f"""// SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.28;
 
-// Generated by scripts/tarn_stage_b.py from the Tarn Solidity export.
+// Generated by scripts/tarn_stage_b.py from the Tarn deployment library.
 // Input SHA-256 {digest.hexdigest()}
-bytes32 constant STAGE_B_CORE_HASH = {codehash};
-"""
+bytes32 constant STAGE_B_CORE_HASH = 0x{main_hash.hex()};
+
+/// @dev Main and each satellite it calls hold the verified bytes. A satellite address commits to
+/// its creation code and the runtime has no way to change, so one check at deployment is final.
+function stageBCoreReady(address core) view returns (bool) {{
+    return {condition};
+}}
+
+/// @dev The satellites of the bundle at their CREATE2 addresses.
+function stageBSatellites() pure returns (address[] memory all) {{
+    all = new address[]({len(addresses)}); {slots}
+}}
+""").stdout
 
 
 def main():
@@ -67,19 +97,21 @@ def main():
     if args.action == "fixtures":
         fixtures()
         return
-    sol = DEST / "StageBCore.sol"
+    names = ("IStageBCore.sol", "StageBCoreDeploy.sol")
+    library = DEST / names[1]
     hash_file = DEST / "StageBCoreHash.sol"
     if args.action == "export":
         fixtures()
-        for cmd in (["tarn", "build", "--opt-jobs", "2"], ["tarn", "ship"], ["tarn", "export", "--sol"]):
+        for cmd in (["tarn", "build", "--opt-jobs", "2"], ["tarn", "ship"]):
             subprocess.run(cmd, cwd=PROJECT, check=True)
-        source = (PROJECT / ".tarn/out/StageBCore.sol").read_text()
+        source = (PROJECT / ".tarn/out" / names[1]).read_text()
         expected = pin(source)
         DEST.mkdir(parents=True, exist_ok=True)
-        sol.write_text(source)
+        for name in names:
+            (DEST / name).write_text((PROJECT / ".tarn/out" / name).read_text())
         hash_file.write_text(expected)
-        subprocess.run(["forge", "fmt", str(sol), str(hash_file)], cwd=ROOT, check=True)
-    if pin(sol.read_text()) != hash_file.read_text():
+        subprocess.run(["forge", "fmt", *(str(DEST / name) for name in names)], cwd=ROOT, check=True)
+    if pin(library.read_text()) != hash_file.read_text():
         raise SystemExit("Stage B export drift. Run make tarn-ship with the pinned toolchain.")
 
 

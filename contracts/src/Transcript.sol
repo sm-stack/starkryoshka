@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity 0.8.28;
 
-import {Proth192} from "./Proth192.sol";
+import {Goldilocks3 as F} from "./Goldilocks3.sol";
 
 /// @notice Ethereum Keccak suite. Every transition returns the next full state.
 library Transcript {
@@ -18,6 +18,7 @@ library Transcript {
         return uint32(part.length);
     }
 
+    /// @dev WHIR policy digest, matching WrapMode::param_digest.
     function paramDigest(bytes32 base, uint8 mode) internal pure returns (bytes32) {
         if (mode > 1) revert InvalidMode();
         return keccak256(
@@ -25,6 +26,21 @@ library Transcript {
                 hex"01", uint32(3), uint32(22), "starkryoshka/params/v1", uint32(32), base, uint32(1), mode
             )
         );
+    }
+
+    /// @dev Protocol session digest, matching Suite::session.
+    function sessionDigest(bytes32 base, uint8 mode) internal pure returns (bytes32) {
+        if (mode > 1) revert InvalidMode();
+        return keccak256(
+            abi.encodePacked(
+                hex"01", uint32(3), uint32(22), "starkryoshka/params/v2", uint32(32), base, uint32(1), mode
+            )
+        );
+    }
+
+    /// @dev Fresh protocol channel over a digest, matching Suite::session.
+    function session(uint8 mode, bytes32 base, bytes memory kind) internal pure returns (bytes32) {
+        return initWithParams(0, 0, mode, sessionDigest(base, mode), 0, kind);
     }
 
     /// @dev Phase 1D wrapper digest. Pin both policies before deriving GKR contexts.
@@ -57,7 +73,7 @@ library Transcript {
                 hex"01",
                 uint32(6),
                 uint32(15),
-                "starkryoshka/v1",
+                "starkryoshka/v2",
                 uint32(1),
                 stageId,
                 uint32(1),
@@ -99,7 +115,7 @@ library Transcript {
                 hex"01",
                 uint32(7),
                 uint32(15),
-                "starkryoshka/v1",
+                "starkryoshka/v2",
                 uint32(1),
                 stageId,
                 uint32(1),
@@ -137,15 +153,48 @@ library Transcript {
         );
     }
 
+    /// @dev One canonical 8-byte base element.
+    function absorbBase(bytes32 state, bytes memory label, uint32 round, uint256 value)
+        internal
+        pure
+        returns (bytes32)
+    {
+        if (value >= F.P) revert F.NonCanonical();
+        // A canonical base element fits in 64 bits.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return absorb(state, label, round, abi.encodePacked(uint64(value)));
+    }
+
+    /// @dev One canonical 24-byte extension element.
     function absorbField(bytes32 state, bytes memory label, uint32 round, uint256 value)
         internal
         pure
         returns (bytes32)
     {
-        if (value >= Proth192.P) revert Proth192.NonCanonical();
-        // A canonical residue fits in 191 bits.
+        F.checkCanonical(value);
+        // A canonical packed extension element fits in 192 bits.
         // forge-lint: disable-next-line(unsafe-typecast)
         return absorb(state, label, round, abi.encodePacked(uint192(value)));
+    }
+
+    /// @dev Concatenated canonical extension encodings as one message.
+    function absorbFields(bytes32 state, bytes memory label, uint32 round, uint256[] memory values)
+        internal
+        pure
+        returns (bytes32)
+    {
+        return absorb(state, label, round, pack(values));
+    }
+
+    /// @dev 24 bytes per element. Reserve a complete last store, then trim it.
+    function pack(uint256[] memory values) internal pure returns (bytes memory data) {
+        data = new bytes(24 * values.length + 8);
+        for (uint256 j; j < values.length; ++j) {
+            uint256 v = values[j];
+            F.checkCanonical(v);
+            assembly ("memory-safe") { mstore(add(add(data, 32), mul(24, j)), shl(64, v)) }
+        }
+        assembly ("memory-safe") { mstore(data, sub(mload(data), 8)) }
     }
 
     function absorbDigest(bytes32 state, bytes memory label, uint32 round, bytes32 digest)
@@ -187,7 +236,7 @@ library Transcript {
         for (uint32 retry;; ++retry) {
             next = draw(state, label, round, 0, retry);
             bool ok;
-            (ok, value) = Proth192.sampleFromDigest(next);
+            (ok, value) = F.sampleFromDigest(next);
             if (ok) return (next, value);
             if (retry == type(uint32).max) revert RetryOverflow();
         }
