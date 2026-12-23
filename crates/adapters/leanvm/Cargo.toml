@@ -1,0 +1,19 @@
+[package]
+name = "starkryoshka-adapter-leanvm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["alloc"]
+alloc = ["starkryoshka-field/alloc", "starkryoshka-transcript/alloc"]
+std = ["alloc", "starkryoshka-field/std", "starkryoshka-transcript/std"]
+prover = ["std", "starkryoshka-transcript/prover"]
+
+[dependencies]
+starkryoshka-adapter-common.workspace = true
+starkryoshka-field.workspace = true
+starkryoshka-transcript.workspace = true
+
+[lints]
+workspace = true

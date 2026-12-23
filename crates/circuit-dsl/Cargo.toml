@@ -10,6 +10,7 @@ starkryoshka-merkle.workspace = true
 starkryoshka-field.workspace = true
 starkryoshka-transcript.workspace = true
 starkryoshka-gkr.workspace = true
+starkryoshka-adapter-leanvm = { workspace = true, optional = true }
 
 rayon = { version = "1.12", optional = true }
 
@@ -17,4 +18,10 @@ rayon = { version = "1.12", optional = true }
 workspace = true
 
 [features]
-prover = ["starkryoshka-gkr/prover", "starkryoshka-merkle/prover", "starkryoshka-whir/prover", "dep:rayon"]
+prover = [
+    "starkryoshka-gkr/prover",
+    "starkryoshka-merkle/prover",
+    "starkryoshka-whir/prover",
+    "dep:starkryoshka-adapter-leanvm",
+    "dep:rayon",
+]

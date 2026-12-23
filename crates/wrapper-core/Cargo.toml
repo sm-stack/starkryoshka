@@ -16,6 +16,8 @@ std = [
 ]
 prover = [
     "std",
+    "dep:rayon",
+    "starkryoshka-adapter-leanvm/prover",
     "starkryoshka-circuit-dsl/prover",
     "starkryoshka-gkr/prover",
     "starkryoshka-whir/prover",
@@ -27,6 +29,8 @@ hex-literal.workspace = true
 starkryoshka-field.workspace = true
 starkryoshka-circuit-dsl.workspace = true
 starkryoshka-adapter-common.workspace = true
+starkryoshka-adapter-leanvm = { workspace = true, optional = true }
+rayon = { version = "1.12", optional = true }
 starkryoshka-gkr.workspace = true
 starkryoshka-whir.workspace = true
 starkryoshka-transcript.workspace = true
@@ -37,6 +41,7 @@ workspace = true
 [dev-dependencies]
 serde_json = "1"
 hex = "0.4"
+starkryoshka-adapter-leanvm.workspace = true
 
 [[example]]
 name = "wasm_replay"

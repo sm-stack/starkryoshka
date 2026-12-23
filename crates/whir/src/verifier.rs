@@ -503,7 +503,7 @@ impl<H: Backend> WhirVerifier<H> {
         prefix: Option<usize>,
         project: impl Fn(&[Ef], &[Ef]) -> Result<Ef>,
     ) -> Result<()> {
-        params.validate()?;
+        params.validate_suite(H::ALGEBRAIC)?;
         let point = [Ef::ZERO; MAX_N];
         let claims = [super::Claim {
             point: &point[..params.log_degree as usize],
@@ -642,7 +642,7 @@ impl<H: Backend> WhirVerifier<H> {
                 &coins[..n],
                 &[v],
                 &terms[..nterms],
-                None,
+                direct.map(|(_, f, _)| f(&coins[..n], &[v])).transpose()?,
             )?;
         }
         if !input.0.is_empty() {

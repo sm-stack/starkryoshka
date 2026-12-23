@@ -10,6 +10,7 @@ members = [
     "crates/wrapper-core",
     "crates/adapters/common",
     "crates/adapters/zisk",
+    "crates/adapters/leanvm",
     "crates/cli",
 ]
 
@@ -30,6 +31,7 @@ starkryoshka-circuit-dsl = { path = "crates/circuit-dsl" }
 starkryoshka-wrapper-core = { path = "crates/wrapper-core", default-features = false }
 starkryoshka-adapter-common = { path = "crates/adapters/common", default-features = false }
 starkryoshka-adapter-zisk = { path = "crates/adapters/zisk", default-features = false }
+starkryoshka-adapter-leanvm = { path = "crates/adapters/leanvm", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

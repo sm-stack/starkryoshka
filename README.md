@@ -278,3 +278,33 @@ The other profiles are `single`, `dual` and `dual-private`. Omitting the
 profile regenerates all four. These synthetic tests use production grinding
 and public inputs. See the [privacy limits](docs/security-invariants.md#zero-knowledge)
 before using private mode.
+
+## Phase 2A: leanVM Case A adapter and Stage A AIR-LogUp
+
+Phase 2A adds the first real external zkVM adapter (`ZkVmId::LeanVm = 3`),
+pinned to `leanEthereum/leanVM@521e2b2` under **Case A** (binary tower
+$K = \mathrm{GF}(2^{64}) \to E = \mathrm{GF}(2^{192})$, binary WHIR/Ligerito
+PCS, and 3-tree Bus GKR, swapping only the outer Merkle tree and Fiat-Shamir
+sponge to Goldilocks Poseidon2).
+
+- [`crates/adapters/leanvm`](crates/adapters/leanvm): `#![no_std]` Case A
+  binary tower, Goldilocks Poseidon2 Merkle/sponge, binary WHIR and Bus GKR
+  prover/verifier, and exact trace recorder (`LeanVmTrace`).
+- [`crates/circuit-dsl/src/leanvm`](crates/circuit-dsl/src/leanvm):
+  Goldilocks³ Plonkish AIR-LogUp (`8` queries/row, `5` pairwise-batched `Ef`
+  inverses, max degree 3), 2-level Karatsuba `GF(2^64)`/`GF(2^192)` chip, and
+  closed-form `DirectEval` MLEs for `XOR_8` and `CLMUL_8` (zero setup trees).
+- [`crates/wrapper-core/src/leanvm.rs`](crates/wrapper-core/src/leanvm.rs):
+  `#![no_std]` Stage A verifier (`0.57 ms` on `row_log=16`) and parallel
+  prover using algebraic 4-ary Goldilocks Poseidon2 direct WHIR openings.
+- [`soundcalc/soundcalc_wrapper/leanvm.py`](soundcalc/soundcalc_wrapper/leanvm.py):
+  BCHKS25 JBR 128-bit composition for `leanvm_r16_n21` (`129.39b` wrapper /
+  `128.66b` 3-way), `leanvm_r17_n22` (`129.32b` / `128.62b`), and
+  `leanvm_r18_n23` (`129.44b` / `128.69b`).
+
+Run the fast Stage A end-to-end test or the opt-in 128-bit production benchmark:
+
+```sh
+cargo test --release -p starkryoshka-wrapper-core --features prover --test leanvm_stage_a -- --nocapture
+cargo test --release -p starkryoshka-wrapper-core --features prover --test leanvm_stage_a -- --ignored --nocapture
+```

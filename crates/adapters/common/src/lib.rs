@@ -11,6 +11,8 @@ pub enum ZkVmId {
     Sp1 = 1,
     /// Airbender.
     Airbender = 2,
+    /// `leanVM` (binary tower `GF(2^64) -> GF(2^192)`, Case A Goldilocks Poseidon2 outer hash).
+    LeanVm = 3,
 }
 
 /// Public inputs bound by the wrapper proof, in transcript order.
@@ -33,5 +35,6 @@ mod tests {
         assert_eq!(ZkVmId::Zisk as u8, 0);
         assert_eq!(ZkVmId::Sp1 as u8, 1);
         assert_eq!(ZkVmId::Airbender as u8, 2);
+        assert_eq!(ZkVmId::LeanVm as u8, 3);
     }
 }

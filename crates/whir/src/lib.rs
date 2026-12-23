@@ -28,7 +28,7 @@ use suite::Backend;
 
 const MAX_Q: usize = 32;
 const MAX_M: usize = 4;
-const MAX_N: usize = 21;
+const MAX_N: usize = 24;
 const MAX_BLOCK: usize = 32;
 const MAX_FINAL: usize = 256;
 const SETUP: u8 = 128;
@@ -208,7 +208,7 @@ impl WhirParams<'_> {
             || self.domain_shrink.len() != m
             || self.num_ood_samples.len() != m - 1
             || self.num_ood_samples.iter().any(|&s| s != 1)
-            || !(1..=20).contains(&self.log_degree)
+            || !(1..=23).contains(&self.log_degree)
             || !(1..=12).contains(&self.log_inv_rate)
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3
@@ -283,11 +283,7 @@ fn initialize<H: Backend>(
 ) -> Result<Start<H>> {
     p.validate_suite(H::ALGEBRAIC)?;
     if direct.is_some()
-        && (p.batch_size != 1
-            || p.zk()
-            || s.linear.is_some()
-            || s.claims.len() != 1
-            || H::ALGEBRAIC)
+        && (p.batch_size != 1 || p.zk() || s.linear.is_some() || s.claims.len() != 1)
     {
         return Err(Error::Params);
     }
