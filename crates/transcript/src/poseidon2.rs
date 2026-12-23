@@ -60,6 +60,265 @@ fn rounds<T: Copy + core::ops::Add<Output = T> + core::ops::Mul<Fp, Output = T>,
         }
     }
 }
+#[inline]
+fn external_block4_u128(a: u64, b: u64, c: u64, d: u64) -> [u128; 4] {
+    let a = u128::from(a);
+    let b = u128::from(b);
+    let c = u128::from(c);
+    let d = u128::from(d);
+    let ab = a + b;
+    let cd = c + d;
+    let sum = ab + cd;
+    [sum + b + ab, sum + b + c + c, sum + d + cd, sum + d + a + a]
+}
+
+#[cfg(feature = "prover")]
+#[inline]
+fn external_block4(a: Fp, b: Fp, c: Fp, d: Fp) -> [Fp; 4] {
+    let out = external_block4_u128(a.as_u64(), b.as_u64(), c.as_u64(), d.as_u64());
+    [
+        Fp::from_u128(out[0]),
+        Fp::from_u128(out[1]),
+        Fp::from_u128(out[2]),
+        Fp::from_u128(out[3]),
+    ]
+}
+
+#[inline]
+fn external16(s: &mut [Fp; 16]) {
+    let b0 = external_block4_u128(s[0].as_u64(), s[1].as_u64(), s[2].as_u64(), s[3].as_u64());
+    let b1 = external_block4_u128(s[4].as_u64(), s[5].as_u64(), s[6].as_u64(), s[7].as_u64());
+    let b2 = external_block4_u128(s[8].as_u64(), s[9].as_u64(), s[10].as_u64(), s[11].as_u64());
+    let b3 = external_block4_u128(
+        s[12].as_u64(),
+        s[13].as_u64(),
+        s[14].as_u64(),
+        s[15].as_u64(),
+    );
+    let sum = [
+        b0[0] + b1[0] + b2[0] + b3[0],
+        b0[1] + b1[1] + b2[1] + b3[1],
+        b0[2] + b1[2] + b2[2] + b3[2],
+        b0[3] + b1[3] + b2[3] + b3[3],
+    ];
+    for j in 0..4 {
+        s[j] = Fp::from_u128(b0[j] + sum[j]);
+        s[4 + j] = Fp::from_u128(b1[j] + sum[j]);
+        s[8 + j] = Fp::from_u128(b2[j] + sum[j]);
+        s[12 + j] = Fp::from_u128(b3[j] + sum[j]);
+    }
+}
+
+// In Goldilocks (p = 2^64 - 2^32 + 1), 2^-k = 2^(32-k) - 2^(64-k) mod p for 1 <= k <= 32.
+#[inline]
+fn div_pow2<const K: u32>(x: Fp) -> Fp {
+    let v = x.as_u64();
+    let mask = (1u64 << K) - 1;
+    let lo = v & mask;
+    let hi = v >> K;
+    Fp::from_u64(hi + (lo << (32 - K))) - Fp::from_u64(lo << (64 - K))
+}
+
+#[inline]
+fn neg_div_pow2<const K: u32>(x: Fp) -> Fp {
+    let v = x.as_u64();
+    let mask = (1u64 << K) - 1;
+    let lo = v & mask;
+    let hi = v >> K;
+    Fp::from_u64(lo << (64 - K)) - Fp::from_u64(hi + (lo << (32 - K)))
+}
+
+#[inline]
+fn internal16(s: &mut [Fp; 16]) {
+    let sum = Fp::from_u128(
+        u128::from(s[0].as_u64())
+            + u128::from(s[1].as_u64())
+            + u128::from(s[2].as_u64())
+            + u128::from(s[3].as_u64())
+            + u128::from(s[4].as_u64())
+            + u128::from(s[5].as_u64())
+            + u128::from(s[6].as_u64())
+            + u128::from(s[7].as_u64())
+            + u128::from(s[8].as_u64())
+            + u128::from(s[9].as_u64())
+            + u128::from(s[10].as_u64())
+            + u128::from(s[11].as_u64())
+            + u128::from(s[12].as_u64())
+            + u128::from(s[13].as_u64())
+            + u128::from(s[14].as_u64())
+            + u128::from(s[15].as_u64()),
+    );
+    // Exact DIAG_16 entries: [-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/8, 1/16, 1/32, -1/8, -1/16, -1/32, 2^-32].
+    let d0 = s[0].double();
+    s[0] = sum - d0;
+    s[1] += sum;
+    let d2 = s[2].double();
+    s[2] = sum + d2;
+    s[3] = sum + div_pow2::<1>(s[3]);
+    let s4 = s[4];
+    s[4] = sum + s4.double() + s4;
+    s[5] = sum + s[5].double().double();
+    s[6] = sum + neg_div_pow2::<1>(s[6]);
+    let s7 = s[7];
+    s[7] = sum - (s7.double() + s7);
+    s[8] = sum - s[8].double().double();
+    s[9] = sum + div_pow2::<3>(s[9]);
+    s[10] = sum + div_pow2::<4>(s[10]);
+    s[11] = sum + div_pow2::<5>(s[11]);
+    s[12] = sum + neg_div_pow2::<3>(s[12]);
+    s[13] = sum + neg_div_pow2::<4>(s[13]);
+    s[14] = sum + neg_div_pow2::<5>(s[14]);
+    s[15] = sum + div_pow2::<32>(s[15]);
+}
+
+#[inline]
+fn permute16_rounds(s: &mut [Fp; 16]) {
+    for r in 0..4 {
+        let base = r * 16;
+        for j in 0..16 {
+            s[j] = seventh(s[j], KEYS_16[base + j]);
+        }
+        external16(s);
+    }
+    for r in 0..PARTIAL {
+        s[0] = seventh(s[0], KEYS_16[64 + r]);
+        internal16(s);
+    }
+    for r in 0..4 {
+        let base = 64 + PARTIAL + r * 16;
+        for j in 0..16 {
+            s[j] = seventh(s[j], KEYS_16[base + j]);
+        }
+        external16(s);
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "Explicit lane index matches AoSoA state layout"
+)]
+fn external16_x4(s: &mut [[Fp; 4]; 16]) {
+    for l in 0..4 {
+        let b0 = external_block4_u128(
+            s[0][l].as_u64(),
+            s[1][l].as_u64(),
+            s[2][l].as_u64(),
+            s[3][l].as_u64(),
+        );
+        let b1 = external_block4_u128(
+            s[4][l].as_u64(),
+            s[5][l].as_u64(),
+            s[6][l].as_u64(),
+            s[7][l].as_u64(),
+        );
+        let b2 = external_block4_u128(
+            s[8][l].as_u64(),
+            s[9][l].as_u64(),
+            s[10][l].as_u64(),
+            s[11][l].as_u64(),
+        );
+        let b3 = external_block4_u128(
+            s[12][l].as_u64(),
+            s[13][l].as_u64(),
+            s[14][l].as_u64(),
+            s[15][l].as_u64(),
+        );
+        let sum = [
+            b0[0] + b1[0] + b2[0] + b3[0],
+            b0[1] + b1[1] + b2[1] + b3[1],
+            b0[2] + b1[2] + b2[2] + b3[2],
+            b0[3] + b1[3] + b2[3] + b3[3],
+        ];
+        for j in 0..4 {
+            s[j][l] = Fp::from_u128(b0[j] + sum[j]);
+            s[4 + j][l] = Fp::from_u128(b1[j] + sum[j]);
+            s[8 + j][l] = Fp::from_u128(b2[j] + sum[j]);
+            s[12 + j][l] = Fp::from_u128(b3[j] + sum[j]);
+        }
+    }
+}
+
+#[inline]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "Explicit lane index matches AoSoA state layout"
+)]
+fn internal16_x4(s: &mut [[Fp; 4]; 16]) {
+    for l in 0..4 {
+        let sum = Fp::from_u128(
+            u128::from(s[0][l].as_u64())
+                + u128::from(s[1][l].as_u64())
+                + u128::from(s[2][l].as_u64())
+                + u128::from(s[3][l].as_u64())
+                + u128::from(s[4][l].as_u64())
+                + u128::from(s[5][l].as_u64())
+                + u128::from(s[6][l].as_u64())
+                + u128::from(s[7][l].as_u64())
+                + u128::from(s[8][l].as_u64())
+                + u128::from(s[9][l].as_u64())
+                + u128::from(s[10][l].as_u64())
+                + u128::from(s[11][l].as_u64())
+                + u128::from(s[12][l].as_u64())
+                + u128::from(s[13][l].as_u64())
+                + u128::from(s[14][l].as_u64())
+                + u128::from(s[15][l].as_u64()),
+        );
+        let d0 = s[0][l].double();
+        s[0][l] = sum - d0;
+        s[1][l] += sum;
+        let d2 = s[2][l].double();
+        s[2][l] = sum + d2;
+        s[3][l] = sum + div_pow2::<1>(s[3][l]);
+        let s4 = s[4][l];
+        s[4][l] = sum + s4.double() + s4;
+        s[5][l] = sum + s[5][l].double().double();
+        s[6][l] = sum + neg_div_pow2::<1>(s[6][l]);
+        let s7 = s[7][l];
+        s[7][l] = sum - (s7.double() + s7);
+        s[8][l] = sum - s[8][l].double().double();
+        s[9][l] = sum + div_pow2::<3>(s[9][l]);
+        s[10][l] = sum + div_pow2::<4>(s[10][l]);
+        s[11][l] = sum + div_pow2::<5>(s[11][l]);
+        s[12][l] = sum + neg_div_pow2::<3>(s[12][l]);
+        s[13][l] = sum + neg_div_pow2::<4>(s[13][l]);
+        s[14][l] = sum + neg_div_pow2::<5>(s[14][l]);
+        s[15][l] = sum + div_pow2::<32>(s[15][l]);
+    }
+}
+
+#[inline]
+fn permute16_x4_rounds(s: &mut [[Fp; 4]; 16]) {
+    for r in 0..4 {
+        let base = r * 16;
+        for (j, row) in s.iter_mut().enumerate() {
+            let k = KEYS_16[base + j];
+            for x in row.iter_mut() {
+                *x = seventh(*x, k);
+            }
+        }
+        external16_x4(s);
+    }
+    for r in 0..PARTIAL {
+        let k = KEYS_16[64 + r];
+        for x in &mut s[0] {
+            *x = seventh(*x, k);
+        }
+        internal16_x4(s);
+    }
+    for r in 0..4 {
+        let base = 64 + PARTIAL + r * 16;
+        for (j, row) in s.iter_mut().enumerate() {
+            let k = KEYS_16[base + j];
+            for x in row.iter_mut() {
+                *x = seventh(*x, k);
+            }
+        }
+        external16_x4(s);
+    }
+}
+
+#[inline]
 fn seventh(x: Fp, k: Fp) -> Fp {
     let a = x + k;
     let b = a.square();
@@ -67,10 +326,20 @@ fn seventh(x: Fp, k: Fp) -> Fp {
 }
 impl Poseidon2 {
     /// Stage A permutation.
+    #[inline]
     pub fn permute(s: &mut [Fp; 16]) {
         #[cfg(feature = "metrics")]
         PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(1));
-        Self::rounds(s, seventh);
+        external16(s);
+        permute16_rounds(s);
+    }
+    /// Four independent Stage A permutations interleaved to hide S-box latency.
+    #[inline]
+    pub fn permute_x4(s: &mut [[Fp; 4]; 16]) {
+        #[cfg(feature = "metrics")]
+        PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(4));
+        external16_x4(s);
+        permute16_x4_rounds(s);
     }
     /// Application permutation with eight rate lanes.
     pub fn permute12(s: &mut [Fp; 12]) {
@@ -290,21 +559,82 @@ impl Coins for StageATranscript {
     }
     #[cfg(feature = "prover")]
     fn grind(&mut self, _: u32, bits: u32) -> Result<u64> {
+        use core::sync::atomic::{AtomicU64, Ordering};
         use rayon::prelude::*;
+        const CHUNK: u64 = 262_144;
+        const SUB: u64 = 4_096;
         if bits > 63 {
             return Err(TranscriptError::InvalidDifficulty);
         }
+        // Precompute the MDS image of the constant capacity block.
+        let c = external_block4(
+            self.state[12],
+            self.state[13],
+            self.state[14],
+            self.state[15],
+        );
         let mut lo = 0u64;
-        while lo < MODULUS - 262_144 {
-            let hi = lo + 262_143;
-            if let Some((n, state)) = (lo..=hi)
-                .into_par_iter()
-                .find_map_any(|n| self.trial(n, bits).map(|s| (n, s)))
+        while lo < MODULUS - CHUNK {
+            let best = AtomicU64::new(u64::MAX);
+            (0..CHUNK / SUB).into_par_iter().for_each(|sub| {
+                let start = lo + sub * SUB;
+                if start >= best.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut n = start;
+                let end = start + SUB;
+                while n < end {
+                    if n >= best.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut st = [[Fp::ZERO; 4]; 16];
+                    #[allow(
+                        clippy::needless_range_loop,
+                        reason = "Write four nonce states across 16 AoSoA lanes"
+                    )]
+                    for l in 0..4 {
+                        let a = Fp::from_u64(n + l as u64);
+                        let a2 = a + a;
+                        let a3 = a2 + a;
+                        let col0 = a2 + c[0];
+                        let col1 = a + c[1];
+                        let col2 = a + c[2];
+                        let col3 = a3 + c[3];
+                        st[0][l] = a2 + col0;
+                        st[1][l] = a + col1;
+                        st[2][l] = a + col2;
+                        st[3][l] = a3 + col3;
+                        st[4][l] = col0;
+                        st[5][l] = col1;
+                        st[6][l] = col2;
+                        st[7][l] = col3;
+                        st[8][l] = col0;
+                        st[9][l] = col1;
+                        st[10][l] = col2;
+                        st[11][l] = col3;
+                        st[12][l] = c[0] + col0;
+                        st[13][l] = c[1] + col1;
+                        st[14][l] = c[2] + col2;
+                        st[15][l] = c[3] + col3;
+                    }
+                    permute16_x4_rounds(&mut st);
+                    for (l, &word) in st[0].iter().enumerate() {
+                        if meets_work(word, bits) {
+                            best.fetch_min(n + l as u64, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    n += 4;
+                }
+            });
+            let found = best.load(Ordering::Relaxed);
+            if found != u64::MAX
+                && let Some(state) = self.trial(found, bits)
             {
                 *self = state;
-                return Ok(n);
+                return Ok(found);
             }
-            lo = hi + 1;
+            lo += CHUNK;
         }
         Err(TranscriptError::NonceExhausted)
     }

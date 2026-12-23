@@ -123,9 +123,9 @@ Both use the production schedules. Gas figures use the checked-in proofs.
 | Projection data pages | 3 | 0 | 3 | 0 |
 | L1 proof B | 47,360 | 42,032 | 47,744 | 41,944 |
 | Composed JBR bits | 128.602930 | 129.151634 | 128.204018 | 128.445877 |
-| Prove s, Stage A + Stage B | 119.652 + 46.548 | 16.682 + 11.780 | 174.199 + 59.150 | 55.299 + 17.242 |
-| Peak RSS B | 2,350,940,160 | 856,047,616 | 2,463,678,464 | 2,069,168,128 |
-| Rust verification ms | 0.487 | 0.930 | 0.525 | 1.067 |
+| Prove s, Stage A + Stage B | 119.652 + 46.548 | 6.125 + 4.975 | 174.199 + 59.150 | 19.973 + 6.410 |
+| Peak RSS B | 2,350,940,160 | 859,553,792 | 2,463,678,464 | 858,439,680 |
+| Rust verification ms | 0.487 | 0.768 | 0.525 | 0.911 |
 | Tarn core execution gas, revm | 4,715,181 | 3,446,118 | 5,152,317 | 3,704,069 |
 | Tarn Foundry verify gas | 4,785,937 | 3,489,839 | 5,243,421 | 3,747,661 |
 | Tarn Osaka receipt gas | 5,594,069 | 4,152,731 | 6,059,100 | 4,409,305 |
@@ -137,7 +137,7 @@ Both use the production schedules. Gas figures use the checked-in proofs.
 | Glamsterdam floor at 64 gas/B | 3,062,536 | 2,722,568 | 3,087,112 | 2,716,424 |
 
 Tarn core gas falls by 26.9% and 28.1%, and the cold Foundry call by
-27.1% and 28.5%. Proving is 5.84 and 3.22 times faster than S3. The
+27.1% and 28.5%. Proving is 15.0 and 8.8 times faster than S3. The
 proofs are 5,328 and 5,800 bytes smaller and the composed bounds stay
 above 128 bits. Two numbers got worse. Rust verification is about twice
 as slow, and the Solidity reference costs 28.5% and 30.5% more gas. The

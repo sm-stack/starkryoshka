@@ -150,6 +150,172 @@ pub fn coset_intt_in_place<S: CosetShift, T: Coefficient + core::ops::MulAssign<
     Ok(())
 }
 
+/// Precomputed twiddle tables for repeated forward DIF transforms of one size.
+#[cfg(feature = "alloc")]
+pub struct DifPlan {
+    log_n: u32,
+    // Stage `half` (for half = n/2, n/4, ..., 1) occupies `twiddles[half..2*half]`.
+    twiddles: alloc::vec::Vec<Fp>,
+}
+
+#[cfg(feature = "alloc")]
+impl DifPlan {
+    /// Precompute forward two-adic twiddles for length `2^log_n`.
+    ///
+    /// # Errors
+    /// Returns [`FieldError::InvalidDomainSize`] for invalid sizes or
+    /// [`FieldError::AllocationFailed`] if allocation fails.
+    pub fn new(log_n: u32) -> Result<Self, FieldError> {
+        if log_n > TWO_ADICITY {
+            return Err(FieldError::InvalidDomainSize);
+        }
+        let n = 1usize
+            .checked_shl(log_n)
+            .ok_or(FieldError::InvalidDomainSize)?;
+        let mut twiddles = alloc::vec::Vec::new();
+        twiddles
+            .try_reserve_exact(n)
+            .map_err(|_| FieldError::AllocationFailed)?;
+        twiddles.resize(n, Fp::ONE);
+        if n >= 2 {
+            let root = Fp::two_adic_root_of_unity(log_n)?;
+            let top = n / 2;
+            let mut acc = Fp::ONE;
+            for slot in &mut twiddles[top..n] {
+                *slot = acc;
+                acc *= root;
+            }
+            let mut half = top / 2;
+            while half >= 1 {
+                for j in 0..half {
+                    twiddles[half + j] = twiddles[2 * half + 2 * j];
+                }
+                half /= 2;
+            }
+        }
+        Ok(Self { log_n, twiddles })
+    }
+
+    #[inline]
+    fn butterfly_stage<T: Coefficient>(values: &mut [T], tw: &[Fp], width: usize) {
+        let half = width / 2;
+        if half == 1 {
+            for pair in values.as_chunks_mut::<2>().0 {
+                let diff = pair[0] - pair[1];
+                pair[0] += pair[1];
+                pair[1] = diff;
+            }
+            return;
+        }
+        if half == 2 {
+            let w = tw[1];
+            for quad in values.as_chunks_mut::<4>().0 {
+                let d0 = quad[0] - quad[2];
+                let d1 = quad[1] - quad[3];
+                quad[0] += quad[2];
+                quad[1] += quad[3];
+                quad[2] = d0;
+                quad[3] = d1 * w;
+            }
+            return;
+        }
+        for block in values.chunks_exact_mut(width) {
+            let (lo, hi) = block.split_at_mut(half);
+            for ((lo4, hi4), tw4) in lo
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(hi.as_chunks_mut::<4>().0.iter_mut())
+                .zip(tw.as_chunks::<4>().0.iter())
+            {
+                for k in 0..4 {
+                    let diff = lo4[k] - hi4[k];
+                    lo4[k] += hi4[k];
+                    hi4[k] = diff * tw4[k];
+                }
+            }
+        }
+    }
+
+    /// Forward DIF transform leaving outputs in bit-reversed order.
+    ///
+    /// # Errors
+    /// Returns [`FieldError::InvalidDomainSize`] if `values.len() != 2^log_n`.
+    pub fn transform_bit_reversed<T: Coefficient>(
+        &self,
+        values: &mut [T],
+    ) -> Result<(), FieldError> {
+        const L1_BLOCK: usize = 4096;
+        let n = 1usize << self.log_n;
+        if values.len() != n {
+            return Err(FieldError::InvalidDomainSize);
+        }
+        if self.log_n == 0 {
+            return Ok(());
+        }
+        let mut width = n;
+        while width > L1_BLOCK {
+            let half = width / 2;
+            Self::butterfly_stage(values, &self.twiddles[half..2 * half], width);
+            width = half;
+        }
+        let block_len = width;
+        for chunk in values.chunks_exact_mut(block_len) {
+            let mut w = block_len;
+            while w > 1 {
+                let half = w / 2;
+                Self::butterfly_stage(chunk, &self.twiddles[half..2 * half], w);
+                w = half;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `src` into `dst` scaled by powers of `shift`, then apply the
+    /// forward DIF transform without the final bit-reversal permutation.
+    ///
+    /// # Errors
+    /// Returns [`FieldError::InvalidDomainSize`] for mismatched lengths.
+    pub fn coset_scale_and_transform_bit_reversed<T: Coefficient>(
+        &self,
+        src: &[T],
+        dst: &mut [T],
+        shift: Fp,
+    ) -> Result<(), FieldError> {
+        let n = 1usize << self.log_n;
+        if src.len() != n || dst.len() != n {
+            return Err(FieldError::InvalidDomainSize);
+        }
+        if shift == Fp::ONE {
+            dst.copy_from_slice(src);
+        } else if n >= 8 {
+            let mut p = [Fp::ONE; 8];
+            for k in 1..8 {
+                p[k] = p[k - 1] * shift;
+            }
+            let step = p[7] * shift;
+            for (d, s) in dst
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<8>().0)
+            {
+                for k in 0..8 {
+                    d[k] = s[k] * p[k];
+                    p[k] *= step;
+                }
+            }
+        } else {
+            let mut power = Fp::ONE;
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s * power;
+                power *= shift;
+            }
+        }
+        self.transform_bit_reversed(dst)
+    }
+}
+
 /// Interpolate evaluations on H and evaluate on a shifted domain enlarged
 /// by a factor of 2^`log_blowup`. The input is left unchanged.
 ///

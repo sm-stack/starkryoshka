@@ -34,6 +34,10 @@ pub fn evaluate<T: Copy + Into<Ef>>(table: &[T], point: &[Ef]) -> Result<Ef> {
 trait Scalar: starkryoshka_field::Coefficient + Sync + Send + core::ops::Add<Output = Self> {}
 impl Scalar for Fp {}
 impl Scalar for Ef {}
+#[expect(
+    clippy::too_many_lines,
+    reason = "Batched coset NTT and grouped leaf/parent hashing share per-thread buffers"
+)]
 fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     p: WhirParams,
     i: usize,
@@ -42,45 +46,189 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
 ) -> Result<H::Tree> {
     let size = 1usize.checked_shl(p.domain(i)).ok_or(Error::Params)?;
     let rate = size / table.len();
-    let width = 1 << p.k(i);
+    let k = p.k(i);
+    let width = 1usize << k;
     let rows = table.len() / width;
+    let log_n = table.len().trailing_zeros();
+    let row_bits = log_n - k;
     let groups = rate / COLUMNS;
     let omega = root(p.domain(i))?;
+    let plan = starkryoshka_field::DifPlan::new(log_n).map_err(|_| Error::Params)?;
+    // Apply the shared COSET_SHIFT once to `table` instead of once per coset.
+    let mut base_table = table.to_vec();
+    if base_table.len() >= 8 {
+        let mut pows = [Fp::ONE; 8];
+        for j in 1..8 {
+            pows[j] = pows[j - 1] * Fp::COSET_SHIFT;
+        }
+        let step = pows[7] * Fp::COSET_SHIFT;
+        for chunk in base_table.as_chunks_mut::<8>().0 {
+            for j in 0..8 {
+                chunk[j] *= pows[j];
+                pows[j] *= step;
+            }
+        }
+    } else {
+        let mut power = Fp::ONE;
+        for v in &mut base_table {
+            *v *= power;
+            power *= Fp::COSET_SHIFT;
+        }
+    }
+    let mut rev_width = [0usize; super::MAX_BLOCK];
+    for (l, slot) in rev_width.iter_mut().take(width).enumerate() {
+        *slot = if k == 0 {
+            0
+        } else {
+            l.reverse_bits() >> (usize::BITS - k)
+        };
+    }
     let mut columns = vec![H::Digest::default(); rows * groups];
+    let algebraic_group = COLUMNS == 4 && H::ALGEBRAIC;
+    let binary_group = COLUMNS == 4 && !H::ALGEBRAIC;
     columns.par_chunks_mut(rows).enumerate().try_for_each_init(
         || {
             (
                 vec![T::default(); table.len()],
-                vec![H::Digest::default(); if COLUMNS == 4 { rows } else { 0 }],
+                vec![H::Digest::default(); if binary_group { rows } else { 0 }],
+                vec![[H::Digest::default(); 4]; if algebraic_group { rows } else { 0 }],
             )
         },
-        |(values, left), (group, roots)| -> Result<()> {
-            let mut payload = [T::default(); super::MAX_BLOCK];
+        |(values, left, children), (group, roots)| -> Result<()> {
+            let mut payloads = [[T::default(); super::MAX_BLOCK]; 4];
+            let mut col_shift = omega.pow_u64((group * COLUMNS) as u64);
+            let row_of = |chunk_idx: usize| {
+                if row_bits == 0 {
+                    0
+                } else {
+                    chunk_idx.reverse_bits() >> (usize::BITS - row_bits)
+                }
+            };
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "offset indexes column shifts and child slots inside the grouped batch"
+            )]
             for offset in 0..COLUMNS {
                 let col = group * COLUMNS + offset;
-                values.copy_from_slice(table);
-                starkryoshka_field::coset_ntt_in_place(
-                    values,
-                    Fp::COSET_SHIFT * omega.pow_u64(col as u64),
-                )
-                .map_err(|_| Error::Params)?;
-                for row in 0..rows {
-                    for l in 0..width {
-                        payload[l] = values[row + l * rows];
-                    }
-                    let leaf = H::leaf(id, (row * rate + col) as u64, &payload[..width])?;
-                    if COLUMNS == 1 {
-                        roots[row] = leaf;
-                    } else if offset % 2 == 0 {
-                        left[row] = leaf;
-                    } else {
-                        let depth = p.height(i) - 1;
-                        let pair = H::parent(id, depth, left[row], leaf)?;
-                        roots[row] = if offset == 1 {
-                            pair
+                plan.coset_scale_and_transform_bit_reversed(&base_table, values, col_shift)
+                    .map_err(|_| Error::Params)?;
+                col_shift *= omega;
+                // In bit-reversed DIF output, natural index `row + l * rows` sits
+                // at `bitrev(row) * width + bitrev(l)`, so each leaf is contiguous.
+                if rows >= 4 {
+                    for (batch_idx, batch) in values.chunks_exact(4 * width).enumerate() {
+                        let base_chunk = 4 * batch_idx;
+                        let r = [
+                            row_of(base_chunk),
+                            row_of(base_chunk + 1),
+                            row_of(base_chunk + 2),
+                            row_of(base_chunk + 3),
+                        ];
+                        for lane in 0..4 {
+                            let chunk = &batch[lane * width..(lane + 1) * width];
+                            for l in 0..width {
+                                payloads[lane][l] = chunk[rev_width[l]];
+                            }
+                        }
+                        let indices = [
+                            (r[0] * rate + col) as u64,
+                            (r[1] * rate + col) as u64,
+                            (r[2] * rate + col) as u64,
+                            (r[3] * rate + col) as u64,
+                        ];
+                        let digests = H::leaf_x4(
+                            id,
+                            indices,
+                            [
+                                &payloads[0][..width],
+                                &payloads[1][..width],
+                                &payloads[2][..width],
+                                &payloads[3][..width],
+                            ],
+                        )?;
+                        if COLUMNS == 1 {
+                            for lane in 0..4 {
+                                roots[r[lane]] = digests[lane];
+                            }
+                        } else if algebraic_group {
+                            for lane in 0..4 {
+                                children[r[lane]][offset] = digests[lane];
+                            }
+                        } else if offset % 2 == 0 {
+                            for lane in 0..4 {
+                                left[r[lane]] = digests[lane];
+                            }
                         } else {
-                            H::parent(id, depth - 1, roots[row], pair)?
-                        };
+                            let depth = p.height(i) - 1;
+                            let pairs = H::parent_x4(
+                                id,
+                                depth,
+                                [
+                                    (left[r[0]], digests[0]),
+                                    (left[r[1]], digests[1]),
+                                    (left[r[2]], digests[2]),
+                                    (left[r[3]], digests[3]),
+                                ],
+                            )?;
+                            if offset == 1 {
+                                for lane in 0..4 {
+                                    roots[r[lane]] = pairs[lane];
+                                }
+                            } else {
+                                let grand = H::parent_x4(
+                                    id,
+                                    depth - 1,
+                                    [
+                                        (roots[r[0]], pairs[0]),
+                                        (roots[r[1]], pairs[1]),
+                                        (roots[r[2]], pairs[2]),
+                                        (roots[r[3]], pairs[3]),
+                                    ],
+                                )?;
+                                for lane in 0..4 {
+                                    roots[r[lane]] = grand[lane];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (chunk_idx, chunk) in values.chunks_exact(width).enumerate() {
+                        let row = row_of(chunk_idx);
+                        for l in 0..width {
+                            payloads[0][l] = chunk[rev_width[l]];
+                        }
+                        let leaf = H::leaf(id, (row * rate + col) as u64, &payloads[0][..width])?;
+                        if COLUMNS == 1 {
+                            roots[row] = leaf;
+                        } else if algebraic_group {
+                            children[row][offset] = leaf;
+                        } else if offset % 2 == 0 {
+                            left[row] = leaf;
+                        } else {
+                            let depth = p.height(i) - 1;
+                            let pair = H::parent(id, depth, left[row], leaf)?;
+                            roots[row] = if offset == 1 {
+                                pair
+                            } else {
+                                H::parent(id, depth - 1, roots[row], pair)?
+                            };
+                        }
+                    }
+                }
+            }
+            if algebraic_group {
+                if rows >= 4 {
+                    for (dst, src) in roots
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(children.as_chunks::<4>().0)
+                    {
+                        *dst = H::parent4_x4(*src)?;
+                    }
+                } else {
+                    for (dst, &src) in roots.iter_mut().zip(children.iter()) {
+                        *dst = H::parent4(src)?;
                     }
                 }
             }
@@ -119,6 +267,7 @@ fn row_at<T: Scalar>(
 enum Storage {
     Full,
     Pruned,
+    Pruned4,
     #[cfg(test)]
     Dense,
 }
@@ -132,7 +281,7 @@ impl<H: Backend, T: Scalar> Oracle<H, T> {
     fn new(p: WhirParams, i: usize, id: u8, table: Vec<T>, storage: Storage) -> Result<Self> {
         let tree = match storage {
             Storage::Full => commit::<H, T, 1>(p, i, id, &table)?,
-            Storage::Pruned => commit::<H, T, 4>(p, i, id, &table)?,
+            Storage::Pruned | Storage::Pruned4 => commit::<H, T, 4>(p, i, id, &table)?,
             #[cfg(test)]
             Storage::Dense => dense::<H, T>(p, i, &table)?,
         };
@@ -160,10 +309,25 @@ impl<H: Backend, T: Scalar> Oracle<H, T> {
                 }
             }
         }
+        let id = tree_id(i);
+        if matches!(self.storage, Storage::Pruned4) {
+            let mut parents = Vec::new();
+            for group in indices.chunk_by(|a, b| a / 4 == b / 4) {
+                let parent = group[0] / 4;
+                parents.push(parent);
+                for child in 4 * parent..4 * parent + 4 {
+                    if !group.contains(&child) {
+                        row_at(&self.table, p, i, child, row)?;
+                        let digest = H::leaf(id, child, row)?;
+                        H::write_root(out, digest);
+                    }
+                }
+            }
+            return H::open(&self.tree, &parents, stop, out);
+        }
         if !matches!(self.storage, Storage::Pruned) {
             return H::open(&self.tree, indices, stop, out);
         }
-        let id = tree_id(i);
         let mut leaf = |index| {
             row_at(&self.table, p, i, index, row)?;
             H::leaf(id, index, row)
@@ -291,9 +455,12 @@ impl<'a, H: Backend> Committed<'a, H> {
         } else {
             witness.to_vec()
         };
-        // For binary single-tree commitments, the expansion never decreases
-        // across rounds. At least four columns are needed at every level.
-        let storage = if !H::ALGEBRAIC
+        // For single-tree commitments, the expansion never decreases across rounds.
+        // At least four columns are needed at every level to collapse one quaternary
+        // level (algebraic) or two binary levels (Keccak) before transposing.
+        let storage = if H::ALGEBRAIC && params.batch_size == 1 && params.log_inv_rate >= 2 {
+            Storage::Pruned4
+        } else if !H::ALGEBRAIC
             && params.batch_size == 1
             && params.domain(0) >= 24
             && params.log_inv_rate >= 2

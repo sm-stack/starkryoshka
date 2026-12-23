@@ -37,7 +37,41 @@ pub trait Backend: Suite<Digest: Send + Sync> {
         values: &[T],
     ) -> Result<Self::Digest>;
     #[cfg(feature = "prover")]
+    fn leaf_x4<T: starkryoshka_field::Element>(
+        id: u8,
+        indices: [u64; 4],
+        values: [&[T]; 4],
+    ) -> Result<[Self::Digest; 4]> {
+        Ok([
+            Self::leaf(id, indices[0], values[0])?,
+            Self::leaf(id, indices[1], values[1])?,
+            Self::leaf(id, indices[2], values[2])?,
+            Self::leaf(id, indices[3], values[3])?,
+        ])
+    }
+    #[cfg(feature = "prover")]
     fn parent(_id: u8, _depth: u32, _l: Self::Digest, _r: Self::Digest) -> Result<Self::Digest> {
+        Err(Error::Params)
+    }
+    #[cfg(feature = "prover")]
+    fn parent_x4(
+        id: u8,
+        depth: u32,
+        pairs: [(Self::Digest, Self::Digest); 4],
+    ) -> Result<[Self::Digest; 4]> {
+        Ok([
+            Self::parent(id, depth, pairs[0].0, pairs[0].1)?,
+            Self::parent(id, depth, pairs[1].0, pairs[1].1)?,
+            Self::parent(id, depth, pairs[2].0, pairs[2].1)?,
+            Self::parent(id, depth, pairs[3].0, pairs[3].1)?,
+        ])
+    }
+    #[cfg(feature = "prover")]
+    fn parent4(_children: [Self::Digest; 4]) -> Result<Self::Digest> {
+        Err(Error::Params)
+    }
+    #[cfg(feature = "prover")]
+    fn parent4_x4(_children: [[Self::Digest; 4]; 4]) -> Result<[Self::Digest; 4]> {
         Err(Error::Params)
     }
     #[cfg(feature = "prover")]
@@ -129,8 +163,31 @@ impl<H: Hasher> Backend for H {
         )?)
     }
     #[cfg(feature = "prover")]
+    fn leaf_x4<T: starkryoshka_field::Element>(
+        id: u8,
+        indices: [u64; 4],
+        values: [&[T]; 4],
+    ) -> Result<[Digest; 4]> {
+        Ok(starkryoshka_merkle::hash_field_leaf_x4::<H, _>(
+            id, indices, values,
+        )?)
+    }
+    #[cfg(feature = "prover")]
     fn parent(id: u8, depth: u32, l: Digest, r: Digest) -> Result<Digest> {
         Ok(starkryoshka_merkle::hash_node::<H>(id, depth, &l, &r)?)
+    }
+    #[cfg(feature = "prover")]
+    fn parent_x4(id: u8, depth: u32, pairs: [(Digest, Digest); 4]) -> Result<[Digest; 4]> {
+        Ok(starkryoshka_merkle::hash_node_x4::<H>(
+            id,
+            depth,
+            [
+                (&pairs[0].0, &pairs[0].1),
+                (&pairs[1].0, &pairs[1].1),
+                (&pairs[2].0, &pairs[2].1),
+                (&pairs[3].0, &pairs[3].1),
+            ],
+        )?)
     }
     #[cfg(feature = "prover")]
     fn build(id: u8, leaves: Vec<Digest>) -> Result<Self::Tree> {
@@ -252,6 +309,22 @@ impl Backend for StageA {
         values: &[T],
     ) -> Result<Self::Digest> {
         Ok(quaternary::leaf(index, values)?)
+    }
+    #[cfg(feature = "prover")]
+    fn leaf_x4<T: starkryoshka_field::Element>(
+        _: u8,
+        indices: [u64; 4],
+        values: [&[T]; 4],
+    ) -> Result<[Self::Digest; 4]> {
+        Ok(quaternary::leaf_x4(indices, values)?)
+    }
+    #[cfg(feature = "prover")]
+    fn parent4(children: [Self::Digest; 4]) -> Result<Self::Digest> {
+        Ok(quaternary::node(children))
+    }
+    #[cfg(feature = "prover")]
+    fn parent4_x4(children: [[Self::Digest; 4]; 4]) -> Result<[Self::Digest; 4]> {
+        Ok(quaternary::node_x4(children))
     }
     #[cfg(feature = "prover")]
     fn build(_: u8, leaves: Vec<Self::Digest>) -> Result<Self::Tree> {

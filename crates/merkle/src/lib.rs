@@ -110,6 +110,22 @@ pub fn hash_field_leaf<H: Hasher, T: starkryoshka_field::Element>(
         .map_err(|_| MerkleError::FrameOverflow)
 }
 
+/// Hash four equal-length field leaves simultaneously.
+/// # Errors
+/// Rejects oversized indices and frames.
+pub fn hash_field_leaf_x4<H: Hasher, T: starkryoshka_field::Element>(
+    tree_id: u8,
+    indices: [u64; 4],
+    values: [&[T]; 4],
+) -> Result<[Digest; 4], MerkleError> {
+    for &index in &indices {
+        if index >= 1 << MAX_HEIGHT {
+            return Err(MerkleError::IndexOutOfBounds);
+        }
+    }
+    H::hash_field_leaves_x4(tree_id, indices, values).map_err(|_| MerkleError::FrameOverflow)
+}
+
 /// Hash an ordered pair at the absolute depth of the parent (root = 0).
 ///
 /// # Errors
@@ -125,6 +141,18 @@ pub fn hash_node<H: Hasher>(
         &[&[tree_id], &parent_depth.to_be_bytes(), left, right],
     )
     .map_err(|_| MerkleError::FrameOverflow)
+}
+
+/// Hash four ordered pairs at the same absolute parent depth simultaneously.
+///
+/// # Errors
+/// Returns an error if framing fails.
+pub fn hash_node_x4<H: Hasher>(
+    tree_id: u8,
+    parent_depth: u32,
+    pairs: [(&Digest, &Digest); 4],
+) -> Result<[Digest; 4], MerkleError> {
+    H::hash_nodes_x4(tree_id, parent_depth, pairs).map_err(|_| MerkleError::FrameOverflow)
 }
 
 fn validate_indices(height: u32, indices: &[u64]) -> Result<(), MerkleError> {

@@ -183,6 +183,24 @@ fn batch_boundaries() -> Result<(), FieldError> {
         let values = [Ef::ONE, -Ef::ONE];
         assert_eq!(Ef::batch_inv(&values)?, values);
         assert_eq!(Fp::batch_inv(&[Fp::TWO])?, [Fp::HALF]);
+        for log_n in [0u32, 2, 4, 8, 13] {
+            let n = 1usize << log_n;
+            let src: alloc::vec::Vec<Fp> = (0..n).map(|i| Fp::from_u64(i as u64 + 1)).collect();
+            let shift = Fp::from_u64(17);
+            let mut expected = src.clone();
+            crate::coset_ntt_in_place(&mut expected, shift)?;
+            let plan = crate::DifPlan::new(log_n)?;
+            let mut got = alloc::vec![Fp::ZERO; n];
+            plan.coset_scale_and_transform_bit_reversed(&src, &mut got, shift)?;
+            for (i, &want) in expected.iter().enumerate() {
+                let rev = if log_n == 0 {
+                    0
+                } else {
+                    i.reverse_bits() >> (usize::BITS - log_n)
+                };
+                assert_eq!(got[rev], want);
+            }
+        }
     }
     Ok(())
 }

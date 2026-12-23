@@ -5,30 +5,42 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 const EPSILON: u64 = 0xffff_ffff;
 impl Fp {
     /// Reduce a machine word.
+    #[inline]
     #[must_use]
     pub const fn from_u64(x: u64) -> Self {
         Self(if x >= MODULUS { x - MODULUS } else { x })
     }
     /// Canonical unsigned representative.
+    #[inline]
     #[must_use]
     pub const fn as_u64(self) -> u64 {
         self.0
     }
     /// Reduce a double-width product without division.
+    #[inline]
     #[must_use]
     #[allow(
         clippy::cast_possible_truncation,
         reason = "Extract the low word of the product"
     )]
-    pub fn from_u128(x: u128) -> Self {
+    pub const fn from_u128(x: u128) -> Self {
+        let lo = x as u64;
         let hi = (x >> 64) as u64;
-        let (lo, borrow) = (x as u64).overflowing_sub(hi >> 32);
-        let adjusted = lo - u64::from(borrow) * EPSILON;
-        Self::from_u64(adjusted) + Self((hi & EPSILON) * EPSILON)
+        let (mut t0, borrow) = lo.overflowing_sub(hi >> 32);
+        if borrow {
+            t0 = t0.wrapping_sub(EPSILON);
+        }
+        let t1 = (hi & EPSILON) * EPSILON;
+        let (mut res, carry) = t0.overflowing_add(t1);
+        if carry {
+            res = res.wrapping_add(EPSILON);
+        }
+        Self::from_u64(res)
     }
 }
 impl Add for Fp {
     type Output = Self;
+    #[inline]
     fn add(self, r: Self) -> Self {
         let (x, carry) = self.0.overflowing_add(r.0);
         if carry {
@@ -40,6 +52,7 @@ impl Add for Fp {
 }
 impl Sub for Fp {
     type Output = Self;
+    #[inline]
     fn sub(self, r: Self) -> Self {
         let (x, borrow) = self.0.overflowing_sub(r.0);
         Self(x - u64::from(borrow) * EPSILON)
@@ -47,24 +60,28 @@ impl Sub for Fp {
 }
 impl Mul for Fp {
     type Output = Self;
+    #[inline]
     fn mul(self, r: Self) -> Self {
         Self::from_u128(u128::from(self.0) * u128::from(r.0))
     }
 }
 impl Add for Ef {
     type Output = Self;
+    #[inline]
     fn add(self, r: Self) -> Self {
-        Self(core::array::from_fn(|i| self.0[i] + r.0[i]))
+        Self([self.0[0] + r.0[0], self.0[1] + r.0[1], self.0[2] + r.0[2]])
     }
 }
 impl Sub for Ef {
     type Output = Self;
+    #[inline]
     fn sub(self, r: Self) -> Self {
-        Self(core::array::from_fn(|i| self.0[i] - r.0[i]))
+        Self([self.0[0] - r.0[0], self.0[1] - r.0[1], self.0[2] - r.0[2]])
     }
 }
 impl Mul for Ef {
     type Output = Self;
+    #[inline]
     #[allow(
         clippy::many_single_char_names,
         reason = "Standard cubic coefficient notation"
@@ -80,12 +97,14 @@ impl Mul for Ef {
     }
 }
 impl From<Fp> for Ef {
+    #[inline]
     fn from(x: Fp) -> Self {
         Self::from_base(x)
     }
 }
 impl Add<Fp> for Ef {
     type Output = Self;
+    #[inline]
     fn add(mut self, r: Fp) -> Self {
         self.0[0] += r;
         self
@@ -93,6 +112,7 @@ impl Add<Fp> for Ef {
 }
 impl Sub<Fp> for Ef {
     type Output = Self;
+    #[inline]
     fn sub(mut self, r: Fp) -> Self {
         self.0[0] -= r;
         self
@@ -100,23 +120,27 @@ impl Sub<Fp> for Ef {
 }
 impl Mul<Fp> for Ef {
     type Output = Self;
+    #[inline]
     fn mul(self, r: Fp) -> Self {
-        Self(self.0.map(|x| x * r))
+        Self([self.0[0] * r, self.0[1] * r, self.0[2] * r])
     }
 }
 macro_rules! assign {
     ($t:ty,$r:ty) => {
         impl AddAssign<$r> for $t {
+            #[inline]
             fn add_assign(&mut self, r: $r) {
                 *self = *self + r;
             }
         }
         impl SubAssign<$r> for $t {
+            #[inline]
             fn sub_assign(&mut self, r: $r) {
                 *self = *self - r;
             }
         }
         impl MulAssign<$r> for $t {
+            #[inline]
             fn mul_assign(&mut self, r: $r) {
                 *self = *self * r;
             }
@@ -128,12 +152,14 @@ assign!(Ef, Ef);
 assign!(Ef, Fp);
 impl Neg for Fp {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         Self::ZERO - self
     }
 }
 impl Neg for Ef {
     type Output = Self;
+    #[inline]
     fn neg(self) -> Self {
         Self::ZERO - self
     }

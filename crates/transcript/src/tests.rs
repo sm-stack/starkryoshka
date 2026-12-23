@@ -300,3 +300,73 @@ fn algebraic_frames() -> Result<(), Error> {
     assert_ne!(a.state(), other.state());
     Ok(())
 }
+
+#[test]
+fn batched_keccak_and_poseidon2_match_scalar() -> Result<(), Error> {
+    use crate::poseidon2::Poseidon2;
+    let pairs: [(Digest, Digest); 4] = core::array::from_fn(|i| {
+        let mut l = [0u8; 32];
+        let mut r = [0u8; 32];
+        l[0] = u8::try_from(i + 1).unwrap_or(1);
+        r[31] = u8::try_from((i + 1) * 7).unwrap_or(7);
+        (l, r)
+    });
+    let fast_nodes = K::hash_nodes_x4(
+        2,
+        11,
+        [
+            (&pairs[0].0, &pairs[0].1),
+            (&pairs[1].0, &pairs[1].1),
+            (&pairs[2].0, &pairs[2].1),
+            (&pairs[3].0, &pairs[3].1),
+        ],
+    )?;
+    for (i, &(l, r)) in pairs.iter().enumerate() {
+        let scalar = K::hash(Domain::Node, &[&[2], &11u32.to_be_bytes(), &l, &r])?;
+        assert_eq!(fast_nodes[i], scalar);
+    }
+    for len in [1usize, 13, 14, 15, 16, 32] {
+        let mut leaves = [[Fp::ZERO; 32]; 4];
+        for (l, row) in leaves.iter_mut().enumerate() {
+            for (k, slot) in row[..len].iter_mut().enumerate() {
+                *slot = Fp::from_u64((l * 100 + k + 1) as u64);
+            }
+        }
+        let indices = [10u64, 11, 12, 13];
+        let fast_leaves = K::hash_field_leaves_x4(
+            1,
+            indices,
+            [
+                &leaves[0][..len],
+                &leaves[1][..len],
+                &leaves[2][..len],
+                &leaves[3][..len],
+            ],
+        )?;
+        for i in 0..4 {
+            let scalar = K::hash_fields(
+                Domain::Leaf,
+                &[&[1], &indices[i].to_be_bytes()],
+                &leaves[i][..len],
+            )?;
+            assert_eq!(fast_leaves[i], scalar);
+        }
+    }
+    let mut s4 = [[Fp::ZERO; 4]; 16];
+    let mut s1 = [[Fp::ZERO; 16]; 4];
+    for l in 0..4 {
+        for j in 0..16 {
+            let v = Fp::from_u64((l * 17 + j + 3) as u64);
+            s4[j][l] = v;
+            s1[l][j] = v;
+        }
+        Poseidon2::permute(&mut s1[l]);
+    }
+    Poseidon2::permute_x4(&mut s4);
+    for l in 0..4 {
+        for j in 0..16 {
+            assert_eq!(s4[j][l], s1[l][j]);
+        }
+    }
+    Ok(())
+}

@@ -67,6 +67,43 @@ pub fn leaf<T: Element>(index: u64, values: &[T]) -> Result<Digest> {
     Ok(core::array::from_fn(|i| s[i] + digest[i]))
 }
 
+/// Hash four equal-length field payloads simultaneously in four-wide lanes.
+/// # Errors
+/// Rejects oversized indices, empty payloads or mismatched lengths.
+pub fn leaf_x4<T: Element>(indices: [u64; 4], values: [&[T]; 4]) -> Result<[Digest; 4]> {
+    for &index in &indices {
+        if index >= 1 << 32 {
+            return Err(Error::IndexOutOfBounds);
+        }
+    }
+    let len = values[0].len();
+    if len == 0 || values.iter().any(|v| v.len() != len) {
+        return Err(Error::FrameOverflow);
+    }
+    let lanes = len.checked_mul(T::DEGREE).ok_or(Error::FrameOverflow)?;
+    let blocks = lanes.div_ceil(12);
+    #[cfg(feature = "metrics")]
+    LEAVES.set(LEAVES.get().wrapping_add((4 * blocks) as u64));
+    let mut s = [[Fp::ZERO; 4]; 16];
+    for i in 0..4 {
+        s[12 + i] = [LEAF[i]; 4];
+    }
+    let mut iters = values.map(|v| v.iter().flat_map(Element::coefficients));
+    let mut digest = [[Fp::ZERO; 4]; 4];
+    for _ in 0..blocks {
+        for slot in &mut s[..12] {
+            for l in 0..4 {
+                slot[l] = iters[l].next().copied().unwrap_or_default();
+            }
+        }
+        digest.copy_from_slice(&s[..4]);
+        Poseidon2::permute_x4(&mut s);
+    }
+    Ok(core::array::from_fn(|l| {
+        core::array::from_fn(|i| s[i][l] + digest[i][l])
+    }))
+}
+
 /// Compress four ordered digests in one permutation.
 #[must_use]
 pub fn node(children: [Digest; 4]) -> Digest {
@@ -76,6 +113,19 @@ pub fn node(children: [Digest; 4]) -> Digest {
     s[15] += NODE;
     Poseidon2::permute(&mut s);
     core::array::from_fn(|i| s[i] + children[0][i])
+}
+
+/// Compress four independent quaternary parent nodes simultaneously.
+#[must_use]
+pub fn node_x4(children: [[Digest; 4]; 4]) -> [Digest; 4] {
+    #[cfg(feature = "metrics")]
+    PARENTS.set(PARENTS.get().wrapping_add(4));
+    let mut s = core::array::from_fn(|i| core::array::from_fn(|l| children[l][i / 4][i % 4]));
+    for x in &mut s[15] {
+        *x += NODE;
+    }
+    Poseidon2::permute_x4(&mut s);
+    core::array::from_fn(|l| core::array::from_fn(|i| s[i][l] + children[l][0][i]))
 }
 
 /// One slot per opened leaf.
@@ -210,13 +260,24 @@ impl Poseidon2Merkle4 {
         let mut levels = vec![leaves];
         for _ in 0..bits / 2 {
             let prev = levels.last().ok_or(Error::InvalidTreeSize)?;
-            levels.push(
+            let next = if prev.len() >= 16 {
+                prev.as_chunks::<16>()
+                    .0
+                    .par_iter()
+                    .flat_map_iter(|chunk| {
+                        let groups =
+                            core::array::from_fn(|l| core::array::from_fn(|c| chunk[4 * l + c]));
+                        node_x4(groups)
+                    })
+                    .collect()
+            } else {
                 prev.as_chunks::<4>()
                     .0
                     .par_iter()
                     .map(|&g| node(g))
-                    .collect(),
-            );
+                    .collect()
+            };
+            levels.push(next);
         }
         Ok(Self(levels))
     }

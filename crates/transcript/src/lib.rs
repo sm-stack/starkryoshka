@@ -1,6 +1,7 @@
 //! Shared hash interface for Fiat–Shamir, Merkle trees and WHIR.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+mod keccak_fast;
 pub mod poseidon2;
 pub mod protocol;
 use core::marker::PhantomData;
@@ -103,6 +104,86 @@ pub trait Hasher: Default {
         }
         Ok(h.finalize())
     }
+    /// Hash four Merkle internal nodes (`Domain::Node`) simultaneously.
+    ///
+    /// # Errors
+    /// Returns an error on frame length overflow.
+    fn hash_nodes_x4(
+        tree_id: u8,
+        parent_depth: u32,
+        pairs: [(&Digest, &Digest); 4],
+    ) -> Result<[Digest; 4], TranscriptError> {
+        let depth = parent_depth.to_be_bytes();
+        Ok([
+            Self::hash(Domain::Node, &[&[tree_id], &depth, pairs[0].0, pairs[0].1])?,
+            Self::hash(Domain::Node, &[&[tree_id], &depth, pairs[1].0, pairs[1].1])?,
+            Self::hash(Domain::Node, &[&[tree_id], &depth, pairs[2].0, pairs[2].1])?,
+            Self::hash(Domain::Node, &[&[tree_id], &depth, pairs[3].0, pairs[3].1])?,
+        ])
+    }
+
+    /// Hash four equal-length Merkle field leaves (`Domain::Leaf`) simultaneously.
+    ///
+    /// # Errors
+    /// Returns an error on frame length overflow.
+    fn hash_field_leaves_x4<T: Element>(
+        tree_id: u8,
+        indices: [u64; 4],
+        values: [&[T]; 4],
+    ) -> Result<[Digest; 4], TranscriptError> {
+        Ok([
+            Self::hash_fields(
+                Domain::Leaf,
+                &[&[tree_id], &indices[0].to_be_bytes()],
+                values[0],
+            )?,
+            Self::hash_fields(
+                Domain::Leaf,
+                &[&[tree_id], &indices[1].to_be_bytes()],
+                values[1],
+            )?,
+            Self::hash_fields(
+                Domain::Leaf,
+                &[&[tree_id], &indices[2].to_be_bytes()],
+                values[2],
+            )?,
+            Self::hash_fields(
+                Domain::Leaf,
+                &[&[tree_id], &indices[3].to_be_bytes()],
+                values[3],
+            )?,
+        ])
+    }
+
+    /// Search for the smallest valid proof-of-work nonce.
+    ///
+    /// # Errors
+    /// Rejects difficulty above 256 or exhaustion of the nonce space.
+    #[cfg(feature = "prover")]
+    fn grind_nonce(
+        state: &Digest,
+        round: u32,
+        pow_bits: u32,
+    ) -> Result<(u64, Digest), TranscriptError> {
+        if pow_bits > 256 {
+            return Err(TranscriptError::InvalidDifficulty);
+        }
+        let round_bytes = round.to_be_bytes();
+        for nonce in 0..=u64::MAX {
+            let digest = Self::hash(Domain::Grind, &[state, &round_bytes, &nonce.to_be_bytes()])?;
+            let mut leading = 0;
+            for byte in digest {
+                leading += byte.leading_zeros();
+                if byte != 0 {
+                    break;
+                }
+            }
+            if leading >= pow_bits {
+                return Ok((nonce, digest));
+            }
+        }
+        Err(TranscriptError::NonceExhausted)
+    }
 }
 
 /// Ethereum Keccak-256 with the original Keccak padding.
@@ -123,6 +204,31 @@ impl Hasher for Keccak256Hasher {
         let mut digest = [0; 32];
         self.0.finalize(&mut digest);
         digest
+    }
+
+    fn hash_nodes_x4(
+        tree_id: u8,
+        parent_depth: u32,
+        pairs: [(&Digest, &Digest); 4],
+    ) -> Result<[Digest; 4], TranscriptError> {
+        Ok(keccak_fast::hash_nodes_x4(tree_id, parent_depth, pairs))
+    }
+
+    fn hash_field_leaves_x4<T: Element>(
+        tree_id: u8,
+        indices: [u64; 4],
+        values: [&[T]; 4],
+    ) -> Result<[Digest; 4], TranscriptError> {
+        keccak_fast::hash_field_leaves_x4(tree_id, indices, values)
+    }
+
+    #[cfg(feature = "prover")]
+    fn grind_nonce(
+        state: &Digest,
+        round: u32,
+        pow_bits: u32,
+    ) -> Result<(u64, Digest), TranscriptError> {
+        keccak_fast::grind_keccak(state, round, pow_bits)
     }
 }
 
@@ -415,14 +521,9 @@ impl<H: Hasher> Transcript<H> {
     /// Rejects difficulty above 256 or exhaustion of the nonce space.
     #[cfg(feature = "prover")]
     pub fn grind(&mut self, round: u32, pow_bits: u32) -> Result<u64, TranscriptError> {
-        for nonce in 0..=u64::MAX {
-            match self.verify_grinding(round, pow_bits, nonce) {
-                Ok(()) => return Ok(nonce),
-                Err(TranscriptError::InvalidNonce) => (),
-                Err(error) => return Err(error),
-            }
-        }
-        Err(TranscriptError::NonceExhausted)
+        let (nonce, digest) = H::grind_nonce(&self.state, round, pow_bits)?;
+        self.state = digest;
+        Ok(nonce)
     }
 }
 

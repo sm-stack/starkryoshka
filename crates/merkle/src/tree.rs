@@ -90,6 +90,60 @@ impl<H: Hasher> MerkleTree<H> {
         for (i, node) in nodes[n..].iter_mut().enumerate() {
             *node = leaf(i)?;
         }
+        #[cfg(feature = "prover")]
+        {
+            use rayon::prelude::*;
+            for depth in (0..height).rev() {
+                let level_len = 1usize << depth;
+                let (upper, lower) = nodes.split_at_mut(2 * level_len);
+                let parents = &mut upper[level_len..];
+                let children = &lower[..2 * level_len];
+                if level_len >= 64 {
+                    parents
+                        .as_chunks_mut::<4>()
+                        .0
+                        .par_iter_mut()
+                        .zip(children.as_chunks::<8>().0.par_iter())
+                        .try_for_each(|(dst, src)| -> Result<(), MerkleError> {
+                            *dst = super::hash_node_x4::<H>(
+                                tree_id,
+                                depth,
+                                [
+                                    (&src[0], &src[1]),
+                                    (&src[2], &src[3]),
+                                    (&src[4], &src[5]),
+                                    (&src[6], &src[7]),
+                                ],
+                            )?;
+                            Ok(())
+                        })?;
+                } else if level_len >= 4 {
+                    for (dst, src) in parents
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(children.as_chunks::<8>().0.iter())
+                    {
+                        *dst = super::hash_node_x4::<H>(
+                            tree_id,
+                            depth,
+                            [
+                                (&src[0], &src[1]),
+                                (&src[2], &src[3]),
+                                (&src[4], &src[5]),
+                                (&src[6], &src[7]),
+                            ],
+                        )?;
+                    }
+                } else {
+                    for (j, dst) in parents.iter_mut().enumerate() {
+                        *dst =
+                            hash_node::<H>(tree_id, depth, &children[2 * j], &children[2 * j + 1])?;
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "prover"))]
         for i in (1..n).rev() {
             nodes[i] = hash_node::<H>(tree_id, i.ilog2(), &nodes[2 * i], &nodes[2 * i + 1])?;
         }

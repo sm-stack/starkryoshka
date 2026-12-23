@@ -153,6 +153,7 @@ macro_rules! common {
         }
         impl $t {
             /// Double this element.
+            #[inline]
             #[must_use]
             pub fn double(self) -> Self {
                 self + self
@@ -163,6 +164,7 @@ macro_rules! common {
             /// Multiplicative identity.
             pub const ONE: Self = $one;
             /// Square this element.
+            #[inline]
             #[must_use]
             pub fn square(self) -> Self {
                 self * self
