@@ -44,8 +44,8 @@ table! keys16 : Array Nat := #[
   0xfffffffeffffffff, 0x0000000000000001, 0x0000000000000002, 0x7fffffff80000001, 0x0000000000000003, 0x0000000000000004,
   0x7fffffff80000000, 0xfffffffefffffffe, 0xfffffffefffffffd, 0xdfffffff20000001, 0xefffffff10000001, 0xf7ffffff08000001,
   0x1fffffffe0000000, 0x0ffffffff0000000, 0x07fffffff8000000, 0xfffffffe00000002,
-  0xacea5b5d616fb832, 0x3b2b3c2b4f2f53f2, 0xded5b9614707f14f, 0x4f1ff7a843811958, 0x10d78dd8915a171d, 0xdc6a4282e77ccb69,
-  0x40ddb3e352584e41, 0x012b7598dcc1a3e4, 0x0af2c965392b3e84, 0xf4261b1e9e1b9d16, 0xdfa8c93ba46d2666, 0x795bcbc35bdd1e20]
+  0x58ed696667d2eba6, 0x8347d92ef3c6ab46, 0x6d2837e939e22dd4, 0x789b5f572fe90857, 0x10d78dd8915a171d, 0xdc6a4282e77ccb69,
+  0x9f1ea7f530f20849, 0xe7a28c0482c04bc5, 0x4e7c1b267af5d0c3, 0x68556a50c9cd1e80, 0xdfa8c93ba46d2666, 0x795bcbc35bdd1e20]
 
 @[internal] def key16 (i : Nat) : Pure Nat := fun _ => pure keys16[i % 178]!
 
@@ -457,7 +457,7 @@ def selectors (input : Array Nat) (mode : Nat) : Pure (Array Nat) := tarn_do
     let mut s := input
     for _ in [0:1] do
       s ← residues s mode
-    let rows := choose mode 0x7a978b7657644c419a 0x76a74a72071f47c134
+    let rows := choose mode 0x7d87ba7927914f119a 0x7cb7a977d77c4ac13a
     for i in [0:6] do
       let (a,b,c,e) ← prefixSums s ((rows >>> (12*i)) &&& 2047) (3 - i/3)
       s[C.pre (4*i)] := a
@@ -474,8 +474,8 @@ def selectors (input : Array Nat) (mode : Nat) : Pure (Array Nat) := tarn_do
     s[C.sel 6] := sub last (s[C.pre 6]+s[C.pre 7])
     s[C.sel 7] := sub s[C.pre 10] s[C.pre 6]
     for i in [0:2] do
-      s[C.sel (8+i)] := sub s[C.pre (16+4*i+mode)] s[C.pre (12+4*i+mode)]
-      s[C.sel (10+i)] := sub s[C.pre (17+4*i-mode)] s[C.pre (13+4*i-mode)]
+      s[C.sel (8+i)] := sub s[C.pre (17+4*i-mode)] s[C.pre (13+4*i-mode)]
+      s[C.sel (10+i)] := sub s[C.pre (16+4*i+mode)] s[C.pre (12+4*i+mode)]
     return s
 
 -- The fields of c which the constraints read.

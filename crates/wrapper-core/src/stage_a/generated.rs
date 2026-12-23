@@ -6,15 +6,15 @@ pub(crate) const NONZK: WhirParams<'static> = WhirParams {
     log_inv_rate: 11,
     folding_factors: &[5, 4],
     domain_shrink: &[1, 1],
-    num_queries: &[20, 15],
-    grinding_bits_queries: &[26, 24],
+    num_queries: &[21, 16],
+    grinding_bits_queries: &[18, 16],
     num_ood_samples: &[1],
     batch_size: 1,
     constraint_degree: 3,
     hash_size_bits: 256,
     wrap_mode: WrapMode::NonZk,
     frontier_depth: 0,
-    min_zk_blinding_dof: 1993,
+    min_zk_blinding_dof: 2073,
 };
 
 pub(crate) const ZK: WhirParams<'static> = WhirParams {
@@ -22,15 +22,15 @@ pub(crate) const ZK: WhirParams<'static> = WhirParams {
     log_inv_rate: 12,
     folding_factors: &[5, 4],
     domain_shrink: &[1, 1],
-    num_queries: &[18, 14],
-    grinding_bits_queries: &[26, 24],
+    num_queries: &[19, 14],
+    grinding_bits_queries: &[22, 22],
     num_ood_samples: &[1],
     batch_size: 1,
     constraint_degree: 3,
     hash_size_bits: 256,
     wrap_mode: WrapMode::Zk,
     frontier_depth: 0,
-    min_zk_blinding_dof: 2265,
+    min_zk_blinding_dof: 2297,
 };
 
 pub(crate) const OUTER: WhirParams<'static> = WhirParams {

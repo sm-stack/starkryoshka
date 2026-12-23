@@ -132,8 +132,8 @@ contract StageBClaims {
     function emit_(Gen memory g, L.Shape memory s, Publics memory p, bytes32 key, bytes32 output) private pure {
         uint256[8] memory words = toWords(key, output);
         uint256[4] memory capacity = s.zk == 0
-            ? [uint256(0xacea5b5d616fb832), 0x3b2b3c2b4f2f53f2, 0xded5b9614707f14f, 0x4f1ff7a843811958]
-            : [uint256(0x40ddb3e352584e41), 0x012b7598dcc1a3e4, 0x0af2c965392b3e84, 0xf4261b1e9e1b9d16];
+            ? [uint256(0x58ed696667d2eba6), 0x8347d92ef3c6ab46, 0x6d2837e939e22dd4, 0x789b5f572fe90857]
+            : [uint256(0x9f1ea7f530f20849), 0xe7a28c0482c04bc5, 0x4e7c1b267af5d0c3, 0x68556a50c9cd1e80];
         for (uint256 l = 1; l < 8; ++l) {
             pin(g, 0, UNIT, l, words[l] << 128);
         }

@@ -24,7 +24,7 @@ def start : Pure Nat := Pure.withCall <| tarn_do
     (0x722f76312f676f6c64696c6f636b73330000000200000000004100 ||| (mode <<< 48),5,27),
     (loadWord 100,0,32),(loadWord 132,0,32),
     (0x000000040000000c00000002050400000002120e000000021a18000000040000,0,32),
-    (choose mode 0x000c00000002120e000000021a1800000020 0x000b00000002140f000000021a1800000020,14,18),
+    (choose mode 0x000c00000002130e00000002161600000020 0x000b00000002151000000002121000000020,14,18),
     (loadWord proofAt,0,32)]
   return ← Pure.keccakPacked [(initHead,0,32),(initTail,21,11),(context,0,32),
     (32,28,4),(0,0,32),(0x0000000b73746167652d622f616972,17,15)]
@@ -55,10 +55,10 @@ def publics (input : Array Nat) (mode : Nat) : Pure (Array Nat) := Pure.withCall
       acc := acc ||| carry v ||| carry w
     s[C.ok] := clean acc
     -- Pinned constants of the statement and of the first chain row.
-    s[C.cap 0] := ofBase (choose mode 0x40ddb3e352584e41 0xacea5b5d616fb832)
-    s[C.cap 1] := ofBase (choose mode 0x012b7598dcc1a3e4 0x3b2b3c2b4f2f53f2)
-    s[C.cap 2] := ofBase (choose mode 0x0af2c965392b3e84 0xded5b9614707f14f)
-    s[C.cap 3] := ofBase (choose mode 0xf4261b1e9e1b9d16 0x4f1ff7a843811958)
+    s[C.cap 0] := ofBase (choose mode 0x9f1ea7f530f20849 0x58ed696667d2eba6)
+    s[C.cap 1] := ofBase (choose mode 0xe7a28c0482c04bc5 0x8347d92ef3c6ab46)
+    s[C.cap 2] := ofBase (choose mode 0x4e7c1b267af5d0c3 0x6d2837e939e22dd4)
+    s[C.cap 3] := ofBase (choose mode 0x68556a50c9cd1e80 0x789b5f572fe90857)
     s[C.pub pChain] := ofBase 0x4c45414600000001
     s[C.pub (pChain+4)] := ofBase 2
     s[C.pub (pChain+5)] := ofBase (11+mode)

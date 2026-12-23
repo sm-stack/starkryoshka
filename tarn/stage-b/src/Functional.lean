@@ -265,7 +265,7 @@ namespace StageB.Functional
         f := f + levels + 3 + r
       acc := acc + mul s[T.row (40+r)] shifts + (mul s[T.row 42] (sub 0 folds))
       let v := mul s[T.pack (3*nonceOf mode r + 2)] s[T.poly 128]
-      acc := acc + mul w (v + mul s[T.pack ((row+1) &&& 511)] (sub (mul s[T.delta] s[T.sum (273-r)]) s[T.sum 292]))
+      acc := acc + mul w (v + mul s[T.pack ((row+1) &&& 511)] (sub (mul s[T.delta] s[T.sum (choose mode 271 (269-r))]) s[T.sum 292]))
       w := mul w d2
       row := row+2
     s[T.value] := s[T.value] + acc

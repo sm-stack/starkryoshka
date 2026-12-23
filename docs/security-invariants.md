@@ -28,8 +28,11 @@ their addresses, so supplying different code changes the trust assumptions.
   degree-below-$N$ candidates the single-sample agreement probability is at
   most $N/(|F|-N-|D|)$. Account for all candidate pairs and justify
   independence before exponentiating for repeated samples.
-- Production query grinding requires **26 leading zero bits at R0 and 24 at
-  each R1+** in the full `Grind` digest. Verify the nonce against the current
+- Production L1 query grinding requires **26 leading zero bits at R0 and
+  24 at each R1+** in the full `Grind` digest (Stage A off-chain Poseidon2
+  grinding uses pinned even per-mode budgets: **18/16 bits** for NonZk and
+  **22/22 bits** for Zk, verified under the composed 128-bit JBR union).
+  Verify the nonce against the current
   state and round. Credit grinding only to the challenge it protects under
   the applicable theorem. The separate `fast` profile is test-only. Bind it
   to a distinct parameter digest and reject it in production, including on L1.

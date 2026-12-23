@@ -21,9 +21,9 @@ library StageBShape {
 
     function forMode(uint8 mode) internal pure returns (Shape memory s) {
         if (mode == 0) {
-            s = Shape(0, 16, 20, 15, 26, 24, 11, 103, 608, 0x10d78dd8915a171d, 0xed41d05b78d6e286);
+            s = Shape(0, 16, 21, 16, 18, 16, 11, 105, 639, 0x10d78dd8915a171d, 0xed41d05b78d6e286);
         } else {
-            s = Shape(1, 17, 18, 14, 26, 24, 12, 137, 631, 0xdfa8c93ba46d2666, 0x59049500004a4485);
+            s = Shape(1, 17, 19, 14, 22, 22, 12, 137, 646, 0xdfa8c93ba46d2666, 0x59049500004a4485);
         }
     }
 

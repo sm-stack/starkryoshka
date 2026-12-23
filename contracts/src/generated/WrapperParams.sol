@@ -66,6 +66,6 @@ library WrapperParams {
     bytes internal constant B_QUERIES = hex"120e";
     bytes internal constant B_WORK = hex"1a18";
     bytes internal constant B_OODS = hex"01";
-    bytes internal constant A_NONZK = hex"000000040000000b00000002140f000000021a18";
-    bytes internal constant A_ZK = hex"000000040000000c00000002120e000000021a18";
+    bytes internal constant A_NONZK = hex"000000040000000b000000021510000000021210";
+    bytes internal constant A_ZK = hex"000000040000000c00000002130e000000021616";
 }

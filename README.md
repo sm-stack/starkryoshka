@@ -121,26 +121,26 @@ Both use the production schedules. Gas figures use the checked-in proofs.
 | --- | ---: | ---: | ---: | ---: |
 | Stage B trace | 98,146 gate rows | 2,048 × 64 | 109,060 gate rows | 2,048 × 64 |
 | Projection data pages | 3 | 0 | 3 | 0 |
-| L1 proof B | 47,360 | 42,032 | 47,744 | 41,944 |
-| Composed JBR bits | 128.602930 | 129.151634 | 128.204018 | 128.445877 |
-| Prove s, Stage A + Stage B | 119.652 + 46.548 | 6.125 + 4.975 | 174.199 + 59.150 | 19.973 + 6.410 |
-| Peak RSS B | 2,350,940,160 | 859,553,792 | 2,463,678,464 | 858,439,680 |
-| Rust verification ms | 0.487 | 0.768 | 0.525 | 0.911 |
-| Tarn core execution gas, revm | 4,715,181 | 3,446,118 | 5,152,317 | 3,704,069 |
-| Tarn Foundry verify gas | 4,785,937 | 3,489,839 | 5,243,421 | 3,747,661 |
-| Tarn Osaka receipt gas | 5,594,069 | 4,152,731 | 6,059,100 | 4,409,305 |
-| Solidity Foundry verify gas | 9,042,524 | 11,623,049 | 9,878,812 | 12,896,695 |
-| Solidity Osaka receipt gas | 9,870,208 | 12,344,050 | 10,714,042 | 13,616,362 |
+| L1 proof B | 47,360 | 41,552 | 47,744 | 42,200 |
+| Composed JBR bits | 128.602930 | 128.555081 | 128.204018 | 128.603618 |
+| Prove s, Stage A + Stage B | 119.652 + 46.548 | 3.578 + 7.016 | 174.199 + 59.150 | 16.992 + 5.982 |
+| Peak RSS B | 2,350,940,160 | 859,701,248 | 2,463,678,464 | 860,274,688 |
+| Rust verification ms | 0.487 | 0.794 | 0.525 | 0.921 |
+| Tarn core execution gas, revm | 4,715,181 | 3,452,830 | 5,152,317 | 3,687,745 |
+| Tarn Foundry verify gas | 4,785,937 | 3,495,908 | 5,243,421 | 3,731,679 |
+| Tarn Osaka receipt gas | 5,594,069 | 4,151,548 | 6,059,100 | 4,397,322 |
+| Solidity Foundry verify gas | 9,042,524 | 11,790,174 | 9,878,812 | 12,978,735 |
+| Solidity Osaka receipt gas | 9,870,208 | 12,473,294 | 10,714,042 | 13,671,857 |
 | Tarn contracts | 1 | 3 | 1 | 3 |
-| Tarn standalone deployment gas | 18,300,864 | 13,878,338 | 20,684,579 | 13,878,350 |
-| Transaction bytes | 47,524 | 42,212 | 47,908 | 42,116 |
-| Glamsterdam floor at 64 gas/B | 3,062,536 | 2,722,568 | 3,087,112 | 2,716,424 |
+| Tarn standalone deployment gas | 18,300,864 | 13,886,042 | 20,684,579 | 13,886,054 |
+| Transaction bytes | 47,524 | 41,732 | 47,908 | 42,372 |
+| Glamsterdam floor at 64 gas/B | 3,062,536 | 2,691,848 | 3,087,112 | 2,732,808 |
 
-Tarn core gas falls by 26.9% and 28.1%, and the cold Foundry call by
-27.1% and 28.5%. Proving is 15.0 and 8.8 times faster than S3. The
-proofs are 5,328 and 5,800 bytes smaller and the composed bounds stay
-above 128 bits. Two numbers got worse. Rust verification is about twice
-as slow, and the Solidity reference costs 28.5% and 30.5% more gas. The
+Tarn core gas falls by 26.8% and 28.4%, and the cold Foundry call by
+27.0% and 28.8%. Proving is 15.7 and 10.2 times faster than S3. The
+proofs are 5,808 and 5,544 bytes smaller and the composed bounds stay
+above 128 bits. Two numbers got worse. Rust verification is about 1.7×
+slower, and the Solidity reference costs 30.4% and 31.4% more gas. The
 reference uses generic loops and serves as the differential oracle.
 The Zk proof time and RSS are single runs with fresh masks.
 
@@ -148,7 +148,7 @@ The Zk proof time and RSS are single runs with fresh masks.
 
 The [Tarn project](tarn/stage-b) implements the complete G3 verification
 algorithm for both inner modes. Tarn splits it into a main contract of
-20,714 bytes and two satellites of 21,952 and 19,582 bytes at fixed
+20,750 bytes and two satellites of 23,732 and 17,802 bytes at fixed
 CREATE2 addresses. Deploy the bundle with the generated
 [deployment library](contracts/src/generated/tarn/StageBCoreDeploy.sol),
 then call [StageBTarnWrapperVerifier](contracts/src/StageBTarnWrapperVerifier.sol)
@@ -183,8 +183,8 @@ inner proof, and both include grinding. Peak RSS is the larger of the two
 process peaks. Rust verification averages ten replays of the outer proof.
 The G3 rows are single runs. NonZk reproduced both checked-in vectors
 byte for byte. Zk Stage A draws fresh masks, so the Zk row wraps a new
-48,968-byte inner proof into a 42,168-byte outer proof. On the checked-in
-Zk inner proof Stage B took 17.173 s and reproduced the 41,944-byte vector.
+50,056-byte inner proof into a 41,816-byte outer proof (the checked-in
+Zk vector is 42,200 bytes).
 See the [full tables](docs/phase0-spec.md#production-comparison).
 
 Transaction bytes add 164 ABI bytes to the word-padded proof. The floors
@@ -195,8 +195,8 @@ uniform 64. A floor is a lower bound on transaction cost.
 | --- | --- | ---: | ---: | ---: |
 | Proth191 S3 two stages | NonZk | 47,524 | 1,921,960 | 3,062,536 |
 | Proth191 S3 two stages | Zk | 47,908 | 1,937,320 | 3,087,112 |
-| Goldilocks³ G3 two stages | NonZk | 42,212 | 1,709,480 | 2,722,568 |
-| Goldilocks³ G3 two stages | Zk | 42,116 | 1,705,640 | 2,716,424 |
+| Goldilocks³ G3 two stages | NonZk | 41,732 | 1,690,280 | 2,691,848 |
+| Goldilocks³ G3 two stages | Zk | 42,372 | 1,715,880 | 2,732,808 |
 
 The interactive JBR bounds assume the documented grinding model.
 Generic classical collision security is capped at 128 bits by Keccak-256.

@@ -48,15 +48,15 @@ to 17 for Zk. The 4-ary Poseidon2 tree heights are 11 and 11 in NonZk,
 The estimates charge the published Stage A values, eleven degree-eight
 Zerocheck rounds without the constant term, 89 openings and all 256
 final coefficients. L1 proof sizes exclude the ABI envelope. The
-production proofs are 42,032 bytes in NonZk and 41,944 in Zk.
+production proofs are 41,552 bytes in NonZk and 42,200 in Zk.
 
 | Profile | b0 | m | Queries | Work | Stage bits | Composed NonZk / Zk | Expected / max B |
 |---|---:|---:|---|---|---:|---|---|
-| A NonZk | 11 | 4 | 20,15 | 26,24 | 131.589943 | — | — |
-| A Zk | 12 | 3 | 18,14 | 26,24 | 129.445877 | — | — |
-| B CPU | 12 | 3 | 18,14 | 26,24 | 129.445877 | 129.151634 / 128.445877 | 41924–41996 / 42736–42808 |
-| B GPU | 13 | 2 | 16,12 | 34,32 | 129.518354 | 129.210463 / 128.481660 | 39265–39337 / 39984–40056 |
-| B GPU | 14 | 1 | 15,12 | 34,32 | 129.817216 | 129.446879 / 128.619632 | 39274–39346 / 39952–40024 |
+| A NonZk | 11 | 4 | 21,16 | 18,16 | 129.673234 | — | — |
+| A Zk | 12 | 3 | 19,14 | 22,22 | 129.780749 | — | — |
+| B CPU | 12 | 3 | 18,14 | 26,24 | 129.445877 | 128.555081 / 128.603618 | 41924–41996 / 42736–42808 |
+| B GPU | 13 | 2 | 16,12 | 34,32 | 129.518354 | 128.593717 / 128.643594 | 39265–39337 / 39984–40056 |
+| B GPU | 14 | 1 | 15,12 | 34,32 | 129.817216 | 128.743430 / 128.798867 | 39274–39346 / 39952–40024 |
 
 ### Trace capacity
 
@@ -72,5 +72,5 @@ batching coin.
 
 | Mode | Transcript | Permutations | Rows of 2,048 | Claim powers |
 |---|---:|---:|---:|---:|
-| NonZk | 103 | 608 | 1,898 | 1,591 |
-| Zk | 137 | 631 | 1,961 | 1,470 |
+| NonZk | 105 | 639 | 1,995 | 1,679 |
+| Zk | 137 | 646 | 2,008 | 1,506 |

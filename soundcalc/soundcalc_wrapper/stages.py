@@ -67,7 +67,8 @@ def stage_a(p, private):
     if (
         type(private) is not bool
         or p.insecure_test_only is not False
-        or p.grinding_bits_queries != [26, 24]
+        or len(p.grinding_bits_queries) != 2
+        or any(w <= 0 or w % 2 or w > 26 for w in p.grinding_bits_queries)
         or p.domain_shrink != [1, 1]
         or p.grinding_bits_folding is not None
         or p.log_inv_rate > 12

@@ -5,8 +5,8 @@
     "explicit_m": 4,
     "folding_factors": [5, 4],
     "domain_shrink": [1, 1],
-    "num_queries": [20, 15],
-    "grinding_bits_queries": [26, 24],
+    "num_queries": [21, 16],
+    "grinding_bits_queries": [18, 16],
     "hash_size_bits": 256,
     "insecure_test_only": false
   },
@@ -16,8 +16,8 @@
     "explicit_m": 3,
     "folding_factors": [5, 4],
     "domain_shrink": [1, 1],
-    "num_queries": [18, 14],
-    "grinding_bits_queries": [26, 24],
+    "num_queries": [19, 14],
+    "grinding_bits_queries": [22, 22],
     "hash_size_bits": 256,
     "insecure_test_only": false
   }

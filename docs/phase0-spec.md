@@ -702,8 +702,8 @@ and one pair per work check end the trace.
 
 | Inner | Transcript | Chains | Permutations | Used rows | Claim powers |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 103 | 505 | 608 | 1,898 | 1,591 |
-| Zk | 137 | 494 | 631 | 1,961 | 1,470 |
+| NonZk | 105 | 534 | 639 | 1,995 | 1,679 |
+| Zk | 137 | 509 | 646 | 2,008 | 1,506 |
 
 #### Constraints
 
@@ -774,8 +774,8 @@ compiled projection and its data pages.
 
 | Inner | Root | Public values | Rounds | Openings | WHIR body | Total B | KiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 32 | 1,408 | 2,112 | 2,136 | 36,344 | 42,032 | 41.05 |
-| Zk | 32 | 1,480 | 2,112 | 2,136 | 36,184 | 41,944 | 40.96 |
+| NonZk | 32 | 1,408 | 2,112 | 2,136 | 35,864 | 41,552 | 40.58 |
+| Zk | 32 | 1,480 | 2,112 | 2,136 | 36,440 | 42,200 | 41.21 |
 
 The [production profile](../soundcalc/params/stage_b_n17_keccak.json)
 uses $b_0=12$, JBR $m=3$, folds 5,4, domain halving, 18,14 queries
@@ -783,9 +783,10 @@ and 26,24 bits of work. All 256 final coefficients are sent. The test
 profile reduces outer blowup, queries and work to 4, 4/3 and 8/8.
 
 The outer interactive bound is 129.445877 bits. The Zerocheck term is
-183.548789 bits for $(251+11+88)/p^3$ and the batching term 181.285754.
-Stage A contributes 131.589943 or 129.445877 bits. Their union is
-**129.151634 bits for NonZk and 128.445877 for Zk** without an
+183.548789 bits for $(251+11+88)/p^3$ and the batching term 181.212101.
+Stage A contributes 129.673234 or 129.780749 bits (with 18/16-bit and
+22/22-bit query grinding for NonZk and Zk respectively). Their union is
+**128.555081 bits for NonZk and 128.603618 for Zk** without an
 independence assumption. Keccak caps generic classical collision work at
 128 bits. The estimates assume the hash and grinding model. They do not
 establish quantum security, noninteractive security or privacy for
@@ -833,7 +834,7 @@ Compile with Solc 0.8.28 and the checked-in Foundry profile.
 | --- | ---: |
 | GkrVerifier (one stage) | 13,259 |
 | N16WhirVerifier (one stage) | 20,581 |
-| StageBWrapperVerifier | 8,205 |
+| StageBWrapperVerifier | 8,206 |
 | StageBAir | 13,293 |
 | StageBClaims | 24,508 |
 | StageBWhirVerifier | 19,477 |
@@ -852,29 +853,27 @@ process peaks. Rust verification averages ten replays of the outer proof.
 | Proth191 one stage n16 | Zk | 40.33 | 1,158,725,632 | 9.19 | 62,280 | 60.82 | 128.075425 |
 | Proth191 S3 two stages | NonZk | 119.652 + 46.548 | 2,350,940,160 | 0.487 | 47,360 | 46.25 | 128.602930 |
 | Proth191 S3 two stages | Zk | 174.199 + 59.150 | 2,463,678,464 | 0.525 | 47,744 | 46.625 | 128.204018 |
-| Goldilocks³ G3 two stages | NonZk | 16.682 + 11.780 | 856,047,616 | 0.930 | 42,032 | 41.05 | 129.151634 |
-| Goldilocks³ G3 two stages | Zk | 55.299 + 17.242 | 2,069,168,128 | 1.067 | 42,168 | 41.18 | 128.445877 |
+| Goldilocks³ G3 two stages | NonZk | 3.578 + 7.016 | 859,701,248 | 0.794 | 41,552 | 40.58 | 128.555081 |
+| Goldilocks³ G3 two stages | Zk | 16.992 + 5.982 | 860,274,688 | 0.921 | 41,816 | 40.84 | 128.603618 |
 
-The Goldilocks³ rows are single runs with one unrelated single-threaded
-process running. The NonZk Stage A and Stage B proofs matched the
+The Goldilocks³ rows are single runs after the safe-Rust prover pass and
+Stage A PoW tuning. The NonZk Stage A and Stage B proofs matched the
 checked-in vectors byte for byte. Zk Stage A draws fresh masks, so its
-48,968-byte inner proof gave a 42,168-byte outer proof. On the checked-in
-Zk inner proof, Stage B took 17.173 s and reproduced the 41,944-byte
-vector. Fewer shared Merkle siblings explain the 224-byte difference.
+50,056-byte inner proof gave a 41,816-byte outer proof (the checked-in
+Zk outer vector is 42,200 bytes; fewer or more shared Merkle siblings
+account for the size variance).
 
-Proving is 5.84 and 3.22 times faster than the Proth191 S3 sums and 2.18
-and 1.25 times faster than G2. Stage B alone takes 11.8 and 17.2 s,
-against 39.5 and 25.3 s in G2. Peak RSS falls by 64% and 16% from S3.
-Zk Stage A dominates, and it peaks at 2,069,168,128 bytes. Rust
-verification takes about twice as long as in S3, mainly for the 252
-constraints and the claim walk.
+Proving is 15.7 and 10.2 times faster than the Proth191 S3 sums. Peak
+RSS falls by 63% and 65% from S3 (150.8 MB / 622.7 MB in Stage A,
+peaking at ~860 MB in Stage B). Rust verification takes about 1.7× as
+long as in S3, mainly for the 252 constraints and the claim walk.
 
 | Path | Mode | Tx B | Pectra actual bytes | Pectra at 40/B | Glamsterdam at 64/B |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Proth191 S3 two stages | NonZk | 47,524 | 1,905,700 | 1,921,960 | 3,062,536 |
 | Proth191 S3 two stages | Zk | 47,908 | 1,925,620 | 1,937,320 | 3,087,112 |
-| Goldilocks³ G3 two stages | NonZk | 42,212 | 1,695,920 | 1,709,480 | 2,722,568 |
-| Goldilocks³ G3 two stages | Zk | 42,116 | 1,692,560 | 1,705,640 | 2,716,424 |
+| Goldilocks³ G3 two stages | NonZk | 41,732 | 1,676,600 | 1,690,280 | 2,691,848 |
+| Goldilocks³ G3 two stages | Zk | 42,372 | 1,703,190 | 1,715,880 | 2,732,808 |
 
 The G3 transaction rows use the checked-in proofs. The floors include
 21,000 gas. A floor is a lower bound on transaction cost, never an
@@ -913,7 +912,7 @@ arithmetic depends on an informal bound.
 Tarn splits the program into a bundle of three contracts. The main
 contract replays the transcript, the Zerocheck and WHIR. It calls each
 satellite at a fixed CREATE2 address with a zero salt. One satellite
-evaluates the constraints and the claims, the other the final polynomial
+evaluates the constraints and the final polynomial, the other the claims
 and the functional. The translation theorem covers the whole
 bundle under the assumption that each address holds the verified code.
 
@@ -949,18 +948,18 @@ Execution gas there is the traced total less intrinsic and calldata gas.
 
 | Metric | NonZk | Zk |
 | --- | ---: | ---: |
-| Tarn core execution gas, revm | 3,446,118 | 3,704,069 |
-| Tarn Foundry verify gas | 3,489,839 | 3,747,661 |
-| Tarn Osaka execution gas | 3,461,763 | 3,719,681 |
-| Tarn Osaka receipt gas | 4,152,731 | 4,409,305 |
-| Solidity Foundry verify gas | 11,623,049 | 12,896,695 |
-| Solidity Osaka execution gas | 11,653,082 | 12,926,738 |
-| Solidity Osaka receipt gas | 12,344,050 | 13,616,362 |
-| Transaction bytes | 42,212 | 42,116 |
-| Pectra floor, actual bytes | 1,695,920 | 1,692,560 |
-| Glamsterdam floor, 64 gas/B | 2,722,568 | 2,716,424 |
-| Tarn receipt / Pectra floor | 2.449× | 2.605× |
-| Tarn receipt / Glamsterdam floor | 1.525× | 1.623× |
+| Tarn core execution gas, revm | 3,452,830 | 3,687,745 |
+| Tarn Foundry verify gas | 3,495,908 | 3,731,679 |
+| Tarn Osaka execution gas | 3,468,308 | 3,703,446 |
+| Tarn Osaka receipt gas | 4,151,548 | 4,397,322 |
+| Solidity Foundry verify gas | 11,790,174 | 12,978,735 |
+| Solidity Osaka execution gas | 11,790,054 | 12,977,981 |
+| Solidity Osaka receipt gas | 12,473,294 | 13,671,857 |
+| Transaction bytes | 41,732 | 42,372 |
+| Pectra floor, actual bytes | 1,676,600 | 1,703,190 |
+| Glamsterdam floor, 64 gas/B | 2,691,848 | 2,732,808 |
+| Tarn receipt / Pectra floor | 2.476× | 2.582× |
+| Tarn receipt / Glamsterdam floor | 1.542× | 1.609× |
 
 The Solidity reference evaluates the constraints and claims with generic
 loops and memory arrays. It serves as the differential oracle and is not
@@ -968,45 +967,45 @@ tuned for gas.
 
 | Contract | Runtime B | Deployment gas |
 | --- | ---: | ---: |
-| StageBCore main | 20,714 | 4,530,733 |
-| Satellite, constraints and claims | 21,952 | 4,792,495 |
-| Satellite, final polynomial and functional | 19,582 | 4,287,443 |
-| StageBTarnWrapperVerifier | 932 | 267,667 |
+| StageBCore main | 20,750 | 4,538,545 |
+| Satellite, constraints and final polynomial | 23,732 | 5,181,331 |
+| Satellite, claims and functional | 17,802 | 3,898,487 |
+| StageBTarnWrapperVerifier | 932 | 267,679 |
 | StageBAir | 13,293 | 2,925,855 |
 | StageBClaims | 24,508 | 5,351,957 |
 | StageBWhirVerifier | 19,477 | 4,261,516 |
-| StageBWrapperVerifier | 8,205 | 1,833,645 |
-| Tarn standalone, one mode | | 13,878,338 |
-| Solidity standalone, one mode | | 14,372,973 |
+| StageBWrapperVerifier | 8,206 | 1,833,825 |
+| Tarn standalone, one mode | | 13,886,042 |
+| Solidity standalone, one mode | | 14,373,153 |
 
 All runtimes meet EIP-170. Both facades share one bundle. The Zk facade
 costs 12 more deployment gas because of its mode byte.
 
 `make tarn-ship` ran `tarn build` and `tarn ship` with Tarn
 v0.1.0-beta.1 at `7dfdba89cf34b5ce9296c695442741264a1a5208` and Lean
-4.36.0. Lean checked 301 proof modules and the compositional bundle theorem
+4.36.0. Lean checked 302 proof modules and the compositional bundle theorem
 
 ```
-∀ cd (pin0 : cd.chain.codeAt 0x9c89…998f = ArtifactSat0.code)
-     (pin1 : cd.chain.codeAt 0xa7c5…48d2 = ArtifactSat1.code),
+∀ cd (pin0 : cd.chain.codeAt 0xf8b2…6e53 = ArtifactSat0.code)
+     (pin1 : cd.chain.codeAt 0x9f95…6df6 = ArtifactSat1.code),
   Tarn.Runs cd Verified.code (Tarn.Outcome.of (verify.asWords cd))
 ```
 
 with exactly the axioms `[propext, Quot.sound]`. Both tamper checks
 rejected altered runtimes. The compiled kernel type check and the fresh
-replay of all modules passed, and the audit found the 20,714-byte runtime
+replay of all modules passed, and the audit found the 20,750-byte runtime
 identical to `Verified.code`. All 22 bound theorems in `Tarn.toml` use
 `[propext, Quot.sound]` or no axioms. The main runtime SHA-256 is
-`ca66cb2e2ded6e16d3cc0ad39166f48c190c3ca27f942ebdee127f93a9c16a95`.
+`6ad3a7a2996b7a4b8722aa4300fd35453895e94e23dea3ba6eb37893a7dbb7ce`.
 The project contains no handwritten Yul.
 
 #### Profile-guided layout
 
 The build uses `split = "auto"` with at most four contracts,
 `inline = "never"`, bounded layout and 10,000 optimizer runs, ranking
-candidates on both production packets with equal weight. The 61,762-byte
+candidates on both production packets with equal weight. The 61,798-byte
 monolith became a main contract and two satellites. Split PGO improved
-the combined revm gas of the two packets from 9,323,300 to 7,150,187.
+the combined revm gas of the two packets from 9,311,421 to 7,140,575.
 All 15 trial layouts were accepted by the bundle proof. A satellite runs
 its stage on a private array allocated inside a total array transform and
 copies back only its results. Each contract keeps its own copies of the
@@ -1014,13 +1013,13 @@ small field frames, so no call crosses contracts inside a hot loop.
 
 | Metric | Proth191 S3 | Goldilocks³ G3 |
 | --- | ---: | ---: |
-| NonZk core gas, revm | 4,715,181 | 3,446,118 |
-| Zk core gas, revm | 5,152,317 | 3,704,069 |
+| NonZk core gas, revm | 4,715,181 | 3,452,830 |
+| Zk core gas, revm | 5,152,317 | 3,687,745 |
 | Contracts | 1 | 3 |
-| Runtime bytes | 19,745 | 62,248 |
+| Runtime bytes | 19,745 | 62,284 |
 | Data pages | 3 per mode | 0 |
-| Standalone deployment gas, NonZk | 18,300,864 | 13,878,338 |
-| Standalone deployment gas, Zk | 20,684,579 | 13,878,350 |
+| Standalone deployment gas, NonZk | 18,300,864 | 13,886,042 |
+| Standalone deployment gas, Zk | 20,684,579 | 13,886,054 |
 
 Removing the pages cut standalone deployment by 24% and 33% even though
 the code tripled.

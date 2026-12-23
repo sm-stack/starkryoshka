@@ -56,8 +56,8 @@ def test_invalid_poseidon(change):
     "mode,counts,air",
     [
         # The native verifier also hashes its 12-block description each run.
-        ("NonZk", (103, 120, 321), (103, 608, 1898, 1591)),
-        ("Zk", (137, 110, 328), (137, 631, 1961, 1470)),
+        ("NonZk", (105, 127, 338), (105, 639, 1995, 1679)),
+        ("Zk", (137, 113, 337), (137, 646, 2008, 1506)),
     ],
 )
 def test_composition(mode, counts, air):
@@ -72,7 +72,7 @@ def test_composition(mode, counts, air):
         24 if private else 22,
     )
     assert set(inner.piop) == {"GKR", "Terminal", "Work"}
-    assert inner.piop["Terminal"] == Fraction(30 if private else 29, GOLDILOCKS3.F)
+    assert inner.piop["Terminal"] == Fraction(30, GOLDILOCKS3.F)
     assert inner.piop["Work"] < inner.union * Fraction(1, 2**37)
     layout = stages.layout(inner.whir, private)
     assert (
@@ -84,7 +84,7 @@ def test_composition(mode, counts, air):
     assert layout.rows <= 2**stages.ROW_LOG
     assert set(outer.piop) == {"Zerocheck", "Functional"}
     assert outer.piop["Functional"] == Fraction(
-        stages.OPENINGS + 1591, GOLDILOCKS3.F
+        stages.OPENINGS + 1679, GOLDILOCKS3.F
     )
     assert outer.whir.config.batch_size == inner.whir.config.batch_size == 1
     result = stages.compose(inner, outer)
@@ -98,13 +98,13 @@ def test_composition(mode, counts, air):
 @pytest.mark.parametrize(
     "profile,rate,m,queries,bits,expected,maximum",
     [
-        (B, 12, 3, [18, 14], (129.151634, 128.445877), 41924, 42736),
+        (B, 12, 3, [18, 14], (128.555081, 128.603618), 41924, 42736),
         (
             stages.gpu_profiles()[0],
             13,
             2,
             [16, 12],
-            (129.210463, 128.481660),
+            (128.593717, 128.643594),
             39265,
             39984,
         ),
@@ -113,7 +113,7 @@ def test_composition(mode, counts, air):
             14,
             1,
             [15, 12],
-            (129.446879, 128.619632),
+            (128.743430, 128.798867),
             39274,
             39952,
         ),
