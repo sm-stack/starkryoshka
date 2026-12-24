@@ -207,7 +207,9 @@ pub fn verify<H: Hasher>(
 
     let rho1 = sumcheck(t, &mut r, &mut claim, ROUND1)?;
     let poly: [Ef; FINAL] = r.exts()?;
-    t.absorb_fields(b"beep/final", 0, &poly)?;
+    // Seven-byte labels give y0, y1 and the final polynomial a 64-byte
+    // frame header, so EVM verifiers hash them as whole words.
+    t.absorb_fields(b"beep/pf", 0, &poly)?;
     t.verify_grinding(1, params.work[1], r.u64()?)?;
     let q1 = Opened::read(t, &mut r, params, 1, &root1, ROWS * 24)?;
     if !r.0.is_empty() {

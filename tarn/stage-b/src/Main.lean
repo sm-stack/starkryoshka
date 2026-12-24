@@ -26,6 +26,8 @@ def verify : Pure (List Nat) := Pure.withCall <| tarn_do
     let fine ← admissible c
     require! fine == 1
     for _ in [0:1] do
+      c ← deep0 c
+    for _ in [0:1] do
       c ← reduceRows c c[C.h]
     c ← airStage c
     c ← claimStage c
@@ -36,11 +38,9 @@ def verify : Pure (List Nat) := Pure.withCall <| tarn_do
     for _ in [0:1] do
       s ← sumcheck s 0 5
     for _ in [0:1] do
-      s ← ood s s[S.cursor]
+      s ← round1 s
     for _ in [0:1] do
-      s ← rootTable s 0xdfa8c93ba46d2666
-    for _ in [0:1] do
-      s ← weights32 s 0
+      s ← weights s 0
     for _ in [0:1] do
       s ← sampleQueries s 0
     for _ in [0:1] do
@@ -51,35 +51,41 @@ def verify : Pure (List Nat) := Pure.withCall <| tarn_do
     require! s[S.ok] == 1
     require! s[S.nodes 0] == loadWord proofAt
     for _ in [0:1] do
-      s ← combine s s[S.h]
+      s ← combine s
     for _ in [0:1] do
-      s ← sumcheck s 5 9
+      s ← sumcheck s 5 10
     let final := s[S.cursor]
     for _ in [0:1] do
       s ← terminal s final
     for _ in [0:1] do
       s ← sampleQueries s 1
     for _ in [0:1] do
+      s ← weights s 5
+    for _ in [0:1] do
       s ← leaves1 s s[S.cursor]
     let start1 := s[S.cursor]
     for _ in [0:1] do
       s ← ascend s 1 start1
     require! s[S.ok] == 1
-    require! s[S.nodes 0] == s[S.nextRoot]
+    require! s[S.nodes 0] == s[S.root1]
     require! s[S.cursor] == len
-    -- The final polynomial: registers for the functional, highest
-    -- coefficient first in two packed words for the evaluations.
+    -- The final polynomial and the challenges for Final and the functional.
     let mut t := P.zeros
     for _ in [0:1] do
       t ← load t final
     require! clean t[P.value] == 1
-    for j in [0:18] do
-      t[P.xs j] := s[S.xs (1+j)]
-    for j in [0:14] do
-      t[P.xs (18+j)] := s[S.pts j]
+    for j in [0:11] do
+      t[P.xs0 j] := s[S.xs j]
+    for j in [0:8] do
+      t[P.xs1 j] := s[S.pts j]
+      t[P.val1 j] := s[S.val j]
+    for k in [0:3] do
+      t[P.z0 k] := c[C.z0 k]
+      t[P.z1 k] := s[S.z1 k]
+      t[P.y1v k] := s[S.y1v k]
+    t[P.count] := s[S.count]
     t[P.gamma] := s[S.gamma]
-    t[P.ood] := s[S.xs 0]
-    -- The functional reads the publics, the challenges and the terminal.
+    t[P.slot] := s[S.slot]
     t[P.mode] := c[C.mode]
     t[P.delta] := c[C.delta]
     for i in [0:11] do
@@ -91,16 +97,10 @@ def verify : Pure (List Nat) := Pure.withCall <| tarn_do
       t[P.pub 1 + (k &&& 127)] := c[C.pub 1 + (k &&& 127)]
       t[P.pub 2 + (k &&& 127)] := c[C.pub 2 + (k &&& 127)]
       t[P.pub 3 + (k &&& 127)] := c[C.pub 3 + (k &&& 127)]
-    for i in [0:9] do
+    for i in [0:10] do
       t[P.coins i] := s[S.coins i]
     t ← finalStage t
-    -- At the round-one points the values must equal the folded rows.
-    let n := s[S.count]
-    let mut good := 1
-    for j in [0:14] do
-      good := good &&& (weq t[P.vals j] s[S.val j] ||| (1 - wlt j n))
-    require! good == 1
+    require! t[P.ok] == 1
     t ← functionalStage t
-    let rhs := sub s[S.claim] t[P.rest]
-    require! scale rhs 1 == mul s[S.beta] t[P.value]
+    require! scale (sub s[S.claim] t[P.rest]) 1 == scale t[P.value] 1
     return [1 + ((← anchor) &&& 0)]

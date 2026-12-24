@@ -7,8 +7,9 @@ import {StageBShape as L} from "./StageBShape.sol";
 /// @notice Linear claims on the Stage B table, in the fixed order of
 /// starkryoshka_circuit_dsl::stage_b::claims::emit. Claim i has weight w0 d^i.
 /// @dev `values` sums the weighted claimed values. `project` evaluates every row term
-/// against the WHIR terminal: eq over the nine low row bits times the residual table at
-/// row / 512 + 4 col, plus the zerocheck openings through their shift kernels.
+/// against the BEEP final polynomial: eq over the ten low row bits times the coefficient
+/// at row / 1024 + 2 col, plus the zerocheck openings through their shift kernels and the
+/// slot-zero claim.
 contract StageBClaims {
     /// @dev Width-12 Stage A round keys in permutation order, then the internal diagonal.
     bytes private constant KEYS12 =
@@ -57,7 +58,7 @@ contract StageBClaims {
         uint256 total;
         uint256[] eq;
         uint256[] poly;
-        // Prefix sums sum_{c<len} base^c poly[hi + 4 (start + c)] at [49 hi + len].
+        // Prefix sums sum_{c<len} base^c poly[hi + 2 (start + c)] at [49 hi + len].
         uint256[] pd;
         uint256[] p4;
     }
@@ -101,20 +102,20 @@ contract StageBClaims {
 
     function term(Gen memory g, uint256 row, uint256 kind, uint256 col, uint256 len, uint256 coef) private pure {
         if (!g.fold) return;
-        uint256 hi = row >> 9;
+        uint256 hi = row >> 10;
         uint256 sum;
         uint256[] memory poly = g.poly;
         if (kind == UNIT) {
-            sum = poly[hi + 4 * col];
+            sum = poly[hi + 2 * col];
         } else if (kind == TRIPLE) {
-            uint256 at = hi + 4 * col;
-            sum = F.add(F.add(poly[at], F.mulU(poly[at + 4])), F.mulU(F.mulU(poly[at + 8])));
+            uint256 at = hi + 2 * col;
+            sum = F.add(F.add(poly[at], F.mulU(poly[at + 2])), F.mulU(F.mulU(poly[at + 4])));
         } else if (kind == POWD) {
             sum = g.pd[49 * hi + len];
         } else {
             sum = g.p4[49 * hi + len];
         }
-        g.total = F.add(g.total, F.mul(F.mul(F.mul(g.w, coef), g.eq[row & 511]), sum));
+        g.total = F.add(g.total, F.mul(F.mul(F.mul(g.w, coef), g.eq[row & 1023]), sum));
     }
 
     function close(Gen memory g, uint256 value) private pure {
@@ -603,18 +604,19 @@ contract StageBClaims {
         bytes calldata raw,
         uint256[] calldata point,
         uint256 delta,
+        uint256 slot,
         uint256[] calldata coins,
         uint256[] calldata poly
     ) external pure returns (uint256 total) {
         uint256 power = F.ONE;
         {
-            uint256[4][3] memory k = [kernel(point, coins, 0), kernel(point, coins, 1), kernel(point, coins, 3)];
+            uint256[2][3] memory k = [kernel(point, coins, 0), kernel(point, coins, 1), kernel(point, coins, 3)];
             for (uint256 c; c < 89; ++c) {
                 uint256 col = c < 64 ? c : (c < 80 ? c - 64 : (c < 84 ? c - 26 : 48 + c - 84));
-                uint256[4] memory kc = k[c < 64 ? 0 : (c < 84 ? 1 : 2)];
+                uint256[2] memory kc = k[c < 64 ? 0 : (c < 84 ? 1 : 2)];
                 uint256 v;
-                for (uint256 h; h < 4; ++h) {
-                    v = F.add(v, F.mul(poly[h + 4 * col], kc[h]));
+                for (uint256 h; h < 2; ++h) {
+                    v = F.add(v, F.mul(poly[h + 2 * col], kc[h]));
                 }
                 total = F.add(total, F.mul(power, v));
                 power = F.mul(power, delta);
@@ -625,7 +627,9 @@ contract StageBClaims {
         g.w = power;
         g.d = delta;
         g.poly = poly;
-        g.eq = eq9(coins);
+        g.eq = eq10(coins);
+        // The slot-zero claim T[0] = words[0].
+        total = F.add(total, F.mul(F.mul(slot, g.eq[0]), poly[0]));
         (g.pd, g.p4) = prefixes(poly, delta);
         emit_(g, L.forMode(mode), decode(mode, raw), 0, 0);
         total = F.add(total, g.total);
@@ -636,27 +640,27 @@ contract StageBClaims {
         pure
         returns (uint256[] memory pd, uint256[] memory p4)
     {
-        pd = new uint256[](196);
-        p4 = new uint256[](196);
-        for (uint256 hi; hi < 4; ++hi) {
+        pd = new uint256[](98);
+        p4 = new uint256[](98);
+        for (uint256 hi; hi < 2; ++hi) {
             uint256 w = F.ONE;
             uint256 four = 1;
             for (uint256 c; c < 48; ++c) {
-                pd[49 * hi + c + 1] = F.add(pd[49 * hi + c], F.mul(w, poly[hi + 4 * c]));
+                pd[49 * hi + c + 1] = F.add(pd[49 * hi + c], F.mul(w, poly[hi + 2 * c]));
                 w = F.mul(w, d);
                 if (c < 32) {
-                    p4[49 * hi + c + 1] = F.add(p4[49 * hi + c], F.scale(poly[hi + 4 * (DIGITS + c)], four));
+                    p4[49 * hi + c + 1] = F.add(p4[49 * hi + c], F.scale(poly[hi + 2 * (DIGITS + c)], four));
                     four = mulmod(four, 4, F.P);
                 }
             }
         }
     }
 
-    function eq9(uint256[] calldata coins) private pure returns (uint256[] memory t) {
-        t = new uint256[](512);
+    function eq10(uint256[] calldata coins) private pure returns (uint256[] memory t) {
+        t = new uint256[](1024);
         t[0] = F.ONE;
         uint256 size = 1;
-        for (uint256 b; b < 9; ++b) {
+        for (uint256 b; b < 10; ++b) {
             uint256 x = coins[b];
             for (uint256 i; i < size; ++i) {
                 uint256 e = F.mul(t[i], x);
@@ -675,10 +679,10 @@ contract StageBClaims {
     function kernel(uint256[] calldata r, uint256[] calldata coins, uint256 k)
         private
         pure
-        returns (uint256[4] memory out_)
+        returns (uint256[2] memory out_)
     {
         uint256[2] memory d = [F.ONE, 0];
-        for (uint256 b; b < 9; ++b) {
+        for (uint256 b; b < 10; ++b) {
             uint256 kb = (k >> b) & 1;
             uint256[2] memory next;
             for (uint256 carry; carry < 2; ++carry) {
@@ -689,10 +693,7 @@ contract StageBClaims {
             }
             d = next;
         }
-        for (uint256 h; h < 4; ++h) {
-            uint256 hi = F.mul(bit(r[9], h & 1), bit(r[10], h >> 1));
-            out_[h] = F.mul(hi, d[0]);
-            if (h > 0) out_[h] = F.add(out_[h], F.mul(F.mul(bit(r[9], (h - 1) & 1), bit(r[10], (h - 1) >> 1)), d[1]));
-        }
+        out_[0] = F.mul(bit(r[10], 0), d[0]);
+        out_[1] = F.add(F.mul(r[10], d[0]), F.mul(bit(r[10], 0), d[1]));
     }
 }

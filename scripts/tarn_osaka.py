@@ -86,7 +86,7 @@ def compare(evm):
     core, core_cost = evm.deploy_bundle()
     air, air_cost = evm.deploy("StageBAir")
     claims, claims_cost = evm.deploy("StageBClaims")
-    pcs, pcs_cost = evm.deploy("StageBWhirVerifier")
+    pcs, pcs_cost = evm.deploy("StageBBeepVerifier")
     shared = air_cost + claims_cost + pcs_cost
     for mode, name in enumerate(("nonzk.bin", "zk.bin")):
         proof = (ROOT / "crates/wrapper-core/tests/stage_b_vectors" / name).read_bytes()

@@ -24,7 +24,7 @@ abstract contract StageBFixture {
         VmDeploy d = VmDeploy(address(VM));
         address air = d.deployCode("StageBAir.sol:StageBAir", "");
         address claims = d.deployCode("StageBClaims.sol:StageBClaims", "");
-        address pcs = d.deployCode("StageBWhirVerifier.sol:StageBWhirVerifier", "");
+        address pcs = d.deployCode("StageBBeepVerifier.sol:StageBBeepVerifier", "");
         address wrapper =
             d.deployCode("StageBWrapperVerifier.sol:StageBWrapperVerifier", abi.encode(mode, air, claims, pcs));
         address[4] memory all = [air, claims, pcs, wrapper];

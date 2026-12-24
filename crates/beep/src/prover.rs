@@ -336,7 +336,7 @@ impl<H: Hasher + Send + Sync> Committed<H> {
         for x in &f {
             out.extend(x.to_be_bytes());
         }
-        t.absorb_fields(b"beep/final", 0, &f)?;
+        t.absorb_fields(b"beep/pf", 0, &f)?;
         out.extend(t.grind(1, params.work[1])?.to_be_bytes());
         open(
             t,

@@ -6,12 +6,12 @@ import {Transcript as T} from "./Transcript.sol";
 import {Goldilocks3 as F} from "./Goldilocks3.sol";
 import {StageBAir} from "./StageBAir.sol";
 import {StageBClaims} from "./StageBClaims.sol";
-import {StageBWhirVerifier as PCS} from "./StageBWhirVerifier.sol";
+import {StageBBeepVerifier as PCS} from "./StageBBeepVerifier.sol";
 import {WrapperParams as P} from "./generated/WrapperParams.sol";
 
 /// @notice Reference verifier of the narrow Stage B AIR proof of a production Stage A proof.
-/// @dev Wire format: root, Stage A publics, 11 zerocheck messages of 8 coefficients,
-/// 89 openings, then one direct WHIR opening of the 64-column table.
+/// @dev Wire format: root, Stage A publics, the BEEP row answers y0, 11 zerocheck messages
+/// of 8 coefficients, 89 openings, then the BEEP opening of one batched functional.
 contract StageBWrapperVerifier is IWrapperVerifier {
     error InvalidConfiguration();
     error InvalidLength();
@@ -21,20 +21,23 @@ contract StageBWrapperVerifier is IWrapperVerifier {
     StageBAir public immutable air;
     StageBClaims public immutable claims;
     PCS public immutable pcs;
-    string private constant VERSION = "starkryoshka/stage-b/air/v1/goldilocks3";
+    string private constant VERSION = "starkryoshka/stage-b/air/v2/beep";
     uint256 private constant ROUNDS = 11;
     uint256 private constant OPENINGS = 89;
     uint256 private constant ZERO_BYTES = (ROUNDS * 8 + OPENINGS) * 24;
+    uint256 private constant DEEP_BYTES = 3 * 32 * 24;
+    /// @dev Power of delta on the slot-zero claim: one past the claims.
+    uint256 private constant SLOT_ZERO_POWER = 1768;
 
-    constructor(uint8 mode, StageBAir constraints, StageBClaims functional, PCS whir) {
+    constructor(uint8 mode, StageBAir constraints, StageBClaims functional, PCS beep) {
         if (
             mode > 1 || address(constraints).code.length == 0 || address(functional).code.length == 0
-                || address(whir).code.length == 0
+                || address(beep).code.length == 0
         ) revert InvalidConfiguration();
         innerMode = mode;
         air = constraints;
         claims = functional;
-        pcs = whir;
+        pcs = beep;
     }
 
     function publicsLength() private view returns (uint256) {
@@ -44,10 +47,11 @@ contract StageBWrapperVerifier is IWrapperVerifier {
     // Bind the policy, statement, both schedules and the root before any coin.
     function context(bytes32 key, bytes32 output, bytes32 root) private view returns (bytes32) {
         bytes memory head =
-            abi.encodePacked(hex"01", uint32(11), T.length32(bytes(VERSION)), VERSION, uint32(2), innerMode, uint8(0));
+            abi.encodePacked(hex"01", uint32(9), T.length32(bytes(VERSION)), VERSION, uint32(2), innerMode, uint8(0));
         head = bytes.concat(head, abi.encodePacked(uint32(65), uint8(0), key, output));
+        // BEEP: domains 2^22 and 2^21, work 28 and 24, queries 11 and 8.
         bytes memory outer = abi.encodePacked(
-            uint32(4), P.B_LOG_INV_RATE, uint32(2), P.B_FOLDS, uint32(2), P.B_QUERIES, uint32(2), P.B_WORK
+            uint32(16), uint32(22), uint32(21), uint32(28), uint32(24), uint32(2), uint8(11), uint8(8)
         );
         bytes memory inner = innerMode == 0 ? P.A_NONZK : P.A_ZK;
         return keccak256(bytes.concat(head, outer, inner, abi.encodePacked(uint32(32), root)));
@@ -132,14 +136,16 @@ contract StageBWrapperVerifier is IWrapperVerifier {
         if (zkvmId != 0) return false;
         if (!canonical(programVkey) || !canonical(publicValuesHash)) revert InvalidStatement();
         uint256 plen = publicsLength();
-        uint256 zeroAt = 32 + plen;
+        uint256 zeroAt = 32 + plen + DEEP_BYTES;
         if (proof.length <= zeroAt + ZERO_BYTES) revert InvalidLength();
         bytes32 root = bytes32(proof[:32]);
-        bytes calldata raw = proof[32:zeroAt];
+        bytes calldata raw = proof[32:32 + plen];
         admissible(raw);
         Run memory run;
         run.t = T.initWithParams(0, 0, 0, context(programVkey, publicValuesHash, root), 0, "stage-b/air");
         run.t = T.absorb(run.t, "publics", 0, raw);
+        uint256[3] memory z0;
+        (run.t, z0) = pcs.deep(run.t, proof[32 + plen:zeroAt]);
         reduce(run, proof[zeroAt:zeroAt + ZERO_BYTES]);
         {
             // Openings, point, Stage A coins (zero tail) and root words.
@@ -167,11 +173,12 @@ contract StageBWrapperVerifier is IWrapperVerifier {
             power = F.mul(power, run.delta);
         }
         run.value = F.add(run.value, claims.values(innerMode, raw, programVkey, publicValuesHash, power, run.delta));
-        uint256 first = (uint256(programVkey) >> 192) << 128;
-        (uint256 residual, uint256 beta, uint256[] memory coins9, uint256[] memory poly) =
-            pcs.replay(run.t, root, first, run.value, proof[zeroAt + ZERO_BYTES:]);
-        uint256 projected = claims.project(innerMode, raw, run.point, run.delta, coins9, poly);
-        if (residual != F.mul(beta, projected)) revert InvalidStatement();
+        uint256 slot = F.pow(run.delta, SLOT_ZERO_POWER);
+        run.value = F.add(run.value, F.scale(slot, uint256(programVkey) >> 192));
+        (uint256 residual, uint256[] memory coins, uint256[] memory poly) =
+            pcs.replay(run.t, root, z0, proof[32 + plen:zeroAt], run.value, proof[zeroAt + ZERO_BYTES:]);
+        uint256 projected = claims.project(innerMode, raw, run.point, run.delta, slot, coins, poly);
+        if (residual != projected) revert InvalidStatement();
         return true;
     }
 }

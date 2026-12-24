@@ -6,39 +6,33 @@ set_option maxRecDepth 32000
 
 namespace StageB
 
--- WHIR v2, n17 b12, one tree, public, k=[5,4], halving, 18/14
--- queries, 26/24 work, one OOD. The point is the unit slot at zero. Takes
--- the fresh query state and the context.
+-- BEEP over the 2^17 table: round zero on 2^22 points, round one on 2^21,
+-- five folds each, 11 and 8 queries after 28 and 24 bits of work. The batch
+-- claim gains the slot-zero claim T[0] = words[0] at delta^1768. Takes the
+-- fresh query state and the context.
 def opening (input c : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   require! c.size == C.size
   unchecked do
     let mut s := input
-    let base ← Pure.keccakPacked [(0x010000000b00000007776869722f763200000020,12,20),(c[C.h],0,32),
-      (0x0000000400000011000000040000000c00000003010300000000040000000000,0,32),
-      (0x000002050400000002010100000002120e000000021a180000000101,4,28)]
-    let params := parameters base 1
-    let mut h ← Pure.keccakPacked [(initHead,0,32),(initTail,21,11),(params,0,32),
-      (32,28,4),(0,0,32),(32,28,4),(loadWord proofAt,0,32)]
-    -- Seventeen zero coordinates. The query slots are still zero.
-    h ← Pure.keccakPrefixRange [(absorb,23,9),(h,0,32),(0x00000005706f696e74000000040000000000000198,11,21)]
-      s (S.xs 0) 17 8 24
-    -- The point claim at slot zero has value key word 0.
-    h ← Pure.keccakPacked [(absorb,23,9),(h,0,32),(0x0000000676616c756573000000040000000000000030,10,22),
-      ((loadWord 100 >>> 192) <<< 128,8,24),(0,8,24)]
-    h ← Pure.keccakPacked [(absorb,23,9),(h,0,32),(0x00000006646972656374000000040000000000000018,10,22),
-      (thin c[C.claim],8,24)]
-    let (h1,_) ← challenge h 0x05616c706861 0
-    let (h2,beta) ← challenge h1 0x0462657461 0
+    -- 1768 = 1024 + 512 + 128 + 64 + 32 + 8.
+    let d8 ← squareN c[C.delta] 3
+    let d32 ← squareN d8 2
+    let d64 := mul d32 d32
+    let d128 := mul d64 d64
+    let d512 ← squareN d128 2
+    let d1024 := mul d512 d512
+    let slot := mul (mul (mul d1024 d512) (mul d128 d64)) (mul d32 d8)
     s[S.ok] := c[C.ok]
-    s[S.beta] := beta
-    s[S.claim] := c[C.words 0] + mul beta c[C.claim]
-    s[S.h] := h2
+    s[S.slot] := slot
+    s[S.claim] := c[C.claim] + mul slot c[C.words 0]
+    s[S.h] := c[C.h]
     s[S.cursor] := zeroAt (loadWord 68) + 4248
     return s
 
--- Called for [0,5) and [5,9), exactly the nine coin slots. Each message
--- holds the round polynomial at 0 and 2.
+-- Called for [0,5) and [5,10), the ten coin slots. Each message holds the
+-- round polynomial c0 + c1 X + c2 X^2 as c0 and c2. The absorbed message is
+-- c0, c1, c2 with c1 = claim - 2 c0 - c2.
 @[internal] def sumcheck (input : Array Nat) (first stop : Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
@@ -52,13 +46,15 @@ def opening (input c : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
       let a := wide (loadWord pos)
       let c := wide (loadWord (pos+24))
       acc := acc ||| carry a ||| carry c
-      let t ← Pure.keccakPacked [(absorb,23,9),(h,0,32),(0x00000002736300000004,22,10),
-        (j,28,4),(48,28,4),(loadWord pos,0,32),(loadWord (pos+32),0,16)]
-      let (h1,r) ← challenge t 0x04666f6c64 j
+      let w := thin (sub claim (2*a+c))
+      let b := ((w >>> 128) <<< 160) ||| (((w >>> 64) &&& lane) <<< 80) ||| (w &&& lane)
+      let t ← Pure.keccakPacked [(absorb,23,9),(h,0,32),
+        (0x0000000d626565702f73756d636865636b00000004,11,21),(j,28,4),(72,28,4),
+        (loadWord pos,0,24),(w <<< 64,0,24),(loadWord (pos+24),0,24)]
+      let (h1,r) ← challenge t 0x9626565702f666f6c64 j
       h := h1
       s[S.coins j] := r
-      let bend := scale (sub (3*a+c) (2*claim)) half
-      claim := a + mul r (sub claim (2*a) + mul (sub r one) bend)
+      claim := a + mul r (b + mul r c)
       pos := pos+48
     s[S.ok] := s[S.ok] &&& clean acc
     s[S.h] := h
@@ -66,76 +62,78 @@ def opening (input c : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
     s[S.cursor] := pos
     return s
 
-def ood (input : Array Nat) (pos : Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
+-- The root of U1 under "beep/root1", the points z1 under "beep/z1" and the
+-- row answers y1 under "beep/y1", hashed in place like y0.
+def round1 (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
     let mut s := input
-    let t ← Pure.keccakPacked [(absorb,23,9),(s[S.h],0,32),(0x00000004726f6f74000000040000000100000020,12,20),
-      (loadWord pos,0,32)]
-    let (h,x) ← challenge t 0x036f6f64 1
-    let next ← Pure.keccakPacked [(absorb,23,9),(h,0,32),(0x00000006616e73776572000000040000000100000018,10,22),
-      (loadWord (pos+32),0,24)]
+    let pos := s[S.cursor]
+    let root := loadWord pos
+    let mut h ← Pure.keccakPacked [(absorb,23,9),(s[S.h],0,32),
+      (0x0000000a626565702f726f6f7431000000040000000000000020,6,26),(root,0,32)]
+    for t in [0:3] do
+      let (h1,z) ← challenge h 0x7626565702f7a31 t
+      h := h1
+      s[S.z1 t] := z
+    s[S.msg 0] := (absorb <<< 184) ||| (h >>> 72)
+    s[S.msg 1] := (h <<< 184) ||| 0x00000007626565702f7931000000040000000000000900
+    let at0 := pos+32
+    for i in [0:18] do
+      let k := 4*i
+      s[S.msg (2 + (k &&& 127))] := loadWord (at0+32*k)
+      s[S.msg (3 + (k &&& 127))] := loadWord (at0+32*k+32)
+      s[S.msg (4 + (k &&& 127))] := loadWord (at0+32*k+64)
+      s[S.msg (5 + (k &&& 127))] := loadWord (at0+32*k+96)
+    let next ← Tarn.Core.hashArray s 0 74 32
+    let mut acc := 0
+    for i in [0:24] do
+      let q := at0+96*i
+      acc := acc ||| carry (wide (loadWord q)) ||| carry (wide (loadWord (q+24))) |||
+        carry (wide (loadWord (q+48))) ||| carry (wide (loadWord (q+72)))
+    s[S.ok] := s[S.ok] &&& clean acc
     s[S.h] := next
-    s[S.ok] := s[S.ok] &&& canon (loadWord (pos+32))
-    s[S.xs 0] := x
-    s[S.ys 0] := loadWord (pos+32) >>> 64
-    s[S.nextRoot] := loadWord pos
-    s[S.cursor] := pos+56
+    s[S.root1] := root
+    s[S.y1At] := at0
+    s[S.cursor] := at0+2304
     return s
 
--- Entry 0 is the OOD pair. Entries 1..18 preserve query multiplicity. The
--- answers are in wire form.
-def combine (input : Array Nat) (state : Nat) : Pure (Array Nat) := tarn_do
-  require! input.size == S.size
-  unchecked do
-    let mut s := input
-    let t ← Pure.keccakPrefixRange [(absorb,23,9),(state,0,32),(0x0000000573686966740000000400000000000001b0,11,21)]
-      s (S.ys 1) 18 8 24
-    let (h,gamma) ← challenge t 0x0567616d6d61 0
-    let mut v := 0
-    for j in [0:19] do
-      v := mul (v + wide (s[S.ys 18 - j] <<< 64)) gamma
-    s[S.gamma] := gamma
-    s[S.claim] := s[S.claim] + v
-    s[S.h] := h
-    return s
-
--- Nine variables folded: 256 coefficients, absorbed under "closing". The
--- frame 02 | 4 | 32 | h | label | round 1 | length is 64 bytes, so frame and
--- data are exactly 194 words, hashed in place.
+-- The final polynomial under "beep/pf": 64 bytes of frame and 96 words.
 def terminal (input : Array Nat) (pos : Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
     let mut s := input
     let h := s[S.h]
     s[S.msg 0] := (absorb <<< 184) ||| (h >>> 72)
-    s[S.msg 1] := (h <<< 184) ||| 0x00000007636c6f73696e67000000040000000100001800
-    let n := (s.size - (S.size-192)) &&& 255
-    let ends := s.size - (S.size - S.msg 194)
-    for i in [0:n] do
-      s[ends - (n-i)] := loadWord (pos+32*i)
-    let next ← Tarn.Core.hashArray s 0 194 32
+    s[S.msg 1] := (h <<< 184) ||| 0x00000007626565702f7066000000040000000000000c00
+    for i in [0:24] do
+      let k := 4*i
+      s[S.msg (2 + (k &&& 127))] := loadWord (pos+32*k)
+      s[S.msg (3 + (k &&& 127))] := loadWord (pos+32*k+32)
+      s[S.msg (4 + (k &&& 127))] := loadWord (pos+32*k+64)
+      s[S.msg (5 + (k &&& 127))] := loadWord (pos+32*k+96)
+    let next ← Tarn.Core.hashArray s 0 98 32
     s[S.h] := next
-    s[S.cursor] := pos+6144
+    s[S.cursor] := pos+3072
     return s
 
--- The 256 canonical coefficients at pos. Leaves the carries in value.
+-- The 128 coefficients at pos. Leaves the carries in value.
 def load (input : Array Nat) (pos : Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == P.size
   unchecked do
     let mut t := input
     let mut acc := 0
     let mut at0 := pos
-    for i in [0:64] do
+    for i in [0:32] do
       let k := 4*i
       let v0 := wide (loadWord (at0+0))
-      t[P.poly 0 + (k &&& 252)] := v0
+      t[P.poly 0 + (k &&& 124)] := v0
       let v1 := wide (loadWord (at0+24))
-      t[P.poly 1 + (k &&& 252)] := v1
+      t[P.poly 1 + (k &&& 124)] := v1
       let v2 := wide (loadWord (at0+48))
-      t[P.poly 2 + (k &&& 252)] := v2
+      t[P.poly 2 + (k &&& 124)] := v2
       let v3 := wide (loadWord (at0+72))
-      t[P.poly 3 + (k &&& 252)] := v3
+      t[P.poly 3 + (k &&& 124)] := v3
       acc := acc ||| carry v0 ||| carry v1 ||| carry v2 ||| carry v3
       at0 := at0+96
     t[P.value] := acc

@@ -16,10 +16,9 @@ natural number operations under the stated bounds.
   `lane_limbs` reads the three limbs of a pair, while the multipliers that
   went in sum to at most 2^69. This covers `fixed_exact` (three limbs below
   10 p), the final polynomial (eight powers below p) and the round-zero
-  rows (32 values below p).
-* `carry_exact` is the canonicity test, `lift_up` and `lift_down` the signed
-  words of the transform in `columns0` and `row32`, `fold1_exact` one fold of
-  round one and `rank_lanes` the sort of the query indices.
+  leaves (32 values below 2^64).
+* `carry_exact` is the canonicity test and `rank_lanes` the sort of the
+  query indices.
 -/
 
 namespace StageB.Bounds
@@ -366,55 +365,6 @@ theorem carry_exact {a b c : Nat} (ha : a < 0x10000000000000000) (hb : b < 0x100
     rw [e, wadd_lit (by unfold reg; omega)]; unfold reg; omega
   rw [s, p_lit, bit, bit, bit]
   refine ⟨decide_eq_decide.mpr ?_, decide_eq_decide.mpr ?_, decide_eq_decide.mpr ?_⟩ <;> exact ⟨fun _ => by omega, fun _ => by omega⟩
-
-/-- A signed word `w` of value `t`, at most 2^147 p in size, is lifted to
-    the exact nonnegative number t + 2^147 p. -/
-theorem lift_up {w : Nat} {t : Int}
-    (h : (w : Int) % 0x10000000000000000000000000000000000000000000000000000000000000000 =
-      t % 0x10000000000000000000000000000000000000000000000000000000000000000)
-    (lo : -(0x7fffffff800000008000000000000000000000000000000000000 : Int) ≤ t)
-    (hi : t ≤ 0x7fffffff800000008000000000000000000000000000000000000) :
-    (wadd w StageB.above : Int) = t + 0x7fffffff800000008000000000000000000000000000000000000 := by
-  have e : StageB.above = 0x7fffffff800000008000000000000000000000000000000000000 := by decide
-  rw [e]; unfold wadd; omega
-
-/-- The same for a twiddle with a minus sign. -/
-theorem lift_down {w : Nat} {t : Int}
-    (h : (w : Int) % 0x10000000000000000000000000000000000000000000000000000000000000000 =
-      t % 0x10000000000000000000000000000000000000000000000000000000000000000)
-    (hw : w < 0x10000000000000000000000000000000000000000000000000000000000000000)
-    (lo : -(0x7fffffff800000008000000000000000000000000000000000000 : Int) ≤ t)
-    (hi : t ≤ 0x7fffffff800000008000000000000000000000000000000000000) :
-    (Tarn.wsub StageB.above w : Int) = 0x7fffffff800000008000000000000000000000000000000000000 - t := by
-  have e : StageB.above = 0x7fffffff800000008000000000000000000000000000000000000 := by decide
-  rw [e]; unfold Tarn.wsub; omega
-
-/-- The transform's words stay within that size: a first-level word is below
-    2^113 and takes a shift of at most 90, a last-level word below 2^189. -/
-theorem lift_sizes : 2 ^ 113 * 2 ^ 90 ≤ StageB.above ∧ 2 ^ 189 ≤ StageB.above ∧
-    StageB.above % StageB.p = 0 ∧ 2 * StageB.above < 2 ^ 256 := by decide
-
-/-- The limbs of e = (c-1) a - (c+1) b of a round-one fold, for canonical c
-    and limbs below 2^64, are exact, and their products by a coin limb leave
-    room for the five terms of `fold1`. -/
-theorem fold1_exact {c u v r : Nat} (hc : c < StageB.p) (hu : u < 0x10000000000000000)
-    (hv : v < 0x10000000000000000) (hr : r < 0x10000000000000000) :
-    let e := wadd (wmul (Tarn.wsub (wadd c StageB.p) 1) u) (wmul (Tarn.wsub (Tarn.wsub StageB.p 1) c) v)
-    e = (c + 0xffffffff00000000) * u + (0xffffffff00000000 - c) * v ∧
-      wmul r e = r * e ∧ 5 * (r * e) + 0x20000000000000000 < 2 ^ 256 := by
-  intro e
-  rw [p_lit] at hc
-  have up : Tarn.wsub (wadd c StageB.p) 1 = c + 0xffffffff00000000 := by
-    rw [p_lit]; unfold Tarn.wsub wadd; omega
-  have down : Tarn.wsub (Tarn.wsub StageB.p 1) c = 0xffffffff00000000 - c := by
-    rw [p_lit]; unfold Tarn.wsub; omega
-  have q1 := prod_le (show c + 0xffffffff00000000 < 0x20000000000000000 from by omega) hu
-  have q2 := prod_le (show 0xffffffff00000000 - c < 0x10000000000000000 from by omega) hv
-  have he : e = (c + 0xffffffff00000000) * u + (0xffffffff00000000 - c) * v := by
-    show wadd (wmul (Tarn.wsub (wadd c StageB.p) 1) u) (wmul (Tarn.wsub (Tarn.wsub StageB.p 1) c) v) = _
-    rw [up, down, wmul_lit (by omega), wmul_lit (by omega), wadd_lit (by omega)]
-  have q3 := prod_le hr (show e < 0x400000000000000000000000000000000 from by rw [he]; omega)
-  exact ⟨he, wmul_lit (by omega), by omega⟩
 
 /-- The comparison lanes of `sampleQueries`: with keys below 2^29 a lane holds
     k + 2^29 - w without a borrow, and its bit 29 says w ≤ k. -/

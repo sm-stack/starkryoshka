@@ -24,41 +24,44 @@ abbrev low : Nat := 0xffffffffffffffffffff
 -- capacity, the roots and the first 68 publics in this order. The publics
 -- keep a mode-independent layout: gate, row 12, rho, z 12, eta, wire 2,
 -- beta, coins 17, ood, gamma 2, values 8, ten pinned chain constants, v.
--- Absent private fields are zero. The tab slots and those from pre on are scratch, which
--- is not cleared between the frames. airCheck and claimValues run in their
--- own contracts on a private array of this layout. The tab slots come first
--- because Tarn proves the hash of more than 64 words only from slot zero.
+-- Absent private fields are zero. z0 holds the BEEP round-zero points. The
+-- tab slots and those from pre to leaf are scratch, which is not cleared between
+-- the frames. airCheck and claimValues run in their own contracts on a
+-- private array of this layout. The tab slots come first because Tarn proves
+-- the hash of more than 64 words only from slot zero.
 buffer! C [
-  tab : 72, ok : 1, h : 1, claim : 1, mode : 1, alpha : 1, delta : 1, point : 11,
+  tab : 74, ok : 1, h : 1, claim : 1, mode : 1, alpha : 1, delta : 1, point : 11,
   words : 8, cap : 4, roots : 8, pub : 69, opens : 89,
-  pre : 24, sel : 12, st : 17, leaf : 32
+  pre : 24, sel : 12, st : 17, leaf : 32, z0 : 3
 ]
 
--- The query state of the WHIR proof. Slot 0 of xs and ys is the OOD pair and
--- slots 1..18 are the draws of round zero. The distinct indices of a round are
--- in idx, with their points and folded values in pts and val. The message
--- of the final polynomial comes first, as tab does in C.
+-- The BEEP query state. msg holds the absorbed y1 and the final polynomial,
+-- as tab does in C. The distinct indices of a round are in idx, with their
+-- domain points and folded leaves in pts and val; place maps each draw to
+-- its distinct index. xs keeps the round-zero points in draw order. eq is
+-- the round-zero row table and wt its lane words.
 buffer! S [
-  msg : 194,
-  ok : 1, h : 1, claim : 1, cursor : 1, beta : 1, gamma : 1, nextRoot : 1,
-  coins : 9, draw : 18, sorted : 32, slot : 32, count : 1, nodes : 32,
-  idx : 32, xs : 19, ys : 19, pts : 32, val : 32, leaf : 32, fac : 12,
-  wt : 64, pw : 96
+  msg : 98,
+  ok : 1, h : 1, claim : 1, cursor : 1, gamma : 1, root1 : 1, slot : 1, y1At : 1,
+  coins : 10, z1 : 3, y1v : 3, draw : 16, sorted : 16, place : 16, count : 1, nodes : 16,
+  idx : 16, pts : 16, val : 16, xs : 11, eq : 32, wt : 64
 ]
 
--- The end of the check. Final reads the 32 round points (18 of round zero,
--- 14 of round one) and the polynomial, and leaves the values at the round-one
--- points and the part of the terminal claim behind the unit slot in rest.
--- Functional reads the challenges and the polynomial and leaves value.
+-- The end of the check. Final reads the points, the folded y1 and round-one
+-- leaves and the final polynomial, sets ok when the polynomial agrees with
+-- them, and leaves the round-zero terms in rest. Functional
+-- reads the challenges and the polynomial and leaves value. The first 96
+-- words agree with T.
 buffer! P [
-  value : 1, mode : 1, delta : 1, point : 11, pub : 69, coins : 9,
-  gamma : 1, ood : 1, rest : 1, xs : 32, vals : 14, poly : 256
+  value : 1, mode : 1, delta : 1, point : 11, pub : 69, coins : 10, slot : 1, pad : 2,
+  ok : 1, rest : 1, gamma : 1, count : 1, y1v : 3, z0 : 3, z1 : 3, xs0 : 11, xs1 : 8,
+  val1 : 8, poly : 128
 ]
--- The private arrays of the two: T starts with the first fields of P.
-buffer! E [ pack : 520, ats : 32, vals : 32 ]
+-- The private arrays of the two.
+buffer! E [ pack : 264, ats : 19, vals : 19, ok : 1, rest : 1 ]
 buffer! T [
-  value : 1, mode : 1, delta : 1, point : 11, pub : 69, coins : 9,
-  poly : 256, dp : 65, eq : 64, ker : 48, row : 48, rate : 4, pack : 512, sum : 293
+  value : 1, mode : 1, delta : 1, point : 11, pub : 69, coins : 10, slot : 1, pad : 2,
+  poly : 128, dp : 65, eq : 64, ker : 48, row : 48, rate : 4, pack : 64, sum : 165
 ]
 
 -- Canonical positions inside C.pub and T.pub.
@@ -167,8 +170,9 @@ def limb2 (v : Nat) := v &&& low134
 def join (a b c : Nat) := (a <<< 160) ||| (b <<< 80) ||| c
 def ofBase (x : Nat) := x <<< 160
 
--- Draw frame, with label encoded as its big-endian length and ASCII.
--- The final three parts are u32 round, index and retry.
+-- Draw frame, with label encoded as its big-endian length and ASCII, so
+-- its value fixes its byte count. The final three parts are u32 round, index
+-- and retry.
 @[internal] def drawHash (state label round index retry : Nat) : Pure Nat := tarn_do
   let tail := (4 <<< 160) ||| (round <<< 128) ||| (4 <<< 96) ||| (index <<< 64) ||| (4 <<< 32) ||| retry
   let mut digest := 0
@@ -181,7 +185,13 @@ def ofBase (x : Nat) := x <<< 160
       if label < 0x1000000000000 then
         digest ← Pure.keccakPacked [(0x030000000500000020,23,9),(state,0,32),(label,23,9),(tail,8,24)]
       else
-        digest ← Pure.keccakPacked [(0x030000000500000020,23,9),(state,0,32),(label,21,11),(tail,8,24)]
+        if label < 0x10000000000000000 then
+          digest ← Pure.keccakPacked [(0x030000000500000020,23,9),(state,0,32),(label,21,11),(tail,8,24)]
+        else
+          if label < 0x100000000000000000000 then
+            digest ← Pure.keccakPacked [(0x030000000500000020,23,9),(state,0,32),(label,19,13),(tail,8,24)]
+          else
+            digest ← Pure.keccakPacked [(0x030000000500000020,23,9),(state,0,32),(label,18,14),(tail,8,24)]
   return digest
 
 def squareN (x n : Nat) : Pure Nat := tarn_do
@@ -198,19 +208,8 @@ def squareN (x n : Nat) : Pure Nat := tarn_do
   for retry in [0:4294967296] do
     h ← drawHash state label round 0 retry
     found := canon h
-    if found == 1 then
-      if label == 0x036f6f64 then
-        -- OOD excludes the 2^12 subgroup and the shifted 2^28 domain.
-        let y ← squareN (wide h) 12
-        let z ← squareN y 16
-        found := wiszero (weq y one ||| weq z 0xf52dac93873eb7ce0000000000000000000000000000000000000000)
-      if found == 1 then break
+    if found == 1 then break
   require! found == 1
   return (h,wide h)
-
--- H(Init, [params tag, base, [0]]). WHIR keeps v1, GKR sessions use v2.
-def parameters [ChainCtx] (base version : Nat) : Nat := keccakPacked [
-    (0x010000000300000016737461726b72796f73686b612f706172616d732f763000 + (version <<< 8),0,32),
-    (32,29,3),(base,0,32),(0x100,27,5)]
 
 end StageB
