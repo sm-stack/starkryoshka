@@ -140,6 +140,157 @@ impl LeanVmTrace {
         }
         out
     }
+
+    /// Encode this trace into the `"LVMTR01\0"` binary wire format shared with patched
+    /// upstream `leanEthereum/leanVM@521e2b2` (`examples/export_case_a_trace.rs`).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            48 + self.perms.len() * WIDTH * 16
+                + self.k_muls.len() * 24
+                + (self.e_muls.len() + self.e_adds.len()) * 72,
+        );
+        out.extend_from_slice(b"LVMTR01\0");
+        out.extend_from_slice(&(self.stats.proof_bytes as u64).to_le_bytes());
+        out.extend_from_slice(&(self.perms.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.k_muls.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.e_muls.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.e_adds.len() as u64).to_le_bytes());
+        for p in &self.perms {
+            for &x in &p.input {
+                out.extend_from_slice(&x.as_u64().to_le_bytes());
+            }
+            for &x in &p.output {
+                out.extend_from_slice(&x.as_u64().to_le_bytes());
+            }
+        }
+        for r in &self.k_muls {
+            out.extend_from_slice(&r.a.0.to_le_bytes());
+            out.extend_from_slice(&r.b.0.to_le_bytes());
+            out.extend_from_slice(&r.out.0.to_le_bytes());
+        }
+        for r in &self.e_muls {
+            for w in [
+                r.a.c0, r.a.c1, r.a.c2, r.b.c0, r.b.c1, r.b.c2, r.out.c0, r.out.c1, r.out.c2,
+            ] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for r in &self.e_adds {
+            for w in [
+                r.a.c0, r.a.c1, r.a.c2, r.b.c0, r.b.c1, r.b.c2, r.out.c0, r.out.c1, r.out.c2,
+            ] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Decode a `"LVMTR01\0"` binary trace exported by patched upstream `leanVM`.
+    ///
+    /// Returns `None` on malformed header, truncation, noncanonical Goldilocks lanes,
+    /// or trailing bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (magic, mut rest) = bytes.split_first_chunk::<8>()?;
+        if magic != b"LVMTR01\0" {
+            return None;
+        }
+        let read_u64 = |buf: &mut &[u8]| -> Option<u64> {
+            let (chunk, tail) = buf.split_first_chunk::<8>()?;
+            *buf = tail;
+            Some(u64::from_le_bytes(*chunk))
+        };
+        let proof_bytes = usize::try_from(read_u64(&mut rest)?).ok()?;
+        let perm_len = usize::try_from(read_u64(&mut rest)?).ok()?;
+        let base_mul_len = usize::try_from(read_u64(&mut rest)?).ok()?;
+        let ext_mul_len = usize::try_from(read_u64(&mut rest)?).ok()?;
+        let ext_add_len = usize::try_from(read_u64(&mut rest)?).ok()?;
+
+        let mut perms = Vec::with_capacity(perm_len);
+        for _ in 0..perm_len {
+            let mut input = [Fp::ZERO; WIDTH];
+            let mut output = [Fp::ZERO; WIDTH];
+            for slot in &mut input {
+                let raw = read_u64(&mut rest)?;
+                if raw >= starkryoshka_field::MODULUS {
+                    return None;
+                }
+                *slot = Fp::from_u64(raw);
+            }
+            for slot in &mut output {
+                let raw = read_u64(&mut rest)?;
+                if raw >= starkryoshka_field::MODULUS {
+                    return None;
+                }
+                *slot = Fp::from_u64(raw);
+            }
+            perms.push(PermRecord { input, output });
+        }
+        let mut k_muls = Vec::with_capacity(base_mul_len);
+        for _ in 0..base_mul_len {
+            let a = K(read_u64(&mut rest)?);
+            let b = K(read_u64(&mut rest)?);
+            let out = K(read_u64(&mut rest)?);
+            k_muls.push(KMulRecord { a, b, out });
+        }
+        let mut e_muls = Vec::with_capacity(ext_mul_len);
+        for _ in 0..ext_mul_len {
+            let a = E::new(
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+            );
+            let b = E::new(
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+            );
+            let out = E::new(
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+            );
+            e_muls.push(EMulRecord { a, b, out });
+        }
+        let mut e_adds = Vec::with_capacity(ext_add_len);
+        for _ in 0..ext_add_len {
+            let a = E::new(
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+            );
+            let b = E::new(
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+            );
+            let out = E::new(
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+                read_u64(&mut rest)?,
+            );
+            e_adds.push(EAddRecord { a, b, out });
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        let stats = LeanVmStats {
+            poseidon2_perms: perms.len(),
+            e_muls: e_muls.len(),
+            e_adds: e_adds.len(),
+            k_muls: k_muls.len(),
+            proof_bytes,
+        };
+        Some(Self {
+            perms,
+            e_muls,
+            e_adds,
+            k_muls,
+            record_ops: true,
+            stats,
+        })
+    }
 }
 
 impl PermSink for LeanVmTrace {

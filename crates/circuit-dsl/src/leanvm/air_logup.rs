@@ -1,73 +1,62 @@
-//! Plonkish AIR-LogUp over Goldilocks³ (`Ef = Fp[u]/(u^3 - u - 1)`).
+//! Compressed Plonkish AIR-LogUp over Goldilocks³ (`Ef = Fp[u]/(u^3 - u - 1)`) for
+//! algebraic `GF(2^64)` / `GF(2^192)` verification.
 //!
-//! Checks `Q = 8` lookup queries per row against two deterministic 65,536-entry byte tables
-//! (`XOR_8` and `CLMUL_8`, indexed by `row = 256 * a + b` for `row < 65_536`) using:
-//! - Five pairwise-batched `Ef` inverse columns (`inv[0..4]` for the 8 queries, `inv[4]` for
-//!   the two table multiplicity entries), each constrained by a **degree-3** identity:
-//!   `I * (gamma - x_a) * (gamma - x_b) = s_a * (gamma - x_b) + s_b * (gamma - x_a)`.
-//! - One running-sum `Ef` column `S` constrained by the **degree-1** transition:
-//!   `S(row + 1) - S(row) = I_0 + I_1 + I_2 + I_3 - I_4`, with `S(0) = 0` and final balance
-//!   `S(N - 1) + delta(N - 1) = 0`.
+//! Checks **`Q = 16` lookup queries per row** (zero selector columns — unused padding slots
+//! query `(TAG_U16, 0)`, row `0` of Table 0) against two deterministic `65,536`-row tables:
+//! - Table 0 (`U16`): `0..65_536`, 16-bit binary polynomial limbs (`4` limbs per `K = GF(2^64)`),
+//! - Table 1 (`TRIPLE5`): `0..32_768`, packed triples of 5-bit carry coefficients `(h0, h1, h2)`
+//!   for the algebraic polynomial identity `P(a; tau) * P(b; tau) = P(r_lo; tau) + tau^64 P(r_hi; tau) + 2 H(tau)`.
 //!
-//! Because every constraint has degree `<= 3` (or `<= 4` with a row selector), Stage A stays
-//! a single Zerocheck + WHIR proof without requiring a separate LogUp-GKR protocol in Stage B.
+//! Layout fits inside the exact `COLS = 32` (`COL_LOG = 5`) WHIR tables:
+//! - `main_table`: `16` query columns + `2` multiplicity columns = `18` active `Fp` columns.
+//! - `aux_table`: `9` pairwise-batched `Ef` inverse columns (`27` `Fp`) + `1` `Ef` running sum (`3` `Fp`) = `30` `Fp` columns.
+//! - Maximum constraint degree = **3**, with strictly linear/quadratic closed-form `DirectEval`
+//!   table MLEs (zero setup trees!).
 
 use starkryoshka_field::{Ef, Fp};
 
-/// Number of lookup queries emitted per execution row.
-pub const QUERIES_PER_ROW: usize = 8;
-/// Number of pairwise-batched `LogUp` inverse `Ef` columns (`4` query pairs + `1` table pair).
-pub const NUM_INV_COLS: usize = 5;
-/// Exact size of the unified 8-bit `XOR_8` / `CLMUL_8` table (`256 * 256`).
+/// Number of lookup queries emitted per execution row (no selector columns required).
+pub const QUERIES_PER_ROW: usize = 16;
+/// Number of pairwise-batched `LogUp` inverse `Ef` columns (`8` query pairs + `1` table pair).
+pub const NUM_INV_COLS: usize = 9;
+/// Exact size of the `U16` table (`2^16 = 65_536`).
 pub const TABLE_ROWS: usize = 1 << 16;
+/// Active entries of the `TRIPLE5` table (`2^15 = 32_768`; rows `32_768..65_536` are zero).
+pub const TRIPLE5_ROWS: usize = 1 << 15;
 
-/// Domain tag for `XOR_8` lookup entries.
-pub const TAG_XOR: u64 = 1;
-/// Domain tag for `CLMUL_8` lookup entries.
-pub const TAG_CLMUL: u64 = 2;
+/// Domain tag for `U16` limb lookups (bits `16..`).
+pub const TAG_U16: u64 = 1;
+/// Domain tag for `TRIPLE5` packed 5-bit carry triple lookups (bits `16..`).
+pub const TAG_TRIPLE5: u64 = 2;
 
-/// Exact 8×8 → 15-bit carry-less product of two bytes `a, b`.
+/// Pack a 16-bit limb `x` into a `U16` lookup entry (`(TAG_U16 << 16) | x`).
 #[must_use]
-pub const fn clmul8(a: u8, b: u8) -> u16 {
-    let mut acc = 0u16;
-    let mut i = 0u32;
-    while i < 8 {
-        if ((b >> i) & 1) != 0 {
-            acc ^= (a as u16) << i;
-        }
-        i += 1;
+pub const fn pack_u16(x: u16) -> Fp {
+    Fp::from_u64((TAG_U16 << 16) | (x as u64))
+}
+
+/// Pack three 5-bit carry coefficients `(h0, h1, h2) in [0..32)^3` into a `TRIPLE5` lookup entry.
+#[must_use]
+pub const fn pack_triple5(h0: u8, h1: u8, h2: u8) -> Fp {
+    let idx = ((h0 & 31) as u64) | (((h1 & 31) as u64) << 5) | (((h2 & 31) as u64) << 10);
+    Fp::from_u64((TAG_TRIPLE5 << 16) | idx)
+}
+
+/// Deterministic `U16` table value at `row < 65_536`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub const fn u16_table_entry(row: usize) -> Fp {
+    pack_u16(row as u16)
+}
+
+/// Deterministic `TRIPLE5` table value at `row < 32_768`, and `0` for `row >= 32_768`.
+#[must_use]
+pub const fn triple5_table_entry(row: usize) -> Fp {
+    if row < TRIPLE5_ROWS {
+        Fp::from_u64((TAG_TRIPLE5 << 16) | (row as u64))
+    } else {
+        Fp::ZERO
     }
-    acc
-}
-
-/// Pack `(TAG_XOR, a, b, c)` into one canonical Goldilocks base element (`< 2^26 < p_GL`).
-#[must_use]
-pub const fn pack_xor(a: u8, b: u8, c: u8) -> Fp {
-    Fp::from_u64((TAG_XOR << 24) | ((a as u64) << 16) | ((b as u64) << 8) | (c as u64))
-}
-
-/// Pack `(TAG_CLMUL, a, b, prod15)` into one canonical Goldilocks base element (`< 2^34 < p_GL`).
-#[must_use]
-pub const fn pack_clmul(a: u8, b: u8, prod: u16) -> Fp {
-    Fp::from_u64((TAG_CLMUL << 32) | ((a as u64) << 24) | ((b as u64) << 16) | (prod as u64))
-}
-
-/// Deterministic `XOR_8` table value at `row < 65_536` (`row = 256 * a + b`).
-#[must_use]
-#[allow(clippy::cast_possible_truncation)]
-pub const fn xor_table_entry(row: usize) -> Fp {
-    let a = ((row >> 8) & 0xff) as u8;
-    let b = (row & 0xff) as u8;
-    pack_xor(a, b, a ^ b)
-}
-
-/// Deterministic `CLMUL_8` table value at `row < 65_536` (`row = 256 * a + b`).
-#[must_use]
-#[allow(clippy::cast_possible_truncation)]
-pub const fn clmul_table_entry(row: usize) -> Fp {
-    let a = ((row >> 8) & 0xff) as u8;
-    let b = (row & 0xff) as u8;
-    pack_clmul(a, b, clmul8(a, b))
 }
 
 /// Indicator that `row < 65_536`: `prod_{j >= 16} (1 - z_j)`.
@@ -80,79 +69,38 @@ fn table_region_indicator(point: &[Ef]) -> Ef {
     ind
 }
 
-/// Exact closed-form `DirectEval` multilinear extension of `xor_table_entry(row)` at `point`
-/// (`point.len() >= 16`, low bits `0..8 = b`, bits `8..16 = a`, high bits `>= 16` zeroed).
-///
-/// Uses `xor_8_mle(a, b) = sum_{i=0..7} 2^i (a_i + b_i - 2 a_i b_i)`.
+/// Exact closed-form `DirectEval` multilinear extension of `u16_table_entry(row)` at `point`
+/// (`point.len() >= 16`): `prod_{j>=16}(1 - z_j) * ((TAG_U16 << 16) + sum_{i=0..15} 2^i z_i)`.
 #[must_use]
-pub fn xor_table_mle(point: &[Ef]) -> Ef {
-    let mut a_val = Ef::ZERO;
-    let mut b_val = Ef::ZERO;
-    let mut xor_val = Ef::ZERO;
-    let two = Ef::from_u64(2);
-    for i in 0..8 {
-        let pow = Ef::from_u64(1u64 << i);
-        let b_i = point[i];
-        let a_i = point[8 + i];
-        b_val += pow * b_i;
-        a_val += pow * a_i;
-        xor_val += pow * (a_i + b_i - two * a_i * b_i);
+pub fn u16_table_mle(point: &[Ef]) -> Ef {
+    let mut val = Ef::from_u64(TAG_U16 << 16);
+    for (i, &z) in point.iter().enumerate().take(16) {
+        val += Ef::from_u64(1u64 << i) * z;
     }
-    let packed = Ef::from_u64(TAG_XOR << 24)
-        + Ef::from_u64(1u64 << 16) * a_val
-        + Ef::from_u64(1u64 << 8) * b_val
-        + xor_val;
-    table_region_indicator(point) * packed
+    table_region_indicator(point) * val
 }
 
-/// Exact closed-form `DirectEval` multilinear extension of `clmul_table_entry(row)` at `point`
-/// (`point.len() >= 16`, low bits `0..8 = b`, bits `8..16 = a`, high bits `>= 16` zeroed).
-///
-/// Uses `clmul_8_mle(a, b) = sum_{k=0..14} 2^k * (1 - prod_{i+j=k} (1 - 2 a_i b_j)) / 2`.
-/// Each `a_i` and `b_j` appears at most once per bit `k`, so the expression is strictly
-/// multilinear and matches `clmul8(a, b)` on all `65_536` Boolean vertices.
+/// Exact closed-form `DirectEval` multilinear extension of `triple5_table_entry(row)` at `point`
+/// (`point.len() >= 16`): `prod_{j>=15}(1 - z_j) * ((TAG_TRIPLE5 << 16) + sum_{i=0..14} 2^i z_i)`.
 #[must_use]
-pub fn clmul_table_mle(point: &[Ef]) -> Ef {
-    let mut a_val = Ef::ZERO;
-    let mut b_val = Ef::ZERO;
-    for i in 0..8 {
-        let pow = Ef::from_u64(1u64 << i);
-        b_val += pow * point[i];
-        a_val += pow * point[8 + i];
+pub fn triple5_table_mle(point: &[Ef]) -> Ef {
+    let mut val = Ef::from_u64(TAG_TRIPLE5 << 16);
+    for (i, &z) in point.iter().enumerate().take(15) {
+        val += Ef::from_u64(1u64 << i) * z;
     }
-    let two = Ef::from_u64(2);
-    let half = Ef::from_base(Fp::from_u64(0x7fff_ffff_8000_0001)); // 2^-1 mod p_GL
-    let mut prod_val = Ef::ZERO;
-    for k in 0..15usize {
-        let i_lo = k.saturating_sub(7);
-        let i_hi = k.min(7);
-        let mut parity_prod = Ef::ONE;
-        for i in i_lo..=i_hi {
-            let j = k - i;
-            parity_prod *= Ef::ONE - two * point[8 + i] * point[j];
-        }
-        let bit_mle = (Ef::ONE - parity_prod) * half;
-        prod_val += Ef::from_u64(1u64 << k) * bit_mle;
-    }
-    let packed = Ef::from_u64(TAG_CLMUL << 32)
-        + Ef::from_u64(1u64 << 24) * a_val
-        + Ef::from_u64(1u64 << 16) * b_val
-        + prod_val;
-    table_region_indicator(point) * packed
+    table_region_indicator(point) * (Ef::ONE - point[15]) * val
 }
 
-/// One row's Plonkish AIR-LogUp columns (evaluated in `Ef` during Zerocheck).
+/// One row's compressed Plonkish AIR-LogUp columns (evaluated in `Ef` during Zerocheck).
 #[derive(Clone, Copy, Debug)]
 pub struct LogUpRow {
-    /// Eight packed lookup query values.
+    /// Sixteen packed lookup query values (unused slots carry `pack_u16(0)`).
     pub queries: [Ef; QUERIES_PER_ROW],
-    /// Eight Boolean query-active selectors (`0` or `1`).
-    pub selectors: [Ef; QUERIES_PER_ROW],
-    /// Table values `(T_xor, T_clmul)` at this row.
+    /// Table values `(T_u16, T_triple5)` at this row.
     pub table_vals: [Ef; 2],
-    /// Committed multiplicities `(m_xor, m_clmul)` at this row.
+    /// Committed multiplicities `(m_u16, m_triple5)` at this row.
     pub table_mults: [Ef; 2],
-    /// Five pairwise-batched `LogUp` inverses (`inv[0..4]` queries, `inv[4]` tables).
+    /// Nine pairwise-batched `LogUp` inverses (`inv[0..8]` queries, `inv[8]` tables).
     pub invs: [Ef; NUM_INV_COLS],
     /// Running `LogUp` sum `S(row)`.
     pub sum: Ef,
@@ -160,14 +108,13 @@ pub struct LogUpRow {
     pub next_sum: Ef,
 }
 
-/// Evaluate all Plonkish AIR-LogUp constraints on one row, batched by powers of `alpha`.
+/// Evaluate all compressed Plonkish AIR-LogUp constraints on one row, batched by `alpha`.
 ///
-/// Constraints (16 total, maximum degree 3):
-/// - 8 Boolean selector checks `sel_i * (sel_i - 1) = 0`
-/// - 4 query-pair inverse identities `inv_k * da * db - sel_{2k} * db - sel_{2k+1} * da = 0`
-/// - 1 table-pair inverse identity `inv_4 * dt0 * dt1 - m_0 * dt1 - m_1 * dt0 = 0`
-/// - 1 running-sum transition (`not_last * (S(row+1) - S(row) - delta) = 0`)
-/// - 2 boundary checks (`is_first * S(row) = 0` and `is_last * (S(row) + delta) = 0`)
+/// Constraints (**12 total**, maximum degree **3**):
+/// - `8` query-pair inverse identities: `inv_k * da * db - (da + db) = 0`
+/// - `1` table-pair inverse identity: `inv_8 * dt0 * dt1 - m_0 * dt1 - m_1 * dt0 = 0`
+/// - `1` running-sum transition: `(1 - is_last) * (S(row+1) - S(row) - delta) = 0`
+/// - `2` boundary checks: `is_first * S(row) = 0` and `is_last * (S(row) + delta) = 0`
 #[must_use]
 pub fn evaluate_logup_row(row: &LogUpRow, gamma: Ef, is_first: Ef, is_last: Ef, alpha: Ef) -> Ef {
     let mut acc = Ef::ZERO;
@@ -175,21 +122,20 @@ pub fn evaluate_logup_row(row: &LogUpRow, gamma: Ef, is_first: Ef, is_last: Ef, 
         acc = acc * alpha + c;
     };
 
-    for &sel in &row.selectors {
-        push(sel * (sel - Ef::ONE));
-    }
-
-    for k in 0..4 {
+    for k in 0..8 {
         let da = gamma - row.queries[2 * k];
         let db = gamma - row.queries[2 * k + 1];
-        push(row.invs[k] * da * db - row.selectors[2 * k] * db - row.selectors[2 * k + 1] * da);
+        push(row.invs[k] * da * db - da - db);
     }
 
     let dt0 = gamma - row.table_vals[0];
     let dt1 = gamma - row.table_vals[1];
-    push(row.invs[4] * dt0 * dt1 - row.table_mults[0] * dt1 - row.table_mults[1] * dt0);
+    push(row.invs[8] * dt0 * dt1 - row.table_mults[0] * dt1 - row.table_mults[1] * dt0);
 
-    let delta = row.invs[0] + row.invs[1] + row.invs[2] + row.invs[3] - row.invs[4];
+    let mut delta = -row.invs[8];
+    for k in 0..8 {
+        delta += row.invs[k];
+    }
     let not_last = Ef::ONE - is_last;
     push(not_last * (row.next_sum - row.sum - delta));
     push(is_first * row.sum);
@@ -197,116 +143,116 @@ pub fn evaluate_logup_row(row: &LogUpRow, gamma: Ef, is_first: Ef, is_last: Ef, 
     acc
 }
 
-/// Witness table for Plonkish AIR-LogUp (prover side).
+/// Witness table for compressed Plonkish AIR-LogUp (prover side).
 #[cfg(feature = "prover")]
 pub mod prover {
-    use super::{NUM_INV_COLS, QUERIES_PER_ROW, TABLE_ROWS, clmul_table_entry, xor_table_entry};
+    use super::{
+        NUM_INV_COLS, QUERIES_PER_ROW, TABLE_ROWS, TAG_TRIPLE5, TAG_U16, TRIPLE5_ROWS, pack_u16,
+        triple5_table_entry, u16_table_entry,
+    };
     use starkryoshka_field::{Ef, Fp};
 
     /// Main-trace lookup query row (committed before `gamma` is drawn).
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Copy, Debug)]
     pub struct QueryRow {
-        /// Packed lookup queries.
+        /// Sixteen packed lookup queries (padding slots default to `pack_u16(0)`).
         pub queries: [Fp; QUERIES_PER_ROW],
-        /// Active selector bits (`0` or `1`).
-        pub selectors: [Fp; QUERIES_PER_ROW],
+    }
+
+    impl Default for QueryRow {
+        fn default() -> Self {
+            Self {
+                queries: [pack_u16(0); QUERIES_PER_ROW],
+            }
+        }
     }
 
     /// Auxiliary `LogUp` witness columns (computed after `gamma` is drawn).
     #[derive(Clone, Debug)]
     pub struct LogUpAux {
-        /// Multiplicity of each `XOR_8` entry (`len == n_rows`, zero past `TABLE_ROWS`).
-        pub mult_xor: Vec<Fp>,
-        /// Multiplicity of each `CLMUL_8` entry (`len == n_rows`, zero past `TABLE_ROWS`).
-        pub mult_clmul: Vec<Fp>,
-        /// Five pairwise-batched `Ef` inverses per row.
+        /// Multiplicity of each `U16` entry (`len == n_rows`, zero past `TABLE_ROWS`).
+        pub mult_u16: Vec<Fp>,
+        /// Multiplicity of each `TRIPLE5` entry (`len == n_rows`, zero past `TRIPLE5_ROWS`).
+        pub mult_triple5: Vec<Fp>,
+        /// Nine pairwise-batched `Ef` inverses per row.
         pub invs: Vec<[Ef; NUM_INV_COLS]>,
         /// Running sum `S(row)` per row.
         pub sums: Vec<Ef>,
     }
 
-    /// Build the exact multiplicity and `LogUp` auxiliary columns for `rows` at challenge `gamma`.
+    /// Count exact table multiplicities for `rows` before `gamma` is drawn.
     ///
-    /// Returns `None` if `rows.len() < TABLE_ROWS`, any query is absent from the fixed tables,
-    /// or `gamma` hits a table/query pole (probability `<= 10 * n / |Ef|`).
+    /// Returns `None` if `rows.len() < TABLE_ROWS`, not power-of-two, or any query is out of range.
     #[must_use]
-    pub fn build_aux(rows: &[QueryRow], gamma: Ef) -> Option<LogUpAux> {
+    pub fn count_multiplicities(rows: &[QueryRow]) -> Option<(Vec<Fp>, Vec<Fp>)> {
         let n = rows.len();
         if n < TABLE_ROWS || !n.is_power_of_two() {
             return None;
         }
-        let mut mult_xor = vec![0u64; n];
-        let mut mult_clmul = vec![0u64; n];
+        let mut mult_u16 = vec![0u64; n];
+        let mut mult_triple5 = vec![0u64; n];
 
         for r in rows {
-            for (q, s) in r.queries.iter().zip(&r.selectors) {
-                if *s == Fp::ZERO {
-                    continue;
-                }
-                if *s != Fp::ONE {
-                    return None;
-                }
+            for &q in &r.queries {
                 let raw = q.as_u64();
-                let tag_xor = raw >> 24;
-                let tag_clmul = raw >> 32;
-                if tag_clmul == super::TAG_CLMUL {
-                    let a = ((raw >> 24) & 0xff) as usize;
-                    let b = ((raw >> 16) & 0xff) as usize;
-                    let idx = (a << 8) | b;
-                    if *q != clmul_table_entry(idx) {
-                        return None;
-                    }
-                    mult_clmul[idx] += 1;
-                } else if tag_xor == super::TAG_XOR {
-                    let a = ((raw >> 16) & 0xff) as usize;
-                    let b = ((raw >> 8) & 0xff) as usize;
-                    let idx = (a << 8) | b;
-                    if *q != xor_table_entry(idx) {
-                        return None;
-                    }
-                    mult_xor[idx] += 1;
+                let tag = raw >> 16;
+                let idx = (raw & 0xffff) as usize;
+                if tag == TAG_U16 {
+                    mult_u16[idx] += 1;
+                } else if tag == TAG_TRIPLE5 && idx < TRIPLE5_ROWS {
+                    mult_triple5[idx] += 1;
                 } else {
                     return None;
                 }
             }
         }
 
-        let mult_xor_fp: Vec<Fp> = mult_xor.into_iter().map(Fp::from_u64).collect();
-        let mult_clmul_fp: Vec<Fp> = mult_clmul.into_iter().map(Fp::from_u64).collect();
+        Some((
+            mult_u16.into_iter().map(Fp::from_u64).collect(),
+            mult_triple5.into_iter().map(Fp::from_u64).collect(),
+        ))
+    }
 
-        // Batch-invert all (gamma - x) denominators in two passes (Montgomery trick).
-        let mut denoms = Vec::with_capacity(n * 10);
+    /// Build the exact multiplicity and `LogUp` auxiliary columns for `rows` at challenge `gamma`.
+    #[must_use]
+    pub fn build_aux(rows: &[QueryRow], gamma: Ef) -> Option<LogUpAux> {
+        let n = rows.len();
+        let (mult_u16, mult_triple5) = count_multiplicities(rows)?;
+
+        let mut denoms = Vec::with_capacity(n * (QUERIES_PER_ROW + 2));
         for (i, r) in rows.iter().enumerate() {
             for &q in &r.queries {
                 denoms.push(gamma - Ef::from_base(q));
             }
-            let (tx, tc) = if i < TABLE_ROWS {
-                (xor_table_entry(i), clmul_table_entry(i))
+            let (t0, t1) = if i < TABLE_ROWS {
+                (u16_table_entry(i), triple5_table_entry(i))
             } else {
                 (Fp::ZERO, Fp::ZERO)
             };
-            denoms.push(gamma - Ef::from_base(tx));
-            denoms.push(gamma - Ef::from_base(tc));
+            denoms.push(gamma - Ef::from_base(t0));
+            denoms.push(gamma - Ef::from_base(t1));
         }
 
         let inv_denoms = batch_inv(&denoms)?;
         let mut invs = Vec::with_capacity(n);
         let mut sums = Vec::with_capacity(n);
         let mut running = Ef::ZERO;
+        let stride = QUERIES_PER_ROW + 2;
 
-        for (i, r) in rows.iter().enumerate() {
-            let base = 10 * i;
+        for i in 0..n {
+            let base = stride * i;
             let mut row_inv = [Ef::ZERO; NUM_INV_COLS];
-            for k in 0..4 {
-                let sa = Ef::from_base(r.selectors[2 * k]);
-                let sb = Ef::from_base(r.selectors[2 * k + 1]);
-                row_inv[k] = sa * inv_denoms[base + 2 * k] + sb * inv_denoms[base + 2 * k + 1];
+            for k in 0..8 {
+                row_inv[k] = inv_denoms[base + 2 * k] + inv_denoms[base + 2 * k + 1];
             }
-            let m0 = Ef::from_base(mult_xor_fp[i]);
-            let m1 = Ef::from_base(mult_clmul_fp[i]);
-            row_inv[4] = m0 * inv_denoms[base + 8] + m1 * inv_denoms[base + 9];
+            let m0 = Ef::from_base(mult_u16[i]);
+            let m1 = Ef::from_base(mult_triple5[i]);
+            row_inv[8] = m0 * inv_denoms[base + 16] + m1 * inv_denoms[base + 17];
             sums.push(running);
-            let delta = row_inv[0] + row_inv[1] + row_inv[2] + row_inv[3] - row_inv[4];
+            let mut delta = -row_inv[8];
+            for &inv in &row_inv[..8] {
+                delta += inv;
+            }
             running += delta;
             invs.push(row_inv);
         }
@@ -315,8 +261,8 @@ pub mod prover {
             return None;
         }
         Some(LogUpAux {
-            mult_xor: mult_xor_fp,
-            mult_clmul: mult_clmul_fp,
+            mult_u16,
+            mult_triple5,
             invs,
             sums,
         })
@@ -347,7 +293,9 @@ pub mod prover {
 
 #[cfg(all(test, feature = "prover"))]
 mod tests {
-    use super::{TABLE_ROWS, clmul_table_entry, clmul_table_mle, xor_table_entry, xor_table_mle};
+    use super::{
+        TABLE_ROWS, triple5_table_entry, triple5_table_mle, u16_table_entry, u16_table_mle,
+    };
     use starkryoshka_field::{Ef, Fp};
 
     fn dense_mle_eval(values: &[Fp], point: &[Ef]) -> Ef {
@@ -363,21 +311,21 @@ mod tests {
     }
 
     #[test]
-    fn direct_eval_table_mles_match_dense_tables_exactly() {
-        let n = TABLE_ROWS * 2; // row_log = 17, testing both table region and zero suffix
-        let xor_vals: Vec<Fp> = (0..n)
+    fn direct_eval_algebraic_table_mles_match_dense_tables_exactly() {
+        let n = TABLE_ROWS * 2; // row_log = 17
+        let u16_vals: Vec<Fp> = (0..n)
             .map(|r| {
                 if r < TABLE_ROWS {
-                    xor_table_entry(r)
+                    u16_table_entry(r)
                 } else {
                     Fp::ZERO
                 }
             })
             .collect();
-        let clmul_vals: Vec<Fp> = (0..n)
+        let t5_vals: Vec<Fp> = (0..n)
             .map(|r| {
                 if r < TABLE_ROWS {
-                    clmul_table_entry(r)
+                    triple5_table_entry(r)
                 } else {
                     Fp::ZERO
                 }
@@ -394,7 +342,7 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(xor_table_mle(&point), dense_mle_eval(&xor_vals, &point));
-        assert_eq!(clmul_table_mle(&point), dense_mle_eval(&clmul_vals, &point));
+        assert_eq!(u16_table_mle(&point), dense_mle_eval(&u16_vals, &point));
+        assert_eq!(triple5_table_mle(&point), dense_mle_eval(&t5_vals, &point));
     }
 }

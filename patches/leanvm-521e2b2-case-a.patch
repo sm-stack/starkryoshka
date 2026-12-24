@@ -1,0 +1,1261 @@
+diff --git a/crates/dispatch/Cargo.toml b/crates/dispatch/Cargo.toml
+index 13a110f..07a4b82 100644
+--- a/crates/dispatch/Cargo.toml
++++ b/crates/dispatch/Cargo.toml
+@@ -37,6 +37,7 @@ armaes = { package = "lean_vm_core_armaes", path = "../tiers/armaes/lean_vm_core
+ [features]
+ # The CPU tiers, which only a build with scripts/tier-rustc makes faster.
+ cpu_tiers = ["dep:x86v4gfni", "dep:x86v3gfni", "dep:x86v3clmul", "dep:x86v4", "dep:x86avx2", "dep:armsha3", "dep:armaes"]
++poseidon2-outer = ["verifier/poseidon2-outer", "base/poseidon2-outer"]
+ 
+ # Named by tiers.rs, which machete does not read.
+ [package.metadata.cargo-machete]
+diff --git a/crates/lean_vm/Cargo.toml b/crates/lean_vm/Cargo.toml
+index f83c139..8feb00e 100644
+--- a/crates/lean_vm/Cargo.toml
++++ b/crates/lean_vm/Cargo.toml
+@@ -20,3 +20,4 @@ dispatch.workspace = true
+ # The prover once more per CPU tier, run in the fastest the CPU supports: for builds with scripts/tier-rustc
+ # (crates/tiers). `cargo vendor` cannot copy the tiers, whose sources lie outside them.
+ cpu_tiers = ["dispatch/cpu_tiers"]
++poseidon2-outer = ["verifier/poseidon2-outer", "dispatch/poseidon2-outer"]
+diff --git a/crates/lean_vm/examples/export_case_a_trace.rs b/crates/lean_vm/examples/export_case_a_trace.rs
+new file mode 100644
+index 0000000..186848a
+--- /dev/null
++++ b/crates/lean_vm/examples/export_case_a_trace.rs
+@@ -0,0 +1,112 @@
++//! Generate a REAL upstream `leanVM` (`leanXMSS` + `leanSPHINCS` + `leanDA`) proof under Case A
++//! (`--features poseidon2-outer`), verify it with `verifier::verify_execution`, print exact
++//! verifier operation counts, and export the binary verification trace for `starkryoshka` Stage A.
++
++use std::fs::File;
++use std::io::{BufWriter, Write};
++use std::time::Instant;
++
++use lean_vm::*;
++
++fn main() {
++    #[cfg(not(feature = "poseidon2-outer"))]
++    {
++        eprintln!("Run with: cargo run --release -p lean_vm --features poseidon2-outer --example export_case_a_trace");
++        std::process::exit(1);
++    }
++
++    #[cfg(feature = "poseidon2-outer")]
++    {
++        setup(0);
++        set_low_memory(false);
++
++        let keys: Vec<_> = (0..4u8)
++            .map(|k| lean_xmss::LeanXmssExpandedSecretKey::pruned(&[k; lean_xmss::SECRET_KEY_LEN], 4).unwrap())
++            .collect();
++        let msg = [0x42u8; lean_xmss::MESSAGE_LEN];
++        let mut xmss = Vec::new();
++        for (idx, sk) in keys.iter().enumerate() {
++            let sig = lean_xmss::sign(sk, &msg, (idx as u32) + 1);
++            xmss.push((sk.public_key(), msg, sig));
++        }
++
++        let sp_sk = [1u8; lean_sphincs::SECRET_KEY_LEN];
++        let sp_pk = lean_sphincs::key_gen(&sp_sk);
++        let sp_msg = [7u8; lean_sphincs::MESSAGE_LEN];
++        let sp_sig = lean_sphincs::sign(&sp_sk, &sp_msg);
++        let sphincs = vec![(sp_pk, sp_msg, sp_sig)];
++
++        let blobs: Vec<lean_da::Blob> = vec![std::array::from_fn(|i| i as u128)];
++        let matrix = lean_da::BlobMatrix::build(&blobs).unwrap();
++
++        for log_inv_rate in [2usize, 4usize] {
++            let t0 = Instant::now();
++            let (claims, proof) = aggregate(
++                &[],
++                xmss.clone(),
++                sphincs.clone(),
++                Some(&matrix),
++                OutputClaims::All,
++                log_inv_rate,
++            )
++            .expect("upstream leanVM Case A prove must succeed");
++            let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
++            let proof_bytes = proof.to_bytes();
++
++            let t1 = Instant::now();
++            let (ok, trace) = verifier::poseidon2_outer::trace::with_trace(log_inv_rate == 4, || {
++                proof.verify(&claims)
++            });
++            let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
++            assert!(ok, "upstream leanVM Case A verify must succeed");
++
++            println!(
++                "[REAL upstream leanVM Case A (4 leanXMSS + 1 leanSPHINCS + 1 leanDA, b0={})]\n  prove = {:.1} ms, verify = {:.2} ms, proof = {} B ({:.1} KiB)\n  ops   = {:?}",
++                log_inv_rate,
++                prove_ms,
++                verify_ms,
++                proof_bytes.len(),
++                proof_bytes.len() as f64 / 1024.0,
++                trace.stats,
++            );
++
++            if log_inv_rate == 4 {
++                if let Some(out_path) = std::env::args().nth(1) {
++                    let mut w = BufWriter::new(File::create(&out_path).expect("create trace file"));
++                    // Magic "LVMTR01\0" || proof_len u64 || perms_len u64 || k_muls_len u64 || e_muls_len u64 || e_adds_len u64
++                    w.write_all(b"LVMTR01\0").unwrap();
++                    w.write_all(&(proof_bytes.len() as u64).to_le_bytes()).unwrap();
++                    w.write_all(&(trace.perms.len() as u64).to_le_bytes()).unwrap();
++                    w.write_all(&(trace.k_muls.len() as u64).to_le_bytes()).unwrap();
++                    w.write_all(&(trace.e_muls.len() as u64).to_le_bytes()).unwrap();
++                    w.write_all(&(trace.e_adds.len() as u64).to_le_bytes()).unwrap();
++                    for (inp, out) in &trace.perms {
++                        for &x in inp {
++                            w.write_all(&x.to_le_bytes()).unwrap();
++                        }
++                        for &x in out {
++                            w.write_all(&x.to_le_bytes()).unwrap();
++                        }
++                    }
++                    for &(a, b, out) in &trace.k_muls {
++                        w.write_all(&a.to_le_bytes()).unwrap();
++                        w.write_all(&b.to_le_bytes()).unwrap();
++                        w.write_all(&out.to_le_bytes()).unwrap();
++                    }
++                    for &(a, b, out) in &trace.e_muls {
++                        for x in a.into_iter().chain(b).chain(out) {
++                            w.write_all(&x.to_le_bytes()).unwrap();
++                        }
++                    }
++                    for &(a, b, out) in &trace.e_adds {
++                        for x in a.into_iter().chain(b).chain(out) {
++                            w.write_all(&x.to_le_bytes()).unwrap();
++                        }
++                    }
++                    w.flush().unwrap();
++                    println!("  exported real trace to {out_path}");
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/prover/fiat_shamir_prover/Cargo.toml b/crates/prover/fiat_shamir_prover/Cargo.toml
+index f3aef88..fef2a59 100644
+--- a/crates/prover/fiat_shamir_prover/Cargo.toml
++++ b/crates/prover/fiat_shamir_prover/Cargo.toml
+@@ -12,3 +12,6 @@ verifier.workspace = true
+ keccak256.workspace = true
+ parallel.workspace = true
+ primitives.workspace = true
++
++[features]
++poseidon2-outer = ["verifier/poseidon2-outer"]
+diff --git a/crates/prover/fiat_shamir_prover/src/transcript.rs b/crates/prover/fiat_shamir_prover/src/transcript.rs
+index dceae20..6d879f1 100644
+--- a/crates/prover/fiat_shamir_prover/src/transcript.rs
++++ b/crates/prover/fiat_shamir_prover/src/transcript.rs
+@@ -3,13 +3,20 @@
+ use primitives::field::F192;
+ 
+ use crate::merkle::{Hash, hash_to_scalars};
+-use crate::{FiatShamirState, GrindFailed};
++#[cfg(not(feature = "poseidon2-outer"))]
++use crate::FiatShamirState;
++#[cfg(feature = "poseidon2-outer")]
++use crate::GRIND_TRIES;
++use crate::GrindFailed;
+ 
+ /// Writes the proof's bytes, a scalar as the verifier's field element's three words, a root as its 32 bytes and a
+ /// Merkle opening as [`crate::merkle::open`] gives it. The verifier reads the scalars from the front and the openings
+ /// from the back, so the openings follow the scalars, the last one first.
+ pub struct ProverState {
++    #[cfg(not(feature = "poseidon2-outer"))]
+     fs: FiatShamirState,
++    #[cfg(feature = "poseidon2-outer")]
++    fs: verifier::poseidon2_outer::CaseASponge,
+     proof: Vec<u8>,
+     /// The openings so far, in protocol order.
+     openings: Vec<Vec<u8>>,
+@@ -18,15 +25,10 @@ pub struct ProverState {
+ impl ProverState {
+     /// `iv` and `public_input` seed the Fiat-Shamir state (see [`FiatShamirState::new`]).
+     pub fn new(iv: [u64; 4], public_input: [u64; 4]) -> Self {
+-        Self::from_fs(FiatShamirState::new(iv, public_input))
+-    }
+-
+-    /// A protocol with no public input of its own, seeded from `label` alone.
+-    pub fn from_label(label: &[u8]) -> Self {
+-        Self::from_fs(FiatShamirState::from_label(label))
+-    }
+-
+-    fn from_fs(fs: FiatShamirState) -> Self {
++        #[cfg(not(feature = "poseidon2-outer"))]
++        let fs = FiatShamirState::new(iv, public_input);
++        #[cfg(feature = "poseidon2-outer")]
++        let fs = verifier::poseidon2_outer::CaseASponge::new(iv, public_input);
+         Self {
+             fs,
+             proof: Vec::new(),
+@@ -34,6 +36,11 @@ impl ProverState {
+         }
+     }
+ 
++    /// A protocol with no public input of its own, seeded from `label` alone.
++    pub fn from_label(label: &[u8]) -> Self {
++        Self::new(verifier::Digest(keccak256::hash(label)).words(), [0; 4])
++    }
++
+     pub fn into_proof(mut self) -> Vec<u8> {
+         self.proof.extend(self.openings.iter().rev().flatten());
+         self.proof
+@@ -44,11 +51,19 @@ impl ProverState {
+     }
+ 
+     pub fn sample(&mut self) -> F192 {
+-        self.fs.sample()
++        #[cfg(not(feature = "poseidon2-outer"))]
++        {
++            self.fs.sample()
++        }
++        #[cfg(feature = "poseidon2-outer")]
++        {
++            let e = self.fs.sample();
++            F192::from_limbs([e.c0, e.c1, e.c2])
++        }
+     }
+ 
+     pub fn sample_vec(&mut self, n: usize) -> Vec<F192> {
+-        self.fs.sample_vec(n)
++        (0..n).map(|_| self.sample()).collect()
+     }
+ 
+     /// Send a Merkle opening ([`crate::merkle::open`]). Not absorbed: its binding is the tree itself.
+@@ -60,7 +75,13 @@ impl ProverState {
+     /// inseparable: you cannot send without binding).
+     #[inline]
+     pub fn add_scalar(&mut self, x: F192) {
++        #[cfg(not(feature = "poseidon2-outer"))]
+         self.fs.observe(x);
++        #[cfg(feature = "poseidon2-outer")]
++        {
++            let [c0, c1, c2] = x.to_limbs();
++            self.fs.observe(verifier::E::new(c0, c1, c2));
++        }
+         self.send(x.to_limbs());
+     }
+ 
+@@ -74,7 +95,13 @@ impl ProverState {
+     /// replays one shape for every digest. Sending it is what binds it: no verifier absorbs a root separately.
+     pub fn add_root(&mut self, root: &Hash) {
+         for half in hash_to_scalars(root) {
++            #[cfg(not(feature = "poseidon2-outer"))]
+             self.fs.observe(half);
++            #[cfg(feature = "poseidon2-outer")]
++            {
++                let [c0, c1, c2] = half.to_limbs();
++                self.fs.observe(verifier::E::new(c0, c1, c2));
++            }
+         }
+         self.proof.extend(root);
+     }
+@@ -108,9 +135,15 @@ impl ProverState {
+     ///
+     /// [`GrindFailed`] if no nonce below [`crate::GRIND_TRIES`] passes: the specification's prover gives no proof.
+     pub fn grind(&mut self, bits: u32) -> Result<(), GrindFailed> {
++        #[cfg(not(feature = "poseidon2-outer"))]
+         if let Some(nonce) = self.fs.grind(bits)? {
+             self.send([nonce, 0, 0]);
+         }
++        #[cfg(feature = "poseidon2-outer")]
++        if bits > 0 {
++            let nonce = self.fs.find_nonce(bits, GRIND_TRIES).ok_or(GrindFailed)?;
++            self.send([nonce, 0, 0]);
++        }
+         Ok(())
+     }
+ }
+diff --git a/crates/prover/lean_vm_core/Cargo.toml b/crates/prover/lean_vm_core/Cargo.toml
+index 31a5c51..69e0f54 100644
+--- a/crates/prover/lean_vm_core/Cargo.toml
++++ b/crates/prover/lean_vm_core/Cargo.toml
+@@ -17,6 +17,9 @@ keccak_gkr.workspace = true
+ verifier.workspace = true
+ tracing.workspace = true
+ 
++[features]
++poseidon2-outer = ["pcs/poseidon2-outer", "fiat_shamir_prover/poseidon2-outer", "verifier/poseidon2-outer"]
++
+ [dev-dependencies]
+ primitives = { workspace = true, features = ["test-util"] }
+ rand.workspace = true
+diff --git a/crates/prover/pcs/Cargo.toml b/crates/prover/pcs/Cargo.toml
+index 4bb27a6..d2f8934 100644
+--- a/crates/prover/pcs/Cargo.toml
++++ b/crates/prover/pcs/Cargo.toml
+@@ -14,6 +14,9 @@ fiat_shamir_prover.workspace = true
+ tracing.workspace = true
+ verifier.workspace = true
+ 
++[features]
++poseidon2-outer = ["fiat_shamir_prover/poseidon2-outer", "verifier/poseidon2-outer"]
++
+ [dev-dependencies]
+ primitives = { workspace = true, features = ["test-util"] }
+ rand.workspace = true
+diff --git a/crates/prover/pcs/src/merkle.rs b/crates/prover/pcs/src/merkle.rs
+index 396dd28..f43b6ab 100644
+--- a/crates/prover/pcs/src/merkle.rs
++++ b/crates/prover/pcs/src/merkle.rs
+@@ -27,13 +27,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use fiat_shamir_prover::merkle::Hash;
+ use parallel::SendPtr;
+ use primitives::field::F64;
+-use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many_from_state_uninit, lanes, zero_prefix_state};
+-use primitives::{cast_slice, cast_slice_mut};
++use primitives::hash::{OUT_LEN, lanes};
++#[cfg(not(feature = "poseidon2-outer"))]
++use primitives::hash::{RATE, STATE_LANES, hash_many_from_state_uninit, zero_prefix_state};
++use primitives::cast_slice;
++#[cfg(not(feature = "poseidon2-outer"))]
++use primitives::cast_slice_mut;
+ 
+ /// Nodes one climb takes at most: 32 KiB of digests, which stay in L1.
+ const UNIT: usize = 1 << 10;
+ 
+ /// Staging tile for leaves whose zero padding does not end on a block boundary.
++#[cfg(not(feature = "poseidon2-outer"))]
+ const STAGE_TILE_BYTES: usize = 16 << 10;
+ 
+ /// A Merkle tree filled one aligned block of leaves at a time, from any thread.
+@@ -103,8 +108,7 @@ impl MerkleBuilder {
+                 let (mut src, mut dst, mut m) = (a, b, chunk);
+                 for _ in 0..self.cut {
+                     // The leaves, then each level the loop wrote last, are written.
+-                    let children = written_bytes(&src[..m]);
+-                    hash_many_from_state_uninit(children, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(&mut dst[..m / 2]));
++                    hash_pairs_uninit(&src[..m], &mut dst[..m / 2]);
+                     (src, dst, m) = (dst, src, m / 2);
+                 }
+                 self.nodes
+@@ -225,8 +229,7 @@ impl Nodes {
+             // SAFETY: level `j` of the subtree is initialized, and level `j + 1` is ours to write.
+             let (children, parents) = unsafe { (self.level_mut(j, first, n), self.level_mut(j + 1, first / 2, n / 2)) };
+             // SAFETY: level `j` is initialized, as above.
+-            let children = unsafe { written_bytes(children) };
+-            hash_many_from_state_uninit(children, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(parents));
++            unsafe { hash_pairs_uninit(children, parents) };
+             (first, n) = (first / 2, n / 2);
+         }
+     }
+@@ -388,6 +391,7 @@ impl CutTree {
+ /// How rows become leaf digests, chosen once from the leaf shape.
+ ///
+ /// Whole blocks of leading zeros are one sponge state, absorbed once for every leaf.
++#[cfg(not(feature = "poseidon2-outer"))]
+ enum LeafHasher {
+     /// Past the shared prefix, each row is its own image.
+     Direct {
+@@ -402,6 +406,7 @@ enum LeafHasher {
+     },
+ }
+ 
++#[cfg(not(feature = "poseidon2-outer"))]
+ impl LeafHasher {
+     /// Rows of `row_bytes`, only their last `data_bytes` nonzero, as leaves of `leaf_bytes`.
+     fn new(row_bytes: usize, data_bytes: usize, leaf_bytes: usize) -> Self {
+@@ -459,9 +464,71 @@ impl LeafHasher {
+     }
+ }
+ 
++#[cfg(feature = "poseidon2-outer")]
++struct LeafHasher {
++    row_bytes: usize,
++    zero_words_rem: usize,
++    prefix_state: [u64; verifier::poseidon2_outer::WIDTH],
++}
++
++#[cfg(feature = "poseidon2-outer")]
++impl LeafHasher {
++    fn new(row_bytes: usize, data_bytes: usize, leaf_bytes: usize) -> Self {
++        assert!(
++            0 < data_bytes && data_bytes <= row_bytes && row_bytes <= leaf_bytes,
++            "a leaf holds its row"
++        );
++        let zero_words = (leaf_bytes - row_bytes) / 8;
++        let total_words = leaf_bytes / 8;
++        let zero_blocks = zero_words / 9;
++        let prefix_state = verifier::poseidon2_outer::leaf_zero_prefix_state(total_words, zero_blocks);
++        Self {
++            row_bytes,
++            zero_words_rem: zero_words % 9,
++            prefix_state,
++        }
++    }
++
++    fn row_bytes(&self) -> usize {
++        self.row_bytes
++    }
++
++    fn hash(&self, rows: &[u8], out: &mut [MaybeUninit<Hash>]) {
++        for (dst, row) in out.iter_mut().zip(rows.chunks_exact(self.row_bytes)) {
++            let mut st = self.prefix_state;
++            dst.write(verifier::poseidon2_outer::hash_leaf_from_state(
++                &mut st,
++                self.zero_words_rem,
++                row,
++            ));
++        }
++    }
++}
++
++/// Hash pairs of initialized child digests into `parents`.
++unsafe fn hash_pairs_uninit(children: &[MaybeUninit<Hash>], parents: &mut [MaybeUninit<Hash>]) {
++    #[cfg(not(feature = "poseidon2-outer"))]
++    {
++        let bytes = unsafe { written_bytes(children) };
++        hash_many_from_state_uninit(bytes, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(parents));
++    }
++    #[cfg(feature = "poseidon2-outer")]
++    {
++        let bytes = unsafe { written_bytes(children) };
++        for (dst, pair) in parents.iter_mut().zip(bytes.chunks_exact(2 * OUT_LEN)) {
++            dst.write(verifier::poseidon2_outer::hash_pair_bytes(
++                &pair[..OUT_LEN],
++                &pair[OUT_LEN..],
++            ));
++        }
++    }
++}
++
+ /// A zeroed staging buffer.
++#[cfg(not(feature = "poseidon2-outer"))]
+ struct Tile([u64; STAGE_TILE_BYTES / 8]);
+ 
++#[cfg(not(feature = "poseidon2-outer"))]
+ impl Tile {
+     fn new() -> Self {
+         Self([0; STAGE_TILE_BYTES / 8])
+@@ -482,9 +549,11 @@ impl Tile {
+ }
+ 
+ /// The sponge state before any input, from which [`hash_many_from_state_uninit`] hashes as `hash_many` does.
++#[cfg(not(feature = "poseidon2-outer"))]
+ const ZERO_STATE: [u64; STATE_LANES] = [0; STATE_LANES];
+ 
+ /// The bytes of digests to be written.
++#[cfg(not(feature = "poseidon2-outer"))]
+ fn digest_bytes(out: &mut [MaybeUninit<Hash>]) -> &mut [MaybeUninit<u8>] {
+     // SAFETY: a digest is `OUT_LEN` bytes with no padding, and the bytes stay unwritten until the hasher writes them.
+     unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len() * OUT_LEN) }
+diff --git a/crates/verifier/Cargo.toml b/crates/verifier/Cargo.toml
+index cb9ad41..f773028 100644
+--- a/crates/verifier/Cargo.toml
++++ b/crates/verifier/Cargo.toml
+@@ -9,3 +9,6 @@ description = "Portable single-threaded verifier for leanVM execution proofs: st
+ workspace = true
+ 
+ [dependencies]
++
++[features]
++poseidon2-outer = []
+diff --git a/crates/verifier/src/da.rs b/crates/verifier/src/da.rs
+index b5cdfb5..b02e657 100644
+--- a/crates/verifier/src/da.rs
++++ b/crates/verifier/src/da.rs
+@@ -6,7 +6,7 @@
+ 
+ use crate::field::E;
+ use crate::hash::{Digest, keccak_hash};
+-use crate::merkle::hash_pair;
++use crate::merkle::keccak_hash_pair as hash_pair;
+ use crate::transcript::Sponge;
+ 
+ const LABEL: &[u8] = b"leanDA/rs-membership/v1";
+diff --git a/crates/verifier/src/field.rs b/crates/verifier/src/field.rs
+index e85742d..fdad836 100644
+--- a/crates/verifier/src/field.rs
++++ b/crates/verifier/src/field.rs
+@@ -68,7 +68,10 @@ impl K {
+     }
+ 
+     pub fn square(self) -> Self {
+-        Self(reduce(spread(self.0)))
++        let out = Self(reduce(spread(self.0)));
++        #[cfg(feature = "poseidon2-outer")]
++        crate::poseidon2_outer::trace::record_k_square(self.0, out.0);
++        out
+     }
+ 
+     /// `self^(2^64 - 2)` by Itoh-Tsujii, each `t_k = self^(2^k - 1)`; zero maps to zero.
+@@ -103,7 +106,10 @@ impl Add for K {
+ impl Mul for K {
+     type Output = Self;
+     fn mul(self, rhs: Self) -> Self {
+-        Self(base_mul(self.0, rhs.0))
++        let out = Self(base_mul(self.0, rhs.0));
++        #[cfg(feature = "poseidon2-outer")]
++        crate::poseidon2_outer::trace::record_k_mul(self.0, rhs.0, out.0);
++        out
+     }
+ }
+ 
+@@ -144,7 +150,13 @@ impl E {
+     pub fn square(self) -> Self {
+         let (s0, s1, s2) = (spread(self.c0), spread(self.c1), spread(self.c2));
+         // y^4 = y^2 + y.
+-        Self::new(reduce(s0), reduce(s2), reduce(s1 ^ s2))
++        let out = Self::new(reduce(s0), reduce(s2), reduce(s1 ^ s2));
++        #[cfg(feature = "poseidon2-outer")]
++        crate::poseidon2_outer::trace::record_e_square(
++            [self.c0, self.c1, self.c2],
++            [out.c0, out.c1, out.c2],
++        );
++        out
+     }
+ 
+     /// `self^(2^64)`: K is fixed, and y maps to y^2.
+@@ -183,7 +195,14 @@ impl From<K> for E {
+ impl Add for E {
+     type Output = Self;
+     fn add(self, rhs: Self) -> Self {
+-        Self::new(self.c0 ^ rhs.c0, self.c1 ^ rhs.c1, self.c2 ^ rhs.c2)
++        let out = Self::new(self.c0 ^ rhs.c0, self.c1 ^ rhs.c1, self.c2 ^ rhs.c2);
++        #[cfg(feature = "poseidon2-outer")]
++        crate::poseidon2_outer::trace::record_e_add(
++            [self.c0, self.c1, self.c2],
++            [rhs.c0, rhs.c1, rhs.c2],
++            [out.c0, out.c1, out.c2],
++        );
++        out
+     }
+ }
+ 
+@@ -203,18 +222,32 @@ impl Mul for E {
+         let e1 = clmul(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
+         let e2 = clmul(a.c0 ^ a.c2, b.c0 ^ b.c2) ^ p0 ^ p2 ^ p1;
+         let e3 = clmul(a.c1 ^ a.c2, b.c1 ^ b.c2) ^ p1 ^ p2;
+-        Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2))
++        let out = Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2));
++        #[cfg(feature = "poseidon2-outer")]
++        crate::poseidon2_outer::trace::record_e_mul(
++            [a.c0, a.c1, a.c2],
++            [b.c0, b.c1, b.c2],
++            [out.c0, out.c1, out.c2],
++        );
++        out
+     }
+ }
+ 
+ impl Mul<K> for E {
+     type Output = Self;
+     fn mul(self, rhs: K) -> Self {
+-        Self::new(
++        let out = Self::new(
+             base_mul(self.c0, rhs.0),
+             base_mul(self.c1, rhs.0),
+             base_mul(self.c2, rhs.0),
+-        )
++        );
++        #[cfg(feature = "poseidon2-outer")]
++        crate::poseidon2_outer::trace::record_e_mul_k(
++            [self.c0, self.c1, self.c2],
++            rhs.0,
++            [out.c0, out.c1, out.c2],
++        );
++        out
+     }
+ }
+ 
+diff --git a/crates/verifier/src/lib.rs b/crates/verifier/src/lib.rs
+index af12bd2..6e838b7 100644
+--- a/crates/verifier/src/lib.rs
++++ b/crates/verifier/src/lib.rs
+@@ -17,6 +17,8 @@ pub mod keccak;
+ pub mod layout;
+ mod merkle;
+ mod multilinear;
++#[cfg(feature = "poseidon2-outer")]
++pub mod poseidon2_outer;
+ mod ring_switch;
+ mod transcript;
+ mod whir;
+diff --git a/crates/verifier/src/merkle.rs b/crates/verifier/src/merkle.rs
+index 04ca465..532e0a4 100644
+--- a/crates/verifier/src/merkle.rs
++++ b/crates/verifier/src/merkle.rs
+@@ -1,17 +1,36 @@
+ //! Merkle hashing, and a query's whole path.
+ 
+ use crate::field::K;
+-use crate::hash::{Digest, keccak_hash};
++use crate::hash::Digest;
+ 
+-pub fn hash_pair(left: &[u8], right: &[u8]) -> Digest {
++/// Keccak-256 Merkle pair compression (used by LeanDA and default Keccak outer PCS).
++pub fn keccak_hash_pair(left: &[u8], right: &[u8]) -> Digest {
+     let mut pair = [0u8; 64];
+     pair[..32].copy_from_slice(left);
+     pair[32..].copy_from_slice(right);
+-    keccak_hash(&pair)
++    crate::hash::keccak_hash(&pair)
++}
++
++#[cfg(not(feature = "poseidon2-outer"))]
++pub fn hash_pair(left: &[u8], right: &[u8]) -> Digest {
++    keccak_hash_pair(left, right)
++}
++
++#[cfg(feature = "poseidon2-outer")]
++pub fn hash_pair(left: &[u8], right: &[u8]) -> Digest {
++    let l: &[u8; 32] = left.try_into().expect("32-byte digest");
++    let r: &[u8; 32] = right.try_into().expect("32-byte digest");
++    crate::poseidon2_outer::hash_pair_checked(l, r).unwrap_or(Digest([0xff; 32]))
++}
++
++#[cfg(not(feature = "poseidon2-outer"))]
++pub(crate) fn hash_leaf(image: &[K]) -> Digest {
++    crate::hash::keccak_hash(&image.iter().flat_map(|word| word.to_bytes()).collect::<Vec<u8>>())
+ }
+ 
++#[cfg(feature = "poseidon2-outer")]
+ pub(crate) fn hash_leaf(image: &[K]) -> Digest {
+-    keccak_hash(&image.iter().flat_map(|word| word.to_bytes()).collect::<Vec<u8>>())
++    crate::poseidon2_outer::hash_leaf_words(image)
+ }
+ 
+ /// One query's whole path, as a walk of an opening rebuilds it ([`crate::Read`]).
+diff --git a/crates/verifier/src/poseidon2_outer.rs b/crates/verifier/src/poseidon2_outer.rs
+new file mode 100644
+index 0000000..652b969
+--- /dev/null
++++ b/crates/verifier/src/poseidon2_outer.rs
+@@ -0,0 +1,560 @@
++//! Case A Goldilocks Poseidon2 (`p = 2^64 - 2^32 + 1`, `t = 16`, `rate = 12`, `d = 7`, `rf = 8`, `rp = 22`)
++//! outer Merkle tree and Fiat-Shamir duplex sponge matching `starkryoshka-transcript` bit-for-bit,
++//! plus optional verifier operation tracing (`trace-ops`).
++
++use crate::field::{E, K};
++use crate::hash::Digest;
++
++/// Goldilocks prime modulus `p = 2^64 - 2^32 + 1`.
++pub const MODULUS: u64 = 0xffff_ffff_0000_0001;
++const EPSILON: u64 = 0xffff_ffff;
++const REJECT_LANE: u64 = MODULUS - 1;
++const MASK48: u64 = (1u64 << 48) - 1;
++const MASK32: u64 = (1u64 << 32) - 1;
++const MASK16: u64 = (1u64 << 16) - 1;
++
++pub const WIDTH: usize = 16;
++pub const RATE: usize = 12;
++pub const PARTIAL: usize = 22;
++pub const RATE_SCALARS_CASE_A: usize = 2;
++
++pub const DOMAIN_LEAF: u64 = 0x4c45_414e_0000_0001;
++pub const DOMAIN_NODE: u64 = 0x4c45_414e_0000_0002;
++pub const DOMAIN_SPONGE: u64 = 0x4c45_414e_0000_0003;
++
++const DS_OBSERVE: u64 = 1;
++const DS_POW_NONCE: u64 = 4;
++
++/// Exact width-16 Goldilocks Poseidon2 round keys from `starkryoshka-field::poseidon2_keys::KEYS_16`.
++const KEYS_16: [u64; 150] = [
++    0x15eb_ea3f_c733_97c3, 0xd73c_d9fb_fe8e_275c, 0x8c09_6bfc_e77f_6c26, 0x4e12_8f68_b53d_8fea,
++    0x29b7_79a3_6b27_63f6, 0xfe2a_dc6f_b65a_cd08, 0x8d25_20e7_25ad_0955, 0x1c23_92b2_1462_4d2a,
++    0x3748_2118_206d_cc6e, 0x2f82_9bed_19be_019a, 0x2fe2_98cb_6f81_59b0, 0x2bba_d982_decc_dbbf,
++    0xbad5_68b8_cc60_a81e, 0xb86a_8142_65ba_ad10, 0xbec2_0055_13b3_acb3, 0x6bf8_9b59_a07c_2a94,
++    0xa25d_eeb8_35e2_30f5, 0x3c5b_ad85_12b8_b12a, 0x7230_f73c_3cb7_a4f2, 0xa70c_87f0_95c7_4d0f,
++    0x6b76_06b8_30bb_2e80, 0x6cd4_67cf_c4f2_4274, 0xfeed_794d_f42a_9b0a, 0x8cf7_cf61_63b7_dbd3,
++    0x9a6e_9dda_5971_75a0, 0xaa52_295a_684f_af7b, 0x017b_811c_c358_9d8d, 0x55bf_b699_b618_1648,
++    0xc2cc_af71_501c_2421, 0x1707_9503_2759_6402, 0xdd2f_cdcd_42a8_229f, 0x8b9d_7d5b_2777_8a21,
++    0xac9a_0552_5f9c_f512, 0x2ba1_25c5_8627_b5e8, 0xc74e_9125_0a81_47a5, 0xa3e6_4b64_0d5b_b384,
++    0xf530_47d1_8d1f_9292, 0xbaae_ddac_ae3a_6374, 0xf2d0_914a_808b_3db1, 0x18af_1a37_42bf_a3b0,
++    0x9a62_1ef5_0c55_bdb8, 0xc615_f4d1_cc54_66f3, 0xb7fb_ac19_a35c_f793, 0xd2b1_a15b_a517_e46d,
++    0x4a29_0c4d_7fd2_6f6f, 0x4f0c_f1bb_1770_c4c4, 0x5483_4538_6cd3_77f5, 0x3397_8d27_89fd_dd42,
++    0xab78_c59d_eb77_e211, 0xc485_b2a9_33d2_be7f, 0xbde3_792c_00c0_3c53, 0xab4c_efe8_f893_d247,
++    0xc5c0_e752_eab7_f85f, 0xdbf5_a76f_893b_afea, 0xa91f_6003_e3d9_84de, 0x0995_3907_7f31_1e87,
++    0x097e_c522_32f9_559e, 0x5364_1bdf_8991_e48c, 0x2afe_9711_d5ed_9d7c, 0xa7b1_3d36_61b5_d117,
++    0x5a0e_243f_e7af_6556, 0x1076_fae8_932d_5f00, 0x9b53_a83d_4349_34e3, 0xed3f_d595_a3c0_344a,
++    0x28ef_f4b0_1103_d100, 0x6040_0ca3_e268_5a45, 0x1c86_36be_b338_9b84, 0xac13_32b6_0e13_eff0,
++    0x2ada_fcc3_64e2_0f87, 0x79ff_c2b1_4054_ea0b, 0x3f98_e4c0_908f_0a05, 0xcdb2_30bc_4e8a_06c4,
++    0x1bca_f770_5b15_2a74, 0xd9bc_a249_a82a_7470, 0x91e2_4af1_9bf8_2551, 0xa62b_43ba_5cb7_8858,
++    0xb489_8117_472e_797f, 0xb322_8bca_606c_daa0, 0x8444_6105_1bca_39c9, 0xf341_1581_f661_7d68,
++    0xf7fd_5064_6782_b533, 0x6ca6_6425_3c18_fb48, 0x2d2f_cdec_0886_a08f, 0x29da_00dd_799b_575e,
++    0x47d9_66cc_3b6e_1e93, 0xde88_4e9a_17ce_d59e, 0xdacf_46dc_1c31_a045, 0x5d2e_3c12_1eb3_87f2,
++    0x51f8_b065_8b12_4499, 0x1e7d_bd1d_aa72_167d, 0x8275_015a_25c5_5b88, 0xe852_1c24_ac7a_70b3,
++    0x6521_d121_c40b_3f67, 0xac12_de79_7de1_35b0, 0xafa2_8ead_79f6_ed6a, 0x6851_74a7_a8d2_6f0b,
++    0xeff9_2a08_d35d_9874, 0x3058_734b_76dd_123a, 0xfa55_dcfb_a429_f79c, 0x5592_94d4_324c_7728,
++    0x7a77_0f53_012d_c178, 0xedd8_f7c4_08f3_883b, 0x39b5_33cf_8d79_5fa5, 0x160e_f9de_243a_8c0a,
++    0x431d_52da_6215_fe3f, 0x54c5_1a2a_2ef6_d528, 0x9b13_892b_46ff_9d16, 0x263c_46fc_ee21_0289,
++    0xb738_c96d_25aa_bdc4, 0x5c33_a520_3996_d38f, 0x2626_496e_7c98_d8dd, 0xc669_e0a5_2785_903a,
++    0xaecd_e726_c8ae_1f47, 0x0393_43ef_3a81_e999, 0x2615_ceaf_044a_54f9, 0x7e41_e834_662b_66e1,
++    0x4ca5_fd48_9533_5783, 0x64b3_34d0_2916_f2b0, 0x8726_8837_389a_6981, 0x034b_75bc_b20a_6274,
++    0x58e6_5829_6cc2_cd6e, 0xe2d0_f759_acc3_1df4, 0x81a6_52e4_3509_3e20, 0x0b72_b6e0_172e_af47,
++    0x4aec_43ce_c577_d66d, 0xde78_365b_028a_84e6, 0x444e_1956_9adc_0ee4, 0x942b_2451_fa40_d1da,
++    0xe245_0662_3ea5_bd6c, 0x0828_54bf_2ef7_c743, 0x69db_bc56_6f59_d62e, 0x248c_38d0_2a7b_5cb2,
++    0x4f4e_8f8c_09d1_5edb, 0xd966_82f1_88d3_10cf, 0x6f9a_25d5_6818_b54c, 0xb6ce_fed6_0654_6cd9,
++    0x5bc0_7523_da38_a67b, 0x7df5_a3c3_5b81_11cf, 0xaaa2_cc5d_4db3_4bb0, 0x9e67_3ff2_2a46_53f8,
++    0xbd8b_278d_6073_9c62, 0xe10d_20f6_925b_8815, 0xf6c8_7b91_dd4d_a2bf, 0xfed6_23e2_f71b_6f1a,
++    0xa0f0_2fa5_2a94_d0d3, 0xbb57_9471_1b39_fa16, 0xd3b9_4fba_9d00_5c7f, 0x15a2_6e89_fad9_46c9,
++    0xf3cb_87db_8a67_cf49, 0x400d_2bf5_6aa2_a577,
++];
++
++const DIAG_16: [u64; 16] = [
++    0xffff_fffe_ffff_ffff, 0x0000_0000_0000_0001, 0x0000_0000_0000_0002, 0x7fff_ffff_8000_0001,
++    0x0000_0000_0000_0003, 0x0000_0000_0000_0004, 0x7fff_ffff_8000_0000, 0xffff_fffe_ffff_fffe,
++    0xffff_fffe_ffff_fffd, 0xdfff_ffff_2000_0001, 0xefff_ffff_1000_0001, 0xf7ff_ffff_0800_0001,
++    0x1fff_ffff_e000_0000, 0x0fff_ffff_f000_0000, 0x07ff_ffff_f800_0000, 0xffff_fffe_0000_0002,
++];
++
++#[inline]
++fn fp_reduce(x: u128) -> u64 {
++    let lo = x as u64;
++    let hi = (x >> 64) as u64;
++    let hi_lo = hi & EPSILON;
++    let hi_hi = hi >> 32;
++    let (s, borrow) = lo.overflowing_sub(hi_hi);
++    let s = if borrow { s.wrapping_sub(EPSILON) } else { s };
++    let (s, carry) = s.overflowing_add(hi_lo.wrapping_mul(EPSILON));
++    let s = if carry { s.wrapping_add(EPSILON) } else { s };
++    if s >= MODULUS { s - MODULUS } else { s }
++}
++
++#[inline]
++fn fp_add(a: u64, b: u64) -> u64 {
++    let (s, carry) = a.overflowing_add(b);
++    let s = if carry { s.wrapping_add(EPSILON) } else { s };
++    if s >= MODULUS { s - MODULUS } else { s }
++}
++
++#[inline]
++fn fp_mul(a: u64, b: u64) -> u64 {
++    fp_reduce(u128::from(a) * u128::from(b))
++}
++
++#[inline]
++fn sbox7(x: u64, key: u64) -> u64 {
++    let v = fp_add(x, key);
++    let v2 = fp_mul(v, v);
++    let v3 = fp_mul(v2, v);
++    let v6 = fp_mul(v3, v3);
++    fp_mul(v6, v)
++}
++
++#[inline]
++fn external_block4_u128(a: u64, b: u64, c: u64, d: u64) -> [u128; 4] {
++    let (a, b, c, d) = (u128::from(a), u128::from(b), u128::from(c), u128::from(d));
++    let ab = a + b;
++    let cd = c + d;
++    let sum = ab + cd;
++    [sum + b + ab, sum + b + c + c, sum + d + cd, sum + d + a + a]
++}
++
++#[inline]
++fn external16(s: &mut [u64; WIDTH]) {
++    let b0 = external_block4_u128(s[0], s[1], s[2], s[3]);
++    let b1 = external_block4_u128(s[4], s[5], s[6], s[7]);
++    let b2 = external_block4_u128(s[8], s[9], s[10], s[11]);
++    let b3 = external_block4_u128(s[12], s[13], s[14], s[15]);
++    let sum = [
++        b0[0] + b1[0] + b2[0] + b3[0],
++        b0[1] + b1[1] + b2[1] + b3[1],
++        b0[2] + b1[2] + b2[2] + b3[2],
++        b0[3] + b1[3] + b2[3] + b3[3],
++    ];
++    for j in 0..4 {
++        s[j] = fp_reduce(b0[j] + sum[j]);
++        s[4 + j] = fp_reduce(b1[j] + sum[j]);
++        s[8 + j] = fp_reduce(b2[j] + sum[j]);
++        s[12 + j] = fp_reduce(b3[j] + sum[j]);
++    }
++}
++
++/// Bit-exact Goldilocks width-16 Poseidon2 permutation matching `starkryoshka-transcript`.
++pub fn permute(s: &mut [u64; WIDTH]) {
++    let input = *s;
++    external16(s);
++    for r in 0..4 {
++        for j in 0..WIDTH {
++            s[j] = sbox7(s[j], KEYS_16[r * WIDTH + j]);
++        }
++        external16(s);
++    }
++    for r in 0..PARTIAL {
++        s[0] = sbox7(s[0], KEYS_16[64 + r]);
++        let mut sum: u128 = 0;
++        for &x in s.iter() {
++            sum += u128::from(x);
++        }
++        let sum = fp_reduce(sum);
++        for j in 0..WIDTH {
++            s[j] = fp_add(sum, fp_mul(s[j], DIAG_16[j]));
++        }
++    }
++    for r in 0..4 {
++        for j in 0..WIDTH {
++            s[j] = sbox7(s[j], KEYS_16[64 + PARTIAL + r * WIDTH + j]);
++        }
++        external16(s);
++    }
++    trace::record_perm(input, *s);
++}
++
++#[inline]
++pub const fn pack_e(c0: u64, c1: u64, c2: u64) -> [u64; 4] {
++    [
++        c0 & MASK48,
++        (c0 >> 48) | ((c1 & MASK32) << 16),
++        (c1 >> 32) | ((c2 & MASK16) << 32),
++        c2 >> 16,
++    ]
++}
++
++#[inline]
++pub fn encode_digest(lanes: [u64; 4]) -> [u8; 32] {
++    let mut out = [0u8; 32];
++    for i in 0..4 {
++        out[8 * i..8 * (i + 1)].copy_from_slice(&lanes[i].to_be_bytes());
++    }
++    out
++}
++
++#[inline]
++pub fn decode_digest(bytes: &[u8; 32]) -> Option<[u64; 4]> {
++    let mut out = [0u64; 4];
++    for i in 0..4 {
++        let v = u64::from_be_bytes(bytes[8 * i..8 * (i + 1)].try_into().ok()?);
++        if v >= MODULUS {
++            return None;
++        }
++        out[i] = v;
++    }
++    Some(out)
++}
++
++/// Binary Poseidon2 Merkle pair compression (1 permutation + Davies-Meyer).
++pub fn hash_pair_bytes(left: &[u8], right: &[u8]) -> [u8; 32] {
++    let l = decode_digest(left.try_into().expect("32-byte left")).unwrap_or([0; 4]);
++    let r = decode_digest(right.try_into().expect("32-byte right")).unwrap_or([0; 4]);
++    let mut state = [0u64; WIDTH];
++    state[..4].copy_from_slice(&l);
++    state[4..8].copy_from_slice(&r);
++    state[12] = DOMAIN_NODE;
++    let feed = [state[0], state[1], state[2], state[3]];
++    permute(&mut state);
++    encode_digest([
++        fp_add(state[0], feed[0]),
++        fp_add(state[1], feed[1]),
++        fp_add(state[2], feed[2]),
++        fp_add(state[3], feed[3]),
++    ])
++}
++
++/// Checked pair compression returning `None` if either child is noncanonical.
++pub fn hash_pair_checked(left: &[u8; 32], right: &[u8; 32]) -> Option<Digest> {
++    let l = decode_digest(left)?;
++    let r = decode_digest(right)?;
++    let mut state = [0u64; WIDTH];
++    state[..4].copy_from_slice(&l);
++    state[4..8].copy_from_slice(&r);
++    state[12] = DOMAIN_NODE;
++    let feed = [state[0], state[1], state[2], state[3]];
++    permute(&mut state);
++    Some(Digest(encode_digest([
++        fp_add(state[0], feed[0]),
++        fp_add(state[1], feed[1]),
++        fp_add(state[2], feed[2]),
++        fp_add(state[3], feed[3]),
++    ])))
++}
++
++/// Precompute sponge state after `zero_blocks` full 9-word zero blocks for a leaf of `total_words`.
++pub fn leaf_zero_prefix_state(total_words: usize, zero_blocks: usize) -> [u64; WIDTH] {
++    let mut state = [0u64; WIDTH];
++    state[12] = DOMAIN_LEAF;
++    state[13] = total_words as u64;
++    for _ in 0..zero_blocks {
++        state[..RATE].fill(0);
++        permute(&mut state);
++    }
++    state
++}
++
++/// Hash a leaf consisting of `zero_words` leading zero `u64` words followed by `row_bytes` (little-endian `u64`s).
++pub fn hash_leaf_padded(zero_words: usize, row_bytes: &[u8]) -> [u8; 32] {
++    let row_words = row_bytes.len() / 8;
++    let total_words = zero_words + row_words;
++    let zero_blocks = zero_words / 9;
++    let mut state = leaf_zero_prefix_state(total_words, zero_blocks);
++    hash_leaf_from_state(&mut state, zero_words % 9, row_bytes)
++}
++
++/// Continue leaf hashing from a precomputed zero-prefix state with `rem_zeros < 9` leading zeros.
++pub fn hash_leaf_from_state(state: &mut [u64; WIDTH], rem_zeros: usize, row_bytes: &[u8]) -> [u8; 32] {
++    let row_words = row_bytes.len() / 8;
++    if rem_zeros == 0 && row_words == 0 {
++        permute(state);
++        return encode_digest([state[0], state[1], state[2], state[3]]);
++    }
++    let word_at = |idx: usize| -> u64 {
++        if idx < rem_zeros {
++            0
++        } else {
++            let b = (idx - rem_zeros) * 8;
++            u64::from_le_bytes(row_bytes[b..b + 8].try_into().expect("8-byte word"))
++        }
++    };
++    let total = rem_zeros + row_words;
++    let mut feed = [0u64; 4];
++    let mut pos = 0;
++    while pos < total {
++        state[..RATE].fill(0);
++        for g in 0..3 {
++            let base = pos + 3 * g;
++            if base >= total {
++                break;
++            }
++            let w0 = word_at(base);
++            let w1 = if base + 1 < total { word_at(base + 1) } else { 0 };
++            let w2 = if base + 2 < total { word_at(base + 2) } else { 0 };
++            state[4 * g..4 * g + 4].copy_from_slice(&pack_e(w0, w1, w2));
++        }
++        feed = [state[0], state[1], state[2], state[3]];
++        permute(state);
++        pos += 9;
++    }
++    encode_digest([
++        fp_add(state[0], feed[0]),
++        fp_add(state[1], feed[1]),
++        fp_add(state[2], feed[2]),
++        fp_add(state[3], feed[3]),
++    ])
++}
++
++/// Hash a slice of `K` words as a Merkle leaf.
++pub fn hash_leaf_words(words: &[K]) -> Digest {
++    let bytes: Vec<u8> = words.iter().flat_map(|w| w.0.to_le_bytes()).collect();
++    Digest(hash_leaf_padded(0, &bytes))
++}
++
++/// Case A Goldilocks Poseidon2 duplex sponge shared by both `verifier` and `fiat_shamir_prover`.
++#[derive(Clone, Debug)]
++pub struct CaseASponge {
++    state: [u64; WIDTH],
++    pending: [(E, u64); RATE_SCALARS_CASE_A],
++    n_pending: usize,
++    squeeze_pos: usize,
++    squeezed_valid: bool,
++    ground: Option<E>,
++}
++
++impl CaseASponge {
++    /// Seed from arbitrary 256-bit `iv` and `public_input` words (512 bits -> 11 × 48-bit lanes).
++    pub fn new(iv: [u64; 4], public_input: [u64; 4]) -> Self {
++        let mut state = [0u64; WIDTH];
++        state[0..4].copy_from_slice(&pack_e(iv[0], iv[1], iv[2]));
++        state[4..8].copy_from_slice(&pack_e(iv[3], public_input[0], public_input[1]));
++        let tail = pack_e(public_input[2], public_input[3], 0);
++        state[8..11].copy_from_slice(&tail[0..3]);
++        state[12] = DOMAIN_SPONGE;
++        permute(&mut state);
++        Self {
++            state,
++            pending: [(E::ZERO, 0); RATE_SCALARS_CASE_A],
++            n_pending: 0,
++            squeeze_pos: 0,
++            squeezed_valid: true,
++            ground: None,
++        }
++    }
++
++    fn duplex(&mut self) {
++        self.state[..RATE].fill(0);
++        for i in 0..self.n_pending {
++            let (v, tag) = self.pending[i];
++            let base = 5 * i;
++            self.state[base..base + 4].copy_from_slice(&pack_e(v.c0, v.c1, v.c2));
++            self.state[base + 4] = tag;
++        }
++        permute(&mut self.state);
++        self.n_pending = 0;
++        self.squeeze_pos = 0;
++        self.squeezed_valid = true;
++    }
++
++    pub fn observe(&mut self, value: E) {
++        assert!(self.ground.is_none(), "a grind is followed by a challenge");
++        self.squeezed_valid = false;
++        if self.n_pending == RATE_SCALARS_CASE_A {
++            self.duplex();
++        }
++        self.pending[self.n_pending] = (value, DS_OBSERVE);
++        self.n_pending += 1;
++    }
++
++    fn next_u32(&mut self) -> u32 {
++        loop {
++            if !self.squeezed_valid || self.squeeze_pos >= RATE {
++                self.duplex();
++            }
++            let lane = self.state[self.squeeze_pos];
++            self.squeeze_pos += 1;
++            if lane != REJECT_LANE {
++                return lane as u32;
++            }
++        }
++    }
++
++    fn squeeze_e(&mut self) -> E {
++        let w0 = u64::from(self.next_u32());
++        let w1 = u64::from(self.next_u32());
++        let w2 = u64::from(self.next_u32());
++        let w3 = u64::from(self.next_u32());
++        let w4 = u64::from(self.next_u32());
++        let w5 = u64::from(self.next_u32());
++        E::new(w0 | (w1 << 32), w2 | (w3 << 32), w4 | (w5 << 32))
++    }
++
++    pub fn sample(&mut self) -> E {
++        if let Some(g) = self.ground.take() {
++            return g;
++        }
++        if self.n_pending > 0 || !self.squeezed_valid {
++            self.duplex();
++        }
++        self.squeeze_e()
++    }
++
++    /// Absorb grinding nonce scalar `nonce` (`c0, c1, c2`), check work on `state[0]`, and cache next challenge.
++    pub fn absorb_nonce(&mut self, nonce: E) -> u64 {
++        assert!(self.ground.is_none(), "a grind is followed by a challenge");
++        if self.n_pending > 0 {
++            self.duplex();
++        }
++        self.state[..RATE].fill(0);
++        self.state[0..4].copy_from_slice(&pack_e(nonce.c0, nonce.c1, nonce.c2));
++        self.state[4] = DS_POW_NONCE;
++        permute(&mut self.state);
++        self.n_pending = 0;
++        self.squeeze_pos = 1;
++        self.squeezed_valid = true;
++        let work_lane = self.state[0];
++        self.ground = Some(self.squeeze_e());
++        work_lane
++    }
++
++    /// Prover helper: find smallest nonce in `0..limit` with `work_lane & ((1 << bits) - 1) == 0`.
++    pub fn find_nonce(&mut self, bits: u32, limit: u64) -> Option<u64> {
++        if self.n_pending > 0 {
++            self.duplex();
++        }
++        let base_cap = [self.state[12], self.state[13], self.state[14], self.state[15]];
++        let mask = 1u64.checked_shl(bits).map_or(u64::MAX, |b| b - 1);
++        for nonce in 0..limit {
++            let mut s = [0u64; WIDTH];
++            s[0..4].copy_from_slice(&pack_e(nonce, 0, 0));
++            s[4] = DS_POW_NONCE;
++            s[12..16].copy_from_slice(&base_cap);
++            permute(&mut s);
++            if (s[0] & mask) == 0 {
++                let _ = self.absorb_nonce(E::new(nonce, 0, 0));
++                return Some(nonce);
++            }
++        }
++        None
++    }
++}
++
++/// Thread-local verifier operation tracer (zero overhead when inactive).
++pub mod trace {
++    use super::WIDTH;
++    use std::cell::RefCell;
++
++    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++    pub struct OpStats {
++        pub poseidon2_perms: usize,
++        pub k_muls: usize,
++        pub k_squares: usize,
++        pub e_muls: usize,
++        pub e_squares: usize,
++        pub e_mul_ks: usize,
++        pub e_adds: usize,
++    }
++
++    #[derive(Clone, Debug, Default)]
++    pub struct OpTrace {
++        pub stats: OpStats,
++        pub record_full: bool,
++        pub perms: Vec<([u64; WIDTH], [u64; WIDTH])>,
++        pub k_muls: Vec<(u64, u64, u64)>,
++        pub e_muls: Vec<([u64; 3], [u64; 3], [u64; 3])>,
++        pub e_adds: Vec<([u64; 3], [u64; 3], [u64; 3])>,
++    }
++
++    thread_local! {
++        static ACTIVE: RefCell<Option<OpTrace>> = const { RefCell::new(None) };
++    }
++
++    pub fn with_trace<R>(record_full: bool, f: impl FnOnce() -> R) -> (R, OpTrace) {
++        ACTIVE.with(|cell| {
++            *cell.borrow_mut() = Some(OpTrace {
++                record_full,
++                ..OpTrace::default()
++            });
++        });
++        let res = f();
++        let trace = ACTIVE.with(|cell| cell.borrow_mut().take().unwrap_or_default());
++        (res, trace)
++    }
++
++    #[inline]
++    pub fn record_perm(input: [u64; WIDTH], output: [u64; WIDTH]) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.poseidon2_perms += 1;
++                if tr.record_full {
++                    tr.perms.push((input, output));
++                }
++            }
++        });
++    }
++
++    #[inline]
++    pub fn record_k_mul(a: u64, b: u64, out: u64) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.k_muls += 1;
++                if tr.record_full {
++                    tr.k_muls.push((a, b, out));
++                }
++            }
++        });
++    }
++
++    #[inline]
++    pub fn record_k_square(a: u64, out: u64) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.k_squares += 1;
++                if tr.record_full {
++                    tr.k_muls.push((a, a, out));
++                }
++            }
++        });
++    }
++
++    #[inline]
++    pub fn record_e_mul(a: [u64; 3], b: [u64; 3], out: [u64; 3]) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.e_muls += 1;
++                if tr.record_full {
++                    tr.e_muls.push((a, b, out));
++                }
++            }
++        });
++    }
++
++    #[inline]
++    pub fn record_e_square(a: [u64; 3], out: [u64; 3]) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.e_squares += 1;
++                if tr.record_full {
++                    tr.e_muls.push((a, a, out));
++                }
++            }
++        });
++    }
++
++    #[inline]
++    pub fn record_e_mul_k(a: [u64; 3], b: u64, out: [u64; 3]) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.e_mul_ks += 1;
++                if tr.record_full {
++                    tr.e_muls.push((a, [b, 0, 0], out));
++                }
++            }
++        });
++    }
++
++    #[inline]
++    pub fn record_e_add(a: [u64; 3], b: [u64; 3], out: [u64; 3]) {
++        ACTIVE.with(|cell| {
++            if let Some(tr) = cell.borrow_mut().as_mut() {
++                tr.stats.e_adds += 1;
++                if tr.record_full {
++                    tr.e_adds.push((a, b, out));
++                }
++            }
++        });
++    }
++}
+diff --git a/crates/verifier/src/transcript.rs b/crates/verifier/src/transcript.rs
+index ccec6aa..48101b4 100644
+--- a/crates/verifier/src/transcript.rs
++++ b/crates/verifier/src/transcript.rs
+@@ -8,19 +8,21 @@
+ //! the distinct positions, ascending, then each sibling no path gives, bottom level first, left to right.
+ 
+ use crate::field::{E, K};
+-use crate::hash::{Digest, STATE_LANES, keccak_f};
++use crate::hash::Digest;
++#[cfg(not(feature = "poseidon2-outer"))]
++use crate::hash::{STATE_LANES, keccak_f};
+ use crate::merkle::{MerklePath, hash_leaf, hash_pair};
+ use crate::multilinear::poly_eval;
+ use crate::{VerifierError, require};
+ 
++#[cfg(not(feature = "poseidon2-outer"))]
+ const DS_OBSERVE: u64 = 1;
++#[cfg(not(feature = "poseidon2-outer"))]
+ const DS_POW_NONCE: u64 = 4;
+ /// Scalars that wait to be absorbed: four, a scalar taking four rate lanes, its three limbs and a tag.
+ pub const RATE_SCALARS: usize = 4;
+ 
+-/// A duplex sponge over Keccak-f\[1600\], in overwrite mode. The rate is lanes 0..16 and the capacity lanes 16..25. A
+-/// permutation writes waiting scalar `i` over lanes `4i..4i+4`, zeroes the rest of the rate and keeps the capacity. A
+-/// fifth scalar, or a challenge, permutes what waits, and every challenge takes a permutation of its own.
++#[cfg(not(feature = "poseidon2-outer"))]
+ #[derive(Debug)]
+ pub struct Sponge {
+     state: [u64; STATE_LANES],
+@@ -30,6 +32,7 @@ pub struct Sponge {
+     ground: Option<E>,
+ }
+ 
++#[cfg(not(feature = "poseidon2-outer"))]
+ impl Sponge {
+     /// One permutation of the IV and the public input, from the zero state.
+     pub fn new(fiat_shamir_iv: Digest, public_input: Digest) -> Self {
+@@ -93,6 +96,32 @@ impl Sponge {
+     }
+ }
+ 
++#[cfg(feature = "poseidon2-outer")]
++#[derive(Debug)]
++pub struct Sponge(crate::poseidon2_outer::CaseASponge);
++
++#[cfg(feature = "poseidon2-outer")]
++impl Sponge {
++    pub fn new(fiat_shamir_iv: Digest, public_input: Digest) -> Self {
++        Self(crate::poseidon2_outer::CaseASponge::new(
++            fiat_shamir_iv.words(),
++            public_input.words(),
++        ))
++    }
++
++    pub fn observe(&mut self, value: E) {
++        self.0.observe(value);
++    }
++
++    pub fn sample(&mut self) -> E {
++        self.0.sample()
++    }
++
++    fn absorb_nonce(&mut self, nonce: E) -> u64 {
++        self.0.absorb_nonce(nonce)
++    }
++}
++
+ /// Round-by-round target (bits): every verifier message's error is at most `2^-SECURITY_BITS`. Outside the PCS an
+ /// error is `N / |E|`, with no list factor as the root's OOD sample binds the commitment to one polynomial: `N < 2^64`
+ /// (at most the bus fingerprint's `2^(mu + 2)`, `mu <= MAX_STACKED_LOG`) and `|E| = 2^192`, so no such message grinds.

@@ -1,17 +1,19 @@
-//! Phase 2A Stage A Goldilocks³ Plonkish AIR-LogUp + `DirectEval` + WHIR wrapper
-//! for `leanVM` Case A traces (`ZkVmId::LeanVm = 3`).
+//! Stage A Goldilocks³ compressed algebraic Plonkish AIR-LogUp + `DirectEval` + WHIR wrapper
+//! for upstream `leanVM` Case A traces (`ZkVmId::LeanVm = 3`).
 //!
-//! Commits the main lookup-query table (`32` base columns) and the `LogUp` auxiliary table
-//! (`32` base columns: `5` pairwise `Ef` inverses + `1` running-sum `Ef` column) using
-//! Goldilocks Poseidon2 4-ary WHIR commitments, runs a degree-3 eq-factored Zerocheck
-//! with closed-form `DirectEval` MLEs for `XOR_8` and `CLMUL_8` (zero setup trees), and
-//! authenticates all `39` openings (including shifted `next_sum`) with two direct WHIR proofs.
+//! Commits the main lookup-query table (`32` base columns: `16` queries + `2` multiplicities,
+//! zero selector columns) and the `LogUp` auxiliary table (`32` base columns: `9` pairwise
+//! `Ef` inverses + `1` running-sum `Ef` column) using Goldilocks Poseidon2 4-ary WHIR
+//! commitments, runs a degree-3 eq-factored Zerocheck with linear closed-form `DirectEval`
+//! MLEs for `U16` and `TRIPLE5` (zero setup trees), and authenticates all `51` openings
+//! (including shifted `next_sum`) with two direct WHIR proofs.
 
 use super::{PublicInputs, WhirParams, WrapMode, ZkVmId, mini::Error};
 use starkryoshka_circuit_dsl::{
     decode,
     leanvm::air_logup::{
-        LogUpRow, NUM_INV_COLS, QUERIES_PER_ROW, clmul_table_mle, evaluate_logup_row, xor_table_mle,
+        LogUpRow, NUM_INV_COLS, QUERIES_PER_ROW, evaluate_logup_row, triple5_table_mle,
+        u16_table_mle,
     },
 };
 use starkryoshka_field::{Ef, Fp};
@@ -27,11 +29,13 @@ type Result<T> = core::result::Result<T, Error>;
 pub const COLS: usize = 32;
 /// Log2 of [`COLS`].
 pub const COL_LOG: usize = 5;
-/// Active base columns in the main table (`8` queries + `8` selectors + `2` multiplicities).
-pub const MAIN_COLS: usize = 18;
-/// Active base columns in the auxiliary table (`5` `Ef` invs + `1` `Ef` running sum = `18` `Fp`).
-pub const AUX_COLS: usize = 18;
-/// Total openings sent after Zerocheck (`18` main + `18` aux + `3` shifted `next_sum`).
+/// Active base columns in the main table (`16` queries + `2` multiplicities, zero selectors).
+pub const MAIN_COLS: usize = QUERIES_PER_ROW + 2;
+/// Active base columns in the auxiliary table (`9` `Ef` invs + `1` `Ef` running sum = `30` `Fp`).
+pub const AUX_COLS: usize = (NUM_INV_COLS + 1) * 3;
+/// Starting column of the `Ef` running sum inside `aux_table` (`9 * 3 = 27`).
+pub const SUM_COL_START: usize = NUM_INV_COLS * 3;
+/// Total openings sent after Zerocheck (`18` main + `30` aux + `3` shifted `next_sum` = `51`).
 pub const OPENINGS: usize = MAIN_COLS + AUX_COLS + 3;
 /// Maximum degree of the Plonkish AIR-LogUp constraint polynomial in the row variable.
 pub const DEGREE: usize = 3;
@@ -236,23 +240,22 @@ fn triple(c0: Ef, c1: Ef, c2: Ef) -> Ef {
 
 fn eval_air_at_openings(open: &[Ef; OPENINGS], point: &[Ef], gamma: Ef, alpha: Ef) -> Ef {
     let queries: [Ef; QUERIES_PER_ROW] = core::array::from_fn(|i| open[i]);
-    let selectors: [Ef; QUERIES_PER_ROW] = core::array::from_fn(|i| open[8 + i]);
-    let table_mults = [open[16], open[17]];
+    let table_mults = [open[QUERIES_PER_ROW], open[QUERIES_PER_ROW + 1]];
     let invs: [Ef; NUM_INV_COLS] = core::array::from_fn(|k| {
         let base = MAIN_COLS + 3 * k;
         triple(open[base], open[base + 1], open[base + 2])
     });
     let sum = triple(
-        open[MAIN_COLS + 15],
-        open[MAIN_COLS + 16],
-        open[MAIN_COLS + 17],
+        open[MAIN_COLS + SUM_COL_START],
+        open[MAIN_COLS + SUM_COL_START + 1],
+        open[MAIN_COLS + SUM_COL_START + 2],
     );
     let next_sum = triple(
         open[MAIN_COLS + AUX_COLS],
         open[MAIN_COLS + AUX_COLS + 1],
         open[MAIN_COLS + AUX_COLS + 2],
     );
-    let table_vals = [xor_table_mle(point), clmul_table_mle(point)];
+    let table_vals = [u16_table_mle(point), triple5_table_mle(point)];
 
     let mut is_first = Ef::ONE;
     let mut is_last = Ef::ONE;
@@ -263,7 +266,6 @@ fn eval_air_at_openings(open: &[Ef; OPENINGS], point: &[Ef], gamma: Ef, alpha: E
 
     let row = LogUpRow {
         queries,
-        selectors,
         table_vals,
         table_mults,
         invs,
@@ -421,7 +423,7 @@ pub fn verify(policy: Policy, public: PublicInputs, proof: &[u8]) -> Result<()> 
                 p *= delta;
             }
             let mut acc1 = Ef::ZERO;
-            for &c in &ec[15..18] {
+            for &c in &ec[SUM_COL_START..SUM_COL_START + 3] {
                 acc1 += p * c;
                 p *= delta;
             }
@@ -436,14 +438,15 @@ pub fn verify(policy: Policy, public: PublicInputs, proof: &[u8]) -> Result<()> 
 mod prover_impl {
     use super::{
         AUX_COLS, COLS, DEGREE, Ef, Error, Fp, MAIN_COLS, OPENINGS, Policy, PublicInputs, Result,
-        StageA, StageATranscript, eval_air_at_openings, statement_words,
+        SUM_COL_START, StageA, StageATranscript, eval_air_at_openings, statement_words,
     };
     use rayon::prelude::*;
     use starkryoshka_circuit_dsl::{
         leanvm::{
             air_logup::{
-                LogUpRow, NUM_INV_COLS, QUERIES_PER_ROW, TABLE_ROWS, clmul_table_entry,
-                evaluate_logup_row, prover::build_aux, xor_table_entry,
+                LogUpRow, NUM_INV_COLS, QUERIES_PER_ROW, TABLE_ROWS, evaluate_logup_row,
+                prover::{build_aux, count_multiplicities},
+                triple5_table_entry, u16_table_entry,
             },
             binary_chip::prover::CompiledLeanVmTrace,
         },
@@ -476,54 +479,9 @@ mod prover_impl {
         Ok(())
     }
 
-    /// Count table multiplicities before `gamma` is drawn so they are committed in `main_table`.
-    fn count_multiplicities(compiled: &CompiledLeanVmTrace) -> Result<(Vec<Fp>, Vec<Fp>)> {
-        // Re-use `build_aux`'s exact tag & bounds validation by checking queries directly.
-        let n = compiled.stats.total_rows;
-        if n < TABLE_ROWS || !n.is_power_of_two() || compiled.query_rows.len() != n {
-            return Err(Error::Statement);
-        }
-        let mut mult_xor = vec![0u64; n];
-        let mut mult_clmul = vec![0u64; n];
-        for r in &compiled.query_rows {
-            for (q, s) in r.queries.iter().zip(&r.selectors) {
-                if *s == Fp::ZERO {
-                    continue;
-                }
-                if *s != Fp::ONE {
-                    return Err(Error::Statement);
-                }
-                let raw = q.as_u64();
-                let tag_xor = raw >> 24;
-                let tag_clmul = raw >> 32;
-                if tag_clmul == starkryoshka_circuit_dsl::leanvm::air_logup::TAG_CLMUL {
-                    let a = ((raw >> 24) & 0xff) as usize;
-                    let b = ((raw >> 16) & 0xff) as usize;
-                    let idx = (a << 8) | b;
-                    if *q != clmul_table_entry(idx) {
-                        return Err(Error::Statement);
-                    }
-                    mult_clmul[idx] += 1;
-                } else if tag_xor == starkryoshka_circuit_dsl::leanvm::air_logup::TAG_XOR {
-                    let a = ((raw >> 16) & 0xff) as usize;
-                    let b = ((raw >> 8) & 0xff) as usize;
-                    let idx = (a << 8) | b;
-                    if *q != xor_table_entry(idx) {
-                        return Err(Error::Statement);
-                    }
-                    mult_xor[idx] += 1;
-                } else {
-                    return Err(Error::Statement);
-                }
-            }
-        }
-        Ok((
-            mult_xor.into_iter().map(Fp::from_u64).collect(),
-            mult_clmul.into_iter().map(Fp::from_u64).collect(),
-        ))
-    }
+    const ZC_COLS: usize = MAIN_COLS + NUM_INV_COLS + 4;
 
-    /// Prove a Stage A `leanVM` Case A Plonkish AIR-LogUp + `DirectEval` + WHIR statement.
+    /// Prove a Stage A `leanVM` Case A compressed algebraic Plonkish AIR-LogUp + WHIR statement.
     ///
     /// # Errors
     /// Rejects mismatched `row_log`, unsatisfied lookup traces, noncanonical public inputs,
@@ -542,17 +500,17 @@ mod prover_impl {
             return Err(Error::Statement);
         }
 
-        let (mult_xor, mult_clmul) = count_multiplicities(compiled)?;
+        let (mult_u16, mult_triple5) =
+            count_multiplicities(&compiled.query_rows).ok_or(Error::Statement)?;
 
         // 1. Pack & commit main_table (32 * N base field elements, column-major).
         let mut main_table = vec![Fp::ZERO; COLS * n];
         for (row, qr) in compiled.query_rows.iter().enumerate() {
             for c in 0..QUERIES_PER_ROW {
                 main_table[slot(row, c, row_log)] = qr.queries[c];
-                main_table[slot(row, 8 + c, row_log)] = qr.selectors[c];
             }
-            main_table[slot(row, 16, row_log)] = mult_xor[row];
-            main_table[slot(row, 17, row_log)] = mult_clmul[row];
+            main_table[slot(row, QUERIES_PER_ROW, row_log)] = mult_u16[row];
+            main_table[slot(row, QUERIES_PER_ROW + 1, row_log)] = mult_triple5[row];
         }
         let first_main = main_table[0];
         let oracle_main = Committed::<StageA>::new(schedule, &main_table, None)?;
@@ -575,9 +533,9 @@ mod prover_impl {
                 aux_table[slot(row, 3 * k + 2, row_log)] = limbs[2];
             }
             let sum_limbs = aux.sums[row].0;
-            aux_table[slot(row, 15, row_log)] = sum_limbs[0];
-            aux_table[slot(row, 16, row_log)] = sum_limbs[1];
-            aux_table[slot(row, 17, row_log)] = sum_limbs[2];
+            aux_table[slot(row, SUM_COL_START, row_log)] = sum_limbs[0];
+            aux_table[slot(row, SUM_COL_START + 1, row_log)] = sum_limbs[1];
+            aux_table[slot(row, SUM_COL_START + 2, row_log)] = sum_limbs[2];
         }
         let first_aux = aux_table[0];
         let oracle_aux = Committed::<StageA>::new(schedule, &aux_table, None)?;
@@ -593,8 +551,8 @@ mod prover_impl {
             rho.push(t.challenge_field(b"rho", round)?);
         }
 
-        // 3. Eq-factored degree-3 Zerocheck over 27 Ef columns (18 main + 5 inv + sum + next_sum + 2 tables).
-        let mut cols: Vec<Vec<Ef>> = Vec::with_capacity(27);
+        // 3. Eq-factored degree-3 Zerocheck over 31 Ef columns (18 main + 9 inv + sum + next_sum + 2 tables).
+        let mut cols: Vec<Vec<Ef>> = Vec::with_capacity(ZC_COLS);
         for c in 0..MAIN_COLS {
             cols.push(
                 main_table[c * n..(c + 1) * n]
@@ -616,7 +574,7 @@ mod prover_impl {
             (0..n)
                 .map(|r| {
                     Ef::from_base(if r < TABLE_ROWS {
-                        xor_table_entry(r)
+                        u16_table_entry(r)
                     } else {
                         Fp::ZERO
                     })
@@ -627,7 +585,7 @@ mod prover_impl {
             (0..n)
                 .map(|r| {
                     Ef::from_base(if r < TABLE_ROWS {
-                        clmul_table_entry(r)
+                        triple5_table_entry(r)
                     } else {
                         Fp::ZERO
                     })
@@ -649,7 +607,7 @@ mod prover_impl {
                 .with_min_len(64)
                 .map(|i| {
                     let mut out = [Ef::ZERO; DEGREE + 1];
-                    let mut cell = [Ef::ZERO; 27];
+                    let mut cell = [Ef::ZERO; ZC_COLS];
                     for (xi, o) in out.iter_mut().enumerate() {
                         let x = Ef::from_u64(xi as u64);
                         for (dst, col) in cell.iter_mut().zip(&cols) {
@@ -667,12 +625,14 @@ mod prover_impl {
                         };
                         let row = LogUpRow {
                             queries: core::array::from_fn(|k| cell[k]),
-                            selectors: core::array::from_fn(|k| cell[8 + k]),
-                            table_vals: [cell[25], cell[26]],
-                            table_mults: [cell[16], cell[17]],
-                            invs: core::array::from_fn(|k| cell[18 + k]),
-                            sum: cell[23],
-                            next_sum: cell[24],
+                            table_vals: [
+                                cell[MAIN_COLS + NUM_INV_COLS + 2],
+                                cell[MAIN_COLS + NUM_INV_COLS + 3],
+                            ],
+                            table_mults: [cell[QUERIES_PER_ROW], cell[QUERIES_PER_ROW + 1]],
+                            invs: core::array::from_fn(|k| cell[MAIN_COLS + k]),
+                            sum: cell[MAIN_COLS + NUM_INV_COLS],
+                            next_sum: cell[MAIN_COLS + NUM_INV_COLS + 1],
                         };
                         *o = weights[i] * evaluate_logup_row(&row, gamma, is_first, is_last, alpha);
                     }
@@ -711,7 +671,7 @@ mod prover_impl {
             });
         }
 
-        // 4. Compute exact 39 base-limb openings at `point` using `eq_table(&point)`.
+        // 4. Compute exact 51 base-limb openings at `point` using `eq_table(&point)`.
         let eq = eq_table(&point);
         let mut open = [Ef::ZERO; OPENINGS];
         for c in 0..MAIN_COLS {
@@ -729,7 +689,7 @@ mod prover_impl {
             .collect();
         open[MAIN_COLS..MAIN_COLS + AUX_COLS].copy_from_slice(&aux_open);
         for j in 0..3 {
-            let slice = &aux_table[(15 + j) * n..(16 + j) * n];
+            let slice = &aux_table[(SUM_COL_START + j) * n..(SUM_COL_START + j + 1) * n];
             open[MAIN_COLS + AUX_COLS + j] = slice[1..]
                 .iter()
                 .zip(&eq[..n - 1])
@@ -772,7 +732,7 @@ mod prover_impl {
             power *= delta;
         }
         for (j, &x) in open[MAIN_COLS + AUX_COLS..].iter().enumerate() {
-            let base = (15 + j) * n;
+            let base = (SUM_COL_START + j) * n;
             for (dst, &w) in weights_aux[base + 1..base + n].iter_mut().zip(&eq[..n - 1]) {
                 *dst += power * w;
             }

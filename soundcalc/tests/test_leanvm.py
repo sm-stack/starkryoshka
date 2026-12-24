@@ -37,7 +37,7 @@ def test_leanvm_stage_a_and_composition(spec, min_wrapper_bits, min_e2e_bits):
     assert comp.end_to_end_bits >= min_e2e_bits
     assert set(comp.stage_a.piop) == {"AIR-Zerocheck", "AIR-LogUp", "Terminal", "Work"}
     assert comp.stage_a.piop["AIR-LogUp"] == Fraction(
-        10 * (1 << spec.row_log), GOLDILOCKS3.F
+        18 * (1 << spec.row_log), GOLDILOCKS3.F
     )
     # GPU outer schedule also composes cleanly above 128 bits.
     gpu_comp = leanvm.compose_leanvm(spec, gpu=True)

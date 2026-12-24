@@ -19,9 +19,9 @@ from .profiles import LIMIT, Analysis, Profile, analyze
 LEANVM_UPSTREAM_REV = "521e2b2"
 LEANVM_EXTENSION_ORDER = 1 << 192
 LEANVM_GRINDING_BITS = 17
-AIR_LOGUP_CONSTRAINTS = 16
+AIR_LOGUP_CONSTRAINTS = 12
 AIR_LOGUP_DEGREE = 3  # degree-3 pairwise inverse (max constraint degree in row variable)
-AIR_LOGUP_DENOMS_PER_ROW = 10  # 8 queries + 2 table entries
+AIR_LOGUP_DENOMS_PER_ROW = 18  # 16 queries + 2 table entries (zero selector columns)
 STAGE_A_COLS = 32
 STAGE_A_COL_LOG = 5
 
