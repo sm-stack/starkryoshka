@@ -257,6 +257,10 @@ mod prover {
             let mut v: Vec<u64> = (0..1u64 << log).map(|i| point(round, i).as_u64()).collect();
             v.sort_unstable();
             assert!(v.windows(2).all(|w| w[0] != w[1]), "round {round}");
+            assert!(
+                v.last().is_some_and(|&w| w < 1 << 63),
+                "round {round}: 63-bit points"
+            );
         }
     }
 }

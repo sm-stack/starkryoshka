@@ -14,6 +14,12 @@ roots = ["Params"]
 
 [[lean_lib]]
 name = "Beep"
+globs = ["Beep.+"]
 
 [[lean_lib]]
 name = "BeepSoundness"
+
+# Vendored Dual-LP occupancy proofs (Apache-2.0, recursion.fast @ caad977).
+[[lean_lib]]
+name = "Recmo"
+roots = ["Recmo.Lvm6AffHF", "Recmo.Lvm6AffIncidIso", "Recmo.Lvm6AffInterpolation", "Recmo.Lvm6AffPolyBivDeg", "Recmo.Lvm6AffPolyHensel", "Recmo.Lvm6AffPolyResSpec", "Recmo.PackedBundle0016", "Recmo.PackedBundle0054", "Recmo.PackedBundle0055", "Recmo.PackedBundle0056", "Recmo.PackedBundle0057", "Recmo.PackedBundle0058", "Recmo.PackedBundle0084", "Recmo.PackedRS", "Recmo.PackedMixture", "Recmo.RS130Guess", "Recmo.RS130Occupancy", "Recmo.RS130Dual"]

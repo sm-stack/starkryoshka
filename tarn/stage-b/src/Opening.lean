@@ -7,7 +7,7 @@ set_option maxRecDepth 32000
 namespace StageB
 
 -- BEEP over the 2^17 table: round zero on 2^22 points, round one on 2^21,
--- five folds each, 11 and 8 queries after 28 and 24 bits of work. The batch
+-- five folds each, 14 and 10 queries after 25 and 22 bits of work. The batch
 -- claim gains the slot-zero claim T[0] = words[0] at delta^1768. Takes the
 -- fresh query state and the context.
 def opening (input c : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
@@ -72,22 +72,22 @@ def round1 (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
     let root := loadWord pos
     let mut h ← Pure.keccakPacked [(absorb,23,9),(s[S.h],0,32),
       (0x0000000a626565702f726f6f7431000000040000000000000020,6,26),(root,0,32)]
-    for t in [0:3] do
+    for t in [0:4] do
       let (h1,z) ← challenge h 0x7626565702f7a31 t
       h := h1
       s[S.z1 t] := z
     s[S.msg 0] := (absorb <<< 184) ||| (h >>> 72)
-    s[S.msg 1] := (h <<< 184) ||| 0x00000007626565702f7931000000040000000000000900
+    s[S.msg 1] := (h <<< 184) ||| 0x00000007626565702f7931000000040000000000000c00
     let at0 := pos+32
-    for i in [0:18] do
+    for i in [0:24] do
       let k := 4*i
       s[S.msg (2 + (k &&& 127))] := loadWord (at0+32*k)
       s[S.msg (3 + (k &&& 127))] := loadWord (at0+32*k+32)
       s[S.msg (4 + (k &&& 127))] := loadWord (at0+32*k+64)
       s[S.msg (5 + (k &&& 127))] := loadWord (at0+32*k+96)
-    let next ← Tarn.Core.hashArray s 0 74 32
+    let next ← Tarn.Core.hashArray s 0 98 32
     let mut acc := 0
-    for i in [0:24] do
+    for i in [0:32] do
       let q := at0+96*i
       acc := acc ||| carry (wide (loadWord q)) ||| carry (wide (loadWord (q+24))) |||
         carry (wide (loadWord (q+48))) ||| carry (wide (loadWord (q+72)))
@@ -95,7 +95,7 @@ def round1 (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
     s[S.h] := next
     s[S.root1] := root
     s[S.y1At] := at0
-    s[S.cursor] := at0+2304
+    s[S.cursor] := at0+3072
     return s
 
 -- The final polynomial under "beep/pf": 64 bytes of frame and 96 words.

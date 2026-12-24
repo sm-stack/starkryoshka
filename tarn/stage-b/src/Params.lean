@@ -54,28 +54,37 @@ def domainLog1 : Nat := rowLog1 + invRate1
 def domain0 : Nat := 2 ^ domainLog0
 def domain1 : Nat := 2 ^ domainLog1
 
-/-- Agreement as a multiple `agreeNum / agreeDen` of the rate. -/
-def agreeNum : Nat := 3
-def agreeDen : Nat := 2
+/-- Bits of a domain word: a point of `D_0` or `D_1` is the top `domainBits`
+bits of a Keccak word, so `|I| = 2 ^ domainBits < p` and `I ↪ F_p`. -/
+def domainBits : Nat := 63
 
-/-- Agreement thresholds: a word is close to a codeword if they agree on at
-least this many domain points (`1 - δ = 1.5 ρ`). -/
-def agree0 : Nat := width0 * agreeNum / agreeDen
-def agree1 : Nat := width1 * agreeNum / agreeDen
+/-- Agreement thresholds in quarters of the row length: a word is close to a
+codeword if they agree on at least this many domain points (`1 - δ = 5.25 ρ`
+in round 0 and `8 ρ` in round 1). These are the agreements the Dual-LP band
+certificates prove list decodable, with about 8% slack over the largest band
+budget. -/
+def agreeQuarters0 : Nat := 21
+def agreeQuarters1 : Nat := 32
+def agree0 : Nat := agreeQuarters0 * width0 / 4
+def agree1 : Nat := agreeQuarters1 * width1 / 4
+
+/-- Repeated domain positions tolerated by the domain count: the certificates
+are for agreement `agree - collisions` on distinct points. -/
+def collisions : Nat := 8
 
 /-- Out-of-domain samples per round (row-DEEP, `m`). -/
-def deep : Nat := 3
+def deep : Nat := 4
 
 /-- Queries per round. -/
-def queries0 : Nat := 11
-def queries1 : Nat := 8
+def queries0 : Nat := 14
+def queries1 : Nat := 10
 
 /-- Proof-of-work bits before each round of queries. -/
-def work0 : Nat := 28
-def work1 : Nat := 24
+def work0 : Nat := 25
+def work1 : Nat := 22
 
-/-- Log of the list size `L` in the list-decoding hypothesis. -/
-def listLog : Nat := 44
+/-- Log of the list size `L` proved for both codes. -/
+def listLog : Nat := 96
 
 /-- Stage B AIR: row variables, constraints and constraint degree. -/
 def airRowLog : Nat := 11

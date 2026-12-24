@@ -753,10 +753,10 @@ mutated cells, publics and claims fail.
 Use full Keccak-256, NonZk and one tree per round. The Init context
 hashes `starkryoshka/stage-b/air/v2/beep`, the inner mode and outer test
 flag, the 65 public bytes, the BEEP schedule (domains $2^{22}$ and
-$2^{21}$, work 28 and 24, queries 11 and 8), the Stage A schedule and
+$2^{21}$, work 25 and 22, queries 14 and 10), the Stage A schedule and
 the root. The [BEEP](../crates/beep/src/lib.rs) row out-of-domain
-points $z_0\in E^3$ come next, and the prover sends the 32 row values
-at each of them (`y0`, 2,304 bytes). Then absorb the public values as
+points $z_0\in E^4$ come next, and the prover sends the 32 row values
+at each of them (`y0`, 3,072 bytes). Then absorb the public values as
 `publics`, draw `alpha` and eleven row coins `rho`.
 
 Batch the constraints with powers of $\alpha$. The Zerocheck keeps
@@ -770,15 +770,17 @@ the first word of the program key, joins the batch at $\delta^{1768}$.
 BEEP commits the $2^{17}$-entry table as 32 rows of 4,096 coefficients,
 each encoded on a public random domain $D_0\subset\mathbb{F}_p$ of
 $2^{22}$ points (rate $2^{-10}$). A point is the first eight bytes of
-`keccak256("starkryoshka/beep/domain/v1" || round || index)` modulo $p$.
-A test checks that no point repeats. Leaves are the 32 base values of one
+`keccak256("starkryoshka/beep/domain/v1" || round || index)` shifted
+right by one bit: a uniform 63-bit word, below $p$ without reduction.
+The soundness proof averages over these words and tolerates up to eight
+repeated points; a test checks that the production domains have none. Leaves are the 32 base values of one
 point, eight bytes each. Five sumcheck folds of the row bits give 4,096
 extension values, which are recommitted as 32 rows of 128 coefficients
 on $D_1$ of $2^{21}$ points (rate $2^{-14}$) with 24-byte leaves. After
-$z_1$ and `y1`, 28 bits of work and eleven round-0 queries, the coin
+$z_1$ and `y1`, 25 bits of work and fourteen round-0 queries, the coin
 $\gamma$ batches the $z_0$ answers and the query values into the claim.
 Five more folds end in the final polynomial of 128 coefficients, sent in
-the clear, then 24 bits of work and eight round-1 queries. Sumcheck
+the clear, then 22 bits of work and ten round-1 queries. Sumcheck
 messages are $(c_0,c_2)$; the verifier recovers $c_1$.
 
 The functional is folded at the ten BEEP coins. A claim term reads one
@@ -789,39 +791,62 @@ kernel, a carry recursion over the ten bits.
 
 | Inner | Root | Public values | DEEP `y0` | Rounds and openings | BEEP body | Total B | KiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NonZk | 32 | 1,408 | 2,304 | 4,248 | 25,296 | 33,288 | 32.51 |
-| Zk | 32 | 1,480 | 2,304 | 4,248 | 25,648 | 33,712 | 32.92 |
+| NonZk | 32 | 1,408 | 3,072 | 4,248 | 31,376 | 40,136 | 39.20 |
+| Zk | 32 | 1,480 | 3,072 | 4,248 | 31,240 | 40,080 | 39.14 |
 
 The body varies with the number of distinct queries and shared Merkle
 siblings.
 
-#### Conditional soundness
+#### Unconditional soundness
 
 The [Lean proof](../tarn/stage-b/soundness/BeepSoundness.lean) bounds the
-Stage B error under one explicit hypothesis `h_ld`. Both random RS codes
-must be list decodable beyond Johnson: for every interleaving of $2^j$
-rows, $j\le5$, every word has at most $L=2^{44}$ codewords agreeing on
-$1.5\rho|D|$ points (6,144 and 192 points). The hypothesis is a
-parameter of the theorem, not an `axiom`, and it is not proved. Given
-it, the kernel checks row-DEEP pretender elimination ($m=3$), all ten
-folds, the PIOP (Zerocheck, constraint batching, the $\delta$ batch),
-round-1 batching and both query phases with work, and composes them with
-the exact Stage A rationals of soundcalc. The axioms are `propext`,
-`Classical.choice` and `Quot.sound`; there is no `sorry` and no
-`native_decide`. [Params.lean](../tarn/stage-b/src/Params.lean) holds
-the shared constants and
-[soundcalc](../soundcalc/soundcalc_wrapper/beep.py) recomputes the same
+Stage B acceptance probability, averaged over the two public random
+domains, with no hypothesis. In the random oracle model the domain words
+$x_0, x_1$ (63-bit points) are uniform; the committed word and the prover
+may depend on them. A domain word is bad when some interleaving of the
+code has more than $L=2^{96}$ codewords agreeing with a word on
+$5.25\rho|D_0|=21{,}504$ or $8\rho|D_1|=1{,}024$ points.
+[Beep/Domain.lean](../tarn/stage-b/soundness/Beep/Domain.lean) bounds the
+bad words by $2^{-258}+n^{18}/2^{567}$ per round: the first term is the
+Dual-LP occupancy count of
+[recursion.fast](https://github.com/Layr-Labs/recursion.fast) (ePrint
+2026/2930, the BEEP authors), vendored under
+[Recmo/](../tarn/stage-b/soundness/Recmo) (Apache-2.0); the second covers
+words with more than eight repeated positions, which lose at most eight
+points of agreement. The occupancy count is driven by band certificates
+for both codes, `Beep/Certs/Round0.lean` and `Round1.lean`, which
+[scripts/beep_dual](../scripts/beep_dual/gen.py) generates (float column
+generation, then exact rounding to the checker's integer semantics, with
+at most two worker processes) and the kernel checks with `decide +kernel`.
+The certificates handle 32-row interleaving natively: the marked family of
+the occupancy argument counts interleaved lanes, so no reduction to a
+single RS code is needed.
+
+On good domains the kernel checks row-DEEP pretender elimination ($m=4$),
+all ten folds, the PIOP (Zerocheck, constraint batching, the $\delta$
+batch), round-1 batching and both query phases with work, and composes
+them with the exact Stage A rationals of soundcalc. The axioms are
+`propext`, `Classical.choice` and `Quot.sound`; there is no `sorry`, no
+`native_decide` and no custom `axiom`.
+[Params.lean](../tarn/stage-b/src/Params.lean) holds the shared constants
+and [soundcalc](../soundcalc/soundcalc_wrapper/beep.py) recomputes the same
 rational from it.
+
+The list size forces $m=4$: the fold term needs
+$e^3|F|^m\ge|F|^3L^3(K-1)^m$, which with $m=3$ allows only $L\le2^{44}$,
+far below what the certificates reach at the agreements the queries can
+afford. With $m=4$, $e_0=2^{48}$ and $e_1=2^{42}$.
 
 | Term | Bits |
 | --- | ---: |
-| DEEP round 0 / 1 | 452.0 / 467.0 |
-| PIOP | 181.0 |
-| Folds round 0 / 1 | 133.68 / 138.69 |
-| Round-1 batching | 188.2 |
-| Queries round 0 / 1 (with work) | 131.57 / 131.38 |
-| Stage B union | **130.318556** |
-| Composed with Stage A NonZk / Zk | **128.960110 / 129.024736** |
+| DEEP round 0 / 1 | 528.0 / 548.0 |
+| PIOP | 180.95 |
+| Folds round 0 / 1 | 141.68 / 147.68 |
+| Round-1 batching | 187.83 |
+| Queries round 0 / 1 (with work) | 131.51 / 132.01 |
+| Bad domains round 0 / 1 | 171.0 / 189.0 |
+| Stage B union | **130.738513** |
+| Composed with Stage A NonZk / Zk | **129.109705 / 129.181570** |
 
 The bounds assume the hash and grinding model. Keccak caps generic
 classical collision work at 128 bits. They do not establish quantum
@@ -856,10 +881,10 @@ Compile with Solc 0.8.28 and the checked-in Foundry profile.
 | --- | ---: |
 | GkrVerifier (one stage) | 13,259 |
 | N16WhirVerifier (one stage) | 20,581 |
-| StageBWrapperVerifier | 8,727 |
+| StageBWrapperVerifier | 8,910 |
 | StageBAir | 13,293 |
 | StageBClaims | 24,093 |
-| StageBBeepVerifier | 11,495 |
+| StageBBeepVerifier | 11,382 |
 
 ### Production comparison
 
@@ -877,15 +902,19 @@ process peaks. Rust verification averages ten replays of the outer proof.
 | Proth191 S3 two stages | Zk | 174.199 + 59.150 | 2,463,678,464 | 0.525 | 47,744 | 46.625 | 128.204018 |
 | Goldilocks³ G3 two stages | NonZk | 3.578 + 7.016 | 859,701,248 | 0.794 | 41,552 | 40.58 | 128.555081 |
 | Goldilocks³ G3 two stages | Zk | 16.992 + 5.982 | 860,274,688 | 0.921 | 41,816 | 40.84 | 128.603618 |
-| G3 + BEEP Stage B | NonZk | B only: 8.587 | 534,069,248 | 0.692 | 33,288 | 32.51 | 128.960110 † |
-| G3 + BEEP Stage B | Zk | B only: 7.243 | 534,069,248 | 0.816 | 33,712 | 32.92 | 129.024736 † |
+| G3 + BEEP Stage B (`951cad6`) | NonZk | B only: 8.587 | 534,069,248 | 0.692 | 33,288 | 32.51 | 128.960110 † |
+| G3 + BEEP Stage B (`951cad6`) | Zk | B only: 7.243 | 534,069,248 | 0.816 | 33,712 | 32.92 | 129.024736 † |
+| G3 + BEEP Stage B, unconditional | NonZk | B only: 34.118 ‡ | 497,729,536 | 0.663 | 40,136 | 39.20 | 129.109705 |
+| G3 + BEEP Stage B, unconditional | Zk | B only: 25.170 ‡ | 497,041,408 | 0.847 | 40,080 | 39.14 | 129.181570 |
 
-† Conditional on the list-decoding hypothesis `h_ld` of the
-[BEEP proof](#conditional-soundness); the other bounds are unconditional
-JBR bounds. The BEEP rows prove Stage B over the checked-in Stage A
-proofs on 12 threads (one process for both modes, so one RSS peak) and
-reproduce both checked-in vectors byte for byte. Stage A is unchanged.
-A second run took 7.97 s and 7.21 s.
+† Conditional on the list-decoding hypothesis `h_ld` of the B1 proof,
+which the [unconditional proof](#unconditional-soundness) removed; the
+other bounds are unconditional (JBR for WHIR, Lean for BEEP). The
+conditional rows prove Stage B over the checked-in Stage A proofs on 12
+threads (one process for both modes, so one RSS peak); a second run took
+7.97 s and 7.21 s. ‡ The unconditional rows run one process per mode on
+2 rayon threads (capped to share the machine) and reproduce both
+checked-in vectors byte for byte. Stage A is unchanged.
 
 The Goldilocks³ rows are single runs after the safe-Rust prover pass and
 Stage A PoW tuning. The NonZk Stage A and Stage B proofs matched the
@@ -981,27 +1010,31 @@ a fresh Osaka Anvil with transaction gas limits enabled, checks for a
 true return and sends one verification transaction per implementation.
 Execution gas there is the traced total less intrinsic and calldata gas.
 
-| Metric | NonZk WHIR | NonZk BEEP | Zk WHIR | Zk BEEP |
-| --- | ---: | ---: | ---: | ---: |
-| Tarn core execution gas, revm | 3,452,830 | 2,901,928 | 3,687,745 | 3,135,412 |
-| Tarn Foundry verify gas | 3,495,908 | 2,934,792 | 3,731,679 | 3,168,752 |
-| Tarn Osaka execution gas | 3,468,308 | 2,914,663 | 3,703,446 | 3,148,279 |
-| Tarn Osaka receipt gas | 4,151,548 | 3,466,395 | 4,397,322 | 3,706,535 |
-| Solidity Foundry verify gas | 11,790,174 | 13,237,466 | 12,978,735 | 14,435,348 |
-| Solidity Osaka execution gas | 11,790,054 | 13,240,891 | 12,977,981 | 14,438,731 |
-| Solidity Osaka receipt gas | 12,473,294 | 13,792,623 | 13,671,857 | 14,996,987 |
-| Transaction bytes | 41,732 | 33,476 | 42,372 | 33,892 |
-| Pectra floor, actual bytes | 1,676,600 | 1,347,830 | 1,703,190 | 1,364,140 |
-| Glamsterdam floor, 64 gas/B | 2,691,848 | 2,163,464 | 2,732,808 | 2,190,088 |
-| Tarn receipt / Pectra floor | 2.476× | 2.572× | 2.582× | 2.717× |
-| Tarn receipt / Glamsterdam floor | 1.542× | 1.602× | 1.609× | 1.692× |
+| Metric | NonZk WHIR | NonZk BEEP cond. | NonZk BEEP | Zk WHIR | Zk BEEP cond. | Zk BEEP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tarn core execution gas, revm | 3,452,830 | 2,901,928 | 3,165,722 | 3,687,745 | 3,135,412 | 3,395,079 |
+| Tarn Foundry verify gas | 3,495,908 | 2,934,792 | 3,206,949 | 3,731,679 | 3,168,752 | 3,436,221 |
+| Tarn Osaka execution gas | 3,468,308 | 2,914,663 | 3,180,714 | 3,703,446 | 3,148,279 | 3,410,049 |
+| Tarn Osaka receipt gas | 4,151,548 | 3,466,395 | 3,841,582 | 4,397,322 | 3,706,535 | 4,069,857 |
+| Solidity Foundry verify gas | 11,790,174 | 13,237,466 | 14,467,357 | 12,978,735 | 14,435,348 | 15,639,477 |
+| Solidity Osaka execution gas | 11,790,054 | 13,240,891 | 14,470,105 | 12,977,981 | 14,438,731 | 15,642,231 |
+| Solidity Osaka receipt gas | 12,473,294 | 13,792,623 | 15,130,973 | 13,671,857 | 14,996,987 | 16,302,039 |
+| Transaction bytes | 41,732 | 33,476 | 40,324 | 42,372 | 33,892 | 40,260 |
+| Pectra floor, actual bytes | 1,676,600 | 1,347,830 | 1,620,670 | 1,703,190 | 1,364,140 | 1,618,020 |
+| Glamsterdam floor, 64 gas/B | 2,691,848 | 2,163,464 | 2,601,736 | 2,732,808 | 2,190,088 | 2,597,640 |
+| Tarn receipt / Pectra floor | 2.476× | 2.572× | 2.370× | 2.582× | 2.717× | 2.515× |
+| Tarn receipt / Glamsterdam floor | 1.542× | 1.602× | 1.477× | 1.609× | 1.692× | 1.567× |
 
-The WHIR columns are the G3 release before the BEEP drift. The Tarn
-core costs 16.0% and 15.0% less with BEEP. The two largest remaining
-costs are the unchanged constraint and claim evaluation (about 1.0M gas)
-and the six extension-point evaluations of the final polynomial (205k).
-The Solidity reference costs 12.3% and 11.2% more: it decodes the
-BEEP body with generic loops.
+The WHIR columns are the G3 release before the BEEP drift, the
+conditional columns `951cad6`, and the BEEP columns the unconditional
+schedule (four DEEP points, 14 and 10 queries, 63-bit points). The Tarn
+core costs 8.3% and 7.9% less than WHIR and 9.1% and 8.3% more than the
+conditional schedule. The increase comes from three more round-0 and
+two more round-1 queries (leaf hashes, Merkle paths, final-polynomial
+evaluations) and the fourth DEEP point in both rounds. The largest
+unchanged cost is the constraint and claim evaluation (about 1.0M gas).
+The Solidity reference costs 22.7% and 20.5% more than WHIR: it decodes
+the BEEP body with generic loops.
 
 The Solidity reference evaluates the constraints and claims with generic
 loops and memory arrays. It serves as the differential oracle and is not
@@ -1009,36 +1042,36 @@ tuned for gas.
 
 | Contract | Runtime B | Deployment gas |
 | --- | ---: | ---: |
-| StageBCore main | 23,150 | 5,059,029 |
-| Satellite, constraints | 13,912 | 3,054,571 |
-| Satellite, claims and functional | 20,960 | 4,581,472 |
-| StageBTarnWrapperVerifier | 932 | 267,643 |
+| StageBCore main | 23,139 | 5,056,677 |
+| Satellite, constraints | 13,936 | 3,059,775 |
+| Satellite, claims and functional | 20,968 | 4,583,185 |
+| StageBTarnWrapperVerifier | 932 | 267,679 |
 | StageBAir | 13,293 | 2,925,855 |
 | StageBClaims | 24,093 | 5,261,874 |
-| StageBBeepVerifier | 11,495 | 2,536,785 |
-| StageBWrapperVerifier | 8,727 | 1,946,093 |
-| Tarn standalone, one mode | | 12,962,715 |
-| Solidity standalone, one mode | | 12,670,607 |
+| StageBBeepVerifier | 11,382 | 2,513,300 |
+| StageBWrapperVerifier | 8,910 | 1,985,100 |
+| Tarn standalone, one mode | | 12,967,316 |
+| Solidity standalone, one mode | | 12,686,129 |
 
 All runtimes meet EIP-170. Both facades share one bundle. The Zk facade
 costs 12 more deployment gas because of its mode byte.
 
 `make tarn-ship` ran `tarn build` and `tarn ship` with Tarn
 v0.1.0-beta.1 at `7dfdba89cf34b5ce9296c695442741264a1a5208` and Lean
-4.36.0. Lean checked 289 proof modules and the compositional bundle theorem
+4.36.0. Lean checked 256 proof modules and the compositional bundle theorem
 
 ```
-∀ cd (pin0 : cd.chain.codeAt 0x3386…5a7f = ArtifactSat0.code)
-     (pin1 : cd.chain.codeAt 0xfce3…966f = ArtifactSat1.code),
+∀ cd (pin0 : cd.chain.codeAt 0x5187…e4b9 = ArtifactSat0.code)
+     (pin1 : cd.chain.codeAt 0xdc5c…a7350 = ArtifactSat1.code),
   Tarn.Runs cd Verified.code (Tarn.Outcome.of (verify.asWords cd))
 ```
 
 with exactly the axioms `[propext, Quot.sound]`. Both tamper checks
 rejected altered runtimes. The kernel replay passed, and the audit found
-the 23,150-byte runtime identical to `Verified.code`. All 18 bound
+the 23,139-byte runtime identical to `Verified.code`. All 18 bound
 theorems in `Tarn.toml` use `[propext, Quot.sound]` or no axioms. The
 main runtime SHA-256 is
-`f679b4ce1530bdbc6b8b6a492d3f589981cd679bb03c65d52066177efe4e4ca0`.
+`04ba354a7cbf61fa144fa1d2cb09fc38daeb5ddbebc138bfe6eb6adcdfbd6872`.
 The project contains no handwritten Yul.
 
 #### Profile-guided layout

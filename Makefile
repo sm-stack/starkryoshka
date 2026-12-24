@@ -1,6 +1,6 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 
-.PHONY: check test lint soundcalc forge-test forge-lint ci bench-e2e wasm-e2e
+.PHONY: check test lint soundcalc beep-certs forge-test forge-lint ci bench-e2e wasm-e2e
 
 check:
 	cargo check --workspace --all-targets
@@ -46,6 +46,11 @@ soundcalc:
 	$(PYTHON) -m pytest soundcalc/tests
 	cd soundcalc && $(PYTHON) -m soundcalc_wrapper.codegen --check
 
+# Re-derive the Dual-LP band certificates from scripts/beep_dual/solutions and
+# compare them with the Lean modules the kernel checks (stdlib Python only).
+beep-certs:
+	$(PYTHON) scripts/beep_dual/gen.py check
+
 forge-test:
 	forge test
 
@@ -54,7 +59,7 @@ forge-lint:
 	forge build --sizes --deny warnings
 	forge lint --deny warnings
 
-ci: tarn-check soundcalc check lint test wasm-e2e forge-lint forge-test
+ci: tarn-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
 
 .PHONY: tarn-ship tarn-check tarn-osaka
 

@@ -303,8 +303,8 @@ def report(details=False):
     modes, cpu = profiles()
     b = beep.stage_b()
     print(
-        f"BEEP Stage B (production) {b.bits:.6f} bits under the list-decoding "
-        f"hypothesis L = 2^{b.params['listLog']}"
+        f"BEEP Stage B (production) {b.bits:.6f} bits, unconditional "
+        f"(certified list size L = 2^{b.params['listLog']}, random domains)"
     )
     if details:
         for term, error in b.terms.items():

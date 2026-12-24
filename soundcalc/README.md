@@ -64,11 +64,12 @@ comparison. Production Stage B is now BEEP.
 ### BEEP Stage B
 
 [`beep.py`](soundcalc_wrapper/beep.py) reads the constants of
-`tarn/stage-b/src/Params.lean` and recomputes `epsStageB` of the Lean
+`tarn/stage-b/src/Params.lean` and recomputes `epsTotal` of the Lean
 proof term by term, so codegen cannot drift from the kernel-checked
-bound. The bound is conditional on the list-decoding hypothesis `h_ld`
-($L=2^{44}$ at agreement $1.5\rho$), which neither soundcalc nor Lean
-proves. Codegen emits the `BEEP_*` constants into `WrapperParams.sol`
+bound. The bound is unconditional: it averages over the random domains
+and includes the bad-domain fractions (`Domain0`, `Domain1`), and the
+list size $L=2^{96}$ at agreements $5.25\rho$ and $8\rho$ is proved from
+the Dual-LP band certificates of `scripts/beep_dual`. Codegen emits the `BEEP_*` constants into `WrapperParams.sol`
 and refuses a schedule whose union with Stage A is below 128 bits.
 `tests/test_beep.py` checks the Lean bounds, that the Stage A constants
 in `BeepSoundness.lean` are soundcalc's exact unions, and that Rust and
@@ -76,7 +77,7 @@ Solidity use the same schedule.
 
 | Domains | Folds | DEEP | Queries | Work | Stage B bits | Composed NonZk / Zk | Proof B |
 |---|---|---:|---|---|---:|---|---|
-| 2^22, 2^21 | 5, 5 | 3 | 11, 8 | 28, 24 | 130.318556 | 128.960110 / 129.024736 | 33,288 / 33,712 |
+| 2^22, 2^21 | 5, 5 | 4 | 14, 10 | 25, 22 | 130.738513 | 129.109705 / 129.181570 | 40,136 / 40,080 |
 
 ### Trace capacity
 

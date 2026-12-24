@@ -2,8 +2,11 @@
 //!
 //! Point `i` of round `r` is the first eight bytes, big-endian, of
 //! `keccak256("starkryoshka/beep/domain/v1" || r || i)` with `i` as eight
-//! big-endian bytes, reduced modulo `p`. The test suite checks that both
-//! production domains have no repeated point.
+//! big-endian bytes, shifted right by one bit. The point is a uniform 63-bit
+//! word `w < 2^63 < p`, embedded in `F_p` without reduction, as in the
+//! unconditional soundness proof (`tarn/stage-b/soundness/Beep/Domain.lean`).
+//! The proof averages over the domain words and tolerates repeated points; the
+//! test suite still checks that both production domains have none.
 use starkryoshka_field::Fp;
 use tiny_keccak::{Hasher as _, Keccak};
 
@@ -21,5 +24,5 @@ pub fn point(round: u8, index: u64) -> Fp {
     k.finalize(&mut out);
     let mut word = [0u8; 8];
     word.copy_from_slice(&out[..8]);
-    Fp::from_u64(u64::from_be_bytes(word))
+    Fp::from_u64(u64::from_be_bytes(word) >> 1)
 }

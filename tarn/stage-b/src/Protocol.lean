@@ -30,9 +30,9 @@ abbrev low : Nat := 0xffffffffffffffffffff
 -- private array of this layout. The tab slots come first because Tarn proves
 -- the hash of more than 64 words only from slot zero.
 buffer! C [
-  tab : 74, ok : 1, h : 1, claim : 1, mode : 1, alpha : 1, delta : 1, point : 11,
+  tab : 98, ok : 1, h : 1, claim : 1, mode : 1, alpha : 1, delta : 1, point : 11,
   words : 8, cap : 4, roots : 8, pub : 69, opens : 89,
-  pre : 24, sel : 12, st : 17, leaf : 32, z0 : 3
+  pre : 24, sel : 12, st : 17, leaf : 32, z0 : 4
 ]
 
 -- The BEEP query state. msg holds the absorbed y1 and the final polynomial,
@@ -43,8 +43,8 @@ buffer! C [
 buffer! S [
   msg : 98,
   ok : 1, h : 1, claim : 1, cursor : 1, gamma : 1, root1 : 1, slot : 1, y1At : 1,
-  coins : 10, z1 : 3, y1v : 3, draw : 16, sorted : 16, place : 16, count : 1, nodes : 16,
-  idx : 16, pts : 16, val : 16, xs : 11, eq : 32, wt : 64
+  coins : 10, z1 : 4, y1v : 4, draw : 16, sorted : 16, place : 16, count : 1, nodes : 16,
+  idx : 16, pts : 16, val : 16, xs : 14, eq : 32, wt : 64
 ]
 
 -- The end of the check. Final reads the points, the folded y1 and round-one
@@ -54,11 +54,11 @@ buffer! S [
 -- words agree with T.
 buffer! P [
   value : 1, mode : 1, delta : 1, point : 11, pub : 69, coins : 10, slot : 1, pad : 2,
-  ok : 1, rest : 1, gamma : 1, count : 1, y1v : 3, z0 : 3, z1 : 3, xs0 : 11, xs1 : 8,
-  val1 : 8, poly : 128
+  ok : 1, rest : 1, gamma : 1, count : 1, y1v : 4, z0 : 4, z1 : 4, xs0 : 14, xs1 : 10,
+  val1 : 10, poly : 128
 ]
 -- The private arrays of the two.
-buffer! E [ pack : 264, ats : 19, vals : 19, ok : 1, rest : 1 ]
+buffer! E [ pack : 264, ats : 24, vals : 24, ok : 1, rest : 1 ]
 buffer! T [
   value : 1, mode : 1, delta : 1, point : 11, pub : 69, coins : 10, slot : 1, pad : 2,
   poly : 128, dp : 65, eq : 64, ker : 48, row : 48, rate : 4, pack : 64, sum : 165

@@ -48,7 +48,7 @@ contract StageBNegativeTest is StageBFixture {
         // Root, publics (first field, a coin, a terminal value, v, a root word), the row
         // answers y0, a zerocheck message, an opening, the BEEP body and its last byte.
         uint256 publics = 24 * (56 + 3 * uint256(mode)) + 64;
-        uint256 zero = 32 + publics + 2304;
+        uint256 zero = 32 + publics + 3072;
         uint256 body = zero + 177 * 24;
         uint256[14] memory positions = [
             uint256(31),

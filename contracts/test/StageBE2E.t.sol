@@ -50,7 +50,7 @@ contract StageBE2ETest is StageBFixture {
         IWrapperVerifier verifier = verifiers[mode];
         bytes memory proof = proofFor(mode);
         uint256 beforeGas = gasleft();
-        assert(verifier.verify{gas: 15500000}(0, KEY, OUTPUT, proof));
+        assert(verifier.verify{gas: 16200000}(0, KEY, OUTPUT, proof));
         uint256 gasUsed = beforeGas - gasleft();
         emit log_named_uint("verify gas", gasUsed);
         bytes memory data = abi.encodeCall(IWrapperVerifier.verify, (0, KEY, OUTPUT, proof));
@@ -64,7 +64,9 @@ contract StageBE2ETest is StageBFixture {
         emit log_named_uint("Pectra floor", 21000 + tokens * 10);
         emit log_named_uint("Pectra all-nonzero floor", 21000 + 40 * data.length);
         emit log_named_uint("Glamsterdam floor", 21000 + 64 * data.length);
-        assert(gasUsed < 15000000);
+        // The reference oracle: 14 and 10 queries and four DEEP points (B5) put the
+        // Zk policy above 15M. The binding limit is the EIP-7825 transaction cap below.
+        assert(gasUsed < 16000000);
         assert(gasUsed + 21000 + 4 * tokens < 2 ** 24);
     }
 

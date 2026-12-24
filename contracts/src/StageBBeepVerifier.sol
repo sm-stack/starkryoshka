@@ -9,7 +9,8 @@ import {MerkleMultiProof as M} from "./MerkleMultiProof.sol";
 /// @dev Round 0 commits 32 rows on 2^22 public random points, round 1 the folded
 /// table as 32 rows on 2^21 points; five sumcheck folds each, then the final
 /// polynomial of 128 coefficients in the clear. Point i of round r is the first
-/// eight bytes of keccak256("starkryoshka/beep/domain/v1" || r || i) modulo P.
+/// eight bytes of keccak256("starkryoshka/beep/domain/v1" || r || i) shifted
+/// right by one bit: a 63-bit word below P.
 /// The caller draws z0 and absorbs y0 with `deep` right after the root, runs its
 /// own challenges, then calls `replay` and checks residual = fold(coins, poly).
 contract StageBBeepVerifier {
@@ -18,13 +19,14 @@ contract StageBBeepVerifier {
 
     uint256 private constant ROWS = 32;
     uint256 private constant FINAL = 128;
-    uint256 private constant DEEP_BYTES = 3 * 32 * 24;
+    uint256 private constant DEEP = 4;
+    uint256 private constant DEEP_BYTES = DEEP * 32 * 24;
     uint32 private constant LOG0 = 22;
     uint32 private constant LOG1 = 21;
-    uint32 private constant Q0 = 11;
-    uint32 private constant Q1 = 8;
-    uint32 private constant W0 = 28;
-    uint32 private constant W1 = 24;
+    uint32 private constant Q0 = 14;
+    uint32 private constant Q1 = 10;
+    uint32 private constant W0 = 25;
+    uint32 private constant W1 = 22;
     bytes private constant TAG = "starkryoshka/beep/domain/v1";
 
     struct Run {
@@ -33,17 +35,17 @@ contract StageBBeepVerifier {
         uint256 claim;
         uint256 gamma;
         uint256[] coins;
-        uint256[3] z1;
+        uint256[DEEP] z1;
         bytes32 root1;
     }
 
     /// @notice Draw the round-0 points and absorb the row answers y0.
-    function deep(bytes32 t, bytes calldata y0) external pure returns (bytes32, uint256[3] memory z0) {
+    function deep(bytes32 t, bytes calldata y0) external pure returns (bytes32, uint256[DEEP] memory z0) {
         if (y0.length != DEEP_BYTES) revert InvalidLength();
-        for (uint32 j; j < 3; ++j) {
+        for (uint32 j; j < DEEP; ++j) {
             (t, z0[j]) = T.challengeField(t, "beep/z0", j);
         }
-        for (uint256 i; i < 96; ++i) {
+        for (uint256 i; i < DEEP * ROWS; ++i) {
             F.decodeExt(y0, 24 * i);
         }
         t = T.absorb(t, "beep/y0", 0, y0);
@@ -51,7 +53,7 @@ contract StageBBeepVerifier {
     }
 
     function point(uint8 round, uint64 index) internal pure returns (uint256) {
-        return (uint256(keccak256(abi.encodePacked(TAG, round, index))) >> 192) % F.P;
+        return uint256(keccak256(abi.encodePacked(TAG, round, index))) >> 193;
     }
 
     function eqTable(uint256[] memory coins, uint256 first) internal pure returns (uint256[] memory t) {
@@ -188,10 +190,10 @@ contract StageBBeepVerifier {
         sumcheck(run, proof, 0);
         run.root1 = bytes32(take(run, proof, 32));
         run.t = T.absorbDigest(run.t, "beep/root1", 0, run.root1);
-        for (uint32 j; j < 3; ++j) {
+        for (uint32 j; j < DEEP; ++j) {
             (run.t, run.z1[j]) = T.challengeField(run.t, "beep/z1", j);
         }
-        for (uint256 i; i < 96; ++i) {
+        for (uint256 i; i < DEEP * ROWS; ++i) {
             F.decodeExt(proof, run.at + 24 * i);
         }
         run.t = T.absorb(run.t, "beep/y1", 0, take(run, proof, DEEP_BYTES));
@@ -200,7 +202,7 @@ contract StageBBeepVerifier {
         (run.t, run.gamma) = T.challengeField(run.t, "beep/gamma", 0);
         uint256[] memory eq0 = eqTable(run.coins, 0);
         uint256 power = run.gamma;
-        for (uint256 t; t < 3; ++t) {
+        for (uint256 t; t < DEEP; ++t) {
             uint256 v;
             for (uint256 i; i < ROWS; ++i) {
                 v = F.add(v, F.mul(eq0[i], F.decodeExt(y0, 768 * t + 24 * i)));
@@ -225,7 +227,7 @@ contract StageBBeepVerifier {
     function replay(
         bytes32 t,
         bytes32 root,
-        uint256[3] calldata z0,
+        uint256[DEEP] calldata z0,
         bytes calldata y0,
         uint256 claim,
         bytes calldata proof
@@ -249,8 +251,8 @@ contract StageBBeepVerifier {
         residual = run.claim;
         coins = run.coins;
         uint256 power = run.gamma;
-        for (uint256 k; k < 3 + xs.length; ++k) {
-            uint256 z = k < 3 ? z0[k] : F.fromBase(xs[k - 3]);
+        for (uint256 k; k < DEEP + xs.length; ++k) {
+            uint256 z = k < DEEP ? z0[k] : F.fromBase(xs[k - DEEP]);
             uint256 z32 = F.pow2k(z, 5);
             residual = F.sub(residual, F.mul(F.mul(power, eqPowers(coins, z)), horner(poly, z32)));
             power = F.mul(power, run.gamma);
@@ -267,7 +269,7 @@ contract StageBBeepVerifier {
     ) internal pure {
         // y1 sits right after root1, which follows the round-0 messages.
         uint256 y1 = 5 * 48 + 32;
-        for (uint256 t; t < 3; ++t) {
+        for (uint256 t; t < DEEP; ++t) {
             uint256 v;
             for (uint256 i; i < ROWS; ++i) {
                 v = F.add(v, F.mul(eq1[i], F.decodeExt(proof, y1 + 768 * t + 24 * i)));

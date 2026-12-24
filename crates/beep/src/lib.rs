@@ -54,7 +54,7 @@ pub const FINAL: usize = WIDTH1;
 /// Folding coins of both rounds.
 pub const COINS: usize = 2 * FOLD;
 /// Out-of-domain points per round.
-pub const DEEP: usize = 3;
+pub const DEEP: usize = 4;
 /// Largest number of queries per round.
 pub const MAX_QUERIES: usize = 16;
 /// Bytes of the row answers at the out-of-domain points of one round.
@@ -78,13 +78,14 @@ pub struct Params {
 }
 
 impl Params {
-    /// Production schedule: rates `2^-10` and `2^-14`, 11 and 8 queries,
-    /// 28 and 24 bits of work. These are the numbers of
-    /// `tarn/stage-b/src/Params.lean`.
+    /// Production schedule: rates `2^-10` and `2^-14`, 14 and 10 queries,
+    /// 25 and 22 bits of work. These are the numbers of
+    /// `tarn/stage-b/src/Params.lean`, proved unconditionally sound in
+    /// `tarn/stage-b/soundness/BeepSoundness.lean`.
     pub const PRODUCTION: Self = Self {
         domain_log: [22, 21],
-        queries: [11, 8],
-        work: [28, 24],
+        queries: [14, 10],
+        work: [25, 22],
     };
     /// Reduced schedule for fast tests only. It is not sound.
     pub const TEST: Self = Self {

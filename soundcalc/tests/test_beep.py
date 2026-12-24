@@ -18,8 +18,13 @@ def test_stage_b_matches_lean_bounds():
     # Assert: `stage_b_bits` and `stage_b_sharp` in BeepSoundness.lean.
     assert b.union < Fraction(1, 2**130)
     assert b.union < Fraction(10, 49 * 2**128)
-    assert 130.3 < bits < 130.4
-    assert min(b.terms, key=lambda k: -b.terms[k]) == "Query1"
+    assert 130.7 < bits < 130.8
+    assert min(b.terms, key=lambda k: -b.terms[k]) == "Query0"
+    # No hypothesis: the list bound of both codes is certified, and the
+    # bad-domain fractions are part of the total.
+    assert b.params["listLog"] == 96 and b.params["deep"] == 4
+    assert -math.log2(b.terms["Domain0"]) == 171.0
+    assert "h_ld" not in (ROOT / "tarn/stage-b/soundness/BeepSoundness.lean").read_text()
 
 
 def test_composition_matches_lean_constants():

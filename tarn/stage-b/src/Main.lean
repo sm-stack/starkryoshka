@@ -74,12 +74,12 @@ def verify : Pure (List Nat) := Pure.withCall <| tarn_do
     for _ in [0:1] do
       t ← load t final
     require! clean t[P.value] == 1
-    for j in [0:11] do
+    for j in [0:14] do
       t[P.xs0 j] := s[S.xs j]
-    for j in [0:8] do
+    for j in [0:10] do
       t[P.xs1 j] := s[S.pts j]
       t[P.val1 j] := s[S.val j]
-    for k in [0:3] do
+    for k in [0:4] do
       t[P.z0 k] := c[C.z0 k]
       t[P.z1 k] := s[S.z1 k]
       t[P.y1v k] := s[S.y1v k]

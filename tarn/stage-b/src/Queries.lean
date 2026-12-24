@@ -15,7 +15,7 @@ abbrev lanes : Nat := 0x40000001000000040000001000000040000001000000040000001
 abbrev highs : Nat := 0x800000020000000800000020000000800000020000000800000020000000
 abbrev unused : Nat := 0x1fffffff
 
--- Proof of work, then 11 or 8 indices of 22 or 21 bits under "beep/query".
+-- Proof of work, then 14 or 10 indices of 22 or 21 bits under "beep/query".
 def sampleQueries (input : Array Nat) (round : Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
@@ -23,10 +23,10 @@ def sampleQueries (input : Array Nat) (round : Nat) : Pure (Array Nat) := Pure.w
     let pos := s[S.cursor]
     let mut h ← Pure.keccakPacked [(0x060000000300000020,23,9),(s[S.h],0,32),
       (4,28,4),(round,28,4),(8,28,4),(loadWord pos,0,8)]
-    -- 28 and 24 leading zero bits.
-    s[S.ok] := s[S.ok] &&& wiszero (h >>> (228+4*round))
-    let count := choose round 8 11
-    for j in [8:16] do
+    -- 25 and 22 leading zero bits.
+    s[S.ok] := s[S.ok] &&& wiszero (h >>> (231+3*round))
+    let count := choose round 10 14
+    for j in [10:16] do
       s[S.draw j] := unused
     for j in [0:(count &&& 15)] do
       h ← drawHash h 0xa626565702f7175657279 round j 0
@@ -87,11 +87,12 @@ def weights (input : Array Nat) (first : Nat) : Pure (Array Nat) := tarn_do
     return s
 
 -- A domain point: the first eight bytes of
--- keccak256("starkryoshka/beep/domain/v1" || round || index) modulo p.
+-- keccak256("starkryoshka/beep/domain/v1" || round || index) shifted right by
+-- one bit, a 63-bit word below p.
 @[internal] def point (round index : Nat) : Pure Nat := tarn_do
   let x ← Pure.keccakPacked [(0x737461726b72796f73686b612f626565702f646f6d61696e2f7631,5,27),
     (round,31,1),(index,24,8)]
-  return (x >>> 192) % p
+  return x >>> 193
 
 -- sum_i eq_i leaf_i over the 32 base elements of a round-zero leaf at pos,
 -- and the canonicity carries.
@@ -137,7 +138,7 @@ def leaves0 (input : Array Nat) (start : Nat) : Pure (Array Nat) := Pure.withCal
       s[S.val j] := value
       acc := acc ||| seen
       pos := pos+256
-    for i in [0:11] do
+    for i in [0:14] do
       s[S.xs i] := s[S.pts 0 + (s[S.place i] &&& 15)]
     s[S.ok] := s[S.ok] &&& wiszero (acc &&& 0x1000000000000000000000000000000010000000000000000)
     s[S.cursor] := pos
@@ -175,7 +176,7 @@ def leaves1 (input : Array Nat) (start : Nat) : Pure (Array Nat) := Pure.withCal
       pos := pos+768
     s[S.ok] := s[S.ok] &&& clean acc
     s[S.cursor] := pos
-    for t in [0:3] do
+    for t in [0:4] do
       let mut v := 0
       for i in [0:16] do
         let at0 := s[S.y1At]+768*t+48*i
@@ -264,7 +265,7 @@ def ascend (input : Array Nat) (round start : Nat) : Pure (Array Nat) := Pure.wi
 
 -- The batching coin gamma, then the round-one claim: the folded claim, the
 -- answers y0 folded with the row weights at gamma^(1+t) and the folded
--- round-zero leaves of the draws at gamma^(4+k).
+-- round-zero leaves of the draws at gamma^(5+k).
 def combine (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
@@ -273,14 +274,14 @@ def combine (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
     let y0 := deepAt (loadWord 68)
     let mut claim := s[S.claim]
     let mut power := gamma
-    for t in [0:3] do
+    for t in [0:4] do
       let mut v := 0
       for i in [0:16] do
         let at0 := y0+768*t+48*i
         v := v + sum2 s[S.eq (2*i % 32)] (wide (loadWord at0)) s[S.eq ((2*i+1) % 32)] (wide (loadWord (at0+24)))
       claim := claim + mul power v
       power := mul power gamma
-    for k in [0:11] do
+    for k in [0:14] do
       claim := claim + mul power s[S.val 0 + (s[S.place k] &&& 15)]
       power := mul power gamma
     s[S.gamma] := gamma

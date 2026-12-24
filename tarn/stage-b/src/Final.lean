@@ -73,23 +73,23 @@ def block (t : Array Nat) (i a b c : Nat) : Pure (Nat × Nat × Nat) := tarn_do
       let l3 := (v3 >>> 80) &&& lane
       s[E.pack 6 + (at0 &&& 255)] := lane0 (v3 >>> 160) l3
       s[E.pack 7 + (at0 &&& 255)] := lane2 (v3 &&& lane) l3
-    for j in [0:8] do
+    for j in [0:10] do
       s[E.ats j] := t[P.xs1 j]
-    for j in [0:11] do
+    for j in [0:14] do
       let x := t[P.xs0 j]
       let x2 := mulmod x x p
       let x4 := mulmod x2 x2 p
       let x8 := mulmod x4 x4 p
       let x16 := mulmod x8 x8 p
-      s[E.ats (8+j)] := mulmod x16 x16 p
+      s[E.ats (10+j)] := mulmod x16 x16 p
     return s
 
--- Values of the packed polynomial at the 19 points of ats. The body has no
+-- Values of the packed polynomial at the 24 points of ats. The body has no
 -- branch or inner loop: either would copy the array.
 @[internal] def evaluate (input : Array Nat) (_k : Nat) : Pure (Array Nat) := tarn_do
   unchecked do
     let mut t := input
-    for j in [0:19] do
+    for j in [0:24] do
       let x := t[E.ats j]
       let x2 := mulmod x x p
       let x3 := mulmod x2 x p
@@ -156,16 +156,16 @@ def block (t : Array Nat) (i a b c : Nat) : Pure (Nat × Nat × Nat) := tarn_do
 @[internal] def checks (s t : Array Nat) : Pure (Nat × Nat) := tarn_do
   unchecked do
     let mut good := 1
-    for k in [0:3] do
+    for k in [0:4] do
       let f ← at3 s t[P.z1 k]
       good := good &&& weq f (times1 t[P.y1v k] 1)
     let n := t[P.count]
-    for j in [0:8] do
+    for j in [0:10] do
       good := good &&& (weq s[E.vals j] (times1 t[P.val1 j] 1) ||| (1 - wlt j n))
     let gamma := t[P.gamma]
     let mut power := gamma
     let mut rest := 0
-    for k in [0:3] do
+    for k in [0:4] do
       let z := t[P.z0 k]
       let z2 := mul z z
       let z4 := mul z2 z2
@@ -175,9 +175,9 @@ def block (t : Array Nat) (i a b c : Nat) : Pure (Nat × Nat × Nat) := tarn_do
       let e ← eqPowers t z
       rest := rest + mul (mul power e) f
       power := mul power gamma
-    for k in [0:11] do
+    for k in [0:14] do
       let e ← eqPowers1 t t[P.xs0 k]
-      rest := rest + mul (mul power e) s[E.vals (8+k)]
+      rest := rest + mul (mul power e) s[E.vals (10+k)]
       power := mul power gamma
     return (good,rest)
 

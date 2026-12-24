@@ -100,8 +100,8 @@ def generate(check=False):
         test_only=profiles["fast_test_only.json"],
     )
     modes, _ = stages.profiles()
-    # Stage B is BEEP: the error is the Lean `epsStageB` under its explicit
-    # list-decoding hypothesis, composed with the exact Stage A union.
+    # Stage B is BEEP: the error is the unconditional Lean `epsTotal`,
+    # composed with the exact Stage A union.
     outer = beep.stage_b()
     for mode, profile in modes.items():
         inner = stages.stage_a(profile, mode == "Zk")
