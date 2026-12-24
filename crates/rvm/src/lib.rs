@@ -1,27 +1,36 @@
-//! A small virtual machine over Goldilocks and its cubic extension, with a
-//! proof of execution.
+//! A machine that proves wired circuits over Goldilocks and its cubic
+//! extension, and verifies its own proofs.
 //!
-//! Registers and memory cells are the same thing: RAM words holding one
-//! extension element. Ten instructions, a Poseidon2 permutation and a WHIR
-//! coset fold share one 64-column trace. See [`layout`] for the blocks and
-//! [`air`] for the relation.
+//! A program is a list of rows that read write-once memory cells at fixed
+//! addresses. There is no control flow. The rows are wide enough for the
+//! verifier of the machine itself: sums of products, S-boxes, Poseidon2
+//! permutations, coset folds with their Merkle paths, and equality products.
+//! See [`layout`] for the blocks and [`air`] for the relation.
+//!
+//! The digest of the program and the block sizes form the verification key,
+//! see [`Key`]. [`recursion`] holds the verifier as a program.
 #![no_std]
+#![cfg_attr(
+    not(feature = "prover"),
+    allow(rustdoc::broken_intra_doc_links, reason = "prover modules are absent")
+)]
 
+#[cfg(feature = "prover")]
 extern crate alloc;
 
 pub mod air;
 #[cfg(feature = "prover")]
-pub mod emu;
-pub mod isa;
+pub mod circuit;
 pub mod layout;
 pub mod proof;
+#[cfg(feature = "prover")]
+pub mod recursion;
 #[cfg(feature = "prover")]
 pub mod witness;
 
 #[cfg(all(test, feature = "prover"))]
 mod tests;
 
-pub use isa::{Instruction, Opcode, ProgBuilder, Program, SyscallTag, Var, derive_program_vkey};
 #[cfg(feature = "prover")]
 pub use proof::prove;
-pub use proof::{Policy, RvmError, verify};
+pub use proof::{Key, Policy, RvmError, verify};

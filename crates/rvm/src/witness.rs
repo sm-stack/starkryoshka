@@ -1,36 +1,92 @@
-//! Trace builder and a row-by-row self check.
+//! Trace of a complete circuit and a row-by-row self check.
 
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
-use starkryoshka_circuit_dsl::stage_b::air::{external, full, internal, partial_key, sbox, triple};
+use starkryoshka_circuit_dsl::stage_b::air::{external, full, internal, partial_key, sbox};
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_transcript::poseidon2::{Digest, Poseidon2};
+use starkryoshka_transcript::poseidon2::Digest;
 
 use crate::{
-    air::{Relation, Row, evaluate, terms},
-    emu::{CosetFoldCall, ExecutionTrace, MemAccess, Poseidon2Call},
-    isa::{SyscallTag, rom_capacity},
+    air::{Native, PUBLIC_CELL, PUBLIC_WORDS, Relation, Row, evaluate, terms},
+    circuit::{Digits, Finished, Fold, Link},
     layout::{
-        BlockLayout, COLS, INV, MAX_ROW_LOG, NEXT_COLS, PAIRS, RAM_WIDTH, RANGE_WIDTH_LOG,
-        ROM_WIDTH, SUM, cpu, fold, p2, ram, rom, selectors_at_row, slot, small, xfer,
+        COLS, INV, Layout, PAIRS, PORTS, SUM, TERMS, ctl, digits, equality, fold, p2,
+        sbox as seventh, selectors_at_row, slot, small,
     },
 };
 
-/// First committed table with its public statement.
+/// First committed table.
 #[derive(Clone, Debug)]
 pub struct Trace {
     /// Column-major `main` table.
     pub main: Vec<Fp>,
-    /// Public block sizes.
-    pub layout: BlockLayout,
+    /// Block sizes.
+    pub layout: Layout,
     /// Program digest.
     pub program: Digest,
 }
 
+/// Columns of the three rows of one permutation. Tests add an error to one
+/// lane after one round, counting all 30 rounds.
+pub(crate) fn permutation(
+    input: &[Fp; 16],
+    error: Option<(usize, usize)>,
+    mut set: impl FnMut(usize, usize, Fp),
+) {
+    let mut state = |row, at, s: &[Ef; 16]| {
+        for (i, x) in s.iter().enumerate() {
+            set(row, at + i, x.0[0]);
+        }
+    };
+    let mut s = input.map(Ef::from_base);
+    state(0, p2::S_IN, &s);
+    external(&mut s);
+    let full = |s: &[Ef; 16], r: usize, round: usize| {
+        let mut out = full(s, r);
+        if let Some((_, lane)) = error.filter(|e| e.0 == round) {
+            out[lane] += Ef::ONE;
+        }
+        out
+    };
+    for r in 0..4 {
+        s = full(&s, r, r);
+        let (row, at) = if r < 3 {
+            (0, p2::F1 + 16 * r)
+        } else {
+            (1, p2::F4)
+        };
+        state(row, at, &s);
+    }
+    let mut partial = [Fp::ZERO; 22];
+    for (j, y) in partial.iter_mut().enumerate() {
+        s[0] = sbox(s[0] + partial_key(j));
+        if error == Some((4 + j, 0)) {
+            s[0] += Ef::ONE;
+        }
+        *y = s[0].0[0];
+        internal(&mut s);
+    }
+    for (r, (row, at)) in [(1, p2::F5), (2, p2::F6), (2, p2::F7), (2, p2::OUT)]
+        .into_iter()
+        .enumerate()
+    {
+        s = full(&s, r + 4, 26 + r);
+        state(row, at, &s);
+    }
+    for (i, &y) in partial.iter().enumerate() {
+        set(1, p2::PARTIAL + i, y);
+    }
+    for (i, &x) in input[..4].iter().enumerate() {
+        set(1, p2::CARRY + i, x);
+        set(2, p2::CARRY + i, x);
+    }
+}
+
 struct Builder {
     main: Vec<Fp>,
-    layout: BlockLayout,
-    range: Vec<u64>,
+    layout: Layout,
+    memory: Vec<Ef>,
+    reads: Vec<u64>,
 }
 
 impl Builder {
@@ -42,231 +98,197 @@ impl Builder {
             self.set(row, col + i, v);
         }
     }
-    fn time(&mut self, row: usize, ts: usize, high: usize, a: &MemAccess) -> Option<()> {
-        let elapsed = a.now.checked_sub(a.before)?.checked_sub(1)? as usize;
-        let bits = self.layout.limb_bits();
-        let (lo, hi) = (elapsed & ((1 << bits) - 1), elapsed >> bits);
-        *self.range.get_mut(lo)? += 1;
-        *self.range.get_mut(hi)? += 1;
-        self.set(row, ts, small(a.before as usize));
-        self.set(row, high, small(hi));
-        Some(())
+    fn get(&self, address: usize) -> Ef {
+        self.memory[address]
+    }
+    fn port(&mut self, row: usize, k: usize, address: usize) -> Ef {
+        let v = self.memory[address];
+        self.reads[address] += 1;
+        self.set_all(row, 3 * k, &v.0);
+        v
     }
     fn permutation(&mut self, index: usize, input: &[Fp; 16]) {
-        let row = 3 * index;
-        let lift = |s: &[Ef; 16]| s.map(|x| x.0[0]);
-        self.set_all(row, p2::S_IN, input);
-        let mut s = input.map(Ef::from_base);
-        external(&mut s);
-        for (r, (at_row, at)) in [
-            (row, p2::F1),
-            (row, p2::F2),
-            (row, p2::F3),
-            (row + 1, p2::F4),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            s = full(&s, r);
-            self.set_all(at_row, at, &lift(&s));
-        }
-        for j in 0..22 {
-            s[0] = sbox(s[0] + partial_key(j));
-            self.set(row + 1, p2::PARTIAL + j, s[0].0[0]);
-            internal(&mut s);
-        }
-        for (r, (at_row, at)) in [
-            (row + 1, p2::F5),
-            (row + 2, p2::F6),
-            (row + 2, p2::F7),
-            (row + 2, p2::OUT),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            s = full(&s, r + 4);
-            self.set_all(at_row, at, &lift(&s));
+        permutation(input, None, |row, col, v| self.set(3 * index + row, col, v));
+    }
+    /// Count the reads of the block that the next permutation absorbs.
+    fn block(&mut self, address: usize) {
+        for reads in &mut self.reads[address..address + 4] {
+            *reads += 1;
         }
     }
-    fn cell(&mut self, row: usize, k: usize, a: &MemAccess) -> Option<()> {
-        let at = xfer::CELLS + xfer::STRIDE * k;
-        self.set_all(row, at + xfer::OLD, &a.old.0);
-        self.time(row, at + xfer::TS, at + xfer::HI, a)
+    fn link(&mut self, permutation: usize, link: &Link, read: Option<usize>) {
+        // The previous permutation decides how this one continues.
+        let row = 3 * permutation - 1;
+        let address = read.unwrap_or(0);
+        self.set(row, p2::READ, small(address));
+        if read.is_some() {
+            self.block(address);
+        }
+        if let Some(b) = link.node {
+            self.set(row, p2::NODE, Fp::ONE);
+            self.set(row, p2::BITS, small(b & 1));
+            self.set(row, p2::BITS + 1, small(b >> 1));
+        } else if !link.first {
+            self.set(row, p2::ABSORB, Fp::ONE);
+        }
+        if !link.first {
+            self.set(row, p2::NEXT_POINT, link.point);
+            self.set(row, p2::NEXT_GENERATOR, link.generator);
+        }
+        let row = row + 3;
+        let state = [
+            small(address + 4),
+            small(usize::from(link.node.is_none())),
+            link.index,
+            link.point,
+            link.generator,
+            // Overwritten unless the chain ends here.
+            link.point,
+        ];
+        self.set_all(row, p2::ADDRESS, &state);
     }
-    fn poseidon2(&mut self, index: usize, call: &Poseidon2Call) -> Option<()> {
-        self.permutation(index, &call.reads.map(|r| r.old.0[0]));
-        let first = self.layout.xp_start() + 4 * index;
-        let header = [call.writes[0].addr, call.reads[0].addr, 0, call.clock];
-        for (j, cells) in call
-            .reads
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .chain(call.writes.as_chunks::<8>().0)
-            .enumerate()
-        {
-            self.set_all(first + j, xfer::RD, &header.map(|x| small(x as usize)));
-            for (k, a) in cells.iter().enumerate() {
-                self.cell(first + j, k, a)?;
-                if j >= 2 {
-                    let at = xfer::CELLS + xfer::STRIDE * k + xfer::NEW;
-                    self.set(first + j, at, a.new.0[0]);
-                }
+    fn fold(&mut self, row: usize, f: &Fold, control: &[[usize; PORTS]]) {
+        let (first, second) = (&control[0], &control[1]);
+        if f.leaves[1].is_some() {
+            for k in 0..12 {
+                self.port(row, k, first[12 + k / 6] + k % 6);
+            }
+            self.port(row, fold::BATCH_PORT, first[14]);
+        } else {
+            for k in 0..PORTS {
+                self.port(row, k, first[12] + k);
             }
         }
-        Some(())
-    }
-    fn coset_fold(&mut self, index: usize, call: &CosetFoldCall) -> Option<()> {
-        let row = self.layout.fold_start() + 2 * index;
-        let (middle, _) = call.evaluate();
-        for (i, a) in call.leaf.iter().enumerate() {
-            self.set_all(row, fold::LEAF + 3 * i, &a.old.0);
-        }
-        for (i, v) in middle.iter().enumerate() {
+        for (i, v) in f.middle.iter().enumerate() {
             self.set_all(row, fold::MID + 3 * i, &v.0);
         }
-        for (i, x) in call.points().iter().enumerate() {
-            self.set(row + 1, fold::XS + i, x.0[0]);
-            self.set_all(row + 1, fold::COINS + 3 * i, &call.params[i + 1].old.0);
+        let row = row + 1;
+        for i in 0..4 {
+            self.port(row, fold::COIN_PORT + i, second[12] + i);
         }
-        self.set_all(row + 1, fold::OUT, &call.output.new.0);
-        let first = self.layout.xf_start() + 3 * index;
-        let header = [
-            call.output.addr,
-            call.leaf[0].addr,
-            call.params[0].addr,
-            call.clock,
-        ];
-        for j in 0..3 {
-            self.set_all(first + j, xfer::RD, &header.map(|x| small(x as usize)));
-        }
-        for (k, a) in call.leaf.iter().enumerate() {
-            self.cell(first + k / 8, k % 8, a)?;
-        }
-        for (k, a) in call.params.iter().chain([&call.output]).enumerate() {
-            self.cell(first + 2, k, a)?;
-        }
-        self.set_all(first + 2, xfer::FOLDED, &call.output.new.0);
-        Some(())
-    }
-}
-
-/// Smallest layout of at least `min_row_log` that holds the execution.
-fn fit(trace: &ExecutionTrace, min_row_log: usize) -> Option<BlockLayout> {
-    let cells = trace.ram.last()?.0 as usize + 1;
-    (min_row_log..=MAX_ROW_LOG)
-        .map(|row_log| BlockLayout {
-            row_log,
-            n_sys: trace.poseidon2.len(),
-            n_fold: trace.coset_folds.len(),
-            n_cpu: trace.cpu.len(),
-            n_ram: cells.div_ceil(RAM_WIDTH),
-            n_instr: trace.program.instructions.len(),
-        })
-        .find(|l| l.is_valid())
-}
-
-/// Lay out an execution in the smallest trace of at least `min_row_log`.
-/// Returns `None` if it does not fit.
-#[must_use]
-pub fn compile(trace: &ExecutionTrace, min_row_log: usize) -> Option<Trace> {
-    let layout = fit(trace, min_row_log)?;
-    let mut b = Builder {
-        main: vec![Fp::ZERO; COLS * layout.rows()],
-        layout,
-        range: vec![0; 1 << layout.limb_bits()],
-    };
-    for (i, call) in trace.poseidon2.iter().enumerate() {
-        b.poseidon2(i, call)?;
-    }
-    for (i, call) in trace.coset_folds.iter().enumerate() {
-        b.coset_fold(i, call)?;
-    }
-    let mut fetches = vec![0u64; layout.n_instr];
-    for (i, step) in trace.cpu.iter().enumerate() {
-        let row = layout.cpu_start() + i;
-        *fetches.get_mut(step.pc as usize)? += 1;
-        let words = step.ins.words();
-        b.set(row, cpu::PC, small(step.pc as usize));
-        b.set(row, cpu::NEXT_PC, small(step.next_pc as usize));
-        b.set(row, cpu::OP + step.ins.opcode.index(), Fp::ONE);
-        b.set_all(row, cpu::RD, &words[1..]);
-        b.set(row, cpu::ADDR, small(step.addr as usize));
-        let [read1, read2, _, write] = step.accesses.map(Option::unwrap_or_default);
-        b.set_all(row, cpu::A, &read1.old.0);
-        b.set_all(row, cpu::B, &read2.old.0);
-        b.set_all(row, cpu::C, &write.new.0);
-        b.set_all(row, cpu::OLD, &write.old.0);
-        for (k, a) in step.accesses.iter().enumerate() {
-            if let Some(a) = a {
-                b.time(row, cpu::TS + k, cpu::HI + k, a)?;
+        self.port(row, fold::OUT_PORT, second[13]);
+        self.port(row, fold::POINT_PORT, second[13] + 1);
+        self.port(row, fold::INDEX_PORT, second[14]);
+        let generator = self.port(row, fold::GENERATOR_PORT, second[15]).0[0];
+        for (i, _) in f.roots.iter().enumerate().filter(|r| r.1.is_some()) {
+            for j in 0..2 {
+                self.port(row, fold::ROOT_PORT + 2 * i + j, second[i] + j);
             }
         }
-        match step.ins.opcode {
-            crate::isa::Opcode::BranchNe if step.ins.imm[1] == Fp::ZERO => {
-                if let Some(inverse) = (read1.old - read2.old).inv() {
-                    b.set(row, cpu::TAKEN, Fp::ONE);
-                    b.set_all(row, cpu::DIFF_INV, &inverse.0);
+        let index = self.get(second[14]).0[0].as_u64();
+        let x = Fp::COSET_SHIFT * generator.pow(index);
+        let inverse = x.inv().unwrap_or(Fp::ZERO);
+        let powers = [1, 2, 4].map(|e| inverse.pow(e));
+        self.set_all(row, fold::INVERSES, &powers);
+        self.set(row, fold::INVERSE8, inverse.pow(8));
+        self.set(row, fold::X, x);
+    }
+    fn digits(&mut self, row: usize, d: &Digits, control: &[usize; PORTS]) {
+        let v = self.port(row, 0, control[12]).0[0].as_u64();
+        self.port(row, 1, control[13]);
+        debug_assert!((digits::MIN..=digits::MIN + digits::FLAGS).contains(&d.width));
+        for i in 0..32 {
+            self.set(row, digits::DIGITS + i, Fp::from_u64(v >> (2 * i) & 3));
+        }
+        let gap = Fp::from_u64(v >> 32) - Fp::from_u64((1 << 32) - 1);
+        self.set(row, digits::INVERSE, gap.inv().unwrap_or(Fp::ZERO));
+    }
+    fn equality(&mut self, row: usize, control: &[usize; PORTS]) {
+        let coins: [Ef; 8] = core::array::from_fn(|i| self.port(row, i, control[12] + i));
+        let at = equality::POINT_PORT;
+        let mut x = self.port(row, at, control[13]);
+        let mut w = self.port(row, at + 1, control[14]);
+        self.port(row, at + 2, control[15]);
+        self.port(row, at + 3, control[15] + 1);
+        for i in 0..3 {
+            for c in &coins[2 * i..2 * i + 2] {
+                w *= Ef::ONE + *c * (x - Ef::ONE);
+                x = x.square();
+            }
+            self.set_all(row, equality::POINTS + 3 * i, &x.0);
+            self.set_all(row, equality::WEIGHTS + 3 * i, &w.0);
+        }
+    }
+}
+
+impl Finished {
+    /// Lay out the whole circuit.
+    #[must_use]
+    pub fn trace(&self) -> Trace {
+        let (c, l) = (&self.circuit, self.layout);
+        let memory = self.memory();
+        let mut b = Builder {
+            main: vec![Fp::ZERO; COLS * l.rows()],
+            layout: l,
+            reads: vec![0; memory.len()],
+            memory,
+        };
+        let (hash, state) = self.hash_states();
+        b.permutation(0, &[Fp::ZERO; 16]);
+        for (i, input) in hash.iter().chain(&c.blocks).enumerate() {
+            b.permutation(1 + i, input);
+        }
+        for i in 0..l.transcript {
+            b.block(l.tape_in() + 4 * i);
+            b.block(l.tape_out() + 4 * i);
+        }
+        let first = 1 + l.hash + l.transcript;
+        for (i, link) in c.chain.iter().enumerate() {
+            b.permutation(first + i, &link.input);
+            b.link(first + i, link, link.read.map(|v| self.address(v)));
+        }
+
+        let controls = self.controls();
+        let start = l.program_start();
+        for (i, control) in controls.iter().enumerate() {
+            b.set_all(start + i, ctl::ADDRESS, &control.map(small));
+        }
+        for (i, f) in c.folds.iter().flatten().enumerate() {
+            b.fold(start + 2 * i, f, &controls[2 * i..2 * i + 2]);
+        }
+        for (i, d) in c.digits.iter().enumerate() {
+            let row = l.digits_start() + i;
+            b.digits(row, d, &controls[row - start]);
+        }
+        for i in 0..l.equality {
+            let row = l.equality_start() + i;
+            b.equality(row, &controls[row - start]);
+        }
+        for row in l.dots_start()..l.memory_start() {
+            let control = &controls[row - start];
+            let wired = if (l.sboxes_start()..l.gates_start()).contains(&row) {
+                for i in 0..4 {
+                    let x = b.get(control[i]) + b.get(control[4 + i]);
+                    b.set_all(row, seventh::CUBE + 3 * i, &(x.square() * x).0);
                 }
+                12
+            } else {
+                PORTS
+            };
+            for (k, &address) in control[..wired].iter().enumerate() {
+                b.port(row, k, address);
             }
-            crate::isa::Opcode::Syscall => {
-                let flag = match SyscallTag::from_u64(words[4].as_u64())? {
-                    SyscallTag::PublicIo => cpu::SYS_PUB,
-                    SyscallTag::Halt => cpu::SYS_HALT,
-                    SyscallTag::Poseidon2 | SyscallTag::CosetFold => cpu::SYS_BUS,
-                };
-                b.set(row, flag, Fp::ONE);
-            }
-            _ => {}
+        }
+        for reads in &mut b.reads[PUBLIC_CELL..PUBLIC_CELL + PUBLIC_WORDS] {
+            *reads += 1;
+        }
+        for i in 0..b.memory.len() {
+            let row = l.memory_start() + i / PORTS;
+            let (v, reads) = (b.memory[i], b.reads[i]);
+            b.set_all(row, 3 * (i % PORTS), &v.0);
+            b.set(row, ctl::ADDRESS + i % PORTS, Fp::from_u64(reads));
+        }
+        Trace {
+            main: b.main,
+            layout: l,
+            program: [state[0], state[1], state[2], state[3]],
         }
     }
-    for &(addr, value, time) in &trace.ram {
-        let addr = addr as usize;
-        let row = layout.ram_start() + addr / RAM_WIDTH;
-        let at = ram::STRIDE * (addr % RAM_WIDTH);
-        b.set_all(row, at, &value.0);
-        b.set(row, at + 3, small(time as usize));
-    }
-    let mut capacity = rom_capacity(layout.n_instr);
-    for i in 0..layout.n_rom() {
-        let row = layout.rom_start() + i;
-        let words = trace.program.rom_row(i);
-        b.set_all(row, rom::CAP, &capacity);
-        b.set_all(row, rom::WORDS, &words);
-        for k in 0..ROM_WIDTH {
-            let count = fetches.get(ROM_WIDTH * i + k).copied().unwrap_or(0);
-            b.set(row, rom::MULT + k, Fp::from_u64(count));
-        }
-        let mut state = [Fp::ZERO; 16];
-        state[12..].copy_from_slice(&capacity);
-        for (p, (rate, at)) in [(&words[..12], rom::MID), (&words[12..], rom::OUT)]
-            .into_iter()
-            .enumerate()
-        {
-            state[..12].fill(Fp::ZERO);
-            state[..rate.len()].copy_from_slice(rate);
-            b.permutation(layout.n_sys + 2 * i + p, &state);
-            Poseidon2::permute(&mut state);
-            b.set_all(row, at, &state);
-        }
-        capacity.copy_from_slice(&state[12..]);
-    }
-    for i in 0..b.range.len() {
-        let row = layout.range_start() + (i >> RANGE_WIDTH_LOG);
-        let count = Fp::from_u64(b.range[i]);
-        b.set(row, i % (1 << RANGE_WIDTH_LOG), count);
-    }
-    Some(Trace {
-        main: b.main,
-        layout,
-        program: trace.program.program_hash(),
-    })
 }
 
 /// One row of both tables.
 #[must_use]
-pub(crate) fn row(main: &[Fp], aux: &[Fp], index: usize, row_log: usize) -> Row {
-    let next = index + 1;
+pub(crate) fn row(main: &[Fp], aux: &[Fp], index: usize, row_log: usize) -> Row<Ef> {
     let at = |t: &[Fp], r: usize, c: usize| {
         if r >> row_log == 0 {
             Ef::from_base(t[slot(r, c, row_log)])
@@ -274,19 +296,19 @@ pub(crate) fn row(main: &[Fp], aux: &[Fp], index: usize, row_log: usize) -> Row 
             Ef::ZERO
         }
     };
-    Row {
-        main: core::array::from_fn(|c| at(main, index, c)),
-        aux: core::array::from_fn(|c| at(aux, index, c)),
-        next: core::array::from_fn::<_, NEXT_COLS, _>(|c| at(main, next, c)),
-        sum_next: triple(&core::array::from_fn::<_, 3, _>(|c| at(aux, next, SUM + c))),
-    }
+    Row::new(
+        |c| at(main, index, c),
+        |c| at(main, index + 1, c),
+        |c| at(aux, index, c),
+        |c| at(aux, index + 1, c),
+    )
 }
 
 /// Second table: paired lookup terms and their running sum. An unbalanced
 /// bus is not detected here; it violates the constraint of the last row.
 #[must_use]
-pub fn auxiliary(trace: &Trace, relation: &Relation) -> Option<Vec<Fp>> {
-    let l = trace.layout;
+pub fn auxiliary(trace: &Trace, relation: &Relation<Ef>) -> Option<Vec<Fp>> {
+    let l = &trace.layout;
     let n = l.rows();
     let none = vec![Fp::ZERO; COLS * n];
     let pairs = (0..n)
@@ -296,7 +318,7 @@ pub fn auxiliary(trace: &Trace, relation: &Relation) -> Option<Vec<Fp>> {
             let t = terms(&row, &selectors_at_row(l, r), relation);
             let mut out = [Ef::ZERO; PAIRS];
             let mut inverse = t.den;
-            Ef::batch_inv_in_place(&mut inverse, &mut [Ef::ZERO; crate::layout::TERMS]).ok()?;
+            Ef::batch_inv_in_place(&mut inverse, &mut [Ef::ZERO; TERMS]).ok()?;
             for (k, x) in out.iter_mut().enumerate() {
                 *x = t.num[2 * k] * inverse[2 * k] + t.num[2 * k + 1] * inverse[2 * k + 1];
             }
@@ -321,13 +343,13 @@ pub fn auxiliary(trace: &Trace, relation: &Relation) -> Option<Vec<Fp>> {
 
 /// Rows whose batched constraint is nonzero.
 #[must_use]
-pub fn violations(trace: &Trace, aux: &[Fp], relation: &Relation) -> Vec<usize> {
-    let l = trace.layout;
+pub fn violations(trace: &Trace, aux: &[Fp], relation: &Relation<Ef>) -> Vec<usize> {
+    let l = &trace.layout;
     (0..l.rows())
         .into_par_iter()
         .filter(|&r| {
             let row = row(&trace.main, aux, r, l.row_log);
-            evaluate(&row, &selectors_at_row(l, r), relation) != Ef::ZERO
+            evaluate(&mut Native, &row, &selectors_at_row(l, r), relation) != Ef::ZERO
         })
         .collect()
 }

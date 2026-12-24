@@ -21,11 +21,13 @@ from .profiles import LIMIT, Analysis, Profile, analyze
 RVM_COLS = 64
 RVM_COL_LOG = 6
 RVM_DEGREE = 8  # Seventh-power S-box under a selector
-RVM_CONSTRAINTS = 85  # 64 shared chip powers and 21 of the lookup argument
-RVM_TERMS_PER_ROW = 36
+RVM_CONSTRAINTS = 82  # 68 shared chip powers and 14 of the lookup argument
+RVM_TERMS_PER_ROW = 24
 RVM_PUBLIC_TERMS = 9
-RVM_TUPLE_DEGREE = 26  # Largest power of beta in a bus tuple
-RVM_OPENINGS = 84  # Per table, batched by powers of eta
+RVM_TUPLE_DEGREE = 7  # Largest power of beta in a bus tuple
+RVM_STATEMENT = 17  # Description, program digest and public words, one element each
+RVM_OPENINGS = 84  # Of the main table, batched by powers of eta
+RVM_AUX_OPENINGS = 42  # The others are zero
 
 STAGE_B_N18_ROWS = 4096
 STAGE_B_N18_COLS = 64
@@ -138,8 +140,8 @@ def transcript_permutations(spec: RvmLayerSpec) -> int:
         return -(-draws // 4) - 1
 
     # Statement, two roots, zerocheck and openings.
-    piop = 3 + 2 + extra(1 + spec.row_log) + spec.row_log * blocks(RVM_DEGREE)
-    piop += spec.trees_r0 * blocks(RVM_OPENINGS)
+    piop = blocks(RVM_STATEMENT) + 2 + extra(1 + spec.row_log) + spec.row_log * blocks(RVM_DEGREE)
+    piop += blocks(RVM_OPENINGS) + blocks(RVM_AUX_OPENINGS)
     # Claimed values, folds, roots with their samples, final polynomial.
     whir = 2 + n + 2 * (rounds - 1) + blocks(1 << (n - sum(p.folding_factors)))
     # Work, positions and answers.

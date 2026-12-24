@@ -22,9 +22,9 @@ def test_chain_is_128_bit_secure(gpu, wrapper, e2e):
 @pytest.mark.parametrize(
     ("spec", "transcript", "merkle"),
     [
-        (rvm.STEP1_ADAPTER_N24, 236, 2088),
-        (rvm.SHRINK_N20, 199, 1234),
-        (rvm.CORE_SHRINK_N19, 163, 1127),
+        (rvm.STEP1_ADAPTER_N24, 228, 2088),
+        (rvm.SHRINK_N20, 191, 1234),
+        (rvm.CORE_SHRINK_N19, 155, 1127),
     ],
 )
 def test_verifier_permutations(spec, transcript, merkle):
@@ -35,8 +35,8 @@ def test_verifier_permutations(spec, transcript, merkle):
 
 def test_core_shrink_fits_stage_b():
     chain = rvm.compose_rvm()
-    assert chain.stage_b_permutations == 1290
-    assert chain.stage_b_rows == 3982 <= rvm.STAGE_B_N18_ROWS
+    assert chain.stage_b_permutations == 1282
+    assert chain.stage_b_rows == 3958 <= rvm.STAGE_B_N18_ROWS
 
 
 def test_first_core_schedule_overflows_stage_b():
@@ -48,8 +48,8 @@ def test_first_core_schedule_overflows_stage_b():
         grinding_bits_queries=[26, 24, 22],
     )
     draft = replace(rvm.CORE_SHRINK_N19, profile=profile)
-    assert rvm.transcript_permutations(draft) == 163
-    assert 3 * rvm.verifier_permutations(draft) > rvm.STAGE_B_N18_ROWS
+    assert rvm.transcript_permutations(draft) == 155
+    assert rvm.stage_b_rows(draft) > rvm.STAGE_B_N18_ROWS
 
 
 @pytest.mark.parametrize("folds", [[6, 6], [5, 4, 4]])

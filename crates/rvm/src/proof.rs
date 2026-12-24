@@ -1,5 +1,7 @@
 //! Proof system: two committed tables, one zerocheck, one WHIR opening.
 //!
+//! 0. Absorb the statement: the digest of [`Key::description`], the program
+//!    digest and the nine public words, one element each.
 //! 1. Commit `main`, which holds every multiplicity. Draw `beta`, `gamma`.
 //! 2. Commit `aux`. Draw `alpha` and the zerocheck point.
 //! 3. Run the zerocheck and send all openings at its point.
@@ -15,20 +17,20 @@ use starkryoshka_transcript::{
 use starkryoshka_whir::{StageA, WhirParams, WhirVerifier, WrapMode};
 
 use crate::{
-    air::{Relation, Row, evaluate},
+    air::{Native, PUBLIC_WORDS, Relation, Row, TRANSCRIPT_TAG, evaluate, lift},
     layout::{
-        BlockLayout, COL_LOG, COLS, DEGREE, MAX_ROW_LOG, NEXT_COLS, SUM, selectors_at_point, small,
+        COL_LOG, COLS, DEGREE, INV, Layout, MAX_ROW_LOG, NEXT_COLS, PAIRS, selectors_at_point,
     },
 };
-use starkryoshka_circuit_dsl::stage_b::air::triple;
 
-const VERSION: &[u8] = b"starkryoshka/rvm/v1";
+const VERSION: &[u8] = b"starkryoshka/rvm/v2";
 
-/// Openings of one table: every column, then the leading columns of the
-/// next row.
-pub const OPENINGS: usize = COLS + NEXT_COLS;
-/// Public words: identifier, program key and public value digest.
-pub const PUBLIC_WORDS: usize = 9;
+/// Transmitted openings of `main`: every column, then the leading columns of
+/// the next row.
+pub const MAIN_OPENINGS: usize = COLS + NEXT_COLS;
+/// Transmitted openings of `aux`: the running sum, the pairs, and the running
+/// sum of the next row. All other opened columns are zero.
+pub const AUX_OPENINGS: usize = 3 + 3 * PAIRS + 3;
 
 /// Proving or verification failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +103,7 @@ impl Policy {
     /// Rejects a height without a schedule.
     pub fn schedule(self) -> Result<WhirParams<'static>> {
         type Schedule = (
-            u32,
+            usize,
             &'static [u8],
             &'static [u8],
             &'static [u8],
@@ -118,33 +120,22 @@ impl Policy {
                     &[32, 26, 22, 18],
                     &[22, 18, 16, 16],
                 ),
-                // Quaternary trees need an even height.
-                (false, 8..=10) => (
-                    2 + u32::from(self.row_log % 2 == 1),
-                    &[4; 2],
-                    &[2, 1],
-                    &[4, 3],
-                    &[4; 2],
-                ),
-                (false, 11..=14) => (
-                    2 + u32::from(self.row_log % 2 == 1),
-                    &[4; 3],
-                    &[2, 2, 1],
-                    &[4, 3, 2],
-                    &[4; 3],
-                ),
+                // Quaternary trees need an even height, and the digit rows of
+                // a recursive verifier need eight levels.
+                (false, 8..=10) => (16 - self.row_log, &[4; 2], &[2, 1], &[4, 3], &[16; 2]),
+                (false, 11..=14) => (18 - self.row_log, &[4; 3], &[2, 2, 1], &[4, 3, 2], &[16; 3]),
                 (false, 15..=18) => (
-                    2 + u32::from(self.row_log % 2 == 1),
+                    20 - self.row_log,
                     &[4; 4],
                     &[2, 2, 2, 1],
                     &[4, 3, 2, 2],
-                    &[4; 4],
+                    &[16; 4],
                 ),
                 _ => return Err(RvmError::Statement),
             };
         Ok(WhirParams {
             log_degree: u32::try_from(self.row_log + COL_LOG).map_err(|_| RvmError::Statement)?,
-            log_inv_rate,
+            log_inv_rate: u32::try_from(log_inv_rate).map_err(|_| RvmError::Statement)?,
             folding_factors: folds,
             domain_shrink: shrink,
             num_queries: queries,
@@ -158,14 +149,66 @@ impl Policy {
             min_zk_blinding_dof: 0,
         })
     }
-    /// The transcript has no labels, so its initial state binds the script.
-    pub(crate) fn transcript(self) -> Result<StageATranscript> {
-        let p = self.schedule()?;
-        let shape = [COLS, NEXT_COLS, DEGREE, PUBLIC_WORDS].map(|x| (x as u64).to_be_bytes());
-        Ok(StageATranscript::new(StageATranscript::description(&[
+}
+
+/// Verification key: a machine and its program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    /// Trace height and commitment schedule.
+    pub policy: Policy,
+    /// Block sizes.
+    pub layout: Layout,
+    /// Program digest.
+    pub program: Digest,
+}
+
+impl Key {
+    /// The immutable machine that verifies every shrink proof. Its program
+    /// follows from the verifier and [`Layout::SHRINK_N20`].
+    pub const CORE_SHRINK: Self = Self {
+        policy: Policy::CORE_SHRINK_N19,
+        layout: Layout {
+            row_log: 13,
+            hash: 445,
+            transcript: 192,
+            chain: 1236,
+            base_folds: 23,
+            ext_folds: 36,
+            digits: 61,
+            equality: 104,
+            dots: 475,
+            sboxes: 38,
+            gates: 475,
+            constants: 16,
+            memory: 370,
+        },
+        program: [
+            Fp::from_u64(11_537_348_412_964_738_337),
+            Fp::from_u64(4_107_001_434_521_300_103),
+            Fp::from_u64(8_648_536_560_348_322_192),
+            Fp::from_u64(13_072_842_071_869_993_757),
+        ],
+    };
+
+    /// Digest of the protocol, its parameters and the block sizes. The
+    /// transcript has no labels, so this binds the script. A recursive
+    /// verifier has it as a constant.
+    ///
+    /// # Errors
+    /// Rejects block sizes that do not match the policy.
+    pub fn description(&self) -> Result<Digest> {
+        let p = self.policy.schedule()?;
+        if self.layout.row_log != self.policy.row_log || !self.layout.is_valid() {
+            return Err(RvmError::Statement);
+        }
+        let shape = [COLS, NEXT_COLS, PAIRS, DEGREE, PUBLIC_WORDS];
+        let shape = shape.map(|x| (x as u64).to_be_bytes());
+        let sizes = self.layout.sizes().map(|x| (x as u64).to_be_bytes());
+        Ok(StageATranscript::description(&[
             VERSION,
-            &[u8::from(self.production), p.batch_size],
+            &[u8::from(self.policy.production), p.batch_size],
             shape.as_flattened(),
+            sizes.as_flattened(),
             &p.log_degree.to_be_bytes(),
             &p.log_inv_rate.to_be_bytes(),
             p.folding_factors,
@@ -173,7 +216,7 @@ impl Policy {
             p.num_queries,
             p.grinding_bits_queries,
             p.num_ood_samples,
-        ])?))
+        ])?)
     }
 }
 
@@ -194,27 +237,24 @@ pub fn public_words(public: PublicInputs) -> Result<[Fp; PUBLIC_WORDS]> {
     Ok(out)
 }
 
-/// Public block sizes in wire order.
-fn sizes(l: &BlockLayout) -> [usize; 5] {
-    [l.n_sys, l.n_fold, l.n_cpu, l.n_ram, l.n_instr]
-}
-
-fn start(
-    policy: Policy,
-    public: &[Fp],
-    program: &Digest,
-    layout: &BlockLayout,
-) -> Result<StageATranscript> {
-    let mut t = policy.transcript()?;
-    t.absorb_base_fields(public);
-    t.absorb_base_fields(program);
-    t.absorb_base_fields(&sizes(layout).map(small));
+fn start(key: &Key, public: &[Fp; PUBLIC_WORDS]) -> Result<StageATranscript> {
+    let mut message = [Ef::ZERO; 8 + PUBLIC_WORDS];
+    message[..4].copy_from_slice(&lift(key.description()?));
+    message[4..8].copy_from_slice(&lift(key.program));
+    message[8..].copy_from_slice(&public.map(Ef::from_base));
+    let mut t = StageATranscript::new([TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+    t.absorb_fields(b"statement", 0, &message)?;
     Ok(t)
 }
 
 /// Bind one root and the first value of its table.
-fn commit(t: &mut StageATranscript, root: &Digest, first: Fp) {
-    t.absorb_base_fields(&[root[0], root[1], root[2], root[3], first]);
+fn commit(t: &mut StageATranscript, root: &Digest, first: Fp) -> Result<()> {
+    let message = [
+        Ef([root[0], root[1], root[2]]),
+        Ef::from_base(root[3]),
+        Ef::from_base(first),
+    ];
+    Ok(t.absorb_fields(b"commit", 0, &message)?)
 }
 
 fn horner(c: &[Ef], x: Ef) -> Ef {
@@ -276,13 +316,39 @@ fn functional(point: &[Ef], eta: Ef, coins: &[Ef]) -> Ef {
         + shifted * eta.pow(COLS as u64) * horner(&columns[..NEXT_COLS], eta)
 }
 
-fn opened_row(main: &[Ef; OPENINGS], aux: &[Ef; OPENINGS]) -> Row {
-    Row {
-        main: core::array::from_fn(|c| main[c]),
-        aux: core::array::from_fn(|c| aux[c]),
-        next: core::array::from_fn(|c| main[COLS + c]),
-        sum_next: triple(&aux[COLS + SUM..]),
-    }
+fn opened_row(main: &[Ef; MAIN_OPENINGS], aux: &[Ef; AUX_OPENINGS]) -> Row<Ef> {
+    Row::new(
+        |c| main[c],
+        |c| main[COLS + c],
+        |c| aux[if c < 3 { c } else { c - INV + 3 }],
+        |c| aux[3 + 3 * PAIRS + c],
+    )
+}
+
+/// Batched openings of `aux`, including the columns known to be zero.
+fn aux_value(aux: &[Ef; AUX_OPENINGS], eta: Ef) -> Ef {
+    let (now, next) = aux.split_at(3 + 3 * PAIRS);
+    horner(&now[..3], eta)
+        + eta.pow(INV as u64) * horner(&now[3..], eta)
+        + eta.pow(COLS as u64) * horner(next, eta)
+}
+
+fn relation(
+    key: &Key,
+    public: &[Fp; PUBLIC_WORDS],
+    bus: [Ef; 2],
+    alpha: Ef,
+) -> Result<Relation<Ef>> {
+    Relation::new(
+        &mut Native,
+        key.layout,
+        lift(key.program),
+        &public.map(Ef::from_base),
+        bus,
+        alpha,
+        |_, x| x.inv(),
+    )
+    .ok_or(RvmError::Relation)
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -291,9 +357,6 @@ impl Reader<'_> {
         let (head, tail) = self.0.split_first_chunk().ok_or(RvmError::Encoding)?;
         self.0 = tail;
         Ok(*head)
-    }
-    fn size(&mut self) -> Result<usize> {
-        usize::try_from(u32::from_be_bytes(self.word()?)).map_err(|_| RvmError::Encoding)
     }
     fn base(&mut self) -> Result<Fp> {
         Fp::from_be_bytes(&self.word()?).ok_or(RvmError::Encoding)
@@ -310,34 +373,23 @@ impl Reader<'_> {
     }
 }
 
-/// Verify that `program` halts on `public`. Allocation free.
+/// Verify that the program of `key` accepts `public`. Allocation free.
 ///
 /// # Errors
-/// Rejects an unsupported statement, a malformed proof or a false claim.
-pub fn verify(policy: Policy, public: PublicInputs, program: Digest, proof: &[u8]) -> Result<()> {
-    let schedule = policy.schedule()?;
+/// Rejects an unsupported key, a malformed proof or a false claim.
+pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
+    let schedule = key.policy.schedule()?;
     let public = public_words(public)?;
     let mut input = Reader(proof);
-    let layout = BlockLayout {
-        row_log: policy.row_log,
-        n_sys: input.size()?,
-        n_fold: input.size()?,
-        n_cpu: input.size()?,
-        n_ram: input.size()?,
-        n_instr: input.size()?,
-    };
-    if !layout.is_valid() {
-        return Err(RvmError::Statement);
-    }
-    let mut t = start(policy, &public, &program, &layout)?;
+    let mut t = start(key, &public)?;
     let (main_root, main_first) = (input.digest()?, input.base()?);
-    commit(&mut t, &main_root, main_first);
+    commit(&mut t, &main_root, main_first)?;
     let bus = challenges::<2>(&mut t, b"bus")?;
     let (aux_root, aux_first) = (input.digest()?, input.base()?);
-    commit(&mut t, &aux_root, aux_first);
+    commit(&mut t, &aux_root, aux_first)?;
     let [alpha] = challenges(&mut t, b"alpha")?;
     let mut point = [Ef::ZERO; MAX_ROW_LOG];
-    let point = &mut point[..policy.row_log];
+    let point = &mut point[..key.layout.row_log];
     for (i, x) in (0..).zip(&mut *point) {
         *x = t.challenge_field(b"rho", i)?;
     }
@@ -350,9 +402,10 @@ pub fn verify(policy: Policy, public: PublicInputs, program: Digest, proof: &[u8
     let aux = input.fields()?;
     t.absorb_fields(b"main", 0, &main)?;
     t.absorb_fields(b"aux", 0, &aux)?;
-    let relation = Relation::new(layout, program, &public, bus, alpha).ok_or(RvmError::Relation)?;
-    let selectors = selectors_at_point(layout, point);
-    if evaluate(&opened_row(&main, &aux), &selectors, &relation) != claim {
+    let relation = relation(key, &public, bus, alpha)?;
+    let selectors = selectors_at_point(&mut Native, &key.layout, point);
+    let value = evaluate(&mut Native, &opened_row(&main, &aux), &selectors, &relation);
+    if value != claim {
         return Err(RvmError::Relation);
     }
     let [eta] = challenges(&mut t, b"eta")?;
@@ -363,7 +416,7 @@ pub fn verify(policy: Policy, public: PublicInputs, program: Digest, proof: &[u8
         main_root,
         Ef::from_base(aux_first),
         Ef::from_base(main_first),
-        horner(&aux, eta),
+        aux_value(&aux, eta),
         horner(&main, eta),
         input.0,
         |coins, poly| Ok(functional(point, eta, coins) * poly[0]),
@@ -374,12 +427,13 @@ pub fn verify(policy: Policy, public: PublicInputs, program: Digest, proof: &[u8
 #[cfg(feature = "prover")]
 mod prover {
     use super::{
-        BlockLayout, COLS, DEGREE, Digest, Ef, Fp, NEXT_COLS, OPENINGS, Policy, PublicInputs,
-        Relation, Result, Row, RvmError, StageA, challenges, commit, evaluate, horner, opened_row,
-        public_words, sizes, start, zerocheck_round,
+        AUX_OPENINGS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, Layout, MAIN_OPENINGS, NEXT_COLS,
+        Native, PAIRS, PublicInputs, Relation, Result, Row, RvmError, StageA, aux_value,
+        challenges, commit, evaluate, horner, opened_row, public_words, relation,
+        selectors_at_point, start, zerocheck_round,
     };
     use crate::{
-        layout::{Selectors, sel, selectors_at_row, slot},
+        layout::{sel, selectors_at_row, slot},
         witness::{Trace, auxiliary, row},
     };
     use alloc::{vec, vec::Vec};
@@ -387,32 +441,32 @@ mod prover {
     use starkryoshka_transcript::{poseidon2::encode, protocol::Coins};
     use starkryoshka_whir::Committed;
 
+    type Selectors = [Ef; sel::COUNT];
     /// Columns of the folded evaluation table.
-    const WIDTH: usize = COLS + COLS + NEXT_COLS + 1 + sel::COUNT;
+    const WIDTH: usize = COLS + NEXT_COLS + 3 + 3 * PAIRS + 3 + sel::COUNT;
 
-    fn flatten(row: &Row, s: &Selectors) -> [Ef; WIDTH] {
+    fn flatten(row: &Row<Ef>, s: &Selectors) -> [Ef; WIDTH] {
         let mut out = [Ef::ZERO; WIDTH];
-        let (main, rest) = out.split_at_mut(COLS);
-        let (aux, rest) = rest.split_at_mut(COLS);
-        let (next, rest) = rest.split_at_mut(NEXT_COLS);
-        main.copy_from_slice(&row.main);
-        aux.copy_from_slice(&row.aux);
-        next.copy_from_slice(&row.next);
-        rest[0] = row.sum_next;
-        rest[1..].copy_from_slice(s);
+        let values = (row.main.iter())
+            .chain(&row.next)
+            .chain(&row.sum)
+            .chain(row.pairs.as_flattened())
+            .chain(&row.sum_next)
+            .chain(s);
+        for (o, &v) in out.iter_mut().zip(values) {
+            *o = v;
+        }
         out
     }
-    fn split(v: &[Ef; WIDTH]) -> (Row, Selectors) {
-        let at = 2 * COLS + NEXT_COLS;
-        (
-            Row {
-                main: core::array::from_fn(|c| v[c]),
-                aux: core::array::from_fn(|c| v[COLS + c]),
-                next: core::array::from_fn(|c| v[2 * COLS + c]),
-                sum_next: v[at],
-            },
-            core::array::from_fn(|c| v[at + 1 + c]),
-        )
+    fn split(v: &[Ef; WIDTH]) -> (Row<Ef>, Selectors) {
+        let (main, aux) = v.split_at(MAIN_OPENINGS);
+        let row = Row::new(
+            |c| main[c],
+            |c| main[COLS + c],
+            |c| aux[if c < 3 { c } else { c - INV + 3 }],
+            |c| aux[3 + 3 * PAIRS + c],
+        );
+        (row, core::array::from_fn(|c| aux[AUX_OPENINGS + c]))
     }
 
     /// Equality weights, least significant variable first.
@@ -447,7 +501,7 @@ mod prover {
 
     fn round_values(
         weights: &[Ef],
-        relation: &Relation,
+        relation: &Relation<Ef>,
         rows: impl Fn(usize) -> [Ef; WIDTH] + Sync,
     ) -> [Ef; DEGREE + 1] {
         weights
@@ -463,7 +517,7 @@ mod prover {
                 let mut out = [Ef::ZERO; DEGREE + 1];
                 for o in &mut out {
                     let (row, s) = split(&at);
-                    *o = w * evaluate(&row, &s, relation);
+                    *o = w * evaluate(&mut Native, &row, &s, relation);
                     for (v, &d) in at.iter_mut().zip(&step) {
                         *v += d;
                     }
@@ -476,32 +530,40 @@ mod prover {
             )
     }
 
-    fn openings(table: &[Fp], point: &[Ef], l: BlockLayout) -> [Ef; OPENINGS] {
-        let eq = eq_table(point);
-        let columns: Vec<Ef> = (0..OPENINGS)
+    /// Openings of the given columns, then of the leading `next` columns one
+    /// row further.
+    fn openings<const N: usize>(
+        table: &[Fp],
+        eq: &[Ef],
+        l: &Layout,
+        columns: &[usize],
+        next: usize,
+    ) -> [Ef; N] {
+        let list: Vec<(usize, usize)> = (columns.iter().map(|&c| (c, 0)))
+            .chain((0..next).map(|c| (c, 1)))
+            .collect();
+        let values: Vec<Ef> = list
             .into_par_iter()
-            .map(|i| {
-                let (col, skip) = if i < COLS { (i, 0) } else { (i - COLS, 1) };
+            .map(|(col, skip)| {
                 let at = slot(0, col, l.row_log);
                 let values = &table[at + skip..at + l.rows()];
-                values.iter().zip(&eq).map(|(&v, &e)| e * v).sum()
+                values.iter().zip(eq).map(|(&v, &e)| e * v).sum()
             })
             .collect();
-        core::array::from_fn(|i| columns[i])
+        core::array::from_fn(|i| values[i])
     }
 
     /// Dense coefficients of the batched opening functional.
-    fn weights(point: &[Ef], eta: Ef, l: BlockLayout) -> Vec<Ef> {
-        let eq = eq_table(point);
+    fn weights(eq: &[Ef], eta: Ef, l: &Layout) -> Vec<Ef> {
         let mut out = vec![Ef::ZERO; COLS << l.row_log];
         out.par_chunks_mut(l.rows()).enumerate().for_each(|(c, w)| {
             let now = eta.pow(c as u64);
-            for (w, &e) in w.iter_mut().zip(&eq) {
+            for (w, &e) in w.iter_mut().zip(eq) {
                 *w = now * e;
             }
             if c < NEXT_COLS {
                 let next = eta.pow((COLS + c) as u64);
-                for (w, &e) in w[1..].iter_mut().zip(&eq) {
+                for (w, &e) in w[1..].iter_mut().zip(eq) {
                     *w += next * e;
                 }
             }
@@ -512,56 +574,50 @@ mod prover {
     /// Prove one execution.
     ///
     /// # Errors
-    /// Rejects a trace that does not match the policy or violates a constraint.
-    pub fn prove(policy: Policy, public: PublicInputs, trace: &Trace) -> Result<Vec<u8>> {
-        run(policy, public, trace, trace.program, true)
+    /// Rejects a trace that does not match the key or violates a constraint.
+    pub fn prove(key: &Key, public: PublicInputs, trace: &Trace) -> Result<Vec<u8>> {
+        run(key, public, trace, true)
     }
 
     /// The prover body. Tests disable `honest` to obtain proofs of false
-    /// statements, and claim a program other than the one in the trace.
+    /// statements.
     pub(crate) fn run(
-        policy: Policy,
+        key: &Key,
         public: PublicInputs,
         trace: &Trace,
-        program: Digest,
         honest: bool,
     ) -> Result<Vec<u8>> {
-        let schedule = policy.schedule()?;
+        let schedule = key.policy.schedule()?;
         let public = public_words(public)?;
-        let l = trace.layout;
-        if l.row_log != policy.row_log || !l.is_valid() || trace.main.len() != COLS << l.row_log {
+        let l = &key.layout;
+        if honest && (trace.layout, trace.program) != (key.layout, key.program)
+            || trace.main.len() != COLS << l.row_log
+        {
             return Err(RvmError::Statement);
         }
         let mut out = Vec::new();
-        for size in sizes(&l) {
-            let size = u32::try_from(size).map_err(|_| RvmError::Statement)?;
-            out.extend(size.to_be_bytes());
-        }
         let mut send = |root: Digest, first: Fp| {
             out.extend(encode(root));
             out.extend(first.to_be_bytes());
         };
-        let mut t = start(policy, &public, &program, &l)?;
+        let mut t = start(key, &public)?;
         let staged =
             Committed::<StageA>::commit_setup(schedule, &trace.main).map_err(|_| RvmError::Whir)?;
         let main_first = trace.main[0];
-        commit(&mut t, &staged.root(), main_first);
+        commit(&mut t, &staged.root(), main_first)?;
         send(staged.root(), main_first);
         let bus = challenges::<2>(&mut t, b"bus")?;
         // The auxiliary table does not depend on alpha.
-        let partial =
-            Relation::new(l, program, &public, bus, Ef::ZERO).ok_or(RvmError::Relation)?;
+        let partial = relation(key, &public, bus, Ef::ZERO)?;
         let aux = auxiliary(trace, &partial).ok_or(RvmError::Relation)?;
         let aux_first = aux[0];
         let committed = staged.attach_witness(&aux).map_err(|_| RvmError::Whir)?;
-        commit(&mut t, &committed.roots().0, aux_first);
+        commit(&mut t, &committed.roots().0, aux_first)?;
         send(committed.roots().0, aux_first);
         let [alpha] = challenges(&mut t, b"alpha")?;
-        let relation = Relation::new(l, program, &public, bus, alpha).ok_or(RvmError::Relation)?;
+        let relation = relation(key, &public, bus, alpha)?;
         let mut rho = vec![Ef::ZERO; l.row_log];
-        for (i, x) in (0..).zip(&mut rho) {
-            *x = t.challenge_field(b"rho", i)?;
-        }
+        t.challenge_fields(b"rho", 0, &mut rho)?;
 
         let mut claim = Ef::ZERO;
         let mut point = Vec::with_capacity(l.row_log);
@@ -602,11 +658,15 @@ mod prover {
                 })
                 .collect();
         }
-        let main = openings(&trace.main, &point, l);
-        let opened = openings(&aux, &point, l);
+        let eq = eq_table(&point);
+        let all: Vec<usize> = (0..COLS).collect();
+        let used: Vec<usize> = (0..3).chain(INV..INV + 3 * PAIRS).collect();
+        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, l, &all, NEXT_COLS);
+        let opened: [Ef; AUX_OPENINGS] = openings(&aux, &eq, l, &used, 3);
         if honest {
-            let selectors = super::selectors_at_point(l, &point);
-            if evaluate(&opened_row(&main, &opened), &selectors, &relation) != claim {
+            let selectors = selectors_at_point(&mut Native, l, &point);
+            let row = opened_row(&main, &opened);
+            if evaluate(&mut Native, &row, &selectors, &relation) != claim {
                 return Err(RvmError::Relation);
             }
         }
@@ -619,10 +679,10 @@ mod prover {
         let proof = committed
             .prove_direct_dual(
                 t.state(),
-                &weights(&point, eta, l),
+                &weights(&eq, eta, l),
                 Ef::from_base(aux_first),
                 Ef::from_base(main_first),
-                horner(&opened, eta),
+                aux_value(&opened, eta),
                 horner(&main, eta),
             )
             .map_err(|_| RvmError::Whir)?;
@@ -641,9 +701,13 @@ mod tests {
 
     #[test]
     fn schedules_are_valid() {
-        for policy in [Policy::CORE_SHRINK_N19, Policy::ADAPTER_N24]
-            .into_iter()
-            .chain((8..=18).map(Policy::insecure_test_only))
+        for policy in [
+            Policy::CORE_SHRINK_N19,
+            Policy::SHRINK_N20,
+            Policy::ADAPTER_N24,
+        ]
+        .into_iter()
+        .chain((8..=18).map(Policy::insecure_test_only))
         {
             assert!(policy.schedule().is_ok_and(|p| p.validate().is_ok()));
         }

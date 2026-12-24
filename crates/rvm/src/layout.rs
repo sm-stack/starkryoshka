@@ -1,23 +1,28 @@
-//! Column layout, public block boundaries and closed-form selectors.
+//! Column layout, block boundaries and closed-form selectors.
 //!
-//! One 64-column `main` table holds every chip in contiguous blocks. The
-//! block sizes are public, so each selector and the row index itself are
-//! multilinear polynomials the verifier evaluates in `O(row_log)`. Clock
-//! values, RAM addresses, program counters of the ROM and permutation
-//! identifiers are all affine in the row index. None of them is a witness.
+//! One 64-column `main` table holds every chip in contiguous blocks of rows.
+//! The block sizes belong to the verification key. Addresses of the memory
+//! table, permutation numbers and positions in the program are affine in the
+//! row index, so none of them is a witness.
 //!
 //! | Block | Rows | Contents |
 //! |---|---|---|
-//! | `P2` | `3 * n_p2` | Poseidon2 permutations, syscalls first, then the ROM hash |
-//! | `FOLD` | `2 * n_fold` | WHIR coset folds of sixteen values |
-//! | `XP` | `4 * n_sys` | RAM transfers of the Poseidon2 syscalls |
-//! | `XF` | `3 * n_fold` | RAM transfers of the coset folds |
-//! | `CPU` | `n_cpu` | One instruction per row |
-//! | `RAM` | `n_ram` | Fifteen cells per row, initial and final state |
-//! | `RANGE` | `2^(limb - 5)` | Multiplicities of the range table |
-//! | `ROM` | `n_instr / 3` | Three instructions per row |
+//! | permutations | `3` each | One idle, program hash, transcript, Merkle chains |
+//! | base folds | `2` each | Coset folds of two base-field leaves |
+//! | extension folds | `2` each | Coset folds of one extension-field leaf |
+//! | digits | `1` each | Canonical digits of a transcript lane |
+//! | equality | `1` each | Eight steps of an equality product |
+//! | dots | `1` each | Two sums of three products |
+//! | seventh powers | `1` each | Four Poseidon2 S-boxes |
+//! | gates | `1` each | Four multiply-adds |
+//! | memory | `1` each | Sixteen write-once cells |
+//!
+//! Columns `0..48` are sixteen ports. A port is one memory cell, at the same
+//! place in every block that uses it.
 
 use starkryoshka_field::{Ef, Fp};
+
+use crate::air::Arith;
 
 /// Columns of each committed table.
 pub const COLS: usize = 64;
@@ -31,277 +36,341 @@ pub const MAX_ROW_LOG: usize = 18;
 pub const DEGREE: usize = 8;
 /// Leading columns of both tables that are also opened at the next row.
 pub const NEXT_COLS: usize = 20;
-/// Lookup terms per row.
-pub const TERMS: usize = 36;
-/// Extension columns holding one pair of lookup terms each.
+/// Memory ports of a row.
+pub const PORTS: usize = 16;
+/// Lookup terms per row: the ports and eight more.
+pub const TERMS: usize = 24;
+/// Pairs of lookup terms, three `aux` columns each.
 pub const PAIRS: usize = TERMS / 2;
 /// Running sum, three `aux` columns.
 pub const SUM: usize = 0;
-/// First pair of lookup terms, three `aux` columns each.
-pub const INV: usize = 3;
-/// Instructions per ROM row.
-pub const ROM_WIDTH: usize = 3;
-/// Cells per RAM row.
-pub const RAM_WIDTH: usize = 15;
-/// Logarithm of the range table entries per row.
-pub const RANGE_WIDTH_LOG: usize = 5;
-/// Memory clock ticks per instruction.
-pub const TICKS: u32 = 4;
+/// First pair of lookup terms. The `aux` columns between [`SUM`] and here
+/// and from [`AUX_END`] are zero, so that the columns opened at the next row
+/// hold nothing but the running sum.
+pub const INV: usize = NEXT_COLS;
+/// End of the used `aux` columns.
+pub const AUX_END: usize = INV + 3 * PAIRS;
+/// Bits of one packed address.
+pub const ADDRESS_BITS: usize = 16;
+/// Largest memory, and most permutations. Every packed entry is an address,
+/// a permutation number or a flag, so it is below half of its field. The
+/// packed word is then below the modulus and has a unique unpacking.
+pub const MAX_CELLS: usize = 1 << (ADDRESS_BITS - 1);
+/// Words of one program chunk. A row of the program is one chunk.
+pub const CHUNK: usize = 4;
+/// Chunks absorbed by one permutation.
+pub const CHUNKS_PER_PERM: usize = 3;
 
 /// Domain tags of the lookup bus. Tuples are flat and zero-extended, so two
 /// tuples with different tags or entries are distinct polynomials in `beta`.
 pub mod bus {
-    /// `(MEM, address, value[3], time)`.
+    /// `(MEM, address, value[3])`.
     pub const MEM: u64 = 1;
-    /// `(ROM, pc, opcode, rd, rs1, rs2, imm[3])`.
-    pub const ROM: u64 = 2;
-    /// `(RANGE, value)`.
-    pub const RANGE: u64 = 3;
-    /// `(LANES, permutation row, chunk, lanes[8])`.
-    pub const LANES: u64 = 4;
-    /// `(LEAF, fold row, chunk, limbs[24])`.
-    pub const LEAF: u64 = 5;
-    /// `(PARAMS, fold row, inverse point, coins[12], output[3])`.
-    pub const PARAMS: u64 = 6;
-    /// `(SYS, tag, rd, rs1, rs2, argument, clock)`.
-    pub const SYS: u64 = 7;
-    /// `(PUB, index, value)`.
-    pub const PUB: u64 = 8;
+    /// `(WORD, chunk, words[4])`.
+    pub const WORD: u64 = 2;
+    /// `(CHAIN, permutation, address, in leaf, index, point, generator)`.
+    pub const CHAIN: u64 = 3;
+    /// `(START, permutation, address)`.
+    pub const START: u64 = 4;
+    /// `(END, permutation, point, digest[4], generator)`.
+    pub const END: u64 = 5;
     /// Entries of the longest tuple.
-    pub const WIDTH: usize = 27;
+    pub const WIDTH: usize = 8;
 }
 
-/// Poseidon2 rows, as in the Stage B circuit.
+/// Permutation rows.
 pub mod p2 {
     /// First row: input state.
     pub const S_IN: usize = 0;
-    /// First row: state after full rounds one, two and three.
+    /// First row: states after full rounds one, two and three.
     pub const F1: usize = 16;
-    /// See [`F1`].
-    pub const F2: usize = 32;
-    /// See [`F1`].
-    pub const F3: usize = 48;
     /// Second row: state after the fourth full round.
     pub const F4: usize = 0;
+    /// Second and third row: first four lanes of the input.
+    pub const CARRY: usize = 16;
     /// Second row: outputs of the 22 partial S-boxes.
-    pub const PARTIAL: usize = 16;
+    pub const PARTIAL: usize = 20;
     /// Second row: state after the fifth full round.
-    pub const F5: usize = 38;
+    pub const F5: usize = 42;
     /// Third row: state after the sixth full round.
     pub const F6: usize = 0;
     /// Third row: state after the seventh full round.
-    pub const F7: usize = 16;
-    /// Third row: output state.
-    pub const OUT: usize = 32;
+    pub const F7: usize = 20;
+    /// Third row: output state. Its rate is the ports from [`OUT_PORT`].
+    pub const OUT: usize = 36;
+    /// First port of the output rate.
+    pub const OUT_PORT: usize = 12;
+    /// Third row: address of the next input block.
+    pub const READ: usize = 52;
+    /// Third row, state of a chain: address after the last leaf block.
+    pub const ADDRESS: usize = 53;
+    /// Third row, state of a chain: one while it hashes the leaf.
+    pub const IN_LEAF: usize = 54;
+    /// Third row, state of a chain: remaining index.
+    pub const INDEX: usize = 55;
+    /// Third row, state of a chain: evaluation point.
+    pub const POINT: usize = 56;
+    /// Third row, state of a chain: generator of this level.
+    pub const GENERATOR: usize = 57;
+    /// Third row: point passed on.
+    pub const NEXT_POINT: usize = 58;
+    /// Third row: generator passed on.
+    pub const NEXT_GENERATOR: usize = 59;
+    /// Third row: the next permutation absorbs another leaf block.
+    pub const ABSORB: usize = 60;
+    /// Third row: the next permutation is a tree node.
+    pub const NODE: usize = 61;
+    /// Third row: two bits of the position of this digest in the node.
+    pub const BITS: usize = 62;
+}
+
+/// Pointers and packed addresses.
+pub mod ctl {
+    /// Addresses of rows with free wiring, one for each port.
+    pub const ADDRESS: usize = 48;
+    /// Four pointers of all other rows. They are the first packed word.
+    pub const POINTER: usize = 60;
 }
 
 /// Coset fold rows. The second row is read through the next-row openings.
 pub mod fold {
-    /// First row: sixteen extension values.
-    pub const LEAF: usize = 0;
     /// First row: four values after two folds.
     pub const MID: usize = 48;
-    /// Second row: `x^-1` and its next three squarings.
-    pub const XS: usize = 0;
-    /// Second row: four coins.
-    pub const COINS: usize = 4;
-    /// Second row: folded value.
-    pub const OUT: usize = 16;
+    /// First row of a base fold: port of the batching coin of the two trees.
+    pub const BATCH_PORT: usize = 12;
+    /// Second row: `x^-1`, `x^-2`, `x^-4`.
+    pub const INVERSES: usize = 0;
+    /// Second row: `x^-8`.
+    pub const INVERSE8: usize = 18;
+    /// Second row: `x`.
+    pub const X: usize = 19;
+    /// Second row: first port of the four coins.
+    pub const COIN_PORT: usize = 1;
+    /// Second row: port of the folded value.
+    pub const OUT_PORT: usize = 5;
+    /// Second row: port of the leaf index.
+    pub const INDEX_PORT: usize = 7;
+    /// Second row: ports of the two cells of either root.
+    pub const ROOT_PORT: usize = 8;
+    /// Second row: port of the domain generator.
+    pub const GENERATOR_PORT: usize = 12;
+    /// Second row: port of the point `x^16` of the folded value.
+    pub const POINT_PORT: usize = 13;
+    /// Second row: addresses of the two roots.
+    pub const ROOTS: usize = 48;
+    /// Second row: first permutations of the two chains.
+    pub const FIRST: usize = 50;
+    /// Second row: last permutations of the two chains.
+    pub const LAST: usize = 52;
+    /// Second row: addresses of the two leaves.
+    pub const LEAVES: usize = 54;
 }
 
-/// Transfer rows. Each has a header and eight memory cells.
-pub mod xfer {
-    /// Output pointer.
-    pub const RD: usize = 0;
-    /// Input pointer.
-    pub const RS1: usize = 1;
-    /// Parameter pointer.
-    pub const RS2: usize = 2;
-    /// Clock of the calling instruction.
-    pub const CLK: usize = 3;
-    /// Header entries shared by all rows of one call.
-    pub const HEADER: usize = 4;
-    /// First cell.
-    pub const CELLS: usize = 8;
-    /// Columns per cell.
-    pub const STRIDE: usize = 7;
-    /// Cells per row.
-    pub const WIDTH: usize = 8;
-    /// Cell: value before the access.
-    pub const OLD: usize = 0;
-    /// Cell: time of the previous access.
-    pub const TS: usize = 3;
-    /// Cell: high limb of the elapsed time.
-    pub const HI: usize = 4;
-    /// Cell: base value written by a Poseidon2 output transfer.
-    pub const NEW: usize = 5;
-    /// Folded value written by the last row of a coset fold transfer. It
-    /// occupies the otherwise unused seventh cell.
-    pub const FOLDED: usize = CELLS + 6 * STRIDE;
+/// Digit rows.
+pub mod digits {
+    /// 32 digits in base four.
+    pub const DIGITS: usize = 6;
+    /// Inverse showing that the high half is not all ones.
+    pub const INVERSE: usize = 38;
+    /// Whether each digit from [`MIN`] belongs to the index.
+    pub const WIDTH: usize = 48;
+    /// Digits that always belong to the index.
+    pub const MIN: usize = 8;
+    /// Digits that may belong to the index.
+    pub const FLAGS: usize = 6;
 }
 
-/// CPU rows.
-pub mod cpu {
-    /// Program counter.
-    pub const PC: usize = 0;
-    /// Program counter of the next instruction.
-    pub const NEXT_PC: usize = 1;
-    /// Ten one-hot opcode flags.
-    pub const OP: usize = 2;
-    /// Destination address.
-    pub const RD: usize = 12;
-    /// First source address.
-    pub const RS1: usize = 13;
-    /// Second source address.
-    pub const RS2: usize = 14;
-    /// Immediate.
-    pub const IMM: usize = 15;
-    /// Value at `rs1`.
-    pub const A: usize = 18;
-    /// Value at `rs2`.
-    pub const B: usize = 21;
-    /// Result.
-    pub const C: usize = 24;
-    /// Value replaced by the result.
-    pub const OLD: usize = 27;
-    /// Indirect address.
-    pub const ADDR: usize = 30;
-    /// Inverse of `a - b` for a taken branch.
-    pub const DIFF_INV: usize = 31;
-    /// Previous access times of `rs1`, `rs2`, the indirect read and the write.
-    pub const TS: usize = 34;
-    /// High limbs of the four elapsed times.
-    pub const HI: usize = 38;
-    /// Whether a conditional branch is taken.
-    pub const TAKEN: usize = 42;
-    /// Syscall flag for `PUBLIC_IO`.
-    pub const SYS_PUB: usize = 43;
-    /// Syscall flag for `HALT`.
-    pub const SYS_HALT: usize = 44;
-    /// Syscall flag for calls served by another chip.
-    pub const SYS_BUS: usize = 45;
+/// Equality rows.
+pub mod equality {
+    /// Ports of the point, the weight, the new weight and the new point.
+    pub const POINT_PORT: usize = 8;
+    /// Points after two, four and six steps.
+    pub const POINTS: usize = 36;
+    /// Weights after two, four and six steps.
+    pub const WEIGHTS: usize = 45;
 }
 
-/// RAM rows, four columns per cell: final value and time of last access.
-pub mod ram {
-    /// Columns per cell.
-    pub const STRIDE: usize = 4;
+/// Seventh power rows.
+pub mod sbox {
+    /// Four cubes.
+    pub const CUBE: usize = 36;
 }
 
-/// ROM rows.
-pub mod rom {
-    /// Sponge capacity before this row.
-    pub const CAP: usize = 0;
-    /// Three instructions of seven words.
-    pub const WORDS: usize = 4;
-    /// Three fetch counts.
-    pub const MULT: usize = 25;
-    /// State after the first permutation.
-    pub const MID: usize = 28;
-    /// State after the second permutation.
-    pub const OUT: usize = 44;
-}
-
-/// Public block sizes.
+/// Public block sizes, fixed by the verification key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockLayout {
+pub struct Layout {
     /// Logarithm of the trace height.
     pub row_log: usize,
-    /// Poseidon2 syscalls.
-    pub n_sys: usize,
-    /// Coset fold syscalls.
-    pub n_fold: usize,
-    /// Executed instructions.
-    pub n_cpu: usize,
-    /// RAM rows.
-    pub n_ram: usize,
-    /// Program length in instructions.
-    pub n_instr: usize,
+    /// Permutations hashing the program.
+    pub hash: usize,
+    /// Transcript permutations.
+    pub transcript: usize,
+    /// Permutations of all Merkle chains.
+    pub chain: usize,
+    /// Base folds.
+    pub base_folds: usize,
+    /// Extension folds.
+    pub ext_folds: usize,
+    /// Digit rows.
+    pub digits: usize,
+    /// Equality rows.
+    pub equality: usize,
+    /// Dot rows.
+    pub dots: usize,
+    /// Seventh power rows.
+    pub sboxes: usize,
+    /// Gate rows.
+    pub gates: usize,
+    /// Rows of program constants.
+    pub constants: usize,
+    /// All memory rows. The first holds fixed and public cells, constants
+    /// follow.
+    pub memory: usize,
 }
 
-impl BlockLayout {
+impl Layout {
+    /// Every machine that verifies an adapter proof. The spare rows leave room
+    /// for an adapter relation about three times the size of [`crate::air`].
+    /// The core shrink machine has this layout as a constant, so it does not
+    /// change with the adapter.
+    pub const SHRINK_N20: Self = Self {
+        row_log: 14,
+        hash: 1104,
+        transcript: 288,
+        chain: 2160,
+        base_folds: 32,
+        ext_folds: 72,
+        digits: 104,
+        equality: 224,
+        dots: 1200,
+        sboxes: 120,
+        gates: 1200,
+        constants: 64,
+        memory: 1400,
+    };
     /// Trace height.
     #[must_use]
-    pub const fn rows(self) -> usize {
+    pub const fn rows(&self) -> usize {
         1 << self.row_log
     }
-    /// ROM rows.
+    /// All permutations.
     #[must_use]
-    pub const fn n_rom(self) -> usize {
-        self.n_instr.div_ceil(ROM_WIDTH)
+    pub const fn permutations(&self) -> usize {
+        1 + self.hash + self.transcript + self.chain
     }
-    /// Poseidon2 permutations, two per ROM row after the syscalls.
+    /// First row of the program. It is even.
     #[must_use]
-    pub const fn n_p2(self) -> usize {
-        self.n_sys + 2 * self.n_rom()
+    pub const fn program_start(&self) -> usize {
+        (3 * self.permutations()).next_multiple_of(2)
     }
-    /// Bits of one range-checked limb. Two limbs cover every clock value.
+    /// First row of the extension folds.
     #[must_use]
-    pub const fn limb_bits(self) -> usize {
-        (self.row_log + 2).div_ceil(2)
+    pub const fn ext_start(&self) -> usize {
+        self.program_start() + 2 * self.base_folds
     }
-    /// Range table rows.
+    /// First digit row.
     #[must_use]
-    pub const fn n_range(self) -> usize {
-        1 << (self.limb_bits() - RANGE_WIDTH_LOG)
+    pub const fn digits_start(&self) -> usize {
+        self.ext_start() + 2 * self.ext_folds
     }
-    /// First coset fold row.
+    /// First equality row.
     #[must_use]
-    pub const fn fold_start(self) -> usize {
-        3 * self.n_p2()
+    pub const fn equality_start(&self) -> usize {
+        self.digits_start() + self.digits
     }
-    /// First Poseidon2 transfer row.
+    /// First dot row.
     #[must_use]
-    pub const fn xp_start(self) -> usize {
-        self.fold_start() + 2 * self.n_fold
+    pub const fn dots_start(&self) -> usize {
+        self.equality_start() + self.equality
     }
-    /// First coset fold transfer row.
+    /// First seventh power row.
     #[must_use]
-    pub const fn xf_start(self) -> usize {
-        self.xp_start() + 4 * self.n_sys
+    pub const fn sboxes_start(&self) -> usize {
+        self.dots_start() + self.dots
     }
-    /// First CPU row.
+    /// First gate row.
     #[must_use]
-    pub const fn cpu_start(self) -> usize {
-        self.xf_start() + 3 * self.n_fold
+    pub const fn gates_start(&self) -> usize {
+        self.sboxes_start() + self.sboxes
     }
-    /// First RAM row.
+    /// First memory row, which ends the program.
     #[must_use]
-    pub const fn ram_start(self) -> usize {
-        self.cpu_start() + self.n_cpu
-    }
-    /// First range table row.
-    #[must_use]
-    pub const fn range_start(self) -> usize {
-        self.ram_start() + self.n_ram
-    }
-    /// First ROM row.
-    #[must_use]
-    pub const fn rom_start(self) -> usize {
-        self.range_start() + self.n_range()
+    pub const fn memory_start(&self) -> usize {
+        self.gates_start() + self.gates
     }
     /// End of the occupied rows.
     #[must_use]
-    pub const fn used_rows(self) -> usize {
-        self.rom_start() + self.n_rom()
+    pub const fn used_rows(&self) -> usize {
+        self.memory_start() + self.memory
     }
-    /// Whether every block is in range. The sizes are untrusted, so each one
-    /// is bounded before any sum is formed.
+    /// Rows of the program.
     #[must_use]
-    pub const fn is_valid(self) -> bool {
+    pub const fn program_rows(&self) -> usize {
+        self.memory_start() - self.program_start()
+    }
+    /// First cell absorbed by the transcript.
+    #[must_use]
+    pub const fn tape_in(&self) -> usize {
+        PORTS * (1 + self.constants)
+    }
+    /// First cell of the transcript outputs.
+    #[must_use]
+    pub const fn tape_out(&self) -> usize {
+        self.tape_in() + 4 * self.transcript
+    }
+    /// First cell with free use.
+    #[must_use]
+    pub const fn heap(&self) -> usize {
+        self.tape_out() + 4 * self.transcript
+    }
+    /// Whether the blocks fit and the program fills its hash exactly.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
         if self.row_log < MIN_ROW_LOG || self.row_log > MAX_ROW_LOG {
             return false;
         }
         let n = self.rows();
-        self.n_sys <= n
-            && self.n_fold <= n
-            && self.n_ram <= n
-            && self.n_cpu <= n
-            && self.n_instr <= ROM_WIDTH * n
-            && self.n_cpu > 0
-            && self.n_ram > 0
-            && self.n_instr > 0
+        // Bound every size before any sum.
+        self.hash <= n
+            && self.transcript <= n
+            && self.chain <= n
+            && self.base_folds <= n
+            && self.ext_folds <= n
+            && self.digits <= n
+            && self.equality <= n
+            && self.dots <= n
+            && self.sboxes <= n
+            && self.gates <= n
+            && self.constants <= n
+            && self.memory <= n
+            && self.hash > 0
+            && self.transcript > 0
             && self.used_rows() <= n
+            && self.memory > self.constants
+            && PORTS * self.memory >= self.heap()
+            && PORTS * self.memory <= MAX_CELLS
+            // Program words also pack permutation numbers.
+            && self.permutations() <= MAX_CELLS
+            && CHUNKS_PER_PERM * self.hash == self.program_rows() + CHUNK * self.constants
+    }
+    /// Sizes in a fixed order, for the protocol description.
+    #[must_use]
+    pub const fn sizes(&self) -> [usize; 13] {
+        [
+            self.row_log,
+            self.hash,
+            self.transcript,
+            self.chain,
+            self.base_folds,
+            self.ext_folds,
+            self.digits,
+            self.equality,
+            self.dots,
+            self.sboxes,
+            self.gates,
+            self.constants,
+            self.memory,
+        ]
     }
 }
 
@@ -312,294 +381,339 @@ pub const fn slot(row: usize, col: usize, row_log: usize) -> usize {
     row + (col << row_log)
 }
 
-/// Selector indices of [`Selectors`].
+/// Selector indices.
 pub mod sel {
-    /// The three Poseidon2 rows.
+    /// The three permutation rows.
     pub const P: usize = 0;
-    /// The two coset fold rows.
-    pub const F: usize = 3;
-    /// The four Poseidon2 transfer rows.
-    pub const XP: usize = 5;
-    /// The three coset fold transfer rows.
-    pub const XF: usize = 9;
-    /// Every CPU row.
-    pub const CPU: usize = 12;
-    /// The first CPU row.
-    pub const CPU_FIRST: usize = 13;
-    /// The last CPU row.
-    pub const CPU_LAST: usize = 14;
-    /// Every RAM row.
-    pub const RAM: usize = 15;
-    /// Every range table row.
-    pub const RANGE: usize = 16;
-    /// Every ROM row.
-    pub const ROM: usize = 17;
-    /// The first ROM row.
-    pub const ROM_FIRST: usize = 18;
-    /// The last ROM row.
-    pub const ROM_LAST: usize = 19;
+    /// Third row, the next permutation absorbs the program.
+    pub const HASH: usize = 3;
+    /// Third row, the next permutation belongs to the transcript.
+    pub const TRANSCRIPT: usize = 4;
+    /// Third row, the next permutation belongs to a chain.
+    pub const TO_CHAIN: usize = 5;
+    /// Third row of a chain permutation.
+    pub const CHAIN: usize = 6;
+    /// Third row of the idle permutation.
+    pub const HASH_FIRST: usize = 7;
+    /// Third row of the last hash permutation.
+    pub const HASH_LAST: usize = 8;
+    /// The two rows of a base fold.
+    pub const BASE: usize = 9;
+    /// The two rows of an extension fold.
+    pub const EXT: usize = 11;
+    /// Digit rows.
+    pub const DIGITS: usize = 13;
+    /// Equality rows.
+    pub const EQUALITY: usize = 14;
+    /// Dot rows.
+    pub const DOT: usize = 15;
+    /// Seventh power rows.
+    pub const SBOX: usize = 16;
+    /// Gate rows.
+    pub const GATE: usize = 17;
+    /// Memory rows.
+    pub const MEMORY: usize = 18;
+    /// Rows of program constants.
+    pub const CONSTANT: usize = 19;
+    /// First memory row.
+    pub const FIXED: usize = 20;
     /// Row zero.
-    pub const FIRST: usize = 20;
+    pub const FIRST: usize = 21;
     /// The last row of the trace.
-    pub const LAST: usize = 21;
+    pub const LAST: usize = 22;
     /// The row index.
-    pub const INDEX: usize = 22;
+    pub const INDEX: usize = 23;
     /// Count.
-    pub const COUNT: usize = 23;
-}
-
-/// Values of all public row polynomials at one point.
-pub type Selectors = [Ef; sel::COUNT];
-
-/// Selectors at a verifier point.
-#[must_use]
-pub fn selectors_at_point(l: BlockLayout, point: &[Ef]) -> Selectors {
-    let mut s = [Ef::ZERO; sel::COUNT];
-    for (j, x) in s[sel::P..sel::P + 3].iter_mut().enumerate() {
-        *x = progression3(point, j, l.n_p2());
-    }
-    for (j, x) in s[sel::F..sel::F + 2].iter_mut().enumerate() {
-        *x = progression2(point, 1, l.fold_start() + j, l.n_fold);
-    }
-    for (j, x) in s[sel::XP..sel::XP + 4].iter_mut().enumerate() {
-        *x = progression2(point, 2, l.xp_start() + j, l.n_sys);
-    }
-    for (j, x) in s[sel::XF..sel::XF + 3].iter_mut().enumerate() {
-        *x = progression3(point, l.xf_start() + j, l.n_fold);
-    }
-    s[sel::CPU] = range(point, l.cpu_start(), l.ram_start());
-    s[sel::CPU_FIRST] = indicator(point, l.cpu_start());
-    s[sel::CPU_LAST] = indicator(point, l.ram_start() - 1);
-    s[sel::RAM] = range(point, l.ram_start(), l.range_start());
-    s[sel::RANGE] = range(point, l.range_start(), l.rom_start());
-    s[sel::ROM] = range(point, l.rom_start(), l.used_rows());
-    s[sel::ROM_FIRST] = indicator(point, l.rom_start());
-    s[sel::ROM_LAST] = indicator(point, l.used_rows() - 1);
-    s[sel::FIRST] = indicator(point, 0);
-    s[sel::LAST] = indicator(point, l.rows() - 1);
-    s[sel::INDEX] = index(point);
-    s
+    pub const COUNT: usize = 24;
 }
 
 /// Selectors at one row.
 #[must_use]
-pub fn selectors_at_row(l: BlockLayout, row: usize) -> Selectors {
+pub fn selectors_at_row(l: &Layout, row: usize) -> [Ef; sel::COUNT] {
     let mut s = [Ef::ZERO; sel::COUNT];
-    if row < l.fold_start() {
-        s[sel::P + row % 3] = Ef::ONE;
-    } else if row < l.xp_start() {
-        s[sel::F + (row - l.fold_start()) % 2] = Ef::ONE;
-    } else if row < l.xf_start() {
-        s[sel::XP + (row - l.xp_start()) % 4] = Ef::ONE;
-    } else if row < l.cpu_start() {
-        s[sel::XF + (row - l.xf_start()) % 3] = Ef::ONE;
-    } else if row < l.ram_start() {
-        s[sel::CPU] = Ef::ONE;
-    } else if row < l.range_start() {
-        s[sel::RAM] = Ef::ONE;
-    } else if row < l.rom_start() {
-        s[sel::RANGE] = Ef::ONE;
-    } else if row < l.used_rows() {
-        s[sel::ROM] = Ef::ONE;
-    }
-    for (i, at) in [
-        (sel::CPU_FIRST, l.cpu_start()),
-        (sel::CPU_LAST, l.ram_start() - 1),
-        (sel::ROM_FIRST, l.rom_start()),
-        (sel::ROM_LAST, l.used_rows() - 1),
-        (sel::FIRST, 0),
-        (sel::LAST, l.rows() - 1),
-    ] {
-        if row == at {
+    let mut set = |i: usize, on: bool| {
+        if on {
             s[i] = Ef::ONE;
         }
+    };
+    if row < 3 * l.permutations() {
+        let (p, j) = (row / 3, row % 3);
+        set(sel::P + j, true);
+        if j == 2 {
+            let chain = l.hash + l.transcript;
+            set(sel::HASH, p < l.hash);
+            set(sel::TRANSCRIPT, (l.hash..chain).contains(&p));
+            set(sel::TO_CHAIN, (chain..chain + l.chain).contains(&p));
+            set(sel::CHAIN, p > chain);
+            set(sel::HASH_FIRST, p == 0);
+            set(sel::HASH_LAST, p == l.hash);
+        }
+    } else if row >= l.program_start() {
+        let blocks = [
+            (l.ext_start(), sel::BASE + row % 2),
+            (l.digits_start(), sel::EXT + row % 2),
+            (l.equality_start(), sel::DIGITS),
+            (l.dots_start(), sel::EQUALITY),
+            (l.sboxes_start(), sel::DOT),
+            (l.gates_start(), sel::SBOX),
+            (l.memory_start(), sel::GATE),
+            (l.used_rows(), sel::MEMORY),
+        ];
+        if let Some(&(_, i)) = blocks.iter().find(|&&(end, _)| row < end) {
+            set(i, true);
+        }
     }
+    let first = l.memory_start();
+    set(sel::FIXED, row == first);
+    set(
+        sel::CONSTANT,
+        (first + 1..=first + l.constants).contains(&row),
+    );
+    set(sel::FIRST, row == 0);
+    set(sel::LAST, row + 1 == l.rows());
     s[sel::INDEX] = Ef::from_u64(row as u64);
     s
 }
 
-/// The row index as a multilinear polynomial.
-fn index(point: &[Ef]) -> Ef {
-    point.iter().rev().fold(Ef::ZERO, |v, &r| v.double() + r)
+/// Coordinates of a row point with their complements.
+struct Point<'a, V> {
+    r: &'a [V],
+    complement: [V; MAX_ROW_LOG],
 }
 
-/// Indicator of one row.
-fn indicator(point: &[Ef], row: usize) -> Ef {
-    point.iter().enumerate().fold(Ef::ONE, |v, (b, &r)| {
-        v * if row >> b & 1 == 1 { r } else { Ef::ONE - r }
-    })
-}
-
-/// Indicator of the rows below `end`.
-fn prefix(point: &[Ef], end: usize) -> Ef {
-    if end >> point.len() != 0 {
-        return Ef::ONE;
-    }
-    point.iter().enumerate().fold(Ef::ZERO, |v, (b, &r)| {
-        if end >> b & 1 == 1 {
-            Ef::ONE - r + r * v
-        } else {
-            (Ef::ONE - r) * v
-        }
-    })
-}
-
-/// Indicator of the rows from `start` below `end`.
-fn range(point: &[Ef], start: usize, end: usize) -> Ef {
-    if start >= end {
-        return Ef::ZERO;
-    }
-    prefix(point, end) - prefix(point, start)
-}
-
-/// Indicator of `count` rows from `start` with step `2^bits`.
-fn progression2(point: &[Ef], bits: usize, start: usize, count: usize) -> Ef {
-    let (low, high) = point.split_at(bits);
-    let first = start >> bits;
-    indicator(low, start & ((1 << bits) - 1)) * range(high, first, first + count)
-}
-
-/// Indicator of `count` rows from `start` with step three.
-fn progression3(point: &[Ef], start: usize, count: usize) -> Ef {
-    if count == 0 {
-        return Ef::ZERO;
-    }
-    let residue = start % 3;
-    prefix3(point, start + 3 * (count - 1) + 1, residue) - prefix3(point, start, residue)
-}
-
-/// Indicator of the rows below `end` congruent to `residue` modulo three.
-fn prefix3(point: &[Ef], end: usize, residue: usize) -> Ef {
-    // After `b` low bits, `all[r]` covers every value congruent to `r` and
-    // `below[r]` only those smaller than the low bits of `end`.
-    let mut all = [Ef::ONE, Ef::ZERO, Ef::ZERO];
-    let mut below = [Ef::ZERO; 3];
-    let mut weight = 1;
-    for (b, &r) in point.iter().enumerate() {
-        let zero = Ef::ONE - r;
-        let bit = end >> b & 1 == 1;
-        let shifted = |v: &[Ef; 3], i: usize| v[(i + 3 - weight) % 3];
-        below = core::array::from_fn(|i| {
-            if bit {
-                zero * all[i] + r * shifted(&below, i)
+impl<V: Copy> Point<'_, V> {
+    /// Indicator of one row.
+    fn at<A: Arith<V = V>>(&self, a: &mut A, row: usize) -> V {
+        let factor = |b: usize| {
+            if row >> b & 1 == 1 {
+                self.r[b]
             } else {
-                zero * below[i]
+                self.complement[b]
             }
-        });
-        all = core::array::from_fn(|i| zero * all[i] + r * shifted(&all, i));
+        };
+        (1..self.r.len()).fold(factor(0), |v, b| a.mul(v, factor(b)))
+    }
+    /// Indicator of the rows from `end`.
+    fn from<A: Arith<V = V>>(&self, a: &mut A, end: usize) -> V {
+        let mut v = a.one();
+        if end >> self.r.len() != 0 {
+            return a.zero();
+        }
+        for b in end.trailing_zeros() as usize..self.r.len() {
+            v = if end >> b & 1 == 1 {
+                a.mul(self.r[b], v)
+            } else {
+                a.fma(self.complement[b], v, self.r[b])
+            };
+        }
+        v
+    }
+}
+
+/// Indicators of the rows below each end by their residue modulo three.
+fn residues<A: Arith, const N: usize>(
+    a: &mut A,
+    p: &Point<A::V>,
+    ends: [usize; N],
+) -> [[A::V; 3]; N] {
+    let zero = a.zero();
+    // After `b` low bits, `all[r]` covers every value congruent to `r` and
+    // `below[r]` only those smaller than the low bits of the end.
+    let mut all = [a.one(), zero, zero];
+    let mut below = [[zero; 3]; N];
+    let mut weight = 1;
+    for (b, (&r, &c)) in p.r.iter().zip(&p.complement).enumerate() {
+        let shifted = |v: &[A::V; 3], i: usize| v[(i + 3 - weight) % 3];
+        for (low, end) in below.iter_mut().zip(ends) {
+            if end >> b & 1 == 1 {
+                *low = core::array::from_fn(|i| a.dot(&[(c, all[i]), (r, shifted(low, i))], zero));
+            } else if end & ((1 << b) - 1) != 0 {
+                *low = low.map(|v| a.mul(c, v));
+            }
+        }
+        if ends.iter().any(|end| end >> b >> 1 != 0) {
+            all = core::array::from_fn(|i| a.dot(&[(c, all[i]), (r, shifted(&all, i))], zero));
+        }
         weight = 2 * weight % 3;
     }
-    if end >> point.len() == 0 {
-        below[residue]
-    } else {
-        all[residue]
-    }
+    below
 }
 
-/// Small integers as extension elements.
+/// Selectors at a verifier point, for a layout with a valid shape.
+#[must_use]
+pub fn selectors_at_point<A: Arith>(a: &mut A, l: &Layout, point: &[A::V]) -> [A::V; sel::COUNT] {
+    let (zero, one) = (a.zero(), a.one());
+    let mut s = [zero; sel::COUNT];
+    let mut complement = [zero; MAX_ROW_LOG];
+    for (c, &r) in complement.iter_mut().zip(point) {
+        *c = a.sub(one, r);
+    }
+    let p = Point {
+        r: point,
+        complement,
+    };
+    // Third rows. A chain permutation follows the row that starts it.
+    let chain = l.hash + l.transcript;
+    let ends = [l.hash, chain, chain + l.chain].map(|p| 3 * p);
+    let [hash, transcript, last] = residues(a, &p, ends).map(|v| v[2]);
+    let end = 3 * l.permutations();
+    let rows = residues(a, &p, [end])[0];
+    s[sel::P..sel::P + 3].copy_from_slice(&rows);
+    s[sel::HASH] = hash;
+    s[sel::TRANSCRIPT] = a.sub(transcript, hash);
+    s[sel::TO_CHAIN] = a.sub(last, transcript);
+    s[sel::HASH_FIRST] = p.at(a, 2);
+    s[sel::HASH_LAST] = p.at(a, 3 * l.hash + 2);
+    let before = p.at(a, 3 * chain + 2);
+    let below = a.sum(&[transcript, before]);
+    s[sel::CHAIN] = a.sub(rows[2], below);
+
+    let ends = [
+        l.program_start(),
+        l.ext_start(),
+        l.digits_start(),
+        l.equality_start(),
+        l.dots_start(),
+        l.sboxes_start(),
+        l.gates_start(),
+        l.memory_start(),
+        l.used_rows(),
+    ];
+    let mut from = [zero; 9];
+    for (i, &end) in ends.iter().enumerate() {
+        from[i] = if i > 0 && ends[i - 1] == end {
+            from[i - 1]
+        } else {
+            p.from(a, end)
+        };
+    }
+    for (i, at) in [(0, sel::BASE), (1, sel::EXT)] {
+        let block = a.sub(from[i], from[i + 1]);
+        s[at + 1] = a.mul(block, point[0]);
+        s[at] = a.sub(block, s[at + 1]);
+    }
+    for (i, at) in (2..8).zip([
+        sel::DIGITS,
+        sel::EQUALITY,
+        sel::DOT,
+        sel::SBOX,
+        sel::GATE,
+        sel::MEMORY,
+    ]) {
+        s[at] = a.sub(from[i], from[i + 1]);
+    }
+    let first = l.memory_start();
+    s[sel::FIXED] = p.at(a, first);
+    if l.constants > 0 {
+        let rest = p.from(a, first + 1 + l.constants);
+        let rest = a.sum(&[rest, s[sel::FIXED]]);
+        s[sel::CONSTANT] = a.sub(from[7], rest);
+    }
+    s[sel::FIRST] = p.at(a, 0);
+    s[sel::LAST] = p.at(a, l.rows() - 1);
+    let two = a.base(Fp::TWO);
+    s[sel::INDEX] = point.iter().rev().fold(zero, |v, &r| a.fma(v, two, r));
+    s
+}
+
+/// Small integers as base elements.
 #[must_use]
 pub(crate) fn small(x: usize) -> Fp {
     Fp::from_u64(x as u64)
 }
 
+/// Generator of the subgroup of order `2^log`.
+#[must_use]
+pub(crate) fn subgroup(log: usize) -> Fp {
+    let root = u32::try_from(log).map(Fp::two_adic_root_of_unity);
+    root.ok().and_then(Result::ok).unwrap_or(Fp::ZERO)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::air::Native;
 
-    fn point(n: usize) -> [Ef; MAX_ROW_LOG] {
-        core::array::from_fn(|i| {
-            if i < n {
-                Ef([small(i * 17 + 3), small(i * 29 + 5), small(i * 41 + 7)])
-            } else {
-                Ef::ZERO
-            }
-        })
+    pub(crate) fn example(row_log: usize, scale: usize) -> Layout {
+        let mut l = Layout {
+            row_log,
+            hash: 1,
+            transcript: 2 * scale,
+            chain: 3 * scale + 1,
+            base_folds: scale,
+            ext_folds: scale + 1,
+            digits: 1,
+            equality: scale,
+            dots: 3,
+            sboxes: 0,
+            gates: 5 * scale,
+            constants: scale,
+            memory: 12 * scale + 2,
+        };
+        while !(l.program_rows() + CHUNK * l.constants).is_multiple_of(CHUNKS_PER_PERM) {
+            l.gates += 1;
+        }
+        l.hash = (l.program_rows() + CHUNK * l.constants) / CHUNKS_PER_PERM;
+        l
     }
 
     #[test]
     fn closed_forms_match_the_rows() {
-        let layouts = [
-            (8, 0, 0, 1, 1, 1),
-            (8, 3, 2, 17, 2, 10),
-            (8, 1, 7, 33, 3, 31),
-            (9, 11, 5, 101, 7, 40),
-            (10, 20, 9, 400, 20, 61),
-        ];
-        for (row_log, n_sys, n_fold, n_cpu, n_ram, n_instr) in layouts {
-            let l = BlockLayout {
-                row_log,
-                n_sys,
-                n_fold,
-                n_cpu,
-                n_ram,
-                n_instr,
-            };
-            assert!(l.is_valid());
-            let p = &point(row_log)[..row_log];
+        for (row_log, scale) in [(8, 1), (8, 2), (9, 4), (10, 9)] {
+            let l = example(row_log, scale);
+            assert!(l.is_valid(), "{l:?}");
+            let r: [Ef; MAX_ROW_LOG] = core::array::from_fn(|i| {
+                Ef([small(i * 17 + 3), small(i * 29 + 5), small(i * 41 + 7)])
+            });
+            let point = &r[..row_log];
             let mut want = [Ef::ZERO; sel::COUNT];
             for row in 0..l.rows() {
-                let e = indicator(p, row);
-                for (w, v) in want.iter_mut().zip(selectors_at_row(l, row)) {
+                let e = point.iter().enumerate().fold(Ef::ONE, |v, (b, &r)| {
+                    v * if row >> b & 1 == 1 { r } else { Ef::ONE - r }
+                });
+                for (w, v) in want.iter_mut().zip(selectors_at_row(&l, row)) {
                     *w += e * v;
                 }
             }
-            assert_eq!(selectors_at_point(l, p), want);
+            let got = selectors_at_point(&mut Native, &l, point);
+            for i in 0..sel::COUNT {
+                assert_eq!(got[i], want[i], "selector {i}");
+            }
         }
     }
 
     #[test]
-    fn full_and_oversized_layouts() {
-        // A block may end exactly at the last row.
-        let mut l = BlockLayout {
-            row_log: 8,
-            n_sys: 0,
-            n_fold: 0,
-            n_cpu: 1,
-            n_ram: 1,
-            n_instr: 1,
-        };
-        l.n_cpu += l.rows() - l.used_rows();
-        assert!(l.is_valid());
-        assert_eq!(l.used_rows(), l.rows());
-        let p = &point(8)[..8];
-        let mut want = [Ef::ZERO; sel::COUNT];
-        for row in 0..l.rows() {
-            let e = indicator(p, row);
-            for (w, v) in want.iter_mut().zip(selectors_at_row(l, row)) {
-                *w += e * v;
-            }
-        }
-        assert_eq!(selectors_at_point(l, p), want);
-        l.n_cpu += 1;
+    fn packed_entries_stay_below_half_their_field() {
+        let mut l = example(18, 1);
+        l.chain = MAX_CELLS;
         assert!(!l.is_valid());
-        for size in [usize::MAX, usize::MAX / 3 + 1, 1 << 31] {
-            for i in 0..5 {
+        l.chain = MAX_CELLS - (l.permutations() - l.chain);
+        assert!(l.is_valid(), "{l:?}");
+    }
+
+    #[test]
+    fn untrusted_sizes_do_not_overflow() {
+        let l = example(9, 3);
+        assert!(l.is_valid());
+        for size in [usize::MAX, usize::MAX / 3 + 1, 1 << 31, 1 << 20] {
+            for i in 0..12 {
                 let mut bad = l;
                 *[
-                    &mut bad.n_sys,
-                    &mut bad.n_fold,
-                    &mut bad.n_cpu,
-                    &mut bad.n_ram,
-                    &mut bad.n_instr,
+                    &mut bad.hash,
+                    &mut bad.transcript,
+                    &mut bad.chain,
+                    &mut bad.base_folds,
+                    &mut bad.ext_folds,
+                    &mut bad.digits,
+                    &mut bad.equality,
+                    &mut bad.dots,
+                    &mut bad.sboxes,
+                    &mut bad.gates,
+                    &mut bad.constants,
+                    &mut bad.memory,
                 ][i] = size;
                 assert!(!bad.is_valid());
             }
-        }
-    }
-
-    #[test]
-    fn limbs_cover_the_clock() {
-        for row_log in MIN_ROW_LOG..=MAX_ROW_LOG {
-            let l = BlockLayout {
-                row_log,
-                n_sys: 0,
-                n_fold: 0,
-                n_cpu: 1,
-                n_ram: 1,
-                n_instr: 1,
-            };
-            assert!(2 * l.limb_bits() >= row_log + 2);
-            assert!(l.limb_bits() >= RANGE_WIDTH_LOG);
         }
     }
 }
