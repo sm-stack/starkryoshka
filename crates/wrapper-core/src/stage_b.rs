@@ -1,25 +1,34 @@
 //! Single-tree Keccak proof of the narrow Stage A verifier trace.
 //!
-//! Wire format: witness root, published Stage A values, eleven zerocheck
-//! messages of eight coefficients, 89 openings and one direct WHIR opening.
-use super::{Digest, PublicInputs, WhirParams, WrapMode, ZkVmId, mini::Error, stage_a};
+//! Wire format: witness root, published Stage A values, the BEEP row answers
+//! at the round-0 out-of-domain points, eleven zerocheck messages of eight
+//! coefficients, 89 openings and the BEEP opening of one batched functional.
+use super::{Digest, PublicInputs, WrapMode, ZkVmId, mini::Error, stage_a};
+use starkryoshka_beep::{self as beep, COINS, DEEP_BYTES, FINAL};
 use starkryoshka_circuit_dsl::{
     decode,
     stage_b::{
         DEGREE, Publics, ROUNDS,
         air::{self, Consts},
         claims::{self, Pattern, Sink, Statement},
-        layout::{BLOCK, COLS, NEXT, OPENINGS, ROW_LOG, SHIFT, Shape},
+        layout::{COLS, NEXT, OPENINGS, ROW_LOG, SHIFT, Shape},
         select,
     },
 };
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_transcript::{Domain, Hasher, Keccak256Hasher as K, Transcript};
-use starkryoshka_whir::WhirVerifier;
 type Result<T> = core::result::Result<T, Error>;
 
 /// Bytes of the zerocheck messages and openings.
 pub const ZERO_BYTES: usize = (ROUNDS * DEGREE + OPENINGS) * 24;
+
+/// Power of the batching coin on the slot-zero claim `T[0] = words[0]`:
+/// one past the largest power of the openings and linear claims
+/// (`functionalDegree + 1` in `tarn/stage-b/src/Params.lean`).
+pub const SLOT_ZERO_POWER: u64 = 1768;
+
+/// Folded low row bits: ten BEEP coins.
+const BLOCK: usize = 1 << COINS;
 
 /// Verifier-selected inner policy. The outer layer is always public.
 #[derive(Clone, Copy)]
@@ -66,10 +75,10 @@ impl Sink for Values {
     }
 }
 
-// Evaluate row terms against the folded table: eq over the nine low row
-// bits times the residual table at `row / 512 + 4 col`.
+// Evaluate row terms against the final polynomial: eq over the ten low row
+// bits times the final coefficient at `row / 1024 + 2 col`.
 struct Folded<'a> {
-    eq: [Ef; BLOCK],
+    eq: Eq10,
     poly: &'a [Ef],
     total: Ef,
 }
@@ -77,25 +86,23 @@ impl Sink for Folded<'_> {
     fn term(&mut self, row: usize, pattern: Pattern, coef: Ef) {
         let hi = row / BLOCK;
         let mut sum = Ef::ZERO;
-        pattern.each(|col, w| sum += w * self.poly[hi + 4 * col]);
-        self.total += coef * self.eq[row % BLOCK] * sum;
+        pattern.each(|col, w| sum += w * self.poly[hi + 2 * col]);
+        self.total += coef * self.eq.at(row % BLOCK) * sum;
     }
     fn value(&mut self, _: Ef) {}
 }
 
-fn eq9(coins: &[Ef]) -> [Ef; BLOCK] {
-    let mut t = [Ef::ZERO; BLOCK];
-    t[0] = Ef::ONE;
-    let mut size = 1;
-    for &x in coins {
-        for i in 0..size {
-            let e = t[i] * x;
-            t[i + size] = e;
-            t[i] -= e;
-        }
-        size *= 2;
+/// `eq(coins, i)` for `i < 2^10` as two tables over five bits each.
+struct Eq10([Ef; 32], [Ef; 32]);
+impl Eq10 {
+    fn new(coins: &[Ef; COINS]) -> Self {
+        let lo: [Ef; 5] = core::array::from_fn(|i| coins[i]);
+        let hi: [Ef; 5] = core::array::from_fn(|i| coins[5 + i]);
+        Self(beep::eq_table(&lo), beep::eq_table(&hi))
     }
-    t
+    fn at(&self, i: usize) -> Ef {
+        self.0[i % 32] * self.1[(i / 32) % 32]
+    }
 }
 
 fn bit(r: Ef, b: usize) -> Ef {
@@ -103,9 +110,9 @@ fn bit(r: Ef, b: usize) -> Ef {
 }
 
 /// `sum_y eq(r, y) eq(coins, y + k)` over the rows of each high block.
-fn kernel(r: &[Ef; ROW_LOG], coins: &[Ef], k: usize) -> [Ef; 4] {
+fn kernel(r: &[Ef; ROW_LOG], coins: &[Ef; COINS], k: usize) -> [Ef; 2] {
     let mut d = [Ef::ONE, Ef::ZERO];
-    for b in 0..9 {
+    for b in 0..COINS {
         let kb = k >> b & 1;
         let mut next = [Ef::ZERO; 2];
         for (carry, &v) in d.iter().enumerate() {
@@ -116,8 +123,8 @@ fn kernel(r: &[Ef; ROW_LOG], coins: &[Ef], k: usize) -> [Ef; 4] {
         }
         d = next;
     }
-    let hi = |h: usize| bit(r[9], h & 1) * bit(r[10], h >> 1);
-    core::array::from_fn(|h| hi(h) * d[0] + if h > 0 { hi(h - 1) * d[1] } else { Ef::ZERO })
+    let hi = |h: usize| bit(r[COINS], h);
+    [hi(0) * d[0], hi(1) * d[0] + hi(0) * d[1]]
 }
 
 impl Policy {
@@ -145,16 +152,14 @@ impl Policy {
     pub const fn inner(self) -> stage_a::Policy {
         self.inner
     }
-    /// Generated single-tree schedule.
+    /// BEEP schedule of the outer proof.
     #[must_use]
-    pub fn schedule(self) -> WhirParams<'static> {
-        let mut p = stage_a::generated::OUTER;
+    pub const fn schedule(self) -> beep::Params {
         if self.fast {
-            p.log_inv_rate = 4;
-            p.num_queries = &[4, 3];
-            p.grinding_bits_queries = &[8; 2];
+            beep::Params::TEST
+        } else {
+            beep::Params::PRODUCTION
         }
-        p
     }
     /// Fixed layout of the inner schedule.
     /// # Errors
@@ -181,16 +186,24 @@ impl Policy {
         bytes[0] = public.zkvm_id as u8;
         bytes[1..33].copy_from_slice(&public.program_vkey);
         bytes[33..].copy_from_slice(&public.public_values_hash);
+        let schedule = [
+            p.domain_log[0].to_be_bytes(),
+            p.domain_log[1].to_be_bytes(),
+            p.work[0].to_be_bytes(),
+            p.work[1].to_be_bytes(),
+        ];
+        let queries = [
+            u8::try_from(p.queries[0]).map_err(|_| Error::Statement)?,
+            u8::try_from(p.queries[1]).map_err(|_| Error::Statement)?,
+        ];
         let context = K::hash(
             Domain::Init,
             &[
-                b"starkryoshka/stage-b/air/v1/goldilocks3",
+                b"starkryoshka/stage-b/air/v2/beep",
                 &[self.mode as u8, u8::from(self.fast)],
                 &bytes,
-                &p.log_inv_rate.to_be_bytes(),
-                p.folding_factors,
-                p.num_queries,
-                p.grinding_bits_queries,
+                schedule.as_flattened(),
+                &queries,
                 &a.log_inv_rate.to_be_bytes(),
                 a.num_queries,
                 a.grinding_bits_queries,
@@ -226,10 +239,14 @@ impl Policy {
         let (raw, tail) = tail
             .split_at_checked(Publics::len(shape.zk, shape.n))
             .ok_or(Error::Encoding)?;
+        let (y0, tail) = tail
+            .split_first_chunk::<DEEP_BYTES>()
+            .ok_or(Error::Encoding)?;
         let (zero, pcs) = tail.split_at_checked(ZERO_BYTES).ok_or(Error::Encoding)?;
         let publics = Publics::decode(shape.zk, shape.n, raw).map_err(|_| Error::Encoding)?;
         Self::admissible(&shape, &publics)?;
         let mut t = self.transcript(public, root, raw)?;
+        let deep = beep::read_deep(&mut t, y0)?;
         let alpha = t.challenge_field(b"alpha", 0)?;
         let mut rho = [Ef::ZERO; ROUNDS];
         for (j, x) in (0u32..).zip(&mut rho) {
@@ -280,20 +297,22 @@ impl Policy {
         let mut values = Values(Ef::ZERO);
         claims::emit(&shape, &st, &publics, w0, delta, &mut values);
         value += values.0;
-        Ok(WhirVerifier::<K>::verify_direct_prefix(
-            self.schedule(),
-            t.state(),
-            *root,
-            Ef::from_base(st.words[0]),
+        let slot = delta.pow(SLOT_ZERO_POWER);
+        value += slot * Ef::from_base(st.words[0]);
+        Ok(beep::verify(
+            &self.schedule(),
+            &mut t,
+            root,
+            &deep,
             value,
             pcs,
-            None,
-            |coins, poly| {
+            |coins: &[Ef; COINS], poly: &[Ef; FINAL]| {
                 let k = [0, 1, 3].map(|k| kernel(&point, coins, k));
-                let mut total = Ef::ZERO;
+                let eq = Eq10::new(coins);
+                let mut total = slot * eq.at(0) * poly[0];
                 let mut power = Ef::ONE;
-                let mut add = |col: usize, kernel: &[Ef; 4]| {
-                    let v: Ef = (0..4).map(|h| poly[h + 4 * col] * kernel[h]).sum();
+                let mut add = |col: usize, kernel: &[Ef; 2]| {
+                    let v: Ef = (0..2).map(|h| poly[h + 2 * col] * kernel[h]).sum();
                     total += power * v;
                     power *= delta;
                 };
@@ -306,11 +325,7 @@ impl Policy {
                 for &col in &SHIFT {
                     add(col, &k[2]);
                 }
-                let mut sink = Folded {
-                    eq: eq9(coins),
-                    poly,
-                    total,
-                };
+                let mut sink = Folded { eq, poly, total };
                 claims::emit(&shape, &st, &publics, w0, delta, &mut sink);
                 Ok(sink.total)
             },
@@ -322,17 +337,17 @@ impl Policy {
     #[cfg(feature = "prover")]
     pub fn prove(self, public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
         use starkryoshka_circuit_dsl::stage_b::{build, eq_table, layout::slot, prove_zerocheck};
-        use starkryoshka_whir::Committed;
         self.inner.verify(public, inner)?;
         let shape = self.shape()?;
         let st = self.statement(public)?;
         let witness = build(&shape, &st, inner).map_err(|_| Error::Statement)?;
         let publics = witness.publics;
-        let oracle = Committed::<K>::new(self.schedule(), &witness.table, None)?;
-        let root = oracle.roots().0;
+        let oracle = beep::Committed::<K>::new(self.schedule(), &witness.table)?;
+        let root = oracle.root();
         let mut raw = Vec::new();
         publics.encode(shape.zk, shape.n, &mut raw);
         let mut t = self.transcript(public, &root, &raw)?;
+        let (deep, y0) = oracle.deep(&mut t)?;
         let alpha = t.challenge_field(b"alpha", 0)?;
         let mut rho = [Ef::ZERO; ROUNDS];
         for (j, x) in (0u32..).zip(&mut rho) {
@@ -375,11 +390,13 @@ impl Policy {
         let mut dense = Dense(&mut weights, Ef::ZERO);
         claims::emit(&shape, &st, &publics, power, delta, &mut dense);
         value += dense.1;
-        let pcs = oracle
-            .prove_direct_prefix(t.state(), &weights, Ef::from_base(st.words[0]), value, None)?
-            .encode();
+        let slot0 = delta.pow(SLOT_ZERO_POWER);
+        weights[0] += slot0;
+        value += slot0 * Ef::from_base(st.words[0]);
+        let pcs = oracle.open(&mut t, &deep, &weights, value)?;
         let mut out = root.to_vec();
         out.extend(raw);
+        out.extend(y0);
         for m in &z.messages {
             for x in m {
                 out.extend(x.to_be_bytes());

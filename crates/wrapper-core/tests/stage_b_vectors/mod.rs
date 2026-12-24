@@ -20,7 +20,7 @@ pub fn replay(public: PublicInputs) -> Result<(), Box<dyn std::error::Error>> {
         assert!(policy.verify(changed, proof).is_err());
         assert!(policy.verify(public, &proof[..proof.len() - 1]).is_err());
         let mut bad = proof.to_vec();
-        // Root, publics, zerocheck, openings, the WHIR body and its end.
+        // Root, publics, row answers, zerocheck, openings, the BEEP body and its end.
         for index in [
             31,
             55,

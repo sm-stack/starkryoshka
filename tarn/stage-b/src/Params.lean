@@ -67,11 +67,11 @@ def agree1 : Nat := width1 * agreeNum / agreeDen
 def deep : Nat := 3
 
 /-- Queries per round. -/
-def queries0 : Nat := 12
+def queries0 : Nat := 11
 def queries1 : Nat := 8
 
 /-- Proof-of-work bits before each round of queries. -/
-def work0 : Nat := 26
+def work0 : Nat := 28
 def work1 : Nat := 24
 
 /-- Log of the list size `L` in the list-decoding hypothesis. -/

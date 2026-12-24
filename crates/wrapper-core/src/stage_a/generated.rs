@@ -32,19 +32,3 @@ pub(crate) const ZK: WhirParams<'static> = WhirParams {
     frontier_depth: 0,
     min_zk_blinding_dof: 2297,
 };
-
-pub(crate) const OUTER: WhirParams<'static> = WhirParams {
-    log_degree: 17,
-    log_inv_rate: 12,
-    folding_factors: &[5, 4],
-    domain_shrink: &[1, 1],
-    num_queries: &[18, 14],
-    grinding_bits_queries: &[26, 24],
-    num_ood_samples: &[1],
-    batch_size: 1,
-    constraint_degree: 3,
-    hash_size_bits: 256,
-    wrap_mode: WrapMode::NonZk,
-    frontier_depth: 0,
-    min_zk_blinding_dof: 0,
-};

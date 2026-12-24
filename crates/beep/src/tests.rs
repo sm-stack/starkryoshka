@@ -1,0 +1,262 @@
+use super::*;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn base(&mut self) -> Fp {
+        Fp::from_u64(self.next())
+    }
+    fn ext(&mut self) -> Ef {
+        Ef([self.base(), self.base(), self.base()])
+    }
+}
+
+#[test]
+fn eq_powers_matches_table() {
+    let mut rng = Rng(1);
+    let r: [Ef; FOLD] = core::array::from_fn(|_| rng.ext());
+    let z = rng.ext();
+    let eq = eq_table(&r);
+    let direct: Ef = (0..ROWS).map(|i| eq[i] * z.pow(i as u64)).sum();
+    assert_eq!(direct, eq_powers(&r, z));
+}
+
+#[cfg(feature = "prover")]
+mod prover {
+    use super::*;
+    use crate::mpe::{Ntt, Scratch, Tree};
+    use alloc::{boxed::Box, vec, vec::Vec};
+    use starkryoshka_transcript::{Keccak256Hasher as K, Transcript};
+
+    #[test]
+    fn sibling_count_matches_tree() -> core::result::Result<(), Box<dyn core::error::Error>> {
+        let leaves: alloc::vec::Vec<[u8; 32]> = (0..64u8).map(|i| [i; 32]).collect();
+        let tree = starkryoshka_merkle::MerkleTree::<K>::from_leaf_digests(0, &leaves)?;
+        for set in [&[0u64][..], &[0, 1], &[3, 9, 10, 11, 40], &[5, 6, 7, 8, 63]] {
+            assert_eq!(tree.open_multi(set)?.len(), sibling_count(6, set));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ntt_round_trip() -> Result<()> {
+        let ntt = Ntt::new(6)?;
+        let mut rng = Rng(2);
+        let x: Vec<Fp> = (0..64).map(|_| rng.base()).collect();
+        let mut y = x.clone();
+        ntt.forward(&mut y);
+        ntt.inverse(&mut y);
+        let inv = Fp::HALF.pow(6);
+        assert!(x.iter().zip(&y).all(|(a, b)| *a == *b * inv));
+        Ok(())
+    }
+
+    #[test]
+    fn multipoint_matches_horner() -> Result<()> {
+        let mut rng = Rng(3);
+        for log in [1u32, 2, 3, 7, 10] {
+            let n = 1usize << log;
+            let ntt = Ntt::new(log + 1)?;
+            let points: Vec<Fp> = (0..n).map(|_| rng.base()).collect();
+            let tree = Tree::new(&ntt, points.clone());
+            let mut scratch = Scratch::new(n);
+            for _ in 0..3 {
+                let f: Vec<Fp> = (0..n).map(|_| rng.base()).collect();
+                let rev = Tree::reversed(&ntt, &f);
+                let mut out = vec![Fp::ZERO; n];
+                tree.eval(&ntt, &rev, &mut out, &mut scratch);
+                for (x, v) in points.iter().zip(&out) {
+                    let h = f.iter().rev().fold(Fp::ZERO, |acc, &c| acc * *x + c);
+                    assert_eq!(h, *v, "log {log}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fold_dense(weights: &[Ef], coins: &[Ef; COINS], poly: &[Ef; FINAL]) -> Ef {
+        let mut lo = [Ef::ZERO; FOLD];
+        let mut hi = [Ef::ZERO; FOLD];
+        lo.copy_from_slice(&coins[..FOLD]);
+        hi.copy_from_slice(&coins[FOLD..]);
+        let (e0, e1) = (eq_table(&lo), eq_table(&hi));
+        weights
+            .iter()
+            .enumerate()
+            .map(|(t, &w)| w * e0[t % ROWS] * e1[(t / ROWS) % ROWS] * poly[t >> COINS])
+            .sum()
+    }
+
+    fn transcript() -> Result<Transcript<K>> {
+        Ok(Transcript::<K>::init_with_mode(
+            0,
+            0,
+            0,
+            [7; 32],
+            [0; 32],
+            b"beep/test",
+        )?)
+    }
+
+    struct Case {
+        params: Params,
+        weights: Vec<Ef>,
+        claim: Ef,
+        root: [u8; 32],
+        deep: alloc::vec::Vec<u8>,
+        proof: alloc::vec::Vec<u8>,
+    }
+
+    fn prove(params: Params, seed: u64) -> Result<Case> {
+        let mut rng = Rng(seed);
+        let table: Vec<Fp> = (0..SIZE).map(|_| rng.base()).collect();
+        let weights: Vec<Ef> = (0..SIZE).map(|_| rng.ext()).collect();
+        let claim: Ef = table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
+        let c = Committed::<K>::new(params, &table)?;
+        let mut t = transcript()?;
+        t.absorb_digest(b"root", 0, &c.root())?;
+        let (deep, deep_bytes) = c.deep(&mut t)?;
+        t.challenge_field(b"caller", 0)?;
+        let proof = c.open(&mut t, &deep, &weights, claim)?;
+        Ok(Case {
+            params,
+            weights,
+            claim,
+            root: c.root(),
+            deep: deep_bytes,
+            proof,
+        })
+    }
+
+    fn check(case: &Case, deep: &[u8], proof: &[u8], claim: Ef) -> Result<()> {
+        let mut t = transcript()?;
+        t.absorb_digest(b"root", 0, &case.root)?;
+        let bytes: &[u8; DEEP_BYTES] = deep.try_into().map_err(|_| Error::Encoding)?;
+        let d = read_deep(&mut t, bytes)?;
+        t.challenge_field(b"caller", 0)?;
+        verify(
+            &case.params,
+            &mut t,
+            &case.root,
+            &d,
+            claim,
+            proof,
+            |coins, poly| Ok(fold_dense(&case.weights, coins, poly)),
+        )
+    }
+
+    /// A forger proves a different table's claim with challenges bound to
+    /// the honest root: the round-0 openings do not authenticate.
+    #[test]
+    fn foreign_table_under_honest_root_is_rejected() -> Result<()> {
+        let case = prove(Params::TEST, 13)?;
+        let mut rng = Rng(14);
+        let forged: Vec<Fp> = (0..SIZE).map(|_| rng.base()).collect();
+        let claim: Ef = forged.iter().zip(&case.weights).map(|(&x, &w)| w * x).sum();
+        let c = Committed::<K>::new(case.params, &forged)?;
+        let mut t = transcript()?;
+        t.absorb_digest(b"root", 0, &case.root)?;
+        let (deep, deep_bytes) = c.deep(&mut t)?;
+        t.challenge_field(b"caller", 0)?;
+        let proof = c.open(&mut t, &deep, &case.weights, claim)?;
+        assert!(matches!(
+            check(&case, &deep_bytes, &proof, claim),
+            Err(Error::Merkle(_))
+        ));
+        Ok(())
+    }
+
+    /// The same proof does not verify a different functional.
+    #[test]
+    fn other_weights_are_rejected() -> Result<()> {
+        let case = prove(Params::TEST, 15)?;
+        let mut other = case.weights.clone();
+        other[SIZE - 1] += Ef::ONE;
+        let mut t = transcript()?;
+        t.absorb_digest(b"root", 0, &case.root)?;
+        let bytes: &[u8; DEEP_BYTES] = case
+            .deep
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Encoding)?;
+        let d = read_deep(&mut t, bytes)?;
+        t.challenge_field(b"caller", 0)?;
+        let r = verify(
+            &case.params,
+            &mut t,
+            &case.root,
+            &d,
+            case.claim,
+            &case.proof,
+            |coins, poly| Ok(fold_dense(&other, coins, poly)),
+        );
+        assert_eq!(r, Err(Error::Rejected));
+        Ok(())
+    }
+
+    #[test]
+    fn complete_and_sound_on_mutation() -> Result<()> {
+        let case = prove(Params::TEST, 11)?;
+        check(&case, &case.deep, &case.proof, case.claim)?;
+        assert!(check(&case, &case.deep, &case.proof, case.claim + Ef::ONE).is_err());
+        let mut deep = case.deep.clone();
+        deep[5] ^= 1;
+        assert!(check(&case, &deep, &case.proof, case.claim).is_err());
+        let mut step = 1;
+        let mut i = 0;
+        while i < case.proof.len() {
+            let mut bad = case.proof.clone();
+            bad[i] ^= 0x40;
+            assert!(
+                check(&case, &case.deep, &bad, case.claim).is_err(),
+                "accepted flip at {i}"
+            );
+            i += step;
+            step = step * 3 / 2 + 1;
+        }
+        let mut long = case.proof.clone();
+        long.push(0);
+        assert!(check(&case, &case.deep, &long, case.claim).is_err());
+        assert!(
+            check(
+                &case,
+                &case.deep,
+                &case.proof[..case.proof.len() - 1],
+                case.claim
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn false_claim_is_refused_by_the_prover() -> Result<()> {
+        let mut rng = Rng(5);
+        let table: Vec<Fp> = (0..SIZE).map(|_| rng.base()).collect();
+        let weights: Vec<Ef> = (0..SIZE).map(|_| rng.ext()).collect();
+        let c = Committed::<K>::new(Params::TEST, &table)?;
+        let mut t = transcript()?;
+        let (deep, _) = c.deep(&mut t)?;
+        assert_eq!(
+            c.open(&mut t, &deep, &weights, Ef::ONE).err(),
+            Some(Error::Rejected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "hashes six million points")]
+    fn production_domains_have_distinct_points() {
+        for (round, log) in [(0u8, 22u32), (1, 21)] {
+            let mut v: Vec<u64> = (0..1u64 << log).map(|i| point(round, i).as_u64()).collect();
+            v.sort_unstable();
+            assert!(v.windows(2).all(|w| w[0] != w[1]), "round {round}");
+        }
+    }
+}

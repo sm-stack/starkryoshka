@@ -5,6 +5,7 @@ members = [
     "crates/transcript",
     "crates/merkle",
     "crates/whir",
+    "crates/beep",
     "crates/gkr",
     "crates/circuit-dsl",
     "crates/rvm",
@@ -27,6 +28,7 @@ starkryoshka-field = { path = "crates/field", default-features = false }
 starkryoshka-transcript = { path = "crates/transcript", default-features = false }
 starkryoshka-merkle = { path = "crates/merkle", default-features = false }
 starkryoshka-whir = { path = "crates/whir", default-features = false }
+starkryoshka-beep = { path = "crates/beep", default-features = false }
 starkryoshka-gkr = { path = "crates/gkr", default-features = false }
 starkryoshka-circuit-dsl = { path = "crates/circuit-dsl" }
 starkryoshka-rvm = { path = "crates/rvm", default-features = false }

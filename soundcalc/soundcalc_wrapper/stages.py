@@ -340,13 +340,11 @@ def rust_params():
         "use super::{WhirParams, WrapMode};",
         "",
     ]
-    for mode, p in [*modes.items(), ("Outer", b)]:
+    for mode, p in modes.items():
         private = mode == "Zk"
-        dof = 0
-        if mode != "Outer":
-            inner = stage_a(p, private)
-            compose(inner, outer)
-            dof = zk_dof_requirement(inner.whir)
+        inner = stage_a(p, private)
+        compose(inner, outer)
+        dof = zk_dof_requirement(inner.whir)
         lines += [
             f"pub(crate) const {mode.upper()}: WhirParams<'static> = WhirParams {{",
             f"    log_degree: {p.log_degree},",

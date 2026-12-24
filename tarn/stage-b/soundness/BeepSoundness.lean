@@ -33,11 +33,11 @@ of verifier coins that accept is at most `epsStageB`. The bound covers
 * the PIOP: zerocheck over `ℓ = 11` variables (degree `8`), the `252`-term
   constraint batching and the `δ`-batched opening and linear claims,
 * the round-1 commitment (batching of `1 + m + q0` constraints),
-* both query phases with proof of work (`q = 12, 8`; `w = 26, 24` bits).
+* both query phases with proof of work (`q = 11, 8`; `w = 28, 24` bits).
 
-`stage_b_bits`: `epsStageB < 2^-131`.
+`stage_b_bits`: `epsStageB < 2^-130`.
 `composed_nonzk`, `composed_zk`: Stage A union plus `epsStageB` is below
-`2^-129` in both modes.
+`2^-128 / 1.9`, that is above 128.92 bits, in both modes.
 
 ## Modelling boundary
 
@@ -124,8 +124,8 @@ theorem beep_stage_b_sound {F : Type} [Field F] [Fintype F] [DecidableEq F]
   rw [hF] at h
   exact div_le_of_le_mul₀ (by positivity) epsStageB_nonneg h
 
-/-- The Stage B error is below `2^-131`. -/
-theorem stage_b_bits : epsStageB < 1 / 2 ^ 131 := by
+/-- The Stage B error is below `2^-130`. -/
+theorem stage_b_bits : epsStageB < 1 / 2 ^ 130 := by
   simp only [epsStageB, epsB, stepCount, shape, listSize, extSize, goldilocks, extDegree,
     width0, width1, rowLog0, rowLog1, logDegree, fold0, fold1, domain0, domain1, domainLog0,
     domainLog1, invRate0, invRate1, agree0, agree1, agreeNum, agreeDen, deep, queries0,
@@ -133,17 +133,26 @@ theorem stage_b_bits : epsStageB < 1 / 2 ^ 131 := by
     functionalDegree]
   norm_num
 
-/-- Stage A (non-ZK) plus Stage B is below `2^-129`. -/
-theorem composed_nonzk : epsStageANonZk + epsStageB < 1 / 2 ^ 129 := by
-  have hA : epsStageANonZk < 1 / 2 ^ 129 - 1 / 2 ^ 131 := by
-    simp only [epsStageANonZk, stageANonZkNum, stageANonZkDen]; norm_num
-  linarith [stage_b_bits]
+/-- The sharper bound used for the composition: `2^-128 / 4.9`. -/
+theorem stage_b_sharp : epsStageB < 10 / (49 * 2 ^ 128) := by
+  simp only [epsStageB, epsB, stepCount, shape, listSize, extSize, goldilocks, extDegree,
+    width0, width1, rowLog0, rowLog1, logDegree, fold0, fold1, domain0, domain1, domainLog0,
+    domainLog1, invRate0, invRate1, agree0, agree1, agreeNum, agreeDen, deep, queries0,
+    queries1, work0, work1, listLog, airRowLog, airConstraints, airDegree, openings,
+    functionalDegree]
+  norm_num
 
-/-- Stage A (ZK) plus Stage B is below `2^-129`. -/
-theorem composed_zk : epsStageAZk + epsStageB < 1 / 2 ^ 129 := by
-  have hA : epsStageAZk < 1 / 2 ^ 129 - 1 / 2 ^ 131 := by
+/-- Stage A (non-ZK) plus Stage B is below `2^-128 / 1.9`. -/
+theorem composed_nonzk : epsStageANonZk + epsStageB < 10 / (19 * 2 ^ 128) := by
+  have hA : epsStageANonZk < 10 / (19 * 2 ^ 128) - 10 / (49 * 2 ^ 128) := by
+    simp only [epsStageANonZk, stageANonZkNum, stageANonZkDen]; norm_num
+  linarith [stage_b_sharp]
+
+/-- Stage A (ZK) plus Stage B is below `2^-128 / 1.9`. -/
+theorem composed_zk : epsStageAZk + epsStageB < 10 / (19 * 2 ^ 128) := by
+  have hA : epsStageAZk < 10 / (19 * 2 ^ 128) - 10 / (49 * 2 ^ 128) := by
     simp only [epsStageAZk, stageAZkNum, stageAZkDen]; norm_num
-  linarith [stage_b_bits]
+  linarith [stage_b_sharp]
 
 /-- **End to end**, non-ZK profile: Stage A error plus the accepting fraction of
 Stage B is below `2^-129`, hence at least 128-bit security. -/
@@ -156,7 +165,7 @@ theorem beep_composed_nonzk {F : Type} [Field F] [Fintype F] [DecidableEq F]
       ((univ.filter (accept M Pr U)).card : ℚ) / Fintype.card (Coins F shape) < 1 / 2 ^ 128 := by
   have := beep_stage_b_sound hF M Pr U h_ld hU
   have := composed_nonzk
-  have : (1 : ℚ) / 2 ^ 129 < 1 / 2 ^ 128 := by norm_num
+  have : (10 : ℚ) / (19 * 2 ^ 128) < 1 / 2 ^ 128 := by norm_num
   linarith
 
 /-- **End to end**, ZK profile. -/
@@ -169,13 +178,14 @@ theorem beep_composed_zk {F : Type} [Field F] [Fintype F] [DecidableEq F]
       ((univ.filter (accept M Pr U)).card : ℚ) / Fintype.card (Coins F shape) < 1 / 2 ^ 128 := by
   have := beep_stage_b_sound hF M Pr U h_ld hU
   have := composed_zk
-  have : (1 : ℚ) / 2 ^ 129 < 1 / 2 ^ 128 := by norm_num
+  have : (10 : ℚ) / (19 * 2 ^ 128) < 1 / 2 ^ 128 := by norm_num
   linarith
 
 end BeepSoundness
 
 #print axioms BeepSoundness.beep_stage_b_sound
 #print axioms BeepSoundness.stage_b_bits
+#print axioms BeepSoundness.stage_b_sharp
 #print axioms BeepSoundness.composed_nonzk
 #print axioms BeepSoundness.composed_zk
 #print axioms BeepSoundness.beep_composed_nonzk

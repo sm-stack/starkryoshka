@@ -13,6 +13,7 @@ std = [
     "starkryoshka-gkr/std",
     "starkryoshka-transcript/std",
     "starkryoshka-whir/std",
+    "starkryoshka-beep/std",
 ]
 prover = [
     "std",
@@ -21,6 +22,7 @@ prover = [
     "starkryoshka-circuit-dsl/prover",
     "starkryoshka-gkr/prover",
     "starkryoshka-whir/prover",
+    "starkryoshka-beep/prover",
 ]
 
 [dependencies]
@@ -33,6 +35,7 @@ starkryoshka-adapter-leanvm = { workspace = true, optional = true }
 rayon = { version = "1.12", optional = true }
 starkryoshka-gkr.workspace = true
 starkryoshka-whir.workspace = true
+starkryoshka-beep.workspace = true
 starkryoshka-transcript.workspace = true
 
 [lints]

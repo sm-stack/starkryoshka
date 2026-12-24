@@ -42,6 +42,8 @@ pub enum Error {
     Gkr(starkryoshka_gkr::Error),
     /// WHIR authentication failure.
     Whir(starkryoshka_whir::Error),
+    /// BEEP opening failure.
+    Beep(starkryoshka_beep::Error),
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -57,6 +59,11 @@ impl From<TranscriptError> for Error {
 impl From<starkryoshka_gkr::Error> for Error {
     fn from(e: starkryoshka_gkr::Error) -> Self {
         Self::Gkr(e)
+    }
+}
+impl From<starkryoshka_beep::Error> for Error {
+    fn from(e: starkryoshka_beep::Error) -> Self {
+        Self::Beep(e)
     }
 }
 impl From<starkryoshka_whir::Error> for Error {
