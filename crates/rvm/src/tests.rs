@@ -16,8 +16,8 @@ use crate::{
     air::Relation,
     derive_program_vkey,
     emu::{EmuError, ExecutionTrace, MemAccess, execute},
-    layout::{INV, RAM_WIDTH, SUM, cpu, fold, p2, ram, rom, slot, small, xfer},
-    proof::{Policy, RvmError, prove, public_words, run, verify},
+    layout::{DEGREE, INV, RAM_WIDTH, SUM, cpu, fold, p2, ram, rom, slot, small, xfer},
+    proof::{OPENINGS, Policy, RvmError, prove, public_words, run, verify},
     witness::{Trace, auxiliary, compile, violations},
 };
 
@@ -978,6 +978,64 @@ fn unread_public_words_are_rejected() {
     run.assert_rejected(&[run.last()]);
 }
 
+/// Transcript permutations of the verifier after the protocol description.
+/// `soundcalc` prices the next stage with the same formula.
+fn transcript_permutations(policy: Policy) -> usize {
+    let p = policy.schedule().unwrap_or_else(|_| unreachable!());
+    let blocks = |elements: usize| (3 * elements).div_ceil(12);
+    // Draws after a message whose permutation already yields four.
+    let extra = |draws: usize| draws.div_ceil(4) - 1;
+    let (n, rows) = (p.log_degree as usize, policy.row_log());
+    let folds: usize = p.folding_factors.iter().map(|&k| usize::from(k)).sum();
+    let queries = p.num_queries.iter().map(|&q| usize::from(q));
+    let rounds = p.folding_factors.len();
+    // Statement, two roots, zerocheck and openings.
+    3 + 2 + extra(1 + rows) + rows * blocks(DEGREE) + 2 * blocks(OPENINGS)
+        // Claimed values, folds, roots with their samples, final polynomial.
+        + 2 + n + 2 * (rounds - 1) + blocks(1 << (n - folds))
+        // Work, positions and answers.
+        + queries.map(|q| 1 + extra(1 + q) + blocks(q)).sum::<usize>()
+}
+
+/// Measured transcript permutations of a verification. The capacity of the
+/// program sponge is one more, but a constant of the program.
+fn measured_permutations(policy: Policy, run: &Run, proof: &[u8]) -> u64 {
+    use starkryoshka_merkle::quaternary::{leaves, parents};
+    use starkryoshka_transcript::poseidon2::permutations;
+    let _ = policy.transcript();
+    let count = || permutations() - leaves() - parents();
+    let before = count();
+    let _ = policy.transcript();
+    let description = count() - before;
+    let before = count();
+    assert_eq!(verify(policy, run.public, run.trace.program, proof), Ok(()));
+    count() - before - description - 1
+}
+
+#[test]
+fn transcript_cost_is_exact() {
+    let (program, _) = target();
+    let run = run_program(&program, &[]);
+    for row_log in [run.trace.layout.row_log, 11, 12] {
+        let policy = Policy::insecure_test_only(row_log);
+        let trace = compile(&run.execution, row_log);
+        let proof = trace.and_then(|t| prove(policy, run.public, &t).ok());
+        assert_eq!(
+            measured_permutations(policy, &run, &proof.unwrap_or_default()),
+            transcript_permutations(policy) as u64
+        );
+    }
+    // `soundcalc/tests/test_rvm.py` pins the same counts.
+    let production = [
+        (Policy::ADAPTER_N24, 236),
+        (Policy::SHRINK_N20, 199),
+        (Policy::CORE_SHRINK_N19, 163),
+    ];
+    for (policy, count) in production {
+        assert_eq!(transcript_permutations(policy), count);
+    }
+}
+
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -991,7 +1049,10 @@ fn core_shrink_production_proof() {
     assert!(trace.is_some());
     let Some(trace) = trace else { return };
     let proof = prove(policy, run.public, &trace).unwrap_or_default();
-    assert_eq!(verify(policy, run.public, trace.program, &proof), Ok(()));
+    assert_eq!(
+        measured_permutations(policy, &run, &proof),
+        transcript_permutations(policy) as u64
+    );
     let mut bad = proof;
     bad[200] ^= 1;
     assert!(verify(policy, run.public, trace.program, &bad).is_err());

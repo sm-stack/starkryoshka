@@ -71,6 +71,11 @@ impl Policy {
         row_log: 13,
         production: true,
     };
+    /// Shrink machine between the adapter and the core, `2^14` rows.
+    pub const SHRINK_N20: Self = Self {
+        row_log: 14,
+        production: true,
+    };
     /// Adapter machine, `2^18` rows.
     pub const ADAPTER_N24: Self = Self {
         row_log: 18,
@@ -104,7 +109,8 @@ impl Policy {
         );
         let (log_inv_rate, folds, shrink, queries, work): Schedule =
             match (self.production, self.row_log) {
-                (true, 13) => (11, &[4; 3], &[2, 2, 1], &[23, 18, 15], &[26, 24, 22]),
+                (true, 13) => (11, &[4; 3], &[2, 2, 1], &[21, 17, 15], &[26; 3]),
+                (true, 14) => (10, &[4; 3], &[2, 2, 1], &[23, 19, 16], &[26; 3]),
                 (true, 18) => (
                     8,
                     &[4; 4],
@@ -153,7 +159,7 @@ impl Policy {
         })
     }
     /// The transcript has no labels, so its initial state binds the script.
-    fn transcript(self) -> Result<StageATranscript> {
+    pub(crate) fn transcript(self) -> Result<StageATranscript> {
         let p = self.schedule()?;
         let shape = [COLS, NEXT_COLS, DEGREE, PUBLIC_WORDS].map(|x| (x as u64).to_be_bytes());
         Ok(StageATranscript::new(StageATranscript::description(&[

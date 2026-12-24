@@ -1,11 +1,13 @@
 """Starkryoshka v2 Field-Native Recursion VM (RVM) 128-bit BCHKS25 JBR soundness analysis.
 
-Models the permanent three-layer wrapper chain:
-1. Step 1 (Adapter RVM, extensible): 64-col multiplexed AIR + LogUp Bus + pluggable precompiles
-   (e.g. GF(2^64) 32-query/row chip for leanVM Case A), 2-tree batched 4-ary Poseidon2 WHIR.
-2. Step 2 (Core Shrink RVM, immutable n19 = 8,192 x 64): CPU + LogUp RAM + ROM + Poseidon2 +
-   WHIR Coset-Fold, 2-tree batched 4-ary Poseidon2 WHIR (k=[4,4,4], 1,309 Poseidon2 perms).
-3. Step 3 (Immutable Stage B n18 = 4,096 x 64): 1-tree Keccak-256 WHIR -> Immutable Tarn L1.
+Models the wrapper chain:
+1. Step 1 (Adapter RVM, extensible, n24): 64-col multiplexed AIR + LogUp bus, 2-tree 4-ary
+   Poseidon2 WHIR.
+2. Intermediate shrink (n20): the same machine and program shape at 2^14 rows.
+3. Core shrink (immutable, n19): the same machine at 2^13 rows.
+4. Immutable Stage B (n18): 1-tree Keccak-256 WHIR, verified by the immutable Tarn L1 contract.
+
+Permutation counts are exact. The Rust test `transcript_cost_is_exact` measures them on real proofs.
 """
 
 import math
@@ -42,7 +44,7 @@ class RvmLayerSpec:
     profile: Profile
 
 
-# Step 1: Adapter RVM (n24 = 2^18 x 64, 2-tree main+aux, 135.64b JBR)
+# Step 1: Adapter RVM (n24 = 2^18 x 64, 2-tree main+aux)
 STEP1_ADAPTER_N24 = RvmLayerSpec(
     name="rvm_step1_n24",
     row_log=18,
@@ -60,25 +62,44 @@ STEP1_ADAPTER_N24 = RvmLayerSpec(
     ),
 )
 
-# Step 2: Immutable Core Shrink RVM (n19 = 8,192 x 64, 2-tree main+aux, k=[4,4,4], 131.19b JBR)
-STEP2_SHRINK_N19 = RvmLayerSpec(
-    name="rvm_step2_shrink_n19",
-    row_log=13,
+# Intermediate shrink (n20 = 2^14 x 64). Step 1 costs more rows than the core machine has.
+SHRINK_N20 = RvmLayerSpec(
+    name="rvm_shrink_n20",
+    row_log=14,
     trees_r0=2,
     profile=Profile(
-        log_degree=19,
-        log_inv_rate=11,
-        explicit_m=4,
+        log_degree=20,
+        log_inv_rate=10,
+        explicit_m=3,
         folding_factors=[4, 4, 4],
         domain_shrink=[2, 2, 1],
-        num_queries=[23, 18, 15],
-        grinding_bits_queries=[26, 24, 22],
+        num_queries=[23, 19, 16],
+        grinding_bits_queries=[26, 26, 26],
         hash_size_bits=256,
         insecure_test_only=False,
     ),
 )
 
-# Step 3: Immutable Stage B n18 (4,096 x 64, 1-tree Keccak-256) — CPU (b0=10) and GPU (b0=12)
+# Immutable core shrink (n19 = 8,192 x 64). The queries balance the rounds, so that the
+# exact permutation count fits Stage B.
+CORE_SHRINK_N19 = RvmLayerSpec(
+    name="rvm_core_shrink_n19",
+    row_log=13,
+    trees_r0=2,
+    profile=Profile(
+        log_degree=19,
+        log_inv_rate=11,
+        explicit_m=3,
+        folding_factors=[4, 4, 4],
+        domain_shrink=[2, 2, 1],
+        num_queries=[21, 17, 15],
+        grinding_bits_queries=[26, 26, 26],
+        hash_size_bits=256,
+        insecure_test_only=False,
+    ),
+)
+
+# Immutable Stage B n18 (4,096 x 64, 1-tree Keccak-256) — CPU (b0=10) and GPU (b0=12)
 STAGE_B_N18_CPU = Profile(
     log_degree=18,
     log_inv_rate=10,
@@ -104,37 +125,55 @@ STAGE_B_N18_GPU = Profile(
 )
 
 
-def verifier_cost_in_next_stage(spec: RvmLayerSpec) -> tuple[int, int]:
-    """Return `(poseidon2_perms, next_stage_rows)` to verify `spec` inside a 64-col Goldilocks stage."""
+def transcript_permutations(spec: RvmLayerSpec) -> int:
+    """Permutations of the verifier's transcript, without the constant protocol description."""
+    p = spec.profile
+    n, rounds = p.log_degree, len(p.folding_factors)
+
+    def blocks(elements: int) -> int:
+        return -(-3 * elements // 12)
+
+    def extra(draws: int) -> int:
+        """Empty blocks for draws past the four that follow every message."""
+        return -(-draws // 4) - 1
+
+    # Statement, two roots, zerocheck and openings.
+    piop = 3 + 2 + extra(1 + spec.row_log) + spec.row_log * blocks(RVM_DEGREE)
+    piop += spec.trees_r0 * blocks(RVM_OPENINGS)
+    # Claimed values, folds, roots with their samples, final polynomial.
+    whir = 2 + n + 2 * (rounds - 1) + blocks(1 << (n - sum(p.folding_factors)))
+    # Work, positions and answers.
+    whir += sum(1 + extra(1 + q) + blocks(q) for q in p.num_queries)
+    return piop + whir
+
+
+def merkle_permutations(spec: RvmLayerSpec) -> int:
+    """Permutations of all authentication paths, hashed separately for every query."""
     p = spec.profile
     dom = p.log_degree + p.log_inv_rate
-    heights: list[int] = []
-    for k, sh in zip(p.folding_factors, p.domain_shrink):
-        h = dom - k
-        if h % 2 != 0:
+    total = 0
+    for i, (k, sh, q) in enumerate(zip(p.folding_factors, p.domain_shrink, p.num_queries)):
+        if (dom - k) % 2 != 0:
             raise ValueError("4-ary algebraic Merkle height must be even")
-        heights.append(h)
+        lanes, trees = ((1 << k), spec.trees_r0) if i == 0 else (3 << k, 1)
+        total += trees * q * (-(-lanes // 12) + (dom - k) // 2)
         dom -= sh
-    leaf_blocks = [((1 << p.folding_factors[0]) + 11) // 12] + [
-        (3 * (1 << k) + 11) // 12 for k in p.folding_factors[1:]
-    ]
-    p_r0 = spec.trees_r0 * p.num_queries[0] * (leaf_blocks[0] + heights[0] // 2)
-    p_rest = sum(
-        q * (lb + h // 2)
-        for q, lb, h in zip(p.num_queries[1:], leaf_blocks[1:], heights[1:])
-    )
-    nt = 80 + 2 * spec.row_log
-    perms = nt + p_r0 + p_rest
-    fold_rows = sum(
-        q * (2 if i > 0 and k == 5 else 1)
-        for i, (q, k) in enumerate(zip(p.num_queries, p.folding_factors))
-    )
-    term_rows = sum(p.num_queries) + len(p.num_queries)
-    return perms, 3 * perms + fold_rows + term_rows
+    return total
+
+
+def verifier_permutations(spec: RvmLayerSpec) -> int:
+    """All Poseidon2 permutations needed to verify `spec` in a circuit."""
+    return transcript_permutations(spec) + merkle_permutations(spec)
+
+
+def stage_b_rows(spec: RvmLayerSpec) -> int:
+    """Stage B rows: three per permutation and a pair per query and work check."""
+    p = spec.profile
+    return 3 * verifier_permutations(spec) + 2 * (sum(p.num_queries) + len(p.num_queries))
 
 
 def analyze_rvm_layer(spec: RvmLayerSpec) -> Analysis:
-    """Analyze a Goldilocks^3 RVM layer (Step 1 or Step 2) under BCHKS25 JBR."""
+    """Analyze a Goldilocks^3 RVM layer under BCHKS25 JBR."""
     verify_field()
     poseidon2.verify()
     p = spec.profile
@@ -206,13 +245,12 @@ def analyze_stage_b_n18(p: Profile) -> Analysis:
 
 @dataclass(frozen=True)
 class RvmComposition:
-    """Composed soundness and row-budget certification for Starkryoshka v2."""
+    """Composed soundness and Stage B budget of the whole wrapper chain."""
 
-    step1: Analysis
-    step2: Analysis
+    layers: tuple[Analysis, ...]
     stage_b: Analysis
-    step2_perms_in_b: int
-    step2_rows_in_b: int
+    stage_b_permutations: int
+    stage_b_rows: int
     wrapper_union: Fraction
     e2e_union_with_130b_inner: Fraction
 
@@ -225,31 +263,36 @@ class RvmComposition:
         return -math.log2(self.e2e_union_with_130b_inner)
 
 
+RVM_CHAIN = (STEP1_ADAPTER_N24, SHRINK_N20, CORE_SHRINK_N19)
+
+
 def compose_rvm(*, gpu: bool = False) -> RvmComposition:
-    """Compose Step 1 (n24) -> Step 2 Shrink (n19) -> Immutable Stage B (n18)."""
-    s1 = analyze_rvm_layer(STEP1_ADAPTER_N24)
-    s2 = analyze_rvm_layer(STEP2_SHRINK_N19)
+    """Compose adapter (n24) -> shrink (n20) -> core shrink (n19) -> immutable Stage B (n18)."""
+    layers = tuple(analyze_rvm_layer(spec) for spec in RVM_CHAIN)
     sb = analyze_stage_b_n18(STAGE_B_N18_GPU if gpu else STAGE_B_N18_CPU)
 
-    perms_b, rows_b = verifier_cost_in_next_stage(STEP2_SHRINK_N19)
-    if rows_b > STAGE_B_N18_ROWS:
-        raise ValueError(f"Step 2 shrink exceeds Stage B n18 rows: {rows_b} > {STAGE_B_N18_ROWS}")
+    # Permutations alone must leave rows for the rest of the verifier.
+    for inner, outer in zip(RVM_CHAIN, RVM_CHAIN[1:]):
+        if 3 * verifier_permutations(inner) >= 1 << outer.row_log:
+            raise ValueError(f"{inner.name} does not fit {outer.name}")
+    rows = stage_b_rows(CORE_SHRINK_N19)
+    if rows > STAGE_B_N18_ROWS:
+        raise ValueError(f"core shrink exceeds Stage B n18 rows: {rows} > {STAGE_B_N18_ROWS}")
 
-    wrapper_union = s1.union + s2.union + sb.union
+    wrapper_union = sum((a.union for a in layers), sb.union)
     if wrapper_union > LIMIT:
-        raise ValueError("3-way RVM wrapper union below 128 bits")
+        raise ValueError("RVM wrapper union below 128 bits")
 
     inner = Fraction(1, 1 << 130) * leanvm.case_a_work_inflation()
     e2e = wrapper_union + inner
     if e2e > LIMIT:
-        raise ValueError("4-way RVM E2E union below 128 bits")
+        raise ValueError("RVM end-to-end union below 128 bits")
 
     return RvmComposition(
-        step1=s1,
-        step2=s2,
+        layers=layers,
         stage_b=sb,
-        step2_perms_in_b=perms_b,
-        step2_rows_in_b=rows_b,
+        stage_b_permutations=verifier_permutations(CORE_SHRINK_N19),
+        stage_b_rows=rows,
         wrapper_union=wrapper_union,
         e2e_union_with_130b_inner=e2e,
     )

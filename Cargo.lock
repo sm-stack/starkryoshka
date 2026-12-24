@@ -292,6 +292,7 @@ dependencies = [
  "starkryoshka-adapter-common",
  "starkryoshka-circuit-dsl",
  "starkryoshka-field",
+ "starkryoshka-merkle",
  "starkryoshka-transcript",
  "starkryoshka-whir",
 ]

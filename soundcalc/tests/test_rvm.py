@@ -1,4 +1,4 @@
-"""Tests for Starkryoshka v2 Field-Native Recursion VM 4-way 128-bit BCHKS25 JBR soundness."""
+"""Tests for the composed soundness and exact verifier cost of the recursion VM chain."""
 
 from dataclasses import replace
 
@@ -7,40 +7,53 @@ from soundcalc_wrapper import rvm
 from soundcalc_wrapper.profiles import LIMIT
 
 
-def test_rvm_4way_composition_cpu_and_gpu():
-    cpu = rvm.compose_rvm(gpu=False)
-    assert cpu.wrapper_union <= LIMIT
-    assert cpu.e2e_union_with_130b_inner <= LIMIT
-    assert cpu.wrapper_bits >= 128.80
-    assert cpu.e2e_bits >= 128.25
-    assert cpu.step2_perms_in_b == 1309
-    assert cpu.step2_rows_in_b == 4042
-    assert cpu.step2_rows_in_b <= rvm.STAGE_B_N18_ROWS
-
-    gpu = rvm.compose_rvm(gpu=True)
-    assert gpu.wrapper_union <= LIMIT
-    assert gpu.e2e_union_with_130b_inner <= LIMIT
-    assert gpu.wrapper_bits >= 128.45
-    assert gpu.e2e_bits >= 128.00
+@pytest.mark.parametrize(("gpu", "wrapper", "e2e"), [(False, 128.87, 128.33), (True, 128.53, 128.08)])
+def test_chain_is_128_bit_secure(gpu, wrapper, e2e):
+    chain = rvm.compose_rvm(gpu=gpu)
+    assert len(chain.layers) == 3
+    assert chain.wrapper_union < chain.e2e_union_with_130b_inner <= LIMIT
+    assert chain.wrapper_bits >= wrapper
+    assert chain.e2e_bits >= e2e
+    # Every layer is charged.
+    total = sum(a.union for a in chain.layers) + chain.stage_b.union
+    assert chain.wrapper_union == total
 
 
-def test_step1_fits_core_shrink_n19():
-    perms, rows = rvm.verifier_cost_in_next_stage(rvm.STEP1_ADAPTER_N24)
-    assert perms == 2204
-    assert rows < 8192  # Leaves ~1,300+ rows for CPU + Coset-Fold in 8,192-row Shrink VM
+@pytest.mark.parametrize(
+    ("spec", "transcript", "merkle"),
+    [
+        (rvm.STEP1_ADAPTER_N24, 236, 2088),
+        (rvm.SHRINK_N20, 199, 1234),
+        (rvm.CORE_SHRINK_N19, 163, 1127),
+    ],
+)
+def test_verifier_permutations(spec, transcript, merkle):
+    # `transcript_cost_is_exact` in crates/rvm pins the same transcript counts on real proofs.
+    assert rvm.transcript_permutations(spec) == transcript
+    assert rvm.merkle_permutations(spec) == merkle
 
 
-def test_rvm_rejects_invalid_layer_specs():
-    bad_k = replace(
-        rvm.STEP2_SHRINK_N19,
-        profile=replace(rvm.STEP2_SHRINK_N19.profile, folding_factors=[6, 6]),
+def test_core_shrink_fits_stage_b():
+    chain = rvm.compose_rvm()
+    assert chain.stage_b_permutations == 1290
+    assert chain.stage_b_rows == 3982 <= rvm.STAGE_B_N18_ROWS
+
+
+def test_first_core_schedule_overflows_stage_b():
+    # The first draft of this schedule relied on an estimate of 106 transcript permutations.
+    profile = replace(
+        rvm.CORE_SHRINK_N19.profile,
+        explicit_m=4,
+        num_queries=[23, 18, 15],
+        grinding_bits_queries=[26, 24, 22],
     )
-    with pytest.raises(ValueError):
-        rvm.analyze_rvm_layer(bad_k)
+    draft = replace(rvm.CORE_SHRINK_N19, profile=profile)
+    assert rvm.transcript_permutations(draft) == 163
+    assert 3 * rvm.verifier_permutations(draft) > rvm.STAGE_B_N18_ROWS
 
-    bad_odd = replace(
-        rvm.STEP2_SHRINK_N19,
-        profile=replace(rvm.STEP2_SHRINK_N19.profile, folding_factors=[5, 4, 4]),
-    )
+
+@pytest.mark.parametrize("folds", [[6, 6], [5, 4, 4]])
+def test_rejects_invalid_layer_specs(folds):
+    profile = replace(rvm.CORE_SHRINK_N19.profile, folding_factors=folds)
     with pytest.raises(ValueError):
-        rvm.analyze_rvm_layer(bad_odd)
+        rvm.analyze_rvm_layer(replace(rvm.CORE_SHRINK_N19, profile=profile))

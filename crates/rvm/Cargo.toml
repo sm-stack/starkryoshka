@@ -24,5 +24,9 @@ starkryoshka-field.workspace = true
 starkryoshka-transcript.workspace = true
 starkryoshka-whir.workspace = true
 
+[dev-dependencies]
+starkryoshka-merkle = { workspace = true, features = ["metrics"] }
+starkryoshka-transcript = { workspace = true, features = ["metrics"] }
+
 [lints]
 workspace = true
