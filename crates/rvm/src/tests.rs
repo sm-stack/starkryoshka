@@ -1217,8 +1217,8 @@ fn transcript_cost_is_exact() {
     }
     // `soundcalc/tests/test_rvm.py` pins the same counts.
     for (policy, count) in [
-        (Policy::ADAPTER_N24, 228),
-        (Policy::SHRINK_N20, 191),
+        (Policy::ADAPTER_N24, 254),
+        (Policy::SHRINK_N20, 199),
         (Policy::CORE_SHRINK_N19, 155),
     ] {
         assert_eq!(transcript_permutations(policy), count);
@@ -1258,9 +1258,9 @@ fn core_shrink_machine_is_fixed() {
     // Occupied rows, before the padding of the first.
     let mut blank = ProofReader::blank();
     let (_, circuit) = ok(shrink(&adapter_key(), statement(), &mut blank));
-    assert_eq!(some(circuit.finish(14)).layout.used_rows(), 10_700);
-    assert_eq!(Layout::SHRINK_N20.used_rows(), 15_116);
-    assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 7_263);
+    assert_eq!(some(circuit.finish(14)).layout.used_rows(), 14_125);
+    assert_eq!(Layout::SHRINK_N20.used_rows(), 16_373);
+    assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 8_083);
 }
 
 /// Production proofs of the chain `n24 -> n20 -> n19`. Regenerate them with
@@ -1338,5 +1338,54 @@ fn regenerate_production_chain() {
             let inner = Proof { key, public, bytes };
             (key, public, trace) = wrap(policy, &inner);
         }
+    }
+}
+
+/// Rows of the verifier of each schedule in the file `RVM_SCHEDULES`, one
+/// per line: `n b0 m | k.. | d.. | q.. | w..`. Only soundcalc reads `m`.
+#[test]
+#[ignore = "a measurement tool"]
+fn measure_schedules() {
+    let path = ok(std::env::var("RVM_SCHEDULES"));
+    let text = ok(std::fs::read_to_string(path));
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let parts: Vec<Vec<u32>> = line
+            .split('|')
+            .map(|p| p.split_whitespace().map(|x| ok(x.parse())).collect())
+            .collect();
+        let leak = |v: &[u32]| -> &'static [u8] {
+            let bytes: Vec<u8> = v.iter().map(|&x| ok(u8::try_from(x))).collect();
+            alloc::boxed::Box::leak(bytes.into_boxed_slice())
+        };
+        let [n, b0] = [parts[0][0], parts[0][1]];
+        let rounds = parts[1].len();
+        let schedule = WhirParams {
+            log_degree: n,
+            log_inv_rate: b0,
+            folding_factors: leak(&parts[1]),
+            domain_shrink: leak(&parts[2]),
+            num_queries: leak(&parts[3]),
+            grinding_bits_queries: leak(&parts[4]),
+            num_ood_samples: leak(&vec![1; rounds - 1]),
+            ..ok(Policy::SHRINK_N20.schedule())
+        };
+        let layout = if n == 24 {
+            adapter().layout
+        } else {
+            Layout::SHRINK_N20
+        };
+        let words = ok(public_words(statement()));
+        let mut c = Circuit::new(words);
+        crate::recursion::verify(
+            &mut c,
+            layout,
+            &schedule,
+            [Fp::ZERO; 4],
+            ([Fp::ZERO; 4], words),
+            &mut ProofReader::blank(),
+        );
+        // The shrink adds one compression and a few equalities.
+        let rows = c.finish(13).map_or(0, |f| f.layout.used_rows());
+        std::println!("{line} => {rows}");
     }
 }

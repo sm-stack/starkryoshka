@@ -159,7 +159,7 @@ fn invalid_schedules() {
             ..good
         },
         WhirParams {
-            num_queries: &[33, 2],
+            num_queries: &[65, 2],
             ..good
         },
         WhirParams {

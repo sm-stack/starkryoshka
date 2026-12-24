@@ -7,7 +7,7 @@ from soundcalc_wrapper import rvm
 from soundcalc_wrapper.profiles import LIMIT
 
 
-@pytest.mark.parametrize(("gpu", "wrapper", "e2e"), [(False, 128.87, 128.33), (True, 128.53, 128.08)])
+@pytest.mark.parametrize(("gpu", "wrapper", "e2e"), [(False, 128.83, 128.29), (True, 128.49, 128.05)])
 def test_chain_is_128_bit_secure(gpu, wrapper, e2e):
     chain = rvm.compose_rvm(gpu=gpu)
     assert len(chain.layers) == 3
@@ -22,8 +22,8 @@ def test_chain_is_128_bit_secure(gpu, wrapper, e2e):
 @pytest.mark.parametrize(
     ("spec", "transcript", "merkle"),
     [
-        (rvm.STEP1_ADAPTER_N24, 228, 2088),
-        (rvm.SHRINK_N20, 191, 1234),
+        (rvm.STEP1_ADAPTER_N24, 254, 2941),
+        (rvm.SHRINK_N20, 199, 1437),
         (rvm.CORE_SHRINK_N19, 155, 1127),
     ],
 )

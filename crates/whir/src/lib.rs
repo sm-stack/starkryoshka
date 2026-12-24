@@ -26,7 +26,7 @@ use starkryoshka_merkle::MerkleError;
 use starkryoshka_transcript::{Digest, Hasher, TranscriptError, protocol::Coins};
 use suite::Backend;
 
-const MAX_Q: usize = 32;
+const MAX_Q: usize = 64;
 const MAX_M: usize = 4;
 const MAX_N: usize = 24;
 const MAX_BLOCK: usize = 32;

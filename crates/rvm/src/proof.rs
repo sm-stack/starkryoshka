@@ -112,13 +112,13 @@ impl Policy {
         let (log_inv_rate, folds, shrink, queries, work): Schedule =
             match (self.production, self.row_log) {
                 (true, 13) => (11, &[4; 3], &[2, 2, 1], &[21, 17, 15], &[26; 3]),
-                (true, 14) => (10, &[4; 3], &[2, 2, 1], &[23, 19, 16], &[26; 3]),
+                (true, 14) => (8, &[4; 3], &[2, 2, 1], &[29, 23, 20], &[24, 22, 20]),
                 (true, 18) => (
-                    8,
+                    4,
                     &[4; 4],
                     &[2, 2, 2, 1],
-                    &[32, 26, 22, 18],
-                    &[22, 18, 16, 16],
+                    &[58, 39, 30, 24],
+                    &[24, 24, 22, 20],
                 ),
                 // Quaternary trees need an even height, and the digit rows of
                 // a recursive verifier need eight levels.
@@ -169,24 +169,24 @@ impl Key {
         policy: Policy::CORE_SHRINK_N19,
         layout: Layout {
             row_log: 13,
-            hash: 445,
-            transcript: 192,
-            chain: 1236,
-            base_folds: 23,
-            ext_folds: 36,
-            digits: 61,
-            equality: 104,
-            dots: 475,
+            hash: 472,
+            transcript: 200,
+            chain: 1439,
+            base_folds: 29,
+            ext_folds: 44,
+            digits: 75,
+            equality: 128,
+            dots: 481,
             sboxes: 38,
-            gates: 475,
+            gates: 484,
             constants: 16,
-            memory: 370,
+            memory: 395,
         },
         program: [
-            Fp::from_u64(11_537_348_412_964_738_337),
-            Fp::from_u64(4_107_001_434_521_300_103),
-            Fp::from_u64(8_648_536_560_348_322_192),
-            Fp::from_u64(13_072_842_071_869_993_757),
+            Fp::from_u64(16_845_064_282_171_655_817),
+            Fp::from_u64(15_772_236_519_494_257_250),
+            Fp::from_u64(416_730_735_348_687_356),
+            Fp::from_u64(17_155_344_339_724_800_865),
         ],
     };
 

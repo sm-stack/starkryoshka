@@ -230,23 +230,24 @@ pub struct Layout {
 
 impl Layout {
     /// Every machine that verifies an adapter proof. The spare rows leave room
-    /// for an adapter relation about three times the size of [`crate::air`].
-    /// The core shrink machine has this layout as a constant, so it does not
-    /// change with the adapter.
+    /// for an adapter relation: past the verifier of the production adapter
+    /// schedule, about 340 dot, 34 seventh power, 349 gate and 590 memory
+    /// rows. The core shrink machine has this layout as a constant, so it
+    /// does not change with the adapter.
     pub const SHRINK_N20: Self = Self {
         row_log: 14,
-        hash: 1104,
-        transcript: 288,
-        chain: 2160,
-        base_folds: 32,
-        ext_folds: 72,
-        digits: 104,
-        equality: 224,
-        dots: 1200,
-        sboxes: 120,
-        gates: 1200,
-        constants: 64,
-        memory: 1400,
+        hash: 931,
+        transcript: 264,
+        chain: 2976,
+        base_folds: 60,
+        ext_folds: 96,
+        digits: 160,
+        equality: 352,
+        dots: 840,
+        sboxes: 72,
+        gates: 961,
+        constants: 24,
+        memory: 1160,
     };
     /// Trace height.
     #[must_use]
