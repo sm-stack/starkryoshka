@@ -59,13 +59,13 @@ library WrapperParams {
     bytes internal constant N20_GRINDING_BITS_QUERIES = hex"1a1818";
     bytes internal constant N20_NUM_OOD_SAMPLES = hex"0101";
 
-    uint32 internal constant B_LOG_DEGREE = 17;
-    uint32 internal constant B_LOG_INV_RATE = 12;
-    bytes internal constant B_FOLDS = hex"0504";
-    bytes internal constant B_SHRINK = hex"0101";
-    bytes internal constant B_QUERIES = hex"120e";
-    bytes internal constant B_WORK = hex"1a18";
-    bytes internal constant B_OODS = hex"01";
+    uint32 internal constant BEEP_LOG_DEGREE = 17;
+    bytes internal constant BEEP_FOLDS = hex"0505";
+    bytes internal constant BEEP_DOMAIN_LOG = hex"1615";
+    bytes internal constant BEEP_QUERIES = hex"0b08";
+    bytes internal constant BEEP_WORK = hex"1c18";
+    uint32 internal constant BEEP_DEEP = 3;
+    uint32 internal constant BEEP_LIST_LOG = 44;
     bytes internal constant A_NONZK = hex"000000040000000b000000021510000000021210";
     bytes internal constant A_ZK = hex"000000040000000c00000002130e000000021616";
 }

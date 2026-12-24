@@ -73,8 +73,7 @@ contract StageBNegativeTest is StageBFixture {
         }
         // A coefficient equal to P in the publics, y0, a zerocheck message, an opening and
         // the first BEEP message.
-        uint256[5] memory words =
-            [uint256(32 + 24 * 5), 32 + publics + 24 * 50, zero + 24 * 7, zero + 24 * 120, body];
+        uint256[5] memory words = [uint256(32 + 24 * 5), 32 + publics + 24 * 50, zero + 24 * 7, zero + 24 * 120, body];
         for (uint256 i; i < words.length; ++i) {
             bytes memory mutated = bytes.concat(proof);
             for (uint256 j; j < 8; ++j) {

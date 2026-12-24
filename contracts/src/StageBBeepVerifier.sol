@@ -222,11 +222,14 @@ contract StageBBeepVerifier {
 
     /// @notice Verify the opening for the claim `<W, T> = claim` and return the
     /// part of the final claim that the caller's folded weights must match.
-    function replay(bytes32 t, bytes32 root, uint256[3] calldata z0, bytes calldata y0, uint256 claim, bytes calldata proof)
-        external
-        pure
-        returns (uint256 residual, uint256[] memory coins, uint256[] memory poly)
-    {
+    function replay(
+        bytes32 t,
+        bytes32 root,
+        uint256[3] calldata z0,
+        bytes calldata y0,
+        uint256 claim,
+        bytes calldata proof
+    ) external pure returns (uint256 residual, uint256[] memory coins, uint256[] memory poly) {
         Run memory run;
         run.t = t;
         run.claim = claim;

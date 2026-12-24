@@ -107,12 +107,19 @@ four-way Merkle trees and DirectEval. Stage B proves a
 Stage A verifier. It has 2,048 rows of 64 base columns at n17, 252
 constraints of degree at most eight, and one Keccak witness tree. The
 Stage A challenges are public values, so every link between rows is a
-linear claim. One direct WHIR functional batches the claims with the 89
-row openings. This removes the compiled projection and all of its data
+linear claim. One batched functional covers the claims and the 89 row
+openings. This removes the compiled projection and all of its data
 pages. Rust, `#![no_std]` Wasm, the Solidity reference and the formally
 verified Tarn bundle verify both production policies. Stage B always
-uses public mode. Its [WHIR opening](docs/phase0-spec.md#stage-b-opening-and-transport)
-uses $b_0=12$, folds 5 and 4, 18 and 14 queries and 26 and 24 bits of work.
+uses public mode. Its opening is now
+[BEEP](docs/phase0-spec.md#stage-b-opening-and-transport), a row-matrix
+Reed–Solomon commitment on public random domains of $2^{22}$ and
+$2^{21}$ points with row out-of-domain sampling, folds 5 and 5, a
+128-coefficient final polynomial, 11 and 8 queries and 28 and 24 bits
+of work. Its soundness is
+[conditional](#beep-stage-b-conditional-soundness) on list decoding of
+the random codes beyond Johnson. The G3 table below is the WHIR release
+before that change.
 
 The table compares the archived Proth191 S3 release at `b66be7f` with G3.
 Both use the production schedules. Gas figures use the checked-in proofs.
@@ -144,11 +151,51 @@ slower, and the Solidity reference costs 30.4% and 31.4% more gas. The
 reference uses generic loops and serves as the differential oracle.
 The Zk proof time and RSS are single runs with fresh masks.
 
+### BEEP Stage B (conditional soundness)
+
+Stage B replaces its WHIR opening with BEEP. The
+[Lean proof](tarn/stage-b/soundness/BeepSoundness.lean) bounds the
+Stage B error by $2^{-130.32}$ and the composed error by $2^{-128.96}$
+(NonZk) and $2^{-129.02}$ (Zk) **under one explicit hypothesis**
+`h_ld`. That hypothesis is a theorem parameter, not an axiom, and it is
+not proved: the random RS codes on $D_0$ and $D_1$ have at most $2^{44}$
+codewords at agreement $1.5\rho$ for every interleaving of up to 32 rows.
+Everything above it, including DEEP, folding, the PIOP, the queries with
+work and the union with Stage A, is kernel-checked in Lean 4.36.0 with
+only `propext`, `Classical.choice` and `Quot.sound`. The Tarn core stays
+on `[propext, Quot.sound]`. Before is the G3 WHIR release; after is
+BEEP on the same Stage A proofs (M4 Pro, 12 threads for proving).
+
+| Metric | NonZk WHIR | NonZk BEEP | Zk WHIR | Zk BEEP |
+| --- | ---: | ---: | ---: | ---: |
+| L1 proof B | 41,552 | 33,288 | 42,200 | 33,712 |
+| Composed bits | 128.555081 | 128.960110 † | 128.603618 | 129.024736 † |
+| Stage B prove s | 7.016 | 8.587 | 5.982 | 7.243 |
+| Stage B peak RSS B | 859,701,248 | 534,069,248 | 860,274,688 | 534,069,248 |
+| Rust verification ms | 0.794 | 0.692 | 0.921 | 0.816 |
+| Tarn core execution gas, revm | 3,452,830 | 2,901,928 | 3,687,745 | 3,135,412 |
+| Tarn Foundry verify gas | 3,495,908 | 2,934,792 | 3,731,679 | 3,168,752 |
+| Tarn Osaka receipt gas | 4,151,548 | 3,466,395 | 4,397,322 | 3,706,535 |
+| Solidity Foundry verify gas | 11,790,174 | 13,237,466 | 12,978,735 | 14,435,348 |
+| Solidity Osaka receipt gas | 12,473,294 | 13,792,623 | 13,671,857 | 14,996,987 |
+| Transaction bytes | 41,732 | 33,476 | 42,372 | 33,892 |
+| Glamsterdam floor at 64 gas/B | 2,691,848 | 2,163,464 | 2,732,808 | 2,190,088 |
+| Tarn standalone deployment gas | 13,886,042 | 12,962,715 | 13,886,054 | 12,962,727 |
+
+† Conditional on `h_ld`; the WHIR bounds are unconditional JBR bounds.
+
+The proofs shrink by 19.9% and 20.1%, the Tarn core gas by 16.0% and
+15.0% and the Tarn Osaka receipt by 16.5% and 15.7%. Stage B proving is
+22% and 21% slower, and the Solidity reference costs 12.3% and 11.2%
+more. The Tarn core stays above the 2.2–2.6M gas goal: the constraint
+and claim evaluation (about 1.0M gas) did not change, and the six
+extension-point evaluations of the final polynomial cost 205k.
+
 ### Verified Stage B EVM core
 
 The [Tarn project](tarn/stage-b) implements the complete G3 verification
 algorithm for both inner modes. Tarn splits it into a main contract of
-20,750 bytes and two satellites of 23,732 and 17,802 bytes at fixed
+23,150 bytes and two satellites of 13,912 and 20,960 bytes at fixed
 CREATE2 addresses. Deploy the bundle with the generated
 [deployment library](contracts/src/generated/tarn/StageBCoreDeploy.sol),
 then call [StageBTarnWrapperVerifier](contracts/src/StageBTarnWrapperVerifier.sol)

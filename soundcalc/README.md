@@ -58,6 +58,26 @@ production proofs are 41,552 bytes in NonZk and 42,200 in Zk.
 | B GPU | 13 | 2 | 16,12 | 34,32 | 129.518354 | 128.593717 / 128.643594 | 39265–39337 / 39984–40056 |
 | B GPU | 14 | 1 | 15,12 | 34,32 | 129.817216 | 128.743430 / 128.798867 | 39274–39346 / 39952–40024 |
 
+The B rows are the WHIR Stage B schedules of the G3 release, kept for
+comparison. Production Stage B is now BEEP.
+
+### BEEP Stage B
+
+[`beep.py`](soundcalc_wrapper/beep.py) reads the constants of
+`tarn/stage-b/src/Params.lean` and recomputes `epsStageB` of the Lean
+proof term by term, so codegen cannot drift from the kernel-checked
+bound. The bound is conditional on the list-decoding hypothesis `h_ld`
+($L=2^{44}$ at agreement $1.5\rho$), which neither soundcalc nor Lean
+proves. Codegen emits the `BEEP_*` constants into `WrapperParams.sol`
+and refuses a schedule whose union with Stage A is below 128 bits.
+`tests/test_beep.py` checks the Lean bounds, that the Stage A constants
+in `BeepSoundness.lean` are soundcalc's exact unions, and that Rust and
+Solidity use the same schedule.
+
+| Domains | Folds | DEEP | Queries | Work | Stage B bits | Composed NonZk / Zk | Proof B |
+|---|---|---:|---|---|---:|---|---|
+| 2^22, 2^21 | 5, 5 | 3 | 11, 8 | 28, 24 | 130.318556 | 128.960110 / 129.024736 | 33,288 / 33,712 |
+
 ### Trace capacity
 
 `stages.layout` counts the rows of the narrow Stage B trace. Each

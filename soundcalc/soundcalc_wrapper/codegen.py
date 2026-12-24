@@ -5,8 +5,8 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from . import poseidon2, stages
-from .profiles import DEGREES, analyze, load_profiles, verify
+from . import beep, poseidon2, stages
+from .profiles import DEGREES, LIMIT, analyze, load_profiles, verify
 from .zk import zk_dof_requirement
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,22 +99,18 @@ def generate(check=False):
         [profiles[f"n{n}_128bit_jbr.json"] for n in DEGREES],
         test_only=profiles["fast_test_only.json"],
     )
-    modes, b = stages.profiles()
+    modes, _ = stages.profiles()
+    # Stage B is BEEP: the error is the Lean `epsStageB` under its explicit
+    # list-decoding hypothesis, composed with the exact Stage A union.
+    outer = beep.stage_b()
     for mode, profile in modes.items():
         inner = stages.stage_a(profile, mode == "Zk")
-        for candidate in [b, *stages.gpu_profiles()]:
-            stages.compose(inner, stages.stage_b(candidate, gpu=candidate != b))
-    outer = stages.stage_b(b).whir.config
+        if inner.union + outer.union > LIMIT:
+            raise ValueError(f"{mode} two-stage union below 128 bits")
     sol = outputs[SOLIDITY].removesuffix("}\n")
-    sol += f"""
-    uint32 internal constant B_LOG_DEGREE = {b.log_degree};
-    uint32 internal constant B_LOG_INV_RATE = {b.log_inv_rate};
-    bytes internal constant B_FOLDS = hex"{bytes(b.folding_factors).hex()}";
-    bytes internal constant B_SHRINK = hex"{bytes(b.domain_shrink).hex()}";
-    bytes internal constant B_QUERIES = hex"{bytes(b.num_queries).hex()}";
-    bytes internal constant B_WORK = hex"{bytes(b.grinding_bits_queries).hex()}";
-    bytes internal constant B_OODS = hex"{bytes(outer.num_ood_samples).hex()}";
-"""
+    sol += "\n"
+    for key, (stype, literal) in beep.sol_constants().items():
+        sol += f"    {stype} internal constant {key} = {literal};\n"
     for mode in stages.MODES:
         p = modes[mode]
         name = mode.upper()
