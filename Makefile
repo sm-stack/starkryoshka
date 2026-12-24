@@ -9,11 +9,13 @@ check:
 	cargo check -p starkryoshka-wrapper-core --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-gkr --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-whir --no-default-features --target wasm32-unknown-unknown
+	cargo check -p starkryoshka-rvm --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-wrapper-core --features prover
 
 test:
 	cargo test --workspace
 	cargo test --workspace --all-features
+	cargo test --release -p starkryoshka-rvm --all-features
 	cargo run -p starkryoshka-cli -- emit-phase1b-vectors --check
 	cargo run -p starkryoshka-cli --no-default-features -- verify-phase1b-vectors
 	cargo run -p starkryoshka-cli --no-default-features -- verify-whir

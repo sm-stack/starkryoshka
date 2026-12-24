@@ -7,6 +7,7 @@ members = [
     "crates/whir",
     "crates/gkr",
     "crates/circuit-dsl",
+    "crates/rvm",
     "crates/wrapper-core",
     "crates/adapters/common",
     "crates/adapters/zisk",
@@ -28,6 +29,7 @@ starkryoshka-merkle = { path = "crates/merkle", default-features = false }
 starkryoshka-whir = { path = "crates/whir", default-features = false }
 starkryoshka-gkr = { path = "crates/gkr", default-features = false }
 starkryoshka-circuit-dsl = { path = "crates/circuit-dsl" }
+starkryoshka-rvm = { path = "crates/rvm", default-features = false }
 starkryoshka-wrapper-core = { path = "crates/wrapper-core", default-features = false }
 starkryoshka-adapter-common = { path = "crates/adapters/common", default-features = false }
 starkryoshka-adapter-zisk = { path = "crates/adapters/zisk", default-features = false }

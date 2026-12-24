@@ -1,0 +1,28 @@
+[package]
+name = "starkryoshka-rvm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+alloc = ["starkryoshka-whir/alloc"]
+std = ["alloc", "starkryoshka-field/std", "starkryoshka-whir/std"]
+test-vectors = []
+prover = [
+    "std",
+    "dep:rayon",
+    "starkryoshka-whir/prover",
+    "starkryoshka-circuit-dsl/prover",
+]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }
+starkryoshka-adapter-common.workspace = true
+starkryoshka-circuit-dsl.workspace = true
+starkryoshka-field.workspace = true
+starkryoshka-transcript.workspace = true
+starkryoshka-whir.workspace = true
+
+[lints]
+workspace = true
