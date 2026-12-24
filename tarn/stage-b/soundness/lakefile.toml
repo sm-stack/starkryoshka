@@ -1,0 +1,19 @@
+name = "beep-soundness"
+defaultTargets = ["StageBParams", "Beep", "BeepSoundness"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
+# The pure parameter module shared with the Tarn verifier.
+[[lean_lib]]
+name = "StageBParams"
+srcDir = "../src"
+roots = ["Params"]
+
+[[lean_lib]]
+name = "Beep"
+
+[[lean_lib]]
+name = "BeepSoundness"
