@@ -15,7 +15,7 @@ mod verifier;
 pub use mode::sample_zk_mask;
 pub use mode::{BlindingError, WrapMode, ZkBlindingBudget, validate_zk_dof};
 #[cfg(feature = "prover")]
-pub use prover::{Committed, evaluate};
+pub use prover::{Committed, StagedSetup, evaluate};
 pub use suite::StageA;
 pub use verifier::{WhirVerifier, algebraic_inner};
 
@@ -213,7 +213,7 @@ impl WhirParams<'_> {
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3
             || self.hash_size_bits != 256
-            || (algebraic && self.batch_size != 1)
+            || (algebraic && self.frontier_depth != 0)
             || !matches!((self.batch_size, self.frontier_depth), (1 | 2, 0) | (2, 9))
         {
             return Err(Error::Params);
@@ -279,12 +279,10 @@ fn initialize<H: Backend>(
     p: WhirParams,
     s: Statement<H::Digest>,
     linear_setup: Option<Ef>,
-    direct: Option<Ef>,
+    direct: Option<(Ef, Ef)>,
 ) -> Result<Start<H>> {
     p.validate_suite(H::ALGEBRAIC)?;
-    if direct.is_some()
-        && (p.batch_size != 1 || p.zk() || s.linear.is_some() || s.claims.len() != 1)
-    {
+    if direct.is_some() && (p.zk() || s.linear.is_some() || s.claims.len() != 1) {
         return Err(Error::Params);
     }
     if linear_setup.is_some() != (p.batch_size == 2 && s.linear.is_some()) {
@@ -324,8 +322,13 @@ fn initialize<H: Backend>(
             }
         }
     }
-    if let Some(value) = direct {
+    if let Some((value, setup_value)) = direct {
         t.absorb_field(b"direct", 0, value)?;
+        if p.batch_size == 2 {
+            t.absorb_field(b"direct-setup", 0, setup_value)?;
+        } else if setup_value != Ef::ZERO {
+            return Err(Error::Claim);
+        }
     }
     let [alpha, beta] = if H::COMPACT {
         let mut coins = [Ef::ZERO; 2];
@@ -337,8 +340,12 @@ fn initialize<H: Backend>(
             t.challenge_field(b"beta", 0)?,
         ]
     };
-    let linear_value = s.linear.map_or(direct.unwrap_or_default(), |l| l.value)
-        + alpha * linear_setup.unwrap_or_default();
+    let linear_value = match (s.linear, direct) {
+        (Some(l), None) => l.value + alpha * linear_setup.unwrap_or_default(),
+        (None, Some((vw, vs))) => vw + alpha * vs,
+        (None, None) => Ef::ZERO,
+        (Some(_), Some(_)) => return Err(Error::Params),
+    };
     let claim = s.claims.iter().rev().fold(linear_value, |acc, c| {
         acc * beta + c.value + alpha * c.setup
     });

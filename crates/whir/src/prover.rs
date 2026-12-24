@@ -381,6 +381,40 @@ pub struct Committed<'a, H: Backend> {
     setup: Option<Oracle<H, Fp>>,
 }
 
+/// First committed base table of a two-round dual commitment (`batch_size == 2`, `NonZk`).
+///
+/// Allows committing the main table in round 1, deriving Fiat-Shamir challenges from its root,
+/// and attaching the auxiliary table in round 2 without re-committing the first table.
+pub struct StagedSetup<'a, H: Backend> {
+    params: WhirParams<'a>,
+    setup: Oracle<H, Fp>,
+}
+
+impl<'a, H: Backend> StagedSetup<'a, H> {
+    /// Merkle root of the committed first (`setup`) table.
+    #[must_use]
+    pub fn root(&self) -> H::Digest {
+        H::root(&self.setup.tree)
+    }
+
+    /// Commit the second (`witness`) table and combine both into a dual [`Committed`] handle.
+    ///
+    /// # Errors
+    /// Rejects invalid dimensions or tree construction failures.
+    pub fn attach_witness(self, witness: &[Fp]) -> Result<Committed<'a, H>> {
+        if witness.len() != 1 << self.params.log_degree {
+            return Err(Error::Params);
+        }
+        let storage = self.setup.storage;
+        let witness = Oracle::new(self.params, 0, 0, witness.to_vec(), storage)?;
+        Ok(Committed {
+            params: self.params,
+            witness,
+            setup: Some(self.setup),
+        })
+    }
+}
+
 fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Ef) -> Vec<Ef> {
     let mut weights = vec![Ef::ZERO; 1 << p.log_degree];
     if let Some(l) = s.linear {
@@ -455,10 +489,9 @@ impl<'a, H: Backend> Committed<'a, H> {
         } else {
             witness.to_vec()
         };
-        // For single-tree commitments, the expansion never decreases across rounds.
-        // At least four columns are needed at every level to collapse one quaternary
-        // level (algebraic) or two binary levels (Keccak) before transposing.
-        let storage = if H::ALGEBRAIC && params.batch_size == 1 && params.log_inv_rate >= 2 {
+        // For algebraic commitments, each quaternary parent folds four columns at once
+        // without changing the expansion across rounds.
+        let storage = if H::ALGEBRAIC && params.log_inv_rate >= 2 {
             Storage::Pruned4
         } else if !H::ALGEBRAIC
             && params.batch_size == 1
@@ -470,6 +503,11 @@ impl<'a, H: Backend> Committed<'a, H> {
             Storage::Full
         };
         let witness = Oracle::new(params, 0, 0, table, storage)?;
+        let setup_storage = if H::ALGEBRAIC && params.log_inv_rate >= 2 {
+            Storage::Pruned4
+        } else {
+            Storage::Full
+        };
         let setup = setup
             .map(|s| {
                 let table = if params.zk() {
@@ -477,13 +515,34 @@ impl<'a, H: Backend> Committed<'a, H> {
                 } else {
                     s.to_vec()
                 };
-                Oracle::new(params, 0, SETUP, table, Storage::Full)
+                Oracle::new(params, 0, SETUP, table, setup_storage)
             })
             .transpose()?;
         Ok(Self {
             params,
             witness,
             setup,
+        })
+    }
+
+    /// Commit only the first (`setup`) base table of a two-round `NonZk` dual commitment.
+    ///
+    /// # Errors
+    /// Rejects non-dual or private parameters, mismatched lengths, or tree construction errors.
+    pub fn commit_setup(params: WhirParams<'a>, setup: &[Fp]) -> Result<StagedSetup<'a, H>> {
+        params.validate_suite(H::ALGEBRAIC)?;
+        if params.batch_size != 2 || params.zk() || setup.len() != 1 << params.log_degree {
+            return Err(Error::Params);
+        }
+        let storage = if H::ALGEBRAIC && params.log_inv_rate >= 2 {
+            Storage::Pruned4
+        } else {
+            Storage::Full
+        };
+        let oracle = Oracle::new(params, 0, SETUP, setup.to_vec(), storage)?;
+        Ok(StagedSetup {
+            params,
+            setup: oracle,
         })
     }
     /// Public witness and setup roots, respectively.
@@ -594,7 +653,43 @@ impl<'a, H: Backend> Committed<'a, H> {
             value: first,
             setup: Ef::ZERO,
         }];
-        self.open_batch(context, &claims, None, Some((weights, value, prefix)))
+        self.open_batch(
+            context,
+            &claims,
+            None,
+            Some((weights, value, Ef::ZERO, prefix)),
+        )
+    }
+
+    /// Open a shared context-derived linear functional simultaneously on both committed
+    /// base tables (`witness` and `setup`, `batch_size == 2`, `NonZk`) in one WHIR proof.
+    ///
+    /// # Errors
+    /// Rejects non-dual/private parameters, mismatched lengths, or false inner-product claims.
+    pub fn prove_direct_dual(
+        self,
+        context: H::Digest,
+        weights: &[Ef],
+        first_witness: Ef,
+        first_setup: Ef,
+        value_witness: Ef,
+        value_setup: Ef,
+    ) -> Result<Proof> {
+        let point = [Ef::ZERO; super::MAX_N];
+        if self.params.batch_size != 2 || weights.len() != self.witness.table.len() {
+            return Err(Error::Claim);
+        }
+        let claims = [Claim {
+            point: &point[..self.params.log_degree as usize],
+            value: first_witness,
+            setup: first_setup,
+        }];
+        self.open_batch(
+            context,
+            &claims,
+            None,
+            Some((weights, value_witness, value_setup, None)),
+        )
     }
     #[expect(
         clippy::too_many_lines,
@@ -605,7 +700,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         context: H::Digest,
         claims: &[Claim],
         linear: Option<LinearClaim>,
-        direct: Option<(&[Ef], Ef, Option<usize>)>,
+        direct: Option<(&[Ef], Ef, Ef, Option<usize>)>,
     ) -> Result<Proof> {
         let p = self.params;
         let (witness_root, setup_root) = self.roots();
@@ -617,13 +712,14 @@ impl<'a, H: Backend> Committed<'a, H> {
             linear,
         };
         let fixed = self.setup_inner(linear)?;
-        let mut st = super::initialize::<H>(p, statement, fixed, direct.map(|(_, v, _)| v))?;
+        let mut st =
+            super::initialize::<H>(p, statement, fixed, direct.map(|(_, vw, vs, _)| (vw, vs)))?;
         let mut table = self.combined_table(st.alpha);
         let storage = self.witness.storage;
         let mut first = Some(self.witness);
         let mut oracle: Option<Oracle<H, Ef>> = None;
         let mut weight = weights(p, statement, st.beta);
-        if let Some((w, _, _)) = direct {
+        if let Some((w, _, _, _)) = direct {
             for (dst, &v) in weight.iter_mut().zip(w) {
                 *dst += st.beta * v;
             }
@@ -656,7 +752,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             let mut constraints = Vec::new();
             let mut next = None;
             if last {
-                let len = direct.and_then(|d| d.2).unwrap_or(table.len());
+                let len = direct.and_then(|d| d.3).unwrap_or(table.len());
                 if len == 0 || len > table.len() || table[len..].iter().any(|&v| v != Ef::ZERO) {
                     return Err(Error::Claim);
                 }
@@ -829,5 +925,146 @@ fn streaming_matches_dense_ntt() -> Result<()> {
         let x = x * step.pow(j as u64);
         assert_eq!(y, table.iter().rev().fold(Fp::ZERO, |a, &v| a * x + v));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end dual-tree roundtrip and tamper test"
+)]
+fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
+    use super::{StageA, WhirVerifier};
+    let params = WhirParams {
+        log_degree: 12,
+        log_inv_rate: 4,
+        folding_factors: &[4, 4],
+        domain_shrink: &[2, 1],
+        num_queries: &[6, 4],
+        grinding_bits_queries: &[4, 4],
+        num_ood_samples: &[1],
+        batch_size: 2,
+        constraint_degree: 3,
+        hash_size_bits: 256,
+        wrap_mode: super::WrapMode::NonZk,
+        frontier_depth: 0,
+        min_zk_blinding_dof: 0,
+    };
+    let n = 1usize << params.log_degree;
+    let main_table: Vec<Fp> = (0..n).map(|i| Fp::from_u64((i as u64) * 3 + 7)).collect();
+    let aux_table: Vec<Fp> = (0..n).map(|i| Fp::from_u64((i as u64) * 5 + 11)).collect();
+
+    // Two-round staged commit: main first, then aux.
+    let staged = Committed::<StageA>::commit_setup(params, &main_table)?;
+    let root_main = staged.root();
+    let dual = staged.attach_witness(&aux_table)?;
+    let (root_aux, root_main_check) = dual.roots();
+    assert_eq!(root_main, root_main_check);
+
+    // Context-derived shared linear functional: eq(point, .) over all 12 bits.
+    let point: Vec<Ef> = (0..12)
+        .map(|i| {
+            Ef([
+                Fp::from_u64(i + 2),
+                Fp::from_u64(i + 17),
+                Fp::from_u64(i + 31),
+            ])
+        })
+        .collect();
+    let mut weights = vec![Ef::ONE];
+    for &r in &point {
+        let len = weights.len();
+        for j in 0..len {
+            let hi = weights[j] * r;
+            weights[j] -= hi;
+            weights.push(hi);
+        }
+    }
+    let val_main: Ef = main_table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
+    let val_aux: Ef = aux_table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
+    let first_main = Ef::from_base(main_table[0]);
+    let first_aux = Ef::from_base(aux_table[0]);
+
+    let context = [
+        Fp::from_u64(1),
+        Fp::from_u64(2),
+        Fp::from_u64(3),
+        Fp::from_u64(4),
+    ];
+    let proof = dual
+        .prove_direct_dual(context, &weights, first_aux, first_main, val_aux, val_main)?
+        .encode();
+
+    let project = |coins: &[Ef], poly: &[Ef]| -> Result<Ef> {
+        let mut inner = Ef::ONE;
+        for (&r, &c) in point.iter().zip(coins) {
+            inner *= (Ef::ONE - r) * (Ef::ONE - c) + r * c;
+        }
+        Ok(inner * poly[0])
+    };
+
+    let check = |rm, rw, fm, fw, vm, vw, bytes: &[u8]| {
+        WhirVerifier::<StageA>::verify_direct_dual(
+            params, context, rw, rm, fw, fm, vw, vm, bytes, project,
+        )
+    };
+    check(
+        root_main, root_aux, first_main, first_aux, val_main, val_aux, &proof,
+    )?;
+
+    let mut bad_rm = root_main;
+    bad_rm[0] += Fp::ONE;
+    assert!(
+        check(
+            bad_rm, root_aux, first_main, first_aux, val_main, val_aux, &proof
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            root_main,
+            root_aux,
+            first_main,
+            first_aux,
+            val_main + Ef::ONE,
+            val_aux,
+            &proof
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            root_main,
+            root_aux,
+            first_main,
+            first_aux,
+            val_main,
+            val_aux + Ef::ONE,
+            &proof
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            root_main,
+            root_aux,
+            first_main + Ef::ONE,
+            first_aux,
+            val_main,
+            val_aux,
+            &proof
+        )
+        .is_err()
+    );
+    let mut bad_proof = proof;
+    let last = bad_proof.len() - 1;
+    bad_proof[last] ^= 1;
+    assert!(
+        check(
+            root_main, root_aux, first_main, first_aux, val_main, val_aux, &bad_proof
+        )
+        .is_err()
+    );
     Ok(())
 }

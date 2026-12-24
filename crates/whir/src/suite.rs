@@ -264,7 +264,7 @@ impl Backend for StageA {
         let mut values = [Ef::ZERO; super::MAX_BLOCK];
         for ((dst, &index), &bytes) in leaves.iter_mut().zip(indices).zip(opened) {
             let mut r = Reader(bytes);
-            if tree.id == 0 {
+            if matches!(tree.id, 0 | SETUP) {
                 let mut base = [Fp::ZERO; super::MAX_BLOCK];
                 for x in &mut base[..tree.width] {
                     *x = r.base()?;

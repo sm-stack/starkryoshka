@@ -12,7 +12,7 @@ impl<'a> Reader<'a> {
         params: WhirParams,
         statement: Statement<H::Digest>,
         frontier: Option<&[H::Digest]>,
-        direct: Option<Ef>,
+        direct: Option<(Ef, Ef)>,
     ) -> Result<super::Start<H>> {
         let fixed = if params.batch_size == 2 && statement.linear.is_some() {
             Some(self.field()?)
@@ -517,7 +517,57 @@ impl<H: Backend> WhirVerifier<H> {
             linear: None,
             claims: &claims,
         };
-        Self::replay(params, s, None, proof, Some((value, &project, prefix)))
+        Self::replay(
+            params,
+            s,
+            None,
+            proof,
+            Some((value, Ef::ZERO, &project, prefix)),
+        )
+    }
+
+    /// Verify a shared direct linear opening on two committed base tables (`witness_root` and
+    /// `setup_root`, `batch_size == 2`, `NonZk`) in one WHIR proof.
+    ///
+    /// # Errors
+    /// Rejects non-dual/private parameters, invalid commitments, or failed polynomial relations.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the dual wire statement")]
+    pub fn verify_direct_dual(
+        params: WhirParams,
+        context: H::Digest,
+        witness_root: H::Digest,
+        setup_root: H::Digest,
+        first_witness: Ef,
+        first_setup: Ef,
+        value_witness: Ef,
+        value_setup: Ef,
+        proof: &[u8],
+        project: impl Fn(&[Ef], &[Ef]) -> Result<Ef>,
+    ) -> Result<()> {
+        params.validate_suite(H::ALGEBRAIC)?;
+        if params.batch_size != 2 {
+            return Err(Error::Params);
+        }
+        let point = [Ef::ZERO; MAX_N];
+        let claims = [super::Claim {
+            point: &point[..params.log_degree as usize],
+            value: first_witness,
+            setup: first_setup,
+        }];
+        let s = Statement {
+            context,
+            witness_root,
+            setup_root,
+            linear: None,
+            claims: &claims,
+        };
+        Self::replay(
+            params,
+            s,
+            None,
+            proof,
+            Some((value_witness, value_setup, &project, None)),
+        )
     }
     #[expect(
         clippy::too_many_lines,
@@ -528,11 +578,15 @@ impl<H: Backend> WhirVerifier<H> {
         statement: Statement<H::Digest>,
         frontier: Option<&[H::Digest]>,
         proof: &[u8],
-        direct: Option<(Ef, &Projection, Option<usize>)>,
+        direct: Option<(Ef, Ef, &Projection, Option<usize>)>,
     ) -> Result<()> {
         let mut input = Reader(proof);
-        let mut st =
-            input.initialize::<H>(params, statement, frontier, direct.map(|(v, _, _)| v))?;
+        let mut st = input.initialize::<H>(
+            params,
+            statement,
+            frontier,
+            direct.map(|(vw, vs, _, _)| (vw, vs)),
+        )?;
         let mut root = statement.witness_root;
         let mut coins = [Ef::ZERO; MAX_N];
         let mut used = 0;
@@ -550,7 +604,7 @@ impl<H: Backend> WhirVerifier<H> {
             let mut answers = points;
             if final_round {
                 let poly = &mut final_poly[..1 << degree];
-                let len = direct.and_then(|d| d.2).unwrap_or(poly.len());
+                let len = direct.and_then(|d| d.3).unwrap_or(poly.len());
                 if len == 0 || len > poly.len() {
                     return Err(Error::Params);
                 }
@@ -567,7 +621,7 @@ impl<H: Backend> WhirVerifier<H> {
                         poly,
                         &terms[..nterms],
                         direct
-                            .map(|(_, f, _)| f(&coins[..used], poly))
+                            .map(|(_, _, f, _)| f(&coins[..used], poly))
                             .transpose()?,
                     )?;
                 }
@@ -642,7 +696,9 @@ impl<H: Backend> WhirVerifier<H> {
                 &coins[..n],
                 &[v],
                 &terms[..nterms],
-                direct.map(|(_, f, _)| f(&coins[..n], &[v])).transpose()?,
+                direct
+                    .map(|(_, _, f, _)| f(&coins[..n], &[v]))
+                    .transpose()?,
             )?;
         }
         if !input.0.is_empty() {
