@@ -880,29 +880,61 @@ leaf. In $F$ (`Refine/Glue.lean`), the slot power is $\delta^{1768}$ and the
 `weights` table is the multilinear $\mathrm{eq}$ table of its coins, with exact
 limbs.
 
-The bytecode bridge (`tarn/stage-b/bridge`, Phase B7c, partial) imports
-the generated Tarn project. It proves `bytecode_refines` for an arbitrary
-`Chain.hash`: a call on which the deployed `Verified.code` returns, with
-its satellites pinned, returns `[1]` and is an accepting `verify`. Two
-groups of facts hold for it:
+**End to end (Phase B7c).** The bytecode bridge (`tarn/stage-b/bridge`)
+imports the generated Tarn project and recompiles the refinement against its
+`Sources`. `Bridge.bytecode_refines_beep` holds for an arbitrary
+`Chain.hash`. A call on which the deployed `Verified.code` returns `res`,
+with its satellites pinned, satisfies three things:
 
-* **Merkle, both rounds.** Every query draw is a distinct index whose
-  domain-separated leaf hash of the opened calldata climbs to the stored
-  root. The climb takes $22-\mathrm{round}$ levels once two indices
-  differ.
-* **Final check.** The packed final polynomial, evaluated at the domain
-  point of each round-one index, is that index's folded leaf.
+* it returns `[1]`;
+* it is an accepting `verify` (`verify cd = .ok [1]`);
+* for the arrays `A` of its run (`Refine.Decode.Run`, which `Bridge.verify_run`
+  extracts from `verify`), the verifier of the game accepts:
 
-Axioms are at most `propext`, `Classical.choice` and `Quot.sound`; the
-generated `Verified.bytecode` uses `propext` and `Quot.sound` only.
+$$\texttt{Beep.accept}\big(\texttt{withDomains}(\texttt{concreteModel}\,S,\ \texttt{embed63},\ x_0,\ x_1),\ \mathit{Pr},\ U,\ \omega\big).$$
 
-Still open:
+Here $S$, $\mathit{Pr}$, $U$, $\omega$, $x_0$ and $x_1$ are the statement,
+prover, round-zero word, coins and query domains read off the transcript
+(`Refine/Decode.lean`). `Bridge.run_det` shows they do not depend on the
+choice of `A`.
 
-* the field reading of the folded leaf values and of `evW`;
-* a concrete AIR `Model` (`Cons`, `Op`, `Term`, `ClaimW` with `hBool` and
-  `hDeg`), without which `Beep.accept` cannot be stated for this verifier;
-* the Fiat–Shamir step from one hashed transcript to the random-coin
-  soundness bound, which needs a random-oracle assumption on the hash.
+`Refine.Acc.accept_of_run` proves all eight conjuncts of `accept` from the
+word-level stage specs, read in $F$:
+* the PIOP check;
+* both sumcheck runs with their claims, and both proofs of work;
+* the terminal weight check $\langle W^{\mathrm{end}}_1, P_f\rangle =
+  v^{\mathrm{end}}_1$, which is `Functional.project` plus the point and
+  query terms of `Final.final`, against the entry's last `require!`;
+* the final polynomial at the round-one points and queries.
+
+The model is defined by the verifier's own formulas:
+* `Term` is the batched AIR of `Air.lean`;
+* `Op` is the opening kernels of `Functional.kernels`;
+* `ClaimW` and `claimVal` are the coefficients of `Functional.project` and
+  `Claims.claimValues`;
+* `hBool` and `hDeg` are proved.
+
+`Refine.Acc.run_sound` (`soundness/`) puts this on the event the soundness
+theorems bound. If $S$ has no valid trace, the accepting event of
+$(S,\mathit{Pr},U)$ has density at most `epsTotal` over uniform domains and
+coins, and the composed Stage A + Stage B errors are below
+$0.89\cdot2^{-128}$.
+
+The bridge does not import the bound itself: its certificate modules peak
+above the 3.8 GB build budget. Both packages compile the same `Refine`,
+`Beep` and `src/` files at the same Tarn revision.
+
+Axioms:
+* `Verified.bytecode`: exactly `[propext, Quot.sound]`.
+* Every bridge and refinement theorem: at most
+  `[propext, Classical.choice, Quot.sound]`.
+
+There is no `sorry`, `native_decide`, custom `axiom` or `extern`.
+
+The one step not proved in Lean is **Fiat–Shamir**. The bound is over
+uniformly random domains and coins, while `verify` derives them from Keccak
+of the transcript. Reading the theorem as "an accepted call is unlikely for
+a false statement" therefore assumes the random-oracle model for the hash.
 
 The list size forces $m=4$: the fold term needs
 $e^3|F|^m\ge|F|^3L^3(K-1+k)^m$, which with $m=3$ allows only
