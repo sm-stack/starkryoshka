@@ -37,11 +37,9 @@ where
             let first = (b * n) as u64;
             let points = (0..n as u64).map(|i| point(round, first + i)).collect();
             let tree = Tree::new(&ntt, points);
-            let mut scratch = Scratch::new(n);
+            let mut scratch = Scratch::new(n, polys.len());
             let mut values = vec![vec![Fp::ZERO; n]; polys.len()];
-            for (rev, v) in revs.iter().zip(&mut values) {
-                tree.eval(&ntt, rev, v, &mut scratch);
-            }
+            tree.eval(&ntt, &revs, &mut values, &mut scratch);
             leaves(first, &values, out)
         })?;
     Ok(digests)

@@ -60,18 +60,21 @@ mod prover {
     #[test]
     fn multipoint_matches_horner() -> Result<()> {
         let mut rng = Rng(3);
-        for log in [1u32, 2, 3, 7, 10] {
+        for log in [1u32, 2, 3, 4, 5, 6, 7, 10] {
             let n = 1usize << log;
             let ntt = Ntt::new(log + 1)?;
             let points: Vec<Fp> = (0..n).map(|_| rng.base()).collect();
             let tree = Tree::new(&ntt, points.clone());
-            let mut scratch = Scratch::new(n);
-            for _ in 0..3 {
-                let f: Vec<Fp> = (0..n).map(|_| rng.base()).collect();
-                let rev = Tree::reversed(&ntt, &f);
-                let mut out = vec![Fp::ZERO; n];
-                tree.eval(&ntt, &rev, &mut out, &mut scratch);
-                for (x, v) in points.iter().zip(&out) {
+            let polys = 3;
+            let mut scratch = Scratch::new(n, polys);
+            let fs: Vec<Vec<Fp>> = (0..polys)
+                .map(|_| (0..n).map(|_| rng.base()).collect())
+                .collect();
+            let revs: Vec<Vec<Fp>> = fs.iter().map(|f| Tree::reversed(&ntt, f)).collect();
+            let mut outs = vec![vec![Fp::ZERO; n]; polys];
+            tree.eval(&ntt, &revs, &mut outs, &mut scratch);
+            for (f, out) in fs.iter().zip(&outs) {
+                for (x, v) in points.iter().zip(out) {
                     let h = f.iter().rev().fold(Fp::ZERO, |acc, &c| acc * *x + c);
                     assert_eq!(h, *v, "log {log}");
                 }

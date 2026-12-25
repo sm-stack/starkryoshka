@@ -84,113 +84,71 @@ fn external_block4(a: Fp, b: Fp, c: Fp, d: Fp) -> [Fp; 4] {
     ]
 }
 
+// The width-16 permutation runs on lazily reduced lanes: arbitrary `u64`
+// representatives modulo p, made canonical once at the end. Every step is
+// exact field arithmetic, so the canonical outputs are unchanged.
+
+/// `2^64 mod p`.
+const EPSILON: u64 = 0xffff_ffff;
+/// A multiple of p above every lane.
+const TWO_P: u128 = 2 * MODULUS as u128;
+
+/// Any `u128` to a `u64` representative.
 #[inline]
-fn external16(s: &mut [Fp; 16]) {
-    let b0 = external_block4_u128(s[0].as_u64(), s[1].as_u64(), s[2].as_u64(), s[3].as_u64());
-    let b1 = external_block4_u128(s[4].as_u64(), s[5].as_u64(), s[6].as_u64(), s[7].as_u64());
-    let b2 = external_block4_u128(s[8].as_u64(), s[9].as_u64(), s[10].as_u64(), s[11].as_u64());
-    let b3 = external_block4_u128(
-        s[12].as_u64(),
-        s[13].as_u64(),
-        s[14].as_u64(),
-        s[15].as_u64(),
-    );
-    let sum = [
-        b0[0] + b1[0] + b2[0] + b3[0],
-        b0[1] + b1[1] + b2[1] + b3[1],
-        b0[2] + b1[2] + b2[2] + b3[2],
-        b0[3] + b1[3] + b2[3] + b3[3],
-    ];
-    for j in 0..4 {
-        s[j] = Fp::from_u128(b0[j] + sum[j]);
-        s[4 + j] = Fp::from_u128(b1[j] + sum[j]);
-        s[8 + j] = Fp::from_u128(b2[j] + sum[j]);
-        s[12 + j] = Fp::from_u128(b3[j] + sum[j]);
-    }
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Split a double-width value into words"
+)]
+const fn reduce(x: u128) -> u64 {
+    let lo = x as u64;
+    let hi = (x >> 64) as u64;
+    let (t0, borrow) = lo.overflowing_sub(hi >> 32);
+    let t0 = t0.wrapping_sub(EPSILON * borrow as u64);
+    let t1 = (hi & EPSILON) * EPSILON;
+    let (r, carry) = t0.overflowing_add(t1);
+    r.wrapping_add(EPSILON * carry as u64)
 }
 
-// In Goldilocks (p = 2^64 - 2^32 + 1), 2^-k = 2^(32-k) - 2^(64-k) mod p for 1 <= k <= 32.
+/// A `u128` below `2^96` to a `u64` representative.
 #[inline]
-fn div_pow2<const K: u32>(x: Fp) -> Fp {
-    let v = x.as_u64();
-    let mask = (1u64 << K) - 1;
-    let lo = v & mask;
-    let hi = v >> K;
-    Fp::from_u64(hi + (lo << (32 - K))) - Fp::from_u64(lo << (64 - K))
-}
-
-#[inline]
-fn neg_div_pow2<const K: u32>(x: Fp) -> Fp {
-    let v = x.as_u64();
-    let mask = (1u64 << K) - 1;
-    let lo = v & mask;
-    let hi = v >> K;
-    Fp::from_u64(lo << (64 - K)) - Fp::from_u64(hi + (lo << (32 - K)))
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Split a double-width value into words"
+)]
+const fn reduce96(x: u128) -> u64 {
+    let (r, carry) = (x as u64).overflowing_add(((x >> 64) as u64) * EPSILON);
+    r.wrapping_add(EPSILON * carry as u64)
 }
 
 #[inline]
-fn internal16(s: &mut [Fp; 16]) {
-    let sum = Fp::from_u128(
-        u128::from(s[0].as_u64())
-            + u128::from(s[1].as_u64())
-            + u128::from(s[2].as_u64())
-            + u128::from(s[3].as_u64())
-            + u128::from(s[4].as_u64())
-            + u128::from(s[5].as_u64())
-            + u128::from(s[6].as_u64())
-            + u128::from(s[7].as_u64())
-            + u128::from(s[8].as_u64())
-            + u128::from(s[9].as_u64())
-            + u128::from(s[10].as_u64())
-            + u128::from(s[11].as_u64())
-            + u128::from(s[12].as_u64())
-            + u128::from(s[13].as_u64())
-            + u128::from(s[14].as_u64())
-            + u128::from(s[15].as_u64()),
-    );
-    // Exact DIAG_16 entries: [-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/8, 1/16, 1/32, -1/8, -1/16, -1/32, 2^-32].
-    let d0 = s[0].double();
-    s[0] = sum - d0;
-    s[1] += sum;
-    let d2 = s[2].double();
-    s[2] = sum + d2;
-    s[3] = sum + div_pow2::<1>(s[3]);
-    let s4 = s[4];
-    s[4] = sum + s4.double() + s4;
-    s[5] = sum + s[5].double().double();
-    s[6] = sum + neg_div_pow2::<1>(s[6]);
-    let s7 = s[7];
-    s[7] = sum - (s7.double() + s7);
-    s[8] = sum - s[8].double().double();
-    s[9] = sum + div_pow2::<3>(s[9]);
-    s[10] = sum + div_pow2::<4>(s[10]);
-    s[11] = sum + div_pow2::<5>(s[11]);
-    s[12] = sum + neg_div_pow2::<3>(s[12]);
-    s[13] = sum + neg_div_pow2::<4>(s[13]);
-    s[14] = sum + neg_div_pow2::<5>(s[14]);
-    s[15] = sum + div_pow2::<32>(s[15]);
+const fn mul(a: u64, b: u64) -> u64 {
+    reduce(a as u128 * b as u128)
 }
 
+/// `(x + k)^7` on a lazy lane and a canonical key.
 #[inline]
-fn permute16_rounds(s: &mut [Fp; 16]) {
-    for r in 0..4 {
-        let base = r * 16;
-        for j in 0..16 {
-            s[j] = seventh(s[j], KEYS_16[base + j]);
-        }
-        external16(s);
-    }
-    for r in 0..PARTIAL {
-        s[0] = seventh(s[0], KEYS_16[64 + r]);
-        internal16(s);
-    }
-    for r in 0..4 {
-        let base = 64 + PARTIAL + r * 16;
-        for j in 0..16 {
-            s[j] = seventh(s[j], KEYS_16[base + j]);
-        }
-        external16(s);
-    }
+const fn sbox(lane: u64, key: u64) -> u64 {
+    let (sum, carry) = lane.overflowing_add(key);
+    let (sum, carry) = sum.overflowing_add(EPSILON * carry as u64);
+    // A second carry leaves `sum < 2^32`, so this cannot wrap.
+    let x = sum.wrapping_add(EPSILON * carry as u64);
+    let x2 = mul(x, x);
+    mul(mul(x2, x2), mul(x2, x))
+}
+
+/// `x / 2^K` as a sum below `2^66`, for `1 <= K <= 32`.
+#[inline]
+fn div_pow2<const K: u32>(x: u64) -> u128 {
+    // 2^-K = 2^(32-K) - 2^(64-K) modulo p.
+    let lo = x & ((1u64 << K) - 1);
+    u128::from(x >> K) + u128::from(lo << (32 - K)) + TWO_P - u128::from(lo << (64 - K))
+}
+
+/// `-x / 2^K` as a sum below `2^66`, for `1 <= K <= 32`.
+#[inline]
+fn neg_div_pow2<const K: u32>(x: u64) -> u128 {
+    let lo = x & ((1u64 << K) - 1);
+    u128::from(lo << (64 - K)) + TWO_P - u128::from(x >> K) - u128::from(lo << (32 - K))
 }
 
 #[inline]
@@ -198,43 +156,19 @@ fn permute16_rounds(s: &mut [Fp; 16]) {
     clippy::needless_range_loop,
     reason = "Explicit lane index matches AoSoA state layout"
 )]
-fn external16_x4(s: &mut [[Fp; 4]; 16]) {
-    for l in 0..4 {
-        let b0 = external_block4_u128(
-            s[0][l].as_u64(),
-            s[1][l].as_u64(),
-            s[2][l].as_u64(),
-            s[3][l].as_u64(),
-        );
-        let b1 = external_block4_u128(
-            s[4][l].as_u64(),
-            s[5][l].as_u64(),
-            s[6][l].as_u64(),
-            s[7][l].as_u64(),
-        );
-        let b2 = external_block4_u128(
-            s[8][l].as_u64(),
-            s[9][l].as_u64(),
-            s[10][l].as_u64(),
-            s[11][l].as_u64(),
-        );
-        let b3 = external_block4_u128(
-            s[12][l].as_u64(),
-            s[13][l].as_u64(),
-            s[14][l].as_u64(),
-            s[15][l].as_u64(),
-        );
-        let sum = [
-            b0[0] + b1[0] + b2[0] + b3[0],
-            b0[1] + b1[1] + b2[1] + b3[1],
-            b0[2] + b1[2] + b2[2] + b3[2],
-            b0[3] + b1[3] + b2[3] + b3[3],
-        ];
+fn external_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
+    for l in 0..L {
+        let b0 = external_block4_u128(s[0][l], s[1][l], s[2][l], s[3][l]);
+        let b1 = external_block4_u128(s[4][l], s[5][l], s[6][l], s[7][l]);
+        let b2 = external_block4_u128(s[8][l], s[9][l], s[10][l], s[11][l]);
+        let b3 = external_block4_u128(s[12][l], s[13][l], s[14][l], s[15][l]);
         for j in 0..4 {
-            s[j][l] = Fp::from_u128(b0[j] + sum[j]);
-            s[4 + j][l] = Fp::from_u128(b1[j] + sum[j]);
-            s[8 + j][l] = Fp::from_u128(b2[j] + sum[j]);
-            s[12 + j][l] = Fp::from_u128(b3[j] + sum[j]);
+            // Each block output is below 7 * 2^64, each sum below 2^69.
+            let sum = b0[j] + b1[j] + b2[j] + b3[j];
+            s[j][l] = reduce96(b0[j] + sum);
+            s[4 + j][l] = reduce96(b1[j] + sum);
+            s[8 + j][l] = reduce96(b2[j] + sum);
+            s[12 + j][l] = reduce96(b3[j] + sum);
         }
     }
 }
@@ -244,77 +178,69 @@ fn external16_x4(s: &mut [[Fp; 4]; 16]) {
     clippy::needless_range_loop,
     reason = "Explicit lane index matches AoSoA state layout"
 )]
-fn internal16_x4(s: &mut [[Fp; 4]; 16]) {
-    for l in 0..4 {
-        let sum = Fp::from_u128(
-            u128::from(s[0][l].as_u64())
-                + u128::from(s[1][l].as_u64())
-                + u128::from(s[2][l].as_u64())
-                + u128::from(s[3][l].as_u64())
-                + u128::from(s[4][l].as_u64())
-                + u128::from(s[5][l].as_u64())
-                + u128::from(s[6][l].as_u64())
-                + u128::from(s[7][l].as_u64())
-                + u128::from(s[8][l].as_u64())
-                + u128::from(s[9][l].as_u64())
-                + u128::from(s[10][l].as_u64())
-                + u128::from(s[11][l].as_u64())
-                + u128::from(s[12][l].as_u64())
-                + u128::from(s[13][l].as_u64())
-                + u128::from(s[14][l].as_u64())
-                + u128::from(s[15][l].as_u64()),
-        );
-        let d0 = s[0][l].double();
-        s[0][l] = sum - d0;
-        s[1][l] += sum;
-        let d2 = s[2][l].double();
-        s[2][l] = sum + d2;
-        s[3][l] = sum + div_pow2::<1>(s[3][l]);
-        let s4 = s[4][l];
-        s[4][l] = sum + s4.double() + s4;
-        s[5][l] = sum + s[5][l].double().double();
-        s[6][l] = sum + neg_div_pow2::<1>(s[6][l]);
-        let s7 = s[7][l];
-        s[7][l] = sum - (s7.double() + s7);
-        s[8][l] = sum - s[8][l].double().double();
-        s[9][l] = sum + div_pow2::<3>(s[9][l]);
-        s[10][l] = sum + div_pow2::<4>(s[10][l]);
-        s[11][l] = sum + div_pow2::<5>(s[11][l]);
-        s[12][l] = sum + neg_div_pow2::<3>(s[12][l]);
-        s[13][l] = sum + neg_div_pow2::<4>(s[13][l]);
-        s[14][l] = sum + neg_div_pow2::<5>(s[14][l]);
-        s[15][l] = sum + div_pow2::<32>(s[15][l]);
+fn internal_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
+    for l in 0..L {
+        let x: [u128; 16] = core::array::from_fn(|i| u128::from(s[i][l]));
+        let sum: u128 = x.iter().sum();
+        // Exact DIAG_16 entries: [-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/8,
+        // 1/16, 1/32, -1/8, -1/16, -1/32, 2^-32]. Negatives add multiples
+        // of 2p; every sum stays below 2^70.
+        let d = [
+            2 * (TWO_P - x[0]),
+            x[1],
+            2 * x[2],
+            div_pow2::<1>(s[3][l]),
+            3 * x[4],
+            4 * x[5],
+            neg_div_pow2::<1>(s[6][l]),
+            3 * (TWO_P - x[7]),
+            4 * (TWO_P - x[8]),
+            div_pow2::<3>(s[9][l]),
+            div_pow2::<4>(s[10][l]),
+            div_pow2::<5>(s[11][l]),
+            neg_div_pow2::<3>(s[12][l]),
+            neg_div_pow2::<4>(s[13][l]),
+            neg_div_pow2::<5>(s[14][l]),
+            div_pow2::<32>(s[15][l]),
+        ];
+        for (row, d) in s.iter_mut().zip(d) {
+            row[l] = reduce96(sum + d);
+        }
     }
 }
 
+/// The whole width-16 permutation on `L` interleaved lazy states.
 #[inline]
-fn permute16_x4_rounds(s: &mut [[Fp; 4]; 16]) {
+fn permute_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
+    external_lazy(s);
+    rounds_lazy(s);
+}
+
+/// The width-16 rounds after the initial linear layer.
+#[inline]
+fn rounds_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
     for r in 0..4 {
-        let base = r * 16;
-        for (j, row) in s.iter_mut().enumerate() {
-            let k = KEYS_16[base + j];
+        for (row, k) in s.iter_mut().zip(&KEYS_16[16 * r..16 * r + 16]) {
             for x in row.iter_mut() {
-                *x = seventh(*x, k);
+                *x = sbox(*x, k.as_u64());
             }
         }
-        external16_x4(s);
+        external_lazy(s);
     }
-    for r in 0..PARTIAL {
-        let k = KEYS_16[64 + r];
+    for k in &KEYS_16[64..64 + PARTIAL] {
         for x in &mut s[0] {
-            *x = seventh(*x, k);
+            *x = sbox(*x, k.as_u64());
         }
-        internal16_x4(s);
+        internal_lazy(s);
     }
     for r in 0..4 {
         let base = 64 + PARTIAL + r * 16;
-        for (j, row) in s.iter_mut().enumerate() {
-            let k = KEYS_16[base + j];
+        for (row, k) in s.iter_mut().zip(&KEYS_16[base..base + 16]) {
             for x in row.iter_mut() {
-                *x = seventh(*x, k);
+                *x = sbox(*x, k.as_u64());
             }
         }
-        external16_x4(s);
+        external_lazy(s);
     }
 }
 
@@ -330,16 +256,22 @@ impl Poseidon2 {
     pub fn permute(s: &mut [Fp; 16]) {
         #[cfg(feature = "metrics")]
         PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(1));
-        external16(s);
-        permute16_rounds(s);
+        let mut lanes: [[u64; 1]; 16] = core::array::from_fn(|i| [s[i].as_u64()]);
+        permute_lazy(&mut lanes);
+        for (x, lane) in s.iter_mut().zip(lanes) {
+            *x = Fp::from_u64(lane[0]);
+        }
     }
     /// Four independent Stage A permutations interleaved to hide S-box latency.
     #[inline]
     pub fn permute_x4(s: &mut [[Fp; 4]; 16]) {
         #[cfg(feature = "metrics")]
         PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(4));
-        external16_x4(s);
-        permute16_x4_rounds(s);
+        let mut lanes: [[u64; 4]; 16] = core::array::from_fn(|i| s[i].map(Fp::as_u64));
+        permute_lazy(&mut lanes);
+        for (row, lane) in s.iter_mut().zip(lanes) {
+            *row = lane.map(Fp::from_u64);
+        }
     }
     /// Application permutation with eight rate lanes.
     pub fn permute12(s: &mut [Fp; 12]) {
@@ -617,9 +549,10 @@ impl Coins for StageATranscript {
                         st[14][l] = c[2] + col2;
                         st[15][l] = c[3] + col3;
                     }
-                    permute16_x4_rounds(&mut st);
-                    for (l, &word) in st[0].iter().enumerate() {
-                        if meets_work(word, bits) {
+                    let mut lanes: [[u64; 4]; 16] = core::array::from_fn(|i| st[i].map(Fp::as_u64));
+                    rounds_lazy(&mut lanes);
+                    for (l, &word) in lanes[0].iter().enumerate() {
+                        if meets_work(Fp::from_u64(word), bits) {
                             best.fetch_min(n + l as u64, Ordering::Relaxed);
                             return;
                         }
@@ -706,6 +639,41 @@ mod tests {
             ]
         );
     }
+    /// The lazy width-16 kernels agree with the generic reference rounds,
+    /// including on the largest canonical inputs.
+    #[test]
+    fn lazy_matches_reference() {
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 5 {
+                0 => Fp::MINUS_ONE,
+                1 => Fp::ZERO,
+                _ => Fp::from_u64(seed),
+            }
+        };
+        for _ in 0..64 {
+            let mut x4 = [[Fp::ZERO; 4]; 16];
+            for row in &mut x4 {
+                for x in row.iter_mut() {
+                    *x = next();
+                }
+            }
+            let mut lanes = x4;
+            Poseidon2::permute_x4(&mut lanes);
+            for l in 0..4 {
+                let mut reference: [Fp; 16] = core::array::from_fn(|i| x4[i][l]);
+                let mut fast = reference;
+                rounds(&mut reference, &KEYS_16, &DIAG_16, seventh);
+                Poseidon2::permute(&mut fast);
+                assert_eq!(fast, reference);
+                assert_eq!(core::array::from_fn(|i| lanes[i][l]), reference);
+            }
+        }
+    }
+
     #[test]
     fn work_boundary() {
         for bits in 1..=63 {
