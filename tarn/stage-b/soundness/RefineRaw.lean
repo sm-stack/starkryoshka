@@ -25,9 +25,13 @@ others.
   lane words.
 * `Refine.Leaves`: `foldRow_spec`/`fold1_spec` (exact sums of limb products
   under word bounds), `leaves0_spec`/`leaves1_spec` (leaf hashes, domain
-  points, folded leaves, cursor, canonicity flag).
+  points, folded leaves, cursor, canonicity flag), and with no bound at
+  all `leaves0_shape`/`leaves1_shape` (keccak-word nodes, round-one
+  points, the count and indices kept).
 * `Refine.Merkle`: `upS`, a Merkle path over any siblings; `logTwo_spec`,
-  `climb_spec`, and `ascend_spec`: when the flag holds, every queried path
+  `climb_spec`/`climb_any` (the latter with no cursor bound, siblings at
+  wrapping positions `cpos`), and `ascend_spec` (no cursor bound): when
+  the flag holds, every queried path
   ends, over some siblings, at the one node left. The height reached is
   `alone + ((height - alone) &&& 31)`, the height itself whenever two
   queries differ (with a single query `alone` is 24 and the wrapped count
@@ -67,8 +71,11 @@ Mathlib; the field interpretation is in `Refine.lean`.
 #print axioms Refine.Raw.leaves0_spec
 #print axioms Refine.Raw.fold1_spec
 #print axioms Refine.Raw.leaves1_spec
+#print axioms Refine.Raw.leaves0_shape
+#print axioms Refine.Raw.leaves1_shape
 #print axioms Refine.Raw.logTwo_spec
 #print axioms Refine.Raw.climb_spec
+#print axioms Refine.Raw.climb_any
 #print axioms Refine.Raw.inner_step
 #print axioms Refine.Raw.outer_step
 #print axioms Refine.Raw.ascend_spec

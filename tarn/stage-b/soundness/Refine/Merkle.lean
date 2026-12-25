@@ -228,6 +228,38 @@ theorem climb_spec {index0 node0 pos0 step header0 levels r : Nat} {cd : Call}
   rw [hp]
   rfl
 
+/-- The positions a climb reads, as the source advances them. -/
+def cpos (pos0 step : Nat) : Nat → Nat
+  | 0 => pos0
+  | l + 1 => wadd (cpos pos0 step l) step
+
+/-- **`climb`**, with no bound on the positions: a path over the siblings
+at `cpos`. -/
+theorem climb_any {index0 node0 pos0 step header0 levels r : Nat} {cd : Call}
+    (e : StdDo.run (monadLift (StageB.climb index0 node0 pos0 step header0 levels) : StdDo.Action Nat) cd = .ok r) :
+    r = (upS cd index0 node0 header0 (fun l => cd (cpos pos0 step l)) (wand levels 31)).2.1 := by
+  have e' : StageB.climb index0 node0 pos0 step header0 levels cd = .ok r := e
+  unfold StageB.climb at e'
+  rw [withCall_run] at e'
+  obtain ⟨x, hx, e1⟩ := run_bind_ok e'
+  have ef := run_pure_ok e1
+  subst ef
+  generalize wand levels 31 = L at hx ⊢
+  have I := forIn_inv0 (fun i st =>
+      st = ((upS cd index0 node0 header0 (fun l => cd (cpos pos0 step l)) i).1,
+        (upS cd index0 node0 header0 (fun l => cd (cpos pos0 step l)) i).2.1, cpos pos0 step i,
+        (upS cd index0 node0 header0 (fun l => cd (cpos pos0 step l)) i).2.2)) (by simp [upS, cpos]) ?_ hx
+  · rw [I]
+  intro i st r hi hs hr
+  subst hs
+  obtain ⟨d, hd, hr⟩ := run_bind_ok hr
+  have hd := run_keccak_ok hd
+  have hr := run_pure_ok hr
+  subst hr hd
+  refine ⟨_, rfl, ?_⟩
+  simp only [upS, cpos]
+  rfl
+
 /-! ### Bits of sorted indices -/
 
 theorem xor_split {a b d e k : Nat} (hd : d < 2 ^ k) (he : e < 2 ^ k) :
@@ -672,7 +704,6 @@ by level up to `alone + ((height - alone) &&& 31)` levels in all, which
 is the height whenever two queries are distinct. The flag holds when one
 node is left; then every path, over some siblings, ends at it. -/
 theorem ascend_spec {s s' : Array Nat} {round start : Nat} {cd : Call} (hr : round ≤ 1)
-    (hstart : start + 2 ^ 20 < 2 ^ 200)
     (hn1 : 1 ≤ s[195]!) (hn14 : s[195]! ≤ 14)
     (hinc : ∀ j, j + 1 < s[195]! → s[212 + j]! < s[212 + (j + 1)]!)
     (hidx : ∀ j, j < s[195]! → s[212 + j]! < 2 ^ (22 - round))
@@ -748,7 +779,7 @@ theorem ascend_spec {s s' : Array Nat} {round start : Nat} {cd : Call} (hr : rou
   rw [mand15 n0 (by omega)] at hz
   have W := forIn_inv0 (fun j st => st.size = 370 ∧
       (∀ k, k < j → st[196 + k]! = (upS cd s[212 + k]! s[196 + k]! (ascTop round)
-        (fun l => cd (start + 32 * k + 32 * n0 * l)) a).2.1 ∧ st[212 + k]! = s[212 + k]! / 2 ^ a) ∧
+        (fun l => cd (cpos (wadd start (wmul 32 k)) (wmul 32 n0) l)) a).2.1 ∧ st[212 + k]! = s[212 + k]! / 2 ^ a) ∧
       ∀ i, (i < 196 ∨ (196 + j ≤ i ∧ i < 212) ∨ 212 + j ≤ i) → st[i]! = s[i]!)
     ⟨hsz, fun _ h => absurd h (Nat.not_lt_zero _), fun _ _ => rfl⟩ ?wstep hz
   case wstep =>
@@ -760,11 +791,8 @@ theorem ascend_spec {s s' : Array Nat} {round start : Nat} {cd : Call} (hr : rou
       rw [mand15 j (by omega)]; exact slot0 212 j (by omega)
     have q2 : wadd (StageB.S.nodes 0) (wand j 15) = 196 + j := by
       rw [mand15 j (by omega)]; exact slot0 196 j (by omega)
-    have p1 : wadd start (wmul 32 j) = start + 32 * j := by
-      unfold wmul; rw [Nat.mod_eq_of_lt (by omega), wadd_small (by omega)]
-    have p2 : wmul 32 n0 = 32 * n0 := by unfold wmul; exact Nat.mod_eq_of_lt (by omega)
-    rw [read_eq, read_eq, q1, q2, p1, p2, g3 _ (by omega), g3 _ (by omega)] at hnd
-    have hnd := climb_spec (by omega) hnd
+    rw [read_eq, read_eq, q1, q2, g3 _ (by omega), g3 _ (by omega)] at hnd
+    have hnd := climb_any hnd
     rw [mand31 A3] at hnd
     subst hnd
     refine ⟨_, rfl, ?_⟩
@@ -796,10 +824,10 @@ theorem ascend_spec {s s' : Array Nat} {round start : Nat} {cd : Call} (hr : rou
       have : 2 ^ (22 - round) ≤ 2 ^ 25 := Nat.pow_le_pow_right (by decide) (by omega)
       omega
     · rw [(W2 k hk).1]; exact upS_node_lt _ _ _ _ _ (hnode k hk) _
-    · refine ⟨j, hj, fun l => cd (start + 32 * j + 32 * n0 * l), ?_⟩
+    · refine ⟨j, hj, fun l => cd (cpos (wadd start (wmul 32 j)) (wmul 32 n0) l), ?_⟩
       try dsimp only
-      rw [Nat.add_zero, (W2 j hj).1, (W2 j hj).2, hdr0, ← upS_idx cd _ _ _ (fun l => cd (start + 32 * j + 32 * n0 * l)) a,
-        ← upS_hdr cd _ _ _ (fun l => cd (start + 32 * j + 32 * n0 * l)) a]
+      rw [Nat.add_zero, (W2 j hj).1, (W2 j hj).2, hdr0, ← upS_idx cd _ _ _ (fun l => cd (cpos (wadd start (wmul 32 j)) (wmul 32 n0) l)) a,
+        ← upS_hdr cd _ _ _ (fun l => cd (cpos (wadd start (wmul 32 j)) (wmul 32 n0) l)) a]
   -- the second phase
   have hT := forIn_inv0 (fun t q => Outer cd (fun j => s[212 + j]!) (fun j => s[196 + j]!) n0 (ascTop round) a s t
       q.1 q.2.1 q.2.2.2) (by exact O0) ?ostep hw
