@@ -215,12 +215,12 @@ theorem rowsB {x y : Array Nat} {s1 s3 r : Nat} {cd : Call} (hx : x.size = 682) 
 
 /-- What `queryTerms` reads: the state left by `columnSums`, `rowTable` and
 `claimTerms`. -/
-structure QInp (s : Array Nat) (mode : Nat) (w1 : F) : Prop where
+structure QInp (s : Array Nat) (mode : Nat) (w1 : F) (pb : Nat → F) : Prop where
   size : s.size = 682
   hmode : mode ≤ 1
   delta : Lim 0xffffffff00000001 s[2]!
   poly : ∀ q < 128, Lim 0x10000000000000000 s[96 + q]!
-  pub : ∀ i < 69, Lim 0xffffffff00000001 s[14 + i]!
+  pub : ∀ i < 69, Rep 0xffffffff00000001 s[14 + i]! (pb i)
   dp : ∀ c < 65, Rep 0xffffffff00000001 s[224 + c]! (toF s[2]! ^ c)
   pack : ∀ y < 32, Lim (2 + 5 * 0xffffffff00000001) s[453 + y]! ∧ Lim (2 + 5 * 0xffffffff00000001) s[485 + y]!
   rate : ∀ k < 4, Rep (7 * 0x10000000000000000) s[449 + k]! (FunF.rate (colT s) k)
@@ -228,7 +228,7 @@ structure QInp (s : Array Nat) (mode : Nat) (w1 : F) : Prop where
     Rep (1 + 9 * 0xffffffff00000001) s[517 + 2 * n + h]! (FunF.colSum (toF s[2]!) (colT s) n h)
   dig : ∀ n ≤ 32, Rep (1 + 32 * 0xffffffff00000001) s[649 + n]! (FunF.digSum (colT s) n)
   hi : ∀ k, 40 ≤ k → k < 43 →
-    Rep 0xffffffff00000001 s[401 + k]! (FunF.rowv mode 0 (fun k => toF s[14 + k]!) (toF s[2]!) w1 (colT s) k)
+    Rep 0xffffffff00000001 s[401 + k]! (FunF.rowv mode 0 pb (toF s[2]!) w1 (colT s) k)
 
 theorem rowv_hi (m r : Nat) (pb : Nat → F) (δ w1 : F) (T : Nat → F) (k : Nat) (hk : 40 ≤ k) :
     FunF.rowv m r pb δ w1 T k = FunF.rowv m 0 pb δ w1 T k := by
@@ -237,7 +237,7 @@ theorem rowv_hi (m r : Nat) (pb : Nat → F) (δ w1 : F) (T : Nat → F) (k : Na
     show ¬ k < 12 by omega, show ¬ k < 16 by omega, show ¬ k < 32 by omega, if_false]
 
 /-- The row slots of a round, from the two row loops. -/
-theorem round_rows {s x S1 S2 : Array Nat} {mode r sk s1 s2 s3 : Nat} {w1 : F} (H : QInp s mode w1)
+theorem round_rows {s x S1 S2 : Array Nat} {mode r sk s1 s2 s3 : Nat} {w1 : F} {pb : Nat → F} (H : QInp s mode w1 pb)
     (hr : r ≤ 1) (xs : ∀ j, (j < 401 ∨ 433 ≤ j) → x[j]! = s[j]!)
     (hsk : Rep 0xffffffff00000001 sk (toF s[2]! ^ (32 + 16 * r)))
     (hs1 : Rep 0xffffffff00000001 s1 (toF s[2]! ^ (32 + 16 * r + 1)))
@@ -255,7 +255,7 @@ theorem round_rows {s x S1 S2 : Array Nat} {mode r sk s1 s2 s3 : Nat} {w1 : F} (
       ∀ k, (k < 6 ∨ (8 ≤ k ∧ k < 10) ∨ (12 ≤ k ∧ k < 16) ∨ (16 ≤ k ∧ k < 32 ∧ k % 4 < 2) ∨
         (40 ≤ k ∧ k < 43)) →
         Rep 0xffffffff00000001 S2[401 + k]!
-          (FunF.rowv mode r (fun k => toF s[14 + k]!) (toF s[2]!) w1 (colT s) k) := by
+          (FunF.rowv mode r pb (toF s[2]!) w1 (colT s) k) := by
   have fr : ∀ j, (j < 401 ∨ 433 ≤ j) → S2[j]! = s[j]! := fun j hj => by
     rw [b2 j (by omega) (by omega) (by omega), a2 j (by omega) (by omega), xs j hj]
   have hT : ∀ q < 128, Rep 0x10000000000000000 s[96 + q]! (colT s q) := fun q hq => ⟨H.poly q hq, rfl⟩
@@ -321,17 +321,16 @@ theorem fStart_le (m r : Nat) (hm : m ≤ 1) : FunF.fStart m r ≤ 452 := by
     Nat.mul_le_mul (qOf_le m 0) (by omega)
   split_ifs <;> omega
 
-theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {cd : Call}
-    (H : QInp s mode w1) (hw0 : Rep 0xffffffff00000001 w0 W0)
+theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {pb : Nat → F} {cd : Call}
+    (H : QInp s mode w1 pb) (hw0 : Rep 0xffffffff00000001 w0 W0)
     (e : StageB.Functional.queryTerms s mode w0 cd = .ok s') :
     s'.size = 682 ∧ (∀ j, j ≠ 0 → (j < 401 ∨ 433 ≤ j) → s'[j]! = s[j]!) ∧
       ∃ acc, Rep (49 * 0xffffffff00000001) acc
         (∑ r ∈ range 2, ((∑ j ∈ range (StageB.qOf mode r),
-          FunF.queryF mode r (fun k => toF s[14 + k]!) (toF s[2]!) w1 W0 (gR s) (colT s) j) +
-          FunF.roundEndF mode r (fun k => toF s[14 + k]!) (toF s[2]!) w1 W0 (gR s) (colT s))) ∧
+          FunF.queryF mode r pb (toF s[2]!) w1 W0 (gR s) (colT s) j) +
+          FunF.roundEndF mode r pb (toF s[2]!) w1 W0 (gR s) (colT s))) ∧
         s'[0]! = wadd s[0]! acc := by
   set δ := toF s[2]!
-  set pb : Nat → F := fun k => toF s[14 + k]! with hpbd
   set T := colT s
   set g := gR s
   set RF : Nat → F := fun r => (∑ j ∈ range (StageB.qOf mode r), FunF.queryF mode r pb δ w1 W0 g T j) +
@@ -339,7 +338,7 @@ theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {cd : Cal
   have hm := H.hmode
   have hd : Rep 0xffffffff00000001 s[2]! δ := ⟨H.delta, rfl⟩
   have hT : ∀ q < 128, Rep 0x10000000000000000 s[96 + q]! (T q) := fun q hq => ⟨H.poly q hq, rfl⟩
-  have hpb : ∀ k < 69, Rep 0xffffffff00000001 s[14 + k]! (pb k) := fun k hk => ⟨H.pub k hk, rfl⟩
+  have hpb : ∀ k < 69, Rep 0xffffffff00000001 s[14 + k]! (pb k) := H.pub
   have hgR : ∀ a, Rep 0xffffffff00000001 (StageB.times s[453 + a % 32]! s[485 + a / 32 % 32]!) (g a) :=
     fun a => rep_gR H.pack a
   have hdp : ∀ c < 65, Rep 0xffffffff00000001 s[224 + c]! (δ ^ c) := H.dp

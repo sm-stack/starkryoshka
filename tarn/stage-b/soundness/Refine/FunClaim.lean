@@ -136,22 +136,23 @@ set_option maxHeartbeats 1000000 in
 /-- **The claim terms**: `claimTerms` adds to `value` the pins from `δ^89` and
 the Stage A terms at the weight `W`, and leaves the rate cells and the row
 slots 40..42 that `queryTerms` reads. -/
-theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {cd : Call} (H : Inp s mode)
+theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {pb : ℕ → F} {cd : Call} (H : Inp s mode)
+    (hpb : ∀ k < 69, Rep 0xffffffff00000001 s[14 + k]! (pb k))
     (hw0 : Rep 0xffffffff00000001 w0 W)
     (e : StageB.Functional.claimTerms s mode w0 cd = .ok s') :
     s'.size = 682 ∧
       (∀ j, j ≠ 0 → (j < 289 ∨ 353 ≤ j) → (j < 441 ∨ 444 ≤ j) → (j < 449 ∨ 453 ≤ j) → s'[j]! = s[j]!) ∧
       (∀ k < 4, Rep (7 * 0x10000000000000000) s'[449 + k]! (FunF.rate (colT s) k)) ∧
-      Rep 0xffffffff00000001 s'[441]! (FunF.muAt mode (fun k => toF s[14 + k]!) (W * toF s[2]!) (11 + mode)) ∧
-      Rep 0xffffffff00000001 s'[442]! (FunF.muAt mode (fun k => toF s[14 + k]!) (W * toF s[2]!) (7 + mode)) ∧
+      Rep 0xffffffff00000001 s'[441]! (FunF.muAt mode pb (W * toF s[2]!) (11 + mode)) ∧
+      Rep 0xffffffff00000001 s'[442]! (FunF.muAt mode pb (W * toF s[2]!) (7 + mode)) ∧
       Rep 0xffffffff00000001 s'[443]!
-        (W * toF s[2]! * toF s[82]! * FunF.trip (colT s 109) (colT s 111) (colT s 113)) ∧
+        (W * toF s[2]! * pb 68 * FunF.trip (colT s 109) (colT s 111) (colT s 113)) ∧
       ∃ acc, Rep (97 * 0xffffffff00000001) acc
         (FunF.pinsF mode (toF s[2]!) (gR s) (colT s) * toF s[2]! ^ 89 +
-          FunF.zeroF mode (fun k => toF s[14 + k]!) W (gR s) (colT s) +
-          FunF.rhoF (fun k => toF s[14 + k]!) W (gR s) (colT s) +
-          FunF.foldsF mode (fun k => toF s[14 + k]!) (W * toF s[2]!) (gR s) (colT s) +
-          FunF.tailF mode (fun k => toF s[14 + k]!) (toF s[2]!) (W * toF s[2]!) (gR s) (colT s)) ∧
+          FunF.zeroF mode pb W (gR s) (colT s) +
+          FunF.rhoF pb W (gR s) (colT s) +
+          FunF.foldsF mode pb (W * toF s[2]!) (gR s) (colT s) +
+          FunF.tailF mode pb (toF s[2]!) (W * toF s[2]!) (gR s) (colT s)) ∧
         s'[0]! = wadd s[0]! acc := by
   set δ := toF s[2]!
   unfold StageB.Functional.claimTerms at e
@@ -257,8 +258,6 @@ theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {cd : Call} (
   have hr1 : ∀ j, (j < 449 ∨ 453 ≤ j) → s1[j]! = s[j]! := fun j hj => by
     rw [← hs1, get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega),
       get_set_ne _ _ _ _ (by omega)]
-  set pb : ℕ → F := fun k => toF s[14 + k]! with hpbd
-  have hpb : ∀ k < 69, Rep 0xffffffff00000001 s[14 + k]! (pb k) := fun k hk => ⟨H.pub k hk, rfl⟩
   have hgR : ∀ a, Rep 0xffffffff00000001 (StageB.times s1[453 + a % 32]! s1[485 + a / 32 % 32]!) (gR s a) := fun a => by
     rw [hr1 _ (by omega), hr1 _ (by omega)]; exact rep_gR H.pack a
   set g : ℕ → F := gR s
@@ -381,7 +380,7 @@ theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {cd : Call} (
         (by norm_num)) (by norm_num) (by norm_num)) (by norm_num)) (by norm_num) (by norm_num)
     have ac := rep_wadd g1 tm (Nat.le_trans (Nat.add_le_add_right (Nat.mul_le_mul_right _
       (show 14 + ii ≤ 31 by omega)) _) (by norm_num))
-    have muv : toF s[14 + (30 + (15 + mode - ii))]! = pb (30 + (15 + mode - ii)) := rfl
+    have muv : toF s[14 + (30 + (15 + mode - ii))]! = pb (30 + (15 + mode - ii)) := (hpb _ (by omega)).2
     have hmu : FunF.muAt mode pb W1 (ii + 1) = FunF.muAt mode pb W1 ii *
         (pb (30 + (15 + mode - ii)) * (2 - pb (30 + (15 + mode - ii)))) := muAt_succ _ _ _ _
     have hwz : ∀ x, wadd 0 x = x % 2 ^ 256 := fun x => by unfold Tarn.wadd; simp
