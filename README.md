@@ -330,21 +330,57 @@ All B7b theorems use at most `propext`, `Classical.choice` and `Quot.sound`
 `ofReduceBool`, no custom `axiom` and no `extern`. `src/` and `contracts/`
 are unchanged.
 
-Not yet proved:
-* `opening` and `deep0` (the round-zero initial claim and answers);
-* `weights`, `foldRow`, `fold1`, `leaves0` and `leaves1` (the queried leaf
-  values);
-* `sampleQueries` (the work flag, the draws and their sort and dedup);
-* `ascend`, `climb` and `logTwo`, so no `MerkleOk` predicate yet;
-* `terminal`, `load`, `fields`, `evaluate`, `group` and `block` (the final
-  polynomial and its values at the query points, so `evalC Pf (D1 Q1) =
-  u1` is open). Also open: the leaf-value loop and the round-zero terms of
-  `checks`;
+Part 2 (below) covers the remaining stages at word level. Still open:
+* the field reading of the part-2 word-level results: the leaf folds as
+  $F$ sums, the pack words and `evW` as $\sum c_j x^j$ (the lane analysis
+  of `at3_spec` applied to `group`), and `slotOf` as $\delta^{1768}$;
+* a `MerkleOk` statement against the stored roots (`ascend_spec` gives
+  the path, the root comparison is in the caller);
 * the single statement that composes the stages into `Beep.accept`. That
   needs the B7c model of proof bytes as prover messages.
 
+### BEEP verifier refinement, part 2: the raw layer (Phase B7b)
+
+The remaining stages are proved without Mathlib. The modules import only
+`Refine.Exec` and the sources, and take a stage apart one bind at a time
+(`run_guard_ok`, `run_bind_ok`, `run_pure_ok`, `forIn_inv0`), so no
+multi-loop function is unfolded whole. They are gathered with their axiom
+prints in [RefineRaw.lean](tarn/stage-b/soundness/RefineRaw.lean). Every
+statement holds for an arbitrary `Chain.hash`; hash values appear as
+`keccakOf`, `dh` (a draw) or a challenge result.
+
+* `sampleQueries_spec` (`Refine.Sample`, with `Refine.Lanes` and
+  `Refine.Perm`): the proof-of-work flag, the draw chain `qh`, the draw
+  keys, the 30-bit lane rank sort (`rank_eq`), the dedup into strictly
+  increasing indices, the count and the place of every draw.
+* `weights_spec`: the `eq` table by doubling and its lane words.
+* `foldRow_spec`, `fold1_spec`: exact limb-product sums under word bounds.
+  `leaves0_spec`, `leaves1_spec`: leaf hashes, domain points, folded
+  leaves, cursor and canonicity flag of each queried row.
+* `ascend_spec` (`Refine.Merkle`, with `logTwo_spec`, `climb_spec`,
+  `inner_step`, `outer_step`): when the flag holds, every queried path
+  ends, over some siblings, at the one node left. The height is
+  `alone + ((height - alone) & 31)`, which is the tree height whenever
+  two queries differ. With a single distinct query, `alone` is 24 and the
+  ascent runs 54 levels; the statement keeps this case rather than assume
+  it away.
+* `Refine.Open`: `challenge_ok`, `deep0_spec` (the 24-challenge chain
+  `dchain` and the absorbed answers), `opening_spec` (the seeded query
+  state, with the slot power `slotOf`), `terminal_spec` and `load_spec`.
+* `Refine.Eval`: `checks_spec` (flag and round-zero terms of `checks` as
+  folds), `checks_good`, `fields_spec`, `group_congr`, `block_congr`,
+  `evaluate_spec` (value word `evW` at each point), `final_spec`,
+  `finalStage_spec` and `finalStage_leaves`: when `finalStage` sets
+  `P.ok`, the packed polynomial's value word at each round-one point below
+  the count is the folded round-one leaf.
+
+Peak RSS under the guard: 1.8 to 2.2 GB per raw module, of which loading
+the Tarn and source imports alone is about 1.7 GB, so the raw layer does
+not get below 1.5 GB. `Refine.lean` (Mathlib) peaks at 3.8 to 3.97 GB,
+which is why the raw modules are not imported there.
+
 Build with `cd tarn/stage-b/soundness && LEAN_NUM_THREADS=1 lake build`.
-Under the RSS guard, the new modules peak between 2.9 and 3.9 GB, mostly
+Under the RSS guard, the part-1 modules peak between 2.9 and 3.9 GB, mostly
 from Mathlib imports. Any `Beep.*` import pulls `Mathlib.Tactic`, so the
 stage proofs avoid it (`Refine.Seq`). Only the bridges `Refine.Chain`,
 `Refine.Round` and `Refine.Domain` import `Beep`.

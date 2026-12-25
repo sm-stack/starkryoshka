@@ -867,10 +867,17 @@ stored claim and answers are `Beep.runV` and `Beep.runY` over the stored
 coins. `combine_spec` gives the round-one batching. `round1_spec` gives
 the round-one points, row coins and answers. `at3_spec` and `checks_z1`
 show that the final polynomial evaluates at each $z_1$ point to the folded
-answer. Still open are `opening`, `deep0`, the leaf folds, the query
-sampling with its work flag, the Merkle ascent, the final polynomial's
-loading and base-point values, and the composition into `Beep.accept`
-(B7c).
+answer. Part 2, without Mathlib (`RefineRaw.lean`), proves the other
+stages at word level: query sampling with its work flag, sort and dedup
+(`sampleQueries_spec`), the leaf folds (`leaves0_spec`, `leaves1_spec`),
+the Merkle ascent (`ascend_spec`: when the flag holds every queried path
+ends at the one node left, after $\mathrm{alone}+((h-\mathrm{alone})\,\&\,31)$
+levels, which is $h$ whenever two queries differ), `opening`, `deep0`,
+`terminal`, `load`, `fields`, `evaluate` and `checks`, and
+`finalStage_leaves`: a set flag means the packed final polynomial's value
+word at each round-one point below the count is the folded round-one
+leaf. Still open are the field reading of these word-level values and the
+composition into `Beep.accept` (B7c).
 
 The list size forces $m=4$: the fold term needs
 $e^3|F|^m\ge|F|^3L^3(K-1+k)^m$, which with $m=3$ allows only
