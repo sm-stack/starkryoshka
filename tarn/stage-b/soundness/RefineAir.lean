@@ -1,4 +1,5 @@
 import Refine.AirR3
+import Refine.AirR4
 
 /-!
 # Phase B7c, Leg C: `airCheck` over words and over `F`
@@ -15,6 +16,9 @@ import Refine.AirR3
 * `Refine.AirW3` (Mathlib-free): `airQuery` over words (`foldStage_word`,
   `eqPowers_word`, `airQuery_word` with `queryW`).
 * `Refine.AirR3`: `query_F`, the query rows (groups 8, `e8`, 9, `e9`).
+* `Refine.AirW4` (Mathlib-free): `selectors` over words (`residues_word`,
+  `prefixSums_word`, `selectors_word` with `selW`).
+* `Refine.AirR4`: `sel_F`, the selector words are `Sel.selF mode R`.
 -/
 
 #print axioms Refine.AirW.airPerm_word
@@ -23,3 +27,5 @@ import Refine.AirR3
 #print axioms Refine.chain_F
 #print axioms Refine.AirW.airQuery_word
 #print axioms Refine.query_F
+#print axioms Refine.AirW.selectors_word
+#print axioms Refine.sel_F
