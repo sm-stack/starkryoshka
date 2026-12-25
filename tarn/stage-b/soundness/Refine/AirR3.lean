@@ -53,7 +53,7 @@ theorem stepW_spec (step0 : ℕ) (h : step0 < 0xffffffff00000001) : ∀ i,
     rw [e, cast_mod, Nat.cast_mul, h2, ← pow_add, pow_succ, mul_two]
 
 theorem rep_foldW {s : Array ℕ} {st : AirF.St} {c0 size step0 BL : ℕ} {L : ℕ → ℕ} {Lf : ℕ → F}
-    (hc : ∀ i, i < 5 → Rep 0xffffffff00000001 s[165 + c0 + i]! (st.coin (c0 + i)))
+    (hc : ∀ i, i < 5 → Rep 0x10000000000000000 s[165 + c0 + i]! (st.coin (c0 + i)))
     (ho : ∀ i, i < 5 → Rep 0x10000000000000000 s[252 + i]! (O (48 + i)))
     (hstep : step0 < 0xffffffff00000001)
     (hL : ∀ j, j < 2 * size → Rep BL (L j) (Lf j)) (hP : 0xffffffff00000001 ≤ BL)
@@ -82,7 +82,7 @@ theorem rep_foldW {s : Array ℕ} {st : AirF.St} {c0 size step0 BL : ℕ} {L : �
 /-! ### `eqPowers` and the digits -/
 
 theorem rep_eqW {s : Array ℕ} {st : AirF.St} {c0 o0 lo N : ℕ}
-    (hc : ∀ i, i < N → Rep 0xffffffff00000001 s[165 + c0 + lo + i]! (st.coin (c0 + lo + i)))
+    (hc : ∀ i, i < N → Rep 0x10000000000000000 s[165 + c0 + lo + i]! (st.coin (c0 + lo + i)))
     (ho : ∀ i, i < N → Rep 0x10000000000000000 s[204 + o0 + lo + i]! (O (o0 + lo + i))) :
     ∀ n, n ≤ N → Rep 0xffffffff00000001 (eqW s c0 o0 lo n) (AirF.eqPow st O c0 o0 lo n)
   | 0, _ => by
@@ -180,7 +180,7 @@ theorem query_F (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j
     {α : F} (ha : Rep 0xffffffff00000001 s[102]! α) {BS : ℕ} {S : ℕ → F}
     (hS : ∀ i, i < 12 → Rep BS s[317 + i]! (S i)) (hBS : BS ≤ 0x40000000000000000000)
     {st : AirF.St} {mode : ℕ} (hm : st.mode = mode) (hmode : mode ≤ 1)
-    (hc : ∀ i, i < 17 → Rep 0xffffffff00000001 s[165 + i]! (st.coin i))
+    (hc : ∀ i, i < 17 → Rep 0x10000000000000000 s[165 + i]! (st.coin i))
     {BI total0 : ℕ} {X : F} (hI : Rep BI total0 X) (hBI : BI ≤ 0x100000000000000000000) :
     Rep 0x10000000000000000000 (queryW s total0 mode)
       (hF α X ((AirF.g8 O).map ((S 8 + S 9) * ·) ++ [AirF.e8 st S O] ++
@@ -219,7 +219,7 @@ theorem query_F (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j
   have ta := rep_triple (ro 48 (by norm_num)) (ro 49 (by norm_num)) (ro 50 (by norm_num))
   have tb := rep_triple (ro 51 (by norm_num)) (ro 52 (by norm_num)) (ro 53 (by norm_num))
   have cc : ∀ c0 lo N, c0 + lo + N ≤ 17 → ∀ i, i < N →
-      Rep 0xffffffff00000001 s[165 + c0 + lo + i]! (st.coin (c0 + lo + i)) := fun c0 lo N h i hi => by
+      Rep 0x10000000000000000 s[165 + c0 + lo + i]! (st.coin (c0 + lo + i)) := fun c0 lo N h i hi => by
     have := hc (c0 + lo + i) (by omega); rwa [← Nat.add_assoc, ← Nat.add_assoc] at this
   have oo : ∀ o0 lo N, o0 + lo + N ≤ 89 → ∀ i, i < N →
       Rep 0x10000000000000000 s[204 + o0 + lo + i]! (O (o0 + lo + i)) := fun o0 lo N h i hi => by

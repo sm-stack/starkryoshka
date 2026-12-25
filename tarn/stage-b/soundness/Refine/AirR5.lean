@@ -25,7 +25,7 @@ theorem rep_of_lim {B a : ℕ} (h : Lim B a) : Rep B a (toF a) := ⟨h, rfl⟩
 theorem air_F {c r : Array ℕ} {cd : Tarn.Call} (hmode : c[101]! ≤ 1)
     (ho : ∀ j, j < 89 → Lim 0x10000000000000000 c[204 + j]!) (ha : Lim 0xffffffff00000001 c[102]!)
     (hp : ∀ j, j < 11 → Lim 0xffffffff00000001 c[104 + j]!)
-    (hc : ∀ i, i < 17 → Lim 0xffffffff00000001 c[165 + i]!)
+    (hc : ∀ i, i < 17 → Lim 0x10000000000000000 c[165 + i]!)
     (hr : ∀ i, i < 8 → Lim 0x10000000000000000 c[127 + i]!)
     (hcl : Lim 0x10000000000000000000 c[100]!)
     {st : AirF.St} (hst : st.mode = c[101]!) (hsc : ∀ i, i < 17 → st.coin i = toF c[165 + i]!)
@@ -59,7 +59,7 @@ theorem air_F {c r : Array ℕ} {cd : Tarn.Call} (hmode : c[101]! ≤ 1)
   have ha2 : Rep 0xffffffff00000001 s2[102]! (toF c[102]!) := by rw [p2 _ (by omega)]; exact ha1
   have hr2 : ∀ i, i < 8 → Rep 0x10000000000000000 s2[127 + i]! (st.root i) := fun i hi => by
     rw [c2 _ (by omega) (by omega), hsr i hi]; exact rep_of_lim (hr i hi)
-  have hc2 : ∀ i, i < 17 → Rep 0xffffffff00000001 s2[165 + i]! (st.coin i) := fun i hi => by
+  have hc2 : ∀ i, i < 17 → Rep 0x10000000000000000 s2[165 + i]! (st.coin i) := fun i hi => by
     rw [c2 _ (by omega) (by omega), hsc i hi]; exact rep_of_lim (hc i hi)
   -- the three blocks of rows
   have P := perm_F ho1 ha1 (fun i hi => hS1 i (by omega)) (by norm_num)
