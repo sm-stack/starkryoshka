@@ -936,6 +936,13 @@ proofs; a second run took 6.68 s and 6.66 s. Other jobs kept the load
 average at 5–7, so these are not idle-machine times. Both reproduce the
 checked-in vectors byte for byte.
 
+A later prover speed pass (README, "Prover speed pass") keeps every
+proof above byte for byte. It brings the B6 Stage B times to 4.19–4.35 s
+NonZk and 5.37–6.37 s Zk, with peak RSS of 572–578 MB. Stage A NonZk
+takes 4.26–4.49 s and Zk 16.2 s. Each was measured back to back against
+`494480b` (6.87–6.90 s, 8.62–10.01 s, 5.17–5.24 s and 18.0 s) under a
+load average of 8–24.
+
 The Goldilocks³ rows are single runs after the safe-Rust prover pass and
 Stage A PoW tuning. The NonZk Stage A and Stage B proofs matched the
 checked-in vectors byte for byte. Zk Stage A draws fresh masks, so its

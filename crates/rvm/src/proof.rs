@@ -111,7 +111,7 @@ impl Policy {
         );
         let (log_inv_rate, folds, shrink, queries, work): Schedule =
             match (self.production, self.row_log) {
-                (true, 13) => (11, &[4; 3], &[2, 2, 1], &[21, 17, 15], &[26; 3]),
+                (true, 13) => (10, &[5, 5], &[2, 1], &[23, 18], &[22, 20]),
                 (true, 14) => (8, &[4; 3], &[2, 2, 1], &[29, 23, 20], &[24, 22, 20]),
                 (true, 18) => (
                     4,

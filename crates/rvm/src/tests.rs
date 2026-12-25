@@ -1219,7 +1219,7 @@ fn transcript_cost_is_exact() {
     for (policy, count) in [
         (Policy::ADAPTER_N24, 254),
         (Policy::SHRINK_N20, 199),
-        (Policy::CORE_SHRINK_N19, 155),
+        (Policy::CORE_SHRINK_N19, 241),
     ] {
         assert_eq!(transcript_permutations(policy), count);
     }
@@ -1307,7 +1307,7 @@ fn production_chain_verifies() {
     assert_eq!(verify(&inner.key, inner.public, &inner.bytes), Ok(()));
 }
 
-/// Hashes two evaluation domains of `2^30` elements.
+/// Hashes two evaluation domains of `2^29` elements.
 #[test]
 #[cfg_attr(
     debug_assertions,

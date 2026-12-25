@@ -82,20 +82,21 @@ SHRINK_N20 = RvmLayerSpec(
     ),
 )
 
-# Immutable core shrink (n19 = 8,192 x 64). The queries balance the rounds, so that the
-# exact permutation count fits Stage B.
+# Immutable core shrink (n19 = 8,192 x 64). Rate 2^-10 with two 32-wide folds hashes a
+# quarter of the leaves of rate 2^-11 with three 16-wide folds. The queries balance the
+# rounds, so that the exact permutation count fits Stage B; the light work keeps proving fast.
 CORE_SHRINK_N19 = RvmLayerSpec(
     name="rvm_core_shrink_n19",
     row_log=13,
     trees_r0=2,
     profile=Profile(
         log_degree=19,
-        log_inv_rate=11,
-        explicit_m=3,
-        folding_factors=[4, 4, 4],
-        domain_shrink=[2, 2, 1],
-        num_queries=[21, 17, 15],
-        grinding_bits_queries=[26, 26, 26],
+        log_inv_rate=10,
+        explicit_m=4,
+        folding_factors=[5, 5],
+        domain_shrink=[2, 1],
+        num_queries=[23, 18],
+        grinding_bits_queries=[22, 20],
         hash_size_bits=256,
         insecure_test_only=False,
     ),

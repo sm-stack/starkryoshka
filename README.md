@@ -229,6 +229,69 @@ Tarn's array accesses cost more than the register arithmetic they
 replace. The core therefore lands at 3.07M and 3.27M instead of the
 estimated 2.85–2.95M.
 
+### Prover speed pass
+
+Stage B multipoint evaluation and the Poseidon2 kernel changed on the
+prover side only. Both Stage B vectors and the NonZk Stage A vector
+reproduce byte for byte, and neither `tarn/stage-b` nor the contracts
+changed.
+
+- **BEEP evaluation:** remainders stay in the transform domain between
+  levels. A child's next transform comes from two half-size transforms
+  of the parent product, and the root folds its coefficient reversal into
+  precomputed spectra. Levels with h ≤ 8 use direct middle products.
+- **Poseidon2:** one lazily reduced width-16 kernel for the single,
+  four-way and grinding paths, canonical once at the end.
+- **RVM core:** the core shrink moves to rate 2^-10 with folds (5, 5),
+  shrinks (2, 1), queries (23, 18) and work (22, 20). This hashes a
+  quarter of the leaves, and the core program is unchanged.
+
+| Metric, 12 threads | 494480b | This pass |
+| --- | ---: | ---: |
+| Stage B NonZk prove s | 6.87, 6.90 | 4.19, 4.35 |
+| Stage B Zk prove s | 8.62, 10.01 | 5.37, 6.37 |
+| Stage B peak RSS MB | 528–532 | 572–578 |
+| Stage A NonZk prove s | 5.17, 5.24 | 4.26, 4.49 |
+| Stage A Zk prove s | 18.02 | 16.21 |
+| Stage A peak RSS MB, NonZk / Zk | 152–155 / 615–622 | 151–155 / 617–620 |
+| RVM core n19 prove s | > 82, stopped | 21.85 |
+| RVM core n19 peak RSS MB | > 2,500 | 766 |
+| RVM shrink n20 prove s | 17.1 (8 threads) | 14.73 |
+| RVM core proof B | 96,184 | 99,544 |
+| Core layer / Stage B n18 rows | 132.03 bits / 3,958 | 132.20 bits / 3,905 |
+| RVM end to end, CPU / GPU | 128.300 / 128.0565 | 128.312 / 128.0672 |
+
+Each before/after pair ran back to back on the same Stage A input.
+Other workspaces kept the load average high: 8.6–12.3 for the Stage B
+NonZk pair, 18–24 for Zk, 16–19 for Stage A NonZk, 17–20 for Zk and
+5.3 for the core. Times are relative to each other, not idle-machine
+times.
+
+The old core run was stopped by an RSS watchdog after 82 s; the earlier
+8-thread measurement was 71.5 s. The n24 adapter was not re-run: its RSS
+passed 2.2 GB within seconds while the machine was busy. Its earlier
+45.6 s therefore stands in the chain, which drops from about 134 s to
+about 82 s. The new n20 proof equals the checked-in fixture.
+
+Single-thread kernels:
+- Multipoint evaluation: 181 → 104 ns per point and polynomial at the
+  round-0 shape, and 83 → 39 ns at the round-1 shape.
+- Poseidon2: 838 → 760 ns per permutation four-way, 1,221 → 813 ns
+  single.
+
+Three approved items were measured and dropped:
+- **Lazy NTT reduction in BEEP:** 110.0 vs 110.5 ns, no gain.
+- **Stage A extension NTT as three base NTTs:** 3.94 ms against 3.12 ms
+  for the existing transform at 2^17, slower even before the transposes.
+- **ARMv8.2 SHA3 Keccak:** calling the intrinsics needs `unsafe` even
+  with the feature statically enabled. A lane-paired safe version is not
+  vectorised and runs at 0.86×.
+
+The one-tree rate 2^-8 core is not built. A second open question is how
+a fixed program could be bound without hashing it or opening a second
+tree. With the auxiliary tree, rate 2^-8 exceeds the 4,096 Stage B rows
+(4,267 or more).
+
 ### Verified Stage B EVM core
 
 The [Tarn project](tarn/stage-b) implements the complete G3 verification

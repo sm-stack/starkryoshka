@@ -30,7 +30,7 @@ const MAX_Q: usize = 64;
 const MAX_M: usize = 4;
 const MAX_N: usize = 24;
 const MAX_BLOCK: usize = 32;
-const MAX_FINAL: usize = 256;
+const MAX_FINAL: usize = 512;
 const SETUP: u8 = 128;
 
 /// Public schedule. Use generated values for production. Structural checks
@@ -244,7 +244,7 @@ impl WhirParams<'_> {
             exposure +=
                 (u32::from(q) << k) * if i == 0 { 1 } else { 3 } + 3 * (2 * k + u32::from(i > 0));
         }
-        if degree > 8 || self.height(0) < u32::from(self.frontier_depth) {
+        if 1 << degree > MAX_FINAL || self.height(0) < u32::from(self.frontier_depth) {
             return Err(Error::Params);
         }
         exposure += 3 << degree;
