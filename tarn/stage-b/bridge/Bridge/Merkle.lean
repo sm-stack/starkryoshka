@@ -72,12 +72,14 @@ theorem draws {s q : Array Nat} {round : Nat} {cd : Call} (hr : round ≤ 1)
 theorem wand15_small {n : Nat} (h : n ≤ 14) : wand n 15 = n := by
   rw [wand15]; omega
 
-/-- **The Merkle facts of a call, both rounds.** With `h0`/`h1`
-the proof-of-work hashes the query draws are cut from, every draw of
-round zero (fourteen) and round one (ten) is a distinct index whose leaf
-node climbs to the stored root; the root of round zero is the word at
-`proofAt`, the root of round one is the root slot (`103`) of the state
-`terminal` leaves. -/
+/-- **The Merkle facts of a call, both rounds.** Every query draw of
+round zero (fourteen) and round one (ten), cut from the proof-of-work hash
+`powHash`, is one of the strictly increasing distinct indices, and the
+leaf hash of distinct index `u` (`leafHash0`/`leafHash1`: the
+domain-separated `keccak` of the index and of the 256 or 768 calldata bytes
+at `lpos cursor step u`) climbs to the stored root: the word at `proofAt`
+for round zero, the root slot (`103`) of the state `terminal` leaves for
+round one. -/
 def MerkleFacts (cd : Call) : Prop :=
     ∃ s4 s5 s6 s7 s10 s11 s13 s14 : Array Nat,
       StageB.sampleQueries s4 0 cd = .ok s5 ∧ StageB.leaves0 s5 s5[101]! cd = .ok s6 ∧
@@ -86,13 +88,15 @@ def MerkleFacts (cd : Call) : Prop :=
       (1 ≤ s5[195]! ∧ s5[195]! ≤ 14 ∧
         (∀ u v, u < v → v < s5[195]! → s5[212 + u]! < s5[212 + v]!) ∧
         (∀ j, j < 14 → ∃ u, u < s5[195]! ∧ s5[212 + u]! = qdraw (powHash s4 0 cd) 0 cd j) ∧
-        ∃ H, (2 ≤ s5[195]! → H = 22) ∧ ∀ u, u < s5[195]! → s6[196 + u]! < 2 ^ 256 ∧
-          ∃ sib, (upS cd s5[212 + u]! s6[196 + u]! (ascTop 0) sib H).2.1 = cd StageB.proofAt) ∧
+        ∃ H, (2 ≤ s5[195]! → H = 22) ∧ ∀ u, u < s5[195]! →
+          ∃ sib, (upS cd s5[212 + u]! (leafHash0 cd s5[212 + u]! (lpos s5[101]! 256 u)) (ascTop 0) sib H).2.1 =
+            cd StageB.proofAt) ∧
       (1 ≤ s11[195]! ∧ s11[195]! ≤ 14 ∧
         (∀ u v, u < v → v < s11[195]! → s11[212 + u]! < s11[212 + v]!) ∧
         (∀ j, j < 10 → ∃ u, u < s11[195]! ∧ s11[212 + u]! = qdraw (powHash s10 1 cd) 1 cd j) ∧
-        ∃ H, (2 ≤ s11[195]! → H = 21) ∧ ∀ u, u < s11[195]! → s13[196 + u]! < 2 ^ 256 ∧
-          ∃ sib, (upS cd s11[212 + u]! s13[196 + u]! (ascTop 1) sib H).2.1 = s10[103]!)
+        ∃ H, (2 ≤ s11[195]! → H = 21) ∧ ∀ u, u < s11[195]! →
+          ∃ sib, (upS cd s11[212 + u]! (leafHash1 cd s11[212 + u]! (lpos s11[101]! 768 u)) (ascTop 1) sib H).2.1 =
+            s10[103]!)
 
 /-- An accepting `verify` has the Merkle facts. -/
 theorem verify_merkle {cd : Call} {r : List Nat} (e : verify cd = .ok r) : MerkleFacts cd := by
@@ -101,26 +105,29 @@ theorem verify_merkle {cd : Call} {r : List Nat} (e : verify cd = .ok r) : Merkl
     h14, h14ok, h14root, -⟩ := verify_trace e
   refine ⟨s4, s5, s6, s7, s10, s11, s13, s14, h5, h6, h7, h11, h14, ?_, ?_⟩
   · obtain ⟨c1, c2, hinc, hdr, hcov⟩ := draws (by decide) h5
-    obtain ⟨-, -, hn, hk⟩ := leaves0_shape h6
-    rw [wand15_small c2] at hn
+    obtain ⟨-, -, hn2, -, hk⟩ := leaves0_shape h6
+    rw [wand15_small c2] at hn2
+    have hn : ∀ j, j < s5[195]! → s6[196 + j]! < 2 ^ 256 := fun j hj => (hn2 j hj).1
     have hkeep : ∀ k, (k = 195 ∨ (212 ≤ k ∧ k < 228)) → s6[k]! = s5[k]! := fun k hk' => hk k (by omega)
     obtain ⟨⟨H, hH, hp⟩, -⟩ := paths (by decide) c1 c2 hinc hdr hkeep hn h7 h7ok
-    refine ⟨c1, c2, hinc, fun j hj => hcov j (by unfold choose; simpa using hj), H, hH, fun u hu => ⟨hn u hu, ?_⟩⟩
-    rw [← h7root]; exact hp u hu
+    refine ⟨c1, c2, hinc, fun j hj => hcov j (by unfold choose; simpa using hj), H, hH, fun u hu => ?_⟩
+    rw [← h7root, ← (hn2 u hu).2]; exact hp u hu
   · obtain ⟨c1, c2, hinc, hdr, hcov⟩ := draws (by decide) h11
     obtain ⟨-, -, -, -, -, hw⟩ := weights_spec h12
-    obtain ⟨-, -, hn2, hk⟩ := leaves1_shape h13
+    obtain ⟨-, -, hn2, -, hk⟩ := leaves1_shape h13
     have w195 : s12[195]! = s11[195]! := hw 195 (by decide)
     rw [w195, wand15_small c2] at hn2
     have hn : ∀ j, j < s11[195]! → s13[196 + j]! < 2 ^ 256 := fun j hj => (hn2 j hj).1
     have hkeep : ∀ k, (k = 195 ∨ (212 ≤ k ∧ k < 228)) → s13[k]! = s11[k]! := fun k hk' => by
       rw [hk k (by omega)]; exact hw k (by omega)
     obtain ⟨⟨H, hH, hp⟩, f14⟩ := paths (by decide) c1 c2 hinc hdr hkeep hn h14 h14ok
-    refine ⟨c1, c2, hinc, fun j hj => hcov j (by unfold choose; simpa using hj), H, hH, fun u hu => ⟨hn u hu, ?_⟩⟩
+    refine ⟨c1, c2, hinc, fun j hj => hcov j (by unfold choose; simpa using hj), H, hH, fun u hu => ?_⟩
     have r1 : s14[103]! = s10[103]! := by
       obtain ⟨-, -, -, -, -, -, -, -, -, -, -, hfr⟩ := sampleQueries_spec (by decide) h11
       rw [f14 103 (by decide) (by decide) (Or.inl (by decide)), hk 103 (by omega), hw 103 (by omega),
         hfr 103 (by omega)]
-    rw [← r1, ← h14root]; exact hp u hu
+    have i12 : s12[212 + u]! = s11[212 + u]! := hw _ (by omega)
+    have p12 : s12[101]! = s11[101]! := hw _ (by omega)
+    rw [← r1, ← h14root, ← i12, ← p12, ← (hn2 u hu).2.1, i12]; exact hp u hu
 
 end Bridge

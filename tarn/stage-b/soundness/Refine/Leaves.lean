@@ -551,11 +551,20 @@ theorem leaves1_spec {s s' : Array Nat} {start : Nat} {cd : Call} (hstart : star
     rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega)]
     exact g5 k hk
 
-/-- The shape of `leaves0`, with no bound: the nodes of the distinct
-indices are keccak words, and the count, the indices and the frame stay. -/
+/-- Leaf positions: `start`, then `step` further each time, wrapping as
+the verifier's `+` does. -/
+def lpos (start step : Nat) : Nat → Nat
+  | 0 => start
+  | j + 1 => wadd (lpos start step j) step
+
+/-- The shape of `leaves0`, with no bound: the node of distinct index `j`
+is the leaf hash of the 256 bytes at `lpos start 256 j`, the cursor ends
+after the last leaf, and the count, the indices and the frame stay. -/
 theorem leaves0_shape {s s' : Array Nat} {start : Nat} {cd : Call}
     (e : StageB.leaves0 s start cd = .ok s') :
-    s.size = 370 ∧ s'.size = 370 ∧ (∀ j, j < wand s[195]! 15 → s'[196 + j]! < 2 ^ 256) ∧
+    s.size = 370 ∧ s'.size = 370 ∧ (∀ j, j < wand s[195]! 15 → s'[196 + j]! < 2 ^ 256 ∧
+        s'[196 + j]! = leafHash0 cd s[212 + j]! (lpos start 256 j)) ∧
+      s'[101]! = lpos start 256 (wand s[195]! 15) ∧
       ∀ k, (k < 98 ∨ k = 99 ∨ k = 100 ∨ (101 < k ∧ k < 196) ∨ (212 ≤ k ∧ k < 228)) → s'[k]! = s[k]! := by
   unfold StageB.leaves0 at e
   rw [withCall_run] at e
@@ -569,17 +578,23 @@ theorem leaves0_shape {s s' : Array Nat} {start : Nat} {cd : Call}
   have hn : wand s[195]! 15 ≤ 15 := Nat.and_le_right
   rw [read_eq, show StageB.S.count = 195 from rfl] at hx
   generalize wand s[195]! 15 = n at hx hn ⊢
-  have L := forIn_inv0 (fun j st => st.1.size = 370 ∧ (∀ k, k < j → st.1[196 + k]! < 2 ^ 256) ∧
+  have L := forIn_inv0 (fun j st => st.1.size = 370 ∧ st.2.1 = lpos start 256 j ∧
+      (∀ k, k < j → st.1[196 + k]! < 2 ^ 256 ∧ st.1[196 + k]! = leafHash0 cd s[212 + k]! (lpos start 256 k)) ∧
       ∀ k, (k < 196 ∨ (212 ≤ k ∧ k < 228) ∨ 260 ≤ k) → st.1[k]! = s[k]!)
-    ⟨hsz, fun k h => absurd h (Nat.not_lt_zero _), fun _ _ => rfl⟩ ?st hx
+    ⟨hsz, rfl, fun k h => absurd h (Nat.not_lt_zero _), fun _ _ => rfl⟩ ?st hx
   case st =>
-    intro j ⟨st, pos, acc⟩ r hj ⟨g1, g4, g5⟩ hr
-    simp only at g1 g4 g5
+    intro j ⟨st, pos, acc⟩ r hj ⟨g1, g2, g4, g5⟩ hr
+    simp only at g1 g2 g4 g5
+    subst g2
     obtain ⟨d, hd, hr⟩ := run_bind_ok hr
     have hd := run_keccak_ok hd
+    have hidx : StdDo.uncheckedRead st (StageB.S.idx j) = s[212 + j]! := by
+      rw [read_eq, show StageB.S.idx j = 212 + j from wadd_small (by omega), g5 _ (by omega)]
     obtain ⟨xp, hxp, hr⟩ := run_bind_ok hr
     obtain ⟨fr, hfr, hr⟩ := run_bind_ok hr
     have hr := run_pure_ok hr
+    dsimp only at hd
+    rw [hidx] at hd
     subst hr hd
     refine ⟨_, rfl, ?_⟩
     have n1 : StageB.S.nodes j = 196 + j := wadd_small (by omega)
@@ -587,16 +602,16 @@ theorem leaves0_shape {s s' : Array Nat} {start : Nat} {cd : Call}
     have n3 : StageB.S.val j = 244 + j := wadd_small (by omega)
     try dsimp only
     rw [n1, n2, n3]
-    refine ⟨by rw [Exec.size_set, Exec.size_set, Exec.size_set]; exact g1, fun k hk => ?_, fun k hk => ?_⟩
+    refine ⟨by rw [Exec.size_set, Exec.size_set, Exec.size_set]; exact g1, rfl, fun k hk => ?_, fun k hk => ?_⟩
     · by_cases e : k = j
       · subst e
         rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_eq _ _ _ (by omega)]
-        exact keccakOf_lt _ _
+        exact ⟨keccakOf_lt _ _, rfl⟩
       · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega)]
         exact g4 k (by omega)
     · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega)]
       exact g5 k hk
-  obtain ⟨a1, a4, a5⟩ := L
+  obtain ⟨a1, a2, a4, a5⟩ := L
   have L2 := forIn_inv0 (fun _ st => st.size = 370 ∧ ∀ k, (k < 260 ∨ 274 ≤ k) → st[k]! = x.1[k]!)
     ⟨a1, fun _ _ => rfl⟩ ?st2 hy
   case st2 =>
@@ -608,15 +623,18 @@ theorem leaves0_shape {s s' : Array Nat} {start : Nat} {cd : Call}
     exact ⟨by rw [Exec.size_set]; exact g1, fun k hk => by rw [get_set_ne _ _ _ _ (by omega)]; exact g3 k hk⟩
   obtain ⟨b1, b3⟩ := L2
   simp only [show StageB.S.ok = 98 from rfl, show StageB.S.cursor = 101 from rfl]
-  refine ⟨hsz, by rw [Exec.size_set, Exec.size_set]; exact b1, fun j hj => ?_, fun k hk => ?_⟩
+  refine ⟨hsz, by rw [Exec.size_set, Exec.size_set]; exact b1, fun j hj => ?_, ?_, fun k hk => ?_⟩
   · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), b3 _ (by omega)]; exact a4 j hj
+  · rw [get_set_eq _ _ _ (by rw [Exec.size_set, b1]; decide)]; exact a2
   · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), b3 _ (by omega), a5 _ (by omega)]
 
 /-- The shape of `leaves1`, with no bound. -/
 theorem leaves1_shape {s s' : Array Nat} {start : Nat} {cd : Call}
     (e : StageB.leaves1 s start cd = .ok s') :
     s.size = 370 ∧ s'.size = 370 ∧ (∀ j, j < wand s[195]! 15 → s'[196 + j]! < 2 ^ 256 ∧
+        s'[196 + j]! = leafHash1 cd s[212 + j]! (lpos start 768 j) ∧
         s'[228 + j]! = wshr 193 (ptHash 1 s[212 + j]! cd)) ∧
+      s'[101]! = lpos start 768 (wand s[195]! 15) ∧
       ∀ k, (k < 98 ∨ k = 99 ∨ k = 100 ∨ (101 < k ∧ k < 196) ∨ (212 ≤ k ∧ k < 228) ∨ 260 ≤ k) →
         s'[k]! = s[k]! := by
   unfold StageB.leaves1 at e
@@ -630,13 +648,15 @@ theorem leaves1_shape {s s' : Array Nat} {start : Nat} {cd : Call}
   have hn : wand s[195]! 15 ≤ 15 := Nat.and_le_right
   rw [read_eq, show StageB.S.count = 195 from rfl] at hx
   generalize wand s[195]! 15 = n at hx hn ⊢
-  have L := forIn_inv0 (fun j st => st.1.size = 370 ∧ (∀ k, k < j → st.1[196 + k]! < 2 ^ 256 ∧
+  have L := forIn_inv0 (fun j st => st.1.size = 370 ∧ st.2.1 = lpos start 768 j ∧
+      (∀ k, k < j → st.1[196 + k]! < 2 ^ 256 ∧ st.1[196 + k]! = leafHash1 cd s[212 + k]! (lpos start 768 k) ∧
         st.1[228 + k]! = wshr 193 (ptHash 1 s[212 + k]! cd)) ∧
       ∀ k, (k < 196 ∨ (212 ≤ k ∧ k < 228) ∨ 260 ≤ k) → st.1[k]! = s[k]!)
-    ⟨hsz, fun k h => absurd h (Nat.not_lt_zero _), fun _ _ => rfl⟩ ?st hx
+    ⟨hsz, rfl, fun k h => absurd h (Nat.not_lt_zero _), fun _ _ => rfl⟩ ?st hx
   case st =>
-    intro j ⟨st, pos, acc⟩ r hj ⟨g1, g4, g5⟩ hr
-    simp only at g1 g4 g5
+    intro j ⟨st, pos, acc⟩ r hj ⟨g1, g2, g4, g5⟩ hr
+    simp only at g1 g2 g4 g5
+    subst g2
     obtain ⟨d, hd, hr⟩ := run_bind_ok hr
     have hd := run_keccak_ok hd
     obtain ⟨xp, hxp, hr⟩ := run_bind_ok hr
@@ -645,8 +665,8 @@ theorem leaves1_shape {s s' : Array Nat} {start : Nat} {cd : Call}
       rw [read_eq, show StageB.S.idx j = 212 + j from wadd_small (by omega), g5 _ (by omega)]
     obtain ⟨fr, hfr, hr⟩ := run_bind_ok hr
     have hr := run_pure_ok hr
-    dsimp only at hxp
-    rw [hidx] at hxp
+    dsimp only at hxp hd
+    rw [hidx] at hxp hd
     subst hr hd hxp
     refine ⟨_, rfl, ?_⟩
     have n1 : StageB.S.nodes j = 196 + j := wadd_small (by omega)
@@ -654,23 +674,25 @@ theorem leaves1_shape {s s' : Array Nat} {start : Nat} {cd : Call}
     have n3 : StageB.S.val j = 244 + j := wadd_small (by omega)
     try dsimp only
     rw [n1, n2, n3]
-    refine ⟨by rw [Exec.size_set, Exec.size_set, Exec.size_set]; exact g1, fun k hk => ?_, fun k hk => ?_⟩
+    refine ⟨by rw [Exec.size_set, Exec.size_set, Exec.size_set]; exact g1, rfl, fun k hk => ?_, fun k hk => ?_⟩
     · by_cases e : k = j
       · subst e
-        refine ⟨?_, ?_⟩
+        refine ⟨?_, ?_, ?_⟩
         · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_eq _ _ _ (by omega)]
           exact keccakOf_lt _ _
+        · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_eq _ _ _ (by omega)]; rfl
         · rw [get_set_ne _ _ _ _ (by omega), get_set_eq _ _ _ (by rw [Exec.size_set]; omega)]
       · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega),
           get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega)]
         exact g4 k (by omega)
     · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega)]
       exact g5 k hk
-  obtain ⟨a1, a4, a5⟩ := L
+  obtain ⟨a1, a2, a4, a5⟩ := L
   simp only [show StageB.S.ok = 98 from rfl, show StageB.S.cursor = 101 from rfl]
-  refine ⟨hsz, by rw [Exec.size_set, Exec.size_set]; exact a1, fun j hj => ?_, fun k hk => ?_⟩
+  refine ⟨hsz, by rw [Exec.size_set, Exec.size_set]; exact a1, fun j hj => ?_, ?_, fun k hk => ?_⟩
   · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega),
       get_set_ne _ _ _ _ (by omega)]; exact a4 j hj
+  · rw [get_set_eq _ _ _ (by rw [Exec.size_set, a1]; decide)]; exact a2
   · rw [get_set_ne _ _ _ _ (by omega), get_set_ne _ _ _ _ (by omega), a5 _ (by omega)]
 
 end Refine.Raw

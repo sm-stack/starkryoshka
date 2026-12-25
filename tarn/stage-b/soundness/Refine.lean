@@ -46,6 +46,10 @@ import Refine.Domain
 These modules import no Mathlib and are gathered, with their axiom prints,
 in `RefineRaw.lean`, so this file stays under the memory budget.
 
+`Refine.Glue` (Mathlib, its own axiom prints, not imported here for the
+same reason) reads two of them in `F`: `toF_slotOf` (`δ^1768`) and
+`weights_eq` (the multilinear `eq` table of the five coins, `lim_eqE`).
+
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most.
 -/

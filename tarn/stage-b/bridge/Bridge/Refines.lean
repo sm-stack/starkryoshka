@@ -44,7 +44,7 @@ theorem verify_final {cd : Call} {r : List Nat} (e : verify cd = .ok r) : FinalF
   obtain ⟨-, -, -, -, -, -, -, cc, -⟩ := sampleQueries_spec (by decide) h11
   have cc' : s11[195]! ≤ 10 := cc
   obtain ⟨-, -, -, -, -, hw⟩ := weights_spec h12
-  obtain ⟨-, -, hn2, hk⟩ := leaves1_shape h13
+  obtain ⟨-, -, hn2, -, hk⟩ := leaves1_shape h13
   have w195 : s12[195]! = s11[195]! := hw 195 (by decide)
   rw [w195, wand15_small c2] at hn2
   have kidx : ∀ k, (k = 195 ∨ (212 ≤ k ∧ k < 228)) → s13[k]! = s11[k]! := fun k hk' => by
@@ -61,7 +61,7 @@ theorem verify_final {cd : Call} {r : List Nat} (e : verify cd = .ok r) : FinalF
   · have hj10 : j < 10 := by omega
     have := p3 j hj10 (by rw [t99, c14]; exact hj)
     rw [(tvals j hj10).1, (tvals j hj10).2, f14 _ (by omega) (by omega) (Or.inr (by omega)),
-      f14 _ (by omega) (by omega) (Or.inr (by omega)), (hn2 j hj).2, hw (212 + j) (by omega)] at this
+      f14 _ (by omega) (by omega) (Or.inr (by omega)), (hn2 j hj).2.2, hw (212 + j) (by omega)] at this
     exact this
 
 /-- **Word-level refinement of an accepting `verify`.** -/

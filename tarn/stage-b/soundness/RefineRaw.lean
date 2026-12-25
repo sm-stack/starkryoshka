@@ -26,8 +26,8 @@ others.
 * `Refine.Leaves`: `foldRow_spec`/`fold1_spec` (exact sums of limb products
   under word bounds), `leaves0_spec`/`leaves1_spec` (leaf hashes, domain
   points, folded leaves, cursor, canonicity flag), and with no bound at
-  all `leaves0_shape`/`leaves1_shape` (keccak-word nodes, round-one
-  points, the count and indices kept).
+  all `leaves0_shape`/`leaves1_shape` (leaf hashes at the wrapping
+  positions `lpos`, round-one points, cursor, the count and indices kept).
 * `Refine.Merkle`: `upS`, a Merkle path over any siblings; `logTwo_spec`,
   `climb_spec`/`climb_any` (the latter with no cursor bound, siblings at
   wrapping positions `cpos`), and `ascend_spec` (no cursor bound): when

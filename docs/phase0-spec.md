@@ -876,8 +876,33 @@ levels, which is $h$ whenever two queries differ), `opening`, `deep0`,
 `terminal`, `load`, `fields`, `evaluate` and `checks`, and
 `finalStage_leaves`: a set flag means the packed final polynomial's value
 word at each round-one point below the count is the folded round-one
-leaf. Still open are the field reading of these word-level values and the
-composition into `Beep.accept` (B7c).
+leaf. In $F$ (`Refine/Glue.lean`), the slot power is $\delta^{1768}$ and the
+`weights` table is the multilinear $\mathrm{eq}$ table of its coins, with exact
+limbs.
+
+The bytecode bridge (`tarn/stage-b/bridge`, Phase B7c, partial) imports
+the generated Tarn project. It proves `bytecode_refines` for an arbitrary
+`Chain.hash`: a call on which the deployed `Verified.code` returns, with
+its satellites pinned, returns `[1]` and is an accepting `verify`. Two
+groups of facts hold for it:
+
+* **Merkle, both rounds.** Every query draw is a distinct index whose
+  domain-separated leaf hash of the opened calldata climbs to the stored
+  root. The climb takes $22-\mathrm{round}$ levels once two indices
+  differ.
+* **Final check.** The packed final polynomial, evaluated at the domain
+  point of each round-one index, is that index's folded leaf.
+
+Axioms are at most `propext`, `Classical.choice` and `Quot.sound`; the
+generated `Verified.bytecode` uses `propext` and `Quot.sound` only.
+
+Still open:
+
+* the field reading of the folded leaf values and of `evW`;
+* a concrete AIR `Model` (`Cons`, `Op`, `Term`, `ClaimW` with `hBool` and
+  `hDeg`), without which `Beep.accept` cannot be stated for this verifier;
+* the Fiat–Shamir step from one hashed transcript to the random-coin
+  soundness bound, which needs a random-oracle assumption on the hash.
 
 The list size forces $m=4$: the fold term needs
 $e^3|F|^m\ge|F|^3L^3(K-1+k)^m$, which with $m=3$ allows only

@@ -22,7 +22,8 @@ rebuilt.
   is an accepting `verify` with result `[1]`.
 * `Bridge.verify_merkle` (`Bridge/Merkle.lean`): the Merkle facts of both
   rounds (`MerkleFacts`): every query draw is a distinct index whose leaf
-  node climbs, by `upS`, to the stored root (`cd proofAt` for round zero,
+  hash (`leafHash0`/`leafHash1` of the calldata at `lpos`) climbs, by
+  `upS`, to the stored root (`cd proofAt` for round zero,
   the round-one root slot of `terminal` for round one), over `22 - round`
   levels as soon as two indices are distinct.
 * `Bridge.verify_final` (`Bridge/Refines.lean`): the final check
