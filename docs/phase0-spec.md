@@ -846,6 +846,19 @@ them with the exact Stage A rationals of soundcalc. The axioms are
 and [soundcalc](../soundcalc/soundcalc_wrapper/beep.py) recomputes the same
 rational from it.
 
+The field is proved in Lean as well
+([soundness/Refine](../tarn/stage-b/soundness/Refine), Phase B7a).
+`goldilocks_prime` is Lucas' test with witness 7, using kernel-checked
+binary powering. `poly_irreducible` reduces $X^p$ modulo $u^3-u-1$ in the
+kernel and refutes a root with an explicit Bézout identity. `card_F` gives
+$|F_p[u]/(u^3-u-1)|=p^3$. `beep_stage_b_sound_concrete` instantiates the
+theorem on this field, with the protocol's embedding of 63-bit domain
+words, so its only remaining hypothesis is that the model has no valid
+trace. `Refine.Packed` shows that the verifier's packed register operations
+compute in that field: the `src/` definitions themselves, compiled
+unchanged by a `StageBSrc` library. The loops, buffers and transcript of
+the verifier are not yet connected to `Beep.accept`.
+
 The list size forces $m=4$: the fold term needs
 $e^3|F|^m\ge|F|^3L^3(K-1+k)^m$, which with $m=3$ allows only
 $L\le2^{44}$, far below what the certificates reach at the agreements the

@@ -1,16 +1,32 @@
 name = "beep-soundness"
-defaultTargets = ["StageBParams", "Beep", "BeepSoundness"]
+defaultTargets = ["StageBParams", "Beep", "BeepSoundness", "StageBSrc", "Refine"]
 
 [[require]]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
 rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
 
+# The Tarn library at the revision that builds the deployed Stage B core
+# (`../.tarn/lakefile.toml`). It has no dependencies.
+[[require]]
+name = "tarn"
+git = "https://github.com/sm-stack/tarn"
+rev = "7dfdba89cf34b5ce9296c695442741264a1a5208"
+subDir = "formal"
+
 # The pure parameter module shared with the Tarn verifier.
 [[lean_lib]]
 name = "StageBParams"
 srcDir = "../src"
 roots = ["Params"]
+
+# The Tarn verifier sources themselves, compiled unchanged from `../src` with
+# the options of the `Sources` library of the Tarn project.
+[[lean_lib]]
+name = "StageBSrc"
+srcDir = "../src"
+roots = ["Protocol", "Layout", "Reduce", "Opening", "Queries", "Bounds", "Air", "Claims", "Final", "Functional", "Remote", "Main"]
+leanOptions = { maxHeartbeats = 64000000, maxRecDepth = 65536, weak.tarn.kernelSeconds = 120, weak.tarn.projectSites = true }
 
 [[lean_lib]]
 name = "Beep"
@@ -23,3 +39,8 @@ name = "BeepSoundness"
 [[lean_lib]]
 name = "Recmo"
 roots = ["Recmo.Lvm6AffHF", "Recmo.Lvm6AffIncidIso", "Recmo.Lvm6AffInterpolation", "Recmo.Lvm6AffPolyBivDeg", "Recmo.Lvm6AffPolyHensel", "Recmo.Lvm6AffPolyResSpec", "Recmo.PackedBundle0016", "Recmo.PackedBundle0054", "Recmo.PackedBundle0055", "Recmo.PackedBundle0056", "Recmo.PackedBundle0057", "Recmo.PackedBundle0058", "Recmo.PackedBundle0084", "Recmo.PackedRS", "Recmo.PackedMixture", "Recmo.RS130Guess", "Recmo.RS130Occupancy", "Recmo.RS130Dual"]
+
+# Phase B7: the concrete field and the refinement of the Tarn verifier.
+[[lean_lib]]
+name = "Refine"
+roots = ["Refine", "Refine.Prime", "Refine.Field", "Refine.Packed", "Refine.Concrete"]

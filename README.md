@@ -229,6 +229,56 @@ Tarn's array accesses cost more than the register arithmetic they
 replace. The core therefore lands at 3.07M and 3.27M instead of the
 estimated 2.85–2.95M.
 
+### Concrete field and packed arithmetic (Phase B7a)
+
+[soundness/Refine](tarn/stage-b/soundness/Refine) ties the Stage B
+soundness proof to the field and the arithmetic the verifier computes
+with. It does not yet connect the verifier's control flow to the protocol
+(B7b, B7c).
+
+* `goldilocks_prime`: $p=2^{64}-2^{32}+1$ is prime, by Lucas' test with
+  witness 7. The powers are computed by binary powering and checked by the
+  kernel.
+* `poly_irreducible` and `card_F`: $X^3-X-1$ has no root in $\mathbb F_p$,
+  so it is irreducible. A root $r$ would satisfy $r=r^p=h(r)$, where $h$ is
+  $X^p$ reduced modulo the cubic, computed by the kernel. An explicit
+  Bézout identity checked by `linear_combination` then gives $1=0$. So
+  $F=\mathbb F_p[u]/(u^3-u-1)$ is a field with $p^3$ elements.
+* `beep_stage_b_sound_concrete`, `beep_composed_nonzk_concrete` and
+  `beep_composed_zk_concrete` instantiate the Stage B theorems on this
+  $F$. The 63-bit domain words embed by $w\mapsto w\in\mathbb F_p$, so the
+  hypotheses on $|F|$ and on the domain words are discharged in Lean. The
+  field is no longer checked only by soundcalc's `verify_field`.
+* `Refine.Packed` proves that the packed register operations of
+  [src/](tarn/stage-b/src) compute in $F$. These are the definitions
+  themselves, compiled unchanged from `../src` by a `StageBSrc` library,
+  with `toF a = l_0 + l_1u + l_2u^2`. Covered: `pack`, `times`/`mul`, `sum2`,
+  `square`, `times1`, `squareN`, word addition, small multiples, `sub`,
+  `wsub`, `less`, `less one`, `mulU`, `triple`, `join`, `wide`, `canon`,
+  `thin` and its inverse, `ofBase`, `one`, `foldY`, `clean` of `carry`
+  (canonicity) and of an or, base-field `mulmod`, and one Horner step of
+  `Final.at3` on lane words. Each lemma states the limb bounds it needs,
+  and exactness comes from the kernel-checked lemmas of
+  [src/Bounds.lean](tarn/stage-b/src/Bounds.lean).
+
+The new theorems use at most `propext`, `Classical.choice` and
+`Quot.sound` (see `Refine.lean`), with no `sorry`, no `native_decide` and
+no custom `axiom`. `src/` and `contracts/` are unchanged, and the Tarn
+core stays on `[propext, Quot.sound]`.
+
+Still outside these theorems:
+* the verifier's loops and buffers, and the invariants that keep the limb
+  bounds (B7b);
+* the concrete AIR model and the Fiat–Shamir and Merkle compilation
+  (B7c);
+* the Keccak random-oracle model and the Stage A analysis, which remain
+  modelling assumptions.
+
+Build with `cd tarn/stage-b/soundness && LEAN_NUM_THREADS=2 lake build`.
+Each `Refine` module checked in under 10 s, with a peak RSS of 3.3 GB
+(`Refine.Packed`) and 3.6 GB (`Refine.lean`, mostly the Mathlib imports).
+The existing `BeepSoundness.lean` alone peaks at 3.7 GB.
+
 ### Prover speed pass
 
 Stage B multipoint evaluation and the Poseidon2 kernel changed on the

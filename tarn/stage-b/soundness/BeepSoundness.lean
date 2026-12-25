@@ -57,10 +57,11 @@ covers
 
 ## Modelling boundary
 
-* The field is any finite field `F` with `|F| = p^3`, `p` the Goldilocks prime.
-  That `F_p[u]/(u^3 - u - 1)` is a field is checked outside Lean (soundcalc
-  `verify_field`). The embedding of 63-bit words into `F` is any injection;
-  in the protocol it is `w ↦ w ∈ F_p ⊂ F` (`w < 2^63 < p`).
+* The field is any finite field `F` with `|F| = p^3`, `p` the Goldilocks prime,
+  and the embedding of 63-bit words into `F` is any injection.
+  `Refine.Concrete.beep_stage_b_sound_concrete` instantiates both:
+  `F = F_p[u]/(u^3 - u - 1)`, proved a field of `p^3` elements in
+  `Refine.Field`, and `w ↦ w ∈ F_p ⊂ F` (`w < 2^63 < p`).
 * The Stage B AIR is abstract (`Model.Cons`, `Model.Op`, `Model.Term`), tied to
   the committed table by `Model.hBool` and `Model.hDeg`. The concrete AIR is not
   re-derived here.
