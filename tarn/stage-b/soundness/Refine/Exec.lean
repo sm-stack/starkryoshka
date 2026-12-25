@@ -173,3 +173,83 @@ theorem get_set_ne (s : Array Nat) (i v j : Nat) (h : i ≠ j) : (s.set! i v)[j]
   rw [get_set]; simp [h]
 
 end Refine.Exec
+
+/-! ### Peeling a stage one bind at a time
+
+These take a hypothesis `run (x >>= k) cd = .ok b` apart without simplifying
+`k`, so the later loops of a stage are never unfolded together. -/
+
+namespace Refine.Exec
+
+open Tarn Tarn.Surface
+
+theorem if_t {α : Type} {c : Prop} [Decidable c] {a b : α} (h : c) : (if c then a else b) = a := by
+  simp [h]
+
+theorem if_f {α : Type} {c : Prop} [Decidable c] {a b : α} (h : ¬ c) : (if c then a else b) = b := by
+  simp [h]
+
+theorem run_bind_ok {α β : Type} {x : StdDo.Action α} {k : α → StdDo.Action β} {cd : Call} {b : β}
+    (e : StdDo.run (x >>= k) cd = .ok b) :
+    ∃ a, StdDo.run x cd = .ok a ∧ StdDo.run (k a) cd = .ok b := by
+  rw [run_bind] at e; exact bind_eq_ok.1 e
+
+theorem run_pure_ok {α : Type} {a b : α} {cd : Call}
+    (e : StdDo.run (pure a : StdDo.Action α) cd = .ok b) : a = b := by
+  rw [run_pure] at e; injection e
+
+/-- The size check that opens a stage. -/
+theorem run_guard_ok {β : Type} {c : Bool} {J : Unit → StdDo.Action β} {cd : Call} {b : β}
+    (e : StdDo.run (if c = true then (throw [] : StdDo.Action Unit) >>= J else J ()) cd = .ok b) :
+    c = false ∧ StdDo.run (J ()) cd = .ok b := by
+  cases c with
+  | false => exact ⟨rfl, e⟩
+  | true =>
+    exfalso
+    obtain ⟨_, he, _⟩ := run_bind_ok e
+    rw [run_throw] at he; cases he
+
+theorem withCall_run {α : Type} (f : [CallCtx] → Pure α) (cd : Call) :
+    Pure.withCall f cd = @f ⟨cd⟩ cd := rfl
+
+theorem run_keccak_ok {parts : List (Nat × Nat × Nat)} {cd : Call} {a : Nat}
+    (e : StdDo.run (monadLift (Pure.keccakPacked parts) : StdDo.Action Nat) cd = .ok a) :
+    a = keccakOf cd parts := by
+  injection e.symm
+
+/-- A loop over `[a:b]` that never breaks, with an invariant indexed by turns. -/
+theorem forIn_inv {σ : Type} {a b : Nat} {init t : σ} {f : Nat → σ → StdDo.Action (ForInStep σ)}
+    {cd : Call} (I : Nat → σ → Prop) (h0 : I 0 init)
+    (step : ∀ i s r, i < b - a → I i s → StdDo.run (f (a + i) s) cd = .ok r →
+      ∃ t, r = .yield t ∧ I (i + 1) t)
+    (e : StdDo.run (forIn [a:b] init f) cd = .ok t) : I (b - a) t := by
+  rw [run_forIn] at e
+  have hs : ([a:b] : Std.Legacy.Range).size = b - a := by
+    show (b - a + 1 - 1) / 1 = b - a
+    rw [Nat.add_sub_cancel, Nat.div_one]
+  rw [hs] at e
+  refine loopExc_inv (b - a) _ I ?_ (b - a) init (Nat.le_refl _) (by rw [Nat.sub_self]; exact h0) t e
+  intro i s hi hs r hr
+  have hidx : a + (b - a - min (b - a - i) (b - a)) * 1 = a + i := by
+    rw [Nat.min_eq_left (Nat.sub_le _ _), Nat.mul_one]; omega
+  have hr' : StdDo.run (f (a + i) s) cd = r := by
+    rw [← hidx]; exact hr
+  constructor
+  · intro t ht
+    obtain ⟨t', h1, _⟩ := step i s _ hi hs (hr'.trans ht)
+    cases h1
+  · intro t ht
+    obtain ⟨t', h1, h2⟩ := step i s _ hi hs (hr'.trans ht)
+    cases h1; exact h2
+
+/-- `forIn_inv` from zero. -/
+theorem forIn_inv0 {σ : Type} {n : Nat} {init t : σ} {f : Nat → σ → StdDo.Action (ForInStep σ)}
+    {cd : Call} (I : Nat → σ → Prop) (h0 : I 0 init)
+    (step : ∀ i s r, i < n → I i s → StdDo.run (f i s) cd = .ok r →
+      ∃ t, r = .yield t ∧ I (i + 1) t)
+    (e : StdDo.run (forIn [:n] init f) cd = .ok t) : I n t := by
+  have := forIn_inv (a := 0) (b := n) I h0
+    (fun i s r hi hs hr => step i s r (by omega) hs (by rw [Nat.zero_add] at hr; exact hr)) e
+  rwa [Nat.sub_zero] at this
+
+end Refine.Exec

@@ -13,6 +13,10 @@ import Refine.Combine
 import Refine.Round1
 import Refine.Horner
 import Refine.Domain
+import Refine.Draw
+import Refine.Lanes
+import Refine.Perm
+import Refine.Sample
 
 /-!
 # Phase B7a: the concrete field and the packed arithmetic
@@ -40,6 +44,18 @@ import Refine.Domain
 * `Refine.Combine`: `combine_spec`, the round-one batching `γ`, claim.
 * `Refine.Round1`: `round1_spec`, the round-one points, row coins, answers.
 * `Refine.Horner`: `at3_spec` (`∑ c_j z^j`) and `checks_z1`.
+
+# Phase B7b part 2: the query, Merkle and final stages, Mathlib-free
+
+These modules import only `Refine.Exec` and the sources, and take each stage
+apart one bind at a time (`run_bind_ok`), so no loop is unfolded with the
+others.
+
+* `Refine.Draw`: `dh`, the value of a draw (`drawHash_eq`).
+* `Refine.Lanes`: `rank_eq`, the 30-bit lane rank of the query sort.
+* `Refine.Perm`: `surj_of_inj` and the ranks of distinct keys.
+* `Refine.Sample`: `sampleQueries_spec`, the proof of work, the draws, the
+  sort and the dedup of either round.
 
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most.
@@ -114,3 +130,11 @@ The axioms of the main theorems are printed below: each is
 #print axioms Refine.round1_spec
 #print axioms Refine.at3_spec
 #print axioms Refine.checks_z1
+#print axioms Refine.Exec.forIn_inv
+#print axioms Refine.Exec.run_bind_ok
+#print axioms Refine.Raw.drawHash_eq
+#print axioms Refine.Raw.rank_eq
+#print axioms Refine.Raw.surj_of_inj
+#print axioms Refine.Raw.Keys.rk_onto
+#print axioms Refine.Raw.dedup_step
+#print axioms Refine.Raw.sampleQueries_spec
