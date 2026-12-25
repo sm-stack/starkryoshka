@@ -20,6 +20,7 @@ import Refine.Sample
 import Refine.Weights
 import Refine.Leaves
 import Refine.Merkle
+import Refine.Open
 
 /-!
 # Phase B7a: the concrete field and the packed arithmetic
@@ -70,6 +71,11 @@ others.
   `alone + ((height - alone) &&& 31)`, the height itself whenever two
   queries differ (with a single query `alone` is 24 and the wrapped count
   gives 54 levels; the statement says so rather than assuming it away).
+* `Refine.Open`: `challenge_ok` (an accepted challenge is a canonical draw,
+  coin `wide` of it), `deep0_spec` (the 24-challenge chain `dchain` and the
+  absorbed answers), `opening_spec` (the seeded query state, slot power
+  `slotOf`), `terminal_spec` (the absorbed final polynomial) and
+  `load_spec` (its 128 coefficients and their carries).
 
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most.
@@ -162,3 +168,8 @@ The axioms of the main theorems are printed below: each is
 #print axioms Refine.Raw.inner_step
 #print axioms Refine.Raw.outer_step
 #print axioms Refine.Raw.ascend_spec
+#print axioms Refine.Raw.challenge_ok
+#print axioms Refine.Raw.deep0_spec
+#print axioms Refine.Raw.opening_spec
+#print axioms Refine.Raw.terminal_spec
+#print axioms Refine.Raw.load_spec
