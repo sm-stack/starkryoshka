@@ -1,0 +1,22 @@
+name = "stage-b-bridge"
+defaultTargets = ["Bridge"]
+# Share the generated Tarn project's packages, so the shipped artifact and
+# Tarn itself are reused as built by `make tarn-check` and never rebuilt.
+packagesDir = "../.tarn/.lake/packages"
+
+# The generated Tarn project (gitignored, produced by `make tarn-check`):
+# `Verified.bytecode` and the `Sources` library compiled from `../src`.
+[[require]]
+name = "contract"
+path = "../.tarn"
+
+# The Mathlib-free refinement modules of `../soundness`, compiled here
+# against the very `Sources` the artifact was proved for.
+[[lean_lib]]
+name = "RefineRawB"
+srcDir = "../soundness"
+roots = ["Refine.Exec", "Refine.Draw", "Refine.Lanes", "Refine.Perm", "Refine.Sample", "Refine.Weights", "Refine.Leaves", "Refine.Merkle", "Refine.Open", "Refine.Eval"]
+
+[[lean_lib]]
+name = "Bridge"
+globs = ["Bridge", "Bridge.+"]
