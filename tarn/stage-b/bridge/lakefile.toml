@@ -1,8 +1,15 @@
 name = "stage-b-bridge"
 defaultTargets = ["Bridge"]
-# Share the generated Tarn project's packages, so the shipped artifact and
-# Tarn itself are reused as built by `make tarn-check` and never rebuilt.
-packagesDir = "../.tarn/.lake/packages"
+# Share the packages of `../soundness` (Mathlib and Tarn at the revisions it
+# pins), so Mathlib is never rebuilt here. The generated Tarn project pins
+# the same Tarn revision, so its artifact is reused as built by
+# `make tarn-check`.
+packagesDir = "../soundness/.lake/packages"
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
 
 # The generated Tarn project (gitignored, produced by `make tarn-check`):
 # `Verified.bytecode` and the `Sources` library compiled from `../src`.
@@ -10,12 +17,13 @@ packagesDir = "../.tarn/.lake/packages"
 name = "contract"
 path = "../.tarn"
 
-# The Mathlib-free refinement modules of `../soundness`, compiled here
-# against the very `Sources` the artifact was proved for.
+# The refinement modules of `../soundness` (and the BEEP game they land
+# on), compiled here against the very `Sources` the artifact was proved
+# for. Only the modules the bridge imports are built.
 [[lean_lib]]
-name = "RefineRawB"
+name = "RefineB"
 srcDir = "../soundness"
-roots = ["Refine.Exec", "Refine.Draw", "Refine.Lanes", "Refine.Perm", "Refine.Sample", "Refine.Weights", "Refine.Leaves", "Refine.Merkle", "Refine.Open", "Refine.Eval"]
+globs = ["Refine.+", "Beep.+"]
 
 [[lean_lib]]
 name = "Bridge"

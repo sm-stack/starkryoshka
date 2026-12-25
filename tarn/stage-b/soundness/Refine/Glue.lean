@@ -88,7 +88,7 @@ theorem lim_sub' {A a b : ℕ} (ha : Lim A a) (hA : A ≤ 0xff0000000000000000ff
   exact ⟨e ▸ lim_reg (by omega) (by omega) (by omega) (by omega), t⟩
 
 /-- **`eqE` is `eqF` of its coins**, with its limb bound. -/
-theorem lim_eqE {r : ℕ → ℕ} (hr : ∀ t, Wide (r t)) : ∀ b, b ≤ 5 → ∀ i,
+theorem lim_eqE {r : ℕ → ℕ} (hr : ∀ t < 5, Wide (r t)) : ∀ b, b ≤ 5 → ∀ i,
     Lim (0x10000000000000000 + b * 0xffffffff0000000100) (Raw.eqE r b i) ∧
       toF (Raw.eqE r b i) = eqF (fun t => toF (r t)) b i
   | 0, _, i => by
@@ -99,20 +99,20 @@ theorem lim_eqE {r : ℕ → ℕ} (hr : ∀ t, Wide (r t)) : ∀ b, b ≤ 5 → 
     have hA : 0x10000000000000000 + b * 0xffffffff0000000100 ≤ 0xff0000000000000000ff := by omega
     by_cases h : i < 2 ^ b
     · obtain ⟨l, e⟩ := lim_eqE hr b (by omega) i
-      obtain ⟨lt, et⟩ := lim_times (l.wide (by omega)) (hr b)
+      obtain ⟨lt, et⟩ := lim_times (l.wide (by omega)) (hr b (by omega))
       obtain ⟨ls, es⟩ := lim_sub' l hA lt
       simp only [Raw.eqE, eqF, h, ↓reduceIte]
       refine ⟨ls.mono (by omega), ?_⟩
       rw [es, et, e]; ring
     · obtain ⟨l, e⟩ := lim_eqE hr b (by omega) (i - 2 ^ b)
-      obtain ⟨lt, et⟩ := lim_times (l.wide (by omega)) (hr b)
+      obtain ⟨lt, et⟩ := lim_times (l.wide (by omega)) (hr b (by omega))
       simp only [Raw.eqE, eqF, h, ↓reduceIte]
       exact ⟨lt.mono (by omega), by rw [et, e]⟩
 
 /-- **The `eq` table of `weights` over `F`.** With wide coins, every one of
 the 32 stored entries is the multilinear `eq` table of the five coins. -/
 theorem weights_eq {s s' : Array ℕ} {first : ℕ} {cd : Tarn.Call}
-    (e : StageB.weights s first cd = .ok s') (hc : ∀ t, Wide (Raw.wcoin s first t)) :
+    (e : StageB.weights s first cd = .ok s') (hc : ∀ t < 5, Wide (Raw.wcoin s first t)) :
     ∀ i, i < 32 → toF s'[274 + i]! =
       ∏ t ∈ range 5, if i.testBit t then toF (Raw.wcoin s first t) else 1 - toF (Raw.wcoin s first t) := by
   obtain ⟨-, -, -, h, -⟩ := Raw.weights_spec e

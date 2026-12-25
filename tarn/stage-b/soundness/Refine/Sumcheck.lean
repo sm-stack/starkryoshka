@@ -86,7 +86,8 @@ def SumInv (cd : Call) (s0 : Array ℕ) (first pos0 i : ℕ) (st : Array ℕ × 
       toF st.1[139 + (t : ℕ)]! = ySeq (fun j t => toF s0[119 + 5 * (t : ℕ) + j]!) (eAt cd pos0)
         (fun j => toF st.1[105 + first + j]!) (fun t => toF s0[139 + (t : ℕ)]!) i t) ∧
     (∀ j < i, Lim 0xffffffff00000001 st.1[105 + first + j]!) ∧
-    (∀ k, (k < 105 + first + i → k < 105 + first) → (k < 139 ∨ 143 ≤ k) → st.1[k]! = s0[k]!)
+    (∀ k, (k < 105 + first + i → k < 105 + first) → (k < 139 ∨ 143 ≤ k) → st.1[k]! = s0[k]!) ∧
+    (0 < i → Lim 0x40000000000000000 st.2.1)
 
 /-- Four answer updates: each reads only slots the others leave alone. -/
 theorem chain4 (s : Array ℕ) (hs : s.size = 370) {b0 b1 b2 b3 e0 e1 e2 e3 r r1 : ℕ}
@@ -134,7 +135,7 @@ theorem sum_step {cd : Call} {s0 : Array ℕ} {first pos0 i a : ℕ} {st : Array
     SumInv cd s0 first pos0 (i + 1) (sumBody cd first i st x) := by
   obtain ⟨s, claim, pos, h, acc⟩ := st
   obtain ⟨h1, r⟩ := x
-  obtain ⟨hsz, hpos, hcl, hclv, hy, hco, hfr⟩ := hI
+  obtain ⟨hsz, hpos, hcl, hclv, hy, hco, hfr, -⟩ := hI
   simp only at hsz hpos hcl hclv hy hco hfr
   subst hpos
   obtain ⟨hr, hrv, -⟩ := challenge_coin hx
@@ -198,7 +199,7 @@ theorem sum_step {cd : Call} {s0 : Array ℕ} {first pos0 i a : ℕ} {st : Array
   have hρ : ∀ j < i, toF S5[105 + first + j]! = toF s[105 + first + j]! :=
     fun j hj => by rw [hS5 _ (by omega) (by omega)]
   have hρi : S5[105 + first + i]! = r := by rw [fr5 _ (by omega), g1r]
-  refine ⟨z5, rfl, lcl.mono (by norm_num), ?_, ?_, ?_, ?_⟩
+  refine ⟨z5, rfl, lcl.mono (by norm_num), ?_, ?_, ?_, ?_, ?_⟩
   · -- The claim.
     simp only [vSeq]
     rw [vSeq_congr i hρ, ← hclv, hρi, tcl, tm, tBrc, tB, tX, trc, tac, t2a, ta, tc, hrv]
@@ -237,6 +238,7 @@ theorem sum_step {cd : Call} {s0 : Array ℕ} {first pos0 i a : ℕ} {st : Array
   · intro k hk1 hk2
     rw [hS5 _ hk2 (by omega)]
     exact hfr k (by omega) hk2
+  · exact fun _ => lcl.mono (by norm_num)
 
 /-- **Sumcheck refinement.** One round of five folds from coin slot `first`:
 coins canonical, claim `vSeq` (hence `runOk`/`runV`, `runOk_sumMsgs`),
@@ -248,7 +250,7 @@ theorem sumcheck_spec {s s' : Array ℕ} {first : ℕ} {cd : Call} (hf : first =
     (e : StageB.sumcheck s first (first + 5) cd = .ok s') :
     let ρ := fun j => toF s'[105 + first + j]!
     s.size = 370 ∧ s'.size = 370 ∧ (∀ j < 5, Lim 0xffffffff00000001 s'[105 + first + j]!) ∧
-      Lim 0x4000000000000000000 s'[100]! ∧
+      Lim 0x40000000000000000 s'[100]! ∧
       toF s'[100]! = vSeq (c0At cd s[101]!) (c2At cd s[101]!) ρ (toF s[100]!) 5 ∧
       (∀ t : Fin 4, Lim 0x4000000000000000000 s'[139 + (t : ℕ)]! ∧
         toF s'[139 + (t : ℕ)]! = ySeq (fun j t => toF s[119 + 5 * (t : ℕ) + j]!) (eAt cd s[101]!) ρ
@@ -286,9 +288,10 @@ theorem sumcheck_spec {s s' : Array ℕ} {first : ℕ} {cd : Call} (hf : first =
         subst ht
         exact sum_step hf5 hpos hi hb hI hx
     · refine ⟨hsz', by simp only [Nat.mul_zero, Nat.add_zero]; rfl, hcl, rfl, fun t => ⟨hy t, rfl⟩, fun j hj => absurd hj (by omega),
-        fun k _ _ => rfl⟩
+        fun k _ _ => rfl, fun h => absurd h (by omega)⟩
   obtain ⟨vs, claim, pos, h, acc⟩ := v
-  obtain ⟨hvs, hp, hc, hcv, hyv, hco, hfr⟩ := hI
+  obtain ⟨hvs, hp, -, hcv, hyv, hco, hfr, hc⟩ := hI
+  replace hc := hc (by omega)
   simp only at hvs hp hc hcv hyv hco hfr
   simp only [Except.ok.injEq] at e
   subst e

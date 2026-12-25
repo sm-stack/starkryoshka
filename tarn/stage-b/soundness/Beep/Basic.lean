@@ -3,7 +3,20 @@ import Mathlib.Algebra.Order.Chebyshev
 import Mathlib.Combinatorics.Enumerative.DoubleCounting
 import Mathlib.Data.Fin.Tuple.Basic
 import Mathlib.Data.Fintype.BigOperators
-import Mathlib.Tactic
+import Mathlib.Tactic.Ring
+import Mathlib.Tactic.Linarith
+import Mathlib.Tactic.Positivity
+import Mathlib.Tactic.FieldSimp
+import Mathlib.Tactic.GCongr
+import Mathlib.Tactic.LinearCombination
+import Mathlib.Tactic.NormNum
+import Mathlib.Tactic.Bound
+import Mathlib.Tactic.Choose
+import Mathlib.Tactic.SplitIfs
+import Mathlib.Tactic.ByContra
+import Mathlib.Tactic.Set
+import Mathlib.Tactic.Use
+import Mathlib.Tactic.Convert
 
 /-!
 # Coefficient vectors, interleaved codes, lists and folds

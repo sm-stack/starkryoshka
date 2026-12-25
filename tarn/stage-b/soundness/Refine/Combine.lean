@@ -49,7 +49,7 @@ abbrev gammaLabel : ℕ := 12553920542013277927730529
 
 /-- **Round-one batching.** -/
 theorem combine_spec {s s' : Array ℕ} {cd : Call} (hcl : Lim 0x40000000000000000 s[100]!)
-    (hy0 : ∀ t < 4, Wide s[143 + t]!) (hval : ∀ j < 16, Wide s[244 + j]!)
+    (hy0 : ∀ t < 4, Wide s[143 + t]!) (hval : ∀ k < 14, Wide s[244 + s[179 + k]! % 16]!)
     (e : StageB.combine s cd = .ok s') :
     let γ := toF s'[102]!
     s.size = 370 ∧ s'.size = 370 ∧ Lim 0xffffffff00000001 s'[102]! ∧
@@ -87,7 +87,7 @@ theorem combine_spec {s s' : Array ℕ} {cd : Call} (hcl : Lim 0x400000000000000
     rfl
   obtain ⟨lc2, tc2, -, -⟩ := acc_loop 14 (fun k => s[Tarn.wadd (StageB.S.val 0) (Tarn.wand s[StageB.S.place k]! 15)]!)
     hγ (fun k hk => by
-      simp only [hg2 k hk]; exact hval _ (Nat.mod_lt _ (by norm_num))) (by norm_num) lc1 lp1 hw
+      simp only [hg2 k hk]; exact hval k hk) (by norm_num) lc1 lp1 hw
   simp only [show StageB.S.gamma = 102 from rfl, show StageB.S.claim = 100 from rfl,
     show StageB.S.h = 99 from rfl]
   have z1 : (s.set! 102 γ).size = 370 := by rw [Exec.size_set, hsz']
