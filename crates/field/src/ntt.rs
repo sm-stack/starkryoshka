@@ -271,6 +271,30 @@ impl DifPlan {
         Ok(())
     }
 
+    /// Scale by powers of `shift`, then apply the forward DIF transform
+    /// without the final bit-reversal permutation.
+    ///
+    /// # Errors
+    /// Returns [`FieldError::InvalidDomainSize`] if `values.len() != 2^log_n`.
+    pub fn coset_transform_bit_reversed<T: Coefficient>(
+        &self,
+        values: &mut [T],
+        shift: Fp,
+    ) -> Result<(), FieldError> {
+        let mut powers = [Fp::ONE; 8];
+        for k in 1..8 {
+            powers[k] = powers[k - 1] * shift;
+        }
+        let step = powers[7] * shift;
+        for chunk in values.chunks_mut(8) {
+            for (v, p) in chunk.iter_mut().zip(&mut powers) {
+                *v *= *p;
+                *p *= step;
+            }
+        }
+        self.transform_bit_reversed(values)
+    }
+
     /// Copy `src` into `dst` scaled by powers of `shift`, then apply the
     /// forward DIF transform without the final bit-reversal permutation.
     ///

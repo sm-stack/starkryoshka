@@ -15,7 +15,7 @@ mod verifier;
 pub use mode::sample_zk_mask;
 pub use mode::{BlindingError, WrapMode, ZkBlindingBudget, validate_zk_dof};
 #[cfg(feature = "prover")]
-pub use prover::{Committed, StagedSetup, evaluate};
+pub use prover::{Committed, StagedSetup, Tensor, evaluate};
 pub use suite::StageA;
 pub use verifier::{WhirVerifier, algebraic_inner};
 

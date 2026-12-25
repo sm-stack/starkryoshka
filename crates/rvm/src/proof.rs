@@ -428,8 +428,8 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
 mod prover {
     use super::{
         AUX_OPENINGS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, Layout, MAIN_OPENINGS, NEXT_COLS,
-        Native, PAIRS, PublicInputs, Relation, Result, Row, RvmError, StageA, aux_value,
-        challenges, commit, evaluate, horner, opened_row, public_words, relation,
+        Native, PAIRS, PublicInputs, Relation, Result, Row, RvmError, StageA, StageATranscript,
+        aux_value, challenges, commit, evaluate, horner, opened_row, public_words, relation,
         selectors_at_point, start, zerocheck_round,
     };
     use crate::{
@@ -439,9 +439,11 @@ mod prover {
     use alloc::{vec, vec::Vec};
     use rayon::prelude::*;
     use starkryoshka_transcript::{poseidon2::encode, protocol::Coins};
-    use starkryoshka_whir::Committed;
+    use starkryoshka_whir::{Committed, Tensor};
 
     type Selectors = [Ef; sel::COUNT];
+    /// Zerocheck rounds that are computed from the committed tables.
+    const LAZY_ROUNDS: usize = 2;
     /// Columns of the folded evaluation table.
     const WIDTH: usize = COLS + NEXT_COLS + 3 + 3 * PAIRS + 3 + sel::COUNT;
 
@@ -553,22 +555,92 @@ mod prover {
         core::array::from_fn(|i| values[i])
     }
 
-    /// Dense coefficients of the batched opening functional.
-    fn weights(eq: &[Ef], eta: Ef, l: &Layout) -> Vec<Ef> {
-        let mut out = vec![Ef::ZERO; COLS << l.row_log];
-        out.par_chunks_mut(l.rows()).enumerate().for_each(|(c, w)| {
-            let now = eta.pow(c as u64);
-            for (w, &e) in w.iter_mut().zip(eq) {
-                *w = now * e;
-            }
-            if c < NEXT_COLS {
-                let next = eta.pow((COLS + c) as u64);
-                for (w, &e) in w[1..].iter_mut().zip(eq) {
-                    *w += next * e;
+    /// The batched opening functional: the columns of this row, then the
+    /// leading columns of the next one.
+    fn weights(eq: Vec<Ef>, eta: Ef, l: &Layout) -> [Tensor; 2] {
+        let mut next = vec![Ef::ZERO; l.rows()];
+        next[1..].copy_from_slice(&eq[..l.rows() - 1]);
+        let mut power = Ef::ONE;
+        let mut powers = |count| {
+            let mut column = || {
+                let v = power;
+                power *= eta;
+                v
+            };
+            (0..count).map(|_| column()).collect()
+        };
+        [(eq, COLS), (next, NEXT_COLS)].map(|(rows, count)| Tensor {
+            rows,
+            cols: powers(count),
+        })
+    }
+
+    /// Run the zerocheck and append its messages. Returns its point and the
+    /// claimed value there.
+    fn zerocheck(
+        t: &mut StageATranscript,
+        out: &mut Vec<u8>,
+        [main, aux]: [&[Fp]; 2],
+        relation: &Relation<Ef>,
+        rho: &[Ef],
+        honest: bool,
+    ) -> Result<(Vec<Ef>, Ef)> {
+        let l = &relation.layout;
+        let mut claim = Ef::ZERO;
+        let mut point = Vec::with_capacity(l.row_log);
+        // The folded table is wide. It is stored only once it is small, and
+        // computed from the committed tables before that.
+        let mut table: Vec<[Ef; WIDTH]> = Vec::new();
+        for j in 0..l.row_log {
+            let eq = eq_table(&rho[j + 1..]);
+            let folds = eq_table(&point);
+            let base = |r: usize| {
+                let mut out = [Ef::ZERO; WIDTH];
+                for (i, &e) in folds.iter().enumerate() {
+                    let r = r * folds.len() + i;
+                    let row = row(main, aux, r, l.row_log);
+                    let v = flatten(&row, &selectors_at_row(l, r));
+                    if j == 0 {
+                        return v;
+                    }
+                    // Every committed value is in the base field.
+                    for (o, v) in out.iter_mut().zip(v) {
+                        *o += e * v.0[0];
+                    }
                 }
+                out
+            };
+            let mut values = if j <= LAZY_ROUNDS {
+                round_values(&eq, relation, base)
+            } else {
+                round_values(&eq, relation, |r| table[r])
+            };
+            if honest && (Ef::ONE - rho[j]) * values[0] + rho[j] * values[1] != claim {
+                return Err(RvmError::Relation);
             }
-        });
-        out
+            interpolate(&mut values)?;
+            let message = core::array::from_fn(|k| values[k + 1]);
+            for c in message {
+                out.extend(c.to_be_bytes());
+            }
+            let r = zerocheck_round(t, j, &message, rho[j], &mut claim)?;
+            let fold =
+                |a: [Ef; WIDTH], b: [Ef; WIDTH]| core::array::from_fn(|c| a[c] + r * (b[c] - a[c]));
+            if j >= LAZY_ROUNDS {
+                table = (0..eq.len())
+                    .into_par_iter()
+                    .map(|i| {
+                        if j == LAZY_ROUNDS {
+                            fold(base(2 * i), base(2 * i + 1))
+                        } else {
+                            fold(table[2 * i], table[2 * i + 1])
+                        }
+                    })
+                    .collect();
+            }
+            point.push(r);
+        }
+        Ok((point, claim))
     }
 
     /// Prove one execution.
@@ -619,45 +691,14 @@ mod prover {
         let mut rho = vec![Ef::ZERO; l.row_log];
         t.challenge_fields(b"rho", 0, &mut rho)?;
 
-        let mut claim = Ef::ZERO;
-        let mut point = Vec::with_capacity(l.row_log);
-        let mut table: Vec<[Ef; WIDTH]> = Vec::new();
-        for j in 0..l.row_log {
-            let eq = eq_table(&rho[j + 1..]);
-            let base = |r| {
-                flatten(
-                    &row(&trace.main, &aux, r, l.row_log),
-                    &selectors_at_row(l, r),
-                )
-            };
-            let mut values = if j == 0 {
-                round_values(&eq, &relation, base)
-            } else {
-                round_values(&eq, &relation, |r| table[r])
-            };
-            if honest && (Ef::ONE - rho[j]) * values[0] + rho[j] * values[1] != claim {
-                return Err(RvmError::Relation);
-            }
-            interpolate(&mut values)?;
-            let message = core::array::from_fn(|k| values[k + 1]);
-            for c in message {
-                out.extend(c.to_be_bytes());
-            }
-            let r = zerocheck_round(&mut t, j, &message, rho[j], &mut claim)?;
-            point.push(r);
-            let fold =
-                |a: [Ef; WIDTH], b: [Ef; WIDTH]| core::array::from_fn(|c| a[c] + r * (b[c] - a[c]));
-            table = (0..eq.len())
-                .into_par_iter()
-                .map(|i| {
-                    if j == 0 {
-                        fold(base(2 * i), base(2 * i + 1))
-                    } else {
-                        fold(table[2 * i], table[2 * i + 1])
-                    }
-                })
-                .collect();
-        }
+        let (point, claim) = zerocheck(
+            &mut t,
+            &mut out,
+            [&trace.main, &aux],
+            &relation,
+            &rho,
+            honest,
+        )?;
         let eq = eq_table(&point);
         let all: Vec<usize> = (0..COLS).collect();
         let used: Vec<usize> = (0..3).chain(INV..INV + 3 * PAIRS).collect();
@@ -679,7 +720,7 @@ mod prover {
         let proof = committed
             .prove_direct_dual(
                 t.state(),
-                &weights(&eq, eta, l),
+                &weights(eq, eta, l),
                 Ef::from_base(aux_first),
                 Ef::from_base(main_first),
                 aux_value(&opened, eta),

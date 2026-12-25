@@ -5,7 +5,20 @@ use super::{
     sumcheck, tree_id,
 };
 use rayon::prelude::*;
+use std::borrow::Cow;
+
+/// Below this many elements, threads cost more than they save.
+const SERIAL: usize = 1 << 13;
+
 fn fold(table: &mut Vec<Ef>, coin: Ef) {
+    if table.len() > 2 * SERIAL {
+        *table = table
+            .par_chunks_exact(2)
+            .with_min_len(SERIAL / 2)
+            .map(|v| interpolate(v[0], v[1], coin))
+            .collect();
+        return;
+    }
     for j in 0..table.len() / 2 {
         table[j] = interpolate(table[2 * j], table[2 * j + 1], coin);
     }
@@ -31,6 +44,25 @@ pub fn evaluate<T: Copy + Into<Ef>>(table: &[T], point: &[Ef]) -> Result<Ef> {
 // index j lies in column j % rate, row j / rate.
 // Four consecutive columns form a binary subtree in every row. For
 // large single-tree commitments, hash those two levels before transposing.
+/// Independent tasks that keep all threads busy.
+const TASKS: usize = 64;
+/// Largest number of cosets that replace one.
+const MAX_PARTS: usize = 16;
+
+/// Coefficients of `table` modulo `X^len - power`, for `len = out.len()`.
+fn reduce<T: Scalar>(table: &[T], out: &mut [T], power: Fp) {
+    const BLOCK: usize = 1 << 11;
+    let len = out.len();
+    for (b, out) in out.chunks_mut(BLOCK).enumerate() {
+        out.fill(T::default());
+        for part in table.rchunks_exact(len) {
+            for (dst, &v) in out.iter_mut().zip(&part[b * BLOCK..]) {
+                *dst = *dst * power + v;
+            }
+        }
+    }
+}
+
 trait Scalar: starkryoshka_field::Coefficient + Sync + Send + core::ops::Add<Output = Self> {}
 impl Scalar for Fp {}
 impl Scalar for Ef {}
@@ -45,36 +77,23 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     table: &[T],
 ) -> Result<H::Tree> {
     let size = 1usize.checked_shl(p.domain(i)).ok_or(Error::Params)?;
-    let rate = size / table.len();
     let k = p.k(i);
     let width = 1usize << k;
-    let rows = table.len() / width;
-    let log_n = table.len().trailing_zeros();
+    // Split the domain into cosets of `len` points. The table is first reduced
+    // modulo `X^len - shift^len`, which costs one product per coefficient, so
+    // `parts` stays small. More cosets give every thread work at low rates,
+    // and each of them needs a smaller buffer.
+    let mut len = table.len();
+    while size / len < 4 * TASKS && table.len() / len < MAX_PARTS && len > 64 * width {
+        len /= 2;
+    }
+    let rate = size / len;
+    let rows = len / width;
+    let log_n = len.trailing_zeros();
     let row_bits = log_n - k;
     let groups = rate / COLUMNS;
     let omega = root(p.domain(i))?;
     let plan = starkryoshka_field::DifPlan::new(log_n).map_err(|_| Error::Params)?;
-    // Apply the shared COSET_SHIFT once to `table` instead of once per coset.
-    let mut base_table = table.to_vec();
-    if base_table.len() >= 8 {
-        let mut pows = [Fp::ONE; 8];
-        for j in 1..8 {
-            pows[j] = pows[j - 1] * Fp::COSET_SHIFT;
-        }
-        let step = pows[7] * Fp::COSET_SHIFT;
-        for chunk in base_table.as_chunks_mut::<8>().0 {
-            for j in 0..8 {
-                chunk[j] *= pows[j];
-                pows[j] *= step;
-            }
-        }
-    } else {
-        let mut power = Fp::ONE;
-        for v in &mut base_table {
-            *v *= power;
-            power *= Fp::COSET_SHIFT;
-        }
-    }
     let mut rev_width = [0usize; super::MAX_BLOCK];
     for (l, slot) in rev_width.iter_mut().take(width).enumerate() {
         *slot = if k == 0 {
@@ -89,14 +108,14 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     columns.par_chunks_mut(rows).enumerate().try_for_each_init(
         || {
             (
-                vec![T::default(); table.len()],
+                vec![T::default(); len],
                 vec![H::Digest::default(); if binary_group { rows } else { 0 }],
                 vec![[H::Digest::default(); 4]; if algebraic_group { rows } else { 0 }],
             )
         },
         |(values, left, children), (group, roots)| -> Result<()> {
             let mut payloads = [[T::default(); super::MAX_BLOCK]; 4];
-            let mut col_shift = omega.pow_u64((group * COLUMNS) as u64);
+            let mut col_shift = Fp::COSET_SHIFT * omega.pow_u64((group * COLUMNS) as u64);
             let row_of = |chunk_idx: usize| {
                 if row_bits == 0 {
                     0
@@ -110,8 +129,13 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
             )]
             for offset in 0..COLUMNS {
                 let col = group * COLUMNS + offset;
-                plan.coset_scale_and_transform_bit_reversed(&base_table, values, col_shift)
-                    .map_err(|_| Error::Params)?;
+                if len == table.len() {
+                    plan.coset_scale_and_transform_bit_reversed(table, values, col_shift)
+                } else {
+                    reduce(table, values, col_shift.pow_u64(len as u64));
+                    plan.coset_transform_bit_reversed(values, col_shift)
+                }
+                .map_err(|_| Error::Params)?;
                 col_shift *= omega;
                 // In bit-reversed DIF output, natural index `row + l * rows` sits
                 // at `bitrev(row) * width + bitrev(l)`, so each leaf is contiguous.
@@ -272,13 +296,37 @@ enum Storage {
     Dense,
 }
 
-struct Oracle<H: Backend, T: Scalar> {
-    table: Vec<T>,
+/// Rows at several leaves.
+fn rows_at<T: Scalar>(
+    table: &[T],
+    p: WhirParams,
+    i: usize,
+    indices: &[u64],
+) -> Result<Vec<Vec<T>>> {
+    indices
+        .par_iter()
+        .map(|&index| {
+            let mut row = vec![T::default(); 1 << p.k(i)];
+            row_at(table, p, i, index, &mut row)?;
+            Ok(row)
+        })
+        .collect()
+}
+
+struct Oracle<'t, H: Backend, T: Scalar> {
+    table: Cow<'t, [T]>,
     tree: H::Tree,
     storage: Storage,
 }
-impl<H: Backend, T: Scalar> Oracle<H, T> {
-    fn new(p: WhirParams, i: usize, id: u8, table: Vec<T>, storage: Storage) -> Result<Self> {
+impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
+    fn new(
+        p: WhirParams,
+        i: usize,
+        id: u8,
+        table: impl Into<Cow<'t, [T]>>,
+        storage: Storage,
+    ) -> Result<Self> {
+        let table = table.into();
         let tree = match storage {
             Storage::Full => commit::<H, T, 1>(p, i, id, &table)?,
             Storage::Pruned | Storage::Pruned4 => commit::<H, T, 4>(p, i, id, &table)?,
@@ -299,11 +347,8 @@ impl<H: Backend, T: Scalar> Oracle<H, T> {
         stop: u32,
         out: &mut Proof,
     ) -> Result<()> {
-        let mut buf = [T::default(); super::MAX_BLOCK];
-        let row = &mut buf[..1 << p.k(i)];
-        for &index in indices {
-            row_at(&self.table, p, i, index, row)?;
-            for &v in row.iter() {
+        for row in rows_at(&self.table, p, i, indices)? {
+            for v in &row {
                 for x in v.coefficients() {
                     out.0.extend(x.to_be_bytes());
                 }
@@ -311,23 +356,23 @@ impl<H: Backend, T: Scalar> Oracle<H, T> {
         }
         let id = tree_id(i);
         if matches!(self.storage, Storage::Pruned4) {
-            let mut parents = Vec::new();
-            for group in indices.chunk_by(|a, b| a / 4 == b / 4) {
-                let parent = group[0] / 4;
-                parents.push(parent);
-                for child in 4 * parent..4 * parent + 4 {
-                    if !group.contains(&child) {
-                        row_at(&self.table, p, i, child, row)?;
-                        let digest = H::leaf(id, child, row)?;
-                        H::write_root(out, digest);
-                    }
-                }
+            let mut parents: Vec<u64> = indices.iter().map(|j| j / 4).collect();
+            parents.dedup();
+            let siblings: Vec<u64> = parents
+                .iter()
+                .flat_map(|j| 4 * j..4 * j + 4)
+                .filter(|j| indices.binary_search(j).is_err())
+                .collect();
+            for (&j, row) in siblings.iter().zip(rows_at(&self.table, p, i, &siblings)?) {
+                H::write_root(out, H::leaf(id, j, &row)?);
             }
             return H::open(&self.tree, &parents, stop, out);
         }
         if !matches!(self.storage, Storage::Pruned) {
             return H::open(&self.tree, indices, stop, out);
         }
+        let mut buf = [T::default(); super::MAX_BLOCK];
+        let row = &mut buf[..1 << p.k(i)];
         let mut leaf = |index| {
             row_at(&self.table, p, i, index, row)?;
             H::leaf(id, index, row)
@@ -377,8 +422,8 @@ fn dense<H: Backend, T: Scalar>(p: WhirParams, i: usize, table: &[T]) -> Result<
 /// A single-use commitment. Consuming it prevents reusing masks across openings.
 pub struct Committed<'a, H: Backend> {
     params: WhirParams<'a>,
-    witness: Oracle<H, Fp>,
-    setup: Option<Oracle<H, Fp>>,
+    witness: Oracle<'a, H, Fp>,
+    setup: Option<Oracle<'a, H, Fp>>,
 }
 
 /// First committed base table of a two-round dual commitment (`batch_size == 2`, `NonZk`).
@@ -387,7 +432,7 @@ pub struct Committed<'a, H: Backend> {
 /// and attaching the auxiliary table in round 2 without re-committing the first table.
 pub struct StagedSetup<'a, H: Backend> {
     params: WhirParams<'a>,
-    setup: Oracle<H, Fp>,
+    setup: Oracle<'a, H, Fp>,
 }
 
 impl<'a, H: Backend> StagedSetup<'a, H> {
@@ -401,12 +446,12 @@ impl<'a, H: Backend> StagedSetup<'a, H> {
     ///
     /// # Errors
     /// Rejects invalid dimensions or tree construction failures.
-    pub fn attach_witness(self, witness: &[Fp]) -> Result<Committed<'a, H>> {
+    pub fn attach_witness(self, witness: &'a [Fp]) -> Result<Committed<'a, H>> {
         if witness.len() != 1 << self.params.log_degree {
             return Err(Error::Params);
         }
         let storage = self.setup.storage;
-        let witness = Oracle::new(self.params, 0, 0, witness.to_vec(), storage)?;
+        let witness = Oracle::new(self.params, 0, 0, witness, storage)?;
         Ok(Committed {
             params: self.params,
             witness,
@@ -450,17 +495,141 @@ fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Ef) -> Vec<Ef> {
 }
 
 fn messages(table: &[Ef], weights: &[Ef]) -> [Ef; 2] {
-    let mut result = [Ef::ZERO; 2];
-    for (a, b) in table
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(weights.as_chunks::<2>().0.iter())
-    {
-        result[0] += a[0] * b[0];
-        result[1] += (a[1].double() - a[0]) * (b[1].double() - b[0]);
+    let part = |(table, weights): (&[Ef], &[Ef])| {
+        let mut result = [Ef::ZERO; 2];
+        for (a, b) in table
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(weights.as_chunks::<2>().0.iter())
+        {
+            result[0] += a[0] * b[0];
+            result[1] += (a[1].double() - a[0]) * (b[1].double() - b[0]);
+        }
+        result
+    };
+    table
+        .par_chunks(SERIAL)
+        .zip(weights.par_chunks(SERIAL))
+        .map(part)
+        .reduce(|| [Ef::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+}
+
+/// One product term of a linear functional: the weight of the coefficient at
+/// `row + rows.len() * col` is `rows[row] * cols[col]`.
+#[derive(Clone, Debug)]
+pub struct Tensor {
+    /// Weights of the low index bits.
+    pub rows: Vec<Ef>,
+    /// Weights of the high index bits. Missing entries are zero.
+    pub cols: Vec<Ef>,
+}
+
+/// The opening of both tables before the first folds, without dense weights.
+struct Lazy<'t> {
+    tables: [Cow<'t, [Fp]>; 2],
+    alpha: Ef,
+    /// Row weights of every term, folded along.
+    terms: Vec<Tensor>,
+    /// The tables summed over the columns of every term, folded along.
+    sums: Vec<Vec<Ef>>,
+    coins: Vec<Ef>,
+}
+
+impl<'t> Lazy<'t> {
+    fn new(tables: [Cow<'t, [Fp]>; 2], alpha: Ef, terms: Vec<Tensor>) -> Self {
+        let sums = terms
+            .iter()
+            .map(|t| {
+                let mut sum = vec![Ef::ZERO; t.rows.len()];
+                sum.par_chunks_mut(SERIAL)
+                    .enumerate()
+                    .for_each(|(part, sum)| {
+                        for (c, &w) in t.cols.iter().enumerate().filter(|c| *c.1 != Ef::ZERO) {
+                            let at = c * t.rows.len() + part * SERIAL;
+                            for (table, w) in tables.iter().zip([w, alpha * w]) {
+                                for (s, &v) in sum.iter_mut().zip(&table[at..]) {
+                                    *s += w * v;
+                                }
+                            }
+                        }
+                    });
+                sum
+            })
+            .collect();
+        Self {
+            tables,
+            alpha,
+            terms,
+            sums,
+            coins: Vec::new(),
+        }
     }
-    result
+    fn claim(&self) -> Ef {
+        let term = |(sum, t): (&Vec<Ef>, &Tensor)| -> Ef {
+            sum.iter().zip(&t.rows).map(|(&x, &y)| x * y).sum()
+        };
+        self.sums.iter().zip(&self.terms).map(term).sum()
+    }
+    fn messages(&self) -> [Ef; 2] {
+        let mut out = [Ef::ZERO; 2];
+        for (sum, t) in self.sums.iter().zip(&self.terms) {
+            let [a, b] = messages(sum, &t.rows);
+            out = [out[0] + a, out[1] + b];
+        }
+        out
+    }
+    fn fold(&mut self, coin: Ef) {
+        for (sum, t) in self.sums.iter_mut().zip(&mut self.terms) {
+            fold(sum, coin);
+            fold(&mut t.rows, coin);
+        }
+        self.coins.push(coin);
+    }
+    /// The folded combination of both tables and its dense weights.
+    fn finish(self) -> [Vec<Ef>; 2] {
+        let mut eq = vec![Ef::ONE];
+        for &x in &self.coins {
+            let high: Vec<Ef> = eq.iter().map(|&v| v * x).collect();
+            for (low, &h) in eq.iter_mut().zip(&high) {
+                *low -= h;
+            }
+            eq.extend(high);
+        }
+        let scaled: Vec<Ef> = eq.iter().map(|&e| self.alpha * e).collect();
+        let [witness, setup] = &self.tables;
+        let table: Vec<Ef> = witness
+            .par_chunks_exact(eq.len())
+            .zip(setup.par_chunks_exact(eq.len()))
+            .with_min_len(SERIAL / eq.len())
+            .map(|(w, s)| {
+                let mut v = Ef::ZERO;
+                for (((&e, &a), &w), &s) in eq.iter().zip(&scaled).zip(w).zip(s) {
+                    v += e * w + a * s;
+                }
+                v
+            })
+            .collect();
+        let mut weight = vec![Ef::ZERO; table.len()];
+        for t in &self.terms {
+            weight
+                .par_chunks_mut(t.rows.len())
+                .zip(&t.cols)
+                .for_each(|(out, &c)| {
+                    for (w, &r) in out.iter_mut().zip(&t.rows) {
+                        *w += c * r;
+                    }
+                });
+        }
+        [table, weight]
+    }
+}
+
+/// Weights of the caller's functional.
+#[derive(Clone, Copy)]
+enum Functional<'w> {
+    Dense(&'w [Ef]),
+    Tensor(&'w [Tensor]),
 }
 
 impl<'a, H: Backend> Committed<'a, H> {
@@ -529,7 +698,7 @@ impl<'a, H: Backend> Committed<'a, H> {
     ///
     /// # Errors
     /// Rejects non-dual or private parameters, mismatched lengths, or tree construction errors.
-    pub fn commit_setup(params: WhirParams<'a>, setup: &[Fp]) -> Result<StagedSetup<'a, H>> {
+    pub fn commit_setup(params: WhirParams<'a>, setup: &'a [Fp]) -> Result<StagedSetup<'a, H>> {
         params.validate_suite(H::ALGEBRAIC)?;
         if params.batch_size != 2 || params.zk() || setup.len() != 1 << params.log_degree {
             return Err(Error::Params);
@@ -539,7 +708,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         } else {
             Storage::Full
         };
-        let oracle = Oracle::new(params, 0, SETUP, setup.to_vec(), storage)?;
+        let oracle = Oracle::new(params, 0, SETUP, setup, storage)?;
         Ok(StagedSetup {
             params,
             setup: oracle,
@@ -584,7 +753,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             .map(Ef::from_base)
             .collect();
         if let Some(setup) = &self.setup {
-            for (v, &fixed) in table.iter_mut().zip(&setup.table) {
+            for (v, &fixed) in table.iter_mut().zip(setup.table.iter()) {
                 *v += alpha * fixed;
             }
         }
@@ -657,26 +826,35 @@ impl<'a, H: Backend> Committed<'a, H> {
             context,
             &claims,
             None,
-            Some((weights, value, Ef::ZERO, prefix)),
+            Some((Functional::Dense(weights), value, Ef::ZERO, prefix)),
         )
     }
 
     /// Open a shared context-derived linear functional simultaneously on both committed
     /// base tables (`witness` and `setup`, `batch_size == 2`, `NonZk`) in one WHIR proof.
+    /// The functional is a sum of products over the row and column bits, with at least as
+    /// many row bits as the first round folds. The prover never expands it.
     ///
     /// # Errors
     /// Rejects non-dual/private parameters, mismatched lengths, or false inner-product claims.
     pub fn prove_direct_dual(
         self,
         context: H::Digest,
-        weights: &[Ef],
+        terms: &[Tensor],
         first_witness: Ef,
         first_setup: Ef,
         value_witness: Ef,
         value_setup: Ef,
     ) -> Result<Proof> {
         let point = [Ef::ZERO; super::MAX_N];
-        if self.params.batch_size != 2 || weights.len() != self.witness.table.len() {
+        let size = self.witness.table.len();
+        let fits = |t: &Tensor| {
+            t.rows.len().is_power_of_two()
+                && t.rows.len() >= 1 << self.params.k(0)
+                && t.rows.len() == terms[0].rows.len()
+                && t.rows.len().saturating_mul(t.cols.len()) <= size
+        };
+        if self.params.batch_size != 2 || terms.is_empty() || !terms.iter().all(fits) {
             return Err(Error::Claim);
         }
         let claims = [Claim {
@@ -688,7 +866,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             context,
             &claims,
             None,
-            Some((weights, value_witness, value_setup, None)),
+            Some((Functional::Tensor(terms), value_witness, value_setup, None)),
         )
     }
     #[expect(
@@ -700,7 +878,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         context: H::Digest,
         claims: &[Claim],
         linear: Option<LinearClaim>,
-        direct: Option<(&[Ef], Ef, Ef, Option<usize>)>,
+        direct: Option<(Functional, Ef, Ef, Option<usize>)>,
     ) -> Result<Proof> {
         let p = self.params;
         let (witness_root, setup_root) = self.roots();
@@ -714,19 +892,47 @@ impl<'a, H: Backend> Committed<'a, H> {
         let fixed = self.setup_inner(linear)?;
         let mut st =
             super::initialize::<H>(p, statement, fixed, direct.map(|(_, vw, vs, _)| (vw, vs)))?;
-        let mut table = self.combined_table(st.alpha);
         let storage = self.witness.storage;
-        let mut first = Some(self.witness);
-        let mut oracle: Option<Oracle<H, Ef>> = None;
-        let mut weight = weights(p, statement, st.beta);
-        if let Some((w, _, _, _)) = direct {
-            for (dst, &v) in weight.iter_mut().zip(w) {
-                *dst += st.beta * v;
+        let (mut table, mut weight) = (Vec::new(), Vec::new());
+        let mut lazy = None;
+        if let Some((Functional::Tensor(terms), ..)) = direct {
+            let setup = self.setup.as_ref().ok_or(Error::Params)?;
+            // The point claim is the coefficient in slot zero.
+            let unit = |len| {
+                let mut v = vec![Ef::ZERO; len];
+                v[0] = Ef::ONE;
+                v
+            };
+            let mut all = vec![Tensor {
+                rows: unit(terms[0].rows.len()),
+                cols: unit(1),
+            }];
+            all.extend(terms.iter().map(|t| Tensor {
+                rows: t.rows.clone(),
+                cols: t.cols.iter().map(|&c| st.beta * c).collect(),
+            }));
+            // Staged commitments borrow their tables, so this copies none.
+            let tables = [self.witness.table.clone(), setup.table.clone()];
+            let state = Lazy::new(tables, st.alpha, all);
+            if state.claim() != st.claim {
+                return Err(Error::Claim);
+            }
+            lazy = Some(state);
+        } else {
+            table = self.combined_table(st.alpha);
+            weight = weights(p, statement, st.beta);
+            if let Some((Functional::Dense(w), ..)) = direct {
+                for (dst, &v) in weight.iter_mut().zip(w) {
+                    *dst += st.beta * v;
+                }
+            }
+            let inner = table.par_iter().zip(&weight).map(|(&x, &y)| x * y);
+            if inner.reduce(|| Ef::ZERO, |x, y| x + y) != st.claim {
+                return Err(Error::Claim);
             }
         }
-        if table.iter().zip(&weight).map(|(&x, &y)| x * y).sum::<Ef>() != st.claim {
-            return Err(Error::Claim);
-        }
+        let mut first = Some(self.witness);
+        let mut oracle: Option<Oracle<'static, H, Ef>> = None;
         let mut out = Proof(Vec::new());
         if let Some(value) = fixed {
             out.field(value);
@@ -737,7 +943,9 @@ impl<'a, H: Backend> Committed<'a, H> {
             let last = i + 1 == p.rounds();
             let before = rank.as_ref().map(Rank::snapshot);
             for _ in 0..p.k(i) {
-                let msg = messages(&table, &weight);
+                let msg = lazy
+                    .as_ref()
+                    .map_or_else(|| messages(&table, &weight), Lazy::messages);
                 for value in msg {
                     out.field(value);
                 }
@@ -746,8 +954,15 @@ impl<'a, H: Backend> Committed<'a, H> {
                 if let Some(check) = &mut rank {
                     check.fold(&weight, coin)?;
                 }
-                fold(&mut table, coin);
-                fold(&mut weight, coin);
+                if let Some(state) = &mut lazy {
+                    state.fold(coin);
+                } else {
+                    fold(&mut table, coin);
+                    fold(&mut weight, coin);
+                }
+            }
+            if let Some(state) = lazy.take() {
+                [table, weight] = state.finish();
             }
             let mut constraints = Vec::new();
             let mut next = None;
@@ -808,13 +1023,15 @@ impl<'a, H: Backend> Committed<'a, H> {
             } else if !H::ALGEBRAIC {
                 continue;
             }
-            let mut answers = Vec::new();
-            for &index in &queries.draws[..queries.count] {
-                let point = Ef::from_base(base_point(p, i, index)?.pow_u64(1 << p.k(i)));
-                let value = horner(&table, point);
-                constraints.push((point, value));
-                answers.push(value);
-            }
+            let shifts = queries.draws[..queries.count]
+                .par_iter()
+                .map(|&index| {
+                    let point = Ef::from_base(base_point(p, i, index)?.pow_u64(1 << p.k(i)));
+                    Ok((point, horner(&table, point)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let answers: Vec<Ef> = shifts.iter().map(|s| s.1).collect();
+            constraints.extend(shifts);
             st.t.absorb_fields(b"shift", round(i), &answers)?;
             let gamma = st.t.challenge_field(b"gamma", round(i))?;
             combine(&mut st.claim, &mut weight, gamma, constraints);
@@ -833,15 +1050,24 @@ impl<'a, H: Backend> Committed<'a, H> {
 
 fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, Ef)>) {
     let mut power = Ef::ONE;
+    let mut terms = Vec::with_capacity(constraints.len());
     for (point, value) in constraints {
         power *= gamma;
         *claim += power * value;
-        let mut scale = power;
-        for w in &mut *weight {
-            *w += scale;
-            scale *= point;
-        }
+        terms.push((point, power));
     }
+    weight
+        .par_chunks_mut(SERIAL)
+        .enumerate()
+        .for_each(|(part, weight)| {
+            for &(point, power) in &terms {
+                let mut scale = power * point.pow((part * SERIAL) as u64);
+                for w in &mut *weight {
+                    *w += scale;
+                    scale *= point;
+                }
+            }
+        });
 }
 
 fn finish<H: Backend>(
@@ -972,15 +1198,19 @@ fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
             ])
         })
         .collect();
-    let mut weights = vec![Ef::ONE];
-    for &r in &point {
-        let len = weights.len();
-        for j in 0..len {
-            let hi = weights[j] * r;
-            weights[j] -= hi;
-            weights.push(hi);
+    let eq = |point: &[Ef]| {
+        let mut weights = vec![Ef::ONE];
+        for &r in point {
+            let len = weights.len();
+            for j in 0..len {
+                let hi = weights[j] * r;
+                weights[j] -= hi;
+                weights.push(hi);
+            }
         }
-    }
+        weights
+    };
+    let weights = eq(&point);
     let val_main: Ef = main_table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
     let val_aux: Ef = aux_table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
     let first_main = Ef::from_base(main_table[0]);
@@ -992,8 +1222,12 @@ fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
         Fp::from_u64(3),
         Fp::from_u64(4),
     ];
+    let tensor = Tensor {
+        rows: eq(&point[..7]),
+        cols: eq(&point[7..]),
+    };
     let proof = dual
-        .prove_direct_dual(context, &weights, first_aux, first_main, val_aux, val_main)?
+        .prove_direct_dual(context, &[tensor], first_aux, first_main, val_aux, val_main)?
         .encode();
 
     let project = |coins: &[Ef], poly: &[Ef]| -> Result<Ef> {

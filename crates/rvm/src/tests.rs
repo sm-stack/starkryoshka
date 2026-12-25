@@ -1341,6 +1341,28 @@ fn regenerate_production_chain() {
     }
 }
 
+/// Prove one layer of the production chain and compare it with its fixture.
+/// `RVM_LAYER` is 0 for the adapter, 1 for the shrink and 2 for the core.
+/// Run it alone under `/usr/bin/time -l` for the peak memory.
+#[test]
+#[ignore = "a measurement tool"]
+fn measure_layer() {
+    let layer: usize = ok(ok(std::env::var("RVM_LAYER")).parse());
+    let (mut key, mut public, mut trace) = (adapter_key(), statement(), adapter().trace());
+    for (i, policy) in [Policy::SHRINK_N20, Policy::CORE_SHRINK_N19]
+        .into_iter()
+        .take(layer)
+        .enumerate()
+    {
+        let bytes = ok(std::fs::read(fixture(FIXTURES[i])));
+        (key, public, trace) = wrap(policy, &Proof { key, public, bytes });
+    }
+    let proof = timed_proof(&key, public, &trace);
+    assert_eq!(verify(&key, public, &proof), Ok(()));
+    let same = ok(std::fs::read(fixture(FIXTURES[layer]))) == proof;
+    std::println!("identical to the fixture: {same}");
+}
+
 /// Rows of the verifier of each schedule in the file `RVM_SCHEDULES`, one
 /// per line: `n b0 m | k.. | d.. | q.. | w..`. Only soundcalc reads `m`.
 #[test]
