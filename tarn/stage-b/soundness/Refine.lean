@@ -19,6 +19,7 @@ import Refine.Perm
 import Refine.Sample
 import Refine.Weights
 import Refine.Leaves
+import Refine.Merkle
 
 /-!
 # Phase B7a: the concrete field and the packed arithmetic
@@ -63,6 +64,12 @@ others.
 * `Refine.Leaves`: `foldRow_spec`/`fold1_spec` (exact sums of limb products
   under word bounds), `leaves0_spec`/`leaves1_spec` (leaf hashes, domain
   points, folded leaves, cursor, canonicity flag).
+* `Refine.Merkle`: `upS`, a Merkle path over any siblings; `logTwo_spec`,
+  `climb_spec`, and `ascend_spec`: when the flag holds, every queried path
+  ends, over some siblings, at the one node left. The height reached is
+  `alone + ((height - alone) &&& 31)`, the height itself whenever two
+  queries differ (with a single query `alone` is 24 and the wrapped count
+  gives 54 levels; the statement says so rather than assuming it away).
 
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most.
@@ -150,3 +157,8 @@ The axioms of the main theorems are printed below: each is
 #print axioms Refine.Raw.leaves0_spec
 #print axioms Refine.Raw.fold1_spec
 #print axioms Refine.Raw.leaves1_spec
+#print axioms Refine.Raw.logTwo_spec
+#print axioms Refine.Raw.climb_spec
+#print axioms Refine.Raw.inner_step
+#print axioms Refine.Raw.outer_step
+#print axioms Refine.Raw.ascend_spec
