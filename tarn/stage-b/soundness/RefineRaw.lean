@@ -41,7 +41,13 @@ others.
   `checks` as folds over `at3`/`eqPowers`/`eqPowers1`), `checks_good` (a set
   flag: the final polynomial meets the folded round-one answers at `z1`
   and, below the count, the folded round-one leaves), `final_spec` and
-  `finalStage_spec` (the composition of the final stage).
+  `finalStage_spec` (the composition of the final stage), `fields_spec`
+  (pack words `pk0`/`pk1` of each coefficient, the points and `x32`),
+  `group_congr`/`block_congr` (they read only the pack region),
+  `evaluate_spec` (value word `evW` at each point) and `finalStage_leaves`
+  (the leaf-value half end to end: a set `P.ok` means the packed
+  polynomial's value at each round-one point below the count is the folded
+  round-one leaf).
 
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most. Nothing here imports
@@ -75,3 +81,8 @@ Mathlib; the field interpretation is in `Refine.lean`.
 #print axioms Refine.Raw.checks_good
 #print axioms Refine.Raw.final_spec
 #print axioms Refine.Raw.finalStage_spec
+#print axioms Refine.Raw.fields_spec
+#print axioms Refine.Raw.group_congr
+#print axioms Refine.Raw.block_congr
+#print axioms Refine.Raw.evaluate_spec
+#print axioms Refine.Raw.finalStage_leaves
