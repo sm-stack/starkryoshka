@@ -117,7 +117,7 @@ theorem lastOf_le (i : Nat) (hi : i < 9) : lastOf i ≤ 64 := by
 theorem project_spec {s t s' : Array Nat} {cd : Call} (hs : s.size = 682)
     (hm : t[1]! ≤ 1) (hd : Lim 0xffffffff00000001 t[2]!)
     (hpt : ∀ b ≤ 10, Lim 0xffffffff00000001 t[3 + b]!)
-    (hpub : ∀ i < 69, Lim 0xffffffff00000001 t[14 + i]!)
+    {pb : Nat → F} (hpub : ∀ i < 69, Rep 0x10000000000000000 t[14 + i]! (pb i))
     (hc : ∀ b < 10, Lim 0xffffffff00000001 t[83 + b]!)
     (hslot : Rep 0xffffffff00000001 t[93]! (toF t[2]! ^ 1768))
     (hpoly : ∀ q < 128, Lim 0x10000000000000000 t[146 + q]!)
@@ -128,12 +128,11 @@ theorem project_spec {s t s' : Array Nat} {cd : Call} (hs : s.size = 682)
               toF t[146 + 2 * Sel.colOf i]! +
             Sel.kern (Sel.kOf i) (fun b => toF t[3 + b]!) (fun b => toF t[83 + b]!) true *
               toF t[146 + (2 * Sel.colOf i + 1)]!) +
-        FunF.claimsF t[1]! (fun k => toF t[14 + k]!) (toF t[2]!) (ProjK.g10 (fun b => toF t[83 + b]!))
+        FunF.claimsF t[1]! pb (toF t[2]!) (ProjK.g10 (fun b => toF t[83 + b]!))
           (fun q => toF t[146 + q]!)) := by
   set δ := toF t[2]! with hδ
   set r : Nat → F := fun b => toF t[3 + b]! with hrd
   set c : Nat → F := fun b => toF t[83 + b]! with hcd
-  set pb : Nat → F := fun k => toF t[14 + k]! with hpbd
   set T : Nat → F := fun q => toF t[146 + q]! with hTd
   unfold StageB.Functional.project at e
   obtain ⟨S1, h1, e⟩ := run_bind_ok e
@@ -277,8 +276,8 @@ theorem project_spec {s t s' : Array Nat} {cd : Call} (hs : s.size = 682)
     unfold colT; rw [fU _ (by omega), f5a _ (by omega) (by omega), ← hTT q hq]; rfl
   have udp : ∀ c' < 65, Rep 0xffffffff00000001 U[224 + c']! (toF U[2]! ^ c') := fun c' hc' => by
     rw [fU _ (by omega), f5b _ (by omega) (by omega), uδ, ← hd1]; exact C4 c' hc'
-  have upb : ∀ k < 69, Rep 0xffffffff00000001 U[14 + k]! (pb k) := fun k hk => by
-    rw [fU _ (by omega), f5a _ (by omega) (by omega), F2 _ (by omega)]; exact ⟨hpub k hk, rfl⟩
+  have upb : ∀ k < 69, Rep 0x10000000000000000 U[14 + k]! (pb k) := fun k hk => by
+    rw [fU _ (by omega), f5a _ (by omega) (by omega), F2 _ (by omega)]; exact hpub k hk
   have upk : ∀ y < 32, Rep (2 + 5 * 0xffffffff00000001) U[453 + y]! (tab c 5 y) ∧
       Rep (2 + 5 * 0xffffffff00000001) U[485 + y]! (tab (fun t => c (5 + t)) 5 y) := fun y hy => by
     rw [fU _ (by omega), fU _ (by omega)]; exact hpk y hy

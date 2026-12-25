@@ -72,7 +72,7 @@ structure Inp (s : Array ℕ) (mode : ℕ) : Prop where
   mode : mode ≤ 1
   delta : Lim 0xffffffff00000001 s[2]!
   poly : ∀ q < 128, Lim 0x10000000000000000 s[96 + q]!
-  pub : ∀ i < 69, Lim 0xffffffff00000001 s[14 + i]!
+  pub : ∀ i < 69, Lim 0x10000000000000000 s[14 + i]!
   dp : ∀ c < 65, Rep 0xffffffff00000001 s[224 + c]! (toF s[2]! ^ c)
   pack : ∀ y < 32, Lim (2 + 5 * 0xffffffff00000001) s[453 + y]! ∧ Lim (2 + 5 * 0xffffffff00000001) s[485 + y]!
 
@@ -137,7 +137,7 @@ set_option maxHeartbeats 1000000 in
 the Stage A terms at the weight `W`, and leaves the rate cells and the row
 slots 40..42 that `queryTerms` reads. -/
 theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {pb : ℕ → F} {cd : Call} (H : Inp s mode)
-    (hpb : ∀ k < 69, Rep 0xffffffff00000001 s[14 + k]! (pb k))
+    (hpb : ∀ k < 69, Rep 0x10000000000000000 s[14 + k]! (pb k))
     (hw0 : Rep 0xffffffff00000001 w0 W)
     (e : StageB.Functional.claimTerms s mode w0 cd = .ok s') :
     s'.size = 682 ∧
@@ -370,7 +370,7 @@ theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {pb : ℕ →
     have hfi : wmul 3 (StageB.foldOf mode (15 + mode - ii)) = 3 * StageB.foldOf mode (15 + mode - ii) :=
       wmul_lit (by omega)
     simp only [hi, hc, hfi, pk0, pk32, hr1 (14 + (30 + (15 + mode - ii))) (by omega)]
-    have rc : Rep 0xffffffff00000001 s[14 + (30 + (15 + mode - ii))]! (pb (30 + (15 + mode - ii))) :=
+    have rc : Rep 0x10000000000000000 s[14 + (30 + (15 + mode - ii))]! (pb (30 + (15 + mode - ii))) :=
       hpb (30 + (15 + mode - ii)) (by omega)
     have gg := hgR (3 * StageB.foldOf mode (15 + mode - ii))
     have mu' := rep_times g2 (rep_times rc (rep_sub r2 rc (by norm_num) (by norm_num)) (by norm_num) (by norm_num))
@@ -482,7 +482,7 @@ theorem claimTerms_spec {s s' : Array ℕ} {mode w0 : ℕ} {W : F} {pb : ℕ →
     have xv : st.1[14 + (30 + (11 + b))]! = s[14 + (30 + (11 + b))]! := by
       rw [g3 _ (by omega), hs2r _ (by omega)]
     rw [hn, hx, xv, g1] at ha
-    have rx : Rep 0xffffffff00000001 s[14 + (30 + (11 + b))]! (Cc b) := hpb _ (by omega)
+    have rx : Rep 0x10000000000000000 s[14 + (30 + (11 + b))]! (Cc b) := hpb _ (by omega)
     have L := forIn_inv0 (fun i (y : Array ℕ) => y.size = 682 ∧
         (∀ j, (j < 289 ∨ 289 + 2 * 2 ^ b ≤ j) → y[j]! = st.1[j]!) ∧
         (∀ i' < 2 ^ b, i ≤ i' → y[289 + i']! = st.1[289 + i']!) ∧

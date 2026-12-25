@@ -220,7 +220,7 @@ structure QInp (s : Array Nat) (mode : Nat) (w1 : F) (pb : Nat → F) : Prop whe
   hmode : mode ≤ 1
   delta : Lim 0xffffffff00000001 s[2]!
   poly : ∀ q < 128, Lim 0x10000000000000000 s[96 + q]!
-  pub : ∀ i < 69, Rep 0xffffffff00000001 s[14 + i]! (pb i)
+  pub : ∀ i < 69, Rep 0x10000000000000000 s[14 + i]! (pb i)
   dp : ∀ c < 65, Rep 0xffffffff00000001 s[224 + c]! (toF s[2]! ^ c)
   pack : ∀ y < 32, Lim (2 + 5 * 0xffffffff00000001) s[453 + y]! ∧ Lim (2 + 5 * 0xffffffff00000001) s[485 + y]!
   rate : ∀ k < 4, Rep (7 * 0x10000000000000000) s[449 + k]! (FunF.rate (colT s) k)
@@ -338,7 +338,7 @@ theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {pb : Nat
   have hm := H.hmode
   have hd : Rep 0xffffffff00000001 s[2]! δ := ⟨H.delta, rfl⟩
   have hT : ∀ q < 128, Rep 0x10000000000000000 s[96 + q]! (T q) := fun q hq => ⟨H.poly q hq, rfl⟩
-  have hpb : ∀ k < 69, Rep 0xffffffff00000001 s[14 + k]! (pb k) := H.pub
+  have hpb : ∀ k < 69, Rep 0x10000000000000000 s[14 + k]! (pb k) := H.pub
   have hgR : ∀ a, Rep 0xffffffff00000001 (StageB.times s[453 + a % 32]! s[485 + a / 32 % 32]!) (g a) :=
     fun a => rep_gR H.pack a
   have hdp : ∀ c < 65, Rep 0xffffffff00000001 s[224 + c]! (δ ^ c) := H.dp
@@ -390,7 +390,7 @@ theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {pb : Nat
     have hga : StageB.T.pub (wadd StageB.pGamma r) = 14 + (48 + r) := by
       rw [show StageB.pGamma = 48 from rfl, wadd_lit (show 48 + r < 2 ^ 256 by omega), tPub,
         wadd_lit (by omega)]
-    have rga : Rep 0xffffffff00000001 S2[14 + (48 + r)]! (pb (48 + r)) := by
+    have rga : Rep 0x10000000000000000 S2[14 + (48 + r)]! (pb (48 + r)) := by
       rw [fr _ (by omega)]; exact hpb _ (by omega)
     have PJ := forIn_inv0 (fun j (st : Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) =>
         Rep 0xffffffff00000001 st.1 (W0 * δ ^ (FunF.wStart mode r + (32 + 16 * r + 4) * j)) ∧
@@ -399,7 +399,7 @@ theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {pb : Nat
         st.2.2.1 = FunF.rowStart mode r + 2 * j ∧
         st.2.2.2.1 = FunF.fStart mode r + (11 + mode + 3 + r) * j ∧
         st.2.2.2.2.1 = 4 * StageB.nonceOf mode r + 1 + j ∧
-        Rep 0xffffffff00000001 st.2.2.2.2.2.1 (FunF.powR r pb j) ∧
+        Rep 0x10000000000000000 st.2.2.2.2.2.1 (FunF.powR r pb j) ∧
         Rep ((1 + j) * 0xffffffff00000001) st.2.2.2.2.2.2.1 (∑ j' ∈ range j, FunF.powR r pb j' *
           FunF.gg g (3 * (StageB.shiftOf mode r + j' / 4)) * FunF.rate T (j' % 4)) ∧
         Rep ((1 + j) * 0xffffffff00000001) st.2.2.2.2.2.2.2
@@ -413,7 +413,7 @@ theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {pb : Nat
       unfold Tarn.choose FunF.powR FunF.pubR
       simp only [Algebra.algebraMap_self, RingHom.id_apply, pow_zero, mul_one]
       split_ifs
-      · exact rep_times rga rga (by norm_num) (by norm_num)
+      · exact (rep_times rga rga (by norm_num) (by norm_num)).mono (by norm_num)
       · exact rga
     case refine_2 =>
       intro j ⟨w', acc', row', f', dr', pw', sh', fo'⟩ q hj ⟨g1, g2, g3, g4, g5, g6, g7, g8⟩ hq
@@ -480,7 +480,7 @@ theorem queryTerms_spec {s s' : Array Nat} {mode w0 : Nat} {w1 W0 : F} {pb : Nat
       have ww := rep_times g1 (rep_times (hdp (32 + 16 * r + 3) (by omega)) hd (by norm_num) (by norm_num))
         (by norm_num) (by norm_num)
       refine ⟨ww.congr ?_, (ac.mono (le_of_eq (by ring))).congr ?_, by omega, by rw [g4]; ring, by omega,
-        pw.congr ?_, (sh.mono (le_of_eq (by ring))).congr ?_, (fo.mono (le_of_eq (by ring))).congr ?_⟩
+        (pw.mono (by norm_num)).congr ?_, (sh.mono (le_of_eq (by ring))).congr ?_, (fo.mono (le_of_eq (by ring))).congr ?_⟩
       · rw [show FunF.wStart mode r + (32 + 16 * r + 4) * (j + 1) =
           (FunF.wStart mode r + (32 + 16 * r + 4) * j) + (32 + 16 * r + 3) + 1 by ring]
         simp only [pow_add, pow_one]; ring

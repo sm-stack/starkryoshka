@@ -54,7 +54,7 @@ theorem final_F {tf t2 : Array ℕ} {cd : Call} (ht : tf.size = 274)
     (e : StageB.finalStage tf cd = .ok t2) (hok : t2[96]! = 1)
     (hpoly : ∀ q < 128, Lim 0x10000000000000000 tf[146 + q]!)
     (hz : ∀ k < 4, Lim 0xffffffff00000001 tf[108 + k]!) (hy : ∀ k < 4, Wide tf[100 + k]!)
-    (hpt : ∀ j < 10, tf[126 + j]! < StageB.p) (hv : ∀ j < 10, Wide tf[136 + j]!) :
+    (hpt : ∀ j < 10, j < tf[99]! → tf[126 + j]! < StageB.p) (hv : ∀ j < 10, j < tf[99]! → Wide tf[136 + j]!) :
     (∀ k < 4, toF tf[100 + k]! = ∑ q ∈ range 128, toF tf[146 + q]! * toF tf[108 + k]! ^ q) ∧
     (∀ j < 10, j < tf[99]! → toF tf[136 + j]! = ∑ q ∈ range 128, toF tf[146 + q]! * (tf[126 + j]! : F) ^ q) := by
   obtain ⟨r, hr, rfl⟩ := Raw.finalStage_spec e
@@ -88,9 +88,9 @@ theorem final_F {tf t2 : Array ℕ} {cd : Call} (ht : tf.size = 274)
     rw [coef, toF_lanes (hpoly q (mem_range.1 hq))]
   · have h := hl j hj hn
     rw [v2 j (by omega), f3 j hj] at h
-    have := toF_evW (cd := cd) (c := fun q => tf[146 + q]!) (by omega) (hpt j hj) f2
+    have := toF_evW (cd := cd) (c := fun q => tf[146 + q]!) (by omega) (hpt j hj hn) f2
       (fun q hq => ⟨(hpoly q hq).1, (hpoly q hq).2.1, (hpoly q hq).2.2⟩)
-    rw [h, (lim_times1 (hv j hj) (x := 1) (by norm_num)).2, Nat.cast_one, mul_one] at this
+    rw [h, (lim_times1 (hv j hj hn) (x := 1) (by norm_num)).2, Nat.cast_one, mul_one] at this
     exact this
 
 end Refine

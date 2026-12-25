@@ -57,6 +57,17 @@ theorem lim_join_wmod (a b c : ℕ) :
 noncomputable def eqW (ρ : ℕ → F) (q : ℕ) : F :=
   ∏ t ∈ range 5, if q.testBit t then ρ t else 1 - ρ t
 
+theorem land_odd {a b : ℕ} (h : Tarn.wand a b % 2 = 1) : a % 2 = 1 ∧ b % 2 = 1 := by
+  have h0 : (a &&& b).testBit 0 = true := by
+    rw [Nat.testBit_zero]; exact decide_eq_true h
+  rw [Nat.testBit_and, Nat.testBit_zero, Nat.testBit_zero] at h0
+  simpa using h0
+
+theorem wiszero_odd {x : ℕ} (h : Tarn.wiszero x % 2 = 1) : x = 0 := by
+  unfold Tarn.wiszero at h; split at h
+  · assumption
+  · simp at h
+
 /-- **Round one up to its sumcheck, composed.** -/
 theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
     (hp2 : s2[101]! < 2 ^ 30) (hc2 : Lim 0x40000000000000000 s2[100]!)
@@ -68,6 +79,12 @@ theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
     (h14 : StageB.sumcheck s8 5 10 cd = .ok s9) {n K : ℕ} (D : Fin n → F) (W : Rows 5 → Fin K → F) :
     let ρ0 : ℕ → F := fun t => toF s2[105 + t]!
     let γ := toF s8[102]!
+    ((∀ i < 14, s8[260 + i]! = Tarn.wshr 193 (Raw.ptHash 0 (Raw.qdraw (Raw.powHash s4 0 cd) 0 cd i) cd)) ∧
+      (s7[98]! = 1 → Tarn.wshr 235 (Raw.powHash s4 0 cd) = 0) ∧
+      (∀ k, 104 ≤ k → k < 115 → s8[k]! = s2[k]!) ∧
+      s9[101]! = s8[101]! + 720 ∧ Lim 0x40000000000000000 s9[100]! ∧
+      (∀ t : Fin 4, Lim 0x4000000000000000000 s9[139 + (t : ℕ)]!) ∧
+      (∀ k, ((102 ≤ k ∧ k < 110) ∨ (115 ≤ k ∧ k < 139) ∨ 143 ≤ k) → s9[k]! = s8[k]!)) ∧
     (Lim 0xffffffff00000001 s8[102]! ∧ (∃ h, StageB.challenge s7[99]! gammaLabel 0 cd = .ok (h, s8[102]!)) ∧
       s5[101]! = s2[101]! + 136 ∧ 1 ≤ s5[195]! ∧ s5[195]! ≤ 14 ∧ (∀ k < 14, s5[179 + k]! < s5[195]!) ∧
       toF s8[100]! = toF s2[100]! + ∑ t ∈ range 4, γ ^ (1 + t) * toF s2[139 + t]! +
@@ -103,7 +120,7 @@ theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
     have ht5 := mem_range.1 ht
     rw [wcoin_eq s3 (by omega), f3 _ (Or.inr (Or.inr (Or.inr (Or.inl ⟨by omega, by omega⟩))))]
   -- sampleQueries 0
-  obtain ⟨-, -, -, -, q101, -, c1, c2, hpl, hinc, hdr, f5⟩ := Raw.sampleQueries_spec (by decide) h10
+  obtain ⟨-, -, q98, -, q101, -, c1, c2, hpl, hinc, hdr, f5⟩ := Raw.sampleQueries_spec (by decide) h10
   have hch : choose 0 10 14 = 14 := by decide
   rw [hch] at c2 hpl
   have p4 : s4[101]! = s2[101]! + 128 := by rw [f4 _ (by omega), r101]
@@ -118,7 +135,7 @@ theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
       rw [show 338 + (q - 32) = 306 + q by omega] at this
       rw [this]
       exact lane2_lt ((heqR _ (by omega)).2.2.trans (by norm_num)) ((heqR _ (by omega)).2.1.trans (by norm_num))
-  obtain ⟨-, -, lv, -, -, l101, f6⟩ := Raw.leaves0_spec (by omega) hwt h11
+  obtain ⟨-, -, lv, lxs, l98, l101, f6⟩ := Raw.leaves0_spec (by omega) hwt h11
   obtain ⟨-, -, ln, -, -⟩ := Raw.leaves0_shape h11
   have cnt : Tarn.wand s5[195]! 15 = s5[195]! := Raw.mand15 _ (by omega)
   rw [cnt] at lv l101 ln
@@ -126,7 +143,7 @@ theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
   have k6 : ∀ k, (101 < k ∧ k < 196) → s6[k]! = s5[k]! := fun k hk => f6 k (Or.inr (Or.inr (Or.inr (Or.inl hk))))
   have i6 : ∀ j < 16, s6[212 + j]! = s5[212 + j]! := fun j hj => f6 _ (by omega)
   have c6 : s6[195]! = s5[195]! := k6 195 (by omega)
-  obtain ⟨-, -, -, -, -, -, -, -, f7⟩ := Raw.ascend_spec (by decide) (by omega) (by omega)
+  obtain ⟨-, -, alone, nF, -, -, a98, -, f7⟩ := Raw.ascend_spec (by decide) (by omega) (by omega)
     (fun j hj => by rw [i6 j (by omega), i6 (j + 1) (by omega)]; exact hinc j (j + 1) (by omega) (by omega))
     (fun j hj => by
       rw [i6 j (by omega)]
@@ -170,7 +187,29 @@ theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
     rw [f8 _ (by omega) (by omega) (by omega), f7 _ (by omega) (by omega) (by omega), k6 _ (by omega),
       f5 _ (by omega), f4 _ (by omega)]
   have p8 : s8[101]! = s7[101]! := f8 _ (by omega) (by omega) (by omega)
-  refine ⟨⟨lγ, hγ, p5, c1, c2, fun k hk => (hpl k hk).1, ?_⟩, ⟨by omega, fun t ht => k8 _ (by omega) (by omega),
+  have xs8 : ∀ i < 14, s8[260 + i]! = Tarn.wshr 193 (Raw.ptHash 0 (Raw.qdraw (Raw.powHash s4 0 cd) 0 cd i) cd) :=
+    fun i hi => by
+      have hlt := (hpl i hi).1
+      have m : Tarn.wand s5[179 + i]! 15 = s5[179 + i]! := Raw.mand15 _ (by omega)
+      have := lxs i hi (by rw [m, cnt]; exact hlt)
+      rw [m, (hpl i hi).2] at this
+      rw [f8 _ (by omega) (by omega) (by omega), f7 _ (by omega) (by omega) (by omega), this]
+  have pow0 : s7[98]! = 1 → Tarn.wshr 235 (Raw.powHash s4 0 cd) = 0 := fun h => by
+    rw [a98, l98, q98] at h
+    have h1 := (land_odd (a := Tarn.wand (Tarn.wand s4[98]! _) _) (by rw [h])).1
+    have h2 := (land_odd h1).1
+    exact wiszero_odd (land_odd h2).2
+  have fr8 : ∀ k, 104 ≤ k → k < 115 → s8[k]! = s2[k]! := fun k k1 k2 => by
+    rw [f8 _ (by omega) (by omega) (by omega), f7 _ (by omega) (by omega) (by omega), k6 _ (by omega),
+      f5 _ (by omega), f4 _ (by omega), f3 _ (by omega)]
+  have hb : ∀ j < 20, Wide s8[119 + j]! := fun j hj => by
+    rw [k8 _ (by omega) (by omega)]; exact (lb1 j hj).wide (by norm_num)
+  have hy : ∀ t : Fin 4, Lim 0x4000000000000000000 s8[139 + (t : ℕ)]! := fun t => by
+    rw [k8 _ (by omega) (by omega), (hy3 t t.2).2]
+    exact (lim_wide (word_lt cd _)).1.mono (by norm_num)
+  obtain ⟨-, -, -, l100, -, hy9, p101, -, fs9⟩ :=
+    sumcheck_spec (first := 5) (Or.inr rfl) (by omega) (lc8.mono (by norm_num)) hy hb h14
+  refine ⟨⟨xs8, pow0, fr8, p101, l100, fun t => (hy9 t).1, fun k hk => fs9 k (by omega) (by omega) (by omega)⟩, ⟨lγ, hγ, p5, c1, c2, fun k hk => (hpl k hk).1, ?_⟩, ⟨by omega, fun t ht => k8 _ (by omega) (by omega),
     fun j hj => k8 _ (by omega) (by omega), fun t ht => by rw [k8 _ (by omega) (by omega)]; exact (hy3 t ht).2,
     by rw [k8 _ (by omega) (by omega)]; exact r103, lz1, lb1⟩, ?_⟩
   · have e1 : ∑ t ∈ range 4, toF s8[102]! ^ (1 + t) * toF s7[143 + t]! =
@@ -181,11 +220,6 @@ theorem round1_F {s2 s3 s4 s5 s6 s7 s8 s9 : Array ℕ} {cd : Call}
           (Raw.limb8 cd (s5[101]! + 256 * s5[179 + k]!) q : F) * eqW ρ0 q :=
       sum_congr rfl fun k hk => by rw [v7 k (mem_range.1 hk), hrow k (mem_range.1 hk)]
     rw [tc8, cl7, e1, e2]
-  · have hb : ∀ j < 20, Wide s8[119 + j]! := fun j hj => by
-      rw [k8 _ (by omega) (by omega)]; exact (lb1 j hj).wide (by norm_num)
-    have hy : ∀ t : Fin 4, Lim 0x4000000000000000000 s8[139 + (t : ℕ)]! := fun t => by
-      rw [k8 _ (by omega) (by omega), (hy3 t t.2).2]
-      exact (lim_wide (word_lt cd _)).1.mono (by norm_num)
-    exact sumcheck_refines (first := 5) (Or.inr rfl) (by omega) (lc8.mono (by norm_num)) hy hb h14 D W
+  · exact sumcheck_refines (first := 5) (Or.inr rfl) (by omega) (lc8.mono (by norm_num)) hy hb h14 D W
 
 end Refine
