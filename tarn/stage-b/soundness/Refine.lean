@@ -17,6 +17,8 @@ import Refine.Draw
 import Refine.Lanes
 import Refine.Perm
 import Refine.Sample
+import Refine.Weights
+import Refine.Leaves
 
 /-!
 # Phase B7a: the concrete field and the packed arithmetic
@@ -56,6 +58,11 @@ others.
 * `Refine.Perm`: `surj_of_inj` and the ranks of distinct keys.
 * `Refine.Sample`: `sampleQueries_spec`, the proof of work, the draws, the
   sort and the dedup of either round.
+* `Refine.Weights`: `weights_spec`, the `eq` table `eqE` by doubling and its
+  lane words.
+* `Refine.Leaves`: `foldRow_spec`/`fold1_spec` (exact sums of limb products
+  under word bounds), `leaves0_spec`/`leaves1_spec` (leaf hashes, domain
+  points, folded leaves, cursor, canonicity flag).
 
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most.
@@ -138,3 +145,8 @@ The axioms of the main theorems are printed below: each is
 #print axioms Refine.Raw.Keys.rk_onto
 #print axioms Refine.Raw.dedup_step
 #print axioms Refine.Raw.sampleQueries_spec
+#print axioms Refine.Raw.weights_spec
+#print axioms Refine.Raw.foldRow_spec
+#print axioms Refine.Raw.leaves0_spec
+#print axioms Refine.Raw.fold1_spec
+#print axioms Refine.Raw.leaves1_spec
