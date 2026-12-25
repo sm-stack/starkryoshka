@@ -63,7 +63,7 @@ library WrapperParams {
     bytes internal constant BEEP_FOLDS = hex"0505";
     bytes internal constant BEEP_DOMAIN_LOG = hex"1615";
     bytes internal constant BEEP_QUERIES = hex"0e0a";
-    bytes internal constant BEEP_WORK = hex"1916";
+    bytes internal constant BEEP_WORK = hex"1515";
     uint32 internal constant BEEP_DEEP = 4;
     uint32 internal constant BEEP_LIST_LOG = 96;
     bytes internal constant A_NONZK = hex"000000040000000b000000021510000000021210";

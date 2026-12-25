@@ -1,5 +1,6 @@
 //! BEEP: a row-matrix interleaved Reed–Solomon commitment over random
-//! evaluation domains, with row out-of-domain sampling and sumcheck folding.
+//! evaluation domains, with combined-row out-of-domain sampling and sumcheck
+//! folding.
 //!
 //! The committed table has `2^17` base-field entries. Table index
 //! `t = i0 + 32 (i1 + 32 j)` splits into a round-0 row `i0`, a round-1 row
@@ -11,11 +12,16 @@
 //! the final 128 coefficients in the clear.
 //!
 //! The protocol is the one of `tarn/stage-b/soundness` (`Beep.accept`):
-//! `z0` and the row answers `y0` come right after the commitment, before the
-//! caller's own challenges. Then the caller's linear claim is folded, `U1`
-//! is committed, `z1` and `y1` follow, then proof of work, the round-0
-//! queries, the batching coin `gamma`, the round-1 folds, the final
-//! polynomial, proof of work and the round-1 queries.
+//! the round-0 samples (`DEEP` points `z0`, each with `FOLD` row coins `b0`)
+//! and the combined answers `y0` come right after the commitment, before the
+//! caller's own challenges. The answer at point `t` is
+//! `sum_i prod_s b[t][s]^(bit s of i) row_i(z[t])`. Then the caller's linear
+//! claim is folded; each sumcheck message also carries one split value per
+//! point, the claim on the rows whose current low bit is one, which the
+//! verifier folds with the sumcheck coin. `U1` is committed, `z1`, `b1` and
+//! `y1` follow, then proof of work, the round-0 queries, the batching coin
+//! `gamma`, the round-1 folds, the final polynomial, proof of work and the
+//! round-1 queries.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "alloc")]
@@ -57,8 +63,8 @@ pub const COINS: usize = 2 * FOLD;
 pub const DEEP: usize = 4;
 /// Largest number of queries per round.
 pub const MAX_QUERIES: usize = 16;
-/// Bytes of the row answers at the out-of-domain points of one round.
-pub const DEEP_BYTES: usize = DEEP * ROWS * 24;
+/// Bytes of the combined answers at the out-of-domain points of one round.
+pub const DEEP_BYTES: usize = DEEP * 24;
 
 /// Transcript round index of the first round-1 sumcheck message.
 pub(crate) const ROUND1: u32 = 5;
@@ -79,13 +85,13 @@ pub struct Params {
 
 impl Params {
     /// Production schedule: rates `2^-10` and `2^-14`, 14 and 10 queries,
-    /// 25 and 22 bits of work. These are the numbers of
+    /// 21 and 21 bits of work. These are the numbers of
     /// `tarn/stage-b/src/Params.lean`, proved unconditionally sound in
     /// `tarn/stage-b/soundness/BeepSoundness.lean`.
     pub const PRODUCTION: Self = Self {
         domain_log: [22, 21],
         queries: [14, 10],
-        work: [25, 22],
+        work: [21, 21],
     };
     /// Reduced schedule for fast tests only. It is not sound.
     pub const TEST: Self = Self {

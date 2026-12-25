@@ -133,7 +133,7 @@ namespace StageB.Functional
         if (u > 18) && (u < 77) then
           x := x + mulU (s[T.poly (2*col+2)] + mulU s[T.poly (2*col+4)])
         let g := times s[T.pack 0 + (((at0 &&& 511) + 512*hi) &&& 31)] s[T.pack 32 + ((((at0 &&& 511) + 512*hi) >>> 5) &&& 31)]
-        acc := dot2 acc d g x
+        acc := sum2 acc d g x
     acc := mul acc (mul s[T.dp 64] s[T.dp 25])
     let q0 := triple s[T.poly 0] s[T.poly 2] s[T.poly 4]
     let q1 := triple s[T.poly 6] s[T.poly 8] s[T.poly 10]
@@ -149,15 +149,15 @@ namespace StageB.Functional
     for i in [0:12] do
       let j := 11 - i
       let r := s[T.pub (pZ + j)]
-      let h := q0 + mul r (q1 + mul r (q2 + mul r q3))
-      let r2 := mul r r
-      let lo := q0 + mul r (sub h (all+2*q0))
-      let hi := mul r (sub (mul (mul r2 r2) h) all)
+      let h := q0 + times r (q1 + times r (q2 + times r q3))
+      let r2 := times r r
+      let lo := q0 + times r (sub h (all+2*q0))
+      let hi := times r (sub (times (times r2 r2) h) all)
       let row := 3*(6+mode+2*j)
       let g0 := times s[T.pack 0 + (row &&& 31)] s[T.pack 32 + ((row >>> 5) &&& 31)]
       let g1 := times s[T.pack 0 + ((row+3) &&& 31)] s[T.pack 32 + (((row+3) >>> 5) &&& 31)]
-      acc := acc + mul after (dot2 g0 lo g1 hi)
-      after := mul after r
+      acc := acc + times after (sum2 g0 lo g1 hi)
+      after := times after r
     -- Private rho terms. The public layout stores rho = 0.
     let g18 := times s[T.pack 18] s[T.pack 32]
     let g93 := times s[T.pack 29] s[T.pack 34]
@@ -301,7 +301,7 @@ namespace StageB.Functional
     for b in [0:10] do
       let r := s[T.point b]
       let c := s[T.coins b]
-      let rc := mul r c
+      let rc := times r c
       s[T.ker b] := sub (one+2*rc) (r+c)
       s[T.ker (10+b)] := sub c rc
       s[T.ker (20+b)] := sub r rc
@@ -316,13 +316,13 @@ namespace StageB.Functional
         let up := s[T.ker (10+b)]
         let down := s[T.ker (20+b)]
         if (k >>> b) &&& 1 == 0 then
-          d0 := dot2 d0 same d1 up
-          d1 := mul d1 down
+          d0 := sum2 d0 same d1 up
+          d1 := times d1 down
         else
-          d1 := dot2 d0 down d1 same
-          d0 := mul d0 up
-      s[T.ker (32+2*i)] := mul e0 d0
-      s[T.ker (33+2*i)] := dot2 r10 d0 e0 d1
+          d1 := sum2 d0 down d1 same
+          d0 := times d0 up
+      s[T.ker (32+2*i)] := times e0 d0
+      s[T.ker (33+2*i)] := sum2 r10 d0 e0 d1
     return s
 
 -- The fields of P which the functional reads.

@@ -82,7 +82,7 @@ def verify : Pure (List Nat) := Pure.withCall <| tarn_do
     for k in [0:4] do
       t[P.z0 k] := c[C.z0 k]
       t[P.z1 k] := s[S.z1 k]
-      t[P.y1v k] := s[S.y1v k]
+      t[P.y1v k] := s[S.y k]
     t[P.count] := s[S.count]
     t[P.gamma] := s[S.gamma]
     t[P.slot] := s[S.slot]

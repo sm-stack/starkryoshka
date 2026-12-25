@@ -57,8 +57,8 @@ table! keys16 : Array Nat := #[
   let mut b := x
   for i in [0:8] do
     if ((n >>> i) &&& 1) == 1 then
-      y := mul y b
-    b := mul b b
+      y := times y b
+    b := times b b
   return y
 
 -- Close a Horner group of n constraints under a selector.
@@ -282,7 +282,7 @@ table! keys16 : Array Nat := #[
     g := mul g alpha + mul fe s[C.opens 50]
     g := mul g alpha + mul fe s[C.opens 48]
     for l in [12:16] do
-      g := mul g alpha + mul fa (sub s[C.opens 64 + l] s[C.opens 32 + l])
+      g := times g alpha + times fa (sub s[C.opens 64 + l] s[C.opens 32 + l])
     let p3 := mul b0 b1
     for l in [0:4] do
       let dg := s[C.opens 32 + l] + s[C.opens 54 + l]
@@ -318,7 +318,7 @@ table! keys16 : Array Nat := #[
     let scfe := mul sc fe
     g := mul g alpha + mul scfe (sub s[C.opens 76] (ofBase 0x4c45414600000001))
     for l in [13:16] do
-      g := mul g alpha + mul scfe s[C.opens 64 + l]
+      g := times g alpha + times scfe s[C.opens 64 + l]
     return mul total (← powN alpha 10) + g
 
 -- The Stage A fold of a leaf of 2^k values with inverse coset powers at
@@ -378,14 +378,14 @@ table! keys16 : Array Nat := #[
     g := 0
     for m in [0:14] do
       let x := s[C.opens m]
-      let x2 := mul x x
-      g := mul g alpha + sub s[C.opens 1 + m] (choose (wlt m 2) (mul x2 x2) x2)
+      let x2 := times x x
+      g := times g alpha + sub s[C.opens 1 + m] (choose (wlt m 2) (times x2 x2) x2)
     -- d (d-1) (d-2) (d-3) = e (e+2) with e = d^2 - 3 d.
     let mut top := 0
     for i in [0:32] do
       let d := s[C.opens 15 + i]
-      let e := sub (mul d d) (3*d)
-      g := mul g alpha + mul e (e+2*one)
+      let e := sub (times d d) (3*d)
+      g := times g alpha + times e (e+2*one)
       if i > 15 then
         top := top + scale d (1 <<< (2*i-32))
     g := mul g alpha + sub (mul s[C.opens 47] (sub top (ofBase 0xffffffff))) one
@@ -435,7 +435,7 @@ def residues (input : Array Nat) (_k : Nat) : Pure (Array Nat) := tarn_do
     let mut fixed := one
     for jj in [0:11] do
       let j := 10 - jj
-      let hit := mul fixed s[C.point j]
+      let hit := times fixed s[C.point j]
       let miss := sub fixed hit
       fixed := miss
       if (x >>> j) &&& 1 == 1 then
@@ -443,9 +443,9 @@ def residues (input : Array Nat) (_k : Nat) : Pure (Array Nat) := tarn_do
         -- The low part of y is congruent to its residue minus the high part.
         let high := (m-1)*((x >>> (j+1)) <<< (j+1))
         let at0 := 36*(3-m) + 3*j
-        a := a + mul miss s[C.tab (at0 + high % m)]
-        b := b + mul miss s[C.tab (at0 + (high+1) % m)]
-        c := c + mul miss s[C.tab (at0 + (high+2) % m)]
+        a := a + times miss s[C.tab (at0 + high % m)]
+        b := b + times miss s[C.tab (at0 + (high+1) % m)]
+        c := c + times miss s[C.tab (at0 + (high+2) % m)]
     return (a,b,c,scale fixed 1)
 
 -- The twelve selectors: P0, P1, P2, T, C, C0, C1, N1, FQ0, FQ1, TQ0, TQ1.

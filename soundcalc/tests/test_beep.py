@@ -16,9 +16,9 @@ def test_stage_b_matches_lean_bounds():
     # Act
     bits = b.bits
     # Assert: `stage_b_bits` and `stage_b_sharp` in BeepSoundness.lean.
-    assert b.union < Fraction(1, 2**130)
-    assert b.union < Fraction(10, 49 * 2**128)
-    assert 130.7 < bits < 130.8
+    assert b.union < Fraction(100, 141 * 2**128)
+    assert b.union < Fraction(57, 100 * 2**128)
+    assert 128.8 < bits < 128.9
     assert min(b.terms, key=lambda k: -b.terms[k]) == "Query0"
     # No hypothesis: the list bound of both codes is certified, and the
     # bad-domain fractions are part of the total.
@@ -39,8 +39,8 @@ def test_composition_matches_lean_constants():
         # Assert: the Lean constants are soundcalc's exact Stage A unions,
         # and `composed_nonzk` / `composed_zk` hold.
         assert inner.union == lean[mode]
-        assert union < Fraction(10, 19 * 2**128) < LIMIT
-        assert -math.log2(union) > 128.92
+        assert union < Fraction(89, 100 * 2**128) < LIMIT
+        assert -math.log2(union) > 128.15
 
 
 def test_schedule_matches_rust_and_solidity():

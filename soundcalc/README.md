@@ -68,8 +68,11 @@ comparison. Production Stage B is now BEEP.
 proof term by term, so codegen cannot drift from the kernel-checked
 bound. The bound is unconditional: it averages over the random domains
 and includes the bad-domain fractions (`Domain0`, `Domain1`), and the
-list size $L=2^{96}$ at agreements $5.25\rho$ and $8\rho$ is proved from
-the Dual-LP band certificates of `scripts/beep_dual`. Codegen emits the `BEEP_*` constants into `WrapperParams.sol`
+list size $L=2^{96}$ at agreements 20,000 and 942 (about $4.88\rho$ and
+$7.36\rho$, 1% above the worst certified band budgets) is proved from
+the Dual-LP band certificates of `scripts/beep_dual`. Each DEEP point
+enters as one combined answer over the 32 rows, split once per fold, so
+the DEEP and fold terms carry $(K-1+k)^m$ in place of $K^m$. Codegen emits the `BEEP_*` constants into `WrapperParams.sol`
 and refuses a schedule whose union with Stage A is below 128 bits.
 `tests/test_beep.py` checks the Lean bounds, that the Stage A constants
 in `BeepSoundness.lean` are soundcalc's exact unions, and that Rust and
@@ -77,7 +80,7 @@ Solidity use the same schedule.
 
 | Domains | Folds | DEEP | Queries | Work | Stage B bits | Composed NonZk / Zk | Proof B |
 |---|---|---:|---|---|---:|---|---|
-| 2^22, 2^21 | 5, 5 | 4 | 14, 10 | 25, 22 | 130.738513 | 129.109705 / 129.181570 | 40,136 / 40,080 |
+| 2^22, 2^21 | 5, 5 | 4 | 14, 10 | 21, 21 | 128.828112 | 128.189655 / 128.227189 | 34,728 / 34,640 |
 
 ### Trace capacity
 

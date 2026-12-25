@@ -1,6 +1,6 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 
-.PHONY: check test lint soundcalc beep-certs forge-test forge-lint ci bench-e2e wasm-e2e
+.PHONY: check test lint soundcalc beep-certs fast-stage-b forge-test forge-lint ci bench-e2e wasm-e2e
 
 check:
 	cargo check --workspace --all-targets
@@ -50,6 +50,17 @@ soundcalc:
 # compare them with the Lean modules the kernel checks (stdlib Python only).
 beep-certs:
 	$(PYTHON) scripts/beep_dual/gen.py check
+
+# Stage B only: BEEP crate, Stage B vectors and fast proofs, soundcalc's
+# BEEP mirror and codegen, the certificates and the Stage B Foundry suites.
+# Skips the RVM, WHIR, GKR and leanVM suites. Not a substitute for `make ci`.
+fast-stage-b:
+	cargo test -p starkryoshka-beep --features prover
+	cargo test -p starkryoshka-wrapper-core --features prover,test-vectors --test stage_b
+	$(PYTHON) -m pytest -q soundcalc/tests/test_beep.py
+	cd soundcalc && $(PYTHON) -m soundcalc_wrapper.codegen --check
+	$(PYTHON) scripts/beep_dual/gen.py check
+	forge test --match-path 'contracts/test/StageB*'
 
 forge-test:
 	forge test

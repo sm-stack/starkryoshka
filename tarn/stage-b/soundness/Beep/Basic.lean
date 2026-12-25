@@ -120,13 +120,27 @@ agreement at least `a`. -/
 def ListBound (D : Fin n → F) (K a L : ℕ) (ι : Type*) [Fintype ι] [DecidableEq ι] : Prop :=
   ∀ U : Fin n → ι → F, (lst D K a U).card ≤ L
 
-/-- Row-wise out-of-domain consistency. -/
-def deepOK (c : ι → Fin K → F) (z : Fin m → F) (y : Fin m → ι → F) : Prop :=
-  ∀ t i, evalC (c i) (z t) = y t i
+/-- Combined out-of-domain consistency: at every point `t`, the `B t`-weighted
+combination of the rows of `c` evaluates to `y t` at `z t`. -/
+def wOK (B : Fin m → ι → F) (c : ι → Fin K → F) (z : Fin m → F) (y : Fin m → F) : Prop :=
+  ∀ t, ∑ i, B t i * evalC (c i) (z t) = y t
 
-instance deepOK.decidable (c : ι → Fin K → F) (z : Fin m → F) (y : Fin m → ι → F) :
-    Decidable (deepOK c z y) := by
-  unfold deepOK; infer_instance
+instance wOK.decidable (B : Fin m → ι → F) (c : ι → Fin K → F) (z : Fin m → F)
+    (y : Fin m → F) : Decidable (wOK B c z y) := by
+  unfold wOK; infer_instance
+
+/-- Every weighted row combination of `c` vanishes at its point. -/
+def van (B : Fin m → ι → F) (c : ι → Fin K → F) (z : Fin m → F) : Prop :=
+  ∀ t, ∑ i, B t i * evalC (c i) (z t) = 0
+
+instance van.decidable (B : Fin m → ι → F) (c : ι → Fin K → F) (z : Fin m → F) :
+    Decidable (van B c z) := by
+  unfold van; infer_instance
+
+lemma van_sub {B : Fin m → ι → F} {c c' : ι → Fin K → F} {z : Fin m → F} {y : Fin m → F}
+    (h : wOK B c z y) (h' : wOK B c' z y) : van B (c - c') z := by
+  intro t
+  simp only [Pi.sub_apply, evalC_sub, mul_sub, sum_sub_distrib, h t, h' t, sub_self]
 
 /-- Inner product of a weight with a coefficient matrix. -/
 def ip (W c : ι → Fin K → F) : F := ∑ i, ∑ j, W i j * c i j
@@ -150,28 +164,6 @@ lemma ip_sub_left (W V c : ι → Fin K → F) : ip (W - V) c = ip W c - ip V c 
 lemma ip_smul_left (W c : ι → Fin K → F) (a : F) : ip (a • W) c = a * ip W c := by
   simp only [ip, Pi.smul_apply, smul_eq_mul, mul_sum]
   refine sum_congr rfl fun i _ => sum_congr rfl fun j _ => by ring
-
-/-- Two distinct codewords agree at `m` uniform points on every row with count at
-most `(K - 1) ^ m`. -/
-lemma card_collide_le (c c' : ι → Fin K → F) (h : c ≠ c') :
-    (univ.filter (fun z : Fin m → F =>
-      ∀ t i, evalC (c i) (z t) = evalC (c' i) (z t))).card ≤ (K - 1) ^ m := by
-  obtain ⟨i, hi⟩ := Function.ne_iff.mp h
-  refine (card_le_card ?_).trans (card_vanish_le m (sub_ne_zero.mpr hi))
-  intro z hz
-  simp only [mem_filter, mem_univ, true_and] at hz ⊢
-  intro t
-  rw [evalC_sub, hz t i, sub_self]
-
-/-- A nonzero codeword vanishes at `m` uniform points on every row with count at
-most `(K - 1) ^ m`. -/
-lemma card_vanishRows_le (c : ι → Fin K → F) (h : c ≠ 0) :
-    (univ.filter (fun z : Fin m → F => ∀ t i, evalC (c i) (z t) = 0)).card ≤ (K - 1) ^ m := by
-  obtain ⟨i, hi⟩ := Function.ne_iff.mp h
-  refine (card_le_card ?_).trans (card_vanish_le m hi)
-  intro z hz
-  simp only [mem_filter, mem_univ, true_and] at hz ⊢
-  exact fun t => hz t i
 
 end Code
 

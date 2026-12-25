@@ -50,7 +50,7 @@ lemma ip_W0_sub (M : Model F P) (c : Rows P.k → Fin P.K0 → F) (θ : PiopCoin
 
 /-- **PIOP soundness** for one invalid codeword, over the PIOP coins:
 `|F| · #bad ≤ (C - 1 + ℓ + ℓ D + (No + Nc - 1)) |F|^(2ℓ+2)`. -/
-theorem piop_bound (M : Model F P) (Pr : Prover F P) (z : Fin P.m → F)
+theorem piop_bound (M : Model F P) (Pr : Prover F P) (z : OodS F P)
     (c : Rows P.k → Fin P.K0 → F) (hc : ¬ Valid M c) :
     Fintype.card F * (univ.filter (fun θ : PiopCoins F P => piopOk M Pr z θ ∧
       ip (W0 M θ) c = v0 M θ.2.2.2 (Pr.opens z θ.1 θ.2.1 θ.2.2.1))).card ≤

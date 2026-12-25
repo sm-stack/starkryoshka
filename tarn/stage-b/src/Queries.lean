@@ -23,8 +23,8 @@ def sampleQueries (input : Array Nat) (round : Nat) : Pure (Array Nat) := Pure.w
     let pos := s[S.cursor]
     let mut h ← Pure.keccakPacked [(0x060000000300000020,23,9),(s[S.h],0,32),
       (4,28,4),(round,28,4),(8,28,4),(loadWord pos,0,8)]
-    -- 25 and 22 leading zero bits.
-    s[S.ok] := s[S.ok] &&& wiszero (h >>> (231+3*round))
+    -- 21 leading zero bits.
+    s[S.ok] := s[S.ok] &&& wiszero (h >>> 235)
     let count := choose round 10 14
     for j in [10:16] do
       s[S.draw j] := unused
@@ -62,8 +62,9 @@ def spill (w : Nat) :=
   (((w >>> 64) &&& 0xffffffffffffffff0000000000000000ffffffffffffffff) + 0xffffffff000000000000000000000000ffffffff)
 
 -- eq over five coins from first, entry i (bit b for coin first + b) in eq,
--- and for round zero as the two lane words of its limbs in wt. A row of 32
--- products by values below p stays inside the lanes.
+-- and for round zero, reduced, as the two lane words of its limbs in wt. A
+-- row of 32 products by values below p stays inside the lanes. Round one
+-- reads eq directly, with limbs below 2^75.
 def weights (input : Array Nat) (first : Nat) : Pure (Array Nat) := tarn_do
   require! input.size == S.size
   unchecked do
@@ -78,12 +79,12 @@ def weights (input : Array Nat) (first : Nat) : Pure (Array Nat) := tarn_do
         s[S.eq 0 + ((i+size) &&& 31)] := m
         s[S.eq 0 + i % 16] := sub v m
       size := size <<< 1
-    for i in [0:32] do
-      let v := times1 s[S.eq i] 1
-      s[S.eq i] := v
+    for i in [0:((32 >>> first) &&& 63)] do
+      let v := times1 s[S.eq (i &&& 31)] 1
+      s[S.eq (i &&& 31)] := v
       let l := (v >>> 80) &&& low
-      s[S.wt i] := lane0 (v >>> 160) l
-      s[S.wt (32+i)] := lane2 (v &&& low) l
+      s[S.wt (i &&& 31)] := lane0 (v >>> 160) l
+      s[S.wt (32 + (i &&& 31))] := lane2 (v &&& low) l
     return s
 
 -- A domain point: the first eight bytes of
@@ -144,8 +145,35 @@ def leaves0 (input : Array Nat) (start : Nat) : Pure (Array Nat) := Pure.withCal
     s[S.cursor] := pos
     return s
 
--- Round one: 32 extension elements of 24 bytes, folded with the weights,
--- then the answers y1 folded with the same weights.
+-- sum_i eq_i leaf_i over the 32 extension elements of a round-one leaf at
+-- pos, as unreduced limb sums with one reduction, and the canonicity
+-- carries of the limbs in bit 64. A limb product is below 2^139 and each of
+-- the 32 terms adds at most five, so the sums stay below 2^147.
+@[internal] def fold1 (s : Array Nat) (pos : Nat) : Pure (Nat × Nat) := Pure.withCall <| tarn_do
+  require! s.size == S.size
+  unchecked do
+    let mut x := 0
+    let mut y := 0
+    let mut z := 0
+    let mut acc := 0
+    for i in [0:32] do
+      let b := loadWord (pos+24*i)
+      let b0 := b >>> 192
+      let b1 := (b >>> 128) &&& lane
+      let b2 := (b >>> 64) &&& lane
+      acc := acc ||| (b0 + 0xffffffff) ||| (b1 + 0xffffffff) ||| (b2 + 0xffffffff)
+      let a := s[S.eq i]
+      let a0 := a >>> 160
+      let a1 := (a >>> 80) &&& low
+      let a2 := a &&& low
+      let t4 := a2*b2
+      let t3 := a1*b2 + a2*b1
+      x := x + t3 + a0*b0
+      y := y + t3 + t4 + a1*b0 + a0*b1
+      z := z + t4 + a2*b0 + a1*b1 + a0*b2
+    return (pack x y z,acc)
+
+-- Round one: 32 extension elements of 24 bytes, folded with the weights.
 def leaves1 (input : Array Nat) (start : Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
@@ -166,22 +194,12 @@ def leaves1 (input : Array Nat) (start : Nat) : Pure (Array Nat) := Pure.withCal
       s[S.nodes j] := digest
       let x ← point 1 index
       s[S.pts j] := x
-      let mut v := 0
-      for i in [0:16] do
-        let a := wide (loadWord (pos+48*i))
-        let b := wide (loadWord (pos+48*i+24))
-        acc := acc ||| carry a ||| carry b
-        v := v + sum2 s[S.eq (2*i % 32)] a s[S.eq ((2*i+1) % 32)] b
+      let (v,seen) ← fold1 s pos
+      acc := acc ||| seen
       s[S.val j] := v
       pos := pos+768
-    s[S.ok] := s[S.ok] &&& clean acc
+    s[S.ok] := s[S.ok] &&& wiszero (acc &&& 0x10000000000000000)
     s[S.cursor] := pos
-    for t in [0:4] do
-      let mut v := 0
-      for i in [0:16] do
-        let at0 := s[S.y1At]+768*t+48*i
-        v := v + sum2 s[S.eq (2*i % 32)] (wide (loadWord at0)) s[S.eq ((2*i+1) % 32)] (wide (loadWord (at0+24)))
-      s[S.y1v t] := v
     return s
 
 -- One path through levels levels in which no two paths meet: the siblings of
@@ -264,22 +282,17 @@ def ascend (input : Array Nat) (round start : Nat) : Pure (Array Nat) := Pure.wi
     return s
 
 -- The batching coin gamma, then the round-one claim: the folded claim, the
--- answers y0 folded with the row weights at gamma^(1+t) and the folded
--- round-zero leaves of the draws at gamma^(5+k).
+-- folded round-zero answers at gamma^(1+t) and the folded round-zero leaves
+-- of the draws at gamma^(5+k).
 def combine (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == S.size
   unchecked do
     let mut s := input
     let (h,gamma) ← challenge s[S.h] 0xa626565702f67616d6d61 0
-    let y0 := deepAt (loadWord 68)
     let mut claim := s[S.claim]
     let mut power := gamma
     for t in [0:4] do
-      let mut v := 0
-      for i in [0:16] do
-        let at0 := y0+768*t+48*i
-        v := v + sum2 s[S.eq (2*i % 32)] (wide (loadWord at0)) s[S.eq ((2*i+1) % 32)] (wide (loadWord (at0+24)))
-      claim := claim + mul power v
+      claim := claim + mul power s[S.y0 t]
       power := mul power gamma
     for k in [0:14] do
       claim := claim + mul power s[S.val 0 + (s[S.place k] &&& 15)]

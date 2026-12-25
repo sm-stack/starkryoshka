@@ -101,6 +101,7 @@ frames = [
   "StageB.point",
   "StageB.foldRow",
   "StageB.leaves0",
+  "StageB.fold1",
   "StageB.leaves1",
   "StageB.climb",
   "StageB.logTwo",

@@ -58,15 +58,12 @@ def domain1 : Nat := 2 ^ domainLog1
 bits of a Keccak word, so `|I| = 2 ^ domainBits < p` and `I ↪ F_p`. -/
 def domainBits : Nat := 63
 
-/-- Agreement thresholds in quarters of the row length: a word is close to a
-codeword if they agree on at least this many domain points (`1 - δ = 5.25 ρ`
-in round 0 and `8 ρ` in round 1). These are the agreements the Dual-LP band
-certificates prove list decodable, with about 8% slack over the largest band
-budget. -/
-def agreeQuarters0 : Nat := 21
-def agreeQuarters1 : Nat := 32
-def agree0 : Nat := agreeQuarters0 * width0 / 4
-def agree1 : Nat := agreeQuarters1 * width1 / 4
+/-- Agreement thresholds: a word is close to a codeword if they agree on at
+least this many domain points (`1 - δ ≈ 4.88 ρ` in round 0 and `≈ 7.36 ρ` in
+round 1). These are the agreements the Dual-LP band certificates prove list
+decodable, with about 1% slack over the largest band budget. -/
+def agree0 : Nat := 20000
+def agree1 : Nat := 942
 
 /-- Repeated domain positions tolerated by the domain count: the certificates
 are for agreement `agree - collisions` on distinct points. -/
@@ -80,8 +77,8 @@ def queries0 : Nat := 14
 def queries1 : Nat := 10
 
 /-- Proof-of-work bits before each round of queries. -/
-def work0 : Nat := 25
-def work1 : Nat := 22
+def work0 : Nat := 21
+def work1 : Nat := 21
 
 /-- Log of the list size `L` proved for both codes. -/
 def listLog : Nat := 96

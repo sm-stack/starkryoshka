@@ -58,9 +58,11 @@ class Beep:
         return -math.log2(self.union)
 
 
-def step_count(n_ext, lst, k, m, n, a, e):
-    """`Beep.stepCount` of Round.lean."""
-    return 2 * (n_ext * (lst * (lst * (k - 1) ** m))) + n_ext**m * (2 + (n - a + 1) + e)
+def round_term(n_ext, lst, width, folds, m, n, a, e):
+    """The per-round fold term of `Beep.epsB` (Union.lean): `k` steps, each
+    two pretender events plus the sumcheck, agreement and chain terms."""
+    pretend = Fraction(lst * (lst * (width - 1 + folds) ** m), n_ext**m)
+    return folds * (2 * pretend + Fraction(2 + (n - a + 1) + e, n_ext))
 
 
 def fold_constants():
@@ -102,13 +104,13 @@ def stage_b():
         + (c["openings"] + nc - 1)
     )
     terms = {
-        "DEEP0": Fraction(lst * (lst * (k0 - 1) ** m), n_ext**m),
+        "DEEP0": Fraction(lst * (lst * (k0 - 1 + k) ** m), n_ext**m),
         "PIOP": Fraction(piop, n_ext),
-        "Fold0": Fraction(k * step_count(n_ext, lst, k0, m, n0, a0, e0), n_ext * n_ext**m),
-        "DEEP1": Fraction(lst * (lst * (k1 - 1) ** m), n_ext**m),
+        "Fold0": round_term(n_ext, lst, k0, k, m, n0, a0, e0),
+        "DEEP1": Fraction(lst * (lst * (k1 - 1 + k) ** m), n_ext**m),
         "Query0": Fraction((a0 - 1) ** q0, 2**w0 * n0**q0),
         "Batch1": Fraction(1 + m + q0 - 1, n_ext),
-        "Fold1": Fraction(k * step_count(n_ext, lst, k1, m, n1, a1, e1), n_ext * n_ext**m),
+        "Fold1": round_term(n_ext, lst, k1, k, m, n1, a1, e1),
         "Query1": Fraction((a1 - 1) ** q1, 2**w1 * n1**q1),
         "Domain0": domain_err(c, n0),
         "Domain1": domain_err(c, n1),

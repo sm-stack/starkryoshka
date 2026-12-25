@@ -29,8 +29,8 @@ LIST_BITS = 96
 COLLISIONS = 8  # s: repeated domain positions tolerated
 LAYERS = {
     # round: (n, d, a, p)
-    0: (2**22, 4095, 21504, 6),
-    1: (2**21, 127, 1024, 4),
+    0: (2**22, 4095, 20000, 6),
+    1: (2**21, 127, 942, 4),
 }
 CERTS = ROOT / "tarn/stage-b/soundness/Beep/Certs"
 

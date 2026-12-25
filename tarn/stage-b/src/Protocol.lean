@@ -24,7 +24,8 @@ abbrev low : Nat := 0xffffffffffffffffffff
 -- capacity, the roots and the first 68 publics in this order. The publics
 -- keep a mode-independent layout: gate, row 12, rho, z 12, eta, wire 2,
 -- beta, coins 17, ood, gamma 2, values 8, ten pinned chain constants, v.
--- Absent private fields are zero. z0 holds the BEEP round-zero points. The
+-- Absent private fields are zero. z0 holds the BEEP round-zero points and
+-- b0 their row coins, five per point. The
 -- tab slots and those from pre to leaf are scratch, which is not cleared between
 -- the frames. airCheck and claimValues run in their own contracts on a
 -- private array of this layout. The tab slots come first because Tarn proves
@@ -32,18 +33,19 @@ abbrev low : Nat := 0xffffffffffffffffffff
 buffer! C [
   tab : 98, ok : 1, h : 1, claim : 1, mode : 1, alpha : 1, delta : 1, point : 11,
   words : 8, cap : 4, roots : 8, pub : 69, opens : 89,
-  pre : 24, sel : 12, st : 17, leaf : 32, z0 : 4
+  pre : 24, sel : 12, st : 17, leaf : 32, z0 : 4, b0 : 20
 ]
 
--- The BEEP query state. msg holds the absorbed y1 and the final polynomial,
--- as tab does in C. The distinct indices of a round are in idx, with their
+-- The BEEP query state. msg holds the absorbed final polynomial, as tab
+-- does in C. beta holds the row coins of the current round, y its combined
+-- answers as folded so far, and y0 the folded round-zero answers. The distinct indices of a round are in idx, with their
 -- domain points and folded leaves in pts and val; place maps each draw to
 -- its distinct index. xs keeps the round-zero points in draw order. eq is
--- the round-zero row table and wt its lane words.
+-- the row table of a round and wt its lane words for round zero.
 buffer! S [
   msg : 98,
-  ok : 1, h : 1, claim : 1, cursor : 1, gamma : 1, root1 : 1, slot : 1, y1At : 1,
-  coins : 10, z1 : 4, y1v : 4, draw : 16, sorted : 16, place : 16, count : 1, nodes : 16,
+  ok : 1, h : 1, claim : 1, cursor : 1, gamma : 1, root1 : 1, slot : 1,
+  coins : 10, z1 : 4, beta : 20, y : 4, y0 : 4, draw : 16, sorted : 16, place : 16, count : 1, nodes : 16,
   idx : 16, pts : 16, val : 16, xs : 14, eq : 32, wt : 64
 ]
 

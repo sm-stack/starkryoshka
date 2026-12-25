@@ -6,10 +6,9 @@
 )]
 use crate::{
     DEEP, Deep, Error, FINAL, FOLD, Params, ROUND1, ROWS, Result, SIZE, TREE, WIDTH0, WIDTH1,
-    eq_table,
     mpe::{Ntt, Scratch, Tree},
     point, unique,
-    verifier::{absorb_answers, draw_points},
+    verifier::{absorb_answers, draw_samples},
 };
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
@@ -81,17 +80,50 @@ fn horner_ext_at(coefs: impl DoubleEndedIterator<Item = Ef>, x: Ef) -> Ef {
     coefs.rev().fold(Ef::ZERO, |acc, c| acc * x + c)
 }
 
-/// Prove `FOLD` sumcheck steps of `<w, f>`, folding the low index bit.
+/// Monomial row weights: entry `i` is `prod_b beta[b]^(bit b of i)`.
+fn mono(beta: &[Ef]) -> Vec<Ef> {
+    let mut t = vec![Ef::ONE];
+    for &x in beta {
+        let n = t.len();
+        for i in 0..n {
+            let e = t[i] * x;
+            t.push(e);
+        }
+    }
+    t
+}
+
+/// Row answers `rows[t][i] = row_i(z[t])` and their combined values.
+fn combine(beta: &[[Ef; FOLD]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [Ef; DEEP] {
+    core::array::from_fn(|t| {
+        mono(&beta[t])
+            .iter()
+            .zip(&rows[t])
+            .map(|(&w, &v)| w * v)
+            .sum()
+    })
+}
+
+/// Prove `FOLD` sumcheck steps of `<w, f>`, folding the low index bit. Each
+/// message also carries, per out-of-domain point, the split value: the
+/// combined claim on the rows whose low bit is one, weighted by the coins of
+/// the remaining row bits. The row answers are folded along.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one sumcheck round in protocol order"
+)]
 fn sumcheck<H: Hasher>(
     t: &mut Transcript<H>,
     f: &mut Vec<Ef>,
     w: &mut Vec<Ef>,
     claim: &mut Ef,
     first: u32,
+    beta: &[[Ef; FOLD]; DEEP],
+    rows: &mut [Vec<Ef>; DEEP],
     out: &mut Vec<u8>,
 ) -> Result<[Ef; FOLD]> {
     let mut coins = [Ef::ZERO; FOLD];
-    for (b, c) in (first..).zip(&mut coins) {
+    for (s, (b, c)) in (first..).zip(&mut coins).enumerate() {
         let (c0, c1, c2) = f
             .par_chunks_exact(2)
             .zip(w.par_chunks_exact(2))
@@ -107,8 +139,16 @@ fn sumcheck<H: Hasher>(
         if c0.double() + c1 + c2 != *claim {
             return Err(Error::Rejected);
         }
-        let m = [c0, c1, c2];
-        for x in [c0, c2] {
+        let split: [Ef; DEEP] = core::array::from_fn(|t| {
+            mono(&beta[t][s + 1..])
+                .iter()
+                .zip(rows[t].as_chunks::<2>().0)
+                .map(|(&w, p)| w * p[1])
+                .sum()
+        });
+        let mut m = vec![c0, c1, c2];
+        m.extend(split);
+        for x in [c0, c2].iter().chain(&split) {
             out.extend(x.to_be_bytes());
         }
         t.absorb_fields(b"beep/sumcheck", b, &m)?;
@@ -119,6 +159,14 @@ fn sumcheck<H: Hasher>(
                 .map(|p| p[0] + r * (p[1] - p[0]))
                 .collect();
             *v = folded;
+        }
+        for v in rows.iter_mut() {
+            *v = v
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| p[0] + r * (p[1] - p[0]))
+                .collect();
         }
         *claim = c0 + (c1 + c2 * r) * r;
         *c = r;
@@ -208,24 +256,26 @@ impl<H: Hasher + Send + Sync> Committed<H> {
         )
     }
 
-    /// Draw `z0`, absorb the row answers and return them with their bytes.
+    fn answers0(&self, z: &[Ef; DEEP]) -> [Vec<Ef>; DEEP] {
+        core::array::from_fn(|t| {
+            (0..ROWS)
+                .into_par_iter()
+                .map(|i| self.row(i, z[t]))
+                .collect()
+        })
+    }
+
+    /// Draw the round-0 samples, absorb the combined answers and return them
+    /// with their bytes.
     ///
     /// # Errors
     /// Fails on transcript errors.
     pub fn deep(&self, t: &mut Transcript<H>) -> Result<(Deep, Vec<u8>)> {
-        let z = draw_points(t, b"beep/z0")?;
-        let mut y = [[Ef::ZERO; ROWS]; DEEP];
-        for (row, &x) in y.iter_mut().zip(&z) {
-            let v: Vec<Ef> = (0..ROWS).into_par_iter().map(|i| self.row(i, x)).collect();
-            row.copy_from_slice(&v);
-        }
+        let (z, beta) = draw_samples(t, b"beep/z0", b"beep/b0")?;
+        let y = combine(&beta, &self.answers0(&z));
         absorb_answers(t, b"beep/y0", &y)?;
-        let bytes = y
-            .as_flattened()
-            .iter()
-            .flat_map(|x| x.to_be_bytes())
-            .collect();
-        Ok((Deep { z, y }, bytes))
+        let bytes = y.iter().flat_map(|x| x.to_be_bytes()).collect();
+        Ok((Deep { z, beta, y }, bytes))
     }
 
     /// Prove `<weights, T> = claim` after `deep` and the caller's challenges.
@@ -248,7 +298,10 @@ impl<H: Hasher + Send + Sync> Committed<H> {
         let mut f: Vec<Ef> = self.table.iter().map(|&x| Ef::from_base(x)).collect();
         let mut w = weights.to_vec();
         let mut claim = claim;
-        let rho0 = sumcheck(t, &mut f, &mut w, &mut claim, 0, &mut out)?;
+        let mut early = self.answers0(&deep.z);
+        sumcheck(
+            t, &mut f, &mut w, &mut claim, 0, &deep.beta, &mut early, &mut out,
+        )?;
 
         // Round 1: rows `sum_j f[i + 32 j] Y^j` of the folded table.
         let polys: Vec<Vec<Fp>> = (0..3 * ROWS)
@@ -274,14 +327,11 @@ impl<H: Hasher + Send + Sync> Committed<H> {
         out.extend(root1);
         t.absorb_digest(b"beep/root1", 0, &root1)?;
         let row1 = |i: usize, x: Ef| horner_ext_at((0..WIDTH1).map(|j| f[i + ROWS * j]), x);
-        let z1 = draw_points(t, b"beep/z1")?;
-        let mut y1 = [[Ef::ZERO; ROWS]; DEEP];
-        for (row, &x) in y1.iter_mut().zip(&z1) {
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = row1(i, x);
-            }
-        }
-        for x in y1.as_flattened() {
+        let (z1, beta1) = draw_samples(t, b"beep/z1", b"beep/b1")?;
+        let mut late: [Vec<Ef>; DEEP] =
+            core::array::from_fn(|t| (0..ROWS).map(|i| row1(i, z1[t])).collect());
+        let y1 = combine(&beta1, &late);
+        for x in &y1 {
             out.extend(x.to_be_bytes());
         }
         absorb_answers(t, b"beep/y1", &y1)?;
@@ -301,12 +351,11 @@ impl<H: Hasher + Send + Sync> Committed<H> {
         let gamma = t.challenge_field(b"beep/gamma", 0)?;
 
         // Batch the round-0 claim, answers and queries into one claim on f.
-        let eq0 = eq_table(&rho0);
         let mut points: Vec<Ef> = deep.z.to_vec();
         points.extend(q0.iter().map(|&i| Ef::from_base(point(TREE[0], i))));
         let mut power = gamma;
-        for v in deep.fold(&eq0) {
-            claim += power * v;
+        for v in &early {
+            claim += power * v[0];
             power *= gamma;
         }
         let mut coefs = Vec::with_capacity(points.len());
@@ -329,7 +378,9 @@ impl<H: Hasher + Send + Sync> Committed<H> {
                 p *= x;
             }
         }
-        sumcheck(t, &mut f, &mut w, &mut claim, ROUND1, &mut out)?;
+        sumcheck(
+            t, &mut f, &mut w, &mut claim, ROUND1, &beta1, &mut late, &mut out,
+        )?;
         if f.len() != FINAL {
             return Err(Error::Params);
         }

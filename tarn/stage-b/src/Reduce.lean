@@ -12,14 +12,14 @@ abbrev pubAt : Nat := proofAt+32
 
 -- Wire fields of the publics: 56 public, 59 private (rho, eta, coin 16).
 def fieldsOf (mode : Nat) : Nat := choose mode 59 56
--- Byte offsets of the BEEP row answers y0 and of the zerocheck messages.
+-- Byte offsets of the BEEP combined answers y0 and of the zerocheck messages.
 def deepAt (mode : Nat) : Nat := pubAt + 24*fieldsOf mode + 64
-def zeroAt (mode : Nat) : Nat := deepAt mode + 3072
+def zeroAt (mode : Nat) : Nat := deepAt mode + 96
 
 -- H(Init, [tag, [mode, 0], [0, key, output], outer domains and work,
 -- outer queries, inner rate, queries, work, root]), then the stage-b/air
--- session. The outer schedule is BEEP: domains 2^22 and 2^21, work 25 and
--- 22, queries 14 and 10.
+-- session. The outer schedule is BEEP: domains 2^22 and 2^21, work 21 and
+-- 21, queries 14 and 10.
 def start : Pure Nat := Pure.withCall <| tarn_do
   let mode := loadWord 68
   let context ← Pure.keccakPacked [
@@ -27,7 +27,7 @@ def start : Pure Nat := Pure.withCall <| tarn_do
     (0x737461726b72796f73686b612f73746167652d622f6169722f76322f62656570,0,32),
     (0x0000000200000000004100 ||| (mode <<< 48),21,11),
     (loadWord 100,0,32),(loadWord 132,0,32),
-    (0x0000001000000016000000150000001900000016000000020e0a00000004,2,30),
+    (0x0000001000000016000000150000001500000015000000020e0a00000004,2,30),
     (choose mode 0x0000000c00000002130e00000002161600000020 0x0000000b00000002151000000002121000000020,12,20),
     (loadWord proofAt,0,32)]
   return ← Pure.keccakPacked [(initHead,0,32),(initTail,21,11),(context,0,32),
@@ -81,9 +81,9 @@ def publics (input : Array Nat) (mode : Nat) : Pure (Array Nat) := Pure.withCall
     s[C.h] := h
     return s
 
--- The BEEP round-zero points z0 under "beep/z0", then the row answers y0
--- under "beep/y0". The frame 02 | 4 | 32 | h | label | round 0 | length is
--- 64 bytes, so frame and answers are exactly 98 words, hashed in place.
+-- The BEEP round-zero points z0 under "beep/z0", their row coins under
+-- "beep/b0" (coin s of point t at index 5 t + s), then the combined answers
+-- y0 under "beep/y0": 64 bytes of frame and three words of answers.
 def deep0 (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
   require! input.size == C.size
   unchecked do
@@ -93,21 +93,16 @@ def deep0 (input : Array Nat) : Pure (Array Nat) := Pure.withCall <| tarn_do
       let (h1,z) ← challenge h 0x7626565702f7a30 t
       h := h1
       s[C.z0 t] := z
+    for j in [0:20] do
+      let (h1,b) ← challenge h 0x7626565702f6230 j
+      h := h1
+      s[C.b0 j] := b
     let pos := deepAt (loadWord 68)
-    s[C.tab 0] := (absorb <<< 184) ||| (h >>> 72)
-    s[C.tab 1] := (h <<< 184) ||| 0x00000007626565702f7930000000040000000000000c00
-    for i in [0:24] do
-      let k := 4*i
-      s[C.tab (2 + (k &&& 127))] := loadWord (pos+32*k)
-      s[C.tab (3 + (k &&& 127))] := loadWord (pos+32*k+32)
-      s[C.tab (4 + (k &&& 127))] := loadWord (pos+32*k+64)
-      s[C.tab (5 + (k &&& 127))] := loadWord (pos+32*k+96)
-    let next ← Tarn.Core.hashArray s 0 98 32
-    let mut acc := 0
-    for i in [0:32] do
-      let at0 := pos+96*i
-      acc := acc ||| carry (wide (loadWord at0)) ||| carry (wide (loadWord (at0+24))) |||
-        carry (wide (loadWord (at0+48))) ||| carry (wide (loadWord (at0+72)))
+    let next ← Pure.keccakPacked [(absorb,23,9),(h,0,32),
+      (0x00000007626565702f7930000000040000000000000060,9,23),
+      (loadWord pos,0,32),(loadWord (pos+32),0,32),(loadWord (pos+64),0,32)]
+    let acc := carry (wide (loadWord pos)) ||| carry (wide (loadWord (pos+24))) |||
+      carry (wide (loadWord (pos+48))) ||| carry (wide (loadWord (pos+72)))
     s[C.ok] := s[C.ok] &&& clean acc
     s[C.h] := next
     return s

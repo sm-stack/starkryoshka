@@ -1,15 +1,19 @@
 import Beep.Round
 import Beep.Piop
+import Beep.Weights
 
 /-!
 # The Stage B game
 
 Coins, in protocol order:
 
-1. `z0 : Fin m → F`, row out-of-domain points of the committed word `U`;
+1. `z0 : Ood F m k`, out-of-domain samples of the committed word `U`: per
+   point an evaluation point and `k` row-combining coins; the prover answers
+   one combined value per point;
 2. the PIOP coins `(α, ρ, r, δ)`;
-3. `ρ0 : Fin k → F`, round-0 fold coins;
-4. `z1 : Fin m → F`, row out-of-domain points of the round-1 word `U1`;
+3. `ρ0 : Fin k → F`, round-0 fold coins; each fold message carries the
+   sumcheck polynomial and one split value per point;
+4. `z1 : Ood F m k`, out-of-domain samples of the round-1 word `U1`;
 5. `π0 : Fin (2 ^ w0)`, a proof-of-work draw that must be zero;
 6. `Q0 : Fin q0 → Fin n0`, round-0 queries;
 7. `γ : F`, batching of the round-1 constraints;
@@ -75,30 +79,33 @@ def Valid (M : Model F P) (c : Rows P.k → Fin P.K0 → F) : Prop :=
 /-- PIOP coins `(α, ρ, r, δ)`. -/
 abbrev PiopCoins (F : Type) (P : Shape) := F × (Fin P.ℓ → F) × (Fin P.ℓ → F) × F
 
+/-- Out-of-domain samples of one round. -/
+abbrev OodS (F : Type) (P : Shape) := Ood F P.m P.k
+
 /-- History before the round-1 commitment. -/
-abbrev H0 (F : Type) (P : Shape) := (Fin P.m → F) × PiopCoins F P × (Fin P.k → F)
+abbrev H0 (F : Type) (P : Shape) := OodS F P × PiopCoins F P × (Fin P.k → F)
 
 /-- Coins between the round-1 points and the round-1 folds. -/
 abbrev Mid (F : Type) (P : Shape) := Fin (2 ^ P.w0) × (Fin P.q0 → Fin P.n0) × F
 
 /-- All coins. -/
 abbrev Coins (F : Type) (P : Shape) :=
-  (Fin P.m → F) × PiopCoins F P × (Fin P.k → F) × (Fin P.m → F) × Mid F P × (Fin P.k → F) ×
+  OodS F P × PiopCoins F P × (Fin P.k → F) × OodS F P × Mid F P × (Fin P.k → F) ×
     Fin (2 ^ P.w1) × (Fin P.q1 → Fin P.n1)
 
 /-- A prover strategy. -/
 structure Prover (F : Type) [Field F] (P : Shape) where
-  y0 : (Fin P.m → F) → Fin P.m → Rows P.k → F
-  zc : (Fin P.m → F) → F → (Fin P.ℓ → F) → (Fin P.ℓ → F) → Fin P.ℓ → Fin P.Dz → F
+  y0 : OodS F P → Fin P.m → F
+  zc : OodS F P → F → (Fin P.ℓ → F) → (Fin P.ℓ → F) → Fin P.ℓ → Fin P.Dz → F
   hzc : ∀ z α ρ, CausalZ (zc z α ρ)
-  opens : (Fin P.m → F) → F → (Fin P.ℓ → F) → (Fin P.ℓ → F) → Fin P.No → F
-  s0 : (Fin P.m → F) → PiopCoins F P → (Fin P.k → F) → Fin P.k → Fin 3 → F
+  opens : OodS F P → F → (Fin P.ℓ → F) → (Fin P.ℓ → F) → Fin P.No → F
+  s0 : OodS F P → PiopCoins F P → (Fin P.k → F) → Fin P.k → Msg F P.m
   hs0 : ∀ z θ, Causal (s0 z θ)
   U1 : H0 F P → Fin P.n1 → Rows P.k → F
-  y1 : H0 F P → (Fin P.m → F) → Fin P.m → Rows P.k → F
-  s1 : H0 F P → (Fin P.m → F) → Mid F P → (Fin P.k → F) → Fin P.k → Fin 3 → F
+  y1 : H0 F P → OodS F P → Fin P.m → F
+  s1 : H0 F P → OodS F P → Mid F P → (Fin P.k → F) → Fin P.k → Msg F P.m
   hs1 : ∀ h z μ, Causal (s1 h z μ)
-  fin : H0 F P → (Fin P.m → F) → Mid F P → (Fin P.k → F) → Fin P.K1 → F
+  fin : H0 F P → OodS F P → Mid F P → (Fin P.k → F) → Fin P.K1 → F
 
 section Verifier
 
@@ -114,11 +121,11 @@ def v0 (δ : F) (o : Fin P.No → F) : F :=
   (∑ i : Fin P.No, δ ^ (i : ℕ) * o i) + ∑ j : Fin P.Nc, δ ^ (P.No + j : ℕ) * M.claimVal j
 
 /-- The PIOP terminal check. -/
-def piopOk (Pr : Prover F P) (z : Fin P.m → F) (θ : PiopCoins F P) : Prop :=
+def piopOk (Pr : Prover F P) (z : OodS F P) (θ : PiopCoins F P) : Prop :=
   zcFinal P.ℓ θ.2.1 0 (Pr.zc z θ.1 θ.2.1 θ.2.2.1) θ.2.2.1 =
     M.Term θ.1 θ.2.2.1 (Pr.opens z θ.1 θ.2.1 θ.2.2.1)
 
-instance (Pr : Prover F P) (z : Fin P.m → F) (θ : PiopCoins F P) :
+instance (Pr : Prover F P) (z : OodS F P) (θ : PiopCoins F P) :
     Decidable (piopOk M Pr z θ) := by
   unfold piopOk; infer_instance
 
@@ -127,7 +134,8 @@ def flat (c : Rows P.k → Fin P.K1 → F) : Rows 0 → Fin P.K0 → F :=
   fun _ j => c (M.fl.symm j).1 (M.fl.symm j).2
 
 /-- Round-1 constraint weights: the round-0 claim, the folded round-0 answers
-and the round-0 query values, as functionals of the round-1 matrix. -/
+at the round-0 points `z0` and the round-0 query values, as functionals of the
+round-1 matrix. -/
 def wvec (Wend : Rows 0 → Fin P.K0 → F) (z0 : Fin P.m → F) (Q0 : Fin P.q0 → Fin P.n0) :
     Fin (1 + P.m + P.q0) → Rows P.k → Fin P.K1 → F :=
   Fin.append (Fin.append (fun _ : Fin 1 => fun i j => Wend default (M.fl (i, j)))
@@ -135,9 +143,9 @@ def wvec (Wend : Rows 0 → Fin P.K0 → F) (z0 : Fin P.m → F) (Q0 : Fin P.q0 
     (fun q => fun i j => M.D0 (Q0 q) ^ (M.fl (i, j) : ℕ))
 
 /-- Round-1 constraint values. -/
-def valvec (vend : F) (yend : Fin P.m → Rows 0 → F) (u : Fin P.n0 → Rows 0 → F)
+def valvec (vend : F) (yend : Fin P.m → F) (u : Fin P.n0 → Rows 0 → F)
     (Q0 : Fin P.q0 → Fin P.n0) : Fin (1 + P.m + P.q0) → F :=
-  Fin.append (Fin.append (fun _ : Fin 1 => vend) (fun t => yend t default))
+  Fin.append (Fin.append (fun _ : Fin 1 => vend) (fun t => yend t))
     (fun q => u (Q0 q) default)
 
 /-- Everything the verifier derives from the coins. -/
@@ -147,13 +155,13 @@ structure View where
   u0 : Fin P.n0 → Rows 0 → F
   Wend0 : Rows 0 → Fin P.K0 → F
   vend0 : F
-  yend0 : Fin P.m → Rows 0 → F
+  yend0 : Fin P.m → F
   W1v : Rows P.k → Fin P.K1 → F
   v1v : F
   u1 : Fin P.n1 → Rows 0 → F
   Wend1 : Rows 0 → Fin P.K1 → F
   vend1 : F
-  yend1 : Fin P.m → Rows 0 → F
+  yend1 : Fin P.m → F
 
 /-- The verifier's view of an outcome. -/
 def view (Pr : Prover F P) (U : Fin P.n0 → Rows P.k → F) (ω : Coins F P) : View (F := F) (P := P) :=
@@ -169,16 +177,16 @@ def view (Pr : Prover F P) (U : Fin P.n0 → Rows P.k → F) (ω : Coins F P) : 
   let ms0 := Pr.s0 z0 θ ρ0
   let u0 := foldAllW P.k ρ0 U
   let Wend0 := foldAll P.k ρ0 W0v
-  let vend0 := runV P.k W0v v0v ms0 ρ0
-  let yend0 := foldAllY P.k ρ0 (Pr.y0 z0)
-  let W1v := ∑ s : Fin (1 + P.m + P.q0), μ.2.2 ^ (s : ℕ) • wvec M Wend0 z0 μ.2.1 s
+  let vend0 := runV P.k W0v v0v (fun j => (ms0 j).1) ρ0
+  let yend0 := runY (fun j => dcn j z0) P.k (Pr.y0 z0) (fun j => (ms0 j).2) ρ0
+  let W1v := ∑ s : Fin (1 + P.m + P.q0), μ.2.2 ^ (s : ℕ) • wvec M Wend0 (dpt z0) μ.2.1 s
   let v1v := ∑ s : Fin (1 + P.m + P.q0), μ.2.2 ^ (s : ℕ) * valvec vend0 yend0 u0 μ.2.1 s
   let ms1 := Pr.s1 h z1 μ ρ1
   { W0v, v0v, u0, Wend0, vend0, yend0, W1v, v1v,
     u1 := foldAllW P.k ρ1 (Pr.U1 h)
     Wend1 := foldAll P.k ρ1 W1v
-    vend1 := runV P.k W1v v1v ms1 ρ1
-    yend1 := foldAllY P.k ρ1 (Pr.y1 h z1) }
+    vend1 := runV P.k W1v v1v (fun j => (ms1 j).1) ρ1
+    yend1 := runY (fun j => dcn j z1) P.k (Pr.y1 h z1) (fun j => (ms1 j).2) ρ1 }
 
 /-- The Stage B verifier accepts. -/
 def accept (Pr : Prover F P) (U : Fin P.n0 → Rows P.k → F) (ω : Coins F P) : Prop :=
@@ -193,9 +201,9 @@ def accept (Pr : Prover F P) (U : Fin P.n0 → Rows P.k → F) (ω : Coins F P) 
   let Q1 := ω.2.2.2.2.2.2.2
   let h : H0 F P := (z0, θ, ρ0)
   let Pf := Pr.fin h z1 μ ρ1
-  piopOk M Pr z0 θ ∧ runOk M.D0 P.k V.W0v V.v0v (Pr.s0 z0 θ ρ0) ρ0 ∧ μ.1 = 0 ∧
-    runOk M.D1 P.k V.W1v V.v1v (Pr.s1 h z1 μ ρ1) ρ1 ∧ π1 = 0 ∧
-    ip V.Wend1 (fun _ => Pf) = V.vend1 ∧ (∀ t, evalC Pf (z1 t) = V.yend1 t default) ∧
+  piopOk M Pr z0 θ ∧ runOk M.D0 P.k V.W0v V.v0v (fun j => (Pr.s0 z0 θ ρ0 j).1) ρ0 ∧
+    μ.1 = 0 ∧ runOk M.D1 P.k V.W1v V.v1v (fun j => (Pr.s1 h z1 μ ρ1 j).1) ρ1 ∧ π1 = 0 ∧
+    ip V.Wend1 (fun _ => Pf) = V.vend1 ∧ (∀ t, evalC Pf (dpt z1 t) = V.yend1 t) ∧
     ∀ j, evalC Pf (M.D1 (Q1 j)) = V.u1 (Q1 j) default
 
 end Verifier

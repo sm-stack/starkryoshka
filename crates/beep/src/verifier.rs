@@ -7,73 +7,85 @@ use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::{ScratchNode, verify_multi_proof};
 use starkryoshka_transcript::{Digest, Hasher, Transcript};
 
-/// Out-of-domain points and row answers of one round.
+/// Out-of-domain samples and combined answers of one round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deep {
     /// The points.
     pub z: [Ef; DEEP],
-    /// Row answers: `y[t][i]` claims row `i` at `z[t]`.
-    pub y: [[Ef; ROWS]; DEEP],
+    /// Row coins: `beta[t][s]` weights row bit `s` at point `t`.
+    pub beta: [[Ef; FOLD]; DEEP],
+    /// Combined answers: `y[t] = sum_i prod_s beta[t][s]^(bit s of i) row_i(z[t])`.
+    pub y: [Ef; DEEP],
 }
 
-impl Deep {
-    /// Answers folded with the row weights `eq`.
-    pub(crate) fn fold(&self, eq: &[Ef; ROWS]) -> [Ef; DEEP] {
-        core::array::from_fn(|t| (0..ROWS).map(|i| eq[i] * self.y[t][i]).sum())
-    }
-}
+/// Out-of-domain points and row coins of one round.
+pub(crate) type Samples = ([Ef; DEEP], [[Ef; FOLD]; DEEP]);
 
-pub(crate) fn draw_points<H: Hasher>(t: &mut Transcript<H>, label: &[u8]) -> Result<[Ef; DEEP]> {
+/// Draw the points (`label_z`, index `t`), then the row coins (`label_b`,
+/// index `FOLD t + s`).
+pub(crate) fn draw_samples<H: Hasher>(
+    t: &mut Transcript<H>,
+    label_z: &[u8],
+    label_b: &[u8],
+) -> Result<Samples> {
     let mut z = [Ef::ZERO; DEEP];
     for (j, x) in (0u32..).zip(&mut z) {
-        *x = t.challenge_field(label, j)?;
+        *x = t.challenge_field(label_z, j)?;
     }
-    Ok(z)
+    let mut beta = [[Ef::ZERO; FOLD]; DEEP];
+    for (j, b) in (0u32..).zip(beta.as_flattened_mut()) {
+        *b = t.challenge_field(label_b, j)?;
+    }
+    Ok((z, beta))
 }
 
 pub(crate) fn absorb_answers<H: Hasher>(
     t: &mut Transcript<H>,
     label: &[u8],
-    y: &[[Ef; ROWS]; DEEP],
+    y: &[Ef; DEEP],
 ) -> Result<()> {
-    Ok(t.absorb_fields(label, 0, y.as_flattened())?)
+    Ok(t.absorb_fields(label, 0, y)?)
 }
 
-fn read_answers(r: &mut Reader<'_>) -> Result<[[Ef; ROWS]; DEEP]> {
-    let mut y = [[Ef::ZERO; ROWS]; DEEP];
-    for row in &mut y {
-        *row = r.exts()?;
-    }
-    Ok(y)
-}
-
-/// Draw the round-0 points `z0`, then read and absorb the row answers `y0`.
+/// Draw the round-0 samples, then read and absorb the combined answers `y0`.
 /// Call right after binding the commitment root, before any other challenge.
 ///
 /// # Errors
 /// Rejects noncanonical answers and transcript failures.
 pub fn read_deep<H: Hasher>(t: &mut Transcript<H>, bytes: &[u8; DEEP_BYTES]) -> Result<Deep> {
-    let z = draw_points(t, b"beep/z0")?;
-    let y = read_answers(&mut Reader(bytes))?;
+    let (z, beta) = draw_samples(t, b"beep/z0", b"beep/b0")?;
+    let y = Reader(bytes).exts()?;
     absorb_answers(t, b"beep/y0", &y)?;
-    Ok(Deep { z, y })
+    Ok(Deep { z, beta, y })
 }
 
-/// Read `FOLD` sumcheck messages `c0 + c1 X + c2 X^2` sent as `(c0, c2)`.
+/// Read `FOLD` sumcheck messages `c0 + c1 X + c2 X^2` sent as `(c0, c2)`, each
+/// followed by the split values `s[t]`. At step `b`, the combined claim `y[t]`
+/// splits into `e0 = y[t] - beta[t][b] s[t]` and `e1 = s[t]`, then folds to
+/// `e0 + r (e1 - e0)`.
 fn sumcheck<H: Hasher>(
     t: &mut Transcript<H>,
     r: &mut Reader<'_>,
     claim: &mut Ef,
     first: u32,
+    beta: &[[Ef; FOLD]; DEEP],
+    y: &mut [Ef; DEEP],
 ) -> Result<[Ef; FOLD]> {
     let mut coins = [Ef::ZERO; FOLD];
-    for (b, c) in (first..).zip(&mut coins) {
+    for (s, (b, c)) in (first..).zip(&mut coins).enumerate() {
         // The prover sends c0 and c2; c1 follows from c0 + (c0 + c1 + c2) = claim.
         let [c0, c2] = r.exts()?;
-        let m = [c0, *claim - c0.double() - c2, c2];
+        let split: [Ef; DEEP] = r.exts()?;
+        let mut m = [Ef::ZERO; 3 + DEEP];
+        m[..3].copy_from_slice(&[c0, *claim - c0.double() - c2, c2]);
+        m[3..].copy_from_slice(&split);
         t.absorb_fields(b"beep/sumcheck", b, &m)?;
         *c = t.challenge_field(b"beep/fold", b)?;
         *claim = m[0] + (m[1] + m[2] * *c) * *c;
+        for ((yt, bt), &e1) in y.iter_mut().zip(beta).zip(&split) {
+            let e0 = *yt - bt[s] * e1;
+            *yt = e0 + *c * (e1 - e0);
+        }
     }
     Ok(coins)
 }
@@ -181,11 +193,12 @@ pub fn verify<H: Hasher>(
     params.check()?;
     let mut r = Reader(proof);
     let mut claim = claim;
-    let rho0 = sumcheck(t, &mut r, &mut claim, 0)?;
+    let mut y0 = deep.y;
+    let rho0 = sumcheck(t, &mut r, &mut claim, 0, &deep.beta, &mut y0)?;
     let root1 = *r.array::<32>()?;
     t.absorb_digest(b"beep/root1", 0, &root1)?;
-    let z1 = draw_points(t, b"beep/z1")?;
-    let y1 = read_answers(&mut r)?;
+    let (z1, beta1) = draw_samples(t, b"beep/z1", b"beep/b1")?;
+    let mut y1: [Ef; DEEP] = r.exts()?;
     absorb_answers(t, b"beep/y1", &y1)?;
     t.verify_grinding(0, params.work[0], r.u64()?)?;
     let q0 = Opened::read(t, &mut r, params, 0, root, ROWS * 8)?;
@@ -194,7 +207,7 @@ pub fn verify<H: Hasher>(
     // Round-1 claim: the folded claim, folded answers and folded leaves.
     let eq0 = eq_table(&rho0);
     let mut power = gamma;
-    for v in deep.fold(&eq0) {
+    for v in y0 {
         claim += power * v;
         power *= gamma;
     }
@@ -205,9 +218,9 @@ pub fn verify<H: Hasher>(
         *x = point(TREE[0], q0.drawn[k]);
     }
 
-    let rho1 = sumcheck(t, &mut r, &mut claim, ROUND1)?;
+    let rho1 = sumcheck(t, &mut r, &mut claim, ROUND1, &beta1, &mut y1)?;
     let poly: [Ef; FINAL] = r.exts()?;
-    // Seven-byte labels give y0, y1 and the final polynomial a 64-byte
+    // Seven-byte labels give the answers and the final polynomial a 64-byte
     // frame header, so EVM verifiers hash them as whole words.
     t.absorb_fields(b"beep/pf", 0, &poly)?;
     t.verify_grinding(1, params.work[1], r.u64()?)?;
@@ -217,7 +230,7 @@ pub fn verify<H: Hasher>(
     }
 
     let eq1 = eq_table(&rho1);
-    for (z, y) in z1.iter().zip(&deep_fold(&y1, &eq1)) {
+    for (z, y) in z1.iter().zip(&y1) {
         if horner(&poly, *z) != *y {
             return Err(Error::Rejected);
         }
@@ -246,8 +259,4 @@ pub fn verify<H: Hasher>(
         return Err(Error::Rejected);
     }
     Ok(())
-}
-
-fn deep_fold(y: &[[Ef; ROWS]; DEEP], eq: &[Ef; ROWS]) -> [Ef; DEEP] {
-    core::array::from_fn(|t| (0..ROWS).map(|i| eq[i] * y[t][i]).sum())
 }

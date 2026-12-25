@@ -26,7 +26,7 @@ contract StageBWrapperVerifier is IWrapperVerifier {
     uint256 private constant OPENINGS = 89;
     uint256 private constant ZERO_BYTES = (ROUNDS * 8 + OPENINGS) * 24;
     uint256 private constant DEEP = 4;
-    uint256 private constant DEEP_BYTES = DEEP * 32 * 24;
+    uint256 private constant DEEP_BYTES = DEEP * 24;
     /// @dev Power of delta on the slot-zero claim: one past the claims.
     uint256 private constant SLOT_ZERO_POWER = 1768;
 
@@ -50,9 +50,9 @@ contract StageBWrapperVerifier is IWrapperVerifier {
         bytes memory head =
             abi.encodePacked(hex"01", uint32(9), T.length32(bytes(VERSION)), VERSION, uint32(2), innerMode, uint8(0));
         head = bytes.concat(head, abi.encodePacked(uint32(65), uint8(0), key, output));
-        // BEEP: domains 2^22 and 2^21, work 25 and 22, queries 14 and 10.
+        // BEEP: domains 2^22 and 2^21, work 21 and 21, queries 14 and 10.
         bytes memory outer = abi.encodePacked(
-            uint32(16), uint32(22), uint32(21), uint32(25), uint32(22), uint32(2), uint8(14), uint8(10)
+            uint32(16), uint32(22), uint32(21), uint32(21), uint32(21), uint32(2), uint8(14), uint8(10)
         );
         bytes memory inner = innerMode == 0 ? P.A_NONZK : P.A_ZK;
         return keccak256(bytes.concat(head, outer, inner, abi.encodePacked(uint32(32), root)));
@@ -145,8 +145,8 @@ contract StageBWrapperVerifier is IWrapperVerifier {
         Run memory run;
         run.t = T.initWithParams(0, 0, 0, context(programVkey, publicValuesHash, root), 0, "stage-b/air");
         run.t = T.absorb(run.t, "publics", 0, raw);
-        uint256[DEEP] memory z0;
-        (run.t, z0) = pcs.deep(run.t, proof[32 + plen:zeroAt]);
+        uint256[DEEP * 6] memory s0;
+        (run.t, s0) = pcs.deep(run.t, proof[32 + plen:zeroAt]);
         reduce(run, proof[zeroAt:zeroAt + ZERO_BYTES]);
         {
             // Openings, point, Stage A coins (zero tail) and root words.
@@ -177,7 +177,7 @@ contract StageBWrapperVerifier is IWrapperVerifier {
         uint256 slot = F.pow(run.delta, SLOT_ZERO_POWER);
         run.value = F.add(run.value, F.scale(slot, uint256(programVkey) >> 192));
         (uint256 residual, uint256[] memory coins, uint256[] memory poly) =
-            pcs.replay(run.t, root, z0, proof[32 + plen:zeroAt], run.value, proof[zeroAt + ZERO_BYTES:]);
+            pcs.replay(run.t, root, s0, proof[32 + plen:zeroAt], run.value, proof[zeroAt + ZERO_BYTES:]);
         uint256 projected = claims.project(innerMode, raw, run.point, run.delta, slot, coins, poly);
         if (residual != projected) revert InvalidStatement();
         return true;

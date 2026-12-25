@@ -28,23 +28,25 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
         reject(v, KEY, OUTPUT | bytes32(F.P), proof, bad);
         reject(v, KEY, OUTPUT, proofFor(1 - mode), bad);
 
-        // Root, publics (first field, a coin, a terminal value, v, a root word), a zerocheck
-        // message, an opening, the WHIR body and its last byte.
+        // Root, publics (first field, a coin, a terminal value, v, a root word), the
+        // combined answers y0, a zerocheck message, an opening, the BEEP body and its last byte.
         uint256 publics = 24 * (56 + 3 * uint256(mode)) + 64;
-        uint256 zero = 32 + publics;
-        uint256 whir = zero + 177 * 24;
-        uint256[12] memory offsets = [
+        uint256 zero = 32 + publics + 96;
+        uint256 body = zero + 177 * 24;
+        uint256[14] memory offsets = [
             uint256(31),
             55,
             32 + 24 * 30 + 23,
             32 + publics - 24 * 3 - 64 - 1,
             32 + publics - 64 - 1,
             32 + publics - 1,
+            32 + publics + 7,
+            zero - 1,
             zero + 24 * 40 + 9,
             zero + 24 * 100 + 23,
-            whir + 23,
-            whir + 400,
-            whir + (proof.length - whir) / 2,
+            body + 23,
+            body + 400,
+            body + (proof.length - body) / 2,
             proof.length - 1
         ];
         for (uint256 i; i < offsets.length; ++i) {
@@ -52,8 +54,9 @@ contract StageBTarnNegativeTest is StageBTarnFixture {
             reject(v, KEY, OUTPUT, proof, bad);
             proof[offsets[i]] ^= 0x01;
         }
-        // A coefficient equal to P in the publics, a zerocheck message and an opening.
-        uint256[3] memory words = [uint256(32 + 24 * 5), zero + 24 * 7, zero + 24 * 120];
+        // A coefficient equal to P in the publics, y0, a zerocheck message, an opening and
+        // the first BEEP message.
+        uint256[5] memory words = [uint256(32 + 24 * 5), 32 + publics + 24 * 2, zero + 24 * 7, zero + 24 * 120, body];
         for (uint256 i; i < words.length; ++i) {
             bytes memory mutated = bytes.concat(proof);
             for (uint256 j; j < 8; ++j) {

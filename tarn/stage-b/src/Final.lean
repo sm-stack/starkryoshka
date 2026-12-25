@@ -150,7 +150,7 @@ def block (t : Array Nat) (i a b c : Nat) : Pure (Nat × Nat × Nat) := tarn_do
       y := mulmod y y p
     return acc
 
--- The checks of the final polynomial against y1 and the round-one leaves,
+-- The checks of the final polynomial against the folded y1 and the round-one leaves,
 -- and the round-zero terms sum_s gamma^(1+s) eq(rho1, z_s) f(z_s^32) over
 -- the points z0, then the round-zero draws.
 @[internal] def checks (s t : Array Nat) : Pure (Nat × Nat) := tarn_do

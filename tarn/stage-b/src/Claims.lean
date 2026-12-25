@@ -51,7 +51,7 @@ def zeroValue (s : Array Nat) : Pure Nat := tarn_do
     for j in [0:12] do
       let x := s[C.pub pRow + j]
       let y := s[C.pub pZ + j]
-      e := mul e (sub (one + 2*mul x y) (x+y))
+      e := times e (sub (one + 2*times x y) (x+y))
     return e
 
 -- prod_t (1 + c_t (x^(2^(t-5)) - 1)) over t in 5..n.
@@ -112,10 +112,10 @@ def points (s : Array Nat) : Pure Nat := tarn_do
       let right := s[cFac+j]
       if (j < 9) || (j > 11) then
         let z := s[C.pub (pZ + (j - 3*wlt 11 j))]
-        e := mul e (left + mul z (wsub right left))
+        e := times e (left + times z (wsub right left))
       else
-        e := mul e (left + mul right beta)
-        beta := mul beta beta
+        e := times e (left + times right beta)
+        beta := times beta beta
     return e
 
 -- x prod_b (1 - r_b + r_b x^(2^b)) over slot bits 2..4.
@@ -145,7 +145,7 @@ def points (s : Array Nat) : Pure Nat := tarn_do
       free := mul free (s[cFac+2+b] + s[cFac+18+b])
     for j in [0:12] do
       let prod ← maskLine s s[C.pub (pZ + j)]
-      sum := sum + mul s[cRnd+j] (free + mul eta prod)
+      sum := sum + times s[cRnd+j] (free + times eta prod)
     let mut high := mul (triple s[cLan] s[cLan+1] s[cLan+2]) s[cFac+31]
     for j in [9:15] do
       high := mul high s[cFac+j]
@@ -208,16 +208,16 @@ def points (s : Array Nat) : Pure Nat := tarn_do
     let mut all := 0
     let mut mid := 0
     for t in [0:30] do
-      let e := mul power s[cRnd+t]
+      let e := times power s[cRnd+t]
       all := all + e
       mid := mid + e*(wlt 3 t &&& wlt t 26)
-      power := mul power a
+      power := times power a
     let last := mul power s[cRnd+30]
     let in0 := sub (mul (all+last) lb + mul (mul last a) lb4) (mul (mul a mid) lci)
     let in1 := mul a (mul mid lci0 + mul (sub all mid) lce)
     let mut high := s[cFac+15]
     for j in [10:15] do
-      high := mul high s[cFac+16+j]
+      high := times high s[cFac+16+j]
     let wired := mul (sub (mul s[cFac+25] in0) (mul s[cFac+9] in1)) high
     -- Runs in mode 1 only. A word captured here would be reduced by the
     -- modulus of the field words, which the checker refuses.
@@ -260,8 +260,8 @@ def wiring (s : Array Nat) : Pure Nat := tarn_do
       for l in [0:((12 - 11*part) &&& 15)] do
         let k ← key12 (ix+l)
         row := row + scale s[cDif+l] k
-      total := total + mul row power
-      power := mul power a
+      total := total + times row power
+      power := times power a
     let mut pub := 0
     let mut out := 0
     for j in [0:4] do
@@ -307,7 +307,7 @@ def known8 (s : Array Nat) (start : Nat) : Pure Nat := tarn_do
       let u := 86 - i
       let cell ← pinAt (87*mode + u)
       if cell != 0 then
-        acc := mul acc d + c[C.words 1 + u]
+        acc := times acc d + c[C.words 1 + u]
     return acc
 
 -- The openings, highest first, appended to a Horner sum in d.

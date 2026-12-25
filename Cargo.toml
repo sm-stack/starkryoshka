@@ -48,3 +48,33 @@ pedantic = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+# Dev and test builds optimize the arithmetic, hashing and commitment crates
+# and all external dependencies, so prover tests run in seconds; the crates
+# above them stay at opt-level 0 and keep debug builds quick.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-field]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-transcript]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-merkle]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-whir]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-gkr]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-beep]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-circuit-dsl]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-wrapper-core]
+opt-level = 3
