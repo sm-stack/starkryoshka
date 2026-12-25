@@ -856,8 +856,21 @@ theorem on this field, with the protocol's embedding of 63-bit domain
 words, so its only remaining hypothesis is that the model has no valid
 trace. `Refine.Packed` shows that the verifier's packed register operations
 compute in that field: the `src/` definitions themselves, compiled
-unchanged by a `StageBSrc` library. The loops, buffers and transcript of
-the verifier are not yet connected to `Beep.accept`.
+unchanged by a `StageBSrc` library.
+
+Phase B7b (partial) proves stages of the verifier, loops and buffers
+included, for any hash. An accepted challenge is a canonical register
+(`challenge_coin`), and a domain point is `embed63` of a 63-bit word
+(`point_embed`). For `sumcheck_spec` and `sumcheck_refines`, the verifier's
+round polynomials have $c_1=v-2c_0-c_2$, so they pass `Beep.runOk`, and the
+stored claim and answers are `Beep.runV` and `Beep.runY` over the stored
+coins. `combine_spec` gives the round-one batching. `round1_spec` gives
+the round-one points, row coins and answers. `at3_spec` and `checks_z1`
+show that the final polynomial evaluates at each $z_1$ point to the folded
+answer. Still open are `opening`, `deep0`, the leaf folds, the query
+sampling with its work flag, the Merkle ascent, the final polynomial's
+loading and base-point values, and the composition into `Beep.accept`
+(B7c).
 
 The list size forces $m=4$: the fold term needs
 $e^3|F|^m\ge|F|^3L^3(K-1+k)^m$, which with $m=3$ allows only

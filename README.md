@@ -279,6 +279,76 @@ Each `Refine` module checked in under 10 s, with a peak RSS of 3.3 GB
 (`Refine.Packed`) and 3.6 GB (`Refine.lean`, mostly the Mathlib imports).
 The existing `BeepSoundness.lean` alone peaks at 3.7 GB.
 
+### BEEP verifier refinement, Layer A (Phase B7b, partial)
+
+B7b proves the stages of the BEEP verifier in [src/](tarn/stage-b/src)
+against the protocol, stage by stage and for any `Chain.hash`. The stages
+are the definitions themselves, with their `tarn_do` loops and the `S`
+buffer. The modules are in
+[soundness/Refine](tarn/stage-b/soundness/Refine).
+
+* `Refine.Exec` turns a `tarn_do` stage applied to a call into `Except`.
+  `pure` and `bind` become `Core.ret` and `Core.seq`, and a `for` becomes
+  `Tarn.loopExc`. It gives loop invariants for `loopExc` with and without
+  `break`, and the array lemmas for `set!` and reads. `Refine.Lim` carries
+  the limb bounds through each packed operation.
+* `challenge_spec` and `challenge_coin`: an accepted challenge is a
+  canonical draw (`canon h = 1`). Its coin `wide h` is a register with
+  limbs below $p$ whose element is the wire value of `h`. `drawHash_ok`:
+  a draw always succeeds.
+* `point_spec` and `point_embed`: `Queries.point` returns the top 63 bits
+  of one hash, and its element is `embed63` of that word. This is the
+  embedding `beep_stage_b_sound_concrete` is stated for.
+* `sumcheck_spec` covers the five-fold loop of `sumcheck s first
+  (first+5)` for either round, with all limb bounds. The coins are
+  canonical and the cursor advances by 720. The final claim is the forward
+  fold `vSeq` of the polynomials with `c0` and `c2` read and `c1 = claim -
+  2c0 - c2` derived. The four answers are `ySeq`, split by the row coins
+  `beta`. No other slot changes, except `ok` (and-ed with the canonicity
+  flag) and `h`.
+* `sumcheck_refines` restates this for `Beep.runOk`. For any domain and
+  claim weights, the reconstructed round polynomials pass every check of
+  `Beep.runOk` from the initial claim. `Beep.runV` is the final claim
+  (`runOk_sumMsgs`), and `Beep.runY` is the final answers (`runY_ySeq`).
+  The round check holds by construction, because the verifier derives
+  `c1` from the claim. What the round adds is that the claim, the coins
+  and the answers it stores are exactly these.
+* `combine_spec`: `γ` is a canonical challenge under `"beep/gamma"`, and
+  the round-one claim is `claim + Σ_{t<4} γ^{1+t} y0_t + Σ_{k<14}
+  γ^{5+k} val_{place k}` in $F$.
+* `round1_spec`: the four points `z1` and twenty row coins `beta` are
+  canonical challenges. The folded round-zero answers move to `y0`, and
+  the round-one answers are read from the proof. The root and the cursor
+  are also set.
+* `at3_spec`: `Final.at3` (128 Horner steps on lane words) returns a
+  canonical register holding $\sum_{j<128} c_j z^j$. `checks_z1`: when the
+  flag of `Final.checks` is set, `at3` at each `z1_k` equals the stored
+  `y1v_k` in $F$. This is the core of `evalC Pf (dpt z1) = yend1`.
+
+All B7b theorems use at most `propext`, `Classical.choice` and `Quot.sound`
+(printed in `Refine.lean`). There is no `sorry`, no `native_decide`, no
+`ofReduceBool`, no custom `axiom` and no `extern`. `src/` and `contracts/`
+are unchanged.
+
+Not yet proved:
+* `opening` and `deep0` (the round-zero initial claim and answers);
+* `weights`, `foldRow`, `fold1`, `leaves0` and `leaves1` (the queried leaf
+  values);
+* `sampleQueries` (the work flag, the draws and their sort and dedup);
+* `ascend`, `climb` and `logTwo`, so no `MerkleOk` predicate yet;
+* `terminal`, `load`, `fields`, `evaluate`, `group` and `block` (the final
+  polynomial and its values at the query points, so `evalC Pf (D1 Q1) =
+  u1` is open). Also open: the leaf-value loop and the round-zero terms of
+  `checks`;
+* the single statement that composes the stages into `Beep.accept`. That
+  needs the B7c model of proof bytes as prover messages.
+
+Build with `cd tarn/stage-b/soundness && LEAN_NUM_THREADS=1 lake build`.
+Under the RSS guard, the new modules peak between 2.9 and 3.9 GB, mostly
+from Mathlib imports. Any `Beep.*` import pulls `Mathlib.Tactic`, so the
+stage proofs avoid it (`Refine.Seq`). Only the bridges `Refine.Chain`,
+`Refine.Round` and `Refine.Domain` import `Beep`.
+
 ### Prover speed pass
 
 Stage B multipoint evaluation and the Poseidon2 kernel changed on the

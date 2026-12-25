@@ -43,4 +43,4 @@ roots = ["Recmo.Lvm6AffHF", "Recmo.Lvm6AffIncidIso", "Recmo.Lvm6AffInterpolation
 # Phase B7: the concrete field and the refinement of the Tarn verifier.
 [[lean_lib]]
 name = "Refine"
-roots = ["Refine", "Refine.Prime", "Refine.Field", "Refine.Packed", "Refine.Concrete"]
+roots = ["Refine", "Refine.Prime", "Refine.Field", "Refine.Packed", "Refine.Concrete", "Refine.Exec", "Refine.Lim", "Refine.Transcript", "Refine.Seq", "Refine.Chain", "Refine.Sumcheck", "Refine.Round", "Refine.Combine", "Refine.Round1", "Refine.Horner", "Refine.Domain"]

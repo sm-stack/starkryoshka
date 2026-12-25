@@ -2,6 +2,17 @@ import Refine.Prime
 import Refine.Field
 import Refine.Packed
 import Refine.Concrete
+import Refine.Exec
+import Refine.Lim
+import Refine.Transcript
+import Refine.Seq
+import Refine.Chain
+import Refine.Sumcheck
+import Refine.Round
+import Refine.Combine
+import Refine.Round1
+import Refine.Horner
+import Refine.Domain
 
 /-!
 # Phase B7a: the concrete field and the packed arithmetic
@@ -11,6 +22,24 @@ import Refine.Concrete
 * `Refine.Packed`: the packed Goldilocks³ operations of `src/` refine `F`.
 * `Refine.Concrete`: `beep_stage_b_sound_concrete` and the composed bounds
   over `F`, with `hF` discharged.
+
+# Phase B7b (partial): stages of the BEEP verifier, for any `Chain.hash`
+
+* `Refine.Exec`: `tarn_do` stages applied to a call (`run_*`, `forLoop_run`),
+  loop invariants for `Tarn.loopExc` (`loopExc_inv`, `loopExc_inv'`), array
+  slots under `set!` (`get_set`).
+* `Refine.Lim`: limb bounds through the packed operations (`Lim`).
+* `Refine.Transcript`: `drawHash_ok`, `challenge_spec`/`challenge_coin`
+  (an accepted coin is canonical, `toF r = ofWire h`), `point_spec`.
+* `Refine.Domain`: `point_embed`, a domain point is `embed63` of its word.
+* `Refine.Seq`, `Refine.Chain`: forward fold sequences `vSeq`, `ySeq`;
+  `runOk_sumMsgs` (derived `c1` passes every `Beep.runOk` check, `runV` is
+  `vSeq`), `runY_ySeq`.
+* `Refine.Sumcheck`: `sumcheck_spec`, the five-fold loop of either round.
+* `Refine.Round`: `sumcheck_refines`, its `Beep.runOk`/`runV`/`runY` form.
+* `Refine.Combine`: `combine_spec`, the round-one batching `γ`, claim.
+* `Refine.Round1`: `round1_spec`, the round-one points, row coins, answers.
+* `Refine.Horner`: `at3_spec` (`∑ c_j z^j`) and `checks_z1`.
 
 The axioms of the main theorems are printed below: each is
 `[propext, Classical.choice, Quot.sound]` at most.
@@ -59,3 +88,29 @@ The axioms of the main theorems are printed below: each is
 #print axioms Refine.beep_stage_b_sound_concrete
 #print axioms Refine.beep_composed_nonzk_concrete
 #print axioms Refine.beep_composed_zk_concrete
+
+-- Phase B7b.
+#print axioms Refine.Exec.forLoop_run
+#print axioms Refine.Exec.run_forIn
+#print axioms Refine.Exec.loopExc_inv
+#print axioms Refine.Exec.loopExc_inv'
+#print axioms Refine.Exec.get_set
+#print axioms Refine.lim_foldY
+#print axioms Refine.lim_sub
+#print axioms Refine.drawHash_ok
+#print axioms Refine.challenge_spec
+#print axioms Refine.challenge_coin
+#print axioms Refine.point_spec
+#print axioms Refine.point_embed
+#print axioms Refine.runOk_sumMsgs
+#print axioms Refine.runY_ySeq
+#print axioms Refine.sum_step
+#print axioms Refine.sumcheck_spec
+#print axioms Refine.sumcheck_refines
+#print axioms Refine.acc_loop
+#print axioms Refine.combine_spec
+#print axioms Refine.chal_loop
+#print axioms Refine.ymove_loop
+#print axioms Refine.round1_spec
+#print axioms Refine.at3_spec
+#print axioms Refine.checks_z1
