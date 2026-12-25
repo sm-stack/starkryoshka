@@ -1,5 +1,6 @@
 import BeepSoundness
 import Refine.Field
+import Refine.Word63
 
 /-!
 # Stage B soundness over the concrete field
@@ -23,23 +24,6 @@ quantified, as in `beep_stage_b_sound`.
 namespace Refine
 
 open Finset Beep BeepSoundness StageB.Params
-
-/-- Domain words: the top 63 bits of a Keccak word. -/
-abbrev Word63 := Fin (2 ^ domainBits)
-
-theorem word63_lt (w : Word63) : (w : ℕ) < goldilocks :=
-  lt_trans w.isLt (by decide +kernel)
-
-/-- The verifier's embedding of a domain word: `w ↦ w ∈ F_p ⊂ F`. -/
-noncomputable def embed63 : Word63 ↪ F where
-  toFun w := ((w : ℕ) : F)
-  inj' a b h := by
-    have h' : ((a : ℕ) : Fp) = ((b : ℕ) : Fp) := by
-      apply (algebraMap Fp F).injective
-      simpa only [map_natCast] using h
-    rw [ZMod.natCast_eq_natCast_iff', Nat.mod_eq_of_lt (word63_lt a),
-      Nat.mod_eq_of_lt (word63_lt b)] at h'
-    exact Fin.ext h'
 
 /-- **Stage B soundness over `F`**, for any domain words and embedding. -/
 theorem beep_stage_b_sound_F {I : Type} [Fintype I] [DecidableEq I]

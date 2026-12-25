@@ -1,4 +1,5 @@
 import Refine.Model
+import Refine.ModelSound
 
 /-!
 # The concrete Stage B model (Phase B7c, Leg B)

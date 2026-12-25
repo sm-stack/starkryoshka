@@ -1,4 +1,5 @@
 import Refine.Accept
+import Refine.AcceptSound
 
 /-! Leg C axiom checks: an accepting run of `verify` is accepted by the game's verifier. -/
 
@@ -16,3 +17,4 @@ import Refine.Accept
 #print axioms Refine.Acc.z1_eq
 #print axioms Refine.Acc.q1_eq
 #print axioms Refine.Acc.accept_of_run
+#print axioms Refine.Acc.run_sound

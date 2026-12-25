@@ -1,4 +1,5 @@
 import Beep
+import Beep.Shape
 import Beep.Domain
 import Beep.Certs.Round0
 import Beep.Certs.Round1
@@ -79,27 +80,6 @@ namespace BeepSoundness
 set_option maxRecDepth 100000
 set_option exponentiation.threshold 1000
 
-/-- The Stage B shape, read from `Params`. Both rounds fold `fold0 = fold1`
-row bits, so the row count is `2 ^ fold0` in both. -/
-def shape : Shape where
-  n0 := domain0
-  n1 := domain1
-  K0 := width0
-  K1 := width1
-  m := deep
-  k := fold0
-  q0 := queries0
-  q1 := queries1
-  w0 := work0
-  w1 := work1
-  a0 := agree0
-  a1 := agree1
-  ℓ := airRowLog
-  C := airConstraints
-  Dz := airDegree
-  No := openings
-  Nc := functionalDegree + 2 - openings
-
 /-- The proved list size. -/
 def listSize : ℕ := 2 ^ listLog
 
@@ -132,11 +112,6 @@ def epsStageAZk : ℚ := (stageAZkNum : ℚ) / stageAZkDen
 
 lemma epsStageB_nonneg : 0 ≤ epsStageB := by
   unfold epsStageB epsB; positivity
-
-/-- The model whose evaluation domains are `embed ∘ x0` and `embed ∘ x1`. -/
-def withDomains {F I : Type} [Field F] (M : Model F shape) (embed : I ↪ F)
-    (x0 : Fin shape.n0 → I) (x1 : Fin shape.n1 → I) : Model F shape :=
-  { M with D0 := fun i => embed (x0 i), D1 := fun i => embed (x1 i) }
 
 section Domains
 

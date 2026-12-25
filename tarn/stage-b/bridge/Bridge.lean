@@ -2,6 +2,8 @@ import Bridge.Trace
 import Bridge.Bytecode
 import Bridge.Merkle
 import Bridge.Refines
+import Bridge.Run
+import Bridge.Accept
 
 /-!
 # The local EVM bytecode bridge
@@ -31,6 +33,18 @@ rebuilt.
   domain point of each distinct round-one index is its folded leaf.
 * `Bridge.bytecode_refines`: all of it for a call on which `Verified.code`
   returns.
+* `Bridge.verify_run` (`Bridge/Run.lean`): an accepting `verify` is a
+  `Refine.Decode.Run`: every stage in order, every check, and the whole array
+  handed to `finalStage`, tracked slot by slot through the entry's copy loops.
+* `Bridge.bytecode_refines_beep` (`Bridge/Accept.lean`): **end to end in the
+  game**: a call on which `Verified.code` returns (satellites pinned, any
+  `Chain.hash`) returns `[1]`, is an accepting `verify`, and the statement,
+  prover, round-zero word and coins decoded from its transcript satisfy
+  `Beep.accept` for `withDomains (concreteModel S) embed63 (x0 cd) (x1 cd)`.
+  `Bridge.run_det`: the decoded objects are determined by the call. The
+  probability bound on that event is `Refine.Acc.run_sound` in
+  `../soundness` (Fiat–Shamir, i.e. the random-oracle model, is the one
+  step not proved).
 -/
 
 #print axioms Verified.bytecode
@@ -41,3 +55,6 @@ rebuilt.
 #print axioms Bridge.verify_final
 #print axioms Bridge.verify_refines_raw
 #print axioms Bridge.bytecode_refines
+#print axioms Bridge.verify_run
+#print axioms Bridge.run_det
+#print axioms Bridge.bytecode_refines_beep
