@@ -9,6 +9,8 @@ the Horner sum of `input` by the chain groups of `AirF.airList`.
 
 namespace Refine
 
+variable {O : ℕ → F}
+
 open StageB.Bounds Refine.AirW Finset
 
 attribute [local irreducible] StageB.times StageB.sub StageB.wsub StageB.times1 StageB.sum2 StageB.square
@@ -19,8 +21,8 @@ variable {s : Array ℕ}
 /-- The bound of a pushed entry. -/
 abbrev EB : ℕ := 0x10000000000000000 + 0xffffffff0000000100
 
-theorem rep_fe (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) :
-    Rep (2 + 0xffffffff0000000100) (feW s) (AirF.fe (oF s)) := by
+theorem rep_fe (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) :
+    Rep (2 + 0xffffffff0000000100) (feW s) (AirF.fe O) := by
   unfold feW AirF.fe
   exact rep_sub rep_one (rep_wadd (rep_o ho (by norm_num)) (rep_o ho (by norm_num)) (by norm_num))
     (by norm_num) (by norm_num)
@@ -31,9 +33,9 @@ theorem rep_node : Rep 0x10000000000000000 nodeW AirF.node := by
   have e : nodeW = reg 0xb1b0bbba00000000 0 0 := by unfold nodeW reg; norm_num
   exact ⟨e ▸ lim_reg (by norm_num) (by norm_num) (by norm_num) (by norm_num), rfl⟩
 
-theorem rep_c3 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {l : ℕ} (hl : l < 4) :
+theorem rep_c3 (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) {l : ℕ} (hl : l < 4) :
     Rep (2 * 0x10000000000000000) (Tarn.wadd s[204 + (76 + l)]! (Tarn.wmul (Tarn.wdiv l 3) nodeW))
-      (oF s (76 + l) + ((l / 3 : ℕ) : F) * AirF.node) := by
+      (O (76 + l) + ((l / 3 : ℕ) : F) * AirF.node) := by
   have hd : Tarn.wdiv l 3 = l / 3 := by unfold Tarn.wdiv; simp
   rw [hd]
   have o := rep_o ho (j := 76 + l) (by omega)
@@ -47,8 +49,8 @@ theorem rep_c3 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {l :
     rw [m, h0]
     exact (rep_wadd o rep_zero (by norm_num)).mono (by norm_num) |>.congr (by simp)
 
-theorem rep_child (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {l : ℕ} (hl : l < 4) :
-    Rep 0x40000000000000000 (childW s l) (AirF.child (oF s) l) := by
+theorem rep_child (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) {l : ℕ} (hl : l < 4) :
+    Rep 0x40000000000000000 (childW s l) (AirF.child O l) := by
   unfold childW AirF.child
   dsimp only
   have c0 := rep_o ho (j := 64 + l) (by omega)
@@ -72,8 +74,8 @@ theorem g4_split (o : ℕ → F) : AirF.g4 o =
     (List.range 4).map (fun l => o 58 * ((o (32 + l) + o (54 + l)) - AirF.child o l)) := by
   simp [AirF.g4, List.range_succ]
 
-theorem rep_L4 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) :
-    List.Forall₂ (Rep EB) (L4W s) (AirF.g4 (oF s)) := by
+theorem rep_L4 (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) :
+    List.Forall₂ (Rep EB) (L4W s) (AirF.g4 O) := by
   have fe := rep_fe ho
   have o := fun j (hj : j < 89) => rep_o ho (j := j) hj
   rw [g4_split]
@@ -99,9 +101,9 @@ theorem rep_L4 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) :
       (by norm_num))
       (rep_child ho hi) (by norm_num) (by norm_num)) (by norm_num) (by norm_num)).mono (by norm_num)
 
-theorem rep_L5 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {st : AirF.St}
+theorem rep_L5 (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) {st : AirF.St}
     (hr : ∀ i, i < 8 → Rep 0x10000000000000000 s[127 + i]! (st.root i)) {r : ℕ} (hr2 : r < 2) :
-    List.Forall₂ (Rep EB) (L5W s r) (AirF.g5 st (oF s) r) := by
+    List.Forall₂ (Rep EB) (L5W s r) (AirF.g5 st O r) := by
   unfold L5W AirF.g5
   refine forall2_range 4 fun l hl => ?_
   exact (rep_times (rep_fe ho) (rep_sub (rep_wadd (rep_o ho (by omega)) (rep_o ho (by omega)) (by norm_num))
@@ -120,10 +122,10 @@ theorem g7_split (st : AirF.St) (S o : ℕ → F) : AirF.g7 st S o =
     (List.range 3).map (fun i => S 4 * AirF.fe o * o (64 + (13 + i)))) := by
   simp [AirF.g7, List.range_succ]
 
-theorem rep_E0 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {BS : ℕ} {S : ℕ → F}
+theorem rep_E0 (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) {BS : ℕ} {S : ℕ → F}
     (hS : ∀ i, i < 12 → Rep BS s[317 + i]! (S i)) (hBS : BS ≤ 0x40000000000000000000) :
     Rep (0xffffffff00000001 + 0xffffffff0000000100) (E0W s)
-      (S 4 * ((oF s 85 + oF s 53) - (oF s 49 + 2 * AirF.fe (oF s))) - S 7 * AirF.fe (oF s)) := by
+      (S 4 * ((O 85 + O 53) - (O 49 + 2 * AirF.fe O)) - S 7 * AirF.fe O) := by
   unfold E0W
   have fe := rep_fe ho
   have s4 := hS 4 (by norm_num); have s7 := hS 7 (by norm_num)
@@ -138,10 +140,10 @@ theorem wmul6 {mode : ℕ} (h : mode ≤ 1) (c : ℕ) (hc : c < 1000) : Tarn.wad
   have : Tarn.wmul 6 mode = 6 * mode := by unfold Tarn.wmul; exact Nat.mod_eq_of_lt (by omega)
   rw [this]; exact Refine.Exec.wadd_small (by omega)
 
-theorem rep_L7 (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {BS : ℕ} {S : ℕ → F}
+theorem rep_L7 (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) {BS : ℕ} {S : ℕ → F}
     (hS : ∀ i, i < 12 → Rep BS s[317 + i]! (S i)) (hBS : BS ≤ 0x40000000000000000000)
     {st : AirF.St} {mode : ℕ} (hm : st.mode = mode) (hmode : mode ≤ 1) :
-    List.Forall₂ (Rep (0xffffffff00000001 + EB)) (L7W s mode) (AirF.g7 st S (oF s)).tail := by
+    List.Forall₂ (Rep (0xffffffff00000001 + EB)) (L7W s mode) (AirF.g7 st S O).tail := by
   rw [g7_split]
   unfold L7W
   dsimp only
@@ -199,15 +201,15 @@ theorem g45_len (st : AirF.St) (o : ℕ → F) (r : ℕ) : (AirF.g4 o).length = 
   simp [AirF.g4, AirF.g5]
 
 /-- **The chain rows over `F`**: `airChain` continues the Horner sum. -/
-theorem chain_F (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
+theorem chain_F (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j))
     {α : F} (ha : Rep 0xffffffff00000001 s[102]! α) {BS : ℕ} {S : ℕ → F}
     (hS : ∀ i, i < 12 → Rep BS s[317 + i]! (S i)) (hBS : BS ≤ 0x40000000000000000000)
     {st : AirF.St} {mode : ℕ} (hm : st.mode = mode) (hmode : mode ≤ 1)
     (hr : ∀ i, i < 8 → Rep 0x10000000000000000 s[127 + i]! (st.root i))
     {BI input : ℕ} {X : F} (hI : Rep BI input X) (hBI : BI ≤ 0x100000000000000000000) :
     Rep 0x10000000000000000000 (chainW s input mode)
-      (hF α X ((AirF.g4 (oF s)).map ((S 5 + S 6) * ·) ++ (AirF.g5 st (oF s) 0).map (S 5 * ·) ++
-        (AirF.g5 st (oF s) 1).map (S 6 * ·) ++ AirF.g7 st S (oF s))) := by
+      (hF α X ((AirF.g4 O).map ((S 5 + S 6) * ·) ++ (AirF.g5 st O 0).map (S 5 * ·) ++
+        (AirF.g5 st O 1).map (S 6 * ·) ++ AirF.g7 st S O)) := by
   have s5 := hS 5 (by norm_num); have s6 := hS 6 (by norm_num)
   simp only [Nat.reduceAdd] at s5 s6
   have z := rep_zero.mono (C := 0xffffffff00000001 + EB) (by norm_num)
@@ -223,8 +225,8 @@ theorem chain_F (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
     (rep_L7 ho hS hBS hm hmode) (by norm_num) (by norm_num)
   have f := rep_wadd (rep_times t2 (rep_powA ha 10 (by norm_num)) (by norm_num) (by norm_num)) h7 (by norm_num)
   refine (f.mono (by norm_num)).congr ?_
-  obtain ⟨l4, l5⟩ := g45_len st (oF s) 0
-  obtain ⟨-, l5'⟩ := g45_len st (oF s) 1
+  obtain ⟨l4, l5⟩ := g45_len st O 0
+  obtain ⟨-, l5'⟩ := g45_len st O 1
   rw [g7_split, List.tail_cons, hF_append, hF_append, hF_append, hF_close, hF_close, hF_close, l4, l5, l5',
     hF_cons_pow]
   simp only [List.length_append, List.length_cons, List.length_nil, List.length_map, List.length_range]

@@ -1,5 +1,4 @@
-import Refine.AirR3
-import Refine.AirR4
+import Refine.AirR5
 
 /-!
 # Phase B7c, Leg C: `airCheck` over words and over `F`
@@ -19,6 +18,12 @@ import Refine.AirR4
 * `Refine.AirW4` (Mathlib-free): `selectors` over words (`residues_word`,
   `prefixSums_word`, `selectors_word` with `selW`).
 * `Refine.AirR4`: `sel_F`, the selector words are `Sel.selF mode R`.
+* `Refine.AirW5` (Mathlib-free): `airFields_word`, `airCheck_word`.
+* `Refine.AirR5`: `air_F`, a nonzero verdict of `airCheck` means the claim
+  `c[100]` is `AirF.term st α (Sel.selF mode R) O` at the coins of `c`.
+
+The row theorems take the openings as any `O : ℕ → F` represented by the
+words `s[204 + j]`, so the model's `oN o` (zero past 89) plugs in directly.
 -/
 
 #print axioms Refine.AirW.airPerm_word
@@ -29,3 +34,5 @@ import Refine.AirR4
 #print axioms Refine.query_F
 #print axioms Refine.AirW.selectors_word
 #print axioms Refine.sel_F
+#print axioms Refine.AirW.airCheck_word
+#print axioms Refine.air_F

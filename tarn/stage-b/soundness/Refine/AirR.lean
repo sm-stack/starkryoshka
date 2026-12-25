@@ -10,6 +10,8 @@ openings, the coin and the selectors of `s`.
 
 namespace Refine
 
+variable {O : ℕ → F}
+
 open StageB.Bounds Refine.AirW Finset
 
 attribute [local irreducible] StageB.times StageB.sub StageB.wsub StageB.times1 StageB.sum2 StageB.square
@@ -114,8 +116,8 @@ variable {s : Array ℕ}
 /-- The openings, the coin and the selectors of `s` in `F`. -/
 noncomputable abbrev oF (s : Array ℕ) (j : ℕ) : F := toF s[204 + j]!
 
-theorem rep_o (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!) {j : ℕ} (hj : j < 89) :
-    Rep 0x10000000000000000 s[204 + j]! (oF s j) := ⟨ho j hj, rfl⟩
+theorem rep_o (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j)) {j : ℕ} (hj : j < 89) :
+    Rep 0x10000000000000000 s[204 + j]! (O j) := ho j hj
 
 theorem rep_sbW {B : ℕ} {L : ℕ → ℕ} {Y : ℕ → F} (hL : ∀ l, l < 16 → Rep B (L l) (Y l))
     (hB : B ≤ 0xffff0000000000000000) (r : ℕ) (hr : r < 1000) {l : ℕ} (hl : l < 16) :
@@ -125,13 +127,13 @@ theorem rep_sbW {B : ℕ} {L : ℕ → ℕ} {Y : ℕ → F} (hL : ∀ l, l < 16 
   have k := (rep_key (Tarn.wadd r l)).congr (congrArg AirF.key hw)
   exact rep_sbox (rep_wadd (hL l hl) k (by omega)) (by omega)
 
-theorem rep_rowW (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
+theorem rep_rowW (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j))
     {α : F} (ha : Rep 0xffffffff00000001 s[102]! α) {B BG g : ℕ} {G : F} {L : ℕ → ℕ} {Y : ℕ → F}
     (hL : ∀ l, l < 16 → Rep B (L l) (Y l)) (hB : B ≤ 0xffff0000000000000000)
     (hg : Rep BG g G) (hBG : BG ≤ 0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100))
     (r c : ℕ) (hr : r < 1000) (hc : c ≤ 73) :
     Rep (0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100)) (rowW s g L r c)
-      (hF α G ((List.range 16).map fun l => oF s (c + l) - AirF.rnd Y r l)) := by
+      (hF α G ((List.range 16).map fun l => O (c + l) - AirF.rnd Y r l)) := by
   unfold rowW
   rw [hornerW_eq_hW]
   refine rep_hW hg ha (forall2_range 16 fun l hl => ?_) hBG (by norm_num)
@@ -140,12 +142,12 @@ theorem rep_rowW (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
   rw [← Nat.add_assoc] at t
   exact rep_sub t e (by norm_num) (by norm_num)
 
-theorem rep_match (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
+theorem rep_match (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j))
     {α : F} (ha : Rep 0xffffffff00000001 s[102]! α) {BG g : ℕ} {G : F}
     (hg : Rep BG g G) (hBG : BG ≤ 0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100))
     (a b : ℕ) (ha' : a ≤ 85) (hb : b ≤ 85) :
     Rep (0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100)) (hornerW g s[102]! (oW s a) (oW s b) 4)
-      (hF α G ((List.range 4).map fun l => oF s (a + l) - oF s (b + l))) := by
+      (hF α G ((List.range 4).map fun l => O (a + l) - O (b + l))) := by
   rw [hornerW_eq_hW]
   refine rep_hW hg ha (forall2_range 4 fun l hl => ?_) hBG (by norm_num)
   have t1 := rep_o ho (j := a + l) (by omega)
@@ -211,11 +213,11 @@ theorem rep_pStep {B BA pv k a : ℕ} {z : ℕ → ℕ} {Z : ℕ → F} {pvF A �
 /-- The partial-round lanes after `j` rounds. -/
 abbrev pPj (s : Array ℕ) (j : ℕ) : ℕ → ℕ := pL (fun l => if l < 16 then oW s 0 l else 0) (oW s 16) s[102]! j
 
-theorem rep_pL (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
+theorem rep_pL (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j))
     {α : F} (ha : Rep 0xffffffff00000001 s[102]! α) : ∀ j, j ≤ 22 →
-    (∀ l, l < 16 → Rep (0x10000000000000000 + j * 0xffffffff00000001) (pPj s j l) (AirF.pstate (oF s) j l)) ∧
+    (∀ l, l < 16 → Rep (0x10000000000000000 + j * 0xffffffff00000001) (pPj s j l) (AirF.pstate O j l)) ∧
     Rep (0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100)) (pPj s j 16)
-      (hF α 0 ((List.range j).map fun j => oF s (16 + j) - (AirF.pstate (oF s) j 0 + AirF.key (64 + j)) ^ 7))
+      (hF α 0 ((List.range j).map fun j => O (16 + j) - (AirF.pstate O j 0 + AirF.key (64 + j)) ^ 7))
   | 0, _ => by
     refine ⟨fun l hl => ?_, ?_⟩
     · show Rep _ (if l < 16 then oW s 0 l else 0) _
@@ -246,20 +248,20 @@ theorem g_len (o : ℕ → F) : (AirF.g0 o).length = 68 ∧ (AirF.g1 o).length =
   simp [AirF.g0, AirF.g1, AirF.g2, AirF.g3]
 
 /-- **The permutation rows over `F`.** -/
-theorem perm_F (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
+theorem perm_F (ho : ∀ j, j < 89 → Rep 0x10000000000000000 s[204 + j]! (O j))
     {α : F} (ha : Rep 0xffffffff00000001 s[102]! α) {BS : ℕ} {S : ℕ → F}
     (hS : ∀ i, i < 4 → Rep BS s[317 + i]! (S i)) (hBS : BS ≤ 0x100000000000000000000) :
-    Rep 0xffffffff00000001 (permW s) (AirF.horner α ((AirF.g0 (oF s)).map (S 0 * ·) ++
-      (AirF.g1 (oF s)).map (S 1 * ·) ++ (AirF.g2 (oF s)).map (S 2 * ·) ++ (AirF.g3 (oF s)).map (S 3 * ·))) := by
-  have lo : ∀ c, c ≤ 73 → ∀ l, l < 16 → Rep 0x10000000000000000 (oW s c l) (oF s (c + l)) := fun c hc l hl => by
+    Rep 0xffffffff00000001 (permW s) (AirF.horner α ((AirF.g0 O).map (S 0 * ·) ++
+      (AirF.g1 O).map (S 1 * ·) ++ (AirF.g2 O).map (S 2 * ·) ++ (AirF.g3 O).map (S 3 * ·))) := by
+  have lo : ∀ c, c ≤ 73 → ∀ l, l < 16 → Rep 0x10000000000000000 (oW s c l) (O (c + l)) := fun c hc l hl => by
     have := rep_o ho (j := c + l) (by omega)
     rwa [← Nat.add_assoc] at this
-  have lo0 : ∀ l, l < 16 → Rep 0x10000000000000000 (oW s 0 l) (oF s l) := fun l hl => by
+  have lo0 : ∀ l, l < 16 → Rep 0x10000000000000000 (oW s 0 l) (O l) := fun l hl => by
     have := lo 0 (by omega) l hl; rwa [Nat.zero_add] at this
   have E : (0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100) : ℕ) ≤ 0x100000000000000000000 := by
     norm_num
   have z := rep_zero.mono (C := 0xffffffff00000001 + (0x10000000000000000 + 0xffffffff0000000100)) (by norm_num)
-  have r0 := rep_rowW ho ha (L := extW (oW s 0)) (Y := AirF.ext (oF s))
+  have r0 := rep_rowW ho ha (L := extW (oW s 0)) (Y := AirF.ext O)
     (fun l hl => rep_ext lo0 (by norm_num) hl) (by norm_num) z le_rfl 0 16 (by norm_num) (by norm_num)
   have r1 := rep_rowW ho ha (lo 16 (by norm_num)) (by norm_num) r0 le_rfl 16 32 (by norm_num) (by norm_num)
   have r2 := rep_rowW ho ha (lo 32 (by norm_num)) (by norm_num) r1 le_rfl 32 48 (by norm_num) (by norm_num)
@@ -278,7 +280,7 @@ theorem perm_F (ho : ∀ j, j < 89 → Lim 0x10000000000000000 s[204 + j]!)
   have m3 := rep_match ho ha z le_rfl 76 44 (by norm_num) (by norm_num)
   have t3 := rep_dot2 t2 (rep_powA ha 4 (by norm_num)) (hS 3 (by norm_num)) m3 (by norm_num) (by norm_num) hBS E
   refine t3.congr ?_
-  obtain ⟨l0, l1, l2, l3⟩ := g_len (oF s)
+  obtain ⟨l0, l1, l2, l3⟩ := g_len O
   rw [← hF_zero, hF_append, hF_append, hF_append, hF_close, hF_close, hF_close, hF_close, l0, l1, l2, l3,
     hF_zero]
   simp only [AirF.g0, AirF.g1, AirF.g2, AirF.g3, ← hF_zero, hF_append, Nat.zero_add]
