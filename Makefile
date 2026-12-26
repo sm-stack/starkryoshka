@@ -91,9 +91,9 @@ stage-b-rvm-check:
 stage-b-rvm-tarn:
 	$(PYTHON) scripts/stage_b_rvm.py build
 
-# Production qualification: the ignored production Stage B proof and the two
-# full pipelines (shrink -> core -> Stage B; dedicated n24 -> n20 -> core ->
-# Stage B), one test at a time, each under an RSS guard (QUALIFY_GB, default
+# Production qualification runs Stage B and three pipelines from the n20
+# shrink fixture, the dedicated n24 counter and the real Case A n26 fixture.
+# Each runs alone under an RSS guard (QUALIFY_GB, default
 # 8). Each must run exactly one test. Not part of `ci`.
 qualify:
 	$(PYTHON) scripts/qualify.py

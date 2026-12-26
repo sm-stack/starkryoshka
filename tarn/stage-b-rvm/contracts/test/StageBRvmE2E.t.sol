@@ -192,6 +192,51 @@ contract StageBRvmE2ETest {
         check(1);
     }
 
+    /// The real Case A chain includes the n24 bridge between the dedicated
+    /// n26 program and the generic n20 shrink. Warm only the transaction target.
+    function test_case_a_verifyFor_cold_osaka() public {
+        string memory base = "../../crates/stage-b-rvm/fixtures/case_a";
+        string memory params = vm.readFile(string.concat(base, ".json"));
+        bytes memory proof = vm.readFileBinary(string.concat(base, ".bin"));
+        require(proof.length < 40_000, "Case A proof too long");
+        bytes32[] memory programs = vm.parseJsonBytes32Array(params, ".programs");
+        require(programs.length == 3, "Case A depth");
+        bytes32 key = vm.parseJsonBytes32(params, ".vk");
+        bytes32 h = vm.parseJsonBytes32(params, ".pvh");
+        vm.prank(GOV);
+        uint32 index = registry.addChain(LEAN, programs);
+        bytes32 registered = registry.register(LEAN, index, key);
+        require(registered == vm.parseJsonBytes32(params, ".v"), "Case A chain key");
+
+        bytes memory call = abi.encodeCall(R.verifyFor, (LEAN, index, key, h, proof));
+        fresh();
+        uint256 g = gasleft();
+        (bool ok, bytes memory ret) = address(registry).staticcall{gas: 7_000_000}(call);
+        uint256 used = g - gasleft();
+        require(ok && abi.decode(ret, (bool)), "Case A verifyFor");
+        (uint256 zeros, uint256 nonzeros) = tokens(call);
+        uint256 t = zeros + 4 * nonzeros;
+        uint256 normal = 21_000 + 4 * t + used;
+        uint256 floor = 21_000 + 10 * t;
+        uint256 total = normal > floor ? normal : floor;
+        emit log_named_uint("Case A final proof bytes", proof.length);
+        emit log_named_uint("Case A cold verifyFor execution gas", used);
+        emit log_named_uint("Case A Osaka transaction gas", total);
+        require(total <= 7_000_000, "Case A gas cap");
+
+        // Give both wrong lookups real registry entries. The core must
+        // still refuse a well-formed proof bound to another statement.
+        bytes32 wrong = key ^ bytes32(uint256(1));
+        registry.register(LEAN, index, wrong);
+        registry.register(LEAN, 1, key);
+        vm.expectRevert(I.InvalidProof.selector);
+        registry.verifyFor(LEAN, index, wrong, h, proof);
+        vm.expectRevert(I.InvalidProof.selector);
+        registry.verifyFor(LEAN, index, key, h ^ bytes32(uint256(1)), proof);
+        vm.expectRevert(I.InvalidProof.selector);
+        registry.verifyFor(LEAN, 1, key, h, proof);
+    }
+
     function test_a_changed_statement_is_refused() public {
         registerAll();
         bytes32 h = hashes[0] ^ bytes32(uint256(1));

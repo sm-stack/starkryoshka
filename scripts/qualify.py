@@ -1,5 +1,5 @@
 """Production qualification (`make qualify`): the ignored production Stage B
-proof and both full pipelines, one test per process under the RSS guard.
+proof and the three pipelines, one test per process under the RSS guard.
 
 Each invocation must report exactly one passed test, so a renamed test or a
 filter that matches nothing fails instead of passing vacuously.
@@ -16,12 +16,15 @@ TESTS = [
     "tests::production",
     "tests::pipeline_from_the_shrink_proof",
     "tests::pipeline_from_a_dedicated_air",
+    "tests::track2::production_case_a",
 ]
 CARGO = ["cargo", "test", "--release", "-p", "starkryoshka-stage-b-rvm", "--features", "prover", "--lib"]
 
 
 def main():
     env = dict(os.environ)
+    # Qualification must always compare the Case A fixtures, never export.
+    env.pop("TRACK2_OUTPUT", None)
     env.setdefault("LIMIT_GB", os.environ.get("QUALIFY_GB", "8"))
     env.setdefault("CARGO_BUILD_JOBS", "2")
     env.setdefault("RAYON_NUM_THREADS", "4")
