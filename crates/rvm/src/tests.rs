@@ -1725,12 +1725,16 @@ mod dedicated {
         }
         let chain = [inner.program, bridge.program, shrunk.program];
         assert_eq!(chain_vkey(&chain, &public.program_vkey), outer.program_vkey);
-        let mut registry = Registry::new([(ZkVmId::LeanVm, chain.to_vec())]);
+        let mut registry = Registry::new();
+        assert_eq!(registry.add_chain(ZkVmId::LeanVm, &chain), Ok(0));
         assert_eq!(
-            registry.register(ZkVmId::LeanVm, public.program_vkey),
+            registry.register(ZkVmId::LeanVm, 0, &public.program_vkey),
             Ok(outer.program_vkey)
         );
-        assert_eq!(registry.lookup(&outer), Some(public.program_vkey));
+        assert_eq!(
+            registry.lookup(&outer).map(|e| (e.chain, e.vkey)),
+            Some((0, public.program_vkey))
+        );
     }
 }
 
@@ -1740,6 +1744,7 @@ mod dedicated {
 #[test]
 fn the_registry_chain_matches_the_production_fixtures() {
     use crate::registry::{Registry, RegistryError, chain_vkey, step};
+    use starkryoshka_transcript::poseidon2::encode;
     let read = |name: &str| ok(std::fs::read(fixture(name)));
     let decode = |b: &[u8]| {
         some(starkryoshka_transcript::poseidon2::decode(&some(
@@ -1762,17 +1767,62 @@ fn the_registry_chain_matches_the_production_fixtures() {
     assert_eq!(step(&adapter, &vk), middle.program_vkey);
     assert_eq!(chain_vkey(&[adapter, shrink], &vk), core.program_vkey);
 
-    let mut registry = Registry::new([(ZkVmId::LeanVm, vec![adapter, shrink])]);
+    // The step is the eight-cell leaf digest that the shrink program uses.
+    let cells: Vec<Ef> = adapter
+        .iter()
+        .chain(&crate::proof::lanes(&vk))
+        .map(|&x| Ef::from_base(x))
+        .collect();
+    assert_eq!(step(&adapter, &vk), encode(leaf_digest(&cells)));
+
+    let mut registry = Registry::new();
+    let lean = ZkVmId::LeanVm;
     assert_eq!(
-        registry.register(ZkVmId::Sp1, vk),
-        Err(RegistryError::UnknownZkVm)
+        registry.add_chain(lean, &[]),
+        Err(RegistryError::ChainLength)
+    );
+    assert_eq!(
+        registry.add_chain(lean, &[adapter; 9]),
+        Err(RegistryError::ChainLength)
+    );
+    assert_eq!(registry.add_chain(lean, &[adapter, shrink]), Ok(0));
+    assert_eq!(
+        registry.add_chain(lean, &[adapter, shrink]),
+        Err(RegistryError::DuplicateChain)
+    );
+    // Append-only: a second chain gets the next index; the first is kept.
+    assert_eq!(registry.add_chain(lean, &[shrink, adapter, shrink]), Ok(1));
+    assert_eq!(registry.chain(lean, 0), Some(&[adapter, shrink][..]));
+    assert_eq!(
+        registry.register(ZkVmId::Sp1, 0, &vk),
+        Err(RegistryError::UnknownChain)
+    );
+    assert_eq!(
+        registry.register(lean, 2, &vk),
+        Err(RegistryError::UnknownChain)
     );
     assert_eq!(registry.lookup(&core), None);
-    assert_eq!(registry.register(ZkVmId::LeanVm, vk), Ok(core.program_vkey));
-    // Registering again is idempotent; the lookup is one map access.
-    assert_eq!(registry.register(ZkVmId::LeanVm, vk), Ok(core.program_vkey));
-    assert_eq!(registry.lookup(&core), Some(vk));
-    // Another zkVM or another key is not registered.
+
+    // Front-running with an alias of `vk` (a lane plus `p`) registers the
+    // canonical key, so the honest registration finds it already there and
+    // the entry is the one the honest party wanted.
+    let mut alias = vk;
+    let lane = u64::from_be_bytes(some(alias[24..].try_into().ok()));
+    assert!(lane < (1 << 32) - 1);
+    alias[24..].copy_from_slice(&(lane + starkryoshka_field::MODULUS).to_be_bytes());
+    assert_ne!(alias, vk);
+    assert_eq!(registry.register(lean, 0, &alias), Ok(core.program_vkey));
+    assert_eq!(
+        registry.register(lean, 0, &vk),
+        Err(RegistryError::AlreadyRegistered)
+    );
+    let entry = some(registry.lookup(&core));
+    assert_eq!((entry.zkvm, entry.chain, entry.vkey), (lean as u8, 0, vk));
+    // The same key behind the other chain is another chain key.
+    let v1 = ok(registry.register(lean, 1, &vk));
+    assert_eq!(v1, chain_vkey(&[shrink, adapter, shrink], &vk));
+    // Another zkVM, another key or a noncanonical form of V: the last is
+    // read by its words, like Stage B reads it.
     let other = PublicInputs {
         zkvm_id: ZkVmId::Sp1,
         ..core

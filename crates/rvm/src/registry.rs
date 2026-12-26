@@ -11,33 +11,46 @@
 //! V = step(P_d, ... step(P_2, step(P_1, vk)))
 //! ```
 //!
-//! The chain of each zkVM is fixed: `[adapter, shrink n20]` for the generic
-//! machine, `[dedicated AIR, bridge n24, shrink n20]` for a dedicated
-//! relation behind the I-7 bridge. Registering `(zkvm, vk)` computes `V`
-//! once; verification looks `V` up.
+//! A key's identity is its [`canonical`] form: the encoding of its four
+//! words. `step` reads only the words, so keys with the same words have the
+//! same `V`, and the registry stores and returns the canonical form.
+//!
+//! Each zkVM has an append-only list of chains (for example a direct
+//! shrink, depth 2, and later an I-7 bridge, depth 3). A chain never
+//! changes once added, and a registered key never changes either.
 
-use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
-use starkryoshka_field::Ef;
-use starkryoshka_transcript::poseidon2::{Digest, encode};
+use starkryoshka_field::Fp;
+use starkryoshka_merkle::quaternary::LEAF;
+use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, encode};
 
-use crate::proof::public_words;
+pub use crate::proof::{canonical, lanes};
 
-/// The program key after one layer whose inner program is `program`:
-/// `H(program, lanes(vkey))`, lanes reduced modulo `p` as in
-/// [`public_words`].
+/// Longest chain the registry admits.
+pub const MAX_DEPTH: usize = 8;
+
+/// The program key after one layer whose inner program is `program`: the
+/// eight-cell Poseidon2 leaf digest of the program's four lanes and the
+/// key's four [`lanes`], encoded. It is `merkle::quaternary::leaf(0, ·)` of
+/// those cells as extension elements: two blocks of twelve lanes, each cell
+/// followed by two zeros, from the capacity [`LEAF`], and the first four
+/// lanes of the second block added to the output.
 #[must_use]
 pub fn step(program: &Digest, vkey: &[u8; 32]) -> [u8; 32] {
-    let words = public_words(PublicInputs {
-        zkvm_id: ZkVmId::LeanVm,
-        program_vkey: *vkey,
-        public_values_hash: [0; 32],
-    });
-    let mut cells = [Ef::ZERO; 8];
-    for (cell, &lane) in cells.iter_mut().zip(program.iter().chain(&words[1..5])) {
-        *cell = Ef::from_base(lane);
+    let words = lanes(vkey);
+    let cells: [Fp; 8] = core::array::from_fn(|i| if i < 4 { program[i] } else { words[i - 4] });
+    let mut s = [Fp::ZERO; 16];
+    s[12..].copy_from_slice(&LEAF);
+    let mut last = [Fp::ZERO; 4];
+    for block in cells.as_chunks::<4>().0 {
+        for (j, &cell) in block.iter().enumerate() {
+            s[3 * j] = cell;
+            s[3 * j + 1] = Fp::ZERO;
+            s[3 * j + 2] = Fp::ZERO;
+        }
+        last.copy_from_slice(&s[..4]);
+        Poseidon2::permute(&mut s);
     }
-    // Eight cells at index 0 always form a leaf.
-    encode(starkryoshka_merkle::quaternary::leaf(0, &cells).unwrap_or_default())
+    encode(core::array::from_fn(|i| s[i] + last[i]))
 }
 
 /// The program key that Stage B proves for `vkey` behind `programs`,
@@ -48,70 +61,120 @@ pub fn chain_vkey(programs: &[Digest], vkey: &[u8; 32]) -> [u8; 32] {
 }
 
 #[cfg(feature = "prover")]
-pub use model::{Registry, RegistryError};
+pub use model::{Entry, Registry, RegistryError};
 
 #[cfg(feature = "prover")]
 mod model {
-    use super::chain_vkey;
+    use super::{MAX_DEPTH, canonical, chain_vkey};
     use alloc::{collections::BTreeMap, vec::Vec};
     use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
     use starkryoshka_transcript::poseidon2::Digest;
 
-    /// Why a registration was refused.
+    /// Why a chain or a key was refused.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum RegistryError {
-        /// The zkVM has no chain.
-        UnknownZkVm,
-        /// Another `(zkvm, vk)` already has this chain key.
-        Collision,
+        /// A chain with no programs or more than [`MAX_DEPTH`].
+        ChainLength,
+        /// The zkVM already has this chain.
+        DuplicateChain,
+        /// The zkVM has no chain of this index.
+        UnknownChain,
+        /// This chain key is already registered (by this key, an alias of
+        /// it, or another key: a Poseidon2 collision).
+        AlreadyRegistered,
     }
 
-    /// The registry: an immutable chain per zkVM, and every registered key.
+    /// What a chain key stands for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Entry {
+        /// The zkVM.
+        pub zkvm: u8,
+        /// The index of the chain in the zkVM's list.
+        pub chain: u32,
+        /// The canonical verification key.
+        pub vkey: [u8; 32],
+    }
+
+    /// The registry: an append-only list of chains per zkVM, and every
+    /// registered chain key.
     #[derive(Clone, Debug, Default)]
     pub struct Registry {
-        chains: BTreeMap<u8, Vec<Digest>>,
-        keys: BTreeMap<[u8; 32], (u8, [u8; 32])>,
+        chains: BTreeMap<u8, Vec<Vec<Digest>>>,
+        keys: BTreeMap<[u8; 32], Entry>,
     }
 
     impl Registry {
-        /// A registry with these chains, which never change.
+        /// An empty registry.
         #[must_use]
-        pub fn new(chains: impl IntoIterator<Item = (ZkVmId, Vec<Digest>)>) -> Self {
-            Self {
-                chains: chains.into_iter().map(|(id, c)| (id as u8, c)).collect(),
-                keys: BTreeMap::new(),
-            }
+        pub fn new() -> Self {
+            Self::default()
         }
 
-        /// Register `vkey` for `zkvm` and return its chain key `V`.
+        /// Append a chain for `zkvm` (governance only on L1) and return its
+        /// index.
         ///
         /// # Errors
-        /// Refuses a zkVM without a chain and a key that collides.
+        /// Refuses an empty or too long chain and one the zkVM already has.
+        pub fn add_chain(
+            &mut self,
+            zkvm: ZkVmId,
+            programs: &[Digest],
+        ) -> Result<u32, RegistryError> {
+            if programs.is_empty() || programs.len() > MAX_DEPTH {
+                return Err(RegistryError::ChainLength);
+            }
+            let list = self.chains.entry(zkvm as u8).or_default();
+            if list.iter().any(|c| c == programs) {
+                return Err(RegistryError::DuplicateChain);
+            }
+            let index = u32::try_from(list.len()).map_err(|_| RegistryError::ChainLength)?;
+            list.push(programs.to_vec());
+            Ok(index)
+        }
+
+        /// The programs of a chain.
+        #[must_use]
+        pub fn chain(&self, zkvm: ZkVmId, index: u32) -> Option<&[Digest]> {
+            let list = self.chains.get(&(zkvm as u8))?;
+            list.get(usize::try_from(index).ok()?).map(Vec::as_slice)
+        }
+
+        /// Register `vkey` behind chain `index` of `zkvm` and return its
+        /// chain key `V`. Anyone may register; the stored key is canonical,
+        /// so registering an alias first changes nothing.
+        ///
+        /// # Errors
+        /// Refuses an unknown chain and a chain key already registered.
         pub fn register(
             &mut self,
             zkvm: ZkVmId,
-            vkey: [u8; 32],
+            index: u32,
+            vkey: &[u8; 32],
         ) -> Result<[u8; 32], RegistryError> {
-            let chain = self
-                .chains
-                .get(&(zkvm as u8))
-                .ok_or(RegistryError::UnknownZkVm)?;
-            let v = chain_vkey(chain, &vkey);
-            match self.keys.get(&v) {
-                Some(&entry) if entry != (zkvm as u8, vkey) => Err(RegistryError::Collision),
-                _ => {
-                    self.keys.insert(v, (zkvm as u8, vkey));
-                    Ok(v)
-                }
+            let programs = self.chain(zkvm, index).ok_or(RegistryError::UnknownChain)?;
+            let vkey = canonical(vkey);
+            let v = chain_vkey(programs, &vkey);
+            if self.keys.contains_key(&v) {
+                return Err(RegistryError::AlreadyRegistered);
             }
+            self.keys.insert(
+                v,
+                Entry {
+                    zkvm: zkvm as u8,
+                    chain: index,
+                    vkey,
+                },
+            );
+            Ok(v)
         }
 
-        /// The registered `(zkvm, vk)` behind a statement that Stage B
-        /// accepted, if its zkVM matches.
+        /// The entry behind a statement that Stage B accepted, if its
+        /// program key is registered for its zkVM. The key is read by its
+        /// words, as Stage B reads it.
         #[must_use]
-        pub fn lookup(&self, statement: &PublicInputs) -> Option<[u8; 32]> {
-            let &(zkvm, vkey) = self.keys.get(&statement.program_vkey)?;
-            (zkvm == statement.zkvm_id as u8).then_some(vkey)
+        pub fn lookup(&self, statement: &PublicInputs) -> Option<Entry> {
+            let entry = self.keys.get(&canonical(&statement.program_vkey))?;
+            (entry.zkvm == statement.zkvm_id as u8).then_some(*entry)
         }
     }
 }

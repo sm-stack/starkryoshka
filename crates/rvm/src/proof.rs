@@ -270,19 +270,33 @@ impl<M: Air> Key<M> {
     }
 }
 
-/// The public words of a statement: the zkVM identifier, then the two
-/// digests as four lanes each. A lane is eight big-endian bytes, the same
-/// layout as [`encode`](starkryoshka_transcript::poseidon2::encode), reduced modulo `p`, so every byte string has words.
-/// An outer verifier (the L1 contract) reduces the same way.
+/// The four words of 32 bytes: eight-byte big-endian lanes, lane 0 the most
+/// significant, each reduced modulo `p`. On the EVM, lane `i` of the word
+/// `x` is `uint64(x >> (192 - 64 * i)) % p`. This is the layout of
+/// [`encode`](starkryoshka_transcript::poseidon2::encode), so a digest's
+/// encoding maps back to the digest, and every byte string has words.
+#[must_use]
+pub fn lanes(bytes: &[u8; 32]) -> [Fp; 4] {
+    let chunks = bytes.as_chunks::<8>().0;
+    core::array::from_fn(|i| Fp::from_u64(u64::from_be_bytes(chunks[i])))
+}
+
+/// The canonical form of 32 bytes: the encoding of their [`lanes`]. Two
+/// byte strings with the same words have the same canonical form; it is
+/// the identity of a key in the statement and in the registry.
+#[must_use]
+pub fn canonical(bytes: &[u8; 32]) -> [u8; 32] {
+    starkryoshka_transcript::poseidon2::encode(lanes(bytes))
+}
+
+/// The public words of a statement: the zkVM identifier, then the
+/// [`lanes`] of the program key and of the public values hash. An outer
+/// verifier (the L1 contract) reduces the same way.
 #[must_use]
 pub fn public_words(public: PublicInputs) -> [Fp; PUBLIC_WORDS] {
     let mut out = [Fp::from_u64(public.zkvm_id as u64); PUBLIC_WORDS];
-    let mut bytes = [0; 64];
-    bytes[..32].copy_from_slice(&public.program_vkey);
-    bytes[32..].copy_from_slice(&public.public_values_hash);
-    for (word, lane) in out[1..].iter_mut().zip(bytes.as_chunks::<8>().0) {
-        *word = Fp::from_u64(u64::from_be_bytes(*lane));
-    }
+    out[1..5].copy_from_slice(&lanes(&public.program_vkey));
+    out[5..].copy_from_slice(&lanes(&public.public_values_hash));
     out
 }
 
@@ -1062,6 +1076,45 @@ mod tests {
         assert_eq!(out[1], Fp::ONE);
         assert_eq!(out[8], Fp::from_u64((1 << 32) - 2));
         assert_eq!(public_words(high)[2..8], public_words(canonical)[2..8]);
+    }
+
+    /// Field-boundary vectors of the lane reduction, quoted in
+    /// `docs/l1-backbone-interface.md` (I-6): lane 0 is the most significant
+    /// eight bytes; `p - 1` stays, `p` is zero, `2^64 - 1` is `2^32 - 2`.
+    #[test]
+    fn lane_vectors() {
+        use starkryoshka_field::MODULUS;
+        let p = MODULUS;
+        let at = |lane: usize, v: u64| {
+            let mut b = [0u8; 32];
+            b[8 * lane..8 * lane + 8].copy_from_slice(&v.to_be_bytes());
+            b
+        };
+        let cases: [(u64, u64); 5] = [
+            (0, 0),
+            (p - 1, p - 1),
+            (p, 0),
+            (p + 1, 1),
+            (u64::MAX, (1 << 32) - 2),
+        ];
+        for lane in 0..4 {
+            for (raw, word) in cases {
+                let w = lanes(&at(lane, raw));
+                for (i, x) in w.iter().enumerate() {
+                    let want = if i == lane { word } else { 0 };
+                    assert_eq!(x.as_u64(), want);
+                }
+                assert_eq!(canonical(&at(lane, raw)), at(lane, word));
+            }
+        }
+        // Lane 0 is the top of the word: bytes 0..8.
+        let mut b = [0u8; 32];
+        b[0] = 0x01;
+        assert_eq!(lanes(&b)[0].as_u64(), 1 << 56);
+        // Aliases: `x` and `x - p` share a canonical form.
+        let alias = at(2, p + 7);
+        assert_eq!(canonical(&alias), at(2, 7));
+        assert_ne!(alias, at(2, 7));
     }
 
     #[test]
