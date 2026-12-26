@@ -1,0 +1,263 @@
+//! Commit in transcript order. Rebuild one pair at a time for openings
+//! so four n26 trees are never resident together.
+use super::{
+    Air, Batch, Coins, Commitment, DEGREE, Digest, Early, Ef, Fp, Key, Lookup, Openings, Point,
+    PublicInputs, QUOTIENT, Relation, Result, RvmError, StageA, StageATranscript, batch, begin,
+    bind_quotient, continuation, encode, finish, horner, main_coins, schedule, second_bus,
+    sumcheck_round,
+};
+use crate::{
+    layout::COLS,
+    poly::{eq_table, interpolate},
+    proof::prover::weights,
+};
+use alloc::{vec, vec::Vec};
+use starkryoshka_whir::Committed;
+
+/// Witness phases. Each table has 64 columns in column-major order.
+/// The base pair is regenerated for opening after the late pair is released.
+pub trait Prover {
+    /// Fixed wiring, then main. The result must be deterministic.
+    ///
+    /// # Errors
+    /// Rejects an inadmissible witness.
+    fn base(&self) -> Result<[Vec<Fp>; 2]>;
+    /// Aggregate quotients in node order, before z and w exist.
+    ///
+    /// # Errors
+    /// Rejects an invalid arithmetic witness.
+    fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]>;
+    /// First lookup sums and point evaluations.
+    ///
+    /// # Errors
+    /// Rejects a pole or invalid witness.
+    fn first(&self, point: &Point) -> Result<Vec<Fp>>;
+    /// Second lookup sums over the now committed late values.
+    ///
+    /// # Errors
+    /// Rejects a pole or invalid witness.
+    fn second(&self, point: &Point, first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>>;
+}
+
+/// Commit to the wiring independently at registration.
+///
+/// # Errors
+/// Rejects a table of the wrong size.
+pub fn fixed_commitment(air: &impl Air, fixed: &[Fp]) -> Result<Commitment> {
+    let tree =
+        Committed::<StageA>::commit_setup(schedule(air), fixed).map_err(|_| RvmError::Whir)?;
+    Ok((tree.root(), fixed[0]))
+}
+
+fn send(out: &mut Vec<u8>, (root, first): Commitment) {
+    out.extend(encode(root));
+    out.extend(first.to_be_bytes());
+}
+
+// Compute the first rounds directly from the four borrowed base-field
+// tables. After five folds, even 336 extension cells per row fit in 252 MiB.
+fn folded(tables: [&[Fp]; 4], r: usize, folds: &[Ef]) -> Openings {
+    tables.map(|table| {
+        let height = table.len() / COLS;
+        core::array::from_fn(|col| {
+            let start = (col % COLS) * height;
+            let offset = r * folds.len() + col / COLS;
+            let values = &table[start + offset..start + height.min(offset + folds.len())];
+            values.iter().zip(folds).map(|(&v, &e)| e * v).sum()
+        })
+    })
+}
+
+fn difference(a: &Openings, b: &mut Openings) {
+    for (dst, &v) in b.as_flattened_mut().iter_mut().zip(a.as_flattened()) {
+        *dst -= v;
+    }
+}
+
+fn zerocheck(
+    t: &mut StageATranscript,
+    out: &mut Vec<u8>,
+    tables: [&[Fp]; 4],
+    air: &impl Air,
+    relation: &Relation,
+) -> Result<(Vec<Ef>, Openings)> {
+    const LAZY: usize = 4;
+    let height = schedule(air).log_degree as usize - 6;
+    let mut target = vec![Ef::ZERO; height];
+    t.challenge_fields(b"row", 0, &mut target)?;
+    let mut point = Vec::with_capacity(height);
+    let mut claim = Ef::ZERO;
+    let mut cache = Vec::<Openings>::new();
+    for (j, &rho) in target.iter().enumerate() {
+        let eq = eq_table(&target[j + 1..]);
+        let folds = if j <= LAZY {
+            eq_table(&point)
+        } else {
+            Vec::new()
+        };
+        let mut values = [Ef::ZERO; DEGREE + 1];
+        let row = |r| {
+            if j <= LAZY {
+                folded(tables, r, &folds)
+            } else {
+                cache[r]
+            }
+        };
+        for (i, &weight) in eq.iter().enumerate() {
+            let mut at = row(2 * i);
+            let mut step = row(2 * i + 1);
+            difference(&at, &mut step);
+            for v in &mut values {
+                *v += weight * air.evaluate(&at, relation);
+                for (dst, &delta) in at.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
+                    *dst += delta;
+                }
+            }
+        }
+        if values[0] + rho * (values[1] - values[0]) != claim {
+            return Err(RvmError::Relation);
+        }
+        interpolate(&mut values).ok_or(RvmError::Statement)?;
+        let message = &values[1..];
+        for &v in message {
+            out.extend(v.to_be_bytes());
+        }
+        let coin = sumcheck_round(t, b"zerocheck", j, message, rho, &mut claim)?;
+        if j >= LAZY {
+            cache = (0..eq.len())
+                .map(|i| {
+                    let mut left = row(2 * i);
+                    let mut step = row(2 * i + 1);
+                    difference(&left, &mut step);
+                    for (x, &delta) in left.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
+                        *x += coin * delta;
+                    }
+                    left
+                })
+                .collect();
+        }
+        point.push(coin);
+    }
+    let open = cache.pop().ok_or(RvmError::Statement)?;
+    if air.evaluate(&open, relation) != claim {
+        return Err(RvmError::Relation);
+    }
+    Ok((point, open))
+}
+
+impl Batch<'_> {
+    fn prove_pair(&self, index: usize, context: Digest, pair: &[Vec<Fp>; 2]) -> Result<Vec<u8>> {
+        let [setup, witness] = pair;
+        let trees = Committed::<StageA>::commit_setup(self.policy, setup)
+            .and_then(|s| s.attach_witness(witness))
+            .map_err(|_| RvmError::Whir)?;
+        let (w, s) = trees.roots();
+        if self.commitments[index] != (s, setup[0])
+            || self.commitments[index + 1] != (w, witness[0])
+        {
+            return Err(RvmError::Statement);
+        }
+        let proof = trees
+            .prove_direct_dual(
+                context,
+                &weights(eq_table(self.point), self.eta),
+                Ef::from_base(witness[0]),
+                Ef::from_base(setup[0]),
+                horner(&self.open[index + 1], self.eta),
+                horner(&self.open[index], self.eta),
+            )
+            .map_err(|_| RvmError::Whir)?;
+        Ok(proof.encode())
+    }
+}
+
+/// Prove the four-table relation.
+///
+/// # Errors
+/// Rejects an invalid key, malformed table or unsatisfied relation.
+pub fn prove(
+    air: &impl Air,
+    key: &Key,
+    public: PublicInputs,
+    witness: &impl Prover,
+) -> Result<Vec<u8>> {
+    run(air, key, public, witness, |t, early| {
+        let q = witness.quotient(early)?;
+        Ok((bind_quotient(t, &q)?, q))
+    })
+}
+
+pub(super) fn run(
+    air: &impl Air,
+    key: &Key,
+    public: PublicInputs,
+    witness: &impl Prover,
+    quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
+) -> Result<Vec<u8>> {
+    let policy = schedule(air);
+    let mut t = begin(air, key, public)?;
+    let mut out = Vec::new();
+    let base = witness.base()?;
+    let main = {
+        let trees = Committed::<StageA>::commit_setup(policy, &base[0])
+            .and_then(|s| s.attach_witness(&base[1]))
+            .map_err(|_| RvmError::Whir)?;
+        let (root, fixed) = trees.roots();
+        if key.fixed != (fixed, base[0][0]) {
+            return Err(RvmError::Statement);
+        }
+        (root, base[1][0])
+    };
+    send(&mut out, main);
+    let early = main_coins(&mut t, main)?;
+    let (coords, q) = quotient(&mut t, &early)?;
+    for v in q {
+        out.extend(v.to_be_bytes());
+    }
+    let point = Point::new(early, coords, &q);
+    drop(base);
+    let first = witness.first(&point)?;
+    let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
+    let one = (staged.root(), first[0]);
+    send(&mut out, one);
+    let bus = second_bus(&mut t, one)?;
+    let second = witness.second(&point, &first, &bus)?;
+    let trees = staged.attach_witness(&second).map_err(|_| RvmError::Whir)?;
+    let two = (trees.roots().0, second[0]);
+    drop(trees);
+    send(&mut out, two);
+    let relation = finish(&mut t, public, point, bus, two)?;
+    let base = witness.base()?;
+    if base.iter().any(|v| v.len() != 1 << policy.log_degree) {
+        return Err(RvmError::Statement);
+    }
+    let (point, open) = zerocheck(
+        &mut t,
+        &mut out,
+        [&base[0], &base[1], &first, &second],
+        air,
+        &relation,
+    )?;
+    drop(base);
+    for &v in open.as_flattened() {
+        out.extend(v.to_be_bytes());
+    }
+    let (eta, context) = batch(&mut t, &open)?;
+    let batch = Batch {
+        policy,
+        point: &point,
+        eta,
+        open: &open,
+        commitments: [key.fixed, main, one, two],
+    };
+    let late = batch.prove_pair(2, context, &[first, second])?;
+    let state = batch.verify_pair(2, context, &late)?;
+    out.extend(
+        u32::try_from(late.len())
+            .map_err(|_| RvmError::Encoding)?
+            .to_be_bytes(),
+    );
+    out.extend(late);
+    out.extend(batch.prove_pair(0, continuation(state), &witness.base()?)?);
+    Ok(out)
+}

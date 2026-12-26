@@ -31,6 +31,8 @@ use crate::{
     layout::{COL_LOG, COLS, DEGREE, INV, Layout, MAX_ROW_LOG, NEXT_COLS, PAIRS, TERMS},
 };
 
+pub mod late;
+
 const VERSION: &[u8] = b"starkryoshka/rvm/v2";
 
 /// Transmitted openings of `main`: every column, then the leading columns of
@@ -768,7 +770,7 @@ mod prover {
 
     /// The batched opening functional: the columns of this row, then the
     /// leading columns of the next one.
-    fn weights(eq: Vec<Ef>, eta: Ef) -> [Tensor; 2] {
+    pub(super) fn weights(eq: Vec<Ef>, eta: Ef) -> [Tensor; 2] {
         let rows = eq.len();
         let mut next = vec![Ef::ZERO; rows];
         next[1..].copy_from_slice(&eq[..rows - 1]);

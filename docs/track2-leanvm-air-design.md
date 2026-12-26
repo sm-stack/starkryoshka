@@ -79,6 +79,13 @@ binds all openings before drawing their batching coin. Use two disjoint
 dual WHIR openings with separate contexts bound to that transcript,
 one for (fixed, main) and one for (late-1, late-2). Four tables are
 authenticated even when a row of a particular table is unused.
+The four-table implementation in `rvm::proof::late` starts from the
+generic circuit's transcript tag. It absorbs the versioned program
+digest of the trusted vk and the nine I-6 words. Tags 1 through 4
+identify main, the quotient header (including length), late-1 and
+late-2. The late pair opens first with tag 5. The base pair starts
+from its verified final capacity with tag 6. A big-endian u32 byte
+length precedes the late opening. Both readers require exhaustion.
 Generic and core keys retain their own transcripts.
 
 ### Lifted arithmetic and quotient

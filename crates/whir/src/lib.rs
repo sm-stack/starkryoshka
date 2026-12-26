@@ -27,8 +27,10 @@ use starkryoshka_transcript::{Digest, Hasher, TranscriptError, protocol::Coins};
 use suite::Backend;
 
 const MAX_Q: usize = 64;
-const MAX_M: usize = 4;
-const MAX_N: usize = 24;
+// Four legacy rounds with 64 draws and one OOD each. The five-round
+// n26 schedule has just 172 draws and four OOD values.
+const MAX_TERMS: usize = 4 * (MAX_Q + 1);
+const MAX_N: usize = 26;
 const MAX_BLOCK: usize = 32;
 const MAX_FINAL: usize = 512;
 const SETUP: u8 = 128;
@@ -202,13 +204,30 @@ impl WhirParams<'_> {
     }
     fn validate_suite(self, algebraic: bool) -> Result<()> {
         let m = self.rounds();
-        if !(2..=MAX_M).contains(&m)
+        // The extra capacity is reserved for the two Track 2 dual openings.
+        let track2 = algebraic
+            && self.log_degree == 26
+            && self.log_inv_rate == 4
+            && !self.zk()
+            && self.batch_size == 2
+            && self.folding_factors == [4; 5]
+            && self.domain_shrink == [2, 2, 2, 2, 1]
+            && self.num_queries == [58, 39, 30, 24, 21]
+            && self.grinding_bits_queries == [24, 24, 22, 20, 20];
+        if !(2..=5).contains(&m)
             || self.num_queries.len() != m
+            || m - 1
+                + self
+                    .num_queries
+                    .iter()
+                    .map(|&q| usize::from(q))
+                    .sum::<usize>()
+                > MAX_TERMS
             || self.grinding_bits_queries.len() != m
             || self.domain_shrink.len() != m
             || self.num_ood_samples.len() != m - 1
             || self.num_ood_samples.iter().any(|&s| s != 1)
-            || !(1..=24).contains(&self.log_degree)
+            || (!track2 && (m > 4 || !(1..=24).contains(&self.log_degree)))
             || !(1..=12).contains(&self.log_inv_rate)
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3

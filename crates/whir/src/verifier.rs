@@ -1,6 +1,6 @@
 //! Bounded verification without heap allocation.
 use super::{
-    Backend, Coins, Ef, Error, Fp, MAX_BLOCK, MAX_FINAL, MAX_M, MAX_N, MAX_Q, Queries, Result,
+    Backend, Coins, Ef, Error, Fp, MAX_BLOCK, MAX_FINAL, MAX_N, MAX_Q, MAX_TERMS, Queries, Result,
     SETUP, Statement, WhirParams, horner, interpolate, ood, round, sumcheck, tree_id,
 };
 use core::marker::PhantomData;
@@ -468,7 +468,7 @@ impl<H: Backend> WhirVerifier<H> {
         frontier: Option<&[H::Digest]>,
         proof: &[u8],
     ) -> Result<()> {
-        Self::replay(params, statement, frontier, proof, None)
+        Self::replay(params, statement, frontier, proof, None).map(drop)
     }
 
     /// Verify a context-derived linear opening with slot zero fixed to one.
@@ -524,6 +524,7 @@ impl<H: Backend> WhirVerifier<H> {
             proof,
             Some((value, Ef::ZERO, &project, prefix)),
         )
+        .map(drop)
     }
 
     /// Verify a shared direct linear opening on two committed base tables (`witness_root` and
@@ -544,6 +545,39 @@ impl<H: Backend> WhirVerifier<H> {
         proof: &[u8],
         project: impl Fn(&[Ef], &[Ef]) -> Result<Ef>,
     ) -> Result<()> {
+        Self::verify_direct_dual_state(
+            params,
+            context,
+            witness_root,
+            setup_root,
+            first_witness,
+            first_setup,
+            value_witness,
+            value_setup,
+            proof,
+            project,
+        )
+        .map(drop)
+    }
+
+    /// As [`Self::verify_direct_dual`], returning the final capacity for
+    /// a domain-separated continuation in an enclosing protocol.
+    ///
+    /// # Errors
+    /// Rejects every failure of the dual verification before exporting state.
+    #[expect(clippy::too_many_arguments, reason = "mirrors the dual wire statement")]
+    pub fn verify_direct_dual_state(
+        params: WhirParams,
+        context: H::Digest,
+        witness_root: H::Digest,
+        setup_root: H::Digest,
+        first_witness: Ef,
+        first_setup: Ef,
+        value_witness: Ef,
+        value_setup: Ef,
+        proof: &[u8],
+        project: impl Fn(&[Ef], &[Ef]) -> Result<Ef>,
+    ) -> Result<H::Digest> {
         params.validate_suite(H::ALGEBRAIC)?;
         if params.batch_size != 2 {
             return Err(Error::Params);
@@ -579,7 +613,7 @@ impl<H: Backend> WhirVerifier<H> {
         frontier: Option<&[H::Digest]>,
         proof: &[u8],
         direct: Option<(Ef, Ef, &Projection, Option<usize>)>,
-    ) -> Result<()> {
+    ) -> Result<H::Digest> {
         let mut input = Reader(proof);
         let mut st = input.initialize::<H>(
             params,
@@ -590,7 +624,7 @@ impl<H: Backend> WhirVerifier<H> {
         let mut root = statement.witness_root;
         let mut coins = [Ef::ZERO; MAX_N];
         let mut used = 0;
-        let mut terms = [Term::default(); MAX_M * (MAX_Q + 1)];
+        let mut terms = [Term::default(); MAX_TERMS];
         let mut nterms = 0;
         let mut final_poly = [Ef::ZERO; MAX_FINAL];
         for i in 0..params.rounds() {
@@ -704,6 +738,6 @@ impl<H: Backend> WhirVerifier<H> {
         if !input.0.is_empty() {
             return Err(Error::Encoding);
         }
-        Ok(())
+        Ok(st.t.state())
     }
 }
