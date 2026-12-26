@@ -21,6 +21,8 @@ use crate::{
     proof::{AUX_OPENINGS, Key, MAIN_OPENINGS, Policy, RvmError, public_words},
 };
 
+pub mod late;
+
 /// Bytes of a proof in protocol order.
 ///
 /// The circuit does not depend on the values. A blank reader yields zeros, so

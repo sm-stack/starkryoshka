@@ -6,9 +6,6 @@ use starkryoshka_circuit_dsl::stage_b::air::{U, U2};
 const ROWS: usize = 256;
 struct Test([u8; 1]);
 
-fn unpack(row: &[Ef]) -> Ef {
-    row[0] + row[1] * U + row[2] * U2
-}
 fn pack(generate: impl Fn(usize) -> Ef) -> Vec<Fp> {
     let mut table = vec![Fp::ZERO; COLS * ROWS];
     for i in 0..ROWS {
@@ -31,24 +28,42 @@ impl Air for Test {
         self.0
     }
     fn small_test(&self) -> bool {
-        true
+        self.0 != [26]
     }
-    fn evaluate(&self, [fixed, main, one, two]: &Openings, relation: &Relation) -> Ef {
+    fn evaluate<A: Arith>(
+        &self,
+        a: &mut A,
+        [fixed, main, one, two]: &Openings<A::V>,
+        relation: &Relation<A::V>,
+    ) -> A::V {
         let p = &relation.point;
         let z = p.z;
-        let m = z.pow(64) + z.pow(4) + z.pow(3) + z + Ef::ONE;
+        let z2 = a.mul(z, z);
+        let z3 = a.mul(z2, z);
+        let z4 = a.mul(z2, z2);
+        let z64 = (0..4).fold(z4, |v, _| a.mul(v, v));
+        let unit = a.one();
+        let modulus = a.sum(&[z64, z4, z3, z, unit]);
+        let expected = a.mul(p.early.rho, modulus);
+        let u = a.constant(U);
+        let square = a.constant(U2);
+        let mut unpack = |row: &[A::V]| a.dot(&[(row[1], u), (row[2], square)], row[0]);
         let first = unpack(one);
         let second = unpack(two);
-        horner(
-            &[
-                main[0] - fixed[0],
-                main[COLS] - fixed[COLS],
-                p.quotient - p.early.rho * m,
-                first - initial(p, main[0]),
-                second - next(&relation.bus, first),
-            ],
-            relation.alpha,
-        )
+        let lookup = &p.early.bus;
+        let offset = a.sum(&[lookup.gamma, p.w, p.quotient]);
+        let lhs = a.fma(main[0], lookup.powers[192], offset);
+        let rhs = a.fma(first, relation.bus.powers[192], relation.bus.gamma);
+        [
+            a.sub(main[0], fixed[0]),
+            a.sub(main[COLS], fixed[COLS]),
+            a.sub(p.quotient, expected),
+            a.sub(first, lhs),
+            a.sub(second, rhs),
+        ]
+        .into_iter()
+        .rev()
+        .fold(a.zero(), |acc, x| a.fma(acc, relation.alpha, x))
     }
 }
 impl Prover for Test {
@@ -174,5 +189,74 @@ fn absorption_order_changes_challenges() -> Result<()> {
     let reversed = challenges(&mut b, b"point")?;
     assert_ne!(normal, reversed);
     assert_ne!(a.state(), b.state());
+    Ok(())
+}
+
+#[test]
+fn bridge_checks_both_openings() -> Result<()> {
+    use crate::{
+        air::{Relation as Machine, lift},
+        recursion::late::bridge,
+        witness::{auxiliary, violations},
+    };
+    let air = Test([23]);
+    let (key, public) = fixture(&air)?;
+    let proof = prove(&air, &key, public, &air)?;
+    let (outer, circuit) = bridge(&air, &key, public, Some(&proof))?;
+    let (_, blank) = bridge(&air, &key, public, None)?;
+    let layout = circuit.required_layout(14);
+    let finished = circuit.finish(14).ok_or(RvmError::Statement)?;
+    assert_eq!(layout, finished.layout);
+    let blank = blank.finish(14).ok_or(RvmError::Statement)?;
+    assert_eq!(finished.program_digest(), blank.program_digest());
+    let trace = finished.trace();
+    let statement = super::super::public_words(outer).map(Ef::from_base);
+    let relation = Machine::new(
+        &mut Native,
+        &layout,
+        lift(trace.program),
+        &statement,
+        [Ef::from_u64(67), Ef::from_u64(97)],
+        Ef::from_u64(123),
+        |_, v| v.inv(),
+    )
+    .ok_or(RvmError::Relation)?;
+    let aux = auxiliary(&trace, &relation).ok_or(RvmError::Relation)?;
+    assert_eq!(violations(&trace, &aux, &relation), Vec::<usize>::new());
+    Ok(())
+}
+
+// Baseline of the production verifier, before replacing the test relation
+// by the arithmetic, routing, Poseidon2 and Keccak constraints.
+#[test]
+fn n26_bridge_footprint() -> Result<()> {
+    extern crate std;
+    use crate::{
+        Policy,
+        layout::{MAX_CELLS, PORTS},
+        recursion::{complete, late::bridge},
+    };
+    let air = Test([26]);
+    let key = Key {
+        bytecode: [Fp::ONE; 4],
+        iv: [7; 32],
+        fixed: ([Fp::TWO; 4], Fp::ZERO),
+    };
+    let public = PublicInputs {
+        zkvm_id: ZkVmId::LeanVm,
+        program_vkey: key.vk(&air)?,
+        public_values_hash: [0; 32],
+    };
+    assert_eq!(schedule(&air).log_degree, 26);
+    let (_, circuit) = bridge(&air, &key, public, None)?;
+    let policy = Policy::ADAPTER_N24;
+    let layout = circuit.required_layout(policy.row_log());
+    std::println!(
+        "n26 verifier and test relation {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",
+        layout.used_rows(),
+        layout.rows(),
+        layout.memory * PORTS
+    );
+    assert_eq!(complete(policy, circuit)?.layout, layout);
     Ok(())
 }

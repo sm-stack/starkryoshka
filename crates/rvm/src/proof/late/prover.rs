@@ -7,6 +7,7 @@ use super::{
     sumcheck_round,
 };
 use crate::{
+    air::Native,
     layout::COLS,
     poly::{eq_table, interpolate},
     proof::prover::weights,
@@ -108,7 +109,7 @@ fn zerocheck(
             let mut step = row(2 * i + 1);
             difference(&at, &mut step);
             for v in &mut values {
-                *v += weight * air.evaluate(&at, relation);
+                *v += weight * air.evaluate(&mut Native, &at, relation);
                 for (dst, &delta) in at.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
                     *dst += delta;
                 }
@@ -139,7 +140,7 @@ fn zerocheck(
         point.push(coin);
     }
     let open = cache.pop().ok_or(RvmError::Statement)?;
-    if air.evaluate(&open, relation) != claim {
+    if air.evaluate(&mut Native, &open, relation) != claim {
         return Err(RvmError::Relation);
     }
     Ok((point, open))
@@ -214,7 +215,7 @@ pub(super) fn run(
     for v in q {
         out.extend(v.to_be_bytes());
     }
-    let point = Point::new(early, coords, &q);
+    let point = Point::new(&mut Native, early, coords, &q);
     drop(base);
     let first = witness.first(&point)?;
     let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;

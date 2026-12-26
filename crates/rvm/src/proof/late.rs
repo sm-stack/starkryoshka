@@ -6,6 +6,7 @@ use super::{
     StageATranscript, WhirParams, WhirVerifier, WrapMode, challenges, functional, horner,
     sumcheck_round,
 };
+use crate::air::{Arith, Native};
 use starkryoshka_adapter_common::ZkVmId;
 use starkryoshka_transcript::poseidon2::encode;
 
@@ -19,7 +20,7 @@ mod tests;
 /// `Q_m` has 63 × 3 coefficients followed by `Q_n` with 127 × 2.
 pub const QUOTIENT: usize = 443;
 /// One uncompressed row opening for each of fixed, main, late-1 and late-2.
-pub type Openings = [[Ef; MAIN_OPENINGS]; 4];
+pub type Openings<V = Ef> = [[V; MAIN_OPENINGS]; 4];
 /// Root and first coefficient (the WHIR point claim at zero).
 pub type Commitment = (Digest, Fp);
 
@@ -94,51 +95,65 @@ impl Key {
 
 /// Lookup challenges, including the powers needed to fingerprint a
 /// bit decomposition. The tuple discriminator uses the constant term.
-pub struct Lookup {
+pub struct Lookup<V = Ef> {
     /// beta^0 through beta^192.
-    pub powers: [Ef; 193],
+    pub powers: [V; 193],
     /// Pole.
-    pub gamma: Ef,
+    pub gamma: V,
 }
-impl Lookup {
-    fn new(beta: Ef, gamma: Ef) -> Self {
-        let mut next = Ef::ONE;
-        let powers = core::array::from_fn(|_| {
-            let v = next;
-            next *= beta;
-            v
-        });
+impl<V: Copy> Lookup<V> {
+    pub(crate) fn new(a: &mut impl Arith<V = V>, beta: V, gamma: V) -> Self {
+        let mut powers = [a.one(); 193];
+        for i in 1..powers.len() {
+            powers[i] = a.mul(powers[i - 1], beta);
+        }
         Self { powers, gamma }
     }
 }
 /// Coins available after main, before any quotient coefficient.
-pub struct Early {
+pub struct Early<V = Ef> {
     /// Main bus.
-    pub bus: Lookup,
+    pub bus: Lookup<V>,
     /// Node batching scalar.
-    pub rho: Ef,
+    pub rho: V,
 }
 /// Coins and public evaluation available for the first late table.
-pub struct Point {
+pub struct Point<V = Ef> {
     /// Main-table challenges.
-    pub early: Early,
+    pub early: Early<V>,
     /// Binary word variable.
-    pub z: Ef,
+    pub z: V,
     /// Cubic extension variable.
-    pub w: Ef,
-    /// Q*_m(z,w)m(z) + Q*_n(z,w)n(w).
-    pub quotient: Ef,
+    pub w: V,
+    /// `Q*_m(z,w)m(z) + Q*_n(z,w)n(w)`.
+    pub quotient: V,
 }
-impl Point {
-    fn new(early: Early, [z, w]: [Ef; 2], q: &[Ef; QUOTIENT]) -> Self {
-        let eval = |poly: &[Ef], stride| {
-            poly.chunks_exact(stride)
-                .rev()
-                .fold(Ef::ZERO, |s, c| s * w + horner(c, z))
+impl<V: Copy> Point<V> {
+    pub(crate) fn new(
+        a: &mut impl Arith<V = V>,
+        early: Early<V>,
+        [z, w]: [V; 2],
+        coeffs: &[V; QUOTIENT],
+    ) -> Self {
+        let zero = a.zero();
+        let one = a.one();
+        let mut eval = |poly: &[V], stride| {
+            poly.chunks_exact(stride).rev().fold(zero, |sum, row| {
+                let value = row.iter().rev().fold(zero, |acc, &v| a.fma(acc, z, v));
+                a.fma(sum, w, value)
+            })
         };
-        let mx = z.pow(64) + z.pow(4) + z.pow(3) + z + Ef::ONE;
-        let ny = w.pow(3) + w + Ef::ONE;
-        let quotient = eval(&q[..189], 63) * mx + eval(&q[189..], 127) * ny;
+        let qm = eval(&coeffs[..189], 63);
+        let qn = eval(&coeffs[189..], 127);
+        let z2 = a.mul(z, z);
+        let z3 = a.mul(z2, z);
+        let z4 = a.mul(z2, z2);
+        let z64 = (0..4).fold(z4, |v, _| a.mul(v, v));
+        let mx = a.sum(&[z64, z4, z3, z, one]);
+        let w2 = a.mul(w, w);
+        let w3 = a.mul(w2, w);
+        let ny = a.sum(&[w3, w, one]);
+        let quotient = a.dot(&[(qm, mx), (qn, ny)], zero);
         Self {
             early,
             z,
@@ -148,15 +163,15 @@ impl Point {
     }
 }
 /// Public inputs to the constraint evaluator.
-pub struct Relation {
+pub struct Relation<V = Ef> {
     /// First round and quotient.
-    pub point: Point,
+    pub point: Point<V>,
     /// Independent lookup challenges after late-1.
-    pub bus: Lookup,
+    pub bus: Lookup<V>,
     /// Constraint batch sampled after late-2.
-    pub alpha: Ef,
+    pub alpha: V,
     /// The nine public statement words.
-    pub public: [Fp; 9],
+    pub public: [V; 9],
 }
 
 /// Dedicated relation, fixed by the verifier. Each constraint has row
@@ -167,7 +182,12 @@ pub trait Air {
     /// Fixed shape and circuit version.
     fn shape(&self) -> Self::Shape;
     /// One batched polynomial on the four table openings.
-    fn evaluate(&self, row: &Openings, relation: &Relation) -> Ef;
+    fn evaluate<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Openings<A::V>,
+        relation: &Relation<A::V>,
+    ) -> A::V;
     #[cfg(test)]
     #[doc(hidden)]
     fn small_test(&self) -> bool {
@@ -175,18 +195,18 @@ pub trait Air {
     }
 }
 
-fn schedule(air: &impl Air) -> WhirParams<'static> {
+pub(crate) fn schedule(air: &impl Air) -> WhirParams<'static> {
     #[cfg(not(test))]
     let _ = air;
     #[cfg(test)]
     if air.small_test() {
         return WhirParams {
             log_degree: 14,
-            log_inv_rate: 4,
+            log_inv_rate: 8,
             folding_factors: &[4; 2],
             domain_shrink: &[2, 1],
             num_queries: &[4, 3],
-            grinding_bits_queries: &[4; 2],
+            grinding_bits_queries: &[16; 2],
             num_ood_samples: &[1],
             ..N26
         };
@@ -227,7 +247,7 @@ fn main_coins(t: &mut StageATranscript, main: Commitment) -> Result<Early> {
     table(t, 1, main);
     let [beta, gamma, rho] = challenges(t, b"main")?;
     Ok(Early {
-        bus: Lookup::new(beta, gamma),
+        bus: Lookup::new(&mut Native, beta, gamma),
         rho,
     })
 }
@@ -244,7 +264,7 @@ fn bind_quotient(t: &mut StageATranscript, q: &[Ef; QUOTIENT]) -> Result<[Ef; 2]
 fn second_bus(t: &mut StageATranscript, late: Commitment) -> Result<Lookup> {
     table(t, 3, late);
     let [beta, gamma] = challenges(t, b"late-1")?;
-    Ok(Lookup::new(beta, gamma))
+    Ok(Lookup::new(&mut Native, beta, gamma))
 }
 fn finish(
     t: &mut StageATranscript,
@@ -259,7 +279,7 @@ fn finish(
         point,
         bus,
         alpha,
-        public: super::public_words(public),
+        public: super::public_words(public).map(Ef::from_base),
     })
 }
 fn batch(t: &mut StageATranscript, open: &Openings) -> Result<(Ef, Digest)> {
@@ -313,7 +333,7 @@ pub fn verify(air: &impl Air, key: &Key, public: PublicInputs, proof: &[u8]) -> 
     let main = (input.digest()?, input.base()?);
     let early = main_coins(&mut t, main)?;
     let q = input.fields()?;
-    let point = Point::new(early, bind_quotient(&mut t, &q)?, &q);
+    let point = Point::new(&mut Native, early, bind_quotient(&mut t, &q)?, &q);
     let first = (input.digest()?, input.base()?);
     let bus = second_bus(&mut t, first)?;
     let second = (input.digest()?, input.base()?);
@@ -332,7 +352,7 @@ pub fn verify(air: &impl Air, key: &Key, public: PublicInputs, proof: &[u8]) -> 
         input.fields()?,
         input.fields()?,
     ];
-    if air.evaluate(&open, &relation) != claim {
+    if air.evaluate(&mut Native, &open, &relation) != claim {
         return Err(RvmError::Relation);
     }
     let (eta, context) = batch(&mut t, &open)?;

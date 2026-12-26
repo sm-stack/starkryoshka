@@ -568,6 +568,16 @@ impl Circuit {
             .find(|&row_log| Layout { row_log, ..l }.is_valid())?;
         self.complete(&l)
     }
+    /// Exact unpadded footprint, including the terminal transcript block.
+    /// The requested log is retained even if a resource limit is exceeded.
+    #[must_use]
+    pub fn required_layout(&self, row_log: usize) -> Layout {
+        let mut l = self.sizes();
+        l.row_log = row_log;
+        l.transcript += 1;
+        l.memory = (l.heap() + self.heap.len()).div_ceil(PORTS);
+        l
+    }
     /// Smallest block sizes.
     fn sizes(&self) -> Layout {
         let mut l = Layout {
