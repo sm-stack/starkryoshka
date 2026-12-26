@@ -1,19 +1,133 @@
-# Track 2: dedicated leanVM AIR, counted design note
+# Track 2 dedicated leanVM AIR · design v2
 
-Review ruling R2: Track 2 is a dedicated leanVM AIR shrunk by the RVM. This
-note counts its cost before any circuit is written. The operation counts are
-measured on the real Case A proof. The cell costs are a model, and every
-constant of the model is stated below.
+This is the protocol specification before implementation. The verifier
+accepts a Case A execution for a registered guest and checks **both**
+bytecode claims. The native oracle is `verify_aggregate`. Its reduction
+alone leaves the raised and deferred claims outstanding.
 
-## Decision
+The chain is `[leanVM AIR, bridge n24, shrink n20]`, innermost first.
+The bridge is a generic `ADAPTER_N24` program. The remaining path through
+`SHRINK_N20`, `CORE_SHRINK`, Stage B n18 and `registry/v2` uses the v2
+freeze manifest. The historical operation census below is useful for
+cross-checking instrumentation. It cannot select a height.
 
-| Question | Answer |
-|---|---|
-| Trace height | **n25** (2^19 rows × 64). Modelled at **496,749 rows**, 94.7% of 2^19. n24 would need 1.9× its 262,144 rows. |
-| Route to the core | **I-7 bridge.** An n25 proof does not fit the frozen `Layout::SHRINK_N20` blocks, under either schedule tried (measured). A generic n24 program verifies it instead, and that program's proof takes the generic path. |
-| `SHRINK_N20` | Direct shrink, measured with a minimal n25 AIR: 11,890 rows (4 rounds) or 12,201 rows (5 rounds) of 16,384. The total fits, but one block overflows in each: transcript 311 > 264 (4 rounds); ext folds 102 > 96 and equality 364 > 352 (5 rounds). |
-| Soundness | n25 PCS term **2^-133.51**, AIR algebra term **2^-159.83**, both ≤ 2^-131. Track 2 wrapper **128.758 bits** (≥ 128.5). |
-| Chain (I-5) | `[leanVM AIR, bridge n24, shrink n20]`, depth 3 |
+## Admission and statement
+
+For this key, the eight announced scalars in upstream order are
+`[18, 69915, 54276, 20476, 47896, 1444, 3662, 4]` with zero high
+limbs. They specify memory log, the six table sizes and the execution
+inverse rate log. Admit 23 bytecode variables, the layout derived by
+`build_layout` from those exact sizes, four leanXMSS claims, one
+leanSPHINCS claim and one DA root. The two lists are strictly sorted.
+The proof contains one deferred point of length 23, its value and
+exactly one execution proof. Require canonical digests, exact scalar
+counts, the prescribed query ladders and exhaustion of both cursors.
+Expand compressed paths into one complete authentication path per draw
+for the AIR. Repeated queries use the same root and position. Even
+disjoint paths occupy the same rows. This fixes the synthetic maximum
+without relying on a particular squeeze, nonce, proof length or sharing
+pattern.
+
+```text
+policy_id = digest(admitted shape, policy)
+vk = H(R_bc ‖ iv ‖ digest(admitted shape, policy))
+pvh = statement_digest(iv, claims, deferred)
+```
+
+Use separate versioned Poseidon2 domains for the policy and key. Encode
+integers as fixed-width unsigned words, prefix lists with their lengths,
+and pack arbitrary bytes injectively in chunks of at most seven bytes.
+Encode the four output lanes as canonical big-endian words (I-6).
+`R_bc` commits the fixed guest's encoded bytecode and `iv` is its original
+32-byte Keccak IV. At key generation check the guest encoding, derive
+both from the same words and pin them together. Policy includes the
+shape above, execution and bytecode opening parameters, AIR version,
+trace height, PCS schedule, wiring commitment and padding rules.
+
+The verifier derives the key from trusted parameters and compares its
+four words and zkVM id 3 with the statement. The bridge constrains this
+same check and the I-5 step. Neither the program nor the bridge accepts
+a replacement policy from the proof. The fixed wiring table specifies
+each row's operation, operand provenance, output, multiplicities, constants
+and active slots. Its root and first cell are verifier constants.
+Constrain the observed size limbs **in the sponge input** to the eight
+constants above. Constrain all offsets, list lengths, sorting, padding,
+query bits, nonce tests and hash transitions, including the equality of
+the recomputed statement digest to the public words. Extra active slots,
+free terminators and shorter transcripts are forbidden by the relation.
+The witness builder's admission check is only an early error. A proof
+for a different shape fails even if a different builder supplies it.
+
+## Commitment order
+
+After binding the description, trusted key, program and public words,
+the exact order for a dedicated key is
+
+```text
+main → β,γ,ρ → Q* → (z,w) → late-1 → β′,γ′ → late-2 → α
+```
+
+Each table message includes its root and first cell. Each message and
+draw has a distinct domain and fixed length. Main fixes all bits, carries,
+multiplicities and operand choices. The first lookup round checks main
+tuples including range and wiring information. The first late table
+contains that argument's partial sums and the evaluations at (z,w)
+used by the arithmetic circuit. The second lookup round checks tuples
+containing those late values. Its sums go in late-2. The verifier samples
+fresh row coordinates after α, checks the degree-eight zerocheck and
+binds all openings before drawing their batching coin. Use two disjoint
+dual WHIR openings with separate contexts bound to that transcript,
+one for (fixed, main) and one for (late-1, late-2). Four tables are
+authenticated even when a row of a particular table is unused.
+Generic and core keys retain their own transcripts.
+
+### Lifted arithmetic and quotient
+
+Write a word as a polynomial of bits in x and an extension element
+as three such words in y. A node with products and additive inputs L
+must satisfy over the integers
+
+```text
+Σ A_j B_j + L = C + Q_m m + Q_n n + 2R
+m = x^64 + x^4 + x^3 + x + 1
+n = y^3 + y + 1
+```
+
+Reduce by n first, then m. With input degrees at most (63,2), Q_n has
+shape 127 × 2 and Q_m has shape 63 × 3. Zero-pad K nodes to the same
+shape. Number nodes in fixed program order from zero and form each
+quotient sum with weights ρ^i. **Send all 443 extension coefficients
+in the clear**, Q_m then Q_n, increasing x within increasing y.
+Absorb the entire canonical encoding before either evaluation point is
+drawn. A quotient chosen in a late table would invalidate the polynomial
+identity test. At (z,w) the batched residual must equal
+`Q*_m(z,w) m(z) + Q*_n(z,w) n(w)`. Constrain the powers, operands,
+products and running total through the late tables, with both endpoints
+fixed. Generate β powers through 192 by multiplication from the sampled
+coin. Include the type and address in the compressed tuple.
+
+Range-check signed carries by offsetting by 4096 and looking up a
+13-bit integer. Split long sums into nodes of at most six products and
+sixteen linear terms. Reducing each monomial over Z and summing absolute
+multiplicities bounds one product's contribution to any coefficient
+by 257 × 5 = 1,285 (x and y separately). Thus even at the caps the
+reduced residual including the range-checked carry is bounded by
+`6·1285 + 16 + 1 + 8192 < p`. Its vanishing mod p implies integer
+vanishing, hence the correct binary field equation mod 2. The generator
+must check this bound at its actual maximum fan-in.
+
+## Sizing decision
+
+Run the witness generator on the real Case A fixture and synthetic
+maximum. Count source slots by provenance, all arithmetic nodes including
+splits, their fan-in histogram, constants, additive receives, wiring rows,
+range rows, hashes, input bits and path padding. Include the independent
+bytecode opening. Fixed and late columns share row indices with main.
+For worst-case rows U, choose n25 exactly when
+`100 U ≤ 85 · 2^19`. Otherwise choose n26 with b0 = 4 and require
+`U ≤ 2^20`. The old estimate of 496,749 rows (94.7%) fails the first
+test. Stop on an n26 RSS over 4.5 GB, a bridge outside ADAPTER_N24 or
+a Stage B proof of 40,000 bytes or more.
 
 ## Measured operation counts
 
@@ -56,101 +170,6 @@ constant label) and the final digest (6). One more in `build_layout` has a
 constant input. So 11 depend on the statement. The review's estimate was
 about 7.
 
-**Poseidon2.** 4,071 permutations. With the bytecode opening below this
-becomes 6,943. That agrees with the independent M4 dataflow estimate of
-6,952.
-
-## Blocks and their cells
-
-A row has 64 cells and 24 lookup terms. A block costs the larger of
-cells / 64 and lookups / 24 rows. `scripts/track2_sizing.py` holds the model.
-
-### GF(2^64) arithmetic, lifted
-
-A K value is committed as its 64 coefficient bits `c_i ∈ {0,1}`, read as an
-integer polynomial `C(x) = Σ c_i x^i`. A node `N = Σ_j A_j B_j + L` (a fused
-sum of products plus a linear form) is correct when, over `Z[x, y]`,
-
-```text
-Σ_j A_j · B_j + L = C + Q_m · m(x) + Q_n · n(y) + 2R
-m(x) = x^64 + x^4 + x^3 + x + 1,   n(y) = y^3 + y + 1
-```
-
-Here `C` holds the result bits (192 for E) and `R` the carries (192
-coefficients, range-checked to 10 bits with a LogUp table). The quotients
-`Q_m` and `Q_n` do not need range checks. The identity is checked in F_p at a
-random point `(z, w)`, after a random combination `ρ` over all nodes. So one
-batched quotient `Σ ρ^k Q_k`, committed late, replaces the per-node
-quotients, which would take 443 cells per E node.
-
-Sketch of why this is sound. Both sides have small integer coefficients
-except the quotients. Reducing by the monic `n` and then `m` over `Z` leaves
-a remainder of degree below (64, 3) whose coefficients are below `p`. If the
-F_p identity holds, that remainder is zero mod `p`, hence zero over `Z`. So
-`ΣA_jB_j + L ≡ C` mod `(2, m, n)`, which is the product in E.
-
-| Node | cells | lookups | rows |
-|---|---:|---:|---:|
-| E (bits + carries) | 384 | 192 | **8** (lookup-bound) |
-| K | 128 | 64 | **2.67** |
-
-The products' operands reach a node over the bus: two receives and one
-contribution per product, 3 lookups each.
-
-### Bit decomposition of inputs
-
-- Observed scalars (E) take 192 bits, 3 rows each.
-- Leaf words (K) take 64 bits, 1 row each.
-- A challenge is six sponge lanes truncated to 32 bits. Its 192 bits are the
-  low halves of the lanes. The high halves add 192 cells: 6 rows in all. The
-  sponge skips a lane equal to `p − 1`. The circuit constrains lanes to differ
-  from it instead. With 3,936 lanes per proof, that loses completeness with
-  probability about 2^-52.
-- Packing words into 48-bit Poseidon2 lanes is linear in the bits and costs
-  no cells.
-
-### Poseidon2
-
-This is the RVM's 3-row chip. Merkle nodes add an 8-cell multiplexer for the
-child order.
-
-### Keccak-f statement permutations
-
-Bits throughout. Per round: the 320 column parities (degree-5 XOR), the 1,600
-θ outputs and the 1,600 χ outputs, which keep every constraint at degree 8 or
-less. That is 24 × 3,520 cells = **1,320 rows** per permutation.
-
-### Batched binary-WHIR opening of the bytecode claims
-
-The reduction leaves two claims on the fixed 2^23-word bytecode: the raised
-one and the deferred one. A circuit batches them into one WHIR opening of
-the bytecode's fixed commitment at rate 2^-4. This opening has the shape of
-the stacked opening the counters measured: 23 variables (2^23 words), 64
-lanes, folds 6/4/4/4, queries 56/32/23/18. Its leaf words, 3,584 + 3,504 =
-7,088, match the measurement. So it is charged the measured "opening" phase.
-
-### Rows
-
-Output of `python3 scripts/track2_sizing.py`:
-
-| Block | execution | bytecode opening | Total |
-|---|---:|---:|---:|
-| E nodes | 320,496 | 76,296 | 396,792 |
-| K nodes | 10,600 | 10,600 | 21,200 |
-| inputs | 17,270 | 7,841 | 25,111 |
-| operand links | 11,464 | 2,692 | 14,156 |
-| Poseidon2 | 12,213 | 8,616 | 20,829 |
-| Keccak-f | 17,160 | 0 | 17,160 |
-| Merkle muxes | 239 | 239 | 477 |
-| range table | | | 1,024 |
-| **total** | | | **496,749** |
-
-**n24 vs n25.** 496,749 rows is 1.895 × 2^18 and 0.947 × 2^19. n25 it is,
-with 27,539 rows (5.3%) spare. If the margin is needed: nodes of at most two
-products have carries of 8 bits, and range-checking two carries per lookup
-against a 16-bit table cuts an E node to 6 rows. That saves 99,198 rows for a
-65,536-row table, a net gain of 33,662 rows.
-
 ## Shrink row count
 
 Each count is measured: the shrink circuit of a key, completed at 2^14 rows
@@ -170,11 +189,9 @@ The n25 rows were measured with an uncommitted schedule (`(true, 19)`,
 overflows the fold and equality blocks. Neither can change: `SHRINK_N20` is
 part of `Key::CORE_SHRINK`.
 
-The leanVM AIR's evaluation adds what the generic AIR adds over `Counter`
-(+1,458 rows at n24), so a direct shrink is ruled out. The **I-7 bridge**
-verifies the n25 proof in a generic n24 program instead. That program is about
-14,000 rows of its 262,144, so it fits easily. Its proof is an ordinary
-adapter proof for `SHRINK_N20`.
+The **I-7 bridge** must verify both dual openings in the generic n24
+program. Its block sizes must be measured on that program. The example
+below establishes the route only.
 `a_dedicated_air_bridges_through_a_generic_adapter` runs this path to
 `Key::CORE_SHRINK`, and `pipeline_from_a_dedicated_air` proves a dedicated
 n24 chain in production. That gives a Stage B proof of 39,776 bytes, under
@@ -182,45 +199,77 @@ n24 chain in production. That gives a Stage B proof of 39,776 bytes, under
 
 ## Soundness budget
 
-The two new terms, computed with `soundcalc` (`rvm.analyze_rvm_layer` on an
-n25 profile plus the dedicated-AIR terms):
+These are design bounds in the same algebraic and random-oracle model
+as I-4. The execution proof's own error is separate. The bytecode
+opening is part of the new link. Let F = p³, B = 2^192, h = n − 6,
+H = 2^h, T = 24H + 9, and N ≤ H the number of arithmetic nodes.
+For a w-bit Goldilocks work check use the exact inflation
+`I(w) = 1 + (2^w − 1)/p` over the ideal 2^-w probability.
 
-| Term | Bits | Composition |
-|---|---:|---|
-| A: n25 PCS and work, b0 = 5, folds [4;4], q[46,34,27,22], work [24,24,22,20] | **133.507** | the queries match each round's n24 error |
-| B: dedicated AIR algebra | **159.83** | LogUp with 192-degree bit tuples 2^-159.8; lifted identities (130 + 57,549 nodes)/\|F\| 2^-176.2; zerocheck with up to 532 constraints 2^-182.5 |
-| **Track 2 wrapper** = current wrapper (128.813) + A + B | **128.758** | the bridge is the n24 layer already in the wrapper |
+| Component | Upper bound or profile |
+|---|---|
+| n25 dual WHIR, twice | b0 = 5, folds [4,4,4,4], shrink [2,2,2,1], q [46,34,27,22], work [24,24,22,20] |
+| n26 dual WHIR, twice | b0 = 4, folds [4,4,4,4,4], shrink [2,2,2,2,1], q [58,39,30,24,21], work [24,24,22,20,20] |
+| Main to late-1 | 2·192·T / F for the β-power-192 tuples, rational identity and poles |
+| Late-1 to late-2 | 2·192·T / F for the independent β′,γ′ check |
+| Q* | (N − 1 + 130) / F for ρ batching then total degree 126 + 4 at (z,w) |
+| Constraint batch and zerocheck | (4096 + h + 8h) / F, cap 4096 constraints |
+| Opening batch and two terminal checks | (512 + 2(q_last + 2·residual_log + 128)) / F |
+| Bytecode | ε_bc below, including the two-claim batch |
 
-The quaternary trees need an even height, so b0 must be odd at n25. b0 = 3
-would need many more queries. b0 = 5 means a 2^30-element codeword, four
-times n24's, at an estimated 5–6 GB peak. That is an estimate, not a
-measurement.
+For each outer PCS use the exact WHIR JBR union with m = 6 and batch
+size two, including list, fold, OOD, shift and final terms. The bound
+is `ε_link = I(24) · (2 ε_PCS + Σ AIR terms) + ε_bc`. Conservatively
+substitute H for N. A nonzero reduced remainder survives batching only
+at a root of a degree ≤ N − 1 polynomial. Once Q* is fixed, a false
+identity has a nonzero polynomial of total degree ≤ 130. The second
+test depends on the commitment order above.
 
-## Prerequisites before writing the AIR
+### Bytecode opening
 
-1. **Late columns.** The evaluations at `(z, w)` and the batched quotient
-   depend on challenges drawn after `main`. They need AIR-defined columns in
-   a late table. The `aux` table has 25 unused columns, but the identity also
-   needs a lookup over late values, so it takes a second late round. This is
-   a proof-system extension for dedicated keys only. Generic keys and
-   `Key::CORE_SHRINK` would not change.
-2. **Wide tuples.** Bit fingerprints need β powers up to 192. The `Air`
-   trait receives 8 and must derive the rest.
-3. **n25 policy.** The schedule above, `MAX_ROW_LOG = 19`, and its soundcalc
-   entry.
-4. **Statement mapping.** The leanVM claims and IV must map to I-1:
-   `program_vkey` comes from the guest's IV, and `public_values_hash` must
-   commit to the claims, the DA root and the deferred claim. The 11
-   statement-dependent Keccak-f permutations bind these.
+Authenticate both claims at R_bc with one separate binary WHIR session.
+Bind the guest key, both points and both values before sampling their
+linear combination. Use the Case A novel basis and 64 initial lanes.
+The execution proof keeps the upstream query counts [56,32,23,18].
+The **new** opening uses [66,38,26,21] and 17 work bits at each level.
+On 23 variables the folds [6,4,4,4] give dimensions d = [23,17,13,9],
+inverse rate logs b = [4,7,10,13], leaving five variables. At each
+level set r = 2^-b, a = 4.5, L = a/√r, u = (9/8)√r. Use the
+`ExplicitBounds` linear error J(r,D) with m = 4 over B. Charge
 
-## What is measured and what is modelled
+```text
+ε_bc ≤ 128/B + Σ_i [
+    L_i² d_i / (2B)
+  + Σ_{s=1..k_i} (3 L_i / B + J(r_i, 2^(d_i−s)))
+  + I(17) · 2^-17 (u_i^q_i + 4096·128/B) ]
+```
 
-- **Measured:** every operation count, the node dataflow, the Keccak and
-  Poseidon2 counts, the bytecode opening's shape, all shrink row counts and
-  block fits, and the dedicated n24 pipeline.
-- **Modelled:** the cells per node, Keccak round, input and link; the
-  bytecode opening as a copy of the measured opening phase; the cost of the
-  leanVM AIR's evaluation in the bridge; the n25 RAM.
-- **The node count is the key risk.** It counts distinct values, so a
-  circuit that recomputed shared values would commit more of them. Each 1,000
-  extra E nodes cost 8,000 rows against the 27,539 spare.
+The list-pair term uses multilinear OOD degree d and covers the initial
+fixed root too. 4096 bounds every list and 128 bounds each shift batch
+degree. The first 128/B covers the linear combination and degree-two
+tail sumcheck. The resulting opening budget is 137.471 bits. As in I-4,
+Merkle binding and Fiat–Shamir are assumptions. Neither hashing costs
+nor honest-prover rejection probabilities count as algebraic error.
+
+### Five-layer union
+
+Add probabilities exactly before converting to bits. The generic n24
+layer occurs once, as the bridge.
+
+```text
+ε_chain = ε_link + ε_bridge24 + ε_shrink20 + ε_core19 + ε_StageB18
+```
+
+| Layer or sum | n25 route (bits) | n26 route (bits) |
+|---|---:|---:|
+| leanVM AIR including bytecode opening | 132.462 | 131.964 |
+| bridge n24 | 133.032 | 133.032 |
+| shrink n20 | 133.681 | 133.681 |
+| core n19 | 132.378 | 132.378 |
+| Stage B n18 | 129.086 | 129.086 |
+| **Union** | **128.702** | **128.659** |
+
+Both profiles meet the requested 128-bit link floor and the existing
+I-4 admission thresholds of 131 bits per added layer and 128.5 bits
+composed. The measured height selects the CI profile. These figures
+depend on enforcing the stated caps and schedules in the verifier.
