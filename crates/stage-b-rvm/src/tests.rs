@@ -326,3 +326,64 @@ fn functional_degree_is_pinned() -> Result {
     assert_eq!(degree, crate::FUNCTIONAL_DEGREE);
     Ok(())
 }
+
+fn statement_fixture(name: &str) -> Result<PublicInputs> {
+    let s = std::fs::read(fixture(name))?;
+    if s.len() != 65 || s[0] != ZkVmId::LeanVm as u8 {
+        return Err("statement fixture".into());
+    }
+    Ok(PublicInputs {
+        zkvm_id: ZkVmId::LeanVm,
+        program_vkey: s[1..33].try_into()?,
+        public_values_hash: s[33..65].try_into()?,
+    })
+}
+
+/// The tail of the chain, proved from scratch: the n20 shrink proof is
+/// verified by the core program, whose n19 proof is wrapped by Stage B BEEP
+/// n18 and checked by the native verifier. The core proof must equal its
+/// fixture byte for byte.
+#[test]
+#[ignore = "proves the core machine (about 20 s, 0.7 GB) and production Stage B"]
+fn pipeline_from_the_shrink_proof() -> Result {
+    use starkryoshka_rvm::{
+        layout::Layout,
+        recursion::{ProofReader, complete, shrink},
+    };
+    let program = std::fs::read(fixture("shrink_n20.program"))?;
+    let key = Key {
+        policy: Policy::SHRINK_N20,
+        layout: Layout::SHRINK_N20,
+        program: starkryoshka_transcript::poseidon2::decode(program.as_slice().try_into()?)
+            .ok_or("program digest")?,
+    };
+    let public = statement_fixture("shrink_n20.statement")?;
+    let bytes = std::fs::read(fixture("shrink_n20.bin"))?;
+    starkryoshka_rvm::verify(&key, public, &bytes)?;
+    let now = std::time::Instant::now();
+    let (outer, circuit) = shrink(&key, public, &mut ProofReader::new(&bytes))?;
+    let finished = complete(Policy::CORE_SHRINK_N19, circuit)?;
+    let core_key = Key {
+        policy: Policy::CORE_SHRINK_N19,
+        layout: finished.layout,
+        program: finished.program_digest(),
+    };
+    assert_eq!(core_key, Key::CORE_SHRINK);
+    assert_eq!(outer, statement_fixture("core_n19.statement")?);
+    let core = starkryoshka_rvm::prove(&core_key, outer, &finished.trace())?;
+    std::println!("core n19: {} bytes in {:?}", core.len(), now.elapsed());
+    assert_eq!(core, std::fs::read(fixture("core_n19.bin"))?);
+    let now = std::time::Instant::now();
+    let proved = prove(Params::PRODUCTION, &core_key, outer, &core)?;
+    std::println!(
+        "Stage B RVM: {} bytes in {:?}",
+        proved.bytes.len(),
+        now.elapsed()
+    );
+    let publics = verify(&Params::PRODUCTION, outer, &proved.bytes)?;
+    // The outer statement carries the adapter's zkVM and output through.
+    assert_eq!(outer.zkvm_id, ZkVmId::LeanVm);
+    assert_eq!(outer.public_values_hash, public.public_values_hash);
+    assert_eq!(publics, proved.publics);
+    Ok(())
+}

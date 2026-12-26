@@ -1324,24 +1324,33 @@ fn core_shrink_production_proof() {
     assert_eq!(verify(&key, public, &proof), Ok(()));
 }
 
-/// The statement of the core fixture: zkVM byte, program key and output
-/// hash, for outer layers that wrap `core_n19.bin` without this crate's
-/// test program. `RVM_WRITE_STATEMENT=1` rewrites it.
+/// The statements of the shrink and core fixtures (zkVM byte, program key,
+/// output hash) and the program digest of the shrink machine, for outer
+/// layers that continue the chain without this crate's test program.
+/// `RVM_WRITE_STATEMENT=1` rewrites them.
 #[test]
-fn core_statement_fixture() {
+fn chain_statement_fixtures() {
+    let shrink = ok(shrink_key(Policy::SHRINK_N20, &adapter_key()));
     let shrunk = ok(outer_statement(&adapter_key(), statement()));
-    let core = ok(outer_statement(
-        &ok(shrink_key(Policy::SHRINK_N20, &adapter_key())),
-        shrunk,
-    ));
-    let mut bytes = std::vec![core.zkvm_id as u8];
-    bytes.extend(core.program_vkey);
-    bytes.extend(core.public_values_hash);
-    let path = fixture("core_n19.statement");
-    if std::env::var_os("RVM_WRITE_STATEMENT").is_some() {
-        ok(std::fs::write(&path, &bytes));
+    let core = ok(outer_statement(&shrink, shrunk));
+    let encode_statement = |p: PublicInputs| {
+        let mut bytes = std::vec![p.zkvm_id as u8];
+        bytes.extend(p.program_vkey);
+        bytes.extend(p.public_values_hash);
+        bytes
+    };
+    let files = [
+        ("shrink_n20.statement", encode_statement(shrunk)),
+        ("shrink_n20.program", encode(shrink.program).to_vec()),
+        ("core_n19.statement", encode_statement(core)),
+    ];
+    for (name, bytes) in files {
+        let path = fixture(name);
+        if std::env::var_os("RVM_WRITE_STATEMENT").is_some() {
+            ok(std::fs::write(&path, &bytes));
+        }
+        assert_eq!(ok(std::fs::read(path)), bytes, "{name}");
     }
-    assert_eq!(ok(std::fs::read(path)), bytes);
 }
 
 #[test]
