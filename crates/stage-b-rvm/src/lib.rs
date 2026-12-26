@@ -8,17 +8,19 @@
 //! Stage B ([`starkryoshka_circuit_dsl::stage_b`]). Blocks of three query
 //! rows fold each opened leaf and evaluate its WHIR term.
 //!
-//! Public: every RVM challenge, the openings of both tables, the roots and
-//! the multilinear value of the final polynomial. The verifier evaluates the
-//! constraint polynomial of the machine at the openings natively. Every other
-//! prover value (zerocheck messages, WHIR sumcheck messages, the
-//! out-of-domain answer and the query answers) stays in the table: the RVM
-//! verifier is linear in them once the challenges are fixed, so the
-//! zerocheck chain is one linear claim and the WHIR chain is folded into the
-//! terminal claim. The table proves that the public values are the
-//! Fiat–Shamir transcript of a proof whose openings authenticate. All
-//! cross-row relations are linear claims, batched with the row openings into
-//! one BEEP functional.
+//! Public: the RVM challenges that enter an outer computation, the openings
+//! of the table, the roots and the multilinear value of the final
+//! polynomial. The verifier evaluates the constraint polynomial of the
+//! machine at the openings natively. Every other value stays in the table.
+//! The lookup argument (the quaternary GKR of [`starkryoshka_rvm::gkr`]) is
+//! verified by constraints, with its coins private except the five that
+//! select a lookup term and the last weight. The RVM verifier is linear in
+//! the WHIR sumcheck messages, the out-of-domain answer and the query answers
+//! once the challenges are fixed, so they fold into the terminal claim. The
+//! zerocheck is linear up to one product for each permutation. The table
+//! proves that the public values are the Fiat–Shamir transcript of a proof
+//! whose openings authenticate. All cross-row relations are linear claims,
+//! batched with the row openings into one BEEP functional.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "alloc")]
@@ -43,7 +45,7 @@ pub use trace::{Witness, build};
 pub use verifier::verify;
 
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_rvm::proof::{AUX_OPENINGS, MAIN_OPENINGS};
+use starkryoshka_rvm::{gkr::TERM_LOG, proof::MAIN_OPENINGS};
 
 /// RVM zerocheck rounds: the row variables of the core machine.
 pub const ZC: usize = 13;
@@ -52,7 +54,7 @@ pub const ZC_DEGREE: usize = 8;
 /// WHIR variables of the core machine.
 pub const N: usize = 19;
 /// Queries per WHIR round.
-pub const Q: [usize; 2] = [23, 18];
+pub const Q: [usize; 2] = [29, 21];
 /// Coefficients of the final polynomial.
 pub const FINAL: usize = 1 << (N - 10);
 /// Stage B zerocheck rounds over the row variables.
@@ -60,7 +62,7 @@ pub const ROUNDS: usize = layout::ROW_LOG;
 /// Stage B coefficients sent per round: all but the constant.
 pub const DEGREE: usize = 8;
 /// Largest power of the batching coin over the openings and all claims.
-pub const FUNCTIONAL_DEGREE: u64 = 4726;
+pub const FUNCTIONAL_DEGREE: u64 = 4903;
 /// Production BEEP schedule of this table: the domains of the frozen `2^17`
 /// schedule, one round-zero query fewer for eight more bits of work.
 pub const PRODUCTION: starkryoshka_beep::Params = starkryoshka_beep::Params {
@@ -68,6 +70,10 @@ pub const PRODUCTION: starkryoshka_beep::Params = starkryoshka_beep::Params {
     queries: [13, 10],
     work: [29, 21],
 };
+
+/// Length that the prover aims for: every proof stays below 40,000 bytes.
+/// The verifier does not depend on it.
+pub const TARGET_BYTES: usize = 39_999;
 
 /// Failures of the outer proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,28 +124,26 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// RVM challenges, openings and roots, published in the outer proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Publics {
-    /// Roots of `main`, `aux` and the round-one table.
-    pub roots: [[Fp; 4]; 3],
-    /// First values of `main` and `aux`.
-    pub first: [Fp; 2],
+    /// Roots of `main` and of the round-one table.
+    pub roots: [[Fp; 4]; 2],
+    /// First value of `main`.
+    pub first: Fp,
     /// Bus challenges.
     pub bus: [Ef; 2],
+    /// Coordinates of the lookup term at the end of the lookup argument.
+    pub term: [Ef; TERM_LOG],
+    /// Weight of the denominators at the end of the lookup argument.
+    pub lambda: Ef,
     /// Constraint batching coin.
     pub alpha: Ef,
-    /// Zerocheck row point.
-    pub rho: [Ef; ZC],
     /// Zerocheck coins.
     pub point: [Ef; ZC],
     /// Openings of `main`.
     pub main: [Ef; MAIN_OPENINGS],
-    /// Openings of `aux`.
-    pub aux: [Ef; AUX_OPENINGS],
     /// Opening batching coin.
     pub eta: Ef,
-    /// WHIR table and claim batching coins.
-    pub wa: Ef,
     /// WHIR claim batching coin.
-    pub wb: Ef,
+    pub beta: Ef,
     /// WHIR folding coins.
     pub coins: [Ef; N],
     /// Out-of-domain point of round one.
@@ -155,17 +159,16 @@ pub struct Publics {
 impl Default for Publics {
     fn default() -> Self {
         Self {
-            roots: [[Fp::ZERO; 4]; 3],
-            first: [Fp::ZERO; 2],
+            roots: [[Fp::ZERO; 4]; 2],
+            first: Fp::ZERO,
             bus: [Ef::ZERO; 2],
+            term: [Ef::ZERO; TERM_LOG],
+            lambda: Ef::ZERO,
             alpha: Ef::ZERO,
-            rho: [Ef::ZERO; ZC],
             point: [Ef::ZERO; ZC],
             main: [Ef::ZERO; MAIN_OPENINGS],
-            aux: [Ef::ZERO; AUX_OPENINGS],
             eta: Ef::ZERO,
-            wa: Ef::ZERO,
-            wb: Ef::ZERO,
+            beta: Ef::ZERO,
             coins: [Ef::ZERO; N],
             ood: Ef::ZERO,
             gamma0: Ef::ZERO,
@@ -177,26 +180,28 @@ impl Default for Publics {
 
 impl Publics {
     /// Extension elements on the wire.
-    pub const FIELDS: usize =
-        2 + 1 + ZC + ZC + MAIN_OPENINGS + AUX_OPENINGS + 3 + N + 1 + 1 + 1 + 1;
-    /// Encoded length: three roots, two base values and the extension elements.
-    pub const LEN: usize = 3 * 32 + 2 * 8 + 24 * Self::FIELDS;
+    pub const FIELDS: usize = 2 + TERM_LOG + 2 + ZC + MAIN_OPENINGS + 2 + N + 4;
+    /// Encoded length: two roots, one base value and the extension elements.
+    pub const LEN: usize = 2 * 32 + 8 + 24 * Self::FIELDS;
 
     fn visit(&mut self, mut f: impl FnMut(&mut Ef)) {
         self.bus.iter_mut().for_each(&mut f);
+        self.term.iter_mut().for_each(&mut f);
+        f(&mut self.lambda);
         f(&mut self.alpha);
-        self.rho.iter_mut().for_each(&mut f);
         self.point.iter_mut().for_each(&mut f);
         self.main.iter_mut().for_each(&mut f);
-        self.aux.iter_mut().for_each(&mut f);
-        for x in [&mut self.eta, &mut self.wa, &mut self.wb] {
+        f(&mut self.eta);
+        f(&mut self.beta);
+        self.coins.iter_mut().for_each(&mut f);
+        for x in [
+            &mut self.ood,
+            &mut self.gamma0,
+            &mut self.gamma1,
+            &mut self.v,
+        ] {
             f(x);
         }
-        self.coins.iter_mut().for_each(&mut f);
-        f(&mut self.ood);
-        f(&mut self.gamma0);
-        f(&mut self.gamma1);
-        f(&mut self.v);
     }
 
     /// Decode canonical bytes of length [`Self::LEN`].
@@ -208,14 +213,12 @@ impl Publics {
             return Err(Error::Encoding);
         }
         let mut p = Self::default();
-        let (roots, rest) = bytes.split_at(96);
+        let (roots, rest) = bytes.split_at(64);
         for (root, word) in p.roots.iter_mut().zip(roots.as_chunks::<32>().0) {
             *root = starkryoshka_transcript::poseidon2::decode(word).ok_or(Error::Encoding)?;
         }
-        let (first, rest) = rest.split_at(16);
-        for (x, word) in p.first.iter_mut().zip(first.as_chunks::<8>().0) {
-            *x = Fp::from_be_bytes(word).ok_or(Error::Encoding)?;
-        }
+        let (first, rest) = rest.split_first_chunk::<8>().ok_or(Error::Encoding)?;
+        p.first = Fp::from_be_bytes(first).ok_or(Error::Encoding)?;
         let mut words = rest.as_chunks::<24>().0.iter();
         let mut ok = true;
         p.visit(|x| match words.next().and_then(Ef::from_be_bytes) {
@@ -231,9 +234,7 @@ impl Publics {
         for root in &self.roots {
             out.extend(starkryoshka_transcript::poseidon2::encode(*root));
         }
-        for x in &self.first {
-            out.extend(x.to_be_bytes());
-        }
+        out.extend(self.first.to_be_bytes());
         let mut copy = *self;
         copy.visit(|x| out.extend(x.to_be_bytes()));
     }

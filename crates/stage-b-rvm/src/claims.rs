@@ -6,8 +6,8 @@
 //!
 //! Unlike the frozen Stage B, every rate lane of the transcript is claimed:
 //! public values, statement words and padding are pinned, and the private
-//! prover values are bound by the zerocheck claim, the answer copies and the
-//! terminal claim. Only the nonces and the final polynomial are otherwise
+//! prover values are bound by the lookup constraints, the zerocheck claim,
+//! the answer copies and the terminal claim. Only the nonces and the final polynomial are otherwise
 //! free, and the final polynomial is bound by its multilinear value. The
 //! padding of the last round-zero leaf block is claimed as well.
 #![allow(
@@ -15,17 +15,18 @@
     reason = "protocol notation: publics, coin, generator"
 )]
 use crate::{
-    FINAL, N, Publics, Q,
+    FINAL, N, Publics, Q, ZC,
     layout::{
-        A, ACC, B, DIGITS, FA, FB, LEAF_BLOCKS, LEAF_CAP, LEVELS, NDIGITS, NP, OUT, POW, REM, TERM,
-        Tree, VALUE, WIDTH, WORK, XC, XQ, block, omega,
+        A, ACC, B, CLAIM, CLAIM_IN, CLAIM_OUT, DIGITS, FA, FB, LAMBDA, LAYERS, LEAF_BLOCKS,
+        LEAF_CAP, LEVELS, NDIGITS, NEXT_COINS, NODES, NP, OUT, POW, PRODUCT, REM, RHO, TERM, Tree,
+        VALUE, WIDTH, WORK, XC, XQ, ZEROCHECK, block, layer_row, nodes, omega, round,
     },
     native::Replay,
     script::{Draw, Lane, Positions, RATE, Visit, walk},
 };
 pub use starkryoshka_circuit_dsl::stage_b::claims::{Pattern, Sink};
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_rvm::air::TRANSCRIPT_TAG;
+use starkryoshka_rvm::{air::TRANSCRIPT_TAG, gkr::TERM_LOG};
 
 struct Gen<'a, S> {
     sink: &'a mut S,
@@ -67,6 +68,14 @@ impl<S: Sink> Gen<'_, S> {
         self.w *= d.pow(len as u64);
         self.used += len as u64;
     }
+    /// Claim that two ranges of `len` lanes are equal.
+    fn copy(&mut self, len: usize, a: (usize, usize), b: (usize, usize)) {
+        let base = self.d;
+        for ((row, start), sign) in [(a, Ef::ONE), (b, -Ef::ONE)] {
+            self.term(row, Pattern::Powers { start, len, base }, sign);
+        }
+        self.skip(len);
+    }
     /// Close a copy claim over `len` lanes.
     fn skip(&mut self, len: usize) {
         self.sink.value(Ef::ZERO);
@@ -102,6 +111,57 @@ impl<S: Sink> Visit for Transcript<'_, '_, S> {
     }
 }
 
+/// Lane range of the first coin of round `j` of a layer.
+const fn coin(layer: usize, j: usize) -> (usize, usize) {
+    (3 * round(layer, j) + 2, OUT)
+}
+
+/// Lane range of draw `t` after the nodes of a layer.
+const fn after(layer: usize, t: usize) -> (usize, usize) {
+    (3 * (nodes(layer) + 1) + 2, OUT + 3 * t)
+}
+
+/// The copies of the lookup argument: every layer row against the
+/// transcript, and the coordinate of every round against the coin of the
+/// layer above that defines it.
+fn lookup(g: &mut Gen<'_, impl Sink>, sum: Ef) {
+    for layer in 0..=LAYERS {
+        let row = layer_row(layer);
+        for half in 0..2 {
+            let rate = 3 * (nodes(layer) + half);
+            g.copy(12, (row, NODES + 12 * half), (rate, 0));
+        }
+        g.copy(9, (row, NEXT_COINS), after(layer, 0));
+        if layer == 0 {
+            // `N + sum D = 0` for the top nodes.
+            g.lanes(row, CLAIM_IN, &[Fp::ZERO; 3]);
+            g.lanes(row, LAMBDA, &sum.0);
+        } else {
+            g.copy(3, (row, CLAIM_IN), (3 * nodes(layer) - 1, CLAIM));
+            g.copy(3, (row, LAMBDA), after(layer - 1, 2));
+        }
+        if layer < LAYERS {
+            let (next, _) = after(layer, 0);
+            g.copy(3, (row, CLAIM_OUT), (next, CLAIM));
+        }
+        for j in 0..2 * layer {
+            let from = if j < 2 {
+                after(layer - 1, j)
+            } else {
+                coin(layer - 1, j - 2)
+            };
+            g.copy(3, (3 * round(layer, j) - 1, RHO), from);
+        }
+    }
+    // The zerocheck runs at the row coordinates of the last point.
+    for j in 0..ZC {
+        for half in 0..2 {
+            let row = 3 * (ZEROCHECK + 2 * j + half) - 1;
+            g.copy(3, (row, RHO), coin(LAYERS, TERM_LOG - 2 + j));
+        }
+    }
+}
+
 fn eq_weights(point: &[Ef], i: usize) -> Ef {
     point
         .iter()
@@ -128,10 +188,10 @@ pub fn emit(
         used: 0,
     };
     // Every rate lane and every public draw of the transcript.
-    walk(&replay.statement, replay.values, p, &mut Transcript(&mut g));
+    walk(&replay.statement, replay.value, p, &mut Transcript(&mut g));
     g.lanes(0, 12, &[TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
     // Boundaries of the chain region.
-    let first = Tree::Aux.chain(0);
+    let first = Tree::Zero.chain(0);
     g.lanes(3 * first, 12, &LEAF_CAP);
     let start = [
         (A, Fp::from_u64(LEAF_BLOCKS[0] as u64 - 1)),
@@ -152,7 +212,13 @@ pub fn emit(
         g.term(row, Pattern::Triple(3 * (i % 4)), eq_weights(point, i));
     }
     g.close(p.v);
+    lookup(&mut g, replay.sum);
     // The zerocheck chain against the constraint polynomial.
+    g.term(layer_row(LAYERS), Pattern::Triple(CLAIM_OUT), replay.leaf);
+    for block in 0..2 * ZC {
+        let row = 3 * (ZEROCHECK + block) - 1;
+        g.term(row, Pattern::Triple(PRODUCT), -Ef::ONE);
+    }
     let private = |(b, t): (usize, usize)| (3 * b, Pattern::Triple(3 * t));
     for (at, coefs) in pos.zc.iter().zip(&replay.zc) {
         for (&at, &c) in at.iter().zip(coefs) {
@@ -210,15 +276,11 @@ pub fn emit(
                 g.close(Ef::ZERO);
                 continue;
             }
-            let trees: &[Tree] = if r == 0 {
-                &[Tree::Aux, Tree::Main]
-            } else {
-                &[Tree::One, Tree::One]
-            };
+            let tree = Tree::ALL[r];
+            let f = tree.chain(j);
             // Each fold row copies twelve-lane blocks of its chain: the whole
             // leaf in round zero, one half of it in round one.
-            for (h, &tree) in trees.iter().enumerate() {
-                let f = tree.chain(j);
+            for h in 0..=r {
                 let (len, first_block) = if r == 0 {
                     (WIDTH, 0)
                 } else {
@@ -234,40 +296,29 @@ pub fn emit(
                 g.skip(len);
             }
             if r == 0 {
-                for &tree in trees {
-                    let last = 3 * (tree.chain(j) + LEAF_BLOCKS[0] - 1);
-                    g.lanes(last, 8, &[Fp::ZERO; 4]);
-                }
+                g.lanes(3 * (f + LEAF_BLOCKS[0] - 1), 8, &[Fp::ZERO; 4]);
             }
-            let scale = if r == 0 { p.wa } else { Ef::ONE };
-            g.term(fq, Pattern::Triple(VALUE), Ef::ONE);
-            g.term(fq + 1, Pattern::Triple(VALUE), scale);
+            for h in 0..=r {
+                g.term(fq + h, Pattern::Triple(VALUE), Ef::ONE);
+            }
             let (row, pattern) = private(pos.answers[r][j]);
             g.term(row, pattern, -Ef::ONE);
             g.close(Ef::ZERO);
-            for h in 0..2 {
+            for h in 0..=r {
                 g.term(fq + h, Pattern::Unit(XC), Ef::ONE);
                 g.term(tq, Pattern::Unit(XQ), -Ef::ONE);
                 g.close(Ef::ZERO);
             }
-            let f = trees[0].chain(j);
             g.term(tq, Pattern::Unit(XQ), Ef::ONE);
-            g.term(
-                3 * (f + trees[0].len() - 1) + 2,
-                Pattern::Unit(ACC),
-                -Ef::ONE,
-            );
+            g.term(3 * (f + tree.len() - 1) + 2, Pattern::Unit(ACC), -Ef::ONE);
             g.close(Ef::ZERO);
             let (b, t) = pos.index[r][j];
             g.term(3 * b + 2, Pattern::Unit(OUT + 3 * t), Ef::ONE);
             g.term(tq, digits(NDIGITS), -Ef::ONE);
             g.close(Ef::ZERO);
-            let chains = if r == 0 { 2 } else { 1 };
-            for &tree in &trees[..chains] {
-                g.term(3 * tree.chain(j) + 2, Pattern::Unit(REM), Ef::ONE);
-                g.term(tq, digits(LEVELS[r]), -Ef::ONE);
-                g.close(Ef::ZERO);
-            }
+            g.term(3 * f + 2, Pattern::Unit(REM), Ef::ONE);
+            g.term(tq, digits(LEVELS[r]), -Ef::ONE);
+            g.close(Ef::ZERO);
         }
     }
     g.used

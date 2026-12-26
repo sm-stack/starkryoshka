@@ -6,9 +6,11 @@
 //! stay in the table enter linearly once the challenges are fixed, so the
 //! replay returns their coefficients:
 //!
-//! - zerocheck: each step adds `sum_k m_k (r^(k+1) - rho)` to a claim that
-//!   starts at zero, so the last claim is one linear form in the messages,
-//!   and it must equal the constraint polynomial;
+//! - lookup argument: only its public sum and the weight of its last claim
+//!   are native;
+//! - zerocheck: each step adds `sum_k m_k r^(k+1)` to the claim and takes
+//!   off `rho sum_k m_k`, a product that the table holds because `rho` is
+//!   private. The last claim must equal the constraint polynomial;
 //! - WHIR: each fold maps `(claim, h0, h2)` to `a claim + b h0 + e h2`, and
 //!   each mix adds `gamma^k` times an answer, so the final claim is an
 //!   affine form. The terminal identity becomes one linear claim on the term
@@ -22,8 +24,13 @@ use starkryoshka_rvm::{Key, air::PUBLIC_WORDS, proof::native};
 pub struct Replay {
     /// The statement message of the RVM transcript.
     pub statement: [Ef; 8 + PUBLIC_WORDS],
-    /// Direct values of `aux` and `main`, absorbed by the WHIR session.
-    pub values: (Ef, Ef),
+    /// Direct value of `main`, absorbed by the WHIR session.
+    pub value: Ef,
+    /// The public terms of the lookup argument.
+    pub sum: Ef,
+    /// Coefficient of the last claim of the lookup argument in the last
+    /// zerocheck claim.
+    pub leaf: Ef,
     /// Coefficient of each zerocheck message coefficient in the last claim.
     pub zc: [[Ef; ZC_DEGREE]; ZC],
     /// The constraint polynomial at the openings: the last zerocheck claim.
@@ -87,17 +94,20 @@ pub fn fold(r: Ef) -> [Ef; 3] {
 pub fn replay(key: &Key, words: &[Fp; PUBLIC_WORDS], p: &Publics) -> Result<Replay> {
     admissible(p)?;
     let statement = native::statement(key, words)?;
+    let sum = native::public_sum(key, words, p.bus)?;
     // Zerocheck: the coefficients of the last claim, and the constraint
     // polynomial it must equal.
     let mut zc = [[Ef::ZERO; ZC_DEGREE]; ZC];
-    for (row, (&r, &rho)) in zc.iter_mut().zip(p.point.iter().zip(&p.rho)) {
+    for (row, &r) in zc.iter_mut().zip(&p.point) {
         let mut power = Ef::ONE;
         for c in row {
             power *= r;
-            *c = power - rho;
+            *c = power;
         }
     }
-    let air = native::air(key, words, p.bus, p.alpha, &p.point, &p.main, &p.aux)?;
+    let air = native::air(
+        key, words, p.bus, p.alpha, &p.term, p.lambda, &p.point, &p.main,
+    )?;
     // WHIR: `suffix[i]` scales a term that enters before fold `i`.
     let mut suffix = [Ef::ONE; N + 1];
     for i in (0..N).rev() {
@@ -108,9 +118,8 @@ pub fn replay(key: &Key, words: &[Fp; PUBLIC_WORDS], p: &Publics) -> Result<Repl
         let [_, b, e] = fold(p.coins[i]);
         *c = [b * suffix[i + 1], e * suffix[i + 1]];
     }
-    let values = native::values(&p.main, &p.aux, p.eta);
-    let (aux_first, main_first) = (Ef::from_base(p.first[1]), Ef::from_base(p.first[0]));
-    let start = (values.0 + p.wa * values.1) * p.wb + aux_first + p.wa * main_first;
+    let value = native::value(&p.main, p.eta);
+    let start = value * p.beta + Ef::from_base(p.first);
     let mut answers = [[Ef::ZERO; Q[0]]; 2];
     let mut power = p.gamma0;
     let ood = power * suffix[5];
@@ -132,10 +141,12 @@ pub fn replay(key: &Key, words: &[Fp; PUBLIC_WORDS], p: &Publics) -> Result<Repl
     // native; the query terms and the private values are the claim.
     let zero: Ef = p.coins.iter().map(|&r| Ef::ONE - r).product();
     let projection = native::functional(&p.point, p.eta, &p.coins);
-    let terminal = suffix[0] * start - p.v * (zero + p.wb * projection + ood_term);
+    let terminal = suffix[0] * start - p.v * (zero + p.beta * projection + ood_term);
     Ok(Replay {
         statement,
-        values,
+        value,
+        sum,
+        leaf: native::leaf_weight(p.alpha),
         zc,
         air,
         sc,

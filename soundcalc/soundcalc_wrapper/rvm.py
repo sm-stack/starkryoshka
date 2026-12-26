@@ -4,7 +4,8 @@ Models the wrapper chain:
 1. Step 1 (Adapter RVM, extensible, n24): 64-col multiplexed AIR + LogUp bus, 2-tree 4-ary
    Poseidon2 WHIR.
 2. Intermediate shrink (n20): the same machine and program shape at 2^14 rows.
-3. Core shrink (immutable, n19): the same machine at 2^13 rows.
+3. Core shrink (immutable, n19): the same machine at 2^13 rows in one tree. A quaternary
+   LogUp-GKR replaces the auxiliary table; only Stage B verifies it.
 4. Immutable Stage B (n18): 1-tree Keccak-256 WHIR, verified by the immutable Tarn L1 contract.
 
 Permutation counts are exact. The Rust test `transcript_cost_is_exact` measures them on real proofs.
@@ -27,7 +28,13 @@ RVM_PUBLIC_TERMS = 9
 RVM_TUPLE_DEGREE = 7  # Largest power of beta in a bus tuple
 RVM_STATEMENT = 17  # Description, program digest and public words, one element each
 RVM_OPENINGS = 84  # Of the main table, batched by powers of eta
-RVM_AUX_OPENINGS = 42  # The others are zero
+RVM_AUX_OPENINGS = 42  # The others are zero, and a one-tree machine has none
+
+# One-tree machines (`crates/rvm/src/gkr.rs`): 32 leaves per row, four-way additions.
+RVM_GKR_TERM_LOG = 5
+RVM_GKR_DEGREE = 4  # Of a round message: a product of four denominators
+RVM_GKR_VALUES = 8  # Children of a node that end a layer
+RVM_ONE_TREE_CONSTRAINTS = 69  # 68 chip powers and the claim of the lookup argument
 
 STAGE_B_N18_ROWS = 4096
 STAGE_B_N18_COLS = 64
@@ -82,21 +89,21 @@ SHRINK_N20 = RvmLayerSpec(
     ),
 )
 
-# Immutable core shrink (n19 = 8,192 x 64). Rate 2^-10 with two 32-wide folds hashes a
-# quarter of the leaves of rate 2^-11 with three 16-wide folds. The queries balance the
-# rounds, so that the exact permutation count fits Stage B; the light work keeps proving fast.
+# Immutable core shrink (n19 = 8,192 x 64) in one tree. Without the auxiliary tree the exact
+# permutation count fits Stage B at rate 2^-8, a quarter of the encoding of rate 2^-10. The
+# queries balance the rounds and the light work keeps proving fast.
 CORE_SHRINK_N19 = RvmLayerSpec(
     name="rvm_core_shrink_n19",
     row_log=13,
-    trees_r0=2,
+    trees_r0=1,
     profile=Profile(
         log_degree=19,
-        log_inv_rate=10,
-        explicit_m=4,
+        log_inv_rate=8,
+        explicit_m=8,
         folding_factors=[5, 5],
         domain_shrink=[2, 1],
-        num_queries=[23, 18],
-        grinding_bits_queries=[22, 20],
+        num_queries=[29, 21],
+        grinding_bits_queries=[20, 20],
         hash_size_bits=256,
         insecure_test_only=False,
     ),
@@ -128,6 +135,23 @@ STAGE_B_N18_GPU = Profile(
 )
 
 
+def gkr_layers(spec: RvmLayerSpec) -> int:
+    """Layers of the lookup argument below its top four nodes."""
+    variables = spec.row_log + RVM_GKR_TERM_LOG
+    if spec.trees_r0 != 1 or variables % 2:
+        raise ValueError("a quaternary lookup argument needs one tree and an even height")
+    return variables // 2 - 1
+
+
+def gkr_error(spec: RvmLayerSpec) -> Fraction:
+    """Layer i has 2 i rounds. A false claim survives a round with probability at most
+    degree / |F|. False children survive the random node and the weight of the denominators
+    with probability at most 3 / |F|, the total degree of the next claim."""
+    layers = gkr_layers(spec)
+    rounds = layers * (layers + 1)
+    return Fraction(RVM_GKR_DEGREE * rounds + 3 * (layers + 1), GOLDILOCKS3.F)
+
+
 def transcript_permutations(spec: RvmLayerSpec) -> int:
     """Permutations of the verifier's transcript, without the constant protocol description."""
     p = spec.profile
@@ -140,11 +164,17 @@ def transcript_permutations(spec: RvmLayerSpec) -> int:
         """Empty blocks for draws past the four that follow every message."""
         return -(-draws // 4) - 1
 
-    # Statement, two roots, zerocheck and openings.
-    piop = blocks(RVM_STATEMENT) + 2 + extra(1 + spec.row_log) + spec.row_log * blocks(RVM_DEGREE)
-    piop += blocks(RVM_OPENINGS) + blocks(RVM_AUX_OPENINGS)
+    # Statement, roots, lookup argument or auxiliary openings, zerocheck and openings.
+    piop = blocks(RVM_STATEMENT) + spec.trees_r0 + spec.row_log * blocks(RVM_DEGREE)
+    piop += blocks(RVM_OPENINGS)
+    if spec.trees_r0 == 1:
+        layers = gkr_layers(spec)
+        piop += layers * (layers + 1) * blocks(RVM_GKR_DEGREE)
+        piop += (layers + 1) * blocks(RVM_GKR_VALUES)
+    else:
+        piop += extra(1 + spec.row_log) + blocks(RVM_AUX_OPENINGS)
     # Claimed values, folds, roots with their samples, final polynomial.
-    whir = 2 + n + 2 * (rounds - 1) + blocks(1 << (n - sum(p.folding_factors)))
+    whir = spec.trees_r0 + n + 2 * (rounds - 1) + blocks(1 << (n - sum(p.folding_factors)))
     # Work, positions and answers.
     whir += sum(1 + extra(1 + q) + blocks(q) for q in p.num_queries)
     return piop + whir
@@ -194,12 +224,15 @@ def analyze_rvm_layer(spec: RvmLayerSpec) -> Analysis:
             raise ValueError("algebraic 4-ary Merkle height must be even")
         dom -= sh
 
-    # Both tables are opened together, so round zero pays for their batching.
+    # All tables are opened together, so round zero pays for their batching.
     a = analyze(p, batch_size=spec.trees_r0, row_log=spec.row_log, algebraic=True)
+    one_tree = spec.trees_r0 == 1
+    constraints = RVM_ONE_TREE_CONSTRAINTS if one_tree else RVM_CONSTRAINTS
     zc = Fraction(
-        (RVM_CONSTRAINTS - 1) + spec.row_log + RVM_DEGREE * spec.row_log,
+        (constraints - 1) + spec.row_log + RVM_DEGREE * spec.row_log,
         GOLDILOCKS3.F,
     )
+    gkr = gkr_error(spec) if one_tree else Fraction(0)
     # A false multiset equation has at most `terms` poles gamma = T(beta).
     # Clearing them leaves a nonzero polynomial of that many factors, each of
     # total degree at most the tuple degree. The poles are excluded as well.
@@ -208,11 +241,12 @@ def analyze_rvm_layer(spec: RvmLayerSpec) -> Analysis:
     terminal = Fraction(
         p.num_queries[-1] + 2 * a.whir.log_degrees[-1] + RVM_OPENINGS, GOLDILOCKS3.F
     )
-    base_union = a.union - sum(a.piop.values()) + zc + logup + terminal
+    base_union = a.union - sum(a.piop.values()) + zc + logup + gkr + terminal
     work = base_union * Fraction((1 << max(p.grinding_bits_queries)) - 1, P)
     piop = {
         "RVM-Zerocheck": zc,
         "RVM-LogUp": logup,
+        **({"RVM-GKR": gkr} if one_tree else {}),
         "Terminal": terminal,
         "Work": work,
     }

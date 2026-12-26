@@ -2,7 +2,7 @@
 //!
 //! Wire format: BEEP root, the published RVM values ([`Publics::LEN`]), the
 //! BEEP row answers at the round-zero out-of-domain points, twelve zerocheck
-//! messages of eight coefficients, 89 openings and the BEEP opening of one
+//! messages of eight coefficients, 90 openings and the BEEP opening of one
 //! batched functional.
 #![allow(
     clippy::many_single_char_names,
@@ -63,7 +63,7 @@ impl Outer {
         let context = KH::hash(
             Domain::Init,
             &[
-                b"starkryoshka/stage-b-rvm/v1/beep",
+                b"starkryoshka/stage-b-rvm/v2/beep",
                 &statement,
                 schedule.as_flattened(),
                 &queries,

@@ -19,7 +19,7 @@ use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_circuit_dsl::stage_b::air::U;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::{LEAF, NODE, node};
-use starkryoshka_transcript::poseidon2::{Digest, encode};
+use starkryoshka_transcript::poseidon2::{Digest, StageATranscript, encode};
 use starkryoshka_whir::WhirParams;
 
 use crate::{
@@ -214,6 +214,117 @@ fn false_statements_do_not_prove() {
     bad.main[at] += Fp::ONE;
     let proof = ok(run(&key, statement(), &bad, false));
     assert_eq!(verify(&key, statement(), &proof), Err(RvmError::Relation));
+}
+
+/// The sample on a one-tree machine, the kind of the core.
+fn one_tree() -> (Key, Trace) {
+    let f = some(sample().finish(9));
+    let key = Key {
+        policy: Policy::insecure_one_tree_test_only(9),
+        ..insecure_key(&f)
+    };
+    (key, f.trace())
+}
+
+#[test]
+fn one_tree_end_to_end() {
+    let (key, trace) = one_tree();
+    let proof = ok(prove(&key, statement(), &trace));
+    assert_eq!(verify(&key, statement(), &proof), Ok(()));
+    let mut other = statement();
+    other.public_values_hash[31] ^= 1;
+    assert!(verify(&key, other, &proof).is_err());
+    let mut other = key;
+    other.program[3] += Fp::ONE;
+    assert!(verify(&other, statement(), &proof).is_err());
+    // The two machines of the same size are different.
+    let mut other = key;
+    other.policy = Policy::insecure_test_only(9);
+    assert_ne!(ok(other.description()), ok(key.description()));
+    assert!(verify(&other, statement(), &proof).is_err());
+    for i in (0..proof.len()).step_by(41) {
+        let mut bad = proof.clone();
+        bad[i] ^= 1;
+        assert!(verify(&key, statement(), &bad).is_err(), "byte {i}");
+    }
+    assert!(verify(&key, statement(), &proof[..proof.len() - 1]).is_err());
+    let mut long = proof;
+    long.push(0);
+    assert!(verify(&key, statement(), &long).is_err());
+    // An even number of row variables does not fill quaternary layers, and
+    // the recursion program verifies two-tree machines only.
+    let f = finished();
+    let even = Key {
+        policy: Policy::insecure_one_tree_test_only(8),
+        ..insecure_key(&f)
+    };
+    assert_eq!(
+        prove(&even, statement(), &f.trace()),
+        Err(RvmError::Statement)
+    );
+    assert!(shrink(&key, statement(), &mut ProofReader::blank()).is_err());
+}
+
+/// The cheating prover adjusts the top nodes so that their sum is right.
+#[test]
+fn one_tree_rejects_false_statements() {
+    let (key, trace) = one_tree();
+    let mut public = statement();
+    public.public_values_hash[31] ^= 1;
+    assert_eq!(prove(&key, public, &trace), Err(RvmError::Relation));
+    let proof = ok(run(&key, public, &trace, false));
+    assert_eq!(verify(&key, public, &proof), Err(RvmError::Relation));
+    let l = trace.layout;
+    // A wrong read, a wrong count of reads, and a row that breaks only a chip:
+    // the last lane of an idle permutation.
+    for (row, col) in [
+        (l.gates_start(), 0),
+        (l.memory_start(), crate::layout::ctl::ADDRESS),
+        (0, crate::layout::p2::F1),
+    ] {
+        let mut bad = trace.clone();
+        bad.main[slot(row, col, l.row_log)] += Fp::ONE;
+        assert_eq!(prove(&key, statement(), &bad), Err(RvmError::Relation));
+        let proof = ok(run(&key, statement(), &bad, false));
+        assert_eq!(
+            verify(&key, statement(), &proof),
+            Err(RvmError::Relation),
+            "({row}, {col})"
+        );
+    }
+}
+
+/// The reduction returns the multilinear extension of the leaves.
+#[test]
+fn gkr_ends_at_the_leaves() {
+    use crate::gkr::{self, LEAVES};
+    let row_log = 3;
+    let mut leaves: Vec<[Ef; 2]> = (0..LEAVES as u64 * 8)
+        .map(|i| [ext(3 * i), ext(7 * i + 1)])
+        .collect();
+    let sum: Ef = leaves.iter().map(|&[n, d]| n * some(d.inv())).sum();
+    let prove = |leaves: &[[Ef; 2]], public: Ef, honest: bool| {
+        let mut t = StageATranscript::new([Fp::ZERO; 4]);
+        let mut out = Vec::new();
+        gkr::prove(&mut t, &mut out, leaves.to_vec(), row_log, public, honest)
+    };
+    assert_eq!(
+        prove(&leaves, sum, true).err(),
+        Some(RvmError::Relation),
+        "the public terms enter with a plus"
+    );
+    let leaf = ok(prove(&leaves, Ef::ZERO - sum, true));
+    let point: Vec<Ef> = leaf.term.into_iter().chain(leaf.row).take(8).collect();
+    let extension = |leaves: &[[Ef; 2]]| -> Ef {
+        let mut v: Vec<Ef> = leaves.iter().map(|&[n, d]| n + leaf.lambda * d).collect();
+        for &x in &point {
+            v = v.chunks(2).map(|p| p[0] + x * (p[1] - p[0])).collect();
+        }
+        v[0]
+    };
+    assert_eq!(extension(&leaves), leaf.claim);
+    leaves[77][1] += Ef::ONE;
+    assert_ne!(extension(&leaves), leaf.claim);
 }
 
 #[test]
@@ -1181,6 +1292,23 @@ fn transcript_permutations(policy: Policy) -> usize {
     let folds: usize = p.folding_factors.iter().map(|&k| usize::from(k)).sum();
     let queries = p.num_queries.iter().map(|&q| usize::from(q));
     let rounds = p.folding_factors.len();
+    if policy.one_tree() {
+        // Statement, root, layers of the lookup argument (the coin of the
+        // constraints follows the last), zerocheck, openings. One claimed
+        // value, then as below.
+        let layers = ok(crate::gkr::layers(rows));
+        let gkr = 2 + (1..=layers).map(|i| 2 * i + 2).sum::<usize>();
+        return blocks(8 + PUBLIC_WORDS)
+            + 1
+            + gkr
+            + rows * blocks(DEGREE)
+            + blocks(MAIN_OPENINGS)
+            + 1
+            + n
+            + 2 * (rounds - 1)
+            + blocks(1 << (n - folds))
+            + queries.map(|q| 1 + extra(1 + q) + blocks(q)).sum::<usize>();
+    }
     // Statement, two roots, zerocheck and openings.
     blocks(8 + PUBLIC_WORDS) + 2 + extra(1 + rows) + rows * blocks(DEGREE)
         + blocks(MAIN_OPENINGS) + blocks(AUX_OPENINGS)
@@ -1215,11 +1343,20 @@ fn transcript_cost_is_exact() {
         let (_, circuit) = ok(shrink(&key, statement(), &mut reader));
         assert_eq!(circuit.blocks.len() as u64, native);
     }
+    let (key, trace) = one_tree();
+    let proof = ok(prove(&key, statement(), &trace));
+    let before = count();
+    assert!(key.description().is_ok());
+    let description = count() - before;
+    let before = count();
+    assert_eq!(verify(&key, statement(), &proof), Ok(()));
+    let native = count() - before - description;
+    assert_eq!(native, transcript_permutations(key.policy) as u64);
     // `soundcalc/tests/test_rvm.py` pins the same counts.
     for (policy, count) in [
         (Policy::ADAPTER_N24, 254),
         (Policy::SHRINK_N20, 199),
-        (Policy::CORE_SHRINK_N19, 241),
+        (Policy::CORE_SHRINK_N19, 321),
     ] {
         assert_eq!(transcript_permutations(policy), count);
     }
@@ -1307,7 +1444,7 @@ fn production_chain_verifies() {
     assert_eq!(verify(&inner.key, inner.public, &inner.bytes), Ok(()));
 }
 
-/// Hashes two evaluation domains of `2^29` elements.
+/// Hashes one evaluation domain of `2^27` elements.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -1373,6 +1510,7 @@ fn regenerate_production_chain() {
 /// Prove one layer of the production chain and compare it with its fixture.
 /// `RVM_LAYER` is 0 for the adapter, 1 for the shrink and 2 for the core.
 /// Run it alone under `/usr/bin/time -l` for the peak memory.
+/// `RVM_WRITE_LAYER=1` replaces the fixture.
 #[test]
 #[ignore = "a measurement tool"]
 fn measure_layer() {
@@ -1388,6 +1526,9 @@ fn measure_layer() {
     }
     let proof = timed_proof(&key, public, &trace);
     assert_eq!(verify(&key, public, &proof), Ok(()));
+    if std::env::var_os("RVM_WRITE_LAYER").is_some() {
+        ok(std::fs::write(fixture(FIXTURES[layer]), &proof));
+    }
     let same = ok(std::fs::read(fixture(FIXTURES[layer]))) == proof;
     std::println!("identical to the fixture: {same}");
 }

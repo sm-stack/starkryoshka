@@ -7,7 +7,7 @@ from soundcalc_wrapper import rvm
 from soundcalc_wrapper.profiles import LIMIT
 
 
-@pytest.mark.parametrize(("gpu", "wrapper", "e2e"), [(False, 128.84, 128.31), (True, 128.50, 128.06)])
+@pytest.mark.parametrize(("gpu", "wrapper", "e2e"), [(False, 128.86, 128.32), (True, 128.51, 128.07)])
 def test_chain_is_128_bit_secure(gpu, wrapper, e2e):
     chain = rvm.compose_rvm(gpu=gpu)
     assert len(chain.layers) == 3
@@ -24,7 +24,7 @@ def test_chain_is_128_bit_secure(gpu, wrapper, e2e):
     [
         (rvm.STEP1_ADAPTER_N24, 254, 2941),
         (rvm.SHRINK_N20, 199, 1437),
-        (rvm.CORE_SHRINK_N19, 241, 1032),
+        (rvm.CORE_SHRINK_N19, 321, 784),
     ],
 )
 def test_verifier_permutations(spec, transcript, merkle):
@@ -35,8 +35,8 @@ def test_verifier_permutations(spec, transcript, merkle):
 
 def test_core_shrink_fits_stage_b():
     chain = rvm.compose_rvm()
-    assert chain.stage_b_permutations == 1273
-    assert chain.stage_b_rows == 3905 <= rvm.STAGE_B_N18_ROWS
+    assert chain.stage_b_permutations == 1105
+    assert chain.stage_b_rows == 3419 <= rvm.STAGE_B_N18_ROWS
 
 
 def test_first_core_schedule_overflows_stage_b():
@@ -51,16 +51,25 @@ def test_first_core_schedule_overflows_stage_b():
         num_queries=[23, 18, 15],
         grinding_bits_queries=[26, 24, 22],
     )
-    draft = replace(rvm.CORE_SHRINK_N19, profile=profile)
+    draft = replace(rvm.CORE_SHRINK_N19, profile=profile, trees_r0=2)
     assert rvm.transcript_permutations(draft) == 155
     assert rvm.stage_b_rows(draft) > rvm.STAGE_B_N18_ROWS
 
 
 def test_two_tree_rate_2_8_core_overflows_stage_b():
     # Rate 2^-8 needs one tree: with the auxiliary tree its Merkle paths exceed Stage B.
-    profile = replace(rvm.CORE_SHRINK_N19.profile, log_inv_rate=8, explicit_m=8,
-                      num_queries=[29, 21], grinding_bits_queries=[20, 20])
-    assert rvm.stage_b_rows(replace(rvm.CORE_SHRINK_N19, profile=profile)) > rvm.STAGE_B_N18_ROWS
+    assert rvm.stage_b_rows(replace(rvm.CORE_SHRINK_N19, trees_r0=2)) > rvm.STAGE_B_N18_ROWS
+
+
+def test_the_lookup_argument_is_charged_in_one_tree_machines_only():
+    core = rvm.analyze_rvm_layer(rvm.CORE_SHRINK_N19)
+    assert rvm.gkr_layers(rvm.CORE_SHRINK_N19) == 8
+    # 72 rounds of degree four and nine moves to a random child.
+    assert core.piop["RVM-GKR"] == rvm.Fraction(72 * 4 + 9 * 3, rvm.GOLDILOCKS3.F)
+    assert "RVM-GKR" not in rvm.analyze_rvm_layer(rvm.SHRINK_N20).piop
+    # The binary height of the quaternary tree must be even.
+    with pytest.raises(ValueError, match="even height"):
+        rvm.gkr_layers(replace(rvm.SHRINK_N20, trees_r0=1))
 
 
 @pytest.mark.parametrize("folds", [[6, 6], [5, 4, 4]])

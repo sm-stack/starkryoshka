@@ -63,5 +63,5 @@ def test_chain_with_stage_b_rvm_is_128_bit_secure():
     total = sum(a.union for a in chain.layers) + chain.stage_b.union
     assert chain.wrapper_union == total
     assert chain.wrapper_union < chain.e2e_union_with_130b_inner <= LIMIT
-    assert round(chain.wrapper_bits, 3) == 128.797
-    assert round(chain.e2e_bits, 3) == 128.276
+    assert round(chain.wrapper_bits, 3) == 128.813
+    assert round(chain.e2e_bits, 3) == 128.287

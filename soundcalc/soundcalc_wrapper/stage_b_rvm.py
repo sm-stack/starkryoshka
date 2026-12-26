@@ -15,9 +15,10 @@ The table uses its own query schedule (`PRODUCTION` in crates/stage-b-rvm):
 13 round-0 queries with 29 bits of work instead of 14 with 21. The list
 bound depends on the codes and agreements only, so it is unchanged.
 
-Public values are the RVM challenges, openings, roots and the final value
-`v`. The zerocheck chain and the WHIR chain are linear claims on the table
-(`FUNCTIONAL_DEGREE` counts their powers of the batching coin).
+Public values are the RVM challenges that the outer verifier computes with,
+openings, roots and the final value `v`. The lookup argument is verified by
+constraints of the table. The zerocheck chain and the WHIR chain are linear
+claims on it (`FUNCTIONAL_DEGREE` counts their powers of the batching coin).
 """
 
 import math
@@ -30,14 +31,14 @@ from .profiles import LIMIT
 
 ROW_LOG = 12
 FOLD0 = 6
-AIR_CONSTRAINTS = 258
+AIR_CONSTRAINTS = 260
 AIR_DEGREE = 8
-OPENINGS = 64 + 20 + 5
-FUNCTIONAL_DEGREE = 4726  # `FUNCTIONAL_DEGREE` in crates/stage-b-rvm, pinned by a test
+OPENINGS = 64 + 20 + 6
+FUNCTIONAL_DEGREE = 4903  # `FUNCTIONAL_DEGREE` in crates/stage-b-rvm, pinned by a test
 QUERIES = (13, 10)  # `PRODUCTION` in crates/stage-b-rvm
 WORK = (29, 21)
-USED_ROWS = 3948
-PERMUTATIONS = 1273
+USED_ROWS = 3471
+PERMUTATIONS = 1105
 
 
 def beep_terms(fold0, piop, queries=None, work=None):

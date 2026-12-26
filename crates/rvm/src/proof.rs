@@ -1,4 +1,6 @@
-//! Proof system: two committed tables, one zerocheck, one WHIR opening.
+//! Proof system: one or two committed tables, one zerocheck, one WHIR opening.
+//!
+//! A two-tree machine, which the recursion program can verify:
 //!
 //! 0. Absorb the statement: the digest of [`Key::description`], the program
 //!    digest and the nine public words, one element each.
@@ -6,6 +8,10 @@
 //! 2. Commit `aux`. Draw `alpha` and the zerocheck point.
 //! 3. Run the zerocheck and send all openings at its point.
 //! 4. Batch the openings with `eta` and open both tables together.
+//!
+//! The one-tree core, which only Stage B verifies, has no `aux`. After step 1
+//! it reduces the lookup argument with [`crate::gkr`] to a claim on the terms
+//! at a random row, draws `alpha` and runs the zerocheck at that row.
 
 use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_field::{Ef, Fp};
@@ -17,9 +23,14 @@ use starkryoshka_transcript::{
 use starkryoshka_whir::{StageA, WhirParams, WhirVerifier, WrapMode};
 
 use crate::{
-    air::{Native, PUBLIC_WORDS, Relation, Row, TRANSCRIPT_TAG, evaluate, lift},
+    air::{
+        Batch, CHIP_CONSTRAINTS, Native, PUBLIC_WORDS, Relation, Row, TRANSCRIPT_TAG, evaluate,
+        evaluate_one_tree, lift,
+    },
+    gkr::{self, LEAVES},
     layout::{
-        COL_LOG, COLS, DEGREE, INV, Layout, MAX_ROW_LOG, NEXT_COLS, PAIRS, selectors_at_point,
+        COL_LOG, COLS, DEGREE, INV, Layout, MAX_ROW_LOG, NEXT_COLS, PAIRS, TERMS,
+        selectors_at_point,
     },
 };
 
@@ -58,30 +69,34 @@ impl From<TranscriptError> for RvmError {
     }
 }
 
-type Result<T> = core::result::Result<T, RvmError>;
+pub(crate) type Result<T> = core::result::Result<T, RvmError>;
 
 /// Trace height and commitment schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     row_log: usize,
     production: bool,
+    one_tree: bool,
 }
 
 impl Policy {
-    /// Core shrink machine, `2^13` rows.
+    /// Core shrink machine, `2^13` rows in one tree.
     pub const CORE_SHRINK_N19: Self = Self {
         row_log: 13,
         production: true,
+        one_tree: true,
     };
     /// Shrink machine between the adapter and the core, `2^14` rows.
     pub const SHRINK_N20: Self = Self {
         row_log: 14,
         production: true,
+        one_tree: false,
     };
     /// Adapter machine, `2^18` rows.
     pub const ADAPTER_N24: Self = Self {
         row_log: 18,
         production: true,
+        one_tree: false,
     };
     /// A schedule with a handful of queries. It has no security.
     #[cfg(any(test, feature = "test-vectors"))]
@@ -90,7 +105,24 @@ impl Policy {
         Self {
             row_log,
             production: false,
+            one_tree: false,
         }
+    }
+    /// The same schedule with one tree, for odd `row_log`. It has no security.
+    #[cfg(any(test, feature = "test-vectors"))]
+    #[must_use]
+    pub const fn insecure_one_tree_test_only(row_log: usize) -> Self {
+        Self {
+            row_log,
+            production: false,
+            one_tree: true,
+        }
+    }
+    /// Whether the machine has no `aux` table. The recursion program verifies
+    /// two-tree machines only.
+    #[must_use]
+    pub const fn one_tree(self) -> bool {
+        self.one_tree
     }
     /// Logarithm of the trace height.
     #[must_use]
@@ -111,7 +143,7 @@ impl Policy {
         );
         let (log_inv_rate, folds, shrink, queries, work): Schedule =
             match (self.production, self.row_log) {
-                (true, 13) => (10, &[5, 5], &[2, 1], &[23, 18], &[22, 20]),
+                (true, 13) => (8, &[5, 5], &[2, 1], &[29, 21], &[20, 20]),
                 (true, 14) => (8, &[4; 3], &[2, 2, 1], &[29, 23, 20], &[24, 22, 20]),
                 (true, 18) => (
                     4,
@@ -141,7 +173,7 @@ impl Policy {
             num_queries: queries,
             grinding_bits_queries: work,
             num_ood_samples: &[1; 3][..folds.len() - 1],
-            batch_size: 2,
+            batch_size: if self.one_tree { 1 } else { 2 },
             constraint_degree: 3,
             hash_size_bits: 256,
             wrap_mode: WrapMode::NonZk,
@@ -204,7 +236,13 @@ impl Key {
         let shape = [COLS, NEXT_COLS, PAIRS, DEGREE, PUBLIC_WORDS];
         let shape = shape.map(|x| (x as u64).to_be_bytes());
         let sizes = self.layout.sizes().map(|x| (x as u64).to_be_bytes());
-        Ok(StageATranscript::description(&[
+        // Two-tree descriptions are constants of the recursion programs.
+        let suffix: &[&[u8]] = if self.policy.one_tree {
+            &[b"gkr4", &[gkr::LEAVES.ilog2().to_be_bytes()[3]]]
+        } else {
+            &[]
+        };
+        let base: [&[u8]; 11] = [
             VERSION,
             &[u8::from(self.policy.production), p.batch_size],
             shape.as_flattened(),
@@ -216,7 +254,12 @@ impl Key {
             p.num_queries,
             p.grinding_bits_queries,
             p.num_ood_samples,
-        ])?)
+        ];
+        let mut parts: [&[u8]; 13] = [&[]; 13];
+        let len = base.len() + suffix.len();
+        parts[..base.len()].copy_from_slice(&base);
+        parts[base.len()..len].copy_from_slice(suffix);
+        Ok(StageATranscript::description(&parts[..len])?)
     }
 }
 
@@ -261,19 +304,20 @@ fn horner(c: &[Ef], x: Ef) -> Ef {
     c.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c)
 }
 
-/// One zerocheck round. The message holds coefficients one to eight of the
+/// One sumcheck round. The message holds the coefficients from one on of the
 /// round polynomial `p` without its equality factor. The constant term
 /// follows from `(1 - rho) p(0) + rho p(1) = claim`.
-fn zerocheck_round(
+pub(crate) fn sumcheck_round(
     t: &mut StageATranscript,
+    label: &[u8],
     round: usize,
-    message: &[Ef; DEGREE],
+    message: &[Ef],
     rho: Ef,
     claim: &mut Ef,
 ) -> Result<Ef> {
     let round = u32::try_from(round).map_err(|_| RvmError::Statement)?;
-    t.absorb_fields(b"zerocheck", round, message)?;
-    let r = t.challenge_field(b"zerocheck", round)?;
+    t.absorb_fields(label, round, message)?;
+    let r = t.challenge_field(label, round)?;
     *claim = *claim - rho * message.iter().copied().sum::<Ef>() + r * horner(message, r);
     Ok(r)
 }
@@ -351,7 +395,7 @@ fn relation(
     .ok_or(RvmError::Relation)
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
     fn word<const N: usize>(&mut self) -> Result<[u8; N]> {
         let (head, tail) = self.0.split_first_chunk().ok_or(RvmError::Encoding)?;
@@ -364,7 +408,7 @@ impl Reader<'_> {
     fn digest(&mut self) -> Result<Digest> {
         decode(&self.word()?).ok_or(RvmError::Encoding)
     }
-    fn fields<const N: usize>(&mut self) -> Result<[Ef; N]> {
+    pub(crate) fn fields<const N: usize>(&mut self) -> Result<[Ef; N]> {
         let mut out = [Ef::ZERO; N];
         for x in &mut out {
             *x = Ef::from_be_bytes(&self.word()?).ok_or(RvmError::Encoding)?;
@@ -378,6 +422,9 @@ impl Reader<'_> {
 /// # Errors
 /// Rejects an unsupported key, a malformed proof or a false claim.
 pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
+    if key.policy.one_tree {
+        return verify_one_tree(key, public, proof);
+    }
     let schedule = key.policy.schedule()?;
     let public = public_words(public)?;
     let mut input = Reader(proof);
@@ -395,8 +442,8 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
     }
     let mut claim = Ef::ZERO;
     for (j, x) in point.iter_mut().enumerate() {
-        let message = input.fields()?;
-        *x = zerocheck_round(&mut t, j, &message, *x, &mut claim)?;
+        let message: [Ef; DEGREE] = input.fields()?;
+        *x = sumcheck_round(&mut t, b"zerocheck", j, &message, *x, &mut claim)?;
     }
     let main = input.fields()?;
     let aux = input.fields()?;
@@ -424,14 +471,77 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
     .map_err(|_| RvmError::Whir)
 }
 
+/// Weights of the lookup terms in the claim that ends the lookup argument.
+fn batch(term: &[Ef; gkr::TERM_LOG], lambda: Ef) -> Batch<Ef> {
+    let mut eq = [Ef::ONE; LEAVES];
+    for (b, &c) in term.iter().enumerate() {
+        for (i, x) in eq.iter_mut().enumerate() {
+            *x *= if i >> b & 1 == 1 { c } else { Ef::ONE - c };
+        }
+    }
+    Batch {
+        num: core::array::from_fn(|i| eq[i]),
+        den: core::array::from_fn(|i| lambda * eq[i]),
+        rest: lambda * eq[TERMS..].iter().copied().sum::<Ef>(),
+    }
+}
+
+/// The openings of a one-tree machine as a row.
+fn one_tree_row(main: &[Ef; MAIN_OPENINGS]) -> Row<Ef> {
+    opened_row(main, &[Ef::ZERO; AUX_OPENINGS])
+}
+
+/// [`verify`] for a machine without an `aux` table.
+fn verify_one_tree(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
+    let schedule = key.policy.schedule()?;
+    let public = public_words(public)?;
+    let mut input = Reader(proof);
+    let mut t = start(key, &public)?;
+    let (root, first) = (input.digest()?, input.base()?);
+    commit(&mut t, &root, first)?;
+    let bus = challenges::<2>(&mut t, b"bus")?;
+    let sum = relation(key, &public, bus, Ef::ZERO)?.public;
+    let leaf = gkr::verify(&mut t, &mut input, key.layout.row_log, sum)?;
+    let [alpha] = challenges(&mut t, b"alpha")?;
+    let relation = relation(key, &public, bus, alpha)?;
+    let mut point = leaf.row;
+    let point = &mut point[..key.layout.row_log];
+    let mut claim = relation.alpha[CHIP_CONSTRAINTS] * leaf.claim;
+    for (j, x) in point.iter_mut().enumerate() {
+        let message: [Ef; DEGREE] = input.fields()?;
+        *x = sumcheck_round(&mut t, b"zerocheck", j, &message, *x, &mut claim)?;
+    }
+    let main = input.fields()?;
+    t.absorb_fields(b"main", 0, &main)?;
+    let selectors = selectors_at_point(&mut Native, &key.layout, point);
+    let batch = batch(&leaf.term, leaf.lambda);
+    let row = one_tree_row(&main);
+    if evaluate_one_tree(&mut Native, &row, &selectors, &relation, &batch) != claim {
+        return Err(RvmError::Relation);
+    }
+    let [eta] = challenges(&mut t, b"eta")?;
+    WhirVerifier::<StageA>::verify_direct_prefix(
+        schedule,
+        t.state(),
+        root,
+        Ef::from_base(first),
+        horner(&main, eta),
+        input.0,
+        None,
+        |coins, poly| Ok(functional(point, eta, coins) * poly[0]),
+    )
+    .map_err(|_| RvmError::Whir)
+}
+
 /// The arithmetic of [`verify`] without its hashing, for an outer verifier
 /// that receives every challenge and prover value as a public field element
 /// and proves the transcript and the Merkle paths itself (Stage B).
 pub mod native {
     use super::{
-        AUX_OPENINGS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError, evaluate,
-        lift, opened_row, relation, selectors_at_point,
+        CHIP_CONSTRAINTS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
+        batch, evaluate_one_tree, lift, one_tree_row, relation, selectors_at_point,
     };
+    use crate::gkr::TERM_LOG;
 
     /// The statement message: description digest, program digest and the
     /// public words, absorbed first from capacity `[TRANSCRIPT_TAG, 0, 0, 0]`.
@@ -446,43 +556,57 @@ pub mod native {
         Ok(message)
     }
 
-    /// The constraint polynomial at the zerocheck point and the openings.
+    /// The public terms of the bus: the lookup terms of all rows sum to
+    /// their negative.
     ///
     /// # Errors
-    /// Rejects degenerate bus challenges and a point of the wrong length.
+    /// Rejects degenerate bus challenges.
+    pub fn public_sum(key: &Key, public: &[Fp; PUBLIC_WORDS], bus: [Ef; 2]) -> Result<Ef> {
+        Ok(relation(key, public, bus, Ef::ZERO)?.public)
+    }
+
+    /// Weight of the claim of the lookup argument in the zerocheck.
+    #[must_use]
+    pub fn leaf_weight(alpha: Ef) -> Ef {
+        alpha.pow(CHIP_CONSTRAINTS as u64)
+    }
+
+    /// The last claim of the zerocheck: the constraint polynomial at its
+    /// point `point` and the openings, with the lookup terms batched at the
+    /// coordinates `term` and the weight `lambda`.
+    ///
+    /// # Errors
+    /// Rejects a two-tree key, degenerate bus challenges and a point of the
+    /// wrong length.
+    #[expect(clippy::too_many_arguments, reason = "one value for each challenge")]
     pub fn air(
         key: &Key,
         public: &[Fp; PUBLIC_WORDS],
         bus: [Ef; 2],
         alpha: Ef,
+        term: &[Ef; TERM_LOG],
+        lambda: Ef,
         point: &[Ef],
         main: &[Ef; MAIN_OPENINGS],
-        aux: &[Ef; AUX_OPENINGS],
     ) -> Result<Ef> {
-        if point.len() != key.layout.row_log {
+        if !key.policy.one_tree || point.len() != key.layout.row_log {
             return Err(RvmError::Statement);
         }
         let relation = relation(key, public, bus, alpha)?;
         let selectors = selectors_at_point(&mut Native, &key.layout, point);
-        Ok(evaluate(
+        Ok(evaluate_one_tree(
             &mut Native,
-            &opened_row(main, aux),
+            &one_tree_row(main),
             &selectors,
             &relation,
+            &batch(term, lambda),
         ))
     }
 
-    /// One zerocheck round: the next claim from the message, the row
-    /// coordinate and the coin.
+    /// The batched value that opens `main`.
     #[must_use]
-    pub fn zerocheck_step(claim: Ef, message: &[Ef], rho: Ef, r: Ef) -> Ef {
-        claim - rho * message.iter().copied().sum::<Ef>() + r * super::horner(message, r)
-    }
-
-    /// The batched values that open `aux` and `main`.
-    #[must_use]
-    pub fn values(main: &[Ef; MAIN_OPENINGS], aux: &[Ef; AUX_OPENINGS], eta: Ef) -> (Ef, Ef) {
-        (super::aux_value(aux, eta), super::horner(main, eta))
+    pub fn value(main: &[Ef; MAIN_OPENINGS], eta: Ef) -> Ef {
+        super::horner(main, eta)
     }
 
     /// The opening functional at the WHIR coins, as [`verify`] supplies it.
@@ -495,12 +619,14 @@ pub mod native {
 #[cfg(feature = "prover")]
 mod prover {
     use super::{
-        AUX_OPENINGS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, Layout, MAIN_OPENINGS, NEXT_COLS,
-        Native, PAIRS, PublicInputs, Relation, Result, Row, RvmError, StageA, StageATranscript,
-        aux_value, challenges, commit, evaluate, horner, opened_row, public_words, relation,
-        selectors_at_point, start, zerocheck_round,
+        AUX_OPENINGS, CHIP_CONSTRAINTS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, LEAVES, Layout,
+        MAIN_OPENINGS, NEXT_COLS, Native, PAIRS, PublicInputs, Result, Row, RvmError, StageA,
+        StageATranscript, aux_value, batch, challenges, commit, evaluate, evaluate_one_tree, gkr,
+        horner, one_tree_row, opened_row, public_words, relation, selectors_at_point, start,
+        sumcheck_round,
     };
     use crate::{
+        air::terms,
         layout::{sel, selectors_at_row, slot},
         witness::{Trace, auxiliary, row},
     };
@@ -540,7 +666,7 @@ mod prover {
     }
 
     /// Equality weights, least significant variable first.
-    fn eq_table(point: &[Ef]) -> Vec<Ef> {
+    pub(crate) fn eq_table(point: &[Ef]) -> Vec<Ef> {
         let mut t = vec![Ef::ONE];
         for &x in point {
             let high: Vec<Ef> = t.iter().map(|&v| v * x).collect();
@@ -553,15 +679,16 @@ mod prover {
     }
 
     /// Coefficients of the polynomial with values `v` at `0, 1, ...`.
-    fn interpolate(v: &mut [Ef; DEGREE + 1]) -> Result<()> {
-        for i in 1..=DEGREE {
+    pub(crate) fn interpolate(v: &mut [Ef]) -> Result<()> {
+        let degree = v.len() - 1;
+        for i in 1..=degree {
             let inverse = Fp::from_u64(i as u64).inv().ok_or(RvmError::Statement)?;
-            for j in (i..=DEGREE).rev() {
+            for j in (i..=degree).rev() {
                 v[j] = (v[j] - v[j - 1]) * inverse;
             }
         }
-        for i in (0..DEGREE).rev() {
-            for j in i..DEGREE {
+        for i in (0..degree).rev() {
+            for j in i..degree {
                 let high = v[j + 1];
                 v[j] -= high * Fp::from_u64(i as u64);
             }
@@ -571,7 +698,7 @@ mod prover {
 
     fn round_values(
         weights: &[Ef],
-        relation: &Relation<Ef>,
+        evaluate: &(impl Fn(&Row<Ef>, &Selectors) -> Ef + Sync),
         rows: impl Fn(usize) -> [Ef; WIDTH] + Sync,
     ) -> [Ef; DEGREE + 1] {
         weights
@@ -587,7 +714,7 @@ mod prover {
                 let mut out = [Ef::ZERO; DEGREE + 1];
                 for o in &mut out {
                     let (row, s) = split(&at);
-                    *o = w * evaluate(&mut Native, &row, &s, relation);
+                    *o = w * evaluate(&row, &s);
                     for (v, &d) in at.iter_mut().zip(&step) {
                         *v += d;
                     }
@@ -643,18 +770,19 @@ mod prover {
         })
     }
 
-    /// Run the zerocheck and append its messages. Returns its point and the
-    /// claimed value there.
+    /// Prove that `evaluate`, weighted by equality with `rho`, sums to `claim`
+    /// and append the messages. Returns the point and the claimed value there.
+    #[expect(clippy::too_many_arguments, reason = "the statement and the channel")]
     fn zerocheck(
         t: &mut StageATranscript,
         out: &mut Vec<u8>,
         [main, aux]: [&[Fp]; 2],
-        relation: &Relation<Ef>,
+        l: &Layout,
+        evaluate: &(impl Fn(&Row<Ef>, &Selectors) -> Ef + Sync),
+        mut claim: Ef,
         rho: &[Ef],
         honest: bool,
     ) -> Result<(Vec<Ef>, Ef)> {
-        let l = &relation.layout;
-        let mut claim = Ef::ZERO;
         let mut point = Vec::with_capacity(l.row_log);
         // The folded table is wide. It is stored only once it is small, and
         // computed from the committed tables before that.
@@ -679,19 +807,19 @@ mod prover {
                 out
             };
             let mut values = if j <= LAZY_ROUNDS {
-                round_values(&eq, relation, base)
+                round_values(&eq, evaluate, base)
             } else {
-                round_values(&eq, relation, |r| table[r])
+                round_values(&eq, evaluate, |r| table[r])
             };
             if honest && (Ef::ONE - rho[j]) * values[0] + rho[j] * values[1] != claim {
                 return Err(RvmError::Relation);
             }
             interpolate(&mut values)?;
-            let message = core::array::from_fn(|k| values[k + 1]);
+            let message: [Ef; DEGREE] = core::array::from_fn(|k| values[k + 1]);
             for c in message {
                 out.extend(c.to_be_bytes());
             }
-            let r = zerocheck_round(t, j, &message, rho[j], &mut claim)?;
+            let r = sumcheck_round(t, b"zerocheck", j, &message, rho[j], &mut claim)?;
             let fold =
                 |a: [Ef; WIDTH], b: [Ef; WIDTH]| core::array::from_fn(|c| a[c] + r * (b[c] - a[c]));
             if j >= LAZY_ROUNDS {
@@ -735,6 +863,9 @@ mod prover {
         {
             return Err(RvmError::Statement);
         }
+        if key.policy.one_tree {
+            return run_one_tree(key, &public, trace, honest);
+        }
         let mut out = Vec::new();
         let mut send = |root: Digest, first: Fp| {
             out.extend(encode(root));
@@ -763,7 +894,9 @@ mod prover {
             &mut t,
             &mut out,
             [&trace.main, &aux],
-            &relation,
+            l,
+            &|row, s| evaluate(&mut Native, row, s, &relation),
+            Ef::ZERO,
             &rho,
             honest,
         )?;
@@ -798,11 +931,97 @@ mod prover {
         out.extend(proof.encode());
         Ok(out)
     }
+
+    /// The prover body of a machine without an `aux` table.
+    fn run_one_tree(
+        key: &Key,
+        public: &[Fp; super::PUBLIC_WORDS],
+        trace: &Trace,
+        honest: bool,
+    ) -> Result<Vec<u8>> {
+        let l = &key.layout;
+        let mut out = Vec::new();
+        let mut t = start(key, public)?;
+        let committed = Committed::<StageA>::new(key.policy.schedule()?, &trace.main, None)
+            .map_err(|_| RvmError::Whir)?;
+        let (root, first) = (committed.roots().0, trace.main[0]);
+        commit(&mut t, &root, first)?;
+        out.extend(encode(root));
+        out.extend(first.to_be_bytes());
+        let bus = challenges::<2>(&mut t, b"bus")?;
+        // The lookup terms do not depend on alpha.
+        let partial = relation(key, public, bus, Ef::ZERO)?;
+        let aux = vec![Fp::ZERO; trace.main.len()];
+        let mut leaves = vec![[Ef::ZERO, Ef::ONE]; LEAVES * l.rows()];
+        leaves
+            .par_chunks_exact_mut(LEAVES)
+            .enumerate()
+            .for_each(|(r, out)| {
+                let row = row(&trace.main, &aux, r, l.row_log);
+                let t = terms(&row, &selectors_at_row(l, r), &partial);
+                for (o, v) in out.iter_mut().zip(t.num.into_iter().zip(t.den)) {
+                    *o = v.into();
+                }
+            });
+        let leaf = gkr::prove(&mut t, &mut out, leaves, l.row_log, partial.public, honest)?;
+        let [alpha] = challenges(&mut t, b"alpha")?;
+        let relation = relation(key, public, bus, alpha)?;
+        let batch = batch(&leaf.term, leaf.lambda);
+        let (point, claim) = zerocheck(
+            &mut t,
+            &mut out,
+            [&trace.main, &aux],
+            l,
+            &|row, s| evaluate_one_tree(&mut Native, row, s, &relation, &batch),
+            relation.alpha[CHIP_CONSTRAINTS] * leaf.claim,
+            &leaf.row[..l.row_log],
+            honest,
+        )?;
+        let eq = eq_table(&point);
+        let all: Vec<usize> = (0..COLS).collect();
+        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, l, &all, NEXT_COLS);
+        if honest {
+            let selectors = selectors_at_point(&mut Native, l, &point);
+            let row = one_tree_row(&main);
+            if evaluate_one_tree(&mut Native, &row, &selectors, &relation, &batch) != claim {
+                return Err(RvmError::Relation);
+            }
+        }
+        for v in &main {
+            out.extend(v.to_be_bytes());
+        }
+        t.absorb_fields(b"main", 0, &main)?;
+        let [eta] = challenges(&mut t, b"eta")?;
+        // The table is small enough for dense weights.
+        let mut dense = vec![Ef::ZERO; trace.main.len()];
+        for term in weights(eq, eta, l) {
+            (dense.par_chunks_mut(term.rows.len()))
+                .zip(&term.cols)
+                .for_each(|(out, &c)| {
+                    for (w, &r) in out.iter_mut().zip(&term.rows) {
+                        *w += c * r;
+                    }
+                });
+        }
+        let proof = committed
+            .prove_direct_prefix(
+                t.state(),
+                &dense,
+                Ef::from_base(first),
+                horner(&main, eta),
+                None,
+            )
+            .map_err(|_| RvmError::Whir)?;
+        out.extend(proof.encode());
+        Ok(out)
+    }
 }
 #[cfg(feature = "prover")]
 pub use prover::prove;
 #[cfg(all(test, feature = "prover"))]
 pub(crate) use prover::run;
+#[cfg(feature = "prover")]
+pub(crate) use prover::{eq_table, interpolate};
 
 #[cfg(test)]
 mod tests {

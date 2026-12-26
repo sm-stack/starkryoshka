@@ -361,6 +361,35 @@ mod prover {
             Ok(())
         }
 
+        /// A length target changes the last nonce and nothing before it, and
+        /// the verifier accepts the result.
+        #[test]
+        fn a_length_target_moves_the_last_nonce_only() -> Result<()> {
+            let (table, weights) = random(27);
+            let mut case = prove(Params::TEST, &table, weights, None)?;
+            let open = |target| {
+                let c = Committed::<K, K0>::new(case.params, &table)?;
+                let mut t = transcript()?;
+                t.absorb_digest(b"root", 0, &case.root)?;
+                let (deep, _) = c.deep(&mut t)?;
+                t.challenge_field(b"caller", 0)?;
+                c.open_within(&mut t, &deep, &case.weights, case.claim, target)
+            };
+            assert_eq!(open(case.proof.len())?, case.proof);
+            let best = open(0)?;
+            assert!(best.len() < case.proof.len());
+            assert_eq!(open(best.len())?.len(), best.len());
+            // The round before the last nonce is the same.
+            let same = best
+                .iter()
+                .zip(&case.proof)
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(same > case.proof.len() / 2);
+            case.proof = best;
+            check(&case, &case.weights, &case.proof, case.claim)
+        }
+
         /// Leaves of 64 rows, one more round-0 message than the `2^17` table.
         #[test]
         fn proof_is_longer_by_the_extra_rows() -> Result<()> {

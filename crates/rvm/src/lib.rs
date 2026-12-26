@@ -21,6 +21,7 @@ extern crate alloc;
 pub mod air;
 #[cfg(feature = "prover")]
 pub mod circuit;
+pub mod gkr;
 pub mod layout;
 pub mod proof;
 #[cfg(feature = "prover")]

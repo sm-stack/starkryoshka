@@ -155,7 +155,7 @@ pub trait Hasher: Default {
         ])
     }
 
-    /// Search for the smallest valid proof-of-work nonce.
+    /// Search for the smallest valid proof-of-work nonce from `first` on.
     ///
     /// # Errors
     /// Rejects difficulty above 256 or exhaustion of the nonce space.
@@ -164,12 +164,13 @@ pub trait Hasher: Default {
         state: &Digest,
         round: u32,
         pow_bits: u32,
+        first: u64,
     ) -> Result<(u64, Digest), TranscriptError> {
         if pow_bits > 256 {
             return Err(TranscriptError::InvalidDifficulty);
         }
         let round_bytes = round.to_be_bytes();
-        for nonce in 0..=u64::MAX {
+        for nonce in first..=u64::MAX {
             let digest = Self::hash(Domain::Grind, &[state, &round_bytes, &nonce.to_be_bytes()])?;
             let mut leading = 0;
             for byte in digest {
@@ -227,8 +228,9 @@ impl Hasher for Keccak256Hasher {
         state: &Digest,
         round: u32,
         pow_bits: u32,
+        first: u64,
     ) -> Result<(u64, Digest), TranscriptError> {
-        keccak_fast::grind_keccak(state, round, pow_bits)
+        keccak_fast::grind_keccak(state, round, pow_bits, first)
     }
 }
 
@@ -521,9 +523,34 @@ impl<H: Hasher> Transcript<H> {
     /// Rejects difficulty above 256 or exhaustion of the nonce space.
     #[cfg(feature = "prover")]
     pub fn grind(&mut self, round: u32, pow_bits: u32) -> Result<u64, TranscriptError> {
-        let (nonce, digest) = H::grind_nonce(&self.state, round, pow_bits)?;
+        self.grind_from(round, pow_bits, 0)
+    }
+
+    /// [`Self::grind`] from the nonce `first` on, for a prover that wants
+    /// another valid nonce.
+    ///
+    /// # Errors
+    /// Rejects difficulty above 256 or exhaustion of the nonce space.
+    #[cfg(feature = "prover")]
+    pub fn grind_from(
+        &mut self,
+        round: u32,
+        pow_bits: u32,
+        first: u64,
+    ) -> Result<u64, TranscriptError> {
+        let (nonce, digest) = H::grind_nonce(&self.state, round, pow_bits, first)?;
         self.state = digest;
         Ok(nonce)
+    }
+
+    /// A copy of the state, to try several continuations.
+    #[cfg(feature = "prover")]
+    #[must_use]
+    pub const fn fork(&self) -> Self {
+        Self {
+            state: self.state,
+            suite: PhantomData,
+        }
     }
 }
 

@@ -1324,6 +1324,18 @@ fn lookups<A: Arith>(
     total.sum(a, zero)
 }
 
+/// The claim that ends the lookup argument of a one-tree machine: all terms
+/// of a random row, batched. See [`crate::gkr`].
+#[derive(Clone, Copy, Debug)]
+pub struct Batch<V> {
+    /// Weight of each numerator.
+    pub num: [V; TERMS],
+    /// Weight of each denominator.
+    pub den: [V; TERMS],
+    /// Weighted denominators of the empty terms.
+    pub rest: V,
+}
+
 /// Evaluate the batched constraints. The result is zero at every row of an
 /// accepted trace.
 #[must_use]
@@ -1333,13 +1345,47 @@ pub fn evaluate<A: Arith>(
     s: &[A::V; sel::COUNT],
     r: &Relation<A::V>,
 ) -> A::V {
+    evaluate_with(a, row, s, r, |a, g| lookups(a, row, s, g, r))
+}
+
+/// Evaluate the batched chip constraints plus `alpha^CHIP_CONSTRAINTS` times
+/// the batched lookup terms. The sum over all rows, weighted by equality with
+/// the random row, is that power times the claim of the lookup argument. The
+/// `aux` part of the row is not read.
+#[must_use]
+pub fn evaluate_one_tree<A: Arith>(
+    a: &mut A,
+    row: &Row<A::V>,
+    s: &[A::V; sel::COUNT],
+    r: &Relation<A::V>,
+    batch: &Batch<A::V>,
+) -> A::V {
+    evaluate_with(a, row, s, r, |a, g| {
+        let t = terms_with(a, row, s, g, r);
+        let pairs = |w: &[A::V; TERMS], v: &[A::V; TERMS]| -> [(A::V, A::V); TERMS] {
+            core::array::from_fn(|i| (w[i], v[i]))
+        };
+        let den = a.dot(&pairs(&batch.den, &t.den), batch.rest);
+        let sum = a.dot(&pairs(&batch.num, &t.num), den);
+        a.mul(r.alpha[CHIP_CONSTRAINTS], sum)
+    })
+}
+
+/// The chips, and first the given evaluation of the lookup argument.
+fn evaluate_with<A: Arith>(
+    a: &mut A,
+    row: &Row<A::V>,
+    s: &[A::V; sel::COUNT],
+    r: &Relation<A::V>,
+    lookups: impl FnOnce(&mut A, &Groups<A::V>) -> A::V,
+) -> A::V {
     let (zero, m) = (a.zero(), &row.main);
     let g = Groups::new(a, row, s);
     let mut total = Pairs::<A::V, 48>::new(zero);
     let minus = a.base(Fp::MINUS_ONE);
     let one = a.one();
 
-    let e = lookups(a, row, s, &g, r);
+    let e = lookups(a, &g);
     total.push(one, e);
     let active = |a: &A, list: &[usize]| list.iter().any(|&i| !a.absent(s[i]));
     if active(a, &[sel::P, sel::P + 1, sel::P + 2]) {

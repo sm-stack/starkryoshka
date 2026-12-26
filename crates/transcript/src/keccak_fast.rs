@@ -299,12 +299,14 @@ fn leading_zeros_digest(state: &[u64; 25]) -> u32 {
     total
 }
 
-/// Parallel deterministic Keccak-256 grinding returning the smallest valid nonce.
+/// Parallel deterministic Keccak-256 grinding returning the smallest valid nonce
+/// from `first` on.
 #[cfg(feature = "prover")]
 pub(crate) fn grind_keccak(
     transcript_state: &Digest,
     round: u32,
     pow_bits: u32,
+    first: u64,
 ) -> Result<(u64, Digest), TranscriptError> {
     use crate::Hasher as _;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -336,7 +338,7 @@ pub(crate) fn grind_keccak(
     let w6_fixed = base_words[6] & 0x0000_00ff_ffff_ffff;
     let w7_fixed = base_words[7] & 0xffff_ff00_0000_0000;
 
-    let mut lo = 0u64;
+    let mut lo = first;
     loop {
         let best = AtomicU64::new(u64::MAX);
         (0..CHUNK / SUB).into_par_iter().for_each(|sub| {

@@ -487,12 +487,15 @@ pub fn outer_statement(key: &Key, public: PublicInputs) -> Result<PublicInputs, 
 /// Returns the outer statement and the circuit.
 ///
 /// # Errors
-/// Rejects an invalid key or statement.
+/// Rejects an invalid key or statement and one-tree machines.
 pub fn shrink(
     key: &Key,
     public: PublicInputs,
     proof: &mut ProofReader,
 ) -> Result<(PublicInputs, Circuit), RvmError> {
+    if key.policy.one_tree() {
+        return Err(RvmError::Statement);
+    }
     let outer = outer_statement(key, public)?;
     let mut circuit = Circuit::new(public_words(outer)?);
     let c = &mut circuit;

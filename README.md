@@ -609,9 +609,8 @@ Three approved items were measured and dropped:
   with the feature statically enabled. A lane-paired safe version is not
   vectorised and runs at 0.86×.
 
-The one-tree rate 2^-8 core is not built. With the auxiliary tree, rate
-2^-8 exceeds the 4,096 Stage B rows (4,267 or more). Phase 3 below
-answers the open question about binding the fixed program.
+With the auxiliary tree, a core at rate 2^-8 exceeds the 4,096 Stage B rows
+(4,267 or more). Phase 4 below removes that tree.
 
 ### Verified Stage B EVM core
 
@@ -826,29 +825,30 @@ second.
 ### Stage B for the core machine
 
 [`crates/stage-b-rvm`](crates/stage-b-rvm) proves that a proof for
-`Key::CORE_SHRINK` verifies. Its trace has 4,096 rows of 64 columns:
+`Key::CORE_SHRINK` verifies. Its trace has 4,096 rows of 64 columns, with
+the permutation rows and chains of the frozen Stage B. This section
+describes it with the one-tree core of [Phase 4](#phase-4-one-tree-core):
 
-- 241 permutations of the RVM transcript.
-- 1,032 permutations of the authentication paths: one chain per query for
-  `aux`, one for `main` and one per round-one query.
-- One block of three rows per query: two fold rows and a term row.
+- 321 permutations of the RVM transcript.
+- 784 permutations of the authentication paths, one chain per query.
+- One block of three rows per query and per work check: fold rows and a
+  term row.
 
-That is 3,948 rows. Permutation rows and chains use the frozen Stage B
-constraints, with 258 constraints in total.
+That is 3,471 rows and 260 constraints.
 
-The public values are the RVM challenges, the openings of both tables, the
-roots and the final value `v` (4,456 bytes). The verifier evaluates the
-constraint polynomial of the machine at the openings natively
-(`starkryoshka_rvm::proof::native`). The other prover values stay in the
-table: zerocheck messages, WHIR sumcheck messages, the out-of-domain answer
-and the query answers. The RVM verifier is linear in them once the
-challenges are fixed. The zerocheck chain is therefore one linear claim
-against the constraint polynomial, and the WHIR chain folds into the
-terminal claim on the term rows.
+The public values are the challenges that the outer verifier computes with,
+the openings of the table, the roots and the final value `v` (3,216 bytes).
+The verifier evaluates the constraint polynomial of the machine at the
+openings natively (`starkryoshka_rvm::proof::native`). The other prover
+values stay in the table. The RVM verifier is linear in the WHIR sumcheck
+messages, the out-of-domain answer and the query answers once the
+challenges are fixed, so they fold into the terminal claim on the term
+rows. The zerocheck chain is one claim against the constraint polynomial.
+The lookup argument is verified by constraints.
 
 The table proves that the public values are the Fiat–Shamir transcript of a
-proof whose openings authenticate. Linear claims cover every rate lane of
-the transcript, padding included. The frozen Stage B leaves padding free.
+proof whose openings authenticate. Every rate lane of the transcript is
+bound, padding included. The frozen Stage B leaves padding free.
 
 BEEP commits the 2^18 table as 64 round-0 rows of the same 4,096
 coefficients, with six round-0 folds. The second round is unchanged. Both
@@ -862,31 +862,67 @@ The table has its own schedule, `stage_b_rvm::PRODUCTION`: 13 round-0
 queries with 29 bits of work instead of 14 with 21. The codes and
 agreements are unchanged, so the list bound still holds. One query of
 round 0 is worth 7.71 bits, and Keccak grinding runs at 42 MH/s, so the
-trade costs about 13 s of proving for about 1 KB.
+trade saves about 1 KB. The search is 2^29 hashes on average, and its
+length varies from proof to proof.
 
-| Stage B BEEP n18, core fixture | Phase 3 | Phase 4 |
+| Stage B BEEP n18, core fixture | Phase 3 | Phase 4, two trees | Phase 4, one tree |
+| --- | ---: | ---: | ---: |
+| Publics bytes | 8,872 | 4,456 | 3,216 |
+| Round-0 queries, work bits | 14, 21 | 13, 29 | 13, 29 |
+| Proof bytes | 46,208 | 40,896 | 39,360 |
+| Prove, production BEEP | 5.8–6.3 s | 15.0–15.5 s | 51 s, see below |
+| Peak RSS | 0.66 GB | 0.66 GB | 0.67 GB |
+| Verify, Rust | 1.2 ms | 1.2 ms | 1.4 ms |
+| Claim functional degree | 5,277 | 4,726 | 4,903 |
+| Stage B bits | 128.828 | 129.086 | 129.086 |
+| Wrapper n24 + n20 + n19 + Stage B bits | 128.583 | 128.797 | 128.813 |
+| End to end with a 130-bit inner proof | 128.124 | 128.276 | 128.287 |
+
+The one-tree time is one run on a busy machine, and nearly all of it is the
+29-bit nonce search. This proof's nonce is 1.20 × 10^9, 2.2 times the
+average search. An average nonce takes about 13 s at 42 MH/s.
+
+## Phase 4: one-tree core
+
+The core machine no longer commits an auxiliary table. A quaternary
+LogUp-GKR ([`crates/rvm/src/gkr.rs`](crates/rvm/src/gkr.rs)) proves the
+same lookup sum. The adapter and the shrink layer still have two trees, so
+the recursion program and its key are unchanged.
+
+- Each node adds four fractions. A round message has four coefficients and
+  fills one block of the transcript. The eight layers take 72 rounds and,
+  with the nodes, 90 permutations.
+- The argument ends with one claim on all lookup terms of a random row. The
+  zerocheck starts from that claim at that row.
+- Without the auxiliary tree the core fits Stage B at rate 2^-8 instead of
+  2^-10: folds (5, 5), queries (29, 21) and work (20, 20).
+
+| Core n19, M4 Pro, 12 threads | Two trees | One tree |
 | --- | ---: | ---: |
-| Publics bytes | 8,872 | 4,456 |
-| Round-0 queries, work bits | 14, 21 | 13, 29 |
-| Proof bytes | 46,208 | 40,896 |
-| Prove, production BEEP | 5.8–6.3 s, 0.66 GB | 15.0–15.5 s, 0.66 GB |
-| Verify, Rust | 1.2 ms | 1.2 ms |
-| Claim functional degree | 5,277 | 4,726 |
-| Stage B bits | 128.828 | 129.086 |
-| Wrapper n24 + n20 + n19 + Stage B bits | 128.583 | 128.797 |
-| End to end with a 130-bit inner proof | 128.124 | 128.276 |
+| Prove s | 18.08 | 4.39 |
+| Peak RSS | 0.71 GB | 0.38 GB |
+| Proof B | 99,544 | 86,592 |
+| Layer bits | 132.20 | 132.38 |
+| Verifier permutations | 1,273 | 1,105 |
+| Stage B rows | 3,948 | 3,471 |
 
-Without publics, the n18 BEEP opening plus the Stage B zerocheck and
-openings is about 37.4 KB at the frozen schedule and 36.4 KB at this one.
-What stays public is what the native constraint evaluation needs: 126
-openings and 54 challenges. Evaluating the constraint polynomial inside the
-table instead would need about 2,200 extension products and some 4,000
-copy claims, and does not fit next to the core verifier in 4,096 rows.
+Stage B checks the lookup argument with six constraints and no extra rows.
+Third rows of transcript permutations have twelve cells that only the
+authentication paths used. They now hold the running claim, a copy of the
+coin and the coordinate of the round. The free middle rows of the round-0
+query blocks check the four-way additions, one row per layer.
+
+**Every production proof should be below 40,000 bytes.** The length depends
+on how far the authentication paths overlap: 39,680 bytes on average, and
+about 3 % of proofs would exceed the limit (simulated). The prover
+therefore searches for another nonce of the second round, which has only 21
+bits of work, until the proof is short enough
+(`beep::Committed::open_within`, at most 64 nonces). The verifier does not
+depend on this, and the n17 proofs do not use it.
 
 `pipeline_from_the_shrink_proof` runs the tail from scratch. The core
-program verifies the n20 fixture, proves n19 (17.7 s, identical to the
-fixture) and Stage B wraps it, at 1.14 GB peak. The adapter is still the
-sample program of `crates/rvm`; see the leanVM section below.
+program verifies the n20 fixture, proves n19, identical to the fixture, and
+Stage B wraps it. The adapter is still the sample program of `crates/rvm`.
 
 ```sh
 cargo test --release -p starkryoshka-stage-b-rvm --features prover
@@ -897,17 +933,13 @@ cargo test --release -p starkryoshka-stage-b-rvm --features prover -- --ignored 
 
 - **Binding the fixed program without hashing it.** Stage B rows do not
   need this. The 1,416 program-hash rows sit inside the core's 8,192 rows,
-  and Stage B pays only for the core's verifier. A one-tree core has to
-  replace the LogUp auxiliary tree (with LogUp-GKR, about 190
-  permutations and 570 rows). That gives about 3,731 rows at b0 = 8 and
-  a core prover near 3 s. It changes `Key::CORE_SHRINK`, so it belongs
-  with the next AIR change.
+  and Stage B pays only for the core's verifier.
 - **Stage B n17 for the RVM core.** No schedule fits. The transcript alone
-  is about 720 rows, and any one-tree schedule needs at least 2,658.
+  is 963 rows, and any one-tree schedule needs more than 2,048 in total.
 - **L1.** The verifier needs a separate `tarn/stage-b-rvm` package and
-  new contracts. The estimate is about 4.9–5.4M Osaka gas: the native RVM
-  constraint evaluation, the 4,726-power claim functional and about 41 KB
-  of calldata. Not measured; not started.
+  new contracts. The estimate for the two-tree core was about 4.9–5.4M Osaka
+  gas: the native RVM constraint evaluation, the claim functional and about
+  41 KB of calldata. Not measured; not started.
 - **leanVM.** The leanVM Stage A wrapper is vacuous (see Phase 2). A sound
   bridge runs the leanVM verifier as an adapter program, and that does
   not fit yet:

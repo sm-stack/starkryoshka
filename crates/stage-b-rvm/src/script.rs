@@ -5,17 +5,23 @@
 //! permutation output holds four extension challenges, and a draw past them
 //! permutes an empty block. The sequence below is the one of
 //! [`starkryoshka_rvm::verify`] for [`Key::CORE_SHRINK`]: the statement, the
-//! two commitments, the zerocheck and its openings, then a new WHIR session
-//! with the direct values, both rounds and the last folds.
+//! commitment, the lookup argument, the zerocheck and its openings, then a
+//! new WHIR session with the direct value, both rounds and the last folds.
 //!
 //! [`Key::CORE_SHRINK`]: starkryoshka_rvm::Key::CORE_SHRINK
 #![allow(
     clippy::many_single_char_names,
     reason = "protocol notation: block, triple, draw"
 )]
-use crate::{FINAL, N, Publics, Q, ZC, ZC_DEGREE, layout::NT};
+use crate::{
+    FINAL, N, Publics, Q, ZC, ZC_DEGREE,
+    layout::{LAYERS, NT},
+};
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_rvm::air::PUBLIC_WORDS;
+use starkryoshka_rvm::{
+    air::PUBLIC_WORDS,
+    gkr::{DEGREE, TERM_LOG, VALUES},
+};
 
 /// Rate lanes of a block.
 pub const RATE: usize = 12;
@@ -49,6 +55,8 @@ pub enum Lane {
 /// one extension element, absorbed in three aligned lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
+    /// A coefficient or a node of the lookup argument, bound by constraints.
+    Lookup,
     /// Coefficient `k + 1` of zerocheck message `j`.
     Zerocheck(usize, usize),
     /// Value `h` (`h0`, `h2`) of WHIR sumcheck message `i`.
@@ -64,6 +72,8 @@ pub enum Value {
 pub enum Draw {
     /// A published challenge.
     Public(Ef),
+    /// A coin that stays in the table, or that nothing uses.
+    Private,
     /// Query `j` of round `r`: the low bits of the first lane.
     Index(usize, usize),
     /// The work check of round `r`: the first lane.
@@ -146,36 +156,44 @@ impl<V: Visit> Walk<'_, V> {
 }
 
 /// Walk the whole transcript. `statement` is the first message and
-/// `values` are the two direct values of the WHIR session.
-pub fn walk(
-    statement: &[Ef; 8 + PUBLIC_WORDS],
-    values: (Ef, Ef),
-    p: &Publics,
-    visit: &mut impl Visit,
-) {
+/// `value` is the direct value of the WHIR session.
+pub fn walk(statement: &[Ef; 8 + PUBLIC_WORDS], value: Ef, p: &Publics, visit: &mut impl Visit) {
     let mut w = Walk {
         visit,
         block: 0,
         cursor: DRAWS,
     };
     w.fields(statement);
-    w.commit(&p.roots[0], p.first[0]);
+    w.commit(&p.roots[0], p.first);
     w.publics(&p.bus);
-    w.commit(&p.roots[1], p.first[1]);
-    w.publics(&[p.alpha]);
-    w.publics(&p.rho);
+    // The point after the last layer is its two draws, then its coins. The
+    // first coordinates select the term.
+    for layer in 0..=LAYERS {
+        for j in 0..2 * layer {
+            w.private(core::iter::repeat_n(Value::Lookup, DEGREE));
+            w.draw(match p.term.get(2 + j) {
+                Some(&x) if layer == LAYERS => Draw::Public(x),
+                _ => Draw::Private,
+            });
+        }
+        w.private(core::iter::repeat_n(Value::Lookup, VALUES));
+        if layer < LAYERS {
+            (0..3).for_each(|_| w.draw(Draw::Private));
+        }
+    }
+    w.publics(&[p.term[0], p.term[1], p.lambda, p.alpha]);
     for j in 0..ZC {
         w.private((0..ZC_DEGREE).map(|k| Value::Zerocheck(j, k)));
         w.publics(&[p.point[j]]);
     }
     w.fields(&p.main);
-    w.fields(&p.aux);
     w.publics(&[p.eta]);
     // A new session continues from the capacity with no pending output.
     w.cursor = DRAWS;
-    w.fields(&[values.0]);
-    w.fields(&[values.1]);
-    w.publics(&[p.wa, p.wb]);
+    w.fields(&[value]);
+    // The coin that would batch several tables, then the claim coin.
+    w.draw(Draw::Private);
+    w.publics(&[p.beta]);
     let folds = |w: &mut Walk<'_, _>, range: core::ops::Range<usize>| {
         for i in range {
             w.private((0..2).map(|h| Value::Sumcheck(i, h)));
@@ -183,7 +201,7 @@ pub fn walk(
         }
     };
     folds(&mut w, 0..5);
-    w.message(p.roots[2].into_iter().map(Lane::Known));
+    w.message(p.roots[1].into_iter().map(Lane::Known));
     w.publics(&[p.ood]);
     w.private(core::iter::once(Value::Ood));
     w.work(0);
@@ -206,6 +224,8 @@ pub fn walk(
     folds(&mut w, 10..N);
     debug_assert_eq!(w.block, NT);
 }
+
+const _: () = assert!(TERM_LOG >= 2 && DEGREE == DRAWS && VALUES == 2 * DRAWS);
 
 /// Positions in the transcript that the claims need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,12 +264,13 @@ impl Positions {
                 match d {
                     Draw::Index(r, j) => self.0.index[r][j] = (b, t),
                     Draw::Work(r) => self.0.work[r] = (b, t),
-                    Draw::Public(_) => {}
+                    Draw::Public(_) | Draw::Private => {}
                 }
             }
             fn private(&mut self, b: usize, t: usize, v: Value) {
                 let at = (b, t);
                 match v {
+                    Value::Lookup => {}
                     Value::Zerocheck(j, k) => self.0.zc[j][k] = at,
                     Value::Sumcheck(i, h) => self.0.sc[i][h] = at,
                     Value::Ood => self.0.ood = at,
@@ -269,7 +290,7 @@ impl Positions {
         });
         walk(
             &[Ef::ZERO; 8 + PUBLIC_WORDS],
-            (Ef::ZERO, Ef::ZERO),
+            Ef::ZERO,
             &Publics::default(),
             &mut r,
         );

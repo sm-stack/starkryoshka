@@ -6,18 +6,28 @@
 )]
 use crate::{
     Error, FINAL, N, Publics, Q, Result, ZC, ZC_DEGREE,
-    air::{external, factors, fold, fold_base, fold_half, full, internal, partial_key, sbox},
+    air::{
+        external, factors, fold, fold_base, fold_half, full, internal, partial_key, round as step,
+        sbox,
+    },
     layout::{
-        A, ACC, B, B0, B1, CARRY, DIGITS, F1, F2, F3, F4, F5, F6, F7, FA, FB, INV, K, LEAF_BLOCKS,
-        LEAF_CAP, LEVELS, NDIGITS, NODE, NT, NY, OUT, PARTIAL, POW, REM, S_IN, SIZE, TA, TB, TERM,
-        Tree, VALUE, WIDTH, WORK, X, X4, X16, XC, XQ, Y, block, omega, slot,
+        A, ACC, B, B0, B1, CARRY, CLAIM, CLAIM_IN, CLAIM_OUT, COIN, DIGITS, F1, F2, F3, F4, F5, F6,
+        F7, FA, FB, INV, INVERSE, K, LAMBDA, LAYERS, LEAF_BLOCKS, LEAF_CAP, LEVELS, NDIGITS,
+        NEXT_COINS, NODE, NODES, NT, NY, OUT, PARTIAL, POW, PRODUCT, REM, RHO, S_IN, SIZE, TA, TB,
+        TERM, Tree, VALUE, WIDTH, WORK, X, X4, X16, XC, XQ, Y, ZEROCHECK, block, layer_row, nodes,
+        omega, round as round_at, slot,
     },
     native,
 };
 use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary;
-use starkryoshka_rvm::{Key, air::TRANSCRIPT_TAG, proof::public_words};
+use starkryoshka_rvm::{
+    Key,
+    air::TRANSCRIPT_TAG,
+    gkr::{TERM_LOG, combine, descend},
+    proof::public_words,
+};
 use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, decode};
 use std::collections::BTreeMap;
 
@@ -155,10 +165,10 @@ struct Query {
     index: u64,
     lane: Fp,
     x: Fp,
-    /// Leaf lanes per tree: `aux`, `main` in round zero, the leaf in round one.
-    leaves: Vec<Vec<Fp>>,
-    /// Chain permutation inputs per tree.
-    chains: Vec<Vec<[Fp; 16]>>,
+    /// Leaf lanes.
+    leaf: Vec<Fp>,
+    /// Chain permutation inputs.
+    chain: Vec<[Fp; 16]>,
 }
 
 fn chain(lanes: &[Fp], index: u64, groups: &[BTreeMap<u64, [Digest; 4]>]) -> Result<Vec<[Fp; 16]>> {
@@ -182,8 +192,8 @@ fn chain(lanes: &[Fp], index: u64, groups: &[BTreeMap<u64, [Digest; 4]>]) -> Res
     Ok(perms)
 }
 
-/// Work check, query draws and the openings of every tree of round `i`.
-fn round(r: &mut Reader, t: &mut Duplex, i: usize, roots: &[Digest]) -> Result<(Fp, Vec<Query>)> {
+/// Work check, query draws and the openings of the tree of round `i`.
+fn round(r: &mut Reader, t: &mut Duplex, i: usize, root: Digest) -> Result<(Fp, Vec<Query>)> {
     let h = 2 * LEVELS[i];
     let nonce = u64::from_be_bytes(r.take()?);
     if nonce >= starkryoshka_field::MODULUS {
@@ -205,26 +215,17 @@ fn round(r: &mut Reader, t: &mut Duplex, i: usize, roots: &[Digest]) -> Result<(
     let mut sorted: Vec<u64> = draws.iter().map(|d| d.0).collect();
     sorted.sort_unstable();
     sorted.dedup();
-    let trees: Vec<Opened> = roots
-        .iter()
-        .map(|&root| open(r, &sorted, i == 1, LEVELS[i], root))
-        .collect::<Result<_>>()?;
+    let tree = open(r, &sorted, i == 1, LEVELS[i], root)?;
     let omega = omega(i);
     let mut queries = Vec::new();
     for &(index, lane) in &draws {
-        let mut leaves = Vec::new();
-        let mut chains = Vec::new();
-        for tree in &trees {
-            let lanes = tree.lanes.get(&index).ok_or(Error::Inner)?.clone();
-            chains.push(chain(&lanes, index, &tree.groups)?);
-            leaves.push(lanes);
-        }
+        let leaf = tree.lanes.get(&index).ok_or(Error::Inner)?.clone();
         queries.push(Query {
             index,
             lane,
             x: Fp::COSET_SHIFT * omega.pow(index),
-            leaves,
-            chains,
+            chain: chain(&leaf, index, &tree.groups)?,
+            leaf,
         });
     }
     Ok((work, queries))
@@ -302,13 +303,13 @@ impl Table {
         }
         Ok(out)
     }
-    fn chain(&mut self, tree: Tree, j: usize, q: &Query, which: usize) -> Result<()> {
+    fn chain(&mut self, tree: Tree, j: usize, q: &Query) -> Result<()> {
         let i = tree.round();
         let f = tree.chain(j);
         let absorb = LEAF_BLOCKS[i] - 1;
         let omega = omega(i);
         let mut routed = 0usize;
-        for (k, &input) in q.chains[which].iter().enumerate() {
+        for (k, &input) in q.chain.iter().enumerate() {
             self.perm(f + k, input)?;
             let row = 3 * (f + k) + 2;
             let mask = (1u64 << (2 * routed)) - 1;
@@ -381,6 +382,132 @@ impl Table {
     }
 }
 
+/// What the lookup argument leaves in the transcript.
+#[derive(Default)]
+struct Lookup {
+    /// Round messages of each layer, one block each.
+    messages: Vec<Vec<[Ef; 4]>>,
+    /// Coins of the rounds of each layer.
+    coins: Vec<Vec<Ef>>,
+    /// Nodes of each layer.
+    nodes: Vec<[Ef; 8]>,
+    /// The two coordinates and the weight after each layer.
+    next: Vec<[Ef; 3]>,
+}
+
+impl Lookup {
+    fn read(r: &mut Reader, t: &mut Duplex) -> Result<Self> {
+        let mut out = Self::default();
+        for layer in 0..=LAYERS {
+            let mut messages = Vec::new();
+            let mut coins = Vec::new();
+            for _ in 0..2 * layer {
+                let m: [Ef; 4] = r.efs()?;
+                t.fields(&m);
+                messages.push(m);
+                coins.push(t.draw());
+            }
+            let v: [Ef; 8] = r.efs()?;
+            t.fields(&v);
+            out.messages.push(messages);
+            out.coins.push(coins);
+            out.nodes.push(v);
+            out.next.push(t.draws());
+        }
+        Ok(out)
+    }
+    /// Coordinates of the point after a layer.
+    fn point(&self, layer: usize) -> Vec<Ef> {
+        let [u0, u1, _] = self.next[layer];
+        [&[u0, u1], &self.coins[layer][..]].concat()
+    }
+}
+
+impl Table {
+    /// Claims, coins and coordinates of the lookup argument, its layer rows
+    /// and the products of the zerocheck.
+    fn lookup(&mut self, g: &Lookup, sum: Ef, zc: &[[Ef; ZC_DEGREE]; ZC]) -> Result<()> {
+        let mut weight = sum;
+        let mut claim = Ef::ZERO;
+        for layer in 0..=LAYERS {
+            if layer > 0 {
+                let point = g.point(layer - 1);
+                let rounds = g.messages[layer].iter().zip(&g.coins[layer]);
+                for (j, (m, &r)) in rounds.enumerate() {
+                    let row = 3 * round_at(layer, j) + 2;
+                    self.set_ef(row - 3, RHO, point[j]);
+                    claim = step(claim, m, point[j], r);
+                    self.set_ef(row, CLAIM, claim);
+                    self.set_ef(row, COIN, r);
+                }
+            }
+            let v = &g.nodes[layer];
+            let [u0, u1, lambda] = g.next[layer];
+            let [n, d] = combine(v);
+            if n + weight * d != claim {
+                return Err(Error::Relation);
+            }
+            let row = layer_row(layer);
+            for (k, &x) in v.iter().enumerate() {
+                self.set_ef(row, NODES + 3 * k, x);
+            }
+            for (k, x) in [u0, u1, lambda].into_iter().enumerate() {
+                self.set_ef(row, NEXT_COINS + 3 * k, x);
+            }
+            let out = descend(v, [u0, u1], lambda);
+            self.set_ef(row, CLAIM_IN, claim);
+            self.set_ef(row, LAMBDA, weight);
+            self.set_ef(row, CLAIM_OUT, out);
+            self.set_ef(row, INVERSE, d.inv().ok_or(Error::Relation)?);
+            if layer < LAYERS {
+                self.nodes(layer, v, claim, u0, out)?;
+            } else {
+                // The last constrained row leads here, with a zero coin.
+                self.set_ef(3 * nodes(layer) + 2, CLAIM, claim);
+            }
+            weight = lambda;
+            claim = out;
+        }
+        let rows = &g.point(LAYERS)[TERM_LOG..];
+        for (j, m) in zc.iter().enumerate() {
+            for (half, m) in m.as_chunks::<4>().0.iter().enumerate() {
+                let row = 3 * (ZEROCHECK + 2 * j + half) - 1;
+                self.set_ef(row, RHO, rows[j]);
+                self.set_ef(row, PRODUCT, rows[j] * m.iter().copied().sum::<Ef>());
+            }
+        }
+        Ok(())
+    }
+    /// The blocks of the nodes of a layer look like rounds to the
+    /// constraint. The first keeps a zero coordinate; the coordinate before
+    /// the second leads from its claim to the claim of the next layer.
+    fn nodes(&mut self, layer: usize, v: &[Ef; 8], claim: Ef, u0: Ef, out: Ef) -> Result<()> {
+        let row = 3 * nodes(layer) + 2;
+        let (first, second) = (
+            core::array::from_fn(|k| v[k]),
+            core::array::from_fn(|k| v[4 + k]),
+        );
+        let coin = self.ef(row, OUT);
+        // The first block of the top nodes follows no claimed row.
+        let middle = if layer == 0 {
+            Ef::ZERO
+        } else {
+            step(claim, &first, Ef::ZERO, coin)
+        };
+        self.set_ef(row, CLAIM, middle);
+        self.set_ef(row, COIN, coin);
+        let sum: Ef = second.iter().copied().sum();
+        let rho = (step(middle, &second, Ef::ZERO, u0) - out) * sum.inv().ok_or(Error::Relation)?;
+        self.set_ef(row, RHO, rho);
+        self.set_ef(row + 3, CLAIM, out);
+        self.set_ef(row + 3, COIN, u0);
+        Ok(())
+    }
+    fn ef(&self, row: usize, col: usize) -> Ef {
+        Ef(core::array::from_fn(|k| self.0[slot(row, col + k)]))
+    }
+}
+
 fn multilinear(mut table: Vec<Ef>, point: &[Ef]) -> Ef {
     for &c in point {
         let half = table.len() / 2;
@@ -416,13 +543,12 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
     let (main_root, main_first) = (r.digest()?, r.base()?);
     t.commit(&main_root, main_first);
     p.bus = t.draws();
-    let (aux_root, aux_first) = (r.digest()?, r.base()?);
-    t.commit(&aux_root, aux_first);
     p.roots[0] = main_root;
-    p.roots[1] = aux_root;
-    p.first = [main_first, aux_first];
+    p.first = main_first;
+    let lookup = Lookup::read(&mut r, &mut t)?;
+    p.term.copy_from_slice(&lookup.point(LAYERS)[..TERM_LOG]);
+    p.lambda = lookup.next[LAYERS][2];
     p.alpha = t.draw();
-    p.rho = t.draws();
     let mut zc = [[Ef::ZERO; ZC_DEGREE]; ZC];
     for j in 0..ZC {
         zc[j] = r.efs()?;
@@ -430,16 +556,14 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
         p.point[j] = t.draw();
     }
     p.main = r.efs()?;
-    p.aux = r.efs()?;
     t.fields(&p.main);
-    t.fields(&p.aux);
     p.eta = t.draw();
     // The WHIR session.
     t.cursor = 4;
-    let values = starkryoshka_rvm::proof::native::values(&p.main, &p.aux, p.eta);
-    t.fields(&[values.0]);
-    t.fields(&[values.1]);
-    [p.wa, p.wb] = t.draws();
+    let value = starkryoshka_rvm::proof::native::value(&p.main, p.eta);
+    t.fields(&[value]);
+    // The first coin batches several tables. This proof has one.
+    [_, p.beta] = t.draws();
     let folds =
         |r: &mut Reader, t: &mut Duplex, p: &mut Publics, range: core::ops::Range<usize>| {
             for i in range {
@@ -450,41 +574,34 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
             Ok::<(), Error>(())
         };
     folds(&mut r, &mut t, &mut p, 0..K)?;
-    p.roots[2] = r.digest()?;
-    t.block(&p.roots[2]);
+    p.roots[1] = r.digest()?;
+    t.block(&p.roots[1]);
     p.ood = t.draw();
     let ood_answer = r.ef()?;
     t.fields(&[ood_answer]);
-    let (work0, round0) = round(&mut r, &mut t, 0, &[aux_root, main_root])?;
+    let (work0, round0) = round(&mut r, &mut t, 0, main_root)?;
     let coins0 = &p.coins[..K];
-    let mut values0 = Vec::new();
     let mut answers0 = [Ef::ZERO; Q[0]];
     for (j, q) in round0.iter().enumerate() {
         let xs = inverse_powers(q.x)?;
-        let leaf = |l: &[Fp]| l.iter().map(|&v| Ef::from_base(v)).collect::<Vec<_>>();
-        let va = fold_base(&leaf(&q.leaves[0]), &xs, coins0);
-        let vm = fold_base(&leaf(&q.leaves[1]), &xs, coins0);
-        answers0[j] = va + p.wa * vm;
-        values0.push([va, vm]);
+        let leaf: Vec<Ef> = q.leaf.iter().map(|&v| Ef::from_base(v)).collect();
+        answers0[j] = fold_base(&leaf, &xs, coins0);
     }
     t.fields(&answers0);
     p.gamma0 = t.draw();
     folds(&mut r, &mut t, &mut p, K..2 * K)?;
     let finals: [Ef; FINAL] = r.efs()?;
     t.fields(&finals);
-    let (work1, round1) = round(&mut r, &mut t, 1, &[p.roots[2]])?;
+    let (work1, round1) = round(&mut r, &mut t, 1, p.roots[1])?;
     let coins1 = &p.coins[K..2 * K];
     let mut values1 = Vec::new();
     let mut answers1 = [Ef::ZERO; Q[1]];
     for (j, q) in round1.iter().enumerate() {
         let xs = inverse_powers(q.x)?;
-        let lanes: Vec<Ef> = q.leaves[0].iter().map(|&v| Ef::from_base(v)).collect();
+        let lanes: Vec<Ef> = q.leaf.iter().map(|&v| Ef::from_base(v)).collect();
         let lo = fold_half(&lanes[..48], 0, &xs, coins1);
         let hi = fold_half(&lanes[48..], 1, &xs, coins1);
-        let mut full: Vec<Ef> = q.leaves[0]
-            .chunks(3)
-            .map(|c| Ef([c[0], c[1], c[2]]))
-            .collect();
+        let mut full: Vec<Ef> = q.leaf.chunks(3).map(|c| Ef([c[0], c[1], c[2]])).collect();
         if fold(&mut full, &xs, coins1) != lo + hi {
             return Err(Error::Inner);
         }
@@ -498,38 +615,30 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
         return Err(Error::Encoding);
     }
     p.v = multilinear(finals.to_vec(), &p.coins[2 * K..N]);
-    // The zerocheck of an honest proof ends at the constraint polynomial.
-    // The WHIR chain is checked by the terminal claim on the table.
     let replay = native::replay(key, &words, &p)?;
-    let last: Ef = (zc.iter().zip(&replay.zc))
-        .flat_map(|(m, c)| m.iter().zip(c).map(|(&m, &c)| m * c))
-        .sum();
-    if last != replay.air {
-        return Err(Error::Relation);
-    }
     // Permutation rows.
     let mut w = Table(vec![Fp::ZERO; SIZE]);
     for (k, &input) in t.inputs.iter().enumerate() {
         w.perm(k, input)?;
     }
     for (j, q) in round0.iter().enumerate() {
-        w.chain(Tree::Aux, j, q, 0)?;
-        w.chain(Tree::Main, j, q, 1)?;
+        w.chain(Tree::Zero, j, q)?;
     }
     for (j, q) in round1.iter().enumerate() {
-        w.chain(Tree::One, j, q, 0)?;
+        w.chain(Tree::One, j, q)?;
     }
+    // The WHIR chain and the end of the zerocheck are claims on the table.
+    w.lookup(&lookup, replay.sum, &zc)?;
     // Query rows.
     for (j, q) in round0.iter().enumerate() {
         let b = block(0, j);
-        w.fold_row(b, &q.leaves[0], q.x, values0[j][0])?;
-        w.fold_row(b + 1, &q.leaves[1], q.x, values0[j][1])?;
+        w.fold_row(b, &q.leaf, q.x, answers0[j])?;
         w.term_row(b + 2, 0, q.x, q.lane, &p.coins)?;
     }
     for (j, q) in round1.iter().enumerate() {
         let b = block(1, j);
-        w.fold_row(b, &q.leaves[0][..48], q.x, values1[j][0])?;
-        w.fold_row(b + 1, &q.leaves[0][48..], q.x, values1[j][1])?;
+        w.fold_row(b, &q.leaf[..48], q.x, values1[j][0])?;
+        w.fold_row(b + 1, &q.leaf[48..], q.x, values1[j][1])?;
         w.term_row(b + 2, 1, q.x, q.lane, &p.coins)?;
     }
     for (r, lane) in [work0, work1].into_iter().enumerate() {

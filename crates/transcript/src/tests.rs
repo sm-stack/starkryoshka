@@ -228,6 +228,12 @@ fn grinding_binds_queries() -> Result<(), Error> {
             verifier.challenge_bytes(b"q", 7)?
         );
     }
+    // A search from past the first nonce finds the next valid one.
+    let first = init::<K>()?.fork().grind(7, 8)?;
+    let next = init::<K>()?.grind_from(7, 8, first + 1)?;
+    assert!(next > first);
+    init::<K>()?.verify_grinding(7, 8, next)?;
+    assert_eq!(init::<K>()?.grind_from(7, 8, first)?, first);
     let mut t = init::<K>()?;
     assert_eq!(t.grind(0, 257), Err(Error::InvalidDifficulty));
     Ok(())

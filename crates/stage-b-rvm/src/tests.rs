@@ -3,7 +3,11 @@ use crate::{
     air::{self, Consts},
     build,
     claims::{self, Pattern, Sink},
-    layout::{COLS, NEXT, NP, NT, ROWS, SHIFT, USED, block, sel, selectors, slot},
+    layout::{
+        CLAIM, CLAIM_IN, CLAIM_OUT, COIN, COLS, INVERSE, LAMBDA, LAYERS, NEXT, NEXT_COINS, NODES,
+        NP, NT, PRODUCT, RHO, ROWS, SHIFT, USED, ZEROCHECK, block, layer_row, nodes, round, sel,
+        selectors, slot,
+    },
     native, prove,
     script::{Positions, RATE},
     select, verify,
@@ -45,19 +49,23 @@ fn witness() -> Result<(PublicInputs, Witness)> {
 fn shape_is_fixed() -> Result {
     let p = Policy::CORE_SHRINK_N19.schedule()?;
     assert_eq!(p.log_degree, 19);
-    assert_eq!(p.log_inv_rate, 10);
+    assert_eq!(p.log_inv_rate, 8);
     assert_eq!(p.folding_factors, [5, 5]);
     assert_eq!(p.domain_shrink, [2, 1]);
     assert_eq!(p.num_queries, Q.map(|q| u8::try_from(q).unwrap_or(0)));
-    assert_eq!(p.grinding_bits_queries, [22, 20]);
+    assert_eq!(p.grinding_bits_queries, [20, 20]);
     assert_eq!(Positions::new().blocks, NT);
-    assert_eq!((NT, NP, USED), (241, 1273, 3948));
-    assert_eq!(air::CONSTRAINTS, 258);
+    assert_eq!((NT, NP, USED), (321, 1105, 3471));
+    assert_eq!(air::CONSTRAINTS, 260);
     Ok(())
 }
 
 /// Rows whose constraints do not vanish.
 fn failures(table: &[Fp], consts: &Consts) -> Vec<usize> {
+    failures_in(table, consts, 0..ROWS)
+}
+
+fn failures_in(table: &[Fp], consts: &Consts, rows: core::ops::Range<usize>) -> Vec<usize> {
     let get = |row: usize, col: usize| {
         if row < ROWS {
             Ef::from_base(table[slot(row, col)])
@@ -67,16 +75,15 @@ fn failures(table: &[Fp], consts: &Consts) -> Vec<usize> {
     };
     let alpha = Ef([Fp::from_u64(3), Fp::from_u64(5), Fp::from_u64(7)]);
     let aps = selectors();
-    (0..ROWS)
-        .filter(|&row| {
-            let cur: [Ef; COLS] = core::array::from_fn(|c| get(row, c));
-            let next: [Ef; NEXT.len()] = core::array::from_fn(|i| get(row + 1, NEXT[i]));
-            let shift: [Ef; SHIFT.len()] = core::array::from_fn(|i| get(row + 3, SHIFT[i]));
-            let s: [Ef; sel::COUNT] =
-                core::array::from_fn(|i| Ef::from_u64(u64::from(select::contains(aps[i], row))));
-            air::evaluate(&cur, &next, &shift, &s, consts, alpha) != Ef::ZERO
-        })
-        .collect()
+    rows.filter(|&row| {
+        let cur: [Ef; COLS] = core::array::from_fn(|c| get(row, c));
+        let next: [Ef; NEXT.len()] = core::array::from_fn(|i| get(row + 1, NEXT[i]));
+        let shift: [Ef; SHIFT.len()] = core::array::from_fn(|i| get(row + 3, SHIFT[i]));
+        let s: [Ef; sel::COUNT] =
+            core::array::from_fn(|i| Ef::from_u64(u64::from(select::contains(aps[i], row))));
+        air::evaluate(&cur, &next, &shift, &s, consts, alpha) != Ef::ZERO
+    })
+    .collect()
 }
 
 /// Index of every claim that the table does not satisfy.
@@ -144,10 +151,10 @@ fn every_region_is_bound() -> Result {
         (0, 0),                   // statement lane
         (3 * 10, 5),              // transcript message lane
         (3 * (NT - 1) + 2, 40),   // last transcript output
-        (3 * NT, 3),              // first aux leaf block
+        (3 * NT, 3),              // first leaf block
         (3 * (NT + 20) + 2, 48),  // chain index
-        (block(0, 0), 7),         // aux leaf lane
-        (block(0, 0) + 1, 54),    // main fold value
+        (block(0, 0), 7),         // leaf lane
+        (block(0, 0), 54),        // round-zero fold value
         (block(0, 3) + 2, 20),    // digit
         (block(1, 2), 47),        // round-one low half
         (block(1, 2) + 1, 0),     // round-one high half
@@ -162,6 +169,96 @@ fn every_region_is_bound() -> Result {
             !rows.is_empty() || !claims.is_empty(),
             "cell ({row}, {col}) is free"
         );
+    }
+    Ok(())
+}
+
+/// The cells with a nonzero weight in some claim.
+struct Weighed {
+    claim: Vec<Ef>,
+    touched: Vec<usize>,
+    bound: Vec<bool>,
+}
+impl Sink for Weighed {
+    fn term(&mut self, row: usize, pattern: Pattern, coef: Ef) {
+        pattern.each(|col, w| {
+            let at = slot(row, col);
+            self.claim[at] += coef * w;
+            self.touched.push(at);
+        });
+    }
+    fn value(&mut self, _: Ef) {}
+    fn end(&mut self) {
+        for at in self.touched.drain(..) {
+            self.bound[at] |= self.claim[at] != Ef::ZERO;
+            self.claim[at] = Ef::ZERO;
+        }
+    }
+}
+
+/// Every cell of the lookup argument that carries a value is bound: the
+/// messages and nodes, their copies, the coins, the claims and the products.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
+fn the_lookup_argument_is_bound() -> Result {
+    let (public, w) = witness()?;
+    let consts = Consts::new(w.publics.coins, w.publics.roots);
+    let third = |perm: usize| 3 * perm + 2;
+    let mut cells = Vec::new();
+    for layer in 0..=LAYERS {
+        let row = layer_row(layer);
+        for col in [
+            NODES,
+            NODES + 11,
+            NODES + 12,
+            NODES + 23,
+            NEXT_COINS,
+            NEXT_COINS + 4,
+            NEXT_COINS + 8,
+            CLAIM_IN + 1,
+            LAMBDA + 2,
+            CLAIM_OUT,
+            INVERSE + 1,
+        ] {
+            cells.push((row, col));
+        }
+        cells.push((3 * nodes(layer), 2));
+        cells.push((3 * nodes(layer) + 3, 9));
+        for j in 0..2 * layer {
+            let perm = round(layer, j);
+            cells.push((3 * perm, 7));
+            cells.push((third(perm), CLAIM + 1));
+            cells.push((third(perm), COIN + 2));
+            cells.push((third(perm - 1), RHO));
+        }
+        if layer < LAYERS {
+            cells.push((third(nodes(layer) + 1), CLAIM));
+        }
+    }
+    for perm in ZEROCHECK - 1..ZEROCHECK + 25 {
+        cells.push((third(perm), RHO + 1));
+        cells.push((third(perm), PRODUCT + 2));
+    }
+    // Honest claims hold, so a change of one cell breaks every claim that
+    // weighs it. Constraints read a cell from its row and three rows before.
+    let mut weighed = Weighed {
+        claim: vec![Ef::ZERO; crate::layout::SIZE],
+        touched: Vec::new(),
+        bound: vec![false; crate::layout::SIZE],
+    };
+    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public)?, &w.publics)?;
+    let pos = Positions::new();
+    claims::emit(&pos, &replay, &w.publics, Ef::ONE, Ef::TWO, &mut weighed);
+    let mut t = w.table;
+    for (row, col) in cells {
+        let at = slot(row, col);
+        t[at] += Fp::ONE;
+        let near = row.saturating_sub(3)..row + 1;
+        assert!(
+            weighed.bound[at] || !failures_in(&t, &consts, near).is_empty(),
+            "cell ({row}, {col}) is free"
+        );
+        t[at] -= Fp::ONE;
     }
     Ok(())
 }
@@ -188,8 +285,8 @@ fn check_rejections(params: &Params, public: PublicInputs, proof: &[u8]) {
     for i in [
         5,
         40,
-        32 + 112 + 7,
-        32 + 112 + 24 * 100 + 1,
+        32 + 72 + 7,
+        32 + 72 + 24 * 100 + 1,
         start - 1,
         start + 30,
         start + 96 + 50,
@@ -254,6 +351,7 @@ fn production() -> Result {
         proved.bytes.len(),
         now.elapsed()
     );
+    assert!(proved.bytes.len() < 40_000);
     let now = std::time::Instant::now();
     verify(&PRODUCTION, public, &proved.bytes)?;
     std::println!("verified in {:?}", now.elapsed());
@@ -270,19 +368,21 @@ fn production() -> Result {
 #[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
 fn every_public_value_is_bound() -> Result {
     let (public, w) = witness()?;
-    let edits: [Edit; 13] = [
-        ("root", |p| p.roots[2][1] += Fp::ONE),
-        ("first", |p| p.first[1] += Fp::ONE),
+    let edits: [Edit; 15] = [
+        ("root", |p| p.roots[1][1] += Fp::ONE),
+        ("first", |p| p.first += Fp::ONE),
         ("bus", |p| p.bus[1] += Ef::ONE),
-        ("rho", |p| p.rho[4] += Ef::ONE),
+        ("term", |p| p.term[4] += Ef::ONE),
+        ("lambda", |p| p.lambda += Ef::ONE),
+        ("alpha", |p| p.alpha += Ef::ONE),
         ("point", |p| p.point[7] += Ef::ONE),
         ("main opening", |p| p.main[70] += Ef::ONE),
-        ("aux opening", |p| p.aux[20] += Ef::ONE),
         ("eta", |p| p.eta += Ef::ONE),
-        ("whir alpha", |p| p.wa += Ef::ONE),
+        ("claim coin", |p| p.beta += Ef::ONE),
         ("coin", |p| p.coins[17] += Ef::ONE),
         ("ood", |p| p.ood += Ef::ONE),
         ("gamma", |p| p.gamma0 += Ef::ONE),
+        ("last gamma", |p| p.gamma1 += Ef::ONE),
         ("v", |p| p.v += Ef::ONE),
     ];
     for (name, edit) in edits {
@@ -373,7 +473,7 @@ fn statement_fixture(name: &str) -> Result<PublicInputs> {
 /// n18 and checked by the native verifier. The core proof must equal its
 /// fixture byte for byte.
 #[test]
-#[ignore = "proves the core machine (about 20 s, 0.7 GB) and production Stage B"]
+#[ignore = "proves the core machine (about 5 s, 0.4 GB) and production Stage B"]
 fn pipeline_from_the_shrink_proof() -> Result {
     use starkryoshka_rvm::{
         layout::Layout,

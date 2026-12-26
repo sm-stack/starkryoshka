@@ -3,9 +3,10 @@
 //! Every constraint has degree at most eight, counting the selector.
 //!
 //! The permutation, transcript and chain constraints are those of the frozen
-//! Stage B with three trees instead of two. Fold rows fold one leaf, or one
-//! half of a round-one leaf, at the public coins; term rows evaluate the
-//! WHIR equality weight of a query point.
+//! Stage B. Fold rows fold one leaf, or one half of a round-one leaf, at the
+//! public coins; term rows evaluate the WHIR equality weight of a query
+//! point. The lookup argument adds one constraint for a round, two for a
+//! layer row's children and one for the products of the zerocheck.
 #![allow(
     clippy::many_single_char_names,
     clippy::needless_range_loop,
@@ -14,23 +15,25 @@
 use crate::{
     N,
     layout::{
-        A, ACC, B, B0, B1, CARRY, COLS, DIGITS, F1, F2, F3, F4, F5, F6, F7, FA, FB, INV, K,
-        LEAF_BLOCKS, LEAF_CAP, LEVELS, NDIGITS, NEXT, NODE, NY, OUT, PARTIAL, POW, REM, S_IN,
-        SHIFT, SPLIT, TA, TB, TERM, Tree, VALUE, WIDTH, X, X4, X16, XC, XQ, Y, omega, sel,
+        A, ACC, B, B0, B1, CARRY, CLAIM, CLAIM_IN, CLAIM_OUT, COIN, COLS, DIGITS, F1, F2, F3, F4,
+        F5, F6, F7, FA, FB, INV, INVERSE, K, LAMBDA, LEAF_BLOCKS, LEAF_CAP, LEVELS, NDIGITS, NEXT,
+        NEXT_COINS, NODE, NODES, NY, OUT, PARTIAL, POW, PRODUCT, REM, RHO, S_IN, SHIFT, SPLIT, TA,
+        TB, TERM, Tree, VALUE, WIDTH, X, X4, X16, XC, XQ, Y, omega, sel,
     },
 };
 pub use starkryoshka_circuit_dsl::stage_b::air::{
     U, U2, external, fold, full, internal, partial_key, sbox, triple,
 };
 use starkryoshka_field::{Ef, Fp};
+use starkryoshka_rvm::gkr::{combine, descend};
 
 /// Constants of the constraint polynomial, fixed before batching.
 #[derive(Clone, Copy, Debug)]
 pub struct Consts {
     /// WHIR folding coins.
     pub coins: [Ef; N],
-    /// Roots of `main`, `aux` and round one.
-    pub roots: [[Fp; 4]; 3],
+    /// Roots of `main` and round one.
+    pub roots: [[Fp; 4]; 2],
     /// Evaluation domain generators.
     pub omega: [Fp; 2],
     /// Absorptions per chain, minus one.
@@ -42,7 +45,7 @@ pub struct Consts {
 impl Consts {
     /// Bind the public values.
     #[must_use]
-    pub fn new(coins: [Ef; N], roots: [[Fp; 4]; 3]) -> Self {
+    pub fn new(coins: [Ef; N], roots: [[Fp; 4]; 2]) -> Self {
         Self {
             coins,
             roots,
@@ -73,7 +76,16 @@ impl Acc {
 }
 
 /// Count of batched constraints.
-pub const CONSTRAINTS: usize = 68 + 58 + 32 + 4 + 16 + 12 + 10 + 5 + 1 + 50 + 2;
+pub const CONSTRAINTS: usize = 68 + 58 + 32 + 4 + 16 + 8 + 10 + 5 + 1 + 50 + 2 + 2 + 1 + 3;
+
+/// One round of the lookup argument: the claim after the message `m`, the
+/// coordinate `rho` and the coin `r`. The message holds coefficients one to
+/// four of a polynomial `p` with `(1 - rho) p(0) + rho p(1) = claim`.
+#[must_use]
+pub fn round(claim: Ef, m: &[Ef; 4], rho: Ef, r: Ef) -> Ef {
+    let sum = m[0] + m[1] + m[2] + m[3];
+    claim - rho * sum + r * (m[0] + r * (m[1] + r * (m[2] + r * m[3])))
+}
 
 /// Fold a round-one half leaf: `lanes` holds sixteen extension elements at
 /// positions `16 h ..16 h + 16` of the full leaf, the other half is zero.
@@ -188,16 +200,16 @@ pub fn evaluate(
         }
         acc.push(fb * (digest[l] - child));
     }
-    acc.close(s[sel::CA] + s[sel::CM] + s[sel::C1]);
-    for (tree, selector) in Tree::ALL.into_iter().zip([sel::CA, sel::CM, sel::C1]) {
+    acc.close(s[sel::C0] + s[sel::C1]);
+    for (tree, selector) in Tree::ALL.into_iter().zip([sel::C0, sel::C1]) {
         for l in 0..4 {
-            acc.push(fe * (digest[l] - c.roots[tree.root()][l]));
+            acc.push(fe * (digest[l] - c.roots[tree.round()][l]));
         }
         acc.close(s[selector]);
     }
     // Transitions to the next chain row, with round-one corrections.
     let (sc, sn) = (s[sel::C], s[sel::N1]);
-    let [rem1, a1, bb1, acc1, pow1] = *shift;
+    let [rem1, a1, bb1, acc1, pow1, _] = *shift;
     let (a, b, rem, x, pow) = (cur[A], cur[B], cur[REM], cur[ACC], cur[POW]);
     acc.push(sc * (a1 - a + fa - fe * c.absorb[0]) - sn * fe * (c.absorb[1] - c.absorb[0]));
     acc.push(sc * (bb1 - b + fb - fe * c.levels[0]) - sn * fe * (c.levels[1] - c.levels[0]));
@@ -220,16 +232,12 @@ pub fn evaluate(
         acc.push(xs[i + 1] - xs[i].square());
     }
     acc.push(xs[0] * cur[XC] - Ef::ONE);
-    acc.close(s[sel::FA] + s[sel::FM] + s[sel::FL] + s[sel::FH]);
+    acc.close(s[sel::F0] + s[sel::FL] + s[sel::FH]);
     let value = triple(&cur[VALUE..]);
     let f0 = fold_base(cur, &xs, &c.coins[..K]);
     let lo = fold_half(cur, 0, &xs, &c.coins[K..2 * K]);
     let hi = fold_half(cur, 1, &xs, &c.coins[K..2 * K]);
-    acc.push(
-        (s[sel::FA] + s[sel::FM]) * (value - f0)
-            + s[sel::FL] * (value - lo)
-            + s[sel::FH] * (value - hi),
-    );
+    acc.push(s[sel::F0] * (value - f0) + s[sel::FL] * (value - lo) + s[sel::FH] * (value - hi));
     acc.close(Ef::ONE);
     // Term rows.
     let xq = cur[XQ];
@@ -254,6 +262,27 @@ pub fn evaluate(
     acc.push(s[sel::TQ0] * (ta - p0[0]) + s[sel::TQ1] * (ta - p1[0]));
     acc.push(s[sel::TQ0] * (tb - p0[1]) + s[sel::TQ1] * (tb - p1[1]));
     acc.close(Ef::ONE);
+    // Rounds of the lookup argument. The rows before a permutation of values
+    // are not rounds, but the constraint holds there as well: their
+    // coordinate is not claimed, and it makes up for the difference.
+    let message: [Ef; 4] = core::array::from_fn(|k| triple(&next_state[3 * k..]));
+    let rho = triple(&cur[RHO..]);
+    acc.push(triple(&cur[COIN..]) - triple(&cur[OUT..]));
+    let claim = round(triple(&cur[CLAIM..]), &message, rho, triple(&shift[3..]));
+    acc.push(triple(shift) - claim);
+    acc.close(s[sel::GR]);
+    // Zerocheck: the part of a round that is not linear in the table.
+    let sum = message[0] + message[1] + message[2] + message[3];
+    acc.push(triple(&cur[PRODUCT..]) - rho * sum);
+    acc.close(s[sel::ZR]);
+    // Layers of the lookup argument.
+    let nodes: [Ef; 8] = core::array::from_fn(|k| triple(&cur[NODES + 3 * k..]));
+    let [u0, u1, lambda] = core::array::from_fn(|k| triple(&cur[NEXT_COINS + 3 * k..]));
+    let [n, d] = combine(&nodes);
+    acc.push(n + triple(&cur[LAMBDA..]) * d - triple(&cur[CLAIM_IN..]));
+    acc.push(d * triple(&cur[INVERSE..]) - Ef::ONE);
+    acc.push(triple(&cur[CLAIM_OUT..]) - descend(&nodes, [u0, u1], lambda));
+    acc.close(s[sel::LR]);
     acc.total
 }
 

@@ -1,6 +1,6 @@
 //! Zerocheck prover and the outer proof.
 use crate::{
-    DEGREE, Error, Publics, ROUNDS, Result,
+    DEGREE, Error, Publics, ROUNDS, Result, TARGET_BYTES,
     air::{Consts, evaluate},
     claims::{self, Pattern, Sink},
     layout::{COLS, NEXT, OPENINGS, ROWS, SHIFT, SIZE, sel, selectors, slot},
@@ -26,11 +26,18 @@ struct Zerocheck {
     openings: [Ef; OPENINGS],
 }
 
-fn split(row: &[Ef]) -> ([Ef; COLS], [Ef; 20], [Ef; 5], [Ef; sel::COUNT]) {
+type Split = (
+    [Ef; COLS],
+    [Ef; NEXT.len()],
+    [Ef; SHIFT.len()],
+    [Ef; sel::COUNT],
+);
+
+fn split(row: &[Ef]) -> Split {
     let cur = core::array::from_fn(|i| row[i]);
     let next = core::array::from_fn(|i| row[COLS + i]);
-    let shift = core::array::from_fn(|i| row[COLS + 20 + i]);
-    let s = core::array::from_fn(|i| row[COLS + 25 + i]);
+    let shift = core::array::from_fn(|i| row[COLS + NEXT.len() + i]);
+    let s = core::array::from_fn(|i| row[OPENINGS + i]);
     (cur, next, shift, s)
 }
 
@@ -226,7 +233,6 @@ pub fn prove(
     let mut dense = Dense(&mut weights, Ef::ZERO);
     claims::emit(&Positions::new(), &replay, &p, power, delta, &mut dense);
     value += dense.1;
-    let pcs = oracle.open(&mut t, &deep, &weights, value)?;
     let mut out = root.to_vec();
     out.extend(raw);
     out.extend(y0);
@@ -238,7 +244,8 @@ pub fn prove(
     for x in &z.openings {
         out.extend(x.to_be_bytes());
     }
-    out.extend(pcs);
+    let target = TARGET_BYTES.saturating_sub(out.len());
+    out.extend(oracle.open_within(&mut t, &deep, &weights, value, target)?);
     Ok(Proved {
         bytes: out,
         publics: p,

@@ -205,6 +205,9 @@ fn open<H: Hasher, T: starkryoshka_field::Element>(
     Ok(drawn)
 }
 
+/// Nonces of the last round that [`Committed::open_within`] tries.
+pub const ATTEMPTS: usize = 64;
+
 /// A committed table of `2^K0 WIDTH0` base-field entries: `2^17` for the
 /// default `K0 = FOLD`, `2^18` for `K0 = 6`.
 pub struct Committed<H: Hasher, const K0: usize = FOLD> {
@@ -285,13 +288,31 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
     ///
     /// # Errors
     /// Rejects a false claim, wrong sizes and transcript failures.
-    #[allow(clippy::too_many_lines, reason = "one transcript in protocol order")]
     pub fn open(
         &self,
         t: &mut Transcript<H>,
         deep: &Deep<K0>,
         weights: &[Ef],
         claim: Ef,
+    ) -> Result<Vec<u8>> {
+        self.open_within(t, deep, weights, claim, usize::MAX)
+    }
+
+    /// [`Self::open`] with a target length. The length depends on how far the
+    /// authentication paths overlap, so the prover takes the first valid
+    /// nonce of the last round whose queries meet the target, or the shortest
+    /// opening of [`ATTEMPTS`] nonces. The verifier is the same.
+    ///
+    /// # Errors
+    /// Rejects a false claim, wrong sizes and transcript failures.
+    #[allow(clippy::too_many_lines, reason = "one transcript in protocol order")]
+    pub fn open_within(
+        &self,
+        t: &mut Transcript<H>,
+        deep: &Deep<K0>,
+        weights: &[Ef],
+        claim: Ef,
+        target: usize,
     ) -> Result<Vec<u8>> {
         let r0 = Self::ROWS0;
         if weights.len() != r0 * WIDTH0 {
@@ -393,18 +414,35 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             out.extend(x.to_be_bytes());
         }
         t.absorb_fields(b"beep/pf", 0, &f)?;
-        out.extend(t.grind(1, params.work[1])?.to_be_bytes());
-        open(
-            t,
-            &params,
-            1,
-            &tree1,
-            |x| {
-                let x = Ef::from_base(x);
-                (0..ROWS).map(|i| row1_at(&polys, i, x)).collect()
-            },
-            &mut out,
-        )?;
+        let mut best: Option<(Transcript<H>, Vec<u8>)> = None;
+        let mut first = 0;
+        for _ in 0..ATTEMPTS {
+            let mut t = t.fork();
+            let nonce = t.grind_from(1, params.work[1], first)?;
+            let mut last = nonce.to_be_bytes().to_vec();
+            open(
+                &mut t,
+                &params,
+                1,
+                &tree1,
+                |x| {
+                    let x = Ef::from_base(x);
+                    (0..ROWS).map(|i| row1_at(&polys, i, x)).collect()
+                },
+                &mut last,
+            )?;
+            let len = last.len();
+            if best.as_ref().is_none_or(|(_, b)| len < b.len()) {
+                best = Some((t, last));
+            }
+            if out.len() + len <= target {
+                break;
+            }
+            first = nonce + 1;
+        }
+        let (end, last) = best.ok_or(Error::Params)?;
+        *t = end;
+        out.extend(last);
         Ok(out)
     }
 }
