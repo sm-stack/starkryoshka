@@ -66,7 +66,8 @@ def test_chain_with_stage_b_rvm_is_128_bit_secure():
     assert round(chain.wrapper_bits, 3) == 128.813
     # Without an explicit inner proof nothing is claimed beyond the wrapper.
     assert chain.inner_union is None and chain.total_bits is None
-    assert "conditional" in chain.condition
+    assert "kernel-checked" in chain.stage_b_proof
+    assert chain.stage_b.union < stage_b_rvm.LEAN_BOUND
 
 
 def test_inner_proof_is_reported_separately():
@@ -82,8 +83,31 @@ def test_inner_proof_is_reported_separately():
             stage_b_rvm.compose(inner_bits=bad)
 
 
-def test_report_marks_stage_b_conditional(capsys):
+def test_report_cites_the_kernel_checked_stage_b(capsys):
     stage_b_rvm.report()
     out = capsys.readouterr().out
     assert "Wrapper" in out and "128.813" in out
-    assert "not assessed" in out and "conditional" in out
+    assert "not assessed" in out and "kernel-checked" in out
+    assert "conditional" not in out
+
+
+def test_parameters_match_the_lean_instance():
+    """The kernel-checked instance reads `tarn/stage-b-rvm/src/RvmParams.lean`."""
+    import pathlib
+    import re
+
+    src = (pathlib.Path(__file__).resolve().parents[2] / "tarn/stage-b-rvm/src/RvmParams.lean").read_text()
+    lean = {k: v for k, v in re.findall(r"^def (\w+) : Nat := (.+)$", src, re.M)}
+    assert lean["fold0"] == str(stage_b_rvm.FOLD0)
+    assert (lean["queries0"], lean["queries1"]) == tuple(map(str, stage_b_rvm.QUERIES))
+    assert (lean["work0"], lean["work1"]) == tuple(map(str, stage_b_rvm.WORK))
+    assert lean["airRowLog"] == str(stage_b_rvm.ROW_LOG)
+    assert lean["airConstraints"] == str(stage_b_rvm.AIR_CONSTRAINTS)
+    assert lean["airDegree"] == str(stage_b_rvm.AIR_DEGREE)
+    assert eval(lean["openings"]) == stage_b_rvm.OPENINGS
+    assert lean["functionalDegree"] == str(stage_b_rvm.FUNCTIONAL_DEGREE)
+    # The codes are the frozen n17 ones.
+    frozen = dict(beep.params())
+    for name in ("agree0", "agree1", "deep", "listLog", "invRate0", "invRate1", "collisions"):
+        assert lean[name] == str(frozen[name]), name
+    assert (lean["logDegree"], lean["fold1"]) == ("18", str(frozen["fold1"]))

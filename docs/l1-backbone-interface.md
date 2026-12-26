@@ -66,8 +66,12 @@ the old fixtures become stale and the L1 key changes.
 ## I-4 Security
 
 - The wrapper (adapter n24, shrink n20, core n19, Stage B) is **128.813 bits**
-  (`python -m soundcalc_wrapper`). Stage B's (k0=6, k1=5) Lean instance is not
-  kernel-checked, so this figure is conditional.
+  (`python -m soundcalc_wrapper`). Stage B alone is 129.086 bits, and its
+  (k0=6, k1=5) instance is kernel-checked in `tarn/stage-b-rvm/soundness`:
+  `BeepRvmSoundness.beep_stage_b_rvm_sound` bounds the accepting fraction by
+  `epsTotal`, and `stage_b_rvm_sharp` proves `epsTotal < 0.48 · 2^-128`
+  (axioms `propext`, `Classical.choice`, `Quot.sound`; `make
+  stage-b-rvm-check`). The RVM layers below Stage B are soundcalc figures.
 - The wrapper must stay at **128.5 bits or more** for every chain the registry
   admits. Each layer a chain adds must cost at most 2^-131. A dedicated AIR
   must report its own terms; Track 2 does so in

@@ -4,12 +4,16 @@ The table has 2^18 entries: 64 round-0 rows of the same 4,096 coefficients as
 the frozen n17 table, so round 0 folds six row bits and round 1 is unchanged.
 Both Reed-Solomon codes, their domains and agreements are those of
 `tarn/stage-b/src/Params.lean`, and the kernel-checked Dual-LP list bound
-(`L = 2^96` for any interleaving, `BeepSoundness.lean`) applies as is. The
-error below is `Beep.epsB` of `tarn/stage-b/soundness/Beep/Union.lean` with
-the round-0 fold count `k0 = 6` in place of 5. The Lean `Shape` has one fold
-count for both rounds, so this instance is computed here, not kernel-checked.
-The fold-chain constant `e0 = 2^49` still satisfies
-`|F|^3 L^3 (K0 - 1 + k0)^4 <= e0^3 |F|^4` (checked in `stage_b_rvm`).
+(`L = 2^96` for any interleaving, `BeepSoundness.lean`) applies as is.
+
+The error below is `BeepRvm.epsB` of `tarn/stage-b-rvm/soundness`, the BEEP
+game with one fold count per round, at (k0, k1) = (6, 5). It is kernel-checked:
+`BeepRvmSoundness.beep_stage_b_rvm_sound` bounds the accepting fraction over
+random domains and coins by `epsTotal` (this union), and
+`BeepRvmSoundness.stage_b_rvm_sharp` proves `epsTotal < 0.48 * 2^-128`, with
+axioms `propext`, `Classical.choice` and `Quot.sound` only. The fold-chain
+constant `e0 = 2^49` satisfies `|F|^3 L^3 (K0 - 1 + k0)^4 <= e0^3 |F|^4`
+(checked here and in the Lean instance).
 
 The table uses its own query schedule (`PRODUCTION` in crates/stage-b-rvm):
 13 round-0 queries with 29 bits of work instead of 14 with 21. The list
@@ -93,15 +97,18 @@ def stage_b_rvm():
     union = sum(terms.values())
     if union > LIMIT:
         raise ValueError("Stage B RVM below 128 bits")
+    if union >= LEAN_BOUND:
+        raise ValueError("Stage B RVM no longer below the kernel-checked bound")
     return StageBRvm(terms, union)
 
 
-# The (k0, k1) = (6, 5) BEEP n18 shape is not an instance of the Lean `Shape`,
-# which has one fold count for both rounds. Until `tarn/stage-b-rvm` checks it
-# in the kernel, the Stage B term below is computed here only.
-STAGE_B_CONDITION = (
-    "Stage B BEEP n18 (k0=6, k1=5) is computed by soundcalc, not kernel-checked: "
-    "conditional until tarn/stage-b-rvm verifies the asymmetric shape"
+# The bound that `BeepRvmSoundness.stage_b_rvm_sharp` proves for this union.
+LEAN_BOUND = Fraction(48, 100 * 2**128)
+
+STAGE_B_PROOF = (
+    "Stage B BEEP n18 (k0=6, k1=5) is kernel-checked: "
+    "BeepRvmSoundness.beep_stage_b_rvm_sound and stage_b_rvm_sharp "
+    "(tarn/stage-b-rvm/soundness, axioms propext, Classical.choice, Quot.sound)"
 )
 
 
@@ -119,7 +126,7 @@ class Composition:
     wrapper_union: Fraction
     inner_bits: int | None
     inner_union: Fraction | None
-    condition: str = STAGE_B_CONDITION
+    stage_b_proof: str = STAGE_B_PROOF
 
     @property
     def wrapper_bits(self):
@@ -174,7 +181,7 @@ def report(inner_bits=None):
     print("|---|---|")
     for name, bits in rows:
         print(f"| {name} | {bits} |")
-    print(f"| Stage B BEEP n18 (conditional) | {chain.stage_b.bits:.3f} |")
+    print(f"| Stage B BEEP n18 (kernel-checked) | {chain.stage_b.bits:.3f} |")
     print(f"| **Wrapper (union of the above)** | **{chain.wrapper_bits:.3f}** |")
     if chain.inner_bits is None:
         print("| Inner proof | not assessed (pass --inner-bits) |")
@@ -183,7 +190,7 @@ def report(inner_bits=None):
               f"| {-math.log2(chain.inner_union):.3f} |")
         print(f"| Wrapper and inner (union) | {chain.total_bits:.3f} |")
     print()
-    print(f"Note: {chain.condition}.")
+    print(f"Note: {chain.stage_b_proof}.")
     print()
 
 

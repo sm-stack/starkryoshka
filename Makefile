@@ -72,9 +72,13 @@ forge-lint:
 	forge build --sizes --deny warnings
 	forge lint --deny warnings
 
-ci: tarn-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
+ci: tarn-check stage-b-rvm-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
 
-.PHONY: tarn-ship tarn-check tarn-osaka qualify
+.PHONY: tarn-ship tarn-check tarn-osaka qualify stage-b-rvm-check
+
+# tarn/stage-b-rvm: the kernel-checked (6, 5) Stage B soundness (axioms checked).
+stage-b-rvm-check:
+	$(PYTHON) scripts/stage_b_rvm.py lean
 
 # Production qualification: the ignored production Stage B proof and the two
 # full pipelines (shrink -> core -> Stage B; dedicated n24 -> n20 -> core ->
