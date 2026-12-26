@@ -54,19 +54,32 @@ pub(crate) const fn reduce(p: u128) -> u64 {
     lo ^ v ^ (v << 1) ^ (v << 3) ^ (v << 4)
 }
 
-const fn base_mul(left: u64, right: u64) -> u64 {
+pub(crate) const fn base_mul(left: u64, right: u64) -> u64 {
     reduce(clmul(left, right))
 }
 
 /// GF(2^64) = F2\[x\]/(x^64 + x^4 + x^3 + x + 1)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg(not(feature = "witness"))]
 pub struct K(pub u64);
+
+#[cfg(feature = "witness")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TrackedK(pub u64, pub(crate) crate::witness::Origin);
+#[cfg(feature = "witness")]
+pub type K = TrackedK;
+
+#[cfg(feature = "witness")]
+#[allow(non_snake_case, reason = "same constructor as plain K")]
+pub const fn K(value: u64) -> K {
+    TrackedK(value, crate::witness::Origin::LITERAL)
+}
 
 impl K {
     /// The additive identity.
-    pub const ZERO: Self = Self(0);
+    pub const ZERO: Self = K(0);
     /// The multiplicative identity.
-    pub const ONE: Self = Self(1);
+    pub const ONE: Self = K(1);
 
     /// Its transport image: one 64-bit little-endian word.
     pub fn to_bytes(self) -> [u8; 8] {
@@ -76,7 +89,9 @@ impl K {
     #[must_use]
     pub fn square(self) -> Self {
         bump(Op::KSquare);
-        let out = Self(reduce(spread(self.0)));
+        let out = K(reduce(spread(self.0)));
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self, self, out, true);
         flow::square(flow::k(self), flow::k(out));
         out
     }
@@ -115,7 +130,9 @@ impl Add for K {
     #[expect(clippy::suspicious_arithmetic_impl, reason = "addition in characteristic 2 is XOR")]
     fn add(self, rhs: Self) -> Self {
         bump(Op::KAdd);
-        let out = Self(self.0 ^ rhs.0);
+        let out = K(self.0 ^ rhs.0);
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self, rhs, out, false);
         flow::sum(flow::k(self), flow::k(rhs), flow::k(out));
         out
     }
@@ -125,7 +142,9 @@ impl Mul for K {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
         bump(Op::KMul);
-        let out = Self(base_mul(self.0, rhs.0));
+        let out = K(base_mul(self.0, rhs.0));
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self, rhs, out, true);
         flow::product(flow::k(self), flow::k(rhs), flow::k(out));
         out
     }
@@ -137,6 +156,8 @@ pub struct E {
     pub c0: u64,
     pub c1: u64,
     pub c2: u64,
+    #[cfg(feature = "witness")]
+    pub(crate) origin: crate::witness::Origin,
 }
 
 /// `x * value` in K.
@@ -152,8 +173,20 @@ impl E {
     /// The generator `g = x` of `K^*`, of order `2^64 - 1` (§sec:vm).
     pub const GEN: Self = Self::new(2, 0, 0);
 
+    pub(crate) fn matches(self, other: Self) -> bool {
+        #[cfg(feature = "witness")]
+        crate::witness::equal(self, other);
+        self == other
+    }
+
     pub const fn new(c0: u64, c1: u64, c2: u64) -> Self {
-        Self { c0, c1, c2 }
+        Self {
+            c0,
+            c1,
+            c2,
+            #[cfg(feature = "witness")]
+            origin: crate::witness::Origin::LITERAL,
+        }
     }
 
     /// Its transport image: its three words, `c0` first.
@@ -171,6 +204,8 @@ impl E {
         let (s0, s1, s2) = (spread(self.c0), spread(self.c1), spread(self.c2));
         // y^4 = y^2 + y.
         let out = Self::new(reduce(s0), reduce(s2), reduce(s1 ^ s2));
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self, self, out, true);
         flow::square(flow::e(self), flow::e(out));
         out
     }
@@ -211,7 +246,10 @@ impl E {
 
 impl From<K> for E {
     fn from(value: K) -> Self {
-        Self::new(value.0, 0, 0)
+        let out = Self::new(value.0, 0, 0);
+        #[cfg(feature = "witness")]
+        let out = Self { origin: value.1, ..out };
+        out
     }
 }
 
@@ -220,6 +258,8 @@ impl Add for E {
     fn add(self, rhs: Self) -> Self {
         bump(Op::EAdd);
         let out = Self::new(self.c0 ^ rhs.c0, self.c1 ^ rhs.c1, self.c2 ^ rhs.c2);
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self, rhs, out, false);
         flow::sum(flow::e(self), flow::e(rhs), flow::e(out));
         out
     }
@@ -243,6 +283,8 @@ impl Mul for E {
         let e2 = clmul(a.c0 ^ a.c2, b.c0 ^ b.c2) ^ p0 ^ p2 ^ p1;
         let e3 = clmul(a.c1 ^ a.c2, b.c1 ^ b.c2) ^ p1 ^ p2;
         let out = Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2));
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(a, b, out, true);
         flow::product(flow::e(a), flow::e(b), flow::e(out));
         out
     }
@@ -257,6 +299,8 @@ impl Mul<K> for E {
             base_mul(self.c1, rhs.0),
             base_mul(self.c2, rhs.0),
         );
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self, rhs, out, true);
         flow::product(flow::e(self), flow::k(rhs), flow::e(out));
         out
     }
@@ -333,6 +377,8 @@ impl Scaled {
     pub fn mul(&self, a: E) -> E {
         bump(Op::EMul);
         let out = paused(|| self.lookup(a));
+        #[cfg(feature = "witness")]
+        let out = crate::witness::binary(self.1, a, out, true);
         flow::product(flow::e(self.1), flow::e(a), flow::e(out));
         out
     }

@@ -49,6 +49,8 @@ pub const KECCAK_PI: [usize; STATE_LANES] = {
 };
 pub fn keccak_f(a: &mut [u64; STATE_LANES]) {
     bump(Op::KeccakF);
+    #[cfg(feature = "witness")]
+    crate::witness::keccak(*a);
     for rc in KECCAK_RC {
         // Row by row, so every index is a constant: an index computed per lane vectorizes to gathers.
         let c: [u64; 5] = core::array::from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]);

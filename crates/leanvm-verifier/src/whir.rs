@@ -103,7 +103,7 @@ fn ext_row(words: &[K]) -> Vec<E> {
 
 /// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge. A depth outside `1..64` is an
 /// error.
-fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Result<Vec<u64>, VerifierError> {
+fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Result<Vec<K>, VerifierError> {
     require((1..64).contains(&depth), VerifierError::WhirShape)?;
     let per_word = 192 / depth;
     let mask = (1u128 << depth) - 1;
@@ -118,7 +118,10 @@ fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Re
             // is below 192, so `limb + 1` is at most 3.
             let (limb, shift) = (chunk * depth / 64, chunk * depth % 64);
             let window = (u128::from(limbs[limb]) | u128::from(limbs[limb + 1]) << 64) >> shift;
-            result.push(u64::try_from(window & mask).map_err(|_| VerifierError::WhirShape)?);
+            let query = K(u64::try_from(window & mask).map_err(|_| VerifierError::WhirShape)?);
+            #[cfg(feature = "witness")]
+            let query = crate::witness::source(query, crate::witness::Input::Query);
+            result.push(query);
         }
     }
     Ok(result)
@@ -205,11 +208,11 @@ fn fold_row(mut values: Vec<E>, alphas: &[E]) -> Result<E, VerifierError> {
 /// The level's batched query claims, as one weight at `point`, of `message_log` coordinates: each query's novel-basis
 /// column weight (Annex D, `lem:colweight`), `prod_k (1 + p_k (1 + What_k(x_q)))`, scaled by its power of the level's
 /// batching challenge.
-fn induced_weight(message_log: usize, queries: &[u64], query_weights: &[E], point: &[E]) -> E {
+fn induced_weight(message_log: usize, queries: &[K], query_weights: &[E], point: &[E]) -> E {
     let subspace = Subspace::new(message_log);
     let mut total = E::ZERO;
     for (&weight, &query) in query_weights.iter().zip(queries) {
-        let what = subspace.at(K(query));
+        let what = subspace.at(query);
         let mut product = weight;
         for (&challenge, &value) in point.iter().zip(&what) {
             product *= E::ONE + challenge * (K::ONE + value);
@@ -248,6 +251,18 @@ pub fn verify_whir(
     evaluate_basis: &dyn Fn(&[E]) -> Result<E, VerifierError>,
 ) -> Result<(), VerifierError> {
     let config = derive_config(log_n, log_inv_rate)?;
+    verify_config(transcript, log_n, lanes, target, root, evaluate_basis, &config)
+}
+
+pub(crate) fn verify_config(
+    transcript: &mut Transcript,
+    log_n: usize,
+    lanes: usize,
+    target: E,
+    root: OuterDigest,
+    evaluate_basis: &dyn Fn(&[E]) -> Result<E, VerifierError>,
+    config: &WhirConfig,
+) -> Result<(), VerifierError> {
     let levels = config.folds.len();
 
     let mut claim = target;
@@ -271,9 +286,22 @@ pub fn verify_whir(
         // The opened rows' lanes in eq_kernel order: level 0's leaf image reversed.
         let lanes_of = |row: &[K]| -> Vec<E> {
             if level == 0 {
-                row.iter().rev().map(|&word| E::from(word)).collect()
+                row.iter()
+                    .rev()
+                    .map(|&word| {
+                        #[cfg(feature = "witness")]
+                        let word = crate::witness::source(word, crate::witness::Input::Leaf);
+                        E::from(word)
+                    })
+                    .collect()
             } else {
-                ext_row(row)
+                let values = ext_row(row);
+                #[cfg(feature = "witness")]
+                let values = values
+                    .into_iter()
+                    .map(|x| crate::witness::source(x, crate::witness::Input::Leaf))
+                    .collect();
+                values
             }
         };
 
@@ -281,11 +309,17 @@ pub fn verify_whir(
             let residual = transcript.next_scalars(1 << mu)?;
             transcript.grind_check(QUERY_GRINDING_BITS)?;
             let queries = sample_queries(transcript, depth, query_count)?;
-            let words = transcript.merkle(current_root, depth, &queries, row_words, leaf_words)?;
+            let words = transcript.merkle(
+                current_root,
+                depth,
+                &queries.iter().map(|q| q.0).collect::<Vec<_>>(),
+                row_words,
+                leaf_words,
+            )?;
             let subspace = Subspace::new(mu);
             for (&query, row) in queries.iter().zip(words) {
                 require(
-                    fold_row(lanes_of(&row), &level_folds)? == novel_eval(&residual, &subspace.at(K(query)))?,
+                    fold_row(lanes_of(&row), &level_folds)?.matches(novel_eval(&residual, &subspace.at(query))?),
                     VerifierError::WhirFinalQuery,
                 )?;
             }
@@ -301,7 +335,7 @@ pub fn verify_whir(
                 weight += glued_claim.scalar * (glued_claim.weight_at)(at)?;
             }
             let terminal = weight * multilinear_eval(&residual, &tail)?;
-            return require(terminal == claim, VerifierError::WhirTerminal);
+            return require(terminal.matches(claim), VerifierError::WhirTerminal);
         }
 
         let next_root = transcript.next_digest()?;
@@ -312,7 +346,13 @@ pub fn verify_whir(
         let queries = sample_queries(transcript, depth, query_count)?;
         let lambda = transcript.sample();
         let query_weights = powers(lambda, queries.len());
-        let words = transcript.merkle(current_root, depth, &queries, row_words, leaf_words)?;
+        let words = transcript.merkle(
+            current_root,
+            depth,
+            &queries.iter().map(|q| q.0).collect::<Vec<_>>(),
+            row_words,
+            leaf_words,
+        )?;
         let mut batched = E::ZERO;
         for (row, &query_weight) in words.iter().zip(&query_weights) {
             batched += query_weight * fold_row(lanes_of(row), &level_folds)?;

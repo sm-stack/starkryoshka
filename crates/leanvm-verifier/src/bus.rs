@@ -41,7 +41,10 @@ fn verify_gkr_grand_products(depth: usize, transcript: &mut Transcript) -> Resul
             .map(|_| transcript.next_scalars(1 << step))
             .collect::<Result<Vec<_>, _>>()?;
         let products: Vec<E> = children.iter().map(|child| child.iter().product()).collect();
-        require(claim == poly_eval(&products, combiner), VerifierError::GkrLayer(layer))?;
+        require(
+            claim.matches(poly_eval(&products, combiner)),
+            VerifierError::GkrLayer(layer),
+        )?;
 
         // `y`: the last layer's are zeta's first coordinates, which the table sumcheck also reads.
         let y = transcript.samples(step);
@@ -147,6 +150,8 @@ pub fn verify_bus_balance(layout: &Layout, transcript: &mut Transcript) -> Resul
     let weights = eq_kernel(&slot_point);
     let beta = transcript.sample();
     let (count_root, point, tree_values) = verify_gkr_grand_products(push_layout.depth, transcript)?;
+    #[cfg(feature = "witness")]
+    crate::witness::nonzero(count_root);
     require(count_root != E::ZERO, VerifierError::BusCountZero)?;
 
     // The framework blocks' committed columns, in the order the trees first
@@ -285,6 +290,6 @@ pub fn table_sumcheck(
         let form_values: Vec<E> = forms.iter().map(|form| form.evaluate(evaluations)).collect();
         terminal += weight * dot(form_powers, &form_values)?;
     }
-    require(terminal == claim, VerifierError::TableSumcheckTerminal)?;
+    require(terminal.matches(claim), VerifierError::TableSumcheckTerminal)?;
     Ok(rows)
 }

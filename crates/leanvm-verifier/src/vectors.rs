@@ -15,6 +15,9 @@ use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 /// The aggregate proof.
 pub const PROOF: &[u8] = include_bytes!("../fixtures/case_a.proof");
+/// Our separate two-claim opening, prefixed with the 32-byte guest commitment.
+#[cfg(feature = "witness")]
+pub const OPENING: &[u8] = include_bytes!("../fixtures/case_a.opening");
 /// Its claims, in upstream's encoding.
 pub const CLAIMS: &[u8] = include_bytes!("../fixtures/case_a.claims");
 /// The Fiat-Shamir IV that upstream computes for the guest.

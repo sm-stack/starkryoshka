@@ -41,12 +41,16 @@ mod hash;
 pub mod keccak;
 pub mod layout;
 mod multilinear;
+#[cfg(feature = "witness")]
+pub mod opening;
 mod ring_switch;
 pub mod sponge;
 mod transcript;
 #[cfg(feature = "test-vectors")]
 pub mod vectors;
 mod whir;
+#[cfg(feature = "witness")]
+pub mod witness;
 
 pub use aggregate::{AggregateClaims, AggregateProof, verify_aggregate};
 pub use bytecode::{Bytecode, KECCAK_BYTECODE_FLAG_SLOT, keccak_flags_are_valid};
@@ -326,10 +330,14 @@ pub fn reduce_execution(
     *public_point.first_mut().ok_or(VerifierError::AnnouncedTableSizes)? = public_challenge;
     let public_pairs = [(first.c0, second.c0), (first.c1, second.c1), (first.c2, second.c2)];
     for (column, (low, high)) in [MEMORY_0, MEMORY_1, MEMORY_2].into_iter().zip(public_pairs) {
+        #[cfg(feature = "witness")]
+        let words = [low, high].map(|x| witness::source(K(x), witness::Input::Public));
+        #[cfg(not(feature = "witness"))]
+        let words = [K(low), K(high)];
         claims.push(ColumnClaim {
             column,
             point: public_point.clone(),
-            value: multilinear_eval(&[K(low), K(high)], &[public_challenge])?,
+            value: multilinear_eval(&words, &[public_challenge])?,
         });
     }
 

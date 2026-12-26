@@ -34,8 +34,16 @@ impl<'a> Transcript<'a> {
         }
     }
 
+    #[cfg(feature = "witness")]
+    pub(crate) fn observe(&mut self, x: E) {
+        self.sponge.observe(x);
+    }
+
     pub fn sample(&mut self) -> E {
-        self.sponge.sample()
+        let sample = self.sponge.sample();
+        #[cfg(feature = "witness")]
+        let sample = crate::witness::source(sample, crate::witness::Input::Challenge);
+        sample
     }
 
     pub fn samples(&mut self, count: usize) -> Vec<E> {
@@ -61,7 +69,10 @@ impl<'a> Transcript<'a> {
     }
 
     fn next(&mut self) -> Result<E, VerifierError> {
-        Ok(E::new(self.word()?.0, self.word()?.0, self.word()?.0))
+        let x = E::new(self.word()?.0, self.word()?.0, self.word()?.0);
+        #[cfg(feature = "witness")]
+        let x = crate::witness::source(x, crate::witness::Input::Scalar);
+        Ok(x)
     }
 
     /// A digest of the outer tree, its four words observed as two scalars.
@@ -127,7 +138,11 @@ impl<'a> Transcript<'a> {
         }
         // Level by level, ascending, every node the paths climb through beside its sibling, read where no path gives it.
         let mut nodes: Vec<(u64, OuterDigest)> = leaves.iter().map(|(q, leaf)| (*q, hash_leaf(leaf))).collect();
+        #[cfg(feature = "witness")]
+        let mut levels = Vec::new();
         for _ in 0..height {
+            #[cfg(feature = "witness")]
+            let mut level = std::collections::BTreeMap::new();
             let mut parents = Vec::with_capacity(nodes.len());
             let mut rest = nodes.iter().copied().peekable();
             while let Some((index, node)) = rest.next() {
@@ -138,6 +153,11 @@ impl<'a> Transcript<'a> {
                     let bytes = self.back(32)?.try_into().map_err(|_| VerifierError::ProofExhausted)?;
                     digest(bytes).ok_or(VerifierError::DigestEncoding)?
                 };
+                #[cfg(feature = "witness")]
+                {
+                    level.insert(index, node);
+                    level.insert(index ^ 1, sibling);
+                }
                 let (left, right) = if index % 2 == 0 {
                     (node, sibling)
                 } else {
@@ -145,6 +165,8 @@ impl<'a> Transcript<'a> {
                 };
                 parents.push((index >> 1, hash_pair(left, right)));
             }
+            #[cfg(feature = "witness")]
+            levels.push(level);
             nodes = parents;
         }
         require(
@@ -157,7 +179,10 @@ impl<'a> Transcript<'a> {
                 .map(|(_, leaf)| leaf.clone())
                 .ok_or(VerifierError::MerkleRootMismatch)
         };
-        queries.iter().map(row).collect()
+        let rows = queries.iter().map(row).collect::<Result<Vec<_>, _>>()?;
+        #[cfg(feature = "witness")]
+        crate::witness::paths(queries, &levels, &rows);
+        Ok(rows)
     }
 
     /// returns q(X) := c0 + c1X + c2X^2 + ...

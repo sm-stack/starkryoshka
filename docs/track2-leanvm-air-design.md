@@ -129,7 +129,43 @@ For worst-case rows U, choose n25 exactly when
 test. Stop on an n26 RSS over 4.5 GB, a bridge outside ADAPTER_N24 or
 a Stage B proof of 40,000 bytes or more.
 
-## Measured operation counts
+### Generator measurement (2C.2)
+
+**n26, b0 = 4.** `python3 scripts/track2_sizing.py` runs the Rust witness
+generator with the checked-in execution and both bytecode claims.
+`witness::tests::case_a_witness_size` iterates the actual row schedule
+and prints the joint (products, linear terms) histogram. Every query
+has its own path regardless of sharing in the serialized proof.
+The synthetic run populates all sibling slots, selects distinct leaves
+and recomputes the same arithmetic graph with dense source bits.
+It exercises capacity and need not satisfy the terminal checks.
+
+| Emitted item | Case A | Synthetic maximum |
+|---|---:|---:|
+| Arithmetic nodes | 88,523 | 88,523 |
+| Constants | 162 | 162 |
+| Product contributions | 298,631 | 298,631 |
+| Additive receives | 114,917 | 114,917 |
+| Wiring rows | 51,694 | 51,694 |
+| Expanded paths | 280 | 280 |
+| Total scheduled rows | 786,482 | 786,482 |
+
+The maximum is 150.01% of 2^19 and 75.01% of 2^20. The largest
+operand count is 26 (six products and fourteen additive inputs).
+`no_wrap_at_full_fan_in` exercises both this case and six products
+with sixteen additive inputs. It derives the 257 and 5 bounds by
+reducing every monomial pair and verifies the signed integer lift.
+
+The independent opening is `crates/leanvm-verifier/fixtures/case_a.opening`,
+SHA-256 `58c57811746993b0f75327d595f8ff3d861cf146504bc167bec7d38d40e7c102`.
+It begins with the canonical root
+`f188f61573aef1220f3d54f0cde3efd6d48915799f8c6e3be7f1bf2fa11259a3`,
+then 135,320 bytes of binary WHIR proof. To reproduce, set
+`TRACK2_OPENING` to an absolute output path and run
+`cargo test --release -p starkryoshka-leanvm-verifier --features witness,test-vectors --lib generate_guest_opening -- --ignored`.
+The generator verifies the opening against the two claims before writing.
+
+## Historical operation counts
 
 `crates/leanvm-verifier` with the `count` feature counts one Case A
 reduction (`AggregateProof::reduce`): the statement digest, the execution

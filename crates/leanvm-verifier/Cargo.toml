@@ -11,6 +11,8 @@ default = []
 test-vectors = ["dep:miniz_oxide"]
 # Operation counters for sizing a circuit of the verifier (`count::take`).
 count = []
+# Host-only compilation of Case A verification witnesses.
+witness = ["count"]
 
 [dependencies]
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"], optional = true }

@@ -385,7 +385,7 @@ fn verify_layer(
                 .sum::<E>();
     }
     require(
-        projected + iota * claim.mu.iter().sum::<E>() == claim.value,
+        (projected + iota * claim.mu.iter().sum::<E>()).matches(claim.value),
         VerifierError::KeccakProduct,
     )?;
 
@@ -411,7 +411,7 @@ fn verify_layer(
         .map(|(lane, &e)| Ok(e * dot(&eq_z, lane)?))
         .sum::<Result<E, VerifierError>>()?;
     require(
-        at_local * (kappa * t[0] + (kappa + t[1]) * t[2]) == value,
+        (at_local * (kappa * t[0] + (kappa + t[1]) * t[2])).matches(value),
         VerifierError::KeccakLayer,
     )?;
 
@@ -541,7 +541,7 @@ pub(crate) fn verify_keccak(
     let weights: Vec<E> = (0..K_BITS)
         .map(|z| on_inputs * inputs_row[z] + on_instance * gamma * (committed_row[z] + gamma * words_row[z]))
         .collect();
-    require(dot(&weights, &slices)? == value, VerifierError::KeccakOpening)?;
+    require(dot(&weights, &slices)?.matches(value), VerifierError::KeccakOpening)?;
     Ok((at, slices))
 }
 

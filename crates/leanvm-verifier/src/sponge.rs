@@ -109,6 +109,8 @@ impl Sponge {
         state[8..12].copy_from_slice(&pack([input[2], input[3], 0]));
         state[RATE] = Fp::from_u64(DOMAIN_SPONGE);
         bump(Op::Poseidon2Sponge);
+        #[cfg(feature = "witness")]
+        crate::witness::permutation(state);
         Poseidon2::permute(&mut state);
         Self {
             state,
@@ -127,6 +129,8 @@ impl Sponge {
             lanes[4] = Fp::from_u64(DS_OBSERVE);
         }
         bump(Op::Poseidon2Sponge);
+        #[cfg(feature = "witness")]
+        crate::witness::permutation(self.state);
         Poseidon2::permute(&mut self.state);
         self.n_pending = 0;
         self.cursor = 0;
@@ -183,6 +187,8 @@ impl Sponge {
         self.state[..4].copy_from_slice(&pack([nonce.c0, nonce.c1, nonce.c2]));
         self.state[4] = Fp::from_u64(DS_POW_NONCE);
         bump(Op::Poseidon2Sponge);
+        #[cfg(feature = "witness")]
+        crate::witness::permutation(self.state);
         Poseidon2::permute(&mut self.state);
         self.cursor = 1;
         let work = self.state[0].as_u64();
