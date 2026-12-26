@@ -147,12 +147,6 @@ def ofBase (x : Nat) := x <<< 160
             digest ← Pure.keccakPacked [(0x030000000500000020,23,9),(state,0,32),(label,18,14),(tail,8,24)]
   return digest
 
-def squareN (x n : Nat) : Pure Nat := tarn_do
-  let mut y := x
-  for _ in [0:n] do
-    y := mul y y
-  return y
-
 -- Retry against the original state, advancing only on acceptance. Returns
 -- the state and the coin, its first 24 bytes.
 @[internal] def challenge (state label round : Nat) : Pure (Nat × Nat) := tarn_do
@@ -165,40 +159,34 @@ def squareN (x n : Nat) : Pure Nat := tarn_do
   require! found == 1
   return (h,wide h)
 
-
--- The inverse in Fp by Fermat: a^(p - 2) mod p, so zero maps to zero. An
--- addition chain without a loop (63 squarings, 9 products), so that the
--- interpreters can select it as a value: e_k = x^(2^k - 1) for k = 2, 3, 6,
--- 12, 24, 30, 31, 32, then e31^(2^33) e32 = x^(2^64 - 2^32 - 1). Tarn's
--- reader copies the argument of a pure helper to every use, which doubles
--- the term per squaring, so the steps are frames.
-def sq (x : Nat) := mulmod x x p
-@[internal] def sq3 (x : Nat) : Nat := sq (sq (sq x))
-@[internal] def sq6 (x : Nat) : Nat := sq (sq (sq (sq (sq (sq x)))))
-@[internal] def sqMul (x a : Nat) : Nat := mulmod (sq x) a p
-@[internal] def join6 (a : Nat) : Nat := mulmod (sq3 a) a p
-@[internal] def join12 (a : Nat) : Nat := mulmod (sq6 a) a p
-@[internal] def join24 (a : Nat) : Nat := mulmod (sq6 (sq6 a)) a p
-@[internal] def join30 (e6 : Nat) : Nat := mulmod (sq6 (join24 (join12 e6))) e6 p
-@[internal] def join64 (e31 a : Nat) : Nat :=
-  mulmod (sq6 (sq6 (sq6 (sq6 (sq6 (sq3 e31)))))) (sqMul e31 a) p
-@[internal] def finv (a : Nat) : Nat :=
-  join64 (sqMul (join30 (join6 (sqMul (sqMul a a) a))) a) a
+-- Fermat in Fp. Form e31 and e32 where e_k = a^(2^k - 1), then
+-- e31^(2^33) e32 = a^(2^64 - 2^32 - 1). Only the public sum needs this.
+@[internal] def finv (a : Nat) : Pure Nat := tarn_do
+  unchecked do
+    let mut v := a
+    for _ in [0:30] do
+      v := mulmod (mulmod v v p) a p
+    let e32 := mulmod (mulmod v v p) a p
+    for _ in [0:33] do
+      v := mulmod v v p
+    return mulmod v e32 p
 
 -- The inverse in Ef through the norm: with x' = x^p and x'' = x^(p^2) from
 -- the Frobenius map (u^p, u^(2p), u^(p^2) and u^(2p^2) below), the norm
 -- x x' x'' lies in Fp and x^-1 = x' x'' / (x x' x''). Zero maps to zero;
--- the callers reject it. The input limbs may be up to 2^15 p.
-@[internal] def inv (x : Nat) : Nat :=
-  let c0 := (x >>> 160) % p
-  let c1 := ((x >>> 80) &&& low) % p
-  let c2 := (x &&& low) % p
-  let a := ofBase c0 + times1 0x93528dfff4c6373d00008b79bf80a6bdfc480000a3042afe90d6ad26 c1 +
-    times1 0x5cfbd5006f2952dc0000c9a946ff7a631b9f00007486407e594203b8 c2
-  let b := ofBase c0 + times1 0x6cad71ff0b39c8c400007486407e594203b800005cfbd5006f2952db c1 +
-    times1 0xa3042afe90d6ad2700003656b8ff859ce46200008b79bf80a6bdfc48 c2
-  let ab := times a b
-  let n := times x ab
-  times1 ab (finv (n >>> 160))
+-- the public sum rejects it. The product of denominators is canonical.
+@[internal] def inv (x : Nat) : Pure Nat := tarn_do
+  unchecked do
+    let c0 := (x >>> 160)
+    let c1 := ((x >>> 80) &&& low)
+    let c2 := (x &&& low)
+    let a := ofBase c0 + times1 0x93528dfff4c6373d00008b79bf80a6bdfc480000a3042afe90d6ad26 c1 +
+      times1 0x5cfbd5006f2952dc0000c9a946ff7a631b9f00007486407e594203b8 c2
+    let b := ofBase c0 + times1 0x6cad71ff0b39c8c400007486407e594203b800005cfbd5006f2952db c1 +
+      times1 0xa3042afe90d6ad2700003656b8ff859ce46200008b79bf80a6bdfc48 c2
+    let ab := times a b
+    let n := times x ab
+    let reciprocal ← finv (n >>> 160)
+    return times1 ab reciprocal
 
 end StageBRvm

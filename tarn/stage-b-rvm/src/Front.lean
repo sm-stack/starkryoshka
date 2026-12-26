@@ -47,9 +47,9 @@ abbrev pV : Nat := 130
 buffer! C [
   tab : 205, ok : 1, h : 1, claim : 1, alpha : 1, delta : 1, point : 12,
   words : 9, roots : 8, first : 1, pub : 131, z0 : 4, b0 : 24, y0 : 4, opens : 90,
-  rok : 1, rsum : 1, rair : 1, aok : 1, relation : 1, vok : 1, value : 1, adm : 2,
-  bcoins : 11, poly : 128, ktotal : 2, kok : 1,
-  spill : 512
+  outer : 3, core : 3, rok : 1, rsum : 1, rair : 1, bus : 1, selectors : 21,
+  relation : 1, value : 1, adm : 2,
+  bcoins : 11, poly : 128, ktotal : 1
 ]
 
 -- H(Init, [tag, statement, schedule, queries, description, program, root])

@@ -34,8 +34,6 @@ pub mod native;
 mod prover;
 pub mod script;
 pub mod select;
-#[cfg(all(test, feature = "prover"))]
-mod tarn_gen;
 #[cfg(feature = "prover")]
 mod trace;
 mod verifier;

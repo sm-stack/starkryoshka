@@ -3,7 +3,8 @@ import Rvm
 import Air
 import Value
 import Verify
-open Tarn StageBRvm
+open Tarn hiding times
+open StageBRvm
 
 /-
 Gate G1 harness: runs the Tarn sources of the verifier in Lean on a call
@@ -71,6 +72,53 @@ def word (x : Nat) : String := "\"" ++ hexN 64 x ++ "\""
 
 abbrev Log := List (String × List String)
 
+-- Expand the coefficients that the optimized evaluator contracts with a
+-- row or column sum. This only runs in the harness. It does not put the
+-- 104 zerocheck powers or the query coefficients into the EVM buffer.
+def powers (x : Nat) (n : Nat) : Array Nat := Id.run do
+  let mut a := #[StageBRvm.one]
+  for i in [:n] do
+    a := a.push (times a[i]! x)
+  return a
+
+def nativeLog (c : Array Nat) (v terminal : Nat) : Log := Id.run do
+  let words := Value.key.toList.map ofBase ++ (List.range 9).map (fun i => c[C.words i]!)
+  let mut zc := #[]
+  for j in [:13] do
+    zc := zc ++ (powers c[C.pub (pPoint+j)]! 8).extract 1 9
+  let mut sc := Array.replicate 38 0
+  let mut suffix := Array.replicate 20 StageBRvm.one
+  for j in [:19] do
+    let i := 18-j
+    let x := c[C.pub (pCoins+i)]!
+    let q := times1 (times x (sub x StageBRvm.one)) half
+    let w := suffix[i+1]!
+    suffix := suffix.set! i (times w (sub x (2*q)))
+    sc := (sc.set! (2*i) (times w (sub (StageBRvm.one+3*q) (2*x)))).set! (2*i+1) (times w q)
+  let g := c[C.pub pGamma0]!
+  let gs := (powers g 30).extract 2 31
+  let hs := (powers c[C.pub pGamma1]! 21).extract 1 22
+  let answers := gs.map (times suffix[5]!) ++ hs.map (times suffix[10]!) ++ Array.replicate 8 0
+  let y := c[C.pub pV]!
+  return [("replay.statement",words.map ef), ("replay.value",[ef v]),
+    ("replay.leaf",[ef (powers c[C.pub pAlpha]! 68)[68]!]), ("replay.zc",zc.toList.map ef),
+    ("replay.sc",sc.toList.map ef), ("replay.ood",[ef (times g suffix[5]!)]),
+    ("replay.answers",answers.toList.map ef), ("replay.terms0",gs.toList.map (ef ∘ times y)),
+    ("replay.terms1",hs.toList.map (ef ∘ times y)), ("replay.terminal",[ef terminal])]
+
+-- Force the exceptional inputs that a valid proof almost never encounters.
+-- Check each denominator separately, then each WHIR exclusion at a known root.
+def checkExclusions (c : Array Nat) (cd : Call) : Except (List Nat) Unit := do
+  let beta := c[C.pub pBus]!
+  for i in [:9] do
+    let den := StageBRvm.one + times1 beta (4+i) + times (square beta) c[C.words i]!
+    let pole := c.set! (C.pub (pBus+1)) (times1 den 1)
+    let (_,ok) ← Rvm.Bus.publicSum pole cd
+    if ok != 0 then throw [i]
+  let (_,a,_) ← Value.terminal (c.set! (C.pub pOod) StageBRvm.one) 0 cd
+  let (_,_,b) ← Value.terminal (c.set! (C.pub pOod) (ofBase 7)) 0 cd
+  if thin a != 0 || thin b != 0 then throw [9]
+
 def flow (cd : Call) : Except (List Nat) Log := do
   let mut log : Log := []
   let mut c := C.zeros
@@ -79,19 +127,37 @@ def flow (cd : Call) : Except (List Nat) Log := do
   log := log ++ [("ok.publics", [toString c[C.ok]!])]
   c ← deep0 c cd
   log := log ++ [("transcript.deep", [word c[C.h]!])]
+  let (h0,_) ← challenge c[C.h]! 0x5616c706861 0 cd
+  let mut h := h0
+  let mut rho := #[]
+  for j in [:12] do
+    let (h1,x) ← challenge h 0x372686f j cd
+    rho := rho.push (ef x)
+    h := h1
+  log := log ++ [("rho",rho.toList)]
   c ← reduceRows c cd
+  log := log ++ [("transcript.beep",[word c[C.h]!])]
   log := log ++ [("alpha", [ef c[C.alpha]!])]
   log := log ++ [("point", (List.range 12).map fun j => ef c[C.point j]!)]
   log := log ++ [("claim", [ef c[C.claim]!])]
   log := log ++ [("delta", [ef c[C.delta]!])]
   log := log ++ [("ok.front", [toString c[C.ok]!])]
+  c ← Air.permStage c cd
   c ← Rvm.run c cd
   log := log ++ [("replay.sum", [ef c[C.rsum]!]), ("replay.air", [ef c[C.rair]!]),
     ("ok.rvm", [toString c[C.rok]!])]
+  checkExclusions c cd
+  let v ← mainValue c cd
+  let (terminal,_,_) ← Value.terminal c v cd
+  log := log ++ nativeLog c v terminal
+  let air ← Air.evaluate Air.S.zeros c cd
+  log := log ++ [("selectors",(List.range 16).map fun i => ef air[Air.S.sel i]!)]
   c ← Air.run c cd
   log := log ++ [("relation", [ef c[C.relation]!])]
   c ← Value.run c cd
-  log := log ++ [("value", [ef c[C.value]!]), ("ok.adm", [toString (c[C.adm 0]! != 0 && c[C.adm 1]! != 0)])]
+  let openings ← Value.openingSum c c[C.delta]! 0 cd
+  log := log ++ [("openings.value",[ef openings]), ("claims.value",[ef (sub c[C.value]! openings)])]
+  log := log ++ [("value", [ef c[C.value]!]), ("ok.adm", [toString (thin c[C.adm 0]! != 0 && thin c[C.adm 1]! != 0)])]
   -- The BEEP opening as `run` drives it.
   let len := cd.size
   let mut b := Beep.B.zeros
@@ -117,9 +183,12 @@ def flow (cd : Call) : Except (List Nat) Log := do
   for j in [0:128] do
     c := c.set! (C.poly j) (wide (cd.word (fin+24*j)))
   log := log ++ [("kernel.poly", (List.range 128).map fun j => ef c[C.poly j]!)]
-  c ← Kernel0.run c cd
-  c ← Kernel1.run c cd
-  let total := c[C.ktotal 0]! + c[C.ktotal 1]!
+  let s ← Functional.fields Functional.T.zeros c cd
+  let s ← Functional.columnSums s 0 cd
+  let s ← Functional.kernels s 0 cd
+  log := log ++ [("kernel.rows",[ef (← Functional.openingRows s cd)])]
+  c ← Functional.run c cd
+  let total := c[C.ktotal]!
   log := log ++ [("kernel.total", [ef total])]
   log := log ++ [("claim.final", [ef (sub b[Beep.B.claim]! b[Beep.B.rest]!)])]
   let r ← run cd

@@ -2,8 +2,7 @@ import Front
 import Rvm
 import Air
 import Value
-import Kernel0
-import Kernel1
+import Functional
 import Final
 open Tarn.Surface StageBRvm
 open scoped Tarn.Surface.WordOps
@@ -37,6 +36,7 @@ def run : Pure (List Nat) := Pure.withCall <| tarn_do
       c ← deep0 c
     for _ in [0:1] do
       c ← reduceRows c
+    c ← Air.permStage c
     c ← Rvm.run c
     c ← Air.run c
     require! c[C.ok] == 1
@@ -73,9 +73,8 @@ def run : Pure (List Nat) := Pure.withCall <| tarn_do
     let fin := pcsAt + b[Beep.B.fin]
     for j in [0:128] do
       c[C.poly j] := wide (loadWord (fin+24*j))
-    c ← Kernel0.run c
-    c ← Kernel1.run c
-    let total := times1 c[C.ktotal 0] 1 + times1 c[C.ktotal 1] 1
+    c ← Functional.run c
+    let total := c[C.ktotal]
     require! thin (sub b[Beep.B.claim] b[Beep.B.rest]) == thin total
     return [1 + ((← anchor) &&& 0)]
 

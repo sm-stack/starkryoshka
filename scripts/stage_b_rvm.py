@@ -343,22 +343,26 @@ def harness(name, *args, **options):
     env = dict(os.environ, LEAN_NUM_THREADS=os.environ.get("LEAN_NUM_THREADS", "1"))
     lake = ["lake", "--keep-toolchain"]
     subprocess.run([*lake, "build", "Verify"], cwd=PKG / ".tarn", env=env, check=True)
-    return subprocess.run([*lake, "env", "lean", "--run", str(PKG / f"harness/{name}.lean"), *args],
-                          cwd=PKG / ".tarn", env=env, check=True, text=True, **options).stdout
+    run = subprocess.run([*lake, "env", "lean", "--run", str(PKG / f"harness/{name}.lean"), *args],
+                         cwd=PKG / ".tarn", env=env, text=True, **options)
+    if run.returncode and run.stdout:
+        sys.stderr.write(run.stdout)
+    run.check_returncode()
+    return run.stdout
 
 
 def replay():
     """Every intermediate value that both sides name must agree, on both proofs."""
     with tempfile.TemporaryDirectory() as out:
         subprocess.run(["cargo", "test", "--release", "-p", "starkryoshka-stage-b-rvm", "--features", "prover",
-                        "--lib", "intermediates_for_the_lean_port"],
+                        "--lib", "intermediates_for_the_lean_port", "--", "--test-threads=1"],
                        cwd=ROOT, env=dict(os.environ, STAGE_B_RVM_G1_OUTPUT=out), check=True)
         for name in ("production", "counter"):
             rust = json.loads((pathlib.Path(out) / f"{name}.json").read_text())
             lean = json.loads(harness("Replay", f"{out}/{name}.calldata", stdout=subprocess.PIPE))
             shared = [key for key in lean if key in rust]
             wrong = [key for key in shared if list(map(str, lean[key])) != list(map(str, rust[key]))]
-            if wrong or len(shared) < 12 or lean["run"] != [1]:
+            if wrong or len(shared) != 28 or len(shared) != len(rust) or lean["run"] != [1]:
                 sys.exit(f"{name}: {wrong} differ of {shared}; run = {lean['run']}")
             print(f"{name}: {len(shared)} intermediate values agree, run = 1")
 
