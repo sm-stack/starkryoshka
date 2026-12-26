@@ -921,6 +921,33 @@ Its n24 proof shrinks onto `Layout::SHRINK_N20`, whose verifier is still
 `Key::CORE_SHRINK`, and `pipeline_from_a_dedicated_air` wraps that chain in
 a Stage B proof of 39,776 bytes.
 
+#### L1 verification gas
+
+The [Stage B RVM verifier](tarn/stage-b-rvm) passes the 7M gas Gate G2
+on both unchanged proofs. Structured Tarn loops replace the generated
+40-bit interpreter and save **1,876,090 gas per transaction** (22.9%).
+
+| Cold Osaka gas | `production.bin` | `counter.bin` |
+|---|---:|---:|
+| Registry execution | 5,653,641 | 5,646,732 |
+| Calldata | 628,952 | 635,764 |
+| Base | 21,000 | 21,000 |
+| **Transaction** | **6,303,593** | **6,303,496** |
+| Previous transaction | 8,179,683 | 8,179,586 |
+
+The largest production savings come from the claim functional (649,814
+gas), Stage B AIR (578,812) and RVM replay (486,466).
+[I-8](docs/l1-backbone-interface.md#i-8-l1-verifier) gives the full stage
+breakdown and the scope of the Lean proof.
+
+The new `coreHash` is
+`0xd308c3e6180952fae6bf52d8c8dfe837c027af70cf94eacc479d95f924931a8a`.
+Tarn splits the 83,507 B monolith into Main (21,657 B) and three satellites
+(23,460, 21,504 and 17,664 B), totaling 84,285 B of deployed runtime.
+Tarn estimates 18,425,013 gas for four CREATE2 transactions, including
+intrinsic gas. Foundry measures 17,399,133 execution gas for the Solidity
+deployment library.
+
 ### The leanVM Case A verifier, native
 
 [`crates/leanvm-verifier`](crates/leanvm-verifier) is a `no_std` port of
@@ -959,14 +986,10 @@ cargo test --release -p starkryoshka-leanvm-verifier --all-features
   and Stage B pays only for the core's verifier.
 - **Stage B n17 for the RVM core.** No schedule fits. The transcript alone
   is 963 rows, and any one-tree schedule needs more than 2,048 in total.
-- **L1 gas.** The verifier in [`tarn/stage-b-rvm`](tarn/stage-b-rvm) costs
-  8,179,683 gas as an Osaka transaction on the production proof (7,529,731
-  execution, 628,952 calldata). The target was 7M and the old estimate
-  4.9–5.4M. The breakdown is in
-  [`docs/l1-backbone-interface.md`](docs/l1-backbone-interface.md#i-8-l1-verifier).
-- **L1 refinement.** The bytecode is proved to compute its Lean source. That
-  the source implements `BeepRvm.accept`, the verifier of the soundness
-  theorem, is tested (both proofs, 104 mutations) but not proved.
+- **L1 refinement.** The bytecode is proved to compute its Lean source
+  given the three satellite pins. Both proofs and 104 mutations agree with
+  the Rust verifier. A proof that the Lean source implements
+  `BeepRvm.accept`, the verifier of the soundness theorem, remains open.
 - **leanVM in the RVM.** Track 2 replaces the generic n25 adapter plan by a
   dedicated leanVM AIR that the RVM shrink layer verifies. Its counted
   sizing is in

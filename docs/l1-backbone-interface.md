@@ -251,81 +251,98 @@ verifier and the registry (`registry::lanes` re-exports it), and
 
 ## I-8 L1 verifier
 
-`tarn/stage-b-rvm` is `stage_b_rvm::verify` for `Key::CORE_SHRINK` and
-`PRODUCTION` in Lean, compiled to EVM by the pinned Tarn (`7dfdba8`): one
-main contract and seven satellites at CREATE2 addresses that it calls with
-`STATICCALL`. The registry calls `verify(bytes)` with
-`uint256(zkvm_id) || V || public_values_hash || proof`.
+[`tarn/stage-b-rvm`](../tarn/stage-b-rvm) implements `stage_b_rvm::verify`
+for `Key::CORE_SHRINK` and `PRODUCTION` in Lean. The registry calls
+`verify(bytes)` with `uint256(zkvm_id) || V || public_values_hash || proof`.
+The pinned Tarn compiler (`7dfdba8`) splits the 83,507 B monolith into Main
+and three satellites. Main calls the satellites with `STATICCALL`.
 
-| Item | Value |
-|---|---|
-| `coreHash`, the code hash of the main contract | `0x46b52fea5e1172e8e9a65a11ed5f759427b9cb8425e05ed4ef73bcc4e3bb251b` |
-| Runtime: main, largest satellite, all eight contracts | 23,848 B, 22,534 B, 153,905 B (EIP-170 limit 24,576 B each) |
-| Largest creation code | 24,307 B (EIP-3860 limit 49,152 B) |
-| Sizes, code hashes and addresses of every contract | `contracts/src/generated/manifest.json` |
+The `ProgramChainRegistry` constructor pins Main's code hash at deployment.
+For this bundle, `coreHash` is
+`0xd308c3e6180952fae6bf52d8c8dfe837c027af70cf94eacc479d95f924931a8a`.
 
-`ProgramChainRegistry` pins `coreHash`. The hash covers the satellite
-addresses, but not whether a satellite is deployed: a call to an empty
-account succeeds. A deployment must therefore check `stageBRvmCoreReady`
-(`StageBRvmCoreHash.sol`), which compares the code hash of all eight
-contracts. No contract has a reachable `DELEGATECALL`, `SELFDESTRUCT` or
-other state-changing opcode, so one check is final.
+| Contract | Work | Runtime | Initcode |
+|---|---|---:|---:|
+| Main | Transcript, shared Poseidon2 rounds, final checks | 21,657 B | 21,860 B |
+| `sat_0` | RVM bus and chips, claimed value | 23,460 B | 23,470 B |
+| `sat_1` | Stage B AIR and claim functional | 21,504 B | 21,514 B |
+| `sat_2` | BEEP opening | 17,664 B | 17,674 B |
+| **Total** | | **84,285 B** | **84,518 B** |
 
-What is proved and what is tested:
+Each contract fits EIP-170 (24,576 B runtime) and EIP-3860 (49,152 B
+initcode). The [manifest](../tarn/stage-b-rvm/contracts/src/generated/manifest.json)
+lists code hashes and CREATE2 addresses. Main's hash commits to the satellite
+addresses, but a call to an empty account succeeds. At deployment,
+`stageBRvmCoreReady` in `StageBRvmCoreHash.sol` must check all four code
+hashes. The S-13 scan in `scripts/stage_b_rvm.py pin` rejects reachable
+state-changing opcodes, including `DELEGATECALL` and `SELFDESTRUCT`.
 
-- **Proved in the Lean kernel** (`tarn build`, `tarn audit`; axioms `propext`
-  and `Quot.sound`): the deployed bytecode computes the Lean function
-  `StageBRvm.run` on every calldata, given that the satellites hold their
-  pinned code.
-- **Tested, not proved:** `StageBRvm.run` agrees with the Rust verifier. The
-  Lean sources reproduce its intermediate values on both production proofs
-  (`scripts/stage_b_rvm.py replay`). Rust, the Lean sources
-  (`scripts/stage_b_rvm.py parity`) and the EVM (`StageBRvmE2E.t.sol`) all
-  refuse the same 104 mutations.
-- **Not done:** a Lean refinement from the bytecode, or from `StageBRvm.run`,
-  to `BeepRvm.accept`. The soundness theorem of I-4 is about the abstract
-  game, so the two are not connected by a proof. This is a separate future
-  checkpoint.
+### Verification
+
+- **Kernel proof.** Given the three satellite code pins, the bytecode
+  computes the Lean entry point on every calldata. `tarn verify` checked
+  462 proof modules and two tamper cases. `tarn audit` matched the runtime
+  bytes and replayed the proof with axioms `[propext, Quot.sound]`.
+- **Differential tests.** `scripts/stage_b_rvm.py replay` matches all 28
+  Rust probes on each fixture. Rust, Lean (`scripts/stage_b_rvm.py parity`)
+  and the EVM (`StageBRvmE2E.t.sol`) reject the same 104 mutations.
+- **Open refinement.** The I-4 soundness theorem concerns the abstract
+  `BeepRvm.accept` game. Proving that `StageBRvm.run` implements it remains
+  separate from bytecode verification.
 
 ### Gas
 
-Osaka rules, `StageBRvmE2E.t.sol`, optimized build, every account cold:
+**Both cold Osaka transactions pass the 7,000,000 gas Gate G2.** Replacing
+the generated 40-bit interpreter with structured Tarn loops saves 1,876,090
+gas on each fixture. The proof bytes, key and BEEP schedule are unchanged.
+
+The optimized [Foundry test](../tarn/stage-b-rvm/contracts/test/StageBRvmE2E.t.sol)
+calls the registry as a fresh transaction would, with cold storage and cold
+core and satellite accounts. The EIP-7623 floor is below the standard cost
+on both calls.
 
 | | `production.bin` | `counter.bin` |
 |---|---:|---:|
 | Proof | 39,360 B | 39,776 B |
 | Calldata of `registry.verify` | 39,524 B | 39,940 B |
-| Execution, `registry.verify` | 7,529,731 | 7,522,822 |
+| Execution, `registry.verify` | 5,653,641 | 5,646,732 |
 | Calldata gas | 628,952 | 635,764 |
 | Base | 21,000 | 21,000 |
-| **Transaction** | **8,179,683** | **8,179,586** |
-| EIP-7623 floor (not binding) | 1,593,380 | 1,610,410 |
-| Margin to the 2^24 transaction limit | 8,597,533 | 8,597,630 |
+| **Transaction** | **6,303,593** | **6,303,496** |
+| Previous transaction (`795d5fa`) | 8,179,683 | 8,179,586 |
+| Margin to Gate G2 | 696,407 | 696,504 |
+| EIP-7623 floor | 1,593,380 | 1,610,410 |
+| Margin to the 2^24 transaction limit | 10,473,623 | 10,473,720 |
 
-**This misses the target of 7M gas by about 1.18M.** The core's execution on
-`production.bin`, by stage:
+The production trace attributes the shared Poseidon2 driver and first
+permutation interval to Stage B AIR, and the second interval to RVM replay.
+The satellite intervals include dispatch. The registry row is the difference
+between Foundry's `registry.verify` measurement and the direct Tarn profile.
 
-| Stage | Gas |
-|---|---:|
-| Transcript, publics and the DEEP rows | 194,772 |
-| RVM replay: the bus and the constraint polynomial (2 satellites) | 1,461,287 |
-| Stage B constraint evaluation (2 satellites) | 1,416,725 |
-| Claimed value of the opening, and the copy of the proof to memory | 500,998 |
-| BEEP opening (1 satellite) | 981,183 |
-| Final checks of the opening | 690,243 |
-| Claim functional (2 satellites) | 2,221,526 |
-| Rest of the main contract | 25,511 |
+| Production gas | Interpreter (`795d5fa`) | Structured loops | Change |
+|---|---:|---:|---:|
+| Transcript, publics and DEEP rows | 194,772 | 172,758 | −22,014 |
+| RVM replay | 1,461,287 | 974,821 | −486,466 |
+| Stage B AIR | 1,416,725 | 837,913 | −578,812 |
+| Claimed value and proof copy | 500,998 | 374,296 | −126,702 |
+| BEEP opening | 981,183 | 985,194 | +4,011 |
+| Final checks and handoff | 690,243 | 689,439 | −804 |
+| Claim functional | 2,221,526 | 1,571,712 | −649,814 |
+| Remaining Main work | 25,511 | 10,022 | −15,489 |
+| **Direct core** | **7,492,245** | **5,616,155** | **−1,876,090** |
+| Registry and call overhead | 37,486 | 37,486 | 0 |
+| **Registry execution** | **7,529,731** | **5,653,641** | **−1,876,090** |
 
-The replay, the constraints, the claimed value and the functional run on a
-generated register machine: about 9,400 products in the cubic extension at
-about 440 gas each. Fusing pairs of products and giving scalings by base
-elements an operation of their own was estimated to save about 0.3M, so it
-would not reach the target and was left out. Reaching it takes fewer
-products, that is, a smaller claim functional or constraint system.
+For `counter.bin` the BEEP opening costs 977,875 gas. The other core
+intervals are identical, giving 5,608,836 direct core gas and 37,896 gas
+of registry and call overhead.
 
-Other costs: deployment of the eight contracts 31,858,888 gas (execution
-only, in eight creations), `register` 548,725 at depth 2 and 784,979 at
-depth 3 as a cold call.
+Tarn estimates **18,425,013 gas** to deploy through the CREATE2 proxy in
+four transactions. This includes 17,052,953 execution gas and 1,372,060
+intrinsic gas. Foundry measures **17,399,133 execution gas** for the
+Solidity deployment library, down from 31,858,888 for eight contracts.
+That measurement excludes transaction intrinsic gas. Cold `register`
+costs 548,725 gas at depth 2 and 784,979 at depth 3.
 
 ## Freeze manifest v1
 
