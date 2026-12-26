@@ -25,12 +25,16 @@
 )]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, feature = "count"))]
 extern crate std;
 
 pub mod aggregate;
 mod bus;
 mod bytecode;
+#[cfg(feature = "count")]
+pub mod count;
+#[cfg(not(feature = "count"))]
+mod count;
 pub mod da;
 mod field;
 mod hash;
@@ -246,6 +250,10 @@ fn keccak_claims(transcript: &mut Transcript, out: &[E], input: &[E]) -> Result<
 ///
 /// # Errors
 /// Rejects any proof whose transcript does not reduce to a claim on the bytecode.
+#[expect(
+    clippy::too_many_lines,
+    reason = "upstream's steps in order, with the ends of the count phases"
+)]
 pub fn reduce_execution(
     iv: &[u8; 32],
     variables: usize,
@@ -278,10 +286,12 @@ pub fn reduce_execution(
     // 2] parse WHIR commitment: one Merkle root, then its OOD sample, which binds the commitment to one polynomial.
     let root = transcript.next_digest()?;
     let ood = read_ood(&mut transcript, layout.stack_log)?;
+    count::end(count::Phase::Setup);
 
     // 3] Bus: one batched GKR over the push, pull and count trees, then the leaf decomposition, which leaves each table
     // a degree-2 claim per tree.
     let bus = verify_bus_balance(&layout, &mut transcript)?;
+    count::end(count::Phase::Bus);
 
     // 4] One batched (back-loaded) "table sumcheck" over every table, at the bus point, proving the target the
     // trees' leaf claims derive. Each bus tree takes one power of xi, shared by every table.
@@ -323,6 +333,8 @@ pub fn reduce_execution(
         });
     }
 
+    count::end(count::Phase::Tables);
+
     // 6] KECCAK validity. The table's claims on its output and input words become a claim on the output and one on the
     // input words at the table's point (`keccak_claims`), which the reduction takes: they leave the batch, their columns
     // having no placement.
@@ -341,10 +353,13 @@ pub fn reduce_execution(
         (&inputs.0, inputs.1),
     )?;
 
+    count::end(count::Phase::Keccak);
+
     // 7] Ring-switching: the opening's slices. Its claim is supported on q_keccak's region of the stack, so its weight
     // carries the placement's selector, and it leads the batch, taking the first power.
     let qkeccak = layout.placements[QKECCAK].ok_or(VerifierError::UncommittedColumn)?;
     let (target, weight) = ring_switch(opening, &slices, &mut transcript);
+    count::end(count::Phase::RingSwitch);
     let mut stack_claims: Vec<StackClaim> = vec![(
         Box::new(move |x| {
             let low = x.get(..qkeccak.variables).ok_or(VerifierError::LengthMismatch)?;
@@ -364,6 +379,7 @@ pub fn reduce_execution(
         log_inverse_rate,
         &stack_claims,
     )?;
+    count::end(count::Phase::Opening);
 
     transcript.finish()?;
     Ok(BytecodeClaim {

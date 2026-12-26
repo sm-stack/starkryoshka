@@ -1,5 +1,6 @@
 //! Field arithmetic: `K = GF(2)[x]/(x^64 + x^4 + x^3 + x + 1)` and `E = K[y]/(y^3 + y + 1)`, on plain integers.
 
+use crate::count::{Op, bump, flow, paused};
 use alloc::{vec, vec::Vec};
 use core::iter::{self, Product, Sum};
 use core::ops::{Add, AddAssign, Mul, MulAssign};
@@ -74,12 +75,22 @@ impl K {
 
     #[must_use]
     pub fn square(self) -> Self {
-        Self(reduce(spread(self.0)))
+        bump(Op::KSquare);
+        let out = Self(reduce(spread(self.0)));
+        flow::square(flow::k(self), flow::k(out));
+        out
     }
 
     /// `self^(2^64 - 2)` by Itoh-Tsujii, each `t_k = self^(2^k - 1)`; zero maps to zero.
     #[must_use]
     pub fn inv(self) -> Self {
+        bump(Op::KInv);
+        let out = paused(|| self.itoh_tsujii());
+        flow::inverse(flow::k(self), flow::k(out));
+        out
+    }
+
+    fn itoh_tsujii(self) -> Self {
         let sq = |mut v: Self, n: u32| {
             for _ in 0..n {
                 v = v.square();
@@ -103,14 +114,20 @@ impl Add for K {
     type Output = Self;
     #[expect(clippy::suspicious_arithmetic_impl, reason = "addition in characteristic 2 is XOR")]
     fn add(self, rhs: Self) -> Self {
-        Self(self.0 ^ rhs.0)
+        bump(Op::KAdd);
+        let out = Self(self.0 ^ rhs.0);
+        flow::sum(flow::k(self), flow::k(rhs), flow::k(out));
+        out
     }
 }
 
 impl Mul for K {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        Self(base_mul(self.0, rhs.0))
+        bump(Op::KMul);
+        let out = Self(base_mul(self.0, rhs.0));
+        flow::product(flow::k(self), flow::k(rhs), flow::k(out));
+        out
     }
 }
 
@@ -150,9 +167,12 @@ impl E {
 
     #[must_use]
     pub fn square(self) -> Self {
+        bump(Op::ESquare);
         let (s0, s1, s2) = (spread(self.c0), spread(self.c1), spread(self.c2));
         // y^4 = y^2 + y.
-        Self::new(reduce(s0), reduce(s2), reduce(s1 ^ s2))
+        let out = Self::new(reduce(s0), reduce(s2), reduce(s1 ^ s2));
+        flow::square(flow::e(self), flow::e(out));
+        out
     }
 
     /// `self^(2^64)`: K is fixed, and y maps to y^2.
@@ -177,10 +197,15 @@ impl E {
     /// Zero maps to zero.
     #[must_use]
     pub fn inv(self) -> Self {
-        let conjugate = self.frobenius();
-        let m = conjugate * conjugate.frobenius();
-        let norm = self * m;
-        m * Self::from(K(norm.c0).inv())
+        bump(Op::EInv);
+        let out = paused(|| {
+            let conjugate = self.frobenius();
+            let m = conjugate * conjugate.frobenius();
+            let norm = self * m;
+            m * Self::from(K(norm.c0).inv())
+        });
+        flow::inverse(flow::e(self), flow::e(out));
+        out
     }
 }
 
@@ -193,7 +218,10 @@ impl From<K> for E {
 impl Add for E {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self::new(self.c0 ^ rhs.c0, self.c1 ^ rhs.c1, self.c2 ^ rhs.c2)
+        bump(Op::EAdd);
+        let out = Self::new(self.c0 ^ rhs.c0, self.c1 ^ rhs.c1, self.c2 ^ rhs.c2);
+        flow::sum(flow::e(self), flow::e(rhs), flow::e(out));
+        out
     }
 }
 
@@ -208,23 +236,29 @@ impl Mul for E {
     /// Karatsuba: six base products into the coefficients of y^0..y^4, then y^3 = y + 1 folds them back into three
     /// limbs.
     fn mul(self, rhs: Self) -> Self {
+        bump(Op::EMul);
         let (a, b) = (self, rhs);
         let (p0, p1, p2) = (clmul(a.c0, b.c0), clmul(a.c1, b.c1), clmul(a.c2, b.c2));
         let e1 = clmul(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
         let e2 = clmul(a.c0 ^ a.c2, b.c0 ^ b.c2) ^ p0 ^ p2 ^ p1;
         let e3 = clmul(a.c1 ^ a.c2, b.c1 ^ b.c2) ^ p1 ^ p2;
-        Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2))
+        let out = Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2));
+        flow::product(flow::e(a), flow::e(b), flow::e(out));
+        out
     }
 }
 
 impl Mul<K> for E {
     type Output = Self;
     fn mul(self, rhs: K) -> Self {
-        Self::new(
+        bump(Op::EMulK);
+        let out = Self::new(
             base_mul(self.c0, rhs.0),
             base_mul(self.c1, rhs.0),
             base_mul(self.c2, rhs.0),
-        )
+        );
+        flow::product(flow::e(self), flow::k(rhs), flow::e(out));
+        out
     }
 }
 
@@ -268,10 +302,14 @@ const WINDOWS_PER_LIMB: usize = 64usize.div_ceil(WINDOW);
 ///
 /// One flat run of tables, indexed through bounds checks the compiler cannot discharge: they keep the lookups, and loops
 /// of products, from being vectorized into AVX-512 gathers, which lose to the scalar loads.
-pub struct Scaled(Vec<E>);
+pub struct Scaled(Vec<E>, E);
 
 impl Scaled {
     pub fn new(r: E) -> Self {
+        paused(|| Self::tabulate(r))
+    }
+
+    fn tabulate(r: E) -> Self {
         // r * x^k * y^t, k ascending: each step multiplies every limb by x.
         let mut tables = vec![E::ZERO; (3 * WINDOWS_PER_LIMB) << WINDOW];
         let mut monomial = r;
@@ -288,11 +326,18 @@ impl Scaled {
             // times y, with y^3 = y + 1.
             monomial = E::new(monomial.c2, monomial.c0 ^ monomial.c2, monomial.c1);
         }
-        Self(tables)
+        Self(tables, r)
     }
 
     #[inline]
     pub fn mul(&self, a: E) -> E {
+        bump(Op::EMul);
+        let out = paused(|| self.lookup(a));
+        flow::product(flow::e(self.1), flow::e(a), flow::e(out));
+        out
+    }
+
+    fn lookup(&self, a: E) -> E {
         let mut product = E::ZERO;
         for (i, limb) in [a.c0, a.c1, a.c2].into_iter().enumerate() {
             for window in 0..WINDOWS_PER_LIMB {

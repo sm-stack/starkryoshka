@@ -9,11 +9,17 @@ license = "MIT OR Apache-2.0"
 default = []
 # The checked-in proof of the real guest and its program.
 test-vectors = ["dep:miniz_oxide"]
+# Operation counters for sizing a circuit of the verifier (`count::take`).
+count = []
 
 [dependencies]
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"], optional = true }
 starkryoshka-field.workspace = true
 starkryoshka-transcript.workspace = true
+
+[[test]]
+name = "count"
+required-features = ["count", "test-vectors"]
 
 [lints]
 workspace = true

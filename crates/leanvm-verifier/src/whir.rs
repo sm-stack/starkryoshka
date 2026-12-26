@@ -1,5 +1,6 @@
 //! WHIR opening.
 
+use crate::count::{Op, add};
 use crate::field::{E, K, powers};
 use crate::layout::{MAX_STACKED_LOG, MIN_STACKED_LOG};
 use crate::multilinear::{eq_eval, multilinear_eval};
@@ -106,6 +107,8 @@ fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Re
     require((1..64).contains(&depth), VerifierError::WhirShape)?;
     let per_word = 192 / depth;
     let mask = (1u128 << depth) - 1;
+    add(Op::Queries, count as u64);
+    add(Op::QueryBits, (count * depth) as u64);
     let mut result = Vec::with_capacity(count);
     while result.len() < count {
         let sample = transcript.sample();

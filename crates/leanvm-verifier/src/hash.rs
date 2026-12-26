@@ -1,5 +1,6 @@
 //! Keccak-256 (Ethereum's), the permutation the VM's `KECCAK` applies, and digests.
 
+use crate::count::{Op, bump};
 use crate::field::E;
 
 pub const STATE_LANES: usize = 25;
@@ -47,6 +48,7 @@ pub const KECCAK_PI: [usize; STATE_LANES] = {
     pi
 };
 pub fn keccak_f(a: &mut [u64; STATE_LANES]) {
+    bump(Op::KeccakF);
     for rc in KECCAK_RC {
         // Row by row, so every index is a constant: an index computed per lane vectorizes to gathers.
         let c: [u64; 5] = core::array::from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]);

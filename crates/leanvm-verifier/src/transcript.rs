@@ -7,6 +7,7 @@
 //! a time: a row, its words little-endian, or a 32-byte sibling, each the last bytes left. An opening is the rows at
 //! the distinct positions, ascending, then each sibling no path gives, bottom level first, left to right.
 
+use crate::count::{Op, add, bump};
 use crate::field::{E, K};
 use crate::hash::Digest;
 use crate::multilinear::poly_eval;
@@ -90,6 +91,8 @@ impl<'a> Transcript<'a> {
         }
         let nonce = self.next()?;
         let pow = self.sponge.absorb_nonce(nonce);
+        bump(Op::Grinds);
+        add(Op::GrindBits, u64::from(bits));
         let mask = 1u64.checked_shl(bits).map_or(u64::MAX, |bit| bit - 1);
         require(pow & mask == 0, VerifierError::GrindingNonce)
     }
@@ -114,6 +117,7 @@ impl<'a> Transcript<'a> {
         let mut positions = queries.to_vec();
         positions.sort_unstable();
         positions.dedup();
+        add(Op::Leaves, positions.len() as u64);
         let mut leaves = Vec::with_capacity(positions.len());
         for position in positions {
             let mut leaf = vec![K::ZERO; zeros];
@@ -130,6 +134,7 @@ impl<'a> Transcript<'a> {
                 let sibling = if let Some((_, sibling)) = rest.next_if(|&(next, _)| next == index ^ 1) {
                     sibling
                 } else {
+                    bump(Op::Siblings);
                     let bytes = self.back(32)?.try_into().map_err(|_| VerifierError::ProofExhausted)?;
                     digest(bytes).ok_or(VerifierError::DigestEncoding)?
                 };

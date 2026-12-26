@@ -3,6 +3,7 @@
 //! This replaces upstream's Keccak in those two places and nowhere else. It follows
 //! `patches/leanvm-521e2b2-case-a.patch`, except that a digest with a noncanonical lane is an error here.
 
+use crate::count::{Op, add, bump};
 use crate::field::{E, K};
 use starkryoshka_field::Fp;
 use starkryoshka_transcript::poseidon2::{Poseidon2, decode, encode};
@@ -59,6 +60,7 @@ pub fn hash_pair(left: OuterDigest, right: OuterDigest) -> OuterDigest {
     state[..4].copy_from_slice(&left);
     state[4..8].copy_from_slice(&right);
     state[RATE] = Fp::from_u64(DOMAIN_NODE);
+    bump(Op::Poseidon2Node);
     Poseidon2::permute(&mut state);
     feed_forward(&state, left)
 }
@@ -70,12 +72,14 @@ pub fn hash_leaf(words: &[K]) -> OuterDigest {
     state[RATE] = Fp::from_u64(DOMAIN_LEAF);
     state[RATE + 1] = Fp::from_u64(words.len() as u64);
     let mut input = [Fp::ZERO; 4];
+    add(Op::LeafWords, words.len() as u64);
     for block in words.chunks(9) {
         state[..RATE].fill(Fp::ZERO);
         for (lanes, group) in state[..RATE].as_chunks_mut::<4>().0.iter_mut().zip(block.chunks(3)) {
             *lanes = pack(core::array::from_fn(|i| group.get(i).map_or(0, |word| word.0)));
         }
         input.copy_from_slice(&state[..4]);
+        bump(Op::Poseidon2Leaf);
         Poseidon2::permute(&mut state);
     }
     feed_forward(&state, input)
@@ -104,6 +108,7 @@ impl Sponge {
         state[4..8].copy_from_slice(&pack([iv[3], input[0], input[1]]));
         state[8..12].copy_from_slice(&pack([input[2], input[3], 0]));
         state[RATE] = Fp::from_u64(DOMAIN_SPONGE);
+        bump(Op::Poseidon2Sponge);
         Poseidon2::permute(&mut state);
         Self {
             state,
@@ -121,6 +126,7 @@ impl Sponge {
             lanes[..4].copy_from_slice(&pack([value.c0, value.c1, value.c2]));
             lanes[4] = Fp::from_u64(DS_OBSERVE);
         }
+        bump(Op::Poseidon2Sponge);
         Poseidon2::permute(&mut self.state);
         self.n_pending = 0;
         self.cursor = 0;
@@ -128,6 +134,7 @@ impl Sponge {
 
     /// Absorb a scalar. The outputs drawn so far are the last of their permutation.
     pub fn observe(&mut self, value: E) {
+        bump(Op::Observe);
         self.ground = None;
         if self.n_pending == RATE_SCALARS {
             self.duplex();
@@ -150,6 +157,7 @@ impl Sponge {
     }
 
     fn squeeze(&mut self) -> E {
+        bump(Op::Squeeze);
         let mut word = || self.limb() | self.limb() << 32;
         E::new(word(), word(), word())
     }
@@ -174,6 +182,7 @@ impl Sponge {
         self.state[..RATE].fill(Fp::ZERO);
         self.state[..4].copy_from_slice(&pack([nonce.c0, nonce.c1, nonce.c2]));
         self.state[4] = Fp::from_u64(DS_POW_NONCE);
+        bump(Op::Poseidon2Sponge);
         Poseidon2::permute(&mut self.state);
         self.cursor = 1;
         let work = self.state[0].as_u64();
