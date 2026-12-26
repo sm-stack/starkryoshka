@@ -301,7 +301,7 @@ index 4bb27a6..d2f8934 100644
  primitives = { workspace = true, features = ["test-util"] }
  rand.workspace = true
 diff --git a/crates/prover/pcs/src/merkle.rs b/crates/prover/pcs/src/merkle.rs
-index 396dd28..f43b6ab 100644
+index 396dd28..6fc227d 100644
 --- a/crates/prover/pcs/src/merkle.rs
 +++ b/crates/prover/pcs/src/merkle.rs
 @@ -27,13 +27,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -361,7 +361,7 @@ index 396dd28..f43b6ab 100644
  impl LeafHasher {
      /// Rows of `row_bytes`, only their last `data_bytes` nonzero, as leaves of `leaf_bytes`.
      fn new(row_bytes: usize, data_bytes: usize, leaf_bytes: usize) -> Self {
-@@ -459,9 +464,71 @@ impl LeafHasher {
+@@ -459,9 +464,70 @@ impl LeafHasher {
      }
  }
  
@@ -417,10 +417,9 @@ index 396dd28..f43b6ab 100644
 +    {
 +        let bytes = unsafe { written_bytes(children) };
 +        for (dst, pair) in parents.iter_mut().zip(bytes.chunks_exact(2 * OUT_LEN)) {
-+            dst.write(verifier::poseidon2_outer::hash_pair_bytes(
-+                &pair[..OUT_LEN],
-+                &pair[OUT_LEN..],
-+            ));
++            // Every child is a digest the tree computed, so canonical: a noncanonical one is refused, not hashed.
++            let parent = verifier::poseidon2_outer::hash_pair_bytes(&pair[..OUT_LEN], &pair[OUT_LEN..]);
++            dst.write(parent.expect("a canonical child digest"));
 +        }
 +    }
 +}
@@ -433,7 +432,7 @@ index 396dd28..f43b6ab 100644
  impl Tile {
      fn new() -> Self {
          Self([0; STAGE_TILE_BYTES / 8])
-@@ -482,9 +549,11 @@ impl Tile {
+@@ -482,9 +548,11 @@ impl Tile {
  }
  
  /// The sponge state before any input, from which [`hash_many_from_state_uninit`] hashes as `hash_many` does.
@@ -624,10 +623,10 @@ index 04ca465..532e0a4 100644
  /// One query's whole path, as a walk of an opening rebuilds it ([`crate::Read`]).
 diff --git a/crates/verifier/src/poseidon2_outer.rs b/crates/verifier/src/poseidon2_outer.rs
 new file mode 100644
-index 0000000..652b969
+index 0000000..b3ef53d
 --- /dev/null
 +++ b/crates/verifier/src/poseidon2_outer.rs
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,548 @@
 +//! Case A Goldilocks Poseidon2 (`p = 2^64 - 2^32 + 1`, `t = 16`, `rate = 12`, `d = 7`, `rf = 8`, `rp = 22`)
 +//! outer Merkle tree and Fiat-Shamir duplex sponge matching `starkryoshka-transcript` bit-for-bit,
 +//! plus optional verifier operation tracing (`trace-ops`).
@@ -829,22 +828,10 @@ index 0000000..652b969
 +    Some(out)
 +}
 +
-+/// Binary Poseidon2 Merkle pair compression (1 permutation + Davies-Meyer).
-+pub fn hash_pair_bytes(left: &[u8], right: &[u8]) -> [u8; 32] {
-+    let l = decode_digest(left.try_into().expect("32-byte left")).unwrap_or([0; 4]);
-+    let r = decode_digest(right.try_into().expect("32-byte right")).unwrap_or([0; 4]);
-+    let mut state = [0u64; WIDTH];
-+    state[..4].copy_from_slice(&l);
-+    state[4..8].copy_from_slice(&r);
-+    state[12] = DOMAIN_NODE;
-+    let feed = [state[0], state[1], state[2], state[3]];
-+    permute(&mut state);
-+    encode_digest([
-+        fp_add(state[0], feed[0]),
-+        fp_add(state[1], feed[1]),
-+        fp_add(state[2], feed[2]),
-+        fp_add(state[3], feed[3]),
-+    ])
++/// Binary Poseidon2 Merkle pair compression (1 permutation + Davies-Meyer) of two 32-byte digests, `None` if a child
++/// is not 32 bytes or has a noncanonical lane: such a child is refused, never hashed as another digest.
++pub fn hash_pair_bytes(left: &[u8], right: &[u8]) -> Option<[u8; 32]> {
++    hash_pair_checked(left.try_into().ok()?, right.try_into().ok()?).map(|digest| digest.0)
 +}
 +
 +/// Checked pair compression returning `None` if either child is noncanonical.

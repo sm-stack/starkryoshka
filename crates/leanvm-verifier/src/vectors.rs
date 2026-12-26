@@ -1,11 +1,13 @@
-//! A real aggregate proof, exported from patched upstream leanVM, and the program that its guest runs.
+//! A real aggregate proof, exported from OUR PATCHED leanVM (`patches/leanvm-521e2b2-case-a.patch`, feature
+//! `poseidon2-outer`: a Poseidon2 outer Merkle tree and Fiat-Shamir sponge), not from vanilla upstream, which uses
+//! Keccak there. The program that its guest runs comes with it.
 //!
 //! The proof covers four leanXMSS signatures, one leanSPHINCS signature and one blob, at rate `2^-4`. The exporter is
-//! `patches/export_case_a_golden.rs`.
+//! `patches/export_case_a_golden.rs`. `patches/README.md` has the export command and every fixture's SHA-256.
 //!
-//! `guest.zz` is a zlib stream: the number of distinct words and of instructions, 32 bits each, the words, then for
-//! each of the twelve populated bus coordinates the low bytes and the high bytes of the word indices. The rest of the
-//! program is padding.
+//! `guest.zz` is a zlib stream (level 9, no preset dictionary): the number of distinct words and of instructions, 32
+//! bits each, the words, then for each of the twelve populated bus coordinates the low bytes and the high bytes of the
+//! word indices. The rest of the program is padding. `patches/guest_zz.py` packs and checks it.
 
 use crate::{AggregateClaims, Bytecode, VerifierError};
 use alloc::{vec, vec::Vec};
@@ -35,8 +37,9 @@ pub fn guest_words() -> Option<Vec<u64>> {
     let raw = decompress_to_vec_zlib_with_limit(GUEST, LIMIT).ok()?;
     let (counts, rest) = raw.split_first_chunk::<8>()?;
     let ([distinct, code], _) = counts.as_chunks::<4>().0.split_first_chunk()?;
-    let [distinct, code] = [distinct, code].map(|n| u32::from_le_bytes(*n) as usize);
-    let (dictionary, columns) = rest.split_at_checked(8 * distinct)?;
+    let distinct = usize::try_from(u32::from_le_bytes(*distinct)).ok()?;
+    let code = usize::try_from(u32::from_le_bytes(*code)).ok()?;
+    let (dictionary, columns) = rest.split_at_checked(distinct.checked_mul(8)?)?;
     let dictionary: Vec<u64> = dictionary
         .as_chunks()
         .0
@@ -44,17 +47,19 @@ pub fn guest_words() -> Option<Vec<u64>> {
         .map(|w| u64::from_le_bytes(*w))
         .collect();
     let (first, count) = COORDINATES;
+    // `code <= ROWS`, so the products below are small.
     if code == 0 || code > ROWS || columns.len() != 2 * code * count {
         return None;
     }
     let mut words = vec![0; 1 << GUEST_VARIABLES];
     for (column, bytes) in columns.chunks_exact(2 * code).enumerate() {
-        let out = &mut words[(first + column) * ROWS..][..ROWS];
+        let out = words.get_mut((first + column) * ROWS..)?.get_mut(..ROWS)?;
         let (low, high) = bytes.split_at(code);
-        for (word, (&low, &high)) in out.iter_mut().zip(low.iter().zip(high)) {
+        let (head, padding) = out.split_at_mut(code);
+        for (word, (&low, &high)) in head.iter_mut().zip(low.iter().zip(high)) {
             *word = *dictionary.get(usize::from(u16::from_le_bytes([low, high])))?;
         }
-        out[code..].fill(PADDING.get(column).copied().unwrap_or(0));
+        padding.fill(PADDING.get(column).copied().unwrap_or(0));
     }
     Some(words)
 }

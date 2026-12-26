@@ -63,27 +63,43 @@ pub const fn log2_ceil(value: u64) -> usize {
     (64 - value.saturating_sub(1).leading_zeros()) as usize
 }
 
-pub fn eq_eval(left: &[E], right: &[E]) -> E {
-    assert_eq!(left.len(), right.len());
+/// `2^log`, an error if it does not fit a `u64`.
+pub fn pow2(log: usize) -> Result<u64, VerifierError> {
+    u32::try_from(log)
+        .ok()
+        .and_then(|log| 1u64.checked_shl(log))
+        .ok_or(VerifierError::ArithmeticOverflow)
+}
+
+/// Bit `k` of `value`, zero past its 64 bits.
+fn bit_of(value: u64, k: usize) -> u64 {
+    u32::try_from(k)
+        .ok()
+        .and_then(|k| value.checked_shr(k))
+        .map_or(0, |shifted| shifted & 1)
+}
+
+pub fn eq_eval(left: &[E], right: &[E]) -> Result<E, VerifierError> {
+    require(left.len() == right.len(), VerifierError::LengthMismatch)?;
     let mut result = E::ONE;
     for (&x, &y) in left.iter().zip(right) {
         result *= E::ONE + x + y;
     }
-    result
+    Ok(result)
 }
 
-pub fn dot(left: &[E], right: &[E]) -> E {
-    assert_eq!(left.len(), right.len());
+pub fn dot(left: &[E], right: &[E]) -> Result<E, VerifierError> {
+    require(left.len() == right.len(), VerifierError::LengthMismatch)?;
     let mut result = E::ZERO;
     for (&x, &y) in left.iter().zip(right) {
         result += x * y;
     }
-    result
+    Ok(result)
 }
 
 /// `pad_n(point)`, the multilinear extension of `[z >= n]`, `n <= 2^len(point)` (lemma lem:suffix).
 pub fn padding_weight(point: &[E], n: u64) -> E {
-    let bit = |k: usize| E::new(n >> k & 1, 0, 0);
+    let bit = |k: usize| E::new(bit_of(n, k), 0, 0);
     let low = point.iter().enumerate().fold(E::ONE, |pad, (k, &r)| {
         (E::ONE + bit(k)) * r + (E::ONE + bit(k) + r) * pad
     });
@@ -114,31 +130,54 @@ pub struct Placement {
 }
 
 impl Placement {
-    pub fn stack_point(&self, point: &[E], stack_log: usize) -> Vec<E> {
-        let above = selector_point(self.index >> self.variables, stack_log - self.variables);
-        [point, &above].concat()
+    /// The index's bits above the window.
+    fn selector(&self) -> u64 {
+        u32::try_from(self.variables)
+            .ok()
+            .and_then(|variables| self.index.checked_shr(variables))
+            .unwrap_or(0)
+    }
+
+    /// `point` in the window, then the index's bits up to `stack_log`.
+    ///
+    /// # Errors
+    /// If the window is wider than the stack.
+    pub fn stack_point(&self, point: &[E], stack_log: usize) -> Result<Vec<E>, VerifierError> {
+        let length = stack_log
+            .checked_sub(self.variables)
+            .ok_or(VerifierError::ArithmeticOverflow)?;
+        Ok([point, &selector_point(self.selector(), length)].concat())
     }
 
     /// eq weight of the coordinates above the window.
-    pub fn eq_above(&self, point: &[E]) -> E {
-        let bits = selector_point(self.index >> self.variables, point.len() - self.variables);
-        eq_eval(&bits, &point[self.variables..])
+    ///
+    /// # Errors
+    /// If `point` is shorter than the window.
+    pub fn eq_above(&self, point: &[E]) -> Result<E, VerifierError> {
+        let above = point.get(self.variables..).ok_or(VerifierError::LengthMismatch)?;
+        eq_eval(&selector_point(self.selector(), above.len()), above)
     }
 }
 
 /// Blocks of `2^size` laid end to end, largest first, ties by index: their offsets, and the total's `log2`, rounded up.
-pub fn stack_offsets(sizes: &[usize]) -> (Vec<u64>, usize) {
-    let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_by_key(|&index| (core::cmp::Reverse(sizes[index]), index));
+///
+/// # Errors
+/// If the blocks do not fit in `2^64` words.
+pub fn stack_offsets(sizes: &[usize]) -> Result<(Vec<u64>, usize), VerifierError> {
+    let mut order: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
+    order.sort_by_key(|&(index, size)| (core::cmp::Reverse(size), index));
     let mut offsets = vec![0; sizes.len()];
-    let mut total = 0;
-    for index in order {
-        offsets[index] = total;
-        total += 1 << sizes[index];
+    let mut total = 0u64;
+    for (index, size) in order {
+        let offset = offsets.get_mut(index).ok_or(VerifierError::ArithmeticOverflow)?;
+        *offset = total;
+        total = total
+            .checked_add(pow2(size)?)
+            .ok_or(VerifierError::ArithmeticOverflow)?;
     }
-    (offsets, log2_ceil(total))
+    Ok((offsets, log2_ceil(total)))
 }
 
 fn selector_point(selector: u64, length: usize) -> Vec<E> {
-    (0..length).map(|bit| E::new(selector >> bit & 1, 0, 0)).collect()
+    (0..length).map(|bit| E::new(bit_of(selector, bit), 0, 0)).collect()
 }

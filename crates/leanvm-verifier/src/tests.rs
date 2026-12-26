@@ -1,5 +1,5 @@
 use crate::VerifierError;
-use crate::field::K;
+use crate::field::{E, K};
 use crate::hash::Digest;
 use crate::sponge::{OuterDigest, hash_leaf, hash_pair};
 use crate::transcript::Transcript;
@@ -94,4 +94,94 @@ fn noncanonical_digests_are_rejected() {
         transcript(&proof).merkle(root, 1, &[0], 1, 1),
         Err(VerifierError::DigestEncoding)
     );
+}
+
+/// An opening of no query reads nothing and would authenticate nothing: it is refused before any byte is read.
+#[test]
+fn merkle_rejects_an_empty_query_list() {
+    let root = hash_leaf(&[K(5)]);
+    let proof = K(5).to_bytes();
+    let mut transcript = transcript(&proof);
+    assert_eq!(transcript.merkle(root, 0, &[], 1, 1), Err(VerifierError::EmptyOpening));
+    // Nothing was consumed: the honest single-leaf opening still reads back.
+    assert_eq!(
+        transcript.merkle(root, 0, &[0], 1, 1),
+        Ok(Vec::from([Vec::from([K(5)])]))
+    );
+    assert_eq!(transcript.finish(), Ok(()));
+}
+
+/// A row wider than its leaf would underflow the count of zero words: an error, not a wrapped length.
+#[test]
+fn merkle_rejects_a_row_wider_than_its_leaf() {
+    let root = hash_leaf(&[K(5)]);
+    let proof = [K(5).to_bytes(), K(6).to_bytes()].concat();
+    assert_eq!(
+        transcript(&proof).merkle(root, 0, &[0], 2, 1),
+        Err(VerifierError::ArithmeticOverflow)
+    );
+    assert_eq!(
+        transcript(&proof).merkle(root, 0, &[0], usize::MAX, usize::MAX),
+        Err(VerifierError::ArithmeticOverflow)
+    );
+}
+
+/// A round polynomial of too few coefficients for its form underflows the count the proof is read for.
+#[test]
+fn sumcheck_rounds_reject_underflowing_degrees() {
+    let proof = [0u8; 24 * 4];
+    for (count, eq_factor) in [(0, None), (1, None), (0, Some(E::ONE))] {
+        assert_eq!(
+            transcript(&proof).sumcheck_round_poly(count, E::ZERO, eq_factor),
+            Err(VerifierError::ArithmeticOverflow),
+            "{count} coefficients"
+        );
+    }
+    assert!(transcript(&proof).sumcheck_round_poly(2, E::ZERO, None).is_ok());
+    assert!(transcript(&proof).sumcheck_round_poly(1, E::ZERO, Some(E::ONE)).is_ok());
+}
+
+/// Operands of different lengths, sizes past `2^64` and stacks smaller than a lane are errors.
+#[test]
+fn size_arithmetic_is_checked() {
+    use crate::layout::{N_TABLES, build_layout, committed_lanes};
+    use crate::multilinear::{Placement, dot, eq_eval, pow2, stack_offsets};
+
+    assert_eq!(dot(&[E::ONE], &[]), Err(VerifierError::LengthMismatch));
+    assert_eq!(
+        eq_eval(&[E::ONE, E::ONE], &[E::ONE]),
+        Err(VerifierError::LengthMismatch)
+    );
+    assert_eq!(pow2(63), Ok(1 << 63));
+    assert_eq!(pow2(64), Err(VerifierError::ArithmeticOverflow));
+    assert_eq!(stack_offsets(&[64]), Err(VerifierError::ArithmeticOverflow));
+    assert_eq!(stack_offsets(&[63, 63]), Err(VerifierError::ArithmeticOverflow));
+    assert_eq!(stack_offsets(&[1, 0]), Ok((Vec::from([0, 2]), 2)));
+    assert_eq!(committed_lanes(1, 5), Err(VerifierError::ArithmeticOverflow));
+    assert_eq!(committed_lanes(1, 6), Ok(1));
+    let wide = Placement {
+        variables: 8,
+        index: u64::MAX,
+    };
+    assert_eq!(wide.stack_point(&[], 7), Err(VerifierError::ArithmeticOverflow));
+    assert_eq!(wide.eq_above(&[E::ONE; 7]), Err(VerifierError::LengthMismatch));
+    assert!(matches!(
+        build_layout(4, 1, &[0; N_TABLES - 1]),
+        Err(VerifierError::AnnouncedTableSizes)
+    ));
+    assert!(matches!(
+        build_layout(3, 1, &[0; N_TABLES]),
+        Err(VerifierError::AnnouncedTableSizes)
+    ));
+    assert!(matches!(
+        build_layout(4, u64::MAX, &[0; N_TABLES]),
+        Err(VerifierError::AnnouncedTableSizes)
+    ));
+    assert!(build_layout(4, 1, &[0; N_TABLES]).is_ok());
+    assert_eq!(
+        crate::keccak::linear_transpose(&[E::ONE; 3]),
+        Err(VerifierError::LengthMismatch)
+    );
+    // A guest of `usize::MAX` variables overflows the deferred claim's length: no aggregate, not a panic.
+    assert!(crate::AggregateProof::from_bytes(&[0; 48], usize::MAX).is_none());
 }

@@ -2,7 +2,10 @@
 
 use crate::field::{E, K};
 use crate::hash::{Digest, keccak_hash};
-use crate::layout::*;
+use crate::layout::{
+    BUS_BITS, KECCAK_FLAG_IN_ODD, KECCAK_FLAG_OUT_ODD, KECCAK_FLAG_PLACE, KECCAK_FLAG_STATE, KECCAK_FLAG_TWO,
+    KECCAK_FLAG_VAL, KECCAK_FLAGS, MAX_LOG_BYTECODE, N_TABLES, OP_DEREF, OP_KECCAK, OP_SET, TAG,
+};
 use crate::multilinear::eq_kernel;
 use crate::{BytecodeClaim, VerifierError, require};
 use alloc::collections::BTreeMap;
@@ -32,6 +35,8 @@ impl Bytecode {
     }
 
     /// From the multilinear's values on the hypercube, LSB-first: what `isa::Program::stacked_bytecode` returns.
+    ///
+    /// # Errors
     /// Rejects a bytecode that is not the encoding of a program (`is_valid_encoding_of_a_leanisa_program`).
     pub fn new(stacked_bytecode: &[u64]) -> Result<Self, VerifierError> {
         require(
@@ -51,15 +56,17 @@ impl Bytecode {
             .map(|block| {
                 let mut members = BTreeMap::<u64, Vec<u16>>::new();
                 for (position, &word) in block.iter().enumerate().filter(|&(_, &word)| word != 0) {
-                    members.entry(word).or_default().push(position as u16);
+                    // A block is `2^BLOCK_LOG` words, and `BLOCK_LOG <= 16`.
+                    let position = u16::try_from(position).map_err(|_| VerifierError::BytecodeShape)?;
+                    members.entry(word).or_default().push(position);
                 }
                 // Fewest positions first: the sum over a value's positions then runs one length many times over, so
                 // its loop exit is predicted.
                 let mut members: Vec<(K, Vec<u16>)> = members.into_iter().map(|(word, at)| (K(word), at)).collect();
                 members.sort_by_key(|(_, at)| at.len());
-                members
+                Ok(members)
             })
-            .collect();
+            .collect::<Result<_, VerifierError>>()?;
         Ok(Self {
             len: stacked_bytecode.len(),
             fiat_shamir_iv,
@@ -73,6 +80,9 @@ impl Bytecode {
     }
 
     /// Whether a claim on this bytecode holds.
+    ///
+    /// # Errors
+    /// Rejects a false claim, and a point of the wrong size.
     pub fn check(&self, claim: &BytecodeClaim) -> Result<(), VerifierError> {
         require(
             self.evaluate(&claim.point)? == claim.value,
@@ -84,6 +94,9 @@ impl Bytecode {
     ///
     /// The low coordinates' eq table weighs the values of a block, and the high coordinates' weighs the blocks. Within
     /// a block, the weights of a value's positions are summed before it multiplies them, once per distinct value.
+    ///
+    /// # Errors
+    /// Rejects a point of the wrong size.
     pub fn evaluate(&self, point: &[E]) -> Result<E, VerifierError> {
         require(
             point.len() < 64 && self.len == 1 << point.len(),
@@ -94,7 +107,7 @@ impl Bytecode {
         let block_value = |block: &Vec<(K, Vec<u16>)>| {
             block
                 .iter()
-                .map(|(word, at)| at.iter().map(|&i| low_weights[i as usize]).sum::<E>() * *word)
+                .map(|(word, at)| at.iter().map(|&i| low_weights[usize::from(i)]).sum::<E>() * *word)
                 .sum::<E>()
         };
         Ok(self
@@ -113,7 +126,7 @@ fn is_valid_encoding_of_a_leanisa_program(stacked_bytecode: &[u64]) -> bool {
         let zero_from = |first: usize| (first..1 << BUS_BITS).all(|s| slot(s) == 0);
         (0..3).all(|s| slot(s) == 0)
             && match (0..N_TABLES).find(|&op| slot(3) == 1 << op) {
-                Some(OP_DEREF) => matches!((slot(7), slot(8)), (0, 0) | (1, 0) | (0, 1)) && zero_from(9),
+                Some(OP_DEREF) => matches!((slot(7), slot(8)), (0 | 1, 0) | (0, 1)) && zero_from(9),
                 Some(OP_KECCAK) => {
                     keccak_flags_are_valid(slot(KECCAK_BYTECODE_FLAG_SLOT)) && zero_from(KECCAK_BYTECODE_FLAG_SLOT + 1)
                 }
@@ -139,13 +152,15 @@ pub fn keccak_flags_are_valid(word: u64) -> bool {
     let modes = (word >> KECCAK_FLAG_PLACE).count_ones()
         + u32::from(flag(KECCAK_FLAG_STATE))
         + u32::from(flag(KECCAK_FLAG_TWO));
+    // The odd output layout only for the state, and the value slots only on an even row.
     word >> KECCAK_FLAGS == 0
         && modes == 1
-        && !(flag(KECCAK_FLAG_OUT_ODD) && !flag(KECCAK_FLAG_STATE))
-        && !(flag(KECCAK_FLAG_VAL) && flag(KECCAK_FLAG_IN_ODD))
+        && (!flag(KECCAK_FLAG_OUT_ODD) || flag(KECCAK_FLAG_STATE))
+        && (!flag(KECCAK_FLAG_VAL) || !flag(KECCAK_FLAG_IN_ODD))
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
     use crate::field::xorshift;

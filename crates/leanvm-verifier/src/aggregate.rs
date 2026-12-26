@@ -101,7 +101,7 @@ impl<'a> AggregateProof<'a> {
     /// shorter than the deferred claim.
     #[must_use]
     pub fn from_bytes(bytes: &'a [u8], variables: usize) -> Option<Self> {
-        let (words, execution) = bytes.split_at_checked((variables + 1).checked_mul(24)?)?;
+        let (words, execution) = bytes.split_at_checked(variables.checked_add(1)?.checked_mul(24)?)?;
         let word = |limbs: &[[u8; 8]; 3]| {
             let [c0, c1, c2] = limbs.map(u64::from_le_bytes);
             E::new(c0, c1, c2)

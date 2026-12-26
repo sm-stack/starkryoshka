@@ -57,19 +57,28 @@ pub fn whir_queries(log_n: usize, log_inv_rate: usize) -> Option<&'static [usize
 }
 
 /// The opening shape at this size and rate: the ladder geometry, then the tabulated query counts.
+///
+/// # Errors
+/// Outside the tabulated shapes.
 pub fn derive_config(log_n: usize, log_inv_rate: usize) -> Result<WhirConfig, VerifierError> {
     let queries = whir_queries(log_n, log_inv_rate).ok_or(VerifierError::WhirShape)?;
     let mut folds = vec![INITIAL_FOLDING_FACTOR];
     let mut log_inv_rates = vec![log_inv_rate];
-    let mut remaining = log_n - INITIAL_FOLDING_FACTOR;
+    let mut remaining = log_n
+        .checked_sub(INITIAL_FOLDING_FACTOR)
+        .ok_or(VerifierError::WhirShape)?;
+    // The previous level's rate and fold; a fold raises the rate by its size less the domain's reduction, which the
+    // assertions above keep no larger than the fold.
+    let (mut rate, mut fold) = (log_inv_rate, INITIAL_FOLDING_FACTOR);
     while remaining > RESIDUAL_MAX_LOG {
         let reduction = if folds.len() == 1 {
             RS_DOMAIN_INITIAL_REDUCTION_FACTOR
         } else {
             RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR
         };
-        log_inv_rates.push(log_inv_rates[log_inv_rates.len() - 1] + folds[folds.len() - 1] - reduction);
-        let fold = SUBSEQUENT_FOLDING_FACTOR.min(remaining);
+        rate = (rate + fold).checked_sub(reduction).ok_or(VerifierError::WhirShape)?;
+        log_inv_rates.push(rate);
+        fold = SUBSEQUENT_FOLDING_FACTOR.min(remaining);
         remaining -= fold;
         folds.push(fold);
     }
@@ -91,21 +100,25 @@ fn ext_row(words: &[K]) -> Vec<E> {
         .collect()
 }
 
-/// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge.
-fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Vec<u64> {
+/// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge. A depth outside `1..64` is an
+/// error.
+fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Result<Vec<u64>, VerifierError> {
+    require((1..64).contains(&depth), VerifierError::WhirShape)?;
     let per_word = 192 / depth;
+    let mask = (1u128 << depth) - 1;
     let mut result = Vec::with_capacity(count);
     while result.len() < count {
         let sample = transcript.sample();
         let limbs = [sample.c0, sample.c1, sample.c2, 0];
         for chunk in 0..per_word.min(count - result.len()) {
-            // The `depth` bits at `chunk * depth` of the 192-bit integer, which may straddle two limbs.
+            // The `depth` bits at `chunk * depth` of the 192-bit integer, which may straddle two limbs: `chunk * depth`
+            // is below 192, so `limb + 1` is at most 3.
             let (limb, shift) = (chunk * depth / 64, chunk * depth % 64);
-            let window = (limbs[limb] as u128 | (limbs[limb + 1] as u128) << 64) >> shift;
-            result.push(window as u64 & ((1 << depth) - 1));
+            let window = (u128::from(limbs[limb]) | u128::from(limbs[limb + 1]) << 64) >> shift;
+            result.push(u64::try_from(window & mask).map_err(|_| VerifierError::WhirShape)?);
         }
     }
-    result
+    Ok(result)
 }
 
 /// The subspace polynomials' normalizers. The subspaces are spanned by powers of x, so every one lies in K.
@@ -147,8 +160,9 @@ impl Subspace {
     }
 }
 
-/// `X_c(x) = prod_{i: c_i = 1} What_i(x)` for every `c < count`, from `What_i(x)` (Annex D's novel basis).
-fn novel_basis(what: &[K], count: usize) -> Vec<K> {
+/// `X_c(x) = prod_{i: c_i = 1} What_i(x)` for every `c < count`, from `What_i(x)` (Annex D's novel basis). The basis
+/// needs `What_i` for every bit of its indices: an error without.
+fn novel_basis(what: &[K], count: usize) -> Result<Vec<K>, VerifierError> {
     let mut basis = vec![K::ONE];
     for &value in what {
         if basis.len() >= count {
@@ -157,23 +171,21 @@ fn novel_basis(what: &[K], count: usize) -> Vec<K> {
         let doubled: Vec<K> = basis.iter().map(|&b| b * value).collect();
         basis.extend(doubled);
     }
-    assert!(
-        basis.len() >= count,
-        "the novel basis needs What_i for every bit of its indices"
-    );
+    require(basis.len() >= count, VerifierError::WhirShape)?;
     basis.truncate(count);
-    basis
+    Ok(basis)
 }
 
 /// `P(x) = sum_c p_c X_c(x)`, `p` the coefficients in the novel basis.
-fn novel_eval(coefficients: &[E], what: &[K]) -> E {
-    let basis = novel_basis(what, coefficients.len());
-    coefficients.iter().zip(basis).map(|(&p, b)| p * b).sum()
+fn novel_eval(coefficients: &[E], what: &[K]) -> Result<E, VerifierError> {
+    let basis = novel_basis(what, coefficients.len())?;
+    Ok(coefficients.iter().zip(basis).map(|(&p, b)| p * b).sum())
 }
 
-/// One opened row, its lanes in eq_kernel order, folded round by round as the prover folds the lanes: round `j`
-/// takes lanes `2m` and `2m + 1` to `(1 + alpha_j) v_2m + alpha_j v_(2m+1)`.
-fn fold_row(mut values: Vec<E>, alphas: &[E]) -> E {
+/// One opened row, its lanes in `eq_kernel` order, folded round by round as the prover folds the lanes: round `j`
+/// takes lanes `2m` and `2m + 1` to `(1 + alpha_j) v_2m + alpha_j v_(2m+1)`. One round per lane variable: a row of
+/// another width is an error.
+fn fold_row(mut values: Vec<E>, alphas: &[E]) -> Result<E, VerifierError> {
     for &alpha in alphas {
         let half = values.len() / 2;
         for i in 0..half {
@@ -181,8 +193,10 @@ fn fold_row(mut values: Vec<E>, alphas: &[E]) -> E {
         }
         values.truncate(half);
     }
-    assert_eq!(values.len(), 1, "one round per lane variable");
-    values[0]
+    match values[..] {
+        [value] => Ok(value),
+        _ => Err(VerifierError::WhirShape),
+    }
 }
 
 /// The level's batched query claims, as one weight at `point`, of `message_log` coordinates: each query's novel-basis
@@ -202,7 +216,7 @@ fn induced_weight(message_log: usize, queries: &[u64], query_weights: &[E], poin
     total
 }
 
-type WeightAt = Box<dyn Fn(&[E]) -> E>;
+type WeightAt = Box<dyn Fn(&[E]) -> Result<E, VerifierError>>;
 
 /// One claim glued into the running claim, and the weight it owes back.
 ///
@@ -228,7 +242,7 @@ pub fn verify_whir(
     log_inv_rate: usize,
     target: E,
     root: OuterDigest,
-    evaluate_basis: &dyn Fn(&[E]) -> E,
+    evaluate_basis: &dyn Fn(&[E]) -> Result<E, VerifierError>,
 ) -> Result<(), VerifierError> {
     let config = derive_config(log_n, log_inv_rate)?;
     let levels = config.folds.len();
@@ -238,13 +252,14 @@ pub fn verify_whir(
     let mut glued: Vec<GluedClaim> = Vec::new();
     let mut current_root = root;
 
-    for (level, (&fold_count, &level_rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
+    let shape = config.folds.iter().zip(&config.log_inv_rates).zip(config.queries);
+    for (level, ((&fold_count, &level_rate), &query_count)) in shape.enumerate() {
         let (level_folds, folded) = sumcheck(transcript, claim, 3, &vec![None; fold_count])?;
         claim = folded;
         folds.extend(&level_folds);
 
-        let mu = log_n - folds.len();
-        let final_level = level == levels - 1;
+        let mu = log_n.checked_sub(folds.len()).ok_or(VerifierError::WhirShape)?;
+        let final_level = level + 1 == levels;
         let depth = mu + level_rate;
         // Level 0 committed the K witness, one leaf word per lane, its row behind the zero words of the lanes the
         // commitment leaves out; every deeper level a folded E one, three words per lane.
@@ -262,22 +277,25 @@ pub fn verify_whir(
         if final_level {
             let residual = transcript.next_scalars(1 << mu)?;
             transcript.grind_check(QUERY_GRINDING_BITS)?;
-            let queries = sample_queries(transcript, depth, config.queries[level]);
+            let queries = sample_queries(transcript, depth, query_count)?;
             let words = transcript.merkle(current_root, depth, &queries, row_words, leaf_words)?;
             let subspace = Subspace::new(mu);
             for (&query, row) in queries.iter().zip(words) {
                 require(
-                    fold_row(lanes_of(&row), &level_folds) == novel_eval(&residual, &subspace.at(K(query))),
+                    fold_row(lanes_of(&row), &level_folds)? == novel_eval(&residual, &subspace.at(K(query)))?,
                     VerifierError::WhirFinalQuery,
                 )?;
             }
             let (tail, claim) = sumcheck(transcript, claim, 3, &vec![None; mu])?;
             // Each glued claim is rebound at the terminal point: the folds drawn after it was made, then the tail.
             let point = [&folds[..], &tail].concat();
-            let lane_folds = config.folds[0];
-            let mut weight = evaluate_basis(&[&point[lane_folds..], &point[..lane_folds]].concat());
+            let (lanes_point, rest) = point
+                .split_at_checked(INITIAL_FOLDING_FACTOR)
+                .ok_or(VerifierError::WhirShape)?;
+            let mut weight = evaluate_basis(&[rest, lanes_point].concat())?;
             for glued_claim in &glued {
-                weight += glued_claim.scalar * (glued_claim.weight_at)(&point[glued_claim.fold_start..]);
+                let at = point.get(glued_claim.fold_start..).ok_or(VerifierError::WhirShape)?;
+                weight += glued_claim.scalar * (glued_claim.weight_at)(at)?;
             }
             let terminal = weight * multilinear_eval(&residual, &tail)?;
             return require(terminal == claim, VerifierError::WhirTerminal);
@@ -288,15 +306,14 @@ pub fn verify_whir(
         let ood_value = transcript.next_scalar()?;
         // The queries and lambda, one message.
         transcript.grind_check(QUERY_GRINDING_BITS)?;
-        let queries = sample_queries(transcript, depth, config.queries[level]);
+        let queries = sample_queries(transcript, depth, query_count)?;
         let lambda = transcript.sample();
         let query_weights = powers(lambda, queries.len());
         let words = transcript.merkle(current_root, depth, &queries, row_words, leaf_words)?;
-        let batched: E = words
-            .iter()
-            .zip(&query_weights)
-            .map(|(row, &query_weight)| query_weight * fold_row(lanes_of(row), &level_folds))
-            .sum();
+        let mut batched = E::ZERO;
+        for (row, &query_weight) in words.iter().zip(&query_weights) {
+            batched += query_weight * fold_row(lanes_of(row), &level_folds)?;
+        }
         // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.
         claim += lambda * ood_value;
         glued.push(GluedClaim {
@@ -309,7 +326,7 @@ pub fn verify_whir(
         glued.push(GluedClaim {
             scalar: lambda2,
             fold_start: folds.len(),
-            weight_at: Box::new(move |x| induced_weight(mu, &queries, &query_weights, x)),
+            weight_at: Box::new(move |x| Ok(induced_weight(mu, &queries, &query_weights, x))),
         });
         current_root = next_root;
     }
@@ -318,6 +335,7 @@ pub fn verify_whir(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
     use crate::field::random_e;
@@ -352,7 +370,7 @@ mod tests {
                         .fold(p, |acc, i| acc * reference_what(i, x))
                 })
                 .sum();
-            assert_eq!(novel_eval(&coefficients, &what), expected);
+            assert_eq!(novel_eval(&coefficients, &what), Ok(expected));
         }
     }
 
@@ -367,8 +385,14 @@ mod tests {
         let points: Vec<K> = (0..4).map(|_| K(next().c0)).collect();
         let rows: Vec<Vec<E>> = points
             .iter()
-            .map(|&x| lanes.iter().map(|lane| novel_eval(lane, &subspace.at(x))).collect())
-            .collect();
+            .map(|&x| {
+                lanes
+                    .iter()
+                    .map(|lane| novel_eval(lane, &subspace.at(x)))
+                    .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, _>>()
+            .expect("the basis covers every coefficient");
         for &alpha in &alphas {
             lanes = lanes
                 .as_chunks::<2>()

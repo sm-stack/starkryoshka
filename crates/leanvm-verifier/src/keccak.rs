@@ -41,7 +41,7 @@ const PIECE_BITS: usize = 8 * (VALUE_BYTES - 16);
 /// cells, after a hash's 20-byte parameter and 22-byte address.
 pub const VALUE_AT: [usize; 2] = [42, 42 + VALUE_BYTES];
 
-/// A word's run of bits: `len` bits of `slot` (a lane, or a committed slot of q_keccak) from bit `from`, placed at bit
+/// A word's run of bits: `len` bits of `slot` (a lane, or a committed slot of `q_keccak`) from bit `from`, placed at bit
 /// `to` of the word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
@@ -72,13 +72,12 @@ const fn byte_windows(from: usize, to: usize, at: usize) -> [Option<Window>; 2] 
 /// The value's windows, its bytes `[s, s + 8)` placed at the same bytes of a word, a byte outside `0..VALUE_BYTES`
 /// zero: the value is the output's first bytes.
 const fn value_windows(s: isize) -> [Option<Window>; 2] {
+    let value_bytes = VALUE_BYTES.cast_signed();
     let from = if s > 0 { s } else { 0 };
-    let to = if s + 8 < VALUE_BYTES as isize {
-        s + 8
-    } else {
-        VALUE_BYTES as isize
-    };
-    byte_windows(from as usize, to as usize, (from - s) as usize)
+    let to = if s + 8 < value_bytes { s + 8 } else { value_bytes };
+    // `0 <= from`, `from - s >= 0` and `to <= VALUE_BYTES`; a negative `to` makes the run empty.
+    let to = if to > from { to } else { from };
+    byte_windows(from.cast_unsigned(), to.cast_unsigned(), (from - s).cast_unsigned())
 }
 
 /// The output words' value windows past the piece, by their byte offset `s`: limb `k` of a placed write at byte `o`
@@ -171,7 +170,7 @@ pub fn output_words(output: &[u64; STATE_LANES]) -> [u64; OUTPUT_WORDS] {
     core::array::from_fn(|w| word_of(output_word_windows(w), |l| output[l]))
 }
 
-/// q_keccak's slot holding the KECCAK flag word `F`, and the ones holding a placed write's partial fills `part_b` and
+/// `q_keccak`'s slot holding the KECCAK flag word `F`, and the ones holding a placed write's partial fills `part_b` and
 /// `part_a`: the spare slots carry the table's head columns in order.
 pub const FLAG_SLOT: usize = QKECCAK_SLOTS + KECCAK_FLAG_COL;
 pub const PART_B_SLOT: usize = QKECCAK_SLOTS + KECCAK_PART_B_COL;
@@ -229,7 +228,7 @@ static INPUT_WINDOWS: WordWindows<INPUT_WORDS, 2> = {
     t
 };
 
-/// Input word `v`'s windows over q_keccak's slots.
+/// Input word `v`'s windows over `q_keccak`'s slots.
 pub fn input_word_windows(v: usize) -> &'static [Window] {
     INPUT_WINDOWS.get(v)
 }
@@ -279,15 +278,16 @@ pub struct KeccakShape {
 }
 
 impl KeccakShape {
+    /// The committed segments, zero for a depth of zero.
     pub fn segments(&self) -> usize {
-        ROUNDS / self.depth
+        ROUNDS.checked_div(self.depth).unwrap_or(0)
     }
 
     fn pack_bits(&self) -> usize {
         self.log_steps - PACK_BITS
     }
 
-    /// The slot index of q_keccak: lane `l` of the state segment `m` starts from is slot `25 m + l`.
+    /// The slot index of `q_keccak`: lane `l` of the state segment `m` starts from is slot `25 m + l`.
     pub fn slot_bits(&self) -> usize {
         log2_ceil((STATE_LANES * self.segments()) as u64)
     }
@@ -308,8 +308,11 @@ pub fn along(j: usize, k: usize) -> usize {
 }
 
 /// The transpose of theta, rho, pi on weight vectors: `<w, L(a)> = <L^T(w), a>`.
-pub fn linear_transpose<T: Copy + Default + Add<Output = T> + AddAssign>(w: &[T]) -> Vec<T> {
-    assert_eq!(w.len(), BITS);
+///
+/// # Errors
+/// If `w` is not one weight per bit of the state.
+pub fn linear_transpose<T: Copy + Default + Add<Output = T> + AddAssign>(w: &[T]) -> Result<Vec<T>, VerifierError> {
+    let w: &[T; BITS] = w.try_into().map_err(|_| VerifierError::LengthMismatch)?;
     let mut g = [T::default(); BITS]; // the weight each position of theta's output carries
     for lane in 0..STATE_LANES {
         for z in 0..64 {
@@ -320,12 +323,12 @@ pub fn linear_transpose<T: Copy + Default + Add<Output = T> + AddAssign>(w: &[T]
     for (j, &weight) in g.iter().enumerate() {
         columns[64 * (j / 64 % 5) + j % 64] += weight;
     }
-    (0..BITS)
+    Ok((0..BITS)
         .map(|j| {
             let (x, z) = (j / 64 % 5, j % 64);
             g[j] + columns[64 * ((x + 1) % 5) + z] + columns[64 * ((x + 4) % 5) + (z + 1) % 64]
         })
-        .collect()
+        .collect())
 }
 
 /// The instance weights of a claim made at the polynomial point `s`: each unit vector's embedding at `s`.
@@ -405,8 +408,8 @@ fn verify_layer(
         .weights
         .chunks(64)
         .zip(&eq_lane)
-        .map(|(lane, &e)| e * dot(&eq_z, lane))
-        .sum::<E>();
+        .map(|(lane, &e)| Ok(e * dot(&eq_z, lane)?))
+        .sum::<Result<E, VerifierError>>()?;
     require(
         at_local * (kappa * t[0] + (kappa + t[1]) * t[2]) == value,
         VerifierError::KeccakLayer,
@@ -424,7 +427,7 @@ fn verify_layer(
         value: t[0] + beta * (t[1] + beta * t[2]),
         mu,
         point,
-        weights: linear_transpose(&weights),
+        weights: linear_transpose(&weights)?,
     })
 }
 
@@ -464,7 +467,7 @@ pub fn output_weights(words: &[E]) -> Vec<E> {
     weights_of(output_word_windows, &words[..words.len().min(OUTPUT_WORDS)], BITS)
 }
 
-/// The weights per slot of q_keccak and bit, `64 slot + bit`, of a claim combining the input words by `rho`.
+/// The weights per slot of `q_keccak` and bit, `64 slot + bit`, of a claim combining the input words by `rho`.
 pub fn input_weights(rho: &[E]) -> Vec<E> {
     weights_of(
         input_word_windows,
@@ -494,12 +497,15 @@ pub(crate) fn verify_keccak(
     (inputs, input_value): (&[E], E),
 ) -> Result<(Vec<E>, Vec<E>), VerifierError> {
     // `replay_unchecked` reaches this with a child's announced shape, where the contract is an error and
-    // never a panic. The pack bound is what keeps `pack_bits` below from underflowing.
+    // never a panic. The pack bound is what keeps `pack_bits` below from underflowing, and the depth one what keeps
+    // the round constants' and the segments' indices in range.
     require(
         instance.len() == shape.log_steps
             && output.len() == BITS
             && inputs.len() <= INPUT_WORDS
-            && shape.log_steps >= PACK_BITS,
+            && shape.log_steps >= PACK_BITS
+            && shape.depth > 0
+            && ROUNDS.is_multiple_of(shape.depth),
         VerifierError::AnnouncedTableSizes,
     )?;
     // The first claim, at a random segment, is multilinear in it.
@@ -527,19 +533,20 @@ pub(crate) fn verify_keccak(
     let (step, slot) = at.split_at(shape.log_steps);
     let slots = eq_kernel(slot);
     let (low, pack) = step.split_at(PACK_BITS);
-    let on_inputs = multilinear_eval(&claim.mu, low)? * eq_eval(&claim.point[..shape.pack_bits()], pack);
-    let on_instance = eq_eval(instance, step);
+    let on_inputs = multilinear_eval(&claim.mu, low)? * eq_eval(&claim.point[..shape.pack_bits()], pack)?;
+    let on_instance = eq_eval(instance, step)?;
     let inputs_row = slot_row(shape, &claim, 0, shape.segments(), &slots);
     let committed_row = slot_row(shape, &first, 1, shape.segments() - 1, &slots);
     let words_row = input_slice_weights(inputs, &slots);
     let weights: Vec<E> = (0..K_BITS)
         .map(|z| on_inputs * inputs_row[z] + on_instance * gamma * (committed_row[z] + gamma * words_row[z]))
         .collect();
-    require(dot(&weights, &slices) == value, VerifierError::KeccakOpening)?;
+    require(dot(&weights, &slices)? == value, VerifierError::KeccakOpening)?;
     Ok((at, slices))
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_lossless, reason = "tests")]
 mod tests {
     use super::*;
     use crate::field::{powers, random_e};
@@ -558,12 +565,11 @@ mod tests {
             let mut v = [e.c0, e.c1, e.c2];
             for i in (0..192).rev() {
                 if bit(&v, i) {
-                    match rows[i] {
-                        Some(row) => (0..3).for_each(|k| v[k] ^= row[k]),
-                        None => {
-                            rows[i] = Some(v);
-                            break;
-                        }
+                    if let Some(row) = rows[i] {
+                        (0..3).for_each(|k| v[k] ^= row[k]);
+                    } else {
+                        rows[i] = Some(v);
+                        break;
                     }
                 }
             }

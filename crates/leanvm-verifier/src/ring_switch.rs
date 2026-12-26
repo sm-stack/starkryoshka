@@ -4,6 +4,7 @@ use crate::field::E;
 use crate::layout::K_BITS;
 use crate::multilinear::poly_eval;
 use crate::transcript::Transcript;
+use crate::{VerifierError, require};
 use alloc::vec::Vec;
 
 /// Phi's challenges come in two rows of this many: `f_p` then `g_b`.
@@ -44,15 +45,17 @@ fn ring_coefficients(f: &[E], g: &[E]) -> Vec<E> {
     let mut powers = g.to_vec();
     for &f_p in f {
         coefficients.extend(powers.iter().map(|&g_b| f_p * g_b));
-        powers.iter_mut().for_each(|g_b| *g_b = frobenius_8(*g_b, 1));
+        for g_b in &mut powers {
+            *g_b = frobenius_8(*g_b, 1);
+        }
     }
     coefficients
 }
 
 /// The weight `W(u) = Phi(eq(r, u))`, extended and evaluated by the opening at
 /// `r_prime`: `sum_k c_k prod_n (1 + r_n^(2^k) + r'_n)`.
-fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> E {
-    assert_eq!(r.len(), r_prime.len());
+fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> Result<E, VerifierError> {
+    require(r.len() == r_prime.len(), VerifierError::LengthMismatch)?;
     let mut total = E::ZERO;
     let mut frobenius = r.to_vec();
     for &c in coefficients {
@@ -63,14 +66,18 @@ fn ring_weight(r: &[E], r_prime: &[E], coefficients: &[E]) -> E {
         }
         total += product;
     }
-    total
+    Ok(total)
 }
 
 /// The 64 claims s\[i\] = z(i, point) become the one dense claim `sum_u W(u) qkeccak(u) = target`.
 ///
 /// Draw Phi once they are fixed, then take the target `T = sum_i x^i Phi(s_i)` against the
 /// MLE-friendly weight `W(u) = Phi(eq(point, u))`. Returns the target and W as a closure.
-pub fn ring_switch(point: Vec<E>, s: &[E], transcript: &mut Transcript) -> (E, impl Fn(&[E]) -> E + use<>) {
+pub fn ring_switch(
+    point: Vec<E>,
+    s: &[E],
+    transcript: &mut Transcript,
+) -> (E, impl Fn(&[E]) -> Result<E, VerifierError> + use<>) {
     let challenges = transcript.samples(2 * RING_MAP_WIDTH);
     let (f, g) = challenges.split_at(RING_MAP_WIDTH);
     let coefficients = ring_coefficients(f, g);

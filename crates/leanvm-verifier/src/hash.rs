@@ -113,6 +113,7 @@ impl Digest {
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::format_collect, reason = "tests")]
 mod tests {
     use super::*;
     use std::{format, string::String, vec::Vec};

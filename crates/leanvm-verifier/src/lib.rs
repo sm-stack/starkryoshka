@@ -10,14 +10,18 @@
 //! - A digest with a noncanonical lane is rejected.
 //! - The walk that checks nothing and the record of a proof are gone.
 //! - The claim on the program's bytecode can be returned instead of checked ([`AggregateProof::reduce`]).
+//! - A malformed proof is an error, never a panic: no `unwrap` or `expect`, and the size and index arithmetic on what
+//!   a proof announces is checked.
+//!
+//! This verifies proofs of OUR PATCHED leanVM: `patches/leanvm-521e2b2-case-a.patch` built with its
+//! `poseidon2-outer` feature. Vanilla upstream's outer Merkle tree and Fiat-Shamir sponge are Keccak, so its proofs
+//! do not verify here. The fixtures in `fixtures/` were exported from the patched build (`patches/README.md`).
 #![no_std]
 #![allow(
     missing_docs,
-    clippy::pedantic,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "kept close to upstream; the panics are invariants that no proof can break"
+    clippy::unreadable_literal,
+    clippy::must_use_candidate,
+    reason = "stylistic only, kept close to upstream; nothing here hides a panic or an overflow"
 )]
 
 extern crate alloc;
@@ -105,6 +109,14 @@ pub enum VerifierError {
     DigestEncoding,
     /// A list of claims is not strictly sorted.
     UnsortedClaims,
+    /// A Merkle opening of no query, which would authenticate nothing.
+    EmptyOpening,
+    /// Two operands that must have the same length do not.
+    LengthMismatch,
+    /// Size or index arithmetic out of range.
+    ArithmeticOverflow,
+    /// A column the protocol opens has no place in the stack.
+    UncommittedColumn,
 }
 
 impl core::fmt::Display for VerifierError {
@@ -136,6 +148,10 @@ impl core::fmt::Display for VerifierError {
             Self::BytecodeShape => "bytecode is not the encoding of a program",
             Self::DigestEncoding => "noncanonical digest",
             Self::UnsortedClaims => "a list of claims is not strictly sorted",
+            Self::EmptyOpening => "Merkle opening of no query",
+            Self::LengthMismatch => "operands of mismatched lengths",
+            Self::ArithmeticOverflow => "size or index arithmetic out of range",
+            Self::UncommittedColumn => "an opened column is not committed",
         };
         f.write_str(message)
     }
@@ -152,7 +168,7 @@ fn require(condition: bool, error: VerifierError) -> Result<(), VerifierError> {
 pub const MAX_STACKED_CLAIMS: usize = 512;
 
 /// The weight a claim puts on the stack, and the value it claims for it.
-type StackClaim<'a> = (Box<dyn Fn(&[E]) -> E + 'a>, E);
+type StackClaim<'a> = (Box<dyn Fn(&[E]) -> Result<E, VerifierError> + 'a>, E);
 
 /// Discharge every claim on the committed stack in one opening: the same powers of one challenge
 /// batch the values into the target, and the weights into the basis WHIR evaluates at its terminal point.
@@ -168,10 +184,13 @@ fn verify_stacked_opening(
     require(claims.len() <= MAX_STACKED_CLAIMS, VerifierError::StackedClaims)?;
     let scales = powers(transcript.sample(), claims.len());
     let evaluate_basis = |point: &[E]| {
-        let weights: Vec<E> = claims.iter().map(|(weight, _)| weight(point)).collect();
+        let weights = claims
+            .iter()
+            .map(|(weight, _)| weight(point))
+            .collect::<Result<Vec<E>, _>>()?;
         dot(&scales, &weights)
     };
-    let target = dot(&scales, &values);
+    let target = dot(&scales, &values)?;
     verify_whir(
         transcript,
         stack_log,
@@ -200,6 +219,9 @@ pub struct BytecodeClaim {
 }
 
 /// Verify that `proof` shows an execution of `bytecode` (the stacked bytecode multilinear) on the 256-bit `public_input`.
+///
+/// # Errors
+/// Rejects any proof that is not a valid execution proof of `bytecode` on `public_input`.
 pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u8]) -> Result<(), VerifierError> {
     let claim = reduce_execution(&bytecode.fiat_shamir_iv(), bytecode.variables(), public_input, proof)?;
     // 8] The bus's bytecode claim, last: a pass over the bytecode.
@@ -210,17 +232,20 @@ pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u
 /// output's bits and one on the input words, batched by the powers of one challenge `r_word`, output word `w`
 /// weighing `r_word^w` and input word `v` weighing `r_word^(OUTPUT_WORDS + v)` (§sec:e2e-keccak): what the Keccak
 /// reduction takes. Each is its weights, per bit and per word, and its value.
-fn keccak_claims(transcript: &mut Transcript, out: &[E], input: &[E]) -> [(Vec<E>, E); 2] {
+fn keccak_claims(transcript: &mut Transcript, out: &[E], input: &[E]) -> Result<[(Vec<E>, E); 2], VerifierError> {
     let weights = powers(transcript.sample(), OUTPUT_WORDS + INPUT_WORDS);
     let (w_out, w_in) = weights.split_at(OUTPUT_WORDS);
-    [
-        (output_weights(w_out), dot(w_out, out)),
-        (w_in.to_vec(), dot(w_in, input)),
-    ]
+    Ok([
+        (output_weights(w_out), dot(w_out, out)?),
+        (w_in.to_vec(), dot(w_in, input)?),
+    ])
 }
 
 /// [`verify_execution`] up to its claim on the bytecode, whose stacked multilinear has `variables` variables and gives
 /// the Fiat-Shamir IV `iv`. The proof is valid only if the claim holds.
+///
+/// # Errors
+/// Rejects any proof whose transcript does not reduce to a claim on the bytecode.
 pub fn reduce_execution(
     iv: &[u8; 32],
     variables: usize,
@@ -236,14 +261,15 @@ pub fn reduce_execution(
         announced.iter().all(|value| value.c1 == 0 && value.c2 == 0),
         VerifierError::AnnouncedHighLimb,
     )?;
-    let log_memory = announced[0].c0;
-    let table_rows: Vec<u64> = announced[1..1 + N_TABLES].iter().map(|value| value.c0).collect();
-    let log_inverse_rate = announced[1 + N_TABLES].c0;
+    let (log_memory, rest) = announced.split_first().ok_or(VerifierError::ProofExhausted)?;
+    let (log_inverse_rate, table_rows) = rest.split_last().ok_or(VerifierError::ProofExhausted)?;
+    let table_rows: Vec<u64> = table_rows.iter().map(|value| value.c0).collect();
+    let log_inverse_rate = usize::try_from(log_inverse_rate.c0).map_err(|_| VerifierError::PcsInverseRate)?;
     require(
-        (MIN_LOG_INV_RATE as u64..=MAX_LOG_INV_RATE as u64).contains(&log_inverse_rate),
+        (MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE).contains(&log_inverse_rate),
         VerifierError::PcsInverseRate,
     )?;
-    let layout = build_layout(variables, log_memory, &table_rows)?;
+    let layout = build_layout(variables, log_memory.c0, &table_rows)?;
     require(
         (MIN_STACKED_LOG..=MAX_STACKED_LOG).contains(&layout.stack_log),
         VerifierError::CommittedSize,
@@ -261,7 +287,7 @@ pub fn reduce_execution(
     // trees' leaf claims derive. Each bus tree takes one power of xi, shared by every table.
     let xi = transcript.sample();
     let form_powers = powers(xi, N_BUS_TREES);
-    let target = dot(&form_powers, &bus.totals);
+    let target = dot(&form_powers, &bus.totals)?;
     let evaluations = table_sumcheck(
         &layout.tables,
         &layout.table_log_heights,
@@ -285,8 +311,9 @@ pub fn reduce_execution(
     // claim is zero.
     let public_challenge = transcript.sample();
     let (first, second) = public_input.halves();
-    let mut public_point = vec![E::ZERO; layout.placements[MEMORY_0].expect("memory is committed").variables];
-    public_point[0] = public_challenge;
+    let memory = layout.placements[MEMORY_0].ok_or(VerifierError::UncommittedColumn)?;
+    let mut public_point = vec![E::ZERO; memory.variables];
+    *public_point.first_mut().ok_or(VerifierError::AnnouncedTableSizes)? = public_challenge;
     let public_pairs = [(first.c0, second.c0), (first.c1, second.c1), (first.c2, second.c2)];
     for (column, (low, high)) in [MEMORY_0, MEMORY_1, MEMORY_2].into_iter().zip(public_pairs) {
         claims.push(ColumnClaim {
@@ -299,12 +326,13 @@ pub fn reduce_execution(
     // 6] KECCAK validity. The table's claims on its output and input words become a claim on the output and one on the
     // input words at the table's point (`keccak_claims`), which the reduction takes: they leave the batch, their columns
     // having no placement.
-    let (point, values) = &evaluations[OP_KECCAK];
+    let (point, values) = evaluations.get(OP_KECCAK).ok_or(VerifierError::LengthMismatch)?;
+    let words = |at: usize, len: usize| values.get(at..at + len).ok_or(VerifierError::LengthMismatch);
     let [output, inputs] = keccak_claims(
         &mut transcript,
-        &values[KECCAK_OUT..KECCAK_OUT + OUTPUT_WORDS],
-        &values[KECCAK_INW..KECCAK_INW + INPUT_WORDS],
-    );
+        words(KECCAK_OUT, OUTPUT_WORDS)?,
+        words(KECCAK_INW, INPUT_WORDS)?,
+    )?;
     let (opening, slices) = verify_keccak(
         &mut transcript,
         layout.keccak,
@@ -315,20 +343,25 @@ pub fn reduce_execution(
 
     // 7] Ring-switching: the opening's slices. Its claim is supported on q_keccak's region of the stack, so its weight
     // carries the placement's selector, and it leads the batch, taking the first power.
-    let qkeccak = layout.placements[QKECCAK].expect("q_keccak is committed");
+    let qkeccak = layout.placements[QKECCAK].ok_or(VerifierError::UncommittedColumn)?;
     let (target, weight) = ring_switch(opening, &slices, &mut transcript);
     let mut stack_claims: Vec<StackClaim> = vec![(
-        Box::new(move |x| qkeccak.eq_above(x) * weight(&x[..qkeccak.variables])),
+        Box::new(move |x| {
+            let low = x.get(..qkeccak.variables).ok_or(VerifierError::LengthMismatch)?;
+            Ok(qkeccak.eq_above(x)? * weight(low)?)
+        }),
         target,
     )];
-    stack_claims.extend(claims.iter().filter_map(|claim| claim.on_stack(&layout)));
+    for claim in &claims {
+        stack_claims.extend(claim.on_stack(&layout)?);
+    }
     stack_claims.push(ood);
     verify_stacked_opening(
         &mut transcript,
         root,
         layout.stack_log,
         layout.stack_lanes,
-        log_inverse_rate as usize,
+        log_inverse_rate,
         &stack_claims,
     )?;
 
@@ -340,4 +373,5 @@ pub fn reduce_execution(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::cast_possible_truncation, reason = "tests")]
 mod tests;

@@ -96,7 +96,8 @@ impl<'a> Transcript<'a> {
 
     /// The leaves at `queries` in a tree of `2^height` leaves, authenticated against `root`: each leaf is
     /// `leaf_words - row_words` zeros, then the row the proof carries. Every
-    /// query is below `2^height`, as sampling makes it: a larger one would open the leaf at its residue.
+    /// query is below `2^height`, as sampling makes it: a larger one would open the leaf at its residue. An empty
+    /// list of queries is an error: it would read nothing and authenticate nothing.
     pub fn merkle(
         &mut self,
         root: OuterDigest,
@@ -105,13 +106,18 @@ impl<'a> Transcript<'a> {
         row_words: usize,
         leaf_words: usize,
     ) -> Result<Vec<Vec<K>>, VerifierError> {
+        require(!queries.is_empty(), VerifierError::EmptyOpening)?;
+        let zeros = leaf_words
+            .checked_sub(row_words)
+            .ok_or(VerifierError::ArithmeticOverflow)?;
+        let row_bytes = row_words.checked_mul(8).ok_or(VerifierError::ArithmeticOverflow)?;
         let mut positions = queries.to_vec();
         positions.sort_unstable();
         positions.dedup();
         let mut leaves = Vec::with_capacity(positions.len());
         for position in positions {
-            let mut leaf = vec![K::ZERO; leaf_words - row_words];
-            let (row, _) = self.back(8 * row_words)?.as_chunks();
+            let mut leaf = vec![K::ZERO; zeros];
+            let (row, _) = self.back(row_bytes)?.as_chunks();
             leaf.extend(row.iter().map(|&word| K(u64::from_le_bytes(word))));
             leaves.push((position, leaf));
         }
@@ -121,12 +127,11 @@ impl<'a> Transcript<'a> {
             let mut parents = Vec::with_capacity(nodes.len());
             let mut rest = nodes.iter().copied().peekable();
             while let Some((index, node)) = rest.next() {
-                let sibling = match rest.next_if(|&(next, _)| next == index ^ 1) {
-                    Some((_, sibling)) => sibling,
-                    None => {
-                        let bytes = self.back(32)?.try_into().map_err(|_| VerifierError::ProofExhausted)?;
-                        digest(bytes).ok_or(VerifierError::DigestEncoding)?
-                    }
+                let sibling = if let Some((_, sibling)) = rest.next_if(|&(next, _)| next == index ^ 1) {
+                    sibling
+                } else {
+                    let bytes = self.back(32)?.try_into().map_err(|_| VerifierError::ProofExhausted)?;
+                    digest(bytes).ok_or(VerifierError::DigestEncoding)?
                 };
                 let (left, right) = if index % 2 == 0 {
                     (node, sibling)
@@ -142,11 +147,12 @@ impl<'a> Transcript<'a> {
             VerifierError::MerkleRootMismatch,
         )?;
         let row = |query: &u64| {
-            leaves[leaves.partition_point(|(position, _)| position < query)]
-                .1
-                .clone()
+            leaves
+                .get(leaves.partition_point(|(position, _)| position < query))
+                .map(|(_, leaf)| leaf.clone())
+                .ok_or(VerifierError::MerkleRootMismatch)
         };
-        Ok(queries.iter().map(row).collect())
+        queries.iter().map(row).collect()
     }
 
     /// returns q(X) := c0 + c1X + c2X^2 + ...
@@ -160,12 +166,12 @@ impl<'a> Transcript<'a> {
             // `q(0) + q(1) == claim`. The transcript contains c0, c2, c3 ...
             None => {
                 let constant = self.next_scalar()?;
-                let tail = self.next_scalars(count - 2)?;
+                let tail = self.next_scalars(count.checked_sub(2).ok_or(VerifierError::ArithmeticOverflow)?)?;
                 [vec![constant, claim + tail.iter().sum()], tail].concat()
             }
             // `(1 + r) q(0) + r q(1) == claim`. The transcript contains c1, c2, c3 ... (r := eq_factor)
             Some(eq_factor) => {
-                let tail = self.next_scalars(count - 1)?;
+                let tail = self.next_scalars(count.checked_sub(1).ok_or(VerifierError::ArithmeticOverflow)?)?;
                 [vec![claim + eq_factor * tail.iter().sum::<E>()], tail].concat()
             }
         })

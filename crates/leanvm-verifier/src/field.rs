@@ -41,6 +41,10 @@ const fn spread(a: u64) -> u128 {
 }
 
 /// Reduce a 128-bit carry-less product modulo `x^64 + x^4 + x^3 + x + 1`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "splits the product into its low and high halves"
+)]
 pub(crate) const fn reduce(p: u128) -> u64 {
     let (lo, hi) = (p as u64, (p >> 64) as u64);
     // The bits of `hi * 0x1B` shifted past x^63 wrap around once more, and that second fold is final.
@@ -68,11 +72,13 @@ impl K {
         self.0.to_le_bytes()
     }
 
+    #[must_use]
     pub fn square(self) -> Self {
         Self(reduce(spread(self.0)))
     }
 
     /// `self^(2^64 - 2)` by Itoh-Tsujii, each `t_k = self^(2^k - 1)`; zero maps to zero.
+    #[must_use]
     pub fn inv(self) -> Self {
         let sq = |mut v: Self, n: u32| {
             for _ in 0..n {
@@ -142,6 +148,7 @@ impl E {
         bytes
     }
 
+    #[must_use]
     pub fn square(self) -> Self {
         let (s0, s1, s2) = (spread(self.c0), spread(self.c1), spread(self.c2));
         // y^4 = y^2 + y.
@@ -153,6 +160,7 @@ impl E {
         Self::new(self.c0, self.c2, self.c1 ^ self.c2)
     }
 
+    #[must_use]
     pub fn pow(self, exponent: u64) -> Self {
         let (mut base, mut out, mut n) = (self, Self::ONE, exponent);
         while n != 0 {
@@ -167,6 +175,7 @@ impl E {
 
     /// `self^(2^192 - 2)` through the norm to K: with `m` the product of the two conjugates, `self * m` lies in K.
     /// Zero maps to zero.
+    #[must_use]
     pub fn inv(self) -> Self {
         let conjugate = self.frobenius();
         let m = conjugate * conjugate.frobenius();
@@ -288,7 +297,8 @@ impl Scaled {
         for (i, limb) in [a.c0, a.c1, a.c2].into_iter().enumerate() {
             for window in 0..WINDOWS_PER_LIMB {
                 let table = i * WINDOWS_PER_LIMB + window;
-                product += self.0[table << WINDOW | (limb >> (WINDOW * window)) as usize & ((1 << WINDOW) - 1)];
+                let bits = (limb >> (WINDOW * window)) & ((1 << WINDOW) - 1);
+                product += self.0[table << WINDOW | bits as usize];
             }
         }
         product
@@ -321,6 +331,7 @@ pub(crate) fn random_e(seed: u64) -> impl FnMut() -> E {
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_lossless, reason = "tests")]
 mod tests {
     use super::*;
 

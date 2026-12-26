@@ -5,7 +5,7 @@ use crate::hash::{STATE_LANES, keccak_f};
 use crate::keccak::{
     INPUT_WORDS, IW_PART_LO, KeccakShape, OUTPUT_WORDS, VALUE_AT, VALUE_BYTES, output_words, value_word, window_word,
 };
-use crate::multilinear::{Placement, log2_ceil, stack_offsets};
+use crate::multilinear::{Placement, log2_ceil, pow2, stack_offsets};
 use crate::whir::INITIAL_FOLDING_FACTOR;
 use crate::{VerifierError, require};
 use alloc::collections::BTreeMap;
@@ -259,7 +259,14 @@ impl Table {
     }
 }
 
+#[expect(clippy::similar_names, reason = "the bindings are the columns' names")]
 fn flushes_arith(opcode: usize, multiply: bool) -> Flushes {
+    // Each product lane's terms `va_j vb_k`, as (j, k): y^3 = y + 1.
+    const TOWER_LANES: [&[(usize, usize)]; 3] = [
+        &[(0, 0), (1, 2), (2, 1)],
+        &[(0, 1), (1, 0), (1, 2), (2, 1), (2, 2)],
+        &[(0, 2), (1, 1), (2, 0), (2, 2)],
+    ];
     let [pc, fp, o_a, o_b, o_c, cnt_a, cnt_b, cnt_c, cnt_bc] = cols(
         ARITH_COLUMNS,
         ["pc", "fp", "o_a", "o_b", "o_c", "cnt_a", "cnt_b", "cnt_c", "cnt_bc"],
@@ -278,12 +285,6 @@ fn flushes_arith(opcode: usize, multiply: bool) -> Flushes {
     flushes.bytecode(pc, cnt_bc, opcode, operands);
     flushes.memory_cols(prod(fp, o_a, 0), cnt_a, &va);
     flushes.memory_cols(prod(fp, o_b, 0), cnt_b, &vb);
-    // Each product lane's terms `va_j vb_k`, as (j, k): y^3 = y + 1.
-    const TOWER_LANES: [&[(usize, usize)]; 3] = [
-        &[(0, 0), (1, 2), (2, 1)],
-        &[(0, 1), (1, 0), (1, 2), (2, 1), (2, 2)],
-        &[(0, 2), (1, 1), (2, 0), (2, 2)],
-    ];
     let result = if multiply {
         TOWER_LANES.map(|lane| Form::sum(lane.iter().map(|&(j, k)| prod(va[j], vb[k], 0))))
     } else {
@@ -329,6 +330,7 @@ fn flushes_deref() -> Flushes {
     flushes
 }
 
+#[expect(clippy::similar_names, reason = "the bindings are the columns' names")]
 fn flushes_jump() -> Flushes {
     let [pc, fp, o_c, o_d, o_f, cond, dest, frame, b] = cols(
         JUMP_COLUMNS,
@@ -434,7 +436,7 @@ pub fn keccak_place_limb(c: usize, k: usize) -> impl Iterator<Item = usize> {
         let below = o.saturating_sub(from);
         let past = to.saturating_sub(o + VALUE_BYTES);
         [
-            Some(KECCAK_OUT + window_word(from as isize - o as isize)),
+            Some(KECCAK_OUT + window_word(from.cast_signed() - o.cast_signed())),
             lo(0, below),
             (past > 0).then_some(KECCAK_PART_A_COL),
             lo(1, 8 - past).filter(|_| past > 0),
@@ -701,7 +703,7 @@ pub fn keccak_column(column: usize) -> Option<KeccakColumn> {
 fn keccak_columns() -> Vec<String> {
     let lanes = |prefix: &'static str| (0..STATE_LANES).map(move |lane| format!("{prefix}_{lane}"));
     let counts = (0..KECCAK_COUNTS).map(|cell| format!("cnt_{cell}"));
-    let head = KECCAK_HEAD.iter().map(|name| name.to_string());
+    let head = KECCAK_HEAD.iter().map(ToString::to_string);
     head.chain(lanes("in"))
         .chain((0..OUTPUT_WORDS).map(|w| format!("out_{w}")))
         .chain((0..INPUT_WORDS).map(|v| format!("inw_{v}")))
@@ -717,7 +719,7 @@ pub fn tables() -> Vec<Table> {
         columns,
         flushes,
     };
-    let named = |columns: &[&str]| columns.iter().map(|name| name.to_string()).collect();
+    let named = |columns: &[&str]| columns.iter().map(ToString::to_string).collect();
     let mut keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak());
     // A padding row is zero, but for KECCAK's output words: a padding row permutes zeros.
     let mut output = [0; STATE_LANES];
@@ -762,11 +764,13 @@ pub const N_COLUMNS: usize = GLOBAL_COLUMN_BASES[N_TABLES - 1] + TABLE_WIDTHS[N_
 /// Each table's least log height: 0, but the Keccak reduction's block of steps for KECCAK.
 pub const TABLE_LOG_FLOORS: [usize; N_TABLES] = [0, 0, 0, 0, 0, KECCAK_MIN_STEPS_LOG];
 
-fn keccak_shape(table_log_heights: &[usize]) -> KeccakShape {
-    KeccakShape {
-        log_steps: table_log_heights[OP_KECCAK],
+fn keccak_shape(table_log_heights: &[usize]) -> Result<KeccakShape, VerifierError> {
+    Ok(KeccakShape {
+        log_steps: *table_log_heights
+            .get(OP_KECCAK)
+            .ok_or(VerifierError::AnnouncedTableSizes)?,
         depth: KECCAK_DEPTH,
-    }
+    })
 }
 
 /// A table's height is the least power of two holding its rows, floored at its minimum.
@@ -796,9 +800,19 @@ fn table_bus_blocks(tables: &[Table], table_log_heights: &[usize], table_rows: &
     [push, pull, count]
 }
 
-/// Every column's log size, in global order: the framework's, q_keccak's, then each table's block.
-fn column_kappas(tables: &[Table], log_memory: usize, log_bytecode: usize, table_log_heights: &[usize]) -> Vec<usize> {
-    let keccak = keccak_shape(table_log_heights);
+/// Every column's log size, in global order: the framework's, `q_keccak`'s, then each table's block. An error unless
+/// there is one height per table.
+fn column_kappas(
+    tables: &[Table],
+    log_memory: usize,
+    log_bytecode: usize,
+    table_log_heights: &[usize],
+) -> Result<Vec<usize>, VerifierError> {
+    require(
+        table_log_heights.len() == N_TABLES && tables.len() == N_TABLES,
+        VerifierError::AnnouncedTableSizes,
+    )?;
+    let keccak = keccak_shape(table_log_heights)?;
     let mut kappas = vec![
         log_memory,
         log_memory,
@@ -808,12 +822,15 @@ fn column_kappas(tables: &[Table], log_memory: usize, log_bytecode: usize, table
         keccak.log_steps + keccak.slot_bits(),
     ];
     for table in tables {
-        kappas.extend(vec![table_log_heights[table.opcode]; table.width()]);
+        let height = *table_log_heights
+            .get(table.opcode)
+            .ok_or(VerifierError::AnnouncedTableSizes)?;
+        kappas.extend(vec![height; table.width()]);
     }
-    kappas
+    Ok(kappas)
 }
 
-/// The columns with a block of their own in the stack, out of `columns`. A column q_keccak carries gets none: it is
+/// The columns with a block of their own in the stack, out of `columns`. A column `q_keccak` carries gets none: it is
 /// one of its slots, 2^height words, whether an input lane or a KECCAK column riding a spare slot (`qkeccak_slot`). An
 /// output word and an input word are not committed at all, nothing ever opening them.
 fn stacked_blocks(columns: usize) -> Vec<usize> {
@@ -826,38 +843,56 @@ fn stacked_blocks(columns: usize) -> Vec<usize> {
 
 /// The stack of columns of these log sizes: each stacked column's offset, its log size, floored at the PCS minimum,
 /// and the lanes its commitment encodes.
-fn stack(kappas: &[usize]) -> (BTreeMap<usize, u64>, usize, usize) {
+fn stack(kappas: &[usize]) -> Result<(BTreeMap<usize, u64>, usize, usize), VerifierError> {
     let blocks = stacked_blocks(kappas.len());
-    let block_kappas: Vec<usize> = blocks.iter().map(|&column| kappas[column]).collect();
-    let (block_offsets, total_log) = stack_offsets(&block_kappas);
+    let block_kappas = blocks
+        .iter()
+        .map(|&column| kappas.get(column).copied().ok_or(VerifierError::LengthMismatch))
+        .collect::<Result<Vec<usize>, _>>()?;
+    let (block_offsets, total_log) = stack_offsets(&block_kappas)?;
     let stack_log = MIN_STACKED_LOG.max(total_log);
-    let placed = block_kappas.iter().map(|&kappa| 1 << kappa).sum();
-    (
+    // `stack_offsets` summed the same sizes without overflow.
+    let mut placed = 0u64;
+    for &kappa in &block_kappas {
+        placed = placed
+            .checked_add(pow2(kappa)?)
+            .ok_or(VerifierError::ArithmeticOverflow)?;
+    }
+    Ok((
         blocks.into_iter().zip(block_offsets).collect(),
         stack_log,
-        committed_lanes(placed, stack_log),
-    )
+        committed_lanes(placed, stack_log)?,
+    ))
 }
 
 /// The level-0 lanes a commitment to the first `placed` words of a `2^stack_log`-word stack encodes: lane `l` holds
 /// words `l 2^(stack_log - INITIAL_FOLDING_FACTOR)` on, and the lanes past the placed words are zero.
-pub fn committed_lanes(placed: u64, stack_log: usize) -> usize {
-    placed.div_ceil(1 << (stack_log - INITIAL_FOLDING_FACTOR)) as usize
+///
+/// # Errors
+/// If the stack is smaller than one word per lane.
+pub fn committed_lanes(placed: u64, stack_log: usize) -> Result<usize, VerifierError> {
+    let lane_log = stack_log
+        .checked_sub(INITIAL_FOLDING_FACTOR)
+        .ok_or(VerifierError::ArithmeticOverflow)?;
+    usize::try_from(placed.div_ceil(pow2(lane_log)?)).map_err(|_| VerifierError::ArithmeticOverflow)
 }
 
 /// Each column's place in the stack at the announced sizes, `None` for a column with no block of its own
 /// ([`keccak_column`]), with the stack's log size and the lanes its commitment encodes: `build_layout`'s stack.
+///
+/// # Errors
+/// Unless there is one height per table, and the stack fits in `2^64` words.
 pub fn stacked_placements(
     log_memory: usize,
     log_bytecode: usize,
     table_log_heights: &[usize],
-) -> (Vec<Option<Placement>>, usize, usize) {
-    let kappas = column_kappas(&tables(), log_memory, log_bytecode, table_log_heights);
-    let (offsets, stack_log, lanes) = stack(&kappas);
+) -> Result<(Vec<Option<Placement>>, usize, usize), VerifierError> {
+    let kappas = column_kappas(&tables(), log_memory, log_bytecode, table_log_heights)?;
+    let (offsets, stack_log, lanes) = stack(&kappas)?;
     let placements = (kappas.iter().enumerate())
         .map(|(column, &variables)| offsets.get(&column).map(|&index| Placement { variables, index }))
         .collect();
-    (placements, stack_log, lanes)
+    Ok((placements, stack_log, lanes))
 }
 
 /// Each column's log size as a source and an offset, for the recursion guest's in-circuit certification of the
@@ -904,44 +939,60 @@ pub fn block_kappa_sources(log_bytecode: usize) -> Vec<(usize, usize)> {
 
 /// The stack of the smallest execution of a bytecode of `2^log_bytecode` instructions: the least memory, every table at
 /// its floor. A recursion guest, whose children are proofs of its own bytecode, need open no smaller one.
-pub fn min_execution_stacked_log(log_bytecode: usize) -> usize {
-    stack(&column_kappas(
-        &tables(),
-        MIN_LOG_MEMORY,
-        log_bytecode,
-        &TABLE_LOG_FLOORS,
-    ))
-    .1
+///
+/// # Errors
+/// If the bytecode is larger than [`MAX_LOG_BYTECODE`].
+pub fn min_execution_stacked_log(log_bytecode: usize) -> Result<usize, VerifierError> {
+    require(log_bytecode <= MAX_LOG_BYTECODE, VerifierError::AnnouncedTableSizes)?;
+    let kappas = column_kappas(&tables(), MIN_LOG_MEMORY, log_bytecode, &TABLE_LOG_FLOORS)?;
+    Ok(stack(&kappas)?.1)
 }
 
+/// The layout of an execution of a bytecode whose stacked multilinear has `log_stacked_bytecode` variables, at the
+/// announced memory size and table rows.
+///
+/// # Errors
+/// Rejects announced sizes outside the limits, and a count of table rows other than one per table.
 pub fn build_layout(log_stacked_bytecode: usize, log_memory: u64, table_rows: &[u64]) -> Result<Layout, VerifierError> {
+    let log_memory = usize::try_from(log_memory).map_err(|_| VerifierError::AnnouncedTableSizes)?;
     require(
-        (MIN_LOG_MEMORY as u64..=MAX_LOG_MEMORY as u64).contains(&log_memory)
+        (MIN_LOG_MEMORY..=MAX_LOG_MEMORY).contains(&log_memory)
+            && table_rows.len() == N_TABLES
             && table_rows.iter().all(|&rows| rows <= 1 << MAX_TABLE_LOG)
             && (BUS_BITS..=MAX_LOG_BYTECODE + BUS_BITS).contains(&log_stacked_bytecode),
         VerifierError::AnnouncedTableSizes,
     )?;
-    let log_bytecode = log_stacked_bytecode - BUS_BITS;
-    let log_memory = log_memory as usize;
+    let log_bytecode = log_stacked_bytecode
+        .checked_sub(BUS_BITS)
+        .ok_or(VerifierError::AnnouncedTableSizes)?;
     let table_log_heights = table_log_heights(table_rows);
 
     let tables = tables();
     let [push, pull, count] = table_bus_blocks(&tables, &table_log_heights, table_rows);
 
-    let keccak = keccak_shape(&table_log_heights);
-    let kappas = column_kappas(&tables, log_memory, log_bytecode, &table_log_heights);
-    let (offsets, stack_log, stack_lanes) = stack(&kappas);
-    let placement = |(column, &kappa): (usize, &usize)| {
+    let keccak = keccak_shape(&table_log_heights)?;
+    let kappas = column_kappas(&tables, log_memory, log_bytecode, &table_log_heights)?;
+    let (offsets, stack_log, stack_lanes) = stack(&kappas)?;
+    let qkeccak_offset = *offsets.get(&QKECCAK).ok_or(VerifierError::UncommittedColumn)?;
+    let placement = |(column, &kappa): (usize, &usize)| -> Result<Option<Placement>, VerifierError> {
         let index = match qkeccak_slot(column) {
-            Some(slot) => offsets[&QKECCAK] + ((slot as u64) << kappa),
-            None => *offsets.get(&column)?,
+            Some(slot) => {
+                let slot = u64::try_from(slot).map_err(|_| VerifierError::ArithmeticOverflow)?;
+                slot.checked_mul(pow2(kappa)?)
+                    .and_then(|start| start.checked_add(qkeccak_offset))
+                    .ok_or(VerifierError::ArithmeticOverflow)?
+            }
+            None => match offsets.get(&column) {
+                Some(&index) => index,
+                None => return Ok(None),
+            },
         };
-        Some(Placement {
+        Ok(Some(Placement {
             variables: kappa,
             index,
-        })
+        }))
     };
-    let placements = kappas.iter().enumerate().map(placement).collect();
+    let placements = kappas.iter().enumerate().map(placement).collect::<Result<_, _>>()?;
     Ok(Layout {
         log_memory,
         log_bytecode,
@@ -958,9 +1009,21 @@ pub fn build_layout(log_stacked_bytecode: usize, log_memory: u64, table_rows: &[
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::struct_excessive_bools,
+    clippy::nonminimal_bool,
+    reason = "the description's model, test only"
+)]
 mod keccak_model;
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "tests"
+)]
 mod tests {
     use super::*;
     use crate::bus::{bus_block_sizes, framework_log_rows};
@@ -1027,7 +1090,7 @@ mod tests {
         ];
         for (log_memory, log_bytecode, heights) in shapes {
             let values = [&[0, log_memory], &heights[..]].concat();
-            let (placements, stack_log, lanes) = stacked_placements(log_memory, log_bytecode, &heights);
+            let (placements, stack_log, lanes) = stacked_placements(log_memory, log_bytecode, &heights).unwrap();
             let sources = column_kappa_sources(log_bytecode);
             assert_eq!(placements.len(), N_COLUMNS);
             assert_eq!(sources.len(), N_COLUMNS);
@@ -1043,7 +1106,7 @@ mod tests {
                 end + (1 << p.variables)
             });
             assert_eq!(stack_log, MIN_STACKED_LOG.max(log2_ceil(placed)));
-            assert_eq!(lanes, committed_lanes(placed, stack_log));
+            assert_eq!(Ok(lanes), committed_lanes(placed, stack_log));
         }
     }
 
@@ -1061,7 +1124,7 @@ mod tests {
             (1, MIN_STACKED_LOG),
         ];
         for (placed, stack_log) in cases {
-            let lanes = committed_lanes(placed, stack_log);
+            let lanes = committed_lanes(placed, stack_log).unwrap();
             let lane = 1u64 << (stack_log - INITIAL_FOLDING_FACTOR);
             assert!((1..=1 << INITIAL_FOLDING_FACTOR).contains(&lanes), "{placed} words");
             assert!(
@@ -1115,7 +1178,7 @@ mod tests {
         let tables = tables();
         let table_rows = [1u64 << MAX_TABLE_LOG; N_TABLES];
         let table_log_heights = table_log_heights(&table_rows);
-        let kappas = column_kappas(&tables, MAX_LOG_MEMORY, MAX_LOG_BYTECODE, &table_log_heights);
+        let kappas = column_kappas(&tables, MAX_LOG_MEMORY, MAX_LOG_BYTECODE, &table_log_heights).unwrap();
         check(
             "layout",
             stacked_blocks(kappas.len())
