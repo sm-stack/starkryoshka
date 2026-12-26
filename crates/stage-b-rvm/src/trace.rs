@@ -5,7 +5,7 @@
     reason = "protocol notation indexes lanes and coordinates"
 )]
 use crate::{
-    Error, FINAL, N, Publics, Q, Result, ZC,
+    Error, FINAL, N, Publics, Q, Result, ZC, ZC_DEGREE,
     air::{external, factors, fold, fold_base, fold_half, full, internal, partial_key, sbox},
     layout::{
         A, ACC, B, B0, B1, CARRY, DIGITS, F1, F2, F3, F4, F5, F6, F7, FA, FB, INV, K, LEAF_BLOCKS,
@@ -423,9 +423,10 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
     p.first = [main_first, aux_first];
     p.alpha = t.draw();
     p.rho = t.draws();
+    let mut zc = [[Ef::ZERO; ZC_DEGREE]; ZC];
     for j in 0..ZC {
-        p.zc[j] = r.efs()?;
-        t.fields(&p.zc[j]);
+        zc[j] = r.efs()?;
+        t.fields(&zc[j]);
         p.point[j] = t.draw();
     }
     p.main = r.efs()?;
@@ -442,8 +443,8 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
     let folds =
         |r: &mut Reader, t: &mut Duplex, p: &mut Publics, range: core::ops::Range<usize>| {
             for i in range {
-                p.sc[i] = r.efs()?;
-                t.fields(&p.sc[i]);
+                let sc: [Ef; 2] = r.efs()?;
+                t.fields(&sc);
                 p.coins[i] = t.draw();
             }
             Ok::<(), Error>(())
@@ -452,20 +453,21 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
     p.roots[2] = r.digest()?;
     t.block(&p.roots[2]);
     p.ood = t.draw();
-    p.ood_answer = r.ef()?;
-    t.fields(&[p.ood_answer]);
+    let ood_answer = r.ef()?;
+    t.fields(&[ood_answer]);
     let (work0, round0) = round(&mut r, &mut t, 0, &[aux_root, main_root])?;
     let coins0 = &p.coins[..K];
     let mut values0 = Vec::new();
+    let mut answers0 = [Ef::ZERO; Q[0]];
     for (j, q) in round0.iter().enumerate() {
         let xs = inverse_powers(q.x)?;
         let leaf = |l: &[Fp]| l.iter().map(|&v| Ef::from_base(v)).collect::<Vec<_>>();
         let va = fold_base(&leaf(&q.leaves[0]), &xs, coins0);
         let vm = fold_base(&leaf(&q.leaves[1]), &xs, coins0);
-        p.answers0[j] = va + p.wa * vm;
+        answers0[j] = va + p.wa * vm;
         values0.push([va, vm]);
     }
-    t.fields(&p.answers0);
+    t.fields(&answers0);
     p.gamma0 = t.draw();
     folds(&mut r, &mut t, &mut p, K..2 * K)?;
     let finals: [Ef; FINAL] = r.efs()?;
@@ -473,6 +475,7 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
     let (work1, round1) = round(&mut r, &mut t, 1, &[p.roots[2]])?;
     let coins1 = &p.coins[K..2 * K];
     let mut values1 = Vec::new();
+    let mut answers1 = [Ef::ZERO; Q[1]];
     for (j, q) in round1.iter().enumerate() {
         let xs = inverse_powers(q.x)?;
         let lanes: Vec<Ef> = q.leaves[0].iter().map(|&v| Ef::from_base(v)).collect();
@@ -485,17 +488,25 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
         if fold(&mut full, &xs, coins1) != lo + hi {
             return Err(Error::Inner);
         }
-        p.answers1[j] = lo + hi;
+        answers1[j] = lo + hi;
         values1.push([lo, hi]);
     }
-    t.fields(&p.answers1);
+    t.fields(&answers1);
     p.gamma1 = t.draw();
     folds(&mut r, &mut t, &mut p, 2 * K..N)?;
     if !r.0.is_empty() || t.inputs.len() != NT {
         return Err(Error::Encoding);
     }
     p.v = multilinear(finals.to_vec(), &p.coins[2 * K..N]);
-    native::replay(key, &words, &p)?;
+    // The zerocheck of an honest proof ends at the constraint polynomial.
+    // The WHIR chain is checked by the terminal claim on the table.
+    let replay = native::replay(key, &words, &p)?;
+    let last: Ef = (zc.iter().zip(&replay.zc))
+        .flat_map(|(m, c)| m.iter().zip(c).map(|(&m, &c)| m * c))
+        .sum();
+    if last != replay.air {
+        return Err(Error::Relation);
+    }
     // Permutation rows.
     let mut w = Table(vec![Fp::ZERO; SIZE]);
     for (k, &input) in t.inputs.iter().enumerate() {

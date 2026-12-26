@@ -8,10 +8,14 @@
 //! Stage B ([`starkryoshka_circuit_dsl::stage_b`]). Blocks of three query
 //! rows fold each opened leaf and evaluate its WHIR term.
 //!
-//! Every RVM challenge and every prover value outside the Merkle openings and
-//! the final polynomial is public. The verifier replays the zerocheck, the
-//! constraint polynomial of the machine, the WHIR sumcheck chain and its
-//! terminal identity natively; the table proves that those values are the
+//! Public: every RVM challenge, the openings of both tables, the roots and
+//! the multilinear value of the final polynomial. The verifier evaluates the
+//! constraint polynomial of the machine at the openings natively. Every other
+//! prover value (zerocheck messages, WHIR sumcheck messages, the
+//! out-of-domain answer and the query answers) stays in the table: the RVM
+//! verifier is linear in them once the challenges are fixed, so the
+//! zerocheck chain is one linear claim and the WHIR chain is folded into the
+//! terminal claim. The table proves that the public values are the
 //! Fiat–Shamir transcript of a proof whose openings authenticate. All
 //! cross-row relations are linear claims, batched with the row openings into
 //! one BEEP functional.
@@ -56,7 +60,14 @@ pub const ROUNDS: usize = layout::ROW_LOG;
 /// Stage B coefficients sent per round: all but the constant.
 pub const DEGREE: usize = 8;
 /// Largest power of the batching coin over the openings and all claims.
-pub const FUNCTIONAL_DEGREE: u64 = 5277;
+pub const FUNCTIONAL_DEGREE: u64 = 4726;
+/// Production BEEP schedule of this table: the domains of the frozen `2^17`
+/// schedule, one round-zero query fewer for eight more bits of work.
+pub const PRODUCTION: starkryoshka_beep::Params = starkryoshka_beep::Params {
+    domain_log: [22, 21],
+    queries: [13, 10],
+    work: [29, 21],
+};
 
 /// Failures of the outer proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +115,7 @@ impl From<starkryoshka_rvm::RvmError> for Error {
 /// Result of this crate.
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// RVM challenges and prover values, published in the outer proof.
+/// RVM challenges, openings and roots, published in the outer proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Publics {
     /// Roots of `main`, `aux` and the round-one table.
@@ -117,8 +128,6 @@ pub struct Publics {
     pub alpha: Ef,
     /// Zerocheck row point.
     pub rho: [Ef; ZC],
-    /// Zerocheck messages: coefficients one to eight.
-    pub zc: [[Ef; ZC_DEGREE]; ZC],
     /// Zerocheck coins.
     pub point: [Ef; ZC],
     /// Openings of `main`.
@@ -131,20 +140,12 @@ pub struct Publics {
     pub wa: Ef,
     /// WHIR claim batching coin.
     pub wb: Ef,
-    /// WHIR sumcheck messages `(h0, h2)`.
-    pub sc: [[Ef; 2]; N],
     /// WHIR folding coins.
     pub coins: [Ef; N],
     /// Out-of-domain point of round one.
     pub ood: Ef,
-    /// Answer at the out-of-domain point.
-    pub ood_answer: Ef,
-    /// Folded values at the round-zero queries.
-    pub answers0: [Ef; Q[0]],
     /// Round-zero mixing coin.
     pub gamma0: Ef,
-    /// Folded values at the round-one queries.
-    pub answers1: [Ef; Q[1]],
     /// Round-one mixing coin.
     pub gamma1: Ef,
     /// Multilinear value of the final polynomial at the last coins.
@@ -159,20 +160,15 @@ impl Default for Publics {
             bus: [Ef::ZERO; 2],
             alpha: Ef::ZERO,
             rho: [Ef::ZERO; ZC],
-            zc: [[Ef::ZERO; ZC_DEGREE]; ZC],
             point: [Ef::ZERO; ZC],
             main: [Ef::ZERO; MAIN_OPENINGS],
             aux: [Ef::ZERO; AUX_OPENINGS],
             eta: Ef::ZERO,
             wa: Ef::ZERO,
             wb: Ef::ZERO,
-            sc: [[Ef::ZERO; 2]; N],
             coins: [Ef::ZERO; N],
             ood: Ef::ZERO,
-            ood_answer: Ef::ZERO,
-            answers0: [Ef::ZERO; Q[0]],
             gamma0: Ef::ZERO,
-            answers1: [Ef::ZERO; Q[1]],
             gamma1: Ef::ZERO,
             v: Ef::ZERO,
         }
@@ -181,21 +177,8 @@ impl Default for Publics {
 
 impl Publics {
     /// Extension elements on the wire.
-    pub const FIELDS: usize = 2
-        + 1
-        + ZC
-        + ZC * ZC_DEGREE
-        + ZC
-        + MAIN_OPENINGS
-        + AUX_OPENINGS
-        + 3
-        + 2 * N
-        + N
-        + 2
-        + Q[0]
-        + 1
-        + Q[1]
-        + 2;
+    pub const FIELDS: usize =
+        2 + 1 + ZC + ZC + MAIN_OPENINGS + AUX_OPENINGS + 3 + N + 1 + 1 + 1 + 1;
     /// Encoded length: three roots, two base values and the extension elements.
     pub const LEN: usize = 3 * 32 + 2 * 8 + 24 * Self::FIELDS;
 
@@ -203,20 +186,15 @@ impl Publics {
         self.bus.iter_mut().for_each(&mut f);
         f(&mut self.alpha);
         self.rho.iter_mut().for_each(&mut f);
-        self.zc.as_flattened_mut().iter_mut().for_each(&mut f);
         self.point.iter_mut().for_each(&mut f);
         self.main.iter_mut().for_each(&mut f);
         self.aux.iter_mut().for_each(&mut f);
         for x in [&mut self.eta, &mut self.wa, &mut self.wb] {
             f(x);
         }
-        self.sc.as_flattened_mut().iter_mut().for_each(&mut f);
         self.coins.iter_mut().for_each(&mut f);
         f(&mut self.ood);
-        f(&mut self.ood_answer);
-        self.answers0.iter_mut().for_each(&mut f);
         f(&mut self.gamma0);
-        self.answers1.iter_mut().for_each(&mut f);
         f(&mut self.gamma1);
         f(&mut self.v);
     }

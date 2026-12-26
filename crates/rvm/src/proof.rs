@@ -429,8 +429,8 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
 /// and proves the transcript and the Merkle paths itself (Stage B).
 pub mod native {
     use super::{
-        AUX_OPENINGS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
-        evaluate, lift, opened_row, relation, selectors_at_point,
+        AUX_OPENINGS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError, evaluate,
+        lift, opened_row, relation, selectors_at_point,
     };
 
     /// The statement message: description digest, program digest and the

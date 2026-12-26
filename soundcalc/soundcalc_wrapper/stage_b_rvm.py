@@ -10,6 +10,14 @@ the round-0 fold count `k0 = 6` in place of 5. The Lean `Shape` has one fold
 count for both rounds, so this instance is computed here, not kernel-checked.
 The fold-chain constant `e0 = 2^49` still satisfies
 `|F|^3 L^3 (K0 - 1 + k0)^4 <= e0^3 |F|^4` (checked in `stage_b_rvm`).
+
+The table uses its own query schedule (`PRODUCTION` in crates/stage-b-rvm):
+13 round-0 queries with 29 bits of work instead of 14 with 21. The list
+bound depends on the codes and agreements only, so it is unchanged.
+
+Public values are the RVM challenges, openings, roots and the final value
+`v`. The zerocheck chain and the WHIR chain are linear claims on the table
+(`FUNCTIONAL_DEGREE` counts their powers of the batching coin).
 """
 
 import math
@@ -25,14 +33,21 @@ FOLD0 = 6
 AIR_CONSTRAINTS = 258
 AIR_DEGREE = 8
 OPENINGS = 64 + 20 + 5
-FUNCTIONAL_DEGREE = 5277  # `FUNCTIONAL_DEGREE` in crates/stage-b-rvm, pinned by a test
+FUNCTIONAL_DEGREE = 4726  # `FUNCTIONAL_DEGREE` in crates/stage-b-rvm, pinned by a test
+QUERIES = (13, 10)  # `PRODUCTION` in crates/stage-b-rvm
+WORK = (29, 21)
 USED_ROWS = 3948
 PERMUTATIONS = 1273
 
 
-def beep_terms(fold0, piop):
-    """`Beep.epsB` with `fold0` round-0 folds and the given PIOP numerator."""
-    c = beep.params()
+def beep_terms(fold0, piop, queries=None, work=None):
+    """`Beep.epsB` with `fold0` round-0 folds and the given PIOP numerator,
+    at the frozen query and work schedule unless one is given."""
+    c = dict(beep.params())
+    if queries is not None:
+        c["queries0"], c["queries1"] = queries
+    if work is not None:
+        c["work0"], c["work1"] = work
     n_ext = c["extSize"]
     lst = 2 ** c["listLog"]
     k0, k1, m, k1_folds = c["width0"], c["width1"], c["deep"], c["fold1"]
@@ -73,7 +88,7 @@ class StageBRvm:
 def stage_b_rvm():
     """Error of the outer proof for the RVM core machine."""
     piop = piop_numerator(AIR_CONSTRAINTS, ROW_LOG, AIR_DEGREE, FUNCTIONAL_DEGREE)
-    terms = beep_terms(FOLD0, piop)
+    terms = beep_terms(FOLD0, piop, QUERIES, WORK)
     union = sum(terms.values())
     if union > LIMIT:
         raise ValueError("Stage B RVM below 128 bits")

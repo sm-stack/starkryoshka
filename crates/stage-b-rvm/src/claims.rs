@@ -5,10 +5,11 @@
 //! powers through a [`Pattern::Powers`] term.
 //!
 //! Unlike the frozen Stage B, every rate lane of the transcript is claimed:
-//! public values, statement words and padding alike. Only the nonces and the
-//! final polynomial are free, and the final polynomial is bound by its
-//! multilinear value. The padding of the last round-zero leaf block is
-//! claimed as well.
+//! public values, statement words and padding are pinned, and the private
+//! prover values are bound by the zerocheck claim, the answer copies and the
+//! terminal claim. Only the nonces and the final polynomial are otherwise
+//! free, and the final polynomial is bound by its multilinear value. The
+//! padding of the last round-zero leaf block is claimed as well.
 #![allow(
     clippy::many_single_char_names,
     reason = "protocol notation: publics, coin, generator"
@@ -151,13 +152,37 @@ pub fn emit(
         g.term(row, Pattern::Triple(3 * (i % 4)), eq_weights(point, i));
     }
     g.close(p.v);
-    // Terminal identity: the query terms of both rounds.
+    // The zerocheck chain against the constraint polynomial.
+    let private = |(b, t): (usize, usize)| (3 * b, Pattern::Triple(3 * t));
+    for (at, coefs) in pos.zc.iter().zip(&replay.zc) {
+        for (&at, &c) in at.iter().zip(coefs) {
+            let (row, pattern) = private(at);
+            g.term(row, pattern, c);
+        }
+    }
+    g.close(replay.air);
+    // Terminal identity: the query terms of both rounds, less the private
+    // values of the WHIR chain.
     for (r, coefs) in [&replay.terms0[..], &replay.terms1[..]]
         .into_iter()
         .enumerate()
     {
         for (j, &c) in coefs.iter().enumerate() {
             g.term(block(r, j) + 2, Pattern::Triple(TERM), c);
+        }
+    }
+    for (at, coefs) in pos.sc.iter().zip(&replay.sc) {
+        for (&at, &c) in at.iter().zip(coefs) {
+            let (row, pattern) = private(at);
+            g.term(row, pattern, -c);
+        }
+    }
+    let (row, pattern) = private(pos.ood);
+    g.term(row, pattern, -replay.ood);
+    for ((at, coefs), &count) in pos.answers.iter().zip(&replay.answers).zip(&Q) {
+        for (&at, &c) in at.iter().zip(coefs).take(count) {
+            let (row, pattern) = private(at);
+            g.term(row, pattern, -c);
         }
     }
     g.close(replay.terminal);
@@ -214,14 +239,12 @@ pub fn emit(
                     g.lanes(last, 8, &[Fp::ZERO; 4]);
                 }
             }
-            let (answer, scale) = if r == 0 {
-                (p.answers0[j], p.wa)
-            } else {
-                (p.answers1[j], Ef::ONE)
-            };
+            let scale = if r == 0 { p.wa } else { Ef::ONE };
             g.term(fq, Pattern::Triple(VALUE), Ef::ONE);
             g.term(fq + 1, Pattern::Triple(VALUE), scale);
-            g.close(answer);
+            let (row, pattern) = private(pos.answers[r][j]);
+            g.term(row, pattern, -Ef::ONE);
+            g.close(Ef::ZERO);
             for h in 0..2 {
                 g.term(fq + h, Pattern::Unit(XC), Ef::ONE);
                 g.term(tq, Pattern::Unit(XQ), -Ef::ONE);

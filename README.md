@@ -836,15 +836,17 @@ second.
 That is 3,948 rows. Permutation rows and chains use the frozen Stage B
 constraints, with 258 constraints in total.
 
-Every RVM challenge and every prover value outside the Merkle paths and
-the final polynomial is public. The verifier replays natively:
+The public values are the RVM challenges, the openings of both tables, the
+roots and the final value `v` (4,456 bytes). The verifier evaluates the
+constraint polynomial of the machine at the openings natively
+(`starkryoshka_rvm::proof::native`). The other prover values stay in the
+table: zerocheck messages, WHIR sumcheck messages, the out-of-domain answer
+and the query answers. The RVM verifier is linear in them once the
+challenges are fixed. The zerocheck chain is therefore one linear claim
+against the constraint polynomial, and the WHIR chain folds into the
+terminal claim on the term rows.
 
-- the zerocheck,
-- the constraint polynomial of the machine
-  (`starkryoshka_rvm::proof::native`),
-- the WHIR sumcheck chain and its terminal identity.
-
-The table proves that those values are the Fiat–Shamir transcript of a
+The table proves that the public values are the Fiat–Shamir transcript of a
 proof whose openings authenticate. Linear claims cover every rate lane of
 the transcript, padding included. The frozen Stage B leaves padding free.
 
@@ -856,14 +858,30 @@ is computed by [`soundcalc`](soundcalc/soundcalc_wrapper/stage_b_rvm.py)
 and is not kernel-checked. The n17 BEEP vectors still reproduce byte for
 byte.
 
-| Stage B BEEP n18, core fixture | Value |
-| --- | ---: |
-| Proof bytes (publics 8,872) | 46,208 |
-| Prove, production BEEP | 5.8–6.3 s, 0.66 GB |
-| Verify, Rust | 1.2 ms |
-| Stage B bits | 128.828 |
-| Wrapper n24 + n20 + n19 + Stage B bits | 128.583 |
-| End to end with a 130-bit inner proof | 128.124 |
+The table has its own schedule, `stage_b_rvm::PRODUCTION`: 13 round-0
+queries with 29 bits of work instead of 14 with 21. The codes and
+agreements are unchanged, so the list bound still holds. One query of
+round 0 is worth 7.71 bits, and Keccak grinding runs at 42 MH/s, so the
+trade costs about 13 s of proving for about 1 KB.
+
+| Stage B BEEP n18, core fixture | Phase 3 | Phase 4 |
+| --- | ---: | ---: |
+| Publics bytes | 8,872 | 4,456 |
+| Round-0 queries, work bits | 14, 21 | 13, 29 |
+| Proof bytes | 46,208 | 40,896 |
+| Prove, production BEEP | 5.8–6.3 s, 0.66 GB | 15.0–15.5 s, 0.66 GB |
+| Verify, Rust | 1.2 ms | 1.2 ms |
+| Claim functional degree | 5,277 | 4,726 |
+| Stage B bits | 128.828 | 129.086 |
+| Wrapper n24 + n20 + n19 + Stage B bits | 128.583 | 128.797 |
+| End to end with a 130-bit inner proof | 128.124 | 128.276 |
+
+Without publics, the n18 BEEP opening plus the Stage B zerocheck and
+openings is about 37.4 KB at the frozen schedule and 36.4 KB at this one.
+What stays public is what the native constraint evaluation needs: 126
+openings and 54 challenges. Evaluating the constraint polynomial inside the
+table instead would need about 2,200 extension products and some 4,000
+copy claims, and does not fit next to the core verifier in 4,096 rows.
 
 `pipeline_from_the_shrink_proof` runs the tail from scratch. The core
 program verifies the n20 fixture, proves n19 (17.7 s, identical to the
@@ -887,9 +905,9 @@ cargo test --release -p starkryoshka-stage-b-rvm --features prover -- --ignored 
 - **Stage B n17 for the RVM core.** No schedule fits. The transcript alone
   is about 720 rows, and any one-tree schedule needs at least 2,658.
 - **L1.** The verifier needs a separate `tarn/stage-b-rvm` package and
-  new contracts. The earlier estimate was 5.0–5.6M Osaka gas. Most of it
-  is the native RVM constraint evaluation, the 5,277-power claim
-  functional and about 46 KB of calldata. Not started; it needs approval.
+  new contracts. The estimate is about 4.9–5.4M Osaka gas: the native RVM
+  constraint evaluation, the 4,726-power claim functional and about 41 KB
+  of calldata. Not measured; not started.
 - **leanVM.** The leanVM Stage A wrapper is vacuous (see Phase 2). A sound
   bridge runs the leanVM verifier as an adapter program, and that does
   not fit yet:

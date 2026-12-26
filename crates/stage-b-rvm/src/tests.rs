@@ -1,11 +1,11 @@
 use crate::{
-    Error, Publics, Q, Witness,
+    Error, PRODUCTION, Publics, Q, Witness,
     air::{self, Consts},
     build,
     claims::{self, Pattern, Sink},
     layout::{COLS, NEXT, NP, NT, ROWS, SHIFT, USED, block, sel, selectors, slot},
     native, prove,
-    script::Positions,
+    script::{Positions, RATE},
     select, verify,
 };
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
@@ -222,7 +222,7 @@ fn fast_round_trip_and_rejections() -> Result {
         proved.publics
     );
     check_rejections(&Params::TEST, public, &proved.bytes);
-    assert!(verify(&Params::PRODUCTION, public, &proved.bytes).is_err());
+    assert!(verify(&PRODUCTION, public, &proved.bytes).is_err());
     Ok(())
 }
 
@@ -248,19 +248,19 @@ fn a_false_inner_proof_is_refused() -> Result {
 fn production() -> Result {
     let (public, proof) = core()?;
     let now = std::time::Instant::now();
-    let proved = prove(Params::PRODUCTION, &Key::CORE_SHRINK, public, &proof)?;
+    let proved = prove(PRODUCTION, &Key::CORE_SHRINK, public, &proof)?;
     std::println!(
         "Stage B RVM: {} bytes in {:?}",
         proved.bytes.len(),
         now.elapsed()
     );
     let now = std::time::Instant::now();
-    verify(&Params::PRODUCTION, public, &proved.bytes)?;
+    verify(&PRODUCTION, public, &proved.bytes)?;
     std::println!("verified in {:?}", now.elapsed());
     if let Some(path) = std::env::var_os("STAGE_B_RVM_OUTPUT") {
         std::fs::write(path, &proved.bytes)?;
     }
-    check_rejections(&Params::PRODUCTION, public, &proved.bytes);
+    check_rejections(&PRODUCTION, public, &proved.bytes);
     Ok(())
 }
 
@@ -270,19 +270,18 @@ fn production() -> Result {
 #[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
 fn every_public_value_is_bound() -> Result {
     let (public, w) = witness()?;
-    let edits: [Edit; 14] = [
+    let edits: [Edit; 13] = [
         ("root", |p| p.roots[2][1] += Fp::ONE),
         ("first", |p| p.first[1] += Fp::ONE),
         ("bus", |p| p.bus[1] += Ef::ONE),
         ("rho", |p| p.rho[4] += Ef::ONE),
-        ("zerocheck message", |p| p.zc[3][2] += Ef::ONE),
+        ("point", |p| p.point[7] += Ef::ONE),
         ("main opening", |p| p.main[70] += Ef::ONE),
+        ("aux opening", |p| p.aux[20] += Ef::ONE),
         ("eta", |p| p.eta += Ef::ONE),
         ("whir alpha", |p| p.wa += Ef::ONE),
-        ("sumcheck message", |p| p.sc[12][0] += Ef::ONE),
         ("coin", |p| p.coins[17] += Ef::ONE),
-        ("ood answer", |p| p.ood_answer += Ef::ONE),
-        ("answer", |p| p.answers1[3] += Ef::ONE),
+        ("ood", |p| p.ood += Ef::ONE),
         ("gamma", |p| p.gamma0 += Ef::ONE),
         ("v", |p| p.v += Ef::ONE),
     ];
@@ -298,6 +297,36 @@ fn every_public_value_is_bound() -> Result {
             rejected || !failures(&w.table, &consts).is_empty(),
             "{name} is free"
         );
+    }
+    Ok(())
+}
+
+/// Every private prover value is bound by a claim, not only by the
+/// permutation constraints: a changed lane of each kind fails a claim.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
+fn every_private_value_is_bound_by_a_claim() -> Result {
+    let (public, w) = witness()?;
+    let pos = Positions::new();
+    let kinds = [
+        ("zerocheck message", pos.zc[0][0]),
+        ("zerocheck message", pos.zc[12][7]),
+        ("sumcheck message", pos.sc[3][1]),
+        ("sumcheck message", pos.sc[18][0]),
+        ("ood answer", pos.ood),
+        ("round-zero answer", pos.answers[0][Q[0] - 1]),
+        ("round-one answer", pos.answers[1][0]),
+    ];
+    for (name, (b, t)) in kinds {
+        for limb in 0..3 {
+            assert!(3 * t + limb < RATE);
+            let mut table = w.table.clone();
+            table[slot(3 * b, 3 * t + limb)] += Fp::ONE;
+            assert!(
+                !failed_claims(&table, public, &w.publics)?.is_empty(),
+                "{name} at block {b} triple {t} limb {limb} is free"
+            );
+        }
     }
     Ok(())
 }
@@ -374,13 +403,13 @@ fn pipeline_from_the_shrink_proof() -> Result {
     std::println!("core n19: {} bytes in {:?}", core.len(), now.elapsed());
     assert_eq!(core, std::fs::read(fixture("core_n19.bin"))?);
     let now = std::time::Instant::now();
-    let proved = prove(Params::PRODUCTION, &core_key, outer, &core)?;
+    let proved = prove(PRODUCTION, &core_key, outer, &core)?;
     std::println!(
         "Stage B RVM: {} bytes in {:?}",
         proved.bytes.len(),
         now.elapsed()
     );
-    let publics = verify(&Params::PRODUCTION, outer, &proved.bytes)?;
+    let publics = verify(&PRODUCTION, outer, &proved.bytes)?;
     // The outer statement carries the adapter's zkVM and output through.
     assert_eq!(outer.zkvm_id, ZkVmId::LeanVm);
     assert_eq!(outer.public_values_hash, public.public_values_hash);

@@ -1,10 +1,19 @@
 //! The arithmetic of the RVM verifier on the published values.
 //!
 //! This mirrors [`starkryoshka_rvm::verify`] and the algebraic WHIR replay
-//! of `starkryoshka_whir` for the core schedule, without hashing. What it
-//! cannot compute, the coset points of the queries, stays in the table: the
-//! terminal identity becomes one linear claim on the term rows.
-use crate::{Error, N, Publics, Q, Result, ZC, layout::DOMAIN};
+//! of `starkryoshka_whir` for the core schedule, without hashing. The
+//! constraint polynomial at the openings is native. The prover values that
+//! stay in the table enter linearly once the challenges are fixed, so the
+//! replay returns their coefficients:
+//!
+//! - zerocheck: each step adds `sum_k m_k (r^(k+1) - rho)` to a claim that
+//!   starts at zero, so the last claim is one linear form in the messages,
+//!   and it must equal the constraint polynomial;
+//! - WHIR: each fold maps `(claim, h0, h2)` to `a claim + b h0 + e h2`, and
+//!   each mix adds `gamma^k` times an answer, so the final claim is an
+//!   affine form. The terminal identity becomes one linear claim on the term
+//!   rows and those values.
+use crate::{Error, N, Publics, Q, Result, ZC, ZC_DEGREE, layout::DOMAIN};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::{Key, air::PUBLIC_WORDS, proof::native};
 
@@ -15,11 +24,22 @@ pub struct Replay {
     pub statement: [Ef; 8 + PUBLIC_WORDS],
     /// Direct values of `aux` and `main`, absorbed by the WHIR session.
     pub values: (Ef, Ef),
+    /// Coefficient of each zerocheck message coefficient in the last claim.
+    pub zc: [[Ef; ZC_DEGREE]; ZC],
+    /// The constraint polynomial at the openings: the last zerocheck claim.
+    pub air: Ef,
+    /// Coefficient of each WHIR sumcheck value in the final claim.
+    pub sc: [[Ef; 2]; N],
+    /// Coefficient of the out-of-domain answer.
+    pub ood: Ef,
+    /// Coefficient of each query answer.
+    pub answers: [[Ef; Q[0]]; 2],
     /// Coefficient of each round-zero term row in the terminal claim.
     pub terms0: [Ef; Q[0]],
     /// Coefficient of each round-one term row.
     pub terms1: [Ef; Q[1]],
-    /// Value of the terminal claim.
+    /// Value of the terminal claim: the public part of the final claim less
+    /// the native terminal terms.
     pub terminal: Ef,
 }
 
@@ -50,66 +70,77 @@ fn admissible(p: &Publics) -> Result<()> {
     Ok(())
 }
 
+/// Coefficients of one WHIR fold `claim' = a claim + b h0 + e h2`, from
+/// `h1 = claim - h0` and
+/// `claim' = h0 + r (h1 - h0) + r (r - 1) (h0 + h2 - 2 h1) / 2`.
+#[must_use]
+pub fn fold(r: Ef) -> [Ef; 3] {
+    let q = r * (r - Ef::ONE) * Ef::HALF;
+    [r - q.double(), Ef::ONE - r.double() + q.double() + q, q]
+}
+
 /// Replay the RVM verifier on the published values.
 ///
 /// # Errors
-/// Rejects an unsupported key, inadmissible challenges, a failed zerocheck
-/// or a constraint polynomial that does not vanish.
+/// Rejects an unsupported key, inadmissible challenges or degenerate bus
+/// challenges.
 pub fn replay(key: &Key, words: &[Fp; PUBLIC_WORDS], p: &Publics) -> Result<Replay> {
     admissible(p)?;
     let statement = native::statement(key, words)?;
-    // Zerocheck and the constraint polynomial.
-    let mut claim = Ef::ZERO;
-    for j in 0..ZC {
-        claim = native::zerocheck_step(claim, &p.zc[j], p.rho[j], p.point[j]);
+    // Zerocheck: the coefficients of the last claim, and the constraint
+    // polynomial it must equal.
+    let mut zc = [[Ef::ZERO; ZC_DEGREE]; ZC];
+    for (row, (&r, &rho)) in zc.iter_mut().zip(p.point.iter().zip(&p.rho)) {
+        let mut power = Ef::ONE;
+        for c in row {
+            power *= r;
+            *c = power - rho;
+        }
     }
     let air = native::air(key, words, p.bus, p.alpha, &p.point, &p.main, &p.aux)?;
-    if air != claim {
-        return Err(Error::Relation);
+    // WHIR: `suffix[i]` scales a term that enters before fold `i`.
+    let mut suffix = [Ef::ONE; N + 1];
+    for i in (0..N).rev() {
+        suffix[i] = suffix[i + 1] * fold(p.coins[i])[0];
     }
-    // WHIR: direct values, the sumcheck chain and the two mixes.
+    let mut sc = [[Ef::ZERO; 2]; N];
+    for (i, c) in sc.iter_mut().enumerate() {
+        let [_, b, e] = fold(p.coins[i]);
+        *c = [b * suffix[i + 1], e * suffix[i + 1]];
+    }
     let values = native::values(&p.main, &p.aux, p.eta);
     let (aux_first, main_first) = (Ef::from_base(p.first[1]), Ef::from_base(p.first[0]));
-    let mut claim = (values.0 + p.wa * values.1) * p.wb + aux_first + p.wa * main_first;
-    let fold = |claim: &mut Ef, i: usize| {
-        let [h0, h2] = p.sc[i];
-        let r = p.coins[i];
-        let h1 = *claim - h0;
-        *claim = interpolate(h0, h1, r) + r * (r - Ef::ONE) * (h0 + h2 - h1.double()) * Ef::HALF;
-    };
-    for i in 0..5 {
-        fold(&mut claim, i);
-    }
+    let start = (values.0 + p.wa * values.1) * p.wb + aux_first + p.wa * main_first;
+    let mut answers = [[Ef::ZERO; Q[0]]; 2];
     let mut power = p.gamma0;
-    claim += power * p.ood_answer;
-    let ood = power * term(&p.coins, 5, p.ood);
+    let ood = power * suffix[5];
+    let ood_term = power * term(&p.coins, 5, p.ood);
     let mut terms0 = [Ef::ZERO; Q[0]];
-    for (t, &a) in terms0.iter_mut().zip(&p.answers0) {
+    for (t, a) in terms0.iter_mut().zip(&mut answers[0]) {
         power *= p.gamma0;
-        claim += power * a;
+        *a = power * suffix[5];
         *t = power * p.v;
-    }
-    for i in 5..10 {
-        fold(&mut claim, i);
     }
     let mut power = Ef::ONE;
     let mut terms1 = [Ef::ZERO; Q[1]];
-    for (t, &a) in terms1.iter_mut().zip(&p.answers1) {
+    for (t, a) in terms1.iter_mut().zip(&mut answers[1]) {
         power *= p.gamma1;
-        claim += power * a;
+        *a = power * suffix[10];
         *t = power * p.v;
     }
-    for i in 10..N {
-        fold(&mut claim, i);
-    }
     // Terminal: the zero point claim, the projection and the OOD term are
-    // native; the query terms are the claim on the table.
+    // native; the query terms and the private values are the claim.
     let zero: Ef = p.coins.iter().map(|&r| Ef::ONE - r).product();
     let projection = native::functional(&p.point, p.eta, &p.coins);
-    let terminal = claim - p.v * (zero + p.wb * projection + ood);
+    let terminal = suffix[0] * start - p.v * (zero + p.wb * projection + ood_term);
     Ok(Replay {
         statement,
         values,
+        zc,
+        air,
+        sc,
+        ood,
+        answers,
         terms0,
         terms1,
         terminal,

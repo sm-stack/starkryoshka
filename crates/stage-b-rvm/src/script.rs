@@ -13,7 +13,7 @@
     clippy::many_single_char_names,
     reason = "protocol notation: block, triple, draw"
 )]
-use crate::{FINAL, N, Publics, Q, ZC, layout::NT};
+use crate::{FINAL, N, Publics, Q, ZC, ZC_DEGREE, layout::NT};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::air::PUBLIC_WORDS;
 
@@ -27,6 +27,13 @@ pub const DRAWS: usize = 4;
 pub enum Lane {
     /// A value the verifier knows: a public, a statement word or padding.
     Known(Fp),
+    /// Lane `limb` of a prover value that stays in the table.
+    Private {
+        /// The value.
+        value: Value,
+        /// Basis lane.
+        limb: usize,
+    },
     /// The proof-of-work nonce of a round.
     Nonce(usize),
     /// Lane `limb` of coefficient `index` of the final polynomial.
@@ -36,6 +43,20 @@ pub enum Lane {
         /// Basis lane.
         limb: usize,
     },
+}
+
+/// A prover value of the RVM transcript that is not published. Each is
+/// one extension element, absorbed in three aligned lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// Coefficient `k + 1` of zerocheck message `j`.
+    Zerocheck(usize, usize),
+    /// Value `h` (`h0`, `h2`) of WHIR sumcheck message `i`.
+    Sumcheck(usize, usize),
+    /// The answer at the out-of-domain point.
+    Ood,
+    /// The folded value of query `j` of round `r`.
+    Answer(usize, usize),
 }
 
 /// What a draw must equal.
@@ -55,6 +76,8 @@ pub trait Visit {
     fn block(&mut self, b: usize, lanes: &[Lane; RATE]);
     /// Output triple `t` of block `b` is drawn.
     fn draw(&mut self, b: usize, t: usize, d: Draw);
+    /// Triple `t` of block `b` absorbs a private value.
+    fn private(&mut self, _b: usize, _t: usize, _v: Value) {}
 }
 
 struct Walk<'a, V> {
@@ -83,6 +106,14 @@ impl<V: Visit> Walk<'_, V> {
     }
     fn fields(&mut self, values: &[Ef]) {
         self.message(values.iter().flat_map(|x| x.0.map(Lane::Known)));
+    }
+    fn private(&mut self, values: impl Iterator<Item = Value> + Clone) {
+        for (i, v) in values.clone().enumerate() {
+            self.visit.private(self.block + i / 4, i % 4, v);
+        }
+        self.message(
+            values.flat_map(|value| (0..3).map(move |limb| Lane::Private { value, limb })),
+        );
     }
     fn draw(&mut self, d: Draw) {
         if self.cursor == DRAWS {
@@ -134,7 +165,7 @@ pub fn walk(
     w.publics(&[p.alpha]);
     w.publics(&p.rho);
     for j in 0..ZC {
-        w.fields(&p.zc[j]);
+        w.private((0..ZC_DEGREE).map(|k| Value::Zerocheck(j, k)));
         w.publics(&[p.point[j]]);
     }
     w.fields(&p.main);
@@ -147,19 +178,19 @@ pub fn walk(
     w.publics(&[p.wa, p.wb]);
     let folds = |w: &mut Walk<'_, _>, range: core::ops::Range<usize>| {
         for i in range {
-            w.fields(&p.sc[i]);
+            w.private((0..2).map(|h| Value::Sumcheck(i, h)));
             w.publics(&[p.coins[i]]);
         }
     };
     folds(&mut w, 0..5);
     w.message(p.roots[2].into_iter().map(Lane::Known));
     w.publics(&[p.ood]);
-    w.fields(&[p.ood_answer]);
+    w.private(core::iter::once(Value::Ood));
     w.work(0);
     for j in 0..Q[0] {
         w.draw(Draw::Index(0, j));
     }
-    w.fields(&p.answers0);
+    w.private((0..Q[0]).map(|j| Value::Answer(0, j)));
     w.publics(&[p.gamma0]);
     folds(&mut w, 5..10);
     w.message((0..3 * FINAL).map(|i| Lane::Final {
@@ -170,7 +201,7 @@ pub fn walk(
     for j in 0..Q[1] {
         w.draw(Draw::Index(1, j));
     }
-    w.fields(&p.answers1);
+    w.private((0..Q[1]).map(|j| Value::Answer(1, j)));
     w.publics(&[p.gamma1]);
     folds(&mut w, 10..N);
     debug_assert_eq!(w.block, NT);
@@ -187,6 +218,14 @@ pub struct Positions {
     pub index: [[(usize, usize); Q[0]]; 2],
     /// Block and triple of each work check.
     pub work: [(usize, usize); 2],
+    /// Block and triple of every zerocheck coefficient.
+    pub zc: [[(usize, usize); ZC_DEGREE]; ZC],
+    /// Block and triple of every WHIR sumcheck value.
+    pub sc: [[(usize, usize); 2]; N],
+    /// Block and triple of the out-of-domain answer.
+    pub ood: (usize, usize),
+    /// Block and triple of every query answer.
+    pub answers: [[(usize, usize); Q[0]]; 2],
 }
 
 impl Positions {
@@ -208,12 +247,25 @@ impl Positions {
                     Draw::Public(_) => {}
                 }
             }
+            fn private(&mut self, b: usize, t: usize, v: Value) {
+                let at = (b, t);
+                match v {
+                    Value::Zerocheck(j, k) => self.0.zc[j][k] = at,
+                    Value::Sumcheck(i, h) => self.0.sc[i][h] = at,
+                    Value::Ood => self.0.ood = at,
+                    Value::Answer(r, j) => self.0.answers[r][j] = at,
+                }
+            }
         }
         let mut r = Record(Self {
             blocks: 0,
             closing: 0,
             index: [[(0, 0); Q[0]]; 2],
             work: [(0, 0); 2],
+            zc: [[(0, 0); ZC_DEGREE]; ZC],
+            sc: [[(0, 0); 2]; N],
+            ood: (0, 0),
+            answers: [[(0, 0); Q[0]]; 2],
         });
         walk(
             &[Ef::ZERO; 8 + PUBLIC_WORDS],
