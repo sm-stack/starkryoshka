@@ -14,6 +14,7 @@ members = [
     "crates/adapters/common",
     "crates/adapters/zisk",
     "crates/adapters/leanvm",
+    "crates/leanvm-verifier",
     "crates/cli",
 ]
 
@@ -36,6 +37,7 @@ starkryoshka-rvm = { path = "crates/rvm", default-features = false }
 starkryoshka-wrapper-core = { path = "crates/wrapper-core", default-features = false }
 starkryoshka-adapter-common = { path = "crates/adapters/common", default-features = false }
 starkryoshka-adapter-zisk = { path = "crates/adapters/zisk", default-features = false }
+starkryoshka-leanvm-verifier = { path = "crates/leanvm-verifier" }
 starkryoshka-adapter-leanvm = { path = "crates/adapters/leanvm", default-features = false }
 
 [workspace.lints.rust]
@@ -66,6 +68,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.starkryoshka-whir]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-leanvm-verifier]
 opt-level = 3
 
 [profile.dev.package.starkryoshka-gkr]

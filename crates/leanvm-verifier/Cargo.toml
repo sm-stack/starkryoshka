@@ -1,0 +1,19 @@
+[package]
+name = "starkryoshka-leanvm-verifier"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# The checked-in proof of the real guest and its program.
+test-vectors = ["dep:miniz_oxide"]
+
+[dependencies]
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"], optional = true }
+starkryoshka-field.workspace = true
+starkryoshka-transcript.workspace = true
+
+[lints]
+workspace = true

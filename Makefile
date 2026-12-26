@@ -11,6 +11,7 @@ check:
 	cargo check -p starkryoshka-whir --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-rvm --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-stage-b-rvm --no-default-features --target wasm32-unknown-unknown
+	cargo check -p starkryoshka-leanvm-verifier --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-wrapper-core --features prover
 
 test:

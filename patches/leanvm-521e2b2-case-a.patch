@@ -1189,7 +1189,7 @@ index 0000000..652b969
 +    }
 +}
 diff --git a/crates/verifier/src/transcript.rs b/crates/verifier/src/transcript.rs
-index ccec6aa..48101b4 100644
+index ccec6aa..8801e87 100644
 --- a/crates/verifier/src/transcript.rs
 +++ b/crates/verifier/src/transcript.rs
 @@ -8,19 +8,21 @@
@@ -1259,3 +1259,35 @@ index ccec6aa..48101b4 100644
  /// Round-by-round target (bits): every verifier message's error is at most `2^-SECURITY_BITS`. Outside the PCS an
  /// error is `N / |E|`, with no list factor as the root's OOD sample binds the commitment to one polynomial: `N < 2^64`
  /// (at most the bus fingerprint's `2^(mu + 2)`, `mu <= MAX_STACKED_LOG`) and `|E| = 2^192`, so no such message grinds.
+@@ -170,6 +199,11 @@ impl<'a> Transcript<'a> {
+     /// A digest, its four words, observed and recorded as its two halves.
+     pub fn next_digest(&mut self) -> Result<Digest, VerifierError> {
+         let digest = Digest(self.bytes()?);
++        #[cfg(feature = "poseidon2-outer")]
++        require(
++            crate::poseidon2_outer::decode_digest(&digest.0).is_some(),
++            VerifierError::MerkleRootMismatch,
++        )?;
+         let (low, high) = digest.halves();
+         for half in [low, high] {
+             self.read.scalars.push(half);
+@@ -388,4 +422,19 @@ mod tests {
+         assert_eq!(open(0), Ok(()));
+         assert_eq!(open(1), Err(VerifierError::MerkleRootMismatch));
+     }
++
++    /// A root that is no canonical digest is refused: `hash_pair` maps every pair with a noncanonical child to one
++    /// noncanonical value, which would otherwise open any row.
++    #[cfg(feature = "poseidon2-outer")]
++    #[test]
++    fn merkle_rejects_a_noncanonical_root() {
++        let mut proof = vec![0xff; 32];
++        proof.extend([0xff; 32]);
++        proof.extend(K(5).to_bytes());
++        let mut transcript = Transcript::new(&proof, Digest([0; 32]), Digest([0; 32]), true);
++        let opened = transcript
++            .next_digest()
++            .and_then(|root| transcript.merkle(root, 1, &[0], 1, 1));
++        assert!(opened.is_err());
++    }
+ }

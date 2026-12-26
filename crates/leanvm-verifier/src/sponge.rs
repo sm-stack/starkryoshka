@@ -1,0 +1,183 @@
+//! Case A: the outer Merkle tree and the Fiat-Shamir sponge over Goldilocks Poseidon2.
+//!
+//! This replaces upstream's Keccak in those two places and nowhere else. It follows
+//! `patches/leanvm-521e2b2-case-a.patch`, except that a digest with a noncanonical lane is an error here.
+
+use crate::field::{E, K};
+use starkryoshka_field::Fp;
+use starkryoshka_transcript::poseidon2::{Poseidon2, decode, encode};
+
+const WIDTH: usize = 16;
+const RATE: usize = 12;
+/// Scalars a permutation absorbs, five lanes each: four of the value and a tag.
+const RATE_SCALARS: usize = 2;
+const DOMAIN_LEAF: u64 = 0x4c45_414e_0000_0001;
+const DOMAIN_NODE: u64 = 0x4c45_414e_0000_0002;
+const DOMAIN_SPONGE: u64 = 0x4c45_414e_0000_0003;
+const DS_OBSERVE: u64 = 1;
+const DS_POW_NONCE: u64 = 4;
+const MASK48: u64 = (1 << 48) - 1;
+const MASK32: u64 = (1 << 32) - 1;
+const MASK16: u64 = (1 << 16) - 1;
+
+/// An outer digest, four canonical lanes.
+pub type OuterDigest = [Fp; 4];
+
+/// Four 48-bit lanes that hold 192 bits.
+#[must_use]
+pub const fn pack(words: [u64; 3]) -> [Fp; 4] {
+    let [c0, c1, c2] = words;
+    [
+        Fp::from_u64(c0 & MASK48),
+        Fp::from_u64((c0 >> 48) | ((c1 & MASK32) << 16)),
+        Fp::from_u64((c1 >> 32) | ((c2 & MASK16) << 32)),
+        Fp::from_u64(c2 >> 16),
+    ]
+}
+
+/// The digest that 32 bytes encode, `None` if a lane is not canonical.
+#[must_use]
+pub fn digest(bytes: &[u8; 32]) -> Option<OuterDigest> {
+    decode(bytes)
+}
+
+/// The words the transcript observes for a digest: those of its encoding.
+#[must_use]
+pub fn digest_words(digest: OuterDigest) -> [u64; 4] {
+    let bytes = encode(digest);
+    core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks().0[i]))
+}
+
+fn feed_forward(state: &[Fp; WIDTH], input: [Fp; 4]) -> OuterDigest {
+    core::array::from_fn(|i| state[i] + input[i])
+}
+
+/// Merkle pair compression.
+#[must_use]
+pub fn hash_pair(left: OuterDigest, right: OuterDigest) -> OuterDigest {
+    let mut state = [Fp::ZERO; WIDTH];
+    state[..4].copy_from_slice(&left);
+    state[4..8].copy_from_slice(&right);
+    state[RATE] = Fp::from_u64(DOMAIN_NODE);
+    Poseidon2::permute(&mut state);
+    feed_forward(&state, left)
+}
+
+/// A leaf of `words`, nine to a permutation. The capacity holds their number.
+#[must_use]
+pub fn hash_leaf(words: &[K]) -> OuterDigest {
+    let mut state = [Fp::ZERO; WIDTH];
+    state[RATE] = Fp::from_u64(DOMAIN_LEAF);
+    state[RATE + 1] = Fp::from_u64(words.len() as u64);
+    let mut input = [Fp::ZERO; 4];
+    for block in words.chunks(9) {
+        state[..RATE].fill(Fp::ZERO);
+        for (lanes, group) in state[..RATE].as_chunks_mut::<4>().0.iter_mut().zip(block.chunks(3)) {
+            *lanes = pack(core::array::from_fn(|i| group.get(i).map_or(0, |word| word.0)));
+        }
+        input.copy_from_slice(&state[..4]);
+        Poseidon2::permute(&mut state);
+    }
+    feed_forward(&state, input)
+}
+
+/// The duplex sponge, in overwrite mode.
+///
+/// A challenge takes six lanes, 32 bits of each. A lane of `p - 1` is skipped: the low bits of the others are uniform.
+#[derive(Clone, Debug)]
+pub struct Sponge {
+    state: [Fp; WIDTH],
+    pending: [E; RATE_SCALARS],
+    n_pending: usize,
+    /// Output lanes already used, `RATE` when none is left.
+    cursor: usize,
+    /// The challenge that a grind's permutation drew.
+    ground: Option<E>,
+}
+
+impl Sponge {
+    /// One permutation of 512 bits, the IV and the public input.
+    #[must_use]
+    pub fn new(iv: [u64; 4], input: [u64; 4]) -> Self {
+        let mut state = [Fp::ZERO; WIDTH];
+        state[..4].copy_from_slice(&pack([iv[0], iv[1], iv[2]]));
+        state[4..8].copy_from_slice(&pack([iv[3], input[0], input[1]]));
+        state[8..12].copy_from_slice(&pack([input[2], input[3], 0]));
+        state[RATE] = Fp::from_u64(DOMAIN_SPONGE);
+        Poseidon2::permute(&mut state);
+        Self {
+            state,
+            pending: [E::ZERO; RATE_SCALARS],
+            n_pending: 0,
+            cursor: 0,
+            ground: None,
+        }
+    }
+
+    fn duplex(&mut self) {
+        self.state[..RATE].fill(Fp::ZERO);
+        let waiting = &self.pending[..self.n_pending];
+        for (lanes, value) in self.state[..RATE].chunks_mut(5).zip(waiting) {
+            lanes[..4].copy_from_slice(&pack([value.c0, value.c1, value.c2]));
+            lanes[4] = Fp::from_u64(DS_OBSERVE);
+        }
+        Poseidon2::permute(&mut self.state);
+        self.n_pending = 0;
+        self.cursor = 0;
+    }
+
+    /// Absorb a scalar. The outputs drawn so far are the last of their permutation.
+    pub fn observe(&mut self, value: E) {
+        self.ground = None;
+        if self.n_pending == RATE_SCALARS {
+            self.duplex();
+        }
+        self.pending[self.n_pending] = value;
+        self.n_pending += 1;
+    }
+
+    fn limb(&mut self) -> u64 {
+        loop {
+            if self.cursor == RATE {
+                self.duplex();
+            }
+            let lane = self.state[self.cursor];
+            self.cursor += 1;
+            if lane != Fp::MINUS_ONE {
+                return lane.as_u64() & MASK32;
+            }
+        }
+    }
+
+    fn squeeze(&mut self) -> E {
+        let mut word = || self.limb() | self.limb() << 32;
+        E::new(word(), word(), word())
+    }
+
+    /// Draw a challenge.
+    pub fn sample(&mut self) -> E {
+        if let Some(challenge) = self.ground.take() {
+            return challenge;
+        }
+        if self.n_pending > 0 {
+            self.duplex();
+        }
+        self.squeeze()
+    }
+
+    /// Absorb a nonce in a block of its own. Returns the lane of the work check, which no challenge uses, and keeps
+    /// the next challenge.
+    pub fn absorb_nonce(&mut self, nonce: E) -> u64 {
+        if self.n_pending > 0 {
+            self.duplex();
+        }
+        self.state[..RATE].fill(Fp::ZERO);
+        self.state[..4].copy_from_slice(&pack([nonce.c0, nonce.c1, nonce.c2]));
+        self.state[4] = Fp::from_u64(DS_POW_NONCE);
+        Poseidon2::permute(&mut self.state);
+        self.cursor = 1;
+        let work = self.state[0].as_u64();
+        self.ground = Some(self.squeeze());
+        work
+    }
+}

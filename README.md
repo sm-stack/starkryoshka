@@ -929,6 +929,34 @@ cargo test --release -p starkryoshka-stage-b-rvm --features prover
 cargo test --release -p starkryoshka-stage-b-rvm --features prover -- --ignored --nocapture
 ```
 
+### The leanVM Case A verifier, native
+
+[`crates/leanvm-verifier`](crates/leanvm-verifier) is a `no_std` port of
+upstream's verifier at `521e2b2`, under upstream's MIT or Apache-2.0
+license. It checks a whole aggregate: the statement hash of the claims, the
+execution proof and the claim on the guest program that the guest defers.
+`AggregateProof::reduce` returns the two remaining claims on the program
+instead of evaluating them. A fixed opening will discharge them in the RVM.
+
+The fixtures are a real upstream proof (161,136 bytes: four leanXMSS
+signatures, one leanSPHINCS signature, one blob, rate 2^-4), its claims and
+the guest program, 444,389 instructions in 758 KB. The port computes the
+same Fiat–Shamir IV as upstream from the 64 MB program. It rejects every
+tested change to the proof, the claims, the program and the deferred claim.
+To export the fixtures again, apply the patch to a leanVM checkout, copy
+[`export_case_a_golden.rs`](patches/export_case_a_golden.rs) to
+`crates/lean_vm/examples` and run it with `--features poseidon2-outer`.
+
+> **Fixed: the first Case A patch was unsound.** It hashed every Merkle pair
+> with a noncanonical digest to `[0xff; 32]`, which is noncanonical too. A
+> proof with that value as a root could open any row. Upstream's Keccak tree
+> is not affected. The patch now refuses such a root, with a test, and the
+> port rejects every noncanonical digest. Honest proofs do not change.
+
+```sh
+cargo test --release -p starkryoshka-leanvm-verifier --all-features
+```
+
 ### Open questions
 
 - **Binding the fixed program without hashing it.** Stage B rows do not
@@ -940,10 +968,8 @@ cargo test --release -p starkryoshka-stage-b-rvm --features prover -- --ignored 
   new contracts. The estimate for the two-tree core was about 4.9–5.4M Osaka
   gas: the native RVM constraint evaluation, the claim functional and about
   41 KB of calldata. Not measured; not started.
-- **leanVM.** The leanVM Stage A wrapper is vacuous (see Phase 2). A sound
-  bridge runs the leanVM verifier as an adapter program, and that does
-  not fit yet:
-  - exact GF(2^64) carries need 2^18.33 rows, more than n24;
-  - 30.5k committed nodes press the 2^15-cell memory.
-  A GF(2) chip in the RVM AIR or a Goldilocks-native leanVM PCS would fix
-  it. Either changes the core key and needs approval.
+- **leanVM in the RVM.** The leanVM Stage A wrapper is vacuous (see Phase
+  2). The sound bridge runs the verifier above as an adapter program. Exact
+  GF(2^64) carries need 2^18.33 rows, more than n24, and 30.5k committed
+  nodes press the 2^15-cell memory. The next step is an n25 adapter with
+  17-bit addresses and a GF(2) chip that the core machine does not have.
