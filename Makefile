@@ -85,7 +85,8 @@ stage-b-rvm-check:
 	$(PYTHON) scripts/stage_b_rvm.py forge
 
 # The expensive half, not part of `ci`: `tarn build` (layout search and kernel
-# proofs), `tarn audit` and `tarn export --sol` into tarn/stage-b-rvm/.tarn/out.
+# proofs), `tarn verify` and `tarn audit`, then the bundle is pinned in
+# tarn/stage-b-rvm/contracts/src/generated.
 stage-b-rvm-tarn:
 	$(PYTHON) scripts/stage_b_rvm.py build
 
