@@ -783,6 +783,16 @@ VM-internal Keccak-256 execution untouched.
   `128.66b` 3-way), `leanvm_r17_n22` (`129.32b` / `128.62b`), `leanvm_r18_n23`
   (`129.44b` / `128.69b`), and `leanvm_r19_n24` (`129.43b` / `128.69b`).
 
+> **Warning: this Stage A relation is vacuous.** Its 12 constraints only
+> say that the 16 query cells of each row lie in the `U16` or `TRIPLE5`
+> tables. The carry identity of the chip is checked by the trace compiler
+> at a fixed `tau`, not by the verifier. The Poseidon2 permutations of the
+> `leanVM` proof are not in the AIR, and no cell is bound to the public
+> inputs. [`leanvm_vacuous`](crates/wrapper-core/tests/leanvm_vacuous.rs)
+> proves an arbitrary statement from an all-padding trace. The 128-bit
+> figures above are the soundness of the WHIR opening of that relation,
+> not of a `leanVM` verification. Phase 3 does not wrap this proof.
+
 Run the fast Stage A end-to-end test or compile an exported real upstream
 `leanVM` trace (`.context/tmp/leanvm_real_case_a_trace.bin`):
 

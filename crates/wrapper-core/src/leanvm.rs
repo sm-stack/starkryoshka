@@ -7,6 +7,17 @@
 //! commitments, runs a degree-3 eq-factored Zerocheck with linear closed-form `DirectEval`
 //! MLEs for `U16` and `TRIPLE5` (zero setup trees), and authenticates all `51` openings
 //! (including shifted `next_sum`) with two direct WHIR proofs.
+//!
+//! # Not a `leanVM` verifier
+//!
+//! The constraints only range-check the query cells against the two
+//! tables. The carry identities of the binary-field chip are evaluated by
+//! the trace compiler at a fixed `tau`, never by this verifier. The
+//! Poseidon2 permutations of the `leanVM` proof are not constrained, and no
+//! cell is tied to the public inputs. An all-padding trace therefore proves
+//! any statement (`tests/leanvm_vacuous.rs`). Treat an accepting proof as
+//! evidence of nothing about a `leanVM` execution, and never wrap it in a
+//! recursion layer.
 
 use super::{PublicInputs, WhirParams, WrapMode, ZkVmId, mini::Error};
 use starkryoshka_circuit_dsl::{
