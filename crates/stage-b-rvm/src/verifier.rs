@@ -9,7 +9,7 @@
     reason = "protocol notation: publics, transcript, point"
 )]
 use crate::{
-    DEGREE, Error, PRODUCTION, Publics, ROUNDS, Result,
+    DEGREE, Error, MAX_BYTES, PRODUCTION, Publics, ROUNDS, Result,
     air::{self, Consts},
     claims::{self, Pattern, Sink},
     layout::{COLS, NEXT, OPENINGS, ROW_LOG, SHIFT},
@@ -160,12 +160,20 @@ impl Kernel {
 }
 
 /// Verify the outer proof for the core machine at the [`PRODUCTION`]
-/// schedule and return the published RVM values.
+/// schedule and return the published RVM values. A proof of
+/// [`MAX_BYTES`] bytes or more is refused before it is read, as L1 refuses
+/// it.
 ///
 /// # Errors
-/// Rejects invalid public inputs, a failed native replay, zerocheck, claims
-/// or opening.
+/// Rejects a proof that is too long, invalid public inputs, a failed native
+/// replay, zerocheck, claims or opening.
 pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<Publics> {
+    if bytes.len() >= MAX_BYTES {
+        return Err(Error::ProofTooLarge {
+            len: bytes.len(),
+            max: MAX_BYTES,
+        });
+    }
     verify_with(&PRODUCTION, public, bytes)
 }
 

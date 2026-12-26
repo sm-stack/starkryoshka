@@ -600,5 +600,94 @@ fn pipeline_from_a_dedicated_air() -> Result {
     assert!(proved.bytes.len() < MAX_BYTES);
     assert_eq!(verify(outer, &proved.bytes)?, proved.publics);
     assert_eq!(outer.public_values_hash, public.public_values_hash);
+    if let Some(path) = std::env::var_os("STAGE_B_RVM_COUNTER_OUTPUT") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::write(path.with_extension("bin"), &proved.bytes)?;
+        std::fs::write(path.with_extension("statement"), statement_bytes(outer))?;
+    }
+    Ok(())
+}
+
+/// A statement as 65 bytes: the zkVM, the program key and the public values
+/// hash.
+fn statement_bytes(p: PublicInputs) -> Vec<u8> {
+    let mut out = vec![p.zkvm_id as u8];
+    out.extend(p.program_vkey);
+    out.extend(p.public_values_hash);
+    out
+}
+
+fn own_fixture(name: &str) -> Result<Vec<u8>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(name);
+    Ok(std::fs::read(path)?)
+}
+
+fn statement_of(b: &[u8]) -> Result<PublicInputs> {
+    if b.len() != 65 || b[0] != ZkVmId::LeanVm as u8 {
+        return Err("statement fixture".into());
+    }
+    Ok(PublicInputs {
+        zkvm_id: ZkVmId::LeanVm,
+        program_vkey: b[1..33].try_into()?,
+        public_values_hash: b[33..].try_into()?,
+    })
+}
+
+/// The checked-in production proofs, which L1 must accept as well: the
+/// generic chain (`production.bin`, 39,360 bytes) and the dedicated
+/// `Counter` chain (`counter.bin`, 39,776 bytes). Regenerate them with the
+/// ignored `production` and `pipeline_from_a_dedicated_air` tests and
+/// `STAGE_B_RVM_OUTPUT` / `STAGE_B_RVM_COUNTER_OUTPUT`.
+#[test]
+fn the_production_fixtures_verify() -> Result {
+    for (name, len) in [("production", 39_360), ("counter", 39_776)] {
+        let proof = own_fixture(&format!("{name}.bin"))?;
+        let public = statement_of(&own_fixture(&format!("{name}.statement"))?)?;
+        assert_eq!(proof.len(), len);
+        verify(public, &proof)?;
+        let mut other = public;
+        other.public_values_hash[31] ^= 1;
+        assert!(verify(other, &proof).is_err());
+    }
+    Ok(())
+}
+
+/// The public verifier refuses 40,000 bytes before reading them and reads
+/// 39,999: a valid proof padded to that length fails as trailing bytes.
+#[test]
+fn the_verifier_bounds_the_length() -> Result {
+    let proof = own_fixture("production.bin")?;
+    let public = statement_of(&own_fixture("production.statement")?)?;
+    for len in [MAX_BYTES - 1, MAX_BYTES, MAX_BYTES + 1] {
+        let mut padded = proof.clone();
+        padded.resize(len, 0);
+        let got = verify(public, &padded);
+        if len < MAX_BYTES {
+            // Trailing bytes after the opening.
+            assert_eq!(
+                got.err(),
+                Some(Error::Beep(starkryoshka_beep::Error::Encoding))
+            );
+        } else {
+            assert_eq!(
+                got.err(),
+                Some(Error::ProofTooLarge {
+                    len,
+                    max: MAX_BYTES
+                })
+            );
+        }
+    }
+    // Any 40,000 bytes are refused for their length alone.
+    let junk = vec![0xa5; MAX_BYTES];
+    assert_eq!(
+        verify(public, &junk).err(),
+        Some(Error::ProofTooLarge {
+            len: MAX_BYTES,
+            max: MAX_BYTES
+        })
+    );
     Ok(())
 }

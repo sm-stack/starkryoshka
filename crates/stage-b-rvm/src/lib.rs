@@ -75,11 +75,12 @@ pub const PRODUCTION: starkryoshka_beep::Params = starkryoshka_beep::Params {
     work: [29, 21],
 };
 
-/// Exclusive bound on the length of a proof that the prover returns.
-/// Openings vary in length, so it searches nonces for a short one
-/// (`beep::Committed::open_within`), and then fails with
-/// [`Error::ProofTooLarge`] rather than return a longer proof. The verifier
-/// does not depend on it.
+/// Exclusive bound on the length of a proof, for the prover and the public
+/// verifier alike. Openings vary in length, so the prover searches nonces
+/// for a short one (`beep::Committed::open_within`), and then fails with
+/// [`Error::ProofTooLarge`] rather than return a longer proof. The public
+/// [`verify`] refuses a proof of this length or more before reading it, as
+/// L1 does.
 pub const MAX_BYTES: usize = 40_000;
 
 /// Failures of the outer proof.
