@@ -74,13 +74,20 @@ forge-lint:
 
 ci: tarn-check stage-b-rvm-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
 
-.PHONY: tarn-ship tarn-check tarn-osaka qualify stage-b-rvm-check
+.PHONY: tarn-ship tarn-check tarn-osaka qualify stage-b-rvm-check stage-b-rvm-tarn
 
-# tarn/stage-b-rvm: the kernel-checked (6, 5) Stage B soundness (axioms checked)
-# and its Foundry suite (registry, Poseidon2, differential vectors).
+# tarn/stage-b-rvm: the kernel-checked (6, 5) Stage B soundness (axioms checked),
+# `tarn check` of the verifier sources (elaboration only, with the pinned tarn
+# CLI) and the Foundry suite (registry, Poseidon2, differential vectors).
 stage-b-rvm-check:
 	$(PYTHON) scripts/stage_b_rvm.py lean
+	$(PYTHON) scripts/stage_b_rvm.py check
 	$(PYTHON) scripts/stage_b_rvm.py forge
+
+# The expensive half, not part of `ci`: `tarn build` (layout search and kernel
+# proofs), `tarn audit` and `tarn export --sol` into tarn/stage-b-rvm/.tarn/out.
+stage-b-rvm-tarn:
+	$(PYTHON) scripts/stage_b_rvm.py build
 
 # Production qualification: the ignored production Stage B proof and the two
 # full pipelines (shrink -> core -> Stage B; dedicated n24 -> n20 -> core ->
