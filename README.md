@@ -818,8 +818,9 @@ BEEP commits the 2^18 table as 64 round-0 rows of the same 4,096
 coefficients, with six round-0 folds. The second round is unchanged. Both
 codes are the n17 codes, so the kernel-checked Dual-LP list bound
 applies. The frozen Lean `Shape` has one fold count, so the (6, 5) instance
-is computed by [`soundcalc`](soundcalc/soundcalc_wrapper/stage_b_rvm.py)
-and is not kernel-checked. The n17 BEEP vectors still reproduce byte for
+has its own kernel-checked theorem in `tarn/stage-b-rvm/soundness`
+(`beep_stage_b_rvm_sound`), about the abstract game. The figures come from
+[`soundcalc`](soundcalc/soundcalc_wrapper/stage_b_rvm.py). The n17 BEEP vectors still reproduce byte for
 byte.
 
 The table has its own schedule, `stage_b_rvm::PRODUCTION`: 13 round-0
@@ -838,7 +839,7 @@ length varies from proof to proof.
 | Peak RSS | 0.66 GB | 0.66 GB | 0.67 GB |
 | Verify, Rust | 1.2 ms | 1.2 ms | 1.4 ms |
 | Claim functional degree | 5,277 | 4,726 | 4,903 |
-| Stage B bits (conditional, see above) | 128.828 | 129.086 | 129.086 |
+| Stage B bits | 128.828 | 129.086 | 129.086 |
 | Wrapper n24 + n20 + n19 + Stage B bits | 128.583 | 128.797 | 128.813 |
 | Wrapper plus an assumed 130-bit inner proof | 128.124 | 128.276 | 128.287 |
 
@@ -846,8 +847,7 @@ The wrapper bits are what this repository computes. An inner zkVM proof
 adds its own error: `make soundcalc` reports the wrapper alone, and
 `python -m soundcalc_wrapper --inner-bits N` adds an inner proof of `N`
 bits. A 128-bit inner proof gives less than 128 bits in total. The Stage B
-term stays conditional until `tarn/stage-b-rvm` checks the (6, 5) shape in
-the kernel.
+term is kernel-checked for the (6, 5) shape in `tarn/stage-b-rvm/soundness`.
 
 The one-tree time is one run on a busy machine, and nearly all of it is the
 29-bit nonce search. This proof's nonce is 1.20 × 10^9, 2.2 times the
@@ -959,10 +959,14 @@ cargo test --release -p starkryoshka-leanvm-verifier --all-features
   and Stage B pays only for the core's verifier.
 - **Stage B n17 for the RVM core.** No schedule fits. The transcript alone
   is 963 rows, and any one-tree schedule needs more than 2,048 in total.
-- **L1.** The verifier needs a separate `tarn/stage-b-rvm` package and
-  new contracts. The estimate for the two-tree core was about 4.9–5.4M Osaka
-  gas: the native RVM constraint evaluation, the claim functional and about
-  41 KB of calldata. Not measured; not started.
+- **L1 gas.** The verifier in [`tarn/stage-b-rvm`](tarn/stage-b-rvm) costs
+  8,179,683 gas as an Osaka transaction on the production proof (7,529,731
+  execution, 628,952 calldata). The target was 7M and the old estimate
+  4.9–5.4M. The breakdown is in
+  [`docs/l1-backbone-interface.md`](docs/l1-backbone-interface.md#i-8-l1-verifier).
+- **L1 refinement.** The bytecode is proved to compute its Lean source. That
+  the source implements `BeepRvm.accept`, the verifier of the soundness
+  theorem, is tested (both proofs, 104 mutations) but not proved.
 - **leanVM in the RVM.** Track 2 replaces the generic n25 adapter plan by a
   dedicated leanVM AIR that the RVM shrink layer verifies. Its counted
   sizing is in

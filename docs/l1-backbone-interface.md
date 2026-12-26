@@ -17,7 +17,7 @@ added: new zkVMs only add registry entries (I-5). Changing I-1 to I-6 needs
 a new L1 deployment. `tarn/stage-b/` and `contracts/` are not affected; they
 predate this backbone. The I-5 registry contract is in
 `tarn/stage-b-rvm/contracts/src/ProgramChainRegistry.sol`; the Tarn port of
-`stage_b_rvm::verify` that it calls is not written yet.
+`stage_b_rvm::verify` that it calls is in I-8.
 
 ## I-1 Statement
 
@@ -248,6 +248,84 @@ words. L1 reduces the same way. Two notes:
 One helper, `proof::lanes`, computes the words for the prover, the
 verifier and the registry (`registry::lanes` re-exports it), and
 `proof::canonical` is the canonical form.
+
+## I-8 L1 verifier
+
+`tarn/stage-b-rvm` is `stage_b_rvm::verify` for `Key::CORE_SHRINK` and
+`PRODUCTION` in Lean, compiled to EVM by the pinned Tarn (`7dfdba8`): one
+main contract and seven satellites at CREATE2 addresses that it calls with
+`STATICCALL`. The registry calls `verify(bytes)` with
+`uint256(zkvm_id) || V || public_values_hash || proof`.
+
+| Item | Value |
+|---|---|
+| `coreHash`, the code hash of the main contract | `0x46b52fea5e1172e8e9a65a11ed5f759427b9cb8425e05ed4ef73bcc4e3bb251b` |
+| Runtime: main, largest satellite, all eight contracts | 23,848 B, 22,534 B, 153,905 B (EIP-170 limit 24,576 B each) |
+| Largest creation code | 24,307 B (EIP-3860 limit 49,152 B) |
+| Sizes, code hashes and addresses of every contract | `contracts/src/generated/manifest.json` |
+
+`ProgramChainRegistry` pins `coreHash`. The hash covers the satellite
+addresses, but not whether a satellite is deployed: a call to an empty
+account succeeds. A deployment must therefore check `stageBRvmCoreReady`
+(`StageBRvmCoreHash.sol`), which compares the code hash of all eight
+contracts. No contract has a reachable `DELEGATECALL`, `SELFDESTRUCT` or
+other state-changing opcode, so one check is final.
+
+What is proved and what is tested:
+
+- **Proved in the Lean kernel** (`tarn build`, `tarn audit`; axioms `propext`
+  and `Quot.sound`): the deployed bytecode computes the Lean function
+  `StageBRvm.run` on every calldata, given that the satellites hold their
+  pinned code.
+- **Tested, not proved:** `StageBRvm.run` agrees with the Rust verifier. The
+  Lean sources reproduce its intermediate values on both production proofs
+  (`scripts/stage_b_rvm.py replay`). Rust, the Lean sources
+  (`scripts/stage_b_rvm.py parity`) and the EVM (`StageBRvmE2E.t.sol`) all
+  refuse the same 104 mutations.
+- **Not done:** a Lean refinement from the bytecode, or from `StageBRvm.run`,
+  to `BeepRvm.accept`. The soundness theorem of I-4 is about the abstract
+  game, so the two are not connected by a proof. This is a separate future
+  checkpoint.
+
+### Gas
+
+Osaka rules, `StageBRvmE2E.t.sol`, optimized build, every account cold:
+
+| | `production.bin` | `counter.bin` |
+|---|---:|---:|
+| Proof | 39,360 B | 39,776 B |
+| Calldata of `registry.verify` | 39,524 B | 39,940 B |
+| Execution, `registry.verify` | 7,529,731 | 7,522,822 |
+| Calldata gas | 628,952 | 635,764 |
+| Base | 21,000 | 21,000 |
+| **Transaction** | **8,179,683** | **8,179,586** |
+| EIP-7623 floor (not binding) | 1,593,380 | 1,610,410 |
+| Margin to the 2^24 transaction limit | 8,597,533 | 8,597,630 |
+
+**This misses the target of 7M gas by about 1.18M.** The core's execution on
+`production.bin`, by stage:
+
+| Stage | Gas |
+|---|---:|
+| Transcript, publics and the DEEP rows | 194,772 |
+| RVM replay: the bus and the constraint polynomial (2 satellites) | 1,461,287 |
+| Stage B constraint evaluation (2 satellites) | 1,416,725 |
+| Claimed value of the opening, and the copy of the proof to memory | 500,998 |
+| BEEP opening (1 satellite) | 981,183 |
+| Final checks of the opening | 690,243 |
+| Claim functional (2 satellites) | 2,221,526 |
+| Rest of the main contract | 25,511 |
+
+The replay, the constraints, the claimed value and the functional run on a
+generated register machine: about 9,400 products in the cubic extension at
+about 440 gas each. Fusing pairs of products and giving scalings by base
+elements an operation of their own was estimated to save about 0.3M, so it
+would not reach the target and was left out. Reaching it takes fewer
+products, that is, a smaller claim functional or constraint system.
+
+Other costs: deployment of the eight contracts 31,858,888 gas (execution
+only, in eight creations), `register` 548,725 at depth 2 and 784,979 at
+depth 3 as a cold call.
 
 ## Freeze manifest v1
 
