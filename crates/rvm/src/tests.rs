@@ -77,7 +77,7 @@ fn opening(leaf: Vec<Ef>, index: u64, levels: usize) -> (Opening, Digest) {
 /// A circuit with every kind of row.
 fn sample() -> Circuit {
     const LEVELS: usize = 9;
-    let mut c = Circuit::new(ok(public_words(statement())));
+    let mut c = Circuit::new(public_words(statement()));
     let head = c.absorb(&[ext(1), ext(2), ext(3), ext(4), ext(5)]);
     let draws: Vec<Var> = (0..6).map(|_| c.draw()).collect();
     let x = c.fma(draws[0], draws[1], head);
@@ -140,7 +140,7 @@ fn insecure_key(f: &Finished) -> Key {
     }
 }
 fn relation(t: &Trace, public: PublicInputs) -> Relation<Ef> {
-    relation_for(t, &ok(public_words(public)))
+    relation_for(t, &public_words(public))
 }
 fn relation_for(t: &Trace, public: &[Fp; PUBLIC_WORDS]) -> Relation<Ef> {
     some(Relation::new(
@@ -1113,7 +1113,7 @@ fn recursion_end_to_end() {
         let (key, outer, next) = wrap(policy, &proof);
         // The program does not depend on the proof.
         assert_eq!(shrink_key(policy, &inner), Ok(key));
-        assert_eq!(outer_statement(&inner, public), Ok(outer));
+        assert_eq!(outer_statement(&inner, public), outer);
         assert_ne!(outer.program_vkey, public.program_vkey);
         (inner, public, trace) = (key, outer, next);
     }
@@ -1232,7 +1232,7 @@ fn shrink_passes_the_statement_on() {
     for word in 0..PUBLIC_WORDS {
         let mut reader = ProofReader::new(&bytes);
         let (outer, mut circuit) = ok(shrink(&key, statement(), &mut reader));
-        let mut words = ok(public_words(outer));
+        let mut words = public_words(outer);
         words[word] += Fp::ONE;
         circuit.fixed[PUBLIC_CELL + word] = Ef::from_base(words[word]);
         let t = some(circuit.finish(8)).trace();
@@ -1252,7 +1252,7 @@ fn missing_work_is_rejected() {
     let key = insecure_key(&f);
     let bytes = ok(prove(&key, statement(), &f.trace()));
     let schedule = ok(key.policy.schedule());
-    let words = ok(public_words(statement()));
+    let words = public_words(statement());
     let failing = |bits: &[u8]| {
         let schedule = WhirParams {
             grinding_bits_queries: bits,
@@ -1453,7 +1453,7 @@ fn production_chain_verifies() {
 fn core_shrink_production_proof() {
     let inner = Proof {
         key: ok(shrink_key(Policy::SHRINK_N20, &adapter_key())),
-        public: ok(outer_statement(&adapter_key(), statement())),
+        public: outer_statement(&adapter_key(), statement()),
         bytes: ok(std::fs::read(fixture(FIXTURES[1]))),
     };
     let (key, public, trace) = wrap(Policy::CORE_SHRINK_N19, &inner);
@@ -1468,8 +1468,8 @@ fn core_shrink_production_proof() {
 #[test]
 fn chain_statement_fixtures() {
     let machine = ok(shrink_key(Policy::SHRINK_N20, &adapter_key()));
-    let shrunk = ok(outer_statement(&adapter_key(), statement()));
-    let core = ok(outer_statement(&machine, shrunk));
+    let shrunk = outer_statement(&adapter_key(), statement());
+    let core = outer_statement(&machine, shrunk);
     let encode_statement = |p: PublicInputs| {
         let mut bytes = std::vec![p.zkvm_id as u8];
         bytes.extend(p.program_vkey);
@@ -1566,7 +1566,7 @@ fn measure_schedules() {
         } else {
             Layout::SHRINK_N20
         };
-        let words = ok(public_words(statement()));
+        let words = public_words(statement());
         let mut c = Circuit::new(words);
         crate::recursion::verify(
             &mut c,

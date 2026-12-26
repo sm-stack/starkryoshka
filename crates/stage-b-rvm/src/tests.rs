@@ -1,5 +1,5 @@
 use crate::{
-    Error, PRODUCTION, Publics, Q, Witness,
+    Error, MAX_BYTES, PRODUCTION, Publics, Q, Witness,
     air::{self, Consts},
     build,
     claims::{self, Pattern, Sink},
@@ -8,9 +8,9 @@ use crate::{
         NP, NT, PRODUCT, RHO, ROWS, SHIFT, USED, ZEROCHECK, block, layer_row, nodes, round, sel,
         selectors, slot,
     },
-    native, prove,
+    native, prove, prove_within,
     script::{Positions, RATE},
-    select, verify,
+    select, verify, verify_with,
 };
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::Params;
@@ -110,7 +110,7 @@ impl Sink for Check<'_> {
 }
 
 fn failed_claims(table: &[Fp], public: PublicInputs, p: &Publics) -> Result<Vec<usize>> {
-    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public)?, p)?;
+    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public), p)?;
     let mut c = Check {
         table,
         acc: Ef::ZERO,
@@ -246,7 +246,7 @@ fn the_lookup_argument_is_bound() -> Result {
         touched: Vec::new(),
         bound: vec![false; crate::layout::SIZE],
     };
-    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public)?, &w.publics)?;
+    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public), &w.publics)?;
     let pos = Positions::new();
     claims::emit(&pos, &replay, &w.publics, Ef::ONE, Ef::TWO, &mut weighed);
     let mut t = w.table;
@@ -264,20 +264,20 @@ fn the_lookup_argument_is_bound() -> Result {
 }
 
 fn check_rejections(params: &Params, public: PublicInputs, proof: &[u8]) {
-    assert!(verify(params, public, proof).is_ok());
+    assert!(verify_with(params, public, proof).is_ok());
     let mut changed = public;
     changed.program_vkey[31] ^= 1;
-    assert!(verify(params, changed, proof).is_err());
+    assert!(verify_with(params, changed, proof).is_err());
     changed = public;
     changed.public_values_hash[0] ^= 1;
-    assert!(verify(params, changed, proof).is_err());
+    assert!(verify_with(params, changed, proof).is_err());
     changed = public;
     changed.zkvm_id = ZkVmId::Sp1;
-    assert!(verify(params, changed, proof).is_err());
-    assert!(verify(params, public, &proof[..proof.len() - 1]).is_err());
+    assert!(verify_with(params, changed, proof).is_err());
+    assert!(verify_with(params, public, &proof[..proof.len() - 1]).is_err());
     let mut long = proof.to_vec();
     long.push(0);
-    assert!(verify(params, public, &long).is_err());
+    assert!(verify_with(params, public, &long).is_err());
     let mut bad = proof.to_vec();
     // Root, roots and values of the publics, row answers, zerocheck,
     // openings and the BEEP body.
@@ -296,7 +296,7 @@ fn check_rejections(params: &Params, public: PublicInputs, proof: &[u8]) {
     ] {
         bad[i] ^= 1;
         assert!(
-            verify(params, public, &bad).is_err(),
+            verify_with(params, public, &bad).is_err(),
             "accepted flip at {i}"
         );
         bad[i] ^= 1;
@@ -315,11 +315,37 @@ fn fast_round_trip_and_rejections() -> Result {
         now.elapsed()
     );
     assert_eq!(
-        verify(&Params::TEST, public, &proved.bytes)?,
+        verify_with(&Params::TEST, public, &proved.bytes)?,
         proved.publics
     );
     check_rejections(&Params::TEST, public, &proved.bytes);
-    assert!(verify(&PRODUCTION, public, &proved.bytes).is_err());
+    assert!(verify(public, &proved.bytes).is_err());
+    Ok(())
+}
+
+/// The length bound is exclusive and the prover refuses to exceed it.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
+fn proof_length_bound() -> Result {
+    let (public, proof) = core()?;
+    let key = Key::CORE_SHRINK;
+    let free = prove_within(Params::TEST, &key, public, &proof, usize::MAX)?;
+    let len = free.bytes.len();
+    assert!(len < MAX_BYTES);
+    // The first nonce already meets a target of `len`, so the proof is the
+    // same, one byte under the bound.
+    let tight = prove_within(Params::TEST, &key, public, &proof, len + 1)?;
+    assert_eq!(tight.bytes, free.bytes);
+    // No nonce gives an opening shorter than the publics.
+    let max = 4_000;
+    match prove_within(Params::TEST, &key, public, &proof, max) {
+        Err(Error::ProofTooLarge { len: got, max: m }) => {
+            assert_eq!(m, max);
+            assert!(got >= max && got <= len);
+        }
+        Err(e) => return Err(format!("expected ProofTooLarge, got {e:?}").into()),
+        Ok(p) => return Err(format!("a proof of {} bytes passed", p.bytes.len()).into()),
+    }
     Ok(())
 }
 
@@ -351,9 +377,9 @@ fn production() -> Result {
         proved.bytes.len(),
         now.elapsed()
     );
-    assert!(proved.bytes.len() < 40_000);
+    assert!(proved.bytes.len() < MAX_BYTES);
     let now = std::time::Instant::now();
-    verify(&PRODUCTION, public, &proved.bytes)?;
+    verify(public, &proved.bytes)?;
     std::println!("verified in {:?}", now.elapsed());
     if let Some(path) = std::env::var_os("STAGE_B_RVM_OUTPUT") {
         std::fs::write(path, &proved.bytes)?;
@@ -441,7 +467,7 @@ fn functional_degree_is_pinned() -> Result {
         fn value(&mut self, _: Ef) {}
     }
     let (public, w) = witness()?;
-    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public)?, &w.publics)?;
+    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public), &w.publics)?;
     let used = claims::emit(
         &Positions::new(),
         &replay,
@@ -509,7 +535,8 @@ fn pipeline_from_the_shrink_proof() -> Result {
         proved.bytes.len(),
         now.elapsed()
     );
-    let publics = verify(&PRODUCTION, outer, &proved.bytes)?;
+    assert!(proved.bytes.len() < MAX_BYTES);
+    let publics = verify(outer, &proved.bytes)?;
     // The outer statement carries the adapter's zkVM and output through.
     assert_eq!(outer.zkvm_id, ZkVmId::LeanVm);
     assert_eq!(outer.public_values_hash, public.public_values_hash);

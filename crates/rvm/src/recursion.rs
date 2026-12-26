@@ -467,27 +467,25 @@ fn whir(
 
 /// Statement of the proof that verifies a proof for `key`. Its program key
 /// commits to the program of `key` and to the inner program key.
-///
-/// # Errors
-/// Rejects noncanonical digests.
-pub fn outer_statement(key: &Key, public: PublicInputs) -> Result<PublicInputs, RvmError> {
-    let words = public_words(public)?;
+#[must_use]
+pub fn outer_statement(key: &Key, public: PublicInputs) -> PublicInputs {
+    let words = public_words(public);
     let mut cells = [Ef::ZERO; 8];
     let digests = key.program.iter().chain(&words[1..5]);
     for (cell, &lane) in cells.iter_mut().zip(digests) {
         *cell = Ef::from_base(lane);
     }
-    Ok(PublicInputs {
+    PublicInputs {
         program_vkey: encode(leaf_digest(&cells)),
         ..public
-    })
+    }
 }
 
 /// The shrink program: verify one proof for `key` and pass its statement on.
 /// Returns the outer statement and the circuit.
 ///
 /// # Errors
-/// Rejects an invalid key or statement and one-tree machines.
+/// Rejects an invalid key and one-tree machines.
 pub fn shrink(
     key: &Key,
     public: PublicInputs,
@@ -496,11 +494,11 @@ pub fn shrink(
     if key.policy.one_tree() {
         return Err(RvmError::Statement);
     }
-    let outer = outer_statement(key, public)?;
-    let mut circuit = Circuit::new(public_words(outer)?);
+    let outer = outer_statement(key, public);
+    let mut circuit = Circuit::new(public_words(outer));
     let c = &mut circuit;
     let schedule = key.policy.schedule()?;
-    let statement = (key.program, public_words(public)?);
+    let statement = (key.program, public_words(public));
     let inner = verify(
         c,
         key.layout,

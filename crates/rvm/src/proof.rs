@@ -263,21 +263,20 @@ impl Key {
     }
 }
 
-/// Decode the public statement.
-///
-/// # Errors
-/// Rejects noncanonical digests.
-pub fn public_words(public: PublicInputs) -> Result<[Fp; PUBLIC_WORDS]> {
+/// The public words of a statement: the zkVM identifier, then the two
+/// digests as four lanes each. A lane is eight big-endian bytes, the same
+/// layout as [`encode`](starkryoshka_transcript::poseidon2::encode), reduced modulo `p`, so every byte string has words.
+/// An outer verifier (the L1 contract) reduces the same way.
+#[must_use]
+pub fn public_words(public: PublicInputs) -> [Fp; PUBLIC_WORDS] {
     let mut out = [Fp::from_u64(public.zkvm_id as u64); PUBLIC_WORDS];
-    for (words, bytes) in out[1..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip([public.program_vkey, public.public_values_hash])
-    {
-        *words = decode(&bytes).ok_or(RvmError::Statement)?;
+    let mut bytes = [0; 64];
+    bytes[..32].copy_from_slice(&public.program_vkey);
+    bytes[32..].copy_from_slice(&public.public_values_hash);
+    for (word, lane) in out[1..].iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *word = Fp::from_u64(u64::from_be_bytes(*lane));
     }
-    Ok(out)
+    out
 }
 
 fn start(key: &Key, public: &[Fp; PUBLIC_WORDS]) -> Result<StageATranscript> {
@@ -426,7 +425,7 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
         return verify_one_tree(key, public, proof);
     }
     let schedule = key.policy.schedule()?;
-    let public = public_words(public)?;
+    let public = public_words(public);
     let mut input = Reader(proof);
     let mut t = start(key, &public)?;
     let (main_root, main_first) = (input.digest()?, input.base()?);
@@ -494,7 +493,7 @@ fn one_tree_row(main: &[Ef; MAIN_OPENINGS]) -> Row<Ef> {
 /// [`verify`] for a machine without an `aux` table.
 fn verify_one_tree(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
     let schedule = key.policy.schedule()?;
-    let public = public_words(public)?;
+    let public = public_words(public);
     let mut input = Reader(proof);
     let mut t = start(key, &public)?;
     let (root, first) = (input.digest()?, input.base()?);
@@ -826,7 +825,7 @@ mod prover {
         honest: bool,
     ) -> Result<Vec<u8>> {
         let schedule = key.policy.schedule()?;
-        let public = public_words(public)?;
+        let public = public_words(public);
         let l = &key.layout;
         if honest && (trace.layout, trace.program) != (key.layout, key.program)
             || trace.main.len() != COLS << l.row_log
@@ -1008,6 +1007,31 @@ mod tests {
             assert!(policy.schedule().is_ok_and(|p| p.validate().is_ok()));
         }
         assert!(Policy::insecure_test_only(19).schedule().is_err());
+    }
+
+    #[test]
+    fn statement_lanes_are_reduced_modulo_p() {
+        use starkryoshka_adapter_common::ZkVmId;
+        use starkryoshka_transcript::poseidon2::encode;
+        let words = [1, 2, 3, 4].map(Fp::from_u64);
+        let canonical = PublicInputs {
+            zkvm_id: ZkVmId::LeanVm,
+            program_vkey: encode(words),
+            public_values_hash: encode(words),
+        };
+        let out = public_words(canonical);
+        assert_eq!(out[0], Fp::from_u64(ZkVmId::LeanVm as u64));
+        assert_eq!(out[1..5], words);
+        assert_eq!(out[5..], words);
+        // A lane at or above `p` reduces: `p + 1` is one, all ones is
+        // `2^64 - 1 - p = 2^32 - 2`.
+        let mut high = canonical;
+        high.program_vkey[..8].copy_from_slice(&(starkryoshka_field::MODULUS + 1).to_be_bytes());
+        high.public_values_hash[24..].fill(0xff);
+        let out = public_words(high);
+        assert_eq!(out[1], Fp::ONE);
+        assert_eq!(out[8], Fp::from_u64((1 << 32) - 2));
+        assert_eq!(public_words(high)[2..8], public_words(canonical)[2..8]);
     }
 
     #[test]

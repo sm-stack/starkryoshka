@@ -205,8 +205,37 @@ fn open<H: Hasher, T: starkryoshka_field::Element>(
     Ok(drawn)
 }
 
-/// Nonces of the last round that [`Committed::open_within`] tries.
+/// Nonces of the last round that [`Committed::open_within`] tries for one
+/// nonce of round 0.
 pub const ATTEMPTS: usize = 64;
+/// Nonces of round 0 that [`Committed::open_within`] tries if no nonce of the
+/// last round meets the target.
+pub const ATTEMPTS0: usize = 4;
+
+/// The prover state just before the round-0 nonce.
+struct Start<H: Hasher> {
+    t: Transcript<H>,
+    out: Vec<u8>,
+    f: Vec<Ef>,
+    w: Vec<Ef>,
+    claim: Ef,
+    late: [Vec<Ef>; DEEP],
+    beta1: [[Ef; FOLD]; DEEP],
+}
+
+impl<H: Hasher> Start<H> {
+    fn fork(&self) -> Self {
+        Self {
+            t: self.t.fork(),
+            out: self.out.clone(),
+            f: self.f.clone(),
+            w: self.w.clone(),
+            claim: self.claim,
+            late: self.late.clone(),
+            beta1: self.beta1,
+        }
+    }
+}
 
 /// A committed table of `2^K0 WIDTH0` base-field entries: `2^17` for the
 /// default `K0 = FOLD`, `2^18` for `K0 = 6`.
@@ -300,8 +329,11 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
 
     /// [`Self::open`] with a target length. The length depends on how far the
     /// authentication paths overlap, so the prover takes the first valid
-    /// nonce of the last round whose queries meet the target, or the shortest
-    /// opening of [`ATTEMPTS`] nonces. The verifier is the same.
+    /// nonce of the last round whose queries meet the target. If none of
+    /// [`ATTEMPTS`] does, it grinds the next nonce of round 0 and tries
+    /// again, up to [`ATTEMPTS0`] times. It returns the first opening within
+    /// the target, or else the shortest one, so the caller must check the
+    /// length. The verifier is the same.
     ///
     /// # Errors
     /// Rejects a false claim, wrong sizes and transcript failures.
@@ -353,14 +385,70 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         t.absorb_digest(b"beep/root1", 0, &root1)?;
         let row1 = |i: usize, x: Ef| horner_ext_at((0..WIDTH1).map(|j| f[i + ROWS * j]), x);
         let (z1, beta1) = draw_samples::<H, FOLD>(t, b"beep/z1", b"beep/b1")?;
-        let mut late: [Vec<Ef>; DEEP] =
+        let late: [Vec<Ef>; DEEP] =
             core::array::from_fn(|t| (0..ROWS).map(|i| row1(i, z1[t])).collect());
         let y1 = combine(&beta1, &late);
         for x in &y1 {
             out.extend(x.to_be_bytes());
         }
         absorb_answers(t, b"beep/y1", &y1)?;
-        out.extend(t.grind(0, params.work[0])?.to_be_bytes());
+        // The length depends on the queries of both rounds. Another nonce
+        // of round 1 is cheap; a new nonce of round 0 redoes everything
+        // after it and is the fallback.
+        let start = Start {
+            t: t.fork(),
+            out,
+            f,
+            w,
+            claim,
+            late,
+            beta1,
+        };
+        let mut best: Option<(Transcript<H>, Vec<u8>)> = None;
+        let mut first0 = 0;
+        for _ in 0..ATTEMPTS0 {
+            let mut s = start.fork();
+            let nonce0 = s.t.grind_from(0, params.work[0], first0)?;
+            s.out.extend(nonce0.to_be_bytes());
+            let (end, bytes) = self.finish(s, deep, &tree1, &polys, &early, target)?;
+            let len = bytes.len();
+            if best.as_ref().is_none_or(|(_, b)| len < b.len()) {
+                best = Some((end, bytes));
+            }
+            if len <= target {
+                break;
+            }
+            let Some(next) = nonce0.checked_add(1) else {
+                break;
+            };
+            first0 = next;
+        }
+        let (end, bytes) = best.ok_or(Error::Params)?;
+        *t = end;
+        Ok(bytes)
+    }
+
+    /// Everything after the round-0 nonce: its queries, the batched claim,
+    /// round 1 and the shortest last round of [`ATTEMPTS`] nonces.
+    fn finish(
+        &self,
+        s: Start<H>,
+        deep: &Deep<K0>,
+        tree1: &MerkleTree<H>,
+        polys: &[Vec<Fp>],
+        early: &[Vec<Ef>; DEEP],
+        target: usize,
+    ) -> Result<(Transcript<H>, Vec<u8>)> {
+        let Start {
+            mut t,
+            mut out,
+            mut f,
+            mut w,
+            mut claim,
+            mut late,
+            beta1,
+        } = s;
+        let (t, params, r0) = (&mut t, self.params, Self::ROWS0);
         let q0 = open(
             t,
             &params,
@@ -379,7 +467,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         let mut points: Vec<Ef> = deep.z.to_vec();
         points.extend(q0.iter().map(|&i| Ef::from_base(point(TREE[0], i))));
         let mut power = gamma;
-        for v in &early {
+        for v in early {
             claim += power * v[0];
             power *= gamma;
         }
@@ -424,10 +512,10 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
                 &mut t,
                 &params,
                 1,
-                &tree1,
+                tree1,
                 |x| {
                     let x = Ef::from_base(x);
-                    (0..ROWS).map(|i| row1_at(&polys, i, x)).collect()
+                    (0..ROWS).map(|i| row1_at(polys, i, x)).collect()
                 },
                 &mut last,
             )?;
@@ -438,12 +526,14 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             if out.len() + len <= target {
                 break;
             }
-            first = nonce + 1;
+            let Some(next) = nonce.checked_add(1) else {
+                break;
+            };
+            first = next;
         }
         let (end, last) = best.ok_or(Error::Params)?;
-        *t = end;
         out.extend(last);
-        Ok(out)
+        Ok((end, out))
     }
 }
 

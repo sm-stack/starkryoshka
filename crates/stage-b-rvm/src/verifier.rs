@@ -9,7 +9,7 @@
     reason = "protocol notation: publics, transcript, point"
 )]
 use crate::{
-    DEGREE, Error, Publics, ROUNDS, Result,
+    DEGREE, Error, PRODUCTION, Publics, ROUNDS, Result,
     air::{self, Consts},
     claims::{self, Pattern, Sink},
     layout::{COLS, NEXT, OPENINGS, ROW_LOG, SHIFT},
@@ -159,13 +159,22 @@ impl Kernel {
     }
 }
 
-/// Verify the outer proof for the core machine and return the published RVM
-/// values.
+/// Verify the outer proof for the core machine at the [`PRODUCTION`]
+/// schedule and return the published RVM values.
 ///
 /// # Errors
 /// Rejects invalid public inputs, a failed native replay, zerocheck, claims
 /// or opening.
-pub fn verify(params: &beep::Params, public: PublicInputs, bytes: &[u8]) -> Result<Publics> {
+pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<Publics> {
+    verify_with(&PRODUCTION, public, bytes)
+}
+
+/// [`verify`] at any schedule, for tests with cheap parameters.
+pub(crate) fn verify_with(
+    params: &beep::Params,
+    public: PublicInputs,
+    bytes: &[u8],
+) -> Result<Publics> {
     let key = Key::CORE_SHRINK;
     let (root, tail) = bytes.split_first_chunk::<32>().ok_or(Error::Encoding)?;
     let (raw, tail) = tail.split_at_checked(Publics::LEN).ok_or(Error::Encoding)?;
@@ -174,7 +183,7 @@ pub fn verify(params: &beep::Params, public: PublicInputs, bytes: &[u8]) -> Resu
         .ok_or(Error::Encoding)?;
     let (zero, pcs) = tail.split_at_checked(ZERO_BYTES).ok_or(Error::Encoding)?;
     let p = Publics::decode(raw)?;
-    let words = public_words(public)?;
+    let words = public_words(public);
     let replay = native::replay(&key, &words, &p)?;
     let mut t = Outer::transcript(params, public, root, raw)?;
     let deep = beep::read_deep_rows::<KH, { Outer::K0 }>(&mut t, y0)?;

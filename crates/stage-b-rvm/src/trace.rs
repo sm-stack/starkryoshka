@@ -529,7 +529,7 @@ pub fn build(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<Witness> {
     if *key != Key::CORE_SHRINK {
         return Err(Error::Statement);
     }
-    let words = public_words(public)?;
+    let words = public_words(public);
     let statement = starkryoshka_rvm::proof::native::statement(key, &words)?;
     let mut r = Reader(proof);
     let mut p = Publics::default();

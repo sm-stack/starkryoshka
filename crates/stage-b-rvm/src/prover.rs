@@ -1,6 +1,6 @@
 //! Zerocheck prover and the outer proof.
 use crate::{
-    DEGREE, Error, Publics, ROUNDS, Result, TARGET_BYTES,
+    DEGREE, Error, MAX_BYTES, Publics, ROUNDS, Result,
     air::{Consts, evaluate},
     claims::{self, Pattern, Sink},
     layout::{COLS, NEXT, OPENINGS, ROWS, SHIFT, SIZE, sel, selectors, slot},
@@ -156,20 +156,33 @@ pub struct Proved {
     pub publics: Publics,
 }
 
-/// Verify an RVM core proof, assign its trace and prove it.
+/// Verify an RVM core proof, assign its trace and prove it. The proof has
+/// fewer than [`MAX_BYTES`] bytes.
 ///
 /// # Errors
-/// Rejects an unsupported key, an invalid inner proof and failed openings.
+/// Rejects an unsupported key, an invalid inner proof and failed openings,
+/// and fails with [`Error::ProofTooLarge`] if no opening is short enough.
 pub fn prove(
     params: beep::Params,
     key: &Key,
     public: PublicInputs,
     inner: &[u8],
 ) -> Result<Proved> {
+    prove_within(params, key, public, inner, MAX_BYTES)
+}
+
+/// [`prove`] with another exclusive bound on the length.
+pub(crate) fn prove_within(
+    params: beep::Params,
+    key: &Key,
+    public: PublicInputs,
+    inner: &[u8],
+    max: usize,
+) -> Result<Proved> {
     starkryoshka_rvm::verify(key, public, inner)?;
     let witness = build(key, public, inner)?;
     let p = witness.publics;
-    let words = public_words(public)?;
+    let words = public_words(public);
     let replay = native::replay(key, &words, &p)?;
     let oracle = beep::Committed::<KH, { Outer::K0 }>::new(params, &witness.table)?;
     let root = oracle.root();
@@ -213,8 +226,14 @@ pub fn prove(
     for x in &z.openings {
         out.extend(x.to_be_bytes());
     }
-    let target = TARGET_BYTES.saturating_sub(out.len());
+    let target = max.saturating_sub(1).saturating_sub(out.len());
     out.extend(oracle.open_within(&mut t, &deep, &weights, value, target)?);
+    if out.len() >= max {
+        return Err(Error::ProofTooLarge {
+            len: out.len(),
+            max,
+        });
+    }
     Ok(Proved {
         bytes: out,
         publics: p,

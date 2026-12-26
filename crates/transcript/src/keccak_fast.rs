@@ -299,6 +299,19 @@ fn leading_zeros_digest(state: &[u64; 25]) -> u32 {
     total
 }
 
+/// Leading zero bits of a digest, most significant byte first.
+#[cfg(feature = "prover")]
+fn leading_zeros_bytes(digest: &[u8; 32]) -> u32 {
+    let mut total = 0;
+    for &byte in digest {
+        total += byte.leading_zeros();
+        if byte != 0 {
+            break;
+        }
+    }
+    total
+}
+
 /// Parallel deterministic Keccak-256 grinding returning the smallest valid nonce
 /// from `first` on.
 #[cfg(feature = "prover")]
@@ -386,6 +399,16 @@ pub(crate) fn grind_keccak(
             return Ok((found, digest));
         }
         let Some(next) = lo.checked_add(CHUNK) else {
+            // The scan stops below `u64::MAX`, which is also the sentinel.
+            // The generic search includes it, so check it here.
+            let last = u64::MAX;
+            let digest = crate::Keccak256Hasher::hash(
+                Domain::Grind,
+                &[transcript_state, &round.to_be_bytes(), &last.to_be_bytes()],
+            )?;
+            if leading_zeros_bytes(&digest) >= pow_bits {
+                return Ok((last, digest));
+            }
             return Err(TranscriptError::NonceExhausted);
         };
         lo = next;

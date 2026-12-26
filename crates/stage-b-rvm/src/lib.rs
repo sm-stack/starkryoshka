@@ -38,11 +38,15 @@ pub mod select;
 mod trace;
 mod verifier;
 
+#[cfg(all(test, feature = "prover"))]
+pub(crate) use prover::prove_within;
 #[cfg(feature = "prover")]
 pub use prover::{Proved, prove};
 #[cfg(feature = "prover")]
 pub use trace::{Witness, build};
 pub use verifier::verify;
+#[cfg(all(test, feature = "prover"))]
+pub(crate) use verifier::verify_with;
 
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::{gkr::TERM_LOG, proof::MAIN_OPENINGS};
@@ -71,9 +75,12 @@ pub const PRODUCTION: starkryoshka_beep::Params = starkryoshka_beep::Params {
     work: [29, 21],
 };
 
-/// Length that the prover aims for: every proof stays below 40,000 bytes.
-/// The verifier does not depend on it.
-pub const TARGET_BYTES: usize = 39_999;
+/// Exclusive bound on the length of a proof that the prover returns.
+/// Openings vary in length, so it searches nonces for a short one
+/// (`beep::Committed::open_within`), and then fails with
+/// [`Error::ProofTooLarge`] rather than return a longer proof. The verifier
+/// does not depend on it.
+pub const MAX_BYTES: usize = 40_000;
 
 /// Failures of the outer proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +97,14 @@ pub enum Error {
     Beep(starkryoshka_beep::Error),
     /// Fiat–Shamir failure.
     Transcript,
+    /// No nonce search found an opening short enough: the proof would have
+    /// `len` bytes, and must have fewer than `max`.
+    ProofTooLarge {
+        /// Length of the shortest proof found.
+        len: usize,
+        /// Exclusive bound.
+        max: usize,
+    },
 }
 
 impl core::fmt::Display for Error {

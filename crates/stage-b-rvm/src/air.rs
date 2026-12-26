@@ -280,6 +280,14 @@ pub fn evaluate(
     let [u0, u1, lambda] = core::array::from_fn(|k| triple(&cur[NEXT_COINS + 3 * k..]));
     let [n, d] = combine(&nodes);
     acc.push(n + triple(&cur[LAMBDA..]) * d - triple(&cur[CLAIM_IN..]));
+    // `d` is the product of the four claimed child denominators. Requiring
+    // an inverse only adds a check, so it costs no soundness. It is stricter
+    // than the native GKR verifier, which needs `d != 0` at the top only, so
+    // it is a completeness condition: below the top the children are values
+    // of multilinear extensions at random coordinates. Honest denominators
+    // are nonzero on the hypercube (barring a LogUp pole), so each extension
+    // is a nonzero polynomial, and by Schwartz–Zippel an honest proof fails
+    // here with probability at most its number of variables over `|F|`.
     acc.push(d * triple(&cur[INVERSE..]) - Ef::ONE);
     acc.push(triple(&cur[CLAIM_OUT..]) - descend(&nodes, [u0, u1], lambda));
     acc.close(s[sel::LR]);

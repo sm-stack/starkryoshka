@@ -376,3 +376,24 @@ fn batched_keccak_and_poseidon2_match_scalar() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(feature = "prover")]
+#[test]
+fn both_searches_include_the_last_nonce() -> Result<(), Error> {
+    // The fast Keccak search uses `u64::MAX` as its sentinel; the generic
+    // search is inclusive. Both must return it.
+    let mut fast = init::<K>()?;
+    let mut check = fast.fork();
+    assert_eq!(fast.grind_from(3, 0, u64::MAX)?, u64::MAX);
+    check.verify_grinding(3, 0, u64::MAX)?;
+    assert_eq!(fast.state(), check.state());
+    let mut generic = init::<LastByte>()?;
+    assert_eq!(generic.grind_from(3, 0, u64::MAX)?, u64::MAX);
+    // Past the last valid nonce the space is exhausted.
+    let mut none = init::<K>()?;
+    assert_eq!(
+        none.grind_from(3, 256, u64::MAX - 1),
+        Err(Error::NonceExhausted)
+    );
+    Ok(())
+}
