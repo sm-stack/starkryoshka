@@ -145,7 +145,7 @@ fn relation(t: &Trace, public: PublicInputs) -> Relation<Ef> {
 fn relation_for(t: &Trace, public: &[Fp; PUBLIC_WORDS]) -> Relation<Ef> {
     some(Relation::new(
         &mut Native,
-        t.layout,
+        &t.layout,
         lift(t.program),
         &public.map(Ef::from_base),
         [ext(1000), ext(2000)],
@@ -371,7 +371,7 @@ fn padding_changes_only_the_layout() {
 fn local(t: &Trace, aux: &[Fp], r: &Relation<Ef>, index: usize) -> (Ef, Ef) {
     let mut x = row(&t.main, aux, index, t.layout.row_log);
     let s = selectors_at_row(&t.layout, index);
-    let terms = terms(&x, &s, r);
+    let terms = terms(&t.layout, &x, &s, r);
     let mut sum = Ef::ZERO;
     for (k, pair) in x.pairs.iter_mut().enumerate() {
         let v = (2 * k..2 * k + 2)
@@ -381,7 +381,7 @@ fn local(t: &Trace, aux: &[Fp], r: &Relation<Ef>, index: usize) -> (Ef, Ef) {
         sum += v;
     }
     x.sum_next = (sum + s[sel::LAST] * r.public).0.map(Ef::from_base);
-    (evaluate(&mut Native, &x, &s, r), sum)
+    (evaluate(&t.layout, &mut Native, &x, &s, r), sum)
 }
 
 /// Kind of a row.
@@ -1579,5 +1579,123 @@ fn measure_schedules() {
         // The shrink adds one compression and a few equalities.
         let rows = c.finish(13).map_or(0, |f| f.layout.used_rows());
         std::println!("{line} => {rows}");
+    }
+}
+
+/// A dedicated relation, proved by the same system and shrunk onto the
+/// same machines as the generic one.
+mod dedicated {
+    use super::{
+        Ef, Key, Layout, Native, Policy, ProofReader, Relation, RvmError, auxiliary, complete, ext,
+        failing_rows, lift, ok, outer_statement, prove, public_words, run, shrink, shrink_key,
+        slot, some, verify, violations,
+    };
+    use crate::example::{Counter, statement, trace};
+    use starkryoshka_field::Fp;
+
+    fn key(policy: Policy) -> Key<Counter> {
+        Key {
+            policy,
+            layout: Counter {
+                row_log: policy.row_log(),
+            },
+            program: Counter::PROGRAM,
+        }
+    }
+
+    #[test]
+    fn a_dedicated_air_proves_its_statement_only() {
+        let key = key(Policy::insecure_test_only(10));
+        let (public, t) = (statement(5, 1 << 10), trace(key.layout, 5));
+        let words = public_words(public).map(Ef::from_base);
+        let r = some(Relation::new(
+            &mut Native,
+            &key.layout,
+            lift(key.program),
+            &words,
+            [ext(1000), ext(2000)],
+            ext(3000),
+            |_, x| x.inv(),
+        ));
+        assert_eq!(violations(&t, &some(auxiliary(&t, &r)), &r), []);
+        let bytes = ok(prove(&key, public, &t));
+        assert_eq!(verify(&key, public, &bytes), Ok(()));
+        // Another end, start or relation is refused.
+        for other in [statement(5, (1 << 10) - 1), statement(6, 1 << 10)] {
+            assert!(verify(&key, other, &bytes).is_err());
+        }
+        let other = Key {
+            layout: Counter { row_log: 11 },
+            ..key
+        };
+        assert_eq!(verify(&other, public, &bytes), Err(RvmError::Statement));
+        // A dedicated description never equals a generic one.
+        let generic = Key {
+            policy: key.policy,
+            layout: Layout {
+                row_log: 10,
+                ..Layout::SHRINK_N20
+            },
+            program: key.program,
+        };
+        assert_ne!(key.description(), generic.description());
+        // A skipped value violates the step on its row and the one before.
+        let mut bad = t.clone();
+        bad.main[slot(7, 0, 10)] += Fp::ONE;
+        assert_eq!(violations(&bad, &some(auxiliary(&bad, &r)), &r), [6, 7]);
+        assert_eq!(prove(&key, public, &bad), Err(RvmError::Relation));
+        let forged = ok(run(&key, public, &bad, false));
+        assert!(verify(&key, public, &forged).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "slow; `make test` runs it with optimisation"
+    )]
+    fn a_dedicated_air_is_shrunk_by_the_recursion_program() {
+        let key = key(Policy::insecure_test_only(10));
+        let public = statement(5, 1 << 10);
+        let bytes = ok(prove(&key, public, &trace(key.layout, 5)));
+        let (outer, circuit) = ok(shrink(&key, public, &mut ProofReader::new(&bytes)));
+        assert_eq!(outer, outer_statement(&key, public));
+        let policy = Policy::insecure_test_only(12);
+        let f = ok(complete(policy, circuit));
+        let next = Key {
+            policy,
+            layout: f.layout,
+            program: f.program_digest(),
+        };
+        // The program does not depend on the proof.
+        assert_eq!(shrink_key(policy, &key), Ok(next));
+        let t = f.trace();
+        assert_eq!(failing_rows(&t, outer), []);
+        let bytes = ok(prove(&next, outer, &t));
+        assert_eq!(verify(&next, outer, &bytes), Ok(()));
+    }
+
+    /// The production shrink of a dedicated adapter-height relation is the
+    /// fixed n20 machine with its own program, and its verifier is the
+    /// unchanged core machine.
+    #[test]
+    fn a_dedicated_air_shrinks_onto_the_fixed_machines() {
+        let inner = key(Policy::ADAPTER_N24);
+        let shrunk = ok(shrink_key(Policy::SHRINK_N20, &inner));
+        assert_eq!(shrunk.layout, Layout::SHRINK_N20);
+        assert_ne!(
+            Some(shrunk.program),
+            shrink_key(Policy::SHRINK_N20, &super::adapter_key())
+                .ok()
+                .map(|k| k.program)
+        );
+        assert_eq!(
+            shrink_key(Policy::CORE_SHRINK_N19, &shrunk),
+            Ok(Key::CORE_SHRINK)
+        );
+        let blank = &mut ProofReader::blank();
+        let (_, circuit) = ok(shrink(&inner, statement(0, 1 << 18), blank));
+        let used = some(circuit.finish(14)).layout.used_rows();
+        super::std::println!("dedicated n24 verifier: {used} of 16,384 rows");
+        assert!(used <= Layout::SHRINK_N20.used_rows());
     }
 }

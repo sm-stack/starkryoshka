@@ -543,3 +543,62 @@ fn pipeline_from_the_shrink_proof() -> Result {
     assert_eq!(publics, proved.publics);
     Ok(())
 }
+
+/// A dedicated relation in place of the generic adapter: its n24 proof is
+/// shrunk onto the fixed n20 machine, whose proof the unchanged core
+/// program verifies, and Stage B wraps the core proof below the bound.
+#[test]
+#[ignore = "proves a dedicated n24 relation, its n20 shrink, the core and production Stage B"]
+fn pipeline_from_a_dedicated_air() -> Result {
+    use starkryoshka_rvm::{
+        example::{Counter, statement, trace},
+        layout::Layout,
+        recursion::{ProofReader, complete, shrink},
+    };
+    let inner = Key {
+        policy: Policy::ADAPTER_N24,
+        layout: Counter { row_log: 18 },
+        program: Counter::PROGRAM,
+    };
+    let public = statement(5, 1 << 18);
+    let now = std::time::Instant::now();
+    let bytes = starkryoshka_rvm::prove(&inner, public, &trace(inner.layout, 5))?;
+    std::println!(
+        "dedicated n24: {} bytes in {:?}",
+        bytes.len(),
+        now.elapsed()
+    );
+    starkryoshka_rvm::verify(&inner, public, &bytes)?;
+    let (middle, circuit) = shrink(&inner, public, &mut ProofReader::new(&bytes))?;
+    let finished = complete(Policy::SHRINK_N20, circuit)?;
+    let shrink_key = Key {
+        policy: Policy::SHRINK_N20,
+        layout: finished.layout,
+        program: finished.program_digest(),
+    };
+    assert_eq!(shrink_key.layout, Layout::SHRINK_N20);
+    let now = std::time::Instant::now();
+    let bytes = starkryoshka_rvm::prove(&shrink_key, middle, &finished.trace())?;
+    std::println!("shrink n20: {} bytes in {:?}", bytes.len(), now.elapsed());
+    starkryoshka_rvm::verify(&shrink_key, middle, &bytes)?;
+    let (outer, circuit) = shrink(&shrink_key, middle, &mut ProofReader::new(&bytes))?;
+    let finished = complete(Policy::CORE_SHRINK_N19, circuit)?;
+    let core_key = Key {
+        policy: Policy::CORE_SHRINK_N19,
+        layout: finished.layout,
+        program: finished.program_digest(),
+    };
+    assert_eq!(core_key, Key::CORE_SHRINK);
+    let core = starkryoshka_rvm::prove(&core_key, outer, &finished.trace())?;
+    let now = std::time::Instant::now();
+    let proved = prove(PRODUCTION, &core_key, outer, &core)?;
+    std::println!(
+        "Stage B RVM: {} bytes in {:?}",
+        proved.bytes.len(),
+        now.elapsed()
+    );
+    assert!(proved.bytes.len() < MAX_BYTES);
+    assert_eq!(verify(outer, &proved.bytes)?, proved.publics);
+    assert_eq!(outer.public_values_hash, public.public_values_hash);
+    Ok(())
+}

@@ -7,21 +7,21 @@ use starkryoshka_field::{Ef, Fp};
 use starkryoshka_transcript::poseidon2::Digest;
 
 use crate::{
-    air::{Native, PUBLIC_CELL, PUBLIC_WORDS, Relation, Row, evaluate, terms},
+    air::{Air, Native, PUBLIC_CELL, PUBLIC_WORDS, Relation, Row, evaluate, terms},
     circuit::{Digits, Finished, Fold, Link},
     layout::{
         COLS, INV, Layout, PAIRS, PORTS, SUM, TERMS, ctl, digits, equality, fold, p2,
-        sbox as seventh, selectors_at_row, slot, small,
+        sbox as seventh, slot, small,
     },
 };
 
-/// First committed table.
+/// First committed table of a relation: the generic machine by default.
 #[derive(Clone, Debug)]
-pub struct Trace {
+pub struct Trace<M = Layout> {
     /// Column-major `main` table.
     pub main: Vec<Fp>,
-    /// Block sizes.
-    pub layout: Layout,
+    /// The relation: block sizes of the generic machine, or a dedicated AIR.
+    pub layout: M,
     /// Program digest.
     pub program: Digest,
 }
@@ -307,15 +307,15 @@ pub(crate) fn row(main: &[Fp], aux: &[Fp], index: usize, row_log: usize) -> Row<
 /// Second table: paired lookup terms and their running sum. An unbalanced
 /// bus is not detected here; it violates the constraint of the last row.
 #[must_use]
-pub fn auxiliary(trace: &Trace, relation: &Relation<Ef>) -> Option<Vec<Fp>> {
-    let l = &trace.layout;
-    let n = l.rows();
+pub fn auxiliary<M: Air>(trace: &Trace<M>, relation: &Relation<Ef>) -> Option<Vec<Fp>> {
+    let (l, row_log) = (&trace.layout, trace.layout.row_log());
+    let n = 1 << row_log;
     let none = vec![Fp::ZERO; COLS * n];
     let pairs = (0..n)
         .into_par_iter()
         .map(|r| {
-            let row = row(&trace.main, &none, r, l.row_log);
-            let t = terms(&row, &selectors_at_row(l, r), relation);
+            let row = row(&trace.main, &none, r, row_log);
+            let t = terms(l, &row, &l.selectors_at_row(r), relation);
             let mut out = [Ef::ZERO; PAIRS];
             let mut inverse = t.den;
             Ef::batch_inv_in_place(&mut inverse, &mut [Ef::ZERO; TERMS]).ok()?;
@@ -329,11 +329,11 @@ pub fn auxiliary(trace: &Trace, relation: &Relation<Ef>) -> Option<Vec<Fp>> {
     let mut sum = Ef::ZERO;
     for (r, row) in pairs.iter().enumerate() {
         for i in 0..3 {
-            aux[slot(r, SUM + i, l.row_log)] = sum.0[i];
+            aux[slot(r, SUM + i, row_log)] = sum.0[i];
         }
         for (k, x) in row.iter().enumerate() {
             for i in 0..3 {
-                aux[slot(r, INV + 3 * k + i, l.row_log)] = x.0[i];
+                aux[slot(r, INV + 3 * k + i, row_log)] = x.0[i];
             }
             sum += *x;
         }
@@ -343,13 +343,13 @@ pub fn auxiliary(trace: &Trace, relation: &Relation<Ef>) -> Option<Vec<Fp>> {
 
 /// Rows whose batched constraint is nonzero.
 #[must_use]
-pub fn violations(trace: &Trace, aux: &[Fp], relation: &Relation<Ef>) -> Vec<usize> {
-    let l = &trace.layout;
-    (0..l.rows())
+pub fn violations<M: Air>(trace: &Trace<M>, aux: &[Fp], relation: &Relation<Ef>) -> Vec<usize> {
+    let (l, row_log) = (&trace.layout, trace.layout.row_log());
+    (0..1 << row_log)
         .into_par_iter()
         .filter(|&r| {
-            let row = row(&trace.main, aux, r, l.row_log);
-            evaluate(&mut Native, &row, &selectors_at_row(l, r), relation) != Ef::ZERO
+            let row = row(&trace.main, aux, r, row_log);
+            evaluate(l, &mut Native, &row, &l.selectors_at_row(r), relation) != Ef::ZERO
         })
         .collect()
 }

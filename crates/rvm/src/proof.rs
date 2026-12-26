@@ -24,14 +24,11 @@ use starkryoshka_whir::{StageA, WhirParams, WhirVerifier, WrapMode};
 
 use crate::{
     air::{
-        Batch, CHIP_CONSTRAINTS, Native, PUBLIC_WORDS, Relation, Row, TRANSCRIPT_TAG, evaluate,
-        evaluate_one_tree, lift,
+        Air, Batch, CHIP_CONSTRAINTS, Native, PUBLIC_WORDS, Relation, Row, TRANSCRIPT_TAG,
+        evaluate, evaluate_one_tree, lift,
     },
     gkr::{self, LEAVES},
-    layout::{
-        COL_LOG, COLS, DEGREE, INV, Layout, MAX_ROW_LOG, NEXT_COLS, PAIRS, TERMS,
-        selectors_at_point,
-    },
+    layout::{COL_LOG, COLS, DEGREE, INV, Layout, MAX_ROW_LOG, NEXT_COLS, PAIRS, TERMS},
 };
 
 const VERSION: &[u8] = b"starkryoshka/rvm/v2";
@@ -183,13 +180,15 @@ impl Policy {
     }
 }
 
-/// Verification key: a machine and its program.
+/// Verification key: a relation and its program. The relation is the
+/// generic machine, whose block sizes are a [`Layout`], or a dedicated
+/// [`Air`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Key {
+pub struct Key<M = Layout> {
     /// Trace height and commitment schedule.
     pub policy: Policy,
-    /// Block sizes.
-    pub layout: Layout,
+    /// The relation: block sizes of the generic machine, or a dedicated AIR.
+    pub layout: M,
     /// Program digest.
     pub program: Digest,
 }
@@ -221,32 +220,36 @@ impl Key {
             Fp::from_u64(17_155_344_339_724_800_865),
         ],
     };
+}
 
-    /// Digest of the protocol, its parameters and the block sizes. The
-    /// transcript has no labels, so this binds the script. A recursive
-    /// verifier has it as a constant.
+impl<M: Air> Key<M> {
+    /// Digest of the protocol, its parameters and the relation: the block
+    /// sizes of the generic machine, or the identifier and tag of a
+    /// dedicated AIR. The transcript has no labels, so this binds the
+    /// script. A recursive verifier has it as a constant.
     ///
     /// # Errors
-    /// Rejects block sizes that do not match the policy.
+    /// Rejects a relation that does not match the policy.
     pub fn description(&self) -> Result<Digest> {
         let p = self.policy.schedule()?;
-        if self.layout.row_log != self.policy.row_log || !self.layout.is_valid() {
+        if self.layout.row_log() != self.policy.row_log || !self.layout.is_valid() {
             return Err(RvmError::Statement);
         }
         let shape = [COLS, NEXT_COLS, PAIRS, DEGREE, PUBLIC_WORDS];
         let shape = shape.map(|x| (x as u64).to_be_bytes());
-        let sizes = self.layout.sizes().map(|x| (x as u64).to_be_bytes());
+        let id = self.layout.id();
         // Two-tree descriptions are constants of the recursion programs.
         let suffix: &[&[u8]] = if self.policy.one_tree {
             &[b"gkr4", &[gkr::LEAVES.ilog2().to_be_bytes()[3]]]
         } else {
             &[]
         };
+        let tag = self.layout.tag();
         let base: [&[u8]; 11] = [
             VERSION,
             &[u8::from(self.policy.production), p.batch_size],
             shape.as_flattened(),
-            sizes.as_flattened(),
+            id.as_ref(),
             &p.log_degree.to_be_bytes(),
             &p.log_inv_rate.to_be_bytes(),
             p.folding_factors,
@@ -255,10 +258,14 @@ impl Key {
             p.grinding_bits_queries,
             p.num_ood_samples,
         ];
-        let mut parts: [&[u8]; 13] = [&[]; 13];
-        let len = base.len() + suffix.len();
+        let mut parts: [&[u8]; 14] = [&[]; 14];
+        let mut len = base.len() + suffix.len();
         parts[..base.len()].copy_from_slice(&base);
         parts[base.len()..len].copy_from_slice(suffix);
+        if let Some(tag) = tag {
+            parts[len] = tag;
+            len += 1;
+        }
         Ok(StageATranscript::description(&parts[..len])?)
     }
 }
@@ -279,7 +286,7 @@ pub fn public_words(public: PublicInputs) -> [Fp; PUBLIC_WORDS] {
     out
 }
 
-fn start(key: &Key, public: &[Fp; PUBLIC_WORDS]) -> Result<StageATranscript> {
+fn start<M: Air>(key: &Key<M>, public: &[Fp; PUBLIC_WORDS]) -> Result<StageATranscript> {
     let mut message = [Ef::ZERO; 8 + PUBLIC_WORDS];
     message[..4].copy_from_slice(&lift(key.description()?));
     message[4..8].copy_from_slice(&lift(key.program));
@@ -376,15 +383,15 @@ fn aux_value(aux: &[Ef; AUX_OPENINGS], eta: Ef) -> Ef {
         + eta.pow(COLS as u64) * horner(next, eta)
 }
 
-fn relation(
-    key: &Key,
+fn relation<M: Air>(
+    key: &Key<M>,
     public: &[Fp; PUBLIC_WORDS],
     bus: [Ef; 2],
     alpha: Ef,
 ) -> Result<Relation<Ef>> {
     Relation::new(
         &mut Native,
-        key.layout,
+        &key.layout,
         lift(key.program),
         &public.map(Ef::from_base),
         bus,
@@ -420,7 +427,7 @@ impl Reader<'_> {
 ///
 /// # Errors
 /// Rejects an unsupported key, a malformed proof or a false claim.
-pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
+pub fn verify<M: Air>(key: &Key<M>, public: PublicInputs, proof: &[u8]) -> Result<()> {
     if key.policy.one_tree {
         return verify_one_tree(key, public, proof);
     }
@@ -435,7 +442,7 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
     commit(&mut t, &aux_root, aux_first)?;
     let [alpha] = challenges(&mut t, b"alpha")?;
     let mut point = [Ef::ZERO; MAX_ROW_LOG];
-    let point = &mut point[..key.layout.row_log];
+    let point = &mut point[..key.layout.row_log()];
     for (i, x) in (0..).zip(&mut *point) {
         *x = t.challenge_field(b"rho", i)?;
     }
@@ -449,8 +456,14 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
     t.absorb_fields(b"main", 0, &main)?;
     t.absorb_fields(b"aux", 0, &aux)?;
     let relation = relation(key, &public, bus, alpha)?;
-    let selectors = selectors_at_point(&mut Native, &key.layout, point);
-    let value = evaluate(&mut Native, &opened_row(&main, &aux), &selectors, &relation);
+    let selectors = key.layout.selectors_at_point(&mut Native, point);
+    let value = evaluate(
+        &key.layout,
+        &mut Native,
+        &opened_row(&main, &aux),
+        &selectors,
+        &relation,
+    );
     if value != claim {
         return Err(RvmError::Relation);
     }
@@ -491,7 +504,7 @@ fn one_tree_row(main: &[Ef; MAIN_OPENINGS]) -> Row<Ef> {
 }
 
 /// [`verify`] for a machine without an `aux` table.
-fn verify_one_tree(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
+fn verify_one_tree<M: Air>(key: &Key<M>, public: PublicInputs, proof: &[u8]) -> Result<()> {
     let schedule = key.policy.schedule()?;
     let public = public_words(public);
     let mut input = Reader(proof);
@@ -500,11 +513,11 @@ fn verify_one_tree(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> 
     commit(&mut t, &root, first)?;
     let bus = challenges::<2>(&mut t, b"bus")?;
     let sum = relation(key, &public, bus, Ef::ZERO)?.public;
-    let leaf = gkr::verify(&mut t, &mut input, key.layout.row_log, sum)?;
+    let leaf = gkr::verify(&mut t, &mut input, key.layout.row_log(), sum)?;
     let [alpha] = challenges(&mut t, b"alpha")?;
     let relation = relation(key, &public, bus, alpha)?;
     let mut point = leaf.row;
-    let point = &mut point[..key.layout.row_log];
+    let point = &mut point[..key.layout.row_log()];
     let mut claim = relation.alpha[CHIP_CONSTRAINTS] * leaf.claim;
     for (j, x) in point.iter_mut().enumerate() {
         let message: [Ef; DEGREE] = input.fields()?;
@@ -512,10 +525,18 @@ fn verify_one_tree(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> 
     }
     let main = input.fields()?;
     t.absorb_fields(b"main", 0, &main)?;
-    let selectors = selectors_at_point(&mut Native, &key.layout, point);
+    let selectors = key.layout.selectors_at_point(&mut Native, point);
     let batch = batch(&leaf.term, leaf.lambda);
     let row = one_tree_row(&main);
-    if evaluate_one_tree(&mut Native, &row, &selectors, &relation, &batch) != claim {
+    if evaluate_one_tree(
+        &key.layout,
+        &mut Native,
+        &row,
+        &selectors,
+        &relation,
+        &batch,
+    ) != claim
+    {
         return Err(RvmError::Relation);
     }
     let [eta] = challenges(&mut t, b"eta")?;
@@ -537,8 +558,8 @@ fn verify_one_tree(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> 
 /// and proves the transcript and the Merkle paths itself (Stage B).
 pub mod native {
     use super::{
-        CHIP_CONSTRAINTS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
-        batch, evaluate_one_tree, lift, one_tree_row, relation, selectors_at_point,
+        Air, CHIP_CONSTRAINTS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
+        batch, evaluate_one_tree, lift, one_tree_row, relation,
     };
     use crate::gkr::TERM_LOG;
 
@@ -547,7 +568,10 @@ pub mod native {
     ///
     /// # Errors
     /// Rejects an unsupported key.
-    pub fn statement(key: &Key, public: &[Fp; PUBLIC_WORDS]) -> Result<[Ef; 8 + PUBLIC_WORDS]> {
+    pub fn statement<M: Air>(
+        key: &Key<M>,
+        public: &[Fp; PUBLIC_WORDS],
+    ) -> Result<[Ef; 8 + PUBLIC_WORDS]> {
         let mut message = [Ef::ZERO; 8 + PUBLIC_WORDS];
         message[..4].copy_from_slice(&lift(key.description()?));
         message[4..8].copy_from_slice(&lift(key.program));
@@ -560,7 +584,11 @@ pub mod native {
     ///
     /// # Errors
     /// Rejects degenerate bus challenges.
-    pub fn public_sum(key: &Key, public: &[Fp; PUBLIC_WORDS], bus: [Ef; 2]) -> Result<Ef> {
+    pub fn public_sum<M: Air>(
+        key: &Key<M>,
+        public: &[Fp; PUBLIC_WORDS],
+        bus: [Ef; 2],
+    ) -> Result<Ef> {
         Ok(relation(key, public, bus, Ef::ZERO)?.public)
     }
 
@@ -578,8 +606,8 @@ pub mod native {
     /// Rejects a two-tree key, degenerate bus challenges and a point of the
     /// wrong length.
     #[expect(clippy::too_many_arguments, reason = "one value for each challenge")]
-    pub fn air(
-        key: &Key,
+    pub fn air<M: Air>(
+        key: &Key<M>,
         public: &[Fp; PUBLIC_WORDS],
         bus: [Ef; 2],
         alpha: Ef,
@@ -588,12 +616,13 @@ pub mod native {
         point: &[Ef],
         main: &[Ef; MAIN_OPENINGS],
     ) -> Result<Ef> {
-        if !key.policy.one_tree || point.len() != key.layout.row_log {
+        if !key.policy.one_tree || point.len() != key.layout.row_log() {
             return Err(RvmError::Statement);
         }
         let relation = relation(key, public, bus, alpha)?;
-        let selectors = selectors_at_point(&mut Native, &key.layout, point);
+        let selectors = key.layout.selectors_at_point(&mut Native, point);
         Ok(evaluate_one_tree(
+            &key.layout,
             &mut Native,
             &one_tree_row(main),
             &selectors,
@@ -618,15 +647,14 @@ pub mod native {
 #[cfg(feature = "prover")]
 mod prover {
     use super::{
-        AUX_OPENINGS, CHIP_CONSTRAINTS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, LEAVES, Layout,
+        AUX_OPENINGS, Air, CHIP_CONSTRAINTS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, LEAVES,
         MAIN_OPENINGS, NEXT_COLS, Native, PAIRS, PublicInputs, Result, Row, RvmError, StageA,
         StageATranscript, aux_value, batch, challenges, commit, evaluate, evaluate_one_tree, gkr,
-        horner, one_tree_row, opened_row, public_words, relation, selectors_at_point, start,
-        sumcheck_round,
+        horner, one_tree_row, opened_row, public_words, relation, start, sumcheck_round,
     };
     use crate::{
         air::terms,
-        layout::{sel, selectors_at_row, slot},
+        layout::{sel, slot},
         poly::{eq_table, interpolate},
         witness::{Trace, auxiliary, row},
     };
@@ -701,7 +729,7 @@ mod prover {
     fn openings<const N: usize>(
         table: &[Fp],
         eq: &[Ef],
-        l: &Layout,
+        row_log: usize,
         columns: &[usize],
         next: usize,
     ) -> [Ef; N] {
@@ -711,8 +739,8 @@ mod prover {
         let values: Vec<Ef> = list
             .into_par_iter()
             .map(|(col, skip)| {
-                let at = slot(0, col, l.row_log);
-                let values = &table[at + skip..at + l.rows()];
+                let at = slot(0, col, row_log);
+                let values = &table[at + skip..at + (1 << row_log)];
                 values.iter().zip(eq).map(|(&v, &e)| e * v).sum()
             })
             .collect();
@@ -721,9 +749,10 @@ mod prover {
 
     /// The batched opening functional: the columns of this row, then the
     /// leading columns of the next one.
-    fn weights(eq: Vec<Ef>, eta: Ef, l: &Layout) -> [Tensor; 2] {
-        let mut next = vec![Ef::ZERO; l.rows()];
-        next[1..].copy_from_slice(&eq[..l.rows() - 1]);
+    fn weights(eq: Vec<Ef>, eta: Ef) -> [Tensor; 2] {
+        let rows = eq.len();
+        let mut next = vec![Ef::ZERO; rows];
+        next[1..].copy_from_slice(&eq[..rows - 1]);
         let mut power = Ef::ONE;
         let mut powers = |count| {
             let mut column = || {
@@ -742,29 +771,30 @@ mod prover {
     /// Prove that `evaluate`, weighted by equality with `rho`, sums to `claim`
     /// and append the messages. Returns the point and the claimed value there.
     #[expect(clippy::too_many_arguments, reason = "the statement and the channel")]
-    fn zerocheck(
+    fn zerocheck<M: Air>(
         t: &mut StageATranscript,
         out: &mut Vec<u8>,
         [main, aux]: [&[Fp]; 2],
-        l: &Layout,
+        air: &M,
         evaluate: &(impl Fn(&Row<Ef>, &Selectors) -> Ef + Sync),
         mut claim: Ef,
         rho: &[Ef],
         honest: bool,
     ) -> Result<(Vec<Ef>, Ef)> {
-        let mut point = Vec::with_capacity(l.row_log);
+        let row_log = air.row_log();
+        let mut point = Vec::with_capacity(row_log);
         // The folded table is wide. It is stored only once it is small, and
         // computed from the committed tables before that.
         let mut table: Vec<[Ef; WIDTH]> = Vec::new();
-        for j in 0..l.row_log {
+        for j in 0..row_log {
             let eq = eq_table(&rho[j + 1..]);
             let folds = eq_table(&point);
             let base = |r: usize| {
                 let mut out = [Ef::ZERO; WIDTH];
                 for (i, &e) in folds.iter().enumerate() {
                     let r = r * folds.len() + i;
-                    let row = row(main, aux, r, l.row_log);
-                    let v = flatten(&row, &selectors_at_row(l, r));
+                    let row = row(main, aux, r, row_log);
+                    let v = flatten(&row, &air.selectors_at_row(r));
                     if j == 0 {
                         return v;
                     }
@@ -812,23 +842,23 @@ mod prover {
     ///
     /// # Errors
     /// Rejects a trace that does not match the key or violates a constraint.
-    pub fn prove(key: &Key, public: PublicInputs, trace: &Trace) -> Result<Vec<u8>> {
+    pub fn prove<M: Air>(key: &Key<M>, public: PublicInputs, trace: &Trace<M>) -> Result<Vec<u8>> {
         run(key, public, trace, true)
     }
 
     /// The prover body. Tests disable `honest` to obtain proofs of false
     /// statements.
-    pub(crate) fn run(
-        key: &Key,
+    pub(crate) fn run<M: Air>(
+        key: &Key<M>,
         public: PublicInputs,
-        trace: &Trace,
+        trace: &Trace<M>,
         honest: bool,
     ) -> Result<Vec<u8>> {
         let schedule = key.policy.schedule()?;
         let public = public_words(public);
-        let l = &key.layout;
+        let (l, row_log) = (&key.layout, key.layout.row_log());
         if honest && (trace.layout, trace.program) != (key.layout, key.program)
-            || trace.main.len() != COLS << l.row_log
+            || trace.main.len() != COLS << row_log
         {
             return Err(RvmError::Statement);
         }
@@ -856,7 +886,7 @@ mod prover {
         send(committed.roots().0, aux_first);
         let [alpha] = challenges(&mut t, b"alpha")?;
         let relation = relation(key, &public, bus, alpha)?;
-        let mut rho = vec![Ef::ZERO; l.row_log];
+        let mut rho = vec![Ef::ZERO; row_log];
         t.challenge_fields(b"rho", 0, &mut rho)?;
 
         let (point, claim) = zerocheck(
@@ -864,7 +894,7 @@ mod prover {
             &mut out,
             [&trace.main, &aux],
             l,
-            &|row, s| evaluate(&mut Native, row, s, &relation),
+            &|row, s| evaluate(l, &mut Native, row, s, &relation),
             Ef::ZERO,
             &rho,
             honest,
@@ -872,12 +902,12 @@ mod prover {
         let eq = eq_table(&point);
         let all: Vec<usize> = (0..COLS).collect();
         let used: Vec<usize> = (0..3).chain(INV..INV + 3 * PAIRS).collect();
-        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, l, &all, NEXT_COLS);
-        let opened: [Ef; AUX_OPENINGS] = openings(&aux, &eq, l, &used, 3);
+        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, row_log, &all, NEXT_COLS);
+        let opened: [Ef; AUX_OPENINGS] = openings(&aux, &eq, row_log, &used, 3);
         if honest {
-            let selectors = selectors_at_point(&mut Native, l, &point);
+            let selectors = l.selectors_at_point(&mut Native, &point);
             let row = opened_row(&main, &opened);
-            if evaluate(&mut Native, &row, &selectors, &relation) != claim {
+            if evaluate(l, &mut Native, &row, &selectors, &relation) != claim {
                 return Err(RvmError::Relation);
             }
         }
@@ -890,7 +920,7 @@ mod prover {
         let proof = committed
             .prove_direct_dual(
                 t.state(),
-                &weights(eq, eta, l),
+                &weights(eq, eta),
                 Ef::from_base(aux_first),
                 Ef::from_base(main_first),
                 aux_value(&opened, eta),
@@ -902,13 +932,13 @@ mod prover {
     }
 
     /// The prover body of a machine without an `aux` table.
-    fn run_one_tree(
-        key: &Key,
+    fn run_one_tree<M: Air>(
+        key: &Key<M>,
         public: &[Fp; super::PUBLIC_WORDS],
-        trace: &Trace,
+        trace: &Trace<M>,
         honest: bool,
     ) -> Result<Vec<u8>> {
-        let l = &key.layout;
+        let (l, row_log) = (&key.layout, key.layout.row_log());
         let mut out = Vec::new();
         let mut t = start(key, public)?;
         let committed = Committed::<StageA>::new(key.policy.schedule()?, &trace.main, None)
@@ -921,18 +951,18 @@ mod prover {
         // The lookup terms do not depend on alpha.
         let partial = relation(key, public, bus, Ef::ZERO)?;
         let aux = vec![Fp::ZERO; trace.main.len()];
-        let mut leaves = vec![[Ef::ZERO, Ef::ONE]; LEAVES * l.rows()];
+        let mut leaves = vec![[Ef::ZERO, Ef::ONE]; LEAVES << row_log];
         leaves
             .par_chunks_exact_mut(LEAVES)
             .enumerate()
             .for_each(|(r, out)| {
-                let row = row(&trace.main, &aux, r, l.row_log);
-                let t = terms(&row, &selectors_at_row(l, r), &partial);
+                let row = row(&trace.main, &aux, r, row_log);
+                let t = terms(l, &row, &l.selectors_at_row(r), &partial);
                 for (o, v) in out.iter_mut().zip(t.num.into_iter().zip(t.den)) {
                     *o = v.into();
                 }
             });
-        let leaf = gkr::prove(&mut t, &mut out, leaves, l.row_log, partial.public, honest)?;
+        let leaf = gkr::prove(&mut t, &mut out, leaves, row_log, partial.public, honest)?;
         let [alpha] = challenges(&mut t, b"alpha")?;
         let relation = relation(key, public, bus, alpha)?;
         let batch = batch(&leaf.term, leaf.lambda);
@@ -941,18 +971,18 @@ mod prover {
             &mut out,
             [&trace.main, &aux],
             l,
-            &|row, s| evaluate_one_tree(&mut Native, row, s, &relation, &batch),
+            &|row, s| evaluate_one_tree(l, &mut Native, row, s, &relation, &batch),
             relation.alpha[CHIP_CONSTRAINTS] * leaf.claim,
-            &leaf.row[..l.row_log],
+            &leaf.row[..row_log],
             honest,
         )?;
         let eq = eq_table(&point);
         let all: Vec<usize> = (0..COLS).collect();
-        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, l, &all, NEXT_COLS);
+        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, row_log, &all, NEXT_COLS);
         if honest {
-            let selectors = selectors_at_point(&mut Native, l, &point);
+            let selectors = l.selectors_at_point(&mut Native, &point);
             let row = one_tree_row(&main);
-            if evaluate_one_tree(&mut Native, &row, &selectors, &relation, &batch) != claim {
+            if evaluate_one_tree(l, &mut Native, &row, &selectors, &relation, &batch) != claim {
                 return Err(RvmError::Relation);
             }
         }
@@ -963,7 +993,7 @@ mod prover {
         let [eta] = challenges(&mut t, b"eta")?;
         // The table is small enough for dense weights.
         let mut dense = vec![Ef::ZERO; trace.main.len()];
-        for term in weights(eq, eta, l) {
+        for term in weights(eq, eta) {
             (dense.par_chunks_mut(term.rows.len()))
                 .zip(&term.cols)
                 .for_each(|(out, &c)| {

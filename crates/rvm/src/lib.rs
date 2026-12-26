@@ -21,6 +21,8 @@ extern crate alloc;
 pub mod air;
 #[cfg(feature = "prover")]
 pub mod circuit;
+#[cfg(any(test, feature = "test-vectors"))]
+pub mod example;
 pub mod gkr;
 pub mod layout;
 #[cfg(feature = "prover")]

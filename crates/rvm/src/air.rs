@@ -158,8 +158,6 @@ impl<V: Copy> Row<V> {
 /// Challenges and public values of the constraint polynomial.
 #[derive(Clone, Copy, Debug)]
 pub struct Relation<V> {
-    /// Block sizes.
-    pub layout: Layout,
     /// Powers of `alpha`.
     pub alpha: [V; CONSTRAINTS],
     /// Powers of `beta`.
@@ -187,9 +185,9 @@ fn powers<A: Arith, const N: usize>(a: &mut A, x: A::V) -> [A::V; N] {
 impl<V: Copy> Relation<V> {
     /// Bind the statement. `inverse` computes a reciprocal, which exists
     /// unless a public tuple hits the pole.
-    pub fn new<A: Arith<V = V>>(
+    pub fn new<A: Arith<V = V>, M: Air>(
         a: &mut A,
-        layout: Layout,
+        air: &M,
         program: [V; 4],
         public: &[V; PUBLIC_WORDS],
         [beta, gamma]: [V; 2],
@@ -197,6 +195,114 @@ impl<V: Copy> Relation<V> {
         mut inverse: impl FnMut(&mut A, V) -> Option<V>,
     ) -> Option<Self> {
         let beta: [V; bus::WIDTH] = powers(a, beta);
+        let public = air.public_sum(a, public, &beta, gamma, &mut inverse)?;
+        Some(Self {
+            alpha: powers(a, alpha),
+            beta,
+            gamma,
+            public,
+            program,
+        })
+    }
+}
+
+/// A reciprocal, which does not exist at a pole.
+pub type Inverse<'f, A> = dyn FnMut(&mut A, <A as Arith>::V) -> Option<<A as Arith>::V> + 'f;
+
+/// A relation that the two-tree proof system proves and the recursion
+/// program verifies: one `main` table of [`COLS`] columns, of which the
+/// leading [`NEXT_COLS`] are also read at the next row, constraints of
+/// degree at most [`DEGREE`](crate::layout::DEGREE) batched by the powers of
+/// `alpha` below [`CHIP_CONSTRAINTS`], and [`TERMS`] lookup terms per row on
+/// a bus that the public words balance.
+///
+/// Everything is written once over [`Arith`], so the prover, the native
+/// verifier and the recursion program evaluate the same relation. The
+/// generic machine is [`Layout`]; a dedicated circuit implements this trait
+/// and is shrunk by [`crate::recursion::shrink`] onto the same machines.
+///
+/// Selectors are multilinear in the row bits: [`Air::selectors_at_point`]
+/// is the extension of [`Air::selectors_at_row`]. Slots [`sel::FIRST`] and
+/// [`sel::LAST`] must hold the indicators of the first and last row, which
+/// start and end the running sum of the bus.
+pub trait Air: Copy + Sync + PartialEq + core::fmt::Debug {
+    /// Bytes of the relation in the protocol description.
+    type Id: AsRef<[u8]>;
+    /// Logarithm of the trace height.
+    fn row_log(&self) -> usize;
+    /// Whether the parameters describe a valid relation.
+    fn is_valid(&self) -> bool;
+    /// Bytes that identify the relation in the protocol description.
+    fn id(&self) -> Self::Id;
+    /// A tag appended to the protocol description. Every relation except
+    /// the generic machine has one, so that no two descriptions collide.
+    fn tag(&self) -> Option<&'static [u8]>;
+    /// Selectors at one row.
+    fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT];
+    /// Selectors at a verifier point.
+    fn selectors_at_point<A: Arith>(&self, a: &mut A, point: &[A::V]) -> [A::V; sel::COUNT];
+    /// The public side of the bus: minus the sum of the lookup terms of all
+    /// rows. `inverse` computes a reciprocal.
+    fn public_sum<A: Arith>(
+        &self,
+        a: &mut A,
+        public: &[A::V; PUBLIC_WORDS],
+        beta: &[A::V; bus::WIDTH],
+        gamma: A::V,
+        inverse: &mut Inverse<'_, A>,
+    ) -> Option<A::V>;
+    /// Lookup terms of one row.
+    fn terms<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+    ) -> Terms<A::V>;
+    /// The batched constraints of one row. `lookups` maps the lookup terms
+    /// of the row to their batched constraints; the result adds the chips.
+    fn constraints<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+        lookups: impl FnOnce(&mut A, &Terms<A::V>) -> A::V,
+    ) -> A::V;
+}
+
+impl Air for Layout {
+    type Id = [u8; 8 * 13];
+    fn row_log(&self) -> usize {
+        self.row_log
+    }
+    fn is_valid(&self) -> bool {
+        Layout::is_valid(self)
+    }
+    fn id(&self) -> Self::Id {
+        let mut out = [0; 8 * 13];
+        for (o, x) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.sizes()) {
+            *o = (x as u64).to_be_bytes();
+        }
+        out
+    }
+    fn tag(&self) -> Option<&'static [u8]> {
+        None
+    }
+    fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT] {
+        crate::layout::selectors_at_row(self, row)
+    }
+    fn selectors_at_point<A: Arith>(&self, a: &mut A, point: &[A::V]) -> [A::V; sel::COUNT] {
+        crate::layout::selectors_at_point(a, self, point)
+    }
+    fn public_sum<A: Arith>(
+        &self,
+        a: &mut A,
+        public: &[A::V; PUBLIC_WORDS],
+        beta: &[A::V; bus::WIDTH],
+        gamma: A::V,
+        inverse: &mut Inverse<'_, A>,
+    ) -> Option<A::V> {
         let mut sum = [a.zero(); PUBLIC_WORDS];
         for (i, (s, &x)) in sum.iter_mut().zip(public).enumerate() {
             // The verifier reads the public cells.
@@ -206,14 +312,29 @@ impl<V: Copy> Relation<V> {
             let den = a.fma(minus[0], beta[0], den);
             *s = inverse(a, den)?;
         }
-        let public = a.sum(&sum);
-        Some(Self {
-            layout,
-            alpha: powers(a, alpha),
-            beta,
-            gamma,
-            public,
-            program,
+        Some(a.sum(&sum))
+    }
+    fn terms<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+    ) -> Terms<A::V> {
+        let g = Groups::new(a, row, s);
+        terms_with(a, row, s, &g, r, self)
+    }
+    fn constraints<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+        lookups: impl FnOnce(&mut A, &Terms<A::V>) -> A::V,
+    ) -> A::V {
+        evaluate_with(a, row, s, r, |a, g| {
+            let t = terms_with(a, row, s, g, r, self);
+            lookups(a, &t)
         })
     }
 }
@@ -300,6 +421,7 @@ fn terms_with<A: Arith>(
     s: &[A::V; sel::COUNT],
     g: &Groups<A::V>,
     r: &Relation<A::V>,
+    l: &Layout,
 ) -> Terms<A::V> {
     let zero = a.zero();
     let mut t = Terms {
@@ -311,18 +433,18 @@ fn terms_with<A: Arith>(
         core::array::from_fn(|i| a.mul(c, r.beta[i]))
     };
 
-    ports(a, row, s, g, r, &minus, &mut t);
+    ports(a, row, s, g, (r, l), &minus, &mut t);
     let reads = a.sum(&[s[sel::TRANSCRIPT], s[sel::TO_CHAIN]]);
     if !a.absent(reads) {
-        rate(a, row, s, g, r, reads, &mut t);
+        rate(a, row, s, g, (r, l), reads, &mut t);
     }
     if !a.absent(g.fold) {
         requests(a, row, s, g, r, &mut t);
     }
     if !a.absent(g.program) {
-        instructions(a, row, s, g, r, &mut t);
+        instructions(a, row, s, g, (r, l), &mut t);
     }
-    program_hash(a, row, s, r, &mut t);
+    program_hash(a, row, s, (r, l), &mut t);
     chains(a, row, s, g, r, &mut t);
     t
 }
@@ -334,11 +456,11 @@ fn ports<A: Arith>(
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
     g: &Groups<A::V>,
-    r: &Relation<A::V>,
+    (r, l): (&Relation<A::V>, &Layout),
     minus: &[A::V; 5],
     t: &mut Terms<A::V>,
 ) {
-    let (m, l) = (&row.main, &r.layout);
+    let m = &row.main;
     let (zero, one) = (a.zero(), a.one());
     let q: [A::V; 4] = core::array::from_fn(|i| m[ctl::POINTER + i]);
     let [equality, base, ext] = [s[sel::EQUALITY], s[sel::BASE], s[sel::EXT]];
@@ -488,14 +610,14 @@ fn rate<A: Arith>(
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
     g: &Groups<A::V>,
-    r: &Relation<A::V>,
+    (r, l): (&Relation<A::V>, &Layout),
     reads: A::V,
     t: &mut Terms<A::V>,
 ) {
     let (m, b, one) = (&row.main, &r.beta, a.one());
     let chain = s[sel::TO_CHAIN];
-    let block = tape_block(a, g, &r.layout);
-    let first = a.base(small(r.layout.tape_in()));
+    let block = tape_block(a, g, l);
+    let first = a.base(small(l.tape_in()));
     let address = a.sum(&[block, first]);
     let tape_in = a.mul(s[sel::TRANSCRIPT], address);
     let c = a.base(Fp::MINUS_ONE);
@@ -584,10 +706,10 @@ fn instructions<A: Arith>(
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
     g: &Groups<A::V>,
-    r: &Relation<A::V>,
+    (r, l): (&Relation<A::V>, &Layout),
     t: &mut Terms<A::V>,
 ) {
-    let (m, b, l) = (&row.main, &r.beta, &r.layout);
+    let (m, b) = (&row.main, &r.beta);
     let zero = a.zero();
     let word = |a: &mut A, at: usize| {
         let shift = |i: usize| Fp::from_u64(1 << (ADDRESS_BITS * i));
@@ -632,10 +754,10 @@ fn program_hash<A: Arith>(
     a: &mut A,
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
-    r: &Relation<A::V>,
+    (r, l): (&Relation<A::V>, &Layout),
     t: &mut Terms<A::V>,
 ) {
-    let (m, b, l) = (&row.main, &r.beta, &r.layout);
+    let (m, b) = (&row.main, &r.beta);
     let two = a.base(small(2));
     let constant = s[sel::CONSTANT];
     if !a.absent(constant) {
@@ -774,9 +896,8 @@ fn chains<A: Arith>(
 
 /// Lookup terms of one row.
 #[must_use]
-pub fn terms(row: &Row<Ef>, s: &[Ef; sel::COUNT], r: &Relation<Ef>) -> Terms<Ef> {
-    let g = Groups::new(&mut Native, row, s);
-    terms_with(&mut Native, row, s, &g, r)
+pub fn terms<M: Air>(air: &M, row: &Row<Ef>, s: &[Ef; sel::COUNT], r: &Relation<Ef>) -> Terms<Ef> {
+    air.terms(&mut Native, row, s, r)
 }
 
 /// Recompose three base lanes.
@@ -1293,10 +1414,9 @@ fn lookups<A: Arith>(
     a: &mut A,
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
-    g: &Groups<A::V>,
+    t: &Terms<A::V>,
     r: &Relation<A::V>,
 ) -> A::V {
-    let t = terms_with(a, row, s, g, r);
     let zero = a.zero();
     let mut total = Pairs::<A::V, { PAIRS + 2 }>::new(zero);
     let minus = a.base(Fp::MINUS_ONE);
@@ -1336,16 +1456,17 @@ pub struct Batch<V> {
     pub rest: V,
 }
 
-/// Evaluate the batched constraints. The result is zero at every row of an
-/// accepted trace.
+/// Evaluate the batched constraints of `air`. The result is zero at every
+/// row of an accepted trace.
 #[must_use]
-pub fn evaluate<A: Arith>(
+pub fn evaluate<A: Arith, M: Air>(
+    air: &M,
     a: &mut A,
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
     r: &Relation<A::V>,
 ) -> A::V {
-    evaluate_with(a, row, s, r, |a, g| lookups(a, row, s, g, r))
+    air.constraints(a, row, s, r, |a, t| lookups(a, row, s, t, r))
 }
 
 /// Evaluate the batched chip constraints plus `alpha^CHIP_CONSTRAINTS` times
@@ -1353,15 +1474,15 @@ pub fn evaluate<A: Arith>(
 /// the random row, is that power times the claim of the lookup argument. The
 /// `aux` part of the row is not read.
 #[must_use]
-pub fn evaluate_one_tree<A: Arith>(
+pub fn evaluate_one_tree<A: Arith, M: Air>(
+    air: &M,
     a: &mut A,
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
     r: &Relation<A::V>,
     batch: &Batch<A::V>,
 ) -> A::V {
-    evaluate_with(a, row, s, r, |a, g| {
-        let t = terms_with(a, row, s, g, r);
+    air.constraints(a, row, s, r, |a, t| {
         let pairs = |w: &[A::V; TERMS], v: &[A::V; TERMS]| -> [(A::V, A::V); TERMS] {
             core::array::from_fn(|i| (w[i], v[i]))
         };

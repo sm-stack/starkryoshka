@@ -15,9 +15,9 @@ use starkryoshka_transcript::poseidon2::{Digest, encode};
 use starkryoshka_whir::WhirParams;
 
 use crate::{
-    air::{Arith, FOLD_LOG, PUBLIC_WORDS, Relation, Row, evaluate},
+    air::{Air, Arith, FOLD_LOG, PUBLIC_WORDS, Relation, Row, evaluate},
     circuit::{Circuit, Finished, Opening, Round, Var, leaf_digest},
-    layout::{COL_LOG, COLS, DEGREE, INV, Layout, PAIRS, selectors_at_point, subgroup},
+    layout::{COL_LOG, COLS, DEGREE, INV, Layout, PAIRS, subgroup},
     proof::{AUX_OPENINGS, Key, MAIN_OPENINGS, Policy, RvmError, public_words},
 };
 
@@ -221,14 +221,14 @@ fn lift(d: &Digest) -> [Ef; 4] {
     d.map(Ef::from_base)
 }
 
-/// Verify one proof of a machine with the given layout and schedule.
+/// Verify one two-tree proof of the relation `air` with the given schedule.
 /// `description` is the digest of its protocol description.
 ///
 /// The program digest and the public words of the proof are read from the
 /// transcript, so that the caller constrains them.
-pub fn verify(
+pub fn verify<M: Air>(
     c: &mut Circuit,
-    layout: Layout,
+    air: M,
     p: &WhirParams,
     description: Digest,
     (program, public): (Digest, [Fp; PUBLIC_WORDS]),
@@ -255,11 +255,11 @@ pub fn verify(
     let bus = [c.draw(), c.draw()];
     let aux_table = commit(c, proof);
     let alpha = c.draw();
-    let rho: Vec<Var> = (0..layout.row_log).map(|_| c.draw()).collect();
+    let rho: Vec<Var> = (0..air.row_log()).map(|_| c.draw()).collect();
 
     // Zerocheck. The constant term of a message follows from the claim.
     let mut claim = Var::ZERO;
-    let mut point = Vec::with_capacity(layout.row_log);
+    let mut point = Vec::with_capacity(air.row_log());
     for &rho in &rho {
         let m = c.absorb(&proof.fields(DEGREE));
         let r = c.draw();
@@ -275,7 +275,7 @@ pub fn verify(
     let eta = c.draw();
     let relation = Relation::new(
         c,
-        layout,
+        &air,
         statement.program,
         &statement.public,
         bus,
@@ -295,8 +295,8 @@ pub fn verify(
         |i| aux.at(3 + 3 * PAIRS + i),
     );
     if let Some(relation) = relation {
-        let selectors = selectors_at_point(c, &layout, &point);
-        let value = evaluate(c, &row, &selectors, &relation);
+        let selectors = air.selectors_at_point(c, &point);
+        let value = evaluate(&air, c, &row, &selectors, &relation);
         c.equal(value, claim);
     }
 
@@ -468,7 +468,7 @@ fn whir(
 /// Statement of the proof that verifies a proof for `key`. Its program key
 /// commits to the program of `key` and to the inner program key.
 #[must_use]
-pub fn outer_statement(key: &Key, public: PublicInputs) -> PublicInputs {
+pub fn outer_statement<M: Air>(key: &Key<M>, public: PublicInputs) -> PublicInputs {
     let words = public_words(public);
     let mut cells = [Ef::ZERO; 8];
     let digests = key.program.iter().chain(&words[1..5]);
@@ -482,12 +482,14 @@ pub fn outer_statement(key: &Key, public: PublicInputs) -> PublicInputs {
 }
 
 /// The shrink program: verify one proof for `key` and pass its statement on.
-/// Returns the outer statement and the circuit.
+/// Returns the outer statement and the circuit. The relation of `key` is the
+/// generic machine or any dedicated [`Air`]; the circuit is the same kind
+/// either way, so [`complete`] places both on the same shrink machine.
 ///
 /// # Errors
 /// Rejects an invalid key and one-tree machines.
-pub fn shrink(
-    key: &Key,
+pub fn shrink<M: Air>(
+    key: &Key<M>,
     public: PublicInputs,
     proof: &mut ProofReader,
 ) -> Result<(PublicInputs, Circuit), RvmError> {
@@ -541,7 +543,7 @@ pub fn complete(policy: Policy, circuit: Circuit) -> Result<Finished, RvmError> 
 ///
 /// # Errors
 /// Rejects an inner verifier that exceeds the machine.
-pub fn shrink_key(policy: Policy, inner: &Key) -> Result<Key, RvmError> {
+pub fn shrink_key<M: Air>(policy: Policy, inner: &Key<M>) -> Result<Key, RvmError> {
     let public = PublicInputs {
         zkvm_id: ZkVmId::LeanVm,
         program_vkey: [0; 32],
