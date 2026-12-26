@@ -1868,6 +1868,73 @@ mod dedicated {
 /// The registry model on the production chain fixtures: the generic chain
 /// `[adapter, shrink n20]` maps the adapter statement to the statement that
 /// the core proves.
+/// Differential vectors of the L1 registry (`tarn/stage-b-rvm/contracts`):
+/// depth 2 and 3 chains from the production fixtures, an aliased key and
+/// field-boundary lanes. `RVM_REGISTRY_VECTORS_OUTPUT=<path>` rewrites the
+/// file; otherwise the checked-in file must match.
+#[test]
+fn registry_vectors_match_the_solidity_fixture() {
+    use crate::proof::canonical;
+    use crate::registry::{chain_vkey, step};
+    use starkryoshka_field::MODULUS;
+    use starkryoshka_transcript::poseidon2::encode;
+    let hex = |b: &[u8; 32]| {
+        b.iter()
+            .fold(alloc::string::String::from("0x"), |mut s, x| {
+                use core::fmt::Write;
+                let _ = write!(s, "{x:02x}");
+                s
+            })
+    };
+    let read = |name: &str| ok(std::fs::read(fixture(name)));
+    let shrink = some(starkryoshka_transcript::poseidon2::decode(&some(
+        read("shrink_n20.program").as_slice().try_into().ok(),
+    )));
+    let adapter = adapter_key().program;
+    let third = Key::CORE_SHRINK.program;
+    let vk = statement().program_vkey;
+    let mut small = vk;
+    small[16..24].copy_from_slice(&7u64.to_be_bytes());
+    let mut alias = vk;
+    alias[16..24].copy_from_slice(&(MODULUS + 7).to_be_bytes());
+    let top = [0xff; 32];
+    let two = [adapter, shrink];
+    let three = [adapter, shrink, third];
+    assert_eq!(canonical(&alias), small);
+    assert_eq!(chain_vkey(&two, &alias), chain_vkey(&two, &small));
+    let entries = [
+        ("adapter", encode(adapter)),
+        ("shrink", encode(shrink)),
+        ("third", encode(third)),
+        ("vk", vk),
+        ("step", step(&adapter, &vk)),
+        ("v2", chain_vkey(&two, &vk)),
+        ("v3", chain_vkey(&three, &vk)),
+        ("small", small),
+        ("alias", alias),
+        ("vSmall", chain_vkey(&two, &small)),
+        ("top", top),
+        ("topCanonical", canonical(&top)),
+        ("vTop", chain_vkey(&two, &top)),
+    ];
+    let mut json = alloc::string::String::from("{\n");
+    for (i, (k, v)) in entries.iter().enumerate() {
+        let comma = if i + 1 == entries.len() { "" } else { "," };
+        let _ = core::fmt::Write::write_fmt(
+            &mut json,
+            format_args!("  \"{k}\": \"{}\"{comma}\n", hex(v)),
+        );
+    }
+    json += "}\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tarn/stage-b-rvm/contracts/test/fixtures/registry.json");
+    if let Ok(out) = std::env::var("RVM_REGISTRY_VECTORS_OUTPUT") {
+        ok(std::fs::write(out, &json));
+    } else {
+        assert_eq!(ok(std::fs::read_to_string(path)), json);
+    }
+}
+
 #[test]
 fn the_registry_chain_matches_the_production_fixtures() {
     use crate::registry::{Registry, RegistryError, chain_vkey, step};

@@ -1,6 +1,7 @@
 """Checks of `tarn/stage-b-rvm` for `make ci`.
 
     python3 scripts/stage_b_rvm.py lean   # kernel-check the Stage B RVM soundness
+    python3 scripts/stage_b_rvm.py forge  # generated constants, fmt and the Foundry suite
 
 `lean` builds the soundness package (incrementally: the frozen Stage B
 modules it imports are replayed, not rebuilt) and requires every theorem
@@ -57,8 +58,15 @@ def lean():
     print(f"tarn/stage-b-rvm soundness: {len(THEOREMS)} theorems, axioms {AXIOMS}")
 
 
+def forge():
+    subprocess.run([sys.executable, str(ROOT / "scripts/gen_poseidon2_sol.py"), "--check"], check=True)
+    subprocess.run(["forge", "fmt", "--check", "--root", str(PKG)], check=True)
+    subprocess.run(["forge", "build", "--root", str(PKG), "--sizes", "--deny", "warnings"], check=True)
+    subprocess.run(["forge", "test", "--root", str(PKG)], check=True)
+
+
 if __name__ == "__main__":
-    commands = {"lean": lean}
+    commands = {"lean": lean, "forge": forge}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: {sys.argv[0]} {{{'|'.join(commands)}}}")
     commands[sys.argv[1]]()
