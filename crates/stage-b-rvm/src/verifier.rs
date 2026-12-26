@@ -177,11 +177,34 @@ pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<Publics> {
     verify_with(&PRODUCTION, public, bytes)
 }
 
+/// Observer of the intermediate values of [`verify_probed`], so that a port
+/// of the verifier can be compared with it stage by stage. The unit probe
+/// records nothing.
+pub(crate) trait Probe {
+    /// Extension elements computed under `name`.
+    fn fields(&mut self, _name: &'static str, _values: &[Ef]) {}
+    /// Bytes computed under `name`.
+    fn bytes(&mut self, _name: &'static str, _values: &[u8]) {}
+}
+
+impl Probe for () {}
+
 /// [`verify`] at any schedule, for tests with cheap parameters.
 pub(crate) fn verify_with(
     params: &beep::Params,
     public: PublicInputs,
     bytes: &[u8],
+) -> Result<Publics> {
+    verify_probed(params, public, bytes, &mut ())
+}
+
+/// [`verify_with`], reporting intermediate values to `probe`.
+#[expect(clippy::too_many_lines, reason = "one fixed verification order")]
+pub(crate) fn verify_probed(
+    params: &beep::Params,
+    public: PublicInputs,
+    bytes: &[u8],
+    probe: &mut impl Probe,
 ) -> Result<Publics> {
     let key = Key::CORE_SHRINK;
     let (root, tail) = bytes.split_first_chunk::<32>().ok_or(Error::Encoding)?;
@@ -193,9 +216,25 @@ pub(crate) fn verify_with(
     let p = Publics::decode(raw)?;
     let words = public_words(public);
     let replay = native::replay(&key, &words, &p)?;
+    probe.fields("replay.statement", &replay.statement);
+    probe.fields("replay.value", &[replay.value]);
+    probe.fields("replay.sum", &[replay.sum]);
+    probe.fields("replay.leaf", &[replay.leaf]);
+    probe.fields("replay.zc", replay.zc.as_flattened());
+    probe.fields("replay.air", &[replay.air]);
+    probe.fields("replay.sc", replay.sc.as_flattened());
+    probe.fields("replay.ood", &[replay.ood]);
+    probe.fields("replay.answers", replay.answers.as_flattened());
+    probe.fields("replay.terms0", &replay.terms0);
+    probe.fields("replay.terms1", &replay.terms1);
+    probe.fields("replay.terminal", &[replay.terminal]);
     let mut t = Outer::transcript(params, public, root, raw)?;
+    probe.bytes("transcript.publics", &t.state());
     let deep = beep::read_deep_rows::<KH, { Outer::K0 }>(&mut t, y0)?;
+    probe.bytes("transcript.deep", &t.state());
     let (alpha, rho) = Outer::challenges(&mut t)?;
+    probe.fields("alpha", &[alpha]);
+    probe.fields("rho", &rho);
     let mut fields = zero
         .as_chunks::<24>()
         .0
@@ -224,13 +263,19 @@ pub(crate) fn verify_with(
     let cur: &[Ef; COLS] = open.first_chunk().ok_or(Error::Encoding)?;
     let next: [Ef; NEXT.len()] = core::array::from_fn(|i| open[COLS + i]);
     let shift: [Ef; SHIFT.len()] = core::array::from_fn(|i| open[COLS + NEXT.len() + i]);
+    probe.fields("point", &point);
+    probe.fields("claim", &[claim]);
     let s = select::evaluate(&point);
+    probe.fields("selectors", &s);
     let consts = Consts::new(p.coins, p.roots);
-    if air::evaluate(cur, &next, &shift, &s, &consts, alpha) != claim {
+    let relation = air::evaluate(cur, &next, &shift, &s, &consts, alpha);
+    probe.fields("relation", &[relation]);
+    if relation != claim {
         return Err(Error::Relation);
     }
     t.absorb_fields(b"stage-b-rvm/opening", 0, &open)?;
     let delta = t.challenge_field(b"delta", 0)?;
+    probe.fields("delta", &[delta]);
     let mut value = Ef::ZERO;
     let mut power = Ef::ONE;
     for &x in &open {
@@ -241,7 +286,11 @@ pub(crate) fn verify_with(
     let pos = Positions::new();
     let mut values = Values(Ef::ZERO);
     claims::emit(&pos, &replay, &p, w0, delta, &mut values);
+    probe.fields("openings.value", &[value]);
+    probe.fields("claims.value", &[values.0]);
     value += values.0;
+    probe.bytes("transcript.beep", &t.state());
+    let mut kernel = None;
     beep::verify_rows::<KH, { Outer::K0 }, COINS>(
         params,
         &mut t,
@@ -270,9 +319,16 @@ pub(crate) fn verify_with(
                 poly,
                 total,
             };
+            let rows = sink.total;
             claims::emit(&pos, &replay, &p, w0, delta, &mut sink);
+            kernel = Some((*coins, rows, sink.total));
             Ok(sink.total)
         },
     )?;
+    if let Some((coins, rows, total)) = kernel {
+        probe.fields("kernel.coins", &coins);
+        probe.fields("kernel.rows", &[rows]);
+        probe.fields("kernel.total", &[total]);
+    }
     Ok(p)
 }

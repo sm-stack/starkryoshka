@@ -738,3 +738,84 @@ fn the_lean_parameters_match_the_crate() -> Result {
     );
     Ok(())
 }
+
+/// Records the intermediate values of the verifier as hex strings: an
+/// extension element as its 24-byte wire form, bytes as they are.
+#[derive(Default)]
+struct Recorder(Vec<(&'static str, Vec<String>)>);
+
+impl crate::verifier::Probe for Recorder {
+    fn fields(&mut self, name: &'static str, values: &[Ef]) {
+        let hex = values.iter().map(|v| hex(&v.to_be_bytes())).collect();
+        self.0.push((name, hex));
+    }
+    fn bytes(&mut self, name: &'static str, values: &[u8]) {
+        self.0.push((name, vec![hex(values)]));
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(2 * bytes.len());
+    for b in bytes {
+        let _ = out.write_fmt(format_args!("{b:02x}"));
+    }
+    out
+}
+
+/// The call that `ProgramChainRegistry` makes to the core for a statement
+/// and a proof: `verify(bytes)` of the 96-byte header
+/// `abi.encode(uint256(zkvmId), V, publicValuesHash)` and the proof.
+fn core_calldata(statement: &[u8], proof: &[u8]) -> Vec<u8> {
+    let mut input = vec![0; 31];
+    input.extend(statement);
+    input.extend(proof);
+    let mut out = vec![0x8e, 0x76, 0x0a, 0xfe];
+    let mut word = [0u8; 32];
+    word[31] = 32;
+    out.extend(word);
+    let mut length = [0u8; 32];
+    length[24..].copy_from_slice(&(input.len() as u64).to_be_bytes());
+    out.extend(length);
+    out.extend(&input);
+    out.resize(out.len() + (32 - input.len() % 32) % 32, 0);
+    out
+}
+
+/// Gate G1 of the Tarn port: the intermediate values of the verifier on both
+/// production fixtures, written as JSON next to the core calldata to
+/// `$STAGE_B_RVM_G1_OUTPUT/<name>.{json,calldata}` when that is set. The
+/// Lean harness of `tarn/stage-b-rvm` computes the same values from the
+/// calldata and `scripts/stage_b_rvm.py replay` compares them.
+#[test]
+fn intermediates_for_the_lean_port() -> Result {
+    let out = std::env::var_os("STAGE_B_RVM_G1_OUTPUT").map(std::path::PathBuf::from);
+    for name in ["production", "counter"] {
+        let proof = own_fixture(&format!("{name}.bin"))?;
+        let statement = own_fixture(&format!("{name}.statement"))?;
+        let public = statement_of(&statement)?;
+        let mut recorder = Recorder::default();
+        crate::verifier::verify_probed(&PRODUCTION, public, &proof, &mut recorder)?;
+        assert_eq!(recorder.0.len(), 27);
+        if let Some(dir) = &out {
+            let body: Vec<String> = recorder
+                .0
+                .iter()
+                .map(|(k, v)| {
+                    let list: Vec<String> = v.iter().map(|x| format!("\"{x}\"")).collect();
+                    format!("  \"{k}\": [{}]", list.join(", "))
+                })
+                .collect();
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                format!("{{\n{}\n}}\n", body.join(",\n")),
+            )?;
+            std::fs::write(
+                dir.join(format!("{name}.calldata")),
+                core_calldata(&statement, &proof),
+            )?;
+        }
+    }
+    Ok(())
+}
