@@ -14,5 +14,9 @@
   "vSmall": "0xfb3ee9f576db76d41aea3a2dbb07d1ae205eb9b5ccfbc3dc8b09f55089aaea59",
   "top": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
   "topCanonical": "0x00000000fffffffe00000000fffffffe00000000fffffffe00000000fffffffe",
-  "vTop": "0xbc608fb0ddbfff43a0bdecb01f988cb8d4b73099e28e83c2ba0d1d4ba993fc3c"
+  "vTop": "0xbc608fb0ddbfff43a0bdecb01f988cb8d4b73099e28e83c2ba0d1d4ba993fc3c",
+  "counterAdapter": "0x636f756e74657201000000000000000200000000000000030000000000000004",
+  "counterShrink": "0x9a78fb7e01ac048531947926dbe104564d3dcca7ea4ef3b7733d0ad1640b45a4",
+  "counterVk": "0x0707070707070707070707070707070707070707070707070707070707070707",
+  "vCounter": "0x7b0def275af206c1d24fa575c939079f38e71667cfd7f4c7b0357c720b9402b1"
 }

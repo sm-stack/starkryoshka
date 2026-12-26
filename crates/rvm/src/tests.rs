@@ -1899,6 +1899,24 @@ fn registry_vectors_match_the_solidity_fixture() {
     let three = [adapter, shrink, third];
     assert_eq!(canonical(&alias), small);
     assert_eq!(chain_vkey(&two, &alias), chain_vkey(&two, &small));
+    // The dedicated Counter chain of `stage-b-rvm`'s `counter.bin`.
+    let counter = crate::example::Counter::PROGRAM;
+    let counter_shrink = ok(shrink_key(
+        Policy::SHRINK_N20,
+        &Key {
+            policy: Policy::ADAPTER_N24,
+            layout: crate::example::Counter { row_log: 18 },
+            program: counter,
+        },
+    ))
+    .program;
+    let counter_vk = crate::example::statement(5, 1 << 18).program_vkey;
+    let v_counter = chain_vkey(&[counter, counter_shrink], &counter_vk);
+    let statement = ok(std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../stage-b-rvm/fixtures/counter.statement"),
+    ));
+    assert_eq!(&statement[1..33], &v_counter[..]);
     let entries = [
         ("adapter", encode(adapter)),
         ("shrink", encode(shrink)),
@@ -1913,6 +1931,10 @@ fn registry_vectors_match_the_solidity_fixture() {
         ("top", top),
         ("topCanonical", canonical(&top)),
         ("vTop", chain_vkey(&two, &top)),
+        ("counterAdapter", encode(counter)),
+        ("counterShrink", encode(counter_shrink)),
+        ("counterVk", counter_vk),
+        ("vCounter", v_counter),
     ];
     // 256 random steps (xorshift64, fixed seed): canonical programs, keys
     // with any lanes, every fourth with a lane in the aliased range.
