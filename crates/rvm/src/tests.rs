@@ -1330,9 +1330,9 @@ fn core_shrink_production_proof() {
 /// `RVM_WRITE_STATEMENT=1` rewrites them.
 #[test]
 fn chain_statement_fixtures() {
-    let shrink = ok(shrink_key(Policy::SHRINK_N20, &adapter_key()));
+    let machine = ok(shrink_key(Policy::SHRINK_N20, &adapter_key()));
     let shrunk = ok(outer_statement(&adapter_key(), statement()));
-    let core = ok(outer_statement(&shrink, shrunk));
+    let core = ok(outer_statement(&machine, shrunk));
     let encode_statement = |p: PublicInputs| {
         let mut bytes = std::vec![p.zkvm_id as u8];
         bytes.extend(p.program_vkey);
@@ -1341,7 +1341,7 @@ fn chain_statement_fixtures() {
     };
     let files = [
         ("shrink_n20.statement", encode_statement(shrunk)),
-        ("shrink_n20.program", encode(shrink.program).to_vec()),
+        ("shrink_n20.program", encode(machine.program).to_vec()),
         ("core_n19.statement", encode_statement(core)),
     ];
     for (name, bytes) in files {

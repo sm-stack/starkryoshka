@@ -16,6 +16,7 @@ test:
 	cargo test --workspace
 	cargo test --workspace --all-features
 	cargo test --release -p starkryoshka-rvm --all-features
+	cargo test --release -p starkryoshka-stage-b-rvm --features prover
 	cargo run -p starkryoshka-cli -- emit-phase1b-vectors --check
 	cargo run -p starkryoshka-cli --no-default-features -- verify-phase1b-vectors
 	cargo run -p starkryoshka-cli --no-default-features -- verify-whir

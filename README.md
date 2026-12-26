@@ -609,10 +609,9 @@ Three approved items were measured and dropped:
   with the feature statically enabled. A lane-paired safe version is not
   vectorised and runs at 0.86×.
 
-The one-tree rate 2^-8 core is not built. A second open question is how
-a fixed program could be bound without hashing it or opening a second
-tree. With the auxiliary tree, rate 2^-8 exceeds the 4,096 Stage B rows
-(4,267 or more).
+The one-tree rate 2^-8 core is not built. With the auxiliary tree, rate
+2^-8 exceeds the 4,096 Stage B rows (4,267 or more). Phase 3 below
+answers the open question about binding the fixed program.
 
 ### Verified Stage B EVM core
 
@@ -800,3 +799,101 @@ Run the fast Stage A end-to-end test or compile an exported real upstream
 cargo test --release -p starkryoshka-wrapper-core --all-features --test leanvm_stage_a -- --nocapture
 cargo test --release -p starkryoshka-wrapper-core --all-features --test leanvm_stage_a -- --ignored --nocapture
 ```
+
+## Phase 3: RVM core to Stage B BEEP n18
+
+Phase 3 makes the RVM prover faster and adds a Stage B for the core
+machine. Neither `tarn/stage-b` nor the contracts changed.
+
+### RVM prover
+
+Only the WHIR prover changed, and every proof equals its fixture byte for
+byte. It now commits over up to 16 smaller cosets, so the low-rate layers
+use every thread, and it no longer copies the shifted table. Folding,
+messages, shift answers and leaf openings run in parallel. The opening
+functional stays a sum of tensor products (`whir::Tensor`) instead of a
+dense 2^24 vector. The first two zerocheck rounds read the committed tables.
+
+| M4 Pro, 12 threads | Before s | Before RSS | After s | After RSS | Proof B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| adapter n24 | 47.28 | 4.58 GB | 20.25 | 1.34 GB | 222,056 |
+| shrink n20 | 18.66 | 1.01 GB | 13.38 | 0.87 GB | 119,784 |
+| core n19 | 23.30 | 0.77 GB | 18.08 | 0.71 GB | 99,544 |
+
+Poseidon2 now dominates the profile, with extension multiplication
+second.
+
+### Stage B for the core machine
+
+[`crates/stage-b-rvm`](crates/stage-b-rvm) proves that a proof for
+`Key::CORE_SHRINK` verifies. Its trace has 4,096 rows of 64 columns:
+
+- 241 permutations of the RVM transcript.
+- 1,032 permutations of the authentication paths: one chain per query for
+  `aux`, one for `main` and one per round-one query.
+- One block of three rows per query: two fold rows and a term row.
+
+That is 3,948 rows. Permutation rows and chains use the frozen Stage B
+constraints, with 258 constraints in total.
+
+Every RVM challenge and every prover value outside the Merkle paths and
+the final polynomial is public. The verifier replays natively:
+
+- the zerocheck,
+- the constraint polynomial of the machine
+  (`starkryoshka_rvm::proof::native`),
+- the WHIR sumcheck chain and its terminal identity.
+
+The table proves that those values are the Fiat–Shamir transcript of a
+proof whose openings authenticate. Linear claims cover every rate lane of
+the transcript, padding included. The frozen Stage B leaves padding free.
+
+BEEP commits the 2^18 table as 64 round-0 rows of the same 4,096
+coefficients, with six round-0 folds. The second round is unchanged. Both
+codes are the n17 codes, so the kernel-checked Dual-LP list bound
+applies. The frozen Lean `Shape` has one fold count, so the (6, 5) instance
+is computed by [`soundcalc`](soundcalc/soundcalc_wrapper/stage_b_rvm.py)
+and is not kernel-checked. The n17 BEEP vectors still reproduce byte for
+byte.
+
+| Stage B BEEP n18, core fixture | Value |
+| --- | ---: |
+| Proof bytes (publics 8,872) | 46,208 |
+| Prove, production BEEP | 5.8–6.3 s, 0.66 GB |
+| Verify, Rust | 1.2 ms |
+| Stage B bits | 128.828 |
+| Wrapper n24 + n20 + n19 + Stage B bits | 128.583 |
+| End to end with a 130-bit inner proof | 128.124 |
+
+`pipeline_from_the_shrink_proof` runs the tail from scratch. The core
+program verifies the n20 fixture, proves n19 (17.7 s, identical to the
+fixture) and Stage B wraps it, at 1.14 GB peak. The adapter is still the
+sample program of `crates/rvm`; see the leanVM section below.
+
+```sh
+cargo test --release -p starkryoshka-stage-b-rvm --features prover
+cargo test --release -p starkryoshka-stage-b-rvm --features prover -- --ignored --nocapture
+```
+
+### Open questions
+
+- **Binding the fixed program without hashing it.** Stage B rows do not
+  need this. The 1,416 program-hash rows sit inside the core's 8,192 rows,
+  and Stage B pays only for the core's verifier. A one-tree core has to
+  replace the LogUp auxiliary tree (with LogUp-GKR, about 190
+  permutations and 570 rows). That gives about 3,731 rows at b0 = 8 and
+  a core prover near 3 s. It changes `Key::CORE_SHRINK`, so it belongs
+  with the next AIR change.
+- **Stage B n17 for the RVM core.** No schedule fits. The transcript alone
+  is about 720 rows, and any one-tree schedule needs at least 2,658.
+- **L1.** The verifier needs a separate `tarn/stage-b-rvm` package and
+  new contracts. The earlier estimate was 5.0–5.6M Osaka gas. Most of it
+  is the native RVM constraint evaluation, the 5,277-power claim
+  functional and about 46 KB of calldata. Not started; it needs approval.
+- **leanVM.** The leanVM Stage A wrapper is vacuous (see Phase 2). A sound
+  bridge runs the leanVM verifier as an adapter program, and that does
+  not fit yet:
+  - exact GF(2^64) carries need 2^18.33 rows, more than n24;
+  - 30.5k committed nodes press the 2^15-cell memory.
+  A GF(2) chip in the RVM AIR or a Goldilocks-native leanVM PCS would fix
+  it. Either changes the core key and needs approval.
