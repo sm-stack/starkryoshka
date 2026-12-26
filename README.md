@@ -838,9 +838,16 @@ length varies from proof to proof.
 | Peak RSS | 0.66 GB | 0.66 GB | 0.67 GB |
 | Verify, Rust | 1.2 ms | 1.2 ms | 1.4 ms |
 | Claim functional degree | 5,277 | 4,726 | 4,903 |
-| Stage B bits | 128.828 | 129.086 | 129.086 |
+| Stage B bits (conditional, see above) | 128.828 | 129.086 | 129.086 |
 | Wrapper n24 + n20 + n19 + Stage B bits | 128.583 | 128.797 | 128.813 |
-| End to end with a 130-bit inner proof | 128.124 | 128.276 | 128.287 |
+| Wrapper plus an assumed 130-bit inner proof | 128.124 | 128.276 | 128.287 |
+
+The wrapper bits are what this repository computes. An inner zkVM proof
+adds its own error: `make soundcalc` reports the wrapper alone, and
+`python -m soundcalc_wrapper --inner-bits N` adds an inner proof of `N`
+bits. A 128-bit inner proof gives less than 128 bits in total. The Stage B
+term stays conditional until `tarn/stage-b-rvm` checks the (6, 5) shape in
+the kernel.
 
 The one-tree time is one run on a busy machine, and nearly all of it is the
 29-bit nonce search. This proof's nonce is 1.20 × 10^9, 2.2 times the
@@ -876,13 +883,17 @@ authentication paths used. They now hold the running claim, a copy of the
 coin and the coordinate of the round. The free middle rows of the round-0
 query blocks check the four-way additions, one row per layer.
 
-**Every production proof should be below 40,000 bytes.** The length depends
-on how far the authentication paths overlap: 39,680 bytes on average, and
-about 3 % of proofs would exceed the limit (simulated). The prover
+**Every production proof is below 40,000 bytes.** The length depends on
+how far the authentication paths overlap: 39,680 bytes on average, and
+about 3 % of first attempts would exceed the limit (simulated). The prover
 therefore searches for another nonce of the second round, which has only 21
 bits of work, until the proof is short enough
-(`beep::Committed::open_within`, at most 64 nonces). The verifier does not
-depend on this, and the n17 proofs do not use it.
+(`beep::Committed::open_within`, at most 64 nonces). If none is, it grinds
+the next round-0 nonce and searches again, up to four times. If even that
+fails, `stage_b_rvm::prove` returns `Error::ProofTooLarge` instead of a
+long proof (`stage_b_rvm::MAX_BYTES`). The public `stage_b_rvm::verify`
+uses the production schedule only. The verifier does not depend on the
+length, and the n17 proofs do not use the search.
 
 `pipeline_from_the_shrink_proof` runs the tail from scratch. The core
 program verifies the n20 fixture, proves n19, identical to the fixture, and

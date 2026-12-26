@@ -1,5 +1,6 @@
 """Stage B BEEP n18 for the RVM core machine."""
 
+import pytest
 from soundcalc_wrapper import beep, stage_b_rvm
 from soundcalc_wrapper.profiles import LIMIT
 
@@ -61,7 +62,28 @@ def test_chain_with_stage_b_rvm_is_128_bit_secure():
     chain = stage_b_rvm.compose()
     assert len(chain.layers) == 3
     total = sum(a.union for a in chain.layers) + chain.stage_b.union
-    assert chain.wrapper_union == total
-    assert chain.wrapper_union < chain.e2e_union_with_130b_inner <= LIMIT
+    assert chain.wrapper_union == total <= LIMIT
     assert round(chain.wrapper_bits, 3) == 128.813
-    assert round(chain.e2e_bits, 3) == 128.287
+    # Without an explicit inner proof nothing is claimed beyond the wrapper.
+    assert chain.inner_union is None and chain.total_bits is None
+    assert "conditional" in chain.condition
+
+
+def test_inner_proof_is_reported_separately():
+    # A 130-bit inner proof, as an explicit assumption.
+    chain = stage_b_rvm.compose(inner_bits=130)
+    assert chain.wrapper_union < chain.total_union <= LIMIT
+    assert round(chain.total_bits, 3) == 128.287
+    # A 128-bit inner proof cannot give 128 bits end to end.
+    weak = stage_b_rvm.compose(inner_bits=128)
+    assert weak.total_bits < 128
+    for bad in (0, -1, 128.5):
+        with pytest.raises(ValueError):
+            stage_b_rvm.compose(inner_bits=bad)
+
+
+def test_report_marks_stage_b_conditional(capsys):
+    stage_b_rvm.report()
+    out = capsys.readouterr().out
+    assert "Wrapper" in out and "128.813" in out
+    assert "not assessed" in out and "conditional" in out

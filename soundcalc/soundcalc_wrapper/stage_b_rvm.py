@@ -96,24 +96,51 @@ def stage_b_rvm():
     return StageBRvm(terms, union)
 
 
+# The (k0, k1) = (6, 5) BEEP n18 shape is not an instance of the Lean `Shape`,
+# which has one fold count for both rounds. Until `tarn/stage-b-rvm` checks it
+# in the kernel, the Stage B term below is computed here only.
+STAGE_B_CONDITION = (
+    "Stage B BEEP n18 (k0=6, k1=5) is computed by soundcalc, not kernel-checked: "
+    "conditional until tarn/stage-b-rvm verifies the asymmetric shape"
+)
+
+
 @dataclass(frozen=True)
 class Composition:
+    """Soundness of the wrapper chain, and optionally of an inner proof.
+
+    The wrapper (adapter, shrink, core, Stage B) is reported on its own. An
+    inner proof is only added when its security is given explicitly; its
+    bits are an assumption about the inner zkVM, not computed here.
+    """
+
     layers: tuple
     stage_b: StageBRvm
     wrapper_union: Fraction
-    e2e_union_with_130b_inner: Fraction
+    inner_bits: int | None
+    inner_union: Fraction | None
+    condition: str = STAGE_B_CONDITION
 
     @property
     def wrapper_bits(self):
         return -math.log2(self.wrapper_union)
 
     @property
-    def e2e_bits(self):
-        return -math.log2(self.e2e_union_with_130b_inner)
+    def total_union(self):
+        if self.inner_union is None:
+            return None
+        return self.wrapper_union + self.inner_union
+
+    @property
+    def total_bits(self):
+        total = self.total_union
+        return None if total is None else -math.log2(total)
 
 
-def compose():
-    """Adapter n24 -> shrink n20 -> core n19 -> Stage B BEEP n18."""
+def compose(inner_bits=None):
+    """Adapter n24 -> shrink n20 -> core n19 -> Stage B BEEP n18, plus an
+    inner leanVM Case A proof of `inner_bits` bits if given. Its grinding is
+    a Goldilocks lane, so its error is inflated by the Case A work factor."""
     # Three rows per permutation and per query block, one block per work check.
     blocks = sum(rvm.CORE_SHRINK_N19.profile.num_queries) + 2
     if USED_ROWS > 1 << ROW_LOG or 3 * (PERMUTATIONS + blocks) != USED_ROWS:
@@ -127,11 +154,37 @@ def compose():
     layers = tuple(rvm.analyze_rvm_layer(spec) for spec in rvm.RVM_CHAIN)
     sb = stage_b_rvm()
     wrapper = sum((a.union for a in layers), sb.union)
-    inner = Fraction(1, 1 << 130) * leanvm.case_a_work_inflation()
-    e2e = wrapper + inner
-    if wrapper > LIMIT or e2e > LIMIT:
+    if wrapper > LIMIT:
         raise ValueError("RVM chain with Stage B BEEP n18 below 128 bits")
-    return Composition(layers, sb, wrapper, e2e)
+    inner = None
+    if inner_bits is not None:
+        if not isinstance(inner_bits, int) or inner_bits <= 0:
+            raise ValueError("inner_bits must be a positive integer")
+        inner = Fraction(1, 1 << inner_bits) * leanvm.case_a_work_inflation()
+    return Composition(layers, sb, wrapper, inner_bits, inner)
+
+
+def report(inner_bits=None):
+    """Print the RVM chain as a Markdown table."""
+    chain = compose(inner_bits)
+    rows = [(spec.name, f"{a.bits:.3f}") for spec, a in zip(rvm.RVM_CHAIN, chain.layers)]
+    print("## RVM chain (Stage B BEEP n18 for the core)")
+    print()
+    print("| Layer | Bits |")
+    print("|---|---|")
+    for name, bits in rows:
+        print(f"| {name} | {bits} |")
+    print(f"| Stage B BEEP n18 (conditional) | {chain.stage_b.bits:.3f} |")
+    print(f"| **Wrapper (union of the above)** | **{chain.wrapper_bits:.3f}** |")
+    if chain.inner_bits is None:
+        print("| Inner proof | not assessed (pass --inner-bits) |")
+    else:
+        print(f"| Inner proof (assumed {chain.inner_bits} b, Case A work factor) "
+              f"| {-math.log2(chain.inner_union):.3f} |")
+        print(f"| Wrapper and inner (union) | {chain.total_bits:.3f} |")
+    print()
+    print(f"Note: {chain.condition}.")
+    print()
 
 
 if GOLDILOCKS3.F != beep.params()["extSize"]:  # pragma: no cover

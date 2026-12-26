@@ -4,7 +4,7 @@ import argparse
 import math
 import sys
 
-from . import stages
+from . import stage_b_rvm, stages
 from .field import verify_field
 from .gas_model import estimate
 from .profiles import analyze, load_profiles, verify
@@ -213,10 +213,17 @@ def main():
     parser.add_argument(
         "--details", action="store_true", help="include every error term"
     )
+    parser.add_argument(
+        "--inner-bits",
+        type=int,
+        default=None,
+        help="assumed security of the inner zkVM proof, added to the RVM chain",
+    )
     args = parser.parse_args()
     try:
         verify_field()
         report(load_profiles(), args.details)
         stages.report(args.details)
+        stage_b_rvm.report(args.inner_bits)
     except (OSError, TypeError, ValueError, ArithmeticError) as exc:
         sys.exit(f"soundcalc: {exc}")
