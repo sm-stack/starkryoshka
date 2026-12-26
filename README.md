@@ -954,8 +954,8 @@ deployment library.
 upstream's verifier at `521e2b2`, under upstream's MIT or Apache-2.0
 license. It checks a whole aggregate: the statement hash of the claims, the
 execution proof and the claim on the guest program that the guest defers.
-`AggregateProof::reduce` returns the two remaining claims on the program
-instead of evaluating them. A fixed opening will discharge them in the RVM.
+`AggregateProof::reduce` returns the two remaining claims on the program.
+The dedicated AIR checks them together with a binary WHIR opening.
 
 The fixtures are a real proof from **our patched leanVM**, not vanilla
 upstream: Case A replaces upstream's Keccak outer Merkle tree and sponge
@@ -979,6 +979,21 @@ To export the fixtures again, apply the patch to a leanVM checkout, copy
 cargo test --release -p starkryoshka-leanvm-verifier --all-features
 ```
 
+### The leanVM Case A proof on L1
+
+The [Track 2 design and reproduction guide](docs/track2-leanvm-air-design.md)
+describes the dedicated n26 AIR, the guest commitment and the four-table
+opening. Case A occupies 970,045 of 1,048,576 rows. Its n24 bridge uses
+30,731 rows and 18,048 memory cells. The fixed n20 shrink, n19 core and
+n18 Stage B take the result to `ProgramChainRegistry.verifyFor` on a
+three-program chain. The final proof is **39,680 bytes** and the cold
+Osaka transaction costs **6,315,506 gas**.
+
+Run `python3 scripts/track2_sizing.py` for the witness counts.
+`make ci` checks the arithmetic, proof replay, soundness budget and
+Osaka transaction gas. `make qualify` also regenerates the proofs from
+the n26 fixture through Stage B and compares each with its checked-in bytes.
+
 ### Open questions
 
 - **Binding the fixed program without hashing it.** Stage B rows do not
@@ -990,11 +1005,3 @@ cargo test --release -p starkryoshka-leanvm-verifier --all-features
   given the three satellite pins. Both proofs and 104 mutations agree with
   the Rust verifier. A proof that the Lean source implements
   `BeepRvm.accept`, the verifier of the soundness theorem, remains open.
-- **leanVM in the RVM.** Track 2 replaces the generic n25 adapter plan by a
-  dedicated leanVM AIR that the RVM shrink layer verifies. Its counted
-  sizing is in
-  [`docs/track2-leanvm-air-design.md`](docs/track2-leanvm-air-design.md).
-  Measured on the Case A proof: 77,613 E·E products, 44,037 committed
-  values, 4,071 Poseidon2 and 13 Keccak-f permutations. The model needs
-  496,749 rows, so n25. The n25 proof reaches the core through the I-7 bridge,
-  because it does not fit the frozen `SHRINK_N20` blocks.

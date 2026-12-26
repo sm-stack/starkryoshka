@@ -1,6 +1,6 @@
 # Track 2 dedicated leanVM AIR · design v2
 
-This is the protocol specification before implementation. The verifier
+This document records the protocol and the Case A measurements. The verifier
 accepts a Case A execution for a registered guest and checks **both**
 bytecode claims. The native oracle is `verify_aggregate`. Its reduction
 alone leaves the raised and deferred claims outstanding.
@@ -19,6 +19,9 @@ limbs. They specify memory log, the six table sizes and the execution
 inverse rate log. Admit 23 bytecode variables, the layout derived by
 `build_layout` from those exact sizes, four leanXMSS claims, one
 leanSPHINCS claim and one DA root. The two lists are strictly sorted.
+This fixed schedule admits no retry
+when the upstream sponge would skip a challenge lane equal to p − 1.
+The AIR checks every used lane against that restriction.
 The proof contains one deferred point of length 23, its value and
 exactly one execution proof. Require canonical digests, exact scalar
 counts, the prescribed query ladders and exhaustion of both cursors.
@@ -136,12 +139,13 @@ For worst-case rows U, choose n25 exactly when
 test. Stop on an n26 RSS over 4.5 GB, a bridge outside ADAPTER_N24 or
 a Stage B proof of 40,000 bytes or more.
 
-### Generator measurement (2C.2)
+### Generator measurement (2C.2 and 2C.5)
 
 **n26, b0 = 4.** `python3 scripts/track2_sizing.py` runs the Rust witness
 generator with the checked-in execution and both bytecode claims.
-`witness::tests::case_a_witness_size` iterates the actual row schedule
-and prints the joint (products, linear terms) histogram. Every query
+`witness::tests::case_a_witness_size` prints the joint (products, linear
+terms) histogram. `leanvm::tests::case_a_materialized` generates both
+64-column base tables and compares every fixed cell across the runs. Every query
 has its own path regardless of sharing in the serialized proof.
 The synthetic run populates all sibling slots, selects distinct leaves
 and recomputes the same arithmetic graph with dense source bits.
@@ -153,11 +157,19 @@ It exercises capacity and need not satisfy the terminal checks.
 | Constants | 162 | 162 |
 | Product contributions | 298,631 | 298,631 |
 | Additive receives | 114,917 | 114,917 |
-| Wiring rows | 51,694 | 51,694 |
+| Wiring and equality rows | 103,407 | 103,407 |
 | Expanded paths | 280 | 280 |
-| Total scheduled rows | 786,482 | 786,482 |
+| Source rows | 24,872 | 24,872 |
+| Arithmetic rows | 648,974 | 648,974 |
+| Range rows | 8,192 | 8,192 |
+| Hash, statement and routing rows | 184,600 | 184,600 |
+| Total occupied rows | 970,045 | 970,045 |
 
-The maximum is 150.01% of 2^19 and 75.01% of 2^20. The largest
+The maximum is 185.02% of 2^19 and 92.51% of 2^20. The earlier
+786,482-row schedule used eight edges per row and counted hash states.
+The materialized circuit routes four contributions per row, each with
+two operands and a node weight, and includes the byte-level connections
+between hashes, scalar limbs and queries. The largest
 operand count is 26 (six products and fourteen additive inputs).
 `no_wrap_at_full_fan_in` exercises both this case and six products
 with sixteen additive inputs. It derives the 257 and 5 bounds by
@@ -171,6 +183,141 @@ then 135,320 bytes of binary WHIR proof. To reproduce, set
 `TRACK2_OPENING` to an absolute output path and run
 `cargo test --release -p starkryoshka-leanvm-verifier --features witness,test-vectors --lib generate_guest_opening -- --ignored`.
 The generator verifies the opening against the two claims before writing.
+
+### Row constraints and wiring
+
+The fixed instruction stream has 16 addresses, 16 signed read counts,
+eight parameters and 24 flags per row. Each emitted memory value has
+a unique nonzero address. The main bus checks a value against every
+read at that address. Address zero serves the 13-bit carry table. Its
+multiplicities are fixed in main. The second bus uses separate address
+ranges for evaluated operands and node weights. Both buses encode
+`γ + β·value + β^192·address`, with fresh coins on the second bus.
+The first bus has 24 slots per row and the second has 14. Each stores
+one fraction per pair and one running sum, starting at zero and ending
+at the zero extension beyond the final row.
+
+Each source row holds one 64-bit limb. Each arithmetic row holds 24
+output bits and 24 biased carries. K nodes have three chunks, with eight
+high bits and eight corresponding carries constrained to zero after
+removing the bias. E nodes have eight chunks. Late-1 columns 0–2 hold
+the first bus sum, 3–5 the batched polynomial residual, 6–8 the current
+node weight, and 9–14 the partial output and carry evaluations. Columns
+15–50 hold the paired fractions. On wiring rows these columns instead
+receive four triples of operands and weights, authenticated by late-2.
+The final row of each node sends its evaluated output and its weight
+with the exact fixed fan-out. A linear contribution requires a right
+operand of one. Equality instructions get both operands and compare them.
+The residual subtracts the quotient evaluation once at the first row.
+
+Byte-valued memory cells connect the scalar limbs to 48-bit sponge
+packing, challenge extraction, the canonical big-endian digests, and
+the Merkle leaf image. Full Poseidon2 permutations use the generic
+machine's three-row round equations. Path directions use the same bits
+as the arithmetic query positions. The Keccak rows constrain parity,
+theta, rotation and chi with iota. Subtraction with a final borrow
+enforces strict byte order of claims. The recomputed statement feeds
+both the execution sponge and the four I-6 public words.
+
+The four-table zerocheck groups have disjoint ranges of powers of α.
+Within a group, disjoint instructions may reuse powers. The largest
+row degree is eight, including the fixed selector for a seventh power.
+The registered table binds all selector values, constant cells, source
+positions and padding independently of the supplied proof.
+
+## Case A registration and replay
+
+The following values identify the patched leanVM guest and the golden
+aggregate in `crates/leanvm-verifier/fixtures`.
+
+| Registration input | Hexadecimal bytes |
+|---|---|
+| Guest IV | `4a1bba0c3b89d025326ab28886da61f1f008e9db0b83abfc05037ce18ff6eed8` |
+| Guest root | `f188f61573aef1220f3d54f0cde3efd6d48915799f8c6e3be7f1bf2fa11259a3` |
+| Wiring root | `c18d707aee581c8c84940914abd535b76a0695628f2880dfd68a0040480b982f` |
+| Wiring first cell | `0000000000000001` |
+| Inner vk | `1959e63eca1e4db4d6eae324e25d0e1b36e69a98c8f0f53e2d21c857d93dd089` |
+| Public values hash | `1f361583026c54ed31c33c355b5ad703fff5d50c6381a5bb0a2cd4b3cd807206` |
+
+In `crates/stage-b-rvm/fixtures`, the 104 bytes of `case_a.key` hold
+the last four rows of the table in order. Replay pins these independently
+and recomputes vk from the guest and the policy. `case_a.json` lists
+the three program digests in registration order, the inner vk, the public
+values hash and the final chain key V. `case_a.statement` is the zkVM id
+byte 3 followed by V and the public values hash.
+
+The bridge uses 30,731 of 262,144 rows and 18,048 of 32,768 cells.
+During generation its blank and populated circuits must produce the
+same program digest. Each subsequent proof is verified before the next
+layer starts. The pipeline checks the exact n20 layout, the frozen n19
+key, the three I-5 steps and preservation of the public values hash.
+
+| Layer | Verified proof bytes |
+|---|---:|
+| Dedicated leanVM n26 | 526,996 |
+| Bridge n24 | 220,424 |
+| Shrink n20 | 118,248 |
+| Core n19 | 86,784 |
+| Stage B n18 | **39,680** |
+
+The serial n26 generation test took 1,834 seconds including guest
+reconstruction. The RSS guard sampled a peak of 3.50 GiB for that
+process. The four outer proofs took 403 seconds with a 1.06 GiB peak.
+The guard samples once per second. Build the test executable first so
+the 4.5 GiB proving limit applies to the standalone test.
+The SHA-256 of the final proof is
+`149a6477cc682a98fb21ce16c63791a55bca9d04b3fe8a03f4a072b27e242727`.
+
+Foundry measured **6,315,506 gas** for the cold Osaka transaction
+through `registry/v2` and the [pinned core](l1-backbone-interface.md).
+This includes 5,659,970 execution gas, 634,536 calldata gas and 21,000
+base gas. The EIP-7623 floor is 1,607,340. The test cools the registry
+storage, Main and all three satellites, then warms the registry account
+as the transaction target. Registration and the three negative calls
+are outside the timed call. Both the wrong key and wrong chain index
+have registry entries, so those cases exercise proof verification.
+
+The golden AIR test checks every row. For 64 single-bit changes in
+deferred, shape and execution scalars, the parity test sends the changed
+proof bytes to the native oracle and changes the corresponding committed
+source bit with the rest of the witness held fixed. It evaluates the
+affected AIR row directly, bypassing host admission. An additional 13
+changes exercise individual hash, arithmetic, lookup and public rows.
+
+### Reproduction
+
+Run the two generation tests in order with a fresh, absolute
+`TRACK2_OUTPUT` directory. Use a release build, one thread, and separate
+processes. The first test reconstructs the guest root, both bytecode
+claims and their opening, compiles the fixed table, then proves and
+verifies n26. The second reads those files and exports the rest of the
+chain. Unset `TRACK2_OUTPUT` for normal replay and qualification.
+
+```sh
+export CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 RUST_TEST_THREADS=1
+export TRACK2_OUTPUT="$PWD/.context/tmp/track2"
+mkdir -p "$TRACK2_OUTPUT"
+cargo test --release -p starkryoshka-rvm --all-features --lib --no-run \
+  --message-format=json > "$TRACK2_OUTPUT/build.jsonl"
+binary=$(python3 -c 'import json, sys
+paths = [m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")]
+assert len(paths) == 1
+print(paths[0])' < "$TRACK2_OUTPUT/build.jsonl")
+LIMIT_GB=4.5 python3 scripts/rss_guard.py "$binary" --ignored --exact \
+  leanvm::tests::production_n26 --test-threads=1 --nocapture
+cargo test --release -p starkryoshka-stage-b-rvm --features prover --lib \
+  tests::track2::production_case_a -- --ignored --exact --nocapture
+unset TRACK2_OUTPUT
+cargo test --release -p starkryoshka-stage-b-rvm --features prover --lib \
+  tests::track2::case_a_chain_verifies -- --exact
+forge test --root tarn/stage-b-rvm --match-test test_case_a_verifyFor_cold_osaka -vv
+```
+
+`make ci` includes the real and synthetic sizing tests, the full n26
+row scan, the native oracle comparison, proof replay and the Foundry
+test. `make qualify` regenerates the four outer proofs from the verified
+n26 fixture and compares their bytes. Generating n26 from the guest
+remains a separate, longer run.
 
 ## Historical operation counts
 
@@ -232,9 +379,9 @@ The n25 rows were measured with an uncommitted schedule (`(true, 19)`,
 overflows the fold and equality blocks. Neither can change: `SHRINK_N20` is
 part of `Key::CORE_SHRINK`.
 
-The **I-7 bridge** must verify both dual openings in the generic n24
-program. Its block sizes must be measured on that program. The example
-below establishes the route only.
+The **I-7 bridge** verifies both dual openings in the generic n24
+program. The [Case A measurements](#case-a-registration-and-replay)
+use that verifier. The earlier counter example established the route.
 `a_dedicated_air_bridges_through_a_generic_adapter` runs this path to
 `Key::CORE_SHRINK`, and `pipeline_from_a_dedicated_air` proves a dedicated
 n24 chain in production. That gives a Stage B proof of 39,776 bytes, under

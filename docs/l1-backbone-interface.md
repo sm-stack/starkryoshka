@@ -435,14 +435,18 @@ A re-pin requires a verified build to establish correspondence.
 
 ## I-7 Bridge
 
-Some dedicated relations produce a proof that the frozen `Layout::SHRINK_N20`
-cannot verify, for example the n25 leanVM AIR (its transcript or fold blocks
-exceed the frozen sizes). For those, the shrink program of the dedicated key
-is completed as a **generic RVM program at adapter height** (policy
+The n26 leanVM AIR has two dual openings and exceeds the transcript
+capacity of the frozen `Layout::SHRINK_N20`. Its verifier is compiled
+as a **generic RVM program at adapter height** (policy
 `ADAPTER_N24`, 2^18 rows). Its proof then takes the generic path, which
 `SHRINK_N20` verifies by construction. The cost is one extra n24 proof and
-one more program in the chain (I-5). Nothing else changes: the core key, the
-Stage B key and L1 are the same.
+one more program in the chain (I-5). The core key, Stage B key and L1
+verifier stay fixed.
+
+`case_a_chain_verifies` replays the [real Case A chain](track2-leanvm-air-design.md#case-a-registration-and-replay).
+Its bridge needs 30,731 rows, including 537 transcript permutations.
+The cold `verifyFor` call on the 39,680-byte proof costs 6,315,506 gas
+including calldata and base gas.
 
 `a_dedicated_air_bridges_through_a_generic_adapter` runs this path with the
 example `Counter` AIR: bridge → `SHRINK_N20` → `Key::CORE_SHRINK`.
