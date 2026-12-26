@@ -25,7 +25,6 @@ starkryoshka-field.workspace = true
 starkryoshka-merkle.workspace = true
 starkryoshka-rvm.workspace = true
 starkryoshka-transcript.workspace = true
-starkryoshka-whir.workspace = true
 
 [lints]
 workspace = true

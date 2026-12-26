@@ -6,16 +6,16 @@ Models the wrapper chain:
 2. Intermediate shrink (n20): the same machine and program shape at 2^14 rows.
 3. Core shrink (immutable, n19): the same machine at 2^13 rows in one tree. A quaternary
    LogUp-GKR replaces the auxiliary table; only Stage B verifies it.
-4. Immutable Stage B (n18): 1-tree Keccak-256 WHIR, verified by the immutable Tarn L1 contract.
+
+Stage B BEEP n18, which verifies the core, is analyzed in `stage_b_rvm.py`.
 
 Permutation counts are exact. The Rust test `transcript_cost_is_exact` measures them on real proofs.
 """
 
-import math
 from dataclasses import dataclass, replace
 from fractions import Fraction
 
-from . import leanvm, poseidon2
+from . import poseidon2
 from .field import GOLDILOCKS3, P, verify_field
 from .profiles import LIMIT, Analysis, Profile, analyze
 
@@ -35,12 +35,6 @@ RVM_GKR_TERM_LOG = 5
 RVM_GKR_DEGREE = 4  # Of a round message: a product of four denominators
 RVM_GKR_VALUES = 8  # Children of a node that end a layer
 RVM_ONE_TREE_CONSTRAINTS = 69  # 68 chip powers and the claim of the lookup argument
-
-STAGE_B_N18_ROWS = 4096
-STAGE_B_N18_COLS = 64
-STAGE_B_N18_ROW_LOG = 12
-STAGE_B_N18_CONSTRAINTS = 24
-STAGE_B_N18_DEGREE = 8
 
 
 @dataclass(frozen=True)
@@ -109,32 +103,6 @@ CORE_SHRINK_N19 = RvmLayerSpec(
     ),
 )
 
-# Immutable Stage B n18 (4,096 x 64, 1-tree Keccak-256) — CPU (b0=10) and GPU (b0=12)
-STAGE_B_N18_CPU = Profile(
-    log_degree=18,
-    log_inv_rate=10,
-    explicit_m=8,
-    folding_factors=[5, 5],
-    domain_shrink=[1, 1],
-    num_queries=[25, 18],
-    grinding_bits_queries=[26, 24],
-    hash_size_bits=256,
-    insecure_test_only=False,
-)
-
-STAGE_B_N18_GPU = Profile(
-    log_degree=18,
-    log_inv_rate=12,
-    explicit_m=4,
-    folding_factors=[5, 5],
-    domain_shrink=[1, 1],
-    num_queries=[21, 16],
-    grinding_bits_queries=[26, 24],
-    hash_size_bits=256,
-    insecure_test_only=False,
-)
-
-
 def gkr_layers(spec: RvmLayerSpec) -> int:
     """Layers of the lookup argument below its top four nodes."""
     variables = spec.row_log + RVM_GKR_TERM_LOG
@@ -199,12 +167,6 @@ def verifier_permutations(spec: RvmLayerSpec) -> int:
     return transcript_permutations(spec) + merkle_permutations(spec)
 
 
-def stage_b_rows(spec: RvmLayerSpec) -> int:
-    """Stage B rows: three per permutation and a pair per query and work check."""
-    p = spec.profile
-    return 3 * verifier_permutations(spec) + 2 * (sum(p.num_queries) + len(p.num_queries))
-
-
 def analyze_rvm_layer(spec: RvmLayerSpec) -> Analysis:
     """Analyze a Goldilocks^3 RVM layer under BCHKS25 JBR."""
     verify_field()
@@ -256,80 +218,4 @@ def analyze_rvm_layer(spec: RvmLayerSpec) -> Analysis:
     return replace(a, piop=piop, union=union)
 
 
-def analyze_stage_b_n18(p: Profile) -> Analysis:
-    """Analyze immutable Stage B n18 (4,096 x 64, 1-tree Keccak-256) under BCHKS25 JBR."""
-    verify_field()
-    if (
-        p.insecure_test_only is not False
-        or p.log_degree != STAGE_B_N18_ROW_LOG + RVM_COL_LOG
-        or p.folding_factors != [5, 5]
-        or p.domain_shrink != [1, 1]
-    ):
-        raise ValueError("invalid Stage B n18 profile")
-    a = analyze(p, batch_size=1, row_log=STAGE_B_N18_ROW_LOG, algebraic=False)
-    zc = Fraction(
-        (STAGE_B_N18_CONSTRAINTS - 1)
-        + STAGE_B_N18_ROW_LOG
-        + STAGE_B_N18_DEGREE * STAGE_B_N18_ROW_LOG,
-        GOLDILOCKS3.F,
-    )
-    terminal = Fraction(p.num_queries[-1] + 2 * a.whir.log_degrees[-1], GOLDILOCKS3.F)
-    union = a.union - sum(a.piop.values()) + zc + terminal
-    if union > LIMIT:
-        raise ValueError("Stage B n18 below 128 bits")
-    return replace(a, piop={"StageB-Zerocheck": zc, "Terminal": terminal}, union=union)
-
-
-@dataclass(frozen=True)
-class RvmComposition:
-    """Composed soundness and Stage B budget of the whole wrapper chain."""
-
-    layers: tuple[Analysis, ...]
-    stage_b: Analysis
-    stage_b_permutations: int
-    stage_b_rows: int
-    wrapper_union: Fraction
-    e2e_union_with_130b_inner: Fraction
-
-    @property
-    def wrapper_bits(self) -> float:
-        return -math.log2(self.wrapper_union)
-
-    @property
-    def e2e_bits(self) -> float:
-        return -math.log2(self.e2e_union_with_130b_inner)
-
-
 RVM_CHAIN = (STEP1_ADAPTER_N24, SHRINK_N20, CORE_SHRINK_N19)
-
-
-def compose_rvm(*, gpu: bool = False) -> RvmComposition:
-    """Compose adapter (n24) -> shrink (n20) -> core shrink (n19) -> immutable Stage B (n18)."""
-    layers = tuple(analyze_rvm_layer(spec) for spec in RVM_CHAIN)
-    sb = analyze_stage_b_n18(STAGE_B_N18_GPU if gpu else STAGE_B_N18_CPU)
-
-    # Permutations alone must leave rows for the rest of the verifier.
-    for inner, outer in zip(RVM_CHAIN, RVM_CHAIN[1:]):
-        if 3 * verifier_permutations(inner) >= 1 << outer.row_log:
-            raise ValueError(f"{inner.name} does not fit {outer.name}")
-    rows = stage_b_rows(CORE_SHRINK_N19)
-    if rows > STAGE_B_N18_ROWS:
-        raise ValueError(f"core shrink exceeds Stage B n18 rows: {rows} > {STAGE_B_N18_ROWS}")
-
-    wrapper_union = sum((a.union for a in layers), sb.union)
-    if wrapper_union > LIMIT:
-        raise ValueError("RVM wrapper union below 128 bits")
-
-    inner = Fraction(1, 1 << 130) * leanvm.case_a_work_inflation()
-    e2e = wrapper_union + inner
-    if e2e > LIMIT:
-        raise ValueError("RVM end-to-end union below 128 bits")
-
-    return RvmComposition(
-        layers=layers,
-        stage_b=sb,
-        stage_b_permutations=verifier_permutations(CORE_SHRINK_N19),
-        stage_b_rows=rows,
-        wrapper_union=wrapper_union,
-        e2e_union_with_130b_inner=e2e,
-    )

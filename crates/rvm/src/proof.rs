@@ -628,6 +628,7 @@ mod prover {
     use crate::{
         air::terms,
         layout::{sel, selectors_at_row, slot},
+        poly::{eq_table, interpolate},
         witness::{Trace, auxiliary, row},
     };
     use alloc::{vec, vec::Vec};
@@ -663,37 +664,6 @@ mod prover {
             |c| aux[3 + 3 * PAIRS + c],
         );
         (row, core::array::from_fn(|c| aux[AUX_OPENINGS + c]))
-    }
-
-    /// Equality weights, least significant variable first.
-    pub(crate) fn eq_table(point: &[Ef]) -> Vec<Ef> {
-        let mut t = vec![Ef::ONE];
-        for &x in point {
-            let high: Vec<Ef> = t.iter().map(|&v| v * x).collect();
-            for (low, &h) in t.iter_mut().zip(&high) {
-                *low -= h;
-            }
-            t.extend(high);
-        }
-        t
-    }
-
-    /// Coefficients of the polynomial with values `v` at `0, 1, ...`.
-    pub(crate) fn interpolate(v: &mut [Ef]) -> Result<()> {
-        let degree = v.len() - 1;
-        for i in 1..=degree {
-            let inverse = Fp::from_u64(i as u64).inv().ok_or(RvmError::Statement)?;
-            for j in (i..=degree).rev() {
-                v[j] = (v[j] - v[j - 1]) * inverse;
-            }
-        }
-        for i in (0..degree).rev() {
-            for j in i..degree {
-                let high = v[j + 1];
-                v[j] -= high * Fp::from_u64(i as u64);
-            }
-        }
-        Ok(())
     }
 
     fn round_values(
@@ -814,7 +784,7 @@ mod prover {
             if honest && (Ef::ONE - rho[j]) * values[0] + rho[j] * values[1] != claim {
                 return Err(RvmError::Relation);
             }
-            interpolate(&mut values)?;
+            interpolate(&mut values).ok_or(RvmError::Statement)?;
             let message: [Ef; DEGREE] = core::array::from_fn(|k| values[k + 1]);
             for c in message {
                 out.extend(c.to_be_bytes());
@@ -1020,8 +990,6 @@ mod prover {
 pub use prover::prove;
 #[cfg(all(test, feature = "prover"))]
 pub(crate) use prover::run;
-#[cfg(feature = "prover")]
-pub(crate) use prover::{eq_table, interpolate};
 
 #[cfg(test)]
 mod tests {

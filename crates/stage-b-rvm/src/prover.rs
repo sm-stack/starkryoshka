@@ -14,7 +14,11 @@ use rayon::prelude::*;
 use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_beep as beep;
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_rvm::{Key, proof::public_words};
+use starkryoshka_rvm::{
+    Key,
+    poly::{eq_table, interpolate},
+    proof::public_words,
+};
 use starkryoshka_transcript::Keccak256Hasher as KH;
 
 const WIDTH: usize = COLS + NEXT.len() + SHIFT.len() + sel::COUNT;
@@ -39,41 +43,6 @@ fn split(row: &[Ef]) -> Split {
     let shift = core::array::from_fn(|i| row[COLS + NEXT.len() + i]);
     let s = core::array::from_fn(|i| row[OPENINGS + i]);
     (cur, next, shift, s)
-}
-
-// Monomial coefficients from values at 0..=d.
-fn interpolate(v: &mut [Ef]) -> Result<()> {
-    let d = v.len() - 1;
-    for i in 1..=d {
-        let inverse = Fp::from_u64(i as u64).inv().ok_or(Error::Relation)?;
-        for j in (i..=d).rev() {
-            v[j] = (v[j] - v[j - 1]) * inverse;
-        }
-    }
-    for i in (0..d).rev() {
-        let node = Fp::from_u64(i as u64);
-        for j in i..d {
-            let high = v[j + 1];
-            v[j] -= high * node;
-        }
-    }
-    Ok(())
-}
-
-/// Dense equality table, low coordinate first.
-fn eq_table(point: &[Ef]) -> Vec<Ef> {
-    let mut t = vec![Ef::ZERO; 1 << point.len()];
-    t[0] = Ef::ONE;
-    let mut size = 1;
-    for &x in point {
-        for i in 0..size {
-            let e = t[i] * x;
-            t[i + size] = e;
-            t[i] -= e;
-        }
-        size *= 2;
-    }
-    t
 }
 
 fn zerocheck(
@@ -142,7 +111,7 @@ fn zerocheck(
             return Err(Error::Relation);
         }
         let mut c = values;
-        interpolate(&mut c)?;
+        interpolate(&mut c).ok_or(Error::Relation)?;
         let message: [Ef; DEGREE] = core::array::from_fn(|k| c[k + 1]);
         let r = coin(&message)?;
         claim = c.iter().rev().fold(Ef::ZERO, |acc, &x| acc * r + x);

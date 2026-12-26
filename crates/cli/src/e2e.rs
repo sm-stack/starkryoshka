@@ -1,9 +1,10 @@
 //! Generate and replay complete mini-circuit proofs.
 use super::{Digest, Fixture, Result, WrapMode, fs, words};
+use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_circuit_dsl::{encode, hash};
 use starkryoshka_field::Fp;
 use starkryoshka_wrapper_core::{
-    PublicInputs, SetupMode, ZkVmId,
+    SetupMode,
     mini::{Fixed, Policy},
 };
 use std::{

@@ -20,7 +20,7 @@ hex = "0.4"
 starkryoshka-field.workspace = true
 starkryoshka-merkle.workspace = true
 starkryoshka-transcript.workspace = true
-starkryoshka-adapter-zisk.workspace = true
+starkryoshka-adapter-common.workspace = true
 starkryoshka-wrapper-core = { workspace = true, features = ["test-vectors"] }
 starkryoshka-circuit-dsl.workspace = true
 

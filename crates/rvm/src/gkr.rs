@@ -181,7 +181,10 @@ mod prover {
         DEGREE, Ef, Leaf, RvmError, START, StageATranscript, VALUES, check_top, combine, layers,
         number,
     };
-    use crate::proof::{Result, eq_table, interpolate, sumcheck_round};
+    use crate::{
+        poly::{eq_table, interpolate},
+        proof::{Result, sumcheck_round},
+    };
     use alloc::vec::Vec;
     use rayon::prelude::*;
 
@@ -257,7 +260,7 @@ mod prover {
                         || [Ef::ZERO; DEGREE + 1],
                         |a, b| core::array::from_fn(|k| a[k] + b[k]),
                     );
-                interpolate(&mut values)?;
+                interpolate(&mut values).ok_or(RvmError::Statement)?;
                 let message: [Ef; DEGREE] = core::array::from_fn(|k| values[k + 1]);
                 send(out, &message);
                 let r = sumcheck_round(t, b"gkr", j, &message, s.point[j], &mut claim)?;

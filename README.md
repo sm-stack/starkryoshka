@@ -747,57 +747,21 @@ profile regenerates all four. These synthetic tests use production grinding
 and public inputs. See the [privacy limits](docs/security-invariants.md#zero-knowledge)
 before using private mode.
 
-## Phase 2: upstream leanVM Case A patch and algebraic Stage A AIR-LogUp
+## Phase 2: leanVM Case A patch (history)
 
-Instead of reimplementing `leanVM`, Phase 2 applies a minimal feature-gated
-patch ([`patches/leanvm-521e2b2-case-a.patch`](patches/leanvm-521e2b2-case-a.patch))
-to upstream `leanEthereum/leanVM@521e2b2` (`--features poseidon2-outer`),
-swapping **only** the outer WHIR Merkle tree and `ProverState` Fiat-Shamir
-sponge to Goldilocks Poseidon2 (`t = 16, rate = 12`) while keeping all upstream
-`leanXMSS`, `leanSPHINCS`, `leanDA`, Hashcaster 2 Keccak-f\[1600\] GKR, and
-VM-internal Keccak-256 execution untouched.
+Phase 2 patched upstream `leanEthereum/leanVM@521e2b2`
+([`patches/leanvm-521e2b2-case-a.patch`](patches/leanvm-521e2b2-case-a.patch),
+`--features poseidon2-outer`) so that the outer WHIR Merkle tree and the
+Fiat–Shamir sponge use Goldilocks Poseidon2 (`t = 16`, rate 12). Everything
+else in upstream (leanXMSS, leanSPHINCS, leanDA, the Keccak-f GKR and the
+VM-internal Keccak-256) is unchanged. We call this variant Case A.
 
-- [`patches/leanvm-521e2b2-case-a.patch`](patches/leanvm-521e2b2-case-a.patch):
-  Minimal patch (`+222/-32` lines on existing files + `poseidon2_outer.rs`)
-  passing upstream `verifier` (25/25), `pcs` (26/26), and `lean_vm_core`
-  bit-flip/multi-rate tests (4/4). Real upstream `4 leanXMSS + 1 leanSPHINCS +
-  1 leanDA` Case A proofs verify end-to-end (`161.1 KiB` at `b0 = 4`,
-  `4,071` Goldilocks Poseidon2 perms).
-- [`crates/adapters/leanvm`](crates/adapters/leanvm): Thin `#![no_std]` bridge
-  (`ZkVmId::LeanVm = 3`) with `K`/`E` tower types, Case A Goldilocks Poseidon2
-  helpers, and `"LVMTR01\0"` binary trace parser (`parse_upstream_trace`).
-- [`crates/circuit-dsl/src/leanvm`](crates/circuit-dsl/src/leanvm):
-  Compressed algebraic polynomial-identity `GF(2^64)`/`GF(2^192)` chip
-  (`P(a; τ)P(b; τ) = P(r_lo; τ) + τ^64 P(r_hi; τ) + 2 H(τ)`) backed by
-  `16` queries/row Plonkish AIR-LogUp (zero selector columns, `12` degree-3
-  constraints, `U16` + `TRIPLE5` linear `DirectEval` MLEs, ~8× fewer rows than
-  8-bit `XOR_8`/`CLMUL_8` lookups).
-- [`crates/wrapper-core/src/leanvm.rs`](crates/wrapper-core/src/leanvm.rs):
-  `#![no_std]` Stage A verifier (`0.61 ms` on `row_log=16`), Poseidon2
-  permutation metrics (`verify_with_stats`), and parallel prover using
-  algebraic 4-ary Goldilocks Poseidon2 direct WHIR openings (`row_log = 16..=19`).
-- [`soundcalc/soundcalc_wrapper/leanvm.py`](soundcalc/soundcalc_wrapper/leanvm.py):
-  BCHKS25 JBR 128-bit composition for `leanvm_r16_n21` (`129.39b` wrapper /
-  `128.66b` 3-way), `leanvm_r17_n22` (`129.32b` / `128.62b`), `leanvm_r18_n23`
-  (`129.44b` / `128.69b`), and `leanvm_r19_n24` (`129.43b` / `128.69b`).
-
-> **Warning: this Stage A relation is vacuous.** Its 12 constraints only
-> say that the 16 query cells of each row lie in the `U16` or `TRIPLE5`
-> tables. The carry identity of the chip is checked by the trace compiler
-> at a fixed `tau`, not by the verifier. The Poseidon2 permutations of the
-> `leanVM` proof are not in the AIR, and no cell is bound to the public
-> inputs. [`leanvm_vacuous`](crates/wrapper-core/tests/leanvm_vacuous.rs)
-> proves an arbitrary statement from an all-padding trace. The 128-bit
-> figures above are the soundness of the WHIR opening of that relation,
-> not of a `leanVM` verification. Phase 3 does not wrap this proof.
-
-Run the fast Stage A end-to-end test or compile an exported real upstream
-`leanVM` trace (`.context/tmp/leanvm_real_case_a_trace.bin`):
-
-```sh
-cargo test --release -p starkryoshka-wrapper-core --all-features --test leanvm_stage_a -- --nocapture
-cargo test --release -p starkryoshka-wrapper-core --all-features --test leanvm_stage_a -- --ignored --nocapture
-```
+Phase 2 also built a "Stage A" wrapper for Case A traces. That relation was
+vacuous: its constraints only range-checked cells, so it proved nothing
+about a leanVM verification (shown by a test in commit `12066b0`). Nothing
+used it, and Checkpoint 1 deleted it along with its adapter crate, its
+circuit-DSL chip and its soundcalc profiles. The patch is still the source
+of the Case A fixtures (see the native verifier in Phase 4).
 
 ## Phase 3: RVM core to Stage B BEEP n18
 
@@ -938,9 +902,12 @@ execution proof and the claim on the guest program that the guest defers.
 `AggregateProof::reduce` returns the two remaining claims on the program
 instead of evaluating them. A fixed opening will discharge them in the RVM.
 
-The fixtures are a real upstream proof (161,136 bytes: four leanXMSS
-signatures, one leanSPHINCS signature, one blob, rate 2^-4), its claims and
-the guest program, 444,389 instructions in 758 KB. The port computes the
+The fixtures are a real proof from **our patched leanVM**, not vanilla
+upstream: Case A replaces upstream's Keccak outer Merkle tree and sponge
+with Goldilocks Poseidon2 (see [`patches/README.md`](patches/README.md)).
+They hold the proof (161,136 bytes: four leanXMSS signatures, one
+leanSPHINCS signature, one blob, rate 2^-4), its claims and the guest
+program, 444,389 instructions in 758 KB. The port computes the
 same Fiat–Shamir IV as upstream from the 64 MB program. It rejects every
 tested change to the proof, the claims, the program and the deferred claim.
 To export the fixtures again, apply the patch to a leanVM checkout, copy
@@ -968,8 +935,7 @@ cargo test --release -p starkryoshka-leanvm-verifier --all-features
   new contracts. The estimate for the two-tree core was about 4.9–5.4M Osaka
   gas: the native RVM constraint evaluation, the claim functional and about
   41 KB of calldata. Not measured; not started.
-- **leanVM in the RVM.** The leanVM Stage A wrapper is vacuous (see Phase
-  2). The sound bridge runs the verifier above as an adapter program. Exact
-  GF(2^64) carries need 2^18.33 rows, more than n24, and 30.5k committed
-  nodes press the 2^15-cell memory. The next step is an n25 adapter with
-  17-bit addresses and a GF(2) chip that the core machine does not have.
+- **leanVM in the RVM.** Track 2 replaces the generic n25 adapter plan by a
+  dedicated leanVM AIR that the RVM shrink layer verifies. Its counted
+  sizing is in
+  [`docs/track2-leanvm-air-design.md`](docs/track2-leanvm-air-design.md).

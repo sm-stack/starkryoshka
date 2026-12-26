@@ -10,7 +10,6 @@ use starkryoshka_gkr::zerocheck::{ONE, POWER7, Term};
 use starkryoshka_transcript::poseidon2::Poseidon2;
 pub use starkryoshka_transcript::poseidon2::{decode, encode};
 
-pub mod leanvm;
 pub mod stage_b;
 #[cfg(feature = "prover")]
 mod trace;

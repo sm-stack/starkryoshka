@@ -120,6 +120,10 @@ def compose():
         raise ValueError("Stage B RVM layout does not match the core verifier")
     if rvm.verifier_permutations(rvm.CORE_SHRINK_N19) != PERMUTATIONS:
         raise ValueError("core verifier permutations changed")
+    # Permutations alone must leave rows for the rest of each verifier.
+    for inner, outer in zip(rvm.RVM_CHAIN, rvm.RVM_CHAIN[1:]):
+        if 3 * rvm.verifier_permutations(inner) >= 1 << outer.row_log:
+            raise ValueError(f"{inner.name} does not fit {outer.name}")
     layers = tuple(rvm.analyze_rvm_layer(spec) for spec in rvm.RVM_CHAIN)
     sb = stage_b_rvm()
     wrapper = sum((a.union for a in layers), sb.union)

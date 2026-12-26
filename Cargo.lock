@@ -227,23 +227,6 @@ name = "starkryoshka-adapter-common"
 version = "0.1.0"
 
 [[package]]
-name = "starkryoshka-adapter-leanvm"
-version = "0.1.0"
-dependencies = [
- "starkryoshka-adapter-common",
- "starkryoshka-field",
- "starkryoshka-transcript",
-]
-
-[[package]]
-name = "starkryoshka-adapter-zisk"
-version = "0.1.0"
-dependencies = [
- "starkryoshka-adapter-common",
- "starkryoshka-circuit-dsl",
-]
-
-[[package]]
 name = "starkryoshka-beep"
 version = "0.1.0"
 dependencies = [
@@ -259,7 +242,6 @@ name = "starkryoshka-circuit-dsl"
 version = "0.1.0"
 dependencies = [
  "rayon",
- "starkryoshka-adapter-leanvm",
  "starkryoshka-field",
  "starkryoshka-gkr",
  "starkryoshka-merkle",
@@ -273,7 +255,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "serde_json",
- "starkryoshka-adapter-zisk",
+ "starkryoshka-adapter-common",
  "starkryoshka-circuit-dsl",
  "starkryoshka-field",
  "starkryoshka-gkr",
@@ -344,7 +326,6 @@ dependencies = [
  "starkryoshka-merkle",
  "starkryoshka-rvm",
  "starkryoshka-transcript",
- "starkryoshka-whir",
 ]
 
 [[package]]
@@ -374,10 +355,8 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "hex-literal",
- "rayon",
  "serde_json",
  "starkryoshka-adapter-common",
- "starkryoshka-adapter-leanvm",
  "starkryoshka-beep",
  "starkryoshka-circuit-dsl",
  "starkryoshka-field",

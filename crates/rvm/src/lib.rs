@@ -23,6 +23,8 @@ pub mod air;
 pub mod circuit;
 pub mod gkr;
 pub mod layout;
+#[cfg(feature = "prover")]
+pub mod poly;
 pub mod proof;
 #[cfg(feature = "prover")]
 pub mod recursion;

@@ -3,7 +3,6 @@
 
 /// Verified production WHIR schedules.
 pub mod generated_params;
-pub mod leanvm;
 pub mod mini;
 pub mod stage_a;
 pub mod stage_b;

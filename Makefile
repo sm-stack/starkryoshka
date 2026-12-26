@@ -5,7 +5,6 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 check:
 	cargo check --workspace --all-targets
 	cargo check -p starkryoshka-wrapper-core --no-default-features
-	cargo check -p starkryoshka-adapter-leanvm --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-wrapper-core --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-gkr --no-default-features --target wasm32-unknown-unknown
 	cargo check -p starkryoshka-whir --no-default-features --target wasm32-unknown-unknown
