@@ -73,7 +73,11 @@ the old fixtures become stale and the L1 key changes.
   `BeepRvmSoundness.beep_stage_b_rvm_sound` bounds the accepting fraction by
   `epsTotal`, and `stage_b_rvm_sharp` proves `epsTotal < 0.48 · 2^-128`
   (axioms `propext`, `Classical.choice`, `Quot.sound`; `make
-  stage-b-rvm-check`). The RVM layers below Stage B are soundcalc figures.
+  stage-b-rvm-check`). This is the abstract game at the production
+  parameters (the AIR is abstract, as in `tarn/stage-b`); a Lean refinement
+  from the deployed bytecode to `BeepRvm.accept` is not done and is a
+  separate future checkpoint. The RVM layers below Stage B are soundcalc
+  figures.
 - The wrapper must stay at **128.5 bits or more** for every chain the registry
   admits. Each layer a chain adds must cost at most 2^-131. A dedicated AIR
   must report its own terms; Track 2 does so in
@@ -123,25 +127,42 @@ caller supplied.
 ### Registry
 
 - **Chains.** Each `zkvm_id` has an **append-only list of chains**. A
-  chain is a nonempty list of at most `MAX_DEPTH = 8` program digests,
-  innermost first, and is named by its index in the list. Adding a chain
-  never changes an existing one; a chain the zkVM already has is refused
-  (`DuplicateChain`), as is an empty or too long one (`ChainLength`).
+  chain is a nonempty list of at most `MAX_DEPTH = 8` canonical program
+  digests, innermost first, and is named by its index in the list. Adding a
+  chain never changes an existing one. Refused: a chain the zkVM already has
+  (`DuplicateChain`), an empty or too long one (`ChainLength`), a
+  noncanonical digest (`NonCanonicalProgram`, L1 only), and a chain that is
+  a proper suffix of one of the zkVM's chains or has one as a proper suffix
+  (`SuffixChain`).
+- **Why no suffixes.** If `[P_2, …, P_d]` and `[P_1, …, P_d]` were both
+  chains of a zkVM, the key `step(P_1, vk)` behind the first would have the
+  same `V` as `vk` behind the second, and one `V` would stand for two
+  entries. Without suffixes, two entries of a zkVM with the same `V` need a
+  Poseidon2 collision.
 - **Keys.** `register(zkvm_id, chain_index, vk)` canonicalizes `vk`, walks
-  the chain once and stores `V → (zkvm_id, chain_index, canonical(vk))`. An
-  unknown chain is refused (`UnknownChain`). A `V` that is already stored is
-  refused (`AlreadyRegistered`) and the stored entry is kept: entries are
-  immutable. Registration is permissionless.
+  the chain once and stores `(zkvm_id, V) → (chain_index, canonical(vk))`
+  and the reverse `(zkvm_id, chain_index, canonical(vk)) → V`. Entries are
+  keyed by **`(zkvm_id, V)`**, so zkVMs that share a chain cannot lock each
+  other out. An unknown chain is refused (`UnknownChain`). Registering the
+  identical entry again returns `V` (idempotent); a different entry at the
+  same `(zkvm_id, V)` is refused (`AlreadyRegistered`) and the stored entry
+  is kept: entries are immutable. Registration is permissionless.
 - **Alias front-running.** An attacker who registers `vk + p` (one lane
   raised by `p`) before the honest `vk` gets the same `V` and stores the same
-  entry, `canonical(vk)`. The honest call then fails with
-  `AlreadyRegistered`, but the entry is already the one it wanted. Without
-  canonicalization, the attacker's bytes would be the stored `vk`.
-- **Verification** calls `stage_b_rvm::verify(statement, proof)`. It then
-  looks up `canonical(statement.program_vkey)` in **one map access** and
-  accepts only if an entry exists and its `zkvm_id` equals
-  `statement.zkvm_id`. L1 returns the entry (`zkvm_id`, `chain_index`,
-  canonical `vk`) and `public_values_hash`.
+  entry, `canonical(vk)`. The honest call then returns the same `V`.
+  Without canonicalization, the attacker's bytes would be the stored `vk`.
+- **Verification**, two forms (`IProgramChainRegistry.sol`):
+  - `verify(zkvm_id, program_vkey, public_values_hash, proof) → (uint32
+    chainIndex, bytes32 vkey)` looks up `(zkvm_id, canonical(program_vkey))`
+    in **one map access**, runs the Stage B core on the statement as given
+    and returns the entry's chain and canonical inner key.
+  - `verifyFor(zkvm_id, chainIndex, vkey, public_values_hash, proof) →
+    bool` reads `V` from the reverse map, runs the core on `(zkvm_id, V,
+    public_values_hash)` and returns true. A consumer that pins its zkVM,
+    chain and key uses this form: no later chain, added by governance, can
+    stand in for the one it trusts.
+  Both revert on any failure (unregistered, `proof.length ≥ 40,000`, a core
+  whose code hash changed, a rejected proof).
 - Verification costs the same whatever the chain depth, because the chain is
   walked once at registration.
 
@@ -150,7 +171,8 @@ caller supplied.
 - **Adding a chain** is a governance action: a new zkVM, a new adapter or
   dedicated AIR version, or an I-7 bridge for an existing zkVM. It appends a
   chain; the new chain gets the next index. The chain's soundness must meet
-  I-4 before it is added.
+  I-4 before it is added. Governance cannot edit or remove chains or
+  entries, and consumers of `verifyFor` are not affected by new chains.
 - **Registering a key** is permissionless. It reveals nothing a prover could
   not compute and costs one chain walk.
 - **Retiring a chain.** Chains and entries are never deleted or edited, so
@@ -158,7 +180,9 @@ caller supplied.
   disabled in place; it is retired by deploying a new L1 verifier whose
   registry omits it. This is the same path as a change to I-1 to I-6 or to
   the freeze manifest.
-- **Version** of the registry rules: `registry/v1` (this section).
+- **Version** of the registry rules: `registry/v2` (this section). v1
+  keyed entries by `V` alone, refused a repeated registration and had no
+  `verifyFor`.
 
 ### Reference implementation
 
@@ -168,26 +192,32 @@ caller supplied.
 - `the_registry_chain_matches_the_production_fixtures`: the generic chain
   `[adapter, shrink n20]` maps the adapter statement to the statement in
   `core_n19.statement`, byte for byte, and `step` equals the Merkle leaf
-  digest. It also covers empty, too long and duplicate chains, an appended
-  chain getting index 1, an unknown chain, the `+p` alias front-run, a
-  second registration, another zkVM and a wrong key.
+  digest. It also covers empty, too long, duplicate and suffix chains, an
+  appended chain getting index 1, an unknown chain, the `+p` alias
+  front-run, idempotent registration, the reverse map, two zkVMs sharing a
+  chain, another zkVM and a wrong key.
 - `a_dedicated_air_bridges_through_a_generic_adapter`: a depth-3 chain
   through the I-7 bridge, where every step equals `outer_statement`.
+- `registry_vectors_match_the_solidity_fixture`: the vectors the L1
+  contract replays.
 
-The L1 contract, `ProgramChainRegistry.sol`, implements the same rules with
-an on-chain Poseidon2 (`Poseidon2Goldilocks.sol`). Its Foundry tests replay
-the Rust vectors of `registry_vectors_match_the_solidity_fixture` (depth 2
-and 3, the `+p` alias, all-ones lanes). Gas: one step 233,731, `register`
-518,157 at depth 2 and 752,350 at depth 3, `lookup` 3,030.
+The L1 contract, `tarn/stage-b-rvm/contracts/src/ProgramChainRegistry.sol`
+(interface `IProgramChainRegistry.sol`), implements the same rules with an
+on-chain Poseidon2 (`Poseidon2Goldilocks.sol`). Its Foundry tests replay the
+Rust vectors: depth 2 and 3, the `+p` alias, all-ones lanes and 256 random
+steps. Gas: one step 233,661, `register` 540,749 at depth 2 and 775,000 at
+depth 3, `lookup` 3,110.
 
 ```rust
 use starkryoshka_rvm::registry::{Registry, chain_vkey};
 let mut registry = Registry::new();
 let chain = registry.add_chain(ZkVmId::LeanVm, &[adapter, shrink])?; // governance
-let v = registry.register(ZkVmId::LeanVm, chain, &vk)?;              // once
+let v = registry.register(ZkVmId::LeanVm, chain, &vk)?;              // idempotent
 assert_eq!(v, chain_vkey(&[adapter, shrink], &canonical(&vk)));
 // after stage_b_rvm::verify(statement, proof) succeeds:
 let entry = registry.lookup(&statement).ok_or(Unregistered)?;
+// or, pinning the zkVM, chain and key:
+let v = registry.key_of(ZkVmId::LeanVm, chain, &vk).ok_or(Unregistered)?;
 ```
 
 ## I-6 Canonical encoding of statement words
@@ -221,9 +251,13 @@ verifier and the registry (`registry::lanes` re-exports it), and
 
 ## Freeze manifest v1
 
-Approved in the Round 2 review at `3297967`. Changing any line is a new L1
-deployment. `freeze_manifest_v1`, `core_shrink_machine_is_fixed`,
-`lane_vectors` and the Stage B fixture tests pin it.
+The Round 2 review (`3297967`) approved freezing these items; Round 3
+(`22b8b66`) approved this manifest. Changing any line is a new L1
+deployment. Tests pin each line: `freeze_manifest_v1` (the three
+digests), `core_shrink_machine_is_fixed` (the core key and the shrink
+sizes), `lane_vectors` (lane order), `the_lean_parameters_match_the_crate`
+(the Stage B schedule against `RvmParams.lean`), `the_production_fixtures_verify`
+and `the_verifier_bounds_the_length` (the proofs and the length policy).
 
 | Item | Value |
 |---|---|

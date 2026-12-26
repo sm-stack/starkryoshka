@@ -1865,9 +1865,6 @@ mod dedicated {
     }
 }
 
-/// The registry model on the production chain fixtures: the generic chain
-/// `[adapter, shrink n20]` maps the adapter statement to the statement that
-/// the core proves.
 /// Differential vectors of the L1 registry (`tarn/stage-b-rvm/contracts`):
 /// depth 2 and 3 chains from the production fixtures, an aliased key and
 /// field-boundary lanes. `RVM_REGISTRY_VECTORS_OUTPUT=<path>` rewrites the
@@ -1917,7 +1914,41 @@ fn registry_vectors_match_the_solidity_fixture() {
         ("topCanonical", canonical(&top)),
         ("vTop", chain_vkey(&two, &top)),
     ];
+    // 256 random steps (xorshift64, fixed seed): canonical programs, keys
+    // with any lanes, every fourth with a lane in the aliased range.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut steps = [const { alloc::vec::Vec::new() }; 3];
+    for i in 0..256 {
+        let program: [Fp; 4] = core::array::from_fn(|_| Fp::from_u64(next()));
+        let mut key = [0u8; 32];
+        for lane in key.as_chunks_mut::<8>().0 {
+            *lane = next().to_be_bytes();
+        }
+        if i % 4 == 0 {
+            let lane = 8 * (i / 4 % 4);
+            let low = next() % ((1 << 32) - 1);
+            key[lane..lane + 8].copy_from_slice(&(MODULUS + low).to_be_bytes());
+        }
+        steps[0].push(hex(&encode(program)));
+        steps[1].push(hex(&key));
+        steps[2].push(hex(&step(&program, &key)));
+    }
     let mut json = alloc::string::String::from("{\n");
+    for (name, list) in ["stepPrograms", "stepKeys", "stepOutputs"]
+        .iter()
+        .zip(&steps)
+    {
+        let _ = core::fmt::Write::write_fmt(
+            &mut json,
+            format_args!("  \"{name}\": [\"{}\"],\n", list.join("\", \"")),
+        );
+    }
     for (i, (k, v)) in entries.iter().enumerate() {
         let comma = if i + 1 == entries.len() { "" } else { "," };
         let _ = core::fmt::Write::write_fmt(
@@ -1935,6 +1966,9 @@ fn registry_vectors_match_the_solidity_fixture() {
     }
 }
 
+/// The registry model on the production chain fixtures: the generic chain
+/// `[adapter, shrink n20]` maps the adapter statement to the statement that
+/// the core proves.
 #[test]
 fn the_registry_chain_matches_the_production_fixtures() {
     use crate::registry::{Registry, RegistryError, chain_vkey, step};
@@ -1984,8 +2018,15 @@ fn the_registry_chain_matches_the_production_fixtures() {
         registry.add_chain(lean, &[adapter, shrink]),
         Err(RegistryError::DuplicateChain)
     );
+    // No chain is a proper suffix of another of the same zkVM, either way.
+    for suffix in [&[shrink][..], &[shrink, adapter, shrink][..]] {
+        assert_eq!(
+            registry.add_chain(lean, suffix),
+            Err(RegistryError::SuffixChain)
+        );
+    }
     // Append-only: a second chain gets the next index; the first is kept.
-    assert_eq!(registry.add_chain(lean, &[shrink, adapter, shrink]), Ok(1));
+    assert_eq!(registry.add_chain(lean, &[shrink, adapter]), Ok(1));
     assert_eq!(registry.chain(lean, 0), Some(&[adapter, shrink][..]));
     assert_eq!(
         registry.register(ZkVmId::Sp1, 0, &vk),
@@ -2006,15 +2047,16 @@ fn the_registry_chain_matches_the_production_fixtures() {
     alias[24..].copy_from_slice(&(lane + starkryoshka_field::MODULUS).to_be_bytes());
     assert_ne!(alias, vk);
     assert_eq!(registry.register(lean, 0, &alias), Ok(core.program_vkey));
-    assert_eq!(
-        registry.register(lean, 0, &vk),
-        Err(RegistryError::AlreadyRegistered)
-    );
+    // Registering the same entry again is idempotent.
+    assert_eq!(registry.register(lean, 0, &vk), Ok(core.program_vkey));
     let entry = some(registry.lookup(&core));
     assert_eq!((entry.zkvm, entry.chain, entry.vkey), (lean as u8, 0, vk));
+    assert_eq!(registry.key_of(lean, 0, &alias), Some(core.program_vkey));
+    assert_eq!(registry.key_of(lean, 1, &vk), None);
     // The same key behind the other chain is another chain key.
     let v1 = ok(registry.register(lean, 1, &vk));
-    assert_eq!(v1, chain_vkey(&[shrink, adapter, shrink], &vk));
+    assert_eq!(v1, chain_vkey(&[shrink, adapter], &vk));
+    assert_eq!(registry.key_of(lean, 1, &vk), Some(v1));
     // Another zkVM, another key or a noncanonical form of V: the last is
     // read by its words, like Stage B reads it.
     let other = PublicInputs {
@@ -2022,6 +2064,16 @@ fn the_registry_chain_matches_the_production_fixtures() {
         ..core
     };
     assert_eq!(registry.lookup(&other), None);
+    // A zkVM that shares the chain registers the same key independently:
+    // entries are keyed by (zkvm, V), so neither locks the other out.
+    assert_eq!(registry.add_chain(ZkVmId::Sp1, &[adapter, shrink]), Ok(0));
+    assert_eq!(
+        registry.register(ZkVmId::Sp1, 0, &vk),
+        Ok(core.program_vkey)
+    );
+    let shared = some(registry.lookup(&other));
+    assert_eq!((shared.zkvm, shared.chain), (ZkVmId::Sp1 as u8, 0));
+    assert_eq!(some(registry.lookup(&core)).zkvm, lean as u8);
     let mut wrong = core;
     wrong.program_vkey[31] ^= 1;
     assert_eq!(registry.lookup(&wrong), None);

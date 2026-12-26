@@ -18,6 +18,12 @@
 //! Each zkVM has an append-only list of chains (for example a direct
 //! shrink, depth 2, and later an I-7 bridge, depth 3). A chain never
 //! changes once added, and a registered key never changes either.
+//!
+//! Entries are keyed by `(zkvm, V)`, so zkVMs that share a chain cannot
+//! lock each other out. Within one zkVM no chain may be a proper suffix of
+//! another: if `[P_2, ..., P_d]` and `[P_1, ..., P_d]` were both chains, the
+//! key `step(P_1, vk)` behind the first would have the same `V` as `vk`
+//! behind the second.
 
 use starkryoshka_field::Fp;
 use starkryoshka_merkle::quaternary::LEAF;
@@ -77,10 +83,13 @@ mod model {
         ChainLength,
         /// The zkVM already has this chain.
         DuplicateChain,
+        /// The chain is a proper suffix of one of the zkVM's chains, or one
+        /// of them is a proper suffix of it.
+        SuffixChain,
         /// The zkVM has no chain of this index.
         UnknownChain,
-        /// This chain key is already registered (by this key, an alias of
-        /// it, or another key: a Poseidon2 collision).
+        /// This chain key of this zkVM is already registered for another
+        /// chain or key (a Poseidon2 collision).
         AlreadyRegistered,
     }
 
@@ -95,12 +104,19 @@ mod model {
         pub vkey: [u8; 32],
     }
 
-    /// The registry: an append-only list of chains per zkVM, and every
-    /// registered chain key.
+    /// The registry: an append-only list of chains per zkVM, every
+    /// registered chain key by `(zkvm, V)`, and the reverse map
+    /// `(zkvm, chain, canonical vk) -> V`.
     #[derive(Clone, Debug, Default)]
     pub struct Registry {
         chains: BTreeMap<u8, Vec<Vec<Digest>>>,
-        keys: BTreeMap<[u8; 32], Entry>,
+        keys: BTreeMap<(u8, [u8; 32]), Entry>,
+        reverse: BTreeMap<(u8, u32, [u8; 32]), [u8; 32]>,
+    }
+
+    /// Whether `a` is a proper suffix of `b`.
+    fn proper_suffix(a: &[Digest], b: &[Digest]) -> bool {
+        a.len() < b.len() && b.ends_with(a)
     }
 
     impl Registry {
@@ -114,7 +130,9 @@ mod model {
         /// index.
         ///
         /// # Errors
-        /// Refuses an empty or too long chain and one the zkVM already has.
+        /// Refuses an empty or too long chain, one the zkVM already has, and
+        /// one that is a proper suffix of another of its chains or has one
+        /// as a proper suffix.
         pub fn add_chain(
             &mut self,
             zkvm: ZkVmId,
@@ -126,6 +144,12 @@ mod model {
             let list = self.chains.entry(zkvm as u8).or_default();
             if list.iter().any(|c| c == programs) {
                 return Err(RegistryError::DuplicateChain);
+            }
+            if list
+                .iter()
+                .any(|c| proper_suffix(c, programs) || proper_suffix(programs, c))
+            {
+                return Err(RegistryError::SuffixChain);
             }
             let index = u32::try_from(list.len()).map_err(|_| RegistryError::ChainLength)?;
             list.push(programs.to_vec());
@@ -140,11 +164,13 @@ mod model {
         }
 
         /// Register `vkey` behind chain `index` of `zkvm` and return its
-        /// chain key `V`. Anyone may register; the stored key is canonical,
-        /// so registering an alias first changes nothing.
+        /// chain key `V`. Anyone may register. The stored key is canonical,
+        /// so registering an alias first changes nothing, and registering
+        /// the same entry again returns the same `V`.
         ///
         /// # Errors
-        /// Refuses an unknown chain and a chain key already registered.
+        /// Refuses an unknown chain, and a chain key of this zkVM that is
+        /// already registered for another chain or key.
         pub fn register(
             &mut self,
             zkvm: ZkVmId,
@@ -152,19 +178,19 @@ mod model {
             vkey: &[u8; 32],
         ) -> Result<[u8; 32], RegistryError> {
             let programs = self.chain(zkvm, index).ok_or(RegistryError::UnknownChain)?;
-            let vkey = canonical(vkey);
-            let v = chain_vkey(programs, &vkey);
-            if self.keys.contains_key(&v) {
-                return Err(RegistryError::AlreadyRegistered);
+            let entry = Entry {
+                zkvm: zkvm as u8,
+                chain: index,
+                vkey: canonical(vkey),
+            };
+            let v = chain_vkey(programs, &entry.vkey);
+            match self.keys.get(&(entry.zkvm, v)) {
+                Some(stored) if *stored == entry => return Ok(v),
+                Some(_) => return Err(RegistryError::AlreadyRegistered),
+                None => {}
             }
-            self.keys.insert(
-                v,
-                Entry {
-                    zkvm: zkvm as u8,
-                    chain: index,
-                    vkey,
-                },
-            );
+            self.keys.insert((entry.zkvm, v), entry);
+            self.reverse.insert((entry.zkvm, index, entry.vkey), v);
             Ok(v)
         }
 
@@ -173,8 +199,17 @@ mod model {
         /// words, as Stage B reads it.
         #[must_use]
         pub fn lookup(&self, statement: &PublicInputs) -> Option<Entry> {
-            let entry = self.keys.get(&canonical(&statement.program_vkey))?;
-            (entry.zkvm == statement.zkvm_id as u8).then_some(*entry)
+            let key = (statement.zkvm_id as u8, canonical(&statement.program_vkey));
+            self.keys.get(&key).copied()
+        }
+
+        /// The chain key registered for `vkey` behind chain `index` of
+        /// `zkvm`: what a consumer that pins all three gives Stage B.
+        #[must_use]
+        pub fn key_of(&self, zkvm: ZkVmId, index: u32, vkey: &[u8; 32]) -> Option<[u8; 32]> {
+            self.reverse
+                .get(&(zkvm as u8, index, canonical(vkey)))
+                .copied()
         }
     }
 }
