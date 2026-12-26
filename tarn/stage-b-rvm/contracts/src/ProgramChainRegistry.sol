@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IProgramChainRegistry, IStageBRvmCore} from "./IProgramChainRegistry.sol";
+import {stageBRvmCoreReady} from "./generated/StageBRvmCoreHash.sol";
 import {Poseidon2Goldilocks as P2} from "./Poseidon2Goldilocks.sol";
 
 /// @notice I-5 program-chain registry of `docs/l1-backbone-interface.md` (`registry/v2`) and the L1
@@ -28,7 +29,7 @@ contract ProgramChainRegistry is IProgramChainRegistry {
     mapping(uint8 => mapping(uint32 => mapping(bytes32 => bytes32))) internal reverse;
 
     constructor(address governance_, address core_, bytes32 coreHash_) {
-        if (governance_ == address(0) || core_.code.length == 0 || core_.codehash != coreHash_) {
+        if (governance_ == address(0) || core_.codehash != coreHash_ || !stageBRvmCoreReady(core_)) {
             revert InvalidConfiguration();
         }
         governance = governance_;
@@ -115,6 +116,8 @@ contract ProgramChainRegistry is IProgramChainRegistry {
     /// @dev Run the core on `(zkvm, programVkey, publicValuesHash, proof)`; reverts unless it accepts.
     function check(uint8 zkvm, bytes32 programVkey, bytes32 publicValuesHash, bytes calldata proof) internal view {
         if (proof.length >= MAX_PROOF_BYTES) revert ProofTooLarge();
+        // Recheck the direct call target as defense in depth. EXTCODEHASH also warms it
+        // for STATICCALL. The constructor pins all immutable CREATE2 satellites once.
         if (core.codehash != coreHash) revert InvalidConfiguration();
         (bool ok, bytes memory result) = core.staticcall(
             abi.encodeCall(

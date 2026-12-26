@@ -3,27 +3,18 @@ pragma solidity 0.8.28;
 
 import {ProgramChainRegistry as R} from "../src/ProgramChainRegistry.sol";
 import {IProgramChainRegistry as I, IStageBRvmCore} from "../src/IProgramChainRegistry.sol";
+import {StageBRvmCoreDeploy} from "../src/generated/StageBRvmCoreDeploy.sol";
+import {STAGE_B_RVM_CORE_HASH, stageBRvmSatellites} from "../src/generated/StageBRvmCoreHash.sol";
 import {Poseidon2Goldilocks as P2} from "../src/Poseidon2Goldilocks.sol";
 
 interface Vm {
     function readFile(string calldata) external view returns (string memory);
     function parseJsonBytes32(string calldata, string calldata) external pure returns (bytes32);
     function parseJsonBytes32Array(string calldata, string calldata) external pure returns (bytes32[] memory);
+    function etch(address, bytes calldata) external;
+    function mockCall(address, bytes calldata, bytes calldata) external;
     function prank(address) external;
     function expectRevert(bytes4) external;
-}
-
-/// A stand-in for the Tarn verifier: accepts exactly one statement.
-contract MockCore is IStageBRvmCore {
-    bytes32 public immutable accepted;
-
-    constructor(bytes32 statement) {
-        accepted = statement;
-    }
-
-    function verify(bytes calldata input) external view returns (uint256) {
-        return keccak256(input[:96]) == accepted ? 1 : 0;
-    }
 }
 
 contract RegistryTest {
@@ -35,7 +26,7 @@ contract RegistryTest {
 
     string json;
     R registry;
-    MockCore mock;
+    address core;
 
     function v(string memory key) internal view returns (bytes32) {
         return vm.parseJsonBytes32(json, string.concat(".", key));
@@ -56,8 +47,8 @@ contract RegistryTest {
 
     function setUp() public {
         json = vm.readFile("contracts/test/fixtures/registry.json");
-        mock = new MockCore(keccak256(abi.encodePacked(uint256(LEAN), v("v2"), bytes32(uint256(7)))));
-        registry = new R(GOV, address(mock), address(mock).codehash);
+        core = address(StageBRvmCoreDeploy.deploy());
+        registry = new R(GOV, core, STAGE_B_RVM_CORE_HASH);
     }
 
     function test_step_and_chains_match_rust() public view {
@@ -150,6 +141,8 @@ contract RegistryTest {
         vm.prank(GOV);
         registry.addChain(LEAN, two());
         bytes32 pvh = bytes32(uint256(7));
+        bytes memory accepted = abi.encodePacked(uint256(LEAN), v("v2"), pvh, new bytes(39_999));
+        vm.mockCall(core, abi.encodeCall(IStageBRvmCore.verify, (accepted)), abi.encode(uint256(1)));
         vm.expectRevert(I.Unregistered.selector);
         registry.verify(LEAN, v("v2"), pvh, new bytes(39_999));
         registry.register(LEAN, 0, v("vk"));
@@ -202,9 +195,22 @@ contract RegistryTest {
         vm.expectRevert(I.InvalidConfiguration.selector);
         new R(GOV, address(0xBEEF), bytes32(0));
         vm.expectRevert(I.InvalidConfiguration.selector);
-        new R(GOV, address(mock), bytes32(0));
+        new R(GOV, core, bytes32(0));
         vm.expectRevert(I.InvalidConfiguration.selector);
-        new R(address(0), address(mock), address(mock).codehash);
+        new R(address(0), core, STAGE_B_RVM_CORE_HASH);
+    }
+
+    function test_constructor_refuses_main_without_satellites() public {
+        address main = address(0xBEEF);
+        vm.etch(main, core.code);
+        require(main.codehash == STAGE_B_RVM_CORE_HASH, "exact Main runtime");
+        address[] memory satellites = stageBRvmSatellites();
+        for (uint256 i = 0; i < satellites.length; ++i) {
+            vm.etch(satellites[i], "");
+            require(satellites[i].code.length == 0, "satellite absent");
+        }
+        vm.expectRevert(I.InvalidConfiguration.selector);
+        new R(GOV, main, STAGE_B_RVM_CORE_HASH);
     }
 
     /// An alias of any key has the canonical key's chain key.

@@ -257,16 +257,17 @@ for `Key::CORE_SHRINK` and `PRODUCTION` in Lean. The registry calls
 The pinned Tarn compiler (`7dfdba8`) splits the 83,507 B monolith into Main
 and three satellites. Main calls the satellites with `STATICCALL`.
 
-The `ProgramChainRegistry` constructor pins Main's code hash at deployment.
+The `ProgramChainRegistry` constructor checks Main and all three satellites.
+Each verification also checks Main's hash before the static call.
 For this bundle, `coreHash` is
 `0xd308c3e6180952fae6bf52d8c8dfe837c027af70cf94eacc479d95f924931a8a`.
 
 | Contract | Work | Runtime | Initcode |
 |---|---|---:|---:|
 | Main | Transcript, shared Poseidon2 rounds, final checks | 21,657 B | 21,860 B |
-| `sat_0` | RVM bus and chips, claimed value | 23,460 B | 23,470 B |
-| `sat_1` | Stage B AIR and claim functional | 21,504 B | 21,514 B |
-| `sat_2` | BEEP opening | 17,664 B | 17,674 B |
+| `0x5deFBbe745A7194144a529221C04587C1391d8FA` | BEEP opening | 17,664 B | 17,674 B |
+| `0x620Dd7eBFd5EFD6243D93Cd1583fd2eF10Eca19c` | Stage B AIR and claim functional | 21,504 B | 21,514 B |
+| `0x11BbEFff9BE820885d527613b52E17Ac1C02931C` | RVM bus and chips, claimed value | 23,460 B | 23,470 B |
 | **Total** | | **84,285 B** | **84,518 B** |
 
 Each contract fits EIP-170 (24,576 B runtime) and EIP-3860 (49,152 B
@@ -289,6 +290,34 @@ state-changing opcodes, including `DELEGATECALL` and `SELFDESTRUCT`.
 - **Open refinement.** The I-4 soundness theorem concerns the abstract
   `BeepRvm.accept` game. Proving that `StageBRvm.run` implements it remains
   separate from bytecode verification.
+
+### Packed subtraction bounds
+
+The three 80-bit limbs of each register share a 256-bit EVM word. For each
+limb the implementation forms `a + k·p − b`. A sufficient invariant is
+`0 ≤ a < (65536 − k)·p` and `0 ≤ b ≤ k·p`. The intermediate sum and result
+are below `65536·p < 2^80`, with no borrow from a neighbouring limb.
+For `a < A·p` the following bounds apply independently to each limb.
+
+| Operation | k | Bound on b | Bound on A | Result |
+|---|---:|---:|---:|---:|
+| `less` | 1 | < p (canonical) | ≤ 65,535 | < (A + 1)·p |
+| `sub` | 256 | ≤ 256·p | ≤ 65,280 | < (A + 256)·p |
+| `wsub` | 16,384 | ≤ 16,384·p | ≤ 49,152 | < (A + 16,384)·p |
+
+Products reduced by `pack` restart at A = 1. In the 13-step RVM cutoff,
+`less w hit` adds at most one unit to A per step and the misses sum
+to at most 104 units. In the Stage B chain, `fe = sub one (fa+fb)` has
+limbs below 257·p, so the subtrahend `opens[50] + 11·fe` needs `wsub`
+(< 2,828·p). In `Functional.queries`, the two accumulated differences
+stay below 514·p and the terminal sum has 20 reduced products.
+
+`python3 scripts/stage_b_rvm.py arithmetic` compares the batch and public
+sum of `Rvm.Bus.evaluate`, both AIR evaluations, `Value.run`,
+`Functional.project` and `Fin.final` with Rust. It uses all-zero limbs,
+all p − 1 limbs and 256 seeded random records, including all 14 final
+polynomial checks and the residual sum. These probes complement the
+fixture replay and do not prove a bound on every intermediate.
 
 ### Gas
 
@@ -381,6 +410,28 @@ Lane vectors (`lane_vectors`), one lane of eight bytes → word:
 Aliased key: `canonical` maps
 `00…00 ‖ 00…00 ‖ ffffffff00000008 ‖ 00…00` (lane 2 is `p + 7`) to
 `00…00 ‖ 00…00 ‖ 0000000000000007 ‖ 00…00`, and both have the same `V`.
+
+## Freeze manifest v2
+
+Round 4 (`c45bc3f`) adds the deployment pins below to every v1 entry.
+The registry interface is `registry/v2`. The compiler revision
+`TARN_REV` is `7dfdba89cf34b5ce9296c695442741264a1a5208`.
+Satellite rows follow the deployment library's installation order.
+
+| Target | Runtime Keccak-256 |
+|---|---|
+| Main (`coreHash`) | `0xd308c3e6180952fae6bf52d8c8dfe837c027af70cf94eacc479d95f924931a8a` |
+| `0x5deFBbe745A7194144a529221C04587C1391d8FA` | `0x6d2cbb6b2d9081f79bdc9b3465822c25bab1e1683821d0cd1609c23718969bcc` |
+| `0x620Dd7eBFd5EFD6243D93Cd1583fd2eF10Eca19c` | `0x8cd2bf15c671803f453846cd86114b45170044b1f3921ba7f75e7db395a95f23` |
+| `0x11BbEFff9BE820885d527613b52E17Ac1C02931C` | `0xb690daad592f6be6e7f1efcccb1e13426c6759c94c7249903f906239467a6d6a` |
+
+The generated manifest also pins SHA-256
+`0be9a66bc6876d6b0a5ba409b623f6064ba7803f9efd872a9ff414bc5778fdac`.
+The input records are `TARN_REV` (ASCII revision), `Tarn.toml`, then
+`src/*.lean` in sorted path order. Each record is the package-relative
+name in UTF-8, a zero byte, an eight-byte big-endian length and that many
+raw bytes. CI reconstructs both the source digest and runtime pins.
+A re-pin requires a verified build to establish correspondence.
 
 ## I-7 Bridge
 

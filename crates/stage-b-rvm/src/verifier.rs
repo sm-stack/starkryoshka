@@ -333,3 +333,6 @@ pub(crate) fn verify_probed(
     }
     Ok(p)
 }
+
+#[cfg(all(test, feature = "prover"))]
+mod arithmetic;

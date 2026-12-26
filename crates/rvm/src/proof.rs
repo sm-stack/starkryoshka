@@ -577,11 +577,9 @@ fn verify_one_tree<M: Air>(key: &Key<M>, public: PublicInputs, proof: &[u8]) -> 
 /// and proves the transcript and the Merkle paths itself (Stage B).
 pub mod native {
     use super::{
-        Air, Batch, CHIP_CONSTRAINTS, COLS, Ef, Fp, Key, LEAVES, MAIN_OPENINGS, Native,
-        PUBLIC_WORDS, Relation, Result, Row, RvmError, TERMS, batch, evaluate_one_tree, lift,
-        one_tree_row, relation,
+        Air, CHIP_CONSTRAINTS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
+        batch, evaluate_one_tree, lift, one_tree_row, relation,
     };
-    use crate::air::{Arith, Inverse};
     use crate::gkr::TERM_LOG;
 
     /// The statement message: description digest, program digest and the
@@ -662,65 +660,6 @@ pub mod native {
     #[must_use]
     pub fn functional(point: &[Ef], eta: Ef, coins: &[Ef]) -> Ef {
         super::functional(point, eta, coins)
-    }
-
-    /// [`public_sum`] and [`air`] over any arithmetic, for code generators:
-    /// the public side of the bus and the last zerocheck claim of a one-tree
-    /// key, from the same challenges. `inverse` computes a reciprocal. With
-    /// [`Native`] and [`Ef::inv`] the results equal those of [`public_sum`]
-    /// and [`air`].
-    ///
-    /// # Errors
-    /// Rejects a two-tree key, a point of the wrong length and a public
-    /// tuple at the pole.
-    #[expect(clippy::too_many_arguments, reason = "one value for each challenge")]
-    pub fn evaluate_with<A: Arith, M: Air>(
-        a: &mut A,
-        key: &Key<M>,
-        public: &[A::V; PUBLIC_WORDS],
-        bus: [A::V; 2],
-        alpha: A::V,
-        term: &[A::V; TERM_LOG],
-        lambda: A::V,
-        point: &[A::V],
-        main: &[A::V; MAIN_OPENINGS],
-        inverse: &mut Inverse<'_, A>,
-    ) -> Result<(A::V, A::V)> {
-        if !key.policy.one_tree || point.len() != key.layout.row_log() {
-            return Err(RvmError::Statement);
-        }
-        let program = lift(key.program).map(|x| a.constant(x));
-        let relation = Relation::new(a, &key.layout, program, public, bus, alpha, inverse)
-            .ok_or(RvmError::Relation)?;
-        let selectors = key.layout.selectors_at_point(a, point);
-        let zero = a.zero();
-        let row = Row::new(|c| main[c], |c| main[COLS + c], |_| zero, |_| zero);
-        let batch = batch_with(a, term, lambda);
-        let value = evaluate_one_tree(&key.layout, a, &row, &selectors, &relation, &batch);
-        Ok((relation.public, value))
-    }
-
-    /// [`super::batch`] over any arithmetic, with the equality table built
-    /// one coordinate at a time.
-    fn batch_with<A: Arith>(a: &mut A, term: &[A::V; TERM_LOG], lambda: A::V) -> Batch<A::V> {
-        let one = a.one();
-        let mut eq = [one; LEAVES];
-        let mut len = 1;
-        for &c in term {
-            let not = a.sub(one, c);
-            for i in 0..len {
-                let x = eq[i];
-                eq[i + len] = a.mul(x, c);
-                eq[i] = a.mul(x, not);
-            }
-            len *= 2;
-        }
-        let rest = a.sum(&eq[TERMS..]);
-        Batch {
-            num: core::array::from_fn(|i| eq[i]),
-            den: core::array::from_fn(|i| a.mul(lambda, eq[i])),
-            rest: a.mul(lambda, rest),
-        }
     }
 }
 

@@ -5,6 +5,8 @@ Cheap, run by `make ci` (`make stage-b-rvm-check`):
     python3 scripts/stage_b_rvm.py lean    # kernel-check the Stage B RVM soundness
     python3 scripts/stage_b_rvm.py forge   # generated constants, fmt and the Foundry suite
 
+    python3 scripts/stage_b_rvm.py arithmetic  # 258 independent Rust/Lean arithmetic records
+
 Expensive, run by hand or `make stage-b-rvm-tarn` (never by `make ci`):
 
     python3 scripts/stage_b_rvm.py tarn    # print the pinned tarn CLI, bootstrapping it if needed
@@ -21,7 +23,7 @@ at most 24,576 bytes, creation code at most 49,152, no reachable
 DELEGATECALL, SELFDESTRUCT or other state-changing opcode, and each
 satellite at the CREATE2 address that Main calls and pins at deployment.
 `forge` (run by `make ci`) recomputes both files from
-the copied library and fails on drift.
+the copied library and frozen source inputs and fails on drift.
 
 The tarn CLI must be built from the pinned revision `TARN_REV`, which
 `tarn/stage-b-rvm/Tarn.toml` and `soundness/lake-manifest.json` must both
@@ -44,6 +46,7 @@ below to depend on exactly `propext`, `Classical.choice` and `Quot.sound`,
 and the sources to contain no `sorry`, `admit`, `native_decide` or `axiom`.
 """
 
+import hashlib
 import json
 import os
 import pathlib
@@ -166,6 +169,23 @@ def reachable(code):
     return {code[i] for i in seen}
 
 
+def source_digest():
+    """SHA-256 over framed package-relative paths and raw bytes, including the CLI pin."""
+    pinned_revisions()
+    digest = hashlib.sha256()
+    paths = [PKG / "Tarn.toml", *sorted((PKG / "src").glob("*.lean"))]
+    if len(paths) == 1:
+        sys.exit("missing stage-b-rvm Lean sources")
+
+    def record(name, data):
+        digest.update(name.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
+
+    record("TARN_REV", TARN_REV.encode())
+    for path in paths:
+        record(path.relative_to(PKG).as_posix(), path.read_bytes())
+    return digest.hexdigest()
+
+
 def manifest(source):
     """The code hash pins and the manifest of a deployment library."""
     *satellites, (main_init, main_hash) = bundle(source)
@@ -212,7 +232,8 @@ function stageBRvmSatellites() pure returns (address[] memory all) {{
     all = new address[]({len(addresses)}); {slots}
 }}
 """).stdout
-    listing = json.dumps({"coreHash": "0x" + main_hash.hex(), "contracts": entries}, indent=2) + "\n"
+    metadata = {"coreHash": "0x" + main_hash.hex(), "sourceSha256": source_digest(), "contracts": entries}
+    listing = json.dumps(metadata, indent=2) + "\n"
     return pins, listing
 
 
@@ -367,6 +388,16 @@ def replay():
             print(f"{name}: {len(shared)} intermediate values agree, run = 1")
 
 
+def arithmetic():
+    """Compare the six packed arithmetic stages on extreme and seeded random limbs."""
+    with tempfile.TemporaryDirectory() as out:
+        path = str(pathlib.Path(out) / "arithmetic.bin")
+        subprocess.run(["cargo", "test", "--release", "-p", "starkryoshka-stage-b-rvm", "--features", "prover",
+                        "--lib", "arithmetic_vectors_for_lean", "--", "--test-threads=1"],
+                       cwd=ROOT, env=dict(os.environ, STAGE_B_RVM_ARITHMETIC=path), check=True)
+        harness("Arithmetic", path)
+
+
 def parity():
     """The verifier's sources accept both proofs and refuse every mutation."""
     harness("Parity", str(ROOT))
@@ -385,7 +416,7 @@ def build():
 
 if __name__ == "__main__":
     commands = {"lean": lean, "forge": forge, "tarn": tarn, "check": check, "build": build,
-                "replay": replay, "parity": parity, "pin": pin}
+                "replay": replay, "arithmetic": arithmetic, "parity": parity, "pin": pin}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: {sys.argv[0]} {{{'|'.join(commands)}}}")
     commands[sys.argv[1]]()

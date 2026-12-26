@@ -83,6 +83,7 @@ stage-b-rvm-check:
 	$(PYTHON) scripts/stage_b_rvm.py lean
 	$(PYTHON) scripts/stage_b_rvm.py check
 	$(PYTHON) scripts/stage_b_rvm.py forge
+	$(PYTHON) scripts/stage_b_rvm.py arithmetic
 
 # The expensive half, not part of `ci`: `tarn build` (layout search and kernel
 # proofs), `tarn verify` and `tarn audit`, then the bundle is pinned in

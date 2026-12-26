@@ -1,5 +1,6 @@
 {
   "coreHash": "0xd308c3e6180952fae6bf52d8c8dfe837c027af70cf94eacc479d95f924931a8a",
+  "sourceSha256": "0be9a66bc6876d6b0a5ba409b623f6064ba7803f9efd872a9ff414bc5778fdac",
   "contracts": [
     {
       "role": "main",
