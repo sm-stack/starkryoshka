@@ -5,7 +5,7 @@
     reason = "protocol notation: transcript, table, weights"
 )]
 use crate::{
-    DEEP, Deep, Error, FINAL, FOLD, Params, ROUND1, ROWS, Result, SIZE, TREE, WIDTH0, WIDTH1,
+    DEEP, Deep, Error, FINAL, FOLD, MAX_FOLD0, Params, ROWS, Result, TREE, WIDTH0, WIDTH1,
     mpe::{Ntt, Scratch, Tree},
     point, unique,
     verifier::{absorb_answers, draw_samples},
@@ -92,7 +92,7 @@ fn mono(beta: &[Ef]) -> Vec<Ef> {
 }
 
 /// Row answers `rows[t][i] = row_i(z[t])` and their combined values.
-fn combine(beta: &[[Ef; FOLD]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [Ef; DEEP] {
+fn combine<const K: usize>(beta: &[[Ef; K]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [Ef; DEEP] {
     core::array::from_fn(|t| {
         mono(&beta[t])
             .iter()
@@ -102,7 +102,7 @@ fn combine(beta: &[[Ef; FOLD]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [Ef; DEEP] {
     })
 }
 
-/// Prove `FOLD` sumcheck steps of `<w, f>`, folding the low index bit. Each
+/// Prove `K` sumcheck steps of `<w, f>`, folding the low index bit. Each
 /// message also carries, per out-of-domain point, the split value: the
 /// combined claim on the rows whose low bit is one, weighted by the coins of
 /// the remaining row bits. The row answers are folded along.
@@ -110,17 +110,17 @@ fn combine(beta: &[[Ef; FOLD]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [Ef; DEEP] {
     clippy::too_many_arguments,
     reason = "one sumcheck round in protocol order"
 )]
-fn sumcheck<H: Hasher>(
+fn sumcheck<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
     f: &mut Vec<Ef>,
     w: &mut Vec<Ef>,
     claim: &mut Ef,
     first: u32,
-    beta: &[[Ef; FOLD]; DEEP],
+    beta: &[[Ef; K]; DEEP],
     rows: &mut [Vec<Ef>; DEEP],
     out: &mut Vec<u8>,
-) -> Result<[Ef; FOLD]> {
-    let mut coins = [Ef::ZERO; FOLD];
+) -> Result<[Ef; K]> {
+    let mut coins = [Ef::ZERO; K];
     for (s, (b, c)) in (first..).zip(&mut coins).enumerate() {
         let (c0, c1, c2) = f
             .par_chunks_exact(2)
@@ -205,33 +205,38 @@ fn open<H: Hasher, T: starkryoshka_field::Element>(
     Ok(drawn)
 }
 
-/// A committed table of `2^17` base-field entries.
-pub struct Committed<H: Hasher> {
+/// A committed table of `2^K0 WIDTH0` base-field entries: `2^17` for the
+/// default `K0 = FOLD`, `2^18` for `K0 = 6`.
+pub struct Committed<H: Hasher, const K0: usize = FOLD> {
     params: Params,
     table: Vec<Fp>,
     tree: MerkleTree<H>,
 }
 
-impl<H: Hasher + Send + Sync> Committed<H> {
-    /// Encode the 32 rows `sum_j T[i + 32 j] X^j` on `D_0` and commit.
+impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
+    const ROWS0: usize = {
+        assert!(K0 >= FOLD && K0 <= MAX_FOLD0);
+        1 << K0
+    };
+
+    /// Encode the `2^K0` rows `sum_j T[i + 2^K0 j] X^j` on `D_0` and commit.
     ///
     /// # Errors
     /// Rejects a wrong table size or unsupported parameters.
     pub fn new(params: Params, table: &[Fp]) -> Result<Self> {
         params.check()?;
-        if table.len() != SIZE {
+        let r0 = Self::ROWS0;
+        if table.len() != r0 * WIDTH0 {
             return Err(Error::Params);
         }
-        let rows: Vec<Vec<Fp>> = (0..ROWS)
-            .map(|i| (0..WIDTH0).map(|j| table[i + ROWS * j]).collect())
+        let rows: Vec<Vec<Fp>> = (0..r0)
+            .map(|i| (0..WIDTH0).map(|j| table[i + r0 * j]).collect())
             .collect();
         let digests = encode(
             TREE[0],
             params.domain_log[0],
             &rows,
-            |first, values, out| {
-                hash_block::<H, Fp>(TREE[0], first, ROWS, |r, i| values[r][i], out)
-            },
+            |first, values, out| hash_block::<H, Fp>(TREE[0], first, r0, |r, i| values[r][i], out),
         )?;
         let tree = MerkleTree::<H>::from_leaf_digests(TREE[0], &digests)?;
         Ok(Self {
@@ -249,14 +254,14 @@ impl<H: Hasher + Send + Sync> Committed<H> {
 
     fn row(&self, i: usize, x: Ef) -> Ef {
         horner_ext_at(
-            (0..WIDTH0).map(|j| Ef::from_base(self.table[i + ROWS * j])),
+            (0..WIDTH0).map(|j| Ef::from_base(self.table[i + Self::ROWS0 * j])),
             x,
         )
     }
 
     fn answers0(&self, z: &[Ef; DEEP]) -> [Vec<Ef>; DEEP] {
         core::array::from_fn(|t| {
-            (0..ROWS)
+            (0..Self::ROWS0)
                 .into_par_iter()
                 .map(|i| self.row(i, z[t]))
                 .collect()
@@ -268,8 +273,8 @@ impl<H: Hasher + Send + Sync> Committed<H> {
     ///
     /// # Errors
     /// Fails on transcript errors.
-    pub fn deep(&self, t: &mut Transcript<H>) -> Result<(Deep, Vec<u8>)> {
-        let (z, beta) = draw_samples(t, b"beep/z0", b"beep/b0")?;
+    pub fn deep(&self, t: &mut Transcript<H>) -> Result<(Deep<K0>, Vec<u8>)> {
+        let (z, beta) = draw_samples::<H, K0>(t, b"beep/z0", b"beep/b0")?;
         let y = combine(&beta, &self.answers0(&z));
         absorb_answers(t, b"beep/y0", &y)?;
         let bytes = y.iter().flat_map(|x| x.to_be_bytes()).collect();
@@ -284,11 +289,12 @@ impl<H: Hasher + Send + Sync> Committed<H> {
     pub fn open(
         &self,
         t: &mut Transcript<H>,
-        deep: &Deep,
+        deep: &Deep<K0>,
         weights: &[Ef],
         claim: Ef,
     ) -> Result<Vec<u8>> {
-        if weights.len() != SIZE {
+        let r0 = Self::ROWS0;
+        if weights.len() != r0 * WIDTH0 {
             return Err(Error::Params);
         }
         let params = self.params;
@@ -325,7 +331,7 @@ impl<H: Hasher + Send + Sync> Committed<H> {
         out.extend(root1);
         t.absorb_digest(b"beep/root1", 0, &root1)?;
         let row1 = |i: usize, x: Ef| horner_ext_at((0..WIDTH1).map(|j| f[i + ROWS * j]), x);
-        let (z1, beta1) = draw_samples(t, b"beep/z1", b"beep/b1")?;
+        let (z1, beta1) = draw_samples::<H, FOLD>(t, b"beep/z1", b"beep/b1")?;
         let mut late: [Vec<Ef>; DEEP] =
             core::array::from_fn(|t| (0..ROWS).map(|i| row1(i, z1[t])).collect());
         let y1 = combine(&beta1, &late);
@@ -340,8 +346,8 @@ impl<H: Hasher + Send + Sync> Committed<H> {
             0,
             &self.tree,
             |x| {
-                (0..ROWS)
-                    .map(|i| horner_base((0..WIDTH0).map(|j| self.table[i + ROWS * j]), x))
+                (0..r0)
+                    .map(|i| horner_base((0..WIDTH0).map(|j| self.table[i + r0 * j]), x))
                     .collect()
             },
             &mut out,
@@ -376,8 +382,9 @@ impl<H: Hasher + Send + Sync> Committed<H> {
                 p *= x;
             }
         }
+        let round1 = u32::try_from(K0).map_err(|_| Error::Params)?;
         sumcheck(
-            t, &mut f, &mut w, &mut claim, ROUND1, &beta1, &mut late, &mut out,
+            t, &mut f, &mut w, &mut claim, round1, &beta1, &mut late, &mut out,
         )?;
         if f.len() != FINAL {
             return Err(Error::Params);

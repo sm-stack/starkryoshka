@@ -22,6 +22,12 @@
 //! `y1` follow, then proof of work, the round-0 queries, the batching coin
 //! `gamma`, the round-1 folds, the final polynomial, proof of work and the
 //! round-1 queries.
+//!
+//! The same protocol runs on a `2^18` table (`K0 = 6`): 64 round-0 rows of
+//! the same 4,096 coefficients, six round-0 folds and an unchanged second
+//! round. Both codes are then the codes of the `2^17` table. The `*_rows`
+//! functions and the `K0` parameter of [`Committed`] select it. The default
+//! `K0 = FOLD` is the `2^17` protocol, byte for byte.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "alloc")]
@@ -37,7 +43,7 @@ mod verifier;
 pub use domain::point;
 #[cfg(feature = "prover")]
 pub use prover::Committed;
-pub use verifier::{Deep, read_deep, verify};
+pub use verifier::{Deep, read_deep, read_deep_rows, verify, verify_rows};
 
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::MerkleError;
@@ -47,6 +53,8 @@ use starkryoshka_transcript::TranscriptError;
 pub const ROWS: usize = 32;
 /// Row bits folded per round.
 pub const FOLD: usize = 5;
+/// Largest number of round-0 row bits.
+pub const MAX_FOLD0: usize = 6;
 /// Variables of the committed table.
 pub const LOG: usize = 17;
 /// Entries of the committed table.
@@ -65,9 +73,6 @@ pub const DEEP: usize = 4;
 pub const MAX_QUERIES: usize = 16;
 /// Bytes of the combined answers at the out-of-domain points of one round.
 pub const DEEP_BYTES: usize = DEEP * 24;
-
-/// Transcript round index of the first round-1 sumcheck message.
-pub(crate) const ROUND1: u32 = 5;
 
 /// Merkle tree identifiers of the two rounds.
 pub const TREE: [u8; 2] = [0, 1];
@@ -188,17 +193,24 @@ impl<'a> Reader<'a> {
 #[must_use]
 pub fn eq_table(r: &[Ef; FOLD]) -> [Ef; ROWS] {
     let mut t = [Ef::ZERO; ROWS];
-    t[0] = Ef::ONE;
+    eq_fill(r, &mut t);
+    t
+}
+
+/// Write `eq(r, i)` for every `i < 2^r.len()` into `out`, which must have
+/// exactly that length.
+pub fn eq_fill(r: &[Ef], out: &mut [Ef]) {
+    out.fill(Ef::ZERO);
+    out[0] = Ef::ONE;
     let mut size = 1;
     for &x in r {
         for i in 0..size {
-            let e = t[i] * x;
-            t[i + size] = e;
-            t[i] -= e;
+            let e = out[i] * x;
+            out[i + size] = e;
+            out[i] -= e;
         }
         size *= 2;
     }
-    t
 }
 
 /// `sum_i eq(r, i) z^i = prod_b (1 - r_b + r_b z^(2^b))`.

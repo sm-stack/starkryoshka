@@ -253,6 +253,144 @@ mod prover {
         Ok(())
     }
 
+    /// The `2^18` table: 64 round-0 rows, six round-0 coins.
+    mod rows64 {
+        use super::*;
+        const K0: usize = 6;
+        const C: usize = K0 + FOLD;
+        const N: usize = WIDTH0 << K0;
+
+        fn fold_dense(weights: &[Ef], coins: &[Ef; C], poly: &[Ef; FINAL]) -> Ef {
+            let mut e = vec![Ef::ZERO; 1 << C];
+            eq_fill(coins, &mut e);
+            weights
+                .iter()
+                .enumerate()
+                .map(|(t, &w)| w * e[t % (1 << C)] * poly[t >> C])
+                .sum()
+        }
+
+        struct Case {
+            params: Params,
+            weights: Vec<Ef>,
+            claim: Ef,
+            root: [u8; 32],
+            deep: Vec<u8>,
+            proof: Vec<u8>,
+        }
+
+        fn prove(
+            params: Params,
+            table: &[Fp],
+            weights: Vec<Ef>,
+            root: Option<[u8; 32]>,
+        ) -> Result<Case> {
+            let claim: Ef = table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
+            let c = Committed::<K, K0>::new(params, table)?;
+            let root = root.unwrap_or(c.root());
+            let mut t = transcript()?;
+            t.absorb_digest(b"root", 0, &root)?;
+            let (deep, deep_bytes) = c.deep(&mut t)?;
+            t.challenge_field(b"caller", 0)?;
+            let proof = c.open(&mut t, &deep, &weights, claim)?;
+            Ok(Case {
+                params,
+                weights,
+                claim,
+                root,
+                deep: deep_bytes,
+                proof,
+            })
+        }
+
+        fn random(seed: u64) -> (Vec<Fp>, Vec<Ef>) {
+            let mut rng = Rng(seed);
+            let table = (0..N).map(|_| rng.base()).collect();
+            let weights = (0..N).map(|_| rng.ext()).collect();
+            (table, weights)
+        }
+
+        fn check(case: &Case, weights: &[Ef], proof: &[u8], claim: Ef) -> Result<()> {
+            let mut t = transcript()?;
+            t.absorb_digest(b"root", 0, &case.root)?;
+            let bytes: &[u8; DEEP_BYTES] = case
+                .deep
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Encoding)?;
+            let d = read_deep_rows::<K, K0>(&mut t, bytes)?;
+            t.challenge_field(b"caller", 0)?;
+            verify_rows(
+                &case.params,
+                &mut t,
+                &case.root,
+                &d,
+                claim,
+                proof,
+                |coins, poly| Ok(fold_dense(weights, coins, poly)),
+            )
+        }
+
+        #[test]
+        fn complete_and_sound_on_mutation() -> Result<()> {
+            let (table, weights) = random(21);
+            let case = prove(Params::TEST, &table, weights, None)?;
+            check(&case, &case.weights, &case.proof, case.claim)?;
+            assert!(check(&case, &case.weights, &case.proof, case.claim + Ef::ONE).is_err());
+            let mut other = case.weights.clone();
+            other[N - 1] += Ef::ONE;
+            assert_eq!(
+                check(&case, &other, &case.proof, case.claim),
+                Err(Error::Rejected)
+            );
+            let mut step = 1;
+            let mut i = 0;
+            while i < case.proof.len() {
+                let mut bad = case.proof.clone();
+                bad[i] ^= 0x40;
+                assert!(
+                    check(&case, &case.weights, &bad, case.claim).is_err(),
+                    "flip at {i}"
+                );
+                i += step;
+                step = step * 3 / 2 + 1;
+            }
+            let mut long = case.proof.clone();
+            long.push(0);
+            assert!(check(&case, &case.weights, &long, case.claim).is_err());
+            Ok(())
+        }
+
+        /// Leaves of 64 rows, one more round-0 message than the `2^17` table.
+        #[test]
+        fn proof_is_longer_by_the_extra_rows() -> Result<()> {
+            let (table, weights) = random(22);
+            let big = prove(Params::TEST, &table, weights, None)?;
+            let small = super::prove(Params::TEST, 23)?;
+            assert!(big.proof.len() > small.proof.len());
+            Ok(())
+        }
+
+        #[test]
+        fn foreign_table_under_honest_root_is_rejected() -> Result<()> {
+            let (table, weights) = random(24);
+            let honest = prove(Params::TEST, &table, weights.clone(), None)?;
+            let (forged, _) = random(25);
+            let case = prove(Params::TEST, &forged, weights, Some(honest.root))?;
+            assert!(matches!(
+                check(&case, &case.weights, &case.proof, case.claim),
+                Err(Error::Merkle(_))
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn the_seventeen_variable_table_is_refused() {
+            let (table, _) = random(26);
+            assert!(Committed::<K, K0>::new(Params::TEST, &table[..N / 2]).is_err());
+        }
+    }
+
     #[test]
     #[cfg_attr(debug_assertions, ignore = "hashes six million points")]
     fn production_domains_have_distinct_points() {

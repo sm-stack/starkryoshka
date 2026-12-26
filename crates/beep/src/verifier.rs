@@ -1,38 +1,39 @@
 //! Allocation-free verifier.
 use crate::{
-    COINS, DEEP, DEEP_BYTES, Error, FINAL, FOLD, MAX_QUERIES, Params, ROUND1, ROWS, Reader, Result,
-    TREE, eq_powers, eq_table, horner, point, sibling_count, unique,
+    COINS, DEEP, DEEP_BYTES, Error, FINAL, FOLD, MAX_FOLD0, MAX_QUERIES, Params, ROWS, Reader,
+    Result, TREE, eq_fill, eq_powers, eq_table, horner, point, sibling_count, unique,
 };
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::{ScratchNode, verify_multi_proof};
 use starkryoshka_transcript::{Digest, Hasher, Transcript};
 
-/// Out-of-domain samples and combined answers of one round.
+/// Out-of-domain samples and combined answers of one round. `K0` is the
+/// number of round-0 row bits: 5 for the `2^17` table, 6 for `2^18`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deep {
+pub struct Deep<const K0: usize = FOLD> {
     /// The points.
     pub z: [Ef; DEEP],
     /// Row coins: `beta[t][s]` weights row bit `s` at point `t`.
-    pub beta: [[Ef; FOLD]; DEEP],
+    pub beta: [[Ef; K0]; DEEP],
     /// Combined answers: `y[t] = sum_i prod_s beta[t][s]^(bit s of i) row_i(z[t])`.
     pub y: [Ef; DEEP],
 }
 
 /// Out-of-domain points and row coins of one round.
-pub(crate) type Samples = ([Ef; DEEP], [[Ef; FOLD]; DEEP]);
+pub(crate) type Samples<const K: usize> = ([Ef; DEEP], [[Ef; K]; DEEP]);
 
 /// Draw the points (`label_z`, index `t`), then the row coins (`label_b`,
-/// index `FOLD t + s`).
-pub(crate) fn draw_samples<H: Hasher>(
+/// index `K t + s`).
+pub(crate) fn draw_samples<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
     label_z: &[u8],
     label_b: &[u8],
-) -> Result<Samples> {
+) -> Result<Samples<K>> {
     let mut z = [Ef::ZERO; DEEP];
     for (j, x) in (0u32..).zip(&mut z) {
         *x = t.challenge_field(label_z, j)?;
     }
-    let mut beta = [[Ef::ZERO; FOLD]; DEEP];
+    let mut beta = [[Ef::ZERO; K]; DEEP];
     for (j, b) in (0u32..).zip(beta.as_flattened_mut()) {
         *b = t.challenge_field(label_b, j)?;
     }
@@ -53,25 +54,37 @@ pub(crate) fn absorb_answers<H: Hasher>(
 /// # Errors
 /// Rejects noncanonical answers and transcript failures.
 pub fn read_deep<H: Hasher>(t: &mut Transcript<H>, bytes: &[u8; DEEP_BYTES]) -> Result<Deep> {
+    read_deep_rows(t, bytes)
+}
+
+/// [`read_deep`] for a table with `2^K0` round-0 rows.
+///
+/// # Errors
+/// Rejects noncanonical answers and transcript failures.
+pub fn read_deep_rows<H: Hasher, const K0: usize>(
+    t: &mut Transcript<H>,
+    bytes: &[u8; DEEP_BYTES],
+) -> Result<Deep<K0>> {
+    const { assert!(K0 >= FOLD && K0 <= MAX_FOLD0) };
     let (z, beta) = draw_samples(t, b"beep/z0", b"beep/b0")?;
     let y = Reader(bytes).exts()?;
     absorb_answers(t, b"beep/y0", &y)?;
     Ok(Deep { z, beta, y })
 }
 
-/// Read `FOLD` sumcheck messages `c0 + c1 X + c2 X^2` sent as `(c0, c2)`, each
+/// Read `K` sumcheck messages `c0 + c1 X + c2 X^2` sent as `(c0, c2)`, each
 /// followed by the split values `s[t]`. At step `b`, the combined claim `y[t]`
 /// splits into `e0 = y[t] - beta[t][b] s[t]` and `e1 = s[t]`, then folds to
 /// `e0 + r (e1 - e0)`.
-fn sumcheck<H: Hasher>(
+fn sumcheck<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
     r: &mut Reader<'_>,
     claim: &mut Ef,
     first: u32,
-    beta: &[[Ef; FOLD]; DEEP],
+    beta: &[[Ef; K]; DEEP],
     y: &mut [Ef; DEEP],
-) -> Result<[Ef; FOLD]> {
-    let mut coins = [Ef::ZERO; FOLD];
+) -> Result<[Ef; K]> {
+    let mut coins = [Ef::ZERO; K];
     for (s, (b, c)) in (first..).zip(&mut coins).enumerate() {
         // The prover sends c0 and c2; c1 follows from c0 + (c0 + c1 + c2) = claim.
         let [c0, c2] = r.exts()?;
@@ -153,7 +166,7 @@ impl<'a> Opened<'a> {
 }
 
 /// Fold a round-0 leaf of base-field rows.
-fn fold_base(leaf: &[u8], eq: &[Ef; ROWS]) -> Result<Ef> {
+fn fold_base(leaf: &[u8], eq: &[Ef]) -> Result<Ef> {
     let mut r = Reader(leaf);
     let mut acc = Ef::ZERO;
     for &e in eq {
@@ -190,22 +203,44 @@ pub fn verify<H: Hasher>(
     proof: &[u8],
     fold: impl FnOnce(&[Ef; COINS], &[Ef; FINAL]) -> Result<Ef>,
 ) -> Result<()> {
+    verify_rows(params, t, root, deep, claim, proof, fold)
+}
+
+/// [`verify`] for a table of `2^K0` round-0 rows of `WIDTH0` coefficients.
+/// `C = K0 + FOLD` coins reach `fold`, which must return `sum_t W[t]
+/// eq(coins, t mod 2^C) poly[t >> C]`.
+///
+/// # Errors
+/// Rejects malformed proofs, failed checks, invalid work and paths.
+pub fn verify_rows<H: Hasher, const K0: usize, const C: usize>(
+    params: &Params,
+    t: &mut Transcript<H>,
+    root: &Digest,
+    deep: &Deep<K0>,
+    claim: Ef,
+    proof: &[u8],
+    fold: impl FnOnce(&[Ef; C], &[Ef; FINAL]) -> Result<Ef>,
+) -> Result<()> {
+    const { assert!(K0 >= FOLD && K0 <= MAX_FOLD0 && C == K0 + FOLD) };
     params.check()?;
     let mut r = Reader(proof);
     let mut claim = claim;
     let mut y0 = deep.y;
     let rho0 = sumcheck(t, &mut r, &mut claim, 0, &deep.beta, &mut y0)?;
+    let round1 = u32::try_from(K0).map_err(|_| Error::Params)?;
     let root1 = *r.array::<32>()?;
     t.absorb_digest(b"beep/root1", 0, &root1)?;
-    let (z1, beta1) = draw_samples(t, b"beep/z1", b"beep/b1")?;
+    let (z1, beta1) = draw_samples::<H, FOLD>(t, b"beep/z1", b"beep/b1")?;
     let mut y1: [Ef; DEEP] = r.exts()?;
     absorb_answers(t, b"beep/y1", &y1)?;
     t.verify_grinding(0, params.work[0], r.u64()?)?;
-    let q0 = Opened::read(t, &mut r, params, 0, root, ROWS * 8)?;
+    let q0 = Opened::read(t, &mut r, params, 0, root, (1 << K0) * 8)?;
     let gamma = t.challenge_field(b"beep/gamma", 0)?;
 
     // Round-1 claim: the folded claim, folded answers and folded leaves.
-    let eq0 = eq_table(&rho0);
+    let mut eq0 = [Ef::ZERO; 1 << MAX_FOLD0];
+    let eq0 = &mut eq0[..1 << K0];
+    eq_fill(&rho0, eq0);
     let mut power = gamma;
     for v in y0 {
         claim += power * v;
@@ -213,12 +248,12 @@ pub fn verify<H: Hasher>(
     }
     let mut xs = [Fp::ZERO; MAX_QUERIES];
     for (k, x) in xs.iter_mut().enumerate().take(q0.count) {
-        claim += power * fold_base(q0.leaf(k)?, &eq0)?;
+        claim += power * fold_base(q0.leaf(k)?, eq0)?;
         power *= gamma;
         *x = point(TREE[0], q0.drawn[k]);
     }
 
-    let rho1 = sumcheck(t, &mut r, &mut claim, ROUND1, &beta1, &mut y1)?;
+    let rho1 = sumcheck(t, &mut r, &mut claim, round1, &beta1, &mut y1)?;
     let poly: [Ef; FINAL] = r.exts()?;
     // Seven-byte labels give the answers and the final polynomial a 64-byte
     // frame header, so EVM verifiers hash them as whole words.
@@ -241,9 +276,9 @@ pub fn verify<H: Hasher>(
             return Err(Error::Rejected);
         }
     }
-    let mut coins = [Ef::ZERO; COINS];
-    coins[..FOLD].copy_from_slice(&rho0);
-    coins[FOLD..].copy_from_slice(&rho1);
+    let mut coins = [Ef::ZERO; C];
+    coins[..K0].copy_from_slice(&rho0);
+    coins[K0..].copy_from_slice(&rho1);
     let mut total = fold(&coins, &poly)?;
     let mut power = gamma;
     let points = deep
