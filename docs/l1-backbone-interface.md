@@ -38,7 +38,14 @@ Every shrink layer replaces `program_vkey` and keeps the other two fields
   (`Error::ProofTooLarge`). It retries the round-0 and round-1 nonces until
   the proof is short enough.
 - `stage_b_rvm::verify(public, bytes)` accepts or rejects. It is pinned to
-  the production parameters and has no other inputs.
+  the production parameters and has no other inputs. It refuses a proof of
+  40,000 bytes or more before reading it (`Error::ProofTooLarge`), so the
+  prover's bound is also a verifier rule. `the_verifier_bounds_the_length`
+  checks 39,999 bytes (read, then rejected for trailing bytes), 40,000 and
+  40,001 bytes (refused unread).
+- The Stage B transcript hashes the 65 statement bytes as supplied
+  (`starkryoshka/stage-b-rvm/v2/beep` context), so a proof is for exact
+  bytes. The relations below Stage B read only the words of I-6.
 - The L1 verifier must accept exactly the proofs that this function accepts.
   Its Rust implementation is the reference.
 
@@ -98,40 +105,77 @@ The chain depth `d` depends on the zkVM:
 
 The core program is the same for every route (I-3) and is not in the chain.
 
+### Identity of a key
+
+A key's identity is its **canonical form** `canonical(k) = encode(w(k))`:
+the four words of I-6, re-encoded. `step` reads only `w(k)`, so two keys
+with the same canonical form have the same `V`, and `V` itself is always
+canonical (`encode` writes reduced words). The registry computes, stores,
+compares and returns canonical forms only; it never stores the bytes a
+caller supplied.
+
 ### Registry
 
-- Each `zkvm_id` has **one immutable ordered list** of program digests,
-  fixed when the zkVM is added.
-- `register(zkvm_id, vk)` computes `V` once and stores
-  `V → (zkvm_id, vk)`. Registering the same pair again changes nothing. A
-  different pair with the same `V` is refused (this needs a Poseidon2
-  collision).
-- Verification calls `stage_b_rvm::verify(statement, proof)`. It then looks
-  up `statement.program_vkey` in **one map access** and accepts only if an
-  entry exists and its `zkvm_id` equals `statement.zkvm_id`. L1 returns the
-  registered `vk` and `public_values_hash`.
+- **Chains.** Each `zkvm_id` has an **append-only list of chains**. A
+  chain is a nonempty list of at most `MAX_DEPTH = 8` program digests,
+  innermost first, and is named by its index in the list. Adding a chain
+  never changes an existing one; a chain the zkVM already has is refused
+  (`DuplicateChain`), as is an empty or too long one (`ChainLength`).
+- **Keys.** `register(zkvm_id, chain_index, vk)` canonicalizes `vk`, walks
+  the chain once and stores `V → (zkvm_id, chain_index, canonical(vk))`. An
+  unknown chain is refused (`UnknownChain`). A `V` that is already stored is
+  refused (`AlreadyRegistered`) and the stored entry is kept: entries are
+  immutable. Registration is permissionless.
+- **Alias front-running.** An attacker who registers `vk + p` (one lane
+  raised by `p`) before the honest `vk` gets the same `V` and stores the same
+  entry, `canonical(vk)`. The honest call then fails with
+  `AlreadyRegistered`, but the entry is already the one it wanted. Without
+  canonicalization, the attacker's bytes would be the stored `vk`.
+- **Verification** calls `stage_b_rvm::verify(statement, proof)`. It then
+  looks up `canonical(statement.program_vkey)` in **one map access** and
+  accepts only if an entry exists and its `zkvm_id` equals
+  `statement.zkvm_id`. L1 returns the entry (`zkvm_id`, `chain_index`,
+  canonical `vk`) and `public_values_hash`.
 - Verification costs the same whatever the chain depth, because the chain is
   walked once at registration.
 
+### Governance and version lifecycle
+
+- **Adding a chain** is a governance action: a new zkVM, a new adapter or
+  dedicated AIR version, or an I-7 bridge for an existing zkVM. It appends a
+  chain; the new chain gets the next index. The chain's soundness must meet
+  I-4 before it is added.
+- **Registering a key** is permissionless. It reveals nothing a prover could
+  not compute and costs one chain walk.
+- **Retiring a chain.** Chains and entries are never deleted or edited, so
+  a proof that was valid stays valid. A chain found unsound cannot be
+  disabled in place; it is retired by deploying a new L1 verifier whose
+  registry omits it. This is the same path as a change to I-1 to I-6 or to
+  the freeze manifest.
+- **Version** of the registry rules: `registry/v1` (this section).
+
 ### Reference implementation
 
-`crates/rvm/src/registry.rs` has `step`, `chain_vkey` (`no_std`) and the
-`Registry` model (with the `prover` feature). Its tests:
+`crates/rvm/src/registry.rs` has `canonical`, `lanes`, `step`, `chain_vkey`
+(`no_std`) and the `Registry` model (with the `prover` feature). Its tests:
 
 - `the_registry_chain_matches_the_production_fixtures`: the generic chain
   `[adapter, shrink n20]` maps the adapter statement to the statement in
-  `core_n19.statement`, byte for byte. The test also covers registration,
-  idempotence, an unknown zkVM, a wrong zkVM and a wrong key.
+  `core_n19.statement`, byte for byte, and `step` equals the Merkle leaf
+  digest. It also covers empty, too long and duplicate chains, an appended
+  chain getting index 1, an unknown chain, the `+p` alias front-run, a
+  second registration, another zkVM and a wrong key.
 - `a_dedicated_air_bridges_through_a_generic_adapter`: a depth-3 chain
   through the I-7 bridge, where every step equals `outer_statement`.
 
 ```rust
 use starkryoshka_rvm::registry::{Registry, chain_vkey};
-let mut registry = Registry::new([(ZkVmId::LeanVm, vec![adapter, shrink])]);
-let v = registry.register(ZkVmId::LeanVm, vk)?;        // once
-assert_eq!(v, chain_vkey(&[adapter, shrink], &vk));
+let mut registry = Registry::new();
+let chain = registry.add_chain(ZkVmId::LeanVm, &[adapter, shrink])?; // governance
+let v = registry.register(ZkVmId::LeanVm, chain, &vk)?;              // once
+assert_eq!(v, chain_vkey(&[adapter, shrink], &canonical(&vk)));
 // after stage_b_rvm::verify(statement, proof) succeeds:
-let vk = registry.lookup(&statement).ok_or(Unregistered)?;
+let entry = registry.lookup(&statement).ok_or(Unregistered)?;
 ```
 
 ## I-6 Canonical encoding of statement words
@@ -152,11 +196,50 @@ words. L1 reduces the same way. Two notes:
   encoding of every digest in the transcript, and the checked-in fixtures.
   Switching would change every program key and fixture.
 - **Aliasing.** A lane `x ≥ p` and the lane `x − p` have the same word. This
-  happens only if a lane's top 32 bits are all ones. Two statements are the
-  same if and only if their words are the same. The registry therefore keys
-  on words through `step`, and L1 returns the registered `vk`, never the
-  bytes a caller supplied. To exploit the aliasing, a public values hash would
-  need a second preimage that differs only by `p` in one lane.
+  happens only if a lane's top 32 bits are all ones. The relations below
+  Stage B see only words, so the registry identifies keys by their canonical
+  form (I-5) and L1 returns the registered canonical `vk`, never the bytes a
+  caller supplied. Stage B itself hashes the raw bytes (I-2), so a proof for
+  `x` does not verify for `x − p`. To exploit the aliasing, a public values
+  hash would need a second preimage that differs only by `p` in one lane.
+
+One helper, `proof::lanes`, computes the words for the prover, the
+verifier and the registry (`registry::lanes` re-exports it), and
+`proof::canonical` is the canonical form.
+
+## Freeze manifest v1
+
+Approved in the Round 2 review at `3297967`. Changing any line is a new L1
+deployment. `freeze_manifest_v1`, `core_shrink_machine_is_fixed`,
+`lane_vectors` and the Stage B fixture tests pin it.
+
+| Item | Value |
+|---|---|
+| `Key::CORE_SHRINK` | policy `CORE_SHRINK_N19` (2^13 rows, one tree), the block sizes in `proof.rs` |
+| — program digest | `e9c5b0b735764689dae23d8cb1e60a6205c88665577221fcee1406c8b8ce1361` |
+| — description digest | `6c5d0b08e4ee3fd7a3f12e970d8848ceb111c053af7187ea8ac6ff70ddb80a74` |
+| `Layout::SHRINK_N20` | 2^14 rows: hash 931, transcript 264, chain 2,976, base folds 60, ext folds 96, digits 160, equality 352, dots 840, sboxes 72, gates 961, constants 24, memory 1,160 |
+| — description digest (`Policy::SHRINK_N20`) | `685989866a90c52ec8c3b4f80756d68b1b066dc292327c646209118b2fcbca2d` |
+| Stage B n18 schedule (`PRODUCTION`) | domains 2^22 / 2^21, queries 13 / 10, work 29 / 21 bits, folds (k0, k1) = (6, 5) |
+| Stage B context | `starkryoshka/stage-b-rvm/v2/beep` |
+| Proof length | strictly fewer than 40,000 bytes, refused unread by `verify` |
+| Lane order | lane `i` of a 32-byte value is bytes `8i..8i+8`, big-endian, lane 0 most significant; EVM: `uint64(x >> (192 - 64*i)) % p` |
+| Production proofs | `crates/stage-b-rvm/fixtures/production.bin` (39,360 B), `counter.bin` (39,776 B) |
+
+Lane vectors (`lane_vectors`), one lane of eight bytes → word:
+
+| Lane bytes | Word | Note |
+|---|---|---|
+| `0000000000000000` | `0` | |
+| `0100000000000000` | `2^56` | lane 0 is big-endian |
+| `ffffffff00000000` | `p − 1` | largest canonical lane |
+| `ffffffff00000001` | `0` | `p`, aliases 0 |
+| `ffffffff00000002` | `1` | `p + 1`, aliases 1 |
+| `ffffffffffffffff` | `2^32 − 2` | `2^64 − 1`, aliases `2^32 − 2` |
+
+Aliased key: `canonical` maps
+`00…00 ‖ 00…00 ‖ ffffffff00000008 ‖ 00…00` (lane 2 is `p + 7`) to
+`00…00 ‖ 00…00 ‖ 0000000000000007 ‖ 00…00`, and both have the same `V`.
 
 ## I-7 Bridge
 

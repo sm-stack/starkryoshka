@@ -74,7 +74,18 @@ forge-lint:
 
 ci: tarn-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
 
-.PHONY: tarn-ship tarn-check tarn-osaka
+.PHONY: tarn-ship tarn-check tarn-osaka qualify
+
+# Production qualification: the ignored production Stage B proof and the two
+# full pipelines (shrink -> core -> Stage B; dedicated n24 -> n20 -> core ->
+# Stage B), one test at a time, each under an RSS guard. Not part of `ci`.
+QUALIFY_GB ?= 8
+QUALIFY_ENV = CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=4 LIMIT_GB=$(QUALIFY_GB)
+qualify:
+	cargo test --release -p starkryoshka-stage-b-rvm --features prover --no-run
+	$(QUALIFY_ENV) $(PYTHON) scripts/rss_guard.py cargo test --release -p starkryoshka-stage-b-rvm --features prover --lib -- --ignored --exact --test-threads=1 tests::production
+	$(QUALIFY_ENV) $(PYTHON) scripts/rss_guard.py cargo test --release -p starkryoshka-stage-b-rvm --features prover --lib -- --ignored --exact --test-threads=1 tests::pipeline_from_the_shrink_proof
+	$(QUALIFY_ENV) $(PYTHON) scripts/rss_guard.py cargo test --release -p starkryoshka-stage-b-rvm --features prover --lib -- --ignored --exact --test-threads=1 tests::pipeline_from_a_dedicated_air
 
 tarn-ship:
 	LEAN_NUM_THREADS=2 CHECK_JOBS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 $(PYTHON) scripts/tarn_stage_b.py export

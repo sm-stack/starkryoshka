@@ -18,9 +18,9 @@ EXECUTION = dict(
     observe=2_246, squeeze=574, leaf_words=7_088,
 )
 # The batched opening of the raised and the deferred claim on the fixed 2^23-word
-# bytecode at rate 2^-4 has the shape of the measured stacked opening (2^23
-# variables, 64 lanes, queries 56/32/23/18), so it is charged that phase. Every
-# K node is in that phase.
+# bytecode at rate 2^-4 has the shape of the measured stacked opening (23
+# variables, 2^23 words, 64 lanes, queries 56/32/23/18), so it is charged that
+# phase. Every K node is in that phase.
 OPENING = dict(
     e_nodes=13_512 - 3_975, k_nodes=3_975,
     e_mul=11_636, e_mul_k=2_151, k_mul=4_450, k_square=2_098, e_square=1_152, k_inv=48,

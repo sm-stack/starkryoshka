@@ -125,9 +125,9 @@ less. That is 24 × 3,520 cells = **1,320 rows** per permutation.
 The reduction leaves two claims on the fixed 2^23-word bytecode: the raised
 one and the deferred one. A circuit batches them into one WHIR opening of
 the bytecode's fixed commitment at rate 2^-4. This opening has the shape of
-the stacked opening the counters measured: 2^23 variables, 64 lanes, folds
-6/4/4/4, queries 56/32/23/18. Its leaf words, 3,584 + 3,504 = 7,088, match
-the measurement. So it is charged the measured "opening" phase.
+the stacked opening the counters measured: 23 variables (2^23 words), 64
+lanes, folds 6/4/4/4, queries 56/32/23/18. Its leaf words, 3,584 + 3,504 =
+7,088, match the measurement. So it is charged the measured "opening" phase.
 
 ### Rows
 

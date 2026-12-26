@@ -1420,6 +1420,37 @@ fn core_shrink_machine_is_fixed() {
     assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 8_083);
 }
 
+/// Freeze manifest v1 of `docs/l1-backbone-interface.md`: the digests of
+/// the fixed core key. A change here is a new L1 deployment.
+#[test]
+fn freeze_manifest_v1() {
+    let hex = |b: [u8; 32]| {
+        b.iter().fold(alloc::string::String::new(), |mut s, x| {
+            use core::fmt::Write;
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+    };
+    let key = Key::CORE_SHRINK;
+    let shrink = Key {
+        policy: Policy::SHRINK_N20,
+        layout: Layout::SHRINK_N20,
+        program: [Fp::ZERO; 4],
+    };
+    assert_eq!(
+        hex(encode(ok(shrink.description()))),
+        "685989866a90c52ec8c3b4f80756d68b1b066dc292327c646209118b2fcbca2d"
+    );
+    assert_eq!(
+        hex(encode(key.program)),
+        "e9c5b0b735764689dae23d8cb1e60a6205c88665577221fcee1406c8b8ce1361"
+    );
+    assert_eq!(
+        hex(encode(ok(key.description()))),
+        "6c5d0b08e4ee3fd7a3f12e970d8848ceb111c053af7187ea8ac6ff70ddb80a74"
+    );
+}
+
 /// Production proofs of the chain `n24 -> n20 -> n19`. Regenerate them with
 /// `cargo test --release -p starkryoshka-rvm --all-features -- --ignored`.
 fn fixture(name: &str) -> std::path::PathBuf {
