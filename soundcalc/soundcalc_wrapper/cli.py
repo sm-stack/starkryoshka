@@ -4,7 +4,7 @@ import argparse
 import math
 import sys
 
-from . import stage_b_rvm, stages
+from . import stage_b_rvm, stages, track2
 from .field import verify_field
 from .gas_model import estimate
 from .profiles import analyze, load_profiles, verify
@@ -225,5 +225,6 @@ def main():
         report(load_profiles(), args.details)
         stages.report(args.details)
         stage_b_rvm.report(args.inner_bits)
+        track2.report()
     except (OSError, TypeError, ValueError, ArithmeticError) as exc:
         sys.exit(f"soundcalc: {exc}")
