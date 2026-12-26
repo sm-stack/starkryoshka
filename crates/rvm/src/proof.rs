@@ -424,6 +424,74 @@ pub fn verify(key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
     .map_err(|_| RvmError::Whir)
 }
 
+/// The arithmetic of [`verify`] without its hashing, for an outer verifier
+/// that receives every challenge and prover value as a public field element
+/// and proves the transcript and the Merkle paths itself (Stage B).
+pub mod native {
+    use super::{
+        AUX_OPENINGS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
+        evaluate, lift, opened_row, relation, selectors_at_point,
+    };
+
+    /// The statement message: description digest, program digest and the
+    /// public words, absorbed first from capacity `[TRANSCRIPT_TAG, 0, 0, 0]`.
+    ///
+    /// # Errors
+    /// Rejects an unsupported key.
+    pub fn statement(key: &Key, public: &[Fp; PUBLIC_WORDS]) -> Result<[Ef; 8 + PUBLIC_WORDS]> {
+        let mut message = [Ef::ZERO; 8 + PUBLIC_WORDS];
+        message[..4].copy_from_slice(&lift(key.description()?));
+        message[4..8].copy_from_slice(&lift(key.program));
+        message[8..].copy_from_slice(&public.map(Ef::from_base));
+        Ok(message)
+    }
+
+    /// The constraint polynomial at the zerocheck point and the openings.
+    ///
+    /// # Errors
+    /// Rejects degenerate bus challenges and a point of the wrong length.
+    pub fn air(
+        key: &Key,
+        public: &[Fp; PUBLIC_WORDS],
+        bus: [Ef; 2],
+        alpha: Ef,
+        point: &[Ef],
+        main: &[Ef; MAIN_OPENINGS],
+        aux: &[Ef; AUX_OPENINGS],
+    ) -> Result<Ef> {
+        if point.len() != key.layout.row_log {
+            return Err(RvmError::Statement);
+        }
+        let relation = relation(key, public, bus, alpha)?;
+        let selectors = selectors_at_point(&mut Native, &key.layout, point);
+        Ok(evaluate(
+            &mut Native,
+            &opened_row(main, aux),
+            &selectors,
+            &relation,
+        ))
+    }
+
+    /// One zerocheck round: the next claim from the message, the row
+    /// coordinate and the coin.
+    #[must_use]
+    pub fn zerocheck_step(claim: Ef, message: &[Ef], rho: Ef, r: Ef) -> Ef {
+        claim - rho * message.iter().copied().sum::<Ef>() + r * super::horner(message, r)
+    }
+
+    /// The batched values that open `aux` and `main`.
+    #[must_use]
+    pub fn values(main: &[Ef; MAIN_OPENINGS], aux: &[Ef; AUX_OPENINGS], eta: Ef) -> (Ef, Ef) {
+        (super::aux_value(aux, eta), super::horner(main, eta))
+    }
+
+    /// The opening functional at the WHIR coins, as [`verify`] supplies it.
+    #[must_use]
+    pub fn functional(point: &[Ef], eta: Ef, coins: &[Ef]) -> Ef {
+        super::functional(point, eta, coins)
+    }
+}
+
 #[cfg(feature = "prover")]
 mod prover {
     use super::{

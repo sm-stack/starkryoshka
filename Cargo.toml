@@ -9,6 +9,7 @@ members = [
     "crates/gkr",
     "crates/circuit-dsl",
     "crates/rvm",
+    "crates/stage-b-rvm",
     "crates/wrapper-core",
     "crates/adapters/common",
     "crates/adapters/zisk",

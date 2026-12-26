@@ -309,6 +309,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-stage-b-rvm"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "starkryoshka-adapter-common",
+ "starkryoshka-beep",
+ "starkryoshka-circuit-dsl",
+ "starkryoshka-field",
+ "starkryoshka-merkle",
+ "starkryoshka-rvm",
+ "starkryoshka-transcript",
+ "starkryoshka-whir",
+]
+
+[[package]]
 name = "starkryoshka-transcript"
 version = "0.1.0"
 dependencies = [

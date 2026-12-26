@@ -1324,6 +1324,26 @@ fn core_shrink_production_proof() {
     assert_eq!(verify(&key, public, &proof), Ok(()));
 }
 
+/// The statement of the core fixture: zkVM byte, program key and output
+/// hash, for outer layers that wrap `core_n19.bin` without this crate's
+/// test program. `RVM_WRITE_STATEMENT=1` rewrites it.
+#[test]
+fn core_statement_fixture() {
+    let shrunk = ok(outer_statement(&adapter_key(), statement()));
+    let core = ok(outer_statement(
+        &ok(shrink_key(Policy::SHRINK_N20, &adapter_key())),
+        shrunk,
+    ));
+    let mut bytes = std::vec![core.zkvm_id as u8];
+    bytes.extend(core.program_vkey);
+    bytes.extend(core.public_values_hash);
+    let path = fixture("core_n19.statement");
+    if std::env::var_os("RVM_WRITE_STATEMENT").is_some() {
+        ok(std::fs::write(&path, &bytes));
+    }
+    assert_eq!(ok(std::fs::read(path)), bytes);
+}
+
 #[test]
 #[ignore = "takes minutes and writes the fixtures"]
 fn regenerate_production_chain() {

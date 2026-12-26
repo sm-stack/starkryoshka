@@ -1,0 +1,31 @@
+[package]
+name = "starkryoshka-stage-b-rvm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+alloc = ["starkryoshka-beep/alloc"]
+std = ["alloc", "starkryoshka-beep/std", "starkryoshka-rvm/std"]
+prover = [
+    "std",
+    "dep:rayon",
+    "starkryoshka-beep/prover",
+    "starkryoshka-merkle/prover",
+    "starkryoshka-rvm/prover",
+]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }
+starkryoshka-adapter-common.workspace = true
+starkryoshka-beep.workspace = true
+starkryoshka-circuit-dsl.workspace = true
+starkryoshka-field.workspace = true
+starkryoshka-merkle.workspace = true
+starkryoshka-rvm.workspace = true
+starkryoshka-transcript.workspace = true
+starkryoshka-whir.workspace = true
+
+[lints]
+workspace = true
