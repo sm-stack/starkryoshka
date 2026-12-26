@@ -62,8 +62,8 @@ impl Air for Counter {
     fn id(&self) -> Self::Id {
         (self.row_log as u64).to_be_bytes()
     }
-    fn tag(&self) -> Option<&'static [u8]> {
-        Some(b"starkryoshka/air/counter/v1")
+    fn tag(&self) -> &'static [u8] {
+        b"starkryoshka/air/counter/v1"
     }
     fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT] {
         let mut s = [Ef::ZERO; sel::COUNT];

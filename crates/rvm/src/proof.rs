@@ -244,7 +244,12 @@ impl<M: Air> Key<M> {
         } else {
             &[]
         };
+        // Only the generic machine is untagged.
         let tag = self.layout.tag();
+        let generic = core::any::TypeId::of::<M>() == core::any::TypeId::of::<Layout>();
+        if generic != tag.is_empty() {
+            return Err(RvmError::Statement);
+        }
         let base: [&[u8]; 11] = [
             VERSION,
             &[u8::from(self.policy.production), p.batch_size],
@@ -262,7 +267,7 @@ impl<M: Air> Key<M> {
         let mut len = base.len() + suffix.len();
         parts[..base.len()].copy_from_slice(&base);
         parts[base.len()..len].copy_from_slice(suffix);
-        if let Some(tag) = tag {
+        if !tag.is_empty() {
             parts[len] = tag;
             len += 1;
         }

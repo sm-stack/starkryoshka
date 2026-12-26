@@ -225,7 +225,7 @@ pub type Inverse<'f, A> = dyn FnMut(&mut A, <A as Arith>::V) -> Option<<A as Ari
 /// is the extension of [`Air::selectors_at_row`]. Slots [`sel::FIRST`] and
 /// [`sel::LAST`] must hold the indicators of the first and last row, which
 /// start and end the running sum of the bus.
-pub trait Air: Copy + Sync + PartialEq + core::fmt::Debug {
+pub trait Air: Copy + Sync + PartialEq + core::fmt::Debug + 'static {
     /// Bytes of the relation in the protocol description.
     type Id: AsRef<[u8]>;
     /// Logarithm of the trace height.
@@ -234,9 +234,12 @@ pub trait Air: Copy + Sync + PartialEq + core::fmt::Debug {
     fn is_valid(&self) -> bool;
     /// Bytes that identify the relation in the protocol description.
     fn id(&self) -> Self::Id;
-    /// A tag appended to the protocol description. Every relation except
-    /// the generic machine has one, so that no two descriptions collide.
-    fn tag(&self) -> Option<&'static [u8]>;
+    /// A tag appended to the protocol description, so that no two
+    /// relations share a description. Mandatory: every relation except the
+    /// generic machine ([`Layout`], whose tag is empty) must return a
+    /// nonempty tag, and [`crate::Key::description`] refuses a key that
+    /// breaks this rule either way.
+    fn tag(&self) -> &'static [u8];
     /// Selectors at one row.
     fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT];
     /// Selectors at a verifier point.
@@ -286,8 +289,8 @@ impl Air for Layout {
         }
         out
     }
-    fn tag(&self) -> Option<&'static [u8]> {
-        None
+    fn tag(&self) -> &'static [u8] {
+        b""
     }
     fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT] {
         crate::layout::selectors_at_row(self, row)

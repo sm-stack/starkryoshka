@@ -132,6 +132,26 @@ fn sample() -> Circuit {
 fn finished() -> Finished {
     some(sample().finish(8))
 }
+
+/// Selectors at every boolean point equal those of its row: coordinate `b`
+/// is bit `b` of the row, least significant first.
+fn selectors_agree<M: crate::air::Air>(air: &M) {
+    for row in 0..1 << air.row_log() {
+        let point: Vec<Ef> = (0..air.row_log())
+            .map(|b| if row >> b & 1 == 1 { Ef::ONE } else { Ef::ZERO })
+            .collect();
+        assert_eq!(
+            air.selectors_at_point(&mut Native, &point),
+            air.selectors_at_row(row),
+            "row {row}"
+        );
+    }
+}
+
+#[test]
+fn generic_selectors_agree_on_boolean_points() {
+    selectors_agree(&finished().layout);
+}
 fn insecure_key(f: &Finished) -> Key {
     Key {
         policy: Policy::insecure_test_only(f.layout.row_log),
@@ -1587,10 +1607,12 @@ fn measure_schedules() {
 mod dedicated {
     use super::{
         Ef, Key, Layout, Native, Policy, ProofReader, Relation, RvmError, auxiliary, complete, ext,
-        failing_rows, lift, ok, outer_statement, prove, public_words, run, shrink, shrink_key,
-        slot, some, verify, violations,
+        failing_rows, lift, ok, outer_statement, prove, public_words, run, selectors_agree, shrink,
+        shrink_key, slot, some, verify, violations,
     };
+    use crate::air::{Air, Arith, Inverse, PUBLIC_WORDS, Row, Terms};
     use crate::example::{Counter, statement, trace};
+    use crate::layout::{bus, sel};
     use starkryoshka_field::Fp;
 
     fn key(policy: Policy) -> Key<Counter> {
@@ -1601,6 +1623,80 @@ mod dedicated {
             },
             program: Counter::PROGRAM,
         }
+    }
+
+    #[test]
+    fn dedicated_selectors_agree_on_boolean_points() {
+        for row_log in [8, 10] {
+            selectors_agree(&Counter { row_log });
+        }
+    }
+
+    /// The counter relation without its tag.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Untagged(Counter);
+
+    impl Air for Untagged {
+        type Id = [u8; 8];
+        fn row_log(&self) -> usize {
+            self.0.row_log()
+        }
+        fn is_valid(&self) -> bool {
+            self.0.is_valid()
+        }
+        fn id(&self) -> Self::Id {
+            self.0.id()
+        }
+        fn tag(&self) -> &'static [u8] {
+            b""
+        }
+        fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT] {
+            self.0.selectors_at_row(row)
+        }
+        fn selectors_at_point<A: Arith>(&self, a: &mut A, point: &[A::V]) -> [A::V; sel::COUNT] {
+            self.0.selectors_at_point(a, point)
+        }
+        fn public_sum<A: Arith>(
+            &self,
+            a: &mut A,
+            public: &[A::V; PUBLIC_WORDS],
+            beta: &[A::V; bus::WIDTH],
+            gamma: A::V,
+            inverse: &mut Inverse<'_, A>,
+        ) -> Option<A::V> {
+            self.0.public_sum(a, public, beta, gamma, inverse)
+        }
+        fn terms<A: Arith>(
+            &self,
+            a: &mut A,
+            row: &Row<A::V>,
+            s: &[A::V; sel::COUNT],
+            r: &Relation<A::V>,
+        ) -> Terms<A::V> {
+            self.0.terms(a, row, s, r)
+        }
+        fn constraints<A: Arith>(
+            &self,
+            a: &mut A,
+            row: &Row<A::V>,
+            s: &[A::V; sel::COUNT],
+            r: &Relation<A::V>,
+            lookups: impl FnOnce(&mut A, &Terms<A::V>) -> A::V,
+        ) -> A::V {
+            self.0.constraints(a, row, s, r, lookups)
+        }
+    }
+
+    #[test]
+    fn a_dedicated_air_must_be_tagged() {
+        let policy = Policy::insecure_test_only(10);
+        assert!(key(policy).description().is_ok());
+        let untagged = Key {
+            policy,
+            layout: Untagged(Counter { row_log: 10 }),
+            program: Counter::PROGRAM,
+        };
+        assert_eq!(untagged.description(), Err(RvmError::Statement));
     }
 
     #[test]
