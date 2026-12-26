@@ -691,3 +691,50 @@ fn the_verifier_bounds_the_length() -> Result {
     );
     Ok(())
 }
+
+/// `tarn/stage-b-rvm/src/RvmParams.lean`, which the kernel-checked
+/// soundness instance reads, states the parameters of this crate.
+#[test]
+fn the_lean_parameters_match_the_crate() -> Result {
+    use crate::layout::{LOG, OPENINGS, ROW_LOG};
+    use crate::verifier::Outer;
+    use starkryoshka_beep::{DEEP, FOLD};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tarn/stage-b-rvm/src/RvmParams.lean");
+    let src = std::fs::read_to_string(path).map_err(|_| Error::Statement)?;
+    // `def name : Nat := a + b + ...` with literal summands only.
+    let value = |name: &str| -> Result<usize> {
+        let prefix = format!("def {name} : Nat := ");
+        let line = src.lines().find_map(|l| l.strip_prefix(prefix.as_str()));
+        let mut sum = 0;
+        for term in line.ok_or(Error::Statement)?.split('+') {
+            sum += term.trim().parse::<usize>().map_err(|_| Error::Statement)?;
+        }
+        Ok(sum)
+    };
+    assert_eq!(value("logDegree")?, LOG);
+    assert_eq!(value("fold0")?, Outer::K0);
+    assert_eq!(value("fold1")?, FOLD);
+    assert_eq!([value("queries0")?, value("queries1")?], PRODUCTION.queries);
+    assert_eq!(
+        [value("work0")?, value("work1")?].map(u32::try_from),
+        PRODUCTION.work.map(Ok)
+    );
+    // Domains: row length plus inverse rate.
+    let rows = [LOG - Outer::K0, LOG - Outer::K0 - FOLD];
+    assert_eq!(
+        [rows[0] + value("invRate0")?, rows[1] + value("invRate1")?].map(u32::try_from),
+        PRODUCTION.domain_log.map(Ok)
+    );
+    assert_eq!(value("deep")?, DEEP);
+    assert_eq!(value("airRowLog")?, ROW_LOG);
+    assert_eq!(value("airConstraints")?, air::CONSTRAINTS);
+    // The zerocheck messages carry every coefficient but the constant.
+    assert_eq!(value("airDegree")?, crate::DEGREE);
+    assert_eq!(value("openings")?, OPENINGS);
+    assert_eq!(
+        u64::try_from(value("functionalDegree")?),
+        Ok(crate::FUNCTIONAL_DEGREE)
+    );
+    Ok(())
+}

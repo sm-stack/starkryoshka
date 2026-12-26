@@ -16,10 +16,25 @@ SRC = ROOT / "crates/field/src/poseidon2_keys.rs"
 OUT = ROOT / "tarn/stage-b-rvm/contracts/src/Poseidon2Keys.sol"
 
 
+P = 2**64 - 2**32 + 1
+
+
 def table(text, name, count):
+    """The `count` canonical words of the Rust table `name`, as 16 hex digits each."""
     m = re.search(rf"pub const {name}: \[Fp; {count}\] = \[(.*?)\];", text, re.S)
-    words = [int(w.replace("_", ""), 16) for w in re.findall(r"Fp\(0x([0-9a-f_]+)\)", m.group(1))]
-    assert len(words) == count, name
+    if m is None:
+        sys.exit(f"{SRC.relative_to(ROOT)}: no table {name} of {count} words")
+    entries = [e.strip() for e in m.group(1).split(",") if e.strip()]
+    words = []
+    for entry in entries:
+        w = re.fullmatch(r"Fp\(0x([0-9a-f_]+)\)", entry)
+        if w is None:
+            sys.exit(f"{name}: unexpected entry {entry!r}")
+        words.append(int(w.group(1).replace("_", ""), 16))
+    if len(words) != count:
+        sys.exit(f"{name}: {len(words)} words, want {count}")
+    if any(w >= P for w in words):
+        sys.exit(f"{name}: a word is not below p")
     return "".join(f"{w:016x}" for w in words)
 
 
@@ -43,6 +58,8 @@ def render():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--check"]):
+        sys.exit(f"usage: {sys.argv[0]} [--check]")
     out = render()
     if sys.argv[1:] == ["--check"]:
         if not OUT.exists() or OUT.read_text() != out:

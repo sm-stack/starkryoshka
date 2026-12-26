@@ -104,7 +104,10 @@ def test_parameters_match_the_lean_instance():
     assert lean["airRowLog"] == str(stage_b_rvm.ROW_LOG)
     assert lean["airConstraints"] == str(stage_b_rvm.AIR_CONSTRAINTS)
     assert lean["airDegree"] == str(stage_b_rvm.AIR_DEGREE)
-    assert eval(lean["openings"]) == stage_b_rvm.OPENINGS
+    # `64 + 20 + 6`: literal summands only.
+    summands = [t.strip() for t in lean["openings"].split("+")]
+    assert all(t.isdigit() for t in summands), lean["openings"]
+    assert sum(map(int, summands)) == stage_b_rvm.OPENINGS
     assert lean["functionalDegree"] == str(stage_b_rvm.FUNCTIONAL_DEGREE)
     # The codes are the frozen n17 ones.
     frozen = dict(beep.params())
