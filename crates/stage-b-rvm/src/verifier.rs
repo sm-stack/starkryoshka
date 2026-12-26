@@ -321,12 +321,13 @@ pub(crate) fn verify_probed(
             };
             let rows = sink.total;
             claims::emit(&pos, &replay, &p, w0, delta, &mut sink);
-            kernel = Some((*coins, rows, sink.total));
+            kernel = Some((*coins, *poly, rows, sink.total));
             Ok(sink.total)
         },
     )?;
-    if let Some((coins, rows, total)) = kernel {
+    if let Some((coins, poly, rows, total)) = kernel {
         probe.fields("kernel.coins", &coins);
+        probe.fields("kernel.poly", &poly);
         probe.fields("kernel.rows", &[rows]);
         probe.fields("kernel.total", &[total]);
     }

@@ -754,7 +754,7 @@ impl crate::verifier::Probe for Recorder {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     let mut out = String::with_capacity(2 * bytes.len());
     for b in bytes {
@@ -796,7 +796,7 @@ fn intermediates_for_the_lean_port() -> Result {
         let public = statement_of(&statement)?;
         let mut recorder = Recorder::default();
         crate::verifier::verify_probed(&PRODUCTION, public, &proof, &mut recorder)?;
-        assert_eq!(recorder.0.len(), 27);
+        assert_eq!(recorder.0.len(), 28);
         if let Some(dir) = &out {
             let body: Vec<String> = recorder
                 .0
@@ -816,6 +816,257 @@ fn intermediates_for_the_lean_port() -> Result {
                 core_calldata(&statement, &proof),
             )?;
         }
+    }
+    Ok(())
+}
+
+/// One mutation: name, fixture, zkVM word, offset, bytes put there, length.
+type Mutation = (String, usize, [u8; 32], usize, Vec<u8>, usize);
+
+/// Mutation vectors for the L1 parity of `tarn/stage-b-rvm` (M2B.4): each
+/// case changes one fixture by writing `put` at byte `at` of the proof,
+/// then resizing the proof to `len` (zero filled), and calls the core with
+/// the zkVM word `zkvm`. Rust rejects every case; the Foundry suite and the
+/// Lean harness replay the file and must reject them too. Words of 256 and
+/// more have no Rust statement (`ZkVmId` is a byte), so Rust checks those
+/// cases with the fixture's own zkVM changed to `Sp1`.
+/// `STAGE_B_RVM_MUTATIONS_OUTPUT=<path>` rewrites the file; otherwise the
+/// checked-in file must match.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
+#[expect(clippy::too_many_lines, reason = "one list of cases")]
+fn mutation_vectors_for_the_l1_parity() -> Result {
+    use crate::verifier::ZERO_BYTES;
+    use core::fmt::Write as _;
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let names = ["production", "counter"];
+    let fixtures: Vec<(PublicInputs, Vec<u8>)> = names
+        .iter()
+        .map(|n| -> Result<_> {
+            Ok((
+                statement_of(&own_fixture(&format!("{n}.statement"))?)?,
+                own_fixture(&format!("{n}.bin"))?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let fields = 32 + 72;
+    let deep = 32 + Publics::LEN;
+    let zero = deep + 96;
+    let openings = zero + ZERO_BYTES - crate::layout::OPENINGS * 24;
+    let pcs = deep + 96 + ZERO_BYTES;
+    let mut cases: Vec<Mutation> = Vec::new();
+    let word = |v: u8| {
+        let mut w = [0u8; 32];
+        w[31] = v;
+        w
+    };
+    let leanvm = word(ZkVmId::LeanVm as u8);
+    for (f, (_, proof)) in fixtures.iter().enumerate() {
+        let len = proof.len();
+        let flip = |at: usize| alloc::vec![proof[at] ^ 1];
+        let places = [
+            ("root", 5),
+            ("publics.roots", 32 + 7),
+            ("publics.first", 32 + 64 + 7),
+            ("publics.fields", fields + 24 * 64 + 3),
+            ("publics.last", deep - 1),
+            ("y0", deep + 30),
+            ("zerocheck", zero + 50),
+            ("zerocheck.last", openings - 1),
+            ("openings", openings + 24 * 45 + 9),
+            ("openings.last", pcs - 1),
+            ("beep.sumcheck0", pcs + 1),
+            ("beep.split0", pcs + 144 * 5 + 100),
+            ("beep.root1", pcs + 864 + 3),
+            ("beep.y1", pcs + 896 + 70),
+            ("beep.nonce0", pcs + 992 + 7),
+            ("beep.leaf0", pcs + 1000 + 300),
+            ("last", len - 1),
+        ];
+        for (name, at) in places {
+            cases.push((format!("{}.{name}", names[f]), f, leanvm, at, flip(at), len));
+        }
+        if f == 0 {
+            // A flip every 1,009 bytes reaches every region of the opening.
+            for at in (3..len).step_by(1009) {
+                cases.push((
+                    format!("production.grid.{at}"),
+                    f,
+                    leanvm,
+                    at,
+                    flip(at),
+                    len,
+                ));
+            }
+        }
+        cases.push((
+            format!("{}.truncated", names[f]),
+            f,
+            leanvm,
+            0,
+            alloc::vec![],
+            len - 1,
+        ));
+        cases.push((
+            format!("{}.trailing", names[f]),
+            f,
+            leanvm,
+            0,
+            alloc::vec![],
+            len + 1,
+        ));
+        cases.push((
+            format!("{}.39999", names[f]),
+            f,
+            leanvm,
+            0,
+            alloc::vec![],
+            MAX_BYTES - 1,
+        ));
+        cases.push((
+            format!("{}.40000", names[f]),
+            f,
+            leanvm,
+            0,
+            alloc::vec![],
+            MAX_BYTES,
+        ));
+        cases.push((
+            format!("{}.zkvm.sp1", names[f]),
+            f,
+            word(ZkVmId::Sp1 as u8),
+            0,
+            alloc::vec![],
+            len,
+        ));
+        let mut big = word(ZkVmId::LeanVm as u8);
+        big[30] = 1;
+        cases.push((
+            format!("{}.zkvm.256+3", names[f]),
+            f,
+            big,
+            0,
+            alloc::vec![],
+            len,
+        ));
+        big = [0; 32];
+        big[0] = 0x80;
+        big[31] = ZkVmId::LeanVm as u8;
+        cases.push((
+            format!("{}.zkvm.2^255+3", names[f]),
+            f,
+            big,
+            0,
+            alloc::vec![],
+            len,
+        ));
+        // x + p for a canonical limb x < 2^32 - 1, the first of each region
+        // that has one (random coins and digests have none).
+        let regions = [
+            ("first", 32 + 64, fields),
+            ("publics", fields, deep),
+            ("openings", openings, pcs),
+            ("leaf0", pcs + 1000, pcs + 1000 + 512),
+        ];
+        let mut found = 0;
+        for (name, from, to) in regions {
+            let small = (from..to).step_by(8).find_map(|at| {
+                let x = u64::from_be_bytes(proof[at..at + 8].try_into().ok()?);
+                (x < 0xffff_ffff).then_some((at, x))
+            });
+            if let Some((at, x)) = small {
+                found += 1;
+                cases.push((
+                    format!("{}.noncanonical.{name}", names[f]),
+                    f,
+                    leanvm,
+                    at,
+                    (x + P).to_be_bytes().to_vec(),
+                    len,
+                ));
+            }
+        }
+        assert!(found >= 1, "{}: no limb below 2^32 - 1", names[f]);
+        // A limb of 2^64 - 1, the largest noncanonical value, in each region
+        // of field elements.
+        for (name, at) in [
+            ("publics", fields + 24 * 7),
+            ("y0", deep + 24),
+            ("zerocheck", zero + 24 * 9 + 8),
+            ("openings", openings + 24 * 3 + 16),
+            ("beep.sumcheck0", pcs + 24),
+            ("beep.y1", pcs + 896 + 48),
+            ("beep.leaf0", pcs + 1000 + 8 * 9),
+        ] {
+            cases.push((
+                format!("{}.noncanonical.max.{name}", names[f]),
+                f,
+                leanvm,
+                at,
+                alloc::vec![0xff; 8],
+                len,
+            ));
+        }
+    }
+    // Rust rejects every case.
+    for (name, f, zkvm, at, put, len) in &cases {
+        let (mut public, proof) = fixtures[*f].clone();
+        let mut bad = proof.clone();
+        bad[*at..*at + put.len()].copy_from_slice(put);
+        bad.resize(*len, 0);
+        if zkvm[..31] != [0; 31] || zkvm[31] != public.zkvm_id as u8 {
+            public.zkvm_id = ZkVmId::Sp1;
+        }
+        assert!(verify(public, &bad).is_err(), "Rust accepts {name}");
+    }
+    for (public, proof) in &fixtures {
+        verify(*public, proof)?;
+    }
+    let hex = |b: &[u8]| {
+        b.iter().fold(String::from("0x"), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+    };
+    let list = |items: Vec<String>| format!("[{}]", items.join(", "));
+    let mut json = String::from("{\n");
+    let _ = writeln!(
+        json,
+        "  \"names\": {},",
+        list(cases.iter().map(|c| format!("\"{}\"", c.0)).collect())
+    );
+    let _ = writeln!(
+        json,
+        "  \"fixtures\": {},",
+        list(cases.iter().map(|c| c.1.to_string()).collect())
+    );
+    let _ = writeln!(
+        json,
+        "  \"zkvm\": {},",
+        list(cases.iter().map(|c| format!("\"{}\"", hex(&c.2))).collect())
+    );
+    let _ = writeln!(
+        json,
+        "  \"at\": {},",
+        list(cases.iter().map(|c| c.3.to_string()).collect())
+    );
+    let _ = writeln!(
+        json,
+        "  \"put\": {},",
+        list(cases.iter().map(|c| format!("\"{}\"", hex(&c.4))).collect())
+    );
+    let _ = writeln!(
+        json,
+        "  \"len\": {}",
+        list(cases.iter().map(|c| c.5.to_string()).collect())
+    );
+    json += "}\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tarn/stage-b-rvm/contracts/test/fixtures/mutations.json");
+    if let Some(out) = std::env::var_os("STAGE_B_RVM_MUTATIONS_OUTPUT") {
+        std::fs::write(out, &json)?;
+    } else {
+        assert_eq!(std::fs::read_to_string(path)?, json);
     }
     Ok(())
 }
