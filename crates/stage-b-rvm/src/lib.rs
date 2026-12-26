@@ -55,6 +55,8 @@ pub const FINAL: usize = 1 << (N - 10);
 pub const ROUNDS: usize = layout::ROW_LOG;
 /// Stage B coefficients sent per round: all but the constant.
 pub const DEGREE: usize = 8;
+/// Largest power of the batching coin over the openings and all claims.
+pub const FUNCTIONAL_DEGREE: u64 = 5277;
 
 /// Failures of the outer proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

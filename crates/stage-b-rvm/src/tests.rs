@@ -301,3 +301,28 @@ fn every_public_value_is_bound() -> Result {
     }
     Ok(())
 }
+
+/// The largest power of the batching coin, `functional_degree` in soundcalc.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
+fn functional_degree_is_pinned() -> Result {
+    struct Nothing;
+    impl Sink for Nothing {
+        fn term(&mut self, _: usize, _: Pattern, _: Ef) {}
+        fn value(&mut self, _: Ef) {}
+    }
+    let (public, w) = witness()?;
+    let replay = native::replay(&Key::CORE_SHRINK, &public_words(public)?, &w.publics)?;
+    let used = claims::emit(
+        &Positions::new(),
+        &replay,
+        &w.publics,
+        Ef::ONE,
+        Ef::TWO,
+        &mut Nothing,
+    );
+    let degree = crate::layout::OPENINGS as u64 + used - 1;
+    std::println!("functional degree {degree}");
+    assert_eq!(degree, crate::FUNCTIONAL_DEGREE);
+    Ok(())
+}

@@ -30,6 +30,8 @@ struct Gen<'a, S> {
     sink: &'a mut S,
     w: Ef,
     d: Ef,
+    /// Powers of `d` used so far.
+    used: u64,
 }
 
 impl<S: Sink> Gen<'_, S> {
@@ -40,6 +42,7 @@ impl<S: Sink> Gen<'_, S> {
         self.sink.value(self.w * value);
         self.sink.end();
         self.w *= self.d;
+        self.used += 1;
     }
     /// Claim `len` consecutive lanes at once, one power of `d` each.
     fn lanes(&mut self, row: usize, start: usize, values: &[Fp]) {
@@ -61,12 +64,14 @@ impl<S: Sink> Gen<'_, S> {
         self.sink.value(self.w * value);
         self.sink.end();
         self.w *= d.pow(len as u64);
+        self.used += len as u64;
     }
     /// Close a copy claim over `len` lanes.
     fn skip(&mut self, len: usize) {
         self.sink.value(Ef::ZERO);
         self.sink.end();
         self.w *= self.d.pow(len as u64);
+        self.used += len as u64;
     }
 }
 
@@ -104,10 +109,23 @@ fn eq_weights(point: &[Ef], i: usize) -> Ef {
         .product()
 }
 
-/// Emit every claim with weights `w0 d^i`.
+/// Emit every claim with weights `w0 d^i` and return the number of powers
+/// of `d` used.
 #[expect(clippy::too_many_lines, reason = "one fixed claim order")]
-pub fn emit(pos: &Positions, replay: &Replay, p: &Publics, w0: Ef, d: Ef, sink: &mut impl Sink) {
-    let mut g = Gen { sink, w: w0, d };
+pub fn emit(
+    pos: &Positions,
+    replay: &Replay,
+    p: &Publics,
+    w0: Ef,
+    d: Ef,
+    sink: &mut impl Sink,
+) -> u64 {
+    let mut g = Gen {
+        sink,
+        w: w0,
+        d,
+        used: 0,
+    };
     // Every rate lane and every public draw of the transcript.
     walk(&replay.statement, replay.values, p, &mut Transcript(&mut g));
     g.lanes(0, 12, &[TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
@@ -229,4 +247,5 @@ pub fn emit(pos: &Positions, replay: &Replay, p: &Publics, w0: Ef, d: Ef, sink: 
             }
         }
     }
+    g.used
 }
