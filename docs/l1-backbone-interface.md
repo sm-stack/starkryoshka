@@ -15,7 +15,9 @@ This document freezes the interface between L1 and everything below it.
 The interface must not change when a zkVM, an adapter or a dedicated AIR is
 added: new zkVMs only add registry entries (I-5). Changing I-1 to I-6 needs
 a new L1 deployment. `tarn/stage-b/` and `contracts/` are not affected; they
-predate this backbone, and the L1 verifier for it is not written yet.
+predate this backbone. The I-5 registry contract is in
+`tarn/stage-b-rvm/contracts/src/ProgramChainRegistry.sol`; the Tarn port of
+`stage_b_rvm::verify` that it calls is not written yet.
 
 ## I-1 Statement
 
@@ -171,6 +173,12 @@ caller supplied.
   second registration, another zkVM and a wrong key.
 - `a_dedicated_air_bridges_through_a_generic_adapter`: a depth-3 chain
   through the I-7 bridge, where every step equals `outer_statement`.
+
+The L1 contract, `ProgramChainRegistry.sol`, implements the same rules with
+an on-chain Poseidon2 (`Poseidon2Goldilocks.sol`). Its Foundry tests replay
+the Rust vectors of `registry_vectors_match_the_solidity_fixture` (depth 2
+and 3, the `+p` alias, all-ones lanes). Gas: one step 233,731, `register`
+518,157 at depth 2 and 752,350 at depth 3, `lookup` 3,030.
 
 ```rust
 use starkryoshka_rvm::registry::{Registry, chain_vkey};
