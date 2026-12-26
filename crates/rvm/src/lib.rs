@@ -30,6 +30,7 @@ pub mod poly;
 pub mod proof;
 #[cfg(feature = "prover")]
 pub mod recursion;
+pub mod registry;
 #[cfg(feature = "prover")]
 pub mod witness;
 

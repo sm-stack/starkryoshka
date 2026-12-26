@@ -904,6 +904,23 @@ cargo test --release -p starkryoshka-stage-b-rvm --features prover
 cargo test --release -p starkryoshka-stage-b-rvm --features prover -- --ignored --nocapture
 ```
 
+### One backbone for every zkVM
+
+Every zkVM reaches L1 through the same shrink n20, core n19 and Stage B.
+[`docs/l1-backbone-interface.md`](docs/l1-backbone-interface.md) freezes the
+interface: the statement, the proof bound, the fixed keys, the security
+floor, the program-chain registry, the canonical statement words and the
+bridge (I-1 to I-7). `crates/rvm/src/registry.rs` is the registry's
+reference model. It reproduces the production chain fixtures.
+
+The proof system and the shrink program are generic over
+`air::Air`, which a relation implements once over `Arith`. The generic
+machine (`Layout`) is one implementation, and its keys, fixtures and proofs
+are unchanged byte for byte. `example::Counter` is a minimal dedicated AIR.
+Its n24 proof shrinks onto `Layout::SHRINK_N20`, whose verifier is still
+`Key::CORE_SHRINK`, and `pipeline_from_a_dedicated_air` wraps that chain in
+a Stage B proof of 39,776 bytes.
+
 ### The leanVM Case A verifier, native
 
 [`crates/leanvm-verifier`](crates/leanvm-verifier) is a `no_std` port of
@@ -950,3 +967,7 @@ cargo test --release -p starkryoshka-leanvm-verifier --all-features
   dedicated leanVM AIR that the RVM shrink layer verifies. Its counted
   sizing is in
   [`docs/track2-leanvm-air-design.md`](docs/track2-leanvm-air-design.md).
+  Measured on the Case A proof: 77,613 E·E products, 44,037 committed
+  values, 4,071 Poseidon2 and 13 Keccak-f permutations. The model needs
+  496,749 rows, so n25. The n25 proof reaches the core through the I-7 bridge,
+  because it does not fit the frozen `SHRINK_N20` blocks.

@@ -1698,4 +1698,87 @@ mod dedicated {
         super::std::println!("dedicated n24 verifier: {used} of 16,384 rows");
         assert!(used <= Layout::SHRINK_N20.used_rows());
     }
+
+    /// The I-7 bridge: a generic adapter-height program verifies the
+    /// dedicated proof, and its own proof takes the generic path. The
+    /// registry chain is then one program longer.
+    #[test]
+    fn a_dedicated_air_bridges_through_a_generic_adapter() {
+        use crate::registry::{Registry, chain_vkey, step};
+        use starkryoshka_adapter_common::ZkVmId;
+        let inner = key(Policy::ADAPTER_N24);
+        let bridge = ok(shrink_key(Policy::ADAPTER_N24, &inner));
+        let shrunk = ok(shrink_key(Policy::SHRINK_N20, &bridge));
+        assert_eq!(shrunk.layout, Layout::SHRINK_N20);
+        assert_eq!(
+            shrink_key(Policy::CORE_SHRINK_N19, &shrunk),
+            Ok(Key::CORE_SHRINK)
+        );
+        let public = statement(5, 1 << 18);
+        let mut outer = public;
+        for program in [inner.program, bridge.program, shrunk.program] {
+            assert_eq!(step(&program, &outer.program_vkey), {
+                let next = outer_statement(&Key { program, ..inner }, outer);
+                next.program_vkey
+            });
+            outer.program_vkey = step(&program, &outer.program_vkey);
+        }
+        let chain = [inner.program, bridge.program, shrunk.program];
+        assert_eq!(chain_vkey(&chain, &public.program_vkey), outer.program_vkey);
+        let mut registry = Registry::new([(ZkVmId::LeanVm, chain.to_vec())]);
+        assert_eq!(
+            registry.register(ZkVmId::LeanVm, public.program_vkey),
+            Ok(outer.program_vkey)
+        );
+        assert_eq!(registry.lookup(&outer), Some(public.program_vkey));
+    }
+}
+
+/// The registry model on the production chain fixtures: the generic chain
+/// `[adapter, shrink n20]` maps the adapter statement to the statement that
+/// the core proves.
+#[test]
+fn the_registry_chain_matches_the_production_fixtures() {
+    use crate::registry::{Registry, RegistryError, chain_vkey, step};
+    let read = |name: &str| ok(std::fs::read(fixture(name)));
+    let decode = |b: &[u8]| {
+        some(starkryoshka_transcript::poseidon2::decode(&some(
+            b.try_into().ok(),
+        )))
+    };
+    let statement_of = |b: Vec<u8>| -> PublicInputs {
+        assert_eq!((b.len(), b[0]), (65, ZkVmId::LeanVm as u8));
+        PublicInputs {
+            zkvm_id: ZkVmId::LeanVm,
+            program_vkey: some(b[1..33].try_into().ok()),
+            public_values_hash: some(b[33..].try_into().ok()),
+        }
+    };
+    let adapter = adapter_key().program;
+    let shrink = decode(&read("shrink_n20.program"));
+    let middle = statement_of(read("shrink_n20.statement"));
+    let core = statement_of(read("core_n19.statement"));
+    let vk = statement().program_vkey;
+    assert_eq!(step(&adapter, &vk), middle.program_vkey);
+    assert_eq!(chain_vkey(&[adapter, shrink], &vk), core.program_vkey);
+
+    let mut registry = Registry::new([(ZkVmId::LeanVm, vec![adapter, shrink])]);
+    assert_eq!(
+        registry.register(ZkVmId::Sp1, vk),
+        Err(RegistryError::UnknownZkVm)
+    );
+    assert_eq!(registry.lookup(&core), None);
+    assert_eq!(registry.register(ZkVmId::LeanVm, vk), Ok(core.program_vkey));
+    // Registering again is idempotent; the lookup is one map access.
+    assert_eq!(registry.register(ZkVmId::LeanVm, vk), Ok(core.program_vkey));
+    assert_eq!(registry.lookup(&core), Some(vk));
+    // Another zkVM or another key is not registered.
+    let other = PublicInputs {
+        zkvm_id: ZkVmId::Sp1,
+        ..core
+    };
+    assert_eq!(registry.lookup(&other), None);
+    let mut wrong = core;
+    wrong.program_vkey[31] ^= 1;
+    assert_eq!(registry.lookup(&wrong), None);
 }
