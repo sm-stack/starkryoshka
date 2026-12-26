@@ -309,6 +309,7 @@ dependencies = [
  "starkryoshka-adapter-common",
  "starkryoshka-circuit-dsl",
  "starkryoshka-field",
+ "starkryoshka-leanvm-verifier",
  "starkryoshka-merkle",
  "starkryoshka-transcript",
  "starkryoshka-whir",

@@ -1608,3 +1608,38 @@ fn evaluate_with<A: Arith>(
 pub fn lift(d: Digest) -> [Ef; 4] {
     d.map(Ef::from_base)
 }
+
+/// The three Poseidon2 row constraints without the generic machine's
+/// Merkle-chain instructions. The dedicated AIR wires all sixteen lanes.
+pub(crate) fn permutation_rows<A: Arith>(
+    a: &mut A,
+    main: &[A::V],
+    flags: [A::V; 3],
+    alpha: A::V,
+) -> A::V {
+    let zero = a.zero();
+    if flags.iter().all(|&f| a.absent(f)) {
+        return zero;
+    }
+    let row = Row::new(|i| main[i], |i| main[COLS + i], |_| zero, |_| zero);
+    let alpha = powers(a, alpha);
+    let w = external_transposed(a, &alpha[..16]);
+    let mut c = Chips { a, alpha: &alpha };
+    let mut result = zero;
+    if !c.a.absent(flags[0]) {
+        let first = c.first(&w, &row);
+        result = c.a.fma(first, flags[0], result);
+    }
+    if !c.a.absent(flags[1]) {
+        let second = c.second(&w, &row);
+        result = c.a.fma(second, flags[1], result);
+    }
+    if !c.a.absent(flags[2]) {
+        let seventh = &main[p2::F7..p2::F7 + 16];
+        let x = c.round(&w, 6, &main[p2::F6..p2::F6 + 16], seventh);
+        let y = c.round(&w, 7, seventh, &main[p2::OUT..p2::OUT + 16]);
+        let third = c.a.fma(alpha[16], y, x);
+        result = c.a.fma(third, flags[2], result);
+    }
+    result
+}

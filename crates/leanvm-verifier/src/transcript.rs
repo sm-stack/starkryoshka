@@ -78,6 +78,8 @@ impl<'a> Transcript<'a> {
     /// A digest of the outer tree, its four words observed as two scalars.
     pub fn next_digest(&mut self) -> Result<OuterDigest, VerifierError> {
         let value = digest(&self.bytes()?).ok_or(VerifierError::DigestEncoding)?;
+        #[cfg(feature = "witness")]
+        crate::witness::digest(value);
         let [w0, w1, w2, w3] = digest_words(value);
         self.sponge.observe(E::new(w0, w1, 0));
         self.sponge.observe(E::new(w2, w3, 0));
@@ -181,7 +183,7 @@ impl<'a> Transcript<'a> {
         };
         let rows = queries.iter().map(row).collect::<Result<Vec<_>, _>>()?;
         #[cfg(feature = "witness")]
-        crate::witness::paths(queries, &levels, &rows);
+        crate::witness::paths(zeros, queries, &levels, &rows);
         Ok(rows)
     }
 

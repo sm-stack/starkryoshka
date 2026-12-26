@@ -7,18 +7,24 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def main():
+def measure(package, selector):
     run = subprocess.run(
-        ["cargo", "test", "--release", "-p", "starkryoshka-leanvm-verifier",
-         "--features", "witness,test-vectors", "--lib", "witness::", "--",
-         "--test-threads=1", "--nocapture"],
+        ["cargo", "test", "--release", "-p", package, "--all-features", "--lib",
+         selector, "--", "--test-threads=1", "--nocapture"],
         cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE,
     )
     print(run.stdout, end="")
-    if not all(f"synthetic {shape}," in run.stdout for shape in ("false", "true")):
-        raise SystemExit("missing a witness run")
-    if "no_wrap_at_full_fan_in ... ok" not in run.stdout:
+    return run.stdout
+
+
+def main():
+    graph = measure("starkryoshka-leanvm-verifier", "witness::")
+    if "no_wrap_at_full_fan_in ... ok" not in graph:
         raise SystemExit("missing no-wrap test")
+    trace = measure("starkryoshka-rvm", "case_a_materialized")
+    for shape in ("false", "true"):
+        if f"synthetic {shape}," not in graph or f"materialized synthetic {shape}," not in trace:
+            raise SystemExit(f"missing witness run for synthetic={shape}")
 
 
 if __name__ == "__main__":

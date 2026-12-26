@@ -8,7 +8,8 @@ publish.workspace = true
 default = []
 alloc = ["starkryoshka-whir/alloc"]
 std = ["alloc", "starkryoshka-field/std", "starkryoshka-whir/std"]
-test-vectors = []
+test-vectors = ["starkryoshka-leanvm-verifier?/test-vectors"]
+leanvm = ["prover", "dep:starkryoshka-leanvm-verifier"]
 prover = [
     "std",
     "dep:rayon",
@@ -17,6 +18,7 @@ prover = [
 ]
 
 [dependencies]
+starkryoshka-leanvm-verifier = { workspace = true, optional = true, features = ["witness"] }
 rayon = { version = "1.12", optional = true }
 starkryoshka-adapter-common.workspace = true
 starkryoshka-circuit-dsl.workspace = true

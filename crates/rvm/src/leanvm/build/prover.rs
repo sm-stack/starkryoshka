@@ -1,0 +1,264 @@
+//! Build the two late tables. Recompute the base columns between
+//! commitments to keep their lifetimes disjoint from the two trees.
+use super::{Base, Columns, Execution, HEIGHT, Result, RvmError, SIZE, lift, slot};
+use crate::leanvm::{
+    Air, CANON, CaseA, END, Ef, Fp, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
+    late_terms, main_terms, parts,
+};
+use crate::{
+    air::Native,
+    proof::late::{Early, Lookup, Point, Prover, QUOTIENT},
+};
+use alloc::{vec, vec::Vec};
+
+fn field(value: i32) -> Fp {
+    let magnitude = Fp::from_u64(u64::from(value.unsigned_abs()));
+    if value < 0 { -magnitude } else { magnitude }
+}
+fn store(table: &mut [Fp], r: usize, col: usize, v: Ef) {
+    for (i, x) in v.0.into_iter().enumerate() {
+        table[slot(r, col + i)] = x;
+    }
+}
+fn load(table: &[Fp], r: usize, col: usize) -> Ef {
+    Ef(core::array::from_fn(|i| table[slot(r, col + i)]))
+}
+
+fn pairs<const N: usize>(
+    table: &mut [Fp],
+    r: usize,
+    start: usize,
+    terms: [(Ef, Ef); N],
+) -> Result<Ef> {
+    let mut den = terms.map(|(count, value)| if count == Ef::ZERO { Ef::ONE } else { value });
+    Ef::batch_inv_in_place(&mut den, &mut [Ef::ZERO; N]).map_err(|_| RvmError::Relation)?;
+    let mut sum = Ef::ZERO;
+    for i in 0..N / 2 {
+        let value = terms[2 * i].0 * den[2 * i] + terms[2 * i + 1].0 * den[2 * i + 1];
+        store(table, r, start + 3 * i, value);
+        sum += value;
+    }
+    Ok(sum)
+}
+pub(in crate::leanvm) fn row(table: &[Fp], r: usize) -> [Ef; 84] {
+    core::array::from_fn(|i| {
+        if i >= 64 && r + 1 == HEIGHT {
+            Ef::ZERO
+        } else {
+            Ef::from_base(table[slot(r + i / 64, i % 64)])
+        }
+    })
+}
+
+struct Arithmetic {
+    powers: Vec<Ef>,
+    values: Vec<Ef>,
+    sum: Ef,
+    rho: Ef,
+    value: Ef,
+    carry: Ef,
+}
+
+impl Arithmetic {
+    fn new(point: &Point) -> Self {
+        Self {
+            powers: Vec::new(),
+            values: Vec::new(),
+            sum: Ef::ZERO - point.quotient,
+            rho: Ef::ONE,
+            value: Ef::ZERO,
+            carry: Ef::ZERO,
+        }
+    }
+    fn instruction(&mut self, late: &mut [Fp], r: usize, f: &[Ef; 84]) {
+        for j in 0..4 {
+            let at = 3 * j;
+            let mut v = [Ef::ONE; 3];
+            for k in 0..3 {
+                if f[16 + at + k] != Ef::ZERO {
+                    let mut address = f[at + k].0[0].as_u64() - 1;
+                    let table = if k == 2 {
+                        address -= WEIGHT;
+                        &self.powers
+                    } else {
+                        &self.values
+                    };
+                    v[k] = table[usize::try_from(address).unwrap_or_default()];
+                }
+                store(late, r, 15 + 3 * (at + k), v[k]);
+            }
+            if f[32 + j] == Ef::ONE {
+                self.sum += v[0] * v[1] * v[2];
+            }
+        }
+    }
+    fn accumulate(&mut self, late: &mut [Fp], r: usize, f: &[Ef; 84], m: &[Ef; 84], point: &Point) {
+        store(late, r, 6, self.rho);
+        store(late, r, 9, self.value);
+        store(late, r, 12, self.carry);
+        let mut native = Native;
+        let ctx = RefCell::new(&mut native);
+        let x = |v| X(&ctx, v);
+        let [v, carry] = parts(&f.map(x), &m.map(x), x(point.z), x(point.w));
+        self.value += v.1;
+        self.carry += carry.1;
+        if f[END] == Ef::ONE {
+            self.values.push(self.value);
+            self.powers.push(self.rho);
+            if f[NODE] == Ef::ONE {
+                self.sum -= self.rho * (self.value + self.carry + self.carry);
+                self.rho *= point.early.rho;
+            }
+            self.value = Ef::ZERO;
+            self.carry = Ef::ZERO;
+        }
+    }
+}
+
+impl Execution {
+    pub(in crate::leanvm) fn first_with(
+        &self,
+        [fixed, main]: &Base,
+        count: usize,
+        point: &Point,
+    ) -> Result<Columns> {
+        let mut table = vec![Fp::ZERO; SIZE];
+        let mut sum = Ef::ZERO;
+        let mut acc = Arithmetic::new(point);
+        let bus = &point.early.bus;
+        for r in 0..count {
+            let f = row(fixed, r);
+            let m = row(main, r);
+            if r > 0 {
+                store(&mut table, r, 3, acc.sum);
+            }
+            store(&mut table, r, 0, sum);
+            if f[WIRE] == Ef::ONE {
+                acc.instruction(&mut table, r, &f);
+                continue;
+            }
+            if f[SOURCE] == Ef::ONE || f[NODE] == Ef::ONE {
+                acc.accumulate(&mut table, r, &f, &m, point);
+            }
+            if f[CANON] == Ef::ONE {
+                let hi = (32..64)
+                    .rev()
+                    .fold(Fp::ZERO, |v, i| v * Fp::TWO + m[i].0[0]);
+                table[slot(r, 60)] = (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
+            }
+            let mut native = Native;
+            let ctx = RefCell::new(&mut native);
+            let x = |v| X(&ctx, v);
+            let terms = main_terms(
+                &f.map(x),
+                &m.map(x),
+                x(bus.powers[1]),
+                x(bus.powers[192]),
+                x(bus.gamma),
+            );
+            sum += pairs(&mut table, r, 15, terms.map(|(num, den)| (num.1, den.1)))?;
+        }
+        if sum != Ef::ZERO || acc.sum != Ef::ZERO || acc.values.len() != self.w.cells.len() {
+            return Err(RvmError::Relation);
+        }
+        Ok(table)
+    }
+    pub(in crate::leanvm) fn second_with(
+        [fixed, main]: &Base,
+        count: usize,
+        point: &Point,
+        first: &[Fp],
+        bus: &Lookup,
+    ) -> Result<Columns> {
+        let mut table = vec![Fp::ZERO; SIZE];
+        let mut sum = Ef::ZERO;
+        for r in 0..count {
+            store(&mut table, r, 0, sum);
+            if fixed[slot(r, WIRE)] == Fp::ZERO && fixed[slot(r, END)] == Fp::ZERO {
+                continue;
+            }
+            let mut native = Native;
+            let ctx = RefCell::new(&mut native);
+            let x = |v| X(&ctx, v);
+            let f = row(fixed, r).map(x);
+            let m = row(main, r).map(x);
+            let l = row(first, r).map(x);
+            let output = parts(&f, &m, x(point.z), x(point.w))[0];
+            let node = Node {
+                output: output + x(load(first, r, 9)),
+                carry: x(Ef::ZERO),
+                weight: x(load(first, r, 6)),
+            };
+            let terms = late_terms(
+                &f,
+                &l,
+                &node,
+                x(bus.powers[1]),
+                x(bus.powers[192]),
+                x(bus.gamma),
+            );
+            sum += pairs(&mut table, r, 3, terms.map(|(num, den)| (num.1, den.1)))?;
+        }
+        if sum != Ef::ZERO {
+            return Err(RvmError::Relation);
+        }
+        Ok(table)
+    }
+    /// Evaluate the actual AIR at every committed row, including both
+    /// lookup endpoints, before spending time on polynomial commitments.
+    ///
+    /// # Errors
+    /// Returns an error if the witness or its arithmetic lift is invalid.
+    pub fn check(&self, relation: &Relation) -> Result<Option<usize>> {
+        let (base, count) = self.compile()?;
+        let one = self.first_with(&base, count, &relation.point)?;
+        let two = Self::second_with(&base, count, &relation.point, &one, &relation.bus)?;
+        for r in 0..HEIGHT {
+            let open = [&base[0], &base[1], &one, &two].map(|t| row(t, r));
+            if CaseA.evaluate(&mut Native, &open, relation) != Ef::ZERO {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Prover for Execution {
+    fn base(&self) -> Result<Base> {
+        Ok(self.compile()?.0)
+    }
+    fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
+        let mut out = [Ef::ZERO; QUOTIENT];
+        let mut power = Ef::ONE;
+        let cells = &self.w.cells;
+        for group in self.w.wires.chunk_by(|x, y| x.output == y.output) {
+            let mut products = Vec::new();
+            let mut linear = Vec::new();
+            for wire in group {
+                let v = cells[wire.left].word;
+                if let Some(right) = wire.right {
+                    products.push((v, cells[right].word));
+                } else {
+                    linear.push(v);
+                }
+            }
+            let lifted = lift::evaluate(&products, &linear);
+            if lifted.output != cells[group[0].output].word {
+                return Err(RvmError::Relation);
+            }
+            for (dest, c) in out.iter_mut().zip(lifted.quotient) {
+                *dest += power * field(c);
+            }
+            power *= early.rho;
+        }
+        Ok(out)
+    }
+    fn first(&self, point: &Point) -> Result<Columns> {
+        let (base, count) = self.compile()?;
+        self.first_with(&base, count, point)
+    }
+    fn second(&self, point: &Point, first: &[Fp], bus: &Lookup) -> Result<Columns> {
+        let (base, count) = self.compile()?;
+        Self::second_with(&base, count, point, first, bus)
+    }
+}

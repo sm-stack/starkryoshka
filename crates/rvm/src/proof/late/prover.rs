@@ -90,6 +90,11 @@ fn zerocheck(
     let mut claim = Ef::ZERO;
     let mut cache = Vec::<Openings>::new();
     for (j, &rho) in target.iter().enumerate() {
+        #[cfg(test)]
+        if height == 20 {
+            extern crate std;
+            std::println!("n26 zerocheck round {}", j + 1);
+        }
         let eq = eq_table(&target[j + 1..]);
         let folds = if j <= LAZY {
             eq_table(&point)
@@ -199,16 +204,15 @@ pub(super) fn run(
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
     let base = witness.base()?;
-    let main = {
-        let trees = Committed::<StageA>::commit_setup(policy, &base[0])
-            .and_then(|s| s.attach_witness(&base[1]))
-            .map_err(|_| RvmError::Whir)?;
-        let (root, fixed) = trees.roots();
-        if key.fixed != (fixed, base[0][0]) {
-            return Err(RvmError::Statement);
-        }
-        (root, base[1][0])
-    };
+    // Stage A quaternary trees are independent of tree id. Commit
+    // main by itself here. Both actual roots, including the trusted
+    // wiring, are checked against the rebuilt pair before release.
+    let main = fixed_commitment(air, &base[1])?;
+    #[cfg(test)]
+    if policy.log_degree == 26 {
+        extern crate std;
+        std::println!("n26 committed main");
+    }
     send(&mut out, main);
     let early = main_coins(&mut t, main)?;
     let (coords, q) = quotient(&mut t, &early)?;
@@ -221,6 +225,11 @@ pub(super) fn run(
     let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
     let one = (staged.root(), first[0]);
     send(&mut out, one);
+    #[cfg(test)]
+    if policy.log_degree == 26 {
+        extern crate std;
+        std::println!("n26 committed late-1");
+    }
     let bus = second_bus(&mut t, one)?;
     let second = witness.second(&point, &first, &bus)?;
     let trees = staged.attach_witness(&second).map_err(|_| RvmError::Whir)?;
@@ -251,6 +260,11 @@ pub(super) fn run(
         open: &open,
         commitments: [key.fixed, main, one, two],
     };
+    #[cfg(test)]
+    if policy.log_degree == 26 {
+        extern crate std;
+        std::println!("n26 opening late tables");
+    }
     let late = batch.prove_pair(2, context, &[first, second])?;
     let state = batch.verify_pair(2, context, &late)?;
     out.extend(
@@ -259,6 +273,11 @@ pub(super) fn run(
             .to_be_bytes(),
     );
     out.extend(late);
+    #[cfg(test)]
+    if policy.log_degree == 26 {
+        extern crate std;
+        std::println!("n26 opening base tables");
+    }
     out.extend(batch.prove_pair(0, continuation(state), &witness.base()?)?);
     Ok(out)
 }

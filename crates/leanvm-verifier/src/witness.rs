@@ -96,11 +96,17 @@ struct Graph {
     intern: HashMap<(bool, Id, Id), Id>,
     checks: Vec<(Id, Id)>,
     sponge: Vec<[Fp; 16]>,
+    digests: Vec<OuterDigest>,
+    messages: Vec<Message>,
+    draws: Vec<(usize, usize)>,
+    skipped: bool,
+    queries: Vec<(Id, usize, usize)>,
     keccak: Vec<[u64; 25]>,
     paths: Vec<Path>,
 }
 pub struct Path {
     pub position: u64,
+    pub zeros: usize,
     pub words: Vec<u64>,
     pub siblings: Vec<OuterDigest>,
 }
@@ -180,13 +186,46 @@ pub(crate) fn nonzero(x: E) {
         equal(x * inv, E::ONE);
     }
 }
-pub(crate) fn permutation(state: [Fp; 16]) {
-    record((), |g| g.sponge.push(state));
+/// Source coordinates of a duplex block. Untagged observations are the
+/// two little-endian halves of each outer digest.
+pub enum Message {
+    Start,
+    Duplex(Vec<Option<Id>>),
+    Nonce(Id),
+}
+
+pub(crate) fn permutation(state: [Fp; 16], pending: Option<&[E]>, nonce: Option<E>) {
+    record((), |g| {
+        g.sponge.push(state);
+        let message = if let Some(value) = nonce {
+            Message::Nonce(g.id(value))
+        } else if let Some(waiting) = pending {
+            Message::Duplex(waiting.iter().map(|x| x.origin.0.checked_sub(1)).collect())
+        } else {
+            Message::Start
+        };
+        g.messages.push(message);
+    });
+}
+pub(crate) fn draw(index: usize, skipped: bool) {
+    record((), |g| {
+        g.skipped |= skipped;
+        g.draws.push((g.sponge.len() - 1, index));
+    });
+}
+pub(crate) fn query(sample: E, offset: usize, bits: usize) {
+    record((), |g| {
+        let id = g.id(sample);
+        g.queries.push((id, offset, bits));
+    });
+}
+pub(crate) fn digest(value: OuterDigest) {
+    record((), |g| g.digests.push(value));
 }
 pub(crate) fn keccak(state: [u64; 25]) {
     record((), |g| g.keccak.push(state));
 }
-pub(crate) fn paths(positions: &[u64], levels: &[BTreeMap<u64, OuterDigest>], rows: &[Vec<K>]) {
+pub(crate) fn paths(zeros: usize, positions: &[u64], levels: &[BTreeMap<u64, OuterDigest>], rows: &[Vec<K>]) {
     record((), |g| {
         for (&position, row) in positions.iter().zip(rows) {
             let siblings = levels
@@ -196,6 +235,7 @@ pub(crate) fn paths(positions: &[u64], levels: &[BTreeMap<u64, OuterDigest>], ro
                 .collect();
             g.paths.push(Path {
                 position,
+                zeros,
                 words: row.iter().map(|x| x.0).collect(),
                 siblings,
             });
@@ -221,6 +261,10 @@ pub struct Witness {
     pub wires: Vec<Wire>,
     pub checks: Vec<(Id, Id)>,
     pub sponge: Vec<[Fp; 16]>,
+    pub digests: Vec<OuterDigest>,
+    pub messages: Vec<Message>,
+    pub draws: Vec<(usize, usize)>,
+    pub queries: Vec<(Id, usize, usize)>,
     pub keccak: Vec<[u64; 25]>,
     pub paths: Vec<Path>,
 }
@@ -354,7 +398,26 @@ impl Graph {
             .iter()
             .map(|&(a, b)| (compiler.compile(&self, a), compiler.compile(&self, b)))
             .collect();
+        let slot = |id: usize| compiler.slots[id].unwrap_or_else(|| unreachable!("sponge input is a source"));
+        for message in &mut self.messages {
+            match message {
+                Message::Start => (),
+                Message::Duplex(inputs) => {
+                    for input in inputs.iter_mut().flatten() {
+                        *input = slot(*input);
+                    }
+                }
+                Message::Nonce(source) => *source = slot(*source),
+            }
+        }
+        for (id, _, _) in &mut self.queries {
+            *id = slot(*id);
+        }
         Witness {
+            digests: self.digests,
+            messages: self.messages,
+            draws: self.draws,
+            queries: self.queries,
             cells: compiler.cells,
             wires: compiler.wires,
             checks,
@@ -401,76 +464,12 @@ pub fn generate(
     })();
     let graph = RECORDER.take().ok_or(VerifierError::WhirShape)?;
     run?;
+    // The fixed schedule has no retry slots. Requiring each used lane to be
+    // below p-1 in the AIR binds this restriction even for a custom prover.
+    require(!graph.skipped, VerifierError::WhirShape)?;
     Ok(graph.compile(synthetic))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Row {
-    Operand(Id, usize),
-    Arithmetic(Id, usize),
-    Wiring(usize),
-    Assert(usize),
-    Challenge(Id, usize),
-    Sponge(usize, usize),
-    Merkle(usize, usize, usize),
-    Route(usize, usize),
-    Keccak(usize, usize, usize),
-    Range(usize),
-}
-impl Witness {
-    /// Fixed schedule. A wiring row holds eight instructions with two
-    /// receives and one contribution each. Linear instructions omit B.
-    pub fn rows(&self) -> Vec<Row> {
-        let mut rows = Vec::new();
-        for (id, cell) in self.cells.iter().enumerate() {
-            if let Some(carries) = &cell.carries {
-                for start in (0..carries.len()).step_by(24) {
-                    rows.push(Row::Arithmetic(id, start));
-                }
-            } else {
-                for i in 0..cell.width {
-                    rows.push(Row::Operand(id, i));
-                }
-                if cell.input == Some(Input::Challenge) {
-                    for i in 0..3 {
-                        rows.push(Row::Challenge(id, i));
-                    }
-                }
-            }
-        }
-        for start in (0..self.wires.len()).step_by(8) {
-            rows.push(Row::Wiring(start));
-        }
-        for start in (0..self.checks.len()).step_by(12) {
-            rows.push(Row::Assert(start));
-        }
-        for i in 0..self.sponge.len() {
-            for r in 0..3 {
-                rows.push(Row::Sponge(i, r));
-            }
-        }
-        for (i, path) in self.paths.iter().enumerate() {
-            let leaves = path.words.len().div_ceil(9);
-            for j in 0..leaves + path.siblings.len() {
-                if j >= leaves {
-                    rows.push(Row::Route(i, j - leaves));
-                }
-                for r in 0..3 {
-                    rows.push(Row::Merkle(i, j, r));
-                }
-            }
-        }
-        for i in 0..self.keccak.len() {
-            for r in 0..24 {
-                for lane in 0..55 {
-                    rows.push(Row::Keccak(i, r, lane));
-                }
-            }
-        }
-        rows.extend((0..lift::RANGE).map(Row::Range));
-        rows
-    }
-}
 #[cfg(all(test, feature = "test-vectors"))]
 mod tests {
     use super::*;
@@ -484,7 +483,6 @@ mod tests {
         let claims = vectors::claims().ok_or(VerifierError::ProofExhausted)?;
         for synthetic in [false, true] {
             let witness = generate(vectors::PROOF, &claims, vectors::GUEST_IV, root, opening, synthetic)?;
-            let rows = witness.rows();
             let mut histogram = BTreeMap::new();
             let mut products = 0;
             let mut adds = 0;
@@ -500,25 +498,17 @@ mod tests {
                 .filter(|cell| cell.carries.is_none() && cell.input.is_none())
                 .count();
             let nodes = witness.cells.iter().filter(|cell| cell.carries.is_some()).count();
-            let wiring = rows.iter().filter(|row| matches!(row, Row::Wiring(_))).count();
-            let chosen = if 100 * rows.len() <= 85 * (1 << 19) { 25 } else { 26 };
             std::println!(
-                "synthetic {synthetic}, nodes {nodes}, constants {constants}, products {products}, additive receives {adds}, wiring {wiring}, paths {}, sponge {}, keccak {}, checks {}, rows {}, n{chosen}",
+                "synthetic {synthetic}, nodes {nodes}, constants {constants}, products {products}, additive receives {adds}, paths {}, sponge {}, keccak {}, checks {}",
                 witness.paths.len(),
                 witness.sponge.len(),
                 witness.keccak.len(),
                 witness.checks.len(),
-                rows.len()
             );
             std::println!("(products, linear) histogram {histogram:?}");
-            assert_eq!((rows.len(), chosen), (786_482, 26));
-            assert_eq!(
-                (nodes, constants, products, adds, wiring),
-                (88_523, 162, 298_631, 114_917, 51_694)
-            );
+            assert_eq!((nodes, constants, products, adds), (88_523, 162, 298_631, 114_917));
             assert_eq!(histogram.keys().max_by_key(|(p, l)| 2 * p + l), Some(&(6, 14)));
             assert_eq!(histogram.get(&(6, 14)), Some(&1));
-            assert!(rows.len() <= 1 << (chosen - 6));
         }
         Ok(())
     }

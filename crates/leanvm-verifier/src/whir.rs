@@ -121,6 +121,8 @@ fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Re
             let query = K(u64::try_from(window & mask).map_err(|_| VerifierError::WhirShape)?);
             #[cfg(feature = "witness")]
             let query = crate::witness::source(query, crate::witness::Input::Query);
+            #[cfg(feature = "witness")]
+            crate::witness::query(sample, chunk * depth, depth);
             result.push(query);
         }
     }

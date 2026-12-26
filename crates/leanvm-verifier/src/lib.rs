@@ -38,6 +38,8 @@ mod count;
 pub mod da;
 mod field;
 mod hash;
+#[cfg(feature = "witness")]
+pub use hash::{KECCAK_PI, KECCAK_RC, KECCAK_RHO, keccak_hash};
 pub mod keccak;
 pub mod layout;
 mod multilinear;

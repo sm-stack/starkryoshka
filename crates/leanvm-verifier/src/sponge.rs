@@ -110,7 +110,7 @@ impl Sponge {
         state[RATE] = Fp::from_u64(DOMAIN_SPONGE);
         bump(Op::Poseidon2Sponge);
         #[cfg(feature = "witness")]
-        crate::witness::permutation(state);
+        crate::witness::permutation(state, None, None);
         Poseidon2::permute(&mut state);
         Self {
             state,
@@ -130,7 +130,7 @@ impl Sponge {
         }
         bump(Op::Poseidon2Sponge);
         #[cfg(feature = "witness")]
-        crate::witness::permutation(self.state);
+        crate::witness::permutation(self.state, Some(waiting), None);
         Poseidon2::permute(&mut self.state);
         self.n_pending = 0;
         self.cursor = 0;
@@ -153,6 +153,8 @@ impl Sponge {
                 self.duplex();
             }
             let lane = self.state[self.cursor];
+            #[cfg(feature = "witness")]
+            crate::witness::draw(self.cursor, lane == Fp::MINUS_ONE);
             self.cursor += 1;
             if lane != Fp::MINUS_ONE {
                 return lane.as_u64() & MASK32;
@@ -188,7 +190,7 @@ impl Sponge {
         self.state[4] = Fp::from_u64(DS_POW_NONCE);
         bump(Op::Poseidon2Sponge);
         #[cfg(feature = "witness")]
-        crate::witness::permutation(self.state);
+        crate::witness::permutation(self.state, None, Some(nonce));
         Poseidon2::permute(&mut self.state);
         self.cursor = 1;
         let work = self.state[0].as_u64();

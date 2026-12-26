@@ -25,6 +25,7 @@ pub mod circuit;
 pub mod example;
 pub mod gkr;
 pub mod layout;
+pub mod leanvm;
 #[cfg(feature = "prover")]
 pub mod poly;
 pub mod proof;

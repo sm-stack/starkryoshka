@@ -244,6 +244,10 @@ pub fn prove(
     claims: &[BytecodeClaim; 2],
 ) -> Result<(OuterDigest, Vec<u8>), VerifierError> {
     require(words.len() == 1 << N, VerifierError::BytecodeShape)?;
+    require(
+        crate::Bytecode::new(words)?.fiat_shamir_iv() == *iv,
+        VerifierError::BytecodeShape,
+    )?;
     let policy = config()?;
     let mut table: Vec<_> = (0..words.len())
         .map(|i| E::from(K(words[((i % WIDTH) << (N - 6)) + (i / WIDTH)])))
