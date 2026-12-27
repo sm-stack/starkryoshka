@@ -27,8 +27,23 @@ impl Air for Test {
     fn shape(&self) -> Self::Shape {
         self.0
     }
-    fn small_test(&self) -> bool {
-        self.0 != [26]
+    fn zkvm_id(&self) -> ZkVmId {
+        ZkVmId::LeanVm
+    }
+    fn schedule(&self) -> Schedule {
+        if self.0 == [26] {
+            return N26;
+        }
+        WhirParams {
+            log_degree: 14,
+            log_inv_rate: 8,
+            folding_factors: &[4; 2],
+            domain_shrink: &[2, 1],
+            num_queries: &[4, 3],
+            grinding_bits_queries: &[16; 2],
+            num_ood_samples: &[1],
+            ..N26
+        }
     }
     fn evaluate<A: Arith>(
         &self,
@@ -278,7 +293,7 @@ fn n26_bridge_footprint() -> Result<()> {
         program_vkey: key.vk(&air)?,
         public_values_hash: [0; 32],
     };
-    assert_eq!(schedule(&air).log_degree, 26);
+    assert_eq!(air.schedule().log_degree, 26);
     let (_, circuit) = bridge(&air, &key, public, None)?;
     let policy = Policy::ADAPTER_N24;
     let layout = circuit.required_layout(policy.row_log());

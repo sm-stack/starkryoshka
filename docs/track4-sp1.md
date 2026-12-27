@@ -32,7 +32,7 @@ comparison, native shard verification and recursive verifier execution.
 | Upstream `vk_map.bin` | `24cd296179e3490509cdb770a7af5c09470ee2f9232296c1033aed336565bb12` |
 | Local SP1 `shrink.bin` | `ca9a869a44bd8ae78f08ae52981759c002f98bfc2ada383b44daa279a713619d` |
 | Local `shrink.words` | `d10f99171b60b67d608c7bfcb40aa260400a4cc73b070e2e89e631e97365f022` |
-| Local `verifier.z` | `60ac4b5e1bbe5748e02ec2983413b9086cf2a1ac83708d600be91ef0aa3868ae` |
+| Local `verifier.z` | `405ccda2644d186c32168e53c5eea4bc78acd6369c06d945245ba235a98ed3b9` |
 | Local `constants.bin` | `d694c9e8cf29c52cbefa60fd91502eea2c840044d391265e45cc270d54ac14d7` |
 
 ## Verifier
@@ -75,12 +75,30 @@ The compiler produced 104,923 base and 155,893 quartic operations,
 The [lowering](../scripts/sp1-export/src/plan.rs) converts all instructions
 to a zlib-compressed sequence of opcodes with little-endian u32 operands.
 Outputs receive consecutive scalar IDs, starting with zero and one.
-The 1,981,985 cells include the key constants and assertion operands.
+The 1,999,041 cells include the key constants and assertion operands.
 Unsupported instructions stop export. Input bit hints retain upstream
 boolean, reconstruction and modulus checks. Literal division by zero
 encodes an assertion of a zero numerator with result one. For variable
 divisors the circuit requires an inverse, excluding the exceptional
 zero-over-zero case.
+
+### Prefix checks in verifier v2
+
+The [pinned chip's preprocessing](https://github.com/succinctlabs/sp1/blob/d83ed91f96701209613720708f36ffce0e98ed33/crates/recursion/machine/src/chips/prefix_sum_checks.rs#L128-L151)
+reads extension one and base zero for the first accumulators and then
+reads the prior outputs. The exporter checks the constant wire IDs for
+both seeds and the lengths of all four vectors. Each emitted step is
+real by construction. The [chip constraints](https://github.com/succinctlabs/sp1/blob/d83ed91f96701209613720708f36ffce0e98ed33/crates/recursion/machine/src/chips/prefix_sum_checks.rs#L239-L273)
+include booleanity of `is_real` and `x1`, the accumulator recurrences
+and memory reads and writes. The fixed program has no prover-controlled
+real-row flag. Version 2 constrains `x1 (1 − x1) = 0` at every one of the
+17,056 steps, then computes `acc' = acc (1 − x1 + (2 x1 − 1) x2)` and
+`field' = x1 + 2 field`. The wiring bus binds the reads and writes.
+The added assertions change the fixed commitment and all wrapper
+proofs. The upstream shrink proof and canonical witness remain
+byte-identical. Use the v2 registration data. If a registry already
+contains a v1 entry, adding v2 appends a new chain. Consumers must
+select the v2 index because the old entry remains available.
 
 ## Non-native AIR
 
@@ -116,7 +134,7 @@ Quotients are offset signed integers with checked 16-bit digits.
 * The original four-table protocol retains the unused zero quotient
   message. Two dual WHIR openings use the Track 2 n26 schedule with
   initial log inverse rate 4, five folds of four, queries 58/39/30/24/21
-  and work 24/24/22/20/20. The AIR fills 929,970 of 1,048,576 rows.
+  and work 24/24/22/20/20. The AIR fills 933,524 of 1,048,576 rows.
   The blank and populated fixed tables agree. The I-7 bridge uses
   32,133 rows and 21,344 memory cells. The wrapper enforces the frozen
   `Layout::SHRINK_N20` and uses the fixed n19 core and n17 Stage B.
@@ -127,23 +145,27 @@ The [registration data](../crates/sp1-verifier/fixtures/sp1.json) give
 the three I-5 programs, guest key, committed digest, chained key, fixed
 root and first coefficient. The [Rust replay](../crates/sp1-verifier/tests/chain.rs)
 pins the expected commitments independently of that file and verifies
-all layers. A separate all-rows test checks every padded row, blank
-wiring equality and mutations of each operation family.
+all layers. It derives the blank registration, independently commits
+the populated fixed table and compares both commitments. The registry
+JSON must agree with the derived values. A separate all-rows test
+checks every padded row, wiring equality, limb and quotient mutations,
+signed fan-out, range multiplicity and every operation family. The
+exporter test derives the mutation offsets from typed upstream fields.
 
 | Layer | Bytes | Generation and verification, single worker |
 |---|---:|---:|
 | SP1 shrink STARK with key and path | 891,790 | |
 | Canonical shard witness | 919,016 | |
-| Dedicated n26 | 530,548 | 1,726 s |
-| I-7 n24 | 224,168 | 180 s |
-| Frozen shrink n20 | 119,016 | 122 s |
-| Fixed core n19 | 60,880 | 117 s |
-| Stage B n17 | **39,072** | 29 s |
+| Dedicated n26 | 531,988 | 2,327 s |
+| I-7 n24 | 225,032 | 206 s |
+| Frozen shrink n20 | 120,840 | 134 s |
+| Fixed core n19 | 60,688 | 162 s |
+| Stage B n17 | **38,848** | 41 s |
 
 Timings exclude initial key derivation and circuit construction.
-The guard sampled a peak 3.02 GiB for chain generation. The final
+The guard sampled a peak 1.66 GiB for chain generation. The final
 wire has SHA-256
-`9a523d8304ba96aa70fd3f8915bb2bfd366069bb9d16b4e60234c6de8b497a34`.
+`084c08088331a9bed3c09c737d0daa5b3e32872c8546dab68ac6bb897f80a89a`.
 
 The [Osaka runner](../scripts/track_osaka.py) checked the manifest and
 all five runtime pins before calling the unchanged contracts. On one
@@ -157,7 +179,7 @@ calls returned index zero within their respective IDs. Each separate
 |---|---:|---:|---:|---:|---:|---:|
 | leanVM Case A | 3 | 38,752 | 38,948 | 640,424 | 3,933,404 | 4,573,828 |
 | ZisK | 0 | 38,784 | 38,980 | 641,128 | 3,937,921 | 4,579,049 |
-| SP1 | 1 | 39,072 | 39,268 | 645,856 | 3,934,131 | **4,579,987** |
+| SP1 | 1 | 38,848 | 39,044 | 642,344 | 3,931,545 | **4,573,889** |
 
 For each proof the runner required `InvalidProof()` with a registered
 wrong key, a changed public digest, four individual byte flips and
@@ -168,6 +190,21 @@ Index zero saves 12 intrinsic gas. The frozen manifest SHA-256 remains
 `f73b01abacd8844a55b9ca7cd611ed5a4f7824bb0c9b26ea25cda2849d8eb262`.
 
 ## Soundness scope
+
+The roughly 128.89-bit I-4 figures cover the **wrapper only**. Each
+route inherits its inner zkVM security as-is. None of these figures
+certifies 128-bit end-to-end execution security.
+
+| ID | VM | I-4 wrapper bits | Inner execution security |
+|---:|---|---:|---|
+| 0 | ZisK | 128.896643 | 123.764230 bits for a single conditional query and work event. Full bound unestablished. |
+| 1 | SP1 | 128.892033 | 100-bit upstream target. 99.890801 bits for a single conditional query and work event. Full bound unestablished. |
+| 3 | leanVM Case A | 128.888265 | 119.397250 bits under the conditional execution model. |
+
+**Production `addChain(1, …)` requires an explicit governance exception**
+accepting SP1's inner security for the proposed chain. The I-4 wrapper
+threshold still applies. A successful local Osaka replay grants no
+production approval.
 
 The [calculator](../soundcalc/soundcalc_wrapper/track4.py) uses exact
 fractions and explicit JBR with m = 6, zero conjectural proximity bounds
@@ -213,6 +250,9 @@ replay bundle. It runs Forge in a scratch copy.
 guard="$PWD/.context/tmp/global_h.sh"
 "$guard" 3.5 cargo test --release -j 1 -p starkryoshka-sp1-verifier \
     --all-features -- --test-threads=1
+"$guard" 3.5 env CARGO_TARGET_DIR="$PWD/.context/tmp/sp1-export-target" \
+    cargo test --release --locked -j 1 \
+    --manifest-path scripts/sp1-export/Cargo.toml -- --test-threads=1
 "$guard" 3.5 cargo run --release -j 1 -p starkryoshka-sp1-verifier \
     --features prover --example sp1 -- crates/sp1-verifier/fixtures
 "$guard" 3.5 env PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.track4
@@ -246,5 +286,6 @@ cp crates/sp1-verifier/fixtures/shrink.bin "$work/"
 )
 cmp "$work/verifier.z" crates/sp1-verifier/src/verifier.z
 cmp "$work/constants.bin" crates/sp1-verifier/src/constants.bin
+cmp "$work/shrink.bin" crates/sp1-verifier/fixtures/shrink.bin
 cmp "$work/shrink.words" crates/sp1-verifier/fixtures/shrink.words
 ```

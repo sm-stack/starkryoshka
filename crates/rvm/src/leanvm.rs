@@ -9,12 +9,13 @@
 )]
 use crate::{
     air::{Arith, permutation_rows},
-    proof::late::{Air, Openings, Relation},
+    proof::late::{Air, N26, Openings, Relation, Schedule},
 };
 use core::{
     cell::RefCell,
     ops::{Add, Mul, Sub},
 };
+use starkryoshka_adapter_common::ZkVmId;
 use starkryoshka_circuit_dsl::stage_b::air::{U, U2};
 #[cfg(feature = "leanvm")]
 use starkryoshka_field::Ef;
@@ -453,6 +454,12 @@ fn arithmetic<'a, A: Arith>(
 
 impl Air for CaseA {
     type Shape = &'static [u8];
+    fn zkvm_id(&self) -> ZkVmId {
+        ZkVmId::LeanVm
+    }
+    fn schedule(&self) -> Schedule {
+        N26
+    }
     fn shape(&self) -> Self::Shape {
         b"CaseA/v2/18,69915,54276,20476,47896,1444,3662,4/xmss4/sphincs1/da1/bc23/56,32,23,18/66,38,26,21/work17/no-retries/24x4"
     }

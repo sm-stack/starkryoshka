@@ -8,7 +8,7 @@ use starkryoshka_adapter_common::ZkVmId;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::{
     air::Arith,
-    proof::late::{Air, Openings, Relation},
+    proof::late::{Air, N26, Openings, Relation, Schedule},
 };
 
 /// SP1 v6.10.0 shrink with its published verifying key.
@@ -298,8 +298,11 @@ impl Air for Shrink {
     fn zkvm_id(&self) -> ZkVmId {
         ZkVmId::Sp1
     }
+    fn schedule(&self) -> Schedule {
+        N26
+    }
     fn shape(&self) -> Self::Shape {
-        b"sp1/d83ed91f/v6.1.0/shrink/koalabear/v1"
+        b"sp1/d83ed91f/v6.1.0/shrink/koalabear/v2"
     }
     fn evaluate<A: Arith>(
         &self,

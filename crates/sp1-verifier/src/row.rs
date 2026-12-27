@@ -93,12 +93,16 @@ impl Row {
         self.v[37 + 3 * i] = offset / B;
     }
     pub(crate) fn signed(&mut self, i: usize, n: usize, x: i64) {
-        let mut z = x + (1_i64 << (16 * n - 1));
+        let bound = 1_i64 << (16 * n - 1);
+        assert!(
+            (-bound..bound).contains(&x),
+            "signed quotient or carry out of range"
+        );
+        let mut z = x + bound;
         for j in i..i + n {
             self.v[limb(j, full(self.op))] = z % B;
             z /= B;
         }
-        debug_assert_eq!(z, 0);
     }
     pub(crate) fn reduce(&mut self, k: usize, offset: usize, n: usize, x: i64) -> i64 {
         let y = center(x);

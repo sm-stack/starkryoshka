@@ -24,8 +24,22 @@ pub type Openings<V = Ef> = [[V; MAIN_OPENINGS]; 4];
 /// Root and first coefficient (the WHIR point claim at zero).
 pub type Commitment = (Digest, Fp);
 
+/// Commitment and opening parameters chosen by a dedicated AIR.
+pub type Schedule = WhirParams<'static>;
+
+/// Track 3 n22 profile for both dual openings.
+pub const N22: Schedule = WhirParams {
+    log_degree: 22,
+    folding_factors: &[4; 4],
+    domain_shrink: &[2, 2, 2, 1],
+    num_queries: &[58, 39, 30, 24],
+    grinding_bits_queries: &[24, 24, 22, 20],
+    num_ood_samples: &[1; 3],
+    ..N26
+};
+
 /// Track 2 n26 profile. Both pairs use this same schedule.
-pub const N26: WhirParams<'static> = WhirParams {
+pub const N26: Schedule = WhirParams {
     log_degree: 26,
     log_inv_rate: 4,
     folding_factors: &[4; 5],
@@ -69,7 +83,7 @@ impl Key {
     /// # Errors
     /// Rejects an invalid description.
     pub fn vk(&self, air: &impl Air) -> Result<[u8; 32]> {
-        let p = schedule(air);
+        let p = air.schedule();
         let shape = air.shape();
         let policy = StageATranscript::description(&[
             b"starkryoshka/leanvm/policy/v2",
@@ -178,9 +192,9 @@ pub struct Relation<V = Ef> {
 /// degree at most eight and batch degree below 4096.
 pub trait Air {
     /// Identifier fixed at circuit construction, checked by both verifiers.
-    fn zkvm_id(&self) -> ZkVmId {
-        ZkVmId::LeanVm
-    }
+    fn zkvm_id(&self) -> ZkVmId;
+    /// Fixed WHIR profile for both pairs, shared by key derivation and verification.
+    fn schedule(&self) -> Schedule;
     /// Canonical, length-framed description of this relation and admitted shapes.
     type Shape: AsRef<[u8]>;
     /// Fixed shape and circuit version.
@@ -192,39 +206,6 @@ pub trait Air {
         row: &Openings<A::V>,
         relation: &Relation<A::V>,
     ) -> A::V;
-    #[cfg(test)]
-    #[doc(hidden)]
-    fn small_test(&self) -> bool {
-        false
-    }
-}
-
-pub(crate) fn schedule(air: &impl Air) -> WhirParams<'static> {
-    #[cfg(test)]
-    if air.small_test() {
-        return WhirParams {
-            log_degree: 14,
-            log_inv_rate: 8,
-            folding_factors: &[4; 2],
-            domain_shrink: &[2, 1],
-            num_queries: &[4, 3],
-            grinding_bits_queries: &[16; 2],
-            num_ood_samples: &[1],
-            ..N26
-        };
-    }
-    match air.zkvm_id() {
-        ZkVmId::Zisk => WhirParams {
-            log_degree: 22,
-            folding_factors: &[4; 4],
-            domain_shrink: &[2, 2, 2, 1],
-            num_queries: &[58, 39, 30, 24],
-            grinding_bits_queries: &[24, 24, 22, 20],
-            num_ood_samples: &[1; 3],
-            ..N26
-        },
-        _ => N26,
-    }
 }
 
 fn begin(air: &impl Air, key: &Key, public: PublicInputs) -> Result<StageATranscript> {
@@ -340,7 +321,7 @@ impl Batch<'_> {
 /// # Errors
 /// Rejects a different key, malformed input, failed relation or invalid opening.
 pub fn verify(air: &impl Air, key: &Key, public: PublicInputs, proof: &[u8]) -> Result<()> {
-    let policy = schedule(air);
+    let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut input = Reader(proof);
     let main = (input.digest()?, input.base()?);

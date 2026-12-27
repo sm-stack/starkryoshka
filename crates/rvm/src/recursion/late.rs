@@ -5,7 +5,7 @@ use super::{
     functional, horner, public_words, whir,
 };
 use crate::{
-    proof::late::{Air, Early, Key, Lookup, Openings, Point, QUOTIENT, Relation, schedule, verify},
+    proof::late::{Air, Early, Key, Lookup, Openings, Point, QUOTIENT, Relation, verify},
     registry,
 };
 use alloc::vec::Vec;
@@ -83,7 +83,7 @@ pub fn bridge(
     };
     let mut circuit = Circuit::new(public_words(outer));
     let c = &mut circuit;
-    let policy = schedule(air);
+    let policy = air.schedule();
     // Both I-5 inputs belong to this fixed program. Constrain the outer
     // key to their precomputed step and the inner key to its trusted lanes.
     for (i, &word) in public_words(outer)[..5].iter().enumerate() {

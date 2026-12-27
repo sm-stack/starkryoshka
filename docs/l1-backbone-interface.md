@@ -67,6 +67,35 @@ the old fixtures become stale and the L1 key changes.
 
 ## I-4 Security
 
+Every admitted chain must provide **at least 128.5 bits of wrapper
+security**. Each layer a chain adds must cost at most 2⁻¹³¹. A dedicated
+AIR must report its own terms, as in the [Track 2 soundness budget](track2-leanvm-air-design.md#soundness-budget).
+For the VM-less chains below, soundcalc
+checks the union bound with exact fractions before rounding to bits.
+For `LIMIT = 2**-128` the admission test is `2 * union**2 <= LIMIT**2`.
+
+### VM-less Stage B n17 admission
+
+The roughly 128.89-bit I-4 figures cover the **wrapper only**. Each
+route inherits its inner zkVM security as-is. None of these figures
+certifies 128-bit end-to-end execution security.
+
+| ID | VM | I-4 wrapper bits | Inner execution security |
+|---:|---|---:|---|
+| 0 | ZisK | 128.896643 | 123.764230 bits for a single conditional query and work event. Full bound unestablished. |
+| 1 | SP1 | 128.892033 | 100-bit upstream target. 99.890801 bits for a single conditional query and work event. Full bound unestablished. |
+| 3 | leanVM Case A | 128.888265 | 119.397250 bits under the conditional execution model. |
+
+**Production `addChain(1, …)` requires an explicit governance exception**
+accepting SP1's inner security for the proposed chain. The I-4 wrapper
+threshold still applies. A successful local Osaka replay grants no
+production approval.
+
+See [ZisK](track3-zisk.md), [SP1](track4-sp1.md) and
+[leanVM Case A](track-b1-vmless-core.md) for assumptions and calculations.
+
+### Original Stage B n18 reference
+
 - The wrapper (adapter n24, shrink n20, core n19, Stage B) is **128.813 bits**
   (`python -m soundcalc_wrapper`). Stage B alone is 129.086 bits, and its
   (k0=6, k1=5) instance is kernel-checked in `tarn/stage-b-rvm/soundness`:
@@ -78,10 +107,6 @@ the old fixtures become stale and the L1 key changes.
   from the deployed bytecode to `BeepRvm.accept` is not done and is a
   separate future checkpoint. The RVM layers below Stage B are soundcalc
   figures.
-- The wrapper must stay at **128.5 bits or more** for every chain the registry
-  admits. Each layer a chain adds must cost at most 2^-131. A dedicated AIR
-  must report its own terms; Track 2 does so in
-  [`track2-leanvm-air-design.md`](track2-leanvm-air-design.md#soundness-budget).
 - The inner zkVM proof is assessed separately (`--inner-bits`). Stage B
   makes no claim about it.
 
@@ -115,14 +140,17 @@ The chain depth `d` depends on the zkVM:
 
 The core program is the same for every route (I-3) and is not in the chain.
 
-### Track 2 guest admission
+### Dedicated AIR guest admission
 
-For leanVM the I-7 bridge compiles the trusted key into its n24 program.
+For leanVM, ZisK and SP1 the I-7 bridge compiles the trusted key
+into its n24 program.
 `crates/rvm/src/recursion/late.rs::bridge` fixes the inner statement
 key, its precomputed I-5 step and the wiring commitment used in WHIR.
-**Each distinct guest requires a governance `addChain`** under zkVM id 3
+**Each distinct guest requires a governance `addChain`** under its zkVM ID
 before registration. New claims for the same guest and admitted shape
 reuse that entry. The common shrink layout, core and L1 code stay fixed.
+
+#### Track 2 guest admission
 
 The [Case A admission rules](track2-leanvm-air-design.md#admission-and-statement)
 also bind the fixed draw schedule and claim order. The native sponge
@@ -190,7 +218,8 @@ caller supplied.
 - **Adding a chain** is a governance action: a new zkVM, a new adapter or
   dedicated AIR version, or an I-7 bridge for an existing zkVM. It appends a
   chain; the new chain gets the next index. The chain's soundness must meet
-  I-4 before it is added. Governance cannot edit or remove chains or
+  I-4 before it is added. Production ID 1 also requires the explicit
+  exception described in I-4. Governance cannot edit or remove chains or
   entries, and consumers of `verifyFor` are not affected by new chains.
 - **Registering a key** is permissionless. It reveals nothing a prover could
   not compute and costs one chain walk.
@@ -472,8 +501,8 @@ example `Counter` AIR: bridge → `SHRINK_N20` → `Key::CORE_SHRINK`.
 
 ## Prerequisites for a dedicated zkVM circuit (Tracks 3 and 4)
 
-ZisK and SP1 come later (ruling R3). Before a dedicated circuit for either one
-starts, it needs, as leanVM has (`crates/leanvm-verifier`, `patches/`):
+The [Track 3](track3-zisk.md) and [Track 4](track4-sp1.md) reports
+record these prerequisites for the pinned verifier shapes.
 
 1. A **pinned upstream commit**, with any patch checked in and its
    provenance recorded (SHA-256 manifest, export commands).

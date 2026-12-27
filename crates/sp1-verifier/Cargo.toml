@@ -18,6 +18,8 @@ starkryoshka-stage-b-core-pcs = { path = "../stage-b-core-pcs", optional = true,
 
 [dev-dependencies]
 hex-literal.workspace = true
+hex = "0.4"
+serde_json = "1"
 
 [lints]
 workspace = true

@@ -422,8 +422,10 @@ dependencies = [
 name = "starkryoshka-sp1-verifier"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "hex-literal",
  "miniz_oxide",
+ "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
  "starkryoshka-rvm",
@@ -502,9 +504,11 @@ dependencies = [
 name = "starkryoshka-zisk-verifier"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "hex-literal",
  "proofman-fields",
  "proofman-verifier",
+ "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
  "starkryoshka-rvm",

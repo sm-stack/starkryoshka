@@ -91,14 +91,25 @@ impl Tape {
         a: &sp1_recursion_executor::PrefixSumChecksIo<Address<F>>,
         regs: &mut [Reg],
     ) {
-        let mut acc = base(1);
-        let mut field = 0;
+        // PrefixSumChecksChip (d83ed91f), lines 136–149, 246–273.
+        // Wire IDs 0 and 1 are interned constants, not witness values.
+        let mut acc = regs[at(a.one)];
+        let mut field = regs[at(a.zero)][0];
+        assert_eq!(acc, base(1), "prefix extension seed");
+        assert_eq!(regs[at(a.zero)], base(0), "prefix field seed");
+        assert_eq!(a.x1.len(), a.x2.len());
+        assert_eq!(a.x1.len(), a.accs.len());
+        assert_eq!(a.x1.len(), a.field_accs.len());
         for j in 0..a.x1.len() {
             let x = regs[at(a.x1[j])][0];
             let y = regs[at(a.x2[j])];
             let twice = self.scalar(2, x, x);
             let factor = self.scalar(3, twice, 1);
             let offset = self.scalar(3, 1, x);
+            // Every emitted step is real. Constrain x1 even when the
+            // caller did not obtain it from a bit decomposition.
+            let boolean = self.scalar(4, x, offset);
+            self.gate::<0>(11, &[boolean]);
             let mut lagrange = y.map(|w| self.scalar(4, factor, w));
             lagrange[0] = self.scalar(2, lagrange[0], offset);
             acc = self.ext(6, acc, lagrange);
@@ -182,7 +193,7 @@ pub(super) fn export(
     let key_words = stream.0.len();
     Witnessable::<InnerConfig>::write(&input.proof, &mut stream);
     let mut wire = Vec::<u8>::new();
-    let mut regs = vec![[0; 4]; program.total_memory];
+    let mut regs = vec![[u32::MAX; 4]; program.total_memory];
     let mut tape = Tape::default();
     assert_eq!(tape.constant(0), 0);
     assert_eq!(tape.constant(1), 1);
@@ -273,4 +284,109 @@ fn constants() -> std::io::Result<()> {
             .flat_map(|v| v.as_canonical_u32().to_le_bytes())
             .collect::<Vec<_>>(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{F, InnerConfig, Stream, Tape, Witnessable, base};
+    use crate::Proof;
+    use slop_algebra::AbstractField;
+    use sp1_recursion_executor::{Address, PrefixSumChecksIo, RecursionPublicValues};
+    use std::borrow::Borrow;
+
+    fn words(field: &impl Witnessable<InnerConfig>) -> Vec<u32> {
+        let mut stream = Stream::default();
+        field.write(&mut stream);
+        stream.0.into_iter().flatten().collect()
+    }
+
+    // Locate the exact typed sections used by the verifier's negative tests.
+    #[test]
+    fn witness_offsets() -> crate::Result<()> {
+        let bytes = include_bytes!("../../../crates/sp1-verifier/fixtures/shrink.bin");
+        let proof: Proof = bincode::deserialize(bytes)?;
+        let shard = &proof.proof;
+        let witness = words(shard);
+        assert!(
+            witness
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .eq(
+                    include_bytes!("../../../crates/sp1-verifier/fixtures/shrink.words")
+                        .iter()
+                        .copied()
+                )
+        );
+        let locate = |part: Vec<u32>| {
+            witness
+                .windows(part.len())
+                .position(|w| w == part)
+                .ok_or("section missing")
+        };
+        let fri = &shard.evaluation_proof.pcs_proof.basefold_proof;
+        let serialized_fri = words(fri);
+        let count = serialized_fri.len();
+        let end = locate(serialized_fri)? + count;
+        assert_eq!(witness[end - 2..end - 1], words(&fri.pow_witness));
+        assert_eq!(witness[end - 1..end], words(&fri.batch_grinding_witness));
+        let positions = [
+            locate(words(&shard.main_commitment))?,
+            locate(words(&shard.opened_values))?,
+            locate(words(&fri.query_phase_openings_and_proofs))?,
+            end - 2,
+            end - 1,
+        ];
+        assert_eq!(positions, [187, 9_076, 60_364, 229_712, 229_713]);
+        let public: &RecursionPublicValues<F> = shard.public_values.as_slice().borrow();
+        assert_eq!(locate(words(&public.committed_value_digest))?, 32);
+        Ok(())
+    }
+
+    fn prefix_step(zero: u32, one: u32) -> Tape {
+        let addr = |i| Address(F::from_canonical_u32(i));
+        let operands = PrefixSumChecksIo {
+            zero: addr(zero),
+            one: addr(one),
+            x1: vec![addr(2)],
+            x2: vec![addr(3)],
+            accs: vec![addr(4)],
+            field_accs: vec![addr(5)],
+        };
+        let mut regs = [base(0), base(1), base(2), base(3), base(0), base(0)];
+        let mut tape = Tape::default();
+        for value in 0..4 {
+            tape.constant(value);
+        }
+        tape.prefix(&operands, &mut regs);
+        tape
+    }
+
+    #[test]
+    #[should_panic(expected = "prefix field seed")]
+    fn prefix_rejects_wrong_zero() {
+        prefix_step(2, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "prefix extension seed")]
+    fn prefix_rejects_wrong_one() {
+        prefix_step(0, 3);
+    }
+
+    #[test]
+    fn prefix_emits_boolean_assertion() {
+        let tape = prefix_step(0, 1);
+        // Check the exact data flow to the zero assertion, independently
+        // of the prefix recurrence that follows it.
+        let mut expected = Tape::default();
+        for value in 0..4 {
+            expected.constant(value);
+        }
+        let twice = expected.scalar(2, 2, 2);
+        expected.scalar(3, twice, 1);
+        let complement = expected.scalar(3, 1, 2);
+        let product = expected.scalar(4, 2, complement);
+        expected.gate::<0>(11, &[product]);
+        assert!(tape.code.starts_with(&expected.code));
+    }
 }

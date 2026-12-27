@@ -3,7 +3,6 @@
 
 use hex_literal::hex;
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
-use starkryoshka_field::Fp;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     layout::Layout,
@@ -11,40 +10,37 @@ use starkryoshka_rvm::{
     recursion::{complete, late::bridge, outer_statement, shrink_key},
     registry::chain_vkey,
 };
-use starkryoshka_sp1_verifier::{PROGRAM, Shrink, verify};
+use starkryoshka_sp1_verifier::{Execution, PROGRAM, Shrink};
 use starkryoshka_stage_b_core_pcs::vmless;
-use starkryoshka_transcript::poseidon2::{decode, encode};
+use starkryoshka_transcript::poseidon2::encode;
 
 #[test]
 fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
-    // The example derives this commitment from a blank program. Reuse
-    // the independent pin here to keep normal replay inexpensive.
-    let key = late::Key {
-        bytecode: decode(&hex!(
-            "5df256245a94dcff0337120706e4b0cb6e9f28853d4024fd749eaccb35f3cbd9"
-        ))
-        .ok_or("program")?,
-        iv: hex!("6ddcf57746ec175b1342710d3465988d4215a3c05d074e002f66a9ee108292ac"),
-        fixed: (
-            decode(&hex!(
-                "4fdd98b7440c02c46da7d11b369fe4a8f8d64b4cc2d213f8e88b0eb5134353b9"
-            ))
-            .ok_or("wiring")?,
-            Fp::TWO,
-        ),
-    };
+    let key = Execution::registration(PROGRAM)?;
+    let execution = Execution::new(PROGRAM, include_bytes!("../fixtures/shrink.words"))?;
+    assert_eq!(execution.rows(), 933_524);
+    assert_eq!(
+        encode(key.bytecode),
+        hex!("5df256245a94dcff0337120706e4b0cb6e9f28853d4024fd749eaccb35f3cbd9")
+    );
+    assert_eq!(
+        key.iv,
+        hex!("6ddcf57746ec175b1342710d3465988d4215a3c05d074e002f66a9ee108292ac")
+    );
+    // Commit the populated witness independently of blank registration.
+    let [fixed, main] = late::Prover::base(&execution)?;
+    drop(main);
+    assert_eq!(late::fixed_commitment(&Shrink, &fixed)?, key.fixed);
+    drop(fixed);
     let public = PublicInputs {
         zkvm_id: ZkVmId::Sp1,
-        program_vkey: hex!("945358541ee14ea3463344d26d8ab010e898ba27646bf80ce54056ea24275a64"),
+        program_vkey: hex!("64a63a8008b55ee2f1d5e68e8922902b206b3e077e99ad55690e7743ced3fbab"),
         public_values_hash: hex!(
             "1d766a2b6be658a5fc4129c745fb4985ea1250ef7651d2e2644d95bfaf9c7a2e"
         ),
     };
     assert_eq!(key.vk(&Shrink)?, public.program_vkey);
-    assert_eq!(
-        verify(PROGRAM, include_bytes!("../fixtures/shrink.words"))?,
-        public.public_values_hash
-    );
+    assert_eq!(execution.hash(), public.public_values_hash);
     let leaf = include_bytes!("../fixtures/sp1.n26");
     late::verify(&Shrink, &key, public, leaf)?;
     for i in [0, leaf.len() / 2, leaf.len() - 1] {
@@ -72,19 +68,33 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         chain.map(encode),
         [
-            hex!("123e61c57b236e75e4618927a9b4cfc4dcb11925c91b54f4923959f193639750"),
-            hex!("c523ee13b2d483ef8e298e6b122ba2edc8d1538297378dc50fe8ccab655d1985"),
+            hex!("9f51342dbde2e33241a6b7cc04f1da238685b3b8af5f08715949707125e423e2"),
+            hex!("ef288a402e9029e6902169abf7e852474a263d2924068cbbe2f68e306da9b3b0"),
             hex!("f39cb51fc8be278c03d355bd6c33a63fc659481df8a523a39c561c8174c6c544"),
         ]
     );
     assert_eq!(chain_vkey(&chain, &public.program_vkey), outer.program_vkey);
     assert_eq!(
         outer.program_vkey,
-        hex!("a7cf466e29c2a96451b28fa9ff205980112961ea701ad2669165274cea9d9e54")
+        hex!("22b3f06762e3fb555bd55ef4b998f7fcfb19d7ccdbabb0cfb34287ff1944d252")
+    );
+    // Compare every input used by the Osaka runner with the Rust derivation.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../fixtures/sp1.json"))?;
+    let word = |bytes: [u8; 32]| format!("0x{}", hex::encode(bytes));
+    assert_eq!(
+        fixture,
+        serde_json::json!({
+            "programs": chain.map(encode).map(word),
+            "vk": word(public.program_vkey),
+            "pvh": word(public.public_values_hash),
+            "v": word(outer.program_vkey),
+            "wiring": word(encode(key.fixed.0)),
+            "first": key.fixed.1.as_u64(),
+        })
     );
     vmless::verify_core(outer, include_bytes!("../fixtures/sp1.n19"))?;
     let proof = include_bytes!("../fixtures/sp1.bin");
-    assert_eq!(proof.len(), 39_072);
+    assert_eq!(proof.len(), 38_848);
     vmless::verify(outer, proof)?;
     for zkvm_id in [ZkVmId::Zisk, ZkVmId::LeanVm] {
         let wrong = PublicInputs { zkvm_id, ..public };

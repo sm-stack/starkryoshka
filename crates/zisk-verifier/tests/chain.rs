@@ -60,6 +60,20 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
         outer.program_vkey,
         hex!("ed86d8fde3af78b9d96b56b0c28c6630c8d5d9274b08dfd4485ab1966c88f86b")
     );
+    // Compare every input used by the Osaka runner with the Rust derivation.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../fixtures/zisk.json"))?;
+    let word = |bytes: [u8; 32]| format!("0x{}", hex::encode(bytes));
+    assert_eq!(
+        fixture,
+        serde_json::json!({
+            "programs": chain.map(encode).map(word),
+            "vk": word(public.program_vkey),
+            "pvh": word(public.public_values_hash),
+            "v": word(outer.program_vkey),
+            "wiring": word(encode(key.fixed.0)),
+            "first": key.fixed.1.as_u64(),
+        })
+    );
     vmless::verify_core(outer, include_bytes!("../fixtures/zisk.n19"))?;
     let proof = include_bytes!("../fixtures/zisk.bin");
     assert_eq!(proof.len(), 38_784);

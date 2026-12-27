@@ -13,10 +13,39 @@ fn shrink() -> Result<(), starkryoshka_rvm::RvmError> {
 }
 
 #[test]
-fn tampering() {
+fn rejects_wrong_guest_key() {
     let mut wrong = PROGRAM;
     wrong[0] ^= 1;
-    assert!(verify(wrong, PROOF).is_err());
+    assert_eq!(
+        verify(wrong, PROOF),
+        Err(starkryoshka_rvm::RvmError::Relation)
+    );
+}
+
+#[test]
+fn rejects_canonical_mutations_in_each_shard_region() {
+    // Word offsets are independently derived from SP1's typed Witnessable
+    // serialization in scripts/sp1-export/src/plan.rs (witness_offsets).
+    for (region, word) in [
+        ("committed public values", 32),
+        ("main commitment", 187),
+        ("opened values", 9_076),
+        ("Basefold query", 60_364),
+        ("Basefold work", 229_712),
+        ("batch work", 229_713),
+    ] {
+        let mut proof = PROOF.to_vec();
+        proof[4 * word] ^= 1;
+        assert_eq!(
+            verify(PROGRAM, &proof),
+            Err(starkryoshka_rvm::RvmError::Relation),
+            "{region}"
+        );
+    }
+}
+
+#[test]
+fn tampering() {
     let mut proof = PROOF.to_vec();
     for i in [
         0,

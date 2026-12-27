@@ -1,6 +1,6 @@
 //! PIL2 transcript, cap authentication, OOD quotient and DEEP-FRI.
 //! The transport order is fixed by the release `VerifierInfo`.
-use super::{Builder, Digest, Ext, Fp, ONE, RvmError, Vec, Wire, ZERO};
+use super::{Builder, Digest, Ext, Fp, ONE, RvmError, Vec, Wire, ZERO, tables};
 use crate::air::M4;
 use proofman_fields::{Goldilocks, Poseidon2_8, Poseidon2Constants};
 use zisk_verifier::VADCOP_FINAL_VK_POSEIDON2;
@@ -111,15 +111,15 @@ impl Builder {
         let two = self.constant(2);
         core::array::from_fn(|i| self.base(blocks[i], two, blocks[i ^ 4]))
     }
-    fn grinding(&mut self, input: [Wire; 4]) {
+    fn grinding(&mut self, input: [Wire; 4], constants: &[u64]) -> Result<(), RvmError> {
         let mut s = [0; 8];
         s[..4].copy_from_slice(&input);
         s = self.mix8(s);
-        let mut keys = Poseidon2_8::RC.iter();
+        let mut keys = constants.iter();
         for round in 0..30 {
             let partial = (4..26).contains(&round);
             for v in s.iter_mut().take(if partial { 1 } else { 8 }) {
-                let c = self.constant(keys.next().copied().unwrap_or_default());
+                let c = self.constant(*keys.next().ok_or(RvmError::Encoding)?);
                 let x = self.base(*v, 1, c);
                 let square = self.base(x, x, 0);
                 let cube = self.base(square, x, 0);
@@ -136,7 +136,11 @@ impl Builder {
                 s = self.mix8(s);
             }
         }
+        if keys.next().is_some() {
+            return Err(RvmError::Encoding);
+        }
         self.bits(s[0], 42);
+        Ok(())
     }
 
     fn transcript(
@@ -146,7 +150,7 @@ impl Builder {
         evals: &[Ext],
         terminal: &[Ext],
         nonce: Wire,
-    ) -> ([Ext; 11], Vec<Wire>) {
+    ) -> Result<([Ext; 11], Vec<Wire>), RvmError> {
         let mut c = [ZERO; 11];
         let pub_hash = self.hash(publics);
         let prefix = [roots[0], pub_hash, roots[1]];
@@ -173,7 +177,7 @@ impl Builder {
         }
         let [x, y, z] = c[10];
         let seed = [x, y, z, nonce];
-        self.grinding(seed);
+        self.grinding(seed, Poseidon2_8::RC)?;
         let first = self.absorb([0; 4], &seed);
         let second = self.absorb(head(&first), &[]);
         let mut bits = Vec::new();
@@ -185,7 +189,7 @@ impl Builder {
             bits.extend_from_slice(&self.bits(w, 64)[..63]);
         }
         bits.truncate(20 * QUERIES);
-        (c, bits)
+        Ok((c, bits))
     }
 
     fn quotient(&mut self, publics: &[Wire], c: &[Ext; 11], evals: &[Ext]) {
@@ -199,10 +203,10 @@ impl Builder {
         regs.extend(publics.iter().map(|&x| [x, 0, 0]));
         regs.extend_from_slice(c);
         regs.push(inv);
-        for &raw in include_bytes!("../constants.bin").as_chunks::<8>().0 {
+        for &raw in tables::CONSTANTS.as_chunks::<8>().0 {
             regs.push([self.constant(u64::from_le_bytes(raw)), 0, 0]);
         }
-        for &[dst, op, a, b, d, e] in include_bytes!("../quotient.bin").as_chunks::<6>().0 {
+        for &[dst, op, a, b, d, e] in tables::CODE.as_chunks::<6>().0 {
             let x = regs[usize::from(u16::from_le_bytes([a, b]))];
             let y = regs[usize::from(u16::from_le_bytes([d, e]))];
             regs[usize::from(dst)] = match op {
@@ -245,7 +249,7 @@ impl Builder {
         powers: &[Ext],
     ) -> Ext {
         let x = [self.domain(20, bits, false), 0, 0];
-        let map = include_bytes!("../openings.bin");
+        let map = tables::OPENINGS;
         let mut refs = map[5..].as_chunks::<4>().0.iter().zip(evals);
         let mut fri = ZERO;
         for (i, &count) in map[..5].iter().enumerate() {
@@ -339,6 +343,7 @@ impl Builder {
     }
 
     pub(super) fn run(&mut self, rom: [u64; 4], words: &[u64]) -> Result<Digest, RvmError> {
+        tables::validate(tables::CODE, tables::CONSTANTS, tables::OPENINGS)?;
         let mut input = &words[7..words.len() - 5];
         let outputs = self.wires(take(&mut input, 64));
         for &word in &outputs {
@@ -354,7 +359,7 @@ impl Builder {
         }
         let evals = self.wires(take(&mut input, 390));
         let evals = evals.as_chunks::<3>().0;
-        let mut trees: Vec<_> = [47, 48, 12, 21]
+        let mut trees: Vec<_> = tables::WIDTHS
             .map(|w| Tree::parse(&mut input, w, 20))
             .into();
         for root in &mut roots[4..] {
@@ -369,7 +374,7 @@ impl Builder {
             return Err(RvmError::Encoding);
         };
         let nonce = self.wire(Fp::from_u64(nonce));
-        let (c, bits) = self.transcript(&publics, &roots, evals, terminal, nonce);
+        let (c, bits) = self.transcript(&publics, &roots, evals, terminal, nonce)?;
         self.quotient(&publics, &c, evals);
         let values: Vec<_> = trees
             .iter()
@@ -390,5 +395,22 @@ impl Builder {
         let mut message = alloc::vec![self.constant(crate::OUTPUT_DOMAIN)];
         message.extend(outputs);
         Ok(self.hash(&message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Builder, Poseidon2_8, Poseidon2Constants, RvmError};
+
+    #[test]
+    fn missing_grinding_round_constant() {
+        let mut builder = Builder::default();
+        builder.constant(0);
+        builder.constant(1);
+        let keys = Poseidon2_8::RC;
+        assert_eq!(
+            builder.grinding([0; 4], &keys[..keys.len() - 1]),
+            Err(RvmError::Encoding)
+        );
     }
 }

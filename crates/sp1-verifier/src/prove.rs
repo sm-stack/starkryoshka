@@ -353,7 +353,7 @@ mod tests {
     use super::{Execution, HEIGHT, sums, tables};
     use crate::{
         PROGRAM, Shrink,
-        row::{MAX_HI, field, physical},
+        row::{MAX_HI, MIX, MUL, PART, QUARTIC, field, limb, physical},
     };
     use starkryoshka_field::{Ef, Fp};
     use starkryoshka_rvm::{
@@ -369,6 +369,49 @@ mod tests {
             gamma: Ef::from_u64(79),
         }
     }
+    fn reject_mutations(open: &Openings, op: usize, r: &Relation) {
+        let reject = |table: usize, col: usize| {
+            let mut altered = *open;
+            altered[table][col] += Ef::ONE;
+            assert_ne!(
+                Shrink.evaluate(&mut Native, &altered, r),
+                Ef::ZERO,
+                "op {op}, table {table}, column {col}"
+            );
+        };
+        let witness = |index| {
+            let col = physical(index);
+            reject(1 + col / 64, col % 64);
+        };
+        reject(3, 3); // late-2 fraction
+        witness(127); // late-1 range multiplicity
+        let mut altered = *open;
+        altered[1][physical(36)] = Ef::ONE;
+        altered[1][physical(37)] = Ef::from_base(field(MAX_HI));
+        assert_ne!(Shrink.evaluate(&mut Native, &altered, r), Ef::ZERO);
+        if op > 0 {
+            // The last partial matrix uses the previous eight lanes at 26..34.
+            witness(if op == PART + 9 { 26 } else { 0 });
+        }
+        if matches!(op, MUL | QUARTIC | MIX | PART) {
+            witness(36); // low remainder
+            witness(37); // high remainder
+            witness(limb(0, op == MIX)); // quotient low limb
+            if op == PART {
+                witness(limb(1, false)); // high quotient
+                witness(limb(3, false)); // signed carry
+            }
+        }
+        if op == MUL {
+            reject(0, 24); // signed fan-out of the first operand
+            witness(limb(1, false)); // high quotient limb
+        }
+        if op == MIX {
+            witness(limb(1, true)); // intermediate square, low
+            witness(limb(2, true)); // intermediate square, high
+        }
+    }
+
     #[test]
     #[cfg_attr(debug_assertions, ignore = "full n26 tables, run in release")]
     fn all_rows() -> Result<(), RvmError> {
@@ -421,22 +464,7 @@ mod tests {
             );
             if !seen[op] {
                 seen[op] = true;
-                let mut altered = open;
-                altered[3][3] += Ef::ONE;
-                assert_ne!(Shrink.evaluate(&mut Native, &altered, &r), Ef::ZERO);
-                let mut altered = open;
-                altered[1][physical(36)] = Ef::ONE;
-                altered[1][physical(37)] = Ef::from_base(field(MAX_HI));
-                assert_ne!(Shrink.evaluate(&mut Native, &altered, &r), Ef::ZERO);
-                if op > 0 {
-                    let mut altered = open;
-                    altered[1][usize::from(op == 25)] += Ef::ONE;
-                    assert_ne!(
-                        Shrink.evaluate(&mut Native, &altered, &r),
-                        Ef::ZERO,
-                        "op {op}"
-                    );
-                }
+                reject_mutations(&open, op, &r);
             }
         }
         assert!(seen.iter().all(|&s| s));

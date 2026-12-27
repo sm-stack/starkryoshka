@@ -15,6 +15,7 @@ use starkryoshka_transcript::poseidon2::encode;
 use zisk_verifier::VADCOP_FINAL_VK_POSEIDON2;
 
 mod protocol;
+mod tables;
 const HEIGHT: usize = 1 << 16;
 type Wire = usize;
 type Ext = [Wire; 3];
@@ -343,23 +344,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_row_and_independent_mutations() -> Result<(), RvmError> {
-        let proof = include_bytes!("../fixtures/poseidon2_leaf.bin");
-        let rom = [
-            7_446_428_795_450_488_681,
-            14_079_471_120_546_152_230,
-            10_336_116_091_114_721_665,
-            560_677_452_129_968_275,
-        ];
-        let execution = Execution::new(rom, proof)?;
+    const PROOF: &[u8] = include_bytes!("../fixtures/poseidon2_leaf.bin");
+    const ROM: [u64; 4] = [
+        7_446_428_795_450_488_681,
+        14_079_471_120_546_152_230,
+        10_336_116_091_114_721_665,
+        560_677_452_129_968_275,
+    ];
+
+    fn relation(execution: &Execution) -> Result<Relation, RvmError> {
         let mut public = [Ef::ZERO; 9];
         public[5..].copy_from_slice(
             &decode(&execution.hash)
                 .ok_or(RvmError::Encoding)?
                 .map(Ef::from_base),
         );
-        let relation = Relation {
+        Ok(Relation {
             point: Point {
                 early: Early {
                     bus: bus(),
@@ -372,26 +372,82 @@ mod tests {
             bus: bus(),
             alpha: Ef([Fp::ONE, Fp::TWO, Fp::ONE]),
             public,
+        })
+    }
+
+    fn openings(execution: &Execution, first: &[Fp], i: usize) -> Openings {
+        let open = |table: &[Fp]| {
+            core::array::from_fn(|j| {
+                let r = i + j / 64;
+                if r == HEIGHT {
+                    Ef::ZERO
+                } else {
+                    Ef::from_base(table[j % 64 * HEIGHT + r])
+                }
+            })
         };
+        [
+            open(&execution.fixed),
+            open(&execution.main),
+            open(first),
+            [Ef::ZERO; 84],
+        ]
+    }
+
+    #[test]
+    fn mutated_leaf_fails_the_circuit_without_the_native_oracle() -> Result<(), RvmError> {
+        const ROOT: usize = 7 + 64;
+        const EVAL: usize = ROOT + 3 * 4;
+        const LEAF: usize = EVAL + 130 * 3;
+        const SIBLING: usize = LEAF + 54 * 47;
+        const CAP: usize = SIBLING + 54 * 8 * 12;
+        const FRI_LEAF: usize = LEAF + 54 * (47 + 48 + 12 + 21 + 4 * 8 * 12) + 4 * 64 + 4 * 4;
+        const NONCE: usize = crate::SIZE / 8 - 6;
+        let mut words = crate::decode(PROOF).map_err(|_| RvmError::Encoding)?;
+        let valid = Execution::compile(ROM, &words, false)?;
+        let relation = relation(&valid)?;
+        for (name, index) in [
+            ("root", ROOT),
+            ("evaluation", EVAL),
+            ("leaf", LEAF),
+            ("sibling", SIBLING),
+            ("cap", CAP),
+            ("FRI leaf", FRI_LEAF),
+            ("terminal", NONCE - 96),
+            ("nonce", NONCE),
+            ("output", 7),
+        ] {
+            words[index] ^= 1;
+            // Exercise the same gates without passing through verify_saved_words.
+            // Keep the rejected trace for AIR evaluation with fresh lookup sums.
+            let mut b = Builder::default();
+            b.constant(0);
+            b.constant(1);
+            let hash = b.run(ROM, &words)?;
+            b.row(PUBLIC, &hash);
+            assert!(b.failed, "builder accepted {name}");
+            b.failed = false;
+            let invalid = b.finish(hash, ROM)?;
+            assert!(invalid.fixed == valid.fixed, "changed wiring for {name}");
+            let first = invalid.first(&relation.point)?;
+            assert!(
+                (0..HEIGHT).any(|i| {
+                    Vadcop.evaluate(&mut Native, &openings(&invalid, &first, i), &relation)
+                        != Ef::ZERO
+                }),
+                "AIR accepted {name}"
+            );
+            words[index] ^= 1;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_row_and_independent_mutations() -> Result<(), RvmError> {
+        let execution = Execution::new(ROM, PROOF)?;
+        let relation = relation(&execution)?;
         let first = execution.first(&relation.point)?;
-        let row = |i: usize| -> Openings {
-            let open = |table: &[Fp]| {
-                core::array::from_fn(|j| {
-                    let r = i + j / 64;
-                    if r == HEIGHT {
-                        Ef::ZERO
-                    } else {
-                        Ef::from_base(table[j % 64 * HEIGHT + r])
-                    }
-                })
-            };
-            [
-                open(&execution.fixed),
-                open(&execution.main),
-                open(&first),
-                [Ef::ZERO; 84],
-            ]
-        };
+        let row = |i| openings(&execution, &first, i);
         for i in 0..HEIGHT {
             assert_eq!(
                 Vadcop.evaluate(&mut Native, &row(i), &relation),

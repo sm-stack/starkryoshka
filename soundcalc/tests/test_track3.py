@@ -1,5 +1,7 @@
 """Admission of the ZisK adapter is independent of upstream execution security."""
 from fractions import Fraction
+from pathlib import Path
+from runpy import run_path
 
 import pytest
 
@@ -11,6 +13,17 @@ from soundcalc_wrapper.profiles import LIMIT
 def test_chain():
     terms = track3.air_terms()
     assert all(isinstance(x, Fraction) and x > 0 for x in terms.values())
+    assert track3.N22.log_degree == 22
+    assert track3.N22.log_inv_rate == 4
+    assert track3.N22.explicit_m == 6
+    assert track3.N22.folding_factors == [4, 4, 4, 4]
+    assert track3.N22.domain_shrink == [2, 2, 2, 1]
+    assert track3.N22.num_queries == [58, 39, 30, 24]
+    assert track3.N22.grinding_bits_queries == [24, 24, 22, 20]
+    config = track3.N22.config()
+    assert config.num_ood_samples == [1, 1, 1]
+    assert config.grinding_bits_ood == [0, 0, 0]
+    assert config.grinding_bits_folding == [[0] * 4] * 4
     assert sum(track3.ROWS) == 44874
     layers = track3.compose()
     assert len(layers) == 5
@@ -38,3 +51,17 @@ def test_exact_threshold(monkeypatch):
                 track3.compose()
         else:
             assert sum(track3.compose().values()) == total
+
+
+def test_pinned_pil_tables():
+    exporter = run_path(str(Path(__file__).resolve().parents[2] / "scripts/zisk_air.py"))
+    tables = {name: (exporter["TABLES"] / name).read_bytes() for name in exporter["PINS"]}
+    exporter["check_pins"](tables)
+    for name, data in tables.items():
+        with pytest.raises(ValueError, match="SHA-256"):
+            exporter["check_pins"]({**tables, name: bytes([data[0] ^ 1]) + data[1:]})
+    register = exporter["register"]
+    assert register("zi[0]") == 255
+    for operand in ("zi[1]", "tmp_3[45]", "evals[130]", "_publics[69]", "challenges[11]"):
+        with pytest.raises(ValueError, match="bounds"):
+            register(operand)

@@ -3,8 +3,7 @@
 use super::{
     Air, Batch, Coins, Commitment, DEGREE, Digest, Early, Ef, Fp, Key, Lookup, Openings, Point,
     PublicInputs, QUOTIENT, Relation, Result, RvmError, StageA, StageATranscript, batch, begin,
-    bind_quotient, continuation, encode, finish, horner, main_coins, schedule, second_bus,
-    sumcheck_round,
+    bind_quotient, continuation, encode, finish, horner, main_coins, second_bus, sumcheck_round,
 };
 use crate::{
     air::Native,
@@ -46,7 +45,7 @@ pub trait Prover {
 /// Rejects a table of the wrong size.
 pub fn fixed_commitment(air: &impl Air, fixed: &[Fp]) -> Result<Commitment> {
     let tree =
-        Committed::<StageA>::commit_setup(schedule(air), fixed).map_err(|_| RvmError::Whir)?;
+        Committed::<StageA>::commit_setup(air.schedule(), fixed).map_err(|_| RvmError::Whir)?;
     Ok((tree.root(), fixed[0]))
 }
 
@@ -83,7 +82,7 @@ fn zerocheck(
     relation: &Relation,
 ) -> Result<(Vec<Ef>, Openings)> {
     const LAZY: usize = 4;
-    let height = schedule(air).log_degree as usize - 6;
+    let height = air.schedule().log_degree as usize - 6;
     let mut target = vec![Ef::ZERO; height];
     t.challenge_fields(b"row", 0, &mut target)?;
     let mut point = Vec::with_capacity(height);
@@ -200,7 +199,7 @@ pub(super) fn run(
     witness: &impl Prover,
     quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
 ) -> Result<Vec<u8>> {
-    let policy = schedule(air);
+    let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
     let base = witness.base()?;

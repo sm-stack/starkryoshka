@@ -29,6 +29,20 @@ on this Mac. All five wrapper proofs were generated here.
 | poseidon2_program_vk.json | `5c694df7600516a0a39b0d6fbd76329c2b4e0d0b6909f0884b8dfc42d242570c` |
 | src/poseidon2/vadcop_final.rs | `e7858ae18cce50e198819c4d892c29e3719e31e9afe72f7f725e1305903c9dd9` |
 
+The generator verifies register banks before flattening addresses,
+including the sole `zi[0]` register, and checks all five FRI groups
+and their 130 references. Rust validates instruction destinations,
+source initialization, canonical constants and leaf slices before
+building a trace. Missing grinding constants return an encoding error.
+The circuit tests change each proof region without the native oracle,
+rebuild the lookup witness and require a nonzero AIR residual.
+
+| Fixed table | SHA-256 |
+|---|---|
+| `constants.bin` | `8d24a2d89a675e5d555fdaa0a6f7235e5ad6c30d4566f84ec380a94e2cfef64e` |
+| `quotient.bin` | `179c85d80eebc797f770191d436a861d975fa0d7df615d55654f88567f03e76a` |
+| `openings.bin` | `d1e517e12c6672786045a9e658d4f2a7d1243471a8693f1cc4e5bdc49925abc5` |
+
 To refresh or compare the upstream inputs, run from this repository.
 
 ```sh
@@ -42,6 +56,7 @@ do
 done
 curl -fsSL "$url/src/poseidon2/vadcop_final.rs" -o .context/tmp/vadcop_final.rs
 "$guard" 3.5 python3 scripts/zisk_air.py .context/tmp/vadcop_final.rs
+"$guard" 3.5 python3 scripts/zisk_air.py --check
 ```
 
 ## Protocol and circuit
@@ -145,11 +160,28 @@ The runner checks the deployed code against the pinned bundle in an
 isolated scratch tree. It requires `InvalidProof()` for a registered
 wrong key, a changed output hash, four changed proof positions, replay
 under another guest and identical chain parameters registered under the
-wrong VM. ID 1 in the Track 3 run was a rejection control only. The
-unchanged manifest has SHA-256
+wrong VM. The original Track 3 run used ID 1 only as a rejection
+control. The [three-route replay](track4-sp1.md#measured-chain)
+registered SP1 v2, ZisK and leanVM together and repeated all cross-ID
+checks on that deployment. The unchanged manifest has SHA-256
 `f73b01abacd8844a55b9ca7cd611ed5a4f7824bb0c9b26ea25cda2849d8eb262`.
 
 ## Soundness scope
+
+The roughly 128.89-bit I-4 figures cover the **wrapper only**. Each
+route inherits its inner zkVM security as-is. None of these figures
+certifies 128-bit end-to-end execution security.
+
+| ID | VM | I-4 wrapper bits | Inner execution security |
+|---:|---|---:|---|
+| 0 | ZisK | 128.896643 | 123.764230 bits for a single conditional query and work event. Full bound unestablished. |
+| 1 | SP1 | 128.892033 | 100-bit upstream target. 99.890801 bits for a single conditional query and work event. Full bound unestablished. |
+| 3 | leanVM Case A | 128.888265 | 119.397250 bits under the conditional execution model. |
+
+**Production `addChain(1, …)` requires an explicit governance exception**
+accepting SP1's inner security for the proposed chain. The I-4 wrapper
+threshold still applies. A successful local Osaka replay grants no
+production approval.
 
 The [calculator](../soundcalc/soundcalc_wrapper/track3.py) uses exact
 fractions throughout. Both dual WHIR openings use explicit JBR bounds

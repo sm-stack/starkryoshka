@@ -5,7 +5,7 @@ use starkryoshka_adapter_common::ZkVmId;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::{
     air::Arith,
-    proof::late::{Air, Openings, Relation},
+    proof::late::{Air, N22, Openings, Relation, Schedule},
 };
 
 /// PIL2 Poseidon2 `vadcop_final` leaf at `ZisK` 1.4.0-alpha.
@@ -147,6 +147,9 @@ impl Air for Vadcop {
 
     fn zkvm_id(&self) -> ZkVmId {
         ZkVmId::Zisk
+    }
+    fn schedule(&self) -> Schedule {
+        N22
     }
     fn shape(&self) -> Self::Shape {
         b"zisk/85d48027/poseidon2/vadcop_final/leaf-u32/v1"

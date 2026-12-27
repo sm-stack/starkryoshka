@@ -27,3 +27,5 @@ required-features = ["prover"]
 
 [dev-dependencies]
 hex-literal.workspace = true
+hex = "0.4"
+serde_json = "1"
