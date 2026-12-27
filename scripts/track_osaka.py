@@ -139,9 +139,11 @@ def measure(node, contracts, routes):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else vm.ROOT / "crates/zisk-verifier/fixtures"
+    sp1 = Path(sys.argv[2]) if len(sys.argv) > 2 else vm.ROOT / "crates/sp1-verifier/fixtures"
     cases = [
         route(3, vm.BASE / "case_a.json", (vm.PROOFS / "case_a.bin").read_bytes()),
         route(0, folder / "zisk.json", (folder / "zisk.bin").read_bytes()),
+        route(1, sp1 / "sp1.json", (sp1 / "sp1.bin").read_bytes()),
     ]
     with TemporaryDirectory(dir=vm.TMP) as work:
         built = stage(Path(work))

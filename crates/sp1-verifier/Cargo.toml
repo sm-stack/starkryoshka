@@ -1,0 +1,27 @@
+[package]
+name = "starkryoshka-sp1-verifier"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+prover = ["starkryoshka-rvm/prover", "dep:starkryoshka-stage-b-core-pcs"]
+
+[dependencies]
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+starkryoshka-field.workspace = true
+starkryoshka-adapter-common.workspace = true
+starkryoshka-transcript.workspace = true
+starkryoshka-rvm.workspace = true
+starkryoshka-stage-b-core-pcs = { path = "../stage-b-core-pcs", optional = true, features = ["prover"] }
+
+[dev-dependencies]
+hex-literal.workspace = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "sp1"
+required-features = ["prover"]

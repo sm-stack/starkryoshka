@@ -419,6 +419,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-sp1-verifier"
+version = "0.1.0"
+dependencies = [
+ "hex-literal",
+ "miniz_oxide",
+ "starkryoshka-adapter-common",
+ "starkryoshka-field",
+ "starkryoshka-rvm",
+ "starkryoshka-stage-b-core-pcs",
+ "starkryoshka-transcript",
+]
+
+[[package]]
 name = "starkryoshka-stage-b-core-pcs"
 version = "0.1.0"
 dependencies = [

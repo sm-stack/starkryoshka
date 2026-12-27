@@ -15,6 +15,7 @@ members = [
     "crates/adapters/common",
     "crates/leanvm-verifier",
     "crates/zisk-verifier",
+    "crates/sp1-verifier",
     "crates/cli",
 ]
 
