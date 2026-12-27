@@ -11,6 +11,9 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 
+#[cfg(all(test, feature = "test-vectors"))]
+pub(in crate::leanvm) mod replay;
+
 fn field(value: i32) -> Fp {
     let magnitude = Fp::from_u64(u64::from(value.unsigned_abs()));
     if value < 0 { -magnitude } else { magnitude }
@@ -70,6 +73,40 @@ impl Arithmetic {
             carry: Ef::ZERO,
         }
     }
+    fn first_row(
+        &mut self,
+        table: &mut [Fp],
+        r: usize,
+        f: &[Ef; 84],
+        m: &[Ef; 84],
+        point: &Point,
+    ) -> Result<Ef> {
+        let bus = &point.early.bus;
+        if f[WIRE] == Ef::ONE {
+            self.instruction(table, r, f);
+            return Ok(Ef::ZERO);
+        }
+        if f[SOURCE] == Ef::ONE || f[NODE] == Ef::ONE {
+            self.accumulate(table, r, f, m, point);
+        }
+        if f[CANON] == Ef::ONE {
+            let hi = (32..64)
+                .rev()
+                .fold(Fp::ZERO, |v, i| v * Fp::TWO + m[i].0[0]);
+            table[slot(r, 60)] = (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
+        }
+        let mut native = Native;
+        let ctx = RefCell::new(&mut native);
+        let x = |v| X(&ctx, v);
+        let terms = main_terms(
+            &f.map(x),
+            &m.map(x),
+            x(bus.powers[1]),
+            x(bus.powers[192]),
+            x(bus.gamma),
+        );
+        pairs(table, r, 15, terms.map(|(num, den)| (num.1, den.1)))
+    }
     fn instruction(&mut self, late: &mut [Fp], r: usize, f: &[Ef; 84]) {
         for j in 0..4 {
             let at = 3 * j;
@@ -115,17 +152,58 @@ impl Arithmetic {
     }
 }
 
+fn second_row(
+    table: &mut [Fp],
+    r: usize,
+    [fixed, main]: &Base,
+    point: &Point,
+    first: &[Fp],
+    bus: &Lookup,
+) -> Result<Ef> {
+    if fixed[slot(r, WIRE)] == Fp::ZERO && fixed[slot(r, END)] == Fp::ZERO {
+        return Ok(Ef::ZERO);
+    }
+    let mut native = Native;
+    let ctx = RefCell::new(&mut native);
+    let x = |v| X(&ctx, v);
+    let f = row(fixed, r).map(x);
+    let m = row(main, r).map(x);
+    let l = row(first, r).map(x);
+    let output = parts(&f, &m, x(point.z), x(point.w))[0];
+    let node = Node {
+        output: output + x(load(first, r, 9)),
+        carry: x(Ef::ZERO),
+        weight: x(load(first, r, 6)),
+    };
+    let terms = late_terms(
+        &f,
+        &l,
+        &node,
+        x(bus.powers[1]),
+        x(bus.powers[192]),
+        x(bus.gamma),
+    );
+    pairs(table, r, 3, terms.map(|(num, den)| (num.1, den.1)))
+}
+
 impl Execution {
     pub(in crate::leanvm) fn first_with(
+        &self,
+        base: &Base,
+        count: usize,
+        point: &Point,
+    ) -> Result<Columns> {
+        Ok(self.first_trace(base, count, point)?.0)
+    }
+    fn first_trace(
         &self,
         [fixed, main]: &Base,
         count: usize,
         point: &Point,
-    ) -> Result<Columns> {
+    ) -> Result<(Columns, Arithmetic)> {
         let mut table = vec![Fp::ZERO; SIZE];
         let mut sum = Ef::ZERO;
         let mut acc = Arithmetic::new(point);
-        let bus = &point.early.bus;
         for r in 0..count {
             let f = row(fixed, r);
             let m = row(main, r);
@@ -133,38 +211,15 @@ impl Execution {
                 store(&mut table, r, 3, acc.sum);
             }
             store(&mut table, r, 0, sum);
-            if f[WIRE] == Ef::ONE {
-                acc.instruction(&mut table, r, &f);
-                continue;
-            }
-            if f[SOURCE] == Ef::ONE || f[NODE] == Ef::ONE {
-                acc.accumulate(&mut table, r, &f, &m, point);
-            }
-            if f[CANON] == Ef::ONE {
-                let hi = (32..64)
-                    .rev()
-                    .fold(Fp::ZERO, |v, i| v * Fp::TWO + m[i].0[0]);
-                table[slot(r, 60)] = (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
-            }
-            let mut native = Native;
-            let ctx = RefCell::new(&mut native);
-            let x = |v| X(&ctx, v);
-            let terms = main_terms(
-                &f.map(x),
-                &m.map(x),
-                x(bus.powers[1]),
-                x(bus.powers[192]),
-                x(bus.gamma),
-            );
-            sum += pairs(&mut table, r, 15, terms.map(|(num, den)| (num.1, den.1)))?;
+            sum += acc.first_row(&mut table, r, &f, &m, point)?;
         }
         if sum != Ef::ZERO || acc.sum != Ef::ZERO || acc.values.len() != self.w.cells.len() {
             return Err(RvmError::Relation);
         }
-        Ok(table)
+        Ok((table, acc))
     }
     pub(in crate::leanvm) fn second_with(
-        [fixed, main]: &Base,
+        base: &Base,
         count: usize,
         point: &Point,
         first: &[Fp],
@@ -174,30 +229,7 @@ impl Execution {
         let mut sum = Ef::ZERO;
         for r in 0..count {
             store(&mut table, r, 0, sum);
-            if fixed[slot(r, WIRE)] == Fp::ZERO && fixed[slot(r, END)] == Fp::ZERO {
-                continue;
-            }
-            let mut native = Native;
-            let ctx = RefCell::new(&mut native);
-            let x = |v| X(&ctx, v);
-            let f = row(fixed, r).map(x);
-            let m = row(main, r).map(x);
-            let l = row(first, r).map(x);
-            let output = parts(&f, &m, x(point.z), x(point.w))[0];
-            let node = Node {
-                output: output + x(load(first, r, 9)),
-                carry: x(Ef::ZERO),
-                weight: x(load(first, r, 6)),
-            };
-            let terms = late_terms(
-                &f,
-                &l,
-                &node,
-                x(bus.powers[1]),
-                x(bus.powers[192]),
-                x(bus.gamma),
-            );
-            sum += pairs(&mut table, r, 3, terms.map(|(num, den)| (num.1, den.1)))?;
+            sum += second_row(&mut table, r, base, point, first, bus)?;
         }
         if sum != Ef::ZERO {
             return Err(RvmError::Relation);

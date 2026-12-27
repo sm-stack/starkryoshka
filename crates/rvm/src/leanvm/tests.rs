@@ -245,6 +245,69 @@ fn oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "256 re-witnessed n26 negatives, run in release"
+)]
+fn rewitnessed_oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+    use alloc::vec::Vec;
+    use starkryoshka_leanvm_verifier::{VerifierError, verify_aggregate, witness::Input};
+    let guest = vectors::guest()?;
+    let claims = vectors::claims().ok_or("claims")?;
+    verify_aggregate(&guest, &claims, vectors::PROOF)?;
+    let mut exec = execution()?;
+    let mut rel = relation(&exec)?;
+    let mut replay = build::prover::replay::Replay::new(&exec, &rel)?;
+
+    // The execution's last level opens 18 rows of 16 extension elements.
+    // Leaves come from the back cursor, outside the absorbed transcript.
+    // Match complete rows to the transport before changing any field.
+    let mut leaves = exec
+        .w
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.input == Some(Input::Leaf));
+    let mut cases = Vec::new();
+    for (i, path) in exec.w.paths.iter().take(129).enumerate() {
+        let image: Vec<_> = path.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let width = if i < 56 { 1 } else { 3 };
+        let cells = leaves.by_ref().take(path.words.len() / width);
+        if i < 56 + 32 + 23 {
+            assert_eq!(cells.count(), path.words.len() / width);
+            continue;
+        }
+        let mut offsets = vectors::PROOF
+            .windows(image.len())
+            .enumerate()
+            .filter(|(_, bytes)| *bytes == image);
+        let (start, _) = offsets.next().ok_or("missing leaf")?;
+        assert!(offsets.next().is_none());
+        for (j, (id, c)) in cells.enumerate() {
+            assert_eq!(c.word, path.words[3 * j..3 * j + 3]);
+            cases.push((id, start + 24 * j));
+        }
+    }
+    assert_eq!(cases.len(), 18 * 16);
+    let mut proof = vectors::PROOF.to_vec();
+    for (i, &(id, start)) in cases.iter().take(256).enumerate() {
+        let bit = (i * 73 + 17) % 192;
+        proof[start + bit / 8] ^= 1 << (bit % 8);
+        let oracle = verify_aggregate(&guest, &claims, &proof);
+        assert_eq!(oracle, Err(VerifierError::MerkleRootMismatch));
+        exec.w.cells[id].word[bit / 64] ^= 1 << (bit % 64);
+        let failures = replay.scan(&mut exec, &mut rel, i == 0)?;
+        assert_eq!(failures == [0; 3], oracle.is_ok(), "mutation {i}");
+        // The false folded equality and the recomputed path's root fail.
+        // No stale arithmetic, bus, range or other hash constraint fails.
+        assert_eq!(failures, [1, 1, 0], "mutation {i}");
+        proof[start + bit / 8] ^= 1 << (bit % 8);
+        exec.w.cells[id].word[bit / 64] ^= 1 << (bit % 64);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "generate the full n26 opening and trusted wiring for the production pipeline"]
 fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     use crate::proof::late::{Prover, fixed_commitment, prove, verify};

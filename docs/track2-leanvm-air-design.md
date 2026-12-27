@@ -316,6 +316,21 @@ source bit with the rest of the witness held fixed. It evaluates the
 affected AIR row directly, bypassing host admission. An additional 13
 changes exercise individual hash, arithmetic, lookup and public rows.
 
+`rewitnessed_oracle_parity` separately changes 256 different extension
+elements across 16 execution leaves at the last WHIR level. These bytes
+come from the back cursor and leave the absorbed messages unchanged.
+Each case checks the exact transport edit against the native oracle,
+re-lifts every dependent node and carry, updates all 443 Q* coefficients
+by weighted differences, and recompiles main, including paths and range
+multiplicities. Fixed must compare equal. The test reruns both late row
+builders wherever inputs changed and propagates prefix corrections through
+every intervening row. It checks the first mutation against a clean Q*
+and both complete late tables. The AIR scan covers affected rows, their
+predecessors and endpoints. In each skipped interval a constant change
+to a running sum cancels from its transition. Each case must fail exactly
+one folded equality and one path-root equality, with both buses balanced.
+The golden scan separately evaluates all 2^20 rows.
+
 ### Reproduction
 
 Run the two generation tests in order with a fresh, absolute
