@@ -1,0 +1,149 @@
+"""Exercise registered zkVM chains on one cold Osaka deployment in a scratch directory."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import vmless as vm
+from vmless import keccak, tx, word
+
+
+def stage(root):
+    """Keep Forge's generated sources, cache and out entirely outside the frozen packages."""
+    if sha256(vm.MANIFEST.read_bytes()).hexdigest() != (
+        "f73b01abacd8844a55b9ca7cd611ed5a4f7824bb0c9b26ea25cda2849d8eb262"
+    ):
+        raise ValueError("unexpected Stage B manifest")
+    vm.checked_inputs()
+    pkg = root / "tarn/stage-b-vmless"
+    for package, _ in vm.PARTS:
+        target = root / package.relative_to(vm.ROOT)
+        shutil.copytree(package / "src", target / "src")
+        shutil.copyfile(package / "Tarn.toml", target / "Tarn.toml")
+        if (package / ".tarn/out").exists():
+            shutil.copytree(package / ".tarn/out", target / ".tarn/out")
+    shutil.copytree(vm.PKG / "contracts/test", pkg / "contracts/test")
+    for rel in ("contracts/Dispatch.sol", "foundry.toml"):
+        shutil.copyfile(vm.PKG / rel, pkg / rel)
+    for source, files in (
+        (vm.SOURCE / "test/fixtures", ["registry.json"]),
+        (vm.BASE, ["case_a.json", *(f"{name}.statement" for name in vm.NAMES)]),
+        (vm.PROOFS, [f"{name}.bin" for name in vm.NAMES]),
+    ):
+        target = root / source.relative_to(vm.ROOT)
+        target.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            shutil.copyfile(source / name, target / name)
+    vm.PKG = pkg
+    vm.OPENING = pkg / "opening"
+    vm.PARTS = [(pkg, "StageBVmless"), (vm.OPENING, "VmlessOpening")]
+    if not all((p / ".tarn/out/bundle.json").exists() for p, _ in vm.PARTS):
+        vm.restore(vm.TMP / "stage-b-vmless-osaka.zip")
+    contracts = vm.checked_deployment()
+    subprocess.run(["forge", "test", "-j", "1", "-vv"], cwd=pkg, check=True)
+    return contracts
+
+
+ADD = keccak(b"addChain(uint8,bytes32[])")[:4]
+REGISTER = keccak(b"register(uint8,uint32,bytes32)")[:4]
+VERIFY = keccak(b"verifyFor(uint8,uint32,bytes32,bytes32,bytes)")[:4]
+INVALID = "0x" + keccak(b"InvalidProof()")[:4].hex()
+
+
+def flip(data, i=-1):
+    changed = bytearray(data)
+    changed[i] ^= 1
+    return bytes(changed)
+
+
+def call(header, digest, proof):
+    return VERIFY + header + digest + word(160) + word(len(proof)) + proof + bytes(-len(proof) % 32)
+
+
+def reject(node, registry, data):
+    request = {"from": node.sender, "to": registry, "gas": hex(2**24), "data": "0x" + data.hex()}
+    try:
+        node.rpc("eth_call", request, "latest")
+    except RuntimeError as error:
+        if error.args[0].get("data") == INVALID:
+            return
+        raise
+    raise RuntimeError("invalid proof accepted")
+
+
+def install(node, contracts):
+    vm.install(node, contracts)
+    dispatch = vm.artifact("Dispatch")
+    core, _ = tx(node, bytes.fromhex(dispatch["bytecode"]["object"][2:]))
+    code = bytes.fromhex(node.rpc("eth_getCode", core, "latest")[2:])
+    if code != bytes.fromhex(dispatch["deployedBytecode"]["object"][2:]):
+        raise ValueError("dispatcher runtime mismatch")
+    init = bytes.fromhex(vm.artifact("ProgramChainRegistry")["bytecode"]["object"][2:])
+    registry, _ = tx(node, init + word(int(node.sender, 16)) + word(int(core, 16)) + keccak(code))
+    return registry
+
+
+def route(vm_id, path, proof):
+    info = json.loads(path.read_text())
+    programs = b"".join(bytes.fromhex(p[2:]) for p in info["programs"])
+    key, digest, v = (bytes.fromhex(info[k][2:]) for k in ("vk", "pvh", "v"))
+    if len(programs) != 96 or not 0 < len(proof) < 40000:
+        raise ValueError("invalid chain or wire size")
+    return vm_id, programs, key, digest, v, proof
+
+
+def measure(node, contracts, routes):
+    registry = install(node, contracts)
+    headers = {}
+    receipts = {}
+    for vm_id, programs, key, _, v, _ in routes:
+        tx(node, ADD + word(vm_id) + word(64) + word(3) + programs, registry, word(0))
+        header = word(vm_id) + word(0) + key
+        tx(node, REGISTER + header, registry, v)
+        headers[vm_id] = header
+    for vm_id, _, _, digest, _, proof in routes:
+        header = headers[vm_id]
+        data = call(header, digest, proof)
+        _, gas = tx(node, data, registry, word(1))
+        tokens = 4 * len(data) - 3 * data.count(0)
+        intrinsic = 21000 + 4 * tokens
+        receipts[vm_id] = dict(registry=registry, proof=len(proof), calldata=len(data),
+                               intrinsic=intrinsic, execution=gas-intrinsic, receipt=gas)
+        print(vm_id, receipts[vm_id], flush=True)
+        tx(node, REGISTER + flip(header), registry)
+        reject(node, registry, call(flip(header), digest, proof))
+        reject(node, registry, call(header, flip(digest), proof))
+        for i in (0, 5040, len(proof)//2, -1):
+            reject(node, registry, call(header, digest, flip(proof, i)))
+        for other, foreign in headers.items():
+            if other != vm_id:
+                reject(node, registry, call(foreign, digest, proof))
+    # Hold program key, hash and proof fixed and change only the VM ID.
+    # These extra local entries are negative controls, never proof fixtures.
+    for vm_id, programs, key, digest, v, proof in routes:
+        for other in {0, 1, 3} - {vm_id}:
+            index = node.rpc("eth_call", {"to": registry, "data": "0x" + (
+                keccak(b"chainCount(uint8)")[:4] + word(other)).hex()}, "latest")
+            slot = bytes.fromhex(index[2:])
+            tx(node, ADD + word(other) + word(64) + word(3) + programs, registry, slot)
+            header = word(other) + slot + key
+            tx(node, REGISTER + header, registry, v)
+            reject(node, registry, call(header, digest, proof))
+    print("All registered-key, public hash, proof and cross-ID mutations reverted with InvalidProof")
+    (vm.TMP / "track-osaka.json").write_text(json.dumps(receipts, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    folder = Path(sys.argv[1]) if len(sys.argv) > 1 else vm.ROOT / "crates/zisk-verifier/fixtures"
+    cases = [
+        route(3, vm.BASE / "case_a.json", (vm.PROOFS / "case_a.bin").read_bytes()),
+        route(0, folder / "zisk.json", (folder / "zisk.bin").read_bytes()),
+    ]
+    with TemporaryDirectory(dir=vm.TMP) as work:
+        built = stage(Path(work))
+        with vm.osaka() as anvil:
+            measure(anvil, built, cases)

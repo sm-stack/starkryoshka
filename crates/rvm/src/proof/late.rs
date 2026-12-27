@@ -177,6 +177,10 @@ pub struct Relation<V = Ef> {
 /// Dedicated relation, fixed by the verifier. Each constraint has row
 /// degree at most eight and batch degree below 4096.
 pub trait Air {
+    /// Identifier fixed at circuit construction, checked by both verifiers.
+    fn zkvm_id(&self) -> ZkVmId {
+        ZkVmId::LeanVm
+    }
     /// Canonical, length-framed description of this relation and admitted shapes.
     type Shape: AsRef<[u8]>;
     /// Fixed shape and circuit version.
@@ -196,8 +200,6 @@ pub trait Air {
 }
 
 pub(crate) fn schedule(air: &impl Air) -> WhirParams<'static> {
-    #[cfg(not(test))]
-    let _ = air;
     #[cfg(test)]
     if air.small_test() {
         return WhirParams {
@@ -211,11 +213,22 @@ pub(crate) fn schedule(air: &impl Air) -> WhirParams<'static> {
             ..N26
         };
     }
-    N26
+    match air.zkvm_id() {
+        ZkVmId::Zisk => WhirParams {
+            log_degree: 22,
+            folding_factors: &[4; 4],
+            domain_shrink: &[2, 2, 2, 1],
+            num_queries: &[58, 39, 30, 24],
+            grinding_bits_queries: &[24, 24, 22, 20],
+            num_ood_samples: &[1; 3],
+            ..N26
+        },
+        _ => N26,
+    }
 }
 
 fn begin(air: &impl Air, key: &Key, public: PublicInputs) -> Result<StageATranscript> {
-    if public.zkvm_id != ZkVmId::LeanVm || public.program_vkey != key.vk(air)? {
+    if public.zkvm_id != air.zkvm_id() || public.program_vkey != key.vk(air)? {
         return Err(RvmError::Statement);
     }
     let mut t = StageATranscript::new([super::TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);

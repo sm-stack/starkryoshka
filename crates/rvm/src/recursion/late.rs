@@ -1,7 +1,7 @@
 //! I-7 bridge for the four-table protocol. The registered key is fixed
 //! when compiling the program. The public values hash varies per proof.
 use super::{
-    Arith, Circuit, DEGREE, Ef, MAIN_OPENINGS, ProofReader, PublicInputs, RvmError, Var, ZkVmId,
+    Arith, Circuit, DEGREE, Ef, MAIN_OPENINGS, ProofReader, PublicInputs, RvmError, Var,
     functional, horner, public_words, whir,
 };
 use crate::{
@@ -67,7 +67,7 @@ pub fn bridge(
 ) -> Result<(PublicInputs, Circuit), RvmError> {
     let program = key.program(air)?;
     let vk = key.vk(air)?;
-    if public.zkvm_id != ZkVmId::LeanVm || public.program_vkey != vk {
+    if public.zkvm_id != air.zkvm_id() || public.program_vkey != vk {
         return Err(RvmError::Statement);
     }
     let mut proof = if let Some(bytes) = bytes {
