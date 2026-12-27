@@ -144,6 +144,15 @@ zkVM ID and public-values hash pass through unchanged. The existing
 registry's chain formula therefore remains the interface for a future
 guest that reaches the same shrink relation.
 
+The [lowering test](../crates/rvm/src/fixed/build.rs) compiles the
+verifier for ZisK (0), SP1 (1) and leanVM (3) with the zero digest and
+16 reproducible pseudorandom shrink digests. For every combination it
+compares the block counts, all successor labels and the recomputed image,
+and checks the public row against the guest statement. Blank proof readers
+exercise circuit construction. The three measured proofs are leanVM
+fixtures and fail verification if relabelled as ZisK or SP1. Tracks 3
+and 4 still need their own adapters, admission checks and valid proofs.
+
 ### Exact layout
 
 The core has 8,192 rows by 64 base columns. Columns 0–19 also open on the
@@ -245,9 +254,18 @@ unchanged from B1. The outer zerocheck has 11 degree-eight rounds,
 64 current, 20 next and six offset-three openings.
 
 After binding the openings, the verifier draws delta and an independent
-group coin. Three consecutive base lanes represent one cubic field
-element in the fixed basis. This works because the table entries are
-base elements. The first polynomial has 90 openings, 24 statement and
+group coin. **Cubic pins rely on a base-field table.** In the fixed
+basis `(1, u, u²)`, equality of `a + bu + cu²` pins all three lanes
+because `a, b, c` are base-field elements. The same implication would
+fail for arbitrary extension-field lanes. The round-0 BEEP commitment
+uses base rows. In [the BEEP verifier](../crates/beep/src/verifier.rs),
+`Opened::read` authenticates `(1 << K0) * 8` bytes per round-0 leaf and
+`fold_base` parses each lane with `Reader::base`. The outer Tarn
+[opening](../tarn/stage-b-vmless/opening/src/Queries.lean) checks the
+same 32 canonical base lanes in `leaves0` and `foldRow`. Round 1 uses
+extension values after folding. The pins apply to the original table.
+
+The first polynomial has 90 openings, 24 statement and
 seed triples, 107 machine triples, 16 boundary lanes, one closing
 claim, one terminal AIR claim, 24 indices, 56 padding lanes and two
 leaf sums. The second has 223 GKR terms, including the initial zero
@@ -280,13 +298,27 @@ logarithms. It retains the first three Track 2 terms. Both BEEP layers
 use the existing arbitrary-interleaving list bounds on random domains,
 with the fold constants checked for their actual fold counts. The model
 uses zero list-decoding conjectures. It charges both domain errors twice.
+The [I-4 gate](l1-backbone-interface.md#i-4-security) checks each of
+the four chain layers against `2^-131`, Stage B against `2^-128`, and
+the five-layer union against `2 * union**2 <= LIMIT**2` with
+`LIMIT = 2^-128` (128.5 bits).
+Guest execution remains separate.
 
 The core charges 68 for constraint batching, 13 × 9 for the zerocheck
-and its initial row, 84 for opening batching, 72 × 4 + 9 × 3 for GKR,
-and a conservative `2 × 18 × 40 × 8192` for the signed lookup
-polynomials, all divided by the cubic field order. The lookup bound
-counts both poles of each pair and allows 16 cubic payload elements
-plus tag and position. The largest actual payload contains 12 elements.
+and its initial row, 84 for opening batching and 72 × 4 + 9 × 3 for GKR,
+all divided by the cubic field order.
+
+**The LogUp term `2*18*40*8192/|F|` includes the pole event.**
+There are at most `T = (2*16 + 8)*8192` denominator factors, counting
+both factors in every paired fraction and one for each packet slot.
+Each factor `gamma - t(beta)` has total degree at most 18. The bound
+allows 16 payload elements plus tag and position. For a fixed committed
+table and fixed beta, at most `T` values of gamma hit a pole. This costs
+at most `T/|F|`, covered by one `18*T/|F|` allowance. Away from poles,
+clearing denominators in a false signed multiset identity gives a
+nonzero polynomial of degree at most `18*T`. The other allowance
+covers its zero event. No extra pole term is needed.
+
 Stage B uses the existing 200 constraints and a separate allowance for
 the group coin. Both PCS instances add `(14 + 14) / |F|` for the
 terminal batch and seven rounds.
@@ -308,7 +340,7 @@ the inherited upstream assumptions including the bytecode opening.
 The wrapper figure excludes guest execution. It does not certify the
 implementation, hash security or a concrete Fiat–Shamir reduction.
 
-## Osaka screening model
+## Historical Osaka screening model
 
 Replaying the two existing optimized Case A bundles in Tarn's EVM
 runner gave 4,928,539 gas for B1 execution inside Main and 2,696,546
@@ -452,6 +484,18 @@ code hashes. The dispatcher Keccak-256 pin is
 The Solidity dispatcher, registry, composition of their calls and
 end-to-end proof-system soundness are outside this validation scope.
 No `BeepSoundness.lean` proof or separate kernel audit was run.
+
+### Freeze TODOs
+
+- **S-28** remains open. Instantiate the end-to-end `BeepSoundness.lean`
+  argument for both actual BEEP schedules, their folded terminals and
+  the composed fixed verifier. The 450 + 104 modules establish Tarn
+  translation correctness under satellite pins.
+- **S-31** is deferred to the next Tarn rebuild. Give `OPENING` a
+  distinct magic return word, have `Dispatch` check it and return the
+  registry's canonical success word `1`, then repeat translation
+  validation, refresh the pins and measure all routes again. The
+  current opening returns `1` and the dispatcher forwards that word.
 
 ## Rust results and exact calldata accounting
 
