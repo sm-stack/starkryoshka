@@ -334,6 +334,53 @@ terminal batch and seven rounds.
 | Upstream leanVM execution, conditional | 119.397250 |
 | Wrapper plus that execution bound | 119.395246 |
 
+### S-28 kernel check
+
+The [Lean package](../tarn/stage-b-vmless/soundness/BeepVmlessSoundness.lean)
+proves soundness of the **abstract interactive games**. From the repository
+root, run the following commands with the frozen dependencies cached.
+
+```sh
+guard="$PWD/.context/tmp/global_h.sh"
+(cd tarn/stage-b-vmless/soundness && "$guard" 3.5 lake build)
+"$guard" 3.5 .venv/bin/python -m pytest -q soundcalc/tests/test_vmless_lean.py
+```
+
+`BeepVmless.sound` counts accepting outcomes over both random domains and
+all verifier coins for an arbitrary causal prover with no valid trace.
+`core_n19` and `outer_n17` specialize this to the Poseidon2 and Keccak
+schedules. The proofs reuse the frozen kernel-checked Dual-LP covers at
+agreements 20,000 and 942 with list size 2⁹⁶. There is no list-decoding
+conjecture. The verifier samples with replacement and models work as a
+uniform draw per attempt. Each strategy fixes its 128 coefficients before
+the second work draw. The final batch has degree 14 and each of the
+seven closing messages fixes a quadratic before the next coin.
+
+`piop_bound` counts the independent group challenge after the openings.
+With no copy group in the core its unused random coordinate can be ignored.
+The bound reserves one field error beyond degree 83 in the core and,
+following soundcalc, one beyond the degree-320 plus group bound in Stage B.
+`factored_leaf` proves the separate dense-to-factored sum identity at
+`4q + l` for arbitrary lane values. This identity costs no probability.
+
+`composed` assumes the fixed verifier reduces a false acceptance to the
+stated lower-layer errors, the two BEEP games and the indicated nonzero
+polynomial events. It counts 72 quartic and nine cubic GKR events. For
+LogUp, take a nonzero coefficient in beta and then, away from its roots,
+the specialized numerator times the denominator in gamma. The latter
+includes the poles and has degree at most `2T ≤ 18T`. Both events receive
+the conservative `18T` budget. No independence between layers is needed.
+
+`exact_core`, `exact_outer`, `sharp` and `i4` check the rational totals,
+individual ceilings and squared union test. A pytest compares every
+fraction in `Pins.lean` to soundcalc, including all three AIR inputs.
+The AIR, bridge and shrink estimates are inputs to this proof. Deriving
+the abstract AIR and nonzero polynomials from the implementation, modeling
+the concrete hashes and refining the deployed bytecode to the game remain
+separate work. Tarn translation validation covers a different step.
+The printed axiom sets use only `propext`, `Classical.choice` and
+`Quot.sound`.
+
 These are interactive algebraic bounds under binding commitments, ideal
 transcripts, the prescribed work checks, the random-domain model and
 the inherited upstream assumptions including the bytecode opening.
