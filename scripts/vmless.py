@@ -1,7 +1,8 @@
 """VM-less fixture preparation, isolated Tarn build and Foundry Osaka measurement.
 
-Run each command under global_h.sh. This script never updates frozen bundles.
-Use the checkout in .context/tmp/tarn for both the CLI and the Lake library.
+Run each command under global_h.sh with Python 3.11+. Replay needs no Tarn
+checkout. Builds, profiling and translation validation use .context/tmp/tarn.
+The checked-in manifest is read-only, even when generating a new snapshot.
 """
 
 import hashlib
@@ -11,8 +12,10 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
+from zipfile import ZipFile
 
 from stage_b_rvm import PROXY, ROOT, TARN_REV, TARN_URL, bundle, keccak, runtime
 from tarn_osaka import Anvil, word
@@ -26,6 +29,64 @@ TARN = TMP / "tarn"
 OPENING = PKG / "opening"
 PARTS = [(PKG, "StageBVmless"), (OPENING, "VmlessOpening")]
 NAMES = ("production", "counter", "case_a")
+MANIFEST = PKG / "MANIFEST.json"
+
+
+def build_inputs():
+    sources = [PKG / "contracts/Dispatch.sol", PKG / "foundry.toml"]
+    for package, _ in PARTS:
+        config = package / "Tarn.toml"
+        if tomllib.loads(config.read_text())["tarn_rev"] != TARN_REV:
+            raise ValueError(f"wrong Tarn revision in {config}")
+        sources.append(config)
+        sources.extend((package / "src").glob("*.lean"))
+    profile = tomllib.loads((PKG / "foundry.toml").read_text())["profile"]["default"]
+    return {
+        "TARN_REV": TARN_REV,
+        "foundry": {k: profile[k] for k in ("solc", "optimizer", "optimizer_runs", "via_ir", "evm_version")},
+        # Hash the contents of shared modules through both package paths.
+        "sources_sha256": {
+            path.relative_to(PKG).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(sources)
+        },
+    }
+
+
+def check_pins(expected, actual, label):
+    different = expected.keys() ^ actual.keys()
+    different.update(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])
+    if different:
+        raise ValueError(f"{MANIFEST.name} mismatch ({label}): {', '.join(sorted(different))}")
+
+
+def checked_inputs():
+    expected = json.loads(MANIFEST.read_text())
+    pins = expected.pop("runtimes")
+    compiler = expected.pop("solc")
+    inputs = build_inputs()
+    check_pins(expected.pop("sources_sha256"), inputs.pop("sources_sha256"), "source SHA-256")
+    check_pins(expected, inputs, "build settings")
+    return pins, compiler
+
+
+def restore(archive):
+    """Stage only the two prebuilt Tarn outputs. Keep all repository inputs local."""
+    with ZipFile(archive) as z:
+        for package, name in PARTS:
+            out = package / ".tarn/out"
+            out.mkdir(parents=True, exist_ok=True)
+            files = {f"runtime/{name}/bundle.json"}
+            for stem in (name, "sat_0"):
+                files.update(f"runtime/{name}/{stem}{suffix}" for suffix in (".hex", ".creation.hex"))
+            for filename in (f"{name}Deploy.sol", f"I{name}.sol"):
+                files.add(f"tarn/stage-b-vmless/contracts/src/generated/{filename}")
+            for member in sorted(files):
+                path = out / Path(member).name
+                data = z.read(member)
+                if path.exists() and path.read_bytes() != data:
+                    raise ValueError(f"refusing to overwrite a different build at {path}")
+                if not path.exists():
+                    path.write_bytes(data)
 
 
 def fixtures():
@@ -82,23 +143,24 @@ def contracts_for(package, name):
     return [(init, keccak(code))]
 
 
+def runtime_pin(body):
+    return dict(size=len(body), keccak256=keccak(body).hex(), sha256=hashlib.sha256(body).hexdigest())
+
+
 def runtime_manifest():
     """Match the binaries used by Tarn verification to the CREATE2 deployment."""
     pins = {}
     for package, name in PARTS:
         out = package / ".tarn/out"
         contracts = contracts_for(package, name)
-        targets = {init: code for init, code in contracts}
-        for filename in [name, *(f"sat_{i}" for i in range(len(contracts) - 1))]:
+        # The deployment library installs satellites in order, then Main.
+        names = [f"sat_{i}" for i in range(len(contracts) - 1)] + [name]
+        for filename, (creation, code) in zip(names, contracts, strict=True):
             init = bytes.fromhex((out / f"{filename}.creation.hex").read_text())
             body = bytes.fromhex((out / f"{filename}.hex").read_text())
-            code = targets.pop(init)
-            if runtime(init, code) != body or len(body) >= 24576:
+            if init != creation or runtime(init, code) != body or len(body) >= 24576:
                 raise ValueError(f"{name}/{filename} runtime mismatch or too large")
-            pins[f"{name}/{filename}"] = dict(
-                size=len(body), address=address_of(init).hex(), keccak256=code.hex(),
-                sha256=hashlib.sha256(body).hexdigest(),
-            )
+            pins[f"{name}/{filename}"] = dict(runtime_pin(body), address=address_of(init).hex())
     return pins
 
 
@@ -120,6 +182,12 @@ def opening_fixtures():
 def artifact(name):
     path = PKG / f"contracts/out/{name}.sol/{name}.json"
     return json.loads(path.read_text())
+
+
+def compiler_settings():
+    # Forge executes on Osaka but solc 0.8.28 targets Prague for Dispatch.
+    metadata = artifact("Dispatch")["metadata"]
+    return {"version": metadata["compiler"]["version"], **metadata["settings"]}
 
 
 def setup_registry():
@@ -175,6 +243,18 @@ function stageBRvmCoreReady(address core) view returns (bool) {{
     return {" && ".join(checks)};
 }}
 """)
+    return contracts, dispatch
+
+
+def checked_deployment():
+    """Check the freeze before Forge tests, Anvil replay or Tarn verification."""
+    pins, compiler = checked_inputs()
+    dispatch_pin = pins.pop("Dispatch")
+    check_pins(pins, runtime_manifest(), "Tarn runtime")
+    contracts, dispatch = setup_registry()
+    check_pins(compiler, compiler_settings(), "Dispatch compiler settings")
+    check_pins(dispatch_pin, runtime_pin(dispatch), "Dispatch runtime")
+    print(f"{MANIFEST.name}: source hashes, settings and {len(pins) + 1} runtime pins match", flush=True)
     return contracts
 
 
@@ -209,9 +289,13 @@ def call_summary(trace):
         labels["0x" + main.hex()] = (part, None)
         for i, sat in enumerate(satellites):
             # Every Tarn array stub sends its frame ID in the first word.
-            plan = (out / f"sat_{i}.plan").read_text().splitlines()
-            ids = [int(line.split()[1]) for line in plan if line.startswith("FN ")]
-            names = dict(zip(ids, sat["functions"], strict=True))
+            plan = out / f"sat_{i}.plan"
+            if plan.exists():
+                ids = [int(line.split()[1]) for line in plan.read_text().splitlines() if line.startswith("FN ")]
+                names = dict(zip(ids, sat["functions"], strict=True))
+            else:
+                # Release archives omit compiler plans. Keep the actual frame IDs.
+                names = {r["id"]: f"frame {r['id']}" for r in sat["routes"]}
             address = "0x" + sat["address"].removeprefix("0x").lower()
             labels[address] = (f"{part} sat {i}", {r["id"]: names[r["id"]] for r in sat["routes"]})
 
@@ -299,13 +383,16 @@ def measure(node, contracts, result):
     (TMP / result).write_text(json.dumps(measurements, indent=2) + "\n")
 
 
-def foundry(result):
-    pins = runtime_manifest()
-    contracts = setup_registry()
+def foundry(fast=False):
+    if fast:
+        print("Unpinned fast build, excluded from freeze verification", flush=True)
+        runtime_manifest()
+        contracts, _ = setup_registry()
+    else:
+        contracts = checked_deployment()
     subprocess.run(["forge", "test", "-j", "1", "-vv"], cwd=PKG, check=True)
     with osaka() as node:
-        measure(node, contracts, result)
-    (TMP / result.replace("-gas", "-pins")).write_text(json.dumps(pins, indent=2) + "\n")
+        measure(node, contracts, "vmless-fast-gas.json" if fast else "vmless-gas.json")
 
 
 @contextmanager
@@ -353,19 +440,37 @@ def profile():
 
 
 if __name__ == "__main__":
-    action = sys.argv[1]
+    TMP.mkdir(parents=True, exist_ok=True)
+    action = sys.argv[1] if len(sys.argv) > 1 else None
+    if action == "restore" and len(sys.argv) != 3:
+        raise SystemExit("usage: vmless.py restore <stage-b-vmless-osaka.zip>")
     if action in {"foundry", "foundry-fast"}:
-        foundry("vmless-gas.json" if action == "foundry" else "vmless-fast-gas.json")
+        foundry(fast=action == "foundry-fast")
+    elif action == "restore":
+        checked_inputs()
+        restore(Path(sys.argv[2]))
+        checked_deployment()
+    elif action == "sources":
+        checked_inputs()
+        print(f"{MANIFEST.name}: source hashes and settings match")
+    elif action == "manifest":
+        checked_deployment()
+    elif action == "snapshot":
+        inputs = build_inputs()
+        pins = runtime_manifest()
+        _, dispatch = setup_registry()
+        pins["Dispatch"] = runtime_pin(dispatch)
+        path = TMP / "vmless-manifest.json"
+        snapshot = dict(inputs, solc=compiler_settings(), runtimes=pins)
+        path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
+        print(f"Review candidate {path} against {MANIFEST}")
     elif action == "profile":
         profile()
     elif action == "verify":
-        pins = json.loads((TMP / "vmless-pins.json").read_text())
-        if pins != runtime_manifest():
-            raise RuntimeError("current runtimes differ from Foundry deployment")
+        checked_deployment()
         for package, _ in PARTS:
             tarn("verify", package)
-        if pins != runtime_manifest():
-            raise RuntimeError("runtime changed during translation validation")
+        checked_deployment()
     elif action in {"check", "fast", "build"}:
         fixtures()
         tarn(action, PKG)
@@ -373,4 +478,5 @@ if __name__ == "__main__":
             opening_fixtures()
         tarn(action, OPENING)
     else:
-        raise SystemExit("expected check, fast, build, profile, foundry-fast, foundry or verify")
+        raise SystemExit("expected sources, restore ZIP, snapshot, manifest, check, fast, build, "
+                         "profile, foundry-fast, foundry or verify")

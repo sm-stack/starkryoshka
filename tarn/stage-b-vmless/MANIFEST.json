@@ -1,0 +1,80 @@
+{
+  "TARN_REV": "7dfdba89cf34b5ce9296c695442741264a1a5208",
+  "foundry": {
+    "evm_version": "osaka",
+    "optimizer": true,
+    "optimizer_runs": 200,
+    "solc": "0.8.28",
+    "via_ir": true
+  },
+  "runtimes": {
+    "Dispatch": {
+      "keccak256": "a00aeead79cfc62256004ec10195d5760a04d2cb784c882b61c8ccb2a3aedc19",
+      "sha256": "f965048378a6123f0e5a78445e2a8216e853266f184575605b9424cbcdc5752e",
+      "size": 162
+    },
+    "StageBVmless/StageBVmless": {
+      "address": "e7eea74cc3aea36bd22bc4f97e74d0126e42c97f",
+      "keccak256": "8c6d100a3ea426ae10c0a9823fd44bd4a1b3d4b7d2cd47257a38938609a003ec",
+      "sha256": "31050ee26090201282560900a691c0c34f343c18541c2e740914d33278bd3b24",
+      "size": 23204
+    },
+    "StageBVmless/sat_0": {
+      "address": "ab6691a9d1a965da9b5e281ed78fdba75a9d0aaa",
+      "keccak256": "5bbde66b1888404cc658c8e3b03b3a58240181c0e6bcb54c7bd201e1bf3357b5",
+      "sha256": "4ee865b61941650091800789eaf0a06332ffcc6af23e75bf5b7e231344f000f3",
+      "size": 22249
+    },
+    "VmlessOpening/VmlessOpening": {
+      "address": "55f90e5d57f16fd13edd666cdbab8e1950a3bd3b",
+      "keccak256": "0d31d6a70e541ebef00d3ecf9e4ccdcee9d3c7edac7c961166aefcbc737d44b3",
+      "sha256": "27f536b9e812161cfca8c57441b40b3f2af3b272f1c7994c4ee9810fd4febe5d",
+      "size": 13194
+    },
+    "VmlessOpening/sat_0": {
+      "address": "75ee9460a58b0a5c7b6096643726b62a366354f2",
+      "keccak256": "19e5a1fb9a09084ab9f93da90fc24eac4ca8c3010ec51ef65fa1226f92909953",
+      "sha256": "2c19d20ecc1a11d1c9ef4f5006d3b3ee96221e8b28ff4226e36e1301d363fe4e",
+      "size": 9585
+    }
+  },
+  "solc": {
+    "compilationTarget": {
+      "contracts/Dispatch.sol": "Dispatch"
+    },
+    "evmVersion": "prague",
+    "libraries": {},
+    "metadata": {
+      "bytecodeHash": "ipfs"
+    },
+    "optimizer": {
+      "enabled": true,
+      "runs": 200
+    },
+    "remappings": [],
+    "version": "0.8.28+commit.7893614a",
+    "viaIR": true
+  },
+  "sources_sha256": {
+    "Tarn.toml": "dc3c05f1fdd1f79ffb2dc20543376e73270663c3fc4c7393aa12444d00e5ad18",
+    "contracts/Dispatch.sol": "bb0079ef6d03ad17ed12a887bbf98b4083294c3ea7672b742e322257baf1725f",
+    "foundry.toml": "f423f88e15a7a0c9449fe927abeee3a8962fcbcfbc8d1a4bfcee3fcfe9f9f4ea",
+    "opening/Tarn.toml": "edaa35431c5feea97708d3b62fe6731aa6334c63c665e18edca46f279db5a8b6",
+    "opening/src/Field.lean": "0c92c595057256d4c32861e2280720ff66f241a24a6035e029dee65590a3ce6f",
+    "opening/src/Final.lean": "76bb50aa6dbb1ac81e7ab6cd4945ed748beee426ef6c99270867753f7b57be4e",
+    "opening/src/Front.lean": "35398c66f7d790cfa325c306a71f5ebe71f4924c3561494bc9f3572fe5b0ae18",
+    "opening/src/Functional.lean": "57554ebdce2d7edcf701ffdf6cc9489d6352e56b6c16e887cdbf9d724e6356b5",
+    "opening/src/Main.lean": "90176d32f01a656f365c0b3c7484c8855b3eb192c951446a05b6090adbb48467",
+    "opening/src/Opening.lean": "2bbe75e0be723744c0544b7f9a5e2759f3fe942d4d537b783405bbb3bdeb563f",
+    "opening/src/Queries.lean": "81ee9672118d502b23401b96030fd87f0b3fab0d3119c7de96431291037b51e8",
+    "opening/src/Verify.lean": "f019293c0732a71430ecb66cd7125146c3e086347a3498657dce1e26ff1ee578",
+    "src/Air.lean": "53be0e749b48a7dc6eaa4d306876044ee6f4894783c270f616063807497c45e9",
+    "src/Field.lean": "0c92c595057256d4c32861e2280720ff66f241a24a6035e029dee65590a3ce6f",
+    "src/Fixed.lean": "c8bcddcbf6bbb8387626e9183a0c2cffd0b1d8d2898ac3ce2768024976795d3f",
+    "src/Front.lean": "35398c66f7d790cfa325c306a71f5ebe71f4924c3561494bc9f3572fe5b0ae18",
+    "src/Inner.lean": "b38b6ac022fcf06a1a58c8d7721c2b7366e0909e0b517c40c6e4e52f0103b2bf",
+    "src/Main.lean": "90176d32f01a656f365c0b3c7484c8855b3eb192c951446a05b6090adbb48467",
+    "src/Value.lean": "e1c030d231a099142af02d08ae7d5fdadd829617f8084d90751ebf400299bd23",
+    "src/Verify.lean": "232c4063cb73b85d03874b6556c40db59e90b71716f9893ebb9c39aaf831f749"
+  }
+}

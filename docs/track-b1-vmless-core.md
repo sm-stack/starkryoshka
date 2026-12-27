@@ -457,13 +457,19 @@ public core reduction, the first DEEP response and both ends of the
 closing messages. This suite checks the return value and reverts.
 The separate Anvil transactions reported above provide the cold gas numbers.
 
-The release library runs passed 15 BEEP, 49 RVM and four Stage B tests,
-with three RVM tests ignored. The verifier-only Stage B run passed
-three tests. The targeted soundcalc suite passed 28 tests.
+The integrated release runs passed 129 tests with default features
+and 206 with all features. The latter included 15 BEEP, 55 RVM, four
+fixed Stage B and 17 frozen Stage B RVM tests. The two runs skipped
+three and twelve opt-in tests respectively. All 183 soundcalc tests
+passed. Regenerating Production from its n20 input reproduced the
+38,816-byte wrapped fixture byte for byte.
 
 ### Translation validation
 
-Both packages passed `tarn verify -j 1` with `Tarn.Gen.GenBundle`.
+Both packages passed `tarn verify -j 1` with `Tarn.Gen.GenBundle` at
+`276fce5`. Integration reused the verified bytecode and checked the
+unchanged inputs, runtime pins, cold receipts and per-call gas against
+the release bundle. It did not rerun PGO or translation validation.
 StageBVmless passed 450 proof modules and two tamper checks.
 VmlessOpening passed 104 modules and two tamper checks. The final run
 reused the reduction proof cache after confirming the same bytecode.
@@ -529,53 +535,93 @@ protocol changed. The peak is the larger sample of the two runs.
 
 ## Verification and reproduction
 
-Run from the repository root. The `prepare-counter` command creates the
-Counter n20 proof, statement and program in `.context/tmp`. Production and Case A use checked-in n20 inputs. Each run checks
-the input, rebuilds the same image and asserts that the outer statement
-equals its checked-in counterpart. The example caches only raw proofs
-under `.context/tmp/*.vmless`. Set `VMLESS_REBUILD=1` to regenerate them.
-The wrapped fixtures are under `crates/stage-b-core-pcs/fixtures/vmless`.
+Run these commands from the repository root with Python 3.11+ and
+Foundry on `PATH`. The [freeze manifest](../tarn/stage-b-vmless/MANIFEST.json)
+pins the Tarn revision, both packages' Lean inputs and configuration,
+`Dispatch.sol`, the Foundry configuration and solc settings. The two
+shared Lean modules are hashed through both paths. Runtime hashes cover
+the deployed bytes of the four Tarn contracts and the Solidity dispatcher.
+Foundry executes the transactions on Osaka. For `Dispatch.sol`, the
+compiled metadata records solc `0.8.28+commit.7893614a`, the Prague EVM
+target, via IR and 200 optimizer runs. The manifest checks the requested
+Foundry configuration and the effective compiler settings separately.
+
+### Replay the frozen Osaka deployment
+
+The `sources` check needs only the checkout. For a replay, put the
+verified `stage-b-vmless-osaka.zip` in `.context/tmp` and run the
+following commands. Skip `restore` if both pinned `.tarn/out` directories
+are already present.
 
 ```sh
 guard="$PWD/.context/tmp/global_h.sh"
-export UV_CACHE_DIR="$PWD/.context/tmp/uv-cache"
+"$guard" 3.5 python3 scripts/vmless.py sources
+"$guard" 3.5 python3 scripts/vmless.py restore .context/tmp/stage-b-vmless-osaka.zip
+"$guard" 3.5 python3 scripts/vmless.py foundry
+```
+
+`restore` stages only the runtime and deployment files. It refuses to
+replace a different local build. Both `restore` and `foundry` check the
+source hashes, runtime bytes, CREATE2 addresses and freshly compiled
+dispatcher against the manifest. The archive omits compiler plans, so
+satellite calls in the trace use frame IDs. `foundry` runs Forge and
+then measures the three cold transactions on one private Osaka Anvil.
+Receipts and traces go to `.context/tmp/vmless-gas.json`.
+
+Use `manifest` to repeat the checks without running transactions.
+`snapshot` produces a candidate for review in `.context/tmp`. The
+driver never rewrites the checked-in pins.
+
+```sh
+"$guard" 3.5 python3 scripts/vmless.py manifest
+"$guard" 3.5 python3 scripts/vmless.py snapshot
+cmp tarn/stage-b-vmless/MANIFEST.json .context/tmp/vmless-manifest.json
+```
+
+### Rust and soundcalc
+
+```sh
+"$guard" 3.5 cargo fmt --all --check
+"$guard" 3.5 cargo clippy --release -j 1 --workspace --all-targets --all-features -- -D warnings
+"$guard" 3.5 cargo test --release -j 1
+"$guard" 3.5 cargo test --release -j 1 --workspace --all-features
+"$guard" 3.5 env PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.vmless_core
+"$guard" 3.5 .venv/bin/python -m pytest -q soundcalc/tests
+```
+
+### Optional fixture generation and Tarn rebuild
+
+The checked-in proofs suffice for replay. To regenerate the proofs,
+`prepare-counter` first creates the Counter n20 proof, statement and
+program in `.context/tmp`. Production and Case A use checked-in n20
+inputs. Each run checks the input, rebuilds the image and compares the
+outer statement with its fixture. The example caches raw proofs under
+`.context/tmp/*.vmless`. Set `VMLESS_REBUILD=1` to regenerate them.
+It writes wrapped proofs to `crates/stage-b-core-pcs/fixtures/vmless`.
+
+```sh
 for name in prepare-counter production counter case_a
 do
     "$guard" 3.5 cargo run --release -j 1 -p starkryoshka-stage-b-core-pcs \
         --features prover --example vmless -- "$name" || exit 1
 done
-"$guard" 3.5 cargo test --release -j 1 -p starkryoshka-rvm -p starkryoshka-beep \
-    -p starkryoshka-stage-b-core-pcs --features prover --lib
-"$guard" 3.5 cargo test --release -j 1 -p starkryoshka-stage-b-core-pcs
-"$guard" 3.5 env PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.vmless_core
-"$guard" 3.5 uv run --with pytest python -m pytest -q \
-    soundcalc/tests/test_vmless_core.py \
-    soundcalc/tests/test_beep.py soundcalc/tests/test_rvm.py soundcalc/tests/test_stage_b_rvm.py
 ```
 
-The Foundry runs need only the checked-in final fixtures. Use the local
-Tarn CLI and Lake library at revision
-`7dfdba89cf34b5ce9296c695442741264a1a5208` in `.context/tmp/tarn`.
-The driver checks the checkout revision, seeds the packages, and obtains
-the opening benchmark inputs from the deployed reduction on private Osaka
-Anvil. Both packages optimize for Production. The other routes exercise
-the same bytecode with different inputs.
+For a fresh translation check use the local Tarn CLI and Lake library
+at revision `7dfdba89cf34b5ce9296c695442741264a1a5208` in
+`.context/tmp/tarn`. The driver checks the checkout revision, seeds the
+packages and obtains the opening benchmark inputs from the deployed
+reduction on private Osaka Anvil. Both packages optimize for Production.
 
 ```sh
-"$guard" 3.5 python3 scripts/vmless.py fast
-"$guard" 3.5 python3 scripts/vmless.py foundry-fast
 "$guard" 3.5 python3 scripts/vmless.py build
 "$guard" 3.5 python3 scripts/vmless.py foundry
 "$guard" 3.5 python3 scripts/vmless.py profile
 "$guard" 3.5 python3 scripts/vmless.py verify
 ```
 
-Each build uses `-j 1 --opt-jobs 1`. The Foundry commands run
-`forge build -j 1`, `forge test -j 1` and single-threaded Anvil.
-Generated deployment libraries and code pins live under
-`tarn/stage-b-vmless/contracts/src/generated`. The driver writes receipts
-and traces to `.context/tmp/vmless-fast-gas.json` and
-`.context/tmp/vmless-gas.json`. Before and after translation validation it
-checks every Tarn runtime against the measured deployment recorded in
-`.context/tmp/vmless-pins.json`. Frame costs are saved in
-`.context/tmp/vmless-frames.json`.
+Each build uses `-j 1 --opt-jobs 1`. Foundry uses `forge build -j 1`,
+`forge test -j 1` and single-threaded Anvil. Frame costs are saved in
+`.context/tmp/vmless-frames.json`. The driver checks the manifest before
+and after translation validation. The optional `fast` and `foundry-fast`
+actions measure a separate, unpinned development build.
