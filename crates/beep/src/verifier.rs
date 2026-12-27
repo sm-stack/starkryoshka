@@ -76,7 +76,7 @@ pub fn read_deep_rows<H: Hasher, const K0: usize>(
 /// followed by the split values `s[t]`. At step `b`, the combined claim `y[t]`
 /// splits into `e0 = y[t] - beta[t][b] s[t]` and `e1 = s[t]`, then folds to
 /// `e0 + r (e1 - e0)`.
-fn sumcheck<H: Hasher, const K: usize>(
+pub(crate) fn sumcheck<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
     r: &mut Reader<'_>,
     claim: &mut Ef,

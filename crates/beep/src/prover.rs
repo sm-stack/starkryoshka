@@ -19,9 +19,14 @@ use starkryoshka_transcript::{Digest, Hasher, Transcript};
 /// Encode base polynomials of one length `n` on the round-`round` domain.
 /// `leaves(first, values, out)` hashes the leaves of one block, where
 /// `values[p][i]` is polynomial `p` at point `first + i`.
-fn encode<F>(round: u8, log_domain: u32, polys: &[Vec<Fp>], leaves: F) -> Result<Vec<Digest>>
+pub(crate) fn encode<F, D: Send + Copy + Default>(
+    round: u8,
+    log_domain: u32,
+    polys: &[Vec<Fp>],
+    leaves: F,
+) -> Result<Vec<D>>
 where
-    F: Fn(u64, &[Vec<Fp>], &mut [Digest]) -> Result<()> + Sync,
+    F: Fn(u64, &[Vec<Fp>], &mut [D]) -> Result<()> + Sync,
 {
     let n = polys.first().map_or(0, Vec::len);
     if !n.is_power_of_two() || n < 2 || log_domain < n.trailing_zeros() {
@@ -29,7 +34,7 @@ where
     }
     let ntt = Ntt::new(n.trailing_zeros() + 1)?;
     let revs: Vec<Vec<Fp>> = polys.par_iter().map(|f| Tree::reversed(&ntt, f)).collect();
-    let mut digests = vec![[0u8; 32]; 1usize << log_domain];
+    let mut digests = vec![D::default(); 1usize << log_domain];
     digests
         .par_chunks_mut(n)
         .enumerate()
@@ -70,11 +75,11 @@ fn hash_block<H: Hasher, T: starkryoshka_field::Element + Copy + Default>(
     Ok(())
 }
 
-fn horner_base(coefs: impl DoubleEndedIterator<Item = Fp>, x: Fp) -> Fp {
+pub(crate) fn horner_base(coefs: impl DoubleEndedIterator<Item = Fp>, x: Fp) -> Fp {
     coefs.rev().fold(Fp::ZERO, |acc, c| acc * x + c)
 }
 
-fn horner_ext_at(coefs: impl DoubleEndedIterator<Item = Ef>, x: Ef) -> Ef {
+pub(crate) fn horner_ext_at(coefs: impl DoubleEndedIterator<Item = Ef>, x: Ef) -> Ef {
     coefs.rev().fold(Ef::ZERO, |acc, c| acc * x + c)
 }
 
@@ -92,7 +97,10 @@ fn mono(beta: &[Ef]) -> Vec<Ef> {
 }
 
 /// Row answers `rows[t][i] = row_i(z[t])` and their combined values.
-fn combine<const K: usize>(beta: &[[Ef; K]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [Ef; DEEP] {
+pub(crate) fn combine<const K: usize>(
+    beta: &[[Ef; K]; DEEP],
+    rows: &[Vec<Ef>; DEEP],
+) -> [Ef; DEEP] {
     core::array::from_fn(|t| {
         mono(&beta[t])
             .iter()
@@ -110,7 +118,7 @@ fn combine<const K: usize>(beta: &[[Ef; K]; DEEP], rows: &[Vec<Ef>; DEEP]) -> [E
     clippy::too_many_arguments,
     reason = "one sumcheck round in protocol order"
 )]
-fn sumcheck<H: Hasher, const K: usize>(
+pub(crate) fn sumcheck<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
     f: &mut Vec<Ef>,
     w: &mut Vec<Ef>,
@@ -537,7 +545,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
     }
 }
 
-fn row1_at(polys: &[Vec<Fp>], i: usize, x: Ef) -> Ef {
+pub(crate) fn row1_at(polys: &[Vec<Fp>], i: usize, x: Ef) -> Ef {
     horner_ext_at(
         (0..WIDTH1).map(|j| Ef([polys[3 * i][j], polys[3 * i + 1][j], polys[3 * i + 2][j]])),
         x,

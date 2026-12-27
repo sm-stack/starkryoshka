@@ -38,6 +38,7 @@ mod domain;
 mod mpe;
 #[cfg(feature = "prover")]
 mod prover;
+pub mod recursive;
 mod verifier;
 
 pub use domain::point;
