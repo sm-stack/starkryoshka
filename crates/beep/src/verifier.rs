@@ -221,6 +221,38 @@ pub fn verify_rows<H: Hasher, const K0: usize, const C: usize>(
     proof: &[u8],
     fold: impl FnOnce(&[Ef; C], &[Ef; FINAL]) -> Result<Ef>,
 ) -> Result<()> {
+    verify_inner::<H, K0, C, false>(params, t, root, deep, claim, proof, fold)
+}
+
+/// Verify the seven-round terminal variant from `Committed::open_folded`.
+/// The callback receives the equality weights of the seven final coins
+/// instead of the coefficients. It must return the projected weight at
+/// the complete point. Select this variant before drawing any challenge.
+///
+/// # Errors
+/// Reject malformed encodings and false claims or openings.
+pub fn verify_folded<H: Hasher, const K0: usize, const C: usize>(
+    params: &Params,
+    t: &mut Transcript<H>,
+    root: &Digest,
+    deep: &Deep<K0>,
+    claim: Ef,
+    proof: &[u8],
+    fold: impl FnOnce(&[Ef; C], &[Ef; FINAL]) -> Result<Ef>,
+) -> Result<()> {
+    verify_inner::<H, K0, C, true>(params, t, root, deep, claim, proof, fold)
+}
+
+#[allow(clippy::too_many_lines, reason = "one transcript in protocol order")]
+fn verify_inner<H: Hasher, const K0: usize, const C: usize, const FOLDED: bool>(
+    params: &Params,
+    t: &mut Transcript<H>,
+    root: &Digest,
+    deep: &Deep<K0>,
+    claim: Ef,
+    proof: &[u8],
+    fold: impl FnOnce(&[Ef; C], &[Ef; FINAL]) -> Result<Ef>,
+) -> Result<()> {
     const { assert!(K0 >= FOLD && K0 <= MAX_FOLD0 && C == K0 + FOLD) };
     params.check()?;
     let mut r = Reader(proof);
@@ -260,26 +292,59 @@ pub fn verify_rows<H: Hasher, const K0: usize, const C: usize>(
     t.absorb_fields(b"beep/pf", 0, &poly)?;
     t.verify_grinding(1, params.work[1], r.u64()?)?;
     let q1 = Opened::read(t, &mut r, params, 1, &root1, ROWS * 24)?;
-    if !r.0.is_empty() {
-        return Err(Error::Encoding);
-    }
-
     let eq1 = eq_table(&rho1);
-    for (z, y) in z1.iter().zip(&y1) {
-        if horner(&poly, *z) != *y {
-            return Err(Error::Rejected);
-        }
-    }
-    for k in 0..q1.count {
-        let x = Ef::from_base(point(TREE[1], q1.drawn[k]));
-        if horner(&poly, x) != fold_ext(q1.leaf(k)?, &eq1)? {
-            return Err(Error::Rejected);
-        }
-    }
     let mut coins = [Ef::ZERO; C];
     coins[..K0].copy_from_slice(&rho0);
     coins[K0..].copy_from_slice(&rho1);
-    let mut total = fold(&coins, &poly)?;
+    let mut scale = Ef::ONE;
+    let mut suffix = Ef::ZERO;
+    let mut projected = poly;
+    let mut close_coins = [Ef::ZERO; FINAL.ilog2() as usize];
+    if FOLDED {
+        let mix = t.challenge_field(b"beep/gamma", 1)?;
+        let mut g = mix;
+        for y in y1 {
+            claim += g * y;
+            g *= mix;
+        }
+        for k in 0..q1.count {
+            claim += g * fold_ext(q1.leaf(k)?, &eq1)?;
+            g *= mix;
+        }
+        for (j, x) in (0u32..).zip(&mut close_coins) {
+            let m: [Ef; 2] = r.exts()?;
+            t.absorb_fields(b"closing", j, &m)?;
+            *x = t.challenge_field(b"beep/fold", j)?;
+            claim = m[0] + *x * (claim - m[0].double() - m[1] + *x * m[1]);
+        }
+        eq_fill(&close_coins, &mut projected);
+        scale = poly.iter().zip(&projected).map(|(&a, &b)| a * b).sum();
+        let mut g = mix;
+        for x in z1.into_iter().chain(
+            q1.drawn[..q1.count]
+                .iter()
+                .map(|&i| Ef::from_base(point(TREE[1], i))),
+        ) {
+            suffix += g * crate::powers(&close_coins, x);
+            g *= mix;
+        }
+    } else {
+        for (z, y) in z1.iter().zip(&y1) {
+            if horner(&poly, *z) != *y {
+                return Err(Error::Rejected);
+            }
+        }
+        for k in 0..q1.count {
+            let x = Ef::from_base(point(TREE[1], q1.drawn[k]));
+            if horner(&poly, x) != fold_ext(q1.leaf(k)?, &eq1)? {
+                return Err(Error::Rejected);
+            }
+        }
+    }
+    if !r.0.is_empty() {
+        return Err(Error::Encoding);
+    }
+    let mut total = fold(&coins, &projected)? + suffix;
     let mut power = gamma;
     let points = deep
         .z
@@ -287,10 +352,16 @@ pub fn verify_rows<H: Hasher, const K0: usize, const C: usize>(
         .copied()
         .chain(xs[..q0.count].iter().map(|&x| Ef::from_base(x)));
     for z in points {
-        total += power * eq_powers(&rho1, z) * horner(&poly, z.pow(ROWS as u64));
+        let high = z.pow(ROWS as u64);
+        let eval = if FOLDED {
+            crate::powers(&close_coins, high)
+        } else {
+            horner(&poly, high)
+        };
+        total += power * eq_powers(&rho1, z) * eval;
         power *= gamma;
     }
-    if total != claim {
+    if total * scale != claim {
         return Err(Error::Rejected);
     }
     Ok(())

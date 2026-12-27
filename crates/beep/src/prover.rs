@@ -229,6 +229,7 @@ struct Start<H: Hasher> {
     claim: Ef,
     late: [Vec<Ef>; DEEP],
     beta1: [[Ef; FOLD]; DEEP],
+    closing: Option<[Ef; DEEP]>,
 }
 
 impl<H: Hasher> Start<H> {
@@ -241,6 +242,7 @@ impl<H: Hasher> Start<H> {
             claim: self.claim,
             late: self.late.clone(),
             beta1: self.beta1,
+            closing: self.closing,
         }
     }
 }
@@ -335,6 +337,22 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         self.open_within(t, deep, weights, claim, usize::MAX)
     }
 
+    /// As [`Self::open`], batching the final answers after both query
+    /// vectors and sending seven additional quadratic rounds. The final
+    /// coefficients are still transmitted and bound before the last draws.
+    ///
+    /// # Errors
+    /// Rejects a wrong table, opening, or transcript.
+    pub fn open_folded(
+        &self,
+        t: &mut Transcript<H>,
+        deep: &Deep<K0>,
+        weights: &[Ef],
+        claim: Ef,
+    ) -> Result<Vec<u8>> {
+        self.open_inner(t, deep, weights, claim, usize::MAX, true)
+    }
+
     /// [`Self::open`] with a target length. The length depends on how far the
     /// authentication paths overlap, so the prover takes the first valid
     /// nonce of the last round whose queries meet the target. If none of
@@ -345,7 +363,6 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
     ///
     /// # Errors
     /// Rejects a false claim, wrong sizes and transcript failures.
-    #[allow(clippy::too_many_lines, reason = "one transcript in protocol order")]
     pub fn open_within(
         &self,
         t: &mut Transcript<H>,
@@ -353,6 +370,19 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         weights: &[Ef],
         claim: Ef,
         target: usize,
+    ) -> Result<Vec<u8>> {
+        self.open_inner(t, deep, weights, claim, target, false)
+    }
+
+    #[allow(clippy::too_many_lines, reason = "one transcript in protocol order")]
+    fn open_inner(
+        &self,
+        t: &mut Transcript<H>,
+        deep: &Deep<K0>,
+        weights: &[Ef],
+        claim: Ef,
+        target: usize,
+        folded: bool,
     ) -> Result<Vec<u8>> {
         let r0 = Self::ROWS0;
         if weights.len() != r0 * WIDTH0 {
@@ -411,6 +441,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             claim,
             late,
             beta1,
+            closing: folded.then_some(z1),
         };
         let mut best: Option<(Transcript<H>, Vec<u8>)> = None;
         let mut first0 = 0;
@@ -455,6 +486,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             mut claim,
             mut late,
             beta1,
+            closing,
         } = s;
         let (t, params, r0) = (&mut t, self.params, Self::ROWS0);
         let q0 = open(
@@ -479,25 +511,18 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             claim += power * v[0];
             power *= gamma;
         }
-        let mut coefs = Vec::with_capacity(points.len());
         for &x in &points[DEEP..] {
             claim += power * horner_ext_at(f.iter().copied(), x);
-            coefs.push(power);
             power *= gamma;
         }
         let mut g = gamma;
-        let mut all = Vec::with_capacity(points.len());
-        for _ in 0..DEEP {
-            all.push(g);
-            g *= gamma;
-        }
-        all.extend(coefs);
-        for (&x, &c) in points.iter().zip(&all) {
-            let mut p = c;
+        for x in points {
+            let mut p = g;
             for wj in &mut w {
                 *wj += p;
                 p *= x;
             }
+            g *= gamma;
         }
         let round1 = u32::try_from(K0).map_err(|_| Error::Params)?;
         sumcheck(
@@ -516,7 +541,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             let mut t = t.fork();
             let nonce = t.grind_from(1, params.work[1], first)?;
             let mut last = nonce.to_be_bytes().to_vec();
-            open(
+            let draws = open(
                 &mut t,
                 &params,
                 1,
@@ -527,6 +552,14 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
                 },
                 &mut last,
             )?;
+            if let Some(z) = closing {
+                let points = z
+                    .into_iter()
+                    .chain(draws.into_iter().map(|i| Ef::from_base(point(TREE[1], i))));
+                close(&mut t, &mut f, &mut w, points, &mut last)?;
+                out.extend(last);
+                return Ok((t, out));
+            }
             let len = last.len();
             if best.as_ref().is_none_or(|(_, b)| len < b.len()) {
                 best = Some((t, last));
@@ -550,4 +583,42 @@ pub(crate) fn row1_at(polys: &[Vec<Fp>], i: usize, x: Ef) -> Ef {
         (0..WIDTH1).map(|j| Ef([polys[3 * i][j], polys[3 * i + 1][j], polys[3 * i + 2][j]])),
         x,
     )
+}
+
+// The terminal polynomial is public, so the verifier can fold it locally.
+// Only the scalar products with the combined evaluation weights need a proof.
+fn close<H: Hasher>(
+    t: &mut Transcript<H>,
+    f: &mut Vec<Ef>,
+    w: &mut Vec<Ef>,
+    points: impl Iterator<Item = Ef>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let gamma = t.challenge_field(b"beep/gamma", 1)?;
+    let mut g = gamma;
+    for x in points {
+        let mut v = g;
+        for weight in w.iter_mut() {
+            *weight += v;
+            v *= x;
+        }
+        g *= gamma;
+    }
+    for j in 0..FINAL.ilog2() {
+        let mut m = [Ef::ZERO; 2];
+        for (a, b) in f.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {
+            m[0] += a[0] * b[0];
+            m[1] += (a[1] - a[0]) * (b[1] - b[0]);
+        }
+        out.extend(m.iter().flat_map(|x| x.to_be_bytes()));
+        t.absorb_fields(b"closing", j, &m)?;
+        let c = t.challenge_field(b"beep/fold", j)?;
+        for a in [&mut *f, &mut *w] {
+            for i in 0..a.len() / 2 {
+                a[i] = a[2 * i] + c * (a[2 * i + 1] - a[2 * i]);
+            }
+            a.truncate(a.len() / 2);
+        }
+    }
+    Ok(())
 }

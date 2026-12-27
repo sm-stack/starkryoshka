@@ -154,6 +154,43 @@ mod prover {
         )
     }
 
+    #[test]
+    fn folded_terminal_binds_both_rounds() -> Result<()> {
+        let mut rng = Rng(331);
+        let table: Vec<Fp> = (0..SIZE).map(|_| rng.base()).collect();
+        let weights: Vec<Ef> = (0..SIZE).map(|_| rng.ext()).collect();
+        let claim: Ef = table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
+        let comm = Committed::<K>::new(Params::TEST, &table)?;
+        let mut t = transcript()?;
+        t.absorb_digest(b"root", 0, &comm.root())?;
+        let (deep, _) = comm.deep(&mut t)?;
+        let before = t.fork();
+        let mut bytes = comm.open_folded(&mut t, &deep, &weights, claim)?;
+        let check = |proof: &[u8], claim: Ef| {
+            crate::verify_folded::<K, FOLD, COINS>(
+                &Params::TEST,
+                &mut before.fork(),
+                &comm.root(),
+                &deep,
+                claim,
+                proof,
+                |coins, eq| Ok(fold_dense(&weights, coins, eq)),
+            )
+        };
+        check(&bytes, claim)?;
+        assert!(check(&bytes, claim + Ef::ONE).is_err());
+        let start = bytes.len() - 7 * 48;
+        assert!(check(&bytes[..start], claim).is_err());
+        for i in (start..bytes.len()).step_by(24) {
+            bytes[i + 23] ^= 1;
+            assert!(check(&bytes, claim).is_err());
+            bytes[i + 23] ^= 1;
+        }
+        bytes.push(0);
+        assert!(check(&bytes, claim).is_err());
+        Ok(())
+    }
+
     /// A forger proves a different table's claim with challenges bound to
     /// the honest root: the round-0 openings do not authenticate.
     #[test]

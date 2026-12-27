@@ -5,7 +5,7 @@
 //! the machine transcript, both weighted sums of authenticated leaves,
 //! the final polynomial digest and the last multilinear value.
 use crate::{
-    Error, Reader, Result, horner, point,
+    Error, Reader, Result, horner, point, powers,
     verifier::{absorb_answers, draw_samples, sumcheck},
 };
 use starkryoshka_field::Ef;
@@ -33,16 +33,6 @@ fn start(statement: &[u8; 65], root: [u8; 32]) -> Result<Transcript<KH>> {
     let mut t = Transcript::init_with_mode(0, 0, 0, root, [0; 32], b"starkryoshka/b1/core/v1")?;
     t.absorb(b"publics", 0, statement)?;
     Ok(t)
-}
-
-/// Folded evaluation of the coefficient vector of a univariate evaluation.
-fn powers(coins: &[Ef], mut x: Ef) -> Ef {
-    let mut e = Ef::ONE;
-    for &r in coins {
-        e *= Ef::ONE + r * (x - Ef::ONE);
-        x = x.square();
-    }
-    e
 }
 
 /// Public obligations of the two rounds and the seven terminal folds.

@@ -44,7 +44,7 @@ mod verifier;
 pub use domain::point;
 #[cfg(feature = "prover")]
 pub use prover::{ATTEMPTS, Committed};
-pub use verifier::{Deep, read_deep, read_deep_rows, verify, verify_rows};
+pub use verifier::{Deep, read_deep, read_deep_rows, verify, verify_folded, verify_rows};
 
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::MerkleError;
@@ -217,6 +217,11 @@ pub fn eq_fill(r: &[Ef], out: &mut [Ef]) {
 /// `sum_i eq(r, i) z^i = prod_b (1 - r_b + r_b z^(2^b))`.
 #[must_use]
 pub fn eq_powers(r: &[Ef; FOLD], z: Ef) -> Ef {
+    powers(r, z)
+}
+
+/// Fold the coefficients of a univariate evaluation over any suffix.
+fn powers(r: &[Ef], z: Ef) -> Ef {
     let mut acc = Ef::ONE;
     let mut p = z;
     for &x in r {
