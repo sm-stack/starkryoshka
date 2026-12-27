@@ -184,6 +184,20 @@ then 135,320 bytes of binary WHIR proof. To reproduce, set
 `cargo test --release -p starkryoshka-leanvm-verifier --features witness,test-vectors --lib generate_guest_opening -- --ignored`.
 The generator verifies the opening against the two claims before writing.
 
+The second aggregate uses different blob inputs with the same patched
+`521e2b2` guest, bytecode and IV. The release test
+`second_aggregate_has_registered_wiring` verifies it natively, records a
+new graph from its own proof and two-claim opening and commits that fixed
+table with the n26 WHIR setup. It compares all 32 root bytes and the first
+cell with `case_a.key`. To regenerate its opening, use the command above
+with `TRACK2_SECOND=1` and a separate `TRACK2_OPENING` output path.
+
+| Additional file in `crates/leanvm-verifier/fixtures` | SHA-256 |
+|---|---|
+| `case_a_second.proof` | `79425e99eb42a40debb601af84843f93cd4327ad01992388838ff20e04b3469d` |
+| `case_a_second.claims` | `6e8aa5051b83f82ab8cf93d52e1bacc7404952b25bc7b4073d4bc76754d34818` |
+| `case_a_second.opening` | `070cc9a64b8fb780e27731f29856086eedeff9988a5b5707ecfc56fee66a30a0` |
+
 ### Row constraints and wiring
 
 The fixed instruction stream has 16 addresses, 16 signed read counts,

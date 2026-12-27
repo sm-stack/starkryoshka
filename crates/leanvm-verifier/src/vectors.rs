@@ -15,6 +15,10 @@ use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 /// The aggregate proof.
 pub const PROOF: &[u8] = include_bytes!("../fixtures/case_a.proof");
+/// A different blob aggregate for the same guest and admitted shape.
+pub const SECOND_PROOF: &[u8] = include_bytes!("../fixtures/case_a_second.proof");
+/// Claims authenticated by [`SECOND_PROOF`].
+pub const SECOND_CLAIMS: &[u8] = include_bytes!("../fixtures/case_a_second.claims");
 /// Our separate two-claim opening, prefixed with the 32-byte guest commitment.
 #[cfg(feature = "witness")]
 pub const OPENING: &[u8] = include_bytes!("../fixtures/case_a.opening");

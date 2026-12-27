@@ -310,8 +310,13 @@ pub fn prove(
 #[ignore = "generates the independent 2^23-word guest opening"]
 fn generate_guest_opening() -> Result<(), VerifierError> {
     use crate::{AggregateProof, vectors};
-    let claims = vectors::claims().ok_or(VerifierError::BytecodeShape)?;
-    let proof = AggregateProof::from_bytes(vectors::PROOF, N).ok_or(VerifierError::ProofExhausted)?;
+    let (proof, claims) = if std::env::var_os("TRACK2_SECOND").is_some() {
+        (vectors::SECOND_PROOF, vectors::SECOND_CLAIMS)
+    } else {
+        (vectors::PROOF, vectors::CLAIMS)
+    };
+    let claims = crate::AggregateClaims::from_bytes(claims).ok_or(VerifierError::BytecodeShape)?;
+    let proof = AggregateProof::from_bytes(proof, N).ok_or(VerifierError::ProofExhausted)?;
     let reduced = proof.reduce(vectors::GUEST_IV, &claims)?;
     let (root, bytes) = prove(
         &vectors::guest_words().ok_or(VerifierError::BytecodeShape)?,

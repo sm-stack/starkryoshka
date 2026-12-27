@@ -100,6 +100,44 @@ fn case_a_materialized() -> Result<(), crate::RvmError> {
     Ok(())
 }
 
+#[test]
+#[cfg_attr(debug_assertions, ignore = "n26 wiring commitment, run in release")]
+fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+    use crate::proof::late::fixed_commitment;
+    use starkryoshka_leanvm_verifier::{AggregateClaims, verify_aggregate};
+    use starkryoshka_transcript::poseidon2::encode;
+
+    let claims = AggregateClaims::from_bytes(vectors::SECOND_CLAIMS).ok_or("claims")?;
+    let golden = vectors::claims().ok_or("golden")?;
+    assert_ne!(claims.da_commitment, golden.da_commitment);
+    assert_ne!(vectors::SECOND_PROOF, vectors::PROOF);
+    verify_aggregate(&vectors::guest()?, &claims, vectors::SECOND_PROOF)?;
+
+    let (head, opening) = include_bytes!("../../../leanvm-verifier/fixtures/case_a_second.opening")
+        .split_first_chunk()
+        .ok_or("opening")?;
+    assert_eq!(head, &vectors::OPENING[..32]);
+    let root = sponge::digest(head).ok_or("root")?;
+    // Execution::new records a fresh graph from this proof and its own
+    // two-claim opening, without ever tracing the golden proof here.
+    let exec = Execution::new(
+        vectors::SECOND_PROOF,
+        &claims,
+        *vectors::GUEST_IV,
+        root,
+        opening,
+    )?;
+    let ([fixed, main], n) = exec.compile()?;
+    drop(main);
+    drop(exec);
+    assert_eq!(n, 970_045);
+    let (digest, first) = fixed_commitment(&CaseA, &fixed)?;
+    let registered = include_bytes!("../../../stage-b-rvm/fixtures/case_a.key");
+    assert_eq!(encode(digest), registered[..32]);
+    assert_eq!(first.to_be_bytes(), registered[32..40]);
+    Ok(())
+}
+
 fn relation(exec: &Execution) -> Result<Relation, crate::RvmError> {
     use crate::air::Native;
     use crate::proof::late::{Early, Lookup, Point, Prover};
