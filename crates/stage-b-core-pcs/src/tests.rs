@@ -1,7 +1,7 @@
 //! Cross-check the compiled wire and constraint sizes against soundcalc.
 extern crate std;
 
-use crate::{Mode, PRODUCTION, Replay, claims, layout, reduce, select};
+use crate::{PRODUCTION, Replay, claims, layout, reduce, select, vmless::verify};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::recursive::{PUBLIC, Q, WORK};
 use starkryoshka_field::Ef;
@@ -38,23 +38,17 @@ impl claims::Sink for Locations {
     fn value(&mut self, _: Ef) {}
 }
 
-fn check(mode: Mode, raw: &[u8; 65], proof: &[u8]) -> Result<(), crate::Error> {
+fn check(raw: &[u8; 65], proof: &[u8]) -> Result<(), crate::Error> {
     assert_eq!(raw[0], 3);
     let public = PublicInputs {
         zkvm_id: ZkVmId::LeanVm,
         program_vkey: core::array::from_fn(|i| raw[1 + i]),
         public_values_hash: core::array::from_fn(|i| raw[33 + i]),
     };
-    let verify = |public, bytes: &[u8]| crate::verifier::check(mode, public, bytes);
-    let (max, other, powers) = match mode {
-        Mode::B1 => (39_088, Mode::Fixed, (1252, 0)),
-        Mode::Fixed => (39_424, Mode::B1, (321, 223)),
-    };
-    assert!(proof.len() <= max);
+    assert!(proof.len() <= 39_424);
     verify(public, proof)?;
-    assert!(crate::verifier::check(other, public, proof).is_err());
     let p = reduce(public, &proof[32..32 + PUBLIC])?;
-    let replay = Replay::new(mode, public, &p)?;
+    let replay = Replay::new(public, &p);
     let (n, copies) = claims::emit(
         &replay,
         &p,
@@ -63,7 +57,7 @@ fn check(mode: Mode, raw: &[u8; 65], proof: &[u8]) -> Result<(), crate::Error> {
         Ef::ONE,
         &mut Locations,
     );
-    assert_eq!((n + layout::OPENINGS as u64, copies), powers);
+    assert_eq!((n + layout::OPENINGS as u64, copies), (321, 223));
     for zkvm_id in [ZkVmId::Zisk, ZkVmId::Sp1] {
         assert!(verify(PublicInputs { zkvm_id, ..public }, proof).is_err());
     }
@@ -113,12 +107,6 @@ fn all_routes() -> Result<(), crate::Error> {
     macro_rules! fixture {
         ($name:literal) => {
             check(
-                Mode::B1,
-                include_bytes!(concat!("../../stage-b-rvm/fixtures/", $name, ".statement")),
-                include_bytes!(concat!("../fixtures/", $name, ".bin")),
-            )?;
-            check(
-                Mode::Fixed,
                 include_bytes!(concat!("../../stage-b-rvm/fixtures/", $name, ".statement")),
                 include_bytes!(concat!("../fixtures/vmless/", $name, ".bin")),
             )?

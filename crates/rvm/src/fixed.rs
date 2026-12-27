@@ -23,7 +23,7 @@ use starkryoshka_transcript::poseidon2::Digest;
 #[cfg(feature = "prover")]
 mod build;
 #[cfg(feature = "prover")]
-pub use build::{materialize, prefix};
+pub use build::{OneTreePrefix, materialize, prefix};
 
 /// Fixed wiring digest, independent of all shrink keys and public inputs.
 pub const IMAGE: Digest = [

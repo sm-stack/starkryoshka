@@ -315,8 +315,8 @@ impl Lookup {
 impl Table {
     /// Claims, coins and coordinates of the lookup argument, its layer rows
     /// and the products of the zerocheck.
-    fn lookup(&mut self, g: &Lookup, sum: Ef, zc: &[[Ef; ZC_DEGREE]; ZC]) -> Result<()> {
-        let mut weight = sum;
+    fn lookup(&mut self, g: &Lookup, zc: &[[Ef; ZC_DEGREE]; ZC]) -> Result<()> {
+        let mut weight = Ef::ZERO;
         let mut claim = Ef::ZERO;
         for layer in 0..=LAYERS {
             if layer > 0 {
@@ -406,7 +406,10 @@ pub(crate) fn build(p: &Reduction, replay: &crate::Replay, tape: &[u8]) -> Resul
     };
     t.state[12] = TRANSCRIPT_TAG;
     t.fields(&replay.statement);
-    t.commit(&lanes(&p.seed), Fp::from_u64(replay.mode.tag()));
+    t.commit(
+        &lanes(&p.seed),
+        Fp::from_u64(starkryoshka_rvm::fixed::COMMIT_TAG),
+    );
     if t.draws::<2>() != p.machine[..2] {
         return Err(Error::Inner);
     }
@@ -485,6 +488,6 @@ pub(crate) fn build(p: &Reduction, replay: &crate::Replay, tape: &[u8]) -> Resul
     for (i, input) in t.inputs.into_iter().enumerate() {
         table.perm(i, input)?;
     }
-    table.lookup(&g, replay.sum, &zc)?;
+    table.lookup(&g, &zc)?;
     Ok(table.0)
 }

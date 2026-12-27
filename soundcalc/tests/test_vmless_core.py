@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from soundcalc_wrapper import core_pcs as b1, track2, vmless_core as fixed
+from soundcalc_wrapper import track2, vmless_core as fixed
 from soundcalc_wrapper.field import GOLDILOCKS3
 from soundcalc_wrapper.profiles import LIMIT
 
@@ -18,7 +18,8 @@ def test_fixed_layout():
     ]
     assert (fixed.CORE_ROWS, fixed.ROWS) == (8127, 2046)
     assert (fixed.POWERS, fixed.COPY_COUNT, fixed.DEGREE) == (321, 223, 320)
-    assert fixed.MAX_PROOF == b1.max_proof() + 336 == 39424
+    assert (fixed.MERKLE, fixed.OUTER_TRANSCRIPT, fixed.CONSTRAINTS) == (498, 175, 200)
+    assert (fixed.PUBLIC, fixed.CLOSING_BYTES, fixed.MAX_PROOF) == (5008, 336, 39424)
     fixtures = Path(__file__).resolve().parents[2] / "crates/stage-b-core-pcs/fixtures/vmless"
     for name in ("production", "counter", "case_a"):
         assert 0 < (fixtures / f"{name}.bin").stat().st_size <= fixed.MAX_PROOF

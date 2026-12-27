@@ -1,5 +1,9 @@
 # B1 · Poseidon2 BEEP for the universal core
 
+Historical measurements from the retired B1 prototype at `f52a0d7`.
+The [fixed verifier](track-b1-vmless-core.md) supersedes its implementation,
+fixtures and reproduction commands.
+
 Prototype based on 8446d5a. The shrink policy, program-chain rule, n20
 layout and n19 machine stay fixed. Only the proof of that machine and the
 proof it passes to L1 change. Both transcript contexts are specific to B1.
@@ -145,8 +149,7 @@ last multilinear evaluation against the private coefficients. The second
 batch costs 14/|F| and the seven folds cost another 14/|F|. This trades
 336 public bytes, a digest and a scalar for the 3,072-byte polynomial.
 
-Run `PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.core_pcs` for the
-exact rational accounting. The model treats commitments as binding,
+The model treats commitments as binding,
 transcripts as ideal, and the shared domains as random as in the frozen
 BEEP game. The union charges the domain errors twice. The remaining
 terms use the existing arbitrary-interleaving certificates and check the
@@ -211,52 +214,3 @@ the two Poseidon2 trees, the closing sponge and Keccak trees, and ideal
 Fiat–Shamir draws are assumptions. This calculation alone does not certify
 128-bit post-quantum security of the deployed hash functions or the
 non-interactive composition.
-
-## Reproduction
-
-Run from the repository root on the shared Mac. The shell variable
-`guard` below names the shared lock. Every heavy invocation, including
-those launched by the Python driver, runs inside the lock.
-
-```sh
-guard=/Users/smstack/conductor/workspaces/starkryoshka/sydney/.context/tmp/global_h.sh
-export UV_CACHE_DIR="$PWD/.context/tmp/uv-cache"
-PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.core_pcs
-"$guard" 3.5 cargo test -j 1 --release -p starkryoshka-stage-b-core-pcs
-"$guard" 3.5 uv run --with pytest python -m pytest -q \
-    soundcalc/tests/test_core_pcs.py soundcalc/tests/test_stage_b_rvm.py \
-    soundcalc/tests/test_beep.py
-```
-
-The production shrink input and the depth-three Case A n20 proof are
-checked in. Counter has a checked-in final statement but no separately
-stored n20 proof. The example can regenerate its n24 and n20 inputs.
-The example verifies each n20 proof, compiles the fixed core and checks
-the resulting key, layout and statement. It caches raw cores under
-`.context/tmp`. Set `B1_REBUILD=1` to force fresh proving.
-
-```sh
-for name in prepare-counter production counter case_a
-do
-    "$guard" 3.5 cargo run --release -j 1 -p starkryoshka-stage-b-core-pcs \
-        --features prover --example b1 -- "$name" || break
-done
-```
-
-Use the pinned Tarn CLI and library. Build the CLI once in the disposable
-checkout below. The driver seeds the Lake dependency from that checkout.
-It generates temporary Solidity copies of the frozen registry, interface
-and Poseidon2 code with local verifier code pins inside the sibling
-package. The measured calls use one deployment and separate transactions
-for chain addition, key registration and verification. The `fast` action
-uses `tarn build --fast`. Use `build` for the optimized bundle. Run
-`foundry` after either build to collect receipts in
-`.context/tmp/b1-gas.json`.
-
-```sh
-git clone --filter=blob:none https://github.com/sm-stack/tarn .context/tmp/tarn
-git -C .context/tmp/tarn checkout --detach 7dfdba89cf34b5ce9296c695442741264a1a5208
-(cd .context/tmp/tarn && "$guard" 3.5 cargo build --release --locked -j 1 -p tarn-lang)
-"$guard" 4.5 python3 scripts/core_pcs.py build
-"$guard" 3.5 python3 scripts/core_pcs.py foundry
-```

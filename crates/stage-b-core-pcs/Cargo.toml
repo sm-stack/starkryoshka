@@ -34,5 +34,5 @@ starkryoshka-rvm = { workspace = true, features = ["test-vectors"] }
 workspace = true
 
 [[example]]
-name = "b1"
+name = "vmless"
 required-features = ["prover"]

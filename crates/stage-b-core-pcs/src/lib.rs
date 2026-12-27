@@ -1,12 +1,12 @@
 //! Poseidon2-authenticated core BEEP openings and n17 Stage B proofs.
-//! The original B1 API and [`vmless`] have separate verification domains.
+//! [`vmless`] verifies the fixed n20 circuit with a folded terminal opening.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_beep::recursive::{self, Reduction};
 use starkryoshka_field::Ef;
 use starkryoshka_rvm::{
-    Key,
+    fixed,
     proof::{native, public_words},
 };
 
@@ -41,7 +41,7 @@ pub enum Error {
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "B1 {self:?}")
+        write!(f, "Stage B {self:?}")
     }
 }
 impl core::error::Error for Error {}
@@ -76,122 +76,40 @@ fn reduce(public: PublicInputs, raw: &[u8]) -> Result<Reduction> {
     })?)
 }
 
-#[cfg(feature = "prover")]
-/// Produce the B1 proof of the fixed core. Public reduction followed by
-/// private machine messages, opened leaves, paths and final polynomial.
-///
-/// # Errors
-/// Reject a different program, false machine trace or bad PCS claim.
-pub fn prove_core(
-    public: PublicInputs,
-    trace: &starkryoshka_rvm::witness::Trace,
-) -> Result<Vec<u8>> {
-    use starkryoshka_rvm::proof::{core_prefix, lanes};
-    let oracle = recursive::Commitment::new(&statement(public), &trace.main)?;
-    let prefix = core_prefix(public, trace, lanes(&oracle.seed()))?;
-    let (mut out, tape) =
-        oracle.open(&prefix.public, prefix.state, prefix.weights, prefix.value)?;
-    reduce(public, &out)?;
-    // Seed and 84 openings are already available from the public reduction.
-    out.extend(&prefix.bytes[40..prefix.bytes.len() - 84 * 24]);
-    out.extend(tape);
-    Ok(out)
-}
-
 mod air;
 mod claims;
 pub mod layout;
 mod select;
 mod verifier;
-pub use verifier::verify;
 
 #[cfg(feature = "prover")]
 mod prover;
 #[cfg(feature = "prover")]
 mod trace;
-#[cfg(feature = "prover")]
-pub use prover::prove;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    B1,
-    Fixed,
-}
-impl Mode {
-    fn tag(self) -> u64 {
-        match self {
-            Self::B1 => 0x4231,
-            Self::Fixed => starkryoshka_rvm::fixed::COMMIT_TAG,
-        }
-    }
-}
 
 struct Replay {
-    mode: Mode,
     statement: [Ef; 17],
-    sum: Ef,
     leaf: Ef,
     air: Ef,
 }
 impl Replay {
-    fn new(mode: Mode, public: PublicInputs, p: &Reduction) -> Result<Self> {
-        use starkryoshka_rvm::fixed;
-        if mode == Mode::Fixed {
-            let words = public_words(public);
-            return Ok(Self {
-                mode,
-                statement: fixed::statement(&words),
-                sum: Ef::ZERO,
-                leaf: native::leaf_weight(p.machine[8]),
-                air: fixed::terminal(&words, &p.machine),
-            });
-        }
-        let key = Key::CORE_SHRINK;
+    fn new(public: PublicInputs, p: &Reduction) -> Self {
         let words = public_words(public);
-        let m = &p.machine;
-        let bus = [m[0], m[1]];
-        Ok(Self {
-            mode,
-            statement: native::statement(&key, &words)?,
-            sum: native::public_sum(&key, &words, bus)?,
-            leaf: native::leaf_weight(m[8]),
-            air: native::air(
-                &key,
-                &words,
-                bus,
-                m[8],
-                m[2..7].try_into().map_err(|_| Error::Encoding)?,
-                m[7],
-                &m[9..22],
-                m[22..106].try_into().map_err(|_| Error::Encoding)?,
-            )?,
-        })
+        Self {
+            statement: fixed::statement(&words),
+            leaf: native::leaf_weight(p.machine[8]),
+            air: fixed::terminal(&words, &p.machine),
+        }
     }
 }
 
-/// Independently replay a raw B1 core proof, including all Merkle paths.
-///
-/// # Errors
-/// Reject failed equations, malformed tapes or transcript mismatches.
-#[cfg(feature = "prover")]
-pub fn verify_core(public: PublicInputs, bytes: &[u8]) -> Result<()> {
-    replay_core(Mode::B1, public, bytes)
-}
-
-#[cfg(feature = "prover")]
-fn replay_core(mode: Mode, public: PublicInputs, bytes: &[u8]) -> Result<()> {
-    let (raw, tape) = bytes
-        .split_at_checked(recursive::PUBLIC)
-        .ok_or(Error::Encoding)?;
-    let p = reduce(public, raw)?;
-    trace::build(&p, &Replay::new(mode, public, &p)?, tape)?;
-    Ok(())
-}
-
-/// Fixed n20 circuit and independent Stage B transcript. The choice of
-/// relation is made by the verifier and is never read from the proof.
+/// Fixed n20 circuit and independent Stage B transcript.
 pub mod vmless {
-    use super::{Mode, PublicInputs, Result};
+    #[cfg(feature = "prover")]
+    pub use super::prover::prove;
+    pub use super::verifier::verify;
+    #[cfg(feature = "prover")]
+    use super::{PublicInputs, Result};
 
     /// Commit and open a fixed n19 table from `rvm::fixed::materialize`.
     ///
@@ -216,22 +134,12 @@ pub mod vmless {
     /// Reject an invalid reduction or private tape.
     #[cfg(feature = "prover")]
     pub fn verify_core(public: PublicInputs, bytes: &[u8]) -> Result<()> {
-        super::replay_core(Mode::Fixed, public, bytes)
-    }
-    /// Wrap a fixed circuit proof in Stage B.
-    ///
-    /// # Errors
-    /// Reject an invalid proof or opening.
-    #[cfg(feature = "prover")]
-    pub fn prove(public: PublicInputs, bytes: &[u8]) -> Result<Vec<u8>> {
-        super::prover::wrap(Mode::Fixed, public, bytes)
-    }
-    /// Verify the fixed circuit and its Stage B proof.
-    ///
-    /// # Errors
-    /// Reject noncanonical bytes, false equations and wrong statements.
-    pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
-        super::verifier::check(Mode::Fixed, public, bytes)
+        let (raw, tape) = bytes
+            .split_at_checked(starkryoshka_beep::recursive::PUBLIC)
+            .ok_or(super::Error::Encoding)?;
+        let p = super::reduce(public, raw)?;
+        super::trace::build(&p, &super::Replay::new(public, &p), tape)?;
+        Ok(())
     }
 }
 

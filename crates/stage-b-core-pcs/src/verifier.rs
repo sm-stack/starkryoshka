@@ -1,4 +1,4 @@
-//! Verifier for the complete B1 statement and outer BEEP opening.
+//! Verifier for the fixed circuit and outer BEEP opening.
 use crate::{
     DEGREE, Error, MAX_BYTES, PRODUCTION, ROUNDS, Replay, Result, air,
     claims::{self, Pattern, Sink},
@@ -16,24 +16,17 @@ const BLOCK: usize = 1 << COINS;
 pub(crate) struct Outer;
 impl Outer {
     pub(crate) const K0: usize = 5;
-    pub(crate) fn batching(mode: crate::Mode, t: &mut Transcript<KH>) -> Result<(Ef, Ef)> {
+    pub(crate) fn batching(t: &mut Transcript<KH>) -> Result<(Ef, Ef)> {
         let d = t.challenge_field(b"delta", 0)?;
-        let group = match mode {
-            crate::Mode::B1 => Ef::ZERO,
-            crate::Mode::Fixed => t.challenge_field(b"copies", 0)?,
-        };
+        let group = t.challenge_field(b"copies", 0)?;
         Ok((d, group))
     }
     pub(crate) fn transcript(
-        mode: crate::Mode,
         public: PublicInputs,
         root: &[u8; 32],
         raw: &[u8],
     ) -> Result<Transcript<KH>> {
-        let domain: &[u8] = match mode {
-            crate::Mode::B1 => b"starkryoshka/b1/outer/v1",
-            crate::Mode::Fixed => b"starkryoshka/vmless/outer/v1",
-        };
+        let domain = b"starkryoshka/vmless/outer/v1";
         let mut t = Transcript::init_with_mode(0, 0, 0, *root, [0; 32], domain)?;
         t.absorb(b"publics", 0, &statement(public))?;
         // The fixed-size reduction is hashed as one contiguous calldata slice on L1.
@@ -190,15 +183,11 @@ impl Kernel {
     }
 }
 
-/// Check the B1 proof against the exact 65-byte statement.
+/// Check the fixed circuit proof against the exact 65-byte statement.
 ///
 /// # Errors
 /// Reject malformed bytes, an invalid inner reduction or a failed outer proof.
 pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
-    check(crate::Mode::B1, public, bytes)
-}
-
-pub(super) fn check(mode: crate::Mode, public: PublicInputs, bytes: &[u8]) -> Result<()> {
     if bytes.len() >= MAX_BYTES {
         return Err(Error::Encoding);
     }
@@ -210,8 +199,8 @@ pub(super) fn check(mode: crate::Mode, public: PublicInputs, bytes: &[u8]) -> Re
         .ok_or(Error::Encoding)?;
     let (zero, pcs) = tail.split_at_checked(ZERO_BYTES).ok_or(Error::Encoding)?;
     let reduction = reduce(public, raw)?;
-    let replay = Replay::new(mode, public, &reduction)?;
-    let mut transcript = Outer::transcript(mode, public, root, raw)?;
+    let replay = Replay::new(public, &reduction);
+    let mut transcript = Outer::transcript(public, root, raw)?;
     let deep = beep::read_deep_rows::<KH, { Outer::K0 }>(&mut transcript, y0)?;
     let (alpha, rho) = Outer::challenges(&mut transcript)?;
     let mut fields = zero
@@ -249,7 +238,7 @@ pub(super) fn check(mode: crate::Mode, public: PublicInputs, bytes: &[u8]) -> Re
         return Err(Error::Relation);
     }
     transcript.absorb_fields(b"stage-b-rvm/opening", 0, &open)?;
-    let (delta, group) = Outer::batching(mode, &mut transcript)?;
+    let (delta, group) = Outer::batching(&mut transcript)?;
     let mut value = Ef::ZERO;
     let mut power = Ef::ONE;
     for &x in &open {
@@ -270,25 +259,14 @@ pub(super) fn check(mode: crate::Mode, public: PublicInputs, bytes: &[u8]) -> Re
         claims::emit(&replay, &reduction, w0, delta, group, &mut sink);
         Ok(sink.total)
     };
-    match mode {
-        crate::Mode::B1 => beep::verify_rows::<KH, { Outer::K0 }, COINS>(
-            params,
-            &mut transcript,
-            root,
-            &deep,
-            value,
-            pcs,
-            fold,
-        ),
-        crate::Mode::Fixed => beep::verify_folded::<KH, { Outer::K0 }, COINS>(
-            params,
-            &mut transcript,
-            root,
-            &deep,
-            value,
-            pcs,
-            fold,
-        ),
-    }
+    beep::verify_folded::<KH, { Outer::K0 }, COINS>(
+        params,
+        &mut transcript,
+        root,
+        &deep,
+        value,
+        pcs,
+        fold,
+    )
     .map_err(Error::from)
 }

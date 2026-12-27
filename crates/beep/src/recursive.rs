@@ -1,4 +1,4 @@
-//! B1 core commitment, using the two BEEP codes with 128 and 32 rows.
+//! Fixed core commitment, using the two BEEP codes with 128 and 32 rows.
 //!
 //! The verifier here performs the public part of the reduction. Its result
 //! is a set of obligations, **not** an acceptance decision. Stage B binds
@@ -30,6 +30,7 @@ pub const N: usize = 19;
 pub const LAST: usize = 128;
 
 fn start(statement: &[u8; 65], root: [u8; 32]) -> Result<Transcript<KH>> {
+    // This inner domain is part of the verified Tarn wire format (Front.lean).
     let mut t = Transcript::init_with_mode(0, 0, 0, root, [0; 32], b"starkryoshka/b1/core/v1")?;
     t.absorb(b"publics", 0, statement)?;
     Ok(t)

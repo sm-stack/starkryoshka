@@ -7,7 +7,7 @@ from fractions import Fraction
 from math import log2
 from pathlib import Path
 
-from . import core_pcs as b1, rvm, stage_b_rvm as sb, track2
+from . import rvm, stage_b_rvm as sb, track2
 from .field import GOLDILOCKS3
 from .profiles import LIMIT
 
@@ -55,9 +55,33 @@ DEGREE = max(POWERS, COPY_COUNT) - 1
 CORE_CONSTRAINTS = 69
 TERM_DEGREE = 18  # tag, position, at most sixteen extension values
 TERMS = 2 * 16 + 8  # paired copy fractions and the fixed block links
-ROWS = b1.ROWS
+
+# n17 Stage B schedule and folded terminal wire.
 CLOSING_BYTES = 7 * 2 * 24
-MAX_PROOF = b1.max_proof() + CLOSING_BYTES
+QUERIES = (14, 10)
+CORE_WORK = (24, 21)
+OUTER_WORK = (22, 21)
+HEIGHT = 11  # pad the high half of tree 1, still sample exactly 21 bits
+LEAF = (128, 3 * 32)
+MERKLE = sum(q * (HEIGHT + (n + 11) // 12) for q, n in zip(QUERIES, LEAF, strict=True))
+OUTER_TRANSCRIPT = 6 + 90 + 2 * 13 + 21 + 128 // 4
+ROWS = 3 * (MERKLE + OUTER_TRANSCRIPT + 9)
+PUBLIC = 3 * 32 + 2 * 96 + (107 + 12 * 6 + 2 + 7 * 2 + 1) * 24 + 2 * 8
+CONSTRAINTS = 68 + 58 + 32 + 4 + 16 + 8 + 8 + 2 + 1 + 3
+
+
+def max_proof():
+    """Worst case for independent outer binary multiproofs, all distinct."""
+    def siblings(log, q):
+        return 2 + sum(min(1 << i, q) for i in range(1, log)) - q
+
+    return (PUBLIC + 32 + 96 + (11 * 8 + 90) * 24
+            + CLOSING_BYTES + 10 * 144 + 32 + 96 + 16 + 128 * 24
+            + sum(q * payload + 32 * siblings(log, q)
+                  for q, log, payload in zip(QUERIES, (22, 21), (256, 768), strict=True)))
+
+
+MAX_PROOF = max_proof()
 GAS_LIMIT = 4_200_000
 CORE_LIMIT = 900_000
 
@@ -72,7 +96,7 @@ def offsets():
 def terminal_terms():
     """A degree-14 batch and seven quadratic rounds, in both commitments."""
     return {
-        "final batch": Fraction(4 + b1.QUERIES[1], GOLDILOCKS3.F),
+        "final batch": Fraction(4 + QUERIES[1], GOLDILOCKS3.F),
         "final sumcheck": Fraction(2 * 7, GOLDILOCKS3.F),
     }
 
@@ -82,15 +106,15 @@ def core_terms():
     piop = (CORE_CONSTRAINTS - 1 + 9 * 13 + 84
             + rvm.gkr_error(rvm.CORE_SHRINK_N19) * order
             + 2 * TERM_DEGREE * (TERMS << 13))
-    core = sb.beep_terms(7, piop, b1.QUERIES, b1.CORE_WORK)
+    core = sb.beep_terms(7, piop, QUERIES, CORE_WORK)
     core.update(terminal_terms())
     return core
 
 
 def outer_terms():
     # Charge delta and an extra degree for the independent group coin.
-    piop = sb.piop_numerator(b1.CONSTRAINTS, 11, 8, DEGREE + 1)
-    outer = sb.beep_terms(5, piop, b1.QUERIES, b1.OUTER_WORK)
+    piop = sb.piop_numerator(CONSTRAINTS, 11, 8, DEGREE + 1)
+    outer = sb.beep_terms(5, piop, QUERIES, OUTER_WORK)
     outer.update(terminal_terms())
     return outer
 

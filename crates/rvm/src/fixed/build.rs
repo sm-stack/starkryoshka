@@ -11,7 +11,7 @@ use crate::{
     gkr,
     layout::{Layout, slot},
     poly::{eq_table, interpolate},
-    proof::{OneTreePrefix, Result, public_words},
+    proof::{Result, public_words},
     recursion::{self, ProofReader},
     witness::permutation,
 };
@@ -295,6 +295,20 @@ fn split(x: &[Ef; WIDTH]) -> (Row<Ef>, Selectors) {
         proof::one_tree_row(&main),
         core::array::from_fn(|j| x[MAIN_OPENINGS + j]),
     )
+}
+
+/// One-tree machine reduction, before opening its commitment.
+pub struct OneTreePrefix {
+    /// Private lookup and zerocheck messages.
+    pub bytes: Vec<u8>,
+    /// Capacity after absorbing the openings.
+    pub state: Digest,
+    /// Public challenges and openings in transcript order.
+    pub public: Vec<Ef>,
+    /// Linear claim coefficients on the table in column-major order.
+    pub weights: Vec<Ef>,
+    /// Claimed inner product.
+    pub value: Ef,
 }
 
 /// Prove the copy sum and row identities. The caller supplies the seed

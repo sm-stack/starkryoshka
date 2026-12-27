@@ -37,7 +37,6 @@ pub(crate) trait Sink {
 }
 
 struct Gen<'a, S> {
-    triples: bool,
     sink: &'a mut S,
     w: Ef,
     d: Ef,
@@ -54,17 +53,17 @@ impl<S: Sink> Gen<'_, S> {
         self.w *= self.d;
         self.used += 1;
     }
-    /// Consecutive pins use one power per base lane or per cubic triple.
-    fn lanes(&mut self, row: usize, start: usize, values: &[Fp]) {
-        if self.triples {
-            let (groups, rest) = values.as_chunks::<3>();
-            assert_eq!(rest, []);
-            for (i, &x) in groups.iter().enumerate() {
-                self.term(row, Pattern::Triple(start + 3 * i), Ef::ONE);
-                self.close(Ef(x));
-            }
-            return;
+    /// One power per cubic triple in the base table.
+    fn triples(&mut self, row: usize, start: usize, values: &[Fp]) {
+        let (groups, rest) = values.as_chunks::<3>();
+        assert_eq!(rest, []);
+        for (i, &x) in groups.iter().enumerate() {
+            self.term(row, Pattern::Triple(start + 3 * i), Ef::ONE);
+            self.close(Ef(x));
         }
+    }
+    /// Boundary, index and padding pins use one power per base lane.
+    fn lanes(&mut self, row: usize, start: usize, values: &[Fp]) {
         let d = self.d;
         let len = values.len();
         self.term(
@@ -86,26 +85,12 @@ impl<S: Sink> Gen<'_, S> {
     }
     /// Claim that two ranges of `len` lanes are equal.
     fn copy(&mut self, len: usize, a: (usize, usize), b: (usize, usize)) {
-        if self.triples {
-            assert!(len.is_multiple_of(3));
-            for j in (0..len).step_by(3) {
-                self.term(a.0, Pattern::Triple(a.1 + j), Ef::ONE);
-                self.term(b.0, Pattern::Triple(b.1 + j), -Ef::ONE);
-                self.skip(1);
-            }
-            return;
+        assert!(len.is_multiple_of(3));
+        for j in (0..len).step_by(3) {
+            self.term(a.0, Pattern::Triple(a.1 + j), Ef::ONE);
+            self.term(b.0, Pattern::Triple(b.1 + j), -Ef::ONE);
+            self.close(Ef::ZERO);
         }
-        let base = self.d;
-        for ((row, start), sign) in [(a, Ef::ONE), (b, -Ef::ONE)] {
-            self.term(row, Pattern::Powers { start, len, base }, sign);
-        }
-        self.skip(len);
-    }
-    /// Advance by the number of independent copy claims.
-    fn skip(&mut self, len: usize) {
-        self.sink.value(Ef::ZERO);
-        self.w *= self.d.pow(len as u64);
-        self.used += len as u64;
     }
 }
 
@@ -122,7 +107,7 @@ const fn after(layer: usize, t: usize) -> (usize, usize) {
 /// The copies of the lookup argument: every layer row against the
 /// transcript, and the coordinate of every round against the coin of the
 /// layer above that defines it.
-fn lookup(g: &mut Gen<'_, impl Sink>, sum: Ef) {
+fn lookup(g: &mut Gen<'_, impl Sink>) {
     for layer in 0..=LAYERS {
         let row = layer_row(layer);
         for half in 0..2 {
@@ -131,9 +116,9 @@ fn lookup(g: &mut Gen<'_, impl Sink>, sum: Ef) {
         }
         g.copy(9, (row, NEXT_COINS), after(layer, 0));
         if layer == 0 {
-            // `N + sum D = 0` for the top nodes.
-            g.lanes(row, CLAIM_IN, &[Fp::ZERO; 3]);
-            g.lanes(row, LAMBDA, &sum.0);
+            // The fixed lookup starts with a zero claim and denominator weight.
+            g.triples(row, CLAIM_IN, &[Fp::ZERO; 3]);
+            g.triples(row, LAMBDA, &[Fp::ZERO; 3]);
         } else {
             g.copy(3, (row, CLAIM_IN), (3 * nodes(layer) - 1, CLAIM));
             g.copy(3, (row, LAMBDA), after(layer - 1, 2));
@@ -176,9 +161,7 @@ pub(crate) fn emit(
     group: Ef,
     sink: &mut impl Sink,
 ) -> (u64, u64) {
-    let fixed = replay.mode == crate::Mode::Fixed;
     let mut claims = Gen {
-        triples: fixed,
         sink,
         w: w0,
         d,
@@ -189,28 +172,27 @@ pub(crate) fn emit(
         start[3 * i] = x.0[0];
     }
     start[60..64].copy_from_slice(&lanes(&reduction.seed));
-    start[66] = Fp::from_u64(replay.mode.tag());
+    start[66] = Fp::from_u64(starkryoshka_rvm::fixed::COMMIT_TAG);
     for (i, block) in start.as_chunks::<12>().0.iter().enumerate() {
-        claims.lanes(3 * i, 0, block);
+        claims.triples(3 * i, 0, block);
     }
     let machine = &reduction.machine;
     for (i, coin) in machine[..2].iter().enumerate() {
-        claims.lanes(17, OUT + 3 * i, &coin.0);
+        claims.triples(17, OUT + 3 * i, &coin.0);
     }
     for j in 0..3 {
-        claims.lanes(236 + 3 * j, OUT, &machine[4 + j].0);
+        claims.triples(236 + 3 * j, OUT, &machine[4 + j].0);
     }
     for (i, j) in [2, 3, 7, 8].into_iter().enumerate() {
-        claims.lanes(287, OUT + 3 * i, &machine[j].0);
+        claims.triples(287, OUT + 3 * i, &machine[j].0);
     }
     for j in 0..13 {
-        claims.lanes(293 + 6 * j, OUT, &machine[9 + j].0);
+        claims.triples(293 + 6 * j, OUT, &machine[9 + j].0);
     }
     for i in 0..84 {
-        claims.lanes(366 + 3 * (i / 4), 3 * (i % 4), &machine[22 + i].0);
+        claims.triples(366 + 3 * (i / 4), 3 * (i % 4), &machine[22 + i].0);
     }
-    claims.lanes(428, OUT, &machine[106].0);
-    claims.triples = false;
+    claims.triples(428, OUT, &machine[106].0);
     claims.lanes(0, 12, &[TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
     claims.lanes(3 * NT, 12, &LEAF_CAP);
     claims.lanes(3 * NT + 2, A, &[Fp::from_u64(10), Fp::from_u64(11)]);
@@ -226,22 +208,16 @@ pub(crate) fn emit(
         );
     }
     claims.close(reduction.v);
-    let copies = if fixed {
-        // A fresh group coin multiplies the entire lookup polynomial.
-        // Both groups reuse the same delta, starting at exponent zero.
-        let mut g = Gen {
-            triples: true,
-            sink: claims.sink,
-            w: group,
-            d,
-            used: 0,
-        };
-        lookup(&mut g, replay.sum);
-        g.used
-    } else {
-        lookup(&mut claims, replay.sum);
-        0
+    // A fresh group coin multiplies the entire lookup polynomial.
+    // Both groups reuse the same delta, starting at exponent zero.
+    let mut copies = Gen {
+        sink: claims.sink,
+        w: group,
+        d,
+        used: 0,
     };
+    lookup(&mut copies);
+    let copy_count = copies.used;
     claims.term(layer_row(LAYERS), Pattern::Triple(CLAIM_OUT), replay.leaf);
     for i in 0..26 {
         claims.term(3 * (ZEROCHECK + i) - 1, Pattern::Triple(PRODUCT), -Ef::ONE);
@@ -259,7 +235,7 @@ pub(crate) fn emit(
     }
     claims.close(replay.air);
     leaves(&mut claims, reduction);
-    (claims.used, copies)
+    (claims.used, copy_count)
 }
 
 /// Pin each query index and the last four zero lanes of every 128-word

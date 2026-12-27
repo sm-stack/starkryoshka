@@ -227,8 +227,10 @@ The 65-byte statement and B1 Keccak core PCS framing remain the same.
 The Poseidon2 transcript begins with a fixed description, the image
 and nine public words. The four post-DEEP seed lanes are followed by
 tag `0x5643`. The outer domain is `starkryoshka/vmless/outer/v1`.
-The application selects the verifier before parsing the proof.
-B1 still has its own verifier and fixtures.
+The inner domain remains `starkryoshka/b1/core/v1`. Both Rust
+(`beep/src/recursive.rs`) and the verified Tarn `src/Front.lean` absorb
+that exact string. The prototype verifier and its separate fixtures
+have been retired.
 
 Both codes use random-domain logs 22 and 21, widths 4,096 and 128,
 four cubic DEEP samples and 14 and 10 draws with replacement.
@@ -483,28 +485,27 @@ protocol changed. The peak is the larger sample of the two runs.
 
 ## Verification and reproduction
 
-Run from the Valencia repository root. The Counter n20 proof, statement
-and program are the existing `.context/tmp/counter.{n20,input,program}`
-files. Production and Case A use checked-in n20 inputs. Each run checks
+Run from the repository root. The `prepare-counter` command creates the
+Counter n20 proof, statement and program in `.context/tmp`. Production and Case A use checked-in n20 inputs. Each run checks
 the input, rebuilds the same image and asserts that the outer statement
 equals its checked-in counterpart. The example caches only raw proofs
-under `.context/tmp/*.vmless`. Set `B1_REBUILD=1` to regenerate them.
+under `.context/tmp/*.vmless`. Set `VMLESS_REBUILD=1` to regenerate them.
 The wrapped fixtures are under `crates/stage-b-core-pcs/fixtures/vmless`.
 
 ```sh
-guard=/Users/smstack/conductor/workspaces/starkryoshka/sydney/.context/tmp/global_h.sh
+guard="$PWD/.context/tmp/global_h.sh"
 export UV_CACHE_DIR="$PWD/.context/tmp/uv-cache"
-for name in production counter case_a
+for name in prepare-counter production counter case_a
 do
     "$guard" 3.5 cargo run --release -j 1 -p starkryoshka-stage-b-core-pcs \
-        --features prover --example b1 -- "$name" --vmless || break
+        --features prover --example vmless -- "$name" || exit 1
 done
 "$guard" 3.5 cargo test --release -j 1 -p starkryoshka-rvm -p starkryoshka-beep \
     -p starkryoshka-stage-b-core-pcs --features prover --lib
 "$guard" 3.5 cargo test --release -j 1 -p starkryoshka-stage-b-core-pcs
 "$guard" 3.5 env PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.vmless_core
 "$guard" 3.5 uv run --with pytest python -m pytest -q \
-    soundcalc/tests/test_vmless_core.py soundcalc/tests/test_core_pcs.py \
+    soundcalc/tests/test_vmless_core.py \
     soundcalc/tests/test_beep.py soundcalc/tests/test_rvm.py soundcalc/tests/test_stage_b_rvm.py
 ```
 
