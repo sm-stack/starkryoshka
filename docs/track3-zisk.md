@@ -152,8 +152,8 @@ On a private Foundry Anvil Osaka deployment, `addChain(0, programs)`
 returned index 0. A separate `register(0, 0, vk)` transaction returned
 the pinned chained key. A fresh `verifyFor(0, 0, vk, pvh, proof)`
 transaction succeeded with 38,980 bytes of calldata, 641,128 intrinsic
-gas and 3,937,921 execution gas, for **4,579,049 gas**. The same registry
-accepted leanVM Case A at id 3 with 4,573,828 gas. Its index was zero
+gas and 3,937,955 execution gas, for **4,579,083 gas**. The same registry
+accepted leanVM Case A at id 3 with 4,573,862 gas. Its index was zero
 here, accounting for 12 gas less than index two in the backbone report.
 
 The runner checks the deployed code against the pinned bundle in an
@@ -161,10 +161,10 @@ isolated scratch tree. It requires `InvalidProof()` for a registered
 wrong key, a changed output hash, four changed proof positions, replay
 under another guest and identical chain parameters registered under the
 wrong VM. The original Track 3 run used ID 1 only as a rejection
-control. The [three-route replay](track4-sp1.md#measured-chain)
+control. The [five-route replay](track4-sp1.md#measured-chain)
 registered SP1 v2, ZisK and leanVM together and repeated all cross-ID
-checks on that deployment. The unchanged manifest has SHA-256
-`f73b01abacd8844a55b9ca7cd611ed5a4f7824bb0c9b26ea25cda2849d8eb262`.
+checks on that deployment. The S-31 manifest has SHA-256
+`aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8`.
 
 ## Soundness scope
 

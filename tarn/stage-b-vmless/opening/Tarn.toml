@@ -70,4 +70,4 @@ max_module_bytes = 22000
 [[bench]]
 name = "Production"
 calldata_file = ".tarn/fixtures/production.bin"
-returns = [1]
+returns = ["0x367b9bec7eb7ba6a5d6bedcf3c34822266a9e184d20deb5cb8da8fbdbdb62335"]

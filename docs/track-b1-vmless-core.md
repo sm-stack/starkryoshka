@@ -2,14 +2,14 @@
 
 ## Decision
 
-**The largest complete cold Osaka receipt was 4,589,148 gas**, on
+**The largest receipt in the three-route Osaka replay was 4,589,182 gas**, on
 Production. All three routes passed the revised 4.8M gate on a single
-deployment, with 210,852 gas to spare. This is 188,500 above the
-4,400,648 screening estimate and 389,148 above the original 4.2M goal.
+deployment, with 210,818 gas to spare. This is 188,534 above the
+4,400,648 screening estimate and 389,182 above the original 4.2M goal.
 The 4.0M stretch goal and the original 900,000 core budget remain open.
 
-Depth-three Case A used **4,573,840 gas**, saving 1,012,276 (18.12%)
-against [B1](track-b1-core-pcs.md) and 1,741,666 (27.58%) against the
+Depth-three Case A used **4,573,874 gas**, saving 1,012,242 (18.12%)
+against [B1](track-b1-core-pcs.md) and 1,741,632 (27.58%) against the
 [frozen 6,315,506 transaction](l1-backbone-interface.md#i-7-bridge).
 The fixed verifier retains n19, reduces the maximum delta exponent to
 320 and uses 2,046 of 2,048 Stage B rows. The five-layer wrapper union
@@ -24,13 +24,17 @@ Foundry Anvil ran one `ProgramChainRegistry.verifyFor` transaction per
 proof with the Osaka hardfork and the transaction gas limit enabled.
 Deployment, chain addition and key registration ran in separate
 transactions. All three cold receipts exceed their calldata floor.
-The fast and full PGO columns use the final sources and identical proofs.
+The fast columns here and below are historical, before S-31. The PGO
+measurements use the new S-31 dispatcher and the same proofs. This run
+assigns indices 0, 1 and 2 in table order. The [five-route replay](track4-sp1.md#measured-chain)
+puts Case A first, adding 12 intrinsic gas to Production and saving 12
+on Case A. The largest five-route receipt is **4,589,194 gas**.
 
 | Route | Depth | Proof B | Calldata B | Fast gas | PGO execution | **PGO receipt** | Saved vs B1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Production | 2 | 38,816 | 39,012 | 4,996,788 | 3,948,156 | **4,589,148** | 982,495 |
-| Counter | 2 | 38,656 | 38,852 | 4,982,992 | 3,936,607 | **4,575,603** | 1,005,941 |
-| Case A | 3 | 38,752 | 38,948 | 4,981,222 | 3,933,404 | **4,573,840** | 1,012,276 |
+| Production | 2 | 38,816 | 39,012 | 4,996,788 | 3,948,190 | **4,589,182** | 982,461 |
+| Counter | 2 | 38,656 | 38,852 | 4,982,992 | 3,936,641 | **4,575,637** | 1,005,907 |
+| Case A | 3 | 38,752 | 38,948 | 4,981,222 | 3,933,438 | **4,573,874** | 1,012,242 |
 
 ### Transaction breakdown
 
@@ -44,13 +48,13 @@ satellite computes the opening functional.
 |---|---:|---:|---:|
 | Base and calldata | 640,992 | 638,996 | 640,436 |
 | Registry | 33,912 | 33,757 | 33,850 |
-| Dispatcher | 16,193 | 16,138 | 16,171 |
+| Dispatcher | 16,227 | 16,172 | 16,205 |
 | Reduction Main, excluding both AIR calls | 1,443,603 | 1,443,603 | 1,443,603 |
 | Satellite, fixed AIR and copy checks | 595,045 | 595,045 | 595,045 |
 | Satellite, Stage B AIR | 184,358 | 184,358 | 184,358 |
 | Opening Main, excluding functional | 914,784 | 903,445 | 900,116 |
 | Satellite, opening functional | 760,261 | 760,261 | 760,261 |
-| **Receipt** | **4,589,148** | **4,575,603** | **4,573,840** |
+| **Receipt** | **4,589,182** | **4,575,637** | **4,573,874** |
 
 ### Work within the two Tarn calls
 
@@ -110,11 +114,11 @@ variation on these fixtures.
 | Runtime | Fast B | Full PGO B | PGO headroom to 24,576 B |
 |---|---:|---:|---:|
 | Registry | 6,111 | 6,111 | 18,465 |
-| Dispatcher | 162 | 162 | 24,414 |
+| Dispatcher | 162 | 205 | 24,371 |
 | Reduction Main | 22,306 | 23,204 | 1,372 |
 | Fixed AIR satellite | 19,035 | 22,249 | 2,327 |
 | Inner PCS satellite | 9,628 | in Main | — |
-| Opening Main | 14,122 | 13,194 | 11,382 |
+| Opening Main | 14,122 | 13,225 | 11,351 |
 | Functional satellite | 10,111 | 9,585 | 14,991 |
 
 Full PGO moved the remaining Stage B AIR into the fixed AIR satellite.
@@ -459,8 +463,9 @@ image checks, selectors, reductions and proof parsing run in Tarn.
    `VmlessOpening` authenticates the queried leaves, checks the proof
    ends exactly after the seven closing rounds, folds the 128 coefficients
    and checks the final equation against the factored functional.
-   The dispatcher requires a successful 32-byte reply. The registry
-   accepts only the value one.
+   The dispatcher requires a successful, exactly 32-byte reply equal to
+   `keccak256("starkryoshka/vmless/opening/ok/v1")`. It then returns
+   the registry's canonical word `1`. A bare `1` from OPENING reverts.
 
 The internal suffix costs execution gas but no transaction calldata.
 Neither Tarn entry point is a standalone proof verifier. In particular
@@ -504,7 +509,7 @@ public core reduction, the first DEEP response and both ends of the
 closing messages. This suite checks the return value and reverts.
 The separate Anvil transactions reported above provide the cold gas numbers.
 
-The integrated release runs passed 129 tests with default features
+The pre-freeze integrated release runs passed 129 tests with default features
 and 206 with all features. The latter included 15 BEEP, 55 RVM, four
 fixed Stage B and 17 frozen Stage B RVM tests. The two runs skipped
 three and twelve opt-in tests respectively. All 183 soundcalc tests
@@ -513,42 +518,35 @@ passed. Regenerating Production from its n20 input reproduced the
 
 ### Translation validation
 
-Both packages passed `tarn verify -j 1` with `Tarn.Gen.GenBundle` at
-`276fce5`. Integration reused the verified bytecode and checked the
-unchanged inputs, runtime pins, cold receipts and per-call gas against
-the release bundle. It did not rerun PGO or translation validation.
-StageBVmless passed 450 proof modules and two tamper checks.
-VmlessOpening passed 104 modules and two tamper checks. The final run
-reused the reduction proof cache after confirming the same bytecode.
-The peak sampled process-tree RSS for that run was 1.81 GB.
+Both packages were rebuilt with the pinned compiler and passed
+`tarn verify -j 1 --opt-jobs 1` with `Tarn.Gen.GenBundle`. StageBVmless
+passed 450 modules and VmlessOpening passed 104. Each rejected both
+tampered artifacts. Peak sampled RSS was 2.90 GiB during the build
+and 1.86 GiB during verification.
 
 | Tarn runtime | SHA-256 of deployed bytes |
 |---|---|
 | StageBVmless | `31050ee26090201282560900a691c0c34f343c18541c2e740914d33278bd3b24` |
 | AIR satellite | `4ee865b61941650091800789eaf0a06332ffcc6af23e75bf5b7e231344f000f3` |
-| VmlessOpening | `27f536b9e812161cfca8c57441b40b3f2af3b272f1c7994c4ee9810fd4febe5d` |
+| VmlessOpening | `c0239e07bf3e5a62617dbdd7a8d3de7e16a72e8e1b865c3437b567faf9c27cb9` |
 | Functional satellite | `2c19d20ecc1a11d1c9ef4f5006d3b3ee96221e8b28ff4226e36e1301d363fe4e` |
 
 Each generated theorem relates the runtime to its Tarn entry point
 for every calldata input under its satellite code pin. Both report
 `[propext, Quot.sound]`. The registry constructor checks the deployed
 code hashes. The dispatcher Keccak-256 pin is
-`0xa00aeead79cfc62256004ec10195d5760a04d2cb784c882b61c8ccb2a3aedc19`.
+`0x3bcac22dbb299a74d0ffb99c53b190b2c2ff12ab561e8f915f04e373ab722789`.
 The Solidity dispatcher, registry, composition of their calls and
 end-to-end proof-system soundness are outside this validation scope.
-No `BeepSoundness.lean` proof or separate kernel audit was run.
 
-### Freeze TODOs
+### S-31 opening return word
 
-- **S-28** remains open. Instantiate the end-to-end `BeepSoundness.lean`
-  argument for both actual BEEP schedules, their folded terminals and
-  the composed fixed verifier. The 450 + 104 modules establish Tarn
-  translation correctness under satellite pins.
-- **S-31** is deferred to the next Tarn rebuild. Give `OPENING` a
-  distinct magic return word, have `Dispatch` check it and return the
-  registry's canonical success word `1`, then repeat translation
-  validation, refresh the pins and measure all routes again. The
-  current opening returns `1` and the dispatcher forwards that word.
+The new return value adds 31 bytes to OPENING. Both satellites and the
+reduction are byte-identical to the earlier deployment. Dispatch adds
+43 bytes and 34 execution gas. The Forge test exercises the correct
+word, bare one, a one-bit mutation and replies of 0, 31 and 33 bytes.
+The registry's public interface stays unchanged. Deployment requires
+the new opening address and code pins.
 
 ## Rust results and exact calldata accounting
 
@@ -605,6 +603,7 @@ guard="$PWD/.context/tmp/global_h.sh"
 "$guard" 3.5 python3 scripts/vmless.py sources
 "$guard" 3.5 python3 scripts/vmless.py restore .context/tmp/stage-b-vmless-osaka.zip
 "$guard" 3.5 python3 scripts/vmless.py foundry
+"$guard" 3.5 python3 scripts/track_osaka.py
 ```
 
 `restore` stages only the runtime and deployment files. It refuses to

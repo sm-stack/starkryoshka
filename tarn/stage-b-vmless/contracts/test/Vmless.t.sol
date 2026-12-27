@@ -6,6 +6,7 @@ import {IProgramChainRegistry} from "../src/IProgramChainRegistry.sol";
 import {StageBVmlessDeploy} from "../src/generated/StageBVmlessDeploy.sol";
 import {STAGE_B_RVM_CORE_HASH} from "../src/generated/StageBRvmCoreHash.sol";
 import {VmlessOpeningDeploy} from "../src/generated/VmlessOpeningDeploy.sol";
+import {REDUCTION, OPENING} from "../src/generated/Targets.sol";
 import {Dispatch} from "../Dispatch.sol";
 
 interface Vm {
@@ -14,6 +15,32 @@ interface Vm {
     function parseJsonBytes32(string calldata, string calldata) external pure returns (bytes32);
     function parseJsonBytes32Array(string calldata, string calldata) external pure returns (bytes32[] memory);
     function expectRevert(bytes4) external;
+    function mockCall(address, bytes calldata, bytes calldata) external;
+    function clearMockedCalls() external;
+}
+
+contract DispatchTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    bytes32 constant MAGIC = keccak256("starkryoshka/vmless/opening/ok/v1");
+
+    function reply(Dispatch dispatch, bytes memory result, bool valid) private {
+        vm.mockCall(REDUCTION, hex"", new bytes(2368));
+        vm.mockCall(OPENING, hex"", result);
+        (bool ok, bytes memory data) = address(dispatch).staticcall(hex"12345678");
+        require(ok == valid, "opening status");
+        if (ok) require(data.length == 32 && abi.decode(data, (uint256)) == 1, "registry result");
+        vm.clearMockedCalls();
+    }
+
+    function test_only_exact_opening_magic_is_success() public {
+        Dispatch dispatch = new Dispatch();
+        reply(dispatch, abi.encode(MAGIC), true);
+        reply(dispatch, abi.encode(uint256(1)), false);
+        reply(dispatch, abi.encode(MAGIC ^ bytes32(uint256(1))), false);
+        reply(dispatch, hex"", false);
+        reply(dispatch, abi.encodePacked(bytes31(MAGIC)), false);
+        reply(dispatch, abi.encodePacked(MAGIC, bytes1(0)), false);
+    }
 }
 
 contract VmlessTest {

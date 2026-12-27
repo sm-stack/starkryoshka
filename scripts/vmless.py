@@ -125,7 +125,7 @@ def tarn(command, package):
     args = [TARN / "target/release/tarn", command, "-j", "1"]
     if fast:
         args.append("--fast")
-    if command == "build":
+    if command in {"build", "verify"}:
         args += ["--opt-jobs", "1"]
     subprocess.run(args, cwd=package, check=True)
 

@@ -10,6 +10,7 @@ contract Dispatch {
     fallback() external {
         address first = REDUCTION;
         address last = OPENING;
+        bytes32 openingOk = keccak256("starkryoshka/vmless/opening/ok/v1");
         assembly ("memory-safe") {
             let data := mload(0x40)
             let size := calldatasize()
@@ -18,6 +19,8 @@ contract Dispatch {
             if iszero(eq(returndatasize(), 2368)) { revert(0, 0) }
             if iszero(staticcall(gas(), last, data, add(size, 2368), data, 32)) { revert(0, 0) }
             if iszero(eq(returndatasize(), 32)) { revert(0, 0) }
+            if iszero(eq(mload(data), openingOk)) { revert(0, 0) }
+            mstore(data, 1)
             return(data, 32)
         }
     }

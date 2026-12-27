@@ -15,7 +15,7 @@ from vmless import keccak, tx, word
 def stage(root):
     """Keep Forge's generated sources, cache and out entirely outside the frozen packages."""
     if sha256(vm.MANIFEST.read_bytes()).hexdigest() != (
-        "f73b01abacd8844a55b9ca7cd611ed5a4f7824bb0c9b26ea25cda2849d8eb262"
+        "aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8"
     ):
         raise ValueError("unexpected Stage B manifest")
     vm.checked_inputs()
@@ -96,6 +96,36 @@ def route(vm_id, path, proof):
     return vm_id, programs, key, digest, v, proof
 
 
+def receipt(node, registry, header, digest, proof):
+    data = call(header, digest, proof)
+    _, gas = tx(node, data, registry, word(1))
+    if gas >= 4_600_000:
+        raise ValueError(f"cold receipt too expensive: {gas}")
+    tokens = 4 * len(data) - 3 * data.count(0)
+    intrinsic = 21000 + 4 * tokens
+    return dict(registry=registry, proof=len(proof), calldata=len(data),
+                intrinsic=intrinsic, execution=gas-intrinsic, receipt=gas)
+
+
+def generic_routes(node, registry, receipts):
+    """Append both depth-two chains to the deployment with Case A at ID 3, index zero."""
+    info = json.loads((vm.SOURCE / "test/fixtures/registry.json").read_text())
+    for i, (name, adapter, shrink, vk) in enumerate((
+        ("production", "adapter", "shrink", "vk"),
+        ("counter", "counterAdapter", "counterShrink", "counterVk"),
+    ), 1):
+        statement = (vm.BASE / f"{name}.statement").read_bytes()
+        proof = (vm.PROOFS / f"{name}.bin").read_bytes()
+        if len(statement) != 65 or statement[0] != 3 or not 0 < len(proof) < 40000:
+            raise ValueError("invalid generic route")
+        programs = b"".join(bytes.fromhex(info[k][2:]) for k in (adapter, shrink))
+        tx(node, ADD + word(3) + word(64) + word(2) + programs, registry, word(i))
+        header = word(3) + word(i) + bytes.fromhex(info[vk][2:])
+        tx(node, REGISTER + header, registry, statement[1:33])
+        receipts[name] = receipt(node, registry, header, statement[33:], proof)
+        print(name, receipts[name], flush=True)
+
+
 def measure(node, contracts, routes):
     registry = install(node, contracts)
     headers = {}
@@ -107,12 +137,7 @@ def measure(node, contracts, routes):
         headers[vm_id] = header
     for vm_id, _, _, digest, _, proof in routes:
         header = headers[vm_id]
-        data = call(header, digest, proof)
-        _, gas = tx(node, data, registry, word(1))
-        tokens = 4 * len(data) - 3 * data.count(0)
-        intrinsic = 21000 + 4 * tokens
-        receipts[vm_id] = dict(registry=registry, proof=len(proof), calldata=len(data),
-                               intrinsic=intrinsic, execution=gas-intrinsic, receipt=gas)
+        receipts[vm_id] = receipt(node, registry, header, digest, proof)
         print(vm_id, receipts[vm_id], flush=True)
         tx(node, REGISTER + flip(header), registry)
         reject(node, registry, call(flip(header), digest, proof))
@@ -122,6 +147,7 @@ def measure(node, contracts, routes):
         for other, foreign in headers.items():
             if other != vm_id:
                 reject(node, registry, call(foreign, digest, proof))
+    generic_routes(node, registry, receipts)
     # Hold program key, hash and proof fixed and change only the VM ID.
     # These extra local entries are negative controls, never proof fixtures.
     for vm_id, programs, key, digest, v, proof in routes:

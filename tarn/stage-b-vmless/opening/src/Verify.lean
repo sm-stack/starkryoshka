@@ -90,6 +90,7 @@ def run : Pure (List Nat) := Pure.withCall <| tarn_do
     s ← Final.run s
     c ← Functional.run c
     require! thin s[S.claim] == thin (mul s[S.value] (s[S.rest]+c[C.ktotal]))
-    return [1 + ((← anchor) &&& 0)]
+    -- keccak256("starkryoshka/vmless/opening/ok/v1")
+    return [0x367b9bec7eb7ba6a5d6bedcf3c34822266a9e184d20deb5cb8da8fbdbdb62335 + ((← anchor) &&& 0)]
 
 end Vmless

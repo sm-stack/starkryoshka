@@ -172,26 +172,30 @@ wire has SHA-256
 `084c08088331a9bed3c09c737d0daa5b3e32872c8546dab68ac6bb897f80a89a`.
 
 The [Osaka runner](../scripts/track_osaka.py) checked the manifest and
-all five runtime pins before calling the unchanged contracts. On one
+all five runtime pins before calling the S-31 contracts. On one
 private Foundry Anvil deployment, registry
-`0x5fc8d32690cc91d4c39d9d3abcbd16989f875707`, all three `addChain`
+`0x5fc8d32690cc91d4c39d9d3abcbd16989f875707`, the first three `addChain`
 calls returned index zero within their respective IDs. Each separate
 `register` transaction returned the expected I-5 chained key. Each
 `verifyFor` measurement used a fresh transaction after registration.
 
 | VM | ID | Proof bytes | Calldata bytes | Intrinsic gas | Execution gas | Cold receipt gas |
 |---|---:|---:|---:|---:|---:|---:|
-| leanVM Case A | 3 | 38,752 | 38,948 | 640,424 | 3,933,404 | 4,573,828 |
-| ZisK | 0 | 38,784 | 38,980 | 641,128 | 3,937,921 | 4,579,049 |
-| SP1 | 1 | 38,848 | 39,044 | 642,344 | 3,931,545 | **4,573,889** |
+| leanVM Case A | 3 | 38,752 | 38,948 | 640,424 | 3,933,438 | 4,573,862 |
+| ZisK | 0 | 38,784 | 38,980 | 641,128 | 3,937,955 | 4,579,083 |
+| SP1 | 1 | 38,848 | 39,044 | 642,344 | 3,931,579 | **4,573,923** |
 
-For each proof the runner required `InvalidProof()` with a registered
+The same deployment then added Production and Counter at ID 3,
+indices 1 and 2. Their cold receipts were 4,589,194 and 4,575,637 gas.
+The dispatcher check adds 34 execution gas to each route.
+
+For each of the three VM proofs the runner required `InvalidProof()` with a registered
 wrong key, a changed public digest, four individual byte flips and
 each other guest's header. It then registered the same chain and key
 under both other VM IDs to isolate the ID check. All 30 rejection
 calls passed. The reference leanVM receipt used chain index two.
-Index zero saves 12 intrinsic gas. The frozen manifest SHA-256 remains
-`f73b01abacd8844a55b9ca7cd611ed5a4f7824bb0c9b26ea25cda2849d8eb262`.
+Index zero saves 12 intrinsic gas. The frozen S-31 manifest SHA-256 is
+`aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8`.
 
 ## Soundness scope
 
