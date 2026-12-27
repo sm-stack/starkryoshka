@@ -1643,3 +1643,21 @@ pub(crate) fn permutation_rows<A: Arith>(
     }
     result
 }
+
+/// Shared arithmetic and permutation polynomials without the memory,
+/// program or chain lookups. The dedicated circuit supplies its own wiring.
+pub(crate) fn block_constraints(
+    row: &Row<Ef>,
+    selectors: &[Ef; sel::COUNT],
+    alpha: Ef,
+    image: Digest,
+) -> Ef {
+    let relation = Relation {
+        alpha: powers(&mut Native, alpha),
+        beta: [Ef::ZERO; bus::WIDTH],
+        gamma: Ef::ZERO,
+        public: Ef::ZERO,
+        program: lift(image),
+    };
+    evaluate_with(&mut Native, row, selectors, &relation, |_, _| Ef::ZERO)
+}

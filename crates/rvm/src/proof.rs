@@ -505,7 +505,7 @@ pub fn verify<M: Air>(key: &Key<M>, public: PublicInputs, proof: &[u8]) -> Resul
 }
 
 /// Weights of the lookup terms in the claim that ends the lookup argument.
-fn batch(term: &[Ef; gkr::TERM_LOG], lambda: Ef) -> Batch<Ef> {
+pub(crate) fn batch(term: &[Ef; gkr::TERM_LOG], lambda: Ef) -> Batch<Ef> {
     let mut eq = [Ef::ONE; LEAVES];
     for (b, &c) in term.iter().enumerate() {
         for (i, x) in eq.iter_mut().enumerate() {
@@ -520,7 +520,7 @@ fn batch(term: &[Ef; gkr::TERM_LOG], lambda: Ef) -> Batch<Ef> {
 }
 
 /// The openings of a one-tree machine as a row.
-fn one_tree_row(main: &[Ef; MAIN_OPENINGS]) -> Row<Ef> {
+pub(crate) fn one_tree_row(main: &[Ef; MAIN_OPENINGS]) -> Row<Ef> {
     opened_row(main, &[Ef::ZERO; AUX_OPENINGS])
 }
 
@@ -978,7 +978,9 @@ mod prover {
 
     /// One-tree machine reduction, before opening its commitment.
     pub struct OneTreePrefix {
-        /// Seed, first word, nested lookup and zerocheck, then main openings.
+        /// Serialized prefix. The B1 machine includes seed, first word,
+        /// nested lookup, zerocheck and main openings. The fixed circuit
+        /// sends only the private lookup and zerocheck messages here.
         pub bytes: Vec<u8>,
         /// Capacity after absorbing the openings.
         pub state: Digest,

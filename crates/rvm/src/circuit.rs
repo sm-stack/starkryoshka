@@ -25,7 +25,7 @@ const MAX_LEVELS: usize = 14;
 /// Regions of the memory. Their first cells are known only once the circuit
 /// is complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Region {
+pub(crate) enum Region {
     Fixed,
     Constant,
     TapeIn,
@@ -35,7 +35,7 @@ enum Region {
 
 /// A memory cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Var(Region, usize);
+pub struct Var(pub(crate) Region, pub(crate) usize);
 
 impl Var {
     /// The cell holding zero.
@@ -185,6 +185,9 @@ impl Circuit {
             folds: [Vec::new(), Vec::new()],
             chain: Vec::new(),
         }
+    }
+    pub(crate) fn constant_count(&self) -> usize {
+        self.constants.len()
     }
     /// Value of a cell.
     #[must_use]
