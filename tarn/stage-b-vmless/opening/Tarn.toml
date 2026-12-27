@@ -62,7 +62,10 @@ frames = [
   "Vmless.closeOuter",
   "Vmless.Functional.cubic",
 ]
-max_contracts = 12
+# Use the split planner, which checks candidate layouts with GenBundle
+# before selection. The pinned GenArr rejects the monolithic resume loop.
+max_contracts = 2
+max_module_bytes = 22000
 
 [[bench]]
 name = "Production"
