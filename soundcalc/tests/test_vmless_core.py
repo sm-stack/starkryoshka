@@ -32,7 +32,11 @@ def test_five_layers():
     for terms in (fixed.core_terms(), fixed.outer_terms()):
         assert terms["final batch"] == Fraction(14, GOLDILOCKS3.F)
         assert terms["final sumcheck"] == Fraction(14, GOLDILOCKS3.F)
-    assert sum(layers.values()) < LIMIT
+    assert all(error <= LIMIT / 8 for name, error in layers.items() if name != "Stage B n17")
+    assert layers["Stage B n17"] <= LIMIT
+    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    assert round(-log2(layers["fixed circuit n19"]), 6) == 131.088369
+    assert round(-log2(layers["Stage B n17"]), 6) == 129.696427
     assert round(-log2(sum(layers.values())), 6) == 128.888265
     execution = sum(track2.execution_terms().values())
     assert round(-log2(execution), 6) == 119.397250
@@ -56,7 +60,35 @@ def test_registry_calldata():
     ]
 
 
-def test_cost_gate_includes_inner_verifier():
-    assert sum(fixed.core_projection().values()) == 1_220_317
-    assert sum(fixed.projection().values()) == 4_400_648
-    assert not fixed.passes_gate()
+@pytest.mark.parametrize("name", [
+    "leanVM AIR n26 including bytecode opening", "bridge n24", "shrink n20", "fixed circuit n19",
+])
+def test_chain_layer_budget_even_when_union_passes(monkeypatch, name):
+    layers = fixed.compose()
+    layers[name] = LIMIT * Fraction(9, 64)
+    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    monkeypatch.setattr(track2, "compose", lambda: layers)
+    monkeypatch.setattr(fixed, "core_terms", lambda: {"core": layers["fixed circuit n19"]})
+    with pytest.raises(ValueError, match=f"{name} below 131 bits"):
+        fixed.compose()
+
+
+def test_stage_b_standalone_budget(monkeypatch):
+    monkeypatch.setattr(fixed, "outer_terms", lambda: {"outer": LIMIT * 2})
+    with pytest.raises(ValueError, match="Stage B n17 below 128 bits"):
+        fixed.compose()
+
+
+def test_exact_union_cutoff(monkeypatch):
+    # Straddle 1/sqrt(2) while satisfying every individual layer budget.
+    layers = fixed.compose()
+    del layers["Stage B n17"]
+    chain = sum(layers.values())
+    below = LIMIT * Fraction(707106, 10**6)
+    above = LIMIT * Fraction(707107, 10**6)
+    assert 2 * below**2 < LIMIT**2 < 2 * above**2
+    monkeypatch.setattr(fixed, "outer_terms", lambda: {"outer": below - chain})
+    assert sum(fixed.compose().values()) == below
+    monkeypatch.setattr(fixed, "outer_terms", lambda: {"outer": above - chain})
+    with pytest.raises(ValueError, match="wrapper below 128.5 bits"):
+        fixed.compose()

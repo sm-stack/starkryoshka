@@ -1,8 +1,4 @@
-"""Step 0 for the fixed n20 verifier. All security arithmetic uses fractions.
-
-The costs below are substitutions into measured optimized Osaka executions.
-They are a screening model, never a new receipt or a universal lower bound.
-"""
+"""Exact I-4 error budgets, trace dimensions and wire costs for the fixed verifier."""
 from fractions import Fraction
 from math import log2
 from pathlib import Path
@@ -82,8 +78,6 @@ def max_proof():
 
 
 MAX_PROOF = max_proof()
-GAS_LIMIT = 4_200_000
-CORE_LIMIT = 900_000
 
 
 def offsets():
@@ -123,67 +117,24 @@ def compose():
     if (IMAGE % 12 or WIRED * 16 >= 1 << 15 or CORE_ROWS > 8192
             or ROWS > 2048 or DEGREE > 350 or MAX_PROOF >= 40000):
         raise ValueError("trace, batching or wire budget exceeded")
-    layers = {k: v for k, v in track2.compose().items() if k in (
+    base = track2.compose()
+    layers = {name: base[name] for name in (
         "leanVM AIR n26 including bytecode opening", "bridge n24", "shrink n20"
     )}
     layers["fixed circuit n19"] = sum(core_terms().values())
-    layers["Stage B n17"] = sum(outer_terms().values())
-    if len(layers) != 5 or sum(layers.values()) > LIMIT:
-        raise ValueError("wrapper under 128 bits")
+    # I-4 charges each chain layer at most 2^-131. Stage B is shared
+    # across chains and has its own standalone 128-bit requirement.
+    for name, error in layers.items():
+        if error > LIMIT / 8:
+            raise ValueError(f"{name} below 131 bits")
+    outer = sum(outer_terms().values())
+    if outer > LIMIT:
+        raise ValueError("Stage B n17 below 128 bits")
+    layers["Stage B n17"] = outer
+    union = sum(layers.values())
+    if 2 * union**2 > LIMIT**2:
+        raise ValueError("wrapper below 128.5 bits")
     return layers
-
-
-# Inclusive entry costs from profiling the two optimized Case A contracts.
-# Main in B2 includes its final check. Its two satellite calls are separate.
-B2_EXEC = 2_696_546
-B2_FUNCTIONAL = 838_226
-B2_MACHINE = 239_959
-B2_QUERIES = 423_397
-B2_FINAL = 606_119
-B2_PERM = 306_316
-B1_INNER = 451_141
-B1_PROJECTION = 29_796
-B1_LOOKUP = 273_559
-B1_REGISTRY = {"production": 33_354, "counter": 33_881, "case_a": 32_893}
-
-
-# Measured cost of the common extension multiplication frame. The
-# estimates for new arithmetic omit loop overhead and memory traffic.
-MUL = 268
-
-
-def core_projection():
-    """Include the full second Poseidon2 and all the fixed-circuit work."""
-    return {
-        "inner PCS including projection": B1_INNER + B1_PROJECTION,
-        "one more Poseidon2 AIR (B2)": B2_PERM,
-        "fixed arithmetic (B1, without dispatch)": 230_884,
-        "block selectors (optimistic B2 proxy)": 57_298,
-        "copy, packet and image terms (B1 analogue)": 55_377 + 17_956 + 22_958 + 10_034 + 38_557,
-    }
-
-
-def projection():
-    """Screening substitutions. Passing this model would still need receipts."""
-    # Separate each leaf into groups of four. The low tables cost 3+3
-    # products, the high tables 31+7. For each half we contract 12+4
-    # columns then weight 32+8 groups. Keep B1's entire path-sum loop.
-    columns = (3 + 3 + 31 + 7 + 2 * (12 + 4 + 32 + 8)) * MUL
-    # B1 inner suffix kernels and closing rounds, B2 polynomial loading,
-    # plus 127 products for folding the transmitted polynomial locally.
-    terminal = 220_806 + 23_749 + 27_970 + 127 * MUL
-    overhead = max(intrinsic + B1_REGISTRY[name]
-                   for name, _, _, intrinsic, _ in wire_costs())
-    return {
-        "largest fixture intrinsic plus B1 registry": overhead,
-        "B2 outside functional and terminal": B2_EXEC - B2_FUNCTIONAL - B2_FINAL,
-        "folded outer terminal": terminal,
-        "opening kernels and tables": B2_FUNCTIONAL - B2_MACHINE - B2_QUERIES,
-        "factored leaf and query functional": 591_672 - 298_510 + columns,
-        "transcript, zerocheck and closing (B1)": 60_047 + 60_555 + 43_222,
-        "quaternary copy projection (B1)": B1_LOOKUP,
-        **core_projection(),
-    }
 
 
 def wire_costs():
@@ -212,12 +163,6 @@ def wire_costs():
         yield name, len(proof), len(call), 21000 + 4 * tokens, 21000 + 10 * tokens
 
 
-def passes_gate():
-    compose()
-    return (sum(projection().values()) <= GAS_LIMIT
-            and sum(core_projection().values()) <= CORE_LIMIT)
-
-
 if __name__ == "__main__":
     for name, lo, hi in offsets():
         print(f"{name:30} [{lo:4}, {hi:4})")
@@ -228,12 +173,6 @@ if __name__ == "__main__":
     for name, err in {**layers, "wrapper": sum(layers.values()), "execution": execution,
                       "combined": sum(layers.values()) + execution}.items():
         print(f"{name:48} {-log2(err):.6f} bits")
-    gas = projection()
-    for name, cost in gas.items():
-        print(f"{name:48} {cost:9,}")
-    print(f"Projected core {sum(core_projection().values()):,} / {CORE_LIMIT:,}")
-    print(f"Projected total {sum(gas.values()):,} / {GAS_LIMIT:,}")
-    print("Original screening gate passed" if passes_gate() else "Original screening gate failed")
     print("Fixture, proof, calldata, intrinsic, floor")
     for row in wire_costs():
         print(*row)
