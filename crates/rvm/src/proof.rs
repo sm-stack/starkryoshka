@@ -959,12 +959,69 @@ mod prover {
         trace: &Trace<M>,
         honest: bool,
     ) -> Result<Vec<u8>> {
+        let committed = Committed::<StageA>::new(key.policy.schedule()?, &trace.main, None)
+            .map_err(|_| RvmError::Whir)?;
+        let first = trace.main[0];
+        let OneTreePrefix {
+            mut bytes,
+            state,
+            weights,
+            value,
+            ..
+        } = reduce_one_tree(key, public, trace, committed.roots().0, first, honest)?;
+        let proof = committed
+            .prove_direct_prefix(state, &weights, Ef::from_base(first), value, None)
+            .map_err(|_| RvmError::Whir)?;
+        bytes.extend(proof.encode());
+        Ok(bytes)
+    }
+
+    /// One-tree machine reduction, before opening its commitment.
+    pub struct OneTreePrefix {
+        /// Seed, first word, nested lookup and zerocheck, then main openings.
+        pub bytes: Vec<u8>,
+        /// Capacity after absorbing the openings.
+        pub state: Digest,
+        /// Public challenges and openings in transcript order.
+        pub public: Vec<Ef>,
+        /// Linear claim coefficients on the table in column-major order.
+        pub weights: Vec<Ef>,
+        /// Claimed inner product.
+        pub value: Ef,
+    }
+
+    /// Reduce the fixed core using a commitment seed from the B1 transcript.
+    ///
+    /// # Errors
+    /// Reject a different core key, malformed trace or unsatisfied relation.
+    pub fn core_prefix(public: PublicInputs, trace: &Trace, seed: Digest) -> Result<OneTreePrefix> {
+        let key = Key::CORE_SHRINK;
+        if (trace.layout, trace.program) != (key.layout, key.program)
+            || trace.main.len() != COLS << key.policy.row_log()
+        {
+            return Err(RvmError::Statement);
+        }
+        reduce_one_tree(
+            &key,
+            &public_words(public),
+            trace,
+            seed,
+            Fp::from_u64(0x4231),
+            true,
+        )
+    }
+
+    fn reduce_one_tree<M: Air>(
+        key: &Key<M>,
+        public: &[Fp; super::PUBLIC_WORDS],
+        trace: &Trace<M>,
+        root: Digest,
+        first: Fp,
+        honest: bool,
+    ) -> Result<OneTreePrefix> {
         let (l, row_log) = (&key.layout, key.layout.row_log());
         let mut out = Vec::new();
         let mut t = start(key, public)?;
-        let committed = Committed::<StageA>::new(key.policy.schedule()?, &trace.main, None)
-            .map_err(|_| RvmError::Whir)?;
-        let (root, first) = (committed.roots().0, trace.main[0]);
         commit(&mut t, &root, first)?;
         out.extend(encode(root));
         out.extend(first.to_be_bytes());
@@ -1023,23 +1080,25 @@ mod prover {
                     }
                 });
         }
-        let proof = committed
-            .prove_direct_prefix(
-                t.state(),
-                &dense,
-                Ef::from_base(first),
-                horner(&main, eta),
-                None,
-            )
-            .map_err(|_| RvmError::Whir)?;
-        out.extend(proof.encode());
-        Ok(out)
+        let mut published = bus.to_vec();
+        published.extend(leaf.term);
+        published.extend([leaf.lambda, alpha]);
+        published.extend(point);
+        published.extend(main);
+        published.push(eta);
+        Ok(OneTreePrefix {
+            bytes: out,
+            state: t.state(),
+            public: published,
+            weights: dense,
+            value: horner(&main, eta),
+        })
     }
 }
-#[cfg(feature = "prover")]
-pub use prover::prove;
 #[cfg(all(test, feature = "prover"))]
 pub(crate) use prover::run;
+#[cfg(feature = "prover")]
+pub use prover::{OneTreePrefix, core_prefix, prove};
 
 #[cfg(test)]
 mod tests {
