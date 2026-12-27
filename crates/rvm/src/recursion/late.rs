@@ -19,7 +19,9 @@ fn fixed(c: &mut Circuit, words: &[Ef]) -> Var {
     first
 }
 
-fn table(c: &mut Circuit, proof: &mut ProofReader, tag: u64) -> Var {
+// Four extension cells fill the rate. The native message stops after
+// lane 9 (tag) and StageATranscript::message clears lanes 10 and 11.
+pub(crate) fn table(c: &mut Circuit, proof: &mut ProofReader, tag: u64) -> Var {
     let [x, y, z, w] = proof.digest();
     let first = proof.base();
     let t = Ef::from_u64(tag);

@@ -193,6 +193,37 @@ fn absorption_order_changes_challenges() -> Result<()> {
 }
 
 #[test]
+fn bridge_table_draws_match_native_zero_padding() -> Result<()> {
+    use crate::{
+        circuit::Circuit,
+        recursion::{ProofReader, late},
+    };
+    let mut native =
+        StageATranscript::new([super::super::TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+    let mut circuit = Circuit::new([Fp::ZERO; 9]);
+    // Start with nonzero lanes, then carry the same capacity through all
+    // three tags. Cross the rate boundary to check the next squeeze too.
+    let prefix = [Ef([Fp::MINUS_ONE; 3]); 4];
+    native.absorb_fields(b"", 0, &prefix)?;
+    circuit.absorb(&prefix);
+    for tag in [1, 3, 4] {
+        let root = [Fp::ONE, Fp::TWO, Fp::MINUS_ONE, Fp::from_u64(97 + tag)];
+        let first = Fp::from_u64(41 * tag);
+        let mut bytes = encode(root).to_vec();
+        bytes.extend(first.to_be_bytes());
+        table(&mut native, tag, (root, first));
+        late::table(&mut circuit, &mut ProofReader::new(&bytes), tag);
+        let block = circuit.blocks.last().ok_or(RvmError::Transcript)?;
+        assert_eq!(&block[9..12], &[Fp::from_u64(tag), Fp::ZERO, Fp::ZERO]);
+        for expected in challenges::<8>(&mut native, b"table")? {
+            let cell = circuit.draw();
+            assert_eq!(circuit.get(cell), expected, "tag {tag}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bridge_checks_both_openings() -> Result<()> {
     use crate::{
         air::{Relation as Machine, lift},
