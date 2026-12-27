@@ -417,6 +417,7 @@ For a w-bit Goldilocks work check use the exact inflation
 | Main to late-1 | 2·192·T / F for the β-power-192 tuples, rational identity and poles |
 | Late-1 to late-2 | 2·192·T / F for the independent β′,γ′ check |
 | Q* | (N − 1 + 130) / F for ρ batching then total degree 126 + 4 at (z,w) |
+| Equality at (z,w) | 79·(63 + 2) / F for the recorded equality pairs, including the inverse check |
 | Constraint batch and zerocheck | (4096 + h + 8h) / F, cap 4096 constraints |
 | Opening batch and two terminal checks | (512 + 2(q_last + 2·residual_log + 128)) / F |
 | Bytecode | ε_bc below, including the two-claim batch |
@@ -427,7 +428,13 @@ is `ε_link = I(24) · (2 ε_PCS + Σ AIR terms) + ε_bc`. Conservatively
 substitute H for N. A nonzero reduced remainder survives batching only
 at a root of a degree ≤ N − 1 polynomial. Once Q* is fixed, a false
 identity has a nonzero polynomial of total degree ≤ 130. The second
-test depends on the commitment order above.
+test depends on the commitment order above. Equality instructions compare
+two evaluated words outside that residual. If the words differ, their
+bit-polynomial difference has bidegree at most (63,2). Both words are
+fixed in main. Union-bound all 79 pairs at the same random point, with
+no independence requirement. The recorder counts native predicates at
+`require` separately from recorded pairs and asserts agreement. The Rust
+sizing test pins 79 for this shape.
 
 ### Bytecode opening
 
@@ -477,3 +484,35 @@ Both profiles meet the requested 128-bit link floor and the existing
 I-4 admission thresholds of 131 bits per added layer and 128.5 bits
 composed. The measured height selects the CI profile. These figures
 depend on enforcing the stated caps and schedules in the verifier.
+
+### Separate execution accounting
+
+The execution row in `soundcalc_wrapper.track2` uses
+[leanVM revision 521e2b2](https://github.com/leanEthereum/leanVM/tree/521e2b2),
+as ported in `crates/leanvm-verifier/src/whir.rs` (`WHIR_QUERIES`,
+`derive_config`, `QUERY_GRINDING_BITS`) and `transcript.rs`
+(`SECURITY_BITS`). The upstream 128-bit target is per verifier message.
+It does not supply a 128-bit union bound.
+
+For the admitted 23-variable execution stack, use the same conditional
+binary WHIR model as above with **[56,32,23,18]** draws and **17** work
+bits at each level. Assume that the explicit proximity and list bounds
+apply to this additive encoding, with the stated OOD and shift model,
+and assume the upstream non-PCS degree envelope. Charge at most 574
+messages (the entire squeeze count pinned in `tests/count.rs`, including
+PCS draws) at 2^(23+2)/B each, 512/B for the stacked claim cap, and
+128/B for the tail. Concretely, ε_exec replaces 128/B in the ε_bc
+formula with (574·2^25 + 512 + 128)/B and replaces the query counts.
+The bytecode opening stays in the wrapper exactly once.
+
+| Accounting | Bits |
+|---|---:|
+| Five-layer wrapper, I-4 gate | 128.659 |
+| Execution ε_exec, conditional | 119.397 |
+| ε_chain + ε_exec, conditional | 119.395 |
+
+The first execution query term alone includes (9/32)^56 · I(17) / 2^17.
+This conservative model cannot certify 128 bits end to end. It neither
+changes wrapper admission nor establishes the actual error of upstream
+leanVM. The combined figure assumes the same random-oracle and binding
+conditions as the separate rows.

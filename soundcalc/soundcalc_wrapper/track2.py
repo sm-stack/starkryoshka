@@ -1,11 +1,11 @@
-"""Five-layer Track 2 wrapper bound, excluding the inner execution assumption."""
+"""Five-layer Track 2 wrapper and separate, conditional Case A execution budget."""
 
 from fractions import Fraction
 from math import log2
 
 from . import rvm, stage_b_rvm
 from .field import Field, GOLDILOCKS3, P
-from .leanvm import LEANVM_EXTENSION_ORDER, case_a_work_inflation
+from .leanvm import LEANVM_EXTENSION_ORDER, LEANVM_UPSTREAM_REV, case_a_work_inflation
 from .profiles import LIMIT, Profile, analyze
 from .whir_jbr import ExplicitBounds
 
@@ -21,26 +21,51 @@ BYTECODE = ((23, 4, 6, 66, 17), (17, 7, 4, 38, 17),
             (13, 10, 4, 26, 17), (9, 13, 4, 21, 17))
 
 
-def bytecode_terms():
-    """List pairs, folding, query shifts and two-claim batching over GF(2^192)."""
+# leanEthereum/leanVM@521e2b2, ported in leanvm-verifier/src/whir.rs
+# (WHIR_QUERIES at stack log 23, log inverse rate 4, QUERY_GRINDING_BITS).
+EXECUTION = ((23, 4, 6, 56, 17), (17, 7, 4, 32, 17),
+             (13, 10, 4, 23, 17), (9, 13, 4, 18, 17))
+EQUALITY_CHECKS = 79  # witness::tests::case_a_witness_size
+
+
+def _binary_terms(name, schedule):
+    """Conditional additive-domain model with explicit m=4 and multilinear OOD."""
     size = LEANVM_EXTENSION_ORDER
     regime = ExplicitBounds(Field(size, 0), 4)
-    terms = {"bytecode batch and tail": Fraction(128, size)}
-    for level, (d, b, k, draws, work) in enumerate(BYTECODE):
+    terms = {}
+    for level, (d, b, k, draws, work) in enumerate(schedule):
         rate = Fraction(1, 1 << b)
         cap = regime.get_max_list_size(rate, 1 << d)
         if cap > 4096 or draws + 1 > 128:
-            raise ValueError("bytecode shift budget exceeded")
+            raise ValueError(f"{name} shift budget exceeded")
         miss = 1 - regime.get_proximity_parameter(rate, 1 << d)
-        terms[f"bytecode OOD {level}"] = cap**2 * Fraction(d, 2 * size)
-        terms[f"bytecode folds {level}"] = sum(
+        terms[f"{name} OOD {level}"] = cap**2 * Fraction(d, 2 * size)
+        terms[f"{name} folds {level}"] = sum(
             3 * cap / size + regime.get_error_linear(rate, 1 << (d - j))
             for j in range(1, k + 1)
         )
-        terms[f"bytecode queries {level}, work {work}"] = (
+        terms[f"{name} queries {level}, work {work}"] = (
             (miss**draws + Fraction(4096 * 128, size))
             * case_a_work_inflation(work) / (1 << work)
         )
+    return terms
+
+
+def bytecode_terms():
+    terms = _binary_terms("bytecode", BYTECODE)
+    terms["bytecode batch and tail"] = Fraction(128, LEANVM_EXTENSION_ORDER)
+    return terms
+
+
+def execution_terms():
+    """Separate from I-4. Assume the upstream non-PCS degree envelope
+    (transcript.rs) for at most the 574 squeezes pinned by tests/count.rs.
+    Allow 512 stacked claims and the same tail allowance as the guest opening.
+    """
+    terms = _binary_terms("execution", EXECUTION)
+    size = LEANVM_EXTENSION_ORDER
+    terms["execution non-PCS"] = Fraction(574 * (1 << (23 + 2)), size)
+    terms["execution batch and tail"] = Fraction(512 + 128, size)
     return terms
 
 
@@ -66,6 +91,7 @@ def link_terms():
         "late-2 LogUp beta'^192": Fraction(2 * 192 * tuples, size),
         "Q* node batch": Fraction(nodes - 1, size),
         "Q* evaluation": Fraction(126 + 4, size),
+        "equalities at (z,w)": Fraction(EQUALITY_CHECKS * (63 + 2), size),
         "zerocheck": Fraction(4096 + rows * (1 + rvm.RVM_DEGREE), size),
         "opening batch": Fraction(512, size),
         "terminal checks": Fraction(2 * terminal, size),
@@ -107,5 +133,16 @@ def report():
         print(f"| {name} | {-log2(error):.3f} |")
     for name, error in layers.items():
         print(f"| **{name}** | **{-log2(error):.3f}** |")
-    print(f"| **Five-layer union** | **{-log2(sum(layers.values())):.3f}** |")
+    wrapper = sum(layers.values())
+    print(f"| **Five-layer union** | **{-log2(wrapper):.3f}** |")
+    print()
+    inner = sum(execution_terms().values())
+    queries = [level[3] for level in EXECUTION]
+    print(f"Separate conditional execution model, leanVM {LEANVM_UPSTREAM_REV}, "
+          f"queries {queries}, 17 work bits per level, explicit m=4.")
+    print()
+    print("| Accounting outside the I-4 gate | Bits |")
+    print("|---|---:|")
+    print(f"| Inner leanVM execution ε_exec | {-log2(inner):.3f} |")
+    print(f"| Wrapper + ε_exec | {-log2(wrapper + inner):.3f} |")
     print()
