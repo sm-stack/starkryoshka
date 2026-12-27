@@ -1,5 +1,9 @@
 # Track 4 · SP1 shrink
 
+**SP1 v1 is retired and must never be added to a production registry.**
+It omitted the `x1` booleanity check. Only the v2 registration is eligible
+for the governance exception described in the [L1 interface](l1-backbone-interface.md).
+
 ## Statement and provenance
 
 ID 1 verifies a successful, complete SP1 execution through one pinned

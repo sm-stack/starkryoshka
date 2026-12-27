@@ -6,18 +6,20 @@ Every zkVM reaches L1 through one backbone (review ruling R1):
 zkVM proof ─▶ adapter (generic RVM program, or a dedicated AIR)
            ─▶ [I-7 bridge, generic n24]  (only if the dedicated proof needs it)
            ─▶ RVM shrink n20 (Layout::SHRINK_N20)
-           ─▶ core n19 (Key::CORE_SHRINK, one tree)
-           ─▶ Stage B BEEP n18 (< 40,000 bytes)
-           ─▶ L1 verifier + program-chain registry
+           ─▶ fixed core n19 (Poseidon2 BEEP)
+           ─▶ VM-less Stage B BEEP n17 (Keccak, < 40,000 bytes)
+           ─▶ L1 Dispatch + ProgramChainRegistry
 ```
 
 This document freezes the interface between L1 and everything below it.
 The interface must not change when a zkVM, an adapter or a dedicated AIR is
 added: new zkVMs only add registry entries (I-5). Changing I-1 to I-6 needs
 a new L1 deployment. `tarn/stage-b/` and `contracts/` are not affected; they
-predate this backbone. The I-5 registry contract is in
-`tarn/stage-b-rvm/contracts/src/ProgramChainRegistry.sol`; the Tarn port of
-`stage_b_rvm::verify` that it calls is in I-8.
+predate this backbone. The [VM-less deployment](track-b1-vmless-core.md)
+uses `tarn/stage-b-vmless/` and reuses the I-5 registry contract from
+`tarn/stage-b-rvm/contracts/src/ProgramChainRegistry.sol`. The n18
+`stage_b_rvm::verify` bridge described in I-2, I-3, I-8 and the original
+freeze manifest remains a historical reference.
 
 ## I-1 Statement
 
@@ -86,7 +88,10 @@ certifies 128-bit end-to-end execution security.
 | 1 | SP1 | 128.892033 | 100-bit upstream target. 99.890801 bits for a single conditional query and work event. Full bound unestablished. |
 | 3 | leanVM Case A | 128.888265 | 119.397250 bits under the conditional execution model. |
 
-**Production `addChain(1, …)` requires an explicit governance exception**
+**SP1 v1 is retired and must never be added to a production registry.**
+It omitted the `x1` booleanity check. Appending v2 cannot revoke a v1 entry.
+
+**Production `addChain(1, …)` for SP1 v2 requires an explicit governance exception**
 accepting SP1's inner security for the proposed chain. The I-4 wrapper
 threshold still applies. A successful local Osaka replay grants no
 production approval.

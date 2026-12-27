@@ -57,10 +57,16 @@ pub(super) fn validate(code: &[u8], constants: &[u8], openings: &[u8]) -> Result
     if !written[0] {
         return Err(RvmError::Encoding);
     }
-    for &[bucket, offset, dim, col] in openings[GROUPS.len()..].as_chunks::<4>().0 {
-        let width = WIDTHS.get(usize::from(bucket)).ok_or(RvmError::Encoding)?;
-        if !matches!(dim, 1 | 3) || usize::from(offset) + usize::from(dim) > *width || col >= 130 {
-            return Err(RvmError::Encoding);
+    let mut refs = openings[GROUPS.len()..].as_chunks::<4>().0.iter();
+    for count in GROUPS {
+        let mut seen = [false; 130];
+        for &[bucket, offset, dim, col] in refs.by_ref().take(usize::from(count)) {
+            let width = WIDTHS.get(usize::from(bucket)).ok_or(RvmError::Encoding)?;
+            let used = seen.get_mut(usize::from(col)).ok_or(RvmError::Encoding)?;
+            if *used || !matches!(dim, 1 | 3) || usize::from(offset) + usize::from(dim) > *width {
+                return Err(RvmError::Encoding);
+            }
+            *used = true;
         }
     }
     Ok(())
@@ -68,8 +74,17 @@ pub(super) fn validate(code: &[u8], constants: &[u8], openings: &[u8]) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{CODE, CONSTANTS, OPENINGS, validate};
+    use super::{CODE, CONSTANTS, GROUPS, OPENINGS, validate};
     use starkryoshka_rvm::RvmError;
+
+    #[test]
+    fn rejects_repeated_column_within_a_deep_group() {
+        let mut openings = OPENINGS.to_vec();
+        let refs = openings[GROUPS.len()..].as_chunks_mut::<4>().0;
+        // The second group contains references 1 and 2.
+        refs[2][3] = refs[1][3];
+        assert_eq!(validate(CODE, CONSTANTS, &openings), Err(RvmError::Encoding));
+    }
 
     #[test]
     fn release_and_invalid_tables() -> Result<(), RvmError> {

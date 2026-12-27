@@ -3,6 +3,7 @@ PYTHON ?= $(if $(wildcard .venv/bin/python),$(CURDIR)/.venv/bin/python,python3)
 .PHONY: check test lint soundcalc beep-certs fast-stage-b forge-test forge-lint ci bench-e2e wasm-e2e
 
 check:
+	$(PYTHON) scripts/zisk_air.py --check
 	cargo check --workspace --all-targets
 	cargo check -p starkryoshka-wrapper-core --no-default-features
 	cargo check -p starkryoshka-wrapper-core --no-default-features --target wasm32-unknown-unknown
