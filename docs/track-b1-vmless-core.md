@@ -2,18 +2,127 @@
 
 ## Decision
 
-**Proceed to measurement under the revised 4.8M receipt gate.** The optimized Osaka profiles of
-[B1](track-b1-core-pcs.md) and the separate B2 outer verifier give a
-screening estimate of **4,400,648 gas**. The core accounts for **1,220,317**
-including its Poseidon2 check, compared with the 900,000 upper budget.
-The original 4.2M screening target is retained in soundcalc. The
-revised gate applies to the maximum complete cold transaction across
-all three routes. The estimate alone cannot establish that result.
+**The largest complete cold Osaka receipt was 4,589,148 gas**, on
+Production. All three routes passed the revised 4.8M gate on a single
+deployment, with 210,852 gas to spare. This is 188,500 above the
+4,400,648 screening estimate and 389,148 above the original 4.2M goal.
+The 4.0M stretch goal and the original 900,000 core budget remain open.
 
-The Rust implementation is a candidate for further work. It replaces
-the core machine with a fixed circuit, reaches 320 as the maximum delta
-exponent, and fits both table limits. It still requires two permutation
-checks, the fixed arithmetic, a copy argument and two PCS reductions.
+Depth-three Case A used **4,573,840 gas**, saving 1,012,276 (18.12%)
+against [B1](track-b1-core-pcs.md) and 1,741,666 (27.58%) against the
+[frozen 6,315,506 transaction](l1-backbone-interface.md#i-7-bridge).
+The fixed verifier retains n19, reduces the maximum delta exponent to
+320 and uses 2,046 of 2,048 Stage B rows. The five-layer wrapper union
+is 128.888265 bits under the assumptions below. The separate conditional
+upstream execution bound is 119.397250 bits.
+Both measured Tarn packages passed built-in translation validation
+and all four bytecode tamper checks.
+
+## Cold Osaka receipts
+
+Foundry Anvil ran one `ProgramChainRegistry.verifyFor` transaction per
+proof with the Osaka hardfork and the transaction gas limit enabled.
+Deployment, chain addition and key registration ran in separate
+transactions. All three cold receipts exceed their calldata floor.
+The fast and full PGO columns use the final sources and identical proofs.
+
+| Route | Depth | Proof B | Calldata B | Fast gas | PGO execution | **PGO receipt** | Saved vs B1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Production | 2 | 38,816 | 39,012 | 4,996,788 | 3,948,156 | **4,589,148** | 982,495 |
+| Counter | 2 | 38,656 | 38,852 | 4,982,992 | 3,936,607 | **4,575,603** | 1,005,941 |
+| Case A | 3 | 38,752 | 38,948 | 4,981,222 | 3,933,404 | **4,573,840** | 1,012,276 |
+
+### Transaction breakdown
+
+Each execution row is the exclusive gas of an Anvil `callTracer` frame.
+The registry row also excludes intrinsic gas, which Anvil includes in
+the trace root. Both AIR calls use the same satellite. The reduction
+including those two calls costs 2,223,006 gas on each proof. A second
+satellite computes the opening functional.
+
+| Component | Production | Counter | Case A |
+|---|---:|---:|---:|
+| Base and calldata | 640,992 | 638,996 | 640,436 |
+| Registry | 33,912 | 33,757 | 33,850 |
+| Dispatcher | 16,193 | 16,138 | 16,171 |
+| Reduction Main, excluding both AIR calls | 1,443,603 | 1,443,603 | 1,443,603 |
+| Satellite, fixed AIR and copy checks | 595,045 | 595,045 | 595,045 |
+| Satellite, Stage B AIR | 184,358 | 184,358 | 184,358 |
+| Opening Main, excluding functional | 914,784 | 903,445 | 900,116 |
+| Satellite, opening functional | 760,261 | 760,261 | 760,261 |
+| **Receipt** | **4,589,148** | **4,575,603** | **4,573,840** |
+
+### Work within the two Tarn calls
+
+The pinned Tarn Osaka runner replays the exact caller bytes for each
+entry point, including the reduction output for the opening. The
+profiler maps instruction costs to the compiler's function plans and
+source spans. Shared helpers are charged to the calling phase. The
+caller stub belongs to its named phase and the satellite dispatcher
+to entry overhead. This shifts some gas between rows compared with
+`callTracer`. Each module's summed gas must agree exactly with its
+inclusive Anvil frame on every route. These are subdivisions of the
+calls above.
+
+| Reduction phase | Gas on each route |
+|---|---:|
+| Entry, statement, outer transcript, DEEP and zerocheck | 173,807 |
+| Inner PCS | 426,219 |
+| Inner opening projection | 29,590 |
+| Core Poseidon2 | 351,667 |
+| Stage B Poseidon2 | 349,533 |
+| Shared permutation setup | 22,260 |
+| Fixed selectors | 164,132 |
+| Copy cycles and packets including LogUp leaf combination | 178,177 |
+| Remaining fixed arithmetic and setup | 254,207 |
+| Remaining Stage B AIR | 181,146 |
+| Batched claim value | 92,268 |
+| **Total reduction** | **2,223,006** |
+
+The fixed arithmetic, selectors and wiring cost 596,516 in this
+accounting. The 178,177 wiring subtotal covers cycles (53,478),
+mirrored ports (34,968), leaves (32,509), chains (20,768) and
+combination (36,454). Including core Poseidon2 brings the AIR to
+948,183. Including the inner PCS and projection brings the core to
+**1,403,992**, before shared overhead. The original 900,000 budget
+missed by at least 503,992. The 595,045 satellite call alone would
+undercount this work.
+
+| Opening phase | Production | Counter | Case A |
+|---|---:|---:|---:|
+| Entry, resume, transcripts and sumchecks | 127,583 | 127,583 | 127,583 |
+| Sampling, weights and leaf folds | 299,309 | 299,309 | 299,309 |
+| Merkle paths | 158,614 | 147,275 | 143,946 |
+| Terminal coefficients, seven closing rounds and final terms | 324,901 | 324,901 | 324,901 |
+| Functional setup, row tables and opening kernels | 184,424 | 184,424 | 184,424 |
+| Transcript, zerocheck and closing projections | 161,511 | 161,511 | 161,511 |
+| GKR copy projection | 188,887 | 188,887 | 188,887 |
+| Factored leaves, indices and padding | 229,816 | 229,816 | 229,816 |
+| **Total opening** | **1,675,045** | **1,663,706** | **1,660,377** |
+
+The last four functional rows sum to 764,638. Adding the claim value
+in the reduction gives 856,906 gas for the value and projection
+together. The different path lengths explain all the opening gas
+variation on these fixtures.
+
+### Runtime sizes
+
+| Runtime | Fast B | Full PGO B | PGO headroom to 24,576 B |
+|---|---:|---:|---:|
+| Registry | 6,111 | 6,111 | 18,465 |
+| Dispatcher | 162 | 162 | 24,414 |
+| Reduction Main | 22,306 | 23,204 | 1,372 |
+| Fixed AIR satellite | 19,035 | 22,249 | 2,327 |
+| Inner PCS satellite | 9,628 | in Main | — |
+| Opening Main | 14,122 | 13,194 | 11,382 |
+| Functional satellite | 10,111 | 9,585 | 14,991 |
+
+Full PGO moved the remaining Stage B AIR into the fixed AIR satellite.
+The final reduction accepted 19 of 19 trials and the opening 15 of 15
+with zero internal errors. Peak sampled process-tree RSS was 2.20 GB
+for the final fast and full PGO builds, tests and profile with cached
+reduction exports. The earlier clean reduction export and fast run
+peaked at 2.85 GB.
 
 ## From the existing proof to the fixed table
 
@@ -33,8 +142,7 @@ statement. The shrink program digest is a witness used in both the
 inner statement and the I-5 hash of the program and previous key. The
 zkVM ID and public-values hash pass through unchanged. The existing
 registry's chain formula therefore remains the interface for a future
-guest that reaches the same shrink relation. A deployed version would
-require a new verifier and matching code pins once.
+guest that reaches the same shrink relation.
 
 ### Exact layout
 
@@ -107,9 +215,11 @@ quaternary LogUp-GKR with eight zero-over-one leaves. Its top sum is
 zero. The nine layers contain 72 four-coefficient rounds. The terminal
 claim joins 13 degree-eight zerocheck rounds with weight `alpha^68`.
 Row selectors are indicators of progressions of stride 1, 2 or 3.
-At an extension point the verifier splits the row into six low and
-seven high bits and combines residue prefix sums. Tests compare these
-selectors against direct multilinear interpolation over all rows.
+At an extension point Rust splits the row into six low and seven high
+bits and combines residue prefix sums. Tests compare these selectors
+against direct multilinear interpolation over all rows. Tarn computes
+the same cutoffs with one parity bit and three shared four-bit equality
+and prefix tables. Four boundaries also need prefixes by residue mod 3.
 
 ## Commitment and outer table
 
@@ -147,7 +257,11 @@ The verifier factors each leaf index as `4q + l`. Rows contain three
 groups of four base lanes or one group of four cubic values. The two
 low-bit weights contract against the same four columns for all draws.
 The remaining weights are shared across the 11 or eight leaf blocks.
-The dense prover expands the full functional independently.
+Each leaf covers at most 30 rows from its first to its last block. Tarn
+sums the low five row-bit terms in two groups, applying the high six
+row-bit weights once per group. The index and padding sums each use a
+reverse Horner pass over the draws. The dense prover expands the full
+functional independently.
 
 The outer PCS still sends the 128 coefficients before the final work
 and query draw. A fresh coin batches the four DEEP and ten queried
@@ -242,6 +356,101 @@ degree-13 sumcheck over the 14 first-round query terms would need
 would also change the work schedule and the soundness analysis.
 No such change was assumed.
 
+## Verifier deployment and trust boundary
+
+The executable verifier lives in [stage-b-vmless](../tarn/stage-b-vmless).
+Exporting the combined source exceeded the 3.5 GB guard. Splitting the
+job into two Tarn packages keeps both within the limit. The registry
+source is copied unchanged at build time. Its generated code pins cover
+the dispatcher, both Tarn entry points and every satellite. The dispatcher
+has fixed call targets and no storage. All field arithmetic, copy and
+image checks, selectors, reductions and proof parsing run in Tarn.
+
+1. The registry obtains the registered program key and calls the dispatcher
+   with the same `verify(bytes)` input as B1. The dispatcher forwards
+   the exact caller bytes to `StageBVmless`.
+2. The reduction checks the ABI length and padding, processes the public
+   core reduction, runs both AIRs, and computes the claimed value. Its
+   74 return words include the transcript state, the two batching coins
+   and the evaluation points needed to finish the opening.
+3. The dispatcher checks success and the exact 2,368-byte return length.
+   It appends only this internal result to a copy of the original input.
+   `VmlessOpening` authenticates the queried leaves, checks the proof
+   ends exactly after the seven closing rounds, folds the 128 coefficients
+   and checks the final equation against the factored functional.
+   The dispatcher requires a successful 32-byte reply. The registry
+   accepts only the value one.
+
+The internal suffix costs execution gas but no transaction calldata.
+Neither Tarn entry point is a standalone proof verifier. In particular
+the opening assumes a trusted reduction result. Only the complete
+registry path binds that result to the public statement. New programs
+that reach the same n20 relation use normal chain and key registration.
+Installing this verifier initially requires new code pins and deployment.
+
+### Build iterations
+
+The first fast build cost 5,090,185 gas for Production. The first
+full PGO search improved the opening but retained the fast reduction.
+Tarn rejected 14 reduction layouts during `CheckLayout/arrayRewrite`
+and two during `CheckLayout/satellite`. The resulting complete receipts
+were 4,851,938, 4,841,397 and 4,840,770 in route order.
+
+The revised reduction unpacks four cubic values directly from three
+words, shares the digest calculation across both root checks and reuses
+the final residue prefix. It also uses fixed addition chains for the
+known exponents. The opening shares the high row weights described
+above and treats the diagonal shift separately.
+
+The revised reduction paired with a 22,023-byte monolithic opening
+reached 4,467,037 gas on Production in Foundry. Tarn's translation
+checker rejected the opening's first resume loop. A smaller monolithic
+layout also failed that check. Both are excluded from the result.
+The opening package caps each runtime at 22,000 bytes with at most two
+contracts, selecting the split planner that checks candidate layouts
+with `GenBundle`. The measured cost of this change is 122,111 gas on
+Production, including the change in code generation inside both opening
+runtimes. All iterations use the same proof bytes and soundness parameters.
+
+### Regression checks
+
+One Forge deployment verifies all three registered routes. For each
+route the test requires `InvalidProof` for a different registered key,
+an altered public-values hash, the same key registered on another
+chain, six single-byte changes, appended data and truncation. These
+are 33 negative calls. The changed bytes cover the outer root, the
+public core reduction, the first DEEP response and both ends of the
+closing messages. This suite checks the return value and reverts.
+The separate Anvil transactions reported above provide the cold gas numbers.
+
+The release library runs passed 15 BEEP, 49 RVM and four Stage B tests,
+with three RVM tests ignored. The verifier-only Stage B run passed
+three tests. The targeted soundcalc suite passed 28 tests.
+
+### Translation validation
+
+Both packages passed `tarn verify -j 1` with `Tarn.Gen.GenBundle`.
+StageBVmless passed 450 proof modules and two tamper checks.
+VmlessOpening passed 104 modules and two tamper checks. The final run
+reused the reduction proof cache after confirming the same bytecode.
+The peak sampled process-tree RSS for that run was 1.81 GB.
+
+| Tarn runtime | SHA-256 of deployed bytes |
+|---|---|
+| StageBVmless | `31050ee26090201282560900a691c0c34f343c18541c2e740914d33278bd3b24` |
+| AIR satellite | `4ee865b61941650091800789eaf0a06332ffcc6af23e75bf5b7e231344f000f3` |
+| VmlessOpening | `27f536b9e812161cfca8c57441b40b3f2af3b272f1c7994c4ee9810fd4febe5d` |
+| Functional satellite | `2c19d20ecc1a11d1c9ef4f5006d3b3ee96221e8b28ff4226e36e1301d363fe4e` |
+
+Each generated theorem relates the runtime to its Tarn entry point
+for every calldata input under its satellite code pin. Both report
+`[propext, Quot.sound]`. The registry constructor checks the deployed
+code hashes. The dispatcher Keccak-256 pin is
+`0xa00aeead79cfc62256004ec10195d5760a04d2cb784c882b61c8ccb2a3aedc19`.
+The Solidity dispatcher, registry, composition of their calls and
+end-to-end proof-system soundness are outside this validation scope.
+No `BeepSoundness.lean` proof or separate kernel audit was run.
+
 ## Rust results and exact calldata accounting
 
 The last two columns are calculated from the full ABI encoding of
@@ -298,3 +507,30 @@ done
     soundcalc/tests/test_vmless_core.py soundcalc/tests/test_core_pcs.py \
     soundcalc/tests/test_beep.py soundcalc/tests/test_rvm.py soundcalc/tests/test_stage_b_rvm.py
 ```
+
+The Foundry runs need only the checked-in final fixtures. Use the local
+Tarn CLI and Lake library at revision
+`7dfdba89cf34b5ce9296c695442741264a1a5208` in `.context/tmp/tarn`.
+The driver checks the checkout revision, seeds the packages, and obtains
+the opening benchmark inputs from the deployed reduction on private Osaka
+Anvil. Both packages optimize for Production. The other routes exercise
+the same bytecode with different inputs.
+
+```sh
+"$guard" 3.5 python3 scripts/vmless.py fast
+"$guard" 3.5 python3 scripts/vmless.py foundry-fast
+"$guard" 3.5 python3 scripts/vmless.py build
+"$guard" 3.5 python3 scripts/vmless.py foundry
+"$guard" 3.5 python3 scripts/vmless.py profile
+"$guard" 3.5 python3 scripts/vmless.py verify
+```
+
+Each build uses `-j 1 --opt-jobs 1`. The Foundry commands run
+`forge build -j 1`, `forge test -j 1` and single-threaded Anvil.
+Generated deployment libraries and code pins live under
+`tarn/stage-b-vmless/contracts/src/generated`. The driver writes receipts
+and traces to `.context/tmp/vmless-fast-gas.json` and
+`.context/tmp/vmless-gas.json`. Before and after translation validation it
+checks every Tarn runtime against the measured deployment recorded in
+`.context/tmp/vmless-pins.json`. Frame costs are saved in
+`.context/tmp/vmless-frames.json`.
