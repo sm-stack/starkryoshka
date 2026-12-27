@@ -79,7 +79,7 @@ fn encode_rows(values: &mut [u64], width: usize, mu: usize) {
             if index != 0 {
                 let changes = index ^ (index - 1);
                 for row in &basis[bit + 1..bit + 1 + changes.count_ones() as usize] {
-                    twist ^= row[bit].0;
+                    twist ^= row[bit].limb();
                 }
             }
             let (lo, hi) = block.split_at_mut(half);
@@ -105,12 +105,12 @@ impl Tree {
         if level == 0 {
             for (row, values) in table.chunks_exact_mut(width).zip(coefficients.chunks_exact(width)) {
                 for (out, v) in row.iter_mut().zip(values.iter().rev()) {
-                    *out = v.c0;
+                    *out = v.limbs()[0];
                 }
             }
         } else {
             for (word, value) in table.as_chunks_mut::<3>().0.iter_mut().zip(coefficients) {
-                word.copy_from_slice(&[value.c0, value.c1, value.c2]);
+                word.copy_from_slice(&value.limbs());
             }
         }
         encode_rows(&mut table, width, mu);
@@ -182,15 +182,10 @@ impl Writer {
         }
         let mut queries = Vec::with_capacity(count);
         while queries.len() < count {
-            let e = self.sponge.sample();
-            let words = [e.c0, e.c1, e.c2, 0];
+            let words = self.sponge.sample().limbs();
             for j in 0..(192 / depth).min(count - queries.len()) {
-                let i = j * depth / 64;
-                let x = u128::from(words[i]) | (u128::from(words[i + 1]) << 64);
-                queries.push(
-                    usize::try_from((x >> (j * depth % 64)) & ((1 << depth) - 1))
-                        .map_err(|_| VerifierError::WhirShape)?,
-                );
+                let index = crate::whir::position(words, j * depth, depth);
+                queries.push(usize::try_from(index.limb()).map_err(|_| VerifierError::WhirShape)?);
             }
         }
         Ok(queries)

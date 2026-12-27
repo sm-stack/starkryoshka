@@ -150,9 +150,7 @@ pub fn verify_bus_balance(layout: &Layout, transcript: &mut Transcript) -> Resul
     let weights = eq_kernel(&slot_point);
     let beta = transcript.sample();
     let (count_root, point, tree_values) = verify_gkr_grand_products(push_layout.depth, transcript)?;
-    #[cfg(feature = "witness")]
-    crate::witness::nonzero(count_root);
-    require(count_root != E::ZERO, VerifierError::BusCountZero)?;
+    require(count_root.nonzero(), VerifierError::BusCountZero)?;
 
     // The framework blocks' committed columns, in the order the trees first
     // name them: the memory image on push, then each array's final count on pull.

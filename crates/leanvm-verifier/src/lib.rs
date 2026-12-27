@@ -170,6 +170,8 @@ impl core::fmt::Display for VerifierError {
 impl core::error::Error for VerifierError {}
 
 fn require(condition: bool, error: VerifierError) -> Result<(), VerifierError> {
+    #[cfg(feature = "witness")]
+    witness::native_check(error);
     if condition { Ok(()) } else { Err(error) }
 }
 
@@ -271,19 +273,27 @@ pub fn reduce_execution(
 
     // 1] memory log-size, table row counts, and log-inv-rate in WHIR
     let announced = transcript.next_scalars(2 + N_TABLES)?;
+    #[cfg(feature = "witness")]
+    let announced: Vec<_> = announced
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| witness::announcement(value, i))
+        .collect();
+    #[cfg(not(feature = "witness"))]
+    let announced: Vec<_> = announced.into_iter().map(E::limbs).collect();
     require(
-        announced.iter().all(|value| value.c1 == 0 && value.c2 == 0),
+        announced.iter().all(|value| value[1..] == [0; 2]),
         VerifierError::AnnouncedHighLimb,
     )?;
     let (log_memory, rest) = announced.split_first().ok_or(VerifierError::ProofExhausted)?;
     let (log_inverse_rate, table_rows) = rest.split_last().ok_or(VerifierError::ProofExhausted)?;
-    let table_rows: Vec<u64> = table_rows.iter().map(|value| value.c0).collect();
-    let log_inverse_rate = usize::try_from(log_inverse_rate.c0).map_err(|_| VerifierError::PcsInverseRate)?;
+    let table_rows: Vec<u64> = table_rows.iter().map(|value| value[0]).collect();
+    let log_inverse_rate = usize::try_from(log_inverse_rate[0]).map_err(|_| VerifierError::PcsInverseRate)?;
     require(
         (MIN_LOG_INV_RATE..=MAX_LOG_INV_RATE).contains(&log_inverse_rate),
         VerifierError::PcsInverseRate,
     )?;
-    let layout = build_layout(variables, log_memory.c0, &table_rows)?;
+    let layout = build_layout(variables, log_memory[0], &table_rows)?;
     require(
         (MIN_STACKED_LOG..=MAX_STACKED_LOG).contains(&layout.stack_log),
         VerifierError::CommittedSize,
@@ -330,7 +340,7 @@ pub fn reduce_execution(
     let memory = layout.placements[MEMORY_0].ok_or(VerifierError::UncommittedColumn)?;
     let mut public_point = vec![E::ZERO; memory.variables];
     *public_point.first_mut().ok_or(VerifierError::AnnouncedTableSizes)? = public_challenge;
-    let public_pairs = [(first.c0, second.c0), (first.c1, second.c1), (first.c2, second.c2)];
+    let public_pairs = first.limbs().into_iter().zip(second.limbs());
     for (column, (low, high)) in [MEMORY_0, MEMORY_1, MEMORY_2].into_iter().zip(public_pairs) {
         #[cfg(feature = "witness")]
         let words = [low, high].map(|x| witness::source(K(x), witness::Input::Public));

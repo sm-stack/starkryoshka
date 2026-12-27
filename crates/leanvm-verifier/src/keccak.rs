@@ -562,7 +562,7 @@ mod tests {
         // `rows[i]`, a reduced row whose highest bit is `i`.
         let mut rows: Vec<Option<[u64; 3]>> = vec![None; 192];
         for e in elements {
-            let mut v = [e.c0, e.c1, e.c2];
+            let mut v = e.limbs();
             for i in (0..192).rev() {
                 if bit(&v, i) {
                     if let Some(row) = rows[i] {
@@ -596,7 +596,7 @@ mod tests {
         let mut challenges = vec![E::ZERO, E::ONE, E::GEN, E::new(0, 1, 0), E::new(0, 0, 1)];
         for _ in 0..20 {
             let (u, v) = (random(), random());
-            challenges.extend([E::new(u.c0, 0, 0), u * frobenius(u, 96), v]);
+            challenges.extend([E::new(u.limbs()[0], 0, 0), u * frobenius(u, 96), v]);
         }
         for t in challenges {
             assert!(generates(layer_point(t)), "{t:?}");

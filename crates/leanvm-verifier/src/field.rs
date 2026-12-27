@@ -64,8 +64,8 @@ pub(crate) const fn base_mul(left: u64, right: u64) -> u64 {
 pub struct K(pub u64);
 
 #[cfg(feature = "witness")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TrackedK(pub u64, pub(crate) crate::witness::Origin);
+#[derive(Clone, Copy, Default)]
+pub struct TrackedK(u64, crate::witness::Origin);
 #[cfg(feature = "witness")]
 pub type K = TrackedK;
 
@@ -81,9 +81,15 @@ impl K {
     /// The multiplicative identity.
     pub const ONE: Self = K(1);
 
+    pub fn limb(self) -> u64 {
+        #[cfg(feature = "witness")]
+        self.1.assert_literal();
+        self.0
+    }
+
     /// Its transport image: one 64-bit little-endian word.
     pub fn to_bytes(self) -> [u8; 8] {
-        self.0.to_le_bytes()
+        self.limb().to_le_bytes()
     }
 
     #[must_use]
@@ -92,7 +98,7 @@ impl K {
         let out = K(reduce(spread(self.0)));
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self, self, out, true);
-        flow::square(flow::k(self), flow::k(out));
+        flow::square(k_word(self), k_word(out));
         out
     }
 
@@ -101,7 +107,7 @@ impl K {
     pub fn inv(self) -> Self {
         bump(Op::KInv);
         let out = paused(|| self.itoh_tsujii());
-        flow::inverse(flow::k(self), flow::k(out));
+        flow::inverse(k_word(self), k_word(out));
         out
     }
 
@@ -133,7 +139,7 @@ impl Add for K {
         let out = K(self.0 ^ rhs.0);
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self, rhs, out, false);
-        flow::sum(flow::k(self), flow::k(rhs), flow::k(out));
+        flow::sum(k_word(self), k_word(rhs), k_word(out));
         out
     }
 }
@@ -145,19 +151,101 @@ impl Mul for K {
         let out = K(base_mul(self.0, rhs.0));
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self, rhs, out, true);
-        flow::product(flow::k(self), flow::k(rhs), flow::k(out));
+        flow::product(k_word(self), k_word(rhs), k_word(out));
         out
     }
 }
 
 /// K\[y\]/(y^3 + y + 1): the challenge field, a degree-3 extension of K.
+#[cfg(not(feature = "witness"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct E {
     pub c0: u64,
     pub c1: u64,
     pub c2: u64,
-    #[cfg(feature = "witness")]
-    pub(crate) origin: crate::witness::Origin,
+}
+
+/// During recording neither limb access nor a comparison may discard a tag.
+#[cfg(feature = "witness")]
+#[derive(Clone, Copy, Default)]
+pub struct E {
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    origin: crate::witness::Origin,
+}
+
+// Private numeric images for the arithmetic implementation and counters.
+fn e_word(v: E) -> [u64; 3] {
+    [v.c0, v.c1, v.c2]
+}
+fn k_word(v: K) -> [u64; 3] {
+    [v.0, 0, 0]
+}
+
+#[cfg(feature = "witness")]
+mod tracked {
+    use super::{E, K, e_word, k_word};
+    use crate::witness::{Access, Origin, Tracked, Word};
+    use core::hash::{Hash, Hasher};
+
+    impl Eq for E {}
+    impl Eq for K {}
+    impl core::fmt::Debug for E {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("E").field(&self.limbs()).finish()
+        }
+    }
+    impl core::fmt::Debug for K {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("K").field(&self.limb()).finish()
+        }
+    }
+    impl PartialEq for E {
+        fn eq(&self, other: &Self) -> bool {
+            self.limbs() == other.limbs()
+        }
+    }
+    impl PartialEq for K {
+        fn eq(&self, other: &Self) -> bool {
+            self.limb() == other.limb()
+        }
+    }
+    impl Hash for E {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.limbs().hash(state);
+        }
+    }
+    impl Hash for K {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.limb().hash(state);
+        }
+    }
+    impl Tracked for E {
+        const WIDTH: usize = 3;
+        fn word(self, _: Access) -> Word {
+            e_word(self)
+        }
+        fn origin(self) -> Origin {
+            self.origin
+        }
+        fn tag(self, origin: Origin, _: Access) -> Self {
+            Self { origin, ..self }
+        }
+    }
+    impl Tracked for K {
+        const WIDTH: usize = 1;
+        fn word(self, _: Access) -> Word {
+            k_word(self)
+        }
+        fn origin(self) -> Origin {
+            self.1
+        }
+        fn tag(mut self, id: Origin, _: Access) -> Self {
+            self.1 = id;
+            self
+        }
+    }
 }
 
 /// `x * value` in K.
@@ -176,7 +264,19 @@ impl E {
     pub(crate) fn matches(self, other: Self) -> bool {
         #[cfg(feature = "witness")]
         crate::witness::equal(self, other);
-        self == other
+        e_word(self) == e_word(other)
+    }
+
+    pub(crate) fn nonzero(self) -> bool {
+        #[cfg(feature = "witness")]
+        crate::witness::nonzero(self);
+        e_word(self) != [0; 3]
+    }
+
+    pub fn limbs(self) -> [u64; 3] {
+        #[cfg(feature = "witness")]
+        self.origin.assert_literal();
+        e_word(self)
     }
 
     pub const fn new(c0: u64, c1: u64, c2: u64) -> Self {
@@ -192,7 +292,7 @@ impl E {
     /// Its transport image: its three words, `c0` first.
     pub fn to_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
-        for (chunk, limb) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([self.c0, self.c1, self.c2]) {
+        for (chunk, limb) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.limbs()) {
             *chunk = limb.to_le_bytes();
         }
         bytes
@@ -206,7 +306,7 @@ impl E {
         let out = Self::new(reduce(s0), reduce(s2), reduce(s1 ^ s2));
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self, self, out, true);
-        flow::square(flow::e(self), flow::e(out));
+        flow::square(e_word(self), e_word(out));
         out
     }
 
@@ -232,6 +332,10 @@ impl E {
     /// Zero maps to zero.
     #[must_use]
     pub fn inv(self) -> Self {
+        // Norm extraction is only valid for a literal. The recorder
+        // implements nonzero with a separate constrained inverse source.
+        #[cfg(feature = "witness")]
+        self.origin.assert_literal();
         bump(Op::EInv);
         let out = paused(|| {
             let conjugate = self.frobenius();
@@ -239,7 +343,7 @@ impl E {
             let norm = self * m;
             m * Self::from(K(norm.c0).inv())
         });
-        flow::inverse(flow::e(self), flow::e(out));
+        flow::inverse(e_word(self), e_word(out));
         out
     }
 }
@@ -260,7 +364,7 @@ impl Add for E {
         let out = Self::new(self.c0 ^ rhs.c0, self.c1 ^ rhs.c1, self.c2 ^ rhs.c2);
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self, rhs, out, false);
-        flow::sum(flow::e(self), flow::e(rhs), flow::e(out));
+        flow::sum(e_word(self), e_word(rhs), e_word(out));
         out
     }
 }
@@ -285,7 +389,7 @@ impl Mul for E {
         let out = Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2));
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(a, b, out, true);
-        flow::product(flow::e(a), flow::e(b), flow::e(out));
+        flow::product(e_word(a), e_word(b), e_word(out));
         out
     }
 }
@@ -301,7 +405,7 @@ impl Mul<K> for E {
         );
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self, rhs, out, true);
-        flow::product(flow::e(self), flow::k(rhs), flow::e(out));
+        flow::product(e_word(self), k_word(rhs), e_word(out));
         out
     }
 }
@@ -379,7 +483,7 @@ impl Scaled {
         let out = paused(|| self.lookup(a));
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(self.1, a, out, true);
-        flow::product(flow::e(self.1), flow::e(a), flow::e(out));
+        flow::product(e_word(self.1), e_word(a), e_word(out));
         out
     }
 

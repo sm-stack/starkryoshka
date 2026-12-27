@@ -69,7 +69,7 @@ impl<'a> Transcript<'a> {
     }
 
     fn next(&mut self) -> Result<E, VerifierError> {
-        let x = E::new(self.word()?.0, self.word()?.0, self.word()?.0);
+        let x = E::new(self.word()?.limb(), self.word()?.limb(), self.word()?.limb());
         #[cfg(feature = "witness")]
         let x = crate::witness::source(x, crate::witness::Input::Scalar);
         Ok(x)

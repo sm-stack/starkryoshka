@@ -73,6 +73,9 @@ fn list_digest(claims: &[SignatureClaim]) -> Digest {
     keccak_hash(&bytes)
 }
 
+#[cfg(feature = "witness")]
+pub(crate) struct Deferred(());
+
 /// The public input of the guest: the hash of its own IV, the claims and the bytecode claim it defers.
 #[must_use]
 pub fn statement_digest(iv: &[u8; 32], claims: &AggregateClaims, deferred: &BytecodeClaim) -> [u8; 32] {
@@ -81,6 +84,9 @@ pub fn statement_digest(iv: &[u8; 32], claims: &AggregateClaims, deferred: &Byte
     bytes.extend(list_digest(&claims.lean_sphincs).0);
     bytes.extend(da::digest(claims.da_commitment));
     for word in deferred.point.iter().chain([&deferred.value]) {
+        #[cfg(feature = "witness")]
+        bytes.extend(crate::witness::deferred_bytes(*word, Deferred(())));
+        #[cfg(not(feature = "witness"))]
         bytes.extend(word.to_bytes());
     }
     bytes.resize(bytes.len().next_multiple_of(16), 0);

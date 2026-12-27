@@ -97,8 +97,27 @@ fn ext_row(words: &[K]) -> Vec<E> {
         .as_chunks()
         .0
         .iter()
-        .map(|&[c0, c1, c2]| E::new(c0.0, c1.0, c2.0))
+        .map(|&[c0, c1, c2]| E::new(c0.limb(), c1.limb(), c2.limb()))
         .collect()
+}
+
+// Offsets can straddle limbs. depth is in 1..64 and offset + depth <= 192.
+pub(crate) fn position([a, b, c]: [u64; 3], offset: usize, depth: usize) -> K {
+    let limbs = [a, b, c, 0];
+    let (limb, shift) = (offset / 64, offset % 64);
+    let window = (u128::from(limbs[limb]) | u128::from(limbs[limb + 1]) << 64) >> shift;
+    K(u64::try_from(window & ((1u128 << depth) - 1)).unwrap_or_default())
+}
+
+#[cfg(feature = "witness")]
+pub(crate) struct Position(());
+#[cfg(feature = "witness")]
+fn query_position(value: K) -> u64 {
+    crate::witness::query_position(value, Position(()))
+}
+#[cfg(not(feature = "witness"))]
+fn query_position(value: K) -> u64 {
+    value.limb()
 }
 
 /// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge. A depth outside `1..64` is an
@@ -106,23 +125,16 @@ fn ext_row(words: &[K]) -> Vec<E> {
 fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Result<Vec<K>, VerifierError> {
     require((1..64).contains(&depth), VerifierError::WhirShape)?;
     let per_word = 192 / depth;
-    let mask = (1u128 << depth) - 1;
     add(Op::Queries, count as u64);
     add(Op::QueryBits, (count * depth) as u64);
     let mut result = Vec::with_capacity(count);
     while result.len() < count {
         let sample = transcript.sample();
-        let limbs = [sample.c0, sample.c1, sample.c2, 0];
         for chunk in 0..per_word.min(count - result.len()) {
-            // The `depth` bits at `chunk * depth` of the 192-bit integer, which may straddle two limbs: `chunk * depth`
-            // is below 192, so `limb + 1` is at most 3.
-            let (limb, shift) = (chunk * depth / 64, chunk * depth % 64);
-            let window = (u128::from(limbs[limb]) | u128::from(limbs[limb + 1]) << 64) >> shift;
-            let query = K(u64::try_from(window & mask).map_err(|_| VerifierError::WhirShape)?);
             #[cfg(feature = "witness")]
-            let query = crate::witness::source(query, crate::witness::Input::Query);
-            #[cfg(feature = "witness")]
-            crate::witness::query(sample, chunk * depth, depth);
+            let query = crate::witness::query(sample, chunk * depth, depth);
+            #[cfg(not(feature = "witness"))]
+            let query = position(sample.limbs(), chunk * depth, depth);
             result.push(query);
         }
     }
@@ -314,7 +326,7 @@ pub(crate) fn verify_config(
             let words = transcript.merkle(
                 current_root,
                 depth,
-                &queries.iter().map(|q| q.0).collect::<Vec<_>>(),
+                &queries.iter().copied().map(query_position).collect::<Vec<_>>(),
                 row_words,
                 leaf_words,
             )?;
@@ -351,7 +363,7 @@ pub(crate) fn verify_config(
         let words = transcript.merkle(
             current_root,
             depth,
-            &queries.iter().map(|q| q.0).collect::<Vec<_>>(),
+            &queries.iter().copied().map(query_position).collect::<Vec<_>>(),
             row_words,
             leaf_words,
         )?;
@@ -401,7 +413,7 @@ mod tests {
         let mu = 4;
         let subspace = Subspace::new(mu);
         let coefficients: Vec<E> = (0..(1 << mu) + 3).map(|_| next()).collect();
-        for x in [K(0), K(5), K(1 << mu), K(next().c0)] {
+        for x in [K(0), K(5), K(1 << mu), K(next().limbs()[0])] {
             let what = subspace.at(x);
             for (i, &value) in what.iter().enumerate() {
                 assert_eq!(value, reference_what(i, x), "What_{i}({x:?})");
@@ -427,7 +439,7 @@ mod tests {
         let subspace = Subspace::new(mu);
         let mut lanes: Vec<Vec<E>> = (0..1 << k).map(|_| (0..1 << mu).map(|_| next()).collect()).collect();
         let alphas: Vec<E> = (0..k).map(|_| next()).collect();
-        let points: Vec<K> = (0..4).map(|_| K(next().c0)).collect();
+        let points: Vec<K> = (0..4).map(|_| K(next().limbs()[0])).collect();
         let rows: Vec<Vec<E>> = points
             .iter()
             .map(|&x| {

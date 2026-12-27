@@ -1361,7 +1361,7 @@ mod tests {
     fn keccak_rows_make_the_models_accesses() {
         let t = &tables()[OP_KECCAK];
         let mut rng = Rng(0xdead_beef_1234_5678);
-        let key = |x: &(E, [E; 3])| (x.0.c0, x.0.c1, x.0.c2);
+        let key = |x: &(E, [E; 3])| x.0.limbs();
         for word in valid_words() {
             for _ in 0..4 {
                 let mut row = row(&mut rng, word, &t.columns);
@@ -1387,17 +1387,14 @@ mod tests {
         let mut rng = Rng(0x0bad_cafe_f00d_1234);
         for word in words {
             let row = row(&mut rng, word, &t.columns);
-            let parts = [row.cols[head("part_b")].c0, row.cols[head("part_a")].c0];
-            let a: [u64; 25] = core::array::from_fn(|l| row.cols[KECCAK_IN + l].c0);
+            let parts = [row.cols[head("part_b")].limbs()[0], row.cols[head("part_a")].limbs()[0]];
+            let a: [u64; 25] = core::array::from_fn(|l| row.cols[KECCAK_IN + l].limbs()[0]);
             // The cells read: the thirteen and the value slots' four.
             let reads = |cols: &[E]| -> Vec<u64> {
                 let eval = |forms: &[Form]| forms.iter().map(|f| f.evaluate(cols)).collect::<Vec<E>>();
                 let pairs = t.flushes.push.iter().zip(&t.flushes.pull).map(|(p, _)| eval(p));
                 let memory = pairs.filter(|p| p[0] == SEP_MEM).take(KECCAK_READ_CELLS);
-                memory
-                    .flat_map(|p| [p[3], p[4]])
-                    .flat_map(|e| [e.c0, e.c1, e.c2])
-                    .collect()
+                memory.flat_map(|p| [p[3], p[4]]).flat_map(E::limbs).collect()
             };
             let base = reads(&row.cols);
             let mut cols = row.cols.clone();

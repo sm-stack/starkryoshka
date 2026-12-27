@@ -49,6 +49,17 @@ pub fn digest_words(digest: OuterDigest) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks().0[i]))
 }
 
+#[cfg(feature = "witness")]
+pub(crate) struct Pack(());
+#[cfg(feature = "witness")]
+fn packed_message(value: E) -> [Fp; 4] {
+    crate::witness::packed_message(value, Pack(()))
+}
+#[cfg(not(feature = "witness"))]
+fn packed_message(value: E) -> [Fp; 4] {
+    pack(value.limbs())
+}
+
 fn feed_forward(state: &[Fp; WIDTH], input: [Fp; 4]) -> OuterDigest {
     core::array::from_fn(|i| state[i] + input[i])
 }
@@ -76,7 +87,7 @@ pub fn hash_leaf(words: &[K]) -> OuterDigest {
     for block in words.chunks(9) {
         state[..RATE].fill(Fp::ZERO);
         for (lanes, group) in state[..RATE].as_chunks_mut::<4>().0.iter_mut().zip(block.chunks(3)) {
-            *lanes = pack(core::array::from_fn(|i| group.get(i).map_or(0, |word| word.0)));
+            *lanes = pack(core::array::from_fn(|i| group.get(i).map_or(0, |word| word.limb())));
         }
         input.copy_from_slice(&state[..4]);
         bump(Op::Poseidon2Leaf);
@@ -125,7 +136,7 @@ impl Sponge {
         self.state[..RATE].fill(Fp::ZERO);
         let waiting = &self.pending[..self.n_pending];
         for (lanes, value) in self.state[..RATE].chunks_mut(5).zip(waiting) {
-            lanes[..4].copy_from_slice(&pack([value.c0, value.c1, value.c2]));
+            lanes[..4].copy_from_slice(&packed_message(*value));
             lanes[4] = Fp::from_u64(DS_OBSERVE);
         }
         bump(Op::Poseidon2Sponge);
@@ -186,7 +197,7 @@ impl Sponge {
             self.duplex();
         }
         self.state[..RATE].fill(Fp::ZERO);
-        self.state[..4].copy_from_slice(&pack([nonce.c0, nonce.c1, nonce.c2]));
+        self.state[..4].copy_from_slice(&packed_message(nonce));
         self.state[4] = Fp::from_u64(DS_POW_NONCE);
         bump(Op::Poseidon2Sponge);
         #[cfg(feature = "witness")]

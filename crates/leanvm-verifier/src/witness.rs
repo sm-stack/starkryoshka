@@ -18,52 +18,25 @@ pub type Word = [u64; 3];
 type Id = usize;
 pub const ANNOUNCED: [u64; 8] = [18, 69915, 54276, 20476, 47896, 1444, 3662, 4];
 
-// The annotation is metadata only. Equality and hashing of K and E
-// retain their original semantics.
-#[derive(Clone, Copy, Debug, Default, Eq)]
+// Only this module may inspect a tagged value or change its origin.
+#[derive(Clone, Copy)]
+pub(crate) struct Access(());
+const ACCESS: Access = Access(());
+
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Origin(usize);
 impl Origin {
     pub const LITERAL: Self = Self(0);
-}
-impl PartialEq for Origin {
-    fn eq(&self, _: &Self) -> bool {
-        true
+    pub fn assert_literal(self) {
+        assert_eq!(self.0, 0, "unrecorded access to tagged field element");
     }
-}
-impl core::hash::Hash for Origin {
-    fn hash<S: core::hash::Hasher>(&self, _: &mut S) {}
 }
 
 pub(crate) trait Tracked: Copy {
     const WIDTH: usize;
-    fn word(self) -> Word;
+    fn word(self, access: Access) -> Word;
     fn origin(self) -> Origin;
-    fn tag(self, id: Origin) -> Self;
-}
-impl Tracked for E {
-    const WIDTH: usize = 3;
-    fn word(self) -> Word {
-        [self.c0, self.c1, self.c2]
-    }
-    fn origin(self) -> Origin {
-        self.origin
-    }
-    fn tag(self, origin: Origin) -> Self {
-        Self { origin, ..self }
-    }
-}
-impl Tracked for K {
-    const WIDTH: usize = 1;
-    fn word(self) -> Word {
-        [self.0, 0, 0]
-    }
-    fn origin(self) -> Origin {
-        self.1
-    }
-    fn tag(mut self, id: Origin) -> Self {
-        self.1 = id;
-        self
-    }
+    fn tag(self, id: Origin, access: Access) -> Self;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +68,7 @@ struct Graph {
     constants: HashMap<Word, Id>,
     intern: HashMap<(bool, Id, Id), Id>,
     checks: Vec<(Id, Id)>,
+    native_check_count: usize,
     sponge: Vec<[Fp; 16]>,
     digests: Vec<OuterDigest>,
     messages: Vec<Message>,
@@ -125,7 +99,7 @@ impl Graph {
         if v.origin().0 != 0 {
             return v.origin().0 - 1;
         }
-        let word = v.word();
+        let word = v.word(ACCESS);
         if let Some(&id) = self.constants.get(&word) {
             return id;
         }
@@ -134,9 +108,43 @@ impl Graph {
         id
     }
 }
+// These are the exact non-arithmetic uses bound in the AIR by fixed
+// shape, statement bytes, sponge messages and query routing respectively.
+fn check_input(value: impl Tracked, expected: Input) {
+    if let Some(id) = value.origin().0.checked_sub(1) {
+        RECORDER.with_borrow(|active| {
+            let node = active.as_ref().and_then(|g| g.nodes.get(id));
+            assert!(matches!(node.map(|n| n.expr), Some(Expr::Source(kind)) if kind == expected));
+        });
+    }
+}
+pub(crate) fn announcement(value: E, index: usize) -> Word {
+    check_input(value, Input::Scalar);
+    let word = value.word(ACCESS);
+    if value.origin().0 != 0 {
+        assert_eq!(word, [ANNOUNCED[index], 0, 0]);
+    }
+    word
+}
+pub(crate) fn deferred_bytes(value: E, _: crate::aggregate::Deferred) -> [u8; 24] {
+    check_input(value, Input::Deferred);
+    value.tag(Origin::LITERAL, ACCESS).to_bytes()
+}
+pub(crate) fn packed_message(value: E, _: crate::sponge::Pack) -> [Fp; 4] {
+    crate::sponge::pack(value.word(ACCESS))
+}
+pub(crate) fn query_position(value: K, _: crate::whir::Position) -> u64 {
+    check_input(value, Input::Query);
+    value.word(ACCESS)[0]
+}
+
 pub(crate) fn source<T: Tracked>(value: T, kind: Input) -> T {
+    value.origin().assert_literal();
     record(value, |g| {
-        value.tag(Origin(g.push(Expr::Source(kind), value.word(), T::WIDTH) + 1))
+        value.tag(
+            Origin(g.push(Expr::Source(kind), value.word(ACCESS), T::WIDTH) + 1),
+            ACCESS,
+        )
     })
 }
 pub(crate) fn binary<T: Tracked>(a: impl Tracked, b: impl Tracked, out: T, product: bool) -> T {
@@ -145,13 +153,13 @@ pub(crate) fn binary<T: Tracked>(a: impl Tracked, b: impl Tracked, out: T, produ
         return out;
     }
     let identity = [u64::from(product), 0, 0];
-    if left.0 == 0 && a.word() == identity {
-        return out.tag(right);
+    if left.0 == 0 && a.word(ACCESS) == identity {
+        return out.tag(right, ACCESS);
     }
-    if right.0 == 0 && b.word() == identity {
-        return out.tag(left);
+    if right.0 == 0 && b.word(ACCESS) == identity {
+        return out.tag(left, ACCESS);
     }
-    if product && (left.0 == 0 && a.word() == [0; 3] || right.0 == 0 && b.word() == [0; 3]) {
+    if product && (left.0 == 0 && a.word(ACCESS) == [0; 3] || right.0 == 0 && b.word(ACCESS) == [0; 3]) {
         return out;
     }
     if !product && left.0 != 0 && left.0 == right.0 {
@@ -162,18 +170,40 @@ pub(crate) fn binary<T: Tracked>(a: impl Tracked, b: impl Tracked, out: T, produ
         let (first, second) = (first.min(second), first.max(second));
         let key = (product, first, second);
         if let Some(&id) = g.intern.get(&key) {
-            return out.tag(Origin(id + 1));
+            return out.tag(Origin(id + 1), ACCESS);
         }
         let expr = if product {
             Expr::Product(first, second)
         } else {
             Expr::Sum(first, second)
         };
-        let id = g.push(expr, out.word(), g.nodes[first].width.max(g.nodes[second].width));
+        let id = g.push(expr, out.word(ACCESS), g.nodes[first].width.max(g.nodes[second].width));
         g.intern.insert(key, id);
-        out.tag(Origin(id + 1))
+        out.tag(Origin(id + 1), ACCESS)
     })
 }
+// Count native predicate sites in require(), independently of the
+// expression recorder. Include the nonzero predicate lowered to x·inv = 1.
+pub(crate) fn native_check(error: VerifierError) {
+    use VerifierError::{
+        BusCountZero, GkrLayer, KeccakLayer, KeccakOpening, KeccakProduct, TableSumcheckTerminal, WhirFinalQuery,
+        WhirTerminal,
+    };
+    if matches!(
+        error,
+        GkrLayer(_)
+            | BusCountZero
+            | TableSumcheckTerminal
+            | KeccakProduct
+            | KeccakLayer
+            | KeccakOpening
+            | WhirFinalQuery
+            | WhirTerminal
+    ) {
+        record((), |g| g.native_check_count += 1);
+    }
+}
+
 pub(crate) fn equal(a: E, b: E) {
     record((), |g| {
         let pair = (g.id(a), g.id(b));
@@ -181,8 +211,8 @@ pub(crate) fn equal(a: E, b: E) {
     });
 }
 pub(crate) fn nonzero(x: E) {
-    if x.origin.0 != 0 {
-        let inv = source(x.tag(Origin::LITERAL).inv(), Input::Inverse);
+    if x.origin().0 != 0 {
+        let inv = source(x.tag(Origin::LITERAL, ACCESS).inv(), Input::Inverse);
         equal(x * inv, E::ONE);
     }
 }
@@ -200,7 +230,7 @@ pub(crate) fn permutation(state: [Fp; 16], pending: Option<&[E]>, nonce: Option<
         let message = if let Some(value) = nonce {
             Message::Nonce(g.id(value))
         } else if let Some(waiting) = pending {
-            Message::Duplex(waiting.iter().map(|x| x.origin.0.checked_sub(1)).collect())
+            Message::Duplex(waiting.iter().map(|x| x.origin().0.checked_sub(1)).collect())
         } else {
             Message::Start
         };
@@ -213,11 +243,16 @@ pub(crate) fn draw(index: usize, skipped: bool) {
         g.draws.push((g.sponge.len() - 1, index));
     });
 }
-pub(crate) fn query(sample: E, offset: usize, bits: usize) {
+pub(crate) fn query(sample: E, offset: usize, bits: usize) -> K {
+    check_input(sample, Input::Challenge);
+    let [a, b, c] = sample.word(ACCESS);
+    let value = crate::whir::position([a, b, c], offset, bits);
+    let query = source(value, Input::Query);
     record((), |g| {
         let id = g.id(sample);
         g.queries.push((id, offset, bits));
     });
+    query
 }
 pub(crate) fn digest(value: OuterDigest) {
     record((), |g| g.digests.push(value));
@@ -236,7 +271,7 @@ pub(crate) fn paths(zeros: usize, positions: &[u64], levels: &[BTreeMap<u64, Out
             g.paths.push(Path {
                 position,
                 zeros,
-                words: row.iter().map(|x| x.0).collect(),
+                words: row.iter().map(|x| x.limb()).collect(),
                 siblings,
             });
         }
@@ -357,6 +392,11 @@ fn field([a, b, c]: Word) -> E {
 }
 impl Graph {
     fn compile(mut self, synthetic: bool) -> Witness {
+        let recorded_check_count = self.checks.len();
+        assert_eq!(
+            self.native_check_count, recorded_check_count,
+            "missing or extra field check"
+        );
         if synthetic {
             // Every query is a distinct leaf. Fill all sibling slots,
             // including those the compressed proof shared with another path.
@@ -382,8 +422,8 @@ impl Graph {
                         }
                     }
                     Expr::Constant => node.word,
-                    Expr::Sum(a, b) => (field(self.nodes[a].word) + field(self.nodes[b].word)).word(),
-                    Expr::Product(a, b) => (field(self.nodes[a].word) * field(self.nodes[b].word)).word(),
+                    Expr::Sum(a, b) => (field(self.nodes[a].word) + field(self.nodes[b].word)).word(ACCESS),
+                    Expr::Product(a, b) => (field(self.nodes[a].word) * field(self.nodes[b].word)).word(ACCESS),
                 };
             }
             let input = match node.expr {
@@ -475,6 +515,26 @@ mod tests {
     use super::*;
     use crate::{sponge, vectors};
     #[test]
+    fn untracked_comparisons_and_limb_reads_fail_closed() {
+        use std::panic::catch_unwind;
+        RECORDER.set(Some(Graph::default()));
+        let k = source(K::ONE, Input::Leaf);
+        let e = source(E::ONE, Input::Scalar);
+        assert!(catch_unwind(|| e == E::ONE).is_err());
+        assert!(catch_unwind(|| K::ONE != k).is_err());
+        assert!(catch_unwind(|| e.limbs()).is_err());
+        assert!(catch_unwind(|| k.limb()).is_err());
+        assert!(catch_unwind(|| e.to_bytes()).is_err());
+        assert!(catch_unwind(|| k.to_bytes()).is_err());
+        assert!(catch_unwind(|| e.inv()).is_err());
+        assert!(e.matches(E::from(k)));
+        let graph = RECORDER.take().unwrap_or_default();
+        assert_eq!(graph.checks.len(), 1);
+        // A recorder call without its corresponding native predicate.
+        assert!(catch_unwind(|| graph.compile(false)).is_err());
+    }
+
+    #[test]
     fn case_a_witness_size() -> Result<(), VerifierError> {
         let (hash, opening) = vectors::OPENING
             .split_first_chunk()
@@ -483,6 +543,7 @@ mod tests {
         let claims = vectors::claims().ok_or(VerifierError::ProofExhausted)?;
         for synthetic in [false, true] {
             let witness = generate(vectors::PROOF, &claims, vectors::GUEST_IV, root, opening, synthetic)?;
+            assert_eq!(witness.checks.len(), 79);
             let mut histogram = BTreeMap::new();
             let mut products = 0;
             let mut adds = 0;

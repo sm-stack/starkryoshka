@@ -218,20 +218,9 @@ pub(crate) fn paused<T>(f: impl FnOnce() -> T) -> T {
 
 /// Dataflow of values, see the module documentation.
 pub(crate) mod flow {
-    use crate::field::{E, K};
 
     /// A value: its three limbs, a base element with zeros above.
     pub(crate) type Value = [u64; 3];
-
-    #[inline]
-    pub(crate) fn e(v: E) -> Value {
-        [v.c0, v.c1, v.c2]
-    }
-
-    #[inline]
-    pub(crate) fn k(v: K) -> Value {
-        [v.0, 0, 0]
-    }
 
     #[cfg(feature = "count")]
     mod state {
