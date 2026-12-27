@@ -1,0 +1,246 @@
+//! Bind machine messages and folded leaves to the exact rows hashed by the AIR.
+use crate::{
+    Replay, ZC,
+    layout::{
+        A, CLAIM, CLAIM_IN, CLAIM_OUT, CLOSING, FA, FB, LAMBDA, LAYERS, LEAF_CAP, NEXT_COINS,
+        NODES, NP, NT, OUT, PRODUCT, REM, RHO, Tree, ZEROCHECK, layer_row, nodes, round,
+    },
+};
+use starkryoshka_beep::recursive::{Q, Reduction};
+pub use starkryoshka_circuit_dsl::stage_b::claims::{Pattern, Sink};
+use starkryoshka_field::{Ef, Fp};
+use starkryoshka_rvm::{air::TRANSCRIPT_TAG, gkr::TERM_LOG, proof::lanes};
+struct Gen<'a, S> {
+    sink: &'a mut S,
+    w: Ef,
+    d: Ef,
+    /// Powers of `d` used so far.
+    used: u64,
+}
+
+impl<S: Sink> Gen<'_, S> {
+    fn term(&mut self, row: usize, pattern: Pattern, coef: Ef) {
+        self.sink.term(row, pattern, self.w * coef);
+    }
+    fn close(&mut self, value: Ef) {
+        self.sink.value(self.w * value);
+        self.sink.end();
+        self.w *= self.d;
+        self.used += 1;
+    }
+    /// Claim `len` consecutive lanes at once, one power of `d` each.
+    fn lanes(&mut self, row: usize, start: usize, values: &[Fp]) {
+        let d = self.d;
+        let len = values.len();
+        self.term(
+            row,
+            Pattern::Powers {
+                start,
+                len,
+                base: d,
+            },
+            Ef::ONE,
+        );
+        let value = values
+            .iter()
+            .rev()
+            .fold(Ef::ZERO, |acc, &v| acc * d + Ef::from_base(v));
+        self.sink.value(self.w * value);
+        self.sink.end();
+        self.w *= d.pow(len as u64);
+        self.used += len as u64;
+    }
+    /// Claim that two ranges of `len` lanes are equal.
+    fn copy(&mut self, len: usize, a: (usize, usize), b: (usize, usize)) {
+        let base = self.d;
+        for ((row, start), sign) in [(a, Ef::ONE), (b, -Ef::ONE)] {
+            self.term(row, Pattern::Powers { start, len, base }, sign);
+        }
+        self.skip(len);
+    }
+    /// Close a copy claim over `len` lanes.
+    fn skip(&mut self, len: usize) {
+        self.sink.value(Ef::ZERO);
+        self.sink.end();
+        self.w *= self.d.pow(len as u64);
+        self.used += len as u64;
+    }
+}
+
+/// Lane range of the first coin of round `j` of a layer.
+const fn coin(layer: usize, j: usize) -> (usize, usize) {
+    (3 * round(layer, j) + 2, OUT)
+}
+
+/// Lane range of draw `t` after the nodes of a layer.
+const fn after(layer: usize, t: usize) -> (usize, usize) {
+    (3 * (nodes(layer) + 1) + 2, OUT + 3 * t)
+}
+
+/// The copies of the lookup argument: every layer row against the
+/// transcript, and the coordinate of every round against the coin of the
+/// layer above that defines it.
+fn lookup(g: &mut Gen<'_, impl Sink>, sum: Ef) {
+    for layer in 0..=LAYERS {
+        let row = layer_row(layer);
+        for half in 0..2 {
+            let rate = 3 * (nodes(layer) + half);
+            g.copy(12, (row, NODES + 12 * half), (rate, 0));
+        }
+        g.copy(9, (row, NEXT_COINS), after(layer, 0));
+        if layer == 0 {
+            // `N + sum D = 0` for the top nodes.
+            g.lanes(row, CLAIM_IN, &[Fp::ZERO; 3]);
+            g.lanes(row, LAMBDA, &sum.0);
+        } else {
+            g.copy(3, (row, CLAIM_IN), (3 * nodes(layer) - 1, CLAIM));
+            g.copy(3, (row, LAMBDA), after(layer - 1, 2));
+        }
+        if layer < LAYERS {
+            let (next, _) = after(layer, 0);
+            g.copy(3, (row, CLAIM_OUT), (next, CLAIM));
+        }
+        for j in 0..2 * layer {
+            let from = if j < 2 {
+                after(layer - 1, j)
+            } else {
+                coin(layer - 1, j - 2)
+            };
+            g.copy(3, (3 * round(layer, j) - 1, RHO), from);
+        }
+    }
+    // The zerocheck runs at the row coordinates of the last point.
+    for j in 0..ZC {
+        for half in 0..2 {
+            let row = 3 * (ZEROCHECK + 2 * j + half) - 1;
+            g.copy(3, (row, RHO), coin(LAYERS, TERM_LOG - 2 + j));
+        }
+    }
+}
+
+fn eq_weights(point: &[Ef], i: usize) -> Ef {
+    point
+        .iter()
+        .enumerate()
+        .map(|(b, &x)| if i >> b & 1 == 1 { x } else { Ef::ONE - x })
+        .product()
+}
+
+pub(crate) fn emit(
+    replay: &Replay,
+    reduction: &Reduction,
+    w0: Ef,
+    d: Ef,
+    sink: &mut impl Sink,
+) -> u64 {
+    let mut claims = Gen {
+        sink,
+        w: w0,
+        d,
+        used: 0,
+    };
+    let mut start = [Fp::ZERO; 72];
+    for (i, x) in replay.statement.iter().enumerate() {
+        start[3 * i] = x.0[0];
+    }
+    start[60..64].copy_from_slice(&lanes(&reduction.seed));
+    start[66] = Fp::from_u64(0x4231);
+    for (i, block) in start.as_chunks::<12>().0.iter().enumerate() {
+        claims.lanes(3 * i, 0, block);
+    }
+    let machine = &reduction.machine;
+    for (i, coin) in machine[..2].iter().enumerate() {
+        claims.lanes(17, OUT + 3 * i, &coin.0);
+    }
+    for j in 0..3 {
+        claims.lanes(236 + 3 * j, OUT, &machine[4 + j].0);
+    }
+    for (i, j) in [2, 3, 7, 8].into_iter().enumerate() {
+        claims.lanes(287, OUT + 3 * i, &machine[j].0);
+    }
+    for j in 0..13 {
+        claims.lanes(293 + 6 * j, OUT, &machine[9 + j].0);
+    }
+    for i in 0..84 {
+        claims.lanes(366 + 3 * (i / 4), 3 * (i % 4), &machine[22 + i].0);
+    }
+    claims.lanes(428, OUT, &machine[106].0);
+    claims.lanes(0, 12, &[TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+    claims.lanes(3 * NT, 12, &LEAF_CAP);
+    claims.lanes(3 * NT + 2, A, &[Fp::from_u64(10), Fp::from_u64(11)]);
+    for c in [FA, FB] {
+        claims.lanes(3 * NP - 1, c, &[Fp::ZERO]);
+    }
+    claims.lanes(3 * NT - 1, OUT + 12, &reduction.closing);
+    for i in 0..128 {
+        claims.term(
+            3 * (CLOSING + i / 4),
+            Pattern::Triple(3 * (i % 4)),
+            eq_weights(&reduction.coins[12..], i),
+        );
+    }
+    claims.close(reduction.v);
+    lookup(&mut claims, replay.sum);
+    claims.term(layer_row(LAYERS), Pattern::Triple(CLAIM_OUT), replay.leaf);
+    for i in 0..26 {
+        claims.term(3 * (ZEROCHECK + i) - 1, Pattern::Triple(PRODUCT), -Ef::ONE);
+    }
+    for j in 0..13 {
+        let mut v = Ef::ONE;
+        for i in 0..8 {
+            v *= machine[9 + j];
+            claims.term(
+                3 * (ZEROCHECK + 2 * j + i / 4),
+                Pattern::Triple(3 * (i % 4)),
+                v,
+            );
+        }
+    }
+    claims.close(replay.air);
+    leaves(&mut claims, reduction);
+    claims.used
+}
+
+/// Pin each query index and the last four zero lanes of every 128-word
+/// leaf. Batch both rounds directly on the inputs of their sponges.
+fn leaves(claims: &mut Gen<'_, impl Sink>, reduction: &Reduction) {
+    for tree in Tree::ALL {
+        let r = tree.round();
+        for j in 0..Q[r] {
+            claims.lanes(
+                3 * tree.chain(j) + 2,
+                REM,
+                &[Fp::from_u64(reduction.indices[r][j])],
+            );
+        }
+    }
+    for j in 0..Q[0] {
+        claims.lanes(3 * (Tree::Zero.chain(j) + 10), 8, &[Fp::ZERO; 4]);
+    }
+    // A single linear claim per round. The same leaf weights are used
+    // for all draws, including repeated indices.
+    for tree in Tree::ALL {
+        let r = tree.round();
+        let coins = if r == 0 {
+            &reduction.coins[..7]
+        } else {
+            &reduction.coins[7..12]
+        };
+        let mut weights = [Ef::ZERO; 128];
+        let n = 1 << coins.len();
+        starkryoshka_beep::eq_fill(coins, &mut weights[..n]);
+        let mut gamma = reduction.gamma[r].pow(5);
+        for j in 0..Q[r] {
+            for (i, &w) in weights[..n].iter().enumerate() {
+                let (block, pat) = if r == 0 {
+                    (i / 12, Pattern::Unit(i % 12))
+                } else {
+                    (i / 4, Pattern::Triple(3 * (i % 4)))
+                };
+                claims.term(3 * (tree.chain(j) + block), pat, gamma * w);
+            }
+            gamma *= reduction.gamma[r];
+        }
+        claims.close(reduction.sums[r]);
+    }
+}
