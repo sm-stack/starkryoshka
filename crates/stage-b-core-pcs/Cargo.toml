@@ -27,6 +27,7 @@ starkryoshka-rvm.workspace = true
 starkryoshka-transcript.workspace = true
 
 [dev-dependencies]
+hex-literal.workspace = true
 starkryoshka-rvm = { workspace = true, features = ["test-vectors"] }
 
 [lints]

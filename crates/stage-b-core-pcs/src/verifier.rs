@@ -2,7 +2,7 @@
 use crate::{
     DEGREE, Error, MAX_BYTES, PRODUCTION, ROUNDS, Replay, Result, air,
     claims::{self, Pattern, Sink},
-    layout::{COLS, NEXT, OPENINGS, ROW_LOG, SHIFT},
+    layout::{COLS, LEAF_BLOCKS, NEXT, OPENINGS, ROW_LOG, SHIFT, Tree},
     reduce, select, statement,
 };
 use starkryoshka_adapter_common::PublicInputs;
@@ -16,13 +16,25 @@ const BLOCK: usize = 1 << COINS;
 pub(crate) struct Outer;
 impl Outer {
     pub(crate) const K0: usize = 5;
+    pub(crate) fn batching(mode: crate::Mode, t: &mut Transcript<KH>) -> Result<(Ef, Ef)> {
+        let d = t.challenge_field(b"delta", 0)?;
+        let group = match mode {
+            crate::Mode::B1 => Ef::ZERO,
+            crate::Mode::Fixed => t.challenge_field(b"copies", 0)?,
+        };
+        Ok((d, group))
+    }
     pub(crate) fn transcript(
+        mode: crate::Mode,
         public: PublicInputs,
         root: &[u8; 32],
         raw: &[u8],
     ) -> Result<Transcript<KH>> {
-        let mut t =
-            Transcript::init_with_mode(0, 0, 0, *root, [0; 32], b"starkryoshka/b1/outer/v1")?;
+        let domain: &[u8] = match mode {
+            crate::Mode::B1 => b"starkryoshka/b1/outer/v1",
+            crate::Mode::Fixed => b"starkryoshka/vmless/outer/v1",
+        };
+        let mut t = Transcript::init_with_mode(0, 0, 0, *root, [0; 32], domain)?;
         t.absorb(b"publics", 0, &statement(public))?;
         // The fixed-size reduction is hashed as one contiguous calldata slice on L1.
         let mut digest = KH::default();
@@ -44,6 +56,7 @@ impl Outer {
 struct Values(Ef);
 impl Sink for Values {
     fn term(&mut self, _: usize, _: Pattern, _: Ef) {}
+    fn leaf_sum(&mut self, _: Tree, _: &[Ef], _: Ef, _: Ef) {}
     fn value(&mut self, v: Ef) {
         self.0 += v;
     }
@@ -78,6 +91,53 @@ impl Sink for Folded<'_> {
         pattern.each(|col, w| sum += w * self.poly[hi + 2 * col]);
         self.total += coef * self.eq.at(row % BLOCK) * sum;
     }
+    // A base block consists of three groups of four lanes. A cubic block
+    // consists of one group of four triples. For a leaf index 4*q+l the
+    // weight factors as eq(coins[2..],q) times eq(coins[..2],l).
+    fn leaf_sum(&mut self, tree: Tree, coins: &[Ef], ratio: Ef, weight: Ef) {
+        use starkryoshka_beep::recursive::Q;
+        let r = tree.round();
+        let n = 1 << (coins.len() - 2);
+        let mut high = [Ef::ZERO; 32];
+        eq_fill(&coins[2..], &mut high[..n]);
+        let mut low = [Ef::ZERO; 4];
+        eq_fill(&coins[..2], &mut low);
+        let groups = if r == 0 { 3 } else { 1 };
+        let mut blocks = [[Ef::ZERO; LEAF_BLOCKS[0]]; 2];
+        for (h, half) in blocks.iter_mut().enumerate() {
+            for k in 0..groups {
+                let mut value = Ef::ZERO;
+                for (l, &w) in low.iter().enumerate() {
+                    let pat = if r == 0 {
+                        Pattern::Unit(4 * k + l)
+                    } else {
+                        Pattern::Triple(3 * l)
+                    };
+                    let mut col = Ef::ZERO;
+                    pat.each(|i, c| col += c * self.poly[2 * i + h]);
+                    value += w * col;
+                }
+                for q in (k..n).step_by(groups) {
+                    half[q / groups] += high[q] * value;
+                }
+            }
+        }
+        let mut gamma = weight * ratio.pow(5);
+        for j in 0..Q[r] {
+            let mut value = Ef::ZERO;
+            for (k, (lo, hi)) in blocks[0]
+                .iter()
+                .zip(&blocks[1])
+                .take(LEAF_BLOCKS[r])
+                .enumerate()
+            {
+                let row = 3 * (tree.chain(j) + k);
+                value += self.eq.at(row % BLOCK) * [*lo, *hi][row / BLOCK];
+            }
+            self.total += gamma * value;
+            gamma *= ratio;
+        }
+    }
     fn value(&mut self, _: Ef) {}
 }
 
@@ -87,6 +147,23 @@ fn bit(r: Ef, b: usize) -> Ef {
 
 pub(crate) struct Kernel;
 impl Kernel {
+    fn project(point: &[Ef; ROW_LOG], coins: &[Ef; COINS], poly: &[Ef; FINAL], delta: Ef) -> Ef {
+        let k = [0, 1, 3].map(|k| Self::at(point, coins, k));
+        let mut total = Ef::ZERO;
+        let mut power = Ef::ONE;
+        for (col, off) in Self::offsets() {
+            let kernel = &k[match off {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            }];
+            let v: Ef = (0..2).map(|h| poly[h + 2 * col] * kernel[h]).sum();
+            total += power * v;
+            power *= delta;
+        }
+        total
+    }
+
     /// Column and row offset of each opening.
     pub(crate) fn offsets() -> impl Iterator<Item = (usize, usize)> {
         (0..COLS)
@@ -118,6 +195,10 @@ impl Kernel {
 /// # Errors
 /// Reject malformed bytes, an invalid inner reduction or a failed outer proof.
 pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
+    check(crate::Mode::B1, public, bytes)
+}
+
+pub(super) fn check(mode: crate::Mode, public: PublicInputs, bytes: &[u8]) -> Result<()> {
     if bytes.len() >= MAX_BYTES {
         return Err(Error::Encoding);
     }
@@ -129,8 +210,8 @@ pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
         .ok_or(Error::Encoding)?;
     let (zero, pcs) = tail.split_at_checked(ZERO_BYTES).ok_or(Error::Encoding)?;
     let reduction = reduce(public, raw)?;
-    let replay = Replay::new(public, &reduction)?;
-    let mut transcript = Outer::transcript(public, root, raw)?;
+    let replay = Replay::new(mode, public, &reduction)?;
+    let mut transcript = Outer::transcript(mode, public, root, raw)?;
     let deep = beep::read_deep_rows::<KH, { Outer::K0 }>(&mut transcript, y0)?;
     let (alpha, rho) = Outer::challenges(&mut transcript)?;
     let mut fields = zero
@@ -168,7 +249,7 @@ pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
         return Err(Error::Relation);
     }
     transcript.absorb_fields(b"stage-b-rvm/opening", 0, &open)?;
-    let delta = transcript.challenge_field(b"delta", 0)?;
+    let (delta, group) = Outer::batching(mode, &mut transcript)?;
     let mut value = Ef::ZERO;
     let mut power = Ef::ONE;
     for &x in &open {
@@ -177,39 +258,37 @@ pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
     }
     let w0 = power;
     let mut values = Values(Ef::ZERO);
-    claims::emit(&replay, &reduction, w0, delta, &mut values);
+    claims::emit(&replay, &reduction, w0, delta, group, &mut values);
     value += values.0;
-    beep::verify_rows::<KH, { Outer::K0 }, COINS>(
-        params,
-        &mut transcript,
-        root,
-        &deep,
-        value,
-        pcs,
-        |coins: &[Ef; COINS], poly: &[Ef; FINAL]| {
-            let k = [0, 1, 3].map(|k| Kernel::at(&point, coins, k));
-            let mut total = Ef::ZERO;
-            let mut power = Ef::ONE;
-            for (col, off) in Kernel::offsets() {
-                let kernel = &k[if off == 0 {
-                    0
-                } else if off == 1 {
-                    1
-                } else {
-                    2
-                }];
-                let v: Ef = (0..2).map(|h| poly[h + 2 * col] * kernel[h]).sum();
-                total += power * v;
-                power *= delta;
-            }
-            let mut sink = Folded {
-                eq: Eq10::new(coins),
-                poly,
-                total,
-            };
-            claims::emit(&replay, &reduction, w0, delta, &mut sink);
-            Ok(sink.total)
-        },
-    )?;
-    Ok(())
+    let fold = |coins: &[Ef; COINS], poly: &[Ef; FINAL]| {
+        let total = Kernel::project(&point, coins, poly, delta);
+        let mut sink = Folded {
+            eq: Eq10::new(coins),
+            poly,
+            total,
+        };
+        claims::emit(&replay, &reduction, w0, delta, group, &mut sink);
+        Ok(sink.total)
+    };
+    match mode {
+        crate::Mode::B1 => beep::verify_rows::<KH, { Outer::K0 }, COINS>(
+            params,
+            &mut transcript,
+            root,
+            &deep,
+            value,
+            pcs,
+            fold,
+        ),
+        crate::Mode::Fixed => beep::verify_folded::<KH, { Outer::K0 }, COINS>(
+            params,
+            &mut transcript,
+            root,
+            &deep,
+            value,
+            pcs,
+            fold,
+        ),
+    }
+    .map_err(Error::from)
 }

@@ -319,6 +319,7 @@ dependencies = [
 name = "starkryoshka-stage-b-core-pcs"
 version = "0.1.0"
 dependencies = [
+ "hex-literal",
  "rayon",
  "starkryoshka-adapter-common",
  "starkryoshka-beep",

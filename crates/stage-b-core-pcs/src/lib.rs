@@ -1,4 +1,5 @@
-//! B1. A Poseidon2-authenticated core BEEP opening and its n17 Stage B proof.
+//! Poseidon2-authenticated core BEEP openings and n17 Stage B proofs.
+//! The original B1 API and [`vmless`] have separate verification domains.
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use starkryoshka_adapter_common::PublicInputs;
@@ -111,19 +112,46 @@ mod trace;
 #[cfg(feature = "prover")]
 pub use prover::prove;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    B1,
+    Fixed,
+}
+impl Mode {
+    fn tag(self) -> u64 {
+        match self {
+            Self::B1 => 0x4231,
+            Self::Fixed => starkryoshka_rvm::fixed::COMMIT_TAG,
+        }
+    }
+}
+
 struct Replay {
+    mode: Mode,
     statement: [Ef; 17],
     sum: Ef,
     leaf: Ef,
     air: Ef,
 }
 impl Replay {
-    fn new(public: PublicInputs, p: &Reduction) -> Result<Self> {
+    fn new(mode: Mode, public: PublicInputs, p: &Reduction) -> Result<Self> {
+        use starkryoshka_rvm::fixed;
+        if mode == Mode::Fixed {
+            let words = public_words(public);
+            return Ok(Self {
+                mode,
+                statement: fixed::statement(&words),
+                sum: Ef::ZERO,
+                leaf: native::leaf_weight(p.machine[8]),
+                air: fixed::terminal(&words, &p.machine),
+            });
+        }
         let key = Key::CORE_SHRINK;
         let words = public_words(public);
         let m = &p.machine;
         let bus = [m[0], m[1]];
         Ok(Self {
+            mode,
             statement: native::statement(&key, &words)?,
             sum: native::public_sum(&key, &words, bus)?,
             leaf: native::leaf_weight(m[8]),
@@ -147,12 +175,64 @@ impl Replay {
 /// Reject failed equations, malformed tapes or transcript mismatches.
 #[cfg(feature = "prover")]
 pub fn verify_core(public: PublicInputs, bytes: &[u8]) -> Result<()> {
+    replay_core(Mode::B1, public, bytes)
+}
+
+#[cfg(feature = "prover")]
+fn replay_core(mode: Mode, public: PublicInputs, bytes: &[u8]) -> Result<()> {
     let (raw, tape) = bytes
         .split_at_checked(recursive::PUBLIC)
         .ok_or(Error::Encoding)?;
     let p = reduce(public, raw)?;
-    trace::build(&p, &Replay::new(public, &p)?, tape)?;
+    trace::build(&p, &Replay::new(mode, public, &p)?, tape)?;
     Ok(())
+}
+
+/// Fixed n20 circuit and independent Stage B transcript. The choice of
+/// relation is made by the verifier and is never read from the proof.
+pub mod vmless {
+    use super::{Mode, PublicInputs, Result};
+
+    /// Commit and open a fixed n19 table from `rvm::fixed::materialize`.
+    ///
+    /// # Errors
+    /// Reject an invalid table, prefix or PCS opening.
+    #[cfg(feature = "prover")]
+    pub fn prove_core(public: PublicInputs, table: &[starkryoshka_field::Fp]) -> Result<Vec<u8>> {
+        use starkryoshka_rvm::{fixed, proof::lanes};
+        let oracle =
+            starkryoshka_beep::recursive::Commitment::new(&super::statement(public), table)?;
+        let prefix = fixed::prefix(public, table, lanes(&oracle.seed()))?;
+        let (mut out, tape) =
+            oracle.open(&prefix.public, prefix.state, prefix.weights, prefix.value)?;
+        super::reduce(public, &out)?;
+        out.extend(prefix.bytes);
+        out.extend(tape);
+        Ok(out)
+    }
+    /// Replay the unwrapped proof, including all paths and transcript draws.
+    ///
+    /// # Errors
+    /// Reject an invalid reduction or private tape.
+    #[cfg(feature = "prover")]
+    pub fn verify_core(public: PublicInputs, bytes: &[u8]) -> Result<()> {
+        super::replay_core(Mode::Fixed, public, bytes)
+    }
+    /// Wrap a fixed circuit proof in Stage B.
+    ///
+    /// # Errors
+    /// Reject an invalid proof or opening.
+    #[cfg(feature = "prover")]
+    pub fn prove(public: PublicInputs, bytes: &[u8]) -> Result<Vec<u8>> {
+        super::prover::wrap(Mode::Fixed, public, bytes)
+    }
+    /// Verify the fixed circuit and its Stage B proof.
+    ///
+    /// # Errors
+    /// Reject noncanonical bytes, false equations and wrong statements.
+    pub fn verify(public: PublicInputs, bytes: &[u8]) -> Result<()> {
+        super::verifier::check(Mode::Fixed, public, bytes)
+    }
 }
 
 #[cfg(test)]

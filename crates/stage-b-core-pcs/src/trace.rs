@@ -406,7 +406,7 @@ pub(crate) fn build(p: &Reduction, replay: &crate::Replay, tape: &[u8]) -> Resul
     };
     t.state[12] = TRANSCRIPT_TAG;
     t.fields(&replay.statement);
-    t.commit(&lanes(&p.seed), Fp::from_u64(0x4231));
+    t.commit(&lanes(&p.seed), Fp::from_u64(replay.mode.tag()));
     if t.draws::<2>() != p.machine[..2] {
         return Err(Error::Inner);
     }

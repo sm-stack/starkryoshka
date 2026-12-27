@@ -1,4 +1,5 @@
-//! Regenerate and check the three B1 proofs, starting at shrink n20.
+//! Regenerate and check B1 proofs, starting at shrink n20.
+//! Pass `--vmless` after the route name for the fixed verifier and folded terminal.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::recursive::PUBLIC;
 use starkryoshka_rvm::{
@@ -11,6 +12,11 @@ use starkryoshka_rvm::{
 use starkryoshka_stage_b_core_pcs::{layout, prove, verify, verify_core};
 use starkryoshka_transcript::poseidon2::{Digest, decode, encode};
 use std::{fs, path::Path, time::Instant};
+
+type ProofResult = std::result::Result<Vec<u8>, starkryoshka_stage_b_core_pcs::Error>;
+type Wrap = fn(PublicInputs, &[u8]) -> ProofResult;
+type Check =
+    fn(PublicInputs, &[u8]) -> std::result::Result<(), starkryoshka_stage_b_core_pcs::Error>;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -107,6 +113,7 @@ fn inputs(name: &str, base: &Path, tmp: &Path) -> Result<(Vec<u8>, PublicInputs,
 fn main() -> Result<()> {
     let tmp = Path::new(".context/tmp");
     fs::create_dir_all(tmp)?;
+    let fixed = std::env::args().any(|arg| arg == "--vmless");
     let name = std::env::args()
         .nth(1)
         .ok_or("production, case_a, counter or prepare-counter")?;
@@ -120,21 +127,47 @@ fn main() -> Result<()> {
         layout: Layout::SHRINK_N20,
         program: decode(program.as_slice().try_into()?).ok_or("program")?,
     };
+    if fixed {
+        let (outer, table) = rvm::fixed::materialize(key.program, public, &proof)?;
+        return wrap(&name, outer, tmp, base, true, || {
+            starkryoshka_stage_b_core_pcs::vmless::prove_core(outer, &table)
+        });
+    }
     rvm::verify(&key, public, &proof)?;
     let now = Instant::now();
     let (outer, circuit) = shrink(&key, public, &mut ProofReader::new(&proof))?;
     let finished = complete(Policy::CORE_SHRINK_N19, circuit)?;
     assert_eq!(finished.program_digest(), Key::CORE_SHRINK.program);
     assert_eq!(finished.layout, Key::CORE_SHRINK.layout);
+    println!("verified n20 and compiled {} {:?}", name, now.elapsed());
+    wrap(&name, outer, tmp, base, false, || {
+        starkryoshka_stage_b_core_pcs::prove_core(outer, &finished.trace())
+    })
+}
+
+fn wrap(
+    name: &str,
+    outer: PublicInputs,
+    tmp: &Path,
+    base: &Path,
+    fixed: bool,
+    make: impl FnOnce() -> ProofResult,
+) -> Result<()> {
+    use starkryoshka_stage_b_core_pcs::vmless;
+    let (verify_core, prove, verify): (Check, Wrap, Check) = if fixed {
+        (vmless::verify_core, vmless::prove, vmless::verify)
+    } else {
+        (verify_core, prove, verify)
+    };
     assert_eq!(
         outer,
         read_public(&fs::read(base.join(format!("{name}.statement")))?)?
     );
-    println!("verified n20 and compiled {} {:?}", name, now.elapsed());
-    let core_path = tmp.join(format!("{name}.b1"));
+    let ext = if fixed { "vmless" } else { "b1" };
+    let core_path = tmp.join(format!("{name}.{ext}"));
     if !core_path.exists() || std::env::var_os("B1_REBUILD").is_some() {
         let now = Instant::now();
-        let core = starkryoshka_stage_b_core_pcs::prove_core(outer, &finished.trace())?;
+        let core = make()?;
         println!("core {} bytes in {:?}", core.len(), now.elapsed());
         fs::write(&core_path, core)?;
     }
@@ -164,7 +197,12 @@ fn main() -> Result<()> {
         assert!(verify(outer, &bad).is_err());
     }
     let path = Path::new("crates/stage-b-core-pcs/fixtures");
-    fs::create_dir_all(path)?;
+    let path = if fixed {
+        path.join("vmless")
+    } else {
+        path.to_owned()
+    };
+    fs::create_dir_all(&path)?;
     fs::write(path.join(format!("{name}.bin")), wrapped)?;
     println!("{name} accepted, mutations rejected");
     Ok(())

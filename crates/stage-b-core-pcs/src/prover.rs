@@ -146,13 +146,17 @@ impl Sink for Dense<'_> {
 /// # Errors
 /// Reject an invalid machine, unauthenticated tape or failed BEEP opening.
 pub fn prove(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
+    wrap(crate::Mode::B1, public, inner)
+}
+
+pub(super) fn wrap(mode: crate::Mode, public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
     let (raw, tape) = inner.split_at_checked(PUBLIC).ok_or(Error::Encoding)?;
     let p = reduce(public, raw)?;
-    let replay = Replay::new(public, &p)?;
+    let replay = Replay::new(mode, public, &p)?;
     let table = build(&p, &replay, tape)?;
     let oracle = beep::Committed::<KH>::new(PRODUCTION, &table)?;
     let root = oracle.root();
-    let mut t = Outer::transcript(public, &root, raw)?;
+    let mut t = Outer::transcript(mode, public, &root, raw)?;
     let (deep, y0) = oracle.deep(&mut t)?;
     let (alpha, rho) = Outer::challenges(&mut t)?;
 
@@ -164,7 +168,7 @@ pub fn prove(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
         Ok(r)
     })?;
     t.absorb_fields(b"stage-b-rvm/opening", 0, &z.openings)?;
-    let delta = t.challenge_field(b"delta", 0)?;
+    let (delta, group) = Outer::batching(mode, &mut t)?;
     let eq = eq_table(&z.point);
     let mut weights = vec![Ef::ZERO; SIZE];
     let mut value = Ef::ZERO;
@@ -177,7 +181,7 @@ pub fn prove(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
         power *= delta;
     }
     let mut dense = Dense(&mut weights, Ef::ZERO);
-    claims::emit(&replay, &p, power, delta, &mut dense);
+    claims::emit(&replay, &p, power, delta, group, &mut dense);
     value += dense.1;
     let mut out = root.to_vec();
     out.extend(raw);
@@ -191,7 +195,10 @@ pub fn prove(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
         out.extend(x.to_be_bytes());
     }
 
-    out.extend(oracle.open(&mut t, &deep, &weights, value)?);
+    out.extend(match mode {
+        crate::Mode::B1 => oracle.open(&mut t, &deep, &weights, value)?,
+        crate::Mode::Fixed => oracle.open_folded(&mut t, &deep, &weights, value)?,
+    });
     if out.len() >= MAX_BYTES {
         return Err(Error::Encoding);
     }

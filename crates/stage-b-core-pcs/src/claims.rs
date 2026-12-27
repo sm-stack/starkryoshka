@@ -7,10 +7,37 @@ use crate::{
     },
 };
 use starkryoshka_beep::recursive::{Q, Reduction};
-pub use starkryoshka_circuit_dsl::stage_b::claims::{Pattern, Sink};
+pub use starkryoshka_circuit_dsl::stage_b::claims::Pattern;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::{air::TRANSCRIPT_TAG, gkr::TERM_LOG, proof::lanes};
+
+/// A dense prover expands every leaf. The verifier can contract the two
+/// low leaf bits against four columns once for the entire query vector.
+pub(crate) trait Sink {
+    fn term(&mut self, row: usize, pattern: Pattern, coef: Ef);
+    fn value(&mut self, value: Ef);
+    fn leaf_sum(&mut self, tree: Tree, coins: &[Ef], ratio: Ef, weight: Ef) {
+        let r = tree.round();
+        let mut weights = [Ef::ZERO; 128];
+        let n = 1 << coins.len();
+        starkryoshka_beep::eq_fill(coins, &mut weights[..n]);
+        let mut gamma = weight * ratio.pow(5);
+        for j in 0..Q[r] {
+            for (i, &w) in weights[..n].iter().enumerate() {
+                let (block, pat) = if r == 0 {
+                    (i / 12, Pattern::Unit(i % 12))
+                } else {
+                    (i / 4, Pattern::Triple(3 * (i % 4)))
+                };
+                self.term(3 * (tree.chain(j) + block), pat, gamma * w);
+            }
+            gamma *= ratio;
+        }
+    }
+}
+
 struct Gen<'a, S> {
+    triples: bool,
     sink: &'a mut S,
     w: Ef,
     d: Ef,
@@ -24,12 +51,20 @@ impl<S: Sink> Gen<'_, S> {
     }
     fn close(&mut self, value: Ef) {
         self.sink.value(self.w * value);
-        self.sink.end();
         self.w *= self.d;
         self.used += 1;
     }
-    /// Claim `len` consecutive lanes at once, one power of `d` each.
+    /// Consecutive pins use one power per base lane or per cubic triple.
     fn lanes(&mut self, row: usize, start: usize, values: &[Fp]) {
+        if self.triples {
+            let (groups, rest) = values.as_chunks::<3>();
+            assert_eq!(rest, []);
+            for (i, &x) in groups.iter().enumerate() {
+                self.term(row, Pattern::Triple(start + 3 * i), Ef::ONE);
+                self.close(Ef(x));
+            }
+            return;
+        }
         let d = self.d;
         let len = values.len();
         self.term(
@@ -46,22 +81,29 @@ impl<S: Sink> Gen<'_, S> {
             .rev()
             .fold(Ef::ZERO, |acc, &v| acc * d + Ef::from_base(v));
         self.sink.value(self.w * value);
-        self.sink.end();
         self.w *= d.pow(len as u64);
         self.used += len as u64;
     }
     /// Claim that two ranges of `len` lanes are equal.
     fn copy(&mut self, len: usize, a: (usize, usize), b: (usize, usize)) {
+        if self.triples {
+            assert!(len.is_multiple_of(3));
+            for j in (0..len).step_by(3) {
+                self.term(a.0, Pattern::Triple(a.1 + j), Ef::ONE);
+                self.term(b.0, Pattern::Triple(b.1 + j), -Ef::ONE);
+                self.skip(1);
+            }
+            return;
+        }
         let base = self.d;
         for ((row, start), sign) in [(a, Ef::ONE), (b, -Ef::ONE)] {
             self.term(row, Pattern::Powers { start, len, base }, sign);
         }
         self.skip(len);
     }
-    /// Close a copy claim over `len` lanes.
+    /// Advance by the number of independent copy claims.
     fn skip(&mut self, len: usize) {
         self.sink.value(Ef::ZERO);
-        self.sink.end();
         self.w *= self.d.pow(len as u64);
         self.used += len as u64;
     }
@@ -131,9 +173,12 @@ pub(crate) fn emit(
     reduction: &Reduction,
     w0: Ef,
     d: Ef,
+    group: Ef,
     sink: &mut impl Sink,
-) -> u64 {
+) -> (u64, u64) {
+    let fixed = replay.mode == crate::Mode::Fixed;
     let mut claims = Gen {
+        triples: fixed,
         sink,
         w: w0,
         d,
@@ -144,7 +189,7 @@ pub(crate) fn emit(
         start[3 * i] = x.0[0];
     }
     start[60..64].copy_from_slice(&lanes(&reduction.seed));
-    start[66] = Fp::from_u64(0x4231);
+    start[66] = Fp::from_u64(replay.mode.tag());
     for (i, block) in start.as_chunks::<12>().0.iter().enumerate() {
         claims.lanes(3 * i, 0, block);
     }
@@ -165,6 +210,7 @@ pub(crate) fn emit(
         claims.lanes(366 + 3 * (i / 4), 3 * (i % 4), &machine[22 + i].0);
     }
     claims.lanes(428, OUT, &machine[106].0);
+    claims.triples = false;
     claims.lanes(0, 12, &[TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
     claims.lanes(3 * NT, 12, &LEAF_CAP);
     claims.lanes(3 * NT + 2, A, &[Fp::from_u64(10), Fp::from_u64(11)]);
@@ -180,7 +226,22 @@ pub(crate) fn emit(
         );
     }
     claims.close(reduction.v);
-    lookup(&mut claims, replay.sum);
+    let copies = if fixed {
+        // A fresh group coin multiplies the entire lookup polynomial.
+        // Both groups reuse the same delta, starting at exponent zero.
+        let mut g = Gen {
+            triples: true,
+            sink: claims.sink,
+            w: group,
+            d,
+            used: 0,
+        };
+        lookup(&mut g, replay.sum);
+        g.used
+    } else {
+        lookup(&mut claims, replay.sum);
+        0
+    };
     claims.term(layer_row(LAYERS), Pattern::Triple(CLAIM_OUT), replay.leaf);
     for i in 0..26 {
         claims.term(3 * (ZEROCHECK + i) - 1, Pattern::Triple(PRODUCT), -Ef::ONE);
@@ -198,7 +259,7 @@ pub(crate) fn emit(
     }
     claims.close(replay.air);
     leaves(&mut claims, reduction);
-    claims.used
+    (claims.used, copies)
 }
 
 /// Pin each query index and the last four zero lanes of every 128-word
@@ -226,21 +287,9 @@ fn leaves(claims: &mut Gen<'_, impl Sink>, reduction: &Reduction) {
         } else {
             &reduction.coins[7..12]
         };
-        let mut weights = [Ef::ZERO; 128];
-        let n = 1 << coins.len();
-        starkryoshka_beep::eq_fill(coins, &mut weights[..n]);
-        let mut gamma = reduction.gamma[r].pow(5);
-        for j in 0..Q[r] {
-            for (i, &w) in weights[..n].iter().enumerate() {
-                let (block, pat) = if r == 0 {
-                    (i / 12, Pattern::Unit(i % 12))
-                } else {
-                    (i / 4, Pattern::Triple(3 * (i % 4)))
-                };
-                claims.term(3 * (tree.chain(j) + block), pat, gamma * w);
-            }
-            gamma *= reduction.gamma[r];
-        }
+        claims
+            .sink
+            .leaf_sum(tree, coins, reduction.gamma[r], claims.w);
         claims.close(reduction.sums[r]);
     }
 }
