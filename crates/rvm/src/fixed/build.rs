@@ -408,20 +408,65 @@ mod tests {
     use starkryoshka_transcript::poseidon2::decode;
 
     #[test]
-    fn fixed_image() -> Result<()> {
-        let key = Key {
-            program: Digest::default(),
-            policy: Policy::SHRINK_N20,
-            layout: Layout::SHRINK_N20,
-        };
-        let public = PublicInputs {
-            zkvm_id: ZkVmId::LeanVm,
-            program_vkey: [0; 32],
-            public_values_hash: [0; 32],
-        };
-        let (_, c) = recursion::shrink(&key, public, &mut ProofReader::blank())?;
-        let (_, digest) = lower(c)?;
-        assert_eq!(digest.map(Fp::as_u64), IMAGE.map(Fp::as_u64));
+    fn fixed_image_and_geometry_across_guests() -> Result<()> {
+        // Blank readers compile the verifier without requiring a proof for
+        // each synthetic key. Exercise the real lowering and image hash.
+        let mut reference = None;
+        let mut state = [Fp::ZERO; 16];
+        for _ in 0..17 {
+            // Start with the zero program, then reproducible pseudorandom digests.
+            let program = core::array::from_fn(|i| state[i]);
+            let key = Key {
+                program,
+                policy: Policy::SHRINK_N20,
+                layout: Layout::SHRINK_N20,
+            };
+            for (id, number) in [(ZkVmId::Zisk, 0), (ZkVmId::Sp1, 1), (ZkVmId::LeanVm, 3)] {
+                assert_eq!(id as u8, number);
+                let public = PublicInputs {
+                    zkvm_id: id,
+                    program_vkey: [7; 32],
+                    public_values_hash: [11; 32],
+                };
+                let (outer, c) = recursion::shrink(&key, public, &mut ProofReader::blank())?;
+                assert_eq!(outer.zkvm_id, id);
+                assert_eq!(
+                    outer.program_vkey,
+                    crate::registry::step(&program, &public.program_vkey)
+                );
+                let shape = [
+                    c.blocks.len(),
+                    c.chain.len(),
+                    c.folds[0].len(),
+                    c.folds[1].len(),
+                    c.digits.len(),
+                    c.equality.len(),
+                    c.dots.len(),
+                    c.sboxes.len(),
+                    c.gates.len(),
+                    c.constant_count(),
+                ];
+                let (table, digest) = lower(c)?;
+                assert_eq!(digest, IMAGE);
+                assert_eq!((USED, ROWS, table.len()), (8127, 8192, 1 << 19));
+                // Compare the actual cycle successors independently of the
+                // digest. The public row still carries the guest's own words.
+                let wiring: Vec<_> = (FIRST..USED)
+                    .flat_map(|row| (48..64).map(move |col| slot(row, col, LOG)))
+                    .map(|i| table[i])
+                    .collect();
+                if let Some((expected_shape, expected_wiring)) = &reference {
+                    assert_eq!(&shape, expected_shape);
+                    assert_eq!(&wiring, expected_wiring);
+                } else {
+                    reference = Some((shape, wiring));
+                }
+                for (i, word) in public_words(outer).into_iter().enumerate() {
+                    assert_eq!(table[slot(PUBLIC, 12 + 3 * i, LOG)], word);
+                }
+            }
+            Poseidon2::permute(&mut state);
+        }
         Ok(())
     }
 

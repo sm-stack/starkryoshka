@@ -64,6 +64,9 @@ fn check(mode: Mode, raw: &[u8; 65], proof: &[u8]) -> Result<(), crate::Error> {
         &mut Locations,
     );
     assert_eq!((n + layout::OPENINGS as u64, copies), powers);
+    for zkvm_id in [ZkVmId::Zisk, ZkVmId::Sp1] {
+        assert!(verify(PublicInputs { zkvm_id, ..public }, proof).is_err());
+    }
     let mut wrong = public;
     wrong.program_vkey[3] ^= 1;
     assert!(verify(wrong, proof).is_err());
