@@ -18,10 +18,20 @@ For this key, the eight announced scalars in upstream order are
 limbs. They specify memory log, the six table sizes and the execution
 inverse rate log. Admit 23 bytecode variables, the layout derived by
 `build_layout` from those exact sizes, four leanXMSS claims, one
-leanSPHINCS claim and one DA root. The two lists are strictly sorted.
-This fixed schedule admits no retry
-when the upstream sponge would skip a challenge lane equal to p − 1.
-The AIR checks every used lane against that restriction.
+leanSPHINCS claim and one DA root. Native `AggregateClaims::is_sorted` applies strict
+lexicographic `<` to every adjacent pair of 80-byte claims **within each
+list**, in parameter, root, message order. This rejects duplicates. The
+singleton list passes vacuously. The AIR's `Builder::less` subtracts the
+later claim from its predecessor, starting at the last byte, and requires
+a final borrow of one. This proves the same ordering. Only the hash
+preimage swaps the root and parameter.
+
+Native `Sponge::limb` skips a challenge lane equal to p − 1 and retries.
+The fixed AIR schedule **rejects** that execution. The recorder flags a
+skip and `CANON` requires the high 32 bits of every draw lane to differ
+from 0xffffffff. For a canonical lane this excludes exactly p − 1.
+This restriction concerns challenge extraction. The nonce work lane has
+its own low-bit check and canonical digest lanes may still equal p − 1.
 The proof contains one deferred point of length 23, its value and
 exactly one execution proof. Require canonical digests, exact scalar
 counts, the prescribed query ladders and exhaustion of both cursors.
@@ -259,6 +269,14 @@ and recomputes vk from the guest and the policy. `case_a.json` lists
 the three program digests in registration order, the inner vk, the public
 values hash and the final chain key V. `case_a.statement` is the zkVM id
 byte 3 followed by V and the public values hash.
+
+**One governance `addChain` per distinct guest.** The generic n24 machine
+runs a guest-specific program. `crates/rvm/src/recursion/late.rs::bridge`
+compiles the trusted inner key and its I-5 step into constants and fixes
+the wiring root and first cell for the base opening. Changing guest IV,
+bytecode root or policy changes the key and program chain. Governance
+must append that chain before registering the guest. Varying claims for
+the same admitted guest and shape reuses its chain and L1 verifier.
 
 The bridge uses 30,731 of 262,144 rows and 18,048 of 32,768 cells.
 During generation its blank and populated circuits must produce the

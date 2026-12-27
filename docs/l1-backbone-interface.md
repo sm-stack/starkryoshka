@@ -115,6 +115,25 @@ The chain depth `d` depends on the zkVM:
 
 The core program is the same for every route (I-3) and is not in the chain.
 
+### Track 2 guest admission
+
+For leanVM the I-7 bridge compiles the trusted key into its n24 program.
+`crates/rvm/src/recursion/late.rs::bridge` fixes the inner statement
+key, its precomputed I-5 step and the wiring commitment used in WHIR.
+**Each distinct guest requires a governance `addChain`** under zkVM id 3
+before registration. New claims for the same guest and admitted shape
+reuse that entry. The common shrink layout, core and L1 code stay fixed.
+
+The [Case A admission rules](track2-leanvm-air-design.md#admission-and-statement)
+also bind the fixed draw schedule and claim order. The native sponge
+skips a challenge lane equal to p − 1. The recorder and AIR reject such
+a draw because the schedule has no retry slot. Native
+`AggregateClaims::is_sorted` requires adjacent 80-byte claims to increase
+strictly in lexicographic byte order within each list. The AIR subtracts
+right from left from the last byte up and requires a final borrow.
+Duplicates fail, and a singleton has no comparison. Hashing separately
+reorders the parameter and root.
+
 ### Identity of a key
 
 A key's identity is its **canonical form** `canonical(k) = encode(w(k))`:
