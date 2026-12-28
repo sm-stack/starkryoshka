@@ -122,7 +122,7 @@ fn main() -> Result<()> {
     if name == "prepare-counter" {
         return counter(tmp);
     }
-    let base = Path::new("crates/stage-b-rvm/fixtures");
+    let base = Path::new("crates/stage-b-core-pcs/fixtures");
     let (program, public, proof) = inputs(&name, base, tmp)?;
     let program = decode(program.as_slice().try_into()?).ok_or("program")?;
     let (outer, table) = rvm::fixed::materialize(program, public, &proof)?;

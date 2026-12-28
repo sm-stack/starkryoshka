@@ -1,6 +1,6 @@
 {
  "version": "1.3.0",
- "packagesDir": "../../stage-b/soundness/.lake/packages",
+ "packagesDir": ".lake/packages",
  "packages": [
   {
    "url": "https://github.com/leanprover-community/mathlib4",
@@ -13,26 +13,6 @@
    "inputRev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
    "inherited": false,
    "configFile": "lakefile.lean"
-  },
-  {
-   "type": "path",
-   "scope": "",
-   "name": "«beep-rvm-soundness»",
-   "manifestFile": "lake-manifest.json",
-   "inherited": false,
-   "dir": "../../stage-b-rvm/soundness",
-   "copy": false,
-   "configFile": "lakefile.toml"
-  },
-  {
-   "type": "path",
-   "scope": "",
-   "name": "«beep-soundness»",
-   "manifestFile": "lake-manifest.json",
-   "inherited": true,
-   "dir": "../../stage-b/soundness",
-   "copy": false,
-   "configFile": "lakefile.toml"
   },
   {
    "url": "https://github.com/leanprover-community/plausible",
@@ -115,18 +95,6 @@
    "name": "batteries",
    "manifestFile": "lake-manifest.json",
    "inputRev": "main",
-   "inherited": true,
-   "configFile": "lakefile.toml"
-  },
-  {
-   "url": "https://github.com/sm-stack/tarn",
-   "type": "git",
-   "subDir": "formal",
-   "scope": "",
-   "rev": "7dfdba89cf34b5ce9296c695442741264a1a5208",
-   "name": "tarn",
-   "manifestFile": "lake-manifest.json",
-   "inputRev": "7dfdba89cf34b5ce9296c695442741264a1a5208",
    "inherited": true,
    "configFile": "lakefile.toml"
   },

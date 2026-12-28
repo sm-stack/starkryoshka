@@ -1,0 +1,150 @@
+//! Case A pipeline. The inner proof and authoritative wiring commitment
+//! are generated together by the ignored RVM production test.
+use super::{PublicInputs, ZkVmId};
+use starkryoshka_field::Fp;
+use starkryoshka_rvm::{
+    self as rvm, Key, Policy,
+    circuit::Circuit,
+    layout::{Layout, MAX_CELLS, PORTS},
+    leanvm::CaseA,
+    proof::late,
+    recursion::{ProofReader, complete, late::bridge, shrink},
+    registry,
+};
+use starkryoshka_transcript::poseidon2::{decode, encode};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+    vec::Vec,
+};
+
+type Result<T = ()> = core::result::Result<T, Box<dyn std::error::Error>>;
+
+// Independent registration anchors. A proof and a matching replacement
+// .key file must never change the statement this replay qualifies.
+const CASE_A_VK: &str = "1959e63eca1e4db4d6eae324e25d0e1b36e69a98c8f0f53e2d21c857d93dd089";
+const CASE_A_PVH: &str = "1f361583026c54ed31c33c355b5ad703fff5d50c6381a5bb0a2cd4b3cd807206";
+const CASE_A_WIRING: &str = "c18d707aee581c8c84940914abd535b76a0695628f2880dfd68a0040480b982f";
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
+fn inputs(dir: &Path) -> Result<(late::Key, PublicInputs, Vec<u8>)> {
+    let data = std::fs::read(dir.join("case_a.key"))?;
+    let guest = include_bytes!("../../../leanvm-verifier/fixtures/guest.iv");
+    let opening = include_bytes!("../../../leanvm-verifier/fixtures/case_a.opening");
+    assert_eq!(data.len(), 104);
+    let key = late::Key {
+        iv: *guest,
+        bytecode: decode(opening[..32].try_into()?).ok_or("bytecode")?,
+        fixed: (
+            decode(data[..32].try_into()?).ok_or("wiring")?,
+            Fp::from_be_bytes(data[32..40].try_into()?).ok_or("first")?,
+        ),
+    };
+    let public = PublicInputs {
+        zkvm_id: ZkVmId::LeanVm,
+        program_vkey: data[40..72].try_into()?,
+        public_values_hash: data[72..].try_into()?,
+    };
+    assert_eq!(hex::encode(encode(key.fixed.0)), CASE_A_WIRING);
+    assert_eq!(key.fixed.1, Fp::ONE);
+    assert_eq!(hex::encode(public.program_vkey), CASE_A_VK);
+    assert_eq!(hex::encode(public.public_values_hash), CASE_A_PVH);
+    assert_eq!(key.vk(&CaseA)?, public.program_vkey);
+    let bytes = std::fs::read(dir.join("case_a.n26"))?;
+    late::verify(&CaseA, &key, public, &bytes)?;
+    Ok((key, public, bytes))
+}
+
+fn machine(policy: Policy, circuit: Circuit) -> Result<(Key, rvm::circuit::Finished)> {
+    let compiled = complete(policy, circuit)?;
+    let key = Key {
+        policy,
+        layout: compiled.layout,
+        program: compiled.program_digest(),
+    };
+    if policy == Policy::SHRINK_N20 {
+        assert_eq!(key.layout, Layout::SHRINK_N20);
+    }
+    Ok((key, compiled))
+}
+
+fn pipeline(dir: &Path, regenerate: bool) -> Result {
+    let (key, public, proof) = inputs(dir)?;
+    let (mut statement, mut circuit) = bridge(&CaseA, &key, public, Some(&proof))?;
+    let mut chain = [key.program(&CaseA)?; 3];
+
+    for (i, policy) in [Policy::ADAPTER_N24, Policy::SHRINK_N20]
+        .into_iter()
+        .enumerate()
+    {
+        let start = Instant::now();
+        if i == 0 {
+            let layout = circuit.required_layout(policy.row_log());
+            std::println!(
+                "n24 bridge uses {} rows and {} memory cells",
+                layout.used_rows(),
+                PORTS * layout.memory
+            );
+            assert!(layout.is_valid() && layout.memory * PORTS <= MAX_CELLS);
+        }
+        let (layer, compiled) = machine(policy, circuit)?;
+        let path = dir.join(format!("case_a.n{}", policy.row_log() + 6));
+        let bytes = if regenerate {
+            let proof = rvm::prove(&layer, statement, &compiled.trace())?;
+            assert!(
+                std::fs::read(&path)? == proof,
+                "fixture drift at {}",
+                path.display()
+            );
+            proof
+        } else {
+            std::fs::read(&path)?
+        };
+        rvm::verify(&layer, statement, &bytes)?;
+        std::println!(
+            "case_a.n{} verified {} bytes in {:?}",
+            policy.row_log() + 6,
+            bytes.len(),
+            start.elapsed()
+        );
+        chain[i + 1] = layer.program;
+        if policy == Policy::SHRINK_N20 {
+            statement = rvm::recursion::outer_statement(&layer, statement);
+            break;
+        }
+        (statement, circuit) = shrink(&layer, statement, &mut ProofReader::new(&bytes))?;
+    }
+    assert_eq!(
+        registry::chain_vkey(&chain, &public.program_vkey),
+        statement.program_vkey
+    );
+    assert_eq!(public.public_values_hash, statement.public_values_hash);
+    let raw = std::fs::read(dir.join("case_a.statement"))?;
+    assert_eq!(raw.len(), 65);
+    assert_eq!(raw[0], statement.zkvm_id as u8);
+    assert_eq!(&raw[1..33], &statement.program_vkey);
+    assert_eq!(&raw[33..], &statement.public_values_hash);
+    Ok(())
+}
+
+#[test]
+#[ignore = "regenerate and compare only the Case A n24 and n20 proofs"]
+fn vmless_case_a_recursion() -> Result {
+    std::println!(
+        "prover workers {}",
+        starkryoshka_transcript::prover_threads()
+    );
+    pipeline(&fixture_dir(), true)
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "compile and replay all recursion circuits in release"
+)]
+fn case_a_chain_verifies() -> Result {
+    pipeline(&fixture_dir(), false)
+}

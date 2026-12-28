@@ -11,12 +11,12 @@
     reason = "AIR coordinates"
 )]
 
+use crate::gadgets::triple;
 use crate::{
     air::{self, PUBLIC_WORDS, Row, TRANSCRIPT_TAG},
     layout::{sel, subgroup},
     proof::{self, MAIN_OPENINGS},
 };
-use starkryoshka_circuit_dsl::stage_b::air::triple;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_transcript::poseidon2::Digest;
 

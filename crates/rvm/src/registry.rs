@@ -1,5 +1,5 @@
 //! Reference model of the L1 program-chain registry, interface I-5 of
-//! `docs/l1-backbone-interface.md`.
+//! `docs/architecture.md`.
 //!
 //! Every shrink layer replaces the program key of its statement by
 //! [`step`]: the digest of the inner program and the inner key, the same as

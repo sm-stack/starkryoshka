@@ -1,4 +1,4 @@
-//! Operation counts of the Case A verifier, the input of `docs/track2-leanvm-air-design.md`.
+//! Operation counts of the Case A verifier, the input of `docs/architecture.md`.
 //!
 //! One test per process, because the counters are global.
 

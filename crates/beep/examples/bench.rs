@@ -15,7 +15,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let table: Vec<Fp> = (0..SIZE).map(|_| next()).collect();
     let weights: Vec<Ef> = (0..SIZE).map(|_| Ef([next(), next(), next()])).collect();
     let claim: Ef = table.iter().zip(&weights).map(|(&x, &w)| w * x).sum();
-    let params = Params::PRODUCTION;
+    let params = Params {
+        domain_log: [22, 21],
+        queries: [14, 10],
+        work: [22, 21],
+    };
     let t0 = Instant::now();
     let committed = Committed::<K>::new(params, &table)?;
     let commit = t0.elapsed();

@@ -7,9 +7,46 @@ use crate::{
     },
 };
 use starkryoshka_beep::recursive::{Q, Reduction};
-pub use starkryoshka_circuit_dsl::stage_b::claims::Pattern;
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_rvm::{air::TRANSCRIPT_TAG, gkr::TERM_LOG, proof::lanes};
+use starkryoshka_rvm::{air::TRANSCRIPT_TAG, gadgets::U, gkr::TERM_LOG, proof::lanes};
+
+/// Fixed column weights of one row term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    /// One column.
+    Unit(usize),
+    /// Three columns in the `u` basis.
+    Triple(usize),
+    /// `sum_c base^c W[start + c]` for `c < len`.
+    Powers {
+        /// First column.
+        start: usize,
+        /// Number of columns.
+        len: usize,
+        /// Ratio.
+        base: Ef,
+    },
+}
+impl Pattern {
+    /// Visit each column weight.
+    pub fn each(self, mut f: impl FnMut(usize, Ef)) {
+        match self {
+            Self::Unit(c) => f(c, Ef::ONE),
+            Self::Triple(c) => {
+                f(c, Ef::ONE);
+                f(c + 1, U);
+                f(c + 2, U * U);
+            }
+            Self::Powers { start, len, base } => {
+                let mut w = Ef::ONE;
+                for c in start..start + len {
+                    f(c, w);
+                    w *= base;
+                }
+            }
+        }
+    }
+}
 
 /// A dense prover expands every leaf. The verifier can contract the two
 /// low leaf bits against four columns once for the entire query vector.

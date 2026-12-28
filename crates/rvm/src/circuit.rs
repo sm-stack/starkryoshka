@@ -3,8 +3,8 @@
 
 #![allow(clippy::many_single_char_names, reason = "protocol notation")]
 
+use crate::gadgets::{U, U2, sbox};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
-use starkryoshka_circuit_dsl::stage_b::air::{U, U2, sbox};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::{LEAF, NODE, node};
 use starkryoshka_transcript::poseidon2::{Digest, Poseidon2};

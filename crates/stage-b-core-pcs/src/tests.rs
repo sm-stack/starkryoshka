@@ -1,6 +1,9 @@
 //! Cross-check the compiled wire and constraint sizes against soundcalc.
 extern crate std;
 
+#[cfg(feature = "prover")]
+mod track2;
+
 use crate::{PRODUCTION, Replay, claims, layout, reduce, select, vmless::verify};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::recursive::{PUBLIC, Q, WORK};
@@ -107,7 +110,7 @@ fn all_routes() -> Result<(), crate::Error> {
     macro_rules! fixture {
         ($name:literal) => {
             check(
-                include_bytes!(concat!("../../stage-b-rvm/fixtures/", $name, ".statement")),
+                include_bytes!(concat!("../fixtures/", $name, ".statement")),
                 include_bytes!(concat!("../fixtures/vmless/", $name, ".bin")),
             )?
         };
@@ -146,9 +149,9 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
         hex!("1959e63eca1e4db4d6eae324e25d0e1b36e69a98c8f0f53e2d21c857d93dd089"),
     ];
     let statements = [
-        include_bytes!("../../stage-b-rvm/fixtures/production.statement"),
-        include_bytes!("../../stage-b-rvm/fixtures/counter.statement"),
-        include_bytes!("../../stage-b-rvm/fixtures/case_a.statement"),
+        include_bytes!("../fixtures/production.statement"),
+        include_bytes!("../fixtures/counter.statement"),
+        include_bytes!("../fixtures/case_a.statement"),
     ];
     let proofs: &[&[u8]] = &[
         include_bytes!("../fixtures/vmless/production.bin"),

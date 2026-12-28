@@ -16,7 +16,7 @@
     reason = "protocol notation indexes lanes and coordinates"
 )]
 
-use starkryoshka_circuit_dsl::stage_b::air::{U, U2, full_key, partial_key, sbox, twiddle};
+use crate::gadgets::{U, U2, full_key, partial_key, sbox, twiddle};
 use starkryoshka_field::{Ef, Fp, poseidon2_keys::DIAG_16};
 use starkryoshka_merkle::quaternary::{LEAF, NODE};
 use starkryoshka_transcript::poseidon2::Digest;

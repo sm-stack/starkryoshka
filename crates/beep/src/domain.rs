@@ -4,7 +4,7 @@
 //! `keccak256("starkryoshka/beep/domain/v1" || r || i)` with `i` as eight
 //! big-endian bytes, shifted right by one bit. The point is a uniform 63-bit
 //! word `w < 2^63 < p`, embedded in `F_p` without reduction, as in the
-//! unconditional soundness proof (`tarn/stage-b/soundness/Beep/Domain.lean`).
+//! unconditional soundness proof (`tarn/stage-b-vmless/soundness/Beep/Domain.lean`).
 //! The proof averages over the domain words and tolerates repeated points; the
 //! test suite still checks that both production domains have none.
 use starkryoshka_field::Fp;

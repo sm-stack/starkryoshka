@@ -13,10 +13,10 @@
 
 extern crate std;
 
+use crate::gadgets::U;
 use alloc::{collections::BTreeMap, collections::BTreeSet, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
-use starkryoshka_circuit_dsl::stage_b::air::U;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::{LEAF, NODE, node};
 use starkryoshka_transcript::poseidon2::{Digest, StageATranscript, encode};
@@ -1420,7 +1420,7 @@ fn core_shrink_machine_is_fixed() {
     assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 8_083);
 }
 
-/// Freeze manifest v1 of `docs/l1-backbone-interface.md`: the digests of
+/// Machine regression vectors: the digests of
 /// the fixed core key. A change here is a new L1 deployment.
 #[test]
 fn freeze_manifest_v1() {
@@ -1865,7 +1865,7 @@ mod dedicated {
     }
 }
 
-/// Differential vectors of the L1 registry (`tarn/stage-b-rvm/contracts`):
+/// Differential vectors of the L1 registry (`tarn/stage-b-vmless/contracts/registry`):
 /// depth 2 and 3 chains from the production fixtures, an aliased key and
 /// field-boundary lanes. `RVM_REGISTRY_VECTORS_OUTPUT=<path>` rewrites the
 /// file; otherwise the checked-in file must match.
@@ -1899,7 +1899,7 @@ fn registry_vectors_match_the_solidity_fixture() {
     let three = [adapter, shrink, third];
     assert_eq!(canonical(&alias), small);
     assert_eq!(chain_vkey(&two, &alias), chain_vkey(&two, &small));
-    // The dedicated Counter chain of `stage-b-rvm`'s `counter.bin`.
+    // The dedicated Counter chain of the Counter fixture.
     let counter = crate::example::Counter::PROGRAM;
     let counter_shrink = ok(shrink_key(
         Policy::SHRINK_N20,
@@ -1914,7 +1914,7 @@ fn registry_vectors_match_the_solidity_fixture() {
     let v_counter = chain_vkey(&[counter, counter_shrink], &counter_vk);
     let statement = ok(std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../stage-b-rvm/fixtures/counter.statement"),
+            .join("../stage-b-core-pcs/fixtures/counter.statement"),
     ));
     assert_eq!(&statement[1..33], &v_counter[..]);
     let entries = [
@@ -1980,7 +1980,7 @@ fn registry_vectors_match_the_solidity_fixture() {
     }
     json += "}\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tarn/stage-b-rvm/contracts/test/fixtures/registry.json");
+        .join("../stage-b-core-pcs/fixtures/registry.json");
     if let Ok(out) = std::env::var("RVM_REGISTRY_VECTORS_OUTPUT") {
         ok(std::fs::write(out, &json));
     } else {

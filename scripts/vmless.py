@@ -1,12 +1,13 @@
 """VM-less fixture preparation, isolated Tarn build and Foundry Osaka measurement.
 
 Run each command under global_h.sh with Python 3.11+. Replay needs no Tarn
-checkout. Builds, profiling and translation validation use .context/tmp/tarn.
+checkout. Builds and translation validation use .context/tmp/tarn.
 The checked-in manifest is read-only, even when generating a new snapshot.
 """
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import socket
@@ -18,13 +19,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from zipfile import ZipFile
 
-from stage_b_rvm import AXIOMS, PROXY, ROOT, TARN_REV, TARN_URL, bundle, keccak, runtime, strip_comments
-from tarn_osaka import Anvil, word
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+AXIOMS = "[propext, Classical.choice, Quot.sound]"
+TARN_REV = "7dfdba89cf34b5ce9296c695442741264a1a5208"
+TARN_URL = "https://github.com/sm-stack/tarn"
+PROXY = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
 
 PKG = ROOT / "tarn/stage-b-vmless"
-SOURCE = ROOT / "tarn/stage-b-rvm/contracts"
+SOURCE = PKG / "contracts/registry"
 PROOFS = ROOT / "crates/stage-b-core-pcs/fixtures/vmless"
-BASE = ROOT / "crates/stage-b-rvm/fixtures"
+BASE = ROOT / "crates/stage-b-core-pcs/fixtures"
 TMP = ROOT / ".context/tmp"
 TARN = TMP / "tarn"
 OPENING = PKG / "opening"
@@ -38,28 +44,104 @@ THEOREMS = (
 )
 
 
+def word(value):
+    return value.to_bytes(32, "big")
+
+
+class Anvil:
+    def __init__(self, port):
+        self.url = f"http://127.0.0.1:{port}"
+        for _ in range(100):
+            try:
+                self.sender = self.rpc("eth_accounts")[0]
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("Anvil failed to start")
+
+    def rpc(self, method, *params):
+        body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))
+        req = urllib.request.Request(self.url, data=body.encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            message = json.load(response)
+        if "error" in message:
+            raise RuntimeError(message["error"])
+        return message["result"]
+
+
+def strip_comments(text):
+    text = re.sub(r"/-.*?-/", "", text, flags=re.S)
+    return re.sub(r"--.*", "", text)
+
+
+def keccak(data):
+    out = subprocess.check_output(["cast", "keccak", "0x" + data.hex()], text=True).strip()
+    return bytes.fromhex(out[2:])
+
+
+def bundle(source):
+    """Creation code and pinned code hash of every contract in a Tarn deployment library, Main last."""
+    pairs = re.findall(r'install\(\s*hex"([0-9a-f]+)",\s*hex"([0-9a-f]{64})"\s*\)', source)
+    if not pairs or len(pairs) != source.count("install(") - 1:
+        sys.exit("unexpected Tarn deployment library")
+    return [(bytes.fromhex(init), bytes.fromhex(code)) for init, code in pairs]
+
+
+def runtime(init, code):
+    """The runtime that creation code returns, checked against its hash and the size limits."""
+    # PUSH2 length, DUP1, PUSH2 or PUSH1 offset, PUSH0, CODECOPY, PUSH0, RETURN.
+    match = re.search(rb"\x61(..)\x80(?:\x60(.)|\x61(..))\x5f\x39\x5f\xf3", init, re.S)
+    if not match:
+        sys.exit("creation code has no runtime copy")
+    size, offset = int.from_bytes(match[1], "big"), int.from_bytes(match[2] or match[3], "big")
+    body = init[offset:]
+    if offset != match.end() or len(body) != size or keccak(body) != code:
+        sys.exit("creation code differs from the pinned runtime")
+    if not 0 < size <= 24576 or len(init) > 49152:
+        sys.exit(f"contract over EIP-170/EIP-3860: runtime {size}, creation {len(init)}")
+    return body
+
+
 def lean():
     """Kernel-check the VM-less schedules and pin every printed dependency list."""
     forbidden = re.compile(r"\b(sorry|admit|axiom|native_decide)\b")
-    for path in sorted(SOUNDNESS.rglob("*.lean")):
-        if ".lake" in path.relative_to(SOUNDNESS).parts:
-            continue
+    sources = list(SOUNDNESS.glob("*.lean"))
+    for folder in ("Beep", "BeepRvm", "BeepVmless", "Recmo"):
+        sources.extend((SOUNDNESS / folder).rglob("*.lean"))
+    for path in sorted(sources):
         match = forbidden.search(strip_comments(path.read_text()))
         if match:
             sys.exit(f"{path.relative_to(ROOT)}: forbidden {match[0]}")
-    run = subprocess.run(["lake", "build"], cwd=SOUNDNESS, capture_output=True, text=True)
-    out = run.stdout + run.stderr
-    if run.returncode:
-        sys.stdout.write(out[-20000:])
-        sys.exit("lake build failed")
-    if "declaration uses 'sorry'" in out:
-        sys.exit("a declaration uses sorry")
+    # Lake itself holds the package graph in memory. Release it before
+    # checking the large certificates and all of their dependants.
+    targets = ["Beep.Domain", "BeepVmless.Terminal", "BeepVmless.Leaves",
+               "BeepVmless.Params", "BeepVmless.Pins"]
+    build = subprocess.run(["lake", "build", *targets], cwd=SOUNDNESS,
+                           capture_output=True, text=True)
+    log = build.stdout + build.stderr
+    if build.returncode or "declaration uses 'sorry'" in log:
+        sys.exit(log[-20000:])
+    search = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
+                                     cwd=SOUNDNESS, text=True).strip()
+    for module in ("Beep/Certs/Round0", "Beep/Certs/Round1", "BeepVmless/Domains",
+                   "BeepVmless/Schedules", "BeepVmless/Budget", "BeepVmlessSoundness"):
+        print(f"Checking {module}", flush=True)
+        output = SOUNDNESS / f".lake/build/lib/lean/{module}.olean"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        run = subprocess.run(["lean", "-j1", "-o", output, f"{module}.lean"], cwd=SOUNDNESS,
+                             env=dict(os.environ, LEAN_PATH=search), capture_output=True, text=True)
+        out = run.stdout + run.stderr
+        if run.returncode:
+            sys.stdout.write(out[-20000:])
+            sys.exit(f"Lean failed for {module}")
+        if "declaration uses 'sorry'" in out:
+            sys.exit("a declaration uses sorry")
     for name in THEOREMS:
         expected = "does not depend on any axioms" if name == "degrees" else f"depends on axioms: {AXIOMS}"
         found = re.findall(rf"'BeepVmless\.{name}' (.*)$", out, re.M)
         if found != [expected]:
             sys.exit(f"BeepVmless.{name}: got {found or 'no output'}, want {expected}")
-    print(f"VM-less soundness: {len(THEOREMS)} theorems, degrees axiom-free, remaining axioms {AXIOMS}")
+    print(f"VM-less soundness: {len(THEOREMS)}/12 theorems, degrees axiom-free, remaining axioms {AXIOMS}")
 
 
 def build_inputs():
@@ -225,7 +307,7 @@ def setup_registry():
     dest = PKG / "contracts/src"
     (dest / "generated").mkdir(parents=True, exist_ok=True)
     for name in ("ProgramChainRegistry", "IProgramChainRegistry", "Poseidon2Goldilocks", "Poseidon2Keys"):
-        shutil.copyfile(SOURCE / f"src/{name}.sol", dest / f"{name}.sol")
+        shutil.copyfile(SOURCE / f"{name}.sol", dest / f"{name}.sol")
     contracts = []
     checks = ["core.codehash == STAGE_B_RVM_CORE_HASH"]
     targets = ["// SPDX-License-Identifier: UNLICENSED", "pragma solidity 0.8.28;"]
@@ -372,7 +454,7 @@ def measure(node, contracts, result):
     if not 0 < runtime_bytes < 24576:
         raise RuntimeError("invalid registry runtime size")
     print(f"registry runtime: {runtime_bytes} bytes")
-    generic = json.loads((SOURCE / "test/fixtures/registry.json").read_text())
+    generic = json.loads((BASE / "registry.json").read_text())
     case = json.loads((BASE / "case_a.json").read_text())
     routes = [
         ([generic["adapter"], generic["shrink"]], generic["vk"]),
@@ -438,37 +520,6 @@ def osaka():
             node.terminate()
 
 
-def profile():
-    """Supplement callTracer with local frame costs for the selected builds."""
-    exe = TMP / "vmless-profile"
-    deps = TARN / "target/release/deps"
-    runner = max(deps.glob("libevmrun-*.rlib"), key=lambda path: path.stat().st_mtime)
-    subprocess.run([
-        "rustc", "--edition=2024", "-C", "codegen-units=1", "-L", f"dependency={deps}",
-        "--extern", f"evmrun={runner}", ROOT / "scripts/vmless_profile.rs", "-o", exe,
-    ], check=True)
-    receipts = json.loads((TMP / "vmless-gas.json").read_text())
-    frames = {}
-    for package, part in PARTS:
-        count = len(contracts_for(package, part)) - 1
-        result = subprocess.check_output(
-            [exe, package / ".tarn", part, str(count), *NAMES], text=True
-        )
-        costs = {name: {} for name in NAMES}
-        for line in result.splitlines():
-            name, frame, gas = line.split()
-            costs[name][frame] = int(gas)
-        for name, rows in costs.items():
-            [actual] = [c["gas"] for c in receipts[name]["calls"] if c["contract"] == part]
-            if sum(rows.values()) != actual:
-                raise RuntimeError(f"{name}: {part} profile does not reconcile with Anvil")
-        frames[part] = costs
-        print(part, *NAMES)
-        for frame in sorted(costs["production"]):
-            print(f"{frame:40}", *(costs[n].get(frame, 0) for n in NAMES))
-    (TMP / "vmless-frames.json").write_text(json.dumps(frames, indent=2) + "\n")
-
-
 if __name__ == "__main__":
     TMP.mkdir(parents=True, exist_ok=True)
     action = sys.argv[1] if len(sys.argv) > 1 else None
@@ -496,8 +547,6 @@ if __name__ == "__main__":
         snapshot = dict(inputs, solc=compiler_settings(), runtimes=pins)
         path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
         print(f"Review candidate {path} against {MANIFEST}")
-    elif action == "profile":
-        profile()
     elif action == "verify":
         checked_deployment()
         for package, _ in PARTS:
@@ -511,4 +560,4 @@ if __name__ == "__main__":
         tarn(action, OPENING)
     else:
         raise SystemExit("expected lean, sources, restore ZIP, snapshot, manifest, check, fast, build, "
-                         "profile, foundry-fast, foundry or verify")
+                         "foundry-fast, foundry or verify")

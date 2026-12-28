@@ -1,8 +1,8 @@
 //! Trace of a complete circuit and a row-by-row self check.
 
+use crate::gadgets::{external, full, internal, partial_key, sbox};
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
-use starkryoshka_circuit_dsl::stage_b::air::{external, full, internal, partial_key, sbox};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_transcript::poseidon2::Digest;
 

@@ -1,13 +1,13 @@
 import BeepVmless.Terminal
-import BeepRvmSoundness
+import BeepVmless.Domains
 
 /-!
 Instantiate both schedules. The domain sizes, code widths, agreements
 and list sizes are common to the two frozen Dual-LP certificates.
 -/
 
-open Finset Beep StageBRvm.Params
-open BeepRvmSoundness (listSize e0 e1 domainErr bad0_card bad1_card double_sum sum_ite_const)
+open Finset Beep BeepVmless.Params
+open BeepVmless.Domains (listSize e0 e1 domainErr bad0_card bad1_card double_sum sum_ite_const)
 
 namespace BeepVmless
 

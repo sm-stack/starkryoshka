@@ -10,7 +10,7 @@ error estimates are the interface to this abstract composition result.
 No independence between failure events is required.
 -/
 
-open Beep Finset StageBRvm.Params
+open Beep Finset BeepVmless.Params
 
 namespace BeepVmless
 

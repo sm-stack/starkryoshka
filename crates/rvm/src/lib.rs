@@ -24,6 +24,7 @@ pub mod circuit;
 #[cfg(any(test, feature = "test-vectors"))]
 pub mod example;
 pub mod fixed;
+pub mod gadgets;
 pub mod gkr;
 pub mod layout;
 pub mod leanvm;

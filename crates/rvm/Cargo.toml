@@ -14,14 +14,12 @@ prover = [
     "std",
     "dep:rayon",
     "starkryoshka-whir/prover",
-    "starkryoshka-circuit-dsl/prover",
 ]
 
 [dependencies]
 starkryoshka-leanvm-verifier = { workspace = true, optional = true, features = ["witness"] }
 rayon = { version = "1.12", optional = true }
 starkryoshka-adapter-common.workspace = true
-starkryoshka-circuit-dsl.workspace = true
 starkryoshka-field.workspace = true
 starkryoshka-merkle.workspace = true
 starkryoshka-transcript.workspace = true

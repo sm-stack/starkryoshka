@@ -30,8 +30,7 @@ def stage(root):
     for rel in ("contracts/Dispatch.sol", "foundry.toml"):
         shutil.copyfile(vm.PKG / rel, pkg / rel)
     for source, files in (
-        (vm.SOURCE / "test/fixtures", ["registry.json"]),
-        (vm.BASE, ["case_a.json", *(f"{name}.statement" for name in vm.NAMES)]),
+        (vm.BASE, ["registry.json", "case_a.json", *(f"{name}.statement" for name in vm.NAMES)]),
         (vm.PROOFS, [f"{name}.bin" for name in vm.NAMES]),
     ):
         target = root / source.relative_to(vm.ROOT)
@@ -109,7 +108,7 @@ def receipt(node, registry, header, digest, proof):
 
 def generic_routes(node, registry, receipts):
     """Append both depth-two chains to the deployment with Case A at ID 3, index zero."""
-    info = json.loads((vm.SOURCE / "test/fixtures/registry.json").read_text())
+    info = json.loads((vm.BASE / "registry.json").read_text())
     for i, (name, adapter, shrink, vk) in enumerate((
         ("production", "adapter", "shrink", "vk"),
         ("counter", "counterAdapter", "counterShrink", "counterVk"),
@@ -164,10 +163,12 @@ def measure(node, contracts, routes):
 
 
 if __name__ == "__main__":
+    vm.TMP.mkdir(parents=True, exist_ok=True)
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else vm.ROOT / "crates/zisk-verifier/fixtures"
     sp1 = Path(sys.argv[2]) if len(sys.argv) > 2 else vm.ROOT / "crates/sp1-verifier/fixtures"
+    case_a = Path(sys.argv[3]) if len(sys.argv) > 3 else vm.PROOFS
     cases = [
-        route(3, vm.BASE / "case_a.json", (vm.PROOFS / "case_a.bin").read_bytes()),
+        route(3, vm.BASE / "case_a.json", (case_a / "case_a.bin").read_bytes()),
         route(0, folder / "zisk.json", (folder / "zisk.bin").read_bytes()),
         route(1, sp1 / "sp1.json", (sp1 / "sp1.bin").read_bytes()),
     ]

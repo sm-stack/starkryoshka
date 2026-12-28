@@ -25,7 +25,7 @@ fn rejects_wrong_guest_key() {
 #[test]
 fn rejects_canonical_mutations_in_each_shard_region() {
     // Word offsets are independently derived from SP1's typed Witnessable
-    // serialization in scripts/sp1-export/src/plan.rs (witness_offsets).
+    // serialization in tools/sp1-export/src/plan.rs (witness_offsets).
     for (region, word) in [
         ("committed public values", 32),
         ("main commitment", 187),

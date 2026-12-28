@@ -1,7 +1,7 @@
 use super::*;
+use crate::gadgets::{U, U2};
 use crate::layout::COLS;
 use alloc::{vec, vec::Vec};
-use starkryoshka_circuit_dsl::stage_b::air::{U, U2};
 
 const ROWS: usize = 256;
 struct Test([u8; 1]);

@@ -3,7 +3,7 @@ from fractions import Fraction
 from math import log2
 from pathlib import Path
 
-from . import rvm, stage_b_rvm as sb, track2
+from . import beep, rvm, track2
 from .field import GOLDILOCKS3
 from .profiles import LIMIT
 
@@ -100,15 +100,15 @@ def core_terms():
     piop = (CORE_CONSTRAINTS - 1 + 9 * 13 + 84
             + rvm.gkr_error(rvm.CORE_SHRINK_N19) * order
             + 2 * TERM_DEGREE * (TERMS << 13))
-    core = sb.beep_terms(7, piop, QUERIES, CORE_WORK)
+    core = beep.beep_terms(7, piop, QUERIES, CORE_WORK)
     core.update(terminal_terms())
     return core
 
 
 def outer_terms():
     # Charge delta and an extra degree for the independent group coin.
-    piop = sb.piop_numerator(CONSTRAINTS, 11, 8, DEGREE + 1)
-    outer = sb.beep_terms(5, piop, QUERIES, OUTER_WORK)
+    piop = beep.piop_numerator(CONSTRAINTS, 11, 8, DEGREE + 1)
+    outer = beep.beep_terms(5, piop, QUERIES, OUTER_WORK)
     outer.update(terminal_terms())
     return outer
 
@@ -117,10 +117,7 @@ def compose():
     if (IMAGE % 12 or WIRED * 16 >= 1 << 15 or CORE_ROWS > 8192
             or ROWS > 2048 or DEGREE > 350 or MAX_PROOF >= 40000):
         raise ValueError("trace, batching or wire budget exceeded")
-    base = track2.compose()
-    layers = {name: base[name] for name in (
-        "leanVM AIR n26 including bytecode opening", "bridge n24", "shrink n20"
-    )}
+    layers = track2.prefix()
     layers["fixed circuit n19"] = sum(core_terms().values())
     # I-4 charges each chain layer at most 2^-131. Stage B is shared
     # across chains and has its own standalone 128-bit requirement.
@@ -141,7 +138,7 @@ def wire_costs():
     """Actual verifyFor ABI lengths and data charges, without executing L1."""
     crates = Path(__file__).resolve().parents[2] / "crates"
     proofs = crates / "stage-b-core-pcs/fixtures/vmless"
-    statements = crates / "stage-b-rvm/fixtures"
+    statements = proofs.parent
     keys = (
         ("production", bytes.fromhex("0000000000000001000000000000000200000000000000030000000000000004")),
         ("counter", bytes([7]) * 32),

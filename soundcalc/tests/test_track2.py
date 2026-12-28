@@ -5,7 +5,7 @@ from math import log2
 
 import pytest
 
-from soundcalc_wrapper import track2, stage_b_rvm
+from soundcalc_wrapper import track2, vmless_core
 from soundcalc_wrapper.field import P
 from soundcalc_wrapper.profiles import LIMIT
 
@@ -30,16 +30,15 @@ def test_track2_terms():
 
 
 def test_exact_five_layers(capsys):
-    layers = track2.compose()
-    base = stage_b_rvm.compose()
+    layers = vmless_core.compose()
     link = sum(track2.link_terms().values())
-    assert list(layers.values()) == [link, *(a.union for a in base.layers), base.stage_b.union]
-    assert sum(layers.values()) == link + base.wrapper_union
+    assert next(iter(layers.values())) == link
+    assert -log2(sum(layers.values())) == pytest.approx(128.888265, abs=1e-6)
     assert 2 * sum(layers.values())**2 <= LIMIT**2
     track2.report()
     report = capsys.readouterr().out
     assert all(name in report for name in layers)
-    assert "131.964" in report and "128.659" in report
+    assert "131.964" in report and "128.888" in report
 
 
 def test_execution_is_separate(capsys, monkeypatch):
@@ -56,7 +55,7 @@ def test_execution_is_separate(capsys, monkeypatch):
         * Fraction(P + 2**17 - 1, P * 2**17)
     )
     inner = sum(terms.values())
-    layers = track2.compose()
+    layers = vmless_core.compose()
     assert -log2(inner) == pytest.approx(119.397250, abs=1e-6)
     assert inner > LIMIT > sum(layers.values())
     track2.report()
@@ -65,10 +64,10 @@ def test_execution_is_separate(capsys, monkeypatch):
     assert "Inner leanVM execution ε_exec | 119.397" in report
     assert f"Wrapper + ε_exec | {-log2(inner + sum(layers.values())):.3f}" in report
     monkeypatch.setattr(track2, "execution_terms", lambda: {"inner": Fraction(1)})
-    assert track2.compose() == layers
+    assert vmless_core.compose() == layers
 
 
 def test_ci_rejects_a_low_link(monkeypatch):
     monkeypatch.setattr(track2, "link_terms", lambda: {"overflow": LIMIT * 2})
     with pytest.raises(ValueError, match="128 bits"):
-        track2.compose()
+        vmless_core.compose()

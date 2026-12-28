@@ -7,7 +7,8 @@ Models the wrapper chain:
 3. Core shrink (immutable, n19): the same machine at 2^13 rows in one tree. A quaternary
    LogUp-GKR replaces the auxiliary table; only Stage B verifies it.
 
-Stage B BEEP n18, which verifies the core, is analyzed in `stage_b_rvm.py`.
+The live n19 fixed circuit and n17 opening use `vmless_core.py`.
+Only the first two WHIR layers feed that calculation.
 
 Permutation counts are exact. The Rust test `transcript_cost_is_exact` measures them on real proofs.
 """

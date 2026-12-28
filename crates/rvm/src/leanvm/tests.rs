@@ -132,7 +132,7 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
     drop(exec);
     assert_eq!(n, 970_045);
     let (digest, first) = fixed_commitment(&CaseA, &fixed)?;
-    let registered = include_bytes!("../../../stage-b-rvm/fixtures/case_a.key");
+    let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/case_a.key");
     assert_eq!(encode(digest), registered[..32]);
     assert_eq!(first.to_be_bytes(), registered[32..40]);
     Ok(())

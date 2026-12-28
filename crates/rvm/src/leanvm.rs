@@ -7,6 +7,7 @@
     clippy::needless_range_loop,
     reason = "indexed AIR and polynomial notation"
 )]
+use crate::gadgets::{U, U2};
 use crate::{
     air::{Arith, permutation_rows},
     proof::late::{Air, N26, Openings, Relation, Schedule},
@@ -16,7 +17,6 @@ use core::{
     ops::{Add, Mul, Sub},
 };
 use starkryoshka_adapter_common::ZkVmId;
-use starkryoshka_circuit_dsl::stage_b::air::{U, U2};
 #[cfg(feature = "leanvm")]
 use starkryoshka_field::Ef;
 use starkryoshka_field::Fp;

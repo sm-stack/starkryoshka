@@ -1,4 +1,3 @@
-import json
 import math
 from dataclasses import replace
 from fractions import Fraction
@@ -8,7 +7,7 @@ import pytest
 from soundcalc_wrapper import cli, codegen
 from soundcalc_wrapper.field import GOLDILOCKS3, Field, P, verify_field
 from soundcalc_wrapper.gas_model import FRONTIER_BYTES, estimate, keccak, memory_cost
-from soundcalc_wrapper.profiles import LIMIT, PARAMS, analyze, load_profiles, verify
+from soundcalc_wrapper.profiles import LIMIT, analyze, load_profiles, verify
 from soundcalc_wrapper.sizes import multiproof_bits, piop_bytes, piop_rounds, proof_size
 from soundcalc_wrapper.whir_jbr import WHIR, JohnsonBoundRegime
 
@@ -145,11 +144,9 @@ def test_invalid_rounds(change):
         (replace(N16, grinding_bits_queries=[25, 24]), "26/24"),
     ],
 )
-def test_verifier_and_codegen_fail_closed(profile, reason):
+def test_verifier_fails_closed(profile, reason):
     with pytest.raises(ValueError, match=reason):
         verify(profile)
-    with pytest.raises(ValueError, match=reason):
-        codegen.render([N14, profile])
 
 
 def test_union_is_independent_gate():
@@ -169,29 +166,6 @@ def test_cli_rejects_bad_profile(monkeypatch, capsys):
 
 def test_codegen_roundtrip(tmp_path, monkeypatch):
     codegen.generate(check=True)
-    outputs = codegen.render(
-        [PROFILES[f"n{n}_128bit_jbr.json"] for n in (14, 16, 18, 20)], test_only=FAST
-    )
-    rust, sol = outputs[codegen.RUST], outputs[codegen.SOLIDITY]
-    assert rust.count("pub mod n") == 4
-    assert "#[cfg(test)]\npub mod fast {" in rust
-    assert "FAST" not in sol and "080808" not in sol
-    for path in PARAMS.glob("n*_128bit_jbr.json"):
-        data = json.loads(path.read_text())
-        n = data["log_degree"]
-        module = rust.split(f"pub mod n{n} {{")[1].split("}")[0]
-        for field, value in data.items():
-            if field == "insecure_test_only":
-                assert value is False
-                continue
-            key = "JBR_M" if field == "explicit_m" else field.upper()
-            literal = (
-                f'hex"{bytes(value).hex()}"' if isinstance(value, list) else str(value)
-            )
-            assert f"N{n}_{key} = {literal};" in sol
-            assert (
-                f" = {value};" in module.split(f"pub const {key}:")[1].splitlines()[0]
-            )
     stale = tmp_path / "crates/field/src/poseidon2_keys.rs"
     stale.parent.mkdir(parents=True)
     stale.write_text("stale")

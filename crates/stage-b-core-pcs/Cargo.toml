@@ -20,7 +20,6 @@ prover = [
 rayon = { version = "1.12", optional = true }
 starkryoshka-adapter-common.workspace = true
 starkryoshka-beep.workspace = true
-starkryoshka-circuit-dsl.workspace = true
 starkryoshka-field.workspace = true
 starkryoshka-merkle.workspace = true
 starkryoshka-rvm.workspace = true
@@ -28,6 +27,7 @@ starkryoshka-transcript.workspace = true
 
 [dev-dependencies]
 hex-literal.workspace = true
+hex = "0.4"
 starkryoshka-rvm = { workspace = true, features = ["test-vectors"] }
 
 [lints]

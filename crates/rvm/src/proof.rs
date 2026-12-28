@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     /// Field-boundary vectors of the lane reduction, quoted in
-    /// `docs/l1-backbone-interface.md` (I-6): lane 0 is the most significant
+    /// `docs/architecture.md` (I-6): lane 0 is the most significant
     /// eight bytes; `p - 1` stays, `p` is zero, `2^64 - 1` is `2^32 - 2`.
     #[test]
     fn lane_vectors() {

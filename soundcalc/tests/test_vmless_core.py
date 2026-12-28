@@ -28,7 +28,7 @@ def test_fixed_layout():
 def test_five_layers():
     layers = fixed.compose()
     assert len(layers) == 5
-    assert list(layers.items())[:3] == list(track2.compose().items())[:3]
+    assert list(layers.items())[:3] == list(track2.prefix().items())
     for terms in (fixed.core_terms(), fixed.outer_terms()):
         assert terms["final batch"] == Fraction(14, GOLDILOCKS3.F)
         assert terms["final sumcheck"] == Fraction(14, GOLDILOCKS3.F)
@@ -67,7 +67,7 @@ def test_chain_layer_budget_even_when_union_passes(monkeypatch, name):
     layers = fixed.compose()
     layers[name] = LIMIT * Fraction(9, 64)
     assert 2 * sum(layers.values())**2 <= LIMIT**2
-    monkeypatch.setattr(track2, "compose", lambda: layers)
+    monkeypatch.setattr(track2, "prefix", lambda: dict(list(layers.items())[:3]))
     monkeypatch.setattr(fixed, "core_terms", lambda: {"core": layers["fixed circuit n19"]})
     with pytest.raises(ValueError, match=f"{name} below 131 bits"):
         fixed.compose()

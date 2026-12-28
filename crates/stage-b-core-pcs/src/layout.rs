@@ -2,12 +2,77 @@
 //! rows to check the four-way additions of the machine lookup argument.
 use crate::ZC;
 use starkryoshka_beep::recursive::Q;
-pub use starkryoshka_circuit_dsl::stage_b::layout::{
-    A, ACC, B, B0, B1, CARRY, COLS, F1, F2, F3, F4, F5, F6, F7, FA, FB, LEAF_CAP, NEXT, NODE, OUT,
-    PARTIAL, REM, ROW_LOG, ROWS, S_IN, SIZE, slot,
-};
+use starkryoshka_field::Fp;
+
+/// Base columns.
+pub const COLS: usize = 64;
+/// Row variables.
+pub const ROW_LOG: usize = 11;
+/// Rows.
+pub const ROWS: usize = 1 << ROW_LOG;
+/// Variables of the committed table.
+pub const LOG: u8 = 17;
+/// Slots of the committed table.
+pub const SIZE: usize = 1 << LOG;
+
+/// Slot of a cell.
+#[must_use]
+pub const fn slot(row: usize, col: usize) -> usize {
+    row + ROWS * col
+}
+
+/// Permutation state input, first row of a permutation.
+pub const S_IN: usize = 0;
+/// States after full rounds one to three, first row.
+pub const F1: usize = 16;
+/// Second full round.
+pub const F2: usize = 32;
+/// Third full round.
+pub const F3: usize = 48;
+/// State after four full rounds, second row.
+pub const F4: usize = 0;
+/// Twenty-two partial S-box outputs, second row.
+pub const PARTIAL: usize = 16;
+/// Fifth full round, second row.
+pub const F5: usize = 38;
+/// Copy of input lanes zero to three, second and third rows.
+pub const CARRY: usize = 54;
+/// Sixth and seventh full rounds, third row.
+pub const F6: usize = 0;
+/// Seventh full round.
+pub const F7: usize = 16;
+/// Output state, third row.
+pub const OUT: usize = 32;
+/// Remaining index bits of a chain.
+pub const REM: usize = 48;
+/// Remaining absorptions.
+pub const A: usize = 49;
+/// Remaining routing steps.
+pub const B: usize = 50;
+/// Accumulated coset point.
+pub const ACC: usize = 51;
+/// Generator power of the current level.
+pub const POW: usize = 52;
+/// Absorb flag.
+pub const FA: usize = 53;
+/// Route flag.
+pub const FB: usize = 58;
+/// Low routing bit.
+pub const B0: usize = 59;
+/// High routing bit.
+pub const B1: usize = 60;
+
+/// Columns opened on the next row.
+pub const NEXT: [usize; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 54, 55, 56, 57,
+];
+/// Leaf sponge capacity.
+pub const LEAF_CAP: [Fp; 4] = starkryoshka_merkle::quaternary::LEAF;
+/// Internal node offset on lane fifteen.
+pub const NODE: Fp = starkryoshka_merkle::quaternary::NODE;
+
 /// Columns used by the machine and chain at offset three.
-pub const SHIFT: [usize; 6] = [REM, A, B, ACC, 52, FA];
+pub const SHIFT: [usize; 6] = [REM, A, B, ACC, POW, FA];
 /// Total number of openings.
 pub const OPENINGS: usize = COLS + NEXT.len() + SHIFT.len();
 /// Transcript third row: claim of the lookup argument after this

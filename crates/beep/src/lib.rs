@@ -11,7 +11,7 @@
 //! coefficients on `D_1` of `2^21` points, folds five more row bits and sends
 //! the final 128 coefficients in the clear.
 //!
-//! The protocol is the one of `tarn/stage-b/soundness` (`Beep.accept`):
+//! The protocol is the one of `tarn/stage-b-vmless/soundness` (`BeepVmless`):
 //! the round-0 samples (`DEEP` points `z0`, each with `FOLD` row coins `b0`)
 //! and the combined answers `y0` come right after the commitment, before the
 //! caller's own challenges. The answer at point `t` is
@@ -90,15 +90,6 @@ pub struct Params {
 }
 
 impl Params {
-    /// Production schedule: rates `2^-10` and `2^-14`, 14 and 10 queries,
-    /// 21 and 21 bits of work. These are the numbers of
-    /// `tarn/stage-b/src/Params.lean`, proved unconditionally sound in
-    /// `tarn/stage-b/soundness/BeepSoundness.lean`.
-    pub const PRODUCTION: Self = Self {
-        domain_log: [22, 21],
-        queries: [14, 10],
-        work: [21, 21],
-    };
     /// Reduced schedule for fast tests only. It is not sound.
     pub const TEST: Self = Self {
         domain_log: [16, 11],

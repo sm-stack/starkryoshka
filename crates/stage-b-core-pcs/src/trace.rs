@@ -15,9 +15,9 @@ use crate::{
     },
 };
 use starkryoshka_beep::recursive::{LAST, Q, Reduction};
-use starkryoshka_circuit_dsl::stage_b::air::{external, full, internal, partial_key, sbox};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary;
+use starkryoshka_rvm::gadgets::{external, full, internal, partial_key, sbox};
 use starkryoshka_rvm::{
     air::TRANSCRIPT_TAG,
     gkr::{TERM_LOG, combine, descend},

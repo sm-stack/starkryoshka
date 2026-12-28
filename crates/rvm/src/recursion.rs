@@ -6,9 +6,9 @@
     reason = "protocol notation"
 )]
 
+use crate::gadgets::{U, U2};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
-use starkryoshka_circuit_dsl::stage_b::air::{U, U2};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::node;
 use starkryoshka_transcript::poseidon2::{Digest, encode};

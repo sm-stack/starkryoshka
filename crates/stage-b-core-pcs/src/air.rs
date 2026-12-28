@@ -11,8 +11,8 @@ use crate::layout::{
     FB, INVERSE, LAMBDA, LEAF_CAP, NEXT, NEXT_COINS, NODE, NODES, OUT, PARTIAL, PRODUCT, REM, RHO,
     S_IN, SHIFT, Tree, sel,
 };
-use starkryoshka_circuit_dsl::stage_b::air::{external, full, internal, partial_key, sbox, triple};
 use starkryoshka_field::{Ef, Fp};
+use starkryoshka_rvm::gadgets::{external, full, internal, partial_key, sbox, triple};
 use starkryoshka_rvm::gkr::{combine, descend};
 
 struct Acc {

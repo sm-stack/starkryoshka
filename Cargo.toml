@@ -6,13 +6,9 @@ members = [
     "crates/merkle",
     "crates/whir",
     "crates/beep",
-    "crates/gkr",
-    "crates/circuit-dsl",
     "crates/rvm",
-    "crates/stage-b-rvm",
     "crates/stage-b-core-pcs",
-    "crates/wrapper-core",
-    "crates/adapters/common",
+    "crates/statement",
     "crates/leanvm-verifier",
     "crates/zisk-verifier",
     "crates/sp1-verifier",
@@ -32,11 +28,8 @@ starkryoshka-transcript = { path = "crates/transcript", default-features = false
 starkryoshka-merkle = { path = "crates/merkle", default-features = false }
 starkryoshka-whir = { path = "crates/whir", default-features = false }
 starkryoshka-beep = { path = "crates/beep", default-features = false }
-starkryoshka-gkr = { path = "crates/gkr", default-features = false }
-starkryoshka-circuit-dsl = { path = "crates/circuit-dsl" }
 starkryoshka-rvm = { path = "crates/rvm", default-features = false }
-starkryoshka-wrapper-core = { path = "crates/wrapper-core", default-features = false }
-starkryoshka-adapter-common = { path = "crates/adapters/common", default-features = false }
+starkryoshka-adapter-common = { path = "crates/statement", default-features = false }
 starkryoshka-leanvm-verifier = { path = "crates/leanvm-verifier" }
 
 [workspace.lints.rust]
@@ -72,14 +65,6 @@ opt-level = 3
 [profile.dev.package.starkryoshka-leanvm-verifier]
 opt-level = 3
 
-[profile.dev.package.starkryoshka-gkr]
-opt-level = 3
 
 [profile.dev.package.starkryoshka-beep]
-opt-level = 3
-
-[profile.dev.package.starkryoshka-circuit-dsl]
-opt-level = 3
-
-[profile.dev.package.starkryoshka-wrapper-core]
 opt-level = 3

@@ -3,8 +3,8 @@ import BeepVmless.Schedules
 
 /-! Exact wrapper budgets. The two BEEP games are proved here.
 The lower-layer bounds are inputs to the composition. -/
-open StageBRvm.Params
-open BeepRvmSoundness (listSize e0 e1 domainErr)
+open BeepVmless.Params
+open BeepVmless.Domains (listSize e0 e1 domainErr)
 
 namespace BeepVmless
 

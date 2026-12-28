@@ -1,0 +1,165 @@
+# Security and verification scope
+
+The wrapper proves acceptance by a particular registered verifier.
+The application must separately decide whether that verifier, its
+upstream proof system and its public statement meet its security policy.
+
+## What the numbers cover
+
+| Route | I-4 wrapper bits | Upstream execution |
+|---|---:|---|
+| Production | Generic adapter test | Synthetic statement |
+| Counter | Generic adapter test | Counter relation |
+| leanVM Case A | 128.888265 | 119.397250 bits under the conditional execution model |
+| ZisK | 128.896643 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
+| SP1 v2 | 128.892033 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
+
+Production and Counter exercise depth-two registration and verification.
+Neither establishes a guest execution guarantee. The dedicated rows
+charge the wrapper alone. A weaker inner system limits the combined
+claim. No route in this table establishes 128-bit end-to-end zkVM security.
+
+### Wrapper accounting
+
+The [calculator](../soundcalc/soundcalc_wrapper/vmless_core.py) adds
+error probabilities as exact fractions. Displayed bits are `−log₂ ε`.
+The test suite compares the fractions with the local Lean
+[pins](../tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean).
+
+| Layer | Budget in bits | Applies to |
+|---|---:|---|
+| AIR and bytecode opening | 131.963840 | Case A |
+| AIR | 131.995917 | SP1 v2 |
+| Bridge n24 | 133.032198 | All three dedicated routes |
+| Shrink n20 | 133.680796 | All three dedicated routes |
+| Fixed n19 | 131.088369 | Shared |
+| Stage B n17 | 129.696427 | Shared |
+
+Each dedicated route includes exactly one AIR. The ZisK contribution
+is computed by [track3.air_terms](../soundcalc/soundcalc_wrapper/track3.py).
+Every layer below Stage B must have ε ≤ 2⁻¹³¹. Stage B separately
+requires ε ≤ 2⁻¹²⁸. Admission requires
+
+```text
+2 × (sum of layer errors)² ≤ (2⁻¹²⁸)²
+```
+
+This tests 128.5 bits before rounding. No independence between layer
+failures is required. WHIR uses explicit Johnson-bound estimates. BEEP
+uses the kernel-checked Dual-LP list bounds. The calculation uses zero
+conjectural list-decoding bounds.
+
+The concrete protocol relies on Merkle binding, the hash functions,
+the transcript and Fiat–Shamir assumptions. The domain calculation
+averages over random domain words. The implementation derives the words
+from tagged Keccak output. A proof of the interactive game alone gives
+no concrete quantum random-oracle reduction for these implementations.
+The wrapper uses hashes and field arithmetic without a setup ceremony.
+
+### Inner execution
+
+- **Case A** uses leanVM `521e2b2`. The execution estimate assumes
+  the upstream non-PCS degree envelope and binary additive-domain model
+  with explicit m = 4. Query counts are 56, 32, 23 and 18 with 17 work
+  bits per level. Adding the modeled execution error to the wrapper
+  error gives 119.395246 bits. The separate bytecode opening already
+  belongs to I-4.
+- **ZisK** uses the Poseidon2 release leaf. Conditional on agreement
+  at most 13/48, the calculation charges 54 query positions, the
+  sampling bias of 18 lanes and the independent 22-bit work test.
+  Other execution and composition events remain outside this estimate.
+- **SP1** uses agreement at most 9/16 and independent uniform KoalaBear
+  draws for one conditional event. Its 94 queries and 22-bit work test
+  include low-bit bias. The estimate excludes sumchecks, folding,
+  batching, recursive execution reduction and repeated trials.
+
+**SP1 v1 is retired.** It omitted the boolean constraint on the prefix
+selector `x1`. A v2 entry leaves an existing v1 entry in place. Consumers
+must pin the v2 chain and refuse v1. Production admission of SP1 v2
+requires an explicit governance exception for its inner security.
+The wrapper threshold still applies. Local replay grants no approval.
+
+## S-28 and Lean 4.36.0
+
+The [soundness package](../tarn/stage-b-vmless/soundness) owns the
+BEEP definitions, certified domains, schedules and composition proof.
+The vendored Recmo sources retain their license. Certificate generation
+is documented in [tools/beep_dual](../tools/beep_dual).
+
+`python3 scripts/vmless.py lean` builds with Lake, scans local sources
+for proof escapes and checks twelve printed axiom lists. `degrees` is
+axiom-free. The other eleven use `propext`, `Classical.choice` and
+`Quot.sound`. The gate rejects changed or missing reports.
+
+| Theorem group | Result |
+|---|---|
+| `degrees`, `piop_bound` | Constraint, opening and independent copy-group degree accounting |
+| `factored_leaf`, `leaf_index` | Dense and factored leaf projections agree |
+| `closing_sound` | Terminal batching and seven quadratic rounds |
+| `core_n19`, `outer_n17` | Interactive BEEP games at their frozen schedules |
+| `exact_core`, `exact_outer` | Exact core and outer fractions |
+| `composed`, `sharp`, `i4` | Conditional composition and numerical admission |
+
+The game considers a causal prover without a valid trace, both random
+domains and all verifier coins. The list bound is 2⁹⁶ at agreements
+20,000 and 942. Domain errors charge certificate failure and excess
+collisions. Sampling is with replacement. Work is a uniform draw per
+attempt. The prover fixes 128 coefficients before the second work draw.
+
+The composition assumes a reduction from false acceptance to the stated
+AIR, bridge and shrink errors, the two BEEP games and nonzero polynomial
+events. It counts 72 quartic and nine cubic GKR events. LogUp charges
+the bad fingerprint event and the cleared identity including poles.
+The test for exact pins checks the lower-layer numerical inputs.
+
+The following obligations remain outside S-28.
+
+- Derive the AIR semantics and nonzero polynomial conditions from the
+  implementation, including all boundaries and wiring.
+- Relate concrete hashing and noninteractive transcripts to the games.
+- Refine the full deployed call sequence to the abstract verifier,
+  including Solidity, ABI parsing and registry policy.
+
+## Frozen deployment and Tarn
+
+The release [manifest](../tarn/stage-b-vmless/MANIFEST.json) has SHA-256
+
+```text
+aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8
+```
+
+It pins Tarn revision `7dfdba89cf34b5ce9296c695442741264a1a5208`,
+the two packages' source and configuration inputs, Dispatch compiler
+settings and five deployed runtime identities. The registry is built
+separately. Its constructor checks the pinned code dependencies.
+
+The recorded release translation validation passed **554/554** modules
+with `tarn verify -j 1 --opt-jobs 1`. StageBVmless passed 450 and
+VmlessOpening passed 104. Each rejected both tampered artifacts.
+The generated theorems relate each runtime to its Tarn entry point for
+all calldata under the satellite code pin, using `propext` and `Quot.sound`.
+The result excludes Solidity, inter-contract composition and the
+mathematical soundness of the verifier algorithm.
+
+`sources` checks the input hashes and settings. Osaka replay restores
+the optimized bundles into scratch, checks runtime identities and
+executes the Solidity tests and five receipt transactions. These checks
+reuse the release artifacts. A fresh translation validation requires
+the pinned Tarn checkout and build described in the [README](../README.md).
+
+## Integration rules
+
+1. Bind the VM ID, guest or registered chain key, public values hash
+   and proof together. Treat keys as canonical Goldilocks lanes.
+   Do not use a raw-byte alias as a distinct program identity.
+2. Match the output encoding agreed by the guest. Enforce byte-level
+   application semantics outside the registry when required.
+3. Pin the approved registry and chain. Only governance may add chains.
+   Registration by itself does not audit a program.
+4. Keep the exclusive 40,000-byte cap. Reject malformed framing,
+   trailing data, wrong field encodings and unexpected return lengths.
+5. Use the full registry call. The opening consumes a trusted 74-word
+   suffix produced by the reduction. Direct calls bypass that binding.
+6. Treat a changed AIR, schedule, transcript, chain, compiler setting
+   or runtime as a new review. Check regenerated proof bytes and
+   negative cases before approving any new release.

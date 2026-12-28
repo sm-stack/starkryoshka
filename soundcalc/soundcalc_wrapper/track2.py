@@ -3,7 +3,7 @@
 from fractions import Fraction
 from math import log2
 
-from . import rvm, stage_b_rvm
+from . import rvm
 from .field import Field, GOLDILOCKS3, P
 from .leanvm import LEANVM_EXTENSION_ORDER, LEANVM_UPSTREAM_REV, case_a_work_inflation
 from .profiles import LIMIT, Profile, analyze
@@ -102,26 +102,22 @@ def link_terms():
     return terms
 
 
-def compose():
-    base = stage_b_rvm.compose()
+def prefix():
     link = sum(link_terms().values())
     if link > LIMIT:
         raise ValueError("leanVM link below 128 bits")
     if link > LIMIT / 8:
         raise ValueError("leanVM link below I-4 admission threshold")
-    layers = {
+    return {
         "leanVM AIR n26 including bytecode opening": link,
-        "bridge n24": base.layers[0].union,
-        "shrink n20": base.layers[1].union,
-        "core n19": base.layers[2].union,
-        "Stage B n18": base.stage_b.union,
+        "bridge n24": rvm.analyze_rvm_layer(rvm.STEP1_ADAPTER_N24).union,
+        "shrink n20": rvm.analyze_rvm_layer(rvm.SHRINK_N20).union,
     }
-    if 2 * sum(layers.values()) ** 2 > LIMIT**2:
-        raise ValueError("Track 2 chain below 128.5 bits")
-    return layers
 
 
 def report():
+    from .vmless_core import compose
+
     layers = compose()
     print("## Track 2 · n26 with two dual WHIR openings")
     print()

@@ -52,7 +52,7 @@ contract VmlessTest {
         VmlessOpeningDeploy.deploy();
         address core = address(new Dispatch());
         registry = new Registry(address(this), core, STAGE_B_RVM_CORE_HASH);
-        string memory json = vm.readFile("../stage-b-rvm/contracts/test/fixtures/registry.json");
+        string memory json = vm.readFile("../../crates/stage-b-core-pcs/fixtures/registry.json");
         bytes32[] memory programs = new bytes32[](2);
         programs[0] = vm.parseJsonBytes32(json, ".adapter");
         programs[1] = vm.parseJsonBytes32(json, ".shrink");
@@ -60,7 +60,7 @@ contract VmlessTest {
         programs[0] = vm.parseJsonBytes32(json, ".counterAdapter");
         programs[1] = vm.parseJsonBytes32(json, ".counterShrink");
         require(registry.addChain(3, programs) == 1);
-        string memory caseA = vm.readFile("../../crates/stage-b-rvm/fixtures/case_a.json");
+        string memory caseA = vm.readFile("../../crates/stage-b-core-pcs/fixtures/case_a.json");
         programs = vm.parseJsonBytes32Array(caseA, ".programs");
         require(programs.length == 3 && registry.addChain(3, programs) == 2);
     }
@@ -68,7 +68,7 @@ contract VmlessTest {
     function check(string memory name, uint32 index, bytes32 key) internal {
         bytes memory proof = vm.readFileBinary(string.concat("../../crates/stage-b-core-pcs/fixtures/vmless/", name, ".bin"));
         bytes memory statement =
-            vm.readFileBinary(string.concat("../../crates/stage-b-rvm/fixtures/", name, ".statement"));
+            vm.readFileBinary(string.concat("../../crates/stage-b-core-pcs/fixtures/", name, ".statement"));
         require(proof.length < 40000 && statement.length == 65 && uint8(statement[0]) == 3);
         bytes32 v;
         bytes32 pvh;
@@ -110,10 +110,10 @@ contract VmlessTest {
     }
 
     function test_all_routes_on_one_deployment() public {
-        string memory json = vm.readFile("../stage-b-rvm/contracts/test/fixtures/registry.json");
+        string memory json = vm.readFile("../../crates/stage-b-core-pcs/fixtures/registry.json");
         check("production", 0, vm.parseJsonBytes32(json, ".vk"));
         check("counter", 1, vm.parseJsonBytes32(json, ".counterVk"));
-        string memory caseA = vm.readFile("../../crates/stage-b-rvm/fixtures/case_a.json");
+        string memory caseA = vm.readFile("../../crates/stage-b-core-pcs/fixtures/case_a.json");
         check("case_a", 2, vm.parseJsonBytes32(caseA, ".vk"));
     }
 }

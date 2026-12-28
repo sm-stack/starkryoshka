@@ -1,6 +1,6 @@
 """Run a command; kill its process group if the sampled RSS of its tree exceeds LIMIT_GB.
 
-Usage: LIMIT_GB=8 python3 scripts/rss_guard.py <command...>
+Usage: LIMIT_GB=3.5 python3 scripts/rss_guard.py <command...>
 
 The tree's resident set is sampled once a second with `ps`, so the reported
 peak is the largest sample, not an exact maximum: a spike shorter than the
@@ -49,7 +49,7 @@ def tree_rss(root):
 
 def main(argv):
     if not argv:
-        sys.exit("usage: LIMIT_GB=8 rss_guard.py <command...>")
+        sys.exit("usage: LIMIT_GB=3.5 rss_guard.py <command...>")
     limit = float(os.environ.get("LIMIT_GB", "8")) * 2**30
     child = subprocess.Popen(argv, start_new_session=True)
     peak = 0
