@@ -666,7 +666,10 @@ pub mod native {
 }
 
 #[cfg(feature = "prover")]
+mod prover_arith;
+#[cfg(feature = "prover")]
 mod prover {
+    use super::prover_arith::ProverArith;
     use super::{
         AUX_OPENINGS, Air, CHIP_CONSTRAINTS, COLS, DEGREE, Digest, Ef, Fp, INV, Key, LEAVES,
         MAIN_OPENINGS, NEXT_COLS, Native, PAIRS, PublicInputs, Result, Row, RvmError, StageA,
@@ -915,7 +918,7 @@ mod prover {
             &mut out,
             [&trace.main, &aux],
             l,
-            &|row, s| evaluate(l, &mut Native, row, s, &relation),
+            &|row, s| evaluate(l, &mut ProverArith, row, s, &relation),
             Ef::ZERO,
             &rho,
             honest,
@@ -992,7 +995,7 @@ mod prover {
             &mut out,
             [&trace.main, &aux],
             l,
-            &|row, s| evaluate_one_tree(l, &mut Native, row, s, &relation, &batch),
+            &|row, s| evaluate_one_tree(l, &mut ProverArith, row, s, &relation, &batch),
             relation.alpha[CHIP_CONSTRAINTS] * leaf.claim,
             &leaf.row[..row_log],
             honest,

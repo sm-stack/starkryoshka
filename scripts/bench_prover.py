@@ -90,8 +90,11 @@ def main():
     parser.add_argument("--test-binary", type=Path, help="release test harness for the Case A prefix")
     parser.add_argument("--reference", type=Path, help="compare generated files against this directory")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--shared-fixed", action="store_true", help="reuse SP1 registration in n26")
     parser.add_argument("--stop-gib", type=float, default=3.0, help="additional prover RSS cutoff")
     args = parser.parse_args()
+    if args.shared_fixed and args.example != "sp1":
+        parser.error("--shared-fixed applies only to sp1")
     out = args.output
     name = args.example.split("-")[0]
     if args.example.startswith("case_a-"):
@@ -115,12 +118,16 @@ def main():
         suffixes = ("bin",)
     else:
         command = [args.bin_dir / args.example, out]
+        if args.shared_fixed:
+            command.append("--shared-fixed")
         inner = "n26" if args.example == "sp1" else "n22"
         expected = {inner, "n24", "n20", "n19", "n17"}
         suffixes = (inner, "n24", "n20", "n19", "bin", "json")
     # The examples replay instead of generating if any proof is present.
     out.mkdir(parents=True, exist_ok=False)
     report = measure(command, out, args.profile, args.stop_gib, expected)
+    if args.example == "sp1":
+        report["shared_fixed"] = args.shared_fixed
     if args.reference:
         for suffix in suffixes:
             filename = f"{name}.{suffix}"

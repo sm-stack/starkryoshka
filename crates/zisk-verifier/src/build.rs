@@ -295,7 +295,7 @@ impl Execution {
 impl Prover for Execution {
     fn base(&self) -> Result<late::BaseTables, RvmError> {
         Ok(late::BaseTables {
-            columns: [self.fixed.clone(), self.main.clone()],
+            columns: [self.fixed.clone().into(), self.main.clone().into()],
             rows: self.counts.iter().sum(),
         })
     }

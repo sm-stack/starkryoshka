@@ -97,9 +97,23 @@ determines the shape before the prover starts.
 
 The prover compiles the fixed and main columns once per proof.
 `late::Prover` supplies those columns and the occupied row count in
-`BaseTables`. Both late phases borrow them. Each table is committed
-once inside `run`. Registration still computes an independent fixed
-root, checked against the fixed columns before committing main.
+`BaseTables`. Both late phases borrow them. Each column buffer is an
+`Arc<Vec<Fp>>` so registration and proving can share the same storage.
+
+- The default `fixed_commitment` plus `prove` path commits the fixed
+  table at registration and again inside the proof. This costs five
+  full table commitments across the two calls.
+- Callers can retain a `late::FixedCommitment` from registration and
+  pass it to `prove_with_fixed`. The first proof plus registration
+  costs four commitments. Each additional proof costs three. SP1
+  builds the handle from the blank program with no proof input.
+- Before committing main, reuse checks the full WHIR schedule and
+  every freshly compiled wiring coefficient against the handle. It
+  releases the duplicate buffer and checks both root and coefficient
+  zero against the key. Only public, unmasked Stage A setup is reusable.
+  Each proof has its own witness trees, transcript and openings.
+
+### Tree storage
 
 - At n22 the four 32 MiB tables and their pruned trees stay resident.
   ZisK compares the fixed columns directly with an independent blank
@@ -114,9 +128,12 @@ root, checked against the fixed columns before committing main.
   siblings in the same order as the resident tree. Bottom rows are
   still recomputed from the coefficients.
 - Allow 2.67 GiB of temporary disk space for four trees. The OS temp
-  directory can be selected with `TMPDIR` on macOS. The file handles
-  belong to the trees and close on drop, including early errors. There
-  is no cross-run cache. File failures propagate as proving errors.
+  directory can be selected with `TMPDIR` on Unix. On Linux, `/tmp`
+  may be tmpfs and charge the spill to memory. Choose a disk-backed
+  directory on memory-constrained hosts. The last owner closes each
+  file on drop, including on error. A retained n26 handle keeps its
+  512 MiB table and about 683 MiB on disk until dropped. There is
+  no persistent cache. File failures propagate as proving errors.
 
 ### leanVM Case A
 
@@ -240,116 +257,141 @@ on AArch64 or one AVX2 register on an x86-64 build targeting AVX2.
 Other builds select scalar arithmetic at compile time. The verifier
 CLI has no SIMD dependency. Workspace crates forbid unsafe Rust.
 
-Only AArch64 NEON has been exercised on hardware here. The x86-64 AVX2
-path has neither been tested nor benchmarked on x86-64 hardware.
+Local measurements cover AArch64 NEON. The Ubuntu workflow runs field
+and transcript unit tests with `-C target-feature=+avx2` when the runner
+advertises AVX2. This Mac run provides no x86-64 tests or timings.
 In `wide` 1.8.0, `src/u64x4_backend.rs` implements unsigned AVX2
 comparison by flipping bit 63 of both operands before signed
 `_mm256_cmpgt_epi64`. Less-than swaps the operands and greater-or-equal
 inverts the less-than mask. This source check covers the carry and
 borrow comparisons used in packed reduction.
 
-- Poseidon2 processes four independent width-16 states. Grinding
-  precomputes the constant part of the initial linear layer.
+- Poseidon2 processes four independent width-16 states. On AArch64
+  the linear layers stay packed. The S-box unpacks once, computes
+  four seventh powers with lazy scalar products and repacks canonical
+  outputs. Grinding uses the same kernel with the constant part of
+  the first linear layer precomputed. The minimum-nonce rule stays
+  unchanged.
 - Full-width scalar products feed packed Goldilocks reduction.
   DIF butterflies and inverse DIT stages reuse the original twiddles.
 - WHIR and BEEP interpolate four adjacent pairs at the same challenge.
   Zerocheck advances rows by adding adjacent cubic limbs in groups of
   four. Short tails use the scalar formulas.
+- The prover's zerocheck evaluator tests both high limbs before using
+  a base-field product. It uses one, three or nine base products for
+  base/base, mixed or cubic/cubic operands. Rows keep the same cubic
+  representation. Verifier and consistency checks still use `Native`.
 
 ## CPU measurements
 
-These are stage wall times in seconds from the [release pairs](../README.md#prover-timings).
-Each cell gives the `2ca2306` time followed by the new time. The first
-two columns average the forward and reverse pairs. SP1 has one pair.
-The residual includes startup, registration, bridge construction between
-stages and shutdown. Each timed proof includes its verification.
+The [release pairs](../README.md#prover-timings) compare `0130278`
+(old) with the current prover (new). Times are means in seconds across
+both orders, except for the separate shared SP1 run. Stage times
+include verification. Other covers startup, registration, work between
+layers and shutdown. GiB is the largest prover RSS reported by macOS
+`wait4` for those runs. Rounding can affect totals.
 
-| Stage | ZisK | Case A from n20 | SP1 v2 |
-|---|---:|---:|---:|
-| n26 | — | — | 392.874 → 284.315 |
-| n22 | 29.930 → 31.463 | — | — |
-| n24 | 33.518 → 35.539 | — | 37.983 → 28.863 |
-| n20 | 21.800 → 25.438 | input | 24.934 → 21.032 |
-| n19 | 28.760 → 28.184 | 25.322 → 24.577 | 30.651 → 24.847 |
-| n17 | 7.337 → 7.097 | 6.016 → 5.635 | 7.162 → 5.696 |
-| Residual | 4.447 → 2.664 | 0.107 → 0.085 | 36.944 → 34.413 |
-| **Total** | **125.790 → 130.386** | **31.445 → 30.297** | **530.547 → 399.166** |
+| Workload | n26 | n22 | n24 | n20 | n19 | n17 | Other | Wall | GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ZisK old | — | 26.496 | 28.319 | 21.976 | 23.965 | 6.095 | 2.411 | 109.262 | 1.232 |
+| ZisK new | — | 21.373 | 25.812 | 17.893 | 23.882 | 6.242 | 2.651 | 97.853 | 1.170 |
+| Case A old | — | — | — | — | 25.140 | 6.710 | 0.123 | 31.972 | 0.779 |
+| Case A new | — | — | — | — | 22.453 | 5.746 | 0.091 | 28.290 | 0.785 |
+| SP1 v2 old | 333.803 | — | 36.456 | 22.658 | 26.482 | 5.940 | 37.398 | 462.736 | 2.890 |
+| SP1 v2 new | 218.800 | — | 24.242 | 17.689 | 23.245 | 5.791 | 28.310 | 318.077 | 3.017 |
+| SP1 shared | 153.623 | — | 21.615 | 15.598 | 19.608 | 4.971 | 25.139 | 240.553 | 3.148 |
 
-On ZisK, CPU time divided by eight times wall time ranged from 61.8%
-to 81.3% on the same new binary. That ratio includes time waiting for
-CPU on the shared host. A separate instrumented baseline spent 5.580 s
-on registration and 0.018 s on the initial bridge setup. n22 grinding
-took 24.037 s, and committing late-2 took 2.789 s. The n24 and n20
-base commitments together took 44.223 s. Leaf and parent hashing
-accounted for over 80% of the timed worker intervals in those commits.
-Cosets and tree construction already run in the private pool. With
-the changes, the corresponding registration took 2.141 s and late-2
-commitment 0.071 s in a diagnostic run.
+ZisK saved most of its time in n22 and n20. Its n17 mean increased
+by 0.147 s. The Keccak path is unchanged. Case A starts at n20.
+Production and Counter regenerated n19 in 21.120 and 21.928 s and
+n17 in 6.179 and 6.504 s. Counter also regenerated n24 and n20 in
+39.675 s combined. These are single parity runs.
 
-### SP1 n26 profile
+A separate leanVM regeneration reproduced the guest opening, key and
+526,996-byte n26 proof. With the shared handle, proving took 190.976 s,
+or 190.985 s including verification. The full n26 harness took 263.436 s
+at 3.249 GiB peak RSS. This includes 42.279 s for the guest opening
+and about 30.085 s more to prepare the witness and register wiring.
+The separate bridge and shrink regeneration verified n24 in 24.217 s
+and n20 in 17.459 s. Both matched the frozen prefix byte for byte.
 
-These separate instrumented runs break down the n26 stage. They ran
-under different host load from the release pairs. Use the release
-pairs above for the end-to-end comparison. All times are seconds.
+### SP1 registration and proof generation
 
-| Work | Baseline | New |
+The forward baseline added a stopwatch around `late::prove` in the
+example. The reverse baseline used the untouched saved release binary,
+which only timed the full verified stage. The shared run followed the
+forward strict run. All five SP1 runs started without proof files.
+
+| Run | Registration | Proving call only | Verified n26 | Full chain |
+|---|---:|---:|---:|---:|
+| Forward old | ≈38.830 | 414.699 | 414.708 | 555.895 |
+| Forward new | 25.806 | 183.530 | 183.538 | 273.757 |
+| Shared new | 24.846 | 153.616 | 153.623 | 240.553 |
+| Reverse new | 29.775 | 254.054 | 254.062 | 362.397 |
+| Reverse old | ≈34.990 | — | 252.898 | 369.577 |
+
+Old registration is the interval between the AIR and fixed-root log
+lines. New registration and proving calls have dedicated timers. The
+shared run saved 29.914 s inside proving relative to the adjacent strict
+run, with 1,671.803 CPU seconds for the full chain. Host contention
+makes the forward wall-time reduction a poor predictor. In reverse,
+verified n26 took 1.164 s longer, even as full-chain CPU time fell.
+
+### Kernel measurements
+
+The M4 Pro microbenchmarks used identical inputs, alternating order and
+output checks. Times are median milliseconds after warmup. Each column
+compares the same amount of work at a fixed worker count. Batches scale
+with the number of workers except for the fixed-size n14 proof.
+
+| Work | One worker | Eight workers |
 |---|---:|---:|
-| Independent registration, outside n26 | 42.886 | 28.206 |
-| Initial base compilation | 1.109 | 0.739 |
-| Fixed commitment inside n26 | in base opening | 28.313 |
-| Main commitment | 41.250 | 27.983 |
-| Late-1 witness / commitment | 0.854 / 35.782 | 0.692 / 31.879 |
-| Late-2 witness / commitment | 2.057 / 35.133 | 1.276 / 35.347 |
-| Base regeneration before zerocheck | 0.900 | — |
-| Zerocheck | 42.448 | 38.967 |
-| Late pair opening | 125.699 | 41.102 |
-| Base pair opening | 134.624 | 31.278 |
-| **Verified n26** | **419.871** | **237.588** |
+| 98,304 permutations per worker, packed → scalar S-box in packed rounds | 75.89 → 61.55 | 144.86 → 112.78 |
+| Same number of nonce candidates, packed → scalar S-box | 81.98 → 60.79 | 147.04 → 112.88 |
+| SP1 round 0 AIR, native → specialized | 14.37 → 7.04 | 23.30 → 12.94 |
+| SP1 round 1 AIR | 19.73 → 10.79 | 33.07 → 19.48 |
+| SP1 round 4 AIR | 63.40 → 33.09 | 93.98 → 51.17 |
+| SP1 round 5 AIR | 63.13 → 34.05 | 97.07 → 51.63 |
+| n14 test AIR proof, strict → retained fixed table | 2,339.79 → 1,925.95 | 547.24 → 471.78 |
 
-The baseline opening times include 73.009 and 87.726 s rebuilding
-trees. The base opening also regenerated the columns in 1.290 s.
-The new commitment times include 1.027 s total writing four trees.
-Late-1 spills immediately before the late-2 commitment. Registration
-and the four commitments in the proof account for five full trees
-over the complete cold chain.
+The SP1 AIR samples used 128 row pairs per worker and nine evaluations
+per pair. A separate eight-worker profile replayed the actual SP1 n26
+challenges and reproduced all 3,840 zerocheck bytes. These baseline
+seconds exclude sampling experiments and cache construction. The
+two worker columns sum overlapping elapsed intervals.
 
-### BEEP profile
+| Rounds | Reduction wall | Row construction across workers | Difference, advance and AIR across workers |
+|---|---:|---:|---:|
+| 0 | 13.162 | 3.017 | 102.129 |
+| 1–4 | 24.475 | 15.293 | 179.716 |
+| 5–19 | 3.253 | 0.070 | 25.509 |
 
-A separate instrumented Case A baseline spent 29.828 s on n19 and
-7.533 s on n17. Encoding dominated. Worker columns below sum elapsed
-times across concurrently running jobs, so they overlap in wall time.
+The round-four cache took another 0.264 s to build. Lazy dot products
+did not consistently speed up row construction, so the cache still
+starts after five folds. The prover specializes arithmetic in the late
+and recursion-machine zerocheck loops.
 
-| Stage, round | Encode wall | Points | Tree build | Evaluate | Hash |
-|---|---:|---:|---:|---:|---:|
-| n19, 0 | 21.191 | 1.380 | 2.128 | 93.637 | 71.664 |
-| n19, 1 | 6.659 | 0.854 | 0.959 | 18.902 | 32.437 |
-| n17, 0 | 4.330 | 1.481 | 2.347 | 25.716 | 4.560 |
-| n17, 1 | 2.651 | 0.736 | 0.763 | 15.258 | 4.324 |
+### Alternatives measured and discarded
 
-In the instrumented new build the two encodes took 19.287 and
-4.750 s at n19 and 3.406 and 2.220 s at n17. The baseline n19 first
-answers took 7.8 ms, both sumchecks 7.0 ms, grinding 938 ms and path
-openings 13.5 ms. At n17 the two answer passes took
-3.8 ms, sumchecks 5.1 ms, grinding 105 ms, path openings 2.9 ms and
-zerocheck 57 ms. These costs did not justify a separate base-field
-sumcheck or caching whole domain trees. The prover still builds one
-tree per point block and shares it across all polynomials.
+Each entry shows one-worker / eight-worker milliseconds. The GPR tests
+used scalar integer arithmetic. Separate series have separate controls.
 
-### Kernel selection
+| Work | Existing | Candidate |
+|---|---:|---:|
+| Poseidon2, best of one and two GPR states with carry, mask or select | 76.34 / 132.27 | 87.12 / 144.32 |
+| 2²² forward DIF, GPR radix 2 | 36.77 / 68.71 | 51.27 / 90.11 |
+| 2²² forward DIF, GPR radix 4 | 36.77 / 68.71 | 45.38 / 78.02 |
+| 2²² inverse DIT, GPR radix 4 | 33.68 / 66.98 | 43.82 / 80.12 |
+| 2²² WHIR coset, GPR radix 4 | 41.88 / 77.94 | 50.55 / 86.76 |
+| BEEP evaluation at width 4,096, GPR radix 4 | 49.23 / 84.47 | 57.41 / 102.72 |
+| Same evaluation, packed radix 4 | 49.23 / 84.47 | 53.49 / 99.33 |
+| Same evaluation, scalar spectral products | 49.23 / 84.47 | 54.68 / 101.76 |
+| BEEP evaluation at width 128, GPR radix 4 | 20.50 / 31.48 | 22.66 / 36.52 |
 
-Scratch comparisons used identical inputs and checked equal outputs.
-The M4 Pro runs retained four-lane products in BEEP's transform-domain
-evaluation and four independent Horner accumulators in base-field WHIR.
-In two series of single-worker tests, evaluating 524,288 outputs at
-4,096-point blocks fell from 51.89 to 47.48 ms and from 47.50 to
-43.56 ms. Reducing 32 tables of 2^20 coefficients fell from 27.52
-to 21.79 ms and from 23.16 to 18.92 ms. The direct cutoff and batch
-size stayed at four levels and eight polynomials.
-
-For Poseidon2, the lazy scalar four-state routine led by 1–2% on one
-worker. At eight workers, twelve alternating comparisons split six
-wins each. Mean time per 524,288 four-state permutations was 364.884 ms
-lazy and 363.844 ms packed. The existing packed implementation stays.
+The tests covered widths 128 and 4,096 and coset sizes 2¹⁹ through
+2²². Packed radix 2, scalar coset scaling, packed spectral products
+and the existing middle product remain in use. Grinding keeps the
+four-lane search and benefits from the same S-box as Merkle hashing.
 
 ## On-chain execution
 

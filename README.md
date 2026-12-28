@@ -85,6 +85,16 @@ run_checked make -j 1 ci PYTHON="$py"
 run_checked make -j 1 osaka PYTHON="$py"
 ```
 
+On the 24 GB Mac, the guard stopped an eight-worker workspace test
+at 3.58 GiB during the second aggregate wiring check. The full suite
+passed with a sampled 2.89 GiB peak using the following settings.
+The prover benchmarks below use eight workers in fresh processes.
+
+```sh
+run_checked env STARKRYOSHKA_PROVER_THREADS=4 MallocLargeCache=0 \
+  make -j 1 ci PYTHON="$py"
+```
+
 The soundness package reads pinned Mathlib dependencies from
 `tarn/stage-b-vmless/soundness/.lake/packages`. Populate that cache
 once before working offline. The local BEEP definitions and certificates
@@ -99,43 +109,42 @@ hashes, changed proofs and cross-ID substitutions.
 
 ## Prover timings
 
-Release examples built from `2ca2306` and the current sources used
-eight private prover workers on a shared 24 GB M4 Pro. Each run started
-in a fresh directory and verified all generated layers. The forward
-pair ran the baseline first. The reverse pair ran the new binary first.
-Times are seconds, including registration and verification. CPU is the
-prover's user plus system time from `wait4`. Both runs in each pair
-used the same 3.5 GiB guard.
+Eight prover workers on a shared 24 GB M4 Pro, release builds, fresh
+output directories and a 3.5 GiB process-tree guard. Times are seconds.
+Wall time includes registration and verification. CPU is user plus
+system time from `wait4`. Forward runs put `0130278` first. Reverse runs
+put the new binary first. Both columns use ordinary `prove()`, including
+the fixed commitment inside SP1 n26. Case A starts from verified n20.
 
 | Workload | Order | Baseline wall | New wall | Baseline CPU | New CPU |
 |---|---|---:|---:|---:|---:|
-| ZisK n22 through n17 | Forward | 132.736 | 149.461 | 776.917 | 738.886 |
-| ZisK n22 through n17 | Reverse | 118.844 | 111.312 | 757.661 | 724.367 |
-| Case A from n20 input | Forward | 31.449 | 30.745 | 212.508 | 204.434 |
-| Case A from n20 input | Reverse | 31.441 | 29.850 | 208.727 | 200.415 |
-| SP1 v2 n26 through n17 | Forward only | 530.547 | 399.166 | 3,010.235 | 2,395.982 |
+| ZisK | Forward | 101.417 | 91.505 | 704.208 | 593.678 |
+| ZisK | Reverse | 117.107 | 104.201 | 756.395 | 618.181 |
+| Case A | Forward | 30.723 | 27.661 | 202.161 | 188.566 |
+| Case A | Reverse | 33.221 | 28.919 | 210.808 | 193.949 |
+| SP1 v2 | Forward | 555.895 | 273.757 | 2,431.707 | 1,892.832 |
+| SP1 v2 | Reverse | 369.577 | 362.397 | 2,360.517 | 2,004.350 |
 
-- **SP1** used 24.76% less wall time and 20.41% less CPU in one pair. n26 went from
-  392.874 to 284.315 s. Peak prover RSS rose from 2.411 to 3.120 GiB.
-  The maximum sampled process tree was 3.14 GiB. Allow another 2.67 GiB
-  of temporary disk space for n26.
-- **Case A** averaged 3.65% less wall time and 3.89% less CPU. These
-  measurements start with the verified n20 fixture and cover n19 and
-  n17. Peak prover RSS was 0.783 GiB.
-- **ZisK** averaged 4.65% less CPU and 3.65% more wall time. The wall
-  result changed sign with run order. Peak prover RSS went from
-  1.274 to 1.191 GiB. There is no consistent wall-time win here.
+- **ZisK** averaged 109.262 → 97.853 s, down 10.44% wall and 17.03% CPU.
+- **Case A** averaged 31.972 → 28.290 s, down 11.52% wall and 7.37% CPU.
+- **SP1** averaged 462.736 → 318.077 s, down 31.26% wall and 18.68% CPU.
+  Host load varied considerably. Wall savings were 50.75% forward and
+  1.94% reverse. Two pairs cannot establish a stable wall-time gain
+  of that magnitude.
 
-A separate Case A regeneration verified n26 in 246.292 s, n24 in
-31.583 s and n20 in 21.752 s. The n26 harness took 320.119 s including
-guest opening and registration, with 3.112 GiB peak prover RSS.
-All five final proofs matched `b2804d4` byte for byte. The three core
-proofs missing from that revision's fixtures were also compared against
-fresh outputs from a build of that revision.
+**Opt-in SP1 reuse** took 240.553 s including registration in a separate
+run adjacent to the 273.757 s strict run. The n26 proving calls alone
+took 153.616 s with reuse and 183.530 s without it. Peak prover RSS
+was 3.148 GiB with reuse and at most 3.017 GiB in the strict runs.
+Allow 2.67 GiB of temporary disk for n26. On Unix, set `TMPDIR` to
+disk-backed storage if the system temp directory uses memory.
 
-These small samples include shared-host scheduling noise. See the
-[stage breakdown](docs/architecture.md#cpu-measurements) for the
-individual layer timings and kernel comparisons.
+The separate leanVM n26 harness took 263.436 s including guest opening
+and registration, with 3.249 GiB peak RSS. All five final proofs matched
+`b2804d4` byte for byte. Production, Counter and Case A also matched the
+intermediate n19 proofs regenerated from that revision.
+See the [stage breakdown](docs/architecture.md#cpu-measurements) for
+the Case A prefix, SP1 registration, RSS and kernel comparisons.
 
 ## Reproduce proofs
 
@@ -156,6 +165,8 @@ run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   zisk "$run_dir/zisk" --reference crates/zisk-verifier/fixtures
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   sp1 "$run_dir/sp1" --reference crates/sp1-verifier/fixtures --stop-gib 3.46
+run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
+  sp1 "$run_dir/sp1-shared" --shared-fixed --reference crates/sp1-verifier/fixtures --stop-gib 3.46
 run_checked "$py" scripts/track_osaka.py \
   "$run_dir/zisk" "$run_dir/sp1" "$run_dir/case_a"
 ```

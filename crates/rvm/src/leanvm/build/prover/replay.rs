@@ -195,7 +195,13 @@ impl Replay {
             .collect();
         let mut failures = [0; 3];
         for r in scan {
-            let open = [&self.base[0], &self.base[1], &self.one, &self.two].map(|t| row(t, r));
+            let open = [
+                self.base[0].as_ref(),
+                self.base[1].as_ref(),
+                &self.one,
+                &self.two,
+            ]
+            .map(|t| row(t, r));
             if CaseA.evaluate(&mut Native, &open, rel) != Ef::ZERO {
                 let kind = if open[0][WIRE] == Ef::ONE && open[0][36..40].contains(&Ef::ONE) {
                     0

@@ -9,17 +9,17 @@ use crate::{
     air::Native,
     layout::COLS,
     poly::{eq_table, interpolate},
-    proof::prover::weights,
+    proof::{prover::weights, prover_arith::ProverArith},
 };
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_transcript::prover_pool;
-use starkryoshka_whir::{Committed, StagedSetup};
+use starkryoshka_whir::{Committed, SharedSetup, StagedSetup};
 
 /// The same base columns feed both late phases, zerocheck and the opening.
 pub struct BaseTables {
     /// Fixed wiring followed by main, in column-major order.
-    pub columns: [Vec<Fp>; 2],
+    pub columns: [Arc<Vec<Fp>>; 2],
     /// Number of rows before padding.
     pub rows: usize,
 }
@@ -61,6 +61,37 @@ pub trait Prover {
 pub fn fixed_commitment(air: &impl Air, fixed: &[Fp]) -> Result<Commitment> {
     let policy = air.schedule();
     prover_pool()?.install(|| commit(policy, fixed))
+}
+
+fn resident(schedule: super::Schedule) -> bool {
+    schedule.log_degree <= super::N22.log_degree
+        && schedule.log_degree.saturating_add(schedule.log_inv_rate) <= 26
+}
+
+/// Immutable public wiring for repeated proofs under one schedule.
+/// Large trees keep one anonymous scratch file until the handle is dropped.
+pub struct FixedCommitment(SharedSetup);
+
+impl FixedCommitment {
+    /// Register the fixed columns once, independently of any witness challenges.
+    ///
+    /// # Errors
+    /// Rejects malformed tables, invalid parameters or scratch I/O failures.
+    pub fn new(air: &impl Air, fixed: impl Into<Arc<Vec<Fp>>>) -> Result<Self> {
+        let schedule = air.schedule();
+        let table = fixed.into();
+        prover_pool()?.install(|| {
+            SharedSetup::new(schedule, table, !resident(schedule))
+                .map(Self)
+                .map_err(|_| RvmError::Whir)
+        })
+    }
+
+    /// The same root and first coefficient as [`fixed_commitment`].
+    #[must_use]
+    pub fn commitment(&self) -> Commitment {
+        (self.0.staged().root(), self.0.table()[0])
+    }
 }
 
 // Inside run, keep every commitment on the caller's selected pool.
@@ -168,7 +199,7 @@ fn zerocheck(
                             step.as_flattened(),
                         );
                     }
-                    *v += weight * air.evaluate(&mut Native, &at, relation);
+                    *v += weight * air.evaluate(&mut ProverArith, &at, relation);
                 }
                 sums
             })
@@ -212,7 +243,7 @@ fn attach<'a>(
     keep: bool,
 ) -> Result<Committed<'a, StageA>> {
     if keep {
-        setup.attach_witness(witness)
+        setup.attach_stage_a(witness)
     } else {
         setup.attach_spilled(witness)
     }
@@ -257,14 +288,43 @@ pub fn prove(
     public: PublicInputs,
     witness: &(impl Prover + Sync),
 ) -> Result<Vec<u8>> {
+    prove_inner(air, key, public, witness, None)
+}
+
+/// As [`prove`], reusing public wiring from registration.
+///
+/// # Errors
+/// Also rejects a different schedule, fixed table, root or first coefficient.
+pub fn prove_with_fixed(
+    air: &(impl Air + Sync),
+    key: &Key,
+    public: PublicInputs,
+    witness: &(impl Prover + Sync),
+    fixed: &FixedCommitment,
+) -> Result<Vec<u8>> {
+    prove_inner(air, key, public, witness, Some(fixed))
+}
+
+fn prove_inner(
+    air: &(impl Air + Sync),
+    key: &Key,
+    public: PublicInputs,
+    witness: &(impl Prover + Sync),
+    fixed: Option<&FixedCommitment>,
+) -> Result<Vec<u8>> {
     prover_pool()?.install(|| {
-        let schedule = air.schedule();
-        let keep = schedule.log_degree <= super::N22.log_degree
-            && schedule.log_degree.saturating_add(schedule.log_inv_rate) <= 26;
-        run(air, key, public, witness, keep, |t, early| {
-            let q = witness.quotient(early)?;
-            Ok((bind_quotient(t, &q)?, q))
-        })
+        run(
+            air,
+            key,
+            public,
+            witness,
+            resident(air.schedule()),
+            fixed,
+            |t, early| {
+                let q = witness.quotient(early)?;
+                Ok((bind_quotient(t, &q)?, q))
+            },
+        )
     })
 }
 
@@ -274,14 +334,24 @@ pub(super) fn run(
     public: PublicInputs,
     witness: &impl Prover,
     keep: bool,
+    shared: Option<&FixedCommitment>,
     quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
 ) -> Result<Vec<u8>> {
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
-    let base = witness.base()?;
+    let mut base = witness.base()?;
+    let setup = if let Some(handle) = shared {
+        if handle.0.params() != policy || &base.columns[0] != handle.0.table() {
+            return Err(RvmError::Statement);
+        }
+        // Release the compiler's duplicate 512 MiB before building the late tables.
+        base.columns[0] = Arc::clone(handle.0.table());
+        handle.0.staged()
+    } else {
+        Committed::<StageA>::commit_setup(policy, &base.columns[0]).map_err(|_| RvmError::Whir)?
+    };
     let [fixed, values] = &base.columns;
-    let setup = Committed::<StageA>::commit_setup(policy, fixed).map_err(|_| RvmError::Whir)?;
     if (setup.root(), fixed[0]) != key.fixed {
         return Err(RvmError::Statement);
     }

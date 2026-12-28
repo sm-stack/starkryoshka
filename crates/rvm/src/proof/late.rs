@@ -13,7 +13,7 @@ use starkryoshka_transcript::poseidon2::encode;
 #[cfg(feature = "prover")]
 mod prover;
 #[cfg(feature = "prover")]
-pub use prover::{BaseTables, Prover, fixed_commitment, prove};
+pub use prover::{BaseTables, FixedCommitment, Prover, fixed_commitment, prove, prove_with_fixed};
 #[cfg(all(test, feature = "prover"))]
 mod tests;
 

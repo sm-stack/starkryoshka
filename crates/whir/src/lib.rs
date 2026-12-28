@@ -15,7 +15,7 @@ mod verifier;
 pub use mode::sample_zk_mask;
 pub use mode::{BlindingError, WrapMode, ZkBlindingBudget, validate_zk_dof};
 #[cfg(feature = "prover")]
-pub use prover::{Committed, StagedSetup, Tensor, evaluate};
+pub use prover::{Committed, SharedSetup, StagedSetup, Tensor, evaluate};
 pub use suite::StageA;
 pub use verifier::{WhirVerifier, algebraic_inner};
 
@@ -37,7 +37,7 @@ const SETUP: u8 = 128;
 
 /// Public schedule. Use generated values for production. Structural checks
 /// cannot certify a custom schedule's soundness.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct WhirParams<'a> {
     /// Logarithm of the logical input table length.
     pub log_degree: u32,

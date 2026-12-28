@@ -22,7 +22,7 @@ pub(super) const HEIGHT: usize = 1 << 20;
 const SIZE: usize = 64 * HEIGHT;
 
 type Columns = Vec<Fp>;
-type Base = [Columns; 2];
+type Base = [alloc::sync::Arc<Columns>; 2];
 
 /// Index in the first lookup bus. Zero is reserved for the carry range.
 /// The address is the emitting row and slot plus one.
@@ -360,6 +360,6 @@ impl Execution {
             }
         }
         b.hashes(self, &sources)?;
-        Ok(([b.fixed, b.main], b.next))
+        Ok(([b.fixed.into(), b.main.into()], b.next))
     }
 }

@@ -245,10 +245,11 @@ impl Tree {
 
 #[cfg(feature = "prover")]
 /// Host tree stored in ascending level order from leaves to root.
+#[derive(Clone)]
 pub struct Poseidon2Merkle4 {
     root: Digest,
     leaves: u64,
-    levels: Levels,
+    levels: std::sync::Arc<Levels>,
 }
 
 #[cfg(feature = "prover")]
@@ -323,19 +324,19 @@ impl Poseidon2Merkle4 {
         Ok(Self {
             root,
             leaves: 1 << bits,
-            levels: Levels::Resident(levels),
+            levels: Levels::Resident(levels).into(),
         })
     }
 
     /// Move the authentication levels to an anonymous file owned by this tree.
-    /// The root stays resident. No file is shared between proofs or reopened by name.
+    /// The root stays resident. Clones share immutable levels, never reopened by name.
     ///
     /// # Errors
     /// Returns an error on creation, write or flush failure.
     pub fn spill(&mut self) -> Result<()> {
         use starkryoshka_transcript::poseidon2::encode;
         use std::io::{BufWriter, Write};
-        let Levels::Resident(levels) = &self.levels else {
+        let Levels::Resident(levels) = self.levels.as_ref() else {
             return Ok(());
         };
         let file = tempfile::tempfile().map_err(|_| Error::ScratchIo)?;
@@ -348,7 +349,7 @@ impl Poseidon2Merkle4 {
             }
         }
         let file = writer.into_inner().map_err(|_| Error::ScratchIo)?;
-        self.levels = Levels::Spilled(std::sync::Mutex::new(file));
+        self.levels = Levels::Spilled(std::sync::Mutex::new(file)).into();
         Ok(())
     }
 
@@ -426,22 +427,27 @@ mod tests {
             verifier.verify(indices, &payloads, path, &mut [Scratch::default(); 5])
         };
         check(&ids, &siblings)?;
+        let resident = tree.clone();
         tree.spill()?;
-        assert_eq!(tree.root(), verifier.root);
-        assert_eq!(tree.open(&ids)?, siblings);
+        let spilled = tree.clone();
+        drop(tree);
+        assert_eq!(spilled.root(), verifier.root);
+        assert_eq!(spilled.open(&ids)?, siblings);
+        assert_eq!(resident.open(&ids)?, siblings);
         // Re-open a different path, including the very first sibling.
-        let single = tree.open(&[1])?;
+        let single = spilled.open(&[1])?;
         verifier.verify(&[1], &[&values[1]], &single, &mut [Scratch::default(); 1])?;
-        if let Levels::Spilled(file) = &tree.levels {
+        if let Levels::Spilled(file) = spilled.levels.as_ref() {
             file.lock()
                 .map_err(|_| Error::ScratchIo)?
                 .set_len(1)
                 .map_err(|_| Error::ScratchIo)?;
         }
-        assert_eq!(tree.open(&ids), Err(Error::ScratchIo));
+        assert_eq!(spilled.open(&ids), Err(Error::ScratchIo));
+        assert_eq!(resident.open(&ids)?, siblings);
         for invalid in [[0, 1, 1, 4, 63], [0, 3, 1, 4, 63]] {
             assert_eq!(check(&invalid, &siblings), Err(Error::InvalidOrder));
-            assert_eq!(tree.open(&invalid), Err(Error::InvalidOrder));
+            assert_eq!(spilled.open(&invalid), Err(Error::InvalidOrder));
         }
         assert_eq!(check(&ids, &siblings[1..]), Err(Error::MissingSibling));
         siblings[0][1] += Fp::ONE;

@@ -85,7 +85,7 @@ impl Prover for Test {
     fn base(&self) -> Result<BaseTables> {
         let table = pack(|i| Ef::from_u64(i as u64));
         Ok(BaseTables {
-            columns: [table.clone(), table],
+            columns: [table.clone().into(), table.into()],
             rows: ROWS,
         })
     }
@@ -120,22 +120,79 @@ fn fixture(air: &Test) -> Result<(Key, PublicInputs)> {
 fn worker_counts_and_tree_reuse_preserve_four_table_proof() -> Result<()> {
     let air = Test([23]);
     let (key, public) = fixture(&air)?;
-    let make = |workers, keep| {
+    let [fixed, _] = air.base()?.columns;
+    let handle = FixedCommitment::new(&air, fixed)?;
+    assert_eq!(handle.commitment(), key.fixed);
+    let make = |workers, keep, shared| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .map_err(|_| RvmError::Transcript)?
             .install(|| {
-                prover::run(&air, &key, public, &air, keep, |t, early| {
+                prover::run(&air, &key, public, &air, keep, shared, |t, early| {
                     let q = air.quotient(early)?;
                     Ok((bind_quotient(t, &q)?, q))
                 })
             })
     };
-    let proof = make(1, false)?;
-    assert_eq!(proof, make(4, false)?);
-    assert_eq!(proof, make(4, true)?);
+    let proof = make(1, false, None)?;
+    assert_eq!(proof, make(4, false, None)?);
+    assert_eq!(proof, make(4, true, None)?);
+    assert_eq!(proof, make(1, false, Some(&handle))?);
+    assert_eq!(proof, make(8, true, Some(&handle))?);
+    assert_eq!(proof, prove_with_fixed(&air, &key, public, &air, &handle)?);
     verify(&air, &key, public, &proof)
+}
+
+#[test]
+fn reuse_checks_schedule_every_coefficient_and_both_key_fields() -> Result<()> {
+    let air = Test([23]);
+    let (key, public) = fixture(&air)?;
+    let [fixed, _] = air.base()?.columns;
+    let handle = FixedCommitment::new(&air, fixed)?;
+    let mut root = key.fixed.0;
+    root[1] += Fp::ONE;
+    for fixed in [(root, key.fixed.1), (key.fixed.0, key.fixed.1 + Fp::ONE)] {
+        let key = Key { fixed, ..key };
+        let public = PublicInputs {
+            program_vkey: key.vk(&air)?,
+            ..public
+        };
+        assert_eq!(
+            prove_with_fixed(&air, &key, public, &air, &handle),
+            Err(RvmError::Statement)
+        );
+    }
+    let mut changed = pack(|i| Ef::from_u64(i as u64));
+    changed[COLS * ROWS - 1] += Fp::ONE;
+    let other = FixedCommitment::new(&air, changed)?;
+    let key = Key {
+        fixed: other.commitment(),
+        ..key
+    };
+    let public = PublicInputs {
+        program_vkey: key.vk(&air)?,
+        ..public
+    };
+    assert_eq!(
+        prove_with_fixed(&air, &key, public, &air, &other),
+        Err(RvmError::Statement)
+    );
+
+    let key = Key {
+        fixed: handle.commitment(),
+        ..key
+    };
+    let different_schedule = Test([26]);
+    let public = PublicInputs {
+        program_vkey: key.vk(&different_schedule)?,
+        ..public
+    };
+    assert_eq!(
+        prove_with_fixed(&different_schedule, &key, public, &air, &handle),
+        Err(RvmError::Statement)
+    );
+    Ok(())
 }
 
 #[test]
@@ -204,7 +261,7 @@ fn point_before_quotient_is_rejected() -> Result<()> {
     let (key, public) = fixture(&air)?;
     // Under reversed timing Q_m = rho + x - z satisfies the sampled
     // equality. The rest of this proof, including both openings, is genuine.
-    let bad = prover::run(&air, &key, public, &air, false, |t, early| {
+    let bad = prover::run(&air, &key, public, &air, false, None, |t, early| {
         let point = challenges(t, b"point")?;
         let mut q = air.quotient(early)?;
         q[0] -= point[0];

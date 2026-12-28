@@ -1,11 +1,12 @@
 //! Host-side WHIR commitments and compact proof writer.
+use super::StageA;
 use super::{
     Backend, Claim, Coins, Ef, Error, Fp, LinearClaim, Proof, Queries, Result, SETUP, Statement,
     WhirParams, base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask,
     sumcheck, tree_id,
 };
 use rayon::prelude::*;
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 /// Below this many elements, threads cost more than they save.
 const SERIAL: usize = 1 << 13;
@@ -540,23 +541,7 @@ impl<'a, H: Backend> StagedSetup<'a, H> {
         if witness.len() != 1 << self.params.log_degree {
             return Err(Error::Params);
         }
-        let storage = self.setup.storage;
-        // In Stage A the payload, not the leaf index, determines the hash.
-        // ZisK's second bus is identically zero: every transformed row is
-        // zero too. Hash one group and repeat it in the pruned tree.
-        let witness =
-            if matches!(storage, Storage::Pruned4) && witness.iter().all(|&v| v == Fp::ZERO) {
-                let width = 1 << self.params.k(0);
-                let leaf = H::leaf(0, 0, &witness[..width])?;
-                let count = (1usize << self.params.domain(0)) / width / 4;
-                Oracle {
-                    table: Cow::Borrowed(witness),
-                    tree: H::build(0, vec![H::parent4([leaf; 4])?; count])?,
-                    storage,
-                }
-            } else {
-                Oracle::new(self.params, 0, 0, witness, storage)?
-            };
+        let witness = Oracle::new(self.params, 0, 0, witness, self.setup.storage)?;
         Ok(Committed {
             params: self.params,
             witness,
@@ -565,7 +550,90 @@ impl<'a, H: Backend> StagedSetup<'a, H> {
     }
 }
 
-impl<'a> StagedSetup<'a, super::StageA> {
+/// Reusable public Stage A wiring. The coefficients and their authentication
+/// levels are immutable. Witness tables and opening transcripts are never shared.
+pub struct SharedSetup {
+    params: WhirParams<'static>,
+    table: Arc<Vec<Fp>>,
+    tree: <StageA as Backend>::Tree,
+    storage: Storage,
+}
+
+impl SharedSetup {
+    /// Commit a public, unmasked setup table, optionally spilling its levels once.
+    ///
+    /// # Errors
+    /// Rejects invalid schedules, table dimensions and scratch I/O failures.
+    pub fn new(params: WhirParams<'static>, table: Arc<Vec<Fp>>, spill: bool) -> Result<Self> {
+        let staged = Committed::<StageA>::commit_setup(params, &table)?;
+        let Oracle {
+            mut tree, storage, ..
+        } = staged.setup;
+        if spill {
+            tree.spill()?;
+        }
+        Ok(Self {
+            params,
+            table,
+            tree,
+            storage,
+        })
+    }
+
+    /// Schedule bound to these coefficients.
+    #[must_use]
+    pub fn params(&self) -> WhirParams<'static> {
+        self.params
+    }
+
+    /// Original coefficients for comparison with the witness compiler's output.
+    #[must_use]
+    pub fn table(&self) -> &Arc<Vec<Fp>> {
+        &self.table
+    }
+
+    /// Borrow the registered coefficients for one fresh dual commitment.
+    #[must_use]
+    pub fn staged(&self) -> StagedSetup<'_, StageA> {
+        StagedSetup {
+            params: self.params,
+            setup: Oracle {
+                table: Cow::Borrowed(&self.table),
+                tree: self.tree.clone(),
+                storage: self.storage,
+            },
+        }
+    }
+}
+
+impl<'a> StagedSetup<'a, StageA> {
+    /// Attach a Stage A witness. Only this backend hashes the payload
+    /// independently of the index, so an all-zero transform can repeat a leaf.
+    ///
+    /// # Errors
+    /// Rejects invalid dimensions and tree construction failures.
+    pub fn attach_stage_a(self, witness: &'a [Fp]) -> Result<Committed<'a, StageA>> {
+        if witness.len() != 1 << self.params.log_degree
+            || !matches!(self.setup.storage, Storage::Pruned4)
+            || !witness.iter().all(|&v| v == Fp::ZERO)
+        {
+            return self.attach_witness(witness);
+        }
+        let width = 1 << self.params.k(0);
+        let leaf = StageA::leaf(0, 0, &witness[..width])?;
+        let count = (1usize << self.params.domain(0)) / width / 4;
+        let witness = Oracle {
+            table: Cow::Borrowed(witness),
+            tree: StageA::build(0, vec![StageA::parent4([leaf; 4])?; count])?,
+            storage: self.setup.storage,
+        };
+        Ok(Committed {
+            params: self.params,
+            witness,
+            setup: Some(self.setup),
+        })
+    }
+
     /// As [`Self::attach_witness`], spilling each tree before building the next.
     /// Both tables remain borrowed for sumcheck and recomputation of queried rows.
     ///
@@ -573,7 +641,7 @@ impl<'a> StagedSetup<'a, super::StageA> {
     /// Rejects malformed commitments and propagates temporary file failures.
     pub fn attach_spilled(mut self, witness: &'a [Fp]) -> Result<Committed<'a, super::StageA>> {
         self.setup.tree.spill()?;
-        let mut pair = self.attach_witness(witness)?;
+        let mut pair = self.attach_stage_a(witness)?;
         pair.witness.tree.spill()?;
         Ok(pair)
     }
@@ -1322,7 +1390,7 @@ fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
     let mut zero = vec![Fp::ZERO; n];
     for last in [Fp::ZERO, Fp::ONE] {
         zero[n - 1] = last;
-        let pair = Committed::<StageA>::commit_setup(params, &main_table)?.attach_witness(&zero)?;
+        let pair = Committed::<StageA>::commit_setup(params, &main_table)?.attach_stage_a(&zero)?;
         let reference = dense::<StageA, _>(params, 0, &zero)?;
         assert_eq!(pair.roots().0, reference.root());
     }

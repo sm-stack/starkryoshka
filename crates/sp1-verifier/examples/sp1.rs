@@ -44,19 +44,59 @@ fn layer(
     Ok(proof)
 }
 
-fn main() -> Result<()> {
-    println!("prover workers {}", prover_threads());
-    let out = std::env::args_os().nth(1).ok_or("output directory")?;
-    let dir = Path::new(&out);
-    fs::create_dir_all(dir)?;
-    let execution = Execution::new(PROGRAM, include_bytes!("../fixtures/shrink.words"))?;
-    println!("AIR rows {}", execution.rows());
-    let key = Execution::registration(PROGRAM)?;
+fn register(shared: bool) -> Result<(late::Key, Option<late::FixedCommitment>)> {
+    let start = Instant::now();
+    let (key, fixed) = if shared {
+        let (key, handle) = Execution::registration_with_fixed(PROGRAM)?;
+        (key, Some(handle))
+    } else {
+        (Execution::registration(PROGRAM)?, None)
+    };
+    println!("registration {:?} shared {shared}", start.elapsed());
     println!(
         "fixed {} first {}",
         hex(&encode(key.fixed.0))?,
         key.fixed.1.as_u64()
     );
+    Ok((key, fixed))
+}
+
+fn prove_n26(
+    dir: &Path,
+    execution: &Execution<'_>,
+    key: &late::Key,
+    public: PublicInputs,
+    fixed: Option<&late::FixedCommitment>,
+) -> Result<Vec<u8>> {
+    layer(
+        &dir.join("sp1.n26"),
+        || {
+            let start = Instant::now();
+            let bytes = match fixed {
+                Some(handle) => late::prove_with_fixed(&Shrink, key, public, execution, handle)?,
+                None => late::prove(&Shrink, key, public, execution)?,
+            };
+            println!("n26 prove only {:?}", start.elapsed());
+            Ok(bytes)
+        },
+        |p| Ok(late::verify(&Shrink, key, public, p)?),
+    )
+}
+
+fn main() -> Result<()> {
+    println!("prover workers {}", prover_threads());
+    let mut args = std::env::args_os().skip(1);
+    let out = args.next().ok_or("output directory")?;
+    let shared = match args.next() {
+        None => false,
+        Some(arg) if arg == "--shared-fixed" && args.next().is_none() => true,
+        _ => return Err("usage: sp1 OUTPUT [--shared-fixed]".into()),
+    };
+    let dir = Path::new(&out);
+    fs::create_dir_all(dir)?;
+    let execution = Execution::new(PROGRAM, include_bytes!("../fixtures/shrink.words"))?;
+    println!("AIR rows {}", execution.rows());
+    let (key, fixed) = register(shared)?;
     let public = PublicInputs {
         zkvm_id: ZkVmId::Sp1,
         program_vkey: key.vk(&Shrink)?,
@@ -82,11 +122,8 @@ fn main() -> Result<()> {
         bridge_key.program,
         shrink_key.program,
     ];
-    let proof = layer(
-        &dir.join("sp1.n26"),
-        || Ok(late::prove(&Shrink, &key, public, &execution)?),
-        |p| Ok(late::verify(&Shrink, &key, public, p)?),
-    )?;
+    let proof = prove_n26(dir, &execution, &key, public, fixed.as_ref())?;
+    drop(fixed);
     let (bound, circuit) = bridge(&Shrink, &key, public, Some(&proof))?;
     assert_eq!(statement, bound);
     let bridge_machine = complete(Policy::ADAPTER_N24, circuit)?;

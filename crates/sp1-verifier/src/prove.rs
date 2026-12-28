@@ -70,11 +70,28 @@ impl<'a> Execution<'a> {
     /// Refuses invalid keys and unsupported shapes.
     pub fn registration(guest: [u32; 8]) -> Result<late::Key, RvmError> {
         let [fixed, _, _] = tables(guest, &[], true, [true, false, false])?;
-        Ok(late::Key {
+        Ok(Self::key(guest, late::fixed_commitment(&Shrink, &fixed)?))
+    }
+
+    /// Register the same proof-independent program and retain its public
+    /// commitment for [`late::prove_with_fixed`].
+    ///
+    /// # Errors
+    /// Refuses invalid keys, unsupported shapes or scratch I/O failures.
+    pub fn registration_with_fixed(
+        guest: [u32; 8],
+    ) -> Result<(late::Key, late::FixedCommitment), RvmError> {
+        let [fixed, _, _] = tables(guest, &[], true, [true, false, false])?;
+        let handle = late::FixedCommitment::new(&Shrink, fixed)?;
+        Ok((Self::key(guest, handle.commitment()), handle))
+    }
+
+    fn key(guest: [u32; 8], fixed: late::Commitment) -> late::Key {
+        late::Key {
             bytecode: digest(guest),
             iv: encode(digest(VK)),
-            fixed: late::fixed_commitment(&Shrink, &fixed)?,
-        })
+            fixed,
+        }
     }
 }
 
@@ -327,7 +344,7 @@ impl Prover for Execution<'_> {
     fn base(&self) -> Result<late::BaseTables, RvmError> {
         let [fixed, main, _] = tables(self.guest, self.proof, false, [true, true, false])?;
         Ok(late::BaseTables {
-            columns: [fixed, main],
+            columns: [fixed.into(), main.into()],
             rows: self.rows,
         })
     }

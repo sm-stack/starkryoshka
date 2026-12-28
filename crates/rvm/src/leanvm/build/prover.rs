@@ -245,7 +245,7 @@ impl Execution {
         let one = self.first_with(&base, count, &relation.point)?;
         let two = Self::second_with(&base, count, &relation.point, &one, &relation.bus)?;
         for r in 0..HEIGHT {
-            let open = [&base[0], &base[1], &one, &two].map(|t| row(t, r));
+            let open = [base[0].as_ref(), base[1].as_ref(), &one, &two].map(|t| row(t, r));
             if CaseA.evaluate(&mut Native, &open, relation) != Ef::ZERO {
                 return Ok(Some(r));
             }
