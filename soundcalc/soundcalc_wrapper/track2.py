@@ -10,9 +10,9 @@ from .profiles import LIMIT, Profile, analyze
 from .whir_jbr import ExplicitBounds
 
 N26 = Profile(
-    log_degree=26, log_inv_rate=4, explicit_m=6,
+    log_degree=26, log_inv_rate=2, explicit_m=15,
     folding_factors=[4, 4, 4, 4, 4], domain_shrink=[2, 2, 2, 2, 1],
-    num_queries=[58, 39, 30, 24, 21], grinding_bits_queries=[24, 24, 22, 20, 20],
+    num_queries=[128, 62, 41, 31, 25], grinding_bits_queries=[16] * 5,
     hash_size_bits=256, insecure_test_only=False,
 )
 # (remaining variables, log inverse rate, folds, draws, work).
@@ -110,7 +110,7 @@ def prefix():
         raise ValueError("leanVM link below I-4 admission threshold")
     return {
         "leanVM AIR n26 including bytecode opening": link,
-        "bridge n24": rvm.analyze_rvm_layer(rvm.STEP1_ADAPTER_N24).union,
+        "bridge n22": rvm.analyze_rvm_layer(rvm.BRIDGE_N22).union,
         "shrink n20": rvm.analyze_rvm_layer(rvm.SHRINK_N20).union,
     }
 

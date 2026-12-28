@@ -348,6 +348,27 @@ fn gkr_ends_at_the_leaves() {
 }
 
 #[test]
+fn short_indices_use_constrained_low_digits() {
+    let mut c = sample();
+    for value in [
+        0,
+        0x3fff,
+        0x4000,
+        0xffff,
+        0x1_1234,
+        starkryoshka_field::MODULUS - 2,
+    ] {
+        let input = c.base(Fp::from_u64(value));
+        let index = c.index(input, 7);
+        let expected = c.base(Fp::from_u64(value & 0x3fff));
+        assert_eq!(c.get(index), c.get(expected));
+        c.equal(index, expected);
+    }
+    let f = some(c.finish(10));
+    assert_eq!(failing_rows(&f.trace(), statement()), []);
+}
+
+#[test]
 fn padding_changes_only_the_layout() {
     let mut l = finished().layout;
     for (size, more) in [
@@ -373,6 +394,18 @@ fn padding_changes_only_the_layout() {
     let f = some(sample().finish_as(&l));
     assert_eq!(f.layout, l);
     assert_eq!(failing_rows(&f.trace(), statement()), []);
+
+    // Four base chains of 16 leave the same 176 permutations for the
+    // extension fold as in SHRINK_N20. Its extra blocks need real cells.
+    let mut long = l;
+    long.row_log += 1;
+    long.chain = finished().layout.chain + 4 * 16 + 176;
+    assert!(long.is_valid());
+    assert!(sample().finish_as(&long).is_none());
+    long.memory += 41;
+    let padded = some(sample().finish_as(&long));
+    assert_eq!(failing_rows(&padded.trace(), statement()), []);
+
     // A layout that is too small, or without room for the chains, is refused.
     for shrink in [
         |l: &mut Layout| l.chain = 0,
@@ -1374,7 +1407,7 @@ fn transcript_cost_is_exact() {
     assert_eq!(native, transcript_permutations(key.policy) as u64);
     // `soundcalc/tests/test_rvm.py` pins the same counts.
     for (policy, count) in [
-        (Policy::ADAPTER_N24, 254),
+        (Policy::BRIDGE_N22, 202),
         (Policy::SHRINK_N20, 199),
         (Policy::CORE_SHRINK_N19, 321),
     ] {
@@ -1384,12 +1417,12 @@ fn transcript_cost_is_exact() {
 
 /// The test program on the adapter machine.
 fn adapter() -> Finished {
-    some(sample().finish(Policy::ADAPTER_N24.row_log()))
+    some(sample().finish(Policy::BRIDGE_N22.row_log()))
 }
 fn adapter_key() -> Key {
     let f = adapter();
     Key {
-        policy: Policy::ADAPTER_N24,
+        policy: Policy::BRIDGE_N22,
         ..insecure_key(&f)
     }
 }
@@ -1415,7 +1448,7 @@ fn core_shrink_machine_is_fixed() {
     // Occupied rows, before the padding of the first.
     let mut blank = ProofReader::blank();
     let (_, circuit) = ok(shrink(&adapter_key(), statement(), &mut blank));
-    assert_eq!(some(circuit.finish(14)).layout.used_rows(), 14_125);
+    assert_eq!(some(circuit.finish(14)).layout.used_rows(), 13_398);
     assert_eq!(Layout::SHRINK_N20.used_rows(), 16_373);
     assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 8_083);
 }
@@ -1451,14 +1484,14 @@ fn freeze_manifest_v1() {
     );
 }
 
-/// Production proofs of the chain `n24 -> n20 -> n19`. Regenerate them with
+/// Production proofs of the chain `n22 -> n20 -> n19`. Regenerate them with
 /// `cargo test --release -p starkryoshka-rvm --all-features -- --ignored`.
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join(name)
 }
-const FIXTURES: [&str; 3] = ["adapter_n24.bin", "shrink_n20.bin", "core_n19.bin"];
+const FIXTURES: [&str; 3] = ["adapter_n22.bin", "shrink_n20.bin", "core_n19.bin"];
 
 fn timed_proof(key: &Key, public: PublicInputs, trace: &Trace) -> Vec<u8> {
     let start = std::time::Instant::now();
@@ -1612,7 +1645,7 @@ fn measure_schedules() {
             num_ood_samples: leak(&vec![1; rounds - 1]),
             ..ok(Policy::SHRINK_N20.schedule())
         };
-        let layout = if n == 24 {
+        let layout = if n == 22 {
             adapter().layout
         } else {
             Layout::SHRINK_N20
@@ -1806,7 +1839,7 @@ mod dedicated {
     /// unchanged core machine.
     #[test]
     fn a_dedicated_air_shrinks_onto_the_fixed_machines() {
-        let inner = key(Policy::ADAPTER_N24);
+        let inner = key(Policy::BRIDGE_N22);
         let shrunk = ok(shrink_key(Policy::SHRINK_N20, &inner));
         assert_eq!(shrunk.layout, Layout::SHRINK_N20);
         assert_ne!(
@@ -1820,9 +1853,13 @@ mod dedicated {
             Ok(Key::CORE_SHRINK)
         );
         let blank = &mut ProofReader::blank();
-        let (_, circuit) = ok(shrink(&inner, statement(0, 1 << 18), blank));
+        let (_, circuit) = ok(shrink(
+            &inner,
+            statement(0, 1 << Policy::BRIDGE_N22.row_log()),
+            blank,
+        ));
         let used = some(circuit.finish(14)).layout.used_rows();
-        super::std::println!("dedicated n24 verifier: {used} of 16,384 rows");
+        super::std::println!("dedicated n22 verifier: {used} of 16,384 rows");
         assert!(used <= Layout::SHRINK_N20.used_rows());
     }
 
@@ -1833,15 +1870,15 @@ mod dedicated {
     fn a_dedicated_air_bridges_through_a_generic_adapter() {
         use crate::registry::{Registry, chain_vkey, step};
         use starkryoshka_adapter_common::ZkVmId;
-        let inner = key(Policy::ADAPTER_N24);
-        let bridge = ok(shrink_key(Policy::ADAPTER_N24, &inner));
+        let inner = key(Policy::BRIDGE_N22);
+        let bridge = ok(shrink_key(Policy::BRIDGE_N22, &inner));
         let shrunk = ok(shrink_key(Policy::SHRINK_N20, &bridge));
         assert_eq!(shrunk.layout, Layout::SHRINK_N20);
         assert_eq!(
             shrink_key(Policy::CORE_SHRINK_N19, &shrunk),
             Ok(Key::CORE_SHRINK)
         );
-        let public = statement(5, 1 << 18);
+        let public = statement(5, 1 << Policy::BRIDGE_N22.row_log());
         let mut outer = public;
         for program in [inner.program, bridge.program, shrunk.program] {
             assert_eq!(step(&program, &outer.program_vkey), {
@@ -1904,13 +1941,15 @@ fn registry_vectors_match_the_solidity_fixture() {
     let counter_shrink = ok(shrink_key(
         Policy::SHRINK_N20,
         &Key {
-            policy: Policy::ADAPTER_N24,
-            layout: crate::example::Counter { row_log: 18 },
+            policy: Policy::BRIDGE_N22,
+            layout: crate::example::Counter {
+                row_log: Policy::BRIDGE_N22.row_log(),
+            },
             program: counter,
         },
     ))
     .program;
-    let counter_vk = crate::example::statement(5, 1 << 18).program_vkey;
+    let counter_vk = crate::example::statement(5, 1 << Policy::BRIDGE_N22.row_log()).program_vkey;
     let v_counter = chain_vkey(&[counter, counter_shrink], &counter_vk);
     let statement = ok(std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

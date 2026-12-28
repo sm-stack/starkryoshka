@@ -68,15 +68,15 @@ fn main() -> Result<()> {
         public_values_hash: execution.hash(),
     };
     let (statement, blank) = bridge(&Vadcop, &key, public, None)?;
-    let layout = blank.required_layout(18);
+    let layout = blank.required_layout(Policy::BRIDGE_N22.row_log());
     println!(
         "bridge rows {} cells {}",
         layout.used_rows(),
         layout.memory * 16
     );
-    let trusted = complete(Policy::ADAPTER_N24, blank)?;
+    let trusted = complete(Policy::BRIDGE_N22, blank)?;
     let bridge_key = Key {
-        policy: Policy::ADAPTER_N24,
+        policy: Policy::BRIDGE_N22,
         layout: trusted.layout,
         program: trusted.program_digest(),
     };
@@ -94,10 +94,10 @@ fn main() -> Result<()> {
     )?;
     let (bound, circuit) = bridge(&Vadcop, &key, public, Some(&proof))?;
     assert_eq!(statement, bound);
-    let bridge_machine = complete(Policy::ADAPTER_N24, circuit)?;
+    let bridge_machine = complete(Policy::BRIDGE_N22, circuit)?;
     assert_eq!(bridge_machine.program_digest(), bridge_key.program);
     let proof = layer(
-        &dir.join("zisk.n24"),
+        &dir.join("zisk.bridge.n22"),
         || Ok(rvm::prove(&bridge_key, statement, &bridge_machine.trace())?),
         |p| Ok(rvm::verify(&bridge_key, statement, p)?),
     )?;
@@ -129,7 +129,7 @@ fn main() -> Result<()> {
             Ok(())
         },
     )?;
-    assert!(proof.len() < 40_000);
+    assert!(proof.len() <= 39_424);
     let [a, b, c] = chain.map(encode);
     let json = format!(
         "{{\n  \"programs\": [\"{}\", \"{}\", \"{}\"],\n  \"vk\": \"{}\",\n  \"pvh\": \"{}\",\n  \"v\": \"{}\",\n  \"wiring\": \"{}\",\n  \"first\": {}\n}}\n",

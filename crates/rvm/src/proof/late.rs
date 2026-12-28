@@ -3,8 +3,7 @@
 //! The existing one- and two-table transcripts do not enter this module.
 use super::{
     Coins, DEGREE, Digest, Ef, Fp, MAIN_OPENINGS, PublicInputs, Reader, Result, RvmError, StageA,
-    StageATranscript, WhirParams, WhirVerifier, WrapMode, challenges, functional, horner,
-    sumcheck_round,
+    StageATranscript, WhirParams, WhirVerifier, challenges, functional, horner, sumcheck_round,
 };
 use crate::air::{Arith, Native};
 use starkryoshka_adapter_common::ZkVmId;
@@ -27,33 +26,7 @@ pub type Commitment = (Digest, Fp);
 /// Commitment and opening parameters chosen by a dedicated AIR.
 pub type Schedule = WhirParams<'static>;
 
-/// Track 3 n22 profile for both dual openings.
-pub const N22: Schedule = WhirParams {
-    log_degree: 22,
-    folding_factors: &[4; 4],
-    domain_shrink: &[2, 2, 2, 1],
-    num_queries: &[58, 39, 30, 24],
-    grinding_bits_queries: &[24, 24, 22, 20],
-    num_ood_samples: &[1; 3],
-    ..N26
-};
-
-/// Track 2 n26 profile. Both pairs use this same schedule.
-pub const N26: Schedule = WhirParams {
-    log_degree: 26,
-    log_inv_rate: 4,
-    folding_factors: &[4; 5],
-    domain_shrink: &[2, 2, 2, 2, 1],
-    num_queries: &[58, 39, 30, 24, 21],
-    grinding_bits_queries: &[24, 24, 22, 20, 20],
-    num_ood_samples: &[1; 4],
-    batch_size: 2,
-    constraint_degree: 3,
-    hash_size_bits: 256,
-    wrap_mode: WrapMode::NonZk,
-    frontier_depth: 0,
-    min_zk_blinding_dof: 0,
-};
+pub use starkryoshka_whir::{DUAL_N22 as N22, DUAL_N26 as N26};
 
 /// Registration inputs. The admitted shape belongs to the relation, never
 /// to the supplied proof.

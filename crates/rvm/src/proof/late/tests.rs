@@ -377,7 +377,7 @@ fn n26_bridge_footprint() -> Result<()> {
     };
     assert_eq!(air.schedule().log_degree, 26);
     let (_, circuit) = bridge(&air, &key, public, None)?;
-    let policy = Policy::ADAPTER_N24;
+    let policy = Policy::BRIDGE_N22;
     let layout = circuit.required_layout(policy.row_log());
     std::println!(
         "n26 verifier and test relation {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",

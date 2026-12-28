@@ -9,7 +9,7 @@ from soundcalc_wrapper import rvm
 @pytest.mark.parametrize(
     ("spec", "transcript", "merkle"),
     [
-        (rvm.STEP1_ADAPTER_N24, 254, 2941),
+        (rvm.BRIDGE_N22, 202, 2798),
         (rvm.SHRINK_N20, 199, 1437),
         (rvm.CORE_SHRINK_N19, 321, 784),
     ],
@@ -18,6 +18,17 @@ def test_verifier_permutations(spec, transcript, merkle):
     # `transcript_cost_is_exact` in crates/rvm pins the same transcript counts on real proofs.
     assert rvm.transcript_permutations(spec) == transcript
     assert rvm.merkle_permutations(spec) == merkle
+
+
+def test_bridge_and_shrink_schedules():
+    bridge = rvm.BRIDGE_N22.profile
+    assert (bridge.log_degree, bridge.log_inv_rate, bridge.explicit_m) == (22, 4, 17)
+    assert bridge.num_queries == [60, 40, 30, 24]
+    assert bridge.grinding_bits_queries == [18] * 4
+    shrink = rvm.SHRINK_N20.profile
+    assert (shrink.log_degree, shrink.log_inv_rate, shrink.explicit_m) == (20, 8, 6)
+    assert shrink.num_queries == [29, 23, 20]
+    assert shrink.grinding_bits_queries == [24, 22, 20]
 
 
 def test_the_lookup_argument_is_charged_in_one_tree_machines_only():

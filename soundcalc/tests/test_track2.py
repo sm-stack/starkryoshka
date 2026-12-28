@@ -12,9 +12,10 @@ from soundcalc_wrapper.profiles import LIMIT
 
 def test_track2_terms():
     profile = track2.N26
-    assert (profile.log_degree, profile.log_inv_rate) == (26, 4)
-    assert profile.num_queries == [58, 39, 30, 24, 21]
-    assert profile.grinding_bits_queries == [24, 24, 22, 20, 20]
+    assert (profile.log_degree, profile.log_inv_rate) == (26, 2)
+    assert profile.explicit_m == 15
+    assert profile.num_queries == [128, 62, 41, 31, 25]
+    assert profile.grinding_bits_queries == [16] * 5
     assert profile.folding_factors == [4] * 5
     assert profile.domain_shrink == [2, 2, 2, 2, 1]
     assert [level[3:] for level in track2.BYTECODE] == [(q, 17) for q in (66, 38, 26, 21)]
@@ -33,12 +34,12 @@ def test_exact_five_layers(capsys):
     layers = vmless_core.compose()
     link = sum(track2.link_terms().values())
     assert next(iter(layers.values())) == link
-    assert -log2(sum(layers.values())) == pytest.approx(128.888265, abs=1e-6)
+    assert -log2(sum(layers.values())) == pytest.approx(129.060676, abs=1e-6)
     assert 2 * sum(layers.values())**2 <= LIMIT**2
     track2.report()
     report = capsys.readouterr().out
     assert all(name in report for name in layers)
-    assert "131.964" in report and "128.888" in report
+    assert "133.879" in report and "129.061" in report
 
 
 def test_execution_is_separate(capsys, monkeypatch):

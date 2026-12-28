@@ -9,7 +9,8 @@ from .field import GOLDILOCKS3, P
 from .profiles import LIMIT, analyze
 from .whir_jbr import ExplicitBounds
 
-N22 = replace(rvm.STEP1_ADAPTER_N24.profile, log_degree=22)
+N22 = replace(rvm.BRIDGE_N22.profile, log_inv_rate=2, explicit_m=24,
+              num_queries=[128, 62, 41, 31], grinding_bits_queries=[16] * 4)
 ROWS = (64, 4595, 18530, 6156, 1, 3882, 3882, 3882, 3882)
 
 
@@ -43,7 +44,7 @@ def air_terms():
 def compose():
     base = vmless_core.compose()
     layers = {"ZisK AIR n22": sum(air_terms().values())}
-    for name in ("bridge n24", "shrink n20", "fixed circuit n19", "Stage B n17"):
+    for name in ("bridge n22", "shrink n20", "fixed circuit n19", "Stage B n17"):
         layers[name] = base[name]
     for name, error in layers.items():
         if error > (LIMIT if name == "Stage B n17" else LIMIT / 8):

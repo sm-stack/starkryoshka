@@ -44,7 +44,7 @@ def air_terms():
 def compose():
     base = vmless_core.compose()
     layers = {"SP1 AIR n26": sum(air_terms().values())}
-    for name in ("bridge n24", "shrink n20", "fixed circuit n19", "Stage B n17"):
+    for name in ("bridge n22", "shrink n20", "fixed circuit n19", "Stage B n17"):
         layers[name] = base[name]
     for name, error in layers.items():
         if error > (LIMIT if name == "Stage B n17" else LIMIT / 8):

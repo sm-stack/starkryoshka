@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 import time
 
 from rss_guard import tree_rss
 
 
-VERIFIED = re.compile(r"[.](n[0-9]+|bin) verified (\d+) bytes in ([\d.]+)(s|ms|µs|ns)$")
+VERIFIED = re.compile(r"[.](bridge[.]n22|n[0-9]+|bin) verified (\d+) bytes in ([\d.]+)(s|ms|µs|ns)$")
 WORKERS = re.compile(r"prover workers (\d+)$")
 SECONDS = {"s": 1, "ms": 1e-3, "µs": 1e-6, "ns": 1e-9}
 
@@ -44,6 +45,7 @@ def measure(command, out, profiling, limit, expected):
     samples = []
     stages = {}
     effective = None  # Saved pre-pool binaries do not report a worker count.
+    usage = {}
     stop = threading.Event()
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
         timer = threading.Thread(target=sample, args=(child, start, stop, samples, limit), daemon=True)
@@ -59,12 +61,20 @@ def measure(command, out, profiling, limit, expected):
             hit = VERIFIED.search(line)
             if hit:
                 key = "n17" if hit[1] == "bin" else hit[1]
+                if key in stages:
+                    raise SystemExit(f"duplicate stage {key}")
                 seconds = float(hit[3]) * SECONDS[hit[4]]
                 peak = max((v for t, v in samples if now - seconds <= t <= now), default=0)
                 stages[key] = dict(seconds=seconds, bytes=int(hit[2]), peak_bytes=peak)
                 print(f"{key} peak sampled {peak / 2**30:.3f} GiB", flush=True)
         stop.set()
         timer.join()
+        if hasattr(os, "wait4") and child.returncode is None:
+            _, status, stats = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            usage["cpu_seconds"] = stats.ru_utime + stats.ru_stime
+            if sys.platform in ("darwin", "linux"):
+                usage["maxrss_bytes"] = stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
         if child.wait():
             raise SystemExit(child.returncode)
     if stages.keys() != expected or not all(s["peak_bytes"] for s in stages.values()):
@@ -79,6 +89,7 @@ def measure(command, out, profiling, limit, expected):
         rayon_num_threads=rayon,
         effective_workers=effective,
         binary=str(command[0]),
+        **usage,
     )
 
 
@@ -109,7 +120,7 @@ def main():
             if args.reference:
                 parser.error("the recursion test checks its own frozen references")
             test = "tests::track2::vmless_case_a_recursion"
-            expected = {"n24", "n20"}
+            expected = {"n22", "n20"}
             suffixes = ()
         command = [args.test_binary, "--ignored", "--exact", test, "--nocapture", "--test-threads=1"]
     elif args.example == "case_a":
@@ -121,8 +132,9 @@ def main():
         if args.shared_fixed:
             command.append("--shared-fixed")
         inner = "n26" if args.example == "sp1" else "n22"
-        expected = {inner, "n24", "n20", "n19", "n17"}
-        suffixes = (inner, "n24", "n20", "n19", "bin", "json")
+        bridge = "n22" if args.example == "sp1" else "bridge.n22"
+        expected = {inner, bridge, "n20", "n19", "n17"}
+        suffixes = (inner, bridge, "n20", "n19", "bin", "json")
     # The examples replay instead of generating if any proof is present.
     out.mkdir(parents=True, exist_ok=False)
     report = measure(command, out, args.profile, args.stop_gib, expected)

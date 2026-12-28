@@ -7,6 +7,302 @@
     "solc": "0.8.28",
     "via_ir": true
   },
+  "qualification": {
+    "bridge_n22": {
+      "case_a": {
+        "cells": 25024,
+        "rows": 48879
+      },
+      "sp1": {
+        "cells": 28320,
+        "rows": 50286
+      },
+      "zisk": {
+        "cells": 22112,
+        "rows": 40676
+      }
+    },
+    "cold_osaka": {
+      "case_a": {
+        "calldata": 38884,
+        "execution": 3928818,
+        "intrinsic": 639412,
+        "proof": 38688,
+        "receipt": 4568230
+      },
+      "counter": {
+        "calldata": 38916,
+        "execution": 3931977,
+        "intrinsic": 639948,
+        "proof": 38720,
+        "receipt": 4571925
+      },
+      "production": {
+        "calldata": 38628,
+        "execution": 3963990,
+        "intrinsic": 634824,
+        "proof": 38432,
+        "receipt": 4598814
+      },
+      "sp1": {
+        "calldata": 39268,
+        "execution": 3934151,
+        "intrinsic": 645748,
+        "proof": 39072,
+        "receipt": 4579899
+      },
+      "zisk": {
+        "calldata": 39044,
+        "execution": 3937742,
+        "intrinsic": 642476,
+        "proof": 38848,
+        "receipt": 4580218
+      }
+    },
+    "interactive_bits": {
+      "case_a": {
+        "Stage B n17": 129.696426618,
+        "bridge n22": 133.89549133,
+        "fixed circuit n19": 131.088369103,
+        "leanVM AIR n26 including bytecode opening": 133.879042471,
+        "shrink n20": 133.680795571,
+        "wrapper": 129.060676001
+      },
+      "sp1": {
+        "SP1 AIR n26": 134.003948727,
+        "Stage B n17": 129.696426618,
+        "bridge n22": 133.89549133,
+        "fixed circuit n19": 131.088369103,
+        "shrink n20": 133.680795571,
+        "wrapper": 129.064923035
+      },
+      "zisk": {
+        "Stage B n17": 129.696426618,
+        "ZisK AIR n22": 135.228060208,
+        "bridge n22": 133.89549133,
+        "fixed circuit n19": 131.088369103,
+        "shrink n20": 133.680795571,
+        "wrapper": 129.092075532
+      }
+    },
+    "m4_pro_8_workers": {
+      "MallocLargeCache": 0,
+      "baseline": "5235f7913ed902b61ca42b2418f6e5255d943248",
+      "case_a_segments": [
+        "guest preparation and n26",
+        "bridge and n20",
+        "n19 and n17"
+      ],
+      "case_a_totals": "Sum of segment wall and CPU seconds, maximum segment RSS",
+      "guard_gib": 3.5,
+      "runs": {
+        "case_a": {
+          "base": {
+            "cpu_s": 1787.286989,
+            "guest_s": 42.04435,
+            "prep_total_s": 70.234981,
+            "rss_bytes": 3258269696,
+            "stage_s": {
+              "air": 180.692212,
+              "bridge": 24.848954,
+              "n17": 5.975923,
+              "n19": 22.061528,
+              "n20": 16.357361
+            },
+            "wall_s": 320.665695
+          },
+          "new": {
+            "cpu_s": 1039.39485,
+            "guest_s": 41.831317,
+            "prep_total_s": 49.715485,
+            "rss_bytes": 2868854784,
+            "stage_s": {
+              "air": 87.267158,
+              "bridge": 7.118105,
+              "n17": 6.408206,
+              "n19": 22.311104,
+              "n20": 28.767002
+            },
+            "wall_s": 201.976137
+          }
+        },
+        "shared": {
+          "base": {
+            "cpu_s": 1735.726401,
+            "prove_only_s": 177.837701,
+            "registration_s": 26.829972,
+            "rss_bytes": 3137634304,
+            "stage_s": {
+              "air": 177.844797,
+              "bridge": 24.487089,
+              "n17": 5.941203,
+              "n19": 22.797053,
+              "n20": 16.858692
+            },
+            "wall_s": 275.045554
+          },
+          "new": {
+            "cpu_s": 932.366144,
+            "prove_only_s": 85.763934,
+            "registration_s": 7.290687,
+            "rss_bytes": 2584592384,
+            "stage_s": {
+              "air": 85.780648,
+              "bridge": 6.614778,
+              "n17": 6.997125,
+              "n19": 23.802867,
+              "n20": 22.801971
+            },
+            "wall_s": 153.61472
+          }
+        },
+        "sp1": {
+          "base": {
+            "cpu_s": 2011.116266,
+            "prove_only_s": 237.999357,
+            "registration_s": 38.49222,
+            "rss_bytes": 3204481024,
+            "stage_s": {
+              "air": 238.006442,
+              "bridge": 26.926503,
+              "n17": 6.584487,
+              "n19": 25.223605,
+              "n20": 18.314201
+            },
+            "wall_s": 354.034321
+          },
+          "new": {
+            "cpu_s": 986.736812,
+            "prove_only_s": 94.613014,
+            "registration_s": 8.229334,
+            "rss_bytes": 2807480320,
+            "stage_s": {
+              "air": 94.624571,
+              "bridge": 6.642279,
+              "n17": 6.078031,
+              "n19": 23.205371,
+              "n20": 22.705288
+            },
+            "wall_s": 161.994489
+          }
+        },
+        "zisk": {
+          "base": {
+            "cpu_s": 676.722179,
+            "rss_bytes": 918044672,
+            "stage_s": {
+              "air": 25.544284,
+              "bridge": 31.865843,
+              "n17": 7.646409,
+              "n19": 28.362471,
+              "n20": 22.825968
+            },
+            "wall_s": 118.642981
+          },
+          "new": {
+            "cpu_s": 378.838197,
+            "rss_bytes": 654213120,
+            "stage_s": {
+              "air": 4.623056,
+              "bridge": 6.694643,
+              "n17": 6.566393,
+              "n19": 24.240667,
+              "n20": 19.097761
+            },
+            "wall_s": 62.151894
+          }
+        }
+      },
+      "samples_per_variant": 1,
+      "sp1_modes": {
+        "shared": "shared-fixed",
+        "sp1": "strict"
+      }
+    },
+    "max_wire_bytes": 39424,
+    "sha256": {
+      "crates/sp1-verifier/fixtures/sp1.bin": "a8d0e0caf060271e50a26d8c042e4bc2a24489dde4a31ffc2a725a17a2ea405b",
+      "crates/sp1-verifier/fixtures/sp1.json": "86941ea62271de3a27f74962844691eb9fef2f2558b1107b7f3012e9d724a671",
+      "crates/stage-b-core-pcs/fixtures/case_a.json": "0898edf73f688a35afbae53e601f4017bbb9396cdb9bb9377948ed98a49fed2e",
+      "crates/stage-b-core-pcs/fixtures/case_a.statement": "f0014142eaa2711d70ee702648bc800ef66b62161e51736d4b69066305f4fe6a",
+      "crates/stage-b-core-pcs/fixtures/counter.statement": "d1e072c5f57dde85c0a720d1469ec1e4dab21e03b0fe83af1b29b57b2f89c3c3",
+      "crates/stage-b-core-pcs/fixtures/production.statement": "0ff41be537233693e0678e396eb82c7738145ae4b90a4f0e0dc7c1f3d0d32866",
+      "crates/stage-b-core-pcs/fixtures/registry.json": "cb7e2056bb5bb72fa09b86f896c20aae150b12242bcd66a13d9bb5408ae011db",
+      "crates/stage-b-core-pcs/fixtures/vmless/case_a.bin": "5a7a7117944f12a17e2b83e880a39824e596ccc21278124f8bf35d85a56b1a89",
+      "crates/stage-b-core-pcs/fixtures/vmless/counter.bin": "5d82a9f2896e2a98caf3a4f921948bdfafba2c465fd9081006ba116d9b449dc3",
+      "crates/stage-b-core-pcs/fixtures/vmless/production.bin": "9408a928f607afd0432de890a98544f806bdfa36479dcd7c559884f9eeaab5aa",
+      "crates/zisk-verifier/fixtures/zisk.bin": "d893d097c05547214abbeb900f0fd719a2e6a1d18278b5e11ecc348ef9161bd7",
+      "crates/zisk-verifier/fixtures/zisk.json": "e4614e4df7aa767d58915096840e759f8d133f1831a1b68c36afee4ab40a83c5",
+      "tarn/stage-b-vmless/soundness/BeepVmless/Budget.lean": "dd5875daad7a54bf248a6b2c44f6c703ad0b26b74add08ece36e81da7b8d9247",
+      "tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean": "aeb265e622512f405011f5dbf35b9dd806ae81fc056ecf82e7c61f9df8296d46"
+    },
+    "whir": {
+      "air_n26": {
+        "explicit_m": 15,
+        "log_inv_rate": 2,
+        "queries": [
+          128,
+          62,
+          41,
+          31,
+          25
+        ],
+        "work": [
+          16,
+          16,
+          16,
+          16,
+          16
+        ]
+      },
+      "bridge_n22": {
+        "explicit_m": 17,
+        "log_inv_rate": 4,
+        "queries": [
+          60,
+          40,
+          30,
+          24
+        ],
+        "work": [
+          18,
+          18,
+          18,
+          18
+        ]
+      },
+      "shrink_n20": {
+        "explicit_m": 6,
+        "log_inv_rate": 8,
+        "queries": [
+          29,
+          23,
+          20
+        ],
+        "work": [
+          24,
+          22,
+          20
+        ]
+      },
+      "zisk_n22": {
+        "explicit_m": 24,
+        "log_inv_rate": 2,
+        "queries": [
+          128,
+          62,
+          41,
+          31
+        ],
+        "work": [
+          16,
+          16,
+          16,
+          16
+        ]
+      }
+    }
+  },
   "runtimes": {
     "Dispatch": {
       "keccak256": "3bcac22dbb299a74d0ffb99c53b190b2c2ff12ab561e8f915f04e373ab722789",

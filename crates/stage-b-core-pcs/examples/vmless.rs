@@ -32,11 +32,13 @@ fn read_public(raw: &[u8]) -> Result<PublicInputs> {
 fn counter(tmp: &Path) -> Result<()> {
     let now = Instant::now();
     let key = Key {
-        policy: Policy::ADAPTER_N24,
-        layout: Counter { row_log: 18 },
+        policy: Policy::BRIDGE_N22,
+        layout: Counter {
+            row_log: Policy::BRIDGE_N22.row_log(),
+        },
         program: Counter::PROGRAM,
     };
-    let input = statement(5, 1 << 18);
+    let input = statement(5, 1 << Policy::BRIDGE_N22.row_log());
     let bytes = rvm::prove(&key, input, &trace(key.layout, 5))?;
     rvm::verify(&key, input, &bytes)?;
     let (public, circuit) = shrink(&key, input, &mut ProofReader::new(&bytes))?;
@@ -55,7 +57,7 @@ fn counter(tmp: &Path) -> Result<()> {
         tmp.join("counter.input"),
         [&[3][..], &public.program_vkey, &public.public_values_hash].concat(),
     )?;
-    println!("Counter n24 and n20 regenerated in {:?}", now.elapsed());
+    println!("Counter n22 and n20 regenerated in {:?}", now.elapsed());
     Ok(())
 }
 

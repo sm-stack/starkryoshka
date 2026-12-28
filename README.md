@@ -5,11 +5,27 @@ Ethereum verifier can check. Five routes share a fixed n19 core and an
 n17 Stage B opening. The deployed path uses Poseidon2 and Keccak-256.
 There is no trusted setup.
 
-The three dedicated wrappers clear the 128.5-bit I-4 admission test.
+The three dedicated wrappers exceed 129 interactive bits under the
+zero-conjecture bounds. They use 4× WHIR in two dual sessions, a
+65,536-row bridge at 16×, and the existing n20, n19 and n17 tail.
 Their upstream execution guarantees differ. Read
 [security and limitations](docs/security.md) before interpreting the
 numbers or registering a chain. [Architecture](docs/architecture.md)
 describes the AIRs, registry and L1 call sequence.
+
+## Interactive wrapper soundness
+
+| Route | Dedicated AIR | Bridge n22 | Shrink n20 | Fixed n19 | Stage B n17 | Composed bits |
+|---|---:|---:|---:|---:|---:|---:|
+| ZisK | 135.228060208 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.092075532 |
+| SP1 v2 | 134.003948727 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.064923035 |
+| leanVM Case A | 133.879042471 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.060676001 |
+
+Soundcalc adds exact error probabilities before converting to bits.
+The table rounds the result to nine decimal places.
+Case A includes the guest bytecode opening. Lean checks the exact
+pinned fractions and composition. These interactive bounds exclude
+upstream execution security and a concrete quantum Fiat–Shamir reduction.
 
 ## Cold Osaka replay
 
@@ -19,11 +35,11 @@ and calldata. Deployment and registration are excluded.
 
 | Route | VM ID | Index | Proof B | Calldata B | Execution gas | Receipt gas |
 |---|---:|---:|---:|---:|---:|---:|
-| Production | 3 | 1 | 38,816 | 39,012 | 3,948,190 | 4,589,194 |
-| Counter | 3 | 2 | 38,656 | 38,852 | 3,936,641 | 4,575,637 |
-| leanVM Case A | 3 | 0 | 38,752 | 38,948 | 3,933,438 | 4,573,862 |
-| ZisK | 0 | 0 | 38,784 | 38,980 | 3,937,955 | 4,579,083 |
-| SP1 v2 | 1 | 0 | 38,848 | 39,044 | 3,931,579 | 4,573,923 |
+| Production | 3 | 1 | 38,432 | 38,628 | 3,963,990 | 4,598,814 |
+| Counter | 3 | 2 | 38,720 | 38,916 | 3,931,977 | 4,571,925 |
+| leanVM Case A | 3 | 0 | 38,688 | 38,884 | 3,928,818 | 4,568,230 |
+| ZisK | 0 | 0 | 38,848 | 39,044 | 3,937,742 | 4,580,218 |
+| SP1 v2 | 1 | 0 | 39,072 | 39,268 | 3,934,151 | 4,579,899 |
 
 Production and Counter are generic machine fixtures. Dedicated routes
 start with a real aggregate, Poseidon2 leaf or shrink proof. Indices
@@ -80,19 +96,14 @@ For an application-supplied statement use the Rust library entry point
 | `make ci` | Both targets plus the twelve Lean theorem checks |
 | `make osaka` | Runtime pins, Foundry tests, cold receipts and rejection controls |
 
-```sh
-run_checked make -j 1 ci PYTHON="$py"
-run_checked make -j 1 osaka PYTHON="$py"
-```
-
-On the 24 GB Mac, the guard stopped an eight-worker workspace test
-at 3.58 GiB during the second aggregate wiring check. The full suite
-passed with a sampled 2.89 GiB peak using the following settings.
-The prover benchmarks below use eight workers in fresh processes.
+For the 3.5 GiB guard on a shared Mac, limit CI to four prover workers
+and disable the large allocation cache. Proof benchmarks use eight
+workers in separate processes.
 
 ```sh
 run_checked env STARKRYOSHKA_PROVER_THREADS=4 MallocLargeCache=0 \
   make -j 1 ci PYTHON="$py"
+run_checked make -j 1 osaka PYTHON="$py"
 ```
 
 The soundness package reads pinned Mathlib dependencies from
@@ -109,42 +120,28 @@ hashes, changed proofs and cross-ID substitutions.
 
 ## Prover timings
 
-Eight prover workers on a shared 24 GB M4 Pro, release builds, fresh
-output directories and a 3.5 GiB process-tree guard. Times are seconds.
-Wall time includes registration and verification. CPU is user plus
-system time from `wait4`. Forward runs put `0130278` first. Reverse runs
-put the new binary first. Both columns use ordinary `prove()`, including
-the fixed commitment inside SP1 n26. Case A starts from verified n20.
+One full five-stage run per variant on a shared 24 GB M4 Pro, with
+eight workers, release builds, `MallocLargeCache=0` and a 3.5 GiB
+process-tree guard. Wall and CPU times are seconds. Each pair compares
+`5235f79` with the graded schedules. Both include registration and
+verification. Host load and proof-specific grinding affect single runs.
 
-| Workload | Order | Baseline wall | New wall | Baseline CPU | New CPU |
-|---|---|---:|---:|---:|---:|
-| ZisK | Forward | 101.417 | 91.505 | 704.208 | 593.678 |
-| ZisK | Reverse | 117.107 | 104.201 | 756.395 | 618.181 |
-| Case A | Forward | 30.723 | 27.661 | 202.161 | 188.566 |
-| Case A | Reverse | 33.221 | 28.919 | 210.808 | 193.949 |
-| SP1 v2 | Forward | 555.895 | 273.757 | 2,431.707 | 1,892.832 |
-| SP1 v2 | Reverse | 369.577 | 362.397 | 2,360.517 | 2,004.350 |
+| Workload | Wall before → after | CPU before → after | Peak RSS GiB before → after | Wall reduction |
+|---|---:|---:|---:|---:|
+| ZisK | 118.643 → 62.152 | 676.722 → 378.838 | 0.855 → 0.609 | 47.6% |
+| SP1 v2 strict | 354.034 → 161.994 | 2,011.116 → 986.737 | 2.984 → 2.615 | 54.2% |
+| SP1 v2 shared-fixed | 275.046 → 153.615 | 1,735.726 → 932.366 | 2.922 → 2.407 | 44.1% |
+| leanVM Case A | 320.666 → 201.976 | 1,787.287 → 1,039.395 | 3.035 → 2.672 | 37.0% |
 
-- **ZisK** averaged 109.262 → 97.853 s, down 10.44% wall and 17.03% CPU.
-- **Case A** averaged 31.972 → 28.290 s, down 11.52% wall and 7.37% CPU.
-- **SP1** averaged 462.736 → 318.077 s, down 31.26% wall and 18.68% CPU.
-  Host load varied considerably. Wall savings were 50.75% forward and
-  1.94% reverse. Two pairs cannot establish a stable wall-time gain
-  of that magnitude.
-
-**Opt-in SP1 reuse** took 240.553 s including registration in a separate
-run adjacent to the 273.757 s strict run. The n26 proving calls alone
-took 153.616 s with reuse and 183.530 s without it. Peak prover RSS
-was 3.148 GiB with reuse and at most 3.017 GiB in the strict runs.
-Allow 2.67 GiB of temporary disk for n26. On Unix, set `TMPDIR` to
-disk-backed storage if the system temp directory uses memory.
-
-The separate leanVM n26 harness took 263.436 s including guest opening
-and registration, with 3.249 GiB peak RSS. All five final proofs matched
-`b2804d4` byte for byte. Production, Counter and Case A also matched the
-intermediate n19 proofs regenerated from that revision.
-See the [stage breakdown](docs/architecture.md#cpu-measurements) for
-the Case A prefix, SP1 registration, RSS and kernel comparisons.
+SP1 strict commits the fixed table again inside `prove`. Shared-fixed
+retains registration's commitment for `prove_with_fixed`. Both produced
+identical proofs at each revision. Case A includes the guest opening,
+witness preparation and fixed commitment. It combines three verified
+segments, adding wall and CPU time and taking the largest process RSS.
+See the [stage breakdown](docs/architecture.md#cpu-measurements).
+The [release manifest](tarn/stage-b-vmless/MANIFEST.json) records
+the runs to six decimal places, peak RSS in bytes, the four WHIR
+schedules, the bridge footprints and the five cold receipts.
 
 ## Reproduce proofs
 
@@ -158,6 +155,7 @@ directories with `cmp` to check the intermediate core as well.
 run_checked cargo build --locked --release -j 1 --features prover \
   -p starkryoshka-stage-b-core-pcs -p starkryoshka-zisk-verifier \
   -p starkryoshka-sp1-verifier --example vmless --example zisk --example sp1
+export MallocLargeCache=0
 run_dir=$(mktemp -d .context/tmp/proofs.XXXXXX)
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   case_a "$run_dir/case_a" --reference crates/stage-b-core-pcs/fixtures/vmless
@@ -172,11 +170,10 @@ run_checked "$py" scripts/track_osaka.py \
 ```
 
 `timing.json` records verified stage times, process wall time, worker
-count and sampled peak RSS. Time spent compiling and waiting for the
-shared lock is excluded. Sampling can miss short peaks. The table above
-used a separate scratch harness to record the OS high-water mark. The
-SP1 command raises the harness cutoff above its 3 GiB default while
-keeping the outer 3.5 GiB guard in force.
+count and sampled peak RSS. It also records CPU time with `wait4` and
+the process high-water mark on macOS and Linux. Compilation and lock
+waits are excluded. The SP1 command raises the sampled cutoff above
+its 3 GiB default while keeping the outer 3.5 GiB guard in force.
 
 For Production pass `production` and a scratch directory to the `vmless`
 example. For Counter run `prepare-counter` and then `counter` with the
@@ -197,6 +194,9 @@ compiler checkout.
 run_checked "$py" scripts/vmless.py sources
 run_checked "$py" scripts/vmless.py build
 run_checked "$py" scripts/vmless.py verify
+tarn_bin="$PWD/.context/tmp/tarn/target/release/tarn"
+(cd tarn/stage-b-vmless && run_checked "$tarn_bin" audit -j 1)
+(cd tarn/stage-b-vmless/opening && run_checked "$tarn_bin" audit -j 1)
 run_checked "$py" scripts/track_osaka.py
 ```
 

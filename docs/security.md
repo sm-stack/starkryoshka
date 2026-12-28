@@ -10,9 +10,9 @@ upstream proof system and its public statement meet its security policy.
 |---|---:|---|
 | Production | Generic adapter test | Synthetic statement |
 | Counter | Generic adapter test | Counter relation |
-| leanVM Case A | 128.888265 | 119.397250 bits under the conditional execution model |
-| ZisK | 128.896643 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
-| SP1 v2 | 128.892033 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
+| leanVM Case A | 129.060676 | 119.397250 bits under the conditional execution model |
+| ZisK | 129.092076 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
+| SP1 v2 | 129.064923 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
 
 Production and Counter exercise depth-two registration and verification.
 Neither establishes a guest execution guarantee. The dedicated rows
@@ -28,15 +28,15 @@ The test suite compares the fractions with the local Lean
 
 | Layer | Budget in bits | Applies to |
 |---|---:|---|
-| AIR and bytecode opening | 131.963840 | Case A |
-| AIR | 131.995917 | SP1 v2 |
-| Bridge n24 | 133.032198 | All three dedicated routes |
+| AIR and bytecode opening | 133.879042 | Case A |
+| AIR | 134.003949 | SP1 v2 |
+| AIR | 135.228060 | ZisK |
+| Bridge n22 | 133.895491 | All three dedicated routes |
 | Shrink n20 | 133.680796 | All three dedicated routes |
 | Fixed n19 | 131.088369 | Shared |
 | Stage B n17 | 129.696427 | Shared |
 
-Each dedicated route includes exactly one AIR. The ZisK contribution
-is computed by [track3.air_terms](../soundcalc/soundcalc_wrapper/track3.py).
+Each dedicated route includes one AIR and the four common layers.
 Every layer below Stage B must have ε ≤ 2⁻¹³¹. Stage B separately
 requires ε ≤ 2⁻¹²⁸. Admission requires
 
@@ -44,9 +44,11 @@ requires ε ≤ 2⁻¹²⁸. Admission requires
 2 × (sum of layer errors)² ≤ (2⁻¹²⁸)²
 ```
 
-This tests 128.5 bits before rounding. No independence between layer
-failures is required. WHIR uses explicit Johnson-bound estimates. BEEP
-uses the kernel-checked Dual-LP list bounds. The calculation uses zero
+This tests 128.5 bits before rounding. The released schedules also pass
+the stronger exact test `2 × sum of layer errors < 2⁻¹²⁸` in soundcalc
+and Lean's `sharp` theorem, giving over 129 interactive bits per route.
+No independence between layer failures is required. WHIR uses explicit
+Johnson-bound estimates. BEEP uses the kernel-checked Dual-LP list bounds. The calculation uses zero
 conjectural list-decoding bounds.
 
 The concrete protocol relies on Merkle binding, the hash functions,
@@ -62,7 +64,7 @@ The wrapper uses hashes and field arithmetic without a setup ceremony.
   the upstream non-PCS degree envelope and binary additive-domain model
   with explicit m = 4. Query counts are 56, 32, 23 and 18 with 17 work
   bits per level. Adding the modeled execution error to the wrapper
-  error gives 119.395246 bits. The separate bytecode opening already
+  error gives 119.395472 bits. The separate bytecode opening already
   belongs to I-4.
 - **ZisK** uses the Poseidon2 release leaf. Conditional on agreement
   at most 13/48, the calculation charges 54 query positions, the
@@ -125,17 +127,24 @@ The following obligations remain outside S-28.
 The release [manifest](../tarn/stage-b-vmless/MANIFEST.json) has SHA-256
 
 ```text
-aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8
+bbb0f3cb8b4620d48df176fe71200097c4399dfb4dee916ea2aea888dc8e07ff
 ```
 
 It pins Tarn revision `7dfdba89cf34b5ce9296c695442741264a1a5208`,
 the two packages' source and configuration inputs, Dispatch compiler
-settings and five deployed runtime identities. The registry is built
-separately. Its constructor checks the pinned code dependencies.
+settings and five deployed runtime identities. Those pins are unchanged
+from `5235f79`. The new `qualification` section binds the terminal proofs,
+chain data, statements and Lean budget inputs by SHA-256. It records
+the schedules, interactive bounds, timings and Osaka receipts separately
+from the compiler inputs. The registry is built separately. Its
+constructor checks the pinned code dependencies.
 
-The recorded release translation validation passed **554/554** modules
-with `tarn verify -j 1 --opt-jobs 1`. StageBVmless passed 450 and
-VmlessOpening passed 104. Each rejected both tampered artifacts.
+Using the pinned compiler and cached release artifacts,
+`tarn verify -j 1 --opt-jobs 1` passed **554/554** modules. StageBVmless
+passed 450 and VmlessOpening passed 104. Each rejected both tampered artifacts.
+For each package, `tarn audit -j 1` replayed all modules with
+`leanchecker --fresh` and checked the satellite pin. The reduction
+(23,204 bytes) and opening (13,225 bytes) matched `Verified.code`.
 The generated theorems relate each runtime to its Tarn entry point for
 all calldata under the satellite code pin, using `propext` and `Quot.sound`.
 The result excludes Solidity, inter-contract composition and the

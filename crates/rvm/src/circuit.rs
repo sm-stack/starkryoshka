@@ -297,6 +297,18 @@ impl Circuit {
 
     /// Low `width` base-four digits of the canonical first lane of a cell.
     pub fn index(&mut self, input: Var, width: usize) -> Var {
+        if width < digits::MIN {
+            // The last ZisK round draws 14 bits. Truncate to 16 first so
+            // shifting cannot wrap in Goldilocks, truncate again, then
+            // undo the shift. Both truncations use the existing digit chip.
+            let low = self.index(input, digits::MIN);
+            let shift = 2 * (digits::MIN - width);
+            let scale = self.base(small(1 << shift));
+            let shifted = self.mul(low, scale);
+            let truncated = self.index(shifted, digits::MIN);
+            let inverse = self.base(Fp::HALF.pow(shift as u64));
+            return self.mul(truncated, inverse);
+        }
         let mask = (1 << (2 * width)) - 1;
         let value = Fp::from_u64(self.get(input).0[0].as_u64() & mask);
         let output = self.witness(Ef::from_base(value));
@@ -489,6 +501,9 @@ impl Circuit {
     /// Add rows without effect until the circuit has the block sizes of
     /// `target`. Programs of different sizes then share one layout.
     fn pad(&mut self, target: &Layout) -> Option<()> {
+        if !target.is_valid() {
+            return None;
+        }
         // Zero cells for the inputs of empty rows.
         let zeros = self.reserve(8);
         let folds = [target.base_folds, target.ext_folds];
@@ -501,7 +516,13 @@ impl Circuit {
         for (i, trees) in [(0, 2), (1, 1)] {
             for _ in 0..missing[i] {
                 // Both chains of a base fold have the same length.
-                let most = 2 * (i + 1) + MAX_LEVELS;
+                // Leave excess slots for the final dummy. Its zero leaf
+                // can span extra rate blocks without increasing tree depth.
+                let most = if chains == trees {
+                    permutations
+                } else {
+                    2 * (i + 1) + MAX_LEVELS
+                };
                 let spare = permutations.checked_sub(chains)?;
                 let length = (1 + spare / trees).min(most);
                 permutations -= trees * length;
@@ -526,7 +547,9 @@ impl Circuit {
     /// Open zero leaves with chains of the given length.
     fn empty_query(&mut self, zeros: Var, trees: usize, length: usize) {
         let levels = (length - 1).min(MAX_LEVELS);
-        let cells = if trees == 2 { 8 } else { 16 };
+        // Only the fold prefix is read by the fold chip. All additional
+        // blocks are private to this dummy and have consecutive addresses.
+        let cells = (if trees == 2 { 8 } else { 16 }).max(4 * (length - levels));
         let opening = Opening {
             leaf: vec![Ef::ZERO; cells],
             blocks: length - levels,

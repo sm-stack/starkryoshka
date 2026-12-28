@@ -18,6 +18,32 @@ fn extension(i: u64) -> Ef {
     Ef([i, i * i + 1, i + 9].map(Fp::from_u64))
 }
 
+#[test]
+fn expanded_buffers_are_for_the_pinned_dual_openings_only() {
+    for p in [DUAL_N22, DUAL_N26] {
+        assert_eq!(p.validate_suite(true), Ok(()));
+        assert_eq!(p.validate(), Err(Error::Params));
+        for changed in [
+            WhirParams { batch_size: 1, ..p },
+            WhirParams {
+                log_inv_rate: 4,
+                ..p
+            },
+            WhirParams {
+                grinding_bits_queries: &[0; 5][..p.rounds()],
+                ..p
+            },
+        ] {
+            assert_eq!(changed.validate_suite(true), Err(Error::Params));
+        }
+    }
+    let terms = |p: WhirParams| {
+        p.rounds() - 1 + p.num_queries.iter().map(|&q| usize::from(q)).sum::<usize>()
+    };
+    assert_eq!(terms(DUAL_N26), MAX_TERMS);
+    assert_eq!(terms(DUAL_N22), 265);
+}
+
 fn schedule(mode: WrapMode, batch_size: u8, frontier_depth: u8) -> WhirParams<'static> {
     WhirParams {
         log_degree: 10,

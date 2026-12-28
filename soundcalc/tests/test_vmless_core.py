@@ -1,11 +1,12 @@
 """Fixed-image n19 and folded n17 budgets against checked-in wires."""
+import json
 from fractions import Fraction
 from math import log2
 from pathlib import Path
 
 import pytest
 
-from soundcalc_wrapper import track2, vmless_core as fixed
+from soundcalc_wrapper import rvm, track2, track3, track4, vmless_core as fixed
 from soundcalc_wrapper.field import GOLDILOCKS3
 from soundcalc_wrapper.profiles import LIMIT
 
@@ -37,10 +38,10 @@ def test_five_layers():
     assert 2 * sum(layers.values())**2 <= LIMIT**2
     assert round(-log2(layers["fixed circuit n19"]), 6) == 131.088369
     assert round(-log2(layers["Stage B n17"]), 6) == 129.696427
-    assert round(-log2(sum(layers.values())), 6) == 128.888265
+    assert round(-log2(sum(layers.values())), 6) == 129.060676
     execution = sum(track2.execution_terms().values())
     assert round(-log2(execution), 6) == 119.397250
-    assert round(-log2(execution + sum(layers.values())), 6) == 119.395246
+    assert round(-log2(execution + sum(layers.values())), 6) == 119.395472
 
 
 @pytest.mark.parametrize("name, value", [
@@ -52,16 +53,45 @@ def test_limits(monkeypatch, name, value):
         fixed.compose()
 
 
-def test_registry_calldata():
-    assert list(fixed.wire_costs()) == [
-        ("production", 38816, 39012, 640992, 1570980),
-        ("counter", 38656, 38852, 638996, 1565990),
-        ("case_a", 38752, 38948, 640436, 1569590),
-    ]
+def test_release_schedules():
+    profiles = {
+        "air_n26": track2.N26,
+        "zisk_n22": track3.N22,
+        "bridge_n22": rvm.BRIDGE_N22.profile,
+        "shrink_n20": rvm.SHRINK_N20.profile,
+    }
+    assert release()["whir"] == {
+        name: dict(log_inv_rate=p.log_inv_rate, explicit_m=p.explicit_m,
+                   queries=p.num_queries, work=p.grinding_bits_queries)
+        for name, p in profiles.items()
+    }
+
+
+def release():
+    path = Path(__file__).resolve().parents[2] / "tarn/stage-b-vmless/MANIFEST.json"
+    return json.loads(path.read_text())["qualification"]
+
+
+def test_release_measurements():
+    report = release()
+    assert report["max_wire_bytes"] == fixed.MAX_PROOF
+    for name, compose in (("case_a", fixed.compose), ("zisk", track3.compose), ("sp1", track4.compose)):
+        layers = compose()
+        layers["wrapper"] = sum(layers.values())
+        assert report["interactive_bits"][name] == {k: round(-log2(x), 9) for k, x in layers.items()}
+    rows = list(fixed.wire_costs())
+    assert len(rows) == 5
+    for name, proof, calldata, intrinsic, floor in rows:
+        measured = report["cold_osaka"][name]
+        assert (proof, calldata, intrinsic) == (
+            measured["proof"], measured["calldata"], measured["intrinsic"]
+        )
+        assert floor == 21000 + (intrinsic - 21000) * 10 // 4
+        assert measured["execution"] + intrinsic == measured["receipt"] < 4_600_000
 
 
 @pytest.mark.parametrize("name", [
-    "leanVM AIR n26 including bytecode opening", "bridge n24", "shrink n20", "fixed circuit n19",
+    "leanVM AIR n26 including bytecode opening", "bridge n22", "shrink n20", "fixed circuit n19",
 ])
 def test_chain_layer_budget_even_when_union_passes(monkeypatch, name):
     layers = fixed.compose()

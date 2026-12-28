@@ -26,10 +26,9 @@ use starkryoshka_merkle::MerkleError;
 use starkryoshka_transcript::{Digest, Hasher, TranscriptError, protocol::Coins};
 use suite::Backend;
 
-const MAX_Q: usize = 64;
-// Four legacy rounds with 64 draws and one OOD each. The five-round
-// n26 schedule has just 172 draws and four OOD values.
-const MAX_TERMS: usize = 4 * (MAX_Q + 1);
+const MAX_Q: usize = 128;
+// Every draw, including repetitions, plus one OOD per transition.
+const MAX_TERMS: usize = 128 + 62 + 41 + 31 + 25 + 4;
 const MAX_N: usize = 26;
 const MAX_BLOCK: usize = 32;
 const MAX_FINAL: usize = 512;
@@ -66,6 +65,34 @@ pub struct WhirParams<'a> {
     /// Required mask dimension for this encoding.
     pub min_zk_blinding_dof: u32,
 }
+
+/// One dual opening of the SP1 and leanVM dedicated AIRs.
+pub const DUAL_N26: WhirParams<'static> = WhirParams {
+    log_degree: 26,
+    log_inv_rate: 2,
+    folding_factors: &[4; 5],
+    domain_shrink: &[2, 2, 2, 2, 1],
+    num_queries: &[128, 62, 41, 31, 25],
+    grinding_bits_queries: &[16; 5],
+    num_ood_samples: &[1; 4],
+    batch_size: 2,
+    constraint_degree: 3,
+    hash_size_bits: 256,
+    wrap_mode: WrapMode::NonZk,
+    frontier_depth: 0,
+    min_zk_blinding_dof: 0,
+};
+
+/// One dual opening of the dedicated `ZisK` AIR. The bridge has its own schedule.
+pub const DUAL_N22: WhirParams<'static> = WhirParams {
+    log_degree: 22,
+    folding_factors: &[4; 4],
+    domain_shrink: &[2, 2, 2, 1],
+    num_queries: &[128, 62, 41, 31],
+    grinding_bits_queries: &[16; 4],
+    num_ood_samples: &[1; 3],
+    ..DUAL_N26
+};
 
 /// Public multilinear evaluation at a common point. Use zero for absent setup.
 #[derive(Clone, Copy)]
@@ -204,16 +231,8 @@ impl WhirParams<'_> {
     }
     fn validate_suite(self, algebraic: bool) -> Result<()> {
         let m = self.rounds();
-        // The extra capacity is reserved for the two Track 2 dual openings.
-        let track2 = algebraic
-            && self.log_degree == 26
-            && self.log_inv_rate == 4
-            && !self.zk()
-            && self.batch_size == 2
-            && self.folding_factors == [4; 5]
-            && self.domain_shrink == [2, 2, 2, 2, 1]
-            && self.num_queries == [58, 39, 30, 24, 21]
-            && self.grinding_bits_queries == [24, 24, 22, 20, 20];
+        // Only the pinned algebraic pairs need the larger verifier buffers.
+        let dedicated = algebraic && (self == DUAL_N26 || self == DUAL_N22);
         if !(2..=5).contains(&m)
             || self.num_queries.len() != m
             || m - 1
@@ -227,7 +246,10 @@ impl WhirParams<'_> {
             || self.domain_shrink.len() != m
             || self.num_ood_samples.len() != m - 1
             || self.num_ood_samples.iter().any(|&s| s != 1)
-            || (!track2 && (m > 4 || !(1..=24).contains(&self.log_degree)))
+            || (!dedicated
+                && (m > 4
+                    || !(1..=24).contains(&self.log_degree)
+                    || self.num_queries.iter().any(|&q| q > 64)))
             || !(1..=12).contains(&self.log_inv_rate)
             || !matches!(self.batch_size, 1 | 2)
             || self.constraint_degree != 3

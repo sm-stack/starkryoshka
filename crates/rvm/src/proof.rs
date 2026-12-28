@@ -91,9 +91,9 @@ impl Policy {
         production: true,
         one_tree: false,
     };
-    /// Adapter machine, `2^18` rows.
-    pub const ADAPTER_N24: Self = Self {
-        row_log: 18,
+    /// Bridge and generic adapter machine, `2^16` rows.
+    pub const BRIDGE_N22: Self = Self {
+        row_log: 16,
         production: true,
         one_tree: false,
     };
@@ -144,13 +144,7 @@ impl Policy {
             match (self.production, self.row_log) {
                 (true, 13) => (8, &[5, 5], &[2, 1], &[29, 21], &[20, 20]),
                 (true, 14) => (8, &[4; 3], &[2, 2, 1], &[29, 23, 20], &[24, 22, 20]),
-                (true, 18) => (
-                    4,
-                    &[4; 4],
-                    &[2, 2, 2, 1],
-                    &[58, 39, 30, 24],
-                    &[24, 24, 22, 20],
-                ),
+                (true, 16) => (4, &[4; 4], &[2, 2, 2, 1], &[60, 40, 30, 24], &[18; 4]),
                 // Quaternary trees need an even height, and the digit rows of
                 // a recursive verifier need eight levels.
                 (false, 8..=10) => (16 - self.row_log, &[4; 2], &[2, 1], &[4, 3], &[16; 2]),
@@ -1053,7 +1047,7 @@ mod tests {
         for policy in [
             Policy::CORE_SHRINK_N19,
             Policy::SHRINK_N20,
-            Policy::ADAPTER_N24,
+            Policy::BRIDGE_N22,
         ]
         .into_iter()
         .chain((8..=18).map(Policy::insecure_test_only))

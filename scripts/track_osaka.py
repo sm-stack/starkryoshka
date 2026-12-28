@@ -15,7 +15,7 @@ from vmless import keccak, tx, word
 def stage(root):
     """Keep Forge's generated sources, cache and out entirely outside the frozen packages."""
     if sha256(vm.MANIFEST.read_bytes()).hexdigest() != (
-        "aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8"
+        "bbb0f3cb8b4620d48df176fe71200097c4399dfb4dee916ea2aea888dc8e07ff"
     ):
         raise ValueError("unexpected Stage B manifest")
     vm.checked_inputs()
@@ -90,7 +90,7 @@ def route(vm_id, path, proof):
     info = json.loads(path.read_text())
     programs = b"".join(bytes.fromhex(p[2:]) for p in info["programs"])
     key, digest, v = (bytes.fromhex(info[k][2:]) for k in ("vk", "pvh", "v"))
-    if len(programs) != 96 or not 0 < len(proof) < 40000:
+    if len(programs) != 96 or not 0 < len(proof) <= 39_424:
         raise ValueError("invalid chain or wire size")
     return vm_id, programs, key, digest, v, proof
 
@@ -115,7 +115,7 @@ def generic_routes(node, registry, receipts):
     ), 1):
         statement = (vm.BASE / f"{name}.statement").read_bytes()
         proof = (vm.PROOFS / f"{name}.bin").read_bytes()
-        if len(statement) != 65 or statement[0] != 3 or not 0 < len(proof) < 40000:
+        if len(statement) != 65 or statement[0] != 3 or not 0 < len(proof) <= 39_424:
             raise ValueError("invalid generic route")
         programs = b"".join(bytes.fromhex(info[k][2:]) for k in (adapter, shrink))
         tx(node, ADD + word(3) + word(64) + word(2) + programs, registry, word(i))

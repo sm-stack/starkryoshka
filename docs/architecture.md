@@ -7,9 +7,9 @@ registration process need to know how a particular guest is verified.
 ## Flow
 
 ```text
-Production / Counter      → adapter n24 ─┐
+Production / Counter      → adapter n22 ─┐
 leanVM execution + opening → AIR n26 ─┐   │
-ZisK Poseidon2 leaf        → AIR n22 ─┼→ bridge n24
+ZisK Poseidon2 leaf        → AIR n22 ─┼→ bridge n22
 SP1 shrink proof v2        → AIR n26 ─┘   │
                                          ↓
                                     shrink n20
@@ -113,6 +113,31 @@ The prover compiles the fixed and main columns once per proof.
   zero against the key. Only public, unmasked Stage A setup is reusable.
   Each proof has its own witness trees, transcript and openings.
 
+### WHIR schedules
+
+All four schedules use four folds per round, quaternary Merkle paths,
+one OOD sample per transition and domain shrinks of two bits except
+for one bit in the final round. The explicit Johnson parameter m
+affects the soundness bound only. The two dedicated sessions each
+use the full query schedule, with repetitions charged separately.
+
+| Layer | Blowup | m | Queries | Work bits |
+|---|---:|---:|---|---|
+| SP1 v2 and leanVM AIR n26 | 4× | 15 | 128, 62, 41, 31, 25 | 16 each |
+| ZisK AIR n22 | 4× | 24 | 128, 62, 41, 31 | 16 each |
+| Bridge n22 | 16× | 17 | 60, 40, 30, 24 | 18 each |
+| Shrink n20 | 256× | 6 | 29, 23, 20 | 24, 22, 20 |
+
+The [interactive soundness table](../README.md#interactive-wrapper-soundness)
+lists individual layers and their combined bounds. The [security analysis](security.md#wrapper-accounting)
+explains the layer caps and the scope of the proof.
+
+The dedicated schedules alone can use the 128-draw buffers. The largest
+session has 287 draws and four OOD terms. ZisK's final 14-bit index uses
+two ordinary digit rows. First truncate the canonical lane to 16 bits.
+Multiply by four, truncate to 16 bits again and divide by four. The
+intermediate integer is below 2¹⁸, so the field product cannot wrap.
+
 ### Tree storage
 
 - At n22 the four 32 MiB tables and their pruned trees stay resident.
@@ -122,17 +147,17 @@ The prover compiles the fixed and main columns once per proof.
   repeats that parent. Stage A leaves hash the payload independently
   of index. The indexed Keccak path cannot use this shortcut.
 - At n26 the four 512 MiB coefficient tables stay available for
-  zerocheck and openings. Each pruned tree has 2^24 leaves. Its root
+  zerocheck and openings. Each pruned tree has 2^22 leaves. Its root
   stays in memory while the prover writes lower levels as canonical
   32-byte digests to an anonymous file. Opening reads just the required
   siblings in the same order as the resident tree. Bottom rows are
   still recomputed from the coefficients.
-- Allow 2.67 GiB of temporary disk space for four trees. The OS temp
+- Allow 0.67 GiB of temporary disk space for four trees. The OS temp
   directory can be selected with `TMPDIR` on Unix. On Linux, `/tmp`
   may be tmpfs and charge the spill to memory. Choose a disk-backed
   directory on memory-constrained hosts. The last owner closes each
   file on drop, including on error. A retained n26 handle keeps its
-  512 MiB table and about 683 MiB on disk until dropped. There is
+  512 MiB table and about 171 MiB on disk until dropped. There is
   no persistent cache. File failures propagate as proving errors.
 
 ### leanVM Case A
@@ -153,7 +178,7 @@ commitment, IV, admitted shape, schedules and fixed wiring.
   and compares it with the registered key.
 
 The [fixture directory](../crates/stage-b-core-pcs/fixtures) contains
-the key, n26, n24 and n20 proofs, chain data and final statement.
+the key, n26, n22 and n20 proofs, chain data and final statement.
 The prefix replay checks the wiring and guest anchors independently.
 
 ### ZisK
@@ -190,6 +215,41 @@ The [RVM](../crates/rvm) compiles straight-line circuits into rows
 connected by fixed write-once memory. The bridge verifies the dedicated
 AIR proof. Shrink verifies that bridge, or one of the generic adapters,
 and produces the common n20 statement. Both use Poseidon2 WHIR.
+New program digests require new registry entries. The deployed verifier,
+the n19 wiring image and the n17 layout stay fixed.
+
+| AIR proof inside the bridge | Occupied rows of 65,536 | Addressable cells of 32,768 |
+|---|---:|---:|
+| ZisK n22 | 40,676 | 22,112 |
+| SP1 v2 n26 | 50,286 | 28,320 |
+| leanVM Case A n26 | 48,879 | 25,024 |
+
+Each count includes the final transcript block and rounds memory up
+to a whole 16-cell row. In the ZisK fixture, `zisk.n22` is the dedicated
+proof and `zisk.bridge.n22` is the recursive proof.
+
+In a separate eight-worker run, the 16× ZisK candidate used the bridge
+query counts and work bits with m = 16. It gave 132.887423 AIR bits and
+used 25,399 rows and 15,472 cells. Proving and verifying the AIR and
+bridge took 10.733 + 6.961 = 17.694 seconds, excluding registration.
+The 4× schedule took 4.767 + 7.613 = 12.380 seconds in the same comparison.
+Both fit, so the release uses 4×.
+
+The bridge proof needs 2,798 Merkle permutations plus two for the chain
+key in n20. There are 60 base folds and 95 extension folds including the
+chain key. The last available extension fold drives one dummy chain of
+176 permutations. Its zero leaf fills 162 rate blocks in separate
+consecutive cells, followed by 14 quaternary levels at index zero.
+The generator ends at the same order-16 root as any ordinary fold.
+No output of the dummy feeds the statement or a real query. The existing
+2,976-permutation layout occupies 16,373 of 16,384 rows.
+
+Lowering n20 work to 22, 20, 18 or 20, 20, 18 with m = 8 gives
+128.961006 or 128.914045 bits respectively for Case A. Both miss the
+129-bit target. Lowering only the first round to 22 with m = 7 gives
+129.044588 bits, but the [fixed n19 digit selectors](../crates/rvm/src/fixed.rs)
+require widths of 12, 11 and 10 base-four digits. Keeping 24, 22 and
+20 work bits preserves the deployed verifier.
 
 [Fixed materialization](../crates/rvm/src/fixed.rs) specializes the
 n20 verifier. Its wiring image replaces dynamic machine dispatch.
@@ -284,63 +344,61 @@ borrow comparisons used in packed reduction.
 
 ## CPU measurements
 
-The [release pairs](../README.md#prover-timings) compare `0130278`
-(old) with the current prover (new). Times are means in seconds across
-both orders, except for the separate shared SP1 run. Stage times
-include verification. Other covers startup, registration, work between
-layers and shutdown. GiB is the largest prover RSS reported by macOS
-`wait4` for those runs. Rounding can affect totals.
+Each row covers the same five stages and input as its pair. The baseline
+is `5235f79`. The AIR is n22 for ZisK and n26 for SP1 and Case A. The
+bridge changes from n24 to n22. Stage times in seconds include proof
+generation and verification. Other time covers preparation, registration,
+work between stages and process startup and shutdown.
 
-| Workload | n26 | n22 | n24 | n20 | n19 | n17 | Other | Wall | GiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| ZisK old | — | 26.496 | 28.319 | 21.976 | 23.965 | 6.095 | 2.411 | 109.262 | 1.232 |
-| ZisK new | — | 21.373 | 25.812 | 17.893 | 23.882 | 6.242 | 2.651 | 97.853 | 1.170 |
-| Case A old | — | — | — | — | 25.140 | 6.710 | 0.123 | 31.972 | 0.779 |
-| Case A new | — | — | — | — | 22.453 | 5.746 | 0.091 | 28.290 | 0.785 |
-| SP1 v2 old | 333.803 | — | 36.456 | 22.658 | 26.482 | 5.940 | 37.398 | 462.736 | 2.890 |
-| SP1 v2 new | 218.800 | — | 24.242 | 17.689 | 23.245 | 5.791 | 28.310 | 318.077 | 3.017 |
-| SP1 shared | 153.623 | — | 21.615 | 15.598 | 19.608 | 4.971 | 25.139 | 240.553 | 3.148 |
+| Workload | Version | AIR | Bridge | n20 | n19 | n17 | Other | Wall | CPU | Peak RSS GiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| ZisK | Before | 25.544 | 31.866 | 22.826 | 28.362 | 7.646 | 2.398 | 118.643 | 676.722 | 0.855 |
+| ZisK | After | 4.623 | 6.695 | 19.098 | 24.241 | 6.566 | 0.929 | 62.152 | 378.838 | 0.609 |
+| SP1 v2 strict | Before | 238.006 | 26.927 | 18.314 | 25.224 | 6.584 | 38.979 | 354.034 | 2,011.116 | 2.984 |
+| SP1 v2 strict | After | 94.625 | 6.642 | 22.705 | 23.205 | 6.078 | 8.739 | 161.994 | 986.737 | 2.615 |
+| SP1 v2 shared-fixed | Before | 177.845 | 24.487 | 16.859 | 22.797 | 5.941 | 27.117 | 275.046 | 1,735.726 | 2.922 |
+| SP1 v2 shared-fixed | After | 85.781 | 6.615 | 22.802 | 23.803 | 6.997 | 7.617 | 153.615 | 932.366 | 2.407 |
+| leanVM Case A | Before | 180.692 | 24.849 | 16.357 | 22.062 | 5.976 | 70.730 | 320.666 | 1,787.287 | 3.035 |
+| leanVM Case A | After | 87.267 | 7.118 | 28.767 | 22.311 | 6.408 | 50.105 | 201.976 | 1,039.395 | 2.672 |
 
-ZisK saved most of its time in n22 and n20. Its n17 mean increased
-by 0.147 s. The Keccak path is unchanged. Case A starts at n20.
-Production and Counter regenerated n19 in 21.120 and 21.928 s and
-n17 in 6.179 and 6.504 s. Counter also regenerated n24 and n20 in
-39.675 s combined. These are single parity runs.
-
-A separate leanVM regeneration reproduced the guest opening, key and
-526,996-byte n26 proof. With the shared handle, proving took 190.976 s,
-or 190.985 s including verification. The full n26 harness took 263.436 s
-at 3.249 GiB peak RSS. This includes 42.279 s for the guest opening
-and about 30.085 s more to prepare the witness and register wiring.
-The separate bridge and shrink regeneration verified n24 in 24.217 s
-and n20 in 17.459 s. Both matched the frozen prefix byte for byte.
+The runs used fresh output directories and eight workers under the
+3.5 GiB guard with `MallocLargeCache=0`. The measured process excludes
+compilation and waiting for the guard. CPU is user plus system time.
+Peak RSS is the macOS `wait4` high-water mark. ZisK and strict SP1 ran
+baseline first. Shared-fixed ran the new binary first. Each comparison
+has one sample per version on a shared host. All four comparisons
+show lower wall and CPU totals. The largest reductions came from the
+dedicated AIR and bridge. Case A spent 12.410 seconds more in n20,
+which retained the same schedule and used a different proof input.
 
 ### SP1 registration and proof generation
 
-The forward baseline added a stopwatch around `late::prove` in the
-example. The reverse baseline used the untouched saved release binary,
-which only timed the full verified stage. The shared run followed the
-forward strict run. All five SP1 runs started without proof files.
+| Mode | Version | Registration | n26 prove only | Verified n26 |
+|---|---|---:|---:|---:|
+| SP1 v2 strict | Before | 38.492 | 237.999 | 238.006 |
+| SP1 v2 strict | After | 8.229 | 94.613 | 94.625 |
+| SP1 v2 shared-fixed | Before | 26.830 | 177.838 | 177.845 |
+| SP1 v2 shared-fixed | After | 7.291 | 85.764 | 85.781 |
 
-| Run | Registration | Proving call only | Verified n26 | Full chain |
+### Case A preparation
+
+The n26 harness regenerates the guest opening, then prepares the
+witness and registers the fixed commitment. Preparation total is
+cumulative through registration. These times are included in Other.
+The bridge and shrink were timed in a second process and the fixed core
+and Stage B in a third. Each boundary uses byte-checked fixtures.
+The totals sum these three process times, with peak RSS taken across
+the three. The baseline ran first.
+
+| Version | Guest opening | Further preparation | Prep total | n19 + n17 |
 |---|---:|---:|---:|---:|
-| Forward old | ≈38.830 | 414.699 | 414.708 | 555.895 |
-| Forward new | 25.806 | 183.530 | 183.538 | 273.757 |
-| Shared new | 24.846 | 153.616 | 153.623 | 240.553 |
-| Reverse new | 29.775 | 254.054 | 254.062 | 362.397 |
-| Reverse old | ≈34.990 | — | 252.898 | 369.577 |
-
-Old registration is the interval between the AIR and fixed-root log
-lines. New registration and proving calls have dedicated timers. The
-shared run saved 29.914 s inside proving relative to the adjacent strict
-run, with 1,671.803 CPU seconds for the full chain. Host contention
-makes the forward wall-time reduction a poor predictor. In reverse,
-verified n26 took 1.164 s longer, even as full-chain CPU time fell.
+| Before | 42.044 | 28.191 | 70.235 | 28.037 |
+| After | 41.831 | 7.884 | 49.715 | 28.719 |
 
 ### Kernel measurements
 
-The M4 Pro microbenchmarks used identical inputs, alternating order and
-output checks. Times are median milliseconds after warmup. Each column
+The earlier M4 Pro microbenchmarks reported in `5235f79` used identical
+inputs, alternating order and output checks. Times are median milliseconds after warmup. Each column
 compares the same amount of work at a fixed worker count. Batches scale
 with the number of workers except for the fixed-size n14 proof.
 

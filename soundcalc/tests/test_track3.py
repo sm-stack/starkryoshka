@@ -14,12 +14,12 @@ def test_chain():
     terms = track3.air_terms()
     assert all(isinstance(x, Fraction) and x > 0 for x in terms.values())
     assert track3.N22.log_degree == 22
-    assert track3.N22.log_inv_rate == 4
-    assert track3.N22.explicit_m == 6
+    assert track3.N22.log_inv_rate == 2
+    assert track3.N22.explicit_m == 24
     assert track3.N22.folding_factors == [4, 4, 4, 4]
     assert track3.N22.domain_shrink == [2, 2, 2, 1]
-    assert track3.N22.num_queries == [58, 39, 30, 24]
-    assert track3.N22.grinding_bits_queries == [24, 24, 22, 20]
+    assert track3.N22.num_queries == [128, 62, 41, 31]
+    assert track3.N22.grinding_bits_queries == [16] * 4
     config = track3.N22.config()
     assert config.num_ood_samples == [1, 1, 1]
     assert config.grinding_bits_ood == [0, 0, 0]

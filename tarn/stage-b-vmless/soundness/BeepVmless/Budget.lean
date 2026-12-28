@@ -40,10 +40,11 @@ def union (air : ℚ) := air + Pins.bridge + Pins.shrink + coreError + outerErro
 
 theorem sharp :
     coreError < 117574 / 1000000 * limit ∧ outerError < 308550 / 1000000 * limit ∧
-    union Pins.leanVM < 540264 / 1000000 * limit := by
+    union Pins.leanVM < limit / 2 ∧ union Pins.zisk < limit / 2 ∧
+    union Pins.sp1 < limit / 2 := by
   unfold union
   rw [exact_core, exact_outer]
-  norm_num [Pins.core, Pins.outer, Pins.leanVM, Pins.bridge, Pins.shrink, limit]
+  norm_num [Pins.core, Pins.outer, Pins.leanVM, Pins.zisk, Pins.sp1, Pins.bridge, Pins.shrink, limit]
 
 def admitted (air : ℚ) : Prop :=
   air ≤ limit / 8 ∧ Pins.bridge ≤ limit / 8 ∧ Pins.shrink ≤ limit / 8 ∧

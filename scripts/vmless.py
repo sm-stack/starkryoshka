@@ -171,8 +171,23 @@ def check_pins(expected, actual, label):
         raise ValueError(f"{MANIFEST.name} mismatch ({label}): {', '.join(sorted(different))}")
 
 
+def qualification_hashes():
+    paths = [SOUNDNESS / "BeepVmless" / name for name in ("Pins.lean", "Budget.lean")]
+    paths += [PROOFS / f"{name}.bin" for name in NAMES]
+    paths += [BASE / f"{name}.statement" for name in NAMES]
+    paths += [BASE / "case_a.json", BASE / "registry.json"]
+    paths += [ROOT / f"crates/{name}-verifier/fixtures/{name}.{ext}"
+              for name in ("zisk", "sp1") for ext in ("bin", "json")]
+    return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(paths)}
+
+
 def checked_inputs():
     expected = json.loads(MANIFEST.read_text())
+    # Measured data is separate from the compiler inputs. The Osaka runner
+    # pins the whole file. Check the exact witnesses and budget inputs here.
+    qualification = expected.pop("qualification")
+    check_pins(qualification["sha256"], qualification_hashes(), "qualification SHA-256")
     pins = expected.pop("runtimes")
     compiler = expected.pop("solc")
     inputs = build_inputs()
@@ -544,7 +559,9 @@ if __name__ == "__main__":
         _, dispatch = setup_registry()
         pins["Dispatch"] = runtime_pin(dispatch)
         path = TMP / "vmless-manifest.json"
-        snapshot = dict(inputs, solc=compiler_settings(), runtimes=pins)
+        # A new release must supply fresh measurements after replay.
+        snapshot = dict(inputs, solc=compiler_settings(), runtimes=pins,
+                        qualification={"sha256": qualification_hashes()})
         path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n")
         print(f"Review candidate {path} against {MANIFEST}")
     elif action == "verify":

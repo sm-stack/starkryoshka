@@ -1,4 +1,5 @@
 """Exact I-4 error budgets, trace dimensions and wire costs for the fixed verifier."""
+import json
 from fractions import Fraction
 from math import log2
 from pathlib import Path
@@ -137,24 +138,33 @@ def compose():
 def wire_costs():
     """Actual verifyFor ABI lengths and data charges, without executing L1."""
     crates = Path(__file__).resolve().parents[2] / "crates"
-    proofs = crates / "stage-b-core-pcs/fixtures/vmless"
-    statements = proofs.parent
-    keys = (
-        ("production", bytes.fromhex("0000000000000001000000000000000200000000000000030000000000000004")),
-        ("counter", bytes([7]) * 32),
-        ("case_a", bytes.fromhex("1959e63eca1e4db4d6eae324e25d0e1b36e69a98c8f0f53e2d21c857d93dd089")),
-    )
+    base = crates / "stage-b-core-pcs/fixtures"
+    registry = json.loads((base / "registry.json").read_text())
+
+    def routes():
+        # Match registration order in scripts/track_osaka.py. All three
+        # dedicated programs are first within their respective VM IDs.
+        for name, vm in (("case_a", 3), ("zisk", 0), ("sp1", 1)):
+            directory = base if name == "case_a" else crates / f"{name}-verifier/fixtures"
+            info = json.loads((directory / f"{name}.json").read_text())
+            proofs = base / "vmless" if name == "case_a" else directory
+            yield name, vm, 0, info["vk"], bytes.fromhex(info["pvh"][2:]), proofs
+        for i, (name, key) in enumerate((("production", "vk"), ("counter", "counterVk")), 1):
+            raw = (base / f"{name}.statement").read_bytes()
+            if len(raw) != 65 or raw[0] != 3:
+                raise ValueError("invalid statement")
+            yield name, 3, i, registry[key], raw[33:], base / "vmless"
 
     def word(x):
         return x.to_bytes(32, "big")
 
-    for i, (name, key) in enumerate(keys):
+    for name, vm, index, vk, pvh, proofs in routes():
         proof = (proofs / f"{name}.bin").read_bytes()
-        raw = (statements / f"{name}.statement").read_bytes()
-        if len(raw) != 65 or raw[0] != 3 or not 0 < len(proof) <= MAX_PROOF:
+        key = bytes.fromhex(vk[2:])
+        if len(key) != 32 or len(pvh) != 32 or not 0 < len(proof) <= MAX_PROOF:
             raise ValueError("invalid fixture")
-        header = (bytes.fromhex("acc1ad91") + word(3) + word(i) + key
-                  + raw[33:] + word(160) + word(len(proof)))
+        header = (bytes.fromhex("acc1ad91") + word(vm) + word(index) + key
+                  + pvh + word(160) + word(len(proof)))
         call = header + proof + bytes(-len(proof) % 32)
         tokens = 4 * len(call) - 3 * call.count(0)
         yield name, len(proof), len(call), 21000 + 4 * tokens, 21000 + 10 * tokens

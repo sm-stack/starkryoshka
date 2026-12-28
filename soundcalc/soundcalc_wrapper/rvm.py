@@ -1,7 +1,7 @@
 """Starkryoshka v2 Field-Native Recursion VM (RVM) 128-bit BCHKS25 JBR soundness analysis.
 
 Models the wrapper chain:
-1. Step 1 (Adapter RVM, extensible, n24): 64-col multiplexed AIR + LogUp bus, 2-tree 4-ary
+1. Step 1 (Adapter RVM, extensible, n22): 64-col multiplexed AIR + LogUp bus, 2-tree 4-ary
    Poseidon2 WHIR.
 2. Intermediate shrink (n20): the same machine and program shape at 2^14 rows.
 3. Core shrink (immutable, n19): the same machine at 2^13 rows in one tree. A quaternary
@@ -48,19 +48,19 @@ class RvmLayerSpec:
     profile: Profile
 
 
-# Step 1: Adapter RVM (n24 = 2^18 x 64, 2-tree main+aux)
-STEP1_ADAPTER_N24 = RvmLayerSpec(
-    name="rvm_step1_n24",
-    row_log=18,
+# Step 1: Adapter RVM (n22 = 2^16 x 64, 2-tree main+aux)
+BRIDGE_N22 = RvmLayerSpec(
+    name="rvm_step1_n22",
+    row_log=16,
     trees_r0=2,
     profile=Profile(
-        log_degree=24,
+        log_degree=22,
         log_inv_rate=4,
-        explicit_m=6,
+        explicit_m=17,
         folding_factors=[4, 4, 4, 4],
         domain_shrink=[2, 2, 2, 1],
-        num_queries=[58, 39, 30, 24],
-        grinding_bits_queries=[24, 24, 22, 20],
+        num_queries=[60, 40, 30, 24],
+        grinding_bits_queries=[18] * 4,
         hash_size_bits=256,
         insecure_test_only=False,
     ),
@@ -219,4 +219,4 @@ def analyze_rvm_layer(spec: RvmLayerSpec) -> Analysis:
     return replace(a, piop=piop, union=union)
 
 
-RVM_CHAIN = (STEP1_ADAPTER_N24, SHRINK_N20, CORE_SHRINK_N19)
+RVM_CHAIN = (BRIDGE_N22, SHRINK_N20, CORE_SHRINK_N19)

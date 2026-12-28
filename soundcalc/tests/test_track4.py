@@ -17,9 +17,9 @@ def test_chain():
     assert 2 * sum(layers.values())**2 <= LIMIT**2
     query = Fraction(9, 16) * Fraction(1017 * 2**21, track4.KOALA)
     assert track4.query_event() == query**94 * Fraction(509, track4.KOALA)
-    assert track4.PROFILE.explicit_m == 6
-    assert track4.PROFILE.num_queries == [58, 39, 30, 24, 21]
-    assert track4.PROFILE.grinding_bits_queries == [24, 24, 22, 20, 20]
+    assert track4.PROFILE.explicit_m == 15
+    assert track4.PROFILE.num_queries == [128, 62, 41, 31, 25]
+    assert track4.PROFILE.grinding_bits_queries == [16] * 5
 
 
 def test_admission_gate(monkeypatch):

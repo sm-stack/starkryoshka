@@ -135,18 +135,18 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
         ],
         &[
             hex!("636f756e74657201000000000000000200000000000000030000000000000004"),
-            hex!("9a78fb7e01ac048531947926dbe104564d3dcca7ea4ef3b7733d0ad1640b45a4"),
+            hex!("291181d20a0a3793fcfa354e5f34df1726d30e8fcf2fe9585b62c6362da51097"),
         ],
         &[
-            hex!("893d233547716c90456a3fc6b121efe11af82f80edce13055cda5530c1ac3b32"),
-            hex!("f862881179913cbbb50755f666e94741809c519a106f1d33b345e4ce02f1b1cd"),
-            hex!("0b78ed75bd0a7b409793eab738c501aad4182dffc4e3e64fc722ae264669e2f3"),
+            hex!("7b02d32ea1c0e042b13c5042ef09bc8e5244429ca32d0747531dcc98b35c4032"),
+            hex!("599b82f79a98f910e51d336ddb4615799e8ca7fe71d56e813f28ef64117efbd2"),
+            hex!("cb8605bea9466c96a04452bd09789ea8e459e08e7dac70cfc0b175f92ccf083b"),
         ],
     ];
     let keys = [
         hex!("0000000000000001000000000000000200000000000000030000000000000004"),
         [7; 32],
-        hex!("1959e63eca1e4db4d6eae324e25d0e1b36e69a98c8f0f53e2d21c857d93dd089"),
+        hex!("e5daba087b69d33d96cee81ca43fb26fa88397b6d07145f83d83963a6bef48f3"),
     ];
     let statements = [
         include_bytes!("../fixtures/production.statement"),

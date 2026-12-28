@@ -29,7 +29,7 @@ fn case_a_bridge_footprint() -> Result<(), crate::RvmError> {
         public_values_hash: [0; 32],
     };
     let (_, circuit) = bridge(&CaseA, &key, public, None)?;
-    let policy = Policy::ADAPTER_N24;
+    let policy = Policy::BRIDGE_N22;
     let layout = circuit.required_layout(policy.row_log());
     std::println!(
         "Case A n26 bridge {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",
@@ -350,7 +350,7 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
         data.extend(public.public_values_hash);
         std::fs::write(path.join("case_a.key"), data)?;
     }
-    let policy = Policy::ADAPTER_N24;
+    let policy = Policy::BRIDGE_N22;
     let (_, circuit) = bridge(&CaseA, &key, public, None)?;
     let layout = circuit.required_layout(policy.row_log());
     std::println!(

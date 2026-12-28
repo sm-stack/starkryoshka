@@ -1,6 +1,6 @@
 //! Case A verifier AIR. The fixed table is an instruction stream. Its
 //! commitment belongs to the verification key. The same evaluator runs
-//! natively and in the n24 circuit.
+//! natively and in the n22 circuit.
 #![allow(
     clippy::many_single_char_names,
     clippy::similar_names,
