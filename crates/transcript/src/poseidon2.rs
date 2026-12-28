@@ -519,37 +519,21 @@ impl Coins for StageATranscript {
                     if n >= best.load(Ordering::Relaxed) {
                         return;
                     }
-                    let mut st = [[Fp::ZERO; 4]; 16];
-                    #[allow(
-                        clippy::needless_range_loop,
-                        reason = "Write four nonce states across 16 AoSoA lanes"
-                    )]
-                    for l in 0..4 {
-                        let a = Fp::from_u64(n + l as u64);
-                        let a2 = a + a;
-                        let a3 = a2 + a;
-                        let col0 = a2 + c[0];
-                        let col1 = a + c[1];
-                        let col2 = a + c[2];
-                        let col3 = a3 + c[3];
-                        st[0][l] = a2 + col0;
-                        st[1][l] = a + col1;
-                        st[2][l] = a + col2;
-                        st[3][l] = a3 + col3;
-                        st[4][l] = col0;
-                        st[5][l] = col1;
-                        st[6][l] = col2;
-                        st[7][l] = col3;
-                        st[8][l] = col0;
-                        st[9][l] = col1;
-                        st[10][l] = col2;
-                        st[11][l] = col3;
-                        st[12][l] = c[0] + col0;
-                        st[13][l] = c[1] + col1;
-                        st[14][l] = c[2] + col2;
-                        st[15][l] = c[3] + col3;
+                    // Build the four lazy lanes directly. The two middle
+                    // blocks have the same image for a one-word message.
+                    let mut lanes = [[0_u64; 4]; 16];
+                    for (lane, nonce) in (n..n + 4).enumerate() {
+                        let a = Fp::from_u64(nonce);
+                        let twice = a + a;
+                        let contribution = [twice, a, a, twice + a];
+                        for (i, x) in contribution.into_iter().enumerate() {
+                            let col = x + c[i];
+                            lanes[i][lane] = (x + col).as_u64();
+                            lanes[4 + i][lane] = col.as_u64();
+                            lanes[8 + i][lane] = col.as_u64();
+                            lanes[12 + i][lane] = (c[i] + col).as_u64();
+                        }
                     }
-                    let mut lanes: [[u64; 4]; 16] = core::array::from_fn(|i| st[i].map(Fp::as_u64));
                     rounds_lazy(&mut lanes);
                     for (l, &word) in lanes[0].iter().enumerate() {
                         if meets_work(Fp::from_u64(word), bits) {

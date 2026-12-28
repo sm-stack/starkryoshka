@@ -261,15 +261,21 @@ impl Poseidon2Merkle4 {
         for _ in 0..bits / 2 {
             let prev = levels.last().ok_or(Error::InvalidTreeSize)?;
             let next = if prev.len() >= 16 {
-                prev.as_chunks::<16>()
+                // Fill the exact parent level directly, without per-job
+                // vectors or concatenating a parallel flat_map.
+                let mut parents = vec![Digest::default(); prev.len() / 4];
+                parents
+                    .as_chunks_mut::<4>()
                     .0
-                    .par_iter()
-                    .flat_map_iter(|chunk| {
-                        let groups =
-                            core::array::from_fn(|l| core::array::from_fn(|c| chunk[4 * l + c]));
-                        node_x4(groups)
-                    })
-                    .collect()
+                    .par_iter_mut()
+                    .zip(prev.as_chunks::<16>().0)
+                    .with_min_len(64)
+                    .for_each(|(dst, chunk)| {
+                        *dst = node_x4(core::array::from_fn(|l| {
+                            core::array::from_fn(|c| chunk[4 * l + c])
+                        }));
+                    });
+                parents
             } else {
                 prev.as_chunks::<4>()
                     .0

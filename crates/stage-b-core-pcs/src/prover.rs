@@ -79,15 +79,15 @@ fn zerocheck(
             .into_par_iter()
             .with_min_len(8)
             .map(|i| {
-                let mut row = [Ef::ZERO; WIDTH];
+                let mut row: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i]);
+                let step: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i + 1] - row[k]);
                 let mut out = [Ef::ZERO; DEGREE + 1];
-                for (x, o) in out.iter_mut().enumerate() {
-                    let x = Ef::from_u64(x as u64);
-                    for (cell, col) in row.iter_mut().zip(&cols) {
-                        *cell = col[2 * i] + x * (col[2 * i + 1] - col[2 * i]);
-                    }
+                for o in &mut out {
                     let (cur, next, shift, s) = split(&row);
                     *o = weights[i] * evaluate(&cur, &next, &shift, &s, consts, alpha);
+                    for (cell, &delta) in row.iter_mut().zip(&step) {
+                        *cell += delta;
+                    }
                 }
                 out
             })
@@ -146,6 +146,10 @@ impl Sink for Dense<'_> {
 /// # Errors
 /// Reject an invalid machine, unauthenticated tape or failed BEEP opening.
 pub fn prove(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
+    starkryoshka_transcript::prover_pool()?.install(|| wrap(public, inner))
+}
+
+fn wrap(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
     let (raw, tape) = inner.split_at_checked(PUBLIC).ok_or(Error::Encoding)?;
     let p = reduce(public, raw)?;
     let replay = Replay::new(public, &p);

@@ -114,6 +114,27 @@ fn fixture(air: &Test) -> Result<(Key, PublicInputs)> {
     Ok((key, public))
 }
 #[test]
+fn worker_counts_preserve_four_table_proof() -> Result<()> {
+    let air = Test([23]);
+    let (key, public) = fixture(&air)?;
+    let make = |workers| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map_err(|_| RvmError::Transcript)?
+            .install(|| {
+                prover::run(&air, &key, public, &air, |t, early| {
+                    let q = air.quotient(early)?;
+                    Ok((bind_quotient(t, &q)?, q))
+                })
+            })
+    };
+    let proof = make(1)?;
+    assert_eq!(proof, make(4)?);
+    verify(&air, &key, public, &proof)
+}
+
+#[test]
 fn four_tables_bind_key_shape_and_late_values() -> Result<()> {
     let air = Test([23]);
     let (key, public) = fixture(&air)?;

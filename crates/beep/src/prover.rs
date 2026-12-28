@@ -28,6 +28,9 @@ pub(crate) fn encode<F, D: Send + Copy + Default>(
 where
     F: Fn(u64, &[Vec<Fp>], &mut [D]) -> Result<()> + Sync,
 {
+    // Both remainder buffers together occupy at most 512 KiB for the
+    // 4096-point production blocks. The subproduct tree stays shared.
+    const BATCH: usize = 8;
     let n = polys.first().map_or(0, Vec::len);
     if !n.is_power_of_two() || n < 2 || log_domain < n.trailing_zeros() {
         return Err(Error::Params);
@@ -35,18 +38,23 @@ where
     let ntt = Ntt::new(n.trailing_zeros() + 1)?;
     let revs: Vec<Vec<Fp>> = polys.par_iter().map(|f| Tree::reversed(&ntt, f)).collect();
     let mut digests = vec![D::default(); 1usize << log_domain];
-    digests
-        .par_chunks_mut(n)
-        .enumerate()
-        .try_for_each(|(b, out)| {
+    digests.par_chunks_mut(n).enumerate().try_for_each_init(
+        || {
+            (
+                Scratch::new(n, BATCH.min(polys.len())),
+                vec![vec![Fp::ZERO; n]; polys.len()],
+            )
+        },
+        |(scratch, values), (b, out)| {
             let first = (b * n) as u64;
             let points = (0..n as u64).map(|i| point(round, first + i)).collect();
             let tree = Tree::new(&ntt, points);
-            let mut scratch = Scratch::new(n, polys.len());
-            let mut values = vec![vec![Fp::ZERO; n]; polys.len()];
-            tree.eval(&ntt, &revs, &mut values, &mut scratch);
-            leaves(first, &values, out)
-        })?;
+            for (inputs, outputs) in revs.chunks(BATCH).zip(values.chunks_mut(BATCH)) {
+                tree.eval(&ntt, inputs, outputs, scratch);
+            }
+            leaves(first, values, out)
+        },
+    )?;
     Ok(digests)
 }
 
@@ -186,7 +194,7 @@ fn open<H: Hasher, T: starkryoshka_field::Element>(
     params: &Params,
     round: usize,
     tree: &MerkleTree<H>,
-    leaf: impl Fn(Fp) -> Vec<T>,
+    leaf: impl Fn(Fp) -> Vec<T> + Sync,
     out: &mut Vec<u8>,
 ) -> Result<Vec<u64>> {
     let count = params.queries[round];
@@ -200,12 +208,20 @@ fn open<H: Hasher, T: starkryoshka_field::Element>(
     let mut sorted = drawn.clone();
     let distinct = unique(&mut sorted);
     sorted.truncate(distinct);
-    for &i in &sorted {
-        for x in leaf(point(TREE[round], i)) {
-            for c in x.coefficients() {
-                out.extend(c.to_be_bytes());
+    let payloads: Vec<Vec<u8>> = sorted
+        .par_iter()
+        .map(|&i| {
+            let mut bytes = Vec::new();
+            for x in leaf(point(TREE[round], i)) {
+                for c in x.coefficients() {
+                    bytes.extend(c.to_be_bytes());
+                }
             }
-        }
+            bytes
+        })
+        .collect();
+    for bytes in payloads {
+        out.extend(bytes);
     }
     for s in tree.open_multi(&sorted)? {
         out.extend(s);
@@ -489,6 +505,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             closing,
         } = s;
         let (t, params, r0) = (&mut t, self.params, Self::ROWS0);
+        let table = &self.table;
         let q0 = open(
             t,
             &params,
@@ -496,7 +513,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             &self.tree,
             |x| {
                 (0..r0)
-                    .map(|i| horner_base((0..WIDTH0).map(|j| self.table[i + r0 * j]), x))
+                    .map(|i| horner_base((0..WIDTH0).map(|j| table[i + r0 * j]), x))
                     .collect()
             },
             &mut out,

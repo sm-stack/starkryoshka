@@ -2,6 +2,10 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 mod keccak_fast;
+#[cfg(feature = "prover")]
+mod pool;
+#[cfg(feature = "prover")]
+pub use pool::prover_pool;
 pub mod poseidon2;
 pub mod protocol;
 use core::marker::PhantomData;
@@ -47,6 +51,9 @@ pub enum TranscriptError {
     /// The prover tried every u64 nonce.
     #[cfg(feature = "prover")]
     NonceExhausted,
+    /// The host could not start the bounded prover workers.
+    #[cfg(feature = "prover")]
+    WorkerPool,
 }
 
 impl core::fmt::Display for TranscriptError {
@@ -60,6 +67,8 @@ impl core::fmt::Display for TranscriptError {
             Self::InvalidNonce => "nonce fails the grinding check",
             #[cfg(feature = "prover")]
             Self::NonceExhausted => "no valid u64 nonce",
+            #[cfg(feature = "prover")]
+            Self::WorkerPool => "failed to start prover workers",
         })
     }
 }

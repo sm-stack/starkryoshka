@@ -256,9 +256,8 @@ fn tables(
 }
 fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>, RvmError> {
     const N: usize = TERMS.div_ceil(GROUP);
-    let mut result = vec![Fp::ZERO; CELLS];
-    let mut sum = Ef::ZERO;
-    for i in 0..HEIGHT {
+    let (result, sum) = starkryoshka_rvm::witness::lookup_table(HEIGHT, |i, row| {
+        let mut sum = Ef::ZERO;
         let f = |j: usize| fixed[j * HEIGHT + i];
         let v = |j: usize| {
             let k = physical(j);
@@ -268,16 +267,10 @@ fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>
                 first[(k - 64) * HEIGHT + i]
             }
         };
-        let mut write = |j: usize, x: Ef| {
-            for (k, c) in x.0.into_iter().enumerate() {
-                result[(j + k) * HEIGHT + i] = c;
-            }
-        };
         let op = (1..=LAST)
             .find(|&op| f(48 + op % 8) * f(56 + op / 8) == Fp::ONE)
             .unwrap_or(0);
         let n = cubes(op);
-        write(0, sum);
         let mut nums = [Ef::ZERO; N];
         let mut dens = [Ef::ONE; N];
         let mut products = [Ef::ONE; N];
@@ -315,16 +308,16 @@ fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>
         for j in (0..N).rev() {
             let fraction = nums[j] * inv * products[j];
             inv *= dens[j];
-            write(3 + 3 * j, fraction);
+            row[3 + 3 * j..6 + 3 * j].copy_from_slice(&fraction.0);
             sum += fraction;
         }
         for j in 0..n.min(7) {
             let pos = square_limb(j, full(op), 0);
             let high = v(square_limb(j, full(op), 1));
-            result[(57 + j) * HEIGHT + i] =
-                v(pos) * (high - field(MAX_HI)).inv().unwrap_or_default();
+            row[57 + j] = v(pos) * (high - field(MAX_HI)).inv().unwrap_or_default();
         }
-    }
+        Ok(sum)
+    })?;
     if sum != Ef::ZERO {
         return Err(RvmError::Relation);
     }

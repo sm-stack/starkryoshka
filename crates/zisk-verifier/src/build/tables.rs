@@ -83,7 +83,10 @@ mod tests {
         let refs = openings[GROUPS.len()..].as_chunks_mut::<4>().0;
         // The second group contains references 1 and 2.
         refs[2][3] = refs[1][3];
-        assert_eq!(validate(CODE, CONSTANTS, &openings), Err(RvmError::Encoding));
+        assert_eq!(
+            validate(CODE, CONSTANTS, &openings),
+            Err(RvmError::Encoding)
+        );
     }
 
     #[test]

@@ -5,6 +5,37 @@ fn random(seed: &mut u64) -> Fp {
     *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
     Fp::from_u64(*seed)
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn dif_matches_natural_order() -> Result<(), FieldError> {
+    fn check<T: Coefficient + Eq + core::fmt::Debug>(
+        mut values: alloc::vec::Vec<T>,
+    ) -> Result<(), FieldError> {
+        let log = values.len().trailing_zeros();
+        let plan = DifPlan::new(log)?;
+        let mut reversed = values.clone();
+        plan.coset_transform_bit_reversed(&mut reversed, Fp::COSET_SHIFT)?;
+        coset_ntt_in_place(&mut values, Fp::COSET_SHIFT)?;
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(
+                *value,
+                reversed[i.reverse_bits().unbounded_shr(usize::BITS - log)]
+            );
+        }
+        Ok(())
+    }
+    let mut seed = 17;
+    for log in [0, 1, 2, 3, 6, 12, 13] {
+        check((0..1 << log).map(|_| random(&mut seed)).collect())?;
+        check(
+            (0..1 << log)
+                .map(|_| Ef(core::array::from_fn(|_| random(&mut seed))))
+                .collect(),
+        )?;
+    }
+    Ok(())
+}
 #[test]
 fn bigint_oracle() {
     let prime = BigUint::from(MODULUS);
@@ -34,6 +65,30 @@ fn bigint_oracle() {
         );
     }
     assert_eq!(Fp::from_be_bytes(&MODULUS.to_be_bytes()), None);
+}
+#[test]
+fn cubic_products_match_karatsuba() {
+    let mut seed = 11;
+    let mut next = || match random(&mut seed).as_u64() % 6 {
+        0 => Fp::MINUS_ONE,
+        1 => Fp::ZERO,
+        _ => random(&mut seed),
+    };
+    for _ in 0..4096 {
+        let [a0, a1, a2, b0, b1, b2] = core::array::from_fn(|_| next());
+        let (low, mid, high) = (a0 * b0, a1 * b1, a2 * b2);
+        let linear = (a0 + a1) * (b0 + b1) - low - mid;
+        let quadratic = (a0 + a2) * (b0 + b2) - low - high + mid;
+        let cubic = (a1 + a2) * (b1 + b2) - mid - high;
+        assert_eq!(
+            Ef([a0, a1, a2]) * Ef([b0, b1, b2]),
+            Ef([low + cubic, linear + cubic + high, quadratic + high])
+        );
+    }
+    assert_eq!(
+        Ef([Fp::MINUS_ONE; 3]).square(),
+        Ef([3, 5, 4].map(Fp::from_u64))
+    );
 }
 #[test]
 fn cubic() {

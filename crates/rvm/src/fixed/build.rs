@@ -16,6 +16,7 @@ use crate::{
     witness::permutation,
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
+use rayon::prelude::*;
 use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_transcript::{
     poseidon2::{Poseidon2, StageATranscript},
@@ -297,6 +298,23 @@ fn split(x: &[Ef; WIDTH]) -> (Row<Ef>, Selectors) {
     )
 }
 
+fn copy_rows(table: &[Fp], coins: [Ef; 2]) -> (Vec<[Ef; WIDTH]>, Vec<[Ef; 2]>) {
+    let mut leaves = vec![[Ef::ZERO, Ef::ONE]; ROWS * gkr::LEAVES];
+    let rows = leaves
+        .as_chunks_mut::<{ gkr::LEAVES }>()
+        .0
+        .par_iter_mut()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let a = extended(table, i);
+            let (row, s) = split(&a);
+            chunk[..24].copy_from_slice(&links(&row, &s, coins));
+            a
+        })
+        .collect();
+    (rows, leaves)
+}
+
 /// One-tree machine reduction, before opening its commitment.
 pub struct OneTreePrefix {
     /// Private lookup and zerocheck messages.
@@ -334,19 +352,7 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
     let mut coins = [Ef::ZERO; 2];
     t.challenge_fields(b"copies", 0, &mut coins)?;
     let mut bytes = Vec::new();
-    let mut rows = Vec::with_capacity(ROWS);
-    let mut leaves = vec![[Ef::ZERO, Ef::ONE]; ROWS * gkr::LEAVES];
-    for (i, chunk) in leaves
-        .as_chunks_mut::<{ gkr::LEAVES }>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        let a = extended(table, i);
-        let (row, s) = split(&a);
-        chunk[..24].copy_from_slice(&links(&row, &s, coins));
-        rows.push(a);
-    }
+    let (mut rows, leaves) = copy_rows(table, coins);
     let leaf = gkr::prove(&mut t, &mut bytes, leaves, LOG, Ef::ZERO, true)?;
     let alpha = t.challenge_field(b"alpha", 0)?;
     let weights = proof::batch(&leaf.term, leaf.lambda);
@@ -356,18 +362,26 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
     published.extend([leaf.lambda, alpha]);
     for j in 0..LOG {
         let eq = eq_table(&leaf.row[j + 1..LOG]);
-        let mut values = [Ef::ZERO; 9];
-        for (pair, &w) in rows.as_chunks::<2>().0.iter().zip(&eq) {
-            let mut a = pair[0];
-            let delta: [Ef; WIDTH] = core::array::from_fn(|k| pair[1][k] - a[k]);
-            for value in &mut values {
-                let (row, s) = split(&a);
-                *value += w * evaluate(&row, &s, &words, coins, alpha, &weights);
-                for (x, &d) in a.iter_mut().zip(&delta) {
-                    *x += d;
+        let zero = || [Ef::ZERO; 9];
+        let mut values = rows
+            .as_chunks::<2>()
+            .0
+            .par_iter()
+            .zip(&eq)
+            .with_min_len(8)
+            .fold(zero, |mut sums, (pair, &w)| {
+                let mut a = pair[0];
+                let delta: [Ef; WIDTH] = core::array::from_fn(|k| pair[1][k] - a[k]);
+                for value in &mut sums {
+                    let (row, s) = split(&a);
+                    *value += w * evaluate(&row, &s, &words, coins, alpha, &weights);
+                    for (x, &d) in a.iter_mut().zip(&delta) {
+                        *x += d;
+                    }
                 }
-            }
-        }
+                sums
+            })
+            .reduce(zero, |a, b| core::array::from_fn(|k| a[k] + b[k]));
         if values[0] + leaf.row[j] * (values[1] - values[0]) != claim {
             return Err(RvmError::Relation);
         }
@@ -376,12 +390,13 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
         bytes.extend(message.iter().flat_map(|x| x.to_be_bytes()));
         let r = proof::sumcheck_round(&mut t, b"zerocheck", j, &message, leaf.row[j], &mut claim)?;
         published.push(r);
-        for i in 0..rows.len() / 2 {
-            rows[i] = core::array::from_fn(|k| {
-                rows[2 * i][k] + r * (rows[2 * i + 1][k] - rows[2 * i][k])
-            });
-        }
-        rows.truncate(rows.len() / 2);
+        rows = rows
+            .as_chunks::<2>()
+            .0
+            .par_iter()
+            .with_min_len(32)
+            .map(|[a, b]| core::array::from_fn(|k| a[k] + r * (b[k] - a[k])))
+            .collect();
     }
     let openings = &rows[0][..MAIN_OPENINGS];
     published.extend_from_slice(openings);

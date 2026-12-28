@@ -285,16 +285,9 @@ impl Prover for Execution {
         Ok([Ef::ZERO; QUOTIENT])
     }
     fn first(&self, point: &Point) -> Result<Vec<Fp>, RvmError> {
-        let mut table = vec![Fp::ZERO; HEIGHT * 64];
         let bus = &point.early.bus;
-        let mut sum = Ef::ZERO;
-        for i in 0..HEIGHT {
-            let mut write = |col: usize, x: Ef| {
-                for j in 0..3 {
-                    table[(col + j) * HEIGHT + i] = x.0[j];
-                }
-            };
-            write(0, sum);
+        let (table, sum) = starkryoshka_rvm::witness::lookup_table(HEIGHT, |i, row| {
+            let mut sum = Ef::ZERO;
             for j in 0..PORTS / 2 {
                 let mut v = Ef::ZERO;
                 for k in [2 * j, 2 * j + 1] {
@@ -308,9 +301,10 @@ impl Prover for Execution {
                     }
                 }
                 sum += v;
-                write(3 + 3 * j, v);
+                row[3 + 3 * j..6 + 3 * j].copy_from_slice(&v.0);
             }
-        }
+            Ok(sum)
+        })?;
         if sum != Ef::ZERO {
             return Err(RvmError::Relation);
         }

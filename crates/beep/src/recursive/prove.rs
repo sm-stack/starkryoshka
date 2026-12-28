@@ -6,6 +6,7 @@ use crate::{
     verifier::{absorb_answers, draw_samples},
 };
 use alloc::{vec, vec::Vec};
+use rayon::prelude::*;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::{Poseidon2Merkle4, leaf_x4};
 use starkryoshka_transcript::{
@@ -65,7 +66,8 @@ impl<'a> Commitment<'a> {
         if table.len() != 1 << N {
             return Err(Error::Params);
         }
-        let polys: Vec<Vec<Fp>> = (0..128)
+        let polys: Vec<Vec<Fp>> = (0..128usize)
+            .into_par_iter()
             .map(|i| (0..WIDTH0).map(|j| table[i + 128 * j]).collect())
             .collect();
         let tree = commit(0, &polys)?;
@@ -74,7 +76,7 @@ impl<'a> Commitment<'a> {
         let (z, beta) = draw_samples(&mut t, b"beep/z0", b"beep/b0")?;
         let rows = core::array::from_fn(|i| {
             polys
-                .iter()
+                .par_iter()
                 .map(|p| horner_ext_at(p.iter().copied().map(Ef::from_base), z[i]))
                 .collect()
         });
@@ -134,7 +136,8 @@ impl<'a> Commitment<'a> {
         sumcheck(
             &mut t, &mut f, &mut w, &mut claim, 0, &beta, &mut rows, &mut out,
         )?;
-        let polys: Vec<Vec<Fp>> = (0..96)
+        let polys: Vec<Vec<Fp>> = (0..96usize)
+            .into_par_iter()
             .map(|i| (0..WIDTH1).map(|j| f[i / 3 + 32 * j].0[i % 3]).collect())
             .collect();
         let tree1 = commit(1, &polys)?;
@@ -181,19 +184,28 @@ impl<'a> Commitment<'a> {
             t.absorb_field(b"leafsum", round, sum)?;
             draws.sort_unstable();
             draws.dedup();
-            for &index in &draws {
-                let x = point([0, 1][r], index);
-                if r == 0 {
-                    for i in 0..128 {
-                        tape.extend(
-                            horner_base((0..WIDTH0).map(|j| table[i + 128 * j]), x).to_be_bytes(),
-                        );
+            let payloads: Vec<Vec<u8>> = draws
+                .par_iter()
+                .map(|&index| {
+                    let x = point([0, 1][r], index);
+                    let mut bytes = Vec::with_capacity(128 * 8);
+                    if r == 0 {
+                        for i in 0..128 {
+                            bytes.extend(
+                                horner_base((0..WIDTH0).map(|j| table[i + 128 * j]), x)
+                                    .to_be_bytes(),
+                            );
+                        }
+                    } else {
+                        for i in 0..32 {
+                            bytes.extend(row1_at(&polys, i, Ef::from_base(x)).to_be_bytes());
+                        }
                     }
-                } else {
-                    for i in 0..32 {
-                        tape.extend(row1_at(&polys, i, Ef::from_base(x)).to_be_bytes());
-                    }
-                }
+                    bytes
+                })
+                .collect();
+            for payload in payloads {
+                tape.extend(payload);
             }
             for sibling in merkle.open(&draws)? {
                 tape.extend(poseidon2::encode(sibling));

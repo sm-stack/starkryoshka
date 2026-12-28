@@ -864,7 +864,7 @@ mod prover {
     /// # Errors
     /// Rejects a trace that does not match the key or violates a constraint.
     pub fn prove<M: Air>(key: &Key<M>, public: PublicInputs, trace: &Trace<M>) -> Result<Vec<u8>> {
-        run(key, public, trace, true)
+        starkryoshka_transcript::prover_pool()?.install(|| run(key, public, trace, true))
     }
 
     /// The prover body. Tests disable `honest` to obtain proofs of false

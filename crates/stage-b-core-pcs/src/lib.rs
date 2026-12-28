@@ -117,6 +117,11 @@ pub mod vmless {
     /// Reject an invalid table, prefix or PCS opening.
     #[cfg(feature = "prover")]
     pub fn prove_core(public: PublicInputs, table: &[starkryoshka_field::Fp]) -> Result<Vec<u8>> {
+        starkryoshka_transcript::prover_pool()?.install(|| core_proof(public, table))
+    }
+
+    #[cfg(feature = "prover")]
+    fn core_proof(public: PublicInputs, table: &[starkryoshka_field::Fp]) -> Result<Vec<u8>> {
         use starkryoshka_rvm::{fixed, proof::lanes};
         let oracle =
             starkryoshka_beep::recursive::Commitment::new(&super::statement(public), table)?;

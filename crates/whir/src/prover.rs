@@ -53,9 +53,10 @@ const MAX_PARTS: usize = 16;
 fn reduce<T: Scalar>(table: &[T], out: &mut [T], power: Fp) {
     const BLOCK: usize = 1 << 11;
     let len = out.len();
+    let (rest, high) = table.split_at(table.len() - len);
     for (b, out) in out.chunks_mut(BLOCK).enumerate() {
-        out.fill(T::default());
-        for part in table.rchunks_exact(len) {
+        out.copy_from_slice(&high[b * BLOCK..b * BLOCK + out.len()]);
+        for part in rest.rchunks_exact(len) {
             for (dst, &v) in out.iter_mut().zip(&part[b * BLOCK..]) {
                 *dst = *dst * power + v;
             }
@@ -84,7 +85,13 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     // `parts` stays small. More cosets give every thread work at low rates,
     // and each of them needs a smaller buffer.
     let mut len = table.len();
-    while size / len < 4 * TASKS && table.len() / len < MAX_PARTS && len > 64 * width {
+    // At the first extension round of n26 both base trees are still
+    // live. Limit its NTT buffer to 12 MiB per worker.
+    let max_len = if T::DEGREE == 3 { 1 << 19 } else { usize::MAX };
+    while (size / len < 4 * TASKS || len > max_len)
+        && table.len() / len < MAX_PARTS
+        && len > 64 * width
+    {
         len /= 2;
     }
     let rate = size / len;
@@ -105,12 +112,15 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     let mut columns = vec![H::Digest::default(); rows * groups];
     let algebraic_group = COLUMNS == 4 && H::ALGEBRAIC;
     let binary_group = COLUMNS == 4 && !H::ALGEBRAIC;
-    columns.par_chunks_mut(rows).enumerate().try_for_each_init(
+    // Keep the per-job scratch alive across adjacent groups. At n26 a
+    // group uses a 32 MiB NTT buffer and 24 MiB of pending children.
+    let batches = columns.par_chunks_mut(rows).enumerate().with_min_len(2);
+    batches.try_for_each_init(
         || {
             (
                 vec![T::default(); len],
                 vec![H::Digest::default(); if binary_group { rows } else { 0 }],
-                vec![[H::Digest::default(); 4]; if algebraic_group { rows } else { 0 }],
+                vec![[H::Digest::default(); 3]; if algebraic_group { rows } else { 0 }],
             )
         },
         |(values, left, children), (group, roots)| -> Result<()> {
@@ -123,10 +133,6 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
                     chunk_idx.reverse_bits() >> (usize::BITS - row_bits)
                 }
             };
-            #[expect(
-                clippy::needless_range_loop,
-                reason = "offset indexes column shifts and child slots inside the grouped batch"
-            )]
             for offset in 0..COLUMNS {
                 let col = group * COLUMNS + offset;
                 if len == table.len() {
@@ -175,8 +181,22 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
                                 roots[r[lane]] = digests[lane];
                             }
                         } else if algebraic_group {
-                            for lane in 0..4 {
-                                children[r[lane]][offset] = digests[lane];
+                            // Keep children in DIF order. On the last column
+                            // compress immediately, then scatter only parents.
+                            let pending = &mut children[base_chunk..base_chunk + 4];
+                            if offset == 3 {
+                                let nodes = core::array::from_fn(|lane| {
+                                    let [first, second, third] = pending[lane];
+                                    [first, second, third, digests[lane]]
+                                });
+                                let parents = H::parent4_x4(nodes)?;
+                                for lane in 0..4 {
+                                    roots[r[lane]] = parents[lane];
+                                }
+                            } else {
+                                for lane in 0..4 {
+                                    pending[lane][offset] = digests[lane];
+                                }
                             }
                         } else if offset % 2 == 0 {
                             for lane in 0..4 {
@@ -225,7 +245,12 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
                         if COLUMNS == 1 {
                             roots[row] = leaf;
                         } else if algebraic_group {
-                            children[row][offset] = leaf;
+                            if offset == 3 {
+                                let [first, second, third] = children[row];
+                                roots[row] = H::parent4([first, second, third, leaf])?;
+                            } else {
+                                children[row][offset] = leaf;
+                            }
                         } else if offset % 2 == 0 {
                             left[row] = leaf;
                         } else {
@@ -237,22 +262,6 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
                                 H::parent(id, depth - 1, roots[row], pair)?
                             };
                         }
-                    }
-                }
-            }
-            if algebraic_group {
-                if rows >= 4 {
-                    for (dst, src) in roots
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(children.as_chunks::<4>().0)
-                    {
-                        *dst = H::parent4_x4(*src)?;
-                    }
-                } else {
-                    for (dst, &src) in roots.iter_mut().zip(children.iter()) {
-                        *dst = H::parent4(src)?;
                     }
                 }
             }
@@ -278,12 +287,7 @@ fn row_at<T: Scalar>(
 ) -> Result<()> {
     let x = base_point(p, i, index)?;
     let jump = x.pow_u64(row.len() as u64);
-    row.fill(T::default());
-    for chunk in table.rchunks_exact(row.len()) {
-        for (dst, &v) in row.iter_mut().zip(chunk) {
-            *dst = *dst * jump + v;
-        }
-    }
+    reduce(table, row, jump);
     starkryoshka_field::coset_ntt_in_place(row, x).map_err(|_| Error::Params)
 }
 
@@ -303,14 +307,35 @@ fn rows_at<T: Scalar>(
     i: usize,
     indices: &[u64],
 ) -> Result<Vec<Vec<T>>> {
-    indices
-        .par_iter()
-        .map(|&index| {
-            let mut row = vec![T::default(); 1 << p.k(i)];
-            row_at(table, p, i, index, &mut row)?;
-            Ok(row)
-        })
-        .collect()
+    // Scan a large coefficient table once per four requested rows. Keep
+    // these accumulators local and emit rows in the original query order.
+    const BATCH: usize = 4;
+    let width = 1 << p.k(i);
+    let mut out = vec![vec![T::default(); width]; indices.len()];
+    let (rest, high) = table.split_at(table.len() - width);
+    out.par_chunks_mut(BATCH)
+        .zip(indices.par_chunks(BATCH))
+        .try_for_each(|(rows, ids)| -> Result<()> {
+            let mut points = [Fp::ZERO; BATCH];
+            let mut jumps = [Fp::ZERO; BATCH];
+            for (lane, (&index, row)) in ids.iter().zip(&mut *rows).enumerate() {
+                points[lane] = base_point(p, i, index)?;
+                jumps[lane] = points[lane].pow_u64(width as u64);
+                row.copy_from_slice(high);
+            }
+            for chunk in rest.rchunks_exact(width) {
+                for (row, &jump) in rows.iter_mut().zip(&jumps) {
+                    for (dst, &v) in row.iter_mut().zip(chunk) {
+                        *dst = *dst * jump + v;
+                    }
+                }
+            }
+            for (row, x) in rows.iter_mut().zip(points) {
+                starkryoshka_field::coset_ntt_in_place(row, x).map_err(|_| Error::Params)?;
+            }
+            Ok(())
+        })?;
+    Ok(out)
 }
 
 struct Oracle<'t, H: Backend, T: Scalar> {
@@ -567,7 +592,11 @@ impl<'t> Lazy<'t> {
     }
     fn claim(&self) -> Ef {
         let term = |(sum, t): (&Vec<Ef>, &Tensor)| -> Ef {
-            sum.iter().zip(&t.rows).map(|(&x, &y)| x * y).sum()
+            sum.par_iter()
+                .zip(&t.rows)
+                .with_min_len(SERIAL)
+                .map(|(&x, &y)| x * y)
+                .sum()
         };
         self.sums.iter().zip(&self.terms).map(term).sum()
     }
@@ -874,7 +903,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         reason = "keep transcript state transitions in wire order"
     )]
     fn open_batch(
-        self,
+        mut self,
         context: H::Digest,
         claims: &[Claim],
         linear: Option<LinearClaim>,
@@ -979,12 +1008,15 @@ impl<'a, H: Backend> Committed<'a, H> {
                     check.terminal(table.len());
                 }
             } else {
+                // Borrow while building the next tree. Defer the copy
+                // needed for the next opening until both previous trees
+                // have been released (96 MiB of overlap at n26).
                 let committed =
-                    Oracle::<H, Ef>::new(p, i + 1, tree_id(i + 1), table.clone(), storage)?;
+                    Oracle::<H, Ef>::new(p, i + 1, tree_id(i + 1), table.as_slice(), storage)?;
                 let digest = H::root(&committed.tree);
                 H::write_root(&mut out, digest);
                 st.t.absorb_digest(b"root", round(i + 1), &digest)?;
-                next = Some(committed);
+                next = Some(committed.tree);
                 let point = ood(&mut st.t, round(i + 1), p.n() - used, p.domain(i + 1))?;
                 let answer = horner(&table, point);
                 if let Some(check) = &mut rank {
@@ -1009,7 +1041,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                     .open(p, i, queries.indices(), 0, &mut out)?;
             }
             if i == 0
-                && let Some(setup) = &self.setup
+                && let Some(setup) = self.setup.take()
             {
                 setup.open(p, i, queries.indices(), p.frontier_depth.into(), &mut out)?;
             }
@@ -1018,8 +1050,12 @@ impl<'a, H: Backend> Committed<'a, H> {
                     check.coset(&snapshot, base_point(p, i, index)?, 1 << p.k(i), last);
                 }
             }
-            if let Some(committed) = next {
-                oracle = Some(committed);
+            if let Some(tree) = next {
+                oracle = Some(Oracle {
+                    table: Cow::Owned(table.clone()),
+                    tree,
+                    storage,
+                });
             } else if !H::ALGEBRAIC {
                 continue;
             }
@@ -1143,6 +1179,12 @@ fn streaming_matches_dense_ntt() -> Result<()> {
     let reference = run(Storage::Dense)?;
     assert_eq!(reference, run(Storage::Full)?);
     assert_eq!(reference, run(Storage::Pruned)?);
+    let ids = [0, 5, 27, 31, 37, 100, 1023];
+    for (index, actual) in ids.into_iter().zip(rows_at(&table, params, 0, &ids)?) {
+        let mut expected = [Fp::ZERO; 16];
+        row_at(&table, params, 0, index, &mut expected)?;
+        assert_eq!(actual, expected);
+    }
     let x = base_point(params, 0, 37)?;
     let step = root(4)?;
     let mut row = [Fp::ZERO; 16];

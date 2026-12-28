@@ -87,13 +87,24 @@ impl Mul for Ef {
         reason = "Standard cubic coefficient notation"
     )]
     fn mul(self, r: Self) -> Self {
+        // Fold the high half of each product once using 2^64 = EPSILON.
+        // Each representative is below 2^96. After u^3 = u + 1 the
+        // largest coefficient has five terms, so a u128 suffices and
+        // we need only three canonical reductions per cubic product.
+        #[inline]
+        fn product(x: Fp, y: Fp) -> u128 {
+            let p = u128::from(x.0) * u128::from(y.0);
+            (p & u128::from(u64::MAX)) + (p >> 64) * u128::from(EPSILON)
+        }
         let [a, b, c] = self.0;
         let [d, e, f] = r.0;
-        let (ad, be, cf) = (a * d, b * e, c * f);
-        let t1 = (a + b) * (d + e) - ad - be;
-        let t2 = (a + c) * (d + f) - ad - cf + be;
-        let t3 = (b + c) * (e + f) - be - cf;
-        Self([ad + t3, t1 + t3 + cf, t2 + cf])
+        let cubic = product(b, f) + product(c, e);
+        let quartic = product(c, f);
+        Self([
+            Fp::from_u128(product(a, d) + cubic),
+            Fp::from_u128(product(a, e) + product(b, d) + cubic + quartic),
+            Fp::from_u128(product(a, f) + product(b, e) + product(c, d) + quartic),
+        ])
     }
 }
 impl From<Fp> for Ef {

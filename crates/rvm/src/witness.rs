@@ -7,6 +7,7 @@ use starkryoshka_field::{Ef, Fp};
 use starkryoshka_transcript::poseidon2::Digest;
 
 use crate::{
+    RvmError,
     air::{Air, Native, PUBLIC_CELL, PUBLIC_WORDS, Relation, Row, evaluate, terms},
     circuit::{Digits, Finished, Fold, Link},
     layout::{
@@ -14,6 +15,94 @@ use crate::{
         sbox as seventh, slot, small,
     },
 };
+
+// Split all columns at identical row boundaries, so every job can write
+// its rows directly into the final table without a row-major copy.
+fn stripes(table: &mut [Fp], height: usize, block: usize) -> Vec<Vec<&mut [Fp]>> {
+    let mut jobs: Vec<_> = (0..height.div_ceil(block))
+        .map(|_| Vec::with_capacity(COLS))
+        .collect();
+    for column in table.chunks_exact_mut(height) {
+        for (job, slice) in jobs.iter_mut().zip(column.chunks_mut(block)) {
+            job.push(slice);
+        }
+    }
+    jobs
+}
+
+/// Build a column-major lookup witness with an exclusive running sum in
+/// columns 0..3. The callback writes the remaining cells and returns the
+/// row's contribution. Callers decide whether the final total must vanish.
+///
+/// # Errors
+/// Rejects invalid dimensions, worker startup failures and row errors.
+pub fn lookup_table(
+    height: usize,
+    fill: impl Fn(usize, &mut [Fp; COLS]) -> Result<Ef, RvmError> + Sync,
+) -> Result<(Vec<Fp>, Ef), RvmError> {
+    const BLOCK: usize = 1024;
+    if height == 0 || height > isize::MAX as usize / core::mem::size_of::<[Fp; COLS]>() {
+        return Err(RvmError::Statement);
+    }
+    let mut table = vec![Fp::ZERO; height * COLS];
+    let mut jobs = stripes(&mut table, height, BLOCK);
+    let pool = starkryoshka_transcript::prover_pool()?;
+    let totals = pool.install(|| {
+        jobs.par_iter_mut()
+            .enumerate()
+            .map(|(block, columns)| {
+                let mut sum = Ef::ZERO;
+                for r in 0..columns[0].len() {
+                    let mut cells = [Fp::ZERO; COLS];
+                    let contribution = fill(block * BLOCK + r, &mut cells)?;
+                    cells[SUM..SUM + 3].copy_from_slice(&sum.0);
+                    for (column, value) in columns.iter_mut().zip(cells) {
+                        column[r] = value;
+                    }
+                    sum += contribution;
+                }
+                Ok(sum)
+            })
+            .collect::<Result<Vec<_>, RvmError>>()
+    })?;
+    // Prefix only the small vector of block totals in row order.
+    let mut total = Ef::ZERO;
+    for (columns, offset) in jobs.iter_mut().zip(totals) {
+        for (column, value) in columns[SUM..SUM + 3].iter_mut().zip(total.0) {
+            for cell in &mut **column {
+                *cell += value;
+            }
+        }
+        total += offset;
+    }
+    Ok((table, total))
+}
+
+#[test]
+fn lookup_prefix_across_partial_blocks() -> Result<(), RvmError> {
+    const N: usize = 2051;
+    let contribution = |i| Ef([Fp::from_u64(i), Fp::MINUS_ONE, Fp::TWO]);
+    let (table, total) = lookup_table(N, |i, row| {
+        row[COLS - 1] = Fp::from_u64(i as u64);
+        Ok(contribution(i as u64))
+    })?;
+    let mut sum = Ef::ZERO;
+    for i in 0..N {
+        assert_eq!(sum, Ef(core::array::from_fn(|k| table[k * N + i])));
+        assert_eq!(table[(COLS - 1) * N + i], Fp::from_u64(i as u64));
+        sum += contribution(i as u64);
+    }
+    assert_eq!(sum, total);
+    assert_eq!(
+        lookup_table(N, |i, _| if i == 1024 {
+            Err(RvmError::Relation)
+        } else {
+            Ok(Ef::ZERO)
+        }),
+        Err(RvmError::Relation)
+    );
+    Ok(())
+}
 
 /// First committed table of a relation: the generic machine by default.
 #[derive(Clone, Debug)]
@@ -107,8 +196,23 @@ impl Builder {
         self.set_all(row, 3 * k, &v.0);
         v
     }
-    fn permutation(&mut self, index: usize, input: &[Fp; 16]) {
-        permutation(input, None, |row, col, v| self.set(3 * index + row, col, v));
+    fn permutations(&mut self, inputs: &[[Fp; 16]]) {
+        const BLOCK: usize = 256;
+        let mut jobs = stripes(&mut self.main, self.layout.rows(), 3 * BLOCK);
+        let write = |(columns, inputs): (&mut Vec<&mut [Fp]>, &[[Fp; 16]])| {
+            for (i, input) in inputs.iter().enumerate() {
+                permutation(input, None, |r, c, value| columns[c][3 * i + r] = value);
+            }
+        };
+        if let Ok(pool) = starkryoshka_transcript::prover_pool() {
+            pool.install(|| {
+                jobs.par_iter_mut()
+                    .zip(inputs.par_chunks(BLOCK))
+                    .for_each(write);
+            });
+        } else {
+            jobs.iter_mut().zip(inputs.chunks(BLOCK)).for_each(write);
+        }
     }
     /// Count the reads of the block that the next permutation absorbs.
     fn block(&mut self, address: usize) {
@@ -223,18 +327,18 @@ impl Finished {
             reads: vec![0; memory.len()],
             memory,
         };
-        let (hash, state) = self.hash_states();
-        b.permutation(0, &[Fp::ZERO; 16]);
-        for (i, input) in hash.iter().chain(&c.blocks).enumerate() {
-            b.permutation(1 + i, input);
-        }
+        let (mut hash, state) = self.hash_states();
+        hash.insert(0, [Fp::ZERO; 16]);
+        hash.extend_from_slice(&c.blocks);
+        hash.extend(c.chain.iter().map(|link| link.input));
+        b.permutations(&hash);
+        drop(hash);
         for i in 0..l.transcript {
             b.block(l.tape_in() + 4 * i);
             b.block(l.tape_out() + 4 * i);
         }
         let first = 1 + l.hash + l.transcript;
         for (i, link) in c.chain.iter().enumerate() {
-            b.permutation(first + i, &link.input);
             b.link(first + i, link, link.read.map(|v| self.address(v)));
         }
 
@@ -310,34 +414,27 @@ pub(crate) fn row(main: &[Fp], aux: &[Fp], index: usize, row_log: usize) -> Row<
 pub fn auxiliary<M: Air>(trace: &Trace<M>, relation: &Relation<Ef>) -> Option<Vec<Fp>> {
     let (l, row_log) = (&trace.layout, trace.layout.row_log());
     let n = 1 << row_log;
-    let none = vec![Fp::ZERO; COLS * n];
-    let pairs = (0..n)
-        .into_par_iter()
-        .map(|r| {
-            let row = row(&trace.main, &none, r, row_log);
-            let t = terms(l, &row, &l.selectors_at_row(r), relation);
-            let mut out = [Ef::ZERO; PAIRS];
-            let mut inverse = t.den;
-            Ef::batch_inv_in_place(&mut inverse, &mut [Ef::ZERO; TERMS]).ok()?;
-            for (k, x) in out.iter_mut().enumerate() {
-                *x = t.num[2 * k] * inverse[2 * k] + t.num[2 * k + 1] * inverse[2 * k + 1];
-            }
-            Some(out)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let mut aux = none;
-    let mut sum = Ef::ZERO;
-    for (r, row) in pairs.iter().enumerate() {
-        for i in 0..3 {
-            aux[slot(r, SUM + i, row_log)] = sum.0[i];
+    let (aux, _) = lookup_table(n, |r, cells| {
+        let at = |i, c| Ef::from_base(trace.main[slot(i, c, row_log)]);
+        let row = Row::new(
+            |c| at(r, c),
+            |c| if r + 1 < n { at(r + 1, c) } else { Ef::ZERO },
+            |_| Ef::ZERO,
+            |_| Ef::ZERO,
+        );
+        let t = terms(l, &row, &l.selectors_at_row(r), relation);
+        let mut inverse = t.den;
+        Ef::batch_inv_in_place(&mut inverse, &mut [Ef::ZERO; TERMS])
+            .map_err(|_| RvmError::Relation)?;
+        let mut sum = Ef::ZERO;
+        for k in 0..PAIRS {
+            let x = t.num[2 * k] * inverse[2 * k] + t.num[2 * k + 1] * inverse[2 * k + 1];
+            cells[INV + 3 * k..INV + 3 * k + 3].copy_from_slice(&x.0);
+            sum += x;
         }
-        for (k, x) in row.iter().enumerate() {
-            for i in 0..3 {
-                aux[slot(r, INV + 3 * k + i, row_log)] = x.0[i];
-            }
-            sum += *x;
-        }
-    }
+        Ok(sum)
+    })
+    .ok()?;
     Some(aux)
 }
 

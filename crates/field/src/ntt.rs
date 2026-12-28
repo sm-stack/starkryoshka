@@ -199,26 +199,7 @@ impl DifPlan {
     #[inline]
     fn butterfly_stage<T: Coefficient>(values: &mut [T], tw: &[Fp], width: usize) {
         let half = width / 2;
-        if half == 1 {
-            for pair in values.as_chunks_mut::<2>().0 {
-                let diff = pair[0] - pair[1];
-                pair[0] += pair[1];
-                pair[1] = diff;
-            }
-            return;
-        }
-        if half == 2 {
-            let w = tw[1];
-            for quad in values.as_chunks_mut::<4>().0 {
-                let d0 = quad[0] - quad[2];
-                let d1 = quad[1] - quad[3];
-                quad[0] += quad[2];
-                quad[1] += quad[3];
-                quad[2] = d0;
-                quad[3] = d1 * w;
-            }
-            return;
-        }
+        debug_assert!(half >= 4);
         for block in values.chunks_exact_mut(width) {
             let (lo, hi) = block.split_at_mut(half);
             for ((lo4, hi4), tw4) in lo
@@ -253,6 +234,12 @@ impl DifPlan {
         if self.log_n == 0 {
             return Ok(());
         }
+        if n == 2 {
+            let diff = values[0] - values[1];
+            values[0] += values[1];
+            values[1] = diff;
+            return Ok(());
+        }
         let mut width = n;
         while width > L1_BLOCK {
             let half = width / 2;
@@ -262,10 +249,26 @@ impl DifPlan {
         let block_len = width;
         for chunk in values.chunks_exact_mut(block_len) {
             let mut w = block_len;
-            while w > 1 {
+            while w > 4 {
                 let half = w / 2;
                 Self::butterfly_stage(chunk, &self.twiddles[half..2 * half], w);
                 w = half;
+            }
+            // Fuse the width-four and width-two stages. Only the odd
+            // difference needs a twiddle, for both base and cubic values.
+            let root = self.twiddles[3];
+            for quad in chunk.as_chunks_mut::<4>().0 {
+                let even = quad[0] - quad[2];
+                let mut odd = quad[1] - quad[3];
+                odd *= root;
+                quad[0] += quad[2];
+                quad[1] += quad[3];
+                let diff = quad[0] - quad[1];
+                quad[0] += quad[1];
+                quad[1] = diff;
+                quad[2] = even;
+                quad[2] += odd;
+                quad[3] = even - odd;
             }
         }
         Ok(())

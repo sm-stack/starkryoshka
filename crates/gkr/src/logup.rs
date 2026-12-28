@@ -113,6 +113,7 @@ pub fn prove<H: Suite>(
     query: &[Ef],
     masks: super::ProverMasks,
 ) -> Result<super::Proof> {
+    use rayon::prelude::*;
     let n = usize::from(c.n);
     let mut out = super::prover::Writer::new(c, masks, shape(n))?;
     if [multiplicity, table, query]
@@ -123,16 +124,21 @@ pub fn prove<H: Suite>(
     }
     let mut st = Session::<H>::new(c, 3, 3, &[])?;
     let gamma = st.t.challenge_field(b"gamma", 0)?;
-    let mut nodes = Vec::with_capacity(2 << n);
-    for ((&m, &t), &q) in multiplicity.iter().zip(table).zip(query) {
-        nodes.extend([[m, gamma - t], [Ef::MINUS_ONE, gamma - q]]);
-    }
+    let mut nodes = multiplicity
+        .par_iter()
+        .zip(table)
+        .zip(query)
+        .with_min_len(256)
+        .map(|((&m, &t), &q)| [[m, gamma - t], [Ef::MINUS_ONE, gamma - q]])
+        .collect::<Vec<_>>()
+        .into_flattened();
     let mut levels = Vec::with_capacity(n + 1);
     while nodes.len() > 1 {
         let parents = nodes
             .as_chunks::<2>()
             .0
-            .iter()
+            .par_iter()
+            .with_min_len(256)
             .map(|&[[a, b], [x, y]]| [a * y + x * b, b * y])
             .collect();
         levels.push(nodes);
@@ -147,7 +153,8 @@ pub fn prove<H: Suite>(
                 children
                     .as_chunks::<2>()
                     .0
-                    .iter()
+                    .par_iter()
+                    .with_min_len(256)
                     .map(|pair| pair[k / 2][k % 2])
                     .collect()
             })

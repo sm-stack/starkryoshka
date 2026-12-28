@@ -12,6 +12,8 @@ use crate::{
     proof::prover::weights,
 };
 use alloc::{vec, vec::Vec};
+use rayon::prelude::*;
+use starkryoshka_transcript::prover_pool;
 use starkryoshka_whir::Committed;
 
 /// Witness phases. Each table has 64 columns in column-major order.
@@ -44,9 +46,11 @@ pub trait Prover {
 /// # Errors
 /// Rejects a table of the wrong size.
 pub fn fixed_commitment(air: &impl Air, fixed: &[Fp]) -> Result<Commitment> {
-    let tree =
-        Committed::<StageA>::commit_setup(air.schedule(), fixed).map_err(|_| RvmError::Whir)?;
-    Ok((tree.root(), fixed[0]))
+    let policy = air.schedule();
+    prover_pool()?.install(|| {
+        let tree = Committed::<StageA>::commit_setup(policy, fixed).map_err(|_| RvmError::Whir)?;
+        Ok((tree.root(), fixed[0]))
+    })
 }
 
 fn send(out: &mut Vec<u8>, (root, first): Commitment) {
@@ -63,6 +67,11 @@ fn folded(tables: [&[Fp]; 4], r: usize, folds: &[Ef]) -> Openings {
             let start = (col % COLS) * height;
             let offset = r * folds.len() + col / COLS;
             let values = &table[start + offset..start + height.min(offset + folds.len())];
+            if folds.len() == 1 {
+                // Empty point, so the only equality weight is one. The
+                // shifted column of the last row has an empty slice.
+                return Ef::from_base(values.first().copied().unwrap_or_default());
+            }
             values.iter().zip(folds).map(|(&v, &e)| e * v).sum()
         })
     })
@@ -78,7 +87,7 @@ fn zerocheck(
     t: &mut StageATranscript,
     out: &mut Vec<u8>,
     tables: [&[Fp]; 4],
-    air: &impl Air,
+    air: &(impl Air + Sync),
     relation: &Relation,
 ) -> Result<(Vec<Ef>, Openings)> {
     const LAZY: usize = 4;
@@ -100,7 +109,6 @@ fn zerocheck(
         } else {
             Vec::new()
         };
-        let mut values = [Ef::ZERO; DEGREE + 1];
         let row = |r| {
             if j <= LAZY {
                 folded(tables, r, &folds)
@@ -108,17 +116,26 @@ fn zerocheck(
                 cache[r]
             }
         };
-        for (i, &weight) in eq.iter().enumerate() {
-            let mut at = row(2 * i);
-            let mut step = row(2 * i + 1);
-            difference(&at, &mut step);
-            for v in &mut values {
-                *v += weight * air.evaluate(&mut Native, &at, relation);
-                for (dst, &delta) in at.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
-                    *dst += delta;
+        // The field sums are exact. Only the final coefficients go into
+        // the transcript, in the same order for every worker count.
+        let zero = || [Ef::ZERO; DEGREE + 1];
+        let mut values = eq
+            .par_iter()
+            .enumerate()
+            .with_min_len(8)
+            .fold(zero, |mut sums, (i, &weight)| {
+                let mut at = row(2 * i);
+                let mut step = row(2 * i + 1);
+                difference(&at, &mut step);
+                for v in &mut sums {
+                    *v += weight * air.evaluate(&mut Native, &at, relation);
+                    for (dst, &delta) in at.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
+                        *dst += delta;
+                    }
                 }
-            }
-        }
+                sums
+            })
+            .reduce(zero, |a, b| core::array::from_fn(|i| a[i] + b[i]));
         if values[0] + rho * (values[1] - values[0]) != claim {
             return Err(RvmError::Relation);
         }
@@ -130,6 +147,8 @@ fn zerocheck(
         let coin = sumcheck_round(t, b"zerocheck", j, message, rho, &mut claim)?;
         if j >= LAZY {
             cache = (0..eq.len())
+                .into_par_iter()
+                .with_min_len(8)
                 .map(|i| {
                     let mut left = row(2 * i);
                     let mut step = row(2 * i + 1);
@@ -181,19 +200,21 @@ impl Batch<'_> {
 /// # Errors
 /// Rejects an invalid key, malformed table or unsatisfied relation.
 pub fn prove(
-    air: &impl Air,
+    air: &(impl Air + Sync),
     key: &Key,
     public: PublicInputs,
-    witness: &impl Prover,
+    witness: &(impl Prover + Sync),
 ) -> Result<Vec<u8>> {
-    run(air, key, public, witness, |t, early| {
-        let q = witness.quotient(early)?;
-        Ok((bind_quotient(t, &q)?, q))
+    prover_pool()?.install(|| {
+        run(air, key, public, witness, |t, early| {
+            let q = witness.quotient(early)?;
+            Ok((bind_quotient(t, &q)?, q))
+        })
     })
 }
 
 pub(super) fn run(
-    air: &impl Air,
+    air: &(impl Air + Sync),
     key: &Key,
     public: PublicInputs,
     witness: &impl Prover,
@@ -221,8 +242,9 @@ pub(super) fn run(
     let point = Point::new(&mut Native, early, coords, &q);
     drop(base);
     let first = witness.first(&point)?;
-    let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
-    let one = (staged.root(), first[0]);
+    // As for main, these trees are rebuilt for opening. Release the first
+    // tree before building the second table and its temporary witness.
+    let one = fixed_commitment(air, &first)?;
     send(&mut out, one);
     #[cfg(test)]
     if policy.log_degree == 26 {
@@ -231,9 +253,7 @@ pub(super) fn run(
     }
     let bus = second_bus(&mut t, one)?;
     let second = witness.second(&point, &first, &bus)?;
-    let trees = staged.attach_witness(&second).map_err(|_| RvmError::Whir)?;
-    let two = (trees.roots().0, second[0]);
-    drop(trees);
+    let two = fixed_commitment(air, &second)?;
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
     let base = witness.base()?;

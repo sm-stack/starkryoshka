@@ -203,6 +203,34 @@ fn invalid_grinding_preserves_state() -> Result<(), Error> {
 
 #[cfg(feature = "prover")]
 #[test]
+fn worker_counts_preserve_grinding() -> Result<(), Error> {
+    use super::{poseidon2::StageATranscript, protocol::Coins};
+    let capacity = [Fp::MINUS_ONE, Fp::TWO, Fp::ONE, Fp::from_u64(123)];
+    let search = |workers| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map_err(|_| Error::WorkerPool)?
+            .install(|| {
+                let mut stage = StageATranscript::new(capacity);
+                let mut outer = init::<K>()?;
+                let a = stage.grind(0, 14)?;
+                let b = outer.grind_from(1, 14, 97)?;
+                Ok::<_, Error>((a, stage.state(), b, outer.state()))
+            })
+    };
+    let serial = search(1)?;
+    assert_eq!(serial, search(4)?);
+    let mut stage = StageATranscript::new(capacity);
+    let mut outer = init::<K>()?;
+    stage.verify_grinding(0, 14, serial.0)?;
+    outer.verify_grinding(1, 14, serial.2)?;
+    assert_eq!((stage.state(), outer.state()), (serial.1, serial.3));
+    Ok(())
+}
+
+#[cfg(feature = "prover")]
+#[test]
 fn grinding_binds_queries() -> Result<(), Error> {
     for bits in [0, 8, 14, 16] {
         let mut prover = init::<K>()?;
