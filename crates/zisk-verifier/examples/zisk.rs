@@ -9,7 +9,7 @@ use starkryoshka_rvm::{
     registry::chain_vkey,
 };
 use starkryoshka_stage_b_core_pcs::vmless;
-use starkryoshka_transcript::poseidon2::encode;
+use starkryoshka_transcript::{poseidon2::encode, prover_threads};
 use starkryoshka_zisk_verifier::{Execution, Vadcop};
 use std::{fmt::Write, fs, path::Path, time::Instant};
 
@@ -51,6 +51,7 @@ fn layer(
 }
 
 fn main() -> Result<()> {
+    println!("prover workers {}", prover_threads());
     let out = std::env::args_os().nth(1).ok_or("output directory")?;
     let dir = Path::new(&out);
     fs::create_dir_all(dir)?;

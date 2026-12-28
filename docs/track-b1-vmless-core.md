@@ -346,7 +346,7 @@ root, run the following commands with the frozen dependencies cached.
 
 ```sh
 guard="$PWD/.context/tmp/global_h.sh"
-(cd tarn/stage-b-vmless/soundness && "$guard" 3.5 lake build)
+"$guard" 3.5 python3 scripts/vmless.py lean
 "$guard" 3.5 .venv/bin/python -m pytest -q soundcalc/tests/test_vmless_lean.py
 ```
 
@@ -382,8 +382,10 @@ The AIR, bridge and shrink estimates are inputs to this proof. Deriving
 the abstract AIR and nonzero polynomials from the implementation, modeling
 the concrete hashes and refining the deployed bytecode to the game remain
 separate work. Tarn translation validation covers a different step.
-The printed axiom sets use only `propext`, `Classical.choice` and
-`Quot.sound`.
+`make ci` runs the same Lean gate through `stage-b-vmless-check`. It scans
+the package sources, runs `lake build` and checks all twelve printed
+dependency lists. `degrees` is axiom-free. Each other theorem uses exactly
+`propext`, `Classical.choice` and `Quot.sound`.
 
 These are interactive algebraic bounds under binding commitments, ideal
 transcripts, the prescribed work checks, the random-domain model and
@@ -644,6 +646,8 @@ inputs. Each run checks the input, rebuilds the image and compares the
 outer statement with its fixture. The example caches raw proofs under
 `.context/tmp/*.vmless`. Set `VMLESS_REBUILD=1` to regenerate them.
 It writes wrapped proofs to `crates/stage-b-core-pcs/fixtures/vmless`.
+An optional directory after the case name redirects both the core cache
+and the wrapped proof there for [isolated benchmarks](prover-optimization.md).
 
 ```sh
 for name in prepare-counter production counter case_a

@@ -89,6 +89,7 @@ enum Mode {
     Replay,
     Qualify,
     Export,
+    VmlessPrefix,
 }
 
 impl Mode {
@@ -140,11 +141,16 @@ fn pipeline(dir: &Path, mode: Mode) -> Result {
         };
         rvm::verify(&layer, statement, &bytes)?;
         std::println!(
-            "n{} verified {} bytes in {:?}",
+            "case_a.n{} verified {} bytes in {:?}",
             policy.row_log() + 6,
             bytes.len(),
             start.elapsed()
         );
+        // VM-less proving branches here. Both regenerated proofs have
+        // already been compared with the inputs of the next stage.
+        if mode == Mode::VmlessPrefix && policy == Policy::SHRINK_N20 {
+            return Ok(());
+        }
         if i == 2 {
             core = Some(bytes);
             break;
@@ -177,6 +183,16 @@ fn pipeline(dir: &Path, mode: Mode) -> Result {
     assert!(stage.len() < 40_000);
     verify(statement, &stage)?;
     Ok(())
+}
+
+#[test]
+#[ignore = "regenerate and compare only the Case A n24 and n20 proofs"]
+fn vmless_case_a_recursion() -> Result {
+    std::println!(
+        "prover workers {}",
+        starkryoshka_transcript::prover_threads()
+    );
+    pipeline(&fixture_dir(), Mode::VmlessPrefix)
 }
 
 #[test]

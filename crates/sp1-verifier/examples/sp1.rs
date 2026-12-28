@@ -10,7 +10,7 @@ use starkryoshka_rvm::{
 };
 use starkryoshka_sp1_verifier::{Execution, PROGRAM, Shrink};
 use starkryoshka_stage_b_core_pcs::vmless;
-use starkryoshka_transcript::poseidon2::encode;
+use starkryoshka_transcript::{poseidon2::encode, prover_threads};
 use std::{fmt::Write, fs, path::Path, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -45,6 +45,7 @@ fn layer(
 }
 
 fn main() -> Result<()> {
+    println!("prover workers {}", prover_threads());
     let out = std::env::args_os().nth(1).ok_or("output directory")?;
     let dir = Path::new(&out);
     fs::create_dir_all(dir)?;

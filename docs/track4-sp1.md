@@ -156,19 +156,23 @@ checks every padded row, wiring equality, limb and quotient mutations,
 signed fan-out, range multiplicity and every operation family. The
 exporter test derives the mutation offsets from typed upstream fields.
 
-| Layer | Bytes | Generation and verification, single worker |
-|---|---:|---:|
-| SP1 shrink STARK with key and path | 891,790 | |
-| Canonical shard witness | 919,016 | |
-| Dedicated n26 | 531,988 | 2,327 s |
-| I-7 n24 | 225,032 | 206 s |
-| Frozen shrink n20 | 120,840 | 134 s |
-| Fixed core n19 | 60,688 | 162 s |
-| Stage B n17 | **38,848** | 41 s |
+| Layer | Bytes | Baseline 1T (s) | Optimized 8T median (s) |
+|---|---:|---:|---:|
+| SP1 shrink STARK with key and path | 891,790 | | |
+| Canonical shard witness | 919,016 | | |
+| Dedicated n26 | 531,988 | 2,335.666 | 499.167 |
+| I-7 n24 | 225,032 | 305.459 | 42.746 |
+| Frozen shrink n20 | 120,840 | 207.272 | 30.560 |
+| Fixed core n19 | 60,688 | 264.426 | 34.447 |
+| Stage B n17 | **38,848** | 42.536 | 9.165 |
+| Whole chain | | 3,338.816 | 656.443 |
 
-Timings exclude initial key derivation and circuit construction.
-The guard sampled a peak 1.66 GiB for chain generation. The final
-wire has SHA-256
+Layer timers cover proof generation, verification and writing. Whole-chain
+times include key derivation and circuit construction. The guard stopped the
+initial baseline attempt at 3.52 GiB. The completed single-worker retry
+peaked at 2.845 GiB and the highest sample across three eight-worker runs
+was 2.839 GiB. See the [benchmark methodology](prover-optimization.md)
+for allocator settings and individual trials. The final wire has SHA-256
 `084c08088331a9bed3c09c737d0daa5b3e32872c8546dab68ac6bb897f80a89a`.
 
 The [Osaka runner](../scripts/track_osaka.py) checked the manifest and

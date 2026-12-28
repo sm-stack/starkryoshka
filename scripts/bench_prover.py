@@ -1,4 +1,4 @@
-"""Time one cache-free, verified proof chain under rss_guard.py."""
+"""Time a cache-free proof chain or a verified Case A segment under rss_guard.py."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ from rss_guard import tree_rss
 
 
 VERIFIED = re.compile(r"[.](n[0-9]+|bin) verified (\d+) bytes in ([\d.]+)(s|ms|µs|ns)$")
+WORKERS = re.compile(r"prover workers (\d+)$")
 SECONDS = {"s": 1, "ms": 1e-3, "µs": 1e-6, "ns": 1e-9}
 
 
@@ -38,12 +39,13 @@ def profile(pid, start, stop, out):
         )
 
 
-def measure(command, out, profiling, limit):
+def measure(command, out, profiling, limit, expected):
     start = time.monotonic()
     samples = []
     stages = {}
+    effective = None  # Saved pre-pool binaries do not report a worker count.
     stop = threading.Event()
-    with subprocess.Popen([command, out], stdout=subprocess.PIPE, text=True) as child:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
         timer = threading.Thread(target=sample, args=(child, start, stop, samples, limit), daemon=True)
         timer.start()
         if profiling:
@@ -52,6 +54,8 @@ def measure(command, out, profiling, limit):
         for line in child.stdout:
             now = time.monotonic() - start
             print(f"{now:.3f} {line}", end="", flush=True)
+            if workers := WORKERS.search(line):
+                effective = int(workers[1])
             hit = VERIFIED.search(line)
             if hit:
                 key = "n17" if hit[1] == "bin" else hit[1]
@@ -63,38 +67,67 @@ def measure(command, out, profiling, limit):
         timer.join()
         if child.wait():
             raise SystemExit(child.returncode)
-    if len(stages) != 5 or not all(s["peak_bytes"] for s in stages.values()):
+    if stages.keys() != expected or not all(s["peak_bytes"] for s in stages.values()):
         raise SystemExit("incomplete chain measurements")
+    requested = os.environ.get("STARKRYOSHKA_PROVER_THREADS")
+    rayon = os.environ.get("RAYON_NUM_THREADS")
     return dict(
         stages=stages,
         total_seconds=time.monotonic() - start,
         peak_bytes=max(v for _, v in samples),
-        requested_workers=os.environ.get("STARKRYOSHKA_PROVER_THREADS"),
-        binary=str(command),
+        requested_workers=rayon if requested is None else requested,
+        rayon_num_threads=rayon,
+        effective_workers=effective,
+        binary=str(command[0]),
     )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("example", choices=["sp1", "zisk"])
+    parser.add_argument("example", choices=["sp1", "zisk", "case_a", "case_a-n26", "case_a-recursion"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release/examples"))
-    parser.add_argument("--reference", type=Path, help="compare all proofs and registration bytes")
+    parser.add_argument("--test-binary", type=Path, help="release test harness for the Case A prefix")
+    parser.add_argument("--reference", type=Path, help="compare generated files against this directory")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--stop-gib", type=float, default=3.0, help="additional prover RSS cutoff")
     args = parser.parse_args()
     out = args.output
+    name = args.example.split("-")[0]
+    if args.example.startswith("case_a-"):
+        if not args.test_binary or not args.test_binary.is_file():
+            parser.error("provide the release test executable with --test-binary")
+        if args.example == "case_a-n26":
+            test = "leanvm::tests::production_n26"
+            os.environ["TRACK2_OUTPUT"] = str(out.resolve())
+            expected = {"n26"}
+            suffixes = ("key", "n26")
+        else:
+            if args.reference:
+                parser.error("the recursion test checks its own frozen references")
+            test = "tests::track2::vmless_case_a_recursion"
+            expected = {"n24", "n20"}
+            suffixes = ()
+        command = [args.test_binary, "--ignored", "--exact", test, "--nocapture", "--test-threads=1"]
+    elif args.example == "case_a":
+        command = [args.bin_dir / "vmless", "case_a", out]
+        expected = {"n19", "n17"}
+        suffixes = ("bin",)
+    else:
+        command = [args.bin_dir / args.example, out]
+        inner = "n26" if args.example == "sp1" else "n22"
+        expected = {inner, "n24", "n20", "n19", "n17"}
+        suffixes = (inner, "n24", "n20", "n19", "bin", "json")
     # The examples replay instead of generating if any proof is present.
     out.mkdir(parents=True, exist_ok=False)
-    report = measure(args.bin_dir / args.example, out, args.profile, args.stop_gib)
-    (out / "timing.json").write_text(json.dumps(report, indent=2) + "\n")
+    report = measure(command, out, args.profile, args.stop_gib, expected)
     if args.reference:
-        inner = "n26" if args.example == "sp1" else "n22"
-        for suffix in (inner, "n24", "n20", "n19", "bin", "json"):
-            name = f"{args.example}.{suffix}"
-            if (out / name).read_bytes() != (args.reference / name).read_bytes():
-                raise SystemExit(f"reference mismatch for {name}")
-        print("All five proofs and registration match the reference byte for byte.")
+        for suffix in suffixes:
+            filename = f"{name}.{suffix}"
+            if (out / filename).read_bytes() != (args.reference / filename).read_bytes():
+                raise SystemExit(f"reference mismatch for {filename}")
+        print("All requested files match the reference byte for byte.")
+    (out / "timing.json").write_text(json.dumps(report, indent=2) + "\n")
     print(report, flush=True)
 
 

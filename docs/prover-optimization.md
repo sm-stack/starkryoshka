@@ -15,7 +15,72 @@ were below 8 s. The SP1 core median was 34.447 s and its Stage B median was
 
 ## Wall time
 
-Each speedup divides the single-thread baseline by the median of three
+### leanVM Case A
+
+Starting at the frozen n20 proof, the optimized wrapper took **95.837 s
+with eight workers** and **372.307 s with one**. The two proving calls
+alone took 95.623 s and 372.227 s respectively. The wrapper process also
+materializes the fixed circuit, verifies both proofs, checks mutations
+and writes the results. Its peak RSS was 0.777 GiB at 8T and 0.519 GiB at 1T.
+
+#### Code changes and parallelism
+
+The first ratio holds the worker count at one and compares the libraries
+from `90d481f` with the optimized libraries. The second ratio changes only
+the optimized worker count. Each column is a single cache-free run.
+
+| Case A | Before 1T (s) | Optimized 1T (s) | Optimized 8T (s) | Before / optimized 1T | Optimized 1T / 8T |
+|---|---:|---:|---:|---:|---:|
+| Core n19 | 297.830 | 309.336 | 76.538 | 0.96× | 4.04× |
+| Stage B n17 | 71.647 | 62.913 | 19.100 | 1.14× | 3.29× |
+| Wrapper process | 369.631 | 372.307 | 95.837 | 0.99× | **3.88×** |
+
+At one worker the wrapper took 0.72% longer overall. Stage B got faster
+while core took longer. These samples show no net single-worker speedup.
+The eight-worker run was **3.86×** faster than the old single-worker run.
+The old run peaked at 0.485 GiB. All three runs produced the same core
+and wrapped bytes.
+
+#### Five stages at eight workers
+
+| Eight-worker stage | Proof bytes | Verified layer (s) | Peak GiB |
+|---|---:|---:|---:|
+| leanVM AIR n26 | 526,996 | 1,043.820 | 2.708 |
+| Bridge n24 | 220,424 | 90.444 | 1.043 |
+| Shrink n20 | 118,248 | 57.843 | 1.044 |
+| Fixed core n19 | 60,496 | 76.538 | 0.460 |
+| Stage B n17 | 38,752 | 19.100 | 0.777 |
+| Sum of layer timers | | **1,287.744** | **2.708** |
+
+The **1,376.305 s** total including setup is the sum of three separately
+timed release processes. Each ran once. Build time and waits for the lock
+are excluded. Between processes we compared the generated files with the
+frozen inputs used by the next process.
+
+- [`production_n26`](../crates/rvm/src/leanvm/tests.rs) took **1,131.944 s**.
+  It regenerated the guest root and opening in 44.481 s and reached the
+  fixed commitment at 87.911 s. The n26 timer covers proving, verifying
+  and writing the proof. The process also checks the bridge program
+  against its blank registration. Both the key and n26 matched the fixtures.
+  This run used `MallocSpaceEfficient=1` and `MallocLargeCache=0`.
+- [`vmless_case_a_recursion`](../crates/stage-b-rvm/src/tests/track2.rs)
+  took **148.524 s**. It verified n26, then regenerated, compared and
+  verified n24 and n20. The layer timers include compilation of the
+  corresponding machine. They exclude building the next circuit.
+- [`vmless case_a`](../crates/stage-b-core-pcs/examples/vmless.rs) took
+  **95.837 s**. Its n19 timer includes writing and rereading the core.
+  The n17 timer ends after verification, before mutations and final output.
+  Both worker counts produced identical core bytes and matched the frozen
+  [wrapped proof](../crates/stage-b-core-pcs/fixtures/vmless/case_a.bin).
+
+These are shared-host measurements. During n26 the Mac's one-minute load
+average reached 63.86. At that sample the eight-worker process was using
+about two cores. The numbers describe this run with contention and can
+vary substantially with host load.
+
+### ZisK and SP1
+
+Each speedup below divides the single-thread baseline by the median of three
 cache-free optimized runs. The whole-chain median is computed independently.
 Times are rounded to milliseconds.
 
@@ -34,7 +99,7 @@ Times are rounded to milliseconds.
 | SP1 Stage B n17 | 42.536 | 9.165 | 6.949 | 9.575 | 9.165 | 4.64× |
 | SP1 whole chain | 3338.816 | 701.336 | 601.300 | 656.443 | 656.443 | 5.09× |
 
-## Sampled peak memory
+### ZisK and SP1 sampled peak memory
 
 | Route and layer | Before GiB | Trial 1 GiB | Trial 2 GiB | Trial 3 GiB |
 |---|---:|---:|---:|---:|
@@ -54,19 +119,23 @@ Times are rounded to milliseconds.
 ## What was timed
 
 The host was a 24 GB Apple M4 Pro with eight performance cores and four efficiency cores.
-The baseline used the release binaries saved at `90d481f`, after the S-31 freeze.
+The SP1 and ZisK baselines used release binaries saved at `90d481f`, after
+the S-31 freeze. Case A used the same revision with the timing harness below.
 `global_h.sh 3.5` kept builds and benchmarks mutually exclusive and set
-`RAYON_NUM_THREADS=1`. Each optimized run used eight workers in a private pool.
+`RAYON_NUM_THREADS=1`. The optimized SP1 and ZisK trials used eight workers in a private pool.
 All runs used the same Rust release profile, without native CPU flags or changes to the
 proof schedule, difficulty, or encoding.
 
-Each example ran in a fresh directory. A layer timer starts before proof generation and
+Each example ran in a fresh directory. For ZisK and SP1 a layer timer starts before proof generation and
 stops after Rust verification and writing the proof. Chain time includes registration,
 circuit preparation between layers, and recording the registration JSON. This matters
 for SP1, where the initial wiring commitment is separate from the timed n26 proof.
 The two fixtures have different transcripts and different nonce search times.
 
-The [benchmark driver](../scripts/bench_prover.py) samples the prover process tree
+The [benchmark driver](../scripts/bench_prover.py) records the requested setting,
+the Rayon setting and the effective worker count printed by Rust in `timing.json`.
+The effective count is `null` for old binaries without this diagnostic.
+The driver samples the prover process tree
 with `ps` at 0.5-second intervals. It assigns a sample to a layer using the example's
 elapsed duration and the time its completion line arrived. The outer guard independently
 samples the entire command tree approximately once per second. Shorter peaks can be
@@ -88,9 +157,12 @@ shared-host wall times. The three trials use the same retained Rust changes.
 - The profiles showed Poseidon2 leaf hashing, WHIR coset reduction, butterflies,
   and proof-of-work searches in both large chains. The existing Rayon iterators for
   cosets, folds, sumcheck, tree levels and both nonce searches now run in one shared
-  [prover pool](../crates/transcript/src/pool.rs). The first call reads
-  `STARKRYOSHKA_PROVER_THREADS`. The default is the available parallelism capped at
-  eight. Requests are clamped to that range with a minimum of one.
+  [prover pool](../crates/transcript/src/pool.rs). On first use, `prover_threads()`
+  selects `STARKRYOSHKA_PROVER_THREADS` if set, otherwise `RAYON_NUM_THREADS`.
+  Empty, zero, malformed or non-Unicode settings yield one worker. The maximum
+  is the available parallelism capped at eight. It applies to larger requests
+  and is the default only when both variables are unset. Under the Sydney guard
+  the Rayon setting is one, so eight-worker runs require an explicit override.
   Standalone low-level callers can use `prover_pool()?.install(...)`.
 - WHIR keeps three pending children in DIF order and hashes the parent as soon as
   the fourth arrives. At n26 each base job uses 32 MiB of transform storage and
@@ -128,6 +200,15 @@ proofs in Rust. The saved baseline binaries also replayed the optimized bytes.
 These comparisons concern the deterministic non-ZK schedules. Private-mode
 provers still obtain fresh randomness.
 
+Two release tests compare one worker with four. In the RVM,
+[`worker_counts_preserve_four_table_proof`](../crates/rvm/src/proof/late/tests.rs)
+runs the same four-table witness in two separate pools, compares the **entire
+serialized proof** byte for byte and verifies it. All three prover commitments
+run on the selected pool. In the transcript crate,
+[`worker_counts_preserve_grinding`](../crates/transcript/src/tests.rs)
+compares the Poseidon2 and Keccak nonces and final transcript states, then
+replays both nonces through the verifiers.
+
 The registry receives the wrapped n17 proof. Intermediate layers are checked
 by their Rust verifiers and bound by the chain. Each Osaka replay used a single
 `ProgramChainRegistry` for the regenerated ZisK and SP1 v2 proofs and the frozen
@@ -145,8 +226,10 @@ All 33 original mutations, the 30 registered-key and cross-VM checks, and
 the exact OPENING return-word test passed. The largest runtime remained
 23,204 bytes. The S-31 [manifest](../tarn/stage-b-vmless/MANIFEST.json)
 retained SHA-256 `aef966119b197a366a18b997e6df1f0e1944dafab4ecd0971c34a277d88fd7e8`.
-The workspace release suite passed 230 tests with 12 ignored. Formatting,
-Clippy with warnings denied, the ZisK AIR check and all 191 soundcalc tests passed.
+The workspace release suite passed 235 tests with 13 ignored. Two of the
+ignored tests ran separately for the Case A measurements and passed.
+Formatting, Clippy with warnings denied, the ZisK AIR check, all 191
+soundcalc tests and the twelve-theorem VM-less Lean gate passed.
 
 ## Reproduce in Sydney
 
@@ -177,4 +260,62 @@ O=$(mktemp -d "$PWD/.context/tmp/bench-XXXXXXXX")
 "$H" 3.5 env MallocSpaceEfficient=1 MallocLargeCache=0 "$B/bin/sp1" "$O/sp1"
 "$H" 3.5 python3 scripts/track_osaka.py "$O/base-zisk" "$O/base-sp1"
 "$H" 3.5 python3 scripts/track_osaka.py "$O/zisk" "$O/sp1"
+```
+
+### leanVM Case A
+
+Use the same `H` and a fresh `O`. The example accepts a second argument
+for an isolated output directory. The driver creates that directory and
+checks the wrapped proof against the frozen wire. Compare the two raw core
+proofs separately.
+
+```sh
+REF=crates/stage-b-core-pcs/fixtures/vmless
+"$H" 3.5 cargo build --release -j 1 -p starkryoshka-stage-b-core-pcs \
+  --features prover --example vmless
+for workers in 8 1
+do
+  "$H" 3.5 env STARKRYOSHKA_PROVER_THREADS="$workers" VMLESS_REBUILD=1 \
+    python3 scripts/bench_prover.py case_a "$O/case-$workers" --reference "$REF" || exit 1
+done
+cmp "$O/case-1/case_a.vmless" "$O/case-8/case_a.vmless"
+```
+
+For the pre-optimization comparison, build the libraries from `90d481f`
+with the same timing and scratch-output code. That revision uses the
+global Rayon pool, so the example reports its size directly.
+
+```sh
+OLD="$O/baseline"
+mkdir "$OLD"
+"$H" 3.5 bash -o pipefail -c \
+  'git archive 90d481f Cargo.toml Cargo.lock crates | tar -x -C "$1"' _ "$OLD"
+EX=crates/stage-b-core-pcs/examples/vmless.rs
+sed 's/starkryoshka_transcript::prover_threads()/rayon::current_num_threads()/' \
+  "$EX" > "$OLD/$EX"
+"$H" 3.5 cargo build --release -j 1 --locked --offline --manifest-path "$OLD/Cargo.toml" \
+  --target-dir "$OLD/target" -p starkryoshka-stage-b-core-pcs --features prover --example vmless
+"$H" 3.5 env STARKRYOSHKA_PROVER_THREADS=1 VMLESS_REBUILD=1 \
+  python3 scripts/bench_prover.py case_a "$O/case-before" \
+  --bin-dir "$OLD/target/release/examples" --reference "$REF"
+cmp "$O/case-1/case_a.vmless" "$O/case-before/case_a.vmless"
+```
+
+Build the two release test executables before starting their timers.
+Filter out the guard banner before reading Cargo's JSON with `jq`.
+The first harness writes only to the fresh output directory. The second
+verifies the n26 fixture, regenerates n24 and n20 and compares both in memory.
+
+```sh
+"$H" 3.5 cargo test --release -j 1 -p starkryoshka-rvm --all-features \
+  --lib --no-run --message-format=json > "$O/rvm.log"
+"$H" 3.5 cargo test --release -j 1 -p starkryoshka-stage-b-rvm --features prover \
+  --lib --no-run --message-format=json > "$O/recursion.log"
+RVM=$(grep '^{' "$O/rvm.log" | jq -er 'select(.executable != null) | .executable')
+RECUR=$(grep '^{' "$O/recursion.log" | jq -er 'select(.executable != null) | .executable')
+"$H" 3.5 env STARKRYOSHKA_PROVER_THREADS=8 MallocSpaceEfficient=1 MallocLargeCache=0 \
+  python3 scripts/bench_prover.py case_a-n26 "$O/n26" --test-binary "$RVM" \
+  --reference crates/stage-b-rvm/fixtures
+"$H" 3.5 env STARKRYOSHKA_PROVER_THREADS=8 python3 scripts/bench_prover.py \
+  case_a-recursion "$O/recursion" --test-binary "$RECUR"
 ```

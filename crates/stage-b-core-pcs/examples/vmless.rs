@@ -1,4 +1,5 @@
 //! Regenerate and check the fixed circuit proofs, starting at shrink n20.
+//! An optional output directory isolates both proofs from the usual cache and fixtures.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::recursive::PUBLIC;
 use starkryoshka_rvm::{
@@ -108,8 +109,13 @@ fn inputs(name: &str, base: &Path, tmp: &Path) -> Result<(Vec<u8>, PublicInputs,
 }
 
 fn main() -> Result<()> {
-    let tmp = Path::new(".context/tmp");
+    let output = std::env::args_os().nth(2).map(std::path::PathBuf::from);
+    let tmp = output.as_deref().unwrap_or(Path::new(".context/tmp"));
     fs::create_dir_all(tmp)?;
+    println!(
+        "prover workers {}",
+        starkryoshka_transcript::prover_threads()
+    );
     let name = std::env::args()
         .nth(1)
         .ok_or("production, case_a, counter or prepare-counter")?;
@@ -125,6 +131,7 @@ fn main() -> Result<()> {
         read_public(&fs::read(base.join(format!("{name}.statement")))?)?
     );
     let core_path = tmp.join(format!("{name}.vmless"));
+    let start = Instant::now();
     if !core_path.exists() || std::env::var_os("VMLESS_REBUILD").is_some() {
         let now = Instant::now();
         let core = prove_core(outer, &table)?;
@@ -133,6 +140,11 @@ fn main() -> Result<()> {
     }
     let core = fs::read(&core_path)?;
     verify_core(outer, &core)?;
+    println!(
+        "{name}.n19 verified {} bytes in {:?}",
+        core.len(),
+        start.elapsed()
+    );
     let mut bad = core.clone();
     bad[PUBLIC] ^= 1;
     assert!(verify_core(outer, &bad).is_err());
@@ -145,6 +157,11 @@ fn main() -> Result<()> {
         now.elapsed()
     );
     verify(outer, &wrapped)?;
+    println!(
+        "{name}.bin verified {} bytes in {:?}",
+        wrapped.len(),
+        now.elapsed()
+    );
     let mut wrong = outer;
     wrong.program_vkey[0] ^= 1;
     assert!(verify(wrong, &wrapped).is_err());
@@ -156,7 +173,9 @@ fn main() -> Result<()> {
         bad[i] ^= 1;
         assert!(verify(outer, &bad).is_err());
     }
-    let path = Path::new("crates/stage-b-core-pcs/fixtures/vmless");
+    let path = output
+        .as_deref()
+        .unwrap_or(Path::new("crates/stage-b-core-pcs/fixtures/vmless"));
     fs::create_dir_all(path)?;
     fs::write(path.join(format!("{name}.bin")), wrapped)?;
     println!("{name} accepted, mutations rejected");

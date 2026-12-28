@@ -314,6 +314,10 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     use starkryoshka_leanvm_verifier::{AggregateProof, opening};
     use starkryoshka_transcript::poseidon2::encode;
     let now = std::time::Instant::now();
+    std::println!(
+        "prover workers {}",
+        starkryoshka_transcript::prover_threads()
+    );
     let output = std::env::var_os("TRACK2_OUTPUT").map(std::path::PathBuf::from);
     let claims = vectors::claims().ok_or("claims")?;
     let proof = AggregateProof::from_bytes(vectors::PROOF, 23).ok_or("proof")?;
@@ -355,12 +359,18 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
         layout.memory * PORTS
     );
     let registered = complete(policy, circuit)?.program_digest();
+    let start = std::time::Instant::now();
     let bytes = prove(&CaseA, &key, public, &exec)?;
     std::println!("n26 proof {} bytes in {:?}", bytes.len(), now.elapsed());
     verify(&CaseA, &key, public, &bytes)?;
     if let Some(path) = &output {
         std::fs::write(path.join("case_a.n26"), &bytes)?;
     }
+    std::println!(
+        "case_a.n26 verified {} bytes in {:?}",
+        bytes.len(),
+        start.elapsed()
+    );
     let (_, circuit) = bridge(&CaseA, &key, public, Some(&bytes))?;
     assert_eq!(complete(policy, circuit)?.program_digest(), registered);
     Ok(())
