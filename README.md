@@ -41,20 +41,26 @@ Use stable Rust with rustfmt and Clippy, Python 3.11+ with pytest,
 Lean 4.36.0 and Foundry with Osaka support and solc 0.8.28.
 Rust verification needs only the workspace and Cargo dependencies.
 
-On the shared Mac, run from the repository root and use the common
-3.5 GiB lock for every build, test and benchmark. The examples below
-use the provisioned Python environment. On a standalone machine,
-substitute a local Python and omit the shared-workspace lock prefix.
+Run from the repository root. On a shared Mac, export
+`STARKRYOSHKA_GUARD` with the absolute path to the common
+`global_h.sh` before running any commands. Set `PYTHON` to the Python
+interpreter with the test dependencies. On a standalone machine,
+the function runs commands directly when no guard is configured.
 
 ```sh
-guard="$PWD/../sydney/.context/tmp/global_h.sh"
-py="$PWD/../sydney/.venv/bin/python"
+run_checked() {
+  if [ -n "${STARKRYOSHKA_GUARD:-}" ]; then
+    "$STARKRYOSHKA_GUARD" 3.5 "$@"
+  else
+    "$@"
+  fi
+}
+py="${PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
 mkdir -p .context/tmp
-"$guard" 3.5 cargo build --release --locked -j 1 -p starkryoshka-cli
-"$guard" 3.5 target/release/starkryoshka verify all
-"$guard" 3.5 target/release/starkryoshka verify case_a
-"$guard" 3.5 target/release/starkryoshka verify zisk crates/zisk-verifier/fixtures/zisk.bin
+run_checked make -j 1 verifier
+run_checked target/release/starkryoshka verify case_a
+run_checked target/release/starkryoshka verify zisk crates/zisk-verifier/fixtures/zisk.bin
 ```
 
 The CLI embeds the five pinned statements and reference proofs.
@@ -68,14 +74,15 @@ For an application-supplied statement use the Rust library entry point
 
 | Target | Checks |
 |---|---|
-| `make check` | Formatting, release Clippy, library builds without default features, frozen sources, PIL and Poseidon2 constants |
+| `make verifier` | Isolated CLI build, five fixture replays and verifier dependency checks |
+| `make check` | Verifier checks, formatting, release Clippy, library builds without default features, frozen sources, PIL and Poseidon2 constants |
 | `make test` | Release workspace tests with all features and soundcalc pytest |
 | `make ci` | Both targets plus the twelve Lean theorem checks |
 | `make osaka` | Runtime pins, Foundry tests, cold receipts and rejection controls |
 
 ```sh
-"$guard" 3.5 make -j 1 ci PYTHON="$py"
-"$guard" 3.5 make -j 1 osaka PYTHON="$py"
+run_checked make -j 1 ci PYTHON="$py"
+run_checked make -j 1 osaka PYTHON="$py"
 ```
 
 The soundness package reads pinned Mathlib dependencies from
@@ -126,17 +133,17 @@ check covers the final proof. Compare `case_a.vmless` between output
 directories with `cmp` to check the intermediate core as well.
 
 ```sh
-"$guard" 3.5 cargo build --locked --release -j 1 --features prover \
+run_checked cargo build --locked --release -j 1 --features prover \
   -p starkryoshka-stage-b-core-pcs -p starkryoshka-zisk-verifier \
   -p starkryoshka-sp1-verifier --example vmless --example zisk --example sp1
 run_dir=$(mktemp -d .context/tmp/proofs.XXXXXX)
-"$guard" 3.5 env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
+run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   case_a "$run_dir/case_a" --reference crates/stage-b-core-pcs/fixtures/vmless
-"$guard" 3.5 env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
+run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   zisk "$run_dir/zisk" --reference crates/zisk-verifier/fixtures
-"$guard" 3.5 env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
+run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   sp1 "$run_dir/sp1" --reference crates/sp1-verifier/fixtures
-"$guard" 3.5 "$py" scripts/track_osaka.py \
+run_checked "$py" scripts/track_osaka.py \
   "$run_dir/zisk" "$run_dir/sp1" "$run_dir/case_a"
 ```
 
@@ -159,10 +166,10 @@ A rebuild requires the pinned Tarn checkout and its release binary in
 compiler checkout.
 
 ```sh
-"$guard" 3.5 "$py" scripts/vmless.py sources
-"$guard" 3.5 "$py" scripts/vmless.py build
-"$guard" 3.5 "$py" scripts/vmless.py verify
-"$guard" 3.5 "$py" scripts/track_osaka.py
+run_checked "$py" scripts/vmless.py sources
+run_checked "$py" scripts/vmless.py build
+run_checked "$py" scripts/vmless.py verify
+run_checked "$py" scripts/track_osaka.py
 ```
 
 The manifest is read-only. Candidate snapshots go to scratch for review.

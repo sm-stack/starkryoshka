@@ -28,6 +28,8 @@ and shrink still use the recursion machine.
 
 ## Statement and registration
 
+### I-6 · Statement encoding
+
 [PublicInputs](../crates/statement/src/lib.rs) contains three fields.
 
 | Offset | Size | Field |
@@ -40,6 +42,10 @@ These 65 bytes form the Rust statement. Inside the registry's call to
 Dispatch the ID occupies a full 32-byte word. Each digest is four
 big-endian u64 lanes, most significant first. Arithmetic is over
 `p = 2^64 − 2^32 + 1` and its cubic extension `u³ = u + 1`.
+Lane zero occupies bytes 0–7 of its digest. Reduction modulo p maps
+`0, p − 1, p, p + 1, 2^64 − 1` to `0, p − 1, 0, 1, 2^32 − 2`.
+
+### I-5 · Program-chain registry
 
 A registered chain contains the program digests below the fixed core,
 innermost first. Starting with the guest key `vk`, each layer applies
@@ -213,6 +219,14 @@ only with the `prover` feature. Four lanes map to two NEON registers
 on AArch64 or one AVX2 register on an x86-64 build targeting AVX2.
 Other builds select scalar arithmetic at compile time. The verifier
 CLI has no SIMD dependency. Workspace crates forbid unsafe Rust.
+
+Only AArch64 NEON has been exercised on hardware here. The x86-64 AVX2
+path has neither been tested nor benchmarked on x86-64 hardware.
+In `wide` 1.8.0, `src/u64x4_backend.rs` implements unsigned AVX2
+comparison by flipping bit 63 of both operands before signed
+`_mm256_cmpgt_epi64`. Less-than swaps the operands and greater-or-equal
+inverts the less-than mask. This source check covers the carry and
+borrow comparisons used in packed reduction.
 
 - Poseidon2 processes four independent width-16 states. Grinding
   precomputes the constant part of the initial linear layer.

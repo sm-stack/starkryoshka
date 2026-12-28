@@ -12,6 +12,7 @@ const SERIAL: usize = 1 << 13;
 
 fn fold(table: &mut Vec<Ef>, coin: Ef) {
     if starkryoshka_field::packed::ENABLED && table.len() > 2 * SERIAL {
+        debug_assert_eq!(table.len() % 8, 0);
         *table = table
             .as_chunks::<8>()
             .0

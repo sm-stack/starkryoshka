@@ -13,6 +13,7 @@ leanvm = ["prover", "dep:starkryoshka-leanvm-verifier"]
 prover = [
     "std",
     "dep:rayon",
+    "starkryoshka-field/prover",
     "starkryoshka-whir/prover",
 ]
 

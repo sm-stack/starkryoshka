@@ -172,6 +172,7 @@ pub(crate) fn sumcheck<H: Hasher, const K: usize>(
         let r = t.challenge_field(b"beep/fold", b)?;
         for v in [&mut *f, &mut *w] {
             if starkryoshka_field::packed::ENABLED && v.len() >= 8 {
+                debug_assert_eq!(v.len() % 8, 0);
                 *v = v
                     .as_chunks::<8>()
                     .0
