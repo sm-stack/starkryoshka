@@ -369,6 +369,32 @@ fn short_indices_use_constrained_low_digits() {
 }
 
 #[test]
+fn padding_rejects_spare_permutations_without_missing_folds() {
+    let mut target = sample().required_layout(10);
+    target.memory += 1; // Zero cells reserved by pad.
+    assert!(sample().finish_as(&target).is_some());
+
+    target.chain += 1;
+    assert!(target.is_valid());
+    assert!(sample().finish_as(&target).is_none());
+}
+
+#[test]
+fn padding_rejects_odd_permutations_for_the_last_base_fold() {
+    let mut target = sample().required_layout(10);
+    target.base_folds += 1;
+    target.gates += 1; // Two fold rows and one gate fill a program hash block.
+    target.hash += 1;
+    target.memory += 2;
+    target.chain += 2;
+    assert!(sample().finish_as(&target).is_some());
+
+    target.chain += 1; // The two base chains must have equal length.
+    assert!(target.is_valid());
+    assert!(sample().finish_as(&target).is_none());
+}
+
+#[test]
 fn padding_changes_only_the_layout() {
     let mut l = finished().layout;
     for (size, more) in [

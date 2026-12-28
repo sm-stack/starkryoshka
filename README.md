@@ -21,10 +21,12 @@ describes the AIRs, registry and L1 call sequence.
 | SP1 v2 | 134.003948727 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.064923035 |
 | leanVM Case A | 133.879042471 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.060676001 |
 
+These interactive wrapper bounds credit 16–24 bits of proof-of-work
+(PoW) grinding per query phase, modeled as one uniform draw per attempt.
 Soundcalc adds exact error probabilities before converting to bits.
-The table rounds the result to nine decimal places.
-Case A includes the guest bytecode opening. Lean checks the exact
-pinned fractions and composition. These interactive bounds exclude
+The table rounds the result to nine decimal places. Case A includes
+the guest bytecode opening. Lean composes the pinned rational fractions.
+Python tests verify that they match soundcalc. These bounds exclude
 upstream execution security and a concrete quantum Fiat–Shamir reduction.
 
 ## Cold Osaka replay

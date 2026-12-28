@@ -47,9 +47,11 @@ requires ε ≤ 2⁻¹²⁸. Admission requires
 This tests 128.5 bits before rounding. The released schedules also pass
 the stronger exact test `2 × sum of layer errors < 2⁻¹²⁸` in soundcalc
 and Lean's `sharp` theorem, giving over 129 interactive bits per route.
+These interactive wrapper bounds credit 16–24 bits of proof-of-work
+(PoW) grinding per query phase, modeled as one uniform draw per attempt.
 No independence between layer failures is required. WHIR uses explicit
-Johnson-bound estimates. BEEP uses the kernel-checked Dual-LP list bounds. The calculation uses zero
-conjectural list-decoding bounds.
+Johnson-bound estimates. BEEP uses the kernel-checked Dual-LP list bounds.
+The calculation uses zero conjectural list-decoding bounds.
 
 The concrete protocol relies on Merkle binding, the hash functions,
 the transcript and Fiat–Shamir assumptions. The domain calculation
