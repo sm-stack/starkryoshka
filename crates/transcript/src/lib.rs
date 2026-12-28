@@ -5,7 +5,7 @@ mod keccak_fast;
 #[cfg(feature = "prover")]
 mod pool;
 #[cfg(feature = "prover")]
-pub use pool::prover_pool;
+pub use pool::{prover_pool, prover_threads};
 pub mod poseidon2;
 pub mod protocol;
 use core::marker::PhantomData;

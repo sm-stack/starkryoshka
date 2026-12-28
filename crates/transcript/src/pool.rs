@@ -1,17 +1,36 @@
 //! One host pool shared by all nested prover stages.
 use crate::TranscriptError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use std::sync::OnceLock;
+use std::{ffi::OsStr, sync::OnceLock};
 
-fn workers(requested: Option<usize>, available: usize) -> usize {
-    requested
-        .unwrap_or(available)
-        .clamp(1, available.clamp(1, 8))
+fn workers(prover: Option<&OsStr>, rayon: Option<&OsStr>, available: usize) -> usize {
+    let maximum = available.clamp(1, 8);
+    let Some(value) = prover.or(rayon) else {
+        return maximum;
+    };
+    value
+        .to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, maximum)
 }
 
-/// The process-wide private prover pool. The first use reads
-/// `STARKRYOSHKA_PROVER_THREADS` and caps it at the available parallelism
-/// and eight workers. An absent or malformed value selects that maximum.
+/// Effective number of prover workers, fixed on first use. The prover override
+/// takes precedence over `RAYON_NUM_THREADS`. Invalid settings select one
+/// worker. With neither set, use the available parallelism capped at eight.
+#[must_use]
+pub fn prover_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        workers(
+            std::env::var_os("STARKRYOSHKA_PROVER_THREADS").as_deref(),
+            std::env::var_os("RAYON_NUM_THREADS").as_deref(),
+            std::thread::available_parallelism().map_or(1, usize::from),
+        )
+    })
+}
+
+/// The process-wide private prover pool sized by [`prover_threads`].
 /// Use `install` to run standalone primitives with the same bound as the
 /// full RVM and VM-less provers. This leaves the global Rayon pool alone.
 ///
@@ -20,12 +39,8 @@ fn workers(requested: Option<usize>, available: usize) -> usize {
 pub fn prover_pool() -> Result<&'static ThreadPool, TranscriptError> {
     static POOL: OnceLock<Result<ThreadPool, TranscriptError>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let requested = std::env::var("STARKRYOSHKA_PROVER_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok());
-        let available = std::thread::available_parallelism().map_or(1, usize::from);
         ThreadPoolBuilder::new()
-            .num_threads(workers(requested, available))
+            .num_threads(prover_threads())
             .thread_name(|i| format!("prover-{i}"))
             .build()
             .map_err(|_| TranscriptError::WorkerPool)
@@ -39,13 +54,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_bounds_and_nested_calls() -> Result<(), TranscriptError> {
-        assert_eq!(workers(None, 12), 8);
-        assert_eq!(workers(Some(0), 12), 1);
-        assert_eq!(workers(Some(3), 12), 3);
-        assert_eq!(workers(Some(64), 4), 4);
-        assert_eq!(workers(Some(64), 12), 8);
+    fn worker_precedence_and_bounds() {
+        let one = Some(OsStr::new("1"));
+        let four = Some(OsStr::new("4"));
+        let many = Some(OsStr::new("64"));
+        assert_eq!(workers(None, None, 12), 8);
+        assert_eq!(workers(None, None, 3), 3);
+        assert_eq!(workers(None, one, 12), 1);
+        assert_eq!(workers(four, one, 12), 4);
+        assert_eq!(workers(None, many, 4), 4);
+        assert_eq!(workers(many, one, 12), 8);
+        assert_eq!(workers(None, many, 12), 8);
+    }
+
+    #[test]
+    fn invalid_worker_settings_fail_closed() {
+        for value in ["", "0", "invalid", "-1", " 4", "18446744073709551616"] {
+            let invalid = Some(OsStr::new(value));
+            assert_eq!(workers(invalid, Some(OsStr::new("8")), 12), 1);
+            assert_eq!(workers(None, invalid, 12), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_worker_settings_fail_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = Some(OsStr::from_bytes(&[0xff]));
+        assert_eq!(workers(invalid, Some(OsStr::new("8")), 12), 1);
+        assert_eq!(workers(None, invalid, 12), 1);
+    }
+
+    #[test]
+    fn nested_calls_share_the_reported_pool() -> Result<(), TranscriptError> {
         let pool = prover_pool()?;
+        assert_eq!(pool.current_num_threads(), prover_threads());
         pool.install(|| {
             assert!(core::ptr::eq(pool, prover_pool()?));
             assert_eq!(rayon::current_num_threads(), pool.current_num_threads());

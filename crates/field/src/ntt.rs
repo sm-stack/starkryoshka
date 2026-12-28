@@ -284,6 +284,9 @@ impl DifPlan {
         values: &mut [T],
         shift: Fp,
     ) -> Result<(), FieldError> {
+        if values.len() != 1usize << self.log_n {
+            return Err(FieldError::InvalidDomainSize);
+        }
         let mut powers = [Fp::ONE; 8];
         for k in 1..8 {
             powers[k] = powers[k - 1] * shift;

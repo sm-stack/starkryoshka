@@ -8,6 +8,22 @@ fn random(seed: &mut u64) -> Fp {
 
 #[cfg(feature = "alloc")]
 #[test]
+fn dif_rejects_invalid_lengths_before_scaling() -> Result<(), FieldError> {
+    let plan = DifPlan::new(3)?;
+    for len in [7, 9] {
+        let mut values = [Fp::ONE; 9];
+        let original = values;
+        assert_eq!(
+            plan.coset_transform_bit_reversed(&mut values[..len], Fp::COSET_SHIFT),
+            Err(FieldError::InvalidDomainSize)
+        );
+        assert_eq!(values, original);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
 fn dif_matches_natural_order() -> Result<(), FieldError> {
     fn check<T: Coefficient + Eq + core::fmt::Debug>(
         mut values: alloc::vec::Vec<T>,

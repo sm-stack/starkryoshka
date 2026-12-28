@@ -47,10 +47,13 @@ pub trait Prover {
 /// Rejects a table of the wrong size.
 pub fn fixed_commitment(air: &impl Air, fixed: &[Fp]) -> Result<Commitment> {
     let policy = air.schedule();
-    prover_pool()?.install(|| {
-        let tree = Committed::<StageA>::commit_setup(policy, fixed).map_err(|_| RvmError::Whir)?;
-        Ok((tree.root(), fixed[0]))
-    })
+    prover_pool()?.install(|| commit(policy, fixed))
+}
+
+// Inside run, keep every commitment on the caller's selected pool.
+fn commit(policy: super::Schedule, table: &[Fp]) -> Result<Commitment> {
+    let tree = Committed::<StageA>::commit_setup(policy, table).map_err(|_| RvmError::Whir)?;
+    Ok((tree.root(), table[0]))
 }
 
 fn send(out: &mut Vec<u8>, (root, first): Commitment) {
@@ -83,6 +86,25 @@ fn difference(a: &Openings, b: &mut Openings) {
     }
 }
 
+const LAZY: usize = 4;
+
+// Six variables select the 64 columns. The fifth row fold creates the
+// cache from which zerocheck reads the final opening.
+fn row_variables(log_degree: u32) -> Result<usize> {
+    let height = log_degree.saturating_sub(6) as usize;
+    if height <= LAZY {
+        return Err(RvmError::Statement);
+    }
+    Ok(height)
+}
+
+#[test]
+fn zerocheck_requires_five_row_variables() {
+    assert_eq!(row_variables(5), Err(RvmError::Statement));
+    assert_eq!(row_variables(10), Err(RvmError::Statement));
+    assert_eq!(row_variables(11), Ok(5));
+}
+
 fn zerocheck(
     t: &mut StageATranscript,
     out: &mut Vec<u8>,
@@ -90,8 +112,7 @@ fn zerocheck(
     air: &(impl Air + Sync),
     relation: &Relation,
 ) -> Result<(Vec<Ef>, Openings)> {
-    const LAZY: usize = 4;
-    let height = air.schedule().log_degree as usize - 6;
+    let height = row_variables(air.schedule().log_degree)?;
     let mut target = vec![Ef::ZERO; height];
     t.challenge_fields(b"row", 0, &mut target)?;
     let mut point = Vec::with_capacity(height);
@@ -227,7 +248,7 @@ pub(super) fn run(
     // Stage A quaternary trees are independent of tree id. Commit
     // main by itself here. Both actual roots, including the trusted
     // wiring, are checked against the rebuilt pair before release.
-    let main = fixed_commitment(air, &base[1])?;
+    let main = commit(policy, &base[1])?;
     #[cfg(test)]
     if policy.log_degree == 26 {
         extern crate std;
@@ -244,7 +265,7 @@ pub(super) fn run(
     let first = witness.first(&point)?;
     // As for main, these trees are rebuilt for opening. Release the first
     // tree before building the second table and its temporary witness.
-    let one = fixed_commitment(air, &first)?;
+    let one = commit(policy, &first)?;
     send(&mut out, one);
     #[cfg(test)]
     if policy.log_degree == 26 {
@@ -253,7 +274,7 @@ pub(super) fn run(
     }
     let bus = second_bus(&mut t, one)?;
     let second = witness.second(&point, &first, &bus)?;
-    let two = fixed_commitment(air, &second)?;
+    let two = commit(policy, &second)?;
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
     let base = witness.base()?;
