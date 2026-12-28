@@ -73,9 +73,12 @@ forge-lint:
 	forge build --sizes --deny warnings
 	forge lint --deny warnings
 
-ci: tarn-check stage-b-rvm-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
+ci: tarn-check stage-b-rvm-check stage-b-vmless-check soundcalc beep-certs check lint test wasm-e2e forge-lint forge-test
 
-.PHONY: tarn-ship tarn-check tarn-osaka qualify stage-b-rvm-check stage-b-rvm-tarn
+.PHONY: tarn-ship tarn-check tarn-osaka qualify stage-b-rvm-check stage-b-rvm-tarn stage-b-vmless-check
+
+stage-b-vmless-check:
+	$(PYTHON) scripts/vmless.py lean
 
 # tarn/stage-b-rvm: the kernel-checked (6, 5) Stage B soundness (axioms checked),
 # `tarn check` of the verifier sources (elaboration only, with the pinned tarn

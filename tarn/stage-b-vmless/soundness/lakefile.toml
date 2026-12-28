@@ -1,5 +1,6 @@
 name = "beep-vmless-soundness"
 defaultTargets = ["BeepVmless", "BeepVmlessSoundness"]
+# Reuse the pinned offline Lean package cache shared with Stage B.
 packagesDir = "../../stage-b/soundness/.lake/packages"
 
 # Import the two frozen domain certificates and the per-round fold game.

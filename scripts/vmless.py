@@ -7,6 +7,7 @@ The checked-in manifest is read-only, even when generating a new snapshot.
 
 import hashlib
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zipfile import ZipFile
 
-from stage_b_rvm import PROXY, ROOT, TARN_REV, TARN_URL, bundle, keccak, runtime
+from stage_b_rvm import AXIOMS, PROXY, ROOT, TARN_REV, TARN_URL, bundle, keccak, runtime, strip_comments
 from tarn_osaka import Anvil, word
 
 PKG = ROOT / "tarn/stage-b-vmless"
@@ -30,6 +31,35 @@ OPENING = PKG / "opening"
 PARTS = [(PKG, "StageBVmless"), (OPENING, "VmlessOpening")]
 NAMES = ("production", "counter", "case_a")
 MANIFEST = PKG / "MANIFEST.json"
+SOUNDNESS = PKG / "soundness"
+THEOREMS = (
+    "factored_leaf", "degrees", "closing_sound", "core_n19", "outer_n17", "sharp",
+    "i4", "composed", "exact_core", "exact_outer", "piop_bound", "leaf_index",
+)
+
+
+def lean():
+    """Kernel-check the VM-less schedules and pin every printed dependency list."""
+    forbidden = re.compile(r"\b(sorry|admit|axiom|native_decide)\b")
+    for path in sorted(SOUNDNESS.rglob("*.lean")):
+        if ".lake" in path.relative_to(SOUNDNESS).parts:
+            continue
+        match = forbidden.search(strip_comments(path.read_text()))
+        if match:
+            sys.exit(f"{path.relative_to(ROOT)}: forbidden {match[0]}")
+    run = subprocess.run(["lake", "build"], cwd=SOUNDNESS, capture_output=True, text=True)
+    out = run.stdout + run.stderr
+    if run.returncode:
+        sys.stdout.write(out[-20000:])
+        sys.exit("lake build failed")
+    if "declaration uses 'sorry'" in out:
+        sys.exit("a declaration uses sorry")
+    for name in THEOREMS:
+        expected = "does not depend on any axioms" if name == "degrees" else f"depends on axioms: {AXIOMS}"
+        found = re.findall(rf"'BeepVmless\.{name}' (.*)$", out, re.M)
+        if found != [expected]:
+            sys.exit(f"BeepVmless.{name}: got {found or 'no output'}, want {expected}")
+    print(f"VM-less soundness: {len(THEOREMS)} theorems, degrees axiom-free, remaining axioms {AXIOMS}")
 
 
 def build_inputs():
@@ -450,6 +480,8 @@ if __name__ == "__main__":
         checked_inputs()
         restore(Path(sys.argv[2]))
         checked_deployment()
+    elif action == "lean":
+        lean()
     elif action == "sources":
         checked_inputs()
         print(f"{MANIFEST.name}: source hashes and settings match")
@@ -478,5 +510,5 @@ if __name__ == "__main__":
             opening_fixtures()
         tarn(action, OPENING)
     else:
-        raise SystemExit("expected sources, restore ZIP, snapshot, manifest, check, fast, build, "
+        raise SystemExit("expected lean, sources, restore ZIP, snapshot, manifest, check, fast, build, "
                          "profile, foundry-fast, foundry or verify")

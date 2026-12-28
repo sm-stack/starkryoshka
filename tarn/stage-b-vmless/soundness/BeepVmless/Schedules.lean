@@ -41,6 +41,7 @@ abbrev shape (s : Schedule) : BeepRvm.Shape where
   Nc := if s = .core then 0 else 231
 
 theorem degrees : (shape .outer).No + (shape .outer).Nc - 1 = 320 ∧
+    copies (shape .outer) = lookupCopies ∧
     copies (shape .outer) - 1 = 222 ∧ copies (shape .core) = 0 := by decide
 
 variable (s : Schedule)

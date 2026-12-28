@@ -16,9 +16,13 @@ set_option maxHeartbeats 1200000
 
 variable {F : Type} [Field F] [Fintype F] [DecidableEq F] {P : Shape}
 
-/-- No copy terms for the core. The outer 231 fixed claims have a second
-group of 223 copy equations. -/
-def copies (P : Shape) := min 223 P.Nc
+/-- Lookup copy equations, as in soundcalc's COPY_COUNT. Nine nodes each
+have eight child fields, three draws and two inputs. Then come eight outputs,
+nine sets of eight coordinates and two pins per zerocheck round. -/
+def lookupCopies : ℕ := 9 * (8 + 3 + 2) + 8 + 8 * 9 + 2 * 13
+
+/-- The core has no fixed claims and hence no copy terms. -/
+def copies (P : Shape) := min lookupCopies P.Nc
 
 structure Model (F : Type) [Field F] (P : Shape) extends BeepRvm.Model F P where
   copyW : Fin (copies P) → Rows P.k0 → Fin P.K0 → F
