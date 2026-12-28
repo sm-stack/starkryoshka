@@ -49,6 +49,9 @@ pub enum MerkleError {
     TrailingSibling,
     /// A pinned digest is missing or differs from the computed digest.
     DigestMismatch,
+    /// A prover scratch file could not be written or read.
+    #[cfg(feature = "prover")]
+    ScratchIo,
     /// An allocating helper could not reserve space.
     #[cfg(feature = "alloc")]
     AllocationFailed,
@@ -67,6 +70,8 @@ impl core::fmt::Display for MerkleError {
             Self::InsufficientScratch => "too few scratch slots",
             Self::MissingSibling => "missing sibling digest",
             Self::TrailingSibling => "unused sibling digest",
+            #[cfg(feature = "prover")]
+            Self::ScratchIo => "Merkle scratch file I/O failed",
             Self::DigestMismatch => "missing or mismatched commitment",
             #[cfg(feature = "alloc")]
             Self::AllocationFailed => "Merkle buffer allocation failed",

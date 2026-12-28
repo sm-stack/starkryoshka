@@ -19,7 +19,10 @@
 )]
 use crate::{Error, Result};
 use alloc::{vec, vec::Vec};
-use starkryoshka_field::{Fp, packed};
+use starkryoshka_field::{
+    Fp,
+    packed::{self, Packed},
+};
 
 // The nontrivial transform stages have a power-of-two half-width >= 4.
 #[inline]
@@ -352,6 +355,8 @@ impl Tree {
     /// followed by the next level's forward transform.
     fn halve(&self, ntt: &Ntt, l: usize, k: usize, a: &[Fp], dst: &mut [Fp], y: &mut [Fp]) {
         let h = 1usize << (l - 1);
+        // h >= 32. Each of the three spectral products has complete lanes.
+        debug_assert_eq!(h % 4, 0);
         let size = 2 * h;
         let cc = &self.cache[l - 1];
         let twist = &ntt.itw[h..size];
@@ -361,16 +366,52 @@ impl Tree {
         let right = &cc[(2 * k + 1) * size..(2 * k + 2) * size];
         for (d, sibling) in dst.chunks_exact_mut(h).zip([right, left]) {
             let (se, so) = sibling.split_at(h);
-            for ((t, &x), &z) in y.iter_mut().zip(ao).zip(so) {
-                *t = x * z;
+            if packed::ENABLED {
+                for ((t, &x), &z) in y
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(ao.as_chunks::<4>().0)
+                    .zip(so.as_chunks::<4>().0)
+                {
+                    *t = (Packed::new(x) * Packed::new(z)).unpack();
+                }
+            } else {
+                for ((t, &x), &z) in y.iter_mut().zip(ao).zip(so) {
+                    *t = x * z;
+                }
             }
             ntt.inverse(y);
-            for (t, &w) in y.iter_mut().zip(twist) {
-                *t *= w;
+            if packed::ENABLED {
+                for (t, &w) in y
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(twist.as_chunks::<4>().0)
+                {
+                    *t = (Packed::new(*t) * Packed::new(w)).unpack();
+                }
+            } else {
+                for (t, &w) in y.iter_mut().zip(twist) {
+                    *t *= w;
+                }
             }
             ntt.forward(y);
-            for (((t, &x), &z), &v) in d.iter_mut().zip(ae).zip(se).zip(y.iter()) {
-                *t = x * z - v;
+            if packed::ENABLED {
+                for (((t, &x), &z), &v) in d
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(ae.as_chunks::<4>().0)
+                    .zip(se.as_chunks::<4>().0)
+                    .zip(y.as_chunks::<4>().0)
+                {
+                    *t = (Packed::new(x) * Packed::new(z) - Packed::new(v)).unpack();
+                }
+            } else {
+                for (((t, &x), &z), &v) in d.iter_mut().zip(ae).zip(se).zip(y.iter()) {
+                    *t = x * z - v;
+                }
             }
         }
     }

@@ -28,7 +28,7 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
         hex!("6ddcf57746ec175b1342710d3465988d4215a3c05d074e002f66a9ee108292ac")
     );
     // Commit the populated witness independently of blank registration.
-    let [fixed, main] = late::Prover::base(&execution)?;
+    let [fixed, main] = late::Prover::base(&execution)?.columns;
     drop(main);
     assert_eq!(late::fixed_commitment(&Shrink, &fixed)?, key.fixed);
     drop(fixed);

@@ -250,9 +250,25 @@ impl Execution {
     /// # Errors
     /// Rejects an unsupported shape or failed commitment.
     pub fn registration(rom: [u64; 4]) -> Result<late::Key, RvmError> {
-        let blank = Self::compile(rom, &vec![0; crate::SIZE / 8], true)?;
+        Self::blank(rom)?.key()
+    }
+
+    fn blank(rom: [u64; 4]) -> Result<Self, RvmError> {
+        Self::compile(rom, &vec![0; crate::SIZE / 8], true)
+    }
+    /// Check the full fixed table against the independently compiled blank
+    /// program before committing the latter for registration.
+    ///
+    /// # Errors
+    /// Rejects inconsistent wiring or a failed registration.
+    pub fn checked_registration(&self) -> Result<late::Key, RvmError> {
+        let blank = Self::blank(self.rom)?;
+        if blank.fixed != self.fixed {
+            return Err(RvmError::Statement);
+        }
         blank.key()
     }
+
     /// Commit this trace's fixed columns for comparison with registration.
     ///
     /// # Errors
@@ -277,14 +293,17 @@ impl Execution {
 }
 
 impl Prover for Execution {
-    fn base(&self) -> Result<[Vec<Fp>; 2], RvmError> {
-        Ok([self.fixed.clone(), self.main.clone()])
+    fn base(&self) -> Result<late::BaseTables, RvmError> {
+        Ok(late::BaseTables {
+            columns: [self.fixed.clone(), self.main.clone()],
+            rows: self.counts.iter().sum(),
+        })
     }
     // Native cubic arithmetic needs no binary quotient or second bus.
     fn quotient(&self, _: &Early) -> Result<[Ef; QUOTIENT], RvmError> {
         Ok([Ef::ZERO; QUOTIENT])
     }
-    fn first(&self, point: &Point) -> Result<Vec<Fp>, RvmError> {
+    fn first(&self, _: &late::BaseTables, point: &Point) -> Result<Vec<Fp>, RvmError> {
         let bus = &point.early.bus;
         let (table, sum) = starkryoshka_rvm::witness::lookup_table(HEIGHT, |i, row| {
             let mut sum = Ef::ZERO;
@@ -310,7 +329,13 @@ impl Prover for Execution {
         }
         Ok(table)
     }
-    fn second(&self, _: &Point, _: &[Fp], _: &Lookup) -> Result<Vec<Fp>, RvmError> {
+    fn second(
+        &self,
+        _: &late::BaseTables,
+        _: &Point,
+        _: &[Fp],
+        _: &Lookup,
+    ) -> Result<Vec<Fp>, RvmError> {
         Ok(vec![Fp::ZERO; HEIGHT * 64])
     }
 }
@@ -423,7 +448,7 @@ mod tests {
             b.failed = false;
             let invalid = b.finish(hash, ROM)?;
             assert!(invalid.fixed == valid.fixed, "changed wiring for {name}");
-            let first = invalid.first(&relation.point)?;
+            let first = invalid.first(&invalid.base()?, &relation.point)?;
             assert!(
                 (0..HEIGHT).any(|i| {
                     Vadcop.evaluate(&mut Native, &openings(&invalid, &first, i), &relation)
@@ -440,7 +465,7 @@ mod tests {
     fn every_row_and_independent_mutations() -> Result<(), RvmError> {
         let execution = Execution::new(ROM, PROOF)?;
         let relation = relation(&execution)?;
-        let first = execution.first(&relation.point)?;
+        let first = execution.first(&execution.base()?, &relation.point)?;
         let row = |i| openings(&execution, &first, i);
         for i in 0..HEIGHT {
             assert_eq!(

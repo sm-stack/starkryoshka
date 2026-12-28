@@ -245,7 +245,41 @@ impl Tree {
 
 #[cfg(feature = "prover")]
 /// Host tree stored in ascending level order from leaves to root.
-pub struct Poseidon2Merkle4(Vec<Vec<Digest>>);
+pub struct Poseidon2Merkle4 {
+    root: Digest,
+    leaves: u64,
+    levels: Levels,
+}
+
+#[cfg(feature = "prover")]
+enum Levels {
+    Resident(Vec<Vec<Digest>>),
+    Spilled(std::sync::Mutex<std::fs::File>),
+}
+
+#[cfg(feature = "prover")]
+impl Levels {
+    fn get(&self, depth: u32, offset: u64, index: u64) -> Result<Digest> {
+        use std::io::{Read, Seek, SeekFrom};
+        match self {
+            Self::Resident(levels) => {
+                let i = usize::try_from(index).map_err(|_| Error::IndexOutOfBounds)?;
+                Ok(levels[depth as usize][i])
+            }
+            Self::Spilled(file) => {
+                // The tree has at most 2^32 leaves and fewer than twice as
+                // many digests. Hold the cursor across both seek and read.
+                let mut f = file.lock().map_err(|_| Error::ScratchIo)?;
+                let mut bytes = [0; 32];
+                f.seek(SeekFrom::Start((offset + index) * 32))
+                    .and_then(|_| f.read_exact(&mut bytes))
+                    .map_err(|_| Error::ScratchIo)?;
+                decode(&bytes).ok_or(Error::DigestMismatch)
+            }
+        }
+    }
+}
+
 #[cfg(feature = "prover")]
 impl Poseidon2Merkle4 {
     /// Consume a power of four pre-hashed leaves.
@@ -285,32 +319,65 @@ impl Poseidon2Merkle4 {
             };
             levels.push(next);
         }
-        Ok(Self(levels))
+        let root = levels.last().ok_or(Error::InvalidTreeSize)?[0];
+        Ok(Self {
+            root,
+            leaves: 1 << bits,
+            levels: Levels::Resident(levels),
+        })
     }
+
+    /// Move the authentication levels to an anonymous file owned by this tree.
+    /// The root stays resident. No file is shared between proofs or reopened by name.
+    ///
+    /// # Errors
+    /// Returns an error on creation, write or flush failure.
+    pub fn spill(&mut self) -> Result<()> {
+        use starkryoshka_transcript::poseidon2::encode;
+        use std::io::{BufWriter, Write};
+        let Levels::Resident(levels) = &self.levels else {
+            return Ok(());
+        };
+        let file = tempfile::tempfile().map_err(|_| Error::ScratchIo)?;
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        for level in &levels[..levels.len() - 1] {
+            for &digest in level {
+                writer
+                    .write_all(&encode(digest))
+                    .map_err(|_| Error::ScratchIo)?;
+            }
+        }
+        let file = writer.into_inner().map_err(|_| Error::ScratchIo)?;
+        self.levels = Levels::Spilled(std::sync::Mutex::new(file));
+        Ok(())
+    }
+
     /// Return the four-word root.
     #[must_use]
     pub fn root(&self) -> Digest {
-        self.0[self.0.len() - 1][0]
+        self.root
     }
     /// Emit missing children in level, parent and lane order.
     /// # Errors
     /// Rejects empty, unsorted, duplicate or out-of-range indices.
     pub fn open(&self, indices: &[u64]) -> Result<Vec<Digest>> {
-        let height = self.0[0].len().trailing_zeros() / 2;
+        let height = self.leaves.trailing_zeros() / 2;
         validate(height, indices)?;
+        let mut offset = 0;
         let mut active = indices.to_vec();
         let mut out = Vec::new();
-        for level in &self.0[..height as usize] {
+        for depth in 0..height {
             let mut parents = Vec::new();
             for group in active.chunk_by(|a, b| a / 4 == b / 4) {
                 let parent = group[0] / 4;
                 parents.push(parent);
                 for i in 4 * parent..4 * parent + 4 {
                     if !group.contains(&i) {
-                        out.push(level[usize::try_from(i).map_err(|_| Error::IndexOutOfBounds)?]);
+                        out.push(self.levels.get(depth, offset, i)?);
                     }
                 }
             }
+            offset += self.leaves >> (2 * depth);
             active = parents;
         }
         Ok(out)
@@ -339,7 +406,7 @@ mod tests {
             .enumerate()
             .map(|(i, v)| leaf(i as u64, v))
             .collect::<Result<Vec<_>>>()?;
-        let tree = Poseidon2Merkle4::build(leaves)?;
+        let mut tree = Poseidon2Merkle4::build(leaves)?;
         let verifier = Tree {
             height: 3,
             root: tree.root(),
@@ -359,6 +426,19 @@ mod tests {
             verifier.verify(indices, &payloads, path, &mut [Scratch::default(); 5])
         };
         check(&ids, &siblings)?;
+        tree.spill()?;
+        assert_eq!(tree.root(), verifier.root);
+        assert_eq!(tree.open(&ids)?, siblings);
+        // Re-open a different path, including the very first sibling.
+        let single = tree.open(&[1])?;
+        verifier.verify(&[1], &[&values[1]], &single, &mut [Scratch::default(); 1])?;
+        if let Levels::Spilled(file) = &tree.levels {
+            file.lock()
+                .map_err(|_| Error::ScratchIo)?
+                .set_len(1)
+                .map_err(|_| Error::ScratchIo)?;
+        }
+        assert_eq!(tree.open(&ids), Err(Error::ScratchIo));
         for invalid in [[0, 1, 1, 4, 63], [0, 3, 1, 4, 63]] {
             assert_eq!(check(&invalid, &siblings), Err(Error::InvalidOrder));
             assert_eq!(tree.open(&invalid), Err(Error::InvalidOrder));

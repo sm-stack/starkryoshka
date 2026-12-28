@@ -31,7 +31,7 @@ fn digest(words: [u32; 8]) -> [Fp; 4] {
         Fp::from_u64((u64::from(words[2 * i]) << 32) | u64::from(words[2 * i + 1]))
     })
 }
-/// A validated SP1 witness. Tables are rebuilt on demand to bound resident memory.
+/// A validated SP1 witness. Only the requested table columns are materialized.
 pub struct Execution<'a> {
     guest: [u32; 8],
     proof: &'a [u8],
@@ -324,20 +324,29 @@ fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>
     Ok(result)
 }
 impl Prover for Execution<'_> {
-    fn base(&self) -> Result<[Vec<Fp>; 2], RvmError> {
+    fn base(&self) -> Result<late::BaseTables, RvmError> {
         let [fixed, main, _] = tables(self.guest, self.proof, false, [true, true, false])?;
-        Ok([fixed, main])
+        Ok(late::BaseTables {
+            columns: [fixed, main],
+            rows: self.rows,
+        })
     }
     fn quotient(&self, _: &Early) -> Result<[Ef; QUOTIENT], RvmError> {
         Ok([Ef::ZERO; QUOTIENT])
     }
-    fn first(&self, _: &Point) -> Result<Vec<Fp>, RvmError> {
+    fn first(&self, _: &late::BaseTables, _: &Point) -> Result<Vec<Fp>, RvmError> {
         let [_, _, first] = tables(self.guest, self.proof, false, [false, false, true])?;
         Ok(first)
     }
-    fn second(&self, _: &Point, first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>, RvmError> {
-        let [fixed, main] = self.base()?;
-        sums(&fixed, &main, first, bus)
+    fn second(
+        &self,
+        base: &late::BaseTables,
+        _: &Point,
+        first: &[Fp],
+        bus: &Lookup,
+    ) -> Result<Vec<Fp>, RvmError> {
+        let [fixed, main] = &base.columns;
+        sums(fixed, main, first, bus)
     }
 }
 

@@ -1,5 +1,5 @@
-//! Commit in transcript order. Rebuild one pair at a time for openings
-//! so four n26 trees are never resident together.
+//! Commit each table once. Large trees spill to anonymous scratch files
+//! while all four coefficient tables stay available to the prover.
 use super::{
     Air, Batch, Coins, Commitment, DEGREE, Digest, Early, Ef, Fp, Key, Lookup, Openings, Point,
     PublicInputs, QUOTIENT, Relation, Result, RvmError, StageA, StageATranscript, batch, begin,
@@ -11,19 +11,26 @@ use crate::{
     poly::{eq_table, interpolate},
     proof::prover::weights,
 };
-use alloc::{borrow::Cow, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_transcript::prover_pool;
-use starkryoshka_whir::Committed;
+use starkryoshka_whir::{Committed, StagedSetup};
+
+/// The same base columns feed both late phases, zerocheck and the opening.
+pub struct BaseTables {
+    /// Fixed wiring followed by main, in column-major order.
+    pub columns: [Vec<Fp>; 2],
+    /// Number of rows before padding.
+    pub rows: usize,
+}
 
 /// Witness phases. Each table has 64 columns in column-major order.
-/// At n26 the base pair is regenerated for opening after the late pair is released.
 pub trait Prover {
     /// Fixed wiring, then main. The result must be deterministic.
     ///
     /// # Errors
     /// Rejects an inadmissible witness.
-    fn base(&self) -> Result<[Vec<Fp>; 2]>;
+    fn base(&self) -> Result<BaseTables>;
     /// Aggregate quotients in node order, before z and w exist.
     ///
     /// # Errors
@@ -33,12 +40,18 @@ pub trait Prover {
     ///
     /// # Errors
     /// Rejects a pole or invalid witness.
-    fn first(&self, point: &Point) -> Result<Vec<Fp>>;
+    fn first(&self, base: &BaseTables, point: &Point) -> Result<Vec<Fp>>;
     /// Second lookup sums over the now committed late values.
     ///
     /// # Errors
     /// Rejects a pole or invalid witness.
-    fn second(&self, point: &Point, first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>>;
+    fn second(
+        &self,
+        base: &BaseTables,
+        point: &Point,
+        first: &[Fp],
+        bus: &Lookup,
+    ) -> Result<Vec<Fp>>;
 }
 
 /// Commit to the wiring independently at registration.
@@ -193,14 +206,17 @@ fn zerocheck(
     Ok((point, open))
 }
 
-fn commit_pair<'a>(
-    policy: super::Schedule,
-    setup: &'a [Fp],
+fn attach<'a>(
+    setup: StagedSetup<'a, StageA>,
     witness: &'a [Fp],
+    keep: bool,
 ) -> Result<Committed<'a, StageA>> {
-    Committed::commit_setup(policy, setup)
-        .and_then(|s| s.attach_witness(witness))
-        .map_err(|_| RvmError::Whir)
+    if keep {
+        setup.attach_witness(witness)
+    } else {
+        setup.attach_spilled(witness)
+    }
+    .map_err(|_| RvmError::Whir)
 }
 
 impl Batch<'_> {
@@ -209,12 +225,8 @@ impl Batch<'_> {
         index: usize,
         context: Digest,
         [setup, witness]: [&[Fp]; 2],
-        cached: Option<Committed<'_, StageA>>,
+        trees: Committed<'_, StageA>,
     ) -> Result<Vec<u8>> {
-        let trees = match cached {
-            Some(trees) => trees,
-            None => commit_pair(self.policy, setup, witness)?,
-        };
         let (w, s) = trees.roots();
         if self.commitments[index] != (s, setup[0])
             || self.commitments[index + 1] != (w, witness[0])
@@ -267,24 +279,14 @@ pub(super) fn run(
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
-    // Four n22 tables use 128 MiB. Their pruned trees fit alongside them.
-    // At n26 release commitments immediately and rebuild one pair at a time.
-    let resident = keep.then(|| witness.base()).transpose()?;
-    let base_tables = || match &resident {
-        Some(tables) => Ok(Cow::Borrowed(tables)),
-        None => witness.base().map(Cow::Owned),
-    };
-    let (main, base_trees) = if let Some([fixed, main]) = &resident {
-        let trees = commit_pair(policy, fixed, main)?;
-        ((trees.roots().0, main[0]), Some(trees))
-    } else {
-        (commit(policy, &witness.base()?[1])?, None)
-    };
-    #[cfg(test)]
-    if policy.log_degree == 26 {
-        extern crate std;
-        std::println!("n26 committed main");
+    let base = witness.base()?;
+    let [fixed, values] = &base.columns;
+    let setup = Committed::<StageA>::commit_setup(policy, fixed).map_err(|_| RvmError::Whir)?;
+    if (setup.root(), fixed[0]) != key.fixed {
+        return Err(RvmError::Statement);
     }
+    let base_trees = attach(setup, values, keep)?;
+    let main = (base_trees.roots().0, values[0]);
     send(&mut out, main);
     let early = main_coins(&mut t, main)?;
     let (coords, q) = quotient(&mut t, &early)?;
@@ -292,38 +294,23 @@ pub(super) fn run(
         out.extend(v.to_be_bytes());
     }
     let point = Point::new(&mut Native, early, coords, &q);
-    let first = witness.first(&point)?;
+    let first = witness.first(&base, &point)?;
     let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
     let one = (staged.root(), first[0]);
-    let staged = keep.then_some(staged);
     send(&mut out, one);
-    #[cfg(test)]
-    if policy.log_degree == 26 {
-        extern crate std;
-        std::println!("n26 committed late-1");
-    }
     let bus = second_bus(&mut t, one)?;
-    let second = witness.second(&point, &first, &bus)?;
-    let (two, late_trees) = if let Some(staged) = staged {
-        let trees = staged.attach_witness(&second).map_err(|_| RvmError::Whir)?;
-        ((trees.roots().0, second[0]), Some(trees))
-    } else {
-        (commit(policy, &second)?, None)
-    };
+    let second = witness.second(&base, &point, &first, &bus)?;
+    let late_trees = attach(staged, &second, keep)?;
+    let two = (late_trees.roots().0, second[0]);
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
-    let base = base_tables()?;
-    if base.iter().any(|v| v.len() != 1 << policy.log_degree) {
-        return Err(RvmError::Statement);
-    }
     let (point, open) = zerocheck(
         &mut t,
         &mut out,
-        [&base[0], &base[1], &first, &second],
+        [fixed, values, &first, &second],
         air,
         &relation,
     )?;
-    drop(base);
     for &v in open.as_flattened() {
         out.extend(v.to_be_bytes());
     }
@@ -335,11 +322,6 @@ pub(super) fn run(
         open: &open,
         commitments: [key.fixed, main, one, two],
     };
-    #[cfg(test)]
-    if policy.log_degree == 26 {
-        extern crate std;
-        std::println!("n26 opening late tables");
-    }
     let late = batch.prove_pair(2, context, [&first, &second], late_trees)?;
     drop((first, second));
     let state = batch.verify_pair(2, context, &late)?;
@@ -349,12 +331,6 @@ pub(super) fn run(
             .to_be_bytes(),
     );
     out.extend(late);
-    #[cfg(test)]
-    if policy.log_degree == 26 {
-        extern crate std;
-        std::println!("n26 opening base tables");
-    }
-    let base = base_tables()?;
-    out.extend(batch.prove_pair(0, continuation(state), [&base[0], &base[1]], base_trees)?);
+    out.extend(batch.prove_pair(0, continuation(state), [fixed, values], base_trees)?);
     Ok(out)
 }

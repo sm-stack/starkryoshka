@@ -99,30 +99,43 @@ hashes, changed proofs and cross-ID substitutions.
 
 ## Prover timings
 
-Two paired runs on a shared 24 GB M4 Pro used eight workers, release
-builds and fresh output directories. Pair 1 ran the `b2804d4` scalar
-binary first. Pair 2 reversed the order. The new prover includes both
-four-lane NEON kernels and reuse of n22 commitments.
+Release examples built from `2ca2306` and the current sources used
+eight private prover workers on a shared 24 GB M4 Pro. Each run started
+in a fresh directory and verified all generated layers. The forward
+pair ran the baseline first. The reverse pair ran the new binary first.
+Times are seconds, including registration and verification. CPU is the
+prover's user plus system time from `wait4`. Both runs in each pair
+used the same 3.5 GiB guard.
 
-| Workload | Pair | Scalar wall (s) | New wall (s) | Change |
-|---|---:|---:|---:|---:|
-| ZisK, n22 through n17 | 1 | 154.560 | 166.389 | +7.7% |
-| ZisK, n22 through n17 | 2 | 196.204 | 150.595 | −23.2% |
-| Case A, n20 input through n17 | 1 | 49.200 | 46.980 | −4.5% |
-| Case A, n20 input through n17 | 2 | 53.004 | 56.652 | +6.9% |
+| Workload | Order | Baseline wall | New wall | Baseline CPU | New CPU |
+|---|---|---:|---:|---:|---:|
+| ZisK n22 through n17 | Forward | 132.736 | 149.461 | 776.917 | 738.886 |
+| ZisK n22 through n17 | Reverse | 118.844 | 111.312 | 757.661 | 724.367 |
+| Case A from n20 input | Forward | 31.449 | 30.745 | 212.508 | 204.434 |
+| Case A from n20 input | Reverse | 31.441 | 29.850 | 208.727 | 200.415 |
+| SP1 v2 n26 through n17 | Forward only | 530.547 | 399.166 | 3,010.235 | 2,395.982 |
 
-**Neither route showed a consistent wall-clock speedup.** Mean wall
-time fell 9.6% for ZisK and rose 1.4% for Case A. Mean CPU time
-(`/usr/bin/time -p` user plus system, including the harness) fell 3.9%
-and 2.7% respectively. Peak sampled prover RSS reached 1.57 GiB for
-ZisK and 0.78 GiB for Case A. All five ZisK layers, its registration,
-and both Case A outputs matched the scalar files byte for byte.
+- **SP1** used 24.76% less wall time and 20.41% less CPU in one pair. n26 went from
+  392.874 to 284.315 s. Peak prover RSS rose from 2.411 to 3.120 GiB.
+  The maximum sampled process tree was 3.14 GiB. Allow another 2.67 GiB
+  of temporary disk space for n26.
+- **Case A** averaged 3.65% less wall time and 3.89% less CPU. These
+  measurements start with the verified n20 fixture and cover n19 and
+  n17. Peak prover RSS was 0.783 GiB.
+- **ZisK** averaged 4.65% less CPU and 3.65% more wall time. The wall
+  result changed sign with run order. Peak prover RSS went from
+  1.274 to 1.191 GiB. There is no consistent wall-time win here.
 
-Case A wrapper timing excludes the dedicated n26 proof, bridge and shrink.
-Earlier eight-worker release measurements put those three layers at
-1,043.820 s, 90.444 s and 57.843 s respectively. The earlier SP1
-whole-chain median was 656.443 s over three runs.
-These are separate measurements with different host load.
+A separate Case A regeneration verified n26 in 246.292 s, n24 in
+31.583 s and n20 in 21.752 s. The n26 harness took 320.119 s including
+guest opening and registration, with 3.112 GiB peak prover RSS.
+All five final proofs matched `b2804d4` byte for byte. The three core
+proofs missing from that revision's fixtures were also compared against
+fresh outputs from a build of that revision.
+
+These small samples include shared-host scheduling noise. See the
+[stage breakdown](docs/architecture.md#cpu-measurements) for the
+individual layer timings and kernel comparisons.
 
 ## Reproduce proofs
 
@@ -142,21 +155,25 @@ run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   zisk "$run_dir/zisk" --reference crates/zisk-verifier/fixtures
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
-  sp1 "$run_dir/sp1" --reference crates/sp1-verifier/fixtures
+  sp1 "$run_dir/sp1" --reference crates/sp1-verifier/fixtures --stop-gib 3.46
 run_checked "$py" scripts/track_osaka.py \
   "$run_dir/zisk" "$run_dir/sp1" "$run_dir/case_a"
 ```
 
 `timing.json` records verified stage times, process wall time, worker
 count and sampled peak RSS. Time spent compiling and waiting for the
-shared lock is excluded. Sampling can miss short peaks.
+shared lock is excluded. Sampling can miss short peaks. The table above
+used a separate scratch harness to record the OS high-water mark. The
+SP1 command raises the harness cutoff above its 3 GiB default while
+keeping the outer 3.5 GiB guard in force.
 
 For Production pass `production` and a scratch directory to the `vmless`
 example. For Counter run `prepare-counter` and then `counter` with the
 same directory. Case A prefix regeneration is available through the
 ignored `production_n26` and `vmless_case_a_recursion` tests. The
 benchmark modes `case_a-n26` and `case_a-recursion` take the respective
-release test executable via `--test-binary`.
+release test executable via `--test-binary`. Use `--stop-gib 3.46` for
+`case_a-n26` under the same outer guard as SP1.
 
 ## Revalidate a release build
 

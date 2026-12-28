@@ -67,16 +67,73 @@ fn reduce<T: Scalar>(table: &[T], out: &mut [T], power: Fp) {
     for (b, out) in out.chunks_mut(BLOCK).enumerate() {
         out.copy_from_slice(&high[b * BLOCK..b * BLOCK + out.len()]);
         for part in rest.rchunks_exact(len) {
-            for (dst, &v) in out.iter_mut().zip(&part[b * BLOCK..]) {
-                *dst = *dst * power + v;
-            }
+            T::horner_step(out, &part[b * BLOCK..b * BLOCK + out.len()], power);
         }
     }
 }
 
-trait Scalar: starkryoshka_field::Coefficient + Sync + Send + core::ops::Add<Output = Self> {}
-impl Scalar for Fp {}
-impl Scalar for Ef {}
+trait Scalar: starkryoshka_field::Coefficient + Sync + Send + core::ops::Add<Output = Self> {
+    // Each output coefficient has an independent Horner accumulator.
+    fn horner_step(out: &mut [Self], part: &[Self], power: Fp);
+}
+
+#[inline]
+fn scalar_step<T: Scalar>(out: &mut [T], part: &[T], power: Fp) {
+    for (dst, &v) in out.iter_mut().zip(part) {
+        *dst = *dst * power + v;
+    }
+}
+
+impl Scalar for Fp {
+    #[inline]
+    fn horner_step(out: &mut [Self], part: &[Self], power: Fp) {
+        use starkryoshka_field::packed::{ENABLED, Packed};
+        debug_assert_eq!(out.len(), part.len());
+        if !ENABLED || !out.len().is_multiple_of(4) {
+            return scalar_step(out, part, power);
+        }
+        let p = Packed::splat(power);
+        for (dst, &v) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(part.as_chunks::<4>().0)
+        {
+            *dst = (Packed::new(*dst) * p + Packed::new(v)).unpack();
+        }
+    }
+}
+
+impl Scalar for Ef {
+    #[inline]
+    fn horner_step(out: &mut [Self], part: &[Self], power: Fp) {
+        scalar_step(out, part, power);
+    }
+}
+
+#[test]
+fn base_horner_matches_scalar_across_blocks() {
+    for width in [1, 2, 4, 16, 2048, 4096] {
+        let table: Vec<_> = (0..16 * width)
+            .map(|i| match i % 7 {
+                0 => Fp::ZERO,
+                1 => Fp::ONE,
+                2 => Fp::MINUS_ONE,
+                _ => Fp::from_u64((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            })
+            .collect();
+        for power in [Fp::ZERO, Fp::ONE, Fp::MINUS_ONE, Fp::COSET_SHIFT] {
+            let mut actual = vec![Fp::ZERO; width];
+            let mut expected = actual.clone();
+            reduce(&table, &mut actual, power);
+            for v in table.rchunks_exact(width) {
+                scalar_step(&mut expected, v, power);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Batched coset NTT and grouped leaf/parent hashing share per-thread buffers"
@@ -335,9 +392,7 @@ fn rows_at<T: Scalar>(
             }
             for chunk in rest.rchunks_exact(width) {
                 for (row, &jump) in rows.iter_mut().zip(&jumps) {
-                    for (dst, &v) in row.iter_mut().zip(chunk) {
-                        *dst = *dst * jump + v;
-                    }
+                    T::horner_step(row, chunk, jump);
                 }
             }
             for (row, x) in rows.iter_mut().zip(points) {
@@ -486,12 +541,41 @@ impl<'a, H: Backend> StagedSetup<'a, H> {
             return Err(Error::Params);
         }
         let storage = self.setup.storage;
-        let witness = Oracle::new(self.params, 0, 0, witness, storage)?;
+        // In Stage A the payload, not the leaf index, determines the hash.
+        // ZisK's second bus is identically zero: every transformed row is
+        // zero too. Hash one group and repeat it in the pruned tree.
+        let witness =
+            if matches!(storage, Storage::Pruned4) && witness.iter().all(|&v| v == Fp::ZERO) {
+                let width = 1 << self.params.k(0);
+                let leaf = H::leaf(0, 0, &witness[..width])?;
+                let count = (1usize << self.params.domain(0)) / width / 4;
+                Oracle {
+                    table: Cow::Borrowed(witness),
+                    tree: H::build(0, vec![H::parent4([leaf; 4])?; count])?,
+                    storage,
+                }
+            } else {
+                Oracle::new(self.params, 0, 0, witness, storage)?
+            };
         Ok(Committed {
             params: self.params,
             witness,
             setup: Some(self.setup),
         })
+    }
+}
+
+impl<'a> StagedSetup<'a, super::StageA> {
+    /// As [`Self::attach_witness`], spilling each tree before building the next.
+    /// Both tables remain borrowed for sumcheck and recomputation of queried rows.
+    ///
+    /// # Errors
+    /// Rejects malformed commitments and propagates temporary file failures.
+    pub fn attach_spilled(mut self, witness: &'a [Fp]) -> Result<Committed<'a, super::StageA>> {
+        self.setup.tree.spill()?;
+        let mut pair = self.attach_witness(witness)?;
+        pair.witness.tree.spill()?;
+        Ok(pair)
     }
 }
 
@@ -1232,6 +1316,16 @@ fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
     let n = 1usize << params.log_degree;
     let main_table: Vec<Fp> = (0..n).map(|i| Fp::from_u64((i as u64) * 3 + 7)).collect();
     let aux_table: Vec<Fp> = (0..n).map(|i| Fp::from_u64((i as u64) * 5 + 11)).collect();
+
+    // A zero witness is constant under the NTT. One nonzero coefficient
+    // at the very end must disable the repeated-leaf shortcut.
+    let mut zero = vec![Fp::ZERO; n];
+    for last in [Fp::ZERO, Fp::ONE] {
+        zero[n - 1] = last;
+        let pair = Committed::<StageA>::commit_setup(params, &main_table)?.attach_witness(&zero)?;
+        let reference = dense::<StageA, _>(params, 0, &zero)?;
+        assert_eq!(pair.roots().0, reference.root());
+    }
 
     // Two-round staged commit: main first, then aux.
     let staged = Committed::<StageA>::commit_setup(params, &main_table)?;

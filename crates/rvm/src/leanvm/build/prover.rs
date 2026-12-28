@@ -1,5 +1,4 @@
-//! Build the two late tables. Recompute the base columns between
-//! commitments to keep their lifetimes disjoint from the two trees.
+//! Build both late tables from one compilation of the base columns.
 use super::{Base, Columns, Execution, HEIGHT, Result, RvmError, SIZE, lift, slot};
 use crate::leanvm::{
     Air, CANON, CaseA, END, Ef, Fp, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
@@ -7,7 +6,7 @@ use crate::leanvm::{
 };
 use crate::{
     air::Native,
-    proof::late::{Early, Lookup, Point, Prover, QUOTIENT},
+    proof::late::{BaseTables, Early, Lookup, Point, Prover, QUOTIENT},
 };
 use alloc::{vec, vec::Vec};
 
@@ -256,8 +255,9 @@ impl Execution {
 }
 
 impl Prover for Execution {
-    fn base(&self) -> Result<Base> {
-        Ok(self.compile()?.0)
+    fn base(&self) -> Result<BaseTables> {
+        let (columns, rows) = self.compile()?;
+        Ok(BaseTables { columns, rows })
     }
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
         let mut out = [Ef::ZERO; QUOTIENT];
@@ -285,12 +285,16 @@ impl Prover for Execution {
         }
         Ok(out)
     }
-    fn first(&self, point: &Point) -> Result<Columns> {
-        let (base, count) = self.compile()?;
-        self.first_with(&base, count, point)
+    fn first(&self, base: &BaseTables, point: &Point) -> Result<Columns> {
+        self.first_with(&base.columns, base.rows, point)
     }
-    fn second(&self, point: &Point, first: &[Fp], bus: &Lookup) -> Result<Columns> {
-        let (base, count) = self.compile()?;
-        Self::second_with(&base, count, point, first, bus)
+    fn second(
+        &self,
+        base: &BaseTables,
+        point: &Point,
+        first: &[Fp],
+        bus: &Lookup,
+    ) -> Result<Columns> {
+        Self::second_with(&base.columns, base.rows, point, first, bus)
     }
 }

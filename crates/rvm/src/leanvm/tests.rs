@@ -329,7 +329,7 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     assert_eq!(opening, vectors::OPENING[32..]);
     std::println!("guest root and opening regenerated in {:?}", now.elapsed());
     let exec = execution()?;
-    let [fixed, main] = exec.base()?;
+    let [fixed, main] = exec.base()?.columns;
     drop(main);
     let key = Key {
         bytecode: root,

@@ -61,8 +61,7 @@ fn main() -> Result<()> {
         execution.counts(),
         execution.counts().iter().sum::<usize>()
     );
-    let key = Execution::registration(ROM)?;
-    assert_eq!(key.fixed, execution.key()?.fixed);
+    let key = execution.checked_registration()?;
     let public = PublicInputs {
         zkvm_id: ZkVmId::Zisk,
         program_vkey: key.vk(&Vadcop)?,

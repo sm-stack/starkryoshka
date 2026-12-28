@@ -9,12 +9,13 @@ metrics = ["std"]
 default = []
 alloc = ["starkryoshka-transcript/alloc"]
 std = ["alloc", "starkryoshka-transcript/std"]
-prover = ["std", "dep:rayon", "starkryoshka-transcript/prover"]
+prover = ["std", "dep:rayon", "dep:tempfile", "starkryoshka-transcript/prover"]
 
 [dev-dependencies]
 hex-literal.workspace = true
 
 [dependencies]
+tempfile = { version = "3.27", default-features = false, optional = true }
 starkryoshka-field.workspace = true
 rayon = { version = "1.12", optional = true }
 starkryoshka-transcript.workspace = true

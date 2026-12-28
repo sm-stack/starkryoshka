@@ -92,11 +92,31 @@ description, key, statement
 
 The first lookup checks wiring and base tuples. The second binds late
 values. Separate dual openings authenticate (fixed, main) and (late-1,
-late-2). The n22 prover keeps the four 32 MiB tables and their pruned
-commitment trees through opening. This avoids rebuilding three trees.
-At n26 the prover releases each commitment after reading the root and
-rebuilds one pair at a time for opening. Both paths check all four
-roots and first coefficients. No proof chooses its own shape.
+late-2). Both openings check roots and first coefficients. The key
+determines the shape before the prover starts.
+
+The prover compiles the fixed and main columns once per proof.
+`late::Prover` supplies those columns and the occupied row count in
+`BaseTables`. Both late phases borrow them. Each table is committed
+once inside `run`. Registration still computes an independent fixed
+root, checked against the fixed columns before committing main.
+
+- At n22 the four 32 MiB tables and their pruned trees stay resident.
+  ZisK compares the fixed columns directly with an independent blank
+  compilation. Its unused second bus yields an all-zero table. After a
+  full zero check the prover hashes one group of four zero rows and
+  repeats that parent. Stage A leaves hash the payload independently
+  of index. The indexed Keccak path cannot use this shortcut.
+- At n26 the four 512 MiB coefficient tables stay available for
+  zerocheck and openings. Each pruned tree has 2^24 leaves. Its root
+  stays in memory while the prover writes lower levels as canonical
+  32-byte digests to an anonymous file. Opening reads just the required
+  siblings in the same order as the resident tree. Bottom rows are
+  still recomputed from the coefficients.
+- Allow 2.67 GiB of temporary disk space for four trees. The OS temp
+  directory can be selected with `TMPDIR` on macOS. The file handles
+  belong to the trees and close on drop, including early errors. There
+  is no cross-run cache. File failures propagate as proving errors.
 
 ### leanVM Case A
 
@@ -235,6 +255,101 @@ borrow comparisons used in packed reduction.
 - WHIR and BEEP interpolate four adjacent pairs at the same challenge.
   Zerocheck advances rows by adding adjacent cubic limbs in groups of
   four. Short tails use the scalar formulas.
+
+## CPU measurements
+
+These are stage wall times in seconds from the [release pairs](../README.md#prover-timings).
+Each cell gives the `2ca2306` time followed by the new time. The first
+two columns average the forward and reverse pairs. SP1 has one pair.
+The residual includes startup, registration, bridge construction between
+stages and shutdown. Each timed proof includes its verification.
+
+| Stage | ZisK | Case A from n20 | SP1 v2 |
+|---|---:|---:|---:|
+| n26 | — | — | 392.874 → 284.315 |
+| n22 | 29.930 → 31.463 | — | — |
+| n24 | 33.518 → 35.539 | — | 37.983 → 28.863 |
+| n20 | 21.800 → 25.438 | input | 24.934 → 21.032 |
+| n19 | 28.760 → 28.184 | 25.322 → 24.577 | 30.651 → 24.847 |
+| n17 | 7.337 → 7.097 | 6.016 → 5.635 | 7.162 → 5.696 |
+| Residual | 4.447 → 2.664 | 0.107 → 0.085 | 36.944 → 34.413 |
+| **Total** | **125.790 → 130.386** | **31.445 → 30.297** | **530.547 → 399.166** |
+
+On ZisK, CPU time divided by eight times wall time ranged from 61.8%
+to 81.3% on the same new binary. That ratio includes time waiting for
+CPU on the shared host. A separate instrumented baseline spent 5.580 s
+on registration and 0.018 s on the initial bridge setup. n22 grinding
+took 24.037 s, and committing late-2 took 2.789 s. The n24 and n20
+base commitments together took 44.223 s. Leaf and parent hashing
+accounted for over 80% of the timed worker intervals in those commits.
+Cosets and tree construction already run in the private pool. With
+the changes, the corresponding registration took 2.141 s and late-2
+commitment 0.071 s in a diagnostic run.
+
+### SP1 n26 profile
+
+These separate instrumented runs break down the n26 stage. They ran
+under different host load from the release pairs. Use the release
+pairs above for the end-to-end comparison. All times are seconds.
+
+| Work | Baseline | New |
+|---|---:|---:|
+| Independent registration, outside n26 | 42.886 | 28.206 |
+| Initial base compilation | 1.109 | 0.739 |
+| Fixed commitment inside n26 | in base opening | 28.313 |
+| Main commitment | 41.250 | 27.983 |
+| Late-1 witness / commitment | 0.854 / 35.782 | 0.692 / 31.879 |
+| Late-2 witness / commitment | 2.057 / 35.133 | 1.276 / 35.347 |
+| Base regeneration before zerocheck | 0.900 | — |
+| Zerocheck | 42.448 | 38.967 |
+| Late pair opening | 125.699 | 41.102 |
+| Base pair opening | 134.624 | 31.278 |
+| **Verified n26** | **419.871** | **237.588** |
+
+The baseline opening times include 73.009 and 87.726 s rebuilding
+trees. The base opening also regenerated the columns in 1.290 s.
+The new commitment times include 1.027 s total writing four trees.
+Late-1 spills immediately before the late-2 commitment. Registration
+and the four commitments in the proof account for five full trees
+over the complete cold chain.
+
+### BEEP profile
+
+A separate instrumented Case A baseline spent 29.828 s on n19 and
+7.533 s on n17. Encoding dominated. Worker columns below sum elapsed
+times across concurrently running jobs, so they overlap in wall time.
+
+| Stage, round | Encode wall | Points | Tree build | Evaluate | Hash |
+|---|---:|---:|---:|---:|---:|
+| n19, 0 | 21.191 | 1.380 | 2.128 | 93.637 | 71.664 |
+| n19, 1 | 6.659 | 0.854 | 0.959 | 18.902 | 32.437 |
+| n17, 0 | 4.330 | 1.481 | 2.347 | 25.716 | 4.560 |
+| n17, 1 | 2.651 | 0.736 | 0.763 | 15.258 | 4.324 |
+
+In the instrumented new build the two encodes took 19.287 and
+4.750 s at n19 and 3.406 and 2.220 s at n17. The baseline n19 first
+answers took 7.8 ms, both sumchecks 7.0 ms, grinding 938 ms and path
+openings 13.5 ms. At n17 the two answer passes took
+3.8 ms, sumchecks 5.1 ms, grinding 105 ms, path openings 2.9 ms and
+zerocheck 57 ms. These costs did not justify a separate base-field
+sumcheck or caching whole domain trees. The prover still builds one
+tree per point block and shares it across all polynomials.
+
+### Kernel selection
+
+Scratch comparisons used identical inputs and checked equal outputs.
+The M4 Pro runs retained four-lane products in BEEP's transform-domain
+evaluation and four independent Horner accumulators in base-field WHIR.
+In two series of single-worker tests, evaluating 524,288 outputs at
+4,096-point blocks fell from 51.89 to 47.48 ms and from 47.50 to
+43.56 ms. Reducing 32 tables of 2^20 coefficients fell from 27.52
+to 21.79 ms and from 23.16 to 18.92 ms. The direct cutoff and batch
+size stayed at four levels and eight polynomials.
+
+For Poseidon2, the lazy scalar four-state routine led by 1–2% on one
+worker. At eight workers, twelve alternating comparisons split six
+wins each. Mean time per 524,288 four-state permutations was 364.884 ms
+lazy and 363.844 ms packed. The existing packed implementation stays.
 
 ## On-chain execution
 

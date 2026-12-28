@@ -82,19 +82,22 @@ impl Air for Test {
     }
 }
 impl Prover for Test {
-    fn base(&self) -> Result<[Vec<Fp>; 2]> {
+    fn base(&self) -> Result<BaseTables> {
         let table = pack(|i| Ef::from_u64(i as u64));
-        Ok([table.clone(), table])
+        Ok(BaseTables {
+            columns: [table.clone(), table],
+            rows: ROWS,
+        })
     }
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
         let mut q = [Ef::ZERO; QUOTIENT];
         q[0] = early.rho;
         Ok(q)
     }
-    fn first(&self, point: &Point) -> Result<Vec<Fp>> {
+    fn first(&self, _: &BaseTables, point: &Point) -> Result<Vec<Fp>> {
         Ok(pack(|i| initial(point, Ef::from_u64(i as u64))))
     }
-    fn second(&self, _: &Point, first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>> {
+    fn second(&self, _: &BaseTables, _: &Point, first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>> {
         Ok(pack(|i| {
             next(bus, Ef(core::array::from_fn(|k| first[ROWS * k + i])))
         }))
@@ -104,7 +107,7 @@ fn fixture(air: &Test) -> Result<(Key, PublicInputs)> {
     let key = Key {
         bytecode: [Fp::ONE; 4],
         iv: [7; 32],
-        fixed: fixed_commitment(air, &air.base()?[0])?,
+        fixed: fixed_commitment(air, &air.base()?.columns[0])?,
     };
     let public = PublicInputs {
         zkvm_id: ZkVmId::LeanVm,
