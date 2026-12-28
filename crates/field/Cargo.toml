@@ -8,6 +8,10 @@ publish.workspace = true
 default = []
 alloc = []
 std = ["alloc"]
+prover = ["dep:wide"]
+
+[dependencies]
+wide = { version = "1.8.0", default-features = false, optional = true }
 
 [lints]
 workspace = true

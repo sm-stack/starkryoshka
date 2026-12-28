@@ -11,13 +11,13 @@ use crate::{
     poly::{eq_table, interpolate},
     proof::prover::weights,
 };
-use alloc::{vec, vec::Vec};
+use alloc::{borrow::Cow, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_transcript::prover_pool;
 use starkryoshka_whir::Committed;
 
 /// Witness phases. Each table has 64 columns in column-major order.
-/// The base pair is regenerated for opening after the late pair is released.
+/// At n26 the base pair is regenerated for opening after the late pair is released.
 pub trait Prover {
     /// Fixed wiring, then main. The result must be deterministic.
     ///
@@ -148,11 +148,14 @@ fn zerocheck(
                 let mut at = row(2 * i);
                 let mut step = row(2 * i + 1);
                 difference(&at, &mut step);
-                for v in &mut sums {
-                    *v += weight * air.evaluate(&mut Native, &at, relation);
-                    for (dst, &delta) in at.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
-                        *dst += delta;
+                for (index, v) in sums.iter_mut().enumerate() {
+                    if index != 0 {
+                        starkryoshka_field::packed::advance(
+                            at.as_flattened_mut(),
+                            step.as_flattened(),
+                        );
                     }
+                    *v += weight * air.evaluate(&mut Native, &at, relation);
                 }
                 sums
             })
@@ -190,12 +193,28 @@ fn zerocheck(
     Ok((point, open))
 }
 
+fn commit_pair<'a>(
+    policy: super::Schedule,
+    setup: &'a [Fp],
+    witness: &'a [Fp],
+) -> Result<Committed<'a, StageA>> {
+    Committed::commit_setup(policy, setup)
+        .and_then(|s| s.attach_witness(witness))
+        .map_err(|_| RvmError::Whir)
+}
+
 impl Batch<'_> {
-    fn prove_pair(&self, index: usize, context: Digest, pair: &[Vec<Fp>; 2]) -> Result<Vec<u8>> {
-        let [setup, witness] = pair;
-        let trees = Committed::<StageA>::commit_setup(self.policy, setup)
-            .and_then(|s| s.attach_witness(witness))
-            .map_err(|_| RvmError::Whir)?;
+    fn prove_pair(
+        &self,
+        index: usize,
+        context: Digest,
+        [setup, witness]: [&[Fp]; 2],
+        cached: Option<Committed<'_, StageA>>,
+    ) -> Result<Vec<u8>> {
+        let trees = match cached {
+            Some(trees) => trees,
+            None => commit_pair(self.policy, setup, witness)?,
+        };
         let (w, s) = trees.roots();
         if self.commitments[index] != (s, setup[0])
             || self.commitments[index + 1] != (w, witness[0])
@@ -227,7 +246,10 @@ pub fn prove(
     witness: &(impl Prover + Sync),
 ) -> Result<Vec<u8>> {
     prover_pool()?.install(|| {
-        run(air, key, public, witness, |t, early| {
+        let schedule = air.schedule();
+        let keep = schedule.log_degree <= super::N22.log_degree
+            && schedule.log_degree.saturating_add(schedule.log_inv_rate) <= 26;
+        run(air, key, public, witness, keep, |t, early| {
             let q = witness.quotient(early)?;
             Ok((bind_quotient(t, &q)?, q))
         })
@@ -239,16 +261,25 @@ pub(super) fn run(
     key: &Key,
     public: PublicInputs,
     witness: &impl Prover,
+    keep: bool,
     quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
 ) -> Result<Vec<u8>> {
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
-    let base = witness.base()?;
-    // Stage A quaternary trees are independent of tree id. Commit
-    // main by itself here. Both actual roots, including the trusted
-    // wiring, are checked against the rebuilt pair before release.
-    let main = commit(policy, &base[1])?;
+    // Four n22 tables use 128 MiB. Their pruned trees fit alongside them.
+    // At n26 release commitments immediately and rebuild one pair at a time.
+    let resident = keep.then(|| witness.base()).transpose()?;
+    let base_tables = || match &resident {
+        Some(tables) => Ok(Cow::Borrowed(tables)),
+        None => witness.base().map(Cow::Owned),
+    };
+    let (main, base_trees) = if let Some([fixed, main]) = &resident {
+        let trees = commit_pair(policy, fixed, main)?;
+        ((trees.roots().0, main[0]), Some(trees))
+    } else {
+        (commit(policy, &witness.base()?[1])?, None)
+    };
     #[cfg(test)]
     if policy.log_degree == 26 {
         extern crate std;
@@ -261,11 +292,10 @@ pub(super) fn run(
         out.extend(v.to_be_bytes());
     }
     let point = Point::new(&mut Native, early, coords, &q);
-    drop(base);
     let first = witness.first(&point)?;
-    // As for main, these trees are rebuilt for opening. Release the first
-    // tree before building the second table and its temporary witness.
-    let one = commit(policy, &first)?;
+    let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
+    let one = (staged.root(), first[0]);
+    let staged = keep.then_some(staged);
     send(&mut out, one);
     #[cfg(test)]
     if policy.log_degree == 26 {
@@ -274,10 +304,15 @@ pub(super) fn run(
     }
     let bus = second_bus(&mut t, one)?;
     let second = witness.second(&point, &first, &bus)?;
-    let two = commit(policy, &second)?;
+    let (two, late_trees) = if let Some(staged) = staged {
+        let trees = staged.attach_witness(&second).map_err(|_| RvmError::Whir)?;
+        ((trees.roots().0, second[0]), Some(trees))
+    } else {
+        (commit(policy, &second)?, None)
+    };
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
-    let base = witness.base()?;
+    let base = base_tables()?;
     if base.iter().any(|v| v.len() != 1 << policy.log_degree) {
         return Err(RvmError::Statement);
     }
@@ -305,7 +340,8 @@ pub(super) fn run(
         extern crate std;
         std::println!("n26 opening late tables");
     }
-    let late = batch.prove_pair(2, context, &[first, second])?;
+    let late = batch.prove_pair(2, context, [&first, &second], late_trees)?;
+    drop((first, second));
     let state = batch.verify_pair(2, context, &late)?;
     out.extend(
         u32::try_from(late.len())
@@ -318,6 +354,7 @@ pub(super) fn run(
         extern crate std;
         std::println!("n26 opening base tables");
     }
-    out.extend(batch.prove_pair(0, continuation(state), &witness.base()?)?);
+    let base = base_tables()?;
+    out.extend(batch.prove_pair(0, continuation(state), [&base[0], &base[1]], base_trees)?);
     Ok(out)
 }

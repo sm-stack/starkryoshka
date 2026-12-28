@@ -8,6 +8,9 @@ use starkryoshka_field::{
     poseidon2_keys::{DIAG_12, DIAG_16, KEYS_12, KEYS_16},
 };
 
+#[cfg(feature = "prover")]
+mod packed;
+
 /// Four canonical base elements.
 pub type Digest = [Fp; 4];
 /// Goldilocks Poseidon2.
@@ -267,6 +270,11 @@ impl Poseidon2 {
     pub fn permute_x4(s: &mut [[Fp; 4]; 16]) {
         #[cfg(feature = "metrics")]
         PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(4));
+        #[cfg(feature = "prover")]
+        if starkryoshka_field::packed::ENABLED {
+            packed::permute::<true>(s);
+            return;
+        }
         let mut lanes: [[u64; 4]; 16] = core::array::from_fn(|i| s[i].map(Fp::as_u64));
         permute_lazy(&mut lanes);
         for (row, lane) in s.iter_mut().zip(lanes) {
@@ -519,24 +527,31 @@ impl Coins for StageATranscript {
                     if n >= best.load(Ordering::Relaxed) {
                         return;
                     }
-                    // Build the four lazy lanes directly. The two middle
+                    // Build four lanes directly. The two middle
                     // blocks have the same image for a one-word message.
-                    let mut lanes = [[0_u64; 4]; 16];
+                    let mut lanes = [[Fp::ZERO; 4]; 16];
                     for (lane, nonce) in (n..n + 4).enumerate() {
                         let a = Fp::from_u64(nonce);
                         let twice = a + a;
                         let contribution = [twice, a, a, twice + a];
                         for (i, x) in contribution.into_iter().enumerate() {
                             let col = x + c[i];
-                            lanes[i][lane] = (x + col).as_u64();
-                            lanes[4 + i][lane] = col.as_u64();
-                            lanes[8 + i][lane] = col.as_u64();
-                            lanes[12 + i][lane] = (c[i] + col).as_u64();
+                            lanes[i][lane] = x + col;
+                            lanes[4 + i][lane] = col;
+                            lanes[8 + i][lane] = col;
+                            lanes[12 + i][lane] = c[i] + col;
                         }
                     }
-                    rounds_lazy(&mut lanes);
-                    for (l, &word) in lanes[0].iter().enumerate() {
-                        if meets_work(Fp::from_u64(word), bits) {
+                    let outputs = if starkryoshka_field::packed::ENABLED {
+                        packed::permute::<false>(&mut lanes);
+                        lanes[0]
+                    } else {
+                        let mut words = lanes.map(|row| row.map(Fp::as_u64));
+                        rounds_lazy(&mut words);
+                        words[0].map(Fp::from_u64)
+                    };
+                    for (l, &word) in outputs.iter().enumerate() {
+                        if meets_work(word, bits) {
                             best.fetch_min(n + l as u64, Ordering::Relaxed);
                             return;
                         }
@@ -635,6 +650,7 @@ mod tests {
             match seed % 5 {
                 0 => Fp::MINUS_ONE,
                 1 => Fp::ZERO,
+                2 => Fp::ONE,
                 _ => Fp::from_u64(seed),
             }
         };
@@ -644,6 +660,15 @@ mod tests {
                 for x in row.iter_mut() {
                     *x = next();
                 }
+            }
+            #[cfg(feature = "prover")]
+            {
+                // Grinding precomputes the initial linear layer.
+                let mut work = x4;
+                packed::permute::<false>(&mut work);
+                let mut scalar = x4.map(|row| row.map(Fp::as_u64));
+                rounds_lazy(&mut scalar);
+                assert_eq!(work, scalar.map(|row| row.map(Fp::from_u64)));
             }
             let mut lanes = x4;
             Poseidon2::permute_x4(&mut lanes);

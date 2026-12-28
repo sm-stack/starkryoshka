@@ -92,9 +92,24 @@ hashes, changed proofs and cross-ID substitutions.
 
 ## Prover timings
 
-On the M4 Pro, single cache-free runs of the scalar release at `b2804d4`
-with eight workers took **302.349 s** for ZisK and **77.890 s** for
-the Case A wrapper from n20. Both reproduced the frozen bytes.
+Two paired runs on a shared 24 GB M4 Pro used eight workers, release
+builds and fresh output directories. Pair 1 ran the `b2804d4` scalar
+binary first. Pair 2 reversed the order. The new prover includes both
+four-lane NEON kernels and reuse of n22 commitments.
+
+| Workload | Pair | Scalar wall (s) | New wall (s) | Change |
+|---|---:|---:|---:|---:|
+| ZisK, n22 through n17 | 1 | 154.560 | 166.389 | +7.7% |
+| ZisK, n22 through n17 | 2 | 196.204 | 150.595 | −23.2% |
+| Case A, n20 input through n17 | 1 | 49.200 | 46.980 | −4.5% |
+| Case A, n20 input through n17 | 2 | 53.004 | 56.652 | +6.9% |
+
+**Neither route showed a consistent wall-clock speedup.** Mean wall
+time fell 9.6% for ZisK and rose 1.4% for Case A. Mean CPU time
+(`/usr/bin/time -p` user plus system, including the harness) fell 3.9%
+and 2.7% respectively. Peak sampled prover RSS reached 1.57 GiB for
+ZisK and 0.78 GiB for Case A. All five ZisK layers, its registration,
+and both Case A outputs matched the scalar files byte for byte.
 
 Case A wrapper timing excludes the dedicated n26 proof, bridge and shrink.
 Earlier eight-worker release measurements put those three layers at
@@ -106,7 +121,9 @@ These are separate measurements with different host load.
 
 Build the examples once and use a new output directory per run.
 The harness rejects existing directories so cached files cannot
-silently turn a proving measurement into replay.
+silently turn a proving measurement into replay. Its Case A reference
+check covers the final proof. Compare `case_a.vmless` between output
+directories with `cmp` to check the intermediate core as well.
 
 ```sh
 "$guard" 3.5 cargo build --locked --release -j 1 --features prover \

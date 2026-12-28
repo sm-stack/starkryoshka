@@ -8,7 +8,7 @@ publish.workspace = true
 default = []
 alloc = ["starkryoshka-field/alloc", "starkryoshka-merkle/alloc", "starkryoshka-transcript/alloc"]
 std = ["alloc", "starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
-prover = ["std", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
+prover = ["std", "starkryoshka-field/prover", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
 
 [dependencies]
 rayon = { version = "1.12", optional = true }

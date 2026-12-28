@@ -8,7 +8,7 @@ publish.workspace = true
 default = []
 alloc = ["starkryoshka-merkle/alloc", "starkryoshka-field/alloc"]
 std = ["alloc", "starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
-prover = ["std", "dep:getrandom", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
+prover = ["std", "starkryoshka-field/prover", "dep:getrandom", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
 
 [dependencies]
 getrandom = { version = "0.3", optional = true }

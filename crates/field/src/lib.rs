@@ -8,6 +8,8 @@ extern crate std;
 mod arithmetic;
 mod encoding;
 pub mod ntt;
+#[cfg(feature = "prover")]
+pub mod packed;
 /// Plonky3 Goldilocks parameters.
 pub mod poseidon2_keys;
 #[cfg(test)]

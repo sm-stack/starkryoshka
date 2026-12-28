@@ -86,8 +86,11 @@ description, key, statement
 
 The first lookup checks wiring and base tuples. The second binds late
 values. Separate dual openings authenticate (fixed, main) and (late-1,
-late-2). The prover can rebuild the first pair after releasing the second
-to bound peak memory. No proof chooses its own shape.
+late-2). The n22 prover keeps the four 32 MiB tables and their pruned
+commitment trees through opening. This avoids rebuilding three trees.
+At n26 the prover releases each commitment after reading the root and
+rebuilds one pair at a time for opening. Both paths check all four
+roots and first coefficients. No proof chooses its own shape.
 
 ### leanVM Case A
 
@@ -195,6 +198,29 @@ degree-320 batch. An independent challenge combines 223 copy checks.
 Each commitment closes with 128 coefficients, a degree-14 batch and
 seven quadratic rounds. The verifier contracts the low leaf bits
 separately to avoid repeating the full dense projection on L1.
+
+## Prover execution
+
+Provers share a private Rayon pool capped at eight workers. Set
+`STARKRYOSHKA_PROVER_THREADS` before its first use to choose its size.
+The prover processes independent Merkle leaves,
+cosets and zerocheck rows in parallel. Workers search disjoint nonce
+ranges and retain the smallest successful nonce. Scheduling cannot
+change the order of proof messages.
+
+The [packed field kernels](../crates/field/src/packed.rs) use `wide`
+only with the `prover` feature. Four lanes map to two NEON registers
+on AArch64 or one AVX2 register on an x86-64 build targeting AVX2.
+Other builds select scalar arithmetic at compile time. The verifier
+CLI has no SIMD dependency. Workspace crates forbid unsafe Rust.
+
+- Poseidon2 processes four independent width-16 states. Grinding
+  precomputes the constant part of the initial linear layer.
+- Full-width scalar products feed packed Goldilocks reduction.
+  DIF butterflies and inverse DIT stages reuse the original twiddles.
+- WHIR and BEEP interpolate four adjacent pairs at the same challenge.
+  Zerocheck advances rows by adding adjacent cubic limbs in groups of
+  four. Short tails use the scalar formulas.
 
 ## On-chain execution
 

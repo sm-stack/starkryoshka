@@ -11,6 +11,17 @@ use std::borrow::Cow;
 const SERIAL: usize = 1 << 13;
 
 fn fold(table: &mut Vec<Ef>, coin: Ef) {
+    if starkryoshka_field::packed::ENABLED && table.len() > 2 * SERIAL {
+        *table = table
+            .as_chunks::<8>()
+            .0
+            .par_iter()
+            .with_min_len(SERIAL / 8)
+            .map(|v| starkryoshka_field::packed::fold4(v, coin))
+            .collect::<Vec<_>>()
+            .into_flattened();
+        return;
+    }
     if table.len() > 2 * SERIAL {
         *table = table
             .par_chunks_exact(2)
@@ -19,9 +30,7 @@ fn fold(table: &mut Vec<Ef>, coin: Ef) {
             .collect();
         return;
     }
-    for j in 0..table.len() / 2 {
-        table[j] = interpolate(table[2 * j], table[2 * j + 1], coin);
-    }
+    starkryoshka_field::packed::fold_in_place(table, coin);
     table.truncate(table.len() / 2);
 }
 

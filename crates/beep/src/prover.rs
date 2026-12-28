@@ -144,7 +144,10 @@ pub(crate) fn sumcheck<H: Hasher, const K: usize>(
             .map(|(f, w)| {
                 let df = f[1] - f[0];
                 let dw = w[1] - w[0];
-                (f[0] * w[0], f[0] * dw + df * w[0], df * dw)
+                // p(1) = c0 + c1 + c2 saves one cubic multiplication.
+                let c0 = f[0] * w[0];
+                let c2 = df * dw;
+                (c0, f[1] * w[1] - c0 - c2, c2)
             })
             .reduce(
                 || (Ef::ZERO, Ef::ZERO, Ef::ZERO),
@@ -168,6 +171,16 @@ pub(crate) fn sumcheck<H: Hasher, const K: usize>(
         t.absorb_fields(b"beep/sumcheck", b, &m)?;
         let r = t.challenge_field(b"beep/fold", b)?;
         for v in [&mut *f, &mut *w] {
+            if starkryoshka_field::packed::ENABLED && v.len() >= 8 {
+                *v = v
+                    .as_chunks::<8>()
+                    .0
+                    .par_iter()
+                    .map(|p| starkryoshka_field::packed::fold4(p, r))
+                    .collect::<Vec<_>>()
+                    .into_flattened();
+                continue;
+            }
             let folded: Vec<Ef> = v
                 .par_chunks_exact(2)
                 .map(|p| p[0] + r * (p[1] - p[0]))

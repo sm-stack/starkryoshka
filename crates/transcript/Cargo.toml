@@ -9,7 +9,7 @@ metrics = ["std"]
 default = []
 alloc = ["starkryoshka-field/alloc"]
 std = ["alloc", "starkryoshka-field/std"]
-prover = ["std", "dep:rayon"]
+prover = ["std", "starkryoshka-field/prover", "dep:rayon"]
 
 [dependencies]
 rayon = { version = "1.12", optional = true }

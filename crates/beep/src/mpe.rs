@@ -19,7 +19,32 @@
 )]
 use crate::{Error, Result};
 use alloc::{vec, vec::Vec};
-use starkryoshka_field::Fp;
+use starkryoshka_field::{Fp, packed};
+
+// The nontrivial transform stages have a power-of-two half-width >= 4.
+#[inline]
+fn butterflies<const INVERSE: bool>(lo: &mut [Fp], hi: &mut [Fp], tw: &[Fp]) {
+    if packed::ENABLED {
+        for ((a, b), &w) in lo
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(hi.as_chunks_mut::<4>().0)
+            .zip(tw.as_chunks::<4>().0)
+        {
+            packed::butterfly::<INVERSE>(a, b, w);
+        }
+    } else {
+        let (a, b) = (lo[0], hi[0]);
+        lo[0] = a + b;
+        hi[0] = a - b;
+        for ((a, b), &w) in lo[1..].iter_mut().zip(&mut hi[1..]).zip(&tw[1..]) {
+            let v = if INVERSE { *b * w } else { *b };
+            *b = if INVERSE { *a - v } else { (*a - v) * w };
+            *a += v;
+        }
+    }
+}
 
 /// Radix-2 transforms with twiddles for every size up to `2^log_max`.
 pub(crate) struct Ntt {
@@ -54,17 +79,10 @@ impl Ntt {
         let n = x.len();
         let mut h = n / 2;
         while h >= 4 {
-            let tw = &self.tw[h + 1..2 * h];
+            let tw = &self.tw[h..2 * h];
             for block in x.chunks_exact_mut(2 * h) {
                 let (lo, hi) = block.split_at_mut(h);
-                let (a, b) = (lo[0], hi[0]);
-                lo[0] = a + b;
-                hi[0] = a - b;
-                for ((a, b), &w) in lo[1..].iter_mut().zip(&mut hi[1..]).zip(tw) {
-                    let s = *a + *b;
-                    *b = (*a - *b) * w;
-                    *a = s;
-                }
+                butterflies::<false>(lo, hi, tw);
             }
             h /= 2;
         }
@@ -100,18 +118,10 @@ impl Ntt {
         }
         let mut h = 4;
         while h < n {
-            let tw = &self.itw[h + 1..2 * h];
+            let tw = &self.itw[h..2 * h];
             for block in x.chunks_exact_mut(2 * h) {
                 let (lo, hi) = block.split_at_mut(h);
-                let (a, b) = (lo[0], hi[0]);
-                lo[0] = a + b;
-                hi[0] = a - b;
-                for ((a, b), &w) in lo[1..].iter_mut().zip(&mut hi[1..]).zip(tw) {
-                    let v = *b * w;
-                    let u = *a;
-                    *a = u + v;
-                    *b = u - v;
-                }
+                butterflies::<true>(lo, hi, tw);
             }
             h *= 2;
         }

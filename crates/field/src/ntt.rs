@@ -18,9 +18,45 @@ pub trait Coefficient:
     + core::ops::Mul<Fp, Output = Self>
     + core::ops::MulAssign<Fp>
 {
+    /// Four independent DIF butterflies from the same stage.
+    #[inline]
+    fn dif4(lo: &mut [Self; 4], hi: &mut [Self; 4], tw: [Fp; 4]) {
+        scalar_dif4(lo, hi, tw);
+    }
 }
-impl Coefficient for Fp {}
-impl Coefficient for crate::Ef {}
+
+#[inline]
+fn scalar_dif4<T: Coefficient>(lo: &mut [T; 4], hi: &mut [T; 4], tw: [Fp; 4]) {
+    for k in 0..4 {
+        let diff = lo[k] - hi[k];
+        lo[k] += hi[k];
+        hi[k] = diff * tw[k];
+    }
+}
+
+impl Coefficient for Fp {
+    #[cfg(feature = "prover")]
+    #[inline]
+    fn dif4(lo: &mut [Self; 4], hi: &mut [Self; 4], tw: [Fp; 4]) {
+        if crate::packed::ENABLED {
+            crate::packed::butterfly::<false>(lo, hi, tw);
+        } else {
+            scalar_dif4(lo, hi, tw);
+        }
+    }
+}
+
+impl Coefficient for crate::Ef {
+    #[cfg(feature = "prover")]
+    #[inline]
+    fn dif4(lo: &mut [Self; 4], hi: &mut [Self; 4], tw: [Fp; 4]) {
+        if crate::packed::ENABLED {
+            crate::packed::dif_ext(lo, hi, tw);
+        } else {
+            scalar_dif4(lo, hi, tw);
+        }
+    }
+}
 
 /// Gentleman–Sande decimation in frequency. Each stage squares the root
 /// to halve its order. The final permutation restores increasing exponents.
@@ -209,11 +245,7 @@ impl DifPlan {
                 .zip(hi.as_chunks_mut::<4>().0.iter_mut())
                 .zip(tw.as_chunks::<4>().0.iter())
             {
-                for k in 0..4 {
-                    let diff = lo4[k] - hi4[k];
-                    lo4[k] += hi4[k];
-                    hi4[k] = diff * tw4[k];
-                }
+                T::dif4(lo4, hi4, *tw4);
             }
         }
     }

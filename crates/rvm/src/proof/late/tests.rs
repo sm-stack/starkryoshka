@@ -114,23 +114,24 @@ fn fixture(air: &Test) -> Result<(Key, PublicInputs)> {
     Ok((key, public))
 }
 #[test]
-fn worker_counts_preserve_four_table_proof() -> Result<()> {
+fn worker_counts_and_tree_reuse_preserve_four_table_proof() -> Result<()> {
     let air = Test([23]);
     let (key, public) = fixture(&air)?;
-    let make = |workers| {
+    let make = |workers, keep| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .map_err(|_| RvmError::Transcript)?
             .install(|| {
-                prover::run(&air, &key, public, &air, |t, early| {
+                prover::run(&air, &key, public, &air, keep, |t, early| {
                     let q = air.quotient(early)?;
                     Ok((bind_quotient(t, &q)?, q))
                 })
             })
     };
-    let proof = make(1)?;
-    assert_eq!(proof, make(4)?);
+    let proof = make(1, false)?;
+    assert_eq!(proof, make(4, false)?);
+    assert_eq!(proof, make(4, true)?);
     verify(&air, &key, public, &proof)
 }
 
@@ -200,7 +201,7 @@ fn point_before_quotient_is_rejected() -> Result<()> {
     let (key, public) = fixture(&air)?;
     // Under reversed timing Q_m = rho + x - z satisfies the sampled
     // equality. The rest of this proof, including both openings, is genuine.
-    let bad = prover::run(&air, &key, public, &air, |t, early| {
+    let bad = prover::run(&air, &key, public, &air, false, |t, early| {
         let point = challenges(t, b"point")?;
         let mut q = air.quotient(early)?;
         q[0] -= point[0];

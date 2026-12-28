@@ -730,12 +730,12 @@ mod prover {
                     *d -= v;
                 }
                 let mut out = [Ef::ZERO; DEGREE + 1];
-                for o in &mut out {
+                for (index, o) in out.iter_mut().enumerate() {
+                    if index != 0 {
+                        starkryoshka_field::packed::advance(&mut at, &step);
+                    }
                     let (row, s) = split(&at);
                     *o = w * evaluate(&row, &s);
-                    for (v, &d) in at.iter_mut().zip(&step) {
-                        *v += d;
-                    }
                 }
                 out
             })

@@ -82,12 +82,12 @@ fn zerocheck(
                 let mut row: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i]);
                 let step: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i + 1] - row[k]);
                 let mut out = [Ef::ZERO; DEGREE + 1];
-                for o in &mut out {
+                for (index, o) in out.iter_mut().enumerate() {
+                    if index != 0 {
+                        starkryoshka_field::packed::advance(&mut row, &step);
+                    }
                     let (cur, next, shift, s) = split(&row);
                     *o = weights[i] * evaluate(&cur, &next, &shift, &s, consts, alpha);
-                    for (cell, &delta) in row.iter_mut().zip(&step) {
-                        *cell += delta;
-                    }
                 }
                 out
             })
@@ -111,9 +111,7 @@ fn zerocheck(
         messages.push(message);
         point[j] = r;
         cols.par_iter_mut().for_each(|col| {
-            for i in 0..half {
-                col[i] = col[2 * i] + r * (col[2 * i + 1] - col[2 * i]);
-            }
+            starkryoshka_field::packed::fold_in_place(col, r);
             col.truncate(half);
         });
     }
