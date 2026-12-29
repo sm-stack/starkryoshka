@@ -85,7 +85,7 @@ impl Engine {
         let gpu = &self.gpu;
         let s = &gpu.stream;
         let (input, mut a, degree) = match table {
-            Table::Base(v) => (s.clone_htod(&lanes(v))?, v.len().ilog2(), 1u32),
+            Table::Base(v) => (s.clone_htod(base_words(v))?, v.len().ilog2(), 1u32),
             Table::Extension(v) => {
                 // SAFETY: The following disjoint copies initialize every plane.
                 let mut input = unsafe { s.alloc(3 * v.len())? };
@@ -172,37 +172,42 @@ struct Pair {
     gpu: Arc<Gpu>,
     table: Buf,
     weights: Buf,
+    cells: usize,
+    next: Buf,
+    partial: Buf,
+    out: Buf,
 }
 
 impl Pair {
     fn advance(&mut self, coin: Ef) -> Result<()> {
         let gpu = &self.gpu;
         let s = &gpu.stream;
-        let count = u32::try_from(self.table.len() / 6)?;
+        let count = u32::try_from(self.cells / 2)?;
         if count == 0 {
             return Err("empty WHIR fold".into());
         }
-        let challenge = s.clone_htod(&lanes(&coin.0))?;
+        s.memcpy_htod(base_words(&coin.0), &mut self.out)?;
+        // Rotate three allocations. The first destination holds half a
+        // vector. Every subsequent write is at most that long.
         for src in [&mut self.table, &mut self.weights] {
-            // SAFETY: zero_fold writes every cell before the next read.
-            let mut dst = unsafe { s.alloc(3 * count as usize)? };
             launch!(
                 gpu,
                 "zero_fold",
                 grid(count),
                 &*src,
-                &mut dst,
-                &challenge,
+                &mut self.next,
+                &self.out,
                 &count
             )?;
-            *src = dst;
+            std::mem::swap(src, &mut self.next);
         }
+        self.cells /= 2;
         Ok(())
     }
-    fn products(&self) -> Result<[Ef; 2]> {
+    fn products(&mut self) -> Result<[Ef; 2]> {
         let gpu = &self.gpu;
         let s = &gpu.stream;
-        let blocks = u32::try_from(self.table.len() / (3 * 512))?;
+        let blocks = u32::try_from(self.cells / 512)?;
         if blocks == 0 {
             return Err("short WHIR block".into());
         }
@@ -211,18 +216,23 @@ impl Pair {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut partial = s.alloc_zeros::<u64>(6 * blocks as usize)?;
-        let mut out = s.alloc_zeros(6)?;
         launch!(
             gpu,
             "whir_messages",
             cfg(blocks),
             &self.table,
             &self.weights,
-            &mut partial
+            &mut self.partial
         )?;
-        launch!(gpu, "zero_reduce", cfg(1), &partial, &mut out, &blocks)?;
-        let result = extensions(&s.clone_dtoh(&out)?);
+        launch!(
+            gpu,
+            "zero_reduce",
+            cfg(1),
+            &self.partial,
+            &mut self.out,
+            &blocks
+        )?;
+        let result = extensions(&s.clone_dtoh(&self.out)?);
         Ok([result[0], result[1]])
     }
 }
@@ -240,10 +250,10 @@ impl Dense for Pair {
     }
     fn read(self: Box<Self>, table: Option<&mut [Ef]>, weights: &mut [Ef]) -> WResult<()> {
         let read = |src: &Buf, dst: &mut [Ef]| -> Result<()> {
-            if 3 * dst.len() != src.len() {
+            if dst.len() != self.cells {
                 return Err("WHIR fold length".into());
             }
-            let raw = self.gpu.stream.clone_dtoh(src)?;
+            let raw = self.gpu.read(src, 0..3 * self.cells)?;
             for (x, limbs) in dst.iter_mut().zip(raw.as_chunks::<3>().0) {
                 *x = Ef(limbs.map(Fp::from_u64));
             }
@@ -293,10 +303,17 @@ impl Accelerator for Provider {
         let gpu = &self.0.gpu;
         let upload = |v| {
             gpu.stream
-                .clone_htod(&ef_words(v))
+                .clone_htod(extension_words(v))
                 .map_err(|e| relation(e.into()))
         };
+        // SAFETY: zero_fold, whir_messages, zero_reduce and the coin
+        // upload initialize each active prefix before use.
+        let alloc = |words| unsafe { gpu.stream.alloc(words) }.map_err(|e| relation(e.into()));
         Ok(Some(Box::new(Pair {
+            cells: n,
+            next: alloc(3 * n / 2)?,
+            partial: alloc(6 * (n / 512))?,
+            out: alloc(6)?,
             gpu: gpu.clone(),
             table: upload(table)?,
             weights: upload(weights)?,

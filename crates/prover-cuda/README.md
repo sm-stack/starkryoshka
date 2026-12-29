@@ -13,7 +13,8 @@ replay. The ignored device test below repeats those comparisons against CUDA.
 
 Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
 and a single visible GPU. Build and run from the repository root. For a
-5090, run the small device parity test before the full chains.
+5090, run the device parity test before the full chains. It includes the
+real SP1 and Case A n26 tables and needs several GiB of host RAM.
 
 ```sh
 make cuda-kernels CUDA_ARCHS=120
@@ -59,18 +60,64 @@ their folded sums. Private rank checks and small blocks stay on the CPU.
 
 ## Row zerocheck and guest opening
 
-The generic bridge and shrink, fixed n19 and ZisK n22 provers share one
-row session interface. The n26 AIRs decline acceleration. The backend
-records the Rust equations over symbolic inputs, folds constants and
-eliminates dead operations. Each block of 256 pairs uses a program that
-omits only selectors zero throughout its original support. The masks
-merge by OR after each fold. Programs and constants are private to the
-proof. A warp executes one instruction at a time with explicit transposed
-scratch for live temporaries. The first restriction and fold use base
-columns directly. Subsequent rounds read extension columns. Rust receives
-nine sums, reconstructs omitted endpoints, interpolates and derives the
-next challenge. The last device fold returns 256 rows for the CPU tail.
-The native terminal check runs before the PCS opening.
+The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26 and Case A
+n26 use the same row session. The backend traces each Rust evaluator over
+symbolic inputs, folds constants and eliminates dead operations. A block
+covers 256 consecutive pairs. It can omit a selector only if the entire
+original support is zero. Masks merge by OR after each fold.
+
+SP1 evaluates the full polynomial at each requested point. This includes
+all 125 poles, even for zero multiplicities. The CPU shortcut using
+forward differences is unnecessary. Case A uses the same batching,
+integer lift and local chips as the native evaluator. The host owns the
+skip mask, interpolation, transcript and terminal check. The last device
+fold returns 256 rows in row-major order for the remaining eight rounds.
+
+The engine retains up to eight plans with their device instructions and
+block descriptors. A hit requires the same layout or dedicated shape and
+all original masks. Generic and dedicated programs bind fresh challenges
+and public inputs on each call. Fixed n19 precomputes powers while tracing,
+so its cache key includes all concrete parameters. Tables stay private to
+the proof. The interpreter forwards the last two results in registers.
+
+### Row memory budget
+
+One 512 MiB arena covers all live interpreter temporaries. Launch waves
+split the flattened sample-by-block grid. Only scratch addresses restart
+at each wave. Each block uses `256 * slots * 24` bytes, shared by no other
+block in that wave. A plan exceeding 1024 slots or 16 MiB of instructions
+and constants declines before the first round. The driver also checks
+available memory before allocating the fold tables. CPU fallback is only
+available before sampling starts.
+
+| Production AIR | Slots | Blocks per wave | Active scratch bytes |
+|---|---:|---:|---:|
+| SP1 | 247 | 353 | 535,701,504 |
+| Case A | 172 | 508 | 536,838,144 |
+
+For n26, four base WHIR codewords and their trees use about 10.67 GiB.
+The BEEP spectra and arena use 1.125 GiB. Round zero uploads 2 GiB of
+unshifted base tables. It reads the 20 shifted lanes of each table at
+offset one with zero past the last row. The first fold writes 336 extension
+lanes at half height (3.9375 GiB). The second fold fits back in the original
+2 GiB buffer. Further folds alternate between these two allocations.
+
+Including interpreter scratch and 12 MiB of equality weights, this gives
+a subtotal of about 18.24 GiB before twiddles, programs, smaller reductions,
+driver and allocator overhead. The log reports device-wide used memory at
+setup, kernel event time and wall time through readback. Measure peak VRAM
+separately during the full run.
+
+Run the production row comparison without CUDA on a CPU host with
+
+```sh
+cargo test --release --manifest-path crates/prover-cuda/Cargo.toml --lib n26_ -- --nocapture
+```
+
+The default test suite also exercises the registered fixed n19 hook and
+checks its complete prefix against unaccelerated Rust.
+
+### Guest opening
 
 The guest retains bytecode validation, Keccak IV derivation, additive FFT
 and row serialization on the CPU. CUDA packs the binary words for the

@@ -20,7 +20,21 @@ mod rows;
 use starkryoshka_leanvm_verifier::opening;
 use starkryoshka_rvm::accelerator as row;
 
+// Read-only transfer views. Never construct field elements from device
+// memory this way: returned residues still go through Fp::from_u64.
+fn base_words(v: &[Fp]) -> &[u64] {
+    // SAFETY: Fp is repr(transparent) over u64. Length, alignment and
+    // lifetime are unchanged and the returned slice is immutable.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) }
+}
+
+fn extension_words(v: &[Ef]) -> &[u64] {
+    // SAFETY: Ef is repr(transparent) over [Fp; 3], with no padding.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), 3 * v.len()) }
+}
+
 struct Engine {
+    rows: rows::Cache,
     gpu: Arc<Gpu>,
     plans: [beep_tree::Plan; 2],
     arena: Mutex<[Buf; 2]>,
@@ -52,6 +66,7 @@ pub fn install() -> Result<()> {
         arena,
         consumer,
         domains: Mutex::default(),
+        rows: rows::Cache::default(),
     }));
     GRINDER
         .set(Box::new(provider.clone()))

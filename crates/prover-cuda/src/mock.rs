@@ -345,3 +345,63 @@ fn cuda_resident_openings() -> Result<()> {
     );
     Ok(())
 }
+
+use starkryoshka_rvm::{RvmError, accelerator as row, fixed};
+
+struct MockRows(Box<dyn row::Rows>);
+static ROW_FOLDS: AtomicUsize = AtomicUsize::new(0);
+
+impl row::Accelerator for CpuMock {
+    fn start(
+        &self,
+        job: row::Job<'_>,
+    ) -> std::result::Result<Option<Box<dyn row::Rows>>, RvmError> {
+        if !matches!(job, row::Job::Fixed(..)) {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(MockRows(
+            crate::rows::tests::fixed_session(job).unwrap(),
+        ))))
+    }
+}
+
+impl row::Rows for MockRows {
+    fn samples(&mut self, eq: &[Ef], skip: u16) -> std::result::Result<[Ef; 9], RvmError> {
+        assert_eq!(skip, 0);
+        self.0.samples(eq, skip)
+    }
+    fn fold(&mut self, coin: Ef, tail: &mut [Ef]) -> std::result::Result<(), RvmError> {
+        let round = ROW_FOLDS.fetch_add(1, Relaxed) + 1;
+        let remaining = (1 << fixed::LOG) >> round;
+        assert!(remaining >= row::TAIL);
+        assert_eq!(tail.is_empty(), remaining > row::TAIL);
+        self.0.fold(coin, tail)
+    }
+}
+
+#[test]
+fn registered_rows_resume_native_prefix() -> Result<()> {
+    use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+    use starkryoshka_transcript::poseidon2::decode;
+    let raw = include_bytes!("../../rvm/fixtures/shrink_n20.statement");
+    let (public, table) = fixed::materialize(
+        decode(include_bytes!("../../rvm/fixtures/shrink_n20.program")).ok_or("program")?,
+        PublicInputs {
+            zkvm_id: ZkVmId::LeanVm,
+            program_vkey: raw[1..33].try_into()?,
+            public_values_hash: raw[33..65].try_into()?,
+        },
+        include_bytes!("../../rvm/fixtures/shrink_n20.bin"),
+    )?;
+    let prove = || fixed::prefix(public, &table, [Fp::ONE; 4]);
+    let cpu = prove()?;
+    assert!(row::ACCELERATOR.set(Box::new(CpuMock)).is_ok());
+    let accelerated = prove()?;
+    assert_eq!(ROW_FOLDS.load(Relaxed), fixed::LOG - 8);
+    assert_eq!(accelerated.bytes, cpu.bytes);
+    assert_eq!(accelerated.state, cpu.state);
+    assert_eq!(accelerated.public, cpu.public);
+    assert_eq!(accelerated.weights, cpu.weights);
+    assert_eq!(accelerated.value, cpu.value);
+    Ok(())
+}

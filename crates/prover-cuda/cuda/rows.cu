@@ -1,8 +1,24 @@
-// One program per 256 consecutive pairs. Every warp follows the same
-// straight-line AIR. Scratch is private per lane, transposed within the
-// warp for coalesced accesses. The most recent result stays in registers.
-DEVICE Ef operand(unsigned id, Ef last, const Ef *constants, const F *slots) {
+// Compact dedicated tables hold four groups of 64 base columns. Expand
+// each to 64+20 lanes on the first fold only. At the boundary the shifted
+// pair is (last,0), even if another column follows it in memory.
+DEVICE ulonglong2 base_pair(const F *src, unsigned col, unsigned row,
+                            unsigned height, unsigned mode) {
+    unsigned shift=0;
+    if(mode==2) {
+        unsigned lane=col%84;
+        shift=lane/64;
+        col=64*(col/84)+lane%64;
+    }
+    unsigned i=row+shift;
+    const F *p=src+col*height+i;
+    return {p[0],i+1==height ? 0ULL : p[1]};
+}
+
+// All 32 lanes read the same instruction. Keep the two most recent
+// results in registers. Older live values use warp-transposed scratch.
+DEVICE Ef operand(unsigned id, Ef last, Ef previous, const Ef *constants, const F *slots) {
     if (id == 0x7fff) return last;
+    if (id == 0x7ffe) return previous;
     if (id & 0x8000) return constants[id & 0x7fff];
     const F *v = slots + 96*id;
     return {v[0],v[32],v[64]};
@@ -10,34 +26,37 @@ DEVICE Ef operand(unsigned id, Ef last, const Ef *constants, const F *slots) {
 
 extern "C" __global__ void row_samples(const F *src, const Ef *eq,
         const ulonglong2 *blocks, const ulonglong2 *program, const Ef *constants,
-        F *work, Ef *partial, unsigned slots, unsigned base, unsigned skip) {
-    unsigned t=blockIdx.y, pairs=gridDim.x*256;
-    Ef *out=partial+t*gridDim.x+blockIdx.x;
+        F *work, Ef *partial, unsigned slots, unsigned mode, unsigned skip,
+        unsigned count, unsigned first) {
+    // Global descriptors, weights and partials, but wave-local scratch.
+    unsigned index=first+blockIdx.x, t=index/count;
+    Ef *out=partial+index;
     if ((skip>>t)&1) {
         if (!threadIdx.x) *out=Ef{};
         return;
     }
-    ulonglong2 block=blocks[blockIdx.x];
+    unsigned b=index%count, row=b*256+threadIdx.x, height=count*512;
+    ulonglong2 block=blocks[b];
     program+=unsigned(block.x);
     constants+=block.y;
-    unsigned i=t*pairs+tid();
-    F *reg=work+(i/32)*96*slots+(i%32);
-    Ef v={};
+    F *reg=work+(tid()/32)*96*slots+(tid()%32);
+    Ef v={}, previous={};
     #pragma unroll 1
     for(unsigned pc=0;pc<unsigned(block.x>>32);pc++) {
         ulonglong2 inst=program[pc];
         unsigned op=unsigned(inst.x)&65535, dst=unsigned(inst.x>>16)&65535;
+        Ef last=v;
         if (op>=16) {
-            unsigned pos=2*((op-16)*pairs+tid());
-            if (base) {
-                F a=src[pos];
-                v={add(a,mul(sub(src[pos+1],a),t)),0,0};
+            if (mode) {
+                ulonglong2 p=base_pair(src,op-16,2*row,height,mode);
+                v={add(p.x,mul(sub(p.y,p.x),t)),0,0};
             } else {
-                v=restrict_pair(reinterpret_cast<const Ef*>(src)+pos,t);
+                const Ef *p=reinterpret_cast<const Ef*>(src)+(op-16)*height+2*row;
+                v=restrict_pair(p,t);
             }
         } else {
-            Ef x=operand(unsigned(inst.x>>32)&65535,v,constants,reg);
-            Ef y=operand(unsigned(inst.x>>48),v,constants,reg);
+            Ef x=operand(unsigned(inst.x>>32)&65535,last,previous,constants,reg);
+            Ef y=operand(unsigned(inst.x>>48),last,previous,constants,reg);
             if (op==1) v=add(x,y);
             else if (op==2) v=sub(x,y);
             else if (op==5) {
@@ -46,22 +65,25 @@ extern "C" __global__ void row_samples(const F *src, const Ef *eq,
                 v=mul(mul(x3,x3),x);
             } else if (op==6) v=x;
             else {
-                Ef c=operand(unsigned(inst.y),v,constants,reg);
-                Ef z=op==3 ? Ef{mul(x.a,y.a),mul(x.b,y.a),mul(x.c,y.a)} : mul(x,y);
-                v=add(z,c);
+                v=op==3 ? Ef{mul(x.a,y.a),mul(x.b,y.a),mul(x.c,y.a)} : mul(x,y);
+                if (inst.y!=0x8000)
+                    v=add(v,operand(unsigned(inst.y),last,previous,constants,reg));
             }
         }
+        previous=last;
         if (dst!=0x7fff) {
             F *p=reg+96*dst;
             p[0]=v.a; p[32]=v.b; p[64]=v.c;
         }
     }
-    block_sum(mul(eq[tid()],v),out);
+    block_sum(mul(eq[row],v),out);
 }
 
-extern "C" __global__ void row_fold_base(const F *src, Ef *dst, const Ef *coin, unsigned cells) {
+extern "C" __global__ void row_fold_base(const F *src, Ef *dst, const Ef *coin,
+        unsigned cells, unsigned pairs, unsigned mode) {
     unsigned i=tid();
     if(i>=cells) return;
-    F x=src[2*i], d=sub(src[2*i+1],x);
-    dst[i]={add(x,mul(coin->a,d)),mul(coin->b,d),mul(coin->c,d)};
+    ulonglong2 p=base_pair(src,i/pairs,2*(i%pairs),2*pairs,mode);
+    F d=sub(p.y,p.x);
+    dst[i]={add(p.x,mul(coin->a,d)),mul(coin->b,d),mul(coin->c,d)};
 }

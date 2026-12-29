@@ -5,12 +5,14 @@ use starkryoshka_rvm::{
     accelerator::Job,
     air::{self, Arith, Row},
     fixed,
-    layout::{COLS, INV, NEXT_COLS, PAIRS, sel, selectors_at_row},
+    layout::{COLS, INV, Layout, NEXT_COLS, PAIRS, sel, selectors_at_row},
+    leanvm::CaseA,
     proof::{
         AUX_OPENINGS, MAIN_OPENINGS,
         late::{self, Air},
     },
 };
+use starkryoshka_sp1_verifier::Shrink;
 use starkryoshka_zisk_verifier::Vadcop;
 use std::collections::HashMap;
 
@@ -22,18 +24,91 @@ use program::{Graph, Program, Value};
 pub const BLOCK: usize = 256;
 const _: () = assert!(BLOCK == starkryoshka_rvm::accelerator::TAIL);
 const GENERIC_FLAGS: usize = MAIN_OPENINGS + AUX_OPENINGS;
-// Vadcop fixed columns CONST through FIRST, including the spare flag.
-const ZISK_FLAGS: std::ops::Range<usize> = 54..64;
+// Each mask covers the selectors in table zero, never its shifted copy.
+fn flags(shape: &[u8]) -> Option<std::ops::Range<usize>> {
+    if shape == Vadcop.shape() {
+        Some(54..64)
+    } else if shape == Shrink.shape() {
+        Some(48..64)
+    } else if shape == CaseA.shape() {
+        Some(40..64)
+    } else {
+        None
+    }
+}
 
-pub struct Plan {
+// Use one traversal for symbolic numbering and binding fresh challenges.
+fn generic<V>(r: &air::Relation<Ef>, mut f: impl FnMut(Ef) -> V) -> air::Relation<V> {
+    air::Relation {
+        alpha: r.alpha.map(&mut f),
+        beta: r.beta.map(&mut f),
+        gamma: f(r.gamma),
+        public: f(r.public),
+        program: r.program.map(f),
+    }
+}
+
+fn dedicated<V>(r: &late::Relation, mut f: impl FnMut(Ef) -> V) -> late::Relation<V> {
+    fn lookup<V>(bus: &late::Lookup, f: &mut impl FnMut(Ef) -> V) -> late::Lookup<V> {
+        late::Lookup {
+            powers: bus.powers.map(&mut *f),
+            gamma: f(bus.gamma),
+        }
+    }
+    let p = &r.point;
+    late::Relation {
+        point: late::Point {
+            early: late::Early {
+                bus: lookup(&p.early.bus, &mut f),
+                rho: f(p.early.rho),
+            },
+            z: f(p.z),
+            w: f(p.w),
+            quotient: f(p.quotient),
+        },
+        bus: lookup(&r.bus, &mut f),
+        alpha: f(r.alpha),
+        public: r.public.map(f),
+    }
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Kind {
+    Generic(Layout),
+    Fixed,
+    Late(Vec<u8>),
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Key {
+    kind: Kind,
+    masks: Vec<u64>,
+    // fixed::evaluate_with takes concrete coins and precomputes their
+    // powers. Include every such input, even when it happens to be zero.
+    fixed: Vec<Ef>,
+}
+
+pub enum Base<'a> {
+    Packed(Vec<u64>),
+    // No host gather or duplicated next columns for dedicated tables.
+    Tables([&'a [Fp]; 4]),
+}
+
+pub struct Inputs<'a> {
     pub height: usize,
     pub width: usize,
-    pub base: Vec<u64>,
+    pub base: Base<'a>,
+    pub key: Key,
+    pub params: Vec<Ef>,
+}
+
+pub struct Plan {
     pub constants: Vec<Ef>,
     pub code: Vec<[u64; 2]>,
-    // One descriptor per block, concatenated in round order.
     pub blocks: Vec<[u64; 2]>,
     pub slots: usize,
+    pub wave: usize,
+    bindings: Vec<(usize, usize)>,
 }
 
 fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
@@ -56,13 +131,7 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
                 |i| input(MAIN_OPENINGS + 3 + 3 * PAIRS + i),
             );
             let s = std::array::from_fn(|i| flag(MAIN_OPENINGS + AUX_OPENINGS, i));
-            let relation = air::Relation {
-                alpha: r.alpha.map(Value::from),
-                beta: r.beta.map(Value::from),
-                gamma: r.gamma.into(),
-                public: r.public.into(),
-                program: r.program.map(Value::from),
-            };
+            let relation = generic(r, graph.parameters());
             air::evaluate(layout, &mut a, &row, &s, &relation)
         }
         Job::Fixed(_, words, coins, alpha, weights) => {
@@ -71,74 +140,133 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             let s = std::array::from_fn(|i| flag(MAIN_OPENINGS, i));
             fixed::evaluate_with(&mut a, &row, &s, words, coins, alpha, weights)
         }
-        Job::Late(_, r, _) => {
-            let lookup = |bus: &late::Lookup| late::Lookup {
-                powers: bus.powers.map(Value::from),
-                gamma: bus.gamma.into(),
-            };
-            let p = &r.point;
-            let relation = late::Relation {
-                point: late::Point {
-                    early: late::Early {
-                        bus: lookup(&p.early.bus),
-                        rho: p.early.rho.into(),
-                    },
-                    z: p.z.into(),
-                    w: p.w.into(),
-                    quotient: p.quotient.into(),
-                },
-                bus: lookup(&r.bus),
-                alpha: r.alpha.into(),
-                public: r.public.map(Value::from),
-            };
+        Job::Late(shape, r, _) => {
+            let relation = dedicated(r, graph.parameters());
+            let flags = flags(shape).ok_or("unknown dedicated AIR")?;
             let rows = std::array::from_fn(|t| {
                 std::array::from_fn(|i| {
-                    if t == 0 && ZISK_FLAGS.contains(&i) {
-                        flag(ZISK_FLAGS.start, i - ZISK_FLAGS.start)
+                    if t == 0 && flags.contains(&i) {
+                        flag(flags.start, i - flags.start)
                     } else {
                         input(t * MAIN_OPENINGS + i)
                     }
                 })
             });
-            Vadcop.evaluate(&mut a, &rows, &relation)
+            if shape == Shrink.shape() {
+                Shrink.evaluate(&mut a, &rows, &relation)
+            } else if shape == CaseA.shape() {
+                CaseA.evaluate(&mut a, &rows, &relation)
+            } else {
+                Vadcop.evaluate(&mut a, &rows, &relation)
+            }
         }
     };
     graph.compile(result)
 }
 
-impl Plan {
-    pub fn new(job: Job<'_>) -> Result<Option<Self>> {
-        let (height, width, flags) = match job {
-            Job::Generic(l, _, _) if matches!(l.row_log, 14 | 16) => (
-                l.rows(),
-                GENERIC_FLAGS + sel::COUNT,
-                GENERIC_FLAGS..GENERIC_FLAGS + sel::COUNT,
-            ),
-            Job::Fixed(..) => {
-                let width = MAIN_OPENINGS + fixed::at_row(0).len();
-                (1 << fixed::LOG, width, MAIN_OPENINGS..width)
+impl<'a> Inputs<'a> {
+    pub fn new(job: Job<'a>) -> Result<Option<Self>> {
+        let mut params = Vec::new();
+        let mut fixed = Vec::new();
+        let (kind, height, width, flags) = match job {
+            Job::Generic(l, r, _) if matches!(l.row_log, 14 | 16) => {
+                generic(r, |x| params.push(x));
+                let width = GENERIC_FLAGS + sel::COUNT;
+                (Kind::Generic(*l), l.rows(), width, GENERIC_FLAGS..width)
             }
-            Job::Late(shape, _, tables)
-                if shape == Vadcop.shape() && tables[0].len() == 1 << 22 =>
-            {
-                (1 << 16, 4 * MAIN_OPENINGS, ZISK_FLAGS)
+            Job::Fixed(_, words, coins, alpha, weights) => {
+                fixed.extend(words.map(Ef::from_base));
+                fixed.extend(coins);
+                fixed.push(alpha);
+                fixed.extend(weights.num);
+                fixed.extend(weights.den);
+                fixed.push(weights.rest);
+                let width = MAIN_OPENINGS + fixed::at_row(0).len();
+                (Kind::Fixed, 1 << fixed::LOG, width, MAIN_OPENINGS..width)
+            }
+            Job::Late(shape, r, tables) => {
+                let Some(flags) = flags(shape) else {
+                    return Ok(None);
+                };
+                let h = if shape == Vadcop.shape() {
+                    1 << 16
+                } else {
+                    1 << 20
+                };
+                if tables.iter().any(|t| t.len() != COLS * h) {
+                    return Ok(None);
+                }
+                dedicated(r, |x| params.push(x));
+                (Kind::Late(shape.to_vec()), h, 4 * MAIN_OPENINGS, flags)
             }
             _ => return Ok(None),
         };
-        let base = columns(job, height, width)?;
-        // OR masks over the full original support of a pair. Only a column
-        // identically zero there can be dropped after any sequence of folds.
+        let base = match job {
+            Job::Late(_, _, tables) => Base::Tables(tables),
+            _ => Base::Packed(columns(job, height, width)?),
+        };
+        // OR over the entire original support. Only identically zero
+        // selectors may be elided after arbitrary folds.
         let mut masks = vec![0u64; height / (2 * BLOCK)];
         for (bit, col) in flags.enumerate() {
-            for (m, chunk) in masks
-                .iter_mut()
-                .zip(base[col * height..].as_chunks::<{ 2 * BLOCK }>().0.iter())
-            {
-                if chunk.iter().any(|&x| x != 0) {
+            for (i, m) in masks.iter_mut().enumerate() {
+                let start = col * height + 2 * BLOCK * i;
+                let range = start..start + 2 * BLOCK;
+                let active = match &base {
+                    Base::Tables(t) => t[0][range].iter().any(|&x| x != Fp::ZERO),
+                    Base::Packed(v) => v[range].iter().any(|&x| x != 0),
+                };
+                if active {
                     *m |= 1 << bit;
                 }
             }
         }
+        Ok(Some(Self {
+            height,
+            width,
+            base,
+            key: Key { kind, masks, fixed },
+            params,
+        }))
+    }
+}
+
+pub const WORK_BYTES: usize = 512 << 20;
+// Bound each of the eight cached programs, even for adversarial mask
+// diversity. Production bytecode fits in under 1 MiB per shape.
+const PLAN_BYTES: usize = 16 << 20;
+const MAX_SLOTS: usize = 1024;
+
+fn wave(height: usize, slots: usize) -> Option<usize> {
+    // One block evaluates one sample of 256 pairs. Bound the *total*
+    // number of live blocks across the nine samples, including round 0.
+    if slots > MAX_SLOTS {
+        return None;
+    }
+    let bytes = slots.checked_mul(BLOCK * 24)?;
+    let blocks = WORK_BYTES.checked_div(bytes)?.min(9 * height / (2 * BLOCK));
+    (blocks > 0).then_some(blocks)
+}
+
+impl Plan {
+    pub fn scratch_words(&self) -> usize {
+        self.wave * BLOCK * 3 * self.slots
+    }
+
+    pub fn bind(&self, params: &[Ef]) -> Vec<Ef> {
+        let mut constants = self.constants.clone();
+        for &(dst, src) in &self.bindings {
+            constants[dst] = params[src];
+        }
+        constants
+    }
+
+    pub fn compile(job: Job<'_>, input: &Inputs<'_>) -> Result<Self> {
+        Self::for_masks(job, input.height, input.key.masks.clone())
+    }
+
+    fn for_masks(job: Job<'_>, height: usize, mut masks: Vec<u64>) -> Result<Self> {
+        let mut bindings = Vec::new();
         let mut cache = HashMap::new();
         let mut code = Vec::new();
         let mut constants = Vec::new();
@@ -151,11 +279,25 @@ impl Plan {
                     None => {
                         let program = trace(job, mask)?;
                         slots = slots.max(program.slots);
+                        let bytes = 16 * (code.len() + program.code.len())
+                            + 24 * (constants.len() + program.constants.len());
+                        if bytes > PLAN_BYTES {
+                            return Err(format!(
+                                "slots={slots} program_bytes={bytes} limit={PLAN_BYTES}"
+                            )
+                            .into());
+                        }
                         let d = [
                             u64::from(u32::try_from(code.len())?)
                                 | (u64::from(u32::try_from(program.code.len())?) << 32),
                             constants.len() as u64,
                         ];
+                        bindings.extend(
+                            program
+                                .bindings
+                                .iter()
+                                .map(|&(dst, src)| (dst + constants.len(), src)),
+                        );
                         code.extend(program.code);
                         constants.extend(program.constants);
                         cache.insert(mask, d);
@@ -171,15 +313,17 @@ impl Plan {
                 .map(|v| v[0] | v[1])
                 .collect();
         }
-        Ok(Some(Self {
-            height,
-            width,
-            base,
+        let wave = wave(height, slots).ok_or_else(|| {
+            format!("slots={slots} limit={MAX_SLOTS} scratch_limit_bytes={WORK_BYTES}")
+        })?;
+        Ok(Self {
             constants,
             code,
             blocks,
             slots,
-        }))
+            wave,
+            bindings,
+        })
     }
 }
 
@@ -205,11 +349,7 @@ fn columns<'a>(job: Job<'a>, h: usize, width: usize) -> Result<Vec<u64>> {
             cols.extend(aux[..3 * h].chunks_exact(h).map(|v| &v[1..]));
         }
         Job::Fixed(t, ..) => main(t)?,
-        Job::Late(_, _, tables) => {
-            for t in tables {
-                main(t)?;
-            }
-        }
+        Job::Late(..) => unreachable!("dedicated inputs stay compact"),
     }
     let mut base = vec![0; h * width];
     let (data, flags) = base.split_at_mut(h * cols.len());

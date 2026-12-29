@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Copy)]
 enum Arg {
     Constant(Ef),
+    Parameter(usize),
     Gate(usize),
 }
 struct Gate {
@@ -22,16 +23,19 @@ pub(super) struct Graph(RefCell<Vec<Gate>>);
 #[derive(Clone, Copy)]
 pub(super) enum Value<'a> {
     Constant(Ef),
+    Parameter(&'a Graph, usize),
     Wire(&'a Graph, usize),
 }
-use Value::{Constant, Wire};
+use Value::{Constant, Parameter, Wire};
 const ZERO: Value<'static> = Constant(Ef::ZERO);
 
 impl PartialEq for Value<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
             (Constant(a), Constant(b)) => a == b,
-            (Wire(g, i), Wire(h, j)) => std::ptr::eq(g, h) && i == j,
+            (Parameter(g, i), Parameter(h, j)) | (Wire(g, i), Wire(h, j)) => {
+                std::ptr::eq(g, h) && i == j
+            }
             _ => false,
         }
     }
@@ -48,7 +52,7 @@ impl<'a> Value<'a> {
         let graph = args
             .iter()
             .find_map(|x| match x {
-                Wire(g, _) => Some(*g),
+                Parameter(g, _) | Wire(g, _) => Some(*g),
                 _ => None,
             })
             .unwrap();
@@ -135,16 +139,26 @@ impl<'a> Arith for &'a Graph {
 
 // Low half of each instruction: opcode, destination, a, b. High half:
 // c. Opcodes 16 and up load column op - 16. Operand bit 15 selects
-// a constant. 0x7fff forwards the
-// previous result, so a dot-product chain need not touch scratch.
+// a constant. 0x7fff and 0x7ffe forward the last two
+// results, so a dot-product chain need not touch scratch.
 const LAST: u16 = 0x7fff;
+const PREVIOUS: u16 = LAST - 1;
 const CONST: u16 = 0x8000;
 pub(super) struct Program {
     pub code: Vec<[u64; 2]>,
     pub constants: Vec<Ef>,
     pub slots: usize,
+    pub bindings: Vec<(usize, usize)>,
 }
 impl Graph {
+    pub fn parameters<'a>(&'a self) -> impl FnMut(Ef) -> Value<'a> {
+        let mut next = 0;
+        move |_| {
+            next += 1;
+            Parameter(self, next - 1)
+        }
+    }
+
     fn push<'a>(&'a self, op: u16, args: [Value<'a>; 3]) -> Value<'a> {
         let mut gates = self.0.borrow_mut();
         let id = gates.len();
@@ -152,6 +166,7 @@ impl Graph {
             op,
             args: args.map(|x| match x {
                 Constant(c) => Arg::Constant(c),
+                Parameter(_, i) => Arg::Parameter(i),
                 Wire(_, i) => Arg::Gate(i),
             }),
         });
@@ -193,6 +208,7 @@ impl Graph {
         }
         let mut code = Vec::with_capacity(order.len());
         let mut constants = vec![Ef::ZERO];
+        let mut bindings = Vec::new();
         let mut slots = 0;
         let mut free = Vec::new();
         let mut assigned = vec![LAST; gates.len()];
@@ -202,11 +218,18 @@ impl Graph {
             for (dst, arg) in args.iter_mut().zip(gate.args) {
                 *dst = match arg {
                     Arg::Constant(Ef::ZERO) => CONST,
-                    Arg::Constant(c) => {
+                    arg @ (Arg::Constant(_) | Arg::Parameter(_)) => {
                         if constants.len() >= usize::from(CONST) {
                             return Err("AIR constant limit".into());
                         }
-                        constants.push(c);
+                        constants.push(match arg {
+                            Arg::Parameter(index) => {
+                                bindings.push((constants.len(), index));
+                                Ef::ZERO
+                            }
+                            Arg::Constant(c) => c,
+                            _ => unreachable!(),
+                        });
                         CONST | (constants.len() - 1) as u16
                     }
                     Arg::Gate(j) => {
@@ -216,18 +239,20 @@ impl Graph {
                         }
                         if order[pc - 1] == j {
                             LAST
+                        } else if pc >= 2 && order[pc - 2] == j {
+                            PREVIOUS
                         } else {
                             assigned[j]
                         }
                     }
                 };
             }
-            let dst = if i == root || last[i] == pc + 1 {
+            let dst = if i == root || last[i] <= pc + 2 {
                 LAST
             } else if let Some(slot) = free.pop() {
                 slot
             } else {
-                if slots >= usize::from(LAST) {
+                if slots >= usize::from(PREVIOUS) {
                     return Err("AIR temporary limit".into());
                 }
                 slots += 1;
@@ -244,6 +269,7 @@ impl Graph {
             code,
             constants,
             slots,
+            bindings,
         })
     }
 }
