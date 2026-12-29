@@ -97,6 +97,60 @@ impl Dense {
 }
 static FOLDED: AtomicUsize = AtomicUsize::new(0);
 impl w::Resident for Dense {
+    fn project(
+        &self,
+        setup: &dyn w::Resident,
+        alpha: Ef,
+        term: &whir::Tensor,
+    ) -> std::result::Result<Option<w::Projection>, whir::Error> {
+        let Some(s) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
+            return Ok(None);
+        };
+        let n = term.rows.len();
+        let table: Vec<Ef> = (0..n)
+            .map(|r| {
+                term.cols
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &v)| {
+                        let i = c * n + r;
+                        v * (Ef::from_base(self.base[i]) + alpha * s.base[i])
+                    })
+                    .sum()
+            })
+            .collect();
+        let dot = table.iter().zip(&term.rows).map(|(&a, &b)| a * b).sum();
+        Ok(Some((dot, Box::new(Products(table, term.rows.clone())))))
+    }
+    fn expand(
+        &self,
+        setup: &dyn w::Resident,
+        [eq, scaled]: [&[Ef]; 2],
+        terms: &[whir::Tensor],
+    ) -> std::result::Result<Option<Box<dyn w::Dense>>, whir::Error> {
+        let Some(s) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
+            return Ok(None);
+        };
+        let n = self.base.len() / eq.len();
+        let mut table = vec![Ef::ZERO; n];
+        let mut weights = table.clone();
+        for i in 0..n {
+            table[i] = (0..eq.len())
+                .map(|k| {
+                    let j = i * eq.len() + k;
+                    eq[k] * self.base[j] + scaled[k] * s.base[j]
+                })
+                .sum();
+            for t in terms {
+                let m = t.rows.len();
+                if let Some(&c) = t.cols.get(i / m) {
+                    weights[i] += c * t.rows[i % m];
+                }
+            }
+        }
+        FOLDED.fetch_add(1, Relaxed);
+        Ok(Some(Box::new(Products(table, weights))))
+    }
     fn fold_pair(
         &self,
         setup: &dyn w::Resident,
@@ -162,6 +216,22 @@ impl w::Accelerator for CpuMock {
 
 struct Products(Vec<Ef>, Vec<Ef>);
 impl w::Dense for Products {
+    fn commit(&self, log: u32) -> std::result::Result<Option<Arc<dyn w::Resident>>, whir::Error> {
+        w::Accelerator::commit(&CpuMock, w::Table::Extension(&self.0), log)
+    }
+    fn evaluate(&mut self, x: Ef) -> std::result::Result<Ef, whir::Error> {
+        Ok(self.0.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c))
+    }
+    fn combine(&mut self, terms: &[(Ef, Ef)]) -> std::result::Result<(), whir::Error> {
+        for &(x, y) in terms {
+            let mut power = y;
+            for w in &mut self.1 {
+                *w += power;
+                power *= x;
+            }
+        }
+        Ok(())
+    }
     fn fold(&mut self, x: Ef) -> std::result::Result<(), whir::Error> {
         CALLS[4].fetch_add(1, Relaxed);
         for t in [&mut self.0, &mut self.1] {
@@ -347,6 +417,25 @@ fn cuda_resident_openings() -> Result<()> {
             assert_eq!(cpu.open(&ids)?, gpu.open(&ids)?);
             if !extension && a >= 14 {
                 let weights = [&ext[..16], &ext[16..32]];
+                let term = whir::Tensor {
+                    rows: ext[..4096].to_vec(),
+                    cols: ext[1..5].to_vec(),
+                };
+                let (claim, mut left) = cpu.project(&*cpu, ext[0], &term)?.unwrap();
+                let (dot, mut right) = gpu.project(&*gpu, ext[0], &term)?.unwrap();
+                assert_eq!(claim, dot);
+                assert_eq!(left.messages()?, right.messages()?);
+                let terms = [whir::Tensor {
+                    rows: ext[..256].to_vec(),
+                    cols: term.cols,
+                }];
+                let mut left = cpu.expand(&*cpu, weights, &terms)?.unwrap();
+                let mut right = gpu.expand(&*gpu, weights, &terms)?.unwrap();
+                assert_eq!(left.evaluate(ext[3])?, right.evaluate(ext[3])?);
+                let shifts = [(ext[3], ext[1]), (Ef::ZERO, ext[4]), (Ef::TWO, ext[5])];
+                left.combine(&shifts)?;
+                right.combine(&shifts)?;
+                assert_eq!(left.messages()?, right.messages()?);
                 let mut expected = vec![Ef::ZERO; base.len() / 16];
                 let mut got = expected.clone();
                 let c = cpu.fold_pair(&*cpu, weights, 18, &mut expected)?.unwrap();
@@ -456,4 +545,27 @@ fn registered_rows_resume_native_prefix() -> Result<()> {
     assert_eq!(accelerated.weights, cpu.weights);
     assert_eq!(accelerated.value, cpu.value);
     Ok(())
+}
+
+#[test]
+fn split_geometric_weights_match_serial() {
+    let x = Ef([Fp::TWO, Fp::ONE, Fp::MINUS_ONE]);
+    for log in [20, 22, 26] {
+        let n = 1usize << (log - 4);
+        for x in [Ef::ZERO, Ef::from_u64(37), x] {
+            let mut lo = vec![Ef::ONE; 1024];
+            for i in 1..1024 {
+                lo[i] = lo[i - 1] * x;
+            }
+            let mut high = Ef::from_u64(7);
+            let mut serial = high;
+            for i in 0..n {
+                assert_eq!(high * lo[i % 1024], serial);
+                serial *= x;
+                if i % 1024 == 1023 {
+                    high *= x.pow(1024);
+                }
+            }
+        }
+    }
 }

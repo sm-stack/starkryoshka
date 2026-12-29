@@ -28,6 +28,114 @@ fn supported(n: usize, b: u32) -> bool {
 }
 
 impl Resident for Oracle {
+    fn project(
+        &self,
+        setup: &dyn Resident,
+        alpha: Ef,
+        term: &whir::Tensor,
+    ) -> WResult<Option<whir::accelerator::Projection>> {
+        let (Some(w), Some(s)) = (&self.base, base(setup)) else {
+            return Ok(None);
+        };
+        let n = term.rows.len();
+        if !(4096..=1 << 26).contains(&n)
+            || !n.is_power_of_two()
+            || term.cols.is_empty()
+            || term.cols.len() > w.len() / n
+            || s.len() != w.len()
+        {
+            return Ok(None);
+        }
+        let compute = || -> Result<whir::accelerator::Projection> {
+            let gpu = &self.tree.gpu;
+            let mut cols = term.cols.clone();
+            cols.extend(term.cols.iter().map(|&v| v * alpha));
+            let packed = gpu.stream.clone_htod(extension_words(&cols))?;
+            let mut pair = Pair::new(&self.engine, n)?;
+            gpu.stream
+                .memcpy_htod(extension_words(&term.rows), &mut pair.weights)?;
+            launch!(
+                gpu,
+                "whir_project",
+                grid(n as u32),
+                &***w,
+                &**s,
+                &packed,
+                &pair.weights,
+                &mut pair.table,
+                &mut pair.partial,
+                &(n as u32),
+                &(term.cols.len() as u32)
+            )?;
+            Ok((pair.reduce()?, Box::new(pair)))
+        };
+        compute().map(Some).map_err(relation)
+    }
+
+    fn expand(
+        &self,
+        setup: &dyn Resident,
+        [eq, scaled]: [&[Ef]; 2],
+        terms: &[whir::Tensor],
+    ) -> WResult<Option<Box<dyn Dense>>> {
+        let (Some(w), Some(s)) = (&self.base, base(setup)) else {
+            return Ok(None);
+        };
+        let n = w.len() / 16;
+        let Some(rows) = terms.first().map(|t| t.rows.len()) else {
+            return Ok(None);
+        };
+        if eq.len() != 16
+            || scaled.len() != 16
+            || s.len() != w.len()
+            || n < 1024
+            || rows == 0
+            || !n.is_multiple_of(rows)
+            || terms
+                .iter()
+                .any(|t| t.rows.len() != rows || t.cols.len() > n / rows)
+        {
+            return Ok(None);
+        }
+        let compute = || -> Result<Box<dyn Dense>> {
+            let gpu = &self.tree.gpu;
+            let mut pair = Pair::new(&self.engine, n)?;
+            let weights = gpu
+                .stream
+                .clone_htod(extension_words(&[eq, scaled].concat()))?;
+            launch!(
+                gpu,
+                "whir_fold_base",
+                grid(n as u32),
+                &***w,
+                &**s,
+                &weights,
+                &mut pair.table,
+                &(n as u32)
+            )?;
+            let cols = n / rows;
+            let mut vectors = Vec::new();
+            for term in terms {
+                vectors.extend_from_slice(&term.rows);
+                vectors.extend_from_slice(&term.cols);
+                vectors.resize(vectors.len() + cols - term.cols.len(), Ef::ZERO);
+            }
+            let vectors = gpu.stream.clone_htod(extension_words(&vectors))?;
+            launch!(
+                gpu,
+                "whir_tensor",
+                grid(n as u32),
+                &vectors,
+                &mut pair.weights,
+                &(rows as u32),
+                &(cols as u32),
+                &u32::try_from(terms.len())?
+            )?;
+            Ok(Box::new(pair))
+        };
+        compute().map(Some).map_err(relation)
+    }
+
     fn fold_pair(
         &self,
         setup: &dyn Resident,
@@ -287,6 +395,47 @@ struct Pair {
 }
 
 impl Pair {
+    fn new(engine: &Arc<Engine>, n: usize) -> Result<Self> {
+        let gpu = &engine.gpu;
+        // SAFETY: callers initialize both vectors by transfer or kernel.
+        // Fold and reduction kernels overwrite each live scratch prefix.
+        let alloc = |words| unsafe { gpu.stream.alloc(words) };
+        Ok(Self {
+            engine: engine.clone(),
+            gpu: gpu.clone(),
+            cells: n,
+            table: alloc(3 * n)?,
+            weights: alloc(3 * n)?,
+            next: alloc(3 * n / 2)?,
+            partial: alloc(6 * (n / 512))?,
+            out: alloc(6)?,
+        })
+    }
+    fn reduce(&mut self) -> Result<Ef> {
+        let blocks = (self.cells / 256) as u32;
+        launch!(
+            self.gpu,
+            "zero_reduce",
+            grid(256),
+            &self.partial,
+            &mut self.out,
+            &blocks
+        )?;
+        Ok(extensions(&self.gpu.read(&self.out, 0..3)?)[0])
+    }
+    fn powers(&self, terms: &[(Ef, Ef)]) -> Result<(Buffer, u32)> {
+        if terms.is_empty() || !self.cells.is_multiple_of(256) {
+            return Err("WHIR powers dimensions".into());
+        }
+        let data: Vec<_> = terms.iter().flat_map(|&(x, y)| [x, y]).collect();
+        let input = self.gpu.stream.clone_htod(extension_words(&data))?;
+        let stride = 1024 + self.cells.div_ceil(1024) as u32;
+        let mut buf = self.gpu.buffer(3 * stride as usize * terms.len())?;
+        let mut cfg = grid(stride);
+        cfg.grid_dim.1 = u16::try_from(terms.len())?.into();
+        launch!(self.gpu, "whir_powers", cfg, &input, &mut *buf, &stride)?;
+        Ok((buf, stride))
+    }
     fn advance(&mut self, coin: Ef) -> Result<()> {
         let gpu = &self.gpu;
         let s = &gpu.stream;
@@ -350,6 +499,32 @@ fn relation(e: Box<dyn std::error::Error>) -> whir::Error {
 }
 
 impl Dense for Pair {
+    fn evaluate(&mut self, point: Ef) -> WResult<Ef> {
+        let (powers, _) = self.powers(&[(point, Ef::ONE)]).map_err(relation)?;
+        launch!(
+            self.gpu,
+            "whir_ood",
+            grid(self.cells as u32),
+            &self.table,
+            &*powers,
+            &mut self.partial
+        )
+        .map_err(relation)?;
+        self.reduce().map_err(relation)
+    }
+    fn combine(&mut self, terms: &[(Ef, Ef)]) -> WResult<()> {
+        let (powers, stride) = self.powers(terms).map_err(relation)?;
+        launch!(
+            self.gpu,
+            "whir_combine",
+            grid(self.cells as u32),
+            &mut self.weights,
+            &*powers,
+            &stride,
+            &(terms.len() as u32)
+        )
+        .map_err(relation)
+    }
     fn commit(&self, log: u32) -> WResult<Option<Arc<dyn Resident>>> {
         if !supported(self.cells, log) {
             crate::metrics::declined();
@@ -417,23 +592,13 @@ impl Accelerator for Provider {
             return Ok(None);
         }
         let gpu = &self.0.gpu;
-        let upload = |v| {
-            gpu.stream
-                .clone_htod(extension_words(v))
-                .map_err(|e| relation(e.into()))
-        };
-        // SAFETY: zero_fold, whir_messages, zero_reduce and the coin
-        // upload initialize each active prefix before use.
-        let alloc = |words| unsafe { gpu.stream.alloc(words) }.map_err(|e| relation(e.into()));
-        Ok(Some(Box::new(Pair {
-            engine: self.0.clone(),
-            cells: n,
-            next: alloc(3 * n / 2)?,
-            partial: alloc(6 * (n / 512))?,
-            out: alloc(6)?,
-            gpu: gpu.clone(),
-            table: upload(table)?,
-            weights: upload(weights)?,
-        })))
+        let mut pair = Pair::new(&self.0, n).map_err(relation)?;
+        gpu.stream
+            .memcpy_htod(extension_words(table), &mut pair.table)
+            .map_err(|e| relation(e.into()))?;
+        gpu.stream
+            .memcpy_htod(extension_words(weights), &mut pair.weights)
+            .map_err(|e| relation(e.into()))?;
+        Ok(Some(Box::new(pair)))
     }
 }

@@ -131,3 +131,57 @@ extern "C" __global__ void whir_fold_base(const F *w,const F *s,const Ef *weight
     }
     dst[i]=v;
 }
+
+DEVICE Ef scaled(Ef x, F y) { return {mul(x.a,y),mul(x.b,y),mul(x.c,y)}; }
+
+// Contract each column once per row, reducing the initial claim at the
+// same time. Both the row weights and the projection stay live for folding.
+extern "C" __global__ void whir_project(const F *w,const F *s,const Ef *cols,
+        const Ef *rows,Ef *table,Ef *partial,unsigned n,unsigned count) {
+    unsigned i=tid();
+    Ef v={};
+    #pragma unroll 1
+    for(unsigned c=0;c<count;c++) {
+        unsigned j=c*n+i;
+        v=add(v,add(scaled(cols[c],w[j]),scaled(cols[count+c],s[j])));
+    }
+    table[i]=v;
+    block_sum(mul(v,rows[i]),partial+blockIdx.x);
+}
+
+extern "C" __global__ void whir_tensor(const Ef *vectors,Ef *out,
+        unsigned rows,unsigned cols,unsigned terms) {
+    unsigned i=tid(), r=i%rows, c=i/rows;
+    Ef v={};
+    for(unsigned t=0;t<terms;t++,vectors+=rows+cols)
+        v=add(v,mul(vectors[r],vectors[rows+c]));
+    out[i]=v;
+}
+
+// Factor x^i into x^(i%1024) and (x^1024)^(i/1024). The latter
+// absorbs gamma^j. This bounds storage by O(queries * sqrt(n)).
+extern "C" __global__ void whir_powers(const Ef *points,Ef *powers,unsigned stride) {
+    unsigned j=blockIdx.y, i=tid();
+    if(i>=stride) return;
+    Ef x=points[2*j], v=i<1024 ? Ef{1,0,0} : points[2*j+1];
+    for(unsigned k=i<1024 ? i : (i-1024)*1024;k;k>>=1) {
+        if(k&1) v=mul(v,x);
+        x=mul(x,x);
+    }
+    powers[j*stride+i]=v;
+}
+DEVICE Ef progression(const Ef *p,unsigned i) {
+    Ef lo=p[i%1024],hi=p[1024+i/1024];
+    return (lo.b|lo.c) ? mul(lo,hi) : scaled(hi,lo.a);
+}
+extern "C" __global__ void whir_combine(Ef *weights,const Ef *powers,
+        unsigned stride,unsigned terms) {
+    Ef v=weights[tid()];
+    #pragma unroll 1
+    for(unsigned j=0;j<terms;j++,powers+=stride)
+        v=add(v,progression(powers,tid()));
+    weights[tid()]=v;
+}
+extern "C" __global__ void whir_ood(const Ef *table,const Ef *powers,Ef *partial) {
+    block_sum(mul(table[tid()],progression(powers,tid())),partial+blockIdx.x);
+}

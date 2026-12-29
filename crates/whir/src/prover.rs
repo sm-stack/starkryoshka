@@ -1093,6 +1093,29 @@ impl Block {
             Ok(a.dense(table, weight, folds)?.map(|s| Self(vec![s])))
         }
     }
+    fn project(
+        pair: [Option<&dyn Resident>; 2],
+        alpha: Ef,
+        terms: &[Tensor],
+        claim: Ef,
+    ) -> Result<Option<Self>> {
+        let [Some(setup), Some(witness)] = pair else {
+            return Ok(None);
+        };
+        let mut total = Ef::ZERO;
+        let mut sessions = Vec::new();
+        for term in terms {
+            let Some((dot, session)) = witness.project(setup, alpha, term)? else {
+                return Ok(None);
+            };
+            total += dot;
+            sessions.push(session);
+        }
+        if total != claim {
+            return Err(Error::Claim);
+        }
+        Ok(Some(Self(sessions)))
+    }
     fn messages(&mut self) -> Result<[Ef; 2]> {
         let mut out = [Ef::ZERO; 2];
         for session in &mut self.0 {
@@ -1197,6 +1220,7 @@ impl<'t> Lazy<'t> {
         self,
         pair: Option<(&dyn Resident, &dyn Resident, u32)>,
         next: &mut Option<Arc<dyn Resident>>,
+        continuation: &mut Option<Box<dyn Dense>>,
     ) -> Result<[Vec<Ef>; 2]> {
         let mut eq = vec![Ef::ONE];
         for &x in &self.coins {
@@ -1210,6 +1234,11 @@ impl<'t> Lazy<'t> {
         let [witness, setup] = &self.tables;
         let mut table = Vec::new();
         if let Some((w, s, log)) = pair {
+            if let Some(session) = w.expand(s, [&eq, &scaled], &self.terms)? {
+                *next = Some(session.commit(log)?.ok_or(Error::Relation)?);
+                *continuation = Some(session);
+                return Ok([Vec::new(), Vec::new()]);
+            }
             table.resize(witness.len() / eq.len(), Ef::ZERO);
             *next = w.fold_pair(s, [&eq, &scaled], log, &mut table)?;
         }
@@ -1559,6 +1588,8 @@ impl<'a, H: Backend> Committed<'a, H> {
         let storage = self.witness.storage;
         let (mut table, mut weight) = (Vec::new(), Vec::new());
         let mut lazy = None;
+        let mut projected = None;
+        let mut continuation: Option<Box<dyn Dense>> = None;
         if let Some((Functional::Tensor(terms), ..)) = direct {
             let setup = self.setup.as_ref().ok_or(Error::Params)?;
             // The point claim is the coefficient in slot zero.
@@ -1578,10 +1609,22 @@ impl<'a, H: Backend> Committed<'a, H> {
             // Staged commitments borrow their tables, so this copies none.
             let tables = [self.witness.table.clone(), setup.table.clone()];
             let timer = starkryoshka_transcript::phase("whir_lazy");
-            let state = Lazy::new(tables, st.alpha, all);
-            if state.claim() != st.claim {
-                return Err(Error::Claim);
-            }
+            projected = Block::project(self.residents(), st.alpha, &all, st.claim)?;
+            let state = if projected.is_some() {
+                Lazy {
+                    tables,
+                    alpha: st.alpha,
+                    terms: all,
+                    sums: Vec::new(),
+                    coins: Vec::new(),
+                }
+            } else {
+                let state = Lazy::new(tables, st.alpha, all);
+                if state.claim() != st.claim {
+                    return Err(Error::Claim);
+                }
+                state
+            };
             drop(timer);
             lazy = Some(state);
         } else {
@@ -1611,7 +1654,12 @@ impl<'a, H: Backend> Committed<'a, H> {
             let mut coins = [Ef::ZERO; super::MAX_BLOCK.ilog2() as usize];
             let coins = &mut coins[..p.k(i) as usize];
             // A private rank certificate reads individual weights every fold.
-            let mut block = if rank.is_none() {
+            let resuming = continuation.is_some();
+            let mut block = if let Some(session) = continuation.take() {
+                Some(Block(vec![session]))
+            } else if projected.is_some() {
+                projected.take()
+            } else if rank.is_none() {
                 Block::start(lazy.as_ref(), &table, &weight, coins.len())?
             } else {
                 None
@@ -1653,7 +1701,16 @@ impl<'a, H: Backend> Committed<'a, H> {
                     let _timer = starkryoshka_transcript::phase("whir_commit");
                     folded = device.0[0].commit(log)?;
                 }
-                device.read(lazy.as_mut(), &mut table, &mut weight, coins)?;
+                if resuming && folded.is_some() {
+                    continuation = device.0.into_iter().next();
+                } else {
+                    if resuming {
+                        let n = 1usize << (p.n() - used);
+                        table.resize(n << coins.len(), Ef::ZERO);
+                        weight.resize(table.len(), Ef::ZERO);
+                    }
+                    device.read(lazy.as_mut(), &mut table, &mut weight, coins)?;
+                }
             }
             if let Some(state) = lazy.take() {
                 let timer = starkryoshka_transcript::phase("whir_finish");
@@ -1667,7 +1724,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                     }
                     _ => None,
                 };
-                [table, weight] = state.finish(pair, &mut folded)?;
+                [table, weight] = state.finish(pair, &mut folded, &mut continuation)?;
                 drop(timer);
             }
             let mut constraints = Vec::new();
@@ -1705,7 +1762,11 @@ impl<'a, H: Backend> Committed<'a, H> {
                 next = Some(committed.tree);
                 let point = ood(&mut st.t, round(i + 1), p.n() - used, p.domain(i + 1))?;
                 let timer = starkryoshka_transcript::phase("whir_ood");
-                let answer = parallel_horner(&table, point);
+                let answer = if let Some(session) = &mut continuation {
+                    session.evaluate(point)?
+                } else {
+                    parallel_horner(&table, point)
+                };
                 drop(timer);
                 if let Some(check) = &mut rank {
                     check.ood(point);
@@ -1783,7 +1844,23 @@ impl<'a, H: Backend> Committed<'a, H> {
             st.t.absorb_fields(b"shift", round(i), &answers)?;
             let gamma = st.t.challenge_field(b"gamma", round(i))?;
             let timer = starkryoshka_transcript::phase("whir_combine");
-            combine(&mut st.claim, &mut weight, gamma, constraints);
+            combine(
+                &mut st.claim,
+                &mut weight,
+                gamma,
+                constraints,
+                continuation.as_deref_mut(),
+            )?;
+            // Return small pairs before the next block would underfill a reduction.
+            let len = 1usize << (p.n() - used);
+            if !last
+                && len <= 4096
+                && let Some(session) = continuation.take()
+            {
+                table.resize(len, Ef::ZERO);
+                weight.resize(len, Ef::ZERO);
+                session.read(Some(&mut table), &mut weight)?;
+            }
             drop(timer);
             if last {
                 // Only public data remain. Reduce the final evaluations and
@@ -1808,13 +1885,22 @@ fn parallel_horner(table: &[Ef], x: Ef) -> Ef {
     horner(&chunks, x.pow(SERIAL as u64))
 }
 
-fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, Ef)>) {
+fn combine(
+    claim: &mut Ef,
+    weight: &mut [Ef],
+    gamma: Ef,
+    constraints: Vec<(Ef, Ef)>,
+    session: Option<&mut (dyn Dense + 'static)>,
+) -> Result<()> {
     let mut power = Ef::ONE;
     let mut terms = Vec::with_capacity(constraints.len());
     for (point, value) in constraints {
         power *= gamma;
         *claim += power * value;
         terms.push((point, power));
+    }
+    if let Some(session) = session {
+        return session.combine(&terms);
     }
     weight
         .par_chunks_mut(SERIAL)
@@ -1835,6 +1921,7 @@ fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, E
                 }
             }
         });
+    Ok(())
 }
 
 fn finish<H: Backend>(
