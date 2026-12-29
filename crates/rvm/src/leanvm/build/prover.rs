@@ -1,5 +1,5 @@
 //! Build both late tables from one compilation of the base columns.
-use super::{Base, Columns, Execution, HEIGHT, Result, RvmError, SIZE, slot};
+use super::{Base, Binary, Columns, Execution, HEIGHT, Program, Result, RvmError, slot};
 use crate::leanvm::{
     Air, CANON, END, Ef, Fp, LeanVm, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
     late_terms, main_terms, parts,
@@ -20,11 +20,13 @@ fn field(value: i32) -> Fp {
 }
 fn store(table: &mut [Fp], r: usize, col: usize, v: Ef) {
     for (i, x) in v.0.into_iter().enumerate() {
-        table[slot(r, col + i)] = x;
+        table[slot(table.len() / 64, r, col + i)] = x;
     }
 }
 fn load(table: &[Fp], r: usize, col: usize) -> Ef {
-    Ef(core::array::from_fn(|i| table[slot(r, col + i)]))
+    Ef(core::array::from_fn(|i| {
+        table[slot(table.len() / 64, r, col + i)]
+    }))
 }
 
 fn pairs<const N: usize>(mut write: impl FnMut(usize, Ef), terms: [(Ef, Ef); N]) -> Result<Ef> {
@@ -40,10 +42,10 @@ fn pairs<const N: usize>(mut write: impl FnMut(usize, Ef), terms: [(Ef, Ef); N])
 }
 pub(in crate::leanvm) fn row(table: &[Fp], r: usize) -> [Ef; 84] {
     core::array::from_fn(|i| {
-        if i >= 64 && r + 1 == HEIGHT {
+        if i >= 64 && r + 1 == table.len() / 64 {
             Ef::ZERO
         } else {
-            Ef::from_base(table[slot(r + i / 64, i % 64)])
+            Ef::from_base(table[slot(table.len() / 64, r + i / 64, i % 64)])
         }
     })
 }
@@ -89,7 +91,7 @@ impl Arithmetic {
         contribution: Option<[Ef; 2]>,
         point: &Point,
     ) {
-        if fixed[slot(r, WIRE)] == Fp::ONE {
+        if fixed[slot(fixed.len() / 64, r, WIRE)] == Fp::ONE {
             self.instruction(table, r, &row(fixed, r));
             return;
         }
@@ -99,10 +101,10 @@ impl Arithmetic {
             store(table, r, 12, self.carry);
             self.value += value;
             self.carry += carry;
-            if fixed[slot(r, END)] == Fp::ONE {
+            if fixed[slot(fixed.len() / 64, r, END)] == Fp::ONE {
                 self.values.push(self.value);
                 self.powers.push(self.rho);
-                if fixed[slot(r, NODE)] == Fp::ONE {
+                if fixed[slot(fixed.len() / 64, r, NODE)] == Fp::ONE {
                     self.sum -= self.rho * (self.value + self.carry + self.carry);
                     self.rho *= point.early.rho;
                 }
@@ -110,11 +112,12 @@ impl Arithmetic {
                 self.carry = Ef::ZERO;
             }
         }
-        if fixed[slot(r, CANON)] == Fp::ONE {
-            let hi = (32..64)
-                .rev()
-                .fold(Fp::ZERO, |v, i| v * Fp::TWO + main[slot(r, i)]);
-            table[slot(r, 60)] = (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
+        if fixed[slot(fixed.len() / 64, r, CANON)] == Fp::ONE {
+            let hi = (32..64).rev().fold(Fp::ZERO, |v, i| {
+                v * Fp::TWO + main[slot(main.len() / 64, r, i)]
+            });
+            table[slot(table.len() / 64, r, 60)] =
+                (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
         }
     }
 
@@ -172,7 +175,9 @@ fn second_row(
     first: &[Fp],
     bus: &Lookup,
 ) -> Result<Ef> {
-    if fixed[slot(r, WIRE)] == Fp::ZERO && fixed[slot(r, END)] == Fp::ZERO {
+    if fixed[slot(fixed.len() / 64, r, WIRE)] == Fp::ZERO
+        && fixed[slot(fixed.len() / 64, r, END)] == Fp::ZERO
+    {
         return Ok(Ef::ZERO);
     }
     let mut native = Native;
@@ -198,7 +203,7 @@ fn second_row(
     pairs(write, terms.map(|(num, den)| (num.1, den.1)))
 }
 
-impl Execution {
+impl<T> Binary<T> {
     fn assert_quotient_alignment(&self) {
         assert_eq!(
             self.w.quotients.len(),
@@ -221,7 +226,7 @@ impl Execution {
         count: usize,
         point: &Point,
     ) -> Result<(Columns, Arithmetic)> {
-        let mut table = vec![Fp::ZERO; SIZE];
+        let mut table = vec![Fp::ZERO; fixed.len()];
         let mut sum = Ef::ZERO;
         let mut acc = Arithmetic::new(point);
         // Inversions and polynomial evaluations are independent. Keep the dependencies,
@@ -242,7 +247,7 @@ impl Execution {
                 }
                 store(&mut table, r, 0, sum);
                 sum += step;
-                if fixed[slot(r, WIRE)] == Fp::ZERO {
+                if fixed[slot(fixed.len() / 64, r, WIRE)] == Fp::ZERO {
                     for (i, v) in fractions.into_iter().enumerate() {
                         store(&mut table, r, 15 + 3 * i, v);
                     }
@@ -262,7 +267,7 @@ impl Execution {
         first: &[Fp],
         bus: &Lookup,
     ) -> Result<Columns> {
-        let mut table = vec![Fp::ZERO; SIZE];
+        let mut table = vec![Fp::ZERO; base[0].len()];
         let mut sum = Ef::ZERO;
         for start in (0..count).step_by(8192) {
             let batch = (start..count.min(start + 8192))
@@ -286,6 +291,8 @@ impl Execution {
         }
         Ok(table)
     }
+}
+impl Execution {
     /// Evaluate the actual AIR at every committed row, including both
     /// lookup endpoints, before spending time on polynomial commitments.
     ///
@@ -305,7 +312,7 @@ impl Execution {
     }
 }
 
-impl Prover for Execution {
+impl<T: Program> Prover for Binary<T> {
     fn cell_count(&self) -> Option<usize> {
         Some(self.w.cells.len())
     }

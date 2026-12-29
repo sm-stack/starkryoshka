@@ -73,6 +73,7 @@ struct Graph {
     sponge: Vec<[Fp; 16]>,
     digests: Vec<OuterDigest>,
     messages: Vec<Message>,
+    tags: Vec<(usize, u64, u64)>,
     draws: Vec<(usize, usize)>,
     skipped: bool,
     queries: Vec<(Id, usize, usize)>,
@@ -225,6 +226,10 @@ pub enum Message {
     Nonce(Id),
 }
 
+// Tagged duplexes reset capacity without emitting a permutation.
+pub(crate) fn tagged(domain: u64, header: u64) {
+    record((), |g| g.tags.push((g.messages.len(), domain, header)));
+}
 pub(crate) fn permutation(state: [Fp; 16], pending: Option<&[E]>, nonce: Option<E>) {
     record((), |g| {
         g.sponge.push(state);
@@ -300,6 +305,7 @@ pub struct Witness {
     pub sponge: Vec<[Fp; 16]>,
     pub digests: Vec<OuterDigest>,
     pub messages: Vec<Message>,
+    pub tags: Vec<(usize, u64, u64)>,
     pub draws: Vec<(usize, usize)>,
     pub queries: Vec<(Id, usize, usize)>,
     pub keccak: Vec<[u64; 25]>,
@@ -460,6 +466,7 @@ impl Graph {
         Witness {
             digests: self.digests,
             messages: self.messages,
+            tags: self.tags,
             draws: self.draws,
             queries: self.queries,
             cells: compiler.cells,

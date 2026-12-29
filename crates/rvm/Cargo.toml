@@ -9,6 +9,7 @@ default = []
 alloc = ["starkryoshka-whir/alloc"]
 std = ["alloc", "starkryoshka-field/std", "starkryoshka-whir/std"]
 test-vectors = ["starkryoshka-leanvm-verifier?/test-vectors"]
+leanpcs = ["leanvm", "dep:starkryoshka-membership", "starkryoshka-leanpcs/witness"]
 leanvm = ["prover", "dep:starkryoshka-leanvm-verifier"]
 prover = [
     "std",
@@ -18,6 +19,8 @@ prover = [
 ]
 
 [dependencies]
+starkryoshka-leanpcs = { path = "../leanpcs" }
+starkryoshka-membership = { path = "../membership", optional = true, features = ["witness"] }
 starkryoshka-leanvm-verifier = { workspace = true, optional = true, features = ["witness"] }
 rayon = { version = "1.12", optional = true }
 starkryoshka-adapter-common.workspace = true
@@ -27,6 +30,7 @@ starkryoshka-transcript.workspace = true
 starkryoshka-whir.workspace = true
 
 [dev-dependencies]
+starkryoshka-membership = { path = "../membership", features = ["prover"] }
 starkryoshka-merkle = { workspace = true, features = ["metrics"] }
 starkryoshka-transcript = { workspace = true, features = ["metrics"] }
 

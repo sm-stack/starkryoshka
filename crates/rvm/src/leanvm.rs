@@ -22,7 +22,7 @@ use starkryoshka_field::Ef;
 use starkryoshka_field::Fp;
 
 #[cfg(feature = "leanvm")]
-mod build;
+pub(crate) mod build;
 #[cfg(feature = "leanvm")]
 pub use build::Execution;
 #[cfg(all(feature = "leanvm", feature = "test-vectors", test))]
@@ -37,10 +37,10 @@ pub struct LeanVm;
 // 32..40 hold instruction parameters, 40..64 selectors. Arithmetic and
 // wiring instructions reuse unused ports for node and edge metadata.
 const BITS: usize = 40;
-const SOURCE: usize = 41;
-const NODE: usize = 42;
-const RANGE: usize = 43;
-const WIRE: usize = 44;
+pub(crate) const SOURCE: usize = 41;
+pub(crate) const NODE: usize = 42;
+pub(crate) const RANGE: usize = 43;
+pub(crate) const WIRE: usize = 44;
 const ADVANCE: usize = 45;
 const END: usize = 46;
 const START: usize = 47;
@@ -56,7 +56,7 @@ const WORK: usize = 58;
 const PACK: usize = 59;
 const ADD: usize = 60;
 const ROUTE: usize = 61;
-const PUBLIC: usize = 62;
+pub(crate) const PUBLIC: usize = 62;
 const FIRST: usize = 63;
 const WEIGHT: u64 = 1 << 22;
 const BIAS: u64 = 4096;
@@ -464,47 +464,54 @@ impl Air for LeanVm {
         b"CaseA/v2/18,69915,54276,20476,47896,1444,3662,4/xmss4/sphincs1/da1/bc23/56,32,23,18/66,38,26,21/work17/no-retries/24x4"
     }
     fn evaluate<A: Arith>(&self, a: &mut A, row: &Openings<A::V>, r: &Relation<A::V>) -> A::V {
-        let perm = permutation_rows(
-            a,
-            &row[1],
-            [row[0][P2], row[0][P2 + 1], row[0][P2 + 2]],
-            r.alpha,
-        );
-        let context = RefCell::new(a);
-        let x = |v| X(&context, v);
-        let [f, m, l, t] = row.map(|row| row.map(x));
-        let p = &r.point;
-        let alpha = x(r.alpha);
-        let early = &p.early.bus;
-        let main = main_terms(
-            &f,
-            &m,
-            x(early.powers[1]),
-            x(early.powers[192]),
-            x(early.gamma),
-        );
-        let first = bus(alpha, main, &l, 15, alpha.k(1) - f[WIRE], f[FIRST]);
-        let [output, carry] = parts(&f, &m, x(p.z), x(p.w));
-        let node = Node {
-            output: output + X::triple(&l[9..]),
-            carry: carry + X::triple(&l[12..]),
-            weight: X::triple(&l[6..]),
-        };
-        let late = late_terms(
-            &f,
-            &l,
-            &node,
-            x(r.bus.powers[1]),
-            x(r.bus.powers[192]),
-            x(r.bus.gamma),
-        );
-        let second = bus(alpha, late, &t, 3, alpha.k(1), f[FIRST]);
-        let arithmetic = arithmetic(alpha, &f, &l, &node, x(p.early.rho), x(p.quotient));
-        let local = chips(alpha, &f, &m, &l, r.public.map(x));
-        let stride = alpha.pow2(7);
-        [arithmetic, second, first, x(perm)]
-            .into_iter()
-            .fold(local, |total, v| stride.mul_add(total, v))
-            .1
+        binary_verifier_evaluate(a, row, r)
     }
+}
+pub(crate) fn binary_verifier_evaluate<A: Arith>(
+    a: &mut A,
+    row: &Openings<A::V>,
+    r: &Relation<A::V>,
+) -> A::V {
+    let perm = permutation_rows(
+        a,
+        &row[1],
+        [row[0][P2], row[0][P2 + 1], row[0][P2 + 2]],
+        r.alpha,
+    );
+    let context = RefCell::new(a);
+    let x = |v| X(&context, v);
+    let [f, m, l, t] = row.map(|row| row.map(x));
+    let p = &r.point;
+    let alpha = x(r.alpha);
+    let early = &p.early.bus;
+    let main = main_terms(
+        &f,
+        &m,
+        x(early.powers[1]),
+        x(early.powers[192]),
+        x(early.gamma),
+    );
+    let first = bus(alpha, main, &l, 15, alpha.k(1) - f[WIRE], f[FIRST]);
+    let [output, carry] = parts(&f, &m, x(p.z), x(p.w));
+    let node = Node {
+        output: output + X::triple(&l[9..]),
+        carry: carry + X::triple(&l[12..]),
+        weight: X::triple(&l[6..]),
+    };
+    let late = late_terms(
+        &f,
+        &l,
+        &node,
+        x(r.bus.powers[1]),
+        x(r.bus.powers[192]),
+        x(r.bus.gamma),
+    );
+    let second = bus(alpha, late, &t, 3, alpha.k(1), f[FIRST]);
+    let arithmetic = arithmetic(alpha, &f, &l, &node, x(p.early.rho), x(p.quotient));
+    let local = chips(alpha, &f, &m, &l, r.public.map(x));
+    let stride = alpha.pow2(7);
+    [arithmetic, second, first, x(perm)]
+        .into_iter()
+        .fold(local, |total, v| stride.mul_add(total, v))
+        .1
 }

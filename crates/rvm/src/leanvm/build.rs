@@ -15,24 +15,23 @@ use starkryoshka_leanvm_verifier::{
     witness::{self, Input, Witness, lift},
 };
 use starkryoshka_transcript::poseidon2::Digest;
-mod hashes;
+pub(crate) mod hashes;
 pub(super) mod prover;
 
 pub(super) const HEIGHT: usize = 1 << (super::N25.log_degree - 6);
-const SIZE: usize = 64 * HEIGHT;
 
 type Columns = Vec<Fp>;
-type Base = [alloc::sync::Arc<Columns>; 2];
+pub(crate) type Base = [alloc::sync::Arc<Columns>; 2];
 
 /// Index in the first lookup bus. Zero is reserved for the carry range.
 /// The address is the emitting row and slot plus one.
 #[derive(Copy, Clone)]
-struct Port {
+pub(crate) struct Port {
     address: usize,
-    value: Fp,
+    pub(crate) value: Fp,
 }
 type Bytes = [Port; 8];
-type Hash = [Port; 4];
+pub(crate) type Hash = [Port; 4];
 impl Port {
     const ZERO: Self = Self {
         address: 0,
@@ -43,64 +42,66 @@ impl Port {
     }
 }
 
-struct Builder {
+pub(crate) struct Builder {
+    height: usize,
     fixed: Columns,
     main: Columns,
     next: usize,
-    zero: Port,
+    pub(crate) zero: Port,
     counts: Vec<usize>,
 }
 fn fp(x: usize) -> Fp {
     Fp::from_u64(x as u64)
 }
-fn slot(row: usize, col: usize) -> usize {
-    col * HEIGHT + row
+fn slot(height: usize, row: usize, col: usize) -> usize {
+    col * height + row
 }
 fn bit(x: u64, i: usize) -> Fp {
     Fp::from_u64((x >> i) & 1)
 }
 impl Builder {
-    fn new() -> Self {
+    pub(crate) fn new(height: usize) -> Self {
         Self {
-            fixed: vec![Fp::ZERO; SIZE],
-            main: vec![Fp::ZERO; SIZE],
+            height,
+            fixed: vec![Fp::ZERO; 64 * height],
+            main: vec![Fp::ZERO; 64 * height],
             next: 0,
             zero: Port::ZERO,
             counts: vec![0; lift::RANGE],
         }
     }
-    fn row(&mut self, op: usize) -> usize {
+    pub(crate) fn row(&mut self, op: usize) -> usize {
         let row = self.next;
-        assert!(row < HEIGHT);
+        assert!(row < self.height);
         self.next += 1;
         self.flag(row, op);
         row
     }
-    fn flag(&mut self, row: usize, col: usize) {
-        self.fixed[slot(row, col)] = Fp::ONE;
+    pub(crate) fn flag(&mut self, row: usize, col: usize) {
+        self.fixed[slot(self.height, row, col)] = Fp::ONE;
     }
     fn bits(&mut self, row: usize, col: usize, value: u8) {
         for i in 0..8 {
-            self.main[slot(row, col + i)] = bit(u64::from(value), i);
+            self.main[slot(self.height, row, col + i)] = bit(u64::from(value), i);
         }
     }
     fn write(&mut self, row: usize, col: usize, value: Fp) -> Port {
         let address = 16 * row + col + 1;
-        self.fixed[slot(row, col)] = fp(address);
+        self.fixed[slot(self.height, row, col)] = fp(address);
         Port { address, value }
     }
     fn read(&mut self, row: usize, col: usize, p: Port) {
         let src = p.address - 1;
-        self.fixed[slot(src / 16, 16 + src % 16)] -= Fp::ONE;
-        self.fixed[slot(row, col)] = fp(p.address);
+        self.fixed[slot(self.height, src / 16, 16 + src % 16)] -= Fp::ONE;
+        self.fixed[slot(self.height, row, col)] = fp(p.address);
         self.flag(row, 16 + col);
     }
-    fn get(&mut self, row: usize, col: usize, p: Port) {
+    pub(crate) fn get(&mut self, row: usize, col: usize, p: Port) {
         self.read(row, col, p);
-        self.main[slot(row, col)] = p.value;
+        self.main[slot(self.height, row, col)] = p.value;
     }
     fn put(&mut self, row: usize, col: usize, v: Fp) -> Port {
-        self.main[slot(row, col)] = v;
+        self.main[slot(self.height, row, col)] = v;
         self.write(row, col, v)
     }
     fn take_byte(&mut self, row: usize, col: usize, p: Port) {
@@ -111,20 +112,20 @@ impl Builder {
         self.bits(row, 8 * col, x);
         self.write(row, col, Fp::from_u64(u64::from(x)))
     }
-    fn constants<const N: usize>(&mut self, values: [Fp; N]) -> [Port; N] {
+    pub(crate) fn constants<const N: usize>(&mut self, values: [Fp; N]) -> [Port; N] {
         let mut row = 0;
         core::array::from_fn(|i| {
             if i % 8 == 0 {
                 row = self.row(FIXED);
             }
-            self.fixed[slot(row, 32 + i % 8)] = values[i];
+            self.fixed[slot(self.height, row, 32 + i % 8)] = values[i];
             self.put(row, i % 8, values[i])
         })
     }
-    fn constant(&mut self, x: u64) -> Port {
+    pub(crate) fn constant(&mut self, x: u64) -> Port {
         self.constants([Fp::from_u64(x)])[0]
     }
-    fn literal<const N: usize>(&mut self, x: [u8; N]) -> [Port; N] {
+    pub(crate) fn literal<const N: usize>(&mut self, x: [u8; N]) -> [Port; N] {
         self.constants(x.map(|b| fp(usize::from(b))))
     }
     fn private(&mut self, bytes: &[u8]) -> Vec<Port> {
@@ -137,7 +138,7 @@ impl Builder {
         }
         out
     }
-    fn same(&mut self, x: &[Port], y: &[Port]) {
+    pub(crate) fn same(&mut self, x: &[Port], y: &[Port]) {
         assert_eq!(x.len(), y.len());
         for (left, right) in x.chunks(4).zip(y.chunks(4)) {
             let r = self.row(ADD);
@@ -148,7 +149,7 @@ impl Builder {
             }
         }
     }
-    fn sources(&mut self, w: &Witness) -> Vec<Vec<Port>> {
+    pub(crate) fn sources(&mut self, w: &Witness) -> Vec<Vec<Port>> {
         let mut fan = vec![0; w.cells.len()];
         let mut uses: Vec<_> = w.cells.iter().map(|v| v.uses).collect();
         for wire in &w.wires {
@@ -168,12 +169,12 @@ impl Builder {
                     self.flag(r, 32 + j);
                     for k in 0..24 {
                         let i = 24 * j + k;
-                        self.main[slot(r, k)] = bit(c.word[i / 64], i % 64);
+                        self.main[slot(self.height, r, k)] = bit(c.word[i / 64], i % 64);
                         let v = usize::try_from(
                             i32::from(chunk.get(k).copied().unwrap_or(0)) + lift::BIAS,
                         )
                         .unwrap_or_default();
-                        self.main[slot(r, 24 + k)] = fp(v);
+                        self.main[slot(self.height, r, 24 + k)] = fp(v);
                         self.counts[v] += 1;
                     }
                 }
@@ -191,9 +192,9 @@ impl Builder {
             let end = self.next - 1;
             self.flag(start, START);
             self.flag(end, END);
-            self.fixed[slot(end, 12)] = fp(id + 1);
-            self.fixed[slot(end, 13)] = fp(uses[id]);
-            self.fixed[slot(end, 14)] = fp(fan[id]);
+            self.fixed[slot(self.height, end, 12)] = fp(id + 1);
+            self.fixed[slot(self.height, end, 13)] = fp(uses[id]);
+            self.fixed[slot(self.height, end, 14)] = fp(fan[id]);
         }
         self.flag(0, FIRST);
         for i in 0..self.next - 1 {
@@ -201,7 +202,7 @@ impl Builder {
         }
         sources
     }
-    fn edges(&mut self, w: &Witness) {
+    pub(crate) fn edges(&mut self, w: &Witness) {
         for group in w.wires.chunks(4) {
             let r = self.row(WIRE);
             for (j, edge) in group.iter().enumerate() {
@@ -212,7 +213,7 @@ impl Builder {
                 {
                     if let Some(id) = id {
                         let i = 3 * j + k;
-                        self.fixed[slot(r, i)] = fp(id + 1)
+                        self.fixed[slot(self.height, r, i)] = fp(id + 1)
                             + if k == 2 {
                                 Fp::from_u64(WEIGHT)
                             } else {
@@ -228,18 +229,18 @@ impl Builder {
             for (j, &(x, y)) in group.iter().enumerate() {
                 self.flag(r, 36 + j);
                 for (k, id) in [x, y].into_iter().enumerate() {
-                    self.fixed[slot(r, 3 * j + k)] = fp(id + 1);
+                    self.fixed[slot(self.height, r, 3 * j + k)] = fp(id + 1);
                     self.flag(r, 16 + 3 * j + k);
                 }
             }
         }
         for i in 0..lift::RANGE {
             let r = self.row(RANGE);
-            self.fixed[slot(r, 32)] = fp(i);
-            self.main[slot(r, 0)] = fp(self.counts[i]);
+            self.fixed[slot(self.height, r, 32)] = fp(i);
+            self.main[slot(self.height, r, 0)] = fp(self.counts[i]);
         }
     }
-    fn poseidon(&mut self, input: [Port; 16]) -> [Port; 16] {
+    pub(crate) fn poseidon(&mut self, input: [Port; 16]) -> [Port; 16] {
         let start = self.row(P2);
         self.row(P2 + 1);
         self.row(P2 + 2);
@@ -247,9 +248,15 @@ impl Builder {
             self.read(start, i, p);
         }
         permutation(&input.map(|p| p.value), None, |row, col, v| {
-            self.main[slot(start + row, col)] = v;
+            self.main[slot(self.height, start + row, col)] = v;
         });
-        core::array::from_fn(|i| self.write(start + 2, i, self.main[slot(start + 2, 36 + i)]))
+        core::array::from_fn(|i| {
+            self.write(
+                start + 2,
+                i,
+                self.main[slot(self.height, start + 2, 36 + i)],
+            )
+        })
     }
     fn feed(&mut self, input: &[Port], output: &[Port]) -> Hash {
         let r = self.row(ADD);
@@ -259,7 +266,7 @@ impl Builder {
             self.put(r, 8 + i, input[i].value + output[i].value)
         })
     }
-    fn pack(&mut self, bytes: &[Port]) -> Vec<Port> {
+    pub(crate) fn pack(&mut self, bytes: &[Port]) -> Vec<Port> {
         let mut out = Vec::new();
         for chunk in bytes.chunks(12) {
             let r = self.row(PACK);
@@ -275,7 +282,7 @@ impl Builder {
         }
         out
     }
-    fn canonical(
+    pub(crate) fn canonical(
         &mut self,
         value: Fp,
         input: Option<Port>,
@@ -303,15 +310,37 @@ impl Builder {
 }
 
 /// The complete arithmetic graph and ordered hash operations of one
-/// execution with the two-claim guest opening.
-pub struct Execution {
-    pub(super) w: Witness,
+/// binary verifier execution.
+pub struct Binary<T> {
+    pub(crate) w: Witness,
+    pub(crate) app: T,
+    /// Public statement digest.
+    pub pvh: [u8; 32],
+}
+pub(crate) trait Program: Sized {
+    fn compile(exec: &Binary<Self>) -> Result<(Base, usize)>;
+}
+impl<T> Binary<T> {
+    pub(crate) fn compile(&self) -> Result<(Base, usize)>
+    where
+        T: Program,
+    {
+        T::compile(self)
+    }
+}
+impl Builder {
+    pub(crate) fn finish(self) -> (Base, usize) {
+        ([self.fixed.into(), self.main.into()], self.next)
+    }
+}
+/// Fixed guest parameters and aggregate claims.
+pub struct GuestInput {
     root: Digest,
     iv: [u8; 32],
     claims: AggregateClaims,
-    /// The raw Keccak statement digest consumed by the registered guest.
-    pub pvh: [u8; 32],
 }
+/// Compiled leanVM aggregate and guest opening.
+pub type Execution = Binary<GuestInput>;
 impl Execution {
     /// Parse an aggregate and generate the leanVM witness.
     ///
@@ -358,20 +387,24 @@ impl Execution {
         let pvh = statement_digest(&iv, claims, &parsed.deferred);
         Ok(Self {
             w,
-            root,
-            iv,
-            claims: claims.clone(),
+            app: GuestInput {
+                root,
+                iv,
+                claims: claims.clone(),
+            },
             pvh,
         })
     }
-    pub(super) fn compile(&self) -> Result<(Base, usize)> {
-        let mut b = Builder::new();
-        let sources = b.sources(&self.w);
-        b.edges(&self.w);
+}
+impl Program for GuestInput {
+    fn compile(exec: &Execution) -> Result<(Base, usize)> {
+        let mut b = Builder::new(HEIGHT);
+        let sources = b.sources(&exec.w);
+        b.edges(&exec.w);
         b.zero = b.constant(0);
         let mut scalar = 0;
         for (id, bytes) in sources.iter().enumerate() {
-            let cell = &self.w.cells[id];
+            let cell = &exec.w.cells[id];
             let literal = match cell.input {
                 Some(Input::Scalar) => {
                     scalar += 1;
@@ -387,7 +420,7 @@ impl Execution {
                 }
             }
         }
-        b.hashes(self, &sources)?;
-        Ok(([b.fixed.into(), b.main.into()], b.next))
+        b.hashes(exec, &sources)?;
+        Ok(b.finish())
     }
 }

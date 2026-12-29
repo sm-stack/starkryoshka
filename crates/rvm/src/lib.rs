@@ -29,6 +29,7 @@ pub mod fixed;
 pub mod gadgets;
 pub mod gkr;
 pub mod layout;
+pub mod leanpcs;
 pub mod leanvm;
 #[cfg(feature = "prover")]
 pub mod poly;

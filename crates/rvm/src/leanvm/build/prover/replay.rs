@@ -188,7 +188,9 @@ impl Replay {
                 let table = if i == 2 { &mut self.two } else { &mut self.one };
                 for (limb, offset) in delta[i].0.into_iter().enumerate() {
                     if offset != Fp::ZERO {
-                        for v in &mut table[slot(start, col + limb)..=slot(r, col + limb)] {
+                        for v in &mut table
+                            [slot(HEIGHT, start, col + limb)..=slot(HEIGHT, r, col + limb)]
+                        {
                             *v += offset;
                         }
                     }

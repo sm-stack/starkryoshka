@@ -13,7 +13,12 @@ type State = [Bytes; 25];
 impl Builder {
     // Rotate two pairs of adjacent bytes. The mask on the first output
     // also implements the last short query chunk.
-    fn rotate(&mut self, pairs: [[Port; 2]; 2], shift: usize, width: usize) -> [Port; 2] {
+    pub(crate) fn rotate(
+        &mut self,
+        pairs: [[Port; 2]; 2],
+        shift: usize,
+        width: usize,
+    ) -> [Port; 2] {
         let row = self.row(ROTATE);
         self.flag(row, BITS);
         self.flag(row, 32 + shift);
@@ -97,7 +102,8 @@ impl Builder {
                         let constant = rc.to_le_bytes()[k];
                         v ^= constant;
                         for h in 0..8 {
-                            self.fixed[slot(row, 32 + h)] = bit(u64::from(constant), h);
+                            self.fixed[slot(self.height, row, 32 + h)] =
+                                bit(u64::from(constant), h);
                         }
                     }
                     out[index][k] = self.give_byte(row, 4 * j + 3, v);
@@ -140,11 +146,11 @@ impl Builder {
             self.take_byte(row, 0, x);
             self.take_byte(row, 1, y);
             self.read(row, 8, carry);
-            self.main[slot(row, 40)] = carry.value;
+            self.main[slot(self.height, row, 40)] = carry.value;
             let mut borrow = carry.byte();
             let mut diff = 0;
             for i in 0..8 {
-                self.main[slot(row, 24 + i)] = fp(usize::from(borrow));
+                self.main[slot(self.height, row, 24 + i)] = fp(usize::from(borrow));
                 let u = (x.byte() >> i) & 1;
                 let v = ((y.byte() >> i) & 1) + borrow;
                 borrow = u8::from(u < v);
@@ -152,8 +158,8 @@ impl Builder {
             }
             self.bits(row, 16, diff);
             let value = fp(usize::from(borrow));
-            self.main[slot(row, 32)] = value;
-            self.main[slot(row, 41)] = value;
+            self.main[slot(self.height, row, 32)] = value;
+            self.main[slot(self.height, row, 41)] = value;
             carry = self.write(row, 9, value);
         }
         let one = self.constant(1);
@@ -184,15 +190,15 @@ impl Builder {
         state[12] = self.constant(0x4c45_414e_0000_0003);
         self.poseidon(state)
     }
-    fn draw(&mut self, value: Port) -> [Port; 4] {
+    pub(crate) fn draw(&mut self, value: Port) -> [Port; 4] {
         let (_, bytes) = self.canonical(value.value, Some(value), true, false);
         core::array::from_fn(|i| bytes[i])
     }
     fn statement(&mut self, exec: &Execution, sources: &[Vec<Port>]) -> Result<[Port; 32]> {
-        let mut data = self.literal(exec.iv).to_vec();
-        data.extend(self.list(&exec.claims.lean_xmss));
-        data.extend(self.list(&exec.claims.lean_sphincs));
-        let root = exec.claims.da_commitment.ok_or(RvmError::Statement)?;
+        let mut data = self.literal(exec.app.iv).to_vec();
+        data.extend(self.list(&exec.app.claims.lean_xmss));
+        data.extend(self.list(&exec.app.claims.lean_sphincs));
+        let root = exec.app.claims.da_commitment.ok_or(RvmError::Statement)?;
         let mut pair = self.private(&root);
         let da = self.seed(vm::keccak_hash(b"leanDA/rs-membership/v1").0, &pair);
         for &lane in &da[..6] {
@@ -240,7 +246,7 @@ impl Builder {
         }
         for (j, &root) in w.digests[..4]
             .iter()
-            .chain([&exec.root])
+            .chain([&exec.app.root])
             .chain(&w.digests[4..])
             .enumerate()
         {
@@ -253,7 +259,7 @@ impl Builder {
                 hash[i] = cell;
             }
             if j == 4 {
-                let fixed = self.constants(exec.root);
+                let fixed = self.constants(exec.app.root);
                 self.same(&hash, &fixed);
             }
             roots.push(hash);
@@ -266,7 +272,7 @@ impl Builder {
         let mut halves = halves.into_iter();
         let mut states = vec![[self.zero; 16]];
         let mut domain = b"starkryoshka/leanvm/bytecode/v2".to_vec();
-        domain.extend(exec.iv);
+        domain.extend(exec.app.iv);
         let mut start = 0;
         let one = self.constant(1);
         let nonce = self.constant(4);
@@ -277,7 +283,7 @@ impl Builder {
                 Message::Start => {
                     start += 1;
                     if start == 1 {
-                        self.seed(exec.iv, digest)
+                        self.seed(exec.app.iv, digest)
                     } else {
                         self.seed(vm::keccak_hash(&domain).0, &[self.zero; 32])
                     }
@@ -323,7 +329,7 @@ impl Builder {
         }
         Ok(roots)
     }
-    fn query(&mut self, sample: &[Port], offset: usize, depth: usize, word: &[Port]) {
+    pub(crate) fn query(&mut self, sample: &[Port], offset: usize, depth: usize, word: &[Port]) {
         let mut bytes = Vec::new();
         for i in (0..depth).step_by(8) {
             let start = offset + i;
@@ -339,7 +345,13 @@ impl Builder {
         bytes.resize(8, self.zero);
         self.same(&bytes, word);
     }
-    fn merkle(&mut self, leaf: &[Port], index: &[Port], path: &witness::Path, root: &Hash) {
+    pub(crate) fn merkle(
+        &mut self,
+        leaf: &[Port],
+        index: &[Port],
+        path: &witness::Path,
+        root: &Hash,
+    ) {
         let mut state = [self.zero; 16];
         state[12] = self.constant(0x4c45_414e_0000_0001);
         state[13] = self.constant(path.words.len() as u64);
@@ -414,7 +426,7 @@ impl Builder {
     }
 }
 
-fn inputs<'a>(
+pub(crate) fn inputs<'a>(
     w: &'a Witness,
     bytes: &'a [Vec<Port>],
     kind: Input,

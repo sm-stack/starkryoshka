@@ -307,6 +307,8 @@ pub const DOMAIN_MEMBERSHIP: u64 = 0x4c45_414e_0000_0005;
 impl Sponge {
     /// Fixed-length application transcripts start with their own capacity tag.
     pub fn tagged(tag: u64, header: u64) -> Self {
+        #[cfg(feature = "witness")]
+        crate::witness::tagged(tag, header);
         let mut state = [Fp::ZERO; WIDTH];
         state[RATE] = Fp::from_u64(tag);
         state[RATE + 1] = Fp::from_u64(header);
