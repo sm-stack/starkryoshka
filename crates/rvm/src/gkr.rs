@@ -242,24 +242,39 @@ mod prover {
             let mut claim = s.claim;
             for j in 0..2 * i {
                 let eq = eq_table(&s.point[j + 1..2 * i]);
+                // For large honest layers, recover sample zero from the
+                // incoming claim. Keep all five samples for rho=1, small
+                // layers and the deliberately dishonest test prover.
+                let rho = s.point[j];
+                let inverse = if honest && eq.len() >= SERIAL {
+                    (Ef::ONE - rho).inv()
+                } else {
+                    None
+                };
+                let first = usize::from(inverse.is_some());
                 let mut values = (table.par_chunks_exact(2))
                     .zip(&eq)
                     .with_min_len(SERIAL)
                     .map(|(pair, &w)| {
                         let step: [Ef; VALUES] = core::array::from_fn(|k| pair[1][k] - pair[0][k]);
-                        let mut at = pair[0];
-                        [(); DEGREE + 1].map(|()| {
+                        let mut at = pair[first];
+                        let mut samples = [Ef::ZERO; DEGREE + 1];
+                        for value in &mut samples[first..] {
                             let [n, d] = combine(&at);
-                            for (x, &d) in at.iter_mut().zip(&step) {
-                                *x += d;
+                            *value = w * (n + s.lambda * d);
+                            for (x, &delta) in at.iter_mut().zip(&step) {
+                                *x += delta;
                             }
-                            w * (n + s.lambda * d)
-                        })
+                        }
+                        samples
                     })
                     .reduce(
                         || [Ef::ZERO; DEGREE + 1],
                         |a, b| core::array::from_fn(|k| a[k] + b[k]),
                     );
+                if let Some(inv) = inverse {
+                    values[0] = (claim - rho * values[1]) * inv;
+                }
                 interpolate(&mut values).ok_or(RvmError::Statement)?;
                 let message: [Ef; DEGREE] = core::array::from_fn(|k| values[k + 1]);
                 send(out, &message);

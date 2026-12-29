@@ -4,7 +4,7 @@ use crate::{
     Vadcop,
     air::{BASE, CONST, CUBIC, FIRST, PERM, PORTS, PUBLIC, SELECT, permutation},
 };
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::{
     RvmError,
@@ -204,8 +204,8 @@ impl Builder {
             }
         }
         Ok(Execution {
-            fixed,
-            main,
+            fixed: fixed.into(),
+            main: main.into(),
             rom,
             counts,
             hash: encode(hash.map(|w| self.values[w])),
@@ -215,8 +215,8 @@ impl Builder {
 
 /// A complete, fixed-schedule trace for one `ZisK` ROM.
 pub struct Execution {
-    fixed: Vec<Fp>,
-    main: Vec<Fp>,
+    fixed: Arc<Vec<Fp>>,
+    main: Arc<Vec<Fp>>,
     rom: [u64; 4],
     counts: [usize; 9],
     hash: [u8; 32],
@@ -262,11 +262,22 @@ impl Execution {
     /// # Errors
     /// Rejects inconsistent wiring or a failed registration.
     pub fn checked_registration(&self) -> Result<late::Key, RvmError> {
+        self.checked_registration_with_fixed().map(|(key, _)| key)
+    }
+
+    /// Retain the independently compiled wiring commitment for proving.
+    ///
+    /// # Errors
+    /// Rejects inconsistent wiring or a failed registration.
+    pub fn checked_registration_with_fixed(
+        &self,
+    ) -> Result<(late::Key, late::FixedCommitment), RvmError> {
         let blank = Self::blank(self.rom)?;
         if blank.fixed != self.fixed {
             return Err(RvmError::Statement);
         }
-        blank.key()
+        let fixed = late::FixedCommitment::new(&Vadcop, blank.fixed)?;
+        Ok((self.key_with(fixed.commitment()), fixed))
     }
 
     /// Commit this trace's fixed columns for comparison with registration.
@@ -274,11 +285,15 @@ impl Execution {
     /// # Errors
     /// Rejects a failed commitment.
     pub fn key(&self) -> Result<late::Key, RvmError> {
-        Ok(late::Key {
+        Ok(self.key_with(late::fixed_commitment(&Vadcop, &self.fixed)?))
+    }
+
+    fn key_with(&self, fixed: late::Commitment) -> late::Key {
+        late::Key {
             bytecode: self.rom.map(Fp::from_u64),
             iv: encode(VADCOP_FINAL_VK_POSEIDON2.map(Fp::from_u64)),
-            fixed: late::fixed_commitment(&Vadcop, &self.fixed)?,
-        })
+            fixed,
+        }
     }
     /// Digest of the 64 checked output words.
     #[must_use]
@@ -295,7 +310,7 @@ impl Execution {
 impl Prover for Execution {
     fn base(&self) -> Result<late::BaseTables, RvmError> {
         Ok(late::BaseTables {
-            columns: [self.fixed.clone().into(), self.main.clone().into()],
+            columns: [self.fixed.clone(), self.main.clone()],
             rows: self.counts.iter().sum(),
         })
     }
@@ -306,19 +321,28 @@ impl Prover for Execution {
     fn first(&self, _: &late::BaseTables, point: &Point) -> Result<Vec<Fp>, RvmError> {
         let bus = &point.early.bus;
         let (table, sum) = starkryoshka_rvm::witness::lookup_table(HEIGHT, |i, row| {
-            let mut sum = Ef::ZERO;
-            for j in 0..PORTS / 2 {
-                let mut v = Ef::ZERO;
-                for k in [2 * j, 2 * j + 1] {
-                    let at = k * HEIGHT + i;
-                    let count = self.fixed[at + PORTS * HEIGHT];
-                    if count != Fp::ZERO {
-                        let pole = bus.gamma
-                            + bus.powers[1] * self.main[at]
-                            + bus.powers[2] * self.fixed[at];
-                        v += pole.inv().ok_or(RvmError::Relation)? * count;
-                    }
+            // One inversion per active row. Omit zero-count ports even
+            // when their unused pole vanishes, just as in the scalar sum.
+            let mut den = [Ef::ZERO; PORTS];
+            let mut ports = [0; PORTS];
+            let mut n = 0;
+            for k in 0..PORTS {
+                let at = k * HEIGHT + i;
+                if self.fixed[at + PORTS * HEIGHT] != Fp::ZERO {
+                    den[n] =
+                        bus.gamma + bus.powers[1] * self.main[at] + bus.powers[2] * self.fixed[at];
+                    ports[n] = k;
+                    n += 1;
                 }
+            }
+            Ef::batch_inv_in_place(&mut den[..n], &mut [Ef::ZERO; PORTS][..n])
+                .map_err(|_| RvmError::Relation)?;
+            let mut pairs = [Ef::ZERO; PORTS / 2];
+            for (&k, &inverse) in ports.iter().zip(&den).take(n) {
+                pairs[k / 2] += inverse * self.fixed[(k + PORTS) * HEIGHT + i];
+            }
+            let mut sum = Ef::ZERO;
+            for (j, v) in pairs.into_iter().enumerate() {
                 sum += v;
                 row[3 + 3 * j..6 + 3 * j].copy_from_slice(&v.0);
             }

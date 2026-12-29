@@ -159,15 +159,15 @@ impl Run<'_> {
                     ROM,
                     include_bytes!("../../../zisk-verifier/fixtures/poseidon2_leaf.bin"),
                 )?;
-                let key = exec.checked_registration()?;
+                let (key, fixed) = exec.checked_registration_with_fixed()?;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Zisk,
                     program_vkey: key.vk(&Vadcop)?,
                     public_values_hash: exec.hash(),
                 };
                 self.record("registration", None, None)?;
-                let proof = late::prove(&Vadcop, &key, public, &exec)?;
-                drop(exec);
+                let proof = late::prove_with_fixed(&Vadcop, &key, public, &exec, &fixed)?;
+                drop((exec, fixed));
                 self.finish(&Vadcop, key, public, proof)
             }
             "sp1" => {
@@ -231,39 +231,64 @@ impl Run<'_> {
     }
     fn finish(
         &mut self,
-        air: &impl late::Air,
+        air: &(impl late::Air + Sync),
         key: late::Key,
         public: PublicInputs,
         proof: Vec<u8>,
     ) -> Result<()> {
         self.proof(0, &proof)?;
-        let (statement, blank) = bridge(air, &key, public, None)?;
-        let trusted = complete(Policy::BRIDGE_N22, blank)?;
-        let bridge_key = Key {
-            policy: Policy::BRIDGE_N22,
-            layout: trusted.layout,
-            program: trusted.program_digest(),
-        };
-        drop(trusted);
-        let (bound, circuit) = bridge(air, &key, public, Some(&proof))?;
-        let machine = complete(Policy::BRIDGE_N22, circuit)?;
-        if bound != statement || machine.program_digest() != bridge_key.program {
+        // Compile both independent traces concurrently, preserving the
+        // blank-key and statement checks before proving either machine.
+        let pool = starkryoshka_transcript::prover_pool()?;
+        let (trusted, actual) = pool.install(|| {
+            rayon::join(
+                || {
+                    let (statement, blank) = bridge(air, &key, public, None)?;
+                    let machine = complete(Policy::BRIDGE_N22, blank)?;
+                    Ok::<_, rvm::RvmError>((
+                        statement,
+                        Key {
+                            policy: Policy::BRIDGE_N22,
+                            layout: machine.layout,
+                            program: machine.program_digest(),
+                        },
+                    ))
+                },
+                || {
+                    let (bound, circuit) = bridge(air, &key, public, Some(&proof))?;
+                    Ok::<_, rvm::RvmError>((bound, complete(Policy::BRIDGE_N22, circuit)?.trace()))
+                },
+            )
+        });
+        let (statement, bridge_key) = trusted?;
+        // Trace construction already hashed the program to populate memory.
+        let (bound, trace) = actual?;
+        if bound != statement || trace.program != bridge_key.program {
             return Err("bridge binding".into());
         }
-        let proof = rvm::prove(&bridge_key, statement, &machine.trace())?;
+        let proof = rvm::prove(&bridge_key, statement, &trace)?;
+        drop(trace);
         rvm::verify(&bridge_key, statement, &proof)?;
-        drop(machine);
         self.proof(1, &proof)?;
 
-        let key20 = shrink_key(Policy::SHRINK_N20, &bridge_key)?;
-        let (n20, circuit) = shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
-        let machine = complete(Policy::SHRINK_N20, circuit)?;
-        if machine.program_digest() != key20.program {
+        let (key20, actual) = pool.install(|| {
+            rayon::join(
+                || shrink_key(Policy::SHRINK_N20, &bridge_key),
+                || {
+                    let (n20, circuit) =
+                        shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
+                    Ok::<_, rvm::RvmError>((n20, complete(Policy::SHRINK_N20, circuit)?.trace()))
+                },
+            )
+        });
+        let key20 = key20?;
+        let (n20, trace) = actual?;
+        if trace.program != key20.program {
             return Err("shrink binding".into());
         }
-        let proof = rvm::prove(&key20, n20, &machine.trace())?;
+        let proof = rvm::prove(&key20, n20, &trace)?;
+        drop(trace);
         rvm::verify(&key20, n20, &proof)?;
-        drop(machine);
         self.proof(2, &proof)?;
 
         let (outer, table) = rvm::fixed::materialize(key20.program, n20, &proof)?;
