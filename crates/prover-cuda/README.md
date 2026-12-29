@@ -26,12 +26,16 @@ make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
 Choose `zisk`, `sp1`, `case_a` or `all`. To reuse the built binary and CUBIN
 without compiling again, run
 `crates/prover-cuda/target/release/cuda-prove --route zisk`.
+Use `--warm` to repeat each route in the same process, reusing its public
+bridge and shrink keys, compiled plans, buffers and Case A guest. Proofs
+and their witness commitments are regenerated for both passes. Use
+`--verify-intermediate` for the extra native late, bridge and n20 checks.
 The program loads the CUBIN from this crate's target directory.
 It prints stage wall times to stderr and one JSON summary to stdout. An
 error or byte mismatch exits unsuccessfully. A mismatch writes the produced
 bytes to a new owner-only file under `/tmp/cuda-prove-<pid>-<stage>.bin`.
-Times include verification
-and host work, with public spectra initialization shown separately. Proofs
+Times include verification and host work. Public spectra initialization
+is shown separately. Proofs
 are generated in memory and compared to embedded fixtures. Every stage
 consumes the freshly generated predecessor. Case A also regenerates the
 guest opening and key. Its n19 core has no checked-in reference, so it
@@ -39,9 +43,27 @@ is checked by `CheckedCore` and labeled `verified`. The three final proofs
 must match the pinned bytes and pass the same `vmless::verify` used by
 the standalone verifier under the registered public inputs.
 
+The JSON labels each pass. Five-stage totals exclude registration, guest
+and key preparation. Each stage reports disjoint `metrics.host_ms` spans
+and their share of wall time in `attributed_pct`. The Case A guest span
+includes the single recorded reduction and witness compilation. Nested
+`whir_detail_ms` spans measure lazy column sums, finish (including the first
+folded commit and readback), subsequent commits, OOD evaluation and combine.
+These spans and `row_sessions` are already included in host wall times.
+Each completed row session reports GPU event time, wall time through tail
+readback, plan reuse, live slots and total instructions across distinct
+masks. `declined` counts fallbacks before sampling. `peak_vram_bytes` is a
+device-wide high-water sample at tree completion and row allocation. Use
+external sampling to capture transients. Route totals include the maximum
+slot and instruction counts over individual sessions.
+
 One context owns two streams, a 256 MiB BEEP scratch arena and the public
 D0 and D1 spectra (704 and 192 MiB). The host builds these spectra once
 and uploads them in batches. The four encodings reuse those allocations.
+Large commitment uploads use a persistent 16 MiB pinned staging buffer.
+The default stream is synchronized before every host access. An exact-size
+device pool holds up to 4 GiB of idle buffers and releases them under row
+memory pressure. Leases return after the last owner drops them.
 MPE writes alternating buffers while the second stream hashes the preceding
 tile. Authentication levels remain on the device. The host recomputes only
 the handful of requested BEEP payloads.
@@ -51,19 +73,43 @@ complete quaternary tree. The host gathers only queried rows and missing
 siblings, then uses the verifier's coset fold on those rows. Shared fixed
 commitments retain the same device handles. Zero witnesses need one digest
 per level. A cache retains twiddles and shift powers by coefficient and
-domain exponents and separates the 64-coset fast path. Each large dense
-sumcheck uploads the coefficient and weight vectors once per WHIR block.
-Each coin needs two extension messages back per pair of vectors. At the
-block boundary the CPU needs the folded coefficients for the commitment
-and OOD answer and the weights for new constraints. Tensor terms discard
-their folded sums. Private rank checks and small blocks stay on the CPU.
+domain exponents and separates the 64-coset fast path. For (20,28)
+commitments, scaling includes the first two binary stages. For base
+commitments including (22,26), the final tile writes the codeword and
+hashes the leaf in the same kernel.
+
+For tensor openings the first folded extension commitment consumes the
+resident base pair directly. Subsequent dense blocks commit from the
+folded device buffer before host readback. Each coin needs two extension
+messages per pair of vectors. Phase 2B work remains in parallel host
+column sums, weight formation, OOD Horner, combine and inter-block
+readback and upload. The nested timings measure these operations on the
+target host. They include waits for any device work in the same span.
+Private rank checks and small blocks stay on the CPU.
+
+### Phase 2A host reference
+
+One cold ZisK run on Apple silicon using the row interpreter on CPU and
+native CPU commitments gave the following nested wall times in ms. These
+are CPU-only measurements. Device waits, the device folded commit and
+the remaining host cost on a 5090 machine require a separate run with
+`cuda-prove --route all --warm`.
+
+| Stage | Lazy | Finish | Extension commits | OOD | Combine |
+|---|---:|---:|---:|---:|---:|
+| ZisK n22 | 61.922 | 60.969 | 3,035.369 | 5.353 | 774.798 |
+| Bridge n22 | 28.767 | 28.380 | 5,082.359 | 2.674 | 178.945 |
+| n20 | 7.320 | 7.519 | 19,196.302 | 0.634 | 24.252 |
 
 ## Row zerocheck and guest opening
 
-The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26 and Case A
-n26 use the same row session. The backend traces each Rust evaluator over
-symbolic inputs, folds constants and eliminates dead operations. A block
-covers 256 consecutive pairs. It can omit a selector only if the entire
+The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26, Case A
+n26 and outer n17 use the same row session. The outer layout includes
+offset-one and offset-three lanes with zero padding. Its host reconstructs
+one endpoint from the incoming claim, including the zero-rho case.
+The backend traces each Rust evaluator over symbolic inputs, folds
+constants and eliminates dead operations. A block covers 256 consecutive
+pairs. It can omit a selector only if the entire
 original support is zero. Masks merge by OR after each fold.
 
 SP1 evaluates the full polynomial at each requested point. This includes
@@ -75,38 +121,55 @@ fold returns 256 rows in row-major order for the remaining eight rounds.
 
 The engine retains up to eight plans with their device instructions and
 block descriptors. A hit requires the same layout or dedicated shape and
-all original masks. Generic and dedicated programs bind fresh challenges
-and public inputs on each call. Fixed n19 precomputes powers while tracing,
-so its cache key includes all concrete parameters. Tables stay private to
-the proof. The interpreter forwards the last two results in registers.
+all original masks. All programs bind fresh challenges and public
+inputs on each call, including the derived powers and batching weights of
+fixed n19. Tables stay private to the proof. The compiler tries dependency
+orders based on operand pressure, locality and original trace order. It
+keeps the shortest bounded schedule, reloading distant values as needed.
+Last-use allocation recycles temporaries and the interpreter forwards the
+last two results in registers.
 
 ### Row memory budget
 
 One 512 MiB arena covers all live interpreter temporaries. Launch waves
 split the flattened sample-by-block grid. Only scratch addresses restart
 at each wave. Each block uses `256 * slots * 24` bytes, shared by no other
-block in that wave. A plan exceeding 1024 slots or 16 MiB of instructions
+block in that wave. A plan exceeding 48 slots or 16 MiB of instructions
 and constants declines before the first round. The driver also checks
 available memory before allocating the fold tables. CPU fallback is only
 available before sampling starts.
 
-| Production AIR | Slots | Blocks per wave | Active scratch bytes |
+The CPU interpreter measured these production plans. Counts include
+all distinct selector masks, including masks formed by later folds.
+Bridge counts are for the ZisK chain. The other bridge layouts can differ.
+Reloads trade additional instructions for fewer simultaneous values.
+Measure kernel time on the target GPU before inferring a speedup.
+
+| Machine | Previous slots | Slots | Instructions |
 |---|---:|---:|---:|
-| SP1 | 247 | 353 | 535,701,504 |
-| Case A | 172 | 508 | 536,838,144 |
+| SP1 n26 | 247 | 48 | 58,834 |
+| Case A n26 | 172 | 48 | 106,929 |
+| ZisK n22 | 164 | 48 | 25,576 |
+| Bridge n22 | 136 | 48 | 69,324 |
+| n20 | 136 | 48 | 52,161 |
+| n19 | 125 | 48 | 51,415 |
+| n17 | CPU only | 48 | 23,923 |
+
+At 48 slots, one block requires 288 KiB. A full n26 wave fits 1,820
+blocks (536,739,840 bytes). At one block per SM, 170 blocks use 47.8125 MiB.
 
 For n26, four base WHIR codewords and their trees use about 10.67 GiB.
-The BEEP spectra and arena use 1.125 GiB. Round zero uploads 2 GiB of
-unshifted base tables. It reads the 20 shifted lanes of each table at
-offset one with zero past the last row. The first fold writes 336 extension
-lanes at half height (3.9375 GiB). The second fold fits back in the original
-2 GiB buffer. Further folds alternate between these two allocations.
+The BEEP spectra and arena use 1.125 GiB. Round zero reads the 2 GiB
+of base coefficients directly from the four WHIR commitments. For generic
+machines only the selector columns are uploaded separately. Shifted lanes
+read offset one with zero past the last row. The first fold writes 336
+extension lanes at half height (3.9375 GiB). The second fold uses a
+separate 1.96875 GiB buffer so the original commitments stay immutable.
+Further folds alternate between the two fold buffers.
 
-Including interpreter scratch and 12 MiB of equality weights, this gives
-a subtotal of about 18.24 GiB before twiddles, programs, smaller reductions,
-driver and allocator overhead. The log reports device-wide used memory at
-setup, kernel event time and wall time through readback. Measure peak VRAM
-separately during the full run.
+Including interpreter scratch and 12 MiB of equality weights gives a
+subtotal of about 20.21 GiB before the Case A guest cache, idle buffers,
+twiddles, programs, smaller reductions, driver and allocator overhead.
 
 Run the production row comparison without CUDA on a CPU host with
 
@@ -120,10 +183,16 @@ checks its complete prefix against unaccelerated Rust.
 ### Guest opening
 
 The guest retains bytecode validation, Keccak IV derivation, additive FFT
-and row serialization on the CPU. CUDA packs the binary words for the
-48- and 64-word leaves, builds each binary tree and returns the root and
-queried siblings. All grinders search increasing windows of 262144
-candidates and replay the winner on the host.
+and row serialization on the CPU. A guest owns its validated IV, words,
+level-zero codeword (1 GiB), Merkle nodes (128 MiB) and root. CUDA packs
+the binary words for the 48- and 64-word leaves and gathers only requested
+rows and siblings. Challenge-dependent trees are rebuilt on each pass.
+Run the CPU fixture check separately with
+`cargo test --release --manifest-path crates/prover-cuda/Cargo.toml --lib cached_guest_opening -- --ignored --nocapture`.
+
+Stage A and Keccak grinders search increasing windows of 2^18 through
+2^22 candidates depending on difficulty. The 24-bit search uses 2^22.
+Guest grinding retains 2^18. The host replays the winner.
 
 ## Microbenchmarks on Linux
 

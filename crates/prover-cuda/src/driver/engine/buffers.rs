@@ -83,7 +83,7 @@ impl Gpu {
             *slot = Some(host);
         }
         let host = slot.as_mut().unwrap();
-        for (i, src) in data.chunks_exact(CHUNK).enumerate() {
+        for (i, src) in data.as_chunks::<CHUNK>().0.iter().enumerate() {
             // cudarc 0.19.10 does not track this copy on the default stream.
             s.synchronize()?;
             host.as_mut_slice()?.copy_from_slice(src);
