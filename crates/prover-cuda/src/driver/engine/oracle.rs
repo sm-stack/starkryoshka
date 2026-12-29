@@ -36,6 +36,8 @@ impl Resident for Oracle {
         out: &mut [Ef],
     ) -> WResult<Option<Arc<dyn Resident>>> {
         let (Some(w), Some(s)) = (&self.base, base(setup)) else {
+            crate::metrics::declined();
+            eprintln!("CUDA WHIR fold_pair declined: missing resident base");
             return Ok(None);
         };
         if !supported(out.len(), log)
@@ -44,6 +46,13 @@ impl Resident for Oracle {
             || w.len() != out.len() * 16
             || s.len() != w.len()
         {
+            crate::metrics::declined();
+            eprintln!(
+                "CUDA WHIR fold_pair declined: n={} log={log} weights={}/{}",
+                out.len(),
+                eq.len(),
+                scaled.len()
+            );
             return Ok(None);
         }
         let mut compute = || -> Result<Arc<dyn Resident>> {
@@ -343,6 +352,11 @@ fn relation(e: Box<dyn std::error::Error>) -> whir::Error {
 impl Dense for Pair {
     fn commit(&self, log: u32) -> WResult<Option<Arc<dyn Resident>>> {
         if !supported(self.cells, log) {
+            crate::metrics::declined();
+            eprintln!(
+                "CUDA WHIR Pair::commit declined: n={} log={log}",
+                self.cells
+            );
             return Ok(None);
         }
         self.engine

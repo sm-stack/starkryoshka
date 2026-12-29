@@ -1,6 +1,7 @@
 //! Exact-size leases. A buffer returns only after its last owner drops it.
 //! The default stream orders reuse, and BEEP joins its consumer before return.
 use super::*;
+use cudarc::driver::DriverError;
 use std::ops::{Deref, DerefMut};
 
 const CHUNK: usize = 1 << 21; // 16 MiB
@@ -28,12 +29,13 @@ impl DerefMut for Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // An oversized lease can never be cached. Leave smaller leases intact.
+        if self.len() > IDLE {
+            return;
+        }
         if let Ok(mut idle) = self.pool.idle.lock() {
             let buf = self.buf.take().unwrap();
             while idle.iter().map(Buf::len).sum::<usize>() + buf.len() > IDLE {
-                if idle.is_empty() {
-                    return;
-                }
                 idle.remove(0);
             }
             idle.push(buf);
@@ -55,9 +57,18 @@ impl Gpu {
         let buf = if let Some(i) = idle.iter().position(|b| b.len() == n) {
             idle.swap_remove(i)
         } else {
+            drop(idle); // trim takes the same lock on an allocation failure.
             // SAFETY: Internal scratch only. Each producer initializes its
             // exact-size output before exposing it to a consumer.
-            unsafe { self.stream.alloc(n)? }
+            let allocate = || unsafe { self.stream.alloc(n) };
+            match allocate() {
+                Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => {
+                    self.trim()?;
+                    self.stream.synchronize()?;
+                    allocate()?
+                }
+                result => result?,
+            }
         };
         Ok(Buffer {
             pool: self.pool.clone(),

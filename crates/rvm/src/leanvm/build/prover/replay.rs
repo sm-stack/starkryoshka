@@ -59,6 +59,7 @@ impl Replay {
         }
         let changed =
             |wire: &Wire, dirty: &[bool]| dirty[wire.left] || wire.right.is_some_and(|i| dirty[i]);
+        exec.assert_quotient_alignment();
         for (group, cached) in exec
             .w
             .wires

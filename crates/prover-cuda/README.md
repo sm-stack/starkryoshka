@@ -52,7 +52,8 @@ folded commit and readback), subsequent commits, OOD evaluation and combine.
 These spans and `row_sessions` are already included in host wall times.
 Each completed row session reports GPU event time, wall time through tail
 readback, plan reuse, live slots and total instructions across distinct
-masks. `declined` counts fallbacks before sampling. `peak_vram_bytes` is a
+masks. `declined` counts row fallbacks before sampling and WHIR fallbacks
+from `fold_pair` or `Pair::commit`. `peak_vram_bytes` is a
 device-wide high-water sample at tree completion and row allocation. Use
 external sampling to capture transients. Route totals include the maximum
 slot and instruction counts over individual sessions.

@@ -199,6 +199,14 @@ fn second_row(
 }
 
 impl Execution {
+    fn assert_quotient_alignment(&self) {
+        assert_eq!(
+            self.w.quotients.len(),
+            self.w.wires.chunk_by(|a, b| a.output == b.output).count(),
+            "expected one cached lift quotient per wire output group"
+        );
+    }
+
     pub(in crate::leanvm) fn first_with(
         &self,
         base: &Base,
@@ -305,6 +313,7 @@ impl Prover for Execution {
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
         // Compiler::emit appends exactly one quotient per output, in wire
         // group order. All powers are fixed before parallel accumulation.
+        self.assert_quotient_alignment();
         let mut power = Ef::ONE;
         let groups: Vec<_> = self
             .w
