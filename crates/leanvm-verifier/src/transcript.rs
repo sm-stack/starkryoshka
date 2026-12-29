@@ -11,7 +11,7 @@ use crate::count::{Op, add, bump};
 use crate::field::{E, K};
 use crate::hash::Digest;
 use crate::multilinear::poly_eval;
-use crate::sponge::{OuterDigest, Sponge, digest, digest_words, hash_leaf, hash_pair};
+use crate::sponge::{Duplex, Sponge};
 use crate::{VerifierError, require};
 use alloc::{vec, vec::Vec};
 
@@ -20,25 +20,27 @@ use alloc::{vec, vec::Vec};
 /// (at most the bus fingerprint's `2^(mu + 2)`, `mu <= MAX_STACKED_LOG`) and `|E| = 2^192`, so no such message grinds.
 pub const SECURITY_BITS: u32 = 128;
 
-pub struct Transcript<'a> {
+pub struct Transcript<'a, S: Duplex = Sponge> {
     /// The bytes between the cursors.
     proof: &'a [u8],
-    sponge: Sponge,
+    sponge: S,
 }
 
 impl<'a> Transcript<'a> {
     pub fn new(proof: &'a [u8], fiat_shamir_iv: Digest, public_input: Digest) -> Self {
-        Self {
-            proof,
-            sponge: Sponge::new(fiat_shamir_iv.words(), public_input.words()),
-        }
+        Self::seeded(proof, Sponge::new(fiat_shamir_iv.words(), public_input.words()))
     }
 
     #[cfg(feature = "witness")]
     pub(crate) fn observe(&mut self, x: E) {
         self.sponge.observe(x);
     }
+}
 
+impl<'a, S: Duplex> Transcript<'a, S> {
+    pub fn seeded(proof: &'a [u8], sponge: S) -> Self {
+        Self { proof, sponge }
+    }
     pub fn sample(&mut self) -> E {
         let sample = self.sponge.sample();
         #[cfg(feature = "witness")]
@@ -75,29 +77,45 @@ impl<'a> Transcript<'a> {
         Ok(x)
     }
 
-    /// A digest of the outer tree, its four words observed as two scalars.
-    pub fn next_digest(&mut self) -> Result<OuterDigest, VerifierError> {
-        let value = digest(&self.bytes()?).ok_or(VerifierError::DigestEncoding)?;
+    /// # Errors
+    /// Rejects a truncated or malformed message.
+    pub fn next_digest(&mut self) -> Result<S::Root, VerifierError> {
+        let (raw, rest) = self
+            .proof
+            .split_at_checked(S::ROOT_BYTES)
+            .ok_or(VerifierError::ProofExhausted)?;
+        let (pad, rest) = rest
+            .split_at_checked(S::ROOT_PADDING)
+            .ok_or(VerifierError::ProofExhausted)?;
+        require(pad.iter().all(|&x| x == 0), VerifierError::DigestEncoding)?;
+        self.proof = rest;
+        let value = S::decode(raw).ok_or(VerifierError::DigestEncoding)?;
         #[cfg(feature = "witness")]
-        crate::witness::digest(value);
-        let [w0, w1, w2, w3] = digest_words(value);
-        self.sponge.observe(E::new(w0, w1, 0));
-        self.sponge.observe(E::new(w2, w3, 0));
+        if let Some(d) = S::outer(value) {
+            crate::witness::digest(d);
+        }
+        self.sponge.observe_root(value);
         Ok(value)
     }
 
+    /// # Errors
+    /// Rejects a truncated or malformed message.
     pub fn next_scalar(&mut self) -> Result<E, VerifierError> {
         let value = self.next()?;
         self.sponge.observe(value);
         Ok(value)
     }
 
+    /// # Errors
+    /// Rejects a truncated or malformed message.
     pub fn next_scalars(&mut self, count: usize) -> Result<Vec<E>, VerifierError> {
         (0..count).map(|_| self.next_scalar()).collect()
     }
 
     /// The nonce is absorbed with its own tag, and the permutation that draws the next challenge must leave its first
     /// lane with the low `bits` bits zero. A grind of zero bits is nothing: no nonce, no permutation.
+    /// # Errors
+    /// Rejects absent or invalid work.
     pub fn grind_check(&mut self, bits: u32) -> Result<(), VerifierError> {
         if bits == 0 {
             return Ok(());
@@ -114,9 +132,11 @@ impl<'a> Transcript<'a> {
     /// `leaf_words - row_words` zeros, then the row the proof carries. Every
     /// query is below `2^height`, as sampling makes it: a larger one would open the leaf at its residue. An empty
     /// list of queries is an error: it would read nothing and authenticate nothing.
+    /// # Errors
+    /// Rejects invalid paths or missing rows.
     pub fn merkle(
         &mut self,
-        root: OuterDigest,
+        root: S::Root,
         height: usize,
         queries: &[u64],
         row_words: usize,
@@ -139,7 +159,7 @@ impl<'a> Transcript<'a> {
             leaves.push((position, leaf));
         }
         // Level by level, ascending, every node the paths climb through beside its sibling, read where no path gives it.
-        let mut nodes: Vec<(u64, OuterDigest)> = leaves.iter().map(|(q, leaf)| (*q, hash_leaf(leaf))).collect();
+        let mut nodes: Vec<(u64, S::Root)> = leaves.iter().map(|(q, leaf)| (*q, S::leaf(leaf))).collect();
         #[cfg(feature = "witness")]
         let mut levels = Vec::new();
         for _ in 0..height {
@@ -152,20 +172,21 @@ impl<'a> Transcript<'a> {
                     sibling
                 } else {
                     bump(Op::Siblings);
-                    let bytes = self.back(32)?.try_into().map_err(|_| VerifierError::ProofExhausted)?;
-                    digest(bytes).ok_or(VerifierError::DigestEncoding)?
+                    S::decode(self.back(S::ROOT_BYTES)?).ok_or(VerifierError::DigestEncoding)?
                 };
                 #[cfg(feature = "witness")]
                 {
-                    level.insert(index, node);
-                    level.insert(index ^ 1, sibling);
+                    if let (Some(l), Some(r)) = (S::outer(node), S::outer(sibling)) {
+                        level.insert(index, l);
+                        level.insert(index ^ 1, r);
+                    }
                 }
                 let (left, right) = if index % 2 == 0 {
                     (node, sibling)
                 } else {
                     (sibling, node)
                 };
-                parents.push((index >> 1, hash_pair(left, right)));
+                parents.push((index >> 1, S::pair(left, right)));
             }
             #[cfg(feature = "witness")]
             levels.push(level);
@@ -183,11 +204,15 @@ impl<'a> Transcript<'a> {
         };
         let rows = queries.iter().map(row).collect::<Result<Vec<_>, _>>()?;
         #[cfg(feature = "witness")]
-        crate::witness::paths(zeros, queries, &levels, &rows);
+        if S::outer(root).is_some() {
+            crate::witness::paths(zeros, queries, &levels, &rows);
+        }
         Ok(rows)
     }
 
     /// returns q(X) := c0 + c1X + c2X^2 + ...
+    /// # Errors
+    /// Rejects a truncated or malformed message.
     pub fn sumcheck_round_poly(
         &mut self,
         count: usize,
@@ -210,20 +235,33 @@ impl<'a> Transcript<'a> {
     }
 
     /// The cursors meet, nothing of the proof left unread.
+    /// # Errors
+    /// Rejects unconsumed proof bytes.
     pub fn finish(self) -> Result<(), VerifierError> {
         require(self.proof.is_empty(), VerifierError::ProofNotConsumed)
     }
 }
 
 pub fn sumcheck(
-    transcript: &mut Transcript,
+    transcript: &mut Transcript<impl Duplex>,
+    claim: E,
+    count: usize,
+    equalities: &[Option<E>],
+) -> Result<(Vec<E>, E), VerifierError> {
+    sumcheck_ground(transcript, claim, count, equalities, 0)
+}
+
+pub(crate) fn sumcheck_ground(
+    transcript: &mut Transcript<impl Duplex>,
     mut claim: E,
     count: usize,
     equalities: &[Option<E>],
+    bits: u32,
 ) -> Result<(Vec<E>, E), VerifierError> {
     let mut point = Vec::with_capacity(equalities.len());
     for &equality in equalities {
         let message = transcript.sumcheck_round_poly(count, claim, equality)?;
+        transcript.grind_check(bits)?;
         let challenge = transcript.sample();
         point.push(challenge);
         claim = poly_eval(&message, challenge);

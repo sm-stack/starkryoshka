@@ -43,6 +43,8 @@ impl Scaler {
     }
 }
 
+/// # Errors
+/// Rejects incompatible input lengths.
 pub fn multilinear_eval<T: Copy + Into<E>>(mle: &[T], point: &[E]) -> Result<E, VerifierError> {
     require(
         point.len() < 64 && mle.len() == 1 << point.len(),
@@ -79,6 +81,8 @@ fn bit_of(value: u64, k: usize) -> u64 {
         .map_or(0, |shifted| shifted & 1)
 }
 
+/// # Errors
+/// Rejects incompatible input lengths.
 pub fn eq_eval(left: &[E], right: &[E]) -> Result<E, VerifierError> {
     require(left.len() == right.len(), VerifierError::LengthMismatch)?;
     let mut result = E::ONE;
@@ -88,6 +92,8 @@ pub fn eq_eval(left: &[E], right: &[E]) -> Result<E, VerifierError> {
     Ok(result)
 }
 
+/// # Errors
+/// Rejects incompatible input lengths.
 pub fn dot(left: &[E], right: &[E]) -> Result<E, VerifierError> {
     require(left.len() == right.len(), VerifierError::LengthMismatch)?;
     let mut result = E::ZERO;

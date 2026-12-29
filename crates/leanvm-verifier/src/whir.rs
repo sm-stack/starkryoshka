@@ -6,8 +6,8 @@ use crate::layout::{MAX_STACKED_LOG, MIN_STACKED_LOG};
 use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
 #[cfg(test)]
 mod reference;
-use crate::sponge::OuterDigest;
-use crate::transcript::{Transcript, sumcheck};
+use crate::sponge::{Duplex, LeafOrder, OuterDigest};
+use crate::transcript::{Transcript, sumcheck, sumcheck_ground};
 use crate::{VerifierError, require};
 use alloc::{boxed::Box, vec, vec::Vec};
 
@@ -44,7 +44,30 @@ const WHIR_QUERIES: [[&[usize]; MAX_STACKED_LOG - MIN_STACKED_LOG + 1]; MAX_LOG_
     [&[56,32,22], &[56,32,22], &[56,32,23], &[56,32,23], &[56,32,23,17], &[56,32,23,17], &[56,32,23,18], &[56,32,23,18], &[56,32,23,18,14], &[56,32,23,18,14], &[56,32,23,18,14], &[56,32,23,18,15], &[56,32,23,18,15,12], &[57,32,23,18,15,12], &[57,33,23,18,15,12]],
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub initial_fold: usize,
+    pub initial_reduction: usize,
+    pub fold: usize,
+    pub reduction: usize,
+    pub residual_max: usize,
+    pub grind: u32,
+    pub order: LeafOrder,
+}
+impl Shape {
+    pub const LEANVM: Self = Self {
+        initial_fold: INITIAL_FOLDING_FACTOR,
+        initial_reduction: RS_DOMAIN_INITIAL_REDUCTION_FACTOR,
+        fold: SUBSEQUENT_FOLDING_FACTOR,
+        reduction: RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR,
+        residual_max: RESIDUAL_MAX_LOG,
+        grind: QUERY_GRINDING_BITS,
+        order: LeafOrder::Descending,
+    };
+}
 pub struct WhirConfig {
+    pub shape: Shape,
+    pub fold_grind: Vec<u32>,
     pub log_inv_rates: Vec<usize>,
     pub folds: Vec<usize>,
     pub queries: &'static [usize],
@@ -64,29 +87,68 @@ pub fn whir_queries(log_n: usize, log_inv_rate: usize) -> Option<&'static [usize
 /// # Errors
 /// Outside the tabulated shapes.
 pub fn derive_config(log_n: usize, log_inv_rate: usize) -> Result<WhirConfig, VerifierError> {
-    let queries = whir_queries(log_n, log_inv_rate).ok_or(VerifierError::WhirShape)?;
-    let mut folds = vec![INITIAL_FOLDING_FACTOR];
+    derive_config_with(
+        Shape::LEANVM,
+        log_n,
+        log_inv_rate,
+        whir_queries(log_n, log_inv_rate).ok_or(VerifierError::WhirShape)?,
+        &[],
+    )
+}
+
+/// An empty grind table denotes zero work before all folds.
+/// # Errors
+/// Rejects inconsistent ladders and work factors.
+pub fn derive_config_with(
+    shape: Shape,
+    log_n: usize,
+    log_inv_rate: usize,
+    queries: &'static [usize],
+    grinds: &[u32],
+) -> Result<WhirConfig, VerifierError> {
+    require(
+        log_n <= 32
+            && (1..=4).contains(&log_inv_rate)
+            && (1..=6).contains(&shape.initial_fold)
+            && (1..=6).contains(&shape.fold)
+            && shape.residual_max <= 6
+            && shape.grind < 64
+            && shape.initial_reduction <= shape.initial_fold
+            && shape.reduction <= shape.fold
+            && !queries.contains(&0)
+            && grinds.iter().all(|&g| g < 64),
+        VerifierError::WhirShape,
+    )?;
+    let mut folds = vec![shape.initial_fold];
     let mut log_inv_rates = vec![log_inv_rate];
-    let mut remaining = log_n
-        .checked_sub(INITIAL_FOLDING_FACTOR)
-        .ok_or(VerifierError::WhirShape)?;
+    let mut remaining = log_n.checked_sub(shape.initial_fold).ok_or(VerifierError::WhirShape)?;
     // The previous level's rate and fold; a fold raises the rate by its size less the domain's reduction, which the
     // assertions above keep no larger than the fold.
-    let (mut rate, mut fold) = (log_inv_rate, INITIAL_FOLDING_FACTOR);
-    while remaining > RESIDUAL_MAX_LOG {
+    let (mut rate, mut fold) = (log_inv_rate, shape.initial_fold);
+    while remaining > shape.residual_max {
         let reduction = if folds.len() == 1 {
-            RS_DOMAIN_INITIAL_REDUCTION_FACTOR
+            shape.initial_reduction
         } else {
-            RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR
+            shape.reduction
         };
         rate = (rate + fold).checked_sub(reduction).ok_or(VerifierError::WhirShape)?;
         log_inv_rates.push(rate);
-        fold = SUBSEQUENT_FOLDING_FACTOR.min(remaining);
+        fold = shape.fold.min(remaining);
         remaining -= fold;
         folds.push(fold);
     }
     require(queries.len() == folds.len(), VerifierError::QueryCountLadder)?;
+    require(
+        grinds.is_empty() || grinds.len() == folds.len(),
+        VerifierError::QueryCountLadder,
+    )?;
     Ok(WhirConfig {
+        shape,
+        fold_grind: if grinds.is_empty() {
+            vec![0; folds.len()]
+        } else {
+            grinds.to_vec()
+        },
         log_inv_rates,
         folds,
         queries,
@@ -124,7 +186,11 @@ fn query_position(value: K) -> u64 {
 
 /// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge. A depth outside `1..64` is an
 /// error.
-fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Result<Vec<K>, VerifierError> {
+fn sample_queries(
+    transcript: &mut Transcript<impl Duplex>,
+    depth: usize,
+    count: usize,
+) -> Result<Vec<K>, VerifierError> {
     require((1..64).contains(&depth), VerifierError::WhirShape)?;
     let per_word = 192 / depth;
     add(Op::Queries, count as u64);
@@ -305,11 +371,11 @@ pub fn verify_whir(
 }
 
 /// The opened rows' lanes in `eq_kernel` order: level 0's leaf image reversed.
-fn lanes_of(level: usize, row: &[K]) -> Vec<E> {
+fn lanes_of(level: usize, row: &[K], order: LeafOrder) -> Vec<E> {
     if level == 0 {
-        row.iter()
-            .rev()
-            .map(|&word| {
+        (0..row.len())
+            .map(|i| {
+                let word = row[order.lane(i, row.len())];
                 #[cfg(feature = "witness")]
                 let word = crate::witness::source(word, crate::witness::Input::Leaf);
                 E::from(word)
@@ -326,12 +392,15 @@ fn lanes_of(level: usize, row: &[K]) -> Vec<E> {
     }
 }
 
-pub(crate) fn verify_config(
-    transcript: &mut Transcript,
+/// Verify the opening with the caller's pinned shape.
+/// # Errors
+/// Rejects invalid openings or malformed transcripts.
+pub fn verify_config<S: Duplex>(
+    transcript: &mut Transcript<S>,
     log_n: usize,
     lanes: usize,
     target: E,
-    root: OuterDigest,
+    root: S::Root,
     evaluate_basis: &dyn Fn(&[E]) -> Result<E, VerifierError>,
     config: &WhirConfig,
 ) -> Result<(), VerifierError> {
@@ -344,7 +413,8 @@ pub(crate) fn verify_config(
 
     let shape = config.folds.iter().zip(&config.log_inv_rates).zip(config.queries);
     for (level, ((&fold_count, &level_rate), &query_count)) in shape.enumerate() {
-        let (level_folds, folded) = sumcheck(transcript, claim, 3, &vec![None; fold_count])?;
+        let grind = config.fold_grind[level];
+        let (level_folds, folded) = sumcheck_ground(transcript, claim, 3, &vec![None; fold_count], grind)?;
         claim = folded;
         folds.extend(&level_folds);
 
@@ -357,7 +427,7 @@ pub(crate) fn verify_config(
         let row_words = if level == 0 { lanes } else { leaf_words };
         let kernel = eq_kernel(&level_folds);
         let fold = |row: &[K]| {
-            let values = lanes_of(level, row);
+            let values = lanes_of(level, row, config.shape.order);
             #[cfg(test)]
             if crate::oracle::dense() {
                 let x = reference::fold_row(values, &level_folds)?;
@@ -371,7 +441,7 @@ pub(crate) fn verify_config(
         };
         if final_level {
             let residual = transcript.next_scalars(1 << mu)?;
-            transcript.grind_check(QUERY_GRINDING_BITS)?;
+            transcript.grind_check(config.shape.grind)?;
             let queries = sample_queries(transcript, depth, query_count)?;
             let words = transcript.merkle(
                 current_root,
@@ -391,7 +461,7 @@ pub(crate) fn verify_config(
             // Each glued claim is rebound at the terminal point: the folds drawn after it was made, then the tail.
             let point = [&folds[..], &tail].concat();
             let (lanes_point, rest) = point
-                .split_at_checked(INITIAL_FOLDING_FACTOR)
+                .split_at_checked(config.shape.initial_fold)
                 .ok_or(VerifierError::WhirShape)?;
             let mut weight = evaluate_basis(&[rest, lanes_point].concat())?;
             for glued_claim in &glued {
@@ -408,7 +478,7 @@ pub(crate) fn verify_config(
         let ood_point = transcript.samples(mu);
         let ood_value = transcript.next_scalar()?;
         // The queries and lambda, one message.
-        transcript.grind_check(QUERY_GRINDING_BITS)?;
+        transcript.grind_check(config.shape.grind)?;
         let queries = sample_queries(transcript, depth, query_count)?;
         let lambda = transcript.sample();
         let query_weights = powers(lambda, queries.len());

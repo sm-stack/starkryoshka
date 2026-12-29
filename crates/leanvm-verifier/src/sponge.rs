@@ -284,3 +284,145 @@ impl Sponge {
         None
     }
 }
+
+/// Order of the base-field lanes in a leaf's wire image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafOrder {
+    Descending,
+    Ascending,
+}
+
+impl LeafOrder {
+    pub fn lane(self, index: usize, width: usize) -> usize {
+        match self {
+            Self::Ascending => index,
+            Self::Descending => width - 1 - index,
+        }
+    }
+}
+
+pub const DOMAIN_LEANPCS_SEED: u64 = 0x4c45_414e_0000_0004;
+pub const DOMAIN_MEMBERSHIP: u64 = 0x4c45_414e_0000_0005;
+
+impl Sponge {
+    /// Fixed-length application transcripts start with their own capacity tag.
+    pub fn tagged(tag: u64, header: u64) -> Self {
+        let mut state = [Fp::ZERO; WIDTH];
+        state[RATE] = Fp::from_u64(tag);
+        state[RATE + 1] = Fp::from_u64(header);
+        Self {
+            state,
+            pending: [E::ZERO; 2],
+            n_pending: 0,
+            cursor: RATE,
+            ground: None,
+        }
+    }
+
+    /// Bind version, dimensions, rate and the entire claim before any proof messages.
+    pub fn claim(root: OuterDigest, point: &[E], value: E, rate: usize) -> Self {
+        let mut s = Self::tagged(
+            DOMAIN_LEANPCS_SEED,
+            1 | ((point.len() as u64) << 8) | ((rate as u64) << 16),
+        );
+        s.observe_root(root);
+        for x in point.iter().chain([&value]) {
+            s.observe(*x);
+        }
+        s
+    }
+}
+
+/// Hash and transcript operations shared by the two WHIR transports.
+pub trait Duplex: Sized + Clone {
+    type Root: Copy + Eq + Send + Sync;
+    type Bytes: AsRef<[u8]>;
+    const ROOT_BYTES: usize;
+    const ROOT_PADDING: usize = 0;
+    fn encode(root: Self::Root) -> Self::Bytes;
+    fn decode(bytes: &[u8]) -> Option<Self::Root>;
+    fn outer(_root: Self::Root) -> Option<OuterDigest> {
+        None
+    }
+    fn leaf(words: &[K]) -> Self::Root;
+    fn pair(left: Self::Root, right: Self::Root) -> Self::Root;
+    fn observe(&mut self, x: E);
+    fn observe_root(&mut self, root: Self::Root);
+    fn sample(&mut self) -> E;
+    fn absorb_nonce(&mut self, x: E) -> u64;
+    #[cfg(feature = "witness")]
+    fn grind(&mut self, mask: u64) -> Option<E> {
+        for i in 0..=u64::MAX {
+            let mut trial = self.clone();
+            let nonce = E::new(i, 0, 0);
+            if trial.absorb_nonce(nonce) & mask == 0 {
+                *self = trial;
+                return Some(nonce);
+            }
+        }
+        None
+    }
+    #[cfg(feature = "witness")]
+    fn leaves(rows: &[u64], width: usize) -> [Self::Root; 4] {
+        core::array::from_fn(|i| {
+            Self::leaf(
+                &rows[i * width..][..width]
+                    .iter()
+                    .copied()
+                    .map(K)
+                    .collect::<alloc::vec::Vec<_>>(),
+            )
+        })
+    }
+    #[cfg(feature = "witness")]
+    fn pairs(nodes: &[Self::Root]) -> [Self::Root; 4] {
+        core::array::from_fn(|i| Self::pair(nodes[2 * i], nodes[2 * i + 1]))
+    }
+}
+
+impl Duplex for Sponge {
+    type Root = OuterDigest;
+    type Bytes = [u8; 32];
+    const ROOT_BYTES: usize = 32;
+    fn encode(root: OuterDigest) -> Self::Bytes {
+        encode(root)
+    }
+    fn decode(bytes: &[u8]) -> Option<OuterDigest> {
+        digest(bytes.try_into().ok()?)
+    }
+    fn outer(root: OuterDigest) -> Option<OuterDigest> {
+        Some(root)
+    }
+    fn leaf(words: &[K]) -> OuterDigest {
+        hash_leaf(words)
+    }
+    fn pair(l: OuterDigest, r: OuterDigest) -> OuterDigest {
+        hash_pair(l, r)
+    }
+    fn observe(&mut self, x: E) {
+        self.observe(x);
+    }
+    fn observe_root(&mut self, root: OuterDigest) {
+        let [a, b, c, d] = digest_words(root);
+        self.observe(E::new(a, b, 0));
+        self.observe(E::new(c, d, 0));
+    }
+    fn sample(&mut self) -> E {
+        self.sample()
+    }
+    fn absorb_nonce(&mut self, x: E) -> u64 {
+        self.absorb_nonce(x)
+    }
+    #[cfg(feature = "witness")]
+    fn grind(&mut self, mask: u64) -> Option<E> {
+        self.grind(mask)
+    }
+    #[cfg(feature = "witness")]
+    fn leaves(rows: &[u64], width: usize) -> [OuterDigest; 4] {
+        leaves(rows, width)
+    }
+    #[cfg(feature = "witness")]
+    fn pairs(nodes: &[OuterDigest]) -> [OuterDigest; 4] {
+        pairs(nodes)
+    }
+}

@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
+leanpcs = []
 # The checked-in proof of the real guest and its program.
 test-vectors = ["dep:miniz_oxide"]
 # Operation counters for sizing a circuit of the verifier (`count::take`).

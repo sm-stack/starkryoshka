@@ -53,6 +53,14 @@ mod transcript;
 #[cfg(feature = "test-vectors")]
 pub mod vectors;
 mod whir;
+#[cfg(feature = "leanpcs")]
+pub mod pcs {
+    pub use crate::field::powers;
+    pub use crate::hash::{KECCAK_PI, KECCAK_RC, KECCAK_RHO, ROUNDS, STATE_LANES};
+    pub use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
+    pub use crate::transcript::Transcript;
+    pub use crate::whir::{Shape, derive_config_with, verify_config};
+}
 #[cfg(feature = "witness")]
 pub mod witness;
 

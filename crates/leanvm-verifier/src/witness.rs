@@ -47,6 +47,7 @@ pub enum Input {
     Query,
     Public,
     Deferred,
+    Claim,
     Inverse,
 }
 #[derive(Clone, Copy)]
@@ -254,7 +255,7 @@ pub(crate) fn query(sample: E, offset: usize, bits: usize) -> K {
     });
     query
 }
-pub(crate) fn digest(value: OuterDigest) {
+pub fn digest(value: OuterDigest) {
     record((), |g| g.digests.push(value));
 }
 pub(crate) fn keccak(state: [u64; 25]) {
@@ -618,4 +619,44 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// Record a PIOP reduction and its openings in one expression graph.
+/// # Errors
+/// The verification error or a skipped lane outside the fixed AIR.
+pub fn generate_leanpcs(
+    synthetic: bool,
+    verify: impl FnOnce() -> Result<(), VerifierError>,
+) -> Result<Witness, VerifierError> {
+    require(RECORDER.with_borrow(Option::is_none), VerifierError::WhirShape)?;
+    RECORDER.set(Some(Graph::default()));
+    let result = verify();
+    let graph = RECORDER.take().ok_or(VerifierError::WhirShape)?;
+    result?;
+    require(!graph.skipped, VerifierError::WhirShape)?;
+    Ok(graph.compile(synthetic))
+}
+
+/// Copy a reduced value into a source cell and constrain the copy.
+pub fn claim(x: E) -> E {
+    let copy = source(field(x.word(ACCESS)), Input::Claim);
+    record((), |g| g.native_check_count += 1);
+    equal(x, copy);
+    copy
+}
+
+pub fn scalar(x: E) -> E {
+    source(x, Input::Scalar)
+}
+pub fn public(x: K) -> K {
+    source(x, Input::Public)
+}
+pub fn challenge(x: E) -> E {
+    source(x, Input::Challenge)
+}
+pub fn checked_nonzero(x: E) -> bool {
+    if x.origin().0 != 0 {
+        native_check(VerifierError::BusCountZero);
+    }
+    x.nonzero()
 }
