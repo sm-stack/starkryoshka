@@ -13,9 +13,11 @@ use starkryoshka_rvm::{
     },
 };
 use starkryoshka_sp1_verifier::Shrink;
+use starkryoshka_stage_b_core_pcs::{self as outer, layout as stage};
 use starkryoshka_zisk_verifier::Vadcop;
 use std::collections::HashMap;
 
+pub(crate) mod lookup;
 mod program;
 use program::{Graph, Program, Value};
 
@@ -23,6 +25,7 @@ use program::{Graph, Program, Value};
 // exactly one block and returns one row per lane.
 pub const BLOCK: usize = 256;
 const _: () = assert!(BLOCK == starkryoshka_rvm::accelerator::TAIL);
+const _: () = assert!(INV == 20 && MAIN_OPENINGS == 84 && AUX_OPENINGS == 42 && COLS == 64);
 const GENERIC_FLAGS: usize = MAIN_OPENINGS + AUX_OPENINGS;
 // Each mask covers the selectors in table zero, never its shifted copy.
 fn flags(shape: &[u8]) -> Option<std::ops::Range<usize>> {
@@ -74,6 +77,7 @@ fn dedicated<V>(r: &late::Relation, mut f: impl FnMut(Ef) -> V) -> late::Relatio
 
 #[derive(PartialEq, Eq, Debug)]
 enum Kind {
+    Outer,
     Generic(Layout),
     Fixed,
     Late(Vec<u8>),
@@ -83,9 +87,6 @@ enum Kind {
 pub struct Key {
     kind: Kind,
     masks: Vec<u64>,
-    // fixed::evaluate_with takes concrete coins and precomputes their
-    // powers. Include every such input, even when it happens to be zero.
-    fixed: Vec<Ef>,
 }
 
 pub enum Base<'a> {
@@ -123,6 +124,18 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
         }
     };
     let result = match job {
+        Job::Outer(_, roots, alpha) => {
+            let mut bind = graph.parameters();
+            let roots = roots.map(|r| r.map(|x| bind(Ef::from_base(x))));
+            outer::evaluate_with(
+                &std::array::from_fn(input),
+                &std::array::from_fn(|i| input(COLS + i)),
+                &std::array::from_fn(|i| input(COLS + stage::NEXT.len() + i)),
+                &std::array::from_fn(|i| flag(stage::OPENINGS, i)),
+                &roots,
+                bind(alpha),
+            )
+        }
         Job::Generic(layout, r, _) => {
             let row = Row::new(
                 input,
@@ -138,7 +151,16 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             let zero = |_| Value::from(Ef::ZERO);
             let row = Row::new(input, |i| input(COLS + i), zero, zero);
             let s = std::array::from_fn(|i| flag(MAIN_OPENINGS, i));
-            fixed::evaluate_with(&mut a, &row, &s, words, coins, alpha, weights)
+            fixed::evaluate_bound(
+                &mut a,
+                &row,
+                &s,
+                words,
+                coins,
+                alpha,
+                weights,
+                graph.parameters(),
+            )
         }
         Job::Late(shape, r, _) => {
             let relation = dedicated(r, graph.parameters());
@@ -161,26 +183,53 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             }
         }
     };
-    graph.compile(result)
+    // The 48-slot cap reduces SP1 traffic. On Case A and generic
+    // traces it duplicates long arithmetic chains. Keep the wave memory
+    // budget fixed and shrink the wave to accommodate those live ranges.
+    let budget = match job {
+        Job::Generic(..) => MAX_SLOTS,
+        Job::Late(shape, ..) if shape == CaseA.shape() => MAX_SLOTS,
+        _ => 48,
+    };
+    graph.compile(result, budget)
 }
 
 impl<'a> Inputs<'a> {
     pub fn new(job: Job<'a>) -> Result<Option<Self>> {
+        Self::prepare(job, false)
+    }
+
+    pub fn prepare(job: Job<'a>, resident: bool) -> Result<Option<Self>> {
         let mut params = Vec::new();
-        let mut fixed = Vec::new();
+
         let (kind, height, width, flags) = match job {
+            Job::Outer(_, roots, alpha) => {
+                params.extend(roots.as_flattened().iter().copied().map(Ef::from_base));
+                params.push(alpha);
+                let width = stage::OPENINGS + stage::sel::COUNT;
+                (Kind::Outer, stage::ROWS, width, stage::OPENINGS..width)
+            }
             Job::Generic(l, r, _) if matches!(l.row_log, 14 | 16) => {
                 generic(r, |x| params.push(x));
                 let width = GENERIC_FLAGS + sel::COUNT;
                 (Kind::Generic(*l), l.rows(), width, GENERIC_FLAGS..width)
             }
             Job::Fixed(_, words, coins, alpha, weights) => {
-                fixed.extend(words.map(Ef::from_base));
-                fixed.extend(coins);
-                fixed.push(alpha);
-                fixed.extend(weights.num);
-                fixed.extend(weights.den);
-                fixed.push(weights.rest);
+                let zero = |_| Ef::ZERO;
+                let row = Row::new(zero, zero, zero, zero);
+                fixed::evaluate_bound(
+                    &mut air::Native,
+                    &row,
+                    &fixed::at_row(0),
+                    words,
+                    coins,
+                    alpha,
+                    weights,
+                    |v| {
+                        params.push(v);
+                        v
+                    },
+                );
                 let width = MAIN_OPENINGS + fixed::at_row(0).len();
                 (Kind::Fixed, 1 << fixed::LOG, width, MAIN_OPENINGS..width)
             }
@@ -196,7 +245,11 @@ impl<'a> Inputs<'a> {
                     Shrink.schedule()
                 };
                 let h = (1usize << schedule.log_degree) / COLS;
-                if tables.iter().any(|t| t.len() != COLS * h) {
+                if tables
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| t.len() != COLS * h && !(resident && i >= 2 && t.is_empty()))
+                {
                     return Ok(None);
                 }
                 dedicated(r, |x| params.push(x));
@@ -204,9 +257,15 @@ impl<'a> Inputs<'a> {
             }
             _ => return Ok(None),
         };
+        let compact = resident && matches!(job, Job::Generic(..));
+        let flags = if compact { 0..sel::COUNT } else { flags };
         let base = match job {
             Job::Late(_, _, tables) => Base::Tables(tables),
-            _ => Base::Packed(columns(job, height, width)?),
+            _ => Base::Packed(columns(
+                job,
+                height,
+                if compact { sel::COUNT } else { width },
+            )?),
         };
         // OR over the entire original support. Only identically zero
         // selectors may be elided after arbitrary folds.
@@ -228,7 +287,7 @@ impl<'a> Inputs<'a> {
             height,
             width,
             base,
-            key: Key { kind, masks, fixed },
+            key: Key { kind, masks },
             params,
         }))
     }
@@ -238,7 +297,7 @@ pub const WORK_BYTES: usize = 512 << 20;
 // Bound each of the eight cached programs, even for adversarial mask
 // diversity. Production bytecode fits in under 1 MiB per shape.
 const PLAN_BYTES: usize = 16 << 20;
-const MAX_SLOTS: usize = 1024;
+const MAX_SLOTS: usize = 80;
 
 fn wave(height: usize, slots: usize) -> Option<usize> {
     // One block evaluates one sample of 256 pairs. Bound the *total*
@@ -342,6 +401,7 @@ fn columns<'a>(job: Job<'a>, h: usize, width: usize) -> Result<Vec<u64>> {
         Ok(())
     };
     match job {
+        Job::Generic(..) if width == sel::COUNT => {}
         Job::Generic(_, _, [t, aux]) => {
             main(t)?;
             if aux.len() != h * COLS {
@@ -350,6 +410,15 @@ fn columns<'a>(job: Job<'a>, h: usize, width: usize) -> Result<Vec<u64>> {
             cols.extend(aux[..3 * h].chunks_exact(h));
             cols.extend(aux[INV * h..(INV + 3 * PAIRS) * h].chunks_exact(h));
             cols.extend(aux[..3 * h].chunks_exact(h).map(|v| &v[1..]));
+        }
+        Job::Outer(t, ..) => {
+            if t.len() != stage::SIZE {
+                return Err("outer table length".into());
+            }
+            cols.extend(t.chunks_exact(h));
+            for (shift, lanes) in [(1, &stage::NEXT[..]), (3, &stage::SHIFT[..])] {
+                cols.extend(lanes.iter().map(|&i| &t[i * h + shift..(i + 1) * h]));
+            }
         }
         Job::Fixed(t, ..) => main(t)?,
         Job::Late(..) => unreachable!("dedicated inputs stay compact"),
@@ -370,6 +439,9 @@ fn columns<'a>(job: Job<'a>, h: usize, width: usize) -> Result<Vec<u64>> {
     }
     match job {
         Job::Generic(l, ..) => transpose(flags, h, |i| selectors_at_row(l, i)),
+        Job::Outer(..) => transpose(flags, h, |i| {
+            stage::selectors().map(|ap| Ef::from_u64(u64::from(outer::contains(ap, i))))
+        }),
         Job::Fixed(..) => transpose(flags, h, fixed::at_row),
         Job::Late(..) => {}
     }

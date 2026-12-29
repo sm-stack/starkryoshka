@@ -30,6 +30,10 @@ pub type Prepared = (BaseTables, Option<Vec<Fp>>);
 
 /// Witness phases. Each table has 64 columns in column-major order.
 pub trait Prover {
+    /// Expected number of completed arithmetic cells for Case A.
+    fn cell_count(&self) -> Option<usize> {
+        None
+    }
     /// Fixed wiring, then main. The result must be deterministic.
     ///
     /// # Errors
@@ -216,6 +220,7 @@ fn zerocheck(
     t: &mut StageATranscript,
     out: &mut Vec<u8>,
     tables: [&[Fp]; 4],
+    handles: [Option<&dyn starkryoshka_whir::accelerator::Resident>; 4],
     air: &(impl Air + Sync),
     relation: &Relation,
 ) -> Result<(Vec<Ef>, Openings)> {
@@ -228,8 +233,11 @@ fn zerocheck(
     let mut claim = Ef::ZERO;
     let mut cache = Vec::<Openings>::new();
     let mut device = accelerator::start(1 << height, |a| {
-        a.start(Job::Late(air.shape().as_ref(), relation, tables))
+        a.committed(Job::Late(air.shape().as_ref(), relation, tables), &handles)
     })?;
+    if device.is_none() && tables.iter().any(|t| t.is_empty()) {
+        return Err(RvmError::Relation);
+    }
     for (j, &rho) in target.iter().enumerate() {
         #[cfg(test)]
         if height == 20 {
@@ -331,26 +339,24 @@ impl Batch<'_> {
         &self,
         index: usize,
         context: Digest,
-        [setup, witness]: [&[Fp]; 2],
+        [setup, witness]: [Fp; 2],
         trees: Committed<'_, StageA>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Digest)> {
         let (w, s) = trees.roots();
-        if self.commitments[index] != (s, setup[0])
-            || self.commitments[index + 1] != (w, witness[0])
-        {
+        if self.commitments[index] != (s, setup) || self.commitments[index + 1] != (w, witness) {
             return Err(RvmError::Statement);
         }
-        let proof = trees
-            .prove_direct_dual(
+        let (proof, state) = trees
+            .prove_direct_dual_state(
                 context,
                 &weights(eq_table(self.point), self.eta),
-                Ef::from_base(witness[0]),
-                Ef::from_base(setup[0]),
+                Ef::from_base(witness),
+                Ef::from_base(setup),
                 horner(&self.open[index + 1], self.eta),
                 horner(&self.open[index], self.eta),
             )
             .map_err(|_| RvmError::Whir)?;
-        Ok(proof.encode())
+        Ok((proof.encode(), state))
     }
 }
 
@@ -422,19 +428,12 @@ fn prove_inner(
     })
 }
 
-pub(super) fn run(
-    air: &(impl Air + Sync),
-    key: &Key,
-    public: PublicInputs,
-    (witness, tables): (&impl Prover, Option<Prepared>),
-    keep: bool,
-    shared: Option<&FixedCommitment>,
-    quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
-) -> Result<Vec<u8>> {
-    let policy = air.schedule();
-    let mut t = begin(air, key, public)?;
-    let mut out = Vec::new();
-    let (mut base, prepared) = match tables {
+fn prepare(
+    witness: &impl Prover,
+    tables: Option<Prepared>,
+    policy: super::Schedule,
+) -> Result<Prepared> {
+    let (base, prepared) = match tables {
         Some(tables) => tables,
         None => witness.prepare()?,
     };
@@ -445,15 +444,43 @@ pub(super) fn run(
     {
         return Err(RvmError::Statement);
     }
-    let setup = if let Some(handle) = shared {
+    Ok((base, prepared))
+}
+
+fn share_fixed(
+    shared: Option<&FixedCommitment>,
+    policy: super::Schedule,
+    fixed: &mut Arc<Vec<Fp>>,
+) -> Result<()> {
+    if let Some(handle) = shared {
         if handle.0.params() != policy
-            || (!Arc::ptr_eq(&base.columns[0], handle.0.table())
-                && &base.columns[0] != handle.0.table())
+            || (!Arc::ptr_eq(fixed, handle.0.table()) && fixed != handle.0.table())
         {
             return Err(RvmError::Statement);
         }
         // Release the compiler's duplicate 512 MiB before building the late tables.
-        base.columns[0] = Arc::clone(handle.0.table());
+        *fixed = Arc::clone(handle.0.table());
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    air: &(impl Air + Sync),
+    key: &Key,
+    public: PublicInputs,
+    (witness, tables): (&impl Prover, Option<Prepared>),
+    keep: bool,
+    shared: Option<&FixedCommitment>,
+    quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
+) -> Result<Vec<u8>> {
+    let mut timer = starkryoshka_transcript::phase("prep");
+    let policy = air.schedule();
+    let mut t = begin(air, key, public)?;
+    let mut out = Vec::new();
+    let (mut base, prepared) = prepare(witness, tables, policy)?;
+    timer.next("commit");
+    share_fixed(shared, policy, &mut base.columns[0])?;
+    let setup = if let Some(handle) = shared {
         handle.0.staged()
     } else {
         Committed::<StageA>::commit_setup(policy, &base.columns[0]).map_err(|_| RvmError::Whir)?
@@ -466,34 +493,56 @@ pub(super) fn run(
     let main = (base_trees.roots().0, values[0]);
     send(&mut out, main);
     let early = main_coins(&mut t, main)?;
+    timer.next("quotient");
     let (coords, q) = quotient(&mut t, &early)?;
     for v in q {
         out.extend(v.to_be_bytes());
     }
     let point = Point::new(&mut Native, early, coords, &q);
-    let first = match prepared {
-        Some(t) => t,
-        None => witness.first(&base, &point)?,
-    };
-    let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
-    let one = (staged.root(), first[0]);
+    timer.next("first");
+    let job = witness
+        .cell_count()
+        .filter(|_| prepared.is_none())
+        .map(|cells| accelerator::Lookup::First(fixed, base.rows, cells, &point));
+    let (first, source, head) = accelerator::generate(job, &base_trees.residents(), || {
+        prepared.map_or_else(|| witness.first(&base, &point), Ok)
+    })?;
+    timer.next("commit");
+    let staged = source.setup(policy, &first)?;
+    let one = (staged.root(), head);
     send(&mut out, one);
     let bus = second_bus(&mut t, one)?;
-    let second = witness.second(&base, &point, &first, &bus)?;
-    let late_trees = attach(staged, &second, keep)?;
-    let two = (late_trees.roots().0, second[0]);
+    timer.next("second");
+    let [f, m] = base_trees.residents();
+    let shape = air.shape();
+    let job = accelerator::Lookup::Second(shape.as_ref(), base.rows, &point, &bus);
+    let (second, source, head) =
+        accelerator::generate(Some(job), &[f, m, staged.resident()], || {
+            if first.is_empty() {
+                return Err(RvmError::Relation);
+            }
+            witness.second(&base, &point, &first, &bus)
+        })?;
+    timer.next("commit");
+    let late_trees = source.attach(staged, policy, &second, !keep)?;
+    let two = (late_trees.roots().0, head);
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
+    timer.next("zc");
+    let [fixed_tree, main_tree] = base_trees.residents();
+    let [first_tree, second_tree] = late_trees.residents();
     let (point, open) = zerocheck(
         &mut t,
         &mut out,
         [fixed, values, &first, &second],
+        [fixed_tree, main_tree, first_tree, second_tree],
         air,
         &relation,
     )?;
     for &v in open.as_flattened() {
         out.extend(v.to_be_bytes());
     }
+    timer.next("whir");
     let (eta, context) = batch(&mut t, &open)?;
     let batch = Batch {
         policy,
@@ -502,15 +551,20 @@ pub(super) fn run(
         open: &open,
         commitments: [key.fixed, main, one, two],
     };
-    let late = batch.prove_pair(2, context, [&first, &second], late_trees)?;
+    let (late, state) = batch.prove_pair(2, context, [one.1, two.1], late_trees)?;
     drop((first, second));
-    let state = batch.verify_pair(2, context, &late)?;
+    #[cfg(test)]
+    assert_eq!(state, batch.verify_pair(2, context, &late)?);
     out.extend(
         u32::try_from(late.len())
             .map_err(|_| RvmError::Encoding)?
             .to_be_bytes(),
     );
     out.extend(late);
-    out.extend(batch.prove_pair(0, continuation(state), [fixed, values], base_trees)?);
+    out.extend(
+        batch
+            .prove_pair(0, continuation(state), [fixed[0], values[0]], base_trees)?
+            .0,
+    );
     Ok(out)
 }

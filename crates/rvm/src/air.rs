@@ -1706,10 +1706,11 @@ pub(crate) fn block_constraints<A: Arith>(
     selectors: &[A::V; sel::COUNT],
     alpha: Ef,
     image: Digest,
+    bind: impl FnMut(Ef) -> A::V,
 ) -> A::V {
     let zero = a.zero();
     let relation = Relation {
-        alpha: powers(&mut Native, alpha).map(|v| a.constant(v)),
+        alpha: powers(&mut Native, alpha).map(bind),
         beta: [zero; bus::WIDTH],
         gamma: zero,
         public: zero,

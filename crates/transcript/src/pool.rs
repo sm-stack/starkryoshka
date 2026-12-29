@@ -49,6 +49,34 @@ pub fn prover_pool() -> Result<&'static ThreadPool, TranscriptError> {
     .map_err(|&error| error)
 }
 
+/// Optional coarse phase timing for standalone prover diagnostics. A phase
+/// spans an entire parallel operation, never an individual task or row.
+pub static PHASE_REPORTER: OnceLock<fn(&'static str, std::time::Duration)> = OnceLock::new();
+
+/// Elapsed wall time is reported on drop if instrumentation is installed.
+#[must_use]
+pub struct Phase(&'static str, Option<std::time::Instant>);
+impl Phase {
+    /// Finish this phase and start the next one on the same thread.
+    pub fn next(&mut self, name: &'static str) {
+        *self = phase(name);
+    }
+}
+impl Drop for Phase {
+    fn drop(&mut self) {
+        if let (Some(t), Some(report)) = (self.1, PHASE_REPORTER.get()) {
+            report(self.0, t.elapsed());
+        }
+    }
+}
+/// Start a coarse prover phase.
+pub fn phase(name: &'static str) -> Phase {
+    Phase(
+        name,
+        PHASE_REPORTER.get().map(|_| std::time::Instant::now()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

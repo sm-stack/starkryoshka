@@ -23,7 +23,7 @@ use starkryoshka_transcript::poseidon2::Digest;
 #[cfg(feature = "prover")]
 mod build;
 #[cfg(feature = "prover")]
-pub use build::{OneTreePrefix, materialize, prefix};
+pub use build::{OneTreePrefix, materialize, materialize_proved, prefix};
 
 /// Fixed wiring digest, independent of all shrink keys and public inputs.
 pub const IMAGE: Digest = [
@@ -494,18 +494,35 @@ pub fn evaluate_with<V: Scalar>(
     alpha: Ef,
     weights: &air::Batch<Ef>,
 ) -> V {
+    evaluate_bound(arithmetic, row, s, words, coins, alpha, weights, V::from)
+}
+
+/// Bind every statement and transcript dependent scalar, including derived
+/// powers, in a fixed order so a symbolic prover can reuse the traced plan.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_bound<V: Scalar>(
+    arithmetic: &mut impl air::Arith<V = V>,
+    row: &Row<V>,
+    s: &[V; COUNT],
+    words: &[Fp; 9],
+    coins: [Ef; 2],
+    alpha: Ef,
+    weights: &air::Batch<Ef>,
+    mut bind: impl FnMut(Ef) -> V,
+) -> V {
     let m = &row.main;
     let mut flags = [V::from(Ef::ZERO); sel::COUNT];
     flags.copy_from_slice(&s[..sel::COUNT]);
-    let mut z = air::block_constraints(arithmetic, row, &flags, alpha, IMAGE);
+    let mut z = air::block_constraints(arithmetic, row, &flags, alpha, IMAGE, &mut bind);
+    let factor = bind(alpha);
     let mix = |xs: &[V]| {
         xs.iter()
             .rev()
-            .fold(V::from(Ef::ZERO), |v, &x| v * V::from(alpha) + x)
+            .fold(V::from(Ef::ZERO), |v, &x| v * factor + x)
     };
     let public: [V; 9] =
-        core::array::from_fn(|j| triple(&m[12 + 3 * j..]) - V::from(Ef::from_base(words[j])));
-    z += s[sel::FIXED] * V::from(alpha.pow(4)) * mix(&public);
+        core::array::from_fn(|j| triple(&m[12 + 3 * j..]) - bind(Ef::from_base(words[j])));
+    z += s[sel::FIXED] * bind(alpha.pow(4)) * mix(&public);
     let width = [
         s[sel::DIGITS] * (m[48] - V::from(Ef::ONE)) + s[EIGHT],
         s[sel::DIGITS] * (m[49] - V::from(Ef::ONE)) + s[EIGHT] + s[NINE],
@@ -514,15 +531,15 @@ pub fn evaluate_with<V: Scalar>(
         s[sel::DIGITS] * m[52],
         s[sel::DIGITS] * m[53],
     ];
-    z += V::from(alpha.pow(47)) * mix(&width);
-    z += V::from(alpha.pow(60)) * (s[sel::FIRST] + s[sel::LAST]) * mix(&m[60..62]);
+    z += bind(alpha.pow(47)) * mix(&width);
+    z += bind(alpha.pow(60)) * (s[sel::FIRST] + s[sel::LAST]) * mix(&m[60..62]);
     // The leaf weights include the eight fixed zero-over-one fractions.
-    let terms = links(row, s, coins.map(V::from));
-    let mut leaf = V::from(weights.rest);
+    let terms = links(row, s, coins.map(&mut bind));
+    let mut leaf = bind(weights.rest);
     for (j, [a, b]) in terms.into_iter().enumerate() {
-        leaf += V::from(weights.num[j]) * a + V::from(weights.den[j]) * b;
+        leaf += bind(weights.num[j]) * a + bind(weights.den[j]) * b;
     }
-    z + V::from(proof::native::leaf_weight(alpha)) * leaf
+    z + bind(proof::native::leaf_weight(alpha)) * leaf
 }
 
 fn evaluate(

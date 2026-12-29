@@ -356,6 +356,7 @@ pub struct Committed<H: Hasher, const K0: usize = FOLD> {
     params: Params,
     table: Vec<Fp>,
     tree: Binary<H>,
+    answers: std::sync::OnceLock<([Ef; DEEP], [Vec<Ef>; DEEP])>,
 }
 
 impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
@@ -375,12 +376,14 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             return Err(Error::Params);
         }
         let rows: Vec<Vec<Fp>> = (0..r0)
+            .into_par_iter()
             .map(|i| (0..WIDTH0).map(|j| table[i + r0 * j]).collect())
             .collect();
         let tree = Binary::commit(TREE[0], params.domain_log[0], &rows)?;
         Ok(Self {
             params,
             table: table.to_vec(),
+            answers: std::sync::OnceLock::new(),
             tree,
         })
     }
@@ -414,7 +417,9 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
     /// Fails on transcript errors.
     pub fn deep(&self, t: &mut Transcript<H>) -> Result<(Deep<K0>, Vec<u8>)> {
         let (z, beta) = draw_samples::<H, K0>(t, b"beep/z0", b"beep/b0")?;
-        let y = combine(&beta, &self.answers0(&z));
+        let answers = self.answers0(&z);
+        let y = combine(&beta, &answers);
+        let _ = self.answers.set((z, answers));
         absorb_answers(t, b"beep/y0", &y)?;
         let bytes = y.iter().flat_map(|x| x.to_be_bytes()).collect();
         Ok((Deep { z, beta, y }, bytes))
@@ -490,7 +495,11 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         let mut f: Vec<Ef> = self.table.iter().map(|&x| Ef::from_base(x)).collect();
         let mut w = weights.to_vec();
         let mut claim = claim;
-        let mut early = self.answers0(&deep.z);
+        let mut early = self
+            .answers
+            .get()
+            .filter(|(z, _)| *z == deep.z)
+            .map_or_else(|| self.answers0(&deep.z), |(_, a)| a.clone());
         sumcheck(
             t, &mut f, &mut w, &mut claim, 0, &deep.beta, &mut early, &mut out,
         )?;

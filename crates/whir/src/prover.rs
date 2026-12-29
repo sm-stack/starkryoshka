@@ -953,6 +953,48 @@ impl Resident for ZeroTree {
 }
 
 impl<'a> StagedSetup<'a, StageA> {
+    /// Get the resident input for a subsequent prover operation.
+    #[must_use]
+    pub fn resident(&self) -> Option<&dyn Resident> {
+        match &self.setup.tree {
+            Backing::Resident(_, h) => Some(h.as_ref()),
+            Backing::Host(_) => None,
+        }
+    }
+
+    /// Import a device-generated base commitment for tensor openings only.
+    /// # Errors
+    /// Rejects schedules outside the resident dual profile.
+    pub fn from_resident(params: WhirParams<'a>, tree: Arc<dyn Resident>) -> Result<Self> {
+        params.validate_suite(true)?;
+        if params.batch_size != 2 || params.zk() || params.k(0) != 4 || params.frontier_depth != 0 {
+            return Err(Error::Params);
+        }
+        Ok(Self {
+            params,
+            setup: Oracle {
+                table: Cow::Borrowed(&[]),
+                storage: Storage::Full,
+                tree: Backing::Resident(tree.root(), tree),
+            },
+        })
+    }
+
+    /// Attach a device-generated base commitment for tensor openings only.
+    /// # Errors
+    /// Rejects incompatible schedules or missing setup handles.
+    pub fn attach_resident(self, tree: Arc<dyn Resident>) -> Result<Committed<'a, StageA>> {
+        if self.resident().is_none() {
+            return Err(Error::Params);
+        }
+        let witness = Self::from_resident(self.params, tree)?.setup;
+        Ok(Committed {
+            params: self.params,
+            setup: Some(self.setup),
+            witness,
+        })
+    }
+
     /// Attach a Stage A witness. Only this backend hashes the payload
     /// independently of the index, so an all-zero transform can repeat a leaf.
     ///
@@ -1093,6 +1135,29 @@ impl Block {
             Ok(a.dense(table, weight, folds)?.map(|s| Self(vec![s])))
         }
     }
+    fn project(
+        pair: [Option<&dyn Resident>; 2],
+        alpha: Ef,
+        terms: &[Tensor],
+        claim: Ef,
+    ) -> Result<Option<Self>> {
+        let [Some(setup), Some(witness)] = pair else {
+            return Ok(None);
+        };
+        let mut total = Ef::ZERO;
+        let mut sessions = Vec::new();
+        for term in terms {
+            let Some((dot, session)) = witness.project(setup, alpha, term)? else {
+                return Ok(None);
+            };
+            total += dot;
+            sessions.push(session);
+        }
+        if total != claim {
+            return Err(Error::Claim);
+        }
+        Ok(Some(Self(sessions)))
+    }
     fn messages(&mut self) -> Result<[Ef; 2]> {
         let mut out = [Ef::ZERO; 2];
         for session in &mut self.0 {
@@ -1141,7 +1206,7 @@ struct Lazy<'t> {
 impl<'t> Lazy<'t> {
     fn new(tables: [Cow<'t, [Fp]>; 2], alpha: Ef, terms: Vec<Tensor>) -> Self {
         let sums = terms
-            .iter()
+            .par_iter()
             .map(|t| {
                 let mut sum = vec![Ef::ZERO; t.rows.len()];
                 sum.par_chunks_mut(SERIAL)
@@ -1193,7 +1258,12 @@ impl<'t> Lazy<'t> {
         self.coins.push(coin);
     }
     /// The folded combination of both tables and its dense weights.
-    fn finish(self) -> [Vec<Ef>; 2] {
+    fn finish(
+        self,
+        pair: Option<(&dyn Resident, &dyn Resident, u32)>,
+        next: &mut Option<Arc<dyn Resident>>,
+        continuation: &mut Option<Box<dyn Dense>>,
+    ) -> Result<[Vec<Ef>; 2]> {
         let mut eq = vec![Ef::ONE];
         for &x in &self.coins {
             let high: Vec<Ef> = eq.iter().map(|&v| v * x).collect();
@@ -1204,18 +1274,36 @@ impl<'t> Lazy<'t> {
         }
         let scaled: Vec<Ef> = eq.iter().map(|&e| self.alpha * e).collect();
         let [witness, setup] = &self.tables;
-        let table: Vec<Ef> = witness
-            .par_chunks_exact(eq.len())
-            .zip(setup.par_chunks_exact(eq.len()))
-            .with_min_len(SERIAL / eq.len())
-            .map(|(w, s)| {
-                let mut v = Ef::ZERO;
-                for (((&e, &a), &w), &s) in eq.iter().zip(&scaled).zip(w).zip(s) {
-                    v += e * w + a * s;
-                }
-                v
-            })
-            .collect();
+        let mut table = Vec::new();
+        if let Some((w, s, log)) = pair {
+            if let Some(session) = w.expand(s, [&eq, &scaled], &self.terms)? {
+                *next = Some(session.commit(log)?.ok_or(Error::Relation)?);
+                *continuation = Some(session);
+                return Ok([Vec::new(), Vec::new()]);
+            }
+            if witness.is_empty() || setup.is_empty() {
+                return Err(Error::Relation);
+            }
+            table.resize(witness.len() / eq.len(), Ef::ZERO);
+            *next = w.fold_pair(s, [&eq, &scaled], log, &mut table)?;
+        }
+        if next.is_none() {
+            if witness.is_empty() || setup.is_empty() {
+                return Err(Error::Relation);
+            }
+            table = witness
+                .par_chunks_exact(eq.len())
+                .zip(setup.par_chunks_exact(eq.len()))
+                .with_min_len(SERIAL / eq.len())
+                .map(|(w, s)| {
+                    let mut v = Ef::ZERO;
+                    for (((&e, &a), &w), &s) in eq.iter().zip(&scaled).zip(w).zip(s) {
+                        v += e * w + a * s;
+                    }
+                    v
+                })
+                .collect();
+        }
         let mut weight = vec![Ef::ZERO; table.len()];
         for t in &self.terms {
             weight
@@ -1227,7 +1315,7 @@ impl<'t> Lazy<'t> {
                     }
                 });
         }
-        [table, weight]
+        Ok([table, weight])
     }
 }
 
@@ -1329,6 +1417,17 @@ impl<'a, H: Backend> Committed<'a, H> {
             setup: oracle,
         })
     }
+    /// Backend handles in coefficient order (setup then witness). These
+    /// borrow the exact commitments used by this opening, even when setup
+    /// came from a shared registration.
+    #[must_use]
+    pub fn residents(&self) -> [Option<&dyn Resident>; 2] {
+        [self.setup.as_ref(), Some(&self.witness)].map(|o| match &o?.tree {
+            Backing::Resident(_, h) => Some(h.as_ref()),
+            Backing::Host(_) => None,
+        })
+    }
+
     /// Public witness and setup roots, respectively.
     #[must_use]
     pub fn roots(&self) -> (H::Digest, H::Digest) {
@@ -1405,7 +1504,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         claims: &[Claim],
         linear: Option<LinearClaim>,
     ) -> Result<Proof> {
-        self.open_batch(context, claims, linear, None)
+        self.open_batch(context, claims, linear, None).map(|x| x.0)
     }
 
     /// Open a context-derived full linear functional and the constant in slot zero.
@@ -1444,6 +1543,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             None,
             Some((Functional::Dense(weights), value, Ef::ZERO, prefix)),
         )
+        .map(|x| x.0)
     }
 
     /// Open a shared context-derived linear functional simultaneously on both committed
@@ -1462,8 +1562,33 @@ impl<'a, H: Backend> Committed<'a, H> {
         value_witness: Ef,
         value_setup: Ef,
     ) -> Result<Proof> {
+        self.prove_direct_dual_state(
+            context,
+            terms,
+            first_witness,
+            first_setup,
+            value_witness,
+            value_setup,
+        )
+        .map(|x| x.0)
+    }
+
+    /// As [`Self::prove_direct_dual`], returning the final transcript state
+    /// for the next prover without replaying the opening.
+    ///
+    /// # Errors
+    /// Rejects mismatched dimensions or false claims.
+    pub fn prove_direct_dual_state(
+        self,
+        context: H::Digest,
+        terms: &[Tensor],
+        first_witness: Ef,
+        first_setup: Ef,
+        value_witness: Ef,
+        value_setup: Ef,
+    ) -> Result<(Proof, H::Digest)> {
         let point = [Ef::ZERO; super::MAX_N];
-        let size = self.witness.table.len();
+        let size = 1usize << self.params.log_degree;
         let fits = |t: &Tensor| {
             t.rows.len().is_power_of_two()
                 && t.rows.len() >= 1 << self.params.k(0)
@@ -1495,8 +1620,13 @@ impl<'a, H: Backend> Committed<'a, H> {
         claims: &[Claim],
         linear: Option<LinearClaim>,
         direct: Option<(Functional, Ef, Ef, Option<usize>)>,
-    ) -> Result<Proof> {
+    ) -> Result<(Proof, H::Digest)> {
         let p = self.params;
+        let device_only = self.witness.table.is_empty()
+            || self.setup.as_ref().is_some_and(|s| s.table.is_empty());
+        if device_only && !matches!(direct, Some((Functional::Tensor(_), ..))) {
+            return Err(Error::Params);
+        }
         let (witness_root, setup_root) = self.roots();
         let statement = Statement {
             context,
@@ -1511,6 +1641,8 @@ impl<'a, H: Backend> Committed<'a, H> {
         let storage = self.witness.storage;
         let (mut table, mut weight) = (Vec::new(), Vec::new());
         let mut lazy = None;
+        let mut projected = None;
+        let mut continuation: Option<Box<dyn Dense>> = None;
         if let Some((Functional::Tensor(terms), ..)) = direct {
             let setup = self.setup.as_ref().ok_or(Error::Params)?;
             // The point claim is the coefficient in slot zero.
@@ -1529,10 +1661,27 @@ impl<'a, H: Backend> Committed<'a, H> {
             }));
             // Staged commitments borrow their tables, so this copies none.
             let tables = [self.witness.table.clone(), setup.table.clone()];
-            let state = Lazy::new(tables, st.alpha, all);
-            if state.claim() != st.claim {
-                return Err(Error::Claim);
-            }
+            let timer = starkryoshka_transcript::phase("whir_lazy");
+            projected = Block::project(self.residents(), st.alpha, &all, st.claim)?;
+            let state = if projected.is_some() {
+                Lazy {
+                    tables,
+                    alpha: st.alpha,
+                    terms: all,
+                    sums: Vec::new(),
+                    coins: Vec::new(),
+                }
+            } else {
+                if device_only {
+                    return Err(Error::Relation);
+                }
+                let state = Lazy::new(tables, st.alpha, all);
+                if state.claim() != st.claim {
+                    return Err(Error::Claim);
+                }
+                state
+            };
+            drop(timer);
             lazy = Some(state);
         } else {
             table = self.combined_table(st.alpha);
@@ -1561,7 +1710,12 @@ impl<'a, H: Backend> Committed<'a, H> {
             let mut coins = [Ef::ZERO; super::MAX_BLOCK.ilog2() as usize];
             let coins = &mut coins[..p.k(i) as usize];
             // A private rank certificate reads individual weights every fold.
-            let mut block = if rank.is_none() {
+            let resuming = continuation.is_some();
+            let mut block = if let Some(session) = continuation.take() {
+                Some(Block(vec![session]))
+            } else if projected.is_some() {
+                projected.take()
+            } else if rank.is_none() {
                 Block::start(lazy.as_ref(), &table, &weight, coins.len())?
             } else {
                 None
@@ -1593,11 +1747,41 @@ impl<'a, H: Backend> Committed<'a, H> {
                     fold(&mut weight, coin);
                 }
             }
+            let domain = (!last && H::ALGEBRAIC && p.k(i + 1) == 4 && p.frontier_depth == 0)
+                .then(|| p.domain(i + 1));
+            let mut folded = None;
             if let Some(device) = block {
-                device.read(lazy.as_mut(), &mut table, &mut weight, coins)?;
+                if lazy.is_none()
+                    && let Some(log) = domain
+                {
+                    let _timer = starkryoshka_transcript::phase("whir_commit");
+                    folded = device.0[0].commit(log)?;
+                }
+                if resuming && folded.is_some() {
+                    continuation = device.0.into_iter().next();
+                } else {
+                    if resuming {
+                        let n = 1usize << (p.n() - used);
+                        table.resize(n << coins.len(), Ef::ZERO);
+                        weight.resize(table.len(), Ef::ZERO);
+                    }
+                    device.read(lazy.as_mut(), &mut table, &mut weight, coins)?;
+                }
             }
             if let Some(state) = lazy.take() {
-                [table, weight] = state.finish();
+                let timer = starkryoshka_transcript::phase("whir_finish");
+                let pair = match (
+                    domain,
+                    &first.as_ref().ok_or(Error::Params)?.tree,
+                    self.setup.as_ref().map(|o| &o.tree),
+                ) {
+                    (Some(log), Backing::Resident(_, w), Some(Backing::Resident(_, s))) => {
+                        Some((w.as_ref(), s.as_ref(), log))
+                    }
+                    _ => None,
+                };
+                [table, weight] = state.finish(pair, &mut folded, &mut continuation)?;
+                drop(timer);
             }
             let mut constraints = Vec::new();
             let mut next = None;
@@ -1617,14 +1801,29 @@ impl<'a, H: Backend> Committed<'a, H> {
                 // Borrow while building the next tree. Defer the copy
                 // needed for the next opening until both previous trees
                 // have been released (96 MiB of overlap at n26).
-                let committed =
-                    Oracle::<H, Ef>::new(p, i + 1, tree_id(i + 1), table.as_slice(), storage)?;
+                let timer = starkryoshka_transcript::phase("whir_commit");
+                let committed = if let Some(handle) = folded {
+                    Oracle::<H, Ef> {
+                        table: Cow::Borrowed(&table),
+                        storage,
+                        tree: Backing::Resident(H::stage_digest(handle.root())?, handle),
+                    }
+                } else {
+                    Oracle::<H, Ef>::new(p, i + 1, tree_id(i + 1), table.as_slice(), storage)?
+                };
+                drop(timer);
                 let digest = committed.root();
                 H::write_root(&mut out, digest);
                 st.t.absorb_digest(b"root", round(i + 1), &digest)?;
                 next = Some(committed.tree);
                 let point = ood(&mut st.t, round(i + 1), p.n() - used, p.domain(i + 1))?;
-                let answer = horner(&table, point);
+                let timer = starkryoshka_transcript::phase("whir_ood");
+                let answer = if let Some(session) = &mut continuation {
+                    session.evaluate(point)?
+                } else {
+                    parallel_horner(&table, point)
+                };
+                drop(timer);
                 if let Some(check) = &mut rank {
                     check.ood(point);
                 }
@@ -1700,7 +1899,25 @@ impl<'a, H: Backend> Committed<'a, H> {
             constraints.extend(shifts);
             st.t.absorb_fields(b"shift", round(i), &answers)?;
             let gamma = st.t.challenge_field(b"gamma", round(i))?;
-            combine(&mut st.claim, &mut weight, gamma, constraints);
+            let timer = starkryoshka_transcript::phase("whir_combine");
+            combine(
+                &mut st.claim,
+                &mut weight,
+                gamma,
+                constraints,
+                continuation.as_deref_mut(),
+            )?;
+            // Return small pairs before the next block would underfill a reduction.
+            let len = 1usize << (p.n() - used);
+            if !last
+                && len <= 4096
+                && let Some(session) = continuation.take()
+            {
+                table.resize(len, Ef::ZERO);
+                weight.resize(len, Ef::ZERO);
+                session.read(Some(&mut table), &mut weight)?;
+            }
+            drop(timer);
             if last {
                 // Only public data remain. Reduce the final evaluations and
                 // the residual inner product together, with no new oracle.
@@ -1710,17 +1927,36 @@ impl<'a, H: Backend> Committed<'a, H> {
         if let Some(check) = rank {
             check.verify()?;
         }
-        Ok(out)
+        Ok((out, st.t.state()))
     }
 }
 
-fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, Ef)>) {
+// Each chunk is in increasing degree order. Reduce chunk values in
+// reverse order at x^SERIAL, including the final short chunk.
+fn parallel_horner(table: &[Ef], x: Ef) -> Ef {
+    if table.len() <= SERIAL {
+        return horner(table, x);
+    }
+    let chunks: Vec<_> = table.par_chunks(SERIAL).map(|v| horner(v, x)).collect();
+    horner(&chunks, x.pow(SERIAL as u64))
+}
+
+fn combine(
+    claim: &mut Ef,
+    weight: &mut [Ef],
+    gamma: Ef,
+    constraints: Vec<(Ef, Ef)>,
+    session: Option<&mut (dyn Dense + 'static)>,
+) -> Result<()> {
     let mut power = Ef::ONE;
     let mut terms = Vec::with_capacity(constraints.len());
     for (point, value) in constraints {
         power *= gamma;
         *claim += power * value;
         terms.push((point, power));
+    }
+    if let Some(session) = session {
+        return session.combine(&terms);
     }
     weight
         .par_chunks_mut(SERIAL)
@@ -1741,6 +1977,7 @@ fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, E
                 }
             }
         });
+    Ok(())
 }
 
 fn finish<H: Backend>(

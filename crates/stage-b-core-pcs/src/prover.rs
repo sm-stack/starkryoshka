@@ -15,6 +15,7 @@ use starkryoshka_beep::{
     recursive::{PUBLIC, Reduction},
 };
 use starkryoshka_field::{Ef, Fp};
+use starkryoshka_rvm::accelerator::{ACCELERATOR, Job, TAIL};
 use starkryoshka_rvm::poly::{eq_table, interpolate};
 use starkryoshka_transcript::Keccak256Hasher as KH;
 const WIDTH: usize = COLS + NEXT.len() + SHIFT.len() + sel::COUNT;
@@ -41,13 +42,7 @@ fn split(row: &[Ef]) -> Split {
     (cur, next, shift, s)
 }
 
-fn zerocheck(
-    table: &[Fp],
-    consts: &[[Fp; 4]; 2],
-    alpha: Ef,
-    rho: &[Ef; ROUNDS],
-    mut coin: impl FnMut(&[Ef; DEGREE]) -> Result<Ef>,
-) -> Result<Zerocheck> {
+fn columns(table: &[Fp]) -> Vec<Vec<Ef>> {
     let get = |row: usize, col: usize| -> Ef {
         if row < ROWS {
             Ef::from_base(table[slot(row, col)])
@@ -72,39 +67,69 @@ fn zerocheck(
                 .collect(),
         );
     }
+    cols
+}
+
+fn zerocheck(
+    table: &[Fp],
+    consts: &[[Fp; 4]; 2],
+    alpha: Ef,
+    rho: &[Ef; ROUNDS],
+    mut coin: impl FnMut(&[Ef; DEGREE]) -> Result<Ef>,
+) -> Result<Zerocheck> {
+    let mut device = ACCELERATOR
+        .get()
+        .map(|a| a.start(Job::Outer(table, consts, alpha)))
+        .transpose()?
+        .flatten();
+    let mut cols = if device.is_some() {
+        vec![Vec::new(); WIDTH]
+    } else {
+        columns(table)
+    };
     let mut claim = Ef::ZERO;
     let mut messages = Vec::with_capacity(ROUNDS);
     let mut point = [Ef::ZERO; ROUNDS];
     for j in 0..ROUNDS {
-        let half = cols[0].len() / 2;
+        let half = ROWS >> (j + 1);
         let weights = eq_table(&rho[j + 1..]);
-        let values = (0..half)
-            .into_par_iter()
-            .with_min_len(8)
-            .map(|i| {
-                let mut row: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i]);
-                let step: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i + 1] - row[k]);
-                let mut out = [Ef::ZERO; DEGREE + 1];
-                for (index, o) in out.iter_mut().enumerate() {
-                    if index != 0 {
-                        starkryoshka_field::packed::advance(&mut row, &step);
+        let omit = usize::from(rho[j] != Ef::ZERO);
+        let mut values = if let Some(d) = &mut device {
+            d.samples(&weights, 1 << omit)?
+        } else {
+            (0..half)
+                .into_par_iter()
+                .with_min_len(8)
+                .map(|i| {
+                    let mut row: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i]);
+                    let step: [Ef; WIDTH] = core::array::from_fn(|k| cols[k][2 * i + 1] - row[k]);
+                    let mut out = [Ef::ZERO; DEGREE + 1];
+                    for (index, o) in out.iter_mut().enumerate() {
+                        if index != 0 {
+                            starkryoshka_field::packed::advance(&mut row, &step);
+                        }
+                        if index == omit {
+                            continue;
+                        }
+                        let (cur, next, shift, s) = split(&row);
+                        *o = weights[i] * evaluate(&cur, &next, &shift, &s, consts, alpha);
                     }
-                    let (cur, next, shift, s) = split(&row);
-                    *o = weights[i] * evaluate(&cur, &next, &shift, &s, consts, alpha);
-                }
-                out
-            })
-            .reduce(
-                || [Ef::ZERO; DEGREE + 1],
-                |mut a, b| {
-                    for (x, y) in a.iter_mut().zip(b) {
-                        *x += y;
-                    }
-                    a
-                },
-            );
-        if (Ef::ONE - rho[j]) * values[0] + rho[j] * values[1] != claim {
-            return Err(Error::Relation);
+                    out
+                })
+                .reduce(
+                    || [Ef::ZERO; DEGREE + 1],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b) {
+                            *x += y;
+                        }
+                        a
+                    },
+                )
+        };
+        if let Some(inv) = rho[j].inv() {
+            values[1] = values[0] + (claim - values[0]) * inv;
+        } else {
+            values[0] = claim;
         }
         let mut c = values;
         interpolate(&mut c).ok_or(Error::Relation)?;
@@ -113,6 +138,19 @@ fn zerocheck(
         claim = c.iter().rev().fold(Ef::ZERO, |acc, &x| acc * r + x);
         messages.push(message);
         point[j] = r;
+        if let Some(d) = &mut device {
+            if half == TAIL {
+                let mut tail = vec![Ef::ZERO; TAIL * WIDTH];
+                d.fold(r, &mut tail)?;
+                for (k, col) in cols.iter_mut().enumerate() {
+                    col.extend(tail[k..].iter().step_by(WIDTH).copied());
+                }
+                device = None;
+            } else {
+                d.fold(r, &mut [])?;
+            }
+            continue;
+        }
         cols.par_iter_mut().for_each(|col| {
             starkryoshka_field::packed::fold_in_place(col, r);
             col.truncate(half);
@@ -196,6 +234,7 @@ fn wrap(core: CheckedCore) -> Result<Vec<u8>> {
         table,
     } = core;
     let raw = raw.as_slice();
+    let mut timer = starkryoshka_transcript::phase("beep");
     let oracle = beep::Committed::<KH>::new(PRODUCTION, &table)?;
     let root = oracle.root();
     let mut t = Outer::transcript(public, &root, raw)?;
@@ -203,12 +242,14 @@ fn wrap(core: CheckedCore) -> Result<Vec<u8>> {
     let (alpha, rho) = Outer::challenges(&mut t)?;
 
     let mut j = 0u32;
+    timer.next("zc");
     let z = zerocheck(&table, &p.roots, alpha, &rho, |msg| {
         t.absorb_fields(b"round", j, msg)?;
         let r = t.challenge_field(b"coin", j)?;
         j += 1;
         Ok(r)
     })?;
+    timer.next("beep");
     t.absorb_fields(b"stage-b-rvm/opening", 0, &z.openings)?;
     let (delta, group) = Outer::batching(&mut t)?;
     let eq = eq_table(&z.point);

@@ -25,8 +25,13 @@ impl<'a> Simulation<'a> {
         let mut plan = Plan::compile(job, &input)?;
         plan.constants = plan.bind(&input.params);
         assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+        assert!(plan.slots <= MAX_SLOTS);
         eprintln!(
-            "rows={} slots={} wave={} scratch={} code={}",
+            "{} rows={} slots={} wave={} scratch={} code={}",
+            match &input.key.kind {
+                Kind::Late(s) => String::from_utf8_lossy(s).into_owned(),
+                other => format!("{other:?}"),
+            },
             input.height,
             plan.slots,
             plan.wave,
@@ -92,6 +97,9 @@ impl<'a> Simulation<'a> {
 
 impl Plan {
     fn run(&self, block: usize, line: &[Ef]) -> Ef {
+        self.interpret(block, line, false)
+    }
+    fn interpret(&self, block: usize, line: &[Ef], round_zero: bool) -> Ef {
         let [range, base] = self.blocks[block];
         let start = range as u32 as usize;
         let mut reg = vec![None; self.slots];
@@ -109,15 +117,36 @@ impl Plan {
                 get((lo >> 48) as u16),
                 get(hi as u16),
             );
+            let mask = if round_zero { hi >> 16 } else { 0 };
+            for (i, v) in [a, b, c].iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    assert_eq!(v.0[1..], [Fp::ZERO; 2]);
+                }
+            }
             previous = last;
-            last = match lo as u16 {
-                1 => a + b,
-                2 => a - b,
-                3 => a * b.0[0] + c,
-                4 => a * b + c,
-                5 => (a + b.0[0]).pow(7),
-                6 => a,
-                col => line[(col - 16) as usize],
+            let op = lo as u16;
+            last = if mask == 7 && op < 16 {
+                let (x, y, z) = (a.0[0], b.0[0], c.0[0]);
+                Ef::from_base(match op {
+                    1 => x + y,
+                    2 => x - y,
+                    3 | 4 => x * y + z,
+                    5 => (x + y).pow(7),
+                    6 => x,
+                    _ => unreachable!(),
+                })
+            } else {
+                match op {
+                    1 => a + b,
+                    2 => a - b,
+                    3 => a * b.0[0] + c,
+                    4 if mask & 3 == 0 => a * b + c,
+                    5 => (a + b.0[0]).pow(7),
+                    6 => a,
+                    4 if mask & 1 != 0 => b * a.0[0] + c,
+                    4 if mask & 2 != 0 => a * b.0[0] + c,
+                    col => line[(col - 16) as usize],
+                }
             };
             let dst = (lo >> 16) as u16;
             if dst != 0x7fff {
@@ -131,7 +160,8 @@ impl Plan {
 impl Rows for Simulation<'_> {
     fn samples(&mut self, eq: &[Ef], skip: u16) -> std::result::Result<[Ef; 9], RvmError> {
         Ok(self.sums(eq, skip, |block, line| {
-            self.plan.run(self.offset + block, line)
+            self.plan
+                .interpret(self.offset + block, line, self.point.is_empty())
         }))
     }
     fn fold(&mut self, coin: Ef, tail: &mut [Ef]) -> std::result::Result<(), RvmError> {
@@ -151,6 +181,14 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
     let main = |i| x[i];
     let next = |i| x[COLS + i];
     match job {
+        Job::Outer(_, roots, alpha) => outer::evaluate_with(
+            &std::array::from_fn(main),
+            &std::array::from_fn(next),
+            &std::array::from_fn(|i| x[COLS + stage::NEXT.len() + i]),
+            x[stage::OPENINGS..].try_into().unwrap(),
+            &roots.map(|r| r.map(Ef::from_base)),
+            alpha,
+        ),
         Job::Generic(l, r, _) => {
             let row = Row {
                 main: std::array::from_fn(main),
@@ -187,9 +225,80 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
 }
 
 fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
+    check_rows(job, backend, None)
+}
+
+fn check_rows(
+    job: Job<'_>,
+    backend: Option<&dyn Accelerator>,
+    case_dimensions: Option<(usize, usize)>,
+) -> Result<()> {
     let mut sim = Simulation::new(job)?;
     let (h, w) = (sim.height, sim.width);
-    let mut gpu = backend.map(|b| b.start(job).unwrap().unwrap());
+    if let Some((rows, cells)) = case_dimensions {
+        assert_eq!((h, rows), (1 << 19, 432_978));
+        assert!(cells > 0 && cells <= rows);
+    }
+    let mut gpu = if let Some(backend) = backend {
+        // Test the production path, including the direct base pointers. Drop
+        // the tree handles before sampling to check session ownership.
+        #[cfg(feature = "cuda")]
+        let (handles, job) = {
+            use starkryoshka_whir::accelerator::{ACCELERATOR, Table};
+            let (tables, log) = match &job {
+                Job::Generic(l, _, t) => (&t[..], if l.row_log == 14 { 28 } else { 26 }),
+                Job::Late(shape, _, t) => (&t[..], if *shape == Vadcop.shape() { 24 } else { 28 }),
+                _ => (&[][..], 0),
+            };
+            let mut trees = Vec::new();
+            for &t in tables {
+                trees.push(
+                    ACCELERATOR
+                        .get()
+                        .unwrap()
+                        .commit(Table::Base(t), log)?
+                        .ok_or("missing base tree")?,
+                );
+            }
+            // Compare the two device-generated commitments with the CPU
+            // witnesses, then start the row session without either host table.
+            if let (Some((rows, cells)), Job::Late(shape, r, [fixed, main, ..])) =
+                (case_dimensions, job)
+            {
+                use starkryoshka_rvm::accelerator::Lookup;
+                assert_eq!(shape, CaseA.shape());
+                assert_eq!(log, 28);
+                let expected = [trees[2].root(), trees[3].root()];
+                trees.truncate(2);
+                let jobs = [
+                    Lookup::First(fixed, rows, cells, &r.point),
+                    Lookup::Second(shape, rows, &r.point, &r.bus),
+                ];
+                for (lookup, root) in jobs.into_iter().zip(expected) {
+                    let inputs = trees.iter().map(|tree| tree.as_ref()).collect::<Vec<_>>();
+                    let witness = backend
+                        .lookup(lookup, &inputs)?
+                        .ok_or("Case A lookup declined")?;
+                    let tree = witness.commit(log)?;
+                    assert_eq!(tree.root(), root);
+                    trees.push(tree);
+                }
+                (trees, Job::Late(shape, r, [fixed, main, &[], &[]]))
+            } else {
+                (trees, job)
+            }
+        };
+        #[cfg(feature = "cuda")]
+        let session = backend.committed(
+            job,
+            &handles.iter().map(|h| Some(h.as_ref())).collect::<Vec<_>>(),
+        )?;
+        #[cfg(not(feature = "cuda"))]
+        let session = backend.start(job)?;
+        Some(session.ok_or("row backend declined")?)
+    } else {
+        None
+    };
     let mut n = h / 2;
     while n >= BLOCK {
         let mut eq = vec![Ef::ZERO; n];
@@ -234,7 +343,10 @@ fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
         if n == BLOCK {
             assert_eq!(sim.offset, sim.plan.blocks.len());
             let main = match job {
-                Job::Generic(_, _, [m, _]) | Job::Fixed(m, ..) | Job::Late(_, _, [m, ..]) => m,
+                Job::Generic(_, _, [m, _])
+                | Job::Outer(m, ..)
+                | Job::Fixed(m, ..)
+                | Job::Late(_, _, [m, ..]) => m,
             };
             for i in [0, BLOCK - 1] {
                 let mut shifted: Vec<_> = (i * h / BLOCK..(i + 1) * h / BLOCK)
@@ -281,10 +393,32 @@ fn generic(backend: Option<&dyn Accelerator>) -> Result<()> {
             ..Layout::SHRINK_N20
         };
         let table = crate::reference::input(COLS << row_log);
-        check(Job::Generic(&layout, &r, [&table, &table]), backend)?;
+        let mut aux = table.clone();
+        aux.reverse();
+        let job = Job::Generic(&layout, &r, [&table, &aux]);
+        let full = Inputs::new(job)?.unwrap();
+        let compact = Inputs::prepare(job, true)?.unwrap();
+        assert!(full.key == compact.key);
+        let (Base::Packed(all), Base::Packed(flags)) = (full.base, compact.base) else {
+            unreachable!()
+        };
+        assert_eq!(&all[GENERIC_FLAGS << row_log..], flags);
+        check(job, backend)?;
     }
     Ok(())
 }
+pub(crate) fn outer_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
+    let table = crate::reference::input(stage::SIZE);
+    check(
+        Job::Outer(&table, &[[Fp::TWO; 4], [Fp::ONE; 4]], challenge(7)),
+        backend,
+    )
+}
+#[test]
+fn outer_n17() -> Result<()> {
+    outer_rows(None)
+}
+
 fn fixed_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
     let table = crate::reference::input(COLS << 13);
     let w = air::Batch {
@@ -339,6 +473,33 @@ fn generic_bridge_and_shrink() -> Result<()> {
     generic(None)
 }
 #[test]
+fn rebind_fixed_plan() -> Result<()> {
+    let table = crate::reference::input(COLS << 13);
+    let mut shared: Option<(Key, Plan)> = None;
+    for x in [Ef::ZERO, challenge(17)] {
+        let w = air::Batch {
+            num: std::array::from_fn(|i| challenge(i) + x),
+            den: std::array::from_fn(|i| challenge(i + 24) * x),
+            rest: x,
+        };
+        let words = [x.0[0]; 9];
+        let job = Job::Fixed(&table, &words, [x, x * x], x, &w);
+        let input = Inputs::new(job)?.unwrap();
+        if let Some((key, _)) = &shared {
+            assert!(key == &input.key);
+        } else {
+            let plan = Plan::compile(job, &input)?;
+            shared = Some((input.key, plan));
+        }
+        let (_, plan) = shared.as_mut().unwrap();
+        plan.constants = plan.bind(&input.params);
+        let line: Vec<_> = (0..input.width).map(challenge).collect();
+        assert_eq!(plan.run(plan.blocks.len() - 1, &line), native(job, &line));
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_n19() -> Result<()> {
     fixed_rows(None)
 }
@@ -355,6 +516,7 @@ pub(crate) fn device() -> Result<()> {
         .as_ref();
     generic(Some(gpu))?;
     fixed_rows(Some(gpu))?;
+    outer_rows(Some(gpu))?;
     zisk(Some(gpu))?;
     production(Some(gpu))
 }
@@ -381,7 +543,7 @@ fn relation() -> late::Relation {
 }
 
 #[test]
-fn n26_masked_lines() -> Result<()> {
+fn n25_n26_masked_lines() -> Result<()> {
     assert_eq!(wave(1 << 20, usize::MAX), None);
     assert_eq!(wave(1 << 20, MAX_SLOTS + 1), None);
     assert_eq!(wave(1 << 20, 0), None);
@@ -393,6 +555,15 @@ fn n26_masked_lines() -> Result<()> {
             let job = Job::Late(shape, &r, [&[]; 4]);
             let mut plan = Plan::for_masks(job, height, vec![mask])?;
             assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+            assert!(plan.slots <= MAX_SLOTS);
+            if mask == all {
+                eprintln!(
+                    "{} all selectors slots={} code={}",
+                    String::from_utf8_lossy(shape),
+                    plan.slots,
+                    plan.code.len()
+                );
+            }
             // Reuse the same bytecode across different transcripts.
             for rho in [challenge(33), Ef::ZERO] {
                 r.point.early.rho = rho;
@@ -447,7 +618,18 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         };
         let two = exec.second(&base, p, &one, &r.bus)?;
         let tables = [base.columns[0].as_slice(), &base.columns[1], &one, &two];
+        lookup::tests::compare(tables, &r, base.rows, exec.cell_count())?;
         let job = Job::Late(shape, &r, tables);
+        // GPU lookups leave no host coefficients for the generated tables.
+        let first_host = if shape == CaseA.shape() {
+            &[][..]
+        } else {
+            tables[2]
+        };
+        let resident = Job::Late(shape, &r, [tables[0], tables[1], first_host, &[]]);
+        let input = Inputs::prepare(resident, true)?.ok_or("resident rows declined")?;
+        assert!(input.key == Inputs::new(job)?.unwrap().key);
+        assert!(Inputs::new(resident)?.is_none());
         // Exercise every distinct production selector support plus padding.
         let sim = Simulation::new(job)?;
         assert_eq!(
@@ -489,7 +671,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
                     let skipped = if omit == 2 { t < 2 } else { t == omit };
                     if !skipped {
                         let direct = native(job, &line);
-                        assert_eq!(sim.plan.run(block, &line), direct);
+                        assert_eq!(sim.plan.interpret(block, &line, true), direct);
                         assert_eq!(value, direct);
                     }
                     for (v, &d) in line.iter_mut().zip(&step) {
@@ -499,7 +681,11 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
             }
         }
         drop(sim);
-        check(job, backend)
+        check_rows(
+            job,
+            backend,
+            exec.cell_count().map(|cells| (base.rows, cells)),
+        )
     };
     let exec = sp1::Execution::new(
         sp1::PROGRAM,
@@ -522,12 +708,12 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
     debug_assertions,
     ignore = "builds four real tables per AIR, run in release"
 )]
-fn n26_production() -> Result<()> {
+fn n25_n26_production() -> Result<()> {
     production(None)
 }
 
-// The fixed machine packs its own copy, so the session can outlive Job.
-pub(crate) fn fixed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
+// The fixed and outer machines pack their own copies, so the session can outlive Job.
+pub(crate) fn packed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
     let sim = Simulation::new(job)?;
     let Base::Packed(data) = sim.base else {
         return Err("expected packed rows".into());
@@ -536,4 +722,92 @@ pub(crate) fn fixed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
         base: Base::Packed(data),
         ..sim
     }))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "lowers all three bridge circuits, run in release"
+)]
+fn production_bridge_plans() -> Result<()> {
+    use starkryoshka_adapter_common::PublicInputs;
+    use starkryoshka_rvm::recursion::late::bridge;
+    fn run(air: &impl Air) -> Result<()> {
+        let key = late::Key {
+            iv: [7; 32],
+            bytecode: [Fp::ONE; 4],
+            fixed: ([Fp::TWO; 4], Fp::ZERO),
+        };
+        let public = PublicInputs {
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(air)?,
+            public_values_hash: [0; 32],
+        };
+        let (_, circuit) = bridge(air, &key, public, None)?;
+        let l = circuit.required_layout(16);
+        let r = air::Relation {
+            alpha: std::array::from_fn(challenge),
+            beta: std::array::from_fn(challenge),
+            gamma: challenge(3),
+            program: std::array::from_fn(challenge),
+            public: challenge(7),
+        };
+        let job = Job::Generic(&l, &r, [&[]; 2]);
+        let input = Inputs::prepare(job, true)?.unwrap();
+        let mut plan = Plan::compile(job, &input)?;
+        plan.constants = plan.bind(&input.params);
+        eprintln!(
+            "{:?} bridge slots={} code={}",
+            public.zkvm_id,
+            plan.slots,
+            plan.code.len()
+        );
+        assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+        let Base::Packed(flags) = input.base else {
+            unreachable!()
+        };
+        let mut line: Vec<_> = (0..input.width)
+            .map(|i| Ef::from_base(challenge(i).0[0]))
+            .collect();
+        for b in 0..l.rows() / (2 * BLOCK) {
+            for (i, x) in line[GENERIC_FLAGS..].iter_mut().enumerate() {
+                *x = Ef::from_u64(flags[i * l.rows() + 2 * BLOCK * b]);
+            }
+            assert_eq!(plan.interpret(b, &line, true), native(job, &line));
+        }
+        Ok(())
+    }
+    run(&Vadcop)?;
+    run(&Shrink)?;
+    run(&CaseA)
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "replays the full ZisK fixture, run in release"
+)]
+fn production_zisk_plan() -> Result<()> {
+    use late::Prover;
+    let exec = starkryoshka_zisk_verifier::Execution::new(
+        [
+            7_446_428_795_450_488_681,
+            14_079_471_120_546_152_230,
+            10_336_116_091_114_721_665,
+            560_677_452_129_968_275,
+        ],
+        include_bytes!("../../../zisk-verifier/fixtures/poseidon2_leaf.bin"),
+    )?;
+    let base = exec.base()?;
+    let r = relation();
+    let first = exec.first(&base, &r.point)?;
+    let second = exec.second(&base, &r.point, &first, &r.bus)?;
+    check(
+        Job::Late(
+            Vadcop.shape(),
+            &r,
+            [&base.columns[0], &base.columns[1], &first, &second],
+        ),
+        None,
+    )
 }

@@ -1,21 +1,28 @@
 //! Fresh proofs only. Fixtures are comparison inputs, never stage inputs.
 use serde_json::{Value, json};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
-use starkryoshka_leanvm_verifier::{AggregateProof, opening, vectors};
+use starkryoshka_leanvm_verifier::{opening, vectors};
+use starkryoshka_prover_cuda::metrics;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     leanvm::{CaseA, Execution},
     proof::late::{self, Prover},
-    recursion::{ProofReader, complete, late::bridge, shrink, shrink_key},
+    recursion::{
+        ProofReader, complete,
+        late::{bridge, build_bridge},
+        shrink, shrink_key,
+    },
 };
 use starkryoshka_sp1_verifier::{self as sp1, Shrink};
 use starkryoshka_stage_b_core_pcs::vmless;
+use starkryoshka_transcript::phase;
 use starkryoshka_transcript::poseidon2::encode;
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
 use std::{process::ExitCode, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: cuda-prove --route zisk|sp1|case_a|all";
+const USAGE: &str =
+    "usage: cuda-prove --route zisk|sp1|case_a|all [--warm] [--verify-intermediate]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -114,12 +121,17 @@ fn ms(start: Instant) -> f64 {
 
 struct Run<'a> {
     route: &'a Route,
+    pass: &'static str,
+    keys: Option<([u8; 32], PublicInputs, Key, Key)>,
+    guest: Option<opening::Guest>,
+    verify_intermediate: bool,
     rows: &'a mut Vec<Value>,
     start: Instant,
 }
 impl Run<'_> {
     fn record(&mut self, stage: &str, proof: Option<&[u8]>, expected: Option<&[u8]>) -> Result<()> {
         let elapsed = ms(self.start);
+        let metrics = metrics::take(elapsed);
         let status = match (proof, expected) {
             (Some(got), Some(reference)) => {
                 compare(&format!("{} {stage}", self.route.name), got, reference)?;
@@ -135,7 +147,7 @@ impl Run<'_> {
         );
         self.rows.push(json!({
             "route":self.route.name, "stage":stage, "wall_ms":elapsed,
-            "bytes":size, "parity":status
+            "bytes":size, "parity":status,"pass":self.pass,"metrics":metrics
         }));
         self.start = Instant::now();
         Ok(())
@@ -156,6 +168,7 @@ impl Run<'_> {
     fn prove(&mut self) -> Result<()> {
         match self.route.name {
             "zisk" => {
+                let timer = phase("prep");
                 let exec = zisk::Execution::new(
                     ROM,
                     include_bytes!("../../../zisk-verifier/fixtures/poseidon2_leaf.bin"),
@@ -166,22 +179,25 @@ impl Run<'_> {
                     program_vkey: key.vk(&Vadcop)?,
                     public_values_hash: exec.hash(),
                 };
+                drop(timer);
                 self.record("registration", None, None)?;
                 let proof = late::prove_with_fixed(&Vadcop, &key, public, &exec, &fixed)?;
                 drop((exec, fixed));
                 self.finish(&Vadcop, key, public, proof)
             }
             "sp1" => {
-                let (exec, tables) = sp1::Execution::prepare_proof(
+                let timer = phase("prep");
+                let (exec, tables, key, fixed) = sp1::Execution::prepare_registered(
                     sp1::PROGRAM,
                     include_bytes!("../../../sp1-verifier/fixtures/shrink.words"),
                 )?;
-                let (key, fixed) = sp1::Execution::registration_with_fixed(sp1::PROGRAM)?;
+
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Sp1,
                     program_vkey: key.vk(&Shrink)?,
                     public_values_hash: exec.hash(),
                 };
+                drop(timer);
                 self.record("prep + register", None, None)?;
                 let proof =
                     late::prove_prepared(&Shrink, &key, public, &exec, Some(&fixed), tables)?;
@@ -193,18 +209,22 @@ impl Run<'_> {
         }
     }
     fn case_a(&mut self) -> Result<()> {
+        let timer = phase("guest_setup");
         let claims = vectors::claims().ok_or("guest claims")?;
-        let proof = AggregateProof::from_bytes(vectors::PROOF, 23).ok_or("aggregate proof")?;
-        let reduced = proof.reduce(vectors::GUEST_IV, &claims)?;
-        let (root, opening) = opening::prove(
-            &vectors::guest_words().ok_or("guest words")?,
-            vectors::GUEST_IV,
-            &reduced,
-        )?;
+        if self.guest.is_none() {
+            self.guest = Some(opening::Guest::new(
+                vectors::guest_words().ok_or("guest words")?,
+                *vectors::GUEST_IV,
+            )?);
+        }
+        let cache = self.guest.as_ref().ok_or("guest cache")?;
+        let root = cache.root();
+        drop(timer);
+        let (exec, opening) = Execution::with_guest(vectors::PROOF, &claims, cache)?;
         let mut guest = encode(root).to_vec();
         guest.extend_from_slice(&opening);
         self.record("guest", Some(&guest), Some(vectors::OPENING))?;
-        let exec = Execution::new(vectors::PROOF, &claims, *vectors::GUEST_IV, root, &opening)?;
+        let timer = phase("prep");
         let base = exec.base()?;
         let fixed = late::FixedCommitment::new(&CaseA, base.columns[0].clone())?;
         let key = late::Key {
@@ -221,6 +241,7 @@ impl Run<'_> {
         raw.extend(key.fixed.1.to_be_bytes());
         raw.extend(public.program_vkey);
         raw.extend(public.public_values_hash);
+        drop(timer);
         self.record(
             "prep + key",
             Some(&raw),
@@ -238,12 +259,16 @@ impl Run<'_> {
         proof: Vec<u8>,
     ) -> Result<()> {
         self.proof(0, &proof)?;
-        // Compile both independent traces concurrently, preserving the
-        // blank-key and statement checks before proving either machine.
+        let timer = phase("prep");
         let pool = starkryoshka_transcript::prover_pool()?;
+        let trusted = self.keys.filter(|(vk, ..)| *vk == public.program_vkey);
         let (trusted, actual) = pool.install(|| {
             rayon::join(
                 || {
+                    if let Some((_, mut statement, bridge_key, _)) = trusted {
+                        statement.public_values_hash = public.public_values_hash;
+                        return Ok((statement, bridge_key));
+                    }
                     let (statement, blank) = bridge(air, &key, public, None)?;
                     let machine = complete(Policy::BRIDGE_N22, blank)?;
                     Ok::<_, rvm::RvmError>((
@@ -256,7 +281,11 @@ impl Run<'_> {
                     ))
                 },
                 || {
-                    let (bound, circuit) = bridge(air, &key, public, Some(&proof))?;
+                    let (bound, circuit) = if self.verify_intermediate {
+                        bridge(air, &key, public, Some(&proof))?
+                    } else {
+                        build_bridge(air, &key, public, Some(&proof))?
+                    };
                     Ok::<_, rvm::RvmError>((bound, complete(Policy::BRIDGE_N22, circuit)?.trace()))
                 },
             )
@@ -267,14 +296,26 @@ impl Run<'_> {
         if bound != statement || trace.program != bridge_key.program {
             return Err("bridge binding".into());
         }
+        drop(timer);
         let proof = rvm::prove(&bridge_key, statement, &trace)?;
         drop(trace);
-        rvm::verify(&bridge_key, statement, &proof)?;
+        if self.verify_intermediate {
+            let _timer = phase("verify");
+            rvm::verify(&bridge_key, statement, &proof)?;
+        }
         self.proof(1, &proof)?;
 
+        let timer = phase("prep");
         let (key20, actual) = pool.install(|| {
             rayon::join(
-                || shrink_key(Policy::SHRINK_N20, &bridge_key),
+                || {
+                    self.keys
+                        .filter(|(vk, ..)| *vk == public.program_vkey)
+                        .map_or_else(
+                            || shrink_key(Policy::SHRINK_N20, &bridge_key),
+                            |(_, _, _, key)| Ok(key),
+                        )
+                },
                 || {
                     let (n20, circuit) =
                         shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
@@ -287,12 +328,18 @@ impl Run<'_> {
         if trace.program != key20.program {
             return Err("shrink binding".into());
         }
+        self.keys = Some((public.program_vkey, statement, bridge_key, key20));
+        drop(timer);
         let proof = rvm::prove(&key20, n20, &trace)?;
         drop(trace);
-        rvm::verify(&key20, n20, &proof)?;
+        if self.verify_intermediate {
+            let _timer = phase("verify");
+            rvm::verify(&key20, n20, &proof)?;
+        }
         self.proof(2, &proof)?;
 
-        let (outer, table) = rvm::fixed::materialize(key20.program, n20, &proof)?;
+        let timer = phase("prep");
+        let (outer, table) = rvm::fixed::materialize_proved(&key20, n20, &proof)?;
         let pinned: Value = serde_json::from_str(self.route.registry)?;
         let hex = |data: [u8; 32]| format!("0x{}", data.map(|b| format!("{b:02x}")).concat());
         if outer.zkvm_id != public.zkvm_id
@@ -301,21 +348,29 @@ impl Run<'_> {
         {
             return Err("outer statement differs from registered fixture".into());
         }
-        let core = vmless::prove_core(outer, &table)?;
-        let checked = vmless::CheckedCore::new(outer, &core)?;
+        drop(timer);
+        let (core, checked) = vmless::prove_checked_core(outer, &table)?;
         self.proof(3, &core)?;
         let proof = checked.prove()?;
-        vmless::verify(outer, &proof)?;
+        {
+            let _timer = phase("verify");
+            vmless::verify(outer, &proof)?;
+        }
         self.proof(4, &proof)
     }
 }
 
 fn run(rows: &mut Vec<Value>) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [flag, route] = args.as_slice() else {
+    let [flag, route, options @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
-    if flag != "--route" || !(route == "all" || ROUTES.iter().any(|r| r.name == route)) {
+    if options
+        .iter()
+        .any(|s| !matches!(s.as_str(), "--warm" | "--verify-intermediate"))
+        || flag != "--route"
+        || !(route == "all" || ROUTES.iter().any(|r| r.name == route))
+    {
         return Err(USAGE.into());
     }
     let start = Instant::now();
@@ -327,51 +382,82 @@ fn run(rows: &mut Vec<Value>) -> Result<()> {
         "{:<9} {:<16} {:>12} {:>9} parity",
         "route", "stage", "wall ms", "bytes"
     );
+    metrics::enable();
     for r in &ROUTES {
         if route == "all" || route == r.name {
-            Run {
+            let mut run = Run {
                 route: r,
+                pass: "cold",
+                keys: None,
+                guest: None,
+                verify_intermediate: options.iter().any(|s| s == "--verify-intermediate"),
                 rows,
                 start: Instant::now(),
+            };
+            run.prove()?;
+            if options.iter().any(|s| s == "--warm") {
+                run.pass = "warm";
+                run.start = Instant::now();
+                run.prove()?;
             }
-            .prove()?;
         }
     }
     Ok(())
 }
+fn route_totals(rows: &[Value]) -> Vec<Value> {
+    // Match the Phase 1A five-stage convention. Report initialization,
+    // registration and guest/prep separately in the stage list.
+    let mut totals = Vec::new();
+    for pass in ["cold", "warm"] {
+        for route in &ROUTES {
+            let stages = rows
+                .iter()
+                .filter(|r| r["route"] == route.name && r["pass"] == pass);
+            let times: Vec<_> = stages
+                .clone()
+                .filter(|r| {
+                    matches!(
+                        r["stage"].as_str(),
+                        Some("n22" | "n25" | "n26" | "bridge n22" | "n20" | "n19" | "n17")
+                    )
+                })
+                .filter_map(|r| r["wall_ms"].as_f64())
+                .collect();
+            if times.len() == 5 {
+                let tail: f64 = times[1..].iter().sum();
+                let max_session = |key: &str| {
+                    stages
+                        .clone()
+                        .filter_map(|r| r["metrics"]["row_sessions"].as_array())
+                        .flatten()
+                        .filter_map(|s| s[key].as_u64())
+                        .max()
+                };
+                totals.push(json!({
+                    "route":route.name, "pass":pass, "five_stage_ms":times[0]+tail,
+                    "common_tail_ms":tail, "max_live_slots":max_session("live_slots"),
+                    "max_instructions":max_session("instructions"),
+                    "declined":stages.clone().filter_map(|r|r["metrics"]["declined"].as_u64()).sum::<u64>(),
+                    "peak_vram_bytes":stages.filter_map(|r|r["metrics"]["peak_vram_bytes"].as_u64()).max()
+                }));
+                eprintln!(
+                    "{:<9} five stages {:.2} ms, common tail {:.2} ms",
+                    route.name,
+                    times[0] + tail,
+                    tail
+                );
+            }
+        }
+    }
+    totals
+}
+
 fn main() -> ExitCode {
     let mut rows = Vec::new();
     let result = run(&mut rows);
     let status = if result.is_ok() { "PASS" } else { "FAIL" };
     let error = result.err().map(|e| e.to_string());
-    // Match the Phase 1A five-stage convention. Report initialization,
-    // registration and guest/prep separately in the stage list.
-    let mut totals = Vec::new();
-    for route in &ROUTES {
-        let times: Vec<_> = rows
-            .iter()
-            .filter(|r| r["route"] == route.name)
-            .filter(|r| {
-                matches!(
-                    r["stage"].as_str(),
-                    Some("n22" | "n25" | "n26" | "bridge n22" | "n20" | "n19" | "n17")
-                )
-            })
-            .filter_map(|r| r["wall_ms"].as_f64())
-            .collect();
-        if times.len() == 5 {
-            let tail: f64 = times[1..].iter().sum();
-            totals.push(
-                json!({"route":route.name,"five_stage_ms":times[0]+tail,"common_tail_ms":tail}),
-            );
-            eprintln!(
-                "{:<9} five stages {:.2} ms, common tail {:.2} ms",
-                route.name,
-                times[0] + tail,
-                tail
-            );
-        }
-    }
+    let totals = route_totals(&rows);
     println!(
         "{}",
         json!({"status":status,"stages":rows,"totals":totals,"error":error})
@@ -397,6 +483,10 @@ fn case_a_fixture_chain() -> Result<()> {
     let mut rows = Vec::new();
     Run {
         route,
+        pass: "cold",
+        keys: None,
+        guest: None,
+        verify_intermediate: true,
         rows: &mut rows,
         start: Instant::now(),
     }
@@ -415,4 +505,30 @@ fn case_a_fixture_chain() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+#[test]
+fn case_a_cold_and_warm_totals_include_n25() {
+    let mut rows = Vec::new();
+    for pass in ["cold", "warm"] {
+        for stage in [
+            "guest",
+            "prep + key",
+            "n25",
+            "bridge n22",
+            "n20",
+            "n19",
+            "n17",
+        ] {
+            let wall = if stage == "n25" { 7 } else { 1 };
+            rows.push(json!({"route":"case_a","pass":pass,"stage":stage,"wall_ms":wall}));
+        }
+    }
+    let totals = route_totals(&rows);
+    assert_eq!(totals.len(), 2);
+    for (total, pass) in totals.iter().zip(["cold", "warm"]) {
+        assert_eq!(total["pass"], pass);
+        assert_eq!(total["five_stage_ms"], 11.0);
+        assert_eq!(total["common_tail_ms"], 4.0);
+    }
 }

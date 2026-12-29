@@ -5,7 +5,7 @@
 //! corrections to *every* intervening row of both late tables.
 use super::*;
 use alloc::collections::BTreeSet;
-use starkryoshka_leanvm_verifier::witness::{Input, Wire, Word};
+use starkryoshka_leanvm_verifier::witness::{Input, Wire, Word, lift};
 
 pub(in crate::leanvm) struct Replay {
     base: Base,
@@ -59,7 +59,13 @@ impl Replay {
         }
         let changed =
             |wire: &Wire, dirty: &[bool]| dirty[wire.left] || wire.right.is_some_and(|i| dirty[i]);
-        for group in exec.w.wires.chunk_by(|a, b| a.output == b.output) {
+        exec.assert_quotient_alignment();
+        for (group, cached) in exec
+            .w
+            .wires
+            .chunk_by(|a, b| a.output == b.output)
+            .zip(&mut exec.w.quotients)
+        {
             if !group.iter().any(|w| changed(w, &dirty)) {
                 continue;
             }
@@ -67,6 +73,7 @@ impl Replay {
             dirty[id] = true;
             let before = evaluate(group, &self.words);
             let after = evaluate(group, &words);
+            *cached = after.quotient;
             let c = &mut exec.w.cells[id];
             assert_eq!(before.output, c.word);
             c.word = after.output;

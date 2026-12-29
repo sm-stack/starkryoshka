@@ -1,5 +1,4 @@
-//! Optional row prover. Only the weighted line evaluations and table folds
-//! leave the host. The host always checks the terminal AIR evaluation.
+//! Optional lookup and row prover. The host checks the terminal AIR evaluation.
 extern crate std;
 
 use crate::{
@@ -8,14 +7,86 @@ use crate::{
     layout::Layout,
     proof::{Result, late},
 };
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use starkryoshka_field::{Ef, Fp};
-use std::sync::OnceLock;
+use starkryoshka_whir::{Committed, StageA, StagedSetup, accelerator::Resident};
+use std::sync::{Arc, OnceLock};
+
+/// Inputs to a lookup table with an exclusive bus prefix in columns 0..3.
+pub enum Lookup<'a> {
+    /// Generic RVM machine and the challenges known before alpha.
+    Auxiliary(&'a Layout, &'a Relation<Ef>),
+    /// Case A fixed wiring, active rows, expected cells and first challenges.
+    First(&'a [Fp], usize, usize, &'a late::Point),
+    /// Dedicated shape, active rows, point and second bus.
+    Second(&'a [u8], usize, &'a late::Point, &'a late::Lookup),
+}
+
+/// Generated coefficients owned by the accelerator until commitment.
+pub trait Witness {
+    /// Commit to width-16 Stage A rows. Coefficient zero is the empty prefix.
+    /// # Errors
+    /// Propagates commitment failures.
+    fn commit(self: Box<Self>, log_domain: u32) -> Result<Arc<dyn Resident>>;
+}
+/// Absence selects the native prover before any dependent operation.
+pub type Generated = Option<Box<dyn Witness>>;
+
+// Keep the host data separate so a CPU commitment can borrow it while
+// the device path transfers ownership directly into the resident tree.
+pub(crate) struct Source(Generated);
+impl Source {
+    pub fn setup(self, policy: late::Schedule, data: &[Fp]) -> Result<StagedSetup<'_, StageA>> {
+        if let Some(device) = self.0 {
+            StagedSetup::from_resident(
+                policy,
+                device.commit(policy.log_degree + policy.log_inv_rate)?,
+            )
+        } else {
+            Committed::<StageA>::commit_setup(policy, data)
+        }
+        .map_err(|_| RvmError::Whir)
+    }
+    pub fn attach<'a>(
+        self,
+        setup: StagedSetup<'a, StageA>,
+        policy: late::Schedule,
+        data: &'a [Fp],
+        spill: bool,
+    ) -> Result<Committed<'a, StageA>> {
+        if let Some(device) = self.0 {
+            setup.attach_resident(device.commit(policy.log_degree + policy.log_inv_rate)?)
+        } else if spill {
+            setup.attach_spilled(data)
+        } else {
+            setup.attach_stage_a(data)
+        }
+        .map_err(|_| RvmError::Whir)
+    }
+}
+pub(crate) fn generate(
+    job: Option<Lookup<'_>>,
+    handles: &[Option<&dyn Resident>],
+    native: impl FnOnce() -> Result<Vec<Fp>>,
+) -> Result<(Vec<Fp>, Source, Fp)> {
+    if let Some(job) = job
+        && let Some(provider) = ACCELERATOR.get()
+        && let Some(inputs) = handles.iter().copied().collect::<Option<Vec<_>>>()
+        && let Some(device) = provider.lookup(job, &inputs)?
+    {
+        return Ok((Vec::new(), Source(Some(device)), Fp::ZERO));
+    }
+    let data = native()?;
+    let first = *data.first().ok_or(RvmError::Statement)?;
+    Ok((data, Source(None), first))
+}
 
 /// Base tables in commitment order. Each table has 64 columns in column-major
 /// order. Shifted openings use the next row, with zero past the final row.
 #[derive(Clone, Copy)]
 pub enum Job<'a> {
+    /// Stage B. Tail order is current, next, offset-three, selectors.
+    Outer(&'a [Fp], &'a [[Fp; 4]; 2], Ef),
     /// Generic two-tree machine. Tail order is main, next, sum, pairs,
     /// next sum, selectors.
     Generic(&'a Layout, &'a Relation<Ef>, [&'a [Fp]; 2]),
@@ -42,10 +113,26 @@ pub trait Rows {
 
 /// Backend for the large prefix of a row zerocheck.
 pub trait Accelerator: Send + Sync {
+    /// Generate a lookup table from committed inputs in protocol order.
+    /// # Errors
+    /// Rejects singular denominators and inconsistent terminal sums.
+    fn lookup(&self, _job: Lookup<'_>, _inputs: &[&dyn Resident]) -> Result<Generated> {
+        Ok(None)
+    }
     /// Return `None` for unsupported shapes, before the first round.
     /// # Errors
     /// Propagates setup failures.
     fn start(&self, job: Job<'_>) -> Result<Option<Box<dyn Rows>>>;
+    /// Start with the commitment handles, in the same order as the job.
+    /// # Errors
+    /// Propagates setup failures.
+    fn committed(
+        &self,
+        job: Job<'_>,
+        _handles: &[Option<&dyn starkryoshka_whir::accelerator::Resident>],
+    ) -> Result<Option<Box<dyn Rows>>> {
+        self.start(job)
+    }
 }
 
 /// Shared backend, registered once by the prover binary.

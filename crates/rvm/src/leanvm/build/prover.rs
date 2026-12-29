@@ -1,5 +1,5 @@
 //! Build both late tables from one compilation of the base columns.
-use super::{Base, Columns, Execution, HEIGHT, Result, RvmError, SIZE, lift, slot};
+use super::{Base, Columns, Execution, HEIGHT, Result, RvmError, SIZE, slot};
 use crate::leanvm::{
     Air, CANON, CaseA, END, Ef, Fp, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
     late_terms, main_terms, parts,
@@ -199,6 +199,14 @@ fn second_row(
 }
 
 impl Execution {
+    fn assert_quotient_alignment(&self) {
+        assert_eq!(
+            self.w.quotients.len(),
+            self.w.wires.chunk_by(|a, b| a.output == b.output).count(),
+            "expected one cached lift quotient per wire output group"
+        );
+    }
+
     pub(in crate::leanvm) fn first_with(
         &self,
         base: &Base,
@@ -298,54 +306,44 @@ impl Execution {
 }
 
 impl Prover for Execution {
+    fn cell_count(&self) -> Option<usize> {
+        Some(self.w.cells.len())
+    }
     fn base(&self) -> Result<BaseTables> {
         let (columns, rows) = self.compile()?;
         Ok(BaseTables { columns, rows })
     }
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
-        // Fix the weight of each node before distributing independent lifts.
+        // Compiler::emit appends exactly one quotient per output, in wire
+        // group order. All powers are fixed before parallel accumulation.
+        self.assert_quotient_alignment();
         let mut power = Ef::ONE;
-        let cells = &self.w.cells;
         let groups: Vec<_> = self
             .w
-            .wires
-            .chunk_by(|x, y| x.output == y.output)
-            .map(|group| {
+            .quotients
+            .iter()
+            .map(|q| {
                 let weight = power;
                 power *= early.rho;
-                (group, weight)
+                (q, weight)
             })
             .collect();
         let zero = || [Ef::ZERO; QUOTIENT];
-        groups
+        Ok(groups
             .into_par_iter()
             .with_min_len(256)
-            .try_fold(zero, |mut out, (group, power)| {
-                let mut products = Vec::new();
-                let mut linear = Vec::new();
-                for wire in group {
-                    let v = cells[wire.left].word;
-                    if let Some(right) = wire.right {
-                        products.push((v, cells[right].word));
-                    } else {
-                        linear.push(v);
-                    }
-                }
-                let lifted = lift::evaluate(&products, &linear);
-                if lifted.output != cells[group[0].output].word {
-                    return Err(RvmError::Relation);
-                }
-                for (dest, c) in out.iter_mut().zip(lifted.quotient) {
+            .fold(zero, |mut out, (q, power)| {
+                for (dest, &c) in out.iter_mut().zip(q) {
                     *dest += power * field(c);
                 }
-                Ok(out)
+                out
             })
-            .try_reduce(zero, |mut a, b| {
+            .reduce(zero, |mut a, b| {
                 for (x, y) in a.iter_mut().zip(b) {
                     *x += y;
                 }
-                Ok(a)
-            })
+                a
+            }))
     }
     fn first(&self, base: &BaseTables, point: &Point) -> Result<Columns> {
         self.first_with(&base.columns, base.rows, point)

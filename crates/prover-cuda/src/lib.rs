@@ -26,6 +26,8 @@ fn disabled_is_explicit() {
 
 #[cfg(any(feature = "cuda", test))]
 mod paths;
+#[cfg(any(feature = "cuda", test))]
+mod pool;
 
 #[cfg(test)]
 mod mock;
@@ -40,3 +42,5 @@ mod rows;
 
 #[cfg(test)]
 mod guest_tests;
+
+pub mod metrics;

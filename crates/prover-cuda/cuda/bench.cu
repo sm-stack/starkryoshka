@@ -34,3 +34,4 @@ extern "C" __global__ void cubic(const Ef *in,Ef *out,unsigned reps) {
     for(unsigned i=0;i<reps;i++) x=mul(x,b);
     out[tid()*3]=x; out[tid()*3+1]=add(a,b); out[tid()*3+2]=sub(a,b);
 }
+#include "lookup.cu"

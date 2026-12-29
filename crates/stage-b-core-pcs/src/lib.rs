@@ -77,9 +77,13 @@ fn reduce(public: PublicInputs, raw: &[u8]) -> Result<Reduction> {
 }
 
 mod air;
+#[cfg(feature = "prover")]
+pub use air::evaluate_with;
 mod claims;
 pub mod layout;
 mod select;
+#[cfg(feature = "prover")]
+pub use select::contains;
 mod verifier;
 
 #[cfg(feature = "prover")]
@@ -117,18 +121,46 @@ pub mod vmless {
     /// Reject an invalid table, prefix or PCS opening.
     #[cfg(feature = "prover")]
     pub fn prove_core(public: PublicInputs, table: &[starkryoshka_field::Fp]) -> Result<Vec<u8>> {
-        starkryoshka_transcript::prover_pool()?.install(|| core_proof(public, table))
+        starkryoshka_transcript::prover_pool()?.install(|| {
+            let bytes = core_proof(public, table)?;
+            super::reduce(
+                public,
+                bytes
+                    .get(..super::recursive::PUBLIC)
+                    .ok_or(super::Error::Encoding)?,
+            )?;
+            Ok(bytes)
+        })
+    }
+
+    /// Generate a core and retain its checked reduction and n17 witness.
+    ///
+    /// # Errors
+    /// Reject an invalid table, prefix, PCS opening or tape.
+    #[cfg(feature = "prover")]
+    pub fn prove_checked_core(
+        public: PublicInputs,
+        table: &[starkryoshka_field::Fp],
+    ) -> Result<(Vec<u8>, CheckedCore)> {
+        starkryoshka_transcript::prover_pool()?.install(|| {
+            let bytes = core_proof(public, table)?;
+            let _timer = starkryoshka_transcript::phase("verify");
+            let checked = CheckedCore::new(public, &bytes)?;
+            Ok((bytes, checked))
+        })
     }
 
     #[cfg(feature = "prover")]
     fn core_proof(public: PublicInputs, table: &[starkryoshka_field::Fp]) -> Result<Vec<u8>> {
         use starkryoshka_rvm::{fixed, proof::lanes};
+        let timer = starkryoshka_transcript::phase("beep");
         let oracle =
             starkryoshka_beep::recursive::Commitment::new(&super::statement(public), table)?;
+        drop(timer);
         let prefix = fixed::prefix(public, table, lanes(&oracle.seed()))?;
+        let _timer = starkryoshka_transcript::phase("beep");
         let (mut out, tape) =
             oracle.open(&prefix.public, prefix.state, prefix.weights, prefix.value)?;
-        super::reduce(public, &out)?;
         out.extend(prefix.bytes);
         out.extend(tape);
         Ok(out)

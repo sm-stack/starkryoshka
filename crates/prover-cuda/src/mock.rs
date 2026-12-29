@@ -63,6 +63,7 @@ impl Grinder for CpuMock {
 }
 
 struct Dense {
+    base: Vec<Fp>,
     tree: Poseidon2Merkle4,
     rows: Vec<Vec<Fp>>,
 }
@@ -88,12 +89,89 @@ impl Dense {
             );
         }
         Ok(Self {
+            base: Vec::new(),
             tree: Poseidon2Merkle4::build(leaves)?,
             rows,
         })
     }
 }
+static FOLDED: AtomicUsize = AtomicUsize::new(0);
 impl w::Resident for Dense {
+    fn project(
+        &self,
+        setup: &dyn w::Resident,
+        alpha: Ef,
+        term: &whir::Tensor,
+    ) -> std::result::Result<Option<w::Projection>, whir::Error> {
+        let Some(s) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
+            return Ok(None);
+        };
+        let n = term.rows.len();
+        let table: Vec<Ef> = (0..n)
+            .map(|r| {
+                term.cols
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &v)| {
+                        let i = c * n + r;
+                        v * (Ef::from_base(self.base[i]) + alpha * s.base[i])
+                    })
+                    .sum()
+            })
+            .collect();
+        let dot = table.iter().zip(&term.rows).map(|(&a, &b)| a * b).sum();
+        Ok(Some((dot, Box::new(Products(table, term.rows.clone())))))
+    }
+    fn expand(
+        &self,
+        setup: &dyn w::Resident,
+        [eq, scaled]: [&[Ef]; 2],
+        terms: &[whir::Tensor],
+    ) -> std::result::Result<Option<Box<dyn w::Dense>>, whir::Error> {
+        let Some(s) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
+            return Ok(None);
+        };
+        let n = self.base.len() / eq.len();
+        let mut table = vec![Ef::ZERO; n];
+        let mut weights = table.clone();
+        for i in 0..n {
+            table[i] = (0..eq.len())
+                .map(|k| {
+                    let j = i * eq.len() + k;
+                    eq[k] * self.base[j] + scaled[k] * s.base[j]
+                })
+                .sum();
+            for t in terms {
+                let m = t.rows.len();
+                if let Some(&c) = t.cols.get(i / m) {
+                    weights[i] += c * t.rows[i % m];
+                }
+            }
+        }
+        FOLDED.fetch_add(1, Relaxed);
+        Ok(Some(Box::new(Products(table, weights))))
+    }
+    fn fold_pair(
+        &self,
+        setup: &dyn w::Resident,
+        [eq, scaled]: [&[Ef]; 2],
+        log: u32,
+        out: &mut [Ef],
+    ) -> std::result::Result<Option<Arc<dyn w::Resident>>, whir::Error> {
+        let Some(setup) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
+            return Ok(None);
+        };
+        for (i, x) in out.iter_mut().enumerate() {
+            *x = (0..eq.len())
+                .map(|k| {
+                    let j = i * eq.len() + k;
+                    eq[k] * self.base[j] + scaled[k] * setup.base[j]
+                })
+                .sum();
+        }
+        FOLDED.fetch_add(1, Relaxed);
+        w::Accelerator::commit(&CpuMock, w::Table::Extension(out), log)
+    }
     fn root(&self) -> Digest {
         self.tree.root()
     }
@@ -115,7 +193,9 @@ impl w::Accelerator for CpuMock {
         let tree = match table {
             w::Table::Base(t) => {
                 CALLS[2].fetch_add(1, Relaxed);
-                Dense::build(t, log)?
+                let mut tree = Dense::build(t, log)?;
+                tree.base = t.to_vec();
+                tree
             }
             w::Table::Extension(t) => {
                 CALLS[3].fetch_add(1, Relaxed);
@@ -136,6 +216,22 @@ impl w::Accelerator for CpuMock {
 
 struct Products(Vec<Ef>, Vec<Ef>);
 impl w::Dense for Products {
+    fn commit(&self, log: u32) -> std::result::Result<Option<Arc<dyn w::Resident>>, whir::Error> {
+        w::Accelerator::commit(&CpuMock, w::Table::Extension(&self.0), log)
+    }
+    fn evaluate(&mut self, x: Ef) -> std::result::Result<Ef, whir::Error> {
+        Ok(self.0.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c))
+    }
+    fn combine(&mut self, terms: &[(Ef, Ef)]) -> std::result::Result<(), whir::Error> {
+        for &(x, y) in terms {
+            let mut power = y;
+            for w in &mut self.1 {
+                *w += power;
+                power *= x;
+            }
+        }
+        Ok(())
+    }
     fn fold(&mut self, x: Ef) -> std::result::Result<(), whir::Error> {
         CALLS[4].fetch_add(1, Relaxed);
         for t in [&mut self.0, &mut self.1] {
@@ -216,35 +312,81 @@ fn proofs() -> Result<Vec<u8>> {
     let mut stage = StageATranscript::new([Fp::ONE; 4]);
     bytes.extend(stage.grind(0, 9)?.to_be_bytes());
     bytes.extend(stage.challenge_field(b"after", 1)?.to_be_bytes());
-    // Exercise both SP1's 4x and Case A's 8x at smaller, even tree heights.
-    for (log_degree, log_inv_rate) in [(14, 2), (15, 3)] {
-        let params = whir::WhirParams {
-            log_degree,
-            log_inv_rate,
+    // The larger release shape crosses a commitment boundary with
+    // both vectors still resident, then returns to the host for closing.
+    let params = if cfg!(debug_assertions) {
+        whir::WhirParams {
+            log_degree: 14,
             folding_factors: &[4, 4],
             domain_shrink: &[2, 1],
             num_queries: &[12, 8],
             grinding_bits_queries: &[5, 4],
             num_ood_samples: &[1],
             ..whir::DUAL_N22
-        };
-        let setup = Arc::new(input(1 << log_degree));
+        }
+    } else {
+        whir::WhirParams {
+            log_degree: 18,
+            folding_factors: &[4, 4, 4],
+            domain_shrink: &[2, 2, 1],
+            num_queries: &[12, 8, 8],
+            grinding_bits_queries: &[5, 4, 4],
+            num_ood_samples: &[1, 1],
+            ..whir::DUAL_N22
+        }
+    };
+    // Also exercise Case A's odd degree and 8x blowup on smaller domains.
+    for params in [
+        params,
+        whir::WhirParams {
+            log_degree: params.log_degree + 1,
+            log_inv_rate: 3,
+            ..params
+        },
+    ] {
+        let n = 1 << params.log_degree;
+        let setup = Arc::new(input(n));
         let shared = whir::SharedSetup::new(params, setup.clone(), true)?;
-        let weights: Vec<_> = (0..1 << log_degree).map(|i| Ef::from_u64(i + 1)).collect();
-        let dot = |v: &[Fp]| -> Ef { weights.iter().zip(v).map(|(&w, &x)| w * x).sum() };
-        for witness in [input(1 << log_degree), vec![Fp::ZERO; 1 << log_degree]] {
-            let pair = shared.staged().attach_stage_a(&witness)?;
+        let rows = n / 64;
+        let terms = [64, 20].map(|cols| whir::Tensor {
+            rows: (0..rows).map(|i| Ef::from_u64((i + cols) as u64)).collect(),
+            cols: (0..cols)
+                .map(|j| Ef([Fp::ONE, Fp::TWO, Fp::from_u64(j as u64)]))
+                .collect(),
+        });
+        let dot = |v: &[Fp]| -> Ef {
+            v.iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    let w: Ef = terms
+                        .iter()
+                        .filter_map(|t| t.cols.get(i / rows).map(|&c| c * t.rows[i % rows]))
+                        .sum();
+                    w * x
+                })
+                .sum()
+        };
+        for witness in [input(n), vec![Fp::ZERO; n]] {
+            let pair = if let Some(provider) = w::ACCELERATOR.get()
+                && witness.iter().any(|&v| v != Fp::ZERO)
+            {
+                let import = |v: &[Fp]| {
+                    provider
+                        .commit(w::Table::Base(v), params.log_degree + params.log_inv_rate)
+                        .map(Option::unwrap)
+                };
+                whir::StagedSetup::from_resident(params, import(&setup)?)?
+                    .attach_resident(import(&witness)?)?
+            } else {
+                shared.staged().attach_stage_a(&witness)?
+            };
             let (a, b) = pair.roots();
             bytes.extend(encode(a));
             bytes.extend(encode(b));
-            let term = whir::Tensor {
-                rows: weights.clone(),
-                cols: vec![Ef::ONE],
-            };
             bytes.extend(
                 pair.prove_direct_dual(
                     [Fp::TWO; 4],
-                    &[term],
+                    &terms,
                     witness[0].into(),
                     setup[0].into(),
                     dot(&witness),
@@ -285,6 +427,7 @@ fn registered_prover_matches_unregistered_bytes() -> Result<()> {
     assert_eq!(actual.iter().zip(expected).position(|(&a, b)| a != b), None);
     assert!(CALLS.iter().all(|n| n.load(Relaxed) > 0));
     assert_eq!(CALLS[6].load(Relaxed), 2);
+    assert!(FOLDED.load(Relaxed) > 0);
     // Invalid accelerator results cannot advance either transcript.
     let mut stage = StageATranscript::new([Fp::ONE; 4]);
     assert_eq!(stage.grind(0, 63), Err(TranscriptError::InvalidNonce));
@@ -322,6 +465,35 @@ fn cuda_resident_openings() -> Result<()> {
             let gpu = device.commit(table(), 18)?.ok_or("CUDA declined WHIR")?;
             assert_eq!(cpu.root(), gpu.root());
             assert_eq!(cpu.open(&ids)?, gpu.open(&ids)?);
+            if !extension && a >= 14 {
+                let weights = [&ext[..16], &ext[16..32]];
+                let term = whir::Tensor {
+                    rows: ext[..4096].to_vec(),
+                    cols: ext[1..5].to_vec(),
+                };
+                let (claim, mut left) = cpu.project(&*cpu, ext[0], &term)?.unwrap();
+                let (dot, mut right) = gpu.project(&*gpu, ext[0], &term)?.unwrap();
+                assert_eq!(claim, dot);
+                assert_eq!(left.messages()?, right.messages()?);
+                let terms = [whir::Tensor {
+                    rows: ext[..256].to_vec(),
+                    cols: term.cols,
+                }];
+                let mut left = cpu.expand(&*cpu, weights, &terms)?.unwrap();
+                let mut right = gpu.expand(&*gpu, weights, &terms)?.unwrap();
+                assert_eq!(left.evaluate(ext[3])?, right.evaluate(ext[3])?);
+                let shifts = [(ext[3], ext[1]), (Ef::ZERO, ext[4]), (Ef::TWO, ext[5])];
+                left.combine(&shifts)?;
+                right.combine(&shifts)?;
+                assert_eq!(left.messages()?, right.messages()?);
+                let mut expected = vec![Ef::ZERO; base.len() / 16];
+                let mut got = expected.clone();
+                let c = cpu.fold_pair(&*cpu, weights, 18, &mut expected)?.unwrap();
+                let g = gpu.fold_pair(&*gpu, weights, 18, &mut got)?.unwrap();
+                assert_eq!(expected, got);
+                assert_eq!(c.root(), g.root());
+                assert_eq!(c.open(&ids)?, g.open(&ids)?);
+            }
         }
         if a > 12 {
             let mut cpu = CpuMock.dense(&ext, &ext, 4)?.unwrap();
@@ -337,7 +509,14 @@ fn cuda_resident_openings() -> Result<()> {
                 pair.read(Some(&mut x), &mut y)?;
                 Ok((x, y))
             };
-            assert_eq!(read(cpu)?, read(gpu)?);
+            let folded = gpu.commit(18)?.unwrap();
+            let expected = read(cpu)?;
+            let reference = CpuMock
+                .commit(w::Table::Extension(&expected.0), 18)?
+                .unwrap();
+            assert_eq!(reference.root(), folded.root());
+            assert_eq!(reference.open(&ids)?, folded.open(&ids)?);
+            assert_eq!(expected, read(gpu)?);
         }
     }
     let grinder = GRINDER.get().unwrap();
@@ -360,11 +539,14 @@ impl row::Accelerator for CpuMock {
         &self,
         job: row::Job<'_>,
     ) -> std::result::Result<Option<Box<dyn row::Rows>>, RvmError> {
+        if matches!(job, row::Job::Outer(..)) {
+            return Ok(Some(crate::rows::tests::packed_session(job).unwrap()));
+        }
         if !matches!(job, row::Job::Fixed(..)) {
             return Ok(None);
         }
         Ok(Some(Box::new(MockRows(
-            crate::rows::tests::fixed_session(job).unwrap(),
+            crate::rows::tests::packed_session(job).unwrap(),
         ))))
     }
 }
@@ -381,6 +563,11 @@ impl row::Rows for MockRows {
         assert_eq!(tail.is_empty(), remaining > row::TAIL);
         self.0.fold(coin, tail)
     }
+}
+
+#[test]
+fn outer_n17_mock_parity() -> Result<()> {
+    crate::rows::tests::outer_rows(Some(&CpuMock))
 }
 
 #[test]
@@ -408,4 +595,27 @@ fn registered_rows_resume_native_prefix() -> Result<()> {
     assert_eq!(accelerated.weights, cpu.weights);
     assert_eq!(accelerated.value, cpu.value);
     Ok(())
+}
+
+#[test]
+fn split_geometric_weights_match_serial() {
+    let x = Ef([Fp::TWO, Fp::ONE, Fp::MINUS_ONE]);
+    for log in [20, 22, 25, 26] {
+        let n = 1usize << (log - 4);
+        for x in [Ef::ZERO, Ef::from_u64(37), x] {
+            let mut lo = vec![Ef::ONE; 1024];
+            for i in 1..1024 {
+                lo[i] = lo[i - 1] * x;
+            }
+            let mut high = Ef::from_u64(7);
+            let mut serial = high;
+            for i in 0..n {
+                assert_eq!(high * lo[i % 1024], serial);
+                serial *= x;
+                if i % 1024 == 1023 {
+                    high *= x.pow(1024);
+                }
+            }
+        }
+    }
 }

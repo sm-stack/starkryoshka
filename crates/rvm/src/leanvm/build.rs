@@ -326,6 +326,34 @@ impl Execution {
     ) -> Result<Self> {
         let w = witness::generate(proof, claims, &iv, root, opening, false)
             .map_err(|_| RvmError::Relation)?;
+        Self::from_witness(proof, claims, iv, root, w)
+    }
+
+    /// Record the reduction and prove the guest opening in the same pass.
+    ///
+    /// # Errors
+    /// Rejects invalid witnesses and failed openings.
+    pub fn with_guest(
+        proof: &[u8],
+        claims: &AggregateClaims,
+        guest: &starkryoshka_leanvm_verifier::opening::Guest,
+    ) -> Result<(Self, Vec<u8>)> {
+        let (w, bytes) =
+            witness::generate_opening(proof, claims, guest).map_err(|_| RvmError::Relation)?;
+        let _timer = starkryoshka_transcript::phase("generate");
+        Ok((
+            Self::from_witness(proof, claims, *guest.iv(), guest.root(), w)?,
+            bytes,
+        ))
+    }
+
+    fn from_witness(
+        proof: &[u8],
+        claims: &AggregateClaims,
+        iv: [u8; 32],
+        root: Digest,
+        w: Witness,
+    ) -> Result<Self> {
         let parsed = AggregateProof::from_bytes(proof, 23).ok_or(RvmError::Encoding)?;
         let pvh = statement_digest(&iv, claims, &parsed.deferred);
         Ok(Self {

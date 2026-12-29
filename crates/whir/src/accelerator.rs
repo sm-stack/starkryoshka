@@ -11,8 +11,48 @@ pub enum Table<'a> {
     Extension(&'a [Ef]),
 }
 
+/// Inner product and the corresponding first sumcheck session.
+pub type Projection = (Ef, Box<dyn Dense>);
+
 /// Immutable full tree, including the children omitted by a pruned CPU tree.
-pub trait Resident: Send + Sync {
+pub trait Resident: Send + Sync + core::any::Any {
+    /// Contract both base tables against one column vector.
+    /// # Errors
+    /// Propagates device failures.
+    fn project(
+        &self,
+        _setup: &dyn Resident,
+        _alpha: Ef,
+        _term: &super::Tensor,
+    ) -> Result<Option<Projection>> {
+        Ok(None)
+    }
+
+    /// Form the dense coefficient and weight pair after the tensor folds.
+    /// # Errors
+    /// Propagates device failures.
+    fn expand(
+        &self,
+        _setup: &dyn Resident,
+        _weights: [&[Ef]; 2],
+        _terms: &[super::Tensor],
+    ) -> Result<Option<Box<dyn Dense>>> {
+        Ok(None)
+    }
+
+    /// Fold witness and setup with the two sets of interpolation weights,
+    /// commit the result, and return coefficients for host OOD evaluation.
+    /// # Errors
+    /// Propagates invalid dimensions and device failures.
+    fn fold_pair(
+        &self,
+        _setup: &dyn Resident,
+        _weights: [&[Ef]; 2],
+        _log: u32,
+        _out: &mut [Ef],
+    ) -> Result<Option<Arc<dyn Resident>>> {
+        Ok(None)
+    }
     /// Commitment to the complete codeword.
     fn root(&self) -> Digest;
     /// Return the sorted rows (16 values each, coefficient order) and missing
@@ -44,6 +84,24 @@ pub trait Accelerator: Send + Sync {
 
 /// A dense coefficient and weight pair resident across consecutive coins.
 pub trait Dense {
+    /// Evaluate a resident polynomial at the out-of-domain point.
+    /// # Errors
+    /// Returns an error for sessions without resident continuation.
+    fn evaluate(&mut self, _point: Ef) -> Result<Ef> {
+        Err(super::Error::Relation)
+    }
+    /// Add scaled geometric progressions to the current weights.
+    /// # Errors
+    /// Returns an error for sessions without resident continuation.
+    fn combine(&mut self, _terms: &[(Ef, Ef)]) -> Result<()> {
+        Err(super::Error::Relation)
+    }
+    /// Commit the current coefficient prefix before host readback.
+    /// # Errors
+    /// Propagates commitment failures.
+    fn commit(&self, _log: u32) -> Result<Option<Arc<dyn Resident>>> {
+        Ok(None)
+    }
     /// Sums of pair products at zero and two.
     /// # Errors
     /// Propagates evaluation failures.

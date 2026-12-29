@@ -75,6 +75,25 @@ impl<'a> Execution<'a> {
         };
         Ok((execution, (base, Some(first))))
     }
+    /// Register the exact public columns emitted by this replay. Keep
+    /// the same allocation for the prover's fixed-table identity check.
+    ///
+    /// # Errors
+    /// Rejects commitment failures or invalid table dimensions.
+    pub fn prepare_registered(
+        guest: [u32; 8],
+        proof: &'a [u8],
+    ) -> Result<(Self, late::Prepared, late::Key, late::FixedCommitment), RvmError> {
+        let (exec, prepared) = Self::prepare_proof(guest, proof)?;
+        let handle = late::FixedCommitment::new(&Shrink, prepared.0.columns[0].clone())?;
+        Ok((
+            exec,
+            prepared,
+            Self::key(guest, handle.commitment()),
+            handle,
+        ))
+    }
+
     /// Verified committed values digest.
     #[must_use]
     pub const fn hash(&self) -> [u8; 32] {
@@ -211,6 +230,16 @@ fn tables(
 
 type Replay = ([Vec<Fp>; 3], [u8; 32], usize);
 
+fn inverse_lut() -> &'static [Fp] {
+    extern crate std;
+    static LUT: std::sync::OnceLock<Vec<Fp>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        (0..=MAX_HI)
+            .map(|n| field(n - MAX_HI).inv().unwrap_or_default())
+            .collect()
+    })
+}
+
 fn replay(
     guest: [u32; 8],
     proof: &[u8],
@@ -228,9 +257,7 @@ fn replay(
     let mut frequency = vec![0u64; TABLE];
     let mut invalid = false;
     let mut count = 0;
-    let inverses: Vec<_> = (0..=MAX_HI)
-        .map(|n| field(n - MAX_HI).inv().unwrap_or_default())
-        .collect();
+    let inverses = inverse_lut();
     let hash = execute::run(guest, proof, blank, |i, r| {
         count += 1;
         if i >= HEIGHT {
@@ -265,7 +292,12 @@ fn replay(
         if full(r.op) {
             let lo = values[limb(50, true)];
             let hi = values[limb(51, true)];
-            values[35] = lo * (hi - field(MAX_HI)).inv().unwrap_or_default();
+            if let Some(&inv) = inverses.get(usize::try_from(hi.as_u64()).unwrap_or(usize::MAX)) {
+                values[35] = lo * inv;
+            } else {
+                invalid = true;
+                return;
+            }
         }
         if needed[2] && !ranges(&mut frequency, &values, r.op) {
             invalid = true;
@@ -305,67 +337,84 @@ fn replay(
 }
 fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>, RvmError> {
     const N: usize = TERMS.div_ceil(GROUP);
-    let (result, sum) = starkryoshka_rvm::witness::lookup_table(HEIGHT, |i, row| {
-        let mut sum = Ef::ZERO;
-        let f = |j: usize| fixed[j * HEIGHT + i];
-        let v = |j: usize| {
-            let k = physical(j);
-            if k < 64 {
-                main[k * HEIGHT + i]
-            } else {
-                first[(k - 64) * HEIGHT + i]
-            }
-        };
-        let op = (1..=LAST)
-            .find(|&op| f(48 + op % 8) * f(56 + op / 8) == Fp::ONE)
-            .unwrap_or(0);
-        let n = cubes(op);
-        let mut nums = [Ef::ZERO; N];
-        let mut dens = [Ef::ONE; N];
-        let mut products = [Ef::ONE; N];
-        let mut total = Ef::ONE;
-        for j in 0..N {
-            for t in GROUP * j..TERMS.min(GROUP * (j + 1)) {
-                let (x, tag, mult) = match t {
-                    0..24 => (v(t), f(t), f(t + 24)),
-                    24..40 => (v(37 + 3 * (t - 24)), Fp::ONE, Fp::ONE),
-                    40..56 => (v(36 + 3 * (t - 40)), Fp::ZERO, Fp::ONE),
-                    56..99 => (v(84 + t - 56), Fp::ZERO, Fp::ONE),
-                    99..112 => (v(16 + t - 99), Fp::ZERO, f(63)),
-                    112..120 => (v(limb((t - 112) * 7 + 2, true)), Fp::ONE, f(63)),
-                    120..124 => (
-                        v(limb((t - 120) * 12 + 7, false)),
-                        Fp::ONE,
-                        if !full(op) && t - 120 < n {
-                            Fp::ONE
-                        } else {
-                            Fp::ZERO
-                        },
-                    ),
-                    _ => (f(61), f(62), v(127)),
-                };
-                if mult != Fp::ZERO {
-                    let pole = bus.gamma + bus.powers[1] * x + bus.powers[2] * tag;
-                    nums[j] = nums[j] * pole + dens[j] * mult;
-                    dens[j] *= pole;
+    let lut = inverse_lut();
+    let (result, sum) = starkryoshka_rvm::witness::lookup_blocks(HEIGHT, |start, rows, sums| {
+        // Write each numerator multiplied by all other denominators.
+        // One batch inverse then normalizes every group in the block.
+        for (offset, (row, den)) in rows.iter_mut().zip(&mut *sums).enumerate() {
+            let row_index = start + offset;
+            let fixed_at = |j: usize| fixed[j * HEIGHT + row_index];
+            let value = |j: usize| {
+                let k = physical(j);
+                if k < 64 {
+                    main[k * HEIGHT + row_index]
+                } else {
+                    first[(k - 64) * HEIGHT + row_index]
                 }
+            };
+            let op = (1..=LAST)
+                .find(|&op| fixed_at(48 + op % 8) * fixed_at(56 + op / 8) == Fp::ONE)
+                .unwrap_or(0);
+            let cube_count = cubes(op);
+            let mut nums = [Ef::ZERO; N];
+            let mut dens = [Ef::ONE; N];
+            let mut products = [Ef::ONE; N];
+            let mut total = Ef::ONE;
+            for j in 0..N {
+                for t in GROUP * j..TERMS.min(GROUP * (j + 1)) {
+                    let (x, tag, mult) = match t {
+                        0..24 => (value(t), fixed_at(t), fixed_at(t + 24)),
+                        24..40 => (value(37 + 3 * (t - 24)), Fp::ONE, Fp::ONE),
+                        40..56 => (value(36 + 3 * (t - 40)), Fp::ZERO, Fp::ONE),
+                        56..99 => (value(84 + t - 56), Fp::ZERO, Fp::ONE),
+                        99..112 => (value(16 + t - 99), Fp::ZERO, fixed_at(63)),
+                        112..120 => (value(limb((t - 112) * 7 + 2, true)), Fp::ONE, fixed_at(63)),
+                        120..124 => (
+                            value(limb((t - 120) * 12 + 7, false)),
+                            Fp::ONE,
+                            if !full(op) && t - 120 < cube_count {
+                                Fp::ONE
+                            } else {
+                                Fp::ZERO
+                            },
+                        ),
+                        _ => (fixed_at(61), fixed_at(62), value(127)),
+                    };
+                    if mult != Fp::ZERO {
+                        let pole = bus.gamma + bus.powers[1] * x + bus.powers[2] * tag;
+                        nums[j] = nums[j] * pole + dens[j] * mult;
+                        dens[j] *= pole;
+                    }
+                }
+                products[j] = total;
+                total *= dens[j];
             }
-            products[j] = total;
-            total *= dens[j];
+            *den = total;
+            let mut inv = Ef::ONE;
+            for j in (0..N).rev() {
+                let fraction = nums[j] * inv * products[j];
+                inv *= dens[j];
+                row[3 + 3 * j..6 + 3 * j].copy_from_slice(&fraction.0);
+            }
+            for j in 0..cube_count.min(7) {
+                let pos = square_limb(j, full(op), 0);
+                let high = value(square_limb(j, full(op), 1));
+                let index = usize::try_from(high.as_u64()).map_err(|_| RvmError::Relation)?;
+                row[57 + j] = value(pos) * *lut.get(index).ok_or(RvmError::Relation)?;
+            }
         }
-        let mut inv = total.inv().ok_or(RvmError::Relation)?;
-        for j in (0..N).rev() {
-            let fraction = nums[j] * inv * products[j];
-            inv *= dens[j];
-            row[3 + 3 * j..6 + 3 * j].copy_from_slice(&fraction.0);
-            sum += fraction;
+        Ef::batch_inv_in_place(sums, &mut vec![Ef::ZERO; sums.len()])
+            .map_err(|_| RvmError::Relation)?;
+        for (row, den) in rows.iter_mut().zip(sums) {
+            let mut contribution = Ef::ZERO;
+            for limbs in row[3..3 + 3 * N].as_chunks_mut::<3>().0 {
+                let v = Ef(*limbs) * *den;
+                *limbs = v.0;
+                contribution += v;
+            }
+            *den = contribution;
         }
-        for j in 0..n.min(7) {
-            let pos = square_limb(j, full(op), 0);
-            let high = v(square_limb(j, full(op), 1));
-            row[57 + j] = v(pos) * (high - field(MAX_HI)).inv().unwrap_or_default();
-        }
-        Ok(sum)
+        Ok(())
     })?;
     if sum != Ef::ZERO {
         return Err(RvmError::Relation);
