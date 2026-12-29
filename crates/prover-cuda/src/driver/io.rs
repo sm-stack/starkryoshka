@@ -35,6 +35,7 @@ impl Gpu {
             drop(host);
             let mut pinned = pinned(s, n)?;
             s.memcpy_dtoh(&buf, &mut pinned)?;
+            s.synchronize()?;
             let check = |data: &[u64]| -> Result<()> {
                 if !data
                     .iter()
@@ -48,8 +49,10 @@ impl Gpu {
             check(pinned.as_slice()?)?;
             s.memset_zeros(&mut buf)?;
             s.memcpy_htod(&pinned, &mut buf)?;
+            s.synchronize()?;
             pinned.as_mut_slice()?.fill(0);
             s.memcpy_dtoh(&buf, &mut pinned)?;
+            s.synchronize()?;
             check(pinned.as_slice()?)?;
             self.time(&format!("0 pinned H2D {mib} MiB"), bytes, "GB/s", 3, || {
                 Ok(s.memcpy_htod(&pinned, &mut buf)?)
@@ -85,6 +88,8 @@ impl Gpu {
 
     pub(super) fn residency(&self) -> Result<()> {
         for gib in [16usize, 20] {
+            // Complete prior stream-ordered frees before sampling available memory.
+            self.stream.synchronize()?;
             let ctx = self.stream.context();
             let before = ctx.mem_get_info()?.0;
             let words = (gib << 27) as u64;

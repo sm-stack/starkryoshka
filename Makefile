@@ -45,6 +45,7 @@ NVCC ?= nvcc
 
 cuda-check:
 	cargo check --locked --manifest-path $(CUDA_DIR)/Cargo.toml
+	cargo check --locked --manifest-path $(CUDA_DIR)/Cargo.toml --features cuda
 	cargo test --locked --manifest-path $(CUDA_DIR)/Cargo.toml
 
 cuda-kernels:

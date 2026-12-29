@@ -29,6 +29,8 @@ impl Gpu {
                         expected.extend([(0..reps).fold(a, |v, _| v * b), a + b, a - b]);
                     }
                 }
+                // A missed write must not inherit another variant's answer.
+                self.stream.memset_zeros(&mut out)?;
                 launch!(self, name, grid(N), &src, &mut out, &reps)?;
                 parity(
                     name,

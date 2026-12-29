@@ -108,9 +108,16 @@ impl Gpu {
         )?;
         let stream = ctx.default_stream();
         let keys = stream.clone_htod(&lanes(&KEYS_16))?;
-        let link=std::process::Command::new("nvidia-smi").args([
-            "--query-gpu=name,uuid,driver_version,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
-            "--format=csv,noheader"]).output()?;
+        let link = std::process::Command::new("nvidia-smi")
+            .args([
+                concat!(
+                    "--query-gpu=name,uuid,driver_version,",
+                    "pcie.link.gen.current,pcie.link.gen.max,",
+                    "pcie.link.width.current,pcie.link.width.max"
+                ),
+                "--format=csv,noheader",
+            ])
+            .output()?;
         if !link.status.success() {
             return Err(String::from_utf8_lossy(&link.stderr).to_string().into());
         }
@@ -183,7 +190,8 @@ pub fn run() -> Result<()> {
 }
 
 fn pinned(s: &CudaStream, n: usize) -> Result<cudarc::driver::PinnedHostSlice<u64>> {
-    // SAFETY: The sole caller initializes every word by D2H before reading
-    // the allocation. Zero flags request ordinary cached page-locked memory.
+    // SAFETY: The caller initializes every word by D2H and synchronizes the
+    // stream before host reads or writes. On the default stream cudarc 0.19.10
+    // does not record the pinned slice event. Timed copies wait on the end event.
     Ok(unsafe { s.context().alloc_pinned_with_flags(n, 0)? })
 }
