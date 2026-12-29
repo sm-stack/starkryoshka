@@ -12,7 +12,20 @@ pub enum Table<'a> {
 }
 
 /// Immutable full tree, including the children omitted by a pruned CPU tree.
-pub trait Resident: Send + Sync {
+pub trait Resident: Send + Sync + core::any::Any {
+    /// Fold witness and setup with the two sets of interpolation weights,
+    /// commit the result, and return coefficients for host OOD evaluation.
+    /// # Errors
+    /// Propagates invalid dimensions and device failures.
+    fn fold_pair(
+        &self,
+        _setup: &dyn Resident,
+        _weights: [&[Ef]; 2],
+        _log: u32,
+        _out: &mut [Ef],
+    ) -> Result<Option<Arc<dyn Resident>>> {
+        Ok(None)
+    }
     /// Commitment to the complete codeword.
     fn root(&self) -> Digest;
     /// Return the sorted rows (16 values each, coefficient order) and missing
@@ -44,6 +57,12 @@ pub trait Accelerator: Send + Sync {
 
 /// A dense coefficient and weight pair resident across consecutive coins.
 pub trait Dense {
+    /// Commit the current coefficient prefix before host readback.
+    /// # Errors
+    /// Propagates commitment failures.
+    fn commit(&self, _log: u32) -> Result<Option<Arc<dyn Resident>>> {
+        Ok(None)
+    }
     /// Sums of pair products at zero and two.
     /// # Errors
     /// Propagates evaluation failures.
