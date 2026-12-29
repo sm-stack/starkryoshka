@@ -160,7 +160,7 @@ impl Graph {
         }
     }
 
-    fn push<'a>(&'a self, op: u16, args: [Value<'a>; 3]) -> Value<'a> {
+    pub(super) fn push<'a>(&'a self, op: u16, args: [Value<'a>; 3]) -> Value<'a> {
         let mut gates = self.0.borrow_mut();
         let id = gates.len();
         gates.push(Gate {

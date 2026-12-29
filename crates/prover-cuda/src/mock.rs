@@ -312,32 +312,72 @@ fn proofs() -> Result<Vec<u8>> {
     let mut stage = StageATranscript::new([Fp::ONE; 4]);
     bytes.extend(stage.grind(0, 9)?.to_be_bytes());
     bytes.extend(stage.challenge_field(b"after", 1)?.to_be_bytes());
-    let params = whir::WhirParams {
-        log_degree: 14,
-        folding_factors: &[4, 4],
-        domain_shrink: &[2, 1],
-        num_queries: &[12, 8],
-        grinding_bits_queries: &[5, 4],
-        num_ood_samples: &[1],
-        ..whir::DUAL_N22
+    // The larger release shape crosses a commitment boundary with
+    // both vectors still resident, then returns to the host for closing.
+    let params = if cfg!(debug_assertions) {
+        whir::WhirParams {
+            log_degree: 14,
+            folding_factors: &[4, 4],
+            domain_shrink: &[2, 1],
+            num_queries: &[12, 8],
+            grinding_bits_queries: &[5, 4],
+            num_ood_samples: &[1],
+            ..whir::DUAL_N22
+        }
+    } else {
+        whir::WhirParams {
+            log_degree: 18,
+            folding_factors: &[4, 4, 4],
+            domain_shrink: &[2, 2, 1],
+            num_queries: &[12, 8, 8],
+            grinding_bits_queries: &[5, 4, 4],
+            num_ood_samples: &[1, 1],
+            ..whir::DUAL_N22
+        }
     };
-    let setup = Arc::new(input(1 << 14));
+    let n = 1 << params.log_degree;
+    let setup = Arc::new(input(n));
     let shared = whir::SharedSetup::new(params, setup.clone(), true)?;
-    let weights: Vec<_> = (0..1 << 14).map(|i| Ef::from_u64(i + 1)).collect();
-    let dot = |v: &[Fp]| -> Ef { weights.iter().zip(v).map(|(&w, &x)| w * x).sum() };
-    for witness in [input(1 << 14), vec![Fp::ZERO; 1 << 14]] {
-        let pair = shared.staged().attach_stage_a(&witness)?;
+    let rows = n / 64;
+    let terms = [64, 20].map(|cols| whir::Tensor {
+        rows: (0..rows).map(|i| Ef::from_u64((i + cols) as u64)).collect(),
+        cols: (0..cols)
+            .map(|j| Ef([Fp::ONE, Fp::TWO, Fp::from_u64(j as u64)]))
+            .collect(),
+    });
+    let dot = |v: &[Fp]| -> Ef {
+        v.iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                let w: Ef = terms
+                    .iter()
+                    .filter_map(|t| t.cols.get(i / rows).map(|&c| c * t.rows[i % rows]))
+                    .sum();
+                w * x
+            })
+            .sum()
+    };
+    for witness in [input(n), vec![Fp::ZERO; n]] {
+        let pair = if let Some(provider) = w::ACCELERATOR.get()
+            && witness.iter().any(|&v| v != Fp::ZERO)
+        {
+            let import = |v: &[Fp]| {
+                provider
+                    .commit(w::Table::Base(v), params.log_degree + params.log_inv_rate)
+                    .map(Option::unwrap)
+            };
+            whir::StagedSetup::from_resident(params, import(&setup)?)?
+                .attach_resident(import(&witness)?)?
+        } else {
+            shared.staged().attach_stage_a(&witness)?
+        };
         let (a, b) = pair.roots();
         bytes.extend(encode(a));
         bytes.extend(encode(b));
-        let term = whir::Tensor {
-            rows: weights.clone(),
-            cols: vec![Ef::ONE],
-        };
         bytes.extend(
             pair.prove_direct_dual(
                 [Fp::TWO; 4],
-                &[term],
+                &terms,
                 witness[0].into(),
                 setup[0].into(),
                 dot(&witness),

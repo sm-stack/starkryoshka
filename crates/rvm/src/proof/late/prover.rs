@@ -30,6 +30,10 @@ pub type Prepared = (BaseTables, Option<Vec<Fp>>);
 
 /// Witness phases. Each table has 64 columns in column-major order.
 pub trait Prover {
+    /// Expected number of completed arithmetic cells for Case A.
+    fn cell_count(&self) -> Option<usize> {
+        None
+    }
     /// Fixed wiring, then main. The result must be deterministic.
     ///
     /// # Errors
@@ -231,6 +235,9 @@ fn zerocheck(
     let mut device = accelerator::start(1 << height, |a| {
         a.committed(Job::Late(air.shape().as_ref(), relation, tables), &handles)
     })?;
+    if device.is_none() && tables.iter().any(|t| t.is_empty()) {
+        return Err(RvmError::Relation);
+    }
     for (j, &rho) in target.iter().enumerate() {
         #[cfg(test)]
         if height == 20 {
@@ -332,21 +339,19 @@ impl Batch<'_> {
         &self,
         index: usize,
         context: Digest,
-        [setup, witness]: [&[Fp]; 2],
+        [setup, witness]: [Fp; 2],
         trees: Committed<'_, StageA>,
     ) -> Result<(Vec<u8>, Digest)> {
         let (w, s) = trees.roots();
-        if self.commitments[index] != (s, setup[0])
-            || self.commitments[index + 1] != (w, witness[0])
-        {
+        if self.commitments[index] != (s, setup) || self.commitments[index + 1] != (w, witness) {
             return Err(RvmError::Statement);
         }
         let (proof, state) = trees
             .prove_direct_dual_state(
                 context,
                 &weights(eq_table(self.point), self.eta),
-                Ef::from_base(witness[0]),
-                Ef::from_base(setup[0]),
+                Ef::from_base(witness),
+                Ef::from_base(setup),
                 horner(&self.open[index + 1], self.eta),
                 horner(&self.open[index], self.eta),
             )
@@ -423,6 +428,42 @@ fn prove_inner(
     })
 }
 
+fn prepare(
+    witness: &impl Prover,
+    tables: Option<Prepared>,
+    policy: super::Schedule,
+) -> Result<Prepared> {
+    let (base, prepared) = match tables {
+        Some(tables) => tables,
+        None => witness.prepare()?,
+    };
+    let len = 1usize << policy.log_degree;
+    if base.columns.iter().any(|c| c.len() != len)
+        || base.rows > len / COLS
+        || prepared.as_ref().is_some_and(|c| c.len() != len)
+    {
+        return Err(RvmError::Statement);
+    }
+    Ok((base, prepared))
+}
+
+fn share_fixed(
+    shared: Option<&FixedCommitment>,
+    policy: super::Schedule,
+    fixed: &mut Arc<Vec<Fp>>,
+) -> Result<()> {
+    if let Some(handle) = shared {
+        if handle.0.params() != policy
+            || (!Arc::ptr_eq(fixed, handle.0.table()) && fixed != handle.0.table())
+        {
+            return Err(RvmError::Statement);
+        }
+        // Release the compiler's duplicate 512 MiB before building the late tables.
+        *fixed = Arc::clone(handle.0.table());
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     air: &(impl Air + Sync),
     key: &Key,
@@ -436,27 +477,10 @@ pub(super) fn run(
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
-    let (mut base, prepared) = match tables {
-        Some(tables) => tables,
-        None => witness.prepare()?,
-    };
-    let len = 1usize << policy.log_degree;
-    if base.columns.iter().any(|c| c.len() != len)
-        || base.rows > len / COLS
-        || prepared.as_ref().is_some_and(|c| c.len() != len)
-    {
-        return Err(RvmError::Statement);
-    }
+    let (mut base, prepared) = prepare(witness, tables, policy)?;
     timer.next("commit");
+    share_fixed(shared, policy, &mut base.columns[0])?;
     let setup = if let Some(handle) = shared {
-        if handle.0.params() != policy
-            || (!Arc::ptr_eq(&base.columns[0], handle.0.table())
-                && &base.columns[0] != handle.0.table())
-        {
-            return Err(RvmError::Statement);
-        }
-        // Release the compiler's duplicate 512 MiB before building the late tables.
-        base.columns[0] = Arc::clone(handle.0.table());
         handle.0.staged()
     } else {
         Committed::<StageA>::commit_setup(policy, &base.columns[0]).map_err(|_| RvmError::Whir)?
@@ -476,20 +500,32 @@ pub(super) fn run(
     }
     let point = Point::new(&mut Native, early, coords, &q);
     timer.next("first");
-    let first = match prepared {
-        Some(t) => t,
-        None => witness.first(&base, &point)?,
-    };
+    let job = witness
+        .cell_count()
+        .filter(|_| prepared.is_none())
+        .map(|cells| accelerator::Lookup::First(fixed, base.rows, cells, &point));
+    let (first, source, head) = accelerator::generate(job, &base_trees.residents(), || {
+        prepared.map_or_else(|| witness.first(&base, &point), Ok)
+    })?;
     timer.next("commit");
-    let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
-    let one = (staged.root(), first[0]);
+    let staged = source.setup(policy, &first)?;
+    let one = (staged.root(), head);
     send(&mut out, one);
     let bus = second_bus(&mut t, one)?;
     timer.next("second");
-    let second = witness.second(&base, &point, &first, &bus)?;
+    let [f, m] = base_trees.residents();
+    let shape = air.shape();
+    let job = accelerator::Lookup::Second(shape.as_ref(), base.rows, &point, &bus);
+    let (second, source, head) =
+        accelerator::generate(Some(job), &[f, m, staged.resident()], || {
+            if first.is_empty() {
+                return Err(RvmError::Relation);
+            }
+            witness.second(&base, &point, &first, &bus)
+        })?;
     timer.next("commit");
-    let late_trees = attach(staged, &second, keep)?;
-    let two = (late_trees.roots().0, second[0]);
+    let late_trees = source.attach(staged, policy, &second, !keep)?;
+    let two = (late_trees.roots().0, head);
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
     timer.next("zc");
@@ -515,7 +551,7 @@ pub(super) fn run(
         open: &open,
         commitments: [key.fixed, main, one, two],
     };
-    let (late, state) = batch.prove_pair(2, context, [&first, &second], late_trees)?;
+    let (late, state) = batch.prove_pair(2, context, [one.1, two.1], late_trees)?;
     drop((first, second));
     #[cfg(test)]
     assert_eq!(state, batch.verify_pair(2, context, &late)?);
@@ -527,7 +563,7 @@ pub(super) fn run(
     out.extend(late);
     out.extend(
         batch
-            .prove_pair(0, continuation(state), [fixed, values], base_trees)?
+            .prove_pair(0, continuation(state), [fixed[0], values[0]], base_trees)?
             .0,
     );
     Ok(out)

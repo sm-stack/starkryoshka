@@ -17,6 +17,7 @@ use starkryoshka_stage_b_core_pcs::{self as outer, layout as stage};
 use starkryoshka_zisk_verifier::Vadcop;
 use std::collections::HashMap;
 
+pub(crate) mod lookup;
 mod program;
 use program::{Graph, Program, Value};
 
@@ -233,7 +234,11 @@ impl<'a> Inputs<'a> {
                 } else {
                     1 << 20
                 };
-                if tables.iter().any(|t| t.len() != COLS * h) {
+                if tables
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| t.len() != COLS * h && !(resident && i >= 2 && t.is_empty()))
+                {
                     return Ok(None);
                 }
                 dedicated(r, |x| params.push(x));

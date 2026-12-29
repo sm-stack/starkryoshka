@@ -306,6 +306,9 @@ impl Execution {
 }
 
 impl Prover for Execution {
+    fn cell_count(&self) -> Option<usize> {
+        Some(self.w.cells.len())
+    }
     fn base(&self) -> Result<BaseTables> {
         let (columns, rows) = self.compile()?;
         Ok(BaseTables { columns, rows })

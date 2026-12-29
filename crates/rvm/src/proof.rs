@@ -919,10 +919,14 @@ mod prover {
         // The auxiliary table does not depend on alpha.
         let partial = relation(key, &public, bus, Ef::ZERO)?;
         timer.next("aux");
-        let aux = auxiliary(trace, &partial).ok_or(RvmError::Relation)?;
-        let aux_first = aux[0];
+        let layout = (l as &dyn core::any::Any).downcast_ref::<crate::layout::Layout>();
+        let (aux, source, aux_first) = accelerator::generate(
+            layout.map(|l| accelerator::Lookup::Auxiliary(l, &partial)),
+            &[staged.resident()],
+            || auxiliary(trace, &partial).ok_or(RvmError::Relation),
+        )?;
         timer.next("commit");
-        let committed = staged.attach_witness(&aux).map_err(|_| RvmError::Whir)?;
+        let committed = source.attach(staged, schedule, &aux, false)?;
         commit(&mut t, &committed.roots().0, aux_first)?;
         send(committed.roots().0, aux_first);
         let [alpha] = challenges(&mut t, b"alpha")?;
@@ -932,8 +936,7 @@ mod prover {
 
         timer.next("zc");
         let device = accelerator::start(1 << row_log, |a| {
-            if let Some(layout) = (l as &dyn core::any::Any).downcast_ref::<crate::layout::Layout>()
-            {
+            if let Some(layout) = layout {
                 a.committed(
                     Job::Generic(layout, &relation, [&trace.main, &aux]),
                     &committed.residents(),
@@ -942,6 +945,9 @@ mod prover {
                 Ok(None)
             }
         })?;
+        if device.is_none() && aux.is_empty() {
+            return Err(RvmError::Relation);
+        }
         let FinalRow {
             point,
             claim,

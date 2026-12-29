@@ -555,6 +555,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         };
         let two = exec.second(&base, p, &one, &r.bus)?;
         let tables = [base.columns[0].as_slice(), &base.columns[1], &one, &two];
+        lookup::tests::compare(tables, &r, base.rows, exec.cell_count())?;
         let job = Job::Late(shape, &r, tables);
         // Exercise every distinct production selector support plus padding.
         let sim = Simulation::new(job)?;

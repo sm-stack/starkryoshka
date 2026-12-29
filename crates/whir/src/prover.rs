@@ -953,6 +953,48 @@ impl Resident for ZeroTree {
 }
 
 impl<'a> StagedSetup<'a, StageA> {
+    /// Get the resident input for a subsequent prover operation.
+    #[must_use]
+    pub fn resident(&self) -> Option<&dyn Resident> {
+        match &self.setup.tree {
+            Backing::Resident(_, h) => Some(h.as_ref()),
+            Backing::Host(_) => None,
+        }
+    }
+
+    /// Import a device-generated base commitment for tensor openings only.
+    /// # Errors
+    /// Rejects schedules outside the resident dual profile.
+    pub fn from_resident(params: WhirParams<'a>, tree: Arc<dyn Resident>) -> Result<Self> {
+        params.validate_suite(true)?;
+        if params.batch_size != 2 || params.zk() || params.k(0) != 4 || params.frontier_depth != 0 {
+            return Err(Error::Params);
+        }
+        Ok(Self {
+            params,
+            setup: Oracle {
+                table: Cow::Borrowed(&[]),
+                storage: Storage::Full,
+                tree: Backing::Resident(tree.root(), tree),
+            },
+        })
+    }
+
+    /// Attach a device-generated base commitment for tensor openings only.
+    /// # Errors
+    /// Rejects incompatible schedules or missing setup handles.
+    pub fn attach_resident(self, tree: Arc<dyn Resident>) -> Result<Committed<'a, StageA>> {
+        if self.resident().is_none() {
+            return Err(Error::Params);
+        }
+        let witness = Self::from_resident(self.params, tree)?.setup;
+        Ok(Committed {
+            params: self.params,
+            setup: Some(self.setup),
+            witness,
+        })
+    }
+
     /// Attach a Stage A witness. Only this backend hashes the payload
     /// independently of the index, so an all-zero transform can repeat a leaf.
     ///
@@ -1239,10 +1281,16 @@ impl<'t> Lazy<'t> {
                 *continuation = Some(session);
                 return Ok([Vec::new(), Vec::new()]);
             }
+            if witness.is_empty() || setup.is_empty() {
+                return Err(Error::Relation);
+            }
             table.resize(witness.len() / eq.len(), Ef::ZERO);
             *next = w.fold_pair(s, [&eq, &scaled], log, &mut table)?;
         }
         if next.is_none() {
+            if witness.is_empty() || setup.is_empty() {
+                return Err(Error::Relation);
+            }
             table = witness
                 .par_chunks_exact(eq.len())
                 .zip(setup.par_chunks_exact(eq.len()))
@@ -1540,7 +1588,7 @@ impl<'a, H: Backend> Committed<'a, H> {
         value_setup: Ef,
     ) -> Result<(Proof, H::Digest)> {
         let point = [Ef::ZERO; super::MAX_N];
-        let size = self.witness.table.len();
+        let size = 1usize << self.params.log_degree;
         let fits = |t: &Tensor| {
             t.rows.len().is_power_of_two()
                 && t.rows.len() >= 1 << self.params.k(0)
@@ -1574,6 +1622,11 @@ impl<'a, H: Backend> Committed<'a, H> {
         direct: Option<(Functional, Ef, Ef, Option<usize>)>,
     ) -> Result<(Proof, H::Digest)> {
         let p = self.params;
+        let device_only = self.witness.table.is_empty()
+            || self.setup.as_ref().is_some_and(|s| s.table.is_empty());
+        if device_only && !matches!(direct, Some((Functional::Tensor(_), ..))) {
+            return Err(Error::Params);
+        }
         let (witness_root, setup_root) = self.roots();
         let statement = Statement {
             context,
@@ -1619,6 +1672,9 @@ impl<'a, H: Backend> Committed<'a, H> {
                     coins: Vec::new(),
                 }
             } else {
+                if device_only {
+                    return Err(Error::Relation);
+                }
                 let state = Lazy::new(tables, st.alpha, all);
                 if state.claim() != st.claim {
                     return Err(Error::Claim);

@@ -18,7 +18,7 @@ struct Oracle {
     degree: u32,
 }
 
-fn supported(n: usize, b: u32) -> bool {
+pub(super) fn supported(n: usize, b: u32) -> bool {
     n.is_power_of_two()
         && (10..=26).contains(&n.ilog2())
         && (18..=28).contains(&b)
@@ -276,7 +276,7 @@ impl Engine {
         self.commit_input(planes, n.ilog2(), b, 3)
     }
 
-    fn commit_input(
+    pub(super) fn commit_input(
         self: &Arc<Self>,
         input: Buffer,
         mut a: u32,

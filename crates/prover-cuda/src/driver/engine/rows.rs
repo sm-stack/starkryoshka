@@ -206,6 +206,14 @@ impl Provider {
 }
 
 impl row::Accelerator for Provider {
+    fn lookup(
+        &self,
+        job: row::Lookup<'_>,
+        handles: &[&dyn Resident],
+    ) -> std::result::Result<row::Generated, RvmError> {
+        self.generate(job, handles)
+            .map_err(|e| failure(e, RvmError::Relation))
+    }
     fn start(
         &self,
         job: row::Job<'_>,

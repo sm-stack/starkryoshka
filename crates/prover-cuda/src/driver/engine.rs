@@ -17,6 +17,7 @@ pub(super) mod buffers;
 use buffers::Buffer;
 mod beep_tree;
 mod guest;
+mod lookup;
 mod oracle;
 mod rows;
 use starkryoshka_leanvm_verifier::opening;
