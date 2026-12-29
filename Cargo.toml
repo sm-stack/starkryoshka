@@ -12,6 +12,7 @@ members = [
     "crates/statement",
     "crates/leanvm-verifier",
     "crates/leanpcs",
+    "crates/membership",
     "crates/zisk-verifier",
     "crates/sp1-verifier",
     "crates/cli",
