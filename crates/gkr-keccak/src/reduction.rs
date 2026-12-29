@@ -655,7 +655,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                         bits &= bits - 1;
                     }
                     for i in 0..3 {
-                        if l < 30 && j < batch[i].len() {
+                        if l < 32 && j < batch[i].len() {
                             row[i + 3] = mul(scales[i], mul(batch[i][j], claims[i].lanes[l]));
                         }
                     }
@@ -734,6 +734,27 @@ pub(crate) fn reduce<H: HashSuite>(
         let x = starkryoshka_leanpcs::witness::public(x);
         sponge.observe(E::from(x));
     }
+    shared::<H, _>(
+        n,
+        root,
+        io,
+        sponge,
+        |game| game.wiring(s, n),
+        &super::binding::triples(),
+    )
+}
+mod circuit;
+#[cfg(feature = "prover")]
+pub(crate) use circuit::circuit_triples;
+pub(crate) use circuit::reduce_blueprint;
+fn shared<H: HashSuite, C: Channel>(
+    n: usize,
+    root: H::Root,
+    io: &mut C,
+    sponge: H::Sponge,
+    wiring: impl FnOnce(&mut Game<'_, C, H::Sponge>) -> Result<Claim>,
+    triples: &[[usize; 3]],
+) -> Result<PcsClaim<H>> {
     let mut game = Game {
         io,
         sponge,
@@ -774,9 +795,9 @@ pub(crate) fn reduce<H: HashSuite>(
         value,
         delta: Form::block(DIGEST, &[E::ONE]),
     })?;
-    let wiring = game.wiring(s, n)?;
+    let wiring = wiring(&mut game)?;
     let (point, value) = game.combine(&[output, input, wiring])?;
-    game.products()?;
+    game.products(triples)?;
     game.bind::<H>(root, &point, &value)
 }
 

@@ -12,7 +12,7 @@ const MUX: usize = SQUARE + 30;
 const DUMMY: usize = MUX + 8;
 pub(super) const FIRST_COEFF: usize = DUMMY + 3;
 
-pub(crate) fn triples() -> Vec<[usize; 3]> {
+pub(crate) fn chi_triples() -> Vec<[usize; 3]> {
     let mut triples = Vec::with_capacity(158);
     for r in 0..24 {
         let base = r * 10;
@@ -20,6 +20,10 @@ pub(crate) fn triples() -> Vec<[usize; 3]> {
             triples.push([base + shift(i, 1), base + shift(i, 2), base + 5 + i]);
         }
     }
+    triples
+}
+pub(crate) fn triples() -> Vec<[usize; 3]> {
+    let mut triples = chi_triples();
     for i in 0..30 {
         triples.push([WIRE + i, WIRE + i, SQUARE + i]);
     }
@@ -118,11 +122,10 @@ use super::reduction::{Channel, Game, Result, check, dot, nonzero, sample};
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
     // A free row at index 255 blinds all three terminal projections.
     // Its selector is zero throughout the Boolean constraint sum.
-    pub fn products(&mut self) -> Result<()> {
-        let indices = triples();
+    pub fn products(&mut self, indices: &[[usize; 3]]) -> Result<()> {
         #[cfg(all(test, feature = "prover"))]
         if let Some(rec) = self.io.reconstruction() {
-            for &[a, b, c] in &indices {
+            for &[a, b, c] in indices {
                 rec.data[c] = rec.data[a] * rec.data[b];
             }
         }

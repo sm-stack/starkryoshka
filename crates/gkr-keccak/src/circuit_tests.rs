@@ -1,0 +1,254 @@
+use crate::{
+    KeccakMode,
+    blueprint::{Blueprint, Inputs},
+    edsl::{self, CircuitBuilder},
+    prover::{KeccakBatch, build_blueprint},
+};
+use alloc::{vec, vec::Vec};
+use starkryoshka_leanpcs::{Duplex, HashSuite, Poseidon2Goldilocks, Poseidon2Rate4, Shake256_320};
+use starkryoshka_leanvm_verifier::count::{self, Op};
+use std::{println, time::Instant};
+
+type Test = Result<(), &'static str>;
+type Case = (Blueprint, Inputs, Vec<u64>);
+fn hash(mode: KeccakMode, words: &[u64]) -> [u64; 4] {
+    let mut state = [0; 25];
+    state[..words.len()].copy_from_slice(words);
+    state[words.len()] = u64::from(mode.suffix());
+    state[16] ^= 1 << 63;
+    tiny_keccak::keccakf(&mut state);
+    core::array::from_fn(|i| state[i])
+}
+pub(super) fn example(
+    spend: bool,
+    depth: usize,
+    mode: KeccakMode,
+    amounts: [u64; 3],
+) -> Result<Case, &'static str> {
+    let [a, b, fee] = amounts;
+    let mut inputs = Inputs::default();
+    let mut public = Vec::new();
+    let owner = [42; 4];
+    let salt = [32; 4];
+    let note = |key: u64, amount: u64, nonce: u64| {
+        [
+            &[u64::from_le_bytes(*b"note/v1_")][..],
+            &[key; 4],
+            &[amount],
+            &[nonce; 4],
+        ]
+        .concat()
+    };
+    let (mut root, nf) = if spend {
+        let leaf = note(42, 100, 32);
+        inputs.words.extend(&leaf[1..]);
+        (
+            hash(mode, &leaf),
+            hash(
+                mode,
+                &[&[u64::from_le_bytes(*b"null/v1_")][..], &owner, &salt].concat(),
+            ),
+        )
+    } else {
+        inputs.words.extend(owner);
+        let tagged = |which| hash(mode, &[crate::words(crate::domain(which)), owner].concat());
+        (tagged(false), tagged(true))
+    };
+    for i in 0..depth {
+        let sibling = [i as u64 + 1; 4];
+        let bit = i % 3 == 0;
+        inputs.words.extend(sibling);
+        inputs.bits.push(bit);
+        root = hash(
+            mode,
+            &if bit {
+                [sibling, root]
+            } else {
+                [root, sibling]
+            }
+            .concat(),
+        );
+    }
+    public.extend(root);
+    public.extend(nf);
+    let bp = if spend {
+        for output in [note(7, a, 8), note(9, b, 10)] {
+            inputs.words.extend(&output[1..]);
+            public.extend(hash(mode, &output));
+        }
+        public.push(fee);
+        edsl::shielded_spend(depth, mode)
+    } else {
+        edsl::merkle_membership(depth, mode)
+    }
+    .map_err(|_| "compile")?;
+    Ok((bp, inputs, public))
+}
+const MODE: KeccakMode = KeccakMode::Keccak256;
+#[test]
+fn applications() -> Test {
+    for spend in [false, true] {
+        for (depth, mode) in [(32, MODE), (0, KeccakMode::Shake256_320)] {
+            let (bp, w, p) = example(spend, depth, mode, [60, 37, 3])?;
+            assert!(bp.eval_native(&w, &p));
+            let proof = bp.prove::<Poseidon2Rate4>(&w, &p).map_err(|_| "prove")?;
+            bp.verify(&p, &proof).map_err(|_| "verify")?;
+            let other = example(
+                spend,
+                depth,
+                if mode == MODE {
+                    KeccakMode::Shake256_320
+                } else {
+                    MODE
+                },
+                [60, 37, 3],
+            )?
+            .0;
+            assert!(other.verify(&p, &proof).is_err());
+            let mut wrong = w.clone();
+            wrong.words[0] ^= 1;
+            assert!(bp.prove::<Poseidon2Rate4>(&wrong, &p).is_err());
+            if depth > 0 {
+                wrong = w.clone();
+                wrong.bits[3] ^= true;
+                assert!(bp.prove::<Poseidon2Rate4>(&wrong, &p).is_err());
+            }
+            for i in (0..p.len()).step_by(4) {
+                let mut bad = p.clone();
+                bad[i] ^= 1;
+                assert!(!bp.eval_native(&w, &bad));
+                assert!(bp.verify(&bad, &proof).is_err());
+            }
+        }
+    }
+    // Recompute both commitments, so only the balance relation fails.
+    for amounts in [[u64::MAX, 98, 3], [u64::MAX, 0, 101], [60, 36, 3]] {
+        let (bp, w, p) = example(true, 32, MODE, amounts)?;
+        assert!(!bp.eval_native(&w, &p));
+        assert!(bp.prove::<Shake256_320>(&w, &p).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn carry_constraints_without_native_precheck() -> Test {
+    let mut c = CircuitBuilder::new();
+    let x = c.private_word64();
+    let y = c.private_word64();
+    let sum = c.checked_add64(x, y);
+    let expected = c.public_word64();
+    c.assert_eq_word64(sum, expected);
+    let bp = c.compile().map_err(|_| "compile")?;
+    for values in [
+        [u64::MAX, 1, 0, u64::MAX - 1, u64::MAX],
+        [1, 1, 0, 0, 1],
+        [0, 0, 1, 1, 0],
+    ] {
+        let mut rows = vec![[0; 25]; 64];
+        rows[0][..5].copy_from_slice(&values);
+        rows[0][5] = values[2];
+        let batch = KeccakBatch::trace(rows).ok_or("trace")?;
+        assert!(build_blueprint::<Poseidon2Rate4>(&bp, &[values[2]], &batch, [3; 32]).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn construction_and_comparison() -> Test {
+    let mut c = CircuitBuilder::new();
+    let x = c.private_word64();
+    let y = c.public_word64();
+    c.assert_le64(x, y);
+    let bp = c.compile().map_err(|_| "compile")?;
+    let w = Inputs {
+        words: vec![1],
+        bits: vec![],
+    };
+    assert!(!bp.eval_native(&w, &[0]));
+    let proof = bp
+        .prove::<Shake256_320>(&w, &[u64::MAX])
+        .map_err(|_| "prove")?;
+    bp.verify(&[u64::MAX], &proof).map_err(|_| "verify")?;
+    let mut c = CircuitBuilder::new();
+    c.keccak256(&[x]);
+    assert!(c.compile().is_err());
+    let mut c = CircuitBuilder::new();
+    let x = c.private_word64();
+    c.keccak256(&[x; 17]);
+    assert!(c.compile().is_err());
+    let mut c = CircuitBuilder::new();
+    for _ in 0..65 {
+        c.keccak256(&[]);
+    }
+    assert!(c.compile().is_err());
+    Ok(())
+}
+fn measure<H: HashSuite>(spend: bool) -> Test {
+    let (bp, w, p) = example(spend, 32, MODE, [60, 37, 3])?;
+    let start = Instant::now();
+    let batch = bp.batch(&w, &p).ok_or("native")?;
+    let proof = build_blueprint::<H>(&bp, &p, &batch, [7; 32]).map_err(|_| "prove")?;
+    let done = Instant::now();
+    bp.verify(&p, &proof).map_err(|_| "verify")?;
+    let elapsed = done.elapsed();
+    count::enable();
+    count::take();
+    bp.verify(&p, &proof).map_err(|_| "count")?;
+    let ops = count::take();
+    let perms = ops[Op::Poseidon2Sponge as usize]
+        + ops[Op::Poseidon2Leaf as usize]
+        + ops[Op::Poseidon2Node as usize];
+    println!(
+        "BENCH spend={spend} rate={} threads={} prove={:?} verify={elapsed:?} bytes={} E={} perms={perms}",
+        H::LOG_INV_RATE,
+        rayon::current_num_threads(),
+        done - start,
+        H::Sponge::ROOT_BYTES + 24 * proof.stream.len() + proof.opening.len(),
+        ops[Op::EMul as usize]
+    );
+    Ok(())
+}
+#[test]
+#[ignore = "one process per case for global counters"]
+fn circuit_benchmark() -> Test {
+    let spend = std::env::var("APP").as_deref() == Ok("spend");
+    match std::env::var("BENCH_SUITE").as_deref() {
+        Ok("rate4") => measure::<Poseidon2Rate4>(spend),
+        Ok("rate16") => measure::<Poseidon2Goldilocks>(spend),
+        Ok("shake") => measure::<Shake256_320>(spend),
+        _ => Err("suite"),
+    }
+}
+
+#[test]
+fn key_binding_and_full_block_padding() -> Test {
+    // Swapping equality operands leaves the transposed constraints identical.
+    // Only the transcript key distinguishes these descriptions.
+    let build = |reverse: bool| {
+        let mut c = CircuitBuilder::new();
+        let input = c.private_word64();
+        let full = c.shake256_320_trunc32(&[input; 16]);
+        let digest = c.keccak256(&full);
+        let public = c.public_digest();
+        if reverse {
+            c.assert_eq_digest(public, digest);
+        } else {
+            c.assert_eq_digest(digest, public);
+        }
+        c.compile().map_err(|_| "compile")
+    };
+    let a = build(false)?;
+    let b = build(true)?;
+    assert_eq!(a.verifying_key(), build(false)?.verifying_key());
+    assert_ne!(a.verifying_key(), b.verifying_key());
+    let w = Inputs {
+        words: vec![99],
+        bits: vec![],
+    };
+    let p = hash(MODE, &hash(KeccakMode::Shake256_320, &[99; 16]));
+    assert!(b.eval_native(&w, &p));
+    let proof = a
+        .prove::<Poseidon2Goldilocks>(&w, &p)
+        .map_err(|_| "prove")?;
+    a.verify(&p, &proof).map_err(|_| "verify")?;
+    assert!(b.verify(&p, &proof).is_err());
+    Ok(())
+}

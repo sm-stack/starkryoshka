@@ -67,3 +67,11 @@ def test_materialized_n25(rate, rows, checks, bits):
     total = sum(gkr.compose(rate).values())
     assert leanpcs.bits(total) == pytest.approx(bits, rel=0, abs=1e-12)
     assert total <= Fraction(1, 1 << 129)
+
+
+@pytest.mark.parametrize("suite", [leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE])
+def test_blueprint(suite):
+    terms = gkr.blueprint(suite)
+    assert terms["piop"] == Fraction(1475 - 6 - 72 + 8383 + 2, 1 << 192)
+    assert terms["combined"] == sum(leanpcs.opening_terms(16, suite).values())
+    assert sum(terms.values()) <= Fraction(1, 1 << 129)

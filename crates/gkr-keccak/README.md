@@ -1,11 +1,173 @@
 # GKR-Keccak V2
 
-Experimental one-shot membership proof over K = GF(2⁶⁴) and E = K[Y]/(Y³+Y+1).
+Experimental one-shot binary circuit and membership proofs over K = GF(2⁶⁴) and E = K[Y]/(Y³+Y+1).
 Use synthetic inputs. The zero-knowledge result below is conditional on the
 commitment and transcript model. The interactive soundness budget does not
 certify a noninteractive implementation or post-quantum security.
 
-## Interface and transcript
+## Circuit builder
+
+Use `edsl::CircuitBuilder` for a straight-line binary relation. The same
+immutable `blueprint::Blueprint` interprets native inputs, constructs a
+witness with the `prover` feature and verifies with just core and alloc.
+A verifier must compile or otherwise trust the intended circuit independently.
+Keep secrets out of the circuit description, constants and public inputs.
+
+```rust
+use starkryoshka_gkr_keccak::{blueprint::Inputs, edsl::CircuitBuilder};
+use starkryoshka_leanpcs::Poseidon2Rate4;
+
+let mut c = CircuitBuilder::new();
+let owner = c.private_digest();
+let amount = c.private_word64();
+let limit = c.public_word64();
+let expected = c.public_digest();
+c.assert_le64(amount, limit);
+let note = c.keccak256(&[&owner[..], &[amount]].concat());
+c.assert_eq_digest(note, expected);
+let circuit = c.compile().unwrap();
+
+let private = Inputs { words: vec![1, 2, 3, 4, 75], bits: vec![] };
+// Example statement. In deployment the verifier supplies these five words.
+let message: Vec<u8> = private.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+let digest = starkryoshka_leanpcs::sponge_block(&message, 1);
+let mut public = vec![100];
+public.extend(digest[..32].as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes));
+assert!(circuit.eval_native(&private, &public));
+let proof = circuit.prove::<Poseidon2Rate4>(&private, &public).unwrap();
+circuit.verify(&public, &proof).unwrap();
+```
+
+* `Word64` is a packed binary lane. A `Digest32` contains four little-endian
+  words. Declare private and public words or digests in the order they appear
+  in their respective slices. Each `private_bit()` consumes one separate
+  Boolean in `Inputs.bits`. Exact lengths are required. Handles are local
+  to a builder. Use `const_word64` and `const_digest` for fixed literals.
+* `keccak256` and `shake256_320_trunc32` accept 0–16 words. Each hash
+  has its own suffix, including when the suffix and final pad share lane 16.
+  `select_word64` and `select_digest` take the false branch first.
+  `merkle_root` pairs siblings and bits leaf first. True puts the node on
+  the right. The second child follows from XOR of the first and both inputs.
+* `checked_add64` forbids overflow. `assert_le64(a,b)` derives a private
+  difference and constrains its checked sum with a to equal b. It consumes
+  no caller-supplied input. Use `assert_eq_word64` or `assert_eq_digest`
+  to connect results to public values. Unasserted results remain private.
+* Compilation admits up to 4,096 operations and 2,048 registers subject to
+  placement. Each hash uses one slot, each six word selections use one
+  slot (round up), and each addition uses one slot. The total must fit
+  64 slots, including any scratch space needed for linear-only registers.
+
+### Applications
+
+`edsl::merkle_membership(depth, mode)` takes the secret digest followed by
+the sibling digests and a separate path bit vector. Public words encode root
+then nullifier. Its input convention and hash tags match V2. The proof
+uses the separate Blueprint transcript.
+
+`edsl::shielded_spend(32, KeccakMode::Keccak256)` compiles one input and
+two outputs. Both builders accept depths 0–32 and either hash mode.
+
+| Input | Declaration order |
+|---|---|
+| Private words | owner secret, input value, input salt, siblings, then (key, value, salt) twice |
+| Private bits | one direction per sibling |
+| Public words | root, nullifier, output commitments 0 and 1, fee |
+
+Values and fees occupy one word each. Keys, secrets, salts, siblings and
+digests occupy four each. The note preimage is the eight ASCII bytes
+`note/v1_`, then owner secret (output key for a new note), amount and salt.
+The nullifier hashes `null/v1_`, owner secret and input salt. See
+[the builders](src/edsl.rs) and [working inputs](src/circuit_tests.rs).
+The balance constraint in the builder is
+
+```rust
+let fee = c.public_word64();
+let outputs = c.checked_add64(a, b);
+let total = c.checked_add64(outputs, fee);
+c.assert_eq_word64(total, value);
+```
+
+This is an example relation. A ledger still has to authenticate roots and
+reject repeated nullifiers. The relation treats output keys as opaque bytes.
+It does not establish ownership of an output through a public-key derivation.
+
+### Blueprint reduction and security scope
+
+SHAKE256-320 hashes the prefix `binary-circuit/v1` and the ordered program.
+Opcodes, operands, hash suffixes, input lengths and constants use little-endian
+u64 encoding. Arity is fixed except for length-prefixed hashes. The tagged
+duplex uses `0x4c45_414e_0000_0007` and header `(1 << 32) | LOG_INV_RATE`.
+It absorbs five key words, (public length, 16, 0), public words and the
+commitment root before sampling any points. The ordinary leanPCS opening
+seed is unchanged.
+
+The batch always has 64 permutations. Unused hash slots can hold arithmetic
+operands in their inputs. All permutation outputs at lanes 26–29 remain
+bound by GKR. The compiler copies repeated registers and pins hash padding,
+constants and public inputs. A broadcast selector equals its bit zero.
+Each addition uses lanes (a, b, sum, cin, cout) and checks
+
+```text
+sum  = a XOR b XOR cin
+cout = (a AND b) XOR (cin AND (a XOR b))
+cin  = cout << 1
+cout[63] = 0
+```
+
+The transposed shift assigns cout bit i the weight for cin bit i+1,
+giving cin bit zero no predecessor. The prover and verifier batch all
+word identities with powers of one challenge and evaluate them with a
+six-variable bit kernel. The wiring sumcheck is cubic over 12 variables.
+Its 32 masked endpoints occupy M[1600..1632], with 47 products immediately
+following (32 squares, 12 mux terms, three carry terms). Together with the
+120 χ products these fit below dummy row 255. The common coefficient
+schedule ends at 1513 exclusive. The upper 2,048 words of W stay random.
+The V2 masking argument below applies under the same assumptions, with
+the same 31 mask equations, one ring switch and one n = 16 opening.
+Reconstruction tests exercise both depth-32 circuits.
+
+The worst-case arithmetic charge is 9,782 / 2¹⁹². The largest constraint
+power is at most 8,383, counting 2,048 bitness checks, 2,048 cell pins or
+copies, 4,096 operation equations and up to 192 extra addition equations.
+`soundcalc_wrapper.gkr_keccak.blueprint` uses the full N26 wrapper sizing
+model. The conditional totals are 129.057681 bits for Rate16, 129.061909
+for Rate4 and 129.084117 for SHAKE. These are estimates with a modeled
+wrapper. No generic wrapper has been materialized or registered.
+The standalone Rust proofs include the arithmetic and opening only.
+
+### Depth-32 Blueprint benchmarks
+
+Apple M4 Pro, shared machine, release build, Keccak-256 application,
+fixed synthetic seed [7; 32]. Each row reports the median proving run of
+three fresh processes per thread count, with verification timed in that
+same run. Proving includes native execution, trace, commitment, reduction,
+opening and guards. It excludes circuit compilation and OS entropy.
+A separate verification counts extension-field multiplications and sums
+the Poseidon2 sponge, node and leaf permutations. Bytes include the root,
+24 bytes per stream scalar and the opening, without transport framing.
+Proof sizes and counts agreed across both thread counts for these inputs.
+Random seeds change grinding time and can change Merkle path sizes.
+
+| Circuit | PCS | 1T prove ms | 1T verify ms | 8T prove ms | 8T verify ms | Bytes | E muls | Poseidon2 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Membership | Rate16 | 812.994292 | 6.696000 | 375.941333 | 8.730375 | 164,192 | 56,391 | 3,629 |
+| Membership | Rate4 | 783.011541 | 7.689250 | 366.265459 | 6.748416 | 195,808 | 60,258 | 4,072 |
+| Membership | SHAKE | 385.792125 | 7.135167 | 340.502875 | 5.380625 | 295,248 | 73,384 | 0 |
+| Spend | Rate16 | 912.433917 | 9.268708 | 392.165500 | 11.294333 | 164,416 | 56,477 | 3,629 |
+| Spend | Rate4 | 1060.466583 | 6.843042 | 623.973167 | 6.858250 | 193,632 | 60,344 | 4,052 |
+| Spend | SHAKE | 390.038584 | 4.129583 | 296.290875 | 11.246750 | 284,648 | 73,470 | 0 |
+
+Run one case per process with APP=member or spend, BENCH_SUITE=rate16,
+rate4 or shake, and RAYON_NUM_THREADS=1 or 8. The fixed seed is for
+benchmarking synthetic inputs only.
+
+```sh
+APP=spend BENCH_SUITE=rate16 RAYON_NUM_THREADS=8 \
+  cargo test --locked --release -p starkryoshka-gkr-keccak --features prover \
+  circuit_tests::circuit_benchmark -- --ignored --exact --nocapture
+```
+
+## Registered V2 interface and transcript
 
 Derive the public inputs with `GkrKeccakMembership::statement(mode, &secret)`.
 With the `prover` feature, `prover::prove::<H>(&statement, &secret)` uses
@@ -154,8 +316,9 @@ For two data tables with equal opening claim, take their difference.
    (requiring the claim coefficients to span E over K), add fresh layout
    masks and run WHIR in the ideal commitment model.
 
-The rank and nondegeneracy conditions on the opening are hypotheses, sampled
-in tests. The small-view test includes encoded queries, all lane messages,
+After opening, the prover replays the first six WHIR message pairs from
+the claim seed and discards the proof on a zero fold coin or odd-lane
+K-rank below 18. Other nondegeneracy assumptions remain conditional. The small-view test includes encoded queries, all lane messages,
 the complete folded table and claim. Its rank increases by three K dimensions
 when data columns are added, exactly the E claim. This is separate from the
 runtime arithmetic rank guards. The theorem gives no numerical bound for
@@ -173,8 +336,7 @@ in g. Conditional on survival the remaining test is linear in f. The N25
 wrapper uses measured depth-32 row and equality counts (306,810 and 91
 at Rate16, 334,014 and 112 at Rate4). N26 is a sizing comparison.
 The RVM checks the masking rank during native admission. The binary AIR
-does not certify this privacy condition. The calculator has no
-SHAKE certificate for this n.
+does not certify this privacy condition. The registered wrapper comparison covers the two Poseidon2 suites.
 
 | Suite | n = 16 opening | N25 total | N26 total |
 |---|---:|---:|---:|

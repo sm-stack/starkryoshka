@@ -67,7 +67,36 @@ def compose(rate, depth=32, profile=track2.N25):
     }
 
 
+def blueprint_terms():
+    """Worst case over every admitted layout, including both applications."""
+    terms = piop_terms(32)
+    # One six-variable bit kernel. Slot identity is batched into alpha.
+    terms["wiring identity"] = 6
+    # At most one copy/padding pin per cell, one other equation per
+    # opcode, plus three extra equations for each of at most 64 adds.
+    terms["constraint powers"] = 2048 + 2048 + 4096 + 3*64 - 1
+    terms["wiring lane powers"] = 31
+    # 120 chi + 32 squares + 12 mux + 3 carry products still fit in
+    # eight variables with the independent dummy at row 255.
+    return terms
+
+
+def blueprint(rate, profile=track2.N26):
+    """Conditional sizing bound. No materialized wrapper is assumed."""
+    if rate not in (leanpcs.RATE4, leanpcs.RATE16, leanpcs.SHAKE):
+        raise ValueError("unsupported suite")
+    fixed = sum(v for k, v in vmless_core.compose().items()
+                if not k.startswith("leanVM"))
+    return {
+        "wrapper": fixed + leanpcs.dedicated(profile),
+        "piop": Fraction(sum(blueprint_terms().values()), leanpcs.E),
+        "combined": sum(leanpcs.opening_terms(16, rate).values()),
+    }
+
+
 if __name__ == "__main__":
+    for suite in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
+        print("Blueprint N26 estimate", suite, leanpcs.bits(sum(blueprint(suite).values())))
     for rate in (leanpcs.RATE16, leanpcs.RATE4):
         for profile in (track2.N25, track2.N26):
             terms = compose(rate, profile=profile)

@@ -295,15 +295,61 @@ impl Channel for Fit<'_> {
 
 #[test]
 fn simulated_tape_reconstructs_real_prover() -> Result<(), PcsError> {
-    type H = Poseidon2Rate4;
-    let root = <H as HashSuite>::Sponge::leaf(&[K::ONE; 64]);
-    let witness = Secret {
-        secret: [42; 32],
-        siblings: vec![[3; 32]; 32],
-        path_bits: vec![true; 32],
-    };
-    let s = GkrKeccakMembership::statement(KeccakMode::Keccak256, &witness)
-        .ok_or(PcsError::CommittedSize)?;
+    for depth in [0, 4, 32] {
+        for mode in [KeccakMode::Keccak256, KeccakMode::Shake256_320] {
+            let witness = Secret {
+                secret: [42; 32],
+                siblings: vec![[3; 32]; depth],
+                path_bits: (0..depth).map(|i| i % 3 == 0).collect(),
+            };
+            simulated_tape_reconstructs_real_prover_case::<Poseidon2Rate4>(mode, &witness)?;
+            simulated_tape_reconstructs_real_prover_case::<starkryoshka_leanpcs::Shake256_320>(
+                mode, &witness,
+            )?;
+        }
+    }
+    Ok(())
+}
+fn simulated_tape_reconstructs_real_prover_case<H: HashSuite>(
+    mode: KeccakMode,
+    witness: &Secret,
+) -> Result<(), PcsError> {
+    let s = GkrKeccakMembership::statement(mode, witness).ok_or(PcsError::CommittedSize)?;
+    let batch = KeccakBatch::membership(&s, witness).ok_or(PcsError::CommittedSize)?;
+    reconstruct::<H>(&Relation::Membership(&s), &batch)
+}
+
+enum Relation<'a> {
+    Membership(&'a crate::Statement),
+    Circuit(&'a crate::blueprint::Blueprint, &'a [u64]),
+}
+impl Relation<'_> {
+    fn run<H: HashSuite>(
+        &self,
+        root: H::Root,
+        io: &mut impl Channel,
+    ) -> Result<starkryoshka_leanpcs::PcsClaim<H>, PcsError> {
+        match self {
+            Self::Membership(s) => reduce::<H>(s, root, io),
+            Self::Circuit(bp, public) => {
+                crate::reduction::reduce_blueprint::<H>(bp, public, root, io)
+            }
+        }
+    }
+}
+#[test]
+fn reconstruct_depth32_blueprints() -> Result<(), PcsError> {
+    for spend in [false, true] {
+        let (bp, w, p) =
+            crate::circuit_tests::example(spend, 32, KeccakMode::Keccak256, [60, 37, 3])
+                .map_err(|_| PcsError::CommittedSize)?;
+        let batch = bp.batch(&w, &p).ok_or(PcsError::CommittedSize)?;
+        reconstruct::<Poseidon2Rate4>(&Relation::Circuit(&bp, &p), &batch)?;
+    }
+    Ok(())
+}
+fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Result<(), PcsError> {
+    let root = H::Sponge::leaf(&[K::ONE; 64]);
     let mut rng = ChaCha12Rng::from_seed([77; 32]);
     let mut sim = Simulation(Reconstruction {
         data: (0..4096).map(|_| random(&mut rng)).collect(),
@@ -316,11 +362,11 @@ fn simulated_tape_reconstructs_real_prover() -> Result<(), PcsError> {
         difference: vec![],
         rng,
     });
-    let claim = reduce::<H>(&s, root, &mut sim)?;
+    let claim = relation.run::<H>(root, &mut sim)?;
     let mut rec = sim.0;
-    let batch = KeccakBatch::membership(&s, &witness).ok_or(PcsError::CommittedSize)?;
+
     for (j, row) in batch.table.iter().enumerate() {
-        for (l, &word) in row[..30].iter().enumerate() {
+        for (l, &word) in row.iter().enumerate() {
             rec.real_words[64 * l + j] = word;
         }
     }
@@ -331,18 +377,18 @@ fn simulated_tape_reconstructs_real_prover() -> Result<(), PcsError> {
         rec.cursor = 0;
         rec.finalizing = false;
         rec.difference.clear();
-        assert_eq!(claim, reduce::<H>(&s, root, &mut Fit(&batch, &mut rec))?);
+        assert_eq!(claim, relation.run::<H>(root, &mut Fit(batch, &mut rec))?);
         rec.ready = true;
     }
     let mut real = Writer {
-        batch: &batch,
+        batch,
         data: rec.data,
         packed: rec.real_words,
         stream: vec![],
     };
-    assert_eq!(claim, reduce::<H>(&s, root, &mut real)?);
+    assert_eq!(claim, relation.run::<H>(root, &mut real)?);
     assert_eq!(real.stream, rec.tape);
-    assert_eq!(claim, reduce::<H>(&s, root, &mut Reader(&real.stream))?);
+    assert_eq!(claim, relation.run::<H>(root, &mut Reader(&real.stream))?);
     Ok(())
 }
 
@@ -359,72 +405,31 @@ fn ring_switch_hides_both_parity_slices() {
     assert!(!full_rank(eq_kernel(&bad)[2048..].iter().copied()));
 }
 
-fn rank(columns: impl Iterator<Item = Vec<K>>) -> usize {
-    let mut pivots: Vec<Option<Vec<K>>> = vec![];
-    let mut rank = 0;
-    for mut col in columns {
-        pivots.resize(col.len(), None);
-        for (i, pivot) in pivots.iter_mut().enumerate() {
-            let c = col[i];
-            if c == K::ZERO {
-                continue;
-            }
-            if let Some(v) = pivot {
-                for (x, &y) in col[i..].iter_mut().zip(&v[i..]) {
-                    *x = *x + c * y;
-                }
-            } else {
-                let inv = c.inv();
-                for x in &mut col[i..] {
-                    *x = *x * inv;
-                }
-                *pivot = Some(col);
-                rank += 1;
-                break;
-            }
-        }
-    }
-    rank
-}
-
-// Image of a unit vector under WHIR's six (constant, quadratic)
-// messages and the complete contraction to the second oracle.
-fn lane_column(mut lane: usize, p: &[E], coins: &[E]) -> [E; 13] {
-    let mut out = [E::ZERO; 13];
-    let mut scale = E::ONE;
-    let mut weights = eq_kernel(p);
-    for (j, &r) in coins.iter().enumerate() {
-        let even = lane.is_multiple_of(2);
-        lane >>= 1;
-        let (a, b) = (weights[2 * lane], weights[2 * lane + 1]);
-        if even {
-            out[2 * j] = scale * a;
-        }
-        out[2 * j + 1] = scale * (a + b);
-        scale *= if even { E::ONE + r } else { r };
-        weights = weights
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[a, b]| a + r * (a + b))
-            .collect();
-    }
-    out[12] = scale;
-    out
-}
-
+use super::prover::{lane_column, rank};
 #[test]
 fn l4_odd_lane_rank_on_combined_opening() -> Result<(), PcsError> {
+    for depth in [0, 4, 32] {
+        for mode in [KeccakMode::Keccak256, KeccakMode::Shake256_320] {
+            let witness = Secret {
+                secret: [42; 32],
+                siblings: vec![[3; 32]; depth],
+                path_bits: (0..depth).map(|i| i % 3 == 0).collect(),
+            };
+            l4_odd_lane_rank_on_combined_opening_case::<Poseidon2Rate4>(mode, &witness)?;
+            l4_odd_lane_rank_on_combined_opening_case::<starkryoshka_leanpcs::Shake256_320>(
+                mode, &witness,
+            )?;
+        }
+    }
+    Ok(())
+}
+fn l4_odd_lane_rank_on_combined_opening_case<H: HashSuite>(
+    mode: KeccakMode,
+    w: &Secret,
+) -> Result<(), PcsError> {
     use starkryoshka_leanvm_verifier::pcs::Transcript;
-    type H = Poseidon2Rate4;
-    let w = Secret {
-        secret: [12; 32],
-        siblings: vec![[1; 32]; 32],
-        path_bits: vec![false; 32],
-    };
-    let s =
-        GkrKeccakMembership::statement(KeccakMode::Keccak256, &w).ok_or(PcsError::CommittedSize)?;
-    let proof = super::prover::prove::<H>(&s, &w).map_err(|_| PcsError::CommittedSize)?;
+    let s = GkrKeccakMembership::statement(mode, w).ok_or(PcsError::CommittedSize)?;
+    let proof = super::prover::prove::<H>(&s, w).map_err(|_| PcsError::CommittedSize)?;
     let claim = reduce::<H>(&s, proof.root, &mut Reader(&proof.stream))?;
     let mut tr = Transcript::seeded(&proof.opening, H::claim_seed(&claim)?);
     let mut coins = vec![];
@@ -433,6 +438,7 @@ fn l4_odd_lane_rank_on_combined_opening() -> Result<(), PcsError> {
         tr.next_scalar()?;
         coins.push(tr.sample());
     }
+    assert!(!coins.contains(&E::ZERO));
     let lane = &claim.point[10..];
     assert_eq!(lane[0], E::ZERO);
     let odd = (1..64).step_by(2).map(|i| {
@@ -443,6 +449,11 @@ fn l4_odd_lane_rank_on_combined_opening() -> Result<(), PcsError> {
             .collect()
     });
     assert_eq!(rank(odd), 18);
+    let mut coins: [E; 6] = coins.try_into().map_err(|_| PcsError::CommittedSize)?;
+    assert!(super::prover::lane_guard(lane, &coins));
+    assert!(!super::prover::lane_guard(lane, &[E::ONE; 6]));
+    coins[5] = E::ZERO;
+    assert!(!super::prover::lane_guard(lane, &coins));
     Ok(())
 }
 

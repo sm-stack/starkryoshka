@@ -1,4 +1,4 @@
-//! Experimental membership reductions. Intermediate evaluations are private.
+//! Experimental binary circuits and membership reductions. Intermediate evaluations are private.
 //! See README.md for the limits of the proposed masking construction.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -162,5 +162,9 @@ fn words(bytes: [u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks().0[i]))
 }
 pub use reduction::{Proof, verify};
+pub mod blueprint;
+#[cfg(all(test, feature = "prover"))]
+mod circuit_tests;
+pub mod edsl;
 #[cfg(all(test, feature = "prover"))]
 mod masks;

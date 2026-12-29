@@ -148,19 +148,47 @@ pub(crate) fn build<H: HashSuite>(
     s: &Statement,
     batch: &KeccakBatch,
     seed: [u8; 32],
+    mark: impl FnMut(),
+) -> Result<Proof<H>, PcsError> {
+    construct::<H>(batch, seed, mark, 30, triples(), |root, writer| {
+        reduce::<H>(s, root, writer)
+    })
+}
+
+pub(crate) fn build_blueprint<H: HashSuite>(
+    bp: &crate::blueprint::Blueprint,
+    public: &[u64],
+    batch: &KeccakBatch,
+    seed: [u8; 32],
+) -> Result<Proof<H>, PcsError> {
+    construct::<H>(
+        batch,
+        seed,
+        || {},
+        32,
+        super::reduction::circuit_triples(),
+        |root, writer| super::reduction::reduce_blueprint::<H>(bp, public, root, writer),
+    )
+}
+fn construct<H: HashSuite>(
+    batch: &KeccakBatch,
+    seed: [u8; 32],
     mut mark: impl FnMut(),
+    width: usize,
+    products: Vec<[usize; 3]>,
+    reduce: impl FnOnce(H::Root, &mut Writer<'_>) -> Result<starkryoshka_leanpcs::PcsClaim<H>, PcsError>,
 ) -> Result<Proof<H>, PcsError> {
     let mut rng = ChaCha12Rng::from_seed(seed);
     let mut packed: Vec<_> = (0..4096).map(|_| rng.next_u64()).collect();
     for (j, row) in batch.table.iter().enumerate() {
-        for l in 0..30 {
+        for l in 0..width {
             packed[l * 64 + j] = row[l];
         }
     }
     let mut data: Vec<E> = (0..2 * SIZE)
         .map(|_| E::new(rng.next_u64(), rng.next_u64(), rng.next_u64()))
         .collect();
-    for [a, b, c] in triples() {
+    for [a, b, c] in products {
         data[c] = data[a] * data[b];
     }
     // Each quarter shares the low bit with W's instance parity.
@@ -182,9 +210,18 @@ pub(crate) fn build<H: HashSuite>(
         data,
         packed,
     };
-    let claim = reduce::<H>(s, root, &mut writer)?;
+    let claim = reduce(root, &mut writer)?;
     mark();
     let opening = open(c, &claim.point, claim.value)?;
+    let mut transcript =
+        starkryoshka_leanvm_verifier::pcs::Transcript::seeded(&opening, H::claim_seed(&claim)?);
+    let mut coins = [E::ZERO; 6];
+    for coin in &mut coins {
+        transcript.next_scalar()?;
+        transcript.next_scalar()?;
+        *coin = transcript.sample();
+    }
+    super::reduction::check(lane_guard(&claim.point[10..], &coins))?;
     Ok(Proof {
         root,
         stream: writer.stream,
@@ -291,4 +328,71 @@ pub(crate) fn blind_rank(weights: Vec<E>, r: &[E]) -> bool {
     }
 
     false
+}
+
+use super::eq_kernel;
+use starkryoshka_leanpcs::K;
+pub(super) fn lane_guard(lane: &[E], coins: &[E; 6]) -> bool {
+    lane[0] == E::ZERO
+        && !coins.contains(&E::ZERO)
+        && rank((1..64).step_by(2).map(|i| {
+            let v = lane_column(i, lane, coins);
+            [2, 4, 6, 8, 10, 12]
+                .into_iter()
+                .flat_map(|j| v[j].limbs().map(K))
+                .collect()
+        })) == 18
+}
+pub(super) fn rank(columns: impl Iterator<Item = Vec<K>>) -> usize {
+    let mut pivots: Vec<Option<Vec<K>>> = vec![];
+    let mut rank = 0;
+    for mut col in columns {
+        pivots.resize(col.len(), None);
+        for (i, pivot) in pivots.iter_mut().enumerate() {
+            let c = col[i];
+            if c == K::ZERO {
+                continue;
+            }
+            if let Some(v) = pivot {
+                for (x, &y) in col[i..].iter_mut().zip(&v[i..]) {
+                    *x = *x + c * y;
+                }
+            } else {
+                let inv = c.inv();
+                for x in &mut col[i..] {
+                    *x = *x * inv;
+                }
+                *pivot = Some(col);
+                rank += 1;
+                break;
+            }
+        }
+    }
+    rank
+}
+
+// Image of a unit vector under WHIR's six (constant, quadratic)
+// messages and the complete contraction to the second oracle.
+pub(super) fn lane_column(mut lane: usize, p: &[E], coins: &[E]) -> [E; 13] {
+    let mut out = [E::ZERO; 13];
+    let mut scale = E::ONE;
+    let mut weights = eq_kernel(p);
+    for (j, &r) in coins.iter().enumerate() {
+        let even = lane.is_multiple_of(2);
+        lane >>= 1;
+        let (a, b) = (weights[2 * lane], weights[2 * lane + 1]);
+        if even {
+            out[2 * j] = scale * a;
+        }
+        out[2 * j + 1] = scale * (a + b);
+        scale *= if even { E::ONE + r } else { r };
+        weights = weights
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[a, b]| a + r * (a + b))
+            .collect();
+    }
+    out[12] = scale;
+    out
 }
