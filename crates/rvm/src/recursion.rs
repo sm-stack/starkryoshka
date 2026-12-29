@@ -17,7 +17,7 @@ use starkryoshka_whir::WhirParams;
 use crate::{
     air::{Air, Arith, FOLD_LOG, PUBLIC_WORDS, Relation, Row, evaluate},
     circuit::{Circuit, Finished, Opening, Round, Var, base_digest, leaf_digest},
-    layout::{COL_LOG, COLS, DEGREE, INV, Layout, PAIRS, subgroup},
+    layout::{COL_LOG, COLS, DEGREE, INV, Layout, PAIRS, digits, subgroup},
     proof::{AUX_OPENINGS, Key, MAIN_OPENINGS, Policy, RvmError, public_words},
 };
 
@@ -405,7 +405,9 @@ fn whir(
         };
         c.absorb(&[Ef::from_base(proof.base())]);
         let work = c.draw();
-        c.work(work, usize::from(p.grinding_bits_queries[i]) / 2);
+        let bits = usize::from(p.grinding_bits_queries[i]);
+        assert!(bits.is_multiple_of(2) && bits >= 2 * digits::MIN);
+        c.work(work, bits / 2);
         let levels = (domain - k) / 2;
         let draws: Vec<Var> = (0..p.num_queries[i]).map(|_| c.draw()).collect();
         let generator = subgroup(domain);

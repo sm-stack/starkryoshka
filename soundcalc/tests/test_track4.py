@@ -14,7 +14,7 @@ def test_chain():
     layers = track4.compose()
     assert len(layers) == 5
     assert layers["SP1 AIR n26"] == sum(terms.values()) <= LIMIT / 8
-    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    assert 2 * sum(layers.values()) <= LIMIT
     query = Fraction(9, 16) * Fraction(1017 * 2**21, track4.KOALA)
     assert track4.query_event() == query**94 * Fraction(509, track4.KOALA)
     assert track4.PROFILE.explicit_m == 15

@@ -546,8 +546,8 @@ mod tests {
     fn altered_wires_do_not_balance() -> Result<()> {
         let (public, mut table) = production()?;
         let seed = [Fp::ONE, Fp::TWO, Fp::ZERO, Fp::ONE];
-        // A successor, an input of I-5, a query index, and a rate
-        // lane of the second leaf block each break a different link.
+        // A successor, an input of I-5, a query index, and lane 15
+        // of the first base leaf each break a different link.
         for (row, col) in [(FIRST, 48), (STEP, 0), (QUERY, 15), (FOLDS, 15)] {
             let at = slot(row, col, LOG);
             table[at] += Fp::ONE;

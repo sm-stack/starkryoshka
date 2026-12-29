@@ -135,7 +135,7 @@ One run per variant used eight workers on a shared 24 GB M4 Pro with
 `MallocLargeCache=0` and a 3.5 GiB guard. Wall times include registration,
 proving and verification. Case A includes the guest opening and preparation.
 
-| Workload | `7a66352` | Tier 1 | Tier 2 | Tier 3 | Wall reduction |
+| Workload | `7a66352` | Tier 1 | Tier 2 | Tier 3 | Single-run wall reduction |
 |---|---:|---:|---:|---:|---:|
 | ZisK | 69.907 / 401.161 / 0.612 | 59.934 / 355.152 / 0.651 | 67.677 / 357.046 / 0.651 | 47.195 / 306.398 / 0.649 | 32.5% |
 | SP1 v2 strict | 181.081 / 1026.663 / 2.608 | 135.846 / 789.553 / 2.756 | 162.083 / 796.116 / 2.755 | 105.098 / 648.445 / 2.752 | 42.0% |

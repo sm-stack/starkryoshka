@@ -582,3 +582,120 @@ fn binary_products_match_portable_kernels() {
         assert_eq!(Value(right).scale(k).0, right.map(|x| base_mul(x, k)));
     }
 }
+
+// Evaluate each twist directly at the block origin. Check the portable
+// tables on the same blocks even when the host dispatches to hardware.
+#[cfg(test)]
+fn scalar_tree(mut table: Vec<u64>, width: usize, mu: usize) -> Tree {
+    let subspace = Subspace::new(mu);
+    let size = width << mu;
+    table.copy_within(..size, size);
+    for bit in (0..mu).rev() {
+        let rows = 2 << bit;
+        for (i, block) in table.chunks_exact_mut(width * rows).enumerate() {
+            let twist = subspace.at(K((i * rows) as u64))[bit].limb();
+            let mut lookup = block.to_vec();
+            if bit < 4 {
+                butterflies::<16, 16>(&mut lookup, twist, width);
+            } else {
+                butterflies::<256, 8>(&mut lookup, twist, width);
+            }
+            let (lo, hi) = block.split_at_mut(block.len() / 2);
+            for (a, b) in lo.iter_mut().zip(hi) {
+                *a ^= base_mul(twist, *b);
+                *b ^= *a;
+            }
+            assert_eq!(lookup, block);
+        }
+    }
+    let len = table.len() / width;
+    let mut hashes = vec![OuterDigest::default(); 2 * len];
+    for (leaf, row) in hashes[len..].iter_mut().zip(table.chunks_exact(width)) {
+        *leaf = crate::sponge::hash_leaf(&row.iter().copied().map(K).collect::<Vec<_>>());
+    }
+    for i in (1..len).rev() {
+        hashes[i] = hash_pair(hashes[2 * i], hashes[2 * i + 1]);
+    }
+    Tree { width, table, hashes }
+}
+
+#[test]
+fn guest_opening_matches_scalar_bytes() -> Result<(), VerifierError> {
+    const MU: usize = 9; // Cross the eight-bit tile boundary.
+    const WORK_BITS: u32 = 8;
+    let writer = || Writer {
+        sponge: Sponge::new([1, 2, 3, 4], [0; 4]),
+        front: Vec::new(),
+        back: Vec::new(),
+    };
+    let (mut fast, mut reference) = (writer(), writer());
+    for width in [WIDTH, 48] {
+        let mut rows = vec![0; width << (MU + 1)];
+        for (i, x) in rows[..width << MU].iter_mut().enumerate() {
+            if width != WIDTH || (4..52).contains(&(i % width)) {
+                *x = (i as u64).wrapping_mul(0x91b4_fd31_5fac_0913);
+            }
+        }
+        let tree = Tree::build(rows.clone(), width, MU);
+        let scalar = scalar_tree(rows, width, MU);
+        assert_eq!(tree.table, scalar.table);
+        assert_eq!(tree.hashes, scalar.hashes);
+        for (w, t) in [(&mut fast, tree), (&mut reference, scalar)] {
+            w.root(t.root());
+            t.open(&[1023, 0, 513, 512, 513, 17], &mut w.back);
+        }
+    }
+    assert_eq!(fast.back, reference.back);
+
+    // Enough pairs for the parallel reduction and fold to split.
+    let point: Vec<_> = (0..12).map(|i| E::new(i + 2, i * i, i + 5)).collect();
+    let mut weights = crate::multilinear::eq_kernel(&point);
+    let mut table: Vec<_> = (0..4096).map(|i| E::new(i, i * i, i + 1)).collect();
+    let mut packed = table.iter().map(|v| Value(v.limbs())).collect();
+    let mut basis = eq(&point, Value(E::ONE.limbs()));
+    for _ in 0..2 {
+        fast.fold(&mut packed, &mut basis);
+        let (mut constant, mut quadratic) = (E::ZERO, E::ZERO);
+        for (&[a, b], &[c, d]) in table.as_chunks::<2>().0.iter().zip(weights.as_chunks::<2>().0) {
+            constant += a * c;
+            quadratic += (a + b) * (c + d);
+        }
+        reference.scalar(constant);
+        reference.scalar(quadratic);
+        let coin = reference.sponge.sample();
+        for (values, actual) in [(&mut table, &packed), (&mut weights, &basis)] {
+            *values = values
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[a, b]| a + coin * (a + b))
+                .collect();
+            assert_eq!(actual.len(), values.len());
+            for (got, expected) in actual.iter().zip(values) {
+                assert_eq!(got.scalar().to_bytes(), expected.to_bytes());
+            }
+        }
+    }
+    assert_eq!(fast.front, reference.front);
+
+    // Leave an observation pending and check both the minimum nonce and
+    // the saved challenge, through the next duplex.
+    fast.sponge.observe(packed[0].scalar());
+    reference.sponge.observe(table[0]);
+    let nonce = fast
+        .sponge
+        .grind((1 << WORK_BITS) - 1)
+        .ok_or(VerifierError::GrindingNonce)?;
+    let (expected, mut sponge) = (0..4096)
+        .find_map(|i| {
+            let mut trial = reference.sponge.clone();
+            let n = E::new(i, 0, 0);
+            (trial.absorb_nonce(n).trailing_zeros() >= WORK_BITS).then_some((n, trial))
+        })
+        .ok_or(VerifierError::GrindingNonce)?;
+    assert_eq!(nonce.to_bytes(), expected.to_bytes());
+    for _ in 0..3 {
+        assert_eq!(fast.sponge.sample().to_bytes(), sponge.sample().to_bytes());
+    }
+    Ok(())
+}

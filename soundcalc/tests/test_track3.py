@@ -28,7 +28,7 @@ def test_chain():
     layers = track3.compose()
     assert len(layers) == 5
     assert layers["ZisK AIR n22"] == sum(terms.values()) <= LIMIT / 8
-    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    assert 2 * sum(layers.values()) <= LIMIT
     assert track3.query_event() == Fraction(13, 48)**54 * Fraction(2**64, P)**18 * Fraction(2**42, P)
 
 

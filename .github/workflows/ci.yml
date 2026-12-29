@@ -11,13 +11,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the isolated CLI, verify five routes and check dependencies
         run: make -j 1 verifier
-      - name: Test AVX2 prover kernels on supported x86-64 runners
+      - name: Test AVX2 and PCLMULQDQ prover kernels on x86-64
         env:
-          RUSTFLAGS: "-C target-feature=+avx2"
+          RUSTFLAGS: "-C target-feature=+avx2,+pclmulqdq"
         run: |
-          if grep -qw avx2 /proc/cpuinfo; then
-            cargo test --locked --release -j 1 --lib --features prover \
-              -p starkryoshka-field -p starkryoshka-transcript
-          else
-            echo "::notice::Runner has no AVX2 support, skipping AVX2 tests"
-          fi
+          for feature in avx2 pclmulqdq; do
+            grep -qw "$feature" /proc/cpuinfo || { echo "::error::Runner lacks $feature"; exit 1; }
+          done
+          cargo test --locked --release -j 1 --lib --features prover \
+            -p starkryoshka-field -p starkryoshka-transcript
+          cargo test --locked --release -j 1 --lib --features witness \
+            -p starkryoshka-leanvm-verifier
+          cargo test --locked --release -j 1 --lib --manifest-path crates/prover-isa/Cargo.toml \
+            --target-dir target

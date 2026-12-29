@@ -225,3 +225,19 @@ fn paired([a, b]: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
         b[i] = vgetq_lane_u64::<1>(s[i]);
     }
 }
+
+#[test]
+fn carryless_products_match_shift_and_xor() {
+    let a = std::hint::black_box([1 << 63, u64::MAX, 0x91b4_fd31_5fac_0913]);
+    let b = [1 << 63, 3, 0xfee2_3064_5ad6_1234];
+    let actual = products(a, b);
+    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+    assert!(actual.is_some(), "PCLMULQDQ build took the scalar fallback");
+
+    let expected = core::array::from_fn(|i| {
+        (0..64)
+            .filter(|&bit| b[i] >> bit & 1 != 0)
+            .fold(0, |sum, bit| sum ^ (u128::from(a[i]) << bit))
+    });
+    assert_eq!(actual, has_products().then_some(expected));
+}

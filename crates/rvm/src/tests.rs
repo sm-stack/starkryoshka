@@ -18,7 +18,7 @@ use alloc::{collections::BTreeMap, collections::BTreeSet, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_merkle::quaternary::{LEAF, NODE, node};
+use starkryoshka_merkle::quaternary::{LEAF, LEAF16, NODE, node};
 use starkryoshka_transcript::poseidon2::{Digest, StageATranscript, encode};
 use starkryoshka_whir::WhirParams;
 
@@ -30,8 +30,8 @@ use crate::{
     },
     circuit::{Circuit, Finished, Opening, Round, Var, leaf_digest},
     layout::{
-        CHUNK, CHUNKS_PER_PERM, COLS, DEGREE, Layout, PAIRS, PORTS, ctl, digits, equality, fold,
-        p2, sbox as seventh, sel, selectors_at_row, slot, small, subgroup,
+        CHUNK, CHUNKS_PER_PERM, COLS, DEGREE, Layout, PAIRS, PORTS, TERMS, ctl, digits, equality,
+        fold, p2, sbox as seventh, sel, selectors_at_row, slot, small, subgroup,
     },
     proof::{AUX_OPENINGS, MAIN_OPENINGS, prove, public_words, run, verify},
     recursion::{ProofReader, complete, outer_statement, shrink, shrink_key},
@@ -866,6 +866,41 @@ fn the_bus_binds_ports_and_control() {
         let columns: Vec<usize> = columns.into_iter().collect();
         assert_eq!(columns, want, "{k} {row}");
     }
+}
+
+#[test]
+fn generic_bus_binds_base_leaf_tail_and_kind() {
+    let honest = Forge(finished().trace());
+    let l = honest.0.layout;
+    let base = l.program_start();
+    let first = 3 * ok(usize::try_from(honest.get(base + 1, fold::FIRST).as_u64()));
+    assert_eq!(on_bus(&honest.0, first), (0..16).collect::<Vec<_>>());
+    assert_eq!(honest.get(first, 15), honest.get(base, 15) + LEAF16);
+    assert_eq!(failing_rows(&honest.0, statement()), []);
+
+    // Require the bus itself to fail, independently of the permutation rounds.
+    let bus = l.rows() - 1;
+    for lane in 12..16 {
+        let mut bad = honest.clone();
+        bad.add(first, lane, Fp::ONE);
+        assert!(
+            failing_rows(&bad.0, statement()).contains(&bus),
+            "lane {lane}"
+        );
+    }
+
+    // Changing the kind must also change the START tuple, independently
+    // of dropping the two extra memory reads.
+    let r = relation(&honest.0, statement());
+    let aux = some(auxiliary(&honest.0, &r));
+    let start = |f: &Forge| {
+        let x = row(&f.0.main, &aux, first - 1, l.row_log);
+        terms(&l, &x, &selectors_at_row(&l, first - 1), &r).den[TERMS - 1]
+    };
+    let mut bad = honest.clone();
+    bad.set(first - 1, p2::NEXT_GENERATOR, Fp::ZERO);
+    assert_eq!(start(&bad), start(&honest) + r.beta[3]);
+    assert!(failing_rows(&bad.0, statement()).contains(&bus));
 }
 
 /// Forged traces with one violated constraint each, and their edited rows.

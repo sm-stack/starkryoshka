@@ -70,7 +70,7 @@ pub mod bus {
     pub const WORD: u64 = 2;
     /// `(CHAIN, permutation, address, in leaf, index, point, generator)`.
     pub const CHAIN: u64 = 3;
-    /// `(START, permutation, address)`.
+    /// `(START, permutation, address, leaf kind)`, with 1 for base and 0 for extension.
     pub const START: u64 = 4;
     /// `(END, permutation, point, digest[4], generator)`.
     pub const END: u64 = 5;

@@ -338,17 +338,19 @@ change the order of proof messages.
 The [packed field kernels](../crates/field/src/packed.rs) use `wide`
 only with the `prover` feature. Four lanes map to two NEON registers
 on AArch64 or one AVX2 register on an x86-64 build targeting AVX2.
-Other builds select scalar arithmetic at compile time. The verifier
-CLI and the no-default-features library graph exclude SIMD and
-architecture-specific crates. Workspace crates forbid unsafe Rust.
+Other builds select scalar arithmetic at compile time. All workspace
+crates forbid `unsafe` Rust, and `make verifier` builds an `unsafe`-free
+CLI. Its dependency checks exclude SIMD and architecture-specific
+crates from both the CLI and the no-default-features library graph.
 The optional [prover ISA crate](../crates/prover-isa) is outside the
-workspace. Safe wrappers check CPU features before invoking AArch64
-PMULL, paired SHA3 or x86-64 PCLMULQDQ. Scalar code handles unsupported
-CPUs. The release profile uses fat LTO and one code generation unit.
+workspace and both verifier graphs. Its three `unsafe` blocks
+call AArch64 PMULL, paired SHA3 or x86-64 PCLMULQDQ kernels behind safe
+wrappers that check CPU features. Scalar code handles unsupported CPUs.
+The release profile uses fat LTO and one code generation unit.
 
-Local measurements cover AArch64 NEON. The Ubuntu workflow runs field
-and transcript unit tests with `-C target-feature=+avx2` when the runner
-advertises AVX2. This Mac run provides no x86-64 tests or timings.
+Local measurements cover AArch64 NEON. The Ubuntu workflow requires
+AVX2 and PCLMULQDQ and runs the field, transcript, leanVM witness and
+prover ISA unit tests with both features enabled.
 In `wide` 1.8.0, `src/u64x4_backend.rs` implements unsigned AVX2
 comparison by flipping bit 63 of both operands before signed
 `_mm256_cmpgt_epi64`. Less-than swaps the operands and greater-or-equal
