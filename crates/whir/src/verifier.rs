@@ -112,14 +112,14 @@ pub struct Tree<D> {
 // Derive the two roots from their order-2^32 ancestors. A four-bit
 // window table is shared by all draws. The complement gives the inverse
 // since omega^(2^height) is the width-th root.
-struct Coset {
+pub(super) struct Coset {
     windows: [[Fp; 16]; 8],
     complement: Fp,
     twiddles: [Fp; MAX_BLOCK / 2],
     normalize: Fp,
 }
 impl Coset {
-    fn new(p: WhirParams, i: usize) -> Result<Self> {
+    pub(super) fn new(p: WhirParams, i: usize) -> Result<Self> {
         let height = p.height(i);
         let domain = p.domain(i);
         let mut omega = super::root(domain)?;
@@ -144,7 +144,7 @@ impl Coset {
             normalize: Fp::HALF.pow_u64(p.k(i).into()),
         })
     }
-    fn pair(&self, draw: u64, height: u32) -> (Fp, Fp) {
+    pub(super) fn pair(&self, draw: u64, height: u32) -> (Fp, Fp) {
         let mut x = Fp::COSET_SHIFT;
         let mut inv = self.complement;
         let index = usize::try_from(draw).unwrap_or_default();
@@ -158,7 +158,7 @@ impl Coset {
         }
         (x, inv)
     }
-    fn read_fold(
+    pub(super) fn read_fold(
         &self,
         leaf_bytes: &[u8],
         setup: Option<&[u8]>,

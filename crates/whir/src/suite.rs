@@ -31,6 +31,10 @@ pub trait Backend: Suite<Digest: Send + Sync> {
     #[cfg(feature = "prover")]
     type Tree;
     #[cfg(feature = "prover")]
+    fn stage_digest(_: poseidon2::Digest) -> Result<Self::Digest> {
+        Err(Error::Params)
+    }
+    #[cfg(feature = "prover")]
     fn leaf<T: starkryoshka_field::Element>(
         id: u8,
         index: u64,
@@ -338,6 +342,10 @@ impl Backend for StageA {
     }
     #[cfg(feature = "prover")]
     type Tree = quaternary::Poseidon2Merkle4;
+    #[cfg(feature = "prover")]
+    fn stage_digest(root: poseidon2::Digest) -> Result<Self::Digest> {
+        Ok(root)
+    }
     #[cfg(feature = "prover")]
     fn leaf<T: starkryoshka_field::Element>(
         _: u8,

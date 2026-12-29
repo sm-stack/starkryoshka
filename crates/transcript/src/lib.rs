@@ -1,6 +1,8 @@
 //! Shared hash interface for Fiat–Shamir, Merkle trees and WHIR.
 #![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(feature = "prover")]
+pub mod grinding;
 mod keccak_fast;
 #[cfg(feature = "prover")]
 mod pool;
@@ -78,6 +80,10 @@ impl core::error::Error for TranscriptError {}
 /// A streaming hash suite. Default constructs a fresh, empty hash.
 /// Splitting a byte string across updates must leave the digest unchanged.
 pub trait Hasher: Default {
+    /// Whether indexed leaf and parent frames use Ethereum Keccak-256.
+    #[cfg(feature = "prover")]
+    const KECCAK: bool = false;
+
     /// Append raw bytes, without padding or framing this chunk.
     fn update(&mut self, bytes: &[u8]);
     /// Finish the stream and return the full digest.
@@ -206,6 +212,9 @@ impl Default for Keccak256Hasher {
 }
 
 impl Hasher for Keccak256Hasher {
+    #[cfg(feature = "prover")]
+    const KECCAK: bool = true;
+
     fn update(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
     }

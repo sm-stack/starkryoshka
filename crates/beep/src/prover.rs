@@ -4,6 +4,7 @@
     clippy::many_single_char_names,
     reason = "protocol notation: transcript, table, weights"
 )]
+use crate::accelerator::{ENCODER, Resident};
 use crate::{
     DEEP, Deep, Error, FINAL, FOLD, MAX_FOLD0, Params, ROWS, Result, TREE, WIDTH0, WIDTH1,
     mpe::{Ntt, Scratch, Tree},
@@ -235,12 +236,47 @@ pub(crate) fn sumcheck<H: Hasher, const K: usize>(
     Ok(coins)
 }
 
+enum Binary<H: Hasher> {
+    Host(MerkleTree<H>),
+    Device(Box<dyn Resident<Digest>>),
+}
+impl<H: Hasher + Send + Sync> Binary<H> {
+    fn commit(round: u8, log: u32, polys: &[Vec<Fp>]) -> Result<Self> {
+        if H::KECCAK
+            && let Some(encoder) = ENCODER.get()
+            && let Some(tree) = encoder.keccak(round, log, polys)?
+        {
+            return Ok(Self::Device(tree));
+        }
+        let digests = encode(round, log, polys, |first, values, out| {
+            if round == 0 {
+                hash_block::<H, Fp>(round, first, polys.len(), |r, i| values[r][i], out)
+            } else {
+                hash_block::<H, Ef>(
+                    round,
+                    first,
+                    ROWS,
+                    |r, i| Ef([values[3 * r][i], values[3 * r + 1][i], values[3 * r + 2][i]]),
+                    out,
+                )
+            }
+        })?;
+        Ok(Self::Host(MerkleTree::from_leaf_digests(round, &digests)?))
+    }
+    fn root(&self) -> Digest {
+        match self {
+            Self::Host(t) => t.root(),
+            Self::Device(t) => t.root(),
+        }
+    }
+}
+
 /// Draw the queries of one round and append the opened leaves and siblings.
 fn open<H: Hasher, T: starkryoshka_field::Element>(
     t: &mut Transcript<H>,
     params: &Params,
     round: usize,
-    tree: &MerkleTree<H>,
+    tree: &Binary<H>,
     leaf: impl Fn(Fp) -> Vec<T> + Sync,
     out: &mut Vec<u8>,
 ) -> Result<Vec<u64>> {
@@ -270,7 +306,11 @@ fn open<H: Hasher, T: starkryoshka_field::Element>(
     for bytes in payloads {
         out.extend(bytes);
     }
-    for s in tree.open_multi(&sorted)? {
+    let siblings = match tree {
+        Binary::Host(t) => t.open_multi(&sorted)?,
+        Binary::Device(t) => t.open(&sorted)?,
+    };
+    for s in siblings {
         out.extend(s);
     }
     Ok(drawn)
@@ -315,7 +355,7 @@ impl<H: Hasher> Start<H> {
 pub struct Committed<H: Hasher, const K0: usize = FOLD> {
     params: Params,
     table: Vec<Fp>,
-    tree: MerkleTree<H>,
+    tree: Binary<H>,
 }
 
 impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
@@ -337,13 +377,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         let rows: Vec<Vec<Fp>> = (0..r0)
             .map(|i| (0..WIDTH0).map(|j| table[i + r0 * j]).collect())
             .collect();
-        let digests = encode(
-            TREE[0],
-            params.domain_log[0],
-            &rows,
-            |first, values, out| hash_block::<H, Fp>(TREE[0], first, r0, |r, i| values[r][i], out),
-        )?;
-        let tree = MerkleTree::<H>::from_leaf_digests(TREE[0], &digests)?;
+        let tree = Binary::commit(TREE[0], params.domain_log[0], &rows)?;
         Ok(Self {
             params,
             table: table.to_vec(),
@@ -465,22 +499,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         let polys: Vec<Vec<Fp>> = (0..3 * ROWS)
             .map(|p| (0..WIDTH1).map(|j| f[p / 3 + ROWS * j].0[p % 3]).collect())
             .collect();
-        let digests = encode(
-            TREE[1],
-            params.domain_log[1],
-            &polys,
-            |first, values, out| {
-                hash_block::<H, Ef>(
-                    TREE[1],
-                    first,
-                    ROWS,
-                    |r, i| Ef([values[3 * r][i], values[3 * r + 1][i], values[3 * r + 2][i]]),
-                    out,
-                )
-            },
-        )?;
-        let tree1 = MerkleTree::<H>::from_leaf_digests(TREE[1], &digests)?;
-        drop(digests);
+        let tree1 = Binary::<H>::commit(TREE[1], params.domain_log[1], &polys)?;
         let root1 = tree1.root();
         out.extend(root1);
         t.absorb_digest(b"beep/root1", 0, &root1)?;
@@ -536,7 +555,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         &self,
         s: Start<H>,
         deep: &Deep<K0>,
-        tree1: &MerkleTree<H>,
+        tree1: &Binary<H>,
         polys: &[Vec<Fp>],
         early: &[Vec<Ef>; DEEP],
         target: usize,

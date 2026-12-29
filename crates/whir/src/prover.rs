@@ -1,17 +1,32 @@
 //! Host-side WHIR commitments and compact proof writer.
-use super::StageA;
 use super::{
     Backend, Claim, Coins, Ef, Error, Fp, LinearClaim, Proof, Queries, Result, SETUP, Statement,
     WhirParams, base_point, horner, interpolate, ood, rank::Rank, root, round, sample_zk_mask,
     sumcheck, tree_id,
 };
+use super::{
+    StageA,
+    accelerator::{ACCELERATOR, Resident, Table},
+    verifier::Coset,
+};
 use rayon::prelude::*;
+use starkryoshka_transcript::poseidon2::Digest as StageDigest;
 use std::{borrow::Cow, sync::Arc};
 
 /// Below this many elements, threads cost more than they save.
 const SERIAL: usize = 1 << 13;
 
-fn fold(table: &mut Vec<Ef>, coin: Ef) {
+fn fold(table: &mut Vec<Ef>, coin: Ef) -> Result<()> {
+    if table.len() > 4096
+        && let Some(a) = ACCELERATOR.get()
+        && let Some(values) = a.fold(table, coin)?
+    {
+        if values.len() != table.len() / 2 {
+            return Err(Error::Relation);
+        }
+        *table = values;
+        return Ok(());
+    }
     if starkryoshka_field::packed::ENABLED && table.len() > 2 * SERIAL {
         debug_assert_eq!(table.len() % 8, 0);
         *table = table
@@ -22,7 +37,7 @@ fn fold(table: &mut Vec<Ef>, coin: Ef) {
             .map(|v| starkryoshka_field::packed::fold4(v, coin))
             .collect::<Vec<_>>()
             .into_flattened();
-        return;
+        return Ok(());
     }
     if table.len() > 2 * SERIAL {
         *table = table
@@ -30,10 +45,11 @@ fn fold(table: &mut Vec<Ef>, coin: Ef) {
             .with_min_len(SERIAL / 2)
             .map(|v| interpolate(v[0], v[1], coin))
             .collect();
-        return;
+        return Ok(());
     }
     starkryoshka_field::packed::fold_in_place(table, coin);
     table.truncate(table.len() / 2);
+    Ok(())
 }
 
 /// Evaluate a Boolean table with the low variable first.
@@ -46,7 +62,7 @@ pub fn evaluate<T: Copy + Into<Ef>>(table: &[T], point: &[Ef]) -> Result<Ef> {
     }
     let mut values = table.iter().copied().map(Into::into).collect();
     for &coin in point {
-        fold(&mut values, coin);
+        fold(&mut values, coin)?;
     }
     Ok(values[0])
 }
@@ -74,6 +90,7 @@ fn reduce<T: Scalar>(table: &[T], out: &mut [T], power: Fp) {
 }
 
 trait Scalar: starkryoshka_field::Coefficient + Sync + Send + core::ops::Add<Output = Self> {
+    fn coefficients_table(table: &[Self]) -> Table<'_>;
     // Each output coefficient has an independent Horner accumulator.
     fn horner_step(out: &mut [Self], part: &[Self], power: Fp);
 }
@@ -86,6 +103,9 @@ fn scalar_step<T: Scalar>(out: &mut [T], part: &[T], power: Fp) {
 }
 
 impl Scalar for Fp {
+    fn coefficients_table(table: &[Self]) -> Table<'_> {
+        Table::Base(table)
+    }
     #[inline]
     fn horner_step(out: &mut [Self], part: &[Self], power: Fp) {
         use starkryoshka_field::packed::{ENABLED, Packed};
@@ -106,6 +126,9 @@ impl Scalar for Fp {
 }
 
 impl Scalar for Ef {
+    fn coefficients_table(table: &[Self]) -> Table<'_> {
+        Table::Extension(table)
+    }
     #[inline]
     fn horner_step(out: &mut [Self], part: &[Self], power: Fp) {
         scalar_step(out, part, power);
@@ -656,9 +679,25 @@ fn rows_at<T: Scalar>(
     Ok(out)
 }
 
+#[derive(Clone)]
+enum Backing<T, D> {
+    Host(T),
+    Resident(D, Arc<dyn Resident>),
+}
+
+type StageTree = Backing<<StageA as Backend>::Tree, StageDigest>;
+impl StageTree {
+    fn spill(&mut self) -> Result<()> {
+        if let Self::Host(tree) = self {
+            tree.spill()?;
+        }
+        Ok(())
+    }
+}
+
 struct Oracle<'t, H: Backend, T: Scalar> {
     table: Cow<'t, [T]>,
-    tree: H::Tree,
+    tree: Backing<H::Tree, H::Digest>,
     storage: Storage,
 }
 impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
@@ -670,6 +709,19 @@ impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
         storage: Storage,
     ) -> Result<Self> {
         let table = table.into();
+        if H::ALGEBRAIC
+            && p.k(i) == 4
+            && p.frontier_depth == 0
+            && let Some(a) = ACCELERATOR.get()
+            && let Some(handle) = a.commit(T::coefficients_table(&table), p.domain(i))?
+        {
+            let tree = Backing::Resident(H::stage_digest(handle.root())?, handle);
+            return Ok(Self {
+                table,
+                tree,
+                storage,
+            });
+        }
         let tree = match storage {
             Storage::Full => commit::<H, T, 1>(p, i, id, &table)?,
             Storage::Pruned | Storage::Pruned4 => commit::<H, T, 4>(p, i, id, &table)?,
@@ -678,9 +730,15 @@ impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
         };
         Ok(Self {
             table,
-            tree,
+            tree: Backing::Host(tree),
             storage,
         })
+    }
+    fn root(&self) -> H::Digest {
+        match &self.tree {
+            Backing::Host(tree) => H::root(tree),
+            Backing::Resident(root, _) => *root,
+        }
     }
     fn open(
         &self,
@@ -690,6 +748,22 @@ impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
         stop: u32,
         out: &mut Proof,
     ) -> Result<()> {
+        let tree = match &self.tree {
+            Backing::Host(tree) => tree,
+            Backing::Resident(_, handle) => {
+                let (rows, siblings) = handle.open(indices)?;
+                if rows.len() != indices.len() * 16 * T::DEGREE || stop != 0 {
+                    return Err(Error::Encoding);
+                }
+                for x in rows {
+                    out.0.extend(x.to_be_bytes());
+                }
+                for digest in siblings {
+                    H::write_root(out, H::stage_digest(digest)?);
+                }
+                return Ok(());
+            }
+        };
         let id = tree_id(i);
         let mut all = indices.to_vec();
         let mut parents = Vec::<u64>::new();
@@ -715,10 +789,10 @@ impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
             for (&j, row) in all[indices.len()..].iter().zip(&rows[indices.len()..]) {
                 H::write_root(out, H::leaf(id, j, row)?);
             }
-            return H::open(&self.tree, &parents, stop, out);
+            return H::open(tree, &parents, stop, out);
         }
         if !matches!(self.storage, Storage::Pruned) {
-            return H::open(&self.tree, indices, stop, out);
+            return H::open(tree, indices, stop, out);
         }
         let mut buf = [T::default(); super::MAX_BLOCK];
         let row = &mut buf[..1 << p.k(i)];
@@ -749,7 +823,7 @@ impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
             }
             active.dedup();
         }
-        H::open(&self.tree, &active, stop, out)
+        H::open(tree, &active, stop, out)
     }
 }
 
@@ -788,7 +862,7 @@ impl<'a, H: Backend> StagedSetup<'a, H> {
     /// Merkle root of the committed first (`setup`) table.
     #[must_use]
     pub fn root(&self) -> H::Digest {
-        H::root(&self.setup.tree)
+        self.setup.root()
     }
 
     /// Commit the second (`witness`) table and combine both into a dual [`Committed`] handle.
@@ -813,7 +887,7 @@ impl<'a, H: Backend> StagedSetup<'a, H> {
 pub struct SharedSetup {
     params: WhirParams<'static>,
     table: Arc<Vec<Fp>>,
-    tree: <StageA as Backend>::Tree,
+    tree: StageTree,
     storage: Storage,
 }
 
@@ -864,6 +938,31 @@ impl SharedSetup {
     }
 }
 
+// A zero table has just one distinct digest per level. Avoid retaining
+// or recomputing any coefficients for its authentication paths.
+struct ZeroTree {
+    levels: Vec<StageDigest>,
+    root: StageDigest,
+}
+impl Resident for ZeroTree {
+    fn root(&self) -> StageDigest {
+        self.root
+    }
+    fn open(&self, indices: &[u64]) -> Result<(Vec<Fp>, Vec<StageDigest>)> {
+        let mut active = indices.to_vec();
+        let mut siblings = Vec::new();
+        for &digest in &self.levels {
+            let children = active.len();
+            for id in &mut active {
+                *id /= 4;
+            }
+            active.dedup();
+            siblings.extend(std::iter::repeat_n(digest, 4 * active.len() - children));
+        }
+        Ok((vec![Fp::ZERO; 16 * indices.len()], siblings))
+    }
+}
+
 impl<'a> StagedSetup<'a, StageA> {
     /// Attach a Stage A witness. Only this backend hashes the payload
     /// independently of the index, so an all-zero transform can repeat a leaf.
@@ -879,10 +978,21 @@ impl<'a> StagedSetup<'a, StageA> {
         }
         let width = 1 << self.params.k(0);
         let leaf = StageA::leaf(0, 0, &witness[..width])?;
-        let count = (1usize << self.params.domain(0)) / width / 4;
+        let tree = if width == 16 && ACCELERATOR.get().is_some() {
+            let mut levels = Vec::new();
+            let mut root = leaf;
+            for _ in 0..self.params.height(0) / 2 {
+                levels.push(root);
+                root = StageA::parent4([root; 4])?;
+            }
+            Backing::Resident(root, Arc::new(ZeroTree { levels, root }))
+        } else {
+            let count = (1usize << self.params.domain(0)) / width / 4;
+            Backing::Host(StageA::build(0, vec![StageA::parent4([leaf; 4])?; count])?)
+        };
         let witness = Oracle {
             table: Cow::Borrowed(witness),
-            tree: StageA::build(0, vec![StageA::parent4([leaf; 4])?; count])?,
+            tree,
             storage: self.setup.storage,
         };
         Ok(Committed {
@@ -939,7 +1049,13 @@ fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Ef) -> Vec<Ef> {
     weights
 }
 
-fn messages(table: &[Ef], weights: &[Ef]) -> [Ef; 2] {
+fn messages(table: &[Ef], weights: &[Ef]) -> Result<[Ef; 2]> {
+    if table.len() > 4096
+        && let Some(a) = ACCELERATOR.get()
+        && let Some(msg) = a.messages(table, weights)?
+    {
+        return Ok(msg);
+    }
     let part = |(table, weights): (&[Ef], &[Ef])| {
         let mut result = [Ef::ZERO; 2];
         for (a, b) in table
@@ -953,11 +1069,11 @@ fn messages(table: &[Ef], weights: &[Ef]) -> [Ef; 2] {
         }
         result
     };
-    table
+    Ok(table
         .par_chunks(SERIAL)
         .zip(weights.par_chunks(SERIAL))
         .map(part)
-        .reduce(|| [Ef::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+        .reduce(|| [Ef::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]))
 }
 
 /// One product term of a linear functional: the weight of the coefficient at
@@ -1020,20 +1136,21 @@ impl<'t> Lazy<'t> {
         };
         self.sums.iter().zip(&self.terms).map(term).sum()
     }
-    fn messages(&self) -> [Ef; 2] {
+    fn messages(&self) -> Result<[Ef; 2]> {
         let mut out = [Ef::ZERO; 2];
         for (sum, t) in self.sums.iter().zip(&self.terms) {
-            let [a, b] = messages(sum, &t.rows);
+            let [a, b] = messages(sum, &t.rows)?;
             out = [out[0] + a, out[1] + b];
         }
-        out
+        Ok(out)
     }
-    fn fold(&mut self, coin: Ef) {
+    fn fold(&mut self, coin: Ef) -> Result<()> {
         for (sum, t) in self.sums.iter_mut().zip(&mut self.terms) {
-            fold(sum, coin);
-            fold(&mut t.rows, coin);
+            fold(sum, coin)?;
+            fold(&mut t.rows, coin)?;
         }
         self.coins.push(coin);
+        Ok(())
     }
     /// The folded combination of both tables and its dense weights.
     fn finish(self) -> [Vec<Ef>; 2] {
@@ -1176,10 +1293,10 @@ impl<'a, H: Backend> Committed<'a, H> {
     #[must_use]
     pub fn roots(&self) -> (H::Digest, H::Digest) {
         (
-            H::root(&self.witness.tree),
+            self.witness.root(),
             self.setup
                 .as_ref()
-                .map_or_else(Default::default, |s| H::root(&s.tree)),
+                .map_or_else(Default::default, Oracle::root),
         )
     }
     /// Extract the setup frontier for deployment or replay.
@@ -1190,9 +1307,10 @@ impl<'a, H: Backend> Committed<'a, H> {
         if self.params.frontier_depth == 0 {
             return Ok(None);
         }
-        Ok(Some(H::get_frontier(
-            &self.setup.as_ref().ok_or(Error::Params)?.tree,
-        )?))
+        let Backing::Host(tree) = &self.setup.as_ref().ok_or(Error::Params)?.tree else {
+            return Err(Error::Params);
+        };
+        Ok(Some(H::get_frontier(tree)?))
     }
     /// Prove the evaluation batch and check private response rank before release.
     ///
@@ -1400,23 +1518,26 @@ impl<'a, H: Backend> Committed<'a, H> {
         for i in 0..p.rounds() {
             let last = i + 1 == p.rounds();
             let before = rank.as_ref().map(Rank::snapshot);
-            for _ in 0..p.k(i) {
+            let mut coins = [Ef::ZERO; super::MAX_BLOCK.ilog2() as usize];
+            let coins = &mut coins[..p.k(i) as usize];
+            for slot in &mut *coins {
                 let msg = lazy
                     .as_ref()
-                    .map_or_else(|| messages(&table, &weight), Lazy::messages);
+                    .map_or_else(|| messages(&table, &weight), Lazy::messages)?;
                 for value in msg {
                     out.field(value);
                 }
                 let coin = sumcheck(&mut st.t, used, msg, &mut st.claim, p.zk())?;
+                *slot = coin;
                 used += 1;
                 if let Some(check) = &mut rank {
                     check.fold(&weight, coin)?;
                 }
                 if let Some(state) = &mut lazy {
-                    state.fold(coin);
+                    state.fold(coin)?;
                 } else {
-                    fold(&mut table, coin);
-                    fold(&mut weight, coin);
+                    fold(&mut table, coin)?;
+                    fold(&mut weight, coin)?;
                 }
             }
             if let Some(state) = lazy.take() {
@@ -1442,7 +1563,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                 // have been released (96 MiB of overlap at n26).
                 let committed =
                     Oracle::<H, Ef>::new(p, i + 1, tree_id(i + 1), table.as_slice(), storage)?;
-                let digest = H::root(&committed.tree);
+                let digest = committed.root();
                 H::write_root(&mut out, digest);
                 st.t.absorb_digest(b"root", round(i + 1), &digest)?;
                 next = Some(committed.tree);
@@ -1458,6 +1579,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             let nonce = st.t.grind(round(i), p.grinding_bits_queries[i].into())?;
             out.0.extend(nonce.to_be_bytes());
             let queries = Queries::sample(&mut st.t, p, i)?;
+            let start = out.0.len();
             if i == 0 {
                 first
                     .take()
@@ -1469,6 +1591,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                     .ok_or(Error::Params)?
                     .open(p, i, queries.indices(), 0, &mut out)?;
             }
+            let fixed_start = out.0.len();
             if i == 0
                 && let Some(setup) = self.setup.take()
             {
@@ -1481,21 +1604,42 @@ impl<'a, H: Backend> Committed<'a, H> {
             }
             if let Some(tree) = next {
                 oracle = Some(Oracle {
-                    table: Cow::Owned(table.clone()),
+                    table: if matches!(tree, Backing::Resident(..)) {
+                        Cow::Borrowed(&[])
+                    } else {
+                        Cow::Owned(table.clone())
+                    },
                     tree,
                     storage,
                 });
             } else if !H::ALGEBRAIC {
                 continue;
             }
-            let shifts = queries.draws[..queries.count]
-                .par_iter()
-                .map(|&index| {
-                    let x = base_point(p, i, index)?.pow_u64(1 << p.k(i));
-                    let value = table.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c);
-                    Ok((Ef::from_base(x), value))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let shifts = if H::ALGEBRAIC && ACCELERATOR.get().is_some() {
+                // The emitted rows are the exact evaluations needed for the
+                // shift constraints, including repeated draws and dual tables.
+                let coset = Coset::new(p, i)?;
+                let bytes = (1 << p.k(i)) * if i == 0 { 8 } else { 24 };
+                (0..queries.count)
+                    .map(|j| {
+                        let pos = queries.position(j)? * bytes;
+                        let row = |at: usize| &out.0[at + pos..at + pos + bytes];
+                        let setup = (i == 0 && p.batch_size == 2).then(|| row(fixed_start));
+                        let (x, inv) = coset.pair(queries.draws[j], p.height(i));
+                        let value = coset.read_fold(row(start), setup, st.alpha, inv, coins)?;
+                        Ok((Ef::from_base(x.pow_u64(1 << p.k(i))), value))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                queries.draws[..queries.count]
+                    .par_iter()
+                    .map(|&index| {
+                        let x = base_point(p, i, index)?.pow_u64(1 << p.k(i));
+                        let value = table.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c);
+                        Ok((Ef::from_base(x), value))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
             let answers: Vec<Ef> = shifts.iter().map(|s| s.1).collect();
             constraints.extend(shifts);
             st.t.absorb_fields(b"shift", round(i), &answers)?;
@@ -1551,13 +1695,13 @@ fn finish<H: Backend>(
     weight: &mut Vec<Ef>,
 ) -> Result<()> {
     while table.len() > 1 {
-        let msg = messages(table, weight);
+        let msg = messages(table, weight)?;
         for v in msg {
             out.field(v);
         }
         let x = sumcheck(&mut st.t, used, msg, &mut st.claim, false)?;
-        fold(table, x);
-        fold(weight, x);
+        fold(table, x)?;
+        fold(weight, x)?;
         used += 1;
     }
     if table[0] * weight[0] != st.claim {

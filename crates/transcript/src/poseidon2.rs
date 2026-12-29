@@ -506,6 +506,12 @@ impl Coins for StageATranscript {
         if bits > 63 {
             return Err(TranscriptError::InvalidDifficulty);
         }
+        if let Some(provider) = crate::grinding::GRINDER.get()
+            && let Some(nonce) = provider.stage_a(self.state(), bits)?
+        {
+            self.verify_grinding(0, bits, nonce)?;
+            return Ok(nonce);
+        }
         // Precompute the MDS image of the constant capacity block.
         let c = external_block4(
             self.state[12],

@@ -355,6 +355,19 @@ pub(crate) fn grind_keccak(
         return Err(TranscriptError::InvalidDifficulty);
     }
 
+    if let Some(provider) = crate::grinding::GRINDER.get()
+        && let Some(nonce) = provider.keccak(transcript_state, round, pow_bits, first)?
+    {
+        if nonce < first {
+            return Err(TranscriptError::InvalidNonce);
+        }
+        let mut trial = crate::Transcript::<crate::Keccak256Hasher> {
+            state: *transcript_state,
+            suite: core::marker::PhantomData,
+        };
+        trial.verify_grinding(round, pow_bits, nonce)?;
+        return Ok((nonce, trial.state()));
+    }
     let mut base_block = [0u8; RATE];
     base_block[0] = Domain::Grind as u8;
     base_block[1..5].copy_from_slice(&3u32.to_be_bytes());

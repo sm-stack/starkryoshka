@@ -4,6 +4,8 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+#[cfg(feature = "prover")]
+pub mod accelerator;
 mod mode;
 #[cfg(feature = "prover")]
 mod prover;

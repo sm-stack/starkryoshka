@@ -33,6 +33,8 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "prover")]
+pub mod accelerator;
 mod domain;
 #[cfg(feature = "prover")]
 mod mpe;

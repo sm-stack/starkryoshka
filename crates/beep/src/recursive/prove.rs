@@ -1,5 +1,6 @@
 //! Two streaming random-RS encodings and a private, quaternary path tape.
 use super::{K, KH, MACHINE, N, PUBLIC, Q, WORK, start};
+use crate::accelerator::{ENCODER, Resident};
 use crate::{
     DEEP, Error, Result, WIDTH0, WIDTH1, horner, point,
     prover::{combine, encode, horner_base, horner_ext_at, row1_at, sumcheck},
@@ -15,7 +16,31 @@ use starkryoshka_transcript::{
     protocol::Coins,
 };
 
-fn commit(round: u8, polys: &[Vec<Fp>]) -> Result<Poseidon2Merkle4> {
+enum CommitmentTree {
+    Host(Poseidon2Merkle4),
+    Device(Box<dyn Resident<Digest>>),
+}
+impl CommitmentTree {
+    fn root(&self) -> Digest {
+        match self {
+            Self::Host(tree) => tree.root(),
+            Self::Device(tree) => tree.root(),
+        }
+    }
+    fn open(&self, indices: &[u64]) -> Result<Vec<Digest>> {
+        match self {
+            Self::Host(tree) => Ok(tree.open(indices)?),
+            Self::Device(tree) => tree.open(indices),
+        }
+    }
+}
+
+fn commit(round: u8, polys: &[Vec<Fp>]) -> Result<CommitmentTree> {
+    if let Some(encoder) = ENCODER.get()
+        && let Some(tree) = encoder.recursive(round, polys)?
+    {
+        return Ok(CommitmentTree::Device(tree));
+    }
     let leaves = encode(
         round,
         22 - u32::from(round),
@@ -38,7 +63,10 @@ fn commit(round: u8, polys: &[Vec<Fp>]) -> Result<Poseidon2Merkle4> {
         },
     )?;
     // The 21-bit tree uses the bottom half of an eleven-level tree.
-    Ok(Poseidon2Merkle4::build_padded(leaves, 1 << 22)?)
+    Ok(CommitmentTree::Host(Poseidon2Merkle4::build_padded(
+        leaves,
+        1 << 22,
+    )?))
 }
 
 fn write(out: &mut Vec<u8>, values: &[Ef]) {
@@ -48,7 +76,7 @@ fn write(out: &mut Vec<u8>, values: &[Ef]) {
 /// The prover state after DEEP0, before the machine challenges.
 pub struct Commitment<'a> {
     table: &'a [Fp],
-    tree: Poseidon2Merkle4,
+    tree: CommitmentTree,
     t: Transcript<KH>,
     z: [Ef; 4],
     beta: [[Ef; K]; 4],
