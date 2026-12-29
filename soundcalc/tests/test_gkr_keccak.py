@@ -26,6 +26,8 @@ def test_budget(rate, profile, bits):
         assert terms["combined"] == sum(leanpcs.opening_terms(16, rate).values())
         assert terms["piop"] == Fraction(1475 - (6-b)*77, 1 << 192)
         assert sum(terms.values()) <= Fraction(1, 1 << 129)
+        if depth == 32 and profile == track2.N25:
+            continue  # Measured separately below.
         assert leanpcs.bits(sum(terms.values())) == pytest.approx(bits, rel=0, abs=1e-12)
 
 
@@ -53,3 +55,15 @@ def test_shapes():
             gkr.dimensions(bad)
     with pytest.raises(ValueError):
         gkr.compose(leanpcs.SHAKE)
+
+
+@pytest.mark.parametrize("rate,rows,checks,bits", [
+    (leanpcs.RATE16, 306_810, 91, 129.08461848931813),
+    (leanpcs.RATE4, 334_014, 112, 129.0889264164714),
+])
+def test_materialized_n25(rate, rows, checks, bits):
+    assert gkr.MATERIALIZED[rate] == (rows, checks)
+    assert (1 << 18) < rows <= 1 << 19
+    total = sum(gkr.compose(rate).values())
+    assert leanpcs.bits(total) == pytest.approx(bits, rel=0, abs=1e-12)
+    assert total <= Fraction(1, 1 << 129)

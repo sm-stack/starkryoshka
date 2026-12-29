@@ -215,6 +215,8 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
             let rows = x.as_chunks::<84>().0.try_into().unwrap();
             if shape == Shrink.shape() {
                 Shrink.evaluate(&mut Native, rows, r)
+            } else if let Some(air) = gkr_air(shape) {
+                air.evaluate(&mut Native, rows, r)
             } else if shape == LeanVm.shape() {
                 LeanVm.evaluate(&mut Native, rows, r)
             } else if let Some(air) = membership_air(shape) {
@@ -244,6 +246,12 @@ fn check_rows(
         assert_eq!(h * COLS, 1 << binary_schedule(shape).unwrap().log_degree);
         if shape == LeanVm.shape() {
             assert_eq!((h, rows), (1 << 19, 432_978));
+        } else if let Some(air) = gkr_air(shape) {
+            let expected = match air.0 {
+                RateProfile::Rate16 => 306_810,
+                RateProfile::Rate4 => 334_014,
+            };
+            assert_eq!((h, rows), (1 << 19, expected));
         } else if shape == LeanPcsMembership(RateProfile::Rate16).shape() {
             assert_eq!((h, rows), (1 << 19, 358_790));
         } else {
@@ -532,6 +540,7 @@ pub(crate) fn device() -> Result<()> {
     outer_rows(Some(gpu))?;
     zisk(Some(gpu))?;
     production(Some(gpu))?;
+    gkr_production(Some(gpu))?;
     membership_production(Some(gpu))
 }
 
@@ -564,6 +573,8 @@ fn n25_n26_masked_lines() -> Result<()> {
     for (shape, height) in [
         (Shrink.shape(), 1 << 20),
         (LeanVm.shape(), 1 << 19),
+        (GkrKeccakMembership(RateProfile::Rate16).shape(), 1 << 19),
+        (GkrKeccakMembership(RateProfile::Rate4).shape(), 1 << 19),
         (LeanPcsMembership(RateProfile::Rate16).shape(), 1 << 19),
         (LeanPcsMembership(RateProfile::Rate4).shape(), 1 << 20),
     ] {
@@ -638,8 +649,8 @@ fn production_rows(
     };
     let two = exec.second(&base, p, &one, &r.bus)?;
     let tables = [base.columns[0].as_slice(), &base.columns[1], &one, &two];
-    if let Some(air) = membership_air(shape) {
-        crate::mock::leanpcs_openings(air.schedule(), tables)?;
+    if gkr_air(shape).is_some() || membership_air(shape).is_some() {
+        crate::mock::leanpcs_openings(binary_schedule(shape).unwrap(), tables)?;
     }
     lookup::tests::compare(shape, tables, &r, base.rows, exec.cell_count())?;
     let job = Job::Late(shape, &r, tables);
@@ -718,6 +729,17 @@ fn production_rows(
         backend,
         exec.cell_count().map(|cells| (base.rows, cells)),
     )
+}
+
+fn gkr_production(backend: Option<&dyn Accelerator>) -> Result<()> {
+    let exec = starkryoshka_rvm::gkr_keccak::fixture::execution()?;
+    production_rows(exec.air().shape(), &exec, exec.pvh, backend)
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "materialize production n25 in release")]
+fn gkr_keccak_resident_lookups_and_rows() -> Result<()> {
+    gkr_production(None)
 }
 
 fn membership_production(backend: Option<&dyn Accelerator>) -> Result<()> {
@@ -856,6 +878,7 @@ fn production_bridge_plans() -> Result<()> {
     run(&Vadcop)?;
     run(&Shrink)?;
     run(&LeanVm)?;
+    run(&GkrKeccakMembership(RateProfile::Rate16))?;
     run(&LeanPcsMembership(RateProfile::Rate16))?;
     run(&LeanPcsMembership(RateProfile::Rate4))
 }

@@ -121,6 +121,7 @@ fn all_routes() -> Result<(), crate::Error> {
     fixture!("counter");
     fixture!("leanvm");
     fixture!("leanpcs");
+    fixture!("gkr_keccak");
     Ok(())
 }
 
@@ -150,24 +151,32 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
             hex!("ec450dcc9e6e5c386099c6ab8a93e9feeeaf3f28b68c00924606afcb57d4aed0"),
             hex!("d02b2f9aaa67b6506812b06242c39ed6bcf53a7b180f928164849dfb679054dd"),
         ],
+        &[
+            hex!("a47da0b3dd78a04b256b0ae648d96dffa8f44d5e3138adf0d43d1d28f443583d"),
+            hex!("6d814b698dc8e287fdb5452e42cc810e6a230d975f32f01e835dbb48b378cf9b"),
+            hex!("d02b2f9aaa67b6506812b06242c39ed6bcf53a7b180f928164849dfb679054dd"),
+        ],
     ];
     let keys = [
         hex!("0000000000000001000000000000000200000000000000030000000000000004"),
         [7; 32],
         hex!("82c1c2270d10ead689fe83d3537ac551e9a15b074882fd03b458ccba5cb2df96"),
         hex!("92c0fda475ba04ed7a2fc012dff5d93468730e92807964243a3e296dd7bc58e9"),
+        hex!("3d34f19074d6f05f9a4744bfe7a26ce142ff14ca7a3f87f4342b762d7689f1f2"),
     ];
     let statements = [
         include_bytes!("../fixtures/production.statement"),
         include_bytes!("../fixtures/counter.statement"),
         include_bytes!("../fixtures/leanvm.statement"),
         include_bytes!("../fixtures/leanpcs.statement"),
+        include_bytes!("../fixtures/gkr_keccak.statement"),
     ];
     let proofs: &[&[u8]] = &[
         include_bytes!("../fixtures/vmless/production.bin"),
         include_bytes!("../fixtures/vmless/counter.bin"),
         include_bytes!("../fixtures/vmless/leanvm.bin"),
         include_bytes!("../fixtures/vmless/leanpcs.bin"),
+        include_bytes!("../fixtures/vmless/gkr_keccak.bin"),
     ];
     let id = ZkVmId::LeanVm;
     let mut registry = Registry::new();

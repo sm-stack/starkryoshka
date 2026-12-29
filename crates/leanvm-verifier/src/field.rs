@@ -525,6 +525,31 @@ pub fn powers(base: E, count: usize) -> Vec<E> {
         .collect()
 }
 
+/// Native privacy admission only. The masking rank is not a field equality.
+#[cfg(feature = "leanpcs")]
+pub fn full_rank(words: impl Iterator<Item = E>) -> bool {
+    let mut pivots = [[0u64; 3]; 192];
+    let mut rank = 0;
+    for v in words {
+        let mut x = e_word(v);
+        while let Some(j) = x.iter().position(|&a| a != 0) {
+            let i = 64 * j + x[j].trailing_zeros() as usize;
+            if pivots[i] == [0; 3] {
+                pivots[i] = x;
+                rank += 1;
+                if rank == 192 {
+                    return true;
+                }
+                break;
+            }
+            for (a, b) in x.iter_mut().zip(pivots[i]) {
+                *a ^= b;
+            }
+        }
+    }
+    false
+}
+
 /// A xorshift generator of test inputs.
 #[cfg(test)]
 pub(crate) fn xorshift(mut state: u64) -> impl FnMut() -> u64 + Clone {

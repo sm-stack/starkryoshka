@@ -428,6 +428,7 @@ dependencies = [
  "hex",
  "serde_json",
  "starkryoshka-adapter-common",
+ "starkryoshka-rvm",
  "starkryoshka-stage-b-core-pcs",
 ]
 
@@ -505,6 +506,7 @@ dependencies = [
  "rayon",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
+ "starkryoshka-gkr-keccak",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
  "starkryoshka-membership",

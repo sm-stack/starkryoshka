@@ -17,6 +17,20 @@ pub(super) fn check(ok: bool) -> Result<()> {
 pub(super) fn dot(a: &[E], b: &[E]) -> E {
     a.iter().zip(b).map(|(&x, &y)| x * y).sum()
 }
+pub(super) fn sample(s: &mut impl Duplex) -> E {
+    let x = s.sample();
+    #[cfg(feature = "witness")]
+    let x = starkryoshka_leanpcs::witness::challenge(x);
+    x
+}
+pub(super) fn nonzero(x: E) -> bool {
+    #[cfg(feature = "witness")]
+    return starkryoshka_leanpcs::witness::checked_nonzero(x);
+    #[cfg(not(feature = "witness"))]
+    {
+        x != E::ZERO
+    }
+}
 fn powers<const N: usize>(x: E) -> [E; N] {
     let mut c = E::ONE;
     from_fn(|_| {
@@ -57,6 +71,9 @@ impl Channel for Reader<'_> {
     fn exchange<const N: usize>(&mut self, _: [E; N]) -> Result<[E; N]> {
         let (v, tail) = self.0.split_first_chunk().ok_or(PcsError::LengthMismatch)?;
         self.0 = tail;
+        #[cfg(feature = "witness")]
+        return Ok(v.map(starkryoshka_leanpcs::witness::scalar));
+        #[cfg(not(feature = "witness"))]
         Ok(*v)
     }
 }
@@ -76,7 +93,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         Ok(v)
     }
     pub(super) fn draw(&mut self, n: usize) -> Vec<E> {
-        (0..n).map(|_| self.sponge.sample()).collect()
+        (0..n).map(|_| sample(&mut self.sponge)).collect()
     }
 
     fn masked<const N: usize>(&mut self, offset: usize, row: &[E]) -> Result<[E; N]> {
@@ -140,9 +157,9 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         let rho = if self.ledger.finalizing {
             E::ZERO
         } else {
-            self.sponge.sample()
+            sample(&mut self.sponge)
         };
-        check(self.ledger.finalizing || rho != E::ZERO)?;
+        check(self.ledger.finalizing || nonzero(rho))?;
         for _ in 0..n {
             #[cfg(feature = "prover")]
             let first = point.is_empty();
@@ -187,7 +204,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             } else {
                 E::ZERO
             };
-            let r = self.sponge.sample();
+            let r = sample(&mut self.sponge);
             if proving {
                 carry = mask(r);
                 #[cfg(all(test, feature = "prover"))]
@@ -273,10 +290,11 @@ fn linear_weights(u: &[E], p: &[E], alpha: &[E; 25]) -> [E; 25] {
         let n = corr.len();
         let same = E::ONE + x + y;
         let carry = y * (E::ONE + x);
+        let no_carry = x * (E::ONE + y);
         let mut next = vec![E::ZERO; 2 * n];
         for i in 0..n {
             next[2 * i] = same * corr[i];
-            next[2 * i + 1] = corr[i] + next[2 * i] + carry * (corr[i] + corr[(i + 1) % n]);
+            next[2 * i + 1] = no_carry * corr[i] + carry * corr[(i + 1) % n];
         }
         corr = next;
     }
@@ -387,7 +405,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 ]);
             }
             self.ledger.finish(end + chi(&w, &b), delta);
-            let mix = powers::<5>(self.sponge.sample());
+            let mix = powers::<5>(sample(&mut self.sponge));
             alpha = from_fn(|i| mix[i % 5] * y[i / 5]);
             current = Claim {
                 point: u[..n].to_vec(),
@@ -437,6 +455,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
 // already includes the random batch weight of the constraint it came from.
 // This keeps shifted digest reads and the bit broadcast out of the witness.
 struct Wiring {
+    #[cfg(feature = "prover")]
     linear: Vec<[E; 32]>,
     target: E,
     mix: [E; 73],
@@ -490,10 +509,22 @@ impl Wiring {
         for (j, d) in [(1, s.nullifier), (if last == 1 { 0 } else { last }, s.root)] {
             for (i, word) in words(d).into_iter().enumerate() {
                 linear[j][26 + i] += batch[j] * mix[69 + i];
-                target += batch[j] * mix[69 + i] * eval(word);
+                #[cfg(feature = "witness")]
+                let value = z
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &weight)| {
+                        let bit = starkryoshka_leanpcs::K((word >> k) & 1);
+                        weight * E::from(starkryoshka_leanpcs::witness::public(bit))
+                    })
+                    .sum::<E>();
+                #[cfg(not(feature = "witness"))]
+                let value = eval(word);
+                target += batch[j] * mix[69 + i] * value;
             }
         }
         Self {
+            #[cfg(feature = "prover")]
             linear,
             target,
             mix,
@@ -501,6 +532,7 @@ impl Wiring {
             z,
         }
     }
+    #[cfg(feature = "prover")]
     fn weights(&self, j: usize, z: E, zero: E, product: impl Fn(E, E) -> E) -> [E; 33] {
         let e = self.batch[j];
         from_fn(|i| match i {
@@ -521,7 +553,7 @@ impl Wiring {
 }
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
     fn wiring(&mut self, s: &Statement, n: usize) -> Result<Claim> {
-        let wire = Wiring::new(s, &self.draw(n), self.sponge.sample());
+        let wire = Wiring::new(s, &self.draw(n), sample(&mut self.sponge));
         let mut rows = Vec::<[E; 65]>::new();
         #[cfg(feature = "prover")]
         if !self.io.table().is_empty() {
@@ -555,20 +587,36 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         let lanes: [E; 30] = self.masked(WIRE, &row)?;
         let z = eq_kernel(&point[..6]);
         let factor = dot(&wire.z, &z);
+        // Contract the batch selectors before multiplying by the lane
+        // coefficients. This is the transpose of Wiring::weights.
+        let t = eq_kernel(&point[6..]);
+        let last = usize::from(s.depth) + 1;
+        let total = dot(&wire.batch, &t);
+        let unused = dot(&wire.batch[last + 1..], &t[last + 1..]);
+        let path = dot(&wire.batch[2..=last], &t[2..=last]);
+        let previous: E = (2..=last)
+            .map(|j| wire.batch[j] * t[if j == 2 { 0 } else { j - 1 }])
+            .sum();
+        let root = if last == 1 { 0 } else { last };
+        let output = wire.batch[1] * t[1] + wire.batch[root] * t[root];
+        let mix = &wire.mix;
         let mut weights = [E::ZERO; 33];
-        for (j, e) in eq_kernel(&point[6..]).into_iter().enumerate() {
-            for (w, c) in weights
-                .iter_mut()
-                .zip(wire.weights(j, factor, z[0], core::ops::Mul::mul))
-            {
-                *w += e * c;
-            }
+        for i in 0..4 {
+            weights[i] = factor * ((total + path) * mix[32 + i] + path * mix[61 + i]);
+            weights[4 + i] = factor * (unused * mix[36 + i] + (t[0] + t[1]) * mix[57 + i]);
+            weights[26 + i] = factor * (previous * mix[61 + i] + output * mix[69 + i]);
         }
+        weights[32] = total * factor;
+        for i in 8..25 {
+            weights[i] = weights[32] * mix[32 + i];
+        }
+        weights[25] =
+            factor * ((total + path) * mix[65] + total * mix[66]) + total * mix[66] * z[0];
         self.ledger.finish(
             end + wire.evaluate(&lanes, &weights),
             Form::wire(&lanes, &weights, &wire.mix),
         );
-        let mut mix = powers::<32>(self.sponge.sample());
+        let mut mix = powers::<32>(sample(&mut self.sponge));
         mix[30..].fill(E::ZERO);
         Ok(Claim {
             point,
@@ -578,7 +626,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         })
     }
     fn combine(&mut self, claims: &[Claim; 3]) -> Result<(Vec<E>, [E; 64])> {
-        let scales = powers::<3>(self.sponge.sample());
+        let scales = powers::<3>(sample(&mut self.sponge));
         let total = claims.iter().zip(scales).map(|(c, x)| c.value * x).sum();
         let z = claims.each_ref().map(|c| eq_kernel(&c.point[..6]));
         #[cfg(not(feature = "prover"))]
@@ -619,8 +667,16 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             self.ledger.pending.add(&c.delta, x);
         }
         let (p, end, _) = self.sumcheck(total, 12, false, rows, |v| dot(&v[..3], &v[3..]))?;
-        let eq = eq_kernel(&p);
-        check(p[0] != E::ZERO && full_rank(eq[2048..].iter().step_by(2).copied()))?;
+        // Keep the rank test on direct field products. A window table
+        // indexed by a challenge would introduce value-dependent literals
+        // into the recorded graph even when the products are unused.
+        let lo = eq_kernel(&p[..6]);
+        let hi = eq_kernel(&p[6..]);
+        let eq: Vec<E> = hi
+            .iter()
+            .flat_map(|&h| lo.iter().map(move |&l| h * l))
+            .collect();
+        check(nonzero(p[0]) && full_rank(eq[2048..].iter().step_by(2).copied()))?;
         #[cfg(not(feature = "prover"))]
         let slices = [E::ZERO; 64];
         #[cfg(feature = "prover")]
@@ -655,49 +711,35 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
     }
 }
 
-pub(crate) fn full_rank(words: impl Iterator<Item = E>) -> bool {
-    let mut pivots = [[0u64; 3]; 192];
-    let mut rank = 0;
-    for v in words {
-        let mut x = v.limbs();
-        while let Some(j) = x.iter().position(|&a| a != 0) {
-            let i = 64 * j + x[j].trailing_zeros() as usize;
-            if pivots[i] == [0; 3] {
-                pivots[i] = x;
-                rank += 1;
-                if rank == 192 {
-                    return true;
-                }
-                break;
-            }
-            for (a, b) in x.iter_mut().zip(pivots[i]) {
-                *a ^= b;
-            }
-        }
-    }
-    false
-}
+pub(crate) use starkryoshka_leanvm_verifier::pcs::full_rank;
 
 const DOMAIN_GKR_KECCAK: u64 = 0x4c45_414e_0000_0006;
 pub(crate) fn reduce<H: HashSuite>(
     s: &Statement,
     root: H::Root,
-
     io: &mut impl Channel,
 ) -> Result<PcsClaim<H>> {
     check(s.depth <= 32)?;
     let n = batch_log(s.depth) + 6;
     let mut sponge = H::tagged(DOMAIN_GKR_KECCAK, (2 << 32) | H::LOG_INV_RATE as u64)?;
+    #[cfg(feature = "witness")]
+    if let Some(d) = H::Sponge::outer(root) {
+        starkryoshka_leanpcs::witness::digest(d);
+    }
     sponge.observe_root(root);
     sponge.observe(E::new(u64::from(s.depth), u64::from(s.mode.suffix()), 16));
     for x in words(s.root).into_iter().chain(words(s.nullifier)) {
-        sponge.observe(E::new(x, 0, 0));
+        let x = starkryoshka_leanpcs::K(x);
+        #[cfg(feature = "witness")]
+        let x = starkryoshka_leanpcs::witness::public(x);
+        sponge.observe(E::from(x));
     }
     let mut game = Game {
         io,
         sponge,
         ledger: Ledger {
             offset: FIRST_COEFF,
+            first_rounds: n + 3,
             ..Ledger::default()
         },
     };
@@ -757,5 +799,15 @@ pub fn verify<H: HashSuite>(s: &Statement, proof: &Proof<H>) -> Result<()> {
     let mut reader = Reader(&proof.stream);
     let claim = reduce::<H>(s, proof.root, &mut reader)?;
     check(reader.0.is_empty())?;
+    #[cfg(feature = "witness")]
+    let claim = PcsClaim::<H> {
+        root: claim.root,
+        point: claim
+            .point
+            .into_iter()
+            .map(starkryoshka_leanpcs::witness::claim)
+            .collect(),
+        value: starkryoshka_leanpcs::witness::claim(claim.value),
+    };
     verify_pcs(&claim, &proof.opening)
 }

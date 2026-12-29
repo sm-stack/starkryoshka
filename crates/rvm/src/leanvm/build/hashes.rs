@@ -113,7 +113,7 @@ impl Builder {
         out
     }
 
-    fn keccak(&mut self, mut data: Vec<Port>) -> [Port; 32] {
+    pub(crate) fn keccak(&mut self, mut data: Vec<Port>) -> [Port; 32] {
         let pad = 136 - data.len() % 136;
         if pad == 1 {
             data.push(self.constant(129));

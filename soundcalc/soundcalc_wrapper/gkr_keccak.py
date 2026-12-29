@@ -1,11 +1,18 @@
 """V2 conditional interactive error, under leanpcs' BCHKS25/Johnson model.
 
-The wrapper profiles are sizing assumptions. This does not certify ZK,
-Fiat-Shamir security, or that the verifier fits either profile.
+The depth-32 N25 profiles use materialized fixed rows and witness equalities.
+Other profiles remain sizing estimates. This does not certify ZK or Fiat-Shamir security.
 """
 from fractions import Fraction
 
 from . import leanpcs, track2, vmless_core
+
+
+# (active rows, equality checks) pinned by gkr_keccak_depth32 in RVM.
+MATERIALIZED = {
+    leanpcs.RATE16: (306_810, 91),
+    leanpcs.RATE4: (334_014, 112),
+}
 
 
 def dimensions(depth):
@@ -50,8 +57,11 @@ def compose(rate, depth=32, profile=track2.N25):
     _, n = dimensions(depth)
     fixed = sum(v for k, v in vmless_core.compose().items()
                 if not k.startswith("leanVM"))
+    active, checks = MATERIALIZED[rate]
+    if depth != 32 or profile != track2.N25:
+        active = None
     return {
-        "wrapper": fixed + leanpcs.dedicated(profile),
+        "wrapper": fixed + leanpcs.dedicated(profile, active_rows=active, equalities=checks),
         "piop": Fraction(sum(piop_terms(depth).values()), leanpcs.E),
         "combined": sum(leanpcs.opening_terms(n, rate).values()),
     }

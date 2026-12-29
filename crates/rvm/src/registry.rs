@@ -31,6 +31,9 @@ use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, encode};
 
 pub use crate::proof::{canonical, lanes};
 
+/// Registered depth-32 Rate16 route under VM ID 3, chain index four.
+pub const GKR_KECCAK: &str = "gkr-keccak";
+
 /// Longest chain the registry admits.
 pub const MAX_DEPTH: usize = 8;
 

@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
+witness = ["starkryoshka-leanpcs/witness"]
 prover = ["starkryoshka-leanpcs/prover", "dep:getrandom", "dep:rand_chacha", "dep:rayon", "dep:starkryoshka-prover-isa"]
 
 [dependencies]

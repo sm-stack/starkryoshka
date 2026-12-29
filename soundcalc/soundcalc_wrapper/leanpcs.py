@@ -114,16 +114,21 @@ def opening_terms(n, b):
     return terms
 
 
-def dedicated(profile):
+def dedicated(profile, *, active_rows=None, equalities=None):
     """Case A's two dual pairs, with no guest bytecode opening."""
     rows = profile.log_degree - rvm.RVM_COL_LOG
     pair = analyze(profile, batch_size=2, row_log=rows, algebraic=True)
     pcs = pair.union - sum(pair.piop.values())
-    nodes = 1 << rows
+    # In a pinned fixed table all lookup numerators and node selectors
+    # vanish on padding. The PCS and zerocheck still use the full height.
+    nodes = (1 << rows) if active_rows is None else active_rows
+    if not 0 < nodes <= 1 << rows:
+        raise ValueError("active rows exceed the selected schedule")
     tuples = rvm.RVM_TERMS_PER_ROW * nodes + rvm.RVM_PUBLIC_TERMS
     terminal = profile.num_queries[-1] + 2 * pair.whir.log_degrees[-1] + 128
     # Charge all claim copies as well as terminal and inverse checks.
-    equalities = 3 + 1 + 3 + 24 + 26 + 28 + 3 * 21
+    if equalities is None:
+        equalities = 3 + 1 + 3 + 24 + 26 + 28 + 3 * 21
     algebra = (4*192*tuples + nodes-1 + 130 + equalities*65
                + 4096 + rows*(1+rvm.RVM_DEGREE) + 512 + 2*terminal)
     return (2*pcs + Fraction(algebra, GOLDILOCKS3.F)) * leanvm_work_inflation(

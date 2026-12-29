@@ -9,6 +9,7 @@ default = []
 alloc = ["starkryoshka-whir/alloc"]
 std = ["alloc", "starkryoshka-field/std", "starkryoshka-whir/std"]
 test-vectors = ["starkryoshka-leanvm-verifier?/test-vectors"]
+gkr-keccak = ["leanpcs", "dep:starkryoshka-gkr-keccak"]
 leanpcs = ["leanvm", "dep:starkryoshka-membership", "dep:starkryoshka-leanpcs", "starkryoshka-leanpcs/witness"]
 leanvm = ["prover", "dep:starkryoshka-leanvm-verifier"]
 prover = [
@@ -19,6 +20,7 @@ prover = [
 ]
 
 [dependencies]
+starkryoshka-gkr-keccak = { path = "../gkr-keccak", optional = true, features = ["witness", "prover"] }
 starkryoshka-leanpcs = { path = "../leanpcs", optional = true }
 starkryoshka-membership = { path = "../membership", optional = true, features = ["prover"] }
 starkryoshka-leanvm-verifier = { workspace = true, optional = true, features = ["witness"] }

@@ -46,5 +46,13 @@
     "intrinsic": 634140,
     "execution": 3932159,
     "receipt": 4566299
+  },
+  "gkr-keccak": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 39264,
+    "calldata": 39460,
+    "intrinsic": 648964,
+    "execution": 3925791,
+    "receipt": 4574755
   }
 }

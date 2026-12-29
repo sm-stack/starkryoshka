@@ -35,7 +35,7 @@ const INDEX_ROOT_LOG18_DEPTH0: [u8; 32] = [
 ];
 
 #[cfg(feature = "leanpcs")]
-mod build;
+pub(crate) mod build;
 #[cfg(feature = "leanpcs")]
 pub use build::Execution;
 #[cfg(all(test, feature = "leanpcs"))]

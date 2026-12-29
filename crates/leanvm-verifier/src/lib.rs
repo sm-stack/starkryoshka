@@ -57,7 +57,7 @@ pub mod vectors;
 mod whir;
 #[cfg(feature = "leanpcs")]
 pub mod pcs {
-    pub use crate::field::powers;
+    pub use crate::field::{full_rank, powers};
     pub use crate::hash::{KECCAK_PI, KECCAK_RC, KECCAK_RHO, ROUNDS, STATE_LANES};
     pub use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
     pub use crate::transcript::Transcript;

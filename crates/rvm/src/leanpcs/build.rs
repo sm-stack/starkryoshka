@@ -105,7 +105,7 @@ impl Program for Parameters {
 }
 
 type Halves = [[Port; 24]; 2];
-fn digest(b: &mut Builder, root: OuterDigest) -> (Hash, Halves) {
+pub(crate) fn digest(b: &mut Builder, root: OuterDigest) -> (Hash, Halves) {
     let mut halves = [[b.zero; 24]; 2];
     let hash = core::array::from_fn(|i| {
         let (p, mut bytes) = b.canonical(root[i], None, false, false);
@@ -171,7 +171,7 @@ fn hashes<const LIGHT: bool>(
     if digests.next().is_some() {
         return Err(RvmError::Statement);
     }
-    duplex(b, w, sources, literals, work)?;
+    duplex(b, w, sources, literals, work, 4)?;
     let mut leaves = inputs(w, sources, Input::Leaf);
     let mut queries = inputs(w, sources, Input::Query);
     let mut paths = w.paths.iter().zip(&w.queries);
@@ -197,12 +197,13 @@ fn hashes<const LIGHT: bool>(
     Ok(())
 }
 
-fn duplex(
+pub(crate) fn duplex(
     b: &mut Builder,
     w: &Witness,
     sources: &[Vec<Port>],
     literals: Vec<[Port; 24]>,
     work: Vec<u32>,
+    tag_count: usize,
 ) -> Result<()> {
     let mut literals = literals.into_iter();
     let mut work = work.into_iter();
@@ -211,7 +212,7 @@ fn duplex(
     let mut capacity = [b.zero; 4];
     let one = b.constant(1);
     let nonce = b.constant(4);
-    if w.tags.len() != 4 {
+    if w.tags.len() != tag_count {
         return Err(RvmError::Statement);
     }
     for (round, msg) in w.messages.iter().enumerate() {

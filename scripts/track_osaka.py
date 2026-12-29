@@ -134,7 +134,7 @@ def measure(node, contracts, routes):
         # Preserve the existing deployment order within ID 3.
         if name == "leanpcs":
             generic_routes(node, registry, receipts)
-        index = 3 if name == "leanpcs" else 0
+        index = {"leanpcs": 3, "gkr-keccak": 4}.get(name, 0)
         tx(node, ADD + word(vm_id) + word(64) + word(3) + programs, registry, word(index))
         header = word(vm_id) + word(index) + key
         tx(node, REGISTER + header, registry, v)
@@ -176,6 +176,7 @@ if __name__ == "__main__":
         "zisk": route(0, folder / "zisk.json", (folder / "zisk.bin").read_bytes()),
         "sp1": route(1, sp1 / "sp1.json", (sp1 / "sp1.bin").read_bytes()),
         "leanpcs": route(3, vm.BASE / "leanpcs.json", (vm.PROOFS / "leanpcs.bin").read_bytes()),
+        "gkr-keccak": route(3, vm.BASE / "gkr_keccak.json", (vm.PROOFS / "gkr_keccak.bin").read_bytes()),
     }
     with TemporaryDirectory(dir=vm.TMP) as work:
         built = stage(Path(work))

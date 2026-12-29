@@ -21,8 +21,7 @@ use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
 use std::{process::ExitCode, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str =
-    "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|all [--warm] [--verify-intermediate]";
+const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|all [--warm] [--verify-intermediate]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -46,7 +45,7 @@ macro_rules! fixture {
         )))
     };
 }
-const ROUTES: [Route; 4] = [
+const ROUTES: [Route; 5] = [
     Route {
         name: "zisk",
         registry: include_str!("../../../zisk-verifier/fixtures/zisk.json"),
@@ -89,6 +88,17 @@ const ROUTES: [Route; 4] = [
             fixture!("stage-b-core-pcs", "leanpcs.n20"),
             fixture!("stage-b-core-pcs", "leanpcs.n19"),
             fixture!("stage-b-core-pcs", "vmless/leanpcs.bin"),
+        ],
+    },
+    Route {
+        name: "gkr-keccak",
+        registry: include_str!("../../../stage-b-core-pcs/fixtures/gkr_keccak.json"),
+        proofs: [
+            fixture!("stage-b-core-pcs", "gkr_keccak.n25"),
+            fixture!("stage-b-core-pcs", "gkr_keccak.n22"),
+            fixture!("stage-b-core-pcs", "gkr_keccak.n20"),
+            fixture!("stage-b-core-pcs", "gkr_keccak.n19"),
+            fixture!("stage-b-core-pcs", "vmless/gkr_keccak.bin"),
         ],
     },
 ];
@@ -166,7 +176,7 @@ impl Run<'_> {
     fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
         let first = match self.route.name {
             "zisk" => "n22",
-            "leanvm" | "leanpcs" => "n25",
+            "leanvm" | "leanpcs" | "gkr-keccak" => "n25",
             "sp1" => "n26",
             _ => return Err(USAGE.into()),
         };
@@ -179,7 +189,7 @@ impl Run<'_> {
     fn prove_gpu(&mut self) -> Result<()> {
         let start = self.rows.len();
         self.prove()?;
-        if self.route.name == "leanpcs" {
+        if matches!(self.route.name, "leanpcs" | "gkr-keccak") {
             for row in &self.rows[start..] {
                 check_membership_metrics(row["stage"].as_str().ok_or("stage")?, &row["metrics"])?;
             }
@@ -236,6 +246,18 @@ impl Run<'_> {
                     exec,
                     |e, fixed| e.key(fixed),
                     fixture!("stage-b-core-pcs", "leanpcs.key"),
+                )
+            }
+            "gkr-keccak" => {
+                let timer = phase("prep");
+                let exec = rvm::gkr_keccak::fixture::execution()?;
+                drop(timer);
+                self.binary(
+                    exec.air(),
+                    exec.pvh,
+                    exec,
+                    |e, fixed| e.key(fixed),
+                    fixture!("stage-b-core-pcs", "gkr_keccak.key"),
                 )
             }
             _ => Err(USAGE.into()),
@@ -412,13 +434,13 @@ fn check_membership_metrics(stage: &str, metrics: &Value) -> Result<()> {
         "n25" => json!(["first", "second"]),
         "bridge n22" | "n20" => json!(["aux"]),
         "prep + key" | "n19" | "n17" => json!([]),
-        _ => return Err("unexpected leanpcs stage".into()),
+        _ => return Err("unexpected membership stage".into()),
     };
     if metrics["declined"] != 0
         || metrics["lookups"] != expected
         || (stage != "prep + key" && metrics["row_sessions"][0].is_null())
     {
-        return Err(format!("leanpcs {stage} incomplete CUDA execution").into());
+        return Err(format!("membership {stage} incomplete CUDA execution").into());
     }
     Ok(())
 }
@@ -548,6 +570,12 @@ fn leanpcs_fixture_chain() -> Result<()> {
     binary_fixture_chain("leanpcs")
 }
 
+#[test]
+#[ignore = "regenerates all five GKR-Keccak proofs on CPU, run in release"]
+fn gkr_keccak_fixture_chain() -> Result<()> {
+    binary_fixture_chain("gkr-keccak")
+}
+
 #[cfg(test)]
 fn binary_fixture_chain(name: &str) -> Result<()> {
     let route = ROUTES
@@ -575,8 +603,8 @@ fn binary_fixture_chain(name: &str) -> Result<()> {
         "n19",
         "n17",
     ];
-    assert_eq!(stages, &expected[usize::from(name == "leanpcs")..]);
-    if name == "leanpcs" {
+    assert_eq!(stages, &expected[usize::from(name != "leanvm")..]);
+    if name != "leanvm" {
         assert!(rows.iter().all(|r| r["parity"] == "PASS"));
     }
     Ok(())
@@ -585,7 +613,7 @@ fn binary_fixture_chain(name: &str) -> Result<()> {
 #[test]
 fn binary_cold_and_warm_totals_include_n25() {
     let mut rows = Vec::new();
-    for route in ["leanvm", "leanpcs"] {
+    for route in ["leanvm", "leanpcs", "gkr-keccak"] {
         for pass in ["cold", "warm"] {
             for stage in ["prep + key", "n25", "bridge n22", "n20", "n19", "n17"] {
                 let wall = if stage == "n25" { 7 } else { 1 };
@@ -594,10 +622,10 @@ fn binary_cold_and_warm_totals_include_n25() {
         }
     }
     let totals = route_totals(&rows);
-    assert_eq!(totals.len(), 4);
+    assert_eq!(totals.len(), 6);
     for (i, total) in totals.iter().enumerate() {
-        assert_eq!(total["route"], ["leanvm", "leanpcs"][i % 2]);
-        assert_eq!(total["pass"], ["cold", "warm"][i / 2]);
+        assert_eq!(total["route"], ["leanvm", "leanpcs", "gkr-keccak"][i % 3]);
+        assert_eq!(total["pass"], ["cold", "warm"][i / 3]);
         assert_eq!(total["five_stage_ms"], 11.0);
         assert_eq!(total["common_tail_ms"], 4.0);
     }

@@ -68,6 +68,7 @@ impl Form {
 #[derive(Default)]
 pub(super) struct Ledger {
     pub offset: usize,
+    pub first_rounds: usize,
     pub pending: Form,
     pub equations: Vec<(Form, E)>,
     pub finalizing: bool,
@@ -113,7 +114,7 @@ impl Ledger {
     }
 }
 
-use super::reduction::{Channel, Game, Result, check, dot};
+use super::reduction::{Channel, Game, Result, check, dot, nonzero, sample};
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
     // A free row at index 255 blinds all three terminal projections.
     // Its selector is zero throughout the Boolean constraint sum.
@@ -140,7 +141,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             self.sumcheck(E::ZERO, 8, true, rows, |v| v[3] * (v[0] * v[1] + v[2]))?;
         let v = self.send([row[0], row[1], row[2]])?;
         let e = eq_kernel(&p);
-        check(e[255] != E::ZERO)?;
+        check(nonzero(e[255]))?;
         #[cfg(all(test, feature = "prover"))]
         if let Some(rec) = self.io.reconstruction() {
             for i in 0..3 {
@@ -167,12 +168,16 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         p: &[E],
         slices: &[E; 64],
     ) -> Result<PcsClaim<H>> {
-        let coins = core::array::from_fn(|_| self.sponge.sample());
+        let coins = core::array::from_fn(|_| sample(&mut self.sponge));
         let (target, weight) =
             starkryoshka_leanvm_verifier::ring_switch_challenges(p.to_vec(), slices, &coins);
-        let (m, v) = self.ledger.batch(self.sponge.sample());
-        let beta = self.sponge.sample();
-        check(beta != E::ZERO && m.iter().any(|&x| x != E::ZERO))?;
+        let (m, v) = self.ledger.batch(sample(&mut self.sponge));
+        let beta = sample(&mut self.sponge);
+        // The last constant mask coefficient of the first cubic sumcheck
+        // has weight rho (empty suffix, batching power one). It occurs
+        // nowhere else, so this coordinate certifies a nonzero vector.
+        let first_rounds = self.ledger.first_rounds;
+        check(nonzero(beta) && nonzero(m[FIRST_COEFF + 3 * (first_rounds - 1)]))?;
         #[cfg(all(test, feature = "prover"))]
         self.io.simulate_final(&m, v);
         let y = E::new(0, 1, 0);
@@ -236,13 +241,27 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         let q = eq_kernel(&r[1..3]);
         let mut point = vec![r[0]];
         point.extend_from_slice(&r[3..]);
-        let a = q[0] * weight(&point)?
-            + beta * (E::ONE + r[0]) * dot(&basis, &q) * dot(&m, &eq_kernel(&r[3..]));
-        check(a != E::ZERO)?;
+        // Factor the 11-variable equality kernel into two short vectors.
+        let low = eq_kernel(&r[3..8]);
+        let high = eq_kernel(&r[8..]);
+        let mask: E = m
+            .chunks_exact(low.len())
+            .zip(high)
+            .map(|(row, e)| dot(row, &low) * e)
+            .sum();
+        let a = q[0] * weight(&point)? + beta * (E::ONE + r[0]) * dot(&basis, &q) * mask;
+        #[cfg(feature = "witness")]
+        let inverse = starkryoshka_leanpcs::witness::checked_inverse(a)
+            .ok_or(starkryoshka_leanpcs::PcsError::LengthMismatch)?;
+        #[cfg(not(feature = "witness"))]
+        let inverse = {
+            check(nonzero(a))?;
+            a.inv()
+        };
         point.extend_from_slice(&r[1..3]);
         point.insert(9, E::ONE);
         point.insert(10, E::ZERO);
-        let value = end * a.inv();
+        let value = end * inverse;
         #[cfg(all(test, feature = "prover"))]
         if self.io.reconstruction().is_some() {
             return Ok(PcsClaim { root, point, value });

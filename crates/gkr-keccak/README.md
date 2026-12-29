@@ -169,8 +169,11 @@ assumptions. The depth-32 arithmetic charge is 1,475 / 2¹⁹², or 181.473501
 bits. The ring switch costs two linear tests. A nonzero slice difference
 survives at least one Frobenius row by independence of the polynomial basis
 (Moore matrix). Undoing that block's Frobenius gives a nonzero linear form
-in g. Conditional on survival the remaining test is linear in f. Wrapper
-sizes are assumptions, with no circuit-fit claim. The calculator has no
+in g. Conditional on survival the remaining test is linear in f. The N25
+wrapper uses measured depth-32 row and equality counts (306,810 and 91
+at Rate16, 334,014 and 112 at Rate4). N26 is a sizing comparison.
+The RVM checks the masking rank during native admission. The binary AIR
+does not certify this privacy condition. The calculator has no
 SHAKE certificate for this n.
 
 | Suite | n = 16 opening | N25 total | N26 total |

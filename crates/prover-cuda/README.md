@@ -14,8 +14,8 @@ replay. The ignored device test below repeats those comparisons against CUDA.
 Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
 and a single visible GPU. Build and run from the repository root. For a
 5090, run the device parity test before the full chains. It includes the
-real SP1 n26, leanVM n25 and both leanPCS membership profiles. It needs
-several GiB of host RAM. For leanVM and leanPCS it compares both GPU
+real SP1 n26, leanVM n25, both leanPCS membership profiles and GKR-Keccak n25. It needs
+several GiB of host RAM. For leanVM, leanPCS and GKR-Keccak it compares both GPU
 lookup roots against commitments to the CPU tables, then samples rows
 using only the resident lookup handles.
 
@@ -26,7 +26,7 @@ cargo test --locked --release --manifest-path crates/prover-cuda/Cargo.toml \
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
 ```
 
-Choose `zisk`, `sp1`, `leanvm`, `leanpcs` or `all`. To reuse the built binary
+Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak` or `all`. To reuse the built binary
 and CUBIN without compiling again, run
 `crates/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
 Use `--warm` to repeat each route in the same process, reusing its public
@@ -42,11 +42,12 @@ is shown separately. Proofs
 are generated in memory and compared to embedded fixtures. Every stage
 consumes the freshly generated predecessor. leanVM also regenerates the
 guest opening and key. Its n19 core has no checked-in reference, so it
-is checked by `CheckedCore` and labeled `verified`. The four final proofs
+is checked by `CheckedCore` and labeled `verified`. The five final proofs
 must match the pinned bytes and pass the same `vmless::verify` used by
 the standalone verifier under the registered public inputs.
 
-The `leanpcs` benchmark starts from the checked-in masked Rate16 client.
+Use `cuda-prove --route gkr-keccak --warm` for the depth-32 Keccak-256 chain.
+Each membership benchmark starts from its checked-in masked Rate16 client.
 It replays membership verification, recomputes the registered key, and
 compares all five fresh proofs including n19. Each pass fails on a nonzero
 `declined` count, a missing row session, or a mismatch in `metrics.lookups`.
@@ -205,7 +206,7 @@ hardware measurement.
 A full wave fits 1,820 blocks with 48 slots or 1,092 blocks with
 80 slots. Both use 536,739,840 bytes.
 
-leanVM and leanPCS Rate16 use the generic coset kernel for all four WHIR
+leanVM, leanPCS and GKR-Keccak Rate16 use the generic coset kernel for all four WHIR
 rounds, with blowups of 8, 32, 128 and 512. Their 2^19 rows halve the base table
 upload and first fold allocation relative to SP1 and leanPCS Rate4. All start
 with the same 2^28-point commitment domain.
@@ -220,7 +221,7 @@ so the original commitments stay immutable.
 
 | Route | Base coefficients | First fold | Second fold | Equality weights | Estimated subtotal |
 |---|---:|---:|---:|---:|---:|
-| leanVM and leanPCS Rate16 n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
+| leanVM, leanPCS and GKR-Keccak Rate16 n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
 | SP1 and leanPCS Rate4 n26 | 2 GiB | 3.9375 GiB | 1.96875 GiB | 12 MiB | 20.21 GiB |
 
 The estimates include 512 MiB of interpreter scratch. They exclude the

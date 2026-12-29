@@ -1,7 +1,7 @@
 # Starkryoshka
 
 Starkryoshka wraps a registered proof in a hash-based STARK that one
-Ethereum verifier can check. Six routes share a fixed n19 core and an
+Ethereum verifier can check. Seven routes share a fixed n19 core and an
 n17 Stage B opening. The deployed path uses Poseidon2 and Keccak-256.
 There is no trusted setup.
 
@@ -16,7 +16,14 @@ a depth-zero tree. A depth-32 deployment requires its own trusted index,
 fixed commitment and program chain. The public hash is the first 32 bytes
 of the 40-byte message. All five words enter the reduction and transcript.
 
-The four dedicated wrappers exceed 129 interactive bits under the
+The `gkr-keccak` route uses VM ID 3, chain index 4. Its Rate16 client
+proves depth-32 Keccak-256 membership and a nullifier from the same secret.
+The public hash is Keccak-256 over the ASCII domain `gkr-keccak/statement/v2`,
+the one-byte padding suffix, one-byte depth, root and nullifier in that order.
+The registered suffix is 0x01. Both digests are 32 bytes. See the
+[conditional masking model](crates/gkr-keccak/README.md) before use.
+
+The five dedicated wrappers exceed 129 interactive bits under the
 zero-conjecture bounds. They use two dual WHIR sessions, a
 65,536-row bridge at 16×, and a common n20, n19 and n17 tail.
 The n20 schedule uses 30, 24 and 21 queries with 20, 18 and 16 work
@@ -55,9 +62,18 @@ stages from the checked-in client and compares every proof byte.
 Set `LEANPCS_OUTPUT` to a scratch directory with a `vmless` subdirectory
 to save regenerated files. Replacing the client changes downstream proofs.
 
+The V2 GKR-Keccak trace uses 306,810 rows and 91 equalities at Rate16,
+and 334,014 rows and 112 equalities at Rate4. Both require N25. The
+conditional interactive totals including the client are 129.084618489 and
+129.088926416 bits respectively. Run the ignored `generate_gkr_keccak_chain`
+test to compare all five proofs against the pinned client. Set
+`GKR_KECCAK_OUTPUT` to a scratch directory with a `vmless` subdirectory
+to write a new chain. The `gkr_keccak_depth32` test writes a new Rate16 client
+if `GKR_KECCAK_CLIENT` names an output file.
+
 ## Cold Osaka replay
 
-The [six-route replay](crates/stage-b-core-pcs/fixtures/osaka.json) uses the pinned runtimes.
+The [seven-route replay](crates/stage-b-core-pcs/fixtures/osaka.json) uses the pinned runtimes.
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.
@@ -68,6 +84,7 @@ and calldata. Deployment and registration are excluded.
 | Counter | 3 | 2 | 38,976 | 39,172 | 3,941,045 | 4,584,645 |
 | leanVM (Poseidon2 outer) | 3 | 0 | 38,976 | 39,172 | 3,924,324 | 4,568,464 |
 | leanPCS membership (1/16) | 3 | 3 | 38,336 | 38,532 | 3,932,159 | 4,566,299 |
+| GKR-Keccak (1/16) | 3 | 4 | 39,264 | 39,460 | 3,925,791 | 4,574,755 |
 | ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
 | SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
 
@@ -77,10 +94,10 @@ depend on registration order. Changing a zero index to one changes the
 calldata charge by 12 gas.
 
 Counter has the smallest margin at 15,355 gas. The largest proof in
-this replay is 39,072 bytes. The largest pinned runtime is 23,204 bytes.
+this replay is 39,264 bytes. The largest pinned runtime is 23,204 bytes.
 The wire ceiling from independent outer multiproofs is 39,424 bytes.
 The verifier rejects
-lengths at or above 40,000 bytes. The six-route replay fails on any
+lengths at or above 40,000 bytes. The seven-route replay fails on any
 receipt at or above 4,600,000 gas.
 
 ## Quick start
@@ -111,8 +128,8 @@ run_checked target/release/starkryoshka verify leanvm
 run_checked target/release/starkryoshka verify zisk crates/zisk-verifier/fixtures/zisk.bin
 ```
 
-The CLI embeds the six pinned statements and reference proofs.
-`verify <production|counter|leanvm|zisk|sp1|leanpcs> [proof.bin]` accepts an
+The CLI embeds the seven pinned statements and reference proofs.
+`verify <production|counter|leanvm|zisk|sp1|leanpcs|gkr-keccak> [proof.bin]` accepts an
 optional replacement proof against that route's pinned statement.
 The CLI exits unsuccessfully on a bad proof or an unknown route.
 For an application-supplied statement use the Rust library entry point
@@ -122,7 +139,7 @@ For an application-supplied statement use the Rust library entry point
 
 | Target | Checks |
 |---|---|
-| `make verifier` | Isolated CLI build, six fixture replays and verifier dependency checks |
+| `make verifier` | Isolated CLI build, seven fixture replays and verifier dependency checks |
 | `make check` | Verifier checks, formatting, release Clippy, library builds without default features, frozen sources, PIL and Poseidon2 constants |
 | `make test` | Release workspace tests with all features and soundcalc pytest |
 | `make ci` | Both targets plus the twelve Lean theorem checks |

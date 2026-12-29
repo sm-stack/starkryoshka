@@ -26,6 +26,12 @@ verifier:
 			echo "Prover dependency in verifier graph ($$selection)" >&2; exit 1; \
 		fi; \
 	done
+	@set -e; for selection in '-p starkryoshka-cli' '-p starkryoshka-rvm --no-default-features'; do \
+		tree=$$(cargo tree --locked $$selection --prefix none); \
+		if printf '%s\n' "$$tree" | grep -E '^starkryoshka-(gkr-keccak|leanpcs|leanvm-verifier) '; then \
+			echo "Client protocol dependency in verifier graph ($$selection)" >&2; exit 1; \
+		fi; \
+	done
 
 test:
 	cargo test --locked --release -j 1 --workspace --all-features

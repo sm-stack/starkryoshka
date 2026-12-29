@@ -157,11 +157,14 @@ def wire_costs():
         info = json.loads((base / "leanpcs.json").read_text())
         yield "leanpcs", 3, 3, info["vk"], bytes.fromhex(info["pvh"][2:]), base / "vmless"
 
+        info = json.loads((base / "gkr_keccak.json").read_text())
+        yield "gkr-keccak", 3, 4, info["vk"], bytes.fromhex(info["pvh"][2:]), base / "vmless"
+
     def word(x):
         return x.to_bytes(32, "big")
 
     for name, vm, index, vk, pvh, proofs in routes():
-        proof = (proofs / f"{name}.bin").read_bytes()
+        proof = (proofs / f"{name.replace('-', '_')}.bin").read_bytes()
         key = bytes.fromhex(vk[2:])
         if len(key) != 32 or len(pvh) != 32 or not 0 < len(proof) <= MAX_PROOF:
             raise ValueError("invalid fixture")

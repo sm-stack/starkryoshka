@@ -667,3 +667,15 @@ pub fn checked_nonzero(x: E) -> bool {
     }
     x.nonzero()
 }
+
+/// A checked division witness, including the nonzero constraint.
+pub fn checked_inverse(x: E) -> Option<E> {
+    let plain = field(x.word(ACCESS));
+    if plain == E::ZERO {
+        return None;
+    }
+    let inverse = source(plain.inv(), Input::Inverse);
+    record((), |g| g.native_check_count += 1);
+    equal(x * inverse, E::ONE);
+    Some(inverse)
+}

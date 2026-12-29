@@ -5,6 +5,7 @@ use starkryoshka_rvm::{
     accelerator::Job,
     air::{self, Arith, Row},
     fixed,
+    gkr_keccak::GkrKeccakMembership,
     layout::{COLS, INV, Layout, NEXT_COLS, PAIRS, sel, selectors_at_row},
     leanpcs::{LeanPcsMembership, RateProfile},
     leanvm::LeanVm,
@@ -37,9 +38,19 @@ fn membership_air(shape: &[u8]) -> Option<LeanPcsMembership> {
         .find(|air| air.shape() == shape)
 }
 
+fn gkr_air(shape: &[u8]) -> Option<GkrKeccakMembership> {
+    [RateProfile::Rate16, RateProfile::Rate4]
+        .into_iter()
+        .map(GkrKeccakMembership)
+        .find(|air| air.shape() == shape)
+}
+
 fn binary_schedule(shape: &[u8]) -> Option<late::Schedule> {
     if shape == LeanVm.shape() {
         return Some(LeanVm.schedule());
+    }
+    if let Some(air) = gkr_air(shape) {
+        return Some(air.schedule());
     }
     membership_air(shape).map(|air| air.schedule())
 }
@@ -194,6 +205,8 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             if shape == Shrink.shape() {
                 Shrink.evaluate(&mut a, &rows, &relation)
             } else if let Some(air) = membership_air(shape) {
+                air.evaluate(&mut a, &rows, &relation)
+            } else if let Some(air) = gkr_air(shape) {
                 air.evaluate(&mut a, &rows, &relation)
             } else if shape == LeanVm.shape() {
                 LeanVm.evaluate(&mut a, &rows, &relation)

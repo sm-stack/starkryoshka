@@ -30,9 +30,55 @@ fn leanpcs_chain_verifies() -> Result {
 }
 
 fn pipeline(prove: bool) -> Result {
+    let exec = fixture::execution()?;
+    chain(
+        prove,
+        "leanpcs",
+        "LEANPCS_OUTPUT",
+        &exec.air(),
+        exec.pvh,
+        exec,
+        rvm::leanpcs::Execution::key,
+    )
+}
+
+#[test]
+#[ignore = "prove all five stages from the pinned GKR-Keccak client"]
+fn generate_gkr_keccak_chain() -> Result {
+    gkr_keccak(true)
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "replay all stages in release")]
+fn gkr_keccak_chain_verifies() -> Result {
+    gkr_keccak(false)
+}
+
+fn gkr_keccak(prove: bool) -> Result {
+    let exec = rvm::gkr_keccak::fixture::execution()?;
+    chain(
+        prove,
+        "gkr_keccak",
+        "GKR_KECCAK_OUTPUT",
+        &exec.air(),
+        exec.pvh,
+        exec,
+        rvm::gkr_keccak::Execution::key,
+    )
+}
+
+fn chain<T: Prover + Sync>(
+    prove: bool,
+    route: &str,
+    variable: &str,
+    air: &(impl Air + Sync),
+    pvh: [u8; 32],
+    exec: T,
+    key_for: impl FnOnce(&T, late::Commitment) -> late::Key,
+) -> Result {
     let start = Instant::now();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-    let output = std::env::var_os("LEANPCS_OUTPUT")
+    let output = std::env::var_os(variable)
         .filter(|_| prove)
         .map(PathBuf::from);
     let check = |name: &str, bytes: &[u8]| -> Result {
@@ -44,11 +90,10 @@ fn pipeline(prove: bool) -> Result {
         std::println!("{name} {} bytes at {:?}", bytes.len(), start.elapsed());
         Ok(())
     };
-    let exec = fixture::execution()?;
-    let air = exec.air();
+
     let prepared = if prove {
         let base = exec.base()?;
-        let fixed = late::FixedCommitment::new(&air, base.columns[0].clone())?;
+        let fixed = late::FixedCommitment::new(air, base.columns[0].clone())?;
         Some((base, fixed))
     } else {
         None
@@ -56,37 +101,37 @@ fn pipeline(prove: bool) -> Result {
     let commitment = if let Some((_, fixed)) = &prepared {
         fixed.commitment()
     } else {
-        let raw = fs::read(dir.join("leanpcs.key"))?;
+        let raw = fs::read(dir.join(format!("{route}.key")))?;
         (
             decode(raw[..32].try_into()?).ok_or("fixed")?,
             Fp::from_be_bytes(raw[32..40].try_into()?).ok_or("head")?,
         )
     };
-    let key = exec.key(commitment);
+    let key = key_for(&exec, commitment);
     let public = PublicInputs {
         zkvm_id: air.zkvm_id(),
-        program_vkey: key.vk(&air)?,
-        public_values_hash: exec.pvh,
+        program_vkey: key.vk(air)?,
+        public_values_hash: pvh,
     };
     assert_eq!(public.zkvm_id as u8, 3);
     let mut raw = encode(key.fixed.0).to_vec();
     raw.extend(key.fixed.1.to_be_bytes());
     raw.extend(public.program_vkey);
     raw.extend(public.public_values_hash);
-    check("leanpcs.key", &raw)?;
-    let (statement, bridge_key) = registered_bridge(&air, &key, public)?;
+    check(&format!("{route}.key"), &raw)?;
+    let (statement, bridge_key) = registered_bridge(air, &key, public)?;
     let n25 = if let Some((base, fixed)) = prepared {
-        late::prove_prepared(&air, &key, public, &exec, Some(&fixed), (base, None))?
+        late::prove_prepared(air, &key, public, &exec, Some(&fixed), (base, None))?
     } else {
-        fs::read(dir.join("leanpcs.n25"))?
+        fs::read(dir.join(format!("{route}.n25")))?
     };
     drop(exec);
-    let (bound, circuit) = bridge(&air, &key, public, Some(&n25))?;
+    let (bound, circuit) = bridge(air, &key, public, Some(&n25))?;
     assert_eq!(statement, bound);
-    check("leanpcs.n25", &n25)?;
+    check(&format!("{route}.n25"), &n25)?;
     let mut wrong = public;
     wrong.public_values_hash[0] ^= 1;
-    assert!(late::verify(&air, &key, wrong, &n25).is_err());
+    assert!(late::verify(air, &key, wrong, &n25).is_err());
     let layer = |key: &Key, statement, circuit, name: &str| -> Result<Vec<u8>> {
         let compiled = complete(key.policy, circuit)?;
         assert_eq!(compiled.program_digest(), key.program);
@@ -100,36 +145,37 @@ fn pipeline(prove: bool) -> Result {
         check(name, &bytes)?;
         Ok(bytes)
     };
-    let n22 = layer(&bridge_key, statement, circuit, "leanpcs.n22")?;
+    let n22 = layer(&bridge_key, statement, circuit, &format!("{route}.n22"))?;
     let key20 = shrink_key(Policy::SHRINK_N20, &bridge_key)?;
     let (inner, circuit) = shrink(&bridge_key, statement, &mut ProofReader::new(&n22))?;
-    let n20 = layer(&key20, inner, circuit, "leanpcs.n20")?;
+    let n20 = layer(&key20, inner, circuit, &format!("{route}.n20"))?;
     assert_eq!(
         shrink_key(Policy::CORE_SHRINK_N19, &key20)?,
         Key::CORE_SHRINK
     );
     let (outer, table) = rvm::fixed::materialize_proved(&key20, inner, &n20)?;
-    let chain = [key.program(&air)?, bridge_key.program, key20.program];
+    let chain = [key.program(air)?, bridge_key.program, key20.program];
     assert_eq!(
         registry::chain_vkey(&chain, &public.program_vkey),
         outer.program_vkey
     );
     assert_eq!(outer.public_values_hash, public.public_values_hash);
-    registration(chain, public, outer, check)?;
+    registration(route, chain, public, outer, check)?;
     let n17 = if prove {
         let (core, checked) = vmless::prove_checked_core(outer, &table)?;
-        check("leanpcs.n19", &core)?;
+        check(&format!("{route}.n19"), &core)?;
         checked.prove()?
     } else {
-        vmless::verify_core(outer, &fs::read(dir.join("leanpcs.n19"))?)?;
-        fs::read(dir.join("vmless/leanpcs.bin"))?
+        vmless::verify_core(outer, &fs::read(dir.join(format!("{route}.n19")))?)?;
+        fs::read(dir.join(format!("vmless/{route}.bin")))?
     };
     assert!(n17.len() <= 39_424);
     vmless::verify(outer, &n17)?;
-    check("vmless/leanpcs.bin", &n17)
+    check(&format!("vmless/{route}.bin"), &n17)
 }
 
 fn registration(
+    route: &str,
     chain: [Digest; 3],
     public: PublicInputs,
     outer: PublicInputs,
@@ -138,7 +184,7 @@ fn registration(
     let mut raw = std::vec![outer.zkvm_id as u8];
     raw.extend(outer.program_vkey);
     raw.extend(outer.public_values_hash);
-    check("leanpcs.statement", &raw)?;
+    check(&format!("{route}.statement"), &raw)?;
     let programs = chain
         .map(|d| format!("\"0x{}\"", hex::encode(encode(d))))
         .join(", ");
@@ -148,7 +194,7 @@ fn registration(
         hex::encode(public.public_values_hash),
         hex::encode(outer.program_vkey)
     );
-    check("leanpcs.json", json.as_bytes())
+    check(&format!("{route}.json"), json.as_bytes())
 }
 
 fn registered_bridge(

@@ -436,6 +436,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-gkr-keccak"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "rand_chacha",
+ "rayon",
+ "starkryoshka-leanpcs",
+ "starkryoshka-leanvm-verifier",
+ "starkryoshka-prover-isa",
+]
+
+[[package]]
 name = "starkryoshka-leanpcs"
 version = "0.1.0"
 dependencies = [
@@ -510,6 +522,7 @@ dependencies = [
  "rayon",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
+ "starkryoshka-gkr-keccak",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
  "starkryoshka-membership",

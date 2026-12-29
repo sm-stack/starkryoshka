@@ -1,11 +1,20 @@
 //! Replay a VM-less proof against a pinned public statement.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_rvm::registry::GKR_KECCAK;
 use starkryoshka_stage_b_core_pcs::{MAX_BYTES, vmless::verify};
 use std::{env, fs::File, io::Read};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const ROUTES: [&str; 6] = ["production", "counter", "leanvm", "zisk", "sp1", "leanpcs"];
-const USAGE: &str = "usage: starkryoshka verify all | verify <production|counter|leanvm|zisk|sp1|leanpcs> [proof.bin]";
+const ROUTES: [&str; 7] = [
+    "production",
+    "counter",
+    "leanvm",
+    "zisk",
+    "sp1",
+    "leanpcs",
+    GKR_KECCAK,
+];
+const USAGE: &str = "usage: starkryoshka verify all | verify <production|counter|leanvm|zisk|sp1|leanpcs|gkr-keccak> [proof.bin]";
 
 fn registered(zkvm_id: ZkVmId, json: &str) -> Result<PublicInputs> {
     let route: serde_json::Value = serde_json::from_str(json)?;
@@ -56,6 +65,7 @@ fn fixture(name: &str) -> Result<(PublicInputs, &'static [u8])> {
         "counter" => core_route!("counter"),
         "leanvm" => core_route!("leanvm"),
         "leanpcs" => core_route!("leanpcs"),
+        GKR_KECCAK => core_route!("gkr_keccak"),
         "zisk" => (
             registered(
                 ZkVmId::Zisk,
@@ -117,6 +127,10 @@ fn replay_pinned_statements() -> Result<()> {
     assert!(replay("counter", Some(fixture("production")?.1)).is_err());
     assert!(replay("leanvm", Some(&[])).is_err());
     assert!(replay("leanpcs", Some(fixture("leanvm")?.1)).is_err());
+    for other in ["leanvm", "leanpcs"] {
+        assert!(replay(other, Some(fixture(GKR_KECCAK)?.1)).is_err());
+        assert!(replay(GKR_KECCAK, Some(fixture(other)?.1)).is_err());
+    }
     assert!(run(&["verify".into(), "all".into(), "proof".into()]).is_err());
     Ok(())
 }
