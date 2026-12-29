@@ -229,3 +229,27 @@ pub fn padded_sigma(circuit: &Circuit) -> Vec<u32> {
     }
     sigma
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_labels_and_owned_edges_round_trip() {
+        let cells = 1 << 10;
+        for c in 0..cells {
+            let i = label_index(c, cells);
+            assert_eq!(cell_at(i % (cells / 2), i / (cells / 2)), c);
+            assert_eq!(
+                label(c, cells),
+                point(c / 2) + if column(c) == 1 { point(cells / 2) } else { K::ZERO }
+            );
+            if let Some(term) = owner(c) {
+                assert!(edges(term).contains(&c));
+            }
+        }
+        for r in 0..cells / 4 {
+            assert_eq!(edges(Term::Gate(r)), [cell_at(2 * r, 0), cell_at(2 * r + 1, 1)]);
+        }
+    }
+}

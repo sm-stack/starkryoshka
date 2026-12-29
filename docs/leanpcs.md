@@ -34,8 +34,11 @@ permutations even at depth zero, so it starts at log 18. A path may have up to
 that order with 26, 24 and 28 variables respectively.
 
 For both Poseidon2 profiles the first overwrite block contains lanes 0 through 8.
-All nine carry masks on both W and T, including lane 8 of group 4. The design's
-ideal-permutation estimate for that block is 2^(192−576) = 2^−384 per call.
+All nine carry masks on both W and T, including lane 8 of group 4. The binding term in the ideal-permutation
+estimate is the leaf sponge's four Goldilocks capacity lanes, approximately
+2^-256 per call per target leaf. The last block of a 64-word leaf absorbs only
+lane 63, which is zero in both pruned layouts. The capacity margin still
+comfortably exceeds the 128-bit hash security target.
 The rank and layout tests check the algebraic conditions. A formal argument for
 the Poseidon2 feed-forward construction remains open.
 
@@ -46,6 +49,13 @@ root. The tests compare the Rust schedules with exact rational error bounds.
 Level zero uses unique decoding with no OOD sample. Internal levels use the
 explicit BCHKS25 bound. Each query batch has 17 bits of work. The tables below
 omit the zero fold grind at level zero. Bits are rounded to nine decimal places.
+
+As in the leanVM analysis in `docs/security.md`, we apply BCHKS25 Theorem 4.2
+as mutual correlated agreement for a characteristic-2 interleaved Reed–Solomon
+code on an additive domain. Tail levels use Johnson multiplicity `m = 2` for
+Rate16 at `n >= 22` (including production sizes) and Rate4 at `n >= 27`.
+This relies on the `m >= 1` relaxation that `ethereum/soundcalc` attributes to
+the remark after BCHKS25 Lemma 3.1. Both are modelling assumptions.
 
 ### Rate16
 

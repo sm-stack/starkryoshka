@@ -163,10 +163,12 @@ impl opening::Accelerator for Provider {
             || message.len() != width << mu
             || !basis.len().is_multiple_of(mu)
         {
+            crate::metrics::declined();
             return Ok(None);
         }
         let depth = basis.len() / mu;
         if !(mu..=21).contains(&depth) {
+            crate::metrics::declined();
             return Ok(None);
         }
         self.0
@@ -185,6 +187,7 @@ impl opening::Accelerator for Provider {
             || !(rows.len() / width).is_power_of_two()
             || rows.len() > 1 << 27
         {
+            crate::metrics::declined();
             return Ok(None);
         }
         self.0

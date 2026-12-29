@@ -30,6 +30,7 @@ impl Resident for Oracle {
         term: &whir::Tensor,
     ) -> WResult<Option<whir::accelerator::Projection>> {
         let (Some(w), Some(s)) = (&self.base, base(setup)) else {
+            crate::metrics::declined();
             return Ok(None);
         };
         let n = term.rows.len();
@@ -39,6 +40,7 @@ impl Resident for Oracle {
             || term.cols.len() > w.len() / n
             || s.len() != w.len()
         {
+            crate::metrics::declined();
             return Ok(None);
         }
         let compute = || -> Result<whir::accelerator::Projection> {
@@ -74,10 +76,12 @@ impl Resident for Oracle {
         terms: &[whir::Tensor],
     ) -> WResult<Option<Box<dyn Dense>>> {
         let (Some(w), Some(s)) = (&self.base, base(setup)) else {
+            crate::metrics::declined();
             return Ok(None);
         };
         let n = w.len() / 16;
         let Some(rows) = terms.first().map(|t| t.rows.len()) else {
+            crate::metrics::declined();
             return Ok(None);
         };
         if eq.len() != 16
@@ -90,6 +94,7 @@ impl Resident for Oracle {
                 .iter()
                 .any(|t| t.rows.len() != rows || t.cols.len() > n / rows)
         {
+            crate::metrics::declined();
             return Ok(None);
         }
         let compute = || -> Result<Box<dyn Dense>> {
@@ -571,6 +576,7 @@ impl Accelerator for Provider {
             Table::Extension(v) => v.len(),
         };
         if !supported(n, b) {
+            crate::metrics::declined();
             return Ok(None);
         }
         self.0
@@ -586,6 +592,7 @@ impl Accelerator for Provider {
             || n > 1 << 26
             || folds > n.ilog2() as usize - 8
         {
+            crate::metrics::declined();
             return Ok(None);
         }
         let gpu = &self.0.gpu;

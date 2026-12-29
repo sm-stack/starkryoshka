@@ -456,20 +456,23 @@ mod tests {
     #[test]
     fn revealed_values_are_uniform_by_the_padding_rows() {
         let s = E::new(5, 31, 123);
-        for log in 14..=17 {
+        for log in 14..=22 {
             let n = 1 << log;
-            let mut cells = vec![K::ZERO; 4 * n];
-            pad(&mut cells, n - 16, &[7; 32]);
+            // Only the last sixteen rows enter the rank calculation. Keep
+            // the full transform cross-check for the smaller domains.
+            let start = if log <= 17 { 0 } else { n - 16 };
+            let mut cells = vec![K::ZERO; 4 * (n - start)];
+            pad(&mut cells, n - start - 16, &[7; 32]);
             let z = chain(s, log + 2)[log + 1];
             let mut matrix = Vec::new();
             for r in n - 16..n {
                 // Z' has derivative one. The two evaluation weights
                 // are therefore Z'(s)/(s+point(2r+j)).
                 let [a, b] = [0, 1].map(|j| z * (s + E::from(point(2 * r + j))).inv());
-                let factor = K::ONE + cells[4 * r];
+                let factor = K::ONE + cells[4 * (r - start)];
                 let delta = [b * factor, a, a * factor + b];
                 matrix.push(std::array::from_fn(|i| K(delta[i / 3].limbs()[i % 3])));
-                if r == n - 1 {
+                if start == 0 && r == n - 1 {
                     let observe = |c: &[K]| revealed(&columns(c), &vec![K::ZERO; 4 * n], s);
                     let before = observe(&cells);
                     cells[4 * r + 2] = cells[4 * r + 2] + K::ONE;

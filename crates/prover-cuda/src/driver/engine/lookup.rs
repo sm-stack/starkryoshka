@@ -80,11 +80,14 @@ impl Provider {
         job: row::Lookup<'_>,
         handles: &[&dyn Resident],
     ) -> Result<row::Generated> {
+        // RVM only dispatches concrete lookup jobs. Stages without a
+        // lookup skip this method, so either refusal below runs on CPU.
         let Some(inputs) = handles
             .iter()
             .map(|h| oracle::base(*h))
             .collect::<Option<Vec<_>>>()
         else {
+            crate::metrics::declined();
             return Ok(None);
         };
         let Some(Launch {
@@ -95,6 +98,7 @@ impl Provider {
             params,
         }) = Launch::new(&job)
         else {
+            crate::metrics::declined();
             return Ok(None);
         };
         if n == 0 || n > h || inputs.iter().any(|x| x.len() != 64 * h) {

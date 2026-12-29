@@ -106,6 +106,30 @@ fn claim_wire() {
     assert!(PcsClaim::<Poseidon2Goldilocks>::decode(&bad).is_err());
 }
 
+// Same closed form as soundcalc/tests/test_leanpcs.py, checked against
+// derive_config_with through both deployed suites.
+#[test]
+fn schedule_geometry() -> Result<(), PcsError> {
+    for n in 16..=32 {
+        for (b, config) in [
+            (4, schedule::<Poseidon2Goldilocks>(n)?),
+            (2, schedule::<Poseidon2Rate4>(n)?),
+        ] {
+            let mut remaining = n;
+            for (level, (&fold, &rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
+                remaining -= fold;
+                let expected = if level == 0 {
+                    (b, n - 6 + b)
+                } else {
+                    (b + 2 + 4 * (level - 1), n - 9 + b - (level - 1))
+                };
+                assert_eq!((rate, remaining + rate), expected);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn upper_bound_claim() -> Result<(), PcsError> {
     let mut wire = vec![0; 2 + 32 + 33 * 24];

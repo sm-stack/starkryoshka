@@ -86,6 +86,109 @@ mod tests {
         assert!(rank(restrict(&(0..8).collect::<Vec<_>>())) < 8);
     }
 
+    // The four maximal minors give a K-linear dependence between four
+    // extension elements (all cofactor signs are positive in characteristic 2).
+    fn dependence(values: [E; 4]) -> [K; 4] {
+        let columns = values.map(|v| v.limbs().map(K));
+        std::array::from_fn(|i| {
+            let [a, b, c] = [1, 2, 3].map(|j| columns[(i + j) % 4]);
+            a[0] * (b[1] * c[2] + b[2] * c[1]) + a[1] * (b[2] * c[0] + b[0] * c[2]) + a[2] * (b[0] * c[1] + b[1] * c[0])
+        })
+    }
+
+    #[test]
+    fn pruned_views_cancel_on_encoded_rows() -> Result<(), crate::Error> {
+        use starkryoshka_leanpcs::{LeafOrder, Poseidon2Goldilocks, Poseidon2Rate4, multilinear_eval, schedule};
+        use starkryoshka_leanvm_verifier::opening::encode_rows;
+
+        // Lemmas 3′ and 6′. Change the data in group 4 and compensate
+        // with three dense partners. The same lane relation kills every
+        // coefficient of the first folded polynomial.
+        let coins: Vec<_> = (1..=6).map(|i| E::new(i, 11 + i * i, 7 * i)).collect();
+        let weights = eq_kernel(&coins);
+        let lanes = [8, 1, 3, 5];
+        let mix = dependence(lanes.map(|i| weights[i]));
+        assert_ne!(mix[0], K::ZERO);
+        for (copy, d) in [(false, 12), (true, 14)] {
+            let size = 1 << d;
+            let run = if copy { size / 4 } else { size / 2 };
+            let mut point: Vec<_> = (1..=d as u64).map(|i| E::new(i + 5, i * i, 3)).collect();
+            if copy {
+                point[d - 2..].copy_from_slice(&limb_coordinates().0);
+            } else {
+                point[d - 1] = E::ONE;
+            }
+            let low = eq_kernel(&point[..2]);
+            let data = dependence([low[0], low[1], low[2], low[3]]);
+            assert_ne!(data[0], K::ZERO);
+            for config in [
+                schedule::<Poseidon2Goldilocks>(d + 6)?,
+                schedule::<Poseidon2Rate4>(d + 6)?,
+            ] {
+                assert_eq!(config.shape.order, LeafOrder::Ascending);
+                let coset = (1 << config.log_inv_rates[0]) - 1;
+                let w = Subspace::new(d).at(K((coset << d) as u64));
+                // Throughout the queried subspace the high bits are fixed.
+                // Cancel W's high half with its low half, or T's slot 0
+                // with a multiple of the limb kernel (slots 0, 2, 3).
+                let scale = if copy {
+                    (K::ONE + w[d - 1] + w[d - 2] * w[d - 1]).inv()
+                } else {
+                    w[d - 1]
+                };
+                let mut rows = vec![0; 64 * size];
+                for (lane, factor) in lanes.into_iter().zip(mix) {
+                    assert!(if copy { t_lane_masked(lane) } else { w_lane_masked(lane) });
+                    let mut delta = vec![K::ZERO; size];
+                    for (x, v) in data.into_iter().enumerate() {
+                        let value = factor * v;
+                        if copy {
+                            delta[x] = value + value * scale;
+                            delta[2 * run + x] = value * scale;
+                            delta[3 * run + x] = value * scale;
+                        } else {
+                            delta[run + x] = value;
+                            delta[x] = value * scale;
+                        }
+                    }
+                    // Zero in every lane implies identical claim and all
+                    // partial lane evaluations, including the six rounds.
+                    assert_eq!(multilinear_eval(&delta, &point)?, E::ZERO);
+                    for (row, v) in rows.as_chunks_mut::<64>().0.iter_mut().zip(delta) {
+                        row[lane] = v.limb();
+                    }
+                }
+                for row in rows.as_chunks::<64>().0 {
+                    assert_eq!(lanes.iter().map(|&i| weights[i] * K(row[i])).sum::<E>(), E::ZERO);
+                }
+                encode_rows(&mut rows, 64, d, coset);
+                assert!(rows[..64 * config.queries[0]].iter().all(|&v| v == 0));
+                assert!(rows[64 * run..].iter().any(|&v| v != 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c2_kernel_is_nonzero_on_every_encoding_coset() {
+        for d in 14..=22 {
+            let space = Subspace::new(d);
+            // Both normalized polynomials vanish on the low d-2 bits,
+            // so their values are constant throughout each such coset.
+            for rate in [1, 2, 4] {
+                for coset in 0..1_u64 << (rate + 2) {
+                    let w = space.at(K(coset << (d - 2)));
+                    let (lo, hi) = (w[d - 2], w[d - 1]);
+                    assert_ne!(K::ONE + hi + lo * hi, K::ZERO, "d={d} rate={rate} coset={coset}");
+                    if coset == 1 {
+                        // Swapping the limb bits would kill this coset.
+                        assert_eq!(K::ONE + lo + lo * hi, K::ZERO);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn unopened_block_has_nine_free_words() {
         // The stage-2 polynomial ∏(x+q) vanishes on every opened row.
@@ -103,11 +206,5 @@ mod tests {
         assert!(query_count < 1 << R);
         let shift = (0..query_count).fold(K::ONE, |a, q| a * (unopened + K(q)));
         assert_ne!(shift, K::ZERO);
-        for d in 14..=22 {
-            let w = Subspace::new(d).at(unopened);
-            // κ=1+Y+Y³, with Y² the low limb bit.
-            let kappa = K::ONE + w[d - 1] + w[d - 2] * w[d - 1];
-            assert_ne!(kappa * shift, K::ZERO);
-        }
     }
 }

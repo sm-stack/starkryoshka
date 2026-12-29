@@ -47,7 +47,7 @@ impl Execution {
         Ok(Self {
             w,
             app: Parameters {
-                air: LeanPcsMembership(Poseidon2::<LIGHT>::PROFILE),
+                air: LeanPcsMembership(Poseidon2::<LIGHT>::PROFILE.into()),
                 log_rows: vk.log_rows,
                 root: vk.root,
                 public: *public,
@@ -87,7 +87,9 @@ impl Program for Parameters {
             }
         }
         // Source limbs are little endian. Statement::words and PUBLIC are big endian.
-        for (i, bytes) in inputs(&exec.w, &sources, Input::Public).take(4).enumerate() {
+        let mut public = inputs(&exec.w, &sources, Input::Public);
+        for i in 0..4 {
+            let bytes = public.next().ok_or(RvmError::Statement)?;
             let row = b.row(PUBLIC);
             b.flag(row, 32 + i);
             for (j, &p) in bytes.iter().rev().enumerate() {
@@ -176,6 +178,9 @@ fn hashes<const LIGHT: bool>(
     for (root, count) in roots {
         for _ in 0..count {
             let (path, &(id, offset, depth)) = paths.next().ok_or(RvmError::Statement)?;
+            if path.zeros != 0 {
+                return Err(RvmError::Statement);
+            }
             let index = queries.next().ok_or(RvmError::Statement)?;
             b.query(&sources[id], offset, depth, index);
             // Both the level-zero lanes and the extension triples are ascending.

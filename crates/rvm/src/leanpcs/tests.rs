@@ -13,6 +13,18 @@ use starkryoshka_leanvm_verifier::{
 };
 use starkryoshka_membership::{VerifyingKey, statement::Statement, v5z::claims};
 
+#[test]
+#[cfg_attr(debug_assertions, ignore = "rebuild the membership index in release")]
+fn trusted_index_root() -> Result<()> {
+    let index = starkryoshka_membership::Index::<Poseidon2<false>>::new(18, 0)
+        .map_err(|_| RvmError::Statement)?;
+    assert_eq!(
+        Sponge::encode(index.verifying_key().root),
+        INDEX_ROOT_LOG18_DEPTH0
+    );
+    Ok(())
+}
+
 // Sizing only. Exercise the actual verifier loops without allocating 2^28
 // client words. Record all duplex operations but supply zero test draws,
 // zero leaves and zero roots. Every scalar still has its own source ID.
@@ -87,7 +99,7 @@ fn sizing<const LIGHT: bool>(log_rows: usize, depth: usize) -> Result<Execution>
         w,
         pvh: public.pvh(),
         app: Parameters {
-            air: LeanPcsMembership(Poseidon2::<LIGHT>::PROFILE),
+            air: LeanPcsMembership(Poseidon2::<LIGHT>::PROFILE.into()),
             log_rows,
             root: vk.root,
             public,
@@ -210,6 +222,27 @@ fn leanpcs_bridge_layout() -> Result<()> {
         assert_eq!(dimensions, expected);
         assert_eq!(complete(policy, circuit)?.layout, layout);
     }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+fn malformed_key_inputs_are_rejected() -> Result<()> {
+    use witness::Input;
+    let mut exec = fixture::execution()?;
+    exec.w.paths[0].zeros = 1;
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    exec.w.paths[0].zeros = 0;
+    let mut public = exec
+        .w
+        .cells
+        .iter_mut()
+        .filter(|c| c.input == Some(Input::Public));
+    assert_eq!(public.by_ref().take(3).count(), 3);
+    for cell in public {
+        cell.input = Some(Input::Deferred);
+    }
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
     Ok(())
 }
 

@@ -30,6 +30,13 @@ def test_openings(n, b):
     assert sum(terms.values())**2 <= Fraction(1, 1 << (269 if b == 4 else 270))
     assert "OOD 0" not in terms
     levels = pcs.geometry(n, b)
+    # Closed form of derive_config_with for the leanPCS shape. The first
+    # fold removes six variables and shrinks the domain by four bits.
+    # Each subsequent fold removes five variables and shrinks it by one.
+    expected = [(b, n - 6 + b)] + [
+        (b + 2 + 4*i, n - 9 + b - i) for i in range(len(pcs.TABLES[b, n][0]) - 1)
+    ]
+    assert [(rate, depth) for _, _, rate, depth in levels] == expected
     d, k, _, depth = levels[0]
     block, dimension = 1 << depth, 1 << (d-k)
     radius = (block-dimension)//2

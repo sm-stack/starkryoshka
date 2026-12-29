@@ -7,7 +7,32 @@ use crate::{
     proof::late::{Air, N25, N26, Openings, Relation, Schedule},
 };
 use starkryoshka_adapter_common::ZkVmId;
-pub use starkryoshka_leanpcs::RateProfile;
+
+/// Encoding rate bound by the verifier schedule and shape.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum RateProfile {
+    /// Rate 1/16.
+    #[default]
+    Rate16,
+    /// Rate 1/4.
+    Rate4,
+}
+
+#[cfg(feature = "leanpcs")]
+impl From<starkryoshka_leanpcs::RateProfile> for RateProfile {
+    fn from(profile: starkryoshka_leanpcs::RateProfile) -> Self {
+        match profile {
+            starkryoshka_leanpcs::RateProfile::Rate16 => Self::Rate16,
+            starkryoshka_leanpcs::RateProfile::Rate4 => Self::Rate4,
+        }
+    }
+}
+
+#[cfg(all(feature = "leanpcs", any(test, feature = "test-vectors")))]
+const INDEX_ROOT_LOG18_DEPTH0: [u8; 32] = [
+    0x7f, 0x2d, 0x5f, 0xb3, 0x61, 0xf6, 0x1b, 0xdc, 0x1c, 0xe7, 0x23, 0x1e, 0x03, 0xad, 0x65, 0xbc,
+    0x40, 0xfe, 0xae, 0x67, 0xf8, 0x28, 0x61, 0x4a, 0xcb, 0xb4, 0x49, 0xab, 0x1d, 0x9d, 0x50, 0xd4,
+];
 
 #[cfg(feature = "leanpcs")]
 mod build;
@@ -57,8 +82,10 @@ pub mod fixture {
     /// Rejects malformed fixture framing.
     pub fn client() -> Result<(VerifyingKey<Poseidon2Goldilocks>, Statement, Proof)> {
         let data = include_bytes!("../../stage-b-core-pcs/fixtures/leanpcs.client");
-        let root = decode(data[..32].try_into().map_err(|_| RvmError::Encoding)?)
-            .ok_or(RvmError::Encoding)?;
+        if !data.starts_with(&super::INDEX_ROOT_LOG18_DEPTH0) {
+            return Err(RvmError::Statement);
+        }
+        let root = decode(&super::INDEX_ROOT_LOG18_DEPTH0).ok_or(RvmError::Encoding)?;
         let vk = VerifyingKey {
             root,
             log_rows: 18,

@@ -587,3 +587,27 @@ pub fn membership_inputs(secret: &Secret) -> Vec<bool> {
     }
     inputs
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_packing_satisfies_gates_copies_and_pins() {
+        let msg: [u8; 40] = std::array::from_fn(|i| (7 * i + 1) as u8);
+        let mut builder = Builder::new();
+        let wires: Vec<_> = (0..320).map(|_| builder.input()).collect();
+        let circuit = builder.finish(10, &public_words(&wires));
+        let cells = circuit.cells(&input_bits(&msg));
+        for &[x, y, c, v] in cells.as_chunks::<4>().0.iter().take(circuit.used_rows) {
+            assert_eq!(gate_k(x, y, c), v);
+        }
+        for (i, &next) in circuit.sigma.iter().enumerate() {
+            assert_eq!(cells[i], cells[next as usize]);
+        }
+        for (k, value) in anchor_values(&crate::statement::words(&msg)).into_iter().enumerate() {
+            assert_eq!(cells[anchor_cell(k)], value);
+            assert_eq!(cells[pinned_cell(k)], value);
+        }
+    }
+}

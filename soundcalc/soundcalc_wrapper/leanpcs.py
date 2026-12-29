@@ -2,6 +2,13 @@
 
 All probabilities are Fractions. Level zero uses BCIKS20 unique decoding.
 Internal levels use BCHKS25 with an explicit integer m and outward rounding.
+
+As in the leanVM analysis in docs/security.md, we apply BCHKS25 Theorem 4.2
+as mutual correlated agreement for a characteristic-2 interleaved Reed–Solomon
+code on an additive domain. Tail levels use Johnson multiplicity m = 2 for
+Rate16 at n >= 22 (including production sizes) and Rate4 at n >= 27.
+This relies on the m >= 1 relaxation that ethereum/soundcalc attributes to
+the remark after BCHKS25 Lemma 3.1. Both are modelling assumptions.
 """
 
 from fractions import Fraction

@@ -27,6 +27,7 @@ fn complete<H: AppSuite>() -> Result<(), Error> {
         let graph = pcs::witness::generate_leanpcs(false, || {
             verify(&vk, &public, &proof).map_err(|_| pcs::PcsError::WhirShape)
         })?;
+        the_openings_rows_carry_the_masks::<H>(&graph)?;
         let copies = graph
             .cells
             .iter()
@@ -92,6 +93,38 @@ use crate::{
 };
 use layout::Layout;
 use pcs::{HashSuite, LeafOrder};
+
+// Inspect authenticated rows from the same real proofs used by both
+// completeness tests. Only the first level of W and T carries the masks.
+fn the_openings_rows_carry_the_masks<H: AppSuite>(graph: &pcs::witness::Witness) -> Result<(), Error> {
+    assert_eq!(H::LEAF_ORDER, LeafOrder::Ascending);
+    let mut paths = graph.paths.as_slice();
+    for n in [18, 16, 20] {
+        let config = pcs::schedule::<H>(n)?;
+        let (opening, rest) = paths.split_at(config.queries.iter().sum());
+        paths = rest;
+        if n == 16 {
+            continue; // Public wiring
+        }
+        let masked = if n == 18 {
+            mask::w_lane_masked
+        } else {
+            mask::t_lane_masked
+        };
+        assert!(config.queries[0] > 100);
+        for path in &opening[..config.queries[0]] {
+            assert_eq!(path.siblings.len(), n - 6 + H::LOG_INV_RATE);
+            assert_eq!(path.words.len(), 64);
+            assert_eq!(path.zeros, 0);
+            for (lane, &word) in path.words.iter().enumerate() {
+                assert_eq!(word != 0, masked(lane), "n={n} lane={lane}");
+            }
+            assert!(path.words[..9].iter().all(|&x| x != 0));
+        }
+    }
+    assert!(paths.is_empty());
+    Ok(())
+}
 
 #[test]
 fn poseidon2_first_leaf_block_is_masked() {
