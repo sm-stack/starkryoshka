@@ -2,10 +2,10 @@
 // from zero) go through the canonical Goldilocks operations.
 namespace lookup {
 #ifdef __CUDACC__
-constexpr unsigned CASE_H=1<<19, SP1_H=1<<20;
+constexpr unsigned SP1_H=1<<20;
 #else
 // The standalone host simulator streams one stripe at a time.
-constexpr unsigned H=4096, CASE_H=H, SP1_H=H;
+constexpr unsigned H=4096, SP1_H=H;
 #endif
 constexpr Ef one={1,0,0};
 
@@ -65,28 +65,28 @@ struct Batch {
     }
 };
 
-DEVICE F binary(const F *x,unsigned n) {
+DEVICE F binary(const F *x,unsigned n,unsigned h) {
     F v=0;
-    while(n--) v=add(add(v,v),x[n*CASE_H]);
+    while(n--) v=add(add(v,v),x[n*h]);
     return v;
 }
 
 // The builder emits contiguous SOURCE/NODE segments before any WIRE.
 // Challenge layout: beta, address, gamma, z, w, rho, -quotient.
-DEVICE Ef parts(const F *f,const F *m,const Ef *p,Ef &carry) {
-    if(f[41*CASE_H]) {
+DEVICE Ef parts(const F *f,const F *m,const Ef *p,Ef &carry,unsigned h) {
+    if(f[41*h]) {
         Ef value={};
         #pragma unroll 1
         for(int j=63;j>=0;j--) {
             value=mul(value,p[3]);
-            value.a=add(value.a,m[j*CASE_H]);
+            value.a=add(value.a,m[j*h]);
         }
-        Ef y=f[32*CASE_H]?one:(f[33*CASE_H]?p[4]:mul(p[4],p[4]));
+        Ef y=f[32*h]?one:(f[33*h]?p[4]:mul(p[4],p[4]));
         return mul(value,y);
     }
-    if(!f[42*CASE_H]) return {};
+    if(!f[42*h]) return {};
     unsigned chunk=0;
-    for(unsigned j=0;j<8;j++) if(f[(32+j)*CASE_H]) chunk=j;
+    for(unsigned j=0;j<8;j++) if(f[(32+j)*h]) chunk=j;
     Ef z8=p[3],value={};
     for(int i=0;i<3;i++) z8=mul(z8,z8);
     #pragma unroll 1
@@ -98,8 +98,8 @@ DEVICE Ef parts(const F *f,const F *m,const Ef *p,Ef &carry) {
         #pragma unroll 1
         for(int i=7;i>=0;i--) {
             v=mul(v,p[3]); c=mul(c,p[3]);
-            v.a=add(v.a,m[(8*j+i)*CASE_H]);
-            c.a=add(c.a,sub(m[(24+8*j+i)*CASE_H],4096));
+            v.a=add(v.a,m[(8*j+i)*h]);
+            c.a=add(c.a,sub(m[(24+8*j+i)*h],4096));
         }
         value=add(value,mul(v,scale));
         carry=add(carry,mul(c,scale));
@@ -108,41 +108,41 @@ DEVICE Ef parts(const F *f,const F *m,const Ef *p,Ef &carry) {
 }
 
 extern "C" __global__ void case_first(const F *fixed,const F *main,const Ef *p,
-        F *output,Ef *scratch,Ef *bus,Ef *parts_out,unsigned n,unsigned *error) {
+        F *output,Ef *scratch,Ef *bus,Ef *parts_out,unsigned n,unsigned h,unsigned *error) {
     unsigned r=tid();
     if(r>=n) return;
     const F *f=fixed+r,*m=main+r;
     F *out=output+r;
-    if(f[44*CASE_H]) {bus[r]={}; return;}
-    Batch b{out,scratch+r,CASE_H,15};
+    if(f[44*h]) {bus[r]={}; return;}
+    Batch b{out,scratch+r,h,15};
     #pragma unroll 1
     for(unsigned i=0;i<24;i++) {
-        F node=f[42*CASE_H],x=m[i*CASE_H],num=node,addr=0;
+        F node=f[42*h],x=m[i*h],num=node,addr=0;
         if(i<16) {
-            num=add(num,f[(16+i)*CASE_H]);
-            addr=mul(sub(1,node),f[i*CASE_H]);
-            if(i<8 && f[40*CASE_H]) x=binary(m+8*i*CASE_H,8);
-            if((i==8||i==9) && f[56*CASE_H]) x=m[(32+i)*CASE_H];
-            if(i==8 && f[57*CASE_H]) x=binary(m,64);
-            if(f[50*CASE_H]) x=m[(36+i)*CASE_H];
+            num=add(num,f[(16+i)*h]);
+            addr=mul(sub(1,node),f[i*h]);
+            if(i<8 && f[40*h]) x=binary(m+8*i*h,8,h);
+            if((i==8||i==9) && f[56*h]) x=m[(32+i)*h];
+            if(i==8 && f[57*h]) x=binary(m,64,h);
+            if(f[50*h]) x=m[(36+i)*h];
         }
-        if(node) x=m[(24+i)*CASE_H];
-        if(i==0 && f[43*CASE_H]) {x=f[32*CASE_H]; num=sub(num,m[0]);}
+        if(node) x=m[(24+i)*h];
+        if(i==0 && f[43*h]) {x=f[32*h]; num=sub(num,m[0]);}
         if(num) b.term({num,0,0},add(p[2],add(scaled(p[0],x),scaled(p[1],addr))));
         if(i&1) b.group(i/2);
     }
     bus[r]=b.finish(12,error);
-    if(f[57*CASE_H]) out[60*CASE_H]=inverse(sub(EPS,binary(m+32*CASE_H,32)));
-    if(f[41*CASE_H]||f[42*CASE_H]) {
+    if(f[57*h]) out[60*h]=inverse(sub(EPS,binary(m+32*h,32,h)));
+    if(f[41*h]||f[42*h]) {
         Ef carry={};
-        parts_out[r]=parts(f,m,p,carry);
-        parts_out[CASE_H+r]=carry;
+        parts_out[r]=parts(f,m,p,carry,h);
+        parts_out[h+r]=carry;
     }
 }
 
 // One short segmented scan per cell. Segments are at most eight chunks.
 extern "C" __global__ void case_segments(const unsigned *desc,const Ef *p,const Ef *chunks,
-        F *out,Ef *cells,Ef *delta,unsigned count) {
+        F *out,Ef *cells,Ef *delta,unsigned count,unsigned h) {
     unsigned i=tid();
     if(i>=count) return;
     unsigned start=desc[4*i],end=desc[4*i+1];
@@ -152,17 +152,17 @@ extern "C" __global__ void case_segments(const unsigned *desc,const Ef *p,const 
         x=mul(x,x);
     }
     for(unsigned r=start;r<=end;r++) {
-        put(out+r,CASE_H,6,rho); put(out+r,CASE_H,9,value); put(out+r,CASE_H,12,carry);
-        value=add(value,chunks[r]); carry=add(carry,chunks[r+CASE_H]);
+        put(out+r,h,6,rho); put(out+r,h,9,value); put(out+r,h,12,carry);
+        value=add(value,chunks[r]); carry=add(carry,chunks[r+h]);
     }
     cells[2*i]=value; cells[2*i+1]=rho;
     if(desc[4*i+3]) delta[end]=sub(Ef{},mul(rho,add(value,add(carry,carry))));
 }
 
 extern "C" __global__ void case_wires(const F *fixed,const Ef *cells,F *out,
-        Ef *delta,unsigned count,unsigned n,unsigned *error) {
+        Ef *delta,unsigned count,unsigned n,unsigned h,unsigned *error) {
     unsigned r=tid();
-    if(r>=n || !fixed[44*CASE_H+r]) return;
+    if(r>=n || !fixed[44*h+r]) return;
     const F *f=fixed+r;
     Ef sum={};
     #pragma unroll 1
@@ -171,34 +171,34 @@ extern "C" __global__ void case_wires(const F *fixed,const Ef *cells,F *out,
         for(unsigned k=0;k<3;k++) {
             unsigned lane=3*j+k;
             Ef v=one;
-            if(f[(16+lane)*CASE_H]) {
-                F id=f[lane*CASE_H]-1-(k==2 ? 1u<<22 : 0);
+            if(f[(16+lane)*h]) {
+                F id=f[lane*h]-1-(k==2 ? 1u<<22 : 0);
                 if(id>=count) {atomicOr(error,2u); return;}
                 v=cells[2*id+(k==2)];
             }
-            put(out+r,CASE_H,15+3*lane,v);
+            put(out+r,h,15+3*lane,v);
             product=mul(product,v);
         }
-        if(f[(32+j)*CASE_H]) sum=add(sum,product);
+        if(f[(32+j)*h]) sum=add(sum,product);
     }
     delta[r]=sum;
 }
 extern "C" __global__ void case_second(const F *fixed,const F *main,const F *first,
-        const Ef *p,F *out,Ef *scratch,Ef *bus,unsigned n,unsigned *error) {
+        const Ef *p,F *out,Ef *scratch,Ef *bus,unsigned n,unsigned h,unsigned *error) {
     unsigned r=tid();
     if(r>=n) return;
     const F *f=fixed+r,*l=first+r;
-    if(!(f[44*CASE_H]|f[46*CASE_H])) {bus[r]={}; return;}
-    Batch b{out+r,scratch+r,CASE_H,3};
+    if(!(f[44*h]|f[46*h])) {bus[r]={}; return;}
+    Batch b{out+r,scratch+r,h,3};
     #pragma unroll 1
     for(unsigned i=0;i<14;i++) {
-        F num=i<12 ? sub(0,mul(f[44*CASE_H],f[(16+i)*CASE_H])) : mul(f[46*CASE_H],f[(1+i)*CASE_H]);
+        F num=i<12 ? sub(0,mul(f[44*h],f[(16+i)*h])) : mul(f[46*h],f[(1+i)*h]);
         if(num) {
-            F addr=i<12?f[i*CASE_H]:add(f[12*CASE_H],i==13 ? 1u<<22 : 0);
+            F addr=i<12?f[i*h]:add(f[12*h],i==13 ? 1u<<22 : 0);
             Ef v,carry={};
-            if(i<12) v=get(l,CASE_H,15+3*i);
-            else if(i==12) v=add(parts(f,main+r,p,carry),get(l,CASE_H,9));
-            else v=get(l,CASE_H,6);
+            if(i<12) v=get(l,h,15+3*i);
+            else if(i==12) v=add(parts(f,main+r,p,carry,h),get(l,h,9));
+            else v=get(l,h,6);
             b.term({num,0,0},add(p[2],add(mul(p[0],v),scaled(p[1],addr))));
         }
         if(i&1) b.group(i/2);

@@ -14,10 +14,10 @@ replay. The ignored device test below repeats those comparisons against CUDA.
 Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
 and a single visible GPU. Build and run from the repository root. For a
 5090, run the device parity test before the full chains. It includes the
-real SP1 n26 and leanVM (Poseidon2 outer) n25 tables and needs several GiB of host RAM.
-For leanVM it compares the two GPU-generated lookup roots against
-commitments to the CPU tables, then samples rows using only the resident
-lookup handles.
+real SP1 n26, leanVM n25 and both leanPCS membership profiles. It needs
+several GiB of host RAM. For leanVM and leanPCS it compares both GPU
+lookup roots against commitments to the CPU tables, then samples rows
+using only the resident lookup handles.
 
 ```sh
 make cuda-kernels CUDA_ARCHS=120
@@ -26,9 +26,9 @@ cargo test --locked --release --manifest-path crates/prover-cuda/Cargo.toml \
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
 ```
 
-Choose `zisk`, `sp1`, `leanvm` or `all`. To reuse the built binary and CUBIN
-without compiling again, run
-`crates/prover-cuda/target/release/cuda-prove --route leanvm`.
+Choose `zisk`, `sp1`, `leanvm`, `leanpcs` or `all`. To reuse the built binary
+and CUBIN without compiling again, run
+`crates/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
 Use `--warm` to repeat each route in the same process, reusing its public
 bridge and shrink keys, compiled plans, buffers and leanVM guest. Proofs
 and their witness commitments are regenerated for both passes. Use
@@ -42,9 +42,19 @@ is shown separately. Proofs
 are generated in memory and compared to embedded fixtures. Every stage
 consumes the freshly generated predecessor. leanVM also regenerates the
 guest opening and key. Its n19 core has no checked-in reference, so it
-is checked by `CheckedCore` and labeled `verified`. The three final proofs
+is checked by `CheckedCore` and labeled `verified`. The four final proofs
 must match the pinned bytes and pass the same `vmless::verify` used by
 the standalone verifier under the registered public inputs.
+
+The `leanpcs` benchmark starts from the checked-in masked Rate16 client.
+It replays membership verification, recomputes the registered key, and
+compares all five fresh proofs including n19. Each pass fails on a nonzero
+`declined` count, a missing row session, or a mismatch in `metrics.lookups`.
+The expected sequences are `first`, `second` at n25 and `aux` at both the
+bridge and n20. The CPU mock uses samples of all four real tables on a
+smaller domain, with the original 8× or 4× blowup. The host C++ simulator
+checks every active lookup row. The Rate4 test proves a separate client
+with fresh masks and uses the full n26 table dimensions.
 
 The JSON labels each pass. Five-stage totals exclude registration, guest
 and key preparation. Each stage reports disjoint `metrics.host_ms` spans
@@ -100,11 +110,13 @@ host updates the transcript and claim in draw order, including repeated
 queries. The dense pair stays on the device until at most 4096 entries
 remain. Private rank checks run on the CPU.
 
-The leanVM first and second tables, SP1 second table and generic auxiliary
+The binary first and second tables, SP1 second table and generic auxiliary
 table go directly from lookup kernels to base commitments. leanVM scans
-432,978 active rows at a column stride of 2^19. SP1 uses a stride of 2^20.
+432,978 active rows at a column stride of 2^19. The pinned leanPCS Rate16
+client uses 358,790 active rows at the same stride. The depth-zero Rate4
+test uses 469,592 active rows at a stride of 2^20, the same stride as SP1.
 The bridge and shrink auxiliary kernels use strides of 2^16 and 2^14.
-Each table starts with the empty prefix. The host supplies leanVM segment bounds
+Each table starts with the empty prefix. The host supplies binary segment bounds
 and node indices from the fixed wiring. Each completed node advances the
 power of rho. Device error flags cover poles, invalid indices and nonzero
 dedicated terminal sums. The generic auxiliary sum closes against public
@@ -129,8 +141,8 @@ the remaining host cost on a 5090 machine require a separate run with
 ## Row zerocheck and guest opening
 
 The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26, leanVM
-n25 and outer n17 use the same row session. The outer layout includes
-offset-one and offset-three lanes with zero padding. Its host reconstructs
+n25, leanPCS n25/n26 and outer n17 use the same row session. The outer
+layout includes offset-one and offset-three lanes with zero padding. Its host reconstructs
 one endpoint from the incoming claim, including the zero-rho case.
 The backend traces each Rust evaluator over symbolic inputs, folds
 constants and eliminates dead operations. A block covers 256 consecutive
@@ -160,7 +172,7 @@ One 512 MiB arena covers all live interpreter temporaries. Launch waves
 split the flattened sample-by-block grid. Only scratch addresses restart
 at each wave. Each block uses `256 * slots * 24` bytes, shared by no other
 block in that wave. SP1, ZisK, fixed and outer programs use a 48-slot
-limit. leanVM and generic programs have up to 80 slots. The compiler marks
+limit. Binary and generic programs have up to 80 slots. The compiler marks
 base-valued operands in each instruction for round zero. Only those
 temporaries use single-limb loads and stores. Transcript parameters and
 the accumulated relation retain their extension limbs. Later rounds
@@ -169,8 +181,8 @@ and constants declines before sampling. A missing row backend after a
 device-only commitment aborts the proof because no host coefficients exist.
 
 The CPU simulator counted instructions across distinct selector masks,
-including masks formed by later folds. The bridge plans use the three
-blank recursive circuits. Phase 2A used the older leanVM n26 schedule,
+including masks formed by later folds. The bridge plans use blank
+recursive circuits. Phase 2A used the older leanVM n26 schedule,
 so the n25 rows have no Phase 2A baseline. Performance still needs
 hardware measurement.
 
@@ -178,10 +190,14 @@ hardware measurement.
 |---|---:|---:|---:|
 | SP1 n26 | 58,834 | 48 | 58,834 |
 | leanVM n25 | — | 80 | 63,248 |
+| leanPCS Rate16 n25, depth 0 | — | 80 | 44,006 |
+| leanPCS Rate4 n26, depth 0 | — | 80 | 49,431 |
 | ZisK n22 | 25,576 | 48 | 25,576 |
 | ZisK bridge n22 | 69,324 | 80 | 45,980 |
 | SP1 bridge n22 | 68,833 | 80 | 45,492 |
 | leanVM bridge n22 | — | 80 | 37,927 |
+| leanPCS Rate16 bridge n22 | — | 80 | 37,927 |
+| leanPCS Rate4 bridge n22 | — | 80 | 40,241 |
 | n20 | 52,161 | 80 | 34,873 |
 | n19 | 51,415 | 48 | 51,415 |
 | n17 | 23,923 | 48 | 23,923 |
@@ -189,13 +205,13 @@ hardware measurement.
 A full wave fits 1,820 blocks with 48 slots or 1,092 blocks with
 80 slots. Both use 536,739,840 bytes.
 
-leanVM uses the generic coset kernel for all four WHIR rounds, with
-blowups of 8, 32, 128 and 512. Its 2^19 rows halve the base table
-upload and first fold allocation relative to SP1. Both AIRs start
+leanVM and leanPCS Rate16 use the generic coset kernel for all four WHIR
+rounds, with blowups of 8, 32, 128 and 512. Their 2^19 rows halve the base table
+upload and first fold allocation relative to SP1 and leanPCS Rate4. All start
 with the same 2^28-point commitment domain.
 
-Four base WHIR codewords and their trees use about 10.67 GiB on either
-route. The BEEP spectra and arena use 1.125 GiB. Round zero reads the
+Four base WHIR codewords and their trees use about 10.67 GiB for each
+of these routes. The BEEP spectra and arena use 1.125 GiB. Round zero reads the
 base coefficients directly from the four WHIR commitments. For generic
 machines only the selector columns are uploaded separately. Shifted lanes
 read offset one with zero past the last row. The first fold writes 336
@@ -204,8 +220,8 @@ so the original commitments stay immutable.
 
 | Route | Base coefficients | First fold | Second fold | Equality weights | Estimated subtotal |
 |---|---:|---:|---:|---:|---:|
-| leanVM n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
-| SP1 n26 | 2 GiB | 3.9375 GiB | 1.96875 GiB | 12 MiB | 20.21 GiB |
+| leanVM and leanPCS Rate16 n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
+| SP1 and leanPCS Rate4 n26 | 2 GiB | 3.9375 GiB | 1.96875 GiB | 12 MiB | 20.21 GiB |
 
 The estimates include 512 MiB of interpreter scratch. They exclude the
 leanVM guest cache, idle buffers, twiddles, programs, smaller reductions,

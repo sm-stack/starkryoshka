@@ -217,6 +217,8 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
                 Shrink.evaluate(&mut Native, rows, r)
             } else if shape == LeanVm.shape() {
                 LeanVm.evaluate(&mut Native, rows, r)
+            } else if let Some(air) = membership_air(shape) {
+                air.evaluate(&mut Native, rows, r)
             } else {
                 Vadcop.evaluate(&mut Native, rows, r)
             }
@@ -231,12 +233,23 @@ fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
 fn check_rows(
     job: Job<'_>,
     backend: Option<&dyn Accelerator>,
-    leanvm_dimensions: Option<(usize, usize)>,
+    binary_dimensions: Option<(usize, usize)>,
 ) -> Result<()> {
     let mut sim = Simulation::new(job)?;
     let (h, w) = (sim.height, sim.width);
-    if let Some((rows, cells)) = leanvm_dimensions {
-        assert_eq!((h, rows), (1 << 19, 432_978));
+    if let Some((rows, cells)) = binary_dimensions {
+        let Job::Late(shape, ..) = job else {
+            unreachable!()
+        };
+        assert_eq!(h * COLS, 1 << binary_schedule(shape).unwrap().log_degree);
+        if shape == LeanVm.shape() {
+            assert_eq!((h, rows), (1 << 19, 432_978));
+        } else if shape == LeanPcsMembership(RateProfile::Rate16).shape() {
+            assert_eq!((h, rows), (1 << 19, 358_790));
+        } else {
+            assert_eq!(shape, LeanPcsMembership(RateProfile::Rate4).shape());
+            assert_eq!(h, 1 << 20);
+        }
         assert!(cells > 0 && cells <= rows);
     }
     let mut gpu = if let Some(backend) = backend {
@@ -263,10 +276,10 @@ fn check_rows(
             // Compare the two device-generated commitments with the CPU
             // witnesses, then start the row session without either host table.
             if let (Some((rows, cells)), Job::Late(shape, r, [fixed, main, ..])) =
-                (leanvm_dimensions, job)
+                (binary_dimensions, job)
             {
                 use starkryoshka_rvm::accelerator::Lookup;
-                assert_eq!(shape, LeanVm.shape());
+                assert!(binary_schedule(shape).is_some());
                 assert_eq!(log, 28);
                 let expected = [trees[2].root(), trees[3].root()];
                 trees.truncate(2);
@@ -278,7 +291,7 @@ fn check_rows(
                     let inputs = trees.iter().map(|tree| tree.as_ref()).collect::<Vec<_>>();
                     let witness = backend
                         .lookup(lookup, &inputs)?
-                        .ok_or("leanVM lookup declined")?;
+                        .ok_or("binary lookup declined")?;
                     let tree = witness.commit(log)?;
                     assert_eq!(tree.root(), root);
                     trees.push(tree);
@@ -518,7 +531,8 @@ pub(crate) fn device() -> Result<()> {
     fixed_rows(Some(gpu))?;
     outer_rows(Some(gpu))?;
     zisk(Some(gpu))?;
-    production(Some(gpu))
+    production(Some(gpu))?;
+    membership_production(Some(gpu))
 }
 
 fn relation() -> late::Relation {
@@ -547,7 +561,12 @@ fn n25_n26_masked_lines() -> Result<()> {
     assert_eq!(wave(1 << 20, usize::MAX), None);
     assert_eq!(wave(1 << 20, MAX_SLOTS + 1), None);
     assert_eq!(wave(1 << 20, 0), None);
-    for (shape, height) in [(Shrink.shape(), 1 << 20), (LeanVm.shape(), 1 << 19)] {
+    for (shape, height) in [
+        (Shrink.shape(), 1 << 20),
+        (LeanVm.shape(), 1 << 19),
+        (LeanPcsMembership(RateProfile::Rate16).shape(), 1 << 19),
+        (LeanPcsMembership(RateProfile::Rate4).shape(), 1 << 20),
+    ] {
         let mut r = relation();
         let flags = flags(shape).unwrap();
         let all = (1 << flags.len()) - 1;
@@ -593,105 +612,155 @@ fn n25_n26_masked_lines() -> Result<()> {
     Ok(())
 }
 
-fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
-    use late::Prover;
-    use starkryoshka_leanvm_verifier::{sponge, vectors};
-    use starkryoshka_rvm::{leanvm::Execution, proof::lanes};
-    use starkryoshka_sp1_verifier as sp1;
-    let run = |shape: &'static [u8], exec: &dyn Prover, hash: [u8; 32]| -> Result<()> {
-        let mut r = relation();
-        r.public[5..].copy_from_slice(&lanes(&hash).map(Ef::from_base));
-        let p = &mut r.point;
-        let q = exec.quotient(&p.early)?;
-        let (z, w) = (p.z, p.w);
-        let eval = |v: &[Ef], stride| {
-            v.chunks_exact(stride).rev().fold(Ef::ZERO, |a, row| {
-                a * w + row.iter().rev().fold(Ef::ZERO, |b, &x| b * z + x)
-            })
+fn production_rows(
+    shape: &'static [u8],
+    exec: &dyn late::Prover,
+    hash: [u8; 32],
+    backend: Option<&dyn Accelerator>,
+) -> Result<()> {
+    use starkryoshka_rvm::proof::lanes;
+    let mut r = relation();
+    r.public[5..].copy_from_slice(&lanes(&hash).map(Ef::from_base));
+    let p = &mut r.point;
+    let q = exec.quotient(&p.early)?;
+    let (z, w) = (p.z, p.w);
+    let eval = |v: &[Ef], stride| {
+        v.chunks_exact(stride).rev().fold(Ef::ZERO, |a, row| {
+            a * w + row.iter().rev().fold(Ef::ZERO, |b, &x| b * z + x)
+        })
+    };
+    p.quotient = eval(&q[..189], 63) * (z.pow(64) + z.pow(4) + z.pow(3) + z + Ef::ONE)
+        + eval(&q[189..], 127) * (w.pow(3) + w + Ef::ONE);
+    let (base, one) = exec.prepare()?;
+    let one = match one {
+        Some(v) => v,
+        None => exec.first(&base, p)?,
+    };
+    let two = exec.second(&base, p, &one, &r.bus)?;
+    let tables = [base.columns[0].as_slice(), &base.columns[1], &one, &two];
+    if let Some(air) = membership_air(shape) {
+        crate::mock::leanpcs_openings(air.schedule(), tables)?;
+    }
+    lookup::tests::compare(shape, tables, &r, base.rows, exec.cell_count())?;
+    let job = Job::Late(shape, &r, tables);
+    // GPU lookups leave no host coefficients for the generated tables.
+    let first_host = if binary_schedule(shape).is_some() {
+        &[][..]
+    } else {
+        tables[2]
+    };
+    let resident = Job::Late(shape, &r, [tables[0], tables[1], first_host, &[]]);
+    let input = Inputs::prepare(resident, true)?.ok_or("resident rows declined")?;
+    assert!(input.key == Inputs::new(job)?.unwrap().key);
+    assert!(Inputs::new(resident)?.is_none());
+    // Exercise every distinct production selector support plus padding.
+    let sim = Simulation::new(job)?;
+    assert_eq!(
+        sim.height,
+        (1 << binary_schedule(shape)
+            .unwrap_or_else(|| Shrink.schedule())
+            .log_degree)
+            / COLS
+    );
+    if let Some(air) = membership_air(shape) {
+        let expected = match air.0 {
+            RateProfile::Rate16 => (80, 44_006),
+            RateProfile::Rate4 => (80, 49_431),
         };
-        p.quotient = eval(&q[..189], 63) * (z.pow(64) + z.pow(4) + z.pow(3) + z + Ef::ONE)
-            + eval(&q[189..], 127) * (w.pow(3) + w + Ef::ONE);
-        let (base, one) = exec.prepare()?;
-        let one = match one {
-            Some(v) => v,
-            None => exec.first(&base, p)?,
-        };
-        let two = exec.second(&base, p, &one, &r.bus)?;
-        let tables = [base.columns[0].as_slice(), &base.columns[1], &one, &two];
-        lookup::tests::compare(tables, &r, base.rows, exec.cell_count())?;
-        let job = Job::Late(shape, &r, tables);
-        // GPU lookups leave no host coefficients for the generated tables.
-        let first_host = if shape == LeanVm.shape() {
-            &[][..]
-        } else {
-            tables[2]
-        };
-        let resident = Job::Late(shape, &r, [tables[0], tables[1], first_host, &[]]);
-        let input = Inputs::prepare(resident, true)?.ok_or("resident rows declined")?;
-        assert!(input.key == Inputs::new(job)?.unwrap().key);
-        assert!(Inputs::new(resident)?.is_none());
-        // Exercise every distinct production selector support plus padding.
-        let sim = Simulation::new(job)?;
-        assert_eq!(
-            sim.height,
-            if shape == LeanVm.shape() {
-                1 << 19
+        assert_eq!((sim.plan.slots, sim.plan.code.len()), expected);
+        eprintln!("{air:?} active rows={}", base.rows);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (block, &descriptor) in sim.plan.blocks[..sim.height / (2 * BLOCK)]
+        .iter()
+        .enumerate()
+    {
+        if !seen.insert(descriptor) {
+            continue;
+        }
+        let i = 2 * block * BLOCK;
+        let left = sim.at(i, &[Ef::ONE]);
+        let mut step = sim.at(i + 1, &[Ef::ONE]);
+        assert_eq!(native(job, &left), Ef::ZERO);
+        assert_eq!(native(job, &step), Ef::ZERO);
+        for (d, &x) in step.iter_mut().zip(&left) {
+            *d -= x;
+        }
+        // Compare the direct bytecode to SP1's optimized path as
+        // well as Native, including its pole and gate recurrences.
+        let delta: &late::Openings = step.as_chunks().0.try_into().unwrap();
+        for omit in [2, 0, 1] {
+            let mut line = left.clone();
+            let mut at: late::Openings = left.as_chunks().0.try_into().unwrap();
+            let expected = if shape == Shrink.shape() {
+                Shrink.samples(&mut Native, &mut at, delta, &r, omit)
+            } else if let Some(air) = membership_air(shape) {
+                air.samples(&mut Native, &mut at, delta, &r, omit)
             } else {
-                1 << 20
-            }
-        );
-        let mut seen = std::collections::HashSet::new();
-        for (block, &descriptor) in sim.plan.blocks[..sim.height / (2 * BLOCK)]
-            .iter()
-            .enumerate()
-        {
-            if !seen.insert(descriptor) {
-                continue;
-            }
-            let i = 2 * block * BLOCK;
-            let left = sim.at(i, &[Ef::ONE]);
-            let mut step = sim.at(i + 1, &[Ef::ONE]);
-            assert_eq!(native(job, &left), Ef::ZERO);
-            assert_eq!(native(job, &step), Ef::ZERO);
-            for (d, &x) in step.iter_mut().zip(&left) {
-                *d -= x;
-            }
-            // Compare the direct bytecode to SP1's optimized path as
-            // well as Native, including its pole and gate recurrences.
-            let delta: &late::Openings = step.as_chunks().0.try_into().unwrap();
-            for omit in [2, 0, 1] {
-                let mut line = left.clone();
-                let mut at: late::Openings = left.as_chunks().0.try_into().unwrap();
-                let expected = if shape == Shrink.shape() {
-                    Shrink.samples(&mut Native, &mut at, delta, &r, omit)
-                } else {
-                    LeanVm.samples(&mut Native, &mut at, delta, &r, omit)
-                };
-                for (t, value) in expected.into_iter().enumerate() {
-                    let skipped = if omit == 2 { t < 2 } else { t == omit };
-                    if !skipped {
-                        let direct = native(job, &line);
-                        assert_eq!(sim.plan.interpret(block, &line, true), direct);
-                        assert_eq!(value, direct);
-                    }
-                    for (v, &d) in line.iter_mut().zip(&step) {
-                        *v += d;
-                    }
+                LeanVm.samples(&mut Native, &mut at, delta, &r, omit)
+            };
+            for (t, value) in expected.into_iter().enumerate() {
+                let skipped = if omit == 2 { t < 2 } else { t == omit };
+                if !skipped {
+                    let direct = native(job, &line);
+                    assert_eq!(sim.plan.interpret(block, &line, true), direct);
+                    assert_eq!(value, direct);
+                }
+                for (v, &d) in line.iter_mut().zip(&step) {
+                    *v += d;
                 }
             }
         }
-        drop(sim);
-        check_rows(
-            job,
-            backend,
-            exec.cell_count().map(|cells| (base.rows, cells)),
-        )
+    }
+    drop(sim);
+    check_rows(
+        job,
+        backend,
+        exec.cell_count().map(|cells| (base.rows, cells)),
+    )
+}
+
+fn membership_production(backend: Option<&dyn Accelerator>) -> Result<()> {
+    use starkryoshka_leanpcs::Poseidon2Rate4;
+    use starkryoshka_membership::{Index, prove, statement::Secret};
+    use starkryoshka_rvm::leanpcs::{Execution, fixture};
+
+    let exec = fixture::execution()?;
+    production_rows(exec.air().shape(), &exec, exec.pvh, backend)?;
+    drop(exec);
+
+    // A separate client transcript exercises the light profile at N26.
+    let secret = Secret {
+        x: [3; 32],
+        siblings: vec![],
+        directions: 0,
     };
+    let public = secret.statement();
+    let index = Index::<Poseidon2Rate4>::new(18, 0).map_err(|_| "Rate4 index")?;
+    let proof = prove(&index, &public, &secret).map_err(|_| "Rate4 client proof")?;
+    let exec = Execution::new(&index.verifying_key(), &public, &proof)?;
+    drop(index);
+    production_rows(exec.air().shape(), &exec, exec.pvh, backend)
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "proves a Rate4 client and builds production tables, run in release"
+)]
+fn leanpcs_production_rows_lookups_and_cpu_mock() -> Result<()> {
+    membership_production(None)
+}
+
+fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
+    use starkryoshka_leanvm_verifier::{sponge, vectors};
+    use starkryoshka_rvm::leanvm::Execution;
+    use starkryoshka_sp1_verifier as sp1;
     let exec = sp1::Execution::new(
         sp1::PROGRAM,
         include_bytes!("../../../sp1-verifier/fixtures/shrink.words"),
     )?;
-    run(Shrink.shape(), &exec, exec.hash())?;
+    production_rows(Shrink.shape(), &exec, exec.hash(), backend)?;
     let (head, opening) = vectors::OPENING.split_first_chunk().unwrap();
     let exec = Execution::new(
         vectors::PROOF,
@@ -700,7 +769,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         sponge::digest(head).unwrap(),
         opening,
     )?;
-    run(LeanVm.shape(), &exec, exec.pvh)
+    production_rows(LeanVm.shape(), &exec, exec.pvh, backend)
 }
 
 #[test]
@@ -727,7 +796,7 @@ pub(crate) fn packed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "lowers all three bridge circuits, run in release"
+    ignore = "lowers all production bridge circuits, run in release"
 )]
 fn production_bridge_plans() -> Result<()> {
     use starkryoshka_adapter_common::PublicInputs;
@@ -757,12 +826,19 @@ fn production_bridge_plans() -> Result<()> {
         let mut plan = Plan::compile(job, &input)?;
         plan.constants = plan.bind(&input.params);
         eprintln!(
-            "{:?} bridge slots={} code={}",
-            public.zkvm_id,
+            "{} bridge slots={} code={}",
+            String::from_utf8_lossy(air.shape().as_ref()),
             plan.slots,
             plan.code.len()
         );
         assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+        if let Some(membership) = membership_air(air.shape().as_ref()) {
+            let expected = match membership.0 {
+                RateProfile::Rate16 => (80, 37_927),
+                RateProfile::Rate4 => (80, 40_241),
+            };
+            assert_eq!((plan.slots, plan.code.len()), expected);
+        }
         let Base::Packed(flags) = input.base else {
             unreachable!()
         };
@@ -779,7 +855,9 @@ fn production_bridge_plans() -> Result<()> {
     }
     run(&Vadcop)?;
     run(&Shrink)?;
-    run(&LeanVm)
+    run(&LeanVm)?;
+    run(&LeanPcsMembership(RateProfile::Rate16))?;
+    run(&LeanPcsMembership(RateProfile::Rate4))
 }
 
 #[test]

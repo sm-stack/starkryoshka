@@ -38,10 +38,10 @@ int main() {
     unsigned error=0;
     Ef p[7]={},q[7]={};
     // Inactive 0/0, active pole, zero-gap inverse and terminal error.
-    case_first(fixed,main_table,p,out,scratch,bus,chunks,1,&error);
+    case_first(fixed,main_table,p,out,scratch,bus,chunks,1,H,&error);
     assert(!error && zero(bus[0]) && !inverse(0));
     fixed[16*H]=1;
-    case_first(fixed,main_table,p,out,scratch,bus,chunks,1,&error);
+    case_first(fixed,main_table,p,out,scratch,bus,chunks,1,H,&error);
     assert(error==1);
     fixed[16*H]=0;
     error=0;
@@ -89,14 +89,14 @@ int main() {
             std::fill_n(out,64*H,0);
             std::fill_n(delta,H,Ef{});
             for(unsigned i=0;i<size;i++) {
-                lane(i); case_first(fixed,main_table,p,out,scratch,bus,chunks,size,&error);
+                lane(i); case_first(fixed,main_table,p,out,scratch,bus,chunks,size,H,&error);
             }
             for(unsigned i=0;i<segments;i++) {
-                lane(i); case_segments(desc.data(),p,chunks,out,cells.data()+2*cell,delta,segments);
+                lane(i); case_segments(desc.data(),p,chunks,out,cells.data()+2*cell,delta,segments,H);
             }
             cell+=segments;
             for(unsigned i=0;i<size;i++) {
-                lane(i); case_wires(fixed,cells.data(),out,delta,count,size,&error);
+                lane(i); case_wires(fixed,cells.data(),out,delta,count,size,H,&error);
                 put(out+i,H,0,sum1);
                 if(at+i) put(out+i,H,3,acc);
                 check(out,first,i,at+i);
@@ -106,7 +106,7 @@ int main() {
         std::fill_n(out,64*H,0);
         for(unsigned i=0;i<size;i++) {
             lane(i);
-            if(count) case_second(fixed,main_table,first,q,out,scratch,bus,size,&error);
+            if(count) case_second(fixed,main_table,first,q,out,scratch,bus,size,H,&error);
             else sp1_second(fixed,main_table,first,q,lut,out,scratch,bus,&error);
             put(out+i,H,0,sum2);
             check(out,expected,i,at+i);

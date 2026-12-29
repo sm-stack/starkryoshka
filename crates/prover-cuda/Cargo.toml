@@ -30,8 +30,12 @@ starkryoshka-merkle = { path = "../merkle", features = ["prover"] }
 starkryoshka-whir = { path = "../whir", features = ["prover"] }
 starkryoshka-beep = { path = "../beep", features = ["prover"] }
 starkryoshka-stage-b-core-pcs = { path = "../stage-b-core-pcs", features = ["prover"] }
-starkryoshka-rvm = { path = "../rvm", features = ["leanvm", "test-vectors"] }
+starkryoshka-rvm = { path = "../rvm", features = ["leanpcs", "test-vectors"] }
 starkryoshka-leanvm-verifier = { path = "../leanvm-verifier", features = ["test-vectors"] }
+
+[dev-dependencies]
+starkryoshka-membership = { path = "../membership", features = ["prover"] }
+starkryoshka-leanpcs = { path = "../leanpcs" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

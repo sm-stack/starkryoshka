@@ -6,6 +6,7 @@ use starkryoshka_rvm::{
     air::{self, Arith, Row},
     fixed,
     layout::{COLS, INV, Layout, NEXT_COLS, PAIRS, sel, selectors_at_row},
+    leanpcs::{LeanPcsMembership, RateProfile},
     leanvm::LeanVm,
     proof::{
         AUX_OPENINGS, MAIN_OPENINGS,
@@ -27,13 +28,29 @@ pub const BLOCK: usize = 256;
 const _: () = assert!(BLOCK == starkryoshka_rvm::accelerator::TAIL);
 const _: () = assert!(INV == 20 && MAIN_OPENINGS == 84 && AUX_OPENINGS == 42 && COLS == 64);
 const GENERIC_FLAGS: usize = MAIN_OPENINGS + AUX_OPENINGS;
+// Exact tags only. Both membership profiles use the same binary evaluator
+// and selector columns as leanVM, but their column strides differ.
+fn membership_air(shape: &[u8]) -> Option<LeanPcsMembership> {
+    [RateProfile::Rate16, RateProfile::Rate4]
+        .into_iter()
+        .map(LeanPcsMembership)
+        .find(|air| air.shape() == shape)
+}
+
+fn binary_schedule(shape: &[u8]) -> Option<late::Schedule> {
+    if shape == LeanVm.shape() {
+        return Some(LeanVm.schedule());
+    }
+    membership_air(shape).map(|air| air.schedule())
+}
+
 // Each mask covers the selectors in table zero, never its shifted copy.
 fn flags(shape: &[u8]) -> Option<std::ops::Range<usize>> {
     if shape == Vadcop.shape() {
         Some(54..64)
     } else if shape == Shrink.shape() {
         Some(48..64)
-    } else if shape == LeanVm.shape() {
+    } else if binary_schedule(shape).is_some() {
         Some(40..64)
     } else {
         None
@@ -176,6 +193,8 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             });
             if shape == Shrink.shape() {
                 Shrink.evaluate(&mut a, &rows, &relation)
+            } else if let Some(air) = membership_air(shape) {
+                air.evaluate(&mut a, &rows, &relation)
             } else if shape == LeanVm.shape() {
                 LeanVm.evaluate(&mut a, &rows, &relation)
             } else {
@@ -188,7 +207,7 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
     // budget fixed and shrink the wave to accommodate those live ranges.
     let budget = match job {
         Job::Generic(..) => MAX_SLOTS,
-        Job::Late(shape, ..) if shape == LeanVm.shape() => MAX_SLOTS,
+        Job::Late(shape, ..) if binary_schedule(shape).is_some() => MAX_SLOTS,
         _ => 48,
     };
     graph.compile(result, budget)
@@ -239,8 +258,8 @@ impl<'a> Inputs<'a> {
                 };
                 let schedule = if shape == Vadcop.shape() {
                     Vadcop.schedule()
-                } else if shape == LeanVm.shape() {
-                    LeanVm.schedule()
+                } else if let Some(schedule) = binary_schedule(shape) {
+                    schedule
                 } else {
                     Shrink.schedule()
                 };

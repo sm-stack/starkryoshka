@@ -214,6 +214,51 @@ impl w::Accelerator for CpuMock {
     }
 }
 
+// Sample all 64 columns of each real membership table. Retain the
+// profile's blowup but bound the independent dense mock to 2^14 points.
+pub(crate) fn leanpcs_openings(params: whir::WhirParams<'_>, tables: [&[Fp]; 4]) -> Result<()> {
+    use w::Accelerator;
+    let domain = params.log_degree + params.log_inv_rate;
+    assert_eq!(domain, 28);
+    assert!(crate::reference::supports_domain(params.log_degree, domain));
+    let log = 14;
+    let omega = Fp::two_adic_root_of_unity(log)?;
+    let ids = [0, 1, 7, 511, 1023];
+    for table in tables {
+        let coeff: Vec<_> = table.iter().step_by(1 << (domain - log)).copied().collect();
+        assert_eq!(coeff.len(), 1 << (log - params.log_inv_rate));
+        let mock = CpuMock
+            .commit(w::Table::Base(&coeff), log)?
+            .ok_or("mock declined")?;
+        let (values, siblings) = mock.open(&ids)?;
+        assert_eq!(values.len(), ids.len() * 16);
+        let leaves: Vec<_> = values
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|row| row.as_slice())
+            .collect();
+        for (&id, leaf) in ids.iter().zip(&leaves) {
+            for (j, &value) in leaf.iter().enumerate() {
+                let x = Fp::COSET_SHIFT * omega.pow(id + 1024 * j as u64);
+                let expected = coeff.iter().rev().fold(Fp::ZERO, |acc, &c| acc * x + c);
+                assert_eq!(value, expected);
+            }
+        }
+        quaternary::Tree {
+            height: (log - 4) / 2,
+            root: mock.root(),
+        }
+        .verify(
+            &ids,
+            &leaves,
+            &siblings,
+            &mut [quaternary::Scratch::default(); 5],
+        )?;
+    }
+    Ok(())
+}
+
 struct Products(Vec<Ef>, Vec<Ef>);
 impl w::Dense for Products {
     fn commit(&self, log: u32) -> std::result::Result<Option<Arc<dyn w::Resident>>, whir::Error> {

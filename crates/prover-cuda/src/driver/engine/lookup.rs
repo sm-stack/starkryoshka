@@ -116,7 +116,7 @@ impl Provider {
             n,
             check,
         };
-        match (job, inputs.as_slice()) {
+        let name = match (job, inputs.as_slice()) {
             (row::Lookup::First(fixed, rows, cells, _), [f, m]) => {
                 let desc = s.clone_htod(&segments(fixed, rows, cells)?)?;
                 let count = cells as u32;
@@ -136,6 +136,7 @@ impl Provider {
                     &mut *bus,
                     &mut *chunks,
                     &n,
+                    &h,
                     &mut error
                 )?;
                 launch!(
@@ -148,7 +149,8 @@ impl Provider {
                     &mut *out,
                     &mut *data,
                     &mut *delta,
-                    &count
+                    &count,
+                    &h
                 )?;
                 launch!(
                     g,
@@ -160,9 +162,11 @@ impl Provider {
                     &mut *delta,
                     &count,
                     &n,
+                    &h,
                     &mut error
                 )?;
                 scan.run(&mut delta, &mut out, 1, &mut error)?;
+                "first"
             }
             (row::Lookup::Second(shape, ..), [f, m, l]) => {
                 if shape == Shrink.shape() {
@@ -194,9 +198,11 @@ impl Provider {
                         &mut *scratch,
                         &mut *bus,
                         &n,
+                        &h,
                         &mut error
                     )?;
                 }
+                "second"
             }
             (row::Lookup::Auxiliary(l, r), [m]) => {
                 let a = auxiliary(l, r)?;
@@ -222,14 +228,16 @@ impl Provider {
                     &(a.slots as u32),
                     &mut error
                 )?;
+                "aux"
             }
             _ => return Err("lookup input count".into()),
-        }
+        };
         scan.run(&mut bus, &mut out, 0, &mut error)?;
         let status = s.clone_dtoh(&error)?[0];
         if status != 0 {
             return Err(format!("lookup relation error flags {status}").into());
         }
+        crate::metrics::lookup(name);
         Ok(Some(Box::new(Witness {
             engine: self.0.clone(),
             input: out,

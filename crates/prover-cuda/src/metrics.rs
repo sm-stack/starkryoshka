@@ -8,6 +8,7 @@ struct Metrics {
     host: BTreeMap<&'static str, f64>,
     whir: BTreeMap<&'static str, f64>,
     sessions: Vec<Value>,
+    lookups: Vec<&'static str>,
     declined: usize,
     peak: usize,
     bridge_hits: usize,
@@ -38,6 +39,10 @@ pub fn enable() {
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn sample(used: usize) {
     update(|s| s.peak = s.peak.max(used));
+}
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn lookup(name: &'static str) {
+    update(|s| s.lookups.push(name));
 }
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn declined() {
@@ -72,7 +77,7 @@ pub fn take(wall: f64) -> Value {
         .replace(Metrics::default())
         .unwrap_or_default();
     let covered: f64 = m.host.values().sum();
-    json!({"host_ms":m.host,"whir_detail_ms":m.whir,"row_sessions":m.sessions,
+    json!({"host_ms":m.host,"whir_detail_ms":m.whir,"row_sessions":m.sessions,"lookups":m.lookups,
            "bridge_pool":{"hits":m.bridge_hits,"misses":m.bridge_misses,"alloc_ms":m.bridge_alloc_ms},
            "declined":m.declined,"peak_vram_bytes":m.peak,
            "attributed_pct":100.*covered/wall.max(f64::EPSILON)})
@@ -88,6 +93,8 @@ fn nested_timings_and_row_counters_are_stage_local() {
     sample(25);
     sample(12);
     rows(6., 10., 47, 210, true);
+    lookup("first");
+    lookup("second");
     declined();
     bridge_lease(false, Duration::from_millis(7));
     bridge_lease(true, Duration::ZERO);
@@ -96,6 +103,7 @@ fn nested_timings_and_row_counters_are_stage_local() {
     assert_eq!(stage["whir_detail_ms"]["whir_ood"], 15.);
     assert_eq!(stage["attributed_pct"], 90.);
     assert_eq!(stage["peak_vram_bytes"], 25);
+    assert_eq!(stage["lookups"], json!(["first", "second"]));
     assert_eq!(stage["declined"], 1);
     assert_eq!(
         stage["bridge_pool"],
@@ -104,6 +112,7 @@ fn nested_timings_and_row_counters_are_stage_local() {
     assert_eq!(stage["row_sessions"][0]["live_slots"], 47);
     let next = take(100.);
     assert_eq!(next["declined"], 0);
+    assert_eq!(next["lookups"], json!([]));
     assert_eq!(next["peak_vram_bytes"], 0);
     assert_eq!(next["row_sessions"], json!([]));
 }

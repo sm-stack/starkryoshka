@@ -22,7 +22,7 @@ use std::{process::ExitCode, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str =
-    "usage: cuda-prove --route zisk|sp1|leanvm|all [--warm] [--verify-intermediate]";
+    "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|all [--warm] [--verify-intermediate]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -46,7 +46,7 @@ macro_rules! fixture {
         )))
     };
 }
-const ROUTES: [Route; 3] = [
+const ROUTES: [Route; 4] = [
     Route {
         name: "zisk",
         registry: include_str!("../../../zisk-verifier/fixtures/zisk.json"),
@@ -78,6 +78,17 @@ const ROUTES: [Route; 3] = [
             fixture!("stage-b-core-pcs", "leanvm.n20"),
             None,
             fixture!("stage-b-core-pcs", "vmless/leanvm.bin"),
+        ],
+    },
+    Route {
+        name: "leanpcs",
+        registry: include_str!("../../../stage-b-core-pcs/fixtures/leanpcs.json"),
+        proofs: [
+            fixture!("stage-b-core-pcs", "leanpcs.n25"),
+            fixture!("stage-b-core-pcs", "leanpcs.n22"),
+            fixture!("stage-b-core-pcs", "leanpcs.n20"),
+            fixture!("stage-b-core-pcs", "leanpcs.n19"),
+            fixture!("stage-b-core-pcs", "vmless/leanpcs.bin"),
         ],
     },
 ];
@@ -155,7 +166,7 @@ impl Run<'_> {
     fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
         let first = match self.route.name {
             "zisk" => "n22",
-            "leanvm" => "n25",
+            "leanvm" | "leanpcs" => "n25",
             "sp1" => "n26",
             _ => return Err(USAGE.into()),
         };
@@ -164,6 +175,16 @@ impl Run<'_> {
             Some(bytes),
             self.route.proofs[i],
         )
+    }
+    fn prove_gpu(&mut self) -> Result<()> {
+        let start = self.rows.len();
+        self.prove()?;
+        if self.route.name == "leanpcs" {
+            for row in &self.rows[start..] {
+                check_membership_metrics(row["stage"].as_str().ok_or("stage")?, &row["metrics"])?;
+            }
+        }
+        Ok(())
     }
     fn prove(&mut self) -> Result<()> {
         match self.route.name {
@@ -205,6 +226,18 @@ impl Run<'_> {
                 self.finish(&Shrink, key, public, proof)
             }
             "leanvm" => self.leanvm(),
+            "leanpcs" => {
+                let timer = phase("prep");
+                let exec = rvm::leanpcs::fixture::execution()?;
+                drop(timer);
+                self.binary(
+                    exec.air(),
+                    exec.pvh,
+                    exec,
+                    |e, fixed| e.key(fixed),
+                    fixture!("stage-b-core-pcs", "leanpcs.key"),
+                )
+            }
             _ => Err(USAGE.into()),
         }
     }
@@ -224,32 +257,44 @@ impl Run<'_> {
         let mut guest = encode(root).to_vec();
         guest.extend_from_slice(&opening);
         self.record("guest", Some(&guest), Some(vectors::OPENING))?;
+        self.binary(
+            LeanVm,
+            exec.pvh,
+            exec,
+            |_, fixed| late::Key {
+                bytecode: root,
+                iv: *vectors::GUEST_IV,
+                fixed,
+            },
+            fixture!("stage-b-core-pcs", "leanvm.key"),
+        )
+    }
+    fn binary<P: Prover + Sync>(
+        &mut self,
+        air: impl late::Air + Sync,
+        pvh: [u8; 32],
+        exec: P,
+        registered: impl FnOnce(&P, late::Commitment) -> late::Key,
+        reference: Option<&[u8]>,
+    ) -> Result<()> {
         let timer = phase("prep");
         let base = exec.base()?;
-        let fixed = late::FixedCommitment::new(&LeanVm, base.columns[0].clone())?;
-        let key = late::Key {
-            bytecode: root,
-            iv: *vectors::GUEST_IV,
-            fixed: fixed.commitment(),
-        };
+        let fixed = late::FixedCommitment::new(&air, base.columns[0].clone())?;
+        let key = registered(&exec, fixed.commitment());
         let public = PublicInputs {
-            zkvm_id: ZkVmId::LeanVm,
-            program_vkey: key.vk(&LeanVm)?,
-            public_values_hash: exec.pvh,
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(&air)?,
+            public_values_hash: pvh,
         };
         let mut raw = encode(key.fixed.0).to_vec();
         raw.extend(key.fixed.1.to_be_bytes());
         raw.extend(public.program_vkey);
         raw.extend(public.public_values_hash);
         drop(timer);
-        self.record(
-            "prep + key",
-            Some(&raw),
-            fixture!("stage-b-core-pcs", "leanvm.key"),
-        )?;
-        let proof = late::prove_prepared(&LeanVm, &key, public, &exec, Some(&fixed), (base, None))?;
+        self.record("prep + key", Some(&raw), reference)?;
+        let proof = late::prove_prepared(&air, &key, public, &exec, Some(&fixed), (base, None))?;
         drop((exec, fixed));
-        self.finish(&LeanVm, key, public, proof)
+        self.finish(&air, key, public, proof)
     }
     fn finish(
         &mut self,
@@ -360,6 +405,24 @@ impl Run<'_> {
     }
 }
 
+// Require positive evidence of resident lookup generation and row execution.
+// A missing resident handle can otherwise select the CPU before dispatch.
+fn check_membership_metrics(stage: &str, metrics: &Value) -> Result<()> {
+    let expected = match stage {
+        "n25" => json!(["first", "second"]),
+        "bridge n22" | "n20" => json!(["aux"]),
+        "prep + key" | "n19" | "n17" => json!([]),
+        _ => return Err("unexpected leanpcs stage".into()),
+    };
+    if metrics["declined"] != 0
+        || metrics["lookups"] != expected
+        || (stage != "prep + key" && metrics["row_sessions"][0].is_null())
+    {
+        return Err(format!("leanpcs {stage} incomplete CUDA execution").into());
+    }
+    Ok(())
+}
+
 fn run(rows: &mut Vec<Value>) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [flag, route, options @ ..] = args.as_slice() else {
@@ -394,11 +457,11 @@ fn run(rows: &mut Vec<Value>) -> Result<()> {
                 rows,
                 start: Instant::now(),
             };
-            run.prove()?;
+            run.prove_gpu()?;
             if options.iter().any(|s| s == "--warm") {
                 run.pass = "warm";
                 run.start = Instant::now();
-                run.prove()?;
+                run.prove_gpu()?;
             }
         }
     }
@@ -476,9 +539,20 @@ fn main() -> ExitCode {
 #[test]
 #[ignore = "regenerates all five leanVM proofs on CPU, run in release"]
 fn leanvm_fixture_chain() -> Result<()> {
+    binary_fixture_chain("leanvm")
+}
+
+#[test]
+#[ignore = "regenerates all five leanPCS proofs on CPU, run in release"]
+fn leanpcs_fixture_chain() -> Result<()> {
+    binary_fixture_chain("leanpcs")
+}
+
+#[cfg(test)]
+fn binary_fixture_chain(name: &str) -> Result<()> {
     let route = ROUTES
         .iter()
-        .find(|route| route.name == "leanvm")
+        .find(|route| route.name == name)
         .ok_or(USAGE)?;
     let mut rows = Vec::new();
     Run {
@@ -492,43 +566,55 @@ fn leanvm_fixture_chain() -> Result<()> {
     }
     .prove()?;
     let stages: Vec<_> = rows.iter().map(|r| r["stage"].as_str().unwrap()).collect();
-    assert_eq!(
-        stages,
-        [
-            "guest",
-            "prep + key",
-            "n25",
-            "bridge n22",
-            "n20",
-            "n19",
-            "n17"
-        ]
-    );
+    let expected = [
+        "guest",
+        "prep + key",
+        "n25",
+        "bridge n22",
+        "n20",
+        "n19",
+        "n17",
+    ];
+    assert_eq!(stages, &expected[usize::from(name == "leanpcs")..]);
+    if name == "leanpcs" {
+        assert!(rows.iter().all(|r| r["parity"] == "PASS"));
+    }
     Ok(())
 }
 
 #[test]
-fn leanvm_cold_and_warm_totals_include_n25() {
+fn binary_cold_and_warm_totals_include_n25() {
     let mut rows = Vec::new();
-    for pass in ["cold", "warm"] {
-        for stage in [
-            "guest",
-            "prep + key",
-            "n25",
-            "bridge n22",
-            "n20",
-            "n19",
-            "n17",
-        ] {
-            let wall = if stage == "n25" { 7 } else { 1 };
-            rows.push(json!({"route":"leanvm","pass":pass,"stage":stage,"wall_ms":wall}));
+    for route in ["leanvm", "leanpcs"] {
+        for pass in ["cold", "warm"] {
+            for stage in ["prep + key", "n25", "bridge n22", "n20", "n19", "n17"] {
+                let wall = if stage == "n25" { 7 } else { 1 };
+                rows.push(json!({"route":route,"pass":pass,"stage":stage,"wall_ms":wall}));
+            }
         }
     }
     let totals = route_totals(&rows);
-    assert_eq!(totals.len(), 2);
-    for (total, pass) in totals.iter().zip(["cold", "warm"]) {
-        assert_eq!(total["pass"], pass);
+    assert_eq!(totals.len(), 4);
+    for (i, total) in totals.iter().enumerate() {
+        assert_eq!(total["route"], ["leanvm", "leanpcs"][i % 2]);
+        assert_eq!(total["pass"], ["cold", "warm"][i / 2]);
         assert_eq!(total["five_stage_ms"], 11.0);
         assert_eq!(total["common_tail_ms"], 4.0);
     }
+}
+
+#[test]
+fn leanpcs_requires_gpu_execution() {
+    let mut m =
+        json!({"declined":0,"lookups":["first","second"],"row_sessions":[{"live_slots":80}]});
+    assert!(check_membership_metrics("n25", &m).is_ok());
+    assert!(check_membership_metrics("bridge n22", &m).is_err());
+    m["lookups"] = json!(["aux"]);
+    assert!(check_membership_metrics("n25", &m).is_err());
+    assert!(check_membership_metrics("bridge n22", &m).is_ok());
+    m["declined"] = json!(1);
+    assert!(check_membership_metrics("n20", &m).is_err());
+    m["declined"] = json!(0);
+    m["row_sessions"] = json!([]);
+    assert!(check_membership_metrics("n20", &m).is_err());
 }

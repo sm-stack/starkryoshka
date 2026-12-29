@@ -15,10 +15,12 @@ pub(crate) struct Launch {
 impl Launch {
     pub fn new(job: &Lookup<'_>) -> Option<Self> {
         let mut params = [Ef::ZERO; 7];
-        let leanvm_height = (1usize << LeanVm.schedule().log_degree) / COLS;
+        // First has no shape tag. Only a binary Prover supplies a
+        // cell count, and the fixed table determines its full stride.
+        let binary_sizes = [late::N25, late::N26].map(|s| 1usize << s.log_degree);
         let (h, n, groups, check) = match job {
             Lookup::Auxiliary(l, _) if matches!(l.row_log, 14 | 16) => (l.rows(), l.rows(), 12, 0),
-            Lookup::First(fixed, n, _, p) if fixed.len() == COLS * leanvm_height => {
+            Lookup::First(fixed, n, _, p) if binary_sizes.contains(&fixed.len()) => {
                 let b = &p.early.bus;
                 params = [
                     b.powers[1],
@@ -29,10 +31,10 @@ impl Launch {
                     p.early.rho,
                     Ef::ZERO - p.quotient,
                 ];
-                (leanvm_height, *n, 12, 1)
+                (fixed.len() / COLS, *n, 12, 1)
             }
             Lookup::Second(shape, n, p, b)
-                if *shape == LeanVm.shape() || *shape == Shrink.shape() =>
+                if binary_schedule(shape).is_some() || *shape == Shrink.shape() =>
             {
                 let sp1 = *shape == Shrink.shape();
                 params[..5].copy_from_slice(&[
@@ -46,7 +48,12 @@ impl Launch {
                     let h = (1usize << Shrink.schedule().log_degree) / COLS;
                     (h, h, 18, 1)
                 } else {
-                    (leanvm_height, *n, 7, 1)
+                    (
+                        (1usize << binary_schedule(shape)?.log_degree) / COLS,
+                        *n,
+                        7,
+                        1,
+                    )
                 }
             }
             _ => return None,
@@ -263,6 +270,7 @@ pub(super) mod tests {
     // Stream the actual column-major CPU tables, cutting only between
     // segments. Peak RAM stays close to that of the row simulator.
     pub(crate) fn compare(
+        shape: &[u8],
         tables: [&[Fp]; 4],
         r: &late::Relation,
         rows: usize,
@@ -271,7 +279,9 @@ pub(super) mod tests {
         let (mut child, path) = simulator()?;
         let mut stream = std::io::BufWriter::new(child.stdin.take().unwrap());
         let h = tables[0].len() / COLS;
-        assert_eq!(h, if cells.is_some() { 1 << 19 } else { 1 << 20 });
+        assert_eq!(cells.is_some(), binary_schedule(shape).is_some());
+        let schedule = binary_schedule(shape).unwrap_or_else(|| Shrink.schedule());
+        assert_eq!(COLS * h, 1 << schedule.log_degree);
         assert!(tables.iter().all(|t| t.len() == COLS * h));
         let count = cells.unwrap_or_default();
         let n = if cells.is_some() { rows } else { h };
@@ -292,7 +302,7 @@ pub(super) mod tests {
         let p = &r.point;
         let first = if let Some(cells) = cells {
             let job = Lookup::First(tables[0], rows, cells, p);
-            let launch = Launch::new(&job).ok_or("leanVM first lookup declined")?;
+            let launch = Launch::new(&job).ok_or("binary first lookup declined")?;
             assert_eq!(
                 (launch.h, launch.n, launch.groups, launch.check),
                 (h, n, 12, 1)
@@ -301,11 +311,7 @@ pub(super) mod tests {
         } else {
             [Ef::ZERO; 7] // SP1 supplies its first table.
         };
-        let (shape, groups) = if cells.is_some() {
-            (LeanVm.shape(), 7)
-        } else {
-            (Shrink.shape(), 18)
-        };
+        let groups = if cells.is_some() { 7 } else { 18 };
         let second =
             Launch::new(&Lookup::Second(shape, rows, p, &r.bus)).ok_or("second lookup declined")?;
         assert_eq!(
