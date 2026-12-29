@@ -34,7 +34,7 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
     drop(fixed);
     let public = PublicInputs {
         zkvm_id: ZkVmId::Sp1,
-        program_vkey: hex!("44fa74662159ac1105c3f8f6dba50e5776e4b8e1a366ddf37b319c9904379c99"),
+        program_vkey: hex!("6b5ab8e618a14f320402fa1c7a95892050b143ba28802af43c9ef7395b5b39d5"),
         public_values_hash: hex!(
             "1d766a2b6be658a5fc4129c745fb4985ea1250ef7651d2e2644d95bfaf9c7a2e"
         ),
@@ -50,8 +50,8 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (statement, blank) = bridge(&Shrink, &key, public, None)?;
     let layout = blank.required_layout(Policy::BRIDGE_N22.row_log());
-    assert_eq!(layout.used_rows(), 50_286);
-    assert_eq!(layout.memory * 16, 28_320);
+    assert_eq!(layout.used_rows(), 48_686);
+    assert_eq!(layout.memory * 16, 27_296);
     let machine = complete(Policy::BRIDGE_N22, blank)?;
     let adapter = Key {
         policy: Policy::BRIDGE_N22,
@@ -68,15 +68,15 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
         chain.map(encode),
         [
-            hex!("9f5d45142ec34a3203203d77649c4cb3e3583c0f60433fbb6a40fdf1306cfdfb"),
-            hex!("c33e5b6336c7a5548961d011d4daa3064bb3217bab86321d7f50528af5bcae79"),
-            hex!("bdd80def72593bcffc2aca9175a3d2a1fb81b5c7ea229cb6189a824d523219c4"),
+            hex!("5a35174f5385baf855651049c49d3df4ab6dfdaf90aca4fb42cbea435d95be0c"),
+            hex!("a2267a6b6b132955c04a4ecbf8edb6760cc39f804f908ed07dc3ba84c998b9f0"),
+            hex!("37c74d9f4b87334bfc50433fd5245acd6b2d4ba49838955c269d176a3c52d04b"),
         ]
     );
     assert_eq!(chain_vkey(&chain, &public.program_vkey), outer.program_vkey);
     assert_eq!(
         outer.program_vkey,
-        hex!("bf0e404799911e6e36f9a1d06c97e1e103ed7be2aa09fb75bfbd82fb4c360bf2")
+        hex!("8e3a6df83e92611327cbd49ea20eac041a9bb1ac3c723177d9d5b8b9a1eb3ebd")
     );
     // Compare every input used by the Osaka runner with the Rust derivation.
     let fixture: serde_json::Value = serde_json::from_str(include_str!("../fixtures/sp1.json"))?;
@@ -94,7 +94,7 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
     );
     vmless::verify_core(outer, include_bytes!("../fixtures/sp1.n19"))?;
     let proof = include_bytes!("../fixtures/sp1.bin");
-    assert_eq!(proof.len(), 39_072);
+    assert_eq!(proof.len(), 38_976);
     vmless::verify(outer, proof)?;
     for zkvm_id in [ZkVmId::Zisk, ZkVmId::LeanVm] {
         let wrong = PublicInputs { zkvm_id, ..public };

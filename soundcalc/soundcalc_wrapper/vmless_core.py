@@ -9,22 +9,22 @@ from .field import GOLDILOCKS3
 from .profiles import LIMIT
 
 # Inputs to the arithmetic and hash schedule, counted with repetitions.
-DRAWS = (29, 23, 20)
+DRAWS = (30, 24, 21)
 LEVELS = (12, 11, 10)
-PATHS = sum(n * (2 if i == 0 else 1) * (h + (2 if i == 0 else 4))
+PATHS = sum(n * (2 if i == 0 else 1) * (h + (1 if i == 0 else 4))
             for i, (n, h) in enumerate(zip(DRAWS, LEVELS, strict=True)))
-TRANSCRIPT = 200
+TRANSCRIPT = 202
 FOLDS = sum(DRAWS) + 1  # also the two-block I-5 leaf
 DIGITS = sum(DRAWS) + 3
-EQUALITY = 128
+EQUALITY = 133
 CIRCUIT = (
     ("tape pairs", TRANSCRIPT // 2),
     ("fold inputs", FOLDS),
     ("index pairs", DIGITS),
     ("power inputs", EQUALITY),
-    ("dot", 481),
+    ("dot", 494),
     ("seventh", 38),
-    ("multiply-add", 484),
+    ("multiply-add", 447),
     ("public", 1),
     ("constants", 16),
     ("I-5", 1),
@@ -116,7 +116,7 @@ def outer_terms():
 
 def compose():
     if (IMAGE % 12 or WIRED * 16 >= 1 << 15 or CORE_ROWS > 8192
-            or ROWS > 2048 or DEGREE > 350 or MAX_PROOF >= 40000):
+            or ROWS > 2048 or DEGREE > 350 or MAX_PROOF > 39424):
         raise ValueError("trace, batching or wire budget exceeded")
     layers = track2.prefix()
     layers["fixed circuit n19"] = sum(core_terms().values())
@@ -130,8 +130,8 @@ def compose():
         raise ValueError("Stage B n17 below 128 bits")
     layers["Stage B n17"] = outer
     union = sum(layers.values())
-    if 2 * union**2 > LIMIT**2:
-        raise ValueError("wrapper below 128.5 bits")
+    if 2 * union > LIMIT:
+        raise ValueError("wrapper below 129 bits")
     return layers
 
 

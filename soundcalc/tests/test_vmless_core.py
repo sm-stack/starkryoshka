@@ -12,12 +12,12 @@ from soundcalc_wrapper.profiles import LIMIT
 
 
 def test_fixed_layout():
-    assert (fixed.PATHS, fixed.HASH, fixed.WIRED) == (1437, 487, 1397)
+    assert (fixed.PATHS, fixed.HASH, fixed.WIRED) == (1434, 483, 1385)
     assert [lo for _, lo, _ in fixed.offsets()] == [
-        0, 6381, 6527, 6602, 6730, 6830, 6903, 6978,
-        7106, 7587, 7625, 8109, 8110, 8126,
+        0, 6366, 6518, 6596, 6729, 6830, 6906, 6984,
+        7117, 7611, 7649, 8096, 8097, 8113,
     ]
-    assert (fixed.CORE_ROWS, fixed.ROWS) == (8127, 2046)
+    assert (fixed.CORE_ROWS, fixed.ROWS) == (8114, 2046)
     assert (fixed.POWERS, fixed.COPY_COUNT, fixed.DEGREE) == (321, 223, 320)
     assert (fixed.MERKLE, fixed.OUTER_TRANSCRIPT, fixed.CONSTRAINTS) == (498, 175, 200)
     assert (fixed.PUBLIC, fixed.CLOSING_BYTES, fixed.MAX_PROOF) == (5008, 336, 39424)
@@ -35,17 +35,17 @@ def test_five_layers():
         assert terms["final sumcheck"] == Fraction(14, GOLDILOCKS3.F)
     assert all(error <= LIMIT / 8 for name, error in layers.items() if name != "Stage B n17")
     assert layers["Stage B n17"] <= LIMIT
-    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    assert 2 * sum(layers.values()) <= LIMIT
     assert round(-log2(layers["fixed circuit n19"]), 6) == 131.088369
     assert round(-log2(layers["Stage B n17"]), 6) == 129.696427
-    assert round(-log2(sum(layers.values())), 6) == 129.060676
+    assert round(-log2(sum(layers.values())), 6) == 129.079813
     execution = sum(track2.execution_terms().values())
     assert round(-log2(execution), 6) == 119.397250
-    assert round(-log2(execution + sum(layers.values())), 6) == 119.395472
+    assert round(-log2(execution + sum(layers.values())), 6) == 119.395495
 
 
 @pytest.mark.parametrize("name, value", [
-    ("ROWS", 2049), ("CORE_ROWS", 8193), ("DEGREE", 351), ("MAX_PROOF", 40000),
+    ("ROWS", 2049), ("CORE_ROWS", 8193), ("DEGREE", 351), ("MAX_PROOF", 39425),
 ])
 def test_limits(monkeypatch, name, value):
     monkeypatch.setattr(fixed, name, value)
@@ -95,8 +95,11 @@ def test_release_measurements():
 ])
 def test_chain_layer_budget_even_when_union_passes(monkeypatch, name):
     layers = fixed.compose()
+    # Keep the union below 2^-129 while isolating a single layer.
+    layers["Stage B n17"] = LIMIT / 8
+    monkeypatch.setattr(fixed, "outer_terms", lambda: {"outer": layers["Stage B n17"]})
     layers[name] = LIMIT * Fraction(9, 64)
-    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    assert 2 * sum(layers.values()) <= LIMIT
     monkeypatch.setattr(track2, "prefix", lambda: dict(list(layers.items())[:3]))
     monkeypatch.setattr(fixed, "core_terms", lambda: {"core": layers["fixed circuit n19"]})
     with pytest.raises(ValueError, match=f"{name} below 131 bits"):
@@ -110,15 +113,15 @@ def test_stage_b_standalone_budget(monkeypatch):
 
 
 def test_exact_union_cutoff(monkeypatch):
-    # Straddle 1/sqrt(2) while satisfying every individual layer budget.
+    # Straddle 1/2 while satisfying every individual layer budget.
     layers = fixed.compose()
     del layers["Stage B n17"]
     chain = sum(layers.values())
-    below = LIMIT * Fraction(707106, 10**6)
-    above = LIMIT * Fraction(707107, 10**6)
-    assert 2 * below**2 < LIMIT**2 < 2 * above**2
+    below = LIMIT * Fraction(500000, 10**6)
+    above = LIMIT * Fraction(500001, 10**6)
+    assert 2 * below == LIMIT < 2 * above
     monkeypatch.setattr(fixed, "outer_terms", lambda: {"outer": below - chain})
     assert sum(fixed.compose().values()) == below
     monkeypatch.setattr(fixed, "outer_terms", lambda: {"outer": above - chain})
-    with pytest.raises(ValueError, match="wrapper below 128.5 bits"):
+    with pytest.raises(ValueError, match="wrapper below 129 bits"):
         fixed.compose()

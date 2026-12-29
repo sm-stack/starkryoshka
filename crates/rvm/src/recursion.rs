@@ -16,7 +16,7 @@ use starkryoshka_whir::WhirParams;
 
 use crate::{
     air::{Air, Arith, FOLD_LOG, PUBLIC_WORDS, Relation, Row, evaluate},
-    circuit::{Circuit, Finished, Opening, Round, Var, leaf_digest},
+    circuit::{Circuit, Finished, Opening, Round, Var, base_digest, leaf_digest},
     layout::{COL_LOG, COLS, DEGREE, INV, Layout, PAIRS, subgroup},
     proof::{AUX_OPENINGS, Key, MAIN_OPENINGS, Policy, RvmError, public_words},
 };
@@ -80,14 +80,21 @@ impl<'a> ProofReader<'a> {
         let mut nodes = BTreeMap::new();
         for &i in &indices {
             let leaf = if in_base {
-                let mut lanes = [Fp::ZERO; 24];
+                let mut lanes = [Fp::ZERO; 18];
                 lanes[..1 << FOLD_LOG].fill_with(|| self.base());
                 lanes.as_chunks().0.iter().map(|&c| Ef(c)).collect()
             } else {
                 self.fields(1 << FOLD_LOG)
             };
             if !self.blank {
-                nodes.insert(i, leaf_digest(&leaf));
+                nodes.insert(
+                    i,
+                    if in_base {
+                        base_digest(&leaf)
+                    } else {
+                        leaf_digest(&leaf)
+                    },
+                );
             }
             leaves.insert(i, leaf);
         }
@@ -128,7 +135,7 @@ impl<'a> ProofReader<'a> {
             .map(|&i| {
                 let leaf: Vec<Ef> = leaves.get(&i).cloned().unwrap_or_default();
                 Opening {
-                    blocks: leaf.len() / 4,
+                    blocks: if in_base { 1 } else { leaf.len() / 4 },
                     leaf,
                     path: path(i),
                 }

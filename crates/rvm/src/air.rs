@@ -18,7 +18,7 @@
 
 use crate::gadgets::{U, U2, full_key, partial_key, sbox, twiddle};
 use starkryoshka_field::{Ef, Fp, poseidon2_keys::DIAG_16};
-use starkryoshka_merkle::quaternary::{LEAF, NODE};
+use starkryoshka_merkle::quaternary::{LEAF, LEAF16, NODE};
 use starkryoshka_transcript::poseidon2::Digest;
 
 use crate::layout::{
@@ -627,6 +627,37 @@ fn rate<A: Arith>(
 ) {
     let (m, b, one) = (&row.main, &r.beta, a.one());
     let chain = s[sel::TO_CHAIN];
+    // A base opening reads two extra cells. Slots 0 and 1 have no
+    // ordinary users on a chain transition, including the last tape row.
+    // Their ordinary denominator here is gamma - 1 - beta^2 * value.
+    // Replace the value with the two remaining triples, removing the
+    // capacity tag and enforcing zero padding after the sixteenth lane.
+    let fresh = a.mul(chain, g.stop);
+    let base = a.mul(fresh, m[p2::NEXT_GENERATOR]);
+    let tag = a.base(LEAF16);
+    let tail = a.sub(row.next[15], tag);
+    let z = a.zero();
+    for (k, cell) in [[row.next[12], row.next[13], row.next[14]], [tail, z, z]]
+        .into_iter()
+        .enumerate()
+    {
+        let delta: [A::V; 3] = core::array::from_fn(|i| a.sub(m[3 * k + i], cell[i]));
+        let offset = a.base(small(4 + k));
+        let address = a.sum(&[offset, m[p2::READ]]);
+        let neg = a.base(Fp::MINUS_ONE);
+        let address = a.mul(neg, address);
+        let correction = a.dot(
+            &[
+                (b[1], address),
+                (b[2], delta[0]),
+                (b[3], delta[1]),
+                (b[4], delta[2]),
+            ],
+            z,
+        );
+        t.num[k] = a.sum(&[t.num[k], base]);
+        t.den[k] = a.fma(chain, correction, t.den[k]);
+    }
     let block = tape_block(a, g, l);
     let first = a.base(small(l.tape_in()));
     let address = a.sum(&[block, first]);
@@ -663,10 +694,12 @@ fn requests<A: Arith>(
     let four = a.base(small(4));
     let shift = a.base(Fp::COSET_SHIFT);
     let tag = a.base(small(3));
+    let base = s[sel::BASE + 1];
+    let sponge = a.sub(one, base);
     let begin = a.dot(
         &[
             (b[2], four),
-            (b[3], one),
+            (b[3], sponge),
             (b[4], m[3 * fold::INDEX_PORT]),
             (b[5], shift),
             (b[6], m[3 * fold::GENERATOR_PORT]),
@@ -703,7 +736,9 @@ fn requests<A: Arith>(
             ],
             end,
         );
+        // A stop starts the indicated leaf kind at this address.
         let start = a.sum(&[place, four]);
+        let start = a.fma(b[3], base, start);
         for (at, num, tuple) in [(at[0], on, begin), (at[1], off, end), (at[2], off, start)] {
             t.num[at] = a.sum(&[t.num[at], num]);
             t.den[at] = a.fma(off, tuple, t.den[at]);
@@ -900,6 +935,7 @@ fn chains<A: Arith>(
         t.num[LINK + 1] = a.fma(chain, go, t.num[LINK + 1]);
         t.den[LINK + 1] = a.fma(off, state, t.den[LINK + 1]);
         let start = a.sum(&[place, four]);
+        let start = a.fma(b[3], m[p2::NEXT_GENERATOR], start);
         t.num[LINK + 3] = a.fma(chain, g.stop, t.num[LINK + 3]);
         t.den[LINK + 3] = a.fma(off, start, t.den[LINK + 3]);
     }
@@ -1073,6 +1109,10 @@ impl<A: Arith> Chips<'_, A> {
         self.a
             .dot(&[(at(22), x), (at(38), z), (at(54), carry)], partial)
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "third permutation row, including the outgoing chain transition"
+    )]
     fn third(
         &mut self,
         w: &[A::V; 16],
@@ -1104,7 +1144,13 @@ impl<A: Arith> Chips<'_, A> {
         let starts = self.a.sum(&[start, turn]);
         let kept = self.a.fma(chain, absorb, sponge);
         let kept = self.a.fma(minus, kept, starts);
+        // On a chain start the outgoing generator slot holds the
+        // authenticated leaf kind. Full-width starts carry four payload
+        // lanes here. Their packet checks the tagged input instead.
         let fresh = self.a.mul(chain, g.stop);
+        let base = self.a.mul(fresh, m[p2::NEXT_GENERATOR]);
+        let known = self.a.sub(known, base);
+        let fresh = self.a.sub(fresh, base);
         let capacity = self.a.dot(&[(known, lanes[3]), (kept, capacity)], zero);
         let capacity = self.a.linear(
             [
@@ -1153,7 +1199,7 @@ impl<A: Arith> Chips<'_, A> {
         let high = factor(self.a, bits[1], square);
         let point = self.a.mul(point, high);
         let point = self.a.mul(point, m[p2::POINT]);
-        let generator = self.a.dot(&[(absorb, g1), (node, fourth)], zero);
+        let generator = self.a.dot(&[(absorb, g1), (node, fourth)], base);
         let not_leaf = self.a.sub(one, m[p2::IN_LEAF]);
         let moved = self.a.sub(m[p2::READ], m[p2::ADDRESS]);
         let flag = |a: &mut A, f| {

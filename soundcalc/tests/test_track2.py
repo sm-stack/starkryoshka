@@ -34,12 +34,12 @@ def test_exact_five_layers(capsys):
     layers = vmless_core.compose()
     link = sum(track2.link_terms().values())
     assert next(iter(layers.values())) == link
-    assert -log2(sum(layers.values())) == pytest.approx(129.060676, abs=1e-6)
-    assert 2 * sum(layers.values())**2 <= LIMIT**2
+    assert -log2(sum(layers.values())) == pytest.approx(129.079813, abs=1e-6)
+    assert 2 * sum(layers.values()) <= LIMIT
     track2.report()
     report = capsys.readouterr().out
     assert all(name in report for name in layers)
-    assert "133.879" in report and "129.061" in report
+    assert "133.879" in report and "129.080" in report
 
 
 def test_execution_is_separate(capsys, monkeypatch):

@@ -9,8 +9,8 @@ from soundcalc_wrapper import rvm
 @pytest.mark.parametrize(
     ("spec", "transcript", "merkle"),
     [
-        (rvm.BRIDGE_N22, 202, 2798),
-        (rvm.SHRINK_N20, 199, 1437),
+        (rvm.BRIDGE_N22, 202, 2678),
+        (rvm.SHRINK_N20, 201, 1434),
         (rvm.CORE_SHRINK_N19, 321, 784),
     ],
 )
@@ -27,8 +27,8 @@ def test_bridge_and_shrink_schedules():
     assert bridge.grinding_bits_queries == [18] * 4
     shrink = rvm.SHRINK_N20.profile
     assert (shrink.log_degree, shrink.log_inv_rate, shrink.explicit_m) == (20, 8, 6)
-    assert shrink.num_queries == [29, 23, 20]
-    assert shrink.grinding_bits_queries == [24, 22, 20]
+    assert shrink.num_queries == [30, 24, 21]
+    assert shrink.grinding_bits_queries == [20, 18, 16]
 
 
 def test_the_lookup_argument_is_charged_in_one_tree_machines_only():

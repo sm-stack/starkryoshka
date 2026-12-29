@@ -49,8 +49,8 @@ def compose():
     for name, error in layers.items():
         if error > (LIMIT if name == "Stage B n17" else LIMIT / 8):
             raise ValueError(f"{name} outside I-4 layer budget")
-    if 2 * sum(layers.values()) ** 2 > LIMIT**2:
-        raise ValueError("wrapper below 128.5 bits")
+    if 2 * sum(layers.values()) > LIMIT:
+        raise ValueError("wrapper below 129 bits")
     return layers
 
 

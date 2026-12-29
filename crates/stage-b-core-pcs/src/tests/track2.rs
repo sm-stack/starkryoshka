@@ -22,9 +22,9 @@ type Result<T = ()> = core::result::Result<T, Box<dyn std::error::Error>>;
 
 // Independent registration anchors. A proof and a matching replacement
 // .key file must never change the statement this replay qualifies.
-const CASE_A_VK: &str = "e5daba087b69d33d96cee81ca43fb26fa88397b6d07145f83d83963a6bef48f3";
+const CASE_A_VK: &str = "61f1d11c2d89241ed5298e69e9362815ef7635db7583c818a4016d6de0781391";
 const CASE_A_PVH: &str = "1f361583026c54ed31c33c355b5ad703fff5d50c6381a5bb0a2cd4b3cd807206";
-const CASE_A_WIRING: &str = "1d35abd306869a6f9fb68b61e0975d2cede809973aed6309251ee9750f5bfc77";
+const CASE_A_WIRING: &str = "ee247fff3846350a9e47b388fbff1fbac9126164bd74bfbdf9e3e5d2e67e0ee5";
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
@@ -90,7 +90,7 @@ fn pipeline(dir: &Path, regenerate: bool) -> Result {
             );
             assert_eq!(
                 (layout.used_rows(), layout.memory * PORTS),
-                (48_879, 25_024)
+                (47_279, 24_000)
             );
             assert!(layout.is_valid() && layout.memory * PORTS <= MAX_CELLS);
         }

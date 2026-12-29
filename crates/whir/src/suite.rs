@@ -261,21 +261,57 @@ impl Backend for StageA {
         _: Option<&[Self::Digest]>,
     ) -> Result<()> {
         let mut leaves = [Self::Digest::default(); super::MAX_Q];
-        let mut values = [Ef::ZERO; super::MAX_BLOCK];
-        for ((dst, &index), &bytes) in leaves.iter_mut().zip(indices).zip(opened) {
-            let mut r = Reader(bytes);
-            if matches!(tree.id, 0 | SETUP) {
-                let mut base = [Fp::ZERO; super::MAX_BLOCK];
+        // Keep the two initial oracles in base representation. In
+        // particular a width-16 row is one full compression, while the
+        // same logical width in later rounds takes four sponge blocks.
+        if indices.len() != opened.len()
+            || indices.len() > leaves.len()
+            || tree.width > super::MAX_BLOCK
+        {
+            return Err(Error::Params);
+        }
+        if matches!(tree.id, 0 | SETUP) {
+            let mut done = 0;
+            if tree.width == 16 {
+                let mut group = [[Fp::ZERO; 16]; 4];
+                for ((ids, payloads), hashes) in indices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(opened.as_chunks::<4>().0)
+                    .zip(leaves.as_chunks_mut::<4>().0)
+                {
+                    for (row, bytes) in group.iter_mut().zip(payloads) {
+                        let mut r = Reader(bytes);
+                        for x in row {
+                            *x = r.base()?;
+                        }
+                    }
+                    *hashes = quaternary::leaf_x4(*ids, group.each_ref().map(<[_; 16]>::as_slice))?;
+                }
+                done = indices.len() / 4 * 4;
+            }
+            let mut base = [Fp::ZERO; super::MAX_BLOCK];
+            for ((dst, &index), &bytes) in leaves[done..]
+                .iter_mut()
+                .zip(&indices[done..])
+                .zip(&opened[done..])
+            {
+                let mut r = Reader(bytes);
                 for x in &mut base[..tree.width] {
                     *x = r.base()?;
                 }
                 *dst = quaternary::leaf(index, &base[..tree.width])?;
-                continue;
             }
-            for x in &mut values[..tree.width] {
-                *x = r.field()?;
+        } else {
+            let mut values = [Ef::ZERO; super::MAX_BLOCK];
+            for ((dst, &index), &bytes) in leaves.iter_mut().zip(indices).zip(opened) {
+                let mut r = Reader(bytes);
+                for x in &mut values[..tree.width] {
+                    *x = r.field()?;
+                }
+                *dst = quaternary::leaf(index, &values[..tree.width])?;
             }
-            *dst = quaternary::leaf(index, &values[..tree.width])?;
         }
         let mut count = 0;
         let mut children = indices.len();

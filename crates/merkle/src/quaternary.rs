@@ -31,10 +31,13 @@ pub const LEAF: Digest = [
     Fp::ZERO,
     Fp::ZERO,
 ];
+/// Added to lane 15 of a full, sixteen-element base leaf.
+pub const LEAF16: Fp = Fp::from_u64(0x4c45_4146_0000_0002);
 /// Added to the last lane of an internal node.
 pub const NODE: Fp = Fp::from_u64(0x4e4f_4445_0000_0001);
 
-/// Hash a field payload with an overwrite sponge, twelve lanes per block.
+/// Compress a full 16-lane base leaf once. Other payloads use an
+/// overwrite sponge with twelve lanes per block.
 /// The digest adds the first four lanes of the last block to the output, as
 /// in [`node`]. The enclosing protocol fixes the payload length and height
 /// of every tree, and binds each root, so neither is hashed.
@@ -51,6 +54,16 @@ pub fn leaf<T: Element>(index: u64, values: &[T]) -> Result<Digest> {
         .len()
         .checked_mul(T::DEGREE)
         .ok_or(Error::FrameOverflow)?;
+    if T::DEGREE == 1 && lanes == 16 {
+        #[cfg(feature = "metrics")]
+        LEAVES.set(LEAVES.get().wrapping_add(1));
+        let mut state = core::array::from_fn(|i| values[i].coefficients()[0]);
+        state[15] += LEAF16;
+        Poseidon2::permute(&mut state);
+        return Ok(core::array::from_fn(|i| {
+            state[i] + values[i].coefficients()[0]
+        }));
+    }
     #[cfg(feature = "metrics")]
     LEAVES.set(LEAVES.get().wrapping_add(lanes.div_ceil(12) as u64));
     let mut s = [Fp::ZERO; 16];
@@ -81,6 +94,18 @@ pub fn leaf_x4<T: Element>(indices: [u64; 4], values: [&[T]; 4]) -> Result<[Dige
         return Err(Error::FrameOverflow);
     }
     let lanes = len.checked_mul(T::DEGREE).ok_or(Error::FrameOverflow)?;
+    if T::DEGREE == 1 && lanes == 16 {
+        #[cfg(feature = "metrics")]
+        LEAVES.set(LEAVES.get().wrapping_add(4));
+        let mut state = core::array::from_fn(|i| values.map(|v| v[i].coefficients()[0]));
+        for x in &mut state[15] {
+            *x += LEAF16;
+        }
+        Poseidon2::permute_x4(&mut state);
+        return Ok(core::array::from_fn(|l| {
+            core::array::from_fn(|i| state[i][l] + values[l][i].coefficients()[0])
+        }));
+    }
     let blocks = lanes.div_ceil(12);
     #[cfg(feature = "metrics")]
     LEAVES.set(LEAVES.get().wrapping_add((4 * blocks) as u64));
@@ -411,6 +436,21 @@ impl Poseidon2Merkle4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_base_leaf_matches_tagged_permutation() -> Result<()> {
+        let inputs: [[Fp; 16]; 4] =
+            core::array::from_fn(|l| core::array::from_fn(|i| Fp::from_u64((31 * l + i) as u64)));
+        let hashes = leaf_x4([0, 1, 2, 3], inputs.each_ref().map(<[_; 16]>::as_slice))?;
+        for (input, digest) in inputs.iter().zip(hashes) {
+            let mut state = *input;
+            state[15] += Fp::from_u64(0x4c45_4146_0000_0002);
+            Poseidon2::permute(&mut state);
+            assert_eq!(digest, core::array::from_fn(|j| state[j] + input[j]));
+            assert_eq!(digest, leaf(0, input)?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn compression_vector() {
         let children = core::array::from_fn(|i| {

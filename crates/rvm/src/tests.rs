@@ -59,7 +59,11 @@ fn statement() -> PublicInputs {
 
 /// A leaf below made-up siblings, and the root.
 fn opening(leaf: Vec<Ef>, index: u64, levels: usize) -> (Opening, Digest) {
-    let mut digest = leaf_digest(&leaf);
+    let mut digest = if leaf.len() == 6 {
+        crate::circuit::base_digest(&leaf)
+    } else {
+        leaf_digest(&leaf)
+    };
     let mut path = Vec::new();
     for d in 0..levels {
         let siblings: [Digest; 3] =
@@ -95,7 +99,7 @@ fn sample() -> Circuit {
     let index = c.index(draws[5], LEVELS);
     let position = c.get(index).0[0].as_u64();
     let base = |s: usize| -> Vec<Ef> {
-        let mut lanes = [Fp::ZERO; 24];
+        let mut lanes = [Fp::ZERO; 18];
         for (i, x) in lanes[..16].iter_mut().enumerate() {
             *x = small(s + 31 * i);
         }
@@ -603,7 +607,15 @@ impl Forge {
             * (one + bits[0] * (g - one))
             * (one + bits[1] * (g * g - one));
         self.set(row, p2::NEXT_POINT, point);
-        self.set(row, p2::NEXT_GENERATOR, a * g + n * g.pow(4));
+        // On non-Boolean test flags solve the same polynomial transition
+        // for the generator before continuing with this malformed row.
+        let next = (a + n)
+            .inv()
+            .map_or(self.get(row, p2::NEXT_GENERATOR), |inv| {
+                (a * g + n * g.pow(4)) * inv
+            });
+        self.set(row, p2::NEXT_GENERATOR, next);
+        let full = (one - a - n) * next;
         if n != Fp::ZERO {
             let both = bits[0] * bits[1];
             let weights = [
@@ -623,9 +635,9 @@ impl Forge {
                 self.set(row + 1, 4 * at + i, rest * some(weights[at].inv()));
             }
         }
-        if let Some(known) = (one - n).inv() {
+        if let Some(known) = (one - n - full).inv() {
             for i in 0..4 {
-                let v = a * self.get(row, p2::OUT + 12 + i) + (one - a - n) * LEAF[i];
+                let v = a * self.get(row, p2::OUT + 12 + i) + (one - a - n - full) * LEAF[i];
                 self.set(row + 1, 12 + i, v * known);
             }
         }
@@ -758,7 +770,20 @@ fn on_bus(t: &Trace, row: usize) -> Vec<usize> {
                     .any(|&i| s[i] != Ef::ZERO)
                     && !node
             };
-            (0..if reads { 12 } else { 0 }).collect()
+            let width = if reads {
+                let flag = |col| t.main[slot(row - 1, col, l.row_log)] != Fp::ZERO;
+                if selectors_at_row(l, row - 1)[sel::TO_CHAIN] != Ef::ZERO
+                    && !flag(p2::ABSORB)
+                    && flag(p2::NEXT_GENERATOR)
+                {
+                    16
+                } else {
+                    12
+                }
+            } else {
+                0
+            };
+            (0..width).collect()
         }
         "third" => {
             let mut out = vec![];
@@ -776,9 +801,9 @@ fn on_bus(t: &Trace, row: usize) -> Vec<usize> {
                 out.extend([p2::ABSORB, p2::NODE]);
             }
             if on(sel::TO_CHAIN) {
-                out.push(p2::READ);
+                out.extend([p2::READ, p2::NEXT_GENERATOR]);
                 if set(p2::ABSORB) || set(p2::NODE) {
-                    out.extend([p2::NEXT_POINT, p2::NEXT_GENERATOR]);
+                    out.push(p2::NEXT_POINT);
                 }
                 if set(p2::NODE) {
                     out.extend([p2::BITS, p2::BITS + 1]);
@@ -883,7 +908,10 @@ fn forgeries(t: &Trace) -> Vec<(Forge, Vec<usize>)> {
     let flag = |c: usize| move |f: &Forge, r: usize| f.get(r, c) == Fp::ONE;
     let leaf = find(&flag(p2::ABSORB));
     let inner = find(&flag(p2::NODE));
-    let stop = find(&|f, r| f.get(r, p2::ABSORB) + f.get(r, p2::NODE) == Fp::ZERO);
+    let stop = find(&|f, r| {
+        f.get(r, p2::ABSORB) + f.get(r, p2::NODE) == Fp::ZERO
+            && f.get(r, p2::NEXT_GENERATOR) == Fp::ZERO
+    });
     let window = |r: usize| [r, r + 1, r + 2, r + 3];
     // Capacity after the idle permutation, in the program hash, at its end,
     // in the transcript, in a leaf and at the start of a leaf. The digest in
@@ -1084,9 +1112,9 @@ fn every_constraint_is_necessary() {
     scan(&t, &probe, |_, _, violated, _| add(violated));
     let forged: Vec<_> = forgeries(&t)
         .par_iter()
-        .map(|(f, rows)| (probe.effect(&f.0, rows).0, rows[0]))
+        .map(|(f, rows)| probe.effect(&f.0, rows).0)
         .collect();
-    for (violated, _) in &forged {
+    for violated in &forged {
         add(violated);
     }
     // The program digest of the key.
@@ -1096,13 +1124,10 @@ fn every_constraint_is_necessary() {
         other.program[lane] += Fp::ONE;
         add(&Probe::new(&other).effect(&t, &[row]).0);
     }
-    // A permutation cannot be both a leaf block and a node. That is also
-    // rejected through its capacity, up to a preimage.
-    let both = ("third", 42);
-    let forged = forged.iter().filter(|f| f.0.contains(&both));
-    assert!(forged.count() > 0);
-    let left: Vec<_> = all.difference(&alone).collect();
-    assert_eq!(left, [&both]);
+    // The full-width transition lets the test isolate even the
+    // constraint that forbids a simultaneous absorption and node.
+    assert!(alone.contains(&("third", 42)));
+    assert_eq!(all, alone);
     assert_eq!(all.len(), 303);
 }
 
@@ -1283,7 +1308,7 @@ fn only_the_proof_is_free() {
     assert_eq!(free(l.tape_in(), l.tape_out() - 4), messages);
     // Leaves, reciprocals for the public words, and the zeros after the eight
     // compressed cells, which are not hashed.
-    let leaves = 16 * c.folds[0].len() + 16 * (c.folds[1].len() - 1);
+    let leaves = 12 * c.folds[0].len() + 16 * (c.folds[1].len() - 1);
     let used = l.heap() + c.heap_len();
     let compressed = 8;
     assert_eq!(free(l.heap(), used), leaves + PUBLIC_WORDS + compressed);
@@ -1434,7 +1459,7 @@ fn transcript_cost_is_exact() {
     // `soundcalc/tests/test_rvm.py` pins the same counts.
     for (policy, count) in [
         (Policy::BRIDGE_N22, 202),
-        (Policy::SHRINK_N20, 199),
+        (Policy::SHRINK_N20, 201),
         (Policy::CORE_SHRINK_N19, 321),
     ] {
         assert_eq!(transcript_permutations(policy), count);
@@ -1474,9 +1499,9 @@ fn core_shrink_machine_is_fixed() {
     // Occupied rows, before the padding of the first.
     let mut blank = ProofReader::blank();
     let (_, circuit) = ok(shrink(&adapter_key(), statement(), &mut blank));
-    assert_eq!(some(circuit.finish(14)).layout.used_rows(), 13_398);
-    assert_eq!(Layout::SHRINK_N20.used_rows(), 16_373);
-    assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 8_083);
+    assert_eq!(some(circuit.finish(14)).layout.used_rows(), 13_036);
+    assert_eq!(Layout::SHRINK_N20.used_rows(), 16_013);
+    assert_eq!(Key::CORE_SHRINK.layout.used_rows(), 8_146);
 }
 
 /// Machine regression vectors: the digests of
@@ -1498,15 +1523,15 @@ fn freeze_manifest_v1() {
     };
     assert_eq!(
         hex(encode(ok(shrink.description()))),
-        "685989866a90c52ec8c3b4f80756d68b1b066dc292327c646209118b2fcbca2d"
+        "b1ccdf07af1373d6b5d37b87b0156fd600a6188f53ee83dacb601a8ab3a0a560"
     );
     assert_eq!(
         hex(encode(key.program)),
-        "e9c5b0b735764689dae23d8cb1e60a6205c88665577221fcee1406c8b8ce1361"
+        "c3fcc7d05fd0d53c169ad17a2989e1c6597057ca78d4f5e730a05bfcba80c8e4"
     );
     assert_eq!(
         hex(encode(ok(key.description()))),
-        "6c5d0b08e4ee3fd7a3f12e970d8848ceb111c053af7187ea8ac6ff70ddb80a74"
+        "bfc42d004de95aa93a064a59bbc6b3613501a8101c9707eb1f1d43b772eb2e6e"
     );
 }
 

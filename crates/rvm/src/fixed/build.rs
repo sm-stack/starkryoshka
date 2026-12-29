@@ -72,11 +72,18 @@ impl Builder {
             } else if !link.first {
                 self.set(r, 60, Fp::ONE);
             }
+            if link.base {
+                self.set(r, 59, Fp::ONE);
+            }
             if !link.first {
                 self.set(r, 58, link.point);
                 self.set(r, 59, link.generator);
             }
-            self.set(r + 3, 54, Fp::from_u64(u64::from(link.node.is_none())));
+            self.set(
+                r + 3,
+                54,
+                Fp::from_u64(u64::from(link.node.is_none() && !link.base)),
+            );
             self.set(r + 3, 55, link.index);
             self.set(r + 3, 56, link.point);
             self.set(r + 3, 57, link.generator);
@@ -86,12 +93,12 @@ impl Builder {
     fn queries(&mut self, c: &Circuit) -> Result<()> {
         for (j, f) in c.folds.iter().flatten().enumerate() {
             let r = FOLDS + 2 * j;
-            let base = j < 29;
+            let base = j < 30;
             for k in 0..if base { 12 } else { 16 } {
                 let (leaf, pos) = if base { (k / 6, k % 6) } else { (0, k) };
                 let a = f.leaves[leaf].ok_or(RvmError::Statement)?.at(pos);
                 self.ef(r, k, c.get(a));
-                if j == 72 && k < 8 {
+                if j == 75 && k < 8 {
                     self.wire(c, STEP, k, a);
                 }
             }
@@ -230,11 +237,23 @@ impl Builder {
 }
 
 fn lower(mut c: Circuit) -> Result<(Vec<Fp>, Digest)> {
+    // Pure zero copies (including transcript padding) need no arithmetic
+    // gate here. Bind every occurrence directly to the permanent zero
+    // cycle. Only compiler identities participate, never witness values.
+    let mut zeros = alloc::collections::BTreeSet::new();
+    c.gates.retain(|&[x, y, z, out]| {
+        if [x, y, z] == [Var::ZERO, Var::ONE, Var::ZERO] {
+            zeros.insert(out);
+            false
+        } else {
+            true
+        }
+    });
     // A final empty block exposes the last draw on the preceding row.
     if c.blocks.len() + 1 != CHAIN - TAPE
         || c.chain.len() != FOLDS / 3 - CHAIN
-        || c.folds[0].len() != 29
-        || c.folds[1].len() != 44
+        || c.folds[0].len() != 30
+        || c.folds[1].len() != 46
         || c.digits.len() != POWERS - DIGITS
         || c.equality.len() != FIRST - POWERS
         || c.dots.len().div_ceil(2) != SBOX - DOT
@@ -244,6 +263,9 @@ fn lower(mut c: Circuit) -> Result<(Vec<Fp>, Digest)> {
     {
         return Err(RvmError::Statement);
     }
+    // Group digit rows by width so all index and work checks are
+    // contiguous. Wiring keeps every digit linked to its original draw.
+    c.digits.sort_by_key(|d| core::cmp::Reverse(d.width));
     c.absorb(&[Ef::ZERO; 4]);
     let mut b = Builder {
         values: vec![Fp::ZERO; 64 * ROWS],
@@ -252,6 +274,11 @@ fn lower(mut c: Circuit) -> Result<(Vec<Fp>, Digest)> {
     b.hashes(&c);
     b.queries(&c)?;
     b.arithmetic(&c);
+    for id in zeros {
+        if let Some(slots) = b.cycles.remove(&id) {
+            b.cycles.entry(Var::ZERO).or_default().extend(slots);
+        }
+    }
     let digest = b.image();
     Ok((b.values, digest))
 }
@@ -477,7 +504,7 @@ mod tests {
                 ];
                 let (table, digest) = lower(c)?;
                 assert_eq!(digest, IMAGE);
-                assert_eq!((USED, ROWS, table.len()), (8127, 8192, 1 << 19));
+                assert_eq!((USED, ROWS, table.len()), (8114, 8192, 1 << 19));
                 // Compare the actual cycle successors independently of the
                 // digest. The public row still carries the guest's own words.
                 let wiring: Vec<_> = (FIRST..USED)

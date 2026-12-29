@@ -77,8 +77,8 @@ SHRINK_N20 = RvmLayerSpec(
         explicit_m=6,
         folding_factors=[4, 4, 4],
         domain_shrink=[2, 2, 1],
-        num_queries=[29, 23, 20],
-        grinding_bits_queries=[24, 22, 20],
+        num_queries=[30, 24, 21],
+        grinding_bits_queries=[20, 18, 16],
         hash_size_bits=256,
         insecure_test_only=False,
     ),
@@ -158,7 +158,8 @@ def merkle_permutations(spec: RvmLayerSpec) -> int:
         if (dom - k) % 2 != 0:
             raise ValueError("4-ary algebraic Merkle height must be even")
         lanes, trees = ((1 << k), spec.trees_r0) if i == 0 else (3 << k, 1)
-        total += trees * q * (-(-lanes // 12) + (dom - k) // 2)
+        leaf = 1 if i == 0 and lanes == 16 else -(-lanes // 12)
+        total += trees * q * (leaf + (dom - k) // 2)
         dom -= sh
     return total
 

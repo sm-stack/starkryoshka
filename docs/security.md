@@ -10,9 +10,9 @@ upstream proof system and its public statement meet its security policy.
 |---|---:|---|
 | Production | Generic adapter test | Synthetic statement |
 | Counter | Generic adapter test | Counter relation |
-| leanVM Case A | 129.060676 | 119.397250 bits under the conditional execution model |
-| ZisK | 129.092076 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
-| SP1 v2 | 129.064923 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
+| leanVM Case A | 129.079813 | 119.397250 bits under the conditional execution model |
+| ZisK | 129.111637 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
+| SP1 v2 | 129.084117 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
 
 Production and Counter exercise depth-two registration and verification.
 Neither establishes a guest execution guarantee. The dedicated rows
@@ -32,7 +32,7 @@ The test suite compares the fractions with the local Lean
 | AIR | 134.003949 | SP1 v2 |
 | AIR | 135.228060 | ZisK |
 | Bridge n22 | 133.895491 | All three dedicated routes |
-| Shrink n20 | 133.680796 | All three dedicated routes |
+| Shrink n20 | 134.245822 | All three dedicated routes |
 | Fixed n19 | 131.088369 | Shared |
 | Stage B n17 | 129.696427 | Shared |
 
@@ -41,12 +41,12 @@ Every layer below Stage B must have ε ≤ 2⁻¹³¹. Stage B separately
 requires ε ≤ 2⁻¹²⁸. Admission requires
 
 ```text
-2 × (sum of layer errors)² ≤ (2⁻¹²⁸)²
+2 × sum of layer errors ≤ 2⁻¹²⁸
 ```
 
-This tests 128.5 bits before rounding. The released schedules also pass
-the stronger exact test `2 × sum of layer errors < 2⁻¹²⁸` in soundcalc
-and Lean's `sharp` theorem, giving over 129 interactive bits per route.
+Both soundcalc and Lean's `i4` theorem enforce the 129-bit threshold
+before rounding. The `sharp` theorem also proves strict inequality at
+the three pinned schedules.
 These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
 No independence between layer failures is required. WHIR uses explicit
@@ -60,13 +60,20 @@ from tagged Keccak output. A proof of the interactive game alone gives
 no concrete quantum random-oracle reduction for these implementations.
 The wrapper uses hashes and field arithmetic without a setup ceremony.
 
+The width-16 base-leaf compression uses a distinct additive tag in
+lane 15 and feed-forward on lanes 0–3. The verifier fixes the payload
+type and tree height for every commitment. This framing is part of
+the binding assumption. An additive tag in a full-width payload alone
+does not establish disjoint domains. Deployments must pin the new
+keys, image and reduction together.
+
 ### Inner execution
 
 - **Case A** uses leanVM `521e2b2`. The execution estimate assumes
   the upstream non-PCS degree envelope and binary additive-domain model
   with explicit m = 4. Query counts are 56, 32, 23 and 18 with 17 work
   bits per level. Adding the modeled execution error to the wrapper
-  error gives 119.395472 bits. The separate bytecode opening already
+  error gives 119.395495 bits. The separate bytecode opening already
   belongs to I-4.
 - **ZisK** uses the Poseidon2 release leaf. Conditional on agreement
   at most 13/48, the calculation charges 54 query positions, the
@@ -129,24 +136,26 @@ The following obligations remain outside S-28.
 The release [manifest](../tarn/stage-b-vmless/MANIFEST.json) has SHA-256
 
 ```text
-bbb0f3cb8b4620d48df176fe71200097c4399dfb4dee916ea2aea888dc8e07ff
+4f61b99e3b9acf174257428884b7c0d5d2b4356d2b55438bce4e32598ed68a48
 ```
 
 It pins Tarn revision `7dfdba89cf34b5ce9296c695442741264a1a5208`,
 the two packages' source and configuration inputs, Dispatch compiler
-settings and five deployed runtime identities. Those pins are unchanged
-from `5235f79`. The new `qualification` section binds the terminal proofs,
-chain data, statements and Lean budget inputs by SHA-256. It records
+settings and five deployed runtime identities. This freeze updates
+the fixed evaluator and the commitment to its image. The `qualification`
+section binds the proof fixtures, guest openings, chain data, statements
+and Lean schedule and budget inputs by SHA-256. It records
 the schedules, interactive bounds, timings and Osaka receipts separately
 from the compiler inputs. The registry is built separately. Its
 constructor checks the pinned code dependencies.
 
-Using the pinned compiler and cached release artifacts,
-`tarn verify -j 1 --opt-jobs 1` passed **554/554** modules. StageBVmless
-passed 450 and VmlessOpening passed 104. Each rejected both tampered artifacts.
-For each package, `tarn audit -j 1` replayed all modules with
-`leanchecker --fresh` and checked the satellite pin. The reduction
-(23,204 bytes) and opening (13,225 bytes) matched `Verified.code`.
+On the optimized build, `tarn verify -j 1 --opt-jobs 1` passed
+**555/555** modules. StageBVmless passed 451 and VmlessOpening passed
+104. Each rejected both tampered artifacts. For each package,
+`tarn audit -j 1` replayed all modules with `leanchecker --fresh` and
+checked the satellite and 27 library pins. The reduction (23,204 bytes)
+and opening (13,225 bytes) matched `Verified.code`. Their satellites
+use 22,536 and 9,585 bytes respectively. Dispatch uses 205 bytes.
 The generated theorems relate each runtime to its Tarn entry point for
 all calldata under the satellite code pin, using `propext` and `Quot.sound`.
 The result excludes Solidity, inter-contract composition and the

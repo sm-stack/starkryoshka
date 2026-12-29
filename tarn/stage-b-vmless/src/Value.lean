@@ -46,8 +46,8 @@ namespace Vmless.Value
 
 -- Fixed domain, layout and authenticated cycle image from rvm::fixed.
 table! key : Array Nat := #[
-  0x564d4c4553530001, 0x52564d5f46530002, 6381, 8127,
-  883173693514241127, 11868083485820119036, 3335008457774670811, 9234291907656758414]
+  0x564d4c4553530001, 0x52564d5f46530002, 6366, 8114,
+  12373207478520600421, 1781777138079407456, 1068165175526358873, 15279166033530694417]
 
 -- Descending order in delta. The independent copy group has zero value.
 @[internal] def claims (c : Array Nat) : Pure Nat := tarn_do

@@ -227,6 +227,11 @@ impl Builder {
         self.set(row, p2::READ, small(address));
         if read.is_some() {
             self.block(address);
+            if link.base {
+                self.reads[address + 4] += 1;
+                self.reads[address + 5] += 1;
+                self.set(row, p2::NEXT_GENERATOR, Fp::ONE);
+            }
         }
         if let Some(b) = link.node {
             self.set(row, p2::NODE, Fp::ONE);
@@ -242,7 +247,7 @@ impl Builder {
         let row = row + 3;
         let state = [
             small(address + 4),
-            small(usize::from(link.node.is_none())),
+            small(usize::from(link.node.is_none() && !link.base)),
             link.index,
             link.point,
             link.generator,

@@ -87,13 +87,13 @@ theorem composed (air : ℚ) (ha : admitted air)
     (ix : Rows 7 ≃ Fin width1) (pc : Strategy .core F I) (po : Strategy .outer F I)
     (g4 : Fin 72 → RootEvent Ω F 4) (g3 : Fin 9 → RootEvent Ω F 3)
     (logup : Fin 2 → RootEvent Ω F (18 * (40 * 8192)))
-    (failure : ℚ) (hn : 0 ≤ failure)
+    (failure : ℚ)
     (h : failure ≤ air + Pins.bridge + Pins.shrink + rate .core embed core ix pc +
       ((univ.filter (fun x => ∃ j, (g4 j).bad x)).card : ℚ) / Fintype.card Ω +
       ((univ.filter (fun x => ∃ j, (g3 j).bad x)).card : ℚ) / Fintype.card Ω +
       ((univ.filter (fun x => ∃ j, (logup j).bad x)).card : ℚ) / Fintype.card Ω +
       rate .outer embed outer ix po) :
-    failure ≤ union air ∧ 2 * failure ^ 2 ≤ limit ^ 2 := by
+    failure ≤ union air ∧ 2 * failure ≤ limit := by
   have bound : ∀ {n d}, ∀ ev : Fin n → RootEvent Ω F d,
       ((univ.filter (fun x => ∃ j, (ev j).bad x)).card : ℚ) / Fintype.card Ω ≤
         (n : ℚ) * d / extSize := by
@@ -118,7 +118,7 @@ theorem composed (air : ℚ) (ha : admitted air)
     simp only [div_eq_mul_inv] at h h4 h3 hl hcore
     linarith only [h, hcore, hout, h4, h3, hl]
   refine ⟨hu, le_trans ?_ ha.2.2.2.2.2⟩
-  exact mul_le_mul_of_nonneg_left (pow_le_pow_left₀ hn hu 2) (by norm_num)
+  exact mul_le_mul_of_nonneg_left hu (by norm_num)
 
 end BeepVmless
 

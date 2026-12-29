@@ -4,6 +4,9 @@ import BeepVmless.Domains
 /-!
 Instantiate both schedules. The domain sizes, code widths, agreements
 and list sizes are common to the two frozen Dual-LP certificates.
+The n20 WHIR input to composition uses m = 6, queries (30, 24, 21)
+and work (20, 18, 16). Its exact error is supplied in Pins.shrink.
+The two BEEP schedules below retain their original work factors.
 -/
 
 open Finset Beep BeepVmless.Params

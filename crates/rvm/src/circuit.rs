@@ -6,7 +6,7 @@
 use crate::gadgets::{U, U2, sbox};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_merkle::quaternary::{LEAF, NODE, node};
+use starkryoshka_merkle::quaternary::{LEAF, LEAF16, NODE, node};
 use starkryoshka_transcript::poseidon2::{Digest, Poseidon2};
 
 use crate::{
@@ -63,12 +63,20 @@ pub fn leaf_digest(cells: &[Ef]) -> Digest {
     starkryoshka_merkle::quaternary::leaf(0, cells).unwrap_or_default()
 }
 
+/// Six cells hold sixteen base values and two canonical zero lanes.
+pub(crate) fn base_digest(cells: &[Ef]) -> Digest {
+    let lanes: [Fp; 16] = core::array::from_fn(|i| cells[i / 3].0[i % 3]);
+    starkryoshka_merkle::quaternary::leaf(0, &lanes).unwrap_or_default()
+}
+
 /// One permutation of a Merkle chain.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Link {
     pub input: [Fp; 16],
     /// Whether this is the first permutation of its chain.
     pub first: bool,
+    /// A single full-width base leaf, with no sponge continuation.
+    pub base: bool,
     /// Whether this is a tree node, with the position of the child.
     pub node: Option<usize>,
     /// First cell of the absorbed block.
@@ -108,7 +116,7 @@ pub(crate) struct Digits {
 /// A Merkle opening of one leaf.
 #[derive(Clone, Debug)]
 pub struct Opening {
-    /// Cells of the leaf, padded to whole blocks.
+    /// Six cells for a base leaf, or whole four-cell sponge blocks.
     pub leaf: Vec<Ef>,
     /// Blocks of the leaf that are hashed.
     pub blocks: usize,
@@ -349,6 +357,7 @@ impl Circuit {
     fn chain(
         &mut self,
         leaf: Var,
+        base: bool,
         blocks: usize,
         path: &[[Digest; 3]],
         index: u64,
@@ -361,6 +370,7 @@ impl Circuit {
         let mut link = Link {
             input: state,
             first: true,
+            base,
             node: None,
             read: None,
             index: Fp::from_u64(rest),
@@ -372,6 +382,10 @@ impl Circuit {
             let read = leaf.at(4 * b);
             for i in 0..4 {
                 state[3 * i..3 * i + 3].copy_from_slice(&self.get(read.at(i)).0);
+            }
+            if base {
+                state[12..15].copy_from_slice(&self.get(read.at(4)).0);
+                state[15] = self.get(read.at(5)).0[0] + LEAF16;
             }
             (link.input, link.read, link.first) = (state, Some(read), b == 0);
             self.chain.push(link);
@@ -398,6 +412,7 @@ impl Circuit {
             self.chain.push(Link {
                 input: state,
                 first: false,
+                base: false,
                 node: Some(b),
                 read: None,
                 index: Fp::from_u64(rest),
@@ -422,7 +437,14 @@ impl Circuit {
             if let Some(o) = opening {
                 let leaf = self.witnesses(&o.leaf);
                 leaves[i] = Some(leaf);
-                chains[i] = self.chain(leaf, o.blocks, &o.path, position, generator);
+                chains[i] = self.chain(
+                    leaf,
+                    openings[1].is_some(),
+                    o.blocks,
+                    &o.path,
+                    position,
+                    generator,
+                );
             }
         }
         let batch = self.get(round.batch);
@@ -518,7 +540,9 @@ impl Circuit {
                 // Both chains of a base fold have the same length.
                 // Leave excess slots for the final dummy. Its zero leaf
                 // can span extra rate blocks without increasing tree depth.
-                let most = if chains == trees {
+                let most = if trees == 2 {
+                    1 + MAX_LEVELS
+                } else if chains == trees {
                     permutations
                 } else {
                     2 * (i + 1) + MAX_LEVELS
@@ -549,13 +573,21 @@ impl Circuit {
         let levels = (length - 1).min(MAX_LEVELS);
         // Only the fold prefix is read by the fold chip. All additional
         // blocks are private to this dummy and have consecutive addresses.
-        let cells = (if trees == 2 { 8 } else { 16 }).max(4 * (length - levels));
+        let cells = if trees == 2 {
+            6
+        } else {
+            16.max(4 * (length - levels))
+        };
         let opening = Opening {
             leaf: vec![Ef::ZERO; cells],
             blocks: length - levels,
             path: vec![[Digest::default(); 3]; levels],
         };
-        let mut digest = leaf_digest(&opening.leaf[..4 * opening.blocks]);
+        let mut digest = if trees == 2 {
+            base_digest(&opening.leaf)
+        } else {
+            leaf_digest(&opening.leaf[..4 * opening.blocks])
+        };
         for _ in 0..levels {
             let zero = Digest::default();
             digest = node([digest, zero, zero, zero]);

@@ -48,7 +48,7 @@ theorem sharp :
 
 def admitted (air : ℚ) : Prop :=
   air ≤ limit / 8 ∧ Pins.bridge ≤ limit / 8 ∧ Pins.shrink ≤ limit / 8 ∧
-  coreError ≤ limit / 8 ∧ outerError ≤ limit ∧ 2 * union air ^ 2 ≤ limit ^ 2
+  coreError ≤ limit / 8 ∧ outerError ≤ limit ∧ 2 * union air ≤ limit
 
 theorem i4 : admitted Pins.leanVM ∧ admitted Pins.zisk ∧ admitted Pins.sp1 := by
   unfold admitted union

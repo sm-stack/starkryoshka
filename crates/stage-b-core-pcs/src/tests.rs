@@ -130,23 +130,23 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
     use starkryoshka_transcript::poseidon2::decode;
     let programs: &[&[[u8; 32]]] = &[
         &[
-            hex!("2de1a5d4a240621636798f0cb74f601a65730b717786adec514ffc2c430f22f2"),
+            hex!("d675bcbeb7c5ebfa17a1ef13401b92c655d9467e1cd08196b12697e3dba7fcf7"),
             *include_bytes!("../../rvm/fixtures/shrink_n20.program"),
         ],
         &[
             hex!("636f756e74657201000000000000000200000000000000030000000000000004"),
-            hex!("291181d20a0a3793fcfa354e5f34df1726d30e8fcf2fe9585b62c6362da51097"),
+            hex!("34c19f2cda16324459e6f3642370e787075d46424f1cd8cebe485d9d1956ed9c"),
         ],
         &[
-            hex!("7b02d32ea1c0e042b13c5042ef09bc8e5244429ca32d0747531dcc98b35c4032"),
-            hex!("599b82f79a98f910e51d336ddb4615799e8ca7fe71d56e813f28ef64117efbd2"),
-            hex!("cb8605bea9466c96a04452bd09789ea8e459e08e7dac70cfc0b175f92ccf083b"),
+            hex!("62f7e6a28edaf00d9fa2f69ccd3941960feb62e1d71aecd8897c8c8ba06c63fc"),
+            hex!("e09655a134bd442d3e9ee8877cd700199f857a43e23841952af67cc7fe2c959b"),
+            hex!("b898f33788999a820b87dcdf002bd476a437f8384c9963c1e01cdee4f14cb9a3"),
         ],
     ];
     let keys = [
         hex!("0000000000000001000000000000000200000000000000030000000000000004"),
         [7; 32],
-        hex!("e5daba087b69d33d96cee81ca43fb26fa88397b6d07145f83d83963a6bef48f3"),
+        hex!("61f1d11c2d89241ed5298e69e9362815ef7635db7583c818a4016d6de0781391"),
     ];
     let statements = [
         include_bytes!("../fixtures/production.statement"),

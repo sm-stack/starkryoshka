@@ -43,11 +43,11 @@ def test_exact_threshold(monkeypatch):
     del layers["Stage B n17"]
     base = dict(layers)
     monkeypatch.setattr(track3.vmless_core, "compose", lambda: base)
-    for n in (707106, 707107):
+    for n in (499999, 500000, 500001):
         total = LIMIT * Fraction(n, 10**6)
         base["Stage B n17"] = total - sum(layers.values())
-        if 2 * total**2 > LIMIT**2:
-            with pytest.raises(ValueError, match="128.5"):
+        if 2 * total > LIMIT:
+            with pytest.raises(ValueError, match="129"):
                 track3.compose()
         else:
             assert sum(track3.compose().values()) == total

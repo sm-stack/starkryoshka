@@ -143,7 +143,7 @@ impl Policy {
         let (log_inv_rate, folds, shrink, queries, work): Schedule =
             match (self.production, self.row_log) {
                 (true, 13) => (8, &[5, 5], &[2, 1], &[29, 21], &[20, 20]),
-                (true, 14) => (8, &[4; 3], &[2, 2, 1], &[29, 23, 20], &[24, 22, 20]),
+                (true, 14) => (8, &[4; 3], &[2, 2, 1], &[30, 24, 21], &[20, 18, 16]),
                 (true, 16) => (4, &[4; 4], &[2, 2, 2, 1], &[60, 40, 30, 24], &[18; 4]),
                 // Quaternary trees need an even height, and the digit rows of
                 // a recursive verifier need eight levels.
@@ -196,24 +196,24 @@ impl Key {
         policy: Policy::CORE_SHRINK_N19,
         layout: Layout {
             row_log: 13,
-            hash: 472,
-            transcript: 200,
-            chain: 1439,
-            base_folds: 29,
-            ext_folds: 44,
-            digits: 75,
-            equality: 128,
-            dots: 481,
+            hash: 483,
+            transcript: 202,
+            chain: 1436,
+            base_folds: 30,
+            ext_folds: 46,
+            digits: 78,
+            equality: 133,
+            dots: 494,
             sboxes: 38,
-            gates: 484,
+            gates: 490,
             constants: 16,
             memory: 395,
         },
         program: [
-            Fp::from_u64(16_845_064_282_171_655_817),
-            Fp::from_u64(15_772_236_519_494_257_250),
-            Fp::from_u64(416_730_735_348_687_356),
-            Fp::from_u64(17_155_344_339_724_800_865),
+            Fp::from_u64(14_122_382_229_301_679_420),
+            Fp::from_u64(1_628_844_537_860_972_998),
+            Fp::from_u64(6_444_747_593_889_412_583),
+            Fp::from_u64(3_503_901_651_113_134_308),
         ],
     };
 }

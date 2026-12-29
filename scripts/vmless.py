@@ -172,12 +172,21 @@ def check_pins(expected, actual, label):
 
 
 def qualification_hashes():
-    paths = [SOUNDNESS / "BeepVmless" / name for name in ("Pins.lean", "Budget.lean")]
+    paths = [SOUNDNESS / "BeepVmless" / name for name in ("Pins.lean", "Budget.lean", "Schedules.lean")]
+    paths.append(SOUNDNESS / "BeepVmlessSoundness.lean")
     paths += [PROOFS / f"{name}.bin" for name in NAMES]
     paths += [BASE / f"{name}.statement" for name in NAMES]
     paths += [BASE / "case_a.json", BASE / "registry.json"]
-    paths += [ROOT / f"crates/{name}-verifier/fixtures/{name}.{ext}"
-              for name in ("zisk", "sp1") for ext in ("bin", "json")]
+    paths += [BASE / f"case_a.{ext}" for ext in ("key", "n26", "n22", "n20")]
+    for name, extra in (("zisk", "bridge.n22"), ("sp1", "n26")):
+        paths += [ROOT / f"crates/{name}-verifier/fixtures/{name}.{ext}"
+                  for ext in (extra, "n22", "n20", "n19", "bin", "json")]
+    paths += [ROOT / "crates/rvm/fixtures" / name for name in (
+        "adapter_n22.bin", "shrink_n20.bin", "shrink_n20.program",
+        "shrink_n20.statement", "core_n19.bin", "core_n19.statement",
+    )]
+    paths += [ROOT / f"crates/leanvm-verifier/fixtures/{name}.opening"
+              for name in ("case_a", "case_a_second")]
     return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(paths)}
 
@@ -249,7 +258,9 @@ def tarn(command, package):
     fast = command == "fast"
     if fast:
         command = "build"
-    args = [TARN / "target/release/tarn", command, "-j", "1"]
+    args = [TARN / "target/release/tarn", command]
+    if command != "check":
+        args += ["-j", "1"]
     if fast:
         args.append("--fast")
     if command in {"build", "verify"}:

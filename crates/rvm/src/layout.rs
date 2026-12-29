@@ -104,7 +104,7 @@ pub mod p2 {
     pub const READ: usize = 52;
     /// Third row, state of a chain: address after the last leaf block.
     pub const ADDRESS: usize = 53;
-    /// Third row, state of a chain: one while it hashes the leaf.
+    /// Third row, state of a chain: one while a leaf can absorb another block.
     pub const IN_LEAF: usize = 54;
     /// Third row, state of a chain: remaining index.
     pub const INDEX: usize = 55;
@@ -114,7 +114,7 @@ pub mod p2 {
     pub const GENERATOR: usize = 57;
     /// Third row: point passed on.
     pub const NEXT_POINT: usize = 58;
-    /// Third row: generator passed on.
+    /// Third row: generator passed on, or a base-leaf flag when a chain starts.
     pub const NEXT_GENERATOR: usize = 59;
     /// Third row: the next permutation absorbs another leaf block.
     pub const ABSORB: usize = 60;
@@ -238,7 +238,7 @@ impl Layout {
         row_log: 14,
         hash: 931,
         transcript: 264,
-        chain: 2976,
+        chain: 2856,
         base_folds: 60,
         ext_folds: 96,
         digits: 160,

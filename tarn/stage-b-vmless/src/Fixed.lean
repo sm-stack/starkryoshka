@@ -9,7 +9,7 @@ set_option maxRecDepth 32000
 namespace Vmless.Fixed
 
 buffer! R [
-  m : 84, sel : 35, point : 13, tab : 39, ends : 24, weights : 48, sums : 48,
+  m : 84, sel : 37, point : 13, tab : 39, ends : 22, weights : 48, sums : 48,
   beta : 14, eq : 32, num : 24, tuple : 24, port : 16, alpha : 69, leaf : 16,
   e : 48, perm : 3, index : 1, gamma : 1, bus : 1, result : 1
 ]
@@ -72,9 +72,9 @@ buffer! R [
     return (before + choose (x &&& 1) even 0, choose (x &&& 1) odd even)
 
 table! limits : Array Nat := #[
-  6380,6438,6526,6484,6382,6440,6528,6486,
-  6527,6602,6730,6830,6903,6978,7106,7587,7625,8109,8126,8127,
-  6557,6581,6525,2]
+  6366,6426,6517,6474,6595,6594,6516,2,
+  6518,6596,6729,6830,6906,6984,7117,7611,
+  7649,8096,8113,8114,6548,6572]
 
 @[internal] def selectors (input : Array Nat) (_k : Nat) : Pure (Array Nat) := tarn_do
   unchecked do
@@ -86,10 +86,10 @@ table! limits : Array Nat := #[
       for i in [0:3] do
         let v := s[R.tab (3*j+i)]
         s[R.tab (3*j+3+i)] := v + mul r (sub s[R.tab (3*j+(i+2-(j &&& 1))%3)] v)
-    let (_,_,hash,turn) ← progression s 1463
-    let (_,_,tape,before) ← progression s 2063
-    let (a,b,last,stop) ← progression s 6380
-    -- Row 6380 has residue two. Include it for the full AIR but
+    let (_,_,hash,turn) ← progression s 1451
+    let (_,_,tape,before) ← progression s 2057
+    let (a,b,last,stop) ← progression s 6365
+    -- Row 6365 has residue two. Include it for the full AIR but
     -- exclude it from transitions that would leave the final block.
     let c := last+stop
     s[R.sel 0] := a
@@ -102,25 +102,30 @@ table! limits : Array Nat := #[
     s[R.sel 8] := turn
     s[R.sel 21] := before
     s[R.sel 22] := stop
-    for i in [0:24] do
-      let (v,atX) ← cutoff s limits[i % 24]!
+    for i in [0:22] do
+      let (v,atX) ← cutoff s limits[i % 22]!
       s[R.ends i] := v
       if i == 17 then
         s[R.sel 20] := atX
       if i == 18 then
         s[R.sel 28] := atX
-      if i == 22 then
+      if i == 6 then
         s[R.sel 29] := atX
       if i == 2 then
         s[R.sel 30] := atX
-      if i == 23 then
+      if i == 7 then
         s[R.sel 7] := atX
+      if i == 4 then
+        s[R.sel 35] := atX
+      if i == 5 then
+        s[R.sel 36] := atX
+    -- Fold pairs begin on even rows. Each pair shares the same
+    -- high-bit interval, with the low bit selecting its two halves.
     for j in [0:2] do
-      let k := 4*j
-      let parity := choose j (less one s[R.point 0]) s[R.point 0]
-      s[R.sel (9+j)] := mul parity (sub s[R.ends (k+1)] s[R.ends k])
-      s[R.sel (11+j)] := mul parity (sub s[R.ends (k+2)] s[R.ends (k+1)])
-      s[R.sel (33+j)] := mul parity (sub s[R.ends (k+2)] s[R.ends (k+3)])
+      let parity := choose j s[R.point 0] (less one s[R.point 0])
+      s[R.sel (9+j)] := mul parity (sub s[R.ends 1] s[R.ends 0])
+      s[R.sel (11+j)] := mul parity (sub s[R.ends 8] s[R.ends 1])
+      s[R.sel (33+j)] := mul parity (sub s[R.ends 8] s[R.ends 3])
     s[R.sel 13] := sub s[R.ends 9] s[R.ends 8]
     s[R.sel 14] := sub s[R.ends 10] s[R.ends 9]
     for j in [0:4] do
@@ -135,7 +140,7 @@ table! limits : Array Nat := #[
     for i in [0:13] do
       index := index + (1 <<< i)*s[R.point i]
     s[R.sel 23] := index
-    for i in [0:35] do
+    for i in [0:37] do
       s[R.sel i] := scale s[R.sel i] 1
     s[R.index] := scale (less s[R.sel 23] (2*one)) 0xaaaaaaaa00000001
     return s
@@ -159,14 +164,14 @@ table! limits : Array Nat := #[
       v := s[R.port ((first+len-1-i) &&& 15)] + mul s[R.beta 1] v
     return v
 
--- The cycle poles use physical labels 16(row-6730)+port and the
+-- The cycle poles use physical labels 16(row-6729)+port and the
 -- corresponding successors. Four successors fit in one image word.
 @[internal] def cycles (input : Array Nat) (_k : Nat) : Pure (Array Nat) := tarn_do
   unchecked do
     let mut s := input
     let b := s[R.beta 1]
     let wired := s[R.sel 18]
-    let offset := sub s[R.sel 23] (6730*one)
+    let offset := sub s[R.sel 23] (6729*one)
     let start := scale (mul b offset) 16
     for j in [0:16] do
       let pole := sub s[R.gamma] (one+mul s[R.beta 2] s[R.port j])
@@ -181,10 +186,10 @@ table! limits : Array Nat := #[
         v := v + scale s[R.m (48+4*j+k)] (1 <<< (16*k))
       image := image + mul v s[R.beta j]
     s ← put s 16 wired 1 2 offset image
-    let constants := scale (less s[R.sel 23] (8110*one)) 4
+    let constants := scale (less s[R.sel 23] (8097*one)) 4
     for j in [0:4] do
       let cells ← ports s (4*j) 4
-      s ← put s (17+j) s[R.sel 19] 1 2 (constants+(1397+j)*one) cells
+      s ← put s (17+j) s[R.sel 19] 1 2 (constants+(1385+j)*one) cells
     for j in [0:3] do
       let mut v := 0
       for k in [0:4] do
@@ -204,17 +209,17 @@ table! limits : Array Nat := #[
       tape := tape + mul s[R.beta j] x
     s[R.leaf 4] := tape
     tape := tape + mul s[R.beta 4] (← ports s 12 4)
-    s ← put s 16 s[R.sel 4] 1 3 (less s[R.index] (487*one)) tape
+    s ← put s 16 s[R.sel 4] 1 3 (less s[R.index] (483*one)) tape
     for h in [0:2] do
-      let pos := less (2*i+h*one) (13460*one)
+      let pos := less (2*i+h*one) (13458*one)
       let msg ← ports s (8*h) 8
       s ← put s (17+h) s[R.sel 24] 0 3 pos msg
     let digits ← ports s 0 2
-    s ← put s 16 s[R.sel 13] 1 4 (less i (6527*one)) digits
-    s ← put s 17 s[R.sel 26] 0 4 (less i (6903*one)) digits
+    s ← put s 16 s[R.sel 13] 1 4 (less i (6518*one)) digits
+    s ← put s 17 s[R.sel 26] 0 4 (less i (6906*one)) digits
     let args ← ports s 0 12
-    s ← put s 16 s[R.sel 14] 1 5 (less i (6602*one)) args
-    s ← put s 17 s[R.sel 27] 0 5 (less i (6978*one)) args
+    s ← put s 16 s[R.sel 14] 1 5 (less i (6596*one)) args
+    s ← put s 17 s[R.sel 27] 0 5 (less i (6984*one)) args
     s ← put s 17 s[R.sel 25] 0 6 (less i (6830*one)) args
     s ← put s 18 s[R.sel 25] 0 7 (less i (6830*one)) s[R.port 12]
     let i5 ← ports s 0 8
@@ -222,11 +227,11 @@ table! limits : Array Nat := #[
     s ← put s 17 s[R.sel 28] 0 8 0 i5
     return s
 
--- Chain starts at 28j, 15j+377 and 14j+429 for the three ranges.
+-- Chain starts at 26j, 15j+330 and 14j+384 for the three ranges.
 @[internal] def start (j base ext short : Nat) :=
-  let a := scale j 28
-  let b := scale j 15 + 377*one
-  let c := scale j 14 + 429*one
+  let a := scale j 26
+  let b := scale j 15 + 330*one
+  let c := scale j 14 + 384*one
   dot2 base a (less ext short) b + mul short c
 
 @[internal] def leaves (input : Array Nat) (_k : Nat) : Pure (Array Nat) := tarn_do
@@ -234,7 +239,7 @@ table! limits : Array Nat := #[
     let mut s := input
     let base := s[R.sel 9]
     let ext := s[R.sel 11]
-    let j := scale (less s[R.sel 23] (6381*one)) half
+    let j := scale (less s[R.sel 23] (6366*one)) half
     let k := less j (ofBase half)
     let pos := start j base ext s[R.sel 33]
     s[R.leaf 5] := start k s[R.sel 10] s[R.sel 12] s[R.sel 34]
@@ -242,15 +247,14 @@ table! limits : Array Nat := #[
     s ← put s 16 (s[R.sel 10]+s[R.sel 12]) 1 6 k args
     s ← put s 20 (base+ext) 1 7 j (mul base s[R.port 12])
     for h in [0:4] do
-      let first := 6*(h >>> 1)
-      let mut a := 0
-      if h &&& 1 == 0 then
-        a ← ports s first 4
-      else
-        a := s[R.port (first+4)] + mul s[R.beta 1] s[R.m (3*first+15)]
-      let block := dot2 base a ext (← ports s (4*h) 4)
-      let on := less (base+ext) (choose (h >>> 1) s[R.sel 29] 0)
-      let at0 := pos + h*one + (12*(h >>> 1))*base
+      let mut block := mul ext (← ports s (4*h) 4)
+      let mut on := less ext s[R.sel 29]
+      let mut at0 := pos + h*one
+      if h < 2 then
+        let extra := mul s[R.beta 5] (s[R.m (18*h+15)] + s[R.beta 1])
+        block := block + mul base ((← ports s (6*h) 5) + extra)
+        on := base+ext
+        at0 := at0 + 12*h*base
       s ← put s (16+h) on 1 9 at0 block
     return s
 
@@ -261,9 +265,14 @@ table! limits : Array Nat := #[
     let own := s[R.sel 6]
     let absorb := s[R.m 60]
     let node := s[R.m 61]
-    let next := less s[R.index] (687*one)
+    let next := less s[R.index] (685*one)
     let b := s[R.beta 1]
-    s ← put s 16 (mul head (less one node)) 0 9 next s[R.leaf 4]
+    let full := mul (sub one (absorb+node)) s[R.m 59]
+    let fifth := triple s[R.m 76] s[R.m 77] s[R.m 78]
+    let tail := less s[R.m 79] (ofBase 0x4c45414600000002)
+    let cap := dot2 s[R.beta 4] fifth s[R.beta 5] (tail+b)
+    let msg := s[R.leaf 4] + mul full cap
+    s ← put s 16 (mul head (less one node)) 0 9 next msg
     let rem := scale (sub s[R.m 55] (s[R.m 62]+2*s[R.m 63])) 0xbfffffff40000001
     let index := s[R.m 55] + mul node (less rem s[R.m 55])
     let state := s[R.m 54] + mul b s[R.m 55] + dot2 s[R.beta 2] s[R.m 56] s[R.beta 3] s[R.m 57]
@@ -274,11 +283,11 @@ table! limits : Array Nat := #[
     for j in [0:4] do
       digest := digest + mul s[R.beta (2+j)] (s[R.m (36+j)]+s[R.m (16+j)])
     s ← put s 19 (mul own (sub one (absorb+node))) 1 11 (less next one) digest
-    let init := one + mul b s[R.m 21] + 7*s[R.beta 2] + mul s[R.beta 3] s[R.m 36]
+    let init := s[R.sel 12] + mul b s[R.m 21] + 7*s[R.beta 2] + mul s[R.beta 3] s[R.m 36]
     for h in [0:2] do
       let on := s[R.sel 10]+choose h 0 s[R.sel 12]
-      let pos := s[R.leaf 5]+14*h*one
-      let last := sub (pos+13*one+s[R.sel 12]) (s[R.sel 34]+12*s[R.sel 30])
+      let pos := s[R.leaf 5]+13*h*one
+      let last := sub (pos+12*one+2*s[R.sel 12]) (s[R.sel 34]+12*s[R.sel 30])
       let mut root := s[R.m 19] + scale b 0xefffffff00000001
       for j in [0:4] do
         root := root + mul s[R.beta (2+j)] s[R.m (24+6*h+j)]
@@ -332,13 +341,15 @@ table! limits : Array Nat := #[
     let sponge := s[R.sel 3]+s[R.sel 4]
     let absorb := s[R.m 60]
     let node := s[R.m 61]
-    let known := mul chain (less one node) + sponge
+    let starts := mul chain (sub one (absorb+node))
+    let base := mul starts s[R.m 59]
+    let known := less (mul chain (less one node) + sponge) base
     let kept := sub (start+turn) (mul chain absorb + sponge)
-    let fresh := mul chain (sub one (absorb+node))
+    let fresh := less starts base
     let tags := scale start 0x52564d5f50524f47 + scale turn 0x52564d5f46530002 + scale fresh 0x4c45414600000001
     let cap := sub (dot2 known (← four s 76) kept (← four s 48)) tags
-    let program := ofBase 883173693514241127 + scale s[R.alpha 1] 11868083485820119036 +
-      scale s[R.alpha 2] 3335008457774670811 + scale s[R.alpha 3] 9234291907656758414
+    let program := ofBase 12373207478520600421 + scale s[R.alpha 1] 1781777138079407456 +
+      scale s[R.alpha 2] 1068165175526358873 + scale s[R.alpha 3] 15279166033530694417
     let claimed := mul turn (sub (← four s 36) program)
     return dot2 s[R.alpha 52] cap s[R.alpha 56] claimed
 
@@ -371,7 +382,8 @@ table! limits : Array Nat := #[
     s[R.e 8] := mul absorb (less s[R.m 52] s[R.m 53])
     s[R.e 9] := mul (sub one (absorb+node)) s[R.m 55]
     s[R.e 10] := less s[R.m 58] pt
-    s[R.e 11] := less s[R.m 59] (dot2 absorb g node (sqr g2))
+    let starts := mul s[R.sel 5] (sub one (absorb+node))
+    s[R.e 11] := sub s[R.m 59] (dot2 absorb g node (sqr g2) + mul starts s[R.m 59])
     let flags ← batch s 40 12
     let whole := s[R.perm 2] + mul s[R.alpha 36] placed + flags
     s[R.result] := dot2 s[R.sel 0] s[R.perm 0] s[R.sel 1] s[R.perm 1] + mul s[R.sel 2] whole + (← capacity s)
@@ -557,10 +569,11 @@ table! limits : Array Nat := #[
     for j in [0:6] do
       width := width + mul s[R.alpha (47+j)] s[R.m (48+j)]
     let digits := mul s[R.sel 13] (sub width (s[R.alpha 47]+s[R.alpha 48]))
+    let low := dot2 s[R.alpha 47] s[R.sel 35] s[R.alpha 48] (s[R.sel 35]+s[R.sel 36])
     let upper := dot2 s[R.alpha 49] (s[R.sel 31]+s[R.sel 32]) s[R.alpha 50] s[R.sel 32]
     let boundary := dot2 s[R.alpha 60] s[R.m 60] s[R.alpha 61] s[R.m 61]
     let pins := dot2 s[R.sel 20] publicWords (s[R.sel 21]+s[R.sel 22]) boundary
-    s[R.result] := s[R.result] + less digits upper + pins + mul s[R.alpha 68] s[R.bus]
+    s[R.result] := s[R.result] + less (digits+low) upper + pins + mul s[R.alpha 68] s[R.bus]
     return s
 
 @[internal] def run (c : Array Nat) : Tarn.Surface.Pure (Array Nat) := fun cd => kernel_do

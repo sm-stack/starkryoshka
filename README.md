@@ -7,7 +7,10 @@ There is no trusted setup.
 
 The three dedicated wrappers exceed 129 interactive bits under the
 zero-conjecture bounds. They use 4× WHIR in two dual sessions, a
-65,536-row bridge at 16×, and the existing n20, n19 and n17 tail.
+65,536-row bridge at 16×, and a common n20, n19 and n17 tail.
+The n20 schedule uses 30, 24 and 21 queries with 20, 18 and 16 work
+bits. Single-permutation base leaves and direct zero wiring let the
+fixed n19 verifier fit in 8,114 of 8,192 rows.
 Their upstream execution guarantees differ. Read
 [security and limitations](docs/security.md) before interpreting the
 numbers or registering a chain. [Architecture](docs/architecture.md)
@@ -17,9 +20,9 @@ describes the AIRs, registry and L1 call sequence.
 
 | Route | Dedicated AIR | Bridge n22 | Shrink n20 | Fixed n19 | Stage B n17 | Composed bits |
 |---|---:|---:|---:|---:|---:|---:|
-| ZisK | 135.228060208 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.092075532 |
-| SP1 v2 | 134.003948727 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.064923035 |
-| leanVM Case A | 133.879042471 | 133.895491330 | 133.680795571 | 131.088369103 | 129.696426618 | 129.060676001 |
+| ZisK | 135.228060208 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.111636673 |
+| SP1 v2 | 134.003948727 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.084117028 |
+| leanVM Case A | 133.879042471 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.079813197 |
 
 These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
@@ -37,19 +40,21 @@ and calldata. Deployment and registration are excluded.
 
 | Route | VM ID | Index | Proof B | Calldata B | Execution gas | Receipt gas |
 |---|---:|---:|---:|---:|---:|---:|
-| Production | 3 | 1 | 38,432 | 38,628 | 3,963,990 | 4,598,814 |
-| Counter | 3 | 2 | 38,720 | 38,916 | 3,931,977 | 4,571,925 |
-| leanVM Case A | 3 | 0 | 38,688 | 38,884 | 3,928,818 | 4,568,230 |
-| ZisK | 0 | 0 | 38,848 | 39,044 | 3,937,742 | 4,580,218 |
-| SP1 v2 | 1 | 0 | 39,072 | 39,268 | 3,934,151 | 4,579,899 |
+| Production | 3 | 1 | 38,592 | 38,788 | 3,941,856 | 4,578,940 |
+| Counter | 3 | 2 | 38,976 | 39,172 | 3,941,045 | 4,584,645 |
+| leanVM Case A | 3 | 0 | 38,656 | 38,852 | 3,936,824 | 4,575,856 |
+| ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
+| SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
 
 Production and Counter are generic machine fixtures. Dedicated routes
 start with a real aggregate, Poseidon2 leaf or shrink proof. Indices
 depend on registration order. Changing a zero index to one changes the
 calldata charge by 12 gas.
 
-The largest pinned runtime is 23,204 bytes. The wire ceiling from
-independent outer multiproofs is 39,424 bytes. The verifier rejects
+Counter has the smallest margin at 15,355 gas. The largest proof in
+this replay is 39,072 bytes. The largest pinned runtime is 23,204 bytes.
+The wire ceiling from independent outer multiproofs is 39,424 bytes.
+The verifier rejects
 lengths at or above 40,000 bytes. The five-route replay fails on any
 receipt at or above 4,600,000 gas.
 
@@ -114,32 +119,36 @@ once before working offline. The local BEEP definitions and certificates
 are tracked. The optional WHIR reference checkout lives in
 `.context/tmp/soundcalc-ref`.
 
-Osaka uses optimized Tarn outputs or the prebuilt
-`.context/tmp/stage-b-vmless-osaka.zip`. Generated sources and deployment
-files stay in scratch. Read `.context/tmp/track-osaka.json` for the
+Osaka uses the optimized Tarn outputs from the release build below.
+With a matching prebuilt archive, run
+`run_checked "$py" scripts/vmless.py restore /path/to/archive.zip`
+first. The replay also looks for `.context/tmp/stage-b-vmless-osaka.zip`
+when the build outputs are absent. Previous releases have different
+runtime pins. Generated deployment files stay in scratch. Read `.context/tmp/track-osaka.json` for the
 receipt breakdown. The replay checks registered keys, modified public
 hashes, changed proofs and cross-ID substitutions.
 
 ## Prover timings
 
-One full five-stage run per variant on a shared 24 GB M4 Pro, with
-eight workers, release builds, `MallocLargeCache=0` and a 3.5 GiB
-process-tree guard. Wall and CPU times are seconds. Each pair compares
-`5235f79` with the graded schedules. Both include registration and
-verification. Host load and proof-specific grinding affect single runs.
+Each cell gives **wall seconds / CPU seconds / peak RSS in GiB**.
+One run per variant used eight workers on a shared 24 GB M4 Pro with
+`MallocLargeCache=0` and a 3.5 GiB guard. Wall times include registration,
+proving and verification. Case A includes the guest opening and preparation.
 
-| Workload | Wall before → after | CPU before → after | Peak RSS GiB before → after | Wall reduction |
-|---|---:|---:|---:|---:|
-| ZisK | 118.643 → 62.152 | 676.722 → 378.838 | 0.855 → 0.609 | 47.6% |
-| SP1 v2 strict | 354.034 → 161.994 | 2,011.116 → 986.737 | 2.984 → 2.615 | 54.2% |
-| SP1 v2 shared-fixed | 275.046 → 153.615 | 1,735.726 → 932.366 | 2.922 → 2.407 | 44.1% |
-| leanVM Case A | 320.666 → 201.976 | 1,787.287 → 1,039.395 | 3.035 → 2.672 | 37.0% |
+| Workload | `7a66352` | Tier 1 | Tier 2 | Tier 3 | Wall reduction |
+|---|---:|---:|---:|---:|---:|
+| ZisK | 69.907 / 401.161 / 0.612 | 59.934 / 355.152 / 0.651 | 67.677 / 357.046 / 0.651 | 47.195 / 306.398 / 0.649 | 32.5% |
+| SP1 v2 strict | 181.081 / 1026.663 / 2.608 | 135.846 / 789.553 / 2.756 | 162.083 / 796.116 / 2.755 | 105.098 / 648.445 / 2.752 | 42.0% |
+| SP1 v2 shared-fixed | 182.595 / 985.678 / 2.616 | 126.223 / 738.942 / 2.741 | 150.018 / 764.867 / 2.757 | 102.757 / 617.989 / 2.766 | 43.7% |
+| leanVM Case A | 201.837 / 1055.234 / 2.672 | 145.454 / 820.348 / 2.798 | 138.259 / 849.483 / 2.818 | 122.062 / 671.388 / 2.779 | 39.5% |
 
-SP1 strict commits the fixed table again inside `prove`. Shared-fixed
-retains registration's commitment for `prove_with_fixed`. Both produced
-identical proofs at each revision. Case A includes the guest opening,
-witness preparation and fixed commitment. It combines three verified
-segments, adding wall and CPU time and taking the largest process RSS.
+Tier 1 (`e57867d`) optimizes safe Rust and enables fat LTO. Tier 2
+(`1fe6813`) adds optional prover-only CPU kernels. Both reproduced
+the baseline fixtures byte for byte. Tier 3 changes Stage A leaf
+compression and the n20 schedule. Competing processes affected wall
+time, especially during Tier 2. Different Tier 3 transcripts also
+change actual grinding work.
+
 See the [stage breakdown](docs/architecture.md#cpu-measurements).
 The [release manifest](tarn/stage-b-vmless/MANIFEST.json) records
 the runs to six decimal places, peak RSS in bytes, the four WHIR
