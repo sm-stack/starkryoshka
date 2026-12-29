@@ -13,6 +13,7 @@ enum Arg {
     Parameter(usize),
     Gate(usize),
 }
+#[derive(Clone, Copy)]
 struct Gate {
     op: u16,
     args: [Arg; 3],
@@ -184,36 +185,27 @@ impl Graph {
             unreachable!()
         };
         let gates = self.0.borrow();
-        let mut order = Vec::new();
-        let mut pending = vec![(root, false)];
-        let mut visited = vec![false; gates.len()];
+        let gates = [Order::Local, Order::Pressure, Order::Trace]
+            .into_iter()
+            .filter_map(|order| schedule(&gates, root, order).ok())
+            .min_by_key(Vec::len)
+            .ok_or("no bounded AIR schedule")?;
+        let root = gates.len() - 1;
         let mut last = vec![0; gates.len()];
-        while let Some((i, emit)) = pending.pop() {
-            if emit {
-                for arg in gates[i].args {
-                    if let Arg::Gate(j) = arg {
-                        last[j] = order.len();
-                    }
-                }
-                order.push(i);
-            } else if !visited[i] {
-                visited[i] = true;
-                pending.push((i, true));
-                for arg in gates[i].args {
-                    if let Arg::Gate(j) = arg {
-                        pending.push((j, false));
-                    }
+        for (pc, g) in gates.iter().enumerate() {
+            for arg in g.args {
+                if let Arg::Gate(j) = arg {
+                    last[j] = pc;
                 }
             }
         }
-        let mut code = Vec::with_capacity(order.len());
+        let mut code = Vec::with_capacity(gates.len());
         let mut constants = vec![Ef::ZERO];
         let mut bindings = Vec::new();
         let mut slots = 0;
         let mut free = Vec::new();
         let mut assigned = vec![LAST; gates.len()];
-        for (pc, &i) in order.iter().enumerate() {
-            let gate = &gates[i];
+        for (pc, gate) in gates.iter().enumerate() {
             let mut args = [0u16; 3];
             for (dst, arg) in args.iter_mut().zip(gate.args) {
                 *dst = match arg {
@@ -237,9 +229,9 @@ impl Graph {
                             free.push(assigned[j]);
                             last[j] = 0;
                         }
-                        if order[pc - 1] == j {
+                        if pc - 1 == j {
                             LAST
-                        } else if pc >= 2 && order[pc - 2] == j {
+                        } else if pc >= 2 && pc - 2 == j {
                             PREVIOUS
                         } else {
                             assigned[j]
@@ -247,7 +239,7 @@ impl Graph {
                     }
                 };
             }
-            let dst = if i == root || last[i] <= pc + 2 {
+            let dst = if pc == root || last[pc] <= pc + 2 {
                 LAST
             } else if let Some(slot) = free.pop() {
                 slot
@@ -258,7 +250,7 @@ impl Graph {
                 slots += 1;
                 (slots - 1) as u16
             };
-            assigned[i] = dst;
+            assigned[pc] = dst;
             let [a, b, c] = args.map(u64::from);
             code.push([
                 u64::from(gate.op) | u64::from(dst) << 16 | a << 32 | b << 48,
@@ -272,4 +264,124 @@ impl Graph {
             bindings,
         })
     }
+}
+
+enum Order {
+    Local,
+    Pressure,
+    Trace,
+}
+
+// Sethi-Ullman ordering minimizes the number of suspended operands for
+// each expression tree. Bound sharing across groups separately: cold
+// subexpressions (especially column loads) can be cheaper to emit again
+// than to keep in every lane of every block. Pins protect pending parents.
+// Rewrite to SSA before last-use allocation, including register forwarding.
+fn schedule(gates: &[Gate], root: usize, order: Order) -> Result<Vec<Gate>> {
+    let mut pressure = vec![1usize; gates.len()];
+    let mut children = Vec::with_capacity(gates.len());
+    for (i, g) in gates.iter().enumerate() {
+        let mut args = g.args.map(|a| match a {
+            Arg::Gate(j) => Some(j),
+            _ => None,
+        });
+        if matches!(order, Order::Pressure) {
+            args.sort_by_key(|a| std::cmp::Reverse(a.map(|j| pressure[j])));
+        } else {
+            // Tracing order preserves locality between adjacent constraints,
+            // especially successive Poseidon rounds. Defer column reads.
+            args.sort_by_key(|a| a.map(|j| (gates[j].op >= 16, j)));
+        }
+        for (k, &j) in args.iter().flatten().enumerate() {
+            pressure[i] = pressure[i].max(pressure[j] + k);
+        }
+        children.push(args);
+    }
+    // Precompute use positions on the unsplit DAG. Evict the most
+    // distant use, breaking ties in favor of reloading columns.
+    let mut stack = vec![(root, false)];
+    let mut visited = vec![false; gates.len()];
+    let mut sequence = Vec::new();
+    while let Some((i, emit)) = stack.pop() {
+        if emit {
+            if gates[i].op < 16 || !matches!(order, Order::Trace) {
+                sequence.push(i);
+            }
+        } else if !visited[i] {
+            visited[i] = true;
+            stack.push((i, true));
+            for &j in children[i].iter().rev().flatten() {
+                stack.push((j, false));
+            }
+        }
+    }
+    // A linear trace is especially effective for interleaved state updates.
+    if matches!(order, Order::Trace) {
+        sequence.sort_unstable();
+    }
+    let mut position = vec![0; gates.len()];
+    let mut uses = vec![Vec::new(); gates.len()];
+    for (pc, &i) in sequence.iter().enumerate() {
+        position[i] = pc;
+        for &j in children[i].iter().flatten() {
+            uses[j].push(pc);
+        }
+    }
+    let mut out = Vec::new();
+    let mut live: Vec<usize> = Vec::new();
+    let mut copy = vec![None; gates.len()];
+    let mut pins = vec![0usize; gates.len()];
+
+    let mut cursor = 0;
+    let targets = if matches!(order, Order::Trace) {
+        &sequence[..]
+    } else {
+        std::slice::from_ref(&root)
+    };
+    for &target in targets {
+        stack.push((target, false));
+        while let Some((i, emit)) = stack.pop() {
+            if !emit && copy[i].is_none() {
+                stack.push((i, true));
+                for &j in children[i].iter().rev().flatten() {
+                    stack.push((j, false));
+                }
+                continue;
+            }
+            if emit {
+                let mut g = gates[i];
+                for a in &mut g.args {
+                    if let Arg::Gate(j) = a {
+                        pins[*j] -= 1;
+                        *j = copy[*j].ok_or("missing pinned operand")?;
+                    }
+                }
+
+                cursor = cursor.max(position[i]);
+                if live.len() == MAX_SLOTS {
+                    let victim = (0..live.len())
+                        .filter(|&k| pins[live[k]] == 0)
+                        .max_by_key(|&k| {
+                            let j = live[k];
+                            let next = uses[j].partition_point(|&p| p <= cursor);
+                            (
+                                uses[j].get(next).copied().unwrap_or(usize::MAX),
+                                gates[j].op >= 16,
+                            )
+                        })
+                        .ok_or("AIR expression exceeds slot budget")?;
+                    copy[live.swap_remove(victim)] = None;
+                }
+                if out.len() >= sequence.len() * 4 {
+                    return Err("AIR rematerialization limit".into());
+                }
+                copy[i] = Some(out.len());
+                live.push(i);
+                out.push(g);
+            }
+            pins[i] += 1;
+        }
+        pins[target] -= 1;
+    }
+    Ok(out)
 }

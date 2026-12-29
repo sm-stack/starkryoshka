@@ -20,6 +20,7 @@ pub(super) struct Cache {
 struct Session {
     engine: Arc<Engine>,
     program: Arc<Compiled>,
+    sources: Vec<Arc<Buffer>>,
     table: Buf,
     next: Buf,
     mode: u32,
@@ -30,6 +31,7 @@ struct Session {
     weights: Buf,
     partial: Buf,
     sums: Buf,
+    cached: bool,
     start: Instant,
     events: Vec<(CudaEvent, CudaEvent)>,
 }
@@ -37,13 +39,34 @@ struct Session {
 const TIMING: Option<sys::CUevent_flags> = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
 
 impl Provider {
-    fn prepare(&self, job: row::Job<'_>) -> Result<Option<Box<dyn row::Rows>>> {
+    fn prepare(
+        &self,
+        job: row::Job<'_>,
+        handles: &[Option<&dyn Resident>],
+    ) -> Result<Option<Box<dyn row::Rows>>> {
         let start = Instant::now();
-        let Some(input) = Inputs::new(job)? else {
+        let sources: Vec<_> = handles.iter().filter_map(|v| oracle::base((*v)?)).collect();
+        let expected = match job {
+            row::Job::Generic(..) => 2,
+            row::Job::Late(..) => 4,
+            _ => 0,
+        };
+        let sources = if sources.len() == expected && handles.len() == expected {
+            sources
+        } else {
+            Vec::new()
+        };
+        let input = if sources.is_empty() {
+            Inputs::new(job)?
+        } else {
+            Inputs::prepare(job, true)?
+        };
+        let Some(input) = input else {
             return Ok(None);
         };
         let name = match job {
             row::Job::Generic(..) => "generic",
+            row::Job::Outer(..) => "n17",
             row::Job::Fixed(..) => "fixed",
             row::Job::Late(shape, ..) => std::str::from_utf8(shape).unwrap_or("dedicated"),
         };
@@ -80,11 +103,16 @@ impl Provider {
         let pairs = height / 2;
         // Four 64-column tables fit the second fold (252 columns'
         // worth of base limbs). Generic/fixed base buffers fit it too.
+        if sources.iter().any(|b| b.len() != height * 64) {
+            return Err("resident dimensions".into());
+        }
+        let folded = 3 * pairs * width;
         let (mode, words) = match &input.base {
+            Base::Packed(_) if !sources.is_empty() => (4, folded / 2),
+            Base::Tables(_) if !sources.is_empty() => (3, folded / 2),
             Base::Packed(v) => (1, v.len()),
             Base::Tables(t) => (2, 4 * t[0].len()),
         };
-        let folded = 3 * pairs * width;
         let weights = 3 * pairs;
         let partial = 27 * (pairs / BLOCK);
         let mut scratch = cache.scratch.lock().map_err(|_| "row scratch poisoned")?;
@@ -96,7 +124,13 @@ impl Provider {
             + 27
             + 3 * p.constants.len()
             + if allocate { WORK_BYTES / 8 } else { 0 };
-        let (free, total) = s.context().mem_get_info()?;
+        s.synchronize()?;
+        let (mut free, total) = s.context().mem_get_info()?;
+        if reserve * 8 + (512 << 20) > free {
+            self.0.gpu.trim()?;
+            s.synchronize()?;
+            free = s.context().mem_get_info()?.0;
+        }
         if words < folded / 2 || reserve * 8 + (512 << 20) > free {
             eprintln!(
                 "CUDA rows declined: slots={} scratch={} reserve={} free={free}",
@@ -111,10 +145,13 @@ impl Provider {
             *scratch = Some(unsafe { s.alloc(WORK_BYTES / 8)? });
         }
         drop(scratch);
-        // SAFETY: Copies below cover every column, without gaps.
+        // SAFETY: Modes 1 and 2 fill the entire base. In mode 3 the
+        // kernel reads only sources. Mode 4 also reads the selector prefix.
+        // The second fold overwrites the entire active destination.
         let mut table = unsafe { s.alloc(words)? };
         match input.base {
-            Base::Packed(v) => s.memcpy_htod(&v, &mut table)?,
+            Base::Packed(v) => s.memcpy_htod(&v, &mut table.slice_mut(..v.len()))?,
+            Base::Tables(_) if mode == 3 => {}
             Base::Tables(t) => {
                 for (i, col) in t.into_iter().enumerate() {
                     s.memcpy_htod(
@@ -135,17 +172,22 @@ impl Provider {
                 s.alloc(27)?,
             )
         };
+        s.synchronize()?;
+        let used = total - s.context().mem_get_info()?.0;
+        crate::metrics::sample(used);
         eprintln!(
-            "CUDA rows {name} {height}x{width} cached={cached} slots={} wave_blocks={} scratch_bytes={} device_used_gib={:.3} setup_ms={:.2}",
+            "CUDA rows {name} {height}x{width} cached={cached} slots={} instructions={} wave_blocks={} scratch_bytes={} device_used_gib={:.3} setup_ms={:.2}",
             p.slots,
+            p.code.len(),
             p.wave,
             p.scratch_words() * 8,
-            (total - s.context().mem_get_info()?.0) as f64 / 1073741824.,
+            used as f64 / 1073741824.,
             start.elapsed().as_secs_f64() * 1000.
         );
         Ok(Some(Box::new(Session {
             engine: self.0.clone(),
             program,
+            sources,
             table,
             next,
             mode,
@@ -157,6 +199,7 @@ impl Provider {
             partial,
             sums,
             start,
+            cached,
             events: Vec::new(),
         })))
     }
@@ -167,8 +210,20 @@ impl row::Accelerator for Provider {
         &self,
         job: row::Job<'_>,
     ) -> std::result::Result<Option<Box<dyn row::Rows>>, RvmError> {
-        match self.prepare(job) {
-            Ok(session) => Ok(session),
+        self.committed(job, &[])
+    }
+    fn committed(
+        &self,
+        job: row::Job<'_>,
+        handles: &[Option<&dyn Resident>],
+    ) -> std::result::Result<Option<Box<dyn row::Rows>>, RvmError> {
+        match self.prepare(job, handles) {
+            Ok(session) => {
+                if session.is_none() {
+                    crate::metrics::declined();
+                }
+                Ok(session)
+            }
             // Free memory can change between the preflight and allocation.
             // No accelerator round has been submitted at this point.
             Err(e)
@@ -178,6 +233,7 @@ impl row::Accelerator for Provider {
                 ) =>
             {
                 eprintln!("CUDA rows declined before round zero: {e}");
+                crate::metrics::declined();
                 Ok(None)
             }
             Err(e) => Err(failure(e, RvmError::Relation)),
@@ -206,6 +262,7 @@ impl Session {
         s.memcpy_htod(extension_words(eq), &mut self.weights)?;
         let start = s.record_event(TIMING)?;
         let wave = code.plan.wave;
+        let [t0, t1, t2, t3] = sources(&self.sources, &self.table);
         for first in (0..9 * blocks).step_by(wave) {
             let n = wave.min(9 * blocks - first);
             launch!(
@@ -213,6 +270,10 @@ impl Session {
                 "row_samples",
                 grid((n * BLOCK) as u32),
                 &self.table,
+                t0,
+                t1,
+                t2,
+                t3,
                 &self.weights,
                 &descriptors,
                 &code.code,
@@ -253,11 +314,16 @@ impl Session {
         s.memcpy_htod(base_words(&coin.0), &mut self.weights)?;
         let start = s.record_event(TIMING)?;
         if self.mode != 0 {
+            let [t0, t1, t2, t3] = sources(&self.sources, &self.table);
             launch!(
                 gpu,
                 "row_fold_base",
                 grid(count),
                 &self.table,
+                t0,
+                t1,
+                t2,
+                t3,
                 &mut self.next,
                 &self.weights,
                 &count,
@@ -291,6 +357,13 @@ impl Session {
             for (a, b) in &self.events {
                 elapsed += a.elapsed_ms(b)?;
             }
+            crate::metrics::rows(
+                elapsed,
+                self.start.elapsed().as_secs_f64() * 1000.,
+                self.program.plan.slots,
+                self.program.plan.code.len(),
+                self.cached,
+            );
             eprintln!(
                 "CUDA rows through {BLOCK} rows: gpu_ms={elapsed:.2} wall_ms={:.2}",
                 self.start.elapsed().as_secs_f64() * 1000.
@@ -308,4 +381,10 @@ impl row::Rows for Session {
         self.advance(coin, tail)
             .map_err(|e| failure(e, RvmError::Relation))
     }
+}
+
+// Unused arguments point at a live allocation. The mode determines which
+// pointers the base-pair loader reads. Extension rounds read only table.
+fn sources<'a>(base: &'a [Arc<Buffer>], table: &'a Buf) -> [&'a Buf; 4] {
+    std::array::from_fn(|i| base.get(i).map_or(table, |b| &***b))
 }

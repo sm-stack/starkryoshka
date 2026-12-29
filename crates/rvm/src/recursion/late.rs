@@ -65,13 +65,29 @@ pub fn bridge(
     public: PublicInputs,
     bytes: Option<&[u8]>,
 ) -> Result<(PublicInputs, Circuit), RvmError> {
+    if let Some(bytes) = bytes {
+        verify(air, key, public, bytes)?;
+    }
+    build_bridge(air, key, public, bytes)
+}
+
+/// Build a recursive witness from a freshly generated proof. The caller
+/// must verify the final recursive proof before releasing it.
+///
+/// # Errors
+/// Rejects mismatched statements and invalid encodings.
+pub fn build_bridge(
+    air: &impl Air,
+    key: &Key,
+    public: PublicInputs,
+    bytes: Option<&[u8]>,
+) -> Result<(PublicInputs, Circuit), RvmError> {
     let program = key.program(air)?;
     let vk = key.vk(air)?;
     if public.zkvm_id != air.zkvm_id() || public.program_vkey != vk {
         return Err(RvmError::Statement);
     }
     let mut proof = if let Some(bytes) = bytes {
-        verify(air, key, public, bytes)?;
         ProofReader::new(bytes)
     } else {
         ProofReader::blank()

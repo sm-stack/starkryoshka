@@ -299,7 +299,23 @@ pub fn materialize(
         layout: Layout::SHRINK_N20,
     };
     proof::verify(&key, public, bytes)?;
-    let (outer, c) = recursion::shrink(&key, public, &mut ProofReader::new(bytes))?;
+    materialize_proved(&key, public, bytes)
+}
+
+/// Lower a freshly generated n20 proof for recursive proving. The caller
+/// must verify the final proof before releasing it.
+///
+/// # Errors
+/// Rejects a wrong key, malformed proof or changed wiring image.
+pub fn materialize_proved(
+    key: &Key,
+    public: PublicInputs,
+    bytes: &[u8],
+) -> Result<(PublicInputs, Vec<Fp>)> {
+    if key.policy != Policy::SHRINK_N20 || key.layout != Layout::SHRINK_N20 {
+        return Err(RvmError::Statement);
+    }
+    let (outer, c) = recursion::shrink(key, public, &mut ProofReader::new(bytes))?;
     let (values, digest) = lower(c)?;
     if digest != IMAGE {
         return Err(RvmError::Statement);
@@ -389,6 +405,7 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
     let mut coins = [Ef::ZERO; 2];
     t.challenge_fields(b"copies", 0, &mut coins)?;
     let mut bytes = Vec::new();
+    let mut timer = starkryoshka_transcript::phase("gkr");
     let (mut rows, leaves) = copy_rows(table, coins);
     let leaf = gkr::prove(&mut t, &mut bytes, leaves, LOG, Ef::ZERO, true)?;
     let alpha = t.challenge_field(b"alpha", 0)?;
@@ -397,6 +414,7 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
     let mut published = coins.to_vec();
     published.extend(leaf.term);
     published.extend([leaf.lambda, alpha]);
+    timer.next("zc");
     let mut device = accelerator::start(ROWS, |a| {
         a.start(Job::Fixed(table, &words, coins, alpha, &weights))
     })?;

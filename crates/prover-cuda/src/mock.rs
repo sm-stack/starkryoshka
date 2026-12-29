@@ -63,6 +63,7 @@ impl Grinder for CpuMock {
 }
 
 struct Dense {
+    base: Vec<Fp>,
     tree: Poseidon2Merkle4,
     rows: Vec<Vec<Fp>>,
 }
@@ -88,12 +89,35 @@ impl Dense {
             );
         }
         Ok(Self {
+            base: Vec::new(),
             tree: Poseidon2Merkle4::build(leaves)?,
             rows,
         })
     }
 }
+static FOLDED: AtomicUsize = AtomicUsize::new(0);
 impl w::Resident for Dense {
+    fn fold_pair(
+        &self,
+        setup: &dyn w::Resident,
+        [eq, scaled]: [&[Ef]; 2],
+        log: u32,
+        out: &mut [Ef],
+    ) -> std::result::Result<Option<Arc<dyn w::Resident>>, whir::Error> {
+        let Some(setup) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
+            return Ok(None);
+        };
+        for (i, x) in out.iter_mut().enumerate() {
+            *x = (0..eq.len())
+                .map(|k| {
+                    let j = i * eq.len() + k;
+                    eq[k] * self.base[j] + scaled[k] * setup.base[j]
+                })
+                .sum();
+        }
+        FOLDED.fetch_add(1, Relaxed);
+        w::Accelerator::commit(&CpuMock, w::Table::Extension(out), log)
+    }
     fn root(&self) -> Digest {
         self.tree.root()
     }
@@ -115,7 +139,9 @@ impl w::Accelerator for CpuMock {
         let tree = match table {
             w::Table::Base(t) => {
                 CALLS[2].fetch_add(1, Relaxed);
-                Dense::build(t, log)?
+                let mut tree = Dense::build(t, log)?;
+                tree.base = t.to_vec();
+                tree
             }
             w::Table::Extension(t) => {
                 CALLS[3].fetch_add(1, Relaxed);
@@ -281,6 +307,7 @@ fn registered_prover_matches_unregistered_bytes() -> Result<()> {
     assert_eq!(actual.iter().zip(expected).position(|(&a, b)| a != b), None);
     assert!(CALLS.iter().all(|n| n.load(Relaxed) > 0));
     assert_eq!(CALLS[6].load(Relaxed), 2);
+    assert!(FOLDED.load(Relaxed) > 0);
     // Invalid accelerator results cannot advance either transcript.
     let mut stage = StageATranscript::new([Fp::ONE; 4]);
     assert_eq!(stage.grind(0, 63), Err(TranscriptError::InvalidNonce));
@@ -318,6 +345,16 @@ fn cuda_resident_openings() -> Result<()> {
             let gpu = device.commit(table(), 18)?.ok_or("CUDA declined WHIR")?;
             assert_eq!(cpu.root(), gpu.root());
             assert_eq!(cpu.open(&ids)?, gpu.open(&ids)?);
+            if !extension && a >= 14 {
+                let weights = [&ext[..16], &ext[16..32]];
+                let mut expected = vec![Ef::ZERO; base.len() / 16];
+                let mut got = expected.clone();
+                let c = cpu.fold_pair(&*cpu, weights, 18, &mut expected)?.unwrap();
+                let g = gpu.fold_pair(&*gpu, weights, 18, &mut got)?.unwrap();
+                assert_eq!(expected, got);
+                assert_eq!(c.root(), g.root());
+                assert_eq!(c.open(&ids)?, g.open(&ids)?);
+            }
         }
         if a > 12 {
             let mut cpu = CpuMock.dense(&ext, &ext, 4)?.unwrap();
@@ -333,7 +370,14 @@ fn cuda_resident_openings() -> Result<()> {
                 pair.read(Some(&mut x), &mut y)?;
                 Ok((x, y))
             };
-            assert_eq!(read(cpu)?, read(gpu)?);
+            let folded = gpu.commit(18)?.unwrap();
+            let expected = read(cpu)?;
+            let reference = CpuMock
+                .commit(w::Table::Extension(&expected.0), 18)?
+                .unwrap();
+            assert_eq!(reference.root(), folded.root());
+            assert_eq!(reference.open(&ids)?, folded.open(&ids)?);
+            assert_eq!(expected, read(gpu)?);
         }
     }
     let grinder = GRINDER.get().unwrap();
@@ -356,11 +400,14 @@ impl row::Accelerator for CpuMock {
         &self,
         job: row::Job<'_>,
     ) -> std::result::Result<Option<Box<dyn row::Rows>>, RvmError> {
+        if matches!(job, row::Job::Outer(..)) {
+            return Ok(Some(crate::rows::tests::packed_session(job).unwrap()));
+        }
         if !matches!(job, row::Job::Fixed(..)) {
             return Ok(None);
         }
         Ok(Some(Box::new(MockRows(
-            crate::rows::tests::fixed_session(job).unwrap(),
+            crate::rows::tests::packed_session(job).unwrap(),
         ))))
     }
 }
@@ -377,6 +424,11 @@ impl row::Rows for MockRows {
         assert_eq!(tail.is_empty(), remaining > row::TAIL);
         self.0.fold(coin, tail)
     }
+}
+
+#[test]
+fn outer_n17_mock_parity() -> Result<()> {
+    crate::rows::tests::outer_rows(Some(&CpuMock))
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub struct Leaf {
 
 /// Numerator and denominator of the sum of four fractions.
 #[must_use]
-pub fn combine(v: &[Ef; VALUES]) -> [Ef; 2] {
+pub fn combine<V: crate::fixed::Scalar>(v: &[V; VALUES]) -> [V; 2] {
     let [n0, n1, n2, n3, d0, d1, d2, d3] = *v;
     let (low, high) = (d0 * d1, d2 * d3);
     [
@@ -65,8 +65,8 @@ pub fn combine(v: &[Ef; VALUES]) -> [Ef; 2] {
 
 /// The claim on the children at coordinates `u` with weight `lambda`.
 #[must_use]
-pub fn descend(v: &[Ef; VALUES], u: [Ef; 2], lambda: Ef) -> Ef {
-    let at = |v: &[Ef]| {
+pub fn descend<V: crate::fixed::Scalar>(v: &[V; VALUES], u: [V; 2], lambda: V) -> V {
+    let at = |v: &[V]| {
         let low = v[0] + u[0] * (v[1] - v[0]);
         let high = v[2] + u[0] * (v[3] - v[2]);
         low + u[1] * (high - low)

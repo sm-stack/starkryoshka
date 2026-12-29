@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 /// order. Shifted openings use the next row, with zero past the final row.
 #[derive(Clone, Copy)]
 pub enum Job<'a> {
+    /// Stage B. Tail order is current, next, offset-three, selectors.
+    Outer(&'a [Fp], &'a [[Fp; 4]; 2], Ef),
     /// Generic two-tree machine. Tail order is main, next, sum, pairs,
     /// next sum, selectors.
     Generic(&'a Layout, &'a Relation<Ef>, [&'a [Fp]; 2]),
@@ -46,6 +48,16 @@ pub trait Accelerator: Send + Sync {
     /// # Errors
     /// Propagates setup failures.
     fn start(&self, job: Job<'_>) -> Result<Option<Box<dyn Rows>>>;
+    /// Start with the commitment handles, in the same order as the job.
+    /// # Errors
+    /// Propagates setup failures.
+    fn committed(
+        &self,
+        job: Job<'_>,
+        _handles: &[Option<&dyn starkryoshka_whir::accelerator::Resident>],
+    ) -> Result<Option<Box<dyn Rows>>> {
+        self.start(job)
+    }
 }
 
 /// Shared backend, registered once by the prover binary.

@@ -25,8 +25,13 @@ impl<'a> Simulation<'a> {
         let mut plan = Plan::compile(job, &input)?;
         plan.constants = plan.bind(&input.params);
         assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+        assert!(plan.slots <= 48);
         eprintln!(
-            "rows={} slots={} wave={} scratch={} code={}",
+            "{} rows={} slots={} wave={} scratch={} code={}",
+            match &input.key.kind {
+                Kind::Late(s) => String::from_utf8_lossy(s).into_owned(),
+                other => format!("{other:?}"),
+            },
             input.height,
             plan.slots,
             plan.wave,
@@ -151,6 +156,14 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
     let main = |i| x[i];
     let next = |i| x[COLS + i];
     match job {
+        Job::Outer(_, roots, alpha) => outer::evaluate_with(
+            &std::array::from_fn(main),
+            &std::array::from_fn(next),
+            &std::array::from_fn(|i| x[COLS + stage::NEXT.len() + i]),
+            x[stage::OPENINGS..].try_into().unwrap(),
+            &roots.map(|r| r.map(Ef::from_base)),
+            alpha,
+        ),
         Job::Generic(l, r, _) => {
             let row = Row {
                 main: std::array::from_fn(main),
@@ -189,7 +202,40 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
 fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
     let mut sim = Simulation::new(job)?;
     let (h, w) = (sim.height, sim.width);
-    let mut gpu = backend.map(|b| b.start(job).unwrap().unwrap());
+    let mut gpu = if let Some(backend) = backend {
+        // Test the production path, including the direct base pointers. Drop
+        // the tree handles before sampling to check session ownership.
+        #[cfg(feature = "cuda")]
+        let handles = {
+            use starkryoshka_whir::accelerator::{ACCELERATOR, Table};
+            let (tables, log) = match &job {
+                Job::Generic(l, _, t) => (&t[..], if l.row_log == 14 { 28 } else { 26 }),
+                Job::Late(_, _, t) => (&t[..], if h == 1 << 20 { 28 } else { 24 }),
+                _ => (&[][..], 0),
+            };
+            let mut trees = Vec::new();
+            for &t in tables {
+                trees.push(
+                    ACCELERATOR
+                        .get()
+                        .unwrap()
+                        .commit(Table::Base(t), log)?
+                        .ok_or("missing base tree")?,
+                );
+            }
+            trees
+        };
+        #[cfg(feature = "cuda")]
+        let session = backend.committed(
+            job,
+            &handles.iter().map(|h| Some(h.as_ref())).collect::<Vec<_>>(),
+        )?;
+        #[cfg(not(feature = "cuda"))]
+        let session = backend.start(job)?;
+        Some(session.ok_or("row backend declined")?)
+    } else {
+        None
+    };
     let mut n = h / 2;
     while n >= BLOCK {
         let mut eq = vec![Ef::ZERO; n];
@@ -234,7 +280,10 @@ fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
         if n == BLOCK {
             assert_eq!(sim.offset, sim.plan.blocks.len());
             let main = match job {
-                Job::Generic(_, _, [m, _]) | Job::Fixed(m, ..) | Job::Late(_, _, [m, ..]) => m,
+                Job::Generic(_, _, [m, _])
+                | Job::Outer(m, ..)
+                | Job::Fixed(m, ..)
+                | Job::Late(_, _, [m, ..]) => m,
             };
             for i in [0, BLOCK - 1] {
                 let mut shifted: Vec<_> = (i * h / BLOCK..(i + 1) * h / BLOCK)
@@ -281,10 +330,32 @@ fn generic(backend: Option<&dyn Accelerator>) -> Result<()> {
             ..Layout::SHRINK_N20
         };
         let table = crate::reference::input(COLS << row_log);
-        check(Job::Generic(&layout, &r, [&table, &table]), backend)?;
+        let mut aux = table.clone();
+        aux.reverse();
+        let job = Job::Generic(&layout, &r, [&table, &aux]);
+        let full = Inputs::new(job)?.unwrap();
+        let compact = Inputs::prepare(job, true)?.unwrap();
+        assert!(full.key == compact.key);
+        let (Base::Packed(all), Base::Packed(flags)) = (full.base, compact.base) else {
+            unreachable!()
+        };
+        assert_eq!(&all[GENERIC_FLAGS << row_log..], flags);
+        check(job, backend)?;
     }
     Ok(())
 }
+pub(crate) fn outer_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
+    let table = crate::reference::input(stage::SIZE);
+    check(
+        Job::Outer(&table, &[[Fp::TWO; 4], [Fp::ONE; 4]], challenge(7)),
+        backend,
+    )
+}
+#[test]
+fn outer_n17() -> Result<()> {
+    outer_rows(None)
+}
+
 fn fixed_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
     let table = crate::reference::input(COLS << 13);
     let w = air::Batch {
@@ -339,6 +410,33 @@ fn generic_bridge_and_shrink() -> Result<()> {
     generic(None)
 }
 #[test]
+fn rebind_fixed_plan() -> Result<()> {
+    let table = crate::reference::input(COLS << 13);
+    let mut shared: Option<(Key, Plan)> = None;
+    for x in [Ef::ZERO, challenge(17)] {
+        let w = air::Batch {
+            num: std::array::from_fn(|i| challenge(i) + x),
+            den: std::array::from_fn(|i| challenge(i + 24) * x),
+            rest: x,
+        };
+        let words = [x.0[0]; 9];
+        let job = Job::Fixed(&table, &words, [x, x * x], x, &w);
+        let input = Inputs::new(job)?.unwrap();
+        if shared.is_none() {
+            let plan = Plan::compile(job, &input)?;
+            shared = Some((input.key, plan));
+        } else {
+            assert!(shared.as_ref().unwrap().0 == input.key);
+        }
+        let (_, plan) = shared.as_mut().unwrap();
+        plan.constants = plan.bind(&input.params);
+        let line: Vec<_> = (0..input.width).map(challenge).collect();
+        assert_eq!(plan.run(plan.blocks.len() - 1, &line), native(job, &line));
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_n19() -> Result<()> {
     fixed_rows(None)
 }
@@ -355,6 +453,7 @@ pub(crate) fn device() -> Result<()> {
         .as_ref();
     generic(Some(gpu))?;
     fixed_rows(Some(gpu))?;
+    outer_rows(Some(gpu))?;
     zisk(Some(gpu))?;
     production(Some(gpu))
 }
@@ -393,6 +492,15 @@ fn n26_masked_lines() -> Result<()> {
             let job = Job::Late(shape, &r, [&[]; 4]);
             let mut plan = Plan::for_masks(job, 1 << 20, vec![mask])?;
             assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+            assert!(plan.slots <= 48);
+            if mask == all {
+                eprintln!(
+                    "{} all selectors slots={} code={}",
+                    String::from_utf8_lossy(shape),
+                    plan.slots,
+                    plan.code.len()
+                );
+            }
             // Reuse the same bytecode across different transcripts.
             for rho in [challenge(33), Ef::ZERO] {
                 r.point.early.rho = rho;
@@ -518,8 +626,8 @@ fn n26_production() -> Result<()> {
     production(None)
 }
 
-// The fixed machine packs its own copy, so the session can outlive Job.
-pub(crate) fn fixed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
+// The fixed and outer machines pack their own copies, so the session can outlive Job.
+pub(crate) fn packed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
     let sim = Simulation::new(job)?;
     let Base::Packed(data) = sim.base else {
         return Err("expected packed rows".into());

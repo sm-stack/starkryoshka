@@ -216,6 +216,7 @@ fn zerocheck(
     t: &mut StageATranscript,
     out: &mut Vec<u8>,
     tables: [&[Fp]; 4],
+    handles: [Option<&dyn starkryoshka_whir::accelerator::Resident>; 4],
     air: &(impl Air + Sync),
     relation: &Relation,
 ) -> Result<(Vec<Ef>, Openings)> {
@@ -228,7 +229,7 @@ fn zerocheck(
     let mut claim = Ef::ZERO;
     let mut cache = Vec::<Openings>::new();
     let mut device = accelerator::start(1 << height, |a| {
-        a.start(Job::Late(air.shape().as_ref(), relation, tables))
+        a.committed(Job::Late(air.shape().as_ref(), relation, tables), &handles)
     })?;
     for (j, &rho) in target.iter().enumerate() {
         #[cfg(test)]
@@ -333,15 +334,15 @@ impl Batch<'_> {
         context: Digest,
         [setup, witness]: [&[Fp]; 2],
         trees: Committed<'_, StageA>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Digest)> {
         let (w, s) = trees.roots();
         if self.commitments[index] != (s, setup[0])
             || self.commitments[index + 1] != (w, witness[0])
         {
             return Err(RvmError::Statement);
         }
-        let proof = trees
-            .prove_direct_dual(
+        let (proof, state) = trees
+            .prove_direct_dual_state(
                 context,
                 &weights(eq_table(self.point), self.eta),
                 Ef::from_base(witness[0]),
@@ -350,7 +351,7 @@ impl Batch<'_> {
                 horner(&self.open[index], self.eta),
             )
             .map_err(|_| RvmError::Whir)?;
-        Ok(proof.encode())
+        Ok((proof.encode(), state))
     }
 }
 
@@ -431,6 +432,7 @@ pub(super) fn run(
     shared: Option<&FixedCommitment>,
     quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
 ) -> Result<Vec<u8>> {
+    let mut timer = starkryoshka_transcript::phase("prep");
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
@@ -445,6 +447,7 @@ pub(super) fn run(
     {
         return Err(RvmError::Statement);
     }
+    timer.next("commit");
     let setup = if let Some(handle) = shared {
         if handle.0.params() != policy
             || (!Arc::ptr_eq(&base.columns[0], handle.0.table())
@@ -466,34 +469,44 @@ pub(super) fn run(
     let main = (base_trees.roots().0, values[0]);
     send(&mut out, main);
     let early = main_coins(&mut t, main)?;
+    timer.next("quotient");
     let (coords, q) = quotient(&mut t, &early)?;
     for v in q {
         out.extend(v.to_be_bytes());
     }
     let point = Point::new(&mut Native, early, coords, &q);
+    timer.next("first");
     let first = match prepared {
         Some(t) => t,
         None => witness.first(&base, &point)?,
     };
+    timer.next("commit");
     let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
     let one = (staged.root(), first[0]);
     send(&mut out, one);
     let bus = second_bus(&mut t, one)?;
+    timer.next("second");
     let second = witness.second(&base, &point, &first, &bus)?;
+    timer.next("commit");
     let late_trees = attach(staged, &second, keep)?;
     let two = (late_trees.roots().0, second[0]);
     send(&mut out, two);
     let relation = finish(&mut t, public, point, bus, two)?;
+    timer.next("zc");
+    let [fixed_tree, main_tree] = base_trees.residents();
+    let [first_tree, second_tree] = late_trees.residents();
     let (point, open) = zerocheck(
         &mut t,
         &mut out,
         [fixed, values, &first, &second],
+        [fixed_tree, main_tree, first_tree, second_tree],
         air,
         &relation,
     )?;
     for &v in open.as_flattened() {
         out.extend(v.to_be_bytes());
     }
+    timer.next("whir");
     let (eta, context) = batch(&mut t, &open)?;
     let batch = Batch {
         policy,
@@ -502,15 +515,20 @@ pub(super) fn run(
         open: &open,
         commitments: [key.fixed, main, one, two],
     };
-    let late = batch.prove_pair(2, context, [&first, &second], late_trees)?;
+    let (late, state) = batch.prove_pair(2, context, [&first, &second], late_trees)?;
     drop((first, second));
-    let state = batch.verify_pair(2, context, &late)?;
+    #[cfg(test)]
+    assert_eq!(state, batch.verify_pair(2, context, &late)?);
     out.extend(
         u32::try_from(late.len())
             .map_err(|_| RvmError::Encoding)?
             .to_be_bytes(),
     );
     out.extend(late);
-    out.extend(batch.prove_pair(0, continuation(state), [fixed, values], base_trees)?);
+    out.extend(
+        batch
+            .prove_pair(0, continuation(state), [fixed, values], base_trees)?
+            .0,
+    );
     Ok(out)
 }

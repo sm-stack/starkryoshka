@@ -909,6 +909,7 @@ mod prover {
             out.extend(first.to_be_bytes());
         };
         let mut t = start(key, &public)?;
+        let mut timer = starkryoshka_transcript::phase("commit");
         let staged =
             Committed::<StageA>::commit_setup(schedule, &trace.main).map_err(|_| RvmError::Whir)?;
         let main_first = trace.main[0];
@@ -917,8 +918,10 @@ mod prover {
         let bus = challenges::<2>(&mut t, b"bus")?;
         // The auxiliary table does not depend on alpha.
         let partial = relation(key, &public, bus, Ef::ZERO)?;
+        timer.next("aux");
         let aux = auxiliary(trace, &partial).ok_or(RvmError::Relation)?;
         let aux_first = aux[0];
+        timer.next("commit");
         let committed = staged.attach_witness(&aux).map_err(|_| RvmError::Whir)?;
         commit(&mut t, &committed.roots().0, aux_first)?;
         send(committed.roots().0, aux_first);
@@ -927,10 +930,14 @@ mod prover {
         let mut rho = vec![Ef::ZERO; row_log];
         t.challenge_fields(b"rho", 0, &mut rho)?;
 
+        timer.next("zc");
         let device = accelerator::start(1 << row_log, |a| {
             if let Some(layout) = (l as &dyn core::any::Any).downcast_ref::<crate::layout::Layout>()
             {
-                a.start(Job::Generic(layout, &relation, [&trace.main, &aux]))
+                a.committed(
+                    Job::Generic(layout, &relation, [&trace.main, &aux]),
+                    &committed.residents(),
+                )
             } else {
                 Ok(None)
             }
@@ -951,6 +958,7 @@ mod prover {
             honest,
             device,
         )?;
+        timer.next("whir");
         let eq = eq_table(&point);
         if honest {
             let selectors = l.selectors_at_point(&mut Native, &point);

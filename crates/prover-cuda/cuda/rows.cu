@@ -1,10 +1,24 @@
 // Compact dedicated tables hold four groups of 64 base columns. Expand
 // each to 64+20 lanes on the first fold only. At the boundary the shifted
 // pair is (last,0), even if another column follows it in memory.
-DEVICE ulonglong2 base_pair(const F *src, unsigned col, unsigned row,
+DEVICE ulonglong2 base_pair(const F *src,const F *t0,const F *t1,const F *t2,const F *t3, unsigned col, unsigned row,
                             unsigned height, unsigned mode) {
     unsigned shift=0;
-    if(mode==2) {
+    if(mode==3) {
+        unsigned t=col/84, lane=col%84;
+        src=t==0?t0:(t==1?t1:(t==2?t2:t3));
+        shift=lane/64;
+        col=lane%64;
+    } else if(mode==4) {
+        // Generic: main, shifted main, sums, inverse triples, shifted sums,
+        // then the compact selector table. INV = 20.
+        if(col<84) { src=t0; shift=col/64; col%=64; }
+        else if(col<126) {
+            src=t1;
+            shift=col>=123;
+            col=shift?col-123:(col<87?col-84:col-87+20);
+        } else col-=126;
+    } else if(mode==2) {
         unsigned lane=col%84;
         shift=lane/64;
         col=64*(col/84)+lane%64;
@@ -24,7 +38,7 @@ DEVICE Ef operand(unsigned id, Ef last, Ef previous, const Ef *constants, const 
     return {v[0],v[32],v[64]};
 }
 
-extern "C" __global__ void row_samples(const F *src, const Ef *eq,
+extern "C" __global__ void row_samples(const F *src,const F *t0,const F *t1,const F *t2,const F *t3, const Ef *eq,
         const ulonglong2 *blocks, const ulonglong2 *program, const Ef *constants,
         F *work, Ef *partial, unsigned slots, unsigned mode, unsigned skip,
         unsigned count, unsigned first) {
@@ -48,7 +62,7 @@ extern "C" __global__ void row_samples(const F *src, const Ef *eq,
         Ef last=v;
         if (op>=16) {
             if (mode) {
-                ulonglong2 p=base_pair(src,op-16,2*row,height,mode);
+                ulonglong2 p=base_pair(src,t0,t1,t2,t3,op-16,2*row,height,mode);
                 v={add(p.x,mul(sub(p.y,p.x),t)),0,0};
             } else {
                 const Ef *p=reinterpret_cast<const Ef*>(src)+(op-16)*height+2*row;
@@ -79,11 +93,11 @@ extern "C" __global__ void row_samples(const F *src, const Ef *eq,
     block_sum(mul(eq[row],v),out);
 }
 
-extern "C" __global__ void row_fold_base(const F *src, Ef *dst, const Ef *coin,
+extern "C" __global__ void row_fold_base(const F *src,const F *t0,const F *t1,const F *t2,const F *t3, Ef *dst, const Ef *coin,
         unsigned cells, unsigned pairs, unsigned mode) {
     unsigned i=tid();
     if(i>=cells) return;
-    ulonglong2 p=base_pair(src,i/pairs,2*(i%pairs),2*pairs,mode);
+    ulonglong2 p=base_pair(src,t0,t1,t2,t3,i/pairs,2*(i%pairs),2*pairs,mode);
     F d=sub(p.y,p.x);
     dst[i]={add(p.x,mul(coin->a,d)),mul(coin->b,d),mul(coin->c,d)};
 }
