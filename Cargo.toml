@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/prover-isa"]
 members = [
     "crates/field",
     "crates/transcript",

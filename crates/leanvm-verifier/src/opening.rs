@@ -74,10 +74,18 @@ impl Value {
         Self(core::array::from_fn(|i| self.0[i] ^ other.0[i]))
     }
     fn scale(self, k: u64) -> Self {
-        Self(self.0.map(|v| base_mul(v, k)))
+        Self(
+            starkryoshka_prover_isa::products(self.0, [k; 3])
+                .map_or_else(|| self.0.map(|v| base_mul(v, k)), |p| p.map(crate::field::reduce)),
+        )
     }
     fn product(self, other: Self) -> Self {
-        Self(extension_product(self.0, other.0))
+        let extend = |[a, b, c]: [u64; 3]| [a, b, c, a ^ b, a ^ c, b ^ c];
+        if let Some(products) = starkryoshka_prover_isa::products(extend(self.0), extend(other.0)) {
+            Self(crate::field::combine_products(products))
+        } else {
+            Self(extension_product(self.0, other.0))
+        }
     }
 }
 
@@ -126,7 +134,23 @@ fn encode_rows(values: &mut [u64], width: usize, mu: usize) {
             twist ^= basis[bit + 1 + bits.trailing_zeros() as usize][bit].limb();
             bits &= bits - 1;
         }
-        if bit < 4 {
+        // One dispatch for each eight-lane group, including both PMULL halves.
+        if starkryoshka_prover_isa::has_products() {
+            let (lo, hi) = block.split_at_mut(block.len() / 2);
+            let start = if width == WIDTH { 4 } else { 0 };
+            for (a, b) in lo.chunks_exact_mut(width).zip(hi.chunks_exact_mut(width)) {
+                let dst = a[start..start + 48].as_chunks_mut::<8>().0;
+                let src = b[start..start + 48].as_chunks_mut::<8>().0;
+                for (x, y) in dst.iter_mut().zip(src) {
+                    let products = starkryoshka_prover_isa::products(*y, [twist; 8])
+                        .unwrap_or_else(|| y.map(|v| crate::field::clmul(v, twist)));
+                    for j in 0..8 {
+                        x[j] ^= crate::field::reduce(products[j]);
+                        y[j] ^= x[j];
+                    }
+                }
+            }
+        } else if bit < 4 {
             butterflies::<16, 16>(block, twist, width);
         } else {
             butterflies::<256, 8>(block, twist, width);
@@ -540,5 +564,21 @@ fn packed_guest_kernels_match_scalar() {
         butterflies::<256, 8>(&mut other, twist, width);
         assert_eq!(block, expected);
         assert_eq!(other, expected);
+    }
+}
+
+#[test]
+fn binary_products_match_portable_kernels() {
+    let edge = [0, 1, 1 << 63, u64::MAX, 0x5555_5555_5555_5555];
+    for (offset, &k) in edge.iter().enumerate() {
+        let mut rhs = edge;
+        rhs.rotate_left(offset);
+        if let Some(products) = starkryoshka_prover_isa::products(edge, rhs) {
+            assert_eq!(products, core::array::from_fn(|i| crate::field::clmul(edge[i], rhs[i])));
+        }
+        let left = [edge[0], edge[2], edge[4]];
+        let right = [rhs[1], rhs[2], rhs[3]];
+        assert_eq!(Value(left).product(Value(right)).0, extension_product(left, right));
+        assert_eq!(Value(right).scale(k).0, right.map(|x| base_mul(x, k)));
     }
 }

@@ -378,10 +378,21 @@ impl AddAssign for E {
 /// Value-only kernel shared with the opening generator.
 #[inline]
 pub(crate) fn extension_product([a0, a1, a2]: [u64; 3], [b0, b1, b2]: [u64; 3]) -> [u64; 3] {
-    let (p0, p1, p2) = (clmul(a0, b0), clmul(a1, b1), clmul(a2, b2));
-    let e1 = clmul(a0 ^ a1, b0 ^ b1) ^ p0 ^ p1;
-    let e2 = clmul(a0 ^ a2, b0 ^ b2) ^ p0 ^ p2 ^ p1;
-    let e3 = clmul(a1 ^ a2, b1 ^ b2) ^ p1 ^ p2;
+    combine_products([
+        clmul(a0, b0),
+        clmul(a1, b1),
+        clmul(a2, b2),
+        clmul(a0 ^ a1, b0 ^ b1),
+        clmul(a0 ^ a2, b0 ^ b2),
+        clmul(a1 ^ a2, b1 ^ b2),
+    ])
+}
+
+#[inline]
+pub(crate) fn combine_products([p0, p1, p2, q1, q2, q3]: [u128; 6]) -> [u64; 3] {
+    let e1 = q1 ^ p0 ^ p1;
+    let e2 = q2 ^ p0 ^ p2 ^ p1;
+    let e3 = q3 ^ p1 ^ p2;
     [reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2)]
 }
 

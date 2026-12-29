@@ -1,9 +1,16 @@
 use super::{Fp, KEYS_16, PARTIAL, external};
 use starkryoshka_field::packed::Packed;
 
-// On AArch64 keep the linear layers packed, but cross from NEON to
+// On NEON and BMI2 targets keep the linear layers packed, but cross from vector to
 // scalar registers only once per seventh power, not once per product.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "bmi2",
+        any(target_feature = "avx2", target_feature = "avx512f")
+    )
+))]
 #[inline]
 fn seventh(x: Packed, key: Fp) -> Packed {
     use super::mul;
@@ -21,7 +28,14 @@ fn seventh(x: Packed, key: Fp) -> Packed {
     }))
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "bmi2",
+        any(target_feature = "avx2", target_feature = "avx512f")
+    )
+)))]
 #[inline]
 fn seventh(x: Packed, key: Fp) -> Packed {
     let x = x + Packed::splat(key);

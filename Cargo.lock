@@ -418,6 +418,7 @@ dependencies = [
  "miniz_oxide",
  "rayon",
  "starkryoshka-field",
+ "starkryoshka-prover-isa",
  "starkryoshka-transcript",
 ]
 
@@ -431,6 +432,10 @@ dependencies = [
  "starkryoshka-transcript",
  "tempfile",
 ]
+
+[[package]]
+name = "starkryoshka-prover-isa"
+version = "0.1.0"
 
 [[package]]
 name = "starkryoshka-rvm"
@@ -482,6 +487,7 @@ dependencies = [
  "hex-literal",
  "rayon",
  "starkryoshka-field",
+ "starkryoshka-prover-isa",
  "tiny-keccak",
 ]
 

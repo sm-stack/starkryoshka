@@ -1,4 +1,4 @@
-//! Register-resident two-way safe-Rust Keccak-f[1600] with fully unrolled Rho/Pi.
+//! Paired Keccak-f[1600] with a safe scalar fallback and unrolled Rho/Pi.
 use crate::{Digest, Domain, TranscriptError};
 use starkryoshka_field::{BASE_BYTES, Element};
 
@@ -173,11 +173,24 @@ pub(crate) fn keccak_f1600(s: &mut [u64; 25]) {
 }
 
 #[inline]
-fn absorb_block(state: &mut [u64; 25], block: &[u8; RATE]) {
-    for (dst, chunk) in state[..RATE_WORDS].iter_mut().zip(block.as_chunks::<8>().0) {
-        *dst ^= u64::from_le_bytes(*chunk);
+fn permute_pair(states: &mut [[u64; 25]; 2]) {
+    #[cfg(feature = "prover")]
+    if starkryoshka_prover_isa::keccak_pair(states, &RC) {
+        return;
     }
-    keccak_f1600(state);
+    for state in states {
+        keccak_f1600(state);
+    }
+}
+
+#[inline]
+fn absorb_pair(states: &mut [[u64; 25]; 2], blocks: &[[u8; RATE]; 2]) {
+    for (state, block) in states.iter_mut().zip(blocks) {
+        for (dst, chunk) in state[..RATE_WORDS].iter_mut().zip(block.as_chunks::<8>().0) {
+            *dst ^= u64::from_le_bytes(*chunk);
+        }
+    }
+    permute_pair(states);
 }
 
 #[inline]
@@ -189,7 +202,7 @@ fn extract_digest(state: &[u64; 25]) -> Digest {
     out
 }
 
-fn hash_node_fast(tree_id: u8, parent_depth: u32, left: &Digest, right: &Digest) -> Digest {
+fn node_block(tree_id: u8, parent_depth: u32, (left, right): (&Digest, &Digest)) -> [u8; RATE] {
     let mut block = [0u8; RATE];
     block[0] = Domain::Node as u8;
     block[1..5].copy_from_slice(&4u32.to_be_bytes());
@@ -203,9 +216,7 @@ fn hash_node_fast(tree_id: u8, parent_depth: u32, left: &Digest, right: &Digest)
     block[58..90].copy_from_slice(right);
     block[90] = 0x01;
     block[RATE - 1] |= 0x80;
-    let mut state = [0u64; 25];
-    absorb_block(&mut state, &block);
-    extract_digest(&state)
+    block
 }
 
 /// Hash four Merkle internal nodes (`Domain::Node`, 90-byte single-block frame).
@@ -214,25 +225,24 @@ pub(crate) fn hash_nodes_x4(
     parent_depth: u32,
     pairs: [(&Digest, &Digest); 4],
 ) -> [Digest; 4] {
-    [
-        hash_node_fast(tree_id, parent_depth, pairs[0].0, pairs[0].1),
-        hash_node_fast(tree_id, parent_depth, pairs[1].0, pairs[1].1),
-        hash_node_fast(tree_id, parent_depth, pairs[2].0, pairs[2].1),
-        hash_node_fast(tree_id, parent_depth, pairs[3].0, pairs[3].1),
-    ]
+    let mut out = [[0; 32]; 4];
+    for (pair, dst) in pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<2>().0)
+    {
+        let mut states = [[0; 25]; 2];
+        absorb_pair(
+            &mut states,
+            &pair.map(|p| node_block(tree_id, parent_depth, p)),
+        );
+        *dst = states.each_ref().map(extract_digest);
+    }
+    out
 }
 
-fn hash_field_leaf_fast<T: Element>(
-    tree_id: u8,
-    index: u64,
-    values: &[T],
-) -> Result<Digest, TranscriptError> {
-    let payload_len = values
-        .len()
-        .checked_mul(T::DEGREE * BASE_BYTES)
-        .ok_or(TranscriptError::FrameOverflow)?;
-    let payload_u32 = u32::try_from(payload_len).map_err(|_| TranscriptError::FrameOverflow)?;
-    let mut state = [0u64; 25];
+fn leaf_header(tree_id: u8, index: u64, payload_u32: u32) -> [u8; RATE] {
     let mut block = [0u8; RATE];
     block[0] = Domain::Leaf as u8;
     block[1..5].copy_from_slice(&3u32.to_be_bytes());
@@ -241,48 +251,62 @@ fn hash_field_leaf_fast<T: Element>(
     block[10..14].copy_from_slice(&8u32.to_be_bytes());
     block[14..22].copy_from_slice(&index.to_be_bytes());
     block[22..26].copy_from_slice(&payload_u32.to_be_bytes());
-    let mut pos = 26usize;
-
-    for v in values {
-        for x in v.coefficients() {
-            let bytes = x.to_be_bytes();
-            if pos + 8 <= RATE {
-                block[pos..pos + 8].copy_from_slice(&bytes);
-                pos += 8;
-                if pos == RATE {
-                    absorb_block(&mut state, &block);
-                    pos = 0;
-                }
-            } else {
-                let first = RATE - pos;
-                block[pos..RATE].copy_from_slice(&bytes[..first]);
-                absorb_block(&mut state, &block);
-                let rem = 8 - first;
-                block[..rem].copy_from_slice(&bytes[first..]);
-                pos = rem;
-            }
-        }
-    }
-
-    block[pos..RATE].fill(0);
-    block[pos] = 0x01;
-    block[RATE - 1] |= 0x80;
-    absorb_block(&mut state, &block);
-    Ok(extract_digest(&state))
+    block
 }
 
-/// Hash four equal-length Merkle field leaves (`Domain::Leaf`).
+/// Hash four equal-length Merkle field leaves, two frames at a time.
 pub(crate) fn hash_field_leaves_x4<T: Element>(
     tree_id: u8,
     indices: [u64; 4],
     values: [&[T]; 4],
 ) -> Result<[Digest; 4], TranscriptError> {
-    Ok([
-        hash_field_leaf_fast(tree_id, indices[0], values[0])?,
-        hash_field_leaf_fast(tree_id, indices[1], values[1])?,
-        hash_field_leaf_fast(tree_id, indices[2], values[2])?,
-        hash_field_leaf_fast(tree_id, indices[3], values[3])?,
-    ])
+    use crate::Hasher as _;
+    let mut out = [[0; 32]; 4];
+    for i in [0, 2] {
+        let len = values[i].len();
+        if len != values[i + 1].len() {
+            for k in [i, i + 1] {
+                out[k] = crate::Keccak256Hasher::hash_fields(
+                    Domain::Leaf,
+                    &[&[tree_id], &indices[k].to_be_bytes()],
+                    values[k],
+                )?;
+            }
+            continue;
+        }
+        let bytes = len
+            .checked_mul(T::DEGREE * BASE_BYTES)
+            .ok_or(TranscriptError::FrameOverflow)?;
+        let bytes = u32::try_from(bytes).map_err(|_| TranscriptError::FrameOverflow)?;
+        let mut blocks = [i, i + 1].map(|k| leaf_header(tree_id, indices[k], bytes));
+        let mut states = [[0; 25]; 2];
+        let mut pos = 26;
+        for (&left, &right) in values[i].iter().zip(values[i + 1]) {
+            for (x, y) in left.coefficients().iter().zip(right.coefficients()) {
+                let words = [x.to_be_bytes(), y.to_be_bytes()];
+                let take = (RATE - pos).min(8);
+                for (block, word) in blocks.iter_mut().zip(words) {
+                    block[pos..pos + take].copy_from_slice(&word[..take]);
+                }
+                pos += take;
+                if pos == RATE {
+                    absorb_pair(&mut states, &blocks);
+                    pos = 8 - take;
+                    for (block, word) in blocks.iter_mut().zip(words) {
+                        block[..pos].copy_from_slice(&word[take..]);
+                    }
+                }
+            }
+        }
+        for block in &mut blocks {
+            block[pos..].fill(0);
+            block[pos] = 1;
+            block[RATE - 1] |= 0x80;
+        }
+        absorb_pair(&mut states, &blocks);
+        out[i..i + 2].copy_from_slice(&states.each_ref().map(extract_digest));
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "prover")]
@@ -365,29 +389,25 @@ pub(crate) fn grind_keccak(
                 if n >= best.load(Ordering::Relaxed) {
                     return;
                 }
-                let mut st = [0u64; 25];
-                st[..RATE_WORDS].copy_from_slice(&base_words);
-                let nb = n.to_be_bytes();
-                let w6_hi =
-                    (u64::from(nb[0]) << 40) | (u64::from(nb[1]) << 48) | (u64::from(nb[2]) << 56);
-                let w7_lo = u64::from(nb[3])
-                    | (u64::from(nb[4]) << 8)
-                    | (u64::from(nb[5]) << 16)
-                    | (u64::from(nb[6]) << 24)
-                    | (u64::from(nb[7]) << 32);
-                st[6] = w6_fixed | w6_hi;
-                st[7] = w7_fixed | w7_lo;
-                keccak_f1600(&mut st);
-                let ok = if pow_bits <= 64 {
-                    st[0].swap_bytes().leading_zeros() >= pow_bits
-                } else {
-                    leading_zeros_digest(&st) >= pow_bits
-                };
-                if ok {
-                    best.fetch_min(n, Ordering::Relaxed);
-                    return;
+                let mut states = [n, n + 1].map(|nonce| {
+                    let mut st = [0u64; 25];
+                    st[..RATE_WORDS].copy_from_slice(&base_words);
+                    let word = nonce.swap_bytes();
+                    st[6] = w6_fixed | (word << 40);
+                    st[7] = w7_fixed | (word >> 24);
+                    st
+                });
+                permute_pair(&mut states);
+                for st in &states {
+                    if n == end {
+                        break;
+                    }
+                    if leading_zeros_digest(st) >= pow_bits {
+                        best.fetch_min(n, Ordering::Relaxed);
+                        return;
+                    }
+                    n += 1;
                 }
-                n += 1;
             }
         });
         let found = best.load(Ordering::Relaxed);
@@ -412,5 +432,18 @@ pub(crate) fn grind_keccak(
             return Err(TranscriptError::NonceExhausted);
         };
         lo = next;
+    }
+}
+
+#[test]
+fn independent_states_match_scalar() {
+    let mut pair = [[0; 25], core::array::from_fn(|i| !(i as u64))];
+    for _ in 0..17 {
+        let mut reference = pair;
+        for state in &mut reference {
+            keccak_f1600(state);
+        }
+        permute_pair(&mut pair);
+        assert_eq!(pair, reference);
     }
 }

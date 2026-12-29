@@ -8,6 +8,8 @@ export CARGO_BUILD_JOBS = 1
 
 check: verifier
 	cargo fmt --all --check
+	cargo fmt --manifest-path crates/prover-isa/Cargo.toml --check
+	cargo clippy --locked --manifest-path crates/prover-isa/Cargo.toml --target-dir "$${CARGO_TARGET_DIR:-target}" -- -D warnings
 	cargo clippy --locked --release -j 1 --workspace --all-targets --all-features -- -D warnings
 	cargo check --locked --release -j 1 --workspace --no-default-features --lib
 	$(PYTHON) scripts/vmless.py sources
@@ -20,7 +22,7 @@ verifier:
 	"$${CARGO_TARGET_DIR:-target}/release/starkryoshka" verify all
 	@set -e; for selection in '-p starkryoshka-cli' '--workspace --no-default-features'; do \
 		tree=$$(cargo tree --locked $$selection --edges normal,build --prefix none); \
-		if printf '%s\n' "$$tree" | grep -E '^(wide|bytemuck|rayon|tempfile|getrandom) '; then \
+		if printf '%s\n' "$$tree" | grep -E '^(starkryoshka-prover-isa|wide|bytemuck|rayon|tempfile|getrandom) '; then \
 			echo "Prover dependency in verifier graph ($$selection)" >&2; exit 1; \
 		fi; \
 	done

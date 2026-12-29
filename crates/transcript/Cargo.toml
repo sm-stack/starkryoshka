@@ -9,9 +9,10 @@ metrics = ["std"]
 default = []
 alloc = ["starkryoshka-field/alloc"]
 std = ["alloc", "starkryoshka-field/std"]
-prover = ["std", "starkryoshka-field/prover", "dep:rayon"]
+prover = ["std", "starkryoshka-field/prover", "dep:rayon", "dep:starkryoshka-prover-isa"]
 
 [dependencies]
+starkryoshka-prover-isa = { path = "../prover-isa", optional = true }
 rayon = { version = "1.12", optional = true }
 starkryoshka-field.workspace = true
 tiny-keccak.workspace = true
