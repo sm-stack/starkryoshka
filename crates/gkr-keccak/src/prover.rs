@@ -2,7 +2,6 @@
 pub(super) mod kernels;
 use super::{GkrKeccakMembership, RC, ROT, Secret, Statement, batch_log, pi, shift};
 use alloc::{vec, vec::Vec};
-use rayon::prelude::*;
 
 /// Unpadded permutation state in x + 5y order.
 pub type State = [u64; 25];
@@ -86,20 +85,6 @@ impl KeccakBatch {
         }
         Some(batch)
     }
-    /// W in LSB-first (z, instance, lane) order.
-    #[must_use]
-    pub fn witness_bits(&self) -> Vec<u64> {
-        let n = self.table.len() * 64;
-        let mut out = vec![0; 32 * n];
-        out.par_chunks_mut(n).enumerate().for_each(|(l, col)| {
-            for (dst, row) in col.as_chunks_mut::<64>().0.iter_mut().zip(&self.table) {
-                for (z, v) in dst.iter_mut().enumerate() {
-                    *v = (row[l] >> z) & 1;
-                }
-            }
-        });
-        out
-    }
     /// Linear layer outputs for one round.
     #[must_use]
     pub fn intermediate(&self, r: usize) -> Option<&[State]> {
@@ -120,11 +105,11 @@ use starkryoshka_leanpcs::{
     HashSuite, PcsError,
     prover::{commit, open},
 };
-struct Writer<'a> {
-    batch: &'a KeccakBatch,
-    stream: Vec<E>,
-    data: Vec<E>,
-    free: Vec<u64>,
+pub(crate) struct Writer<'a> {
+    pub(crate) batch: &'a KeccakBatch,
+    pub(crate) stream: Vec<E>,
+    pub(crate) data: Vec<E>,
+    pub(crate) packed: Vec<u64>,
 }
 impl Channel for Writer<'_> {
     fn exchange<const N: usize>(&mut self, v: [E; N]) -> Result<[E; N], PcsError> {
@@ -134,13 +119,8 @@ impl Channel for Writer<'_> {
     fn masks(&self) -> &[E] {
         &self.data
     }
-    fn folded_rows(&mut self, weights: &[E], _: E, gamma: E) -> Vec<[E; 2]> {
-        (0..SIZE)
-            .map(|i| [self.data[i] + gamma * self.data[i + SIZE], weights[i]])
-            .collect()
-    }
-    fn free(&self) -> &[u64] {
-        &self.free
+    fn packed(&self) -> &[u64] {
+        &self.packed
     }
     fn table(&self) -> &[[u64; 32]] {
         &self.batch.table
@@ -171,51 +151,46 @@ pub(crate) fn build<H: HashSuite>(
     mut mark: impl FnMut(),
 ) -> Result<Proof<H>, PcsError> {
     let mut rng = ChaCha12Rng::from_seed(seed);
-    let mut bits = batch.witness_bits();
-    let n = bits.len() / 32;
-    let free: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
-    bits[31 * n..].copy_from_slice(&free);
-    let witness = masked(bits, &mut rng);
+    let mut packed: Vec<_> = (0..4096).map(|_| rng.next_u64()).collect();
+    for (j, row) in batch.table.iter().enumerate() {
+        for l in 0..30 {
+            packed[l * 64 + j] = row[l];
+        }
+    }
     let mut data: Vec<E> = (0..2 * SIZE)
         .map(|_| E::new(rng.next_u64(), rng.next_u64(), rng.next_u64()))
         .collect();
     for [a, b, c] in triples() {
         data[c] = data[a] * data[b];
     }
-    let packed = data
-        .iter()
-        .flat_map(|x| {
-            let [a, b, c] = x.limbs();
-            [a, b, c, 0]
-        })
-        .collect();
-    let packed = masked(packed, &mut rng);
+    // Each quarter shares the low bit with W's instance parity.
+    // Interleave M and Z so this bit selects between the two.
+    let mut words = packed.clone();
+    for limb in 0..3 {
+        for i in 0..SIZE {
+            words.extend([data[i].limbs()[limb], data[i + SIZE].limbs()[limb]]);
+        }
+    }
+    let layout = masked(words, &mut rng);
     mark();
-    // Finish both layouts in stream order before scheduling independent trees.
-    let (w, masks) = rayon::join(|| commit::<H>(witness), || commit::<H>(packed));
-    let (w, masks) = (w?, masks?);
+    let c = commit::<H>(layout)?;
     mark();
-    let roots = [w.root(), masks.root()];
+    let root = c.root();
     let mut writer = Writer {
         batch,
         stream: vec![],
         data,
-        free,
+        packed,
     };
-    let [input, aux] = reduce::<H>(s, roots[0], roots[1], &mut writer)?;
+    let claim = reduce::<H>(s, root, &mut writer)?;
     mark();
-    let (w, m) = rayon::join(
-        || open(w, &input.point, input.value),
-        || open(masks, &aux.point, aux.value),
-    );
-    let openings = [w?, m?];
+    let opening = open(c, &claim.point, claim.value)?;
     Ok(Proof {
-        roots,
+        root,
         stream: writer.stream,
-        openings,
+        opening,
     })
 }
-
 /// Failure during proof construction.
 #[derive(Debug)]
 pub enum Error {
@@ -228,7 +203,7 @@ pub enum Error {
 }
 
 /// Generate an experimental membership proof with fresh private randomness.
-/// The full simulation argument is pending. Use synthetic inputs only.
+/// See the conditional simulation argument in the README. Use synthetic inputs only.
 ///
 /// # Errors
 /// Rejects malformed witnesses, randomness failures and protocol errors.
@@ -237,4 +212,83 @@ pub fn prove<H: HashSuite>(s: &Statement, w: &Secret) -> Result<Proof<H>, Error>
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| Error::Entropy)?;
     build::<H>(s, &batch, seed, || {}).map_err(Error::Protocol)
+}
+
+// A column of the final sumcheck transcript as a K-linear function of Z.
+// g(0) in the first round contains no Z. In the last round g(2) follows
+// from g(0), the Boolean sum and the two nonzero terminal weights.
+pub(crate) fn blind_column(
+    mut i: usize,
+    levels: &[Vec<E>],
+    r: &[E],
+) -> [starkryoshka_leanpcs::K; 78] {
+    use starkryoshka_leanpcs::K;
+    let mut col = [K::ZERO; 78];
+    let mut scale = E::ONE;
+    for (j, (&x, w)) in r.iter().zip(levels).enumerate() {
+        let one = i & 1 == 1;
+        i >>= 1;
+        let (a, b) = (w[2 * i], w[2 * i + 1]);
+        if j != 0 && !one {
+            col[6 * j - 3..6 * j].copy_from_slice(&(scale * a).limbs().map(K));
+        }
+        if j != 13 {
+            let t = E::GEN;
+            let y = if one { t } else { E::ONE + t };
+            col[6 * j..6 * j + 3].copy_from_slice(&(scale * y * (a + t * (a + b))).limbs().map(K));
+        }
+        scale *= if one { x } else { E::ONE + x };
+    }
+    col
+}
+
+pub(crate) fn weight_levels(weights: Vec<E>, r: &[E]) -> Vec<Vec<E>> {
+    let mut levels = vec![weights];
+    for (i, &x) in r[..13].iter().enumerate() {
+        levels.push(
+            levels[i]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[a, b]| kernels::xor(a, kernels::mul(x, kernels::xor(a, b))))
+                .collect(),
+        );
+    }
+    levels
+}
+
+pub(crate) fn blind_rank(weights: Vec<E>, r: &[E]) -> bool {
+    use starkryoshka_leanpcs::K;
+    let levels = weight_levels(weights, r);
+    if levels[13].contains(&E::ZERO) {
+        return false;
+    }
+    let mut basis = vec![[K::ZERO; 78]; 78];
+    let mut rank = 0;
+    // Spread pivots across both halves and all three limbs.
+    for j in 0..192 {
+        let mut v = blind_column(8 * ((j * 997) % SIZE) + 3 + 2 * (j % 3), &levels, r);
+        for (i, b) in basis.iter_mut().enumerate() {
+            let c = v[i];
+            if c == K::ZERO {
+                continue;
+            }
+            if b[i] == K::ZERO {
+                let inv = c.inv();
+                for (x, &y) in b[i..].iter_mut().zip(&v[i..]) {
+                    *x = y * inv;
+                }
+                rank += 1;
+                if rank == 78 {
+                    return true;
+                }
+                break;
+            }
+            for (x, &y) in v[i..].iter_mut().zip(&b[i..]) {
+                *x = *x + c * y;
+            }
+        }
+    }
+
+    false
 }

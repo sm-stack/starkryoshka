@@ -1,11 +1,11 @@
-//! Sparse linear forms in one E-valued table. The second half of the
-//! commitment is an independent vector used only for the last sumcheck.
+//! Sparse equations for M. Independent Z entries alternate with M in
+//! each of the three limb quarters and blind the combined sumcheck.
 use super::{E, eq_kernel, shift};
 use alloc::{vec, vec::Vec};
 use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim};
 
-pub(crate) const SIZE: usize = 4096;
-pub(super) const DIGEST: usize = 1800;
+pub(crate) const SIZE: usize = 2048;
+pub(super) const DIGEST: usize = 265;
 pub(super) const WIRE: usize = DIGEST + 1;
 const SQUARE: usize = WIRE + 30;
 const MUX: usize = SQUARE + 30;
@@ -13,11 +13,11 @@ const DUMMY: usize = MUX + 8;
 pub(super) const FIRST_COEFF: usize = DUMMY + 3;
 
 pub(crate) fn triples() -> Vec<[usize; 3]> {
-    let mut triples = Vec::with_capacity(638);
+    let mut triples = Vec::with_capacity(158);
     for r in 0..24 {
-        let base = r * 75;
-        for i in 0..25 {
-            triples.push([base + shift(i, 1), base + shift(i, 2), base + 50 + i]);
+        let base = r * 10;
+        for i in 0..5 {
+            triples.push([base + shift(i, 1), base + shift(i, 2), base + 5 + i]);
         }
     }
     for i in 0..30 {
@@ -115,32 +115,44 @@ impl Ledger {
 
 use super::reduction::{Channel, Game, Result, check, dot};
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
-    // A free row at index 1023 blinds all three terminal projections.
+    // A free row at index 255 blinds all three terminal projections.
     // Its selector is zero throughout the Boolean constraint sum.
     pub fn products(&mut self) -> Result<()> {
         let indices = triples();
-        let mut selector = eq_kernel(&self.draw(10));
+        #[cfg(all(test, feature = "prover"))]
+        if let Some(rec) = self.io.reconstruction() {
+            for &[a, b, c] in &indices {
+                rec.data[c] = rec.data[a] * rec.data[b];
+            }
+        }
+        let mut selector = eq_kernel(&self.draw(8));
         selector[indices.len()..].fill(E::ZERO);
-        let mut rows = Vec::new();
+        let mut rows = Vec::<[E; 4]>::new();
         if !self.io.masks().is_empty() {
             let data = self.io.masks();
-            rows.resize(1024, [E::ZERO; 4]);
+            rows.resize(256, [E::ZERO; 4]);
             for (k, &[a, b, c]) in indices.iter().enumerate() {
                 rows[k] = [data[a], data[b], data[c], selector[k]];
             }
-            rows[1023][..3].copy_from_slice(&data[DUMMY..DUMMY + 3]);
+            rows[255][..3].copy_from_slice(&data[DUMMY..DUMMY + 3]);
         }
         let (p, end, row) =
-            self.sumcheck(E::ZERO, 10, true, rows, |v| v[3] * (v[0] * v[1] + v[2]))?;
+            self.sumcheck(E::ZERO, 8, true, rows, |v| v[3] * (v[0] * v[1] + v[2]))?;
         let v = self.send([row[0], row[1], row[2]])?;
         let e = eq_kernel(&p);
-        check(e[1023] != E::ZERO)?;
+        check(e[255] != E::ZERO)?;
+        #[cfg(all(test, feature = "prover"))]
+        if let Some(rec) = self.io.reconstruction() {
+            for i in 0..3 {
+                rec.data[DUMMY + i] += (v[i] + row[i]) * e[255].inv();
+            }
+        }
         self.ledger.finish(
             end + dot(&selector, &e) * (v[0] * v[1] + v[2]),
             Form::default(),
         );
         for i in 0..3 {
-            let mut form = Form(vec![(DUMMY + i, e[1023])]);
+            let mut form = Form(vec![(DUMMY + i, e[255])]);
             for (k, ids) in indices.iter().enumerate() {
                 form.0.push((ids[i], e[k]));
             }
@@ -149,37 +161,93 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         Ok(())
     }
 
-    pub fn bind<H: HashSuite>(&mut self, root: H::Root) -> Result<PcsClaim<H>> {
-        let (weights, target) = self.ledger.batch(self.sponge.sample());
-        check(weights.iter().any(|&x| x != E::ZERO))?;
-        let data = self.io.masks();
-        let blind = if data.is_empty() {
-            E::ZERO
-        } else {
-            dot(&weights, &data[SIZE..])
-        };
-        let [sum] = self.send([blind])?;
-        let gamma = self.sponge.sample();
-        check(gamma != E::ZERO && gamma != E::ONE)?;
-        let rows = self.io.folded_rows(&weights, target + gamma * sum, gamma);
-        self.ledger.finalizing = true;
-        let (p, end, row) =
-            self.sumcheck(target + gamma * sum, 12, false, rows, |v| v[0] * v[1])?;
-        let [value] = self.send([row[0]])?;
-        check(end == value * dot(&weights, &eq_kernel(&p)))?;
-        // Four little-endian slots per E element, with weights 1,Y,Y²,Y³.
+    pub fn bind<H: HashSuite>(
+        &mut self,
+        root: H::Root,
+        p: &[E],
+        slices: &[E; 64],
+    ) -> Result<PcsClaim<H>> {
+        let coins = core::array::from_fn(|_| self.sponge.sample());
+        let (target, weight) =
+            starkryoshka_leanvm_verifier::ring_switch_challenges(p.to_vec(), slices, &coins);
+        let (m, v) = self.ledger.batch(self.sponge.sample());
+        let beta = self.sponge.sample();
+        check(beta != E::ZERO && m.iter().any(|&x| x != E::ZERO))?;
+        #[cfg(all(test, feature = "prover"))]
+        self.io.simulate_final(&m, v);
         let y = E::new(0, 1, 0);
-        let y2 = y * y;
-        let scale = (E::ONE + gamma).inv();
-        let mut point = vec![y * (E::ONE + y).inv(), y2 * (E::ONE + y2).inv()];
-        point.extend(p);
-        point.push(gamma * scale);
-        point.insert(10, E::ONE);
-        point.insert(11, E::ZERO);
-        Ok(PcsClaim {
-            root,
-            point,
-            value: value * scale * ((E::ONE + y) * (E::ONE + y2)).inv(),
-        })
+        let basis = [E::ZERO, E::ONE, y, y * y];
+        // Fold the instance parity (M/Z selector), then quarters, then x.
+        #[cfg(not(feature = "prover"))]
+        let rows = Vec::<[E; 2]>::new();
+        #[cfg(feature = "prover")]
+        let mut rows = Vec::<[E; 2]>::new();
+        #[cfg(feature = "prover")]
+        if !self.io.masks().is_empty() {
+            use super::prover::kernels::mul;
+            use rayon::prelude::*;
+            let a = super::prover::kernels::ring_weights(p, &coins);
+            let data = self.io.masks();
+            let packed = self.io.packed();
+            rows = (0..8 * SIZE)
+                .into_par_iter()
+                .map(|i| {
+                    let (x, q, h) = (i / 8, i / 2 % 4, i % 2);
+                    if q == 0 {
+                        [E::new(packed[2 * x + h], 0, 0), a[2 * x + h]]
+                    } else {
+                        [
+                            E::new(data[x + h * SIZE].limbs()[q - 1], 0, 0),
+                            if h == 0 {
+                                mul(beta, mul(basis[q], m[x]))
+                            } else {
+                                E::ZERO
+                            },
+                        ]
+                    }
+                })
+                .collect();
+        }
+        #[cfg(feature = "prover")]
+        let weights: Vec<_> = rows.iter().map(|v| v[1]).collect();
+        #[cfg(all(test, feature = "prover"))]
+        if let Some(rec) = self.io.reconstruction() {
+            rec.finalizing = true;
+        }
+        self.ledger.finalizing = true;
+        let (r, end, row) = self.sumcheck(target + beta * v, 14, false, rows, |v| {
+            #[cfg(feature = "prover")]
+            {
+                super::prover::kernels::mul(v[0], v[1])
+            }
+            #[cfg(not(feature = "prover"))]
+            {
+                v[0] * v[1]
+            }
+        })?;
+        #[cfg(feature = "prover")]
+        if !weights.is_empty() {
+            #[cfg(test)]
+            if let Some(rec) = self.io.reconstruction() {
+                rec.fit_z(weights.clone(), &r);
+            }
+            check(super::prover::blind_rank(weights, &r))?;
+        }
+        let q = eq_kernel(&r[1..3]);
+        let mut point = vec![r[0]];
+        point.extend_from_slice(&r[3..]);
+        let a = q[0] * weight(&point)?
+            + beta * (E::ONE + r[0]) * dot(&basis, &q) * dot(&m, &eq_kernel(&r[3..]));
+        check(a != E::ZERO)?;
+        point.extend_from_slice(&r[1..3]);
+        point.insert(9, E::ONE);
+        point.insert(10, E::ZERO);
+        let value = end * a.inv();
+        #[cfg(all(test, feature = "prover"))]
+        if self.io.reconstruction().is_some() {
+            return Ok(PcsClaim { root, point, value });
+        }
+        check(self.io.masks().is_empty() || value == row[0])?;
+        Ok(PcsClaim { root, point, value })
     }
 }

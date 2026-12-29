@@ -52,41 +52,36 @@ fn permutation_and_membership() -> OptionResult {
 }
 type OptionResult = Result<(), &'static str>;
 fn check_payload<H: HashSuite>(proof: &Proof<H>) -> Result<(), PcsError> {
-    // d5eebb0, seed [7; 32]. Pin all payload components independently
+    // V2, seed [7; 32]. Pin all payload components independently
     // of verifier acceptance, including the first valid grinding nonces.
     use starkryoshka_leanpcs::Duplex;
     let mut bytes = Vec::new();
-    for root in proof.roots {
-        bytes.extend_from_slice(H::Sponge::encode(root).as_ref());
-    }
+    bytes.extend_from_slice(H::Sponge::encode(proof.root).as_ref());
     for x in &proof.stream {
         for limb in x.limbs() {
             bytes.extend(limb.to_le_bytes());
         }
     }
-    for opening in &proof.openings {
-        bytes.extend(opening);
-    }
+    bytes.extend_from_slice(&proof.opening);
     let pin = match H::LOG_INV_RATE {
-        1 => [
-            220, 196, 220, 149, 133, 91, 126, 162, 10, 18, 89, 119, 136, 10, 248, 111, 37, 182,
-            143, 53, 36, 38, 64, 95, 177, 5, 64, 179, 233, 35, 52, 56, 15, 121, 235, 192, 86, 118,
-            11, 85,
-        ],
         2 => [
-            30, 243, 64, 56, 32, 181, 180, 209, 223, 216, 168, 67, 134, 249, 162, 49, 160, 150,
-            154, 250, 161, 237, 14, 237, 186, 246, 142, 136, 192, 50, 28, 246, 124, 109, 82, 89, 1,
-            171, 163, 54,
+            14, 71, 67, 167, 213, 8, 183, 43, 93, 251, 119, 181, 162, 149, 108, 144, 122, 167, 145,
+            47, 131, 19, 191, 239, 218, 2, 62, 23, 191, 59, 109, 101, 152, 223, 110, 73, 186, 197,
+            201, 180,
+        ],
+        1 => [
+            156, 186, 46, 165, 80, 244, 75, 18, 185, 33, 140, 3, 203, 41, 118, 101, 192, 187, 155,
+            139, 51, 67, 96, 30, 80, 6, 178, 80, 165, 129, 133, 111, 218, 149, 116, 70, 19, 129,
+            207, 195,
         ],
         4 => [
-            191, 29, 14, 27, 191, 116, 102, 88, 8, 43, 110, 27, 71, 116, 186, 90, 7, 197, 188, 142,
-            183, 162, 201, 42, 139, 32, 202, 181, 23, 167, 92, 105, 224, 94, 133, 1, 217, 188, 79,
-            188,
+            129, 70, 227, 180, 122, 123, 31, 254, 98, 58, 110, 217, 74, 91, 87, 94, 229, 111, 7,
+            106, 253, 149, 91, 25, 227, 107, 72, 26, 14, 130, 213, 190, 21, 183, 142, 82, 226, 141,
+            153, 11,
         ],
         _ => return Err(PcsError::CommittedSize),
     };
     assert_eq!(starkryoshka_leanpcs::shake320(&bytes), pin);
-
     Ok(())
 }
 
@@ -110,7 +105,7 @@ fn exercise<H: HashSuite>(depth: usize, mode: KeccakMode, measure: bool) -> Resu
         verify(&s, &proof)?;
         let ops = count::take();
         println!(
-            "EXPERIMENTAL {:?} threads={} trace={:?} layout={:?} commits={:?} reduction={:?} open={:?} total={:?} verify={:?} stream={} W_bytes={} M_bytes={} roots={} E_mul={} sponge={} leaf={} node={}",
+            "EXPERIMENTAL {:?} threads={} trace={:?} layout={:?} commits={:?} reduction={:?} open={:?} total={:?} verify={:?} stream={} opening={} root={} E_mul={} sponge={} leaf={} node={}",
             core::any::type_name::<H>(),
             rayon::current_num_threads(),
             trace - start,
@@ -121,9 +116,8 @@ fn exercise<H: HashSuite>(depth: usize, mode: KeccakMode, measure: bool) -> Resu
             done - start,
             verified - done,
             proof.stream.len() * 24,
-            proof.openings[0].len(),
-            proof.openings[1].len(),
-            2 * <H::Sponge as starkryoshka_leanpcs::Duplex>::ROOT_BYTES,
+            proof.opening.len(),
+            <H::Sponge as starkryoshka_leanpcs::Duplex>::ROOT_BYTES,
             ops[Op::EMul as usize],
             ops[Op::Poseidon2Sponge as usize],
             ops[Op::Poseidon2Leaf as usize],
@@ -146,11 +140,16 @@ fn exercise<H: HashSuite>(depth: usize, mode: KeccakMode, measure: bool) -> Resu
             }
             assert!(verify(&bad, &proof).is_err());
         }
-        for i in 0..2 {
-            proof.openings[i][0] ^= 1;
+        {
+            proof.opening[0] ^= 1;
             assert!(verify(&s, &proof).is_err());
-            proof.openings[i][0] ^= 1;
+            proof.opening[0] ^= 1;
         }
+        let original = proof.root;
+        proof.root =
+            <H::Sponge as starkryoshka_leanpcs::Duplex>::leaf(&[starkryoshka_leanpcs::K::ZERO; 64]);
+        assert!(verify(&s, &proof).is_err());
+        proof.root = original;
         proof.stream.push(E::ZERO);
         assert!(verify(&s, &proof).is_err());
     }
@@ -215,7 +214,7 @@ fn full_layout_support() {
 fn encoded_first_block_changes() {
     use starkryoshka_leanpcs::LeafOrder;
     use starkryoshka_leanvm_verifier::opening::encode_rows;
-    for (m, rate, order) in [17, 15].into_iter().flat_map(|m| {
+    for (m, rate, order) in [14, 15].into_iter().flat_map(|m| {
         [
             (m, Poseidon2Rate4::LOG_INV_RATE, Poseidon2Rate4::LEAF_ORDER),
             (
@@ -260,7 +259,7 @@ fn fresh_randomness() -> Result<(), prover::Error> {
     for proof in [&a, &b] {
         verify(&s, proof).map_err(prover::Error::Protocol)?;
     }
-    assert!(a.roots.iter().zip(&b.roots).all(|(x, y)| x != y));
+    assert_ne!(a.root, b.root);
     assert!(a.stream.iter().zip(&b.stream).all(|(x, y)| x != y));
     Ok(())
 }

@@ -13,16 +13,28 @@ impl HashSuite for Shake256_320 {
     const SCHEDULES: &'static [tables::Schedule; 17] = &tables::SHAKE;
     fn claim_seed(c: &PcsClaim<Self>) -> Result<Keccak, PcsError> {
         let seed = shake320(&c.encode()?);
+        Ok(Keccak::seeded(seed))
+    }
+    fn tagged(tag: u64, header: u64) -> Result<Keccak, PcsError> {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(b"leanpcs/app/v2__");
+        bytes[16..24].copy_from_slice(&tag.to_le_bytes());
+        bytes[24..].copy_from_slice(&header.to_le_bytes());
+        Ok(Keccak::seeded(shake320(&bytes)))
+    }
+}
+impl Keccak {
+    fn seeded(seed: [u8; 40]) -> Self {
         let mut state = [0; 25];
         for (lane, w) in state.iter_mut().zip(seed.as_chunks().0) {
             *lane = u64::from_le_bytes(*w);
         }
         tiny_keccak::keccakf(&mut state);
-        Ok(Keccak {
+        Keccak {
             state,
             pending: 0,
             ground: None,
-        })
+        }
     }
 }
 

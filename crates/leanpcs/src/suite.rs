@@ -15,6 +15,10 @@ pub trait HashSuite: Sized + Copy + Eq + core::fmt::Debug {
     const LEAF_ORDER: LeafOrder;
     const LOG_INV_RATE: usize;
     const SCHEDULES: &'static [tables::Schedule; 17];
+    /// Application-specific duplex, separate from the PCS claim transcript.
+    fn tagged(_tag: u64, _header: u64) -> Result<Self::Sponge, PcsError> {
+        Err(PcsError::CommittedSize)
+    }
     fn claim_seed(claim: &PcsClaim<Self>) -> Result<Self::Sponge, PcsError>;
 }
 
@@ -35,6 +39,9 @@ impl<const LIGHT: bool> HashSuite for Poseidon2<LIGHT> {
         RateProfile::Rate4 => 2,
     };
     const SCHEDULES: &'static [tables::Schedule; 17] = if LIGHT { &tables::RATE4 } else { &tables::RATE16 };
+    fn tagged(tag: u64, header: u64) -> Result<Sponge, PcsError> {
+        Ok(Sponge::tagged(tag, header))
+    }
     fn claim_seed(c: &PcsClaim<Self>) -> Result<Sponge, PcsError> {
         Ok(Sponge::claim(c.root, &c.point, c.value, Self::LOG_INV_RATE))
     }

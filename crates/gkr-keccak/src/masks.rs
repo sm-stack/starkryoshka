@@ -1,5 +1,4 @@
-//! Algebra tests for candidate private messages, separate from the PCS transcript.
-//! Nothing here establishes joint simulation of the two openings.
+//! Arithmetic simulation, reconstruction and linear opening-view tests.
 use super::{E, shift};
 use core::array::from_fn;
 use rand_chacha::{
@@ -55,7 +54,7 @@ fn round_message_coupling() {
     // For any two private round polynomials, translate independent masks
     // bijectively to obtain exactly the same public polynomial. Its linear
     // coefficient is fixed by the running public claim and higher powers.
-    for (vars, cubic) in [(12, true), (6, false), (17, false), (10, true)] {
+    for (vars, cubic) in [(15, true), (6, false), (12, false), (8, true)] {
         let rho = random(&mut rng);
         let mut public = random(&mut rng);
         let mut private = [random(&mut rng), random(&mut rng)];
@@ -114,82 +113,372 @@ fn masked_chi_and_product_identity() {
 }
 
 use super::{
-    GkrKeccakMembership, KeccakMode, Secret, Statement,
-    reduction::{Channel, Reader, dot, reduce},
+    GkrKeccakMembership, KeccakMode, Secret,
+    binding::SIZE,
+    eq_kernel,
+    prover::{KeccakBatch, Writer, blind_column, weight_levels},
+    reduction::{Channel, Reader, dot, full_rank, reduce},
 };
 use alloc::{vec, vec::Vec};
-use starkryoshka_leanpcs::{Duplex, HashSuite, PcsError, Poseidon2Rate4};
+use starkryoshka_leanpcs::{Duplex, HashSuite, K, PcsError, Poseidon2Rate4};
 
-// Simulator for the arithmetic transcript in the ideal hiding-commitment
-// model, given public roots. It never receives a witness or a mask table.
-struct Simulator {
-    rng: ChaCha12Rng,
+pub(crate) struct Reconstruction {
+    pub data: Vec<E>,
+    pub finalizing: bool,
+    ready: bool,
+    real_words: Vec<u64>,
+    fake: Vec<u64>,
     tape: Vec<E>,
-    final_sumcheck: bool,
+    cursor: usize,
+    difference: Vec<E>,
+    rng: ChaCha12Rng,
 }
-impl Channel for Simulator {
+impl Reconstruction {
+    // Solve all 64 right hand sides in parallel. Match the two independent
+    // parity slices separately, so the first final g(0) agrees as well.
+    pub fn fit_slices(&mut self, eq: &[E]) {
+        for h in 0..2 {
+            let mut rows = vec![vec![0u64; 17]; 192];
+            for k in (h..4096).step_by(2) {
+                for (j, x) in eq[k].limbs().into_iter().enumerate() {
+                    for bit in 0..64 {
+                        if (x >> bit) & 1 == 0 {
+                            continue;
+                        }
+                        let row = &mut rows[64 * j + bit];
+                        if k >= 2048 {
+                            row[(k - 2048) / 128] |= 1 << ((k / 2) % 64);
+                        }
+                        row[16] ^= self.real_words[k] ^ self.fake[k];
+                    }
+                }
+            }
+            let mut pivots = vec![];
+            for c in 0..1024 {
+                let n = pivots.len();
+                let set = |row: &Vec<u64>| row[c / 64] >> (c % 64) & 1 != 0;
+                if let Some(i) = rows[n..].iter().position(set) {
+                    rows.swap(n, n + i);
+                    let pivot = rows[n].clone();
+                    for (j, row) in rows.iter_mut().enumerate() {
+                        if j != n && set(row) {
+                            for (x, y) in row.iter_mut().zip(&pivot) {
+                                *x ^= y;
+                            }
+                        }
+                    }
+                    pivots.push(c);
+                    if pivots.len() == 192 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(pivots.len(), 192);
+            for (&c, row) in pivots.iter().zip(rows) {
+                self.real_words[2048 + 2 * c + h] ^= row[16];
+            }
+        }
+    }
+
+    pub fn fit_z(&mut self, weights: Vec<E>, r: &[E]) {
+        if !self.ready {
+            return;
+        }
+        let levels = weight_levels(weights, r);
+        let mut matrix = vec![vec![K::ZERO; 193]; 78];
+        for j in 0..192 {
+            let i = 8 * ((j * 997) % SIZE) + 3 + 2 * (j % 3);
+            for (row, x) in matrix.iter_mut().zip(blind_column(i, &levels, r)) {
+                row[j] = x;
+            }
+        }
+        assert_eq!(self.difference[0], E::ZERO);
+        for (row, v) in matrix
+            .iter_mut()
+            .zip(self.difference[1..27].iter().flat_map(|x| x.limbs()))
+        {
+            row[192] = K(v);
+        }
+        let mut pivots = vec![];
+        for c in 0..192 {
+            let n = pivots.len();
+            if let Some(i) = matrix[n..].iter().position(|v| v[c] != K::ZERO) {
+                matrix.swap(n, n + i);
+                let inv = matrix[n][c].inv();
+                for x in &mut matrix[n] {
+                    *x = *x * inv;
+                }
+                let pivot = matrix[n].clone();
+                for (j, row) in matrix.iter_mut().enumerate() {
+                    let f = row[c];
+                    if j != n {
+                        for (x, &y) in row.iter_mut().zip(&pivot) {
+                            *x = *x + f * y;
+                        }
+                    }
+                }
+                pivots.push(c);
+                if pivots.len() == 78 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(pivots.len(), 78);
+        for (j, row) in pivots.into_iter().zip(matrix) {
+            let value = &mut self.data[SIZE + (j * 997) % SIZE];
+            let mut x = value.limbs();
+            x[j % 3] ^= row[192].limb();
+            *value = E::new(x[0], x[1], x[2]);
+        }
+    }
+}
+
+// Generate an ideal-root transcript with no witness. The random packed
+// table supplies both independent parity slices. The final sumcheck uses
+// a dummy M satisfying the single public equation.
+struct Simulation(Reconstruction);
+impl Channel for Simulation {
+    fn masks(&self) -> &[E] {
+        &self.0.data
+    }
+    fn packed(&self) -> &[u64] {
+        &self.0.fake
+    }
     fn exchange<const N: usize>(&mut self, v: [E; N]) -> Result<[E; N], PcsError> {
-        let sent = if self.final_sumcheck {
+        let s = &mut self.0;
+        let out = if N == 64 || s.finalizing {
             v
         } else {
-            from_fn(|_| random(&mut self.rng))
+            from_fn(|_| random(&mut s.rng))
         };
-        self.tape.extend(sent);
-        Ok(sent)
+        s.tape.extend(out);
+        Ok(out)
     }
-    fn folded_rows(&mut self, weights: &[E], target: E, _: E) -> Vec<[E; 2]> {
-        self.final_sumcheck = true;
-        let mut folded: Vec<E> = weights.iter().map(|_| random(&mut self.rng)).collect();
-        // Sample uniformly on the single public affine hyperplane.
-        if let Some(i) = weights.iter().position(|&w| w != E::ZERO) {
-            let delta = (dot(&folded, weights) + target) * weights[i].inv();
-            folded[i] += delta;
+    fn simulate_final(&mut self, m: &[E], v: E) {
+        let s = &mut self.0;
+        let i = m.iter().position(|&a| a != E::ZERO).unwrap_or(0);
+        let delta = (dot(m, &s.data) + v) * m[i].inv();
+        s.data[i] += delta;
+        s.finalizing = true;
+    }
+}
+struct Fit<'a>(&'a KeccakBatch, &'a mut Reconstruction);
+impl Channel for Fit<'_> {
+    fn masks(&self) -> &[E] {
+        &self.1.data
+    }
+    fn packed(&self) -> &[u64] {
+        &self.1.real_words
+    }
+    fn table(&self) -> &[[u64; 32]] {
+        &self.0.table
+    }
+    fn state(&self, r: usize) -> &[[u64; 25]] {
+        &self.0.states[r]
+    }
+    fn intermediate(&self, r: usize) -> &[[u64; 25]] {
+        &self.0.intermediates[r]
+    }
+    fn reconstruction(&mut self) -> Option<&mut Reconstruction> {
+        Some(self.1)
+    }
+    fn exchange<const N: usize>(&mut self, v: [E; N]) -> Result<[E; N], PcsError> {
+        let s = &mut *self.1;
+        let out = from_fn(|i| s.tape[s.cursor + i]);
+        s.cursor += N;
+        if s.finalizing {
+            s.difference.extend(v.iter().zip(out).map(|(&a, b)| a + b));
         }
-        assert_eq!(dot(&folded, weights), target);
-        folded
-            .into_iter()
-            .zip(weights)
-            .map(|(x, &w)| [x, w])
-            .collect()
+        Ok(out)
     }
 }
 
 #[test]
-fn ideal_transcript_replay() -> Result<(), PcsError> {
-    type Suite = Poseidon2Rate4;
-    let roots =
-        [0, 1].map(|i| <Suite as HashSuite>::Sponge::leaf(&[starkryoshka_leanpcs::K(i); 64]));
-    let statement = |k| -> Result<Statement, PcsError> {
-        let witness = Secret {
-            secret: [k; 32],
-            siblings: vec![[9; 32]; 32],
-            path_bits: vec![true; 32],
-        };
-        GkrKeccakMembership::statement(KeccakMode::Keccak256, &witness)
-            .ok_or(PcsError::CommittedSize)
+fn simulated_tape_reconstructs_real_prover() -> Result<(), PcsError> {
+    type H = Poseidon2Rate4;
+    let root = <H as HashSuite>::Sponge::leaf(&[K::ONE; 64]);
+    let witness = Secret {
+        secret: [42; 32],
+        siblings: vec![[3; 32]; 32],
+        path_bits: vec![true; 32],
     };
-    let mut previous = Vec::new();
-    for secret in [1, 2] {
-        let s = statement(secret)?;
-        let mut sim = Simulator {
-            rng: ChaCha12Rng::from_seed([123; 32]),
-            tape: vec![],
-            final_sumcheck: false,
-        };
-        let claims = reduce::<Suite>(&s, roots[0], roots[1], &mut sim)?;
-        let mut reader = Reader(&sim.tape);
-        assert_eq!(
-            claims,
-            reduce::<Suite>(&s, roots[0], roots[1], &mut reader)?
-        );
-        assert_eq!(reader.0.len(), 0);
-        // The final 12 quadratic rounds and terminal value depend on
-        // public data. Every earlier message uses the same uniform tape.
-        sim.tape.truncate(sim.tape.len() - 25);
-        if !previous.is_empty() {
-            assert_eq!(previous, sim.tape);
+    let s = GkrKeccakMembership::statement(KeccakMode::Keccak256, &witness)
+        .ok_or(PcsError::CommittedSize)?;
+    let mut rng = ChaCha12Rng::from_seed([77; 32]);
+    let mut sim = Simulation(Reconstruction {
+        data: (0..4096).map(|_| random(&mut rng)).collect(),
+        finalizing: false,
+        ready: false,
+        real_words: vec![0; 4096],
+        fake: (0..4096).map(|_| rng.next_u64()).collect(),
+        tape: vec![],
+        cursor: 0,
+        difference: vec![],
+        rng,
+    });
+    let claim = reduce::<H>(&s, root, &mut sim)?;
+    let mut rec = sim.0;
+    let batch = KeccakBatch::membership(&s, &witness).ok_or(PcsError::CommittedSize)?;
+    for (j, row) in batch.table.iter().enumerate() {
+        for (l, &word) in row[..30].iter().enumerate() {
+            rec.real_words[64 * l + j] = word;
         }
-        previous = sim.tape;
     }
+    rec.data.fill(E::ZERO);
+    // The dummy projections are fixed after the product coins. Recompute
+    // their earlier round masks with the same simulated tape.
+    for _ in 0..2 {
+        rec.cursor = 0;
+        rec.finalizing = false;
+        rec.difference.clear();
+        assert_eq!(claim, reduce::<H>(&s, root, &mut Fit(&batch, &mut rec))?);
+        rec.ready = true;
+    }
+    let mut real = Writer {
+        batch: &batch,
+        data: rec.data,
+        packed: rec.real_words,
+        stream: vec![],
+    };
+    assert_eq!(claim, reduce::<H>(&s, root, &mut real)?);
+    assert_eq!(real.stream, rec.tape);
+    assert_eq!(claim, reduce::<H>(&s, root, &mut Reader(&real.stream))?);
     Ok(())
+}
+
+#[test]
+fn ring_switch_hides_both_parity_slices() {
+    let mut rng = ChaCha12Rng::from_seed([39; 32]);
+    let p: [E; 12] = from_fn(|_| random(&mut rng));
+    let eq = eq_kernel(&p);
+    for h in 0..2 {
+        assert!(full_rank(eq[2048 + h..].iter().step_by(2).copied()));
+    }
+    let mut bad = p;
+    bad[11] = E::ZERO;
+    assert!(!full_rank(eq_kernel(&bad)[2048..].iter().copied()));
+}
+
+fn rank(columns: impl Iterator<Item = Vec<K>>) -> usize {
+    let mut pivots: Vec<Option<Vec<K>>> = vec![];
+    let mut rank = 0;
+    for mut col in columns {
+        pivots.resize(col.len(), None);
+        for (i, pivot) in pivots.iter_mut().enumerate() {
+            let c = col[i];
+            if c == K::ZERO {
+                continue;
+            }
+            if let Some(v) = pivot {
+                for (x, &y) in col[i..].iter_mut().zip(&v[i..]) {
+                    *x = *x + c * y;
+                }
+            } else {
+                let inv = c.inv();
+                for x in &mut col[i..] {
+                    *x = *x * inv;
+                }
+                *pivot = Some(col);
+                rank += 1;
+                break;
+            }
+        }
+    }
+    rank
+}
+
+// Image of a unit vector under WHIR's six (constant, quadratic)
+// messages and the complete contraction to the second oracle.
+fn lane_column(mut lane: usize, p: &[E], coins: &[E]) -> [E; 13] {
+    let mut out = [E::ZERO; 13];
+    let mut scale = E::ONE;
+    let mut weights = eq_kernel(p);
+    for (j, &r) in coins.iter().enumerate() {
+        let even = lane.is_multiple_of(2);
+        lane >>= 1;
+        let (a, b) = (weights[2 * lane], weights[2 * lane + 1]);
+        if even {
+            out[2 * j] = scale * a;
+        }
+        out[2 * j + 1] = scale * (a + b);
+        scale *= if even { E::ONE + r } else { r };
+        weights = weights
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[a, b]| a + r * (a + b))
+            .collect();
+    }
+    out[12] = scale;
+    out
+}
+
+#[test]
+fn l4_odd_lane_rank_on_combined_opening() -> Result<(), PcsError> {
+    use starkryoshka_leanvm_verifier::pcs::Transcript;
+    type H = Poseidon2Rate4;
+    let w = Secret {
+        secret: [12; 32],
+        siblings: vec![[1; 32]; 32],
+        path_bits: vec![false; 32],
+    };
+    let s =
+        GkrKeccakMembership::statement(KeccakMode::Keccak256, &w).ok_or(PcsError::CommittedSize)?;
+    let proof = super::prover::prove::<H>(&s, &w).map_err(|_| PcsError::CommittedSize)?;
+    let claim = reduce::<H>(&s, proof.root, &mut Reader(&proof.stream))?;
+    let mut tr = Transcript::seeded(&proof.opening, H::claim_seed(&claim)?);
+    let mut coins = vec![];
+    for _ in 0..6 {
+        tr.next_scalar()?;
+        tr.next_scalar()?;
+        coins.push(tr.sample());
+    }
+    let lane = &claim.point[10..];
+    assert_eq!(lane[0], E::ZERO);
+    let odd = (1..64).step_by(2).map(|i| {
+        let v = lane_column(i, lane, &coins);
+        [2, 4, 6, 8, 10, 12]
+            .into_iter()
+            .flat_map(|j| v[j].limbs().map(K))
+            .collect()
+    });
+    assert_eq!(rank(odd), 18);
+    Ok(())
+}
+
+#[test]
+fn small_opening_view_leaks_only_claim() {
+    use starkryoshka_leanvm_verifier::opening::encode_rows;
+    let mut rng = ChaCha12Rng::from_seed([9; 32]);
+    let mut p: [E; 11] = from_fn(|_| random(&mut rng));
+    p[4] = E::ONE;
+    p[5] = E::ZERO;
+    let coins: [E; 6] = from_fn(|_| random(&mut rng));
+    let rows = eq_kernel(&p[..5]);
+    let lanes = eq_kernel(&p[5..]);
+    let mut encoded = vec![0; 32 * 32];
+    for i in 0..32 {
+        encoded[33 * i] = 1;
+    }
+    encode_rows(&mut encoded, 32, 5, 1);
+    let column = |k: usize| {
+        let (l, i) = (k / 32, k % 32);
+        let v = lane_column(l, &p[5..], &coins);
+        let mut view = vec![K::ZERO; 128 + 32 * 3];
+        for (j, q) in [3, 19].into_iter().enumerate() {
+            view[j * 64 + l] = K(encoded[32 * q + i]);
+        }
+        view[128 + 3 * i..131 + 3 * i].copy_from_slice(&v[12].limbs().map(K));
+        view.extend(
+            v[..12]
+                .iter()
+                .map(|&x| x * rows[i])
+                .chain([lanes[l] * rows[i]])
+                .flat_map(|x| x.limbs().map(K)),
+        );
+        view
+    };
+    let masks = rank((0..2048).filter(|k| k / 16 % 4 != 1).map(column));
+    let all = rank((0..2048).map(column));
+    assert_eq!(all - masks, 3); // one E claim, zero additional K dimensions
 }

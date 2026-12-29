@@ -2,7 +2,7 @@ use super::binding::{DIGEST, FIRST_COEFF, Form, Ledger, WIRE};
 #[cfg(feature = "prover")]
 use super::bit;
 #[cfg(feature = "prover")]
-use super::prover::kernels::{self, base, mul, xor};
+use super::prover::kernels::{self, mul, xor};
 use super::{E, RC, ROT, Statement, batch_log, domain, eq_kernel, pi, shift, words};
 use alloc::{vec, vec::Vec};
 use core::array::from_fn;
@@ -27,14 +27,17 @@ fn powers<const N: usize>(x: E) -> [E; N] {
 }
 pub(crate) trait Channel {
     fn exchange<const N: usize>(&mut self, values: [E; N]) -> Result<[E; N]>;
+    #[cfg(all(test, feature = "prover"))]
+    fn simulate_final(&mut self, _: &[E], _: E) {}
+    #[cfg(all(test, feature = "prover"))]
+    fn reconstruction(&mut self) -> Option<&mut super::masks::Reconstruction> {
+        None
+    }
     fn masks(&self) -> &[E] {
         &[]
     }
-    fn folded_rows(&mut self, _: &[E], _: E, _: E) -> Vec<[E; 2]> {
-        Vec::new()
-    }
     #[cfg(feature = "prover")]
-    fn free(&self) -> &[u64] {
+    fn packed(&self) -> &[u64] {
         &[]
     }
     fn table(&self) -> &[[u64; 32]] {
@@ -57,6 +60,8 @@ impl Channel for Reader<'_> {
         Ok(*v)
     }
 }
+#[cfg(feature = "prover")]
+type InitialFold<'a, const N: usize> = ([E; 3], &'a dyn Fn(E, &mut Vec<[E; N]>));
 pub(super) struct Game<'a, C, S> {
     pub(super) io: &'a mut C,
     pub(super) sponge: S,
@@ -76,13 +81,20 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
 
     fn masked<const N: usize>(&mut self, offset: usize, row: &[E]) -> Result<[E; N]> {
         let data = self.io.masks();
-        self.send(from_fn(|i| {
+        let sent = self.send(from_fn(|i| {
             if data.is_empty() {
                 E::ZERO
             } else {
                 row[i] + data[offset + i]
             }
-        }))
+        }))?;
+        #[cfg(all(test, feature = "prover"))]
+        if let Some(rec) = self.io.reconstruction() {
+            for i in 0..N {
+                rec.data[offset + i] = row[i] + sent[i];
+            }
+        }
+        Ok(sent)
     }
 
     // Send g(0), g(t) and, for cubics, g(t+1). In characteristic two,
@@ -95,7 +107,15 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         mut rows: Vec<[E; N]>,
         f: impl Fn(&[E; N]) -> E + Sync,
     ) -> Result<(Vec<E>, E, [E; N])> {
-        self.sumcheck_rows(claim, n, cubic, [&mut rows, &mut Vec::new()], |v, _| f(v))
+        self.sumcheck_rows(
+            claim,
+            n,
+            cubic,
+            [&mut rows, &mut Vec::new()],
+            #[cfg(feature = "prover")]
+            None,
+            |v, _| f(v),
+        )
     }
 
     // Both buffers stay with the caller so the next χ layer can reuse them.
@@ -106,6 +126,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         n: usize,
         cubic: bool,
         [rows, scratch]: [&mut Vec<[E; N]>; 2],
+        #[cfg(feature = "prover")] mut initial: Option<InitialFold<'_, N>>,
         evaluate: impl Fn(&[E; N], bool) -> E + Sync,
     ) -> Result<(Vec<E>, E, [E; N])> {
         let t = E::new(2, 0, 0);
@@ -126,7 +147,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             #[cfg(feature = "prover")]
             let first = point.is_empty();
             #[cfg(feature = "prover")]
-            let mut sums = kernels::sums(rows, cubic, |v| evaluate(v, first));
+            let mut sums = initial.map_or_else(
+                || kernels::sums(rows, cubic, |v| evaluate(v, first)),
+                |(s, _)| s,
+            );
             // Reader has no rows. Its exchange reads the supplied messages
             // from the proof and ignores these empty-sum placeholders.
             #[cfg(not(feature = "prover"))]
@@ -153,19 +177,52 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             }
             let [a, b] = self.send([sums[0], sums[1]])?;
             let q = (b + a + t * claim) * inv;
+            let third = if cubic {
+                self.send([sums[2]])?[0]
+            } else {
+                E::ZERO
+            };
             let slope = if cubic {
-                (self.send([sums[2]])?[0] + b + claim) * inv
+                (third + b + claim) * inv
             } else {
                 E::ZERO
             };
             let r = self.sponge.sample();
             if proving {
                 carry = mask(r);
+                #[cfg(all(test, feature = "prover"))]
+                if let Some(rec) = self.io.reconstruction() {
+                    // Interpolate the zero-Boolean-sum difference between
+                    // simulated and actual messages, including old carry.
+                    let da = a + sums[0];
+                    let db = b + sums[1];
+                    let dc = if cubic {
+                        (third + sums[2] + db) * inv
+                    } else {
+                        E::ZERO
+                    };
+                    let delta = [da, (da + db) * inv + (t + E::ONE) * dc, dc];
+                    let start = start + degree * point.len();
+                    for (i, &d) in delta[..degree].iter().enumerate() {
+                        rec.data[start + i] += d * rho.inv();
+                    }
+                    carry += delta[0] + (r * r + r) * (delta[1] + (r + E::ONE) * delta[2]);
+                }
             }
             point.push(r);
             claim = a + r * claim + (r * r + r) * (q + (r + t) * slope);
             #[cfg(feature = "prover")]
-            kernels::fold(rows, scratch, r, first);
+            {
+                if let Some((_, fold)) = initial.take() {
+                    fold(r, rows);
+                } else {
+                    kernels::fold(rows, scratch, r, first);
+                }
+                // χ stores only five y rows until the last three folds.
+                if rows.len() == 5 {
+                    rows.resize(8, [E::ZERO; N]);
+                }
+            }
         }
         if !self.ledger.finalizing {
             self.ledger.record_mask(&point, rho, degree);
@@ -173,18 +230,14 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         Ok((point, claim, rows.first().copied().unwrap_or([E::ZERO; N])))
     }
 }
-fn chi(w: &[E], v: &[E], rc: E) -> E {
-    w[0] * rc
-        + (0..25)
-            .map(|i| w[i] * (v[i] + (E::ONE + v[shift(i, 1)]) * v[shift(i, 2)]))
-            .sum::<E>()
+fn chi(w: &[E], v: &[E]) -> E {
+    (0..5)
+        .map(|i| w[i] * (v[i] + (E::ONE + v[shift(i, 1)]) * v[shift(i, 2)]))
+        .sum()
 }
 // Transpose θ after undoing π and ρ. The next column contributes z+1.
 #[cfg(feature = "prover")]
 fn linear_rows(z: &[E], alpha: &[E; 25], states: &[[u64; 25]], batch: &[E]) -> Vec<[E; 50]> {
-    if states.is_empty() {
-        return Vec::new();
-    }
     (0..64usize)
         .into_par_iter()
         .with_min_len(4)
@@ -248,93 +301,135 @@ struct Claim {
 }
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
     fn rounds(&mut self, mut current: Claim) -> Result<Claim> {
-        let mut chi_rows = Vec::<[E; 27]>::new();
+        let mut rows = Vec::<[E; 10]>::new();
         let mut scratch = Vec::new();
+        // After the first round the lane functional is the transpose
+        // of the next linear layer, evaluated at each Boolean z.
+        let mut alpha = [E::ZERO; 25];
         for r in (0..24).rev() {
             let n = current.point.len();
-            let w = &current.lanes;
-            #[cfg(feature = "prover")]
-            if !self.io.intermediate(r).is_empty() {
-                let states = self.io.intermediate(r);
-                kernels::kernel(&current.point)
-                    .into_par_iter()
-                    .enumerate()
-                    .with_min_len(64)
-                    .map(|(k, weight)| {
-                        let b = &states[k / 64];
-                        from_fn(|i| match i {
-                            25 => weight,
-                            26 => bit(RC[r], k % 64),
-                            _ => bit(b[i], k % 64),
-                        })
-                    })
-                    .collect_into_vec(&mut chi_rows);
+            let z = eq_kernel(&current.point[..6]);
+            let weights = |p: &[E]| -> Result<[E; 25]> {
+                if r == 23 {
+                    let e = eq_eval(&current.point[..6], p)?;
+                    Ok(from_fn(|i| current.lanes[i] * e))
+                } else {
+                    Ok(linear_weights(&current.point[..6], p, &alpha))
+                }
+            };
+            let mut rc = E::ZERO;
+            for k in 0..64 {
+                if RC[r] >> k & 1 != 0 {
+                    // Only lane zero carries iota. Its transpose needs
+                    // the direct term and the two neighbouring columns.
+                    if r == 23 {
+                        rc += current.lanes[0] * z[k];
+                    } else {
+                        rc += alpha[0] * z[k];
+                        for i in (0..25).step_by(5) {
+                            rc += alpha[pi(i + 1)] * z[(k + ROT[i + 1] as usize) % 64];
+                            rc += alpha[pi(i + 4)] * z[(k + ROT[i + 4] as usize + 1) % 64];
+                        }
+                    }
+                }
             }
-            let base = 75 * r;
+            #[cfg(feature = "prover")]
+            let packed = (!self.io.intermediate(r).is_empty()).then(|| {
+                let weights = if r == 23 {
+                    z.iter()
+                        .map(|&e| from_fn(|i| mul(current.lanes[i], e)))
+                        .collect()
+                } else {
+                    linear_rows(&z, &alpha, &[], &[])
+                        .iter()
+                        .map(|row| from_fn(|i| row[25 + i]))
+                        .collect()
+                };
+                kernels::PackedChi {
+                    states: self.io.intermediate(r).to_vec(),
+                    batch: kernels::kernel(&current.point[6..]),
+                    weights,
+                }
+            });
+            #[cfg(feature = "prover")]
+            let fold = |r, rows: &mut Vec<[E; 10]>| {
+                if let Some(ref layer) = packed {
+                    layer.fold(r, rows);
+                }
+            };
+            let base = 10 * r;
             self.ledger.pending = current.delta;
             let (u, end, row) = self.sumcheck_rows(
-                current.value,
-                n,
+                current.value + rc,
+                n + 3,
                 true,
-                [&mut chi_rows, &mut scratch],
+                [&mut rows, &mut scratch],
                 #[cfg(feature = "prover")]
-                |v, first| kernels::chi(w, v, first),
+                packed.as_ref().map(|c| (c.sums(), &fold as _)),
+                #[cfg(feature = "prover")]
+                kernels::chi,
                 #[cfg(not(feature = "prover"))]
-                |v, _| v[25] * chi(w, v, v[26]),
+                |v, _| chi(&v[5..], v),
             )?;
-            let b: [E; 25] = self.masked(base, &row)?;
-            let z = eq_kernel(&u[..6]);
-            let rc = (0..64).filter(|i| RC[r] >> i & 1 != 0).map(|i| z[i]).sum();
-            let eq = eq_eval(&current.point, &u)?;
+            let b: [E; 5] = self.masked(base, &row)?;
+            let y = eq_kernel(&u[n..]);
+            let w = weights(&u[..6])?;
+            let e = eq_eval(&current.point[6..], &u[6..n])?;
+            let w: [E; 5] = from_fn(|i| e * (0..5).map(|j| y[j] * w[5 * j + i]).sum::<E>());
             let mut delta = Form::default();
-            for (i, &weight) in w[..25].iter().enumerate() {
-                let j = shift(i, 1);
-                let k = shift(i, 2);
-                let a = eq * weight;
+            for (i, &a) in w.iter().enumerate() {
+                let (j, k) = (shift(i, 1), shift(i, 2));
                 delta.0.extend([
                     (base + i, a),
                     (base + k, a * (E::ONE + b[j])),
                     (base + j, a * b[k]),
-                    (base + 50 + i, a),
+                    (base + 5 + i, a),
                 ]);
             }
-            self.ledger.finish(end + eq * chi(w, &b, rc), delta);
-            let alpha = powers::<25>(self.sponge.sample());
-
-            let batch = eq_kernel(&u[6..]);
-            #[cfg(not(feature = "prover"))]
-            let rows = {
-                drop(batch);
-                Vec::<[E; 50]>::new()
-            };
-            #[cfg(feature = "prover")]
-            let rows = linear_rows(&z, &alpha, self.io.state(r), &batch);
-            self.ledger.pending = Form::block(base, &alpha);
-            let (mut point, end, row) = self.sumcheck(dot(&alpha, &b), 6, false, rows, |v| {
-                #[cfg(feature = "prover")]
-                {
-                    kernels::dot(&v[..25], &v[25..])
-                }
-                #[cfg(not(feature = "prover"))]
-                {
-                    dot(&v[..25], &v[25..])
-                }
-            })?;
-            let a: [E; 25] = self.masked(base + 25, &row)?;
-            let weights = linear_weights(&u[..6], &point, &alpha);
-            self.ledger
-                .finish(end + dot(&weights, &a), Form::block(base + 25, &weights));
-            point.extend_from_slice(&u[6..]);
-            let kernel = eq_kernel(&self.draw(5));
-            let lanes = from_fn(|i| if i < 25 { kernel[i] } else { E::ZERO });
+            self.ledger.finish(end + chi(&w, &b), delta);
+            let mix = powers::<5>(self.sponge.sample());
+            alpha = from_fn(|i| mix[i % 5] * y[i / 5]);
             current = Claim {
-                point,
-                lanes,
-                value: dot(&lanes, &a),
-                delta: Form::block(base + 25, &lanes[..25]),
+                point: u[..n].to_vec(),
+                lanes: [E::ZERO; 32],
+                value: dot(&mix, &b),
+                delta: Form::block(base, &mix),
             };
         }
-        Ok(current)
+        self.input_layer(current, &alpha)
+    }
+
+    fn input_layer(&mut self, current: Claim, alpha: &[E; 25]) -> Result<Claim> {
+        let u = current.point;
+        #[cfg(feature = "prover")]
+        let rows = if self.io.state(0).is_empty() {
+            vec![]
+        } else {
+            linear_rows(
+                &eq_kernel(&u[..6]),
+                alpha,
+                self.io.state(0),
+                &eq_kernel(&u[6..]),
+            )
+        };
+        #[cfg(not(feature = "prover"))]
+        let rows = Vec::<[E; 50]>::new();
+        self.ledger.pending = current.delta;
+        let (mut point, end, row) =
+            self.sumcheck(current.value, 6, false, rows, |v| dot(&v[..25], &v[25..]))?;
+        let a: [E; 25] = self.masked(240, &row)?;
+        let weights = linear_weights(&u[..6], &point, alpha);
+        self.ledger
+            .finish(end + dot(&weights, &a), Form::block(240, &weights));
+        point.extend_from_slice(&u[6..]);
+        let kernel = eq_kernel(&self.draw(5));
+        let lanes = from_fn(|i| if i < 25 { kernel[i] } else { E::ZERO });
+        Ok(Claim {
+            point,
+            lanes,
+            value: dot(&lanes, &a),
+            delta: Form::block(240, &lanes[..25]),
+        })
     }
 }
 
@@ -451,6 +546,8 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             true,
             [&mut rows, &mut Vec::new()],
             #[cfg(feature = "prover")]
+            None,
+            #[cfg(feature = "prover")]
             |v, first| kernels::wiring(v, &wire.mix, first),
             #[cfg(not(feature = "prover"))]
             |v, _| wire.evaluate(v, &v[32..]),
@@ -480,101 +577,122 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             delta: Form::block(WIRE, &mix[..30]),
         })
     }
-    fn combine(&mut self, n: usize, claims: &[Claim; 3]) -> Result<(Vec<E>, E)> {
+    fn combine(&mut self, claims: &[Claim; 3]) -> Result<(Vec<E>, [E; 64])> {
         let scales = powers::<3>(self.sponge.sample());
         let total = claims.iter().zip(scales).map(|(c, x)| c.value * x).sum();
-        let mut rows = Vec::<[E; 2]>::new();
+        let z = claims.each_ref().map(|c| eq_kernel(&c.point[..6]));
+        #[cfg(not(feature = "prover"))]
+        let rows = Vec::<[E; 6]>::new();
         #[cfg(feature = "prover")]
-        if !self.io.table().is_empty() {
-            let table = self.io.table();
-            let free = self.io.free();
-            debug_assert_eq!(free.len(), table.len() * 64);
-            let kernels = claims.each_ref().map(|c| kernels::kernel(&c.point));
-            let coeff: [[E; 3]; 32] = from_fn(|l| from_fn(|i| mul(scales[i], claims[i].lanes[l])));
-            rows = (0..32 * free.len())
-                .into_par_iter()
-                .with_min_len(512)
-                .map(|index| {
-                    let l = index / free.len();
-                    let k = index % free.len();
-                    let value = if l == 31 {
-                        E::new(free[k], 0, 0)
-                    } else {
-                        bit(table[k / 64][l], k % 64)
-                    };
-                    let weight = (0..3)
-                        .filter(|&i| coeff[l][i] != E::ZERO)
-                        .fold(E::ZERO, |a, i| xor(a, mul(coeff[l][i], kernels[i][k])));
-                    [value, weight]
+        let mut rows = Vec::<[E; 6]>::new();
+        #[cfg(feature = "prover")]
+        if !self.io.packed().is_empty() {
+            // Contract z independently for each separable term. Only
+            // three pairs of columns must survive the twelve folds.
+            let batch = claims.each_ref().map(|c| kernels::kernel(&c.point[6..]));
+            rows = self
+                .io
+                .packed()
+                .par_iter()
+                .enumerate()
+                .map(|(k, &word)| {
+                    let (j, l) = (k % 64, k / 64);
+                    let mut row = [E::ZERO; 6];
+                    let mut bits = word;
+                    while bits != 0 {
+                        let t = bits.trailing_zeros() as usize;
+                        for i in 0..3 {
+                            row[i] = xor(row[i], z[i][t]);
+                        }
+                        bits &= bits - 1;
+                    }
+                    for i in 0..3 {
+                        if l < 30 && j < batch[i].len() {
+                            row[i + 3] = mul(scales[i], mul(batch[i][j], claims[i].lanes[l]));
+                        }
+                    }
+                    row
                 })
                 .collect();
         }
         for (c, x) in claims.iter().zip(scales) {
             self.ledger.pending.add(&c.delta, x);
         }
-        let (mut p, end, row) = self.sumcheck_rows(
-            total,
-            n + 5,
-            false,
-            [&mut rows, &mut Vec::new()],
-            #[cfg(feature = "prover")]
-            |v, first| {
-                if first {
-                    base(v[1], v[0].limbs()[0])
-                } else {
-                    mul(v[0], v[1])
-                }
-            },
-            #[cfg(not(feature = "prover"))]
-            |v, _| v[0] * v[1],
-        )?;
-        let lanes = eq_kernel(&p[n..]);
-        let mut w = E::ZERO;
-        for (c, x) in claims.iter().zip(scales) {
-            w += x * eq_eval(&p[..n], &c.point)? * dot(&lanes, &c.lanes);
+        let (p, end, _) = self.sumcheck(total, 12, false, rows, |v| dot(&v[..3], &v[3..]))?;
+        let eq = eq_kernel(&p);
+        check(p[0] != E::ZERO && full_rank(eq[2048..].iter().step_by(2).copied()))?;
+        #[cfg(not(feature = "prover"))]
+        let slices = [E::ZERO; 64];
+        #[cfg(feature = "prover")]
+        let mut slices = [E::ZERO; 64];
+        #[cfg(feature = "prover")]
+        for (&word, &w) in self.io.packed().iter().zip(&eq) {
+            let mut bits = word;
+            while bits != 0 {
+                let t = bits.trailing_zeros() as usize;
+                slices[t] = xor(slices[t], w);
+                bits &= bits - 1;
+            }
         }
-        let [value] = self.send([row[0]])?;
-        self.ledger.finish(end + value * w, Form::default());
-        // The first three free K words must span E at the opening point.
-        let e = eq_kernel(&p[..2]);
-        let [a, b, c] = [0, 1, 2].map(|i| e[i].limbs().map(starkryoshka_leanpcs::K));
-        let det = a[0] * (b[1] * c[2] + b[2] * c[1])
-            + a[1] * (b[0] * c[2] + b[2] * c[0])
-            + a[2] * (b[0] * c[1] + b[1] * c[0]);
-        check(
-            det != starkryoshka_leanpcs::K(0) && lanes[31] != E::ZERO && !p[2..n].contains(&E::ONE),
-        )?;
-        // Zero extend to m>=14. Data occupies the upper sub-block of
-        // each even lane in the full Theorem 1 layout.
-        p.resize(p.len().max(14), E::ZERO);
-        let split = p.len() - 5;
-        p.insert(split, E::ONE);
-        p.insert(split + 1, E::ZERO);
-        Ok((p, value))
+        #[cfg(all(test, feature = "prover"))]
+        if let Some(rec) = self.io.reconstruction() {
+            rec.fit_slices(&eq);
+        }
+        let slices = self.send(slices)?;
+        let lanes = eq_kernel(&p[6..]);
+        let mut value = E::ZERO;
+        for (i, c) in claims.iter().enumerate() {
+            let b = c.point.len() - 6;
+            let pad: E = p[b..6].iter().map(|&x| E::ONE + x).product();
+            value += scales[i]
+                * pad
+                * eq_eval(&p[..b], &c.point[6..])?
+                * dot(&lanes, &c.lanes)
+                * dot(&z[i], &slices);
+        }
+        self.ledger.finish(end + value, Form::default());
+        Ok((p, slices))
     }
 }
 
+pub(crate) fn full_rank(words: impl Iterator<Item = E>) -> bool {
+    let mut pivots = [[0u64; 3]; 192];
+    let mut rank = 0;
+    for v in words {
+        let mut x = v.limbs();
+        while let Some(j) = x.iter().position(|&a| a != 0) {
+            let i = 64 * j + x[j].trailing_zeros() as usize;
+            if pivots[i] == [0; 3] {
+                pivots[i] = x;
+                rank += 1;
+                if rank == 192 {
+                    return true;
+                }
+                break;
+            }
+            for (a, b) in x.iter_mut().zip(pivots[i]) {
+                *a ^= b;
+            }
+        }
+    }
+    false
+}
+
+const DOMAIN_GKR_KECCAK: u64 = 0x4c45_414e_0000_0006;
 pub(crate) fn reduce<H: HashSuite>(
     s: &Statement,
     root: H::Root,
-    mask_root: H::Root,
+
     io: &mut impl Channel,
-) -> Result<[PcsClaim<H>; 2]> {
+) -> Result<PcsClaim<H>> {
     check(s.depth <= 32)?;
     let n = batch_log(s.depth) + 6;
-    let mut seed = vec![E::ZERO; 16];
-    for (v, x) in seed
-        .iter_mut()
-        .zip(words(s.root).into_iter().chain(words(s.nullifier)))
-    {
-        *v = E::new(x, 0, 0);
+    let mut sponge = H::tagged(DOMAIN_GKR_KECCAK, (2 << 32) | H::LOG_INV_RATE as u64)?;
+    sponge.observe_root(root);
+    sponge.observe(E::new(u64::from(s.depth), u64::from(s.mode.suffix()), 16));
+    for x in words(s.root).into_iter().chain(words(s.nullifier)) {
+        sponge.observe(E::new(x, 0, 0));
     }
-    seed[8] = E::new(u64::from(s.depth), u64::from(s.mode.suffix()), 1);
-    let sponge = H::claim_seed(&PcsClaim {
-        root,
-        point: seed,
-        value: E::new(0x474b_524b_4543_3031, 0, 0),
-    })?;
     let mut game = Game {
         io,
         sponge,
@@ -583,7 +701,7 @@ pub(crate) fn reduce<H: HashSuite>(
             ..Ledger::default()
         },
     };
-    game.sponge.observe_root(mask_root);
+
     let point = game.draw(n);
     let out = eq_kernel(&game.draw(2));
     let mut lanes = [E::ZERO; 32];
@@ -615,21 +733,20 @@ pub(crate) fn reduce<H: HashSuite>(
         delta: Form::block(DIGEST, &[E::ONE]),
     })?;
     let wiring = game.wiring(s, n)?;
-    let (point, value) = game.combine(n, &[output, input, wiring])?;
+    let (point, value) = game.combine(&[output, input, wiring])?;
     game.products()?;
-    let masks = game.bind::<H>(mask_root)?;
-    Ok([PcsClaim { root, point, value }, masks])
+    game.bind::<H>(root, &point, &value)
 }
 
-/// Experimental two-commitment proof. No production ZK certification.
+/// Experimental V2 single-commitment proof.
 #[derive(Clone)]
 pub struct Proof<H: HashSuite> {
-    /// Witness and mask roots in transcript order.
-    pub roots: [H::Root; 2],
+    /// Combined commitment.
+    pub root: H::Root,
     /// Extension field messages.
     pub stream: Vec<E>,
-    /// One opening per commitment.
-    pub openings: [Vec<u8>; 2],
+    /// One WHIR opening.
+    pub opening: Vec<u8>,
 }
 
 /// Verify a membership proof.
@@ -638,10 +755,7 @@ pub struct Proof<H: HashSuite> {
 /// Rejects invalid depths, inconsistent equations and malformed proofs.
 pub fn verify<H: HashSuite>(s: &Statement, proof: &Proof<H>) -> Result<()> {
     let mut reader = Reader(&proof.stream);
-    let claims = reduce::<H>(s, proof.roots[0], proof.roots[1], &mut reader)?;
+    let claim = reduce::<H>(s, proof.root, &mut reader)?;
     check(reader.0.is_empty())?;
-    for (claim, bytes) in claims.iter().zip(&proof.openings) {
-        verify_pcs(claim, bytes)?;
-    }
-    Ok(())
+    verify_pcs(&claim, &proof.opening)
 }

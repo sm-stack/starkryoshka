@@ -1,154 +1,259 @@
-# Experimental GKR Keccak membership
+# GKR-Keccak V2
 
-Use synthetic inputs. The arithmetic simulator assumes ideal hiding commitments.
-End-to-end simulation of the concrete commitments, Fiat–Shamir transcript and
-WHIR openings remains unproved. The interactive error calculation assumes the
-model in `soundcalc_wrapper.leanpcs` and room in the n25 wrapper. It does not
-certify post-quantum security of the noninteractive protocol.
+Experimental one-shot membership proof over K = GF(2⁶⁴) and E = K[Y]/(Y³+Y+1).
+Use synthetic inputs. The zero-knowledge result below is conditional on the
+commitment and transcript model. The interactive soundness budget does not
+certify a noninteractive implementation or post-quantum security.
 
-## Interface
+## Interface and transcript
 
-`GkrKeccakMembership::statement(mode, &secret)` derives the public inputs.
-With the `prover` feature, `prover::prove::<H>(&statement, &secret)` returns a
-`Proof<H>`. Call `verify(&statement, &proof)` with an independently trusted
-statement. The verifier uses only core and alloc. The proof holds typed roots,
-a vector of E scalars and two byte strings. No network framing is specified.
+Derive the public inputs with `GkrKeccakMembership::statement(mode, &secret)`.
+With the `prover` feature, `prover::prove::<H>(&statement, &secret)` uses
+OS-seeded ChaCha12 and returns a typed root, E stream and one opening.
+Call `verify(&statement, &proof)` with an independently trusted statement.
+The verifier uses core and alloc. There is no wire framing or V1 compatibility.
 
-The two 32-byte tags are the ASCII strings `gkr-keccak/leaf/v1` and
-`gkr-keccak/nullifier/v1`, right-padded with zeros. A true path bit places the
-current node on the right. Depth zero binds the leaf as root. Both modes use
-32-byte nodes. The SHAKE mode takes the first 32 bytes of SHAKE256-320.
-The application mode is independent of the commitment suite.
+The two application tags remain the ASCII strings `gkr-keccak/leaf/v1` and
+`gkr-keccak/nullifier/v1`, right-padded with zeros to 32 bytes. True puts the
+current node on the right. At depth zero the leaf is the root. Nodes are 32
+bytes, using Keccak-256 or the first 32 bytes of SHAKE256-320 independently
+of the commitment suite.
 
-## Reduction
+The application duplex uses tag `0x4c45_414e_0000_0006` and header
+`(2 << 32) | LOG_INV_RATE`. Poseidon2 sets the capacity with `Sponge::tagged`
+(PCS seed ends in 04, membership in 05). SHAKE seeds the Keccak duplex with
+SHAKE256-320 of the 16 bytes `leanpcs/app/v2__` followed by the little-endian
+tag and header. Both absorb C's root, (depth, suffix, 16), then the root and
+nullifier in four little-endian words each before drawing points. The opening
+uses the unchanged leanPCS claim seed.
 
-The witness uses LSB-first coordinates (z, instance, lane). Lanes 0 through 24
-store the permutation input, 25 stores the broadcast path bit, and 26 through
-29 hold the digest. Lane 30 is unused. Lane 31 contains independent K words.
-Batch sizes run from 4 to 64. Inactive instances permute the all-zero state.
-The smallest witness is zero-extended before the full fourfold mask layout.
+## Reduction and layout
 
-The 24 rounds reduce the four-lane output equality to a claim on the input.
-Each round has a cubic sumcheck over z and instance, then a quadratic sumcheck
-over z. The verifier evaluates the transpose of the linear layer using a
-cyclic correlation recurrence. For an odd shift the low source bit determines
-the carry. The wiring sumcheck moves predecessor reads to the corresponding
-digest coefficients and the broadcast reference to z = 0. The three resulting
-linear forms share one witness sumcheck and one consumed commitment.
+* The GKR batch has 4 to 64 instances. Inactive permutations in the batch
+  start at zero. The low 12 data coordinates index instance then lane, LSB
+  first. Quarter zero holds 4,096 K words, one 64-bit z polynomial per lane.
+  Lanes 0–24 are inputs, 25 broadcasts the path bit, 26–29 are digest words.
+  Other lanes and out-of-batch words are random. The wiring sumcheck checks
+  padding, the shared secret, muxes, predecessors, public digests, bitness
+  and equality with the broadcast reference at z = 0.
+* Each of 24 cubic sumchecks folds z, instance, then three row bits.
+  The prover pads five rows to eight only at the row folds. It sends five
+  shifted columns. Their random combination passes through the transpose
+  of π, ρ and θ directly into the preceding χ weights. Iota contributes
+  a public correction on lane zero. Only the input needs the six-variable
+  linear-layer sumcheck and 25 shifted lanes.
+* The digest, input and wiring claims generally have different z points.
+  Contract each z kernel separately, then sumcheck the three products over
+  the same 12 instance/lane variables. The terminal identity is
+  `Σ_z A(z,p) s_z`, with `s_z = W_bit(z,p)`. The verifier recomputes all three
+  projections from the 64 slices. Short batches have zero coefficient outside
+  their range. The shared leanVM ring switch draws two groups of eight coins
+  after the slices, giving `T = Σ_z x^z Φ(s_z) = Σ_i Φ(eq(p,i)) W[i]`.
+* Each remaining quarter stores one limb of 2,048 M and 2,048 independent Z
+  slots. Offset `2i+h` selects M at h = 0 and Z at h = 1. The three weights
+  are 1, Y and Y². At depth 32, M uses 337 endpoint, product and dummy slots,
+  plus 1,176 coefficients (24 × 45 + 12 + 36 + 24 + 24), totaling 1,513.
+  The 158 products are 120 χ products, 30 squares and eight mux products.
+* Batch the 31 mask equations to `A·M = v`. A fresh β combines this with T.
+  The 14-variable quadratic sumcheck starts at `T + βv`. The witness weights
+  are the ring weights, M weights are β times A times the limb basis, and
+  Z weights are zero on the cube. Fold h first, then the two quarter bits,
+  then the remaining 11 coordinates. The terminal coefficient must be
+  nonzero, so division recovers C's value without a further message.
+  Restore physical order, inserting 1 and 0 at positions 9 and 10.
+  This selects the high 512 rows of each even lane among 64 lanes of
+  1,024 rows. All other words are fresh K masks. The 16,384 data words
+  expand to 65,536 words and one consumed n = 16 commitment.
 
-## Masking argument for the arithmetic messages
+## Conditional zero-knowledge theorem
 
-For a private sum with public correction h, send the ordinary round polynomial
-plus
+For a fixed valid statement and fresh independent uniform masks, in the
+ideal hiding commitment model with honest independent challenges, the joint
+arithmetic and one-opening linear view is simulatable given the statement
+on the good events below. More precisely, for each fixed adaptive tape
+satisfying the rank and nonzero conditions, the real and simulated transcript
+fibers have equal probability. This includes the complete first WHIR
+contraction, so all subsequent oracles and messages can be coupled.
+
+Extending the result to a Fiat–Shamir proof requires a programmable transcript
+and a hiding, simulatable Merkle layer that can supply a root before the
+challenges and consistent paths for the eventual queries. This assumes the
+unopened masked leaves and internal hashes can be replaced in the hash
+hybrid, with no premature oracle hits, collisions or inconsistent programming.
+The concrete claim is conditional on that hybrid, pseudorandomness of the
+private stream and the probability of bad events. No concrete ROM or QROM
+advantage bound is claimed. Never open the same layout twice. The tests
+check the linear algebra and replay under ideal roots, not these hash assumptions.
+
+### Arithmetic coupling
+
+For a private round with incoming correction h, add
 
     X h + ρ (a + b (X² + X) + c (X³ + X)).
 
-Here c is zero for quadratics. The correction sums to h on {0,1}. Update h
-to the correction evaluated at the challenge. Unrolling the recurrence gives
-the suffix products. The random part has known cube sum zero, so there is no
-separate mask-sum message. With nonzero ρ the random part ranges bijectively
-over polynomials of the prescribed degree with Boolean sum zero. In particular
-the constant is fresh even in the last round. Using only positive powers in
-the suffix terms would leave this constant fixed and would add the first
-variable's coefficients to the declared cube sum.
+Set c to zero for quadratics. The Boolean sum is h. Carry the correction at
+the challenge into the next round. For nonzero ρ the fresh coefficients map
+bijectively to the free messages at 0, 2 and (for cubics) 3. The ledger
+unrolls the carry by suffix products. Independent endpoint shifts determine
+the linear discrepancies, with pair products recorded separately. The
+eight-variable product test has a zero-weight dummy at index 255 with three
+independent entries. Its nonzero terminal equality weight lets the simulator
+solve the three projections and then recover the earlier product-round
+coefficients. These coefficients are fresh even conditional on the dummy.
 
-The two roots are absorbed before sampling points. Each private terminal lane
-is shifted by a fresh E element. The digest and wiring endpoints have their
-own shifts. The verifier records the endpoint discrepancy as a linear form in
-the mask table. Its 638 product constraints cover 600 χ products, 30 squares
-and 8 mux products. A 10-variable cubic sumcheck tests these products. Its
-three terminal evaluations include independent random values in the last
-row, whose constraint weight is zero. The verifier requires nonzero terminal
-weight for this row. The witness evaluation includes the free lane. The
-verifier checks that three of its K coefficients span E and rejects a zero
-common factor.
+For each parity h, restrict eq(p,i) to the 1,024 free positions in lanes
+32–63 of that parity. The verifier checks binary rank 192 for even positions
+and nonzero p[0]. The odd coefficients are a nonzero common multiple.
+Independent bits therefore give 64 independent uniform E slices **per parity**.
+This stronger condition matters because the first final g(0) includes the
+even witness contribution plus βv. Both it and the sent slices are functions
+of the two parity vectors. The structured equality weights are correlated,
+so an independent random matrix failure estimate would be unjustified.
 
-There are 54 linear equations, batched after the product projections. Write
-their aggregate as A·M = v. The prover sends s = A·Z for independent uniform Z
-before γ. Conditional on s, the folded vector M + γZ is uniform on the
-hyperplane A·x = v + γs for nonzero γ. The last quadratic sumcheck uses this
-vector. A single opening scales by 1/(1+γ) and uses the selector γ/(1+γ).
-Both denominators and the nonzero functional are checked. The limb selector
-uses weights proportional to (1,Y,Y²,Y³).
+The first fold produces (1+r)M+rZ limb by limb. Uniformity of an E-valued
+M+γZ alone would not justify subsequent quarter messages. Instead the prover
+checks the actual K-linear map from Z to the 26 remaining free E messages
+(first g(2), both messages in rounds 2–13 and last g(0)). It tests a public
+subset of 192 limb columns for rank 78 over K and aborts on failure. Both
+last Boolean weights must be nonzero. The last g(2) is then determined by
+g(0) and the running sum, since these fix both final data endpoints. At
+fixed coins, the rank test makes every translation of the 26 messages
+solvable with the same number of preimages. Prefix constraints are rows
+of the same map, so fixing an adaptive tape introduces no extra equations.
 
-At depth 32 the mask table uses 1,872 endpoint, product and dummy slots and
-1,252 round coefficients (24 × 48 + 36 + 34 + 30). Each half has 4,096 E
-slots. Four K words per slot, two halves and fourfold layout expansion give
-2^17 K words. Even three-word packing of 3,124 slots per half would exceed
-the 2^14 data words available at n = 16.
+The simulator draws uniform private messages, uses an independent packed
+table for the slices, solves one M coordinate for the nonzero batched
+functional and runs the last sumcheck with fresh Z. To couple a witness,
+match both parity vectors using free bits, recover shifts and round masks,
+fill products and solve the dummy projections. Recompute affected round
+coefficients with the same coins. Finally translate Z by solving the 78
+equations. The reconstruction test runs the ordinary writer on the result
+and compares every scalar and the opening claim.
 
-Under ideal hiding and independent uniform randomness the simulator draws
-the free round messages and shifted endpoints uniformly. It draws s uniformly,
-solves one coordinate of the folded vector and runs the final sumcheck.
-The test replays these messages through the verifier reduction and checks
-both resulting evaluation claims. This argument covers the arithmetic
-transcript given ideal roots. The implementation uses OS-seeded ChaCha12.
-The layout tests check support and rerandomization, which alone cannot prove
-the joint distribution of adaptive WHIR openings.
+### WHIR coupling
 
-## Reproduction
+Fix the six lane coins and the distinct level-zero queries in a transcript.
+For two data tables with equal opening claim, take their difference.
 
-Run the locked release tests with all features. The ignored benchmark runs
-one suite per process to isolate global operation counters. Set
-`BENCH_SUITE` to `rate4`, `rate16` or `shake` and `RAYON_NUM_THREADS` to the
-desired thread count. Select `benchmark -- --ignored --nocapture`.
-The benchmark uses a fixed test seed. Opening time includes the self-check
-in Layer 1. Verification is timed separately before enabling counters.
-Proof payload bytes count encoded roots, 24 bytes per scalar and both openings.
+1. Cancel each even lane's queried evaluations using its low 512 free rows.
+   This requires full row rank of the restricted additive RS evaluation map.
+   The first 512 basis polynomials span degree below 512 and the distinct
+   query counts are bounded by 175, 130 and 345 respectively for Rate4,
+   Rate16 and SHAKE. The claim point ignores these low rows.
+2. For each row, use the same K-linear right inverse on the 32 odd lanes
+   to cancel the five lane constants after the parity round and the final
+   contracted E word. This is the L4 rank-18 condition (six E outputs).
+   Odd lanes have zero claim weight. Applying the same linear map to every
+   row preserves the zero queried evaluations because encoding is K-linear.
+3. The first constant equals the claim. In each later round the constant
+   fixes the even endpoint given nonzero even weight. Working backwards
+   from the contraction fixes the odd endpoint and quadratic coefficient
+   given nonzero fold coin and folded weight. The first round follows too.
+   Thus the six message pairs, full contracted table and opened base rows
+   agree. A simulator can start from any dummy table satisfying the claim
+   (requiring the claim coefficients to span E over K), add fresh layout
+   masks and run WHIR in the ideal commitment model.
+
+The rank and nondegeneracy conditions on the opening are hypotheses, sampled
+in tests. The small-view test includes encoded queries, all lane messages,
+the complete folded table and claim. Its rank increases by three K dimensions
+when data columns are added, exactly the E claim. This is separate from the
+runtime arithmetic rank guards. The theorem gives no numerical bound for
+aborts or exceptional opening coins.
+
+## Interactive budget
+
+`PYTHONPATH=soundcalc python3 -m soundcalc_wrapper.gkr_keccak` sums exact
+rational errors under the leanPCS unique-decoding and BCHKS25/Johnson
+assumptions. The depth-32 arithmetic charge is 1,475 / 2¹⁹², or 181.473501
+bits. The ring switch costs two linear tests. A nonzero slice difference
+survives at least one Frobenius row by independence of the polynomial basis
+(Moore matrix). Undoing that block's Frobenius gives a nonzero linear form
+in g. Conditional on survival the remaining test is linear in f. Wrapper
+sizes are assumptions, with no circuit-fit claim. The calculator has no
+SHAKE certificate for this n.
+
+| Suite | n = 16 opening | N25 total | N26 total |
+|---|---:|---:|---:|
+| Rate4 | 135.094550546 | 129.088926416 | 129.061909158 |
+| Rate16 | 134.840998156 | 129.084618489 | 129.057681037 |
+
+For comparison, 866a4e0 charged 180.919849 arithmetic bits. Its N25 totals
+were 129.073025035 and 129.047775325 bits for Rate4 and Rate16. Substituting
+N26 into the same two-opening budget gives 129.046301200 and 129.021510940.
 
 ## Depth-32 Keccak-256 measurements
 
-Apple M4 Pro, release build, one process per sample. Times in milliseconds.
-The historical column is the published total at `d5eebb0`. To account for
-other workloads on this Mac, each new sample paired a fresh `d5eebb0` run
-with the optimized build. Before and after are median totals over three
-pairs. Speedup compares these two medians.
+Run one process per measurement to isolate global verifier counters.
 
-| Suite | Threads | Historical | Before | After | Speedup |
-|---|---:|---:|---:|---:|---:|
-| Rate4 | 1 | 1955.258750 | 2254.236542 | 993.223833 | 2.27× |
-| Rate16 | 1 | 3554.889417 | 4114.530500 | 1957.943583 | 2.10× |
-| SHAKE256-320 | 1 | 1104.772666 | 1225.483334 | 277.328917 | 4.42× |
-| Rate4 | 8 | 510.784875 | 712.069791 | 272.198208 | 2.62× |
-| Rate16 | 8 | 896.555667 | 1247.784000 | 474.623791 | 2.63× |
-| SHAKE256-320 | 8 | 463.013458 | 656.527333 | 202.576125 | 3.24× |
+```sh
+for t in 1 8; do
+  for h in rate4 rate16 shake; do
+    RAYON_NUM_THREADS=$t BENCH_SUITE=$h cargo test --locked --release \
+      -p starkryoshka-gkr-keccak --all-features benchmark -- --ignored --nocapture
+  done
+done
+```
 
-Phase times from the optimized run with the median total. Verification is
-timed separately and excluded from total proving time.
+Apple M4 Pro, fixed seed `[7; 32]`. Payloads count encoded roots, 24 bytes
+per E message and the opening bytes. The fixed-seed digest test covers all
+three, including grinding nonces. E products and Poseidon2 permutations
+are native verifier counts, excluding row packing. These counts are
+independent of thread count.
 
-| Suite | Threads | Trace | Layout | Commits | Reduction | Openings | Total | Verify |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Rate4 | 1 | 0.167916 | 5.707792 | 277.246750 | 89.522667 | 620.578708 | 993.223833 | 14.689083 |
-| Rate16 | 1 | 0.198750 | 5.928625 | 1121.250875 | 89.736791 | 740.828542 | 1957.943583 | 12.611292 |
-| SHAKE256-320 | 1 | 0.185333 | 5.527917 | 30.413833 | 88.042000 | 153.159834 | 277.328917 | 8.299500 |
-| Rate4 | 8 | 0.190958 | 6.734000 | 58.558000 | 48.233750 | 158.481500 | 272.198208 | 16.196875 |
-| Rate16 | 8 | 0.195500 | 7.207083 | 242.261292 | 46.361625 | 178.598291 | 474.623791 | 14.535459 |
-| SHAKE256-320 | 8 | 0.179750 | 6.188250 | 12.819750 | 84.233875 | 99.154500 | 202.576125 | 8.245250 |
+| Suite | Version | Stream | Roots | Opening(s) | Total bytes | E products | Sponge | Leaf | Node |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Rate4 | 866a4e0 | 60312 | 64 | 213768 + 196216 | 470360 | 79734 | 1628 | 4805 | 3289 |
+| Rate4 | V2 | 34728 | 32 | 159304 | 194064 | 50425 | 1018 | 2003 | 1034 |
+| Rate16 | 866a4e0 | 60312 | 64 | 171064 + 157576 | 389016 | 71041 | 1645 | 3477 | 3355 |
+| Rate16 | V2 | 34728 | 32 | 131112 | 165872 | 46558 | 1017 | 1480 | 1174 |
+| SHAKE | 866a4e0 | 60312 | 80 | 360960 + 309944 | 731296 | 107275 | 0 | 0 | 0 |
+| SHAKE | V2 | 34728 | 40 | 255240 | 290008 | 63551 | 0 | 0 | 0 |
 
-Layout consumes the seeded stream for W and M in order. Rayon runs the
-commitments in parallel and later does the same for the openings. LeanPCS
-retains encoded base rows and Merkle hashes when the codeword fits in 64 MiB
-per commitment. The limit covers rows alone. At Rate4, W and M retain 16 and
-4 MiB of rows. Larger codewords still stream one coset at a time.
+The first χ pass contracts three bit planes over the instance kernel before
+materializing any extension rows. The ring-weight expansion uses two
+six-coordinate kernels per Frobenius term. Opening includes leanPCS's
+self-check. Separate verifier timing excludes the subsequent counted run.
+The Poseidon2 schedules have two 17-bit query grinds, down from six.
+The shared four-way ordered nonce search is unchanged. Reducing its
+16,384-nonce window can reduce speculative work in the last window but
+increases Rayon launches on misses. The seed fixes the work for comparison
+and timing does not predict the tail for fresh random commitments.
 
-Reduction includes wiring, both GKR sumchecks and all mask checks. The first
-round of each χ sumcheck accumulates bit planes at 0, 2 and 3. The free
-witness lane contains full K words. Dense products use the optional prover
-ISA with scalar fallback. For each suite the fixed-seed test pins one
-SHAKE256-320 digest over both encoded roots, the little-endian scalar stream
-and both openings.
+Paired runs in milliseconds on a shared machine. The baseline was built
+from a clean archive of 866a4e0 with the same release flags. Each pair
+ran the baseline then V2. Each row shows the run with the median proving
+total of three, including that run's phase times. Concurrent builds and
+other CPU jobs varied during the measurements. The earlier 866a4e0
+README reported 8-thread totals of 272.198208, 474.623791 and 202.576125
+ms for Rate4, Rate16 and SHAKE, respectively.
 
-Payload sizes in bytes and native verifier counts. The three rightmost
-columns are Poseidon2 permutations. These counts exclude row packing and
-do not establish a circuit size.
+| Suite | Threads | Version | Trace | Layout | Commit | Reduction | Open | Total | Verify |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| Rate4 | 8 | 866a4e0 | 0.190583 | 9.740542 | 130.733500 | 68.259500 | 205.701792 | 414.625917 | 17.993625 |
+| Rate4 | 8 | V2 | 0.461542 | 1.460250 | 12.476666 | 63.713792 | 118.341792 | 196.454042 | 9.029166 |
+| Rate16 | 8 | 866a4e0 | 0.194084 | 9.951666 | 273.029042 | 76.982833 | 242.706834 | 602.864459 | 14.171083 |
+| Rate16 | 8 | V2 | 0.198208 | 0.772459 | 30.877041 | 59.105709 | 63.897166 | 154.850583 | 8.048584 |
+| SHAKE | 8 | 866a4e0 | 0.204208 | 8.719958 | 16.106292 | 107.281667 | 110.667541 | 242.979666 | 16.761042 |
+| SHAKE | 8 | V2 | 0.405125 | 1.328500 | 4.852792 | 84.395208 | 42.772500 | 133.754125 | 5.922667 |
+| Rate4 | 1 | 866a4e0 | 0.420083 | 9.709709 | 406.199166 | 201.576334 | 685.232458 | 1303.137750 | 15.257958 |
+| Rate4 | 1 | V2 | 0.186209 | 0.718791 | 29.303167 | 85.343292 | 378.659166 | 494.210625 | 8.583709 |
+| Rate16 | 1 | 866a4e0 | 0.194333 | 6.366875 | 1274.281750 | 113.274750 | 965.216792 | 2359.334500 | 19.363667 |
+| Rate16 | 1 | V2 | 0.179708 | 0.713958 | 122.508334 | 96.057166 | 162.846709 | 382.305875 | 7.616583 |
+| SHAKE | 1 | 866a4e0 | 0.195000 | 6.889334 | 34.858583 | 124.712792 | 182.582958 | 349.238667 | 9.992958 |
+| SHAKE | 1 | V2 | 0.254084 | 0.734208 | 5.628125 | 102.142542 | 39.427791 | 148.186750 | 5.468209 |
 
-| Suite | Stream | Roots | W opening | M opening | Total | E products | Sponge | Leaf | Node |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Rate4 | 60312 | 64 | 213768 | 196216 | 470360 | 79734 | 1628 | 4805 | 3289 |
-| Rate16 | 60312 | 64 | 171064 | 157576 | 389016 | 71041 | 1645 | 3477 | 3355 |
-| SHAKE256-320 | 60312 | 80 | 360960 | 309944 | 731296 | 107275 | 0 | 0 | 0 |
+A second V2 series ran 31 processes per suite at eight threads in round-robin
+order. The fixed proof bytes stayed identical. The 100 ms goal was not met
+at the median for any suite on this shared machine.
 
-The interactive model gives 180.919849 bits for the arithmetic reduction.
-Adding both openings and the assumed n25 composition gives 129.073025 bits
-for Rate4 and 129.047775 for Rate16. The SHAKE schedules at these sizes lack
-certificates in the reference calculator.
+| Suite | Minimum ms | Median ms | Maximum ms | Below 100 ms |
+|---|---:|---:|---:|---:|
+| Rate4 | 146.699500 | 190.781333 | 241.201750 | 0/31 |
+| Rate16 | 121.257333 | 162.266875 | 271.653834 | 0/31 |
+| SHAKE | 89.501291 | 109.787583 | 261.321875 | 9/31 |
+
+A disposable build reduced the grind window from 16,384 to 4,096 nonces.
+All fixed-seed digest checks passed. In 11 eight-thread pairs per suite,
+median opening time rose from 90.517250 to 98.766750 ms for Rate4 and
+from 50.184667 to 58.830916 ms for Rate16. We retained the original window.

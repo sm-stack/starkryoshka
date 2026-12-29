@@ -1,30 +1,53 @@
-"""Pin the conditional two-opening budget and the depth transitions."""
+"""Pin V2's arithmetic dimensions, one WHIR opening and both wrapper profiles."""
 from fractions import Fraction
+from pathlib import Path
+import re
 
 import pytest
 
-from soundcalc_wrapper import gkr_keccak as gkr, leanpcs
+from soundcalc_wrapper import gkr_keccak as gkr, leanpcs, track2
 
 
-@pytest.mark.parametrize("rate", [leanpcs.RATE4, leanpcs.RATE16])
-def test_budget(rate):
+@pytest.mark.parametrize("rate,profile,bits", [
+    (leanpcs.RATE4, track2.N25, 129.08892641588793),
+    (leanpcs.RATE4, track2.N26, 129.06190915768923),
+    (leanpcs.RATE16, track2.N25, 129.0846184886532),
+    (leanpcs.RATE16, track2.N26, 129.05768103703497),
+])
+def test_budget(rate, profile, bits):
     for depth in range(33):
         b, n = gkr.dimensions(depth)
         assert 1 << b >= depth + 2
         assert b == 2 or 1 << (b - 1) < depth + 2
-        assert n == max(b + 13, 16)
-        terms = gkr.compose(rate, depth)
+        assert n == 16
+        terms = gkr.compose(rate, depth, profile)
+        assert set(terms) == {"combined", "wrapper", "piop"}
         assert all(isinstance(v, Fraction) and v > 0 for v in terms.values())
-        assert terms["witness"] == sum(leanpcs.opening_terms(n, rate).values())
-        assert terms["mask"] == sum(leanpcs.opening_terms(17, rate).values())
-        assert terms["piop"] < Fraction(1, 1 << 180)
+        assert terms["combined"] == sum(leanpcs.opening_terms(16, rate).values())
+        assert terms["piop"] == Fraction(1475 - (6-b)*77, 1 << 192)
         assert sum(terms.values()) <= Fraction(1, 1 << 129)
+        assert leanpcs.bits(sum(terms.values())) == pytest.approx(bits, rel=0, abs=1e-12)
+
+
+def test_rust_dimensions():
+    src = Path(__file__).resolve().parents[2] / "crates" / "gkr-keccak" / "src"
+    binding = (src / "binding.rs").read_text()
+    reduction = (src / "reduction.rs").read_text()
+    size = int(re.search(r"const SIZE: usize = (\d+);", binding)[1])
+    assert 4 * (2*size + 3*2*size) == 1 << 16
+    assert "self.draw(8)" in binding
+    assert "self.sumcheck(target + beta * v, 14, false" in binding
+    assert "powers::<5>" in reduction and "powers::<73>" in reduction
+    assert "self.sumcheck(total, 12, false" in reduction
+    ring = (src.parents[1] / "leanvm-verifier" / "src" / "ring_switch.rs").read_text()
+    assert "const RING_MAP_WIDTH: usize = 8;" in ring
+    assert "challenges: &[E; 2 * RING_MAP_WIDTH]" in ring
 
 
 def test_shapes():
     assert gkr.dimensions(0) == (2, 16)
-    assert gkr.dimensions(30) == (5, 18)
-    assert gkr.dimensions(32) == (6, 19)
+    assert gkr.dimensions(30) == (5, 16)
+    assert gkr.dimensions(32) == (6, 16)
     for bad in (-1, 33):
         with pytest.raises(ValueError):
             gkr.dimensions(bad)

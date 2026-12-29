@@ -78,7 +78,16 @@ pub fn ring_switch(
     s: &[E],
     transcript: &mut Transcript,
 ) -> (E, impl Fn(&[E]) -> Result<E, VerifierError> + use<>) {
-    let challenges = transcript.samples(2 * RING_MAP_WIDTH);
+    let challenges = core::array::from_fn(|_| transcript.sample());
+    ring_switch_challenges(point, s, &challenges)
+}
+
+/// Ring switch with externally sampled coins for application transcripts.
+pub fn ring_switch_challenges(
+    point: Vec<E>,
+    s: &[E],
+    challenges: &[E; 2 * RING_MAP_WIDTH],
+) -> (E, impl Fn(&[E]) -> Result<E, VerifierError> + use<>) {
     let (f, g) = challenges.split_at(RING_MAP_WIDTH);
     let coefficients = ring_coefficients(f, g);
     let target = ring_target(s, f, g);

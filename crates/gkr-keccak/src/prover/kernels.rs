@@ -58,29 +58,79 @@ pub(crate) fn base(a: E, b: u64) -> E {
     }
 }
 
-pub(crate) fn chi(w: &[E], v: &[E; 27], first: bool) -> E {
-    let sum = if first {
-        // At X=0,2,3 every interpolated bit is a two-bit polynomial.
-        // Compute (1+b)c carrylessly, then collect the three bit planes.
-        let bits: [u64; 27] = from_fn(|i| v[i].limbs()[0]);
-        let mut planes = [E::ZERO; 3];
-        for i in 0..25 {
-            let b = 1 ^ bits[shift(i, 1)];
-            let c = bits[shift(i, 2)];
-            let x = bits[i] ^ ((b & 1) * c) ^ ((b & 2) * c) ^ if i == 0 { bits[26] } else { 0 };
-            for (j, acc) in planes.iter_mut().enumerate() {
-                let mask = 0u64.wrapping_sub((x >> j) & 1);
-                *acc = xor(*acc, scalar(w[i].limbs().map(|v| v & mask)));
-            }
-        }
-        xor(planes[0], double(xor(planes[1], double(planes[2]))))
-    } else {
-        (0..25).fold(mul(w[0], v[26]), |sum, i| {
-            let bc = mul(xor(E::ONE, v[shift(i, 1)]), v[shift(i, 2)]);
-            xor(sum, mul(w[i], xor(v[i], bc)))
-        })
-    };
-    mul(sum, v[25])
+// Before the first challenge weights factor as batch[j] * w[z,l].
+// Contract the batch directly on three binary planes per pair of z bits.
+// This avoids materializing and then folding 20,480 extension rows.
+pub(crate) struct PackedChi {
+    pub states: Vec<[u64; 25]>,
+    pub batch: Vec<E>,
+    pub weights: Vec<[E; 25]>,
+}
+
+impl PackedChi {
+    pub fn sums(&self) -> [E; 3] {
+        let add = |a: [E; 3], b: [E; 3]| from_fn(|i| xor(a[i], b[i]));
+        (0..32 * 25)
+            .into_par_iter()
+            .with_min_len(16)
+            .map(|k| {
+                let (z, i) = (2 * (k / 25), k % 25);
+                let mut planes = [E::ZERO; 3];
+                for (state, &factor) in self.states.iter().zip(&self.batch) {
+                    let (b, c) = (!state[shift(i, 1)] >> z, state[shift(i, 2)] >> z);
+                    let out = (state[i] >> z) ^ (b & c);
+                    let quadratic = (b ^ (b >> 1)) & (c ^ (c >> 1));
+                    for (v, bit) in planes.iter_mut().zip([out, out >> 1, quadratic]) {
+                        let mask = 0u64.wrapping_sub(bit & 1);
+                        *v = xor(*v, scalar(factor.limbs().map(|a| a & mask)));
+                    }
+                }
+                // chi(X) = chi(0) + X * (chi(0)+chi(1)) + X(X+1) * db * dc.
+                let [a, b, c] = planes;
+                let d = xor(a, b);
+                let eval = xor(a, double(xor(d, xor(c, double(c)))));
+                let w = self.weights[z][i];
+                let dw = xor(w, self.weights[z + 1][i]);
+                let w2 = xor(w, double(dw));
+                [mul(a, w), mul(eval, w2), mul(xor(eval, d), xor(w2, dw))]
+            })
+            .reduce(|| [E::ZERO; 3], add)
+    }
+
+    pub fn fold(&self, r: E, rows: &mut Vec<[E; 10]>) {
+        let bits = [E::ZERO, xor(E::ONE, r), r, E::ONE];
+        let weights: Vec<[E; 25]> = self
+            .weights
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[a, b]| from_fn(|l| xor(a[l], mul(r, xor(a[l], b[l])))))
+            .collect();
+        let count = self.states.len();
+        (0..5 * count * 32)
+            .into_par_iter()
+            .with_min_len(64)
+            .map(|k| {
+                let (y, j, z) = (k / 32 / count, k / 32 % count, k % 32);
+                from_fn(|i| {
+                    let l = 5 * y + i % 5;
+                    if i < 5 {
+                        bits[((self.states[j][l] >> (2 * z)) & 3) as usize]
+                    } else {
+                        mul(self.batch[j], weights[z][l])
+                    }
+                })
+            })
+            .collect_into_vec(rows);
+    }
+}
+
+#[inline]
+pub(crate) fn chi(v: &[E; 10], _: bool) -> E {
+    (0..5).fold(E::ZERO, |s, i| {
+        let bc = mul(xor(E::ONE, v[shift(i, 1)]), v[shift(i, 2)]);
+        xor(s, mul(v[i + 5], xor(v[i], bc)))
+    })
 }
 
 pub(crate) fn kernel(point: &[E]) -> Vec<E> {
@@ -96,10 +146,37 @@ pub(crate) fn kernel(point: &[E]) -> Vec<E> {
     out
 }
 
-pub(crate) fn dot(a: &[E], b: &[E]) -> E {
-    a.iter()
-        .zip(b)
-        .fold(E::ZERO, |s, (&x, &y)| xor(s, mul(x, y)))
+pub(crate) fn ring_weights(p: &[E], coins: &[E; 16]) -> Vec<E> {
+    // Phi(eq(p,x)) is a sum of 64 separable kernels. Split each
+    // kernel in half so expansion needs only 128 temporary entries.
+    let mut powers = p.to_vec();
+    let mut g = coins[8..].to_vec();
+    let mut factors = Vec::with_capacity(64);
+    for &f in &coins[..8] {
+        for b in &mut g {
+            let c = mul(f, *b);
+            let mut hi = kernel(&powers[6..]);
+            for a in &mut hi {
+                *a = mul(*a, c);
+            }
+            factors.push((kernel(&powers[..6]), hi));
+            for x in &mut powers {
+                *x = x.square();
+            }
+            for _ in 0..8 {
+                *b = b.square();
+            }
+        }
+    }
+    let mut a = alloc::vec![E::ZERO; 4096];
+    a.par_chunks_mut(64).enumerate().for_each(|(j, row)| {
+        for (lo, hi) in &factors {
+            for (dst, &x) in row.iter_mut().zip(lo) {
+                *dst = xor(*dst, mul(x, hi[j]));
+            }
+        }
+    });
+    a
 }
 
 pub(crate) fn wiring(v: &[E; 65], mix: &[E; 73], first: bool) -> E {

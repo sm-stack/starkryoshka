@@ -48,6 +48,8 @@ pub mod opening;
 #[cfg(test)]
 mod oracle;
 mod ring_switch;
+#[cfg(feature = "leanpcs")]
+pub use ring_switch::ring_switch_challenges;
 pub mod sponge;
 mod transcript;
 #[cfg(feature = "test-vectors")]
