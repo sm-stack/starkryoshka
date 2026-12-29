@@ -176,7 +176,6 @@ type Encoded<D> = std::result::Result<Option<Box<dyn Authentication<D>>>, beep::
 impl Encoder for Provider {
     fn keccak(&self, round: u8, log: u32, polys: &[Vec<Fp>]) -> Encoded<Bytes> {
         if !matches!((round, log, polys.len()), (0, 22, 32) | (1, 21, 96)) {
-            crate::metrics::declined();
             return Ok(None);
         }
         Ok(Some(Box::new(

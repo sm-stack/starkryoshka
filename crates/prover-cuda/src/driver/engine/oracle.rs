@@ -576,7 +576,6 @@ impl Accelerator for Provider {
             Table::Extension(v) => v.len(),
         };
         if !supported(n, b) {
-            crate::metrics::declined();
             return Ok(None);
         }
         self.0
@@ -586,13 +585,11 @@ impl Accelerator for Provider {
     }
     fn dense(&self, table: &[Ef], weights: &[Ef], folds: usize) -> WResult<Option<Box<dyn Dense>>> {
         let n = table.len();
-        if n != weights.len()
-            || !n.is_power_of_two()
-            || n <= 4096
-            || n > 1 << 26
-            || folds > n.ilog2() as usize - 8
-        {
+        if n != weights.len() || !n.is_power_of_two() || n > 1 << 26 {
             crate::metrics::declined();
+            return Ok(None);
+        }
+        if n <= 4096 || folds > n.ilog2() as usize - 8 {
             return Ok(None);
         }
         let gpu = &self.0.gpu;
