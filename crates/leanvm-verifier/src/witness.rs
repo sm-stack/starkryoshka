@@ -292,6 +292,7 @@ pub struct Cell {
     pub uses: usize,
 }
 pub struct Witness {
+    pub quotients: Vec<[i32; lift::QUOTIENT]>,
     pub cells: Vec<Cell>,
     pub wires: Vec<Wire>,
     pub checks: Vec<(Id, Id)>,
@@ -305,6 +306,7 @@ pub struct Witness {
 }
 #[derive(Default)]
 struct Compiler {
+    quotients: Vec<[i32; lift::QUOTIENT]>,
     cells: Vec<Cell>,
     wires: Vec<Wire>,
     slots: Vec<Option<Id>>,
@@ -340,6 +342,7 @@ impl Compiler {
             }
         }
         let lifted = lift::evaluate(&products, &linear);
+        self.quotients.push(lifted.quotient);
         self.push(lifted.output, width, None, Some(lifted.carries[..width * 64].into()))
     }
     // Flatten additive subexpressions up to a product or an already
@@ -459,6 +462,7 @@ impl Graph {
             draws: self.draws,
             queries: self.queries,
             cells: compiler.cells,
+            quotients: compiler.quotients,
             wires: compiler.wires,
             checks,
             sponge: self.sponge,
@@ -483,6 +487,43 @@ pub fn generate(
     bytecode: &[u8],
     synthetic: bool,
 ) -> Result<Witness, VerifierError> {
+    record_proof(proof, claims, iv, root, synthetic, |_| Ok(bytecode))
+}
+
+/// Record the execution reduction once, then resume recording the opening
+/// verifier with the same tagged claims. Only literal copies go to the
+/// opening prover, whose intermediate values must never enter the AIR.
+///
+/// # Errors
+/// Rejects failed reductions, openings and inadmissible shapes.
+pub fn generate_opening(
+    proof: &[u8],
+    claims: &AggregateClaims,
+    guest: &opening::Guest,
+) -> Result<(Witness, Vec<u8>), VerifierError> {
+    let mut bytes = Vec::new();
+    let w = record_proof(proof, claims, guest.iv(), guest.root(), false, |remaining| {
+        let graph = RECORDER.take();
+        let plain = remaining.each_ref().map(|claim| crate::BytecodeClaim {
+            point: claim.point.iter().map(|x| field(x.word(ACCESS))).collect(),
+            value: field(claim.value.word(ACCESS)),
+        });
+        let result = guest.prove(&plain);
+        RECORDER.set(graph);
+        bytes = result?;
+        Ok(bytes.as_slice())
+    })?;
+    Ok((w, bytes))
+}
+
+fn record_proof<'a>(
+    proof: &[u8],
+    claims: &AggregateClaims,
+    iv: &[u8; 32],
+    root: OuterDigest,
+    synthetic: bool,
+    opening_bytes: impl FnOnce(&[crate::BytecodeClaim; 2]) -> Result<&'a [u8], VerifierError>,
+) -> Result<Witness, VerifierError> {
     require(
         claims.lean_xmss.len() == 4 && claims.lean_sphincs.len() == 1 && claims.da_commitment.is_some(),
         VerifierError::AnnouncedTableSizes,
@@ -500,6 +541,7 @@ pub fn generate(
             *x = source(*x, Input::Deferred);
         }
         let remaining = proof.reduce(iv, claims)?;
+        let bytecode = opening_bytes(&remaining)?;
         opening::verify(iv, root, &remaining, bytecode)
     })();
     let graph = RECORDER.take().ok_or(VerifierError::WhirShape)?;

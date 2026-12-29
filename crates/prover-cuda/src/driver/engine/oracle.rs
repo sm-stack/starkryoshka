@@ -1,15 +1,75 @@
 type WResult<T> = std::result::Result<T, whir::Error>;
 use super::*;
 
+pub(super) fn base(handle: &dyn Resident) -> Option<Arc<Buffer>> {
+    (handle as &dyn std::any::Any)
+        .downcast_ref::<Oracle>()?
+        .base
+        .clone()
+}
+
 struct Oracle {
     tree: Tree,
-    code: Buf,
+    code: Buffer,
+    base: Option<Arc<Buffer>>,
+    engine: Arc<Engine>,
     a: u32,
     b: u32,
     degree: u32,
 }
 
+fn supported(n: usize, b: u32) -> bool {
+    n.is_power_of_two()
+        && (10..=26).contains(&n.ilog2())
+        && (18..=28).contains(&b)
+        && b.is_multiple_of(2)
+        && b > n.ilog2()
+        && b - n.ilog2() <= 12
+}
+
 impl Resident for Oracle {
+    fn fold_pair(
+        &self,
+        setup: &dyn Resident,
+        [eq, scaled]: [&[Ef]; 2],
+        log: u32,
+        out: &mut [Ef],
+    ) -> WResult<Option<Arc<dyn Resident>>> {
+        let (Some(w), Some(s)) = (&self.base, base(setup)) else {
+            return Ok(None);
+        };
+        if !supported(out.len(), log)
+            || eq.len() != 16
+            || scaled.len() != 16
+            || w.len() != out.len() * 16
+            || s.len() != w.len()
+        {
+            return Ok(None);
+        }
+        let mut compute = || -> Result<Arc<dyn Resident>> {
+            let gpu = &self.tree.gpu;
+            let n = out.len() as u32;
+            let weights = gpu
+                .stream
+                .clone_htod(extension_words(&[eq, scaled].concat()))?;
+            let mut buf = gpu.buffer(out.len() * 3)?;
+            launch!(
+                gpu,
+                "whir_fold_base",
+                grid(n),
+                &***w,
+                &**s,
+                &weights,
+                &mut *buf,
+                &n
+            )?;
+            let tree = self.engine.extension(&buf, n, log)?;
+            out.copy_from_slice(&extensions(&gpu.read(&buf, 0..buf.len())?));
+            Ok(tree)
+        };
+
+        compute().map(Some).map_err(relation)
+    }
     fn root(&self) -> Digest {
         self.tree.root.map(Fp::from_u64)
     }
@@ -36,7 +96,7 @@ impl Oracle {
             gpu,
             "open_rows",
             grid(count),
-            &self.code,
+            &*self.code,
             &indices,
             &mut out,
             &self.a,
@@ -81,85 +141,123 @@ impl Engine {
         Ok(domain)
     }
 
-    fn oracle(&self, table: Table<'_>, b: u32) -> Result<Arc<dyn Resident>> {
-        let gpu = &self.gpu;
-        let s = &gpu.stream;
-        let (input, mut a, degree) = match table {
-            Table::Base(v) => (s.clone_htod(base_words(v))?, v.len().ilog2(), 1u32),
-            Table::Extension(v) => {
-                // SAFETY: The following disjoint copies initialize every plane.
-                let mut input = unsafe { s.alloc(3 * v.len())? };
-                for i in 0..3 {
-                    let limb: Vec<_> = v.iter().map(|x| x.0[i].as_u64()).collect();
-                    s.memcpy_htod(&limb, &mut input.slice_mut(i * v.len()..(i + 1) * v.len()))?;
-                }
-                (input, v.len().ilog2(), 3)
+    fn oracle(self: &Arc<Self>, table: Table<'_>, b: u32) -> Result<Arc<dyn Resident>> {
+        match table {
+            Table::Base(v) => {
+                self.commit_input(self.gpu.upload(base_words(v))?, v.len().ilog2(), b, 1)
             }
-        };
+            Table::Extension(v) => {
+                let triples = self.gpu.upload(extension_words(v))?;
+                self.extension(&triples, v.len() as u32, b)
+            }
+        }
+    }
+
+    fn extension(self: &Arc<Self>, triples: &Buf, n: u32, b: u32) -> Result<Arc<dyn Resident>> {
+        let mut planes = self.gpu.buffer(3 * n as usize)?;
+        launch!(self.gpu, "whir_planes", grid(n), triples, &mut *planes, &n)?;
+        self.commit_input(planes, n.ilog2(), b, 3)
+    }
+
+    fn commit_input(
+        self: &Arc<Self>,
+        input: Buffer,
+        mut a: u32,
+        b: u32,
+        degree: u32,
+    ) -> Result<Arc<dyn Resident>> {
+        let gpu = &self.gpu;
         let total = degree << b;
         // SAFETY: Both coset kernels overwrite the entire output domain.
-        let mut code = unsafe { s.alloc::<u64>(total as usize)? };
+        let mut code = gpu.buffer(total as usize)?;
         // Preserve the benchmark's 64-column fast path for n26 and n22.
         let fast = degree == 1 && b == a + 2 && matches!(a, 22 | 26);
         let domain = self.domain(a, b, fast)?;
         let Domain { tw, shifts: p } = domain.as_ref();
+        let radix4 = !fast && a >= 12 && (a - 10) % 4 == 2;
         if fast {
             a -= 4;
             launch!(
                 gpu,
                 "cosets",
                 grid(total / 8),
-                &input,
+                &*input,
                 p,
                 tw,
-                &mut code,
+                &mut *code,
                 &(1u32 << a)
+            )?;
+        } else if radix4 {
+            launch!(
+                gpu,
+                "scale_dif4",
+                grid(total / 4),
+                &*input,
+                p,
+                tw,
+                &mut *code,
+                &a,
+                &b
             )?;
         } else {
             launch!(
                 gpu,
                 "scale_cosets",
                 grid(total),
-                &input,
+                &*input,
                 p,
-                &mut code,
+                &mut *code,
                 &a,
                 &b
             )?;
         }
-        let mut size = 1u32 << a;
+        let mut size = 1u32 << (a - if radix4 { 2 } else { 0 });
         while size > 1024 {
             if size >= 16384 {
                 size /= 16;
-                launch!(gpu, "dif_global", grid(total / 8), &mut code, tw, &size)?;
+                launch!(gpu, "dif_global", grid(total / 8), &mut *code, tw, &size)?;
             } else {
                 size /= 2;
-                launch!(gpu, "dif_pair", grid(total / 2), &mut code, tw, &size)?;
+                launch!(gpu, "dif_pair", grid(total / 2), &mut *code, tw, &size)?;
             }
         }
-        launch!(gpu, "dif_tile", grid(total / 4), &mut code, tw)?;
         let leaves = 1u32 << (b - 4);
-        // SAFETY: whir_base/whir_extension write all leaves. Each tree
-        // level writes every parent before the following level reads it.
-        let mut nodes = unsafe { s.alloc(((4 * leaves - 1) / 3 * 4) as usize)? };
-        let kernel = if degree == 1 {
-            "whir_base"
+        let mut nodes = gpu.buffer(((4 * leaves - 1) / 3 * 4) as usize)?;
+        if degree == 1 {
+            let cfg = LaunchConfig {
+                grid_dim: (total / 1024, 1, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(
+                gpu,
+                "finish_base",
+                cfg,
+                &mut *code,
+                tw,
+                &gpu.keys,
+                &mut *nodes,
+                &a,
+                &b
+            )?;
         } else {
-            "whir_extension"
-        };
-        launch!(
-            gpu,
-            kernel,
-            grid(leaves),
-            &code,
-            &gpu.keys,
-            &mut nodes,
-            &a,
-            &b
-        )?;
+            launch!(gpu, "dif_tile", grid(total / 4), &mut *code, tw)?;
+            launch!(
+                gpu,
+                "whir_extension",
+                grid(leaves),
+                &*code,
+                &gpu.keys,
+                &mut *nodes,
+                &a,
+                &b
+            )?;
+        }
         let tree = Tree::new(gpu.clone(), nodes, leaves, None)?;
         Ok(Arc::new(Oracle {
             tree,
+            engine: self.clone(),
+            base: (degree == 1).then(|| Arc::new(input)),
             code,
             a,
             b,
@@ -169,6 +267,7 @@ impl Engine {
 }
 
 struct Pair {
+    engine: Arc<Engine>,
     gpu: Arc<Gpu>,
     table: Buf,
     weights: Buf,
@@ -242,6 +341,15 @@ fn relation(e: Box<dyn std::error::Error>) -> whir::Error {
 }
 
 impl Dense for Pair {
+    fn commit(&self, log: u32) -> WResult<Option<Arc<dyn Resident>>> {
+        if !supported(self.cells, log) {
+            return Ok(None);
+        }
+        self.engine
+            .extension(&self.table, self.cells as u32, log)
+            .map(Some)
+            .map_err(relation)
+    }
     fn fold(&mut self, coin: Ef) -> WResult<()> {
         self.advance(coin).map_err(relation)
     }
@@ -276,13 +384,7 @@ impl Accelerator for Provider {
             Table::Base(v) => v.len(),
             Table::Extension(v) => v.len(),
         };
-        if !n.is_power_of_two()
-            || !(10..=26).contains(&n.ilog2())
-            || !(18..=28).contains(&b)
-            || !b.is_multiple_of(2)
-            || b <= n.ilog2()
-            || b - n.ilog2() > 12
-        {
+        if !supported(n, b) {
             return Ok(None);
         }
         self.0
@@ -310,6 +412,7 @@ impl Accelerator for Provider {
         // upload initialize each active prefix before use.
         let alloc = |words| unsafe { gpu.stream.alloc(words) }.map_err(|e| relation(e.into()));
         Ok(Some(Box::new(Pair {
+            engine: self.0.clone(),
             cells: n,
             next: alloc(3 * n / 2)?,
             partial: alloc(6 * (n / 512))?,

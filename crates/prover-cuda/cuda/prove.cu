@@ -71,3 +71,63 @@ extern "C" __global__ void whir_messages(const Ef *table,const Ef *weights,Ef *p
     Ef x=restrict_pair(table+2*tid(),t), y=restrict_pair(weights+2*tid(),t);
     block_sum(mul(x,y),partial+blockIdx.y*gridDim.x+blockIdx.x);
 }
+
+// Fuse the first two DIF levels into scaling when log_n - 10 == 2 mod 4.
+// Each lane owns four coefficients, separated by a quarter of a coset.
+extern "C" __global__ void scale_dif4(const F *in,const F *powers,const F *tw,
+                                        F *code,unsigned a,unsigned b) {
+    unsigned n=1u<<a, stride=n/4, j=tid()&(stride-1);
+    unsigned split=a/2,low=1u<<split,base=(tid()-j)*4;
+    unsigned coset=(base&((1u<<b)-1))>>a;
+    const F *p=powers+coset*(low+(n>>split));
+    F v[4];
+    #pragma unroll
+    for(unsigned k=0;k<4;k++) {
+        unsigned i=j+k*stride;
+        v[k]=mul(in[(base>>b)*n+i],mul(p[i&(low-1)],p[low+(i>>split)]));
+    }
+    dif(v,tw,stride,j);
+    #pragma unroll
+    for(unsigned k=0;k<4;k++) code[base+j+k*stride]=v[k];
+}
+
+// Keep the final codeword for openings and hash the same tile in shared
+// memory. The low b-a bits of the natural leaf index identify the coset.
+extern "C" __global__ void finish_base(F *code,const F *tw,const F *keys,
+                                          F *tree,unsigned a,unsigned b) {
+    __shared__ __align__(16) F tile[1024];
+    code+=1024*blockIdx.x;
+    finish_tile<64>(code,tw,tile);
+    #pragma unroll
+    for(unsigned j=0;j<1024;j+=64) code[threadIdx.x+j]=tile[threadIdx.x+j];
+    unsigned coset=tid()>>(a-4), row=__brev(tid())>>(36-a);
+    F s[16];
+    #pragma unroll
+    for(unsigned j=0;j<16;j++) s[j]=tile[16*threadIdx.x+(__brev(j)>>28)];
+    compress(s,LEAF16,keys,tree+4*((row<<(b-a))+coset));
+}
+
+// Dense WHIR sessions fold interleaved triples. The LDE consumes planes.
+extern "C" __global__ void whir_planes(const Ef *src,F *dst,unsigned n) {
+    unsigned i=tid();
+    if(i<n) {
+        Ef x=src[i];
+        dst[i]=x.a; dst[i+n]=x.b; dst[i+2*n]=x.c;
+    }
+}
+
+// First block of a tensor opening, after all four coins are fixed.
+extern "C" __global__ void whir_fold_base(const F *w,const F *s,const Ef *weights,
+                                            Ef *dst,unsigned n) {
+    unsigned i=tid();
+    if(i>=n) return;
+    Ef v={};
+    #pragma unroll 1
+    for(unsigned k=0;k<16;k++) {
+        F x=w[16*i+k], y=s[16*i+k];
+        Ef p=weights[k],q=weights[k+16];
+        v=add(v,add(Ef{mul(x,p.a),mul(x,p.b),mul(x,p.c)},
+                    Ef{mul(y,q.a),mul(y,q.b),mul(y,q.c)}));
+    }
+    dst[i]=v;
+}

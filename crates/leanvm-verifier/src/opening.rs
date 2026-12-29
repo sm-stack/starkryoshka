@@ -188,8 +188,12 @@ pub trait Accelerator: Send + Sync {
     fn grind(&self, capacity: OuterDigest, mask: u64) -> Result<Option<u64>, VerifierError>;
 }
 
-/// The host retains the encoded words for opening queried leaves.
-pub trait Resident {
+/// A complete encoded tree, including the raw binary rows.
+pub trait Resident: Send + Sync {
+    /// Gather rows in the requested order, before lane reversal.
+    /// # Errors
+    /// Rejects invalid indices and propagates transfer failures.
+    fn rows(&self, sorted_unique: &[usize]) -> Result<Vec<u64>, VerifierError>;
     fn root(&self) -> OuterDigest;
     /// Missing children in ascending order within each level, bottom up.
     /// # Errors
@@ -236,7 +240,7 @@ impl Tree {
         {
             return Ok(Self {
                 width,
-                table,
+                table: Vec::new(),
                 hashes: Vec::new(),
                 resident: Some(tree),
             });
@@ -278,8 +282,13 @@ impl Tree {
         let mut active = positions.to_vec();
         active.sort_unstable();
         active.dedup();
-        for &i in &active {
-            for x in self.table[i * self.width..(i + 1) * self.width].iter().rev() {
+        let gathered = self.resident.as_ref().map(|t| t.rows(&active)).transpose()?;
+        if let Some(rows) = &gathered {
+            require(rows.len() == active.len() * self.width, VerifierError::BytecodeShape)?;
+        }
+        for (j, &i) in active.iter().enumerate() {
+            let (table, index) = gathered.as_ref().map_or((&self.table, i), |rows| (rows, j));
+            for x in table[index * self.width..(index + 1) * self.width].iter().rev() {
                 back.extend(x.to_be_bytes());
             }
         }
@@ -492,22 +501,61 @@ pub fn prove(
     claims: &[BytecodeClaim; 2],
 ) -> Result<(OuterDigest, Vec<u8>), VerifierError> {
     let pool = starkryoshka_transcript::prover_pool().map_err(|_| VerifierError::WhirShape)?;
-    pool.install(|| generate(words, iv, claims))
+    pool.install(|| generate(words, iv, claims, &level_zero(words, iv)?))
+}
+
+/// Immutable bytecode, validated IV and level-zero oracle for one guest.
+pub struct Guest {
+    words: Vec<u64>,
+    iv: [u8; 32],
+    tree: Tree,
+}
+
+impl Guest {
+    /// Validate and encode the public program once.
+    /// # Errors
+    /// Rejects an invalid IV, shape, or failed commitment.
+    pub fn new(words: Vec<u64>, iv: [u8; 32]) -> Result<Self, VerifierError> {
+        let pool = starkryoshka_transcript::prover_pool().map_err(|_| VerifierError::WhirShape)?;
+        let tree = pool.install(|| level_zero(&words, &iv))?;
+        Ok(Self { words, iv, tree })
+    }
+    #[must_use]
+    pub const fn iv(&self) -> &[u8; 32] {
+        &self.iv
+    }
+    #[must_use]
+    pub fn root(&self) -> OuterDigest {
+        self.tree.root()
+    }
+    /// Generate a fresh opening. Only the first tree is shared.
+    /// # Errors
+    /// Rejects invalid claims or a failed opening.
+    pub fn prove(&self, claims: &[BytecodeClaim; 2]) -> Result<Vec<u8>, VerifierError> {
+        let pool = starkryoshka_transcript::prover_pool().map_err(|_| VerifierError::WhirShape)?;
+        pool.install(|| generate(&self.words, &self.iv, claims, &self.tree))
+            .map(|v| v.1)
+    }
+}
+
+fn level_zero(words: &[u64], iv: &[u8; 32]) -> Result<Tree, VerifierError> {
+    require(words.len() == 1 << N, VerifierError::BytecodeShape)?;
+    require(
+        crate::bytecode::validated_iv(words)?.0 == *iv,
+        VerifierError::BytecodeShape,
+    )?;
+    Tree::guest(words)
 }
 
 fn generate(
     words: &[u64],
     iv: &[u8; 32],
     claims: &[BytecodeClaim; 2],
+    first: &Tree,
 ) -> Result<(OuterDigest, Vec<u8>), VerifierError> {
-    require(words.len() == 1 << N, VerifierError::BytecodeShape)?;
-    require(
-        crate::bytecode::validated_iv(words)?.0 == *iv,
-        VerifierError::BytecodeShape,
-    )?;
     let policy = config()?;
-    let mut tree = Tree::guest(words)?;
-    let root = tree.root();
+    let mut current = None;
+    let root = first.root();
     let (domain, inputs) = header(iv, root, claims)?;
     let mut writer = Writer {
         sponge: Sponge::new(domain.words(), [0; 4]),
@@ -523,6 +571,7 @@ fn generate(
         for _ in 0..if i == 0 { 0 } else { k } {
             writer.fold(&mut table, &mut weights);
         }
+        let tree = current.as_ref().unwrap_or(first);
         let mu = table.len().trailing_zeros() as usize;
         let depth = mu + policy.log_inv_rates[i];
         if i + 1 == policy.folds.len() {
@@ -549,7 +598,7 @@ fn generate(
             tree.open(&queries, &mut writer.back)?;
             let lambda = writer.sponge.sample();
             glue(&mut weights, &point, lambda, &queries);
-            tree = next;
+            current = Some(next);
         }
     }
     writer.front.extend(writer.back.into_iter().rev());

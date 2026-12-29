@@ -49,3 +49,10 @@ extern "C" __global__ void guest_grind(const F *capacity,const F *keys,F *best,F
     poseidon(s,keys);
     submit_min((s[0]&mask) ? ~0ULL : n,best);
 }
+
+// Preserve all binary limbs, including values above the Goldilocks modulus.
+extern "C" __global__ void guest_rows(const F *code,const F *ids,F *out,
+                                        unsigned width,unsigned count) {
+    unsigned i=tid();
+    if(i<count) out[i]=code[width*ids[i/width]+i%width];
+}

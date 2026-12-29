@@ -40,3 +40,5 @@ mod rows;
 
 #[cfg(test)]
 mod guest_tests;
+
+pub mod metrics;

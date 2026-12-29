@@ -1,36 +1,72 @@
 use super::*;
 use starkryoshka_leanvm_verifier::VerifierError;
 
-impl opening::Resident for Tree {
+struct GuestTree {
+    tree: Tree,
+    code: Buffer,
+    width: u32,
+}
+impl GuestTree {
+    fn gather(&self, ids: &[usize]) -> Result<Vec<u64>> {
+        let gpu = &self.tree.gpu;
+        let ids: Vec<_> = ids.iter().map(|&i| i as u64).collect();
+        crate::paths::offsets(self.tree.leaves, 2, &ids)?;
+        let count = u32::try_from(ids.len() * self.width as usize)?;
+        let indices = gpu.stream.clone_htod(&ids)?;
+        let mut out = gpu.stream.alloc_zeros(count as usize)?;
+        launch!(
+            gpu,
+            "guest_rows",
+            grid(count),
+            &*self.code,
+            &indices,
+            &mut out,
+            &self.width,
+            &count
+        )?;
+        Ok(gpu.stream.clone_dtoh(&out)?)
+    }
+}
+impl opening::Resident for GuestTree {
+    fn rows(&self, ids: &[usize]) -> std::result::Result<Vec<u64>, VerifierError> {
+        self.gather(ids)
+            .map_err(|e| failure(e, VerifierError::MerkleRootMismatch))
+    }
     fn root(&self) -> Digest {
-        self.root.map(Fp::from_u64)
+        self.tree.root.map(Fp::from_u64)
     }
     fn siblings(&self, ids: &[usize]) -> std::result::Result<Vec<Digest>, VerifierError> {
         let ids: Vec<_> = ids.iter().map(|&i| i as u64).collect();
-        self.siblings(&ids)
+        self.tree
+            .siblings(&ids)
             .map(|v| v.into_iter().map(|d| d.map(Fp::from_u64)).collect())
             .map_err(|e| failure(e, VerifierError::MerkleRootMismatch))
     }
 }
 
 impl Gpu {
-    fn guest(self: &Arc<Self>, rows: &[u64], width: u32) -> Result<Tree> {
+    fn guest(self: &Arc<Self>, rows: &[u64], width: u32) -> Result<GuestTree> {
         let count = u32::try_from(rows.len() / width as usize)?;
-        let input = self.stream.clone_htod(rows)?;
+        let input = self.upload(rows)?;
         // SAFETY: The leaf and parent kernels populate contiguous levels
         // in order. The first read of any level follows its full write.
-        let mut nodes = unsafe { self.stream.alloc(8 * count as usize - 4)? };
+        let mut nodes = self.buffer(8 * count as usize - 4)?;
         launch!(
             self,
             "guest_leaves",
             grid(count),
-            &input,
+            &*input,
             &self.keys,
-            &mut nodes,
+            &mut *nodes,
             &width,
             &count
         )?;
-        Tree::new(self.clone(), nodes, count, Some(Binary::Guest))
+        let tree = Tree::new(self.clone(), nodes, count, Some(Binary::Guest))?;
+        Ok(GuestTree {
+            tree,
+            code: input,
+            width,
+        })
     }
     fn guest_nonce(&self, capacity: Digest, mask: u64) -> Result<Option<u64>> {
         const WINDOW: u32 = 1 << 18;

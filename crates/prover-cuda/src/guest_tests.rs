@@ -10,7 +10,7 @@ use starkryoshka_leanvm_verifier::{
 use starkryoshka_transcript::poseidon2::Poseidon2;
 
 struct Mock;
-struct Nodes(Vec<Digest>);
+struct Nodes(Vec<Digest>, Vec<u64>, usize);
 
 fn leaf(row: &[u64]) -> Digest {
     let mut s = [Fp::ZERO; 16];
@@ -40,6 +40,12 @@ fn leaf(row: &[u64]) -> Digest {
     std::array::from_fn(|i| s[i] + first[i])
 }
 impl Resident for Nodes {
+    fn rows(&self, ids: &[usize]) -> Result<Vec<u64>, VerifierError> {
+        Ok(ids
+            .iter()
+            .flat_map(|&i| self.1[i * self.2..(i + 1) * self.2].iter().copied())
+            .collect())
+    }
     fn root(&self) -> Digest {
         *self.0.last().unwrap()
     }
@@ -65,7 +71,7 @@ impl Accelerator for Mock {
             }
             start = end;
         }
-        Ok(Some(Box::new(Nodes(nodes))))
+        Ok(Some(Box::new(Nodes(nodes, rows.to_vec(), width))))
     }
     fn grind(&self, cap: Digest, mask: u64) -> Result<Option<u64>, VerifierError> {
         Ok((0..=u64::MAX).find(|&n| {
@@ -94,6 +100,15 @@ pub fn compare() {
         for i in (1..16).rev() {
             hashes[i] = hash_pair(hashes[2 * i], hashes[2 * i + 1]);
         }
+        assert_eq!(
+            tree.rows(&[0, 4, 15]).unwrap(),
+            [
+                &rows[..width],
+                &rows[4 * width..5 * width],
+                &rows[15 * width..]
+            ]
+            .concat()
+        );
         assert_eq!(tree.root(), hashes[1]);
         assert_eq!(
             tree.siblings(&[0, 1, 4, 15]).unwrap(),
@@ -116,4 +131,36 @@ pub fn compare() {
 fn guest_tree_and_pending_nonce() {
     assert!(ACCELERATOR.set(Box::new(Mock)).is_ok());
     compare();
+}
+
+// Run alone in a fresh process, without the tiny-tree mock registered above.
+#[test]
+#[ignore = "builds the full Case A level-zero tree, run separately in release"]
+fn cached_guest_opening() -> crate::Result<()> {
+    use starkryoshka_leanvm_verifier::{opening::Guest, vectors};
+    use starkryoshka_rvm::leanvm::Execution;
+    use starkryoshka_transcript::poseidon2::encode;
+    let claims = vectors::claims().unwrap();
+    let start = std::time::Instant::now();
+    let guest = Guest::new(vectors::guest_words().unwrap(), *vectors::GUEST_IV)?;
+    assert_eq!(encode(guest.root()), vectors::OPENING[..32]);
+    let mut timer = start;
+    for pass in ["cold", "warm"] {
+        let (exec, bytes) = Execution::with_guest(vectors::PROOF, &claims, &guest)?;
+        assert!(bytes == &vectors::OPENING[32..]);
+        let key = include_bytes!("../../stage-b-core-pcs/fixtures/case_a.key");
+        assert_eq!(exec.pvh, key[key.len() - 32..]);
+        eprintln!("Case A {pass} guest + witness {:?}", timer.elapsed());
+        timer = std::time::Instant::now();
+    }
+    // The program is unchanged, but a different aggregate must drive new
+    // transcript-dependent trees and queries.
+    let claims =
+        starkryoshka_leanvm_verifier::AggregateClaims::from_bytes(vectors::SECOND_CLAIMS).unwrap();
+    let second = include_bytes!("../../leanvm-verifier/fixtures/case_a_second.opening");
+    let (_, bytes) = Execution::with_guest(vectors::SECOND_PROOF, &claims, &guest)?;
+    assert_eq!(encode(guest.root()), second[..32]);
+    assert!(bytes == &second[32..]);
+    assert!(bytes != &vectors::OPENING[32..]);
+    Ok(())
 }

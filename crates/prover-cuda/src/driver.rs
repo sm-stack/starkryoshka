@@ -20,6 +20,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 type Buf = CudaSlice<u64>;
 struct Gpu {
+    pool: Arc<engine::buffers::Pool>,
     stream: Arc<CudaStream>,
     kernels: HashMap<&'static str, CudaFunction>,
     keys: Buf,
@@ -107,6 +108,10 @@ impl Gpu {
             "beep_d1",
             "grind_stage_a",
             "cosets",
+            "scale_dif4",
+            "finish_base",
+            "whir_planes",
+            "whir_fold_base",
             "dif_global",
             "dif_tile",
             "gather16",
@@ -125,6 +130,7 @@ impl Gpu {
             "row_fold_base",
             "guest_leaves",
             "guest_nodes",
+            "guest_rows",
             "guest_grind",
         ] {
             kernels.insert(name, module.load_function(name)?);
@@ -156,6 +162,7 @@ impl Gpu {
         }
         Ok(Self {
             stream,
+            pool: Arc::default(),
             kernels,
             keys,
         })

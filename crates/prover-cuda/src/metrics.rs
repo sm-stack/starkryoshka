@@ -1,0 +1,87 @@
+//! One cuda-prove stage at a time. Workers report whole operations, never
+//! individual lanes. WHIR details are nested under the enclosing WHIR time.
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+
+#[derive(Default)]
+struct Metrics {
+    host: BTreeMap<&'static str, f64>,
+    whir: BTreeMap<&'static str, f64>,
+    sessions: Vec<Value>,
+    declined: usize,
+    peak: usize,
+}
+static STAGE: Mutex<Option<Metrics>> = Mutex::new(None);
+
+fn update(f: impl FnOnce(&mut Metrics)) {
+    if let Some(stage) = STAGE.lock().unwrap().as_mut() {
+        f(stage);
+    }
+}
+
+pub fn enable() {
+    *STAGE.lock().unwrap() = Some(Metrics::default());
+    let _ = starkryoshka_transcript::PHASE_REPORTER.set(|name, d: Duration| {
+        update(|stage| {
+            let map = if name.starts_with("whir_") {
+                &mut stage.whir
+            } else {
+                &mut stage.host
+            };
+            *map.entry(name).or_default() += d.as_secs_f64() * 1000.;
+        })
+    });
+}
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn sample(used: usize) {
+    update(|s| s.peak = s.peak.max(used));
+}
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn declined() {
+    update(|s| s.declined += 1);
+}
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn rows(gpu: f32, wall: f64, slots: usize, instructions: usize, cached: bool) {
+    update(|s| {
+        s.sessions.push(json!({
+            "gpu_ms": gpu, "wall_ms": wall, "live_slots": slots,
+            "instructions": instructions, "plan_cached": cached
+        }));
+    });
+}
+
+pub fn take(wall: f64) -> Value {
+    let m = STAGE
+        .lock()
+        .unwrap()
+        .replace(Metrics::default())
+        .unwrap_or_default();
+    let covered: f64 = m.host.values().sum();
+    json!({"host_ms":m.host,"whir_detail_ms":m.whir,"row_sessions":m.sessions,
+           "declined":m.declined,"peak_vram_bytes":m.peak,
+           "attributed_pct":100.*covered/wall.max(f64::EPSILON)})
+}
+
+#[test]
+fn nested_timings_and_row_counters_are_stage_local() {
+    *STAGE.lock().unwrap() = Some(Metrics::default());
+    update(|s| {
+        s.host.insert("whir", 90.);
+        s.whir.insert("whir_ood", 15.);
+    });
+    sample(25);
+    sample(12);
+    rows(6., 10., 47, 210, true);
+    declined();
+    let stage = take(100.);
+    assert_eq!(stage["host_ms"]["whir"], 90.);
+    assert_eq!(stage["whir_detail_ms"]["whir_ood"], 15.);
+    assert_eq!(stage["attributed_pct"], 90.);
+    assert_eq!(stage["peak_vram_bytes"], 25);
+    assert_eq!(stage["declined"], 1);
+    assert_eq!(stage["row_sessions"][0]["live_slots"], 47);
+    let next = take(100.);
+    assert_eq!(next["declined"], 0);
+    assert_eq!(next["peak_vram_bytes"], 0);
+    assert_eq!(next["row_sessions"], json!([]));
+}

@@ -62,10 +62,13 @@ impl Engine {
         if polys.len() != rows || polys.iter().any(|p| p.len() != plan.width) {
             return Err("wrong polynomial dimensions".into());
         }
-        let mut rev = Vec::with_capacity(2 * rows * plan.width);
-        for p in polys {
-            rev.extend(lanes(&plan.plan.reversed(p)?));
-        }
+        let mut rev = vec![0; 2 * rows * plan.width];
+        rev.par_chunks_exact_mut(2 * plan.width)
+            .zip(polys)
+            .try_for_each(|(dst, p)| {
+                dst.copy_from_slice(base_words(&plan.plan.reversed(p)?));
+                Ok::<_, beep::Error>(())
+            })?;
         let rev = s.clone_htod(&rev)?;
         let points = 1usize << (22 - round);
         let leaves = if binary { points } else { 1 << 22 };
@@ -75,7 +78,10 @@ impl Engine {
             (4 * leaves - 1) / 3
         };
         // Unwritten upper half of recursive D1 must be zero digests.
-        let mut nodes = s.alloc_zeros(4 * words)?;
+        let mut nodes = gpu.buffer(4 * words)?;
+        if !binary && round == 1 {
+            s.memset_zeros(&mut nodes.slice_mut(4 * points..4 * leaves))?;
+        }
         let (kernel, threads, teams, blocks) = if round == 0 {
             ("tree4096", 512, 1, 32)
         } else {

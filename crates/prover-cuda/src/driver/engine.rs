@@ -13,6 +13,8 @@ use starkryoshka_whir::{
 };
 use std::sync::Mutex;
 
+pub(super) mod buffers;
+use buffers::Buffer;
 mod beep_tree;
 mod guest;
 mod oracle;
@@ -118,15 +120,17 @@ impl Grinder for Provider {
 
 impl Gpu {
     fn search(&self, seed: &[u64], bits: u32, mut start: u64, end: u64) -> Result<Option<u64>> {
-        const WINDOW: u64 = 1 << 18;
+        // Keep short searches small. The n19 24-bit search benefits from
+        // sixteen times fewer blocking readbacks.
+        let window: u64 = 1 << bits.clamp(18, 22);
         let input = self.stream.clone_htod(seed)?;
         let mut best = self.stream.clone_htod(&[u64::MAX])?;
-        while end.saturating_sub(start) >= WINDOW {
+        while end.saturating_sub(start) >= window {
             if seed.len() == 4 {
                 launch!(
                     self,
                     "grind_stage_a",
-                    grid(WINDOW as u32),
+                    grid(window as u32),
                     &input,
                     &self.keys,
                     &mut best,
@@ -137,7 +141,7 @@ impl Gpu {
                 launch!(
                     self,
                     "grind_keccak",
-                    grid(WINDOW as u32),
+                    grid(window as u32),
                     &input,
                     &mut best,
                     &start,
@@ -148,7 +152,7 @@ impl Gpu {
             if hit != u64::MAX {
                 return Ok(Some(hit));
             }
-            start += WINDOW;
+            start += window;
         }
         // Scalar search handles the partial tail and the u64::MAX sentinel.
         Ok(None)
@@ -161,14 +165,14 @@ enum Binary {
 }
 struct Tree {
     gpu: Arc<Gpu>,
-    nodes: Buf,
+    nodes: Buffer,
     leaves: u64,
     arity: u64,
     root: [u64; 4],
 }
 
 impl Tree {
-    fn new(gpu: Arc<Gpu>, mut nodes: Buf, leaves: u32, binary: Option<Binary>) -> Result<Self> {
+    fn new(gpu: Arc<Gpu>, mut nodes: Buffer, leaves: u32, binary: Option<Binary>) -> Result<Self> {
         let arity = if let Some(kind) = binary {
             let mut src = 0usize;
             for depth in (0..leaves.ilog2()).rev() {
@@ -212,6 +216,8 @@ impl Tree {
             .read(&nodes, nodes.len() - 4..nodes.len())?
             .try_into()
             .unwrap();
+        let (free, total) = gpu.stream.context().mem_get_info()?;
+        crate::metrics::sample(total - free);
         Ok(Self {
             gpu,
             nodes,
@@ -234,7 +240,7 @@ impl Tree {
             self.gpu,
             "open_nodes",
             grid(words),
-            &self.nodes,
+            &*self.nodes,
             &indices,
             &mut out,
             &words
