@@ -56,6 +56,12 @@ pub fn grind_frame(state: &[u8; 32], round: u32) -> Vec<u64> {
     words(&data)
 }
 
+// The generic DIF path also handles odd coefficient exponents, including
+// Case A's (25,28), (21,26), (17,24) and (13,22).
+pub fn supports_domain(a: u32, b: u32) -> bool {
+    (10..=26).contains(&a) && (18..=28).contains(&b) && b.is_multiple_of(2) && b > a && b - a <= 12
+}
+
 // Split i into low and high halves so shift^i costs one multiply and
 // the power table takes O(R sqrt(n)) words, even at the largest blowup.
 pub fn shifts(a: u32, b: u32) -> Result<Vec<u64>> {
@@ -369,10 +375,11 @@ mod tests {
     #[test]
     fn generic_cosets_match_domain_points() -> Result<()> {
         use starkryoshka_rvm::Policy;
-        use starkryoshka_whir::{DUAL_N22, DUAL_N26};
+        use starkryoshka_whir::{DUAL_N22, DUAL_N25, DUAL_N26};
         let mut rates = std::collections::BTreeSet::new();
         for schedule in [
             DUAL_N26,
+            DUAL_N25,
             DUAL_N22,
             Policy::BRIDGE_N22.schedule()?,
             Policy::SHRINK_N20.schedule()?,
@@ -381,6 +388,7 @@ mod tests {
             let mut b = a + schedule.log_inv_rate;
             for (&k, &shrink) in schedule.folding_factors.iter().zip(schedule.domain_shrink) {
                 assert_eq!(k, 4);
+                assert!(supports_domain(a, b));
                 let rate = 1usize << (b - a);
                 rates.insert(rate);
                 let p = shifts(a, b)?;
@@ -401,7 +409,7 @@ mod tests {
         }
         assert_eq!(
             rates.into_iter().collect::<Vec<_>>(),
-            [4, 16, 64, 256, 1024, 4096]
+            [4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096]
         );
         Ok(())
     }

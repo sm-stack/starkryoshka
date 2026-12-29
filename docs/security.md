@@ -10,7 +10,7 @@ upstream proof system and its public statement meet its security policy.
 |---|---:|---|
 | Production | Generic adapter test | Synthetic statement |
 | Counter | Generic adapter test | Counter relation |
-| leanVM Case A | 129.079813 | 119.397250 bits under the conditional execution model |
+| leanVM Case A | 129.107171 | 119.397250 bits under the conditional execution model |
 | ZisK | 129.111637 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
 | SP1 v2 | 129.084117 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
 
@@ -28,7 +28,7 @@ The test suite compares the fractions with the local Lean
 
 | Layer | Budget in bits | Applies to |
 |---|---:|---|
-| AIR and bytecode opening | 133.879042 | Case A |
+| AIR and bytecode opening | 134.947005 | Case A |
 | AIR | 134.003949 | SP1 v2 |
 | AIR | 135.228060 | ZisK |
 | Bridge n22 | 133.895491 | All three dedicated routes |
@@ -73,7 +73,7 @@ keys, image and reduction together.
   the upstream non-PCS degree envelope and binary additive-domain model
   with explicit m = 4. Query counts are 56, 32, 23 and 18 with 17 work
   bits per level. Adding the modeled execution error to the wrapper
-  error gives 119.395495 bits. The separate bytecode opening already
+  error gives 119.395528 bits. The separate bytecode opening already
   belongs to I-4.
 - **ZisK** uses the Poseidon2 release leaf. Conditional on agreement
   at most 13/48, the calculation charges 54 query positions, the
@@ -136,7 +136,7 @@ The following obligations remain outside S-28.
 The release [manifest](../tarn/stage-b-vmless/MANIFEST.json) has SHA-256
 
 ```text
-4f61b99e3b9acf174257428884b7c0d5d2b4356d2b55438bce4e32598ed68a48
+753496d09ff6dbdbc9c2350445152e3ade5f07bd346f311344ea92cecbe95f16
 ```
 
 It pins Tarn revision `7dfdba89cf34b5ce9296c695442741264a1a5208`,

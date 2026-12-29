@@ -10,7 +10,7 @@
 use crate::gadgets::{U, U2};
 use crate::{
     air::{Arith, permutation_rows},
-    proof::late::{Air, N26, Openings, Relation, Schedule},
+    proof::late::{Air, N25, Openings, Relation, Schedule},
 };
 use core::{
     cell::RefCell,
@@ -457,7 +457,7 @@ impl Air for CaseA {
         ZkVmId::LeanVm
     }
     fn schedule(&self) -> Schedule {
-        N26
+        N25
     }
     fn shape(&self) -> Self::Shape {
         b"CaseA/v2/18,69915,54276,20476,47896,1444,3662,4/xmss4/sphincs1/da1/bc23/56,32,23,18/66,38,26,21/work17/no-retries/24x4"

@@ -29,7 +29,7 @@ pub type Commitment = (Digest, Fp);
 /// Commitment and opening parameters chosen by a dedicated AIR.
 pub type Schedule = WhirParams<'static>;
 
-pub use starkryoshka_whir::{DUAL_N22 as N22, DUAL_N26 as N26};
+pub use starkryoshka_whir::{DUAL_N22 as N22, DUAL_N25 as N25, DUAL_N26 as N26};
 
 /// Registration inputs. The admitted shape belongs to the relation, never
 /// to the supplied proof.

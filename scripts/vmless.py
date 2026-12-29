@@ -177,7 +177,7 @@ def qualification_hashes():
     paths += [PROOFS / f"{name}.bin" for name in NAMES]
     paths += [BASE / f"{name}.statement" for name in NAMES]
     paths += [BASE / "case_a.json", BASE / "registry.json"]
-    paths += [BASE / f"case_a.{ext}" for ext in ("key", "n26", "n22", "n20")]
+    paths += [BASE / f"case_a.{ext}" for ext in ("key", "n25", "n22", "n20")]
     for name, extra in (("zisk", "bridge.n22"), ("sp1", "n26")):
         paths += [ROOT / f"crates/{name}-verifier/fixtures/{name}.{ext}"
                   for ext in (extra, "n22", "n20", "n19", "bin", "json")]

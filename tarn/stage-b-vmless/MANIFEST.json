@@ -10,8 +10,8 @@
   "qualification": {
     "bridge_n22": {
       "case_a": {
-        "cells": 24000,
-        "rows": 47279
+        "cells": 21584,
+        "rows": 36132
       },
       "sp1": {
         "cells": 27296,
@@ -24,11 +24,11 @@
     },
     "cold_osaka": {
       "case_a": {
-        "calldata": 38852,
-        "execution": 3936824,
-        "intrinsic": 639032,
-        "proof": 38656,
-        "receipt": 4575856
+        "calldata": 39172,
+        "execution": null,
+        "intrinsic": 644140,
+        "proof": 38976,
+        "receipt": null
       },
       "counter": {
         "calldata": 39172,
@@ -75,9 +75,9 @@
         "Stage B n17": 129.696426618,
         "bridge n22": 133.89549133,
         "fixed circuit n19": 131.088369103,
-        "leanVM AIR n26 including bytecode opening": 133.879042471,
+        "leanVM AIR n25 including bytecode opening": 134.947005009,
         "shrink n20": 134.245821581,
-        "wrapper": 129.079813197
+        "wrapper": 129.107171051
       },
       "sp1": {
         "SP1 AIR n26": 134.003948727,
@@ -653,16 +653,16 @@
       "crates/sp1-verifier/fixtures/sp1.n20": "4b855aed4a77ba040aacf13deb9dca89ce683e2e6464aedfa48179dfab3332ad",
       "crates/sp1-verifier/fixtures/sp1.n22": "70a920ceb9760987c416c932e5230c388ff9b9979ce07db351aa59c1e92d14aa",
       "crates/sp1-verifier/fixtures/sp1.n26": "72f75bc1fcbe23493d3659df31e8234ce3c04372f7afda58485e1805116d8056",
-      "crates/stage-b-core-pcs/fixtures/case_a.json": "00a297ca5089daff9ca47d35ec197d1fcaa660324ffda0b1d4bca7e4f834271c",
-      "crates/stage-b-core-pcs/fixtures/case_a.key": "ec14b1c94de748eaf498635e8775be68f77bf3e65d60a7dad64e425e75b985a5",
-      "crates/stage-b-core-pcs/fixtures/case_a.n20": "6403e5f96a5dba2404a3b6a9acff44ebe8a6d736ec976aa610c55c16dc0f9820",
-      "crates/stage-b-core-pcs/fixtures/case_a.n22": "7f0df26dbebfcdc4e1224c5f160205b151d9de681e788716827c7ea3b83f8462",
-      "crates/stage-b-core-pcs/fixtures/case_a.n26": "a8790dc7da57f72a5a7153c0ad5deee24f7b8df51c514453021b8eefc61150a7",
-      "crates/stage-b-core-pcs/fixtures/case_a.statement": "924c8ecd84e389ffe3e1894317c97b21d233de856be0186e654e796511c8aca3",
+      "crates/stage-b-core-pcs/fixtures/case_a.json": "fc5f66db3214bd90129fdb646e7eca14063eb39e344f88909677c11b168f5a8b",
+      "crates/stage-b-core-pcs/fixtures/case_a.key": "da815f3d496bf8e8b1fed1af1f3de244e6c5f7e147a74b1a9c1f8c992c6cab32",
+      "crates/stage-b-core-pcs/fixtures/case_a.n20": "45bb2078bb3af6a6e0a61598d43213e5d30a06d5aac6e38bee49fa0e0302e125",
+      "crates/stage-b-core-pcs/fixtures/case_a.n22": "eb20515de21302b27b41bf7703b53230192c67f516f70660696541c5d01dd2d8",
+      "crates/stage-b-core-pcs/fixtures/case_a.n25": "b53e62c823875349e5245f0b0d327df20c97ca0c1906328a02fd1b02c4e4edfa",
+      "crates/stage-b-core-pcs/fixtures/case_a.statement": "2d10253f97a19c2d05ce2771e37ac772540691c5eca3205bfa93db6381939ec4",
       "crates/stage-b-core-pcs/fixtures/counter.statement": "6d42c32c1e0e89dd5093ddc694607006c13e68fff21f32c9bbdb49988e76f6b8",
       "crates/stage-b-core-pcs/fixtures/production.statement": "9fecdd90a31acb079a8c0e3aeb8a373082bdda1a6c99fcf23646579adace29f1",
       "crates/stage-b-core-pcs/fixtures/registry.json": "89eec00f3982b6bcd9fd0ddce665b704586ee99c31834fd8076de62601b9bdfa",
-      "crates/stage-b-core-pcs/fixtures/vmless/case_a.bin": "45a19719e15bdc50038b91f8b930bcc21647493b606f69f9c966dfad4841d0da",
+      "crates/stage-b-core-pcs/fixtures/vmless/case_a.bin": "03ed1d77338daaaf1f5a21917c90c4d1815654f934e3660a3e12041752cc139d",
       "crates/stage-b-core-pcs/fixtures/vmless/counter.bin": "8bb54a9dc8af76123fcb4870340e80a3c1c00d8c0555c57536bb3d45eac10614",
       "crates/stage-b-core-pcs/fixtures/vmless/production.bin": "020f8088e7dbd9c3462005ac1daa9b5d39e5dcb014e203d2946d744521f7c8e3",
       "crates/zisk-verifier/fixtures/zisk.bin": "bc21093558908b732039d48e2ff81c3873a265fc59ee2cbc9fe0537ae7ed67b4",
@@ -672,11 +672,27 @@
       "crates/zisk-verifier/fixtures/zisk.n20": "1e73c8e995f180ea62583c8dfcad5f31b82aeefedf27182c6dd2722e58c5c1ce",
       "crates/zisk-verifier/fixtures/zisk.n22": "a87f767b1ce53b3c188ec0b439820636f2b7820cc03edffb1d6b5d1858b61fb3",
       "tarn/stage-b-vmless/soundness/BeepVmless/Budget.lean": "7018627d610c9ddbcae27cfd45b25810a0429979fbe13e4fabea6f4da53c49ad",
-      "tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean": "1eecf0019303b284da36d037658008874dac5f4a7d2efe5ca7898f771f89cf1b",
+      "tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean": "ece4446aa09495ecf9b117c876f63d4cd8807067967d1955bad5f8e5876a2147",
       "tarn/stage-b-vmless/soundness/BeepVmless/Schedules.lean": "04c1678f05e9d904a2127f417ed423f7a14e47a3b187328493e2460d716f55ac",
       "tarn/stage-b-vmless/soundness/BeepVmlessSoundness.lean": "8bf0ef6dfb7c2a0042df2c323dcfefbe42b412a02a27cb58dce85637c6a8596d"
     },
     "whir": {
+      "air_n25": {
+        "explicit_m": 15,
+        "log_inv_rate": 3,
+        "queries": [
+          88,
+          52,
+          36,
+          28
+        ],
+        "work": [
+          16,
+          16,
+          16,
+          16
+        ]
+      },
       "air_n26": {
         "explicit_m": 15,
         "log_inv_rate": 2,

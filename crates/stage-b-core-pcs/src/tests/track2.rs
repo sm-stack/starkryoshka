@@ -8,7 +8,7 @@ use starkryoshka_rvm::{
     layout::{Layout, MAX_CELLS, PORTS},
     leanvm::CaseA,
     proof::late,
-    recursion::{ProofReader, complete, late::bridge, shrink},
+    recursion::{ProofReader, complete, late::bridge, shrink, shrink_key},
     registry,
 };
 use starkryoshka_transcript::poseidon2::{decode, encode};
@@ -22,9 +22,9 @@ type Result<T = ()> = core::result::Result<T, Box<dyn std::error::Error>>;
 
 // Independent registration anchors. A proof and a matching replacement
 // .key file must never change the statement this replay qualifies.
-const CASE_A_VK: &str = "61f1d11c2d89241ed5298e69e9362815ef7635db7583c818a4016d6de0781391";
+const CASE_A_VK: &str = "82c1c2270d10ead689fe83d3537ac551e9a15b074882fd03b458ccba5cb2df96";
 const CASE_A_PVH: &str = "1f361583026c54ed31c33c355b5ad703fff5d50c6381a5bb0a2cd4b3cd807206";
-const CASE_A_WIRING: &str = "ee247fff3846350a9e47b388fbff1fbac9126164bd74bfbdf9e3e5d2e67e0ee5";
+const CASE_A_WIRING: &str = "4ee995efce509b22d6e13d0d25ce90e3eed41457bc00bd392390c94933d24c2a";
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
@@ -53,7 +53,7 @@ fn inputs(dir: &Path) -> Result<(late::Key, PublicInputs, Vec<u8>)> {
     assert_eq!(hex::encode(public.program_vkey), CASE_A_VK);
     assert_eq!(hex::encode(public.public_values_hash), CASE_A_PVH);
     assert_eq!(key.vk(&CaseA)?, public.program_vkey);
-    let bytes = std::fs::read(dir.join("case_a.n26"))?;
+    let bytes = std::fs::read(dir.join("case_a.n25"))?;
     late::verify(&CaseA, &key, public, &bytes)?;
     Ok((key, public, bytes))
 }
@@ -90,7 +90,7 @@ fn pipeline(dir: &Path, regenerate: bool) -> Result {
             );
             assert_eq!(
                 (layout.used_rows(), layout.memory * PORTS),
-                (47_279, 24_000)
+                (36_132, 21_584)
             );
             assert!(layout.is_valid() && layout.memory * PORTS <= MAX_CELLS);
         }
@@ -116,6 +116,10 @@ fn pipeline(dir: &Path, regenerate: bool) -> Result {
         );
         chain[i + 1] = layer.program;
         if policy == Policy::SHRINK_N20 {
+            assert_eq!(
+                shrink_key(Policy::CORE_SHRINK_N19, &layer)?,
+                Key::CORE_SHRINK
+            );
             statement = rvm::recursion::outer_statement(&layer, statement);
             break;
         }

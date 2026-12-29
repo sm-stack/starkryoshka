@@ -11,19 +11,19 @@ from soundcalc_wrapper.profiles import LIMIT
 
 
 def test_track2_terms():
-    profile = track2.N26
-    assert (profile.log_degree, profile.log_inv_rate) == (26, 2)
+    profile = track2.N25
+    assert (profile.log_degree, profile.log_inv_rate) == (25, 3)
     assert profile.explicit_m == 15
-    assert profile.num_queries == [128, 62, 41, 31, 25]
-    assert profile.grinding_bits_queries == [16] * 5
-    assert profile.folding_factors == [4] * 5
-    assert profile.domain_shrink == [2, 2, 2, 2, 1]
+    assert profile.num_queries == [88, 52, 36, 28]
+    assert profile.grinding_bits_queries == [16] * 4
+    assert profile.folding_factors == [4] * 4
+    assert profile.domain_shrink == [2, 2, 2, 1]
     assert [level[3:] for level in track2.BYTECODE] == [(q, 17) for q in (66, 38, 26, 21)]
     terms = track2.link_terms()
     assert all(isinstance(x, Fraction) and x > 0 for x in terms.values())
-    expected = Fraction(384 * (24 * 2**20 + 9), P**3)
+    expected = Fraction(384 * (24 * 2**19 + 9), P**3)
     assert terms["late-1 LogUp beta^192"] == terms["late-2 LogUp beta'^192"] == expected
-    assert terms["Q* node batch"] + terms["Q* evaluation"] == Fraction(2**20 + 129, P**3)
+    assert terms["Q* node batch"] + terms["Q* evaluation"] == Fraction(2**19 + 129, P**3)
     assert terms["equalities at (z,w)"] == Fraction(79 * 65, P**3)
     assert terms["fixed and main WHIR"] == terms["late pair WHIR"]
     assert -log2(sum(track2.bytecode_terms().values())) == pytest.approx(137.470895)
@@ -34,12 +34,12 @@ def test_exact_five_layers(capsys):
     layers = vmless_core.compose()
     link = sum(track2.link_terms().values())
     assert next(iter(layers.values())) == link
-    assert -log2(sum(layers.values())) == pytest.approx(129.079813, abs=1e-6)
+    assert -log2(sum(layers.values())) == pytest.approx(129.107171, abs=1e-6)
     assert 2 * sum(layers.values()) <= LIMIT
     track2.report()
     report = capsys.readouterr().out
     assert all(name in report for name in layers)
-    assert "133.879" in report and "129.080" in report
+    assert "134.947" in report and "129.107" in report
 
 
 def test_execution_is_separate(capsys, monkeypatch):

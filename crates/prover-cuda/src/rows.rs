@@ -188,11 +188,14 @@ impl<'a> Inputs<'a> {
                 let Some(flags) = flags(shape) else {
                     return Ok(None);
                 };
-                let h = if shape == Vadcop.shape() {
-                    1 << 16
+                let schedule = if shape == Vadcop.shape() {
+                    Vadcop.schedule()
+                } else if shape == CaseA.shape() {
+                    CaseA.schedule()
                 } else {
-                    1 << 20
+                    Shrink.schedule()
                 };
+                let h = (1usize << schedule.log_degree) / COLS;
                 if tables.iter().any(|t| t.len() != COLS * h) {
                     return Ok(None);
                 }

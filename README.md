@@ -22,7 +22,7 @@ describes the AIRs, registry and L1 call sequence.
 |---|---:|---:|---:|---:|---:|---:|
 | ZisK | 135.228060208 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.111636673 |
 | SP1 v2 | 134.003948727 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.084117028 |
-| leanVM Case A | 133.879042471 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.079813197 |
+| leanVM Case A | 134.947005009 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.107171051 |
 
 These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
@@ -34,7 +34,8 @@ upstream execution security and a concrete quantum Fiat–Shamir reduction.
 
 ## Cold Osaka replay
 
-Each row measures a separate `verifyFor` transaction after registration
+The new Case A fixture needs a replay with the pinned runtimes. Its proof and calldata sizes are measured directly from the fixture.
+Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.
 
@@ -42,7 +43,7 @@ and calldata. Deployment and registration are excluded.
 |---|---:|---:|---:|---:|---:|---:|
 | Production | 3 | 1 | 38,592 | 38,788 | 3,941,856 | 4,578,940 |
 | Counter | 3 | 2 | 38,976 | 39,172 | 3,941,045 | 4,584,645 |
-| leanVM Case A | 3 | 0 | 38,656 | 38,852 | 3,936,824 | 4,575,856 |
+| leanVM Case A | 3 | 0 | 38,976 | 39,172 | Pending | Pending |
 | ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
 | SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
 
@@ -131,7 +132,7 @@ hashes, changed proofs and cross-ID substitutions.
 ## Prover timings
 
 Each cell gives **wall seconds / CPU seconds / peak RSS in GiB**.
-One run per variant used eight workers on a shared 24 GB M4 Pro with
+These historical Case A timings used n26. One run per variant used eight workers on a shared 24 GB M4 Pro with
 `MallocLargeCache=0` and a 3.5 GiB guard. Wall times include registration,
 proving and verification. Case A includes the guest opening and preparation.
 
@@ -189,10 +190,10 @@ its 3 GiB default while keeping the outer 3.5 GiB guard in force.
 For Production pass `production` and a scratch directory to the `vmless`
 example. For Counter run `prepare-counter` and then `counter` with the
 same directory. Case A prefix regeneration is available through the
-ignored `production_n26` and `vmless_case_a_recursion` tests. The
-benchmark modes `case_a-n26` and `case_a-recursion` take the respective
+ignored `production_n25` and `vmless_case_a_recursion` tests. The
+benchmark modes `case_a-n25` and `case_a-recursion` take the respective
 release test executable via `--test-binary`. Use `--stop-gib 3.46` for
-`case_a-n26` under the same outer guard as SP1.
+`case_a-n25` under the same outer guard as SP1.
 
 ## Revalidate a release build
 

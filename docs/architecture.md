@@ -8,7 +8,7 @@ registration process need to know how a particular guest is verified.
 
 ```text
 Production / Counter      → adapter n22 ─┐
-leanVM execution + opening → AIR n26 ─┐   │
+leanVM execution + opening → AIR n25 ─┐   │
 ZisK Poseidon2 leaf        → AIR n22 ─┼→ bridge n22
 SP1 shrink proof v2        → AIR n26 ─┘   │
                                          ↓
@@ -115,7 +115,7 @@ The prover compiles the fixed and main columns once per proof.
 
 ### WHIR schedules
 
-All four schedules use four folds per round, quaternary Merkle paths,
+All five schedules use four folds per round, quaternary Merkle paths,
 one OOD sample per transition and domain shrinks of two bits except
 for one bit in the final round. The explicit Johnson parameter m
 affects the soundness bound only. The two dedicated sessions each
@@ -123,7 +123,8 @@ use the full query schedule, with repetitions charged separately.
 
 | Layer | Blowup | m | Queries | Work bits |
 |---|---:|---:|---|---|
-| SP1 v2 and leanVM AIR n26 | 4× | 15 | 128, 62, 41, 31, 25 | 16 each |
+| SP1 v2 AIR n26 | 4× | 15 | 128, 62, 41, 31, 25 | 16 each |
+| leanVM AIR n25 | 8× | 15 | 88, 52, 36, 28 | 16 each |
 | ZisK AIR n22 | 4× | 24 | 128, 62, 41, 31 | 16 each |
 | Bridge n22 | 16× | 17 | 60, 40, 30, 24 | 18 each |
 | Shrink n20 | 256× | 6 | 30, 24, 21 | 20, 18, 16 |
@@ -194,9 +195,16 @@ commitment, IV, admitted shape, schedules and fixed wiring.
   claim and one DA root. Require strict order within each claim list.
 - Bind the announced sizes in the sponge. Reject challenge skips,
   including the native retry at p − 1, to keep the schedule fixed.
-- Use 970,045 of 1,048,576 rows, including 103,407 wiring rows.
+- Use 432,978 of 524,288 rows, including 19,024 wiring rows.
   The release test recomputes the second aggregate's wiring commitment
   and compares it with the registered key.
+
+The traced verifier keeps lane and slice weights separate through the
+Keccak rounds. An 8 × 8 cyclic correlation accounts for the carry between
+slice digits. Both openings share one equality kernel across all queries
+at a level. The test oracle replays the original dense arithmetic on
+both aggregates. Case A uses four 256 MiB tables and the same 2²⁸-point
+initial evaluation domain as SP1. Its final polynomial has 512 coefficients.
 
 The prover streams guest IV validation and computes the guest opening
 on the prover pool. It hashes leaves in groups of four and parallelizes
@@ -207,7 +215,7 @@ counting state. A pending sponge block is flushed once before workers
 search for the smallest nonce.
 
 The [fixture directory](../crates/stage-b-core-pcs/fixtures) contains
-the key, n26, n22 and n20 proofs, chain data and final statement.
+the key, n25, n22 and n20 proofs, chain data and final statement.
 The prefix replay checks the wiring and guest anchors independently.
 
 ### ZisK
@@ -252,7 +260,7 @@ routes use the same fixed verifier and the same n17 layout.
 |---|---:|---:|
 | ZisK n22 | 39,076 | 21,088 |
 | SP1 v2 n26 | 48,686 | 27,296 |
-| leanVM Case A n26 | 47,279 | 24,000 |
+| leanVM Case A n25 | 36,132 | 21,584 |
 
 Each count includes the final transcript block and rounds memory up
 to a whole 16-cell row. In the ZisK fixture, `zisk.n22` is the dedicated
@@ -397,7 +405,7 @@ wrote the new proof files and checked them before replay.
 
 Stages include verification. Setup is registration for SP1 and further
 preparation after the guest opening for Case A. The ZisK AIR is n22.
-The other two AIRs are n26. Other time includes unsegmented setup,
+Both other AIRs used n26 in these historical runs. Other time includes unsegmented setup,
 cross-checks, process startup and file handling. Values are rounded
 independently to milliseconds.
 

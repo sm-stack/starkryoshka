@@ -99,7 +99,8 @@ impl Engine {
         let total = degree << b;
         // SAFETY: Both coset kernels overwrite the entire output domain.
         let mut code = unsafe { s.alloc::<u64>(total as usize)? };
-        // Preserve the benchmark's 64-column fast path for n26 and n22.
+        // Only the 4x schedules use the 64-column decomposition.
+        // Case A keeps a=25 and scales eight cosets before DIF.
         let fast = degree == 1 && b == a + 2 && matches!(a, 22 | 26);
         let domain = self.domain(a, b, fast)?;
         let Domain { tw, shifts: p } = domain.as_ref();
@@ -276,13 +277,7 @@ impl Accelerator for Provider {
             Table::Base(v) => v.len(),
             Table::Extension(v) => v.len(),
         };
-        if !n.is_power_of_two()
-            || !(10..=26).contains(&n.ilog2())
-            || !(18..=28).contains(&b)
-            || !b.is_multiple_of(2)
-            || b <= n.ilog2()
-            || b - n.ilog2() > 12
-        {
+        if !n.is_power_of_two() || !supports_domain(n.ilog2(), b) {
             return Ok(None);
         }
         self.0

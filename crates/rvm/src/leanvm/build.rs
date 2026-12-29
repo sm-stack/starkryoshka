@@ -18,7 +18,7 @@ use starkryoshka_transcript::poseidon2::Digest;
 mod hashes;
 pub(super) mod prover;
 
-pub(super) const HEIGHT: usize = 1 << 20;
+pub(super) const HEIGHT: usize = 1 << (super::N25.log_degree - 6);
 const SIZE: usize = 64 * HEIGHT;
 
 type Columns = Vec<Fp>;

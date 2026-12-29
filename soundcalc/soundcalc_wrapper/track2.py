@@ -9,6 +9,14 @@ from .leanvm import LEANVM_EXTENSION_ORDER, LEANVM_UPSTREAM_REV, case_a_work_inf
 from .profiles import LIMIT, Profile, analyze
 from .whir_jbr import ExplicitBounds
 
+N25 = Profile(
+    log_degree=25, log_inv_rate=3, explicit_m=15,
+    folding_factors=[4] * 4, domain_shrink=[2, 2, 2, 1],
+    num_queries=[88, 52, 36, 28], grinding_bits_queries=[16] * 4,
+    hash_size_bits=256, insecure_test_only=False,
+)
+
+# SP1 retains the original schedule.
 N26 = Profile(
     log_degree=26, log_inv_rate=2, explicit_m=15,
     folding_factors=[4, 4, 4, 4, 4], domain_shrink=[2, 2, 2, 2, 1],
@@ -71,7 +79,7 @@ def execution_terms():
 
 def link_terms():
     """Charge both independently opened pairs and both lookup rounds."""
-    profile = N26
+    profile = N25
     rows = profile.log_degree - rvm.RVM_COL_LOG
     pair = analyze(profile, batch_size=2, row_log=rows, algebraic=True)
     pcs = pair.union - sum(pair.piop.values())
@@ -79,7 +87,7 @@ def link_terms():
         (domain - fold) % 2
         for domain, fold in zip(pair.whir.log_domain_sizes, profile.folding_factors)
     ):
-        raise ValueError("invalid n26 PCS")
+        raise ValueError("invalid n25 PCS")
     size = GOLDILOCKS3.F
     nodes = 1 << rows
     tuples = rvm.RVM_TERMS_PER_ROW * nodes + rvm.RVM_PUBLIC_TERMS
@@ -109,7 +117,7 @@ def prefix():
     if link > LIMIT / 8:
         raise ValueError("leanVM link below I-4 admission threshold")
     return {
-        "leanVM AIR n26 including bytecode opening": link,
+        "leanVM AIR n25 including bytecode opening": link,
         "bridge n22": rvm.analyze_rvm_layer(rvm.BRIDGE_N22).union,
         "shrink n20": rvm.analyze_rvm_layer(rvm.SHRINK_N20).union,
     }
@@ -119,9 +127,9 @@ def report():
     from .vmless_core import compose
 
     layers = compose()
-    print("## Track 2 · n26 with two dual WHIR openings")
+    print("## Track 2 · n25 with two dual WHIR openings")
     print()
-    print(f"Outer queries {N26.num_queries}, work {N26.grinding_bits_queries}.")
+    print(f"Outer queries {N25.num_queries}, work {N25.grinding_bits_queries}.")
     print()
     print("| Term | Bits |")
     print("|---|---:|")

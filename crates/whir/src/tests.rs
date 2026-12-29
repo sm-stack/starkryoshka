@@ -20,7 +20,7 @@ fn extension(i: u64) -> Ef {
 
 #[test]
 fn expanded_buffers_are_for_the_pinned_dual_openings_only() {
-    for p in [DUAL_N22, DUAL_N26] {
+    for p in [DUAL_N22, DUAL_N25, DUAL_N26] {
         assert_eq!(p.validate_suite(true), Ok(()));
         assert_eq!(p.validate(), Err(Error::Params));
         for changed in [
@@ -42,6 +42,17 @@ fn expanded_buffers_are_for_the_pinned_dual_openings_only() {
     };
     assert_eq!(terms(DUAL_N26), MAX_TERMS);
     assert_eq!(terms(DUAL_N22), 265);
+    assert_eq!(terms(DUAL_N25), 207);
+    assert_eq!([0, 1, 2, 3].map(|i| DUAL_N25.height(i)), [24, 22, 20, 18]);
+    assert_eq!(
+        DUAL_N25.log_degree
+            - DUAL_N25
+                .folding_factors
+                .iter()
+                .map(|&x| u32::from(x))
+                .sum::<u32>(),
+        9
+    );
 }
 
 fn schedule(mode: WrapMode, batch_size: u8, frontier_depth: u8) -> WhirParams<'static> {

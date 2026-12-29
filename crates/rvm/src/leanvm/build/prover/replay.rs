@@ -1,4 +1,4 @@
-//! Incremental n26 replay for negative tests. Only leaf payloads change,
+//! Incremental n25 replay for negative tests. Only leaf payloads change,
 //! so neither Fiat-Shamir challenges nor authentication siblings change.
 //! Rebuild the entire main table (including all paths and range counts).
 //! Cache unchanged lifts and local fractions, applying their prefix-sum

@@ -216,39 +216,43 @@ fn proofs() -> Result<Vec<u8>> {
     let mut stage = StageATranscript::new([Fp::ONE; 4]);
     bytes.extend(stage.grind(0, 9)?.to_be_bytes());
     bytes.extend(stage.challenge_field(b"after", 1)?.to_be_bytes());
-    let params = whir::WhirParams {
-        log_degree: 14,
-        folding_factors: &[4, 4],
-        domain_shrink: &[2, 1],
-        num_queries: &[12, 8],
-        grinding_bits_queries: &[5, 4],
-        num_ood_samples: &[1],
-        ..whir::DUAL_N22
-    };
-    let setup = Arc::new(input(1 << 14));
-    let shared = whir::SharedSetup::new(params, setup.clone(), true)?;
-    let weights: Vec<_> = (0..1 << 14).map(|i| Ef::from_u64(i + 1)).collect();
-    let dot = |v: &[Fp]| -> Ef { weights.iter().zip(v).map(|(&w, &x)| w * x).sum() };
-    for witness in [input(1 << 14), vec![Fp::ZERO; 1 << 14]] {
-        let pair = shared.staged().attach_stage_a(&witness)?;
-        let (a, b) = pair.roots();
-        bytes.extend(encode(a));
-        bytes.extend(encode(b));
-        let term = whir::Tensor {
-            rows: weights.clone(),
-            cols: vec![Ef::ONE],
+    // Exercise both SP1's 4x and Case A's 8x at smaller, even tree heights.
+    for (log_degree, log_inv_rate) in [(14, 2), (15, 3)] {
+        let params = whir::WhirParams {
+            log_degree,
+            log_inv_rate,
+            folding_factors: &[4, 4],
+            domain_shrink: &[2, 1],
+            num_queries: &[12, 8],
+            grinding_bits_queries: &[5, 4],
+            num_ood_samples: &[1],
+            ..whir::DUAL_N22
         };
-        bytes.extend(
-            pair.prove_direct_dual(
-                [Fp::TWO; 4],
-                &[term],
-                witness[0].into(),
-                setup[0].into(),
-                dot(&witness),
-                dot(&setup),
-            )?
-            .encode(),
-        );
+        let setup = Arc::new(input(1 << log_degree));
+        let shared = whir::SharedSetup::new(params, setup.clone(), true)?;
+        let weights: Vec<_> = (0..1 << log_degree).map(|i| Ef::from_u64(i + 1)).collect();
+        let dot = |v: &[Fp]| -> Ef { weights.iter().zip(v).map(|(&w, &x)| w * x).sum() };
+        for witness in [input(1 << log_degree), vec![Fp::ZERO; 1 << log_degree]] {
+            let pair = shared.staged().attach_stage_a(&witness)?;
+            let (a, b) = pair.roots();
+            bytes.extend(encode(a));
+            bytes.extend(encode(b));
+            let term = whir::Tensor {
+                rows: weights.clone(),
+                cols: vec![Ef::ONE],
+            };
+            bytes.extend(
+                pair.prove_direct_dual(
+                    [Fp::TWO; 4],
+                    &[term],
+                    witness[0].into(),
+                    setup[0].into(),
+                    dot(&witness),
+                    dot(&setup),
+                )?
+                .encode(),
+            );
+        }
     }
     let params = beep::Params {
         domain_log: [13, 8],
@@ -303,7 +307,7 @@ fn cuda_resident_openings() -> Result<()> {
     crate::guest_tests::compare();
     let device = w::ACCELERATOR.get().unwrap();
     let ids = [0, 1, 3, 4, 9, 511, 4096, 16383];
-    for a in [10, 12, 14, 16] {
+    for a in [10, 12, 13, 14, 15, 16] {
         let base = input(1 << a);
         let ext = crate::reference::extensions(&crate::reference::lanes(&input(3 << a)));
         for extension in [false, true] {

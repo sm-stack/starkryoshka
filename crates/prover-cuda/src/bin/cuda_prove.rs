@@ -66,7 +66,7 @@ const ROUTES: [Route; 3] = [
         name: "case_a",
         registry: include_str!("../../../stage-b-core-pcs/fixtures/case_a.json"),
         proofs: [
-            fixture!("stage-b-core-pcs", "case_a.n26"),
+            fixture!("stage-b-core-pcs", "case_a.n25"),
             fixture!("stage-b-core-pcs", "case_a.n22"),
             fixture!("stage-b-core-pcs", "case_a.n20"),
             None,
@@ -141,10 +141,11 @@ impl Run<'_> {
         Ok(())
     }
     fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
-        let first = if self.route.name == "zisk" {
-            "n22"
-        } else {
-            "n26"
+        let first = match self.route.name {
+            "zisk" => "n22",
+            "case_a" => "n25",
+            "sp1" => "n26",
+            _ => return Err(USAGE.into()),
         };
         self.record(
             [first, "bridge n22", "n20", "n19", "n17"][i],
@@ -353,7 +354,7 @@ fn main() -> ExitCode {
             .filter(|r| {
                 matches!(
                     r["stage"].as_str(),
-                    Some("n22" | "n26" | "bridge n22" | "n20" | "n19" | "n17")
+                    Some("n22" | "n25" | "n26" | "bridge n22" | "n20" | "n19" | "n17")
                 )
             })
             .filter_map(|r| r["wall_ms"].as_f64())
@@ -382,4 +383,36 @@ fn main() -> ExitCode {
         eprintln!("cuda-prove PASS");
         ExitCode::SUCCESS
     }
+}
+
+// Exercise the route and its embedded references without installing a
+// device provider. The normal entry point still requires CUDA.
+#[test]
+#[ignore = "regenerates all five Case A proofs on CPU, run in release"]
+fn case_a_fixture_chain() -> Result<()> {
+    let route = ROUTES
+        .iter()
+        .find(|route| route.name == "case_a")
+        .ok_or(USAGE)?;
+    let mut rows = Vec::new();
+    Run {
+        route,
+        rows: &mut rows,
+        start: Instant::now(),
+    }
+    .prove()?;
+    let stages: Vec<_> = rows.iter().map(|r| r["stage"].as_str().unwrap()).collect();
+    assert_eq!(
+        stages,
+        [
+            "guest",
+            "prep + key",
+            "n25",
+            "bridge n22",
+            "n20",
+            "n19",
+            "n17"
+        ]
+    );
+    Ok(())
 }

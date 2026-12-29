@@ -14,7 +14,7 @@ replay. The ignored device test below repeats those comparisons against CUDA.
 Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
 and a single visible GPU. Build and run from the repository root. For a
 5090, run the device parity test before the full chains. It includes the
-real SP1 and Case A n26 tables and needs several GiB of host RAM.
+real SP1 n26 and Case A n25 tables and needs several GiB of host RAM.
 
 ```sh
 make cuda-kernels CUDA_ARCHS=120
@@ -61,7 +61,7 @@ their folded sums. Private rank checks and small blocks stay on the CPU.
 ## Row zerocheck and guest opening
 
 The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26 and Case A
-n26 use the same row session. The backend traces each Rust evaluator over
+n25 use the same row session. The backend traces each Rust evaluator over
 symbolic inputs, folds constants and eliminates dead operations. A block
 covers 256 consecutive pairs. It can omit a selector only if the entire
 original support is zero. Masks merge by OR after each fold.
@@ -94,6 +94,11 @@ available before sampling starts.
 |---|---:|---:|---:|
 | SP1 | 247 | 353 | 535,701,504 |
 | Case A | 172 | 508 | 536,838,144 |
+
+Case A uses the generic coset kernel for all four WHIR rounds, with
+blowups of 8, 32, 128 and 512. Its 2^19 rows halve the base table
+upload and first fold allocation relative to SP1. Both AIRs start
+with the same 2^28-point commitment domain.
 
 For n26, four base WHIR codewords and their trees use about 10.67 GiB.
 The BEEP spectra and arena use 1.125 GiB. Round zero uploads 2 GiB of
@@ -164,7 +169,8 @@ racecheck and synccheck separately from performance runs.
   262,144-nonce window, including the final partial search past the winner.
   Both winners are checked against the CPU minimum.
 * The small WHIR test checks all 2^20 evaluations and the Rust commitment.
-  The n26 test builds the real Case A fixed columns on the CPU, checks
+  The n26 microbenchmark zero-extends the n25 Case A fixed polynomial
+  on the same domain to exercise the 64-column fast path. It checks
   coefficient zero, and compares all 32 root bytes to case_a.key. Timing
   starts with coefficients, twiddles and shift powers already resident.
   The standalone LDE materializes the codeword. The commitment fuses the

@@ -15,7 +15,7 @@ from vmless import keccak, tx, word
 def stage(root):
     """Keep Forge's generated sources, cache and out entirely outside the frozen packages."""
     if sha256(vm.MANIFEST.read_bytes()).hexdigest() != (
-        "4f61b99e3b9acf174257428884b7c0d5d2b4356d2b55438bce4e32598ed68a48"
+        "753496d09ff6dbdbc9c2350445152e3ade5f07bd346f311344ea92cecbe95f16"
     ):
         raise ValueError("unexpected Stage B manifest")
     vm.checked_inputs()

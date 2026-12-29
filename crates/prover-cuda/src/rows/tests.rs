@@ -194,9 +194,9 @@ fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
     while n >= BLOCK {
         let mut eq = vec![Ef::ZERO; n];
         for (j, v) in eq.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-            // For n26 sample both sides of wave boundaries and the final
+            // For both large AIRs sample both sides of wave boundaries and the final
             // block. Keep the release check linear in the number of rows.
-            if h == 1 << 20
+            if h >= 1 << 19
                 && (j + 1) * BLOCK != n
                 && !j.is_multiple_of(sim.plan.wave)
                 && !(j + 1).is_multiple_of(sim.plan.wave)
@@ -385,13 +385,13 @@ fn n26_masked_lines() -> Result<()> {
     assert_eq!(wave(1 << 20, usize::MAX), None);
     assert_eq!(wave(1 << 20, MAX_SLOTS + 1), None);
     assert_eq!(wave(1 << 20, 0), None);
-    for shape in [Shrink.shape(), CaseA.shape()] {
+    for (shape, height) in [(Shrink.shape(), 1 << 20), (CaseA.shape(), 1 << 19)] {
         let mut r = relation();
         let flags = flags(shape).unwrap();
         let all = (1 << flags.len()) - 1;
         for mask in [0, 1, 0x101, all] {
             let job = Job::Late(shape, &r, [&[]; 4]);
-            let mut plan = Plan::for_masks(job, 1 << 20, vec![mask])?;
+            let mut plan = Plan::for_masks(job, height, vec![mask])?;
             assert!(plan.scratch_words() * 8 <= WORK_BYTES);
             // Reuse the same bytecode across different transcripts.
             for rho in [challenge(33), Ef::ZERO] {
@@ -450,6 +450,14 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         let job = Job::Late(shape, &r, tables);
         // Exercise every distinct production selector support plus padding.
         let sim = Simulation::new(job)?;
+        assert_eq!(
+            sim.height,
+            if shape == CaseA.shape() {
+                1 << 19
+            } else {
+                1 << 20
+            }
+        );
         let mut seen = std::collections::HashSet::new();
         for (block, &descriptor) in sim.plan.blocks[..sim.height / (2 * BLOCK)]
             .iter()
@@ -512,7 +520,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "builds four real 512 MiB tables per AIR, run in release"
+    ignore = "builds four real tables per AIR, run in release"
 )]
 fn n26_production() -> Result<()> {
     production(None)

@@ -32,7 +32,7 @@ fn case_a_bridge_footprint() -> Result<(), crate::RvmError> {
     let policy = Policy::BRIDGE_N22;
     let layout = circuit.required_layout(policy.row_log());
     std::println!(
-        "Case A n26 bridge {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",
+        "Case A n25 bridge {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",
         layout.used_rows(),
         layout.rows(),
         layout.memory * PORTS
@@ -112,7 +112,7 @@ fn case_a_materialized() -> Result<(), crate::RvmError> {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, ignore = "n26 wiring commitment, run in release")]
+#[cfg_attr(debug_assertions, ignore = "n25 wiring commitment, run in release")]
 fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     use crate::proof::late::fixed_commitment;
     use starkryoshka_leanvm_verifier::{AggregateClaims, verify_aggregate};
@@ -171,7 +171,7 @@ fn relation(exec: &Execution) -> Result<Relation, crate::RvmError> {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, ignore = "full n26 row scan, run in release")]
+#[cfg_attr(debug_assertions, ignore = "full n25 row scan, run in release")]
 fn case_a_constraints() -> Result<(), crate::RvmError> {
     let exec = execution()?;
     assert_eq!(exec.check(&relation(&exec)?)?, None);
@@ -258,7 +258,7 @@ fn oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
 #[test]
 #[cfg_attr(
     debug_assertions,
-    ignore = "256 re-witnessed n26 negatives, run in release"
+    ignore = "256 re-witnessed n25 negatives, run in release"
 )]
 fn rewitnessed_oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     use alloc::vec::Vec;
@@ -319,8 +319,8 @@ fn rewitnessed_oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Err
 }
 
 #[test]
-#[ignore = "generate the full n26 opening and trusted wiring for the production pipeline"]
-fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
+#[ignore = "generate the full n25 opening and trusted wiring for the production pipeline"]
+fn production_n25() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     use crate::proof::late::{FixedCommitment, Prover, prove_prepared};
     use starkryoshka_leanvm_verifier::{AggregateProof, opening};
     use starkryoshka_transcript::poseidon2::encode;
@@ -371,15 +371,15 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     let registered = complete(policy, circuit)?.program_digest();
     let start = std::time::Instant::now();
     let bytes = prove_prepared(&CaseA, &key, public, &exec, Some(&fixed), (base, None))?;
-    std::println!("n26 prove only {:?}", start.elapsed());
+    std::println!("n25 prove only {:?}", start.elapsed());
     drop(fixed);
-    std::println!("n26 proof {} bytes in {:?}", bytes.len(), now.elapsed());
+    std::println!("n25 proof {} bytes in {:?}", bytes.len(), now.elapsed());
     let (_, circuit) = bridge(&CaseA, &key, public, Some(&bytes))?;
     if let Some(path) = &output {
-        std::fs::write(path.join("case_a.n26"), &bytes)?;
+        std::fs::write(path.join("case_a.n25"), &bytes)?;
     }
     std::println!(
-        "case_a.n26 verified {} bytes in {:?}",
+        "case_a.n25 verified {} bytes in {:?}",
         bytes.len(),
         start.elapsed()
     );

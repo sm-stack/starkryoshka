@@ -38,10 +38,10 @@ def test_five_layers():
     assert 2 * sum(layers.values()) <= LIMIT
     assert round(-log2(layers["fixed circuit n19"]), 6) == 131.088369
     assert round(-log2(layers["Stage B n17"]), 6) == 129.696427
-    assert round(-log2(sum(layers.values())), 6) == 129.079813
+    assert round(-log2(sum(layers.values())), 6) == 129.107171
     execution = sum(track2.execution_terms().values())
     assert round(-log2(execution), 6) == 119.397250
-    assert round(-log2(execution + sum(layers.values())), 6) == 119.395495
+    assert round(-log2(execution + sum(layers.values())), 6) == 119.395528
 
 
 @pytest.mark.parametrize("name, value", [
@@ -55,6 +55,7 @@ def test_limits(monkeypatch, name, value):
 
 def test_release_schedules():
     profiles = {
+        "air_n25": track2.N25,
         "air_n26": track2.N26,
         "zisk_n22": track3.N22,
         "bridge_n22": rvm.BRIDGE_N22.profile,
@@ -87,11 +88,14 @@ def test_release_measurements():
             measured["proof"], measured["calldata"], measured["intrinsic"]
         )
         assert floor == 21000 + (intrinsic - 21000) * 10 // 4
+        assert measured["execution"] is not None and measured["receipt"] is not None, (
+            f"{name} needs a cold Osaka receipt from the pinned runtimes"
+        )
         assert measured["execution"] + intrinsic == measured["receipt"] < 4_600_000
 
 
 @pytest.mark.parametrize("name", [
-    "leanVM AIR n26 including bytecode opening", "bridge n22", "shrink n20", "fixed circuit n19",
+    "leanVM AIR n25 including bytecode opening", "bridge n22", "shrink n20", "fixed circuit n19",
 ])
 def test_chain_layer_budget_even_when_union_passes(monkeypatch, name):
     layers = fixed.compose()

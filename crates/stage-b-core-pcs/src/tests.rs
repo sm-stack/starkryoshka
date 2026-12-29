@@ -138,15 +138,15 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
             hex!("34c19f2cda16324459e6f3642370e787075d46424f1cd8cebe485d9d1956ed9c"),
         ],
         &[
-            hex!("62f7e6a28edaf00d9fa2f69ccd3941960feb62e1d71aecd8897c8c8ba06c63fc"),
-            hex!("e09655a134bd442d3e9ee8877cd700199f857a43e23841952af67cc7fe2c959b"),
-            hex!("b898f33788999a820b87dcdf002bd476a437f8384c9963c1e01cdee4f14cb9a3"),
+            hex!("619edd2ec2866809083af5ad41a4eb8b081e83fd8a490a4d5e9b402b548bd6ca"),
+            hex!("03926feb4c14e67200a63078607d6db504f88904c860f6166598bb51e4b384b4"),
+            hex!("d02b2f9aaa67b6506812b06242c39ed6bcf53a7b180f928164849dfb679054dd"),
         ],
     ];
     let keys = [
         hex!("0000000000000001000000000000000200000000000000030000000000000004"),
         [7; 32],
-        hex!("61f1d11c2d89241ed5298e69e9362815ef7635db7583c818a4016d6de0781391"),
+        hex!("82c1c2270d10ead689fe83d3537ac551e9a15b074882fd03b458ccba5cb2df96"),
     ];
     let statements = [
         include_bytes!("../fixtures/production.statement"),

@@ -8,7 +8,7 @@ from soundcalc_wrapper.profiles import LIMIT
 def render():
     layers = vmless_core.compose()
     inputs = {
-        "leanVM": layers["leanVM AIR n26 including bytecode opening"],
+        "leanVM": layers["leanVM AIR n25 including bytecode opening"],
         "zisk": track3.compose()["ZisK AIR n22"],
         "sp1": track4.compose()["SP1 AIR n26"],
         "bridge": layers["bridge n22"],

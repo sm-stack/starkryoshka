@@ -11,7 +11,12 @@ impl Gpu {
         values.resize(1 << 20, Fp::ZERO);
         starkryoshka_field::coset_ntt_in_place(&mut values, Fp::COSET_SHIFT)?;
         self.commit(&lanes(&coeff), &expected, Some(&values))?;
-        let (coeff, root) = fixed()?;
+        // This microbenchmark times the 64-column n26 kernel. Zero
+        // extension preserves the Case A polynomial on the same 2^28
+        // domain and hence its 16-word leaves and committed root.
+        let (mut coeff, root) = fixed()?;
+        assert_eq!(coeff.len(), 1 << 25);
+        coeff.resize(1 << 26, 0);
         self.commit(&coeff, &root, None)
     }
 

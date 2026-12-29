@@ -68,7 +68,7 @@ pub struct WhirParams<'a> {
     pub min_zk_blinding_dof: u32,
 }
 
-/// One dual opening of the SP1 and leanVM dedicated AIRs.
+/// One dual opening of the dedicated SP1 AIR.
 pub const DUAL_N26: WhirParams<'static> = WhirParams {
     log_degree: 26,
     log_inv_rate: 2,
@@ -83,6 +83,19 @@ pub const DUAL_N26: WhirParams<'static> = WhirParams {
     wrap_mode: WrapMode::NonZk,
     frontier_depth: 0,
     min_zk_blinding_dof: 0,
+};
+
+/// Case A uses eight cosets at the same initial domain size as SP1.
+/// The four folds leave 512 coefficients.
+pub const DUAL_N25: WhirParams<'static> = WhirParams {
+    log_degree: 25,
+    log_inv_rate: 3,
+    folding_factors: &[4; 4],
+    domain_shrink: &[2, 2, 2, 1],
+    num_queries: &[88, 52, 36, 28],
+    grinding_bits_queries: &[16; 4],
+    num_ood_samples: &[1; 3],
+    ..DUAL_N26
 };
 
 /// One dual opening of the dedicated `ZisK` AIR. The bridge has its own schedule.
@@ -234,7 +247,7 @@ impl WhirParams<'_> {
     fn validate_suite(self, algebraic: bool) -> Result<()> {
         let m = self.rounds();
         // Only the pinned algebraic pairs need the larger verifier buffers.
-        let dedicated = algebraic && (self == DUAL_N26 || self == DUAL_N22);
+        let dedicated = algebraic && (self == DUAL_N26 || self == DUAL_N25 || self == DUAL_N22);
         if !(2..=5).contains(&m)
             || self.num_queries.len() != m
             || m - 1

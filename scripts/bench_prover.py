@@ -95,7 +95,7 @@ def measure(command, out, profiling, limit, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("example", choices=["sp1", "zisk", "case_a", "case_a-n26", "case_a-recursion"])
+    parser.add_argument("example", choices=["sp1", "zisk", "case_a", "case_a-n25", "case_a-recursion"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release/examples"))
     parser.add_argument("--test-binary", type=Path, help="release test harness for the Case A prefix")
@@ -111,11 +111,11 @@ def main():
     if args.example.startswith("case_a-"):
         if not args.test_binary or not args.test_binary.is_file():
             parser.error("provide the release test executable with --test-binary")
-        if args.example == "case_a-n26":
-            test = "leanvm::tests::production_n26"
+        if args.example == "case_a-n25":
+            test = "leanvm::tests::production_n25"
             os.environ["TRACK2_OUTPUT"] = str(out.resolve())
-            expected = {"n26"}
-            suffixes = ("key", "n26")
+            expected = {"n25"}
+            suffixes = ("key", "n25")
         else:
             if args.reference:
                 parser.error("the recursion test checks its own frozen references")
