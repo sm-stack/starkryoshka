@@ -154,6 +154,7 @@ const RC: [u64; 24] = [
     0x8000_0001,
     0x8000_0000_8000_8008,
 ];
+#[cfg(feature = "prover")]
 fn bit(word: u64, z: usize) -> E {
     E::new((word >> z) & 1, 0, 0)
 }

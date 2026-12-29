@@ -1,5 +1,5 @@
-//! Stream the base oracle one coset at a time. Keep only the message and
-//! coset roots. Regenerate queried cosets after the first work challenge.
+//! Retain small base oracles for opening. For large tables stream one
+//! coset at a time and regenerate queried cosets after the work challenge.
 use crate::{Duplex, E, HashSuite, PcsClaim, PcsError, schedule, verify};
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
@@ -30,9 +30,23 @@ pub fn commit<H: HashSuite>(words: Vec<u64>) -> Result<Committed<H>, PcsError> {
     }
     let n = words.len().ilog2() as usize;
     schedule::<H>(n)?;
+    // Bound retained codewords to 64 MiB per commitment. Encoding all
+    // cosets at offset zero also shares the transpose and FFT setup.
+    if n + H::LOG_INV_RATE <= 23 {
+        let rows = encode::<H>(&words, 0, H::LOG_INV_RATE);
+        let hashes = Merkle::<H::Sponge>::build(&rows, 64).hashes;
+        return Ok(Committed {
+            tree: Tree {
+                data: words,
+                width: 64,
+                hashes,
+                encoded: Some(rows),
+            },
+        });
+    }
     let mut roots = Vec::new();
     for i in 0..1 << H::LOG_INV_RATE {
-        let rows = coset::<H>(&words, i);
+        let rows = encode::<H>(&words, i, 0);
         roots.push(Merkle::<H::Sponge>::build(&rows, 64).hashes[1]);
     }
     let mut hashes = vec![roots[0]; roots.len()];
@@ -40,6 +54,7 @@ pub fn commit<H: HashSuite>(words: Vec<u64>) -> Result<Committed<H>, PcsError> {
     Merkle::<H::Sponge>::parents(&mut hashes);
     Ok(Committed {
         tree: Tree {
+            encoded: None,
             data: words,
             width: 64,
             hashes,
@@ -61,14 +76,17 @@ pub fn open<H: HashSuite>(committed: Committed<H>, point: &[E], value: E) -> Res
     Ok(proof)
 }
 
-fn coset<H: HashSuite>(words: &[u64], index: usize) -> Vec<u64> {
+fn encode<H: HashSuite>(words: &[u64], index: usize, rate: usize) -> Vec<u64> {
     let count = words.len() / 64;
-    let mut rows = vec![0; words.len()];
-    rows.par_chunks_exact_mut(64).enumerate().for_each(|(i, row)| {
-        for (j, x) in row.iter_mut().enumerate() {
-            *x = words[H::LEAF_ORDER.lane(j, 64) * count + i];
-        }
-    });
+    let mut rows = vec![0; words.len() << rate];
+    rows[..words.len()]
+        .par_chunks_exact_mut(64)
+        .enumerate()
+        .for_each(|(i, row)| {
+            for (j, x) in row.iter_mut().enumerate() {
+                *x = words[H::LEAF_ORDER.lane(j, 64) * count + i];
+            }
+        });
     encode_rows(&mut rows, 64, count.ilog2() as usize, index);
     rows
 }
@@ -76,6 +94,7 @@ fn coset<H: HashSuite>(words: &[u64], index: usize) -> Vec<u64> {
 struct Tree<H: HashSuite> {
     // Original base words for width 64, encoded rows for the smaller extension oracles.
     data: Vec<u64>,
+    encoded: Option<Vec<u64>>,
     width: usize,
     hashes: Vec<H::Root>,
 }
@@ -95,15 +114,21 @@ impl<H: HashSuite> Oracle<H::Sponge> for Tree<H> {
         }
         encode_rows(&mut data, width, mu, 0);
         let hashes = Merkle::<H::Sponge>::build(&data, width).hashes;
-        Ok(Self { data, width, hashes })
+        Ok(Self {
+            data,
+            width,
+            hashes,
+            encoded: None,
+        })
     }
     fn open(&self, positions: &[usize], back: &mut Vec<u8>) -> Result<(), PcsError> {
         let mut active = positions.to_vec();
         active.sort_unstable();
         active.dedup();
-        if self.width != 64 {
+        if self.width != 64 || self.encoded.is_some() {
+            let rows = self.encoded.as_deref().unwrap_or(&self.data);
             for &i in &active {
-                send_row(&self.data[i * self.width..][..self.width], back);
+                send_row(&rows[i * self.width..][..self.width], back);
             }
             Merkle::<H::Sponge>::siblings(&self.hashes, active, back);
             return Ok(());
@@ -116,7 +141,7 @@ impl<H: HashSuite> Oracle<H::Sponge> for Tree<H> {
         for group in active.chunk_by(|a, b| a / size == b / size) {
             let index = group[0] / size;
             top.push(index);
-            let rows = coset::<H>(&self.data, index);
+            let rows = encode::<H>(&self.data, index, 0);
             let tree = Merkle::<H::Sponge>::build(&rows, 64);
             let mut nodes: Vec<_> = group.iter().map(|i| i % size + size).collect();
             for &i in &nodes {

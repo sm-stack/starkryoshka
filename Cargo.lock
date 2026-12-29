@@ -448,6 +448,7 @@ dependencies = [
  "rayon",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
+ "starkryoshka-prover-isa",
  "tiny-keccak",
 ]
 

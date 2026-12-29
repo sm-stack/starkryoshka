@@ -1,7 +1,13 @@
 use super::binding::{DIGEST, FIRST_COEFF, Form, Ledger, WIRE};
-use super::{E, RC, ROT, Statement, batch_log, bit, domain, eq_kernel, pi, shift, words};
+#[cfg(feature = "prover")]
+use super::bit;
+#[cfg(feature = "prover")]
+use super::prover::kernels::{self, base, mul, xor};
+use super::{E, RC, ROT, Statement, batch_log, domain, eq_kernel, pi, shift, words};
 use alloc::{vec, vec::Vec};
 use core::array::from_fn;
+#[cfg(feature = "prover")]
+use rayon::prelude::*;
 use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim, PcsError, eq_eval, verify as verify_pcs};
 
 pub(super) type Result<T> = core::result::Result<T, PcsError>;
@@ -27,15 +33,18 @@ pub(crate) trait Channel {
     fn folded_rows(&mut self, _: &[E], _: E, _: E) -> Vec<[E; 2]> {
         Vec::new()
     }
-    fn free(&self, _: usize) -> E {
-        E::ZERO
+    #[cfg(feature = "prover")]
+    fn free(&self) -> &[u64] {
+        &[]
     }
     fn table(&self) -> &[[u64; 32]] {
         &[]
     }
+    #[cfg(feature = "prover")]
     fn intermediate(&self, _: usize) -> &[[u64; 25]] {
         &[]
     }
+    #[cfg(feature = "prover")]
     fn state(&self, _: usize) -> &[[u64; 25]] {
         &[]
     }
@@ -80,17 +89,30 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
     // (g(X)+g(0)+claim*X)/(X²+X) has degree at most one.
     pub(super) fn sumcheck<const N: usize>(
         &mut self,
-        mut claim: E,
+        claim: E,
         n: usize,
         cubic: bool,
         mut rows: Vec<[E; N]>,
         f: impl Fn(&[E; N]) -> E + Sync,
     ) -> Result<(Vec<E>, E, [E; N])> {
+        self.sumcheck_rows(claim, n, cubic, [&mut rows, &mut Vec::new()], |v, _| f(v))
+    }
+
+    // Both buffers stay with the caller so the next χ layer can reuse them.
+    // Only the first pass may assume the original bit or base-field layout.
+    fn sumcheck_rows<const N: usize>(
+        &mut self,
+        mut claim: E,
+        n: usize,
+        cubic: bool,
+        [rows, scratch]: [&mut Vec<[E; N]>; 2],
+        evaluate: impl Fn(&[E; N], bool) -> E + Sync,
+    ) -> Result<(Vec<E>, E, [E; N])> {
         let t = E::new(2, 0, 0);
         let inv = (t * t + t).inv();
         let mut point = Vec::with_capacity(n);
-        #[cfg(feature = "prover")]
-        let mut scratch = Vec::new();
+        #[cfg(not(feature = "prover"))]
+        let _ = (scratch, &evaluate);
         let start = self.ledger.offset;
         let degree = if cubic { 3 } else { 2 };
         let mut carry = self.ledger.pending.eval(self.io.masks());
@@ -101,39 +123,17 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         };
         check(self.ledger.finalizing || rho != E::ZERO)?;
         for _ in 0..n {
-            let contribution = |pair: &[[E; N]]| {
-                let a = &pair[0];
-                let d: [E; N] = from_fn(|i| a[i] + pair[1][i]);
-                let b: [E; N] = from_fn(|i| a[i] + d[i] * starkryoshka_leanpcs::K(2));
-                [
-                    f(a),
-                    f(&b),
-                    if cubic {
-                        f(&from_fn(|i| b[i] + d[i]))
-                    } else {
-                        E::ZERO
-                    },
-                ]
-            };
-            let add = |a: [E; 3], b: [E; 3]| from_fn(|i| a[i] + b[i]);
-            let serial = || {
-                rows.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| contribution(pair))
-                    .fold([E::ZERO; 3], add)
-            };
             #[cfg(feature = "prover")]
-            let mut sums = if rows.len() >= 512 {
-                use rayon::prelude::*;
-                rows.par_chunks_exact(2)
-                    .map(contribution)
-                    .reduce(|| [E::ZERO; 3], add)
-            } else {
-                serial()
-            };
+            let first = point.is_empty();
+            #[cfg(feature = "prover")]
+            let mut sums = kernels::sums(rows, cubic, |v| evaluate(v, first));
+            // Reader has no rows. Its exchange reads the supplied messages
+            // from the proof and ignores these empty-sum placeholders.
             #[cfg(not(feature = "prover"))]
-            let mut sums = serial();
+            let mut sums = {
+                debug_assert!(rows.is_empty());
+                [E::ZERO; 3]
+            };
             // h(X)=carry*X+rho*(a+b(X²+X)+c(X³+X)).
             // Its Boolean sum is carry. No separate mask-sum message.
             let proving = !self.io.masks().is_empty() && !self.ledger.finalizing;
@@ -164,20 +164,8 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             }
             point.push(r);
             claim = a + r * claim + (r * r + r) * (q + (r + t) * slope);
-            let fold = |pair: &[[E; N]]| from_fn(|i| pair[0][i] + r * (pair[0][i] + pair[1][i]));
             #[cfg(feature = "prover")]
-            if rows.len() >= 512 {
-                use rayon::prelude::*;
-                rows.par_chunks_exact(2)
-                    .map(fold)
-                    .collect_into_vec(&mut scratch);
-                core::mem::swap(&mut rows, &mut scratch);
-                continue;
-            }
-            for k in 0..rows.len() / 2 {
-                rows[k] = fold(&rows[2 * k..][..2]);
-            }
-            rows.truncate(rows.len() / 2);
+            kernels::fold(rows, scratch, r, first);
         }
         if !self.ledger.finalizing {
             self.ledger.record_mask(&point, rho, degree);
@@ -192,21 +180,35 @@ fn chi(w: &[E], v: &[E], rc: E) -> E {
             .sum::<E>()
 }
 // Transpose θ after undoing π and ρ. The next column contributes z+1.
-fn transpose(z: &[E], alpha: &[E; 25]) -> Vec<[E; 25]> {
-    (0..64)
+#[cfg(feature = "prover")]
+fn linear_rows(z: &[E], alpha: &[E; 25], states: &[[u64; 25]], batch: &[E]) -> Vec<[E; 50]> {
+    if states.is_empty() {
+        return Vec::new();
+    }
+    (0..64usize)
+        .into_par_iter()
+        .with_min_len(4)
         .map(|k| {
             let mut c = [E::ZERO; 5];
-            let mut v = from_fn(|i| {
+            let mut row = [E::ZERO; 50];
+            for i in 0..25 {
                 let j = (k + ROT[i] as usize) % 64;
-                let a = alpha[pi(i)] * z[j];
-                c[(i + 4) % 5] += a;
-                c[(i + 1) % 5] += alpha[pi(i)] * z[(j + 1) % 64];
-                a
-            });
-            for (i, x) in v.iter_mut().enumerate() {
-                *x += c[i % 5];
+                let a = mul(alpha[pi(i)], z[j]);
+                row[i + 25] = a;
+                c[(i + 4) % 5] = xor(c[(i + 4) % 5], a);
+                c[(i + 1) % 5] = xor(c[(i + 1) % 5], mul(alpha[pi(i)], z[(j + 1) % 64]));
             }
-            v
+            for (i, x) in row[25..].iter_mut().enumerate() {
+                *x = xor(*x, c[i % 5]);
+            }
+            for (state, &factor) in states.iter().zip(batch) {
+                for (v, &word) in row.iter_mut().zip(state) {
+                    if word >> k & 1 != 0 {
+                        *v = xor(*v, factor);
+                    }
+                }
+            }
+            row
         })
         .collect()
 }
@@ -246,25 +248,40 @@ struct Claim {
 }
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
     fn rounds(&mut self, mut current: Claim) -> Result<Claim> {
+        let mut chi_rows = Vec::<[E; 27]>::new();
+        let mut scratch = Vec::new();
         for r in (0..24).rev() {
             let n = current.point.len();
             let w = &current.lanes;
-            let mut rows = Vec::<[E; 27]>::new();
+            #[cfg(feature = "prover")]
             if !self.io.intermediate(r).is_empty() {
-                let eq = eq_kernel(&current.point);
-                for (k, &weight) in eq.iter().enumerate() {
-                    let b = self.io.intermediate(r)[k / 64];
-                    rows.push(from_fn(|i| match i {
-                        25 => weight,
-                        26 => bit(RC[r], k % 64),
-                        _ => bit(b[i], k % 64),
-                    }));
-                }
+                let states = self.io.intermediate(r);
+                kernels::kernel(&current.point)
+                    .into_par_iter()
+                    .enumerate()
+                    .with_min_len(64)
+                    .map(|(k, weight)| {
+                        let b = &states[k / 64];
+                        from_fn(|i| match i {
+                            25 => weight,
+                            26 => bit(RC[r], k % 64),
+                            _ => bit(b[i], k % 64),
+                        })
+                    })
+                    .collect_into_vec(&mut chi_rows);
             }
             let base = 75 * r;
             self.ledger.pending = current.delta;
-            let (u, end, row) =
-                self.sumcheck(current.value, n, true, rows, |v| v[25] * chi(w, v, v[26]))?;
+            let (u, end, row) = self.sumcheck_rows(
+                current.value,
+                n,
+                true,
+                [&mut chi_rows, &mut scratch],
+                #[cfg(feature = "prover")]
+                |v, first| kernels::chi(w, v, first),
+                #[cfg(not(feature = "prover"))]
+                |v, _| v[25] * chi(w, v, v[26]),
+            )?;
             let b: [E; 25] = self.masked(base, &row)?;
             let z = eq_kernel(&u[..6]);
             let rc = (0..64).filter(|i| RC[r] >> i & 1 != 0).map(|i| z[i]).sum();
@@ -285,25 +302,24 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             let alpha = powers::<25>(self.sponge.sample());
 
             let batch = eq_kernel(&u[6..]);
-            let mut rows = Vec::<[E; 50]>::new();
-            if !self.io.state(r).is_empty() {
-                let weights = transpose(&z, &alpha);
-                for (k, weight) in weights.iter().enumerate() {
-                    let mut row = [E::ZERO; 50];
-                    row[25..].copy_from_slice(weight);
-                    for (state, &factor) in self.io.state(r).iter().zip(&batch) {
-                        for (v, &word) in row.iter_mut().zip(state) {
-                            if word >> k & 1 != 0 {
-                                *v += factor;
-                            }
-                        }
-                    }
-                    rows.push(row);
-                }
-            }
+            #[cfg(not(feature = "prover"))]
+            let rows = {
+                drop(batch);
+                Vec::<[E; 50]>::new()
+            };
+            #[cfg(feature = "prover")]
+            let rows = linear_rows(&z, &alpha, self.io.state(r), &batch);
             self.ledger.pending = Form::block(base, &alpha);
-            let (mut point, end, row) =
-                self.sumcheck(dot(&alpha, &b), 6, false, rows, |v| dot(&v[..25], &v[25..]))?;
+            let (mut point, end, row) = self.sumcheck(dot(&alpha, &b), 6, false, rows, |v| {
+                #[cfg(feature = "prover")]
+                {
+                    kernels::dot(&v[..25], &v[25..])
+                }
+                #[cfg(not(feature = "prover"))]
+                {
+                    dot(&v[..25], &v[25..])
+                }
+            })?;
             let a: [E; 25] = self.masked(base + 25, &row)?;
             let weights = linear_weights(&u[..6], &point, &alpha);
             self.ledger
@@ -390,12 +406,12 @@ impl Wiring {
             z,
         }
     }
-    fn weights(&self, j: usize, z: E, zero: E) -> [E; 33] {
+    fn weights(&self, j: usize, z: E, zero: E, product: impl Fn(E, E) -> E) -> [E; 33] {
         let e = self.batch[j];
         from_fn(|i| match i {
-            32 => e * z,
-            25 => self.linear[j][25] * z + self.mix[66] * e * zero,
-            _ => self.linear[j][i] * z,
+            32 => product(e, z),
+            25 => product(self.linear[j][25], z) + product(product(self.mix[66], e), zero),
+            _ => product(self.linear[j][i], z),
         })
     }
     fn evaluate(&self, v: &[E], weights: &[E]) -> E {
@@ -412,24 +428,42 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
     fn wiring(&mut self, s: &Statement, n: usize) -> Result<Claim> {
         let wire = Wiring::new(s, &self.draw(n), self.sponge.sample());
         let mut rows = Vec::<[E; 65]>::new();
-        for (j, words) in self.io.table().iter().enumerate() {
-            for z in 0..64 {
-                let mut row = [E::ZERO; 65];
-                for (slot, &word) in row.iter_mut().zip(words) {
-                    *slot = bit(word, z);
-                }
-                row[32..].copy_from_slice(&wire.weights(j, wire.z[z], bit(1, z)));
-                rows.push(row);
-            }
+        #[cfg(feature = "prover")]
+        if !self.io.table().is_empty() {
+            let table = self.io.table();
+            (0..64 * table.len())
+                .into_par_iter()
+                .with_min_len(32)
+                .map(|k| {
+                    let (j, z) = (k / 64, k % 64);
+                    let mut row = [E::ZERO; 65];
+                    for (slot, &word) in row.iter_mut().zip(&table[j]) {
+                        *slot = bit(word, z);
+                    }
+                    row[32..].copy_from_slice(&wire.weights(j, wire.z[z], bit(1, z), mul));
+                    row
+                })
+                .collect_into_vec(&mut rows);
         }
-        let (point, end, row) =
-            self.sumcheck(wire.target, n, true, rows, |v| wire.evaluate(v, &v[32..]))?;
+        let (point, end, row) = self.sumcheck_rows(
+            wire.target,
+            n,
+            true,
+            [&mut rows, &mut Vec::new()],
+            #[cfg(feature = "prover")]
+            |v, first| kernels::wiring(v, &wire.mix, first),
+            #[cfg(not(feature = "prover"))]
+            |v, _| wire.evaluate(v, &v[32..]),
+        )?;
         let lanes: [E; 30] = self.masked(WIRE, &row)?;
         let z = eq_kernel(&point[..6]);
         let factor = dot(&wire.z, &z);
         let mut weights = [E::ZERO; 33];
         for (j, e) in eq_kernel(&point[6..]).into_iter().enumerate() {
-            for (w, c) in weights.iter_mut().zip(wire.weights(j, factor, z[0])) {
+            for (w, c) in weights
+                .iter_mut()
+                .zip(wire.weights(j, factor, z[0], core::ops::Mul::mul))
+            {
                 *w += e * c;
             }
         }
@@ -449,30 +483,51 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
     fn combine(&mut self, n: usize, claims: &[Claim; 3]) -> Result<(Vec<E>, E)> {
         let scales = powers::<3>(self.sponge.sample());
         let total = claims.iter().zip(scales).map(|(c, x)| c.value * x).sum();
-        let mut rows = Vec::new();
+        let mut rows = Vec::<[E; 2]>::new();
+        #[cfg(feature = "prover")]
         if !self.io.table().is_empty() {
-            let kernels = claims.each_ref().map(|c| eq_kernel(&c.point));
-            for l in 0..32 {
-                let coeff: [E; 3] = from_fn(|i| scales[i] * claims[i].lanes[l]);
-                for (j, a) in self.io.table().iter().enumerate() {
-                    for z in 0..64 {
-                        let k = j * 64 + z;
-                        rows.push([
-                            if l == 31 {
-                                self.io.free(k)
-                            } else {
-                                bit(a[l], z)
-                            },
-                            (0..3).map(|i| coeff[i] * kernels[i][k]).sum(),
-                        ]);
-                    }
-                }
-            }
+            let table = self.io.table();
+            let free = self.io.free();
+            debug_assert_eq!(free.len(), table.len() * 64);
+            let kernels = claims.each_ref().map(|c| kernels::kernel(&c.point));
+            let coeff: [[E; 3]; 32] = from_fn(|l| from_fn(|i| mul(scales[i], claims[i].lanes[l])));
+            rows = (0..32 * free.len())
+                .into_par_iter()
+                .with_min_len(512)
+                .map(|index| {
+                    let l = index / free.len();
+                    let k = index % free.len();
+                    let value = if l == 31 {
+                        E::new(free[k], 0, 0)
+                    } else {
+                        bit(table[k / 64][l], k % 64)
+                    };
+                    let weight = (0..3)
+                        .filter(|&i| coeff[l][i] != E::ZERO)
+                        .fold(E::ZERO, |a, i| xor(a, mul(coeff[l][i], kernels[i][k])));
+                    [value, weight]
+                })
+                .collect();
         }
         for (c, x) in claims.iter().zip(scales) {
             self.ledger.pending.add(&c.delta, x);
         }
-        let (mut p, end, row) = self.sumcheck(total, n + 5, false, rows, |v| v[0] * v[1])?;
+        let (mut p, end, row) = self.sumcheck_rows(
+            total,
+            n + 5,
+            false,
+            [&mut rows, &mut Vec::new()],
+            #[cfg(feature = "prover")]
+            |v, first| {
+                if first {
+                    base(v[1], v[0].limbs()[0])
+                } else {
+                    mul(v[0], v[1])
+                }
+            },
+            #[cfg(not(feature = "prover"))]
+            |v, _| v[0] * v[1],
+        )?;
         let lanes = eq_kernel(&p[n..]);
         let mut w = E::ZERO;
         for (c, x) in claims.iter().zip(scales) {

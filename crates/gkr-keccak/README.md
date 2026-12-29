@@ -99,17 +99,44 @@ Proof payload bytes count encoded roots, 24 bytes per scalar and both openings.
 ## Depth-32 Keccak-256 measurements
 
 Apple M4 Pro, release build, one process per sample. Times in milliseconds.
-W and M include layout and randomness generation from the fixed seed. The
-reduction includes wiring, both types of GKR sumcheck and all mask checks.
+The historical column is the published total at `d5eebb0`. To account for
+other workloads on this Mac, each new sample paired a fresh `d5eebb0` run
+with the optimized build. Before and after are median totals over three
+pairs. Speedup compares these two medians.
 
-| Suite | Threads | Trace | W | M | Reduction | Openings | Total | Verify |
+| Suite | Threads | Historical | Before | After | Speedup |
+|---|---:|---:|---:|---:|---:|
+| Rate4 | 1 | 1955.258750 | 2254.236542 | 993.223833 | 2.27× |
+| Rate16 | 1 | 3554.889417 | 4114.530500 | 1957.943583 | 2.10× |
+| SHAKE256-320 | 1 | 1104.772666 | 1225.483334 | 277.328917 | 4.42× |
+| Rate4 | 8 | 510.784875 | 712.069791 | 272.198208 | 2.62× |
+| Rate16 | 8 | 896.555667 | 1247.784000 | 474.623791 | 2.63× |
+| SHAKE256-320 | 8 | 463.013458 | 656.527333 | 202.576125 | 3.24× |
+
+Phase times from the optimized run with the median total. Verification is
+timed separately and excluded from total proving time.
+
+| Suite | Threads | Trace | Layout | Commits | Reduction | Openings | Total | Verify |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Rate4 | 1 | 0.158500 | 203.350458 | 49.641458 | 906.403875 | 795.704459 | 1955.258750 | 12.635250 |
-| Rate16 | 1 | 0.168667 | 795.704625 | 194.968292 | 920.470791 | 1643.577042 | 3554.889417 | 11.349958 |
-| SHAKE256-320 | 1 | 0.192375 | 27.039000 | 6.238916 | 905.596709 | 165.705666 | 1104.772666 | 7.257250 |
-| Rate4 | 8 | 0.165709 | 45.087500 | 12.138958 | 287.178208 | 166.214500 | 510.784875 | 12.758709 |
-| Rate16 | 8 | 0.147584 | 181.846041 | 55.602709 | 312.218250 | 346.741083 | 896.555667 | 11.514667 |
-| SHAKE256-320 | 8 | 0.154833 | 17.457084 | 4.023000 | 301.301750 | 140.076791 | 463.013458 | 7.241125 |
+| Rate4 | 1 | 0.167916 | 5.707792 | 277.246750 | 89.522667 | 620.578708 | 993.223833 | 14.689083 |
+| Rate16 | 1 | 0.198750 | 5.928625 | 1121.250875 | 89.736791 | 740.828542 | 1957.943583 | 12.611292 |
+| SHAKE256-320 | 1 | 0.185333 | 5.527917 | 30.413833 | 88.042000 | 153.159834 | 277.328917 | 8.299500 |
+| Rate4 | 8 | 0.190958 | 6.734000 | 58.558000 | 48.233750 | 158.481500 | 272.198208 | 16.196875 |
+| Rate16 | 8 | 0.195500 | 7.207083 | 242.261292 | 46.361625 | 178.598291 | 474.623791 | 14.535459 |
+| SHAKE256-320 | 8 | 0.179750 | 6.188250 | 12.819750 | 84.233875 | 99.154500 | 202.576125 | 8.245250 |
+
+Layout consumes the seeded stream for W and M in order. Rayon runs the
+commitments in parallel and later does the same for the openings. LeanPCS
+retains encoded base rows and Merkle hashes when the codeword fits in 64 MiB
+per commitment. The limit covers rows alone. At Rate4, W and M retain 16 and
+4 MiB of rows. Larger codewords still stream one coset at a time.
+
+Reduction includes wiring, both GKR sumchecks and all mask checks. The first
+round of each χ sumcheck accumulates bit planes at 0, 2 and 3. The free
+witness lane contains full K words. Dense products use the optional prover
+ISA with scalar fallback. For each suite the fixed-seed test pins one
+SHAKE256-320 digest over both encoded roots, the little-endian scalar stream
+and both openings.
 
 Payload sizes in bytes and native verifier counts. The three rightmost
 columns are Poseidon2 permutations. These counts exclude row packing and

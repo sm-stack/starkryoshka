@@ -51,6 +51,45 @@ fn permutation_and_membership() -> OptionResult {
     Ok(())
 }
 type OptionResult = Result<(), &'static str>;
+fn check_payload<H: HashSuite>(proof: &Proof<H>) -> Result<(), PcsError> {
+    // d5eebb0, seed [7; 32]. Pin all payload components independently
+    // of verifier acceptance, including the first valid grinding nonces.
+    use starkryoshka_leanpcs::Duplex;
+    let mut bytes = Vec::new();
+    for root in proof.roots {
+        bytes.extend_from_slice(H::Sponge::encode(root).as_ref());
+    }
+    for x in &proof.stream {
+        for limb in x.limbs() {
+            bytes.extend(limb.to_le_bytes());
+        }
+    }
+    for opening in &proof.openings {
+        bytes.extend(opening);
+    }
+    let pin = match H::LOG_INV_RATE {
+        1 => [
+            220, 196, 220, 149, 133, 91, 126, 162, 10, 18, 89, 119, 136, 10, 248, 111, 37, 182,
+            143, 53, 36, 38, 64, 95, 177, 5, 64, 179, 233, 35, 52, 56, 15, 121, 235, 192, 86, 118,
+            11, 85,
+        ],
+        2 => [
+            30, 243, 64, 56, 32, 181, 180, 209, 223, 216, 168, 67, 134, 249, 162, 49, 160, 150,
+            154, 250, 161, 237, 14, 237, 186, 246, 142, 136, 192, 50, 28, 246, 124, 109, 82, 89, 1,
+            171, 163, 54,
+        ],
+        4 => [
+            191, 29, 14, 27, 191, 116, 102, 88, 8, 43, 110, 27, 71, 116, 186, 90, 7, 197, 188, 142,
+            183, 162, 201, 42, 139, 32, 202, 181, 23, 167, 92, 105, 224, 94, 133, 1, 217, 188, 79,
+            188,
+        ],
+        _ => return Err(PcsError::CommittedSize),
+    };
+    assert_eq!(starkryoshka_leanpcs::shake320(&bytes), pin);
+
+    Ok(())
+}
+
 fn exercise<H: HashSuite>(depth: usize, mode: KeccakMode, measure: bool) -> Result<(), PcsError> {
     let w = sample(depth);
     let s = GkrKeccakMembership::statement(mode, &w).ok_or(PcsError::CommittedSize)?;
@@ -62,13 +101,16 @@ fn exercise<H: HashSuite>(depth: usize, mode: KeccakMode, measure: bool) -> Resu
     let done = Instant::now();
     verify(&s, &proof)?;
     let verified = Instant::now();
+    if depth == 32 && mode == KeccakMode::Keccak256 {
+        check_payload(&proof)?;
+    }
     if measure {
         count::enable();
         count::take();
         verify(&s, &proof)?;
         let ops = count::take();
         println!(
-            "EXPERIMENTAL {:?} threads={} trace={:?} W={:?} M={:?} reduction={:?} open={:?} total={:?} verify={:?} stream={} W_bytes={} M_bytes={} roots={} E_mul={} sponge={} leaf={} node={}",
+            "EXPERIMENTAL {:?} threads={} trace={:?} layout={:?} commits={:?} reduction={:?} open={:?} total={:?} verify={:?} stream={} W_bytes={} M_bytes={} roots={} E_mul={} sponge={} leaf={} node={}",
             core::any::type_name::<H>(),
             rayon::current_num_threads(),
             trace - start,

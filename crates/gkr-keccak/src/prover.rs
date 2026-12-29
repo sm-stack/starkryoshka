@@ -1,4 +1,5 @@
 //! Bit-packed round traces. These contain private witness data.
+pub(super) mod kernels;
 use super::{GkrKeccakMembership, RC, ROT, Secret, Statement, batch_log, pi, shift};
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
@@ -138,8 +139,8 @@ impl Channel for Writer<'_> {
             .map(|i| [self.data[i] + gamma * self.data[i + SIZE], weights[i]])
             .collect()
     }
-    fn free(&self, i: usize) -> E {
-        E::new(self.free[i], 0, 0)
+    fn free(&self) -> &[u64] {
+        &self.free
     }
     fn table(&self) -> &[[u64; 32]] {
         &self.batch.table
@@ -174,8 +175,7 @@ pub(crate) fn build<H: HashSuite>(
     let n = bits.len() / 32;
     let free: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
     bits[31 * n..].copy_from_slice(&free);
-    let w = commit::<H>(masked(bits, &mut rng))?;
-    mark();
+    let witness = masked(bits, &mut rng);
     let mut data: Vec<E> = (0..2 * SIZE)
         .map(|_| E::new(rng.next_u64(), rng.next_u64(), rng.next_u64()))
         .collect();
@@ -189,7 +189,11 @@ pub(crate) fn build<H: HashSuite>(
             [a, b, c, 0]
         })
         .collect();
-    let masks = commit::<H>(masked(packed, &mut rng))?;
+    let packed = masked(packed, &mut rng);
+    mark();
+    // Finish both layouts in stream order before scheduling independent trees.
+    let (w, masks) = rayon::join(|| commit::<H>(witness), || commit::<H>(packed));
+    let (w, masks) = (w?, masks?);
     mark();
     let roots = [w.root(), masks.root()];
     let mut writer = Writer {
@@ -200,10 +204,11 @@ pub(crate) fn build<H: HashSuite>(
     };
     let [input, aux] = reduce::<H>(s, roots[0], roots[1], &mut writer)?;
     mark();
-    let openings = [
-        open(w, &input.point, input.value)?,
-        open(masks, &aux.point, aux.value)?,
-    ];
+    let (w, m) = rayon::join(
+        || open(w, &input.point, input.value),
+        || open(masks, &aux.point, aux.value),
+    );
+    let openings = [w?, m?];
     Ok(Proof {
         roots,
         stream: writer.stream,

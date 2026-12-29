@@ -7,9 +7,10 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
-prover = ["starkryoshka-leanpcs/prover", "dep:getrandom", "dep:rand_chacha", "dep:rayon"]
+prover = ["starkryoshka-leanpcs/prover", "dep:getrandom", "dep:rand_chacha", "dep:rayon", "dep:starkryoshka-prover-isa"]
 
 [dependencies]
+starkryoshka-prover-isa = { path = "../prover-isa", optional = true }
 starkryoshka-leanpcs = { path = "../leanpcs", features = ["shake"] }
 starkryoshka-leanvm-verifier = { workspace = true, features = ["leanpcs"] }
 rand_chacha = { version = "0.9", optional = true }
