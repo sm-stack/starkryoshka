@@ -86,6 +86,9 @@ impl Gpu {
             "permute16",
             "hash16",
             "parent16",
+            "tree_top",
+            "beep_d0",
+            "beep_d1",
             "grind_stage_a",
             "cosets",
             "dif_global",
@@ -102,10 +105,6 @@ impl Gpu {
         ] {
             kernels.insert(name, module.load_function(name)?);
         }
-        kernels["tree4096"].set_attribute(
-            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            65536,
-        )?;
         let stream = ctx.default_stream();
         let keys = stream.clone_htod(&lanes(&KEYS_16))?;
         let link = std::process::Command::new("nvidia-smi")
@@ -148,7 +147,7 @@ impl Gpu {
         unit: &str,
         reps: usize,
         mut run: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         let flags = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
         self.stream.synchronize()?;
         let clock = Instant::now();
@@ -166,7 +165,7 @@ impl Gpu {
             "{}",
             json!({"bench":name,"kat":"pass","repetitions":reps,"operations":count,"gpu_ms":ms,"wall_ms":wall_ms,"rate":rate,"unit":unit})
         );
-        Ok(())
+        Ok(ms)
     }
 }
 

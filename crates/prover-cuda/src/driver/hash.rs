@@ -9,45 +9,51 @@ const N: u32 = 1 << 16;
 
 impl Gpu {
     pub(super) fn arithmetic(&self) -> Result<()> {
-        let data = input(N as usize * 6);
+        const CHAINS: u32 = 1 << 19;
+        const REPS: u32 = 512;
+        let data = input(CHAINS as usize * 6);
         let src = self.stream.clone_htod(&lanes(&data))?;
-        let mut out = self.stream.alloc_zeros::<u64>(N as usize * 9)?;
+        let mut out = self.stream.alloc_zeros::<u64>(CHAINS as usize * 9)?;
         for name in ["mul64", "mul32", "cubic"] {
-            for reps in [1u32, 64] {
+            for reps in [1u32, REPS] {
                 let mut expected = Vec::new();
                 if name == "cubic" {
                     for pair in data.as_chunks::<6>().0 {
                         let a = Ef(pair[..3].try_into()?);
                         let b = Ef(pair[3..].try_into()?);
-                        let x = (0..reps).fold(a, |v, _| v * b);
+                        let x = a * b.pow(u64::from(reps));
                         for e in [x, a + b, a - b] {
                             expected.extend(e.0);
                         }
                     }
                 } else {
-                    for &[a, b] in data[..2 * N as usize].as_chunks::<2>().0 {
-                        expected.extend([(0..reps).fold(a, |v, _| v * b), a + b, a - b]);
+                    for &[a, b] in data[..2 * CHAINS as usize].as_chunks::<2>().0 {
+                        expected.extend([a * b.pow(u64::from(reps)), a + b, a - b]);
                     }
                 }
                 // A missed write must not inherit another variant's answer.
                 self.stream.memset_zeros(&mut out)?;
-                launch!(self, name, grid(N), &src, &mut out, &reps)?;
+                launch!(self, name, grid(CHAINS), &src, &mut out, &reps)?;
                 parity(
                     name,
                     &self.read(&out, 0..expected.len())?,
                     &lanes(&expected),
                 )?;
             }
-            self.time(&format!("1 {name}"), N as usize * 64, "Gops/s", 30, || {
-                launch!(self, name, grid(N), &src, &mut out, &64u32)
-            })?;
+            self.time(
+                &format!("1 {name}"),
+                (CHAINS * REPS) as usize,
+                "Gops/s",
+                30,
+                || launch!(self, name, grid(CHAINS), &src, &mut out, &REPS),
+            )?;
         }
         Ok(())
     }
 
     pub(super) fn tree(&self, arena: &mut Buf, mut count: u32) -> Result<usize> {
         let mut src = 0u32;
-        while count > 1 {
+        while count > 4096 {
             let dst = src + 4 * count;
             count /= 4;
             launch!(
@@ -61,6 +67,16 @@ impl Gpu {
                 &dst
             )?;
             src = dst;
+        }
+        if count > 1 {
+            let cfg = LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(self, "tree_top", cfg, arena, &self.keys, &count, &src)?;
+            // Each level occupies four words per digest, excluding the root.
+            src += 4 * ((4 * count - 1) / 3 - 1);
         }
         Ok(src as usize)
     }
@@ -165,7 +181,8 @@ impl Gpu {
         search()?;
         let candidates = ((expected / WINDOW + 1) * WINDOW) as usize;
         eprintln!("{name} minimum nonce {expected}, {candidates} candidates");
-        self.time(name, candidates, "Mperms/s", 10, search)
+        self.time(name, candidates, "Mperms/s", 10, search)?;
+        Ok(())
     }
 
     pub(super) fn keccak(&self) -> Result<()> {

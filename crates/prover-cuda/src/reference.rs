@@ -66,7 +66,6 @@ pub fn powers(log: u32) -> Result<(Vec<u64>, Vec<u64>)> {
     let mut p = Vec::new();
     let mut shift = Fp::COSET_SHIFT;
     for _ in 0..64 {
-        p.push(shift.pow(n as u64).as_u64());
         for (length, base) in [(2048, shift), (n / 2048, shift.pow(2048))] {
             let mut v = Fp::ONE;
             for _ in 0..length {
@@ -75,6 +74,11 @@ pub fn powers(log: u32) -> Result<(Vec<u64>, Vec<u64>)> {
             }
         }
         shift *= w;
+    }
+    // z^0 through z^8 for the eight residue classes of the coset DIF.
+    for r in 0..8 {
+        let z = (Fp::COSET_SHIFT * w.pow(r)).pow(n as u64);
+        p.extend((0..=8).map(|k| z.pow(k).as_u64()));
     }
     Ok((tw, p))
 }
@@ -118,6 +122,52 @@ pub fn whir_root(coeff: &[Fp]) -> Result<Vec<u64>> {
     ))
 }
 
+pub struct BeepReference {
+    pub first_block: Vec<u64>,
+    pub digests: Vec<u64>,
+    pub root: Vec<u64>,
+}
+
+// Match recursive::prove::commit, including D1's upper half of zero digests.
+// Keep the first block in the GPU's polynomial-major layout for diagnostics.
+pub fn beep_reference(round: u8, log: u32, polys: &[Vec<Fp>]) -> Result<BeepReference> {
+    use starkryoshka_beep as beep;
+    use starkryoshka_merkle::quaternary::{Poseidon2Merkle4, leaf_x4};
+    use starkryoshka_transcript::poseidon2::Digest;
+    use std::sync::OnceLock;
+
+    let first_block = OnceLock::new();
+    let leaves = beep::encode(round, log, polys, |first, values, dst: &mut [Digest]| {
+        if first == 0 {
+            first_block
+                .set(values.iter().flat_map(|poly| lanes(poly)).collect())
+                .map_err(|_| beep::Error::Params)?;
+        }
+        let mut payload = [[Fp::ZERO; 128]; 4];
+        for (i, out) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            for (k, poly) in values.iter().enumerate() {
+                for (j, leaf) in payload.iter_mut().enumerate() {
+                    leaf[k] = poly[4 * i + j];
+                }
+            }
+            *out = leaf_x4(
+                std::array::from_fn(|j| first + (4 * i + j) as u64),
+                payload.each_ref().map(|x| &x[..polys.len()]),
+            )?;
+        }
+        Ok(())
+    })?;
+    let digests = lanes(leaves.as_flattened());
+    let root = Poseidon2Merkle4::build_padded(leaves, 1 << (log + u32::from(round)))?.root();
+    Ok(BeepReference {
+        first_block: first_block
+            .into_inner()
+            .ok_or("missing CPU encode result")?,
+        digests,
+        root: lanes(&root),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,13 +207,58 @@ mod tests {
         let (tw, p) = powers(14).unwrap();
         assert_eq!(tw.len(), 16384);
         let s = Fp::COSET_SHIFT * Fp::two_adic_root_of_unity(20).unwrap();
-        let c = &p[2057..];
-        assert_eq!(c[0], s.pow(16384).as_u64());
+        let pitch = 2048 + 8;
+        let c = &p[pitch..];
+        assert_eq!(p.len(), 64 * pitch + 72);
+        for r in 0..8 {
+            for t in 0..8 {
+                let z = (Fp::COSET_SHIFT * Fp::two_adic_root_of_unity(20).unwrap().pow(r + 8 * t))
+                    .pow(16384);
+                let omega = Fp::two_adic_root_of_unity(3).unwrap().pow(t);
+                for k in 0..=8 {
+                    let weight = Fp::from_u64(p[64 * pitch + 9 * r as usize + k]);
+                    assert_eq!(weight * omega.pow(k as u64), z.pow(k as u64));
+                }
+            }
+        }
         assert_eq!(
-            Fp::from_u64(c[1 + 33]) * Fp::from_u64(c[2049 + 6]),
+            Fp::from_u64(c[33]) * Fp::from_u64(c[2048 + 6]),
             s.pow(6 * 2048 + 33)
         );
         assert_eq!(lanes(&input(4)), [0, 0, 0, 1]);
+    }
+    #[test]
+    fn beep_leaf_order_and_padding() {
+        use starkryoshka_merkle::quaternary::{Poseidon2Merkle4, leaf};
+        for (round, rows, log) in [(0, 128, 8), (1, 96, 7)] {
+            let polys: Vec<_> = input(rows * 128)
+                .as_chunks::<128>()
+                .0
+                .iter()
+                .map(|row| row.to_vec())
+                .collect();
+            let reference = beep_reference(round, log, &polys).unwrap();
+            let mut leaves = Vec::new();
+            for i in 0..1 << log {
+                let x = starkryoshka_beep::point(round, i);
+                let payload: Vec<_> = polys
+                    .iter()
+                    .map(|p| p.iter().rev().fold(Fp::ZERO, |a, &b| a * x + b))
+                    .collect();
+                if i < 128 {
+                    for (j, value) in payload.iter().enumerate() {
+                        assert_eq!(reference.first_block[128 * j + i as usize], value.as_u64());
+                    }
+                }
+                leaves.push(leaf(i, &payload).unwrap());
+            }
+            assert_eq!(lanes(leaves.as_flattened()), reference.digests);
+            leaves.resize(256, Default::default());
+            assert_eq!(
+                lanes(&Poseidon2Merkle4::build(leaves).unwrap().root()),
+                reference.root
+            );
+        }
     }
     #[test]
     fn whir_schedule() {

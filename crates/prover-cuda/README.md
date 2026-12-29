@@ -39,22 +39,55 @@ racecheck and synccheck separately from performance runs.
   timings include the specified copies. Empty launch latency includes
   synchronization and a 32-byte readback. Link metadata covers the devices
   listed by nvidia-smi.
-* The arithmetic tests check edge cases and chained products. Hash tests
-  check every lane or digest. PoW counts every candidate in each ascending
+* The arithmetic tests check edge cases and 2^19 independent chains of
+  512 products per timed launch. Hash tests check every lane or digest.
+  PoW counts every candidate in each ascending
   262,144-nonce window, including the final partial search past the winner.
   Both winners are checked against the CPU minimum.
 * The small WHIR test checks all 2^20 evaluations and the Rust commitment.
   The n26 test builds the real Case A fixed columns on the CPU, checks
   coefficient zero, and compares all 32 root bytes to case_a.key. Timing
   starts with coefficients, twiddles and shift powers already resident.
-  The codeword is transformed in place. Parent levels occupy disjoint
-  regions of one arena.
-* BEEP timing covers evaluation of pretransformed rows against prebuilt
-  public spectra. It excludes CPU preprocessing, uploads, leaf hashing and
-  openings. Each variant checks all polynomials and points in block zero
-  against the production encoder, then the last polynomial of the final
-  block against independent Horner evaluation. The D1 tree and Horner
-  timings use the same inputs and output layout.
+  The standalone LDE materializes the codeword. The commitment fuses the
+  final 1024-point tiles with leaf hashing. Both paths must match the root.
+  The final six quaternary levels share one CTA. All parent levels occupy
+  disjoint regions of one arena.
+* Bench 5 evaluates pretransformed rows against prebuilt public spectra.
+  Each variant checks all polynomials and points in block zero against the
+  production encoder, then the last polynomial of the final block against
+  independent Horner evaluation. D1 tree and Horner share the same layout.
+  D0 uses 32 KiB of shared memory per polynomial. D1 assigns one warp per
+  polynomial and four warps per CTA.
+* Bench 5b checks every leaf digest and root for all three variants against full
+  CPU encodings of the benchmark polynomials. Allow time for this untimed
+  reference pass. D0 hashes 128 lanes in 11 permutations and D1 hashes 96
+  in eight. D1 pads the upper half with zero digests. The GPU computes all
+  parents, including the padded subtrees. Each round reports hashing plus
+  tree construction and a combined measurement including tree MPE. The
+  JSONL `sum_gpu_ms` adds the two combined measurements. This covers the
+  n19 commitments only. CPU preprocessing, uploads, transcript, sumcheck,
+  grinding and openings are excluded.
 * The 16 and 20 GiB probes run separately after the polynomial buffers are
   dropped. They write and read back a pattern on device over every word.
   A successful allocation alone does not pass the probe.
+
+## n26 memory traffic
+
+The 2 GiB codeword contains 64 cosets. The original Horner reduction read
+the 512 MiB coefficient table once per coset. Six global radix-4 passes
+and a tiled pass each read and wrote the codeword, then hashing read it
+again. The new reduction loads the table once across all cosets and uses
+eight 8-point transforms per column. Three in-place radix-16 passes cover
+the first twelve DIF stages.
+
+| Logical traffic | Day 1 | Round 1 |
+| --- | ---: | ---: |
+| Coefficients read | 32 GiB | 0.5 GiB |
+| Initial codeword write | 2 GiB | 2 GiB |
+| Global DIF reads and writes | 24 GiB | 12 GiB |
+| Standalone final tile read and write | 4 GiB | 4 GiB |
+| Final tile and leaf input in commitment mode | 6 GiB | 2 GiB |
+
+The last two rows are alternative paths. These counts exclude twiddles,
+shift tables, digest traffic and cache effects. Measure actual bandwidth
+and latency on the target GPU.

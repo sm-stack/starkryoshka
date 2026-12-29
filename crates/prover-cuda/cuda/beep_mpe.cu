@@ -1,110 +1,166 @@
 #include "gl64.cuh"
 
-// One CTA per (point block, polynomial). Each shared buffer holds N values.
-// At each step the CTA processes *all* sibling pairs at that depth. No
-// intermediate remainders cross the global-memory boundary.
-template<int N, bool Inverse>
+// One 512-thread CTA per D0 polynomial or one warp per D1 polynomial.
+// Each team owns one in-place transform buffer, including during descent.
+template<int T>
+DEVICE void sync_team() {
+    if constexpr(T==32) __syncwarp();
+    else __syncthreads();
+}
+
+template<bool Inverse>
+DEVICE void butterfly(F &a, F &b, F w) {
+    if constexpr(Inverse) b=mul(b,w);
+    F d=sub(a,b);
+    a=add(a,b);
+    b=Inverse ? d : mul(d,w);
+}
+
+// Natural -> bit reversed DIF, or the unnormalised inverse DIT. Two
+// adjacent stages share a load, a store and a barrier. Odd logs leave
+// one final radix-2 stage, at opposite ends of the two schedules.
+template<int N,int T,bool Inverse>
 DEVICE void transform(F *x, const F *tw, int size) {
-    for(int h=Inverse?1:size/2; Inverse ? h<size : h>0; h=Inverse?h*2:h/2) {
-        for(int i=threadIdx.x;i<N/2;i+=blockDim.x) {
-            int j=i&(h-1), k=2*i-j;
-            F a=x[k], b=x[k+h], w=tw[h+j];
-            if constexpr(Inverse) b=mul(b,w);
-            x[k]=add(a,b);
-            x[k+h]=Inverse ? sub(a,b) : mul(sub(a,b),w);
+    int q=Inverse ? 1 : size/4;
+    for(;Inverse ? q<=size/4 : q>0;q=Inverse ? q*4 : q/4) {
+        #pragma unroll
+        for(int lane=threadIdx.x%T;lane<N/4;lane+=T) {
+            int j=lane&(q-1), i=4*(lane-j)+j;
+            F a=x[i], b=x[i+q], c=x[i+2*q], d=x[i+3*q];
+            F w=tw[q+j], u=tw[2*q+j], v=tw[3*q+j];
+            if constexpr(Inverse) {
+                butterfly<true>(a,b,w);
+                butterfly<true>(c,d,w);
+                butterfly<true>(a,c,u);
+                butterfly<true>(b,d,v);
+            } else {
+                butterfly<false>(a,c,u);
+                butterfly<false>(b,d,v);
+                butterfly<false>(a,b,w);
+                butterfly<false>(c,d,w);
+            }
+            x[i]=a; x[i+q]=b; x[i+2*q]=c; x[i+3*q]=d;
         }
-        __syncthreads();
+        sync_team<T>();
+    }
+    if(__ffs(size)%2==0) {
+        int h=Inverse ? size/2 : 1;
+        // Keep the radix-2 tail rolled to fit two D0 CTAs without spills
+        // on sm_89 and sm_90 as well as sm_120.
+        #pragma unroll 1
+        for(int lane=threadIdx.x%T;lane<N/2;lane+=T) {
+            int j=lane&(h-1), i=2*lane-j;
+            F a=x[i], b=x[i+h];
+            butterfly<Inverse>(a,b,tw[h+j]);
+            x[i]=a; x[i+h]=b;
+        }
+        sync_team<T>();
     }
 }
-template<int N>
-DEVICE void halve(const F *cur, F *next, const F *spectra, const F *tw, int h) {
-    // DFT(child) = scaled even product - DFT(twist * IDFT(odd product)).
-    for(int i=threadIdx.x;i<N;i+=blockDim.x) {
-        int j=i&(h-1), base=i&-int(2*h);
-        next[i]=mul(cur[base+h+j],spectra[2*((i^h)-j)+h+j]);
-    }
-    __syncthreads();
-    transform<N,true>(next,tw+2*N,h);
-    for(int i=threadIdx.x;i<N;i+=blockDim.x)
-        next[i]=mul(next[i],tw[2*N+h+(i&(h-1))]);
-    __syncthreads();
-    transform<N,false>(next,tw,h);
-    for(int i=threadIdx.x;i<N;i+=blockDim.x) {
-        int j=i&(h-1), base=i&-int(2*h);
-        next[i]=sub(mul(cur[base+j],spectra[2*((i^h)-j)+j]),next[i]);
-    }
-    __syncthreads();
-}
+
 template<int N,int T>
-DEVICE void unfold(F *cur,F *scratch,const F *cache,const F *itw) {
-    // Each size-32 parent needs both full inverse transforms. Keep the
-    // first high half in registers while using scratch for its sibling.
-    F left[N/(2*T)];
+DEVICE void halve(F *x, const F *spectra, const F *tw, int h) {
+    // Each lane owns both siblings. Save only the parent even value
+    // across the two transforms, then subtract the twisted odd products.
+    F even[N/(2*T)];
+    int lane=threadIdx.x%T;
     #pragma unroll
-    for(int side=0;side<2;side++) {
-        for(int i=threadIdx.x;i<N;i+=T)
-            scratch[i]=mul(cur[i],cache[2*(i&-32)+(1-side)*32+(i&31)]);
-        __syncthreads();
-        transform<N,true>(scratch,itw,32);
-        #pragma unroll
-        for(int k=0;k<N/(2*T);k++) {
-            int i=threadIdx.x+k*T, j=2*i-(i&15);
-            if(!side) left[k]=scratch[j+16];
-            else { cur[j]=left[k]; cur[j+16]=scratch[j+16]; }
-        }
-        __syncthreads();
+    for(int k=0;k<N/(2*T);k++) {
+        int t=lane+k*T, j=t&(h-1), i=2*t-j, s=4*(t-j)+j;
+        even[k]=x[i];
+        F odd=x[i+h];
+        x[i]=mul(odd,spectra[s+3*h]);
+        x[i+h]=mul(odd,spectra[s+h]);
     }
+    sync_team<T>();
+    transform<N,T,true>(x,tw+2*N,h);
+    #pragma unroll
+    for(int i=lane;i<N;i+=T) x[i]=mul(x[i],tw[2*N+h+(i&(h-1))]);
+    sync_team<T>();
+    transform<N,T,false>(x,tw,h);
+    #pragma unroll
+    for(int k=0;k<N/(2*T);k++) {
+        int t=lane+k*T, j=t&(h-1), i=2*t-j, s=4*(t-j)+j;
+        x[i]=sub(mul(even[k],spectra[s+2*h]),x[i]);
+        x[i+h]=sub(mul(even[k],spectra[s]),x[i+h]);
+    }
+    sync_team<T>();
 }
-template<int N,int H>
-DEVICE void direct_level(const F *cur,F *next,const F *nodes) {
-    for(int i=threadIdx.x;i<N;i+=blockDim.x) {
-        int j=i&(H-1), base=i&-int(2*H);
-        F v=cur[base+j];
-        #pragma unroll
-        for(int k=0;k<H;k++)
-            v=add(v,mul(cur[base+j+H-k],nodes[(i^H)-j+k]));
-        next[i]=v;
+
+// Each half warp computes the high half of a different sibling's IDFT32.
+// The final DIT stage only needs the difference, never the low half.
+DEVICE F unfold(const F *x, const F *cache, const F *itw, int i) {
+    int j=i&15, base=i&-32, s=2*base+2*((i^16)&16)+j;
+    F a=mul(x[base+j],cache[s]), b=mul(x[base+16+j],cache[s+16]);
+    #pragma unroll
+    for(int h=1;h<16;h*=2) {
+        F w=itw[h+(j&(h-1))];
+        if(j&h) { a=mul(a,w); b=mul(b,w); }
+        F u=__shfl_xor_sync(~0u,a,h), v=__shfl_xor_sync(~0u,b,h);
+        a=(j&h) ? sub(u,a) : add(a,u);
+        b=(j&h) ? sub(v,b) : add(b,v);
     }
-    __syncthreads();
+    return sub(a,mul(b,itw[16+j]));
+}
+
+template<int H>
+DEVICE F direct_level(F x,const F *nodes,int i) {
+    int j=i&(H-1), base=(i&31)&-int(2*H);
+    F v=__shfl_sync(~0u,x,base+j);
+    #pragma unroll
+    for(int k=0;k<H;k++) {
+        F q=__shfl_sync(~0u,x,base+j+H-k);
+        v=add(v,mul(q,nodes[(i^H)-j+k]));
+    }
+    return v;
 }
 
 // Packed plan: points, monic coefficients (2,4,8), scaled spectra in
 // ascending level order starting at 16, then the mirrored 2N root.
 template<int N,int L,int T>
-DEVICE void mpe(const F *plans,const F *revs,const F *tw,F *out,F *shared) {
-    int poly=blockIdx.x, block=blockIdx.y;
+DEVICE void mpe(const F *plans,const F *revs,const F *tw,F *out,F *x) {
+    int lane=threadIdx.x%T, teams=blockDim.x/T;
+    int poly=blockIdx.x*teams+threadIdx.x/T, block=blockIdx.y;
     const F *points=plans+block*(4+2*(L-4)+2)*N;
     const F *cache=points+4*N, *root=cache+2*N*(L-4);
     const F *rev=revs+2*N*poly;
-    F *cur=shared, *tmp=shared+N;
-    // Top: reverse the twisted odd half before adding the mirrored even half.
-    for(int i=threadIdx.x;i<N;i+=T) tmp[i]=mul(root[N+i],rev[N+i]);
-    __syncthreads();
-    transform<N,true>(tmp,tw+2*N,N);
-    for(int i=threadIdx.x;i<N;i+=T) cur[N-1-i]=mul(tmp[i],tw[3*N+i]);
-    __syncthreads();
-    transform<N,false>(cur,tw,N);
-    for(int i=threadIdx.x;i<N;i+=T) cur[i]=add(cur[i],mul(root[i],rev[i]));
-    __syncthreads();
-    for(int c=L-1;c>4;c--) {
-        halve<N>(cur,tmp,cache+2*N*(c-4),tw,1<<c);
-        F *old=cur; cur=tmp; tmp=old;
+    for(int i=lane;i<N;i+=T) x[i]=mul(root[N+i],rev[N+i]);
+    sync_team<T>();
+    transform<N,T,true>(x,tw+2*N,N);
+    // Reverse and twist in disjoint pairs before adding the mirrored even half.
+    for(int i=lane;i<N/2;i+=T) {
+        int j=N-1-i;
+        F a=x[i], b=x[j];
+        x[i]=mul(b,tw[3*N+j]);
+        x[j]=mul(a,tw[3*N+i]);
     }
-    unfold<N,T>(cur,tmp,cache,tw+2*N);
-    direct_level<N,8>(cur,tmp,points+3*N);
-    direct_level<N,4>(tmp,cur,points+2*N);
-    direct_level<N,2>(cur,tmp,points+N);
-    out+=(block*gridDim.x+poly)*N;
-    for(int i=threadIdx.x;i<N;i+=T)
-        out[i]=sub(tmp[i&-2],mul(points[i^1],tmp[i|1]));
+    sync_team<T>();
+    transform<N,T,false>(x,tw,N);
+    for(int i=lane;i<N;i+=T) x[i]=add(x[i],mul(root[i],rev[i]));
+    sync_team<T>();
+    #pragma unroll 1
+    for(int c=L-1;c>4;c--)
+        halve<N,T>(x,cache+2*N*(c-4),tw,1<<c);
+
+    out+=(block*gridDim.x*teams+poly)*N;
+    #pragma unroll 1
+    for(int i=lane;i<N;i+=T) {
+        F v=unfold(x,cache,tw+2*N,i);
+        v=direct_level<8>(v,points+3*N,i);
+        v=direct_level<4>(v,points+2*N,i);
+        v=direct_level<2>(v,points+N,i);
+        F a=__shfl_sync(~0u,v,i&30), b=__shfl_sync(~0u,v,(i&31)|1);
+        out[i]=sub(a,mul(points[i^1],b));
+    }
 }
-extern "C" __global__ void tree4096(const F *plans,const F *rev,const F *tw,F *out) {
-    extern __shared__ F tiles[];
-    mpe<4096,12,256>(plans,rev,tw,out,tiles);
+extern "C" __global__ void __launch_bounds__(512,2)
+tree4096(const F *plans,const F *rev,const F *tw,F *out) {
+    __shared__ F tile[4096];
+    mpe<4096,12,512>(plans,rev,tw,out,tile);
 }
 extern "C" __global__ void tree128(const F *plans,const F *rev,const F *tw,F *out) {
-    __shared__ F tiles[256];
-    mpe<128,7,64>(plans,rev,tw,out,tiles);
+    __shared__ F tiles[4][128];
+    mpe<128,7,32>(plans,rev,tw,out,tiles[threadIdx.x/32]);
 }
 extern "C" __global__ void horner128(const F *plans,const F *polys,F *out) {
     // One warp per polynomial, four independent dependency chains per lane.

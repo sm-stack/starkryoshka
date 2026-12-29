@@ -11,7 +11,9 @@ constexpr F EPS = 0xffffffffULL;
 DEVICE F canonical(F x) { return x >= P ? x - P : x; }
 DEVICE F add(F a, F b) {
     F s = a + b;
-    return s < a ? s + EPS : canonical(s);
+    // ptxas 12.8.93 on sm_120 merged separate +EPS and -P corrections
+    // under the carry predicate alone, breaking e.g. 1 + (P-1).
+    return s + ((s < a || s >= P) ? EPS : 0);
 }
 DEVICE F sub(F a, F b) { return a - b - (a < b ? EPS : 0); }
 DEVICE F reduce128(F lo, F hi) {
@@ -19,7 +21,9 @@ DEVICE F reduce128(F lo, F hi) {
     F a = sub(lo, hi >> 32);
     F b = (hi & EPS) * EPS;
     F s = a + b;
-    return canonical(s + (s < a ? EPS : 0));
+    // Even for noncanonical a, a+b <= (2^64-1) + EPS^2 = 2P-2.
+    // One correction suffices. Keep the single add as above.
+    return s + ((s < a || s >= P) ? EPS : 0);
 }
 DEVICE F mul(F a, F b) { return reduce128(a * b, __umul64hi(a,b)); }
 
@@ -45,11 +49,14 @@ DEVICE Ef add(Ef x, Ef y) { return {add(x.a,y.a), add(x.b,y.b), add(x.c,y.c)}; }
 DEVICE Ef sub(Ef x, Ef y) { return {sub(x.a,y.a), sub(x.b,y.b), sub(x.c,y.c)}; }
 DEVICE Ef mul(Ef x, Ef y) {
     F a=mul(x.a,y.a), b=mul(x.b,y.b), c=mul(x.c,y.c);
-    F ab=sub(mul(add(x.a,x.b),add(y.a,y.b)),add(a,b));
-    F ac=sub(mul(add(x.a,x.c),add(y.a,y.c)),add(a,c));
-    F bc=sub(mul(add(x.b,x.c),add(y.b,y.c)),add(b,c));
-    // u^3 = 1 + u, u^4 = u + u^2.
-    return {add(a,bc), add(ab,add(bc,c)), add(ac,add(b,c))};
+    // Difference products give ab = a+b - (x.a*y.b + x.b*y.a),
+    // and similarly for ac, bc. Share the diagonal sums after folding
+    // u^3 = 1+u and u^4 = u+u^2. No wide accumulators or extra products.
+    F ab=mul(sub(x.a,x.b),sub(y.a,y.b));
+    F ac=mul(sub(x.a,x.c),sub(y.a,y.c));
+    F bc=mul(sub(x.b,x.c),sub(y.b,y.c));
+    F t=add(b,c), v=add(a,t), lo=sub(v,bc);
+    return {lo, add(lo,sub(t,ab)), add(v,sub(c,ac))};
 }
 
 DEVICE unsigned tid() { return blockIdx.x * blockDim.x + threadIdx.x; }
