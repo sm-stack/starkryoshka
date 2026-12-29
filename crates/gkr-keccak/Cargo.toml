@@ -1,0 +1,23 @@
+[package]
+name = "starkryoshka-gkr-keccak"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+prover = ["starkryoshka-leanpcs/prover", "dep:getrandom", "dep:rand_chacha", "dep:rayon"]
+
+[dependencies]
+starkryoshka-leanpcs = { path = "../leanpcs", features = ["shake"] }
+starkryoshka-leanvm-verifier = { workspace = true, features = ["leanpcs"] }
+rand_chacha = { version = "0.9", optional = true }
+getrandom = { version = "0.3.4", optional = true }
+rayon = { version = "1.12", optional = true }
+
+[dev-dependencies]
+tiny-keccak.workspace = true
+
+[lints]
+workspace = true
