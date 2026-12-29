@@ -62,11 +62,12 @@ extern "C" __global__ void keccak_f(const F *in, F *out) {
 
 // Absorb a big-endian field payload starting at byte 26. The rate is 17
 // little-endian lanes. Carry two payload bytes across each rate boundary.
-template<int Words> DEVICE void leaf04(const F *payload, F *out, F first) {
+template<int Words, int Stride=1> DEVICE void leaf04(const F *payload, F *out, F first) {
     F idx=bswap(first+tid());
     F a[25]={0x300000004ULL,0x80000000001ULL|(F(Words==96)<<8)|(idx<<48),
              idx>>16,Words/32};
-    payload+=tid()*Words;
+    // MPE tiles store a block of Stride points per polynomial.
+    payload+=(tid()/Stride)*Words*Stride+tid()%Stride;
     constexpr int blocks=(26+8*Words)/136+1;
     F tail=0;
     #pragma unroll
@@ -75,7 +76,7 @@ template<int Words> DEVICE void leaf04(const F *payload, F *out, F first) {
         for(int j=0;j<17;j++) {
             int i=k*17+j-3;
             if(i>=0 && i<=Words) {
-                F x=i<Words?bswap(payload[i]):1;
+                F x=i<Words?bswap(payload[i*Stride]):1;
                 a[j]^=tail|(x<<16);
                 tail=x>>48;
             }
@@ -88,6 +89,9 @@ template<int Words> DEVICE void leaf04(const F *payload, F *out, F first) {
 }
 extern "C" __global__ void leaf3(const F *in,F *out,F first) { leaf04<32>(in,out,first); }
 extern "C" __global__ void leaf6(const F *in,F *out,F first) { leaf04<96>(in,out,first); }
+
+extern "C" __global__ void indexed_d0(const F *in,F *out,F first) { leaf04<32,4096>(in,out,first); }
+extern "C" __global__ void indexed_d1(const F *in,F *out,F first) { leaf04<96,128>(in,out,first); }
 
 // The two raw digests start at offsets 22 and 58, with BE32 lengths.
 extern "C" __global__ void node05(const F *in,F *out,unsigned tree,unsigned depth) {

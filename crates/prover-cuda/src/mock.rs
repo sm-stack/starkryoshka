@@ -1,0 +1,308 @@
+//! Run the actual process-wide dispatch twice, first unregistered and then
+//! with independent dense CPU commitments. No driver or toolkit is loaded.
+use crate::{Result, reference::input};
+use starkryoshka_beep::{self as beep, accelerator as b};
+use starkryoshka_field::{Ef, Element, Fp};
+use starkryoshka_merkle::{
+    MerkleTree, hash_field_leaf,
+    quaternary::{self, Poseidon2Merkle4},
+};
+use starkryoshka_transcript::{
+    Domain, Hasher, Keccak256Hasher as K, Transcript, TranscriptError,
+    grinding::{GRINDER, Grinder},
+    poseidon2::{Digest, StageATranscript, encode},
+    protocol::Coins,
+};
+use starkryoshka_whir::{self as whir, accelerator as w};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+struct CpuMock;
+static CALLS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+
+impl Grinder for CpuMock {
+    fn stage_a(
+        &self,
+        capacity: Digest,
+        bits: u32,
+    ) -> std::result::Result<Option<u64>, TranscriptError> {
+        CALLS[0].fetch_add(1, Relaxed);
+        if bits == 63 {
+            return Ok(Some(starkryoshka_field::MODULUS));
+        }
+        Ok((0..starkryoshka_field::MODULUS).find(|&n| {
+            StageATranscript::new(capacity)
+                .verify_grinding(0, bits, n)
+                .is_ok()
+        }))
+    }
+    fn keccak(
+        &self,
+        state: &[u8; 32],
+        round: u32,
+        bits: u32,
+        first: u64,
+    ) -> std::result::Result<Option<u64>, TranscriptError> {
+        CALLS[1].fetch_add(1, Relaxed);
+        if bits == 256 {
+            return Ok(Some(first));
+        }
+        for n in first..=u64::MAX {
+            let hash = K::hash(
+                Domain::Grind,
+                &[state, &round.to_be_bytes(), &n.to_be_bytes()],
+            )?;
+            if (0..bits).all(|i| hash[i as usize / 8] & (128 >> (i % 8)) == 0) {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    }
+}
+
+struct Dense {
+    tree: Poseidon2Merkle4,
+    rows: Vec<Vec<Fp>>,
+}
+impl Dense {
+    fn build<T: starkryoshka_field::Coefficient + Element>(
+        table: &[T],
+        log: u32,
+    ) -> std::result::Result<Self, whir::Error> {
+        let mut code = table.to_vec();
+        code.resize(1 << log, T::default());
+        starkryoshka_field::coset_ntt_in_place(&mut code, Fp::COSET_SHIFT).unwrap();
+        let count = code.len() / 16;
+        let mut rows = Vec::new();
+        let mut leaves = Vec::new();
+        for j in 0..count {
+            let row: Vec<_> = code[j..].iter().step_by(count).copied().collect();
+            leaves.push(quaternary::leaf(j as u64, &row)?);
+            rows.push(
+                row.iter()
+                    .flat_map(Element::coefficients)
+                    .copied()
+                    .collect(),
+            );
+        }
+        Ok(Self {
+            tree: Poseidon2Merkle4::build(leaves)?,
+            rows,
+        })
+    }
+}
+impl w::Resident for Dense {
+    fn root(&self) -> Digest {
+        self.tree.root()
+    }
+    fn open(&self, ids: &[u64]) -> std::result::Result<(Vec<Fp>, Vec<Digest>), whir::Error> {
+        Ok((
+            ids.iter()
+                .flat_map(|&i| self.rows[i as usize].iter().copied())
+                .collect(),
+            self.tree.open(ids)?,
+        ))
+    }
+}
+impl w::Accelerator for CpuMock {
+    fn commit(
+        &self,
+        table: w::Table<'_>,
+        log: u32,
+    ) -> std::result::Result<Option<Arc<dyn w::Resident>>, whir::Error> {
+        let tree = match table {
+            w::Table::Base(t) => {
+                CALLS[2].fetch_add(1, Relaxed);
+                Dense::build(t, log)?
+            }
+            w::Table::Extension(t) => {
+                CALLS[3].fetch_add(1, Relaxed);
+                Dense::build(t, log)?
+            }
+        };
+        Ok(Some(Arc::new(tree)))
+    }
+    fn fold(&self, t: &[Ef], x: Ef) -> std::result::Result<Option<Vec<Ef>>, whir::Error> {
+        CALLS[4].fetch_add(1, Relaxed);
+        Ok(Some(
+            t.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| v[0] + (v[1] - v[0]) * x)
+                .collect(),
+        ))
+    }
+    fn messages(&self, t: &[Ef], w: &[Ef]) -> std::result::Result<Option<[Ef; 2]>, whir::Error> {
+        CALLS[5].fetch_add(1, Relaxed);
+        Ok(Some([Ef::ZERO, Ef::from_u64(2)].map(|x| {
+            t.as_chunks::<2>()
+                .0
+                .iter()
+                .zip(w.as_chunks::<2>().0.iter())
+                .map(|(a, b)| (a[0] + (a[1] - a[0]) * x) * (b[0] + (b[1] - b[0]) * x))
+                .sum()
+        })))
+    }
+}
+struct Binary(MerkleTree<K>);
+impl b::Resident<[u8; 32]> for Binary {
+    fn root(&self) -> [u8; 32] {
+        self.0.root()
+    }
+    fn open(&self, ids: &[u64]) -> std::result::Result<Vec<[u8; 32]>, beep::Error> {
+        Ok(self.0.open_multi(ids)?)
+    }
+}
+impl b::Encoder for CpuMock {
+    fn keccak(
+        &self,
+        r: u8,
+        log: u32,
+        polys: &[Vec<Fp>],
+    ) -> std::result::Result<Option<Box<dyn b::Resident<[u8; 32]>>>, beep::Error> {
+        CALLS[6].fetch_add(1, Relaxed);
+        let leaves = beep::encode(r, log, polys, |first, values, out| {
+            for (i, d) in out.iter_mut().enumerate() {
+                let row: Vec<_> = values.iter().map(|v| v[i]).collect();
+                *d = hash_field_leaf::<K, Fp>(r, first + i as u64, &row)?;
+            }
+            Ok(())
+        })?;
+        Ok(Some(Box::new(Binary(MerkleTree::from_leaf_digests(
+            r, &leaves,
+        )?))))
+    }
+    fn recursive(
+        &self,
+        _: u8,
+        _: &[Vec<Fp>],
+    ) -> std::result::Result<Option<Box<dyn b::Resident<Digest>>>, beep::Error> {
+        Ok(None)
+    }
+}
+
+fn proofs() -> Result<Vec<u8>> {
+    let mut t = Transcript::<K>::init(0, 0, [7; 32], [0; 32], b"mock")?;
+    let mut bytes = t.grind_from(3, 8, 97)?.to_be_bytes().to_vec();
+    bytes.extend(t.state());
+    let mut stage = StageATranscript::new([Fp::ONE; 4]);
+    bytes.extend(stage.grind(0, 9)?.to_be_bytes());
+    bytes.extend(stage.challenge_field(b"after", 1)?.to_be_bytes());
+    let params = whir::WhirParams {
+        log_degree: 14,
+        folding_factors: &[4, 4],
+        domain_shrink: &[2, 1],
+        num_queries: &[12, 8],
+        grinding_bits_queries: &[5, 4],
+        num_ood_samples: &[1],
+        ..whir::DUAL_N22
+    };
+    let setup = Arc::new(input(1 << 14));
+    let shared = whir::SharedSetup::new(params, setup.clone(), true)?;
+    let weights: Vec<_> = (0..1 << 14).map(|i| Ef::from_u64(i + 1)).collect();
+    let dot = |v: &[Fp]| -> Ef { weights.iter().zip(v).map(|(&w, &x)| w * x).sum() };
+    for witness in [input(1 << 14), vec![Fp::ZERO; 1 << 14]] {
+        let pair = shared.staged().attach_stage_a(&witness)?;
+        let (a, b) = pair.roots();
+        bytes.extend(encode(a));
+        bytes.extend(encode(b));
+        let term = whir::Tensor {
+            rows: weights.clone(),
+            cols: vec![Ef::ONE],
+        };
+        bytes.extend(
+            pair.prove_direct_dual(
+                [Fp::TWO; 4],
+                &[term],
+                witness[0].into(),
+                setup[0].into(),
+                dot(&witness),
+                dot(&setup),
+            )?
+            .encode(),
+        );
+    }
+    let params = beep::Params {
+        domain_log: [13, 8],
+        ..beep::Params::TEST
+    };
+    let table = input(beep::SIZE);
+    let weights = vec![Ef::ONE; table.len()];
+    let c = beep::Committed::<K>::new(params, &table)?;
+    t.absorb_digest(b"root", 0, &c.root())?;
+    bytes.extend(c.root());
+    let (deep, raw) = c.deep(&mut t)?;
+    bytes.extend(raw);
+    bytes.extend(c.open(
+        &mut t,
+        &deep,
+        &weights,
+        table.into_iter().map(Ef::from_base).sum(),
+    )?);
+    Ok(bytes)
+}
+
+#[test]
+fn registered_prover_matches_unregistered_bytes() -> Result<()> {
+    let expected = proofs()?;
+    assert!(GRINDER.set(Box::new(CpuMock)).is_ok());
+    assert!(w::ACCELERATOR.set(Box::new(CpuMock)).is_ok());
+    assert!(b::ENCODER.set(Box::new(CpuMock)).is_ok());
+    let actual = proofs()?;
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual.iter().zip(expected).position(|(&a, b)| a != b), None);
+    assert!(CALLS.iter().all(|n| n.load(Relaxed) > 0));
+    assert_eq!(CALLS[6].load(Relaxed), 2);
+    // Invalid accelerator results cannot advance either transcript.
+    let mut stage = StageATranscript::new([Fp::ONE; 4]);
+    assert_eq!(stage.grind(0, 63), Err(TranscriptError::InvalidNonce));
+    assert_eq!(stage.state(), [Fp::ONE; 4]);
+    let mut t = Transcript::<K>::init(0, 0, [7; 32], [0; 32], b"mock")?;
+    let before = t.state();
+    assert_eq!(t.grind(3, 256), Err(TranscriptError::InvalidNonce));
+    assert_eq!(t.state(), before);
+    Ok(())
+}
+
+// Run separately from the CpuMock registration in a fresh test process.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a compiled CUBIN and an NVIDIA device"]
+fn cuda_resident_openings() -> Result<()> {
+    use w::Accelerator;
+    crate::install()?;
+    let device = w::ACCELERATOR.get().unwrap();
+    let ids = [0, 1, 3, 4, 9, 511, 4096, 16383];
+    for a in [10, 12, 14, 16] {
+        let base = input(1 << a);
+        let ext = crate::reference::extensions(&crate::reference::lanes(&input(3 << a)));
+        for extension in [false, true] {
+            let table = || {
+                if extension {
+                    w::Table::Extension(&ext)
+                } else {
+                    w::Table::Base(&base)
+                }
+            };
+            let cpu = CpuMock.commit(table(), 18)?.unwrap();
+            let gpu = device.commit(table(), 18)?.ok_or("CUDA declined WHIR")?;
+            assert_eq!(cpu.root(), gpu.root());
+            assert_eq!(cpu.open(&ids)?, gpu.open(&ids)?);
+        }
+        if a > 12 {
+            let coin = ext[43];
+            assert_eq!(CpuMock.fold(&ext, coin)?, device.fold(&ext, coin)?);
+            assert_eq!(CpuMock.messages(&ext, &ext)?, device.messages(&ext, &ext)?);
+        }
+    }
+    let grinder = GRINDER.get().unwrap();
+    let seed = [Fp::TWO; 4];
+    assert_eq!(grinder.stage_a(seed, 17)?, CpuMock.stage_a(seed, 17)?);
+    assert_eq!(
+        grinder.keccak(&[3; 32], 7, 17, 55)?,
+        CpuMock.keccak(&[3; 32], 7, 17, 55)?
+    );
+    Ok(())
+}

@@ -76,7 +76,7 @@ fn parity(name: &str, got: &[u64], expected: &[u64]) -> Result<()> {
 }
 
 impl Gpu {
-    fn new() -> Result<Self> {
+    fn new(benchmark: bool) -> Result<Self> {
         let ctx = CudaContext::new(0)?;
         let (major, minor) = ctx.compute_capability()?;
         let arch = format!("sm_{major}{minor}");
@@ -84,6 +84,15 @@ impl Gpu {
         let module = ctx.load_module(Ptx::from_file(file))?;
         let mut kernels = HashMap::new();
         for name in [
+            "scale_cosets",
+            "dif_pair",
+            "whir_base",
+            "whir_extension",
+            "open_rows",
+            "open_nodes",
+            "whir_messages",
+            "indexed_d0",
+            "indexed_d1",
             "empty",
             "touch",
             "check_touch",
@@ -137,7 +146,9 @@ impl Gpu {
             ctx.name()?,
             ctx.total_mem()? as f64 / 1073741824.
         );
-        println!("{meta}");
+        if benchmark {
+            println!("{meta}");
+        }
         Ok(Self {
             stream,
             kernels,
@@ -179,13 +190,15 @@ impl Gpu {
     }
 }
 
+mod engine;
+pub use engine::install;
 mod hash;
 mod io;
 mod polynomial;
 mod zerocheck;
 
 pub fn run() -> Result<()> {
-    let gpu = Gpu::new()?;
+    let gpu = Gpu::new(true)?;
     eprintln!(
         "{:<32} {:>10} {:>10} {:>12} unit",
         "benchmark", "GPU ms", "wall ms", "rate"

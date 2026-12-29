@@ -221,6 +221,25 @@ impl Gpu {
                 30,
                 || launch!(self, kernel, grid(N), &src, &mut out, &first),
             )?;
+            // Check the production MPE layout against the same indexed leaves.
+            let (indexed, stride) = if tree == 0 {
+                ("indexed_d0", 4096)
+            } else {
+                ("indexed_d1", 128)
+            };
+            let mut transposed = vec![0u64; w * N as usize];
+            for (i, word) in transposed.iter_mut().enumerate() {
+                let point = (i / (w * stride)) * stride + i % stride;
+                *word = data[point * w + (i / stride) % w].as_u64();
+            }
+            let values = self.stream.clone_htod(&transposed)?;
+            self.stream.memset_zeros(&mut out)?;
+            launch!(self, indexed, grid(N), &values, &mut out, &first)?;
+            parity(
+                indexed,
+                &self.read(&out, 0..4 * N as usize)?,
+                &words(digests.as_flattened()),
+            )?;
             let depth = 20u32;
             let mut parents = Vec::new();
             for [a, b] in digests.as_chunks::<2>().0 {

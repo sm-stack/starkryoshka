@@ -56,9 +56,31 @@ pub fn grind_frame(state: &[u8; 32], round: u32) -> Vec<u64> {
     words(&data)
 }
 
-pub fn powers(log: u32) -> Result<(Vec<u64>, Vec<u64>)> {
+// Split i into low and high halves so shift^i costs one multiply and
+// the power table takes O(R sqrt(n)) words, even at the largest blowup.
+pub fn shifts(a: u32, b: u32) -> Result<Vec<u64>> {
+    let low = 1usize << (a / 2);
+    let high = (1usize << a) / low;
+    let rate = 1usize << (b - a);
+    let mut out = Vec::with_capacity((low + high) * rate);
+    let w = Fp::two_adic_root_of_unity(b)?;
+    let mut shift = Fp::COSET_SHIFT;
+    for _ in 0..rate {
+        for (length, base) in [(low, shift), (high, shift.pow(low as u64))] {
+            let mut x = Fp::ONE;
+            for _ in 0..length {
+                out.push(x.as_u64());
+                x *= base;
+            }
+        }
+        shift *= w;
+    }
+    Ok(out)
+}
+
+pub fn twiddles(log: u32) -> Result<Vec<u64>> {
     let n = 1usize << log;
-    let w = Fp::two_adic_root_of_unity(log + 6)?;
+
     let mut tw = vec![1; n];
     for k in 1..=log {
         let step = Fp::two_adic_root_of_unity(k)?;
@@ -68,6 +90,13 @@ pub fn powers(log: u32) -> Result<(Vec<u64>, Vec<u64>)> {
             v *= step;
         }
     }
+    Ok(tw)
+}
+
+pub fn powers(log: u32) -> Result<(Vec<u64>, Vec<u64>)> {
+    let n = 1usize << log;
+    let w = Fp::two_adic_root_of_unity(log + 6)?;
+    let tw = twiddles(log)?;
     let mut p = Vec::new();
     let mut shift = Fp::COSET_SHIFT;
     for _ in 0..64 {
@@ -337,6 +366,46 @@ mod tests {
                 .unwrap();
         assert_eq!(a[..4], words(&digest));
     }
+    #[test]
+    fn generic_cosets_match_domain_points() -> Result<()> {
+        use starkryoshka_rvm::Policy;
+        use starkryoshka_whir::{DUAL_N22, DUAL_N26};
+        let mut rates = std::collections::BTreeSet::new();
+        for schedule in [
+            DUAL_N26,
+            DUAL_N22,
+            Policy::BRIDGE_N22.schedule()?,
+            Policy::SHRINK_N20.schedule()?,
+        ] {
+            let mut a = schedule.log_degree;
+            let mut b = a + schedule.log_inv_rate;
+            for (&k, &shrink) in schedule.folding_factors.iter().zip(schedule.domain_shrink) {
+                assert_eq!(k, 4);
+                let rate = 1usize << (b - a);
+                rates.insert(rate);
+                let p = shifts(a, b)?;
+                let low = 1usize << (a / 2);
+                let pitch = low + ((1usize << a) / low);
+                let w = Fp::two_adic_root_of_unity(b)?;
+                for c in [0, 1, rate - 1] {
+                    let shift = Fp::COSET_SHIFT * w.pow(c as u64);
+                    for i in [0, 1, low - 1, low, (1usize << a) - 1] {
+                        let x = Fp::from_u64(p[c * pitch + i % low])
+                            * Fp::from_u64(p[c * pitch + low + i / low]);
+                        assert_eq!(x, shift.pow(i as u64));
+                    }
+                }
+                a -= u32::from(k);
+                b -= u32::from(shrink);
+            }
+        }
+        assert_eq!(
+            rates.into_iter().collect::<Vec<_>>(),
+            [4, 16, 64, 256, 1024, 4096]
+        );
+        Ok(())
+    }
+
     #[test]
     fn coset_packing() {
         let (tw, p) = powers(14).unwrap();

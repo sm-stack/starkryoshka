@@ -1,0 +1,197 @@
+//! One engine per process. Immutable commitments own their buffers and
+//! outlive the launch that built them, including shared registration trees.
+use super::*;
+use starkryoshka_beep::{self as beep, accelerator as encoding};
+use starkryoshka_transcript::{
+    TranscriptError,
+    grinding::{GRINDER, Grinder},
+    poseidon2::Digest,
+};
+use starkryoshka_whir::{
+    self as whir,
+    accelerator::{ACCELERATOR, Accelerator, Resident, Table},
+};
+use std::sync::Mutex;
+
+mod beep_tree;
+mod oracle;
+
+struct Engine {
+    gpu: Arc<Gpu>,
+    plans: [beep_tree::Plan; 2],
+    arena: Mutex<[Buf; 2]>,
+    consumer: Arc<CudaStream>,
+}
+
+#[derive(Clone)]
+struct Provider(Arc<Engine>);
+
+pub fn install() -> Result<()> {
+    if GRINDER.get().is_some() || ACCELERATOR.get().is_some() || encoding::ENCODER.get().is_some() {
+        return Err("prover provider already installed".into());
+    }
+    let gpu = Arc::new(Gpu::new(false)?);
+    let s = &gpu.stream;
+    let consumer = s.fork()?;
+    let plans = [beep_tree::Plan::new(s, 0)?, beep_tree::Plan::new(s, 1)?];
+    let arena = Mutex::new([s.alloc_zeros(1 << 24)?, s.alloc_zeros(1 << 24)?]);
+    s.synchronize()?;
+    let provider = Provider(Arc::new(Engine {
+        gpu,
+        plans,
+        arena,
+        consumer,
+    }));
+    GRINDER
+        .set(Box::new(provider.clone()))
+        .map_err(|_| "grinder already installed")?;
+    ACCELERATOR
+        .set(Box::new(provider.clone()))
+        .map_err(|_| "WHIR already installed")?;
+    encoding::ENCODER
+        .set(Box::new(provider))
+        .map_err(|_| "BEEP already installed")?;
+    Ok(())
+}
+
+fn failure<E>(error: Box<dyn std::error::Error>, code: E) -> E {
+    eprintln!("CUDA prover error: {error}");
+    code
+}
+
+impl Grinder for Provider {
+    fn stage_a(
+        &self,
+        capacity: Digest,
+        bits: u32,
+    ) -> std::result::Result<Option<u64>, TranscriptError> {
+        self.0
+            .gpu
+            .search(&lanes(&capacity), bits, 0, starkryoshka_field::MODULUS)
+            .map_err(|e| failure(e, TranscriptError::InvalidNonce))
+    }
+    fn keccak(
+        &self,
+        state: &[u8; 32],
+        round: u32,
+        bits: u32,
+        first: u64,
+    ) -> std::result::Result<Option<u64>, TranscriptError> {
+        self.0
+            .gpu
+            .search(&grind_frame(state, round), bits, first, u64::MAX)
+            .map_err(|e| failure(e, TranscriptError::InvalidNonce))
+    }
+}
+
+impl Gpu {
+    fn search(&self, seed: &[u64], bits: u32, mut start: u64, end: u64) -> Result<Option<u64>> {
+        const WINDOW: u64 = 1 << 18;
+        let input = self.stream.clone_htod(seed)?;
+        let mut best = self.stream.clone_htod(&[u64::MAX])?;
+        while end.saturating_sub(start) >= WINDOW {
+            if seed.len() == 4 {
+                launch!(
+                    self,
+                    "grind_stage_a",
+                    grid(WINDOW as u32),
+                    &input,
+                    &self.keys,
+                    &mut best,
+                    &start,
+                    &bits
+                )?;
+            } else {
+                launch!(
+                    self,
+                    "grind_keccak",
+                    grid(WINDOW as u32),
+                    &input,
+                    &mut best,
+                    &start,
+                    &bits
+                )?;
+            }
+            let hit = self.read(&best, 0..1)?[0];
+            if hit != u64::MAX {
+                return Ok(Some(hit));
+            }
+            start += WINDOW;
+        }
+        // Scalar search handles the partial tail and the u64::MAX sentinel.
+        Ok(None)
+    }
+}
+
+struct Tree {
+    gpu: Arc<Gpu>,
+    nodes: Buf,
+    leaves: u64,
+    arity: u64,
+    root: [u64; 4],
+}
+
+impl Tree {
+    fn new(gpu: Arc<Gpu>, mut nodes: Buf, leaves: u32, binary: Option<u8>) -> Result<Self> {
+        let arity = if let Some(round) = binary {
+            let mut src = 0usize;
+            for depth in (0..leaves.ilog2()).rev() {
+                let count = 1u32 << depth;
+                let dst = src + 8 * count as usize;
+                let (children, mut parents) = nodes.split_at_mut(dst);
+                // node05 has no bounds check. Tail levels use exact blocks.
+                let cfg = LaunchConfig {
+                    grid_dim: (count.div_ceil(256), 1, 1),
+                    block_dim: (count.min(256), 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                launch!(
+                    gpu,
+                    "node05",
+                    cfg,
+                    &children.slice(src..),
+                    &mut parents,
+                    &u32::from(round),
+                    &depth
+                )?;
+                src = dst;
+            }
+            2
+        } else {
+            gpu.tree(&mut nodes, leaves)?;
+            4
+        };
+        let root = gpu
+            .read(&nodes, nodes.len() - 4..nodes.len())?
+            .try_into()
+            .unwrap();
+        Ok(Self {
+            gpu,
+            nodes,
+            leaves: leaves.into(),
+            arity,
+            root,
+        })
+    }
+
+    fn siblings(&self, ids: &[u64]) -> Result<Vec<[u64; 4]>> {
+        let offsets = crate::paths::offsets(self.leaves, self.arity, ids)?;
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let words = u32::try_from(offsets.len() * 4)?;
+        let stream = &self.gpu.stream;
+        let indices = stream.clone_htod(&offsets)?;
+        let mut out = stream.alloc_zeros(words as usize)?;
+        launch!(
+            self.gpu,
+            "open_nodes",
+            grid(words),
+            &self.nodes,
+            &indices,
+            &mut out,
+            &words
+        )?;
+        Ok(stream.clone_dtoh(&out)?.as_chunks::<4>().0.to_vec())
+    }
+}

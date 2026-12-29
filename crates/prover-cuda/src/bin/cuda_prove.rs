@@ -1,0 +1,312 @@
+//! Fresh proofs only. Fixtures are comparison inputs, never stage inputs.
+use serde_json::{Value, json};
+use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_leanvm_verifier::{AggregateProof, opening, vectors};
+use starkryoshka_rvm::{
+    self as rvm, Key, Policy,
+    leanvm::{CaseA, Execution},
+    proof::late::{self, Prover},
+    recursion::{ProofReader, complete, late::bridge, shrink, shrink_key},
+};
+use starkryoshka_sp1_verifier::{self as sp1, Shrink};
+use starkryoshka_stage_b_core_pcs::vmless;
+use starkryoshka_transcript::poseidon2::encode;
+use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
+use std::{process::ExitCode, time::Instant};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const USAGE: &str = "usage: cuda-prove --route zisk|sp1|case_a|all";
+const ROM: [u64; 4] = [
+    7_446_428_795_450_488_681,
+    14_079_471_120_546_152_230,
+    10_336_116_091_114_721_665,
+    560_677_452_129_968_275,
+];
+
+struct Route {
+    name: &'static str,
+    registry: &'static str,
+    proofs: [Option<&'static [u8]>; 5],
+}
+
+macro_rules! fixture {
+    ($dir:literal,$file:literal) => {
+        Some(include_bytes!(concat!(
+            "../../../",
+            $dir,
+            "/fixtures/",
+            $file
+        )))
+    };
+}
+const ROUTES: [Route; 3] = [
+    Route {
+        name: "zisk",
+        registry: include_str!("../../../zisk-verifier/fixtures/zisk.json"),
+        proofs: [
+            fixture!("zisk-verifier", "zisk.n22"),
+            fixture!("zisk-verifier", "zisk.bridge.n22"),
+            fixture!("zisk-verifier", "zisk.n20"),
+            fixture!("zisk-verifier", "zisk.n19"),
+            fixture!("zisk-verifier", "zisk.bin"),
+        ],
+    },
+    Route {
+        name: "sp1",
+        registry: include_str!("../../../sp1-verifier/fixtures/sp1.json"),
+        proofs: [
+            fixture!("sp1-verifier", "sp1.n26"),
+            fixture!("sp1-verifier", "sp1.n22"),
+            fixture!("sp1-verifier", "sp1.n20"),
+            fixture!("sp1-verifier", "sp1.n19"),
+            fixture!("sp1-verifier", "sp1.bin"),
+        ],
+    },
+    Route {
+        name: "case_a",
+        registry: include_str!("../../../stage-b-core-pcs/fixtures/case_a.json"),
+        proofs: [
+            fixture!("stage-b-core-pcs", "case_a.n26"),
+            fixture!("stage-b-core-pcs", "case_a.n22"),
+            fixture!("stage-b-core-pcs", "case_a.n20"),
+            None,
+            fixture!("stage-b-core-pcs", "vmless/case_a.bin"),
+        ],
+    },
+];
+
+fn compare(name: &str, got: &[u8], expected: &[u8]) -> Result<()> {
+    if got != expected {
+        let i = got
+            .iter()
+            .zip(expected)
+            .position(|(x, y)| x != y)
+            .unwrap_or(got.len().min(expected.len()));
+        return Err(format!(
+            "{name} byte parity FAIL at offset {i}, lengths {} and {}",
+            got.len(),
+            expected.len()
+        )
+        .into());
+    }
+    Ok(())
+}
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.
+}
+
+struct Run<'a> {
+    route: &'a Route,
+    rows: &'a mut Vec<Value>,
+    start: Instant,
+}
+impl Run<'_> {
+    fn record(&mut self, stage: &str, proof: Option<&[u8]>, expected: Option<&[u8]>) -> Result<()> {
+        let elapsed = ms(self.start);
+        let status = match (proof, expected) {
+            (Some(got), Some(reference)) => {
+                compare(&format!("{} {stage}", self.route.name), got, reference)?;
+                "PASS"
+            }
+            (Some(_), None) => "verified",
+            _ => "-",
+        };
+        let size = proof.map_or(0, <[u8]>::len);
+        eprintln!(
+            "{:<9} {stage:<16} {elapsed:12.2} {size:9} {status}",
+            self.route.name
+        );
+        self.rows.push(json!({
+            "route":self.route.name, "stage":stage, "wall_ms":elapsed,
+            "bytes":size, "parity":status
+        }));
+        self.start = Instant::now();
+        Ok(())
+    }
+    fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
+        let first = if self.route.name == "zisk" {
+            "n22"
+        } else {
+            "n26"
+        };
+        self.record(
+            [first, "bridge n22", "n20", "n19", "n17"][i],
+            Some(bytes),
+            self.route.proofs[i],
+        )
+    }
+    fn prove(&mut self) -> Result<()> {
+        match self.route.name {
+            "zisk" => {
+                let exec = zisk::Execution::new(
+                    ROM,
+                    include_bytes!("../../../zisk-verifier/fixtures/poseidon2_leaf.bin"),
+                )?;
+                let key = exec.checked_registration()?;
+                let public = PublicInputs {
+                    zkvm_id: ZkVmId::Zisk,
+                    program_vkey: key.vk(&Vadcop)?,
+                    public_values_hash: exec.hash(),
+                };
+                self.record("registration", None, None)?;
+                let proof = late::prove(&Vadcop, &key, public, &exec)?;
+                drop(exec);
+                self.finish(&Vadcop, key, public, proof)
+            }
+            "sp1" => {
+                let (exec, tables) = sp1::Execution::prepare_proof(
+                    sp1::PROGRAM,
+                    include_bytes!("../../../sp1-verifier/fixtures/shrink.words"),
+                )?;
+                let (key, fixed) = sp1::Execution::registration_with_fixed(sp1::PROGRAM)?;
+                let public = PublicInputs {
+                    zkvm_id: ZkVmId::Sp1,
+                    program_vkey: key.vk(&Shrink)?,
+                    public_values_hash: exec.hash(),
+                };
+                self.record("prep + register", None, None)?;
+                let proof =
+                    late::prove_prepared(&Shrink, &key, public, &exec, Some(&fixed), tables)?;
+                drop(fixed);
+                self.finish(&Shrink, key, public, proof)
+            }
+            "case_a" => self.case_a(),
+            _ => Err(USAGE.into()),
+        }
+    }
+    fn case_a(&mut self) -> Result<()> {
+        let claims = vectors::claims().ok_or("guest claims")?;
+        let proof = AggregateProof::from_bytes(vectors::PROOF, 23).ok_or("aggregate proof")?;
+        let reduced = proof.reduce(vectors::GUEST_IV, &claims)?;
+        let (root, opening) = opening::prove(
+            &vectors::guest_words().ok_or("guest words")?,
+            vectors::GUEST_IV,
+            &reduced,
+        )?;
+        let mut guest = encode(root).to_vec();
+        guest.extend_from_slice(&opening);
+        self.record("guest", Some(&guest), Some(vectors::OPENING))?;
+        let exec = Execution::new(vectors::PROOF, &claims, *vectors::GUEST_IV, root, &opening)?;
+        let base = exec.base()?;
+        let fixed = late::FixedCommitment::new(&CaseA, base.columns[0].clone())?;
+        let key = late::Key {
+            bytecode: root,
+            iv: *vectors::GUEST_IV,
+            fixed: fixed.commitment(),
+        };
+        let public = PublicInputs {
+            zkvm_id: ZkVmId::LeanVm,
+            program_vkey: key.vk(&CaseA)?,
+            public_values_hash: exec.pvh,
+        };
+        let mut raw = encode(key.fixed.0).to_vec();
+        raw.extend(key.fixed.1.to_be_bytes());
+        raw.extend(public.program_vkey);
+        raw.extend(public.public_values_hash);
+        self.record(
+            "prep + key",
+            Some(&raw),
+            fixture!("stage-b-core-pcs", "case_a.key"),
+        )?;
+        let proof = late::prove_prepared(&CaseA, &key, public, &exec, Some(&fixed), (base, None))?;
+        drop((exec, fixed));
+        self.finish(&CaseA, key, public, proof)
+    }
+    fn finish(
+        &mut self,
+        air: &impl late::Air,
+        key: late::Key,
+        public: PublicInputs,
+        proof: Vec<u8>,
+    ) -> Result<()> {
+        self.proof(0, &proof)?;
+        let (statement, blank) = bridge(air, &key, public, None)?;
+        let trusted = complete(Policy::BRIDGE_N22, blank)?;
+        let bridge_key = Key {
+            policy: Policy::BRIDGE_N22,
+            layout: trusted.layout,
+            program: trusted.program_digest(),
+        };
+        drop(trusted);
+        let (bound, circuit) = bridge(air, &key, public, Some(&proof))?;
+        let machine = complete(Policy::BRIDGE_N22, circuit)?;
+        if bound != statement || machine.program_digest() != bridge_key.program {
+            return Err("bridge binding".into());
+        }
+        let proof = rvm::prove(&bridge_key, statement, &machine.trace())?;
+        rvm::verify(&bridge_key, statement, &proof)?;
+        drop(machine);
+        self.proof(1, &proof)?;
+
+        let key20 = shrink_key(Policy::SHRINK_N20, &bridge_key)?;
+        let (n20, circuit) = shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
+        let machine = complete(Policy::SHRINK_N20, circuit)?;
+        if machine.program_digest() != key20.program {
+            return Err("shrink binding".into());
+        }
+        let proof = rvm::prove(&key20, n20, &machine.trace())?;
+        rvm::verify(&key20, n20, &proof)?;
+        drop(machine);
+        self.proof(2, &proof)?;
+
+        let (outer, table) = rvm::fixed::materialize(key20.program, n20, &proof)?;
+        let pinned: Value = serde_json::from_str(self.route.registry)?;
+        let hex = |data: [u8; 32]| format!("0x{}", data.map(|b| format!("{b:02x}")).concat());
+        if outer.zkvm_id != public.zkvm_id
+            || pinned["v"] != hex(outer.program_vkey)
+            || pinned["pvh"] != hex(outer.public_values_hash)
+        {
+            return Err("outer statement differs from registered fixture".into());
+        }
+        let core = vmless::prove_core(outer, &table)?;
+        let checked = vmless::CheckedCore::new(outer, &core)?;
+        self.proof(3, &core)?;
+        let proof = checked.prove()?;
+        vmless::verify(outer, &proof)?;
+        self.proof(4, &proof)
+    }
+}
+
+fn run(rows: &mut Vec<Value>) -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let [flag, route] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    if flag != "--route" || !(route == "all" || ROUTES.iter().any(|r| r.name == route)) {
+        return Err(USAGE.into());
+    }
+    let start = Instant::now();
+    starkryoshka_prover_cuda::install()?;
+    let warmup = ms(start);
+    rows.push(json!({"stage":"initialization","wall_ms":warmup}));
+    eprintln!("CUDA and public spectra ready in {warmup:.2} ms");
+    eprintln!(
+        "{:<9} {:<16} {:>12} {:>9} parity",
+        "route", "stage", "wall ms", "bytes"
+    );
+    for r in &ROUTES {
+        if route == "all" || route == r.name {
+            Run {
+                route: r,
+                rows,
+                start: Instant::now(),
+            }
+            .prove()?;
+        }
+    }
+    Ok(())
+}
+fn main() -> ExitCode {
+    let mut rows = Vec::new();
+    let result = run(&mut rows);
+    let status = if result.is_ok() { "PASS" } else { "FAIL" };
+    let error = result.err().map(|e| e.to_string());
+    println!("{}", json!({"status":status,"stages":rows,"error":error}));
+    if let Some(e) = error {
+        eprintln!("cuda-prove FAIL: {e}");
+        ExitCode::FAILURE
+    } else {
+        eprintln!("cuda-prove PASS");
+        ExitCode::SUCCESS
+    }
+}

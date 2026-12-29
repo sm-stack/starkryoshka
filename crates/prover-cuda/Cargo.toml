@@ -8,11 +8,18 @@ publish = false
 name = "cuda-bench"
 path = "src/bin/cuda_bench.rs"
 
+[[bin]]
+name = "cuda-prove"
+path = "src/bin/cuda_prove.rs"
+
 [features]
 default = []
 cuda = ["dep:cudarc"]
 
 [dependencies]
+starkryoshka-adapter-common = { path = "../statement" }
+starkryoshka-zisk-verifier = { path = "../zisk-verifier", features = ["prover"] }
+starkryoshka-sp1-verifier = { path = "../sp1-verifier", features = ["prover"] }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"], optional = true }
 rayon = "1.12"
 serde_json = "1"

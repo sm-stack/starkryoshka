@@ -1,6 +1,8 @@
-//! Standalone CPU oracles and the opt-in NVIDIA benchmark runner.
+//! Standalone NVIDIA prover and benchmark runner.
 #[cfg(feature = "cuda")]
 mod driver;
+#[cfg(feature = "cuda")]
+pub use driver::install;
 #[cfg(any(feature = "cuda", test))]
 mod reference;
 
@@ -20,4 +22,15 @@ pub fn run() -> Result<()> {
 #[cfg(not(feature = "cuda"))]
 fn disabled_is_explicit() {
     assert!(run().unwrap_err().to_string().contains("CUDA disabled"));
+}
+
+#[cfg(any(feature = "cuda", test))]
+mod paths;
+
+#[cfg(test)]
+mod mock;
+
+#[cfg(not(feature = "cuda"))]
+pub fn install() -> Result<()> {
+    Err("CUDA disabled. Run make cuda-prove on a Linux NVIDIA host.".into())
 }

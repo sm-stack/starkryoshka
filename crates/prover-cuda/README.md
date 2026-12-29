@@ -1,12 +1,56 @@
-# NVIDIA prover microbenchmarks
+# NVIDIA prover and microbenchmarks
 
-This Cargo package is excluded from the Rust workspace. It reads the CPU
-prover implementations as references. No production prover or verifier
-links the benchmark. A driver, CUDA toolkit and GPU are unnecessary for
-`make cuda-check`. Running the binary without its feature exits with an
-explicit diagnostic.
+This standalone Cargo package is excluded from the Rust workspace. The
+prover registers safe, prover-only interfaces in transcript, WHIR and BEEP.
+The verifier graph has no driver dependency. `make cuda-check` needs no
+toolkit or GPU. The default CPU mock test compares fresh proofs before and
+after registration and checks scalar rejection of bad work nonces.
 
-## Linux run
+## End-to-end proving on Linux
+
+Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
+and a single visible GPU. Build and run from the repository root. For a
+5090, run the small device parity test before the full chains.
+
+```sh
+make cuda-kernels CUDA_ARCHS=120
+cargo test --locked --release --manifest-path crates/prover-cuda/Cargo.toml \
+  --features cuda --lib cuda_resident_openings -- --ignored
+make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
+```
+
+Choose `zisk`, `sp1`, `case_a` or `all`. To reuse the built binary and CUBIN
+without compiling again, run
+`crates/prover-cuda/target/release/cuda-prove --route zisk`.
+The program loads the CUBIN from this crate's target directory.
+It prints stage wall times to stderr and one JSON summary to stdout. An
+error or byte mismatch exits unsuccessfully. Times include verification
+and host work, with public spectra initialization shown separately. Proofs
+are generated in memory and compared to embedded fixtures. Every stage
+consumes the freshly generated predecessor. Case A also regenerates the
+guest opening and key. Its n19 core has no checked-in reference, so it
+is checked by `CheckedCore` and labeled `verified`. The three final proofs
+must match the pinned bytes and pass the same `vmless::verify` used by
+the standalone verifier under the registered public inputs.
+
+One context owns two streams, a 256 MiB BEEP scratch arena and the public
+D0 and D1 spectra (704 and 192 MiB). The host builds these spectra once
+and uploads them in batches. The four encodings reuse those allocations.
+MPE writes alternating buffers while the second stream hashes the preceding
+tile. Authentication levels remain on the device. The host recomputes only
+the handful of requested BEEP payloads.
+
+WHIR stores one bit-reversed DIF output plane per limb and retains the
+complete quaternary tree. The host gathers only queried rows and missing
+siblings, then uses the verifier's coset fold on those rows. Shared fixed
+commitments retain the same device handles. Zero witnesses need one digest
+per level. Large sumcheck folds and messages use CUDA with host transfers
+per operation. Folds and messages on tables of 4096 entries or fewer run
+on the CPU. The rest of the AIR, guest generation, OOD evaluation,
+transcript and serialization run on the host. The two grinders search ascending windows of 262144 candidates.
+Scalar verification alone advances the transcript.
+
+## Microbenchmarks on Linux
 
 Use a matching NVIDIA driver and CUDA 12.8 or newer development image
 with nvcc, nvidia-smi, a supported host compiler and glibc, Rust stable,
