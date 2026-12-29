@@ -286,7 +286,8 @@ impl Engine {
         let gpu = &self.gpu;
         let total = degree << b;
         // SAFETY: Both coset kernels overwrite the entire output domain.
-        let mut code = gpu.buffer(total as usize)?;
+        let bridge = (a, b, degree) == (22, 26, 1);
+        let mut code = gpu.lease(total as usize, bridge)?;
         // Preserve the benchmark's 64-column fast path for n26 and n22.
         let fast = degree == 1 && b == a + 2 && matches!(a, 22 | 26);
         let domain = self.domain(a, b, fast)?;
@@ -339,7 +340,7 @@ impl Engine {
             }
         }
         let leaves = 1u32 << (b - 4);
-        let mut nodes = gpu.buffer(((4 * leaves - 1) / 3 * 4) as usize)?;
+        let mut nodes = gpu.lease(((4 * leaves - 1) / 3 * 4) as usize, bridge)?;
         if degree == 1 {
             let cfg = LaunchConfig {
                 grid_dim: (total / 1024, 1, 1),

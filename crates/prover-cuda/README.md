@@ -3,7 +3,7 @@
 This standalone Cargo package is excluded from the Rust workspace. The
 prover registers safe, prover-only interfaces in transcript, WHIR, BEEP, RVM and the leanVM witness generator.
 The verifier graph has no driver dependency. `make cuda-check` needs no
-toolkit or GPU. The default CPU mock test compares fresh proofs before and
+toolkit or GPU. Lookup parity tests use the host C++17 compiler. The default CPU mock test compares fresh proofs before and
 after registration and checks scalar rejection of bad work nonces. CPU tests
 also interpret the packed AIR programs for each production shape, compare
 weighted samples to native Rust, and check guest roots, siblings and nonce
@@ -45,10 +45,12 @@ the standalone verifier under the registered public inputs.
 
 The JSON labels each pass. Five-stage totals exclude registration, guest
 and key preparation. Each stage reports disjoint `metrics.host_ms` spans
-and their share of wall time in `attributed_pct`. The Case A guest span
-includes the single recorded reduction and witness compilation. Nested
-`whir_detail_ms` spans measure lazy column sums, finish (including the first
-folded commit and readback), subsequent commits, OOD evaluation and combine.
+and their share of wall time in `attributed_pct`. The Case A guest stage
+splits cache preparation (`guest_setup`), proving the two bytecode claims
+(`guest_opening`) and the remaining recorded execution (`generate`).
+Nested `whir_detail_ms` spans measure lazy column sums, finish (including
+the first folded commit), subsequent commits, OOD evaluation and combine.
+Launches are asynchronous, so later spans can include earlier GPU work.
 These spans and `row_sessions` are already included in host wall times.
 Each completed row session reports GPU event time, wall time through tail
 readback, plan reuse, live slots and total instructions across distinct
@@ -65,6 +67,11 @@ Large commitment uploads use a persistent 16 MiB pinned staging buffer.
 The default stream is synchronized before every host access. An exact-size
 device pool holds up to 4 GiB of idle buffers and releases them under row
 memory pressure. Leases return after the last owner drops them.
+Within that limit, the bridge retains two 512 MiB code buffers and two
+quaternary node buffers. A 512 MiB n26 input uses a separate lease class.
+`metrics.bridge_pool` counts hits and misses for these four leases and
+reports allocation wall time. Compare warm runs after n26 with ZisK to
+check whether the policy removes the observed commit delay.
 MPE writes alternating buffers while the second stream hashes the preceding
 tile. Authentication levels remain on the device. The host recomputes only
 the handful of requested BEEP payloads.
@@ -79,14 +86,26 @@ commitments, scaling includes the first two binary stages. For base
 commitments including (22,26), the final tile writes the codeword and
 hashes the leaf in the same kernel.
 
-For tensor openings the first folded extension commitment consumes the
-resident base pair directly. Subsequent dense blocks commit from the
-folded device buffer before host readback. Each coin needs two extension
-messages per pair of vectors. Phase 2B work remains in parallel host
-column sums, weight formation, OOD Horner, combine and inter-block
-readback and upload. The nested timings measure these operations on the
-target host. They include waits for any device work in the same span.
-Private rank checks and small blocks stay on the CPU.
+Tensor openings contract resident base columns against the host tensor
+weights. The device returns an inner product for the initial claim check
+and two messages per coin per term. After the first block the host packs
+the short folded row factors with the column factors. CUDA forms both
+dense vectors, commits the polynomial and evaluates it at the OOD point.
+The geometric progressions for OOD and STIR split exponents at 1024,
+keeping storage proportional to the sum of the two factor lengths. The
+host updates the transcript and claim in draw order, including repeated
+queries. The dense pair stays on the device until at most 4096 entries
+remain. Private rank checks run on the CPU.
+
+The Case A first and second tables, SP1 second table and generic auxiliary
+table go directly from lookup kernels to base commitments. Their first
+coefficient is the empty prefix. The host supplies Case A segment bounds
+and node indices from the fixed wiring. Each completed node advances the
+power of rho. Device error flags cover poles, invalid indices and nonzero
+dedicated terminal sums. The generic auxiliary sum closes against public
+terms in the AIR. The release tests stream CPU fixture columns through
+`tests/lookup.cpp`, which runs the CUDA row bodies with a serial prefix
+in place of warp shuffles. The parallel scan still needs a device check.
 
 ### Phase 2A host reference
 
@@ -135,29 +154,33 @@ last two results in registers.
 One 512 MiB arena covers all live interpreter temporaries. Launch waves
 split the flattened sample-by-block grid. Only scratch addresses restart
 at each wave. Each block uses `256 * slots * 24` bytes, shared by no other
-block in that wave. A plan exceeding 48 slots or 16 MiB of instructions
-and constants declines before the first round. The driver also checks
-available memory before allocating the fold tables. CPU fallback is only
-available before sampling starts.
+block in that wave. SP1, ZisK, fixed and outer programs use a 48-slot
+limit. Case A and generic programs have up to 80 slots. The compiler marks
+base-valued operands in each instruction for round zero. Only those
+temporaries use single-limb loads and stores. Transcript parameters and
+the accumulated relation retain their extension limbs. Later rounds
+ignore the marks. A plan exceeding the slot limit or 16 MiB of instructions
+and constants declines before sampling. A missing row backend after a
+device-only commitment aborts the proof because no host coefficients exist.
 
-The CPU interpreter measured these production plans. Counts include
-all distinct selector masks, including masks formed by later folds.
-Bridge counts are for the ZisK chain. The other bridge layouts can differ.
-Reloads trade additional instructions for fewer simultaneous values.
-Measure kernel time on the target GPU before inferring a speedup.
+The CPU simulator counted instructions across distinct selector masks,
+including masks formed by later folds. The bridge plans use the three
+blank recursive circuits. Performance still needs hardware measurement.
 
-| Machine | Previous slots | Slots | Instructions |
+| Machine | Phase 2A instructions | Slots | Phase 2B instructions |
 |---|---:|---:|---:|
-| SP1 n26 | 247 | 48 | 58,834 |
-| Case A n26 | 172 | 48 | 106,929 |
-| ZisK n22 | 164 | 48 | 25,576 |
-| Bridge n22 | 136 | 48 | 69,324 |
-| n20 | 136 | 48 | 52,161 |
-| n19 | 125 | 48 | 51,415 |
-| n17 | CPU only | 48 | 23,923 |
+| SP1 n26 | 58,834 | 48 | 58,834 |
+| Case A n26 | 106,929 | 80 | 63,493 |
+| ZisK n22 | 25,576 | 48 | 25,576 |
+| ZisK bridge n22 | 69,324 | 80 | 45,980 |
+| SP1 bridge n22 | 68,833 | 80 | 45,492 |
+| Case A bridge n22 | 59,174 | 80 | 40,241 |
+| n20 | 52,161 | 80 | 34,873 |
+| n19 | 51,415 | 48 | 51,415 |
+| n17 | 23,923 | 48 | 23,923 |
 
-At 48 slots, one block requires 288 KiB. A full n26 wave fits 1,820
-blocks (536,739,840 bytes). At one block per SM, 170 blocks use 47.8125 MiB.
+A full n26 wave fits 1,820 blocks with 48 slots or 1,092 blocks with
+80 slots. Both use 536,739,840 bytes.
 
 For n26, four base WHIR codewords and their trees use about 10.67 GiB.
 The BEEP spectra and arena use 1.125 GiB. Round zero reads the 2 GiB
@@ -183,8 +206,11 @@ checks its complete prefix against unaccelerated Rust.
 
 ### Guest opening
 
-The guest retains bytecode validation, Keccak IV derivation, additive FFT
-and row serialization on the CPU. A guest owns its validated IV, words,
+The host validates bytecode, derives the Keccak IV and serializes rows.
+CUDA replicates the unencoded message, runs the descending binary FFT
+and hashes the resulting codeword. Bits eight and above use a shared
+8 × 256 table of byte products. Lower bits use up to four fused layers with 16 × 16
+nibble tables. Both paths preserve all 64 bits of each binary limb. A guest owns its validated IV, words,
 level-zero codeword (1 GiB), Merkle nodes (128 MiB) and root. CUDA packs
 the binary words for the 48- and 64-word leaves and gathers only requested
 rows and siblings. Challenge-dependent trees are rebuilt on each pass.

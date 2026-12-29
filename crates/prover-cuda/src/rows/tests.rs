@@ -25,7 +25,7 @@ impl<'a> Simulation<'a> {
         let mut plan = Plan::compile(job, &input)?;
         plan.constants = plan.bind(&input.params);
         assert!(plan.scratch_words() * 8 <= WORK_BYTES);
-        assert!(plan.slots <= 48);
+        assert!(plan.slots <= MAX_SLOTS);
         eprintln!(
             "{} rows={} slots={} wave={} scratch={} code={}",
             match &input.key.kind {
@@ -97,6 +97,9 @@ impl<'a> Simulation<'a> {
 
 impl Plan {
     fn run(&self, block: usize, line: &[Ef]) -> Ef {
+        self.interpret(block, line, false)
+    }
+    fn interpret(&self, block: usize, line: &[Ef], round_zero: bool) -> Ef {
         let [range, base] = self.blocks[block];
         let start = range as u32 as usize;
         let mut reg = vec![None; self.slots];
@@ -114,15 +117,36 @@ impl Plan {
                 get((lo >> 48) as u16),
                 get(hi as u16),
             );
+            let mask = if round_zero { hi >> 16 } else { 0 };
+            for (i, v) in [a, b, c].iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    assert_eq!(v.0[1..], [Fp::ZERO; 2]);
+                }
+            }
             previous = last;
-            last = match lo as u16 {
-                1 => a + b,
-                2 => a - b,
-                3 => a * b.0[0] + c,
-                4 => a * b + c,
-                5 => (a + b.0[0]).pow(7),
-                6 => a,
-                col => line[(col - 16) as usize],
+            let op = lo as u16;
+            last = if mask == 7 && op < 16 {
+                let (x, y, z) = (a.0[0], b.0[0], c.0[0]);
+                Ef::from_base(match op {
+                    1 => x + y,
+                    2 => x - y,
+                    3 | 4 => x * y + z,
+                    5 => (x + y).pow(7),
+                    6 => x,
+                    _ => unreachable!(),
+                })
+            } else {
+                match op {
+                    1 => a + b,
+                    2 => a - b,
+                    3 => a * b.0[0] + c,
+                    4 if mask & 3 == 0 => a * b + c,
+                    5 => (a + b.0[0]).pow(7),
+                    6 => a,
+                    4 if mask & 1 != 0 => b * a.0[0] + c,
+                    4 if mask & 2 != 0 => a * b.0[0] + c,
+                    col => line[(col - 16) as usize],
+                }
             };
             let dst = (lo >> 16) as u16;
             if dst != 0x7fff {
@@ -136,7 +160,8 @@ impl Plan {
 impl Rows for Simulation<'_> {
     fn samples(&mut self, eq: &[Ef], skip: u16) -> std::result::Result<[Ef; 9], RvmError> {
         Ok(self.sums(eq, skip, |block, line| {
-            self.plan.run(self.offset + block, line)
+            self.plan
+                .interpret(self.offset + block, line, self.point.is_empty())
         }))
     }
     fn fold(&mut self, coin: Ef, tail: &mut [Ef]) -> std::result::Result<(), RvmError> {
@@ -492,7 +517,7 @@ fn n26_masked_lines() -> Result<()> {
             let job = Job::Late(shape, &r, [&[]; 4]);
             let mut plan = Plan::for_masks(job, 1 << 20, vec![mask])?;
             assert!(plan.scratch_words() * 8 <= WORK_BYTES);
-            assert!(plan.slots <= 48);
+            assert!(plan.slots <= MAX_SLOTS);
             if mask == all {
                 eprintln!(
                     "{} all selectors slots={} code={}",
@@ -590,7 +615,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
                     let skipped = if omit == 2 { t < 2 } else { t == omit };
                     if !skipped {
                         let direct = native(job, &line);
-                        assert_eq!(sim.plan.run(block, &line), direct);
+                        assert_eq!(sim.plan.interpret(block, &line, true), direct);
                         assert_eq!(value, direct);
                     }
                     for (v, &d) in line.iter_mut().zip(&step) {
@@ -637,4 +662,92 @@ pub(crate) fn packed_session(job: Job<'_>) -> Result<Box<dyn Rows>> {
         base: Base::Packed(data),
         ..sim
     }))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "lowers all three bridge circuits, run in release"
+)]
+fn production_bridge_plans() -> Result<()> {
+    use starkryoshka_adapter_common::PublicInputs;
+    use starkryoshka_rvm::recursion::late::bridge;
+    fn run(air: &impl Air) -> Result<()> {
+        let key = late::Key {
+            iv: [7; 32],
+            bytecode: [Fp::ONE; 4],
+            fixed: ([Fp::TWO; 4], Fp::ZERO),
+        };
+        let public = PublicInputs {
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(air)?,
+            public_values_hash: [0; 32],
+        };
+        let (_, circuit) = bridge(air, &key, public, None)?;
+        let l = circuit.required_layout(16);
+        let r = air::Relation {
+            alpha: std::array::from_fn(challenge),
+            beta: std::array::from_fn(challenge),
+            gamma: challenge(3),
+            program: std::array::from_fn(challenge),
+            public: challenge(7),
+        };
+        let job = Job::Generic(&l, &r, [&[]; 2]);
+        let input = Inputs::prepare(job, true)?.unwrap();
+        let mut plan = Plan::compile(job, &input)?;
+        plan.constants = plan.bind(&input.params);
+        eprintln!(
+            "{:?} bridge slots={} code={}",
+            public.zkvm_id,
+            plan.slots,
+            plan.code.len()
+        );
+        assert!(plan.scratch_words() * 8 <= WORK_BYTES);
+        let Base::Packed(flags) = input.base else {
+            unreachable!()
+        };
+        let mut line: Vec<_> = (0..input.width)
+            .map(|i| Ef::from_base(challenge(i).0[0]))
+            .collect();
+        for b in 0..l.rows() / (2 * BLOCK) {
+            for (i, x) in line[GENERIC_FLAGS..].iter_mut().enumerate() {
+                *x = Ef::from_u64(flags[i * l.rows() + 2 * BLOCK * b]);
+            }
+            assert_eq!(plan.interpret(b, &line, true), native(job, &line));
+        }
+        Ok(())
+    }
+    run(&Vadcop)?;
+    run(&Shrink)?;
+    run(&CaseA)
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "replays the full ZisK fixture, run in release"
+)]
+fn production_zisk_plan() -> Result<()> {
+    use late::Prover;
+    let exec = starkryoshka_zisk_verifier::Execution::new(
+        [
+            7_446_428_795_450_488_681,
+            14_079_471_120_546_152_230,
+            10_336_116_091_114_721_665,
+            560_677_452_129_968_275,
+        ],
+        include_bytes!("../../../zisk-verifier/fixtures/poseidon2_leaf.bin"),
+    )?;
+    let base = exec.base()?;
+    let r = relation();
+    let first = exec.first(&base, &r.point)?;
+    let second = exec.second(&base, &r.point, &first, &r.bus)?;
+    check(
+        Job::Late(
+            Vadcop.shape(),
+            &r,
+            [&base.columns[0], &base.columns[1], &first, &second],
+        ),
+        None,
+    )
 }

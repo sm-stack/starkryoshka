@@ -178,7 +178,7 @@ impl Graph {
         self.push(16 + col as u16, [ZERO; 3])
     }
 
-    pub fn compile(&self, result: Value<'_>) -> Result<Program> {
+    pub fn compile(&self, result: Value<'_>, budget: usize) -> Result<Program> {
         // Emit operands immediately before use, accumulator first. Iterative
         // postorder also handles long Horner chains on small worker stacks.
         let Wire(_, root) = self.push(6, [result, ZERO, ZERO]) else {
@@ -187,7 +187,7 @@ impl Graph {
         let gates = self.0.borrow();
         let gates = [Order::Local, Order::Pressure, Order::Trace]
             .into_iter()
-            .filter_map(|order| schedule(&gates, root, order).ok())
+            .filter_map(|order| schedule(&gates, root, order, budget).ok())
             .min_by_key(Vec::len)
             .ok_or("no bounded AIR schedule")?;
         let root = gates.len() - 1;
@@ -205,7 +205,21 @@ impl Graph {
         let mut slots = 0;
         let mut free = Vec::new();
         let mut assigned = vec![LAST; gates.len()];
+        // Round zero has base inputs, but transcript parameters remain
+        // cubic even when a particular binding happens to be a base value.
+        // Infer on the scheduled SSA, before physical slot reuse.
+        let mut base = vec![false; gates.len()];
         for (pc, gate) in gates.iter().enumerate() {
+            let mut mask = 0u64;
+            for (k, arg) in gate.args.iter().enumerate() {
+                let scalar = match *arg {
+                    Arg::Constant(v) => v.0[1] == Fp::ZERO && v.0[2] == Fp::ZERO,
+                    Arg::Parameter(_) => false,
+                    Arg::Gate(j) => base[j],
+                };
+                mask |= u64::from(scalar) << k;
+            }
+            base[pc] = mask == 7;
             let mut args = [0u16; 3];
             for (dst, arg) in args.iter_mut().zip(gate.args) {
                 *dst = match arg {
@@ -254,7 +268,7 @@ impl Graph {
             let [a, b, c] = args.map(u64::from);
             code.push([
                 u64::from(gate.op) | u64::from(dst) << 16 | a << 32 | b << 48,
-                c,
+                c | mask << 16,
             ]);
         }
         Ok(Program {
@@ -277,7 +291,7 @@ enum Order {
 // subexpressions (especially column loads) can be cheaper to emit again
 // than to keep in every lane of every block. Pins protect pending parents.
 // Rewrite to SSA before last-use allocation, including register forwarding.
-fn schedule(gates: &[Gate], root: usize, order: Order) -> Result<Vec<Gate>> {
+fn schedule(gates: &[Gate], root: usize, order: Order, budget: usize) -> Result<Vec<Gate>> {
     let mut pressure = vec![1usize; gates.len()];
     let mut children = Vec::with_capacity(gates.len());
     for (i, g) in gates.iter().enumerate() {
@@ -358,7 +372,7 @@ fn schedule(gates: &[Gate], root: usize, order: Order) -> Result<Vec<Gate>> {
                 }
 
                 cursor = cursor.max(position[i]);
-                if live.len() == MAX_SLOTS {
+                if live.len() == budget {
                     let victim = (0..live.len())
                         .filter(|&k| pins[live[k]] == 0)
                         .max_by_key(|&k| {

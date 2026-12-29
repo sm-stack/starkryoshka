@@ -183,7 +183,15 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             }
         }
     };
-    graph.compile(result)
+    // The 48-slot cap reduces SP1 traffic. On Case A and generic
+    // traces it duplicates long arithmetic chains. Keep the wave memory
+    // budget fixed and shrink the wave to accommodate those live ranges.
+    let budget = match job {
+        Job::Generic(..) => MAX_SLOTS,
+        Job::Late(shape, ..) if shape == CaseA.shape() => MAX_SLOTS,
+        _ => 48,
+    };
+    graph.compile(result, budget)
 }
 
 impl<'a> Inputs<'a> {
@@ -286,7 +294,7 @@ pub const WORK_BYTES: usize = 512 << 20;
 // Bound each of the eight cached programs, even for adversarial mask
 // diversity. Production bytecode fits in under 1 MiB per shape.
 const PLAN_BYTES: usize = 16 << 20;
-const MAX_SLOTS: usize = 48;
+const MAX_SLOTS: usize = 80;
 
 fn wave(height: usize, slots: usize) -> Option<usize> {
     // One block evaluates one sample of 256 pairs. Bound the *total*

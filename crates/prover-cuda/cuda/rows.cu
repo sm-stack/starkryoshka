@@ -30,11 +30,12 @@ DEVICE ulonglong2 base_pair(const F *src,const F *t0,const F *t1,const F *t2,con
 
 // All 32 lanes read the same instruction. Keep the two most recent
 // results in registers. Older live values use warp-transposed scratch.
-DEVICE Ef operand(unsigned id, Ef last, Ef previous, const Ef *constants, const F *slots) {
+DEVICE Ef operand(unsigned id, Ef last, Ef previous, const Ef *constants, const F *slots, bool scalar=false) {
     if (id == 0x7fff) return last;
     if (id == 0x7ffe) return previous;
     if (id & 0x8000) return constants[id & 0x7fff];
     const F *v = slots + 96*id;
+    if(scalar) return {v[0],0,0};
     return {v[0],v[32],v[64]};
 }
 
@@ -59,6 +60,10 @@ extern "C" __global__ void row_samples(const F *src,const F *t0,const F *t1,cons
     for(unsigned pc=0;pc<unsigned(block.x>>32);pc++) {
         ulonglong2 inst=program[pc];
         unsigned op=unsigned(inst.x)&65535, dst=unsigned(inst.x>>16)&65535;
+        // Bits 16..18 describe the three operands for the base
+        // round only. A scalar temporary writes one scratch plane.
+        unsigned mask=mode ? unsigned(inst.y>>16) : 0;
+        unsigned c=unsigned(inst.y)&65535;
         Ef last=v;
         if (op>=16) {
             if (mode) {
@@ -69,9 +74,23 @@ extern "C" __global__ void row_samples(const F *src,const F *t0,const F *t1,cons
                 v=restrict_pair(p,t);
             }
         } else {
-            Ef x=operand(unsigned(inst.x>>32)&65535,last,previous,constants,reg);
-            Ef y=operand(unsigned(inst.x>>48),last,previous,constants,reg);
-            if (op==1) v=add(x,y);
+            Ef x=operand(unsigned(inst.x>>32)&65535,last,previous,constants,reg,mask&1);
+            Ef y=operand(unsigned(inst.x>>48),last,previous,constants,reg,mask&2);
+            if(mask==7) {
+                F z=x.a;
+                if(op==1) z=add(z,y.a);
+                else if(op==2) z=sub(z,y.a);
+                else if(op==5) {
+                    z=add(z,y.a);
+                    F z2=mul(z,z),z3=mul(z2,z);
+                    z=mul(mul(z3,z3),z);
+                } else if(op!=6) {
+                    z=mul(z,y.a);
+                    if(c!=0x8000) z=add(z,operand(c,last,previous,constants,reg,true).a);
+                }
+                v={z,0,0};
+            }
+            else if (op==1) v=add(x,y);
             else if (op==2) v=sub(x,y);
             else if (op==5) {
                 x.a=add(x.a,y.a);
@@ -79,15 +98,17 @@ extern "C" __global__ void row_samples(const F *src,const F *t0,const F *t1,cons
                 v=mul(mul(x3,x3),x);
             } else if (op==6) v=x;
             else {
-                v=op==3 ? Ef{mul(x.a,y.a),mul(x.b,y.a),mul(x.c,y.a)} : mul(x,y);
-                if (inst.y!=0x8000)
-                    v=add(v,operand(unsigned(inst.y),last,previous,constants,reg));
+                if(op==3 || (mask&2)) v={mul(x.a,y.a),mul(x.b,y.a),mul(x.c,y.a)};
+                else if(mask&1) v={mul(x.a,y.a),mul(x.a,y.b),mul(x.a,y.c)};
+                else v=mul(x,y);
+                if (c!=0x8000)
+                    v=add(v,operand(c,last,previous,constants,reg,mask&4));
             }
         }
         previous=last;
         if (dst!=0x7fff) {
             F *p=reg+96*dst;
-            p[0]=v.a; p[32]=v.b; p[64]=v.c;
+            p[0]=v.a; if(mask!=7) {p[32]=v.b; p[64]=v.c;}
         }
     }
     block_sum(mul(eq[row],v),out);

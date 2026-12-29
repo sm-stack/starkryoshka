@@ -5,16 +5,17 @@ use cudarc::driver::DriverError;
 use std::ops::{Deref, DerefMut};
 
 const CHUNK: usize = 1 << 21; // 16 MiB
-const IDLE: usize = 1 << 29; // at most 4 GiB of unused allocations
+use crate::pool::Idle;
 #[derive(Default)]
 pub(in crate::driver) struct Pool {
-    idle: Mutex<Vec<Buf>>,
+    idle: Mutex<Idle<Buf>>,
     staging: Mutex<Option<cudarc::driver::PinnedHostSlice<u64>>>,
 }
 
 pub(super) struct Buffer {
     pool: Arc<Pool>,
     buf: Option<Buf>,
+    bridge: bool,
 }
 impl Deref for Buffer {
     type Target = Buf;
@@ -29,35 +30,34 @@ impl DerefMut for Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // An oversized lease can never be cached. Leave smaller leases intact.
-        if self.len() > IDLE {
-            return;
-        }
         if let Ok(mut idle) = self.pool.idle.lock() {
             let buf = self.buf.take().unwrap();
-            while idle.iter().map(Buf::len).sum::<usize>() + buf.len() > IDLE {
-                idle.remove(0);
-            }
-            idle.push(buf);
+            let words = buf.len();
+            idle.put(buf, words, self.bridge);
         }
     }
 }
 impl Gpu {
     pub(super) fn trim(&self) -> Result<()> {
-        self.pool
-            .idle
-            .lock()
-            .map_err(|_| "buffer cache poisoned")?
-            .clear();
+        *self.pool.idle.lock().map_err(|_| "buffer cache poisoned")? = Idle::default();
         Ok(())
     }
     // Every caller must overwrite the complete live region before reading it.
     pub(super) fn buffer(&self, n: usize) -> Result<Buffer> {
-        let mut idle = self.pool.idle.lock().map_err(|_| "buffer cache poisoned")?;
-        let buf = if let Some(i) = idle.iter().position(|b| b.len() == n) {
-            idle.swap_remove(i)
+        self.lease(n, false)
+    }
+    pub(super) fn lease(&self, n: usize, bridge: bool) -> Result<Buffer> {
+        let cached = self
+            .pool
+            .idle
+            .lock()
+            .map_err(|_| "buffer cache poisoned")?
+            .take(n, bridge);
+        let hit = cached.is_some();
+        let start = Instant::now();
+        let buf = if let Some(buf) = cached {
+            buf
         } else {
-            drop(idle); // trim takes the same lock on an allocation failure.
             // SAFETY: Internal scratch only. Each producer initializes its
             // exact-size output before exposing it to a consumer.
             let allocate = || unsafe { self.stream.alloc(n) };
@@ -70,9 +70,13 @@ impl Gpu {
                 result => result?,
             }
         };
+        if bridge {
+            crate::metrics::bridge_lease(hit, start.elapsed());
+        }
         Ok(Buffer {
             pool: self.pool.clone(),
             buf: Some(buf),
+            bridge,
         })
     }
     pub(super) fn upload(&self, data: &[u64]) -> Result<Buffer> {

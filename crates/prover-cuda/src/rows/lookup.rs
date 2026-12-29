@@ -41,7 +41,7 @@ pub(crate) fn auxiliary(l: &Layout, r: &air::Relation<Ef>) -> Result<Aux> {
         for (num, den) in terms.num.into_iter().zip(terms.den) {
             token = graph.push(7, [num, den, token]);
         }
-        let p = graph.compile(token)?;
+        let p = graph.compile(token, 48)?;
         if p.code.iter().filter(|v| v[0] as u16 == 7).count() != 2 * PAIRS
             || p.code.iter().any(|v| matches!(v[0] as u16,5|8..=15|101..))
         {
