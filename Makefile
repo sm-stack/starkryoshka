@@ -22,7 +22,7 @@ verifier:
 	"$${CARGO_TARGET_DIR:-target}/release/starkryoshka" verify all
 	@set -e; for selection in '-p starkryoshka-cli' '--workspace --no-default-features'; do \
 		tree=$$(cargo tree --locked $$selection --edges normal,build --prefix none); \
-		if printf '%s\n' "$$tree" | grep -E '^(starkryoshka-prover-isa|wide|bytemuck|rayon|tempfile|getrandom) '; then \
+		if printf '%s\n' "$$tree" | grep -E '^(starkryoshka-prover-isa|starkryoshka-prover-cuda|cudarc|wide|bytemuck|rayon|tempfile|getrandom) '; then \
 			echo "Prover dependency in verifier graph ($$selection)" >&2; exit 1; \
 		fi; \
 	done
@@ -36,3 +36,25 @@ ci: check test
 
 osaka:
 	$(PYTHON) scripts/track_osaka.py
+
+# Opt-in only. The verifier and workspace never build the driver or kernels.
+CUDA_DIR := crates/prover-cuda
+CUDA_ARCHS ?= 120 89 90
+NVCC ?= nvcc
+.PHONY: cuda-check cuda-kernels cuda-bench
+
+cuda-check:
+	cargo check --locked --manifest-path $(CUDA_DIR)/Cargo.toml
+	cargo test --locked --manifest-path $(CUDA_DIR)/Cargo.toml
+
+cuda-kernels:
+	@test "$$(uname -s)" = Linux || { echo "cuda-kernels requires Linux and nvcc" >&2; exit 1; }
+	@mkdir -p $(CUDA_DIR)/target
+	@set -e; for sm in $(CUDA_ARCHS); do \
+		echo "Compiling sm_$$sm" >&2; \
+		$(NVCC) -O3 -std=c++17 -lineinfo -Xptxas=-v,-warn-spills -arch=sm_$$sm \
+			--cubin $(CUDA_DIR)/cuda/bench.cu -o $(CUDA_DIR)/target/sm_$$sm.cubin; \
+	done
+
+cuda-bench: cuda-kernels
+	@cargo run --locked --release --manifest-path $(CUDA_DIR)/Cargo.toml --features cuda --bin cuda-bench

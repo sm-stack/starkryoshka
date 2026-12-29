@@ -581,3 +581,60 @@ impl Scratch {
         }
     }
 }
+
+/// Public evaluation data for batched implementations of the transposed
+/// product tree. One plan covers all point blocks of the same length.
+pub struct EvaluationPlan {
+    ntt: Ntt,
+    n: usize,
+}
+
+impl EvaluationPlan {
+    /// Construct the plan for a production row width.
+    ///
+    /// # Errors
+    /// Rejects other lengths.
+    pub fn new(n: usize) -> Result<Self> {
+        if !matches!(n, crate::WIDTH0 | crate::WIDTH1) {
+            return Err(Error::Params);
+        }
+        Ok(Self {
+            ntt: Ntt::new(n.ilog2() + 1)?,
+            n,
+        })
+    }
+
+    /// Forward and inverse twiddles, each indexed by half-width plus offset.
+    #[must_use]
+    pub fn twiddles(&self) -> (&[Fp], &[Fp]) {
+        (&self.ntt.tw, &self.ntt.itw)
+    }
+
+    /// Mirrored spectrum of one reversed polynomial.
+    ///
+    /// # Errors
+    /// Rejects a polynomial of the wrong length.
+    pub fn reversed(&self, poly: &[Fp]) -> Result<Vec<Fp>> {
+        if poly.len() != self.n {
+            return Err(Error::Params);
+        }
+        Ok(Tree::reversed(&self.ntt, poly))
+    }
+
+    /// Points, low monic coefficients (sizes 2, 4, 8), scaled spectra
+    /// (sizes 16 through n/2), then the mirrored root. No witness data.
+    ///
+    /// # Errors
+    /// Rejects a block of the wrong length.
+    pub fn spectra(&self, points: Vec<Fp>) -> Result<Vec<Fp>> {
+        if points.len() != self.n {
+            return Err(Error::Params);
+        }
+        let tree = Tree::new(&self.ntt, points);
+        let mut data = tree.points;
+        data.extend(tree.nodes.into_iter().flatten());
+        data.extend(tree.cache.into_iter().flatten());
+        data.extend(tree.root);
+        Ok(data)
+    }
+}

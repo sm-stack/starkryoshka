@@ -43,7 +43,9 @@ mod verifier;
 
 pub use domain::point;
 #[cfg(feature = "prover")]
-pub use prover::{ATTEMPTS, Committed};
+pub use mpe::EvaluationPlan;
+#[cfg(feature = "prover")]
+pub use prover::{ATTEMPTS, Committed, encode};
 pub use verifier::{Deep, read_deep, read_deep_rows, verify, verify_folded, verify_rows};
 
 use starkryoshka_field::{Ef, Fp};

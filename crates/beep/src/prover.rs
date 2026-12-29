@@ -40,7 +40,10 @@ fn domain(round: u8, log: u32) -> Option<&'static [Fp]> {
 /// Encode base polynomials of one length `n` on the round-`round` domain.
 /// `leaves(first, values, out)` hashes the leaves of one block, where
 /// `values[p][i]` is polynomial `p` at point `first + i`.
-pub(crate) fn encode<F, D: Send + Copy + Default>(
+///
+/// # Errors
+/// Rejects incompatible dimensions and propagates leaf callback errors.
+pub fn encode<F, D: Send + Copy + Default>(
     round: u8,
     log_domain: u32,
     polys: &[Vec<Fp>],
@@ -53,7 +56,12 @@ where
     // 4096-point production blocks. The subproduct tree stays shared.
     const BATCH: usize = 8;
     let n = polys.first().map_or(0, Vec::len);
-    if !n.is_power_of_two() || n < 2 || log_domain < n.trailing_zeros() {
+    if !n.is_power_of_two()
+        || n < 2
+        || log_domain < n.trailing_zeros()
+        || log_domain > 30
+        || polys.iter().any(|p| p.len() != n)
+    {
         return Err(Error::Params);
     }
     let ntt = Ntt::new(n.trailing_zeros() + 1)?;
