@@ -178,6 +178,20 @@ fn encode_rows(values: &mut [u64], width: usize, mu: usize) {
 
 /// Optional witness-only engine for the encoded guest rows and work search.
 pub trait Accelerator: Send + Sync {
+    /// Encode an unreplicated message and retain the resulting binary tree.
+    /// The normalized basis is flattened in [depth][mu] order.
+    /// # Errors
+    /// Propagates device failures.
+    fn encode_tree(
+        &self,
+        _message: &[u64],
+        _width: usize,
+        _mu: usize,
+        _basis: &[u64],
+    ) -> Result<Option<Box<dyn Resident>>, VerifierError> {
+        Ok(None)
+    }
+
     /// The rows contain raw binary words, including the partial final pack.
     /// # Errors
     /// Propagates backend failures.
@@ -212,7 +226,7 @@ struct Tree {
 
 impl Tree {
     fn guest(words: &[u64]) -> Result<Self, VerifierError> {
-        let mut table = vec![0; words.len() << 4];
+        let mut table = vec![0; words.len()];
         table[..words.len()]
             .par_chunks_exact_mut(WIDTH)
             .enumerate()
@@ -221,19 +235,34 @@ impl Tree {
                     *v = words[(j << (N - 6)) + i];
                 }
             });
-        Self::build(table, WIDTH, N - 6)
+        Self::build(table, WIDTH, N - 6, 4)
     }
 
     fn extension(coefficients: &[Value], mu: usize, rate: usize) -> Result<Self, VerifierError> {
-        let mut table = vec![0; 48 << (mu + rate)];
+        let mut table = vec![0; 48 << mu];
         for (word, value) in table.as_chunks_mut::<3>().0.iter_mut().zip(coefficients) {
             *word = value.0;
         }
-        Self::build(table, 48, mu)
+        Self::build(table, 48, mu, rate)
     }
 
-    fn build(mut table: Vec<u64>, width: usize, mu: usize) -> Result<Self, VerifierError> {
-        let len = table.len() / width;
+    fn build(mut table: Vec<u64>, width: usize, mu: usize, rate: usize) -> Result<Self, VerifierError> {
+        let len = 1usize << (mu + rate);
+        if let Some(a) = ACCELERATOR.get() {
+            let space = Subspace::new(mu);
+            let basis: Vec<_> = (0..mu + rate)
+                .flat_map(|i| space.at(K(1 << i)).into_iter().take(mu).map(K::limb))
+                .collect();
+            if let Some(tree) = a.encode_tree(&table, width, mu, &basis)? {
+                return Ok(Self {
+                    width,
+                    table: Vec::new(),
+                    hashes: Vec::new(),
+                    resident: Some(tree),
+                });
+            }
+        }
+        table.resize(len * width, 0);
         encode_rows(&mut table, width, mu);
         if let Some(a) = ACCELERATOR.get()
             && let Some(tree) = a.tree(&table, width)?
@@ -740,7 +769,7 @@ fn guest_opening_matches_scalar_bytes() -> Result<(), VerifierError> {
                 *x = (i as u64).wrapping_mul(0x91b4_fd31_5fac_0913);
             }
         }
-        let tree = Tree::build(rows.clone(), width, MU)?;
+        let tree = Tree::build(rows[..width << MU].to_vec(), width, MU, 1)?;
         let scalar = scalar_tree(rows, width, MU);
         assert_eq!(tree.table, scalar.table);
         assert_eq!(tree.hashes, scalar.hashes);

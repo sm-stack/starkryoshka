@@ -208,7 +208,7 @@ impl Run<'_> {
         }
     }
     fn case_a(&mut self) -> Result<()> {
-        let timer = phase("guest");
+        let timer = phase("guest_setup");
         let claims = vectors::claims().ok_or("guest claims")?;
         if self.guest.is_none() {
             self.guest = Some(opening::Guest::new(
@@ -218,10 +218,10 @@ impl Run<'_> {
         }
         let cache = self.guest.as_ref().ok_or("guest cache")?;
         let root = cache.root();
+        drop(timer);
         let (exec, opening) = Execution::with_guest(vectors::PROOF, &claims, cache)?;
         let mut guest = encode(root).to_vec();
         guest.extend_from_slice(&opening);
-        drop(timer);
         self.record("guest", Some(&guest), Some(vectors::OPENING))?;
         let timer = phase("prep");
         let base = exec.base()?;

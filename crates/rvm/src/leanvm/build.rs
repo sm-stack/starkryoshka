@@ -340,6 +340,7 @@ impl Execution {
     ) -> Result<(Self, Vec<u8>)> {
         let (w, bytes) =
             witness::generate_opening(proof, claims, guest).map_err(|_| RvmError::Relation)?;
+        let _timer = starkryoshka_transcript::phase("generate");
         Ok((
             Self::from_witness(proof, claims, *guest.iv(), guest.root(), w)?,
             bytes,

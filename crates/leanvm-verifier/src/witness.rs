@@ -501,6 +501,7 @@ pub fn generate_opening(
     claims: &AggregateClaims,
     guest: &opening::Guest,
 ) -> Result<(Witness, Vec<u8>), VerifierError> {
+    let mut timer = starkryoshka_transcript::phase("generate");
     let mut bytes = Vec::new();
     let w = record_proof(proof, claims, guest.iv(), guest.root(), false, |remaining| {
         let graph = RECORDER.take();
@@ -508,7 +509,9 @@ pub fn generate_opening(
             point: claim.point.iter().map(|x| field(x.word(ACCESS))).collect(),
             value: field(claim.value.word(ACCESS)),
         });
+        timer.next("guest_opening");
         let result = guest.prove(&plain);
+        timer.next("generate");
         RECORDER.set(graph);
         bytes = result?;
         Ok(bytes.as_slice())
