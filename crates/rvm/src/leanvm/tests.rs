@@ -80,6 +80,17 @@ fn case_a_materialized() -> Result<(), crate::RvmError> {
                 .count()
         };
         let edges = count(WIRE);
+        let nodes = |width| {
+            exec.w
+                .cells
+                .iter()
+                .filter(|c| c.width == width && c.carries.is_some())
+                .count()
+        };
+        let (e, k) = (nodes(3), nodes(1));
+        assert_eq!(count(NODE), 8 * e + 3 * k);
+        let other = n - count(NODE) - edges - count(SOURCE) - count(RANGE);
+        std::println!("{e} E nodes, {k} K nodes, hash/statement/routing {other}");
         let choice = if 100 * n <= 85 * (1 << 19) { 25 } else { 26 };
         std::println!(
             "materialized synthetic {synthetic}, rows {n}, wiring {edges}, source {}, arithmetic {}, range {}, n{choice}",
@@ -87,7 +98,7 @@ fn case_a_materialized() -> Result<(), crate::RvmError> {
             count(NODE),
             count(RANGE)
         );
-        assert_eq!((n, edges, choice), (970_045, 103_407, 26));
+        assert_eq!((n, edges, choice), (432_978, 19_024, 25));
         assert!(n <= 1 << (choice - 6));
         if let Some(expected) = &wiring {
             assert!(
@@ -130,7 +141,7 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
     let ([fixed, main], n) = exec.compile()?;
     drop(main);
     drop(exec);
-    assert_eq!(n, 970_045);
+    assert_eq!(n, 432_978);
     let (digest, first) = fixed_commitment(&CaseA, &fixed)?;
     let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/case_a.key");
     assert_eq!(encode(digest), registered[..32]);

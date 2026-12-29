@@ -567,7 +567,7 @@ mod tests {
                 witness.checks.len(),
             );
             std::println!("(products, linear) histogram {histogram:?}");
-            assert_eq!((nodes, constants, products, adds), (88_523, 162, 298_631, 114_917));
+            assert_eq!((nodes, constants, products, adds), (27_836, 170, 57_317, 18_698));
             assert_eq!(histogram.keys().max_by_key(|(p, l)| 2 * p + l), Some(&(6, 14)));
             assert_eq!(histogram.get(&(6, 14)), Some(&1));
         }

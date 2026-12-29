@@ -45,6 +45,8 @@ pub mod layout;
 mod multilinear;
 #[cfg(feature = "witness")]
 pub mod opening;
+#[cfg(test)]
+mod oracle;
 mod ring_switch;
 pub mod sponge;
 mod transcript;
@@ -76,7 +78,7 @@ pub use whir::{Subspace, WhirConfig, derive_config, subspace_roots};
 use alloc::{boxed::Box, vec, vec::Vec};
 use bus::{ColumnClaim, table_sumcheck, verify_bus_balance};
 use field::powers;
-use keccak::{INPUT_WORDS, OUTPUT_WORDS, output_weights, verify_keccak};
+use keccak::{INPUT_WORDS, OUTPUT_WORDS, verify_keccak};
 use layout::{
     GLOBAL_COLUMN_BASES, KECCAK_INW, KECCAK_OUT, MEMORY_0, MEMORY_1, MEMORY_2, N_TABLES, OP_KECCAK, QKECCAK,
     build_layout,
@@ -241,16 +243,13 @@ pub fn verify_execution(bytecode: &Bytecode, public_input: &[u8; 32], proof: &[u
 }
 
 /// The KECCAK table's claims at its point on the output words, `out`, and the input words, `input`, as one claim on the
-/// output's bits and one on the input words, batched by the powers of one challenge `r_word`, output word `w`
+/// output words and one on the input words, batched by the powers of one challenge `r_word`, output word `w`
 /// weighing `r_word^w` and input word `v` weighing `r_word^(OUTPUT_WORDS + v)` (§sec:e2e-keccak): what the Keccak
-/// reduction takes. Each is its weights, per bit and per word, and its value.
+/// reduction takes. Each is its weights, per word, and its value.
 fn keccak_claims(transcript: &mut Transcript, out: &[E], input: &[E]) -> Result<[(Vec<E>, E); 2], VerifierError> {
     let weights = powers(transcript.sample(), OUTPUT_WORDS + INPUT_WORDS);
     let (w_out, w_in) = weights.split_at(OUTPUT_WORDS);
-    Ok([
-        (output_weights(w_out), dot(w_out, out)?),
-        (w_in.to_vec(), dot(w_in, input)?),
-    ])
+    Ok([(w_out.to_vec(), dot(w_out, out)?), (w_in.to_vec(), dot(w_in, input)?)])
 }
 
 /// [`verify_execution`] up to its claim on the bytecode, whose stacked multilinear has `variables` variables and gives

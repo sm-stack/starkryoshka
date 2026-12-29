@@ -3,7 +3,9 @@
 use crate::count::{Op, add};
 use crate::field::{E, K, powers};
 use crate::layout::{MAX_STACKED_LOG, MIN_STACKED_LOG};
-use crate::multilinear::{eq_eval, multilinear_eval};
+use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
+#[cfg(test)]
+mod reference;
 use crate::sponge::OuterDigest;
 use crate::transcript::{Transcript, sumcheck};
 use crate::{VerifierError, require};
@@ -196,43 +198,77 @@ fn novel_basis(what: &[K], count: usize) -> Result<Vec<K>, VerifierError> {
     Ok(basis)
 }
 
-/// `P(x) = sum_c p_c X_c(x)`, `p` the coefficients in the novel basis.
+/// Split the residual into blocks of eight. For the largest residual the
+/// two bases have lengths eight and four, instead of one table of 32.
 fn novel_eval(coefficients: &[E], what: &[K]) -> Result<E, VerifierError> {
-    let basis = novel_basis(what, coefficients.len())?;
-    Ok(coefficients.iter().zip(basis).map(|(&p, b)| p * b).sum())
+    let (low, high) = what.split_at(what.len().min(3));
+    let inner = novel_basis(low, coefficients.len().min(8))?;
+    let outer = novel_basis(high, coefficients.len().div_ceil(8))?;
+    let value = coefficients
+        .chunks(8)
+        .zip(outer)
+        .map(|(block, b)| block.iter().zip(&inner).map(|(&p, &a)| p * a).sum::<E>() * b)
+        .sum();
+    #[cfg(test)]
+    let value = {
+        let x = if crate::oracle::dense() {
+            reference::novel_eval(coefficients, what)?
+        } else {
+            value
+        };
+        crate::oracle::novel(x);
+        x
+    };
+    Ok(value)
 }
 
-/// One opened row, its lanes in `eq_kernel` order, folded round by round as the prover folds the lanes: round `j`
-/// takes lanes `2m` and `2m + 1` to `(1 + alpha_j) v_2m + alpha_j v_(2m+1)`. One round per lane variable: a row of
-/// another width is an error.
-fn fold_row(mut values: Vec<E>, alphas: &[E]) -> Result<E, VerifierError> {
-    for &alpha in alphas {
-        let half = values.len() / 2;
-        for i in 0..half {
-            values[i] = values[2 * i] + alpha * (values[2 * i] + values[2 * i + 1]);
-        }
-        values.truncate(half);
-    }
-    match values[..] {
-        [value] => Ok(value),
-        _ => Err(VerifierError::WhirShape),
-    }
+/// The same multilinear functional folds every authenticated row at this level.
+fn fold_row(values: &[E], kernel: &[E]) -> Result<E, VerifierError> {
+    require(values.len() == kernel.len(), VerifierError::WhirShape)?;
+    dot(values, kernel)
 }
 
-/// The level's batched query claims, as one weight at `point`, of `message_log` coordinates: each query's novel-basis
-/// column weight (Annex D, `lem:colweight`), `prod_k (1 + p_k (1 + What_k(x_q)))`, scaled by its power of the level's
-/// batching challenge.
+/// For consecutive coordinates, expand `(a + b W_i)(c + d W_{i+1})`.
+/// Absorb the two normalizers into b and d once for the entire level.
+/// Only the unnormalized subspace recurrence and `W_i W_{i+1}` use K per query.
 fn induced_weight(message_log: usize, queries: &[K], query_weights: &[E], point: &[E]) -> E {
-    let subspace = Subspace::new(message_log);
-    let mut total = E::ZERO;
-    for (&weight, &query) in query_weights.iter().zip(queries) {
-        let what = subspace.at(query);
-        let mut product = weight;
-        for (&challenge, &value) in point.iter().zip(&what) {
-            product *= E::ONE + challenge * (K::ONE + value);
-        }
-        total += product;
-    }
+    let space = Subspace::new(message_log);
+    let coefficients: Vec<_> = point
+        .chunks(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let a = E::ONE + pair[0];
+            let b = pair[0] * space.inverses[2 * i];
+            let second = pair.get(1).copied().unwrap_or(E::ZERO);
+            let c = E::ONE + second;
+            let d = second * space.inverses[2 * i + 1];
+            [a * c, b * c, a * d, b * d]
+        })
+        .collect();
+    let total = query_weights
+        .iter()
+        .zip(queries)
+        .map(|(&weight, &query)| {
+            let mut x = query;
+            let mut product = weight;
+            for (i, &[constant, left, right, both]) in coefficients.iter().enumerate() {
+                let y = x.square() + space.roots[2 * i] * x;
+                product *= constant + left * x + right * y + both * (x * y);
+                x = y.square() + space.roots[2 * i + 1] * y;
+            }
+            product
+        })
+        .sum();
+    #[cfg(test)]
+    let total = {
+        let x = if crate::oracle::dense() {
+            reference::induced_weight(message_log, queries, query_weights, point)
+        } else {
+            total
+        };
+        crate::oracle::induced(x);
+        x
+    };
     total
 }
 
@@ -268,6 +304,28 @@ pub fn verify_whir(
     verify_config(transcript, log_n, lanes, target, root, evaluate_basis, &config)
 }
 
+/// The opened rows' lanes in `eq_kernel` order: level 0's leaf image reversed.
+fn lanes_of(level: usize, row: &[K]) -> Vec<E> {
+    if level == 0 {
+        row.iter()
+            .rev()
+            .map(|&word| {
+                #[cfg(feature = "witness")]
+                let word = crate::witness::source(word, crate::witness::Input::Leaf);
+                E::from(word)
+            })
+            .collect()
+    } else {
+        let values = ext_row(row);
+        #[cfg(feature = "witness")]
+        let values = values
+            .into_iter()
+            .map(|x| crate::witness::source(x, crate::witness::Input::Leaf))
+            .collect();
+        values
+    }
+}
+
 pub(crate) fn verify_config(
     transcript: &mut Transcript,
     log_n: usize,
@@ -297,28 +355,20 @@ pub(crate) fn verify_config(
         // commitment leaves out; every deeper level a folded E one, three words per lane.
         let leaf_words = if level == 0 { 1 << fold_count } else { 3 << fold_count };
         let row_words = if level == 0 { lanes } else { leaf_words };
-        // The opened rows' lanes in eq_kernel order: level 0's leaf image reversed.
-        let lanes_of = |row: &[K]| -> Vec<E> {
-            if level == 0 {
-                row.iter()
-                    .rev()
-                    .map(|&word| {
-                        #[cfg(feature = "witness")]
-                        let word = crate::witness::source(word, crate::witness::Input::Leaf);
-                        E::from(word)
-                    })
-                    .collect()
-            } else {
-                let values = ext_row(row);
-                #[cfg(feature = "witness")]
-                let values = values
-                    .into_iter()
-                    .map(|x| crate::witness::source(x, crate::witness::Input::Leaf))
-                    .collect();
-                values
+        let kernel = eq_kernel(&level_folds);
+        let fold = |row: &[K]| {
+            let values = lanes_of(level, row);
+            #[cfg(test)]
+            if crate::oracle::dense() {
+                let x = reference::fold_row(values, &level_folds)?;
+                crate::oracle::fold(x);
+                return Ok::<_, VerifierError>(x);
             }
+            let x = fold_row(&values, &kernel)?;
+            #[cfg(test)]
+            crate::oracle::fold(x);
+            Ok::<_, VerifierError>(x)
         };
-
         if final_level {
             let residual = transcript.next_scalars(1 << mu)?;
             transcript.grind_check(QUERY_GRINDING_BITS)?;
@@ -333,7 +383,7 @@ pub(crate) fn verify_config(
             let subspace = Subspace::new(mu);
             for (&query, row) in queries.iter().zip(words) {
                 require(
-                    fold_row(lanes_of(&row), &level_folds)?.matches(novel_eval(&residual, &subspace.at(query))?),
+                    fold(&row)?.matches(novel_eval(&residual, &subspace.at(query))?),
                     VerifierError::WhirFinalQuery,
                 )?;
             }
@@ -349,6 +399,8 @@ pub(crate) fn verify_config(
                 weight += glued_claim.scalar * (glued_claim.weight_at)(at)?;
             }
             let terminal = weight * multilinear_eval(&residual, &tail)?;
+            #[cfg(test)]
+            crate::oracle::terminal(terminal);
             return require(terminal.matches(claim), VerifierError::WhirTerminal);
         }
 
@@ -369,7 +421,7 @@ pub(crate) fn verify_config(
         )?;
         let mut batched = E::ZERO;
         for (row, &query_weight) in words.iter().zip(&query_weights) {
-            batched += query_weight * fold_row(lanes_of(row), &level_folds)?;
+            batched += query_weight * fold(row)?;
         }
         // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.
         claim += lambda * ood_value;
@@ -459,7 +511,10 @@ mod tests {
                 .collect();
         }
         for (&x, row) in points.iter().zip(rows) {
-            assert_eq!(fold_row(row, &alphas), novel_eval(&lanes[0], &subspace.at(x)));
+            assert_eq!(
+                fold_row(&row, &eq_kernel(&alphas)),
+                novel_eval(&lanes[0], &subspace.at(x))
+            );
         }
     }
 }
