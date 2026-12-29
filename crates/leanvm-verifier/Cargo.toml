@@ -12,9 +12,10 @@ test-vectors = ["dep:miniz_oxide"]
 # Operation counters for sizing a circuit of the verifier (`count::take`).
 count = []
 # Host-only compilation of Case A verification witnesses.
-witness = ["count"]
+witness = ["count", "dep:rayon", "starkryoshka-transcript/prover"]
 
 [dependencies]
+rayon = { version = "1.12", optional = true }
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"], optional = true }
 starkryoshka-field.workspace = true
 starkryoshka-transcript.workspace = true

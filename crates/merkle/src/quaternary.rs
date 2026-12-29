@@ -88,13 +88,16 @@ pub fn leaf_x4<T: Element>(indices: [u64; 4], values: [&[T]; 4]) -> Result<[Dige
     for i in 0..4 {
         s[12 + i] = [LEAF[i]; 4];
     }
-    let mut iters = values.map(|v| v.iter().flat_map(Element::coefficients));
+
     let mut digest = [[Fp::ZERO; 4]; 4];
-    for _ in 0..blocks {
-        for slot in &mut s[..12] {
-            for l in 0..4 {
-                slot[l] = iters[l].next().copied().unwrap_or_default();
-            }
+    for block in 0..blocks {
+        for (i, slot) in s[..12].iter_mut().enumerate() {
+            let pos = block * 12 + i;
+            *slot = if pos < lanes {
+                values.map(|v| v[pos / T::DEGREE].coefficients()[pos % T::DEGREE])
+            } else {
+                [Fp::ZERO; 4]
+            };
         }
         digest.copy_from_slice(&s[..4]);
         Poseidon2::permute_x4(&mut s);
@@ -287,19 +290,39 @@ impl Poseidon2Merkle4 {
     /// # Errors
     /// Rejects unsupported sizes.
     pub fn build(leaves: Vec<Digest>) -> Result<Self> {
+        let count = leaves.len();
+        Self::build_padded(leaves, count)
+    }
+
+    /// Extend a pre-hashed prefix with zero digests. Hash each wholly
+    /// padded subtree once per height.
+    /// # Errors
+    /// Rejects oversized prefixes or a target other than a power of four.
+    pub fn build_padded(mut leaves: Vec<Digest>, count: usize) -> Result<Self> {
         use rayon::prelude::*;
-        let bits = leaves.len().trailing_zeros();
-        if !leaves.len().is_power_of_two() || bits > 32 || !bits.is_multiple_of(2) {
+        if leaves.len() > count
+            || !count.is_power_of_two()
+            || count.trailing_zeros() > 32
+            || !count.trailing_zeros().is_multiple_of(2)
+        {
             return Err(Error::InvalidTreeSize);
         }
+        let mut active = leaves.len();
+        let mut pad = Digest::default();
+        leaves.resize(count, pad);
+        let bits = leaves.len().trailing_zeros();
         let mut levels = vec![leaves];
         for _ in 0..bits / 2 {
             let prev = levels.last().ok_or(Error::InvalidTreeSize)?;
             let next = if prev.len() >= 16 {
                 // Fill the exact parent level directly, without per-job
                 // vectors or concatenating a parallel flat_map.
-                let mut parents = vec![Digest::default(); prev.len() / 4];
-                parents
+                active = active.div_ceil(4);
+                if active < prev.len() / 4 {
+                    pad = node([pad; 4]);
+                }
+                let mut parents = vec![pad; prev.len() / 4];
+                parents[..active.next_multiple_of(4)]
                     .as_chunks_mut::<4>()
                     .0
                     .par_iter_mut()

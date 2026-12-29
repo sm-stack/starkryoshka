@@ -247,9 +247,10 @@ impl<A: Arith> Check<'_, A> {
             _ => self.public(op),
         }
     }
-    fn lookups(&mut self, late: &[A::V]) {
+    fn lookups(&mut self, mut pole_at: impl FnMut(&mut A, usize, A::V, A::V) -> A::V) {
+        let late = self.late;
         let f = self.fixed;
-        let bus = &self.relation.bus;
+
         let one = self.a.one();
         let zero = self.a.zero();
         let wide = self.a.sum(&[f[48], f[49], f[53], f[54]]);
@@ -277,9 +278,7 @@ impl<A: Arith> Check<'_, A> {
                     ),
                     _ => (f[61], f[62], self.v[127]),
                 };
-                let pole = self
-                    .a
-                    .dot(&[(bus.powers[1], x), (bus.powers[2], tag)], bus.gamma);
+                let pole = pole_at(self.a, i, x, tag);
                 let term = self.a.mul(mult, den);
                 num = self.a.fma(num, pole, term);
                 den = self.a.mul(den, pole);
@@ -310,6 +309,79 @@ impl Air for Shrink {
         rows: &Openings<A::V>,
         relation: &Relation<A::V>,
     ) -> A::V {
+        let mut check = Check::new(a, rows, relation);
+        let top = check.instructions();
+        check.ranges(top);
+        let bus = &relation.bus;
+        check.lookups(|a, _, x, tag| a.dot(&[(bus.powers[1], x), (bus.powers[2], tag)], bus.gamma));
+        check.acc
+    }
+
+    #[cfg(feature = "prover")]
+    fn samples<A: Arith<V = Ef>>(
+        &self,
+        a: &mut A,
+        at: &mut Openings,
+        step: &Openings,
+        relation: &Relation,
+        omit: usize,
+    ) -> [Ef; 9] {
+        let mut gates = [Ef::ZERO; 9];
+        let mut poles = [Ef::ZERO; TERMS];
+        let mut delta = [Ef::ZERO; TERMS];
+        let mut seen = 0;
+        let bus = &relation.bus;
+        let mut out = [Ef::ZERO; 9];
+        for i in 0..9 {
+            if i != 0 {
+                starkryoshka_field::packed::advance(at.as_flattened_mut(), step.as_flattened());
+            }
+            if omit == 2 && i < 2 {
+                continue;
+            }
+            let mut check = Check::new(a, at, relation);
+            // Two selector factors times a quadratic instruction. At
+            // round zero both real-row gate values are already zero.
+            if i < 5 {
+                check.instructions();
+                gates[i] = check.acc;
+            } else {
+                // The fifth forward difference is zero.
+                let u = gates[i - 1] - gates[i - 4];
+                let v = gates[i - 3] - gates[i - 2];
+                gates[i] = gates[i - 5] + (u + v + v) * Fp::from_u64(5);
+                check.acc = gates[i];
+            }
+            if i == omit && omit < 2 {
+                continue;
+            }
+            check.ranges(Ef::from_base(field(MAX_HI)));
+            // Each pole is affine, including the varying tags. Advance
+            // every denominator, even when its multiplicity is zero.
+            check.lookups(|a, j, x, tag| {
+                if seen < 2 {
+                    let value = a.dot(&[(bus.powers[1], x), (bus.powers[2], tag)], bus.gamma);
+                    if seen == 1 {
+                        delta[j] = value - poles[j];
+                        if omit == 1 {
+                            delta[j] *= Fp::HALF;
+                        }
+                    }
+                    poles[j] = value;
+                } else {
+                    poles[j] += delta[j];
+                }
+                poles[j]
+            });
+            seen += 1;
+            out[i] = check.acc;
+        }
+        out
+    }
+}
+
+impl<'a, A: Arith> Check<'a, A> {
+    fn new(a: &'a mut A, rows: &'a Openings<A::V>, relation: &'a Relation<A::V>) -> Self {
         let [fixed, main, first, late] = rows;
         let read = |i: usize, offset: usize| {
             if i < 64 {
@@ -321,7 +393,7 @@ impl Air for Shrink {
         let v = core::array::from_fn(|i| read(physical(i), 0));
         let next = core::array::from_fn(|i| read(raw(i), 64));
         let zero = a.zero();
-        let mut check = Check {
+        Self {
             a,
             v,
             late,
@@ -330,32 +402,97 @@ impl Air for Shrink {
             fixed,
             relation,
             acc: zero,
-        };
-        let shift = check.a.base(field(H));
-        let radix = check.a.base(field(B));
-        let top = check.a.base(field(MAX_HI));
+        }
+    }
+    fn instructions(&mut self) -> A::V {
+        let shift = self.a.base(field(H));
+        let radix = self.a.base(field(B));
+        // Preserve the circuit constant allocation order.
+        let top = self.a.base(field(MAX_HI));
         for j in 0..16 {
             let index = 36 + 3 * j;
-            let pair = check.a.fma(radix, v[index + 1], v[index]);
-            check.k[j] = check.a.sub(pair, shift);
+            let pair = self.a.fma(radix, self.v[index + 1], self.v[index]);
+            self.k[j] = self.a.sub(pair, shift);
         }
-        let mut acc = zero;
+        let mut acc = self.a.zero();
         for op in 1..=LAST {
-            let flag = check.a.mul(fixed[48 + op % 8], fixed[56 + op / 8]);
-            if !check.a.absent(flag) {
-                check.acc = zero;
-                check.instruction(op);
-                acc = check.a.fma(flag, check.acc, acc);
+            let flag = self.a.mul(self.fixed[48 + op % 8], self.fixed[56 + op / 8]);
+            if !self.a.absent(flag) {
+                self.acc = self.a.zero();
+                self.instruction(op);
+                acc = self.a.fma(flag, self.acc, acc);
             }
         }
-        check.acc = acc;
+        self.acc = acc;
+        top
+    }
+    fn ranges(&mut self, top: A::V) {
         for j in 0..16 {
             let index = 36 + 3 * j;
-            let delta = check.a.sub(v[index + 1], top);
-            let low = check.a.mul(delta, v[index + 2]);
-            check.eq(low, v[index]);
+            let delta = self.a.sub(self.v[index + 1], top);
+            let low = self.a.mul(delta, self.v[index + 2]);
+            self.eq(low, self.v[index]);
         }
-        check.lookups(late);
-        check.acc
+    }
+}
+
+#[cfg(all(feature = "prover", test))]
+#[test]
+fn line_samples_match_full_air() {
+    use starkryoshka_rvm::{
+        air::Native,
+        proof::late::{Early, Lookup, Point},
+    };
+    let mut seed = 47u64;
+    let mut value = || {
+        Ef(core::array::from_fn(|_| {
+            seed = seed.wrapping_mul(0x94d0_49bb_1331_11eb).wrapping_add(17);
+            Fp::from_u64(seed)
+        }))
+    };
+    let mut lookup = || Lookup {
+        powers: core::array::from_fn(|_| value()),
+        gamma: value(),
+    };
+    let (bus, early) = (lookup(), lookup());
+    let rel = Relation {
+        point: Point {
+            early: Early {
+                bus: early,
+                rho: value(),
+            },
+            z: value(),
+            w: value(),
+            quotient: value(),
+        },
+        bus,
+        alpha: value(),
+        public: core::array::from_fn(|_| value()),
+    };
+    for omit in [0, 1, 2] {
+        let mut row: Openings = core::array::from_fn(|_| core::array::from_fn(|_| value()));
+        let mut step: Openings = core::array::from_fn(|_| core::array::from_fn(|_| value()));
+        if omit == 2 {
+            // Degree-four gate vanishes at both endpoints: one selector
+            // vanishes on the left and the other on the right.
+            row[0][48..56].fill(Ef::ZERO);
+            for j in 56..60 {
+                step[0][j] = -row[0][j];
+            }
+        }
+        let mut at = row;
+        let samples = Shrink.samples(&mut Native, &mut at, &step, &rel, omit);
+        for (i, sample) in samples.into_iter().enumerate() {
+            if i >= 2 || (omit < 2 && i != omit) {
+                assert_eq!(
+                    sample,
+                    Shrink.evaluate(&mut Native, &row, &rel),
+                    "sample {i} omit {omit}"
+                );
+            }
+            for (x, &d) in row.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
+                *x += d;
+            }
+        }
     }
 }

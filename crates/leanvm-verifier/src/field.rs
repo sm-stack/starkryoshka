@@ -375,6 +375,16 @@ impl AddAssign for E {
     }
 }
 
+/// Value-only kernel shared with the opening generator.
+#[inline]
+pub(crate) fn extension_product([a0, a1, a2]: [u64; 3], [b0, b1, b2]: [u64; 3]) -> [u64; 3] {
+    let (p0, p1, p2) = (clmul(a0, b0), clmul(a1, b1), clmul(a2, b2));
+    let e1 = clmul(a0 ^ a1, b0 ^ b1) ^ p0 ^ p1;
+    let e2 = clmul(a0 ^ a2, b0 ^ b2) ^ p0 ^ p2 ^ p1;
+    let e3 = clmul(a1 ^ a2, b1 ^ b2) ^ p1 ^ p2;
+    [reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2)]
+}
+
 impl Mul for E {
     type Output = Self;
     /// Karatsuba: six base products into the coefficients of y^0..y^4, then y^3 = y + 1 folds them back into three
@@ -382,11 +392,8 @@ impl Mul for E {
     fn mul(self, rhs: Self) -> Self {
         bump(Op::EMul);
         let (a, b) = (self, rhs);
-        let (p0, p1, p2) = (clmul(a.c0, b.c0), clmul(a.c1, b.c1), clmul(a.c2, b.c2));
-        let e1 = clmul(a.c0 ^ a.c1, b.c0 ^ b.c1) ^ p0 ^ p1;
-        let e2 = clmul(a.c0 ^ a.c2, b.c0 ^ b.c2) ^ p0 ^ p2 ^ p1;
-        let e3 = clmul(a.c1 ^ a.c2, b.c1 ^ b.c2) ^ p1 ^ p2;
-        let out = Self::new(reduce(p0 ^ e3), reduce(e1 ^ e3 ^ p2), reduce(e2 ^ p2));
+        let [c0, c1, c2] = extension_product(e_word(a), e_word(b));
+        let out = Self::new(c0, c1, c2);
         #[cfg(feature = "witness")]
         let out = crate::witness::binary(a, b, out, true);
         flow::product(e_word(a), e_word(b), e_word(out));

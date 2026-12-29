@@ -1,7 +1,7 @@
 //! The program a proof is about, prepared once so that verifying many proofs of it hashes its bytecode once.
 
 use crate::field::{E, K};
-use crate::hash::{Digest, keccak_hash};
+use crate::hash::Digest;
 use crate::layout::{
     BUS_BITS, KECCAK_FLAG_IN_ODD, KECCAK_FLAG_OUT_ODD, KECCAK_FLAG_PLACE, KECCAK_FLAG_STATE, KECCAK_FLAG_TWO,
     KECCAK_FLAG_VAL, KECCAK_FLAGS, MAX_LOG_BYTECODE, N_TABLES, OP_DEREF, OP_KECCAK, OP_SET, TAG,
@@ -10,6 +10,7 @@ use crate::multilinear::eq_kernel;
 use crate::{BytecodeClaim, VerifierError, require};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use starkryoshka_transcript::{Hasher, Keccak256Hasher};
 
 /// The stacked bytecode multilinear, prepared to be evaluated, and the Fiat-Shamir IV it gives every transcript.
 ///
@@ -39,18 +40,7 @@ impl Bytecode {
     /// # Errors
     /// Rejects a bytecode that is not the encoding of a program (`is_valid_encoding_of_a_leanisa_program`).
     pub fn new(stacked_bytecode: &[u64]) -> Result<Self, VerifierError> {
-        require(
-            is_valid_encoding_of_a_leanisa_program(stacked_bytecode),
-            VerifierError::BytecodeShape,
-        )?;
-        let fiat_shamir_iv = {
-            let iv_preimage: Vec<u8> = TAG
-                .iter()
-                .copied()
-                .chain(stacked_bytecode.iter().flat_map(|word| word.to_le_bytes()))
-                .collect();
-            keccak_hash(&iv_preimage)
-        };
+        let fiat_shamir_iv = validated_iv(stacked_bytecode)?;
         let blocks = stacked_bytecode
             .chunks(1 << BLOCK_LOG)
             .map(|block| {
@@ -117,6 +107,25 @@ impl Bytecode {
             .map(|(block, &weight)| weight * block_value(block))
             .sum())
     }
+}
+
+/// Validate the encoding before deriving its IV. The opening only needs this
+/// stream, not the index used to answer repeated multilinear evaluations.
+pub(crate) fn validated_iv(words: &[u64]) -> Result<Digest, VerifierError> {
+    require(
+        is_valid_encoding_of_a_leanisa_program(words),
+        VerifierError::BytecodeShape,
+    )?;
+    let mut hash = Keccak256Hasher::default();
+    hash.update(TAG);
+    let mut buffer = [0u8; 8192];
+    for chunk in words.chunks(buffer.len() / 8) {
+        for (dst, word) in buffer.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+            *dst = word.to_le_bytes();
+        }
+        hash.update(&buffer[..chunk.len() * 8]);
+    }
+    Ok(Digest(hash.finalize()))
 }
 
 fn is_valid_encoding_of_a_leanisa_program(stacked_bytecode: &[u64]) -> bool {

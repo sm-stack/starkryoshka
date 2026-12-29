@@ -179,6 +179,29 @@ pub trait Air {
         row: &Openings<A::V>,
         relation: &Relation<A::V>,
     ) -> A::V;
+
+    /// Prover samples on `at + j * step`. At round zero both endpoints
+    /// vanish. Otherwise Gruen's claim supplies the omitted endpoint.
+    #[cfg(feature = "prover")]
+    fn samples<A: Arith<V = Ef>>(
+        &self,
+        a: &mut A,
+        at: &mut Openings,
+        step: &Openings,
+        relation: &Relation,
+        omit: usize,
+    ) -> [Ef; DEGREE + 1] {
+        core::array::from_fn(|i| {
+            if i != 0 {
+                starkryoshka_field::packed::advance(at.as_flattened_mut(), step.as_flattened());
+            }
+            if (i == omit && omit < 2) || (omit == 2 && i < 2) {
+                Ef::ZERO
+            } else {
+                self.evaluate(a, at, relation)
+            }
+        })
+    }
 }
 
 fn begin(air: &impl Air, key: &Key, public: PublicInputs) -> Result<StageATranscript> {

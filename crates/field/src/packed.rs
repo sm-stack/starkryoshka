@@ -217,6 +217,15 @@ pub(crate) fn dif_ext(lo: &mut [Ef; 4], hi: &mut [Ef; 4], tw: [Fp; 4]) {
 pub fn butterfly<const INVERSE: bool>(lo: &mut [Fp; 4], hi: &mut [Fp; 4], tw: [Fp; 4]) {
     let a = Packed::new(*lo);
     let b = Packed::new(*hi);
+    // AArch64 DIF can leave the product in scalar registers all the
+    // way to the store. Only the sum and difference need NEON.
+    #[cfg(target_arch = "aarch64")]
+    if !INVERSE {
+        *lo = (a + b).unpack();
+        let diff = (a - b).unpack();
+        *hi = core::array::from_fn(|j| diff[j] * tw[j]);
+        return;
+    }
     let w = Packed::new(tw);
     let v = if INVERSE { b * w } else { b };
     *lo = (a + v).unpack();

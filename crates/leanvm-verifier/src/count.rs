@@ -165,6 +165,9 @@ mod counters {
     }
 
     pub(super) fn paused<T>(f: impl FnOnce() -> T) -> T {
+        if !ENABLED.load(Relaxed) {
+            return f();
+        }
         let was = PAUSED.swap(true, Relaxed);
         let out = f();
         PAUSED.store(was, Relaxed);

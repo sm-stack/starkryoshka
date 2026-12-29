@@ -106,6 +106,10 @@ impl Replay {
         rows
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Replay checks both dependent bus prefixes and the reference trace in the same order"
+    )]
     pub(in crate::leanvm) fn scan(
         &mut self,
         exec: &mut Execution,
@@ -144,7 +148,13 @@ impl Replay {
             let prior = [step(&self.one, 0), step(&self.one, 3), step(&self.two, 0)];
             acc.rho = load(&self.one, r, 6);
             acc.sum = Ef::ZERO;
-            let bus1 = acc.first_row(&mut self.one, r, &f, &m, &rel.point)?;
+            acc.arithmetic_row(&mut self.one, r, &f, &m, &rel.point);
+            let bus1 = Arithmetic::first_bus(
+                |i, v| store(&mut self.one, r, 15 + 3 * i, v),
+                &f,
+                &m,
+                &rel.point,
+            )?;
             if f[END] == Ef::ONE {
                 let id =
                     usize::try_from(f[12].0[0].as_u64() - 1).map_err(|_| RvmError::Relation)?;
@@ -153,7 +163,7 @@ impl Replay {
                 assert_eq!(acc.powers.pop(), Some(acc.powers[id]));
             }
             let bus2 = second_row(
-                &mut self.two,
+                |i, v| store(&mut self.two, r, 3 + 3 * i, v),
                 r,
                 &self.base,
                 &rel.point,

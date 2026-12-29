@@ -74,8 +74,7 @@ impl<A: Arith> Add for X<'_, A> {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
         let mut a = self.0.borrow_mut();
-        let unit = a.one();
-        Self(self.0, a.fma(unit, self.1, rhs.1))
+        Self(self.0, a.add(self.1, rhs.1))
     }
 }
 impl<A: Arith> Sub for X<'_, A> {

@@ -273,12 +273,20 @@ impl DifPlan {
             return Ok(());
         }
         let mut width = n;
-        while width > L1_BLOCK {
+        let l2_block = if T::DEGREE == 1 { 1 << 16 } else { 1 << 14 };
+        while width > l2_block {
             let half = width / 2;
             Self::butterfly_stage(values, &self.twiddles[half..2 * half], width);
             width = half;
         }
-        let block_len = width;
+        for tile in values.chunks_exact_mut(width) {
+            let mut size = width;
+            while size > L1_BLOCK {
+                Self::butterfly_stage(tile, &self.twiddles[size / 2..size], size);
+                size /= 2;
+            }
+        }
+        let block_len = width.min(L1_BLOCK);
         for chunk in values.chunks_exact_mut(block_len) {
             let mut w = block_len;
             while w > 4 {

@@ -9,6 +9,7 @@ use crate::{
     proof::late::{BaseTables, Early, Lookup, Point, Prover, QUOTIENT},
 };
 use alloc::{vec, vec::Vec};
+use rayon::prelude::*;
 
 #[cfg(all(test, feature = "test-vectors"))]
 pub(in crate::leanvm) mod replay;
@@ -26,18 +27,13 @@ fn load(table: &[Fp], r: usize, col: usize) -> Ef {
     Ef(core::array::from_fn(|i| table[slot(r, col + i)]))
 }
 
-fn pairs<const N: usize>(
-    table: &mut [Fp],
-    r: usize,
-    start: usize,
-    terms: [(Ef, Ef); N],
-) -> Result<Ef> {
+fn pairs<const N: usize>(mut write: impl FnMut(usize, Ef), terms: [(Ef, Ef); N]) -> Result<Ef> {
     let mut den = terms.map(|(count, value)| if count == Ef::ZERO { Ef::ONE } else { value });
     Ef::batch_inv_in_place(&mut den, &mut [Ef::ZERO; N]).map_err(|_| RvmError::Relation)?;
     let mut sum = Ef::ZERO;
     for i in 0..N / 2 {
         let value = terms[2 * i].0 * den[2 * i] + terms[2 * i + 1].0 * den[2 * i + 1];
-        store(table, r, start + 3 * i, value);
+        write(i, value);
         sum += value;
     }
     Ok(sum)
@@ -72,18 +68,17 @@ impl Arithmetic {
             carry: Ef::ZERO,
         }
     }
-    fn first_row(
+    fn arithmetic_row(
         &mut self,
         table: &mut [Fp],
         r: usize,
         f: &[Ef; 84],
         m: &[Ef; 84],
         point: &Point,
-    ) -> Result<Ef> {
-        let bus = &point.early.bus;
+    ) {
         if f[WIRE] == Ef::ONE {
             self.instruction(table, r, f);
-            return Ok(Ef::ZERO);
+            return;
         }
         if f[SOURCE] == Ef::ONE || f[NODE] == Ef::ONE {
             self.accumulate(table, r, f, m, point);
@@ -94,6 +89,18 @@ impl Arithmetic {
                 .fold(Fp::ZERO, |v, i| v * Fp::TWO + m[i].0[0]);
             table[slot(r, 60)] = (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
         }
+    }
+
+    fn first_bus(
+        write: impl FnMut(usize, Ef),
+        f: &[Ef; 84],
+        m: &[Ef; 84],
+        point: &Point,
+    ) -> Result<Ef> {
+        if f[WIRE] == Ef::ONE {
+            return Ok(Ef::ZERO);
+        }
+        let bus = &point.early.bus;
         let mut native = Native;
         let ctx = RefCell::new(&mut native);
         let x = |v| X(&ctx, v);
@@ -104,7 +111,7 @@ impl Arithmetic {
             x(bus.powers[192]),
             x(bus.gamma),
         );
-        pairs(table, r, 15, terms.map(|(num, den)| (num.1, den.1)))
+        pairs(write, terms.map(|(num, den)| (num.1, den.1)))
     }
     fn instruction(&mut self, late: &mut [Fp], r: usize, f: &[Ef; 84]) {
         for j in 0..4 {
@@ -152,7 +159,7 @@ impl Arithmetic {
 }
 
 fn second_row(
-    table: &mut [Fp],
+    write: impl FnMut(usize, Ef),
     r: usize,
     [fixed, main]: &Base,
     point: &Point,
@@ -182,7 +189,7 @@ fn second_row(
         x(bus.powers[192]),
         x(bus.gamma),
     );
-    pairs(table, r, 3, terms.map(|(num, den)| (num.1, den.1)))
+    pairs(write, terms.map(|(num, den)| (num.1, den.1)))
 }
 
 impl Execution {
@@ -203,14 +210,40 @@ impl Execution {
         let mut table = vec![Fp::ZERO; SIZE];
         let mut sum = Ef::ZERO;
         let mut acc = Arithmetic::new(point);
-        for r in 0..count {
-            let f = row(fixed, r);
-            let m = row(main, r);
-            if r > 0 {
-                store(&mut table, r, 3, acc.sum);
+        // Inversions are independent. Keep the arithmetic dependencies,
+        // wire reads and exclusive bus prefix in their original order.
+        for start in (0..count).step_by(8192) {
+            let batch = (start..count.min(start + 8192))
+                .into_par_iter()
+                .map(|r| {
+                    let mut fractions = [Ef::ZERO; 12];
+                    let step = Arithmetic::first_bus(
+                        |i, v| fractions[i] = v,
+                        &row(fixed, r),
+                        &row(main, r),
+                        point,
+                    )?;
+                    Ok((fractions, step))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (r, (fractions, step)) in (start..).zip(batch) {
+                if r > 0 {
+                    store(&mut table, r, 3, acc.sum);
+                }
+                store(&mut table, r, 0, sum);
+                sum += step;
+                if fixed[slot(r, WIRE)] == Fp::ZERO {
+                    for (i, v) in fractions.into_iter().enumerate() {
+                        store(&mut table, r, 15 + 3 * i, v);
+                    }
+                }
+                if [WIRE, SOURCE, NODE, CANON]
+                    .iter()
+                    .any(|&c| fixed[slot(r, c)] != Fp::ZERO)
+                {
+                    acc.arithmetic_row(&mut table, r, &row(fixed, r), &row(main, r), point);
+                }
             }
-            store(&mut table, r, 0, sum);
-            sum += acc.first_row(&mut table, r, &f, &m, point)?;
         }
         if sum != Ef::ZERO || acc.sum != Ef::ZERO || acc.values.len() != self.w.cells.len() {
             return Err(RvmError::Relation);
@@ -226,9 +259,22 @@ impl Execution {
     ) -> Result<Columns> {
         let mut table = vec![Fp::ZERO; SIZE];
         let mut sum = Ef::ZERO;
-        for r in 0..count {
-            store(&mut table, r, 0, sum);
-            sum += second_row(&mut table, r, base, point, first, bus)?;
+        for start in (0..count).step_by(8192) {
+            let batch = (start..count.min(start + 8192))
+                .into_par_iter()
+                .map(|r| {
+                    let mut fractions = [Ef::ZERO; 7];
+                    let step = second_row(|i, v| fractions[i] = v, r, base, point, first, bus)?;
+                    Ok((fractions, step))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (r, (fractions, step)) in (start..).zip(batch) {
+                store(&mut table, r, 0, sum);
+                sum += step;
+                for (i, v) in fractions.into_iter().enumerate() {
+                    store(&mut table, r, 3 + 3 * i, v);
+                }
+            }
         }
         if sum != Ef::ZERO {
             return Err(RvmError::Relation);

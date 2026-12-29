@@ -341,6 +341,16 @@ fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>
     Ok(result)
 }
 impl Prover for Execution<'_> {
+    fn prepare(&self) -> Result<(late::BaseTables, Option<Vec<Fp>>), RvmError> {
+        let [fixed, main, first] = tables(self.guest, self.proof, false, [true; 3])?;
+        Ok((
+            late::BaseTables {
+                columns: [fixed.into(), main.into()],
+                rows: self.rows,
+            },
+            Some(first),
+        ))
+    }
     fn base(&self) -> Result<late::BaseTables, RvmError> {
         let [fixed, main, _] = tables(self.guest, self.proof, false, [true, true, false])?;
         Ok(late::BaseTables {

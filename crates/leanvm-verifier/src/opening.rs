@@ -3,15 +3,16 @@
 //! coefficients are LSB first in the additive novel basis.
 use crate::{
     BytecodeClaim, E, K, QUERY_GRINDING_BITS, VerifierError, derive_config,
-    field::powers,
+    field::{base_mul, extension_product},
     hash::{Digest, keccak_hash},
-    multilinear::{eq_eval, eq_kernel},
+    multilinear::eq_eval,
     require,
-    sponge::{OuterDigest, Sponge, digest_words, hash_leaf, hash_pair},
+    sponge::{OuterDigest, Sponge, digest_words, hash_pair, leaves, pairs},
     transcript::Transcript,
     whir::{Subspace, WhirConfig, verify_config},
 };
 use alloc::{vec, vec::Vec};
+use rayon::prelude::*;
 use starkryoshka_transcript::poseidon2::encode;
 
 pub const QUERIES: [usize; 4] = [66, 38, 26, 21];
@@ -61,34 +62,94 @@ pub fn verify(
     transcript.finish()
 }
 
-// Stack lanes for a row in natural order. At bit j the normalized
-// subspace polynomial is constant over the bottom j bits and toggles by
-// one across the two halves. This gives an in-place additive FFT.
+// No witness origins or counting hooks on generator intermediates.
+#[derive(Clone, Copy, Default)]
+struct Value([u64; 3]);
+impl Value {
+    fn scalar(self) -> E {
+        let [a, b, c] = self.0;
+        E::new(a, b, c)
+    }
+    fn xor(self, other: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] ^ other.0[i]))
+    }
+    fn scale(self, k: u64) -> Self {
+        Self(self.0.map(|v| base_mul(v, k)))
+    }
+    fn product(self, other: Self) -> Self {
+        Self(extension_product(self.0, other.0))
+    }
+}
+
+// Multiplication by a twist is binary linear. Build tables by doubling the
+// basis modulo x^64+x^4+x^3+x+1, then XOR the independent contributions.
+fn butterflies<const STRIDE: usize, const DIGITS: usize>(block: &mut [u64], mut twist: u64, width: usize) {
+    let mut table = [[0u64; STRIDE]; DIGITS];
+    for row in &mut table {
+        let mut n = 1;
+        while n < STRIDE {
+            for i in 0..n {
+                row[n + i] = row[i] ^ twist;
+            }
+            twist = (twist << 1) ^ (0x1b * (twist >> 63));
+            n *= 2;
+        }
+    }
+    let (lo, hi) = block.split_at_mut(block.len() / 2);
+    for (a, b) in lo.chunks_exact_mut(width).zip(hi.chunks_exact_mut(width)) {
+        // Validated slots 0..3 and 15 are identically zero. Each has four
+        // sublanes in reversed order. The FFT never mixes different lanes.
+        let start = if width == WIDTH { 4 } else { 0 };
+        for (x, y) in a[start..start + 48].iter_mut().zip(&mut b[start..start + 48]) {
+            let mut v = *y;
+            for row in &table {
+                *x ^= row[usize::from(v.to_le_bytes()[0]) & (STRIDE - 1)];
+                v >>= STRIDE.trailing_zeros();
+            }
+            *y ^= *x;
+        }
+    }
+}
+
 fn encode_rows(values: &mut [u64], width: usize, mu: usize) {
     let depth = (values.len() / width).trailing_zeros() as usize;
     let subspace = Subspace::new(mu);
     let basis: Vec<_> = (0..depth).map(|i| subspace.at(K(1 << i))).collect();
     let (first, others) = values.split_at_mut(width << mu);
-    for block in others.chunks_exact_mut(first.len()) {
-        block.copy_from_slice(first);
-    }
-    for bit in (0..mu).rev() {
-        let half = width << bit;
+    others
+        .par_chunks_exact_mut(first.len())
+        .for_each(|block| block.copy_from_slice(first));
+    let apply = |bit: usize, index: usize, block: &mut [u64]| {
         let mut twist = 0;
-        for (index, block) in values.chunks_exact_mut(2 * half).enumerate() {
-            if index != 0 {
-                let changes = index ^ (index - 1);
-                for row in &basis[bit + 1..bit + 1 + changes.count_ones() as usize] {
-                    twist ^= row[bit].limb();
+        let mut bits = index;
+        while bits != 0 {
+            twist ^= basis[bit + 1 + bits.trailing_zeros() as usize][bit].limb();
+            bits &= bits - 1;
+        }
+        if bit < 4 {
+            butterflies::<16, 16>(block, twist, width);
+        } else {
+            butterflies::<256, 8>(block, twist, width);
+        }
+    };
+    // Finish the low layers without cycling the whole codeword through RAM.
+    let low = mu.min(8);
+    for bit in (low..mu).rev() {
+        values
+            .par_chunks_exact_mut(width << (bit + 1))
+            .enumerate()
+            .for_each(|(i, block)| apply(bit, i, block));
+    }
+    values
+        .par_chunks_exact_mut(width << low)
+        .enumerate()
+        .for_each(|(tile, values)| {
+            for bit in (0..low).rev() {
+                for (i, block) in values.chunks_exact_mut(width << (bit + 1)).enumerate() {
+                    apply(bit, (tile << (low - bit - 1)) + i, block);
                 }
             }
-            let (lo, hi) = block.split_at_mut(half);
-            for (a, b) in lo.iter_mut().zip(hi) {
-                *a ^= crate::field::base_mul(twist, *b);
-                *b ^= *a;
-            }
-        }
-    }
+        });
 }
 
 struct Tree {
@@ -98,31 +159,49 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(coefficients: &[E], level: usize, mu: usize, rate: usize) -> Self {
-        let width = if level == 0 { WIDTH } else { 48 };
-        let len = 1 << (mu + rate);
-        let mut table = vec![0; len * width];
-        if level == 0 {
-            for (row, values) in table.chunks_exact_mut(width).zip(coefficients.chunks_exact(width)) {
-                for (out, v) in row.iter_mut().zip(values.iter().rev()) {
-                    *out = v.limbs()[0];
+    fn guest(words: &[u64]) -> Self {
+        let mut table = vec![0; words.len() << 4];
+        table[..words.len()]
+            .par_chunks_exact_mut(WIDTH)
+            .enumerate()
+            .for_each(|(i, row)| {
+                for (j, v) in row.iter_mut().rev().enumerate() {
+                    *v = words[(j << (N - 6)) + i];
                 }
-            }
-        } else {
-            for (word, value) in table.as_chunks_mut::<3>().0.iter_mut().zip(coefficients) {
-                word.copy_from_slice(&value.limbs());
-            }
+            });
+        Self::build(table, WIDTH, N - 6)
+    }
+
+    fn extension(coefficients: &[Value], mu: usize, rate: usize) -> Self {
+        let mut table = vec![0; 48 << (mu + rate)];
+        for (word, value) in table.as_chunks_mut::<3>().0.iter_mut().zip(coefficients) {
+            *word = value.0;
         }
+        Self::build(table, 48, mu)
+    }
+
+    fn build(mut table: Vec<u64>, width: usize, mu: usize) -> Self {
+        let len = table.len() / width;
         encode_rows(&mut table, width, mu);
         let mut hashes = vec![[starkryoshka_field::Fp::ZERO; 4]; 2 * len];
-        let mut words = [K::ZERO; WIDTH];
-        for (leaf, row) in hashes[len..].iter_mut().zip(table.chunks_exact(width)) {
-            for (dst, &v) in words.iter_mut().zip(row) {
-                *dst = K(v);
-            }
-            *leaf = hash_leaf(&words[..width]);
+        hashes[len..]
+            .as_chunks_mut::<4>()
+            .0
+            .par_iter_mut()
+            .zip(table.par_chunks_exact(4 * width))
+            .for_each(|(out, rows)| *out = leaves(rows, width));
+        let mut n = len / 2;
+        while n >= 4 {
+            let (parents, children) = hashes.split_at_mut(2 * n);
+            parents[n..]
+                .as_chunks_mut::<4>()
+                .0
+                .par_iter_mut()
+                .zip(children.par_chunks_exact(8))
+                .for_each(|(out, input)| *out = pairs(input));
+            n /= 2;
         }
-        for i in (1..len).rev() {
+        for i in (1..4).rev() {
             hashes[i] = hash_pair(hashes[2 * i], hashes[2 * i + 1]);
         }
         Self { width, table, hashes }
@@ -171,15 +250,11 @@ impl Writer {
         self.sponge.observe(E::new(c, d, 0));
     }
     fn queries(&mut self, depth: usize, count: usize) -> Result<Vec<usize>, VerifierError> {
-        for n in 0..=u64::MAX {
-            let nonce = E::new(n, 0, 0);
-            let mut s = self.sponge.clone();
-            if s.absorb_nonce(nonce) & ((1 << QUERY_GRINDING_BITS) - 1) == 0 {
-                self.sponge = s;
-                self.front.extend(nonce.to_bytes());
-                break;
-            }
-        }
+        let nonce = self
+            .sponge
+            .grind((1 << QUERY_GRINDING_BITS) - 1)
+            .ok_or(VerifierError::GrindingNonce)?;
+        self.front.extend(nonce.to_bytes());
         let mut queries = Vec::with_capacity(count);
         while queries.len() < count {
             let words = self.sponge.sample().limbs();
@@ -190,41 +265,145 @@ impl Writer {
         }
         Ok(queries)
     }
-    fn fold(&mut self, table: &mut Vec<E>, weights: &mut Vec<E>) {
-        let mut constant = E::ZERO;
-        let mut quadratic = E::ZERO;
-        for ([a, b], [c, d]) in table.as_chunks::<2>().0.iter().zip(weights.as_chunks::<2>().0) {
-            constant += *a * *c;
-            quadratic += (*a + *b) * (*c + *d);
-        }
-        self.scalar(constant);
-        self.scalar(quadratic);
-        let coin = self.sponge.sample();
-        for values in [table, weights] {
-            for i in 0..values.len() / 2 {
-                values[i] = values[2 * i] + coin * (values[2 * i] + values[2 * i + 1]);
+
+    fn coin(&mut self, [c, q]: [Value; 2]) -> Value {
+        self.scalar(c.scalar());
+        self.scalar(q.scalar());
+        Value(self.sponge.sample().limbs())
+    }
+    fn fold(&mut self, table: &mut Vec<Value>, weights: &mut Vec<Value>) {
+        let coin = self.coin(messages(table, weights));
+        fold(table, coin);
+        fold(weights, coin);
+    }
+
+    // The equality weight of each claim factors over the high six lane
+    // bits and the remaining row bits. Contract rows first for the six
+    // tiny sumchecks, then reconstruct the folded column only once.
+    fn lanes(&mut self, words: &[u64], claims: &[BytecodeClaim; 2], mix: E) -> (Vec<Value>, Vec<Value>) {
+        const ROWS: usize = 1 << (N - 6);
+        let mut terms = core::array::from_fn::<_, 2, _>(|i| {
+            let (row, lane) = claims[i].point.split_at(N - 6);
+            let weights = eq(row, Value(E::ONE.limbs()));
+            let sums: Vec<_> = words
+                .par_chunks_exact(ROWS)
+                .map(|col| {
+                    col.iter().zip(&weights).fold(
+                        Value::default(),
+                        |a, (&v, &w)| if v == 0 { a } else { a.xor(w.scale(v)) },
+                    )
+                })
+                .collect();
+            (sums, eq(lane, Value([E::ONE, mix][i].limbs())), weights)
+        });
+        let mut point = Vec::new();
+        for _ in 0..6 {
+            let msg = terms.each_ref().map(|(col, lane, _)| messages(col, lane));
+            let coin = self.coin(add_messages(msg[0], msg[1]));
+            point.push(coin.scalar());
+            for (col, lane, _) in &mut terms {
+                fold(col, coin);
+                fold(lane, coin);
             }
-            values.truncate(values.len() / 2);
         }
+        let coeffs = eq(&point, Value(E::ONE.limbs()));
+        (0..ROWS)
+            .into_par_iter()
+            .map(|i| {
+                let v = coeffs.iter().enumerate().fold(Value::default(), |sum, (j, &c)| {
+                    let word = words[j * ROWS + i];
+                    if word == 0 { sum } else { sum.xor(c.scale(word)) }
+                });
+                let w = terms
+                    .iter()
+                    .fold(Value::default(), |sum, (_, lane, row)| sum.xor(lane[0].product(row[i])));
+                (v, w)
+            })
+            .unzip()
     }
 }
 
-fn glue(weights: &mut [E], point: &[E], lambda: E, queries: &[usize]) {
-    for (w, v) in weights.iter_mut().zip(eq_kernel(point)) {
-        *w += lambda * v;
+fn add_messages(a: [Value; 2], b: [Value; 2]) -> [Value; 2] {
+    [a[0].xor(b[0]), a[1].xor(b[1])]
+}
+
+fn messages(table: &[Value], weights: &[Value]) -> [Value; 2] {
+    table
+        .as_chunks::<2>()
+        .0
+        .par_iter()
+        .zip(weights.as_chunks::<2>().0)
+        .with_min_len(1024)
+        .map(|(&[a, b], &[c, d])| [a.product(c), a.xor(b).product(c.xor(d))])
+        .reduce(Default::default, add_messages)
+}
+
+fn fold(values: &mut Vec<Value>, coin: Value) {
+    *values = values
+        .as_chunks::<2>()
+        .0
+        .par_iter()
+        .with_min_len(1024)
+        .map(|&[a, b]| a.xor(coin.product(a.xor(b))))
+        .collect();
+}
+
+fn eq(point: &[E], scalar: Value) -> Vec<Value> {
+    let mut values = vec![Value::default(); 1 << point.len()];
+    values[0] = scalar;
+    for (bit, r) in point.iter().enumerate() {
+        let (lo, hi) = values[..2 << bit].split_at_mut(1 << bit);
+        let x = Value(r.limbs());
+        lo.par_iter_mut().zip(hi).with_min_len(1024).for_each(|(a, b)| {
+            *b = a.product(x);
+            *a = a.xor(*b);
+        });
     }
+    values
+}
+
+fn glue(weights: &mut [Value], point: &[E], lambda: E, queries: &[usize]) {
+    let lambda = Value(lambda.limbs());
     let subspace = Subspace::new(point.len());
-    for (scalar, &index) in powers(lambda, queries.len() + 2).into_iter().skip(2).zip(queries) {
-        let mut coeffs = vec![scalar];
-        for v in subspace.at(K(index as u64)).into_iter().take(point.len()) {
-            let before = coeffs.len();
-            for j in 0..before {
-                coeffs.push(coeffs[j] * v);
-            }
-        }
-        for (w, c) in weights.iter_mut().zip(coeffs) {
-            *w += c;
-        }
+    let mut power = lambda;
+    let terms: Vec<_> = queries
+        .iter()
+        .map(|&index| {
+            power = power.product(lambda);
+            (power, subspace.at(K(index as u64)))
+        })
+        .collect();
+    let count = weights.len();
+    let contributions = terms
+        .par_iter()
+        .fold(
+            || (vec![Value::default(); count], vec![Value::default(); count]),
+            |(mut total, mut temp), (scalar, basis)| {
+                temp[0] = *scalar;
+                for (bit, v) in basis.iter().take(point.len()).enumerate() {
+                    let (lo, hi) = temp[..2 << bit].split_at_mut(1 << bit);
+                    for (dst, src) in hi.iter_mut().zip(lo) {
+                        *dst = src.scale(v.limb());
+                    }
+                }
+                for (t, &c) in total.iter_mut().zip(&temp) {
+                    *t = t.xor(c);
+                }
+                (total, temp)
+            },
+        )
+        .map(|(v, _)| v)
+        .reduce(
+            || vec![Value::default(); count],
+            |mut a, b| {
+                for (t, c) in a.iter_mut().zip(b) {
+                    *t = t.xor(c);
+                }
+                a
+            },
+        );
+    for ((w, v), c) in weights.iter_mut().zip(eq(point, lambda)).zip(contributions) {
+        *w = w.xor(v).xor(c);
     }
 }
 
@@ -238,16 +417,22 @@ pub fn prove(
     iv: &[u8; 32],
     claims: &[BytecodeClaim; 2],
 ) -> Result<(OuterDigest, Vec<u8>), VerifierError> {
+    let pool = starkryoshka_transcript::prover_pool().map_err(|_| VerifierError::WhirShape)?;
+    pool.install(|| generate(words, iv, claims))
+}
+
+fn generate(
+    words: &[u64],
+    iv: &[u8; 32],
+    claims: &[BytecodeClaim; 2],
+) -> Result<(OuterDigest, Vec<u8>), VerifierError> {
     require(words.len() == 1 << N, VerifierError::BytecodeShape)?;
     require(
-        crate::Bytecode::new(words)?.fiat_shamir_iv() == *iv,
+        crate::bytecode::validated_iv(words)?.0 == *iv,
         VerifierError::BytecodeShape,
     )?;
     let policy = config()?;
-    let mut table: Vec<_> = (0..words.len())
-        .map(|i| E::from(K(words[((i % WIDTH) << (N - 6)) + (i / WIDTH)])))
-        .collect();
-    let mut tree = Tree::new(&table, 0, N - 6, 4);
+    let mut tree = Tree::guest(words);
     let root = tree.root();
     let (domain, inputs) = header(iv, root, claims)?;
     let mut writer = Writer {
@@ -259,23 +444,16 @@ pub fn prove(
         writer.sponge.observe(x);
     }
     let mix = writer.sponge.sample();
-    let mut weights = vec![E::ZERO; table.len()];
-    for (c, scalar) in claims.iter().zip([E::ONE, mix]) {
-        let mut p = c.point.clone();
-        p.rotate_right(6);
-        for (w, v) in weights.iter_mut().zip(eq_kernel(&p)) {
-            *w += scalar * v;
-        }
-    }
+    let (mut table, mut weights) = writer.lanes(words, claims, mix);
     for (i, &k) in policy.folds.iter().enumerate() {
-        for _ in 0..k {
+        for _ in 0..if i == 0 { 0 } else { k } {
             writer.fold(&mut table, &mut weights);
         }
         let mu = table.len().trailing_zeros() as usize;
         let depth = mu + policy.log_inv_rates[i];
         if i + 1 == policy.folds.len() {
             for &x in &table {
-                writer.scalar(x);
+                writer.scalar(x.scalar());
             }
             let queries = writer.queries(depth, policy.queries[i])?;
             tree.open(&queries, &mut writer.back);
@@ -283,10 +461,15 @@ pub fn prove(
                 writer.fold(&mut table, &mut weights);
             }
         } else {
-            let next = Tree::new(&table, i + 1, mu - policy.folds[i + 1], policy.log_inv_rates[i + 1]);
+            let next = Tree::extension(&table, mu - policy.folds[i + 1], policy.log_inv_rates[i + 1]);
             writer.root(next.root());
             let point: Vec<_> = (0..mu).map(|_| writer.sponge.sample()).collect();
-            let ood = crate::multilinear::multilinear_eval(&table, &point)?;
+            let ood = table
+                .par_iter()
+                .zip(eq(&point, Value(E::ONE.limbs())))
+                .map(|(&v, w)| v.product(w))
+                .reduce(Value::default, Value::xor)
+                .scalar();
             writer.scalar(ood);
             let queries = writer.queries(depth, policy.queries[i])?;
             tree.open(&queries, &mut writer.back);
@@ -325,4 +508,37 @@ fn generate_guest_opening() -> Result<(), VerifierError> {
         std::fs::write(file, record).map_err(|_| VerifierError::ProofExhausted)?;
     }
     Ok(())
+}
+
+#[test]
+fn packed_guest_kernels_match_scalar() {
+    use crate::sponge::hash_leaf;
+    for width in [48, 64] {
+        let rows: Vec<_> = (0..4 * width)
+            .map(|i| (i as u64).wrapping_mul(0x91b4_fd31_5fac_0913))
+            .collect();
+        let hashes = leaves(&rows, width);
+        for (row, digest) in rows.chunks_exact(width).zip(hashes) {
+            assert_eq!(digest, hash_leaf(&row.iter().copied().map(K).collect::<Vec<_>>()));
+        }
+        let mut block = rows;
+        if width == 64 {
+            for row in block.chunks_exact_mut(width) {
+                row[..4].fill(0);
+                row[52..].fill(0);
+            }
+        }
+        let twist = 0xfee2_3064_5ad6_1234;
+        let mut expected = block.clone();
+        let (lo, hi) = expected.split_at_mut(2 * width);
+        for (a, b) in lo.iter_mut().zip(hi) {
+            *a ^= base_mul(twist, *b);
+            *b ^= *a;
+        }
+        let mut other = block.clone();
+        butterflies::<16, 16>(&mut block, twist, width);
+        butterflies::<256, 8>(&mut other, twist, width);
+        assert_eq!(block, expected);
+        assert_eq!(other, expected);
+    }
 }

@@ -16,6 +16,27 @@ use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::{MerkleTree, hash_field_leaf_x4};
 use starkryoshka_transcript::{Digest, Hasher, Transcript};
 
+// n19 and n17 use the same public D0 and D1 points. Cache only these
+// two fixed domains (48 MiB total), never witness-dependent products.
+fn domain(round: u8, log: u32) -> Option<&'static [Fp]> {
+    use std::sync::OnceLock;
+    static POINTS: [OnceLock<Vec<Fp>>; 2] = [const { OnceLock::new() }; 2];
+    if !matches!((round, log), (0, 22) | (1, 21)) {
+        return None;
+    }
+    let entry = &POINTS[usize::from(round)];
+    if entry.get().is_none() {
+        // No pool work inside a OnceLock initializer. Concurrent encoders
+        // can race to publish the same deterministic vector.
+        let values = (0..1usize << log)
+            .into_par_iter()
+            .map(|j| point(round, j as u64))
+            .collect();
+        let _ = entry.set(values);
+    }
+    entry.get().map(Vec::as_slice)
+}
+
 /// Encode base polynomials of one length `n` on the round-`round` domain.
 /// `leaves(first, values, out)` hashes the leaves of one block, where
 /// `values[p][i]` is polynomial `p` at point `first + i`.
@@ -37,6 +58,7 @@ where
     }
     let ntt = Ntt::new(n.trailing_zeros() + 1)?;
     let revs: Vec<Vec<Fp>> = polys.par_iter().map(|f| Tree::reversed(&ntt, f)).collect();
+    let cached = domain(round, log_domain);
     let mut digests = vec![D::default(); 1usize << log_domain];
     digests.par_chunks_mut(n).enumerate().try_for_each_init(
         || {
@@ -47,7 +69,10 @@ where
         },
         |(scratch, values), (b, out)| {
             let first = (b * n) as u64;
-            let points = (0..n as u64).map(|i| point(round, first + i)).collect();
+            let points = cached.map_or_else(
+                || (0..n as u64).map(|i| point(round, first + i)).collect(),
+                |all| all[b * n..(b + 1) * n].to_vec(),
+            );
             let tree = Tree::new(&ntt, points);
             for (inputs, outputs) in revs.chunks(BATCH).zip(values.chunks_mut(BATCH)) {
                 tree.eval(&ntt, inputs, outputs, scratch);

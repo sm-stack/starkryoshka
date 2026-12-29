@@ -31,6 +31,13 @@ pub trait Prover {
     /// # Errors
     /// Rejects an inadmissible witness.
     fn base(&self) -> Result<BaseTables>;
+    /// Compile challenge-independent first columns together with main when possible.
+    ///
+    /// # Errors
+    /// Propagates base compilation errors.
+    fn prepare(&self) -> Result<(BaseTables, Option<Vec<Fp>>)> {
+        Ok((self.base()?, None))
+    }
     /// Aggregate quotients in node order, before z and w exist.
     ///
     /// # Errors
@@ -107,21 +114,26 @@ fn send(out: &mut Vec<u8>, (root, first): Commitment) {
 
 // Compute the first rounds directly from the four borrowed base-field
 // tables. After five folds, even 336 extension cells per row fit in 252 MiB.
-fn folded(tables: [&[Fp]; 4], r: usize, folds: &[Ef]) -> Openings {
-    tables.map(|table| {
+// Gather consecutive pairs while the source cache lines are hot. A
+// shifted column has an implicit zero just past its last row.
+fn gather(tables: [&[Fp]; 4], start: usize, folds: &[Ef], rows: &mut [Openings]) {
+    for (index, table) in tables.iter().enumerate() {
         let height = table.len() / COLS;
-        core::array::from_fn(|col| {
-            let start = (col % COLS) * height;
-            let offset = r * folds.len() + col / COLS;
-            let values = &table[start + offset..start + height.min(offset + folds.len())];
-            if folds.len() == 1 {
-                // Empty point, so the only equality weight is one. The
-                // shifted column of the last row has an empty slice.
-                return Ef::from_base(values.first().copied().unwrap_or_default());
+        for col in 0..super::MAIN_OPENINGS {
+            let base = col % COLS * height;
+            let shifted = col / COLS;
+            let column = &table[base..base + height];
+            for (r, row) in rows.iter_mut().enumerate() {
+                let offset = (start + r) * folds.len() + shifted;
+                let values = &column[offset..height.min(offset + folds.len())];
+                row[index][col] = if folds.len() == 1 {
+                    Ef::from_base(values.first().copied().unwrap_or_default())
+                } else {
+                    values.iter().zip(folds).map(|(&v, &e)| e * v).sum()
+                };
             }
-            values.iter().zip(folds).map(|(&v, &e)| e * v).sum()
-        })
-    })
+        }
+    }
 }
 
 fn difference(a: &Openings, b: &mut Openings) {
@@ -149,6 +161,37 @@ fn zerocheck_requires_five_row_variables() {
     assert_eq!(row_variables(11), Ok(5));
 }
 
+fn sample_block(
+    air: &impl Air,
+    relation: &Relation,
+    rows: &[Openings],
+    weights: &[Ef],
+    omit: usize,
+) -> [Ef; DEGREE + 1] {
+    let mut sums = [Ef::ZERO; DEGREE + 1];
+    for (pair, &weight) in rows.as_chunks::<2>().0.iter().zip(weights) {
+        let mut at = pair[0];
+        let mut step = pair[1];
+        // Repeated padding has a constant restriction. Check the
+        // entire pair including shifted columns, not only flags.
+        if at == step {
+            if omit != 2 {
+                let term = weight * air.evaluate(&mut ProverArith, &at, relation);
+                for v in &mut sums {
+                    *v += term;
+                }
+            }
+            continue;
+        }
+        difference(&at, &mut step);
+        let line = air.samples(&mut ProverArith, &mut at, &step, relation, omit);
+        for (v, y) in sums.iter_mut().zip(line) {
+            *v += weight * y;
+        }
+    }
+    sums
+}
+
 fn zerocheck(
     t: &mut StageATranscript,
     out: &mut Vec<u8>,
@@ -156,6 +199,8 @@ fn zerocheck(
     air: &(impl Air + Sync),
     relation: &Relation,
 ) -> Result<(Vec<Ef>, Openings)> {
+    const BLOCK: usize = 8;
+    const EMPTY: Openings = [[Ef::ZERO; super::MAIN_OPENINGS]; 4];
     let height = row_variables(air.schedule().log_degree)?;
     let mut target = vec![Ef::ZERO; height];
     t.challenge_fields(b"row", 0, &mut target)?;
@@ -174,38 +219,45 @@ fn zerocheck(
         } else {
             Vec::new()
         };
-        let row = |r| {
-            if j <= LAZY {
-                folded(tables, r, &folds)
-            } else {
-                cache[r]
-            }
+        if j == LAZY {
+            // Reuse this gather for the fold. The 504 MiB cache shrinks
+            // by half after each challenge.
+            cache = vec![EMPTY; 2 * eq.len()];
+            cache
+                .par_chunks_mut(BLOCK)
+                .enumerate()
+                .for_each(|(i, rows)| gather(tables, i * BLOCK, &folds, rows));
+        }
+        let omit = if j == 0 {
+            2
+        } else {
+            usize::from(rho != Ef::ZERO)
         };
-        // The field sums are exact. Only the final coefficients go into
-        // the transcript, in the same order for every worker count.
         let zero = || [Ef::ZERO; DEGREE + 1];
         let mut values = eq
-            .par_iter()
+            .par_chunks(BLOCK / 2)
             .enumerate()
-            .with_min_len(8)
-            .fold(zero, |mut sums, (i, &weight)| {
-                let mut at = row(2 * i);
-                let mut step = row(2 * i + 1);
-                difference(&at, &mut step);
-                for (index, v) in sums.iter_mut().enumerate() {
-                    if index != 0 {
-                        starkryoshka_field::packed::advance(
-                            at.as_flattened_mut(),
-                            step.as_flattened(),
-                        );
-                    }
-                    *v += weight * air.evaluate(&mut ProverArith, &at, relation);
-                }
-                sums
-            })
+            .map_init(
+                || vec![EMPTY; BLOCK],
+                |buf, (block, weights)| {
+                    let start = block * BLOCK;
+                    let count = weights.len() * 2;
+                    let rows = if j < LAZY {
+                        gather(tables, start, &folds, &mut buf[..count]);
+                        &buf[..count]
+                    } else {
+                        &cache[start..start + count]
+                    };
+                    sample_block(air, relation, rows, weights, omit)
+                },
+            )
             .reduce(zero, |a, b| core::array::from_fn(|i| a[i] + b[i]));
-        if values[0] + rho * (values[1] - values[0]) != claim {
-            return Err(RvmError::Relation);
+        if j != 0 {
+            if let Some(inv) = rho.inv() {
+                values[1] = values[0] + (claim - values[0]) * inv;
+            } else {
+                values[0] = claim;
+            }
         }
         interpolate(&mut values).ok_or(RvmError::Statement)?;
         let message = &values[1..];
@@ -218,8 +270,8 @@ fn zerocheck(
                 .into_par_iter()
                 .with_min_len(8)
                 .map(|i| {
-                    let mut left = row(2 * i);
-                    let mut step = row(2 * i + 1);
+                    let mut left = cache[2 * i];
+                    let mut step = cache[2 * i + 1];
                     difference(&left, &mut step);
                     for (x, &delta) in left.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
                         *x += coin * delta;
@@ -340,7 +392,7 @@ pub(super) fn run(
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
-    let mut base = witness.base()?;
+    let (mut base, prepared) = witness.prepare()?;
     let setup = if let Some(handle) = shared {
         if handle.0.params() != policy || &base.columns[0] != handle.0.table() {
             return Err(RvmError::Statement);
@@ -364,7 +416,10 @@ pub(super) fn run(
         out.extend(v.to_be_bytes());
     }
     let point = Point::new(&mut Native, early, coords, &q);
-    let first = witness.first(&base, &point)?;
+    let first = match prepared {
+        Some(t) => t,
+        None => witness.first(&base, &point)?,
+    };
     let staged = Committed::<StageA>::commit_setup(policy, &first).map_err(|_| RvmError::Whir)?;
     let one = (staged.root(), first[0]);
     send(&mut out, one);

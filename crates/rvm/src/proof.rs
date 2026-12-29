@@ -712,6 +712,7 @@ mod prover {
     }
 
     fn round_values(
+        omit: usize,
         weights: &[Ef],
         evaluate: &(impl Fn(&Row<Ef>, &Selectors) -> Ef + Sync),
         rows: impl Fn(usize) -> [Ef; WIDTH] + Sync,
@@ -730,6 +731,9 @@ mod prover {
                 for (index, o) in out.iter_mut().enumerate() {
                     if index != 0 {
                         starkryoshka_field::packed::advance(&mut at, &step);
+                    }
+                    if index == omit {
+                        continue;
                     }
                     let (row, s) = split(&at);
                     *o = w * evaluate(&row, &s);
@@ -823,13 +827,24 @@ mod prover {
                 }
                 out
             };
-            let mut values = if j <= LAZY_ROUNDS {
-                round_values(&eq, evaluate, base)
+            // The one-tree relation can start at a nonzero claim.
+            // Recover only one endpoint and retain the terminal native check.
+            let omit = if honest {
+                usize::from(rho[j] != Ef::ZERO)
             } else {
-                round_values(&eq, evaluate, |r| table[r])
+                usize::MAX
             };
-            if honest && (Ef::ONE - rho[j]) * values[0] + rho[j] * values[1] != claim {
-                return Err(RvmError::Relation);
+            let mut values = if j <= LAZY_ROUNDS {
+                round_values(omit, &eq, evaluate, base)
+            } else {
+                round_values(omit, &eq, evaluate, |r| table[r])
+            };
+            if honest {
+                if let Some(inv) = rho[j].inv() {
+                    values[1] = values[0] + (claim - values[0]) * inv;
+                } else {
+                    values[0] = claim;
+                }
             }
             interpolate(&mut values).ok_or(RvmError::Statement)?;
             let message: [Ef; DEGREE] = core::array::from_fn(|k| values[k + 1]);

@@ -502,7 +502,7 @@ impl Coins for StageATranscript {
         use core::sync::atomic::{AtomicU64, Ordering};
         use rayon::prelude::*;
         const CHUNK: u64 = 262_144;
-        const SUB: u64 = 4_096;
+        const SUB: u64 = 512;
         if bits > 63 {
             return Err(TranscriptError::InvalidDifficulty);
         }
@@ -527,20 +527,39 @@ impl Coins for StageATranscript {
                     if n >= best.load(Ordering::Relaxed) {
                         return;
                     }
-                    // Build four lanes directly. The two middle
-                    // blocks have the same image for a one-word message.
-                    let mut lanes = [[Fp::ZERO; 4]; 16];
-                    for (lane, nonce) in (n..n + 4).enumerate() {
-                        let a = Fp::from_u64(nonce);
-                        let twice = a + a;
-                        let contribution = [twice, a, a, twice + a];
-                        for (i, x) in contribution.into_iter().enumerate() {
-                            let col = x + c[i];
-                            lanes[i][lane] = x + col;
-                            lanes[4 + i][lane] = col;
-                            lanes[8 + i][lane] = col;
-                            lanes[12 + i][lane] = c[i] + col;
+                    let input = |n: u64| {
+                        // Build four lanes directly. The two middle
+                        // blocks have the same image for a one-word message.
+                        let mut lanes = [[Fp::ZERO; 4]; 16];
+                        for (lane, nonce) in (n..n + 4).enumerate() {
+                            let a = Fp::from_u64(nonce);
+                            let twice = a + a;
+                            let contribution = [twice, a, a, twice + a];
+                            for (i, x) in contribution.into_iter().enumerate() {
+                                let col = x + c[i];
+                                lanes[i][lane] = x + col;
+                                lanes[4 + i][lane] = col;
+                                lanes[8 + i][lane] = col;
+                                lanes[12 + i][lane] = c[i] + col;
+                            }
                         }
+                        lanes
+                    };
+                    let mut lanes = input(n);
+                    #[cfg(target_arch = "aarch64")]
+                    if starkryoshka_field::packed::ENABLED {
+                        let mut second = input(n + 4);
+                        packed::grind_pair(&mut lanes, &mut second);
+                        if let Some(offset) = lanes[0]
+                            .iter()
+                            .chain(&second[0])
+                            .position(|&x| meets_work(x, bits))
+                        {
+                            best.fetch_min(n + offset as u64, Ordering::Relaxed);
+                            return;
+                        }
+                        n += 8;
+                        continue;
                     }
                     let outputs = if starkryoshka_field::packed::ENABLED {
                         packed::permute::<false>(&mut lanes);
@@ -666,6 +685,15 @@ mod tests {
                 // Grinding precomputes the initial linear layer.
                 let mut work = x4;
                 packed::permute::<false>(&mut work);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut left = x4;
+                    let mut right = work;
+                    let mut expected = work;
+                    packed::permute::<false>(&mut expected);
+                    packed::grind_pair(&mut left, &mut right);
+                    assert_eq!((left, right), (work, expected));
+                }
                 let mut scalar = x4.map(|row| row.map(Fp::as_u64));
                 rounds_lazy(&mut scalar);
                 assert_eq!(work, scalar.map(|row| row.map(Fp::from_u64)));

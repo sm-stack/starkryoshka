@@ -416,6 +416,7 @@ name = "starkryoshka-leanvm-verifier"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+ "rayon",
  "starkryoshka-field",
  "starkryoshka-transcript",
 ]

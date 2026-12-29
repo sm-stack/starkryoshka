@@ -79,6 +79,45 @@ pub(super) fn permute<const INITIAL: bool>(states: &mut [[Fp; 4]; 16]) {
     *states = s.map(Packed::unpack);
 }
 
+// Keep the integer S-boxes of one batch busy while NEON executes
+// the partial rounds of the other. Both inputs already passed the
+// initial linear layer in the grinding loop.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn grind_pair(first: &mut [[Fp; 4]; 16], second: &mut [[Fp; 4]; 16]) {
+    fn overlap(s: &mut [Packed; 16], other: &mut [Packed; 16], keys: &[Fp]) {
+        let mut partial = KEYS_16[64..64 + PARTIAL].iter();
+        for round in keys.as_chunks::<16>().0 {
+            for (group, keys) in s
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(round.as_chunks::<4>().0)
+            {
+                for (x, &k) in group.iter_mut().zip(keys) {
+                    *x = seventh(*x, k);
+                }
+                if let Some(&k) = partial.next() {
+                    other[0] = seventh(other[0], k);
+                    internal(other);
+                }
+            }
+            external(s);
+        }
+        for &k in partial {
+            other[0] = seventh(other[0], k);
+            internal(other);
+        }
+    }
+    let mut a = first.map(Packed::new);
+    let mut b = second.map(Packed::new);
+    full(&mut a, &KEYS_16[..64]);
+    overlap(&mut b, &mut a, &KEYS_16[..64]);
+    overlap(&mut a, &mut b, &KEYS_16[64 + PARTIAL..]);
+    full(&mut b, &KEYS_16[64 + PARTIAL..]);
+    *first = a.map(Packed::unpack);
+    *second = b.map(Packed::unpack);
+}
+
 #[test]
 fn seventh_matches_scalar_including_lazy_maximum() {
     let edges = [Fp::ZERO, Fp::ONE, Fp::MINUS_ONE, Fp::from_u64(u64::MAX)];

@@ -16,7 +16,7 @@ use starkryoshka_transcript::{
 };
 
 fn commit(round: u8, polys: &[Vec<Fp>]) -> Result<Poseidon2Merkle4> {
-    let mut leaves = encode(
+    let leaves = encode(
         round,
         22 - u32::from(round),
         polys,
@@ -38,8 +38,7 @@ fn commit(round: u8, polys: &[Vec<Fp>]) -> Result<Poseidon2Merkle4> {
         },
     )?;
     // The 21-bit tree uses the bottom half of an eleven-level tree.
-    leaves.resize(1 << 22, Digest::default());
-    Ok(Poseidon2Merkle4::build(leaves)?)
+    Ok(Poseidon2Merkle4::build_padded(leaves, 1 << 22)?)
 }
 
 fn write(out: &mut Vec<u8>, values: &[Ef]) {

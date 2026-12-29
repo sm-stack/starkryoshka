@@ -151,6 +151,25 @@ fn inv_len(n: usize) -> Fp {
     Fp::HALF.pow(u64::from(n.trailing_zeros()))
 }
 
+fn product<const ADD: bool>(dst: &mut [Fp], a: &[Fp], b: &[Fp]) {
+    if packed::ENABLED && dst.len().is_multiple_of(4) {
+        for ((z, &x), &y) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(a.as_chunks::<4>().0)
+            .zip(b.as_chunks::<4>().0)
+        {
+            let p = Packed::new(x) * Packed::new(y);
+            *z = if ADD { Packed::new(*z) + p } else { p }.unpack();
+        }
+    } else {
+        for ((z, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+            *z = if ADD { *z + x * y } else { x * y };
+        }
+    }
+}
+
 fn scale(x: &mut [Fp], s: Fp) {
     for v in x {
         *v *= s;
@@ -163,7 +182,9 @@ fn inverse_series(ntt: &Ntt, a: &[Fp]) -> Vec<Fp> {
     let mut g = vec![Fp::ONE];
     let mut m = 1;
     while m < n {
-        let size = 4 * m;
+        // deg(a*g) <= 3m-2, so cyclic wrap can only land below
+        // degree m. The second product has degree at most 2m-2.
+        let size = 2 * m;
         let s = inv_len(size);
         let mut ga = vec![Fp::ZERO; size];
         ga[..m].copy_from_slice(&g);
@@ -446,18 +467,14 @@ impl Tree {
         // is reversed in coefficients and transformed.
         let (re, ro) = rev.split_at(n);
         let (te, to) = self.root.split_at(n);
-        for ((t, &x), &y) in b.iter_mut().zip(ro).zip(to) {
-            *t = x * y;
-        }
+        product::<false>(b, ro, to);
         ntt.inverse(b);
         let twist = &ntt.itw[n..2 * n];
         for ((c, &y), &w) in cur.iter_mut().zip(b.iter().rev()).zip(twist.iter().rev()) {
             *c = y * w;
         }
         ntt.forward(cur);
-        for ((c, &x), &y) in cur.iter_mut().zip(re).zip(te) {
-            *c += x * y;
-        }
+        product::<true>(cur, re, te);
         if self.log as usize <= DIRECT {
             ntt.inverse(cur);
             scale(cur, inv_len(n));
@@ -518,6 +535,21 @@ impl Tree {
             core::mem::swap(cur, next);
         }
         for (c, out) in cur.chunks_exact(n).zip(outs.iter_mut()) {
+            if packed::ENABLED && n >= 4 {
+                for ((&[u, v, w, x], &[a, b, d, e]), dst) in self
+                    .points
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(c.as_chunks::<4>().0)
+                    .zip(out.as_chunks_mut::<4>().0)
+                {
+                    *dst = (Packed::new([a, a, d, d])
+                        - Packed::new([v, u, x, w]) * Packed::new([b, b, e, e]))
+                    .unpack();
+                }
+                continue;
+            }
             for ((pair, q), dst) in self
                 .points
                 .as_chunks::<2>()

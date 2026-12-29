@@ -74,6 +74,11 @@ pub trait Arith {
         let zero = self.zero();
         self.fma(a, b, zero)
     }
+    /// `a + b`. The circuit retains the original fused gate.
+    fn add(&mut self, a: Self::V, b: Self::V) -> Self::V {
+        let unit = self.one();
+        self.fma(unit, a, b)
+    }
     /// `a - b`.
     fn sub(&mut self, a: Self::V, b: Self::V) -> Self::V {
         let minus = self.base(Fp::MINUS_ONE);
@@ -105,6 +110,9 @@ impl Arith for Native {
     type V = Ef;
     fn constant(&mut self, c: Ef) -> Ef {
         c
+    }
+    fn add(&mut self, a: Ef, b: Ef) -> Ef {
+        a + b
     }
     fn fma(&mut self, a: Ef, b: Ef, d: Ef) -> Ef {
         a * b + d

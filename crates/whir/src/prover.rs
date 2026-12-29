@@ -135,6 +135,164 @@ fn base_horner_matches_scalar_across_blocks() {
     }
 }
 
+// A quarter-turn of the evaluation point at the residue level keeps
+// x^(4L) fixed. Reduce once to 4L, then split into the four residues at
+// x^L * (1, i, -1, -i). Each tile owns only its coefficient positions.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "Four residue lanes and their butterfly intermediates"
+)]
+fn residue_four<T: Scalar>(
+    table: &[T],
+    len: usize,
+    start: usize,
+    power: Fp,
+    imag: Fp,
+    [a, b, c, d]: [&mut [T]; 4],
+) {
+    let stride = 4 * len;
+    let fourth = power.pow_u64(4);
+    for (j, buf) in [&mut *a, &mut *b, &mut *c, &mut *d].into_iter().enumerate() {
+        let pos = start + j * len;
+        let mut chunks = table.rchunks_exact(stride);
+        if let Some(high) = chunks.next() {
+            buf.copy_from_slice(&high[pos..pos + buf.len()]);
+        }
+        for chunk in chunks {
+            T::horner_step(buf, &chunk[pos..pos + buf.len()], fourth);
+        }
+    }
+    let square = power * power;
+    let odd = power * imag;
+    for j in 0..a.len() {
+        let u = c[j] * square;
+        let v = d[j] * square;
+        let e = a[j] + u;
+        let f = a[j] - u;
+        let g = (b[j] + v) * power;
+        let h = (b[j] - v) * odd;
+        a[j] = e + g;
+        b[j] = f + h;
+        c[j] = e - g;
+        d[j] = f - h;
+    }
+}
+
+// Work in bounded waves of eight columns. This puts an explicit upper
+// bound on live NTT and sibling storage even when Rayon steals leaf jobs.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    reason = "Four simultaneous residue buffers share one bounded transform and hash workspace"
+)]
+fn grouped_commit<H: Backend, T: Scalar, const COLUMNS: usize>(
+    p: WhirParams,
+    i: usize,
+    id: u8,
+    table: &[T],
+    len: usize,
+) -> Result<H::Tree> {
+    const TILE: usize = 2048;
+    let width = 1usize << p.k(i);
+    let rows = len / width;
+    let rate = (1usize << p.domain(i)) / len;
+    let groups = rate / COLUMNS;
+    let quarter = groups / 4;
+    let omega = root(p.domain(i))?;
+    let imag = root(2)?;
+    let plan = starkryoshka_field::DifPlan::new(len.trailing_zeros()).map_err(|_| Error::Params)?;
+    let rev: Vec<_> = (0..width)
+        .map(|j| j.reverse_bits() >> (usize::BITS - p.k(i)))
+        .collect();
+    let mut columns = vec![H::Digest::default(); rows * groups];
+    let mut values = vec![T::default(); len * 8];
+    let mut pending = vec![[H::Digest::default(); 3]; if COLUMNS == 4 { 8 * rows } else { 0 }];
+    let group = |j: usize| j / 4 + j % 4 * quarter;
+    for (wave, dst) in columns.chunks_exact_mut(8 * rows).enumerate() {
+        for offset in 0..COLUMNS {
+            let shift = |slot: usize| {
+                Fp::COSET_SHIFT * omega.pow_u64((group(8 * wave + slot) * COLUMNS + offset) as u64)
+            };
+            values
+                .par_chunks_exact_mut(4 * len)
+                .enumerate()
+                .for_each(|(j, work)| {
+                    let power = shift(4 * j).pow_u64(len as u64);
+                    let (a, rest) = work.split_at_mut(len);
+                    let (b, rest) = rest.split_at_mut(len);
+                    let (c, d) = rest.split_at_mut(len);
+                    (
+                        a.par_chunks_mut(TILE),
+                        b.par_chunks_mut(TILE),
+                        c.par_chunks_mut(TILE),
+                        d.par_chunks_mut(TILE),
+                    )
+                        .into_par_iter()
+                        .enumerate()
+                        .for_each(|(k, (a, b, c, d))| {
+                            residue_four(table, len, k * TILE, power, imag, [a, b, c, d]);
+                        });
+                });
+            values
+                .par_chunks_exact_mut(len)
+                .enumerate()
+                .try_for_each(|(slot, values)| {
+                    plan.coset_transform_bit_reversed(values, shift(slot))
+                        .map_err(|_| Error::Params)
+                })?;
+            // The algebraic leaf hash ignores the index. Keep everything in
+            // DIF order until the one final transpose into natural order.
+            let hash = |block: &[T]| {
+                let mut payloads = [[T::default(); super::MAX_BLOCK]; 4];
+                for (dst, src) in payloads.iter_mut().zip(block.chunks_exact(width)) {
+                    for (out, &j) in dst.iter_mut().zip(&rev) {
+                        *out = src[j];
+                    }
+                }
+                H::leaf_x4(id, [0; 4], payloads.each_ref().map(|v| &v[..width]))
+            };
+            let batches = values.par_chunks_exact(4 * width).with_min_len(64);
+            if COLUMNS == 1 {
+                batches.zip(dst.par_chunks_exact_mut(4)).try_for_each(
+                    |(block, out)| -> Result<()> {
+                        out.copy_from_slice(&hash(block)?);
+                        Ok(())
+                    },
+                )?;
+            } else {
+                batches
+                    .zip(pending.par_chunks_exact_mut(4))
+                    .zip(dst.par_chunks_exact_mut(4))
+                    .try_for_each(|((block, t), out)| -> Result<()> {
+                        let leaves = hash(block)?;
+                        if offset == 3 {
+                            let nodes =
+                                core::array::from_fn(|j| [t[j][0], t[j][1], t[j][2], leaves[j]]);
+                            out.copy_from_slice(&H::parent4_x4(nodes)?);
+                        } else {
+                            for (row, digest) in t.iter_mut().zip(leaves) {
+                                row[offset] = digest;
+                            }
+                        }
+                        Ok(())
+                    })?;
+            }
+        }
+    }
+    drop((values, pending, plan));
+    let roots = (0..columns.len())
+        .into_par_iter()
+        .map(|j| {
+            let g = j % groups;
+            let slot = 4 * (g % quarter) + g / quarter;
+            columns[slot * rows
+                + ((j / groups).reverse_bits() >> (usize::BITS - rows.trailing_zeros()))]
+        })
+        .collect();
+    drop(columns);
+    H::build(id, roots)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Batched coset NTT and grouped leaf/parent hashing share per-thread buffers"
@@ -164,9 +322,18 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     }
     let rate = size / len;
     let rows = len / width;
+    let groups = rate / COLUMNS;
+    if H::ALGEBRAIC
+        && T::DEGREE == 1
+        && k == 4
+        && groups.is_multiple_of(8)
+        && table.len() == 16 * len
+        && len >= 2048
+    {
+        return grouped_commit::<H, T, COLUMNS>(p, i, id, table, len);
+    }
     let log_n = len.trailing_zeros();
     let row_bits = log_n - k;
-    let groups = rate / COLUMNS;
     let omega = root(p.domain(i))?;
     let plan = starkryoshka_field::DifPlan::new(log_n).map_err(|_| Error::Params)?;
     let mut rev_width = [0usize; super::MAX_BLOCK];
@@ -182,7 +349,7 @@ fn commit<H: Backend, T: Scalar, const COLUMNS: usize>(
     let binary_group = COLUMNS == 4 && !H::ALGEBRAIC;
     // Keep the per-job scratch alive across adjacent groups. At n26 a
     // group uses a 32 MiB NTT buffer and 24 MiB of pending children.
-    let batches = columns.par_chunks_mut(rows).enumerate().with_min_len(2);
+    let batches = columns.par_chunks_mut(rows).enumerate();
     batches.try_for_each_init(
         || {
             (
@@ -368,6 +535,84 @@ enum Storage {
     Dense,
 }
 
+// Recover all queried leaves and pruned siblings together. A row at x
+// depends only on f mod (X^L - x^L), where L=N/16. For 4x LDE this
+// leaves just 64 classes. Tile over coefficients, never over witnesses.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "Four simultaneous residue buffers"
+)]
+fn grouped_rows<T: Scalar>(
+    table: &[T],
+    p: WhirParams,
+    i: usize,
+    indices: &[u64],
+) -> Result<Vec<Vec<T>>> {
+    const TILE: usize = 8192;
+    let len = table.len() / 16;
+    let width = 1usize << p.k(i);
+    let rate = (1usize << p.domain(i)) / len;
+    let mut classes = vec![Vec::new(); rate];
+    let mut points = Vec::with_capacity(indices.len());
+    for (j, &index) in indices.iter().enumerate() {
+        let x = base_point(p, i, index)?;
+        classes[usize::try_from(index % rate as u64).map_err(|_| Error::Params)?]
+            .push((j, x.pow_u64(width as u64)));
+        points.push(x);
+    }
+    let imag = root(2)?;
+    let powers = (0..rate / 4)
+        .map(|j| Ok(base_point(p, i, j as u64)?.pow_u64(len as u64)))
+        .collect::<Result<Vec<_>>>()?;
+    let zeros = || vec![T::default(); indices.len() * width];
+    let values = (0..len / TILE)
+        .into_par_iter()
+        .fold(
+            || {
+                (
+                    zeros(),
+                    vec![T::default(); 4 * TILE],
+                    vec![T::default(); width],
+                )
+            },
+            |(mut sums, mut scratch, mut tmp), tile| {
+                let start = tile * TILE;
+                for (j, &power) in powers.iter().enumerate() {
+                    let (a, rest) = scratch.split_at_mut(TILE);
+                    let (b, rest) = rest.split_at_mut(TILE);
+                    let (c, d) = rest.split_at_mut(TILE);
+                    residue_four(table, len, start, power, imag, [a, b, c, d]);
+                    for (k, block) in scratch.as_chunks::<TILE>().0.iter().enumerate() {
+                        for &(index, jump) in &classes[j + k * rate / 4] {
+                            reduce(block, &mut tmp, jump);
+                            let shift = points[index].pow_u64(start as u64);
+                            for (sum, &v) in sums[index * width..].iter_mut().zip(&tmp) {
+                                *sum += v * shift;
+                            }
+                        }
+                    }
+                }
+                (sums, scratch, tmp)
+            },
+        )
+        .map(|(s, _, _)| s)
+        .reduce(zeros, |mut a, b| {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+            a
+        });
+    values
+        .chunks_exact(width)
+        .zip(points)
+        .map(|(residue, x)| {
+            let mut row = residue.to_vec();
+            starkryoshka_field::coset_ntt_in_place(&mut row, x).map_err(|_| Error::Params)?;
+            Ok(row)
+        })
+        .collect()
+}
+
 /// Rows at several leaves.
 fn rows_at<T: Scalar>(
     table: &[T],
@@ -375,9 +620,16 @@ fn rows_at<T: Scalar>(
     i: usize,
     indices: &[u64],
 ) -> Result<Vec<Vec<T>>> {
+    const BATCH: usize = 4;
+    if table.len() >= 16 * 8192
+        && p.k(i) <= 13
+        && indices.len() >= 64
+        && (1usize << p.domain(i)) == 4 * table.len()
+    {
+        return grouped_rows(table, p, i, indices);
+    }
     // Scan a large coefficient table once per four requested rows. Keep
     // these accumulators local and emit rows in the original query order.
-    const BATCH: usize = 4;
     let width = 1 << p.k(i);
     let mut out = vec![vec![T::default(); width]; indices.len()];
     let (rest, high) = table.split_at(table.len() - width);
@@ -438,24 +690,30 @@ impl<'t, H: Backend, T: Scalar> Oracle<'t, H, T> {
         stop: u32,
         out: &mut Proof,
     ) -> Result<()> {
-        for row in rows_at(&self.table, p, i, indices)? {
-            for v in &row {
+        let id = tree_id(i);
+        let mut all = indices.to_vec();
+        let mut parents = Vec::<u64>::new();
+        if matches!(self.storage, Storage::Pruned4) {
+            parents.extend(indices.iter().map(|j| j / 4));
+            parents.dedup();
+            all.extend(
+                parents
+                    .iter()
+                    .flat_map(|j| 4 * j..4 * j + 4)
+                    .filter(|j| indices.binary_search(j).is_err()),
+            );
+        }
+        let rows = rows_at(&self.table, p, i, &all)?;
+        for row in &rows[..indices.len()] {
+            for v in row {
                 for x in v.coefficients() {
                     out.0.extend(x.to_be_bytes());
                 }
             }
         }
-        let id = tree_id(i);
         if matches!(self.storage, Storage::Pruned4) {
-            let mut parents: Vec<u64> = indices.iter().map(|j| j / 4).collect();
-            parents.dedup();
-            let siblings: Vec<u64> = parents
-                .iter()
-                .flat_map(|j| 4 * j..4 * j + 4)
-                .filter(|j| indices.binary_search(j).is_err())
-                .collect();
-            for (&j, row) in siblings.iter().zip(rows_at(&self.table, p, i, &siblings)?) {
-                H::write_root(out, H::leaf(id, j, &row)?);
+            for (&j, row) in all[indices.len()..].iter().zip(&rows[indices.len()..]) {
+                H::write_root(out, H::leaf(id, j, row)?);
             }
             return H::open(&self.tree, &parents, stop, out);
         }
@@ -851,7 +1109,10 @@ impl<'a, H: Backend> Committed<'a, H> {
         };
         // For algebraic commitments, each quaternary parent folds four columns at once
         // without changing the expansion across rounds.
-        let storage = if H::ALGEBRAIC && params.log_inv_rate >= 2 {
+        let storage = if H::ALGEBRAIC
+            && params.log_inv_rate >= 2
+            && !(params.log_degree == 22 && params.log_inv_rate == 4)
+        {
             Storage::Pruned4
         } else if !H::ALGEBRAIC
             && params.batch_size == 1
@@ -863,7 +1124,10 @@ impl<'a, H: Backend> Committed<'a, H> {
             Storage::Full
         };
         let witness = Oracle::new(params, 0, 0, table, storage)?;
-        let setup_storage = if H::ALGEBRAIC && params.log_inv_rate >= 2 {
+        let setup_storage = if H::ALGEBRAIC
+            && params.log_inv_rate >= 2
+            && !(params.log_degree == 22 && params.log_inv_rate == 4)
+        {
             Storage::Pruned4
         } else {
             Storage::Full
@@ -894,7 +1158,10 @@ impl<'a, H: Backend> Committed<'a, H> {
         if params.batch_size != 2 || params.zk() || setup.len() != 1 << params.log_degree {
             return Err(Error::Params);
         }
-        let storage = if H::ALGEBRAIC && params.log_inv_rate >= 2 {
+        let storage = if H::ALGEBRAIC
+            && params.log_inv_rate >= 2
+            && !(params.log_degree == 22 && params.log_inv_rate == 4)
+        {
             Storage::Pruned4
         } else {
             Storage::Full
@@ -1224,8 +1491,9 @@ impl<'a, H: Backend> Committed<'a, H> {
             let shifts = queries.draws[..queries.count]
                 .par_iter()
                 .map(|&index| {
-                    let point = Ef::from_base(base_point(p, i, index)?.pow_u64(1 << p.k(i)));
-                    Ok((point, horner(&table, point)))
+                    let x = base_point(p, i, index)?.pow_u64(1 << p.k(i));
+                    let value = table.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c);
+                    Ok((Ef::from_base(x), value))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let answers: Vec<Ef> = shifts.iter().map(|s| s.1).collect();
@@ -1260,9 +1528,16 @@ fn combine(claim: &mut Ef, weight: &mut [Ef], gamma: Ef, constraints: Vec<(Ef, E
         .for_each(|(part, weight)| {
             for &(point, power) in &terms {
                 let mut scale = power * point.pow((part * SERIAL) as u64);
-                for w in &mut *weight {
-                    *w += scale;
-                    scale *= point;
+                if let [x, Fp::ZERO, Fp::ZERO] = point.0 {
+                    for w in &mut *weight {
+                        *w += scale;
+                        scale *= x;
+                    }
+                } else {
+                    for w in &mut *weight {
+                        *w += scale;
+                        scale *= point;
+                    }
                 }
             }
         });
@@ -1514,5 +1789,32 @@ fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn grouped_residues_preserve_row_order_and_roots() -> Result<()> {
+    let params = WhirParams {
+        log_degree: 18,
+        ..super::DUAL_N22
+    };
+    let table: Vec<_> = (0..1u64 << 18)
+        .map(|x| Fp::from_u64(x.wrapping_mul(0x93f2_857a_6bb1_3005)))
+        .collect();
+    let ids: Vec<_> = (0..128)
+        .rev()
+        .map(|i| i * 509 % 65536)
+        .chain([0, 1, 0, 65535])
+        .collect();
+    for (&index, row) in ids.iter().zip(rows_at(&table, params, 0, &ids)?) {
+        let mut expected = [Fp::ZERO; 16];
+        row_at(&table, params, 0, index, &mut expected)?;
+        assert_eq!(row, expected);
+    }
+    let expected = dense::<StageA, Fp>(params, 0, &table)?;
+    let full = commit::<StageA, Fp, 1>(params, 0, 0, &table)?;
+    let pruned = commit::<StageA, Fp, 4>(params, 0, 0, &table)?;
+    assert_eq!(StageA::root(&expected), StageA::root(&full));
+    assert_eq!(StageA::root(&expected), StageA::root(&pruned));
     Ok(())
 }

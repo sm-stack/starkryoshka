@@ -31,6 +31,10 @@ impl Arith for ProverArith {
         c
     }
     #[inline]
+    fn add(&mut self, a: Ef, b: Ef) -> Ef {
+        a + b
+    }
+    #[inline]
     fn fma(&mut self, a: Ef, b: Ef, d: Ef) -> Ef {
         product(a, b) + d
     }
@@ -56,6 +60,11 @@ impl Arith for ProverArith {
     }
     #[inline]
     fn seventh(&mut self, x: Ef, k: Fp) -> Ef {
+        if let [v, Fp::ZERO, Fp::ZERO] = x.0 {
+            let a = v + k;
+            let b = a.square();
+            return Ef::from_base(b.square() * b * a);
+        }
         crate::gadgets::sbox(x + k)
     }
     #[inline]
