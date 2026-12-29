@@ -106,7 +106,7 @@ impl Replay {
 /// Fixed n20 circuit and independent Stage B transcript.
 pub mod vmless {
     #[cfg(feature = "prover")]
-    pub use super::prover::prove;
+    pub use super::prover::{CheckedCore, prove};
     pub use super::verifier::verify;
     #[cfg(feature = "prover")]
     use super::{PublicInputs, Result};
@@ -139,11 +139,7 @@ pub mod vmless {
     /// Reject an invalid reduction or private tape.
     #[cfg(feature = "prover")]
     pub fn verify_core(public: PublicInputs, bytes: &[u8]) -> Result<()> {
-        let (raw, tape) = bytes
-            .split_at_checked(starkryoshka_beep::recursive::PUBLIC)
-            .ok_or(super::Error::Encoding)?;
-        let p = super::reduce(public, raw)?;
-        super::trace::build(&p, &super::Replay::new(public, &p), tape)?;
+        CheckedCore::new(public, bytes)?;
         Ok(())
     }
 }

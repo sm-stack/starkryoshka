@@ -928,13 +928,12 @@ impl Finished {
         [s[0], s[1], s[2], s[3]]
     }
     /// Values of all memory cells.
-    pub(crate) fn memory(&self) -> Vec<Ef> {
+    pub(crate) fn memory(&self, state: &[Fp; 16]) -> Vec<Ef> {
         let (c, l) = (&self.circuit, &self.layout);
         let mut out = c.fixed.to_vec();
         out.extend(c.constants.iter().map(|&c| Ef::from_base(c)));
         out.resize(l.tape_in(), Ef::ZERO);
         out.extend(&c.tape_in);
-        let (_, state) = self.hash_states();
         out.extend(state[..12].as_chunks::<3>().0.iter().map(|&x| Ef(x)));
         out.extend(&c.tape_out[4..]);
         out.extend(&c.heap);

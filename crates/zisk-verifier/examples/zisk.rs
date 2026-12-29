@@ -29,15 +29,15 @@ fn hex(bytes: &[u8]) -> Result<String> {
     Ok(out)
 }
 
-fn layer(
+fn layer<T>(
     path: &Path,
     make: impl FnOnce() -> Result<Vec<u8>>,
-    verify: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<Vec<u8>> {
+    verify: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<(Vec<u8>, T)> {
     let start = Instant::now();
     let exists = path.exists();
     let proof = if exists { fs::read(path)? } else { make()? };
-    verify(&proof)?;
+    let checked = verify(&proof)?;
     if !exists {
         fs::write(path, &proof)?;
     }
@@ -47,7 +47,7 @@ fn layer(
         proof.len(),
         start.elapsed()
     );
-    Ok(proof)
+    Ok((proof, checked))
 }
 
 fn main() -> Result<()> {
@@ -87,16 +87,15 @@ fn main() -> Result<()> {
         bridge_key.program,
         shrink_key.program,
     ];
-    let proof = layer(
+    let (_, (bound, circuit)) = layer(
         &dir.join("zisk.n22"),
         || Ok(late::prove(&Vadcop, &key, public, &execution)?),
-        |p| Ok(late::verify(&Vadcop, &key, public, p)?),
+        |p| Ok(bridge(&Vadcop, &key, public, Some(p))?),
     )?;
-    let (bound, circuit) = bridge(&Vadcop, &key, public, Some(&proof))?;
     assert_eq!(statement, bound);
     let bridge_machine = complete(Policy::BRIDGE_N22, circuit)?;
     assert_eq!(bridge_machine.program_digest(), bridge_key.program);
-    let proof = layer(
+    let (proof, ()) = layer(
         &dir.join("zisk.bridge.n22"),
         || Ok(rvm::prove(&bridge_key, statement, &bridge_machine.trace())?),
         |p| Ok(rvm::verify(&bridge_key, statement, p)?),
@@ -104,26 +103,22 @@ fn main() -> Result<()> {
     let (n20, circuit) = shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
     let machine = complete(Policy::SHRINK_N20, circuit)?;
     assert_eq!(machine.program_digest(), shrink_key.program);
-    let proof = layer(
+    let (_, (outer, table)) = layer(
         &dir.join("zisk.n20"),
         || Ok(rvm::prove(&shrink_key, n20, &machine.trace())?),
-        |p| Ok(rvm::verify(&shrink_key, n20, p)?),
+        |p| Ok(rvm::fixed::materialize(shrink_key.program, n20, p)?),
     )?;
-    let (outer, table) = rvm::fixed::materialize(shrink_key.program, n20, &proof)?;
     assert_eq!(outer.program_vkey, chain_vkey(&chain, &public.program_vkey));
     assert_eq!(outer.public_values_hash, public.public_values_hash);
     assert_eq!(outer.zkvm_id, ZkVmId::Zisk);
-    let core = layer(
+    let (_, checked) = layer(
         &dir.join("zisk.n19"),
         || Ok(vmless::prove_core(outer, &table)?),
-        |p| {
-            vmless::verify_core(outer, p)?;
-            Ok(())
-        },
+        |p| Ok(vmless::CheckedCore::new(outer, p)?),
     )?;
-    let proof = layer(
+    let (proof, ()) = layer(
         &dir.join("zisk.bin"),
-        || Ok(vmless::prove(outer, &core)?),
+        || Ok(checked.prove()?),
         |p| {
             vmless::verify(outer, p)?;
             Ok(())

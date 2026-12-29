@@ -24,6 +24,9 @@ pub struct BaseTables {
     pub rows: usize,
 }
 
+/// Base columns and optional challenge-independent first table, consumed once.
+pub type Prepared = (BaseTables, Option<Vec<Fp>>);
+
 /// Witness phases. Each table has 64 columns in column-major order.
 pub trait Prover {
     /// Fixed wiring, then main. The result must be deterministic.
@@ -35,7 +38,7 @@ pub trait Prover {
     ///
     /// # Errors
     /// Propagates base compilation errors.
-    fn prepare(&self) -> Result<(BaseTables, Option<Vec<Fp>>)> {
+    fn prepare(&self) -> Result<Prepared> {
         Ok((self.base()?, None))
     }
     /// Aggregate quotients in node order, before z and w exist.
@@ -340,7 +343,7 @@ pub fn prove(
     public: PublicInputs,
     witness: &(impl Prover + Sync),
 ) -> Result<Vec<u8>> {
-    prove_inner(air, key, public, witness, None)
+    prove_inner(air, key, public, witness, None, None)
 }
 
 /// As [`prove`], reusing public wiring from registration.
@@ -354,7 +357,24 @@ pub fn prove_with_fixed(
     witness: &(impl Prover + Sync),
     fixed: &FixedCommitment,
 ) -> Result<Vec<u8>> {
-    prove_inner(air, key, public, witness, Some(fixed))
+    prove_inner(air, key, public, witness, Some(fixed), None)
+}
+
+/// Prove from tables already built during admission or registration.
+/// Supply the result of preparing this same witness. Shared wiring is
+/// checked against the registration just as in [`prove_with_fixed`].
+///
+/// # Errors
+/// Rejects invalid dimensions, registration or relation.
+pub fn prove_prepared(
+    air: &(impl Air + Sync),
+    key: &Key,
+    public: PublicInputs,
+    witness: &(impl Prover + Sync),
+    fixed: Option<&FixedCommitment>,
+    prepared: Prepared,
+) -> Result<Vec<u8>> {
+    prove_inner(air, key, public, witness, fixed, Some(prepared))
 }
 
 fn prove_inner(
@@ -363,13 +383,14 @@ fn prove_inner(
     public: PublicInputs,
     witness: &(impl Prover + Sync),
     fixed: Option<&FixedCommitment>,
+    prepared: Option<Prepared>,
 ) -> Result<Vec<u8>> {
     prover_pool()?.install(|| {
         run(
             air,
             key,
             public,
-            witness,
+            (witness, prepared),
             resident(air.schedule()),
             fixed,
             |t, early| {
@@ -384,7 +405,7 @@ pub(super) fn run(
     air: &(impl Air + Sync),
     key: &Key,
     public: PublicInputs,
-    witness: &impl Prover,
+    (witness, tables): (&impl Prover, Option<Prepared>),
     keep: bool,
     shared: Option<&FixedCommitment>,
     quotient: impl FnOnce(&mut StageATranscript, &Early) -> Result<([Ef; 2], [Ef; QUOTIENT])>,
@@ -392,9 +413,22 @@ pub(super) fn run(
     let policy = air.schedule();
     let mut t = begin(air, key, public)?;
     let mut out = Vec::new();
-    let (mut base, prepared) = witness.prepare()?;
+    let (mut base, prepared) = match tables {
+        Some(tables) => tables,
+        None => witness.prepare()?,
+    };
+    let len = 1usize << policy.log_degree;
+    if base.columns.iter().any(|c| c.len() != len)
+        || base.rows > len / COLS
+        || prepared.as_ref().is_some_and(|c| c.len() != len)
+    {
+        return Err(RvmError::Statement);
+    }
     let setup = if let Some(handle) = shared {
-        if handle.0.params() != policy || &base.columns[0] != handle.0.table() {
+        if handle.0.params() != policy
+            || (!Arc::ptr_eq(&base.columns[0], handle.0.table())
+                && &base.columns[0] != handle.0.table())
+        {
             return Err(RvmError::Statement);
         }
         // Release the compiler's duplicate 512 MiB before building the late tables.

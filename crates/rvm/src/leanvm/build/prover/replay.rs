@@ -148,7 +148,14 @@ impl Replay {
             let prior = [step(&self.one, 0), step(&self.one, 3), step(&self.two, 0)];
             acc.rho = load(&self.one, r, 6);
             acc.sum = Ef::ZERO;
-            acc.arithmetic_row(&mut self.one, r, &f, &m, &rel.point);
+            acc.arithmetic_row(
+                &mut self.one,
+                r,
+                &self.base[0],
+                &self.base[1],
+                Arithmetic::contribution(&f, &m, &rel.point),
+                &rel.point,
+            );
             let bus1 = Arithmetic::first_bus(
                 |i, v| store(&mut self.one, r, 15 + 3 * i, v),
                 &f,

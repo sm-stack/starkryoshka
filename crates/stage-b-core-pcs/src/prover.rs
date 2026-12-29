@@ -10,7 +10,10 @@ use crate::{
 };
 use rayon::prelude::*;
 use starkryoshka_adapter_common::PublicInputs;
-use starkryoshka_beep::{self as beep, recursive::PUBLIC};
+use starkryoshka_beep::{
+    self as beep,
+    recursive::{PUBLIC, Reduction},
+};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_rvm::poly::{eq_table, interpolate};
 use starkryoshka_transcript::Keccak256Hasher as KH;
@@ -144,14 +147,55 @@ impl Sink for Dense<'_> {
 /// # Errors
 /// Reject an invalid machine, unauthenticated tape or failed BEEP opening.
 pub fn prove(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
-    starkryoshka_transcript::prover_pool()?.install(|| wrap(public, inner))
+    CheckedCore::new(public, inner)?.prove()
 }
 
-fn wrap(public: PublicInputs, inner: &[u8]) -> Result<Vec<u8>> {
-    let (raw, tape) = inner.split_at_checked(PUBLIC).ok_or(Error::Encoding)?;
-    let p = reduce(public, raw)?;
-    let replay = Replay::new(public, &p);
-    let table = build(&p, &replay, tape)?;
+/// Verified n19 reduction and authenticated tape, bound to their statement.
+pub struct CheckedCore {
+    public: PublicInputs,
+    raw: Vec<u8>,
+    reduction: Reduction,
+    replay: Replay,
+    table: Vec<Fp>,
+}
+
+impl CheckedCore {
+    /// Check the core once, retaining the resulting n17 witness.
+    ///
+    /// # Errors
+    /// Rejects an invalid reduction or tape.
+    pub fn new(public: PublicInputs, inner: &[u8]) -> Result<Self> {
+        let (raw, tape) = inner.split_at_checked(PUBLIC).ok_or(Error::Encoding)?;
+        let p = reduce(public, raw)?;
+        let replay = Replay::new(public, &p);
+        let table = build(&p, &replay, tape)?;
+        Ok(Self {
+            public,
+            raw: raw.to_vec(),
+            reduction: p,
+            replay,
+            table,
+        })
+    }
+
+    /// Wrap this exact checked core.
+    ///
+    /// # Errors
+    /// Rejects a failed zerocheck or PCS opening.
+    pub fn prove(self) -> Result<Vec<u8>> {
+        starkryoshka_transcript::prover_pool()?.install(|| wrap(self))
+    }
+}
+
+fn wrap(core: CheckedCore) -> Result<Vec<u8>> {
+    let CheckedCore {
+        public,
+        raw,
+        reduction: p,
+        replay,
+        table,
+    } = core;
+    let raw = raw.as_slice();
     let oracle = beep::Committed::<KH>::new(PRODUCTION, &table)?;
     let root = oracle.root();
     let mut t = Outer::transcript(public, &root, raw)?;

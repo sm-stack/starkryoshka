@@ -11,7 +11,7 @@ use starkryoshka_rvm::{
 };
 use starkryoshka_stage_b_core_pcs::{
     layout,
-    vmless::{prove, prove_core, verify, verify_core},
+    vmless::{CheckedCore, prove_core, verify, verify_core},
 };
 use starkryoshka_transcript::poseidon2::{Digest, decode, encode};
 use std::{fs, path::Path, time::Instant};
@@ -141,7 +141,7 @@ fn main() -> Result<()> {
         fs::write(&core_path, core)?;
     }
     let core = fs::read(&core_path)?;
-    verify_core(outer, &core)?;
+    let checked = CheckedCore::new(outer, &core)?;
     println!(
         "{name}.n19 verified {} bytes in {:?}",
         core.len(),
@@ -151,7 +151,7 @@ fn main() -> Result<()> {
     bad[PUBLIC] ^= 1;
     assert!(verify_core(outer, &bad).is_err());
     let now = Instant::now();
-    let wrapped = prove(outer, &core)?;
+    let wrapped = checked.prove()?;
     println!(
         "stage B {} rows {} bytes in {:?}",
         layout::USED,

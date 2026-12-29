@@ -325,14 +325,14 @@ impl Finished {
     #[must_use]
     pub fn trace(&self) -> Trace {
         let (c, l) = (&self.circuit, self.layout);
-        let memory = self.memory();
+        let (mut hash, state) = self.hash_states();
+        let memory = self.memory(&state);
         let mut b = Builder {
             main: vec![Fp::ZERO; COLS * l.rows()],
             layout: l,
             reads: vec![0; memory.len()],
             memory,
         };
-        let (mut hash, state) = self.hash_states();
         hash.insert(0, [Fp::ZERO; 16]);
         hash.extend_from_slice(&c.blocks);
         hash.extend(c.chain.iter().map(|link| link.input));

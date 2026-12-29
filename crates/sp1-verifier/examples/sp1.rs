@@ -23,15 +23,15 @@ fn hex(bytes: &[u8]) -> Result<String> {
     Ok(out)
 }
 
-fn layer(
+fn layer<T>(
     path: &Path,
     make: impl FnOnce() -> Result<Vec<u8>>,
-    verify: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<Vec<u8>> {
+    verify: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<(Vec<u8>, T)> {
     let start = Instant::now();
     let exists = path.exists();
     let proof = if exists { fs::read(path)? } else { make()? };
-    verify(&proof)?;
+    let checked = verify(&proof)?;
     if !exists {
         fs::write(path, &proof)?;
     }
@@ -41,7 +41,7 @@ fn layer(
         proof.len(),
         start.elapsed()
     );
-    Ok(proof)
+    Ok((proof, checked))
 }
 
 fn register(shared: bool) -> Result<(late::Key, Option<late::FixedCommitment>)> {
@@ -62,25 +62,31 @@ fn register(shared: bool) -> Result<(late::Key, Option<late::FixedCommitment>)> 
 }
 
 fn prove_n26(
-    dir: &Path,
+    path: &Path,
     execution: &Execution<'_>,
     key: &late::Key,
     public: PublicInputs,
     fixed: Option<&late::FixedCommitment>,
-) -> Result<Vec<u8>> {
-    layer(
-        &dir.join("sp1.n26"),
+    prepared: Option<late::Prepared>,
+) -> Result<(PublicInputs, rvm::circuit::Circuit)> {
+    let (_, checked) = layer(
+        path,
         || {
             let start = Instant::now();
-            let bytes = match fixed {
-                Some(handle) => late::prove_with_fixed(&Shrink, key, public, execution, handle)?,
-                None => late::prove(&Shrink, key, public, execution)?,
-            };
+            let bytes = late::prove_prepared(
+                &Shrink,
+                key,
+                public,
+                execution,
+                fixed,
+                prepared.ok_or("proof cache disappeared")?,
+            )?;
             println!("n26 prove only {:?}", start.elapsed());
             Ok(bytes)
         },
-        |p| Ok(late::verify(&Shrink, key, public, p)?),
-    )
+        |p| Ok(bridge(&Shrink, key, public, Some(p))?),
+    )?;
+    Ok(checked)
 }
 
 fn main() -> Result<()> {
@@ -94,7 +100,14 @@ fn main() -> Result<()> {
     };
     let dir = Path::new(&out);
     fs::create_dir_all(dir)?;
-    let execution = Execution::new(PROGRAM, include_bytes!("../fixtures/shrink.words"))?;
+    let path = dir.join("sp1.n26");
+    let words = include_bytes!("../fixtures/shrink.words");
+    let (execution, prepared) = if path.exists() {
+        (Execution::new(PROGRAM, words)?, None)
+    } else {
+        let (exec, tables) = Execution::prepare_proof(PROGRAM, words)?;
+        (exec, Some(tables))
+    };
     println!("AIR rows {}", execution.rows());
     let (key, fixed) = register(shared)?;
     let public = PublicInputs {
@@ -122,13 +135,12 @@ fn main() -> Result<()> {
         bridge_key.program,
         shrink_key.program,
     ];
-    let proof = prove_n26(dir, &execution, &key, public, fixed.as_ref())?;
+    let (bound, circuit) = prove_n26(&path, &execution, &key, public, fixed.as_ref(), prepared)?;
     drop(fixed);
-    let (bound, circuit) = bridge(&Shrink, &key, public, Some(&proof))?;
     assert_eq!(statement, bound);
     let bridge_machine = complete(Policy::BRIDGE_N22, circuit)?;
     assert_eq!(bridge_machine.program_digest(), bridge_key.program);
-    let proof = layer(
+    let (proof, ()) = layer(
         &dir.join("sp1.n22"),
         || Ok(rvm::prove(&bridge_key, statement, &bridge_machine.trace())?),
         |p| Ok(rvm::verify(&bridge_key, statement, p)?),
@@ -136,26 +148,22 @@ fn main() -> Result<()> {
     let (n20, circuit) = shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
     let machine = complete(Policy::SHRINK_N20, circuit)?;
     assert_eq!(machine.program_digest(), shrink_key.program);
-    let proof = layer(
+    let (_, (outer, table)) = layer(
         &dir.join("sp1.n20"),
         || Ok(rvm::prove(&shrink_key, n20, &machine.trace())?),
-        |p| Ok(rvm::verify(&shrink_key, n20, p)?),
+        |p| Ok(rvm::fixed::materialize(shrink_key.program, n20, p)?),
     )?;
-    let (outer, table) = rvm::fixed::materialize(shrink_key.program, n20, &proof)?;
     assert_eq!(outer.program_vkey, chain_vkey(&chain, &public.program_vkey));
     assert_eq!(outer.public_values_hash, public.public_values_hash);
     assert_eq!(outer.zkvm_id, ZkVmId::Sp1);
-    let core = layer(
+    let (_, checked) = layer(
         &dir.join("sp1.n19"),
         || Ok(vmless::prove_core(outer, &table)?),
-        |p| {
-            vmless::verify_core(outer, p)?;
-            Ok(())
-        },
+        |p| Ok(vmless::CheckedCore::new(outer, p)?),
     )?;
-    let proof = layer(
+    let (proof, ()) = layer(
         &dir.join("sp1.bin"),
-        || Ok(vmless::prove(outer, &core)?),
+        || Ok(checked.prove()?),
         |p| {
             vmless::verify(outer, p)?;
             Ok(())

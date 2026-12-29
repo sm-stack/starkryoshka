@@ -310,7 +310,7 @@ fn rewitnessed_oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Err
 #[test]
 #[ignore = "generate the full n26 opening and trusted wiring for the production pipeline"]
 fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
-    use crate::proof::late::{FixedCommitment, Prover, prove_with_fixed, verify};
+    use crate::proof::late::{FixedCommitment, Prover, prove_prepared};
     use starkryoshka_leanvm_verifier::{AggregateProof, opening};
     use starkryoshka_transcript::poseidon2::encode;
     let now = std::time::Instant::now();
@@ -329,9 +329,8 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     assert_eq!(opening, vectors::OPENING[32..]);
     std::println!("guest root and opening regenerated in {:?}", now.elapsed());
     let exec = execution()?;
-    let [fixed, main] = exec.base()?.columns;
-    drop(main);
-    let fixed = FixedCommitment::new(&CaseA, fixed)?;
+    let base = exec.base()?;
+    let fixed = FixedCommitment::new(&CaseA, base.columns[0].clone())?;
     let key = Key {
         bytecode: root,
         iv: *vectors::GUEST_IV,
@@ -360,11 +359,11 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     );
     let registered = complete(policy, circuit)?.program_digest();
     let start = std::time::Instant::now();
-    let bytes = prove_with_fixed(&CaseA, &key, public, &exec, &fixed)?;
+    let bytes = prove_prepared(&CaseA, &key, public, &exec, Some(&fixed), (base, None))?;
     std::println!("n26 prove only {:?}", start.elapsed());
     drop(fixed);
     std::println!("n26 proof {} bytes in {:?}", bytes.len(), now.elapsed());
-    verify(&CaseA, &key, public, &bytes)?;
+    let (_, circuit) = bridge(&CaseA, &key, public, Some(&bytes))?;
     if let Some(path) = &output {
         std::fs::write(path.join("case_a.n26"), &bytes)?;
     }
@@ -373,7 +372,6 @@ fn production_n26() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
         bytes.len(),
         start.elapsed()
     );
-    let (_, circuit) = bridge(&CaseA, &key, public, Some(&bytes))?;
     assert_eq!(complete(policy, circuit)?.program_digest(), registered);
     Ok(())
 }

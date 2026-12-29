@@ -68,25 +68,52 @@ impl Arithmetic {
             carry: Ef::ZERO,
         }
     }
+    // This expensive part of each row only reads the base tables. The
+    // prefix, wire reads and writes below still follow instruction order.
+    fn contribution(f: &[Ef; 84], m: &[Ef; 84], point: &Point) -> Option<[Ef; 2]> {
+        if f[SOURCE] != Ef::ONE && f[NODE] != Ef::ONE {
+            return None;
+        }
+        let mut native = Native;
+        let ctx = RefCell::new(&mut native);
+        let x = |v| X(&ctx, v);
+        Some(parts(&f.map(x), &m.map(x), x(point.z), x(point.w)).map(|x| x.1))
+    }
+
     fn arithmetic_row(
         &mut self,
         table: &mut [Fp],
         r: usize,
-        f: &[Ef; 84],
-        m: &[Ef; 84],
+        fixed: &[Fp],
+        main: &[Fp],
+        contribution: Option<[Ef; 2]>,
         point: &Point,
     ) {
-        if f[WIRE] == Ef::ONE {
-            self.instruction(table, r, f);
+        if fixed[slot(r, WIRE)] == Fp::ONE {
+            self.instruction(table, r, &row(fixed, r));
             return;
         }
-        if f[SOURCE] == Ef::ONE || f[NODE] == Ef::ONE {
-            self.accumulate(table, r, f, m, point);
+        if let Some([value, carry]) = contribution {
+            store(table, r, 6, self.rho);
+            store(table, r, 9, self.value);
+            store(table, r, 12, self.carry);
+            self.value += value;
+            self.carry += carry;
+            if fixed[slot(r, END)] == Fp::ONE {
+                self.values.push(self.value);
+                self.powers.push(self.rho);
+                if fixed[slot(r, NODE)] == Fp::ONE {
+                    self.sum -= self.rho * (self.value + self.carry + self.carry);
+                    self.rho *= point.early.rho;
+                }
+                self.value = Ef::ZERO;
+                self.carry = Ef::ZERO;
+            }
         }
-        if f[CANON] == Ef::ONE {
+        if fixed[slot(r, CANON)] == Fp::ONE {
             let hi = (32..64)
                 .rev()
-                .fold(Fp::ZERO, |v, i| v * Fp::TWO + m[i].0[0]);
+                .fold(Fp::ZERO, |v, i| v * Fp::TWO + main[slot(r, i)]);
             table[slot(r, 60)] = (Fp::from_u64(0xffff_ffff) - hi).inv().unwrap_or_default();
         }
     }
@@ -133,27 +160,6 @@ impl Arithmetic {
             if f[32 + j] == Ef::ONE {
                 self.sum += v[0] * v[1] * v[2];
             }
-        }
-    }
-    fn accumulate(&mut self, late: &mut [Fp], r: usize, f: &[Ef; 84], m: &[Ef; 84], point: &Point) {
-        store(late, r, 6, self.rho);
-        store(late, r, 9, self.value);
-        store(late, r, 12, self.carry);
-        let mut native = Native;
-        let ctx = RefCell::new(&mut native);
-        let x = |v| X(&ctx, v);
-        let [v, carry] = parts(&f.map(x), &m.map(x), x(point.z), x(point.w));
-        self.value += v.1;
-        self.carry += carry.1;
-        if f[END] == Ef::ONE {
-            self.values.push(self.value);
-            self.powers.push(self.rho);
-            if f[NODE] == Ef::ONE {
-                self.sum -= self.rho * (self.value + self.carry + self.carry);
-                self.rho *= point.early.rho;
-            }
-            self.value = Ef::ZERO;
-            self.carry = Ef::ZERO;
         }
     }
 }
@@ -210,23 +216,19 @@ impl Execution {
         let mut table = vec![Fp::ZERO; SIZE];
         let mut sum = Ef::ZERO;
         let mut acc = Arithmetic::new(point);
-        // Inversions are independent. Keep the arithmetic dependencies,
+        // Inversions and polynomial evaluations are independent. Keep the dependencies,
         // wire reads and exclusive bus prefix in their original order.
         for start in (0..count).step_by(8192) {
             let batch = (start..count.min(start + 8192))
                 .into_par_iter()
                 .map(|r| {
                     let mut fractions = [Ef::ZERO; 12];
-                    let step = Arithmetic::first_bus(
-                        |i, v| fractions[i] = v,
-                        &row(fixed, r),
-                        &row(main, r),
-                        point,
-                    )?;
-                    Ok((fractions, step))
+                    let (f, m) = (row(fixed, r), row(main, r));
+                    let step = Arithmetic::first_bus(|i, v| fractions[i] = v, &f, &m, point)?;
+                    Ok((fractions, step, Arithmetic::contribution(&f, &m, point)))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for (r, (fractions, step)) in (start..).zip(batch) {
+            for (r, (fractions, step, contribution)) in (start..).zip(batch) {
                 if r > 0 {
                     store(&mut table, r, 3, acc.sum);
                 }
@@ -237,12 +239,7 @@ impl Execution {
                         store(&mut table, r, 15 + 3 * i, v);
                     }
                 }
-                if [WIRE, SOURCE, NODE, CANON]
-                    .iter()
-                    .any(|&c| fixed[slot(r, c)] != Fp::ZERO)
-                {
-                    acc.arithmetic_row(&mut table, r, &row(fixed, r), &row(main, r), point);
-                }
+                acc.arithmetic_row(&mut table, r, fixed, main, contribution, point);
             }
         }
         if sum != Ef::ZERO || acc.sum != Ef::ZERO || acc.values.len() != self.w.cells.len() {
@@ -306,30 +303,49 @@ impl Prover for Execution {
         Ok(BaseTables { columns, rows })
     }
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
-        let mut out = [Ef::ZERO; QUOTIENT];
+        // Fix the weight of each node before distributing independent lifts.
         let mut power = Ef::ONE;
         let cells = &self.w.cells;
-        for group in self.w.wires.chunk_by(|x, y| x.output == y.output) {
-            let mut products = Vec::new();
-            let mut linear = Vec::new();
-            for wire in group {
-                let v = cells[wire.left].word;
-                if let Some(right) = wire.right {
-                    products.push((v, cells[right].word));
-                } else {
-                    linear.push(v);
+        let groups: Vec<_> = self
+            .w
+            .wires
+            .chunk_by(|x, y| x.output == y.output)
+            .map(|group| {
+                let weight = power;
+                power *= early.rho;
+                (group, weight)
+            })
+            .collect();
+        let zero = || [Ef::ZERO; QUOTIENT];
+        groups
+            .into_par_iter()
+            .with_min_len(256)
+            .try_fold(zero, |mut out, (group, power)| {
+                let mut products = Vec::new();
+                let mut linear = Vec::new();
+                for wire in group {
+                    let v = cells[wire.left].word;
+                    if let Some(right) = wire.right {
+                        products.push((v, cells[right].word));
+                    } else {
+                        linear.push(v);
+                    }
                 }
-            }
-            let lifted = lift::evaluate(&products, &linear);
-            if lifted.output != cells[group[0].output].word {
-                return Err(RvmError::Relation);
-            }
-            for (dest, c) in out.iter_mut().zip(lifted.quotient) {
-                *dest += power * field(c);
-            }
-            power *= early.rho;
-        }
-        Ok(out)
+                let lifted = lift::evaluate(&products, &linear);
+                if lifted.output != cells[group[0].output].word {
+                    return Err(RvmError::Relation);
+                }
+                for (dest, c) in out.iter_mut().zip(lifted.quotient) {
+                    *dest += power * field(c);
+                }
+                Ok(out)
+            })
+            .try_reduce(zero, |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                Ok(a)
+            })
     }
     fn first(&self, base: &BaseTables, point: &Point) -> Result<Columns> {
         self.first_with(&base.columns, base.rows, point)

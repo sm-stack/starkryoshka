@@ -129,10 +129,18 @@ fn worker_counts_and_tree_reuse_preserve_four_table_proof() -> Result<()> {
             .build()
             .map_err(|_| RvmError::Transcript)?
             .install(|| {
-                prover::run(&air, &key, public, &air, keep, shared, |t, early| {
-                    let q = air.quotient(early)?;
-                    Ok((bind_quotient(t, &q)?, q))
-                })
+                prover::run(
+                    &air,
+                    &key,
+                    public,
+                    (&air, None),
+                    keep,
+                    shared,
+                    |t, early| {
+                        let q = air.quotient(early)?;
+                        Ok((bind_quotient(t, &q)?, q))
+                    },
+                )
             })
     };
     let proof = make(1, false, None)?;
@@ -141,6 +149,21 @@ fn worker_counts_and_tree_reuse_preserve_four_table_proof() -> Result<()> {
     assert_eq!(proof, make(1, false, Some(&handle))?);
     assert_eq!(proof, make(8, true, Some(&handle))?);
     assert_eq!(proof, prove_with_fixed(&air, &key, public, &air, &handle)?);
+    assert_eq!(
+        proof,
+        prove_prepared(&air, &key, public, &air, Some(&handle), air.prepare()?)?
+    );
+    assert_eq!(
+        prove_prepared(
+            &air,
+            &key,
+            public,
+            &air,
+            Some(&handle),
+            (air.base()?, Some(Vec::new()))
+        ),
+        Err(RvmError::Statement)
+    );
     verify(&air, &key, public, &proof)
 }
 
@@ -261,7 +284,7 @@ fn point_before_quotient_is_rejected() -> Result<()> {
     let (key, public) = fixture(&air)?;
     // Under reversed timing Q_m = rho + x - z satisfies the sampled
     // equality. The rest of this proof, including both openings, is genuine.
-    let bad = prover::run(&air, &key, public, &air, false, None, |t, early| {
+    let bad = prover::run(&air, &key, public, (&air, None), false, None, |t, early| {
         let point = challenges(t, b"point")?;
         let mut q = air.quotient(early)?;
         q[0] -= point[0];

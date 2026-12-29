@@ -54,6 +54,27 @@ impl<'a> Execution<'a> {
             rows,
         })
     }
+    /// Validate the proof and emit all three challenge-independent tables in one replay.
+    ///
+    /// # Errors
+    /// Rejects invalid proofs or table overflows.
+    pub fn prepare_proof(
+        guest: [u32; 8],
+        proof: &'a [u8],
+    ) -> Result<(Self, late::Prepared), RvmError> {
+        let ([fixed, main, first], hash, rows) = replay(guest, proof, false, [true; 3])?;
+        let execution = Self {
+            guest,
+            proof,
+            hash,
+            rows,
+        };
+        let base = late::BaseTables {
+            columns: [fixed.into(), main.into()],
+            rows,
+        };
+        Ok((execution, (base, Some(first))))
+    }
     /// Verified committed values digest.
     #[must_use]
     pub const fn hash(&self) -> [u8; 32] {
@@ -185,6 +206,17 @@ fn tables(
     blank: bool,
     needed: [bool; 3],
 ) -> Result<[Vec<Fp>; 3], RvmError> {
+    Ok(replay(guest, proof, blank, needed)?.0)
+}
+
+type Replay = ([Vec<Fp>; 3], [u8; 32], usize);
+
+fn replay(
+    guest: [u32; 8],
+    proof: &[u8],
+    blank: bool,
+    needed: [bool; 3],
+) -> Result<Replay, RvmError> {
     let [mut fixed, mut main, mut first] = needed.map(|need| {
         if need {
             vec![Fp::ZERO; CELLS]
@@ -199,7 +231,7 @@ fn tables(
     let inverses: Vec<_> = (0..=MAX_HI)
         .map(|n| field(n - MAX_HI).inv().unwrap_or_default())
         .collect();
-    execute::run(guest, proof, blank, |i, r| {
+    let hash = execute::run(guest, proof, blank, |i, r| {
         count += 1;
         if i >= HEIGHT {
             invalid = true;
@@ -269,7 +301,7 @@ fn tables(
             first[63 * HEIGHT + i] = -Fp::from_u64(n);
         }
     }
-    Ok([fixed, main, first])
+    Ok(([fixed, main, first], hash, count))
 }
 fn sums(fixed: &[Fp], main: &[Fp], first: &[Fp], bus: &Lookup) -> Result<Vec<Fp>, RvmError> {
     const N: usize = TERMS.div_ceil(GROUP);
