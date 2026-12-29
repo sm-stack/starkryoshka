@@ -1,0 +1,20 @@
+[package]
+name = "starkryoshka-leanpcs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+shake = []
+witness = ["starkryoshka-leanvm-verifier/witness"]
+prover = ["witness", "dep:rayon"]
+
+[dependencies]
+tiny-keccak.workspace = true
+starkryoshka-leanvm-verifier = { workspace = true, features = ["leanpcs"] }
+rayon = { version = "1.12", optional = true }
+
+[lints]
+workspace = true

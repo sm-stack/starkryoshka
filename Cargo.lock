@@ -412,6 +412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-leanpcs"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "starkryoshka-leanvm-verifier",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "starkryoshka-leanvm-verifier"
 version = "0.1.0"
 dependencies = [
