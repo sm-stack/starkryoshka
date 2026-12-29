@@ -147,7 +147,7 @@ fn cached_guest_opening() -> crate::Result<()> {
     let mut timer = start;
     for pass in ["cold", "warm"] {
         let (exec, bytes) = Execution::with_guest(vectors::PROOF, &claims, &guest)?;
-        assert!(bytes == &vectors::OPENING[32..]);
+        assert!(bytes == vectors::OPENING[32..]);
         let key = include_bytes!("../../stage-b-core-pcs/fixtures/case_a.key");
         assert_eq!(exec.pvh, key[key.len() - 32..]);
         eprintln!("Case A {pass} guest + witness {:?}", timer.elapsed());
@@ -160,7 +160,7 @@ fn cached_guest_opening() -> crate::Result<()> {
     let second = include_bytes!("../../leanvm-verifier/fixtures/case_a_second.opening");
     let (_, bytes) = Execution::with_guest(vectors::SECOND_PROOF, &claims, &guest)?;
     assert_eq!(encode(guest.root()), second[..32]);
-    assert!(bytes == &second[32..]);
-    assert!(bytes != &vectors::OPENING[32..]);
+    assert!(bytes == second[32..]);
+    assert!(bytes != vectors::OPENING[32..]);
     Ok(())
 }

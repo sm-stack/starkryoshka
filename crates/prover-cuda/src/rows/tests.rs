@@ -422,11 +422,11 @@ fn rebind_fixed_plan() -> Result<()> {
         let words = [x.0[0]; 9];
         let job = Job::Fixed(&table, &words, [x, x * x], x, &w);
         let input = Inputs::new(job)?.unwrap();
-        if shared.is_none() {
+        if let Some((key, _)) = &shared {
+            assert!(key == &input.key);
+        } else {
             let plan = Plan::compile(job, &input)?;
             shared = Some((input.key, plan));
-        } else {
-            assert!(shared.as_ref().unwrap().0 == input.key);
         }
         let (_, plan) = shared.as_mut().unwrap();
         plan.constants = plan.bind(&input.params);
