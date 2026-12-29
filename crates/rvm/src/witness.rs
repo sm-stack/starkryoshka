@@ -40,6 +40,23 @@ pub fn lookup_table(
     height: usize,
     fill: impl Fn(usize, &mut [Fp; COLS]) -> Result<Ef, RvmError> + Sync,
 ) -> Result<(Vec<Fp>, Ef), RvmError> {
+    lookup_blocks(height, |start, rows, sums| {
+        for (r, (cells, sum)) in rows.iter_mut().zip(sums).enumerate() {
+            *sum = fill(start + r, cells)?;
+        }
+        Ok(())
+    })
+}
+
+/// Batched variant of [`lookup_table`]. Fill consecutive rows and their
+/// contributions together, for example to share a single inversion.
+///
+/// # Errors
+/// Propagates invalid dimensions, worker startup failures and block errors.
+pub fn lookup_blocks(
+    height: usize,
+    fill: impl Fn(usize, &mut [[Fp; COLS]], &mut [Ef]) -> Result<(), RvmError> + Sync,
+) -> Result<(Vec<Fp>, Ef), RvmError> {
     const BLOCK: usize = 1024;
     if height == 0 || height > isize::MAX as usize / core::mem::size_of::<[Fp; COLS]>() {
         return Err(RvmError::Statement);
@@ -52,9 +69,11 @@ pub fn lookup_table(
             .enumerate()
             .map(|(block, columns)| {
                 let mut sum = Ef::ZERO;
-                for r in 0..columns[0].len() {
-                    let mut cells = [Fp::ZERO; COLS];
-                    let contribution = fill(block * BLOCK + r, &mut cells)?;
+                let len = columns[0].len();
+                let mut rows = vec![[Fp::ZERO; COLS]; len];
+                let mut sums = vec![Ef::ZERO; len];
+                fill(block * BLOCK, &mut rows, &mut sums)?;
+                for (r, (mut cells, contribution)) in rows.into_iter().zip(sums).enumerate() {
                     cells[SUM..SUM + 3].copy_from_slice(&sum.0);
                     for (column, value) in columns.iter_mut().zip(cells) {
                         column[r] = value;
