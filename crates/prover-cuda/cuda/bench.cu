@@ -2,6 +2,7 @@
 #include "ntt.cu"
 #include "keccak.cu"
 #include "beep_mpe.cu"
+#include "zerocheck.cu"
 
 extern "C" __global__ void empty() {}
 

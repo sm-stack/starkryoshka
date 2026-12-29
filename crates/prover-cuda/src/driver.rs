@@ -1,5 +1,6 @@
-//! Only this private module launches the bundled CUBIN. One context, one
-//! ordered stream. No pointer values or user-selected kernels cross the API.
+//! Only this private module launches the bundled CUBIN. One context.
+//! D0 hashes on a second stream with per-buffer events.
+//! No pointer values or user-selected kernels cross the API.
 use crate::{Result, reference::*};
 use cudarc::{
     driver::{
@@ -43,9 +44,15 @@ fn submit(args: &mut LaunchArgs<'_>, cfg: LaunchConfig) -> Result<()> {
     Ok(())
 }
 
+macro_rules! launch_on {
+    ($g:expr,$stream:expr,$name:expr,$cfg:expr $(,$arg:expr)* $(,)?) => {
+        submit(&mut $stream.launch_builder(&$g.kernels[$name])$(.arg($arg))*, $cfg)
+    };
+}
+
 macro_rules! launch {
     ($g:expr,$name:expr,$cfg:expr $(,$arg:expr)* $(,)?) => {
-        submit(&mut $g.stream.launch_builder(&$g.kernels[$name])$(.arg($arg))*, $cfg)
+        launch_on!($g, $g.stream, $name, $cfg $(,$arg)*)
     };
 }
 
@@ -102,6 +109,9 @@ impl Gpu {
             "tree4096",
             "tree128",
             "horner128",
+            "zero_samples",
+            "zero_reduce",
+            "zero_fold",
         ] {
             kernels.insert(name, module.load_function(name)?);
         }
@@ -172,6 +182,7 @@ impl Gpu {
 mod hash;
 mod io;
 mod polynomial;
+mod zerocheck;
 
 pub fn run() -> Result<()> {
     let gpu = Gpu::new()?;
@@ -185,7 +196,8 @@ pub fn run() -> Result<()> {
     gpu.whir()?;
     gpu.keccak()?;
     gpu.beep()?;
-    gpu.residency()
+    gpu.residency()?;
+    gpu.zerocheck()
 }
 
 fn pinned(s: &CudaStream, n: usize) -> Result<cudarc::driver::PinnedHostSlice<u64>> {

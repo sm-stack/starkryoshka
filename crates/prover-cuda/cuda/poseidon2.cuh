@@ -3,8 +3,8 @@
 
 // Uploaded once from starkryoshka_field::poseidon2_keys::KEYS_16.
 DEVICE F seventh(F a) {
-    F b=mul(a,a);
-    return mul(mul(b,b),mul(b,a));
+    F b=limb_mul(a,a);
+    return limb_mul(limb_mul(b,b),limb_mul(b,a));
 }
 DEVICE void external_layer(F *s) {
     #pragma unroll

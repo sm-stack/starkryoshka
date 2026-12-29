@@ -43,7 +43,7 @@ impl Gpu {
                 launch!(
                     self,
                     "dif_global",
-                    grid(total / 16),
+                    grid(total / 8),
                     &mut *code,
                     &tw,
                     &(size / 16)
@@ -151,7 +151,9 @@ impl Gpu {
                     Ok::<_, beep::Error>(())
                 })?;
             let tables = s.clone_htod(&tables)?;
-            let mut out = s.alloc_zeros::<u64>(blocks * n * rows)?;
+            let tile_blocks = if round == 0 { 32 } else { blocks };
+            let tiles = blocks / tile_blocks;
+            let mut out = s.alloc_zeros::<u64>(tile_blocks * n * rows)?;
             let kernels: &[(&str, u32, u32)] = if round == 0 {
                 &[("tree4096", 512, 1)]
             } else {
@@ -159,27 +161,29 @@ impl Gpu {
             };
             for &(name, threads, teams) in kernels {
                 let horner = name == "horner128";
-                let run = |out: &mut Buf, b: u32| {
+                let run = |out: &mut Buf, tile: usize| {
+                    let size = stride * tile_blocks;
+                    let spectra = tables.slice(tile * size..(tile + 1) * size);
                     let cfg = LaunchConfig {
                         // Adjacent CTAs reuse one point block's spectra across rows.
-                        grid_dim: (rows as u32 / teams, b, 1),
+                        grid_dim: (rows as u32 / teams, tile_blocks as u32, 1),
                         block_dim: (threads, 1, 1),
                         shared_mem_bytes: 0,
                     };
                     if horner {
-                        launch!(self, name, cfg, &tables, &raw, out)
+                        launch!(self, name, cfg, &spectra, &raw, out)
                     } else {
-                        launch!(self, name, cfg, &tables, &rev, &tw, out)
+                        launch!(self, name, cfg, &spectra, &rev, &tw, out)
                     }
                 };
                 // Reset between competitors: an unwritten result must not
                 // inherit the previous kernel's successful KAT.
                 s.memset_zeros(&mut out)?;
-                run(&mut out, 1)?;
+                run(&mut out, 0)?;
                 parity(name, &self.read(&out, 0..n * rows)?, &expected.first_block)?;
-                run(&mut out, blocks as u32)?;
+                run(&mut out, tiles - 1)?;
                 // Check a distant block too, independently of tree spectra.
-                let at = (blocks - 1) * n * rows + (rows - 1) * n;
+                let at = out.len() - n;
                 let last: Vec<_> = ((blocks - 1) * n..blocks * n)
                     .into_par_iter()
                     .map(|i| {
@@ -192,10 +196,9 @@ impl Gpu {
                     })
                     .collect();
                 parity(name, &self.read(&out, at..at + n)?, &last)?;
+                let label = format!("5 D{round} {name} x{blocks}");
                 total_ms +=
-                    self.bench_beep_variant(round, name, blocks, &expected, &mut out, |out| {
-                        run(out, blocks as u32)
-                    })?;
+                    self.bench_beep_variant(round, &label, horner, &expected, &mut out, run)?;
             }
         }
         eprintln!("5b n19 D0 + D1 commitments       {total_ms:10.4} ms (sum)");
@@ -209,69 +212,135 @@ impl Gpu {
     fn bench_beep_variant(
         &self,
         round: u8,
-        kernel: &str,
-        blocks: usize,
+        label: &str,
+        horner: bool,
         expected: &BeepReference,
         out: &mut Buf,
-        mpe: impl Fn(&mut Buf) -> Result<()>,
+        mpe: impl Fn(&mut Buf, usize) -> Result<()>,
     ) -> Result<f64> {
         const PADDED: u32 = 1 << 22;
-        let (name, perms) = if round == 0 {
-            ("beep_d0", 11)
+        let (name, perms, rows) = if round == 0 {
+            ("beep_d0", 11, 128)
         } else {
-            ("beep_d1", 8)
+            ("beep_d1", 8, 96)
         };
         let count = PADDED >> round;
-        // D1 writes the low half only. The zero digest suffix is never overwritten.
+        let tile_len = out.len() / rows;
+        let tiles = count as usize / tile_len;
+        let s = &self.stream;
         let words = ((4 * PADDED - 1) / 3 * 4) as usize;
-        let mut arena = self.stream.alloc_zeros::<u64>(words)?;
-        let hash = |values: &Buf, arena: &mut Buf| {
-            launch!(self, name, grid(count), values, &self.keys, &mut *arena)?;
-            self.tree(arena, PADDED)
+        // D1 writes the low half only. The zero digest suffix stays untouched.
+        let mut arena = s.alloc_zeros::<u64>(words)?;
+        let hash = |stream: &Arc<CudaStream>, values: &Buf, arena: &mut Buf, tile: usize| {
+            let mut dst = arena.slice_mut(4 * tile * tile_len..4 * (tile + 1) * tile_len);
+            launch_on!(
+                self,
+                stream,
+                name,
+                grid(tile_len as u32),
+                values,
+                &self.keys,
+                &mut dst
+            )
         };
-        let pos = hash(out, &mut arena)?;
-        parity(
-            name,
-            &self.read(&arena, 0..expected.digests.len())?,
-            &expected.digests,
-        )?;
-        let verify =
-            |tree: &Buf| parity("BEEP root", &self.read(tree, pos..pos + 4)?, &expected.root);
+        let verify = |tree: &Buf| {
+            parity(
+                name,
+                &self.read(tree, 0..expected.digests.len())?,
+                &expected.digests,
+            )?;
+            parity(
+                "BEEP root",
+                &self.read(tree, words - 4..words)?,
+                &expected.root,
+            )
+        };
+        for tile in 0..tiles {
+            mpe(out, tile)?;
+            hash(s, out, &mut arena, tile)?;
+        }
+        self.tree(&mut arena, PADDED)?;
         verify(&arena)?;
-        self.time(
-            &format!("5 D{round} {kernel} x{blocks}"),
-            out.len(),
-            "Mvalues/s",
-            3,
-            || mpe(out),
-        )?;
-        // Check both D1 variants against every CPU digest, but include only
-        // the tree MPE in the two-commitment total.
-        if kernel == "horner128" {
+        self.time(label, out.len() * tiles, "Mvalues/s", 3, || {
+            for tile in 0..tiles {
+                mpe(out, tile)?;
+            }
+            Ok(())
+        })?;
+        if horner {
             return Ok(0.);
         }
-        self.time(
-            &format!("5b D{round} leaves + tree"),
-            (count * perms + (PADDED - 1) / 3) as usize,
-            "Mperms/s",
-            3,
-            || {
-                hash(out, &mut arena)?;
-                Ok(())
-            },
-        )?;
-        let ms = self.time(
-            &format!("5b D{round} MPE + leaves + tree"),
+
+        // Event pairs isolate real tile hashes from the MPE needed to
+        // regenerate their inputs. The last interval includes all parents.
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let mut spans = Vec::new();
+        let serial = self.time(
+            &format!("5b D{round} serial commit"),
             count as usize,
             "Mleaves/s",
             3,
             || {
-                mpe(out)?;
-                hash(out, &mut arena)?;
+                for tile in 0..tiles {
+                    mpe(out, tile)?;
+                    let start = s.record_event(flags)?;
+                    hash(s, out, &mut arena, tile)?;
+                    if tile + 1 == tiles {
+                        self.tree(&mut arena, PADDED)?;
+                    }
+                    spans.push((start, s.record_event(flags)?));
+                }
                 Ok(())
             },
         )?;
         verify(&arena)?;
-        Ok(ms)
+        let mut ms = 0.;
+        for (start, end) in spans {
+            ms += f64::from(start.elapsed_ms(&end)?) / 3.;
+        }
+        let ops = count * perms + (PADDED - 1) / 3;
+        let rate = f64::from(ops) / (ms * 1e3);
+        let bench = format!("5b D{round} leaves + tree");
+        eprintln!("{bench:<32} {ms:10.4} {:>10} {rate:12.3} Mperms/s", "-");
+        println!(
+            "{}",
+            json!({"bench":bench,"kat":"pass","repetitions":3,"gpu_ms":ms,
+            "operations":ops,"rate":rate,"unit":"Mperms/s","tiles":tiles})
+        );
+        if tiles == 1 {
+            return Ok(serial);
+        }
+
+        // The producer writes alternate allocations on the default stream.
+        // Cudarc records a write event per allocation for the consumer, and
+        // a read event before the producer can reuse that allocation.
+        let consumer = s.fork()?;
+        let mut other = s.alloc_zeros::<u64>(out.len())?;
+        let pipeline = |arena: &mut Buf, first: &mut Buf, second: &mut Buf| -> Result<()> {
+            for tile in 0..tiles {
+                let buf = if tile % 2 == 0 {
+                    &mut *first
+                } else {
+                    &mut *second
+                };
+                mpe(buf, tile)?;
+                hash(&consumer, buf, arena, tile)?;
+            }
+            s.join(&consumer)?;
+            self.tree(arena, PADDED)?;
+            Ok(())
+        };
+        s.memset_zeros(&mut arena)?;
+        pipeline(&mut arena, out, &mut other)?;
+        verify(&arena)?;
+        let overlapped = self.time(
+            "5b D0 pipelined commit",
+            count as usize,
+            "Mleaves/s",
+            3,
+            || pipeline(&mut arena, out, &mut other),
+        )?;
+        verify(&arena)?;
+        Ok(overlapped)
     }
 }

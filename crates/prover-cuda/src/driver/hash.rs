@@ -53,13 +53,21 @@ impl Gpu {
 
     pub(super) fn tree(&self, arena: &mut Buf, mut count: u32) -> Result<usize> {
         let mut src = 0u32;
-        while count > 4096 {
+        assert!(count >= 64 && count.is_power_of_two() && count.ilog2().is_multiple_of(2));
+        while count > 64 {
             let dst = src + 4 * count;
             count /= 4;
+            // Keep the medium levels distributed across SMs.
+            let threads = if count <= 4096 { 32 } else { 256 };
+            let cfg = LaunchConfig {
+                grid_dim: (count.div_ceil(threads), 1, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            };
             launch!(
                 self,
                 "parent16",
-                grid(count),
+                cfg,
                 &mut *arena,
                 &self.keys,
                 &count,
@@ -68,17 +76,13 @@ impl Gpu {
             )?;
             src = dst;
         }
-        if count > 1 {
-            let cfg = LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (512, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            launch!(self, "tree_top", cfg, arena, &self.keys, &count, &src)?;
-            // Each level occupies four words per digest, excluding the root.
-            src += 4 * ((4 * count - 1) / 3 - 1);
-        }
-        Ok(src as usize)
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        launch!(self, "tree_top", cfg, arena, &self.keys, &src)?;
+        Ok(src as usize + 4 * (64 + 16 + 4))
     }
 
     pub(super) fn poseidon(&self) -> Result<()> {

@@ -69,8 +69,8 @@ DEVICE void halve(F *x, const F *spectra, const F *tw, int h) {
         int t=lane+k*T, j=t&(h-1), i=2*t-j, s=4*(t-j)+j;
         even[k]=x[i];
         F odd=x[i+h];
-        x[i]=mul(odd,spectra[s+3*h]);
-        x[i+h]=mul(odd,spectra[s+h]);
+        x[i]=limb_mul(odd,__ldg(spectra+s+3*h));
+        x[i+h]=limb_mul(odd,__ldg(spectra+s+h));
     }
     sync_team<T>();
     transform<N,T,true>(x,tw+2*N,h);
@@ -81,8 +81,8 @@ DEVICE void halve(F *x, const F *spectra, const F *tw, int h) {
     #pragma unroll
     for(int k=0;k<N/(2*T);k++) {
         int t=lane+k*T, j=t&(h-1), i=2*t-j, s=4*(t-j)+j;
-        x[i]=sub(mul(even[k],spectra[s+2*h]),x[i]);
-        x[i+h]=sub(mul(even[k],spectra[s]),x[i+h]);
+        x[i]=sub(limb_mul(even[k],__ldg(spectra+s+2*h)),x[i]);
+        x[i+h]=sub(limb_mul(even[k],__ldg(spectra+s)),x[i+h]);
     }
     sync_team<T>();
 }
@@ -91,7 +91,7 @@ DEVICE void halve(F *x, const F *spectra, const F *tw, int h) {
 // The final DIT stage only needs the difference, never the low half.
 DEVICE F unfold(const F *x, const F *cache, const F *itw, int i) {
     int j=i&15, base=i&-32, s=2*base+2*((i^16)&16)+j;
-    F a=mul(x[base+j],cache[s]), b=mul(x[base+16+j],cache[s+16]);
+    F a=limb_mul(x[base+j],__ldg(cache+s)), b=limb_mul(x[base+16+j],__ldg(cache+s+16));
     #pragma unroll
     for(int h=1;h<16;h*=2) {
         F w=itw[h+(j&(h-1))];
@@ -124,7 +124,7 @@ DEVICE void mpe(const F *plans,const F *revs,const F *tw,F *out,F *x) {
     const F *points=plans+block*(4+2*(L-4)+2)*N;
     const F *cache=points+4*N, *root=cache+2*N*(L-4);
     const F *rev=revs+2*N*poly;
-    for(int i=lane;i<N;i+=T) x[i]=mul(root[N+i],rev[N+i]);
+    for(int i=lane;i<N;i+=T) x[i]=limb_mul(__ldg(root+N+i),rev[N+i]);
     sync_team<T>();
     transform<N,T,true>(x,tw+2*N,N);
     // Reverse and twist in disjoint pairs before adding the mirrored even half.
@@ -136,7 +136,7 @@ DEVICE void mpe(const F *plans,const F *revs,const F *tw,F *out,F *x) {
     }
     sync_team<T>();
     transform<N,T,false>(x,tw,N);
-    for(int i=lane;i<N;i+=T) x[i]=add(x[i],mul(root[i],rev[i]));
+    for(int i=lane;i<N;i+=T) x[i]=add(x[i],limb_mul(__ldg(root+i),rev[i]));
     sync_team<T>();
     #pragma unroll 1
     for(int c=L-1;c>4;c--)

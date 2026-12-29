@@ -1,6 +1,11 @@
 //! CPU oracles and the exact word layouts consumed by bench.cu.
 use crate::Result;
-use starkryoshka_field::{Fp, MODULUS};
+use starkryoshka_field::{Ef, Fp, MODULUS};
+use starkryoshka_rvm::{
+    gadgets,
+    layout::{DEGREE, p2, sel},
+    proof::{AUX_OPENINGS, MAIN_OPENINGS},
+};
 
 pub fn words(bytes: &[u8]) -> Vec<u64> {
     let (chunks, tail) = bytes.as_chunks::<8>();
@@ -168,12 +173,142 @@ pub fn beep_reference(round: u8, log: u32, polys: &[Vec<Fp>]) -> Result<BeepRefe
     })
 }
 
+#[derive(Clone, Copy)]
+pub struct RowShape {
+    pub width: usize,
+    pub main: usize,
+    pub selector: usize,
+}
+
+pub const BRIDGE: RowShape = RowShape {
+    width: MAIN_OPENINGS + AUX_OPENINGS + sel::COUNT,
+    main: 0,
+    selector: MAIN_OPENINGS + AUX_OPENINGS + sel::P + 2,
+};
+pub const N26: RowShape = RowShape {
+    width: 4 * MAIN_OPENINGS,
+    main: MAIN_OPENINGS,
+    // leanvm::CaseA uses fixed[P2 + 2] for the third permutation row.
+    selector: 48 + 2,
+};
+
+pub fn extensions(v: &[u64]) -> Vec<Ef> {
+    let (cells, tail) = v.as_chunks::<3>();
+    assert!(tail.is_empty());
+    cells.iter().map(|c| Ef(c.map(Fp::from_u64))).collect()
+}
+
+pub fn ef_words(v: &[Ef]) -> Vec<u64> {
+    v.iter().flat_map(|x| x.0.map(|a| a.as_u64())).collect()
+}
+
+// Project the RVM external matrix onto the powers of alpha. The GPU
+// evaluates these dot products. The oracle below applies the full matrix.
+pub fn row_batch(alpha: Ef) -> [Ef; 33] {
+    let mut batch = [Ef::ONE; 33];
+    for i in 1..16 {
+        batch[i] = batch[i - 1] * alpha;
+    }
+    for j in 0..16 {
+        let mut basis = [Ef::ZERO; 16];
+        basis[j] = Ef::ONE;
+        gadgets::external(&mut basis);
+        batch[16 + j] = basis.iter().zip(&batch[..16]).map(|(&x, &w)| x * w).sum();
+    }
+    batch[32] = batch[15] * alpha;
+    batch
+}
+
+impl RowShape {
+    // Only the two full-round constraints and their selector are sampled.
+    // All columns participate in the fold and are checked independently.
+    pub fn sample_columns(self) -> [usize; 49] {
+        std::array::from_fn(|i| match i {
+            48 => self.selector,
+            _ => self.main + [p2::F6, p2::F7, p2::OUT][i / 16] + i % 16,
+        })
+    }
+}
+
+// The two selected full rounds of air::Chips::third / permutation_rows.
+// Restrict each adjacent row pair to t=0..8 by successive differences,
+// then reduce over the remaining Boolean variables using RVM eq weights.
+pub fn row_samples(cols: &[Vec<Ef>], eq: &[Ef], alpha: Ef) -> [Ef; DEGREE + 1] {
+    use rayon::prelude::*;
+    eq.par_iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let mut at: [Ef; 49] = std::array::from_fn(|c| cols[c][2 * i]);
+            let step: [Ef; 49] = std::array::from_fn(|c| cols[c][2 * i + 1] - at[c]);
+            std::array::from_fn(|t| {
+                if t != 0 {
+                    starkryoshka_field::packed::advance(&mut at, &step);
+                }
+                let round6 = gadgets::full(&at[..16], 6);
+                let round7 = gadgets::full(&at[16..32], 7);
+                let mut acc = Ef::ZERO;
+                for j in (0..16).rev() {
+                    acc = alpha * acc + (at[32 + j] - round7[j]);
+                }
+                for j in (0..16).rev() {
+                    acc = alpha * acc + (at[16 + j] - round6[j]);
+                }
+                w * at[48] * acc
+            })
+        })
+        .reduce(
+            || [Ef::ZERO; DEGREE + 1],
+            |a, b| std::array::from_fn(|i| a[i] + b[i]),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use starkryoshka_field::poseidon2_keys::{DIAG_16, KEYS_16};
     use starkryoshka_merkle::quaternary::{LEAF16, NODE};
     use starkryoshka_transcript::{Domain, Hasher, Keccak256Hasher};
+
+    #[test]
+    fn row_restriction_matches_transposed_rounds() {
+        use starkryoshka_rvm::poly::{eq_table, interpolate};
+        let cells = extensions(&lanes(&input(3 * (128 + 49 * 8))));
+        assert_eq!(extensions(&ef_words(&cells)), cells);
+        let alpha = cells[45];
+        let batch = row_batch(alpha);
+        let eq = eq_table(&cells[46..48]);
+        let cols: Vec<_> = cells[128..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|v| v.to_vec())
+            .collect();
+        let mut coeffs = row_samples(&cols, &eq, alpha);
+        interpolate(&mut coeffs).unwrap();
+        assert_ne!(coeffs[8], Ef::ZERO);
+        let t = cells[48];
+        let expected = coeffs.iter().rev().fold(Ef::ZERO, |s, &x| s * t + x);
+        let mut sum = Ef::ZERO;
+        for (i, &w) in eq.iter().enumerate() {
+            let at = |c: usize| cols[c][2 * i] + t * (cols[c][2 * i + 1] - cols[c][2 * i]);
+            let round = |r: usize| {
+                (0..16)
+                    .map(|j| {
+                        let x = at(16 * r + j) + gadgets::full_key(6 + r, j);
+                        batch[j] * at(16 * (r + 1) + j) - batch[16 + j] * x.pow(7)
+                    })
+                    .sum::<Ef>()
+            };
+            sum += w * at(48) * (round(0) + batch[32] * round(1));
+        }
+        assert_eq!(sum, expected);
+        for (shape, width, flag) in [(BRIDGE, 150, 128), (N26, 336, 50)] {
+            assert_eq!(shape.width, width);
+            let cols = shape.sample_columns();
+            assert_eq!(cols[48], flag);
+            assert!(cols.iter().all(|&c| c < width));
+        }
+    }
 
     #[test]
     fn constants() {

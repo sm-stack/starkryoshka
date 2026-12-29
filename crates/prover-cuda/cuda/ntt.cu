@@ -13,7 +13,7 @@ DEVICE void dif(F (&x)[R], const F *tw, unsigned stride, unsigned j) {
             for(int i=k;i<R;i+=2*h) {
                 F a=x[i], b=x[i+h];
                 x[i]=add(a,b);
-                x[i+h]=mul(sub(a,b),w);
+                x[i+h]=limb_mul(sub(a,b),w);
             }
         }
     }
@@ -46,15 +46,27 @@ extern "C" __global__ void cosets(const F *coeff, const F *powers, const F *tw,
     }
 }
 
-extern "C" __global__ void dif_global(F *x, const F *tw, unsigned stride) {
-    unsigned j=tid()&(stride-1);
-    x+=16*(tid()-j)+j;
-    F v[16];
+// Two half-warps share sixteen radix-16 butterflies. Each lane computes
+// four first-stage pairs and exchanges four outputs with its partner.
+// The remaining three stages are independent radix-8 transforms.
+extern "C" __global__ void __maxnreg__(64) dif_global(F *x, const F *tw, unsigned stride) {
+    unsigned half=(threadIdx.x>>4)&1, lane=(tid()>>5)*16+(tid()&15);
+    unsigned j=lane&(stride-1);
+    x+=16*(lane-j)+j;
+    F v[8];
     #pragma unroll
-    for(int k=0;k<16;k++) v[k]=x[k*stride];
+    for(int k=0;k<4;k++) {
+        unsigned z=k+4*half;
+        F a=x[z*stride], b=x[(z+8)*stride];
+        F l=add(a,b), h=limb_mul(sub(a,b),tw[(8+z)*stride+j]);
+        F other=__shfl_xor_sync(~0u,half ? l : h,16);
+        v[k]=half ? other : l;
+        v[k+4]=half ? h : other;
+    }
+    __syncwarp(); // Half-warps overwrite one another's input addresses.
     dif(v,tw,stride,j);
     #pragma unroll
-    for(int k=0;k<16;k++) x[k*stride]=v[k];
+    for(int k=0;k<8;k++) x[(8*half+k)*stride]=v[k];
 }
 
 // Each tile finishes ten stages. In commitment mode one thread owns an
@@ -62,9 +74,10 @@ extern "C" __global__ void dif_global(F *x, const F *tw, unsigned stride) {
 template<int T>
 DEVICE void finish_tile(const F *x, const F *tw, F *tile) {
     #pragma unroll
-    for(int k=0;k<1024;k+=T) {
+    for(int k=0;k<512;k+=T) {
         int i=k+threadIdx.x;
-        tile[i]=x[i];
+        ulonglong2 v=reinterpret_cast<const ulonglong2 *>(x)[i];
+        tile[2*i]=v.x; tile[2*i+1]=v.y;
     }
     #pragma unroll
     for(unsigned q=256;q;q>>=2) {
@@ -83,16 +96,22 @@ DEVICE void finish_tile(const F *x, const F *tw, F *tile) {
     __syncthreads();
 }
 extern "C" __global__ void dif_tile(F *x, const F *tw) {
-    __shared__ F tile[1024];
+    __shared__ __align__(16) F tile[1024];
     x+=1024*blockIdx.x;
     finish_tile<256>(x,tw,tile);
     #pragma unroll
     for(int j=0;j<1024;j+=256) x[threadIdx.x+j]=tile[threadIdx.x+j];
 }
 
-extern "C" __global__ void gather16(const F *x, const F *tw, const F *keys,
+extern "C" __global__ void
+#if __CUDA_ARCH__ == 1200
+// CUDA 12.8 can fit the fused tile in 64 registers on Blackwell.
+// Ada and Hopper need more registers to avoid local-memory spills.
+__maxnreg__(64)
+#endif
+gather16(const F *x, const F *tw, const F *keys,
                                    F *leaves, unsigned log_n, unsigned finish) {
-    __shared__ F tile[1024];
+    __shared__ __align__(16) F tile[1024];
     x+=1024*blockIdx.x;
     // The untimed standalone LDE check hashes a fully materialized tile.
     if(finish) finish_tile<64>(x,tw,tile);
