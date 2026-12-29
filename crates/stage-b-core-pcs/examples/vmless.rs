@@ -74,9 +74,9 @@ fn inputs(name: &str, base: &Path, tmp: &Path) -> Result<(Vec<u8>, PublicInputs,
             read_public(&fs::read(tmp.join("counter.input"))?)?,
             fs::read(tmp.join("counter.n20"))?,
         ),
-        "case_a" => {
-            let data = fs::read(base.join("case_a.key"))?;
-            let chain = fs::read_to_string(base.join("case_a.json"))?;
+        "leanvm" => {
+            let data = fs::read(base.join("leanvm.key"))?;
+            let chain = fs::read_to_string(base.join("leanvm.json"))?;
             let programs = chain
                 .split('"')
                 .filter_map(|x| x.strip_prefix("0x"))
@@ -93,7 +93,7 @@ fn inputs(name: &str, base: &Path, tmp: &Path) -> Result<(Vec<u8>, PublicInputs,
                 })
                 .collect::<Result<Vec<_>>>()?;
             if programs.len() != 3 || data.len() != 104 {
-                return Err("case A key".into());
+                return Err("leanVM key".into());
             }
             let public = PublicInputs {
                 zkvm_id: ZkVmId::LeanVm,
@@ -103,7 +103,7 @@ fn inputs(name: &str, base: &Path, tmp: &Path) -> Result<(Vec<u8>, PublicInputs,
             (
                 encode(programs[2]).to_vec(),
                 public,
-                fs::read(base.join("case_a.n20"))?,
+                fs::read(base.join("leanvm.n20"))?,
             )
         }
         _ => return Err("unknown case".into()),
@@ -120,7 +120,7 @@ fn main() -> Result<()> {
     );
     let name = std::env::args()
         .nth(1)
-        .ok_or("production, case_a, counter or prepare-counter")?;
+        .ok_or("production, leanvm, counter or prepare-counter")?;
     if name == "prepare-counter" {
         return counter(tmp);
     }

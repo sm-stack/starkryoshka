@@ -1,4 +1,4 @@
-//! Verifier of leanVM aggregate proofs under Case A.
+//! Verifier for leanVM (Poseidon2 outer) aggregate proofs.
 //!
 //! A port of the `verifier` crate of [leanVM](https://github.com/leanEthereum/leanVM) at `521e2b2`, and of what its
 //! `claims` and `aggregation` crates check, to `no_std`. Copyright (c) 2026 leanEthereum, MIT or Apache-2.0
@@ -13,7 +13,7 @@
 //! - A malformed proof is an error, never a panic: no `unwrap` or `expect`, and the size and index arithmetic on what
 //!   a proof announces is checked.
 //!
-//! This verifies proofs of OUR PATCHED leanVM: `patches/leanvm-521e2b2-case-a.patch` built with its
+//! This verifies proofs of OUR PATCHED leanVM: `patches/leanvm-521e2b2-poseidon2-outer.patch` built with its
 //! `poseidon2-outer` feature. Vanilla upstream's outer Merkle tree and Fiat-Shamir sponge are Keccak, so its proofs
 //! do not verify here. The fixtures in `fixtures/` were exported from the patched build (`patches/README.md`).
 #![no_std]

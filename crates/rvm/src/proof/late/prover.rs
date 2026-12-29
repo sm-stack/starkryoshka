@@ -30,7 +30,7 @@ pub type Prepared = (BaseTables, Option<Vec<Fp>>);
 
 /// Witness phases. Each table has 64 columns in column-major order.
 pub trait Prover {
-    /// Expected number of completed arithmetic cells for Case A.
+    /// Expected number of completed arithmetic cells for leanVM.
     fn cell_count(&self) -> Option<usize> {
         None
     }

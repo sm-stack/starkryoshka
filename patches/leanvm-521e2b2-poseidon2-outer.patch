@@ -19,13 +19,13 @@ index f83c139..8feb00e 100644
  # (crates/tiers). `cargo vendor` cannot copy the tiers, whose sources lie outside them.
  cpu_tiers = ["dispatch/cpu_tiers"]
 +poseidon2-outer = ["verifier/poseidon2-outer", "dispatch/poseidon2-outer"]
-diff --git a/crates/lean_vm/examples/export_case_a_trace.rs b/crates/lean_vm/examples/export_case_a_trace.rs
+diff --git a/crates/lean_vm/examples/export_leanvm_trace.rs b/crates/lean_vm/examples/export_leanvm_trace.rs
 new file mode 100644
-index 0000000..186848a
+index 0000000..5582bd1
 --- /dev/null
-+++ b/crates/lean_vm/examples/export_case_a_trace.rs
++++ b/crates/lean_vm/examples/export_leanvm_trace.rs
 @@ -0,0 +1,112 @@
-+//! Generate a REAL upstream `leanVM` (`leanXMSS` + `leanSPHINCS` + `leanDA`) proof under Case A
++//! Generate a REAL upstream `leanVM` (`leanXMSS` + `leanSPHINCS` + `leanDA`) proof with Poseidon2
 +//! (`--features poseidon2-outer`), verify it with `verifier::verify_execution`, print exact
 +//! verifier operation counts, and export the binary verification trace for `starkryoshka` Stage A.
 +
@@ -38,7 +38,7 @@ index 0000000..186848a
 +fn main() {
 +    #[cfg(not(feature = "poseidon2-outer"))]
 +    {
-+        eprintln!("Run with: cargo run --release -p lean_vm --features poseidon2-outer --example export_case_a_trace");
++        eprintln!("Run with: cargo run --release -p lean_vm --features poseidon2-outer --example export_leanvm_trace");
 +        std::process::exit(1);
 +    }
 +
@@ -76,7 +76,7 @@ index 0000000..186848a
 +                OutputClaims::All,
 +                log_inv_rate,
 +            )
-+            .expect("upstream leanVM Case A prove must succeed");
++            .expect("upstream leanVM prove must succeed");
 +            let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
 +            let proof_bytes = proof.to_bytes();
 +
@@ -85,10 +85,10 @@ index 0000000..186848a
 +                proof.verify(&claims)
 +            });
 +            let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
-+            assert!(ok, "upstream leanVM Case A verify must succeed");
++            assert!(ok, "upstream leanVM verify must succeed");
 +
 +            println!(
-+                "[REAL upstream leanVM Case A (4 leanXMSS + 1 leanSPHINCS + 1 leanDA, b0={})]\n  prove = {:.1} ms, verify = {:.2} ms, proof = {} B ({:.1} KiB)\n  ops   = {:?}",
++                "[REAL upstream leanVM (4 leanXMSS + 1 leanSPHINCS + 1 leanDA, b0={})]\n  prove = {:.1} ms, verify = {:.2} ms, proof = {} B ({:.1} KiB)\n  ops   = {:?}",
 +                log_inv_rate,
 +                prove_ms,
 +                verify_ms,
@@ -149,7 +149,7 @@ index f3aef88..fef2a59 100644
 +[features]
 +poseidon2-outer = ["verifier/poseidon2-outer"]
 diff --git a/crates/prover/fiat_shamir_prover/src/transcript.rs b/crates/prover/fiat_shamir_prover/src/transcript.rs
-index dceae20..6d879f1 100644
+index dceae20..478f714 100644
 --- a/crates/prover/fiat_shamir_prover/src/transcript.rs
 +++ b/crates/prover/fiat_shamir_prover/src/transcript.rs
 @@ -3,13 +3,20 @@
@@ -170,7 +170,7 @@ index dceae20..6d879f1 100644
 +    #[cfg(not(feature = "poseidon2-outer"))]
      fs: FiatShamirState,
 +    #[cfg(feature = "poseidon2-outer")]
-+    fs: verifier::poseidon2_outer::CaseASponge,
++    fs: verifier::poseidon2_outer::LeanVmSponge,
      proof: Vec<u8>,
      /// The openings so far, in protocol order.
      openings: Vec<Vec<u8>>,
@@ -190,7 +190,7 @@ index dceae20..6d879f1 100644
 +        #[cfg(not(feature = "poseidon2-outer"))]
 +        let fs = FiatShamirState::new(iv, public_input);
 +        #[cfg(feature = "poseidon2-outer")]
-+        let fs = verifier::poseidon2_outer::CaseASponge::new(iv, public_input);
++        let fs = verifier::poseidon2_outer::LeanVmSponge::new(iv, public_input);
          Self {
              fs,
              proof: Vec::new(),
@@ -623,11 +623,11 @@ index 04ca465..532e0a4 100644
  /// One query's whole path, as a walk of an opening rebuilds it ([`crate::Read`]).
 diff --git a/crates/verifier/src/poseidon2_outer.rs b/crates/verifier/src/poseidon2_outer.rs
 new file mode 100644
-index 0000000..b3ef53d
+index 0000000..527e1c7
 --- /dev/null
 +++ b/crates/verifier/src/poseidon2_outer.rs
 @@ -0,0 +1,548 @@
-+//! Case A Goldilocks Poseidon2 (`p = 2^64 - 2^32 + 1`, `t = 16`, `rate = 12`, `d = 7`, `rf = 8`, `rp = 22`)
++//! Goldilocks Poseidon2 (`p = 2^64 - 2^32 + 1`, `t = 16`, `rate = 12`, `d = 7`, `rf = 8`, `rp = 22`)
 +//! outer Merkle tree and Fiat-Shamir duplex sponge matching `starkryoshka-transcript` bit-for-bit,
 +//! plus optional verifier operation tracing (`trace-ops`).
 +
@@ -645,7 +645,7 @@ index 0000000..b3ef53d
 +pub const WIDTH: usize = 16;
 +pub const RATE: usize = 12;
 +pub const PARTIAL: usize = 22;
-+pub const RATE_SCALARS_CASE_A: usize = 2;
++pub const RATE_SCALARS_LEANVM: usize = 2;
 +
 +pub const DOMAIN_LEAF: u64 = 0x4c45_414e_0000_0001;
 +pub const DOMAIN_NODE: u64 = 0x4c45_414e_0000_0002;
@@ -921,18 +921,18 @@ index 0000000..b3ef53d
 +    Digest(hash_leaf_padded(0, &bytes))
 +}
 +
-+/// Case A Goldilocks Poseidon2 duplex sponge shared by both `verifier` and `fiat_shamir_prover`.
++/// Goldilocks Poseidon2 duplex sponge shared by both `verifier` and `fiat_shamir_prover`.
 +#[derive(Clone, Debug)]
-+pub struct CaseASponge {
++pub struct LeanVmSponge {
 +    state: [u64; WIDTH],
-+    pending: [(E, u64); RATE_SCALARS_CASE_A],
++    pending: [(E, u64); RATE_SCALARS_LEANVM],
 +    n_pending: usize,
 +    squeeze_pos: usize,
 +    squeezed_valid: bool,
 +    ground: Option<E>,
 +}
 +
-+impl CaseASponge {
++impl LeanVmSponge {
 +    /// Seed from arbitrary 256-bit `iv` and `public_input` words (512 bits -> 11 × 48-bit lanes).
 +    pub fn new(iv: [u64; 4], public_input: [u64; 4]) -> Self {
 +        let mut state = [0u64; WIDTH];
@@ -944,7 +944,7 @@ index 0000000..b3ef53d
 +        permute(&mut state);
 +        Self {
 +            state,
-+            pending: [(E::ZERO, 0); RATE_SCALARS_CASE_A],
++            pending: [(E::ZERO, 0); RATE_SCALARS_LEANVM],
 +            n_pending: 0,
 +            squeeze_pos: 0,
 +            squeezed_valid: true,
@@ -969,7 +969,7 @@ index 0000000..b3ef53d
 +    pub fn observe(&mut self, value: E) {
 +        assert!(self.ground.is_none(), "a grind is followed by a challenge");
 +        self.squeezed_valid = false;
-+        if self.n_pending == RATE_SCALARS_CASE_A {
++        if self.n_pending == RATE_SCALARS_LEANVM {
 +            self.duplex();
 +        }
 +        self.pending[self.n_pending] = (value, DS_OBSERVE);
@@ -1176,7 +1176,7 @@ index 0000000..b3ef53d
 +    }
 +}
 diff --git a/crates/verifier/src/transcript.rs b/crates/verifier/src/transcript.rs
-index ccec6aa..8801e87 100644
+index ccec6aa..b01f6dd 100644
 --- a/crates/verifier/src/transcript.rs
 +++ b/crates/verifier/src/transcript.rs
 @@ -8,19 +8,21 @@
@@ -1219,12 +1219,12 @@ index ccec6aa..8801e87 100644
  
 +#[cfg(feature = "poseidon2-outer")]
 +#[derive(Debug)]
-+pub struct Sponge(crate::poseidon2_outer::CaseASponge);
++pub struct Sponge(crate::poseidon2_outer::LeanVmSponge);
 +
 +#[cfg(feature = "poseidon2-outer")]
 +impl Sponge {
 +    pub fn new(fiat_shamir_iv: Digest, public_input: Digest) -> Self {
-+        Self(crate::poseidon2_outer::CaseASponge::new(
++        Self(crate::poseidon2_outer::LeanVmSponge::new(
 +            fiat_shamir_iv.words(),
 +            public_input.words(),
 +        ))

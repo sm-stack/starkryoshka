@@ -1,4 +1,4 @@
-"""leanVM Case A constants shared by the RVM chain analysis.
+"""leanVM constants shared by the RVM chain analysis.
 
 The inner leanVM proof is a GF(2^192) binary WHIR proof whose outer Merkle tree
 and Fiat-Shamir sponge use Goldilocks Poseidon2 (our patched upstream, see
@@ -15,7 +15,7 @@ LEANVM_EXTENSION_ORDER = 1 << 192
 LEANVM_GRINDING_BITS = 17
 
 
-def case_a_work_inflation(bits: int = LEANVM_GRINDING_BITS) -> Fraction:
+def leanvm_work_inflation(bits: int = LEANVM_GRINDING_BITS) -> Fraction:
     """Exact work-check probability inflation 1 + (2^w - 1) / p_GL for even-dividing 2^w | (p_GL - 1)."""
     if not 0 < bits <= 32:
         raise ValueError("work bits must divide p_GL - 1 (1..=32)")

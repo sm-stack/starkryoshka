@@ -9,7 +9,7 @@
   },
   "qualification": {
     "bridge_n22": {
-      "case_a": {
+      "leanvm": {
         "cells": 21584,
         "rows": 36132
       },
@@ -23,7 +23,7 @@
       }
     },
     "cold_osaka": {
-      "case_a": {
+      "leanvm": {
         "calldata": 39172,
         "execution": null,
         "intrinsic": 644140,
@@ -71,7 +71,7 @@
       "used_rows": 8114
     },
     "interactive_bits": {
-      "case_a": {
+      "leanvm": {
         "Stage B n17": 129.696426618,
         "bridge n22": 133.89549133,
         "fixed circuit n19": 131.088369103,
@@ -98,10 +98,10 @@
     },
     "m4_pro_8_workers": {
       "MallocLargeCache": 0,
-      "case_a_totals": "Sum of wall and CPU times for guest preparation plus n26, bridge plus n20, and n19 plus n17. Peak RSS is the maximum across these three processes.",
+      "leanvm_totals": "Sum of wall and CPU times for guest preparation plus n26, bridge plus n20, and n19 plus n17. Peak RSS is the maximum across these three processes.",
       "fixture_nonces": {
         "base_t1_t2": {
-          "Case A": {
+          "leanvm": {
             "guest": [
               23987,
               14531,
@@ -255,7 +255,7 @@
           }
         },
         "t3": {
-          "Case A": {
+          "leanvm": {
             "guest": [
               23987,
               14531,
@@ -410,10 +410,10 @@
         }
       },
       "guard_gib": 3.5,
-      "notes": "One run each on a shared machine. Stage times include verification. SP1 registration and Case A guest opening and further preparation are separate. Nonces are the accepted values in wire order.",
+      "notes": "One run each on a shared machine. Stage times include verification. SP1 registration and leanVM guest opening and further preparation are separate. Nonces are the accepted values in wire order.",
       "runs": {
         "base": {
-          "Case A": {
+          "leanvm": {
             "cpu_seconds": 1055.234083,
             "maxrss_bytes": 2869411840,
             "seconds_by_stage": {
@@ -467,7 +467,7 @@
           }
         },
         "t1": {
-          "Case A": {
+          "leanvm": {
             "cpu_seconds": 820.348259,
             "maxrss_bytes": 3004645376,
             "seconds_by_stage": {
@@ -521,7 +521,7 @@
           }
         },
         "t2": {
-          "Case A": {
+          "leanvm": {
             "cpu_seconds": 849.482559,
             "maxrss_bytes": 3025649664,
             "seconds_by_stage": {
@@ -575,7 +575,7 @@
           }
         },
         "t3": {
-          "Case A": {
+          "leanvm": {
             "cpu_seconds": 671.388079,
             "maxrss_bytes": 2983772160,
             "seconds_by_stage": {
@@ -639,8 +639,8 @@
     },
     "max_wire_bytes": 39424,
     "sha256": {
-      "crates/leanvm-verifier/fixtures/case_a.opening": "58c57811746993b0f75327d595f8ff3d861cf146504bc167bec7d38d40e7c102",
-      "crates/leanvm-verifier/fixtures/case_a_second.opening": "070cc9a64b8fb780e27731f29856086eedeff9988a5b5707ecfc56fee66a30a0",
+      "crates/leanvm-verifier/fixtures/leanvm.opening": "58c57811746993b0f75327d595f8ff3d861cf146504bc167bec7d38d40e7c102",
+      "crates/leanvm-verifier/fixtures/leanvm_second.opening": "070cc9a64b8fb780e27731f29856086eedeff9988a5b5707ecfc56fee66a30a0",
       "crates/rvm/fixtures/adapter_n22.bin": "db0eb4810fbad8fd946012acc877e1e0edc794ea69fc087b34e3d11f17787b69",
       "crates/rvm/fixtures/core_n19.bin": "0ba2f0b2953c8551064f23d3de31765273d5ae067229592684a9e1eb8a8bd61c",
       "crates/rvm/fixtures/core_n19.statement": "9fecdd90a31acb079a8c0e3aeb8a373082bdda1a6c99fcf23646579adace29f1",
@@ -653,16 +653,16 @@
       "crates/sp1-verifier/fixtures/sp1.n20": "4b855aed4a77ba040aacf13deb9dca89ce683e2e6464aedfa48179dfab3332ad",
       "crates/sp1-verifier/fixtures/sp1.n22": "70a920ceb9760987c416c932e5230c388ff9b9979ce07db351aa59c1e92d14aa",
       "crates/sp1-verifier/fixtures/sp1.n26": "72f75bc1fcbe23493d3659df31e8234ce3c04372f7afda58485e1805116d8056",
-      "crates/stage-b-core-pcs/fixtures/case_a.json": "fc5f66db3214bd90129fdb646e7eca14063eb39e344f88909677c11b168f5a8b",
-      "crates/stage-b-core-pcs/fixtures/case_a.key": "da815f3d496bf8e8b1fed1af1f3de244e6c5f7e147a74b1a9c1f8c992c6cab32",
-      "crates/stage-b-core-pcs/fixtures/case_a.n20": "45bb2078bb3af6a6e0a61598d43213e5d30a06d5aac6e38bee49fa0e0302e125",
-      "crates/stage-b-core-pcs/fixtures/case_a.n22": "eb20515de21302b27b41bf7703b53230192c67f516f70660696541c5d01dd2d8",
-      "crates/stage-b-core-pcs/fixtures/case_a.n25": "b53e62c823875349e5245f0b0d327df20c97ca0c1906328a02fd1b02c4e4edfa",
-      "crates/stage-b-core-pcs/fixtures/case_a.statement": "2d10253f97a19c2d05ce2771e37ac772540691c5eca3205bfa93db6381939ec4",
+      "crates/stage-b-core-pcs/fixtures/leanvm.json": "fc5f66db3214bd90129fdb646e7eca14063eb39e344f88909677c11b168f5a8b",
+      "crates/stage-b-core-pcs/fixtures/leanvm.key": "da815f3d496bf8e8b1fed1af1f3de244e6c5f7e147a74b1a9c1f8c992c6cab32",
+      "crates/stage-b-core-pcs/fixtures/leanvm.n20": "45bb2078bb3af6a6e0a61598d43213e5d30a06d5aac6e38bee49fa0e0302e125",
+      "crates/stage-b-core-pcs/fixtures/leanvm.n22": "eb20515de21302b27b41bf7703b53230192c67f516f70660696541c5d01dd2d8",
+      "crates/stage-b-core-pcs/fixtures/leanvm.n25": "b53e62c823875349e5245f0b0d327df20c97ca0c1906328a02fd1b02c4e4edfa",
+      "crates/stage-b-core-pcs/fixtures/leanvm.statement": "2d10253f97a19c2d05ce2771e37ac772540691c5eca3205bfa93db6381939ec4",
       "crates/stage-b-core-pcs/fixtures/counter.statement": "6d42c32c1e0e89dd5093ddc694607006c13e68fff21f32c9bbdb49988e76f6b8",
       "crates/stage-b-core-pcs/fixtures/production.statement": "9fecdd90a31acb079a8c0e3aeb8a373082bdda1a6c99fcf23646579adace29f1",
       "crates/stage-b-core-pcs/fixtures/registry.json": "89eec00f3982b6bcd9fd0ddce665b704586ee99c31834fd8076de62601b9bdfa",
-      "crates/stage-b-core-pcs/fixtures/vmless/case_a.bin": "03ed1d77338daaaf1f5a21917c90c4d1815654f934e3660a3e12041752cc139d",
+      "crates/stage-b-core-pcs/fixtures/vmless/leanvm.bin": "03ed1d77338daaaf1f5a21917c90c4d1815654f934e3660a3e12041752cc139d",
       "crates/stage-b-core-pcs/fixtures/vmless/counter.bin": "8bb54a9dc8af76123fcb4870340e80a3c1c00d8c0555c57536bb3d45eac10614",
       "crates/stage-b-core-pcs/fixtures/vmless/production.bin": "020f8088e7dbd9c3462005ac1daa9b5d39e5dcb014e203d2946d744521f7c8e3",
       "crates/zisk-verifier/fixtures/zisk.bin": "bc21093558908b732039d48e2ff81c3873a265fc59ee2cbc9fe0537ae7ed67b4",

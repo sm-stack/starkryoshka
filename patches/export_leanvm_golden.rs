@@ -1,4 +1,4 @@
-//! Export one real Case A aggregate for `starkryoshka`: the proof, its claims, its public input and the guest's
+//! Export one real leanVM aggregate for `starkryoshka`: the proof, its claims, its public input and the guest's
 //! stacked bytecode, each a file of the directory given as the first argument.
 
 use lean_vm::*;

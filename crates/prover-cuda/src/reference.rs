@@ -57,7 +57,7 @@ pub fn grind_frame(state: &[u8; 32], round: u32) -> Vec<u64> {
 }
 
 // The generic DIF path also handles odd coefficient exponents, including
-// Case A's (25,28), (21,26), (17,24) and (13,22).
+// leanVM's (25,28), (21,26), (17,24) and (13,22).
 pub fn supports_domain(a: u32, b: u32) -> bool {
     (10..=26).contains(&a) && (18..=28).contains(&b) && b.is_multiple_of(2) && b > a && b - a <= 12
 }
@@ -138,7 +138,7 @@ pub fn fixed() -> Result<(Vec<u64>, Vec<u64>)> {
     )?;
     let [fixed, main] = exec.base()?.columns;
     drop(main);
-    let key = include_bytes!("../../stage-b-core-pcs/fixtures/case_a.key");
+    let key = include_bytes!("../../stage-b-core-pcs/fixtures/leanvm.key");
     assert_eq!(fixed[0].to_be_bytes(), key[32..40]);
     Ok((
         lanes(&fixed),
@@ -223,7 +223,7 @@ pub const BRIDGE: RowShape = RowShape {
 pub const N26: RowShape = RowShape {
     width: 4 * MAIN_OPENINGS,
     main: MAIN_OPENINGS,
-    // leanvm::CaseA uses fixed[P2 + 2] for the third permutation row.
+    // leanvm::LeanVm uses fixed[P2 + 2] for the third permutation row.
     selector: 48 + 2,
 };
 

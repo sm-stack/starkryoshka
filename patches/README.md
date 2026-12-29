@@ -1,4 +1,4 @@
-# Patched leanVM (Case A) and the provenance of the leanVM fixtures
+# Patched leanVM (Poseidon2 outer) and fixture provenance
 
 ## Upstream
 
@@ -7,7 +7,7 @@
 
 ## What the patch changes
 
-`leanvm-521e2b2-case-a.patch` adds a `poseidon2-outer` feature to upstream's `verifier`, `fiat_shamir_prover`, `pcs`,
+`leanvm-521e2b2-poseidon2-outer.patch` adds a `poseidon2-outer` feature to upstream's `verifier`, `fiat_shamir_prover`, `pcs`,
 `lean_vm_core`, `dispatch` and `lean_vm` crates. With the feature on:
 
 - the outer Merkle tree of the PCS is Goldilocks Poseidon2 instead of Keccak-256;
@@ -18,7 +18,7 @@
 Poseidon2 matches `starkryoshka-transcript` bit for bit (`crates/verifier/src/poseidon2_outer.rs`). A digest with a
 noncanonical lane is refused: a root in `next_digest`, a child in `hash_pair_bytes`, which returns `None` and never
 hashes such a child as another digest. The feature also records the verifier's field operations, for the
-`export_case_a_trace` example. It is off by default, and without it every changed path is upstream's Keccak code.
+`export_leanvm_trace` example. It is off by default, and without it every changed path is upstream's Keccak code.
 
 ## The fixtures come from the patched leanVM, not from vanilla upstream
 
@@ -28,8 +28,8 @@ verifies the Poseidon2 variant: a vanilla proof's transcript is another one, and
 
 | Fixture | Exporter output | What it is |
 | --- | --- | --- |
-| `case_a.proof` | `proof.bin` | The aggregate proof (`AggregateProof::to_bytes`): 4 leanXMSS signatures, 1 leanSPHINCS signature, 1 blob, rate `2^-4` |
-| `case_a.claims` | `claims.bin` | Its claims (`AggregateClaims::to_bytes`) |
+| `leanvm.proof` | `proof.bin` | The aggregate proof (`AggregateProof::to_bytes`): 4 leanXMSS signatures, 1 leanSPHINCS signature, 1 blob, rate `2^-4` |
+| `leanvm.claims` | `claims.bin` | Its claims (`AggregateClaims::to_bytes`) |
 | `guest.iv` | `iv.bin` | The Fiat-Shamir IV of the aggregation guest's bytecode |
 | `guest.zz` | packed from `bytecode.bin` | The guest's stacked bytecode, packed as described below |
 
@@ -38,26 +38,26 @@ verifies the Poseidon2 variant: a vanilla proof's transcript is another one, and
 ```sh
 git clone https://github.com/leanEthereum/leanVM && cd leanVM
 git checkout 521e2b25005600713d485a0fa9e89d8db240baec
-git apply /path/to/starkryoshka/patches/leanvm-521e2b2-case-a.patch
-cp /path/to/starkryoshka/patches/export_case_a_golden.rs crates/lean_vm/examples/
+git apply /path/to/starkryoshka/patches/leanvm-521e2b2-poseidon2-outer.patch
+cp /path/to/starkryoshka/patches/export_leanvm_golden.rs crates/lean_vm/examples/
 mkdir -p /tmp/golden
-cargo run --release -p lean_vm --features poseidon2-outer --example export_case_a_golden -- /tmp/golden
+cargo run --release -p lean_vm --features poseidon2-outer --example export_leanvm_golden -- /tmp/golden
 ```
 
 This writes `proof.bin`, `claims.bin`, `iv.bin` and `bytecode.bin` (64 MiB). Past the release build, the run takes
 seconds and peaks at about 2.1 GB of RAM. The keys, messages and blob are fixed, and the export is deterministic:
 three exports gave identical bytes. The last was on 2026-12-25, after the `hash_pair_bytes` change. Its `proof.bin`,
-`claims.bin` and `iv.bin` are byte-identical to `case_a.proof`, `case_a.claims` and `guest.iv`. Its `bytecode.bin` has
+`claims.bin` and `iv.bin` are byte-identical to `leanvm.proof`, `leanvm.claims` and `guest.iv`. Its `bytecode.bin` has
 SHA-256 `fb4c9bc27fb3dbc0e2163b65f8fed8dab263522182e47b754e428a343f93cef2`, and `guest.zz` decodes to it word for
 word.
 
 To regenerate the patch from a patched checkout (the exporter stays out of it):
 
 ```sh
-git diff -- . ':!crates/lean_vm/examples/export_case_a_golden.rs' > leanvm-521e2b2-case-a.patch
+git diff -- . ':!crates/lean_vm/examples/export_leanvm_golden.rs' > leanvm-521e2b2-poseidon2-outer.patch
 ```
 
-`git diff` leaves out untracked files. The patch's two new files, `crates/lean_vm/examples/export_case_a_trace.rs` and
+`git diff` leaves out untracked files. The patch's two new files, `crates/lean_vm/examples/export_leanvm_trace.rs` and
 `crates/verifier/src/poseidon2_outer.rs`, must be marked first with `git add -N`.
 
 ## `guest.zz`
@@ -98,11 +98,11 @@ exactly from its payload.
 
 | File | SHA-256 |
 | --- | --- |
-| `patches/leanvm-521e2b2-case-a.patch` | `d81adea9577bb136f1d3ee78f29885f4e6acd584acce15403b20b7ddbbb4c228` |
-| `patches/export_case_a_golden.rs` | `e31fd95908cc73ff40b5c37dfda45f990faf9865187e5776679ffd25ff25fd74` |
-| `patches/guest_zz.py` | `f241c11db47e37e9b339d35d91fbef0856f66300507b0762c57d259999478217` |
-| `crates/leanvm-verifier/fixtures/case_a.proof` (161,136 B) | `0fb9e10fecffe9b02a8a5c2a34b92f96f999481579d93d7d4bc2ad39132b486c` |
-| `crates/leanvm-verifier/fixtures/case_a.claims` (449 B) | `006a1d4784c3a796dca95bdb800a8474e38b01832a87c3458b4ed9dff7df2ecd` |
+| `patches/leanvm-521e2b2-poseidon2-outer.patch` | `d83a0287664548efdbe3c42dea05fb13cc3f4fe47dba64b8ae1c89d9132a08f5` |
+| `patches/export_leanvm_golden.rs` | `2d105590df5b6a6fa3a09d52b8d613e7c0308e0f739d874df0c0f4586fd626f0` |
+| `patches/guest_zz.py` | `6d88a9a9ddf7ccb048520c565ed7d3aa9a525fdbf6c4dc4c038c778e1b9e5e93` |
+| `crates/leanvm-verifier/fixtures/leanvm.proof` (161,136 B) | `0fb9e10fecffe9b02a8a5c2a34b92f96f999481579d93d7d4bc2ad39132b486c` |
+| `crates/leanvm-verifier/fixtures/leanvm.claims` (449 B) | `006a1d4784c3a796dca95bdb800a8474e38b01832a87c3458b4ed9dff7df2ecd` |
 | `crates/leanvm-verifier/fixtures/guest.iv` (32 B) | `8486f5900058ab18542fd2ad7bdb6bfeb82d56f01a7eb1388d37138e6b81d6c8` |
 | `crates/leanvm-verifier/fixtures/guest.zz` (757,555 B) | `0d8e0645e0184511b614a08e7e4b0908edce724f20c843c462c960c9c8aebab9` |
 | `bytecode.bin` from the exporter (not checked in, 67,108,864 B) | `fb4c9bc27fb3dbc0e2163b65f8fed8dab263522182e47b754e428a343f93cef2` |

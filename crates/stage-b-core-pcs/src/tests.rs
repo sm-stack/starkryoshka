@@ -117,7 +117,7 @@ fn all_routes() -> Result<(), crate::Error> {
     }
     fixture!("production");
     fixture!("counter");
-    fixture!("case_a");
+    fixture!("leanvm");
     Ok(())
 }
 
@@ -151,12 +151,12 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
     let statements = [
         include_bytes!("../fixtures/production.statement"),
         include_bytes!("../fixtures/counter.statement"),
-        include_bytes!("../fixtures/case_a.statement"),
+        include_bytes!("../fixtures/leanvm.statement"),
     ];
     let proofs: &[&[u8]] = &[
         include_bytes!("../fixtures/vmless/production.bin"),
         include_bytes!("../fixtures/vmless/counter.bin"),
-        include_bytes!("../fixtures/vmless/case_a.bin"),
+        include_bytes!("../fixtures/vmless/leanvm.bin"),
     ];
     let id = ZkVmId::LeanVm;
     let mut registry = Registry::new();

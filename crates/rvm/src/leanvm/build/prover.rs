@@ -1,7 +1,7 @@
 //! Build both late tables from one compilation of the base columns.
 use super::{Base, Columns, Execution, HEIGHT, Result, RvmError, SIZE, slot};
 use crate::leanvm::{
-    Air, CANON, CaseA, END, Ef, Fp, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
+    Air, CANON, END, Ef, Fp, LeanVm, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
     late_terms, main_terms, parts,
 };
 use crate::{
@@ -297,7 +297,7 @@ impl Execution {
         let two = Self::second_with(&base, count, &relation.point, &one, &relation.bus)?;
         for r in 0..HEIGHT {
             let open = [base[0].as_ref(), base[1].as_ref(), &one, &two].map(|t| row(t, r));
-            if CaseA.evaluate(&mut Native, &open, relation) != Ef::ZERO {
+            if LeanVm.evaluate(&mut Native, &open, relation) != Ef::ZERO {
                 return Ok(Some(r));
             }
         }

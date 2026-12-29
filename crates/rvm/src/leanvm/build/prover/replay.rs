@@ -226,7 +226,7 @@ impl Replay {
                 &self.two,
             ]
             .map(|t| row(t, r));
-            if CaseA.evaluate(&mut Native, &open, rel) != Ef::ZERO {
+            if LeanVm.evaluate(&mut Native, &open, rel) != Ef::ZERO {
                 let kind = if open[0][WIRE] == Ef::ONE && open[0][36..40].contains(&Ef::ONE) {
                     0
                 } else if open[0][crate::leanvm::ADD] == Ef::ONE {

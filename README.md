@@ -5,6 +5,10 @@ Ethereum verifier can check. Five routes share a fixed n19 core and an
 n17 Stage B opening. The deployed path uses Poseidon2 and Keccak-256.
 There is no trusted setup.
 
+The `leanvm` route verifies leanVM `521e2b2` proofs with the
+[`poseidon2-outer` patch](patches/README.md), which switches the outer
+Merkle tree and Fiat-Shamir sponge to Poseidon2 and keeps in-VM Keccak-256 intact.
+
 The three dedicated wrappers exceed 129 interactive bits under the
 zero-conjecture bounds. They use 4× WHIR in two dual sessions, a
 65,536-row bridge at 16×, and a common n20, n19 and n17 tail.
@@ -22,19 +26,19 @@ describes the AIRs, registry and L1 call sequence.
 |---|---:|---:|---:|---:|---:|---:|
 | ZisK | 135.228060208 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.111636673 |
 | SP1 v2 | 134.003948727 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.084117028 |
-| leanVM Case A | 134.947005009 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.107171051 |
+| leanVM (Poseidon2 outer) | 134.947005009 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.107171051 |
 
 These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
 Soundcalc adds exact error probabilities before converting to bits.
-The table rounds the result to nine decimal places. Case A includes
+The table rounds the result to nine decimal places. leanVM includes
 the guest bytecode opening. Lean composes the pinned rational fractions.
 Python tests verify that they match soundcalc. These bounds exclude
 upstream execution security and a concrete quantum Fiat–Shamir reduction.
 
 ## Cold Osaka replay
 
-The new Case A fixture needs a replay with the pinned runtimes. Its proof and calldata sizes are measured directly from the fixture.
+The new leanVM fixture needs a replay with the pinned runtimes. Its proof and calldata sizes are measured directly from the fixture.
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.
@@ -43,7 +47,7 @@ and calldata. Deployment and registration are excluded.
 |---|---:|---:|---:|---:|---:|---:|
 | Production | 3 | 1 | 38,592 | 38,788 | 3,941,856 | 4,578,940 |
 | Counter | 3 | 2 | 38,976 | 39,172 | 3,941,045 | 4,584,645 |
-| leanVM Case A | 3 | 0 | 38,976 | 39,172 | Pending | Pending |
+| leanVM (Poseidon2 outer) | 3 | 0 | 38,976 | 39,172 | Pending | Pending |
 | ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
 | SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
 
@@ -83,12 +87,12 @@ py="${PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
 mkdir -p .context/tmp
 run_checked make -j 1 verifier
-run_checked target/release/starkryoshka verify case_a
+run_checked target/release/starkryoshka verify leanvm
 run_checked target/release/starkryoshka verify zisk crates/zisk-verifier/fixtures/zisk.bin
 ```
 
 The CLI embeds the five pinned statements and reference proofs.
-`verify <production|counter|case_a|zisk|sp1> [proof.bin]` accepts an
+`verify <production|counter|leanvm|zisk|sp1> [proof.bin]` accepts an
 optional replacement proof against that route's pinned statement.
 The CLI exits unsuccessfully on a bad proof or an unknown route.
 For an application-supplied statement use the Rust library entry point
@@ -132,16 +136,16 @@ hashes, changed proofs and cross-ID substitutions.
 ## Prover timings
 
 Each cell gives **wall seconds / CPU seconds / peak RSS in GiB**.
-These historical Case A timings used n26. One run per variant used eight workers on a shared 24 GB M4 Pro with
+These historical leanVM timings used n26. One run per variant used eight workers on a shared 24 GB M4 Pro with
 `MallocLargeCache=0` and a 3.5 GiB guard. Wall times include registration,
-proving and verification. Case A includes the guest opening and preparation.
+proving and verification. leanVM includes the guest opening and preparation.
 
 | Workload | `7a66352` | Tier 1 | Tier 2 | Tier 3 | Single-run wall reduction |
 |---|---:|---:|---:|---:|---:|
 | ZisK | 69.907 / 401.161 / 0.612 | 59.934 / 355.152 / 0.651 | 67.677 / 357.046 / 0.651 | 47.195 / 306.398 / 0.649 | 32.5% |
 | SP1 v2 strict | 181.081 / 1026.663 / 2.608 | 135.846 / 789.553 / 2.756 | 162.083 / 796.116 / 2.755 | 105.098 / 648.445 / 2.752 | 42.0% |
 | SP1 v2 shared-fixed | 182.595 / 985.678 / 2.616 | 126.223 / 738.942 / 2.741 | 150.018 / 764.867 / 2.757 | 102.757 / 617.989 / 2.766 | 43.7% |
-| leanVM Case A | 201.837 / 1055.234 / 2.672 | 145.454 / 820.348 / 2.798 | 138.259 / 849.483 / 2.818 | 122.062 / 671.388 / 2.779 | 39.5% |
+| leanVM (Poseidon2 outer) | 201.837 / 1055.234 / 2.672 | 145.454 / 820.348 / 2.798 | 138.259 / 849.483 / 2.818 | 122.062 / 671.388 / 2.779 | 39.5% |
 
 Tier 1 (`e57867d`) optimizes safe Rust and enables fat LTO. Tier 2
 (`1fe6813`) adds optional prover-only CPU kernels. Both reproduced
@@ -159,8 +163,8 @@ schedules, the bridge footprints and the five cold receipts.
 
 Build the examples once and use a new output directory per run.
 The harness rejects existing directories so cached files cannot
-silently turn a proving measurement into replay. Its Case A reference
-check covers the final proof. Compare `case_a.vmless` between output
+silently turn a proving measurement into replay. Its leanVM reference
+check covers the final proof. Compare `leanvm.vmless` between output
 directories with `cmp` to check the intermediate core as well.
 
 ```sh
@@ -170,7 +174,7 @@ run_checked cargo build --locked --release -j 1 --features prover \
 export MallocLargeCache=0
 run_dir=$(mktemp -d .context/tmp/proofs.XXXXXX)
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
-  case_a "$run_dir/case_a" --reference crates/stage-b-core-pcs/fixtures/vmless
+  leanvm "$run_dir/leanvm" --reference crates/stage-b-core-pcs/fixtures/vmless
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   zisk "$run_dir/zisk" --reference crates/zisk-verifier/fixtures
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
@@ -178,7 +182,7 @@ run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   sp1 "$run_dir/sp1-shared" --shared-fixed --reference crates/sp1-verifier/fixtures --stop-gib 3.46
 run_checked "$py" scripts/track_osaka.py \
-  "$run_dir/zisk" "$run_dir/sp1" "$run_dir/case_a"
+  "$run_dir/zisk" "$run_dir/sp1" "$run_dir/leanvm"
 ```
 
 `timing.json` records verified stage times, process wall time, worker
@@ -189,11 +193,11 @@ its 3 GiB default while keeping the outer 3.5 GiB guard in force.
 
 For Production pass `production` and a scratch directory to the `vmless`
 example. For Counter run `prepare-counter` and then `counter` with the
-same directory. Case A prefix regeneration is available through the
-ignored `production_n25` and `vmless_case_a_recursion` tests. The
-benchmark modes `case_a-n25` and `case_a-recursion` take the respective
+same directory. leanVM prefix regeneration is available through the
+ignored `production_n25` and `vmless_leanvm_recursion` tests. The
+benchmark modes `leanvm-n25` and `leanvm-recursion` take the respective
 release test executable via `--test-binary`. Use `--stop-gib 3.46` for
-`case_a-n25` under the same outer guard as SP1.
+`leanvm-n25` under the same outer guard as SP1.
 
 ## Revalidate a release build
 

@@ -85,7 +85,7 @@ pub const DUAL_N26: WhirParams<'static> = WhirParams {
     min_zk_blinding_dof: 0,
 };
 
-/// Case A uses eight cosets at the same initial domain size as SP1.
+/// leanVM uses eight cosets at the same initial domain size as SP1.
 /// The four folds leave 512 coefficients.
 pub const DUAL_N25: WhirParams<'static> = WhirParams {
     log_degree: 25,

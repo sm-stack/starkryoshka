@@ -6,7 +6,7 @@ use starkryoshka_rvm::{
     air::{self, Arith, Row},
     fixed,
     layout::{COLS, INV, Layout, NEXT_COLS, PAIRS, sel, selectors_at_row},
-    leanvm::CaseA,
+    leanvm::LeanVm,
     proof::{
         AUX_OPENINGS, MAIN_OPENINGS,
         late::{self, Air},
@@ -33,7 +33,7 @@ fn flags(shape: &[u8]) -> Option<std::ops::Range<usize>> {
         Some(54..64)
     } else if shape == Shrink.shape() {
         Some(48..64)
-    } else if shape == CaseA.shape() {
+    } else if shape == LeanVm.shape() {
         Some(40..64)
     } else {
         None
@@ -176,19 +176,19 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             });
             if shape == Shrink.shape() {
                 Shrink.evaluate(&mut a, &rows, &relation)
-            } else if shape == CaseA.shape() {
-                CaseA.evaluate(&mut a, &rows, &relation)
+            } else if shape == LeanVm.shape() {
+                LeanVm.evaluate(&mut a, &rows, &relation)
             } else {
                 Vadcop.evaluate(&mut a, &rows, &relation)
             }
         }
     };
-    // The 48-slot cap reduces SP1 traffic. On Case A and generic
+    // The 48-slot cap reduces SP1 traffic. On leanVM and generic
     // traces it duplicates long arithmetic chains. Keep the wave memory
     // budget fixed and shrink the wave to accommodate those live ranges.
     let budget = match job {
         Job::Generic(..) => MAX_SLOTS,
-        Job::Late(shape, ..) if shape == CaseA.shape() => MAX_SLOTS,
+        Job::Late(shape, ..) if shape == LeanVm.shape() => MAX_SLOTS,
         _ => 48,
     };
     graph.compile(result, budget)
@@ -239,8 +239,8 @@ impl<'a> Inputs<'a> {
                 };
                 let schedule = if shape == Vadcop.shape() {
                     Vadcop.schedule()
-                } else if shape == CaseA.shape() {
-                    CaseA.schedule()
+                } else if shape == LeanVm.shape() {
+                    LeanVm.schedule()
                 } else {
                     Shrink.schedule()
                 };

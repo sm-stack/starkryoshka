@@ -283,7 +283,7 @@ impl Engine {
         // SAFETY: Both coset kernels overwrite the entire output domain.
         let bridge = (a, b, degree) == (22, 26, 1);
         let mut code = gpu.lease(total as usize, bridge)?;
-        // Only 4x schedules use the 64-column decomposition. Case A
+        // Only 4x schedules use the 64-column decomposition. leanVM
         // keeps a=25 and scales eight cosets before the resident DIF.
         let fast = degree == 1 && b == a + 2 && matches!(a, 22 | 26);
         let domain = self.domain(a, b, fast)?;

@@ -247,7 +247,7 @@ extern "C" __global__ void sp1_second(const F *fixed,const F *main,const F *firs
 }
 
 // Selector-specialized bytecode. Opcode 7 appends a numerator and a
-// denominator to the current pair. Unlike Case A, every pole is checked.
+// denominator to the current pair. Unlike leanVM, every pole is checked.
 extern "C" __global__ void rvm_aux(const F *main,const unsigned *order,
         const ulonglong2 *blocks,const ulonglong2 *code,const Ef *constants,
         F *work,F *out,Ef *scratch,Ef *bus,unsigned h,unsigned slots,unsigned *error) {

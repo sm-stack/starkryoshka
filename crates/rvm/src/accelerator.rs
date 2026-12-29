@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 pub enum Lookup<'a> {
     /// Generic RVM machine and the challenges known before alpha.
     Auxiliary(&'a Layout, &'a Relation<Ef>),
-    /// Case A fixed wiring, active rows, expected cells and first challenges.
+    /// leanVM fixed wiring, active rows, expected cells and first challenges.
     First(&'a [Fp], usize, usize, &'a late::Point),
     /// Dedicated shape, active rows, point and second bus.
     Second(&'a [u8], usize, &'a late::Point, &'a late::Lookup),

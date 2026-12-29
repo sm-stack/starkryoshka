@@ -1,9 +1,9 @@
-//! A real aggregate proof, exported from OUR PATCHED leanVM (`patches/leanvm-521e2b2-case-a.patch`, feature
+//! A real aggregate proof, exported from OUR PATCHED leanVM (`patches/leanvm-521e2b2-poseidon2-outer.patch`, feature
 //! `poseidon2-outer`: a Poseidon2 outer Merkle tree and Fiat-Shamir sponge), not from vanilla upstream, which uses
 //! Keccak there. The program that its guest runs comes with it.
 //!
 //! The proof covers four leanXMSS signatures, one leanSPHINCS signature and one blob, at rate `2^-4`. The exporter is
-//! `patches/export_case_a_golden.rs`. `patches/README.md` has the export command and every fixture's SHA-256.
+//! `patches/export_leanvm_golden.rs`. `patches/README.md` has the export command and every fixture's SHA-256.
 //!
 //! `guest.zz` is a zlib stream (level 9, no preset dictionary): the number of distinct words and of instructions, 32
 //! bits each, the words, then for each of the twelve populated bus coordinates the low bytes and the high bytes of the
@@ -14,16 +14,16 @@ use alloc::{vec, vec::Vec};
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 /// The aggregate proof.
-pub const PROOF: &[u8] = include_bytes!("../fixtures/case_a.proof");
+pub const PROOF: &[u8] = include_bytes!("../fixtures/leanvm.proof");
 /// A different blob aggregate for the same guest and admitted shape.
-pub const SECOND_PROOF: &[u8] = include_bytes!("../fixtures/case_a_second.proof");
+pub const SECOND_PROOF: &[u8] = include_bytes!("../fixtures/leanvm_second.proof");
 /// Claims authenticated by [`SECOND_PROOF`].
-pub const SECOND_CLAIMS: &[u8] = include_bytes!("../fixtures/case_a_second.claims");
+pub const SECOND_CLAIMS: &[u8] = include_bytes!("../fixtures/leanvm_second.claims");
 /// Our separate two-claim opening, prefixed with the 32-byte guest commitment.
 #[cfg(feature = "witness")]
-pub const OPENING: &[u8] = include_bytes!("../fixtures/case_a.opening");
+pub const OPENING: &[u8] = include_bytes!("../fixtures/leanvm.opening");
 /// Its claims, in upstream's encoding.
-pub const CLAIMS: &[u8] = include_bytes!("../fixtures/case_a.claims");
+pub const CLAIMS: &[u8] = include_bytes!("../fixtures/leanvm.claims");
 /// The Fiat-Shamir IV that upstream computes for the guest.
 pub const GUEST_IV: &[u8; 32] = include_bytes!("../fixtures/guest.iv");
 /// Variables of the guest's stacked bytecode.

@@ -12,7 +12,7 @@ impl Gpu {
         starkryoshka_field::coset_ntt_in_place(&mut values, Fp::COSET_SHIFT)?;
         self.commit(&lanes(&coeff), &expected, Some(&values))?;
         // This microbenchmark times the 64-column n26 kernel. Zero
-        // extension preserves the Case A polynomial on the same 2^28
+        // extension preserves the leanVM polynomial on the same 2^28
         // domain and hence its 16-word leaves and committed root.
         let (mut coeff, root) = fixed()?;
         assert_eq!(coeff.len(), 1 << 25);

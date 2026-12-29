@@ -1,4 +1,4 @@
-//! Case A verifier AIR. The fixed table is an instruction stream. Its
+//! leanVM verifier AIR. The fixed table is an instruction stream. Its
 //! commitment belongs to the verification key. The same evaluator runs
 //! natively and in the n22 circuit.
 #![allow(
@@ -28,10 +28,10 @@ pub use build::Execution;
 #[cfg(all(feature = "leanvm", feature = "test-vectors", test))]
 mod tests;
 
-/// Registered Case A shape. The key additionally binds the bytecode,
+/// Registered leanVM shape. The key additionally binds the bytecode,
 /// guest IV, fixed table and outer commitment schedule.
 #[derive(Clone, Copy, Debug)]
-pub struct CaseA;
+pub struct LeanVm;
 
 // Fixed columns 0..16 are bus addresses and 16..32 their signed counts.
 // 32..40 hold instruction parameters, 40..64 selectors. Arithmetic and
@@ -451,7 +451,7 @@ fn arithmetic<'a, A: Arith>(
     check.result()
 }
 
-impl Air for CaseA {
+impl Air for LeanVm {
     type Shape = &'static [u8];
     fn zkvm_id(&self) -> ZkVmId {
         ZkVmId::LeanVm
@@ -460,6 +460,7 @@ impl Air for CaseA {
         N25
     }
     fn shape(&self) -> Self::Shape {
+        // Key::vk hashes this exact shape tag. Keep its original wire spelling.
         b"CaseA/v2/18,69915,54276,20476,47896,1444,3662,4/xmss4/sphincs1/da1/bc23/56,32,23,18/66,38,26,21/work17/no-retries/24x4"
     }
     fn evaluate<A: Arith>(&self, a: &mut A, row: &Openings<A::V>, r: &Relation<A::V>) -> A::V {

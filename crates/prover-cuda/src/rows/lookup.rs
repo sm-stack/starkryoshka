@@ -15,10 +15,10 @@ pub(crate) struct Launch {
 impl Launch {
     pub fn new(job: &Lookup<'_>) -> Option<Self> {
         let mut params = [Ef::ZERO; 7];
-        let case_height = (1usize << CaseA.schedule().log_degree) / COLS;
+        let leanvm_height = (1usize << LeanVm.schedule().log_degree) / COLS;
         let (h, n, groups, check) = match job {
             Lookup::Auxiliary(l, _) if matches!(l.row_log, 14 | 16) => (l.rows(), l.rows(), 12, 0),
-            Lookup::First(fixed, n, _, p) if fixed.len() == COLS * case_height => {
+            Lookup::First(fixed, n, _, p) if fixed.len() == COLS * leanvm_height => {
                 let b = &p.early.bus;
                 params = [
                     b.powers[1],
@@ -29,10 +29,10 @@ impl Launch {
                     p.early.rho,
                     Ef::ZERO - p.quotient,
                 ];
-                (case_height, *n, 12, 1)
+                (leanvm_height, *n, 12, 1)
             }
             Lookup::Second(shape, n, p, b)
-                if *shape == CaseA.shape() || *shape == Shrink.shape() =>
+                if *shape == LeanVm.shape() || *shape == Shrink.shape() =>
             {
                 let sp1 = *shape == Shrink.shape();
                 params[..5].copy_from_slice(&[
@@ -46,7 +46,7 @@ impl Launch {
                     let h = (1usize << Shrink.schedule().log_degree) / COLS;
                     (h, h, 18, 1)
                 } else {
-                    (case_height, *n, 7, 1)
+                    (leanvm_height, *n, 7, 1)
                 }
             }
             _ => return None,
@@ -292,7 +292,7 @@ pub(super) mod tests {
         let p = &r.point;
         let first = if let Some(cells) = cells {
             let job = Lookup::First(tables[0], rows, cells, p);
-            let launch = Launch::new(&job).ok_or("Case A first lookup declined")?;
+            let launch = Launch::new(&job).ok_or("leanVM first lookup declined")?;
             assert_eq!(
                 (launch.h, launch.n, launch.groups, launch.check),
                 (h, n, 12, 1)
@@ -302,7 +302,7 @@ pub(super) mod tests {
             [Ef::ZERO; 7] // SP1 supplies its first table.
         };
         let (shape, groups) = if cells.is_some() {
-            (CaseA.shape(), 7)
+            (LeanVm.shape(), 7)
         } else {
             (Shrink.shape(), 18)
         };

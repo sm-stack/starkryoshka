@@ -1,4 +1,4 @@
-//! Operation counts of the Case A verifier, the input of `docs/architecture.md`.
+//! Operation counts of the leanVM verifier, the input of `docs/architecture.md`.
 //!
 //! One test per process, because the counters are global.
 
@@ -17,7 +17,7 @@ use starkryoshka_leanvm_verifier::{
 };
 
 #[test]
-fn case_a_operation_counts() {
+fn leanvm_operation_counts() {
     let claims = vectors::claims().unwrap();
     let proof = AggregateProof::from_bytes(vectors::PROOF, vectors::GUEST_VARIABLES).unwrap();
     enable();

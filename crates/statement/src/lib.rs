@@ -11,7 +11,7 @@ pub enum ZkVmId {
     Sp1 = 1,
     /// Airbender.
     Airbender = 2,
-    /// `leanVM` (binary tower `GF(2^64) -> GF(2^192)`, Case A Goldilocks Poseidon2 outer hash).
+    /// `leanVM` (binary tower `GF(2^64) -> GF(2^192)`, Goldilocks Poseidon2 outer hash).
     LeanVm = 3,
 }
 

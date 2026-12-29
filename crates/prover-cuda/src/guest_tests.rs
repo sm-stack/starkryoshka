@@ -221,7 +221,7 @@ fn guest_tree_and_pending_nonce() {
 
 // Run alone in a fresh process, without the tiny-tree mock registered above.
 #[test]
-#[ignore = "builds the full Case A level-zero tree, run separately in release"]
+#[ignore = "builds the full leanVM level-zero tree, run separately in release"]
 fn cached_guest_opening() -> crate::Result<()> {
     use starkryoshka_leanvm_verifier::{opening::Guest, vectors};
     use starkryoshka_rvm::leanvm::Execution;
@@ -235,16 +235,16 @@ fn cached_guest_opening() -> crate::Result<()> {
     for pass in ["cold", "warm"] {
         let (exec, bytes) = Execution::with_guest(vectors::PROOF, &claims, &guest)?;
         assert!(bytes == vectors::OPENING[32..]);
-        let key = include_bytes!("../../stage-b-core-pcs/fixtures/case_a.key");
+        let key = include_bytes!("../../stage-b-core-pcs/fixtures/leanvm.key");
         assert_eq!(exec.pvh, key[key.len() - 32..]);
-        eprintln!("Case A {pass} guest + witness {:?}", timer.elapsed());
+        eprintln!("leanVM {pass} guest + witness {:?}", timer.elapsed());
         timer = std::time::Instant::now();
     }
     // The program is unchanged, but a different aggregate must drive new
     // transcript-dependent trees and queries.
     let claims =
         starkryoshka_leanvm_verifier::AggregateClaims::from_bytes(vectors::SECOND_CLAIMS).unwrap();
-    let second = include_bytes!("../../leanvm-verifier/fixtures/case_a_second.opening");
+    let second = include_bytes!("../../leanvm-verifier/fixtures/leanvm_second.opening");
     let (_, bytes) = Execution::with_guest(vectors::SECOND_PROOF, &claims, &guest)?;
     assert_eq!(encode(guest.root()), second[..32]);
     assert!(bytes == second[32..]);

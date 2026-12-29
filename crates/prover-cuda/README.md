@@ -14,8 +14,8 @@ replay. The ignored device test below repeats those comparisons against CUDA.
 Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
 and a single visible GPU. Build and run from the repository root. For a
 5090, run the device parity test before the full chains. It includes the
-real SP1 n26 and Case A n25 tables and needs several GiB of host RAM.
-For Case A it compares the two GPU-generated lookup roots against
+real SP1 n26 and leanVM (Poseidon2 outer) n25 tables and needs several GiB of host RAM.
+For leanVM it compares the two GPU-generated lookup roots against
 commitments to the CPU tables, then samples rows using only the resident
 lookup handles.
 
@@ -26,11 +26,11 @@ cargo test --locked --release --manifest-path crates/prover-cuda/Cargo.toml \
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
 ```
 
-Choose `zisk`, `sp1`, `case_a` or `all`. To reuse the built binary and CUBIN
+Choose `zisk`, `sp1`, `leanvm` or `all`. To reuse the built binary and CUBIN
 without compiling again, run
-`crates/prover-cuda/target/release/cuda-prove --route zisk`.
+`crates/prover-cuda/target/release/cuda-prove --route leanvm`.
 Use `--warm` to repeat each route in the same process, reusing its public
-bridge and shrink keys, compiled plans, buffers and Case A guest. Proofs
+bridge and shrink keys, compiled plans, buffers and leanVM guest. Proofs
 and their witness commitments are regenerated for both passes. Use
 `--verify-intermediate` for the extra native late, bridge and n20 checks.
 The program loads the CUBIN from this crate's target directory.
@@ -40,7 +40,7 @@ bytes to a new owner-only file under `/tmp/cuda-prove-<pid>-<stage>.bin`.
 Times include verification and host work. Public spectra initialization
 is shown separately. Proofs
 are generated in memory and compared to embedded fixtures. Every stage
-consumes the freshly generated predecessor. Case A also regenerates the
+consumes the freshly generated predecessor. leanVM also regenerates the
 guest opening and key. Its n19 core has no checked-in reference, so it
 is checked by `CheckedCore` and labeled `verified`. The three final proofs
 must match the pinned bytes and pass the same `vmless::verify` used by
@@ -48,7 +48,7 @@ the standalone verifier under the registered public inputs.
 
 The JSON labels each pass. Five-stage totals exclude registration, guest
 and key preparation. Each stage reports disjoint `metrics.host_ms` spans
-and their share of wall time in `attributed_pct`. The Case A guest stage
+and their share of wall time in `attributed_pct`. The leanVM guest stage
 splits cache preparation (`guest_setup`), proving the two bytecode claims
 (`guest_opening`) and the remaining recorded execution (`generate`).
 Nested `whir_detail_ms` spans measure lazy column sums, finish (including
@@ -100,11 +100,11 @@ host updates the transcript and claim in draw order, including repeated
 queries. The dense pair stays on the device until at most 4096 entries
 remain. Private rank checks run on the CPU.
 
-The Case A first and second tables, SP1 second table and generic auxiliary
-table go directly from lookup kernels to base commitments. Case A scans
+The leanVM first and second tables, SP1 second table and generic auxiliary
+table go directly from lookup kernels to base commitments. leanVM scans
 432,978 active rows at a column stride of 2^19. SP1 uses a stride of 2^20.
 The bridge and shrink auxiliary kernels use strides of 2^16 and 2^14.
-Each table starts with the empty prefix. The host supplies Case A segment bounds
+Each table starts with the empty prefix. The host supplies leanVM segment bounds
 and node indices from the fixed wiring. Each completed node advances the
 power of rho. Device error flags cover poles, invalid indices and nonzero
 dedicated terminal sums. The generic auxiliary sum closes against public
@@ -128,7 +128,7 @@ the remaining host cost on a 5090 machine require a separate run with
 
 ## Row zerocheck and guest opening
 
-The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26, Case A
+The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26, leanVM
 n25 and outer n17 use the same row session. The outer layout includes
 offset-one and offset-three lanes with zero padding. Its host reconstructs
 one endpoint from the incoming claim, including the zero-rho case.
@@ -139,7 +139,7 @@ original support is zero. Masks merge by OR after each fold.
 
 SP1 evaluates the full polynomial at each requested point. This includes
 all 125 poles, even for zero multiplicities. The CPU shortcut using
-forward differences is unnecessary. Case A uses the same batching,
+forward differences is unnecessary. leanVM uses the same batching,
 integer lift and local chips as the native evaluator. The host owns the
 skip mask, interpolation, transcript and terminal check. The last device
 fold returns 256 rows in row-major order for the remaining eight rounds.
@@ -160,7 +160,7 @@ One 512 MiB arena covers all live interpreter temporaries. Launch waves
 split the flattened sample-by-block grid. Only scratch addresses restart
 at each wave. Each block uses `256 * slots * 24` bytes, shared by no other
 block in that wave. SP1, ZisK, fixed and outer programs use a 48-slot
-limit. Case A and generic programs have up to 80 slots. The compiler marks
+limit. leanVM and generic programs have up to 80 slots. The compiler marks
 base-valued operands in each instruction for round zero. Only those
 temporaries use single-limb loads and stores. Transcript parameters and
 the accumulated relation retain their extension limbs. Later rounds
@@ -170,18 +170,18 @@ device-only commitment aborts the proof because no host coefficients exist.
 
 The CPU simulator counted instructions across distinct selector masks,
 including masks formed by later folds. The bridge plans use the three
-blank recursive circuits. Phase 2A used the older Case A n26 schedule,
+blank recursive circuits. Phase 2A used the older leanVM n26 schedule,
 so the n25 rows have no Phase 2A baseline. Performance still needs
 hardware measurement.
 
 | Machine | Phase 2A instructions | Slots | Phase 2B instructions |
 |---|---:|---:|---:|
 | SP1 n26 | 58,834 | 48 | 58,834 |
-| Case A n25 | — | 80 | 63,248 |
+| leanVM n25 | — | 80 | 63,248 |
 | ZisK n22 | 25,576 | 48 | 25,576 |
 | ZisK bridge n22 | 69,324 | 80 | 45,980 |
 | SP1 bridge n22 | 68,833 | 80 | 45,492 |
-| Case A bridge n22 | — | 80 | 37,927 |
+| leanVM bridge n22 | — | 80 | 37,927 |
 | n20 | 52,161 | 80 | 34,873 |
 | n19 | 51,415 | 48 | 51,415 |
 | n17 | 23,923 | 48 | 23,923 |
@@ -189,7 +189,7 @@ hardware measurement.
 A full wave fits 1,820 blocks with 48 slots or 1,092 blocks with
 80 slots. Both use 536,739,840 bytes.
 
-Case A uses the generic coset kernel for all four WHIR rounds, with
+leanVM uses the generic coset kernel for all four WHIR rounds, with
 blowups of 8, 32, 128 and 512. Its 2^19 rows halve the base table
 upload and first fold allocation relative to SP1. Both AIRs start
 with the same 2^28-point commitment domain.
@@ -204,11 +204,11 @@ so the original commitments stay immutable.
 
 | Route | Base coefficients | First fold | Second fold | Equality weights | Estimated subtotal |
 |---|---:|---:|---:|---:|---:|
-| Case A n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
+| leanVM n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
 | SP1 n26 | 2 GiB | 3.9375 GiB | 1.96875 GiB | 12 MiB | 20.21 GiB |
 
 The estimates include 512 MiB of interpreter scratch. They exclude the
-Case A guest cache, idle buffers, twiddles, programs, smaller reductions,
+leanVM guest cache, idle buffers, twiddles, programs, smaller reductions,
 driver and allocator overhead.
 
 Run the production row comparison without CUDA on a CPU host with
@@ -276,9 +276,9 @@ racecheck and synccheck separately from performance runs.
   262,144-nonce window, including the final partial search past the winner.
   Both winners are checked against the CPU minimum.
 * The small WHIR test checks all 2^20 evaluations and the Rust commitment.
-  The n26 microbenchmark zero-extends the n25 Case A fixed polynomial
+  The n26 microbenchmark zero-extends the n25 leanVM fixed polynomial
   on the same domain to exercise the 64-column fast path. It checks
-  coefficient zero, and compares all 32 root bytes to case_a.key. Timing
+  coefficient zero, and compares all 32 root bytes to `leanvm.key`. Timing
   starts with coefficients, twiddles and shift powers already resident.
   The standalone LDE materializes the codeword. The commitment fuses the
   final 1024-point tiles with leaf hashing. Both paths must match the root.
@@ -318,7 +318,7 @@ extension challenges. Inputs are column-major. All folds are checked
 against Rust in bounded chunks.
 
 The timed kernels compute the degree-eight part shared by the RVM third
-permutation row and Case A. They restrict F6, F7, OUT and their selector
+permutation row and leanVM. They restrict F6, F7, OUT and their selector
 (49 columns) to each of the nine points, evaluate 32 Poseidon2 residuals,
 batch with powers of alpha and sum against the RVM equality table. The CPU
 oracle advances by successive differences and uses `gadgets::full`. The host
@@ -328,7 +328,7 @@ stages of reduction, each round produces nine extension elements.
 The sum covers sampling, reduction and full-width folding on resident
 tables. It excludes other AIR terms, witness gathering, equality-table
 setup, endpoint recovery, interpolation and the transcript. It does not
-estimate a complete SP1 or Case A proof. The CPU parity pass and readbacks
+estimate a complete SP1 or leanVM proof. The CPU parity pass and readbacks
 are outside the event intervals.
 
 ## n26 memory traffic

@@ -1,4 +1,4 @@
-//! Host witness for Case A. During one verification the field types
+//! Host witness for leanVM. During one verification the field types
 //! carry an expression id besides the numeric limbs. Equal input slots
 //! remain distinct even for zero, one, or repeated authentication paths.
 //! Only literals and identical operations on identical ids are shared.
@@ -580,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn case_a_witness_size() -> Result<(), VerifierError> {
+    fn leanvm_witness_size() -> Result<(), VerifierError> {
         let (hash, opening) = vectors::OPENING
             .split_first_chunk()
             .ok_or(VerifierError::ProofExhausted)?;

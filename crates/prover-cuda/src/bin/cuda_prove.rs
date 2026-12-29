@@ -5,7 +5,7 @@ use starkryoshka_leanvm_verifier::{opening, vectors};
 use starkryoshka_prover_cuda::metrics;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
-    leanvm::{CaseA, Execution},
+    leanvm::{Execution, LeanVm},
     proof::late::{self, Prover},
     recursion::{
         ProofReader, complete,
@@ -22,7 +22,7 @@ use std::{process::ExitCode, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str =
-    "usage: cuda-prove --route zisk|sp1|case_a|all [--warm] [--verify-intermediate]";
+    "usage: cuda-prove --route zisk|sp1|leanvm|all [--warm] [--verify-intermediate]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -70,14 +70,14 @@ const ROUTES: [Route; 3] = [
         ],
     },
     Route {
-        name: "case_a",
-        registry: include_str!("../../../stage-b-core-pcs/fixtures/case_a.json"),
+        name: "leanvm",
+        registry: include_str!("../../../stage-b-core-pcs/fixtures/leanvm.json"),
         proofs: [
-            fixture!("stage-b-core-pcs", "case_a.n25"),
-            fixture!("stage-b-core-pcs", "case_a.n22"),
-            fixture!("stage-b-core-pcs", "case_a.n20"),
+            fixture!("stage-b-core-pcs", "leanvm.n25"),
+            fixture!("stage-b-core-pcs", "leanvm.n22"),
+            fixture!("stage-b-core-pcs", "leanvm.n20"),
             None,
-            fixture!("stage-b-core-pcs", "vmless/case_a.bin"),
+            fixture!("stage-b-core-pcs", "vmless/leanvm.bin"),
         ],
     },
 ];
@@ -155,7 +155,7 @@ impl Run<'_> {
     fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
         let first = match self.route.name {
             "zisk" => "n22",
-            "case_a" => "n25",
+            "leanvm" => "n25",
             "sp1" => "n26",
             _ => return Err(USAGE.into()),
         };
@@ -204,11 +204,11 @@ impl Run<'_> {
                 drop(fixed);
                 self.finish(&Shrink, key, public, proof)
             }
-            "case_a" => self.case_a(),
+            "leanvm" => self.leanvm(),
             _ => Err(USAGE.into()),
         }
     }
-    fn case_a(&mut self) -> Result<()> {
+    fn leanvm(&mut self) -> Result<()> {
         let timer = phase("guest_setup");
         let claims = vectors::claims().ok_or("guest claims")?;
         if self.guest.is_none() {
@@ -226,7 +226,7 @@ impl Run<'_> {
         self.record("guest", Some(&guest), Some(vectors::OPENING))?;
         let timer = phase("prep");
         let base = exec.base()?;
-        let fixed = late::FixedCommitment::new(&CaseA, base.columns[0].clone())?;
+        let fixed = late::FixedCommitment::new(&LeanVm, base.columns[0].clone())?;
         let key = late::Key {
             bytecode: root,
             iv: *vectors::GUEST_IV,
@@ -234,7 +234,7 @@ impl Run<'_> {
         };
         let public = PublicInputs {
             zkvm_id: ZkVmId::LeanVm,
-            program_vkey: key.vk(&CaseA)?,
+            program_vkey: key.vk(&LeanVm)?,
             public_values_hash: exec.pvh,
         };
         let mut raw = encode(key.fixed.0).to_vec();
@@ -245,11 +245,11 @@ impl Run<'_> {
         self.record(
             "prep + key",
             Some(&raw),
-            fixture!("stage-b-core-pcs", "case_a.key"),
+            fixture!("stage-b-core-pcs", "leanvm.key"),
         )?;
-        let proof = late::prove_prepared(&CaseA, &key, public, &exec, Some(&fixed), (base, None))?;
+        let proof = late::prove_prepared(&LeanVm, &key, public, &exec, Some(&fixed), (base, None))?;
         drop((exec, fixed));
-        self.finish(&CaseA, key, public, proof)
+        self.finish(&LeanVm, key, public, proof)
     }
     fn finish(
         &mut self,
@@ -474,11 +474,11 @@ fn main() -> ExitCode {
 // Exercise the route and its embedded references without installing a
 // device provider. The normal entry point still requires CUDA.
 #[test]
-#[ignore = "regenerates all five Case A proofs on CPU, run in release"]
-fn case_a_fixture_chain() -> Result<()> {
+#[ignore = "regenerates all five leanVM proofs on CPU, run in release"]
+fn leanvm_fixture_chain() -> Result<()> {
     let route = ROUTES
         .iter()
-        .find(|route| route.name == "case_a")
+        .find(|route| route.name == "leanvm")
         .ok_or(USAGE)?;
     let mut rows = Vec::new();
     Run {
@@ -508,7 +508,7 @@ fn case_a_fixture_chain() -> Result<()> {
 }
 
 #[test]
-fn case_a_cold_and_warm_totals_include_n25() {
+fn leanvm_cold_and_warm_totals_include_n25() {
     let mut rows = Vec::new();
     for pass in ["cold", "warm"] {
         for stage in [
@@ -521,7 +521,7 @@ fn case_a_cold_and_warm_totals_include_n25() {
             "n17",
         ] {
             let wall = if stage == "n25" { 7 } else { 1 };
-            rows.push(json!({"route":"case_a","pass":pass,"stage":stage,"wall_ms":wall}));
+            rows.push(json!({"route":"leanvm","pass":pass,"stage":stage,"wall_ms":wall}));
         }
     }
     let totals = route_totals(&rows);

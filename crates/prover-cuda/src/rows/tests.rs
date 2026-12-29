@@ -215,8 +215,8 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
             let rows = x.as_chunks::<84>().0.try_into().unwrap();
             if shape == Shrink.shape() {
                 Shrink.evaluate(&mut Native, rows, r)
-            } else if shape == CaseA.shape() {
-                CaseA.evaluate(&mut Native, rows, r)
+            } else if shape == LeanVm.shape() {
+                LeanVm.evaluate(&mut Native, rows, r)
             } else {
                 Vadcop.evaluate(&mut Native, rows, r)
             }
@@ -231,11 +231,11 @@ fn check(job: Job<'_>, backend: Option<&dyn Accelerator>) -> Result<()> {
 fn check_rows(
     job: Job<'_>,
     backend: Option<&dyn Accelerator>,
-    case_dimensions: Option<(usize, usize)>,
+    leanvm_dimensions: Option<(usize, usize)>,
 ) -> Result<()> {
     let mut sim = Simulation::new(job)?;
     let (h, w) = (sim.height, sim.width);
-    if let Some((rows, cells)) = case_dimensions {
+    if let Some((rows, cells)) = leanvm_dimensions {
         assert_eq!((h, rows), (1 << 19, 432_978));
         assert!(cells > 0 && cells <= rows);
     }
@@ -263,10 +263,10 @@ fn check_rows(
             // Compare the two device-generated commitments with the CPU
             // witnesses, then start the row session without either host table.
             if let (Some((rows, cells)), Job::Late(shape, r, [fixed, main, ..])) =
-                (case_dimensions, job)
+                (leanvm_dimensions, job)
             {
                 use starkryoshka_rvm::accelerator::Lookup;
-                assert_eq!(shape, CaseA.shape());
+                assert_eq!(shape, LeanVm.shape());
                 assert_eq!(log, 28);
                 let expected = [trees[2].root(), trees[3].root()];
                 trees.truncate(2);
@@ -278,7 +278,7 @@ fn check_rows(
                     let inputs = trees.iter().map(|tree| tree.as_ref()).collect::<Vec<_>>();
                     let witness = backend
                         .lookup(lookup, &inputs)?
-                        .ok_or("Case A lookup declined")?;
+                        .ok_or("leanVM lookup declined")?;
                     let tree = witness.commit(log)?;
                     assert_eq!(tree.root(), root);
                     trees.push(tree);
@@ -547,7 +547,7 @@ fn n25_n26_masked_lines() -> Result<()> {
     assert_eq!(wave(1 << 20, usize::MAX), None);
     assert_eq!(wave(1 << 20, MAX_SLOTS + 1), None);
     assert_eq!(wave(1 << 20, 0), None);
-    for (shape, height) in [(Shrink.shape(), 1 << 20), (CaseA.shape(), 1 << 19)] {
+    for (shape, height) in [(Shrink.shape(), 1 << 20), (LeanVm.shape(), 1 << 19)] {
         let mut r = relation();
         let flags = flags(shape).unwrap();
         let all = (1 << flags.len()) - 1;
@@ -621,7 +621,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         lookup::tests::compare(tables, &r, base.rows, exec.cell_count())?;
         let job = Job::Late(shape, &r, tables);
         // GPU lookups leave no host coefficients for the generated tables.
-        let first_host = if shape == CaseA.shape() {
+        let first_host = if shape == LeanVm.shape() {
             &[][..]
         } else {
             tables[2]
@@ -634,7 +634,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         let sim = Simulation::new(job)?;
         assert_eq!(
             sim.height,
-            if shape == CaseA.shape() {
+            if shape == LeanVm.shape() {
                 1 << 19
             } else {
                 1 << 20
@@ -665,7 +665,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
                 let expected = if shape == Shrink.shape() {
                     Shrink.samples(&mut Native, &mut at, delta, &r, omit)
                 } else {
-                    CaseA.samples(&mut Native, &mut at, delta, &r, omit)
+                    LeanVm.samples(&mut Native, &mut at, delta, &r, omit)
                 };
                 for (t, value) in expected.into_iter().enumerate() {
                     let skipped = if omit == 2 { t < 2 } else { t == omit };
@@ -700,7 +700,7 @@ fn production(backend: Option<&dyn Accelerator>) -> Result<()> {
         sponge::digest(head).unwrap(),
         opening,
     )?;
-    run(CaseA.shape(), &exec, exec.pvh)
+    run(LeanVm.shape(), &exec, exec.pvh)
 }
 
 #[test]
@@ -779,7 +779,7 @@ fn production_bridge_plans() -> Result<()> {
     }
     run(&Vadcop)?;
     run(&Shrink)?;
-    run(&CaseA)
+    run(&LeanVm)
 }
 
 #[test]

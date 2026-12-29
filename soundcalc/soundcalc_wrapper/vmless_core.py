@@ -144,10 +144,10 @@ def wire_costs():
     def routes():
         # Match registration order in scripts/track_osaka.py. All three
         # dedicated programs are first within their respective VM IDs.
-        for name, vm in (("case_a", 3), ("zisk", 0), ("sp1", 1)):
-            directory = base if name == "case_a" else crates / f"{name}-verifier/fixtures"
+        for name, vm in (("leanvm", 3), ("zisk", 0), ("sp1", 1)):
+            directory = base if name == "leanvm" else crates / f"{name}-verifier/fixtures"
             info = json.loads((directory / f"{name}.json").read_text())
-            proofs = base / "vmless" if name == "case_a" else directory
+            proofs = base / "vmless" if name == "leanvm" else directory
             yield name, vm, 0, info["vk"], bytes.fromhex(info["pvh"][2:]), proofs
         for i, (name, key) in enumerate((("production", "vk"), ("counter", "counterVk")), 1):
             raw = (base / f"{name}.statement").read_bytes()

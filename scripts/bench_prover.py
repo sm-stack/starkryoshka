@@ -1,4 +1,4 @@
-"""Time a cache-free proof chain or a verified Case A segment under rss_guard.py."""
+"""Time a cache-free proof chain or a verified leanVM segment under rss_guard.py."""
 
 import argparse
 import json
@@ -95,10 +95,10 @@ def measure(command, out, profiling, limit, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("example", choices=["sp1", "zisk", "case_a", "case_a-n25", "case_a-recursion"])
+    parser.add_argument("example", choices=["sp1", "zisk", "leanvm", "leanvm-n25", "leanvm-recursion"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release/examples"))
-    parser.add_argument("--test-binary", type=Path, help="release test harness for the Case A prefix")
+    parser.add_argument("--test-binary", type=Path, help="release test harness for the leanVM prefix")
     parser.add_argument("--reference", type=Path, help="compare generated files against this directory")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--shared-fixed", action="store_true", help="reuse SP1 registration in n26")
@@ -108,10 +108,10 @@ def main():
         parser.error("--shared-fixed applies only to sp1")
     out = args.output
     name = args.example.split("-")[0]
-    if args.example.startswith("case_a-"):
+    if args.example.startswith("leanvm-"):
         if not args.test_binary or not args.test_binary.is_file():
             parser.error("provide the release test executable with --test-binary")
-        if args.example == "case_a-n25":
+        if args.example == "leanvm-n25":
             test = "leanvm::tests::production_n25"
             os.environ["TRACK2_OUTPUT"] = str(out.resolve())
             expected = {"n25"}
@@ -119,12 +119,12 @@ def main():
         else:
             if args.reference:
                 parser.error("the recursion test checks its own frozen references")
-            test = "tests::track2::vmless_case_a_recursion"
+            test = "tests::track2::vmless_leanvm_recursion"
             expected = {"n22", "n20"}
             suffixes = ()
         command = [args.test_binary, "--ignored", "--exact", test, "--nocapture", "--test-threads=1"]
-    elif args.example == "case_a":
-        command = [args.bin_dir / "vmless", "case_a", out]
+    elif args.example == "leanvm":
+        command = [args.bin_dir / "vmless", "leanvm", out]
         expected = {"n19", "n17"}
         suffixes = ("bin",)
     else:

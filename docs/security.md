@@ -10,7 +10,7 @@ upstream proof system and its public statement meet its security policy.
 |---|---:|---|
 | Production | Generic adapter test | Synthetic statement |
 | Counter | Generic adapter test | Counter relation |
-| leanVM Case A | 129.107171 | 119.397250 bits under the conditional execution model |
+| leanVM (Poseidon2 outer) | 129.107171 | 119.397250 bits under the conditional execution model |
 | ZisK | 129.111637 | Full bound unestablished. A single conditional query and work event gives 123.764230 bits |
 | SP1 v2 | 129.084117 | 100-bit upstream target. A single conditional query and work event gives 99.890801 bits |
 
@@ -28,7 +28,7 @@ The test suite compares the fractions with the local Lean
 
 | Layer | Budget in bits | Applies to |
 |---|---:|---|
-| AIR and bytecode opening | 134.947005 | Case A |
+| AIR and bytecode opening | 134.947005 | leanVM |
 | AIR | 134.003949 | SP1 v2 |
 | AIR | 135.228060 | ZisK |
 | Bridge n22 | 133.895491 | All three dedicated routes |
@@ -69,7 +69,7 @@ keys, image and reduction together.
 
 ### Inner execution
 
-- **Case A** uses leanVM `521e2b2`. The execution estimate assumes
+- **leanVM (Poseidon2 outer)** uses revision `521e2b2`. The execution estimate assumes
   the upstream non-PCS degree envelope and binary additive-domain model
   with explicit m = 4. Query counts are 56, 32, 23 and 18 with 17 work
   bits per level. Adding the modeled execution error to the wrapper
@@ -136,7 +136,7 @@ The following obligations remain outside S-28.
 The release [manifest](../tarn/stage-b-vmless/MANIFEST.json) has SHA-256
 
 ```text
-753496d09ff6dbdbc9c2350445152e3ade5f07bd346f311344ea92cecbe95f16
+4914fb2587fa928c0be8d35c2de753f9d3ba3d62d33cbf922fd79002609f3b69
 ```
 
 It pins Tarn revision `7dfdba89cf34b5ce9296c695442741264a1a5208`,

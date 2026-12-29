@@ -22,7 +22,7 @@ def test_fixed_layout():
     assert (fixed.MERKLE, fixed.OUTER_TRANSCRIPT, fixed.CONSTRAINTS) == (498, 175, 200)
     assert (fixed.PUBLIC, fixed.CLOSING_BYTES, fixed.MAX_PROOF) == (5008, 336, 39424)
     fixtures = Path(__file__).resolve().parents[2] / "crates/stage-b-core-pcs/fixtures/vmless"
-    for name in ("production", "counter", "case_a"):
+    for name in ("production", "counter", "leanvm"):
         assert 0 < (fixtures / f"{name}.bin").stat().st_size <= fixed.MAX_PROOF
 
 
@@ -76,7 +76,7 @@ def release():
 def test_release_measurements():
     report = release()
     assert report["max_wire_bytes"] == fixed.MAX_PROOF
-    for name, compose in (("case_a", fixed.compose), ("zisk", track3.compose), ("sp1", track4.compose)):
+    for name, compose in (("leanvm", fixed.compose), ("zisk", track3.compose), ("sp1", track4.compose)):
         layers = compose()
         layers["wrapper"] = sum(layers.values())
         assert report["interactive_bits"][name] == {k: round(-log2(x), 9) for k, x in layers.items()}

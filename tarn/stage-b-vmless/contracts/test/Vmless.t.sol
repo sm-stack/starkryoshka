@@ -60,8 +60,8 @@ contract VmlessTest {
         programs[0] = vm.parseJsonBytes32(json, ".counterAdapter");
         programs[1] = vm.parseJsonBytes32(json, ".counterShrink");
         require(registry.addChain(3, programs) == 1);
-        string memory caseA = vm.readFile("../../crates/stage-b-core-pcs/fixtures/case_a.json");
-        programs = vm.parseJsonBytes32Array(caseA, ".programs");
+        string memory leanvm = vm.readFile("../../crates/stage-b-core-pcs/fixtures/leanvm.json");
+        programs = vm.parseJsonBytes32Array(leanvm, ".programs");
         require(programs.length == 3 && registry.addChain(3, programs) == 2);
     }
 
@@ -113,7 +113,7 @@ contract VmlessTest {
         string memory json = vm.readFile("../../crates/stage-b-core-pcs/fixtures/registry.json");
         check("production", 0, vm.parseJsonBytes32(json, ".vk"));
         check("counter", 1, vm.parseJsonBytes32(json, ".counterVk"));
-        string memory caseA = vm.readFile("../../crates/stage-b-core-pcs/fixtures/case_a.json");
-        check("case_a", 2, vm.parseJsonBytes32(caseA, ".vk"));
+        string memory leanvm = vm.readFile("../../crates/stage-b-core-pcs/fixtures/leanvm.json");
+        check("leanvm", 2, vm.parseJsonBytes32(leanvm, ".vk"));
     }
 }

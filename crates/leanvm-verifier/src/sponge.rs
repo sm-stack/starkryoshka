@@ -1,7 +1,7 @@
-//! Case A: the outer Merkle tree and the Fiat-Shamir sponge over Goldilocks Poseidon2.
+//! Outer Merkle tree and Fiat-Shamir sponge for leanVM over Goldilocks Poseidon2.
 //!
 //! This replaces upstream's Keccak in those two places and nowhere else. It follows
-//! `patches/leanvm-521e2b2-case-a.patch`, except that a digest with a noncanonical lane is an error here.
+//! `patches/leanvm-521e2b2-poseidon2-outer.patch`, except that a digest with a noncanonical lane is an error here.
 
 use crate::count::{Op, add, bump};
 use crate::field::{E, K};

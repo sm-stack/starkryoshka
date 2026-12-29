@@ -35,7 +35,7 @@ TMP = ROOT / ".context/tmp"
 TARN = TMP / "tarn"
 OPENING = PKG / "opening"
 PARTS = [(PKG, "StageBVmless"), (OPENING, "VmlessOpening")]
-NAMES = ("production", "counter", "case_a")
+NAMES = ("production", "counter", "leanvm")
 MANIFEST = PKG / "MANIFEST.json"
 SOUNDNESS = PKG / "soundness"
 THEOREMS = (
@@ -176,8 +176,8 @@ def qualification_hashes():
     paths.append(SOUNDNESS / "BeepVmlessSoundness.lean")
     paths += [PROOFS / f"{name}.bin" for name in NAMES]
     paths += [BASE / f"{name}.statement" for name in NAMES]
-    paths += [BASE / "case_a.json", BASE / "registry.json"]
-    paths += [BASE / f"case_a.{ext}" for ext in ("key", "n25", "n22", "n20")]
+    paths += [BASE / "leanvm.json", BASE / "registry.json"]
+    paths += [BASE / f"leanvm.{ext}" for ext in ("key", "n25", "n22", "n20")]
     for name, extra in (("zisk", "bridge.n22"), ("sp1", "n26")):
         paths += [ROOT / f"crates/{name}-verifier/fixtures/{name}.{ext}"
                   for ext in (extra, "n22", "n20", "n19", "bin", "json")]
@@ -186,7 +186,7 @@ def qualification_hashes():
         "shrink_n20.statement", "core_n19.bin", "core_n19.statement",
     )]
     paths += [ROOT / f"crates/leanvm-verifier/fixtures/{name}.opening"
-              for name in ("case_a", "case_a_second")]
+              for name in ("leanvm", "leanvm_second")]
     return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(paths)}
 
@@ -481,11 +481,11 @@ def measure(node, contracts, result):
         raise RuntimeError("invalid registry runtime size")
     print(f"registry runtime: {runtime_bytes} bytes")
     generic = json.loads((BASE / "registry.json").read_text())
-    case = json.loads((BASE / "case_a.json").read_text())
+    leanvm = json.loads((BASE / "leanvm.json").read_text())
     routes = [
         ([generic["adapter"], generic["shrink"]], generic["vk"]),
         ([generic["counterAdapter"], generic["counterShrink"]], generic["counterVk"]),
-        (case["programs"], case["vk"]),
+        (leanvm["programs"], leanvm["vk"]),
     ]
     add = keccak(b"addChain(uint8,bytes32[])")[:4]
     register = keccak(b"register(uint8,uint32,bytes32)")[:4]

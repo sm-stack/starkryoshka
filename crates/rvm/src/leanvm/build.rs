@@ -1,4 +1,4 @@
-//! Compile the fixed Case A schedule to fixed and main columns. The
+//! Compile the fixed leanVM schedule to fixed and main columns. The
 //! compiler makes routing decisions from source indices, never values.
 use super::{
     ADD, ADVANCE, BITS, CANON, END, FIRST, FIXED, Fp, NODE, P2, PACK, RANGE, SOURCE, START, WEIGHT,
@@ -313,7 +313,7 @@ pub struct Execution {
     pub pvh: [u8; 32],
 }
 impl Execution {
-    /// Parse an aggregate and generate the Case A witness.
+    /// Parse an aggregate and generate the leanVM witness.
     ///
     /// # Errors
     /// Returns an error on an inadmissible shape or failed verification.

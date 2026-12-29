@@ -46,14 +46,14 @@ pub fn terminal(x: E) {
 
 #[cfg(all(feature = "test-vectors", feature = "witness"))]
 #[test]
-fn both_case_a_transcripts_match() -> Result<(), VerifierError> {
+fn both_leanvm_transcripts_match() -> Result<(), VerifierError> {
     let guest = vectors::guest()?;
     for (proof, claims, opening) in [
         (vectors::PROOF, vectors::CLAIMS, vectors::OPENING),
         (
             vectors::SECOND_PROOF,
             vectors::SECOND_CLAIMS,
-            &include_bytes!("../fixtures/case_a_second.opening")[..],
+            &include_bytes!("../fixtures/leanvm_second.opening")[..],
         ),
     ] {
         let claims = AggregateClaims::from_bytes(claims).ok_or(VerifierError::ProofExhausted)?;

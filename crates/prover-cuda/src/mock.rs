@@ -335,7 +335,7 @@ fn proofs() -> Result<Vec<u8>> {
             ..whir::DUAL_N22
         }
     };
-    // Also exercise Case A's odd degree and 8x blowup on smaller domains.
+    // Also exercise leanVM's odd degree and 8x blowup on smaller domains.
     for params in [
         params,
         whir::WhirParams {

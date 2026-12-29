@@ -10,7 +10,7 @@ use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_leanvm_verifier::{sponge, vectors};
 
 #[test]
-fn case_a_bridge_footprint() -> Result<(), crate::RvmError> {
+fn leanvm_bridge_footprint() -> Result<(), crate::RvmError> {
     let root = sponge::digest(
         vectors::OPENING
             .split_first_chunk()
@@ -25,14 +25,14 @@ fn case_a_bridge_footprint() -> Result<(), crate::RvmError> {
     };
     let public = PublicInputs {
         zkvm_id: ZkVmId::LeanVm,
-        program_vkey: key.vk(&CaseA)?,
+        program_vkey: key.vk(&LeanVm)?,
         public_values_hash: [0; 32],
     };
-    let (_, circuit) = bridge(&CaseA, &key, public, None)?;
+    let (_, circuit) = bridge(&LeanVm, &key, public, None)?;
     let policy = Policy::BRIDGE_N22;
     let layout = circuit.required_layout(policy.row_log());
     std::println!(
-        "Case A n25 bridge {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",
+        "leanVM n25 bridge {layout:?}, rows {} of {}, memory {} of {MAX_CELLS}",
         layout.used_rows(),
         layout.rows(),
         layout.memory * PORTS
@@ -50,7 +50,7 @@ fn execution() -> Result<Execution, crate::RvmError> {
     Execution::new(vectors::PROOF, &claims, *vectors::GUEST_IV, root, opening)
 }
 #[test]
-fn case_a_materialized() -> Result<(), crate::RvmError> {
+fn leanvm_materialized() -> Result<(), crate::RvmError> {
     use starkryoshka_leanvm_verifier::witness;
     let mut exec = execution()?;
     let (head, opening) = vectors::OPENING
@@ -124,7 +124,7 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
     assert_ne!(vectors::SECOND_PROOF, vectors::PROOF);
     verify_aggregate(&vectors::guest()?, &claims, vectors::SECOND_PROOF)?;
 
-    let (head, opening) = include_bytes!("../../../leanvm-verifier/fixtures/case_a_second.opening")
+    let (head, opening) = include_bytes!("../../../leanvm-verifier/fixtures/leanvm_second.opening")
         .split_first_chunk()
         .ok_or("opening")?;
     assert_eq!(head, &vectors::OPENING[..32]);
@@ -142,8 +142,8 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
     drop(main);
     drop(exec);
     assert_eq!(n, 432_978);
-    let (digest, first) = fixed_commitment(&CaseA, &fixed)?;
-    let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/case_a.key");
+    let (digest, first) = fixed_commitment(&LeanVm, &fixed)?;
+    let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/leanvm.key");
     assert_eq!(encode(digest), registered[..32]);
     assert_eq!(first.to_be_bytes(), registered[32..40]);
     Ok(())
@@ -172,14 +172,14 @@ fn relation(exec: &Execution) -> Result<Relation, crate::RvmError> {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "full n25 row scan, run in release")]
-fn case_a_constraints() -> Result<(), crate::RvmError> {
+fn leanvm_constraints() -> Result<(), crate::RvmError> {
     let exec = execution()?;
     assert_eq!(exec.check(&relation(&exec)?)?, None);
     Ok(())
 }
 
 #[test]
-#[cfg_attr(debug_assertions, ignore = "large Case A tables, run in release")]
+#[cfg_attr(debug_assertions, ignore = "large leanVM tables, run in release")]
 fn oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     use crate::air::Native;
     use build::prover::row;
@@ -207,11 +207,11 @@ fn oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
             let column = (byte % 8) * 8 + bit;
             let mut open = [base[0].as_ref(), base[1].as_ref(), &one, &two].map(|t| row(t, r));
             assert_eq!(raw[offset], cell.word[byte / 8].to_le_bytes()[byte % 8]);
-            assert_eq!(CaseA.evaluate(&mut Native, &open, &relation), Ef::ZERO);
+            assert_eq!(LeanVm.evaluate(&mut Native, &open, &relation), Ef::ZERO);
             raw[offset] ^= 1 << bit;
             open[1][column] = Ef::ONE - open[1][column];
             let oracle = verify_aggregate(&guest, &claims, &raw).is_ok();
-            let air = CaseA.evaluate(&mut Native, &open, &relation) == Ef::ZERO;
+            let air = LeanVm.evaluate(&mut Native, &open, &relation) == Ef::ZERO;
             assert!(!oracle);
             assert_eq!(air, oracle, "mutation {ordinal} at byte {offset}");
             ordinal += 1;
@@ -244,10 +244,10 @@ fn oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
             .position(|&v| v == Fp::ONE)
             .ok_or("missing instruction")?;
         let mut open = [base[0].as_ref(), base[1].as_ref(), &one, &two].map(|t| row(t, r));
-        assert_eq!(CaseA.evaluate(&mut Native, &open, &relation), Ef::ZERO);
+        assert_eq!(LeanVm.evaluate(&mut Native, &open, &relation), Ef::ZERO);
         open[table][col] += Ef::ONE;
         assert_ne!(
-            CaseA.evaluate(&mut Native, &open, &relation),
+            LeanVm.evaluate(&mut Native, &open, &relation),
             Ef::ZERO,
             "op {op}"
         );
@@ -341,7 +341,7 @@ fn production_n25() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     std::println!("guest root and opening regenerated in {:?}", now.elapsed());
     let exec = execution()?;
     let base = exec.base()?;
-    let fixed = FixedCommitment::new(&CaseA, base.columns[0].clone())?;
+    let fixed = FixedCommitment::new(&LeanVm, base.columns[0].clone())?;
     let key = Key {
         bytecode: root,
         iv: *vectors::GUEST_IV,
@@ -350,7 +350,7 @@ fn production_n25() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     std::println!("fixed commitment {:?} in {:?}", key.fixed, now.elapsed());
     let public = PublicInputs {
         zkvm_id: ZkVmId::LeanVm,
-        program_vkey: key.vk(&CaseA)?,
+        program_vkey: key.vk(&LeanVm)?,
         public_values_hash: exec.pvh,
     };
     if let Some(path) = &output {
@@ -358,10 +358,10 @@ fn production_n25() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
         data.extend(key.fixed.1.to_be_bytes());
         data.extend(public.program_vkey);
         data.extend(public.public_values_hash);
-        std::fs::write(path.join("case_a.key"), data)?;
+        std::fs::write(path.join("leanvm.key"), data)?;
     }
     let policy = Policy::BRIDGE_N22;
-    let (_, circuit) = bridge(&CaseA, &key, public, None)?;
+    let (_, circuit) = bridge(&LeanVm, &key, public, None)?;
     let layout = circuit.required_layout(policy.row_log());
     std::println!(
         "bridge {layout:?} rows {} cells {}",
@@ -370,16 +370,16 @@ fn production_n25() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     );
     let registered = complete(policy, circuit)?.program_digest();
     let start = std::time::Instant::now();
-    let bytes = prove_prepared(&CaseA, &key, public, &exec, Some(&fixed), (base, None))?;
+    let bytes = prove_prepared(&LeanVm, &key, public, &exec, Some(&fixed), (base, None))?;
     std::println!("n25 prove only {:?}", start.elapsed());
     drop(fixed);
     std::println!("n25 proof {} bytes in {:?}", bytes.len(), now.elapsed());
-    let (_, circuit) = bridge(&CaseA, &key, public, Some(&bytes))?;
+    let (_, circuit) = bridge(&LeanVm, &key, public, Some(&bytes))?;
     if let Some(path) = &output {
-        std::fs::write(path.join("case_a.n25"), &bytes)?;
+        std::fs::write(path.join("leanvm.n25"), &bytes)?;
     }
     std::println!(
-        "case_a.n25 verified {} bytes in {:?}",
+        "leanvm.n25 verified {} bytes in {:?}",
         bytes.len(),
         start.elapsed()
     );

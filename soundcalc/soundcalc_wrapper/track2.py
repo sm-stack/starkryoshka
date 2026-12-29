@@ -1,11 +1,11 @@
-"""Five-layer Track 2 wrapper and separate, conditional Case A execution budget."""
+"""Five-layer Track 2 wrapper and separate, conditional leanVM execution budget."""
 
 from fractions import Fraction
 from math import log2
 
 from . import rvm
 from .field import Field, GOLDILOCKS3, P
-from .leanvm import LEANVM_EXTENSION_ORDER, LEANVM_UPSTREAM_REV, case_a_work_inflation
+from .leanvm import LEANVM_EXTENSION_ORDER, LEANVM_UPSTREAM_REV, leanvm_work_inflation
 from .profiles import LIMIT, Profile, analyze
 from .whir_jbr import ExplicitBounds
 
@@ -33,7 +33,7 @@ BYTECODE = ((23, 4, 6, 66, 17), (17, 7, 4, 38, 17),
 # (WHIR_QUERIES at stack log 23, log inverse rate 4, QUERY_GRINDING_BITS).
 EXECUTION = ((23, 4, 6, 56, 17), (17, 7, 4, 32, 17),
              (13, 10, 4, 23, 17), (9, 13, 4, 18, 17))
-EQUALITY_CHECKS = 79  # witness::tests::case_a_witness_size
+EQUALITY_CHECKS = 79  # witness::tests::leanvm_witness_size
 
 
 def _binary_terms(name, schedule):
@@ -54,7 +54,7 @@ def _binary_terms(name, schedule):
         )
         terms[f"{name} queries {level}, work {work}"] = (
             (miss**draws + Fraction(4096 * 128, size))
-            * case_a_work_inflation(work) / (1 << work)
+            * leanvm_work_inflation(work) / (1 << work)
         )
     return terms
 

@@ -11,7 +11,7 @@ default = []
 test-vectors = ["dep:miniz_oxide"]
 # Operation counters for sizing a circuit of the verifier (`count::take`).
 count = []
-# Host-only compilation of Case A verification witnesses.
+# Host-only compilation of leanVM verification witnesses.
 witness = ["count", "dep:rayon", "dep:starkryoshka-prover-isa", "starkryoshka-transcript/prover"]
 
 [dependencies]

@@ -58,7 +58,7 @@ through every step unchanged.
 |---|---|---:|
 | Production | example adapter, shrink | 2 |
 | Counter | counter adapter, shrink | 2 |
-| Case A | leanVM AIR, bridge, shrink | 3 |
+| leanVM (Poseidon2 outer) | leanVM AIR, bridge, shrink | 3 |
 | ZisK | ZisK AIR, bridge, shrink | 3 |
 | SP1 v2 | SP1 AIR, bridge, shrink | 3 |
 
@@ -182,10 +182,12 @@ The fixed verifier binds the same values in the leaf packet.
   512 MiB table and about 171 MiB on disk until dropped. There is
   no persistent cache. File failures propagate as proving errors.
 
-### leanVM Case A
+### leanVM (Poseidon2 outer)
 
-[Native verifier](../crates/leanvm-verifier) and
-[AIR](../crates/rvm/src/leanvm.rs) target leanVM revision `521e2b2`.
+The [native verifier](../crates/leanvm-verifier) and
+[AIR](../crates/rvm/src/leanvm.rs) verify leanVM `521e2b2` proofs with the
+[`poseidon2-outer` patch](../patches/README.md), which uses Poseidon2 for
+the outer Merkle tree and Fiat-Shamir sponge and preserves in-VM Keccak-256.
 The fixtures include two aggregates for the same guest. The statement
 binds the guest IV, claims and deferred data. The key binds the bytecode
 commitment, IV, admitted shape, schedules and fixed wiring.
@@ -203,7 +205,7 @@ The traced verifier keeps lane and slice weights separate through the
 Keccak rounds. An 8 × 8 cyclic correlation accounts for the carry between
 slice digits. Both openings share one equality kernel across all queries
 at a level. The test oracle replays the original dense arithmetic on
-both aggregates. Case A uses four 256 MiB tables and the same 2²⁸-point
+both aggregates. leanVM uses four 256 MiB tables and the same 2²⁸-point
 initial evaluation domain as SP1. Its final polynomial has 512 coefficients.
 
 The prover streams guest IV validation and computes the guest opening
@@ -260,7 +262,7 @@ routes use the same fixed verifier and the same n17 layout.
 |---|---:|---:|
 | ZisK n22 | 39,076 | 21,088 |
 | SP1 v2 n26 | 48,686 | 27,296 |
-| leanVM Case A n25 | 36,132 | 21,584 |
+| leanVM n25 | 36,132 | 21,584 |
 
 Each count includes the final transcript block and rounds memory up
 to a whole 16-cell row. In the ZisK fixture, `zisk.n22` is the dedicated
@@ -399,12 +401,12 @@ per build and workload. Tier 1 is `e57867d`, Tier 2 is `1fe6813`, and
 Tier 3 is this release. The eight-worker processes used
 `MallocLargeCache=0` under a 3.5 GiB guard. The harness excludes
 compilation and lock waits. It records wall and CPU seconds and the
-process high-water mark via `wait4`. The Case A total sums three
+process high-water mark via `wait4`. The leanVM total sums three
 processes and takes their maximum RSS. Its bridge and shrink run also
 wrote the new proof files and checked them before replay.
 
 Stages include verification. Setup is registration for SP1 and further
-preparation after the guest opening for Case A. The ZisK AIR is n22.
+preparation after the guest opening for leanVM. The ZisK AIR is n22.
 Both other AIRs used n26 in these historical runs. Other time includes unsegmented setup,
 cross-checks, process startup and file handling. Values are rounded
 independently to milliseconds.
@@ -423,10 +425,10 @@ independently to milliseconds.
 | SP1 v2 shared-fixed | Tier 1 | – | 7.407 | 58.707 | 6.490 | 23.968 | 23.282 | 6.034 | 0.336 | 126.223 | 738.942 | 2.741 |
 | SP1 v2 shared-fixed | Tier 2 | – | 9.385 | 71.160 | 7.469 | 27.297 | 27.538 | 6.775 | 0.394 | 150.018 | 764.867 | 2.757 |
 | SP1 v2 shared-fixed | Tier 3 | – | 4.299 | 49.297 | 5.319 | 14.310 | 23.329 | 5.879 | 0.324 | 102.757 | 617.989 | 2.766 |
-| leanVM Case A | `7a66352` | 43.645 | 8.100 | 89.281 | 6.255 | 25.442 | 22.651 | 5.971 | 0.490 | 201.837 | 1055.234 | 2.672 |
-| leanVM Case A | Tier 1 | 5.885 | 7.896 | 65.687 | 6.611 | 28.515 | 24.159 | 6.189 | 0.513 | 145.454 | 820.348 | 2.798 |
-| leanVM Case A | Tier 2 | 7.134 | 9.941 | 64.821 | 5.627 | 24.356 | 21.076 | 4.822 | 0.483 | 138.259 | 849.483 | 2.818 |
-| leanVM Case A | Tier 3 | 5.999 | 5.739 | 60.174 | 5.468 | 13.805 | 24.638 | 5.918 | 0.322 | 122.062 | 671.388 | 2.779 |
+| leanVM | `7a66352` | 43.645 | 8.100 | 89.281 | 6.255 | 25.442 | 22.651 | 5.971 | 0.490 | 201.837 | 1055.234 | 2.672 |
+| leanVM | Tier 1 | 5.885 | 7.896 | 65.687 | 6.611 | 28.515 | 24.159 | 6.189 | 0.513 | 145.454 | 820.348 | 2.798 |
+| leanVM | Tier 2 | 7.134 | 9.941 | 64.821 | 5.627 | 24.356 | 21.076 | 4.822 | 0.483 | 138.259 | 849.483 | 2.818 |
+| leanVM | Tier 3 | 5.999 | 5.739 | 60.174 | 5.468 | 13.805 | 24.638 | 5.918 | 0.322 | 122.062 | 671.388 | 2.779 |
 
 SP1 strict recomputes the fixed commitment. Shared-fixed checks and
 reuses the registration handle. Both modes emitted identical files
@@ -449,8 +451,8 @@ bridge and guest opening nonces.
 | ZisK | Tier 3 | 2181813, 309988, 3553 | 7445449, 162839 | 999350, 2043215 |
 | SP1 v2 | Through Tier 2 | 33611108, 2809458, 296758 | 8426300, 2408702 | 948054, 603672 |
 | SP1 v2 | Tier 3 | 632252, 63342, 73706 | 522465, 8168608 | 7838506, 1437769 |
-| leanVM Case A | Through Tier 2 | 46961697, 13617459, 698842 | 27072833, 162490 | 1748125, 1202237 |
-| leanVM Case A | Tier 3 | 1649450, 297112, 29388 | 17614576, 1112915 | 2295573, 2312804 |
+| leanVM | Through Tier 2 | 46961697, 13617459, 698842 | 27072833, 162490 | 1748125, 1202237 |
+| leanVM | Tier 3 | 1649450, 297112, 29388 | 17614576, 1112915 | 2295573, 2312804 |
 | Production | Through Tier 2 | 8081208, 2045089, 1151872 | 12134676, 3869134 | 508646, 1561535 |
 | Production | Tier 3 | 112581, 323677, 47916 | 8708143, 1967991 | 436170, 1766729 |
 | Counter | Through Tier 2 | – | 4051379, 2429196 | 4076096, 2126982 |

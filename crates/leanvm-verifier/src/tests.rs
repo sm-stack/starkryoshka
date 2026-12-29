@@ -81,7 +81,7 @@ fn merkle_rejects_a_leaf_with_a_nonzero_left_out_word() {
     assert_eq!(open(1), Err(VerifierError::MerkleRootMismatch));
 }
 
-/// The first version of the Case A patch hashed any pair with a noncanonical digest to `[0xff; 32]`, which is
+/// The first version of the leanVM patch hashed any pair with a noncanonical digest to `[0xff; 32]`, which is
 /// noncanonical as well. With that root, one such sibling opened any row. Neither digest is accepted here.
 #[test]
 fn noncanonical_digests_are_rejected() {

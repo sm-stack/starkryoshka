@@ -1,4 +1,4 @@
-//! The real Case A proof of the real guest, accepted as exported and rejected after any change.
+//! The real leanVM proof of the real guest, accepted as exported and rejected after any change.
 #![cfg(feature = "test-vectors")]
 #![allow(
     clippy::unwrap_used,
