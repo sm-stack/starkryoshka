@@ -2,6 +2,8 @@
 extern crate std;
 
 #[cfg(feature = "prover")]
+mod leanpcs;
+#[cfg(feature = "prover")]
 mod track2;
 
 use crate::{PRODUCTION, Replay, claims, layout, reduce, select, vmless::verify};
@@ -118,6 +120,7 @@ fn all_routes() -> Result<(), crate::Error> {
     fixture!("production");
     fixture!("counter");
     fixture!("leanvm");
+    fixture!("leanpcs");
     Ok(())
 }
 
@@ -142,21 +145,29 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
             hex!("03926feb4c14e67200a63078607d6db504f88904c860f6166598bb51e4b384b4"),
             hex!("d02b2f9aaa67b6506812b06242c39ed6bcf53a7b180f928164849dfb679054dd"),
         ],
+        &[
+            hex!("934d36e91da5ac8a92a152908ab6097e55d960119f28d36506135b265ce50925"),
+            hex!("ec450dcc9e6e5c386099c6ab8a93e9feeeaf3f28b68c00924606afcb57d4aed0"),
+            hex!("d02b2f9aaa67b6506812b06242c39ed6bcf53a7b180f928164849dfb679054dd"),
+        ],
     ];
     let keys = [
         hex!("0000000000000001000000000000000200000000000000030000000000000004"),
         [7; 32],
         hex!("82c1c2270d10ead689fe83d3537ac551e9a15b074882fd03b458ccba5cb2df96"),
+        hex!("92c0fda475ba04ed7a2fc012dff5d93468730e92807964243a3e296dd7bc58e9"),
     ];
     let statements = [
         include_bytes!("../fixtures/production.statement"),
         include_bytes!("../fixtures/counter.statement"),
         include_bytes!("../fixtures/leanvm.statement"),
+        include_bytes!("../fixtures/leanpcs.statement"),
     ];
     let proofs: &[&[u8]] = &[
         include_bytes!("../fixtures/vmless/production.bin"),
         include_bytes!("../fixtures/vmless/counter.bin"),
         include_bytes!("../fixtures/vmless/leanvm.bin"),
+        include_bytes!("../fixtures/vmless/leanpcs.bin"),
     ];
     let id = ZkVmId::LeanVm;
     let mut registry = Registry::new();
@@ -176,7 +187,7 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
     }
     for (i, (raw, proof)) in statements.iter().zip(proofs).enumerate() {
         for (j, vk) in keys.iter().enumerate() {
-            for chain in 0..3u32 {
+            for chain in (0u32..).take(programs.len()) {
                 let public = PublicInputs {
                     zkvm_id: id,
                     program_vkey: registry.key_of(id, chain, vk).ok_or(Error::Relation)?,

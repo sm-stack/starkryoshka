@@ -4,9 +4,8 @@ use starkryoshka_stage_b_core_pcs::{MAX_BYTES, vmless::verify};
 use std::{env, fs::File, io::Read};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const ROUTES: [&str; 5] = ["production", "counter", "leanvm", "zisk", "sp1"];
-const USAGE: &str =
-    "usage: starkryoshka verify all | verify <production|counter|leanvm|zisk|sp1> [proof.bin]";
+const ROUTES: [&str; 6] = ["production", "counter", "leanvm", "zisk", "sp1", "leanpcs"];
+const USAGE: &str = "usage: starkryoshka verify all | verify <production|counter|leanvm|zisk|sp1|leanpcs> [proof.bin]";
 
 fn registered(zkvm_id: ZkVmId, json: &str) -> Result<PublicInputs> {
     let route: serde_json::Value = serde_json::from_str(json)?;
@@ -56,6 +55,7 @@ fn fixture(name: &str) -> Result<(PublicInputs, &'static [u8])> {
         "production" => core_route!("production"),
         "counter" => core_route!("counter"),
         "leanvm" => core_route!("leanvm"),
+        "leanpcs" => core_route!("leanpcs"),
         "zisk" => (
             registered(
                 ZkVmId::Zisk,
@@ -116,6 +116,7 @@ fn replay_pinned_statements() -> Result<()> {
     run(&["verify".into(), "all".into()])?;
     assert!(replay("counter", Some(fixture("production")?.1)).is_err());
     assert!(replay("leanvm", Some(&[])).is_err());
+    assert!(replay("leanpcs", Some(fixture("leanvm")?.1)).is_err());
     assert!(run(&["verify".into(), "all".into(), "proof".into()]).is_err());
     Ok(())
 }

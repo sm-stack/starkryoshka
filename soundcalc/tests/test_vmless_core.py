@@ -22,7 +22,7 @@ def test_fixed_layout():
     assert (fixed.MERKLE, fixed.OUTER_TRANSCRIPT, fixed.CONSTRAINTS) == (498, 175, 200)
     assert (fixed.PUBLIC, fixed.CLOSING_BYTES, fixed.MAX_PROOF) == (5008, 336, 39424)
     fixtures = Path(__file__).resolve().parents[2] / "crates/stage-b-core-pcs/fixtures/vmless"
-    for name in ("production", "counter", "leanvm"):
+    for name in ("production", "counter", "leanvm", "leanpcs"):
         assert 0 < (fixtures / f"{name}.bin").stat().st_size <= fixed.MAX_PROOF
 
 
@@ -81,9 +81,16 @@ def test_release_measurements():
         layers["wrapper"] = sum(layers.values())
         assert report["interactive_bits"][name] == {k: round(-log2(x), 9) for k, x in layers.items()}
     rows = list(fixed.wire_costs())
-    assert len(rows) == 5
+    assert len(rows) == 6
+    # The frozen Stage B manifest predates membership and has no cold
+    # receipt for the n25 guest. Check the supplemental replay separately.
+    fixtures = Path(__file__).resolve().parents[2] / "crates/stage-b-core-pcs/fixtures"
+    replay = json.loads((fixtures / "osaka.json").read_text())
     for name, proof, calldata, intrinsic, floor in rows:
-        measured = report["cold_osaka"][name]
+        measured = replay[name]
+        for key, value in report["cold_osaka"].get(name, {}).items():
+            if value is not None:
+                assert measured[key] == value
         assert (proof, calldata, intrinsic) == (
             measured["proof"], measured["calldata"], measured["intrinsic"]
         )

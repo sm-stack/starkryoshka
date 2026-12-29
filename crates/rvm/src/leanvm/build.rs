@@ -16,7 +16,7 @@ use starkryoshka_leanvm_verifier::{
 };
 use starkryoshka_transcript::poseidon2::Digest;
 pub(crate) mod hashes;
-pub(super) mod prover;
+pub(crate) mod prover;
 
 pub(super) const HEIGHT: usize = 1 << (super::N25.log_degree - 6);
 

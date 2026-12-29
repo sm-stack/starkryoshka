@@ -26,7 +26,7 @@ pub(crate) mod build;
 #[cfg(feature = "leanvm")]
 pub use build::Execution;
 #[cfg(all(feature = "leanvm", feature = "test-vectors", test))]
-mod tests;
+pub(crate) mod tests;
 
 /// Registered leanVM shape. The key additionally binds the bytecode,
 /// guest IV, fixed table and outer commitment schedule.
@@ -51,8 +51,8 @@ const THETA: usize = 53;
 const ROTATE: usize = 54;
 const CHI: usize = 55;
 const SUB: usize = 56;
-const CANON: usize = 57;
-const WORK: usize = 58;
+pub(crate) const CANON: usize = 57;
+pub(crate) const WORK: usize = 58;
 const PACK: usize = 59;
 const ADD: usize = 60;
 const ROUTE: usize = 61;

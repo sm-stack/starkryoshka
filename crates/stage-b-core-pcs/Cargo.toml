@@ -29,7 +29,7 @@ starkryoshka-transcript.workspace = true
 [dev-dependencies]
 hex-literal.workspace = true
 hex = "0.4"
-starkryoshka-rvm = { workspace = true, features = ["test-vectors"] }
+starkryoshka-rvm = { workspace = true, features = ["test-vectors", "leanpcs"] }
 
 [lints]
 workspace = true

@@ -40,7 +40,7 @@ fn pairs<const N: usize>(mut write: impl FnMut(usize, Ef), terms: [(Ef, Ef); N])
     }
     Ok(sum)
 }
-pub(in crate::leanvm) fn row(table: &[Fp], r: usize) -> [Ef; 84] {
+pub(crate) fn row(table: &[Fp], r: usize) -> [Ef; 84] {
     core::array::from_fn(|i| {
         if i >= 64 && r + 1 == table.len() / 64 {
             Ef::ZERO

@@ -55,3 +55,18 @@ def test_upstream(n):
     assert pcs.unique_miss(1) == Fraction(3, 4)
     assert all(v <= Fraction(1, 1 << 156) for k, v in terms.items() if k.startswith("queries"))
     assert max(pcs.upstream_messages(n).values()) <= Fraction(1, 1 << 160)
+
+
+@pytest.mark.parametrize("rate,profile", [(pcs.RATE16, pcs.track2.N25), (pcs.RATE4, pcs.track2.N26)])
+def test_registered_membership_profile(rate, profile):
+    # Tie the per-rate budgets to the deployed AIR selector and common tail.
+    source = (Path(__file__).resolve().parents[2] / "crates/rvm/src/leanpcs.rs").read_text()
+    assert f"RateProfile::Rate{1 << rate} => N{profile.log_degree}," in source
+    tail = pcs.vmless_core.compose()
+    for log_rows in (18, 22):
+        wrapper, inner, total = pcs.compose(rate, log_rows)
+        assert wrapper == pcs.dedicated(profile) + sum(
+            value for name, value in tail.items() if not name.startswith("leanVM")
+        )
+        assert inner > sum(sum(pcs.opening_terms(log_rows + k, rate).values()) for k in (4, 2, 6))
+        assert total <= Fraction(1, 1 << 129)

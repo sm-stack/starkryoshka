@@ -149,7 +149,9 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
     Ok(())
 }
 
-fn relation(exec: &Execution) -> Result<Relation, crate::RvmError> {
+pub(crate) fn relation<T: build::Program>(
+    exec: &build::Binary<T>,
+) -> Result<Relation, crate::RvmError> {
     use crate::air::Native;
     use crate::proof::late::{Early, Lookup, Point, Prover};
     let challenge = |i: u64| Ef([i, 5 * i + 2, 17 * i + 1].map(Fp::from_u64));

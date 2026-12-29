@@ -1,7 +1,7 @@
 # Starkryoshka
 
 Starkryoshka wraps a registered proof in a hash-based STARK that one
-Ethereum verifier can check. Five routes share a fixed n19 core and an
+Ethereum verifier can check. Six routes share a fixed n19 core and an
 n17 Stage B opening. The deployed path uses Poseidon2 and Keccak-256.
 There is no trusted setup.
 
@@ -9,8 +9,15 @@ The `leanvm` route verifies leanVM `521e2b2` proofs with the
 [`poseidon2-outer` patch](patches/README.md), which switches the outer
 Merkle tree and Fiat-Shamir sponge to Poseidon2 and keeps in-VM Keccak-256 intact.
 
-The three dedicated wrappers exceed 129 interactive bits under the
-zero-conjecture bounds. They use 4× WHIR in two dual sessions, a
+The `leanpcs` route verifies a masked membership-v5g proof under the same VM ID 3.
+The application uses SHAKE256-320 for its leaf, path and message. Poseidon2
+binds the W, index and T openings. The pinned client uses log_rows 18 and
+a depth-zero tree. A depth-32 deployment requires its own trusted index,
+fixed commitment and program chain. The public hash is the first 32 bytes
+of the 40-byte message. All five words enter the reduction and transcript.
+
+The four dedicated wrappers exceed 129 interactive bits under the
+zero-conjecture bounds. They use two dual WHIR sessions, a
 65,536-row bridge at 16×, and a common n20, n19 and n17 tail.
 The n20 schedule uses 30, 24 and 21 queries with 20, 18 and 16 work
 bits. Single-permutation base leaves and direct zero wiring let the
@@ -27,6 +34,8 @@ describes the AIRs, registry and L1 call sequence.
 | ZisK | 135.228060208 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.111636673 |
 | SP1 v2 | 134.003948727 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.084117028 |
 | leanVM (Poseidon2 outer) | 134.947005009 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.107171051 |
+| leanPCS (1/16) | 135.222570440 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.111557397 |
+| leanPCS (1/4) | 134.003948632 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.084117025 |
 
 These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
@@ -36,9 +45,19 @@ the guest bytecode opening. Lean composes the pinned rational fractions.
 Python tests verify that they match soundcalc. These bounds exclude
 upstream execution security and a concrete quantum Fiat–Shamir reduction.
 
+The membership AIR uses N25 at rate 1/16 and N26 at rate 1/4. The
+production verifier for log_rows 22 materializes 424,975 and 554,297 rows
+respectively. Including the PIOP and all three openings gives 129.022198488
+and 129.023133022 interactive bits in soundcalc. The pinned 1/16 client uses 358,790. The ignored
+`real_membership_client` test generates a fresh masked client with OS
+entropy. The ignored `generate_leanpcs_chain` test reproves all five
+stages from the checked-in client and compares every proof byte.
+Set `LEANPCS_OUTPUT` to a scratch directory with a `vmless` subdirectory
+to save regenerated files. Replacing the client changes downstream proofs.
+
 ## Cold Osaka replay
 
-The new leanVM fixture needs a replay with the pinned runtimes. Its proof and calldata sizes are measured directly from the fixture.
+The [six-route replay](crates/stage-b-core-pcs/fixtures/osaka.json) uses the pinned runtimes.
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.
@@ -47,12 +66,13 @@ and calldata. Deployment and registration are excluded.
 |---|---:|---:|---:|---:|---:|---:|
 | Production | 3 | 1 | 38,592 | 38,788 | 3,941,856 | 4,578,940 |
 | Counter | 3 | 2 | 38,976 | 39,172 | 3,941,045 | 4,584,645 |
-| leanVM (Poseidon2 outer) | 3 | 0 | 38,976 | 39,172 | Pending | Pending |
+| leanVM (Poseidon2 outer) | 3 | 0 | 38,976 | 39,172 | 3,924,324 | 4,568,464 |
+| leanPCS membership (1/16) | 3 | 3 | 38,336 | 38,532 | 3,932,159 | 4,566,299 |
 | ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
 | SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
 
 Production and Counter are generic machine fixtures. Dedicated routes
-start with a real aggregate, Poseidon2 leaf or shrink proof. Indices
+start with a real aggregate, membership proof, Poseidon2 leaf or shrink proof. Indices
 depend on registration order. Changing a zero index to one changes the
 calldata charge by 12 gas.
 
@@ -60,7 +80,7 @@ Counter has the smallest margin at 15,355 gas. The largest proof in
 this replay is 39,072 bytes. The largest pinned runtime is 23,204 bytes.
 The wire ceiling from independent outer multiproofs is 39,424 bytes.
 The verifier rejects
-lengths at or above 40,000 bytes. The five-route replay fails on any
+lengths at or above 40,000 bytes. The six-route replay fails on any
 receipt at or above 4,600,000 gas.
 
 ## Quick start
@@ -91,8 +111,8 @@ run_checked target/release/starkryoshka verify leanvm
 run_checked target/release/starkryoshka verify zisk crates/zisk-verifier/fixtures/zisk.bin
 ```
 
-The CLI embeds the five pinned statements and reference proofs.
-`verify <production|counter|leanvm|zisk|sp1> [proof.bin]` accepts an
+The CLI embeds the six pinned statements and reference proofs.
+`verify <production|counter|leanvm|zisk|sp1|leanpcs> [proof.bin]` accepts an
 optional replacement proof against that route's pinned statement.
 The CLI exits unsuccessfully on a bad proof or an unknown route.
 For an application-supplied statement use the Rust library entry point
@@ -102,7 +122,7 @@ For an application-supplied statement use the Rust library entry point
 
 | Target | Checks |
 |---|---|
-| `make verifier` | Isolated CLI build, five fixture replays and verifier dependency checks |
+| `make verifier` | Isolated CLI build, six fixture replays and verifier dependency checks |
 | `make check` | Verifier checks, formatting, release Clippy, library builds without default features, frozen sources, PIL and Poseidon2 constants |
 | `make test` | Release workspace tests with all features and soundcalc pytest |
 | `make ci` | Both targets plus the twelve Lean theorem checks |
@@ -128,7 +148,8 @@ Osaka uses the optimized Tarn outputs from the release build below.
 With a matching prebuilt archive, run
 `run_checked "$py" scripts/vmless.py restore /path/to/archive.zip`
 first. The replay also looks for `.context/tmp/stage-b-vmless-osaka.zip`
-when the build outputs are absent. Previous releases have different
+when the build outputs are absent. Set `TARN_OSAKA_ARCHIVE` to select a
+different prebuilt archive for the scratch deployment. Previous releases have different
 runtime pins. Generated deployment files stay in scratch. Read `.context/tmp/track-osaka.json` for the
 receipt breakdown. The replay checks registered keys, modified public
 hashes, changed proofs and cross-ID substitutions.

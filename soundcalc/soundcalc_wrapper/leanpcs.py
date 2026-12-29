@@ -124,13 +124,16 @@ def dedicated(profile):
     )
 
 
-def compose(b):
+def compose(b, log_rows=22):
+    """Use the production PIOP bound for both production and replay."""
+    if log_rows not in (18, 22):
+        raise ValueError("unqualified membership dimensions")
     profile = {RATE16: track2.N25, RATE4: track2.N26}[b]
     fixed = sum(v for k, v in vmless_core.compose().items() if not k.startswith("leanVM"))
     wrapper = fixed + dedicated(profile)
     # Two readings of W at alpha, two each of W and T at s, t, r.
     piop = Fraction(2*(3*(1 << 24)+4) + 4*((1 << 25)+2+1), E)
-    inner = piop + sum(sum(opening_terms(n, b).values()) for n in (24, 26, 28))
+    inner = piop + sum(sum(opening_terms(n, b).values()) for n in (log_rows+4, log_rows+2, log_rows+6))
     return wrapper, inner, wrapper + inner
 
 

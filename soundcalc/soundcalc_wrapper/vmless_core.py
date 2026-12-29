@@ -154,6 +154,8 @@ def wire_costs():
             if len(raw) != 65 or raw[0] != 3:
                 raise ValueError("invalid statement")
             yield name, 3, i, registry[key], raw[33:], base / "vmless"
+        info = json.loads((base / "leanpcs.json").read_text())
+        yield "leanpcs", 3, 3, info["vk"], bytes.fromhex(info["pvh"][2:]), base / "vmless"
 
     def word(x):
         return x.to_bytes(32, "big")

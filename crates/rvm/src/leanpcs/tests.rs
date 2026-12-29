@@ -175,3 +175,188 @@ fn real_membership_client() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn leanpcs_bridge_layout() -> Result<()> {
+    use crate::{
+        Policy,
+        layout::{MAX_CELLS, PORTS},
+        proof::late::Key,
+        recursion::{complete, late::bridge},
+    };
+    use starkryoshka_adapter_common::PublicInputs;
+    let key = Key {
+        iv: [0; 32],
+        bytecode: [Fp::TWO; 4],
+        fixed: ([Fp::ONE; 4], Fp::ONE),
+    };
+    for profile in [RateProfile::Rate16, RateProfile::Rate4] {
+        let air = LeanPcsMembership(profile);
+        let public = PublicInputs {
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(&air)?,
+            public_values_hash: [0; 32],
+        };
+        let (_, circuit) = bridge(&air, &key, public, None)?;
+        let policy = Policy::BRIDGE_N22;
+        let layout = circuit.required_layout(policy.row_log());
+        let dimensions = (layout.used_rows(), layout.memory * PORTS);
+        std::println!("{profile:?} bridge {dimensions:?}");
+        assert!(dimensions.0 <= 65_536 && dimensions.1 <= MAX_CELLS);
+        let expected = match profile {
+            RateProfile::Rate16 => (36_132, 21_584),
+            RateProfile::Rate4 => (47_279, 24_000),
+        };
+        assert_eq!(dimensions, expected);
+        assert_eq!(complete(policy, circuit)?.layout, layout);
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+fn leanpcs_rejects_mutations() -> Result<()> {
+    let (vk, public, proof) = fixture::client()?;
+    let original = claims(&vk, &public, &proof.stream).map_err(|_| RvmError::Statement)?;
+    for (claim, opening) in original.iter().zip(&proof.openings) {
+        let mut bad = claim.clone();
+        bad.value += E::ONE;
+        assert!(pcs::verify(&bad, opening).is_err());
+        bad = claim.clone();
+        bad.point[0] += E::ONE;
+        assert!(pcs::verify(&bad, opening).is_err());
+        bad = claim.clone();
+        bad.root[0] += Fp::ONE;
+        assert!(pcs::verify(&bad, opening).is_err());
+    }
+    let mut wrong = vk;
+    wrong.root[0] += Fp::ONE;
+    assert!(Execution::new(&wrong, &public, &proof).is_err());
+    for i in [0, 32, 64, 88, 112, 136, 160] {
+        let mut changed = proof.clone();
+        changed.stream[i] ^= 1;
+        assert!(Execution::new(&vk, &public, &changed).is_err());
+    }
+    for i in [0, 31, 39] {
+        let mut changed = public;
+        changed.msg[i] ^= 1;
+        assert!(Execution::new(&vk, &changed, &proof).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+#[cfg_attr(debug_assertions, ignore = "full registered wiring commitment")]
+fn leanpcs_wiring() -> Result<()> {
+    use starkryoshka_transcript::poseidon2::encode;
+    let (vk, public, proof) = fixture::client()?;
+    let mut exec = Execution::new(&vk, &public, &proof)?;
+    let [fixed, _] = exec.base()?.columns;
+    exec.w = witness::generate_leanpcs(true, || {
+        starkryoshka_membership::verify(&vk, &public, &proof).map_err(|_| pcs::PcsError::WhirShape)
+    })
+    .map_err(|_| RvmError::Relation)?;
+    let [synthetic, _] = exec.base()?.columns;
+    assert!(fixed == synthetic, "synthetic witness changed fixed wiring");
+    drop(fixed);
+    let key = exec.key(crate::proof::late::fixed_commitment(
+        &exec.air(),
+        &synthetic,
+    )?);
+    let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/leanpcs.key");
+    assert_eq!(encode(key.fixed.0), registered[..32]);
+    assert_eq!(key.fixed.1.to_be_bytes(), registered[32..40]);
+    assert_eq!(key.vk(&exec.air())?, registered[40..72]);
+    assert_eq!(exec.pvh, registered[72..]);
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+#[cfg_attr(debug_assertions, ignore = "materialize both late tables in release")]
+fn leanpcs_committed_mutations() -> Result<()> {
+    use crate::{
+        air::Native,
+        leanvm::{CANON, PUBLIC, WORK, build::prover::row, tests::relation},
+    };
+    use starkryoshka_field::Ef;
+    use witness::Input;
+    let exec = fixture::execution()?;
+    let air = exec.air();
+    let mut rel = relation(&exec)?;
+    let base = exec.base()?;
+    let one = exec.first(&base, &rel.point)?;
+    let two = exec.second(&base, &rel.point, &one, &rel.bus)?;
+    let read = |r| {
+        [
+            base.columns[0].as_ref(),
+            base.columns[1].as_ref(),
+            &one,
+            &two,
+        ]
+        .map(|t| row(t, r))
+    };
+    let check = |r| {
+        let mut open = read(r);
+        assert_eq!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        open[1][0] = Ef::ONE - open[1][0];
+        assert_ne!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+    };
+    // Bypass admission. Flip a bit of every claim, stream scalar and
+    // public source after commitment, retaining all late columns.
+    let mut r = 0;
+    for cell in exec.w.cells.iter().take_while(|c| c.carries.is_none()) {
+        if matches!(
+            cell.input,
+            Some(Input::Claim | Input::Scalar | Input::Public)
+        ) {
+            check(r);
+        }
+        r += cell.width;
+    }
+    let height = one.len() / 64;
+    let find = |op: usize| {
+        base.columns[0][op * height..][..base.rows]
+            .iter()
+            .position(|&v| v == Fp::ONE)
+            .ok_or(RvmError::Statement)
+    };
+    check(find(CANON)?);
+    check(find(WORK)?);
+    let open = read(find(PUBLIC)?);
+    assert_eq!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+    rel.public[5] += Ef::ONE;
+    assert_ne!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+    Ok(())
+}
+
+#[test]
+#[ignore = "depth 32 client commitment needs a large-memory release host"]
+fn full_membership_n25() -> Result<()> {
+    use crate::proof::late;
+    use starkryoshka_adapter_common::PublicInputs;
+    use starkryoshka_membership::{Index, prove, statement::Secret};
+    let secret = Secret {
+        x: [3; 32],
+        siblings: vec![[4; 40]; 32],
+        directions: 9,
+    };
+    let public = secret.statement();
+    let index = Index::<Poseidon2<false>>::new(22, 32).map_err(|_| RvmError::Statement)?;
+    let proof = prove(&index, &public, &secret).map_err(|_| RvmError::Relation)?;
+    let exec = Execution::new(&index.verifying_key(), &public, &proof)?;
+    drop(index);
+    let air = exec.air();
+    let base = exec.base()?;
+    assert_eq!(base.rows, 424_975);
+    let fixed = late::FixedCommitment::new(&air, base.columns[0].clone())?;
+    let key = exec.key(fixed.commitment());
+    let public = PublicInputs {
+        zkvm_id: air.zkvm_id(),
+        program_vkey: key.vk(&air)?,
+        public_values_hash: exec.pvh,
+    };
+    let bytes = late::prove_prepared(&air, &key, public, &exec, Some(&fixed), (base, None))?;
+    late::verify(&air, &key, public, &bytes)
+}

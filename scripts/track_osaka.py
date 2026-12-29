@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -41,7 +42,7 @@ def stage(root):
     vm.OPENING = pkg / "opening"
     vm.PARTS = [(pkg, "StageBVmless"), (vm.OPENING, "VmlessOpening")]
     if not all((p / ".tarn/out/bundle.json").exists() for p, _ in vm.PARTS):
-        vm.restore(vm.TMP / "stage-b-vmless-osaka.zip")
+        vm.restore(Path(os.environ.get("TARN_OSAKA_ARCHIVE", vm.TMP / "stage-b-vmless-osaka.zip")))
     contracts = vm.checked_deployment()
     subprocess.run(["forge", "test", "-j", "1", "-vv"], cwd=pkg, check=True)
     return contracts
@@ -129,27 +130,30 @@ def measure(node, contracts, routes):
     registry = install(node, contracts)
     headers = {}
     receipts = {}
-    for vm_id, programs, key, _, v, _ in routes:
-        tx(node, ADD + word(vm_id) + word(64) + word(3) + programs, registry, word(0))
-        header = word(vm_id) + word(0) + key
+    for name, (vm_id, programs, key, _, v, _) in routes.items():
+        # Preserve the existing deployment order within ID 3.
+        if name == "leanpcs":
+            generic_routes(node, registry, receipts)
+        index = 3 if name == "leanpcs" else 0
+        tx(node, ADD + word(vm_id) + word(64) + word(3) + programs, registry, word(index))
+        header = word(vm_id) + word(index) + key
         tx(node, REGISTER + header, registry, v)
-        headers[vm_id] = header
-    for vm_id, _, _, digest, _, proof in routes:
-        header = headers[vm_id]
-        receipts[vm_id] = receipt(node, registry, header, digest, proof)
-        print(vm_id, receipts[vm_id], flush=True)
+        headers[name] = header
+    for name, (_, _, _, digest, _, proof) in routes.items():
+        header = headers[name]
+        receipts[name] = receipt(node, registry, header, digest, proof)
+        print(name, receipts[name], flush=True)
         tx(node, REGISTER + flip(header), registry)
         reject(node, registry, call(flip(header), digest, proof))
         reject(node, registry, call(header, flip(digest), proof))
         for i in (0, 5040, len(proof)//2, -1):
             reject(node, registry, call(header, digest, flip(proof, i)))
         for other, foreign in headers.items():
-            if other != vm_id:
+            if other != name:
                 reject(node, registry, call(foreign, digest, proof))
-    generic_routes(node, registry, receipts)
     # Hold program key, hash and proof fixed and change only the VM ID.
     # These extra local entries are negative controls, never proof fixtures.
-    for vm_id, programs, key, digest, v, proof in routes:
+    for vm_id, programs, key, digest, v, proof in routes.values():
         for other in {0, 1, 3} - {vm_id}:
             index = node.rpc("eth_call", {"to": registry, "data": "0x" + (
                 keccak(b"chainCount(uint8)")[:4] + word(other)).hex()}, "latest")
@@ -167,11 +171,12 @@ if __name__ == "__main__":
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else vm.ROOT / "crates/zisk-verifier/fixtures"
     sp1 = Path(sys.argv[2]) if len(sys.argv) > 2 else vm.ROOT / "crates/sp1-verifier/fixtures"
     leanvm = Path(sys.argv[3]) if len(sys.argv) > 3 else vm.PROOFS
-    cases = [
-        route(3, vm.BASE / "leanvm.json", (leanvm / "leanvm.bin").read_bytes()),
-        route(0, folder / "zisk.json", (folder / "zisk.bin").read_bytes()),
-        route(1, sp1 / "sp1.json", (sp1 / "sp1.bin").read_bytes()),
-    ]
+    cases = {
+        "leanvm": route(3, vm.BASE / "leanvm.json", (leanvm / "leanvm.bin").read_bytes()),
+        "zisk": route(0, folder / "zisk.json", (folder / "zisk.bin").read_bytes()),
+        "sp1": route(1, sp1 / "sp1.json", (sp1 / "sp1.bin").read_bytes()),
+        "leanpcs": route(3, vm.BASE / "leanpcs.json", (vm.PROOFS / "leanpcs.bin").read_bytes()),
+    }
     with TemporaryDirectory(dir=vm.TMP) as work:
         built = stage(Path(work))
         with vm.osaka() as anvil:
