@@ -124,26 +124,52 @@ impl w::Accelerator for CpuMock {
         };
         Ok(Some(Arc::new(tree)))
     }
-    fn fold(&self, t: &[Ef], x: Ef) -> std::result::Result<Option<Vec<Ef>>, whir::Error> {
+    fn dense(
+        &self,
+        t: &[Ef],
+        w: &[Ef],
+        _: usize,
+    ) -> std::result::Result<Option<Box<dyn w::Dense>>, whir::Error> {
+        Ok(Some(Box::new(Products(t.to_vec(), w.to_vec()))))
+    }
+}
+
+struct Products(Vec<Ef>, Vec<Ef>);
+impl w::Dense for Products {
+    fn fold(&mut self, x: Ef) -> std::result::Result<(), whir::Error> {
         CALLS[4].fetch_add(1, Relaxed);
-        Ok(Some(
-            t.as_chunks::<2>()
+        for t in [&mut self.0, &mut self.1] {
+            *t = t
+                .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|v| v[0] + (v[1] - v[0]) * x)
-                .collect(),
-        ))
+                .collect();
+        }
+        Ok(())
     }
-    fn messages(&self, t: &[Ef], w: &[Ef]) -> std::result::Result<Option<[Ef; 2]>, whir::Error> {
+    fn messages(&mut self) -> std::result::Result<[Ef; 2], whir::Error> {
         CALLS[5].fetch_add(1, Relaxed);
-        Ok(Some([Ef::ZERO, Ef::from_u64(2)].map(|x| {
-            t.as_chunks::<2>()
+        Ok([Ef::ZERO, Ef::from_u64(2)].map(|x| {
+            self.0
+                .as_chunks::<2>()
                 .0
                 .iter()
-                .zip(w.as_chunks::<2>().0.iter())
+                .zip(self.1.as_chunks::<2>().0.iter())
                 .map(|(a, b)| (a[0] + (a[1] - a[0]) * x) * (b[0] + (b[1] - b[0]) * x))
                 .sum()
-        })))
+        }))
+    }
+    fn read(
+        self: Box<Self>,
+        t: Option<&mut [Ef]>,
+        w: &mut [Ef],
+    ) -> std::result::Result<(), whir::Error> {
+        if let Some(t) = t {
+            t.copy_from_slice(&self.0);
+        }
+        w.copy_from_slice(&self.1);
+        Ok(())
     }
 }
 struct Binary(MerkleTree<K>);
@@ -273,6 +299,8 @@ fn registered_prover_matches_unregistered_bytes() -> Result<()> {
 fn cuda_resident_openings() -> Result<()> {
     use w::Accelerator;
     crate::install()?;
+    crate::rows::tests::device()?;
+    crate::guest_tests::compare();
     let device = w::ACCELERATOR.get().unwrap();
     let ids = [0, 1, 3, 4, 9, 511, 4096, 16383];
     for a in [10, 12, 14, 16] {
@@ -292,9 +320,20 @@ fn cuda_resident_openings() -> Result<()> {
             assert_eq!(cpu.open(&ids)?, gpu.open(&ids)?);
         }
         if a > 12 {
-            let coin = ext[43];
-            assert_eq!(CpuMock.fold(&ext, coin)?, device.fold(&ext, coin)?);
-            assert_eq!(CpuMock.messages(&ext, &ext)?, device.messages(&ext, &ext)?);
+            let mut cpu = CpuMock.dense(&ext, &ext, 4)?.unwrap();
+            let mut gpu = device.dense(&ext, &ext, 4)?.unwrap();
+            for &x in &ext[43..47] {
+                assert_eq!(cpu.messages()?, gpu.messages()?);
+                cpu.fold(x)?;
+                gpu.fold(x)?;
+            }
+            let read = |pair: Box<dyn w::Dense>| -> Result<_> {
+                let mut x = vec![Ef::ZERO; ext.len() / 16];
+                let mut y = x.clone();
+                pair.read(Some(&mut x), &mut y)?;
+                Ok((x, y))
+            };
+            assert_eq!(read(cpu)?, read(gpu)?);
         }
     }
     let grinder = GRINDER.get().unwrap();

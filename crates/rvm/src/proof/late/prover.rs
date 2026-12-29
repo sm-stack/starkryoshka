@@ -6,6 +6,7 @@ use super::{
     bind_quotient, continuation, encode, finish, horner, main_coins, second_bus, sumcheck_round,
 };
 use crate::{
+    accelerator::{self, Job},
     air::Native,
     layout::COLS,
     poly::{eq_table, interpolate},
@@ -195,6 +196,22 @@ fn sample_block(
     sums
 }
 
+fn fold_rows(cache: &[Openings], coin: Ef) -> Vec<Openings> {
+    (0..cache.len() / 2)
+        .into_par_iter()
+        .with_min_len(8)
+        .map(|i| {
+            let mut left = cache[2 * i];
+            let mut step = cache[2 * i + 1];
+            difference(&left, &mut step);
+            for (x, &delta) in left.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
+                *x += coin * delta;
+            }
+            left
+        })
+        .collect()
+}
+
 fn zerocheck(
     t: &mut StageATranscript,
     out: &mut Vec<u8>,
@@ -210,6 +227,9 @@ fn zerocheck(
     let mut point = Vec::with_capacity(height);
     let mut claim = Ef::ZERO;
     let mut cache = Vec::<Openings>::new();
+    let mut device = accelerator::start(1 << height, |a| {
+        a.start(Job::Late(air.shape().as_ref(), relation, tables))
+    })?;
     for (j, &rho) in target.iter().enumerate() {
         #[cfg(test)]
         if height == 20 {
@@ -217,12 +237,12 @@ fn zerocheck(
             std::println!("n26 zerocheck round {}", j + 1);
         }
         let eq = eq_table(&target[j + 1..]);
-        let folds = if j <= LAZY {
+        let folds = if device.is_none() && cache.is_empty() {
             eq_table(&point)
         } else {
             Vec::new()
         };
-        if j == LAZY {
+        if device.is_none() && cache.is_empty() && j == LAZY {
             // Reuse this gather for the fold. The 504 MiB cache shrinks
             // by half after each challenge.
             cache = vec![EMPTY; 2 * eq.len()];
@@ -237,24 +257,27 @@ fn zerocheck(
             usize::from(rho != Ef::ZERO)
         };
         let zero = || [Ef::ZERO; DEGREE + 1];
-        let mut values = eq
-            .par_chunks(BLOCK / 2)
-            .enumerate()
-            .map_init(
-                || vec![EMPTY; BLOCK],
-                |buf, (block, weights)| {
-                    let start = block * BLOCK;
-                    let count = weights.len() * 2;
-                    let rows = if j < LAZY {
-                        gather(tables, start, &folds, &mut buf[..count]);
-                        &buf[..count]
-                    } else {
-                        &cache[start..start + count]
-                    };
-                    sample_block(air, relation, rows, weights, omit)
-                },
-            )
-            .reduce(zero, |a, b| core::array::from_fn(|i| a[i] + b[i]));
+        let mut values = if let Some(d) = &mut device {
+            d.samples(&eq, if j == 0 { 3 } else { 1 << omit })?
+        } else {
+            eq.par_chunks(BLOCK / 2)
+                .enumerate()
+                .map_init(
+                    || vec![EMPTY; BLOCK],
+                    |buf, (block, weights)| {
+                        let start = block * BLOCK;
+                        let count = weights.len() * 2;
+                        let rows = if cache.is_empty() {
+                            gather(tables, start, &folds, &mut buf[..count]);
+                            &buf[..count]
+                        } else {
+                            &cache[start..start + count]
+                        };
+                        sample_block(air, relation, rows, weights, omit)
+                    },
+                )
+                .reduce(zero, |a, b| core::array::from_fn(|i| a[i] + b[i]))
+        };
         if j != 0 {
             if let Some(inv) = rho.inv() {
                 values[1] = values[0] + (claim - values[0]) * inv;
@@ -268,20 +291,18 @@ fn zerocheck(
             out.extend(v.to_be_bytes());
         }
         let coin = sumcheck_round(t, b"zerocheck", j, message, rho, &mut claim)?;
-        if j >= LAZY {
-            cache = (0..eq.len())
-                .into_par_iter()
-                .with_min_len(8)
-                .map(|i| {
-                    let mut left = cache[2 * i];
-                    let mut step = cache[2 * i + 1];
-                    difference(&left, &mut step);
-                    for (x, &delta) in left.as_flattened_mut().iter_mut().zip(step.as_flattened()) {
-                        *x += coin * delta;
-                    }
-                    left
-                })
-                .collect();
+        if device.is_some() {
+            if eq.len() == accelerator::TAIL {
+                cache.resize(accelerator::TAIL, EMPTY);
+            }
+            accelerator::fold(
+                &mut device,
+                coin,
+                eq.len(),
+                cache.as_flattened_mut().as_flattened_mut(),
+            )?;
+        } else if !cache.is_empty() {
+            cache = fold_rows(&cache, coin);
         }
         point.push(coin);
     }

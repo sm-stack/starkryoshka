@@ -121,6 +121,11 @@ impl Gpu {
             "zero_samples",
             "zero_reduce",
             "zero_fold",
+            "row_samples",
+            "row_fold_base",
+            "guest_leaves",
+            "guest_nodes",
+            "guest_grind",
         ] {
             kernels.insert(name, module.load_function(name)?);
         }

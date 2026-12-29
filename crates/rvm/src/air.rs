@@ -1700,18 +1700,20 @@ pub(crate) fn permutation_rows<A: Arith>(
 
 /// Shared arithmetic and permutation polynomials without the memory,
 /// program or chain lookups. The dedicated circuit supplies its own wiring.
-pub(crate) fn block_constraints(
-    row: &Row<Ef>,
-    selectors: &[Ef; sel::COUNT],
+pub(crate) fn block_constraints<A: Arith>(
+    a: &mut A,
+    row: &Row<A::V>,
+    selectors: &[A::V; sel::COUNT],
     alpha: Ef,
     image: Digest,
-) -> Ef {
+) -> A::V {
+    let zero = a.zero();
     let relation = Relation {
-        alpha: powers(&mut Native, alpha),
-        beta: [Ef::ZERO; bus::WIDTH],
-        gamma: Ef::ZERO,
-        public: Ef::ZERO,
-        program: lift(image),
+        alpha: powers(&mut Native, alpha).map(|v| a.constant(v)),
+        beta: [zero; bus::WIDTH],
+        gamma: zero,
+        public: zero,
+        program: image.map(|v| a.base(v)),
     };
-    evaluate_with(&mut Native, row, selectors, &relation, |_, _| Ef::ZERO)
+    evaluate_with(a, row, selectors, &relation, |_, _| zero)
 }

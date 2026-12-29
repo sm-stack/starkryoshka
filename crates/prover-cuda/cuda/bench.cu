@@ -3,6 +3,8 @@
 #include "keccak.cu"
 #include "beep_mpe.cu"
 #include "zerocheck.cu"
+#include "rows.cu"
+#include "guest.cu"
 #include "prove.cu"
 
 extern "C" __global__ void empty() {}

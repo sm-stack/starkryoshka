@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     Key, Policy, RvmError,
+    accelerator::{self, Job},
     circuit::{Circuit, Region, Var},
     gkr,
     layout::{Layout, slot},
@@ -342,6 +343,15 @@ fn copy_rows(table: &[Fp], coins: [Ef; 2]) -> (Vec<[Ef; WIDTH]>, Vec<[Ef; 2]>) {
     (rows, leaves)
 }
 
+fn fold_rows(rows: &[[Ef; WIDTH]], r: Ef) -> Vec<[Ef; WIDTH]> {
+    rows.as_chunks::<2>()
+        .0
+        .par_iter()
+        .with_min_len(32)
+        .map(|[a, b]| core::array::from_fn(|k| a[k] + r * (b[k] - a[k])))
+        .collect()
+}
+
 /// One-tree machine reduction, before opening its commitment.
 pub struct OneTreePrefix {
     /// Private lookup and zerocheck messages.
@@ -387,28 +397,34 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
     let mut published = coins.to_vec();
     published.extend(leaf.term);
     published.extend([leaf.lambda, alpha]);
+    let mut device = accelerator::start(ROWS, |a| {
+        a.start(Job::Fixed(table, &words, coins, alpha, &weights))
+    })?;
     for j in 0..LOG {
         let eq = eq_table(&leaf.row[j + 1..LOG]);
         let zero = || [Ef::ZERO; 9];
-        let mut values = rows
-            .as_chunks::<2>()
-            .0
-            .par_iter()
-            .zip(&eq)
-            .with_min_len(8)
-            .fold(zero, |mut sums, (pair, &w)| {
-                let mut a = pair[0];
-                let delta: [Ef; WIDTH] = core::array::from_fn(|k| pair[1][k] - a[k]);
-                for value in &mut sums {
-                    let (row, s) = split(&a);
-                    *value += w * evaluate(&row, &s, &words, coins, alpha, &weights);
-                    for (x, &d) in a.iter_mut().zip(&delta) {
-                        *x += d;
+        let mut values = if let Some(d) = &mut device {
+            d.samples(&eq, 0)?
+        } else {
+            rows.as_chunks::<2>()
+                .0
+                .par_iter()
+                .zip(&eq)
+                .with_min_len(8)
+                .fold(zero, |mut sums, (pair, &w)| {
+                    let mut a = pair[0];
+                    let delta: [Ef; WIDTH] = core::array::from_fn(|k| pair[1][k] - a[k]);
+                    for value in &mut sums {
+                        let (row, s) = split(&a);
+                        *value += w * evaluate(&row, &s, &words, coins, alpha, &weights);
+                        for (x, &d) in a.iter_mut().zip(&delta) {
+                            *x += d;
+                        }
                     }
-                }
-                sums
-            })
-            .reduce(zero, |a, b| core::array::from_fn(|k| a[k] + b[k]));
+                    sums
+                })
+                .reduce(zero, |a, b| core::array::from_fn(|k| a[k] + b[k]))
+        };
         if values[0] + leaf.row[j] * (values[1] - values[0]) != claim {
             return Err(RvmError::Relation);
         }
@@ -417,13 +433,12 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
         bytes.extend(message.iter().flat_map(|x| x.to_be_bytes()));
         let r = proof::sumcheck_round(&mut t, b"zerocheck", j, &message, leaf.row[j], &mut claim)?;
         published.push(r);
-        rows = rows
-            .as_chunks::<2>()
-            .0
-            .par_iter()
-            .with_min_len(32)
-            .map(|[a, b]| core::array::from_fn(|k| a[k] + r * (b[k] - a[k])))
-            .collect();
+        if device.is_some() {
+            rows.truncate(eq.len());
+            accelerator::fold(&mut device, r, eq.len(), rows.as_flattened_mut())?;
+        } else {
+            rows = fold_rows(&rows, r);
+        }
     }
     let openings = &rows[0][..MAIN_OPENINGS];
     published.extend_from_slice(openings);

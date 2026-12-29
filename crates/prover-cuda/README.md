@@ -1,10 +1,13 @@
 # NVIDIA prover and microbenchmarks
 
 This standalone Cargo package is excluded from the Rust workspace. The
-prover registers safe, prover-only interfaces in transcript, WHIR and BEEP.
+prover registers safe, prover-only interfaces in transcript, WHIR, BEEP, RVM and the leanVM witness generator.
 The verifier graph has no driver dependency. `make cuda-check` needs no
 toolkit or GPU. The default CPU mock test compares fresh proofs before and
-after registration and checks scalar rejection of bad work nonces.
+after registration and checks scalar rejection of bad work nonces. CPU tests
+also interpret the packed AIR programs for each production shape, compare
+weighted samples to native Rust, and check guest roots, siblings and nonce
+replay. The ignored device test below repeats those comparisons against CUDA.
 
 ## End-to-end proving on Linux
 
@@ -24,7 +27,9 @@ without compiling again, run
 `crates/prover-cuda/target/release/cuda-prove --route zisk`.
 The program loads the CUBIN from this crate's target directory.
 It prints stage wall times to stderr and one JSON summary to stdout. An
-error or byte mismatch exits unsuccessfully. Times include verification
+error or byte mismatch exits unsuccessfully. A mismatch writes the produced
+bytes to a new owner-only file under `/tmp/cuda-prove-<pid>-<stage>.bin`.
+Times include verification
 and host work, with public spectra initialization shown separately. Proofs
 are generated in memory and compared to embedded fixtures. Every stage
 consumes the freshly generated predecessor. Case A also regenerates the
@@ -44,11 +49,34 @@ WHIR stores one bit-reversed DIF output plane per limb and retains the
 complete quaternary tree. The host gathers only queried rows and missing
 siblings, then uses the verifier's coset fold on those rows. Shared fixed
 commitments retain the same device handles. Zero witnesses need one digest
-per level. Large sumcheck folds and messages use CUDA with host transfers
-per operation. Folds and messages on tables of 4096 entries or fewer run
-on the CPU. The rest of the AIR, guest generation, OOD evaluation,
-transcript and serialization run on the host. The two grinders search ascending windows of 262144 candidates.
-Scalar verification alone advances the transcript.
+per level. A cache retains twiddles and shift powers by coefficient and
+domain exponents and separates the 64-coset fast path. Each large dense
+sumcheck uploads the coefficient and weight vectors once per WHIR block.
+Each coin needs two extension messages back per pair of vectors. At the
+block boundary the CPU needs the folded coefficients for the commitment
+and OOD answer and the weights for new constraints. Tensor terms discard
+their folded sums. Private rank checks and small blocks stay on the CPU.
+
+## Row zerocheck and guest opening
+
+The generic bridge and shrink, fixed n19 and ZisK n22 provers share one
+row session interface. The n26 AIRs decline acceleration. The backend
+records the Rust equations over symbolic inputs, folds constants and
+eliminates dead operations. Each block of 256 pairs uses a program that
+omits only selectors zero throughout its original support. The masks
+merge by OR after each fold. Programs and constants are private to the
+proof. A warp executes one instruction at a time with explicit transposed
+scratch for live temporaries. The first restriction and fold use base
+columns directly. Subsequent rounds read extension columns. Rust receives
+nine sums, reconstructs omitted endpoints, interpolates and derives the
+next challenge. The last device fold returns 256 rows for the CPU tail.
+The native terminal check runs before the PCS opening.
+
+The guest retains bytecode validation, Keccak IV derivation, additive FFT
+and row serialization on the CPU. CUDA packs the binary words for the
+48- and 64-word leaves, builds each binary tree and returns the root and
+queried siblings. All grinders search increasing windows of 262144
+candidates and replay the winner on the host.
 
 ## Microbenchmarks on Linux
 

@@ -18,6 +18,8 @@
 #[cfg(feature = "prover")]
 extern crate alloc;
 
+#[cfg(feature = "prover")]
+pub mod accelerator;
 pub mod air;
 #[cfg(feature = "prover")]
 pub mod circuit;

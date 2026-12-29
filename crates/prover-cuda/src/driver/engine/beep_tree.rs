@@ -126,7 +126,12 @@ impl Engine {
         }
         s.join(&self.consumer)?;
         drop(arena);
-        Tree::new(gpu.clone(), nodes, leaves as u32, binary.then_some(round))
+        Tree::new(
+            gpu.clone(),
+            nodes,
+            leaves as u32,
+            binary.then_some(Binary::Beep(round)),
+        )
     }
 }
 

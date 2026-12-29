@@ -11,7 +11,7 @@
     reason = "AIR coordinates"
 )]
 
-use crate::gadgets::triple;
+use crate::gadgets::{U, U2};
 use crate::{
     air::{self, PUBLIC_WORDS, Row, TRANSCRIPT_TAG},
     layout::{sel, subgroup},
@@ -139,7 +139,9 @@ const fn blocks() -> [(usize, usize, usize); COUNT] {
     b
 }
 #[cfg(any(feature = "prover", test))]
-fn at_row(i: usize) -> Selectors {
+/// Fixed selectors at a base row.
+#[must_use]
+pub fn at_row(i: usize) -> Selectors {
     let mut s = blocks().map(|(a, d, n)| {
         Ef::from_u64(u64::from(
             i >= a && i < a + d * n && (i - a).is_multiple_of(d),
@@ -203,24 +205,53 @@ fn selectors(r: &[Ef; LOG]) -> Selectors {
     s
 }
 
-type Terms = [[Ef; 2]; 24];
+/// Field operations used by the fixed packet equations. A prover may
+/// record the same expressions symbolically for bulk evaluation.
+pub trait Scalar:
+    Copy
+    + PartialEq
+    + From<Ef>
+    + core::ops::Add<Output = Self>
+    + core::ops::Sub<Output = Self>
+    + core::ops::Mul<Output = Self>
+    + core::ops::Mul<Fp, Output = Self>
+    + core::ops::AddAssign
+    + core::ops::SubAssign
+{
+    /// Double a value.
+    #[must_use]
+    fn double(self) -> Self {
+        self + self
+    }
+}
+impl Scalar for Ef {}
+
+fn triple<V: Scalar>(v: &[V]) -> V {
+    v[0] + V::from(U) * v[1] + V::from(U2) * v[2]
+}
+
+type Terms<V> = [[V; 2]; 24];
 
 /// Every link compares one tagged packet at the same position in two
 /// blocks. The key is (kind, position, payload...) in increasing powers
 /// of beta. Different packet types have distinct kinds.
-struct Links {
-    t: Terms,
-    beta: Ef,
+struct Links<V> {
+    t: Terms<V>,
+    beta: V,
 }
-impl Links {
-    fn put(&mut self, i: usize, scale: Ef, sign: i32, kind: usize, position: Ef, data: &[Ef]) {
-        if scale == Ef::ZERO {
+impl<V: Scalar> Links<V> {
+    fn put(&mut self, i: usize, scale: V, sign: i32, kind: usize, position: V, data: &[V]) {
+        if scale == V::from(Ef::ZERO) {
             return;
         }
-        let z = small(kind)
+        let z = V::from(small(kind))
             + self.beta
                 * (position
-                    + self.beta * data.iter().rev().fold(Ef::ZERO, |h, &x| h * self.beta + x));
+                    + self.beta
+                        * data
+                            .iter()
+                            .rev()
+                            .fold(V::from(Ef::ZERO), |h, &x| h * self.beta + x));
         if sign > 0 {
             self.t[i][0] += scale;
         } else {
@@ -230,40 +261,40 @@ impl Links {
     }
 }
 
-fn ports(m: &[Ef]) -> [Ef; 16] {
+fn ports<V: Scalar>(m: &[V]) -> [V; 16] {
     core::array::from_fn(|i| triple(&m[3 * i..]))
 }
 
-fn links(row: &Row<Ef>, s: &Selectors, [beta, gamma]: [Ef; 2]) -> Terms {
+fn links<V: Scalar>(row: &Row<V>, s: &[V; COUNT], [beta, gamma]: [V; 2]) -> Terms<V> {
     let m = &row.main;
     let n = &row.next;
     let v = ports(m);
     let i = s[sel::INDEX];
     let mut l = Links {
-        t: [[Ef::ZERO, gamma]; 24],
+        t: [[V::from(Ef::ZERO), gamma]; 24],
         beta,
     };
     let wired = s[sel::MEMORY];
     // Paired reciprocal differences for the source and successor of
     // every slot. Equality of the multisets also range checks successor
     // labels, so the four 16-bit limbs in each image word are unique.
-    let beta2 = beta.square();
+    let beta2 = beta * beta;
     for (j, &x) in v.iter().enumerate() {
-        let id = (i - small(FIRST)) * small(16) + small(j);
-        let pole = gamma - Ef::ONE - beta2 * x;
+        let id = (i - V::from(small(FIRST))) * V::from(small(16)) + V::from(small(j));
+        let pole = gamma - V::from(Ef::ONE) - beta2 * x;
         let a = pole - beta * id;
         let b = pole - beta * m[48 + j];
         l.t[j] = [wired * (b - a), a * b];
     }
-    let packed: [Ef; 4] = core::array::from_fn(|j| {
+    let packed: [V; 4] = core::array::from_fn(|j| {
         m[48 + 4 * j..52 + 4 * j]
             .iter()
             .rev()
-            .fold(Ef::ZERO, |a, &x| a * Fp::from_u64(65536) + x)
+            .fold(V::from(Ef::ZERO), |a, &x| a * Fp::from_u64(65536) + x)
     });
-    l.put(16, wired, 1, 2, i - small(FIRST), &packed);
+    l.put(16, wired, 1, 2, i - V::from(small(FIRST)), &packed);
     for j in 0..4 {
-        let k = small(USED - FIRST + j) + (i - small(CONST)) * small(4);
+        let k = V::from(small(USED - FIRST + j)) + (i - V::from(small(CONST))) * V::from(small(4));
         l.put(17 + j, s[sel::CONSTANT], 1, 2, k, &v[4 * j..4 * j + 4]);
     }
     for j in 0..3 {
@@ -272,21 +303,27 @@ fn links(row: &Row<Ef>, s: &Selectors, [beta, gamma]: [Ef; 2]) -> Terms {
             s[sel::HASH],
             -1,
             2,
-            i - small(2) + small(j),
+            i - V::from(small(2)) + V::from(small(j)),
             &n[4 * j..4 * j + 4],
         );
     }
-    let perm = (i - small(2)) * Fp::from_u64(0xaaaa_aaaa_0000_0001); // 1/3 modulo Goldilocks
-    let tape: [Ef; 8] =
-        core::array::from_fn(|j| if j < 4 { triple(&n[3 * j..]) } else { v[8 + j] });
-    l.put(16, s[sel::TRANSCRIPT], 1, 3, perm - small(HASH), &tape);
+    let perm = (i - V::from(small(2))) * Fp::from_u64(0xaaaa_aaaa_0000_0001); // 1/3 modulo Goldilocks
+    let tape: [V; 8] = core::array::from_fn(|j| if j < 4 { triple(&n[3 * j..]) } else { v[8 + j] });
+    l.put(
+        16,
+        s[sel::TRANSCRIPT],
+        1,
+        3,
+        perm - V::from(small(HASH)),
+        &tape,
+    );
     for j in 0..2 {
         l.put(
             17 + j,
             s[MIRROR_T],
             -1,
             3,
-            (i - small(FIRST)).double() + small(j),
+            (i - V::from(small(FIRST))).double() + V::from(small(j)),
             &v[8 * j..8 * j + 8],
         );
     }
@@ -294,8 +331,15 @@ fn links(row: &Row<Ef>, s: &Selectors, [beta, gamma]: [Ef; 2]) -> Terms {
         (sel::DIGITS, MIRROR_D, DIGITS, INDEX, 4, 2),
         (sel::EQUALITY, MIRROR_E, POWERS, EQ, 5, 12),
     ] {
-        l.put(16, s[flag], 1, kind, i - small(base), &v[..len]);
-        l.put(17, s[mirror], -1, kind, i - small(other), &v[..len]);
+        l.put(16, s[flag], 1, kind, i - V::from(small(base)), &v[..len]);
+        l.put(
+            17,
+            s[mirror],
+            -1,
+            kind,
+            i - V::from(small(other)),
+            &v[..len],
+        );
     }
     queries(&mut l, row, s, &v, perm);
     l.t
@@ -304,26 +348,26 @@ fn links(row: &Row<Ef>, s: &Selectors, [beta, gamma]: [Ef; 2]) -> Terms {
 // Base queries have two chains of thirteen permutations each.
 // Extension chains have fifteen then fourteen. The final two-block
 // registry leaf has no path.
-fn start(j: Ef, base: Ef, ext: Ef, short: Ef) -> Ef {
-    base * j * small(26)
-        + (ext - short) * (small(780) + (j - small(30)) * small(15))
-        + short * (small(1140) + (j - small(54)) * small(14))
+fn start<V: Scalar>(j: V, base: V, ext: V, short: V) -> V {
+    base * j * V::from(small(26))
+        + (ext - short) * (V::from(small(780)) + (j - V::from(small(30))) * V::from(small(15)))
+        + short * (V::from(small(1140)) + (j - V::from(small(54))) * V::from(small(14)))
 }
 
 #[allow(
     clippy::too_many_lines,
     reason = "one disjoint schedule of signed packets"
 )]
-fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) {
+fn queries<V: Scalar>(l: &mut Links<V>, row: &Row<V>, s: &[V; COUNT], v: &[V; 16], perm: V) {
     let m = &row.main;
     let n = &row.next;
     let i = s[sel::INDEX];
-    let one = Ef::ONE;
-    let zero = Ef::ZERO;
+    let one = V::from(Ef::ONE);
+    let zero = V::from(Ef::ZERO);
     let [base, ext] = [s[sel::BASE], s[sel::EXT]];
     let [b, e] = [s[sel::BASE + 1], s[sel::EXT + 1]];
-    let j = (i - small(FOLDS)) * Fp::HALF;
-    let k = j - Ef::from_base(Fp::HALF);
+    let j = (i - V::from(small(FOLDS))) * Fp::HALF;
+    let k = j - V::from(Ef::from_base(Fp::HALF));
     let p = start(j, base, ext, s[SHORT]);
     let q = start(k, b, e, s[SHORT_PAIR]);
     // Fold inputs: four coins, answer, index, both digests,
@@ -332,8 +376,15 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
         v[1], v[2], v[3], v[4], v[5], v[7], v[8], v[9], v[10], v[11], v[12], v[13],
     ];
     l.put(16, b + e, 1, 6, k, &data);
-    l.put(17, s[MIRROR_Q], -1, 6, i - small(QUERY), &v[..12]);
-    l.put(18, s[MIRROR_Q], -1, 7, i - small(QUERY), &v[12..13]);
+    l.put(17, s[MIRROR_Q], -1, 6, i - V::from(small(QUERY)), &v[..12]);
+    l.put(
+        18,
+        s[MIRROR_Q],
+        -1,
+        7,
+        i - V::from(small(QUERY)),
+        &v[12..13],
+    );
     l.put(20, base + ext, 1, 7, j, &[base * v[12]]);
     l.put(21, s[LAST_FOLD], 1, 8, zero, &v[..8]);
     l.put(17, s[I5], -1, 8, zero, &v[..8]);
@@ -345,14 +396,14 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
         for r in 0..4 {
             block[r] = ext * v[4 * h + r];
         }
-        let mut pos = p + small(h);
+        let mut pos = p + V::from(small(h));
         let enabled = if h < 2 {
             for r in 0..5 {
                 block[r] += base * v[6 * h + r];
             }
             block[5] = base * m[18 * h + 15];
             block[6] = base;
-            pos += base * small(12 * h);
+            pos += base * V::from(small(12 * h));
             base + ext
         } else {
             ext - s[LAST_FOLD]
@@ -363,7 +414,7 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
     let own = s[sel::CHAIN];
     let [absorb, node] = [m[60], m[61]];
     let stop = one - absorb - node;
-    let next = perm + one - small(CHAIN);
+    let next = perm + one - V::from(small(CHAIN));
     let full = stop * m[59];
     let next_rate = [
         triple(&n[..]),
@@ -371,7 +422,7 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
         triple(&n[6..]),
         triple(&n[9..]),
         full * triple(&n[12..]),
-        full * (n[15] - Ef::from_base(starkryoshka_merkle::quaternary::LEAF16)),
+        full * (n[15] - V::from(Ef::from_base(starkryoshka_merkle::quaternary::LEAF16))),
         full,
     ];
     l.put(16, head * (one - node), -1, 9, next, &next_rate);
@@ -400,8 +451,10 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
     );
     for h in 0..2 {
         let on = if h == 0 { b + e } else { b };
-        let pos = q + small(13 * h);
-        let end = pos + small(12) + e.double() - s[SHORT_PAIR] - small(12) * s[LAST_PAIR];
+        let pos = q + V::from(small(13 * h));
+        let end = pos + V::from(small(12)) + e.double()
+            - s[SHORT_PAIR]
+            - V::from(small(12)) * s[LAST_PAIR];
         let root = 24 + 6 * h;
         l.put(
             17 + 2 * h,
@@ -409,7 +462,7 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
             1,
             10,
             pos,
-            &[e, m[21], Ef::from_base(Fp::COSET_SHIFT), m[36]],
+            &[e, m[21], V::from(Ef::from_base(Fp::COSET_SHIFT)), m[36]],
         );
         l.put(
             18 + 2 * h,
@@ -419,7 +472,7 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
             end,
             &[
                 m[19],
-                Ef::from_base(subgroup(4)),
+                V::from(Ef::from_base(subgroup(4))),
                 m[root],
                 m[root + 1],
                 m[root + 2],
@@ -431,6 +484,47 @@ fn queries(l: &mut Links, row: &Row<Ef>, s: &Selectors, v: &[Ef; 16], perm: Ef) 
 
 /// The terminal equation combines the AIR and one claim on the 32
 /// quaternary GKR leaves. Eight absent terms are the fractions zero/one.
+#[must_use]
+pub fn evaluate_with<V: Scalar>(
+    arithmetic: &mut impl air::Arith<V = V>,
+    row: &Row<V>,
+    s: &[V; COUNT],
+    words: &[Fp; 9],
+    coins: [Ef; 2],
+    alpha: Ef,
+    weights: &air::Batch<Ef>,
+) -> V {
+    let m = &row.main;
+    let mut flags = [V::from(Ef::ZERO); sel::COUNT];
+    flags.copy_from_slice(&s[..sel::COUNT]);
+    let mut z = air::block_constraints(arithmetic, row, &flags, alpha, IMAGE);
+    let mix = |xs: &[V]| {
+        xs.iter()
+            .rev()
+            .fold(V::from(Ef::ZERO), |v, &x| v * V::from(alpha) + x)
+    };
+    let public: [V; 9] =
+        core::array::from_fn(|j| triple(&m[12 + 3 * j..]) - V::from(Ef::from_base(words[j])));
+    z += s[sel::FIXED] * V::from(alpha.pow(4)) * mix(&public);
+    let width = [
+        s[sel::DIGITS] * (m[48] - V::from(Ef::ONE)) + s[EIGHT],
+        s[sel::DIGITS] * (m[49] - V::from(Ef::ONE)) + s[EIGHT] + s[NINE],
+        s[sel::DIGITS] * m[50] - s[ELEVEN] - s[TWELVE],
+        s[sel::DIGITS] * m[51] - s[TWELVE],
+        s[sel::DIGITS] * m[52],
+        s[sel::DIGITS] * m[53],
+    ];
+    z += V::from(alpha.pow(47)) * mix(&width);
+    z += V::from(alpha.pow(60)) * (s[sel::FIRST] + s[sel::LAST]) * mix(&m[60..62]);
+    // The leaf weights include the eight fixed zero-over-one fractions.
+    let terms = links(row, s, coins.map(V::from));
+    let mut leaf = V::from(weights.rest);
+    for (j, [a, b]) in terms.into_iter().enumerate() {
+        leaf += V::from(weights.num[j]) * a + V::from(weights.den[j]) * b;
+    }
+    z + V::from(proof::native::leaf_weight(alpha)) * leaf
+}
+
 fn evaluate(
     row: &Row<Ef>,
     s: &Selectors,
@@ -439,31 +533,7 @@ fn evaluate(
     alpha: Ef,
     weights: &air::Batch<Ef>,
 ) -> Ef {
-    let m = &row.main;
-    let mut flags = [Ef::ZERO; sel::COUNT];
-    flags.copy_from_slice(&s[..sel::COUNT]);
-    let mut z = air::block_constraints(row, &flags, alpha, IMAGE);
-    let mix = |xs: &[Ef]| xs.iter().rev().fold(Ef::ZERO, |v, &x| v * alpha + x);
-    let public: [Ef; 9] =
-        core::array::from_fn(|j| triple(&m[12 + 3 * j..]) - Ef::from_base(words[j]));
-    z += s[sel::FIXED] * alpha.pow(4) * mix(&public);
-    let width = [
-        s[sel::DIGITS] * (m[48] - Ef::ONE) + s[EIGHT],
-        s[sel::DIGITS] * (m[49] - Ef::ONE) + s[EIGHT] + s[NINE],
-        s[sel::DIGITS] * m[50] - s[ELEVEN] - s[TWELVE],
-        s[sel::DIGITS] * m[51] - s[TWELVE],
-        s[sel::DIGITS] * m[52],
-        s[sel::DIGITS] * m[53],
-    ];
-    z += alpha.pow(47) * mix(&width);
-    z += alpha.pow(60) * (s[sel::FIRST] + s[sel::LAST]) * mix(&m[60..62]);
-    // The leaf weights include the eight fixed zero-over-one fractions.
-    let terms = links(row, s, coins);
-    let mut leaf = weights.rest;
-    for (j, [a, b]) in terms.into_iter().enumerate() {
-        leaf += weights.num[j] * a + weights.den[j] * b;
-    }
-    z + proof::native::leaf_weight(alpha) * leaf
+    evaluate_with(&mut air::Native, row, s, words, coins, alpha, weights)
 }
 
 /// Evaluate the public reduction at its claimed openings.

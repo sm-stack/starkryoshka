@@ -28,18 +28,35 @@ pub trait Accelerator: Send + Sync {
     /// # Errors
     /// Propagates commitment failures.
     fn commit(&self, table: Table<'_>, log_domain: u32) -> Result<Option<Arc<dyn Resident>>>;
-    /// Interpolate consecutive pairs at the given coin.
+    /// Start one sumcheck block. The next commitment and OOD evaluation
+    /// need the folded coefficients only after all coins in this block.
     /// # Errors
-    /// Propagates computation failures.
-    fn fold(&self, _table: &[Ef], _coin: Ef) -> Result<Option<Vec<Ef>>> {
+    /// Propagates upload failures.
+    fn dense(
+        &self,
+        _table: &[Ef],
+        _weights: &[Ef],
+        _folds: usize,
+    ) -> Result<Option<Box<dyn Dense>>> {
         Ok(None)
     }
-    /// Sum the pair products at zero and two.
+}
+
+/// A dense coefficient and weight pair resident across consecutive coins.
+pub trait Dense {
+    /// Sums of pair products at zero and two.
     /// # Errors
-    /// Propagates computation failures.
-    fn messages(&self, _table: &[Ef], _weights: &[Ef]) -> Result<Option<[Ef; 2]>> {
-        Ok(None)
-    }
+    /// Propagates evaluation failures.
+    fn messages(&mut self) -> Result<[Ef; 2]>;
+    /// Interpolate consecutive pairs of both vectors.
+    /// # Errors
+    /// Propagates fold failures.
+    fn fold(&mut self, coin: Ef) -> Result<()>;
+    /// Copy back the block result. Tensor sums are discarded on the host,
+    /// so their table destination is absent.
+    /// # Errors
+    /// Propagates dimension or read failures.
+    fn read(self: Box<Self>, table: Option<&mut [Ef]>, weights: &mut [Ef]) -> Result<()>;
 }
 
 /// Process-wide prover backend shared by all worker pools.

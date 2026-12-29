@@ -1,3 +1,4 @@
+type WResult<T> = std::result::Result<T, whir::Error>;
 use super::*;
 
 struct Oracle {
@@ -53,14 +54,41 @@ impl Oracle {
     }
 }
 
+pub(super) struct Domain {
+    tw: Buf,
+    shifts: Buf,
+}
 impl Engine {
+    fn domain(&self, a: u32, b: u32, fast: bool) -> Result<Arc<Domain>> {
+        // Key by the original coefficient exponent. Extension commitments
+        // with the same (a,b) can require a different coset decomposition.
+        let key = (a, b, fast);
+        let mut cache = self.domains.lock().map_err(|_| "domain cache poisoned")?;
+        if let Some(d) = cache.get(&key) {
+            return Ok(d.clone());
+        }
+        let (tw, p) = if fast {
+            powers(a - 4)?
+        } else {
+            (twiddles(a)?, shifts(a, b)?)
+        };
+        let s = &self.gpu.stream;
+        let domain = Arc::new(Domain {
+            tw: s.clone_htod(&tw)?,
+            shifts: s.clone_htod(&p)?,
+        });
+        cache.insert(key, domain.clone());
+        Ok(domain)
+    }
+
     fn oracle(&self, table: Table<'_>, b: u32) -> Result<Arc<dyn Resident>> {
         let gpu = &self.gpu;
         let s = &gpu.stream;
         let (input, mut a, degree) = match table {
             Table::Base(v) => (s.clone_htod(&lanes(v))?, v.len().ilog2(), 1u32),
             Table::Extension(v) => {
-                let mut input = s.alloc_zeros(3 * v.len())?;
+                // SAFETY: The following disjoint copies initialize every plane.
+                let mut input = unsafe { s.alloc(3 * v.len())? };
                 for i in 0..3 {
                     let limb: Vec<_> = v.iter().map(|x| x.0[i].as_u64()).collect();
                     s.memcpy_htod(&limb, &mut input.slice_mut(i * v.len()..(i + 1) * v.len()))?;
@@ -69,25 +97,21 @@ impl Engine {
             }
         };
         let total = degree << b;
-        let mut code = s.alloc_zeros(total as usize)?;
+        // SAFETY: Both coset kernels overwrite the entire output domain.
+        let mut code = unsafe { s.alloc::<u64>(total as usize)? };
         // Preserve the benchmark's 64-column fast path for n26 and n22.
         let fast = degree == 1 && b == a + 2 && matches!(a, 22 | 26);
-        let (tw, p) = if fast {
-            a -= 4;
-            powers(a)?
-        } else {
-            (twiddles(a)?, shifts(a, b)?)
-        };
-        let tw = s.clone_htod(&tw)?;
-        let p = s.clone_htod(&p)?;
+        let domain = self.domain(a, b, fast)?;
+        let Domain { tw, shifts: p } = domain.as_ref();
         if fast {
+            a -= 4;
             launch!(
                 gpu,
                 "cosets",
                 grid(total / 8),
                 &input,
-                &p,
-                &tw,
+                p,
+                tw,
                 &mut code,
                 &(1u32 << a)
             )?;
@@ -97,7 +121,7 @@ impl Engine {
                 "scale_cosets",
                 grid(total),
                 &input,
-                &p,
+                p,
                 &mut code,
                 &a,
                 &b
@@ -107,15 +131,17 @@ impl Engine {
         while size > 1024 {
             if size >= 16384 {
                 size /= 16;
-                launch!(gpu, "dif_global", grid(total / 8), &mut code, &tw, &size)?;
+                launch!(gpu, "dif_global", grid(total / 8), &mut code, tw, &size)?;
             } else {
                 size /= 2;
-                launch!(gpu, "dif_pair", grid(total / 2), &mut code, &tw, &size)?;
+                launch!(gpu, "dif_pair", grid(total / 2), &mut code, tw, &size)?;
             }
         }
-        launch!(gpu, "dif_tile", grid(total / 4), &mut code, &tw)?;
+        launch!(gpu, "dif_tile", grid(total / 4), &mut code, tw)?;
         let leaves = 1u32 << (b - 4);
-        let mut nodes = s.alloc_zeros(((4 * leaves - 1) / 3 * 4) as usize)?;
+        // SAFETY: whir_base/whir_extension write all leaves. Each tree
+        // level writes every parent before the following level reads it.
+        let mut nodes = unsafe { s.alloc(((4 * leaves - 1) / 3 * 4) as usize)? };
         let kernel = if degree == 1 {
             "whir_base"
         } else {
@@ -142,40 +168,91 @@ impl Engine {
     }
 }
 
-impl Gpu {
-    fn fold_table(&self, table: &[Ef], coin: Ef) -> Result<Vec<Ef>> {
-        let s = &self.stream;
-        let count = u32::try_from(table.len() / 2)?;
-        let src = s.clone_htod(&ef_words(table))?;
+struct Pair {
+    gpu: Arc<Gpu>,
+    table: Buf,
+    weights: Buf,
+}
+
+impl Pair {
+    fn advance(&mut self, coin: Ef) -> Result<()> {
+        let gpu = &self.gpu;
+        let s = &gpu.stream;
+        let count = u32::try_from(self.table.len() / 6)?;
+        if count == 0 {
+            return Err("empty WHIR fold".into());
+        }
         let challenge = s.clone_htod(&lanes(&coin.0))?;
-        let mut dst = s.alloc_zeros(3 * count as usize)?;
-        launch!(
-            self,
-            "zero_fold",
-            grid(count),
-            &src,
-            &mut dst,
-            &challenge,
-            &count
-        )?;
-        Ok(extensions(&s.clone_dtoh(&dst)?))
+        for src in [&mut self.table, &mut self.weights] {
+            // SAFETY: zero_fold writes every cell before the next read.
+            let mut dst = unsafe { s.alloc(3 * count as usize)? };
+            launch!(
+                gpu,
+                "zero_fold",
+                grid(count),
+                &*src,
+                &mut dst,
+                &challenge,
+                &count
+            )?;
+            *src = dst;
+        }
+        Ok(())
     }
-    fn products(&self, table: &[Ef], weights: &[Ef]) -> Result<[Ef; 2]> {
-        let s = &self.stream;
-        let blocks = u32::try_from(table.len() / 512)?;
+    fn products(&self) -> Result<[Ef; 2]> {
+        let gpu = &self.gpu;
+        let s = &gpu.stream;
+        let blocks = u32::try_from(self.table.len() / (3 * 512))?;
+        if blocks == 0 {
+            return Err("short WHIR block".into());
+        }
         let cfg = |x| LaunchConfig {
             grid_dim: (x, 2, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let x = s.clone_htod(&ef_words(table))?;
-        let y = s.clone_htod(&ef_words(weights))?;
         let mut partial = s.alloc_zeros::<u64>(6 * blocks as usize)?;
         let mut out = s.alloc_zeros(6)?;
-        launch!(self, "whir_messages", cfg(blocks), &x, &y, &mut partial)?;
-        launch!(self, "zero_reduce", cfg(1), &partial, &mut out, &blocks)?;
+        launch!(
+            gpu,
+            "whir_messages",
+            cfg(blocks),
+            &self.table,
+            &self.weights,
+            &mut partial
+        )?;
+        launch!(gpu, "zero_reduce", cfg(1), &partial, &mut out, &blocks)?;
         let result = extensions(&s.clone_dtoh(&out)?);
         Ok([result[0], result[1]])
+    }
+}
+
+fn relation(e: Box<dyn std::error::Error>) -> whir::Error {
+    failure(e, whir::Error::Relation)
+}
+
+impl Dense for Pair {
+    fn fold(&mut self, coin: Ef) -> WResult<()> {
+        self.advance(coin).map_err(relation)
+    }
+    fn messages(&mut self) -> WResult<[Ef; 2]> {
+        self.products().map_err(relation)
+    }
+    fn read(self: Box<Self>, table: Option<&mut [Ef]>, weights: &mut [Ef]) -> WResult<()> {
+        let read = |src: &Buf, dst: &mut [Ef]| -> Result<()> {
+            if 3 * dst.len() != src.len() {
+                return Err("WHIR fold length".into());
+            }
+            let raw = self.gpu.stream.clone_dtoh(src)?;
+            for (x, limbs) in dst.iter_mut().zip(raw.as_chunks::<3>().0) {
+                *x = Ef(limbs.map(Fp::from_u64));
+            }
+            Ok(())
+        };
+        if let Some(t) = table {
+            read(&self.table, t).map_err(relation)?;
+        }
+        read(&self.weights, weights).map_err(relation)
     }
 }
 
@@ -203,28 +280,26 @@ impl Accelerator for Provider {
             .map(Some)
             .map_err(|e| failure(e, whir::Error::Params))
     }
-    fn fold(&self, table: &[Ef], coin: Ef) -> std::result::Result<Option<Vec<Ef>>, whir::Error> {
-        if !table.len().is_power_of_two() || table.len() <= 4096 {
+    fn dense(&self, table: &[Ef], weights: &[Ef], folds: usize) -> WResult<Option<Box<dyn Dense>>> {
+        let n = table.len();
+        if n != weights.len()
+            || !n.is_power_of_two()
+            || n <= 4096
+            || n > 1 << 26
+            || folds > n.ilog2() as usize - 8
+        {
             return Ok(None);
         }
-        self.0
-            .gpu
-            .fold_table(table, coin)
-            .map(Some)
-            .map_err(|e| failure(e, whir::Error::Relation))
-    }
-    fn messages(
-        &self,
-        table: &[Ef],
-        weights: &[Ef],
-    ) -> std::result::Result<Option<[Ef; 2]>, whir::Error> {
-        if table.len() != weights.len() || !table.len().is_power_of_two() || table.len() <= 4096 {
-            return Ok(None);
-        }
-        self.0
-            .gpu
-            .products(table, weights)
-            .map(Some)
-            .map_err(|e| failure(e, whir::Error::Relation))
+        let gpu = &self.0.gpu;
+        let upload = |v| {
+            gpu.stream
+                .clone_htod(&ef_words(v))
+                .map_err(|e| relation(e.into()))
+        };
+        Ok(Some(Box::new(Pair {
+            gpu: gpu.clone(),
+            table: upload(table)?,
+            weights: upload(weights)?,
+        })))
     }
 }

@@ -77,6 +77,23 @@ const ROUTES: [Route; 3] = [
 
 fn compare(name: &str, got: &[u8], expected: &[u8]) -> Result<()> {
     if got != expected {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = format!(
+            "/tmp/cuda-prove-{}-{}.bin",
+            std::process::id(),
+            name.replace(' ', "-")
+        );
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| f.write_all(got))
+        {
+            Ok(()) => eprintln!("wrote mismatched bytes to {path}"),
+            Err(e) => eprintln!("could not write {path}: {e}"),
+        }
         let i = got
             .iter()
             .zip(expected)
@@ -301,7 +318,38 @@ fn main() -> ExitCode {
     let result = run(&mut rows);
     let status = if result.is_ok() { "PASS" } else { "FAIL" };
     let error = result.err().map(|e| e.to_string());
-    println!("{}", json!({"status":status,"stages":rows,"error":error}));
+    // Match the Phase 1A five-stage convention. Report initialization,
+    // registration and guest/prep separately in the stage list.
+    let mut totals = Vec::new();
+    for route in &ROUTES {
+        let times: Vec<_> = rows
+            .iter()
+            .filter(|r| r["route"] == route.name)
+            .filter(|r| {
+                matches!(
+                    r["stage"].as_str(),
+                    Some("n22" | "n26" | "bridge n22" | "n20" | "n19" | "n17")
+                )
+            })
+            .filter_map(|r| r["wall_ms"].as_f64())
+            .collect();
+        if times.len() == 5 {
+            let tail: f64 = times[1..].iter().sum();
+            totals.push(
+                json!({"route":route.name,"five_stage_ms":times[0]+tail,"common_tail_ms":tail}),
+            );
+            eprintln!(
+                "{:<9} five stages {:.2} ms, common tail {:.2} ms",
+                route.name,
+                times[0] + tail,
+                tail
+            );
+        }
+    }
+    println!(
+        "{}",
+        json!({"status":status,"stages":rows,"totals":totals,"error":error})
+    );
     if let Some(e) = error {
         eprintln!("cuda-prove FAIL: {e}");
         ExitCode::FAILURE

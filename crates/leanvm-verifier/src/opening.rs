@@ -11,7 +11,7 @@ use crate::{
     transcript::Transcript,
     whir::{Subspace, WhirConfig, verify_config},
 };
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_transcript::poseidon2::encode;
 
@@ -176,14 +176,38 @@ fn encode_rows(values: &mut [u64], width: usize, mu: usize) {
         });
 }
 
+/// Optional witness-only engine for the encoded guest rows and work search.
+pub trait Accelerator: Send + Sync {
+    /// The rows contain raw binary words, including the partial final pack.
+    /// # Errors
+    /// Propagates backend failures.
+    fn tree(&self, rows: &[u64], width: usize) -> Result<Option<Box<dyn Resident>>, VerifierError>;
+    /// First valid u64 nonce, or None for scalar fallback.
+    /// # Errors
+    /// Propagates backend failures.
+    fn grind(&self, capacity: OuterDigest, mask: u64) -> Result<Option<u64>, VerifierError>;
+}
+
+/// The host retains the encoded words for opening queried leaves.
+pub trait Resident {
+    fn root(&self) -> OuterDigest;
+    /// Missing children in ascending order within each level, bottom up.
+    /// # Errors
+    /// Propagates backend failures.
+    fn siblings(&self, sorted_unique: &[usize]) -> Result<Vec<OuterDigest>, VerifierError>;
+}
+
+pub static ACCELERATOR: std::sync::OnceLock<Box<dyn Accelerator>> = std::sync::OnceLock::new();
+
 struct Tree {
     width: usize,
     table: Vec<u64>,
     hashes: Vec<OuterDigest>,
+    resident: Option<Box<dyn Resident>>,
 }
 
 impl Tree {
-    fn guest(words: &[u64]) -> Self {
+    fn guest(words: &[u64]) -> Result<Self, VerifierError> {
         let mut table = vec![0; words.len() << 4];
         table[..words.len()]
             .par_chunks_exact_mut(WIDTH)
@@ -196,7 +220,7 @@ impl Tree {
         Self::build(table, WIDTH, N - 6)
     }
 
-    fn extension(coefficients: &[Value], mu: usize, rate: usize) -> Self {
+    fn extension(coefficients: &[Value], mu: usize, rate: usize) -> Result<Self, VerifierError> {
         let mut table = vec![0; 48 << (mu + rate)];
         for (word, value) in table.as_chunks_mut::<3>().0.iter_mut().zip(coefficients) {
             *word = value.0;
@@ -204,9 +228,19 @@ impl Tree {
         Self::build(table, 48, mu)
     }
 
-    fn build(mut table: Vec<u64>, width: usize, mu: usize) -> Self {
+    fn build(mut table: Vec<u64>, width: usize, mu: usize) -> Result<Self, VerifierError> {
         let len = table.len() / width;
         encode_rows(&mut table, width, mu);
+        if let Some(a) = ACCELERATOR.get()
+            && let Some(tree) = a.tree(&table, width)?
+        {
+            return Ok(Self {
+                width,
+                table,
+                hashes: Vec::new(),
+                resident: Some(tree),
+            });
+        }
         let mut hashes = vec![[starkryoshka_field::Fp::ZERO; 4]; 2 * len];
         hashes[len..]
             .as_chunks_mut::<4>()
@@ -228,19 +262,34 @@ impl Tree {
         for i in (1..4).rev() {
             hashes[i] = hash_pair(hashes[2 * i], hashes[2 * i + 1]);
         }
-        Self { width, table, hashes }
+        Ok(Self {
+            width,
+            table,
+            hashes,
+            resident: None,
+        })
     }
     fn root(&self) -> OuterDigest {
-        self.hashes[1]
+        self.resident
+            .as_ref()
+            .map_or_else(|| self.hashes[1], |tree| tree.root())
     }
-    fn open(&self, positions: &[usize], back: &mut Vec<u8>) {
+    fn open(&self, positions: &[usize], back: &mut Vec<u8>) -> Result<(), VerifierError> {
         let mut active = positions.to_vec();
         active.sort_unstable();
         active.dedup();
-        for i in &mut active {
-            for x in self.table[*i * self.width..(*i + 1) * self.width].iter().rev() {
+        for &i in &active {
+            for x in self.table[i * self.width..(i + 1) * self.width].iter().rev() {
                 back.extend(x.to_be_bytes());
             }
+        }
+        if let Some(tree) = &self.resident {
+            for d in tree.siblings(&active)? {
+                back.extend(encode(d).into_iter().rev());
+            }
+            return Ok(());
+        }
+        for i in &mut active {
             *i += self.hashes.len() / 2;
         }
         while active[0] != 1 {
@@ -254,6 +303,7 @@ impl Tree {
             }
             active.dedup();
         }
+        Ok(())
     }
 }
 
@@ -456,7 +506,7 @@ fn generate(
         VerifierError::BytecodeShape,
     )?;
     let policy = config()?;
-    let mut tree = Tree::guest(words);
+    let mut tree = Tree::guest(words)?;
     let root = tree.root();
     let (domain, inputs) = header(iv, root, claims)?;
     let mut writer = Writer {
@@ -480,12 +530,12 @@ fn generate(
                 writer.scalar(x.scalar());
             }
             let queries = writer.queries(depth, policy.queries[i])?;
-            tree.open(&queries, &mut writer.back);
+            tree.open(&queries, &mut writer.back)?;
             for _ in 0..mu {
                 writer.fold(&mut table, &mut weights);
             }
         } else {
-            let next = Tree::extension(&table, mu - policy.folds[i + 1], policy.log_inv_rates[i + 1]);
+            let next = Tree::extension(&table, mu - policy.folds[i + 1], policy.log_inv_rates[i + 1])?;
             writer.root(next.root());
             let point: Vec<_> = (0..mu).map(|_| writer.sponge.sample()).collect();
             let ood = table
@@ -496,7 +546,7 @@ fn generate(
                 .scalar();
             writer.scalar(ood);
             let queries = writer.queries(depth, policy.queries[i])?;
-            tree.open(&queries, &mut writer.back);
+            tree.open(&queries, &mut writer.back)?;
             let lambda = writer.sponge.sample();
             glue(&mut weights, &point, lambda, &queries);
             tree = next;
@@ -616,7 +666,12 @@ fn scalar_tree(mut table: Vec<u64>, width: usize, mu: usize) -> Tree {
     for i in (1..len).rev() {
         hashes[i] = hash_pair(hashes[2 * i], hashes[2 * i + 1]);
     }
-    Tree { width, table, hashes }
+    Tree {
+        width,
+        table,
+        hashes,
+        resident: None,
+    }
 }
 
 #[test]
@@ -636,13 +691,13 @@ fn guest_opening_matches_scalar_bytes() -> Result<(), VerifierError> {
                 *x = (i as u64).wrapping_mul(0x91b4_fd31_5fac_0913);
             }
         }
-        let tree = Tree::build(rows.clone(), width, MU);
+        let tree = Tree::build(rows.clone(), width, MU)?;
         let scalar = scalar_tree(rows, width, MU);
         assert_eq!(tree.table, scalar.table);
         assert_eq!(tree.hashes, scalar.hashes);
         for (w, t) in [(&mut fast, tree), (&mut reference, scalar)] {
             w.root(t.root());
-            t.open(&[1023, 0, 513, 512, 513, 17], &mut w.back);
+            t.open(&[1023, 0, 513, 512, 513, 17], &mut w.back)?;
         }
     }
     assert_eq!(fast.back, reference.back);

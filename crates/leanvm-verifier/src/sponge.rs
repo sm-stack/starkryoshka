@@ -248,11 +248,17 @@ pub(crate) fn pairs(children: &[OuterDigest]) -> [OuterDigest; 4] {
 impl Sponge {
     /// Search in increasing windows and replay only the minimum on the
     /// transcript so that the cursor and saved squeeze are exact.
-    pub(crate) fn grind(&mut self, mask: u64) -> Option<E> {
+    pub fn grind(&mut self, mask: u64) -> Option<E> {
         use rayon::prelude::*;
         const BATCH: u64 = 1 << 14;
         if self.n_pending > 0 {
             self.duplex();
+        }
+        if let Some(a) = crate::opening::ACCELERATOR.get()
+            && let Some(n) = a.grind(core::array::from_fn(|i| self.state[RATE + i]), mask).ok()?
+        {
+            let nonce = E::new(n, 0, 0);
+            return (self.absorb_nonce(nonce) & mask == 0).then_some(nonce);
         }
         let mut template = [[Fp::ZERO; 4]; WIDTH];
         for (slot, &v) in template[RATE..].iter_mut().zip(&self.state[RATE..]) {

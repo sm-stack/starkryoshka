@@ -6,7 +6,7 @@ use super::{
 };
 use super::{
     StageA,
-    accelerator::{ACCELERATOR, Resident, Table},
+    accelerator::{ACCELERATOR, Dense, Resident, Table},
     verifier::Coset,
 };
 use rayon::prelude::*;
@@ -16,17 +16,7 @@ use std::{borrow::Cow, sync::Arc};
 /// Below this many elements, threads cost more than they save.
 const SERIAL: usize = 1 << 13;
 
-fn fold(table: &mut Vec<Ef>, coin: Ef) -> Result<()> {
-    if table.len() > 4096
-        && let Some(a) = ACCELERATOR.get()
-        && let Some(values) = a.fold(table, coin)?
-    {
-        if values.len() != table.len() / 2 {
-            return Err(Error::Relation);
-        }
-        *table = values;
-        return Ok(());
-    }
+fn fold(table: &mut Vec<Ef>, coin: Ef) {
     if starkryoshka_field::packed::ENABLED && table.len() > 2 * SERIAL {
         debug_assert_eq!(table.len() % 8, 0);
         *table = table
@@ -37,7 +27,7 @@ fn fold(table: &mut Vec<Ef>, coin: Ef) -> Result<()> {
             .map(|v| starkryoshka_field::packed::fold4(v, coin))
             .collect::<Vec<_>>()
             .into_flattened();
-        return Ok(());
+        return;
     }
     if table.len() > 2 * SERIAL {
         *table = table
@@ -45,11 +35,10 @@ fn fold(table: &mut Vec<Ef>, coin: Ef) -> Result<()> {
             .with_min_len(SERIAL / 2)
             .map(|v| interpolate(v[0], v[1], coin))
             .collect();
-        return Ok(());
+        return;
     }
     starkryoshka_field::packed::fold_in_place(table, coin);
     table.truncate(table.len() / 2);
-    Ok(())
 }
 
 /// Evaluate a Boolean table with the low variable first.
@@ -62,7 +51,7 @@ pub fn evaluate<T: Copy + Into<Ef>>(table: &[T], point: &[Ef]) -> Result<Ef> {
     }
     let mut values = table.iter().copied().map(Into::into).collect();
     for &coin in point {
-        fold(&mut values, coin)?;
+        fold(&mut values, coin);
     }
     Ok(values[0])
 }
@@ -1049,13 +1038,7 @@ fn weights<D: Copy>(p: WhirParams, s: Statement<D>, beta: Ef) -> Vec<Ef> {
     weights
 }
 
-fn messages(table: &[Ef], weights: &[Ef]) -> Result<[Ef; 2]> {
-    if table.len() > 4096
-        && let Some(a) = ACCELERATOR.get()
-        && let Some(msg) = a.messages(table, weights)?
-    {
-        return Ok(msg);
-    }
+fn messages(table: &[Ef], weights: &[Ef]) -> [Ef; 2] {
     let part = |(table, weights): (&[Ef], &[Ef])| {
         let mut result = [Ef::ZERO; 2];
         for (a, b) in table
@@ -1069,11 +1052,11 @@ fn messages(table: &[Ef], weights: &[Ef]) -> Result<[Ef; 2]> {
         }
         result
     };
-    Ok(table
+    table
         .par_chunks(SERIAL)
         .zip(weights.par_chunks(SERIAL))
         .map(part)
-        .reduce(|| [Ef::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]))
+        .reduce(|| [Ef::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
 }
 
 /// One product term of a linear functional: the weight of the coefficient at
@@ -1084,6 +1067,64 @@ pub struct Tensor {
     pub rows: Vec<Ef>,
     /// Weights of the high index bits. Missing entries are zero.
     pub cols: Vec<Ef>,
+}
+
+struct Block(Vec<Box<dyn Dense>>);
+impl Block {
+    fn start(
+        lazy: Option<&Lazy<'_>>,
+        table: &[Ef],
+        weight: &[Ef],
+        folds: usize,
+    ) -> Result<Option<Self>> {
+        let Some(a) = ACCELERATOR.get() else {
+            return Ok(None);
+        };
+        if let Some(state) = lazy {
+            let mut sessions = Vec::new();
+            for (sum, term) in state.sums.iter().zip(&state.terms) {
+                let Some(session) = a.dense(sum, &term.rows, folds)? else {
+                    return Ok(None);
+                };
+                sessions.push(session);
+            }
+            Ok(Some(Self(sessions)))
+        } else {
+            Ok(a.dense(table, weight, folds)?.map(|s| Self(vec![s])))
+        }
+    }
+    fn messages(&mut self) -> Result<[Ef; 2]> {
+        let mut out = [Ef::ZERO; 2];
+        for session in &mut self.0 {
+            let [a, b] = session.messages()?;
+            out[0] += a;
+            out[1] += b;
+        }
+        Ok(out)
+    }
+    fn read(
+        mut self,
+        lazy: Option<&mut Lazy<'_>>,
+        table: &mut Vec<Ef>,
+        weight: &mut Vec<Ef>,
+        coins: &[Ef],
+    ) -> Result<()> {
+        if let Some(state) = lazy {
+            state.coins.extend_from_slice(coins);
+            for (session, term) in self.0.into_iter().zip(&mut state.terms) {
+                term.rows.truncate(term.rows.len() >> coins.len());
+                session.read(None, &mut term.rows)?;
+            }
+        } else {
+            table.truncate(table.len() >> coins.len());
+            weight.truncate(table.len());
+            self.0
+                .pop()
+                .ok_or(Error::Relation)?
+                .read(Some(table), weight)?;
+        }
+        Ok(())
+    }
 }
 
 /// The opening of both tables before the first folds, without dense weights.
@@ -1136,21 +1177,20 @@ impl<'t> Lazy<'t> {
         };
         self.sums.iter().zip(&self.terms).map(term).sum()
     }
-    fn messages(&self) -> Result<[Ef; 2]> {
+    fn messages(&self) -> [Ef; 2] {
         let mut out = [Ef::ZERO; 2];
         for (sum, t) in self.sums.iter().zip(&self.terms) {
-            let [a, b] = messages(sum, &t.rows)?;
+            let [a, b] = messages(sum, &t.rows);
             out = [out[0] + a, out[1] + b];
         }
-        Ok(out)
+        out
     }
-    fn fold(&mut self, coin: Ef) -> Result<()> {
+    fn fold(&mut self, coin: Ef) {
         for (sum, t) in self.sums.iter_mut().zip(&mut self.terms) {
-            fold(sum, coin)?;
-            fold(&mut t.rows, coin)?;
+            fold(sum, coin);
+            fold(&mut t.rows, coin);
         }
         self.coins.push(coin);
-        Ok(())
     }
     /// The folded combination of both tables and its dense weights.
     fn finish(self) -> [Vec<Ef>; 2] {
@@ -1520,10 +1560,19 @@ impl<'a, H: Backend> Committed<'a, H> {
             let before = rank.as_ref().map(Rank::snapshot);
             let mut coins = [Ef::ZERO; super::MAX_BLOCK.ilog2() as usize];
             let coins = &mut coins[..p.k(i) as usize];
+            // A private rank certificate reads individual weights every fold.
+            let mut block = if rank.is_none() {
+                Block::start(lazy.as_ref(), &table, &weight, coins.len())?
+            } else {
+                None
+            };
             for slot in &mut *coins {
-                let msg = lazy
-                    .as_ref()
-                    .map_or_else(|| messages(&table, &weight), Lazy::messages)?;
+                let msg = if let Some(device) = &mut block {
+                    device.messages()?
+                } else {
+                    lazy.as_ref()
+                        .map_or_else(|| messages(&table, &weight), Lazy::messages)
+                };
                 for value in msg {
                     out.field(value);
                 }
@@ -1533,12 +1582,19 @@ impl<'a, H: Backend> Committed<'a, H> {
                 if let Some(check) = &mut rank {
                     check.fold(&weight, coin)?;
                 }
-                if let Some(state) = &mut lazy {
-                    state.fold(coin)?;
+                if let Some(device) = &mut block {
+                    for session in &mut device.0 {
+                        session.fold(coin)?;
+                    }
+                } else if let Some(state) = &mut lazy {
+                    state.fold(coin);
                 } else {
-                    fold(&mut table, coin)?;
-                    fold(&mut weight, coin)?;
+                    fold(&mut table, coin);
+                    fold(&mut weight, coin);
                 }
+            }
+            if let Some(device) = block {
+                device.read(lazy.as_mut(), &mut table, &mut weight, coins)?;
             }
             if let Some(state) = lazy.take() {
                 [table, weight] = state.finish();
@@ -1695,13 +1751,13 @@ fn finish<H: Backend>(
     weight: &mut Vec<Ef>,
 ) -> Result<()> {
     while table.len() > 1 {
-        let msg = messages(table, weight)?;
+        let msg = messages(table, weight);
         for v in msg {
             out.field(v);
         }
         let x = sumcheck(&mut st.t, used, msg, &mut st.claim, false)?;
-        fold(table, x)?;
-        fold(weight, x)?;
+        fold(table, x);
+        fold(weight, x);
         used += 1;
     }
     if table[0] * weight[0] != st.claim {

@@ -9,25 +9,35 @@ use starkryoshka_transcript::{
 };
 use starkryoshka_whir::{
     self as whir,
-    accelerator::{ACCELERATOR, Accelerator, Resident, Table},
+    accelerator::{ACCELERATOR, Accelerator, Dense, Resident, Table},
 };
 use std::sync::Mutex;
 
 mod beep_tree;
+mod guest;
 mod oracle;
+mod rows;
+use starkryoshka_leanvm_verifier::opening;
+use starkryoshka_rvm::accelerator as row;
 
 struct Engine {
     gpu: Arc<Gpu>,
     plans: [beep_tree::Plan; 2],
     arena: Mutex<[Buf; 2]>,
     consumer: Arc<CudaStream>,
+    domains: Mutex<HashMap<(u32, u32, bool), Arc<oracle::Domain>>>,
 }
 
 #[derive(Clone)]
 struct Provider(Arc<Engine>);
 
 pub fn install() -> Result<()> {
-    if GRINDER.get().is_some() || ACCELERATOR.get().is_some() || encoding::ENCODER.get().is_some() {
+    if row::ACCELERATOR.get().is_some()
+        || opening::ACCELERATOR.get().is_some()
+        || GRINDER.get().is_some()
+        || ACCELERATOR.get().is_some()
+        || encoding::ENCODER.get().is_some()
+    {
         return Err("prover provider already installed".into());
     }
     let gpu = Arc::new(Gpu::new(false)?);
@@ -41,6 +51,7 @@ pub fn install() -> Result<()> {
         plans,
         arena,
         consumer,
+        domains: Mutex::default(),
     }));
     GRINDER
         .set(Box::new(provider.clone()))
@@ -48,6 +59,12 @@ pub fn install() -> Result<()> {
     ACCELERATOR
         .set(Box::new(provider.clone()))
         .map_err(|_| "WHIR already installed")?;
+    row::ACCELERATOR
+        .set(Box::new(provider.clone()))
+        .map_err(|_| "row prover already installed")?;
+    opening::ACCELERATOR
+        .set(Box::new(provider.clone()))
+        .map_err(|_| "guest prover already installed")?;
     encoding::ENCODER
         .set(Box::new(provider))
         .map_err(|_| "BEEP already installed")?;
@@ -123,6 +140,10 @@ impl Gpu {
     }
 }
 
+enum Binary {
+    Beep(u8),
+    Guest,
+}
 struct Tree {
     gpu: Arc<Gpu>,
     nodes: Buf,
@@ -132,8 +153,8 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(gpu: Arc<Gpu>, mut nodes: Buf, leaves: u32, binary: Option<u8>) -> Result<Self> {
-        let arity = if let Some(round) = binary {
+    fn new(gpu: Arc<Gpu>, mut nodes: Buf, leaves: u32, binary: Option<Binary>) -> Result<Self> {
+        let arity = if let Some(kind) = binary {
             let mut src = 0usize;
             for depth in (0..leaves.ilog2()).rev() {
                 let count = 1u32 << depth;
@@ -145,15 +166,26 @@ impl Tree {
                     block_dim: (count.min(256), 1, 1),
                     shared_mem_bytes: 0,
                 };
-                launch!(
-                    gpu,
-                    "node05",
-                    cfg,
-                    &children.slice(src..),
-                    &mut parents,
-                    &u32::from(round),
-                    &depth
-                )?;
+                match kind {
+                    Binary::Guest => launch!(
+                        gpu,
+                        "guest_nodes",
+                        cfg,
+                        &children.slice(src..),
+                        &gpu.keys,
+                        &mut parents,
+                        &count
+                    )?,
+                    Binary::Beep(round) => launch!(
+                        gpu,
+                        "node05",
+                        cfg,
+                        &children.slice(src..),
+                        &mut parents,
+                        &u32::from(round),
+                        &depth
+                    )?,
+                }
                 src = dst;
             }
             2

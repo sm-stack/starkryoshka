@@ -671,8 +671,9 @@ mod prover {
         horner, one_tree_row, opened_row, public_words, relation, start, sumcheck_round,
     };
     use crate::{
+        accelerator::{self, Job},
         air::terms,
-        layout::{sel, slot},
+        layout::sel,
         poly::{eq_table, interpolate},
         witness::{Trace, auxiliary, row},
     };
@@ -746,27 +747,13 @@ mod prover {
             )
     }
 
-    /// Openings of the given columns, then of the leading `next` columns one
-    /// row further.
-    fn openings<const N: usize>(
-        table: &[Fp],
-        eq: &[Ef],
-        row_log: usize,
-        columns: &[usize],
-        next: usize,
-    ) -> [Ef; N] {
-        let list: Vec<(usize, usize)> = (columns.iter().map(|&c| (c, 0)))
-            .chain((0..next).map(|c| (c, 1)))
-            .collect();
-        let values: Vec<Ef> = list
-            .into_par_iter()
-            .map(|(col, skip)| {
-                let at = slot(0, col, row_log);
-                let values = &table[at + skip..at + (1 << row_log)];
-                values.iter().zip(eq).map(|(&v, &e)| e * v).sum()
-            })
-            .collect();
-        core::array::from_fn(|i| values[i])
+    // The last fold already evaluated every shifted and unshifted
+    // column. Reuse it instead of scanning both base tables again.
+    struct FinalRow {
+        point: Vec<Ef>,
+        claim: Ef,
+        main: [Ef; MAIN_OPENINGS],
+        aux: [Ef; AUX_OPENINGS],
     }
 
     /// The batched opening functional: the columns of this row, then the
@@ -802,7 +789,8 @@ mod prover {
         mut claim: Ef,
         rho: &[Ef],
         honest: bool,
-    ) -> Result<(Vec<Ef>, Ef)> {
+        mut device: accelerator::Session,
+    ) -> Result<FinalRow> {
         let row_log = air.row_log();
         let mut point = Vec::with_capacity(row_log);
         // The folded table is wide. It is stored only once it is small, and
@@ -810,7 +798,11 @@ mod prover {
         let mut table: Vec<[Ef; WIDTH]> = Vec::new();
         for j in 0..row_log {
             let eq = eq_table(&rho[j + 1..]);
-            let folds = eq_table(&point);
+            let folds = if device.is_none() && table.is_empty() {
+                eq_table(&point)
+            } else {
+                Vec::new()
+            };
             let base = |r: usize| {
                 let mut out = [Ef::ZERO; WIDTH];
                 for (i, &e) in folds.iter().enumerate() {
@@ -834,7 +826,9 @@ mod prover {
             } else {
                 usize::MAX
             };
-            let mut values = if j <= LAZY_ROUNDS {
+            let mut values = if let Some(rows) = &mut device {
+                rows.samples(&eq, if honest { 1 << omit } else { 0 })?
+            } else if table.is_empty() {
                 round_values(omit, &eq, evaluate, base)
             } else {
                 round_values(omit, &eq, evaluate, |r| table[r])
@@ -854,11 +848,16 @@ mod prover {
             let r = sumcheck_round(t, b"zerocheck", j, &message, rho[j], &mut claim)?;
             let fold =
                 |a: [Ef; WIDTH], b: [Ef; WIDTH]| core::array::from_fn(|c| a[c] + r * (b[c] - a[c]));
-            if j >= LAZY_ROUNDS {
+            if device.is_some() {
+                if eq.len() == accelerator::TAIL {
+                    table.resize(accelerator::TAIL, [Ef::ZERO; WIDTH]);
+                }
+                accelerator::fold(&mut device, r, eq.len(), table.as_flattened_mut())?;
+            } else if j >= LAZY_ROUNDS || !table.is_empty() {
                 table = (0..eq.len())
                     .into_par_iter()
                     .map(|i| {
-                        if j == LAZY_ROUNDS {
+                        if table.is_empty() {
                             fold(base(2 * i), base(2 * i + 1))
                         } else {
                             fold(table[2 * i], table[2 * i + 1])
@@ -868,7 +867,13 @@ mod prover {
             }
             point.push(r);
         }
-        Ok((point, claim))
+        let last = table.first().ok_or(RvmError::Statement)?;
+        Ok(FinalRow {
+            point,
+            claim,
+            main: core::array::from_fn(|i| last[i]),
+            aux: core::array::from_fn(|i| last[MAIN_OPENINGS + i]),
+        })
     }
 
     /// Prove one execution.
@@ -922,7 +927,20 @@ mod prover {
         let mut rho = vec![Ef::ZERO; row_log];
         t.challenge_fields(b"rho", 0, &mut rho)?;
 
-        let (point, claim) = zerocheck(
+        let device = accelerator::start(1 << row_log, |a| {
+            if let Some(layout) = (l as &dyn core::any::Any).downcast_ref::<crate::layout::Layout>()
+            {
+                a.start(Job::Generic(layout, &relation, [&trace.main, &aux]))
+            } else {
+                Ok(None)
+            }
+        })?;
+        let FinalRow {
+            point,
+            claim,
+            main,
+            aux: opened,
+        } = zerocheck(
             &mut t,
             &mut out,
             [&trace.main, &aux],
@@ -931,12 +949,9 @@ mod prover {
             Ef::ZERO,
             &rho,
             honest,
+            device,
         )?;
         let eq = eq_table(&point);
-        let all: Vec<usize> = (0..COLS).collect();
-        let used: Vec<usize> = (0..3).chain(INV..INV + 3 * PAIRS).collect();
-        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, row_log, &all, NEXT_COLS);
-        let opened: [Ef; AUX_OPENINGS] = openings(&aux, &eq, row_log, &used, 3);
         if honest {
             let selectors = l.selectors_at_point(&mut Native, &point);
             let row = opened_row(&main, &opened);
@@ -999,7 +1014,9 @@ mod prover {
         let [alpha] = challenges(&mut t, b"alpha")?;
         let relation = relation(key, public, bus, alpha)?;
         let batch = batch(&leaf.term, leaf.lambda);
-        let (point, claim) = zerocheck(
+        let FinalRow {
+            point, claim, main, ..
+        } = zerocheck(
             &mut t,
             &mut out,
             [&trace.main, &aux],
@@ -1008,10 +1025,9 @@ mod prover {
             relation.alpha[CHIP_CONSTRAINTS] * leaf.claim,
             &leaf.row[..row_log],
             honest,
+            None,
         )?;
         let eq = eq_table(&point);
-        let all: Vec<usize> = (0..COLS).collect();
-        let main: [Ef; MAIN_OPENINGS] = openings(&trace.main, &eq, row_log, &all, NEXT_COLS);
         if honest {
             let selectors = l.selectors_at_point(&mut Native, &point);
             let row = one_tree_row(&main);

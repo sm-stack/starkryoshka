@@ -34,3 +34,9 @@ mod mock;
 pub fn install() -> Result<()> {
     Err("CUDA disabled. Run make cuda-prove on a Linux NVIDIA host.".into())
 }
+
+#[cfg(any(feature = "cuda", test))]
+mod rows;
+
+#[cfg(test)]
+mod guest_tests;
