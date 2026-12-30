@@ -12,8 +12,10 @@ verification path costing about **4.57M gas** per cold Osaka transaction.
 
 Both paths finish at the [universal verifier](contracts/). A new application
 can register a compatible program chain and key without deploying its own
-verifier. Contracts can recompute a circuit's `publicValuesHash` with one
-Keccak-256 call through the [Solidity helpers](contracts/README.md#keccak-256-public-inputs).
+verifier. For circuits wrapped with `BlueprintExecution::new_keccak`, contracts
+can recompute `publicValuesHash` with one Keccak-256 call through the
+[Solidity helpers](contracts/README.md#keccak-256-public-inputs). The default
+`BlueprintExecution::new` uses Poseidon2 instead.
 Review the circuit and its public inputs separately.
 
 ## Quickstart
@@ -71,9 +73,12 @@ uses 410,331 of 524,288 RVM N25 rows with the paired Rate16 opening.
 | `leanpcs` | 0.98 s | 4,566,299 gas |
 | `sp1` | 1.64 s | 4,573,487 gas |
 
-Wrapping times are warm five-stage totals, excluding preparation. Four of
-the five routes finish in under a second. Four concurrent `leanpcs` wraps
-(`cuda-prove --concurrent 4`) reach 1.06 proofs/s on one GPU.
+Wrapping times are warm five-stage totals, excluding preparation, measured at
+`2907bb0` on an RTX 5090 with a 5.1 GHz 16-vCPU host. Four concurrent wraps
+(`cuda-prove --route leanpcs --concurrent 4`) reached 1.06 proofs/s there.
+Host speed matters: with a 3.2 GHz host, [PR #5](https://github.com/sm-stack/starkryoshka/pull/5)
+measured 0.77 s for `zisk`, 1.01 s for `gkr-keccak`, `leanvm` and `leanpcs`,
+1.62 s for `sp1`, and 1.04 proofs/s.
 
 Client proving and [GPU wrapping](prover/prover-cuda/README.md) are separate
 measurements. The [Osaka receipts](core/l1-verifier/fixtures/osaka.json)

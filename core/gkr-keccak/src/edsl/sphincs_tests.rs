@@ -83,7 +83,17 @@ fn forest_index(p: Params, d: &[u8; 32], c: usize) -> Option<u32> {
         }),
     )
 }
-fn verify(p: Params, pk: &[u8], m: &[u8], mut sig: &[u8]) -> Option<Vec<u8>> {
+fn verify(p: Params, pk: &[u8], m: &[u8], sig: &[u8]) -> Option<Vec<u8>> {
+    verify_targets(p, [p.target; 3], pk, m, sig)
+}
+// Per-layer digit sums in place of p.target.
+fn verify_targets(
+    p: Params,
+    targets: [usize; 3],
+    pk: &[u8],
+    m: &[u8],
+    mut sig: &[u8],
+) -> Option<Vec<u8>> {
     let d = digest(sig.split_off(..20)?, pk, m);
     let (tree, leaf) = position(p, &d)?;
     let mut key = Address {
@@ -106,7 +116,8 @@ fn verify(p: Params, pk: &[u8], m: &[u8], mut sig: &[u8]) -> Option<Vec<u8>> {
             key.leaf = u32::try_from(key.tree % (1 << h)).ok()?;
             key.tree >>= h;
         }
-        let code = key.code(signed, sig.split_off(..4)?, p)?;
+        let target = targets[usize::from(layer)];
+        let code = key.code(signed, sig.split_off(..4)?, Params { target, ..p })?;
         let mut ends = Vec::new();
         for (i, &x) in (0..).zip(&code) {
             ends.extend(key.chain(i, u32::from(x)..15, sig.split_off(..20)?.try_into().ok()?));
@@ -124,8 +135,8 @@ fn verify(p: Params, pk: &[u8], m: &[u8], mut sig: &[u8]) -> Option<Vec<u8>> {
 
 // Deterministic, synthetic signer. Paths use fixed siblings, so each layer
 // signs whatever root lies below it. Only the top leaf fixes PK.root: keep
-// leaf zero and choose R to address it.
-fn sign(p: Params, msg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+// leaf zero and choose R to address it. Targets are digit sums per layer.
+fn sign(p: Params, targets: [usize; 3], msg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let secret = |layer: u8, i: u32| Some([layer * 40 + u8::try_from(i).ok()?; 20]);
     let chains = u32::try_from(p.chains).ok()?;
     let climb = |k: Address| {
@@ -169,8 +180,11 @@ fn sign(p: Params, msg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
             key.leaf = u32::try_from(key.tree % (1 << h)).ok()?;
             key.tree >>= h;
         }
-        let (counter, digits) =
-            (0u32..).find_map(|n| Some((n, key.code(signed, &n.to_be_bytes(), p)?)))?;
+        let target = targets[usize::from(layer)];
+        let (counter, digits) = (0u32..).find_map(|n| {
+            let code = key.code(signed, &n.to_be_bytes(), Params { target, ..p })?;
+            Some((n, code))
+        })?;
         sig.extend(counter.to_be_bytes());
         for (i, x) in (0..).zip(digits) {
             sig.extend(key.chain(i, 0..u32::from(x), secret(layer, i)?));
@@ -274,15 +288,24 @@ fn exercise(p: Params, cases: &[Case]) -> Result<Blueprint, &'static str> {
         *w.words.last_mut().ok_or("signature")? ^= 1 << bit;
         reject(&w, &public);
     }
-    // Salts that miss the digit sum by one. All hashes and the root still
-    // agree, so a circuit with that other target accepts the same inputs
-    // and only the sum check separates the two.
+    // Salts that miss the digit sum by one in a single layer. All hashes
+    // and the root still agree under the signer's targets, so each layer's
+    // own sum check must reject.
+    for layer in 0..3 {
+        let mut targets = [p.target; 3];
+        targets[layer] -= 1;
+        let (pk, sig) = sign(p, targets, m).ok_or("sign")?;
+        assert!(verify_targets(p, targets, &pk, m, &sig).is_some());
+        assert!(verify(p, &pk, m, &sig).is_none());
+        reject(&inputs(&sig), &[words(&pk), words(m)].concat());
+    }
+    // With all layers off by one, a circuit with that target accepts the
+    // same inputs. Only the sum checks separate the two circuits.
     let other = Params {
         target: p.target - 1,
         ..p
     };
-    let (pk, sig) = sign(other, m).ok_or("sign")?;
-    assert!(verify(other, &pk, m, &sig).is_some() && verify(p, &pk, m, &sig).is_none());
+    let (pk, sig) = sign(p, [other.target; 3], m).ok_or("sign")?;
     let public = [words(&pk), words(m)].concat();
     let off_target = circuit(other)?;
     assert!(off_target.eval_native(&inputs(&sig), &public));
@@ -292,7 +315,7 @@ fn exercise(p: Params, cases: &[Case]) -> Result<Blueprint, &'static str> {
 }
 fn signed(p: Params, byte: u8) -> Result<Case, &'static str> {
     let m = vec![byte; 40];
-    let (pk, sig) = sign(p, &m).ok_or("sign")?;
+    let (pk, sig) = sign(p, [p.target; 3], &m).ok_or("sign")?;
     Ok(Case { pk, m, sig })
 }
 #[test]
