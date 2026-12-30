@@ -36,7 +36,7 @@ circuit.verify(&public, &proof).map_err(|_| "verify")?;
 ```
 
 The [circuit builder](core/gkr-keccak/README.md#circuit-builder) supports batches
-of up to 32,768 rows. Indexed proofs share a single WHIR opening for the
+of up to 65,536 rows. Indexed proofs share a single WHIR opening for the
 masked witness and public wiring.
 
 Try the [transfer](sdk/starkryoshka-sdk/examples/shielded_transfer.rs) or

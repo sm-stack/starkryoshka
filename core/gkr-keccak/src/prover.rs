@@ -6,7 +6,7 @@ use alloc::{vec, vec::Vec};
 /// Unpadded permutation state in x + 5y order.
 pub type State = [u64; 25];
 
-/// A power-of-two batch with 4 to 32,768 independent instances.
+/// A power-of-two batch with 4 to 65,536 independent instances.
 pub struct KeccakBatch {
     pub(crate) states: Vec<Vec<State>>,
     pub(crate) intermediates: Vec<Vec<State>>,

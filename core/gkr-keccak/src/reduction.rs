@@ -757,7 +757,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         let split = if !self.ledger.indexed && p.len() == 12 {
             12
         } else {
-            11
+            // At nine variables eq_kernel switches to challenge-indexed
+            // multiplication tables. Keep each recorded factor at most
+            // eight variables so fixed columns are independent of the proof.
+            11.max(p.len() - 8)
         };
         let hi = eq_kernel(&p[6..split]);
         let top = eq_kernel(&p[split..]);

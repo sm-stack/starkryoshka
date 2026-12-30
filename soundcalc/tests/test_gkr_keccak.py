@@ -73,7 +73,7 @@ def test_materialized_n25(rate, rows, checks, bits):
 @pytest.mark.parametrize("suite", [leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE])
 @pytest.mark.parametrize("batch,n", [
     (64, 16), (128, 17), (256, 17), (512, 18),
-    (1024, 18), (2048, 19), (4096, 20), (8192, 21), (16384, 22), (32768, 23),
+    (1024, 18), (2048, 19), (4096, 20), (8192, 21), (16384, 22), (32768, 23), (65536, 24),
 ])
 @pytest.mark.parametrize("profile", [track2.N25, track2.N26])
 def test_blueprint(suite, batch, n, profile):
@@ -109,7 +109,7 @@ def test_indexed_materialized_n25(rate, shape, rows, checks, bits):
     assert leanpcs.bits(total) == pytest.approx(bits, rel=0, abs=1e-12)
 
 
-@pytest.mark.parametrize("batch", [1 << log for log in range(6, 16)])
+@pytest.mark.parametrize("batch", [1 << log for log in range(6, 17)])
 @pytest.mark.parametrize("index_n", range(16, 27))
 @pytest.mark.parametrize("rate", [leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE])
 def test_indexed_full_height(batch, index_n, rate):
@@ -131,7 +131,7 @@ def test_indexed_full_height(batch, index_n, rate):
 
 
 def test_bad_indexed_shape():
-    for bad in (32, 8193, 65536):
+    for bad in (32, 8193, 65537, 131072):
         with pytest.raises(ValueError):
             gkr.blueprint_dimensions(bad)
     for bad in (15, 27):

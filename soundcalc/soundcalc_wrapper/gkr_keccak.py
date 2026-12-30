@@ -73,7 +73,7 @@ def compose(rate, depth=32, profile=track2.N25):
 
 def blueprint_dimensions(batch):
     """Return (GKR variables, word variables, masked commitment variables)."""
-    if not 64 <= batch <= 32768 or batch & (batch - 1):
+    if not 64 <= batch <= 65536 or batch & (batch - 1):
         raise ValueError("unsupported batch")
     b = batch.bit_length() - 1
     w = b + (6 if batch < 256 else 5)

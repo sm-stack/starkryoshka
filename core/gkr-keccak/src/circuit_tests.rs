@@ -186,7 +186,7 @@ fn construction_and_comparison() -> Test {
     c.keccak256(&[x; 17]);
     assert!(c.compile().is_ok());
     let mut c = CircuitBuilder::new();
-    for _ in 0..32769 {
+    for _ in 0..65537 {
         c.keccak256(&[]);
     }
     assert!(c.compile().is_err());
@@ -266,25 +266,29 @@ fn key_binding_and_full_block_padding() -> Test {
 
 #[test]
 fn dynamic_layouts() -> Test {
-    for log in 6..=15 {
+    for log in 6..=crate::MAX_LOG_BATCH {
         let mut c = CircuitBuilder::new();
         for _ in 0..1 << log {
             c.keccak256(&[]);
         }
         let bp = c.compile().map_err(|_| "layout")?;
         assert_eq!(bp.batch_size(), 1 << log);
+        assert_eq!(
+            bp.committed_n(),
+            [16, 17, 17, 18, 18, 19, 20, 21, 22, 23, 24][log - 6]
+        );
+        // Check every layout in debug. Run the largest proofs in release.
+        if cfg!(debug_assertions) && log > crate::STANDARD_LOG_BATCH {
+            continue;
+        }
         let proof = bp
             .prove::<Poseidon2Rate4>(&Inputs::default(), &[])
             .map_err(|_| "prove")?;
         bp.verify(&[], &proof).map_err(|_| "verify")?;
-        assert_eq!(
-            bp.committed_n(),
-            [16, 17, 17, 18, 18, 19, 20, 21, 22, 23][log - 6]
-        );
-        if log == 15 {
+        if log == crate::MAX_LOG_BATCH {
             // Exercise the high slot and exponent bits on the complete table.
             let key = bp.preprocess::<Poseidon2Rate4>().map_err(|_| "index")?;
-            assert_eq!(key.vk().committed_n(), 23);
+            assert_eq!(key.vk().committed_n(), 24);
             let proof = key
                 .prove_succinct(&Inputs::default(), &[])
                 .map_err(|_| "indexed proof")?;

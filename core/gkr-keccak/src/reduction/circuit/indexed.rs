@@ -222,6 +222,8 @@ impl<H: HashSuite> BlueprintVk<H> {
         } else {
             coefficients
         };
+        // Release the per-slot transpose before expanding the public index.
+        drop(weights);
         let w = game.send_public::<WIDTH>(coefficients)?;
         let beta = sample(&mut game.sponge);
         let mix = sample(&mut game.sponge);
@@ -303,7 +305,7 @@ struct Layout {
 impl Layout {
     const fn new(log_batch: usize) -> Self {
         let (slot, lane) = if log_batch > crate::STANDARD_LOG_BATCH {
-            (21, 36)
+            (22, 38)
         } else {
             (20, 32)
         };
@@ -317,7 +319,7 @@ impl Layout {
     }
 
     fn factored(self) -> bool {
-        self.slot == 21
+        self.slot == 22
     }
 
     fn slot_bits(self) -> usize {
@@ -351,7 +353,14 @@ impl Layout {
     }
 }
 const GROUPS: usize = 23;
-const AFFINE: usize = 55 + 15 + 5;
+const AFFINE: usize = 57 + 16 + 5;
+const _: () = {
+    let layout = Layout::new(crate::MAX_LOG_BATCH);
+    assert!(layout.kind + 7 == u64::BITS as usize);
+    assert!(layout.lane - layout.slot == crate::MAX_LOG_BATCH);
+    assert!(crate::MAX_LOG_BATCH + 5 <= layout.slot);
+    assert!(layout.kind + crate::MAX_LOG_BATCH + 5 == AFFINE);
+};
 const COLS: usize = AFFINE + 7 + 2; // selectors, byte value and equality
 struct Factors {
     layout: Layout,

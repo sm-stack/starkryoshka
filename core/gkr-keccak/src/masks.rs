@@ -471,7 +471,7 @@ fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Re
 #[test]
 fn ring_switch_hides_both_parity_slices() {
     let mut rng = ChaCha12Rng::from_seed([39; 32]);
-    for batch in [64, 256, 1024, 2048, 4096, 8192, 16384, 32768] {
+    for batch in [64, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
         let log = crate::packed_len(batch).ilog2() as usize;
         let free = batch * if batch >= 256 { 30 } else { 32 };
         let mut point: Vec<_> = (0..log).map(|_| random(&mut rng)).collect();

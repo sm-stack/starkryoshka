@@ -114,7 +114,7 @@ impl GkrKeccakMembership {
         })
     }
 }
-const MAX_LOG_BATCH: usize = 15;
+const MAX_LOG_BATCH: usize = 16;
 const STANDARD_LOG_BATCH: usize = 12;
 
 fn half_share(log: usize) -> bool {

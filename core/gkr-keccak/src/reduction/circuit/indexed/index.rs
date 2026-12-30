@@ -308,8 +308,14 @@ fn projections(
 
 #[test]
 fn entry_rejects_overlapping_fields() {
-    for log in [12, 15] {
+    for log in 12..=16 {
         let layout = Layout::new(log);
+        assert!(
+            layout
+                .ranges()
+                .iter()
+                .all(|&(lo, hi)| (1..=8).contains(&(hi - lo)))
+        );
         for [k, slot, lane, src, dst] in [
             [1 << layout.slot, 0, 0, 0, 0],
             [0, 1 << layout.slot_bits(), 0, 0, 0],
@@ -324,8 +330,8 @@ fn entry_rejects_overlapping_fields() {
         }
     }
     assert_eq!(
-        Layout::new(15).entry((1 << 21) - 1, 32767, 127, 63, 63, Swapped),
-        Ok(((1 << 55) - 1) | (1 << 57) | (1 << 61))
+        Layout::new(16).entry((1 << 22) - 1, 65535, 127, 63, 63, Swapped),
+        Ok(((1 << 57) - 1) | (1 << 59) | (1 << 63))
     );
 }
 

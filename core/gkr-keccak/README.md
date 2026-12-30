@@ -77,7 +77,7 @@ circuit.verify(&public, &proof).unwrap();
   This gives exactly 920 permutations but exposes the digits and requires
   a different key for a different schedule. Use only where that disclosure
   is acceptable. The tiny parameters are for tests only.
-* Compilation picks the smallest power-of-two batch from 64 to 32,768.
+* Compilation picks the smallest power-of-two batch from 64 to 65,536.
   The default layout gives each permutation, group of six word selections
   or checked 64-bit add one row. Before doubling the batch, the compiler
   tries pairing selections that use the same selector. This fits up to
@@ -178,6 +178,7 @@ the whole program.
 | 8192 | 262144 | 1/2 | 21 | 108 |
 | 16384 | 524288 | 1/2 | 22 | 114 |
 | 32768 | 1048576 | 1/2 | 23 | 120 |
+| 65536 | 2097152 | 1/2 | 24 | 126 |
 
 From B = 256, lanes 30 and 31 are reserved random words. Each parity
 has B free positions per slice. The even positions must span 192 bits.
@@ -192,7 +193,7 @@ checks. The transcript reconstruction tests cover the original size.
 
 `soundcalc_wrapper.gkr_keccak.blueprint` models both N25 and N26.
 The minimum conditional interactive bound across the three suites and
-ten layouts exceeds 129.05 bits. The standalone proofs include the
+eleven layouts exceeds 129.05 bits. The standalone proofs include the
 arithmetic and opening only.
 
 ### Indexed Blueprint verification
@@ -217,7 +218,7 @@ masked root. Reuse only the public index. It contains one K word per
 sparse term, padded with zeroes. Each term encodes an exponent or output
 address, physical slot, lane, source and destination offsets, and an
 operation selector. Through B = 4096 the original 20/12/7/6/6/12-bit
-encoding is unchanged. Larger batches use 21/15/7/6/6/7 bits. The last
+encoding is unchanged. Larger batches use all 64 bits (22/16/7/6/6/7). The last
 seven bits select one of three groups and one of four kinds per group.
 Preprocessing rejects exponents that exceed the field width or indexes
 with more than 2²⁶ terms. The prover caches the commitment tree.
@@ -325,14 +326,17 @@ challenges, the algebraic degrees and one N25 wrapper under the existing BCHKS25
 | Rate16 | 399,269 | 101 | 129.079313911 |
 | Rate4 | 445,517 | 108 | 129.092159461 |
 
-The release test `large_indexed_blueprints_n25` also checks fixed columns
-across two inputs to a hash chain with a full first block. These counts
-depend on the index and public input sizes.
+The `large_indexed_blueprints_n25` release tests check fixed columns
+across two inputs to a hash chain with a full first block. Run the
+largest two sizes with `--ignored`. Row counts depend on the index
+and public input sizes.
 
 | B | Index log | n | Rate16 rows | Rate4 rows |
 |---:|---:|---:|---:|---:|
-| 8192 | 17 | 21 | 419,777 | 469,786 |
-| 16384 | 18 | 22 | 436,830 | 487,935 |
+| 8192 | 17 | 21 | 419,802 | 469,811 |
+| 16384 | 18 | 22 | 436,855 | 487,960 |
+| 32768 | 19 | 23 | 449,324 | 502,239 |
+| 65536 | 20 | 24 | 460,585 | 515,062 |
 
 ### Historical depth-32 Blueprint benchmarks (v1)
 

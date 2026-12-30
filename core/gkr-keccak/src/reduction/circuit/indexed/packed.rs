@@ -40,6 +40,27 @@ fn group_range(layout: Layout, j: usize) -> (usize, usize, usize) {
     }
 }
 
+// Reconstruct a folded row in LSB-first order without a scratch table.
+fn fold_chunk(words: &[u64], point: &[E], expand: &impl Fn(u64) -> [E; GROUPS]) -> [E; GROUPS] {
+    let Some((&r, lower)) = point.split_last() else {
+        return expand(words[0]);
+    };
+    let (a, b) = words.split_at(words.len() / 2);
+    let left = fold_chunk(a, lower, expand);
+    if a == b {
+        return left;
+    }
+    let right = fold_chunk(b, lower, expand);
+    from_fn(|j| {
+        let delta = xor(left[j], right[j]);
+        if delta == E::ZERO {
+            left[j]
+        } else {
+            xor(left[j], mul(r, delta))
+        }
+    })
+}
+
 impl Factors {
     // Each group reads at most eight bits, so all products on Boolean
     // addresses can be tabulated once per proof.
@@ -88,43 +109,41 @@ impl Factors {
             row[20] = bytes[(w >> self.layout.src & 255) as usize];
             row
         };
-        // Read packed word pairs twice instead of allocating a full table of
-        // 23 extension elements per word. Padding has no active selector,
-        // but its affine factors still participate in the subsequent folds.
-        let pairs = words.as_chunks::<2>().0;
-        let values = pairs
-            .par_iter()
-            .with_min_len(64)
-            .map(|&[a, b]| {
-                if a | b == 0 {
-                    [E::ZERO; D]
-                } else {
-                    sum::samples(&expand(a), &expand(b), |v| self.incidence::<sum::Fast>(v))
-                }
-            })
-            .reduce(|| [E::ZERO; D], |a, b| from_fn(|j| xor(a[j], b[j])));
-        let coefficients = sum::coefficients(values, claim);
-        let r = sum::advance(game, &mut claim, coefficients)?;
-        let rows = pairs
-            .par_iter()
-            .with_min_len(64)
-            .map(|&[a, b]| {
-                let left = expand(a);
-                if a == b {
-                    return left;
-                }
-                let right = expand(b);
-                from_fn(|j| {
-                    let delta = xor(left[j], right[j]);
-                    if delta == E::ZERO {
-                        left[j]
-                    } else {
-                        xor(left[j], mul(r, delta))
+        // Stream the first rounds from packed words until the expanded
+        // table fits in 2^20 rows, plus half that for folding.
+        // Padding has no active selector, but its affine factors still
+        // participate in every fold.
+        let mut point = Vec::new();
+        let mut width = 1;
+        loop {
+            let values = words
+                .par_chunks_exact(2 * width)
+                .with_min_len(64)
+                .map(|chunk| {
+                    if chunk.iter().all(|&word| word == 0) {
+                        return [E::ZERO; D];
                     }
+                    let (a, b) = chunk.split_at(width);
+                    sum::samples(
+                        &fold_chunk(a, &point, &expand),
+                        &fold_chunk(b, &point, &expand),
+                        |v| self.incidence::<sum::Fast>(v),
+                    )
                 })
-            })
+                .reduce(|| [E::ZERO; D], |a, b| from_fn(|j| xor(a[j], b[j])));
+            let coefficients = sum::coefficients(values, claim);
+            point.push(sum::advance(game, &mut claim, coefficients)?);
+            width *= 2;
+            if words.len() / width <= 1 << 20 {
+                break;
+            }
+        }
+        let rows = words
+            .par_chunks_exact(width)
+            .with_min_len(64)
+            .map(|chunk| fold_chunk(chunk, &point, &expand))
             .collect();
-        Ok((alloc::vec![r], claim, rows))
+        Ok((point, claim, rows))
     }
     fn bytes(&self, scale: E) -> [E; 256] {
         from_fn(|i| {
@@ -255,6 +274,7 @@ impl Factors {
             point.push(x);
             prefix = mul(prefix, xor(xor(E::ONE, r[i]), x));
         }
+        drop(linear);
         let low = kernel(&point);
         let rows = words
             .par_chunks_exact(low.len())
@@ -274,4 +294,20 @@ impl Factors {
             .collect();
         Ok((point, claim, rows))
     }
+}
+
+#[test]
+fn streamed_rows_match_dense_evaluation() {
+    let point = [E::new(5, 2, 1), E::new(7, 1, 0), E::new(1, 4, 6)];
+    let words = [7, 3, 7, 3, 1, 0, 0, 0];
+    let expand = |w| from_fn(|i| E::new(w, w * w, i as u64 + 1));
+    let weights = kernel(&point);
+    let dense = from_fn(|i| {
+        words
+            .iter()
+            .zip(&weights)
+            .map(|(&w, &e)| expand(w)[i] * e)
+            .sum::<E>()
+    });
+    assert_eq!(fold_chunk(&words, &point, &expand), dense);
 }
