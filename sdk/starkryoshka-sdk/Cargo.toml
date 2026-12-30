@@ -1,0 +1,30 @@
+[package]
+name = "starkryoshka-sdk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Native Keccak circuits and indexed proofs for Starkryoshka"
+
+[features]
+default = ["prover"]
+prover = ["starkryoshka-gkr-keccak/prover"]
+
+[dependencies]
+starkryoshka-gkr-keccak = { path = "../../core/gkr-keccak", default-features = false }
+starkryoshka-leanpcs = { path = "../../core/leanpcs", default-features = false, features = ["shake"] }
+
+[[example]]
+name = "merkle_membership"
+required-features = ["prover"]
+
+[[example]]
+name = "shielded_transfer"
+required-features = ["prover"]
+
+[[example]]
+name = "pq_signature_verify"
+required-features = ["prover"]
+
+[lints]
+workspace = true

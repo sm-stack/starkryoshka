@@ -303,7 +303,7 @@ mod tests {
     // Locate the exact typed sections used by the verifier's negative tests.
     #[test]
     fn witness_offsets() -> crate::Result<()> {
-        let bytes = include_bytes!("../../../crates/sp1-verifier/fixtures/shrink.bin");
+        let bytes = include_bytes!("../../../adapters/sp1-verifier/fixtures/shrink.bin");
         let proof: Proof = bincode::deserialize(bytes)?;
         let shard = &proof.proof;
         let witness = words(shard);
@@ -312,7 +312,7 @@ mod tests {
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .eq(
-                    include_bytes!("../../../crates/sp1-verifier/fixtures/shrink.words")
+                    include_bytes!("../../../adapters/sp1-verifier/fixtures/shrink.words")
                         .iter()
                         .copied()
                 )

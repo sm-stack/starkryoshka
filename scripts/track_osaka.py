@@ -30,14 +30,7 @@ def stage(root):
     shutil.copytree(vm.PKG / "contracts/test", pkg / "contracts/test")
     for rel in ("contracts/Dispatch.sol", "foundry.toml"):
         shutil.copyfile(vm.PKG / rel, pkg / rel)
-    for source, files in (
-        (vm.BASE, ["registry.json", "leanvm.json", *(f"{name}.statement" for name in vm.NAMES)]),
-        (vm.PROOFS, [f"{name}.bin" for name in vm.NAMES]),
-    ):
-        target = root / source.relative_to(vm.ROOT)
-        target.mkdir(parents=True, exist_ok=True)
-        for name in files:
-            shutil.copyfile(source / name, target / name)
+    vm.stage_test_fixtures(root)
     vm.PKG = pkg
     vm.OPENING = pkg / "opening"
     vm.PARTS = [(pkg, "StageBVmless"), (vm.OPENING, "VmlessOpening")]
@@ -168,8 +161,8 @@ def measure(node, contracts, routes):
 
 if __name__ == "__main__":
     vm.TMP.mkdir(parents=True, exist_ok=True)
-    folder = Path(sys.argv[1]) if len(sys.argv) > 1 else vm.ROOT / "crates/zisk-verifier/fixtures"
-    sp1 = Path(sys.argv[2]) if len(sys.argv) > 2 else vm.ROOT / "crates/sp1-verifier/fixtures"
+    folder = Path(sys.argv[1]) if len(sys.argv) > 1 else vm.ROOT / "adapters/zisk-verifier/fixtures"
+    sp1 = Path(sys.argv[2]) if len(sys.argv) > 2 else vm.ROOT / "adapters/sp1-verifier/fixtures"
     leanvm = Path(sys.argv[3]) if len(sys.argv) > 3 else vm.PROOFS
     cases = {
         "leanvm": route(3, vm.BASE / "leanvm.json", (leanvm / "leanvm.bin").read_bytes()),

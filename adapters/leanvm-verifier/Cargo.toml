@@ -1,0 +1,30 @@
+[package]
+name = "starkryoshka-leanvm-verifier"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+leanpcs = []
+# The checked-in proof of the real guest and its program.
+test-vectors = ["dep:miniz_oxide"]
+# Operation counters for sizing a circuit of the verifier (`count::take`).
+count = []
+# Host-only compilation of leanVM verification witnesses.
+witness = ["count", "dep:rayon", "dep:starkryoshka-prover-isa", "starkryoshka-transcript/prover"]
+
+[dependencies]
+starkryoshka-prover-isa = { path = "../../prover/prover-isa", optional = true }
+rayon = { version = "1.12", optional = true }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"], optional = true }
+starkryoshka-field.workspace = true
+starkryoshka-transcript.workspace = true
+
+[[test]]
+name = "count"
+required-features = ["count", "test-vectors"]
+
+[lints]
+workspace = true

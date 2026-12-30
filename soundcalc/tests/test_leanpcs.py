@@ -11,7 +11,7 @@ from soundcalc_wrapper import leanpcs as pcs
 
 
 def test_rust_tables_match_model():
-    src = (Path(__file__).resolve().parents[2]/"crates/leanpcs/src/tables.rs").read_text()
+    src = (Path(__file__).resolve().parents[2]/"core/leanpcs/src/tables.rs").read_text()
     for name, b in (("RATE16", 4), ("RATE4", 2), ("SHAKE", 1)):
         table = src.split(f"const {name}:")[1].split("];")[0]
         rows = re.findall(r"\(&([\d\[\], ]+), &([\d\[\], ]+)\)", table)
@@ -67,7 +67,7 @@ def test_upstream(n):
 @pytest.mark.parametrize("rate,profile", [(pcs.RATE16, pcs.track2.N25), (pcs.RATE4, pcs.track2.N26)])
 def test_registered_membership_profile(rate, profile):
     # Tie the per-rate budgets to the deployed AIR selector and common tail.
-    source = (Path(__file__).resolve().parents[2] / "crates/rvm/src/leanpcs.rs").read_text()
+    source = (Path(__file__).resolve().parents[2] / "core/rvm/src/leanpcs.rs").read_text()
     assert f"RateProfile::Rate{1 << rate} => N{profile.log_degree}," in source
     tail = pcs.vmless_core.compose()
     for log_rows in (18, 22):

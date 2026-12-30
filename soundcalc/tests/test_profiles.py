@@ -166,7 +166,7 @@ def test_cli_rejects_bad_profile(monkeypatch, capsys):
 
 def test_codegen_roundtrip(tmp_path, monkeypatch):
     codegen.generate(check=True)
-    stale = tmp_path / "crates/field/src/poseidon2_keys.rs"
+    stale = tmp_path / "core/field/src/poseidon2_keys.rs"
     stale.parent.mkdir(parents=True)
     stale.write_text("stale")
     monkeypatch.setattr(codegen, "ROOT", tmp_path)

@@ -9,8 +9,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build the isolated CLI, verify five routes and check dependencies
+      - name: Build the isolated CLI, replay seven fixtures and check dependencies
         run: make -j 1 verifier
+      - name: Check SDK examples and verifier-only build
+        run: |
+          cargo check --locked --examples -p starkryoshka-sdk
+          cargo check --locked --no-default-features -p starkryoshka-sdk
       - name: Test AVX2 and PCLMULQDQ prover kernels on x86-64
         env:
           RUSTFLAGS: "-C target-feature=+avx2,+pclmulqdq"
@@ -22,5 +26,5 @@ jobs:
             -p starkryoshka-field -p starkryoshka-transcript
           cargo test --locked --release -j 1 --lib --features witness \
             -p starkryoshka-leanvm-verifier
-          cargo test --locked --release -j 1 --lib --manifest-path crates/prover-isa/Cargo.toml \
+          cargo test --locked --release -j 1 --lib --manifest-path prover/prover-isa/Cargo.toml \
             --target-dir target

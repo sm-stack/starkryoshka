@@ -8,8 +8,8 @@ export CARGO_BUILD_JOBS = 1
 
 check: verifier
 	cargo fmt --all --check
-	cargo fmt --manifest-path crates/prover-isa/Cargo.toml --check
-	cargo clippy --locked --manifest-path crates/prover-isa/Cargo.toml --target-dir "$${CARGO_TARGET_DIR:-target}" -- -D warnings
+	cargo fmt --manifest-path prover/prover-isa/Cargo.toml --check
+	cargo clippy --locked --manifest-path prover/prover-isa/Cargo.toml --target-dir "$${CARGO_TARGET_DIR:-target}" -- -D warnings
 	cargo clippy --locked --release -j 1 --workspace --all-targets --all-features -- -D warnings
 	cargo check --locked --release -j 1 --workspace --no-default-features --lib
 	$(PYTHON) scripts/vmless.py sources
@@ -44,7 +44,7 @@ osaka:
 	$(PYTHON) scripts/track_osaka.py
 
 # Opt-in only. The verifier and workspace never build the driver or kernels.
-CUDA_DIR := crates/prover-cuda
+CUDA_DIR := prover/prover-cuda
 CUDA_ARCHS ?= 120 89 90
 NVCC ?= nvcc
 .PHONY: cuda-check cuda-kernels cuda-bench

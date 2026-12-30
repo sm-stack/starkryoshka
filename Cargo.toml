@@ -1,22 +1,23 @@
 [workspace]
 resolver = "2"
-exclude = ["crates/prover-isa", "crates/prover-cuda"]
+exclude = ["prover/prover-isa", "prover/prover-cuda"]
 members = [
-    "crates/field",
-    "crates/transcript",
-    "crates/merkle",
-    "crates/whir",
-    "crates/beep",
-    "crates/rvm",
-    "crates/stage-b-core-pcs",
-    "crates/statement",
-    "crates/leanvm-verifier",
-    "crates/leanpcs",
-    "crates/gkr-keccak",
-    "crates/membership",
-    "crates/zisk-verifier",
-    "crates/sp1-verifier",
-    "crates/cli",
+    "sdk/starkryoshka-sdk",
+    "core/field",
+    "core/transcript",
+    "core/merkle",
+    "core/whir",
+    "core/beep",
+    "core/rvm",
+    "core/stage-b-core-pcs",
+    "adapters/statement",
+    "adapters/leanvm-verifier",
+    "core/leanpcs",
+    "core/gkr-keccak",
+    "adapters/membership",
+    "adapters/zisk-verifier",
+    "adapters/sp1-verifier",
+    "core/cli",
 ]
 
 [workspace.package]
@@ -27,14 +28,14 @@ publish = false
 [workspace.dependencies]
 tiny-keccak = { version = "2.0.2", default-features = false, features = ["keccak"] }
 hex-literal = "1.1"
-starkryoshka-field = { path = "crates/field", default-features = false }
-starkryoshka-transcript = { path = "crates/transcript", default-features = false }
-starkryoshka-merkle = { path = "crates/merkle", default-features = false }
-starkryoshka-whir = { path = "crates/whir", default-features = false }
-starkryoshka-beep = { path = "crates/beep", default-features = false }
-starkryoshka-rvm = { path = "crates/rvm", default-features = false }
-starkryoshka-adapter-common = { path = "crates/statement", default-features = false }
-starkryoshka-leanvm-verifier = { path = "crates/leanvm-verifier" }
+starkryoshka-field = { path = "core/field", default-features = false }
+starkryoshka-transcript = { path = "core/transcript", default-features = false }
+starkryoshka-merkle = { path = "core/merkle", default-features = false }
+starkryoshka-whir = { path = "core/whir", default-features = false }
+starkryoshka-beep = { path = "core/beep", default-features = false }
+starkryoshka-rvm = { path = "core/rvm", default-features = false }
+starkryoshka-adapter-common = { path = "adapters/statement", default-features = false }
+starkryoshka-leanvm-verifier = { path = "adapters/leanvm-verifier" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

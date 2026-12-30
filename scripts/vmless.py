@@ -17,6 +17,7 @@ import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import urllib.request
@@ -29,8 +30,8 @@ PROXY = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
 
 PKG = ROOT / "tarn/stage-b-vmless"
 SOURCE = PKG / "contracts/registry"
-PROOFS = ROOT / "crates/stage-b-core-pcs/fixtures/vmless"
-BASE = ROOT / "crates/stage-b-core-pcs/fixtures"
+PROOFS = ROOT / "core/stage-b-core-pcs/fixtures/vmless"
+BASE = ROOT / "core/stage-b-core-pcs/fixtures"
 TMP = ROOT / ".context/tmp"
 TARN = TMP / "tarn"
 OPENING = PKG / "opening"
@@ -179,15 +180,22 @@ def qualification_hashes():
     paths += [BASE / "leanvm.json", BASE / "registry.json"]
     paths += [BASE / f"leanvm.{ext}" for ext in ("key", "n25", "n22", "n20")]
     for name, extra in (("zisk", "bridge.n22"), ("sp1", "n26")):
-        paths += [ROOT / f"crates/{name}-verifier/fixtures/{name}.{ext}"
+        paths += [ROOT / f"adapters/{name}-verifier/fixtures/{name}.{ext}"
                   for ext in (extra, "n22", "n20", "n19", "bin", "json")]
-    paths += [ROOT / "crates/rvm/fixtures" / name for name in (
+    paths += [ROOT / "core/rvm/fixtures" / name for name in (
         "adapter_n22.bin", "shrink_n20.bin", "shrink_n20.program",
         "shrink_n20.statement", "core_n19.bin", "core_n19.statement",
     )]
-    paths += [ROOT / f"crates/leanvm-verifier/fixtures/{name}.opening"
+    paths += [ROOT / f"adapters/leanvm-verifier/fixtures/{name}.opening"
               for name in ("leanvm", "leanvm_second")]
-    return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+    # The frozen manifest identifies fixtures by their original paths.
+    def manifest_name(path):
+        rel = path.relative_to(ROOT)
+        if rel.parts[0] in ("core", "adapters"):
+            return (Path("crates") / rel.relative_to(rel.parts[0])).as_posix()
+        return rel.as_posix()
+
+    return {manifest_name(path): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(paths)}
 
 
@@ -521,6 +529,18 @@ def measure(node, contracts, result):
     (TMP / result).write_text(json.dumps(measurements, indent=2) + "\n")
 
 
+def stage_test_fixtures(root):
+    """Recreate the frozen Foundry suite's relative paths only in scratch."""
+    for source, files in (
+        (BASE, ["registry.json", "leanvm.json", *(f"{name}.statement" for name in NAMES)]),
+        (PROOFS, [f"{name}.bin" for name in NAMES]),
+    ):
+        target = root / "crates" / source.relative_to(ROOT / "core")
+        target.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            shutil.copyfile(source / name, target / name)
+
+
 def foundry(fast=False):
     if fast:
         print("Unpinned fast build, excluded from freeze verification", flush=True)
@@ -528,7 +548,15 @@ def foundry(fast=False):
         contracts, _ = setup_registry()
     else:
         contracts = checked_deployment()
-    subprocess.run(["forge", "test", "-j", "1", "-vv"], cwd=PKG, check=True)
+    with TemporaryDirectory(dir=TMP) as work:
+        root = Path(work)
+        pkg = root / PKG.relative_to(ROOT)
+        for folder in ("contracts/src", "contracts/test"):
+            shutil.copytree(PKG / folder, pkg / folder)
+        for rel in ("contracts/Dispatch.sol", "foundry.toml"):
+            shutil.copyfile(PKG / rel, pkg / rel)
+        stage_test_fixtures(root)
+        subprocess.run(["forge", "test", "-j", "1", "-vv"], cwd=pkg, check=True)
     with osaka() as node:
         measure(node, contracts, "vmless-fast-gas.json" if fast else "vmless-gas.json")
 

@@ -29,7 +29,7 @@ def test_outer_piop():
 
 def test_schedule_matches_rust():
     c = beep.params()
-    rust = (beep.ROOT / "crates/stage-b-core-pcs/src/lib.rs").read_text()
+    rust = (beep.ROOT / "core/stage-b-core-pcs/src/lib.rs").read_text()
     production = rust[rust.index("pub const PRODUCTION") :][:200]
     # Act
     found = {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack and check `crates/leanvm-verifier/fixtures/guest.zz`, the guest's stacked bytecode.
+"""Pack and check `adapters/leanvm-verifier/fixtures/guest.zz`, the guest's stacked bytecode.
 
 The exporter (`export_leanvm_golden.rs`) writes `bytecode.bin`: the guest's stacked bytecode, 2^23 little-endian
 u64 words, bus coordinate (slot) `s` of instruction `pc` at word `s * 2^19 + pc`. `guest.zz` is that file, packed:

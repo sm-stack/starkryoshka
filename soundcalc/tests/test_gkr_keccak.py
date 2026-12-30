@@ -32,7 +32,7 @@ def test_budget(rate, profile, bits):
 
 
 def test_rust_dimensions():
-    src = Path(__file__).resolve().parents[2] / "crates" / "gkr-keccak" / "src"
+    src = Path(__file__).resolve().parents[2] / "core" / "gkr-keccak" / "src"
     binding = (src / "binding.rs").read_text()
     reduction = (src / "reduction.rs").read_text()
     size = int(re.search(r"const SIZE: usize = (\d+);", binding)[1])
@@ -41,7 +41,7 @@ def test_rust_dimensions():
     assert "target + beta * v," in binding
     assert "powers::<5>" in reduction and "powers::<73>" in reduction
     assert "packed.ilog2() as usize" in reduction
-    ring = (src.parents[1] / "leanvm-verifier" / "src" / "ring_switch.rs").read_text()
+    ring = (src.parents[2] / "adapters" / "leanvm-verifier" / "src" / "ring_switch.rs").read_text()
     assert "const RING_MAP_WIDTH: usize = 8;" in ring
     assert "challenges: &[E; 2 * RING_MAP_WIDTH]" in ring
 
@@ -84,7 +84,7 @@ def test_blueprint(suite, batch, n, profile):
 
 
 def test_indexed_materialized_n25():
-    # Match indexed_blueprint_n25 in crates/rvm.
+    # Match indexed_blueprint_n25 in core/rvm.
     assert gkr.INDEXED_N25 == (2048, 17, 446_863, 124)
     terms = gkr.indexed(*gkr.INDEXED_N25)
     assert set(terms) == {"wrapper", "piop", "masked", "index"}
@@ -104,9 +104,12 @@ def test_indexed_materialized_n25():
     assert leanpcs.bits(total) == pytest.approx(129.04777532516317, rel=0, abs=1e-12)
 
 
-@pytest.mark.parametrize("index_n", [16, 17, 18])
-def test_indexed_full_height(index_n):
-    total = sum(gkr.indexed(2048, index_n, 1 << 19, 124).values())
+@pytest.mark.parametrize("batch", [64, 128, 256, 512, 1024, 2048, 4096])
+@pytest.mark.parametrize("index_n", range(16, 27))
+def test_indexed_full_height(batch, index_n):
+    # Budget the full N25 table at the pinned equality count. This checks
+    # the error model independently of whether a specific circuit fits.
+    total = sum(gkr.indexed(batch, index_n, 1 << 19, 124).values())
     assert total <= Fraction(1, 1 << 129)
 
 

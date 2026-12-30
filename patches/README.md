@@ -22,7 +22,7 @@ hashes such a child as another digest. The feature also records the verifier's f
 
 ## The fixtures come from the patched leanVM, not from vanilla upstream
 
-`crates/leanvm-verifier/fixtures/` holds a proof made by THIS PATCHED leanVM built with `--features poseidon2-outer`.
+`adapters/leanvm-verifier/fixtures/` holds a proof made by THIS PATCHED leanVM built with `--features poseidon2-outer`.
 Vanilla upstream at `521e2b2` commits with Keccak and makes different proofs. `starkryoshka-leanvm-verifier` only
 verifies the Poseidon2 variant: a vanilla proof's transcript is another one, and it is rejected.
 
@@ -75,15 +75,15 @@ distinct x u64 LE              the dictionary
 
 Word `s * 2^19 + pc` of the bytecode is slot `s` of instruction `pc`. Slots 0..3 and 15 are zero. From row `code` on,
 every row is the padding instruction: slot 3 is 4, slot 4 is 1, the rest zero. `vectors::guest_words` in
-`crates/leanvm-verifier/src/vectors.rs` decodes exactly this with `miniz_oxide` (`decompress_to_vec_zlib_with_limit`).
+`adapters/leanvm-verifier/src/vectors.rs` decodes exactly this with `miniz_oxide` (`decompress_to_vec_zlib_with_limit`).
 
 `guest_zz.py` packs and checks the format:
 
 ```sh
 # guest.zz decodes to the exporter's bytecode.bin, word for word
-python3 -I patches/guest_zz.py check crates/leanvm-verifier/fixtures/guest.zz /tmp/golden/bytecode.bin
+python3 -I patches/guest_zz.py check adapters/leanvm-verifier/fixtures/guest.zz /tmp/golden/bytecode.bin
 # rebuild guest.zz from bytecode.bin, byte-identical
-python3 -I patches/guest_zz.py pack /tmp/golden/bytecode.bin /tmp/golden/guest.zz --like crates/leanvm-verifier/fixtures/guest.zz
+python3 -I patches/guest_zz.py pack /tmp/golden/bytecode.bin /tmp/golden/guest.zz --like adapters/leanvm-verifier/fixtures/guest.zz
 ```
 
 Any order of the dictionary decodes to the same bytecode. The order in the checked-in file is not a function of the
@@ -101,10 +101,10 @@ exactly from its payload.
 | `patches/leanvm-521e2b2-poseidon2-outer.patch` | `d83a0287664548efdbe3c42dea05fb13cc3f4fe47dba64b8ae1c89d9132a08f5` |
 | `patches/export_leanvm_golden.rs` | `2d105590df5b6a6fa3a09d52b8d613e7c0308e0f739d874df0c0f4586fd626f0` |
 | `patches/guest_zz.py` | `6d88a9a9ddf7ccb048520c565ed7d3aa9a525fdbf6c4dc4c038c778e1b9e5e93` |
-| `crates/leanvm-verifier/fixtures/leanvm.proof` (161,136 B) | `0fb9e10fecffe9b02a8a5c2a34b92f96f999481579d93d7d4bc2ad39132b486c` |
-| `crates/leanvm-verifier/fixtures/leanvm.claims` (449 B) | `006a1d4784c3a796dca95bdb800a8474e38b01832a87c3458b4ed9dff7df2ecd` |
-| `crates/leanvm-verifier/fixtures/guest.iv` (32 B) | `8486f5900058ab18542fd2ad7bdb6bfeb82d56f01a7eb1388d37138e6b81d6c8` |
-| `crates/leanvm-verifier/fixtures/guest.zz` (757,555 B) | `0d8e0645e0184511b614a08e7e4b0908edce724f20c843c462c960c9c8aebab9` |
+| `adapters/leanvm-verifier/fixtures/leanvm.proof` (161,136 B) | `0fb9e10fecffe9b02a8a5c2a34b92f96f999481579d93d7d4bc2ad39132b486c` |
+| `adapters/leanvm-verifier/fixtures/leanvm.claims` (449 B) | `006a1d4784c3a796dca95bdb800a8474e38b01832a87c3458b4ed9dff7df2ecd` |
+| `adapters/leanvm-verifier/fixtures/guest.iv` (32 B) | `8486f5900058ab18542fd2ad7bdb6bfeb82d56f01a7eb1388d37138e6b81d6c8` |
+| `adapters/leanvm-verifier/fixtures/guest.zz` (757,555 B) | `0d8e0645e0184511b614a08e7e4b0908edce724f20c843c462c960c9c8aebab9` |
 | `bytecode.bin` from the exporter (not checked in, 67,108,864 B) | `fb4c9bc27fb3dbc0e2163b65f8fed8dab263522182e47b754e428a343f93cef2` |
 
 Check with `shasum -a 256 <file>`. The patch's hash changes whenever it is regenerated. Update this table with it.

@@ -137,15 +137,15 @@ def compose():
 
 def wire_costs():
     """Actual verifyFor ABI lengths and data charges, without executing L1."""
-    crates = Path(__file__).resolve().parents[2] / "crates"
-    base = crates / "stage-b-core-pcs/fixtures"
+    root = Path(__file__).resolve().parents[2]
+    base = root / "core" / "stage-b-core-pcs/fixtures"
     registry = json.loads((base / "registry.json").read_text())
 
     def routes():
         # Match registration order in scripts/track_osaka.py. All three
         # dedicated programs are first within their respective VM IDs.
         for name, vm in (("leanvm", 3), ("zisk", 0), ("sp1", 1)):
-            directory = base if name == "leanvm" else crates / f"{name}-verifier/fixtures"
+            directory = base if name == "leanvm" else root / "adapters" / f"{name}-verifier/fixtures"
             info = json.loads((directory / f"{name}.json").read_text())
             proofs = base / "vmless" if name == "leanvm" else directory
             yield name, vm, 0, info["vk"], bytes.fromhex(info["pvh"][2:]), proofs

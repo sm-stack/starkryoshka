@@ -31,7 +31,7 @@ RVM_STATEMENT = 17  # Description, program digest and public words, one element 
 RVM_OPENINGS = 84  # Of the main table, batched by powers of eta
 RVM_AUX_OPENINGS = 42  # The others are zero, and a one-tree machine has none
 
-# One-tree machines (`crates/rvm/src/gkr.rs`): 32 leaves per row, four-way additions.
+# One-tree machines (`core/rvm/src/gkr.rs`): 32 leaves per row, four-way additions.
 RVM_GKR_TERM_LOG = 5
 RVM_GKR_DEGREE = 4  # Of a round message: a product of four denominators
 RVM_GKR_VALUES = 8  # Children of a node that end a layer

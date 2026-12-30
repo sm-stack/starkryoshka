@@ -30,7 +30,7 @@ and shrink still use the recursion machine.
 
 ### I-6 · Statement encoding
 
-[PublicInputs](../crates/statement/src/lib.rs) contains three fields.
+[PublicInputs](../adapters/statement/src/lib.rs) contains three fields.
 
 | Offset | Size | Field |
 |---:|---:|---|
@@ -49,7 +49,7 @@ Lane zero occupies bytes 0–7 of its digest. Reduction modulo p maps
 
 A registered chain contains the program digests below the fixed core,
 innermost first. Starting with the guest key `vk`, each layer applies
-`V ← step(program, V)`. The [reference](../crates/rvm/src/registry.rs)
+`V ← step(program, V)`. The [reference](../core/rvm/src/registry.rs)
 and [Solidity registry](../tarn/stage-b-vmless/contracts/registry/ProgramChainRegistry.sol)
 use the same Poseidon2 framing. The public values hash and ID pass
 through every step unchanged.
@@ -79,7 +79,7 @@ to a deployment. Pin the deployment, ID and expected chain together.
 
 ## Dedicated AIRs
 
-The [late commitment protocol](../crates/rvm/src/proof/late.rs) separates
+The [late commitment protocol](../core/rvm/src/proof/late.rs) separates
 the witness from values computed after lookup challenges. The fixed
 table commitment and first cell belong to the key.
 
@@ -129,7 +129,7 @@ use the full query schedule, with repetitions charged separately.
 | Bridge n22 | 16× | 17 | 60, 40, 30, 24 | 18 each |
 | Shrink n20 | 256× | 6 | 30, 24, 21 | 20, 18, 16 |
 
-The [interactive soundness table](../README.md#interactive-wrapper-soundness)
+The [interactive soundness table](reproduction.md#interactive-wrapper-soundness)
 lists individual layers and their combined bounds. The [security analysis](security.md#wrapper-accounting)
 explains the layer caps and the scope of the proof.
 
@@ -184,8 +184,8 @@ The fixed verifier binds the same values in the leaf packet.
 
 ### leanVM (Poseidon2 outer)
 
-The [native verifier](../crates/leanvm-verifier) and
-[AIR](../crates/rvm/src/leanvm.rs) verify leanVM `521e2b2` proofs with the
+The [native verifier](../adapters/leanvm-verifier) and
+[AIR](../core/rvm/src/leanvm.rs) verify leanVM `521e2b2` proofs with the
 [`poseidon2-outer` patch](../patches/README.md), which uses Poseidon2 for
 the outer Merkle tree and Fiat-Shamir sponge and preserves in-VM Keccak-256.
 The fixtures include two aggregates for the same guest. The statement
@@ -216,13 +216,13 @@ products. The opening path bypasses the verifier’s witness origins and
 counting state. A pending sponge block is flushed once before workers
 search for the smallest nonce.
 
-The [fixture directory](../crates/stage-b-core-pcs/fixtures) contains
+The [fixture directory](../core/stage-b-core-pcs/fixtures) contains
 the key, n25, n22 and n20 proofs, chain data and final statement.
 The prefix replay checks the wiring and guest anchors independently.
 
 ### ZisK
 
-[ZisK](../crates/zisk-verifier) targets the `fib_mod` Poseidon2 leaf
+[ZisK](../adapters/zisk-verifier) targets the `fib_mod` Poseidon2 leaf
 from 1.4.0-alpha, revision `85d48027effaac7df07f9f9fb57cbe95e2c3b704`.
 The upstream release supplies the leaf and ROM key. The AIR fixes the ROM
 and success flag, checks the quotient and FRI reductions, and binds 64 u32
@@ -235,7 +235,7 @@ The native oracle uses the matching proofman and ZisK crates.
 
 ### SP1 v2
 
-[SP1](../crates/sp1-verifier) starts from a pinned shrink shard for a
+[SP1](../adapters/sp1-verifier) starts from a pinned shrink shard for a
 complete, successful execution. The guest key is eight KoalaBear words.
 The output is SP1's 32-byte committed values digest in SP1 order.
 The [exporter](../tools/sp1-export) isolates the upstream v6.10.0
@@ -250,7 +250,7 @@ It occupies 933,524 rows. Version 2 enforces `x1 (1 − x1) = 0` for all
 
 ## Recursion and fixed core
 
-The [RVM](../crates/rvm) compiles straight-line circuits into rows
+The [RVM](../core/rvm) compiles straight-line circuits into rows
 connected by fixed write-once memory. The bridge verifies the dedicated
 AIR proof. Shrink verifies that bridge, or one of the generic adapters,
 and produces the common n20 statement. Both use Poseidon2 WHIR.
@@ -282,7 +282,7 @@ schedule stays at 22 and 21 bits. This limits the protocol changes to
 the inner layers and their fixed reduction. The generic n19 recursion
 machine uses 8,146 rows. The fixed verifier used on L1 uses 8,114.
 
-[Fixed materialization](../crates/rvm/src/fixed.rs) specializes the
+[Fixed materialization](../core/rvm/src/fixed.rs) specializes the
 n20 verifier. Its wiring image replaces dynamic machine dispatch.
 The fixed circuit includes transcript replay, Merkle authentication,
 coset folds, equality products and the chain-key step.
@@ -310,7 +310,7 @@ The quaternary GKR reduction checks the resulting fraction sums.
 
 ## BEEP and Stage B
 
-Both [commitments](../crates/beep) use public random-domain logs 22
+Both [commitments](../core/beep) use public random-domain logs 22
 and 21, code widths 4,096 and 128, four cubic DEEP samples and 14 then
 10 queries with replacement.
 
@@ -345,14 +345,14 @@ cosets and zerocheck rows in parallel. Workers search disjoint nonce
 ranges and retain the smallest successful nonce. Scheduling cannot
 change the order of proof messages.
 
-The [packed field kernels](../crates/field/src/packed.rs) use `wide`
+The [packed field kernels](../core/field/src/packed.rs) use `wide`
 only with the `prover` feature. Four lanes map to two NEON registers
 on AArch64 or one AVX2 register on an x86-64 build targeting AVX2.
 Other builds select scalar arithmetic at compile time. All workspace
 crates forbid `unsafe` Rust, and `make verifier` builds an `unsafe`-free
 CLI. Its dependency checks exclude SIMD and architecture-specific
 crates from both the CLI and the no-default-features library graph.
-The optional [prover ISA crate](../crates/prover-isa) is outside the
+The optional [prover ISA crate](../prover/prover-isa) is outside the
 workspace and both verifier graphs. Its three `unsafe` blocks
 call AArch64 PMULL, paired SHA3 or x86-64 PCLMULQDQ kernels behind safe
 wrappers that check CPU features. Scalar code handles unsupported CPUs.

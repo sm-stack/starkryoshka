@@ -516,6 +516,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-sdk"
+version = "0.1.0"
+dependencies = [
+ "starkryoshka-gkr-keccak",
+ "starkryoshka-leanpcs",
+]
+
+[[package]]
 name = "starkryoshka-sp1-verifier"
 version = "0.1.0"
 dependencies = [

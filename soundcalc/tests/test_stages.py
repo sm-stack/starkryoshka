@@ -33,7 +33,7 @@ def test_poseidon2():
         0x0AAF4489F1F40166,
     ]
     children = [range(i, i + 4) for i in (1, 5, 9, 13)]
-    # crates/merkle quaternary::tests::compression_vector.
+    # core/merkle quaternary::tests::compression_vector.
     assert p2.compress(children) == (
         8769091603514847693,
         11842836860628180383,

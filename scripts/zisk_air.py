@@ -7,7 +7,7 @@ import struct
 import sys
 
 
-TABLES = Path(__file__).resolve().parents[1] / "crates/zisk-verifier/src"
+TABLES = Path(__file__).resolve().parents[1] / "adapters/zisk-verifier/src"
 PINS = {
     "constants.bin": "8d24a2d89a675e5d555fdaa0a6f7235e5ad6c30d4566f84ec380a94e2cfef64e",
     "quotient.bin": "179c85d80eebc797f770191d436a861d975fa0d7df615d55654f88567f03e76a",

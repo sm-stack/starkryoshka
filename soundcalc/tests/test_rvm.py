@@ -15,7 +15,7 @@ from soundcalc_wrapper import rvm
     ],
 )
 def test_verifier_permutations(spec, transcript, merkle):
-    # `transcript_cost_is_exact` in crates/rvm pins the same transcript counts on real proofs.
+    # `transcript_cost_is_exact` in core/rvm pins the same transcript counts on real proofs.
     assert rvm.transcript_permutations(spec) == transcript
     assert rvm.merkle_permutations(spec) == merkle
 

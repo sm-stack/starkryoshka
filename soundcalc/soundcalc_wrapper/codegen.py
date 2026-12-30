@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def generate(check=False):
-    path = ROOT / "crates/field/src/poseidon2_keys.rs"
+    path = ROOT / "core/field/src/poseidon2_keys.rs"
     source = poseidon2.rust_keys()
     if check:
         if path.read_bytes() != source.encode():

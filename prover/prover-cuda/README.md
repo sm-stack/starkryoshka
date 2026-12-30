@@ -1,0 +1,371 @@
+# NVIDIA prover and microbenchmarks
+
+This standalone Cargo package is excluded from the Rust workspace. The
+prover registers safe, prover-only interfaces in transcript, WHIR, BEEP, RVM and the leanVM witness generator.
+The verifier graph has no driver dependency. `make cuda-check` needs no
+toolkit or GPU. Lookup parity tests use the host C++17 compiler. The default CPU mock test compares fresh proofs before and
+after registration and checks scalar rejection of bad work nonces. CPU tests
+also interpret the packed AIR programs for each production shape, compare
+weighted samples to native Rust, and check guest roots, siblings and nonce
+replay. The ignored device test below repeats those comparisons against CUDA.
+
+## End-to-end proving on Linux
+
+Use CUDA 12.8 or newer, a matching NVIDIA driver, nvidia-smi, Rust stable
+and a single visible GPU. Build and run from the repository root. For a
+5090, run the device parity test before the full chains. It includes the
+real SP1 n26, leanVM n25, both leanPCS membership profiles and GKR-Keccak n25. It needs
+several GiB of host RAM. For leanVM, leanPCS and GKR-Keccak it compares both GPU
+lookup roots against commitments to the CPU tables, then samples rows
+using only the resident lookup handles.
+
+```sh
+make cuda-kernels CUDA_ARCHS=120
+cargo test --locked --release --manifest-path prover/prover-cuda/Cargo.toml \
+  --features cuda --lib cuda_resident_openings -- --ignored
+make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
+```
+
+Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak` or `all`. To reuse the built binary
+and CUBIN without compiling again, run
+`prover/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
+Use `--warm` to repeat each route in the same process, reusing its public
+bridge and shrink keys, compiled plans, buffers and leanVM guest. Proofs
+and their witness commitments are regenerated for both passes. Use
+`--verify-intermediate` for the extra native late, bridge and n20 checks.
+The program loads the CUBIN from this crate's target directory.
+It prints stage wall times to stderr and one JSON summary to stdout. An
+error or byte mismatch exits unsuccessfully. A mismatch writes the produced
+bytes to a new owner-only file under `/tmp/cuda-prove-<pid>-<stage>.bin`.
+Times include verification and host work. Public spectra initialization
+is shown separately. Proofs
+are generated in memory and compared to embedded fixtures. Every stage
+consumes the freshly generated predecessor. leanVM also regenerates the
+guest opening and key. Its n19 core has no checked-in reference, so it
+is checked by `CheckedCore` and labeled `verified`. The five final proofs
+must match the pinned bytes and pass the same `vmless::verify` used by
+the standalone verifier under the registered public inputs.
+
+Use `cuda-prove --route gkr-keccak --warm` for the depth-32 Keccak-256 chain.
+Each membership benchmark starts from its checked-in masked Rate16 client.
+It replays membership verification, recomputes the registered key, and
+compares all five fresh proofs including n19. Each pass fails on a nonzero
+`declined` count, a missing row session, or a mismatch in `metrics.lookups`.
+The expected sequences are `first`, `second` at n25 and `aux` at both the
+bridge and n20. The CPU mock uses samples of all four real tables on a
+smaller domain, with the original 8× or 4× blowup. The host C++ simulator
+checks every active lookup row. The Rate4 test proves a separate client
+with fresh masks and uses the full n26 table dimensions.
+
+The JSON labels each pass. Five-stage totals exclude registration, guest
+and key preparation. Each stage reports disjoint `metrics.host_ms` spans
+and their share of wall time in `attributed_pct`. The leanVM guest stage
+splits cache preparation (`guest_setup`), proving the two bytecode claims
+(`guest_opening`) and the remaining recorded execution (`generate`).
+Nested `whir_detail_ms` spans measure lazy column sums, finish (including
+the first folded commit), subsequent commits, OOD evaluation and combine.
+Launches are asynchronous, so later spans can include earlier GPU work.
+These spans and `row_sessions` are already included in host wall times.
+Each completed row session reports GPU event time, wall time through tail
+readback, plan reuse, live slots and total instructions across distinct
+masks. `declined` counts row fallbacks before sampling and WHIR fallbacks
+from `fold_pair` or `Pair::commit`. `peak_vram_bytes` is a
+device-wide high-water sample at tree completion and row allocation. Use
+external sampling to capture transients. Route totals include the maximum
+slot and instruction counts over individual sessions.
+
+One context owns two streams, a 256 MiB BEEP scratch arena and the public
+D0 and D1 spectra (704 and 192 MiB). The host builds these spectra once
+and uploads them in batches. The four encodings reuse those allocations.
+Large commitment uploads use a persistent 16 MiB pinned staging buffer.
+The default stream is synchronized before every host access. An exact-size
+device pool holds up to 4 GiB of idle buffers and releases them under row
+memory pressure. Leases return after the last owner drops them.
+Within that limit, the bridge retains two 512 MiB code buffers and two
+quaternary node buffers. A 512 MiB n26 input uses a separate lease class.
+`metrics.bridge_pool` counts hits and misses for these four leases and
+reports allocation wall time. Compare warm runs after n26 with ZisK to
+check whether the policy removes the observed commit delay.
+MPE writes alternating buffers while the second stream hashes the preceding
+tile. Authentication levels remain on the device. The host recomputes only
+the handful of requested BEEP payloads.
+
+WHIR stores one bit-reversed DIF output plane per limb and retains the
+complete quaternary tree. The host gathers only queried rows and missing
+siblings, then uses the verifier's coset fold on those rows. Shared fixed
+commitments retain the same device handles. Zero witnesses need one digest
+per level. A cache retains twiddles and shift powers by coefficient and
+domain exponents and separates the 64-coset fast path. For (20,28)
+commitments, scaling includes the first two binary stages. For base
+commitments including (22,26), the final tile writes the codeword and
+hashes the leaf in the same kernel.
+
+Tensor openings contract resident base columns against the host tensor
+weights. The device returns an inner product for the initial claim check
+and two messages per coin per term. After the first block the host packs
+the short folded row factors with the column factors. CUDA forms both
+dense vectors, commits the polynomial and evaluates it at the OOD point.
+The geometric progressions for OOD and STIR split exponents at 1024,
+keeping storage proportional to the sum of the two factor lengths. The
+host updates the transcript and claim in draw order, including repeated
+queries. The dense pair stays on the device until at most 4096 entries
+remain. Private rank checks run on the CPU.
+
+The binary first and second tables, SP1 second table and generic auxiliary
+table go directly from lookup kernels to base commitments. leanVM scans
+432,978 active rows at a column stride of 2^19. The pinned leanPCS Rate16
+client uses 358,790 active rows at the same stride. The depth-zero Rate4
+test uses 469,592 active rows at a stride of 2^20, the same stride as SP1.
+The bridge and shrink auxiliary kernels use strides of 2^16 and 2^14.
+Each table starts with the empty prefix. The host supplies binary segment bounds
+and node indices from the fixed wiring. Each completed node advances the
+power of rho. Device error flags cover poles, invalid indices and nonzero
+dedicated terminal sums. The generic auxiliary sum closes against public
+terms in the AIR. The release tests stream CPU fixture columns through
+`tests/lookup.cpp`, which runs the CUDA row bodies with a serial prefix
+in place of warp shuffles. The parallel scan still needs a device check.
+
+### Phase 2A host reference
+
+One cold ZisK run on Apple silicon using the row interpreter on CPU and
+native CPU commitments gave the following nested wall times in ms. These
+are CPU-only measurements. Device waits, the device folded commit and
+the remaining host cost on a 5090 machine require a separate run with
+`cuda-prove --route all --warm`.
+
+| Stage | Lazy | Finish | Extension commits | OOD | Combine |
+|---|---:|---:|---:|---:|---:|
+| ZisK n22 | 61.922 | 60.969 | 3,035.369 | 5.353 | 774.798 |
+| Bridge n22 | 28.767 | 28.380 | 5,082.359 | 2.674 | 178.945 |
+| n20 | 7.320 | 7.519 | 19,196.302 | 0.634 | 24.252 |
+
+## Row zerocheck and guest opening
+
+The generic bridge and shrink, fixed n19, ZisK n22, SP1 n26, leanVM
+n25, leanPCS n25/n26 and outer n17 use the same row session. The outer
+layout includes offset-one and offset-three lanes with zero padding. Its host reconstructs
+one endpoint from the incoming claim, including the zero-rho case.
+The backend traces each Rust evaluator over symbolic inputs, folds
+constants and eliminates dead operations. A block covers 256 consecutive
+pairs. It can omit a selector only if the entire
+original support is zero. Masks merge by OR after each fold.
+
+SP1 evaluates the full polynomial at each requested point. This includes
+all 125 poles, even for zero multiplicities. The CPU shortcut using
+forward differences is unnecessary. leanVM uses the same batching,
+integer lift and local chips as the native evaluator. The host owns the
+skip mask, interpolation, transcript and terminal check. The last device
+fold returns 256 rows in row-major order for the remaining eight rounds.
+
+The engine retains up to eight plans with their device instructions and
+block descriptors. A hit requires the same layout or dedicated shape and
+all original masks. All programs bind fresh challenges and public
+inputs on each call, including the derived powers and batching weights of
+fixed n19. Tables stay private to the proof. The compiler tries dependency
+orders based on operand pressure, locality and original trace order. It
+keeps the shortest bounded schedule, reloading distant values as needed.
+Last-use allocation recycles temporaries and the interpreter forwards the
+last two results in registers.
+
+### Row memory budget
+
+One 512 MiB arena covers all live interpreter temporaries. Launch waves
+split the flattened sample-by-block grid. Only scratch addresses restart
+at each wave. Each block uses `256 * slots * 24` bytes, shared by no other
+block in that wave. SP1, ZisK, fixed and outer programs use a 48-slot
+limit. Binary and generic programs have up to 80 slots. The compiler marks
+base-valued operands in each instruction for round zero. Only those
+temporaries use single-limb loads and stores. Transcript parameters and
+the accumulated relation retain their extension limbs. Later rounds
+ignore the marks. A plan exceeding the slot limit or 16 MiB of instructions
+and constants declines before sampling. A missing row backend after a
+device-only commitment aborts the proof because no host coefficients exist.
+
+The CPU simulator counted instructions across distinct selector masks,
+including masks formed by later folds. The bridge plans use blank
+recursive circuits. Phase 2A used the older leanVM n26 schedule,
+so the n25 rows have no Phase 2A baseline. Performance still needs
+hardware measurement.
+
+| Machine | Phase 2A instructions | Slots | Phase 2B instructions |
+|---|---:|---:|---:|
+| SP1 n26 | 58,834 | 48 | 58,834 |
+| leanVM n25 | — | 80 | 63,248 |
+| leanPCS Rate16 n25, depth 0 | — | 80 | 44,006 |
+| leanPCS Rate4 n26, depth 0 | — | 80 | 49,431 |
+| ZisK n22 | 25,576 | 48 | 25,576 |
+| ZisK bridge n22 | 69,324 | 80 | 45,980 |
+| SP1 bridge n22 | 68,833 | 80 | 45,492 |
+| leanVM bridge n22 | — | 80 | 37,927 |
+| leanPCS Rate16 bridge n22 | — | 80 | 37,927 |
+| leanPCS Rate4 bridge n22 | — | 80 | 40,241 |
+| n20 | 52,161 | 80 | 34,873 |
+| n19 | 51,415 | 48 | 51,415 |
+| n17 | 23,923 | 48 | 23,923 |
+
+A full wave fits 1,820 blocks with 48 slots or 1,092 blocks with
+80 slots. Both use 536,739,840 bytes.
+
+leanVM, leanPCS and GKR-Keccak Rate16 use the generic coset kernel for all four WHIR
+rounds, with blowups of 8, 32, 128 and 512. Their 2^19 rows halve the base table
+upload and first fold allocation relative to SP1 and leanPCS Rate4. All start
+with the same 2^28-point commitment domain.
+
+Four base WHIR codewords and their trees use about 10.67 GiB for each
+of these routes. The BEEP spectra and arena use 1.125 GiB. Round zero reads the
+base coefficients directly from the four WHIR commitments. For generic
+machines only the selector columns are uploaded separately. Shifted lanes
+read offset one with zero past the last row. The first fold writes 336
+extension lanes at half height. Further folds alternate between two buffers
+so the original commitments stay immutable.
+
+| Route | Base coefficients | First fold | Second fold | Equality weights | Estimated subtotal |
+|---|---:|---:|---:|---:|---:|
+| leanVM, leanPCS and GKR-Keccak Rate16 n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
+| SP1 and leanPCS Rate4 n26 | 2 GiB | 3.9375 GiB | 1.96875 GiB | 12 MiB | 20.21 GiB |
+
+The estimates include 512 MiB of interpreter scratch. They exclude the
+leanVM guest cache, idle buffers, twiddles, programs, smaller reductions,
+driver and allocator overhead.
+
+Run the production row comparison without CUDA on a CPU host with
+
+```sh
+cargo test --release --manifest-path prover/prover-cuda/Cargo.toml --lib n25_n26_ -- --nocapture
+```
+
+The default test suite also exercises the registered fixed n19 hook and
+checks its complete prefix against unaccelerated Rust.
+
+### Guest opening
+
+The host validates bytecode, derives the Keccak IV and serializes rows.
+CUDA replicates the unencoded message, runs the descending binary FFT
+and hashes the resulting codeword. Bits eight and above use a shared
+8 × 256 table of byte products. Lower bits use up to four fused layers with 16 × 16
+nibble tables. Both paths preserve all 64 bits of each binary limb. A guest owns its validated IV, words,
+level-zero codeword (1 GiB), Merkle nodes (128 MiB) and root. CUDA packs
+the binary words for the 48- and 64-word leaves and gathers only requested
+rows and siblings. Challenge-dependent trees are rebuilt on each pass.
+Run the CPU fixture check separately with
+`cargo test --release --manifest-path prover/prover-cuda/Cargo.toml --lib cached_guest_opening -- --ignored --nocapture`.
+
+Stage A and Keccak grinders search increasing windows of 2^18 through
+2^22 candidates depending on difficulty. The 24-bit search uses 2^22.
+Guest grinding retains 2^18. The host replays the winner.
+
+## Microbenchmarks on Linux
+
+Use a matching NVIDIA driver and CUDA 12.8 or newer development image
+with nvcc, nvidia-smi, a supported host compiler and glibc, Rust stable,
+and enough host RAM for a 2 GiB pinned allocation. The harness selects
+CUDA ordinal 0. Use a single visible GPU and an otherwise idle host.
+
+```sh
+make cuda-check
+make cuda-kernels CUDA_ARCHS=120
+make cuda-bench CUDA_ARCHS=120 >run.jsonl 2>run.log
+```
+
+Use 89 for a 4090, 90 for an H100. By default all three CUBINs are
+compiled. `NVCC` can select another compiler on PATH. Driver symbols
+load dynamically. The build uses the CUDA 12.8 driver ABI on 12.8 and
+13.x. Review the ptxas register and spill reports in the log for the
+exact compiler and architecture used.
+
+The benchmark aborts at the first failed check or driver error. Human
+output goes to stderr and JSON Lines to stdout. A successful run ends with
+the n26 row prototype summary. Record the git revision, GPU UUID, clocks,
+power limit and driver/toolkit versions with each run. For additional checking
+run the resulting release binary under Compute Sanitizer memcheck,
+racecheck and synccheck separately from performance runs.
+
+## What the numbers include
+
+* Timings average warm launches. GPU time uses
+  CUDA events. Wall time includes submission and synchronization. Link
+  timings include the specified copies. Empty launch latency includes
+  synchronization and a 32-byte readback. Link metadata covers the devices
+  listed by nvidia-smi.
+* The arithmetic tests check edge cases and 2^19 independent chains of
+  512 products per timed launch. Hash tests check every lane or digest.
+  PoW counts every candidate in each ascending
+  262,144-nonce window, including the final partial search past the winner.
+  Both winners are checked against the CPU minimum.
+* The small WHIR test checks all 2^20 evaluations and the Rust commitment.
+  The n26 microbenchmark zero-extends the n25 leanVM fixed polynomial
+  on the same domain to exercise the 64-column fast path. It checks
+  coefficient zero, and compares all 32 root bytes to `leanvm.key`. Timing
+  starts with coefficients, twiddles and shift powers already resident.
+  The standalone LDE materializes the codeword. The commitment fuses the
+  final 1024-point tiles with leaf hashing. Both paths must match the root.
+  Medium tree levels launch one warp per CTA. The last three levels
+  share one warp. All parent levels occupy disjoint regions of one arena.
+* Bench 5 evaluates pretransformed rows against prebuilt public spectra.
+  Each variant checks all polynomials and points in block zero against the
+  production encoder, then the last polynomial of the final block against
+  independent Horner evaluation. D1 tree and Horner share the same layout.
+  D0 uses 32 KiB of shared memory per polynomial. D1 assigns one warp per
+  polynomial and four warps per CTA. Both use read-only spectrum loads
+  with PTX limb multiplication. Leaf hashing pairs lanes for aligned
+  128-bit loads, then exchanges the two off-diagonal words by shuffle.
+* Bench 5b checks every leaf digest and root for all three variants against full
+  CPU encodings of the benchmark polynomials. Allow time for this untimed
+  reference pass. D0 hashes 128 lanes in 11 permutations and D1 hashes 96
+  in eight. D1 pads the upper half with zero digests. The GPU computes all
+  parents, including the padded subtrees. The serial measurements time
+  each hash interval with CUDA events, including the parents in the last
+  interval. There is no separate wall time for these intervals.
+* D0 runs 32 tiles of 32 point blocks each. The two-stream variant alternates
+  between two 128 MiB buffers. Per-buffer events order evaluation, hashing
+  and reuse. The default stream joins the hash stream before building the
+  tree. Full digest and root checks gate both variants. The n19
+  `sum_gpu_ms` includes pipelined D0 and serial D1. CPU preprocessing,
+  uploads, transcript, sumcheck, grinding and openings are excluded.
+* The 16 and 20 GiB probes run separately after the polynomial buffers are
+  dropped. They write and read back a pattern on device over every word.
+  A successful allocation alone does not pass the probe.
+
+## Bench 7 row prototype
+
+The bridge benchmark folds 150 extension columns over 2^16 rows for all
+16 rounds. The n26 benchmark folds 336 columns over 2^20 rows for rounds
+0 through 4. Both use deterministic dense synthetic openings and fixed
+extension challenges. Inputs are column-major. All folds are checked
+against Rust in bounded chunks.
+
+The timed kernels compute the degree-eight part shared by the RVM third
+permutation row and leanVM. They restrict F6, F7, OUT and their selector
+(49 columns) to each of the nine points, evaluate 32 Poseidon2 residuals,
+batch with powers of alpha and sum against the RVM equality table. The CPU
+oracle advances by successive differences and uses `gadgets::full`. The host
+precomputes transposed external-layer weights for the GPU. After two
+stages of reduction, each round produces nine extension elements.
+
+The sum covers sampling, reduction and full-width folding on resident
+tables. It excludes other AIR terms, witness gathering, equality-table
+setup, endpoint recovery, interpolation and the transcript. It does not
+estimate a complete SP1 or leanVM proof. The CPU parity pass and readbacks
+are outside the event intervals.
+
+## n26 memory traffic
+
+The 2 GiB codeword contains 64 cosets. The original Horner reduction read
+the 512 MiB coefficient table once per coset. Six global radix-4 passes
+and a tiled pass each read and wrote the codeword, then hashing read it
+again. The new reduction loads the table once across all cosets and uses
+eight 8-point transforms per column. Three in-place radix-16 passes cover
+the first twelve DIF stages. Two half-warps exchange first-stage outputs
+so each lane holds an eight-element transform.
+
+| Logical traffic | Day 1 | Round 1 |
+| --- | ---: | ---: |
+| Coefficients read | 32 GiB | 0.5 GiB |
+| Initial codeword write | 2 GiB | 2 GiB |
+| Global DIF reads and writes | 24 GiB | 12 GiB |
+| Standalone final tile read and write | 4 GiB | 4 GiB |
+| Final tile and leaf input in commitment mode | 6 GiB | 2 GiB |
+
+The last two rows are alternative paths. These counts exclude twiddles,
+shift tables, digest traffic and cache effects. Measure actual bandwidth
+and latency on the target GPU.
