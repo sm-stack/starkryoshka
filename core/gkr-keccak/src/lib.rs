@@ -62,6 +62,18 @@ pub struct Secret {
 /// Canonical membership relation.
 pub struct GkrKeccakMembership;
 
+/// Domain of the Keccak-256 public input digest, exactly one EVM word.
+pub const BLUEPRINT_KECCAK_DOMAIN: &[u8; 32] = b"starkryoshka/blueprint/keccak/v1";
+
+/// Ethereum Keccak-256 of [`BLUEPRINT_KECCAK_DOMAIN`] and the little-endian public words.
+#[must_use]
+pub fn blueprint_keccak_hash(public: &[u64]) -> [u8; 32] {
+    let mut input = BLUEPRINT_KECCAK_DOMAIN.to_vec();
+    input.extend(public.iter().flat_map(|word| word.to_le_bytes()));
+    let block = sponge_block(&input, KeccakMode::Keccak256.suffix());
+    core::array::from_fn(|i| block[i])
+}
+
 fn pair(left: [u8; 32], right: [u8; 32]) -> [u8; 64] {
     let mut input = [0; 64];
     input[..32].copy_from_slice(&left);

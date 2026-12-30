@@ -4,7 +4,10 @@ use crate::leanpcs::build::{arithmetic, digest, openings};
 use crate::{
     leanvm::{
         PUBLIC,
-        build::{Base, Binary, Builder, Port, Program, hashes::inputs},
+        build::{
+            Base, Binary, Builder, Port, Program,
+            hashes::{inputs, keccak_rows},
+        },
     },
     proof::{
         Result, RvmError,
@@ -12,7 +15,9 @@ use crate::{
     },
 };
 use alloc::vec::Vec;
-use starkryoshka_gkr_keccak::{self as gkr, KeccakMode, Proof, Statement};
+use starkryoshka_gkr_keccak::{
+    self as gkr, BLUEPRINT_KECCAK_DOMAIN, KeccakMode, Proof, Statement, blueprint_keccak_hash,
+};
 use starkryoshka_leanpcs::{
     self as pcs, Poseidon2,
     witness::{self, Input},
@@ -123,6 +128,11 @@ fn statement(b: &mut Builder, exec: &Execution, sources: &[Vec<Port>]) -> Result
     if public.next().is_some() {
         return Err(RvmError::Statement);
     }
+    keccak_public(b, data);
+    Ok(())
+}
+// Expose the Keccak-256 digest of the data as the public values hash.
+fn keccak_public(b: &mut Builder, data: Vec<Port>) {
     let hash = b.keccak(data);
     for (i, bytes) in hash.as_chunks::<8>().0.iter().enumerate() {
         let row = b.row(PUBLIC);
@@ -131,7 +141,6 @@ fn statement(b: &mut Builder, exec: &Execution, sources: &[Vec<Port>]) -> Result
             b.get(row, j, p);
         }
     }
-    Ok(())
 }
 fn hashes<const LIGHT: bool>(
     b: &mut Builder,
@@ -174,8 +183,44 @@ pub fn blueprint_hash(public: &[u64]) -> [u8; 32] {
     encode(hash_leaf(&words))
 }
 
+/// Digest of the public words exposed as the public values hash. The choice
+/// is part of the fixed program, so each mode has its own program key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublicHash {
+    /// Canonical Poseidon2 leaf, see [`blueprint_hash`].
+    #[default]
+    Poseidon2,
+    /// Ethereum Keccak-256, see [`blueprint_keccak_hash`].
+    Keccak256,
+}
+impl PublicHash {
+    /// Digest of the ordered public words.
+    #[must_use]
+    pub fn digest(self, public: &[u64]) -> [u8; 32] {
+        match self {
+            Self::Poseidon2 => blueprint_hash(public),
+            Self::Keccak256 => blueprint_keccak_hash(public),
+        }
+    }
+    // The count includes the Poseidon2 statement tag.
+    fn rows(self, words: usize) -> usize {
+        match self {
+            // Tag, leaf header, feed, four canonical lanes, four public checks.
+            Self::Poseidon2 => 12 + 3 * words.div_ceil(9) + (8 * words).div_ceil(12),
+            // Domain, sponge, four public checks.
+            Self::Keccak256 => {
+                let domain = BLUEPRINT_KECCAK_DOMAIN.len();
+                domain / 8 + keccak_rows(domain + 8 * (words - 1)) + 4
+            }
+        }
+    }
+}
+
 /// Immutable verifier program for the indexed Poseidon2 reduction.
-pub struct BlueprintProgram<const LIGHT: bool>(BlueprintVk<Poseidon2<LIGHT>>);
+pub struct BlueprintProgram<const LIGHT: bool> {
+    vk: BlueprintVk<Poseidon2<LIGHT>>,
+    hash: PublicHash,
+}
 /// A verified indexed client on the existing binary N25 AIR.
 pub type BlueprintExecution<const LIGHT: bool = false> = Binary<BlueprintProgram<LIGHT>>;
 
@@ -188,12 +233,36 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
         public: &[u64],
         proof: &SuccinctProof<Poseidon2<LIGHT>>,
     ) -> Result<Self> {
+        Self::with_public_hash(vk, public, proof, PublicHash::Poseidon2)
+    }
+
+    /// Same relation as [`Self::new`] with a public values hash that contracts
+    /// can recompute cheaply, see [`blueprint_keccak_hash`].
+    /// # Errors
+    /// Same as [`Self::new`].
+    pub fn new_keccak(
+        vk: BlueprintVk<Poseidon2<LIGHT>>,
+        public: &[u64],
+        proof: &SuccinctProof<Poseidon2<LIGHT>>,
+    ) -> Result<Self> {
+        Self::with_public_hash(vk, public, proof, PublicHash::Keccak256)
+    }
+
+    /// Record the client verification under the selected public hash.
+    /// # Errors
+    /// Same as [`Self::new`].
+    pub fn with_public_hash(
+        vk: BlueprintVk<Poseidon2<LIGHT>>,
+        public: &[u64],
+        proof: &SuccinctProof<Poseidon2<LIGHT>>,
+        hash: PublicHash,
+    ) -> Result<Self> {
         let w = witness::generate_compact(|| vk.verify_succinct(public, proof))
             .map_err(|_| RvmError::Relation)?;
         let exec = Self {
             w,
-            app: BlueprintProgram(vk),
-            pvh: blueprint_hash(public),
+            app: BlueprintProgram { vk, hash },
+            pvh: hash.digest(public),
         };
         if exec.rows()? > crate::leanvm::build::HEIGHT {
             return Err(RvmError::Statement);
@@ -205,9 +274,9 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
     #[must_use]
     pub fn key(&self, fixed: Commitment) -> Key {
         let mut iv = [0; 32];
-        iv.copy_from_slice(&self.app.0.commitment()[..32]);
+        iv.copy_from_slice(&self.app.vk.commitment()[..32]);
         Key {
-            bytecode: self.app.0.index_root(),
+            bytecode: self.app.vk.index_root(),
             iv,
             fixed,
         }
@@ -230,7 +299,7 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
     }
 
     // Count the exact instruction stream before allocating the fixed-height tables.
-    fn rows(&self) -> Result<usize> {
+    pub(super) fn rows(&self) -> Result<usize> {
         use witness::Message;
         let w = &self.w;
         let mut rows =
@@ -249,11 +318,10 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
             };
         }
         // The statement tag accounts for the first word.
-        if words - 1 != self.app.0.public_count() {
+        if words - 1 != self.app.vk.public_count() {
             return Err(RvmError::Statement);
         }
-        // Tag, leaf header, feed, four canonical lanes, four public checks.
-        rows += 12 + 3 * words.div_ceil(9) + (8 * words).div_ceil(12);
+        rows += self.app.hash.rows(words);
         // Application key and header, fixed index root and its canonical copy.
         rows += 18 + 6 + 4 * w.digests.len() + 2 + 2 * w.tags.len() + 2 * w.draws.len();
         for message in &w.messages {
@@ -263,7 +331,7 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
                 Message::Nonce(_) => 6,
             };
         }
-        let config = pcs::schedule::<Poseidon2<LIGHT>>(self.app.0.committed_n())
+        let config = pcs::schedule::<Poseidon2<LIGHT>>(self.app.vk.committed_n())
             .map_err(|_| RvmError::Statement)?;
         for (bits, folds) in config.fold_grind.into_iter().zip(config.folds) {
             if bits != 0 && bits != 17 {
@@ -286,22 +354,30 @@ impl<const LIGHT: bool> Program for BlueprintProgram<LIGHT> {
     fn compile(exec: &BlueprintExecution<LIGHT>) -> Result<(Base, usize)> {
         let mut b = Builder::new(crate::leanvm::build::HEIGHT);
         let w = &exec.w;
-        let vk = &exec.app.0;
+        let vk = &exec.app.vk;
         let sources = arithmetic(&mut b, w);
-        let mut bytes = b.literal(STATEMENT_TAG.to_le_bytes()).to_vec();
+        let mut bytes = match exec.app.hash {
+            PublicHash::Poseidon2 => b.literal(STATEMENT_TAG.to_le_bytes()).to_vec(),
+            PublicHash::Keccak256 => b.literal(*BLUEPRINT_KECCAK_DOMAIN).to_vec(),
+        };
         for word in inputs(w, &sources, Input::Public) {
             if word.len() != 8 {
                 return Err(RvmError::Statement);
             }
             bytes.extend_from_slice(word);
         }
-        for (i, p) in b.leaf(&bytes).into_iter().enumerate() {
-            let (_, lane) = b.canonical(p.value, Some(p), false, false);
-            let row = b.row(PUBLIC);
-            b.flag(row, 32 + i);
-            for (j, &v) in lane.iter().rev().enumerate() {
-                b.get(row, j, v);
+        match exec.app.hash {
+            PublicHash::Poseidon2 => {
+                for (i, p) in b.leaf(&bytes).into_iter().enumerate() {
+                    let (_, lane) = b.canonical(p.value, Some(p), false, false);
+                    let row = b.row(PUBLIC);
+                    b.flag(row, 32 + i);
+                    for (j, &v) in lane.iter().rev().enumerate() {
+                        b.get(row, j, v);
+                    }
+                }
             }
+            PublicHash::Keccak256 => keccak_public(&mut b, bytes),
         }
 
         let mut digests = w

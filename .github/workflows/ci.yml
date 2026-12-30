@@ -61,7 +61,7 @@ jobs:
       - name: Exercise the SDK suites and examples
         if: matrix.suite == 'sdk'
         run: |
-          cargo test --locked --release -j 1 -p starkryoshka-sdk --test suites
+          cargo test --locked --release -j 1 -p starkryoshka-sdk --test suites --test public_hash
           for example in merkle_membership pq_signature_verify shielded_transfer; do
             cargo run --locked --release -j 1 -p starkryoshka-sdk --example "$example"
           done
@@ -78,6 +78,9 @@ jobs:
             gkr_keccak::tests::gkr_keccak_depth32 \
             gkr_keccak::tests::blueprint_execution_adversarial \
             gkr_keccak::tests::blueprint_execution_binding_completeness \
+            gkr_keccak::tests::blueprint_keccak_binding_completeness \
+            gkr_keccak::tests::blueprint_keccak_public_lengths \
+            gkr_keccak::tests::keccak_rows_exact \
             gkr_keccak::tests::large_indexed_blueprint_n25_log13
 
   lean-formal:
@@ -116,5 +119,5 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.7.1
-      - name: Verify eight routes on the Osaka EVM
+      - name: Verify eight routes and the demo application on the Osaka EVM
         run: forge test --root contracts -vv

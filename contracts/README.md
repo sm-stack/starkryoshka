@@ -25,6 +25,52 @@ The [CLI](../core/cli/src/main.rs) and [fixture metadata](../core/l1-verifier/fi
 illustrate the statements. The replay uses VM IDs 0 for ZisK, 1 for SP1,
 and 3 for the remaining routes, including the SDK blueprint. Never infer a chain from VM ID alone.
 
+## Keccak-256 public inputs
+
+A circuit wrapped with `BlueprintExecution::new_keccak` exposes the Keccak-256
+digest of its public words, which contracts recompute without Poseidon2:
+
+```text
+publicValuesHash = keccak256("starkryoshka/blueprint/keccak/v1" || word_0 || word_1 || ...)
+```
+
+Each word takes eight little-endian bytes in declaration order.
+[StarkryoshkaPublic](src/StarkryoshkaPublic.sol) encodes integers with `word64`.
+A `bytes32` digest is packed as is, without any byte swap.
+[StarkryoshkaApp](src/StarkryoshkaApp.sol) pins the registry, VM ID, chain index and inner key:
+
+```solidity
+contract Tree is StarkryoshkaApp {
+    uint96 public immutable limit;
+    bytes32 public root;
+    uint64 public count;
+    // The constructor sets the limit and initial tree, and passes the pins to StarkryoshkaApp.
+
+    function append(bytes32 newRoot, bytes calldata proof) external {
+        bytes memory payload = abi.encodePacked(
+            StarkryoshkaPublic.word64(uint64(limit)), // public_word96, low word first
+            StarkryoshkaPublic.word64(uint64(limit >> 64)),
+            StarkryoshkaPublic.word64(count),
+            root,
+            newRoot
+        );
+        _verifyKeccakPublic(payload, proof);
+        root = newRoot;
+        ++count;
+    }
+}
+```
+
+Take policy values such as `limit` from contract state, not from the caller.
+If several deployments can share the same pins and state, also make
+`block.chainid` and `address(this)` public inputs of the circuit.
+
+`_verifyKeccakWords` accepts raw `uint64` words instead. Rust applications get
+the same digest from `starkryoshka_sdk::blueprint_keccak_hash`. The public hash
+is part of the wrapped program, so both modes of one circuit have different
+inner keys and program chains. See the
+[demo application](test/StarkryoshkaApp.t.sol) for a complete flow with a real proof.
+
 ## Core encoding
 
 The registry calls `IStarkryoshkaCore.verify(bytes)` at the **Dispatch address**.
@@ -62,3 +108,4 @@ To regenerate its three compact files from a fresh masked client proof, run
 `cargo test --locked --release -j 1 -p starkryoshka-l1-verifier --features prover --lib generate_sdk_blueprint_chain -- --ignored --nocapture`.
 This opt-in test generates all five stages and verifies the outer proof
 before writing the statement, registration JSON and proof.
+Use `generate_sdk_blueprint_keccak_chain` for the Keccak-256 fixture behind the demo application.

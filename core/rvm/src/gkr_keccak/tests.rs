@@ -635,6 +635,166 @@ mod binding;
 #[test]
 #[cfg(feature = "test-vectors")]
 fn blueprint_execution_binding_completeness() -> Result<()> {
-    binding::check::<false>()?;
-    binding::check::<true>()
+    binding::check::<false>(PublicHash::Poseidon2)?;
+    binding::check::<true>(PublicHash::Poseidon2)
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+fn blueprint_keccak_binding_completeness() -> Result<()> {
+    binding::check::<false>(PublicHash::Keccak256)?;
+    binding::check::<true>(PublicHash::Keccak256)
+}
+
+// Public words never leave a single padding byte, so cover it on the sponge.
+#[test]
+fn keccak_rows_exact() {
+    use crate::leanvm::build::{Builder, hashes::keccak_rows};
+    use starkryoshka_field::Fp;
+    for len in [0, 1, 32, 134, 135, 136, 137, 270, 271, 272] {
+        let mut b = Builder::new(1 << 16);
+        b.zero = b.constant(0);
+        let hash = b.keccak(std::vec![b.zero; len]);
+        let expected = starkryoshka_leanvm_verifier::keccak_hash(&std::vec![0; len]).0;
+        assert_eq!(
+            hash.map(|p| p.value),
+            expected.map(|x| Fp::from_u64(x.into()))
+        );
+        assert_eq!(b.finish().1, 1 + keccak_rows(len), "{len} bytes");
+    }
+}
+
+// Pin each public word to a private one, next to one unrelated permutation.
+fn public_words(count: usize) -> Result<gkr::blueprint::Blueprint> {
+    let mut c = gkr::edsl::CircuitBuilder::new();
+    let secret = c.private_word64();
+    let digest = c.keccak256(&[secret]);
+    let expected = c.private_digest();
+    c.assert_eq_digest(digest, expected);
+    for _ in 0..count {
+        let word = c.private_word64();
+        let public = c.public_word64();
+        c.assert_eq_word64(word, public);
+    }
+    c.compile().map_err(|_| RvmError::Statement)
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "materialize many N25 programs in release")]
+fn blueprint_keccak_public_lengths() -> Result<()> {
+    // 12 words leave the shortest padding, 13 fill a block, 30 span three.
+    for count in [0, 1, 4, 12, 13, 14, 30] {
+        check_public_length::<false>(count)?;
+    }
+    check_public_length::<true>(14)
+}
+
+fn check_public_length<const LIGHT: bool>(count: usize) -> Result<()> {
+    let bp = public_words(count)?;
+    let key = bp
+        .preprocess::<Poseidon2<LIGHT>>()
+        .map_err(|_| RvmError::Statement)?;
+    let vk = key.vk();
+    let prove = |seed: u64| -> Result<_> {
+        let public: std::vec::Vec<u64> = (0..count as u64)
+            .map(|i| seed.wrapping_mul(2 * i + 1).rotate_left(17))
+            .collect();
+        let block = starkryoshka_leanpcs::sponge_block(&seed.to_le_bytes(), 1);
+        let mut words = std::vec![seed];
+        words.extend(
+            block[..32]
+                .as_chunks()
+                .0
+                .iter()
+                .map(|x| u64::from_le_bytes(*x)),
+        );
+        words.extend(&public);
+        let inputs = gkr::blueprint::Inputs {
+            words,
+            bits: std::vec![],
+        };
+        let proof = key
+            .prove_succinct(&inputs, &public)
+            .map_err(|_| RvmError::Relation)?;
+        Ok((public, proof))
+    };
+    let (public, mut proof) = prove(0x0123_4567_89ab_cdef)?;
+    let exec = BlueprintExecution::<LIGHT>::new_keccak(vk, &public, &proof)?;
+    assert_eq!(exec.pvh, blueprint_keccak_hash(&public));
+    let mut input = BLUEPRINT_KECCAK_DOMAIN.to_vec();
+    input.extend(public.iter().flat_map(|word| word.to_le_bytes()));
+    assert_eq!(
+        exec.pvh,
+        starkryoshka_leanvm_verifier::keccak_hash(&input).0
+    );
+    // Compiling also checks the preflight against the materialized rows.
+    let base = exec.base()?;
+    assert_eq!(base.rows, exec.rows()?);
+
+    let poseidon = BlueprintExecution::<LIGHT>::new(vk, &public, &proof)?;
+    assert_eq!(poseidon.pvh, blueprint_hash(&public));
+    assert_ne!(poseidon.pvh, exec.pvh);
+    let blocks = (32 + 8 * count) / 136 + 1;
+    let words = count + 1;
+    let expected = 10 + 10_656 * blocks + 136 * (blocks - 1);
+    let replaced = 12 + 3 * words.div_ceil(9) + (8 * words).div_ceil(12);
+    let other = poseidon.base()?;
+    assert_eq!(base.rows - other.rows, expected - replaced);
+    std::println!(
+        "{count} public words: {blocks} blocks, Keccak {expected} rows, Poseidon2 {replaced}, total {}",
+        base.rows
+    );
+    assert_ne!(base.columns[0], other.columns[0]);
+    if count == 14 && !LIGHT {
+        // The fixed table alone separates the two program keys.
+        let commit = |fixed| crate::proof::late::fixed_commitment(&exec.air(), fixed);
+        let ours = exec.key(commit(&base.columns[0])?);
+        let theirs = poseidon.key(commit(&other.columns[0])?);
+        assert_eq!((ours.bytecode, ours.iv), (theirs.bytecode, theirs.iv));
+        assert_ne!(ours.vk(&exec.air())?, theirs.vk(&poseidon.air())?);
+    }
+    drop(other);
+    let (second, fresh) = prove(42)?;
+    let fresh = BlueprintExecution::<LIGHT>::new_keccak(vk, &second, &fresh)?.base()?;
+    assert!(
+        base.columns[0] == fresh.columns[0],
+        "fixed table depends on public words"
+    );
+
+    for i in 0..count {
+        let mut changed = public.clone();
+        changed[i] ^= 1 << (i % 64);
+        assert_ne!(blueprint_keccak_hash(&changed), exec.pvh);
+        assert!(matches!(
+            BlueprintExecution::<LIGHT>::new_keccak(vk, &changed, &proof),
+            Err(RvmError::Relation)
+        ));
+    }
+    let mut longer = public.clone();
+    longer.push(0);
+    assert!(BlueprintExecution::<LIGHT>::new_keccak(vk, &longer, &proof).is_err());
+    proof.proof.opening[0] ^= 1;
+    assert!(BlueprintExecution::<LIGHT>::new_keccak(vk, &public, &proof).is_err());
+    reject_malformed_public(exec, count)
+}
+
+fn reject_malformed_public<const LIGHT: bool>(
+    mut exec: BlueprintExecution<LIGHT>,
+    count: usize,
+) -> Result<()> {
+    use starkryoshka_leanpcs::witness::Input;
+    let (from, to) = if count == 0 {
+        (Input::Leaf, Input::Public)
+    } else {
+        (Input::Public, Input::Deferred)
+    };
+    let id = exec
+        .w
+        .cells
+        .iter()
+        .position(|c| c.input == Some(from))
+        .ok_or(RvmError::Statement)?;
+    exec.w.cells[id].input = Some(to);
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    Ok(())
 }

@@ -46,5 +46,11 @@ For indexed mode, call `circuit.preprocess::<Suite>()` once to get a
 `BlueprintKey` and store its `key.vk()` independently. A verifier must trust
 the circuit or the resulting `BlueprintVk` before accepting proofs. Use fresh
 masks for each proof. The [API](starkryoshka-sdk/src/lib.rs) includes a
-minimal example. See [security](../security/) for the experimental masking
+minimal example.
+
+For L1 use, wrap the indexed proof with `BlueprintExecution::new_keccak` in the
+RVM. Its `publicValuesHash` equals `starkryoshka_sdk::blueprint_keccak_hash(&public)`
+and contracts recompute it with one Keccak-256 call. See the
+[Solidity helpers](../contracts/README.md#keccak-256-public-inputs).
+See [security](../security/) for the experimental masking
 model and [contracts](../contracts/) for wrapping and registration.

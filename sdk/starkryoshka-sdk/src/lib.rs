@@ -29,6 +29,9 @@
 //! for the smallest proofs. [`Shake256_320`] targets native EIP-8288 verification.
 //! Disable default features for verification with core and alloc.
 //!
+//! A program wrapped with the Keccak-256 public hash exposes [`blueprint_keccak_hash`]
+//! of its public words as the `publicValuesHash` that contracts recompute.
+//!
 //! Use [`CircuitBuilder::merkle_root`] for inclusion. For incremental trees,
 //! authenticate [`CircuitBuilder::merkle_frontier_root_bound`] before calling
 //! [`CircuitBuilder::merkle_frontier_append`] or [`CircuitBuilder::merkle_frontier_close`].
@@ -36,16 +39,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "prover")]
-pub use starkryoshka_gkr_keccak::{BlueprintKey, prover::Error as ProverError};
 pub use starkryoshka_gkr_keccak::{
-    BlueprintVk, GkrKeccakMembership, KeccakMode, Proof, Secret, Statement, SuccinctProof,
+    BLUEPRINT_KECCAK_DOMAIN, BlueprintVk, GkrKeccakMembership, KeccakMode, Proof, Secret,
+    Statement, SuccinctProof,
     blueprint::{Blueprint, Inputs},
+    blueprint_keccak_hash,
     edsl::{
         Bit, BuildError, CircuitBuilder, Digest32, LeanSphincsParams, Word64, Word96,
         merkle_membership, shielded_spend, verify_lean_sphincs,
     },
 };
+#[cfg(feature = "prover")]
+pub use starkryoshka_gkr_keccak::{BlueprintKey, prover::Error as ProverError};
 pub use starkryoshka_leanpcs::{
     HashSuite, PcsError, Poseidon2Goldilocks, Poseidon2Rate4, Shake256_320,
 };

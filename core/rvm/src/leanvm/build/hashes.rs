@@ -10,6 +10,18 @@ use vm::{KECCAK_PI, KECCAK_RC, KECCAK_RHO};
 
 type State = [Bytes; 25];
 
+/// Rows of [`Builder::keccak`] on `len` bytes. The first block is wired
+/// directly, each later one costs a row per absorbed byte.
+#[cfg(feature = "gkr-keccak")]
+pub(crate) const fn keccak_rows(len: usize) -> usize {
+    // Parity, theta, rotations in pairs of bytes, then chi in pairs of lanes.
+    const ROUND: usize = 5 * 8 + 25 * 8 + 25 * 4 + 13 * 8;
+    let blocks = len / 136 + 1;
+    // A single padding byte merges both constants.
+    let padding = if len % 136 == 135 { 1 } else { 2 };
+    padding + blocks * KECCAK_RC.len() * ROUND + (blocks - 1) * 136
+}
+
 impl Builder {
     // Rotate two pairs of adjacent bytes. The mask on the first output
     // also implements the last short query chunk.
