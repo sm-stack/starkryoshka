@@ -1,9 +1,9 @@
-//! Retain small base oracles for opening. For large tables stream one
-//! coset at a time and regenerate queried cosets after the work challenge.
-use crate::{Duplex, E, HashSuite, PcsClaim, PcsError, schedule, verify};
+//! Retain small base oracles. Large ones keep a Merkle tree over 256-row
+//! tiles, so openings only finish and hash tiles containing queried rows.
+use crate::{Duplex, E, HashSuite, PcsClaim, PcsError, schedule};
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
-use starkryoshka_leanvm_verifier::opening::{Merkle, Oracle, Value, Writer, encode_rows};
+use starkryoshka_leanvm_verifier::opening::{Merkle, Oracle, TILE_ROWS, Value, Writer, base_tiles, encode_rows};
 
 /// A fresh table can only be opened once. In particular, an application
 /// must never reuse its private masks for a second commitment.
@@ -25,43 +25,49 @@ impl<H: HashSuite> Committed<H> {
 }
 
 pub fn commit<H: HashSuite>(words: Vec<u64>) -> Result<Committed<H>, PcsError> {
+    commit_with_limit(words, 25)
+}
+
+// Bound retained codewords to 256 MiB. An immutable public oracle can
+// afford one more bit when the underlying table is at most 32 MiB.
+fn commit_with_limit<H: HashSuite>(words: Vec<u64>, limit: usize) -> Result<Committed<H>, PcsError> {
     if !words.len().is_power_of_two() {
         return Err(PcsError::CommittedSize);
     }
     let n = words.len().ilog2() as usize;
     schedule::<H>(n)?;
-    // Bound retained codewords to 64 MiB per commitment. Encoding all
-    // cosets at offset zero also shares the transpose and FFT setup.
-    if n + H::LOG_INV_RATE <= 23 {
-        let rows = encode::<H>(&words, 0, H::LOG_INV_RATE);
-        let hashes = Merkle::<H::Sponge>::build(&rows, 64).hashes;
-        return Ok(Committed {
-            tree: Tree {
-                data: words,
-                width: 64,
-                hashes,
-                encoded: Some(rows),
-            },
-        });
-    }
-    let mut roots = Vec::new();
-    for i in 0..1 << H::LOG_INV_RATE {
-        let rows = encode::<H>(&words, i, 0);
-        roots.push(Merkle::<H::Sponge>::build(&rows, 64).hashes[1]);
-    }
-    let mut hashes = vec![roots[0]; roots.len()];
-    hashes.extend(roots);
-    Merkle::<H::Sponge>::parents(&mut hashes);
+    let mu = n - 6;
+    let (encoded, hashes) = if n + H::LOG_INV_RATE <= limit {
+        let mut rows = transpose::<H>(&words, H::LOG_INV_RATE);
+        let tree = Merkle::<H::Sponge>::encode_base(&mut rows, mu);
+        (Some(rows), tree.hashes)
+    } else {
+        let message = transpose::<H>(&words, 0);
+        let mut rows = vec![0; message.len()];
+        let count = (1 << (mu + H::LOG_INV_RATE)) / TILE_ROWS;
+        let mut hashes = vec![H::Sponge::leaf(&[]); count];
+        for coset in 0..1 << H::LOG_INV_RATE {
+            rows.copy_from_slice(&message);
+            hashes.par_extend(
+                base_tiles(&mut rows, mu, coset, |_| true)
+                    .map(|(_, tile)| Merkle::<H::Sponge>::build(tile, 64).hashes[1]),
+            );
+        }
+        Merkle::<H::Sponge>::parents(&mut hashes);
+        (None, hashes)
+    };
     Ok(Committed {
         tree: Tree {
-            encoded: None,
             data: words,
             width: 64,
             hashes,
+            encoded,
         },
     })
 }
 
+/// The caller supplies the claimed evaluation. Release builds leave proof
+/// verification to the recipient.
 pub fn open<H: HashSuite>(committed: Committed<H>, point: &[E], value: E) -> Result<Vec<u8>, PcsError> {
     if committed.tree.data.len().ilog2() as usize != point.len() {
         return Err(PcsError::MultilinearSize);
@@ -75,11 +81,12 @@ pub fn open<H: HashSuite>(committed: Committed<H>, point: &[E], value: E) -> Res
     let writer = Writer::new(H::claim_seed(&claim)?);
     let proof = writer.prove(&committed.tree.data, &[(point, E::ONE)], &committed.tree, &policy)?;
     drop(committed);
-    verify(&claim, &proof)?;
+    #[cfg(any(test, debug_assertions))]
+    crate::verify(&claim, &proof)?;
     Ok(proof)
 }
 
-fn encode<H: HashSuite>(words: &[u64], index: usize, rate: usize) -> Vec<u64> {
+fn transpose<H: HashSuite>(words: &[u64], rate: usize) -> Vec<u64> {
     let count = words.len() / 64;
     let mut rows = vec![0; words.len() << rate];
     rows[..words.len()]
@@ -90,7 +97,6 @@ fn encode<H: HashSuite>(words: &[u64], index: usize, rate: usize) -> Vec<u64> {
                 *x = words[H::LEAF_ORDER.lane(j, 64) * count + i];
             }
         });
-    encode_rows(&mut rows, 64, count.ilog2() as usize, index);
     rows
 }
 
@@ -137,29 +143,45 @@ impl<H: HashSuite> Oracle<H::Sponge> for Tree<H> {
             return Ok(());
         }
         let size = self.data.len() / 64;
-        let mut levels = vec![Vec::new(); size.ilog2() as usize];
+        let mu = size.ilog2() as usize;
+        let message = transpose::<H>(&self.data, 0);
+        let mut rows = vec![0; message.len()];
+        let mut levels = vec![Vec::new(); TILE_ROWS.ilog2() as usize];
         let mut top = Vec::new();
-        // The wire is ordered by height first and position second. Buffer
-        // only the missing siblings, never a complete second coset.
+        // Rows precede siblings. Preserve height-major, then position-major
+        // order across tile and coset boundaries, even for duplicate queries.
         for group in active.chunk_by(|a, b| a / size == b / size) {
-            let index = group[0] / size;
-            top.push(index);
-            let rows = encode::<H>(&self.data, index, 0);
-            let tree = Merkle::<H::Sponge>::build(&rows, 64);
-            let mut nodes: Vec<_> = group.iter().map(|i| i % size + size).collect();
-            for &i in &nodes {
-                send_row(&rows[(i - size) * 64..][..64], back);
-            }
-            for level in &mut levels {
-                for &i in &nodes {
-                    if nodes.binary_search(&(i ^ 1)).is_err() {
-                        level.extend(H::Sponge::encode(tree.hashes[i ^ 1]).as_ref().iter().rev().copied());
+            let coset = group[0] / size;
+            let first = coset * (size / TILE_ROWS);
+            let groups: Vec<_> = group.chunk_by(|a, b| a / TILE_ROWS == b / TILE_ROWS).collect();
+            let tile_id = |part: &&[usize]| part[0] / TILE_ROWS - first;
+            rows.copy_from_slice(&message);
+            let tiles: Vec<_> = base_tiles(&mut rows, mu, coset, |i| {
+                groups.binary_search_by_key(&i, tile_id).is_ok()
+            })
+            .map(|(i, tile)| (i, Merkle::<H::Sponge>::build(tile, 64)))
+            .collect();
+            for (i, tree) in tiles {
+                let tile = first + i;
+                top.push(tile);
+                let part = groups[groups
+                    .binary_search_by_key(&i, tile_id)
+                    .map_err(|_| PcsError::WhirShape)?];
+                for &j in part {
+                    send_row(&rows[j % size * 64..][..64], back);
+                }
+                let mut nodes: Vec<_> = part.iter().map(|j| j % TILE_ROWS + TILE_ROWS).collect();
+                for level in &mut levels {
+                    for &j in &nodes {
+                        if nodes.binary_search(&(j ^ 1)).is_err() {
+                            level.extend(H::Sponge::encode(tree.hashes[j ^ 1]).as_ref().iter().rev().copied());
+                        }
                     }
+                    for j in &mut nodes {
+                        *j /= 2;
+                    }
+                    nodes.dedup();
                 }
-                for i in &mut nodes {
-                    *i /= 2;
-                }
-                nodes.dedup();
             }
         }
         for level in levels {
@@ -176,7 +198,8 @@ pub struct PublicTable<H: HashSuite>(Committed<H>);
 
 impl<H: HashSuite> PublicTable<H> {
     pub fn new(words: Vec<u64>) -> Result<Self, PcsError> {
-        commit(words).map(Self)
+        let limit = if words.len() <= 1 << 22 { 26 } else { 25 };
+        commit_with_limit(words, limit).map(Self)
     }
 
     pub fn root(&self) -> H::Root {
@@ -197,7 +220,8 @@ impl<H: HashSuite> PublicTable<H> {
         let policy = schedule::<H>(claim.n())?;
         let writer = Writer::new(H::claim_seed(claim)?);
         let proof = writer.prove(self.words(), &[(&claim.point, E::ONE)], &self.0.tree, &policy)?;
-        verify(claim, &proof)?;
+        #[cfg(any(test, debug_assertions))]
+        crate::verify(claim, &proof)?;
         Ok(proof)
     }
 }
@@ -215,6 +239,9 @@ pub fn open_batched<H: HashSuite>(
     if a.root != private.root() || b.root != public.root() {
         return Err(PcsError::MerkleRootMismatch);
     }
+    if a.n() != private.tree.data.len().ilog2() as usize || b.n() != public.words().len().ilog2() as usize {
+        return Err(PcsError::MultilinearSize);
+    }
     let policy = schedule::<H>(a.n())?;
     let writer = Writer::new(crate::verify::batch_seed(claims)?);
     let result = writer.prove_batched(
@@ -223,6 +250,49 @@ pub fn open_batched<H: HashSuite>(
         &policy,
     )?;
     drop(private);
+    #[cfg(any(test, debug_assertions))]
     crate::verify_batched(claims, &result.0)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compare_oracles<H: HashSuite>() -> Result<(), PcsError> {
+        let words: Vec<u64> = (0..1_u64 << 16)
+            .map(|i| i.wrapping_mul(0xacc3_190a_4092_45c7))
+            .collect();
+        let mut reference = transpose::<H>(&words, H::LOG_INV_RATE);
+        encode_rows(&mut reference, 64, 10, 0);
+        let hashes = Merkle::<H::Sponge>::build(&reference, 64).hashes;
+        let retained = commit::<H>(words.clone())?;
+        assert_eq!(retained.tree.encoded.as_deref(), Some(reference.as_slice()));
+        assert_eq!(retained.tree.hashes, hashes);
+        let streamed = commit_with_limit::<H>(words, 0)?;
+        assert_eq!(streamed.root(), retained.root());
+        assert!(streamed.tree.encoded.is_none());
+
+        // Exercise every coset, duplicate positions, adjacent siblings,
+        // non-adjacent tiles, and both sides of the coset boundary.
+        let end = reference.len() / 64;
+        let spread: Vec<_> = (0..end).step_by(37).rev().collect();
+        for queries in [&spread[..], &[end - 1, 1, 0, 255, 256, 256, 1023, 1024], &[end - 1]] {
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            retained.tree.open(queries, &mut expected)?;
+            streamed.tree.open(queries, &mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_commitments_and_multiproofs_match() -> Result<(), PcsError> {
+        compare_oracles::<crate::Poseidon2Goldilocks>()?;
+        compare_oracles::<crate::Poseidon2Rate4>()?;
+        #[cfg(feature = "shake")]
+        compare_oracles::<crate::Shake256_320>()?;
+        Ok(())
+    }
 }

@@ -118,9 +118,28 @@ fn butterflies<const STRIDE: usize, const DIGITS: usize>(block: &mut [u64], mut 
     }
 }
 
+const TILE_BITS: usize = 8;
+/// A base tile occupies 128 KiB at 64 lanes per row.
+pub const TILE_ROWS: usize = 1 << TILE_BITS;
+
 /// Encode whole consecutive cosets, beginning at the given coset number.
 /// Rows are interleaved and every lane is active, including leanPCS partner lanes.
 pub fn encode_rows(values: &mut [u64], width: usize, mu: usize, coset: usize) {
+    let finish = encode_high(values, width, mu, coset);
+    values
+        .par_chunks_exact_mut(width << mu.min(TILE_BITS))
+        .enumerate()
+        .for_each(|(tile, rows)| finish(tile, rows));
+}
+
+// The high layers mix tiles. Once complete, each low transform is
+// independent and can run immediately before its consumer on the same core.
+fn encode_high(
+    values: &mut [u64],
+    width: usize,
+    mu: usize,
+    coset: usize,
+) -> impl Fn(usize, &mut [u64]) + Sync + Send + use<> {
     let depth = (values.len() / width).trailing_zeros() as usize;
     let subspace = Subspace::new(mu);
     let offset = coset << mu;
@@ -131,53 +150,59 @@ pub fn encode_rows(values: &mut [u64], width: usize, mu: usize, coset: usize) {
     others
         .par_chunks_exact_mut(first.len())
         .for_each(|block| block.copy_from_slice(first));
-    let apply = |bit: usize, index: usize, block: &mut [u64]| {
+    let apply = move |bit: usize, index: usize, block: &mut [u64]| {
         let mut twist = 0;
         let mut bits = index + (offset >> (bit + 1));
         while bits != 0 {
             twist ^= basis[bit + 1 + bits.trailing_zeros() as usize][bit].limb();
             bits &= bits - 1;
         }
-        // One dispatch for each eight-lane group, including both PMULL halves.
-        if starkryoshka_prover_isa::has_products() {
-            let (lo, hi) = block.split_at_mut(block.len() / 2);
-
-            for (a, b) in lo.chunks_exact_mut(width).zip(hi.chunks_exact_mut(width)) {
-                let dst = a.as_chunks_mut::<8>().0;
-                let src = b.as_chunks_mut::<8>().0;
-                for (x, y) in dst.iter_mut().zip(src) {
-                    let products = starkryoshka_prover_isa::products(*y, [twist; 8])
-                        .unwrap_or_else(|| y.map(|v| crate::field::clmul(v, twist)));
-                    for j in 0..8 {
-                        x[j] ^= crate::field::reduce(products[j]);
-                        y[j] ^= x[j];
-                    }
-                }
-            }
-        } else if bit < 4 {
+        let (lo, hi) = block.split_at_mut(block.len() / 2);
+        if starkryoshka_prover_isa::butterfly_pmull(lo, hi, twist) {
+            return;
+        }
+        if bit < 4 {
             butterflies::<16, 16>(block, twist, width);
         } else {
             butterflies::<256, 8>(block, twist, width);
         }
     };
     // Finish the low layers without cycling the whole codeword through RAM.
-    let low = mu.min(8);
+    let low = mu.min(TILE_BITS);
     for bit in (low..mu).rev() {
         values
             .par_chunks_exact_mut(width << (bit + 1))
             .enumerate()
             .for_each(|(i, block)| apply(bit, i, block));
     }
-    values
-        .par_chunks_exact_mut(width << low)
-        .enumerate()
-        .for_each(|(tile, values)| {
-            for bit in (0..low).rev() {
-                for (i, block) in values.chunks_exact_mut(width << (bit + 1)).enumerate() {
-                    apply(bit, (tile << (low - bit - 1)) + i, block);
-                }
+    move |tile, values| {
+        for bit in (0..low).rev() {
+            for (i, block) in values.chunks_exact_mut(width << (bit + 1)).enumerate() {
+                apply(bit, (tile << (low - bit - 1)) + i, block);
             }
-        });
+        }
+    }
+}
+
+/// Encode only the requested low subtrees of a streamed 64-lane coset.
+/// Tile indices are relative to the coset. The caller consumes rows while hot.
+pub fn base_tiles(
+    values: &mut [u64],
+    mu: usize,
+    coset: usize,
+    include: impl Fn(usize) -> bool + Sync + Send,
+) -> impl ParallelIterator<Item = (usize, &[u64])> {
+    let finish = encode_high(values, WIDTH, mu, coset);
+    values
+        .par_chunks_exact_mut(WIDTH * TILE_ROWS)
+        .enumerate()
+        .filter_map(move |(i, rows)| {
+            if !include(i) {
+                return None;
+            }
+            finish(i, rows);
+            Some((i, &*rows))
+        })
 }
 
 /// Optional witness-only engine for the encoded guest rows and work search.
@@ -321,15 +346,46 @@ pub struct Merkle<S: Duplex> {
     pub hashes: Vec<S::Root>,
 }
 impl<S: Duplex> Merkle<S> {
+    /// Encode a complete base oracle and hash the final tiles before eviction.
+    pub fn encode_base(table: &mut [u64], mu: usize) -> Self {
+        let len = table.len() / WIDTH;
+        let finish = encode_high(table, WIDTH, mu, 0);
+        let mut hashes = vec![S::leaf(&[]); 2 * len];
+        let rows = 1 << mu.min(TILE_BITS);
+        table
+            .par_chunks_exact_mut(WIDTH * rows)
+            .zip(hashes[len..].par_chunks_exact_mut(rows))
+            .enumerate()
+            .for_each(|(tile, (values, leaves))| {
+                finish(tile, values);
+                Self::hash_rows(values, WIDTH, leaves);
+            });
+        Self::parents(&mut hashes);
+        Self { hashes }
+    }
+
+    fn hash_rows(rows: &[u64], width: usize, leaves: &mut [S::Root]) {
+        for (out, input) in leaves
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(rows.chunks_exact(4 * width))
+        {
+            *out = S::leaves(input, width);
+        }
+    }
+
     pub fn build(table: &[u64], width: usize) -> Self {
         let len = table.len() / width;
         let mut hashes = vec![S::leaf(&[]); 2 * len];
-        hashes[len..]
-            .as_chunks_mut::<4>()
-            .0
-            .par_iter_mut()
-            .zip(table.par_chunks_exact(4 * width))
-            .for_each(|(out, rows)| *out = S::leaves(rows, width));
+        if len <= TILE_ROWS {
+            Self::hash_rows(table, width, &mut hashes[len..]);
+        } else {
+            hashes[len..]
+                .par_chunks_mut(TILE_ROWS)
+                .zip(table.par_chunks(width * TILE_ROWS))
+                .for_each(|(out, rows)| Self::hash_rows(rows, width, out));
+        }
         Self::parents(&mut hashes);
         Self { hashes }
     }
@@ -337,12 +393,16 @@ impl<S: Duplex> Merkle<S> {
         let mut n = hashes.len() / 4;
         while n >= 4 {
             let (parents, children) = hashes.split_at_mut(2 * n);
-            parents[n..]
-                .as_chunks_mut::<4>()
-                .0
-                .par_iter_mut()
-                .zip(children.par_chunks_exact(8))
-                .for_each(|(out, input)| *out = S::pairs(input));
+            let out = parents[n..].as_chunks_mut::<4>().0;
+            if n < TILE_ROWS {
+                for (dst, input) in out.iter_mut().zip(children.as_chunks::<8>().0) {
+                    *dst = S::pairs(input);
+                }
+            } else {
+                out.par_iter_mut()
+                    .zip(children.par_chunks_exact(8))
+                    .for_each(|(dst, input)| *dst = S::pairs(input));
+            }
             n /= 2;
         }
         for i in (1..(hashes.len() / 2).min(4)).rev() {

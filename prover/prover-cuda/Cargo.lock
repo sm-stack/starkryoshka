@@ -466,6 +466,7 @@ version = "0.1.0"
 dependencies = [
  "rayon",
  "starkryoshka-leanvm-verifier",
+ "starkryoshka-prover-isa",
  "tiny-keccak",
 ]
 
