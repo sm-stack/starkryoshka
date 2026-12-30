@@ -1,5 +1,7 @@
 """Pin arithmetic dimensions, WHIR openings and wrapper profiles."""
 from fractions import Fraction
+import json
+from math import ceil
 from pathlib import Path
 import re
 
@@ -141,3 +143,36 @@ def test_bad_indexed_shape():
         gkr.indexed(2048, 17, 1 << 19, 0)
     with pytest.raises(ValueError):
         gkr.indexed(2048, 17, (1 << 19) + 1, 124)
+
+
+def test_lean_degree_grid_and_pinned_budgets():
+    """Lean checks these same lists by kernel reduction, even in a separate CI job."""
+    path = Path(__file__).resolve().parents[2] / "formal/gkr-keccak/GkrKeccak/PiopSoundness.lean"
+    source = path.read_text()
+    grid = source.split("theorem degree_grid :", 1)[1].split(":= by", 1)[0]
+    depths, blueprints, indexed = [
+        json.loads(equation.rsplit("=", 1)[1]) for equation in grid.split("∧")
+    ]
+    batches = [1 << b for b in range(6, 17)]
+    assert depths == [sum(gkr.piop_terms(d).values()) for d in range(33)]
+    assert blueprints == [sum(gkr.blueprint_terms(b).values()) for b in batches]
+    # The two constant roots move from gamma and eta to the Lean PIOP budget.
+    assert indexed == [
+        [sum(gkr.indexed_terms(b, i).values()) + 2 for i in range(16, 27)]
+        for b in batches
+    ]
+
+    pins = source.split("def pinned :", 1)[1].split("theorem pinned_l1_bound", 1)[0]
+    rows = re.findall(r"⟨(\d+), (\d+), ([^⟩]+)⟩", pins)
+    expected = []
+    for rate in (leanpcs.RATE16, leanpcs.RATE4):
+        terms = gkr.compose(rate)
+        expected.append((str(ceil(terms["wrapper"] * leanpcs.E)),
+                         str(ceil(terms["combined"] * leanpcs.E)),
+                         "depth32_piop_degree 32"))
+    for rate, shape in [(leanpcs.RATE16, gkr.INDEXED_N25), (leanpcs.RATE4, gkr.INDEXED_N25_RATE4)]:
+        terms = gkr.indexed(*shape, rate=rate)
+        expected.append((str(ceil(terms["wrapper"] * leanpcs.E)),
+                         str(ceil(terms["paired"] * leanpcs.E) - 2),
+                         f"indexed_piop_degree {shape[0].bit_length()-1} {shape[1]}"))
+    assert rows == expected

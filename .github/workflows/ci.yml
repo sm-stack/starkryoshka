@@ -76,7 +76,8 @@ jobs:
           cargo test --locked --release -j 1 -p starkryoshka-rvm --lib \
             --features gkr-keccak,test-vectors -- --exact \
             gkr_keccak::tests::gkr_keccak_depth32 \
-            gkr_keccak::tests::blueprint_execution_adversarial
+            gkr_keccak::tests::blueprint_execution_adversarial \
+            gkr_keccak::tests::blueprint_execution_binding_completeness
 
   lean-formal:
     runs-on: ubuntu-latest

@@ -3,6 +3,8 @@ import GkrKeccak.Frontier
 import GkrKeccak.Layout
 import GkrKeccak.ZkLayout
 import GkrKeccak.Simulator
+import GkrKeccak.PiopSoundness
+import GkrKeccak.Sphincs
 
 #print axioms GkrKeccak.checked_add64_sound
 #print axioms GkrKeccak.checked_add64_complete
@@ -76,3 +78,22 @@ import GkrKeccak.Simulator
 #print axioms GkrKeccak.ZK.perfect_hvzk_counts
 #print axioms GkrKeccak.ZK.mix_shaped_iff
 #print axioms GkrKeccak.ZK.fixed_claim_simulator
+
+-- Phase 3
+#print axioms GkrKeccak.Piop.polynomial_root_count
+#print axioms GkrKeccak.Piop.root_event_bound
+#print axioms GkrKeccak.Piop.roots_union_bound
+#print axioms GkrKeccak.Piop.depth32_piop_below_2_neg_170
+#print axioms GkrKeccak.Piop.blueprint_piop_below_2_neg_150
+#print axioms GkrKeccak.Piop.indexed_piop_below_2_neg_150
+#print axioms GkrKeccak.Piop.composed_gkr_keccak_l1_bound
+#print axioms GkrKeccak.Piop.pinned_l1_bound
+#print axioms GkrKeccak.Piop.root_events_l1_bound
+#print axioms GkrKeccak.Piop.degree_grid
+
+#print axioms GkrKeccak.Sphincs.chain_iter_compose
+#print axioms GkrKeccak.Sphincs.chain_complete
+#print axioms GkrKeccak.Sphincs.target_sum_no_dominance
+#print axioms GkrKeccak.Sphincs.layer_binding
+#print axioms GkrKeccak.Sphincs.encoding_unique
+#print axioms GkrKeccak.Sphincs.sphincs_verify_sound

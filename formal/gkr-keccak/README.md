@@ -7,9 +7,9 @@ elaborator API to check the dependencies even on cache hits. It rejects
 incomplete declarations and custom axioms. Lean 4.36 names the standard
 native LRAT checks `_native.bv_decide.ax_…`. The audit checks their type
 (`verifyBVExpr expression certificate = true`) and restricts them to the
-gadget and entry proofs. These Phase 1 checks trust Lean's native evaluator. For the four Phase 2
-modules the audit checks every theorem, including private helpers, and
-allows only `propext` and `Quot.sound`.
+gadget and entry proofs. These Phase 1 checks trust Lean's native evaluator.
+For Phases 2 and 3 the audit checks every theorem, including private
+helpers, and allows only `propext` and `Quot.sound`.
 
 ## Phase 1 · Compiled gadgets, frontier and layout
 
@@ -88,3 +88,43 @@ fresh independent uniform coins and single use of the layout. OS randomness
 and stream expansion, the hiding Merkle hybrid and programmable Fiat–Shamir
 random oracle remain outside Lean. There is no bound here on aborts,
 collisions, or ROM or QROM advantage.
+
+## Phase 3 · Soundness and binding
+
+`PiopSoundness` proves the root count for nonzero coefficient lists by
+synthetic division. Each `RootEvent` splits the same finite space into a
+history and a fresh field draw. The polynomial depends only on that
+history. The union bound adds the individual degrees without assuming
+independent events.
+
+The kernel checks all 33 supported depths, 11 batch logs and 121 indexed
+shapes. `python3 -m pytest -q soundcalc/tests` compares the same grid
+against Python and checks the four materialized N25 wrapper and opening
+ceilings. The indexed algebraic charge includes two roots from the paired
+opening (one each from gamma and eta). The opening allowance excludes
+those two roots and retains the line exception. Each external fraction
+is rounded **up** to an integer multiple of 2^-192.
+
+`root_events_l1_bound` composes these counts at 129 bits using the additive
+interface of `BeepVmlessSoundness`. It assumes the reduction of verifier
+failure to the listed events, coverage by the degree budget and the
+external wrapper and opening bounds. This package neither imports the
+Mathlib development nor proves those external estimates or a Fiat–Shamir
+security bound.
+
+`Sphincs` models the standard 160-bit hash graph with 17 FORS trees of
+height 10 and three hypertree layers of heights 5, 5 and 20. Each layer
+checks 40 base-16 digits summing to 375. Distinct equal-sum vectors must
+decrease somewhere. For fixed signature inputs, including randomness
+and salts, the digit schedule is unique. Under ideal injectivity at the
+compared addresses, the layer roots bind chain nodes, endpoints and
+authentication paths for those digits. This result concerns the typed
+hash graph. Byte packing, concrete hash security and signature
+unforgeability remain outside the theorem.
+
+The release RVM test `blueprint_execution_binding_completeness` runs both
+Poseidon2 rates. It follows raw public word addresses into the ordered
+statement leaf and checks the four resulting digest rows in `PUBLIC`.
+It also checks the fixed key, both opening roots, query extraction,
+paired position reuse and every Merkle path in the materialized trace.
+This is an executable regression test on a real circuit.
