@@ -205,3 +205,165 @@ fn committed_columns() -> Result<()> {
     }
     Ok(())
 }
+
+fn large_circuit() -> Result<(
+    gkr::blueprint::Blueprint,
+    gkr::blueprint::Inputs,
+    std::vec::Vec<u64>,
+)> {
+    use gkr::{
+        blueprint::Inputs,
+        edsl::{CircuitBuilder, LeanSphincsParams, verify_lean_sphincs},
+    };
+    use starkryoshka_leanpcs::sponge_block;
+    use std::vec;
+    // The standard leanSPHINCS known-answer vector and its public WOTS+C schedule.
+    let mut vector = include_str!("../../../gkr-keccak/src/edsl/lean_sphincs_160.hex")
+        .lines()
+        .map(|line| {
+            line.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u8::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok())
+                .collect::<Option<std::vec::Vec<_>>>()
+        });
+    let mut public_bytes = vector.next().flatten().ok_or(RvmError::Statement)?;
+    public_bytes.extend((0..40u8).map(|i| i.wrapping_mul(7).wrapping_add(3)));
+    let mut sig = vector.next().flatten().ok_or(RvmError::Statement)?;
+    sig.resize(sig.len().next_multiple_of(8), 0);
+    let words = |b: &[u8]| {
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .collect::<std::vec::Vec<_>>()
+    };
+    let mut inputs = Inputs {
+        words: words(&sig),
+        bits: vec![],
+    };
+    let mut c = CircuitBuilder::new();
+    let key = core::array::from_fn(|_| c.public_word64());
+    let message = core::array::from_fn(|_| c.public_word64());
+    let signature = inputs
+        .words
+        .iter()
+        .map(|_| c.private_word64())
+        .collect::<std::vec::Vec<_>>();
+    let digits = [
+        5, 0, 6, 14, 6, 12, 14, 9, 10, 13, 8, 8, 10, 14, 15, 14, 6, 11, 6, 15, 2, 13, 9, 14, 5, 5,
+        9, 13, 9, 13, 11, 15, 5, 11, 2, 14, 2, 10, 9, 8, 12, 11, 8, 13, 3, 14, 14, 1, 12, 13, 3,
+        11, 12, 3, 12, 11, 14, 7, 10, 8, 7, 14, 15, 0, 5, 13, 8, 13, 13, 13, 15, 7, 10, 8, 6, 11,
+        2, 4, 4, 15, 15, 15, 14, 14, 7, 4, 15, 10, 14, 1, 10, 13, 5, 13, 13, 3, 9, 13, 14, 7, 8, 3,
+        8, 12, 13, 8, 12, 8, 10, 4, 5, 8, 8, 12, 7, 6, 7, 14, 7, 6,
+    ];
+    verify_lean_sphincs(
+        &mut c,
+        LeanSphincsParams::STANDARD,
+        key,
+        message,
+        &signature,
+        &digits,
+    );
+    let mode = KeccakMode::Keccak256;
+    let expected = c.public_digest();
+    for _ in 0..7 {
+        let leaf = c.private_digest();
+        let siblings = core::array::from_fn::<_, 64, _>(|_| c.private_digest());
+        let bits = core::array::from_fn::<_, 64, _>(|_| c.private_bit());
+        inputs.words.extend([0; 65 * 4]);
+        inputs.bits.extend([false; 64]);
+        let root = c.merkle_root(mode, leaf, &siblings, &bits);
+        c.assert_eq_digest(root, expected);
+    }
+    let count = c.public_word64();
+    let frontier = core::array::from_fn::<_, 64, _>(|_| c.private_digest());
+    inputs.words.extend([0; 64 * 4]);
+    let root = c.merkle_frontier_root(mode, &frontier, count);
+    let claimed = c.public_digest();
+    c.assert_eq_digest(root, claimed);
+    let mut path = [0; 64];
+    let mut empty = path;
+    for _ in 0..64 {
+        let next = sponge_block(&path, 1);
+        path[..32].copy_from_slice(&next[..32]);
+        let next = sponge_block(&empty, 1);
+        empty[..32].copy_from_slice(&next[..32]);
+        empty[32..].copy_from_slice(&next[..32]);
+    }
+    public_bytes.extend(&path[..32]);
+    public_bytes.extend(0u64.to_le_bytes());
+    public_bytes.extend(&empty[..32]);
+    let public = words(&public_bytes);
+    let bp = c.compile().map_err(|_| RvmError::Statement)?;
+    Ok((bp, inputs, public))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "materialize two complete N25 programs in release"
+)]
+fn indexed_blueprint_n25() -> Result<()> {
+    use starkryoshka_leanpcs::Poseidon2Goldilocks;
+    let (bp, inputs, public) = large_circuit()?;
+    assert_eq!(
+        (bp.permutations(), bp.batch_size(), bp.committed_n()),
+        (1432, 2048, 19)
+    );
+    let key = bp
+        .preprocess::<Poseidon2Goldilocks>()
+        .map_err(|_| RvmError::Statement)?;
+    let run = || {
+        let proof = key
+            .prove_succinct(&inputs, &public)
+            .map_err(|_| RvmError::Relation)?;
+        BlueprintExecution::new(key.vk(), &public, &proof)
+    };
+    let exec = run()?;
+    let base = exec.base()?;
+    std::println!(
+        "index n={} rows={} equalities={}",
+        key.vk().index_n(),
+        base.rows,
+        exec.equalities()
+    );
+    assert_eq!(
+        (key.vk().index_n(), base.rows, exec.equalities()),
+        (17, 446_863, 124)
+    );
+    let fresh = run()?.base()?;
+    assert_eq!(base.rows, fresh.rows);
+    assert!(
+        base.columns[0] == fresh.columns[0],
+        "fixed table changed under fresh masks"
+    );
+    drop(fresh);
+    #[cfg(feature = "test-vectors")]
+    {
+        use crate::{
+            air::Native,
+            leanvm::{build::prover::row, tests::relation},
+        };
+        let rel = relation(&exec)?;
+        let one = exec.first(&base, &rel.point)?;
+        let two = exec.second(&base, &rel.point, &one, &rel.bus)?;
+        for r in 0..crate::leanvm::build::HEIGHT {
+            let open = [
+                base.columns[0].as_ref(),
+                base.columns[1].as_ref(),
+                &one,
+                &two,
+            ]
+            .map(|t| row(t, r));
+            assert_eq!(
+                exec.air().evaluate(&mut Native, &open, &rel),
+                starkryoshka_field::Ef::ZERO,
+                "row {r}"
+            );
+        }
+    }
+    Ok(())
+}

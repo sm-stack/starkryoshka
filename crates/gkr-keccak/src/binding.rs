@@ -85,9 +85,28 @@ pub(super) struct Ledger {
     pub pending: Form,
     pub equations: Vec<(Form, E)>,
     pub finalizing: bool,
+    pub indexed: bool,
+    pub masks: Vec<(usize, usize, usize, E, Vec<E>)>,
 }
 impl Ledger {
     pub fn record_mask(&mut self, point: &[E], rho: E, degree: usize) {
+        if self.indexed {
+            // Defer the suffix scan until the equation batching coin is known.
+            // This folds the coin into rho just once per sumcheck.
+            let suffix: E = point.iter().copied().product();
+            for (_, a) in &mut self.pending.0 {
+                *a *= suffix;
+            }
+            self.masks.push((
+                self.equations.len(),
+                self.offset,
+                degree,
+                rho,
+                point.to_vec(),
+            ));
+            self.offset += degree * point.len();
+            return;
+        }
         // Apply the suffix products once, after all coordinates are known.
         let form = &mut self.pending.0;
         let old = form.len();
@@ -116,7 +135,21 @@ impl Ledger {
         let mut weights = vec![E::ZERO; size];
         let mut target = E::ZERO;
         let mut power = E::ONE;
-        for (form, value) in &self.equations {
+        let mut masks = self.masks.iter().peekable();
+        for (j, (form, value)) in self.equations.iter().enumerate() {
+            while let Some(&(_, offset, degree, rho, ref point)) = masks.next_if(|m| m.0 == j) {
+                let mut w = power * rho;
+                for (i, &r) in point.iter().enumerate().rev() {
+                    let start = offset + i * degree;
+                    weights[start] = w;
+                    w *= r;
+                    let square = w * r;
+                    weights[start + 1] = square + w;
+                    if degree == 3 {
+                        weights[start + 2] = square * r + w;
+                    }
+                }
+            }
             for &(i, a) in &form.0 {
                 weights[i] += power * a;
             }
@@ -192,7 +225,14 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         #[cfg(feature = "prover")]
         let stride = 2 << selectors;
         let size = 1 << (p.len() - if half { 3 } else { 1 });
-        let (m, v) = self.ledger.batch(sample(&mut self.sponge), size);
+        // Indexed mask positions end at 2048 + 8*3. Higher coordinates
+        // have zero weight, regardless of the physical commitment length.
+        let active = if self.ledger.indexed {
+            size.min(2048 + 32)
+        } else {
+            size
+        };
+        let (m, v) = self.ledger.batch(sample(&mut self.sponge), active);
         let beta = sample(&mut self.sponge);
         // The last constant mask coefficient of the first cubic sumcheck
         // has weight rho (empty suffix, batching power one). It occurs
@@ -230,7 +270,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                         [
                             E::new(data[x + h * size].limbs()[q - 1], 0, 0),
                             if h == 0 {
-                                mul(beta, mul(basis[q], m[x]))
+                                mul(beta, mul(basis[q], m.get(x).copied().unwrap_or_default()))
                             } else {
                                 E::ZERO
                             },
@@ -275,12 +315,19 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         point.extend_from_slice(&r[1 + selectors..]);
         // Factor the mask equality kernel into two short vectors.
         let low = eq_kernel(&r[1 + selectors..6 + selectors]);
-        let high = eq_kernel(&r[6 + selectors..]);
+        let split = if self.ledger.indexed {
+            r.len().min(13 + selectors)
+        } else {
+            r.len()
+        };
+        let high = eq_kernel(&r[6 + selectors..split]);
+        let pad: E = r[split..].iter().map(|&v| E::ONE + v).product();
         let mask: E = m
             .chunks_exact(low.len())
             .zip(high)
             .map(|(row, e)| dot(row, &low) * e)
             .sum();
+        let mask = mask * pad;
         let (w, mix) = if half {
             let mut w = E::ZERO;
             for (i, j) in [0, 3, 5, 6].into_iter().enumerate() {

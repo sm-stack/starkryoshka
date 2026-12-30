@@ -11,6 +11,8 @@ use Constraint as C;
 use alloc::{vec, vec::Vec};
 use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim};
 
+pub(crate) mod indexed;
+
 const DOMAIN: u64 = 0x4c45_414e_0000_0007;
 // Reserve space for every χ, linear, wiring and witness coefficient.
 // For B > 64 the product masks start at 2048 in a larger limb block.
@@ -65,7 +67,8 @@ pub(crate) fn reduce_blueprint<H: HashSuite>(
         io,
         sponge,
         bp.extra.len() / 21,
-        |game, output| wiring(game, bp, public, output),
+        false,
+        |game, output, _| wiring(game, bp, public, output),
         &circuit_triples(),
     )
 }
@@ -116,7 +119,17 @@ fn project_word(mut bits: u64, z: &[E]) -> E {
     }
     value
 }
-fn transpose(bp: &Blueprint, public: &[u64], z: &[E], alpha: E) -> (Vec<Weights>, E) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the exhaustive wiring transpose together"
+)]
+fn transpose(
+    bp: &Blueprint,
+    public: &[u64],
+    z: &[E],
+    alpha: E,
+    packed_pins: Option<E>,
+) -> (Vec<Weights>, E) {
     let mut rows = vec![Weights::empty(); bp.batch_size()];
     let mut power = E::ONE;
     let mut next = || {
@@ -133,6 +146,7 @@ fn transpose(bp: &Blueprint, public: &[u64], z: &[E], alpha: E) -> (Vec<Weights>
         }
     }
     let mut target = E::ZERO;
+    let mut pin = packed_pins;
     for constraint in &bp.constraints {
         let k = next();
         let mut linear = |i: usize| rows[i / 32].ordinary[i % 32] += k;
@@ -173,6 +187,18 @@ fn transpose(bp: &Blueprint, public: &[u64], z: &[E], alpha: E) -> (Vec<Weights>
             C::ConstPin(i, value) => {
                 linear(i);
                 target += k * project_word(value, z);
+            }
+            C::PublicPin(i, _) if pin.is_some() => {
+                // The extra 64 coefficients are the polynomial basis of K.
+                let weight = pin.unwrap_or_default();
+                rows[i / 32].patches.push(Projection {
+                    lane: i % 32,
+                    src: 0,
+                    dst: 64,
+                    len: 64,
+                    weight,
+                });
+                pin = Some(weight * alpha);
             }
             C::PublicPin(i, index) => {
                 linear(i);
@@ -257,51 +283,25 @@ fn wiring<C: Channel, S: Duplex>(
     } else {
         eq_kernel(&output.point[..6])
     };
-    let (mut weights, mut target) = transpose(bp, public, &z, sample(&mut game.sponge));
+    let (mut weights, mut target) = transpose(bp, public, &z, sample(&mut game.sponge), None);
     if !bp.extra.is_empty() {
         // Route the entire output functional through this sumcheck. The
         // independent scale separates it from the ordinary wire equations.
         let scale = sample(&mut game.sponge);
         target += scale * output.value;
         game.ledger.pending.add(&output.delta, scale);
-        for (j, e) in eq_kernel(&output.point[6..]).into_iter().enumerate() {
-            let k = scale * e;
-            for l in 0..4 {
-                weights[j].ordinary[26 + l] += k * output.lanes[l];
-            }
-            if j < bp.extra.len() / 21 {
-                for l in 0..21 {
-                    let i = bp.extra[21 * j + l];
-                    weights[i / 32].ordinary[i % 32] += k * output.lanes[l + 4];
-                }
-            }
-        }
+        add_outputs(bp, &mut weights, output, scale);
     }
-    #[cfg(feature = "prover")]
-    let mut packed = (!game.io.table().is_empty()).then(|| packed::Wiring {
-        table: game.io.table().to_vec(),
-        weights: &weights,
-        z: &z,
-        linear: packed::contract(game.io.table(), &weights),
-    });
-    let (point, end, row) = game.sumcheck_rows::<{ 32 + WIDTH }>(
-        target,
-        bp.variables(),
-        true,
-        [&mut Vec::new(), &mut Vec::new()],
-        #[cfg(feature = "prover")]
-        packed
-            .as_mut()
-            .map(|p| p as &mut dyn crate::prover::kernels::BitRounds<{ 32 + WIDTH }>),
-        #[cfg(feature = "prover")]
-        |r, _| packed::evaluate(r),
-        #[cfg(not(feature = "prover"))]
-        |r, _| evaluate(r, &r[32..]),
-    )?;
+    let (point, end, row) = wire_sum(game, target, bp.variables(), &weights, &z)?;
     let v: [E; 32] = game.masked(ENDPOINT, &row)?;
+    let w = endpoint(&point, &weights, &z);
+    Ok(finish(game, bp.width(), point, end, &v, &w))
+}
+
+fn endpoint(point: &[E], weights: &[Weights], z: &[E]) -> [E; WIDTH] {
     let ez = eq_kernel(&point[..6]);
-    let factor = dot(&ez, &z);
-    let shift = dot(&ez, &z[1..]);
+    let factor = dot(&ez, z);
+    let shift = dot(&ez, &z[1..64]);
     let mut w = [E::ZERO; WIDTH];
     let mut projections = alloc::collections::BTreeMap::new();
     for (slot, t) in weights.iter().zip(eq_kernel(&point[6..])) {
@@ -331,16 +331,73 @@ fn wiring<C: Channel, S: Duplex>(
             *x += a;
         }
     }
-    game.ledger
-        .finish(end + evaluate(&v, &w), correction(&v, &w));
+    w
+}
+
+fn add_outputs(bp: &Blueprint, weights: &mut [Weights], output: &Claim, scale: E) {
+    for (j, e) in eq_kernel(&output.point[6..]).into_iter().enumerate() {
+        let k = scale * e;
+        for l in 0..4 {
+            weights[j].ordinary[26 + l] += k * output.lanes[l];
+        }
+        if j < bp.extra.len() / 21 {
+            for l in 0..21 {
+                let i = bp.extra[21 * j + l];
+                weights[i / 32].ordinary[i % 32] += k * output.lanes[l + 4];
+            }
+        }
+    }
+}
+
+fn wire_sum<C: Channel, S: Duplex>(
+    game: &mut Game<'_, C, S>,
+    target: E,
+    n: usize,
+    weights: &[Weights],
+    z: &[E],
+) -> Result<(Vec<E>, E, [E; 32 + WIDTH])> {
+    #[cfg(not(feature = "prover"))]
+    let _ = (weights, z);
+    #[cfg(feature = "prover")]
+    let mut packed = (!game.io.table().is_empty()).then(|| packed::Wiring {
+        table: game.io.table().to_vec(),
+        weights,
+        z,
+        linear: packed::contract(game.io.table(), weights),
+    });
+    game.sumcheck_rows::<{ 32 + WIDTH }>(
+        target,
+        n,
+        true,
+        [&mut Vec::new(), &mut Vec::new()],
+        #[cfg(feature = "prover")]
+        packed
+            .as_mut()
+            .map(|p| p as &mut dyn crate::prover::kernels::BitRounds<{ 32 + WIDTH }>),
+        #[cfg(feature = "prover")]
+        |r, _| packed::evaluate(r),
+        #[cfg(not(feature = "prover"))]
+        |r, _| evaluate(r, &r[32..]),
+    )
+}
+
+fn finish<C: Channel, S: Duplex>(
+    game: &mut Game<'_, C, S>,
+    width: usize,
+    point: Vec<E>,
+    end: E,
+    v: &[E; 32],
+    w: &[E; WIDTH],
+) -> Claim {
+    game.ledger.finish(end + evaluate(v, w), correction(v, w));
     let mut lanes = powers::<32>(sample(&mut game.sponge));
-    lanes[bp.width()..].fill(E::ZERO);
-    Ok(Claim {
+    lanes[width..].fill(E::ZERO);
+    Claim {
         point,
         lanes,
-        value: dot(&lanes, &v),
+        value: dot(&lanes, v),
         delta: Form::block(ENDPOINT, &lanes),
-    })
+    }
 }
 
 #[cfg(feature = "prover")]
@@ -480,8 +537,8 @@ mod packed {
 
     impl BitRounds<{ 32 + WIDTH }> for Wiring<'_> {
         fn sums(&mut self, point: &[E]) -> [E; 3] {
-            let samples =
-                [E::ZERO, E::GEN, xor(E::GEN, E::ONE)].map(|x| Sample::new(point, x, self.z));
+            let samples = [E::ZERO, E::GEN, xor(E::GEN, E::ONE)]
+                .map(|x| Sample::new(point, x, &self.z[..64]));
             let sparse: [E; 3] = self
                 .table
                 .par_iter()
@@ -505,7 +562,7 @@ mod packed {
             let eq = kernel(point);
             let lut = BitLookup::new(point);
             let factor = super::dot(&eq, self.z);
-            let shift = super::dot(&eq, &self.z[1..]);
+            let shift = super::dot(&eq, &self.z[1..64]);
             self.table
                 .par_iter()
                 .zip(self.weights)

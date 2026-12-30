@@ -113,9 +113,7 @@ fn masked_chi_and_product_identity() {
 }
 
 use super::{
-    GkrKeccakMembership, KeccakMode, Secret,
-    binding::SIZE,
-    eq_kernel,
+    GkrKeccakMembership, KeccakMode, Secret, eq_kernel,
     prover::{KeccakBatch, Writer, blind_column, weight_levels},
     reduction::{Channel, Reader, dot, full_rank, reduce},
 };
@@ -127,6 +125,7 @@ pub(crate) struct Reconstruction {
     pub finalizing: bool,
     ready: bool,
     real_words: Vec<u64>,
+    free: usize,
     fake: Vec<u64>,
     tape: Vec<E>,
     cursor: usize,
@@ -137,24 +136,27 @@ impl Reconstruction {
     // Solve all 64 right hand sides in parallel. Match the two independent
     // parity slices separately, so the first final g(0) agrees as well.
     pub fn fit_slices(&mut self, eq: &[E]) {
+        let free = self.free;
+        // The first 512 padding positions in each parity suffice for
+        // indexed admission. Include all cells in the right-hand side.
         for h in 0..2 {
-            let mut rows = vec![vec![0u64; 17]; 192];
-            for k in (h..4096).step_by(2) {
+            let mut rows = vec![vec![0u64; 9]; 192];
+            for k in (h..eq.len()).step_by(2) {
                 for (j, x) in eq[k].limbs().into_iter().enumerate() {
                     for bit in 0..64 {
                         if (x >> bit) & 1 == 0 {
                             continue;
                         }
                         let row = &mut rows[64 * j + bit];
-                        if k >= 2048 {
-                            row[(k - 2048) / 128] |= 1 << ((k / 2) % 64);
+                        if (free..free + 1024).contains(&k) {
+                            row[(k - free) / 128] |= 1 << ((k / 2) % 64);
                         }
-                        row[16] ^= self.real_words[k] ^ self.fake[k];
+                        row[8] ^= self.real_words[k] ^ self.fake[k];
                     }
                 }
             }
             let mut pivots = vec![];
-            for c in 0..1024 {
+            for c in 0..512 {
                 let n = pivots.len();
                 let set = |row: &Vec<u64>| row[c / 64] >> (c % 64) & 1 != 0;
                 if let Some(i) = rows[n..].iter().position(set) {
@@ -175,7 +177,7 @@ impl Reconstruction {
             }
             assert_eq!(pivots.len(), 192);
             for (&c, row) in pivots.iter().zip(rows) {
-                self.real_words[2048 + 2 * c + h] ^= row[16];
+                self.real_words[free + 2 * c + h] ^= row[8];
             }
         }
     }
@@ -184,19 +186,28 @@ impl Reconstruction {
         if !self.ready {
             return;
         }
+        let size = self.data.len() / 2;
+        let stride = weights.len() / size;
         let levels = weight_levels(weights, r);
-        let mut matrix = vec![vec![K::ZERO; 193]; 78];
+        let dim = 6 * (r.len() - 1);
+        let mut matrix = vec![vec![K::ZERO; 193]; dim];
         for j in 0..192 {
-            let i = 8 * ((j * 997) % SIZE) + 3 + 2 * (j % 3);
+            let block = if stride == 16 {
+                1 << (j % 3)
+            } else {
+                1 + j % 3
+            };
+            let i = stride * ((j * 997) % size) + 1 + 2 * block;
             for (row, x) in matrix.iter_mut().zip(blind_column(i, &levels, r)) {
                 row[j] = x;
             }
         }
         assert_eq!(self.difference[0], E::ZERO);
-        for (row, v) in matrix
-            .iter_mut()
-            .zip(self.difference[1..27].iter().flat_map(|x| x.limbs()))
-        {
+        for (row, v) in matrix.iter_mut().zip(
+            self.difference[1..2 * r.len() - 1]
+                .iter()
+                .flat_map(|x| x.limbs()),
+        ) {
             row[192] = K(v);
         }
         let mut pivots = vec![];
@@ -218,14 +229,14 @@ impl Reconstruction {
                     }
                 }
                 pivots.push(c);
-                if pivots.len() == 78 {
+                if pivots.len() == dim {
                     break;
                 }
             }
         }
-        assert_eq!(pivots.len(), 78);
+        assert_eq!(pivots.len(), dim);
         for (j, row) in pivots.into_iter().zip(matrix) {
-            let value = &mut self.data[SIZE + (j * 997) % SIZE];
+            let value = &mut self.data[size + (j * 997) % size];
             let mut x = value.limbs();
             x[j % 3] ^= row[192].limb();
             *value = E::new(x[0], x[1], x[2]);
@@ -238,6 +249,10 @@ impl Reconstruction {
 // a dummy M satisfying the single public equation.
 struct Simulation(Reconstruction);
 impl Channel for Simulation {
+    fn public_exchange<const N: usize>(&mut self, values: [E; N]) -> Result<[E; N], PcsError> {
+        self.0.tape.extend(values);
+        Ok(values)
+    }
     fn masks(&self) -> &[E] {
         &self.0.data
     }
@@ -321,6 +336,7 @@ fn simulated_tape_reconstructs_real_prover_case<H: HashSuite>(
 
 enum Relation<'a> {
     Membership(&'a crate::Statement),
+    Indexed(&'a crate::blueprint::Blueprint, &'a [u64]),
     Circuit(&'a crate::blueprint::Blueprint, &'a [u64]),
 }
 impl Relation<'_> {
@@ -331,6 +347,7 @@ impl Relation<'_> {
     ) -> Result<starkryoshka_leanpcs::PcsClaim<H>, PcsError> {
         match self {
             Self::Membership(s) => reduce::<H>(s, root, io),
+            Self::Indexed(bp, public) => bp.preprocess::<H>()?.replay(public, root, io),
             Self::Circuit(bp, public) => {
                 crate::reduction::reduce_blueprint::<H>(bp, public, root, io)
             }
@@ -348,15 +365,50 @@ fn reconstruct_depth32_blueprints() -> Result<(), PcsError> {
     }
     Ok(())
 }
+#[test]
+fn reconstruct_indexed_circuit() -> Result<(), PcsError> {
+    let (bp, w, p) = crate::circuit_tests::example(true, 32, KeccakMode::Keccak256, [60, 37, 3])
+        .map_err(|_| PcsError::CommittedSize)?;
+    let batch = bp.batch(&w, &p).ok_or(PcsError::CommittedSize)?;
+    reconstruct::<starkryoshka_leanpcs::Poseidon2Goldilocks>(&Relation::Indexed(&bp, &p), &batch)
+}
+#[test]
+#[cfg_attr(debug_assertions, ignore = "replay four large reductions in release")]
+fn reconstruct_indexed_half_share() -> Result<(), PcsError> {
+    let mut c = crate::edsl::CircuitBuilder::new();
+    let mut word = c.private_word64();
+    for _ in 0..1025 {
+        word = c.keccak256(&[word])[0];
+    }
+    let bp = c.compile().map_err(|_| PcsError::CommittedSize)?;
+    assert_eq!((bp.batch_size(), bp.committed_n()), (2048, 19));
+    let inputs = crate::blueprint::Inputs {
+        words: vec![42],
+        bits: vec![],
+    };
+    let batch = bp.batch(&inputs, &[]).ok_or(PcsError::CommittedSize)?;
+    reconstruct::<starkryoshka_leanpcs::Poseidon2Goldilocks>(&Relation::Indexed(&bp, &[]), &batch)
+}
+
 fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Result<(), PcsError> {
     let root = H::Sponge::leaf(&[K::ONE; 64]);
     let mut rng = ChaCha12Rng::from_seed([77; 32]);
+    let stride = batch.table.len().max(64);
+    let len = crate::packed_len(stride);
+    let size = len
+        / if crate::half_share(len.ilog2() as usize) {
+            8
+        } else {
+            2
+        };
+    let width = if stride >= 256 { 30 } else { 32 };
     let mut sim = Simulation(Reconstruction {
-        data: (0..4096).map(|_| random(&mut rng)).collect(),
+        free: width * stride,
+        data: (0..2 * size).map(|_| random(&mut rng)).collect(),
         finalizing: false,
         ready: false,
-        real_words: vec![0; 4096],
-        fake: (0..4096).map(|_| rng.next_u64()).collect(),
+        real_words: vec![0; len],
+        fake: (0..len).map(|_| rng.next_u64()).collect(),
         tape: vec![],
         cursor: 0,
         difference: vec![],
@@ -366,8 +418,8 @@ fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Re
     let mut rec = sim.0;
 
     for (j, row) in batch.table.iter().enumerate() {
-        for (l, &word) in row.iter().enumerate() {
-            rec.real_words[64 * l + j] = word;
+        for (l, &word) in row.iter().take(width).enumerate() {
+            rec.real_words[stride * l + j] = word;
         }
     }
     rec.data.fill(E::ZERO);

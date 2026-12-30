@@ -1,6 +1,6 @@
 """V2 conditional interactive error, under leanpcs' BCHKS25/Johnson model.
 
-The depth-32 N25 profiles use materialized fixed rows and witness equalities.
+The depth-32 and indexed N25 examples use measured rows and equality counts.
 Other profiles remain sizing estimates. This does not certify ZK or Fiat-Shamir security.
 """
 from fractions import Fraction
@@ -13,6 +13,9 @@ MATERIALIZED = {
     leanpcs.RATE16: (306_810, 91),
     leanpcs.RATE4: (334_014, 112),
 }
+
+# (batch, index log, active rows, equality checks) from indexed_blueprint_n25.
+INDEXED_N25 = (2048, 17, 446_863, 124)
 
 
 def dimensions(depth):
@@ -110,7 +113,53 @@ def blueprint(rate, profile=track2.N26, batch=64):
     }
 
 
+def indexed_terms(batch, index_n):
+    """Worst-case algebraic degrees for the public incidence reduction."""
+    if not 16 <= index_n <= 26:
+        raise ValueError("unsupported public table")
+    terms = blueprint_terms(batch)
+    # A paired selector can emit both a delta and a selection equation.
+    # At most 12 such pairs fit per physical row. The exponent cursor
+    # advances even for the pins that use their own dense numbering.
+    terms["constraint powers"] = (32 + 32 + 64 + 12 + 3) * batch - 1
+    terms.update({
+        "packed public pin scale": 1,
+        # The all-zero slot selector multiplies both sides, so charge
+        # its vanishing even if no honest entry uses the literal lane.
+        "zero slot selector": batch.bit_length() - 1,
+        "endpoint lane powers": 79 - 1,
+        "literal batching": 1,
+        # Three slot/lane factors, three exponent factors, the flag
+        # and at most four source/destination factors.
+        "incidence sumcheck": 11 * index_n,
+        "factor powers": 23 - 1,
+        "address sumcheck": (7 + 1) * index_n,
+        "index ring switch": 2,
+        "index ring sumcheck": 2 * index_n,
+    })
+    return terms
+
+
+def indexed(batch, index_n, active_rows, equalities):
+    """Rate16 with two independent openings and one N25 binary verifier."""
+    if equalities <= 0:
+        raise ValueError("missing equality checks")
+    fixed = sum(v for k, v in vmless_core.compose().items()
+                if not k.startswith("leanVM"))
+    n = blueprint_dimensions(batch)[2]
+    return {
+        "wrapper": fixed + leanpcs.dedicated(track2.N25, active_rows=active_rows,
+                                              equalities=equalities),
+        "piop": Fraction(sum(indexed_terms(batch, index_n).values()), leanpcs.E),
+        "masked": sum(leanpcs.opening_terms(n, leanpcs.RATE16).values()),
+        "index": sum(leanpcs.opening_terms(index_n, leanpcs.RATE16).values()),
+    }
+
+
 if __name__ == "__main__":
+    indexed_budget = indexed(*INDEXED_N25)
+    print("Indexed Rate16 N25", {k: leanpcs.bits(v) for k, v in indexed_budget.items()},
+          "conditional total", leanpcs.bits(sum(indexed_budget.values())))
     for suite in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
         print("Blueprint N26 estimate", suite, leanpcs.bits(sum(blueprint(suite).values())))
     for rate in (leanpcs.RATE16, leanpcs.RATE4):

@@ -19,7 +19,7 @@ pub(crate) fn xor(a: E, b: E) -> E {
 }
 
 #[inline]
-fn double(a: E) -> E {
+pub(crate) fn double(a: E) -> E {
     scalar(
         a.limbs()
             .map(|x| (x << 1) ^ (0x1b & 0u64.wrapping_sub(x >> 63))),

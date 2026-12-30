@@ -1,4 +1,4 @@
-"""Pin V2's arithmetic dimensions, one WHIR opening and both wrapper profiles."""
+"""Pin arithmetic dimensions, WHIR openings and wrapper profiles."""
 from fractions import Fraction
 from pathlib import Path
 import re
@@ -81,3 +81,40 @@ def test_blueprint(suite, batch, n, profile):
     assert terms["piop"] == Fraction(sum(gkr.blueprint_terms(batch).values()), 1 << 192)
     assert terms["combined"] == sum(leanpcs.opening_terms(n, suite).values())
     assert sum(terms.values()) <= Fraction(1, 1 << 129)
+
+
+def test_indexed_materialized_n25():
+    # Match indexed_blueprint_n25 in crates/rvm.
+    assert gkr.INDEXED_N25 == (2048, 17, 446_863, 124)
+    terms = gkr.indexed(*gkr.INDEXED_N25)
+    assert set(terms) == {"wrapper", "piop", "masked", "index"}
+    assert terms["masked"] == sum(leanpcs.opening_terms(19, leanpcs.RATE16).values())
+    assert terms["index"] == sum(leanpcs.opening_terms(17, leanpcs.RATE16).values())
+    assert terms["wrapper"] > leanpcs.dedicated(track2.N25, active_rows=446_863,
+                                                equalities=124)
+    degrees = gkr.indexed_terms(2048, 17)
+    assert degrees["constraint powers"] == 143 * 2048 - 1
+    assert degrees["incidence sumcheck"] == 11 * 17
+    assert degrees["factor powers"] == 22
+    assert degrees["address sumcheck"] == 8 * 17
+    assert degrees["index ring sumcheck"] == 2 * 17
+    assert terms["piop"] == Fraction(sum(degrees.values()), 1 << 192)
+    total = sum(terms.values())
+    assert total <= Fraction(1, 1 << 129)
+    assert leanpcs.bits(total) == pytest.approx(129.04777532516317, rel=0, abs=1e-12)
+
+
+@pytest.mark.parametrize("index_n", [16, 17, 18])
+def test_indexed_full_height(index_n):
+    total = sum(gkr.indexed(2048, index_n, 1 << 19, 124).values())
+    assert total <= Fraction(1, 1 << 129)
+
+
+def test_bad_indexed_shape():
+    for bad in (15, 27):
+        with pytest.raises(ValueError):
+            gkr.indexed(2048, bad, 1 << 19, 124)
+    with pytest.raises(ValueError):
+        gkr.indexed(2048, 17, 1 << 19, 0)
+    with pytest.raises(ValueError):
+        gkr.indexed(2048, 17, (1 << 19) + 1, 124)

@@ -1,0 +1,218 @@
+//! First four address rounds. Each product reads at most seven bits per
+//! index word. Up to sixteen consecutive words therefore fit in a u128
+//! after projection. Aggregate the equality weights of matching patterns
+//! before multiplying their affine factors.
+use super::{COLS, Channel, Duplex, E, Factors, GROUPS, Game, RANGES, Result, sum};
+use crate::prover::kernels::{kernel, mul, xor};
+use alloc::vec::Vec;
+use core::array::from_fn;
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+const LOW: usize = 4;
+const SAMPLES: usize = 8;
+
+fn interpolate(a: E, b: E) -> [E; SAMPLES] {
+    let d = xor(a, b);
+    let twice = crate::prover::kernels::double;
+    let mut out = [a; SAMPLES];
+    let jump = [d, xor(d, twice(d)), xor(d, twice(xor(d, twice(d))))];
+    for i in 1..SAMPLES - 1 {
+        out[i] = xor(
+            if i == 1 { b } else { out[i - 1] },
+            jump[(i + 1).trailing_zeros() as usize],
+        );
+    }
+    out[SAMPLES - 1] = xor(a, twice(twice(twice(d))));
+    out
+}
+
+fn group_range(j: usize) -> (usize, usize, usize) {
+    match j {
+        13 => (43, 45, 21),
+        14 => (49, 51, 22),
+        _ => (RANGES[j].0, RANGES[j].1, j),
+    }
+}
+
+impl Factors {
+    // Each group reads at most seven bits, so all products on Boolean
+    // addresses can be tabulated once per proof.
+    pub(super) fn incidence_rows(&self, words: &[u64]) -> Vec<[E; GROUPS]> {
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let tables: Vec<_> = (0..15)
+            .map(|j| {
+                let (start, end, group) = group_range(j);
+                let shift = if start < 51 { start } else { start - 51 };
+                let table: Vec<_> = (0..1usize << (end - start))
+                    .map(|x| {
+                        self.affine[start..end]
+                            .iter()
+                            .enumerate()
+                            .fold(E::ONE, |v, (i, &(a, b))| {
+                                mul(v, if x >> i & 1 == 0 { a } else { b })
+                            })
+                    })
+                    .collect();
+                (group, shift, table)
+            })
+            .collect();
+        let bytes = self.bytes(E::ONE);
+        words
+            .par_iter()
+            .map(|&w| {
+                let mut row = [E::ZERO; GROUPS];
+                for (group, shift, table) in &tables {
+                    row[*group] = table[((w >> shift & 127) as usize) & (table.len() - 1)];
+                }
+                if w != 0 {
+                    let i = (w >> 51).trailing_zeros() as usize;
+                    row[13 + i.saturating_sub(4).min(6)] = self.coeff[i];
+                }
+                row[20] = bytes[(w >> 39 & 255) as usize];
+                row
+            })
+            .collect()
+    }
+    fn bytes(&self, scale: E) -> [E; 256] {
+        from_fn(|i| {
+            let value = (0..8)
+                .filter(|j| i >> j & 1 != 0)
+                .fold(E::ZERO, |x, j| xor(x, self.byte[j]));
+            mul(value, scale)
+        })
+    }
+    // Apply the linear selectors and byte functional before folding.
+    fn linear_terms(&self, words: &[u64], scales: &[E; GROUPS]) -> Vec<E> {
+        let flags: [E; 12] =
+            from_fn(|i| mul(self.coeff[i], scales[13 + i.saturating_sub(4).min(6)]));
+        let bytes = self.bytes(scales[20]);
+        words
+            .par_iter()
+            .map(|&w| {
+                if w == 0 {
+                    E::ZERO
+                } else {
+                    xor(
+                        flags[(w >> 51).trailing_zeros() as usize],
+                        bytes[(w >> 39 & 255) as usize],
+                    )
+                }
+            })
+            .collect()
+    }
+
+    fn grouped(
+        &self,
+        words: &[u64],
+        low: &[E],
+        high: &[E],
+        start: usize,
+        end: usize,
+    ) -> [E; SAMPLES] {
+        let shift = if start < 51 { start } else { start - 51 };
+        let mask = (1 << (end - start)) - 1;
+        let mut groups = HashMap::<u128, E>::new();
+        for (chunk, &weight) in words.chunks_exact(2 * low.len()).zip(high) {
+            let key = chunk.iter().rev().fold(0u128, |acc, &word| {
+                (acc << 8) | u128::from((word >> shift) & mask)
+            });
+            let e = groups.entry(key).or_default();
+            *e = xor(*e, weight);
+        }
+        let mut sums = [E::ZERO; SAMPLES];
+        for (key, weight) in groups {
+            let mut term = [weight; SAMPLES];
+            for (j, &(a, b)) in self.affine[start..end].iter().enumerate() {
+                let eval = |offset| {
+                    low.iter().enumerate().fold(E::ZERO, |v, (i, &e)| {
+                        if key >> (8 * (offset + i) + j) & 1 == 0 {
+                            v
+                        } else {
+                            xor(v, e)
+                        }
+                    })
+                };
+                let at = |offset| xor(a, mul(xor(a, b), eval(offset)));
+                for (v, t) in term.iter_mut().zip(interpolate(at(0), at(low.len()))) {
+                    *v = mul(*v, t);
+                }
+            }
+            for (x, v) in sums.iter_mut().zip(term) {
+                *x = xor(*x, v);
+            }
+        }
+        sums
+    }
+
+    pub(super) fn prefix(
+        &self,
+        game: &mut Game<'_, impl Channel, impl Duplex>,
+        words: &[u64],
+        r: &[E],
+        scales: &[E; GROUPS],
+        mut claim: E,
+    ) -> Result<(Vec<E>, E, Vec<[E; COLS]>)> {
+        if words.is_empty() {
+            return Ok((Vec::new(), claim, Vec::new()));
+        }
+        let linear = self.linear_terms(words, scales);
+        let mut point = Vec::with_capacity(LOW);
+        let mut prefix = E::ONE;
+        for i in 0..LOW {
+            let low = kernel(&point);
+            let high = kernel(&r[i + 1..]);
+            let mut values = (0..15usize)
+                .into_par_iter()
+                .map(|j| {
+                    let (start, end, group) = group_range(j);
+                    self.grouped(words, &low, &high, start, end)
+                        .map(|v| mul(v, scales[group]))
+                })
+                .reduce(|| [E::ZERO; SAMPLES], |a, b| from_fn(|j| xor(a[j], b[j])));
+            let [left, right] = linear
+                .par_chunks_exact(2 * low.len())
+                .zip(&high)
+                .map(|(chunk, &weight)| {
+                    from_fn(|j| {
+                        mul(
+                            weight,
+                            low.iter()
+                                .zip(&chunk[j * low.len()..])
+                                .fold(E::ZERO, |v, (&e, &a)| xor(v, mul(e, a))),
+                        )
+                    })
+                })
+                .reduce(|| [E::ZERO; 2], |a, b| from_fn(|j| xor(a[j], b[j])));
+            let selector = interpolate(xor(E::ONE, r[i]), r[i]);
+            let add = interpolate(left, right);
+            for j in 0..SAMPLES {
+                values[j] = mul(mul(prefix, selector[j]), xor(values[j], add[j]));
+            }
+            let v = sum::coefficients(values, claim);
+            let x = sum::advance(game, &mut claim, v)?;
+            point.push(x);
+            prefix = mul(prefix, xor(xor(E::ONE, r[i]), x));
+        }
+        let low = kernel(&point);
+        let rows = words
+            .par_chunks_exact(low.len())
+            .zip(kernel(&r[LOW..]))
+            .map(|(chunk, e)| {
+                let mut bits = [E::ZERO; 64];
+                for (&word, &weight) in chunk.iter().zip(&low) {
+                    let mut w = word;
+                    while w != 0 {
+                        let i = w.trailing_zeros() as usize;
+                        bits[i] = xor(bits[i], weight);
+                        w &= w - 1;
+                    }
+                }
+                self.terminal(&bits, mul(prefix, e))
+            })
+            .collect();
+        Ok((point, claim, rows))
+    }
+}

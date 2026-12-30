@@ -181,6 +181,9 @@ fn bit(word: u64, z: usize) -> E {
 fn words(bytes: [u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks().0[i]))
 }
+#[cfg(feature = "prover")]
+pub use reduction::circuit::indexed::BlueprintKey;
+pub use reduction::circuit::indexed::{BlueprintVk, SuccinctProof};
 pub use reduction::{Proof, verify};
 pub mod blueprint;
 #[cfg(all(test, feature = "prover"))]

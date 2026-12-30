@@ -184,8 +184,115 @@ checks. The transcript reconstruction tests cover the original size.
 
 `soundcalc_wrapper.gkr_keccak.blueprint` models both N25 and N26.
 The minimum conditional interactive bound across the three suites and
-seven layouts exceeds 129.05 bits. No generic wrapper has been materialized
-or registered. The standalone proofs include the arithmetic and opening only.
+seven layouts exceeds 129.05 bits. The standalone proofs include the
+arithmetic and opening only.
+
+### Indexed Blueprint verification
+
+For a fixed program, preprocess once with the prover feature. The verifier
+needs only its trusted key, the ordered public words and the proof.
+
+```rust
+use starkryoshka_leanpcs::Poseidon2Goldilocks;
+let key = circuit.preprocess::<Poseidon2Goldilocks>().unwrap();
+let vk = key.vk();
+let proof = key.prove_succinct(&private, &public).unwrap();
+vk.verify_succinct(&public, &proof).unwrap();
+```
+
+Pin the 40-byte `vk.commitment()` independently when using
+`BlueprintVk::from_parts`. It hashes the program digest, rate, shape and
+encoded public WHIR root with domain `binary-circuit/index/v1`.
+The indexed duplex uses tag `0x4c45_414e_0000_0008`, the rate header,
+five key words, (public length, n, index log), public words and a fresh
+masked root. Reuse only the public index. It contains one K word per
+sparse term, padded with zeroes. Each term encodes an exponent or output
+address, physical slot, lane, source and destination offsets, and a
+one-hot operation selector. The prover caches its commitment tree.
+Challenge powers are evaluated after the root is fixed.
+
+1. Evaluate the literal contribution before drawing the wiring point.
+   Batch pins separately with a fresh scale and dense powers of alpha.
+   Packing the 64 Boolean bits in the polynomial basis of K is injective.
+   Bitness retains its own weight for every active cell.
+2. Run the masked cubic wiring sumcheck. Send the 79 public endpoint
+   weights before sampling their batching coin. Subtract the bitness
+   diagonal by a geometric product and the ordinary raw output terms
+   by equality kernels. Batch the literal with another independent coin.
+   The zero-slot selector puts literal and ordinary terms on the same
+   denominator-free footing. Its vanishing costs log2(B) / |E|.
+3. Sum the remaining incidence terms over the public index. The first
+   sumcheck has individual degree at most 11. Bind its 23 endpoint
+   factors by a fresh power series. A second sumcheck multiplies up to
+   seven affine bit factors and an equality kernel, giving degree eight.
+   All 64 bit columns now share a point. Apply the Moore ring switch,
+   a quadratic sumcheck and one ordinary public WHIR opening.
+   The verifier reads the public input linearly. Wiring work beyond
+   that depends on the logarithms of the table sizes.
+
+The literal, endpoint weights, address polynomials and public opening
+can all be computed from the public program and the transcript so far.
+The only messages involving private wires remain in the original masked
+reduction. Sending their coefficients in the zero-Boolean-sum basis is
+an invertible change of coordinates for a fixed claim. The M, Z, padding
+and Theorem-1 expansion are unchanged. An indexed proof requires full
+rank on a subset of 512 even padding positions. The reconstruction tests
+simulate the public messages without any witness and fit the masks to
+reproduce the same tape, including the B = 2048 half-share layout.
+The commitment and transcript assumptions below still apply.
+
+### N25 row budget
+
+`starkryoshka_rvm::gkr_keccak::BlueprintExecution::new(vk, &public, &proof)`
+records both Rate16 openings on the existing binary verifier AIR.
+The public values digest is the canonical Poseidon2 leaf hash of the
+little-endian word `index/v1` followed by the public words. The fixed
+program binds the index root and full commitment. A new program needs
+its own trusted fixed columns. This route makes no deployment changes.
+
+The exact preflight in `BlueprintExecution::rows` is checked against the
+materialized trace. Arithmetic costs 8,192 range rows, one fixed zero,
+ceil(wires / 4), ceil(checks / 4), and the cells below.
+
+| Item | Rows |
+|---|---:|
+| Witness K or E | 1 or 3 |
+| Pinned literal | 4 per limb |
+| Materialized K or E result | 3 or 8 |
+| Isolated E product | 8 plus one product wire |
+| Isolated E sum | 8 plus two linear wires |
+| Checked E inverse | 3 plus a product and one equality against shared one |
+
+A result can fuse six products and sixteen linear terms. Native operation
+counts alone cannot predict row counts. Each Poseidon2 permutation uses
+three rows. A duplex block adds two per absorbed scalar, each challenge
+draw adds two per four bytes and each nonce costs six including its
+permutation, plus short-grind checks. A node costs five with routing and
+feed-forward. A leaf of L bytes costs 3 ceil(L / 72) + ceil(L / 12)
+plus framing. A complete path of depth d including query extraction uses
+7 + ceil(d / 8) + 5d + 3 ceil(L / 72) + ceil(L / 12). The RVM expands
+each path even when the native encoding shares siblings.
+
+For a pre-optimization diagnostic, keep the masked wiring sumcheck and
+substitute 80 source scalars for the literal and endpoint computation,
+without absorbing them. Include the public leaf hash and statement prefix.
+These partial graphs isolate the wiring budget and cannot verify a proof.
+The linear comparison uses fixed public values in the old transpose.
+
+| B = 2048, n = 19 | Public words | Base rows | Headroom | Linear wiring increment |
+|---|---:|---:|---:|---:|
+| 1,121 permutations | 33 | 344,304 | 179,984 | 1,700,205 |
+| 1,441 permutations | 44 | 344,362 | 179,926 | 1,894,253 |
+| 1,200 permutations | 193 | 346,855 | 177,433 | 1,665,061 |
+
+The release test `indexed_blueprint_n25` uses a standard leanSPHINCS
+vector with its public digit schedule, seven depth-64 paths and a depth-64
+frontier. Its 1,432 permutations use B = 2048, n = 19, index log 17,
+446,863 active rows and 124 equalities. With `test-vectors` it checks
+the AIR on all 524,288 rows and compares fixed columns across fresh proofs.
+`soundcalc_wrapper.gkr_keccak.indexed` charges both openings, the algebraic
+degrees and one N25 wrapper. The conditional interactive bound is
+129.047775325 bits under the existing BCHKS25/Johnson model.
 
 ### Historical depth-32 Blueprint benchmarks (v1)
 

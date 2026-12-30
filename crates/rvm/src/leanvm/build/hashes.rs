@@ -345,16 +345,10 @@ impl Builder {
         bytes.resize(8, self.zero);
         self.same(&bytes, word);
     }
-    pub(crate) fn merkle(
-        &mut self,
-        leaf: &[Port],
-        index: &[Port],
-        path: &witness::Path,
-        root: &Hash,
-    ) {
+    pub(crate) fn leaf(&mut self, leaf: &[Port]) -> Hash {
         let mut state = [self.zero; 16];
         state[12] = self.constant(0x4c45_414e_0000_0001);
-        state[13] = self.constant(path.words.len() as u64);
+        state[13] = self.constant((leaf.len() / 8) as u64);
         let mut input = state;
         for group in leaf.chunks(72) {
             let encoded = self.pack(group);
@@ -363,7 +357,16 @@ impl Builder {
             input[..encoded.len()].copy_from_slice(&encoded);
             state = self.poseidon(input);
         }
-        let mut child = self.feed(&input, &state);
+        self.feed(&input, &state)
+    }
+    pub(crate) fn merkle(
+        &mut self,
+        leaf: &[Port],
+        index: &[Port],
+        path: &witness::Path,
+        root: &Hash,
+    ) {
+        let mut child = self.leaf(leaf);
         let domain = self.constant(0x4c45_414e_0000_0002);
         for (level, sibling) in path.siblings.iter().enumerate() {
             let r = self.row(ROUTE);

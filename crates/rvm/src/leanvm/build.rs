@@ -18,7 +18,7 @@ use starkryoshka_transcript::poseidon2::Digest;
 pub(crate) mod hashes;
 pub(crate) mod prover;
 
-pub(super) const HEIGHT: usize = 1 << (super::N25.log_degree - 6);
+pub(crate) const HEIGHT: usize = 1 << (super::N25.log_degree - 6);
 
 type Columns = Vec<Fp>;
 pub(crate) type Base = [alloc::sync::Arc<Columns>; 2];

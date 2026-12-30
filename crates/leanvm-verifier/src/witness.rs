@@ -65,6 +65,7 @@ struct ExprNode {
 }
 #[derive(Default)]
 struct Graph {
+    distribute: bool,
     nodes: Vec<ExprNode>,
     constants: HashMap<Word, Id>,
     intern: HashMap<(bool, Id, Id), Id>,
@@ -352,6 +353,21 @@ impl Compiler {
         self.quotients.push(lifted.quotient);
         self.push(lifted.output, width, None, Some(lifted.carries[..width * 64].into()))
     }
+    // If a factor is already a sum of source cells, consume those cells
+    // directly in spare product slots. Never expand a nested product.
+    fn linear(&self, g: &Graph, id: Id, out: &mut Vec<Id>) -> bool {
+        if out.len() >= PRODUCTS {
+            return false;
+        }
+        if let Some(slot) = self.slots[id] {
+            out.push(slot);
+            return true;
+        }
+        match g.nodes[id].expr {
+            Expr::Sum(a, b) => self.linear(g, a, out) && self.linear(g, b, out),
+            _ => false,
+        }
+    }
     // Flatten additive subexpressions up to a product or an already
     // materialized node. Spill at the signed carry limits.
     fn compile(&mut self, g: &Graph, id: Id) -> Id {
@@ -361,8 +377,9 @@ impl Compiler {
         let node = g.nodes[id];
         let mut pending = vec![id];
         let mut terms = Vec::new();
+        let mut linear = Vec::new();
         let (mut products, mut adds) = (0, 0);
-        while let Some(k) = pending.pop() {
+        'next: while let Some(k) = pending.pop() {
             let term = if let Some(slot) = self.slots[k] {
                 (slot, None)
             } else {
@@ -372,7 +389,23 @@ impl Compiler {
                         pending.push(i);
                         continue;
                     }
-                    Expr::Product(i, j) => (self.compile(g, i), Some(self.compile(g, j))),
+                    Expr::Product(i, j) => {
+                        if g.distribute && products + 2 <= PRODUCTS {
+                            for (factor, other) in [(i, j), (j, i)] {
+                                if self.slots[factor].is_some() {
+                                    continue;
+                                }
+                                linear.clear();
+                                if self.linear(g, factor, &mut linear) && products + linear.len() <= PRODUCTS {
+                                    let b = self.compile(g, other);
+                                    products += linear.len();
+                                    terms.extend(linear.iter().map(|&a| (a, Some(b))));
+                                    continue 'next;
+                                }
+                            }
+                        }
+                        (self.compile(g, i), Some(self.compile(g, j)))
+                    }
                     Expr::Source(_) | Expr::Constant => unreachable!(),
                 }
             };
@@ -635,8 +668,27 @@ pub fn generate_leanpcs(
     synthetic: bool,
     verify: impl FnOnce() -> Result<(), VerifierError>,
 ) -> Result<Witness, VerifierError> {
+    record_leanpcs(synthetic, false, verify)
+}
+
+/// Record a new program using distributivity within the existing lift bounds.
+/// Existing fixed programs retain their original lowering.
+/// # Errors
+/// Rejects invalid proofs or skipped transcript lanes.
+pub fn generate_compact(verify: impl FnOnce() -> Result<(), VerifierError>) -> Result<Witness, VerifierError> {
+    record_leanpcs(false, true, verify)
+}
+
+fn record_leanpcs(
+    synthetic: bool,
+    distribute: bool,
+    verify: impl FnOnce() -> Result<(), VerifierError>,
+) -> Result<Witness, VerifierError> {
     require(RECORDER.with_borrow(Option::is_none), VerifierError::WhirShape)?;
-    RECORDER.set(Some(Graph::default()));
+    RECORDER.set(Some(Graph {
+        distribute,
+        ..Graph::default()
+    }));
     let result = verify();
     let graph = RECORDER.take().ok_or(VerifierError::WhirShape)?;
     result?;
@@ -678,4 +730,10 @@ pub fn checked_inverse(x: E) -> Option<E> {
     record((), |g| g.native_check_count += 1);
     equal(x * inverse, E::ONE);
     Some(inverse)
+}
+
+/// Constrain a public reduction's terminal equality and check it natively.
+pub fn checked_equal(left: E, right: E) -> bool {
+    record((), |g| g.native_check_count += 1);
+    left.matches(right)
 }

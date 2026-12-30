@@ -41,6 +41,9 @@ fn powers<const N: usize>(x: E) -> [E; N] {
 }
 pub(crate) trait Channel {
     fn exchange<const N: usize>(&mut self, values: [E; N]) -> Result<[E; N]>;
+    fn public_exchange<const N: usize>(&mut self, values: [E; N]) -> Result<[E; N]> {
+        self.exchange(values)
+    }
     #[cfg(all(test, feature = "prover"))]
     fn simulate_final(&mut self, _: &[E], _: E) {}
     #[cfg(all(test, feature = "prover"))]
@@ -91,6 +94,13 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         }
         Ok(v)
     }
+    fn send_public<const N: usize>(&mut self, values: [E; N]) -> Result<[E; N]> {
+        let sent = self.io.public_exchange(values)?;
+        for value in sent {
+            self.sponge.observe(value);
+        }
+        Ok(sent)
+    }
     pub(super) fn draw(&mut self, n: usize) -> Vec<E> {
         (0..n).map(|_| sample(&mut self.sponge)).collect()
     }
@@ -136,6 +146,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
 
     // Both buffers stay with the caller so the next χ layer can reuse them.
     // Only the first pass may assume the original bit or base-field layout.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the masked round transcript and reconstruction in lockstep"
+    )]
     fn sumcheck_rows<const N: usize>(
         &mut self,
         mut claim: E,
@@ -191,17 +205,34 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                     *v += mask(x);
                 }
             }
+            // The indexed transcript sends coefficients in the same
+            // zero-Boolean-sum basis as the masks. This is an invertible
+            // triangular change of coordinates for a fixed running claim.
+            let coefficients = self.ledger.indexed && !self.ledger.finalizing;
+            if coefficients && proving {
+                let [a, b, c] = sums;
+                let slope = if cubic {
+                    (c + b + claim) * inv
+                } else {
+                    E::ZERO
+                };
+                sums = [a, (b + a + t * claim) * inv + (t + E::ONE) * slope, slope];
+            }
             let [a, b] = self.send([sums[0], sums[1]])?;
-            let q = (b + a + t * claim) * inv;
             let third = if cubic {
                 self.send([sums[2]])?[0]
             } else {
                 E::ZERO
             };
-            let slope = if cubic {
-                (third + b + claim) * inv
+            let (q, slope, shift) = if coefficients {
+                (b, third, E::ONE)
             } else {
-                E::ZERO
+                let slope = if cubic {
+                    (third + b + claim) * inv
+                } else {
+                    E::ZERO
+                };
+                ((b + a + t * claim) * inv, slope, t)
             };
             let r = sample(&mut self.sponge);
             if proving {
@@ -217,7 +248,11 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                     } else {
                         E::ZERO
                     };
-                    let delta = [da, (da + db) * inv + (t + E::ONE) * dc, dc];
+                    let delta = if coefficients {
+                        [da, db, third + sums[2]]
+                    } else {
+                        [da, (da + db) * inv + (t + E::ONE) * dc, dc]
+                    };
                     let start = start + degree * point.len();
                     for (i, &d) in delta[..degree].iter().enumerate() {
                         rec.data[start + i] += d * rho.inv();
@@ -226,7 +261,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 }
             }
             point.push(r);
-            claim = a + r * claim + (r * r + r) * (q + (r + t) * slope);
+            claim = a + r * claim + (r * r + r) * (q + (r + shift) * slope);
             #[cfg(feature = "prover")]
             {
                 if initial.is_some() {
@@ -399,12 +434,18 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             let w = weights(&u[..6])?;
             let e = eq_eval(&current.point[6..], &u[6..n])?;
             let tail = if r == 23 && extra > 0 {
-                eq_kernel(&current.point[6..])
-                    .into_iter()
-                    .zip(eq_kernel(&u[6..n]))
-                    .take(extra)
-                    .map(|(a, b)| a * b)
-                    .sum()
+                // Low-to-high recurrence for the common prefix [0, extra).
+                let (mut prefix, mut total) = (E::ZERO, E::ONE);
+                for (i, (&a, &b)) in current.point[6..].iter().zip(&u[6..n]).enumerate() {
+                    let left = (E::ONE + a) * (E::ONE + b);
+                    prefix = if extra >> i & 1 == 0 {
+                        left * prefix
+                    } else {
+                        left * total + a * b * prefix
+                    };
+                    total *= E::ONE + a + b;
+                }
+                if extra == 1 << (n - 6) { total } else { prefix }
             } else {
                 e
             };
@@ -698,28 +739,23 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         let (p, end, _) = self.sumcheck(total, packed.ilog2() as usize, false, rows, |v| {
             dot(&v[..3], &v[3..])
         })?;
-        // Keep the rank test on direct field products. A window table
-        // indexed by a challenge would introduce value-dependent literals
-        // into the recorded graph even when the products are unused.
+        // Only the parity-zero padding participates in admission. Evaluate
+        // its kernel lazily on the verifier, with no challenge-indexed tables.
+        let free = if stride >= 256 { 30 } else { 32 } * stride;
         let lo = eq_kernel(&p[..6]);
-        let hi = eq_kernel(&p[6..]);
-        let eq: Vec<E> = hi
-            .iter()
-            .flat_map(|&h| lo.iter().map(move |&l| h * l))
-            .collect();
-        check(
-            nonzero(p[0])
-                && full_rank(
-                    eq[if stride >= 256 {
-                        30 * stride
-                    } else {
-                        32 * stride
-                    }..]
-                        .iter()
-                        .step_by(2)
-                        .copied(),
-                ),
-        )?;
+        let hi = eq_kernel(&p[6..11]);
+        let top = eq_kernel(&p[11..]);
+        let at = |i: usize| (top[i >> 11] * hi[(i >> 6) & 31]) * lo[i & 63];
+        // A full-rank subset certifies the entire span. Bound even the
+        // rejecting path independently of the number of free positions.
+        let limit = if self.ledger.indexed { 512 } else { packed };
+        check(nonzero(p[0]) && full_rank((free..packed).step_by(2).take(limit).map(at)))?;
+        #[cfg(feature = "prover")]
+        let eq: Vec<_> = if self.io.packed().is_empty() {
+            Vec::new()
+        } else {
+            kernels::kernel(&p)
+        };
         #[cfg(not(feature = "prover"))]
         let slices = [E::ZERO; 64];
         #[cfg(feature = "prover")]
@@ -783,27 +819,34 @@ pub(crate) fn reduce<H: HashSuite>(
         io,
         sponge,
         0,
-        |game, _| game.wiring(s, n),
+        false,
+        |game, _, _| game.wiring(s, n),
         &super::binding::triples(),
     )
 }
-mod circuit;
+pub(crate) mod circuit;
 #[cfg(feature = "prover")]
 pub(crate) use circuit::circuit_triples;
 pub(crate) use circuit::reduce_blueprint;
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared parameters for the two application transcripts"
+)]
 fn shared<H: HashSuite, C: Channel>(
     n: usize,
     root: H::Root,
     io: &mut C,
     sponge: H::Sponge,
     extra: usize,
-    wiring: impl FnOnce(&mut Game<'_, C, H::Sponge>, &Claim) -> Result<Claim>,
+    indexed: bool,
+    wiring: impl FnOnce(&mut Game<'_, C, H::Sponge>, &Claim, &[E]) -> Result<Claim>,
     triples: &[[usize; 3]],
 ) -> Result<PcsClaim<H>> {
     let mut game = Game {
         io,
         sponge,
         ledger: Ledger {
+            indexed,
             offset: FIRST_COEFF,
             first_rounds: n + 3,
             ..Ledger::default()
@@ -811,7 +854,8 @@ fn shared<H: HashSuite, C: Channel>(
     };
 
     let point = game.draw(n);
-    let out = eq_kernel(&game.draw(if extra == 0 { 2 } else { 5 }));
+    let out_point = game.draw(if extra == 0 { 2 } else { 5 });
+    let out = eq_kernel(&out_point);
     let mut lanes = [E::ZERO; 32];
     lanes[26..30].copy_from_slice(&out[..4]);
     #[cfg(not(feature = "prover"))]
@@ -865,7 +909,7 @@ fn shared<H: HashSuite, C: Channel>(
         },
         extra,
     )?;
-    let wiring = wiring(&mut game, &output)?;
+    let wiring = wiring(&mut game, &output, &out_point)?;
     if extra > 0 {
         output.lanes.fill(E::ZERO);
         output.value = E::ZERO;
@@ -899,6 +943,10 @@ pub fn verify<H: HashSuite>(s: &Statement, proof: &Proof<H>) -> Result<()> {
     let mut reader = Reader(&proof.stream);
     let claim = reduce::<H>(s, proof.root, &mut reader)?;
     check(reader.0.is_empty())?;
+    verify_opening(claim, &proof.opening)
+}
+
+fn verify_opening<H: HashSuite>(claim: PcsClaim<H>, opening: &[u8]) -> Result<()> {
     #[cfg(feature = "witness")]
     let claim = PcsClaim::<H> {
         root: claim.root,
@@ -909,5 +957,5 @@ pub fn verify<H: HashSuite>(s: &Statement, proof: &Proof<H>) -> Result<()> {
             .collect(),
         value: starkryoshka_leanpcs::witness::claim(claim.value),
     };
-    verify_pcs(&claim, &proof.opening)
+    verify_pcs(&claim, opening)
 }

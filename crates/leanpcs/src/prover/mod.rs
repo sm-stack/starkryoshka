@@ -166,3 +166,32 @@ impl<H: HashSuite> Oracle<H::Sponge> for Tree<H> {
         Ok(())
     }
 }
+
+/// Reusable commitment for a completely public, immutable table.
+/// There is deliberately no conversion from a one-shot commitment.
+pub struct PublicTable<H: HashSuite>(Committed<H>);
+
+impl<H: HashSuite> PublicTable<H> {
+    pub fn new(words: Vec<u64>) -> Result<Self, PcsError> {
+        commit(words).map(Self)
+    }
+
+    pub fn root(&self) -> H::Root {
+        self.0.root()
+    }
+
+    pub fn words(&self) -> &[u64] {
+        &self.0.tree.data
+    }
+
+    pub fn open(&self, claim: &PcsClaim<H>) -> Result<Vec<u8>, PcsError> {
+        if claim.root != self.root() || self.words().len().ilog2() as usize != claim.n() {
+            return Err(PcsError::LengthMismatch);
+        }
+        let policy = schedule::<H>(claim.n())?;
+        let writer = Writer::new(H::claim_seed(claim)?);
+        let proof = writer.prove(self.words(), &[(&claim.point, E::ONE)], &self.0.tree, &policy)?;
+        verify(claim, &proof)?;
+        Ok(proof)
+    }
+}

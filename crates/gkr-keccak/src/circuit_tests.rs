@@ -457,3 +457,108 @@ fn selections_share_addition_row() -> Test {
     assert!(build_blueprint::<Poseidon2Rate4>(&bp, &[], &bad, [41; 32]).is_err());
     Ok(())
 }
+
+#[test]
+fn indexed_openings_are_bound_and_framed() -> Test {
+    use starkryoshka_leanpcs::E;
+    let (bp, w, public) = example(true, 8, KeccakMode::Keccak256, [60, 37, 3])?;
+    let key = bp
+        .preprocess::<Poseidon2Goldilocks>()
+        .map_err(|_| "index")?;
+    let vk = key.vk();
+    let proof = key.prove_succinct(&w, &public).map_err(|_| "prove")?;
+    vk.verify_succinct(&public, &proof).map_err(|_| "verify")?;
+    let mut bad = public.clone();
+    bad[0] ^= 1;
+    assert!(vk.verify_succinct(&bad, &proof).is_err());
+    assert!(vk.verify_succinct(&public[1..], &proof).is_err());
+    let other = crate::BlueprintVk::<Poseidon2Goldilocks>::from_parts(
+        bp.verifying_key(),
+        proof.proof.root,
+        bp.batch_size(),
+        0,
+        public.len(),
+        vk.index_n(),
+    )
+    .map_err(|_| "vk")?;
+    assert_ne!(vk.commitment(), other.commitment());
+    assert!(other.verify_succinct(&public, &proof).is_err());
+    let mut malformed = proof.clone();
+    malformed.index_opening[0] ^= 1;
+    assert!(vk.verify_succinct(&public, &malformed).is_err());
+    malformed.index_opening[0] ^= 1;
+    malformed.index_opening.push(0);
+    assert!(vk.verify_succinct(&public, &malformed).is_err());
+    let n = bp.variables();
+    // Masked output, round transcripts, input transpose, then literal.
+    let literal = 1 + 24 * (3 * (n + 3) + 5) + 2 * 6 + 25;
+    let endpoint = literal + 1 + 3 * n + 32;
+    let incidence = endpoint + 79;
+    let address = incidence + 11 * vk.index_n() + 23;
+    let slices = address + 8 * vk.index_n();
+    for i in [
+        literal,
+        endpoint,
+        endpoint + 78,
+        incidence,
+        address,
+        slices,
+        slices + 64,
+        proof.proof.stream.len() - 1,
+    ] {
+        let mut bad = proof.clone();
+        bad.proof.stream[i] += E::ONE;
+        assert!(vk.verify_succinct(&public, &bad).is_err());
+    }
+    let mut bad = proof;
+    bad.proof.stream.push(E::ZERO);
+    assert!(vk.verify_succinct(&public, &bad).is_err());
+    Ok(())
+}
+
+#[test]
+fn indexed_raw_output_reuses_only_public_table() -> Test {
+    let mut c = CircuitBuilder::new();
+    let input = c.private_word64();
+    let output = c.keccak_f1600([input; 25]);
+    let public = c.public_word64();
+    c.assert_eq_word64(output[24], public);
+    let bp = c.compile().map_err(|_| "compile")?;
+    let key = bp
+        .preprocess::<Poseidon2Goldilocks>()
+        .map_err(|_| "index")?;
+    let vk = key.vk();
+    let trusted = crate::BlueprintVk::<Poseidon2Goldilocks>::from_parts(
+        bp.verifying_key(),
+        vk.index_root(),
+        bp.batch_size(),
+        1,
+        1,
+        vk.index_n(),
+    )
+    .map_err(|_| "key")?;
+    assert_eq!(trusted.commitment(), vk.commitment());
+    let run = |word| {
+        let mut state = [word; 25];
+        tiny_keccak::keccakf(&mut state);
+        let public = [state[24]];
+        let w = Inputs {
+            words: vec![word],
+            bits: vec![],
+        };
+        let proof = key.prove_succinct(&w, &public).map_err(|_| "prove")?;
+        trusted
+            .verify_succinct(&public, &proof)
+            .map_err(|_| "verify")?;
+        Ok::<_, &'static str>((public, proof))
+    };
+    let (public, mut first) = run(3)?;
+    let (_, second) = run(9)?;
+    assert_ne!(first.proof.root, second.proof.root);
+    first.proof.opening[0] ^= 1;
+    assert!(trusted.verify_succinct(&public, &first).is_err());
+    first.proof.opening[0] ^= 1;
+    first.index_opening = second.index_opening;
+    assert!(trusted.verify_succinct(&public, &first).is_err());
+    Ok(())
+}

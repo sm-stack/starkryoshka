@@ -10,7 +10,7 @@ use starkryoshka_adapter_common::ZkVmId;
 #[cfg(feature = "gkr-keccak")]
 mod build;
 #[cfg(feature = "gkr-keccak")]
-pub use build::{Execution, public_hash};
+pub use build::{BlueprintExecution, Execution, blueprint_hash, public_hash};
 #[cfg(all(test, feature = "gkr-keccak"))]
 mod tests;
 

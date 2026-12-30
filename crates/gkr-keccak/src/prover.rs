@@ -157,7 +157,7 @@ pub(crate) fn build_blueprint<H: HashSuite>(
         |root, writer| super::reduction::reduce_blueprint::<H>(bp, public, root, writer),
     )
 }
-fn construct<H: HashSuite>(
+pub(crate) fn construct<H: HashSuite>(
     batch: &KeccakBatch,
     seed: [u8; 32],
     mut mark: impl FnMut(),
