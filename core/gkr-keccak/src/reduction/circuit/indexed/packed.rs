@@ -10,6 +10,8 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 
 const LOW: usize = 4;
+// Expanded rows held in memory once incidence streaming hands over.
+const STREAMED_ROWS: usize = 1 << 20;
 
 fn interpolate<const SAMPLES: usize>(a: E, b: E) -> [E; SAMPLES] {
     let d = xor(a, b);
@@ -62,13 +64,23 @@ fn fold_chunk(words: &[u64], point: &[E], expand: &impl Fn(u64) -> [E; GROUPS]) 
 }
 
 impl Factors {
-    // Each group reads at most eight bits, so all products on Boolean
-    // addresses can be tabulated once per proof.
     pub(super) fn incidence_prefix<const D: usize>(
         &self,
         game: &mut Game<'_, impl Channel, impl Duplex>,
         words: &[u64],
+        claim: E,
+    ) -> Result<(Vec<E>, E, Vec<[E; GROUPS]>)> {
+        self.streamed_incidence::<D>(game, words, claim, STREAMED_ROWS)
+    }
+    // Each group reads at most eight bits, so all products on Boolean
+    // addresses can be tabulated once per proof. Tests lower `limit` to
+    // stream several rounds from a small table.
+    fn streamed_incidence<const D: usize>(
+        &self,
+        game: &mut Game<'_, impl Channel, impl Duplex>,
+        words: &[u64],
         mut claim: E,
+        limit: usize,
     ) -> Result<(Vec<E>, E, Vec<[E; GROUPS]>)> {
         if words.is_empty() {
             return Ok((Vec::new(), claim, Vec::new()));
@@ -110,7 +122,7 @@ impl Factors {
             row
         };
         // Stream the first rounds from packed words until the expanded
-        // table fits in 2^20 rows, plus half that for folding.
+        // table fits in `limit` rows, plus half that for folding.
         // Padding has no active selector, but its affine factors still
         // participate in every fold.
         let mut point = Vec::new();
@@ -134,7 +146,7 @@ impl Factors {
             let coefficients = sum::coefficients(values, claim);
             point.push(sum::advance(game, &mut claim, coefficients)?);
             width *= 2;
-            if words.len() / width <= 1 << 20 {
+            if words.len() / width <= limit {
                 break;
             }
         }
@@ -310,4 +322,124 @@ fn streamed_rows_match_dense_evaluation() {
             .sum::<E>()
     });
     assert_eq!(fold_chunk(&words, &point, &expand), dense);
+}
+
+#[cfg(test)]
+mod streaming {
+    use super::{Channel, E, Factors, GROUPS, Game, Layout, Result, from_fn, sum};
+    use crate::binding::Ledger;
+    use alloc::vec::Vec;
+    use starkryoshka_leanpcs::{HashSuite, Poseidon2Goldilocks};
+
+    struct Tape(Vec<E>);
+    impl Channel for Tape {
+        fn exchange<const N: usize>(&mut self, v: [E; N]) -> Result<[E; N]> {
+            self.0.extend(v);
+            Ok(v)
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn field(&mut self) -> E {
+            E::new(self.next(), self.next(), self.next())
+        }
+        fn point(&mut self, n: usize) -> Vec<E> {
+            (0..n).map(|_| self.field()).collect()
+        }
+    }
+
+    type Sponge = <Poseidon2Goldilocks as HashSuite>::Sponge;
+    fn game(tape: &mut Tape, n: usize) -> Result<Game<'_, Tape, Sponge>> {
+        Ok(Game {
+            io: tape,
+            sponge: Poseidon2Goldilocks::tagged(0x5354_5245_414d, n as u64)?,
+            ledger: Ledger::default(),
+        })
+    }
+
+    // A valid one-hot kind over random address fields, with aligned zero
+    // blocks, scattered zeros, repeated halves and a zero tail.
+    fn words(layout: Layout, n: usize, rng: &mut Rng) -> Vec<u64> {
+        let len = 1usize << n;
+        (0..len)
+            .map(|i| {
+                let zero = i >= 3 * len / 4 || (64..128).contains(&i) || i % 7 == 3;
+                if zero {
+                    return 0;
+                }
+                let r = if (512..576).contains(&i) {
+                    0x5bd1_e995 * (i % 4 + 1) as u64
+                } else {
+                    rng.next()
+                };
+                let kind = r % 12;
+                let flags: u64 = if layout.factored() {
+                    (1 << (kind / 4)) | (1 << (3 + kind % 4))
+                } else {
+                    1 << kind
+                };
+                (r.rotate_left(17) & ((1 << layout.kind) - 1)) | flags << layout.kind
+            })
+            .collect()
+    }
+
+    fn compare<const D: usize>(log_batch: usize, n: usize) -> Result<()> {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ log_batch as u64);
+        let coeff = from_fn(|_| rng.field());
+        let (alpha, beta) = (rng.field(), rng.field());
+        let [slot, batch, lanes, src, dst] =
+            [log_batch, log_batch, 5, 6, 6].map(|len| rng.point(len));
+        let f = Factors::new(alpha, beta, &slot, &batch, &lanes, &src, &dst, &coeff);
+        assert_eq!(f.layout.factored(), log_batch > crate::STANDARD_LOG_BATCH);
+        let words = words(f.layout, n, &mut rng);
+        // Dense rows come from the verifier terminal, not the packed tables.
+        let dense: Vec<[E; GROUPS]> = words
+            .iter()
+            .map(|&w| {
+                let bits = from_fn(|i| E::new(w >> i & 1, 0, 0));
+                f.products::<sum::Native>(&f.terminal(&bits, E::ONE))
+            })
+            .collect();
+        let claim = dense
+            .iter()
+            .fold(E::ZERO, |a, row| a + f.incidence::<sum::Native>(row));
+        let mut tape = Tape(Vec::new());
+        let reference =
+            sum::public_sum::<GROUPS, D>(&mut game(&mut tape, n)?, n, claim, dense, |v| {
+                f.incidence::<sum::Native>(v)
+            })?;
+        assert_eq!(reference.1, f.incidence::<sum::Native>(&reference.2));
+        let dense_tape = tape.0;
+        assert_eq!(dense_tape.len(), n * D);
+
+        for rounds in 1..=4 {
+            let mut tape = Tape(Vec::new());
+            let mut game = game(&mut tape, n)?;
+            let (mut point, claim, rows) =
+                f.streamed_incidence::<D>(&mut game, &words, claim, words.len() >> rounds)?;
+            assert_eq!((point.len(), rows.len()), (rounds, words.len() >> rounds));
+            let (suffix, end, row) =
+                sum::public_sum::<GROUPS, D>(&mut game, n - rounds, claim, rows, |v| {
+                    f.incidence::<sum::Fast>(v)
+                })?;
+            point.extend(suffix);
+            drop(game);
+            assert!(tape.0 == dense_tape, "{rounds} streamed rounds");
+            assert!((point, end, row) == reference, "{rounds} streamed rounds");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_round_streaming_matches_dense_prover() -> Result<()> {
+        compare::<11>(10, 11)?;
+        compare::<12>(13, 11)
+    }
 }

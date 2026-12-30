@@ -2,6 +2,7 @@ import GkrKeccak.Compiled.Add64
 import GkrKeccak.Compiled.Word96
 import GkrKeccak.Compiled.Select
 import GkrKeccak.Compiled.FrontierStep
+import GkrKeccak.Compiled.Misc
 
 namespace GkrKeccak
 open Compiled
@@ -250,5 +251,61 @@ theorem frontier_step_write_logic_sound (t p : Table) (h : Satisfies t p constra
   unfold count next write0 write1 write2 write3
   simp only [writeBit, broadcast]
   bv_decide
+
+-- The literal bytes 1 and 7 are disjoint from both slices, so the XOR fold
+-- of the pack reads as a bitwise OR.
+def xorPack (x y z : W) : W :=
+  0xa500000000003c00 ||| (((x ^^^ y ^^^ z) >>> 8) &&& 0xff) ||| ((y &&& 0xffff) <<< 16)
+
+open XorPackPin in
+theorem xor_pack_public_sound (tab pub : Table) (h : Satisfies tab pub constraints) :
+    tab mixed = tab x ^^^ tab y ^^^ tab z ∧ tab pin = pub 0 ∧
+      pub 0 = xorPack (tab x) (tab y) (tab z) := by
+  simp [Satisfies, constraints, Holds, pack] at h
+  unfold mixed x y z pin xorPack
+  bv_decide
+
+open XorPackPin in
+theorem xor_pack_public_iff (a b c : W) (pub : Table) :
+    (∃ tab : Table, Satisfies tab pub constraints ∧ tab x = a ∧ tab y = b ∧ tab z = c) ↔
+      pub 0 = xorPack a b c := by
+  constructor
+  · rintro ⟨tab, h, rfl, rfl, rfl⟩
+    exact (xor_pack_public_sound tab pub h).2.2
+  · intro h
+    refine ⟨fun i => if i = 0 then a else if i = 1 then b else if i = 2 then c
+      else if i = 3 then a ^^^ b ^^^ c else pub 0, ?_, rfl, rfl, rfl⟩
+    unfold xorPack at h
+    simp [Satisfies, constraints, Holds, pack]
+    bv_decide
+
+/-- Constructor index in declaration order. -/
+def Constraint.tag : Constraint → Nat
+  | .copy .. => 0
+  | .xor .. => 1
+  | .constPin .. => 2
+  | .publicPin .. => 3
+  | .broadcast .. => 4
+  | .pack .. => 5
+  | .extract .. => 6
+  | .mux .. => 7
+  | .delta .. => 8
+  | .select .. => 9
+  | .add64 .. => 10
+
+theorem Constraint.tag_lt (c : Constraint) : c.tag < 11 := by
+  cases c <;> simp [Constraint.tag]
+
+/-- Every fixture exported by `lean_export_in_sync` and proved above. -/
+def compiledFixtures : List (List Constraint) :=
+  [Add64.constraints, Le64.constraints, Canonical.constraints, Add96.constraints,
+    Le96.constraints, Standard.constraints, Compact.constraints, FrontierStep.constraints,
+    XorPackPin.constraints]
+
+/-- Each of the eleven constructors occurs in at least one proved fixture. -/
+theorem compiled_fixtures_cover_constraints (c : Constraint) :
+    ∃ cs ∈ compiledFixtures, ∃ d ∈ cs, d.tag = c.tag := by
+  have h : ∀ k < 11, ∃ cs ∈ compiledFixtures, ∃ d ∈ cs, d.tag = k := by decide +kernel
+  exact h c.tag c.tag_lt
 
 end GkrKeccak

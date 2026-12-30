@@ -5,50 +5,63 @@ use std::{fmt::Write, format, fs, path::Path, string::String, vec::Vec};
 
 type Result = std::result::Result<(), std::boxed::Box<dyn std::error::Error>>;
 
-fn equation(c: &C) -> String {
+// Number each constructor in an exhaustive match. A new variant must be
+// indexed here before any fixture can be exported.
+const VARIANTS: usize = 11;
+fn equation(c: &C) -> (usize, String) {
     match c {
-        C::Copy(a, b) => format!(".copy {a} {b}"),
-        C::Xor([o, a, b, c]) => format!(".xor {o} {a} {b} {c}"),
-        C::ConstPin(i, v) => format!(".constPin {i} {v}"),
-        C::PublicPin(i, j) => format!(".publicPin {i} {j}"),
-        C::Broadcast(i) => format!(".broadcast {i}"),
+        C::Copy(a, b) => (0, format!(".copy {a} {b}")),
+        C::Xor([o, a, b, c]) => (1, format!(".xor {o} {a} {b} {c}")),
+        C::ConstPin(i, v) => (2, format!(".constPin {i} {v}")),
+        C::PublicPin(i, j) => (3, format!(".publicPin {i} {j}")),
+        C::Broadcast(i) => (4, format!(".broadcast {i}")),
         C::Pack(i, parts, v) => {
             let slices = parts
                 .iter()
                 .map(|[j, s, d, n]| format!("⟨{j}, {s}, {d}, {n}⟩"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(".pack {i} [{slices}] {v}")
+            (5, format!(".pack {i} [{slices}] {v}"))
         }
-        C::Extract(i, j, k) => format!(".extract {i} {j} {k}"),
-        C::Mux(i) => format!(".mux {i}"),
-        C::Delta([i, a, b]) => format!(".delta {i} {a} {b}"),
-        C::Select(i, a, o) => format!(".select {i} {a} {o}"),
-        C::Add64(i) => format!(".add64 {i}"),
+        C::Extract(i, j, k) => (6, format!(".extract {i} {j} {k}")),
+        C::Mux(i) => (7, format!(".mux {i}")),
+        C::Delta([i, a, b]) => (8, format!(".delta {i} {a} {b}")),
+        C::Select(i, a, o) => (9, format!(".select {i} {a} {o}")),
+        C::Add64(i) => (10, format!(".add64 {i}")),
     }
 }
 
-fn emit(text: &mut String, name: &str, c: CircuitBuilder, ports: &[(&str, Word64)]) -> Result {
+// Generated text for one file, and constructor coverage across all files.
+#[derive(Default)]
+struct Export {
+    text: String,
+    seen: [bool; VARIANTS],
+    literal: bool,
+}
+
+fn emit(out: &mut Export, name: &str, c: CircuitBuilder, ports: &[(&str, Word64)]) -> Result {
     let bp = c.compile().map_err(|_| "fixture does not fit")?;
-    writeln!(text, "\nnamespace {name}")?;
+    writeln!(out.text, "\nnamespace {name}")?;
     for &(label, Word64(_, id)) in ports {
         let i = bp.register_cell(id).ok_or("missing register")?;
-        writeln!(text, "def {label} : Nat := {i}")?;
+        writeln!(out.text, "def {label} : Nat := {i}")?;
     }
-    let rows = bp
-        .constraints
-        .iter()
-        .map(equation)
-        .collect::<Vec<_>>()
-        .join(",\n  ");
+    let mut rows = Vec::new();
+    for c in &bp.constraints {
+        let (variant, row) = equation(c);
+        out.seen[variant] = true;
+        out.literal |= matches!(c, C::Pack(_, _, v) if *v != 0);
+        rows.push(row);
+    }
     writeln!(
-        text,
-        "def constraints : List Constraint := [\n  {rows}]\nend {name}"
+        out.text,
+        "def constraints : List Constraint := [\n  {}]\nend {name}",
+        rows.join(",\n  ")
     )?;
     Ok(())
 }
 
-fn add(text: &mut String) -> Result {
+fn add(text: &mut Export) -> Result {
     for compare in [false, true] {
         let mut c = CircuitBuilder::new();
         let a = c.private_word64();
@@ -64,7 +77,7 @@ fn add(text: &mut String) -> Result {
     Ok(())
 }
 
-fn wide(text: &mut String) -> Result {
+fn wide(text: &mut Export) -> Result {
     for name in ["Canonical", "Add96", "Le96"] {
         let mut c = CircuitBuilder::new();
         let a = c.private_word96();
@@ -84,7 +97,7 @@ fn wide(text: &mut String) -> Result {
     Ok(())
 }
 
-fn select(text: &mut String) -> Result {
+fn select(text: &mut Export) -> Result {
     for compact in [false, true] {
         let mut c = CircuitBuilder::new();
         let t = c.private_bit();
@@ -110,7 +123,7 @@ fn select(text: &mut String) -> Result {
     Ok(())
 }
 
-fn frontier(text: &mut String) -> Result {
+fn frontier(text: &mut Export) -> Result {
     let mut c = CircuitBuilder::new();
     let count = c.private_word64();
     let mut slots: [_; 4] = core::array::from_fn(|_| c.private_digest());
@@ -151,26 +164,62 @@ fn frontier(text: &mut String) -> Result {
     emit(text, "FrontierStep", c, &refs)
 }
 
+// The remaining constructors: a three-input XOR, a public pin and a pack
+// whose nonzero literal bytes are disjoint from its slices.
+fn misc(text: &mut Export) -> Result {
+    let mut c = CircuitBuilder::new();
+    let x = c.private_word64();
+    let y = c.private_word64();
+    let z = c.private_word64();
+    let mixed = c.xor(x, y, z);
+    let packed = c.pack(&[(mixed, 8, 0, 8), (y, 0, 16, 16)], 0xa500_0000_0000_3c00);
+    let pin = c.public_word64();
+    c.assert_eq_word64(packed, pin);
+    emit(
+        text,
+        "XorPackPin",
+        c,
+        &[
+            ("x", x),
+            ("y", y),
+            ("z", z),
+            ("mixed", mixed),
+            ("packed", packed),
+            ("pin", pin),
+        ],
+    )
+}
+
 #[test]
 fn lean_export_in_sync() -> Result {
     let dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/gkr-keccak/GkrKeccak/Compiled");
+    let mut out = Export::default();
     for (file, build) in [
-        ("Add64", add as fn(&mut String) -> Result),
+        ("Add64", add as fn(&mut Export) -> Result),
         ("Word96", wide),
         ("Select", select),
         ("FrontierStep", frontier),
+        ("Misc", misc),
     ] {
-        let mut text = String::from(
+        out.text = String::from(
             "-- Generated by lean_export_in_sync. Do not edit.\nimport GkrKeccak.Blueprint\n\nnamespace GkrKeccak.Compiled\n",
         );
-        build(&mut text)?;
-        text.push_str("\nend GkrKeccak.Compiled\n");
+        build(&mut out)?;
+        out.text.push_str("\nend GkrKeccak.Compiled\n");
         let path = dir.join(format!("{file}.lean"));
         if std::env::var("UPDATE_LEAN_EXPORTS").as_deref() == Ok("1") {
-            fs::write(&path, &text)?;
+            fs::write(&path, &out.text)?;
         }
-        assert_eq!(fs::read_to_string(&path)?, text, "stale {}", path.display());
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            out.text,
+            "stale {}",
+            path.display()
+        );
     }
+    // Every Constraint constructor reaches Lean through at least one fixture.
+    assert_eq!(out.seen, [true; VARIANTS], "uncovered constructors");
+    assert!(out.literal, "no fixture packs a nonzero literal");
     Ok(())
 }

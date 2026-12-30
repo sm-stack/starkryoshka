@@ -269,6 +269,22 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
             .reduce(public, root, io, Some(self.program), &self.words)
             .map(|pair| pair.0)
     }
+
+    /// Nonzero index entries per encoded kind, in `Kind` order.
+    pub(crate) fn kind_counts(&self) -> [usize; 12] {
+        let layout = Layout::new(self.program.variables() - 6);
+        let mut counts = [0; 12];
+        for &word in self.words.iter().filter(|&&w| w != 0) {
+            let flags = word >> layout.kind;
+            let kind = if layout.factored() {
+                4 * (flags & 7).trailing_zeros() + (flags >> 3).trailing_zeros()
+            } else {
+                flags.trailing_zeros()
+            };
+            counts[kind as usize] += 1;
+        }
+        counts
+    }
 }
 
 fn projections(
