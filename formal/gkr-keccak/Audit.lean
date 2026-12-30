@@ -39,13 +39,19 @@ keep their names in case a toolchain reintroduces them. -/
 def forbidden : List Name :=
   [``sorryAx, `Lean.ofReduceBool, `Lean.ofReduceNat, `Lean.trustCompiler]
 
+/-- The theorem named by a `<theorem>._native.bv_decide.ax_<i>_<j>` axiom. -/
+def owner? : Name → Option Name
+  | .str (.str (.str thm "_native") "bv_decide") ax => if ax.startsWith "ax_" then thm else none
+  | _ => none
+
 /-- Lean 4.36's `bv_decide` adds one axiom per LRAT check, named
 `<theorem>._native.bv_decide.ax_<i>_<j>`. Accept it only for an existing theorem
-of the same module and with the exact type `verifyBVExpr expr cert = true`. -/
+of the same module and with the exact type `verifyBVExpr expr cert = true`. The
+audit separately requires that theorem to depend on it. -/
 def certificate (env : Environment) (c : ConstantInfo) : Bool := Id.run do
   let .axiomInfo _ := c | return false
-  let .str (.str (.str thm "_native") "bv_decide") ax := c.name | return false
-  unless ax.startsWith "ax_" && (env.find? thm).any (·.isTheorem) &&
+  let some thm := owner? c.name | return false
+  unless (env.find? thm).any (·.isTheorem) &&
       env.getModuleIdxFor? thm == env.getModuleIdxFor? c.name do
     return false
   let some (ty, lhs, rhs) := c.type.eq? | return false
@@ -86,15 +92,25 @@ partial def strip : List Char → Nat → Bool → List Char → List Char
 
 def identChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '\''
 
-/-- Occurrence of `token` delimited by non-identifier characters. -/
-def occurs (text token : String) : Bool :=
+/-- Occurrence of `token` not preceded by an identifier character. Unless
+`prefix` is set, it must also not be followed by one. -/
+def occurs (text token : String) («prefix» : Bool := false) : Bool :=
   let parts := text.splitOn token
   (parts.zip parts.tail).any fun (before, after) =>
-    !(before.toList.getLast?.any identChar) && !(after.toList.head?.any identChar)
+    !(before.toList.getLast?.any identChar) && («prefix» || !(after.toList.head?.any identChar))
 
-def banned : List String :=
-  ["axiom", "sorry", "admit", "native_decide", "unsafe", "implemented_by",
-    "debug.skipKernelTC", "addDecl"]
+/-- Proof escapes and metaprogramming entry points, with whether to match them
+as prefixes (`addDeclWithoutChecking`, `elab_rules`). -/
+def banned : List (String × Bool) :=
+  [("axiom", false), ("sorry", false), ("admit", false), ("native_decide", false),
+    ("unsafe", false), ("implemented_by", false), ("debug.skipKernelTC", false),
+    ("addDecl", true), ("addAndCompile", false), ("modifyEnv", false), ("elab", true),
+    ("run_cmd", false), ("run_elab", false), ("run_meta", false), ("#eval", false),
+    ("initialize", false), ("builtin_initialize", false)]
+
+/-- The module that a library source path defines. -/
+def moduleOf (path : System.FilePath) : Name :=
+  (path.withExtension "").components.foldl .str .anonymous
 
 /-- Every Lean source of the library, including the root import file. -/
 def sources : IO (Array System.FilePath) := do
@@ -110,10 +126,20 @@ open Audit in
 run_cmd do
   -- 1. Source hygiene, ignoring comments.
   let files ← sources
+  let mut texts : Std.HashMap System.FilePath String := {}
   for path in files do
     let text := String.ofList (strip (← IO.FS.readFile path).toList 0 false [])
-    for token in banned do
-      if occurs text token then throwError "{path}: forbidden `{token}`"
+    for (token, «prefix») in banned do
+      if occurs text token «prefix» then throwError "{path}: forbidden `{token}`"
+    texts := texts.insert path text
+  -- Every source is an imported module and every imported library module has
+  -- a source, so no file escapes the declaration and axiom checks below.
+  let found := files.map moduleOf
+  let loaded := (← getEnv).header.moduleNames.filter (`GkrKeccak).isPrefixOf
+  for m in found do
+    unless loaded.contains m do throwError "source module {m} is not imported by GkrKeccak"
+  for m in loaded do
+    unless found.contains m do throwError "imported module {m} has no source under GkrKeccak"
   -- Activate scoped instances so that `instance` theorems are recognized.
   let mut spaces : NameSet := {}
   for m in (← getEnv).header.moduleNames, data in (← getEnv).header.moduleData do
@@ -143,6 +169,9 @@ run_cmd do
       if let .axiomInfo _ := c then
         unless policy.native && certificate env c do
           throwError "unexpected axiom {c.name} in {m}"
+        let some thm := owner? c.name | throwError "unowned certificate {c.name}"
+        unless (← collectAxioms thm).contains c.name do
+          throwError "certificate {c.name} is not used by {thm}"
         certificates := certificates + 1
         continue
       for dep in ← collectAxioms c.name do
@@ -163,8 +192,10 @@ run_cmd do
         throwError "ZK result {c.name} outside a Phase 2 module"
       exported := exported.push (c.name, policy.phase)
   -- 3. The printed axiom report in GkrKeccak.lean lists exactly these theorems.
+  -- Read the comment-stripped text, so a commented-out directive does not count.
+  let some root := texts.get? "GkrKeccak.lean" | throwError "missing GkrKeccak.lean"
   let mut printed : NameSet := {}
-  for line in (← IO.FS.readFile "GkrKeccak.lean").splitOn "\n" do
+  for line in root.splitOn "\n" do
     if line.startsWith "#print axioms " then
       let n := (line.drop 14).toString.trimAscii.toString.toName
       if printed.contains n then throwError "duplicate #print axioms {n}"

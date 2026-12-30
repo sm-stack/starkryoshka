@@ -11,12 +11,17 @@ and `Quot.sound`. Phase 1 also allows `Classical.choice`, except in the
 constructive `Collision` and `Frontier` modules, and only the gadget and
 entry proofs (`GadgetProofs`, `Layout`) may use Lean 4.36's
 native LRAT checks `_native.bv_decide.ax_…`. The audit checks their name
-and type (`verifyBVExpr expression certificate = true`). These Phase 1
-checks trust Lean's native evaluator. Every public theorem written in the
-sources must appear exactly once in the root's `#print axioms` list.
-Outside comments, no source may contain `axiom`, `sorry`, `admit`,
-`native_decide`, `unsafe`, `implemented_by`, `debug.skipKernelTC` or
-`addDecl`.
+and type (`verifyBVExpr expression certificate = true`), and that the
+named theorem depends on the check. These Phase 1 checks trust Lean's
+native evaluator. The `.lean` files under `GkrKeccak/` must be exactly the
+imported library modules, so no unimported source escapes the audit.
+Every public theorem written in the sources must appear exactly once in
+the root's `#print axioms` list, read with comments removed. Outside
+comments, no source may contain `axiom`, `sorry`, `admit`,
+`native_decide`, `unsafe`, `implemented_by`, `debug.skipKernelTC`, a name
+starting with `addDecl` or `elab`, `addAndCompile`, `modifyEnv`,
+`run_cmd`, `run_elab`, `run_meta`, `#eval`, `initialize` or
+`builtin_initialize`.
 
 ## Phase 1 · Compiled gadgets, frontier and layout
 
@@ -83,10 +88,12 @@ and for the witness-free `idealSim`.
   while preserving the earlier equations. `index_cross_zero` uses Phase 1
   directly. The view retains queries, these per-row coordinates, per-lane
   index contractions, both claims and six mixed message pairs. The masked
-  claim evaluates the whole table pair. `table_claim` uses the guard's
-  high-row coordinate 1 and even-lane coordinate 0 to show that only the
-  witness quadrant contributes, and `row_sum_upper` that the lower half
-  of every folded row drops out of the row contraction.
+  claim evaluates the whole table pair. In `table_claim`, the guard's
+  high-row coordinate 1 zeroes the pad half of every column and its
+  even-lane coordinate 0 zeroes every pad column, so only the witness
+  quadrant contributes. `row_sum_upper` uses the high-row coordinate
+  again to drop the lower half of every folded row from the row
+  contraction.
   `recover_fold_messages` proves backward reconstruction for any trace
   satisfying the endpoint recurrence.
 - `Simulator` is scoped to the masked sumcheck stream and the modeled
@@ -166,8 +173,8 @@ for a chain step, the leaf compression or a tree node at that layer's
 address, or certifies equal chain nodes, endpoints and authentication
 paths for those digits. `sphincs_verify_extract` applies this to every
 layer of an accepted signature. The ideal `Binding` hypothesis excludes
-such pairs, but `not_binding` shows that no bit-vector node type
-satisfies it. This result concerns the typed
+such pairs, but `not_binding` shows that no positive-width bit-vector
+node type satisfies it. This result concerns the typed
 hash graph. Byte packing, concrete hash security and signature
 unforgeability remain outside the theorem.
 

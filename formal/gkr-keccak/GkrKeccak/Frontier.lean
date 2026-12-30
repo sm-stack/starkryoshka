@@ -240,6 +240,9 @@ theorem extract_tree_collision_sound [DecidableEq D] : ∀ (d : Nat) (z : D) (xs
       rw [hw] at up
       exact up
 
+/-- `Prop` corollary of `extract_tree_collision_sound`. For bit-vector digests
+`Collision` always holds (`node_collision`), so the non-vacuous guarantee is the
+extractor's: it names the colliding pair. -/
 theorem merkle_tree_binding [DecidableEq D] (d : Nat) (z : D) (xs ys : List D)
     (l : xs.length = ys.length) (cap : xs.length ≤ 2^d)
     (e : tree H d z xs = tree H d z ys) : xs = ys ∨ Collision (Function.uncurry H) :=
@@ -269,6 +272,9 @@ theorem extract_bound_collision_sound [DecidableEq D] (B : D → BitVec 64 → D
       Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hg.2.2.1 cap)] at e
     exact ⟨r, e⟩
 
+/-- `Prop` corollary of `extract_bound_collision_sound`. For bit-vector digests
+`Collision` always holds (`bound_collision`), so the non-vacuous guarantee is the
+extractor's: it names the colliding pair. -/
 theorem merkle_frontier_root_bound_no_inflation [DecidableEq D] (B : D → BitVec 64 → D)
     (z : D) {d n m : Nat} {f g xs ys : List D} (depth : d ≤ 64)
     (hf : FrontierInv H d f n xs) (hg : FrontierInv H d g m ys)
@@ -312,7 +318,10 @@ theorem extract_frontier_collision_sound [DecidableEq D] (B : D → BitVec 64 �
     | some w => exact fun e => e
 
 /-- Equal count commitments bind the count and every leaf, unless `B` or the
-node compression `H` has a collision. -/
+node compression `H` has a collision. `Prop` corollary of
+`extract_frontier_collision_sound`. For bit-vector digests both collisions
+always exist, so the non-vacuous guarantee is the extractor's: it names the
+colliding pair. -/
 theorem merkle_frontier_root_bound_binding [DecidableEq D] (B : D → BitVec 64 → D)
     (z : D) {d n m : Nat} {f g xs ys : List D} (depth : d ≤ 64)
     (hf : FrontierInv H d f n xs) (hg : FrontierInv H d g m ys)

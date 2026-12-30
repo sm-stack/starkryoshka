@@ -181,6 +181,7 @@ theorem Binding.no_collision {H : Hash Node} (B : Binding H) (a : Address Node) 
       obtain ⟨h1, h2⟩ := B.tree _ level index x y u v e
       rw [h1, h2])
 
+/-- No node type of positive-width bit vectors admits an injective tree hash. -/
 theorem not_binding {n : Nat} (H : Hash (BitVec (n+1))) : ¬ Binding H := fun B =>
   have ⟨((x, y), (u, v)), ne, e⟩ := node_collision (H.tree ⟨0, 0, 0, 0⟩ 0 0)
   ne (by obtain ⟨h1, h2⟩ := B.tree _ 0 0 x y u v e; rw [h1, h2])
@@ -300,6 +301,9 @@ theorem extract_layer_collision_sound [DecidableEq Node] (a : Address Node) (d :
     · rename_i ne _
       exact And.intro ne leaf
 
+/-- `Prop` corollary of `extract_layer_collision_sound`. For positive-width
+bit-vector nodes `Collision` always holds (`node_collision`), so the
+non-vacuous guarantee is the extractor's: it names the colliding pair. -/
 theorem layer_binding [DecidableEq Node] (a : Address Node) (d : Code) (x y : Chain → Node)
     (p q : Fin (height a.layer) → Node)
     (eq : layerRoot H a d x p = layerRoot H a d y q) :
@@ -347,6 +351,9 @@ theorem sphincs_verify_extract [DecidableEq Node] (d : Layer → Code)
   intro j nodes path digest a eq
   exact extract_layer_collision_sound H a (d j) nodes (sig.chains j) path (sig.path j) eq
 
+/-- `Prop` corollary of `sphincs_verify_extract`. For positive-width bit-vector
+nodes `Collision` always holds, so the non-vacuous guarantee is the
+extractor's: it names the colliding pair at the failing layer. -/
 theorem sphincs_verify_sound [DecidableEq Node] (d : Layer → Code)
     (ok : Accepted H pk msg sig d) :
     (∀ j, ValidCode (d j)) ∧ (∀ e, Accepted H pk msg sig e → e = d) ∧
