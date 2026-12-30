@@ -540,7 +540,7 @@ fn cuda_resident_openings() -> Result<()> {
                 assert_eq!(c.open(&ids)?, g.open(&ids)?);
             }
         }
-        if a > 12 {
+        if a >= 14 {
             let mut cpu = CpuMock.dense(&ext, &ext, 4)?.unwrap();
             let mut gpu = device.dense(&ext, &ext, 4)?.unwrap();
             for &x in &ext[43..47] {

@@ -2,7 +2,7 @@
 #[cfg(feature = "cuda")]
 mod driver;
 #[cfg(feature = "cuda")]
-pub use driver::install;
+pub use driver::{Device, install_lanes};
 #[cfg(any(feature = "cuda", test))]
 mod reference;
 
@@ -31,9 +31,26 @@ mod pool;
 
 #[cfg(test)]
 mod mock;
+#[cfg(test)]
+mod simulator;
 
-#[cfg(not(feature = "cuda"))]
+/// Register the device prover with a single lane.
 pub fn install() -> Result<()> {
+    install_lanes(1).map(drop)
+}
+
+/// The installed device. Without CUDA there is no value of this type.
+#[cfg(not(feature = "cuda"))]
+pub enum Device {}
+#[cfg(not(feature = "cuda"))]
+impl Device {
+    /// Bytes available to concurrent stages.
+    pub fn available(&self) -> Result<u64> {
+        match *self {}
+    }
+}
+#[cfg(not(feature = "cuda"))]
+pub fn install_lanes(_: usize) -> Result<Device> {
     Err("CUDA disabled. Run make cuda-prove on a Linux NVIDIA host.".into())
 }
 
@@ -43,4 +60,6 @@ mod rows;
 #[cfg(test)]
 mod guest_tests;
 
+pub mod budget;
+pub mod lane;
 pub mod metrics;

@@ -171,7 +171,7 @@ impl opening::Accelerator for Provider {
             crate::metrics::declined();
             return Ok(None);
         }
-        self.0
+        self.engine()
             .gpu
             .encode_guest(message, width as u32, mu as u32, basis, depth as u32)
             .map(|tree| Some(Box::new(tree) as Box<dyn opening::Resident>))
@@ -190,7 +190,7 @@ impl opening::Accelerator for Provider {
             crate::metrics::declined();
             return Ok(None);
         }
-        self.0
+        self.engine()
             .gpu
             .guest(rows, width as u32)
             .map(|tree| Some(Box::new(tree) as Box<dyn opening::Resident>))
@@ -201,7 +201,7 @@ impl opening::Accelerator for Provider {
         capacity: Digest,
         mask: u64,
     ) -> std::result::Result<Option<u64>, VerifierError> {
-        self.0
+        self.engine()
             .gpu
             .guest_nonce(capacity, mask)
             .map_err(|e| failure(e, VerifierError::GrindingNonce))

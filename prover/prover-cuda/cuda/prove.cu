@@ -1,20 +1,83 @@
 // The general path uses one length-2^a DIF per coset per limb.
 // Planes are contiguous. Coset c evaluates on (7 * omega^c) <omega^R>.
-extern "C" __global__ void scale_cosets(const F *in, const F *powers, F *code,
-                                       unsigned a, unsigned b) {
-    unsigned n=1u<<a, split=a/2, low=1u<<split;
-    unsigned i=tid()&(n-1), coset=(tid()&((1u<<b)-1))>>a;
-    const F *p=powers+coset*(low+(n>>split));
-    F factor=mul(p[i&(low-1)],p[low+(i>>split)]);
-    code[tid()]=mul(in[(tid()>>b)*n+i],factor);
+// Coefficients j+k*stride of the coset at base, times the same power of its
+// shift. The stride is a multiple of the low table's length, so all of them
+// share one low power and step through the high table.
+struct Scaled {
+    const F *in,*high;
+    F low;
+    unsigned stride,step;
+    DEVICE Scaled(const F *src,const F *powers,unsigned base,unsigned j,unsigned stride,
+                  unsigned a,unsigned b) : stride(stride) {
+        unsigned split=a/2, size=1u<<split;
+        const F *p=powers+((base&((1u<<b)-1))>>a)*(size+(1u<<(a-split)));
+        in=src+((base>>b)<<a)+j;
+        low=p[j&(size-1)];
+        high=p+size+(j>>split);
+        step=stride>>split;
+    }
+    DEVICE F operator[](unsigned k) const {
+        return mul(in[k*stride],mul(low,high[k*step]));
+    }
+};
+
+// Domains of 1024 coefficients per coset go straight to the tiled pass.
+extern "C" __global__ void scale_cosets(const F *in,const F *powers,const F *,
+                                       F *code,unsigned a,unsigned b) {
+    unsigned n=1u<<a, j=tid()&(n-1);
+    code[tid()]=Scaled(in,powers,tid()-j,j,n,a,b)[0];
 }
 
-// At most three leading binary stages before the radix-16 and tiled passes.
-extern "C" __global__ void dif_pair(F *code,const F *tw,unsigned half) {
-    unsigned j=tid()&(half-1), i=2*tid()-j;
-    F x=code[i], y=code[i+half];
-    code[i]=add(x,y);
-    code[i+half]=limb_mul(sub(x,y),tw[half+j]);
+// Scale and finish the first log2(R) DIF stages in one pass, so every
+// later global pass is radix 16. A lane owns R coefficients at stride n/R.
+template<int R>
+DEVICE void scale_dif(const F *in,const F *powers,const F *tw,F *code,unsigned a,unsigned b) {
+    unsigned stride=(1u<<a)/R, j=tid()&(stride-1), base=(tid()-j)*R;
+    F v[R];
+    {
+        Scaled x(in,powers,base,j,stride,a,b);
+        #pragma unroll
+        for(unsigned k=0;k<R;k++) v[k]=x[k];
+    }
+    dif(v,tw,stride,j);
+    #pragma unroll
+    for(unsigned k=0;k<R;k++) code[base+j+k*stride]=v[k];
+}
+extern "C" __global__ void scale_dif2(const F *in,const F *powers,const F *tw,
+                                     F *code,unsigned a,unsigned b) {
+    scale_dif<2>(in,powers,tw,code,a,b);
+}
+extern "C" __global__ void scale_dif4(const F *in,const F *powers,const F *tw,
+                                     F *code,unsigned a,unsigned b) {
+    scale_dif<4>(in,powers,tw,code,a,b);
+}
+extern "C" __global__ void __maxnreg__(64) scale_dif8(const F *in,const F *powers,
+                                     const F *tw,F *code,unsigned a,unsigned b) {
+    scale_dif<8>(in,powers,tw,code,a,b);
+}
+
+// The half-warp exchange of dif_global on scaled coefficients. The input
+// is never written, so the loads and stores need no __syncwarp.
+extern "C" __global__ void __maxnreg__(64) scale_dif16(const F *in,const F *powers,
+                                     const F *tw,F *code,unsigned a,unsigned b) {
+    unsigned half=(threadIdx.x>>4)&1, lane=(tid()>>5)*16+(tid()&15);
+    unsigned stride=(1u<<a)/16, j=lane&(stride-1), base=(lane-j)*16;
+    F v[8];
+    {
+        Scaled x(in,powers,base,j,stride,a,b);
+        #pragma unroll
+        for(unsigned k=0;k<4;k++) {
+            unsigned z=k+4*half;
+            F c=x[z], d=x[z+8];
+            F l=add(c,d), h=limb_mul(sub(c,d),tw[(8+z)*stride+j]);
+            F other=__shfl_xor_sync(~0u,half ? l : h,16);
+            v[k]=half ? other : l;
+            v[k+4]=half ? h : other;
+        }
+    }
+    dif(v,tw,stride,j);
+    #pragma unroll
+    for(unsigned k=0;k<8;k++) code[base+j+(8*half+k)*stride]=v[k];
 }
 
 // A natural domain index is a coset number in the low b-a bits,
@@ -61,25 +124,6 @@ extern "C" __global__ void whir_messages(const Ef *table,const Ef *weights,Ef *p
     unsigned t=2*blockIdx.y;
     Ef x=restrict_pair(table+2*tid(),t), y=restrict_pair(weights+2*tid(),t);
     block_sum(mul(x,y),partial+blockIdx.y*gridDim.x+blockIdx.x);
-}
-
-// Fuse the first two DIF levels into scaling when log_n - 10 == 2 mod 4.
-// Each lane owns four coefficients, separated by a quarter of a coset.
-extern "C" __global__ void scale_dif4(const F *in,const F *powers,const F *tw,
-                                        F *code,unsigned a,unsigned b) {
-    unsigned n=1u<<a, stride=n/4, j=tid()&(stride-1);
-    unsigned split=a/2,low=1u<<split,base=(tid()-j)*4;
-    unsigned coset=(base&((1u<<b)-1))>>a;
-    const F *p=powers+coset*(low+(n>>split));
-    F v[4];
-    #pragma unroll
-    for(unsigned k=0;k<4;k++) {
-        unsigned i=j+k*stride;
-        v[k]=mul(in[(base>>b)*n+i],mul(p[i&(low-1)],p[low+(i>>split)]));
-    }
-    dif(v,tw,stride,j);
-    #pragma unroll
-    for(unsigned k=0;k<4;k++) code[base+j+k*stride]=v[k];
 }
 
 // Keep the final codeword for openings and hash the same tile in shared

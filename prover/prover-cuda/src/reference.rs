@@ -62,6 +62,19 @@ pub fn supports_domain(a: u32, b: u32) -> bool {
     (10..=26).contains(&a) && (18..=28).contains(&b) && b.is_multiple_of(2) && b > a && b - a <= 12
 }
 
+// Stages fused into the scaling pass. The other passes are radix 16, down
+// to a shared-memory tile of ten stages.
+pub const LEADS: [&str; 5] = [
+    "scale_cosets",
+    "scale_dif2",
+    "scale_dif4",
+    "scale_dif8",
+    "scale_dif16",
+];
+pub fn lead(a: u32) -> u32 {
+    if a == 10 { 0 } else { (a - 11) % 4 + 1 }
+}
+
 // Split i into low and high halves so shift^i costs one multiply and
 // the power table takes O(R sqrt(n)) words, even at the largest blowup.
 pub fn shifts(a: u32, b: u32) -> Result<Vec<u64>> {
