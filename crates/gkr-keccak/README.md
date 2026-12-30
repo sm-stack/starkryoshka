@@ -74,9 +74,12 @@ circuit.verify(&public, &proof).unwrap();
   a different key for a different schedule. Use only where that disclosure
   is acceptable. The tiny parameters are for tests only.
 * Compilation picks the smallest power-of-two batch from 64 to 4096.
-  Each permutation, group of six word selections or checked 64-bit add
-  takes one row. Linear-only registers and extra output lanes also need
-  space. The limits are 32B registers and 64B operations before placement.
+  The default layout gives each permutation, group of six word selections
+  or checked 64-bit add one row. Before doubling the batch, the compiler
+  tries pairing selections that use the same selector. This fits up to
+  twelve selections per spare row or eight alongside a checked add.
+  Linear-only registers and extra output lanes also need space. The limits
+  are 32B registers and 64B operations before placement.
 
 ### Applications
 
@@ -115,7 +118,8 @@ It does not establish ownership of an output through a public-key derivation.
 
 ### Blueprint reduction and security scope
 
-SHAKE256-320 hashes the prefix `binary-circuit/v2` and the ordered program.
+SHAKE256-320 hashes a layout prefix and the ordered program. The default
+layout uses `binary-circuit/v2`.
 Opcodes, operands, hash suffixes, input lengths and constants use little-endian
 u64 encoding. Arity is fixed except for length-prefixed hashes and bit projections. The tagged
 duplex uses `0x4c45_414e_0000_0007` and header `(1 << 32) | LOG_INV_RATE`.
@@ -127,6 +131,11 @@ Unused hash slots can hold arithmetic
 operands in their inputs. All permutation outputs at lanes 26–29 remain
 bound by GKR. The compiler copies repeated registers and pins hash padding,
 constants and public inputs. A broadcast selector equals its bit zero.
+The compact layout uses the key prefix `binary-circuit/v3`. For each
+selection it checks a placement equation `d = a XOR b` and an opcode
+equation `out = a XOR (t AND d)`. Both products in a four-lane block
+can share t. This uses the existing product masks and constraint budget.
+
 Each addition uses lanes (a, b, sum, cin, cout) and checks
 
 ```text

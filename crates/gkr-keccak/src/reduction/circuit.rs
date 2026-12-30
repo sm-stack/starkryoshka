@@ -89,6 +89,16 @@ struct Weights {
     shift: E,
 }
 impl Weights {
+    fn empty() -> Self {
+        Self {
+            patches: Vec::new(),
+            ordinary: [E::ZERO; WIDTH],
+            zero: [E::ZERO; 32],
+            last: E::ZERO,
+            shift: E::ZERO,
+        }
+    }
+
     fn at(&self, z: E, zero: E, last: E, shift: E) -> [E; WIDTH] {
         let mut w = self.ordinary.map(|a| a * z);
         for (a, b) in w.iter_mut().zip(self.zero) {
@@ -107,16 +117,7 @@ fn project_word(mut bits: u64, z: &[E]) -> E {
     value
 }
 fn transpose(bp: &Blueprint, public: &[u64], z: &[E], alpha: E) -> (Vec<Weights>, E) {
-    let mut rows = vec![
-        Weights {
-            patches: Vec::new(),
-            ordinary: [E::ZERO; WIDTH],
-            zero: [E::ZERO; 32],
-            last: E::ZERO,
-            shift: E::ZERO
-        };
-        bp.batch_size()
-    ];
+    let mut rows = vec![Weights::empty(); bp.batch_size()];
     let mut power = E::ONE;
     let mut next = || {
         let p = power;
@@ -180,6 +181,20 @@ fn transpose(bp: &Blueprint, public: &[u64], z: &[E], alpha: E) -> (Vec<Weights>
             C::Broadcast(i) => {
                 linear(i);
                 rows[i / 32].zero[i % 32] += k;
+            }
+            C::Delta(ids) => {
+                for i in ids {
+                    linear(i);
+                }
+            }
+            C::Select(delta, a, out) => {
+                // out + a + t*(a+b) = 0. Delta occupies lane 1 or 2
+                // within the same four-lane block as its selector.
+                linear(a);
+                linear(out);
+                let lane = delta % 32;
+                let product = 64 + 2 * (lane / 4) + lane % 4 - 1;
+                rows[delta / 32].ordinary[product] += k;
             }
             C::Mux(i) => {
                 linear(i + 1);

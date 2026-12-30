@@ -37,6 +37,7 @@ enum Cell {
     Free,
     Literal(u64),
     Wire(usize),
+    Delta(usize, usize),
 }
 pub(super) enum Constraint {
     Copy(usize, usize),
@@ -47,6 +48,8 @@ pub(super) enum Constraint {
     Pack(usize, Vec<[usize; 4]>, u64),
     Extract(usize, usize, usize),
     Mux(usize),
+    Delta([usize; 3]),
+    Select(usize, usize, usize),
     Add64(usize),
 }
 impl Blueprint {
@@ -58,7 +61,10 @@ impl Blueprint {
             return Err(BuildError::Invalid);
         }
         for log in 6..=12 {
-            if let Ok(mut bp) = Self::layout(&ops, count, 1 << log) {
+            // Preserve the existing key and placement whenever they fit.
+            if let Ok(mut bp) = Self::layout(&ops, count, 1 << log, false)
+                .or_else(|_| Self::layout(&ops, count, 1 << log, true))
+            {
                 bp.ops = ops;
                 return Ok(bp);
             }
@@ -91,7 +97,7 @@ impl Blueprint {
         clippy::too_many_lines,
         reason = "one exhaustive opcode placement match"
     )]
-    fn layout(ops: &[Op], count: usize, batch: usize) -> Result<Self, BuildError> {
+    fn layout(ops: &[Op], count: usize, batch: usize, compact: bool) -> Result<Self, BuildError> {
         use BuildError::Capacity;
         use Constraint as C;
         if count > 32 * batch || ops.len() > 64 * batch {
@@ -111,12 +117,25 @@ impl Blueprint {
             .filter(|op| matches!(op, Op::Hash(..) | Op::Permute(..)))
             .count();
         let muxes = ops.iter().filter(|op| matches!(op, Op::Select(..))).count();
-        let mut add = hashes + muxes.div_ceil(6);
-        if add + ops.iter().filter(|op| matches!(op, Op::Add(..))).count() > batch {
+        let adds = ops.iter().filter(|op| matches!(op, Op::Add(..))).count();
+        let mut add = hashes + if compact { 0 } else { muxes.div_ceil(6) };
+        if add + adds > batch || (compact && muxes == 0) {
             return Err(Capacity);
         }
+        // A compact block has two existing products t*d0 and t*d1.
+        // Addition uses lanes 0..5, leaving blocks 2..6 available.
+        let mut blocks = (hashes..batch).flat_map(|j| {
+            let first = if j < hashes + adds { 2 } else { 0 };
+            (first..6).map(move |k| 32 * j + 4 * k)
+        });
+        let mut spare = vec![None; if compact { count } else { 0 }];
+        let mut selections = Vec::new();
         let (mut hash, mut mux, mut start) = (raw, 0, 0);
-        let mut description = b"binary-circuit/v2".to_vec();
+        let mut description = if compact {
+            b"binary-circuit/v3".to_vec()
+        } else {
+            b"binary-circuit/v2".to_vec()
+        };
         for op in ops {
             let mut write = |index: usize, id: usize| {
                 cells[index] = Cell::Wire(id);
@@ -174,6 +193,19 @@ impl Blueprint {
                     fields.extend(input);
                     fields
                 }
+                Op::Select(t, a, b) if compact => {
+                    let delta = if let Some(index) = spare[*t].take() {
+                        index
+                    } else {
+                        let base = blocks.next().ok_or(Capacity)?;
+                        write(base, *t);
+                        spare[*t] = Some(base + 2);
+                        base + 1
+                    };
+                    cells[delta] = Cell::Delta(*a, *b);
+                    selections.push([delta, *a, *b, start]);
+                    vec![5, *t, *a, *b]
+                }
                 Op::Select(t, a, b) => {
                     let base = 32 * (hashes + mux / 6) + 4 * (mux % 6);
                     mux += 1;
@@ -207,7 +239,8 @@ impl Blueprint {
             }
             start += op.width();
         }
-        let (public_count, extra) = finish_layout(ops, &mut cells, positions, &mut constraints)?;
+        let (public_count, extra) =
+            finish_layout(ops, &mut cells, positions, &mut constraints, &selections)?;
         Ok(Self {
             ops: Vec::new(),
             batch,
@@ -320,6 +353,7 @@ impl Blueprint {
                     Cell::Free => 0,
                     Cell::Literal(x) => x,
                     Cell::Wire(i) => registers[i],
+                    Cell::Delta(a, b) => registers[a] ^ registers[b],
                 })
             })
             .collect();
@@ -358,6 +392,7 @@ fn finish_layout(
     cells: &mut [Cell],
     positions: Vec<Option<usize>>,
     constraints: &mut Vec<Constraint>,
+    selections: &[[usize; 4]],
 ) -> Result<(usize, Vec<usize>), BuildError> {
     use BuildError::Capacity;
     use Constraint as C;
@@ -381,6 +416,12 @@ fn finish_layout(
             i
         };
         pos.push(index);
+    }
+    // One placement equation for each delta cell and one equation
+    // per select opcode. Inputs and outputs can live anywhere in the table.
+    for &[delta, a, b, out] in selections {
+        constraints.push(C::Delta([delta, pos[a], pos[b]]));
+        constraints.push(C::Select(delta, pos[a], pos[out]));
     }
     let mut start = 0;
     for op in ops {

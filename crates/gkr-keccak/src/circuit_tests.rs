@@ -412,3 +412,48 @@ fn unsigned_comparison_and_select() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn selections_share_addition_row() -> Test {
+    let mut c = CircuitBuilder::new();
+    for _ in 0..63 {
+        c.keccak256(&[]);
+    }
+    let a = c.private_word64();
+    let b = c.private_word64();
+    let sum = c.checked_add64(a, b);
+    let t = c.private_bit();
+    let u = c.private_bit();
+    for _ in 0..4 {
+        let x = c.select_word64(t, a, sum);
+        let y = c.select_word64(u, b, sum);
+        c.assert_eq_word64(x, sum);
+        c.assert_eq_word64(y, b);
+    }
+    let bp = c.compile().map_err(|_| "compile")?;
+    assert_eq!(bp.batch_size(), 64);
+    let inputs = Inputs {
+        words: vec![5, 8],
+        bits: vec![true, false],
+    };
+    let batch = bp.batch(&inputs, &[]).ok_or("batch")?;
+    let proof =
+        build_blueprint::<Poseidon2Rate4>(&bp, &[], &batch, [41; 32]).map_err(|_| "prove")?;
+    bp.verify(&[], &proof).map_err(|_| "verify")?;
+
+    // Recompute the full trace after corrupting a delta under a false
+    // selector. Only the placement equation can detect this change.
+    let mut rows: Vec<_> = batch
+        .table
+        .iter()
+        .map(|row| core::array::from_fn(|i| row[i]))
+        .collect();
+    rows[63][14] ^= 1;
+    let mut bad = KeccakBatch::trace(rows).ok_or("trace")?;
+    for (dst, src) in bad.table.iter_mut().zip(&batch.table) {
+        dst[25] = src[25];
+        dst[30..].copy_from_slice(&src[30..]);
+    }
+    assert!(build_blueprint::<Poseidon2Rate4>(&bp, &[], &bad, [41; 32]).is_err());
+    Ok(())
+}
