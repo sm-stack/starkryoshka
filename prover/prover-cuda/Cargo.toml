@@ -1,0 +1,48 @@
+[package]
+name = "starkryoshka-prover-cuda"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "cuda-bench"
+path = "src/bin/cuda_bench.rs"
+
+[[bin]]
+name = "cuda-prove"
+path = "src/bin/cuda_prove.rs"
+
+[features]
+default = []
+cuda = ["dep:cudarc"]
+
+[dependencies]
+starkryoshka-adapter-common = { path = "../../adapters/statement" }
+starkryoshka-zisk-verifier = { path = "../../adapters/zisk-verifier", features = ["prover"] }
+starkryoshka-sp1-verifier = { path = "../../adapters/sp1-verifier", features = ["prover"] }
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"], optional = true }
+rayon = "1.12"
+serde_json = "1"
+tiny-keccak = { version = "2", features = ["keccak"] }
+starkryoshka-field = { path = "../../core/field", features = ["prover"] }
+starkryoshka-transcript = { path = "../../core/transcript", features = ["prover"] }
+starkryoshka-merkle = { path = "../../core/merkle", features = ["prover"] }
+starkryoshka-whir = { path = "../../core/whir", features = ["prover"] }
+starkryoshka-beep = { path = "../../core/beep", features = ["prover"] }
+starkryoshka-l1-verifier = { path = "../../core/l1-verifier", features = ["prover"] }
+starkryoshka-rvm = { path = "../../core/rvm", features = ["gkr-keccak", "test-vectors"] }
+starkryoshka-leanvm-verifier = { path = "../../adapters/leanvm-verifier", features = ["test-vectors"] }
+
+[dev-dependencies]
+starkryoshka-membership = { path = "../../adapters/membership", features = ["prover"] }
+starkryoshka-leanpcs = { path = "../../core/leanpcs" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,97 @@
+# Prototype Vmless verifier. No dependencies on frozen Lean sources.
+name = "StageBVmless"
+entry = "verify"
+signatures = ["verify(bytes)(uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)"]
+tarn_git = "https://github.com/sm-stack/tarn"
+tarn_rev = "7dfdba89cf34b5ce9296c695442741264a1a5208"
+optimizer_runs = 10000
+bounded_layout = true
+proof_split_segments = 32
+kernel_seconds = 120
+
+[build]
+split = "auto"
+inline = "never"
+# Keep arithmetic in shared leaf frames for local replication by Tarn.
+frames = [
+  "Vmless.Air.Perm.key16",
+  "Vmless.Air.Perm.sbox",
+  "Vmless.Air.Perm.ext",
+  "Vmless.Air.Perm.round",
+  "Vmless.Air.Perm.partials",
+  "Vmless.Air.Perm.match4",
+  "Vmless.Air.Perm.openState",
+  "Vmless.Air.Perm.airPerm",
+  "Vmless.Air.Perm.both",
+  "Vmless.Air.permStage",
+  "Vmless.Air.airChain",
+  "Vmless.Air.residues",
+  "Vmless.Air.prefixSums",
+  "Vmless.Air.selectors",
+  "Vmless.Air.elem",
+  "Vmless.Air.interpolate4",
+  "Vmless.Air.lookup",
+  "Vmless.Air.fields",
+  "Vmless.Air.evaluate",
+  "Vmless.Air.run",
+  "Vmless.mul",
+  "Vmless.sqr",
+  "Vmless.scale",
+  "Vmless.dot2",
+  "Vmless.canon",
+  "Vmless.drawHash",
+  "Vmless.challenge",
+  "Vmless.start",
+  "Vmless.publics",
+  "Vmless.deep0",
+  "Vmless.octic",
+  "Vmless.reduceRows",
+  "Vmless.Inner.rd",
+  "Vmless.Inner.drawHash",
+  "Vmless.Inner.challenge",
+  "Vmless.Inner.foldY",
+  "Vmless.Inner.sumcheck",
+  "Vmless.Inner.round1",
+  "Vmless.Inner.point",
+  "Vmless.Inner.beginCore",
+  "Vmless.Inner.queries",
+  "Vmless.Inner.finish",
+  "Vmless.Inner.deepTerm",
+  "Vmless.Inner.baseTerm",
+  "Vmless.Inner.terms",
+  "Vmless.Inner.evaluate",
+  "Vmless.Inner.run",
+  "Vmless.Value.projection",
+  "Vmless.Value.claims",
+  "Vmless.Value.openingSum",
+  "Vmless.Value.run",
+  "Vmless.Fixed.progression",
+  "Vmless.Fixed.tables",
+  "Vmless.Fixed.cutoff",
+  "Vmless.Fixed.selectors",
+  "Vmless.Fixed.put",
+  "Vmless.Fixed.ports",
+  "Vmless.Fixed.cycles",
+  "Vmless.Fixed.mirrors",
+  "Vmless.Fixed.start",
+  "Vmless.Fixed.leaves",
+  "Vmless.Fixed.chains",
+  "Vmless.Fixed.combineLeaves",
+  "Vmless.Fixed.four",
+  "Vmless.Fixed.batch",
+  "Vmless.Fixed.capacity",
+  "Vmless.Fixed.third",
+  "Vmless.Fixed.tripleAt",
+  "Vmless.Fixed.fold4",
+  "Vmless.Fixed.folds",
+  "Vmless.Fixed.digits",
+  "Vmless.Fixed.nonlinear",
+  "Vmless.Fixed.linear",
+  "Vmless.Fixed.evaluate",
+  "Vmless.Fixed.run",
+]
+max_contracts = 12
+
+[[bench]]
+name = "Production"
+calldata_file = ".tarn/fixtures/production.bin"

@@ -1,0 +1,58 @@
+{
+  "production": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 38592,
+    "calldata": 38788,
+    "intrinsic": 637084,
+    "execution": 3941856,
+    "receipt": 4578940
+  },
+  "counter": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 38976,
+    "calldata": 39172,
+    "intrinsic": 643600,
+    "execution": 3941045,
+    "receipt": 4584645
+  },
+  "leanvm": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 38976,
+    "calldata": 39172,
+    "intrinsic": 644140,
+    "execution": 3924324,
+    "receipt": 4568464
+  },
+  "zisk": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 39072,
+    "calldata": 39268,
+    "intrinsic": 645688,
+    "execution": 3933046,
+    "receipt": 4578734
+  },
+  "sp1": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 38976,
+    "calldata": 39172,
+    "intrinsic": 644344,
+    "execution": 3929143,
+    "receipt": 4573487
+  },
+  "leanpcs": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 38336,
+    "calldata": 38532,
+    "intrinsic": 634140,
+    "execution": 3932159,
+    "receipt": 4566299
+  },
+  "gkr-keccak": {
+    "registry": "0x5fc8d32690cc91d4c39d9d3abcbd16989f875707",
+    "proof": 39264,
+    "calldata": 39460,
+    "intrinsic": 648964,
+    "execution": 3925791,
+    "receipt": 4574755
+  }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "starkryoshka-beep"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+alloc = ["starkryoshka-field/alloc", "starkryoshka-merkle/alloc", "starkryoshka-transcript/alloc"]
+std = ["alloc", "starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
+prover = ["std", "starkryoshka-field/prover", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }
+tiny-keccak.workspace = true
+starkryoshka-field.workspace = true
+starkryoshka-merkle.workspace = true
+starkryoshka-transcript.workspace = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "bench"
+required-features = ["prover"]

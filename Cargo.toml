@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+exclude = ["prover/prover-isa", "prover/prover-cuda"]
+members = [
+    "sdk/starkryoshka-sdk",
+    "core/field",
+    "core/transcript",
+    "core/merkle",
+    "core/whir",
+    "core/beep",
+    "core/rvm",
+    "core/l1-verifier",
+    "adapters/statement",
+    "adapters/leanvm-verifier",
+    "core/leanpcs",
+    "core/gkr-keccak",
+    "adapters/membership",
+    "adapters/zisk-verifier",
+    "adapters/sp1-verifier",
+    "core/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+tiny-keccak = { version = "2.0.2", default-features = false, features = ["keccak"] }
+hex-literal = "1.1"
+starkryoshka-field = { path = "core/field", default-features = false }
+starkryoshka-transcript = { path = "core/transcript", default-features = false }
+starkryoshka-merkle = { path = "core/merkle", default-features = false }
+starkryoshka-whir = { path = "core/whir", default-features = false }
+starkryoshka-beep = { path = "core/beep", default-features = false }
+starkryoshka-rvm = { path = "core/rvm", default-features = false }
+starkryoshka-adapter-common = { path = "adapters/statement", default-features = false }
+starkryoshka-leanvm-verifier = { path = "adapters/leanvm-verifier" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Dev and test builds optimize the arithmetic, hashing and commitment crates
+# and all external dependencies, so prover tests run in seconds; the crates
+# above them stay at opt-level 0 and keep debug builds quick.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-field]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-transcript]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-merkle]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-whir]
+opt-level = 3
+
+[profile.dev.package.starkryoshka-leanvm-verifier]
+opt-level = 3
+
+
+[profile.dev.package.starkryoshka-beep]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

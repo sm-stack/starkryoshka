@@ -1,0 +1,39 @@
+[package]
+name = "starkryoshka-l1-verifier"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+alloc = ["starkryoshka-beep/alloc"]
+std = ["alloc", "starkryoshka-beep/std", "starkryoshka-rvm/std"]
+prover = [
+    "std",
+    "dep:rayon",
+    "starkryoshka-field/prover",
+    "starkryoshka-beep/prover",
+    "starkryoshka-merkle/prover",
+    "starkryoshka-rvm/prover",
+]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }
+starkryoshka-adapter-common.workspace = true
+starkryoshka-beep.workspace = true
+starkryoshka-field.workspace = true
+starkryoshka-merkle.workspace = true
+starkryoshka-rvm.workspace = true
+starkryoshka-transcript.workspace = true
+
+[dev-dependencies]
+hex-literal.workspace = true
+hex = "0.4"
+starkryoshka-rvm = { workspace = true, features = ["test-vectors", "gkr-keccak"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "vmless"
+required-features = ["prover"]

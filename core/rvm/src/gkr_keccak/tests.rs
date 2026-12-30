@@ -1,0 +1,428 @@
+extern crate std;
+use super::*;
+use crate::proof::{Result, RvmError, late::Prover};
+use starkryoshka_gkr_keccak::{self as gkr, KeccakMode, Secret};
+use starkryoshka_leanpcs::{Poseidon2, element_bytes};
+use starkryoshka_transcript::poseidon2::encode;
+fn measure<const LIGHT: bool>() -> Result<()> {
+    let secret = Secret {
+        secret: [42; 32],
+        siblings: (0u8..32).map(|i| [i; 32]).collect(),
+        path_bits: (0..32).map(|i| i % 3 == 0).collect(),
+    };
+    let s = gkr::GkrKeccakMembership::statement(KeccakMode::Keccak256, &secret)
+        .ok_or(RvmError::Statement)?;
+    let proof =
+        gkr::prover::prove::<Poseidon2<LIGHT>>(&s, &secret).map_err(|_| RvmError::Relation)?;
+    let mut bytes = s.root.to_vec();
+    bytes.extend(s.nullifier);
+    bytes.extend(encode(proof.root));
+    bytes.extend(
+        u32::try_from(proof.stream.len())
+            .map_err(|_| RvmError::Encoding)?
+            .to_le_bytes(),
+    );
+    bytes.extend(proof.stream.iter().flat_map(|&x| element_bytes(x)));
+    bytes.extend(&proof.opening);
+    if !LIGHT
+        && std::env::var("RVM_WRITE_STATEMENT").as_deref() == Ok("1")
+        && let Some(path) = std::env::var_os("GKR_KECCAK_CLIENT")
+    {
+        std::fs::write(path, &bytes).map_err(|_| RvmError::Encoding)?;
+    }
+    let exec = Execution::new(&s, &proof)?;
+    std::println!(
+        "{:?} checks {} cells {} wires {} bytes {}",
+        exec.air(),
+        exec.w.checks.len(),
+        exec.w.cells.len(),
+        exec.w.wires.len(),
+        bytes.len()
+    );
+    let base = exec.base()?;
+    std::println!("rows {}", base.rows);
+    let expected = if LIGHT { (334_014, 112) } else { (306_810, 91) };
+    assert_eq!((base.rows, exec.w.checks.len()), expected);
+    assert!((262_145..=524_288).contains(&base.rows));
+    #[cfg(feature = "test-vectors")]
+    if !LIGHT {
+        let pinned = fixture::execution()?.base()?;
+        let registered = include_bytes!("../../../l1-verifier/fixtures/gkr_keccak.key");
+        let (root, first) = crate::proof::late::fixed_commitment(&exec.air(), &pinned.columns[0])?;
+        assert_eq!(encode(root), registered[..32]);
+        assert_eq!(first.to_be_bytes(), registered[32..40]);
+        assert_eq!(pinned.rows, base.rows);
+        assert_eq!(
+            pinned.columns[0], base.columns[0],
+            "fixed table depends on fresh client randomness"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn gkr_keccak_depth32() -> Result<()> {
+    measure::<false>()?;
+    measure::<true>()
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+fn statement_and_framing() -> Result<()> {
+    use crate::proof::late;
+    use starkryoshka_adapter_common::PublicInputs;
+    use starkryoshka_field::Fp;
+    use starkryoshka_transcript::poseidon2::decode;
+    let (s, proof) = fixture::client()?;
+    let raw = include_bytes!("../../../l1-verifier/fixtures/gkr_keccak.key");
+    let n25 = include_bytes!("../../../l1-verifier/fixtures/gkr_keccak.n25");
+    let exec = Execution::new(&s, &proof)?;
+    let key = exec.key((
+        decode(raw[..32].try_into().map_err(|_| RvmError::Encoding)?).ok_or(RvmError::Encoding)?,
+        Fp::from_be_bytes(raw[32..40].try_into().map_err(|_| RvmError::Encoding)?)
+            .ok_or(RvmError::Encoding)?,
+    ));
+    let air = exec.air();
+    let mut public = PublicInputs {
+        zkvm_id: air.zkvm_id(),
+        program_vkey: key.vk(&air)?,
+        public_values_hash: public_hash(&s),
+    };
+    late::verify(&air, &key, public, n25)?;
+
+    for (i, mut wrong) in [s; 4].into_iter().enumerate() {
+        match i {
+            0 => wrong.root[0] ^= 1,
+            1 => wrong.nullifier[31] ^= 1,
+            2 => wrong.depth -= 1,
+            _ => wrong.mode = KeccakMode::Shake256_320,
+        }
+        public.public_values_hash = public_hash(&wrong);
+        assert_ne!(public_hash(&s), public.public_values_hash);
+        assert!(late::verify(&air, &key, public, n25).is_err());
+        assert!(Execution::new(&wrong, &proof).is_err());
+    }
+    let mut bad = proof.clone();
+    bad.stream.push(starkryoshka_leanpcs::E::ZERO);
+    assert!(Execution::new(&s, &bad).is_err());
+    let mut bad = proof;
+    bad.opening.push(0);
+    assert!(Execution::new(&s, &bad).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+fn malformed_trace() -> Result<()> {
+    use starkryoshka_leanpcs::witness::Input;
+    let mut exec = fixture::execution()?;
+    exec.w.paths[0].zeros = 1;
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    exec.w.paths[0].zeros = 0;
+    let id = exec
+        .w
+        .cells
+        .iter()
+        .position(|c| c.input == Some(Input::Public))
+        .ok_or(RvmError::Statement)?;
+    exec.w.cells[id].input = Some(Input::Deferred);
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    exec.w.cells[id].input = Some(Input::Public);
+    let extra = exec
+        .w
+        .cells
+        .iter()
+        .position(|c| c.input == Some(Input::Leaf))
+        .ok_or(RvmError::Statement)?;
+    exec.w.cells[extra].input = Some(Input::Public);
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    exec.w.cells[extra].input = Some(Input::Leaf);
+    exec.w.queries.pop();
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-vectors")]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "build both production late tables in release"
+)]
+fn committed_columns() -> Result<()> {
+    use crate::{
+        air::Native,
+        leanvm::{CANON, NODE, PUBLIC, WIRE, WORK, build::prover::row, tests::relation},
+    };
+    use starkryoshka_field::{Ef, Fp};
+    use starkryoshka_leanpcs::witness::Input;
+    let exec = fixture::execution()?;
+    let air = exec.air();
+    let mut rel = relation(&exec)?;
+    let base = exec.base()?;
+    let one = exec.first(&base, &rel.point)?;
+    let two = exec.second(&base, &rel.point, &one, &rel.bus)?;
+    let read = |r| {
+        [
+            base.columns[0].as_ref(),
+            base.columns[1].as_ref(),
+            &one,
+            &two,
+        ]
+        .map(|t| row(t, r))
+    };
+    let height = one.len() / 64;
+    let find = |op: usize| {
+        base.columns[0][op * height..][..base.rows]
+            .iter()
+            .position(|&v| v == Fp::ONE)
+            .ok_or(RvmError::Statement)
+    };
+    // Mutate the transcript words, individual wiring bits and reduced
+    // claims while holding both lookup commitments constant.
+    let mut r = 0;
+    for cell in exec.w.cells.iter().take_while(|c| c.carries.is_none()) {
+        if matches!(
+            cell.input,
+            Some(Input::Public | Input::Scalar | Input::Claim | Input::Inverse)
+        ) {
+            let mut open = read(r);
+            assert_eq!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+            open[1][0] = Ef::ONE - open[1][0];
+            assert_ne!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        }
+        r += cell.width;
+    }
+    for (op, table, col) in [
+        (CANON, 1, 0),
+        (WORK, 1, 2),
+        (NODE, 1, 24),
+        (PUBLIC, 1, 2),
+        (WIRE, 2, 15),
+        (WIRE, 3, 3),
+    ] {
+        let mut open = read(find(op)?);
+        assert_eq!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        open[table][col] += Ef::ONE;
+        assert_ne!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+    }
+    for i in 0..4 {
+        let open = read(find(PUBLIC)? + i);
+        rel.public[5 + i] += Ef::ONE;
+        assert_ne!(air.evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        rel.public[5 + i] -= Ef::ONE;
+    }
+    Ok(())
+}
+
+fn large_circuit(
+    leaf_byte: u8,
+) -> Result<(
+    gkr::blueprint::Blueprint,
+    gkr::blueprint::Inputs,
+    std::vec::Vec<u64>,
+)> {
+    use gkr::{
+        blueprint::Inputs,
+        edsl::{CircuitBuilder, LeanSphincsParams, verify_lean_sphincs},
+    };
+    use starkryoshka_leanpcs::sponge_block;
+    use std::vec;
+    // The standard leanSPHINCS known-answer vector and its public WOTS+C schedule.
+    let mut vector = include_str!("../../../gkr-keccak/src/edsl/lean_sphincs_160.hex")
+        .lines()
+        .map(|line| {
+            line.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u8::from_str_radix(core::str::from_utf8(b).ok()?, 16).ok())
+                .collect::<Option<std::vec::Vec<_>>>()
+        });
+    let mut public_bytes = vector.next().flatten().ok_or(RvmError::Statement)?;
+    public_bytes.extend((0..40u8).map(|i| i.wrapping_mul(7).wrapping_add(3)));
+    let mut sig = vector.next().flatten().ok_or(RvmError::Statement)?;
+    sig.resize(sig.len().next_multiple_of(8), 0);
+    let words = |b: &[u8]| {
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
+            .collect::<std::vec::Vec<_>>()
+    };
+    let mut inputs = Inputs {
+        words: words(&sig),
+        bits: vec![],
+    };
+    let mut c = CircuitBuilder::new();
+    let key = core::array::from_fn(|_| c.public_word64());
+    let message = core::array::from_fn(|_| c.public_word64());
+    let signature = inputs
+        .words
+        .iter()
+        .map(|_| c.private_word64())
+        .collect::<std::vec::Vec<_>>();
+    let digits = [
+        5, 0, 6, 14, 6, 12, 14, 9, 10, 13, 8, 8, 10, 14, 15, 14, 6, 11, 6, 15, 2, 13, 9, 14, 5, 5,
+        9, 13, 9, 13, 11, 15, 5, 11, 2, 14, 2, 10, 9, 8, 12, 11, 8, 13, 3, 14, 14, 1, 12, 13, 3,
+        11, 12, 3, 12, 11, 14, 7, 10, 8, 7, 14, 15, 0, 5, 13, 8, 13, 13, 13, 15, 7, 10, 8, 6, 11,
+        2, 4, 4, 15, 15, 15, 14, 14, 7, 4, 15, 10, 14, 1, 10, 13, 5, 13, 13, 3, 9, 13, 14, 7, 8, 3,
+        8, 12, 13, 8, 12, 8, 10, 4, 5, 8, 8, 12, 7, 6, 7, 14, 7, 6,
+    ];
+    verify_lean_sphincs(
+        &mut c,
+        LeanSphincsParams::STANDARD,
+        key,
+        message,
+        &signature,
+        &digits,
+    );
+    let mode = KeccakMode::Keccak256;
+    let expected = c.public_digest();
+    for _ in 0..7 {
+        let leaf = c.private_digest();
+        let siblings = core::array::from_fn::<_, 64, _>(|_| c.private_digest());
+        let bits = core::array::from_fn::<_, 64, _>(|_| c.private_bit());
+        inputs.words.extend([u64::from_le_bytes([leaf_byte; 8]); 4]);
+        inputs.words.extend([0; 64 * 4]);
+        inputs.bits.extend([false; 64]);
+        let root = c.merkle_root(mode, leaf, &siblings, &bits);
+        c.assert_eq_digest(root, expected);
+    }
+    let count = c.public_word64();
+    let frontier = core::array::from_fn::<_, 64, _>(|_| c.private_digest());
+    inputs.words.extend([0; 64 * 4]);
+    let root = c.merkle_frontier_root(mode, &frontier, count);
+    let claimed = c.public_digest();
+    c.assert_eq_digest(root, claimed);
+    let mut path = [0; 64];
+    let mut empty = path;
+    path[..32].fill(leaf_byte);
+    for _ in 0..64 {
+        let next = sponge_block(&path, 1);
+        path[..32].copy_from_slice(&next[..32]);
+        let next = sponge_block(&empty, 1);
+        empty[..32].copy_from_slice(&next[..32]);
+        empty[32..].copy_from_slice(&next[..32]);
+    }
+    public_bytes.extend(&path[..32]);
+    public_bytes.extend(0u64.to_le_bytes());
+    public_bytes.extend(&empty[..32]);
+    let public = words(&public_bytes);
+    let bp = c.compile().map_err(|_| RvmError::Statement)?;
+    Ok((bp, inputs, public))
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "materialize two complete N25 programs in release"
+)]
+fn indexed_blueprint_n25() -> Result<()> {
+    check_indexed::<false>()
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "materialize two complete N25 programs in release"
+)]
+fn indexed_blueprint_n25_rate4() -> Result<()> {
+    check_indexed::<true>()
+}
+
+fn check_indexed<const LIGHT: bool>() -> Result<()> {
+    let (bp, inputs, public) = large_circuit(0)?;
+    let (_, other_inputs, other_public) = large_circuit(1)?;
+    assert_ne!(inputs.words, other_inputs.words);
+    assert_ne!(public, other_public);
+    assert_eq!(
+        (bp.permutations(), bp.batch_size(), bp.committed_n()),
+        (1432, 2048, 19)
+    );
+    let key = bp
+        .preprocess::<Poseidon2<LIGHT>>()
+        .map_err(|_| RvmError::Statement)?;
+    let mut proof = key
+        .prove_succinct(&inputs, &public)
+        .map_err(|_| RvmError::Relation)?;
+    let exec = BlueprintExecution::<LIGHT>::new(key.vk(), &public, &proof)?;
+    assert_eq!(exec.air().0, Poseidon2::<LIGHT>::PROFILE.into());
+    assert_eq!(exec.pvh, blueprint_hash(&public));
+    let mut wrong = public.clone();
+    wrong[0] ^= 1;
+    let wrong_hash = blueprint_hash(&wrong);
+    assert_ne!(exec.pvh, wrong_hash);
+    assert!(matches!(
+        BlueprintExecution::<LIGHT>::new(key.vk(), &wrong, &proof),
+        Err(RvmError::Relation)
+    ));
+    proof.proof.opening[0] ^= 1;
+    assert!(matches!(
+        BlueprintExecution::<LIGHT>::new(key.vk(), &public, &proof),
+        Err(RvmError::Relation)
+    ));
+    let base = exec.base()?;
+    std::println!(
+        "index n={} rows={} equalities={}",
+        key.vk().index_n(),
+        base.rows,
+        exec.equalities()
+    );
+    assert!(base.rows < crate::leanvm::build::HEIGHT);
+    assert_eq!(key.vk().index_n(), 17);
+    let expected = if LIGHT {
+        (445_517, 108)
+    } else {
+        (399_269, 101)
+    };
+    assert_eq!((base.rows, exec.equalities()), expected);
+    let other_proof = key
+        .prove_succinct(&other_inputs, &other_public)
+        .map_err(|_| RvmError::Relation)?;
+    let other = BlueprintExecution::<LIGHT>::new(key.vk(), &other_public, &other_proof)?;
+    assert_ne!(exec.pvh, other.pvh);
+    let fresh = other.base()?;
+    assert_eq!(base.rows, fresh.rows);
+    assert_eq!(
+        base.columns[0], fresh.columns[0],
+        "fixed table depends on witness, public inputs or masks"
+    );
+    drop(fresh);
+    #[cfg(feature = "test-vectors")]
+    {
+        use crate::{
+            air::Native,
+            leanvm::{build::prover::row, tests::relation},
+        };
+        let mut rel = relation(&exec)?;
+        let one = exec.first(&base, &rel.point)?;
+        let two = exec.second(&base, &rel.point, &one, &rel.bus)?;
+        let height = crate::leanvm::build::HEIGHT;
+        let mut rejected_hash = false;
+        for r in 0..height {
+            let open = [
+                base.columns[0].as_ref(),
+                base.columns[1].as_ref(),
+                &one,
+                &two,
+            ]
+            .map(|t| row(t, r));
+            assert_eq!(
+                exec.air().evaluate(&mut Native, &open, &rel),
+                starkryoshka_field::Ef::ZERO,
+                "row {r}"
+            );
+            if open[0][crate::leanvm::PUBLIC] == starkryoshka_field::Ef::ONE {
+                let expected = rel.public;
+                rel.public[5..].copy_from_slice(
+                    &crate::proof::lanes(&wrong_hash).map(starkryoshka_field::Ef::from_base),
+                );
+                rejected_hash |=
+                    exec.air().evaluate(&mut Native, &open, &rel) != starkryoshka_field::Ef::ZERO;
+                rel.public = expected;
+            }
+        }
+        assert!(rejected_hash);
+    }
+    Ok(())
+}

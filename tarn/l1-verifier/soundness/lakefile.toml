@@ -1,0 +1,26 @@
+name = "beep-vmless-soundness"
+defaultTargets = ["BeepVmless", "BeepVmlessSoundness"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
+[[lean_lib]]
+name = "BeepVmless"
+globs = ["BeepVmless.+"]
+
+[[lean_lib]]
+name = "BeepVmlessSoundness"
+
+[[lean_lib]]
+name = "Beep"
+globs = ["Beep.+"]
+
+[[lean_lib]]
+name = "BeepRvm"
+globs = ["BeepRvm.+"]
+
+[[lean_lib]]
+name = "Recmo"
+globs = ["Recmo.+"]

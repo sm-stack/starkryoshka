@@ -1,0 +1,832 @@
+{
+  "TARN_REV": "7dfdba89cf34b5ce9296c695442741264a1a5208",
+  "foundry": {
+    "evm_version": "osaka",
+    "optimizer": true,
+    "optimizer_runs": 200,
+    "solc": "0.8.28",
+    "via_ir": true
+  },
+  "qualification": {
+    "bridge_n22": {
+      "leanvm": {
+        "cells": 21584,
+        "rows": 36132
+      },
+      "sp1": {
+        "cells": 27296,
+        "rows": 48686
+      },
+      "zisk": {
+        "cells": 21088,
+        "rows": 39076
+      }
+    },
+    "cold_osaka": {
+      "leanvm": {
+        "calldata": 39172,
+        "execution": null,
+        "intrinsic": 644140,
+        "proof": 38976,
+        "receipt": null
+      },
+      "counter": {
+        "calldata": 39172,
+        "execution": 3941045,
+        "intrinsic": 643600,
+        "proof": 38976,
+        "receipt": 4584645
+      },
+      "production": {
+        "calldata": 38788,
+        "execution": 3941856,
+        "intrinsic": 637084,
+        "proof": 38592,
+        "receipt": 4578940
+      },
+      "sp1": {
+        "calldata": 39172,
+        "execution": 3929143,
+        "intrinsic": 644344,
+        "proof": 38976,
+        "receipt": 4573487
+      },
+      "zisk": {
+        "calldata": 39268,
+        "execution": 3933046,
+        "intrinsic": 645688,
+        "proof": 39072,
+        "receipt": 4578734
+      }
+    },
+    "fixed_n19": {
+      "base_leaf_tag": "0x4c45414600000002",
+      "image": [
+        12373207478520600421,
+        1781777138079407456,
+        1068165175526358873,
+        15279166033530694417
+      ],
+      "rows": 8192,
+      "used_rows": 8114
+    },
+    "interactive_bits": {
+      "leanvm": {
+        "Stage B n17": 129.696426618,
+        "bridge n22": 133.89549133,
+        "fixed circuit n19": 131.088369103,
+        "leanVM AIR n25 including bytecode opening": 134.947005009,
+        "shrink n20": 134.245821581,
+        "wrapper": 129.107171051
+      },
+      "sp1": {
+        "SP1 AIR n26": 134.003948727,
+        "Stage B n17": 129.696426618,
+        "bridge n22": 133.89549133,
+        "fixed circuit n19": 131.088369103,
+        "shrink n20": 134.245821581,
+        "wrapper": 129.084117028
+      },
+      "zisk": {
+        "Stage B n17": 129.696426618,
+        "ZisK AIR n22": 135.228060208,
+        "bridge n22": 133.89549133,
+        "fixed circuit n19": 131.088369103,
+        "shrink n20": 134.245821581,
+        "wrapper": 129.111636673
+      }
+    },
+    "m4_pro_8_workers": {
+      "MallocLargeCache": 0,
+      "leanvm_totals": "Sum of wall and CPU times for guest preparation plus n26, bridge plus n20, and n19 plus n17. Peak RSS is the maximum across these three processes.",
+      "fixture_nonces": {
+        "base_t1_t2": {
+          "leanvm": {
+            "guest": [
+              23987,
+              14531,
+              87619,
+              87611
+            ],
+            "guest_second": [
+              36141,
+              332799,
+              137362,
+              187018
+            ],
+            "n17": [
+              1748125,
+              1202237
+            ],
+            "n19": [
+              27072833,
+              162490
+            ],
+            "n20": [
+              46961697,
+              13617459,
+              698842
+            ],
+            "n22": [
+              452180,
+              180884,
+              213519,
+              744878
+            ],
+            "n26": [
+              [
+                73576,
+                67872,
+                90212,
+                12151,
+                2354
+              ],
+              [
+                152384,
+                14477,
+                28559,
+                77096,
+                31782
+              ]
+            ]
+          },
+          "Counter": {
+            "n17": [
+              4076096,
+              2126982
+            ],
+            "n19": [
+              4051379,
+              2429196
+            ]
+          },
+          "Production": {
+            "n17": [
+              508646,
+              1561535
+            ],
+            "n19": [
+              12134676,
+              3869134
+            ],
+            "n20": [
+              8081208,
+              2045089,
+              1151872
+            ],
+            "n22": [
+              28062,
+              112708,
+              361724,
+              126146
+            ]
+          },
+          "SP1": {
+            "n17": [
+              948054,
+              603672
+            ],
+            "n19": [
+              8426300,
+              2408702
+            ],
+            "n20": [
+              33611108,
+              2809458,
+              296758
+            ],
+            "n22": [
+              462056,
+              201773,
+              192371,
+              154083
+            ],
+            "n26": [
+              [
+                39969,
+                57912,
+                2,
+                2299,
+                304769
+              ],
+              [
+                70292,
+                18116,
+                117143,
+                48835,
+                63072
+              ]
+            ]
+          },
+          "ZisK": {
+            "bridge.n22": [
+              316712,
+              344766,
+              82397,
+              32605
+            ],
+            "n17": [
+              4072808,
+              430109
+            ],
+            "n19": [
+              16258786,
+              490363
+            ],
+            "n20": [
+              3927043,
+              5474010,
+              876584
+            ],
+            "n22": [
+              [
+                9468,
+                71667,
+                38669,
+                10267
+              ],
+              [
+                23115,
+                83239,
+                118541,
+                68413
+              ]
+            ]
+          }
+        },
+        "t3": {
+          "leanvm": {
+            "guest": [
+              23987,
+              14531,
+              87619,
+              87611
+            ],
+            "guest_second": [
+              36141,
+              332799,
+              137362,
+              187018
+            ],
+            "n17": [
+              2295573,
+              2312804
+            ],
+            "n19": [
+              17614576,
+              1112915
+            ],
+            "n20": [
+              1649450,
+              297112,
+              29388
+            ],
+            "n22": [
+              14015,
+              100591,
+              124560,
+              202411
+            ],
+            "n26": [
+              [
+                1405,
+                16477,
+                8104,
+                15125,
+                197930
+              ],
+              [
+                55275,
+                27282,
+                39137,
+                12182,
+                693
+              ]
+            ]
+          },
+          "Counter": {
+            "n17": [
+              3787095,
+              264049
+            ],
+            "n19": [
+              24172274,
+              1214329
+            ]
+          },
+          "Production": {
+            "n17": [
+              436170,
+              1766729
+            ],
+            "n19": [
+              8708143,
+              1967991
+            ],
+            "n20": [
+              112581,
+              323677,
+              47916
+            ],
+            "n22": [
+              57682,
+              482021,
+              305095,
+              222331
+            ]
+          },
+          "SP1": {
+            "n17": [
+              7838506,
+              1437769
+            ],
+            "n19": [
+              522465,
+              8168608
+            ],
+            "n20": [
+              632252,
+              63342,
+              73706
+            ],
+            "n22": [
+              293114,
+              206257,
+              53520,
+              113869
+            ],
+            "n26": [
+              [
+                5671,
+                156665,
+                114354,
+                10814,
+                18430
+              ],
+              [
+                50869,
+                18801,
+                171787,
+                65532,
+                58355
+              ]
+            ]
+          },
+          "ZisK": {
+            "bridge.n22": [
+              402319,
+              85940,
+              194711,
+              20323
+            ],
+            "n17": [
+              999350,
+              2043215
+            ],
+            "n19": [
+              7445449,
+              162839
+            ],
+            "n20": [
+              2181813,
+              309988,
+              3553
+            ],
+            "n22": [
+              [
+                34893,
+                57654,
+                39877,
+                187732
+              ],
+              [
+                12293,
+                12726,
+                163466,
+                141158
+              ]
+            ]
+          }
+        }
+      },
+      "guard_gib": 3.5,
+      "notes": "One run each on a shared machine. Stage times include verification. SP1 registration and leanVM guest opening and further preparation are separate. Nonces are the accepted values in wire order.",
+      "runs": {
+        "base": {
+          "leanvm": {
+            "cpu_seconds": 1055.234083,
+            "maxrss_bytes": 2869411840,
+            "seconds_by_stage": {
+              "guest": 43.645478,
+              "n17": 5.97117,
+              "n19": 22.651313,
+              "n20": 25.442307,
+              "n22": 6.255196,
+              "n26": 89.280832,
+              "prep": 8.100441
+            },
+            "total_seconds": 201.836752
+          },
+          "SP1 shared-fixed": {
+            "cpu_seconds": 985.678268,
+            "maxrss_bytes": 2808397824,
+            "seconds_by_stage": {
+              "n17": 6.442028,
+              "n19": 23.807541,
+              "n20": 25.610384,
+              "n22": 7.864969,
+              "n26": 109.323442,
+              "registration": 9.191923
+            },
+            "total_seconds": 182.595146
+          },
+          "SP1 strict": {
+            "cpu_seconds": 1026.662911,
+            "maxrss_bytes": 2800205824,
+            "seconds_by_stage": {
+              "n17": 7.318138,
+              "n19": 26.254959,
+              "n20": 25.577514,
+              "n22": 7.097322,
+              "n26": 105.483771,
+              "registration": 8.826063
+            },
+            "total_seconds": 181.081346
+          },
+          "ZisK": {
+            "cpu_seconds": 401.160709,
+            "maxrss_bytes": 656949248,
+            "seconds_by_stage": {
+              "bridge.n22": 7.562821,
+              "n17": 7.701078,
+              "n19": 25.974925,
+              "n20": 22.434659,
+              "n22": 5.222139
+            },
+            "total_seconds": 69.907205
+          }
+        },
+        "t1": {
+          "leanvm": {
+            "cpu_seconds": 820.348259,
+            "maxrss_bytes": 3004645376,
+            "seconds_by_stage": {
+              "guest": 5.885029,
+              "n17": 6.188543,
+              "n19": 24.159123,
+              "n20": 28.514712,
+              "n22": 6.610638,
+              "n26": 65.687357,
+              "prep": 7.896408
+            },
+            "total_seconds": 145.454316
+          },
+          "SP1 shared-fixed": {
+            "cpu_seconds": 738.942212,
+            "maxrss_bytes": 2942664704,
+            "seconds_by_stage": {
+              "n17": 6.033624,
+              "n19": 23.281635,
+              "n20": 23.967959,
+              "n22": 6.490416,
+              "n26": 58.707141,
+              "registration": 7.406573
+            },
+            "total_seconds": 126.222906
+          },
+          "SP1 strict": {
+            "cpu_seconds": 789.553407,
+            "maxrss_bytes": 2959032320,
+            "seconds_by_stage": {
+              "n17": 6.075047,
+              "n19": 23.048725,
+              "n20": 23.833581,
+              "n22": 6.70693,
+              "n26": 67.992945,
+              "registration": 7.709004
+            },
+            "total_seconds": 135.845746
+          },
+          "ZisK": {
+            "cpu_seconds": 355.151781,
+            "maxrss_bytes": 699219968,
+            "seconds_by_stage": {
+              "bridge.n22": 6.424344,
+              "n17": 6.150543,
+              "n19": 23.320564,
+              "n20": 19.928088,
+              "n22": 3.149235
+            },
+            "total_seconds": 59.933733
+          }
+        },
+        "t2": {
+          "leanvm": {
+            "cpu_seconds": 849.482559,
+            "maxrss_bytes": 3025649664,
+            "seconds_by_stage": {
+              "guest": 7.134095,
+              "n17": 4.821685,
+              "n19": 21.075891,
+              "n20": 24.356002,
+              "n22": 5.626747,
+              "n26": 64.821078,
+              "prep": 9.940611
+            },
+            "total_seconds": 138.259385
+          },
+          "SP1 shared-fixed": {
+            "cpu_seconds": 764.866954,
+            "maxrss_bytes": 2960293888,
+            "seconds_by_stage": {
+              "n17": 6.774572,
+              "n19": 27.538271,
+              "n20": 27.297318,
+              "n22": 7.468895,
+              "n26": 71.1597,
+              "registration": 9.385089
+            },
+            "total_seconds": 150.017702
+          },
+          "SP1 strict": {
+            "cpu_seconds": 796.11603,
+            "maxrss_bytes": 2958671872,
+            "seconds_by_stage": {
+              "n17": 8.072893,
+              "n19": 29.298673,
+              "n20": 29.979319,
+              "n22": 7.137596,
+              "n26": 78.755137,
+              "registration": 8.283263
+            },
+            "total_seconds": 162.082845
+          },
+          "ZisK": {
+            "cpu_seconds": 357.045738,
+            "maxrss_bytes": 698613760,
+            "seconds_by_stage": {
+              "bridge.n22": 7.566224,
+              "n17": 5.974427,
+              "n19": 25.629408,
+              "n20": 23.880997,
+              "n22": 3.648937
+            },
+            "total_seconds": 67.676608
+          }
+        },
+        "t3": {
+          "leanvm": {
+            "cpu_seconds": 671.388079,
+            "maxrss_bytes": 2983772160,
+            "seconds_by_stage": {
+              "guest": 5.999035,
+              "n17": 5.918498,
+              "n19": 24.63802,
+              "n20": 13.80452,
+              "n22": 5.467912,
+              "n26": 60.173737,
+              "prep": 5.738613
+            },
+            "total_seconds": 122.061944
+          },
+          "SP1 shared-fixed": {
+            "cpu_seconds": 617.989192,
+            "maxrss_bytes": 2970337280,
+            "seconds_by_stage": {
+              "n17": 5.878931,
+              "n19": 23.329189,
+              "n20": 14.310035,
+              "n22": 5.318928,
+              "n26": 49.29681,
+              "registration": 4.298737
+            },
+            "total_seconds": 102.756502
+          },
+          "SP1 strict": {
+            "cpu_seconds": 648.444834,
+            "maxrss_bytes": 2955378688,
+            "seconds_by_stage": {
+              "n17": 4.980834,
+              "n19": 21.005483,
+              "n20": 12.877492,
+              "n22": 5.014299,
+              "n26": 56.13899,
+              "registration": 4.62466
+            },
+            "total_seconds": 105.098416
+          },
+          "ZisK": {
+            "cpu_seconds": 306.398165,
+            "maxrss_bytes": 696877056,
+            "seconds_by_stage": {
+              "bridge.n22": 4.796551,
+              "n17": 5.192261,
+              "n19": 21.504128,
+              "n20": 12.445279,
+              "n22": 2.532415
+            },
+            "total_seconds": 47.194609
+          }
+        }
+      },
+      "samples_per_variant": 1,
+      "variants": {
+        "base": "7a663523f6de972eca30eb136edd2e02b0ce19e1",
+        "t1": "e57867db6a882abd81e5acf31acbf2fdf0e5e05a",
+        "t2": "1fe6813a15cbb594a39cd067068c45f5df4635c7",
+        "t3": "this freeze"
+      }
+    },
+    "max_wire_bytes": 39424,
+    "sha256": {
+      "crates/leanvm-verifier/fixtures/leanvm.opening": "58c57811746993b0f75327d595f8ff3d861cf146504bc167bec7d38d40e7c102",
+      "crates/leanvm-verifier/fixtures/leanvm_second.opening": "070cc9a64b8fb780e27731f29856086eedeff9988a5b5707ecfc56fee66a30a0",
+      "crates/rvm/fixtures/adapter_n22.bin": "db0eb4810fbad8fd946012acc877e1e0edc794ea69fc087b34e3d11f17787b69",
+      "crates/rvm/fixtures/core_n19.bin": "0ba2f0b2953c8551064f23d3de31765273d5ae067229592684a9e1eb8a8bd61c",
+      "crates/rvm/fixtures/core_n19.statement": "9fecdd90a31acb079a8c0e3aeb8a373082bdda1a6c99fcf23646579adace29f1",
+      "crates/rvm/fixtures/shrink_n20.bin": "a2045bb428483496c2830d9e568ef8b902d288a109b235848f22a82a1638a395",
+      "crates/rvm/fixtures/shrink_n20.program": "911c38370728ae8cc78ca67f9f2092111b35572e0431836d051750fdd44707b6",
+      "crates/rvm/fixtures/shrink_n20.statement": "3b40ac92c8c452e2aaf9d54d50c056195df8db5055d35fd95b2a2c7fbf905821",
+      "crates/sp1-verifier/fixtures/sp1.bin": "f8959a3e1e431396776791d9fa7261cf296d5c83061f31d9cb5ca81afb21c573",
+      "crates/sp1-verifier/fixtures/sp1.json": "c1753964e50baf7a0c7ea1b5ef7005f37d7b0e20d9e915a35887c6093ad0794e",
+      "crates/sp1-verifier/fixtures/sp1.n19": "1b3b260f17f061d0dc65e1a1c363a0a7d406d27a3d0ff37f7094236bdb691ccc",
+      "crates/sp1-verifier/fixtures/sp1.n20": "4b855aed4a77ba040aacf13deb9dca89ce683e2e6464aedfa48179dfab3332ad",
+      "crates/sp1-verifier/fixtures/sp1.n22": "70a920ceb9760987c416c932e5230c388ff9b9979ce07db351aa59c1e92d14aa",
+      "crates/sp1-verifier/fixtures/sp1.n26": "72f75bc1fcbe23493d3659df31e8234ce3c04372f7afda58485e1805116d8056",
+      "crates/stage-b-core-pcs/fixtures/leanvm.json": "fc5f66db3214bd90129fdb646e7eca14063eb39e344f88909677c11b168f5a8b",
+      "crates/stage-b-core-pcs/fixtures/leanvm.key": "da815f3d496bf8e8b1fed1af1f3de244e6c5f7e147a74b1a9c1f8c992c6cab32",
+      "crates/stage-b-core-pcs/fixtures/leanvm.n20": "45bb2078bb3af6a6e0a61598d43213e5d30a06d5aac6e38bee49fa0e0302e125",
+      "crates/stage-b-core-pcs/fixtures/leanvm.n22": "eb20515de21302b27b41bf7703b53230192c67f516f70660696541c5d01dd2d8",
+      "crates/stage-b-core-pcs/fixtures/leanvm.n25": "b53e62c823875349e5245f0b0d327df20c97ca0c1906328a02fd1b02c4e4edfa",
+      "crates/stage-b-core-pcs/fixtures/leanvm.statement": "2d10253f97a19c2d05ce2771e37ac772540691c5eca3205bfa93db6381939ec4",
+      "crates/stage-b-core-pcs/fixtures/counter.statement": "6d42c32c1e0e89dd5093ddc694607006c13e68fff21f32c9bbdb49988e76f6b8",
+      "crates/stage-b-core-pcs/fixtures/production.statement": "9fecdd90a31acb079a8c0e3aeb8a373082bdda1a6c99fcf23646579adace29f1",
+      "crates/stage-b-core-pcs/fixtures/registry.json": "89eec00f3982b6bcd9fd0ddce665b704586ee99c31834fd8076de62601b9bdfa",
+      "crates/stage-b-core-pcs/fixtures/vmless/leanvm.bin": "03ed1d77338daaaf1f5a21917c90c4d1815654f934e3660a3e12041752cc139d",
+      "crates/stage-b-core-pcs/fixtures/vmless/counter.bin": "8bb54a9dc8af76123fcb4870340e80a3c1c00d8c0555c57536bb3d45eac10614",
+      "crates/stage-b-core-pcs/fixtures/vmless/production.bin": "020f8088e7dbd9c3462005ac1daa9b5d39e5dcb014e203d2946d744521f7c8e3",
+      "crates/zisk-verifier/fixtures/zisk.bin": "bc21093558908b732039d48e2ff81c3873a265fc59ee2cbc9fe0537ae7ed67b4",
+      "crates/zisk-verifier/fixtures/zisk.bridge.n22": "f577c73c76d4f270a0fe018bc36be35cfb77d3b567366a1e6d558fde9415ebbe",
+      "crates/zisk-verifier/fixtures/zisk.json": "ef3ea9e4f67215a2a61257ac12c27b42c9ef2d68eee7da15d24ed430e4f8830e",
+      "crates/zisk-verifier/fixtures/zisk.n19": "e5d60e3ebcddc6c9c38b35d5ae01bd2e17560405109a865c4c938a63317dee6a",
+      "crates/zisk-verifier/fixtures/zisk.n20": "1e73c8e995f180ea62583c8dfcad5f31b82aeefedf27182c6dd2722e58c5c1ce",
+      "crates/zisk-verifier/fixtures/zisk.n22": "a87f767b1ce53b3c188ec0b439820636f2b7820cc03edffb1d6b5d1858b61fb3",
+      "tarn/stage-b-vmless/soundness/BeepVmless/Budget.lean": "7018627d610c9ddbcae27cfd45b25810a0429979fbe13e4fabea6f4da53c49ad",
+      "tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean": "ece4446aa09495ecf9b117c876f63d4cd8807067967d1955bad5f8e5876a2147",
+      "tarn/stage-b-vmless/soundness/BeepVmless/Schedules.lean": "04c1678f05e9d904a2127f417ed423f7a14e47a3b187328493e2460d716f55ac",
+      "tarn/stage-b-vmless/soundness/BeepVmlessSoundness.lean": "8bf0ef6dfb7c2a0042df2c323dcfefbe42b412a02a27cb58dce85637c6a8596d"
+    },
+    "whir": {
+      "air_n25": {
+        "explicit_m": 15,
+        "log_inv_rate": 3,
+        "queries": [
+          88,
+          52,
+          36,
+          28
+        ],
+        "work": [
+          16,
+          16,
+          16,
+          16
+        ]
+      },
+      "air_n26": {
+        "explicit_m": 15,
+        "log_inv_rate": 2,
+        "queries": [
+          128,
+          62,
+          41,
+          31,
+          25
+        ],
+        "work": [
+          16,
+          16,
+          16,
+          16,
+          16
+        ]
+      },
+      "bridge_n22": {
+        "explicit_m": 17,
+        "log_inv_rate": 4,
+        "queries": [
+          60,
+          40,
+          30,
+          24
+        ],
+        "work": [
+          18,
+          18,
+          18,
+          18
+        ]
+      },
+      "shrink_n20": {
+        "explicit_m": 6,
+        "log_inv_rate": 8,
+        "queries": [
+          30,
+          24,
+          21
+        ],
+        "work": [
+          20,
+          18,
+          16
+        ]
+      },
+      "zisk_n22": {
+        "explicit_m": 24,
+        "log_inv_rate": 2,
+        "queries": [
+          128,
+          62,
+          41,
+          31
+        ],
+        "work": [
+          16,
+          16,
+          16,
+          16
+        ]
+      }
+    }
+  },
+  "runtimes": {
+    "Dispatch": {
+      "keccak256": "98a1e8f9cc58d93d5547123ac2f8a55327ab0a18c7872b950386f0e9e1fa4c88",
+      "sha256": "0af015accce16c545ba23bcda2112f3da9c40a975af4974e78ddc87fb5a151c2",
+      "size": 205
+    },
+    "StageBVmless/StageBVmless": {
+      "address": "510fb39d0bdfe67b29fea931502697bd530886b6",
+      "keccak256": "af8db6dcafd04112501fb63d89961cf18059e5abc023b367adbcccf99bd03691",
+      "sha256": "4d177c509ca89a702edacef74b0868001584b3d5083ae985d03b93d3b02cdf97",
+      "size": 23204
+    },
+    "StageBVmless/sat_0": {
+      "address": "8058041d291fae2afb6fc82bb14325a99d9b8c1f",
+      "keccak256": "8d2d92269bda0c342b0d247f4c4934f9510c211d5a5f72b119ec3357a3e9d829",
+      "sha256": "c28251cc469fd8cef45e6821eea9525fe93701ee29618b4fba0e8bf70fd65d4e",
+      "size": 22536
+    },
+    "VmlessOpening/VmlessOpening": {
+      "address": "a90dfa7a9289722c243c6367a9b1559627196cca",
+      "keccak256": "686c8644674403ef0c2935395607a1d4dcb06633e7dfabd569923852384b2f3b",
+      "sha256": "c0239e07bf3e5a62617dbdd7a8d3de7e16a72e8e1b865c3437b567faf9c27cb9",
+      "size": 13225
+    },
+    "VmlessOpening/sat_0": {
+      "address": "75ee9460a58b0a5c7b6096643726b62a366354f2",
+      "keccak256": "19e5a1fb9a09084ab9f93da90fc24eac4ca8c3010ec51ef65fa1226f92909953",
+      "sha256": "2c19d20ecc1a11d1c9ef4f5006d3b3ee96221e8b28ff4226e36e1301d363fe4e",
+      "size": 9585
+    }
+  },
+  "solc": {
+    "compilationTarget": {
+      "contracts/Dispatch.sol": "Dispatch"
+    },
+    "evmVersion": "prague",
+    "libraries": {},
+    "metadata": {
+      "bytecodeHash": "ipfs"
+    },
+    "optimizer": {
+      "enabled": true,
+      "runs": 200
+    },
+    "remappings": [],
+    "version": "0.8.28+commit.7893614a",
+    "viaIR": true
+  },
+  "sources_sha256": {
+    "Tarn.toml": "dc3c05f1fdd1f79ffb2dc20543376e73270663c3fc4c7393aa12444d00e5ad18",
+    "contracts/Dispatch.sol": "f2a68c19d1e9ad3d79502ebff9879446e60dea53a56dbb61bfc1f111d17f9234",
+    "foundry.toml": "f423f88e15a7a0c9449fe927abeee3a8962fcbcfbc8d1a4bfcee3fcfe9f9f4ea",
+    "opening/Tarn.toml": "ddfdc82b6bcf82265fb5b8f508472a01bd90c334c4781ad216c8be269c87a604",
+    "opening/src/Field.lean": "0c92c595057256d4c32861e2280720ff66f241a24a6035e029dee65590a3ce6f",
+    "opening/src/Final.lean": "76bb50aa6dbb1ac81e7ab6cd4945ed748beee426ef6c99270867753f7b57be4e",
+    "opening/src/Front.lean": "35398c66f7d790cfa325c306a71f5ebe71f4924c3561494bc9f3572fe5b0ae18",
+    "opening/src/Functional.lean": "57554ebdce2d7edcf701ffdf6cc9489d6352e56b6c16e887cdbf9d724e6356b5",
+    "opening/src/Main.lean": "90176d32f01a656f365c0b3c7484c8855b3eb192c951446a05b6090adbb48467",
+    "opening/src/Opening.lean": "2bbe75e0be723744c0544b7f9a5e2759f3fe942d4d537b783405bbb3bdeb563f",
+    "opening/src/Queries.lean": "81ee9672118d502b23401b96030fd87f0b3fab0d3119c7de96431291037b51e8",
+    "opening/src/Verify.lean": "6def4e8f2a96a04f5b317e89595c78e37acf0f1b13240dc579a6eadd910996d3",
+    "src/Air.lean": "53be0e749b48a7dc6eaa4d306876044ee6f4894783c270f616063807497c45e9",
+    "src/Field.lean": "0c92c595057256d4c32861e2280720ff66f241a24a6035e029dee65590a3ce6f",
+    "src/Fixed.lean": "846b546cb2de5204b97081ebdd91838bd6bbc2ee52e786677fb93bd252d47b06",
+    "src/Front.lean": "35398c66f7d790cfa325c306a71f5ebe71f4924c3561494bc9f3572fe5b0ae18",
+    "src/Inner.lean": "b38b6ac022fcf06a1a58c8d7721c2b7366e0909e0b517c40c6e4e52f0103b2bf",
+    "src/Main.lean": "90176d32f01a656f365c0b3c7484c8855b3eb192c951446a05b6090adbb48467",
+    "src/Value.lean": "f3de4833aebec29e8853e593108925085c89ca0e1a1bc235d796bc29b314b487",
+    "src/Verify.lean": "232c4063cb73b85d03874b6556c40db59e90b71716f9893ebb9c39aaf831f749"
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "starkryoshka-whir"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+alloc = ["starkryoshka-merkle/alloc", "starkryoshka-field/alloc"]
+std = ["alloc", "starkryoshka-field/std", "starkryoshka-merkle/std", "starkryoshka-transcript/std"]
+prover = ["std", "starkryoshka-field/prover", "dep:getrandom", "dep:rayon", "starkryoshka-merkle/prover", "starkryoshka-transcript/prover"]
+
+[dependencies]
+getrandom = { version = "0.3", optional = true }
+rayon = { version = "1.12", optional = true }
+starkryoshka-field.workspace = true
+starkryoshka-merkle.workspace = true
+starkryoshka-transcript.workspace = true
+
+[lints]
+workspace = true

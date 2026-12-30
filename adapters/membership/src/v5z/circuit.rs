@@ -1,0 +1,121 @@
+// Adapted from leanEthereum/leanPCS 67e63be3. MIT OR Apache-2.0.
+//! The membership circuit on v5z's half domain (upstream `docs/membership.md`): the
+//! [`crate::circuit::Circuit`] relabelled, its idle rows and random rows made **padding rows**.
+//!
+//! **Labels** ([`crate::half::label`]): cell `c` is position `c >> 1` of the column `ũ` or `ṽ`
+//! ([`crate::half::column`]) over `T'`; row `r`'s cells `X, Y, C, V` are `ũ(y), ṽ(y), ṽ(y + 1), ũ(y + 1)`,
+//! `y = point(2r) ∈ R'`. A `ũ`-position `y` is labelled `y`, a `ṽ`-position `y + γ`, `γ = β_{m-1}`.
+//!
+//! **Padding rows**: every row from the circuit's `used_rows` on (the circuit's idle rows and its 16 random rows):
+//! its four cells fixed points of the wiring ([`crate::half::padded_sigma`]), `X, C, Y` uniform and `V = Y + C + X C`
+//! (the gate holds), drawn independently per proof. They make the revealed values uniform
+//! (upstream `docs/membership.md`); the masked layouts do not need them.
+//!
+//! **Pins**: the eight anchors' `V` cells ([`pinned_cell`]), `ũ`-positions at `point(2k + 1)`.
+
+use std::sync::OnceLock;
+
+use crate::K;
+
+use crate::circuit::{Circuit, PUBLIC_ROWS, pinned_cell};
+use crate::domain::{beta_ext, point};
+use crate::half;
+
+/// A circuit as v5z sees it: its size, the rows its gates use, and its wiring with every row from `used_rows` on a
+/// padding row (four fixed points).
+#[derive(Clone, Debug)]
+pub struct HalfCircuit {
+    pub log_rows: usize,
+    /// The rows the gates use (the anchors included); the rest are padding rows.
+    pub used_rows: usize,
+    /// Each cell's successor on its cycle, the padding rows' cells fixed points.
+    pub sigma: Vec<u32>,
+}
+
+impl HalfCircuit {
+    /// `circuit` with its rows from `used_rows` on made padding rows.
+    pub fn of(circuit: &Circuit) -> Self {
+        Self {
+            log_rows: circuit.log_rows,
+            used_rows: circuit.used_rows,
+            sigma: half::padded_sigma(circuit),
+        }
+    }
+
+    /// The cells, `n = 2^(log_rows + 2)`.
+    pub fn cells(&self) -> usize {
+        4 << self.log_rows
+    }
+
+    /// The padding rows: `used_rows .. 2^log_rows`.
+    pub fn padding_rows(&self) -> std::ops::Range<usize> {
+        self.used_rows..1 << self.log_rows
+    }
+}
+
+/// `1 + γ` for `n'` positions (`γ = β_{m-1} = point(n')`): the copy slot's `ṽ`-cell at `y` sits at `y + 1`, labelled
+/// `y + 1 + γ`.
+pub(crate) fn gamma1(np: usize) -> K {
+    point(np) + K::ONE
+}
+
+/// The pole condition on v5's wiring (upstream `docs/membership.md`): `B ≡ 0` (the errors' part of `Σ_{T'} h`)
+/// forces every gate and pin error to zero, by the peeling lemma ([`crate::half::peel`]). `Index::new`
+/// asserts it, so no circuit that fails it is indexed.
+pub fn pole_condition_holds(sigma: &[u32]) -> bool {
+    half::peel(sigma).complete()
+}
+
+/// The pins' points `p_k = label(pinned_cell(k)) = point(2k + 1)` and their Lagrange weights `λ_k = 1 / Π_{j ≠ k}
+/// (p_k + p_j)`: the interpolant of values `v_k` is `v(x) = Z_{P'}(x) Σ_k v_k λ_k / (x + p_k)`. The points do not
+/// depend on the size (`label_index(4k + 3) = 2k + 1` below `n'`).
+pub fn pins() -> &'static ([K; PUBLIC_ROWS], [K; PUBLIC_ROWS]) {
+    static PINS: OnceLock<([K; PUBLIC_ROWS], [K; PUBLIC_ROWS])> = OnceLock::new();
+    PINS.get_or_init(|| {
+        let p: [K; PUBLIC_ROWS] = std::array::from_fn(|k| point(half::label_index(pinned_cell(k), 1 << 20)));
+        let lambda = std::array::from_fn(|k| {
+            (0..PUBLIC_ROWS)
+                .filter(|&j| j != k)
+                .fold(K::ONE, |acc, j| acc * (p[k] + p[j]))
+                .inv()
+        });
+        (p, lambda)
+    })
+}
+
+/// `τ` with `Z_{R'} = Σ_{k ≤ h−1} τ_k w_k` vanishing on `R' = span(β_1 .. β_{h−1})`, `h = m − 1` (`τ_{h−1} = 1`,
+/// degree `n'/2`): one equation `Σ_{k ≤ j} τ_k β_{j−k} = 0` a basis vector `β_j`, as `w_k(β_j) = β_{j−k}`. Its linear
+/// coefficient `τ_0 = Z_{R'}(1)` is the gate's weight on `R'` (`Z_{R'+1} = Z_{R'}(y + 1) = Z_{R'}(y) + τ_0`).
+pub fn rows_vanishing(h: usize) -> Vec<K> {
+    let beta = beta_ext();
+    // Unknowns τ_0 .. τ_{h-2}; equation j (1 ≤ j ≤ h − 1): Σ_{k<h-1, k≤j} τ_k β_{j-k} = β_{j-(h-1)} if j ≥ h − 1.
+    let unknowns = h - 1;
+    let mut rows: Vec<Vec<K>> = (1..h)
+        .map(|j| {
+            let mut row: Vec<K> = (0..unknowns)
+                .map(|k| if k <= j { beta[j - k] } else { K::ZERO })
+                .collect();
+            row.push(if j + 1 >= h { beta[j + 1 - h] } else { K::ZERO });
+            row
+        })
+        .collect();
+    for col in 0..unknowns {
+        let Some(pivot) = (col..unknowns).find(|&r| rows[r][col] != K::ZERO) else {
+            unreachable!("Cantor basis is independent")
+        };
+        rows.swap(col, pivot);
+        let inverse = rows[col][col].inv();
+        rows[col].iter_mut().for_each(|x| *x = *x * inverse);
+        for r in 0..unknowns {
+            let factor = rows[r][col];
+            if r != col && factor != K::ZERO {
+                let pivot_row = rows[col].clone();
+                rows[r]
+                    .iter_mut()
+                    .zip(&pivot_row)
+                    .for_each(|(x, &p)| *x = *x + factor * p);
+            }
+        }
+    }
+    (0..unknowns).map(|k| rows[k][unknowns]).chain([K::ONE]).collect()
+}

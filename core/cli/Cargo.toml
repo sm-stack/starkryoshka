@@ -1,0 +1,19 @@
+[package]
+name = "starkryoshka-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "starkryoshka"
+path = "src/main.rs"
+
+[dependencies]
+hex = "0.4"
+starkryoshka-rvm.workspace = true
+serde_json = "1"
+starkryoshka-adapter-common.workspace = true
+starkryoshka-l1-verifier = { path = "../l1-verifier" }
+
+[lints]
+workspace = true
