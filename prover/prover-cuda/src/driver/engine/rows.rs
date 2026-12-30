@@ -1,4 +1,5 @@
 use super::*;
+use crate::pool::reclaiming;
 use crate::rows::{BLOCK, Base, Inputs, Key, Plan};
 use cudarc::driver::{CudaEvent, DriverError};
 use starkryoshka_rvm::RvmError;
@@ -115,17 +116,15 @@ impl Provider {
         let partial = 27 * (pairs / BLOCK);
         let reserve = words + folded + weights + partial + 27 + 3 * p.constants.len();
         s.synchronize()?;
-        let mut free = gpu.memory()?.0;
-        if reserve * 8 + (512 << 20) > free {
-            gpu.trim()?;
-            free = gpu.memory()?.0;
-        }
-        if words < folded / 2 || reserve * 8 + (512 << 20) > free {
+        let need = reserve * 8 + (512 << 20);
+        let fits = || Ok((need <= gpu.memory()?.0).then_some(()));
+        if words < folded / 2 || reclaiming(fits, || gpu.trim())?.is_none() {
             eprintln!(
-                "CUDA rows declined: slots={} scratch={} reserve={} free={free}",
+                "CUDA rows declined: slots={} scratch={} reserve={} free={}",
                 p.slots,
                 p.scratch_words() * 8,
-                reserve * 8
+                reserve * 8,
+                gpu.memory()?.0
             );
             return Ok(None);
         }

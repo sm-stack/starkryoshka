@@ -256,8 +256,10 @@ pub fn run() -> Result<()> {
 }
 
 fn pinned(s: &CudaStream, n: usize) -> Result<cudarc::driver::PinnedHostSlice<u64>> {
-    // SAFETY: The caller initializes every word by D2H and synchronizes the
-    // stream before host reads or writes. On the default stream cudarc 0.19.10
-    // does not record the pinned slice event. Timed copies wait on the end event.
+    // SAFETY: The caller initializes every word before the host reads it. The
+    // link benchmark does so by D2H, the upload ring by zeroing. Cudarc 0.19.10
+    // does not record the slice's own event with a single stream or for a plain
+    // `&[u64]` view, so callers never rely on it. The benchmark synchronizes
+    // the stream or waits on the end event. The ring waits on `Staging::done`.
     Ok(unsafe { s.context().alloc_pinned_with_flags(n, 0)? })
 }

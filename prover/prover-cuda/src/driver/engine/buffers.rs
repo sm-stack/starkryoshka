@@ -1,5 +1,6 @@
 //! Exact-size leases. A buffer returns only after its last owner drops it.
-//! Cudarc's per-buffer events order reuse across lanes.
+//! Cudarc's per-buffer events order reuse across lanes. [`Gpu::alloc`] records
+//! the first one, so even an untouched lease can move to another stream.
 use super::*;
 use crate::pool::Idle;
 use cudarc::driver::{CudaEvent, CudaViewMut, PinnedHostSlice};
@@ -32,6 +33,7 @@ struct Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         // Freeing the buffer must not race with a copy on an error path.
+        // `copy` drains the stream itself if it cannot record this event.
         let _ = self.done.synchronize();
     }
 }
@@ -131,7 +133,12 @@ impl Gpu {
                 .for_each(|(dst, src)| dst.copy_from_slice(src));
             let start = i * CHUNK;
             let sent = s.memcpy_htod(&*host, &mut dst.slice_mut(start..start + src.len()));
-            slot.done.record(s)?;
+            if let Err(e) = slot.done.record(s) {
+                // The event still names an older copy. Wait for this one
+                // before the ring frees its buffers.
+                let _ = s.synchronize();
+                return Err(e.into());
+            }
             sent?;
         }
         let staging = self.pool.staging.lock();

@@ -43,8 +43,9 @@ Times include verification and host work. Public spectra initialization
 is shown separately. Proofs
 are generated in memory and compared to embedded fixtures. Every stage
 consumes the freshly generated predecessor. leanVM also regenerates the
-guest opening and key. Its n19 core has no checked-in reference, so it
-is checked by `CheckedCore` and labeled `verified`. The five final proofs
+guest opening and key. Its n19 core has no checked-in reference, so the
+cold pass checks it by `CheckedCore` and labels it `verified`. Later passes
+must reproduce the cold bytes. The five final proofs
 must match the pinned bytes and pass the same `vmless::verify` used by
 the standalone verifier under the registered public inputs.
 
@@ -66,9 +67,9 @@ the cold and warm serial passes, it starts N complete warm wraps at once (at
 most 8). Each wrap has its own lane: two CUDA streams, a BEEP arena and row
 scratch, or 768 MiB in total. Lanes share spectra, fixed commitments,
 twiddles, compiled plans, kernels and the buffer pool. Every stage of every
-wrap must match the same bytes as a serial wrap. leanVM n19 is compared to
-its serial bytes. The lookups, row sessions and declined operations of the N
-wraps must add up to N times those of the serial warm pass.
+wrap must match the same bytes as a serial wrap. The lookups, row sessions
+and declined operations of the N wraps must add up to N times those of the
+serial warm pass.
 
 A stage waits for its peak device memory before it starts. The estimates
 are constants in `cuda_prove.rs`, and the budget is the memory available
@@ -113,7 +114,7 @@ exact-size device pool holds up to 4 GiB of idle buffers and releases them
 under memory pressure. Leases return after the last owner drops them. The
 driver's own pool keeps freed blocks mapped instead of returning them to the
 OS at every synchronize. A failed allocation trims both pools and retries
-once.
+for as long as a trim finds leases to release.
 Within that limit, the bridge retains two 512 MiB code buffers and two
 quaternary node buffers. A 512 MiB n26 input uses a separate lease class.
 `metrics.bridge_pool` counts hits and misses for these four leases and

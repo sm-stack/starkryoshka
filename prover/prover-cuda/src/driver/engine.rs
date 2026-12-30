@@ -2,6 +2,11 @@
 //! tables, compiled programs and the buffer pool, and own everything a proof
 //! writes in place. Immutable commitments own their buffers and outlive the
 //! launch that built them. A registration tree can serve every lane.
+//!
+//! Cudarc keeps a single read event per buffer, so a read on one stream hides
+//! an earlier read on another. A buffer that several lanes read must not be
+//! written, recycled or freed until each of them has read back its results.
+//! Shared buffers are immutable, and proofs hold them until they finish.
 use super::*;
 use starkryoshka_beep::{self as beep, accelerator as encoding};
 use starkryoshka_transcript::{

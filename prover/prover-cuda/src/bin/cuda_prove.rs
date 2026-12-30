@@ -20,7 +20,8 @@ use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
 use std::{
     process::ExitCode,
-    sync::{Arc, Barrier, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
+    thread,
     time::Instant,
 };
 
@@ -171,12 +172,13 @@ struct Warm {
     keys: OnceLock<([u8; 32], PublicInputs, Key, Key)>,
     guest: OnceLock<opening::Guest>,
     fixed: OnceLock<Fixed>,
-    // Serial n19 bytes for the route without a checked-in reference.
+    // First n19 bytes of the route without a checked-in reference.
     core: OnceLock<Vec<u8>>,
 }
 impl Warm {
     /// Reuse the registered commitment for an identical table, and share its
-    /// allocation so the prover's own comparison is a pointer check.
+    /// allocation so the prover's own comparison is a pointer check. The rest
+    /// of the key is constant for ZisK and SP1. `binary` derives it again.
     fn fixed(
         &self,
         table: &mut Arc<Vec<Fp>>,
@@ -269,11 +271,15 @@ impl Run<'_> {
             "sp1" => "n26",
             _ => return Err(USAGE.into()),
         };
-        let mut expected = self.route.proofs[i];
-        if expected.is_none() {
-            let serial = self.warm.core.get_or_init(|| bytes.to_vec());
-            expected = self.budget.map(|_| serial.as_slice());
-        }
+        let warm = self.warm;
+        let first_pass = || {
+            let core = warm.core.get();
+            if core.is_none() {
+                warm.core.get_or_init(|| bytes.to_vec());
+            }
+            core.map(Vec::as_slice)
+        };
+        let expected = self.route.proofs[i].or_else(first_pass);
         self.record(
             [first, "bridge n22", "n20", "n19", "n17"][i],
             Some(bytes),
@@ -409,7 +415,7 @@ impl Run<'_> {
         air: impl late::Air + Sync,
         pvh: [u8; 32],
         exec: P,
-        registered: impl FnOnce(&P, late::Commitment) -> late::Key,
+        registered: impl Fn(&P, late::Commitment) -> late::Key,
         reference: Option<&[u8]>,
     ) -> Result<()> {
         let timer = phase("prep");
@@ -418,7 +424,8 @@ impl Run<'_> {
             let fixed = late::FixedCommitment::new(&air, table.clone())?;
             Ok((registered(&exec, fixed.commitment()), fixed))
         })?;
-        let key = fixed.key;
+        // The guest root and IV come from this execution, not the first one.
+        let key = registered(&exec, fixed.commitment.commitment());
         let public = PublicInputs {
             zkvm_id: air.zkvm_id(),
             program_vkey: key.vk(&air)?,
@@ -621,6 +628,31 @@ fn counters<'a>(metrics: impl Iterator<Item = &'a Value>) -> (Vec<String>, u64, 
     total
 }
 
+/// Run `f` on `n` threads that start together. If one cannot be created, the
+/// others exit without running `f`. A thread that panics returns `None`.
+fn together<T: Send>(
+    n: usize,
+    builder: impl Fn(usize) -> std::io::Result<thread::Builder>,
+    f: impl Fn(usize) -> T + Sync,
+) -> std::io::Result<Vec<Option<T>>> {
+    // Empty until every thread exists or one has failed.
+    let (gate, decided) = (Mutex::new(None), Condvar::new());
+    let start = || {
+        let go = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let go = decided.wait_while(go, |go| go.is_none());
+        *go.unwrap_or_else(PoisonError::into_inner) == Some(true)
+    };
+    thread::scope(|scope| {
+        let (start, f) = (&start, &f);
+        let spawn = |i| builder(i)?.spawn_scoped(scope, move || start().then(|| f(i)));
+        let workers: std::io::Result<Vec<_>> = (0..n).map(spawn).collect();
+        *gate.lock().unwrap_or_else(PoisonError::into_inner) = Some(workers.is_ok());
+        decided.notify_all();
+        let join = |w: thread::ScopedJoinHandle<'_, _>| w.join().ok().flatten();
+        Ok(workers?.into_iter().map(join).collect())
+    })
+}
+
 /// Prove `options.concurrent` complete warm wraps at once, one per lane,
 /// within `memory` bytes. Every stage of every wrap is compared to the same
 /// bytes as a serial wrap.
@@ -633,12 +665,10 @@ fn concurrent(
 ) -> Result<Value> {
     let n = options.concurrent;
     let budget = Budget::new(memory);
-    let line = Barrier::new(n);
     metrics::take(1.);
     let clock = Instant::now();
     let wrap = |lane| -> std::result::Result<(f64, Vec<Value>), String> {
         let mut rows = Vec::new();
-        line.wait();
         let start = Instant::now();
         Run {
             route,
@@ -654,18 +684,14 @@ fn concurrent(
         .map_err(|e| format!("lane {lane}: {e}"))?;
         Ok((ms(start), rows))
     };
-    let results: Vec<_> = std::thread::scope(|scope| {
-        let wrap = &wrap;
-        let workers: Vec<_> = (0..n).map(|i| scope.spawn(move || wrap(i))).collect();
-        let join = |w: std::thread::ScopedJoinHandle<'_, _>| w.join();
-        workers.into_iter().map(join).collect()
-    });
+    let results = together(n, |_| Ok(thread::Builder::new()), wrap)
+        .map_err(|e| format!("could not start {n} wraps: {e}"))?;
     let wall = ms(clock);
     let metrics = metrics::take(wall);
     let mut latency = Vec::new();
     let mut stages = std::collections::BTreeMap::<String, f64>::new();
     for result in results {
-        let (elapsed, rows) = result.map_err(|_| "concurrent wrap panicked")??;
+        let (elapsed, rows) = result.ok_or("concurrent wrap panicked")??;
         latency.push(elapsed);
         for row in rows {
             let name = row["stage"].as_str().ok_or("stage")?.to_owned();
@@ -951,6 +977,24 @@ fn concurrent_counters_ignore_completion_order() {
     let (names, declined, sessions) = counters(serial.iter());
     assert_eq!((declined, sessions), (1, 2));
     assert_eq!(names, counters(std::iter::once(&shared)).0);
+}
+
+#[test]
+fn a_failed_spawn_releases_the_waiting_threads() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let runs = AtomicUsize::new(0);
+    let two_threads = |i| match i {
+        2 => Err(std::io::Error::other("no thread")),
+        _ => Ok(thread::Builder::new()),
+    };
+    assert!(together(4, two_threads, |_| runs.fetch_add(1, Relaxed)).is_err());
+    assert_eq!(runs.into_inner(), 0);
+    let odd = |i| {
+        assert!(i % 2 == 1, "expected panic");
+        i
+    };
+    let results = together(4, |_| Ok(thread::Builder::new()), odd);
+    assert_eq!(results.unwrap(), [None, Some(1), None, Some(3)]);
 }
 
 #[test]
