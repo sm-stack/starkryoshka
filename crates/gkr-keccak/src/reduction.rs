@@ -54,6 +54,7 @@ pub(crate) trait Channel {
     fn packed(&self) -> &[u64] {
         &[]
     }
+    #[cfg(feature = "prover")]
     fn table(&self) -> &[[u64; 32]] {
         &[]
     }
@@ -77,8 +78,6 @@ impl Channel for Reader<'_> {
         Ok(*v)
     }
 }
-#[cfg(feature = "prover")]
-type InitialFold<'a, const N: usize> = ([E; 3], &'a dyn Fn(E, &mut Vec<[E; N]>));
 pub(super) struct Game<'a, C, S> {
     pub(super) io: &'a mut C,
     pub(super) sponge: S,
@@ -143,7 +142,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         n: usize,
         cubic: bool,
         [rows, scratch]: [&mut Vec<[E; N]>; 2],
-        #[cfg(feature = "prover")] mut initial: Option<InitialFold<'_, N>>,
+        #[cfg(feature = "prover")] mut initial: Option<&mut dyn kernels::BitRounds<N>>,
         evaluate: impl Fn(&[E; N], bool) -> E + Sync,
     ) -> Result<(Vec<E>, E, [E; N])> {
         let t = E::new(2, 0, 0);
@@ -164,9 +163,9 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             #[cfg(feature = "prover")]
             let first = point.is_empty();
             #[cfg(feature = "prover")]
-            let mut sums = initial.map_or_else(
+            let mut sums = initial.as_deref_mut().map_or_else(
                 || kernels::sums(rows, cubic, |v| evaluate(v, first)),
-                |(s, _)| s,
+                |layer| layer.sums(&point),
             );
             // Reader has no rows. Its exchange reads the supplied messages
             // from the proof and ignores these empty-sum placeholders.
@@ -230,8 +229,12 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             claim = a + r * claim + (r * r + r) * (q + (r + t) * slope);
             #[cfg(feature = "prover")]
             {
-                if let Some((_, fold)) = initial.take() {
-                    fold(r, rows);
+                if initial.is_some() {
+                    if point.len() == 6
+                        && let Some(layer) = initial.take()
+                    {
+                        layer.finish(&point, rows);
+                    }
                 } else {
                     kernels::fold(rows, scratch, r, first);
                 }
@@ -356,7 +359,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 }
             }
             #[cfg(feature = "prover")]
-            let packed = (!self.io.intermediate(r).is_empty()).then(|| {
+            let mut packed = (!self.io.intermediate(r).is_empty()).then(|| {
                 let weights = if r == 23 {
                     z.iter()
                         .map(|&e| from_fn(|i| mul(current.lanes[i], e)))
@@ -371,15 +374,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                     extra_rows: if r == 23 { extra } else { usize::MAX },
                     states: self.io.intermediate(r).to_vec(),
                     batch: kernels::kernel(&current.point[6..]),
+                    planes: Vec::new(),
                     weights,
                 }
             });
-            #[cfg(feature = "prover")]
-            let fold = |r, rows: &mut Vec<[E; 10]>| {
-                if let Some(ref layer) = packed {
-                    layer.fold(r, rows);
-                }
-            };
             let base = 10 * r;
             self.ledger.pending = current.delta;
             let (u, end, row) = self.sumcheck_rows(
@@ -388,7 +386,9 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 true,
                 [&mut rows, &mut scratch],
                 #[cfg(feature = "prover")]
-                packed.as_ref().map(|c| (c.sums(), &fold as _)),
+                packed
+                    .as_mut()
+                    .map(|c| c as &mut dyn kernels::BitRounds<10>),
                 #[cfg(feature = "prover")]
                 kernels::chi,
                 #[cfg(not(feature = "prover"))]
@@ -814,28 +814,35 @@ fn shared<H: HashSuite, C: Channel>(
     let out = eq_kernel(&game.draw(if extra == 0 { 2 } else { 5 }));
     let mut lanes = [E::ZERO; 32];
     lanes[26..30].copy_from_slice(&out[..4]);
-    let mut digest = E::ZERO;
-    if !game.io.table().is_empty() {
-        for (k, e) in eq_kernel(&point).into_iter().enumerate() {
-            let row = &game.io.table()[k / 64];
-            for l in 26..30 {
-                if row[l] >> (k % 64) & 1 != 0 {
-                    digest += e * lanes[l];
-                }
-            }
-        }
-    }
+    #[cfg(not(feature = "prover"))]
+    let digest = E::ZERO;
     #[cfg(feature = "prover")]
-    if extra > 0 && !game.io.table().is_empty() {
-        for (k, e) in eq_kernel(&point).into_iter().take(extra * 64).enumerate() {
-            let row = &game.io.state(24)[k / 64];
-            for l in 4..25 {
-                if row[l] >> (k % 64) & 1 != 0 {
-                    digest += e * out[l];
+    let digest = if game.io.table().is_empty() {
+        E::ZERO
+    } else {
+        // Contract the 64 bits before expanding the batch functional.
+        // Only the prefix with full outputs contributes lanes 4..25.
+        let bits = kernels::BitLookup::new(&point[..6]);
+        let batch = kernels::kernel(&point[6..]);
+        let states = game.io.state(24);
+        game.io
+            .table()
+            .par_iter()
+            .enumerate()
+            .map(|(j, row)| {
+                let mut v = E::ZERO;
+                for i in 0..4 {
+                    v = xor(v, mul(out[i], bits.eval(row[26 + i])));
                 }
-            }
-        }
-    }
+                if j < extra {
+                    for (word, &w) in states[j][4..].iter().zip(&out[4..]) {
+                        v = xor(v, mul(w, bits.eval(*word)));
+                    }
+                }
+                mul(batch[j], v)
+            })
+            .reduce(|| E::ZERO, xor)
+    };
     let [value] = game.masked(DIGEST, &[digest])?;
     let mut output = Claim {
         point: point.clone(),

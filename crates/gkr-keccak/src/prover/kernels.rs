@@ -58,73 +58,233 @@ pub(crate) fn base(a: E, b: u64) -> E {
     }
 }
 
-// Before the first challenge weights factor as batch[j] * w[z,l].
-// Contract the batch directly on three binary planes per pair of z bits.
-// This avoids materializing and then folding 20,480 extension rows.
+// The low six challenges only fold bits within a word. A table entry
+// evaluates one byte of a multilinear extension (or a shorter prefix).
+pub(crate) struct BitLookup(Vec<[E; 256]>);
+
+impl BitLookup {
+    pub fn new(point: &[E]) -> Self {
+        Self(
+            kernel(point)
+                .chunks(8)
+                .map(|chunk| {
+                    let mut lut = [E::ZERO; 256];
+                    for (i, &x) in chunk.iter().enumerate() {
+                        for j in 0..1 << i {
+                            lut[j + (1 << i)] = xor(lut[j], x);
+                        }
+                    }
+                    lut
+                })
+                .collect(),
+        )
+    }
+
+    #[inline]
+    pub fn eval(&self, mut word: u64) -> E {
+        let mut v = E::ZERO;
+        for table in &self.0 {
+            v = xor(v, table[(word & 255) as usize]);
+            word >>= 8;
+        }
+        v
+    }
+}
+
+pub(crate) trait BitRounds<const N: usize> {
+    fn sums(&mut self, point: &[E]) -> [E; 3];
+    fn finish(&self, point: &[E], rows: &mut Vec<[E; N]>);
+}
+
 pub(crate) struct PackedChi {
     pub extra_rows: usize,
     pub states: Vec<[u64; 25]>,
     pub batch: Vec<E>,
     pub weights: Vec<[E; 25]>,
+    pub planes: Vec<Planes>,
+}
+
+// Batch-weighted chi at both endpoints and its quadratic coefficient.
+// The latter is the product of two differences, even after folding.
+pub(crate) struct Planes {
+    values: [E; 64],
+    quadratic: [E; 32],
+}
+
+impl Planes {
+    fn fold(&mut self, n: usize, r: E) {
+        let rr = mul(r, xor(E::ONE, r));
+        for z in 0..n {
+            let a = self.values[2 * z];
+            let b = self.values[2 * z + 1];
+            self.values[z] = xor(a, xor(mul(r, xor(a, b)), mul(rr, self.quadratic[z])));
+        }
+    }
+}
+
+// Histogram a small pair of binary differences before evaluating the
+// product. This makes the number of field products independent of B.
+fn differences<const D: usize, const SIZE: usize>(
+    states: &[[u64; 25]],
+    batch: &[E],
+    b: usize,
+    c: usize,
+    lut: &BitLookup,
+    out: &mut [E; 32],
+) {
+    const { assert!(D <= 4 && SIZE == 1 << (2 * D)) };
+    let mask = (1 << D) - 1;
+    let mut bins = alloc::vec![[E::ZERO; SIZE]; 32/D];
+    for (s, &e) in states.iter().zip(batch) {
+        let mut x = s[b] ^ (s[b] >> D);
+        let mut y = s[c] ^ (s[c] >> D);
+        for row in &mut bins {
+            let k = usize::from(((x & mask) | ((y & mask) << D)).to_le_bytes()[0]);
+            row[k] = xor(row[k], e);
+            x >>= 2 * D;
+            y >>= 2 * D;
+        }
+    }
+    for (i, row) in bins.iter().enumerate() {
+        let mut sum = E::ZERO;
+        // First contract the low D bits, then the high D bits.
+        for (j, chunk) in row.chunks_exact(1 << D).enumerate().skip(1) {
+            let mut inner = E::ZERO;
+            for (k, &v) in chunk.iter().enumerate().skip(1) {
+                inner = xor(inner, mul(lut.0[0][k], v));
+            }
+            sum = xor(sum, mul(lut.0[0][j], inner));
+        }
+        out[i] = sum;
+    }
 }
 
 impl PackedChi {
-    pub fn sums(&self) -> [E; 3] {
-        let add = |a: [E; 3], b: [E; 3]| from_fn(|i| xor(a[i], b[i]));
-        (0..32 * 25)
-            .into_par_iter()
-            .with_min_len(16)
-            .map(|k| {
-                let (z, i) = (2 * (k / 25), k % 25);
-                let mut planes = [E::ZERO; 3];
-                for (state, &factor) in self.states.iter().zip(&self.batch).take(if i < 4 {
-                    usize::MAX
+    fn initial(&self, i: usize) -> Planes {
+        let mut p = Planes {
+            values: [E::ZERO; 64],
+            quadratic: [E::ZERO; 32],
+        };
+        let (b, c) = (shift(i, 1), shift(i, 2));
+        let count = if i < 4 {
+            self.states.len()
+        } else {
+            self.extra_rows.min(self.states.len())
+        };
+        // Each nibble supplies four chi outputs and two coefficients.
+        // Bucket their common batch factor once, then marginalize each bit.
+        let mut bins = alloc::vec![[E::ZERO; 64]; 16];
+        for (s, &e) in self.states.iter().zip(&self.batch).take(count) {
+            let mut out = s[i] ^ (!s[b] & s[c]);
+            let mut q = (s[b] ^ (s[b] >> 1)) & (s[c] ^ (s[c] >> 1));
+            for row in &mut bins {
+                let k =
+                    usize::from(((out & 15) | ((q & 1) << 4) | ((q & 4) << 3)).to_le_bytes()[0]);
+                row[k] = xor(row[k], e);
+                out >>= 4;
+                q >>= 4;
+            }
+        }
+        for (j, row) in bins.iter_mut().enumerate() {
+            for bit in (0..6).rev() {
+                let (lo, hi) = row[..2 << bit].split_at_mut(1 << bit);
+                let mut sum = E::ZERO;
+                for (a, &b) in lo.iter_mut().zip(hi.iter()) {
+                    sum = xor(sum, b);
+                    *a = xor(*a, b);
+                }
+                if bit < 4 {
+                    p.values[4 * j + bit] = sum;
                 } else {
-                    self.extra_rows
-                }) {
-                    let (b, c) = (!state[shift(i, 1)] >> z, state[shift(i, 2)] >> z);
-                    let out = (state[i] >> z) ^ (b & c);
-                    let quadratic = (b ^ (b >> 1)) & (c ^ (c >> 1));
-                    for (v, bit) in planes.iter_mut().zip([out, out >> 1, quadratic]) {
-                        let mask = 0u64.wrapping_sub(bit & 1);
-                        *v = xor(*v, scalar(factor.limbs().map(|a| a & mask)));
+                    p.quadratic[2 * j + bit - 4] = sum;
+                }
+            }
+        }
+        p
+    }
+}
+
+impl BitRounds<10> for PackedChi {
+    fn sums(&mut self, point: &[E]) -> [E; 3] {
+        let d = 1 << point.len();
+        let n = 64 / d;
+        if let Some(&r) = point.last() {
+            for z in 0..n {
+                let a = self.weights[2 * z];
+                let b = self.weights[2 * z + 1];
+                self.weights[z] = from_fn(|i| xor(a[i], mul(r, xor(a[i], b[i]))));
+            }
+            let lut = BitLookup::new(point);
+            self.planes.par_iter_mut().enumerate().for_each(|(i, p)| {
+                p.fold(n, r);
+                let (b, c) = (shift(i, 1), shift(i, 2));
+                let count = if i < 4 {
+                    self.states.len()
+                } else {
+                    self.extra_rows.min(self.states.len())
+                };
+                let states = &self.states[..count];
+                let q = &mut p.quadratic;
+                match d {
+                    2 => differences::<2, 16>(states, &self.batch, b, c, &lut, q),
+                    4 => differences::<4, 256>(states, &self.batch, b, c, &lut, q),
+                    _ => {
+                        q.fill(E::ZERO);
+                        let mask = (1u64 << d) - 1;
+                        for (s, &e) in states.iter().zip(&self.batch) {
+                            let x = s[b] ^ (s[b] >> d);
+                            let y = s[c] ^ (s[c] >> d);
+                            for (z, v) in q[..n / 2].iter_mut().enumerate() {
+                                let off = 2 * d * z;
+                                let a = lut.eval((x >> off) & mask);
+                                let b = lut.eval((y >> off) & mask);
+                                *v = xor(*v, mul(e, mul(a, b)));
+                            }
+                        }
                     }
                 }
-                // chi(X) = chi(0) + X * (chi(0)+chi(1)) + X(X+1) * db * dc.
-                let [a, b, c] = planes;
-                let d = xor(a, b);
-                let eval = xor(a, double(xor(d, xor(c, double(c)))));
-                let w = self.weights[z][i];
-                let dw = xor(w, self.weights[z + 1][i]);
+            });
+        } else {
+            self.planes = (0..25).into_par_iter().map(|i| self.initial(i)).collect();
+        }
+        let mut sums = [E::ZERO; 3];
+        for (i, p) in self.planes.iter().enumerate() {
+            for z in 0..n / 2 {
+                let a = p.values[2 * z];
+                let delta = xor(a, p.values[2 * z + 1]);
+                let q = p.quadratic[z];
+                let eval = xor(a, double(xor(delta, xor(q, double(q)))));
+                let w = self.weights[2 * z][i];
+                let dw = xor(w, self.weights[2 * z + 1][i]);
                 let w2 = xor(w, double(dw));
-                [mul(a, w), mul(eval, w2), mul(xor(eval, d), xor(w2, dw))]
-            })
-            .reduce(|| [E::ZERO; 3], add)
+                sums[0] = xor(sums[0], mul(a, w));
+                sums[1] = xor(sums[1], mul(eval, w2));
+                sums[2] = xor(sums[2], mul(xor(eval, delta), xor(w2, dw)));
+            }
+        }
+        sums
     }
 
-    pub fn fold(&self, r: E, rows: &mut Vec<[E; 10]>) {
-        let bits = [E::ZERO, xor(E::ONE, r), r, E::ONE];
-        let weights: Vec<[E; 25]> = self
-            .weights
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[a, b]| from_fn(|l| xor(a[l], mul(r, xor(a[l], b[l])))))
-            .collect();
+    fn finish(&self, point: &[E], rows: &mut Vec<[E; 10]>) {
+        let lut = BitLookup::new(point);
         let count = self.states.len();
-        (0..5 * count * 32)
+        let w: [E; 25] = from_fn(|i| {
+            let a = self.weights[0][i];
+            xor(a, mul(point[5], xor(a, self.weights[1][i])))
+        });
+        (0..5 * count)
             .into_par_iter()
             .with_min_len(64)
             .map(|k| {
-                let (y, j, z) = (k / 32 / count, k / 32 % count, k % 32);
+                let j = k % count;
                 from_fn(|i| {
-                    let l = 5 * y + i % 5;
+                    let l = 5 * (k / count) + i % 5;
                     if i < 5 {
-                        bits[((self.states[j][l] >> (2 * z)) & 3) as usize]
+                        lut.eval(self.states[j][l])
                     } else if l >= 4 && j >= self.extra_rows {
                         E::ZERO
                     } else {
-                        mul(self.batch[j], weights[z][l])
+                        mul(self.batch[j], w[l])
                     }
                 })
             })
@@ -288,4 +448,48 @@ fn products_match_scalar_field() {
             assert_eq!(base(a, k), a * K(k));
         }
     }
+}
+
+#[test]
+fn packed_rounds_match_dense_chi() {
+    use rand_chacha::{
+        ChaCha12Rng,
+        rand_core::{RngCore, SeedableRng},
+    };
+    let mut rng = ChaCha12Rng::from_seed([19; 32]);
+    let states: Vec<_> = (0..8).map(|_| from_fn(|_| rng.next_u64())).collect();
+    let mut field = || E::new(rng.next_u64(), rng.next_u64(), rng.next_u64());
+    let mut layer = PackedChi {
+        states,
+        batch: (0..8).map(|_| field()).collect(),
+        weights: (0..64).map(|_| from_fn(|_| field())).collect(),
+        extra_rows: 3,
+        planes: Vec::new(),
+    };
+    let mut rows: Vec<[E; 10]> = (0..5 * 8 * 64)
+        .map(|k| {
+            let j = k / 64 % 8;
+            let z = k % 64;
+            from_fn(|i| {
+                let l = k / 512 * 5 + i % 5;
+                if i < 5 {
+                    crate::bit(layer.states[j][l], z)
+                } else if l < 4 || j < 3 {
+                    layer.batch[j] * layer.weights[z][l]
+                } else {
+                    E::ZERO
+                }
+            })
+        })
+        .collect();
+    let mut point = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(layer.sums(&point), sums(&rows, true, |row| chi(row, false)));
+        let r = field();
+        point.push(r);
+        fold(&mut rows, &mut Vec::new(), r, false);
+    }
+    let mut packed = Vec::new();
+    layer.finish(&point, &mut packed);
+    assert_eq!(packed, rows);
 }
