@@ -41,20 +41,29 @@ A `bytes32` digest is packed as is, without any byte swap.
 
 ```solidity
 contract Tree is StarkryoshkaApp {
+    uint96 public immutable limit;
     bytes32 public root;
     uint64 public count;
-    // The constructor passes the pinned values to StarkryoshkaApp.
+    // The constructor sets the limit and initial tree, and passes the pins to StarkryoshkaApp.
 
-    function append(uint64 limit, bytes32 newRoot, bytes calldata proof) external {
-        _verifyKeccakPublic(
-            abi.encodePacked(StarkryoshkaPublic.word64(limit), StarkryoshkaPublic.word64(count), root, newRoot),
-            proof
+    function append(bytes32 newRoot, bytes calldata proof) external {
+        bytes memory payload = abi.encodePacked(
+            StarkryoshkaPublic.word64(uint64(limit)), // public_word96, low word first
+            StarkryoshkaPublic.word64(uint64(limit >> 64)),
+            StarkryoshkaPublic.word64(count),
+            root,
+            newRoot
         );
+        _verifyKeccakPublic(payload, proof);
         root = newRoot;
         ++count;
     }
 }
 ```
+
+Take policy values such as `limit` from contract state, not from the caller.
+If several deployments can share the same pins and state, also make
+`block.chainid` and `address(this)` public inputs of the circuit.
 
 `_verifyKeccakWords` accepts raw `uint64` words instead. Rust applications get
 the same digest from `starkryoshka_sdk::blueprint_keccak_hash`. The public hash

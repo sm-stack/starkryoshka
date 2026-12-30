@@ -9,8 +9,10 @@ import {StarkryoshkaPublic} from "../src/StarkryoshkaPublic.sol";
 import {OsakaDeployment, vm} from "./OsakaDeployment.sol";
 
 /// @notice Append-only tree of hidden amounts. Each proof appends the leaf of a checked sum below a
-/// public limit to the current tree, without revealing the sum.
+/// pinned limit to the current tree, without revealing the sum.
+/// @dev The fixture circuit demonstrates a single append transition (upper frontier slot fixed to zero).
 contract DemoKeccakApp is StarkryoshkaApp {
+    uint96 public immutable limit;
     bytes32 public root;
     uint64 public count;
 
@@ -19,14 +21,16 @@ contract DemoKeccakApp is StarkryoshkaApp {
         uint8 zkvmId_,
         uint32 chainIndex_,
         bytes32 programVkey_,
+        uint96 limit_,
         bytes32 root_,
         uint64 count_
     ) StarkryoshkaApp(verifier_, zkvmId_, chainIndex_, programVkey_) {
+        limit = limit_;
         root = root_;
         count = count_;
     }
 
-    function append(uint96 limit, bytes32 newRoot, bytes calldata proof) external {
+    function append(bytes32 newRoot, bytes calldata proof) external {
         bytes memory payload = abi.encodePacked(
             StarkryoshkaPublic.word64(uint64(limit)),
             StarkryoshkaPublic.word64(uint64(limit >> 64)),
@@ -67,7 +71,7 @@ contract StarkryoshkaAppTest is OsakaDeployment {
         // The hidden sum is 2^64 + 2.
         bytes32 leaf = keccak256(abi.encodePacked(StarkryoshkaPublic.word64(2), StarkryoshkaPublic.word64(1)));
         newRoot = boundRoot(leaf, 2);
-        app = deploy(index, vk);
+        app = deploy(index, vk, LIMIT);
     }
 
     function register(string memory name) private returns (uint32 index, bytes32 vk, bytes32 publicValuesHash) {
@@ -81,8 +85,8 @@ contract StarkryoshkaAppTest is OsakaDeployment {
         require(keccak256(statement) == keccak256(abi.encodePacked(LEANVM, key, publicValuesHash)), "statement");
     }
 
-    function deploy(uint32 index, bytes32 vk) private returns (DemoKeccakApp) {
-        return new DemoKeccakApp(IStarkryoshkaVerifier(address(registry)), LEANVM, index, vk, oldRoot, 1);
+    function deploy(uint32 index, bytes32 vk, uint96 limit) private returns (DemoKeccakApp) {
+        return new DemoKeccakApp(IStarkryoshkaVerifier(address(registry)), LEANVM, index, vk, limit, oldRoot, 1);
     }
 
     /// Count-bound root of the depth-two tree in the SDK example, from native EVM hashes only.
@@ -112,13 +116,13 @@ contract StarkryoshkaAppTest is OsakaDeployment {
         bytes memory wrapped = proof;
         bytes32 next = newRoot;
         uint256 start = gasleft();
-        app.append(LIMIT, next, wrapped);
+        app.append(next, wrapped);
         uint256 used = start - gasleft();
         emit log_named_uint("DemoKeccakApp append gas", used);
         require(app.root() == next && app.count() == 2, "state");
 
         // The state has moved, so the same proof cannot be replayed.
-        rejectAppend(LIMIT, next, wrapped);
+        rejectAppend(next, wrapped);
     }
 
     function testWordsVerifyRealProof() public {
@@ -137,11 +141,36 @@ contract StarkryoshkaAppTest is OsakaDeployment {
     }
 
     function testRejectsTamperedPublicInputs() public {
-        rejectAppend(LIMIT + 1, newRoot, proof);
-        rejectAppend(LIMIT ^ (1 << 64), newRoot, proof);
-        rejectAppend(LIMIT, newRoot ^ bytes32(uint256(1)), proof);
-        rejectAppend(LIMIT, oldRoot, proof);
+        rejectAppend(newRoot ^ bytes32(uint256(1)), proof);
+        rejectAppend(oldRoot, proof);
         require(app.root() == oldRoot && app.count() == 1, "state");
+
+        // The proof is bound to both words of the pinned limit.
+        (uint32 index, bytes32 vk) = (app.chainIndex(), app.programVkey());
+        app = deploy(index, vk, LIMIT + 1);
+        rejectAppend(newRoot, proof);
+        app = deploy(index, vk, LIMIT ^ (1 << 64));
+        rejectAppend(newRoot, proof);
+    }
+
+    function testRejectsVerifierWithoutCode() public {
+        address[2] memory targets = [address(0), address(0xE0A)];
+        for (uint256 i; i < targets.length; ++i) {
+            vm.expectRevert(StarkryoshkaApp.InvalidVerifier.selector);
+            new DemoKeccakApp(IStarkryoshkaVerifier(targets[i]), LEANVM, 0, 0, LIMIT, oldRoot, 1);
+        }
+    }
+
+    /// The registry reverts on failure, so only a mocked verifier can return false.
+    function testRejectsFalseVerifierResult() public {
+        vm.mockCall(
+            address(registry), abi.encodeWithSelector(IStarkryoshkaVerifier.verifyFor.selector), abi.encode(false)
+        );
+        vm.expectRevert(StarkryoshkaApp.ProofRejected.selector);
+        app.append(newRoot, proof);
+        vm.clearMockedCalls();
+        require(app.root() == oldRoot && app.count() == 1, "state");
+        app.append(newRoot, proof);
     }
 
     function testRejectsWrongProofs() public {
@@ -149,11 +178,11 @@ contract StarkryoshkaAppTest is OsakaDeployment {
         uint256[4] memory offsets = [uint256(0), 32 + 3840, bad.length - 336, bad.length - 1];
         for (uint256 i; i < offsets.length; ++i) {
             bad[offsets[i]] ^= 0x01;
-            rejectAppend(LIMIT, newRoot, bad);
+            rejectAppend(newRoot, bad);
             bad[offsets[i]] ^= 0x01;
         }
-        rejectAppend(LIMIT, newRoot, hex"");
-        rejectAppend(LIMIT, newRoot, vm.readFileBinary(string.concat(CORE, "vmless/gkr_keccak.bin")));
+        rejectAppend(newRoot, hex"");
+        rejectAppend(newRoot, vm.readFileBinary(string.concat(CORE, "vmless/gkr_keccak.bin")));
     }
 
     /// Same circuit and public words, but the other public hash.
@@ -162,17 +191,17 @@ contract StarkryoshkaAppTest is OsakaDeployment {
         (uint32 index, bytes32 vk, bytes32 poseidonHash) = register("sdk_blueprint");
         require(vk != app.programVkey() && poseidonHash != pvh, "modes must differ");
         require(registry.verifyFor(LEANVM, index, vk, poseidonHash, poseidon), "Poseidon2 fixture");
-        rejectAppend(LIMIT, newRoot, poseidon);
+        rejectAppend(newRoot, poseidon);
 
         // An app pinned to the Poseidon2 program rejects both proofs as well.
-        app = deploy(index, vk);
-        rejectAppend(LIMIT, newRoot, poseidon);
-        rejectAppend(LIMIT, newRoot, proof);
+        app = deploy(index, vk, LIMIT);
+        rejectAppend(newRoot, poseidon);
+        rejectAppend(newRoot, proof);
     }
 
-    function rejectAppend(uint96 limit, bytes32 next, bytes memory wrapped) private {
+    function rejectAppend(bytes32 next, bytes memory wrapped) private {
         vm.expectRevert(IProgramChainRegistry.InvalidProof.selector);
-        app.append(limit, next, wrapped);
+        app.append(next, wrapped);
     }
 }
 
