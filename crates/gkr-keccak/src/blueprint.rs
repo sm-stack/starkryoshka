@@ -21,6 +21,9 @@ pub struct Blueprint {
     pub(super) constraints: Vec<Constraint>,
     pub(super) public_count: usize,
     key: [u8; 40],
+    batch: usize,
+    hashes: usize,
+    pub(super) extra: Vec<usize>,
     // Row-major cell -> native register or literal. Digest lanes are outputs.
     #[cfg(feature = "prover")]
     cells: Vec<Cell>,
@@ -41,29 +44,80 @@ pub(super) enum Constraint {
     ConstPin(usize, u64),
     PublicPin(usize, usize),
     Broadcast(usize),
+    Pack(usize, Vec<[usize; 4]>, u64),
+    Extract(usize, usize, usize),
     Mux(usize),
     Add64(usize),
 }
 impl Blueprint {
     pub(crate) fn compile(ops: Vec<Op>, count: usize) -> Result<Self, BuildError> {
+        if ops
+            .iter()
+            .any(|op| matches!(op, Op::Hash(_, input) if input.len() > 16))
+        {
+            return Err(BuildError::Invalid);
+        }
+        for log in 6..=12 {
+            if let Ok(mut bp) = Self::layout(&ops, count, 1 << log) {
+                bp.ops = ops;
+                return Ok(bp);
+            }
+        }
+        Err(BuildError::Capacity)
+    }
+    /// Number of physical rows, including auxiliary operations and padding.
+    #[must_use]
+    pub fn batch_size(&self) -> usize {
+        self.batch
+    }
+    /// Number of permutations requested by the program.
+    #[must_use]
+    pub fn permutations(&self) -> usize {
+        self.hashes
+    }
+    /// Logarithm of the masked commitment length.
+    #[must_use]
+    pub fn committed_n(&self) -> usize {
+        let log = crate::packed_len(self.batch).ilog2() as usize;
+        log + 4 - usize::from(crate::half_share(log))
+    }
+    pub(crate) fn variables(&self) -> usize {
+        self.batch.ilog2() as usize + 6
+    }
+    pub(crate) fn width(&self) -> usize {
+        if self.batch >= 256 { 30 } else { 32 }
+    }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive opcode placement match"
+    )]
+    fn layout(ops: &[Op], count: usize, batch: usize) -> Result<Self, BuildError> {
         use BuildError::Capacity;
         use Constraint as C;
-        if count > 2048 || ops.len() > 4096 {
+        if count > 32 * batch || ops.len() > 64 * batch {
             return Err(Capacity);
         }
-        let mut cells = vec![Cell::Free; 2048];
+        let mut cells = vec![Cell::Free; 32 * batch];
         let mut positions = vec![None; count];
         let mut constraints = Vec::new();
 
-        let hashes = ops.iter().filter(|op| matches!(op, Op::Hash(..))).count();
+        let raw = ops
+            .iter()
+            .filter(|op| matches!(op, Op::Permute(_, true)))
+            .count();
+        let mut perm = 0;
+        let hashes = ops
+            .iter()
+            .filter(|op| matches!(op, Op::Hash(..) | Op::Permute(..)))
+            .count();
         let muxes = ops.iter().filter(|op| matches!(op, Op::Select(..))).count();
         let mut add = hashes + muxes.div_ceil(6);
-        if add + ops.iter().filter(|op| matches!(op, Op::Add(..))).count() > 64 {
+        if add + ops.iter().filter(|op| matches!(op, Op::Add(..))).count() > batch {
             return Err(Capacity);
         }
-        let (mut hash, mut mux, mut start) = (0, 0, 0);
-        let mut description = b"binary-circuit/v1".to_vec();
-        for op in &ops {
+        let (mut hash, mut mux, mut start) = (raw, 0, 0);
+        let mut description = b"binary-circuit/v2".to_vec();
+        for op in ops {
             let mut write = |index: usize, id: usize| {
                 cells[index] = Cell::Wire(id);
                 if let Some(first) = positions[id] {
@@ -78,6 +132,26 @@ impl Blueprint {
                 Op::Bit => vec![1],
                 Op::Public => vec![2],
                 Op::Constant(_) => vec![3],
+                Op::Permute(ids, full) => {
+                    let slot = if *full { &mut perm } else { &mut hash };
+                    let base = 32 * *slot;
+                    *slot += 1;
+                    for (l, &id) in ids.iter().enumerate() {
+                        write(base + l, id);
+                    }
+                    for l in 0..4 {
+                        write(base + 26 + l, start + l);
+                    }
+                    let mut fields = vec![10, usize::from(*full)];
+                    fields.extend(ids);
+                    fields
+                }
+                Op::Pack(parts, _) => {
+                    let mut fields = vec![11, parts.len()];
+                    fields.extend(parts.iter().flatten());
+                    fields
+                }
+                Op::Extract(id, i) => vec![12, *id, *i],
                 Op::Hash(mode, input) => {
                     let base = 32 * hash;
                     hash += 1;
@@ -128,14 +202,17 @@ impl Blueprint {
             for field in fields {
                 description.extend((field as u64).to_le_bytes());
             }
-            if let Op::Constant(v) = op {
+            if let Op::Constant(v) | Op::Pack(_, v) = op {
                 description.extend(v.to_le_bytes());
             }
             start += op.width();
         }
-        let public_count = finish_layout(&ops, &mut cells, positions, &mut constraints)?;
+        let (public_count, extra) = finish_layout(ops, &mut cells, positions, &mut constraints)?;
         Ok(Self {
-            ops,
+            ops: Vec::new(),
+            batch,
+            hashes,
+            extra,
             #[cfg(feature = "prover")]
             cells,
             constraints,
@@ -164,6 +241,20 @@ impl Blueprint {
                 Op::Bit => 0u64.wrapping_sub(u64::from(bits.next()?)),
                 Op::Public => p.next()?,
                 Op::Constant(value) => value,
+                Op::Permute(ids, _) => {
+                    let mut s = ids.map(|i| v[i]);
+                    for rc in crate::RC {
+                        s = crate::round(&crate::linear(&s), rc);
+                    }
+                    v.extend_from_slice(&s[..op.width()]);
+                    continue;
+                }
+                Op::Pack(ref parts, literal) => {
+                    parts.iter().fold(literal, |x, &[id, src, dst, len]| {
+                        x ^ (((v[id] >> src) & (u64::MAX >> (64 - len))) << dst)
+                    })
+                }
+                Op::Extract(id, i) => 0u64.wrapping_sub((v[id] >> i) & 1),
                 Op::Hash(mode, ref ids) => {
                     let bytes: Vec<_> = ids.iter().flat_map(|&i| v[i].to_le_bytes()).collect();
                     let block = sponge_block(&bytes, mode.suffix());
@@ -267,12 +358,17 @@ fn finish_layout(
     cells: &mut [Cell],
     positions: Vec<Option<usize>>,
     constraints: &mut Vec<Constraint>,
-) -> Result<usize, BuildError> {
+) -> Result<(usize, Vec<usize>), BuildError> {
     use BuildError::Capacity;
     use Constraint as C;
+    let mut extra = Vec::new();
     let mut public_count = 0;
-    let mut free = (0..2048)
-        .filter(|i| !(26..30).contains(&(i % 32)) && matches!(cells[*i], Cell::Free))
+    let mut free = (0..cells.len())
+        .filter(|i| {
+            (cells.len() < 32 * 256 || i % 32 < 30)
+                && !(26..30).contains(&(i % 32))
+                && matches!(cells[*i], Cell::Free)
+        })
         .collect::<Vec<_>>()
         .into_iter();
     let mut pos = Vec::new();
@@ -289,6 +385,16 @@ fn finish_layout(
     let mut start = 0;
     for op in ops {
         match *op {
+            Op::Permute(_, true) => extra.extend_from_slice(&pos[start + 4..start + 25]),
+            Op::Pack(ref parts, literal) => constraints.push(C::Pack(
+                pos[start],
+                parts
+                    .iter()
+                    .map(|&[id, s, d, n]| [pos[id], s, d, n])
+                    .collect(),
+                literal,
+            )),
+            Op::Extract(id, i) => constraints.push(C::Extract(pos[start], pos[id], i)),
             Op::Constant(v) => constraints.push(C::ConstPin(pos[start], v)),
             Op::Bit => constraints.push(C::Broadcast(pos[start])),
             Op::Public => {
@@ -301,5 +407,5 @@ fn finish_layout(
         }
         start += op.width();
     }
-    Ok(public_count)
+    Ok((public_count, extra))
 }

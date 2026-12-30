@@ -38,9 +38,9 @@ def test_rust_dimensions():
     size = int(re.search(r"const SIZE: usize = (\d+);", binding)[1])
     assert 4 * (2*size + 3*2*size) == 1 << 16
     assert "self.draw(8)" in binding
-    assert "self.sumcheck(target + beta * v, 14, false" in binding
+    assert "target + beta * v," in binding
     assert "powers::<5>" in reduction and "powers::<73>" in reduction
-    assert "self.sumcheck(total, 12, false" in reduction
+    assert "packed.ilog2() as usize" in reduction
     ring = (src.parents[1] / "leanvm-verifier" / "src" / "ring_switch.rs").read_text()
     assert "const RING_MAP_WIDTH: usize = 8;" in ring
     assert "challenges: &[E; 2 * RING_MAP_WIDTH]" in ring
@@ -70,8 +70,14 @@ def test_materialized_n25(rate, rows, checks, bits):
 
 
 @pytest.mark.parametrize("suite", [leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE])
-def test_blueprint(suite):
-    terms = gkr.blueprint(suite)
-    assert terms["piop"] == Fraction(1475 - 6 - 72 + 8383 + 2, 1 << 192)
-    assert terms["combined"] == sum(leanpcs.opening_terms(16, suite).values())
+@pytest.mark.parametrize("batch,n", [
+    (64, 16), (128, 17), (256, 17), (512, 18),
+    (1024, 18), (2048, 19), (4096, 20),
+])
+@pytest.mark.parametrize("profile", [track2.N25, track2.N26])
+def test_blueprint(suite, batch, n, profile):
+    terms = gkr.blueprint(suite, profile, batch)
+    assert gkr.blueprint_dimensions(batch)[2] == n
+    assert terms["piop"] == Fraction(sum(gkr.blueprint_terms(batch).values()), 1 << 192)
+    assert terms["combined"] == sum(leanpcs.opening_terms(n, suite).values())
     assert sum(terms.values()) <= Fraction(1, 1 << 129)

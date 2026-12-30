@@ -318,7 +318,11 @@ struct Claim {
     delta: Form,
 }
 impl<C: Channel, S: Duplex> Game<'_, C, S> {
-    fn rounds(&mut self, mut current: Claim) -> Result<Claim> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep prover and verifier in lockstep"
+    )]
+    fn rounds(&mut self, mut current: Claim, extra: usize) -> Result<Claim> {
         let mut rows = Vec::<[E; 10]>::new();
         let mut scratch = Vec::new();
         // After the first round the lane functional is the transpose
@@ -364,6 +368,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                         .collect()
                 };
                 kernels::PackedChi {
+                    extra_rows: if r == 23 { extra } else { usize::MAX },
                     states: self.io.intermediate(r).to_vec(),
                     batch: kernels::kernel(&current.point[6..]),
                     weights,
@@ -393,7 +398,28 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             let y = eq_kernel(&u[n..]);
             let w = weights(&u[..6])?;
             let e = eq_eval(&current.point[6..], &u[6..n])?;
-            let w: [E; 5] = from_fn(|i| e * (0..5).map(|j| y[j] * w[5 * j + i]).sum::<E>());
+            let tail = if r == 23 && extra > 0 {
+                eq_kernel(&current.point[6..])
+                    .into_iter()
+                    .zip(eq_kernel(&u[6..n]))
+                    .take(extra)
+                    .map(|(a, b)| a * b)
+                    .sum()
+            } else {
+                e
+            };
+            let w: [E; 5] = if r == 23 && extra > 0 {
+                from_fn(|i| {
+                    (0..5)
+                        .map(|j| {
+                            let l = 5 * j + i;
+                            y[j] * w[l] * if l < 4 { e } else { tail }
+                        })
+                        .sum::<E>()
+                })
+            } else {
+                from_fn(|i| e * (0..5).map(|j| y[j] * w[5 * j + i]).sum::<E>())
+            };
             let mut delta = Form::default();
             for (i, &a) in w.iter().enumerate() {
                 let (j, k) = (shift(i, 1), shift(i, 2));
@@ -626,6 +652,9 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         })
     }
     fn combine(&mut self, claims: &[Claim; 3]) -> Result<(Vec<E>, [E; 64])> {
+        let log = (claims[0].point.len() - 6).max(6);
+        let stride = 1 << log;
+        let packed = crate::packed_len(stride);
         let scales = powers::<3>(sample(&mut self.sponge));
         let total = claims.iter().zip(scales).map(|(c, x)| c.value * x).sum();
         let z = claims.each_ref().map(|c| eq_kernel(&c.point[..6]));
@@ -644,7 +673,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 .par_iter()
                 .enumerate()
                 .map(|(k, &word)| {
-                    let (j, l) = (k % 64, k / 64);
+                    let (j, l) = (k % stride, k / stride);
                     let mut row = [E::ZERO; 6];
                     let mut bits = word;
                     while bits != 0 {
@@ -666,7 +695,9 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         for (c, x) in claims.iter().zip(scales) {
             self.ledger.pending.add(&c.delta, x);
         }
-        let (p, end, _) = self.sumcheck(total, 12, false, rows, |v| dot(&v[..3], &v[3..]))?;
+        let (p, end, _) = self.sumcheck(total, packed.ilog2() as usize, false, rows, |v| {
+            dot(&v[..3], &v[3..])
+        })?;
         // Keep the rank test on direct field products. A window table
         // indexed by a challenge would introduce value-dependent literals
         // into the recorded graph even when the products are unused.
@@ -676,7 +707,19 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             .iter()
             .flat_map(|&h| lo.iter().map(move |&l| h * l))
             .collect();
-        check(nonzero(p[0]) && full_rank(eq[2048..].iter().step_by(2).copied()))?;
+        check(
+            nonzero(p[0])
+                && full_rank(
+                    eq[if stride >= 256 {
+                        30 * stride
+                    } else {
+                        32 * stride
+                    }..]
+                        .iter()
+                        .step_by(2)
+                        .copied(),
+                ),
+        )?;
         #[cfg(not(feature = "prover"))]
         let slices = [E::ZERO; 64];
         #[cfg(feature = "prover")]
@@ -695,11 +738,11 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             rec.fit_slices(&eq);
         }
         let slices = self.send(slices)?;
-        let lanes = eq_kernel(&p[6..]);
+        let lanes = eq_kernel(&p[log..]);
         let mut value = E::ZERO;
         for (i, c) in claims.iter().enumerate() {
             let b = c.point.len() - 6;
-            let pad: E = p[b..6].iter().map(|&x| E::ONE + x).product();
+            let pad: E = p[b..log].iter().map(|&x| E::ONE + x).product();
             value += scales[i]
                 * pad
                 * eq_eval(&p[..b], &c.point[6..])?
@@ -739,7 +782,8 @@ pub(crate) fn reduce<H: HashSuite>(
         root,
         io,
         sponge,
-        |game| game.wiring(s, n),
+        0,
+        |game, _| game.wiring(s, n),
         &super::binding::triples(),
     )
 }
@@ -752,7 +796,8 @@ fn shared<H: HashSuite, C: Channel>(
     root: H::Root,
     io: &mut C,
     sponge: H::Sponge,
-    wiring: impl FnOnce(&mut Game<'_, C, H::Sponge>) -> Result<Claim>,
+    extra: usize,
+    wiring: impl FnOnce(&mut Game<'_, C, H::Sponge>, &Claim) -> Result<Claim>,
     triples: &[[usize; 3]],
 ) -> Result<PcsClaim<H>> {
     let mut game = Game {
@@ -766,9 +811,9 @@ fn shared<H: HashSuite, C: Channel>(
     };
 
     let point = game.draw(n);
-    let out = eq_kernel(&game.draw(2));
+    let out = eq_kernel(&game.draw(if extra == 0 { 2 } else { 5 }));
     let mut lanes = [E::ZERO; 32];
-    lanes[26..30].copy_from_slice(&out);
+    lanes[26..30].copy_from_slice(&out[..4]);
     let mut digest = E::ZERO;
     if !game.io.table().is_empty() {
         for (k, e) in eq_kernel(&point).into_iter().enumerate() {
@@ -780,23 +825,50 @@ fn shared<H: HashSuite, C: Channel>(
             }
         }
     }
+    #[cfg(feature = "prover")]
+    if extra > 0 && !game.io.table().is_empty() {
+        for (k, e) in eq_kernel(&point).into_iter().take(extra * 64).enumerate() {
+            let row = &game.io.state(24)[k / 64];
+            for l in 4..25 {
+                if row[l] >> (k % 64) & 1 != 0 {
+                    digest += e * out[l];
+                }
+            }
+        }
+    }
     let [value] = game.masked(DIGEST, &[digest])?;
-    let output = Claim {
+    let mut output = Claim {
         point: point.clone(),
         lanes,
         value,
         delta: Form::block(DIGEST, &[E::ONE]),
     };
     lanes.fill(E::ZERO);
-    lanes[..4].copy_from_slice(&out);
-    let input = game.rounds(Claim {
-        point,
-        lanes,
-        value,
-        delta: Form::block(DIGEST, &[E::ONE]),
-    })?;
-    let wiring = wiring(&mut game)?;
+    let width = if extra > 0 { 25 } else { 4 };
+    lanes[..width].copy_from_slice(&out[..width]);
+    if extra > 0 {
+        output.lanes = lanes;
+    }
+    let input = game.rounds(
+        Claim {
+            point,
+            lanes,
+            value,
+            delta: Form::block(DIGEST, &[E::ONE]),
+        },
+        extra,
+    )?;
+    let wiring = wiring(&mut game, &output)?;
+    if extra > 0 {
+        output.lanes.fill(E::ZERO);
+        output.value = E::ZERO;
+        output.delta = Form::default();
+    }
     let (point, value) = game.combine(&[output, input, wiring])?;
+    // Large circuits keep the last product masks above the endpoint block.
+    if n > 12 {
+        game.ledger.offset = 2048;
+    }
     game.products(triples)?;
     game.bind::<H>(root, &point, &value)
 }

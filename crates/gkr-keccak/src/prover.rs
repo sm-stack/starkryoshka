@@ -1,25 +1,12 @@
 //! Bit-packed round traces. These contain private witness data.
 pub(super) mod kernels;
-use super::{GkrKeccakMembership, RC, ROT, Secret, Statement, batch_log, pi, shift};
+use super::{GkrKeccakMembership, RC, Secret, Statement, batch_log, linear, round};
 use alloc::{vec, vec::Vec};
 
 /// Unpadded permutation state in x + 5y order.
 pub type State = [u64; 25];
 
-fn linear(a: &State) -> State {
-    let c: [u64; 5] = core::array::from_fn(|x| (0..5).fold(0, |s, y| s ^ a[5 * y + x]));
-    let mut b = [0; 25];
-    for i in 0..25 {
-        b[pi(i)] = (a[i] ^ c[(i + 4) % 5] ^ c[(i + 1) % 5].rotate_left(1)).rotate_left(ROT[i]);
-    }
-    b
-}
-fn round(b: &State, rc: u64) -> State {
-    let mut out = core::array::from_fn(|i| b[i] ^ (!b[shift(i, 1)] & b[shift(i, 2)]));
-    out[0] ^= rc;
-    out
-}
-/// A power-of-two batch with 4 to 64 independent instances.
+/// A power-of-two batch with 4 to 4096 independent instances.
 pub struct KeccakBatch {
     pub(crate) states: Vec<Vec<State>>,
     pub(crate) intermediates: Vec<Vec<State>>,
@@ -29,7 +16,7 @@ impl KeccakBatch {
     /// Trace arbitrary Keccak-f inputs. Reject unsupported batch sizes.
     #[must_use]
     pub fn trace(inputs: Vec<State>) -> Option<Self> {
-        if !(4..=64).contains(&inputs.len()) || !inputs.len().is_power_of_two() {
+        if !(4..=4096).contains(&inputs.len()) || !inputs.len().is_power_of_two() {
             return None;
         }
         let mut states = vec![inputs];
@@ -94,7 +81,7 @@ impl KeccakBatch {
 
 use super::{
     E, Proof,
-    binding::{SIZE, triples},
+    binding::triples,
     reduction::{Channel, reduce},
 };
 use rand_chacha::{
@@ -179,24 +166,35 @@ fn construct<H: HashSuite>(
     reduce: impl FnOnce(H::Root, &mut Writer<'_>) -> Result<starkryoshka_leanpcs::PcsClaim<H>, PcsError>,
 ) -> Result<Proof<H>, PcsError> {
     let mut rng = ChaCha12Rng::from_seed(seed);
-    let mut packed: Vec<_> = (0..4096).map(|_| rng.next_u64()).collect();
+    let stride = batch.table.len().max(64);
+    let len = crate::packed_len(stride);
+    let half = crate::half_share(len.ilog2() as usize);
+    let size = len / if half { 8 } else { 2 };
+    let width = if stride >= 256 { 30 } else { width };
+    let mut packed: Vec<_> = (0..len).map(|_| rng.next_u64()).collect();
     for (j, row) in batch.table.iter().enumerate() {
         for l in 0..width {
-            packed[l * 64 + j] = row[l];
+            packed[l * stride + j] = row[l];
         }
     }
-    let mut data: Vec<E> = (0..2 * SIZE)
+    let mut data: Vec<E> = (0..2 * size)
         .map(|_| E::new(rng.next_u64(), rng.next_u64(), rng.next_u64()))
         .collect();
     for [a, b, c] in products {
         data[c] = data[a] * data[b];
     }
-    // Each quarter shares the low bit with W's instance parity.
-    // Interleave M and Z so this bit selects between the two.
-    let mut words = packed.clone();
-    for limb in 0..3 {
-        for i in 0..SIZE {
-            words.extend([data[i].limbs()[limb], data[i + SIZE].limbs()[limb]]);
+    // Fill the physical order directly. Parity selects M or Z in
+    // each limb block and selects an instance bit in witness blocks.
+    let mut words = vec![0; len * if half { 2 } else { 4 }];
+    for (q, block) in words.chunks_exact_mut(2 * size).enumerate() {
+        match crate::binding::block_index(half, q) {
+            i @ 0..4 => block.copy_from_slice(&packed[2 * size * i..][..2 * size]),
+            i @ 4..7 => {
+                for (x, pair) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    *pair = [data[x].limbs()[i - 4], data[x + size].limbs()[i - 4]];
+                }
+            }
+            _ => {} // Unused eighth block has zero selector weight.
         }
     }
     let layout = masked(words, &mut rng);
@@ -212,6 +210,8 @@ fn construct<H: HashSuite>(
     };
     let claim = reduce(root, &mut writer)?;
     mark();
+    let config = starkryoshka_leanpcs::schedule::<H>(claim.point.len())?;
+    super::reduction::check(config.fold_grind.first() == Some(&0))?;
     let opening = open(c, &claim.point, claim.value)?;
     let mut transcript =
         starkryoshka_leanvm_verifier::pcs::Transcript::seeded(&opening, H::claim_seed(&claim)?);
@@ -221,7 +221,7 @@ fn construct<H: HashSuite>(
         transcript.next_scalar()?;
         *coin = transcript.sample();
     }
-    super::reduction::check(lane_guard(&claim.point[10..], &coins))?;
+    super::reduction::check(lane_guard(&claim.point[claim.point.len() - 6..], &coins))?;
     Ok(Proof {
         root,
         stream: writer.stream,
@@ -258,9 +258,9 @@ pub(crate) fn blind_column(
     mut i: usize,
     levels: &[Vec<E>],
     r: &[E],
-) -> [starkryoshka_leanpcs::K; 78] {
+) -> Vec<starkryoshka_leanpcs::K> {
     use starkryoshka_leanpcs::K;
-    let mut col = [K::ZERO; 78];
+    let mut col = vec![K::ZERO; 6 * (r.len() - 1)];
     let mut scale = E::ONE;
     for (j, (&x, w)) in r.iter().zip(levels).enumerate() {
         let one = i & 1 == 1;
@@ -269,7 +269,7 @@ pub(crate) fn blind_column(
         if j != 0 && !one {
             col[6 * j - 3..6 * j].copy_from_slice(&(scale * a).limbs().map(K));
         }
-        if j != 13 {
+        if j + 1 != r.len() {
             let t = E::GEN;
             let y = if one { t } else { E::ONE + t };
             col[6 * j..6 * j + 3].copy_from_slice(&(scale * y * (a + t * (a + b))).limbs().map(K));
@@ -281,7 +281,7 @@ pub(crate) fn blind_column(
 
 pub(crate) fn weight_levels(weights: Vec<E>, r: &[E]) -> Vec<Vec<E>> {
     let mut levels = vec![weights];
-    for (i, &x) in r[..13].iter().enumerate() {
+    for (i, &x) in r[..r.len() - 1].iter().enumerate() {
         levels.push(
             levels[i]
                 .as_chunks::<2>()
@@ -294,17 +294,25 @@ pub(crate) fn weight_levels(weights: Vec<E>, r: &[E]) -> Vec<Vec<E>> {
     levels
 }
 
-pub(crate) fn blind_rank(weights: Vec<E>, r: &[E]) -> bool {
+pub(crate) fn blind_rank(weights: Vec<E>, r: &[E], half: bool) -> bool {
     use starkryoshka_leanpcs::K;
     let levels = weight_levels(weights, r);
-    if levels[13].contains(&E::ZERO) {
+    if levels[r.len() - 1].contains(&E::ZERO) {
         return false;
     }
-    let mut basis = vec![[K::ZERO; 78]; 78];
+    let dim = 6 * (r.len() - 1);
+    let mut basis = vec![vec![K::ZERO; dim]; dim];
     let mut rank = 0;
     // Spread pivots across both halves and all three limbs.
-    for j in 0..192 {
-        let mut v = blind_column(8 * ((j * 997) % SIZE) + 3 + 2 * (j % 3), &levels, r);
+    for j in 0..768 {
+        let stride = if half { 16 } else { 8 };
+        let size = levels[0].len() / stride;
+        let x = (j * 997) % size;
+        let mut v = blind_column(
+            stride * x + 1 + 2 * if half { 1 << (j % 3) } else { 1 + j % 3 },
+            &levels,
+            r,
+        );
         for (i, b) in basis.iter_mut().enumerate() {
             let c = v[i];
             if c == K::ZERO {
@@ -316,7 +324,7 @@ pub(crate) fn blind_rank(weights: Vec<E>, r: &[E]) -> bool {
                     *x = y * inv;
                 }
                 rank += 1;
-                if rank == 78 {
+                if rank == dim {
                     return true;
                 }
                 break;

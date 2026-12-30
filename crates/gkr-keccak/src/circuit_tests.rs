@@ -29,7 +29,7 @@ pub(super) fn example(
     let mut inputs = Inputs::default();
     let mut public = Vec::new();
     let owner = [42; 4];
-    let salt = [32; 4];
+
     let note = |key: u64, amount: u64, nonce: u64| {
         [
             &[u64::from_le_bytes(*b"note/v1_")][..],
@@ -40,13 +40,23 @@ pub(super) fn example(
         .concat()
     };
     let (mut root, nf) = if spend {
-        let leaf = note(42, 100, 32);
+        let mut leaf = note(42, 100, 32);
         inputs.words.extend(&leaf[1..]);
+        let key = hash(
+            mode,
+            &[&[u64::from_le_bytes(*b"owner/v1")][..], &owner].concat(),
+        );
+        leaf[1..5].copy_from_slice(&key);
         (
             hash(mode, &leaf),
             hash(
                 mode,
-                &[&[u64::from_le_bytes(*b"null/v1_")][..], &owner, &salt].concat(),
+                &[
+                    &[u64::from_le_bytes(*b"null/v1_")][..],
+                    &owner,
+                    &hash(mode, &leaf),
+                ]
+                .concat(),
             ),
         )
     } else {
@@ -153,6 +163,7 @@ fn carry_constraints_without_native_precheck() -> Test {
 }
 #[test]
 fn construction_and_comparison() -> Test {
+    assert!(Blueprint::compile(vec![edsl::Op::Hash(MODE, vec![0; 17])], 1).is_err());
     let mut c = CircuitBuilder::new();
     let x = c.private_word64();
     let y = c.public_word64();
@@ -173,9 +184,9 @@ fn construction_and_comparison() -> Test {
     let mut c = CircuitBuilder::new();
     let x = c.private_word64();
     c.keccak256(&[x; 17]);
-    assert!(c.compile().is_err());
+    assert!(c.compile().is_ok());
     let mut c = CircuitBuilder::new();
-    for _ in 0..65 {
+    for _ in 0..4097 {
         c.keccak256(&[]);
     }
     assert!(c.compile().is_err());
@@ -250,5 +261,154 @@ fn key_binding_and_full_block_padding() -> Test {
         .map_err(|_| "prove")?;
     a.verify(&p, &proof).map_err(|_| "verify")?;
     assert!(b.verify(&p, &proof).is_err());
+    Ok(())
+}
+
+#[test]
+fn dynamic_layouts() -> Test {
+    for log in 6..=12 {
+        let mut c = CircuitBuilder::new();
+        for _ in 0..1 << log {
+            c.keccak256(&[]);
+        }
+        let bp = c.compile().map_err(|_| "layout")?;
+        assert_eq!(bp.batch_size(), 1 << log);
+        let proof = bp
+            .prove::<Poseidon2Rate4>(&Inputs::default(), &[])
+            .map_err(|_| "prove")?;
+        bp.verify(&[], &proof).map_err(|_| "verify")?;
+        assert_eq!(bp.committed_n(), [16, 17, 17, 18, 18, 19, 20][log - 6]);
+    }
+    Ok(())
+}
+#[test]
+fn extended_arithmetic_and_sponge() -> Test {
+    let mut c = CircuitBuilder::new();
+    let a = c.private_word96();
+    let b = c.private_word96();
+    let sum = c.checked_add96(a, b);
+    let expected = c.public_word96();
+    c.assert_eq_word96(sum, expected);
+    c.assert_le96(a, sum);
+    let h = c.shake256_320(&[a.words()[0]; 34]);
+    for x in h {
+        let y = c.public_word64();
+        c.assert_eq_word64(x, y);
+    }
+    let bp = c.compile().map_err(|_| "compile")?;
+    let mut w = Inputs {
+        words: vec![u64::MAX, 2, 1, 0],
+        bits: vec![],
+    };
+    let mut p = vec![0, 3];
+    p.extend(
+        starkryoshka_leanpcs::shake320(&[255; 272])
+            .as_chunks()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes),
+    );
+    assert!(bp.eval_native(&w, &p));
+    let proof = bp.prove::<Poseidon2Rate4>(&w, &p).map_err(|_| "extended")?;
+    bp.verify(&p, &proof).map_err(|_| "verify")?;
+    w.words[1] = u64::from(u32::MAX);
+    p[1] = 0;
+    assert!(!bp.eval_native(&w, &p));
+    w.words[1] = 1 << 32;
+    assert!(!bp.eval_native(&w, &p));
+    Ok(())
+}
+
+#[test]
+fn frontier_binary_carry_and_close() -> Test {
+    let mut c = CircuitBuilder::new();
+    let mut f = core::array::from_fn::<_, 3, _>(|_| c.private_digest());
+    let leaf = c.private_digest();
+    let count = c.public_word64();
+    let before = c.merkle_frontier_root(MODE, &f, count);
+    let old = c.public_digest();
+    c.assert_eq_digest(before, old);
+    let next = c.merkle_frontier_append(MODE, &mut f, count, leaf);
+    let after = c.merkle_frontier_root(MODE, &f, next);
+    let expected = c.public_digest();
+    c.assert_eq_digest(after, expected);
+    let bp = c.compile().map_err(|_| "compile")?;
+    let mut f = [[0; 4]; 3];
+    let mut leaves = [[0; 4]; 8];
+    let root = |leaves: [[u64; 4]; 8]| {
+        let mut row = leaves.to_vec();
+        while row.len() > 1 {
+            row = row
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| hash(MODE, pair.as_flattened()))
+                .collect();
+        }
+        row[0]
+    };
+    for j in 0..8usize {
+        let old = root(leaves);
+        let mut node = [j as u64 + 1; 4];
+        let inputs = Inputs {
+            words: [f.as_flattened(), &node].concat(),
+            bits: vec![],
+        };
+        leaves[j] = node;
+        let public = [&[j as u64][..], &old, &root(leaves)].concat();
+        assert_eq!(bp.eval_native(&inputs, &public), j < 7);
+        if j == 7 {
+            let mut c = CircuitBuilder::new();
+            let frontier = core::array::from_fn::<_, 3, _>(|_| c.private_digest());
+            let leaf = c.private_digest();
+            let count = c.public_word64();
+            let end = c.merkle_frontier_close(MODE, &frontier, count, leaf);
+            let want = c.public_digest();
+            c.assert_eq_digest(end, want);
+            let bp = c.compile().map_err(|_| "close")?;
+            assert!(bp.eval_native(&inputs, &[&[7][..], &root(leaves)].concat()));
+            break;
+        }
+        let depth = j.trailing_ones() as usize;
+        for &d in &f[..depth] {
+            node = hash(MODE, &[d, node].concat());
+        }
+        f[depth] = node;
+    }
+    Ok(())
+}
+#[test]
+fn unsigned_comparison_and_select() -> Test {
+    let mut c = CircuitBuilder::new();
+    let a = c.private_word96();
+    let b = c.private_word96();
+    let flag = c.private_bit();
+    let selected = c.select_word96(flag, a, b);
+    let expected = c.public_word96();
+    c.assert_eq_word96(selected, expected);
+    c.assert_le96(a, b);
+    let bp = c.compile().map_err(|_| "compile")?;
+    let cases = [
+        [0, 0],
+        [1, 0],
+        [u64::MAX, 0],
+        [0, 1],
+        [u64::MAX, u64::from(u32::MAX)],
+    ];
+    for a in cases {
+        for b in cases {
+            for flag in [false, true] {
+                let w = Inputs {
+                    words: [a, b].concat(),
+                    bits: vec![flag],
+                };
+                assert_eq!(
+                    bp.eval_native(&w, if flag { &b } else { &a }),
+                    (a[1], a[0]) <= (b[1], b[0])
+                );
+            }
+        }
+    }
     Ok(())
 }

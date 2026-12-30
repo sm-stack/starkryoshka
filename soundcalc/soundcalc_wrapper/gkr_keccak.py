@@ -67,30 +67,46 @@ def compose(rate, depth=32, profile=track2.N25):
     }
 
 
-def blueprint_terms():
-    """Worst case over every admitted layout, including both applications."""
+def blueprint_dimensions(batch):
+    """Return (GKR variables, word variables, masked commitment variables)."""
+    if batch not in (64, 128, 256, 512, 1024, 2048, 4096):
+        raise ValueError("unsupported batch")
+    b = batch.bit_length() - 1
+    w = b + (6 if batch < 256 else 5)
+    return b + 6, w, w + (4 if w < 15 else 3)
+
+
+def blueprint_terms(batch=64):
+    """Worst case over all programs admitted for this batch."""
+    n, w, committed = blueprint_dimensions(batch)
     terms = piop_terms(32)
-    # One six-variable bit kernel. Slot identity is batched into alpha.
+    # Raw outputs use five lane variables. The prefix selector for
+    # additional outputs is multilinear in the instance variables.
+    terms["digest identity"] = n + 5
+    terms["chi"] = 24 * 3 * (n + 3)
     terms["wiring identity"] = 6
-    # At most one copy/padding pin per cell, one other equation per
-    # opcode, plus three extra equations for each of at most 64 adds.
-    terms["constraint powers"] = 2048 + 2048 + 4096 + 3*64 - 1
+    terms["output batching"] = 1
+    # One placement constraint and one bitness check per cell,
+    # at most one equation per opcode plus three per addition.
+    terms["constraint powers"] = (32 + 32 + 64 + 3) * batch - 1
+    terms["wiring sumcheck"] = 3 * n
     terms["wiring lane powers"] = 31
-    # 120 chi + 32 squares + 12 mux + 3 carry products still fit in
-    # eight variables with the independent dummy at row 255.
+    terms["witness sumcheck"] = 2 * w
+    terms["combined sumcheck"] = 2 * (committed - 2)
     return terms
 
 
-def blueprint(rate, profile=track2.N26):
+def blueprint(rate, profile=track2.N26, batch=64):
     """Conditional sizing bound. No materialized wrapper is assumed."""
     if rate not in (leanpcs.RATE4, leanpcs.RATE16, leanpcs.SHAKE):
         raise ValueError("unsupported suite")
+    _, _, n = blueprint_dimensions(batch)
     fixed = sum(v for k, v in vmless_core.compose().items()
                 if not k.startswith("leanVM"))
     return {
         "wrapper": fixed + leanpcs.dedicated(profile),
-        "piop": Fraction(sum(blueprint_terms().values()), leanpcs.E),
-        "combined": sum(leanpcs.opening_terms(16, rate).values()),
+        "piop": Fraction(sum(blueprint_terms(batch).values()), leanpcs.E),
+        "combined": sum(leanpcs.opening_terms(n, rate).values()),
     }
 
 

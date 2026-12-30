@@ -62,6 +62,7 @@ pub(crate) fn base(a: E, b: u64) -> E {
 // Contract the batch directly on three binary planes per pair of z bits.
 // This avoids materializing and then folding 20,480 extension rows.
 pub(crate) struct PackedChi {
+    pub extra_rows: usize,
     pub states: Vec<[u64; 25]>,
     pub batch: Vec<E>,
     pub weights: Vec<[E; 25]>,
@@ -76,7 +77,11 @@ impl PackedChi {
             .map(|k| {
                 let (z, i) = (2 * (k / 25), k % 25);
                 let mut planes = [E::ZERO; 3];
-                for (state, &factor) in self.states.iter().zip(&self.batch) {
+                for (state, &factor) in self.states.iter().zip(&self.batch).take(if i < 4 {
+                    usize::MAX
+                } else {
+                    self.extra_rows
+                }) {
                     let (b, c) = (!state[shift(i, 1)] >> z, state[shift(i, 2)] >> z);
                     let out = (state[i] >> z) ^ (b & c);
                     let quadratic = (b ^ (b >> 1)) & (c ^ (c >> 1));
@@ -116,6 +121,8 @@ impl PackedChi {
                     let l = 5 * y + i % 5;
                     if i < 5 {
                         bits[((self.states[j][l] >> (2 * z)) & 3) as usize]
+                    } else if l >= 4 && j >= self.extra_rows {
+                        E::ZERO
                     } else {
                         mul(self.batch[j], weights[z][l])
                     }
@@ -168,7 +175,7 @@ pub(crate) fn ring_weights(p: &[E], coins: &[E; 16]) -> Vec<E> {
             }
         }
     }
-    let mut a = alloc::vec![E::ZERO; 4096];
+    let mut a = alloc::vec![E::ZERO; 1<<p.len()];
     a.par_chunks_mut(64).enumerate().for_each(|(j, row)| {
         for (lo, hi) in &factors {
             for (dst, &x) in row.iter_mut().zip(lo) {

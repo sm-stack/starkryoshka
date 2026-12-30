@@ -114,8 +114,28 @@ impl GkrKeccakMembership {
         })
     }
 }
+fn half_share(log: usize) -> bool {
+    log >= 15
+}
+fn packed_len(batch: usize) -> usize {
+    batch * if batch >= 256 { 32 } else { 64 }
+}
 fn batch_log(depth: u8) -> usize {
     (usize::from(depth) + 2).next_power_of_two().ilog2().max(2) as usize
+}
+
+fn linear(a: &[u64; 25]) -> [u64; 25] {
+    let c: [u64; 5] = core::array::from_fn(|x| (0..5).fold(0, |s, y| s ^ a[5 * y + x]));
+    let mut b = [0; 25];
+    for i in 0..25 {
+        b[pi(i)] = (a[i] ^ c[(i + 4) % 5] ^ c[(i + 1) % 5].rotate_left(1)).rotate_left(ROT[i]);
+    }
+    b
+}
+fn round(b: &[u64; 25], rc: u64) -> [u64; 25] {
+    let mut out = core::array::from_fn(|i| b[i] ^ (!b[shift(i, 1)] & b[shift(i, 2)]));
+    out[0] ^= rc;
+    out
 }
 
 const ROT: [u32; 25] = [

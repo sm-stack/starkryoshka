@@ -1,10 +1,19 @@
 //! Sparse equations for M. Independent Z entries alternate with M in
-//! each of the three limb quarters and blind the combined sumcheck.
+//! each of the three limb blocks and blind the combined sumcheck.
 use super::{E, eq_kernel, shift};
 use alloc::{vec, vec::Vec};
 use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim};
 
 pub(crate) const SIZE: usize = 2048;
+/// Map a physical block to a witness piece (0..4), limb (4..7) or padding.
+#[cfg(feature = "prover")]
+pub(super) fn block_index(half: bool, q: usize) -> usize {
+    if half {
+        [0, 4, 5, 1, 6, 2, 3, 7][q]
+    } else {
+        [0, 4, 5, 6][q]
+    }
+}
 pub(super) const DIGEST: usize = 265;
 pub(super) const WIRE: usize = DIGEST + 1;
 const SQUARE: usize = WIRE + 30;
@@ -103,8 +112,8 @@ impl Ledger {
         self.equations
             .push((core::mem::take(&mut self.pending), end));
     }
-    pub fn batch(&self, beta: E) -> (Vec<E>, E) {
-        let mut weights = vec![E::ZERO; SIZE];
+    pub fn batch(&self, beta: E, size: usize) -> (Vec<E>, E) {
+        let mut weights = vec![E::ZERO; size];
         let mut target = E::ZERO;
         let mut power = E::ONE;
         for (form, value) in &self.equations {
@@ -165,6 +174,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the two layouts on a single transcript"
+    )]
     pub fn bind<H: HashSuite>(
         &mut self,
         root: H::Root,
@@ -174,7 +187,12 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         let coins = core::array::from_fn(|_| sample(&mut self.sponge));
         let (target, weight) =
             starkryoshka_leanvm_verifier::ring_switch_challenges(p.to_vec(), slices, &coins);
-        let (m, v) = self.ledger.batch(sample(&mut self.sponge));
+        let half = crate::half_share(p.len());
+        let selectors = if half { 3 } else { 2 };
+        #[cfg(feature = "prover")]
+        let stride = 2 << selectors;
+        let size = 1 << (p.len() - if half { 3 } else { 1 });
+        let (m, v) = self.ledger.batch(sample(&mut self.sponge), size);
         let beta = sample(&mut self.sponge);
         // The last constant mask coefficient of the first cubic sumcheck
         // has weight rho (empty suffix, batching power one). It occurs
@@ -185,7 +203,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         self.io.simulate_final(&m, v);
         let y = E::new(0, 1, 0);
         let basis = [E::ZERO, E::ONE, y, y * y];
-        // Fold the instance parity (M/Z selector), then quarters, then x.
+        // Fold instance parity (M/Z selector), block selectors, then x.
         #[cfg(not(feature = "prover"))]
         let rows = Vec::<[E; 2]>::new();
         #[cfg(feature = "prover")]
@@ -197,15 +215,20 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             let a = super::prover::kernels::ring_weights(p, &coins);
             let data = self.io.masks();
             let packed = self.io.packed();
-            rows = (0..8 * SIZE)
+            rows = (0..stride * size)
                 .into_par_iter()
                 .map(|i| {
-                    let (x, q, h) = (i / 8, i / 2 % 4, i % 2);
-                    if q == 0 {
-                        [E::new(packed[2 * x + h], 0, 0), a[2 * x + h]]
+                    let (x, q, h) = (i / stride, i / 2 % (stride / 2), i % 2);
+                    let block = block_index(half, q);
+                    if block < 4 {
+                        let k = 2 * (x + size * block) + h;
+                        [E::new(packed[k], 0, 0), a[k]]
+                    } else if block == 7 {
+                        [E::ZERO; 2]
                     } else {
+                        let q = block - 3;
                         [
-                            E::new(data[x + h * SIZE].limbs()[q - 1], 0, 0),
+                            E::new(data[x + h * size].limbs()[q - 1], 0, 0),
                             if h == 0 {
                                 mul(beta, mul(basis[q], m[x]))
                             } else {
@@ -223,36 +246,53 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             rec.finalizing = true;
         }
         self.ledger.finalizing = true;
-        let (r, end, row) = self.sumcheck(target + beta * v, 14, false, rows, |v| {
-            #[cfg(feature = "prover")]
-            {
-                super::prover::kernels::mul(v[0], v[1])
-            }
-            #[cfg(not(feature = "prover"))]
-            {
-                v[0] * v[1]
-            }
-        })?;
+        let (r, end, row) = self.sumcheck(
+            target + beta * v,
+            p.len() + if half { 1 } else { 2 },
+            false,
+            rows,
+            |v| {
+                #[cfg(feature = "prover")]
+                {
+                    super::prover::kernels::mul(v[0], v[1])
+                }
+                #[cfg(not(feature = "prover"))]
+                {
+                    v[0] * v[1]
+                }
+            },
+        )?;
         #[cfg(feature = "prover")]
         if !weights.is_empty() {
             #[cfg(test)]
             if let Some(rec) = self.io.reconstruction() {
                 rec.fit_z(weights.clone(), &r);
             }
-            check(super::prover::blind_rank(weights, &r))?;
+            check(super::prover::blind_rank(weights, &r, half))?;
         }
-        let q = eq_kernel(&r[1..3]);
+        let q = eq_kernel(&r[1..=selectors]);
         let mut point = vec![r[0]];
-        point.extend_from_slice(&r[3..]);
-        // Factor the 11-variable equality kernel into two short vectors.
-        let low = eq_kernel(&r[3..8]);
-        let high = eq_kernel(&r[8..]);
+        point.extend_from_slice(&r[1 + selectors..]);
+        // Factor the mask equality kernel into two short vectors.
+        let low = eq_kernel(&r[1 + selectors..6 + selectors]);
+        let high = eq_kernel(&r[6 + selectors..]);
         let mask: E = m
             .chunks_exact(low.len())
             .zip(high)
             .map(|(row, e)| dot(row, &low) * e)
             .sum();
-        let a = q[0] * weight(&point)? + beta * (E::ONE + r[0]) * dot(&basis, &q) * mask;
+        let (w, mix) = if half {
+            let mut w = E::ZERO;
+            for (i, j) in [0, 3, 5, 6].into_iter().enumerate() {
+                point.extend([E::new((i & 1) as u64, 0, 0), E::new((i >> 1) as u64, 0, 0)]);
+                w += q[j] * weight(&point)?;
+                point.truncate(point.len() - 2);
+            }
+            (w, dot(&basis[1..], &[q[1], q[2], q[4]]))
+        } else {
+            (q[0] * weight(&point)?, dot(&basis, &q))
+        };
+        let a = w + beta * (E::ONE + r[0]) * mix * mask;
         #[cfg(feature = "witness")]
         let inverse = starkryoshka_leanpcs::witness::checked_inverse(a)
             .ok_or(starkryoshka_leanpcs::PcsError::LengthMismatch)?;
@@ -261,9 +301,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             check(nonzero(a))?;
             a.inv()
         };
-        point.extend_from_slice(&r[1..3]);
-        point.insert(9, E::ONE);
-        point.insert(10, E::ZERO);
+        point.extend_from_slice(&r[1..=selectors]);
+        let split = point.len() - 5;
+        point.insert(split, E::ONE);
+        point.insert(split + 1, E::ZERO);
         let value = end * inverse;
         #[cfg(all(test, feature = "prover"))]
         if self.io.reconstruction().is_some() {

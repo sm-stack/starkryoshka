@@ -43,8 +43,10 @@ circuit.verify(&public, &proof).unwrap();
   in their respective slices. Each `private_bit()` consumes one separate
   Boolean in `Inputs.bits`. Exact lengths are required. Handles are local
   to a builder. Use `const_word64` and `const_digest` for fixed literals.
-* `keccak256` and `shake256_320_trunc32` accept 0–16 words. Each hash
+* `keccak256` and `shake256_320_trunc32` absorb whole words at a 17-word rate. Each hash
   has its own suffix, including when the suffix and final pad share lane 16.
+  A full last block requires one more permutation for padding.
+  `shake256_320` returns all five words. `keccak_f1600` returns 25 lanes.
   `select_word64` and `select_digest` take the false branch first.
   `merkle_root` pairs siblings and bits leaf first. True puts the node on
   the right. The second child follows from XOR of the first and both inputs.
@@ -52,10 +54,29 @@ circuit.verify(&public, &proof).unwrap();
   difference and constrains its checked sum with a to equal b. It consumes
   no caller-supplied input. Use `assert_eq_word64` or `assert_eq_digest`
   to connect results to public values. Unasserted results remain private.
-* Compilation admits up to 4,096 operations and 2,048 registers subject to
-  placement. Each hash uses one slot, each six word selections use one
-  slot (round up), and each addition uses one slot. The total must fit
-  64 slots, including any scratch space needed for linear-only registers.
+* `Word96` stores two little-endian words. The high word is constrained to
+  32 bits. `checked_add96` propagates carry through three 32-bit digits,
+  then checks that the final digit fits. `assert_le96`, `assert_eq_word96`
+  and `select_word96` operate on canonical limbs.
+* `merkle_frontier_root` computes a non-full root from a count and up to
+  64 subtree roots, lowest height first. Empty leaves are zero. Assert
+  equality with the authenticated root before changing the frontier.
+  `merkle_frontier_append` updates it and returns the checked count.
+  `merkle_frontier_close` handles the final leaf and returns the full root.
+* `verify_lean_sphincs` implements leanSPHINCS:160-v1 with Keccak-256,
+  20-byte nodes, compressed addresses, 17 FORS trees of height 10 and
+  hypertree heights 5, 5 and 20. Pack the 40-byte key, 40-byte message
+  and 6,772-byte signature little-endian with four zero bytes at the end.
+  The three WOTS+C codewords (120 high-nibble-first digits) are **public
+  specialization parameters**. The verifier must rebuild the program
+  with these digits. Their sums and computed encodings are checked.
+  This gives exactly 920 permutations but exposes the digits and requires
+  a different key for a different schedule. Use only where that disclosure
+  is acceptable. The tiny parameters are for tests only.
+* Compilation picks the smallest power-of-two batch from 64 to 4096.
+  Each permutation, group of six word selections or checked 64-bit add
+  takes one row. Linear-only registers and extra output lanes also need
+  space. The limits are 32B registers and 64B operations before placement.
 
 ### Applications
 
@@ -76,7 +97,8 @@ two outputs. Both builders accept depths 0–32 and either hash mode.
 Values and fees occupy one word each. Keys, secrets, salts, siblings and
 digests occupy four each. The note preimage is the eight ASCII bytes
 `note/v1_`, then owner secret (output key for a new note), amount and salt.
-The nullifier hashes `null/v1_`, owner secret and input salt. See
+The input owner key hashes `owner/v1` and the private spending secret.
+The nullifier hashes `null/v1_`, that secret and the input commitment. See
 [the builders](src/edsl.rs) and [working inputs](src/circuit_tests.rs).
 The balance constraint in the builder is
 
@@ -93,15 +115,15 @@ It does not establish ownership of an output through a public-key derivation.
 
 ### Blueprint reduction and security scope
 
-SHAKE256-320 hashes the prefix `binary-circuit/v1` and the ordered program.
+SHAKE256-320 hashes the prefix `binary-circuit/v2` and the ordered program.
 Opcodes, operands, hash suffixes, input lengths and constants use little-endian
-u64 encoding. Arity is fixed except for length-prefixed hashes. The tagged
+u64 encoding. Arity is fixed except for length-prefixed hashes and bit projections. The tagged
 duplex uses `0x4c45_414e_0000_0007` and header `(1 << 32) | LOG_INV_RATE`.
-It absorbs five key words, (public length, 16, 0), public words and the
+It absorbs five key words, (public length, n, 0), public words and the
 commitment root before sampling any points. The ordinary leanPCS opening
 seed is unchanged.
 
-The batch always has 64 permutations. Unused hash slots can hold arithmetic
+Unused hash slots can hold arithmetic
 operands in their inputs. All permutation outputs at lanes 26–29 remain
 bound by GKR. The compiler copies repeated registers and pins hash padding,
 constants and public inputs. A broadcast selector equals its bit zero.
@@ -117,25 +139,46 @@ cout[63] = 0
 The transposed shift assigns cout bit i the weight for cin bit i+1,
 giving cin bit zero no predecessor. The prover and verifier batch all
 word identities with powers of one challenge and evaluate them with a
-six-variable bit kernel. The wiring sumcheck is cubic over 12 variables.
-Its 32 masked endpoints occupy M[1600..1632], with 47 products immediately
-following (32 squares, 12 mux terms, three carry terms). Together with the
-120 χ products these fit below dummy row 255. The common coefficient
-schedule ends at 1513 exclusive. The upper 2,048 words of W stay random.
-The V2 masking argument below applies under the same assumptions, with
-the same 31 mask equations, one ring switch and one n = 16 opening.
-Reconstruction tests exercise both depth-32 circuits.
+six-variable bit kernel. The wiring sumcheck is cubic over 6 + log2(B) variables.
+For a raw permutation, all 25 outputs are bound. The first four use the
+ordinary digest cells. The remaining 21 use arbitrary allocated cells.
+Raw rows form a prefix so the first χ sumcheck restricts the extra
+lanes to that prefix. An independent scalar batches the output claim
+into the wiring sumcheck, sharing the six bit coordinates.
 
-The worst-case arithmetic charge is 9,782 / 2¹⁹². The largest constraint
-power is at most 8,383, counting 2,048 bitness checks, 2,048 cell pins or
-copies, 4,096 operation equations and up to 192 extra addition equations.
-`soundcalc_wrapper.gkr_keccak.blueprint` uses the full N26 wrapper sizing
-model. The conditional totals are 129.057681 bits for Rate16, 129.061909
-for Rate4 and 129.084117 for SHAKE. These are estimates with a modeled
-wrapper. No generic wrapper has been materialized or registered.
-The standalone Rust proofs include the arithmetic and opening only.
+The 32 masked endpoints occupy M[1968..2000], followed by 47 products
+(32 squares, 12 mux terms and three carry terms). Together with the 120 χ
+products these fit below dummy row 255. For B > 64, the product sumcheck
+mask coefficients begin at 2048. One ring switch and one masked opening
+serve the whole program.
 
-### Depth-32 Blueprint benchmarks
+| B | W words | W share of data | n | K rank required of Z |
+|---:|---:|---:|---:|---:|
+| 64 | 4096 | 1/4 | 16 | 78 |
+| 128 | 8192 | 1/4 | 17 | 84 |
+| 256 | 8192 | 1/4 | 17 | 84 |
+| 512 | 16384 | 1/4 | 18 | 90 |
+| 1024 | 32768 | 1/2 | 18 | 90 |
+| 2048 | 65536 | 1/2 | 19 | 96 |
+| 4096 | 131072 | 1/2 | 20 | 102 |
+
+From B = 256, lanes 30 and 31 are reserved random words. Each parity
+has B free positions per slice. The even positions must span 192 bits.
+The odd columns are a common nonzero multiple of the even columns.
+For the half-share layout, split W into four contiguous pieces and assign
+them to blocks 0, 3, 5 and 6. The limb blocks 1, 2 and 4 alternate M and Z
+words. Block 7 is zero. This interleaves masks across selector folds.
+The final sumcheck has n − 2 rounds. Its rank guard checks 6(n − 3)
+independent limb coordinates. The runtime WHIR guard still checks rank
+18 and requires zero grind at level zero. These are conditional masking
+checks. The transcript reconstruction tests cover the original size.
+
+`soundcalc_wrapper.gkr_keccak.blueprint` models both N25 and N26.
+The minimum conditional interactive bound across the three suites and
+seven layouts exceeds 129.05 bits. No generic wrapper has been materialized
+or registered. The standalone proofs include the arithmetic and opening only.
+
+### Historical depth-32 Blueprint benchmarks (v1)
 
 Apple M4 Pro, shared machine, release build, Keccak-256 application,
 fixed synthetic seed [7; 32]. Each row reports the median proving run of
