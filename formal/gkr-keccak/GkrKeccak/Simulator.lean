@@ -2,9 +2,22 @@ import GkrKeccak.SumcheckZk
 import GkrKeccak.OpeningZk
 
 /-!
-Conditional perfect simulation at fixed honest challenges. Uniform choices
-are represented by a complete enumeration of their finite product. No
-witness is an argument of idealSim, including its public right inverse.
+Conditional perfect simulation at fixed honest challenges, scoped to two
+parts of the proof: the masked arithmetic sumcheck stream and the batched
+opening view `Opening.View` (queries, per-row fold coordinates, per-lane
+index contractions, both claims and six mixed message pairs). Uniform
+choices are represented by a complete enumeration of their finite product.
+No witness is an argument of idealSim, including its public right inverse.
+
+Four further prover messages are outside the modeled view. Rust aborts
+unless each runtime guard holds, and their simulation is not proved here:
+1. the 64 ring-switch slices, guarded by `full_rank` on the mask columns of
+   the opening's equality kernel (`PcsError::MaskRank`);
+2. the three values sent after the `product` sumcheck, blinded by the dummy
+   row 255 and guarded by `e[255] ≠ 0`;
+3. the batched mask vector, guarded by `β ≠ 0` and a nonzero last constant
+   coefficient of the first cubic sumcheck;
+4. the final `Z`-blinded sumcheck, guarded by `blind_rank`.
 
 The real side requires terminal consistency for every mask draw. The Rust
 implementation must realize these arithmetic tapes, the physical support
@@ -87,7 +100,9 @@ def witnessShift (a b : Witness K E l i n) :
   let f := streamShift g.ρ a.hidden b.hidden
   f.skew fun m => g.opening.padShift guard (a.data m) (b.data (f.toFun m))
 
-theorem gkr_keccak_witness_indistinguishable (hr : g.ρ ≠ 0) (a b : Witness K E l i n)
+/-- Two valid witnesses give the same stream and opening view after a
+bijection of the coins. This covers only the modeled view. -/
+theorem stream_opening_witness_indistinguishable (hr : g.ρ ≠ 0) (a b : Witness K E l i n)
     (ha : Valid g a) (hb : Valid g b) (coins : Coins K E l i n) :
     real g a coins = real g b ((witnessShift g guard a b).toFun coins) := by
   let f := streamShift g.ρ a.hidden b.hidden
@@ -112,7 +127,10 @@ private theorem coupleDraw (s : ClaimSolver g) (hr : g.ρ ≠ 0)
   exact Prod.ext eq (g.opening.kernel_complement_blinding guard _ _ _
     (h.trans (congrArg Prod.snd eq)) (dummy_consistent g s _) coins.2)
 
-theorem gkr_keccak_perfect_hvzk_simulator (s : ClaimSolver g) (hr : g.ρ ≠ 0)
+/-- Perfect simulation of the masked stream and the batched opening view at
+fixed honest challenges, by a bijection of the coins. The four guarded
+messages listed in the module header are outside this view. -/
+theorem stream_opening_perfect_hvzk (s : ClaimSolver g) (hr : g.ρ ≠ 0)
     (w : Witness K E l i n) (hw : Valid g w) (coins : Coins K E l i n) :
     real g w coins = idealSim g s ((simulatorShift g guard s hr w).toFun coins) :=
   coupleDraw g guard s hr w coins (hw coins.1)
@@ -124,7 +142,7 @@ theorem perfect_hvzk_counts (s : ClaimSolver g) (hr : g.ρ ≠ 0)
     (event : Stream E × Opening.View K E N g.opening.qs → Bool) :
     domain.countP (event ∘ real g w) = domain.countP (event ∘ idealSim g s) :=
   bijection_preserves_count domain unique all _ _ (simulatorShift g guard s hr w)
-    (gkr_keccak_perfect_hvzk_simulator g guard s hr w hw) event
+    (stream_opening_perfect_hvzk g guard s hr w hw) event
 
 /-- Fix the initial public claim and specify the quadratic rounds. The
 corresponding real mask starts at zero. Cubic rounds remain unrestricted. -/

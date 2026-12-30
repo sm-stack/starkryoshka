@@ -120,7 +120,7 @@ impl CircuitBuilder {
         let start = self.emit(Op::Permute(ids, true));
         from_fn(|i| Word64(start.0, start.1 + i))
     }
-    fn pack(&mut self, parts: &[(Word64, usize, usize, usize)], literal: u64) -> Word64 {
+    pub(crate) fn pack(&mut self, parts: &[(Word64, usize, usize, usize)], literal: u64) -> Word64 {
         let fields = parts
             .iter()
             .map(|&(word, src, dst, len)| {

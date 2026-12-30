@@ -633,3 +633,69 @@ fn frontier_commitment_authenticates_occupancy() -> Test {
     assert!(build_blueprint::<Poseidon2Rate4>(&bound, &public, &forged, [7; 32]).is_err());
     Ok(())
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "prove a factored B = 8192 indexed table in release"
+)]
+fn factored_mixed_kinds_at_8192() -> Test {
+    let mut c = CircuitBuilder::new();
+    // More than 4096 permutations force the factored B = 8192 layout.
+    for _ in 0..4096 {
+        c.keccak256(&[]);
+    }
+    let x = c.private_word64();
+    let raw = c.keccak_f1600([x; 25]);
+    let a = c.private_word64();
+    let b = c.private_word64();
+    let t = c.private_bit();
+    let sum = c.checked_add64(a, b);
+    let chosen = c.select_word64(t, a, sum);
+    let bit = c.bit(sum, 5);
+    let picked = c.select_word64(bit, b, chosen);
+    let w = c.private_word96();
+    let doubled = c.checked_add96(w, w);
+    // An aligned and a swapped byte pair over a nonzero literal.
+    let swapped = c.pack(
+        &[(a, 0, 0, 8), (a, 8, 8, 8), (b, 8, 16, 8), (b, 0, 24, 8)],
+        0xa5 << 32,
+    );
+    let digest = c.keccak256(&[a, b]);
+    for word in [raw[24], picked, swapped] {
+        let public = c.public_word64();
+        c.assert_eq_word64(word, public);
+    }
+    let wide = c.public_word96();
+    c.assert_eq_word96(doubled, wide);
+    let expected = c.public_digest();
+    c.assert_eq_digest(digest, expected);
+    let bp = c.compile().map_err(|_| "compile")?;
+    assert_eq!((bp.batch_size(), bp.committed_n()), (8192, 21));
+
+    let inputs = Inputs {
+        words: vec![3, 40, 8, u64::MAX, 5],
+        bits: vec![true],
+    };
+    let mut state = [3; 25];
+    tiny_keccak::keccakf(&mut state);
+    let mut public = vec![state[24], 48, (0xa5 << 32) | 0x0800_0028, u64::MAX - 1, 11];
+    public.extend(hash(MODE, &[40, 8]));
+    assert!(bp.eval_native(&inputs, &public));
+    let key = bp.preprocess::<Poseidon2Rate4>().map_err(|_| "index")?;
+    // Word, Zero, Last, Shift, Public, Extract, Single, Byte, Literal,
+    // Output, Pair and Swapped all occur in the factored index.
+    let counts = key.kind_counts();
+    assert!(counts.iter().all(|&n| n > 0), "missing kind {counts:?}");
+    let vk = key.vk();
+    assert_eq!(vk.committed_n(), bp.committed_n());
+    let start = Instant::now();
+    let proof = key.prove_succinct(&inputs, &public).map_err(|_| "prove")?;
+    println!("B=8192 indexed proof {:?}", start.elapsed());
+    vk.verify_succinct(&public, &proof).map_err(|_| "verify")?;
+    let mut tampered = public;
+    tampered[2] ^= 1 << 24;
+    assert!(!bp.eval_native(&inputs, &tampered));
+    assert!(vk.verify_succinct(&tampered, &proof).is_err());
+    Ok(())
+}

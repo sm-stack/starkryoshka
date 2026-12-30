@@ -1,4 +1,5 @@
 import GkrKeccak.GadgetProofs
+import GkrKeccak.Collision
 import GkrKeccak.Frontier
 import GkrKeccak.Layout
 import GkrKeccak.ZkLayout
@@ -16,12 +17,34 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.select_standard_sound
 #print axioms GkrKeccak.select_compact_sound
 #print axioms GkrKeccak.frontier_step_write_logic_sound
+#print axioms GkrKeccak.xor_pack_public_sound
+#print axioms GkrKeccak.xor_pack_public_iff
+#print axioms GkrKeccak.Constraint.tag_lt
+#print axioms GkrKeccak.compiled_fixtures_cover_constraints
+
+#print axioms GkrKeccak.Extracted.imp
+#print axioms GkrKeccak.Extracted.elim
+#print axioms GkrKeccak.distinct_pair_sound
+#print axioms GkrKeccak.first_some_sound
+#print axioms GkrKeccak.eq_or_collision
+#print axioms GkrKeccak.not_collision_of_injective
+#print axioms GkrKeccak.collision_of_length_lt
+#print axioms GkrKeccak.collision_of_enum
+#print axioms GkrKeccak.bound_collision
+#print axioms GkrKeccak.node_collision
 
 #print axioms GkrKeccak.empty_frontier
 #print axioms GkrKeccak.merkle_frontier_root_eq_tree_root
 #print axioms GkrKeccak.merkle_frontier_append_preserves
 #print axioms GkrKeccak.merkle_frontier_close_eq_full_tree
+#print axioms GkrKeccak.extract_tree_collision_sound
+#print axioms GkrKeccak.merkle_tree_binding
+#print axioms GkrKeccak.extract_bound_collision_sound
 #print axioms GkrKeccak.merkle_frontier_root_bound_no_inflation
+#print axioms GkrKeccak.extract_frontier_collision_sound
+#print axioms GkrKeccak.merkle_frontier_root_bound_binding
+#print axioms GkrKeccak.merkle_frontier_root_bound_no_inflation_of_injective
+#print axioms GkrKeccak.bound_not_injective
 
 #print axioms GkrKeccak.Layout.entry_no_overflow_and_disjoint
 #print axioms GkrKeccak.Layout.top_bit_reached
@@ -70,11 +93,13 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.ZK.Opening.row_compensation
 #print axioms GkrKeccak.ZK.Opening.lane_compensation
 #print axioms GkrKeccak.ZK.Opening.index_cross_zero
+#print axioms GkrKeccak.ZK.Opening.table_claim
+#print axioms GkrKeccak.ZK.Opening.row_sum_upper
 #print axioms GkrKeccak.ZK.Opening.kernel_complement_blinding
 
 #print axioms GkrKeccak.ZK.dummy_consistent
-#print axioms GkrKeccak.ZK.gkr_keccak_witness_indistinguishable
-#print axioms GkrKeccak.ZK.gkr_keccak_perfect_hvzk_simulator
+#print axioms GkrKeccak.ZK.stream_opening_witness_indistinguishable
+#print axioms GkrKeccak.ZK.stream_opening_perfect_hvzk
 #print axioms GkrKeccak.ZK.perfect_hvzk_counts
 #print axioms GkrKeccak.ZK.mix_shaped_iff
 #print axioms GkrKeccak.ZK.fixed_claim_simulator
@@ -94,6 +119,10 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.Sphincs.chain_iter_compose
 #print axioms GkrKeccak.Sphincs.chain_complete
 #print axioms GkrKeccak.Sphincs.target_sum_no_dominance
+#print axioms GkrKeccak.Sphincs.Binding.no_collision
+#print axioms GkrKeccak.Sphincs.not_binding
+#print axioms GkrKeccak.Sphincs.extract_layer_collision_sound
 #print axioms GkrKeccak.Sphincs.layer_binding
 #print axioms GkrKeccak.Sphincs.encoding_unique
+#print axioms GkrKeccak.Sphincs.sphincs_verify_extract
 #print axioms GkrKeccak.Sphincs.sphincs_verify_sound

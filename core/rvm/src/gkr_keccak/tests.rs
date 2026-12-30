@@ -436,17 +436,27 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "materialize large N25 programs in release")]
 fn large_indexed_blueprints_n25() -> Result<()> {
-    check_index_sizes([13, 14])
+    check_index_sizes(&[13, 14])
+}
+
+// The B = 8192 factored layout alone, fast enough for CI.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "materialize a large N25 program in release"
+)]
+fn large_indexed_blueprint_n25_log13() -> Result<()> {
+    check_index_sizes(&[13])
 }
 
 #[test]
 #[ignore = "materialize the two largest N25 programs in release"]
 fn large_indexed_blueprints_n25_max() -> Result<()> {
-    check_index_sizes([15, 16])
+    check_index_sizes(&[15, 16])
 }
 
-fn check_index_sizes(logs: [usize; 2]) -> Result<()> {
-    for log in logs {
+fn check_index_sizes(logs: &[usize]) -> Result<()> {
+    for &log in logs {
         let mut c = gkr::edsl::CircuitBuilder::new();
         let seed = c.private_word64();
         // A full block exercises the extra output address. Chain enough
@@ -499,6 +509,8 @@ fn check_large_index<const LIGHT: bool>(
             exec.equalities()
         );
         assert!(base.rows < crate::leanvm::build::HEIGHT);
+        // Keep the recorded equality checks within the documented budget.
+        assert!(exec.equalities() <= 160, "{} checks", exec.equalities());
         let [fixed, _] = base.columns;
         Ok((base.rows, exec.equalities(), fixed))
     };

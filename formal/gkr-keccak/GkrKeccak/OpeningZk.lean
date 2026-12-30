@@ -98,6 +98,52 @@ abbrev Pads (K : Type) (n : Nat) := (Lane → Column K n) × Data K n
 
 variable {n : Nat}
 
+/-- Physical index of a row in column `b` of lane `a`: chunk 4a+2b+h. -/
+def chunk (b : Bool) (a : Lane) (row : Row n) : Nat :=
+  (4*a.val + 2*b.toNat + row.1.toNat) * ZkLayout.width n + row.2.val
+
+/-- Index of a row within one column. -/
+def rowIndex (row : Row n) : Nat := row.1.toNat * ZkLayout.width n + row.2.val
+
+/-- Every cell of a table pair, lane by lane. -/
+def cells : List (Bool × Lane × Row n) :=
+  (List.finRange 32).flatMap fun a => [false, true].flatMap fun b =>
+    [false, true].flatMap fun h => (List.finRange (ZkLayout.width n)).map fun r => (b, a, (h, r))
+
+private theorem chunk_bit (k q r : Nat) (hr : r < 2^k) :
+    (q * 2^k + r).testBit k = decide (q % 2 = 1) ∧
+      (q * 2^k + r).testBit (k+1) = decide (q / 2 % 2 = 1) := by
+  have div : (q * 2^k + r) / 2^k = q := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.two_pow_pos k), Nat.div_eq_of_lt hr,
+      Nat.zero_add]
+  constructor
+  · rw [Nat.testBit_eq_decide_div_mod_eq, div]
+  · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.pow_succ, ← Nat.div_div_eq_div_mul, div]
+
+private theorem quadrant_bits (a : Nat) (b h : Bool) :
+    decide ((4*a + 2*b.toNat + h.toNat) % 2 = 1) = h ∧
+      decide ((4*a + 2*b.toNat + h.toNat) / 2 % 2 = 1) = b := by
+  cases b <;> cases h <;> simp only [Bool.toNat_false, Bool.toNat_true] <;>
+    exact ⟨by first | exact decide_eq_true (by omega) | exact decide_eq_false (by omega),
+      by first | exact decide_eq_true (by omega) | exact decide_eq_false (by omega)⟩
+
+/-- A zero factor at a bit below `m` zeroes the equality weight. -/
+private theorem eq_weight_zero (p : Nat → E) (x j : Nat) : ∀ m, j < m →
+    (if x.testBit j then p j else 1 - p j) = 0 → ZkLayout.eqWeight p x m = 0
+  | 0, hj, _ => absurd hj (Nat.not_lt_zero _)
+  | m+1, hj, h => by
+    rw [ZkLayout.eqWeight]
+    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hj) with lt | rfl
+    · rw [eq_weight_zero p x j m lt h, zero_mul]
+    · rw [h, mul_zero]
+
+private theorem eq_weight_congr (p : Nat → E) {x y : Nat} : ∀ m,
+    (∀ j, j < m → x.testBit j = y.testBit j) → ZkLayout.eqWeight p x m = ZkLayout.eqWeight p y m
+  | 0, _ => rfl
+  | m+1, h => by
+    rw [ZkLayout.eqWeight, ZkLayout.eqWeight,
+      eq_weight_congr p m fun j hj => h j (Nat.lt_succ_of_lt hj), h m (Nat.lt_succ_self m)]
+
 def joinRows (lo hi : Half n → K) : Column K n :=
   fun r => if r.1 then hi r.2 else lo r.2
 
@@ -128,6 +174,42 @@ private theorem dot_scale {I : Type} (ids : List I) (k : K) (x z : I → K) :
   | cons a ids ih =>
     change k*x a*z a + dot ids (fun i => k*x i) z = k * (x a*z a + dot ids x z)
     rw [ih, mul_add, mul_assoc]
+
+private theorem dot_append {I : Type} (xs ys : List I) (x y : I → K) :
+    dot (xs ++ ys) x y = dot xs x y + dot ys x y := by
+  induction xs with
+  | nil => exact (zero_add _).symm
+  | cons a xs ih =>
+    change x a * y a + dot (xs ++ ys) x y = (x a * y a + dot xs x y) + dot ys x y
+    rw [ih, add_assoc]
+
+private theorem dot_flatMap {A I : Type} (l : List A) (f : A → List I) (x y : I → K) :
+    dot (l.flatMap f) x y = l.foldr (fun a t => dot (f a) x y + t) 0 := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    show dot (f a ++ l.flatMap f) x y = dot (f a) x y + l.foldr _ 0
+    rw [dot_append, ih]
+
+private theorem dot_map {A I : Type} (l : List A) (g : A → I) (x y : I → K) :
+    dot (l.map g) x y = dot l (fun a => x (g a)) (fun a => y (g a)) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    show x (g a) * y (g a) + dot (l.map g) x y = _
+    rw [ih]
+    rfl
+
+private theorem dot_zero {I : Type} (l : List I) (x : I → K) : dot l x (fun _ => 0) = 0 := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    show x a * 0 + dot l x (fun _ => 0) = 0
+    rw [ih, mul_zero, add_zero]
+
+private theorem foldr_congr {A : Type} (l : List A) {F G : A → K} (h : ∀ a, F a = G a) :
+    l.foldr (fun a t => F a + t) 0 = l.foldr (fun a t => G a + t) 0 := by
+  rw [funext h]
 
 def matrix {I J : Type} (ids : List I) (m : I → J → K) : Linear K I J where
   run x j := dot ids x (fun i => m i j)
@@ -177,6 +259,9 @@ def lanePoint (j : Nat) := o.maskedPoint (N-6+j)
 
 variable [Ext3 K E]
 
+private theorem limbs_zero : Ext3.limbs (K := K) (0 : E) = 0 := by
+  simpa using Ext3.limbs_add (K := K) (0 : E) 0
+
 def lowWeight : Linear K (Half N) Limb :=
   matrix (List.finRange _) fun r => Ext3.limbs (ZkLayout.eqWeight o.indexPoint r.val (N-7))
 
@@ -191,8 +276,7 @@ def odd := o.laneMap true
 
 def masked : Linear K (Lane × Half N) Limb :=
   matrix ((List.finRange 32).flatMap fun a => (List.finRange _).map fun r => (a,r)) fun j =>
-    Ext3.limbs (ZkLayout.eqWeight o.maskedPoint
-      ((4*j.1.val+1) * ZkLayout.width N + j.2.val) N)
+    Ext3.limbs (ZkLayout.eqWeight o.maskedPoint (chunk false j.1 (true, j.2)) N)
 
 def indexValue (v : Bool × Lane × Limb → K) : E :=
   let term := fun b (a : Lane) =>
@@ -211,18 +295,19 @@ def lowQuery (u : Half N → K) := o.rs.run (joinRows u 0)
 def combination (basis : Limb → Half N → K) (a : Limb → K) (r : Half N) :=
   a 0 * basis 0 r + a 1 * basis 1 r + a 2 * basis 2 r
 
-/-- Explicit good-event certificates for the fixed challenges. Interpolation
+/-- Explicit good-event certificates for the fixed challenges. `highRow` and
+`evenLane` make the masked point select the witness quadrant (`table_claim`,
+`row_sum_upper`), and `minIndex` keeps the index point off it. Interpolation
 is on query values, so repeated queries share a coordinate. The two rank
-tests are right inverses on three and eighteen K coordinates respectively. -/
+tests are right inverses on three and eighteen K coordinates respectively.
+Rust checks the parameter ranges and row budget under which such
+certificates exist; the proofs use only the certificates. -/
 structure BatchGuard where
-  logRange : 6 ≤ l ∧ l ≤ 16
   minIndex : 16 ≤ i
-  maxIndex : i ≤ 26
   highRow : o.maskedPoint (N-7) = 1
   evenLane : o.lanePoint 0 = 0
   nonzero : ∀ j, o.coins j ≠ 0
   factors : ∀ j : Fin 6, o.lanePoint j.val ≠ 1 ∧ o.lanePoint j.val + o.coins j ≠ 1
-  fits : o.qs.length + 3 ≤ ZkLayout.width N
   interpolate : (Query o.qs → K) → Half N → K
   rs_right : ∀ y, o.lowQuery (interpolate y) = y
   basis : Limb → Half N → K
@@ -392,17 +477,87 @@ theorem index_cross_zero (il : 16 ≤ i) (w : Data K N) (a : Lane) : o.cross w a
 
 def claim (w : Data K N) : E := Ext3.fromLimbs (o.masked.run (fun j => w j.1 j.2))
 
+/-- The masked evaluation of every cell of a table pair, in K limbs. -/
+def full : Linear K (Bool × Lane × Row N) Limb :=
+  matrix cells fun j => Ext3.limbs (ZkLayout.eqWeight o.maskedPoint (chunk j.1 j.2.1 j.2.2) N)
+
+/-- The claim the prover sends: the whole table pair at the masked point. -/
+def tableClaim (t : TablePair K N) : E := Ext3.fromLimbs (o.full.run fun j => t j.1 j.2.1 j.2.2)
+
+private theorem committed_ge (il : 16 ≤ i) : 7 ≤ N :=
+  Nat.le_trans (by omega) (Nat.le_max_right _ (i+1))
+
+include g in
+/-- `highRow` zeroes the pad half of every column and `evenLane` the whole
+pad column of every lane, so only the witness quadrant reaches the claim. -/
+theorem table_claim (w : Data K N) (p : Pads K N) : o.tableClaim (table w p) = o.claim w := by
+  have hN : 7 ≤ N := committed_ge g.minIndex
+  have zero (b : Bool) (a : Lane) (h : Bool) (r : Half N) (hb : h = false ∨ b = true) :
+      Ext3.limbs (K := K) (ZkLayout.eqWeight o.maskedPoint (chunk b a (h, r)) N) = 0 := by
+    have bits := chunk_bit (N-7) (4*a.val + 2*b.toNat + h.toNat) r.val r.isLt
+    have ⟨bh, bb⟩ := quadrant_bits a.val b h
+    suffices ZkLayout.eqWeight o.maskedPoint (chunk b a (h, r)) N = 0 by rw [this, limbs_zero]
+    rcases hb with rfl | rfl
+    · have t : (chunk b a (false, r)).testBit (N-7) = false := bits.1.trans bh
+      apply eq_weight_zero _ _ (N-7) N (by omega)
+      rw [t, g.highRow]
+      exact (sub_eq_add 1 1).trans (add_self 1)
+    · have t : (chunk true a (h, r)).testBit (N-7+1) = true := bits.2.trans bb
+      apply eq_weight_zero _ _ (N-7+1) N (by omega)
+      rw [t, show N - 7 + 1 = N - 6 by omega]
+      exact g.evenLane
+  unfold tableClaim claim
+  congr 1
+  funext c
+  change dot _ _ _ = dot _ _ _
+  unfold cells
+  rw [dot_flatMap, dot_flatMap]
+  apply foldr_congr
+  intro a
+  simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, dot_append, dot_map,
+    zero _ _ false _ (.inl rfl), zero true _ _ _ (.inr rfl), zero_apply, dot_zero,
+    zero_add, add_zero]
+  rfl
+
 -- Retain the entire contraction per lane before the public index weighting.
 def indexRows (w : Data K N) (p : Pads K N) (j : Bool × Lane × Limb) : K :=
   o.weight.run (table w p j.1 j.2.1) j.2.2 +
     if j.1 then 0 else o.cross w j.2.1 j.2.2
 
 /-- Contract one of the six retained coordinates against the first row
-kernel. The high-row selector is one, so only the upper half contributes. -/
+kernel, over both halves of every row. -/
 def rowSum (f : Row N → Coord → K) (j : Fin 6) : E :=
   (List.finRange (ZkLayout.width N)).foldr (fun r z =>
+    Ext3.fromLimbs (fun c => f (false,r) (j,c)) *
+      ZkLayout.eqWeight o.maskedPoint (rowIndex (false, r)) (N-6) +
     Ext3.fromLimbs (fun c => f (true,r) (j,c)) *
-      ZkLayout.eqWeight o.maskedPoint r.val (N-7) + z) 0
+      ZkLayout.eqWeight o.maskedPoint (rowIndex (true, r)) (N-6) + z) 0
+
+include g in
+/-- `highRow` zeroes the lower half, so only the upper half contributes. -/
+theorem row_sum_upper (f : Row N → Coord → K) (j : Fin 6) :
+    o.rowSum f j = (List.finRange (ZkLayout.width N)).foldr (fun r z =>
+      Ext3.fromLimbs (fun c => f (true,r) (j,c)) *
+        ZkLayout.eqWeight o.maskedPoint r.val (N-7) + z) 0 := by
+  have hN : 7 ≤ N := committed_ge g.minIndex
+  have e6 : N - 6 = N - 7 + 1 := by omega
+  have half (h : Bool) (r : Half N) : (rowIndex (h, r)).testBit (N-7) = h :=
+    (chunk_bit (N-7) h.toNat r.val r.isLt).1.trans (by cases h <;> rfl)
+  have low (r : Half N) : ZkLayout.eqWeight o.maskedPoint (rowIndex (false, r)) (N-6) = 0 := by
+    rw [e6]
+    apply eq_weight_zero _ _ (N-7) _ (Nat.lt_succ_self _)
+    rw [half, g.highRow]
+    exact (sub_eq_add 1 1).trans (add_self 1)
+  have high (r : Half N) : ZkLayout.eqWeight o.maskedPoint (rowIndex (true, r)) (N-6) =
+      ZkLayout.eqWeight o.maskedPoint r.val (N-7) := by
+    rw [e6, ZkLayout.eqWeight, half, g.highRow, ite_eq_left rfl, mul_one]
+    apply eq_weight_congr
+    intro k hk
+    show (1 * 2^(N-7) + r.val).testBit k = _
+    rw [Nat.one_mul]
+    exact Nat.testBit_two_pow_add_gt hk r.val
+  unfold rowSum
+  simp only [low, high, mul_zero, zero_add]
 
 def leftMessages (f : Row N → Coord → K) (target : E) : List (E × E) :=
   let js := List.finRange 6
@@ -437,8 +592,8 @@ structure View (K E : Type) (n : Nat) (qs : List K) where
 
 def view (w : Data K N) (p : Pads K N) : View K E N o.qs :=
   ⟨fun b a => o.rs.run (table w p b a), o.folds (table w p),
-    o.indexRows w p, o.claim w, o.indexValue (o.indexRows w p),
-    o.mixedMessages (o.folds (table w p)) (o.claim w) (o.indexRows w p)⟩
+    o.indexRows w p, o.tableClaim (table w p), o.indexValue (o.indexRows w p),
+    o.mixedMessages (o.folds (table w p)) (o.tableClaim (table w p)) (o.indexRows w p)⟩
 
 private theorem table_add (w d : Data K n) (p q : Pads K n) :
     table (w+d) (p+q) = table w p + table d q := by
@@ -477,7 +632,7 @@ theorem kernel_complement_blinding (w v : Data K N) (target : E)
       o.index_cross_zero g.minIndex, zero_apply, add_zero]
   change o.view w p = o.view v (p+q)
   unfold view
-  rw [idx, fq, hw, hv]
+  rw [idx, fq, o.table_claim g w p, o.table_claim g v (p+q), hw, hv]
   congr 1
   funext b a
   simp only [tv, add_apply, o.rs.add, (zero _ _).1, add_zero]

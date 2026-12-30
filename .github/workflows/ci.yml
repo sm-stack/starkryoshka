@@ -70,14 +70,15 @@ jobs:
         run: |
           cargo test --locked --release -j 1 -p starkryoshka-cli replay_pinned_statements
           cargo test --locked --release -j 1 -p starkryoshka-l1-verifier --lib --features prover
-      - name: Check the recorded verifier and pinned depth-32 key
+      - name: Check the recorded verifier, pinned depth-32 key and B = 8192 index
         if: matrix.suite == 'rvm'
         run: |
           cargo test --locked --release -j 1 -p starkryoshka-rvm --lib \
             --features gkr-keccak,test-vectors -- --exact \
             gkr_keccak::tests::gkr_keccak_depth32 \
             gkr_keccak::tests::blueprint_execution_adversarial \
-            gkr_keccak::tests::blueprint_execution_binding_completeness
+            gkr_keccak::tests::blueprint_execution_binding_completeness \
+            gkr_keccak::tests::large_indexed_blueprint_n25_log13
 
   lean-formal:
     runs-on: ubuntu-latest
