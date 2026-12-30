@@ -53,6 +53,11 @@ impl<H: HashSuite> BlueprintVk<H> {
     pub fn index_n(&self) -> usize {
         self.index_n
     }
+    /// Number of public words bound by the indexed program.
+    #[must_use]
+    pub fn public_count(&self) -> usize {
+        self.public
+    }
     /// Common WHIR dimension. Reserve at least one disjoint selector bit.
     pub fn committed_n(&self) -> usize {
         let log = crate::packed_len(1 << self.log_batch).ilog2() as usize;

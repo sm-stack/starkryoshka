@@ -210,3 +210,40 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
     }
     Ok(())
 }
+
+#[test]
+fn sdk_blueprint_vmless_verifies() -> Result<(), crate::Error> {
+    use crate::Error;
+    use starkryoshka_rvm::registry::chain_vkey;
+    use starkryoshka_transcript::poseidon2::decode;
+
+    let metadata: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/sdk_blueprint.json"))
+            .map_err(|_| Error::Encoding)?;
+    let bytes = |field: &serde_json::Value| {
+        let hex = field
+            .as_str()
+            .and_then(|x| x.strip_prefix("0x"))
+            .ok_or(Error::Encoding)?;
+        let mut raw = [0; 32];
+        hex::decode_to_slice(hex, &mut raw).map_err(|_| Error::Encoding)?;
+        Ok::<_, Error>(raw)
+    };
+    let programs = metadata["programs"].as_array().ok_or(Error::Encoding)?;
+    assert_eq!(programs.len(), 3);
+    let chain = programs
+        .iter()
+        .map(|entry| decode(&bytes(entry)?).ok_or(Error::Encoding))
+        .collect::<Result<std::vec::Vec<_>, _>>()?;
+    let vk = bytes(&metadata["vk"])?;
+    let v = chain_vkey(&chain, &vk);
+    assert_eq!(v, bytes(&metadata["v"])?);
+    let statement = include_bytes!("../fixtures/sdk_blueprint.statement");
+    assert_eq!(statement[1..33], v);
+    assert_eq!(statement[33..], bytes(&metadata["pvh"])?);
+    // Exercise the same statement, framing and proof-section mutations as the other routes.
+    check(
+        statement,
+        include_bytes!("../fixtures/vmless/sdk_blueprint.bin"),
+    )
+}

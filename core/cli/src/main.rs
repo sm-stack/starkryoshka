@@ -117,12 +117,34 @@ fn main() -> std::process::ExitCode {
 #[test]
 fn replay_pinned_statements() -> Result<()> {
     run(&["verify".into(), "all".into()])?;
-    assert!(replay("counter", Some(fixture("production")?.1)).is_err());
-    assert!(replay("leanvm", Some(&[])).is_err());
-    assert!(replay("leanpcs", Some(fixture("leanvm")?.1)).is_err());
-    for other in ["leanvm", "leanpcs"] {
-        assert!(replay(other, Some(fixture(GKR_KECCAK)?.1)).is_err());
-        assert!(replay(GKR_KECCAK, Some(fixture(other)?.1)).is_err());
+    for source in ROUTES {
+        let (_, proof) = fixture(source)?;
+        for target in ROUTES {
+            assert_eq!(
+                replay(target, Some(proof)).is_ok(),
+                source == target,
+                "proof from {source} on {target}"
+            );
+        }
+        let reject = |bytes: &[u8]| assert!(replay(source, Some(bytes)).is_err(), "{source}");
+        reject(&[]);
+        reject(&proof[..proof.len() - 1]);
+        let mut changed = proof.to_vec();
+        // Commitment, public messages, opening and final authentication data.
+        for i in [
+            0,
+            32,
+            32 + 3840,
+            32 + 5008,
+            proof.len() - 336,
+            proof.len() - 1,
+        ] {
+            changed[i] ^= 1;
+            reject(&changed);
+            changed[i] ^= 1;
+        }
+        changed.extend([0; 32]);
+        reject(&changed);
     }
     assert!(run(&["verify".into(), "all".into(), "proof".into()]).is_err());
     Ok(())

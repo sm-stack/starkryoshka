@@ -460,11 +460,14 @@ dependencies = [
  "hex",
  "hex-literal",
  "rayon",
+ "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-beep",
  "starkryoshka-field",
+ "starkryoshka-leanpcs",
  "starkryoshka-merkle",
  "starkryoshka-rvm",
+ "starkryoshka-sdk",
  "starkryoshka-transcript",
 ]
 

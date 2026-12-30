@@ -11,7 +11,12 @@ use starkryoshka_rvm::{
     registry,
 };
 use starkryoshka_transcript::poseidon2::{Digest, decode, encode};
-use std::{format, fs, path::PathBuf, time::Instant, vec::Vec};
+use std::{
+    format, fs,
+    path::{Path, PathBuf},
+    time::Instant,
+    vec::Vec,
+};
 type Result<T = ()> = core::result::Result<T, std::boxed::Box<dyn std::error::Error>>;
 
 #[test]
@@ -34,7 +39,7 @@ fn pipeline(prove: bool) -> Result {
     chain(
         prove,
         "leanpcs",
-        "LEANPCS_OUTPUT",
+        Artifacts::Full("LEANPCS_OUTPUT"),
         &exec.air(),
         exec.pvh,
         exec,
@@ -59,7 +64,7 @@ fn gkr_keccak(prove: bool) -> Result {
     chain(
         prove,
         "gkr_keccak",
-        "GKR_KECCAK_OUTPUT",
+        Artifacts::Full("GKR_KECCAK_OUTPUT"),
         &exec.air(),
         exec.pvh,
         exec,
@@ -67,10 +72,45 @@ fn gkr_keccak(prove: bool) -> Result {
     )
 }
 
+#[derive(Clone, Copy)]
+enum Artifacts {
+    // Compare every stage with its pin, or export to the requested directory.
+    Full(&'static str),
+    // Fresh client masks change every proof. Save only the verified outer fixture.
+    Compact,
+}
+
+impl Artifacts {
+    fn checker(&self, dir: &Path, prove: bool) -> impl Fn(&str, &[u8]) -> Result {
+        let output = match self {
+            Self::Full(name) => std::env::var_os(name).filter(|_| prove).map(PathBuf::from),
+            Self::Compact => Some(dir.to_owned()),
+        };
+        move |name: &str, bytes: &[u8]| -> Result {
+            if let Some(path) = &output {
+                fs::write(path.join(name), bytes)?;
+            } else {
+                assert!(fs::read(dir.join(name))? == bytes, "fixture drift {name}");
+            }
+            std::println!("{name} {} bytes", bytes.len());
+            Ok(())
+        }
+    }
+}
+
+fn read_commitment(path: &Path) -> Result<late::Commitment> {
+    let raw = fs::read(path)?;
+    let (digest, rest) = raw.split_first_chunk::<32>().ok_or("fixed")?;
+    Ok((
+        decode(digest).ok_or("fixed")?,
+        Fp::from_be_bytes(rest.first_chunk().ok_or("head")?).ok_or("head")?,
+    ))
+}
+
 fn chain<T: Prover + Sync>(
     prove: bool,
     route: &str,
-    variable: &str,
+    artifacts: Artifacts,
     air: &(impl Air + Sync),
     pvh: [u8; 32],
     exec: T,
@@ -78,16 +118,18 @@ fn chain<T: Prover + Sync>(
 ) -> Result {
     let start = Instant::now();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-    let output = std::env::var_os(variable)
-        .filter(|_| prove)
-        .map(PathBuf::from);
-    let check = |name: &str, bytes: &[u8]| -> Result {
-        if let Some(path) = &output {
-            fs::write(path.join(name), bytes)?;
-        } else {
-            assert!(fs::read(dir.join(name))? == bytes, "fixture drift {name}");
+    let check = artifacts.checker(&dir, prove);
+    let last = core::cell::Cell::new(start);
+    let stage = |name: &str, bytes: &[u8]| -> Result {
+        let now = Instant::now();
+        std::println!(
+            "{name} phase {:?}, {} bytes",
+            now - last.replace(now),
+            bytes.len()
+        );
+        if matches!(artifacts, Artifacts::Full(_)) {
+            check(name, bytes)?;
         }
-        std::println!("{name} {} bytes at {:?}", bytes.len(), start.elapsed());
         Ok(())
     };
 
@@ -101,11 +143,7 @@ fn chain<T: Prover + Sync>(
     let commitment = if let Some((_, fixed)) = &prepared {
         fixed.commitment()
     } else {
-        let raw = fs::read(dir.join(format!("{route}.key")))?;
-        (
-            decode(raw[..32].try_into()?).ok_or("fixed")?,
-            Fp::from_be_bytes(raw[32..40].try_into()?).ok_or("head")?,
-        )
+        read_commitment(&dir.join(format!("{route}.key")))?
     };
     let key = key_for(&exec, commitment);
     let public = PublicInputs {
@@ -118,7 +156,7 @@ fn chain<T: Prover + Sync>(
     raw.extend(key.fixed.1.to_be_bytes());
     raw.extend(public.program_vkey);
     raw.extend(public.public_values_hash);
-    check(&format!("{route}.key"), &raw)?;
+    stage(&format!("{route}.key"), &raw)?;
     let (statement, bridge_key) = registered_bridge(air, &key, public)?;
     let n25 = if let Some((base, fixed)) = prepared {
         late::prove_prepared(air, &key, public, &exec, Some(&fixed), (base, None))?
@@ -128,7 +166,7 @@ fn chain<T: Prover + Sync>(
     drop(exec);
     let (bound, circuit) = bridge(air, &key, public, Some(&n25))?;
     assert_eq!(statement, bound);
-    check(&format!("{route}.n25"), &n25)?;
+    stage(&format!("{route}.n25"), &n25)?;
     let mut wrong = public;
     wrong.public_values_hash[0] ^= 1;
     assert!(late::verify(air, &key, wrong, &n25).is_err());
@@ -142,7 +180,7 @@ fn chain<T: Prover + Sync>(
             fs::read(dir.join(name))?
         };
         rvm::verify(key, statement, &bytes)?;
-        check(name, &bytes)?;
+        stage(name, &bytes)?;
         Ok(bytes)
     };
     let n22 = layer(&bridge_key, statement, circuit, &format!("{route}.n22"))?;
@@ -160,10 +198,9 @@ fn chain<T: Prover + Sync>(
         outer.program_vkey
     );
     assert_eq!(outer.public_values_hash, public.public_values_hash);
-    registration(route, chain, public, outer, check)?;
     let n17 = if prove {
         let (core, checked) = vmless::prove_checked_core(outer, &table)?;
-        check(&format!("{route}.n19"), &core)?;
+        stage(&format!("{route}.n19"), &core)?;
         checked.prove()?
     } else {
         vmless::verify_core(outer, &fs::read(dir.join(format!("{route}.n19")))?)?;
@@ -171,6 +208,12 @@ fn chain<T: Prover + Sync>(
     };
     assert!(n17.len() <= 39_424);
     vmless::verify(outer, &n17)?;
+    std::println!(
+        "outer phase {:?}, chain {:?}",
+        last.get().elapsed(),
+        start.elapsed()
+    );
+    registration(route, chain, public, outer, &check)?;
     check(&format!("vmless/{route}.bin"), &n17)
 }
 
@@ -215,4 +258,74 @@ fn registered_bridge(
         program: complete(policy, blank)?.program_digest(),
     };
     Ok((statement, bridge_key))
+}
+
+#[test]
+#[ignore = "prove all five stages live from an SDK EDSL blueprint"]
+fn generate_sdk_blueprint_chain() -> Result {
+    use rvm::gkr_keccak::BlueprintExecution;
+    use starkryoshka_sdk::{CircuitBuilder, Inputs, KeccakMode::Keccak256, Poseidon2Goldilocks};
+
+    // Append a checked sum to a depth-two tree with one occupied leaf.
+    let start = Instant::now();
+    let mut c = CircuitBuilder::new();
+    let a = c.private_word96();
+    let b = c.private_word96();
+    let sum = c.checked_add96(a, b);
+    let limit = c.public_word96();
+    c.assert_le96(sum, limit);
+    let leaf = c.keccak256(&sum.words());
+    let mut frontier = [c.private_digest(), c.const_digest([0; 32])];
+    let count = c.public_word64();
+    let old = c.merkle_frontier_root_bound(Keccak256, &frontier, count);
+    let before = c.public_digest();
+    c.assert_eq_digest(old, before);
+    let next = c.merkle_frontier_append(Keccak256, &mut frontier, count, leaf);
+    let new = c.merkle_frontier_root_bound(Keccak256, &frontier, next);
+    let after = c.public_digest();
+    c.assert_eq_digest(new, after);
+    let bp = c.compile().map_err(|_| "blueprint layout")?;
+
+    let hash = |words: &[u64]| {
+        let input: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let block = starkryoshka_leanpcs::sponge_block(&input, 1);
+        core::array::from_fn::<_, 4, _>(|i| u64::from_le_bytes(block.as_chunks().0[i]))
+    };
+    let left = [7; 4];
+    let empty = hash(&[0; 8]);
+    let bound = |right, count| {
+        let parent = hash(&[left, right].concat());
+        let root = hash(&[parent, empty].concat());
+        hash(&[
+            u64::from_le_bytes(*b"front/v1"),
+            root[0],
+            root[1],
+            root[2],
+            root[3],
+            count,
+        ])
+    };
+    let inputs = Inputs {
+        words: [[u64::MAX, 0, 3, 0], left].concat(),
+        bits: std::vec![],
+    };
+    let mut public = std::vec![10, 1, 1];
+    public.extend(bound([0; 4], 1));
+    public.extend(bound(hash(&[2, 1]), 2));
+    assert!(bp.eval_native(&inputs, &public));
+    let key = bp.preprocess::<Poseidon2Goldilocks>()?;
+    let proof = key
+        .prove_succinct(&inputs, &public)
+        .map_err(|_| "client proof")?;
+    let exec = BlueprintExecution::<false>::new(key.vk(), &public, &proof)?;
+    std::println!("SDK through verified execution {:?}", start.elapsed());
+    chain(
+        true,
+        "sdk_blueprint",
+        Artifacts::Compact,
+        &exec.air(),
+        exec.pvh,
+        exec,
+        BlueprintExecution::<false>::key,
+    )
 }

@@ -1,0 +1,1 @@
+../../../tarn/l1-verifier/contracts/registry/Poseidon2Goldilocks.sol

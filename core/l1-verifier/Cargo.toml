@@ -27,6 +27,9 @@ starkryoshka-rvm.workspace = true
 starkryoshka-transcript.workspace = true
 
 [dev-dependencies]
+serde_json = "1"
+starkryoshka-sdk = { path = "../../sdk/starkryoshka-sdk" }
+starkryoshka-leanpcs = { path = "../leanpcs" }
 hex-literal.workspace = true
 hex = "0.4"
 starkryoshka-rvm = { workspace = true, features = ["test-vectors", "gkr-keccak"] }

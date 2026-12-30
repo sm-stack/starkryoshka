@@ -1,6 +1,6 @@
 # Verify a wrapped proof on Ethereum
 
-All five routes share one logical verifier deployment. The
+All eight test routes share one verifier deployment. The
 [registry](../tarn/l1-verifier/contracts/registry/ProgramChainRegistry.sol)
 authenticates program chains and calls [Dispatch](../tarn/l1-verifier/contracts/Dispatch.sol),
 which checks the L1 reduction and opening. The
@@ -23,7 +23,7 @@ Failures revert. The alternative registry call `verify` takes the registered
 chain key and returns the chain index and canonical inner key. Check both.
 The [CLI](../core/cli/src/main.rs) and [fixture metadata](../core/l1-verifier/fixtures/)
 illustrate the statements. The replay uses VM IDs 0 for ZisK, 1 for SP1,
-and 3 for leanVM, leanPCS and GKR-Keccak. Never infer a chain from VM ID alone.
+and 3 for the remaining routes, including the SDK blueprint. Never infer a chain from VM ID alone.
 
 ## Core encoding
 
@@ -38,3 +38,27 @@ Reusing this deployment removes per-app L1 verifier deployment and verifier
 audit work. Review the circuit, public input encoding, registration policy
 and application state transitions separately. A new SDK circuit needs
 a compatible wrapper and registered key before L1 use.
+
+## Local Osaka tests
+
+Run `forge test --root contracts -vv` from the repository root. The suite
+deploys the reduction, opening, Dispatch and registry once for all eight
+routes. It measures `verifyFor` with `gasleft()` in the calling contract.
+The numbers include ABI encoding and reflect account warming within one
+test transaction. The cold replay above measures separate transactions.
+
+Dispatch and ProgramChainRegistry import generated files by relative path.
+The suite compares both local sources byte for byte with their frozen
+originals before deployment. Symlinks supply the registry dependencies
+and preserve the original compiler paths for Dispatch. The libraries under
+`test/generated/` contain the pinned Tarn creation code.
+The registry constructor checks all four verifier runtime hashes and the
+Dispatch runtime hash. The test also compares deployed code hashes directly
+with the frozen manifest. The compiler targets Prague with solc 0.8.28 and
+Foundry executes the tests on Osaka.
+
+The SDK example uses the same verification path as the other fixtures.
+To regenerate its three compact files from a fresh masked client proof, run
+`cargo test --locked --release -j 1 -p starkryoshka-l1-verifier --features prover --lib generate_sdk_blueprint_chain -- --ignored --nocapture`.
+This opt-in test generates all five stages and verifies the outer proof
+before writing the statement, registration JSON and proof.

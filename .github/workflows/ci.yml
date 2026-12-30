@@ -38,3 +38,52 @@ jobs:
             -p starkryoshka-leanvm-verifier
           cargo test --locked --release -j 1 --lib --manifest-path prover/prover-isa/Cargo.toml \
             --target-dir target
+
+  rust-e2e:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [clients, sdk, wrappers, rvm]
+    env:
+      # Avoid repeated whole-program linking and concurrent large proof tables.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RUST_TEST_THREADS: "1"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove and verify client circuits and openings
+        if: matrix.suite == 'clients'
+        run: |
+          cargo test --locked --release -j 1 --lib --features prover \
+            -p starkryoshka-gkr-keccak -p starkryoshka-leanpcs
+      - name: Exercise the SDK suites and examples
+        if: matrix.suite == 'sdk'
+        run: |
+          cargo test --locked --release -j 1 -p starkryoshka-sdk --test suites
+          for example in merkle_membership pq_signature_verify shielded_transfer; do
+            cargo run --locked --release -j 1 -p starkryoshka-sdk --example "$example"
+          done
+      - name: Replay the CLI matrix and wrapped proofs
+        if: matrix.suite == 'wrappers'
+        run: |
+          cargo test --locked --release -j 1 -p starkryoshka-cli replay_pinned_statements
+          cargo test --locked --release -j 1 -p starkryoshka-l1-verifier --lib --features prover
+      - name: Check the recorded verifier and pinned depth-32 key
+        if: matrix.suite == 'rvm'
+        run: |
+          cargo test --locked --release -j 1 -p starkryoshka-rvm --lib \
+            --features gkr-keccak,test-vectors -- --exact \
+            gkr_keccak::tests::gkr_keccak_depth32 \
+            gkr_keccak::tests::blueprint_execution_adversarial
+
+  osaka:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.7.1
+      - name: Verify eight routes on the Osaka EVM
+        run: forge test --root contracts -vv

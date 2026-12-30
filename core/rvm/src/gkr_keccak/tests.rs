@@ -113,8 +113,14 @@ fn statement_and_framing() -> Result<()> {
 #[test]
 #[cfg(feature = "test-vectors")]
 fn malformed_trace() -> Result<()> {
+    reject_malformed(fixture::execution()?)
+}
+
+fn reject_malformed<T: crate::leanvm::build::Program>(
+    mut exec: crate::leanvm::build::Binary<T>,
+) -> Result<()> {
     use starkryoshka_leanpcs::witness::Input;
-    let mut exec = fixture::execution()?;
+    assert!(exec.base()?.rows < crate::leanvm::build::HEIGHT);
     exec.w.paths[0].zeros = 1;
     assert!(matches!(exec.base(), Err(RvmError::Statement)));
     exec.w.paths[0].zeros = 0;
@@ -501,4 +507,112 @@ fn check_large_index<const LIGHT: bool>(
     assert_eq!((rows, checks), (other_rows, other_checks));
     assert!(fixed == other_fixed, "fixed columns changed across proofs");
     Ok(())
+}
+
+#[test]
+fn blueprint_execution_adversarial() -> Result<()> {
+    reject_blueprint_replay::<false>()?;
+    reject_blueprint_replay::<true>()
+}
+
+fn reject_blueprint_replay<const LIGHT: bool>() -> Result<()> {
+    use gkr::{BlueprintVk, blueprint::Inputs, edsl::CircuitBuilder};
+    use starkryoshka_leanpcs::E;
+    use starkryoshka_transcript::poseidon2::decode;
+
+    // Equal operands give both programs the same valid witness and public digest,
+    // while the two orders produce distinct wiring with no extra output lanes.
+    let build = |reverse| {
+        let mut c = CircuitBuilder::new();
+        let x = c.private_word64();
+        let y = c.const_word64(7);
+        let words = if reverse { [y, x] } else { [x, y] };
+        let digest = c.keccak256(&words);
+        let expected = c.public_digest();
+        c.assert_eq_digest(digest, expected);
+        c.compile().map_err(|_| RvmError::Statement)
+    };
+    let a = build(false)?;
+    let b = build(true)?;
+    let inputs = Inputs {
+        words: std::vec![7],
+        bits: std::vec![],
+    };
+    let block = starkryoshka_leanpcs::sponge_block(&7u64.to_le_bytes().repeat(2), 1);
+    let public = core::array::from_fn::<_, 4, _>(|i| u64::from_le_bytes(block.as_chunks().0[i]));
+    assert!(a.eval_native(&inputs, &public) && b.eval_native(&inputs, &public));
+    let key = a
+        .preprocess::<Poseidon2<LIGHT>>()
+        .map_err(|_| RvmError::Statement)?;
+    let other = b
+        .preprocess::<Poseidon2<LIGHT>>()
+        .map_err(|_| RvmError::Statement)?
+        .vk();
+    let vk = key.vk();
+    assert_eq!(a.batch_size(), b.batch_size());
+    assert_eq!(vk.header(), other.header());
+    assert_ne!(vk.commitment(), other.commitment());
+    let proof = key
+        .prove_succinct(&inputs, &public)
+        .map_err(|_| RvmError::Relation)?;
+    let reject = |key, words: &[u64], candidate: &gkr::SuccinctProof<Poseidon2<LIGHT>>| {
+        assert!(matches!(
+            BlueprintExecution::<LIGHT>::new(key, words, candidate),
+            Err(RvmError::Relation)
+        ));
+    };
+    let mut changed = public;
+    changed[0] ^= 1;
+    reject(vk, &changed, &proof);
+    reject(other, &public, &proof);
+    let rebuild = |program, root, count| {
+        BlueprintVk::<Poseidon2<LIGHT>>::from_parts(
+            program,
+            root,
+            a.batch_size(),
+            0,
+            count,
+            vk.index_n(),
+        )
+        .map_err(|_| RvmError::Statement)
+    };
+    let program = a.verifying_key();
+    let root = vk.index_root();
+    let count = public.len();
+    assert_eq!(rebuild(program, root, count)?.commitment(), vk.commitment());
+    // Reconstruct both commitments with A's dimensions, including zero extra rows.
+    assert_eq!(
+        rebuild(b.verifying_key(), other.index_root(), count)?.commitment(),
+        other.commitment()
+    );
+    let mut flipped = encode(root);
+    flipped[7] ^= 1;
+    reject(
+        rebuild(program, decode(&flipped).ok_or(RvmError::Encoding)?, count)?,
+        &public,
+        &proof,
+    );
+    let mut altered = program;
+    altered[0] ^= 1;
+    reject(rebuild(altered, root, count)?, &public, &proof);
+    reject(rebuild(program, root, count + 1)?, &public, &proof);
+
+    for mutation in 0..6 {
+        let mut bad = proof.clone();
+        let body = &mut bad.proof;
+        match mutation {
+            0 => {
+                body.stream.pop();
+            }
+            1 => body.stream.push(E::ZERO),
+            2 => body.stream[0] += E::ONE,
+            3 => {
+                body.opening.pop();
+            }
+            4 => body.opening.push(0),
+            _ => body.opening[0] ^= 1,
+        }
+        reject(vk, &public, &bad);
+    }
+    reject_malformed(BlueprintExecution::<LIGHT>::new(vk, &public, &proof)?)
 }

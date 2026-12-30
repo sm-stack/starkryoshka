@@ -1,0 +1,20 @@
+[profile.default]
+src = "src"
+test = "test"
+libs = []
+solc = "0.8.28"
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+evm_version = "osaka"
+# solc 0.8.28 caps its compiler target at Prague. Pin the execution fork separately.
+hardfork = "osaka"
+allow_paths = ["../tarn/l1-verifier/contracts"]
+fs_permissions = [
+  { access = "read", path = "../tarn/l1-verifier/MANIFEST.json" },
+  { access = "read", path = "../tarn/l1-verifier/contracts" },
+  { access = "read", path = "contracts" },
+  { access = "read", path = "../core/l1-verifier/fixtures" },
+  { access = "read", path = "../adapters/sp1-verifier/fixtures" },
+  { access = "read", path = "../adapters/zisk-verifier/fixtures" },
+]

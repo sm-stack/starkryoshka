@@ -248,6 +248,10 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
                 c.width
             };
         }
+        // The statement tag accounts for the first word.
+        if words - 1 != self.app.0.public_count() {
+            return Err(RvmError::Statement);
+        }
         // Tag, leaf header, feed, four canonical lanes, four public checks.
         rows += 12 + 3 * words.div_ceil(9) + (8 * words).div_ceil(12);
         // Application key and header, fixed index root and its canonical copy.
