@@ -15,8 +15,8 @@ MATERIALIZED = {
 }
 
 # (batch, index log, active rows, equality checks) from indexed_blueprint_n25.
-INDEXED_N25 = (2048, 17, 399_269, 101)
-INDEXED_N25_RATE4 = (2048, 17, 445_517, 108)
+INDEXED_N25 = (4096, 18, 410_331, 103)
+INDEXED_N25_RATE4 = (4096, 18, 458_106, 110)
 
 
 def dimensions(depth):

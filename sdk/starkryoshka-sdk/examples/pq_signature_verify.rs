@@ -1,5 +1,6 @@
 //! Verify a standard leanSPHINCS signature and membership of the signing key.
-//! The key, message, tree root and WOTS+C schedule are public.
+//! The key, message and tree root are public. The circuit is the same for
+//! every signature, so one verifying key serves all signers.
 mod common;
 use common::keccak;
 use starkryoshka_sdk::{
@@ -25,14 +26,7 @@ fn main() -> Result<(), &'static str> {
     let key = from_fn(|_| c.public_word64());
     let msg = from_fn(|_| c.public_word64());
     let sig: Vec<_> = private.words.iter().map(|_| c.private_word64()).collect();
-    verify_lean_sphincs(
-        &mut c,
-        LeanSphincsParams::STANDARD,
-        key,
-        msg,
-        &sig,
-        &signature::DIGITS,
-    );
+    verify_lean_sphincs(&mut c, LeanSphincsParams::STANDARD, key, msg, &sig);
 
     let leaf = c.keccak256(&key);
     let siblings: [_; 32] = from_fn(|i| {

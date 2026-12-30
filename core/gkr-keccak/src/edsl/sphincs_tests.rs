@@ -1,8 +1,11 @@
 //! Independent byte-oriented reference. The standard vector is from
 //! leanVM 6a633f64 `lean_sphincs/tests/lean_sphincs/known_answer.hex`
 //! (MIT OR Apache-2.0), seed byte i = (37*i+11) mod 256.
-use super::{Builder, LeanSphincsParams as Params, verify_lean_sphincs};
-use crate::blueprint::Inputs;
+use super::{Builder, LeanSphincsParams as Params, reached, verify_lean_sphincs};
+use crate::{
+    blueprint::{Blueprint, Inputs},
+    edsl::Op,
+};
 use alloc::{vec, vec::Vec};
 use core::array::from_fn;
 use starkryoshka_leanpcs::Poseidon2Rate4;
@@ -64,21 +67,34 @@ impl Address {
 fn digest(r: &[u8], pk: &[u8], m: &[u8]) -> [u8; 32] {
     hash(&[r, pk, b"\0\x12leanSPHINCS:160-v1", m])
 }
+// Bottom tree and leaf index of a message digest.
+fn position(p: Params, d: &[u8; 32]) -> Option<(u64, u32)> {
+    let offset = (p.a * p.k).div_ceil(8);
+    Some((
+        u64::from(u32::from_be_bytes(d[offset..offset + 4].try_into().ok()?))
+            % (1 << (p.heights[1] + p.heights[2])),
+        u32::from(d[offset + 4]) % (1 << p.heights[0]),
+    ))
+}
+fn forest_index(p: Params, d: &[u8; 32], c: usize) -> Option<u32> {
+    Some(
+        (c * p.a..(c + 1) * p.a).fold(u32::try_from(c).ok()?, |x, j| {
+            2 * x + u32::from(d[j / 8] >> (7 - j % 8) & 1)
+        }),
+    )
+}
 fn verify(p: Params, pk: &[u8], m: &[u8], mut sig: &[u8]) -> Option<Vec<u8>> {
     let d = digest(sig.split_off(..20)?, pk, m);
-    let offset = (p.a * p.k).div_ceil(8);
+    let (tree, leaf) = position(p, &d)?;
     let mut key = Address {
         seed: pk[..20].try_into().ok()?,
         layer: 0,
-        tree: u64::from(u32::from_be_bytes(d[offset..offset + 4].try_into().ok()?))
-            % (1 << (p.heights[1] + p.heights[2])),
-        leaf: u32::from(d[offset + 4]) % (1 << p.heights[0]),
+        tree,
+        leaf,
     };
     let mut roots = Vec::new();
     for c in 0..p.k {
-        let idx = (c * p.a..(c + 1) * p.a).fold(u32::try_from(c).ok()?, |x, j| {
-            2 * x + u32::from(d[j / 8] >> (7 - j % 8) & 1)
-        });
+        let idx = forest_index(p, &d, c)?;
         let node = key.th(3, 0, idx, sig.split_off(..20)?);
         roots.extend(key.fold(3, idx, node, sig.split_off(..20 * p.a)?));
     }
@@ -106,48 +122,64 @@ fn verify(p: Params, pk: &[u8], m: &[u8], mut sig: &[u8]) -> Option<Vec<u8>> {
     (sig.is_empty() && pk[20..] == signed).then_some(digits)
 }
 
-// Deterministic, synthetic signer for the tiny profile. Keep one leaf in
-// each tree, with fixed siblings, and choose R to address those leaves.
-fn sign(msg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let p = Params::TEST;
-    let key = Address {
+// Deterministic, synthetic signer. Paths use fixed siblings, so each layer
+// signs whatever root lies below it. Only the top leaf fixes PK.root: keep
+// leaf zero and choose R to address it.
+fn sign(p: Params, msg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let secret = |layer: u8, i: u32| Some([layer * 40 + u8::try_from(i).ok()?; 20]);
+    let chains = u32::try_from(p.chains).ok()?;
+    let climb = |k: Address| {
+        let ends = (0..chains)
+            .map(|i| Some(k.chain(i, 0..15, secret(k.layer, i)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let path = vec![9; 20 * p.heights[usize::from(k.layer)]];
+        Some((
+            k.fold(2, k.leaf, k.th(1, 0, 0, ends.as_flattened()), &path),
+            path,
+        ))
+    };
+    let mut key = Address {
         seed: [3; 20],
+        layer: 2,
         tree: 0,
         leaf: 0,
-        layer: 0,
     };
-    let mut roots = Vec::new();
-    let mut fors = Vec::new();
-    for i in [0, 4] {
-        let secret = [u8::try_from(i).ok()?; 20];
-        fors.extend(secret);
-        fors.extend([7; 40]);
-        roots.extend(key.fold(3, i, key.th(3, 0, i, &secret), &[7; 40]));
-    }
-    let mut signed = key.th(4, 0, 0, &roots);
-    let mut layers = Vec::new();
-    for layer in 0..3 {
-        let k = Address { layer, ..key };
-        let (counter, digits) =
-            (0u32..).find_map(|n| k.code(signed, &n.to_be_bytes(), p).map(|d| (n, d)))?;
-        layers.extend(counter.to_be_bytes());
-        let mut ends = Vec::new();
-        for (i, x) in (0..).zip(digits) {
-            let secret = [layer * 4 + u8::try_from(i).ok()?; 20];
-            layers.extend(k.chain(i, 0..u32::from(x), secret));
-            ends.extend(k.chain(i, 0..15, secret));
-        }
-        layers.extend([9; 20]);
-        signed = k.fold(2, 0, k.th(1, 0, 0, &ends), &[9; 20]);
-    }
-    let pk = [key.seed, signed].concat();
-    let r = (0u32..).find_map(|n| {
+    let pk = [key.seed, climb(key)?.0].concat();
+    let (r, d) = (0u32..).find_map(|n| {
         let mut r = [0; 20];
         r[..4].copy_from_slice(&n.to_le_bytes());
         let d = digest(&r, &pk, msg);
-        (d[0] < 16 && d[4].trailing_zeros() >= 2 && d[5] & 1 == 0).then_some(r)
+        (position(p, &d)?.0 >> p.heights[1] == 0).then_some((r, d))
     })?;
-    Some((pk, [r.to_vec(), fors, layers].concat()))
+    (key.tree, key.leaf) = position(p, &d)?;
+    key.layer = 0;
+    let mut sig = r.to_vec();
+    let mut roots = Vec::new();
+    for c in 0..p.k {
+        let idx = forest_index(p, &d, c)?;
+        let (leaf, path) = ([u8::try_from(c).ok()?; 20], vec![7; 20 * p.a]);
+        roots.extend(key.fold(3, idx, key.th(3, 0, idx, &leaf), &path));
+        sig.extend(leaf);
+        sig.extend(path);
+    }
+    let mut signed = key.th(4, 0, 0, &roots);
+    for (layer, h) in (0u8..).zip(p.heights) {
+        key.layer = layer;
+        if layer > 0 {
+            key.leaf = u32::try_from(key.tree % (1 << h)).ok()?;
+            key.tree >>= h;
+        }
+        let (counter, digits) =
+            (0u32..).find_map(|n| Some((n, key.code(signed, &n.to_be_bytes(), p)?)))?;
+        sig.extend(counter.to_be_bytes());
+        for (i, x) in (0..).zip(digits) {
+            sig.extend(key.chain(i, 0..u32::from(x), secret(layer, i)?));
+        }
+        let (root, path) = climb(key)?;
+        sig.extend(path);
+        signed = root;
+    }
+    Some((pk, sig))
 }
 fn words(b: &[u8]) -> Vec<u64> {
     b.chunks(8)
@@ -158,26 +190,63 @@ fn words(b: &[u8]) -> Vec<u64> {
         })
         .collect()
 }
-fn exercise(p: Params, pk: &[u8], m: &[u8], sig: &[u8]) -> Result<(), &'static str> {
-    let digits = verify(p, pk, m, sig).ok_or("native")?;
+// The circuit is compiled before any key, message or signature is known.
+fn circuit(p: Params) -> Result<Blueprint, &'static str> {
     let mut c = Builder::new();
     let key = from_fn(|_| c.public_word64());
     let message = from_fn(|_| c.public_word64());
-    let w = Inputs {
+    let s: Vec<_> = (0..p.signature_bytes().div_ceil(8))
+        .map(|_| c.private_word64())
+        .collect();
+    verify_lean_sphincs(&mut c, p, key, message, &s);
+    c.compile().map_err(|_| "compile")
+}
+fn inputs(sig: &[u8]) -> Inputs {
+    Inputs {
         words: words(sig),
         bits: vec![],
-    };
-    let s: Vec<_> = w.words.iter().map(|_| c.private_word64()).collect();
-    verify_lean_sphincs(&mut c, p, key, message, &s, &digits);
-    let bp = c.compile().map_err(|_| "compile")?;
-    if p.k == 17 {
-        assert_eq!(bp.permutations(), 920);
     }
-    let public = [words(pk), words(m)].concat();
-    let proof = bp
-        .prove::<Poseidon2Rate4>(&w, &public)
-        .map_err(|_| "prove")?;
-    bp.verify(&public, &proof).map_err(|_| "verify")?;
+}
+struct Case {
+    pk: Vec<u8>,
+    m: Vec<u8>,
+    sig: Vec<u8>,
+}
+/// All cases share one circuit and one indexed key.
+fn exercise(p: Params, cases: &[Case]) -> Result<Blueprint, &'static str> {
+    let bp = circuit(p)?;
+    let index = bp
+        .preprocess::<Poseidon2Rate4>()
+        .map_err(|_| "preprocess")?;
+    let vk = index.vk();
+    let mut seen = Vec::new();
+    for Case { pk, m, sig } in cases {
+        let digits = verify(p, pk, m, sig).ok_or("native")?;
+        assert!(!seen.contains(&digits), "repeated digit vector");
+        seen.push(digits);
+        let public = [words(pk), words(m)].concat();
+        let w = inputs(sig);
+        assert!(bp.eval_native(&w, &public));
+        let direct = bp
+            .prove::<Poseidon2Rate4>(&w, &public)
+            .map_err(|_| "prove")?;
+        bp.verify(&public, &direct).map_err(|_| "verify")?;
+        let indexed = index.prove_succinct(&w, &public).map_err(|_| "indexed")?;
+        vk.verify_succinct(&public, &indexed)
+            .map_err(|_| "indexed verify")?;
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(bp.verify(&bad, &direct).is_err());
+            assert!(vk.verify_succinct(&bad, &indexed).is_err());
+        }
+    }
+    let Case { pk, m, sig } = &cases[0];
+    let reject = |w: &Inputs, public: &[u64]| {
+        assert!(!bp.eval_native(w, public));
+        assert!(bp.prove::<Poseidon2Rate4>(w, public).is_err());
+        assert!(index.prove_succinct(w, public).is_err());
+    };
     // Offsets in the unpadded byte stream, independently of circuit packing.
     let counter = 20 * (1 + p.k * (p.a + 1));
     for (i, offset) in [
@@ -192,43 +261,75 @@ fn exercise(p: Params, pk: &[u8], m: &[u8], sig: &[u8]) -> Result<(), &'static s
         (2, counter + 4 + 20 * p.chains), // first hypertree path
         (2, sig.len() - 1),               // final hypertree path
     ] {
-        let mut values = [pk.to_vec(), m.to_vec(), sig.to_vec()];
+        let mut values = [pk.clone(), m.clone(), sig.clone()];
         values[i][offset] ^= 1;
         let [key, msg, signature] = values;
         assert!(verify(p, &key, &msg, &signature).is_none());
-        let bad = [words(&key), words(&msg)].concat();
-        let inputs = Inputs {
-            words: words(&signature),
+        reject(&inputs(&signature), &[words(&key), words(&msg)].concat());
+    }
+    // The four padding bytes of the last signature word must be zero.
+    let public = [words(pk), words(m)].concat();
+    for bit in [32, 63] {
+        let mut w = inputs(sig);
+        *w.words.last_mut().ok_or("signature")? ^= 1 << bit;
+        reject(&w, &public);
+    }
+    // Salts that miss the digit sum by one. All hashes and the root still
+    // agree, so a circuit with that other target accepts the same inputs
+    // and only the sum check separates the two.
+    let other = Params {
+        target: p.target - 1,
+        ..p
+    };
+    let (pk, sig) = sign(other, m).ok_or("sign")?;
+    assert!(verify(other, &pk, m, &sig).is_some() && verify(p, &pk, m, &sig).is_none());
+    let public = [words(&pk), words(m)].concat();
+    let off_target = circuit(other)?;
+    assert!(off_target.eval_native(&inputs(&sig), &public));
+    assert_ne!(off_target.verifying_key(), bp.verifying_key());
+    reject(&inputs(&sig), &public);
+    Ok(bp)
+}
+fn signed(p: Params, byte: u8) -> Result<Case, &'static str> {
+    let m = vec![byte; 40];
+    let (pk, sig) = sign(p, &m).ok_or("sign")?;
+    Ok(Case { pk, m, sig })
+}
+#[test]
+fn sphincs_digit_thresholds() -> Result<(), &'static str> {
+    let mut c = Builder::new();
+    let digit = c.private_word64();
+    let table = reached(&mut c, digit);
+    assert_eq!(table.len(), 15);
+    for bit in table {
+        let expected = c.public_word64();
+        c.assert_eq_word64(bit.0, expected);
+    }
+    let selections = c.ops.iter().filter(|op| matches!(op, Op::Select(..)));
+    assert_eq!(selections.count(), 11);
+    let bp = c.compile().map_err(|_| "compile")?;
+    for digit in 0..16 {
+        let mut public: Vec<_> = (0..15)
+            .map(|j| if digit <= j { u64::MAX } else { 0 })
+            .collect();
+        let w = Inputs {
+            words: vec![digit],
             bits: vec![],
         };
-        assert!(!bp.eval_native(&inputs, &bad));
-        assert!(bp.prove::<Poseidon2Rate4>(&inputs, &bad).is_err());
-        if i < 2 {
-            assert!(bp.verify(&bad, &proof).is_err());
+        assert!(bp.eval_native(&w, &public));
+        for j in 0..15 {
+            public[j] = !public[j];
+            assert!(!bp.eval_native(&w, &public));
+            public[j] = !public[j];
         }
     }
-    // Digits are derived, not serialized. Preserve the digit sum so that
-    // rejection exercises the encoding check inside a well-formed circuit.
-    let mut wrong = digits;
-    let other = (1..p.chains)
-        .find(|&j| wrong[j] != wrong[0])
-        .ok_or("constant code")?;
-    wrong.swap(0, other);
-    let mut c = Builder::new();
-    let key = from_fn(|_| c.public_word64());
-    let message = from_fn(|_| c.public_word64());
-    let s: Vec<_> = w.words.iter().map(|_| c.private_word64()).collect();
-    verify_lean_sphincs(&mut c, p, key, message, &s, &wrong);
-    let altered = c.compile().map_err(|_| "altered code")?;
-    assert!(!altered.eval_native(&w, &public));
-    assert!(altered.verify(&public, &proof).is_err());
     Ok(())
 }
 #[test]
 fn tiny_signature() -> Result<(), &'static str> {
-    let m = [11; 40];
-    let (pk, sig) = sign(&m).ok_or("sign")?;
-    exercise(Params::TEST, &pk, &m, &sig)
+    let p = Params::TEST;
+    exercise(p, &[signed(p, 11)?, signed(p, 12)?])?;
+    Ok(())
 }
 #[test]
 fn standard_signature() -> Result<(), &'static str> {
@@ -242,8 +343,21 @@ fn standard_signature() -> Result<(), &'static str> {
     });
     let pk = data.next().flatten().ok_or("key")?;
     let sig = data.next().flatten().ok_or("sig")?;
-    let m: Vec<_> = (0..40u8)
+    let m = (0..40u8)
         .map(|i| i.wrapping_mul(7).wrapping_add(3))
         .collect();
-    exercise(Params::STANDARD, &pk, &m, &sig)
+    let p = Params::STANDARD;
+    // The upstream vector and a synthetic signature under another key.
+    let bp = exercise(p, &[Case { pk, m, sig }, signed(p, 11)?])?;
+    std::println!(
+        "permutations={} batch={} n={}",
+        bp.permutations(),
+        bp.batch_size(),
+        bp.committed_n()
+    );
+    assert_eq!(
+        (bp.permutations(), bp.batch_size(), bp.committed_n()),
+        (2045, 4096, 20)
+    );
+    Ok(())
 }

@@ -165,7 +165,11 @@ security bound.
 height 10 and three hypertree layers of heights 5, 5 and 20. Each layer
 checks 40 base-16 digits summing to 375. Distinct equal-sum vectors must
 decrease somewhere. For fixed signature inputs, including randomness
-and salts, the digit schedule is unique. For equal layer roots,
+and salts, the digit schedule is unique. `condChain` models the fixed circuit loop, which
+computes all 15 steps and keeps the state until the step index reaches the
+digit. `cond_chain_eq_chain_iter` proves that it equals the chain started
+at the digit, and `fixed_ends_eq` lifts this to all 40 endpoints of a
+layer, so the binding results cover the fixed circuit. For equal layer roots,
 `extractLayerCollision` compares the authentication paths from the root
 down, then the leaf compression, then each chain from its last step back.
 `extract_layer_collision_sound` proves that it returns a colliding pair

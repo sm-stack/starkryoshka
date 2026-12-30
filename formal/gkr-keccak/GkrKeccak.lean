@@ -118,6 +118,9 @@ import GkrKeccak.Sphincs
 
 #print axioms GkrKeccak.Sphincs.chain_iter_compose
 #print axioms GkrKeccak.Sphincs.chain_complete
+#print axioms GkrKeccak.Sphincs.cond_chain_eq
+#print axioms GkrKeccak.Sphincs.cond_chain_eq_chain_iter
+#print axioms GkrKeccak.Sphincs.fixed_ends_eq
 #print axioms GkrKeccak.Sphincs.target_sum_no_dominance
 #print axioms GkrKeccak.Sphincs.Binding.no_collision
 #print axioms GkrKeccak.Sphincs.not_binding

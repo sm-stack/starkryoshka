@@ -20,7 +20,8 @@ cargo run --release -p starkryoshka-sdk --example pq_signature_verify
   root validity and prevent nullifier reuse.
 - [Signature](starkryoshka-sdk/examples/pq_signature_verify.rs) authenticates
   a signing key in a Merkle tree and verifies a standard leanSPHINCS vector.
-  The WOTS+C digit schedule is public and part of the circuit.
+  One fixed circuit and verifying key cover every signature. The WOTS+C
+  digits stay private.
 
 ## Choose a profile
 

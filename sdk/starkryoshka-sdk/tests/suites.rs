@@ -72,14 +72,7 @@ fn signed_frontier_transition() -> Result<(), &'static str> {
     let key = from_fn(|_| c.public_word64());
     let msg = from_fn(|_| c.public_word64());
     let sig: Vec<_> = words.iter().map(|_| c.private_word64()).collect();
-    verify_lean_sphincs(
-        &mut c,
-        LeanSphincsParams::STANDARD,
-        key,
-        msg,
-        &sig,
-        &signature::DIGITS,
-    );
+    verify_lean_sphincs(&mut c, LeanSphincsParams::STANDARD, key, msg, &sig);
 
     let start = words.len();
     let a = c.private_word96();

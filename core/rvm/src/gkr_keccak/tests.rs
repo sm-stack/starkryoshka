@@ -232,7 +232,7 @@ fn large_circuit(
     };
     use starkryoshka_leanpcs::sponge_block;
     use std::vec;
-    // The standard leanSPHINCS known-answer vector and its public WOTS+C schedule.
+    // The standard leanSPHINCS known-answer vector.
     let mut vector = include_str!("../../../gkr-keccak/src/edsl/lean_sphincs_160.hex")
         .lines()
         .map(|line| {
@@ -267,20 +267,12 @@ fn large_circuit(
         .iter()
         .map(|_| c.private_word64())
         .collect::<std::vec::Vec<_>>();
-    let digits = [
-        5, 0, 6, 14, 6, 12, 14, 9, 10, 13, 8, 8, 10, 14, 15, 14, 6, 11, 6, 15, 2, 13, 9, 14, 5, 5,
-        9, 13, 9, 13, 11, 15, 5, 11, 2, 14, 2, 10, 9, 8, 12, 11, 8, 13, 3, 14, 14, 1, 12, 13, 3,
-        11, 12, 3, 12, 11, 14, 7, 10, 8, 7, 14, 15, 0, 5, 13, 8, 13, 13, 13, 15, 7, 10, 8, 6, 11,
-        2, 4, 4, 15, 15, 15, 14, 14, 7, 4, 15, 10, 14, 1, 10, 13, 5, 13, 13, 3, 9, 13, 14, 7, 8, 3,
-        8, 12, 13, 8, 12, 8, 10, 4, 5, 8, 8, 12, 7, 6, 7, 14, 7, 6,
-    ];
     verify_lean_sphincs(
         &mut c,
         LeanSphincsParams::STANDARD,
         key,
         message,
         &signature,
-        &digits,
     );
     let mode = KeccakMode::Keccak256;
     let expected = c.public_digest();
@@ -343,7 +335,7 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
     assert_ne!(public, other_public);
     assert_eq!(
         (bp.permutations(), bp.batch_size(), bp.committed_n()),
-        (1432, 2048, 19)
+        (2557, 4096, 20)
     );
     let key = bp
         .preprocess::<Poseidon2<LIGHT>>()
@@ -375,11 +367,11 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
         exec.equalities()
     );
     assert!(base.rows < crate::leanvm::build::HEIGHT);
-    assert_eq!(key.vk().index_n(), 17);
+    assert_eq!(key.vk().index_n(), 18);
     let expected = if LIGHT {
-        (445_517, 108)
+        (458_106, 110)
     } else {
-        (399_269, 101)
+        (410_331, 103)
     };
     assert_eq!((base.rows, exec.equalities()), expected);
     let other_proof = key
