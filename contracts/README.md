@@ -25,6 +25,43 @@ The [CLI](../core/cli/src/main.rs) and [fixture metadata](../core/l1-verifier/fi
 illustrate the statements. The replay uses VM IDs 0 for ZisK, 1 for SP1,
 and 3 for the remaining routes, including the SDK blueprint. Never infer a chain from VM ID alone.
 
+## Keccak-256 public inputs
+
+A circuit wrapped with `BlueprintExecution::new_keccak` exposes the Keccak-256
+digest of its public words, which contracts recompute without Poseidon2:
+
+```text
+publicValuesHash = keccak256("starkryoshka/blueprint/keccak/v1" || word_0 || word_1 || ...)
+```
+
+Each word takes eight little-endian bytes in declaration order.
+[StarkryoshkaPublic](src/StarkryoshkaPublic.sol) encodes integers with `word64`.
+A `bytes32` digest is packed as is, without any byte swap.
+[StarkryoshkaApp](src/StarkryoshkaApp.sol) pins the registry, VM ID, chain index and inner key:
+
+```solidity
+contract Tree is StarkryoshkaApp {
+    bytes32 public root;
+    uint64 public count;
+    // The constructor passes the pinned values to StarkryoshkaApp.
+
+    function append(uint64 limit, bytes32 newRoot, bytes calldata proof) external {
+        _verifyKeccakPublic(
+            abi.encodePacked(StarkryoshkaPublic.word64(limit), StarkryoshkaPublic.word64(count), root, newRoot),
+            proof
+        );
+        root = newRoot;
+        ++count;
+    }
+}
+```
+
+`_verifyKeccakWords` accepts raw `uint64` words instead. Rust applications get
+the same digest from `starkryoshka_sdk::blueprint_keccak_hash`. The public hash
+is part of the wrapped program, so both modes of one circuit have different
+inner keys and program chains. See the
+[demo application](test/StarkryoshkaApp.t.sol) for a complete flow with a real proof.
+
 ## Core encoding
 
 The registry calls `IStarkryoshkaCore.verify(bytes)` at the **Dispatch address**.
@@ -62,3 +99,4 @@ To regenerate its three compact files from a fresh masked client proof, run
 `cargo test --locked --release -j 1 -p starkryoshka-l1-verifier --features prover --lib generate_sdk_blueprint_chain -- --ignored --nocapture`.
 This opt-in test generates all five stages and verifies the outer proof
 before writing the statement, registration JSON and proof.
+Use `generate_sdk_blueprint_keccak_chain` for the Keccak-256 fixture behind the demo application.

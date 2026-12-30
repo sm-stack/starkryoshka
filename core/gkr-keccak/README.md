@@ -277,6 +277,13 @@ little-endian word `index/v1` followed by the public words. The fixed
 program binds the index root and full commitment. A new program needs
 its own trusted fixed columns. This route makes no deployment changes.
 
+`BlueprintExecution::new_keccak` replaces that digest with the Ethereum
+Keccak-256 of the 32 bytes `starkryoshka/blueprint/keccak/v1` and the
+little-endian public words, computed by `blueprint_keccak_hash`. For B
+Keccak blocks, B = floor((32 + 8 words) / 136) + 1, the statement takes
+10 + 10,656 B + 136 (B - 1) rows. Up to 12 public words fit one block.
+The fixed columns differ, so each mode has its own program key.
+
 The exact preflight in `BlueprintExecution::rows` is checked against the
 materialized trace. Arithmetic costs 8,192 range rows, one fixed zero,
 ceil(wires / 4), ceil(checks / 4), and the cells below.

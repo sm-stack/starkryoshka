@@ -4,6 +4,7 @@ use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_field::Fp;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
+    gkr_keccak::BlueprintExecution,
     layout::{MAX_CELLS, PORTS},
     leanpcs::fixture,
     proof::late::{self, Air, Prover},
@@ -263,7 +264,22 @@ fn registered_bridge(
 #[test]
 #[ignore = "prove all five stages live from an SDK EDSL blueprint"]
 fn generate_sdk_blueprint_chain() -> Result {
-    use rvm::gkr_keccak::BlueprintExecution;
+    sdk_blueprint("sdk_blueprint", BlueprintExecution::new)
+}
+
+#[test]
+#[ignore = "prove all five stages live with the Keccak-256 public hash"]
+fn generate_sdk_blueprint_keccak_chain() -> Result {
+    sdk_blueprint("sdk_blueprint_keccak", BlueprintExecution::new_keccak)
+}
+
+type Record = fn(
+    starkryoshka_sdk::BlueprintVk<starkryoshka_sdk::Poseidon2Goldilocks>,
+    &[u64],
+    &starkryoshka_sdk::SuccinctProof<starkryoshka_sdk::Poseidon2Goldilocks>,
+) -> core::result::Result<BlueprintExecution<false>, rvm::RvmError>;
+
+fn sdk_blueprint(route: &str, record: Record) -> Result {
     use starkryoshka_sdk::Poseidon2Goldilocks;
 
     let start = Instant::now();
@@ -273,11 +289,11 @@ fn generate_sdk_blueprint_chain() -> Result {
     let proof = key
         .prove_succinct(&inputs, &public)
         .map_err(|_| "client proof")?;
-    let exec = BlueprintExecution::<false>::new(key.vk(), &public, &proof)?;
+    let exec = record(key.vk(), &public, &proof)?;
     std::println!("SDK through verified execution {:?}", start.elapsed());
     chain(
         true,
-        "sdk_blueprint",
+        route,
         Artifacts::Compact,
         &exec.air(),
         exec.pvh,

@@ -1,10 +1,14 @@
 //! Walk the materialized binary AIR by bus address. Equal byte values
 //! (especially zeros) must not disguise a dropped or duplicated input.
-use super::{BlueprintExecution, Poseidon2, Prover, Result, RvmError, blueprint_hash, gkr};
+use super::{
+    BLUEPRINT_KECCAK_DOMAIN, BlueprintExecution, Poseidon2, Prover, PublicHash, Result, RvmError,
+    gkr,
+};
 use crate::{
     air::Native,
     leanvm::{
-        ADD, CANON, FIXED, NODE, P2, PACK, PUBLIC, ROTATE, ROUTE, SOURCE, WEIGHT, WIRE,
+        ADD, CANON, CHI, FIXED, NODE, P2, PACK, PARITY, PUBLIC, ROTATE, ROUTE, SOURCE, THETA,
+        WEIGHT, WIRE,
         build::{HEIGHT, prover::row},
         tests::relation,
     },
@@ -133,7 +137,7 @@ impl Trace<'_> {
         at
     }
 
-    fn statement(&self, public: &[u64], pvh: &[u8; 32]) -> Result<usize> {
+    fn statement(&self, public: &[u64], pvh: &[u8; 32], hash: PublicHash) -> Result<usize> {
         let words = self.inputs(Input::Public).collect::<Vec<_>>();
         assert_eq!(words.iter().map(|&(_, v)| v).collect::<Vec<_>>(), public);
         assert_eq!(
@@ -144,6 +148,9 @@ impl Trace<'_> {
                 .count(),
             public.len()
         );
+        if hash == PublicHash::Keccak256 {
+            return self.keccak_statement(&words, pvh);
+        }
         let pack = self.rows(PACK).next().ok_or(RvmError::Statement)?;
         let mut sources = alloc::vec![pack - 3];
         for (j, b) in b"index/v1".iter().enumerate() {
@@ -161,6 +168,94 @@ impl Trace<'_> {
             assert_eq!(self.fixed(r, 32 + i), 1);
             for j in 0..8 {
                 assert_eq!(self.fixed(r, j), port(r - 1, 7 - j));
+                assert_eq!(self.value(r, j).as_u64(), u64::from(pvh[8 * i + j]));
+            }
+        }
+        Ok(rows[3] + 1)
+    }
+
+    // Every absorbed byte is a pinned constant or a public source port. The
+    // first block enters the parity rows directly, later ones through THETA.
+    fn keccak_statement(&self, words: &[(usize, u64)], pvh: &[u8; 32]) -> Result<usize> {
+        const RATE: usize = 136;
+        let round = self.rows(PARITY).next().ok_or(RvmError::Statement)?;
+        let literal = round - 6;
+        let mut data = Vec::new();
+        for (i, &b) in BLUEPRINT_KECCAK_DOMAIN.iter().enumerate() {
+            let r = literal + i / 8;
+            assert_eq!(self.fixed(r, FIXED), 1);
+            assert_eq!(self.fixed(r, 32 + i % 8), u64::from(b));
+            data.push(port(r, i % 8));
+        }
+        for &(r, _) in words {
+            assert_eq!(self.fixed(r, SOURCE), 1);
+            data.extend((0..8).map(|j| port(r, j)));
+        }
+        // Whole words always leave at least eight padding bytes.
+        for (r, b) in [(round - 2, 1), (round - 1, 128)] {
+            assert_eq!(self.fixed(r, FIXED), 1);
+            assert_eq!(self.fixed(r, 32), b);
+        }
+        let zero = self.fixed(round, 4);
+        let source = usize::try_from(zero - 1).map_err(|_| RvmError::Statement)?;
+        assert_eq!(source % 16, 0);
+        assert_eq!(self.fixed(source / 16, FIXED), 1);
+        assert_eq!(self.fixed(source / 16, 32), 0);
+        data.push(port(round - 2, 0));
+        data.resize(data.len().next_multiple_of(RATE) - 1, zero);
+        data.push(port(round - 1, 0));
+
+        let blocks = data.as_chunks::<RATE>().0;
+        let rows = self.rows(PUBLIC).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4);
+        // Parity, theta, rotations and chi of one permutation.
+        let permutation = 24 * (40 + 25 * (8 + 4) + 13 * 8);
+        assert_eq!(self.rows(PARITY).count(), blocks.len() * 24 * 40);
+        assert_eq!(
+            rows[0] - round,
+            blocks.len() * permutation + (blocks.len() - 1) * RATE
+        );
+        // Chi pairs lanes, eight rows per pair.
+        let output = |end: usize, i: usize| {
+            let r = end - 104 + 8 * (i / 16) + i % 8;
+            assert_eq!(self.fixed(r, CHI), 1);
+            port(r, 4 * (i / 8 % 2) + 3)
+        };
+        let mut start = round;
+        for (n, block) in blocks.iter().enumerate() {
+            let mut state = [zero; 200];
+            if n == 0 {
+                state[..RATE].copy_from_slice(block);
+            } else {
+                for (i, lane) in state.iter_mut().enumerate() {
+                    *lane = output(start, i);
+                }
+                for (i, &b) in block.iter().enumerate() {
+                    let r = start + i;
+                    assert_eq!(self.fixed(r, THETA), 1);
+                    for (col, source) in [state[i], b, zero, zero].into_iter().enumerate() {
+                        assert_eq!(self.fixed(r, col), source);
+                        assert_eq!(self.fixed(r, 16 + col), 1);
+                    }
+                    state[i] = port(r, 4);
+                }
+                start += RATE;
+            }
+            for (i, &source) in state.iter().enumerate() {
+                let (lane, byte) = (i / 8, i % 8);
+                let r = start + 8 * (lane % 5) + byte;
+                assert_eq!(self.fixed(r, PARITY), 1);
+                assert_eq!(self.fixed(r, lane / 5), source);
+                assert_eq!(self.fixed(r, 16 + lane / 5), 1);
+            }
+            start += permutation;
+        }
+        for (i, &r) in rows.iter().enumerate() {
+            assert_eq!(r, start + i);
+            assert_eq!(self.fixed(r, 32 + i), 1);
+            for j in 0..8 {
+                assert_eq!(self.fixed(r, j), output(start, 8 * i + j));
+                assert_eq!(self.fixed(r, 16 + j), 1);
                 assert_eq!(self.value(r, j).as_u64(), u64::from(pvh[8 * i + j]));
             }
         }
@@ -395,7 +490,60 @@ impl Trace<'_> {
     }
 }
 
-pub(super) fn check<const LIGHT: bool>() -> Result<()> {
+// Alter the pinned key words, then the public hash, on the compiled rows.
+fn reject_mutations<const LIGHT: bool>(
+    exec: &BlueprintExecution<LIGHT>,
+    trace: &Trace,
+    fixed: usize,
+    hash: PublicHash,
+    public: &[u64],
+) -> Result<()> {
+    let base = trace.base;
+    // from_parts recomputes the 40-byte commitment. Mutate each actual
+    // fixed word independently, including the fifth word outside the IV.
+    let mut rel = relation(exec)?;
+    let one = exec.first(base, &rel.point)?;
+    let two = exec.second(base, &rel.point, &one, &rel.bus)?;
+    for i in 0..5 {
+        let mut open = [
+            base.columns[0].as_ref(),
+            base.columns[1].as_ref(),
+            &one,
+            &two,
+        ]
+        .map(|t| row(t, fixed + 3 * i));
+        assert_eq!(exec.air().evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        for j in 32..40 {
+            open[0][j] += Ef::ONE;
+            assert_ne!(exec.air().evaluate(&mut Native, &open, &rel), Ef::ZERO);
+            open[0][j] -= Ef::ONE;
+        }
+    }
+    // The other mode's digest of the same words must fail on every PUBLIC row.
+    let digest = match hash {
+        PublicHash::Poseidon2 => PublicHash::Keccak256,
+        PublicHash::Keccak256 => PublicHash::Poseidon2,
+    }
+    .digest(public);
+    let digest = crate::proof::lanes(&digest).map(Ef::from_base);
+    let own = rel.public;
+    for r in trace.rows(PUBLIC) {
+        let open = [
+            base.columns[0].as_ref(),
+            base.columns[1].as_ref(),
+            &one,
+            &two,
+        ]
+        .map(|t| row(t, r));
+        assert_eq!(exec.air().evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        rel.public[5..].copy_from_slice(&digest);
+        assert_ne!(exec.air().evaluate(&mut Native, &open, &rel), Ef::ZERO);
+        rel.public = own;
+    }
+    Ok(())
+}
+
+pub(super) fn check<const LIGHT: bool>(hash: PublicHash) -> Result<()> {
     let mut c = gkr::edsl::CircuitBuilder::new();
     let words = core::array::from_fn::<_, 10, _>(|_| c.public_word64());
     let digest = c.keccak256(&words);
@@ -407,9 +555,9 @@ pub(super) fn check<const LIGHT: bool>() -> Result<()> {
         .iter()
         .flat_map(|x| x.to_le_bytes())
         .collect::<Vec<_>>();
-    let hash = pcs::sponge_block(&bytes, 1);
+    let block = pcs::sponge_block(&bytes, 1);
     public.extend(
-        hash[..32]
+        block[..32]
             .as_chunks::<8>()
             .0
             .iter()
@@ -426,19 +574,21 @@ pub(super) fn check<const LIGHT: bool>() -> Result<()> {
     let proof = key
         .prove_succinct(&inputs, &public)
         .map_err(|_| RvmError::Relation)?;
-    let exec = BlueprintExecution::<LIGHT>::new(vk, &public, &proof)?;
-    assert_eq!(exec.pvh, blueprint_hash(&public));
+    let exec = BlueprintExecution::<LIGHT>::with_public_hash(vk, &public, &proof, hash)?;
+    assert_eq!(exec.pvh, hash.digest(&public));
     assert_eq!(exec.w.digests[0], proof.proof.root);
     for i in 0..public.len() {
         let mut changed = public.clone();
         changed[i] ^= 1;
-        assert_ne!(blueprint_hash(&changed), exec.pvh);
-        assert!(BlueprintExecution::<LIGHT>::new(vk, &changed, &proof).is_err());
+        assert_ne!(hash.digest(&changed), exec.pvh);
+        assert!(BlueprintExecution::<LIGHT>::with_public_hash(vk, &changed, &proof, hash).is_err());
     }
     for i in 0..4 {
         let mut altered = proof.clone();
         altered.proof.root[i] += Fp::ONE;
-        assert!(BlueprintExecution::<LIGHT>::new(vk, &public, &altered).is_err());
+        assert!(
+            BlueprintExecution::<LIGHT>::with_public_hash(vk, &public, &altered, hash).is_err()
+        );
         let mut index = vk.index_root();
         index[i] += Fp::ONE;
         let other = gkr::BlueprintVk::from_parts(
@@ -450,7 +600,9 @@ pub(super) fn check<const LIGHT: bool>() -> Result<()> {
             vk.index_n(),
         )
         .map_err(|_| RvmError::Statement)?;
-        assert!(BlueprintExecution::<LIGHT>::new(other, &public, &proof).is_err());
+        assert!(
+            BlueprintExecution::<LIGHT>::with_public_hash(other, &public, &proof, hash).is_err()
+        );
     }
     let base = exec.base()?;
     let mut trace = Trace {
@@ -459,32 +611,13 @@ pub(super) fn check<const LIGHT: bool>() -> Result<()> {
         starts: Vec::new(),
     };
     trace.arithmetic();
-    let start = trace.statement(&public, &exec.pvh)?;
+    let start = trace.statement(&public, &exec.pvh, hash)?;
     let fixed = trace.commitments(&vk, start)?;
     trace.openings(&vk, start)?;
 
-    // from_parts recomputes the 40-byte commitment. Mutate each actual
-    // fixed word independently, including the fifth word outside the IV.
-    let rel = relation(&exec)?;
-    let one = exec.first(&base, &rel.point)?;
-    let two = exec.second(&base, &rel.point, &one, &rel.bus)?;
-    for i in 0..5 {
-        let mut open = [
-            base.columns[0].as_ref(),
-            base.columns[1].as_ref(),
-            &one,
-            &two,
-        ]
-        .map(|t| row(t, fixed + 3 * i));
-        assert_eq!(exec.air().evaluate(&mut Native, &open, &rel), Ef::ZERO);
-        for j in 32..40 {
-            open[0][j] += Ef::ONE;
-            assert_ne!(exec.air().evaluate(&mut Native, &open, &rel), Ef::ZERO);
-            open[0][j] -= Ef::ONE;
-        }
-    }
+    reject_mutations(&exec, &trace, fixed, hash, &public)?;
     super::std::println!(
-        "{:?}: {} public words, {} queries, {} paths, {} rows",
+        "{:?} {hash:?}: {} public words, {} queries, {} paths, {} rows",
         exec.air(),
         public.len(),
         exec.w.queries.len(),

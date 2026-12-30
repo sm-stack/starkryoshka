@@ -270,52 +270,116 @@ fn sdk_example() -> Result<SdkExample, crate::Error> {
     Ok((bp, inputs, public))
 }
 
+struct SdkFixture {
+    metadata: &'static str,
+    statement: &'static [u8; 65],
+    proof: &'static [u8],
+}
+
+const SDK_POSEIDON2: SdkFixture = SdkFixture {
+    metadata: include_str!("../fixtures/sdk_blueprint.json"),
+    statement: include_bytes!("../fixtures/sdk_blueprint.statement"),
+    proof: include_bytes!("../fixtures/vmless/sdk_blueprint.bin"),
+};
+const SDK_KECCAK: SdkFixture = SdkFixture {
+    metadata: include_str!("../fixtures/sdk_blueprint_keccak.json"),
+    statement: include_bytes!("../fixtures/sdk_blueprint_keccak.statement"),
+    proof: include_bytes!("../fixtures/vmless/sdk_blueprint_keccak.bin"),
+};
+
+impl SdkFixture {
+    /// Check the pinned statement, registration and proof. Return the inner program key.
+    fn check(&self, hash: fn(&[u64]) -> [u8; 32]) -> Result<[u8; 32], crate::Error> {
+        use crate::Error;
+        use starkryoshka_rvm::registry::chain_vkey;
+        use starkryoshka_transcript::poseidon2::decode;
+
+        // The pinned statement must stay tied to the deterministic SDK example.
+        let (bp, inputs, public) = sdk_example()?;
+        assert!(bp.eval_native(&inputs, &public));
+        let pvh = hash(&public);
+
+        let metadata: serde_json::Value =
+            serde_json::from_str(self.metadata).map_err(|_| Error::Encoding)?;
+        let bytes = |field: &serde_json::Value| {
+            let hex = field
+                .as_str()
+                .and_then(|x| x.strip_prefix("0x"))
+                .ok_or(Error::Encoding)?;
+            let mut raw = [0; 32];
+            hex::decode_to_slice(hex, &mut raw).map_err(|_| Error::Encoding)?;
+            Ok::<_, Error>(raw)
+        };
+        let programs = metadata["programs"].as_array().ok_or(Error::Encoding)?;
+        assert_eq!(programs.len(), 3);
+        let chain = programs
+            .iter()
+            .map(|entry| decode(&bytes(entry)?).ok_or(Error::Encoding))
+            .collect::<Result<std::vec::Vec<_>, _>>()?;
+        let vk = bytes(&metadata["vk"])?;
+        let v = chain_vkey(&chain, &vk);
+        assert_eq!(v, bytes(&metadata["v"])?);
+        assert_eq!(self.statement[1..33], v);
+        assert_eq!(self.statement[33..], bytes(&metadata["pvh"])?);
+        assert_eq!(
+            self.statement[33..],
+            pvh,
+            "SDK example drifted from the pinned statement"
+        );
+        for i in 0..public.len() {
+            let mut changed = public.clone();
+            changed[i] ^= 1;
+            let changed = hash(&changed);
+            assert_ne!(changed, pvh);
+            assert!(verify(self.public(changed), self.proof).is_err());
+        }
+        // Exercise the same statement, framing and proof-section mutations as the other routes.
+        check(self.statement, self.proof)?;
+        Ok(vk)
+    }
+
+    /// The pinned program with the given public values hash.
+    fn public(&self, public_values_hash: [u8; 32]) -> PublicInputs {
+        PublicInputs {
+            zkvm_id: ZkVmId::LeanVm,
+            program_vkey: core::array::from_fn(|i| self.statement[1 + i]),
+            public_values_hash,
+        }
+    }
+}
+
 #[test]
 fn sdk_blueprint_vmless_verifies() -> Result<(), crate::Error> {
-    use crate::Error;
-    use starkryoshka_rvm::{gkr_keccak::blueprint_hash, registry::chain_vkey};
-    use starkryoshka_transcript::poseidon2::decode;
+    SDK_POSEIDON2
+        .check(starkryoshka_rvm::gkr_keccak::blueprint_hash)
+        .map(|_| ())
+}
 
-    // The pinned statement must stay tied to the deterministic SDK example.
-    let (bp, inputs, public) = sdk_example()?;
-    assert!(bp.eval_native(&inputs, &public));
-    let pvh = blueprint_hash(&public);
+#[test]
+fn sdk_blueprint_keccak_vmless_verifies() -> Result<(), crate::Error> {
+    use starkryoshka_rvm::gkr_keccak::{blueprint_hash, blueprint_keccak_hash};
 
-    let metadata: serde_json::Value =
-        serde_json::from_str(include_str!("../fixtures/sdk_blueprint.json"))
-            .map_err(|_| Error::Encoding)?;
-    let bytes = |field: &serde_json::Value| {
-        let hex = field
-            .as_str()
-            .and_then(|x| x.strip_prefix("0x"))
-            .ok_or(Error::Encoding)?;
-        let mut raw = [0; 32];
-        hex::decode_to_slice(hex, &mut raw).map_err(|_| Error::Encoding)?;
-        Ok::<_, Error>(raw)
-    };
-    let programs = metadata["programs"].as_array().ok_or(Error::Encoding)?;
-    assert_eq!(programs.len(), 3);
-    let chain = programs
-        .iter()
-        .map(|entry| decode(&bytes(entry)?).ok_or(Error::Encoding))
-        .collect::<Result<std::vec::Vec<_>, _>>()?;
-    let vk = bytes(&metadata["vk"])?;
-    let v = chain_vkey(&chain, &vk);
-    assert_eq!(v, bytes(&metadata["v"])?);
-    let statement = include_bytes!("../fixtures/sdk_blueprint.statement");
-    assert_eq!(statement[1..33], v);
-    assert_eq!(statement[33..], bytes(&metadata["pvh"])?);
-    assert_eq!(
-        statement[33..],
-        pvh,
-        "SDK example drifted from the pinned statement"
-    );
-    let mut changed = public;
-    changed[0] += 1;
-    assert_ne!(blueprint_hash(&changed), pvh);
-    // Exercise the same statement, framing and proof-section mutations as the other routes.
-    check(
-        statement,
-        include_bytes!("../fixtures/vmless/sdk_blueprint.bin"),
-    )
+    // Applications recompute the same digest from the SDK alone.
+    let (_, _, public) = sdk_example()?;
+    let keccak = blueprint_keccak_hash(&public);
+    let poseidon = blueprint_hash(&public);
+    assert_eq!(starkryoshka_sdk::blueprint_keccak_hash(&public), keccak);
+    let vk = SDK_KECCAK.check(blueprint_keccak_hash)?;
+    assert_ne!(vk, SDK_POSEIDON2.check(blueprint_hash)?);
+
+    // Neither mode accepts the other proof, program or digest of the same words.
+    for (program, own, other) in [
+        (&SDK_KECCAK, keccak, &SDK_POSEIDON2),
+        (&SDK_POSEIDON2, poseidon, &SDK_KECCAK),
+    ] {
+        verify(program.public(own), program.proof)?;
+        for hash in [keccak, poseidon] {
+            assert!(verify(program.public(hash), other.proof).is_err());
+            assert_eq!(
+                verify(program.public(hash), program.proof).is_ok(),
+                hash == own
+            );
+        }
+    }
+    Ok(())
 }
