@@ -279,7 +279,7 @@ impl Gpu {
             )?;
         }
         let state = [0x5a; 32];
-        let bits = starkryoshka_stage_b_core_pcs::PRODUCTION.work[1];
+        let bits = starkryoshka_l1_verifier::PRODUCTION.work[1];
         let (nonce, _) = KH::grind_nonce(&state, 1, bits, 0)?;
         self.grind("4 06 Keccak grind", &grind_frame(&state, 1), bits, nonce)
     }

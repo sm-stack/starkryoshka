@@ -29,7 +29,7 @@ def render():
 
 def test_exact_lean_budget():
     root = Path(__file__).resolve().parents[2]
-    pins = root / "tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean"
+    pins = root / "tarn/l1-verifier/soundness/BeepVmless/Pins.lean"
     assert pins.read_text() == render()
 
 

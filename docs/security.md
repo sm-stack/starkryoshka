@@ -24,7 +24,7 @@ claim. No route in this table establishes 128-bit end-to-end zkVM security.
 The [calculator](../soundcalc/soundcalc_wrapper/vmless_core.py) adds
 error probabilities as exact fractions. Displayed bits are `−log₂ ε`.
 The test suite compares the fractions with the local Lean
-[pins](../tarn/stage-b-vmless/soundness/BeepVmless/Pins.lean).
+[pins](../tarn/l1-verifier/soundness/BeepVmless/Pins.lean).
 
 | Layer | Budget in bits | Applies to |
 |---|---:|---|
@@ -34,10 +34,10 @@ The test suite compares the fractions with the local Lean
 | Bridge n22 | 133.895491 | All three dedicated routes |
 | Shrink n20 | 134.245822 | All three dedicated routes |
 | Fixed n19 | 131.088369 | Shared |
-| Stage B n17 | 129.696427 | Shared |
+| L1 verifier n17 | 129.696427 | Shared |
 
 Each dedicated route includes one AIR and the four common layers.
-Every layer below Stage B must have ε ≤ 2⁻¹³¹. Stage B separately
+Every layer below the L1 verifier must have ε ≤ 2⁻¹³¹. The L1 verifier separately
 requires ε ≤ 2⁻¹²⁸. Admission requires
 
 ```text
@@ -92,7 +92,7 @@ The wrapper threshold still applies. Local replay grants no approval.
 
 ## S-28 and Lean 4.36.0
 
-The [soundness package](../tarn/stage-b-vmless/soundness) owns the
+The [soundness package](../tarn/l1-verifier/soundness) owns the
 BEEP definitions, certified domains, schedules and composition proof.
 The vendored Recmo sources retain their license. Certificate generation
 is documented in [tools/beep_dual](../tools/beep_dual).
@@ -133,7 +133,7 @@ The following obligations remain outside S-28.
 
 ## Frozen deployment and Tarn
 
-The release [manifest](../tarn/stage-b-vmless/MANIFEST.json) has SHA-256
+The release [manifest](../tarn/l1-verifier/MANIFEST.json) has SHA-256
 
 ```text
 4914fb2587fa928c0be8d35c2de753f9d3ba3d62d33cbf922fd79002609f3b69

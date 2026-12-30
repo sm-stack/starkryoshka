@@ -138,7 +138,7 @@ pub fn fixed() -> Result<(Vec<u64>, Vec<u64>)> {
     )?;
     let [fixed, main] = exec.base()?.columns;
     drop(main);
-    let key = include_bytes!("../../../core/stage-b-core-pcs/fixtures/leanvm.key");
+    let key = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.key");
     assert_eq!(fixed[0].to_be_bytes(), key[32..40]);
     Ok((
         lanes(&fixed),
@@ -352,10 +352,7 @@ mod tests {
         assert_eq!(LEAF16.as_u64(), 0x4c45414600000002);
         assert_eq!(NODE.as_u64(), 0x4e4f444500000001);
         assert_eq!(DIAG_16[15] * Fp::from_u64(1 << 32), Fp::ONE);
-        assert_eq!(
-            starkryoshka_stage_b_core_pcs::PRODUCTION.domain_log,
-            [22, 21]
-        );
+        assert_eq!(starkryoshka_l1_verifier::PRODUCTION.domain_log, [22, 21]);
     }
     #[test]
     fn nonce_crosses_lane_boundary() {

@@ -1,5 +1,5 @@
 //! Multilinear extensions of arithmetic progressions of rows, as in the
-//! frozen Stage B, over eleven row variables.
+//! frozen L1 verifier, over eleven row variables.
 use crate::layout::{ROW_LOG, ROWS, sel, selectors};
 use starkryoshka_field::Ef;
 

@@ -58,7 +58,7 @@ uses 446,863 of 524,288 RVM N25 rows.
 | `sp1` | 1.79 s | 4,573,487 gas |
 
 Client proving and [GPU wrapping](prover/prover-cuda/README.md) are separate
-measurements. The [Osaka receipts](core/stage-b-core-pcs/fixtures/osaka.json)
+measurements. The [Osaka receipts](core/l1-verifier/fixtures/osaka.json)
 include calldata and the transaction base cost. Registration and deployment
 are excluded. The pinned GKR route wraps a depth-32 membership client.
 
@@ -67,7 +67,7 @@ are excluded. The pinned GKR route wraps a depth-32 membership client.
 ```text
 sdk/         Native Rust API and three runnable examples
 adapters/    zkVM verifiers, membership and public statements
-core/        RVM, GKR, WHIR, leanPCS, Stage B and verification CLI
+core/        RVM, GKR, WHIR, leanPCS, L1 verifier and verification CLI
 prover/      Standalone CUDA and CPU instruction-set backends
 contracts/   Solidity interfaces and integration guide
 security/    Assumptions, verification steps and leanPCS migration

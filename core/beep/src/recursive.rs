@@ -1,7 +1,7 @@
 //! Fixed core commitment, using the two BEEP codes with 128 and 32 rows.
 //!
 //! The verifier here performs the public part of the reduction. Its result
-//! is a set of obligations, **not** an acceptance decision. Stage B binds
+//! is a set of obligations, **not** an acceptance decision. The L1 verifier binds
 //! the machine transcript, both weighted sums of authenticated leaves,
 //! the final polynomial digest and the last multilinear value.
 use crate::{
@@ -41,7 +41,7 @@ fn start(statement: &[u8; 65], root: [u8; 32]) -> Result<Transcript<KH>> {
 pub struct Reduction {
     /// State bound by the machine before deriving its bus challenges.
     pub seed: [u8; 32],
-    /// Machine Fiat-Shamir draws and openings, checked by Stage B.
+    /// Machine Fiat-Shamir draws and openings, checked by the L1 verifier.
     pub machine: [Ef; MACHINE],
     /// Merkle commitments.
     pub roots: [Digest; 2],

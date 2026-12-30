@@ -1,4 +1,4 @@
-//! Poseidon2-authenticated core BEEP openings and n17 Stage B proofs.
+//! Poseidon2-authenticated core BEEP openings and n17 L1 verifier proofs.
 //! [`vmless`] verifies the fixed n20 circuit with a folded terminal opening.
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -22,7 +22,7 @@ pub const PRODUCTION: starkryoshka_beep::Params = starkryoshka_beep::Params {
 pub const ZC: usize = 13;
 /// Degree of either zerocheck.
 pub const DEGREE: usize = 8;
-/// Stage B row variables.
+/// L1 verifier row variables.
 pub const ROUNDS: usize = 11;
 
 /// Failures of either proof.
@@ -41,7 +41,7 @@ pub enum Error {
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Stage B {self:?}")
+        write!(f, "L1 verifier {self:?}")
     }
 }
 impl core::error::Error for Error {}
@@ -107,7 +107,7 @@ impl Replay {
     }
 }
 
-/// Fixed n20 circuit and independent Stage B transcript.
+/// Fixed n20 circuit and independent L1 verifier transcript.
 pub mod vmless {
     #[cfg(feature = "prover")]
     pub use super::prover::{CheckedCore, prove};

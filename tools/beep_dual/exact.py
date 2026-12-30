@@ -1,7 +1,7 @@
 """Exact integer certificates for the vendored Dual-LP band checker.
 
 This module mirrors, bit for bit, the Boolean checker of
-`tarn/stage-b-vmless/soundness/Recmo/RS130Dual.lean` and `Recmo/PackedMixture.lean`
+`tarn/l1-verifier/soundness/Recmo/RS130Dual.lean` and `Recmo/PackedMixture.lean`
 (`RawTrial.good`, `RawTrial.checkMass`, `fineFee`, `RawTrial.price`,
 `Entry.check`, `exactValue`, `RawBand.cell`, `RawBand.budget`,
 `checkBandGrid`, `bandsOK`). The Lean kernel re-checks every certificate with

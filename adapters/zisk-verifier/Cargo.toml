@@ -6,7 +6,7 @@ publish.workspace = true
 
 [features]
 default = []
-prover = ["starkryoshka-rvm/prover", "dep:starkryoshka-stage-b-core-pcs"]
+prover = ["starkryoshka-rvm/prover", "dep:starkryoshka-l1-verifier"]
 
 [dependencies]
 zisk-verifier = { version = "=1.4.0-alpha", default-features = false }
@@ -16,7 +16,7 @@ starkryoshka-field.workspace = true
 starkryoshka-adapter-common.workspace = true
 starkryoshka-transcript.workspace = true
 starkryoshka-rvm.workspace = true
-starkryoshka-stage-b-core-pcs = { path = "../../core/stage-b-core-pcs", optional = true, features = ["prover"] }
+starkryoshka-l1-verifier = { path = "../../core/l1-verifier", optional = true, features = ["prover"] }
 
 [lints]
 workspace = true

@@ -44,7 +44,7 @@ fn measure<const LIGHT: bool>() -> Result<()> {
     #[cfg(feature = "test-vectors")]
     if !LIGHT {
         let pinned = fixture::execution()?.base()?;
-        let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/gkr_keccak.key");
+        let registered = include_bytes!("../../../l1-verifier/fixtures/gkr_keccak.key");
         let (root, first) = crate::proof::late::fixed_commitment(&exec.air(), &pinned.columns[0])?;
         assert_eq!(encode(root), registered[..32]);
         assert_eq!(first.to_be_bytes(), registered[32..40]);
@@ -70,8 +70,8 @@ fn statement_and_framing() -> Result<()> {
     use starkryoshka_field::Fp;
     use starkryoshka_transcript::poseidon2::decode;
     let (s, proof) = fixture::client()?;
-    let raw = include_bytes!("../../../stage-b-core-pcs/fixtures/gkr_keccak.key");
-    let n25 = include_bytes!("../../../stage-b-core-pcs/fixtures/gkr_keccak.n25");
+    let raw = include_bytes!("../../../l1-verifier/fixtures/gkr_keccak.key");
+    let n25 = include_bytes!("../../../l1-verifier/fixtures/gkr_keccak.n25");
     let exec = Execution::new(&s, &proof)?;
     let key = exec.key((
         decode(raw[..32].try_into().map_err(|_| RvmError::Encoding)?).ok_or(RvmError::Encoding)?,

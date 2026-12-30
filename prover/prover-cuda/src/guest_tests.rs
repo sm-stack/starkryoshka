@@ -235,7 +235,7 @@ fn cached_guest_opening() -> crate::Result<()> {
     for pass in ["cold", "warm"] {
         let (exec, bytes) = Execution::with_guest(vectors::PROOF, &claims, &guest)?;
         assert!(bytes == vectors::OPENING[32..]);
-        let key = include_bytes!("../../../core/stage-b-core-pcs/fixtures/leanvm.key");
+        let key = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.key");
         assert_eq!(exec.pvh, key[key.len() - 32..]);
         eprintln!("leanVM {pass} guest + witness {:?}", timer.elapsed());
         timer = std::time::Instant::now();

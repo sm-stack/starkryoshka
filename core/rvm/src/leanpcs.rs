@@ -81,7 +81,7 @@ pub mod fixture {
     /// # Errors
     /// Rejects malformed fixture framing.
     pub fn client() -> Result<(VerifyingKey<Poseidon2Goldilocks>, Statement, Proof)> {
-        let data = include_bytes!("../../stage-b-core-pcs/fixtures/leanpcs.client");
+        let data = include_bytes!("../../l1-verifier/fixtures/leanpcs.client");
         if !data.starts_with(&super::INDEX_ROOT_LOG18_DEPTH0) {
             return Err(RvmError::Statement);
         }

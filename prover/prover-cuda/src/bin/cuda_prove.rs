@@ -1,6 +1,7 @@
 //! Fresh proofs only. Fixtures are comparison inputs, never stage inputs.
 use serde_json::{Value, json};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_l1_verifier::vmless;
 use starkryoshka_leanvm_verifier::{opening, vectors};
 use starkryoshka_prover_cuda::metrics;
 use starkryoshka_rvm::{
@@ -14,7 +15,6 @@ use starkryoshka_rvm::{
     },
 };
 use starkryoshka_sp1_verifier::{self as sp1, Shrink};
-use starkryoshka_stage_b_core_pcs::vmless;
 use starkryoshka_transcript::phase;
 use starkryoshka_transcript::poseidon2::encode;
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
@@ -70,35 +70,35 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "leanvm",
-        registry: include_str!("../../../../core/stage-b-core-pcs/fixtures/leanvm.json"),
+        registry: include_str!("../../../../core/l1-verifier/fixtures/leanvm.json"),
         proofs: [
-            fixture!("core/stage-b-core-pcs", "leanvm.n25"),
-            fixture!("core/stage-b-core-pcs", "leanvm.n22"),
-            fixture!("core/stage-b-core-pcs", "leanvm.n20"),
+            fixture!("core/l1-verifier", "leanvm.n25"),
+            fixture!("core/l1-verifier", "leanvm.n22"),
+            fixture!("core/l1-verifier", "leanvm.n20"),
             None,
-            fixture!("core/stage-b-core-pcs", "vmless/leanvm.bin"),
+            fixture!("core/l1-verifier", "vmless/leanvm.bin"),
         ],
     },
     Route {
         name: "leanpcs",
-        registry: include_str!("../../../../core/stage-b-core-pcs/fixtures/leanpcs.json"),
+        registry: include_str!("../../../../core/l1-verifier/fixtures/leanpcs.json"),
         proofs: [
-            fixture!("core/stage-b-core-pcs", "leanpcs.n25"),
-            fixture!("core/stage-b-core-pcs", "leanpcs.n22"),
-            fixture!("core/stage-b-core-pcs", "leanpcs.n20"),
-            fixture!("core/stage-b-core-pcs", "leanpcs.n19"),
-            fixture!("core/stage-b-core-pcs", "vmless/leanpcs.bin"),
+            fixture!("core/l1-verifier", "leanpcs.n25"),
+            fixture!("core/l1-verifier", "leanpcs.n22"),
+            fixture!("core/l1-verifier", "leanpcs.n20"),
+            fixture!("core/l1-verifier", "leanpcs.n19"),
+            fixture!("core/l1-verifier", "vmless/leanpcs.bin"),
         ],
     },
     Route {
         name: "gkr-keccak",
-        registry: include_str!("../../../../core/stage-b-core-pcs/fixtures/gkr_keccak.json"),
+        registry: include_str!("../../../../core/l1-verifier/fixtures/gkr_keccak.json"),
         proofs: [
-            fixture!("core/stage-b-core-pcs", "gkr_keccak.n25"),
-            fixture!("core/stage-b-core-pcs", "gkr_keccak.n22"),
-            fixture!("core/stage-b-core-pcs", "gkr_keccak.n20"),
-            fixture!("core/stage-b-core-pcs", "gkr_keccak.n19"),
-            fixture!("core/stage-b-core-pcs", "vmless/gkr_keccak.bin"),
+            fixture!("core/l1-verifier", "gkr_keccak.n25"),
+            fixture!("core/l1-verifier", "gkr_keccak.n22"),
+            fixture!("core/l1-verifier", "gkr_keccak.n20"),
+            fixture!("core/l1-verifier", "gkr_keccak.n19"),
+            fixture!("core/l1-verifier", "vmless/gkr_keccak.bin"),
         ],
     },
 ];
@@ -247,7 +247,7 @@ impl Run<'_> {
                     exec.pvh,
                     exec,
                     |e, fixed| e.key(fixed),
-                    fixture!("core/stage-b-core-pcs", "leanpcs.key"),
+                    fixture!("core/l1-verifier", "leanpcs.key"),
                 )
             }
             "gkr-keccak" => {
@@ -259,7 +259,7 @@ impl Run<'_> {
                     exec.pvh,
                     exec,
                     |e, fixed| e.key(fixed),
-                    fixture!("core/stage-b-core-pcs", "gkr_keccak.key"),
+                    fixture!("core/l1-verifier", "gkr_keccak.key"),
                 )
             }
             _ => Err(USAGE.into()),
@@ -290,7 +290,7 @@ impl Run<'_> {
                 iv: *vectors::GUEST_IV,
                 fixed,
             },
-            fixture!("core/stage-b-core-pcs", "leanvm.key"),
+            fixture!("core/l1-verifier", "leanvm.key"),
         )
     }
     fn binary<P: Prover + Sync>(

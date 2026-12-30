@@ -1,7 +1,7 @@
 //! Replay a VM-less proof against a pinned public statement.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_l1_verifier::{MAX_BYTES, vmless::verify};
 use starkryoshka_rvm::registry::GKR_KECCAK;
-use starkryoshka_stage_b_core_pcs::{MAX_BYTES, vmless::verify};
 use std::{env, fs::File, io::Read};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -37,11 +37,8 @@ fn registered(zkvm_id: ZkVmId, json: &str) -> Result<PublicInputs> {
 fn fixture(name: &str) -> Result<(PublicInputs, &'static [u8])> {
     macro_rules! core_route {
         ($name:literal) => {{
-            let raw: &[u8; 65] = include_bytes!(concat!(
-                "../../stage-b-core-pcs/fixtures/",
-                $name,
-                ".statement"
-            ));
+            let raw: &[u8; 65] =
+                include_bytes!(concat!("../../l1-verifier/fixtures/", $name, ".statement"));
             if raw[0] != ZkVmId::LeanVm as u8 {
                 return Err("wrong statement ID".into());
             }
@@ -52,11 +49,7 @@ fn fixture(name: &str) -> Result<(PublicInputs, &'static [u8])> {
             };
             (
                 public,
-                include_bytes!(concat!(
-                    "../../stage-b-core-pcs/fixtures/vmless/",
-                    $name,
-                    ".bin"
-                )),
+                include_bytes!(concat!("../../l1-verifier/fixtures/vmless/", $name, ".bin")),
             )
         }};
     }

@@ -16,7 +16,7 @@ SP1 shrink proof v2        → AIR n26 ─┘   │
                                          ↓
                          fixed verifier n19 · Poseidon2 BEEP
                                          ↓
-                              Stage B n17 · Keccak BEEP
+                              L1 verifier n17 · Keccak BEEP
                                          ↓
                          registry → dispatch → reduction → opening
 ```
@@ -50,7 +50,7 @@ Lane zero occupies bytes 0–7 of its digest. Reduction modulo p maps
 A registered chain contains the program digests below the fixed core,
 innermost first. Starting with the guest key `vk`, each layer applies
 `V ← step(program, V)`. The [reference](../core/rvm/src/registry.rs)
-and [Solidity registry](../tarn/stage-b-vmless/contracts/registry/ProgramChainRegistry.sol)
+and [Solidity registry](../tarn/l1-verifier/contracts/registry/ProgramChainRegistry.sol)
 use the same Poseidon2 framing. The public values hash and ID pass
 through every step unchanged.
 
@@ -216,7 +216,7 @@ products. The opening path bypasses the verifier’s witness origins and
 counting state. A pending sponge block is flushed once before workers
 search for the smallest nonce.
 
-The [fixture directory](../core/stage-b-core-pcs/fixtures) contains
+The [fixture directory](../core/l1-verifier/fixtures) contains
 the key, n25, n22 and n20 proofs, chain data and final statement.
 The prefix replay checks the wiring and guest anchors independently.
 
@@ -277,7 +277,7 @@ real queries. The 2,856-permutation layout uses 16,013 of 16,384 rows.
 At the previous n20 query counts, single-permutation base leaves save
 58 permutations or 174 fixed rows. The new schedule adds one query per
 round and reduces work by four bits per round. Expected n20 grinding
-falls from 22,020,096 to 1,376,256 candidates per proof. The Stage B work
+falls from 22,020,096 to 1,376,256 candidates per proof. The L1 verifier work
 schedule stays at 22 and 21 bits. This limits the protocol changes to
 the inner layers and their fixed reduction. The generic n19 recursion
 machine uses 8,146 rows. The fixed verifier used on L1 uses 8,114.
@@ -308,13 +308,13 @@ The verifier pins the digest `fixed::IMAGE`. LogUp checks successor
 labels and values, with tagged packets for the fixed block links.
 The quaternary GKR reduction checks the resulting fraction sums.
 
-## BEEP and Stage B
+## BEEP and the L1 verifier
 
 Both [commitments](../core/beep) use public random-domain logs 22
 and 21, code widths 4,096 and 128, four cubic DEEP samples and 14 then
 10 queries with replacement.
 
-| Parameter | Core n19 | Stage B n17 |
+| Parameter | Core n19 | L1 verifier n17 |
 |---|---:|---:|
 | Commitment hash | Poseidon2 | Keccak-256 |
 | Interleavings | 128, 32 | 32, 32 |
@@ -324,7 +324,7 @@ and 21, code widths 4,096 and 128, four cubic DEEP samples and 14 then
 | Constraints | 69 | 200 |
 | Openings | 84 | 90 |
 
-The core exposes a 5,008-byte reduction. Stage B authenticates the
+The core exposes a 5,008-byte reduction. The L1 verifier authenticates the
 private paths, messages and terminal coefficients. The outer table uses
 2,046 rows in three-row blocks for 175 transcript permutations, 498
 leaf and path permutations and nine GKR blocks. The 90 evaluations
@@ -442,7 +442,7 @@ counts, so the Tier 3 timing also reflects a different amount of work.
 The baseline, Tier 1 and Tier 2 proofs are byte-identical. Values below
 are the encoded nonces in round order. Searches begin at zero. Batching
 and concurrent searches can evaluate extra candidates. The
-[manifest](../tarn/stage-b-vmless/MANIFEST.json) also records the AIR,
+[manifest](../tarn/l1-verifier/MANIFEST.json) also records the AIR,
 bridge and guest opening nonces.
 
 | Route | Build | n20 | n19 | n17 |
@@ -482,7 +482,7 @@ Tier 3 release example build peaked at 1.55 GiB sampled tree RSS.
 
 ## On-chain execution
 
-[Dispatch](../tarn/stage-b-vmless/contracts/Dispatch.sol) forwards the
+[Dispatch](../tarn/l1-verifier/contracts/Dispatch.sol) forwards the
 original ABI call to StageBVmless. The reduction checks framing, replays
 the transcript and evaluates the fixed and outer AIRs. It returns exactly
 74 words. Dispatch appends only those words to the original call and

@@ -1,6 +1,7 @@
 //! Regenerate or replay the SP1 chain. Each cache hit is verified under
 //! a key derived from the guest and a proof-independent fixed program.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_l1_verifier::vmless;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     layout::Layout,
@@ -9,7 +10,6 @@ use starkryoshka_rvm::{
     registry::chain_vkey,
 };
 use starkryoshka_sp1_verifier::{Execution, PROGRAM, Shrink};
-use starkryoshka_stage_b_core_pcs::vmless;
 use starkryoshka_transcript::{poseidon2::encode, prover_threads};
 use std::{fmt::Write, fs, path::Path, time::Instant};
 

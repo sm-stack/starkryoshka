@@ -29,7 +29,7 @@ starkryoshka-transcript = { path = "../../core/transcript", features = ["prover"
 starkryoshka-merkle = { path = "../../core/merkle", features = ["prover"] }
 starkryoshka-whir = { path = "../../core/whir", features = ["prover"] }
 starkryoshka-beep = { path = "../../core/beep", features = ["prover"] }
-starkryoshka-stage-b-core-pcs = { path = "../../core/stage-b-core-pcs", features = ["prover"] }
+starkryoshka-l1-verifier = { path = "../../core/l1-verifier", features = ["prover"] }
 starkryoshka-rvm = { path = "../../core/rvm", features = ["gkr-keccak", "test-vectors"] }
 starkryoshka-leanvm-verifier = { path = "../../adapters/leanvm-verifier", features = ["test-vectors"] }
 

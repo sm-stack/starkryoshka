@@ -85,7 +85,7 @@ pub(crate) fn generate(
 /// order. Shifted openings use the next row, with zero past the final row.
 #[derive(Clone, Copy)]
 pub enum Job<'a> {
-    /// Stage B. Tail order is current, next, offset-three, selectors.
+    /// L1 verifier. Tail order is current, next, offset-three, selectors.
     Outer(&'a [Fp], &'a [[Fp; 4]; 2], Ef),
     /// Generic two-tree machine. Tail order is main, next, sum, pairs,
     /// next sum, selectors.

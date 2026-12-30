@@ -50,7 +50,7 @@ pub mod fixture {
     /// # Errors
     /// Rejects truncated streams and noncanonical roots.
     pub fn client() -> Result<(Statement, Proof<Poseidon2Goldilocks>)> {
-        let bytes = include_bytes!("../../stage-b-core-pcs/fixtures/gkr_keccak.client");
+        let bytes = include_bytes!("../../l1-verifier/fixtures/gkr_keccak.client");
         let (header, tail) = bytes.split_first_chunk::<100>().ok_or(RvmError::Encoding)?;
         let ([root, nullifier, commitment], len) = header.as_chunks::<32>() else {
             return Err(RvmError::Encoding);

@@ -1,6 +1,7 @@
 //! Regenerate or replay the `ZisK` chain. Each cache hit is verified under
 //! a key derived from the guest and a proof-independent fixed program.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_l1_verifier::vmless;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     layout::Layout,
@@ -8,7 +9,6 @@ use starkryoshka_rvm::{
     recursion::{ProofReader, complete, late::bridge, shrink},
     registry::chain_vkey,
 };
-use starkryoshka_stage_b_core_pcs::vmless;
 use starkryoshka_transcript::{poseidon2::encode, prover_threads};
 use starkryoshka_zisk_verifier::{Execution, Vadcop};
 use std::{fmt::Write, fs, path::Path, time::Instant};

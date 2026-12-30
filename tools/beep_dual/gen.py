@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Reproducible Dual-LP certificates for the two BEEP Stage B codes.
+"""Reproducible Dual-LP certificates for the two BEEP L1 verifier codes.
 
     gen.py solve {0,1}   float LP per band -> solutions/round{r}.json   (numpy, scipy)
     gen.py emit          solutions -> exact certificates -> Lean modules (stdlib; gmpy2 optional)
     gen.py check         re-derive the certificates and compare with the Lean modules
 
-The two layers are the round-0 and round-1 codes of `tarn/stage-b-vmless/soundness/BeepVmless/Params.lean`
+The two layers are the round-0 and round-1 codes of `tarn/l1-verifier/soundness/BeepVmless/Params.lean`
 (checked on every run) over the input alphabet of `2^63` words. The agreement `m` of a layer is the
 protocol agreement minus the collision allowance `s` (`m + s <= a`, see
 `Beep/Domain.lean`). The witness constants `p`, `r`, `N`, `e` satisfy the side
@@ -32,7 +32,7 @@ LAYERS = {
     0: (2**22, 4095, 20000, 6),
     1: (2**21, 127, 942, 4),
 }
-CERTS = ROOT / "tarn/stage-b-vmless/soundness/Beep/Certs"
+CERTS = ROOT / "tarn/l1-verifier/soundness/Beep/Certs"
 
 
 def check_params():

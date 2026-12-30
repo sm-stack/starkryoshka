@@ -9,7 +9,7 @@ members = [
     "core/whir",
     "core/beep",
     "core/rvm",
-    "core/stage-b-core-pcs",
+    "core/l1-verifier",
     "adapters/statement",
     "adapters/leanvm-verifier",
     "core/leanpcs",

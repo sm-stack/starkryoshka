@@ -3,7 +3,7 @@ pragma solidity ^0.8.28;
 
 /// @notice Application-facing subset of ProgramChainRegistry. Both calls revert on failure.
 interface IStarkryoshkaVerifier {
-    /// @notice Verify a raw Stage B proof for the pinned VM, chain, inner key and public hash.
+    /// @notice Verify a raw L1 proof for the pinned VM, chain, inner key and public hash.
     function verifyFor(uint8 zkvm, uint32 chainIndex, bytes32 vkey, bytes32 publicValuesHash, bytes calldata proof)
         external
         view

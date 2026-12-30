@@ -138,7 +138,7 @@ def compose():
 def wire_costs():
     """Actual verifyFor ABI lengths and data charges, without executing L1."""
     root = Path(__file__).resolve().parents[2]
-    base = root / "core" / "stage-b-core-pcs/fixtures"
+    base = root / "core" / "l1-verifier/fixtures"
     registry = json.loads((base / "registry.json").read_text())
 
     def routes():

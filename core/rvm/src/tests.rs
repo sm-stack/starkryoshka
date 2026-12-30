@@ -1988,7 +1988,7 @@ mod dedicated {
     }
 }
 
-/// Differential vectors of the L1 registry (`tarn/stage-b-vmless/contracts/registry`):
+/// Differential vectors of the L1 registry (`tarn/l1-verifier/contracts/registry`):
 /// depth 2 and 3 chains from the production fixtures, an aliased key and
 /// field-boundary lanes. `RVM_REGISTRY_VECTORS_OUTPUT=<path>` rewrites the
 /// file; otherwise the checked-in file must match.
@@ -2039,7 +2039,7 @@ fn registry_vectors_match_the_solidity_fixture() {
     let v_counter = chain_vkey(&[counter, counter_shrink], &counter_vk);
     let statement = ok(std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../stage-b-core-pcs/fixtures/counter.statement"),
+            .join("../l1-verifier/fixtures/counter.statement"),
     ));
     assert_eq!(&statement[1..33], &v_counter[..]);
     let entries = [
@@ -2105,7 +2105,7 @@ fn registry_vectors_match_the_solidity_fixture() {
     }
     json += "}\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../stage-b-core-pcs/fixtures/registry.json");
+        .join("../l1-verifier/fixtures/registry.json");
     if let Ok(out) = std::env::var("RVM_REGISTRY_VECTORS_OUTPUT") {
         ok(std::fs::write(out, &json));
     } else {
@@ -2205,7 +2205,7 @@ fn the_registry_chain_matches_the_production_fixtures() {
     assert_eq!(v1, chain_vkey(&[shrink, adapter], &vk));
     assert_eq!(registry.key_of(lean, 1, &vk), Some(v1));
     // Another zkVM, another key or a noncanonical form of V: the last is
-    // read by its words, like Stage B reads it.
+    // read by its words, like the L1 verifier reads it.
     let other = PublicInputs {
         zkvm_id: ZkVmId::Sp1,
         ..core

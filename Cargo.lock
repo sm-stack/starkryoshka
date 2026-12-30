@@ -428,8 +428,8 @@ dependencies = [
  "hex",
  "serde_json",
  "starkryoshka-adapter-common",
+ "starkryoshka-l1-verifier",
  "starkryoshka-rvm",
- "starkryoshka-stage-b-core-pcs",
 ]
 
 [[package]]
@@ -451,6 +451,21 @@ dependencies = [
  "starkryoshka-leanvm-verifier",
  "starkryoshka-prover-isa",
  "tiny-keccak",
+]
+
+[[package]]
+name = "starkryoshka-l1-verifier"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hex-literal",
+ "rayon",
+ "starkryoshka-adapter-common",
+ "starkryoshka-beep",
+ "starkryoshka-field",
+ "starkryoshka-merkle",
+ "starkryoshka-rvm",
+ "starkryoshka-transcript",
 ]
 
 [[package]]
@@ -533,22 +548,7 @@ dependencies = [
  "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
- "starkryoshka-rvm",
- "starkryoshka-stage-b-core-pcs",
- "starkryoshka-transcript",
-]
-
-[[package]]
-name = "starkryoshka-stage-b-core-pcs"
-version = "0.1.0"
-dependencies = [
- "hex",
- "hex-literal",
- "rayon",
- "starkryoshka-adapter-common",
- "starkryoshka-beep",
- "starkryoshka-field",
- "starkryoshka-merkle",
+ "starkryoshka-l1-verifier",
  "starkryoshka-rvm",
  "starkryoshka-transcript",
 ]
@@ -586,8 +586,8 @@ dependencies = [
  "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
+ "starkryoshka-l1-verifier",
  "starkryoshka-rvm",
- "starkryoshka-stage-b-core-pcs",
  "starkryoshka-transcript",
  "zisk-verifier",
 ]

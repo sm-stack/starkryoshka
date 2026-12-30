@@ -448,6 +448,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-l1-verifier"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "starkryoshka-adapter-common",
+ "starkryoshka-beep",
+ "starkryoshka-field",
+ "starkryoshka-merkle",
+ "starkryoshka-rvm",
+ "starkryoshka-transcript",
+]
+
+[[package]]
 name = "starkryoshka-leanpcs"
 version = "0.1.0"
 dependencies = [
@@ -498,13 +511,13 @@ dependencies = [
  "starkryoshka-adapter-common",
  "starkryoshka-beep",
  "starkryoshka-field",
+ "starkryoshka-l1-verifier",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
  "starkryoshka-membership",
  "starkryoshka-merkle",
  "starkryoshka-rvm",
  "starkryoshka-sp1-verifier",
- "starkryoshka-stage-b-core-pcs",
  "starkryoshka-transcript",
  "starkryoshka-whir",
  "starkryoshka-zisk-verifier",
@@ -538,20 +551,7 @@ dependencies = [
  "miniz_oxide",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
- "starkryoshka-rvm",
- "starkryoshka-stage-b-core-pcs",
- "starkryoshka-transcript",
-]
-
-[[package]]
-name = "starkryoshka-stage-b-core-pcs"
-version = "0.1.0"
-dependencies = [
- "rayon",
- "starkryoshka-adapter-common",
- "starkryoshka-beep",
- "starkryoshka-field",
- "starkryoshka-merkle",
+ "starkryoshka-l1-verifier",
  "starkryoshka-rvm",
  "starkryoshka-transcript",
 ]
@@ -585,8 +585,8 @@ dependencies = [
  "proofman-verifier",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
+ "starkryoshka-l1-verifier",
  "starkryoshka-rvm",
- "starkryoshka-stage-b-core-pcs",
  "starkryoshka-transcript",
  "zisk-verifier",
 ]

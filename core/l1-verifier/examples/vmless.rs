@@ -2,16 +2,16 @@
 //! An optional output directory isolates both proofs from the usual cache and fixtures.
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::recursive::PUBLIC;
+use starkryoshka_l1_verifier::{
+    layout,
+    vmless::{CheckedCore, prove_core, verify, verify_core},
+};
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     example::{Counter, statement, trace},
     layout::Layout,
     recursion::{ProofReader, complete, shrink},
     registry::chain_vkey,
-};
-use starkryoshka_stage_b_core_pcs::{
-    layout,
-    vmless::{CheckedCore, prove_core, verify, verify_core},
 };
 use starkryoshka_transcript::poseidon2::{Digest, decode, encode};
 use std::{fs, path::Path, time::Instant};
@@ -124,7 +124,7 @@ fn main() -> Result<()> {
     if name == "prepare-counter" {
         return counter(tmp);
     }
-    let base = Path::new("core/stage-b-core-pcs/fixtures");
+    let base = Path::new("core/l1-verifier/fixtures");
     let (program, public, proof) = inputs(&name, base, tmp)?;
     let program = decode(program.as_slice().try_into()?).ok_or("program")?;
     let (outer, table) = rvm::fixed::materialize(program, public, &proof)?;
@@ -153,7 +153,7 @@ fn main() -> Result<()> {
     let now = Instant::now();
     let wrapped = checked.prove()?;
     println!(
-        "stage B {} rows {} bytes in {:?}",
+        "L1 verifier {} rows {} bytes in {:?}",
         layout::USED,
         wrapped.len(),
         now.elapsed()
@@ -177,7 +177,7 @@ fn main() -> Result<()> {
     }
     let path = output
         .as_deref()
-        .unwrap_or(Path::new("core/stage-b-core-pcs/fixtures/vmless"));
+        .unwrap_or(Path::new("core/l1-verifier/fixtures/vmless"));
     fs::create_dir_all(path)?;
     fs::write(path.join(format!("{name}.bin")), wrapped)?;
     println!("{name} accepted, mutations rejected");

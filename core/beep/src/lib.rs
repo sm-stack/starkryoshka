@@ -11,7 +11,7 @@
 //! coefficients on `D_1` of `2^21` points, folds five more row bits and sends
 //! the final 128 coefficients in the clear.
 //!
-//! The protocol is the one of `tarn/stage-b-vmless/soundness` (`BeepVmless`):
+//! The protocol is the one of `tarn/l1-verifier/soundness` (`BeepVmless`):
 //! the round-0 samples (`DEEP` points `z0`, each with `FOLD` row coins `b0`)
 //! and the combined answers `y0` come right after the commitment, before the
 //! caller's own challenges. The answer at point `t` is

@@ -1,5 +1,5 @@
 [package]
-name = "starkryoshka-stage-b-core-pcs"
+name = "starkryoshka-l1-verifier"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

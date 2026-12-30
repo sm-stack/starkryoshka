@@ -11,8 +11,8 @@ from pathlib import Path
 from .field import GOLDILOCKS3, P
 
 ROOT = Path(__file__).resolve().parents[2]
-PARAMS = ROOT / "tarn/stage-b-vmless/soundness/BeepVmless/Params.lean"
-SOUNDNESS = ROOT / "tarn/stage-b-vmless/soundness/BeepVmless/Domains.lean"
+PARAMS = ROOT / "tarn/l1-verifier/soundness/BeepVmless/Params.lean"
+SOUNDNESS = ROOT / "tarn/l1-verifier/soundness/BeepVmless/Domains.lean"
 
 
 def _eval(expr, env):

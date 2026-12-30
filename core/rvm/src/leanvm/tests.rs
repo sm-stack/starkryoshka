@@ -144,7 +144,7 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
     drop(exec);
     assert_eq!(n, 432_978);
     let (digest, first) = fixed_commitment(&LeanVm, &fixed)?;
-    let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/leanvm.key");
+    let registered = include_bytes!("../../../l1-verifier/fixtures/leanvm.key");
     assert_eq!(encode(digest), registered[..32]);
     assert_eq!(first.to_be_bytes(), registered[32..40]);
     Ok(())

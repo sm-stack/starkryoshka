@@ -2,7 +2,7 @@
 
 Starkryoshka wraps a registered proof in a hash-based STARK that one
 Ethereum verifier can check. Seven routes share a fixed n19 core and an
-n17 Stage B opening. The deployed path uses Poseidon2 and Keccak-256.
+n17 L1 verifier opening. The deployed path uses Poseidon2 and Keccak-256.
 There is no trusted setup.
 
 The `leanvm` route verifies leanVM `521e2b2` proofs with the
@@ -36,7 +36,7 @@ describes the AIRs, registry and L1 call sequence.
 
 ## Interactive wrapper soundness
 
-| Route | Dedicated AIR | Bridge n22 | Shrink n20 | Fixed n19 | Stage B n17 | Composed bits |
+| Route | Dedicated AIR | Bridge n22 | Shrink n20 | Fixed n19 | L1 verifier n17 | Composed bits |
 |---|---:|---:|---:|---:|---:|---:|
 | ZisK | 135.228060208 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.111636673 |
 | SP1 v2 | 134.003948727 | 133.895491330 | 134.245821581 | 131.088369103 | 129.696426618 | 129.084117028 |
@@ -73,7 +73,7 @@ if `GKR_KECCAK_CLIENT` names an output file.
 
 ## Cold Osaka replay
 
-The [seven-route replay](../core/stage-b-core-pcs/fixtures/osaka.json) uses the pinned runtimes.
+The [seven-route replay](../core/l1-verifier/fixtures/osaka.json) uses the pinned runtimes.
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.
@@ -133,7 +133,7 @@ The CLI embeds the seven pinned statements and reference proofs.
 optional replacement proof against that route's pinned statement.
 The CLI exits unsuccessfully on a bad proof or an unknown route.
 For an application-supplied statement use the Rust library entry point
-`starkryoshka_stage_b_core_pcs::vmless::verify`.
+`starkryoshka_l1_verifier::vmless::verify`.
 
 ## Checks
 
@@ -156,7 +156,7 @@ run_checked make -j 1 osaka PYTHON="$py"
 ```
 
 The soundness package reads pinned Mathlib dependencies from
-`tarn/stage-b-vmless/soundness/.lake/packages`. Populate that cache
+`tarn/l1-verifier/soundness/.lake/packages`. Populate that cache
 once before working offline. The local BEEP definitions and certificates
 are tracked. The optional WHIR reference checkout lives in
 `.context/tmp/soundcalc-ref`.
@@ -193,7 +193,7 @@ time, especially during Tier 2. Different Tier 3 transcripts also
 change actual grinding work.
 
 See the [stage breakdown](architecture.md#cpu-measurements).
-The [release manifest](../tarn/stage-b-vmless/MANIFEST.json) records
+The [release manifest](../tarn/l1-verifier/MANIFEST.json) records
 the runs to six decimal places, peak RSS in bytes, the four WHIR
 schedules, the bridge footprints and the five cold receipts.
 
@@ -207,12 +207,12 @@ directories with `cmp` to check the intermediate core as well.
 
 ```sh
 run_checked cargo build --locked --release -j 1 --features prover \
-  -p starkryoshka-stage-b-core-pcs -p starkryoshka-zisk-verifier \
+  -p starkryoshka-l1-verifier -p starkryoshka-zisk-verifier \
   -p starkryoshka-sp1-verifier --example vmless --example zisk --example sp1
 export MallocLargeCache=0
 run_dir=$(mktemp -d .context/tmp/proofs.XXXXXX)
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
-  leanvm "$run_dir/leanvm" --reference core/stage-b-core-pcs/fixtures/vmless
+  leanvm "$run_dir/leanvm" --reference core/l1-verifier/fixtures/vmless
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
   zisk "$run_dir/zisk" --reference adapters/zisk-verifier/fixtures
 run_checked env STARKRYOSHKA_PROVER_THREADS=8 "$py" scripts/bench_prover.py \
@@ -249,8 +249,8 @@ run_checked "$py" scripts/vmless.py sources
 run_checked "$py" scripts/vmless.py build
 run_checked "$py" scripts/vmless.py verify
 tarn_bin="$PWD/.context/tmp/tarn/target/release/tarn"
-(cd tarn/stage-b-vmless && run_checked "$tarn_bin" audit -j 1)
-(cd tarn/stage-b-vmless/opening && run_checked "$tarn_bin" audit -j 1)
+(cd tarn/l1-verifier && run_checked "$tarn_bin" audit -j 1)
+(cd tarn/l1-verifier/opening && run_checked "$tarn_bin" audit -j 1)
 run_checked "$py" scripts/track_osaka.py
 ```
 

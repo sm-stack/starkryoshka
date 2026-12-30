@@ -3,7 +3,7 @@
 //!
 //! Every shrink layer replaces the program key of its statement by
 //! [`step`]: the digest of the inner program and the inner key, the same as
-//! [`crate::recursion::outer_statement`]. The statement that Stage B proves
+//! [`crate::recursion::outer_statement`]. The statement that the L1 verifier proves
 //! therefore carries, for an inner verification key `vk` and the programs
 //! `P_1, ..., P_d` of the layers below the core, innermost first,
 //!
@@ -62,7 +62,7 @@ pub fn step(program: &Digest, vkey: &[u8; 32]) -> [u8; 32] {
     encode(core::array::from_fn(|i| s[i] + last[i]))
 }
 
-/// The program key that Stage B proves for `vkey` behind `programs`,
+/// The program key that the L1 verifier proves for `vkey` behind `programs`,
 /// innermost first.
 #[must_use]
 pub fn chain_vkey(programs: &[Digest], vkey: &[u8; 32]) -> [u8; 32] {
@@ -197,9 +197,9 @@ mod model {
             Ok(v)
         }
 
-        /// The entry behind a statement that Stage B accepted, if its
+        /// The entry behind a statement that the L1 verifier accepted, if its
         /// program key is registered for its zkVM. The key is read by its
-        /// words, as Stage B reads it.
+        /// words, as the L1 verifier reads it.
         #[must_use]
         pub fn lookup(&self, statement: &PublicInputs) -> Option<Entry> {
             let key = (statement.zkvm_id as u8, canonical(&statement.program_vkey));
@@ -207,7 +207,7 @@ mod model {
         }
 
         /// The chain key registered for `vkey` behind chain `index` of
-        /// `zkvm`: what a consumer that pins all three gives Stage B.
+        /// `zkvm`: what a consumer that pins all three gives the L1 verifier.
         #[must_use]
         pub fn key_of(&self, zkvm: ZkVmId, index: u32, vkey: &[u8; 32]) -> Option<[u8; 32]> {
             self.reverse

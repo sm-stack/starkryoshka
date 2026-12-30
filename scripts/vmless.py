@@ -28,10 +28,13 @@ TARN_REV = "7dfdba89cf34b5ce9296c695442741264a1a5208"
 TARN_URL = "https://github.com/sm-stack/tarn"
 PROXY = bytes.fromhex("4e59b44847b379578588920ca78fbf26c0b4956c")
 
-PKG = ROOT / "tarn/stage-b-vmless"
+PKG = ROOT / "tarn/l1-verifier"
 SOURCE = PKG / "contracts/registry"
-PROOFS = ROOT / "core/stage-b-core-pcs/fixtures/vmless"
-BASE = ROOT / "core/stage-b-core-pcs/fixtures"
+BASE = ROOT / "core/l1-verifier/fixtures"
+PROOFS = BASE / "vmless"
+# These names are part of the signed-off manifest, archive and Foundry permissions.
+FROZEN_BASE = Path("crates/stage-b-core-pcs/fixtures")
+FROZEN_PKG = Path("tarn/stage-b-vmless")
 TMP = ROOT / ".context/tmp"
 TARN = TMP / "tarn"
 OPENING = PKG / "opening"
@@ -190,6 +193,10 @@ def qualification_hashes():
               for name in ("leanvm", "leanvm_second")]
     # The frozen manifest identifies fixtures by their original paths.
     def manifest_name(path):
+        if path.is_relative_to(BASE):
+            return (FROZEN_BASE / path.relative_to(BASE)).as_posix()
+        if path.is_relative_to(SOUNDNESS):
+            return (FROZEN_PKG / "soundness" / path.relative_to(SOUNDNESS)).as_posix()
         rel = path.relative_to(ROOT)
         if rel.parts[0] in ("core", "adapters"):
             return (Path("crates") / rel.relative_to(rel.parts[0])).as_posix()
@@ -223,7 +230,7 @@ def restore(archive):
             for stem in (name, "sat_0"):
                 files.update(f"runtime/{name}/{stem}{suffix}" for suffix in (".hex", ".creation.hex"))
             for filename in (f"{name}Deploy.sol", f"I{name}.sol"):
-                files.add(f"tarn/stage-b-vmless/contracts/src/generated/{filename}")
+                files.add(f"{FROZEN_PKG}/contracts/src/generated/{filename}")
             for member in sorted(files):
                 path = out / Path(member).name
                 data = z.read(member)
@@ -535,7 +542,7 @@ def stage_test_fixtures(root):
         (BASE, ["registry.json", "leanvm.json", *(f"{name}.statement" for name in NAMES)]),
         (PROOFS, [f"{name}.bin" for name in NAMES]),
     ):
-        target = root / "crates" / source.relative_to(ROOT / "core")
+        target = root / FROZEN_BASE / source.relative_to(BASE)
         target.mkdir(parents=True, exist_ok=True)
         for name in files:
             shutil.copyfile(source / name, target / name)

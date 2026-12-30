@@ -1,6 +1,7 @@
 //! Production row layouts and per-block AIR programs shared with the CPU simulator.
 use crate::Result;
 use starkryoshka_field::{Ef, Fp};
+use starkryoshka_l1_verifier::{self as outer, layout as stage};
 use starkryoshka_rvm::{
     accelerator::Job,
     air::{self, Arith, Row},
@@ -15,7 +16,6 @@ use starkryoshka_rvm::{
     },
 };
 use starkryoshka_sp1_verifier::Shrink;
-use starkryoshka_stage_b_core_pcs::{self as outer, layout as stage};
 use starkryoshka_zisk_verifier::Vadcop;
 use std::collections::HashMap;
 

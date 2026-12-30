@@ -1,15 +1,15 @@
-# Dual-LP band certificates for BEEP Stage B
+# Dual-LP band certificates for BEEP L1 verifier
 
 This directory generates the kernel-checked list-decoding certificates that
-make the BEEP Stage B soundness proof unconditional
-(`tarn/stage-b-vmless/soundness/BeepVmless/Domains.lean`).
+make the BEEP L1 verifier soundness proof unconditional
+(`tarn/l1-verifier/soundness/BeepVmless/Domains.lean`).
 
 The method is the finite multi-band Dual-LP occupancy argument for random
 Reed–Solomon codes from
 [Layr-Labs/recursion.fast](https://github.com/Layr-Labs/recursion.fast)
 @ `caad977dff7448c1f47666e4ec805e03b40a9a8f` (ePrint 2026/2930, by the BEEP
 authors). The Lean checker and occupancy theorems are vendored under
-`tarn/stage-b-vmless/soundness/Recmo/` under their Apache-2.0 license, with one
+`tarn/l1-verifier/soundness/Recmo/` under their Apache-2.0 license, with one
 change: the input alphabet is `2^63` words instead of `2^64`. The Python
 here is our own implementation of a certificate generator for that checker;
 no code from recursion.fast is copied into it.

@@ -3,6 +3,7 @@
 
 use hex_literal::hex;
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_l1_verifier::vmless;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     layout::Layout,
@@ -11,7 +12,6 @@ use starkryoshka_rvm::{
     registry::chain_vkey,
 };
 use starkryoshka_sp1_verifier::{Execution, PROGRAM, Shrink};
-use starkryoshka_stage_b_core_pcs::vmless;
 use starkryoshka_transcript::poseidon2::encode;
 
 #[test]

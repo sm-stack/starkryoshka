@@ -18,9 +18,9 @@ def stage(root):
     if sha256(vm.MANIFEST.read_bytes()).hexdigest() != (
         "4914fb2587fa928c0be8d35c2de753f9d3ba3d62d33cbf922fd79002609f3b69"
     ):
-        raise ValueError("unexpected Stage B manifest")
+        raise ValueError("unexpected L1 verifier manifest")
     vm.checked_inputs()
-    pkg = root / "tarn/stage-b-vmless"
+    pkg = root / vm.PKG.relative_to(vm.ROOT)
     for package, _ in vm.PARTS:
         target = root / package.relative_to(vm.ROOT)
         shutil.copytree(package / "src", target / "src")

@@ -297,7 +297,7 @@ fn leanpcs_wiring() -> Result<()> {
         &exec.air(),
         &synthetic,
     )?);
-    let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/leanpcs.key");
+    let registered = include_bytes!("../../../l1-verifier/fixtures/leanpcs.key");
     assert_eq!(encode(key.fixed.0), registered[..32]);
     assert_eq!(key.fixed.1.to_be_bytes(), registered[32..40]);
     assert_eq!(key.vk(&exec.air())?, registered[40..72]);

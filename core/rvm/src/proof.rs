@@ -9,7 +9,7 @@
 //! 3. Run the zerocheck and send all openings at its point.
 //! 4. Batch the openings with `eta` and open both tables together.
 //!
-//! The one-tree core, which only Stage B verifies, has no `aux`. After step 1
+//! The one-tree core, which only the L1 verifier checks, has no `aux`. After step 1
 //! it reduces the lookup argument with [`crate::gkr`] to a claim on the terms
 //! at a random row, draws `alpha` and runs the zerocheck at that row.
 
@@ -570,7 +570,7 @@ fn verify_one_tree<M: Air>(key: &Key<M>, public: PublicInputs, proof: &[u8]) -> 
 
 /// The arithmetic of [`verify`] without its hashing, for an outer verifier
 /// that receives every challenge and prover value as a public field element
-/// and proves the transcript and the Merkle paths itself (Stage B).
+/// and proves the transcript and the Merkle paths itself (L1 verifier).
 pub mod native {
     use super::{
         Air, CHIP_CONSTRAINTS, Ef, Fp, Key, MAIN_OPENINGS, Native, PUBLIC_WORDS, Result, RvmError,
