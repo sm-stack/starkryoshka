@@ -49,6 +49,9 @@ the circuit or the resulting `BlueprintVk` before accepting proofs. Use fresh
 masks for each proof. The [API](starkryoshka-sdk/src/lib.rs) includes a
 minimal example.
 
+Send keys and proofs as `to_bytes()` and restore them with `from_bytes()`. The
+[wrap server](../prover/prover-cuda/README.md#wrap-server) accepts both.
+
 For L1 use, wrap the indexed proof with `BlueprintExecution::new_keccak` in the
 RVM. Its `publicValuesHash` equals `starkryoshka_sdk::blueprint_keccak_hash(&public)`
 and contracts recompute it with one Keccak-256 call. See the

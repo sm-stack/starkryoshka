@@ -3,8 +3,11 @@ extern crate std;
 
 #[cfg(feature = "prover")]
 mod leanpcs;
+mod sdk_example;
 #[cfg(feature = "prover")]
 mod track2;
+
+use sdk_example::sdk_example;
 
 use crate::{PRODUCTION, Replay, claims, layout, reduce, select, vmless::verify};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
@@ -211,65 +214,6 @@ fn registered_keys_bind_the_chain() -> Result<(), crate::Error> {
     Ok(())
 }
 
-type SdkExample = (
-    starkryoshka_sdk::Blueprint,
-    starkryoshka_sdk::Inputs,
-    std::vec::Vec<u64>,
-);
-
-/// The deterministic SDK circuit and public words behind `sdk_blueprint`.
-/// Append a checked sum to a depth-two tree with one occupied leaf.
-fn sdk_example() -> Result<SdkExample, crate::Error> {
-    use starkryoshka_sdk::{CircuitBuilder, Inputs, KeccakMode::Keccak256};
-    use std::vec::Vec;
-
-    let mut c = CircuitBuilder::new();
-    let a = c.private_word96();
-    let b = c.private_word96();
-    let sum = c.checked_add96(a, b);
-    let limit = c.public_word96();
-    c.assert_le96(sum, limit);
-    let leaf = c.keccak256(&sum.words());
-    let mut frontier = [c.private_digest(), c.const_digest([0; 32])];
-    let count = c.public_word64();
-    let old = c.merkle_frontier_root_bound(Keccak256, &frontier, count);
-    let before = c.public_digest();
-    c.assert_eq_digest(old, before);
-    let next = c.merkle_frontier_append(Keccak256, &mut frontier, count, leaf);
-    let new = c.merkle_frontier_root_bound(Keccak256, &frontier, next);
-    let after = c.public_digest();
-    c.assert_eq_digest(new, after);
-    let bp = c.compile().map_err(|_| crate::Error::Relation)?;
-
-    let hash = |words: &[u64]| {
-        let input: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let block = starkryoshka_leanpcs::sponge_block(&input, 1);
-        core::array::from_fn::<_, 4, _>(|i| u64::from_le_bytes(block.as_chunks().0[i]))
-    };
-    let left = [7; 4];
-    let empty = hash(&[0; 8]);
-    let bound = |right, count| {
-        let parent = hash(&[left, right].concat());
-        let root = hash(&[parent, empty].concat());
-        hash(&[
-            u64::from_le_bytes(*b"front/v1"),
-            root[0],
-            root[1],
-            root[2],
-            root[3],
-            count,
-        ])
-    };
-    let inputs = Inputs {
-        words: [[u64::MAX, 0, 3, 0], left].concat(),
-        bits: std::vec![],
-    };
-    let mut public = std::vec![10, 1, 1];
-    public.extend(bound([0; 4], 1));
-    public.extend(bound(hash(&[2, 1]), 2));
-    Ok((bp, inputs, public))
-}
-
 struct SdkFixture {
     metadata: &'static str,
     statement: &'static [u8; 65],
@@ -295,7 +239,7 @@ impl SdkFixture {
         use starkryoshka_transcript::poseidon2::decode;
 
         // The pinned statement must stay tied to the deterministic SDK example.
-        let (bp, inputs, public) = sdk_example()?;
+        let (bp, inputs, public) = sdk_example().map_err(|_| Error::Relation)?;
         assert!(bp.eval_native(&inputs, &public));
         let pvh = hash(&public);
 
@@ -360,7 +304,7 @@ fn sdk_blueprint_keccak_vmless_verifies() -> Result<(), crate::Error> {
     use starkryoshka_rvm::gkr_keccak::{blueprint_hash, blueprint_keccak_hash};
 
     // Applications recompute the same digest from the SDK alone.
-    let (_, _, public) = sdk_example()?;
+    let (_, _, public) = sdk_example().map_err(|_| crate::Error::Relation)?;
     let keccak = blueprint_keccak_hash(&public);
     let poseidon = blueprint_hash(&public);
     assert_eq!(starkryoshka_sdk::blueprint_keccak_hash(&public), keccak);

@@ -1,5 +1,8 @@
 //! Admit concurrent proof stages by the device memory they need.
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::{
+    ops::Deref,
+    sync::{Arc, Condvar, Mutex, PoisonError},
+};
 
 /// Bytes shared by all concurrent stages.
 pub struct Budget {
@@ -8,8 +11,8 @@ pub struct Budget {
     total: u64,
 }
 /// Returned to the budget on drop, including after a failed stage.
-pub struct Permit<'a> {
-    budget: &'a Budget,
+pub struct Permit<B: Deref<Target = Budget>> {
+    budget: B,
     bytes: u64,
 }
 
@@ -26,7 +29,23 @@ impl Budget {
     /// Any stage that fits may pass a larger waiter, so a proof past its first
     /// stage can always finish. Hold one permit at a time, and never wait on a
     /// prover pool worker: the holder may need that worker to make progress.
-    pub fn acquire(&self, bytes: u64) -> Permit<'_> {
+    pub fn acquire(&self, bytes: u64) -> Permit<&Self> {
+        let bytes = self.take(bytes);
+        Permit {
+            budget: self,
+            bytes,
+        }
+    }
+    /// As [`Self::acquire`], for public tables that outlive their wrap. The
+    /// owner must bound all reservations so that the largest stage still fits.
+    pub fn reserve(self: &Arc<Self>, bytes: u64) -> Permit<Arc<Self>> {
+        let bytes = self.take(bytes);
+        Permit {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+    fn take(&self, bytes: u64) -> u64 {
         let bytes = bytes.min(self.total);
         let free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         let mut free = self
@@ -34,13 +53,10 @@ impl Budget {
             .wait_while(free, |free| *free < bytes)
             .unwrap_or_else(PoisonError::into_inner);
         *free -= bytes;
-        Permit {
-            budget: self,
-            bytes,
-        }
+        bytes
     }
 }
-impl Drop for Permit<'_> {
+impl<B: Deref<Target = Budget>> Drop for Permit<B> {
     fn drop(&mut self) {
         let free = self.budget.free.lock();
         *free.unwrap_or_else(PoisonError::into_inner) += self.bytes;
@@ -70,4 +86,14 @@ fn stages_never_exceed_the_budget() {
     assert!(peak.into_inner() <= 24);
     assert_eq!(*budget.free.lock().unwrap(), 24);
     assert_eq!(Budget::new(0).acquire(5).bytes, 1);
+}
+
+#[test]
+fn reservations_outlive_the_stage_that_made_them() {
+    let budget = Arc::new(Budget::new(16));
+    let resident = std::thread::scope(|scope| scope.spawn(|| budget.reserve(3)).join().unwrap());
+    assert_eq!(budget.acquire(13).bytes, 13);
+    assert_eq!(*budget.free.lock().unwrap(), 13);
+    drop(resident);
+    assert_eq!(*budget.free.lock().unwrap(), 16);
 }

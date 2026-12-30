@@ -72,7 +72,7 @@ and declined operations of the N wraps must add up to N times those of the
 serial warm pass.
 
 A stage waits for its peak device memory before it starts. The estimates
-are constants in `cuda_prove.rs`, and the budget is the memory available
+are constants in `stages.rs` and `cuda_prove.rs`, and the budget is the memory available
 after the serial passes less 1 GiB. Two n25 or n26 first proofs may not fit
 together in 32 GB. The second then waits while bridge, shrink and host work
 of other wraps continues. All wraps share the prover's Rayon pool of at most
@@ -176,6 +176,67 @@ the remaining host cost on a 5090 machine require a separate run with
 | ZisK n22 | 61.922 | 60.969 | 3,035.369 | 5.353 | 774.798 |
 | Bridge n22 | 28.767 | 28.380 | 5,082.359 | 2.674 | 178.945 |
 | n20 | 7.320 | 7.519 | 19,196.302 | 0.634 | 24.252 |
+
+## Wrap server
+
+`prover-server` wraps indexed proofs of any `Blueprint` over HTTP. Each wrap
+verifies the submitted proof, proves n25, bridge n22, n20, n19 and n17 afresh
+and checks the result with `vmless::verify` before it replies.
+
+```sh
+make cuda-server CUDA_ARCHS=120 CUDA_SERVER_ARGS='--lanes 2'
+```
+
+Without `--features cuda` the same binary proves on the CPU, for development.
+That is much slower and needs several GiB of RAM per wrap.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--bind` | `127.0.0.1:8080` | Listen address |
+| `--lanes` | 2, or 1 on CPU | Wraps proved at once, at most 8 |
+| `--max-cached-vks` | 32 | Verifying keys kept ready, see below |
+| `--max-body-bytes` | 16777216 | Largest request body |
+| `--max-inflight` | 2 × lanes | Wraps running or waiting for a lane, at most 256 |
+
+There is no authentication or TLS. Keep the server on loopback or behind a
+proxy that adds both.
+
+`POST /wrap` takes the bytes of `BlueprintVk::to_bytes` and
+`SuccinctProof::to_bytes` from `starkryoshka-sdk`:
+
+```json
+{"profile": "rate16", "hash": "keccak256", "vk_hex": "0x...", "public": [10, 1], "proof_hex": "0x..."}
+```
+
+`profile` is `rate16` (`Poseidon2Goldilocks`) or `rate4` (`Poseidon2Rate4`).
+`hash` selects the public values hash, `keccak256` for contracts or
+`poseidon2`. Public words are JSON integers up to 2^64 - 1, so clients must
+not round them to doubles. The reply holds `zkvm_id`, `program_vkey`,
+`inner_vkey`, `chain`, `public_values_hash`, `proof_hex`, `stage_ms`,
+`total_ms` and `cached_fixed`. The server wraps any program, so a reply
+says nothing about which circuit was proved. Contracts must accept only
+registered keys.
+
+`GET /health` replies with `status`, `cuda`, `lanes`, `cached_vks`,
+`max_cached_vks`, `inflight` and `completed`. It answers while wraps run.
+
+Errors are `{"error": "..."}` with status 400 (malformed HTTP, JSON or hex),
+404, 405, 408 (no complete request within 30 s), 413, 422 (rejected key,
+public words or proof), 500 (prover failure) or 503 (all wrap slots busy).
+
+The first wrap of a key commits its fixed wiring and builds the bridge and
+shrink keys. Later wraps reuse them and report `cached_fixed: true`. They still
+rebuild the wiring columns on the host, because the compiler emits them with
+the witness, and fail unless they equal the registered ones. The two public
+hashes and two rates are separate programs.
+
+A cached key holds about 3 GiB of device memory, and one n25 proof needs
+another 13 GiB. The server therefore lowers `--max-cached-vks` to what fits at
+startup, an estimated four or five on a 32 GB card, and reports the result in
+`/health`. Beyond that it evicts the least recently used key that no wrap is
+using. If all are in use, a wrap with a new key waits. Cached keys and running
+stages share one memory budget, so more cached keys leave less room for
+concurrent stages.
 
 ## Row zerocheck and guest opening
 

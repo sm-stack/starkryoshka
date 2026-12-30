@@ -2,21 +2,19 @@
 use serde_json::{Value, json};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::Fp;
-use starkryoshka_l1_verifier::vmless;
 use starkryoshka_leanvm_verifier::{opening, vectors};
-use starkryoshka_prover_cuda::{budget::Budget, lane, metrics};
+use starkryoshka_prover_cuda::{
+    budget::Budget,
+    metrics,
+    stages::{Fixed, Keys, Lane, N25_GIB, Observer, Tail, reuse},
+};
 use starkryoshka_rvm::{
-    self as rvm, Key, Policy,
+    self as rvm,
     leanvm::{Execution, LeanVm},
     proof::late::{self, Prover},
-    recursion::{
-        ProofReader, complete,
-        late::{bridge, build_bridge},
-        shrink, shrink_key,
-    },
 };
 use starkryoshka_sp1_verifier::{self as sp1, Shrink};
-use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
+use starkryoshka_transcript::{phase, poseidon2::encode};
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
 use std::{
     process::ExitCode,
@@ -34,16 +32,12 @@ const ROM: [u64; 4] = [
     560_677_452_129_968_275,
 ];
 
-// Peak device GiB of each stage beyond the shared tables, rounded up from
-// the table dimensions. The n20 trees span 2^28 points at rate 1/256.
+// Peak device GiB of the leanVM guest opening.
 const GUEST_GIB: u64 = 4;
-const BRIDGE_GIB: u64 = 3;
-const SHRINK_GIB: u64 = 8;
-const OUTER_GIB: u64 = 1;
 
 struct Route {
     name: &'static str,
-    // As above for the first proof, excluding its registered fixed tree.
+    // Peak device GiB of the first proof, excluding its registered fixed tree.
     gib: u64,
     registry: &'static str,
     proofs: [Option<&'static [u8]>; 5],
@@ -86,7 +80,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "leanvm",
-        gib: 13,
+        gib: N25_GIB,
         registry: include_str!("../../../../core/l1-verifier/fixtures/leanvm.json"),
         proofs: [
             fixture!("core/l1-verifier", "leanvm.n25"),
@@ -98,7 +92,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "leanpcs",
-        gib: 13,
+        gib: N25_GIB,
         registry: include_str!("../../../../core/l1-verifier/fixtures/leanpcs.json"),
         proofs: [
             fixture!("core/l1-verifier", "leanpcs.n25"),
@@ -110,7 +104,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "gkr-keccak",
-        gib: 13,
+        gib: N25_GIB,
         registry: include_str!("../../../../core/l1-verifier/fixtures/gkr_keccak.json"),
         proofs: [
             fixture!("core/l1-verifier", "gkr_keccak.n25"),
@@ -159,17 +153,10 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.
 }
 
-/// Fixed wiring with its commitment resident on the device.
-struct Fixed {
-    table: Arc<Vec<Fp>>,
-    key: late::Key,
-    commitment: late::FixedCommitment,
-}
-
 /// Public inputs to every wrap of one route, built by its first pass.
 #[derive(Default)]
 struct Warm {
-    keys: OnceLock<([u8; 32], PublicInputs, Key, Key)>,
+    keys: OnceLock<Keys>,
     guest: OnceLock<opening::Guest>,
     fixed: OnceLock<Fixed>,
     // First n19 bytes of the route without a checked-in reference.
@@ -197,21 +184,6 @@ impl Warm {
     }
 }
 
-/// Replace a rebuilt table by the registered one, or fail if they differ.
-fn reuse(registered: &Arc<Vec<Fp>>, table: &mut Arc<Vec<Fp>>) -> Result<()> {
-    use rayon::prelude::*;
-    let same = registered.len() == table.len()
-        && prover_pool()?.install(|| {
-            let pairs = registered.par_chunks(1 << 16);
-            pairs.zip(table.par_chunks(1 << 16)).all(|(a, b)| a == b)
-        });
-    if !same {
-        return Err("fixed table differs from its registration".into());
-    }
-    *table = registered.clone();
-    Ok(())
-}
-
 struct Run<'a> {
     route: &'a Route,
     pass: &'static str,
@@ -223,12 +195,15 @@ struct Run<'a> {
     // Present only when other wraps share the device.
     budget: Option<&'a Budget>,
 }
-impl Run<'_> {
-    /// Run one accelerated stage on this wrap's lane. The wait for device
-    /// memory stays outside the pool, whose workers all wraps share.
+impl<'a> Run<'a> {
+    fn stream(&self) -> Lane<'a> {
+        Lane {
+            index: self.lane,
+            budget: self.budget,
+        }
+    }
     fn device<T: Send>(&self, gib: u64, f: impl FnOnce() -> T + Send) -> Result<T> {
-        let _permit = self.budget.map(|b| b.acquire(gib << 30));
-        Ok(prover_pool()?.install(|| lane::scoped(self.lane, f)))
+        self.stream().run(gib, f)
     }
     fn record(&mut self, stage: &str, proof: Option<&[u8]>, expected: Option<&[u8]>) -> Result<()> {
         let elapsed = ms(self.start);
@@ -263,28 +238,6 @@ impl Run<'_> {
         }));
         self.start = Instant::now();
         Ok(())
-    }
-    fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
-        let first = match self.route.name {
-            "zisk" => "n22",
-            "leanvm" | "leanpcs" | "gkr-keccak" => "n25",
-            "sp1" => "n26",
-            _ => return Err(USAGE.into()),
-        };
-        let warm = self.warm;
-        let first_pass = || {
-            let core = warm.core.get();
-            if core.is_none() {
-                warm.core.get_or_init(|| bytes.to_vec());
-            }
-            core.map(Vec::as_slice)
-        };
-        let expected = self.route.proofs[i].or_else(first_pass);
-        self.record(
-            [first, "bridge n22", "n20", "n19", "n17"][i],
-            Some(bytes),
-            expected,
-        )
     }
     fn prove_gpu(&mut self) -> Result<()> {
         let start = self.rows.len();
@@ -451,106 +404,47 @@ impl Run<'_> {
         public: PublicInputs,
         proof: Vec<u8>,
     ) -> Result<()> {
-        self.proof(0, &proof)?;
-        let timer = phase("prep");
-        let pool = prover_pool()?;
-        let keys = self.warm.keys.get().copied();
-        let keys = keys.filter(|(vk, ..)| *vk == public.program_vkey);
-        let (trusted, actual) = pool.install(|| {
-            rayon::join(
-                || {
-                    if let Some((_, mut statement, bridge_key, _)) = keys {
-                        statement.public_values_hash = public.public_values_hash;
-                        return Ok((statement, bridge_key));
-                    }
-                    let (statement, blank) = bridge(air, &key, public, None)?;
-                    let machine = complete(Policy::BRIDGE_N22, blank)?;
-                    Ok::<_, rvm::RvmError>((
-                        statement,
-                        Key {
-                            policy: Policy::BRIDGE_N22,
-                            layout: machine.layout,
-                            program: machine.program_digest(),
-                        },
-                    ))
-                },
-                || {
-                    let (bound, circuit) = if self.verify_intermediate {
-                        bridge(air, &key, public, Some(&proof))?
-                    } else {
-                        build_bridge(air, &key, public, Some(&proof))?
-                    };
-                    Ok::<_, rvm::RvmError>((bound, complete(Policy::BRIDGE_N22, circuit)?.trace()))
-                },
-            )
-        });
-        let (statement, bridge_key) = trusted?;
-        // Trace construction already hashed the program to populate memory.
-        let (bound, trace) = actual?;
-        if bound != statement || trace.program != bridge_key.program {
-            return Err("bridge binding".into());
-        }
-        drop(timer);
-        let proof = self.device(BRIDGE_GIB, || rvm::prove(&bridge_key, statement, &trace))??;
-        drop(trace);
-        if self.verify_intermediate {
-            let _timer = phase("verify");
-            rvm::verify(&bridge_key, statement, &proof)?;
-        }
-        self.proof(1, &proof)?;
+        let tail = Tail {
+            lane: self.stream(),
+            keys: &self.warm.keys,
+            verify_intermediate: self.verify_intermediate,
+        };
+        tail.finish(air, key, public, proof, self)?;
+        Ok(())
+    }
+}
 
-        let timer = phase("prep");
-        let (key20, actual) = pool.install(|| {
-            rayon::join(
-                || {
-                    keys.map_or_else(
-                        || shrink_key(Policy::SHRINK_N20, &bridge_key),
-                        |(_, _, _, key)| Ok(key),
-                    )
-                },
-                || {
-                    let (n20, circuit) =
-                        shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
-                    Ok::<_, rvm::RvmError>((n20, complete(Policy::SHRINK_N20, circuit)?.trace()))
-                },
-            )
-        });
-        let key20 = key20?;
-        let (n20, trace) = actual?;
-        if trace.program != key20.program {
-            return Err("shrink binding".into());
-        }
-        let keys = (public.program_vkey, statement, bridge_key, key20);
-        self.warm.keys.get_or_init(|| keys);
-        drop(timer);
-        let proof = self.device(SHRINK_GIB, || rvm::prove(&key20, n20, &trace))??;
-        drop(trace);
-        if self.verify_intermediate {
-            let _timer = phase("verify");
-            rvm::verify(&key20, n20, &proof)?;
-        }
-        self.proof(2, &proof)?;
-
-        let timer = phase("prep");
-        let (outer, table) = rvm::fixed::materialize_proved(&key20, n20, &proof)?;
+impl Observer for Run<'_> {
+    fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
+        let first = match self.route.name {
+            "zisk" => "n22",
+            "leanvm" | "leanpcs" | "gkr-keccak" => "n25",
+            "sp1" => "n26",
+            _ => return Err(USAGE.into()),
+        };
+        let warm = self.warm;
+        let first_pass = || {
+            let core = warm.core.get();
+            if core.is_none() {
+                warm.core.get_or_init(|| bytes.to_vec());
+            }
+            core.map(Vec::as_slice)
+        };
+        let expected = self.route.proofs[i].or_else(first_pass);
+        self.record(
+            [first, "bridge n22", "n20", "n19", "n17"][i],
+            Some(bytes),
+            expected,
+        )
+    }
+    fn outer(&mut self, outer: PublicInputs) -> Result<()> {
         let pinned: Value = serde_json::from_str(self.route.registry)?;
         let hex = |data: [u8; 32]| format!("0x{}", data.map(|b| format!("{b:02x}")).concat());
-        if outer.zkvm_id != public.zkvm_id
-            || pinned["v"] != hex(outer.program_vkey)
-            || pinned["pvh"] != hex(outer.public_values_hash)
+        if pinned["v"] != hex(outer.program_vkey) || pinned["pvh"] != hex(outer.public_values_hash)
         {
             return Err("outer statement differs from registered fixture".into());
         }
-        drop(timer);
-        let (core, checked) =
-            self.device(OUTER_GIB, || vmless::prove_checked_core(outer, &table))??;
-        self.proof(3, &core)?;
-        let proof = self.device(OUTER_GIB, || checked.prove())??;
-        {
-            let _timer = phase("verify");
-            vmless::verify(outer, &proof)?;
-        }
-        self.proof(4, &proof)
+        Ok(())
     }
 }
 
@@ -995,22 +889,6 @@ fn a_failed_spawn_releases_the_waiting_threads() {
     };
     let results = together(4, |_| Ok(thread::Builder::new()), odd);
     assert_eq!(results.unwrap(), [None, Some(1), None, Some(3)]);
-}
-
-#[test]
-fn registered_wiring_is_reused_only_for_the_same_table() -> Result<()> {
-    let registered = Arc::new(vec![Fp::ONE; 3 << 16]);
-    let mut table = Arc::new(registered.to_vec());
-    reuse(&registered, &mut table)?;
-    assert!(Arc::ptr_eq(&registered, &table));
-    for i in [0, 1 << 16, (3 << 16) - 1] {
-        let mut other = registered.to_vec();
-        other[i] = Fp::TWO;
-        assert!(reuse(&registered, &mut Arc::new(other)).is_err());
-    }
-    let short = registered[1..].to_vec();
-    assert!(reuse(&registered, &mut Arc::new(short)).is_err());
-    Ok(())
 }
 
 #[test]
