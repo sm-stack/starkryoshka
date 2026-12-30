@@ -53,7 +53,7 @@ jobs:
       RUST_MIN_STACK: "8388608"
     steps:
       - uses: actions/checkout@v4
-      - name: Prove and verify client circuits and openings
+      - name: Test client circuits, openings and lean_export_in_sync
         if: matrix.suite == 'clients'
         run: |
           cargo test --locked --release -j 1 --lib --features prover \
@@ -77,6 +77,35 @@ jobs:
             --features gkr-keccak,test-vectors -- --exact \
             gkr_keccak::tests::gkr_keccak_depth32 \
             gkr_keccak::tests::blueprint_execution_adversarial
+
+  lean-formal:
+    runs-on: ubuntu-latest
+    env:
+      LEAN_NUM_THREADS: "1"
+    defaults:
+      run:
+        working-directory: formal/gkr-keccak
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/gkr-keccak/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('formal/gkr-keccak/lean-toolchain') }}-${{ hashFiles('formal/gkr-keccak/**/*.lean', 'formal/gkr-keccak/*.toml', 'formal/gkr-keccak/*.json') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ hashFiles('formal/gkr-keccak/lean-toolchain') }}-
+      - name: Install the pinned Lean toolchain
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+      - name: Build proofs and check theorem dependencies
+        run: |
+          lake build
+          lake env lean Audit.lean
 
   osaka:
     runs-on: ubuntu-latest

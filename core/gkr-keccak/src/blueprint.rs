@@ -25,7 +25,7 @@ pub struct Blueprint {
     hashes: usize,
     pub(super) extra: Vec<usize>,
     // Row-major cell -> native register or literal. Digest lanes are outputs.
-    #[cfg(feature = "prover")]
+    #[cfg(any(test, feature = "prover"))]
     cells: Vec<Cell>,
 }
 #[cfg_attr(
@@ -53,6 +53,13 @@ pub(super) enum Constraint {
     Add64(usize),
 }
 impl Blueprint {
+    #[cfg(test)]
+    pub(crate) fn register_cell(&self, id: usize) -> Option<usize> {
+        self.cells
+            .iter()
+            .position(|c| matches!(c, Cell::Wire(i) if *i == id))
+    }
+
     pub(crate) fn compile(ops: Vec<Op>, count: usize) -> Result<Self, BuildError> {
         if ops
             .iter()
@@ -246,7 +253,7 @@ impl Blueprint {
             batch,
             hashes,
             extra,
-            #[cfg(feature = "prover")]
+            #[cfg(any(test, feature = "prover"))]
             cells,
             constraints,
             public_count,

@@ -484,3 +484,6 @@ fn pack_requires_nonempty_in_bounds_fields() {
 
 #[cfg(all(test, feature = "prover"))]
 mod constraint_tests;
+
+#[cfg(test)]
+mod lean_export;
