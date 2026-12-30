@@ -73,6 +73,137 @@ fn x86_products<const N: usize>(a: [u64; N], b: [u64; N]) -> [u128; N] {
     })
 }
 
+/// Apply `lo ^= hi * twist; hi ^= lo` over GF(2^64) to a whole butterfly.
+/// Returns false without writing on unsupported CPUs or mismatched/odd lengths.
+#[inline]
+pub fn butterfly_pmull(lo: &mut [u64], hi: &mut [u64], twist: u64) -> bool {
+    if lo.len() != hi.len() || !lo.len().is_multiple_of(2) {
+        return false;
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if has_products() {
+        // SAFETY: has_products checks the required instruction set. The
+        // two exclusive slices have equal lengths and hold complete pairs.
+        unsafe { butterfly(lo, hi, twist) };
+        return true;
+    }
+    let _ = twist;
+    false
+}
+
+// The high half wraps by 1 + X + X^3 + X^4. Its four overflow bits
+// wrap once more. Fold both at once, using (1 + X)(1 + X^3).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "aes")]
+fn butterfly(lo: &mut [u64], hi: &mut [u64], twist: u64) {
+    use std::arch::aarch64::*;
+    let twists = vreinterpretq_p64_u64(vdupq_n_u64(twist));
+    for (a, b) in lo
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(hi.as_chunks_mut::<2>().0)
+    {
+        // SAFETY: each array contains exactly two accessible u64 lanes.
+        let (x, y) = unsafe { (vld1q_u64(a.as_ptr()), vld1q_u64(b.as_ptr())) };
+        let even = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_u64::<0>(y), twist));
+        let odd = vreinterpretq_u64_p128(vmull_high_p64(vreinterpretq_p64_u64(y), twists));
+        let l = vuzp1q_u64(even, odd);
+        let h = vuzp2q_u64(even, odd);
+        let spill = veorq_u64(
+            vshrq_n_u64::<63>(h),
+            veorq_u64(vshrq_n_u64::<61>(h), vshrq_n_u64::<60>(h)),
+        );
+        let v = veorq_u64(h, spill);
+        let t = veorq_u64(v, vshlq_n_u64::<1>(v));
+        let out = veorq_u64(veorq_u64(x, l), veorq_u64(t, vshlq_n_u64::<3>(t)));
+        // SAFETY: both arrays are exclusive and each store writes two lanes.
+        unsafe {
+            vst1q_u64(a.as_mut_ptr(), out);
+            vst1q_u64(b.as_mut_ptr(), veorq_u64(y, out));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+fn butterfly(lo: &mut [u64], hi: &mut [u64], twist: u64) {
+    use std::arch::x86_64::*;
+    let multiplier = _mm_cvtsi64_si128(twist as i64);
+    for (a, b) in lo
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(hi.as_chunks_mut::<2>().0)
+    {
+        // SAFETY: unaligned loads of 16 bytes from two-element arrays.
+        let (x, y) = unsafe {
+            (
+                _mm_loadu_si128(a.as_ptr().cast()),
+                _mm_loadu_si128(b.as_ptr().cast()),
+            )
+        };
+        let even = _mm_clmulepi64_si128::<0>(y, multiplier);
+        let odd = _mm_clmulepi64_si128::<1>(y, multiplier);
+        let l = _mm_unpacklo_epi64(even, odd);
+        let h = _mm_unpackhi_epi64(even, odd);
+        let spill = _mm_xor_si128(
+            _mm_srli_epi64::<63>(h),
+            _mm_xor_si128(_mm_srli_epi64::<61>(h), _mm_srli_epi64::<60>(h)),
+        );
+        let v = _mm_xor_si128(h, spill);
+        let t = _mm_xor_si128(v, _mm_slli_epi64::<1>(v));
+        let out = _mm_xor_si128(
+            _mm_xor_si128(x, l),
+            _mm_xor_si128(t, _mm_slli_epi64::<3>(t)),
+        );
+        // SAFETY: both exclusive arrays have 16 writable bytes.
+        unsafe {
+            _mm_storeu_si128(a.as_mut_ptr().cast(), out);
+            _mm_storeu_si128(b.as_mut_ptr().cast(), _mm_xor_si128(y, out));
+        }
+    }
+}
+
+#[test]
+fn butterfly_matches_polynomial_multiplication() {
+    let mut state = 0x91b4_fd31_5fac_0913u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let edges = [0, 1, u64::MAX, 1 << 63];
+    let twists: [u64; 128] = core::array::from_fn(|_| next());
+    for twist in edges.into_iter().chain(twists) {
+        let mut a: [u64; 96] = core::array::from_fn(|_| next());
+        let mut b: [u64; 96] = core::array::from_fn(|_| next());
+        b[..4].copy_from_slice(&edges);
+        let (mut x, mut y) = (a, b);
+        let used = butterfly_pmull(&mut a, &mut b, twist);
+        assert_eq!(used, has_products());
+        if used {
+            for (lo, hi) in x.iter_mut().zip(&mut y) {
+                let mut t = twist;
+                for bit in 0..64 {
+                    if *hi >> bit & 1 == 1 {
+                        *lo ^= t;
+                    }
+                    t = (t << 1) ^ ((t >> 63) * 0x1b);
+                }
+                *hi ^= *lo;
+            }
+        }
+        assert_eq!((a, b), (x, y));
+    }
+    let mut a = [1, 2, 3];
+    let mut b = [4, 5, 6];
+    assert!(!butterfly_pmull(&mut a, &mut b, 1));
+    assert!(!butterfly_pmull(&mut a[..2], &mut b, 1));
+    assert_eq!((a, b), ([1, 2, 3], [4, 5, 6]));
+}
+
 /// Apply two independent Keccak-f permutations. Returns false and leaves the
 /// states untouched if the caller needs to run the portable implementation.
 #[inline]

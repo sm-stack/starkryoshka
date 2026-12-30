@@ -9,9 +9,10 @@ license = "MIT OR Apache-2.0"
 default = []
 shake = []
 witness = ["starkryoshka-leanvm-verifier/witness"]
-prover = ["witness", "dep:rayon"]
+prover = ["witness", "dep:rayon", "dep:starkryoshka-prover-isa"]
 
 [dependencies]
+starkryoshka-prover-isa = { path = "../../prover/prover-isa", optional = true }
 tiny-keccak.workspace = true
 starkryoshka-leanvm-verifier = { workspace = true, features = ["leanpcs"] }
 rayon = { version = "1.12", optional = true }
