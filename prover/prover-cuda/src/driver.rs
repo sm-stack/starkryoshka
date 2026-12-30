@@ -86,7 +86,10 @@ impl Gpu {
         let mut kernels = HashMap::new();
         for name in [
             "scale_cosets",
-            "dif_pair",
+            "scale_dif2",
+            "scale_dif4",
+            "scale_dif8",
+            "scale_dif16",
             "whir_extension",
             "open_rows",
             "open_nodes",
@@ -107,7 +110,6 @@ impl Gpu {
             "beep_d1",
             "grind_stage_a",
             "cosets",
-            "scale_dif4",
             "finish_base",
             "whir_planes",
             "whir_fold_base",
@@ -184,6 +186,17 @@ impl Gpu {
         })
     }
 
+    // Another stream over the same kernels and buffer pool.
+    fn fork(&self) -> Result<Self> {
+        let stream = self.stream.fork()?;
+        Ok(Self {
+            keys: stream.clone_htod(&lanes(&KEYS_16))?,
+            stream,
+            pool: self.pool.clone(),
+            kernels: self.kernels.clone(),
+        })
+    }
+
     fn read(&self, b: &Buf, range: std::ops::Range<usize>) -> Result<Vec<u64>> {
         Ok(self.stream.clone_dtoh(&b.slice(range))?)
     }
@@ -219,9 +232,10 @@ impl Gpu {
 }
 
 mod engine;
-pub use engine::install;
+pub use engine::{Device, install_lanes};
 mod hash;
 mod io;
+mod memory;
 mod polynomial;
 mod zerocheck;
 

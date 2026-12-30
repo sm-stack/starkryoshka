@@ -1,15 +1,39 @@
 //! Exact-size leases. A buffer returns only after its last owner drops it.
-//! The default stream orders reuse, and BEEP joins its consumer before return.
+//! Cudarc's per-buffer events order reuse across lanes.
 use super::*;
-use cudarc::driver::DriverError;
+use crate::pool::Idle;
+use cudarc::driver::{CudaEvent, CudaViewMut, PinnedHostSlice};
+use rayon::prelude::*;
 use std::ops::{Deref, DerefMut};
 
-const CHUNK: usize = 1 << 21; // 16 MiB
-use crate::pool::Idle;
+const CHUNK: usize = 1 << 20; // 8 MiB
+const RING: usize = 4;
+// Workers share one chunk in 512 KiB pieces.
+const PIECE: usize = 1 << 16;
+// The driver stages shorter copies itself.
+const PAGEABLE: usize = 1 << 17;
+
 #[derive(Default)]
 pub(in crate::driver) struct Pool {
     idle: Mutex<Idle<Buf>>,
-    staging: Mutex<Option<cudarc::driver::PinnedHostSlice<u64>>>,
+    staging: Mutex<Vec<Staging>>,
+}
+impl Pool {
+    pub(in crate::driver) fn idle(&self) -> Result<std::sync::MutexGuard<'_, Idle<Buf>>> {
+        Ok(self.idle.lock().map_err(|_| "buffer cache poisoned")?)
+    }
+}
+
+// The host may touch the pinned buffer only after its last copy is done.
+struct Staging {
+    host: PinnedHostSlice<u64>,
+    done: CudaEvent,
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // Freeing the buffer must not race with a copy on an error path.
+        let _ = self.done.synchronize();
+    }
 }
 
 pub(super) struct Buffer {
@@ -38,21 +62,12 @@ impl Drop for Buffer {
     }
 }
 impl Gpu {
-    pub(super) fn trim(&self) -> Result<()> {
-        *self.pool.idle.lock().map_err(|_| "buffer cache poisoned")? = Idle::default();
-        Ok(())
-    }
     // Every caller must overwrite the complete live region before reading it.
     pub(super) fn buffer(&self, n: usize) -> Result<Buffer> {
         self.lease(n, false)
     }
     pub(super) fn lease(&self, n: usize, bridge: bool) -> Result<Buffer> {
-        let cached = self
-            .pool
-            .idle
-            .lock()
-            .map_err(|_| "buffer cache poisoned")?
-            .take(n, bridge);
+        let cached = self.pool.idle()?.take(n, bridge);
         let hit = cached.is_some();
         let start = Instant::now();
         let buf = if let Some(buf) = cached {
@@ -60,15 +75,7 @@ impl Gpu {
         } else {
             // SAFETY: Internal scratch only. Each producer initializes its
             // exact-size output before exposing it to a consumer.
-            let allocate = || unsafe { self.stream.alloc(n) };
-            match allocate() {
-                Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => {
-                    self.trim()?;
-                    self.stream.synchronize()?;
-                    allocate()?
-                }
-                result => result?,
-            }
+            unsafe { self.alloc(n) }?
         };
         if bridge {
             crate::metrics::bridge_lease(hit, start.elapsed());
@@ -81,30 +88,54 @@ impl Gpu {
     }
     pub(super) fn upload(&self, data: &[u64]) -> Result<Buffer> {
         let mut out = self.buffer(data.len())?;
-        let s = &self.stream;
-        if data.len() < CHUNK || !data.len().is_multiple_of(CHUNK) {
-            s.memcpy_htod(data, &mut *out)?;
-            return Ok(out);
-        }
-        let mut slot = self
-            .pool
-            .staging
-            .lock()
-            .map_err(|_| "pinned staging poisoned")?;
-        if slot.is_none() {
-            let mut host = pinned(s, CHUNK)?;
-            // Initialize the allocation before obtaining a Rust slice.
-            s.memcpy_dtoh(&s.alloc_zeros::<u64>(CHUNK)?, &mut host)?;
-            *slot = Some(host);
-        }
-        let host = slot.as_mut().unwrap();
-        for (i, src) in data.as_chunks::<CHUNK>().0.iter().enumerate() {
-            // cudarc 0.19.10 does not track this copy on the default stream.
-            s.synchronize()?;
-            host.as_mut_slice()?.copy_from_slice(src);
-            s.memcpy_htod(&*host, &mut out.slice_mut(i * CHUNK..(i + 1) * CHUNK))?;
-        }
-        s.synchronize()?;
+        self.copy(data, &mut out.as_view_mut())?;
         Ok(out)
+    }
+
+    fn staging(&self) -> Result<Staging> {
+        let lock = || self.pool.staging.lock();
+        if let Some(slot) = lock().map_err(|_| "pinned staging poisoned")?.pop() {
+            return Ok(slot);
+        }
+        let mut host = pinned(&self.stream, CHUNK)?;
+        // SAFETY: The allocation holds CHUNK words and no copy uses it yet.
+        // This initializes them before the first slice is formed.
+        unsafe { host.as_mut_ptr()?.write_bytes(0, CHUNK) };
+        Ok(Staging {
+            host,
+            done: self.stream.context().new_event(None)?,
+        })
+    }
+
+    // Fill one pinned chunk while earlier ones are in flight. The source is
+    // fully read on return, but the last copies may still be pending. They
+    // precede any later use of `dst` through its write event.
+    //
+    // Rayon can run another proof on this thread while it waits, so callers
+    // must not hold a lock here. The ring is owned, never locked.
+    pub(super) fn copy(&self, data: &[u64], dst: &mut CudaViewMut<'_, u64>) -> Result<()> {
+        let s = &self.stream;
+        if data.len() < PAGEABLE {
+            return Ok(s.memcpy_htod(data, dst)?);
+        }
+        let mut ring = Vec::with_capacity(RING);
+        for (i, src) in data.chunks(CHUNK).enumerate() {
+            if i < RING {
+                ring.push(self.staging()?);
+            }
+            let slot = &mut ring[i % RING];
+            slot.done.synchronize()?;
+            let host = &mut slot.host.as_mut_slice()?[..src.len()];
+            host.par_chunks_mut(PIECE)
+                .zip(src.par_chunks(PIECE))
+                .for_each(|(dst, src)| dst.copy_from_slice(src));
+            let start = i * CHUNK;
+            let sent = s.memcpy_htod(&*host, &mut dst.slice_mut(start..start + src.len()));
+            slot.done.record(s)?;
+            sent?;
+        }
+        let staging = self.pool.staging.lock();
+        staging.map_err(|_| "pinned staging poisoned")?.extend(ring);
+        Ok(())
     }
 }

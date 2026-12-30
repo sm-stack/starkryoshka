@@ -1,9 +1,10 @@
 //! Fresh proofs only. Fixtures are comparison inputs, never stage inputs.
 use serde_json::{Value, json};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_field::Fp;
 use starkryoshka_l1_verifier::vmless;
 use starkryoshka_leanvm_verifier::{opening, vectors};
-use starkryoshka_prover_cuda::metrics;
+use starkryoshka_prover_cuda::{budget::Budget, lane, metrics};
 use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     leanvm::{Execution, LeanVm},
@@ -15,13 +16,16 @@ use starkryoshka_rvm::{
     },
 };
 use starkryoshka_sp1_verifier::{self as sp1, Shrink};
-use starkryoshka_transcript::phase;
-use starkryoshka_transcript::poseidon2::encode;
+use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
-use std::{process::ExitCode, time::Instant};
+use std::{
+    process::ExitCode,
+    sync::{Arc, Barrier, OnceLock},
+    time::Instant,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|all [--warm] [--verify-intermediate]";
+const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|all [--warm] [--verify-intermediate] [--concurrent 1..8]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -29,8 +33,17 @@ const ROM: [u64; 4] = [
     560_677_452_129_968_275,
 ];
 
+// Peak device GiB of each stage beyond the shared tables, rounded up from
+// the table dimensions. The n20 trees span 2^28 points at rate 1/256.
+const GUEST_GIB: u64 = 4;
+const BRIDGE_GIB: u64 = 3;
+const SHRINK_GIB: u64 = 8;
+const OUTER_GIB: u64 = 1;
+
 struct Route {
     name: &'static str,
+    // As above for the first proof, excluding its registered fixed tree.
+    gib: u64,
     registry: &'static str,
     proofs: [Option<&'static [u8]>; 5],
 }
@@ -48,6 +61,7 @@ macro_rules! fixture {
 const ROUTES: [Route; 5] = [
     Route {
         name: "zisk",
+        gib: 2,
         registry: include_str!("../../../../adapters/zisk-verifier/fixtures/zisk.json"),
         proofs: [
             fixture!("adapters/zisk-verifier", "zisk.n22"),
@@ -59,6 +73,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "sp1",
+        gib: 16,
         registry: include_str!("../../../../adapters/sp1-verifier/fixtures/sp1.json"),
         proofs: [
             fixture!("adapters/sp1-verifier", "sp1.n26"),
@@ -70,6 +85,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "leanvm",
+        gib: 13,
         registry: include_str!("../../../../core/l1-verifier/fixtures/leanvm.json"),
         proofs: [
             fixture!("core/l1-verifier", "leanvm.n25"),
@@ -81,6 +97,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "leanpcs",
+        gib: 13,
         registry: include_str!("../../../../core/l1-verifier/fixtures/leanpcs.json"),
         proofs: [
             fixture!("core/l1-verifier", "leanpcs.n25"),
@@ -92,6 +109,7 @@ const ROUTES: [Route; 5] = [
     },
     Route {
         name: "gkr-keccak",
+        gib: 13,
         registry: include_str!("../../../../core/l1-verifier/fixtures/gkr_keccak.json"),
         proofs: [
             fixture!("core/l1-verifier", "gkr_keccak.n25"),
@@ -140,32 +158,103 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.
 }
 
+/// Fixed wiring with its commitment resident on the device.
+struct Fixed {
+    table: Arc<Vec<Fp>>,
+    key: late::Key,
+    commitment: late::FixedCommitment,
+}
+
+/// Public inputs to every wrap of one route, built by its first pass.
+#[derive(Default)]
+struct Warm {
+    keys: OnceLock<([u8; 32], PublicInputs, Key, Key)>,
+    guest: OnceLock<opening::Guest>,
+    fixed: OnceLock<Fixed>,
+    // Serial n19 bytes for the route without a checked-in reference.
+    core: OnceLock<Vec<u8>>,
+}
+impl Warm {
+    /// Reuse the registered commitment for an identical table, and share its
+    /// allocation so the prover's own comparison is a pointer check.
+    fn fixed(
+        &self,
+        table: &mut Arc<Vec<Fp>>,
+        register: impl FnOnce(&Arc<Vec<Fp>>) -> Result<(late::Key, late::FixedCommitment)>,
+    ) -> Result<&Fixed> {
+        if let Some(fixed) = self.fixed.get() {
+            reuse(&fixed.table, table)?;
+            return Ok(fixed);
+        }
+        let (key, commitment) = register(table)?;
+        Ok(self.fixed.get_or_init(|| Fixed {
+            table: table.clone(),
+            key,
+            commitment,
+        }))
+    }
+}
+
+/// Replace a rebuilt table by the registered one, or fail if they differ.
+fn reuse(registered: &Arc<Vec<Fp>>, table: &mut Arc<Vec<Fp>>) -> Result<()> {
+    use rayon::prelude::*;
+    let same = registered.len() == table.len()
+        && prover_pool()?.install(|| {
+            let pairs = registered.par_chunks(1 << 16);
+            pairs.zip(table.par_chunks(1 << 16)).all(|(a, b)| a == b)
+        });
+    if !same {
+        return Err("fixed table differs from its registration".into());
+    }
+    *table = registered.clone();
+    Ok(())
+}
+
 struct Run<'a> {
     route: &'a Route,
     pass: &'static str,
-    keys: Option<([u8; 32], PublicInputs, Key, Key)>,
-    guest: Option<opening::Guest>,
+    warm: &'a Warm,
     verify_intermediate: bool,
     rows: &'a mut Vec<Value>,
     start: Instant,
+    lane: usize,
+    // Present only when other wraps share the device.
+    budget: Option<&'a Budget>,
 }
 impl Run<'_> {
+    /// Run one accelerated stage on this wrap's lane. The wait for device
+    /// memory stays outside the pool, whose workers all wraps share.
+    fn device<T: Send>(&self, gib: u64, f: impl FnOnce() -> T + Send) -> Result<T> {
+        let _permit = self.budget.map(|b| b.acquire(gib << 30));
+        Ok(prover_pool()?.install(|| lane::scoped(self.lane, f)))
+    }
     fn record(&mut self, stage: &str, proof: Option<&[u8]>, expected: Option<&[u8]>) -> Result<()> {
         let elapsed = ms(self.start);
-        let metrics = metrics::take(elapsed);
+        // Concurrent wraps share one set of counters, checked at the end.
+        let metrics = if self.budget.is_none() {
+            metrics::take(elapsed)
+        } else {
+            Value::Null
+        };
         let status = match (proof, expected) {
             (Some(got), Some(reference)) => {
-                compare(&format!("{} {stage}", self.route.name), got, reference)?;
+                let mut name = format!("{} {stage}", self.route.name);
+                if self.budget.is_some() {
+                    name += &format!(" lane {}", self.lane);
+                }
+                compare(&name, got, reference)?;
                 "PASS"
             }
             (Some(_), None) => "verified",
             _ => "-",
         };
         let size = proof.map_or(0, <[u8]>::len);
-        eprintln!(
-            "{:<9} {stage:<16} {elapsed:12.2} {size:9} {status}",
-            self.route.name
-        );
+        if self.budget.is_none() {
+            eprintln!(
+                "{:<9} {stage:<16} {elapsed:12.2} {size:9} {status}",
+                self.route.name
+            );
+        }
         self.rows.push(json!({
             "route":self.route.name, "stage":stage, "wall_ms":elapsed,
             "bytes":size, "parity":status,"pass":self.pass,"metrics":metrics
@@ -180,10 +269,15 @@ impl Run<'_> {
             "sp1" => "n26",
             _ => return Err(USAGE.into()),
         };
+        let mut expected = self.route.proofs[i];
+        if expected.is_none() {
+            let serial = self.warm.core.get_or_init(|| bytes.to_vec());
+            expected = self.budget.map(|_| serial.as_slice());
+        }
         self.record(
             [first, "bridge n22", "n20", "n19", "n17"][i],
             Some(bytes),
-            self.route.proofs[i],
+            expected,
         )
     }
     fn prove_gpu(&mut self) -> Result<()> {
@@ -206,7 +300,10 @@ impl Run<'_> {
                         "../../../../adapters/zisk-verifier/fixtures/poseidon2_leaf.bin"
                     ),
                 )?;
-                let (key, fixed) = exec.checked_registration_with_fixed()?;
+                let mut table = exec.base()?.columns[0].clone();
+                let register = |_: &_| Ok(exec.checked_registration_with_fixed()?);
+                let fixed = self.warm.fixed(&mut table, register)?;
+                let key = fixed.key;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Zisk,
                     program_vkey: key.vk(&Vadcop)?,
@@ -214,17 +311,27 @@ impl Run<'_> {
                 };
                 drop(timer);
                 self.record("registration", None, None)?;
-                let proof = late::prove_with_fixed(&Vadcop, &key, public, &exec, &fixed)?;
-                drop((exec, fixed));
+                let proof = self.device(self.route.gib, || {
+                    late::prove_with_fixed(&Vadcop, &key, public, &exec, &fixed.commitment)
+                })??;
+                drop(exec);
                 self.finish(&Vadcop, key, public, proof)
             }
             "sp1" => {
                 let timer = phase("prep");
-                let (exec, tables, key, fixed) = sp1::Execution::prepare_registered(
-                    sp1::PROGRAM,
-                    include_bytes!("../../../../adapters/sp1-verifier/fixtures/shrink.words"),
-                )?;
-
+                let shrink =
+                    include_bytes!("../../../../adapters/sp1-verifier/fixtures/shrink.words");
+                let (exec, mut tables, registered) = if self.warm.fixed.get().is_some() {
+                    let (exec, tables) = sp1::Execution::prepare_proof(sp1::PROGRAM, shrink)?;
+                    (exec, tables, None)
+                } else {
+                    let (exec, tables, key, fixed) =
+                        sp1::Execution::prepare_registered(sp1::PROGRAM, shrink)?;
+                    (exec, tables, Some((key, fixed)))
+                };
+                let register = |_: &_| registered.ok_or_else(|| "SP1 registration".into());
+                let fixed = self.warm.fixed(&mut tables.0.columns[0], register)?;
+                let key = fixed.key;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Sp1,
                     program_vkey: key.vk(&Shrink)?,
@@ -232,9 +339,10 @@ impl Run<'_> {
                 };
                 drop(timer);
                 self.record("prep + register", None, None)?;
-                let proof =
-                    late::prove_prepared(&Shrink, &key, public, &exec, Some(&fixed), tables)?;
-                drop(fixed);
+                let proof = self.device(self.route.gib, || {
+                    let fixed = Some(&fixed.commitment);
+                    late::prove_prepared(&Shrink, &key, public, &exec, fixed, tables)
+                })??;
                 self.finish(&Shrink, key, public, proof)
             }
             "leanvm" => self.leanvm(),
@@ -268,16 +376,19 @@ impl Run<'_> {
     fn leanvm(&mut self) -> Result<()> {
         let timer = phase("guest_setup");
         let claims = vectors::claims().ok_or("guest claims")?;
-        if self.guest.is_none() {
-            self.guest = Some(opening::Guest::new(
-                vectors::guest_words().ok_or("guest words")?,
-                *vectors::GUEST_IV,
-            )?);
-        }
-        let cache = self.guest.as_ref().ok_or("guest cache")?;
+        let cache = if let Some(guest) = self.warm.guest.get() {
+            guest
+        } else {
+            let words = vectors::guest_words().ok_or("guest words")?;
+            let guest = opening::Guest::new(words, *vectors::GUEST_IV)?;
+            self.warm.guest.get_or_init(|| guest)
+        };
         let root = cache.root();
         drop(timer);
+        // This runs partly outside the pool, so its device calls use lane 0.
+        let permit = self.budget.map(|b| b.acquire(GUEST_GIB << 30));
         let (exec, opening) = Execution::with_guest(vectors::PROOF, &claims, cache)?;
+        drop(permit);
         let mut guest = encode(root).to_vec();
         guest.extend_from_slice(&opening);
         self.record("guest", Some(&guest), Some(vectors::OPENING))?;
@@ -302,9 +413,12 @@ impl Run<'_> {
         reference: Option<&[u8]>,
     ) -> Result<()> {
         let timer = phase("prep");
-        let base = exec.base()?;
-        let fixed = late::FixedCommitment::new(&air, base.columns[0].clone())?;
-        let key = registered(&exec, fixed.commitment());
+        let mut base = exec.base()?;
+        let fixed = self.warm.fixed(&mut base.columns[0], |table| {
+            let fixed = late::FixedCommitment::new(&air, table.clone())?;
+            Ok((registered(&exec, fixed.commitment()), fixed))
+        })?;
+        let key = fixed.key;
         let public = PublicInputs {
             zkvm_id: air.zkvm_id(),
             program_vkey: key.vk(&air)?,
@@ -316,8 +430,11 @@ impl Run<'_> {
         raw.extend(public.public_values_hash);
         drop(timer);
         self.record("prep + key", Some(&raw), reference)?;
-        let proof = late::prove_prepared(&air, &key, public, &exec, Some(&fixed), (base, None))?;
-        drop((exec, fixed));
+        let proof = self.device(self.route.gib, || {
+            let fixed = Some(&fixed.commitment);
+            late::prove_prepared(&air, &key, public, &exec, fixed, (base, None))
+        })??;
+        drop(exec);
         self.finish(&air, key, public, proof)
     }
     fn finish(
@@ -329,12 +446,13 @@ impl Run<'_> {
     ) -> Result<()> {
         self.proof(0, &proof)?;
         let timer = phase("prep");
-        let pool = starkryoshka_transcript::prover_pool()?;
-        let trusted = self.keys.filter(|(vk, ..)| *vk == public.program_vkey);
+        let pool = prover_pool()?;
+        let keys = self.warm.keys.get().copied();
+        let keys = keys.filter(|(vk, ..)| *vk == public.program_vkey);
         let (trusted, actual) = pool.install(|| {
             rayon::join(
                 || {
-                    if let Some((_, mut statement, bridge_key, _)) = trusted {
+                    if let Some((_, mut statement, bridge_key, _)) = keys {
                         statement.public_values_hash = public.public_values_hash;
                         return Ok((statement, bridge_key));
                     }
@@ -366,7 +484,7 @@ impl Run<'_> {
             return Err("bridge binding".into());
         }
         drop(timer);
-        let proof = rvm::prove(&bridge_key, statement, &trace)?;
+        let proof = self.device(BRIDGE_GIB, || rvm::prove(&bridge_key, statement, &trace))??;
         drop(trace);
         if self.verify_intermediate {
             let _timer = phase("verify");
@@ -378,12 +496,10 @@ impl Run<'_> {
         let (key20, actual) = pool.install(|| {
             rayon::join(
                 || {
-                    self.keys
-                        .filter(|(vk, ..)| *vk == public.program_vkey)
-                        .map_or_else(
-                            || shrink_key(Policy::SHRINK_N20, &bridge_key),
-                            |(_, _, _, key)| Ok(key),
-                        )
+                    keys.map_or_else(
+                        || shrink_key(Policy::SHRINK_N20, &bridge_key),
+                        |(_, _, _, key)| Ok(key),
+                    )
                 },
                 || {
                     let (n20, circuit) =
@@ -397,9 +513,10 @@ impl Run<'_> {
         if trace.program != key20.program {
             return Err("shrink binding".into());
         }
-        self.keys = Some((public.program_vkey, statement, bridge_key, key20));
+        let keys = (public.program_vkey, statement, bridge_key, key20);
+        self.warm.keys.get_or_init(|| keys);
         drop(timer);
-        let proof = rvm::prove(&key20, n20, &trace)?;
+        let proof = self.device(SHRINK_GIB, || rvm::prove(&key20, n20, &trace))??;
         drop(trace);
         if self.verify_intermediate {
             let _timer = phase("verify");
@@ -418,9 +535,10 @@ impl Run<'_> {
             return Err("outer statement differs from registered fixture".into());
         }
         drop(timer);
-        let (core, checked) = vmless::prove_checked_core(outer, &table)?;
+        let (core, checked) =
+            self.device(OUTER_GIB, || vmless::prove_checked_core(outer, &table))??;
         self.proof(3, &core)?;
-        let proof = checked.prove()?;
+        let proof = self.device(OUTER_GIB, || checked.prove())??;
         {
             let _timer = phase("verify");
             vmless::verify(outer, &proof)?;
@@ -447,21 +565,149 @@ fn check_membership_metrics(stage: &str, metrics: &Value) -> Result<()> {
     Ok(())
 }
 
-fn run(rows: &mut Vec<Value>) -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let [flag, route, options @ ..] = args.as_slice() else {
-        return Err(USAGE.into());
-    };
-    if options
-        .iter()
-        .any(|s| !matches!(s.as_str(), "--warm" | "--verify-intermediate"))
-        || flag != "--route"
-        || !(route == "all" || ROUTES.iter().any(|r| r.name == route))
-    {
-        return Err(USAGE.into());
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    route: String,
+    warm: bool,
+    verify_intermediate: bool,
+    // Zero without --concurrent.
+    concurrent: usize,
+}
+impl Options {
+    fn parse(args: &[String]) -> Option<Self> {
+        let [flag, route, rest @ ..] = args else {
+            return None;
+        };
+        if flag != "--route" || !(route == "all" || ROUTES.iter().any(|r| r.name == route)) {
+            return None;
+        }
+        let mut options = Self {
+            route: route.clone(),
+            warm: false,
+            verify_intermediate: false,
+            concurrent: 0,
+        };
+        let mut rest = rest.iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--warm" => options.warm = true,
+                "--verify-intermediate" => options.verify_intermediate = true,
+                // More wraps than pool workers cannot make progress together.
+                "--concurrent" => {
+                    options.concurrent = rest.next()?.parse().ok()?;
+                    (1..=8).contains(&options.concurrent).then_some(())?;
+                    // Compare against a warm serial wrap, never a cold one.
+                    options.warm = true;
+                }
+                _ => return None,
+            }
+        }
+        Some(options)
     }
+}
+
+/// Lookup names in order, declined operations and row sessions.
+fn counters<'a>(metrics: impl Iterator<Item = &'a Value>) -> (Vec<String>, u64, usize) {
+    let mut total = (Vec::new(), 0, 0);
+    for m in metrics {
+        let names = m["lookups"].as_array().into_iter().flatten();
+        total
+            .0
+            .extend(names.filter_map(Value::as_str).map(String::from));
+        total.1 += m["declined"].as_u64().unwrap_or(0);
+        total.2 += m["row_sessions"].as_array().map_or(0, Vec::len);
+    }
+    total.0.sort();
+    total
+}
+
+/// Prove `options.concurrent` complete warm wraps at once, one per lane,
+/// within `memory` bytes. Every stage of every wrap is compared to the same
+/// bytes as a serial wrap.
+fn concurrent(
+    route: &Route,
+    warm: &Warm,
+    options: &Options,
+    memory: u64,
+    serial: &[Value],
+) -> Result<Value> {
+    let n = options.concurrent;
+    let budget = Budget::new(memory);
+    let line = Barrier::new(n);
+    metrics::take(1.);
+    let clock = Instant::now();
+    let wrap = |lane| -> std::result::Result<(f64, Vec<Value>), String> {
+        let mut rows = Vec::new();
+        line.wait();
+        let start = Instant::now();
+        Run {
+            route,
+            pass: "concurrent",
+            warm,
+            verify_intermediate: options.verify_intermediate,
+            rows: &mut rows,
+            start,
+            lane,
+            budget: Some(&budget),
+        }
+        .prove()
+        .map_err(|e| format!("lane {lane}: {e}"))?;
+        Ok((ms(start), rows))
+    };
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let wrap = &wrap;
+        let workers: Vec<_> = (0..n).map(|i| scope.spawn(move || wrap(i))).collect();
+        let join = |w: std::thread::ScopedJoinHandle<'_, _>| w.join();
+        workers.into_iter().map(join).collect()
+    });
+    let wall = ms(clock);
+    let metrics = metrics::take(wall);
+    let mut latency = Vec::new();
+    let mut stages = std::collections::BTreeMap::<String, f64>::new();
+    for result in results {
+        let (elapsed, rows) = result.map_err(|_| "concurrent wrap panicked")??;
+        latency.push(elapsed);
+        for row in rows {
+            let name = row["stage"].as_str().ok_or("stage")?.to_owned();
+            *stages.entry(name).or_default() += row["wall_ms"].as_f64().ok_or("wall")? / n as f64;
+        }
+    }
+    latency.sort_by(f64::total_cmp);
+
+    // The device must have done exactly n times the serial work. A silent
+    // CPU fallback would still produce the right bytes.
+    let mut expected = counters(serial.iter().map(|r| &r["metrics"]));
+    expected.0 = expected
+        .0
+        .into_iter()
+        .flat_map(|name| vec![name; n])
+        .collect();
+    expected.1 *= n as u64;
+    expected.2 *= n;
+    if counters(std::iter::once(&metrics)) != expected {
+        return Err(format!("{} concurrent wraps left the device", route.name).into());
+    }
+    let serial_ms: f64 = serial.iter().filter_map(|r| r["wall_ms"].as_f64()).sum();
+    let mean = latency.iter().sum::<f64>() / n as f64;
+    let rate = n as f64 * 1000. / wall;
+    let speedup = n as f64 * serial_ms / wall;
+    eprintln!(
+        "{:<9} {n} concurrent wraps {wall:.2} ms, {rate:.3} proofs/s ({speedup:.2}x serial), \
+         latency mean {mean:.2} max {:.2} ms, serial {serial_ms:.2} ms, parity PASS",
+        route.name,
+        latency[n - 1]
+    );
+    Ok(json!({
+        "route":route.name, "wraps":n, "wall_ms":wall, "proofs_per_sec":rate,
+        "speedup":speedup, "serial_ms":serial_ms, "latency_ms":latency,
+        "latency_mean_ms":mean, "stage_mean_ms":stages, "parity":"PASS",
+        "peak_vram_bytes":metrics["peak_vram_bytes"]
+    }))
+}
+
+fn run(options: &Options, rows: &mut Vec<Value>, throughput: &mut Vec<Value>) -> Result<()> {
     let start = Instant::now();
-    starkryoshka_prover_cuda::install()?;
+    let device = starkryoshka_prover_cuda::install_lanes(options.concurrent.max(1))?;
     let warmup = ms(start);
     rows.push(json!({"stage":"initialization","wall_ms":warmup}));
     eprintln!("CUDA and public spectra ready in {warmup:.2} ms");
@@ -470,23 +716,33 @@ fn run(rows: &mut Vec<Value>) -> Result<()> {
         "route", "stage", "wall ms", "bytes"
     );
     metrics::enable();
-    for r in &ROUTES {
-        if route == "all" || route == r.name {
-            let mut run = Run {
-                route: r,
-                pass: "cold",
-                keys: None,
-                guest: None,
-                verify_intermediate: options.iter().any(|s| s == "--verify-intermediate"),
+    for route in &ROUTES {
+        if options.route != "all" && options.route != route.name {
+            continue;
+        }
+        let warm = Warm::default();
+        let mut last = rows.len();
+        for pass in ["cold", "warm"]
+            .into_iter()
+            .take(1 + usize::from(options.warm))
+        {
+            last = rows.len();
+            Run {
+                route,
+                pass,
+                warm: &warm,
+                verify_intermediate: options.verify_intermediate,
                 rows,
                 start: Instant::now(),
-            };
-            run.prove_gpu()?;
-            if options.iter().any(|s| s == "--warm") {
-                run.pass = "warm";
-                run.start = Instant::now();
-                run.prove_gpu()?;
+                lane: 0,
+                budget: None,
             }
+            .prove_gpu()?;
+        }
+        if options.concurrent > 0 {
+            // Leave room for query buffers and allocator rounding.
+            let memory = device.available()?.saturating_sub(1 << 30);
+            throughput.push(concurrent(route, &warm, options, memory, &rows[last..])?);
         }
     }
     Ok(())
@@ -540,15 +796,27 @@ fn route_totals(rows: &[Value]) -> Vec<Value> {
 }
 
 fn main() -> ExitCode {
-    let mut rows = Vec::new();
-    let result = run(&mut rows);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let options = Options::parse(&args);
+    if options.as_ref().is_some_and(|o| o.concurrent > 1) {
+        // A pool worker that waits inside one proof can start a stage of
+        // another on the same stack, once per concurrent wrap.
+        // SAFETY: No other thread exists yet.
+        unsafe { std::env::set_var("RUST_MIN_STACK", "67108864") };
+    }
+    let (mut rows, mut throughput) = (Vec::new(), Vec::new());
+    let result = match &options {
+        Some(options) => run(options, &mut rows, &mut throughput),
+        None => Err(USAGE.into()),
+    };
     let status = if result.is_ok() { "PASS" } else { "FAIL" };
     let error = result.err().map(|e| e.to_string());
     let totals = route_totals(&rows);
-    println!(
-        "{}",
-        json!({"status":status,"stages":rows,"totals":totals,"error":error})
-    );
+    let mut summary = json!({"status":status,"stages":rows,"totals":totals,"error":error});
+    if !throughput.is_empty() {
+        summary["concurrent"] = throughput.into();
+    }
+    println!("{summary}");
     if let Some(e) = error {
         eprintln!("cuda-prove FAIL: {e}");
         ExitCode::FAILURE
@@ -588,11 +856,12 @@ fn binary_fixture_chain(name: &str) -> Result<()> {
     Run {
         route,
         pass: "cold",
-        keys: None,
-        guest: None,
+        warm: &Warm::default(),
         verify_intermediate: true,
         rows: &mut rows,
         start: Instant::now(),
+        lane: 0,
+        budget: None,
     }
     .prove()?;
     let stages: Vec<_> = rows.iter().map(|r| r["stage"].as_str().unwrap()).collect();
@@ -631,6 +900,73 @@ fn binary_cold_and_warm_totals_include_n25() {
         assert_eq!(total["five_stage_ms"], 11.0);
         assert_eq!(total["common_tail_ms"], 4.0);
     }
+}
+
+#[test]
+fn options_keep_existing_flags_and_bound_concurrency() {
+    let parse = |s: &str| Options::parse(&s.split(' ').map(String::from).collect::<Vec<_>>());
+    let options = |warm, verify_intermediate, concurrent| {
+        Some(Options {
+            route: "zisk".into(),
+            warm,
+            verify_intermediate,
+            concurrent,
+        })
+    };
+    assert_eq!(parse("--route zisk"), options(false, false, 0));
+    assert_eq!(parse("--route zisk --warm"), options(true, false, 0));
+    assert_eq!(
+        parse("--route zisk --verify-intermediate --warm"),
+        options(true, true, 0)
+    );
+    assert_eq!(
+        parse("--route zisk --concurrent 2"),
+        options(true, false, 2)
+    );
+    assert!(parse("--route all --warm --concurrent 8").is_some());
+    for bad in [
+        "--route",
+        "--route none",
+        "--warm --route zisk",
+        "--route zisk --concurrent",
+        "--route zisk --concurrent 0",
+        "--route zisk --concurrent 9",
+        "--route zisk --concurrent two",
+        "--route zisk --fast",
+    ] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn concurrent_counters_ignore_completion_order() {
+    let stage =
+        |names: &[&str], declined| json!({"lookups":names,"declined":declined,"row_sessions":[{}]});
+    let serial = [
+        stage(&["first", "second"], 0),
+        stage(&["aux"], 1),
+        Value::Null,
+    ];
+    let shared = stage(&["aux", "second", "first"], 1);
+    let (names, declined, sessions) = counters(serial.iter());
+    assert_eq!((declined, sessions), (1, 2));
+    assert_eq!(names, counters(std::iter::once(&shared)).0);
+}
+
+#[test]
+fn registered_wiring_is_reused_only_for_the_same_table() -> Result<()> {
+    let registered = Arc::new(vec![Fp::ONE; 3 << 16]);
+    let mut table = Arc::new(registered.to_vec());
+    reuse(&registered, &mut table)?;
+    assert!(Arc::ptr_eq(&registered, &table));
+    for i in [0, 1 << 16, (3 << 16) - 1] {
+        let mut other = registered.to_vec();
+        other[i] = Fp::TWO;
+        assert!(reuse(&registered, &mut Arc::new(other)).is_err());
+    }
+    let short = registered[1..].to_vec();
+    assert!(reuse(&registered, &mut Arc::new(short)).is_err());
+    Ok(())
 }
 
 #[test]

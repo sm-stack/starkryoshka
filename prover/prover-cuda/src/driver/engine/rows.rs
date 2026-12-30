@@ -1,21 +1,17 @@
 use super::*;
-use crate::rows::{BLOCK, Base, Inputs, Key, Plan, WORK_BYTES};
+use crate::rows::{BLOCK, Base, Inputs, Key, Plan};
 use cudarc::driver::{CudaEvent, DriverError};
 use starkryoshka_rvm::RvmError;
 use std::collections::VecDeque;
 
-struct Compiled {
+pub(super) struct Compiled {
     key: Key,
     plan: Plan,
     code: Buf,
     blocks: Buf,
 }
 
-#[derive(Default)]
-pub(super) struct Cache {
-    programs: Mutex<VecDeque<Arc<Compiled>>>,
-    scratch: Mutex<Option<Buf>>,
-}
+pub(super) type Programs = Mutex<VecDeque<Arc<Compiled>>>;
 
 struct Session {
     engine: Arc<Engine>,
@@ -70,9 +66,11 @@ impl Provider {
             row::Job::Fixed(..) => "fixed",
             row::Job::Late(shape, ..) => std::str::from_utf8(shape).unwrap_or("dedicated"),
         };
-        let s = &self.0.gpu.stream;
-        let cache = &self.0.rows;
-        let mut programs = cache.programs.lock().map_err(|_| "row cache poisoned")?;
+        let engine = self.engine();
+        let gpu = &engine.gpu;
+        let s = &gpu.stream;
+        let programs = engine.shared.programs.lock();
+        let mut programs = programs.map_err(|_| "row cache poisoned")?;
         let hit = programs.iter().find(|c| c.key == input.key);
         let cached = hit.is_some();
         let program = if let Some(p) = hit {
@@ -115,21 +113,12 @@ impl Provider {
         };
         let weights = 3 * pairs;
         let partial = 27 * (pairs / BLOCK);
-        let mut scratch = cache.scratch.lock().map_err(|_| "row scratch poisoned")?;
-        let allocate = scratch.is_none();
-        let reserve = words
-            + folded
-            + weights
-            + partial
-            + 27
-            + 3 * p.constants.len()
-            + if allocate { WORK_BYTES / 8 } else { 0 };
+        let reserve = words + folded + weights + partial + 27 + 3 * p.constants.len();
         s.synchronize()?;
-        let (mut free, total) = s.context().mem_get_info()?;
+        let mut free = gpu.memory()?.0;
         if reserve * 8 + (512 << 20) > free {
-            self.0.gpu.trim()?;
-            s.synchronize()?;
-            free = s.context().mem_get_info()?.0;
+            gpu.trim()?;
+            free = gpu.memory()?.0;
         }
         if words < folded / 2 || reserve * 8 + (512 << 20) > free {
             eprintln!(
@@ -140,21 +129,16 @@ impl Provider {
             );
             return Ok(None);
         }
-        if allocate {
-            // SAFETY: The compiler defines all scratch operands before use.
-            *scratch = Some(unsafe { s.alloc(WORK_BYTES / 8)? });
-        }
-        drop(scratch);
         // SAFETY: Modes 1 and 2 fill the entire base. In mode 3 the
         // kernel reads only sources. Mode 4 also reads the selector prefix.
         // The second fold overwrites the entire active destination.
-        let mut table = unsafe { s.alloc(words)? };
+        let mut table = unsafe { gpu.alloc(words) }?;
         match input.base {
-            Base::Packed(v) => s.memcpy_htod(&v, &mut table.slice_mut(..v.len()))?,
+            Base::Packed(v) => gpu.copy(&v, &mut table.slice_mut(..v.len()))?,
             Base::Tables(_) if mode == 3 => {}
             Base::Tables(t) => {
                 for (i, col) in t.into_iter().enumerate() {
-                    s.memcpy_htod(
+                    gpu.copy(
                         base_words(col),
                         &mut table.slice_mut(i * col.len()..(i + 1) * col.len()),
                     )?;
@@ -166,14 +150,14 @@ impl Provider {
         // initialize the active prefixes before their first read.
         let (next, weights, partial, sums) = unsafe {
             (
-                s.alloc(folded)?,
-                s.alloc(weights)?,
-                s.alloc(partial)?,
-                s.alloc(27)?,
+                gpu.alloc(folded)?,
+                gpu.alloc(weights)?,
+                gpu.alloc(partial)?,
+                gpu.alloc(27)?,
             )
         };
-        s.synchronize()?;
-        let used = total - s.context().mem_get_info()?.0;
+        let (free, total) = gpu.memory()?;
+        let used = total - free;
         crate::metrics::sample(used);
         eprintln!(
             "CUDA rows {name} {height}x{width} cached={cached} slots={} instructions={} wave_blocks={} scratch_bytes={} device_used_gib={:.3} setup_ms={:.2}",
@@ -185,7 +169,7 @@ impl Provider {
             start.elapsed().as_secs_f64() * 1000.
         );
         Ok(Some(Box::new(Session {
-            engine: self.0.clone(),
+            engine: engine.clone(),
             program,
             sources,
             table,
@@ -256,18 +240,14 @@ impl Session {
         let blocks = eq.len() / BLOCK;
         let gpu = &self.engine.gpu;
         let s = &gpu.stream;
-        let mut work = self
-            .engine
-            .rows
-            .scratch
-            .lock()
-            .map_err(|_| "row scratch poisoned")?;
-        let scratch = work.as_mut().ok_or("missing row scratch")?;
+        // Copy before taking the lock. Rayon can start another proof here.
+        gpu.copy(extension_words(eq), &mut self.weights.as_view_mut())?;
+        let scratch = self.engine.scratch.lock();
+        let mut scratch = scratch.map_err(|_| "row scratch poisoned")?;
         let code = &self.program;
         let descriptors = code
             .blocks
             .slice(2 * self.offset..2 * (self.offset + blocks));
-        s.memcpy_htod(extension_words(eq), &mut self.weights)?;
         let start = s.record_event(TIMING)?;
         let wave = code.plan.wave;
         let [t0, t1, t2, t3] = sources(&self.sources, &self.table);

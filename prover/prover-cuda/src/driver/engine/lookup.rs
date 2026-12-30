@@ -104,7 +104,8 @@ impl Provider {
         if n == 0 || n > h || inputs.iter().any(|x| x.len() != 64 * h) {
             return Err("lookup dimensions".into());
         }
-        let g = &self.0.gpu;
+        let engine = self.engine();
+        let g = &engine.gpu;
         let s = &g.stream;
         let params = s.clone_htod(extension_words(&params))?;
         let mut error = s.alloc_zeros::<u32>(1)?;
@@ -243,7 +244,7 @@ impl Provider {
         }
         crate::metrics::lookup(name);
         Ok(Some(Box::new(Witness {
-            engine: self.0.clone(),
+            engine: engine.clone(),
             input: out,
         })))
     }

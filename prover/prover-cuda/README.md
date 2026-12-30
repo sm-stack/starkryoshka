@@ -30,8 +30,10 @@ Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak` or `all`. To reuse the b
 and CUBIN without compiling again, run
 `prover/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
 Use `--warm` to repeat each route in the same process, reusing its public
-bridge and shrink keys, compiled plans, buffers and leanVM guest. Proofs
-and their witness commitments are regenerated for both passes. Use
+bridge and shrink keys, fixed-wiring commitment, compiled plans, buffers
+and leanVM guest. The warm pass rebuilds the fixed table on the host and
+fails unless it equals the registered one. Proofs and their witness
+commitments are regenerated for both passes. Use
 `--verify-intermediate` for the extra native late, bridge and n20 checks.
 The program loads the CUBIN from this crate's target directory.
 It prints stage wall times to stderr and one JSON summary to stdout. An
@@ -57,6 +59,32 @@ smaller domain, with the original 8× or 4× blowup. The host C++ simulator
 checks every active lookup row. The Rate4 test proves a separate client
 with fresh masks and uses the full n26 table dimensions.
 
+### Concurrent wraps
+
+Use `cuda-prove --route leanpcs --concurrent 2` to measure throughput. After
+the cold and warm serial passes, it starts N complete warm wraps at once (at
+most 8). Each wrap has its own lane: two CUDA streams, a BEEP arena and row
+scratch, or 768 MiB in total. Lanes share spectra, fixed commitments,
+twiddles, compiled plans, kernels and the buffer pool. Every stage of every
+wrap must match the same bytes as a serial wrap. leanVM n19 is compared to
+its serial bytes. The lookups, row sessions and declined operations of the N
+wraps must add up to N times those of the serial warm pass.
+
+A stage waits for its peak device memory before it starts. The estimates
+are constants in `cuda_prove.rs`, and the budget is the memory available
+after the serial passes less 1 GiB. Two n25 or n26 first proofs may not fit
+together in 32 GB. The second then waits while bridge, shrink and host work
+of other wraps continues. All wraps share the prover's Rayon pool of at most
+eight workers, so throughput can be limited by the host.
+
+The JSON gains a `concurrent` list with `proofs_per_sec`, `speedup` over the
+serial warm wrap, sorted `latency_ms`, mean stage times and
+`peak_vram_bytes`. Stage times and latency include waits for memory. Both
+sides of `speedup` include preparation. Without the flag the output is
+unchanged.
+
+### Timings and device memory
+
 The JSON labels each pass. Five-stage totals exclude registration, guest
 and key preparation. Each stage reports disjoint `metrics.host_ms` spans
 and their share of wall time in `attributed_pct`. The leanVM guest stage
@@ -70,17 +98,22 @@ Each completed row session reports GPU event time, wall time through tail
 readback, plan reuse, live slots and total instructions across distinct
 masks. `declined` counts row fallbacks before sampling and WHIR fallbacks
 from `fold_pair` or `Pair::commit`. `peak_vram_bytes` is a
-device-wide high-water sample at tree completion and row allocation. Use
+device-wide high-water sample at tree completion and row allocation. It
+excludes freed blocks kept by the driver pool, which nvidia-smi counts. Use
 external sampling to capture transients. Route totals include the maximum
 slot and instruction counts over individual sessions.
 
 One context owns two streams, a 256 MiB BEEP scratch arena and the public
 D0 and D1 spectra (704 and 192 MiB). The host builds these spectra once
 and uploads them in batches. The four encodings reuse those allocations.
-Large commitment uploads use a persistent 16 MiB pinned staging buffer.
-The default stream is synchronized before every host access. An exact-size
-device pool holds up to 4 GiB of idle buffers and releases them under row
-memory pressure. Leases return after the last owner drops them.
+Uploads of 1 MiB or more go through a ring of four pinned 8 MiB buffers.
+The host fills one in parallel while earlier ones are in flight, and waits
+for the event of a buffer's last copy before writing to it again. An
+exact-size device pool holds up to 4 GiB of idle buffers and releases them
+under memory pressure. Leases return after the last owner drops them. The
+driver's own pool keeps freed blocks mapped instead of returning them to the
+OS at every synchronize. A failed allocation trims both pools and retries
+once.
 Within that limit, the bridge retains two 512 MiB code buffers and two
 quaternary node buffers. A 512 MiB n26 input uses a separate lease class.
 `metrics.bridge_pool` counts hits and misses for these four leases and
@@ -95,10 +128,14 @@ complete quaternary tree. The host gathers only queried rows and missing
 siblings, then uses the verifier's coset fold on those rows. Shared fixed
 commitments retain the same device handles. Zero witnesses need one digest
 per level. A cache retains twiddles and shift powers by coefficient and
-domain exponents and separates the 64-coset fast path. For (20,28)
-commitments, scaling includes the first two binary stages. For base
-commitments including (22,26), the final tile writes the codeword and
-hashes the leaf in the same kernel.
+domain exponents and separates the 64-coset fast path. Elsewhere, scaling
+includes the first one to four binary stages, so that every later global
+pass is radix 16 and the last ten stages run in one shared-memory tile. For
+base commitments including (22,26), the final tile writes the codeword and
+hashes the leaf in the same kernel. `tests/ntt.cpp` runs the scaling and
+radix-16 kernels on the host with 32 threads per warp and compares every
+output word to the Rust codeword. It replaces the tile by plain radix-2
+stages.
 
 Tensor openings contract resident base columns against the host tensor
 weights. The device returns an inner product for the initial claim check
@@ -211,6 +248,22 @@ rounds, with blowups of 8, 32, 128 and 512. Their 2^19 rows halve the base table
 upload and first fold allocation relative to SP1 and leanPCS Rate4. All start
 with the same 2^28-point commitment domain.
 
+Passes that write the whole codeword before the final tile, including
+scaling. A radix-2 or radix-16 pass also reads all of it.
+
+| Coefficient exponent | Radix-2 tail | Fused scaling |
+|---|---:|---:|
+| 25 | 7 | 4 |
+| 21 | 6 | 3 |
+| 17 | 5 | 2 |
+| 13 | 4 | 1 |
+| 22 | 4 | 3 |
+| 18 | 3 | 2 |
+| 14 | 2 | 1 |
+| 20 | 3 | 3 |
+| 16 | 2 | 2 |
+| 12 | 1 | 1 |
+
 Four base WHIR codewords and their trees use about 10.67 GiB for each
 of these routes. The BEEP spectra and arena use 1.125 GiB. Round zero reads the
 base coefficients directly from the four WHIR commitments. For generic
@@ -224,7 +277,8 @@ so the original commitments stay immutable.
 | leanVM, leanPCS and GKR-Keccak Rate16 n25 | 1 GiB | 1.96875 GiB | 0.984375 GiB | 6 MiB | 16.25 GiB |
 | SP1 and leanPCS Rate4 n26 | 2 GiB | 3.9375 GiB | 1.96875 GiB | 12 MiB | 20.21 GiB |
 
-The estimates include 512 MiB of interpreter scratch. They exclude the
+The estimates include 512 MiB of interpreter scratch, allocated when the
+prover starts. They exclude the
 leanVM guest cache, idle buffers, twiddles, programs, smaller reductions,
 driver and allocator overhead.
 

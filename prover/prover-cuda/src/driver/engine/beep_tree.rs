@@ -51,7 +51,11 @@ impl Plan {
 
 impl Engine {
     fn encode(&self, round: u8, polys: &[Vec<Fp>], binary: bool) -> Result<Tree> {
-        let plan = self.plans.get(round as usize).ok_or("unknown domain")?;
+        let plan = self
+            .shared
+            .plans
+            .get(round as usize)
+            .ok_or("unknown domain")?;
         let gpu = &self.gpu;
         let s = &gpu.stream;
         let rows = match (round, binary) {
@@ -69,7 +73,7 @@ impl Engine {
                 dst.copy_from_slice(base_words(&plan.plan.reversed(p)?));
                 Ok::<_, beep::Error>(())
             })?;
-        let rev = s.clone_htod(&rev)?;
+        let rev = gpu.upload(&rev)?;
         let points = 1usize << (22 - round);
         let leaves = if binary { points } else { 1 << 22 };
         let words = if binary {
@@ -98,7 +102,7 @@ impl Engine {
             let buf = &mut arena[i % 2];
             let size = blocks * plan.stride;
             let spectra = plan.spectra.slice(i * size..(i + 1) * size);
-            launch!(gpu, kernel, cfg, &spectra, &rev, &plan.tw, &mut *buf)?;
+            launch!(gpu, kernel, cfg, &spectra, &*rev, &plan.tw, &mut *buf)?;
             let mut dst = nodes.slice_mut(4 * i * tile..4 * (i + 1) * tile);
             // Cudarc tracks read/write dependencies per allocation. Reusing
             // slot i waits for its hash from i-2, while i-1 hashes concurrently.
@@ -179,14 +183,14 @@ impl Encoder for Provider {
             return Ok(None);
         }
         Ok(Some(Box::new(
-            self.0
+            self.engine()
                 .encode(round, polys, true)
                 .map_err(|e| failure(e, beep::Error::Params))?,
         )))
     }
     fn recursive(&self, round: u8, polys: &[Vec<Fp>]) -> Encoded<Digest> {
         Ok(Some(Box::new(
-            self.0
+            self.engine()
                 .encode(round, polys, false)
                 .map_err(|e| failure(e, beep::Error::Params))?,
         )))

@@ -21,6 +21,9 @@ impl<T> Default for Idle<T> {
     }
 }
 impl<T> Idle<T> {
+    pub fn words(&self) -> usize {
+        self.words
+    }
     fn remove(&mut self, i: usize) -> T {
         let e = self.entries.remove(i);
         self.words -= e.words;
@@ -78,7 +81,7 @@ fn bridge_survives_n25_n26_and_n20_churn() {
             1 << 20,
         ] {
             cache.put(99, words, false);
-            assert!(cache.words <= LIMIT);
+            assert!(cache.words() <= LIMIT);
         }
     }
     for i in 0..2 {

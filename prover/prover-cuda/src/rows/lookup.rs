@@ -166,25 +166,8 @@ pub(crate) fn lut() -> &'static [Fp] {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-
-    fn simulator() -> Result<(std::process::Child, std::path::PathBuf)> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "target/lookup-sim-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let status = Command::new("c++")
-            .args(["-O2", "-std=c++17", "-Icuda", "tests/lookup.cpp", "-o"])
-            .arg(&path)
-            .status()?;
-        assert!(status.success());
-        let child = Command::new(&path).stdin(Stdio::piped()).spawn()?;
-        Ok((child, path))
-    }
+    use crate::simulator::Simulator;
+    use std::io::Write;
 
     #[test]
     fn auxiliary_matches_cpu() -> Result<()> {
@@ -214,8 +197,8 @@ pub(super) mod tests {
             );
             let expected = witness::auxiliary(&trace, &r).ok_or("unexpected pole")?;
             let a = auxiliary(&layout, &r)?;
-            let (mut child, path) = simulator()?;
-            let mut stream = std::io::BufWriter::new(child.stdin.take().unwrap());
+            let mut sim = Simulator::new("lookup")?;
+            let mut stream = std::io::BufWriter::new(sim.child.stdin.take().unwrap());
             for v in [
                 u32::MAX,
                 1 << row_log,
@@ -242,19 +225,14 @@ pub(super) mod tests {
             }
             stream.flush()?;
             drop(stream);
-            let status = child.wait()?;
-            std::fs::remove_file(path)?;
-            assert!(status.success(), "{status}");
+            sim.finish()?;
         }
         Ok(())
     }
 
     #[test]
     fn poles_zero_inverse_and_segments() -> Result<()> {
-        let (mut child, path) = simulator()?;
-        let status = child.wait()?;
-        std::fs::remove_file(path)?;
-        assert!(status.success(), "{status}");
+        Simulator::new("lookup")?.finish()?;
         assert_eq!(lut()[32512], Fp::ZERO);
         for (i, &x) in lut()[..32512].iter().enumerate() {
             assert_eq!(x * (Fp::from_u64(i as u64) - Fp::from_u64(32512)), Fp::ONE);
@@ -276,8 +254,8 @@ pub(super) mod tests {
         rows: usize,
         cells: Option<usize>,
     ) -> Result<()> {
-        let (mut child, path) = simulator()?;
-        let mut stream = std::io::BufWriter::new(child.stdin.take().unwrap());
+        let mut sim = Simulator::new("lookup")?;
+        let mut stream = std::io::BufWriter::new(sim.child.stdin.take().unwrap());
         let h = tables[0].len() / COLS;
         assert_eq!(cells.is_some(), binary_schedule(shape).is_some());
         let schedule = binary_schedule(shape).unwrap_or_else(|| Shrink.schedule());
@@ -357,9 +335,7 @@ pub(super) mod tests {
         }
         stream.flush()?;
         drop(stream);
-        let status = child.wait()?;
-        std::fs::remove_file(path)?;
-        assert!(status.success(), "{status}");
+        sim.finish()?;
         Ok(())
     }
 }

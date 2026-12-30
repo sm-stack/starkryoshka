@@ -1,5 +1,7 @@
-//! One engine per process. Immutable commitments own their buffers and
-//! outlive the launch that built them, including shared registration trees.
+//! One provider per process, with one engine per lane. Lanes share public
+//! tables, compiled programs and the buffer pool, and own everything a proof
+//! writes in place. Immutable commitments own their buffers and outlive the
+//! launch that built them. A registration tree can serve every lane.
 use super::*;
 use starkryoshka_beep::{self as beep, accelerator as encoding};
 use starkryoshka_transcript::{
@@ -36,19 +38,58 @@ fn extension_words(v: &[Ef]) -> &[u64] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), 3 * v.len()) }
 }
 
-struct Engine {
-    rows: rows::Cache,
-    gpu: Arc<Gpu>,
+struct Shared {
     plans: [beep_tree::Plan; 2],
-    arena: Mutex<[Buf; 2]>,
-    consumer: Arc<CudaStream>,
+    programs: rows::Programs,
     domains: Mutex<HashMap<(u32, u32, bool), Arc<oracle::Domain>>>,
 }
 
-#[derive(Clone)]
-struct Provider(Arc<Engine>);
+struct Engine {
+    shared: Arc<Shared>,
+    gpu: Arc<Gpu>,
+    consumer: Arc<CudaStream>,
+    arena: Mutex<[Buf; 2]>,
+    scratch: Mutex<Buf>,
+}
 
-pub fn install() -> Result<()> {
+impl Engine {
+    fn new(gpu: Gpu, shared: Arc<Shared>) -> Result<Arc<Self>> {
+        let s = &gpu.stream;
+        Ok(Arc::new(Self {
+            shared,
+            consumer: s.fork()?,
+            arena: Mutex::new([s.alloc_zeros(1 << 24)?, s.alloc_zeros(1 << 24)?]),
+            scratch: Mutex::new(s.alloc_zeros(crate::rows::WORK_BYTES / 8)?),
+            gpu: Arc::new(gpu),
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct Provider(Arc<[Arc<Engine>]>);
+impl Provider {
+    fn engine(&self) -> &Arc<Engine> {
+        &self.0[crate::lane::current() % self.0.len()]
+    }
+}
+
+/// The installed device, for admission of concurrent stages.
+pub struct Device(Arc<Gpu>);
+impl Device {
+    /// Bytes available to concurrent stages. Idle leases count, since any
+    /// allocation that needs their memory releases them.
+    pub fn available(&self) -> Result<u64> {
+        let idle = 8 * self.0.pool.idle()?.words();
+        Ok(u64::try_from(self.0.memory()?.0 + idle)?)
+    }
+}
+
+/// Register the device prover with one stream, BEEP arena and row scratch
+/// per lane. [`crate::lane::scoped`] selects the lane.
+pub fn install_lanes(lanes: usize) -> Result<Device> {
+    if lanes == 0 {
+        return Err("no prover lanes".into());
+    }
     if row::ACCELERATOR.get().is_some()
         || opening::ACCELERATOR.get().is_some()
         || GRINDER.get().is_some()
@@ -57,20 +98,24 @@ pub fn install() -> Result<()> {
     {
         return Err("prover provider already installed".into());
     }
-    let gpu = Arc::new(Gpu::new(false)?);
-    let s = &gpu.stream;
-    let consumer = s.fork()?;
-    let plans = [beep_tree::Plan::new(s, 0)?, beep_tree::Plan::new(s, 1)?];
-    let arena = Mutex::new([s.alloc_zeros(1 << 24)?, s.alloc_zeros(1 << 24)?]);
-    s.synchronize()?;
-    let provider = Provider(Arc::new(Engine {
-        gpu,
-        plans,
-        arena,
-        consumer,
+    let gpu = Gpu::new(false)?;
+    gpu.retain()?;
+    // Cudarc starts tracking buffers at the first fork. The context wait
+    // below settles everything built before the lanes become visible.
+    let forks = (1..lanes).map(|_| gpu.fork()).collect::<Result<Vec<_>>>()?;
+    let s = gpu.stream.clone();
+    let shared = Arc::new(Shared {
+        plans: [beep_tree::Plan::new(&s, 0)?, beep_tree::Plan::new(&s, 1)?],
+        programs: rows::Programs::default(),
         domains: Mutex::default(),
-        rows: rows::Cache::default(),
-    }));
+    });
+    let engines = std::iter::once(gpu)
+        .chain(forks)
+        .map(|gpu| Engine::new(gpu, shared.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    s.context().synchronize()?;
+    let device = Device(engines[0].gpu.clone());
+    let provider = Provider(engines.into());
     GRINDER
         .set(Box::new(provider.clone()))
         .map_err(|_| "grinder already installed")?;
@@ -86,7 +131,7 @@ pub fn install() -> Result<()> {
     encoding::ENCODER
         .set(Box::new(provider))
         .map_err(|_| "BEEP already installed")?;
-    Ok(())
+    Ok(device)
 }
 
 fn failure<E>(error: Box<dyn std::error::Error>, code: E) -> E {
@@ -100,7 +145,7 @@ impl Grinder for Provider {
         capacity: Digest,
         bits: u32,
     ) -> std::result::Result<Option<u64>, TranscriptError> {
-        self.0
+        self.engine()
             .gpu
             .search(&lanes(&capacity), bits, 0, starkryoshka_field::MODULUS)
             .map_err(|e| failure(e, TranscriptError::InvalidNonce))
@@ -112,7 +157,7 @@ impl Grinder for Provider {
         bits: u32,
         first: u64,
     ) -> std::result::Result<Option<u64>, TranscriptError> {
-        self.0
+        self.engine()
             .gpu
             .search(&grind_frame(state, round), bits, first, u64::MAX)
             .map_err(|e| failure(e, TranscriptError::InvalidNonce))
@@ -217,7 +262,7 @@ impl Tree {
             .read(&nodes, nodes.len() - 4..nodes.len())?
             .try_into()
             .unwrap();
-        let (free, total) = gpu.stream.context().mem_get_info()?;
+        let (free, total) = gpu.memory()?;
         crate::metrics::sample(total - free);
         Ok(Self {
             gpu,

@@ -49,8 +49,7 @@ impl Resident for Oracle {
             cols.extend(term.cols.iter().map(|&v| v * alpha));
             let packed = gpu.stream.clone_htod(extension_words(&cols))?;
             let mut pair = Pair::new(&self.engine, n)?;
-            gpu.stream
-                .memcpy_htod(extension_words(&term.rows), &mut pair.weights)?;
+            gpu.copy(extension_words(&term.rows), &mut pair.weights.as_view_mut())?;
             launch!(
                 gpu,
                 "whir_project",
@@ -240,7 +239,11 @@ impl Engine {
         // Key by the original coefficient exponent. Extension commitments
         // with the same (a,b) can require a different coset decomposition.
         let key = (a, b, fast);
-        let mut cache = self.domains.lock().map_err(|_| "domain cache poisoned")?;
+        let mut cache = self
+            .shared
+            .domains
+            .lock()
+            .map_err(|_| "domain cache poisoned")?;
         if let Some(d) = cache.get(&key) {
             return Ok(d.clone());
         }
@@ -293,7 +296,9 @@ impl Engine {
         let fast = degree == 1 && b == a + 2 && matches!(a, 22 | 26);
         let domain = self.domain(a, b, fast)?;
         let Domain { tw, shifts: p } = domain.as_ref();
-        let radix4 = !fast && a >= 12 && (a - 10) % 4 == 2;
+        // Fuse scaling with enough DIF stages to leave a multiple of four
+        // above the final tile, so no pass over the codeword is radix 2.
+        let lead = if fast { 0 } else { lead(a) };
         if fast {
             a -= 4;
             launch!(
@@ -306,11 +311,12 @@ impl Engine {
                 &mut *code,
                 &(1u32 << a)
             )?;
-        } else if radix4 {
+        } else {
+            // Two half-warps share each radix-16 butterfly.
             launch!(
                 gpu,
-                "scale_dif4",
-                grid(total / 4),
+                LEADS[lead as usize],
+                grid(total >> lead.min(3)),
                 &*input,
                 p,
                 tw,
@@ -318,27 +324,11 @@ impl Engine {
                 &a,
                 &b
             )?;
-        } else {
-            launch!(
-                gpu,
-                "scale_cosets",
-                grid(total),
-                &*input,
-                p,
-                &mut *code,
-                &a,
-                &b
-            )?;
         }
-        let mut size = 1u32 << (a - if radix4 { 2 } else { 0 });
+        let mut size = 1u32 << (a - lead);
         while size > 1024 {
-            if size >= 16384 {
-                size /= 16;
-                launch!(gpu, "dif_global", grid(total / 8), &mut *code, tw, &size)?;
-            } else {
-                size /= 2;
-                launch!(gpu, "dif_pair", grid(total / 2), &mut *code, tw, &size)?;
-            }
+            size /= 16;
+            launch!(gpu, "dif_global", grid(total / 8), &mut *code, tw, &size)?;
         }
         let leaves = 1u32 << (b - 4);
         let mut nodes = gpu.lease(((4 * leaves - 1) / 3 * 4) as usize, bridge)?;
@@ -401,7 +391,7 @@ impl Pair {
         let gpu = &engine.gpu;
         // SAFETY: callers initialize both vectors by transfer or kernel.
         // Fold and reduction kernels overwrite each live scratch prefix.
-        let alloc = |words| unsafe { gpu.stream.alloc(words) };
+        let alloc = |words| unsafe { gpu.alloc(words) };
         Ok(Self {
             engine: engine.clone(),
             gpu: gpu.clone(),
@@ -578,7 +568,7 @@ impl Accelerator for Provider {
         if !supported(n, b) {
             return Ok(None);
         }
-        self.0
+        self.engine()
             .oracle(table, b)
             .map(Some)
             .map_err(|e| failure(e, whir::Error::Params))
@@ -592,14 +582,14 @@ impl Accelerator for Provider {
         if n <= 4096 || folds > n.ilog2() as usize - 8 {
             return Ok(None);
         }
-        let gpu = &self.0.gpu;
-        let mut pair = Pair::new(&self.0, n).map_err(relation)?;
-        gpu.stream
-            .memcpy_htod(extension_words(table), &mut pair.table)
-            .map_err(|e| relation(e.into()))?;
-        gpu.stream
-            .memcpy_htod(extension_words(weights), &mut pair.weights)
-            .map_err(|e| relation(e.into()))?;
+        let engine = self.engine();
+        let mut pair = Pair::new(engine, n).map_err(relation)?;
+        for (src, dst) in [(table, &mut pair.table), (weights, &mut pair.weights)] {
+            engine
+                .gpu
+                .copy(extension_words(src), &mut dst.as_view_mut())
+                .map_err(relation)?;
+        }
         Ok(Some(Box::new(pair)))
     }
 }
