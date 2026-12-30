@@ -85,17 +85,16 @@ def test_blueprint(suite, batch, n, profile):
 
 
 @pytest.mark.parametrize("rate,shape,rows,checks,bits", [
-    (leanpcs.RATE16, gkr.INDEXED_N25, 446_863, 124, 129.04777532516317),
-    (leanpcs.RATE4, gkr.INDEXED_N25_RATE4, 509_887, 138, 129.07302503539657),
+    (leanpcs.RATE16, gkr.INDEXED_N25, 399_269, 101, 129.07931391148347),
+    (leanpcs.RATE4, gkr.INDEXED_N25_RATE4, 445_517, 108, 129.09215946110854),
 ])
 def test_indexed_materialized_n25(rate, shape, rows, checks, bits):
     # Match both indexed_blueprint_n25 tests in core/rvm.
     assert shape == (2048, 17, rows, checks)
     assert rows < 1 << 19
     terms = gkr.indexed(*shape, rate=rate)
-    assert set(terms) == {"wrapper", "piop", "masked", "index"}
-    assert terms["masked"] == sum(leanpcs.opening_terms(19, rate).values())
-    assert terms["index"] == sum(leanpcs.opening_terms(17, rate).values())
+    assert set(terms) == {"wrapper", "piop", "paired"}
+    assert terms["paired"] == sum(gkr.paired_opening(19, rate).values())
     assert terms["wrapper"] > leanpcs.dedicated(track2.N25, active_rows=rows,
                                                 equalities=checks)
     degrees = gkr.indexed_terms(2048, 17)
@@ -112,11 +111,20 @@ def test_indexed_materialized_n25(rate, shape, rows, checks, bits):
 
 @pytest.mark.parametrize("batch", [64, 128, 256, 512, 1024, 2048, 4096])
 @pytest.mark.parametrize("index_n", range(16, 27))
-def test_indexed_full_height(batch, index_n):
+@pytest.mark.parametrize("rate", [leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE])
+def test_indexed_full_height(batch, index_n, rate):
     # Budget the full N25 table at the pinned equality count. This checks
     # the error model independently of whether a specific circuit fits.
-    total = sum(gkr.indexed(batch, index_n, 1 << 19, 124).values())
-    assert total <= Fraction(1, 1 << 129)
+    n = max(gkr.blueprint_dimensions(batch)[2], index_n + 1)
+    terms = gkr.indexed(batch, index_n, 1 << 19, 160, rate)
+    opening = gkr.paired_opening(n, rate)
+    original = leanpcs.opening_terms(n, rate)
+    assert opening["gamma"] == Fraction((1 << (n - 6 + rate)) + 1, leanpcs.E)
+    assert opening["eta"] == Fraction(1, leanpcs.E)
+    assert opening["paired queries"] == original["queries 0"]
+    assert terms["paired"] == sum(original.values()) + opening["gamma"] + opening["eta"]
+    assert leanpcs.TABLES[rate, n][0][0] + 3 <= 1 << (n - 7)
+    assert sum(terms.values()) <= Fraction(1, 1 << 129)
 
 
 def test_bad_indexed_shape():

@@ -487,10 +487,12 @@ fn indexed_openings_are_bound_and_framed() -> Test {
     assert_ne!(vk.commitment(), other.commitment());
     assert!(other.verify_succinct(&public, &proof).is_err());
     let mut malformed = proof.clone();
-    malformed.index_opening[0] ^= 1;
-    assert!(vk.verify_succinct(&public, &malformed).is_err());
-    malformed.index_opening[0] ^= 1;
-    malformed.index_opening.push(0);
+    for offset in [0, 24] {
+        malformed.proof.opening[offset] ^= 1;
+        assert!(vk.verify_succinct(&public, &malformed).is_err());
+        malformed.proof.opening[offset] ^= 1;
+    }
+    malformed.proof.opening.push(0);
     assert!(vk.verify_succinct(&public, &malformed).is_err());
     let n = bp.variables();
     // Masked output, round transcripts, input transpose, then literal.
@@ -564,7 +566,7 @@ fn indexed_raw_output_reuses_only_public_table() -> Test {
     first.proof.opening[0] ^= 1;
     assert!(trusted.verify_succinct(&public, &first).is_err());
     first.proof.opening[0] ^= 1;
-    first.index_opening = second.index_opening;
+    first.proof.opening = second.proof.opening;
     assert!(trusted.verify_succinct(&public, &first).is_err());
     Ok(())
 }

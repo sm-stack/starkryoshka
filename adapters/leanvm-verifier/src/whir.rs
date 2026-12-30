@@ -404,7 +404,24 @@ pub fn verify_config<S: Duplex>(
     evaluate_basis: &dyn Fn(&[E]) -> Result<E, VerifierError>,
     config: &WhirConfig,
 ) -> Result<(), VerifierError> {
+    verify_roots(transcript, log_n, lanes, target, (root, None), evaluate_basis, config)
+}
+
+/// A second base oracle shares every query position and lane challenge.
+/// The caller binds both roots before sampling the combination coefficient.
+/// # Errors
+/// Rejects malformed openings and single-level schedules for paired roots.
+pub fn verify_roots<S: Duplex>(
+    transcript: &mut Transcript<S>,
+    log_n: usize,
+    lanes: usize,
+    target: E,
+    (root, second): (S::Root, Option<(S::Root, E)>),
+    evaluate_basis: &dyn Fn(&[E]) -> Result<E, VerifierError>,
+    config: &WhirConfig,
+) -> Result<(), VerifierError> {
     let levels = config.folds.len();
+    require(second.is_none() || levels > 1, VerifierError::WhirShape)?;
 
     let mut claim = target;
     let mut folds: Vec<E> = Vec::new();
@@ -443,13 +460,8 @@ pub fn verify_config<S: Duplex>(
             let residual = transcript.next_scalars(1 << mu)?;
             transcript.grind_check(config.shape.grind)?;
             let queries = sample_queries(transcript, depth, query_count)?;
-            let words = transcript.merkle(
-                current_root,
-                depth,
-                &queries.iter().copied().map(query_position).collect::<Vec<_>>(),
-                row_words,
-                leaf_words,
-            )?;
+            let positions = queries.iter().copied().map(query_position).collect::<Vec<_>>();
+            let words = transcript.merkle(current_root, depth, &positions, row_words, leaf_words)?;
             let subspace = Subspace::new(mu);
             for (&query, row) in queries.iter().zip(words) {
                 require(
@@ -482,16 +494,21 @@ pub fn verify_config<S: Duplex>(
         let queries = sample_queries(transcript, depth, query_count)?;
         let lambda = transcript.sample();
         let query_weights = powers(lambda, queries.len());
-        let words = transcript.merkle(
-            current_root,
-            depth,
-            &queries.iter().copied().map(query_position).collect::<Vec<_>>(),
-            row_words,
-            leaf_words,
-        )?;
-        let mut batched = E::ZERO;
-        for (row, &query_weight) in words.iter().zip(&query_weights) {
-            batched += query_weight * fold(row)?;
+        let positions = queries.iter().copied().map(query_position).collect::<Vec<_>>();
+        let mut authenticate = |root| {
+            let words = transcript.merkle(root, depth, &positions, row_words, leaf_words)?;
+            let mut sum = E::ZERO;
+            for (row, &weight) in words.iter().zip(&query_weights) {
+                sum += weight * fold(row)?;
+            }
+            Ok::<_, VerifierError>(sum)
+        };
+        let mut batched = authenticate(current_root)?;
+        // Linearity lets us multiply by gamma once after the weighted sum.
+        if level == 0
+            && let Some((other, gamma)) = second
+        {
+            batched += gamma * authenticate(other)?;
         }
         // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.
         claim += lambda * ood_value;

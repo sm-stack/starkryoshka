@@ -161,9 +161,9 @@ fn hashes<const LIGHT: bool>(
         literals,
         digests,
         [
-            (app.log_rows + 4, witness),
-            (app.log_rows + 2, index),
-            (app.log_rows + 6, table),
+            (app.log_rows + 4, witness, None),
+            (app.log_rows + 2, index, None),
+            (app.log_rows + 6, table, None),
         ],
     )
 }
@@ -177,12 +177,12 @@ pub(crate) fn openings<const LIGHT: bool>(
     sources: &[Vec<Port>],
     mut literals: Vec<[Port; 24]>,
     mut digests: impl Iterator<Item = Root>,
-    tables: impl IntoIterator<Item = (usize, Root)>,
+    tables: impl IntoIterator<Item = (usize, Root, Option<Root>)>,
 ) -> Result<()> {
     let mut tags = 1;
     let mut roots = Vec::new();
     let mut work = Vec::new();
-    for (n, initial) in tables {
+    for (n, initial, paired) in tables {
         let config = pcs::schedule::<Poseidon2<LIGHT>>(n).map_err(|_| RvmError::Statement)?;
         let mut remaining = n;
         for (level, &queries) in config.queries.iter().enumerate() {
@@ -196,7 +196,13 @@ pub(crate) fn openings<const LIGHT: bool>(
             remaining -= folds;
             let depth = remaining + config.log_inv_rates[level];
             let words = if level == 0 { 1 << folds } else { 3 << folds };
-            roots.push((root, queries, depth, words));
+            roots.push((root, queries, depth, words, false));
+            if level == 0
+                && let Some((other, halves)) = paired
+            {
+                literals.extend(halves);
+                roots.push((other, queries, depth, words, true));
+            }
             let bits = config.fold_grind[level];
             if bits != 0 {
                 work.extend(core::iter::repeat_n(bits, config.folds[level]));
@@ -208,32 +214,40 @@ pub(crate) fn openings<const LIGHT: bool>(
     if digests.next().is_some() {
         return Err(RvmError::Statement);
     }
-    let expected: usize = roots.iter().map(|(_, count, _, _)| *count).sum();
-    if w.paths.len() != expected || w.queries.len() != expected {
-        return Err(RvmError::Statement);
-    }
     duplex(b, w, sources, literals, work, tags)?;
     let mut leaves = inputs(w, sources, Input::Leaf);
     let mut queries = inputs(w, sources, Input::Query);
-    let mut paths = w.paths.iter().zip(&w.queries);
-    for (root, count, expected_depth, expected_words) in roots {
+    let mut coordinates = w.queries.iter();
+    let mut paths = w.paths.iter();
+    let mut positions = Vec::new();
+    for (root, count, depth, expected_words, reuse) in roots {
+        if !reuse {
+            positions.clear();
+        }
         for i in 0..count {
-            let (path, &(id, offset, depth)) = paths.next().ok_or(RvmError::Statement)?;
-            if path.zeros != 0
-                || path.siblings.len() != depth
-                || depth != expected_depth
-                || path.words.len() != expected_words
-                || offset != (i % (192 / depth)) * depth
-                || w.cells.get(id).and_then(|c| c.input) != Some(Input::Challenge)
-                || sources.get(id).is_none_or(|sample| sample.len() != 24)
+            let path = paths.next().ok_or(RvmError::Statement)?;
+            if path.zeros != 0 || path.siblings.len() != depth || path.words.len() != expected_words
             {
                 return Err(RvmError::Statement);
             }
-            let index = queries.next().ok_or(RvmError::Statement)?;
-            if index.len() != 8 {
-                return Err(RvmError::Statement);
-            }
-            b.query(&sources[id], offset, depth, index);
+            // Both level-zero paths must use the very same query ports.
+            let index = if reuse {
+                *positions.get(i).ok_or(RvmError::Statement)?
+            } else {
+                let index = queries.next().ok_or(RvmError::Statement)?;
+                let &(id, offset, bits) = coordinates.next().ok_or(RvmError::Statement)?;
+                if bits != depth
+                    || offset != (i % (192 / depth)) * depth
+                    || w.cells.get(id).and_then(|c| c.input) != Some(Input::Challenge)
+                    || sources.get(id).is_none_or(|sample| sample.len() != 24)
+                    || index.len() != 8
+                {
+                    return Err(RvmError::Statement);
+                }
+                b.query(&sources[id], offset, depth, index);
+                positions.push(index);
+                index
+            };
             // Both the level-zero lanes and the extension triples are ascending.
             let mut words = Vec::new();
             while words.len() < 8 * path.words.len() {
@@ -245,7 +259,11 @@ pub(crate) fn openings<const LIGHT: bool>(
             b.merkle(&words, index, path, &root);
         }
     }
-    if leaves.next().is_some() || queries.next().is_some() || paths.next().is_some() {
+    if leaves.next().is_some()
+        || queries.next().is_some()
+        || paths.next().is_some()
+        || coordinates.next().is_some()
+    {
         return Err(RvmError::Statement);
     }
     Ok(())

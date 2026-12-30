@@ -61,7 +61,7 @@ pub mod pcs {
     pub use crate::hash::{KECCAK_PI, KECCAK_RC, KECCAK_RHO, ROUNDS, STATE_LANES};
     pub use crate::multilinear::{dot, eq_eval, eq_kernel, multilinear_eval};
     pub use crate::transcript::Transcript;
-    pub use crate::whir::{Shape, derive_config_with, verify_config};
+    pub use crate::whir::{Shape, derive_config_with, verify_config, verify_roots};
 }
 #[cfg(feature = "witness")]
 pub mod witness;

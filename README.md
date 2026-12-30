@@ -43,11 +43,13 @@ Try the [transfer](sdk/starkryoshka-sdk/examples/shielded_transfer.rs) or
 | M4 Pro, eight threads | Direct proof | Indexed proof |
 |---|---:|---:|
 | Depth-32 client | ~78–111 ms | — |
-| Large client, B = 2048 | ~0.45–0.75 s | ~1.17 s |
+| Large client, B = 2048 | ~0.45–0.75 s | ~0.69 s |
 
 The large circuit combines about 1,440 Keccak-f permutations, leanSPHINCS
-and depth-64 trees. Its [indexed verifier](core/gkr-keccak/README.md#indexed-blueprint-verification)
-uses 446,863 of 524,288 RVM N25 rows.
+and depth-64 trees. The indexed time is the median of five Rate16 proofs
+on a shared host, excluding preprocessing. The 1,432-permutation
+[indexed verifier test](core/gkr-keccak/README.md#indexed-blueprint-verification)
+uses 399,269 of 524,288 RVM N25 rows with the paired Rate16 opening.
 
 | Registered route | RTX 5090 wrapping | Cold Osaka receipt |
 |---|---:|---:|

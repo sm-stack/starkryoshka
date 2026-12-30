@@ -155,7 +155,7 @@ fn hashes<const LIGHT: bool>(
     );
     let mut literals = witness.1.to_vec();
     literals.push(b.literal(meta.to_bytes()));
-    openings::<LIGHT>(b, w, sources, literals, digests, [(16, witness)])
+    openings::<LIGHT>(b, w, sources, literals, digests, [(16, witness, None)])
 }
 
 use gkr::{BlueprintVk, SuccinctProof};
@@ -180,7 +180,7 @@ pub struct BlueprintProgram<const LIGHT: bool>(BlueprintVk<Poseidon2<LIGHT>>);
 pub type BlueprintExecution<const LIGHT: bool = false> = Binary<BlueprintProgram<LIGHT>>;
 
 impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
-    /// Record both openings and the shared public and masked reductions.
+    /// Record the paired opening and the shared public and masked reductions.
     /// # Errors
     /// Rejects invalid proofs, unsupported transcripts and oversized tables.
     pub fn new(
@@ -259,19 +259,20 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
                 Message::Nonce(_) => 6,
             };
         }
-        for n in [self.app.0.committed_n(), self.app.0.index_n()] {
-            let config = pcs::schedule::<Poseidon2<LIGHT>>(n).map_err(|_| RvmError::Statement)?;
-            for (bits, folds) in config.fold_grind.into_iter().zip(config.folds) {
-                if bits != 0 && bits != 17 {
-                    rows +=
-                        folds * ((bits as usize / 8).div_ceil(4) + 2 * usize::from(bits % 8 != 0));
-                }
+        let config = pcs::schedule::<Poseidon2<LIGHT>>(self.app.0.committed_n())
+            .map_err(|_| RvmError::Statement)?;
+        for (bits, folds) in config.fold_grind.into_iter().zip(config.folds) {
+            if bits != 0 && bits != 17 {
+                rows += folds * ((bits as usize / 8).div_ceil(4) + 2 * usize::from(bits % 8 != 0));
             }
+        }
+        for &(_, _, depth) in &w.queries {
+            rows += 2 + depth.div_ceil(8);
         }
         for path in &w.paths {
             let depth = path.siblings.len();
             let size = 8 * path.words.len();
-            rows += 7 + depth.div_ceil(8) + 5 * depth + 3 * size.div_ceil(72) + size.div_ceil(12);
+            rows += 5 + 5 * depth + 3 * size.div_ceil(72) + size.div_ceil(12);
         }
         Ok(rows)
     }
@@ -321,7 +322,7 @@ impl<const LIGHT: bool> Program for BlueprintProgram<LIGHT> {
             &sources,
             literals,
             digests,
-            [(vk.committed_n(), witness), (vk.index_n(), index)],
+            [(vk.committed_n(), witness, Some(index))],
         )?;
         let (tables, rows) = b.finish();
         if rows != exec.rows()? {

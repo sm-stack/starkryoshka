@@ -201,3 +201,28 @@ impl<H: HashSuite> PublicTable<H> {
         Ok(proof)
     }
 }
+
+pub use starkryoshka_leanvm_verifier::opening::OpeningView;
+
+/// Consume the private commitment and borrow the reusable public one.
+/// The returned view is derived during proving and never sent on the wire.
+pub fn open_batched<H: HashSuite>(
+    private: Committed<H>,
+    public: &PublicTable<H>,
+    claims: [&PcsClaim<H>; 2],
+) -> Result<(Vec<u8>, OpeningView), PcsError> {
+    let [a, b] = claims;
+    if a.root != private.root() || b.root != public.root() {
+        return Err(PcsError::MerkleRootMismatch);
+    }
+    let policy = schedule::<H>(a.n())?;
+    let writer = Writer::new(crate::verify::batch_seed(claims)?);
+    let result = writer.prove_batched(
+        [(&private.tree.data, &private.tree), (public.words(), &public.0.tree)],
+        [&a.point, &b.point],
+        &policy,
+    )?;
+    drop(private);
+    crate::verify_batched(claims, &result.0)?;
+    Ok(result)
+}

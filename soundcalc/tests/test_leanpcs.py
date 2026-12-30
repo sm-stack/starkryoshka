@@ -17,7 +17,7 @@ def test_rust_tables_match_model():
         rows = re.findall(r"\(&([\d\[\], ]+), &([\d\[\], ]+)\)", table)
         assert len(rows) == 17
         for n, row in enumerate(rows, 16):
-            if b != 1 or n in (16, 17, 18, 19, 20, 24, 26, 28):
+            if b != 1 or n <= 28:
                 assert tuple(map(ast.literal_eval, row)) == pcs.TABLES[b, n][:2]
 
 

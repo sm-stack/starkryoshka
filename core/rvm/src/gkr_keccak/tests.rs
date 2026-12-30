@@ -356,7 +356,7 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
         BlueprintExecution::<LIGHT>::new(key.vk(), &wrong, &proof),
         Err(RvmError::Relation)
     ));
-    proof.index_opening[0] ^= 1;
+    proof.proof.opening[0] ^= 1;
     assert!(matches!(
         BlueprintExecution::<LIGHT>::new(key.vk(), &public, &proof),
         Err(RvmError::Relation)
@@ -371,9 +371,9 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
     assert!(base.rows < crate::leanvm::build::HEIGHT);
     assert_eq!(key.vk().index_n(), 17);
     let expected = if LIGHT {
-        (509_887, 138)
+        (445_517, 108)
     } else {
-        (446_863, 124)
+        (399_269, 101)
     };
     assert_eq!((base.rows, exec.equalities()), expected);
     let other_proof = key

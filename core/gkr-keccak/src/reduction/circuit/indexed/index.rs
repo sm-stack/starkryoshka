@@ -1,15 +1,20 @@
 //! Each nonzero term is a single K word. Zero words are inactive.
 use super::{Blueprint, BlueprintVk, HashSuite, Result, SuccinctProof, check};
 use crate::{
+    Proof,
     blueprint::{Constraint as C, Inputs},
-    prover::{Error, construct},
+    prover::{Error, batch_guard, prepare},
 };
-use alloc::vec::Vec;
-use starkryoshka_leanpcs::{PcsError, prover::PublicTable};
+use alloc::{vec, vec::Vec};
+use starkryoshka_leanpcs::{
+    PcsError,
+    prover::{PublicTable, open_batched},
+};
 
 /// Reusable prover state tied to exactly one immutable program.
 pub struct BlueprintKey<'a, H: HashSuite> {
     program: &'a Blueprint,
+    words: Vec<u64>,
     index: PublicTable<H>,
     vk: BlueprintVk<H>,
 }
@@ -20,7 +25,8 @@ impl Blueprint {
     pub fn preprocess<H: HashSuite>(&self) -> Result<BlueprintKey<'_, H>> {
         let words = encode(self)?;
         let n = words.len().ilog2() as usize;
-        let index = PublicTable::new(words)?;
+        let domain = self.committed_n().max(n + 1);
+        let index = PublicTable::new(embed(&words, domain))?;
         let vk = BlueprintVk::from_parts(
             self.verifying_key(),
             index.root(),
@@ -31,6 +37,7 @@ impl Blueprint {
         )?;
         Ok(BlueprintKey {
             program: self,
+            words,
             index,
             vk,
         })
@@ -53,31 +60,48 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
         let batch = self.program.batch(inputs, public).ok_or(Error::Witness)?;
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|_| Error::Entropy)?;
-        let mut index = None;
-        let proof = construct::<H>(
+        let (committed, mut writer) = prepare::<H>(
             &batch,
             seed,
             || {},
             32,
             super::super::circuit_triples(),
-            |root, io| {
-                let (masked, claim) =
-                    self.vk
-                        .reduce(public, root, io, Some(self.program), self.index.words())?;
-                index = Some(claim);
-                Ok(masked)
-            },
+            Some(self.vk.committed_n()),
         )
         .map_err(Error::Protocol)?;
-        let index_opening = self
-            .index
-            .open(&index.ok_or(Error::Protocol(PcsError::UncommittedColumn))?)
+        let root = committed.root();
+        let (masked, index) = self
+            .vk
+            .reduce(public, root, &mut writer, Some(self.program), &self.words)
             .map_err(Error::Protocol)?;
+        let (opening, view) =
+            open_batched(committed, &self.index, [&masked, &index]).map_err(Error::Protocol)?;
+        check(
+            batch_guard(&masked.point, &index.point, &view),
+            PcsError::MaskRank,
+        )
+        .map_err(Error::Protocol)?;
         Ok(SuccinctProof {
-            proof,
-            index_opening,
+            proof: Proof {
+                root,
+                stream: writer.stream,
+                opening,
+            },
         })
     }
+}
+
+fn embed(words: &[u64], n: usize) -> Vec<u64> {
+    let mut out = vec![0; 1 << n];
+    let width = 1 << (n - 7);
+    let stride = if words.len() == out.len() / 2 { 2 } else { 4 };
+    for (src, dest) in words
+        .chunks(width)
+        .zip(out.chunks_exact_mut(stride * width))
+    {
+        dest[..src.len()].copy_from_slice(src);
+    }
+    out
 }
 
 // LSB first: exponent (or output address), slot, lane, source bit,
@@ -208,7 +232,7 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
         io: &mut impl crate::reduction::Channel,
     ) -> Result<starkryoshka_leanpcs::PcsClaim<H>> {
         self.vk
-            .reduce(public, root, io, Some(self.program), self.index.words())
+            .reduce(public, root, io, Some(self.program), &self.words)
             .map(|pair| pair.0)
     }
 }
@@ -257,4 +281,31 @@ fn entry_rejects_overlapping_fields() {
             Err(PcsError::ArithmeticOverflow)
         );
     }
+}
+
+#[test]
+fn index_embedding_matches_selector_points() -> Result<()> {
+    use starkryoshka_leanpcs::{E, K, multilinear_eval};
+    // One small replica of each layout, including an extra row bit.
+    for (n, log) in [(11, 7), (11, 9), (11, 10), (12, 11)] {
+        let words: Vec<_> = (0..1 << log).map(|i| i + 1).collect();
+        let table = embed(&words, n);
+        for (i, &word) in table.iter().enumerate() {
+            let quadrant = i >> (n - 7) & 3;
+            if quadrant % 2 == 1 || (log < n - 1 && quadrant == 2) {
+                assert_eq!(word, 0);
+            }
+        }
+        let mut p: Vec<_> = (0..log as u64)
+            .map(|i| E::new(i + 1, i + 3, i * i))
+            .collect();
+        let eval = |v: Vec<u64>, point: &[E]| {
+            multilinear_eval(&v.into_iter().map(K).collect::<Vec<_>>(), point)
+        };
+        let expected = eval(words, &p)?;
+        super::extend_point(&mut p, n);
+        assert_eq!(p[n - 7], E::ZERO);
+        assert_eq!(eval(table, &p)?, expected);
+    }
+    Ok(())
 }

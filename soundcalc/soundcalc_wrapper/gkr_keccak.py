@@ -15,8 +15,8 @@ MATERIALIZED = {
 }
 
 # (batch, index log, active rows, equality checks) from indexed_blueprint_n25.
-INDEXED_N25 = (2048, 17, 446_863, 124)
-INDEXED_N25_RATE4 = (2048, 17, 509_887, 138)
+INDEXED_N25 = (2048, 17, 399_269, 101)
+INDEXED_N25_RATE4 = (2048, 17, 445_517, 108)
 
 
 def dimensions(depth):
@@ -141,21 +141,35 @@ def indexed_terms(batch, index_n):
     return terms
 
 
+def paired_opening(n, rate):
+    """One chain, with two authenticated base leaves per sampled position."""
+    terms = leanpcs.opening_terms(n, rate)
+    # A single interleaved word is checked at t shared positions. Two
+    # authentication paths give no additional independent proximity trials.
+    terms["paired queries"] = terms.pop("queries 0")
+    depth = leanpcs.geometry(n, rate)[0][-1]
+    # Conservatively charge the unique-decoding line exception as for a
+    # base fold, plus one bad combination of the two evaluation errors.
+    # The two cross values are fixed before either challenge is drawn.
+    terms["gamma"] = Fraction((1 << depth) + 1, leanpcs.E)
+    terms["eta"] = Fraction(1, leanpcs.E)
+    return terms
+
+
 def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16):
-    """Poseidon2 with two independent openings and one N25 binary verifier."""
-    if rate not in (leanpcs.RATE16, leanpcs.RATE4):
-        raise ValueError("unsupported indexed RVM profile")
+    """One paired WHIR opening and N25. SHAKE is a sizing estimate only."""
+    if rate not in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
+        raise ValueError("unsupported indexed profile")
     if equalities <= 0:
         raise ValueError("missing equality checks")
     fixed = sum(v for k, v in vmless_core.compose().items()
                 if not k.startswith("leanVM"))
-    n = blueprint_dimensions(batch)[2]
+    n = max(blueprint_dimensions(batch)[2], index_n + 1)
     return {
         "wrapper": fixed + leanpcs.dedicated(track2.N25, active_rows=active_rows,
                                               equalities=equalities),
         "piop": Fraction(sum(indexed_terms(batch, index_n).values()), leanpcs.E),
-        "masked": sum(leanpcs.opening_terms(n, rate).values()),
-        "index": sum(leanpcs.opening_terms(index_n, rate).values()),
+        "paired": sum(paired_opening(n, rate).values()),
     }
 
 

@@ -576,3 +576,88 @@ fn small_opening_view_leaks_only_claim() {
     let all = rank((0..2048).map(column));
     assert_eq!(all - masks, 3); // one E claim, zero additional K dimensions
 }
+
+#[test]
+fn paired_view_leaks_only_the_original_claim() {
+    use starkryoshka_leanvm_verifier::opening::encode_rows;
+    // Fix the public table, gamma, eta, the queries and the six coins.
+    // Subtract the known public contribution. The remaining view is a
+    // K-linear map of the pads and the entire private quadrant (W, M, Z).
+    let mut rng = ChaCha12Rng::from_seed([28; 32]);
+    let mut p: [E; 11] = from_fn(|_| random(&mut rng));
+    p[4] = E::ONE;
+    p[5] = E::ZERO;
+    let coins: [E; 6] = from_fn(|_| random(&mut rng));
+    let eta = random(&mut rng);
+    let mut basis = vec![0; 32 * 32];
+    for i in 0..32 {
+        basis[33 * i] = 1;
+    }
+    encode_rows(&mut basis, 32, 5, 1);
+    for two in [false, true] {
+        let mut q: [E; 11] = from_fn(|_| random(&mut rng));
+        q[4] = E::ZERO;
+        if !two {
+            q[5] = E::ZERO;
+        }
+        assert!(super::prover::pad_rank(&q[..4], &[35, 51]));
+        let [a, b] = [p, q].map(|x| eq_kernel(&x[..5]));
+        let [u, v] = [p, q].map(|x| eq_kernel(&x[5..]));
+        let column = |k: usize| {
+            let (l, i) = (k / 32, k % 32);
+            let left = lane_column(l, &p[5..], &coins);
+            let right = lane_column(l, &q[5..], &coins);
+            let mut view = vec![K::ZERO; 128 + 32 * 3];
+            for (j, pos) in [3, 19].into_iter().enumerate() {
+                view[j * 64 + l] = K(basis[32 * pos + i]);
+            }
+            view[128 + 3 * i..131 + 3 * i].copy_from_slice(&left[12].limbs().map(K));
+            let cross = v[l] * b[i];
+            if k / 16 % 4 == 1 {
+                assert_eq!(cross, E::ZERO);
+            }
+            view.extend(
+                (0..12)
+                    .map(|j| left[j] * a[i] + eta * right[j] * b[i])
+                    .chain([u[l] * a[i], cross])
+                    .flat_map(|x| x.limbs().map(K)),
+            );
+            view
+        };
+        // The simulator can fit the full transcript for every data change
+        // in the kernel of the original E claim (three K coordinates).
+        let pads = rank((0..2048).filter(|k| k / 16 % 4 != 1).map(column));
+        assert_eq!(rank((0..2048).map(column)) - pads, 3);
+    }
+    assert!(!super::prover::pad_rank(&[E::ZERO; 4], &[35, 51]));
+    assert!(!super::prover::pad_rank(&p[..4], &[0; 14]));
+}
+
+#[test]
+fn pad_corrections_vanish_on_the_actual_rs_domain() {
+    use starkryoshka_leanvm_verifier::opening::encode_rows;
+    let mut rng = ChaCha12Rng::from_seed([88; 32]);
+    // Smallest free block, all three query counts, repeated positions
+    // and multiple cosets. Compare the guard to the real WHIR encoder.
+    let point: [E; 9] = from_fn(|_| random(&mut rng));
+    for (t, rate) in [(130, 4), (176, 2), (345, 1)] {
+        let size = 1024 << rate;
+        let mut queries: Vec<usize> = (0..t).map(|i| (i * 997 + 19) % size).collect();
+        queries[1] = queries[0];
+        assert!(super::prover::pad_rank(&point, &queries));
+        let mut message = vec![0; size * 8];
+        for (j, poly) in super::prover::pad_polynomials(9, &queries)
+            .iter()
+            .enumerate()
+        {
+            for (i, c) in poly.iter().enumerate() {
+                message[8 * i + j] = c.limb();
+            }
+        }
+        encode_rows(&mut message, 8, 10, 0);
+        for &q in &queries {
+            assert_eq!(&message[q * 8..][..3], &[0; 3]);
+        }
+        assert!(message.iter().any(|&v| v != 0));
+    }
+}

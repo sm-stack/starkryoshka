@@ -1,5 +1,5 @@
 //! A statement binds the ordered list, duplicates included, and its one-byte count.
-use crate::{HashSuite, PcsClaim, PcsError, eq_eval, schedule, shake320};
+use crate::{Duplex, HashSuite, PcsClaim, PcsError, eq_eval, schedule, shake320};
 use alloc::vec::Vec;
 use starkryoshka_leanvm_verifier::pcs::{Transcript, verify_config};
 
@@ -56,4 +56,45 @@ pub fn verify_statement<H: HashSuite>(
         verify(claim, proof)?;
     }
     Ok(())
+}
+
+// Separate from single-root claims, with fixed arity and a common domain.
+pub(crate) fn batch_seed<H: HashSuite>(claims: [&PcsClaim<H>; 2]) -> Result<H::Sponge, PcsError> {
+    let n = claims[0].n();
+    if n != claims[1].n() {
+        return Err(PcsError::MultilinearSize);
+    }
+    let mut sponge = H::tagged(
+        0x4c45_414e_0000_0009,
+        1 | ((n as u64) << 8) | ((H::LOG_INV_RATE as u64) << 16),
+    )?;
+    for c in claims {
+        sponge.observe_root(c.root);
+        for &x in c.point.iter().chain([&c.value]) {
+            sponge.observe(x);
+        }
+    }
+    Ok(sponge)
+}
+
+/// Verify one WHIR chain for two ordered roots at two points.
+pub fn verify_batched<H: HashSuite>(claims: [&PcsClaim<H>; 2], proof: &[u8]) -> Result<(), PcsError> {
+    let [a, b] = claims;
+    let config = schedule::<H>(a.n())?;
+    let mut transcript = Transcript::seeded(proof, batch_seed(claims)?);
+    let cross_ab = transcript.next_scalar()?;
+    let cross_ba = transcript.next_scalar()?;
+    let gamma = transcript.sample();
+    let eta = transcript.sample();
+    let target = a.value + gamma * cross_ba + eta * (cross_ab + gamma * b.value);
+    starkryoshka_leanvm_verifier::pcs::verify_roots(
+        &mut transcript,
+        a.n(),
+        64,
+        target,
+        (a.root, Some((b.root, gamma))),
+        &|x| Ok(eq_eval(x, &a.point)? + eta * eq_eval(x, &b.point)?),
+        &config,
+    )?;
+    transcript.finish()
 }

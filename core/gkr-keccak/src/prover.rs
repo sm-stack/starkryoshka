@@ -90,7 +90,7 @@ use rand_chacha::{
 };
 use starkryoshka_leanpcs::{
     HashSuite, PcsError,
-    prover::{commit, open},
+    prover::{Committed, commit, open},
 };
 pub(crate) struct Writer<'a> {
     pub(crate) batch: &'a KeccakBatch,
@@ -157,14 +157,14 @@ pub(crate) fn build_blueprint<H: HashSuite>(
         |root, writer| super::reduction::reduce_blueprint::<H>(bp, public, root, writer),
     )
 }
-pub(crate) fn construct<H: HashSuite>(
+pub(crate) fn prepare<H: HashSuite>(
     batch: &KeccakBatch,
     seed: [u8; 32],
     mut mark: impl FnMut(),
     width: usize,
     products: Vec<[usize; 3]>,
-    reduce: impl FnOnce(H::Root, &mut Writer<'_>) -> Result<starkryoshka_leanpcs::PcsClaim<H>, PcsError>,
-) -> Result<Proof<H>, PcsError> {
+    domain: Option<usize>,
+) -> Result<(Committed<H>, Writer<'_>), PcsError> {
     let mut rng = ChaCha12Rng::from_seed(seed);
     let stride = batch.table.len().max(64);
     let len = crate::packed_len(stride);
@@ -197,17 +197,42 @@ pub(crate) fn construct<H: HashSuite>(
             _ => {} // Unused eighth block has zero selector weight.
         }
     }
+    if let Some(n) = domain {
+        // Insert extra row bits just below the quadrant selectors.
+        let old = words.len() / 32;
+        let new = 1 << (n - 7);
+        super::reduction::check(new >= old, PcsError::CommittedSize)?;
+        if new > old {
+            let mut padded = vec![0; 32 * new];
+            for (src, dst) in words.chunks_exact(old).zip(padded.chunks_exact_mut(new)) {
+                dst[..old].copy_from_slice(src);
+            }
+            words = padded;
+        }
+    }
     let layout = masked(words, &mut rng);
     mark();
     let c = commit::<H>(layout)?;
     mark();
-    let root = c.root();
-    let mut writer = Writer {
+    let writer = Writer {
         batch,
         stream: vec![],
         data,
         packed,
     };
+    Ok((c, writer))
+}
+
+fn construct<H: HashSuite>(
+    batch: &KeccakBatch,
+    seed: [u8; 32],
+    mut mark: impl FnMut(),
+    width: usize,
+    products: Vec<[usize; 3]>,
+    reduce: impl FnOnce(H::Root, &mut Writer<'_>) -> Result<starkryoshka_leanpcs::PcsClaim<H>, PcsError>,
+) -> Result<Proof<H>, PcsError> {
+    let (c, mut writer) = prepare::<H>(batch, seed, &mut mark, width, products, None)?;
+    let root = c.root();
     let claim = reduce(root, &mut writer)?;
     mark();
     let config = starkryoshka_leanpcs::schedule::<H>(claim.point.len())?;
@@ -409,4 +434,72 @@ pub(super) fn lane_column(mut lane: usize, p: &[E], coins: &[E]) -> [E; 13] {
     }
     out[12] = scale;
     out
+}
+
+// Preserve the entire second row contraction in each lane, including all
+// three K components. A common K-linear odd-lane correction then preserves
+// both this condition and every queried RS evaluation.
+pub(crate) fn batch_guard(
+    masked: &[E],
+    index: &[E],
+    view: &starkryoshka_leanpcs::prover::OpeningView,
+) -> bool {
+    let split = masked.len() - 6;
+    let lane = &masked[split..];
+    masked[split - 1] == E::ONE
+        && index[split - 1] == E::ZERO
+        && lane_guard(lane, &view.coins)
+        && lane
+            .iter()
+            .zip(view.coins)
+            .all(|(&p, r)| p != E::ONE && p + r != E::ONE)
+        && pad_rank(&index[..split - 1], &view.queries)
+}
+
+// In the normalized novel basis A_i, A_0 = X and
+// A_i^2 = A_i + (root[i+1] / root[i]^2) A_{i+1}.
+// Multiplication by X propagates a carry through the trailing one bits.
+fn linear_factor(poly: &[K], shift: K, carries: &[K]) -> Vec<K> {
+    let mut next = vec![K::ZERO; poly.len() + 1];
+    for (j, &v) in poly.iter().enumerate() {
+        next[j] = next[j] + shift * v;
+        for (bit, &scale) in carries
+            .iter()
+            .take(j.trailing_ones() as usize + 1)
+            .enumerate()
+        {
+            let dest = ((j >> bit) | 1) << bit;
+            next[dest] = next[dest] + scale * v;
+        }
+    }
+    next
+}
+
+pub(super) fn pad_rank(point: &[E], queries: &[usize]) -> bool {
+    // Distinct RS rows are independent on the first t coefficients.
+    // P, XP, X^2 P for P = product(X + query) vanish on every query.
+    // Certify that their three evaluations span E on the free rows.
+    if queries.len() + 3 > 1 << point.len() {
+        return false;
+    }
+    let weights = eq_kernel(point);
+    rank(pad_polynomials(point.len(), queries).iter().map(|poly| {
+        let value: E = poly.iter().zip(&weights).map(|(&k, &w)| w * k).sum();
+        value.limbs().map(K).to_vec()
+    })) == 3
+}
+
+pub(super) fn pad_polynomials(log: usize, queries: &[usize]) -> [Vec<K>; 3] {
+    let roots = starkryoshka_leanvm_verifier::subspace_roots(log);
+    let mut carries = vec![K::ONE];
+    for r in roots.windows(2) {
+        carries.push(carries[carries.len() - 1] * r[1] * r[0].square().inv());
+    }
+    let mut poly = vec![K::ONE];
+    for &q in queries {
+        poly = linear_factor(&poly, K(q as u64), &carries);
+    }
+    let linear = linear_factor(&poly, K::ZERO, &carries);
+    let quadratic = linear_factor(&linear, K::ZERO, &carries);
+    [poly, linear, quadratic]
 }

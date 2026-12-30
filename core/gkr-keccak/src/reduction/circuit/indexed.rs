@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Proof,
-    reduction::{Reader, verify_opening},
+    reduction::{Reader, record_claim},
 };
 use alloc::vec::Vec;
 use starkryoshka_leanpcs::{K, PcsError, eq_eval, shake320};
@@ -33,13 +33,11 @@ pub struct BlueprintVk<H: HashSuite> {
     index_n: usize,
 }
 
-/// One fresh masked proof and an opening of the immutable public index.
+/// A fresh masked proof with a single paired opening of both commitments.
 #[derive(Clone)]
 pub struct SuccinctProof<H: HashSuite> {
     /// The two reductions share this transcript.
     pub proof: Proof<H>,
-    /// Independent public WHIR opening.
-    pub index_opening: Vec<u8>,
 }
 impl<H: HashSuite> BlueprintVk<H> {
     /// Domain-separated SHAKE256-320 commitment to the program, shape and index root.
@@ -51,14 +49,14 @@ impl<H: HashSuite> BlueprintVk<H> {
     pub fn index_root(&self) -> H::Root {
         self.root
     }
-    /// Logarithm of the public table size.
+    /// Logarithm of the logical public table size before embedding.
     pub fn index_n(&self) -> usize {
         self.index_n
     }
-    /// Logarithm of the masked table size.
+    /// Common WHIR dimension. Reserve at least one disjoint selector bit.
     pub fn committed_n(&self) -> usize {
         let log = crate::packed_len(1 << self.log_batch).ilog2() as usize;
-        log + 4 - usize::from(crate::half_share(log))
+        (log + 4 - usize::from(crate::half_share(log))).max(self.index_n + 1)
     }
     /// Fixed metadata absorbed after the key.
     pub fn header(&self) -> E {
@@ -88,7 +86,7 @@ impl<H: HashSuite> BlueprintVk<H> {
                 && (16..=26).contains(&index_n),
             PcsError::InvalidCircuitShape,
         )?;
-        let mut data = b"binary-circuit/index/v1".to_vec();
+        let mut data = b"binary-circuit/index/v2".to_vec();
         data.extend(program);
         for x in [H::LOG_INV_RATE, batch, extra, public, index_n] {
             data.extend((x as u64).to_le_bytes());
@@ -110,8 +108,10 @@ impl<H: HashSuite> BlueprintVk<H> {
         let mut reader = Reader(&proof.proof.stream);
         let (masked, index) = self.reduce(public, proof.proof.root, &mut reader, None, &[])?;
         check(reader.0.is_empty(), PcsError::ProofNotConsumed)?;
-        verify_opening(masked, &proof.proof.opening)?;
-        verify_opening(index, &proof.index_opening)
+        starkryoshka_leanpcs::verify_batched(
+            [&record_claim(masked), &record_claim(index)],
+            &proof.proof.opening,
+        )
     }
 
     fn reduce(
@@ -158,7 +158,16 @@ impl<H: HashSuite> BlueprintVk<H> {
             },
             &super::circuit_triples(),
         )?;
-        Ok((masked, index.ok_or(PcsError::UncommittedColumn)?))
+        let mut index = index.ok_or(PcsError::UncommittedColumn)?;
+        let mut masked = masked;
+        let n = self.committed_n();
+        let extra = n - masked.n();
+        let at = masked.n() - 7;
+        masked
+            .point
+            .splice(at..at, core::iter::repeat_n(E::ZERO, extra));
+        extend_point(&mut index.point, n);
+        Ok((masked, index))
     }
 
     fn wiring<C: Channel, S: Duplex>(
@@ -267,6 +276,14 @@ impl<H: HashSuite> BlueprintVk<H> {
         let index = params.prove::<H>(game, words, self.index_n, claim, self.root)?;
         Ok((finish(game, width, point, end, &v, &w), index))
     }
+}
+
+// Coordinates are LSB first. Skip the high row bit (quadrant parity)
+// and, when possible, also the low lane bit. Missing high bits are zero.
+fn extend_point(point: &mut Vec<E>, n: usize) {
+    let selectors = (n - point.len()).min(2);
+    point.resize(n - selectors, E::ZERO);
+    point.splice(n - 7..n - 7, core::iter::repeat_n(E::ZERO, selectors));
 }
 
 // Products of at most seven affine functions of address bits. The first

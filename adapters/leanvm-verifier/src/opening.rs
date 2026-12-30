@@ -445,14 +445,15 @@ impl<S: Duplex> Writer<S> {
         Ok(())
     }
 
-    // The equality weight of each claim factors over the high six lane
-    // bits and the remaining row bits. Contract rows first for the six
-    // tiny sumchecks, then reconstruct the folded column only once.
+    // Contract each row kernel once. For paired roots retain the two
+    // K tables separately until the cross evaluations have been absorbed.
     fn lanes(
         &mut self,
         words: &[u64],
         claims: &[(&[E], E)],
+        other: Option<&[u64]>,
         bits: u32,
+        view: &mut OpeningView,
     ) -> Result<(Vec<Value>, Vec<Value>), VerifierError> {
         let rows = words.len() / 64;
         let mut terms: Vec<_> = claims
@@ -460,32 +461,47 @@ impl<S: Duplex> Writer<S> {
             .map(|&(at, scale)| {
                 let (row, lane) = at.split_at(rows.ilog2() as usize);
                 let weights = eq(row, Value(E::ONE.limbs()));
-                let sums: Vec<_> = words
-                    .par_chunks_exact(rows)
-                    .map(|col| {
-                        col.iter().zip(&weights).fold(
-                            Value::default(),
-                            |a, (&v, &w)| if v == 0 { a } else { a.xor(w.scale(v)) },
-                        )
-                    })
-                    .collect();
-                (sums, eq(lane, Value(scale.limbs())), weights)
+                (contract(words, &weights), eq(lane, Value(scale.limbs())), weights)
             })
             .collect();
-        let mut point = Vec::new();
-        for _ in 0..6 {
+        let gamma = if let Some(other) = other {
+            let public = [contract(other, &terms[0].2), contract(other, &terms[1].2)];
+            let evaluate = |col: &[Value], lane: &[Value]| {
+                col.iter()
+                    .zip(lane)
+                    .fold(Value::default(), |a, (&v, &w)| a.xor(v.product(w)))
+                    .scalar()
+            };
+            self.scalar(evaluate(&terms[1].0, &terms[1].1));
+            self.scalar(evaluate(&public[0], &terms[0].1));
+            let gamma = Value(self.sponge.sample().limbs());
+            let eta = Value(self.sponge.sample().limbs());
+            for ((col, _, _), extra) in terms.iter_mut().zip(public) {
+                for (v, w) in col.iter_mut().zip(extra) {
+                    *v = v.xor(gamma.product(w));
+                }
+            }
+            for w in &mut terms[1].1 {
+                *w = w.product(eta);
+            }
+            gamma
+        } else {
+            Value::default()
+        };
+        for r in &mut view.coins {
             let msg = terms
                 .iter()
                 .map(|(col, lane, _)| messages(col, lane))
                 .fold(Default::default(), add_messages);
             let coin = self.coin(msg, bits)?;
-            point.push(coin.scalar());
+            *r = coin.scalar();
             for (col, lane, _) in &mut terms {
                 fold(col, coin);
                 fold(lane, coin);
             }
         }
-        let coeffs = eq(&point, Value(E::ONE.limbs()));
+        let coeffs = eq(&view.coins, Value(E::ONE.limbs()));
+        let scaled: Vec<_> = coeffs.iter().map(|&c| c.product(gamma)).collect();
         Ok((0..rows)
             .into_par_iter()
             .map(|i| {
@@ -493,6 +509,14 @@ impl<S: Duplex> Writer<S> {
                     let word = words[j * rows + i];
                     if word == 0 { sum } else { sum.xor(c.scale(word)) }
                 });
+                let v = if let Some(other) = other {
+                    scaled.iter().enumerate().fold(v, |sum, (j, &c)| {
+                        let word = other[j * rows + i];
+                        if word == 0 { sum } else { sum.xor(c.scale(word)) }
+                    })
+                } else {
+                    v
+                };
                 let w = terms
                     .iter()
                     .fold(Value::default(), |sum, (_, lane, row)| sum.xor(lane[0].product(row[i])));
@@ -500,6 +524,27 @@ impl<S: Duplex> Writer<S> {
             })
             .unzip())
     }
+}
+
+fn contract(words: &[u64], weights: &[Value]) -> Vec<Value> {
+    words
+        .par_chunks_exact(weights.len())
+        .map(|col| {
+            col.iter().zip(weights).fold(
+                Value::default(),
+                |a, (&v, &w)| {
+                    if v == 0 { a } else { a.xor(w.scale(v)) }
+                },
+            )
+        })
+        .collect()
+}
+
+/// Public transcript coordinates used by application masking checks.
+#[derive(Default)]
+pub struct OpeningView {
+    pub coins: [E; 6],
+    pub queries: Vec<usize>,
 }
 
 fn add_messages(a: [Value; 2], b: [Value; 2]) -> [Value; 2] {
@@ -674,12 +719,45 @@ impl<S: Duplex> Writer<S> {
     /// # Errors
     /// Rejects invalid dimensions, failed work search or an oracle error.
     pub fn prove<T: Oracle<S>>(
-        mut self,
+        self,
         words: &[u64],
         claims: &[(&[E], E)],
         first: &T,
         policy: &WhirConfig,
     ) -> Result<Vec<u8>, VerifierError> {
+        self.chain(words, claims, first, None, policy).map(|pair| pair.0)
+    }
+
+    /// Open two same-size tables using one extension-field folding chain.
+    /// # Errors
+    /// Rejects invalid dimensions, failed work search or an oracle error.
+    pub fn prove_batched<T: Oracle<S>>(
+        self,
+        tables: [(&[u64], &T); 2],
+        points: [&[E]; 2],
+        policy: &WhirConfig,
+    ) -> Result<(Vec<u8>, OpeningView), VerifierError> {
+        require(
+            tables[0].0.len() == tables[1].0.len() && policy.folds.len() > 1,
+            VerifierError::WhirShape,
+        )?;
+        self.chain(
+            tables[0].0,
+            &points.map(|p| (p, E::ONE)),
+            tables[0].1,
+            Some(tables[1]),
+            policy,
+        )
+    }
+
+    fn chain<T: Oracle<S>>(
+        mut self,
+        words: &[u64],
+        claims: &[(&[E], E)],
+        first: &T,
+        other: Option<(&[u64], &T)>,
+        policy: &WhirConfig,
+    ) -> Result<(Vec<u8>, OpeningView), VerifierError> {
         require(
             words.len().is_power_of_two()
                 && words.len() >= 64
@@ -688,7 +766,9 @@ impl<S: Duplex> Writer<S> {
             VerifierError::WhirShape,
         )?;
         let mut current = None;
-        let (mut table, mut weights) = self.lanes(words, claims, policy.fold_grind[0])?;
+        let mut view = OpeningView::default();
+        let (mut table, mut weights) =
+            self.lanes(words, claims, other.map(|x| x.0), policy.fold_grind[0], &mut view)?;
         for (i, &k) in policy.folds.iter().enumerate() {
             for _ in 0..if i == 0 { 0 } else { k } {
                 self.fold(&mut table, &mut weights, policy.fold_grind[i])?;
@@ -720,11 +800,17 @@ impl<S: Duplex> Writer<S> {
                 tree.open(&queries, &mut self.back)?;
                 let lambda = self.sponge.sample();
                 glue(&mut weights, &point, lambda, &queries);
+                if i == 0
+                    && let Some((_, public)) = other
+                {
+                    public.open(&queries, &mut self.back)?;
+                    view.queries = queries;
+                }
                 current = Some(next);
             }
         }
         self.front.extend(self.back.into_iter().rev());
-        Ok(self.front)
+        Ok((self.front, view))
     }
 }
 

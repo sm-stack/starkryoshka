@@ -185,3 +185,54 @@ fn ascending_lanes_reach_the_first_absorption() -> Result<(), PcsError> {
     assert_eq!(commit::<Poseidon2Goldilocks>(words)?.root(), root);
     Ok(())
 }
+
+#[test]
+fn paired_opening_authenticates_both_base_oracles() -> Result<(), PcsError> {
+    use prover::{PublicTable, open_batched};
+    type H = Poseidon2Rate4;
+    let words = |seed: u64| (0..65536).map(|i| seed.wrapping_mul(i)).collect::<Vec<_>>();
+    let left = words(117);
+    let right = words(391);
+    let private = commit::<H>(left.clone())?;
+    let public = PublicTable::<H>::new(right.clone())?;
+    let claim = |root, p: u64, table: &[u64]| {
+        let point: Vec<_> = (1..=16).map(|i| E::new(i, p, i * p)).collect();
+        let value = multilinear_eval(&table.iter().copied().map(K).collect::<Vec<_>>(), &point)?;
+        Ok::<_, PcsError>(PcsClaim::<H> { root, point, value })
+    };
+    let a = claim(private.root(), 47, &left)?;
+    let b = claim(public.root(), 61, &right)?;
+    let (mut proof, view) = open_batched(private, &public, [&a, &b])?;
+    verify_batched([&a, &b], &proof)?;
+    assert_eq!(proof[..24], claim(a.root, 61, &left)?.value.to_bytes());
+    assert_eq!(proof[24..48], claim(b.root, 47, &right)?.value.to_bytes());
+    let mut wrong = b.clone();
+    wrong.root = a.root;
+    assert!(verify_batched([&a, &wrong], &proof).is_err());
+    wrong = b.clone();
+    wrong.point.pop();
+    assert_eq!(verify_batched([&a, &wrong], &proof), Err(PcsError::MultilinearSize));
+    // The back cursor reads both multiproofs in order. Count missing
+    // siblings independently, including repeated positions.
+    let mut nodes = view.queries;
+    nodes.sort_unstable();
+    nodes.dedup();
+    let mut bytes = 512 * nodes.len();
+    for _ in 0..12 {
+        bytes += 32
+            * nodes
+                .iter()
+                .filter(|&&i| nodes.binary_search(&(i ^ 1)).is_err())
+                .count();
+        for i in &mut nodes {
+            *i /= 2;
+        }
+        nodes.dedup();
+    }
+    for offset in [proof.len() - 1, proof.len() - 1 - bytes] {
+        proof[offset] ^= 1;
+        assert_eq!(verify_batched([&a, &b], &proof), Err(PcsError::MerkleRootMismatch));
+        proof[offset] ^= 1;
+    }
+    Ok(())
+}

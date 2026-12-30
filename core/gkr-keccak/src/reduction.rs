@@ -967,6 +967,10 @@ pub fn verify<H: HashSuite>(s: &Statement, proof: &Proof<H>) -> Result<()> {
 }
 
 fn verify_opening<H: HashSuite>(claim: PcsClaim<H>, opening: &[u8]) -> Result<()> {
+    verify_pcs(&record_claim(claim), opening)
+}
+
+fn record_claim<H: HashSuite>(claim: PcsClaim<H>) -> PcsClaim<H> {
     #[cfg(feature = "witness")]
     let claim = PcsClaim::<H> {
         root: claim.root,
@@ -977,5 +981,5 @@ fn verify_opening<H: HashSuite>(claim: PcsClaim<H>, opening: &[u8]) -> Result<()
             .collect(),
         value: starkryoshka_leanpcs::witness::claim(claim.value),
     };
-    verify_pcs(&claim, opening)
+    claim
 }

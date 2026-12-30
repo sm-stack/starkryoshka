@@ -1,4 +1,4 @@
-//! One-point binary WHIR commitments. SHAKE follows leanEthereum/leanPCS
+//! Single and paired binary WHIR commitments. SHAKE follows leanEthereum/leanPCS
 //! 67e63be3, MIT OR Apache-2.0. Poseidon2 uses a distinct claim transcript.
 //! One opening reveals linear functions of the table. Masking belongs to the application.
 #![no_std]
