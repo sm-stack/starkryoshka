@@ -2,6 +2,7 @@ import GkrKeccak.GadgetProofs
 import GkrKeccak.Frontier
 import GkrKeccak.Layout
 import GkrKeccak.ZkLayout
+import GkrKeccak.Simulator
 
 #print axioms GkrKeccak.checked_add64_sound
 #print axioms GkrKeccak.checked_add64_complete
@@ -32,3 +33,46 @@ import GkrKeccak.ZkLayout
 #print axioms GkrKeccak.ZkLayout.geometry
 #print axioms GkrKeccak.ZkLayout.disjoint_quadrant_no_overlap
 #print axioms GkrKeccak.ZkLayout.extend_point_annihilates_witness_quadrants
+
+-- Phase 2
+#print axioms GkrKeccak.ZK.add_zero
+#print axioms GkrKeccak.ZK.add_cancel
+#print axioms GkrKeccak.ZK.add_left_cancel
+#print axioms GkrKeccak.ZK.translate_eq
+#print axioms GkrKeccak.ZK.add_apply
+#print axioms GkrKeccak.ZK.zero_apply
+#print axioms GkrKeccak.ZK.neg_eq
+#print axioms GkrKeccak.ZK.sub_eq_add
+#print axioms GkrKeccak.ZK.mul_zero
+#print axioms GkrKeccak.ZK.zero_mul
+#print axioms GkrKeccak.ZK.mul_one
+#print axioms GkrKeccak.ZK.add_mul
+#print axioms GkrKeccak.ZK.scale_inv
+#print axioms GkrKeccak.ZK.bijection_preserves_count
+#print axioms GkrKeccak.ZK.transcript_count_eq
+
+#print axioms GkrKeccak.ZK.innovation_boolean_sum_zero
+#print axioms GkrKeccak.ZK.all_partial_sums_match
+#print axioms GkrKeccak.ZK.quadratic_shift
+#print axioms GkrKeccak.ZK.step_linear
+#print axioms GkrKeccak.ZK.round_message_bijection
+#print axioms GkrKeccak.ZK.stream_coupling
+#print axioms GkrKeccak.ZK.sumcheck_stream_perfect_zk
+#print axioms GkrKeccak.ZK.masked_chi_identity
+
+#print axioms GkrKeccak.ZK.linear_surjection_bijection
+#print axioms GkrKeccak.ZK.pad_polynomials_vanish_on_queries
+#print axioms GkrKeccak.ZK.Linear.zero
+#print axioms GkrKeccak.ZK.Linear.preserve_kernel
+#print axioms GkrKeccak.ZK.Opening.recover_fold_messages
+#print axioms GkrKeccak.ZK.Opening.row_compensation
+#print axioms GkrKeccak.ZK.Opening.lane_compensation
+#print axioms GkrKeccak.ZK.Opening.index_cross_zero
+#print axioms GkrKeccak.ZK.Opening.kernel_complement_blinding
+
+#print axioms GkrKeccak.ZK.dummy_consistent
+#print axioms GkrKeccak.ZK.gkr_keccak_witness_indistinguishable
+#print axioms GkrKeccak.ZK.gkr_keccak_perfect_hvzk_simulator
+#print axioms GkrKeccak.ZK.perfect_hvzk_counts
+#print axioms GkrKeccak.ZK.mix_shaped_iff
+#print axioms GkrKeccak.ZK.fixed_claim_simulator

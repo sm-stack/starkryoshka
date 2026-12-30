@@ -129,12 +129,12 @@ private theorem kill (left : ∀ y : K, 0 * y = 0) (right : ∀ y : K, y * 0 = 0
     (p : Nat → K) (x j n : Nat) (hj : j < n) (zero : p j = 0) (bit : x.testBit j = true) :
     eqWeight p x n = 0 := by
   induction n with
-  | zero => omega
+  | zero => exact False.elim (Nat.not_lt_zero _ hj)
   | succ n ih =>
     rw [eqWeight]
     by_cases e : n = j
     · simp [e, bit, zero, right]
-    · rw [ih (by omega), left]
+    · rw [ih (Nat.lt_of_le_of_ne (Nat.le_of_lt_succ hj) (Ne.symm e)), left]
 
 theorem extend_point_annihilates_witness_quadrants
     (left : ∀ y : K, 0 * y = 0) (right : ∀ y : K, y * 0 = 0)
@@ -146,11 +146,14 @@ theorem extend_point_annihilates_witness_quadrants
   have hn : i+1 ≤ n := Nat.le_max_right _ _
   have zero : extend_point p i n (n-7) = 0 := by
     unfold extend_point
-    rw [ite_eq_right (by omega : ¬ n-7 < n-7), ite_eq_left (by omega)]
-  refine ⟨zero, kill left right _ _ _ _ (by omega) zero ?_⟩
+    have pos : 0 < min (n-i) 2 := Nat.lt_min.mpr ⟨Nat.sub_pos_of_lt hn, by decide⟩
+    rw [ite_eq_right (Nat.lt_irrefl _), ite_eq_left (Nat.lt_add_of_pos_right pos)]
+  have pos : 0 < n := Nat.lt_of_le_of_lt (Nat.le_trans (Nat.zero_le 16) il) hn
+  refine ⟨zero, kill left right _ _ _ _ (Nat.sub_lt pos (by decide)) zero ?_⟩
   rw [Nat.testBit_eq_decide_div_mod_eq]
   change decide (x / width n % 2 = 1) = true
   change x / width n % 4 = 1 at hx
-  exact decide_eq_true (by omega)
+  apply decide_eq_true
+  rw [← Nat.mod_mod_of_dvd _ (by decide : 2 ∣ 4), hx]
 
 end GkrKeccak.ZkLayout
