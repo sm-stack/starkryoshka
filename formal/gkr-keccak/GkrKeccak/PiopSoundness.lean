@@ -245,8 +245,8 @@ structure Budget where
 def pinned : List Budget :=
   [⟨8537045653210334666, 160906681133843230, depth32_piop_degree 32⟩,
    ⟨8537045653711787363, 134973093715450487, depth32_piop_degree 32⟩,
-   ⟨8537045654914632064, 192946640062689084, indexed_piop_degree 11 17⟩,
-   ⟨8537045655767121904, 115561066790388257, indexed_piop_degree 11 17⟩]
+   ⟨8537045655118538040, 192946640065457414, indexed_piop_degree 12 18⟩,
+   ⟨8537045655999175071, 115610901775139461, indexed_piop_degree 12 18⟩]
 
 theorem pinned_l1_bound (p : Budget) (hp : p ∈ pinned) (failure den : Nat)
     (positive : 0 < den)

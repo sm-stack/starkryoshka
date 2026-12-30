@@ -87,24 +87,24 @@ def test_blueprint(suite, batch, n, profile):
 
 
 @pytest.mark.parametrize("rate,shape,rows,checks,bits", [
-    (leanpcs.RATE16, gkr.INDEXED_N25, 399_269, 101, 129.07931391148347),
-    (leanpcs.RATE4, gkr.INDEXED_N25_RATE4, 445_517, 108, 129.09215946110854),
+    (leanpcs.RATE16, gkr.INDEXED_N25, 410_331, 103, 129.07931391144928),
+    (leanpcs.RATE4, gkr.INDEXED_N25_RATE4, 458_106, 110, 129.09215115184224),
 ])
 def test_indexed_materialized_n25(rate, shape, rows, checks, bits):
     # Match both indexed_blueprint_n25 tests in core/rvm.
-    assert shape == (2048, 17, rows, checks)
+    assert shape == (4096, 18, rows, checks)
     assert rows < 1 << 19
     terms = gkr.indexed(*shape, rate=rate)
     assert set(terms) == {"wrapper", "piop", "paired"}
-    assert terms["paired"] == sum(gkr.paired_opening(19, rate).values())
+    assert terms["paired"] == sum(gkr.paired_opening(20, rate).values())
     assert terms["wrapper"] > leanpcs.dedicated(track2.N25, active_rows=rows,
                                                 equalities=checks)
-    degrees = gkr.indexed_terms(2048, 17)
-    assert degrees["constraint powers"] == 143 * 2048 - 1
-    assert degrees["incidence sumcheck"] == 11 * 17
+    degrees = gkr.indexed_terms(4096, 18)
+    assert degrees["constraint powers"] == 143 * 4096 - 1
+    assert degrees["incidence sumcheck"] == 11 * 18
     assert degrees["factor powers"] == 22
-    assert degrees["address sumcheck"] == 8 * 17
-    assert degrees["index ring sumcheck"] == 2 * 17
+    assert degrees["address sumcheck"] == 8 * 18
+    assert degrees["index ring sumcheck"] == 2 * 18
     assert terms["piop"] == Fraction(sum(degrees.values()), 1 << 192)
     total = sum(terms.values())
     assert total <= Fraction(1, 1 << 129)

@@ -165,7 +165,13 @@ security bound.
 height 10 and three hypertree layers of heights 5, 5 and 20. Each layer
 checks 40 base-16 digits summing to 375. Distinct equal-sum vectors must
 decrease somewhere. For fixed signature inputs, including randomness
-and salts, the digit schedule is unique. For equal layer roots,
+and salts, the digit schedule is unique. `condChain` is an abstract 15-step
+loop that applies step `j` only when `d ≤ j`. `cond_chain_eq_chain_iter`
+proves that it equals `chainIter` started at the digit, and `fixed_ends_eq`
+lifts this to all 40 endpoints of a layer. Lean does not model the Rust
+circuit of 11 selections that computes the `d ≤ j` bits. The Rust test
+`sphincs_digit_thresholds` checks it exhaustively for all 16 digits and
+15 steps. For equal layer roots,
 `extractLayerCollision` compares the authentication paths from the root
 down, then the leaf compression, then each chain from its last step back.
 `extract_layer_collision_sound` proves that it returns a colliding pair

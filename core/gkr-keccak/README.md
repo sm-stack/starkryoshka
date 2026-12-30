@@ -71,12 +71,13 @@ circuit.verify(&public, &proof).unwrap();
   20-byte nodes, compressed addresses, 17 FORS trees of height 10 and
   hypertree heights 5, 5 and 20. Pack the 40-byte key, 40-byte message
   and 6,772-byte signature little-endian with four zero bytes at the end.
-  The three WOTS+C codewords (120 high-nibble-first digits) are **public
-  specialization parameters**. The verifier must rebuild the program
-  with these digits. Their sums and computed encodings are checked.
-  This gives exactly 920 permutations but exposes the digits and requires
-  a different key for a different schedule. Use only where that disclosure
-  is acceptable. The tiny parameters are for tests only.
+  The circuit depends only on `LeanSphincsParams`, so **one verifying key
+  covers every signer, message and signature**. The WOTS+C digits stay
+  private. Each chain computes all 15 steps and keeps its state until the
+  step index reaches the digit. Eleven selections per digit derive the 15
+  controls. Each layer constrains its digit sum to `target`. A standard
+  signature takes 2,045 permutations with B = 4096 and n = 20.
+  The tiny parameters are for tests only.
 * Compilation picks the smallest power-of-two batch from 64 to 65,536.
   The default layout gives each permutation, group of six word selections
   or checked 64-bit add one row. Before doubling the batch, the compiler
@@ -321,8 +322,8 @@ The linear comparison uses fixed public values in the old transpose.
 | 1,200 permutations | 193 | 346,855 | 177,433 | 1,665,061 |
 
 The release tests `indexed_blueprint_n25` and `indexed_blueprint_n25_rate4` use a standard leanSPHINCS
-vector with its public digit schedule, seven depth-64 paths and a depth-64
-frontier. The 1,432 permutations use B = 2048, n = 19 and index log 17.
+vector, seven depth-64 paths and a depth-64
+frontier. The 2,557 permutations use B = 4096, n = 20 and index log 18.
 With `test-vectors` both tests check the AIR on all 524,288 rows and
 compare fixed columns across different witnesses and public inputs.
 `soundcalc_wrapper.gkr_keccak.indexed` charges one opening, the two batching
@@ -330,8 +331,8 @@ challenges, the algebraic degrees and one N25 wrapper under the existing BCHKS25
 
 | Profile | Active rows | Equalities | Conditional interactive bits |
 |---|---:|---:|---:|
-| Rate16 | 399,269 | 101 | 129.079313911 |
-| Rate4 | 445,517 | 108 | 129.092159461 |
+| Rate16 | 410,331 | 103 | 129.079313911 |
+| Rate4 | 458,106 | 110 | 129.092151152 |
 
 The `large_indexed_blueprints_n25` release tests check fixed columns
 across two inputs to a hash chain with a full first block. Run the

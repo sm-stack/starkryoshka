@@ -1,7 +1,8 @@
 //! leanSPHINCS:160-v1. Addresses use FIPS 205 compressed big-endian
-//! fields. The WOTS+C codewords are public circuit parameters, checked
-//! against each computed encoding. Never specialize on secret digits.
-use super::{CircuitBuilder as Builder, Word64 as Word};
+//! fields. The circuit depends only on the parameters. WOTS+C digits stay
+//! private: every chain computes all 15 steps and keeps the state until the
+//! step index reaches its digit. Each layer checks the digit sum.
+use super::{Bit, CircuitBuilder as Builder, Word64 as Word};
 use alloc::vec::Vec;
 
 /// FORS and three-layer WOTS+C parameters with 20-byte nodes.
@@ -35,6 +36,8 @@ impl LeanSphincsParams {
         chains: 4,
         target: 30,
     };
+    // At most 40 digits of at most 15, so a layer's sum is at most 600 and
+    // its additions cannot overflow.
     fn valid(self) -> bool {
         (1..=27).contains(&self.k)
             && (1..=20).contains(&self.a)
@@ -203,10 +206,34 @@ fn field(c: &mut Builder, d: &[Byte], start: usize, len: usize, base: u64) -> Wo
         .collect();
     c.pack(&parts, base)
 }
+/// Entry j is set when the digit is at most j, using 11 selections. Adding
+/// bit b above a table t gives t AND NOT b, then NOT b, then t OR NOT b.
+/// The last part is the XOR of t and the other two, so it needs no product.
+fn reached(c: &mut Builder, digit: Word) -> Vec<Bit> {
+    let zero = c.const_word64(0);
+    let ones = c.const_word64(u64::MAX);
+    let mut table: Vec<Word> = Vec::new();
+    for i in 0..4 {
+        let bit = c.bit(digit, i);
+        let clear = c.xor(bit.0, ones, zero);
+        let mut next: Vec<_> = table
+            .iter()
+            .map(|&t| c.select_word64(bit, t, zero))
+            .collect();
+        let upper: Vec<_> = table
+            .iter()
+            .zip(&next)
+            .map(|(&t, &low)| c.xor(t, low, clear))
+            .collect();
+        next.push(clear);
+        next.extend(upper);
+        table = next;
+    }
+    table.into_iter().map(Bit).collect()
+}
 /// Verify little-endian packed PK.seed || PK.root, message and signature.
-/// The last signature word must be zero padded. Supply three public
-/// WOTS+C digit vectors in layer order. Their length, sums and every digit
-/// are checked. The schedule is visible in the verifying key's description.
+/// The last signature word must be zero padded. The wiring and verifying
+/// key depend only on the parameters, so one key covers every signature.
 #[allow(
     clippy::too_many_lines,
     reason = "follow the three stages of the wire format"
@@ -217,16 +244,8 @@ pub fn verify_lean_sphincs(
     pk: [Word; 5],
     message: [Word; 5],
     signature: &[Word],
-    digits: &[u8],
 ) {
-    if !p.valid()
-        || signature.len() != p.signature_bytes().div_ceil(8)
-        || digits.len() != 3 * p.chains
-        || digits.chunks_exact(p.chains).any(|row| {
-            row.iter().any(|&d| d > 15)
-                || row.iter().map(|&d| usize::from(d)).sum::<usize>() != p.target
-        })
-    {
+    if !p.valid() || signature.len() != p.signature_bytes().div_ceil(8) {
         c.invalid = true;
         return;
     }
@@ -259,8 +278,8 @@ pub fn verify_lean_sphincs(
         roots.extend(key.path(c, 3, idx, node, take(&mut sig, 20 * p.a)));
     }
     let mut signed = key.th(c, 4, 0, &number(0), &roots);
-    for (layer, code) in (0u8..3).zip(digits.chunks_exact(p.chains)) {
-        let height = p.heights[usize::from(layer)];
+    let target = c.const_word64(p.target as u64);
+    for (layer, height) in (0u8..3).zip(p.heights) {
         if layer > 0 {
             leaf = c.pack(&[(tree, 0, 0, height)], 0);
             tree = c.pack(&[(tree, height, 0, 64 - height)], 0);
@@ -274,16 +293,21 @@ pub fn verify_lean_sphincs(
         signed.extend(take(&mut sig, 4));
         let encoding = key.th(c, 7, 0, &number(0), &signed);
         let mut ends = Vec::new();
-        for (i, &digit) in code.iter().enumerate() {
+        let mut sum = zero;
+        for i in 0..p.chains {
             let actual = field(c, &encoding, 4 * i, 4, 0);
-            let expected = c.const_word64(u64::from(digit));
-            c.assert_eq_word64(actual, expected);
-            let mut step = take(&mut sig, 20).to_vec();
-            for j in usize::from(digit)..15 {
-                step = key.th(c, 0, i, &number(j), &step);
+            sum = c.checked_add64(sum, actual);
+            let mut step: Vec<_> = take(&mut sig, 20).chunks(8).map(|b| word(c, b)).collect();
+            for (j, active) in reached(c, actual).into_iter().enumerate() {
+                let next = key.th(c, 0, i, &number(j), &bytes(&step)[..20]);
+                for (x, b) in step.iter_mut().zip(next.chunks(8)) {
+                    let y = word(c, b);
+                    *x = c.select_word64(active, *x, y);
+                }
             }
-            ends.extend(step);
+            ends.extend(&bytes(&step)[..20]);
         }
+        c.assert_eq_word64(sum, target);
         let node = key.th(c, 1, 0, &number(0), &ends);
         signed = key.path(c, 2, leaf, node, take(&mut sig, height * 20));
     }

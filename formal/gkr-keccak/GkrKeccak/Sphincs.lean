@@ -23,6 +23,31 @@ theorem chain_complete (H : Nat → Node → Node) (d : Nat) (hd : d ≤ 15) (x 
     chainIter H d (15-d) (chainIter H 0 d x) = chainIter H 0 15 x := by
   simpa only [Nat.zero_add, Nat.add_sub_of_le hd] using chain_iter_compose H 0 d (15-d) x
 
+/-- The first `n` steps of the fixed circuit loop. Step `j` always computes
+the hash and keeps its input until `j` reaches the digit `d`. -/
+def condChain (H : Nat → Node → Node) (d : Nat) : Nat → Node → Node
+  | 0, x => x
+  | j+1, x =>
+    let prev := condChain H d j x
+    if d ≤ j then H j prev else prev
+
+/-- For any loop bound, including bounds that stop before the digit. -/
+theorem cond_chain_eq (H : Nat → Node → Node) (d n : Nat) (x : Node) :
+    condChain H d n x = chainIter H d (n-d) x := by
+  induction n with
+  | zero => rw [Nat.zero_sub]; rfl
+  | succ n ih =>
+    rw [condChain, ih]
+    by_cases h : d ≤ n
+    · rw [ite_eq_left h, Nat.succ_sub h, chainIter, Nat.add_sub_of_le h]
+    · have lt := Nat.lt_of_not_le h
+      rw [ite_eq_right h, Nat.sub_eq_zero_of_le (Nat.le_of_lt lt), Nat.sub_eq_zero_of_le lt]
+
+/-- The fixed 15-step loop computes the chain that starts at the digit. -/
+theorem cond_chain_eq_chain_iter (H : Nat → Node → Node) (d : Nat) (_hd : d ≤ 15) (x : Node) :
+    condChain H d 15 x = chainIter H d (15-d) x :=
+  cond_chain_eq H d 15 x
+
 def total : {n : Nat} → (Fin n → Nat) → Nat
   | 0, _ => 0
   | _+1, d => d 0 + total (fun i => d i.succ)
@@ -120,6 +145,16 @@ def forest (a : Address Node) (d : BitVec 256) (sig : Signature Node) : Node :=
 
 def ends (a : Address Node) (code : Code) (nodes : Chain → Node) : Chain → Node :=
   fun i => chainIter (H.chain a i) (code i) (15-code i) (nodes i)
+
+/-- Chain endpoints as the fixed circuit computes them, for any digits. -/
+def fixedEnds (a : Address Node) (code : Code) (nodes : Chain → Node) : Chain → Node :=
+  fun i => condChain (H.chain a i) (code i) 15 (nodes i)
+
+/-- The fixed circuit and the digit-specialized verifier agree on every
+endpoint, so the results below on `ends` apply to both. -/
+theorem fixed_ends_eq (a : Address Node) (code : Code) (valid : ∀ i, code i ≤ 15)
+    (nodes : Chain → Node) : fixedEnds H a code nodes = ends H a code nodes :=
+  funext fun i => cond_chain_eq_chain_iter (H.chain a i) (code i) (valid i) (nodes i)
 
 def layerRoot (a : Address Node) (code : Code) (nodes : Chain → Node)
     (path : Fin (height a.layer) → Node) :=
