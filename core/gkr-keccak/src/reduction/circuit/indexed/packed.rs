@@ -1,8 +1,8 @@
-//! First four address rounds. Each product reads at most seven bits per
+//! First four address rounds. Each product reads at most eight bits per
 //! index word. Up to sixteen consecutive words therefore fit in a u128
 //! after projection. Aggregate the equality weights of matching patterns
 //! before multiplying their affine factors.
-use super::{COLS, Channel, Duplex, E, Factors, GROUPS, Game, RANGES, Result, sum};
+use super::{COLS, Channel, Duplex, E, Factors, GROUPS, Game, Layout, Result, selector, sum};
 use crate::prover::kernels::{kernel, mul, xor};
 use alloc::vec::Vec;
 use core::array::from_fn;
@@ -10,35 +10,40 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 
 const LOW: usize = 4;
-const SAMPLES: usize = 8;
 
-fn interpolate(a: E, b: E) -> [E; SAMPLES] {
+fn interpolate<const SAMPLES: usize>(a: E, b: E) -> [E; SAMPLES] {
     let d = xor(a, b);
     let twice = crate::prover::kernels::double;
     let mut out = [a; SAMPLES];
     let jump = [d, xor(d, twice(d)), xor(d, twice(xor(d, twice(d))))];
-    for i in 1..SAMPLES - 1 {
+    const {
+        assert!(SAMPLES == 8 || SAMPLES == 9);
+    }
+    for i in 1..7 {
         out[i] = xor(
             if i == 1 { b } else { out[i - 1] },
             jump[(i + 1).trailing_zeros() as usize],
         );
     }
-    out[SAMPLES - 1] = xor(a, twice(twice(twice(d))));
+    out[7] = xor(a, twice(twice(twice(d))));
+    if SAMPLES == 9 {
+        out[8] = xor(out[7], d);
+    }
     out
 }
 
-fn group_range(j: usize) -> (usize, usize, usize) {
+fn group_range(layout: Layout, j: usize) -> (usize, usize, usize) {
     match j {
-        13 => (43, 45, 21),
-        14 => (49, 51, 22),
-        _ => (RANGES[j].0, RANGES[j].1, j),
+        13 => (layout.dst - 2, layout.dst, 21),
+        14 => (layout.kind - 2, layout.kind, 22),
+        _ => (layout.ranges()[j].0, layout.ranges()[j].1, j),
     }
 }
 
 impl Factors {
-    // Each group reads at most seven bits, so all products on Boolean
+    // Each group reads at most eight bits, so all products on Boolean
     // addresses can be tabulated once per proof.
-    pub(super) fn incidence_prefix(
+    pub(super) fn incidence_prefix<const D: usize>(
         &self,
         game: &mut Game<'_, impl Channel, impl Duplex>,
         words: &[u64],
@@ -49,8 +54,8 @@ impl Factors {
         }
         let tables: Vec<_> = (0..15)
             .map(|j| {
-                let (start, end, group) = group_range(j);
-                let shift = if start < 51 { start } else { start - 51 };
+                let (start, end, group) = group_range(self.layout, j);
+                let shift = self.layout.bit(start);
                 let table: Vec<_> = (0..1usize << (end - start))
                     .map(|x| {
                         self.affine[start..end]
@@ -68,13 +73,19 @@ impl Factors {
         let expand = |w: u64| {
             let mut row = [E::ZERO; GROUPS];
             for (group, shift, table) in &tables {
-                row[*group] = table[((w >> shift & 127) as usize) & (table.len() - 1)];
+                row[*group] = table[((w >> shift & 255) as usize) & (table.len() - 1)];
             }
             if w != 0 {
-                let i = (w >> 51).trailing_zeros() as usize;
-                row[13 + i.saturating_sub(4).min(6)] = self.coeff[i];
+                let flags = w >> self.layout.kind;
+                if self.layout.factored() {
+                    row[13 + flags.trailing_zeros() as usize] = E::ONE;
+                    row[16 + (flags >> 3).trailing_zeros() as usize] = E::ONE;
+                } else {
+                    let i = flags.trailing_zeros() as usize;
+                    row[13 + selector(i)] = self.coeff[i];
+                }
             }
-            row[20] = bytes[(w >> 39 & 255) as usize];
+            row[20] = bytes[(w >> self.layout.src & 255) as usize];
             row
         };
         // Read packed word pairs twice instead of allocating a full table of
@@ -86,12 +97,12 @@ impl Factors {
             .with_min_len(64)
             .map(|&[a, b]| {
                 if a | b == 0 {
-                    [E::ZERO; 11]
+                    [E::ZERO; D]
                 } else {
-                    sum::samples(&expand(a), &expand(b), super::incidence::<sum::Fast>)
+                    sum::samples(&expand(a), &expand(b), |v| self.incidence::<sum::Fast>(v))
                 }
             })
-            .reduce(|| [E::ZERO; 11], |a, b| from_fn(|j| xor(a[j], b[j])));
+            .reduce(|| [E::ZERO; D], |a, b| from_fn(|j| xor(a[j], b[j])));
         let coefficients = sum::coefficients(values, claim);
         let r = sum::advance(game, &mut claim, coefficients)?;
         let rows = pairs
@@ -125,8 +136,7 @@ impl Factors {
     }
     // Apply the linear selectors and byte functional before folding.
     fn linear_terms(&self, words: &[u64], scales: &[E; GROUPS]) -> Vec<E> {
-        let flags: [E; 12] =
-            from_fn(|i| mul(self.coeff[i], scales[13 + i.saturating_sub(4).min(6)]));
+        let flags: [E; 12] = from_fn(|i| mul(self.coeff[i], scales[13 + selector(i)]));
         let bytes = self.bytes(scales[20]);
         words
             .par_iter()
@@ -134,16 +144,23 @@ impl Factors {
                 if w == 0 {
                     E::ZERO
                 } else {
-                    xor(
-                        flags[(w >> 51).trailing_zeros() as usize],
-                        bytes[(w >> 39 & 255) as usize],
-                    )
+                    let bits = w >> self.layout.kind;
+                    let i = bits.trailing_zeros() as usize;
+                    let value = if self.layout.factored() {
+                        xor(
+                            scales[13 + i],
+                            scales[16 + (bits >> 3).trailing_zeros() as usize],
+                        )
+                    } else {
+                        flags[i]
+                    };
+                    xor(value, bytes[(w >> self.layout.src & 255) as usize])
                 }
             })
             .collect()
     }
 
-    fn grouped(
+    fn grouped<const SAMPLES: usize>(
         &self,
         words: &[u64],
         low: &[E],
@@ -151,7 +168,7 @@ impl Factors {
         start: usize,
         end: usize,
     ) -> [E; SAMPLES] {
-        let shift = if start < 51 { start } else { start - 51 };
+        let shift = self.layout.bit(start);
         let mask = (1 << (end - start)) - 1;
         let mut groups = HashMap::<u128, E>::new();
         for (chunk, &weight) in words.chunks_exact(2 * low.len()).zip(high) {
@@ -175,7 +192,10 @@ impl Factors {
                     })
                 };
                 let at = |offset| xor(a, mul(xor(a, b), eval(offset)));
-                for (v, t) in term.iter_mut().zip(interpolate(at(0), at(low.len()))) {
+                for (v, t) in term
+                    .iter_mut()
+                    .zip(interpolate::<SAMPLES>(at(0), at(low.len())))
+                {
                     *v = mul(*v, t);
                 }
             }
@@ -186,7 +206,7 @@ impl Factors {
         sums
     }
 
-    pub(super) fn prefix(
+    pub(super) fn prefix<const SAMPLES: usize>(
         &self,
         game: &mut Game<'_, impl Channel, impl Duplex>,
         words: &[u64],
@@ -206,8 +226,8 @@ impl Factors {
             let mut values = (0..15usize)
                 .into_par_iter()
                 .map(|j| {
-                    let (start, end, group) = group_range(j);
-                    self.grouped(words, &low, &high, start, end)
+                    let (start, end, group) = group_range(self.layout, j);
+                    self.grouped::<SAMPLES>(words, &low, &high, start, end)
                         .map(|v| mul(v, scales[group]))
                 })
                 .reduce(|| [E::ZERO; SAMPLES], |a, b| from_fn(|j| xor(a[j], b[j])));
@@ -225,8 +245,8 @@ impl Factors {
                     })
                 })
                 .reduce(|| [E::ZERO; 2], |a, b| from_fn(|j| xor(a[j], b[j])));
-            let selector = interpolate(xor(E::ONE, r[i]), r[i]);
-            let add = interpolate(left, right);
+            let selector = interpolate::<SAMPLES>(xor(E::ONE, r[i]), r[i]);
+            let add = interpolate::<SAMPLES>(left, right);
             for j in 0..SAMPLES {
                 values[j] = mul(mul(prefix, selector[j]), xor(values[j], add[j]));
             }

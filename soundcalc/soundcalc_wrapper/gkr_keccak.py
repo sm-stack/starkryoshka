@@ -73,7 +73,7 @@ def compose(rate, depth=32, profile=track2.N25):
 
 def blueprint_dimensions(batch):
     """Return (GKR variables, word variables, masked commitment variables)."""
-    if batch not in (64, 128, 256, 512, 1024, 2048, 4096):
+    if not 64 <= batch <= 32768 or batch & (batch - 1):
         raise ValueError("unsupported batch")
     b = batch.bit_length() - 1
     w = b + (6 if batch < 256 else 5)
@@ -119,6 +119,7 @@ def indexed_terms(batch, index_n):
     if not 16 <= index_n <= 26:
         raise ValueError("unsupported public table")
     terms = blueprint_terms(batch)
+    factored = batch > 4096
     # A paired selector can emit both a delta and a selection equation.
     # At most 12 such pairs fit per physical row. The exponent cursor
     # advances even for the pins that use their own dense numbering.
@@ -130,11 +131,12 @@ def indexed_terms(batch, index_n):
         "zero slot selector": batch.bit_length() - 1,
         "endpoint lane powers": 79 - 1,
         "literal batching": 1,
-        # Three slot/lane factors, three exponent factors, the flag
-        # and at most four source/destination factors.
-        "incidence sumcheck": 11 * index_n,
+        # Three slot/lane and three exponent factors, one or two
+        # selector bits, and at most four source/destination factors.
+        "incidence sumcheck": (12 if factored else 11) * index_n,
         "factor powers": 23 - 1,
-        "address sumcheck": (7 + 1) * index_n,
+        # Widest address group times the equality kernel.
+        "address sumcheck": (9 if factored else 8) * index_n,
         "index ring switch": 2,
         "index ring sumcheck": 2 * index_n,
     })

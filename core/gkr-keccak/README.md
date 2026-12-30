@@ -77,7 +77,7 @@ circuit.verify(&public, &proof).unwrap();
   This gives exactly 920 permutations but exposes the digits and requires
   a different key for a different schedule. Use only where that disclosure
   is acceptable. The tiny parameters are for tests only.
-* Compilation picks the smallest power-of-two batch from 64 to 4096.
+* Compilation picks the smallest power-of-two batch from 64 to 32,768.
   The default layout gives each permutation, group of six word selections
   or checked 64-bit add one row. Before doubling the batch, the compiler
   tries pairing selections that use the same selector. This fits up to
@@ -159,11 +159,12 @@ Raw rows form a prefix so the first χ sumcheck restricts the extra
 lanes to that prefix. An independent scalar batches the output claim
 into the wiring sumcheck, sharing the six bit coordinates.
 
-The 32 masked endpoints occupy M[1968..2000], followed by 47 products
-(32 squares, 12 mux terms and three carry terms). Together with the 120 χ
-products these fit below dummy row 255. For B > 64, the product sumcheck
-mask coefficients begin at 2048. One ring switch and one masked opening
-serve the whole program.
+The 32 masked endpoints start at M[1968] through B = 4096 and at M[2560]
+for larger batches. The next 47 entries hold 32 squares, 12 mux terms
+and three carry terms. Together with the 120 χ products these fit below
+dummy row 255. For B > 64 the product sumcheck masks start 80 entries
+after the endpoints begin. One ring switch and one masked opening serve
+the whole program.
 
 | B | W words | W share of data | n | K rank required of Z |
 |---:|---:|---:|---:|---:|
@@ -174,6 +175,9 @@ serve the whole program.
 | 1024 | 32768 | 1/2 | 18 | 90 |
 | 2048 | 65536 | 1/2 | 19 | 96 |
 | 4096 | 131072 | 1/2 | 20 | 102 |
+| 8192 | 262144 | 1/2 | 21 | 108 |
+| 16384 | 524288 | 1/2 | 22 | 114 |
+| 32768 | 1048576 | 1/2 | 23 | 120 |
 
 From B = 256, lanes 30 and 31 are reserved random words. Each parity
 has B free positions per slice. The even positions must span 192 bits.
@@ -188,7 +192,7 @@ checks. The transcript reconstruction tests cover the original size.
 
 `soundcalc_wrapper.gkr_keccak.blueprint` models both N25 and N26.
 The minimum conditional interactive bound across the three suites and
-seven layouts exceeds 129.05 bits. The standalone proofs include the
+ten layouts exceeds 129.05 bits. The standalone proofs include the
 arithmetic and opening only.
 
 ### Indexed Blueprint verification
@@ -211,8 +215,12 @@ The indexed duplex uses tag `0x4c45_414e_0000_0008`, the rate header,
 five key words, (public length, n, index log), public words and a fresh
 masked root. Reuse only the public index. It contains one K word per
 sparse term, padded with zeroes. Each term encodes an exponent or output
-address, physical slot, lane, source and destination offsets, and a
-one-hot operation selector. The prover caches its commitment tree.
+address, physical slot, lane, source and destination offsets, and an
+operation selector. Through B = 4096 the original 20/12/7/6/6/12-bit
+encoding is unchanged. Larger batches use 21/15/7/6/6/7 bits. The last
+seven bits select one of three groups and one of four kinds per group.
+Preprocessing rejects exponents that exceed the field width or indexes
+with more than 2²⁶ terms. The prover caches the commitment tree.
 Challenge powers are evaluated after the root is fixed.
 
 1. Evaluate the literal contribution before drawing the wiring point.
@@ -226,9 +234,10 @@ Challenge powers are evaluated after the root is fixed.
    The zero-slot selector puts literal and ordinary terms on the same
    denominator-free footing. Its vanishing costs log2(B) / |E|.
 3. Sum the remaining incidence terms over the public index. The first
-   sumcheck has individual degree at most 11. Bind its 23 endpoint
-   factors by a fresh power series. A second sumcheck multiplies up to
-   seven affine bit factors and an equality kernel, giving degree eight.
+   sumcheck has individual degree 11 through B = 4096 and 12 with the
+   factored selector. Bind its 23 endpoint factors by a fresh power
+   series. A second sumcheck multiplies up to seven or eight affine
+   bit factors by an equality kernel, giving degree 8 or 9 respectively.
    All 64 bit columns now share a point. The Moore ring switch and a
    quadratic sumcheck yield one public evaluation claim.
 4. Open both tables together. The common dimension is
@@ -315,6 +324,15 @@ challenges, the algebraic degrees and one N25 wrapper under the existing BCHKS25
 |---|---:|---:|---:|
 | Rate16 | 399,269 | 101 | 129.079313911 |
 | Rate4 | 445,517 | 108 | 129.092159461 |
+
+The release test `large_indexed_blueprints_n25` also checks fixed columns
+across two inputs to a hash chain with a full first block. These counts
+depend on the index and public input sizes.
+
+| B | Index log | n | Rate16 rows | Rate4 rows |
+|---:|---:|---:|---:|---:|
+| 8192 | 17 | 21 | 419,777 | 469,786 |
+| 16384 | 18 | 22 | 436,830 | 487,935 |
 
 ### Historical depth-32 Blueprint benchmarks (v1)
 

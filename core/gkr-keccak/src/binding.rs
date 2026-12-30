@@ -6,8 +6,23 @@ use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim, PcsError};
 
 pub(crate) const SIZE: usize = 2048;
 const PRODUCT_ROUNDS: usize = 8;
-const INDEXED_MASKS: usize = SIZE + 32;
-const _: () = assert!(SIZE + 3 * PRODUCT_ROUNDS <= INDEXED_MASKS);
+const SIZE_LARGE: usize = 2640;
+const fn active_masks(log_batch: usize) -> usize {
+    (product_offset(log_batch) + 3 * PRODUCT_ROUNDS).next_multiple_of(32)
+}
+const _: () = {
+    // First large batch uses the half-share layout, with 4B words per limb.
+    assert!(active_masks(crate::MAX_LOG_BATCH) <= 4 * (2 << crate::STANDARD_LOG_BATCH));
+    assert!(active_masks(crate::MAX_LOG_BATCH) <= 1 << 12);
+};
+
+pub(crate) const fn product_offset(log_batch: usize) -> usize {
+    if log_batch > crate::STANDARD_LOG_BATCH {
+        SIZE_LARGE
+    } else {
+        SIZE
+    }
+}
 /// Map a physical block to a witness piece (0..4), limb (4..7) or padding.
 #[cfg(feature = "prover")]
 pub(super) fn block_index(half: bool, q: usize) -> usize {
@@ -229,10 +244,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         #[cfg(feature = "prover")]
         let stride = 2 << selectors;
         let size = 1 << (p.len() - if half { 3 } else { 1 });
-        // Indexed mask positions end at 2048 + 8*3. Higher coordinates
-        // have zero weight, regardless of the physical commitment length.
+        // Round the active prefix to whole 32-word equality-kernel chunks.
+        // The first cubic sumcheck has log_batch + 9 rounds.
         let active = if self.ledger.indexed {
-            size.min(INDEXED_MASKS)
+            size.min(active_masks(self.ledger.first_rounds - 9))
         } else {
             size
         };

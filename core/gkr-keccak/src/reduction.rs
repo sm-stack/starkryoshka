@@ -938,7 +938,7 @@ fn shared<H: HashSuite, C: Channel>(
     let (point, value) = game.combine(&[output, input, wiring])?;
     // Large circuits keep the last product masks above the endpoint block.
     if n > 12 {
-        game.ledger.offset = crate::binding::SIZE;
+        game.ledger.offset = crate::binding::product_offset(n - 6);
     }
     game.products(triples)?;
     game.bind::<H>(root, &point, &value)

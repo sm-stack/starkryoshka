@@ -60,7 +60,7 @@ impl Blueprint {
         {
             return Err(BuildError::Invalid);
         }
-        for log in 6..=12 {
+        for log in 6..=crate::MAX_LOG_BATCH {
             // Preserve the existing key and placement whenever they fit.
             if let Ok(mut bp) = Self::layout(&ops, count, 1 << log, false)
                 .or_else(|_| Self::layout(&ops, count, 1 << log, true))

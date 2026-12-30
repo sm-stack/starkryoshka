@@ -1,5 +1,5 @@
 //! Each nonzero term is a single K word. Zero words are inactive.
-use super::{Blueprint, BlueprintVk, HashSuite, Result, SuccinctProof, check};
+use super::{Blueprint, BlueprintVk, HashSuite, Layout, Result, SuccinctProof, check};
 use crate::{
     Proof,
     blueprint::{Constraint as C, Inputs},
@@ -65,7 +65,7 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
             seed,
             || {},
             32,
-            super::super::circuit_triples(),
+            super::super::circuit_triples(self.vk.log_batch),
             Some(self.vk.committed_n()),
         )
         .map_err(Error::Protocol)?;
@@ -74,6 +74,13 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
             .vk
             .reduce(public, root, &mut writer, Some(self.program), &self.words)
             .map_err(Error::Protocol)?;
+        let config =
+            starkryoshka_leanpcs::schedule::<H>(masked.point.len()).map_err(Error::Protocol)?;
+        check(
+            config.folds.first() == Some(&6) && config.fold_grind.first() == Some(&0),
+            PcsError::WhirShape,
+        )
+        .map_err(Error::Protocol)?;
         let (opening, view) =
             open_batched(committed, &self.index, [&masked, &index]).map_err(Error::Protocol)?;
         check(
@@ -105,7 +112,7 @@ fn embed(words: &[u64], n: usize) -> Vec<u64> {
 }
 
 // LSB first: exponent (or output address), slot, lane, source bit,
-// destination bit, one-hot projection selector. See Factors::new.
+// destination bit, projection selector. See Factors::new.
 #[repr(u8)]
 enum Kind {
     Word,
@@ -125,21 +132,48 @@ use Kind::{
     Byte, Extract, Last, Literal, Output, Pair, Public, Shift, Single, Swapped, Word, Zero,
 };
 
-fn entry(k: usize, slot: usize, lane: usize, src: usize, dst: usize, kind: Kind) -> Result<u64> {
-    if !(k < 1 << 20 && slot < 4096 && lane < 128 && src < 64 && dst < 64) {
-        return Err(PcsError::ArithmeticOverflow);
+impl Layout {
+    fn entry(
+        self,
+        k: usize,
+        slot: usize,
+        lane: usize,
+        src: usize,
+        dst: usize,
+        kind: Kind,
+    ) -> Result<u64> {
+        if !(k < 1 << self.slot
+            && slot < 1 << self.slot_bits()
+            && lane < 128
+            && src < 64
+            && dst < 64)
+        {
+            return Err(PcsError::ArithmeticOverflow);
+        }
+        let i = kind as usize;
+        let flags: u64 = if self.factored() {
+            (1 << (i / 4)) | (1 << (3 + i % 4))
+        } else {
+            1 << i
+        };
+        Ok(k as u64
+            | (slot as u64) << self.slot
+            | (lane as u64) << self.lane
+            | (src as u64) << self.src
+            | (dst as u64) << self.dst
+            | flags << self.kind)
     }
-    Ok((k | slot << 20 | lane << 32 | src << 39 | dst << 45) as u64 | 1 << (51 + kind as u8))
 }
 
 fn encode(bp: &Blueprint) -> Result<Vec<u64>> {
+    let layout = Layout::new(bp.variables() - 6);
     let mut entries = Vec::new();
     let mut exponent = bp.width() * bp.batch_size();
     for c in &bp.constraints {
         let k = exponent;
         exponent += 1;
         let mut linear = |i: usize| {
-            entries.push(entry(k, i / 32, i % 32, 0, 0, Word)?);
+            entries.push(layout.entry(k, i / 32, i % 32, 0, 0, Word)?);
             Ok(())
         };
         match *c {
@@ -155,27 +189,27 @@ fn encode(bp: &Blueprint) -> Result<Vec<u64>> {
                 // destination bits. Compress adjacent aligned byte moves.
                 for (d, b) in bits.to_le_bytes().into_iter().map(usize::from).enumerate() {
                     if b != 0 {
-                        entries.push(entry(k, 0, 0, b & 63, 8 * d + (b >> 6), Literal)?);
+                        entries.push(layout.entry(k, 0, 0, b & 63, 8 * d + (b >> 6), Literal)?);
                     }
                 }
                 if let C::Pack(_, parts, _) = c {
-                    projections(&mut entries, k, parts)?;
+                    projections(layout, &mut entries, k, parts)?;
                 }
             }
             C::Extract(i, j, s) => {
                 linear(i)?;
-                entries.push(entry(k, j / 32, j % 32, s, 0, Extract)?);
+                entries.push(layout.entry(k, j / 32, j % 32, s, 0, Extract)?);
             }
-            C::PublicPin(i, j) => entries.push(entry(j, i / 32, i % 32, 0, 0, Public)?),
+            C::PublicPin(i, j) => entries.push(layout.entry(j, i / 32, i % 32, 0, 0, Public)?),
             C::Broadcast(i) => {
                 linear(i)?;
-                entries.push(entry(k, i / 32, i % 32, 0, 0, Zero)?);
+                entries.push(layout.entry(k, i / 32, i % 32, 0, 0, Zero)?);
             }
             C::Select(delta, a, out) => {
                 linear(a)?;
                 linear(out)?;
                 let lane = delta % 32;
-                entries.push(entry(
+                entries.push(layout.entry(
                     k,
                     delta / 32,
                     64 + 2 * (lane / 4) + lane % 4 - 1,
@@ -188,7 +222,7 @@ fn encode(bp: &Blueprint) -> Result<Vec<u64>> {
                 linear(i + 1)?;
                 linear(i + 3)?;
                 for lane in 0..2 {
-                    entries.push(entry(k, i / 32, 64 + (i % 32) / 2 + lane, 0, 0, Word)?);
+                    entries.push(layout.entry(k, i / 32, 64 + (i % 32) / 2 + lane, 0, 0, Word)?);
                 }
             }
             C::Add64(i) => {
@@ -196,18 +230,18 @@ fn encode(bp: &Blueprint) -> Result<Vec<u64>> {
                     linear(j)?;
                 }
                 for lane in [4, 76, 77, 78] {
-                    entries.push(entry(k + 1, i / 32, lane, 0, 0, Word)?);
+                    entries.push(layout.entry(k + 1, i / 32, lane, 0, 0, Word)?);
                 }
-                entries.push(entry(k + 2, i / 32, 3, 0, 0, Word)?);
-                entries.push(entry(k + 2, i / 32, 4, 0, 0, Shift)?);
-                entries.push(entry(k + 3, i / 32, 4, 0, 0, Last)?);
+                entries.push(layout.entry(k + 2, i / 32, 3, 0, 0, Word)?);
+                entries.push(layout.entry(k + 2, i / 32, 4, 0, 0, Shift)?);
+                entries.push(layout.entry(k + 3, i / 32, 4, 0, 0, Last)?);
                 exponent += 3;
             }
         }
     }
     for (j, &i) in bp.extra.iter().enumerate() {
-        entries.push(entry(
-            (j / 21) | ((4 + j % 21) << 12),
+        entries.push(layout.entry(
+            (j / 21) | ((4 + j % 21) << layout.slot_bits()),
             i / 32,
             i % 32,
             0,
@@ -216,7 +250,7 @@ fn encode(bp: &Blueprint) -> Result<Vec<u64>> {
         )?);
     }
     check(
-        exponent <= 1 << 20 && entries.len() <= 1 << 26,
+        exponent <= 1 << layout.slot && entries.len() <= 1 << 26,
         PcsError::CommittedSize,
     )?;
     entries.resize(entries.len().max(1 << 16).next_power_of_two(), 0);
@@ -237,7 +271,12 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
     }
 }
 
-fn projections(entries: &mut Vec<u64>, k: usize, parts: &[[usize; 4]]) -> Result<()> {
+fn projections(
+    layout: Layout,
+    entries: &mut Vec<u64>,
+    k: usize,
+    parts: &[[usize; 4]],
+) -> Result<()> {
     let mut it = parts.iter().peekable();
     while let Some(&[j, src, dst, len]) = it.next() {
         if len == 8
@@ -246,14 +285,14 @@ fn projections(entries: &mut Vec<u64>, k: usize, parts: &[[usize; 4]]) -> Result
             && it.next_if_eq(&&[j, src ^ 8, dst + 8, 8]).is_some()
         {
             let kind = if src & 8 == 0 { Pair } else { Swapped };
-            entries.push(entry(k, j / 32, j % 32, src, dst, kind)?);
+            entries.push(layout.entry(k, j / 32, j % 32, src, dst, kind)?);
             continue;
         }
         let mut offset = 0;
         while offset < len {
             let (s, d) = (src + offset, dst + offset);
             let byte = (s | d).is_multiple_of(8) && len - offset >= 8;
-            entries.push(entry(
+            entries.push(layout.entry(
                 k,
                 j / 32,
                 j % 32,
@@ -269,18 +308,25 @@ fn projections(entries: &mut Vec<u64>, k: usize, parts: &[[usize; 4]]) -> Result
 
 #[test]
 fn entry_rejects_overlapping_fields() {
-    for [k, slot, lane, src, dst] in [
-        [1 << 20, 0, 0, 0, 0],
-        [0, 4096, 0, 0, 0],
-        [0, 0, 128, 0, 0],
-        [0, 0, 0, 64, 0],
-        [0, 0, 0, 0, 64],
-    ] {
-        assert_eq!(
-            entry(k, slot, lane, src, dst, Word),
-            Err(PcsError::ArithmeticOverflow)
-        );
+    for log in [12, 15] {
+        let layout = Layout::new(log);
+        for [k, slot, lane, src, dst] in [
+            [1 << layout.slot, 0, 0, 0, 0],
+            [0, 1 << layout.slot_bits(), 0, 0, 0],
+            [0, 0, 128, 0, 0],
+            [0, 0, 0, 64, 0],
+            [0, 0, 0, 0, 64],
+        ] {
+            assert_eq!(
+                layout.entry(k, slot, lane, src, dst, Word),
+                Err(PcsError::ArithmeticOverflow)
+            );
+        }
     }
+    assert_eq!(
+        Layout::new(15).entry((1 << 21) - 1, 32767, 127, 63, 63, Swapped),
+        Ok(((1 << 55) - 1) | (1 << 57) | (1 << 61))
+    );
 }
 
 #[test]

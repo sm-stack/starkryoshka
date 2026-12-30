@@ -471,7 +471,7 @@ fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Re
 #[test]
 fn ring_switch_hides_both_parity_slices() {
     let mut rng = ChaCha12Rng::from_seed([39; 32]);
-    for batch in [64, 256, 1024, 2048, 4096] {
+    for batch in [64, 256, 1024, 2048, 4096, 8192, 16384, 32768] {
         let log = crate::packed_len(batch).ilog2() as usize;
         let free = batch * if batch >= 256 { 30 } else { 32 };
         let mut point: Vec<_> = (0..log).map(|_| random(&mut rng)).collect();
@@ -583,54 +583,73 @@ fn paired_view_leaks_only_the_original_claim() {
     // Fix the public table, gamma, eta, the queries and the six coins.
     // Subtract the known public contribution. The remaining view is a
     // K-linear map of the pads and the entire private quadrant (W, M, Z).
-    let mut rng = ChaCha12Rng::from_seed([28; 32]);
-    let mut p: [E; 11] = from_fn(|_| random(&mut rng));
-    p[4] = E::ONE;
-    p[5] = E::ZERO;
-    let coins: [E; 6] = from_fn(|_| random(&mut rng));
-    let eta = random(&mut rng);
-    let mut basis = vec![0; 32 * 32];
-    for i in 0..32 {
-        basis[33 * i] = 1;
+    const N: usize = 10;
+    const FREE: usize = 1 << (N - 7);
+    const ROWS: usize = 2 * FREE;
+    let mut basis = vec![0; ROWS * ROWS];
+    for i in 0..ROWS {
+        basis[(ROWS + 1) * i] = 1;
     }
-    encode_rows(&mut basis, 32, 5, 1);
-    for two in [false, true] {
-        let mut q: [E; 11] = from_fn(|_| random(&mut rng));
-        q[4] = E::ZERO;
-        if !two {
-            q[5] = E::ZERO;
+    encode_rows(&mut basis, ROWS, N - 6, 1);
+    let boundary = [1, 11, 5, 8, 3];
+    let repeated = [1, 11, 5, 8, 1];
+    let full = [1, 11, 5, 8, 3, 14, 6, 9];
+    assert_eq!(boundary.len() + 3, FREE);
+    assert_eq!(full.len(), FREE);
+    for seed in [28, 53, 91] {
+        let mut rng = ChaCha12Rng::from_seed([seed; 32]);
+        let mut p: [E; N] = from_fn(|_| random(&mut rng));
+        p[N - 7] = E::ONE;
+        p[N - 6] = E::ZERO;
+        let coins: [E; 6] = from_fn(|_| random(&mut rng));
+        let eta = random(&mut rng);
+        for two in [false, true] {
+            let mut q: [E; N] = from_fn(|_| random(&mut rng));
+            q[N - 7] = E::ZERO;
+            if !two {
+                q[N - 6] = E::ZERO;
+            }
+            let [a, b] = [p, q].map(|x| eq_kernel(&x[..N - 6]));
+            let [u, v] = [p, q].map(|x| eq_kernel(&x[N - 6..]));
+            for positions in [&boundary[..], &repeated, &full] {
+                let queries: Vec<_> = positions.iter().map(|pos| ROWS + pos).collect();
+                let admitted = queries.len() + 3 <= FREE;
+                assert_eq!(super::prover::pad_rank(&q[..N - 7], &queries), admitted);
+                let prefix = 64 * queries.len();
+                let column = |k: usize| {
+                    let (l, i) = (k / ROWS, k % ROWS);
+                    let left = lane_column(l, &p[N - 6..], &coins);
+                    let right = lane_column(l, &q[N - 6..], &coins);
+                    let mut view = vec![K::ZERO; prefix + ROWS * 3];
+                    for (j, &pos) in positions.iter().enumerate() {
+                        view[j * 64 + l] = K(basis[ROWS * pos + i]);
+                    }
+                    view[prefix + 3 * i..][..3].copy_from_slice(&left[12].limbs().map(K));
+                    let cross = v[l] * b[i];
+                    if k / FREE % 4 == 1 {
+                        assert_eq!(cross, E::ZERO);
+                    }
+                    view.extend(
+                        (0..12)
+                            .map(|j| left[j] * a[i] + eta * right[j] * b[i])
+                            .chain([u[l] * a[i], cross])
+                            .flat_map(|x| x.limbs().map(K)),
+                    );
+                    view
+                };
+                let pads = rank((0..1 << N).filter(|k| k / FREE % 4 != 1).map(column));
+                let extra = rank((0..1 << N).map(column)) - pads;
+                if admitted {
+                    assert_eq!(extra, 3);
+                } else {
+                    // Negative control: no free rows remain for corrections.
+                    assert!(extra > 3);
+                }
+            }
         }
-        assert!(super::prover::pad_rank(&q[..4], &[35, 51]));
-        let [a, b] = [p, q].map(|x| eq_kernel(&x[..5]));
-        let [u, v] = [p, q].map(|x| eq_kernel(&x[5..]));
-        let column = |k: usize| {
-            let (l, i) = (k / 32, k % 32);
-            let left = lane_column(l, &p[5..], &coins);
-            let right = lane_column(l, &q[5..], &coins);
-            let mut view = vec![K::ZERO; 128 + 32 * 3];
-            for (j, pos) in [3, 19].into_iter().enumerate() {
-                view[j * 64 + l] = K(basis[32 * pos + i]);
-            }
-            view[128 + 3 * i..131 + 3 * i].copy_from_slice(&left[12].limbs().map(K));
-            let cross = v[l] * b[i];
-            if k / 16 % 4 == 1 {
-                assert_eq!(cross, E::ZERO);
-            }
-            view.extend(
-                (0..12)
-                    .map(|j| left[j] * a[i] + eta * right[j] * b[i])
-                    .chain([u[l] * a[i], cross])
-                    .flat_map(|x| x.limbs().map(K)),
-            );
-            view
-        };
-        // The simulator can fit the full transcript for every data change
-        // in the kernel of the original E claim (three K coordinates).
-        let pads = rank((0..2048).filter(|k| k / 16 % 4 != 1).map(column));
-        assert_eq!(rank((0..2048).map(column)) - pads, 3);
     }
     assert!(!super::prover::pad_rank(&[E::ZERO; 4], &[35, 51]));
-    assert!(!super::prover::pad_rank(&p[..4], &[0; 14]));
+    assert!(!super::prover::pad_rank(&[E::ONE; 4], &[0; 14]));
 }
 
 #[test]

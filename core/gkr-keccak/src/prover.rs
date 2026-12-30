@@ -6,7 +6,7 @@ use alloc::{vec, vec::Vec};
 /// Unpadded permutation state in x + 5y order.
 pub type State = [u64; 25];
 
-/// A power-of-two batch with 4 to 4096 independent instances.
+/// A power-of-two batch with 4 to 32,768 independent instances.
 pub struct KeccakBatch {
     pub(crate) states: Vec<Vec<State>>,
     pub(crate) intermediates: Vec<Vec<State>>,
@@ -16,7 +16,9 @@ impl KeccakBatch {
     /// Trace arbitrary Keccak-f inputs. Reject unsupported batch sizes.
     #[must_use]
     pub fn trace(inputs: Vec<State>) -> Option<Self> {
-        if !(4..=4096).contains(&inputs.len()) || !inputs.len().is_power_of_two() {
+        if !(4..=1 << crate::MAX_LOG_BATCH).contains(&inputs.len())
+            || !inputs.len().is_power_of_two()
+        {
             return None;
         }
         let mut states = vec![inputs];
@@ -153,7 +155,7 @@ pub(crate) fn build_blueprint<H: HashSuite>(
         seed,
         || {},
         32,
-        super::reduction::circuit_triples(),
+        super::reduction::circuit_triples(bp.variables() - 6),
         |root, writer| super::reduction::reduce_blueprint::<H>(bp, public, root, writer),
     )
 }

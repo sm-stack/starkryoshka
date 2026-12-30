@@ -1,8 +1,8 @@
 //! The static incidence table is public. Its two sumchecks operate only on
 //! addresses, selectors and transcript challenges. No wire values enter them.
 use super::{
-    Blueprint, Channel, Claim, Duplex, E, ENDPOINT, Game, HashSuite, PcsClaim, Result, WIDTH,
-    check, dot, eq_kernel, finish, powers, sample, shared, wire_sum,
+    Blueprint, Channel, Claim, Duplex, E, Game, HashSuite, PcsClaim, Result, WIDTH, check, dot,
+    endpoint_offset, eq_kernel, finish, powers, sample, shared, wire_sum,
 };
 use crate::{
     Proof,
@@ -79,7 +79,7 @@ impl<H: HashSuite> BlueprintVk<H> {
         index_n: usize,
     ) -> Result<Self> {
         check(
-            (64..=4096).contains(&batch)
+            (64..=1 << crate::MAX_LOG_BATCH).contains(&batch)
                 && batch.is_power_of_two()
                 && extra <= batch
                 && public <= 32 * batch
@@ -156,7 +156,7 @@ impl<H: HashSuite> BlueprintVk<H> {
                 index = Some(claim);
                 Ok(w)
             },
-            &super::circuit_triples(),
+            &super::circuit_triples(self.log_batch),
         )?;
         let mut index = index.ok_or(PcsError::UncommittedColumn)?;
         let mut masked = masked;
@@ -212,7 +212,7 @@ impl<H: HashSuite> BlueprintVk<H> {
         }
         z.extend((0..64).map(|i| E::from(K(1 << i))));
         let (point, end, row) = wire_sum(game, target, self.log_batch + 6, &weights, &z)?;
-        let v = game.masked::<32>(ENDPOINT, &row)?;
+        let v = game.masked::<32>(endpoint_offset(self.log_batch), &row)?;
         let coefficients = from_fn(|i| row[32 + i]);
         // The ideal transcript has no witness rows. Reproduce the public
         // endpoint directly from the layout and sampled point.
@@ -273,7 +273,11 @@ impl<H: HashSuite> BlueprintVk<H> {
                 byte * (point[3] + z_point[3]),
             ],
         );
-        let index = params.prove::<H>(game, words, self.index_n, claim, self.root)?;
+        let index = if params.layout.factored() {
+            params.prove::<H, 12, 9>(game, words, self.index_n, claim, self.root)?
+        } else {
+            params.prove::<H, 11, 8>(game, words, self.index_n, claim, self.root)?
+        };
         Ok((finish(game, width, point, end, &v, &w), index))
     }
 }
@@ -286,71 +290,130 @@ fn extend_point(point: &mut Vec<E>, n: usize) {
     point.splice(n - 7..n - 7, core::iter::repeat_n(E::ZERO, selectors));
 }
 
-// Products of at most seven affine functions of address bits. The first
-// sumcheck uses the MLE of each product. The second reduces all those MLEs
-// to one common evaluation of the bit columns of the index.
+// Field starts in the public word. The extra output address reuses the
+// exponent bits, with its five lane bits just above the batch address.
+#[derive(Clone, Copy)]
+struct Layout {
+    slot: usize,
+    lane: usize,
+    src: usize,
+    dst: usize,
+    kind: usize,
+}
+impl Layout {
+    const fn new(log_batch: usize) -> Self {
+        let (slot, lane) = if log_batch > crate::STANDARD_LOG_BATCH {
+            (21, 36)
+        } else {
+            (20, 32)
+        };
+        Self {
+            slot,
+            lane,
+            src: lane + 7,
+            dst: lane + 13,
+            kind: lane + 19,
+        }
+    }
+
+    fn factored(self) -> bool {
+        self.slot == 21
+    }
+
+    fn slot_bits(self) -> usize {
+        self.lane - self.slot
+    }
+
+    // Affine products for alpha, slot/lane, source, destination and
+    // output address. The widest group grows from seven to eight bits.
+    fn ranges(self) -> [(usize, usize); 13] {
+        let mid = self.slot + self.slot_bits().div_ceil(2);
+        let output = self.kind + self.slot_bits();
+        [
+            (0, 7),
+            (7, 14),
+            (14, self.slot),
+            (self.slot, mid),
+            (mid, self.lane),
+            (self.lane, self.src),
+            (self.src, self.src + 3),
+            (self.src + 3, self.dst),
+            (self.dst, self.dst + 3),
+            (self.dst + 3, self.kind),
+            (self.kind, self.kind + mid - self.slot),
+            (self.kind + mid - self.slot, output),
+            (output, output + 5),
+        ]
+    }
+
+    fn bit(self, i: usize) -> usize {
+        if i < self.kind { i } else { i - self.kind }
+    }
+}
 const GROUPS: usize = 23;
-const RANGES: [(usize, usize); 13] = [
-    (0, 7),
-    (7, 14),
-    (14, 20), // alpha
-    (20, 26),
-    (26, 32),
-    (32, 39), // slot and lane
-    (39, 42),
-    (42, 45),
-    (45, 48),
-    (48, 51), // low/high source and destination
-    (51, 57),
-    (57, 63),
-    (63, 68), // extra output address
-];
-const COLS: usize = 77; // 68 factors, seven projection selectors, byte value and equality
+const AFFINE: usize = 55 + 15 + 5;
+const COLS: usize = AFFINE + 7 + 2; // selectors, byte value and equality
 struct Factors {
-    affine: [(E, E); 68],
+    layout: Layout,
+    affine: [(E, E); AFFINE],
     coeff: [E; 12],
     byte: [E; 8],
 }
-fn incidence<A: Gate>(v: &[E; GROUPS]) -> E {
-    let m = A::mul;
-    let a = A::add;
-    let alpha = m(m(v[0], v[1]), v[2]);
-    let slot = m(m(v[3], v[4]), v[5]);
-    let src = || m(v[6], v[7]);
-    let word = a(v[13], A::selected(v[14], src));
-    let patch = a(
-        A::selected(v[15], || m(src(), m(v[8], v[9]))),
-        A::selected(v[16], || m(v[7], v[9])),
-    );
-    let pair = A::selected(v[19], || m(v[21], v[22]));
-    let literal = A::selected(v[17], || m(v[9], v[20]));
-    let value = a(a(word, patch), a(pair, literal));
-    let output = A::selected(v[18], || m(m(v[10], v[11]), v[12]));
-    m(slot, a(m(alpha, value), output))
-}
-fn products<A: Gate>(row: &[E; COLS]) -> [E; GROUPS] {
-    from_fn(|i| {
-        if i < 13 {
-            let (start, end) = RANGES[i];
-            row[start + 1..end].iter().copied().fold(row[start], A::mul)
-        } else if i == 21 {
-            A::mul(row[43], row[44])
-        } else if i == 22 {
-            A::mul(row[49], row[50])
-        } else {
-            row[68 + i - 13]
-        }
-    })
-}
-fn combine<A: Gate>(row: &[E; COLS], scales: &[E; GROUPS]) -> E {
-    let p = products::<A>(row);
-    A::mul(
-        row[76],
-        (0..GROUPS).fold(E::ZERO, |a, i| A::add(a, A::mul(scales[i], p[i]))),
-    )
+fn selector(i: usize) -> usize {
+    i.saturating_sub(4).min(6)
 }
 
 impl Factors {
+    fn incidence<A: Gate>(&self, v: &[E; GROUPS]) -> E {
+        // Keep both one-hot groups linear through the address sumcheck.
+        // Multiply their MLEs here, adding one degree to the incidence gate.
+        let mut flags = [E::ZERO; 7];
+        if self.layout.factored() {
+            for (i, &k) in self.coeff.iter().enumerate() {
+                let term = A::selected(v[13 + i / 4], || A::selected(v[16 + i % 4], || k));
+                flags[selector(i)] = A::add(flags[selector(i)], term);
+            }
+        } else {
+            flags.copy_from_slice(&v[13..20]);
+        }
+        let m = A::mul;
+        let a = A::add;
+        let alpha = m(m(v[0], v[1]), v[2]);
+        let slot = m(m(v[3], v[4]), v[5]);
+        let src = || m(v[6], v[7]);
+        let word = a(flags[0], A::selected(flags[1], src));
+        let patch = a(
+            A::selected(flags[2], || m(src(), m(v[8], v[9]))),
+            A::selected(flags[3], || m(v[7], v[9])),
+        );
+        let pair = A::selected(flags[6], || m(v[21], v[22]));
+        let literal = A::selected(flags[4], || m(v[9], v[20]));
+        let value = a(a(word, patch), a(pair, literal));
+        let output = A::selected(flags[5], || m(m(v[10], v[11]), v[12]));
+        m(slot, a(m(alpha, value), output))
+    }
+    fn products<A: Gate>(&self, row: &[E; COLS]) -> [E; GROUPS] {
+        from_fn(|i| {
+            if i < 13 {
+                let (start, end) = self.layout.ranges()[i];
+                row[start + 1..end].iter().copied().fold(row[start], A::mul)
+            } else if i == 21 {
+                A::mul(row[self.layout.dst - 2], row[self.layout.dst - 1])
+            } else if i == 22 {
+                A::mul(row[self.layout.kind - 2], row[self.layout.kind - 1])
+            } else {
+                row[AFFINE + i - 13]
+            }
+        })
+    }
+    fn combine<A: Gate>(&self, row: &[E; COLS], scales: &[E; GROUPS]) -> E {
+        let p = self.products::<A>(row);
+        A::mul(
+            row[COLS - 1],
+            (0..GROUPS).fold(E::ZERO, |a, i| A::add(a, A::mul(scales[i], p[i]))),
+        )
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the independent transcript coordinates of the incidence tensor"
@@ -365,20 +428,28 @@ impl Factors {
         dst: &[E],
         coeff: &[E; 12],
     ) -> Self {
-        let mut affine = [(E::ONE, E::ONE); 68];
-        for (range, mut power) in [(0..20, alpha), (32..39, beta)] {
+        let layout = Layout::new(slot.len());
+        let mut affine = [(E::ONE, E::ONE); AFFINE];
+        for (range, mut power) in [(0..layout.slot, alpha), (layout.lane..layout.src, beta)] {
             for i in range {
                 affine[i] = (E::ONE, power);
                 power = power.square();
             }
         }
-        for (offset, p) in [(20, slot), (39, src), (45, dst), (51, batch), (63, lanes)] {
+        for (offset, p) in [
+            (layout.slot, slot),
+            (layout.src, src),
+            (layout.dst, dst),
+            (layout.kind, batch),
+            (layout.kind + layout.slot_bits(), lanes),
+        ] {
             for (i, &x) in p.iter().enumerate() {
                 affine[offset + i] = (E::ONE + x, x);
             }
         }
         let low = eq_kernel(&dst[..3]);
         Self {
+            layout,
             affine,
             coeff: *coeff,
             byte: from_fn(|i| low[i]),
@@ -386,17 +457,23 @@ impl Factors {
     }
     fn terminal(&self, bits: &[E; 64], eq: E) -> [E; COLS] {
         let mut row = [E::ZERO; COLS];
-        for (i, &(a, b)) in self.affine.iter().enumerate() {
-            row[i] = a + (a + b) * bits[if i < 51 { i } else { i - 51 }];
+        let layout = self.layout;
+        let end = layout.kind + layout.slot_bits() + 5;
+        for (i, &(a, b)) in self.affine[..end].iter().enumerate() {
+            row[i] = a + (a + b) * bits[layout.bit(i)];
         }
-        for (i, &k) in self.coeff.iter().enumerate() {
-            row[68 + i.saturating_sub(4).min(6)] += k * bits[51 + i];
+        if layout.factored() {
+            row[AFFINE..AFFINE + 7].copy_from_slice(&bits[layout.kind..layout.kind + 7]);
+        } else {
+            for (i, &k) in self.coeff.iter().enumerate() {
+                row[AFFINE + selector(i)] += k * bits[layout.kind + i];
+            }
         }
-        row[75] = dot(&self.byte, &bits[39..47]);
-        row[76] = eq;
+        row[COLS - 2] = dot(&self.byte, &bits[layout.src..layout.src + 8]);
+        row[COLS - 1] = eq;
         row
     }
-    fn prove<H: HashSuite>(
+    fn prove<H: HashSuite, const INC: usize, const ADDR: usize>(
         &self,
         game: &mut Game<'_, impl Channel, impl Duplex>,
         words: &[u64],
@@ -409,29 +486,29 @@ impl Factors {
         #[cfg(feature = "prover")]
         use {crate::prover::kernels, rayon::prelude::*, sum::Fast};
         #[cfg(feature = "prover")]
-        let (mut r, claim, rows) = self.incidence_prefix(game, words, claim)?;
+        let (mut r, claim, rows) = self.incidence_prefix::<INC>(game, words, claim)?;
         #[cfg(not(feature = "prover"))]
         let (mut r, rows) = (Vec::new(), Vec::new());
         #[cfg(feature = "prover")]
-        let evaluate = incidence::<Fast>;
+        let evaluate = |row: &[E; GROUPS]| self.incidence::<Fast>(row);
         #[cfg(not(feature = "prover"))]
-        let evaluate = incidence::<sum::Native>;
+        let evaluate = |row: &[E; GROUPS]| self.incidence::<sum::Native>(row);
         let (suffix, end, row) =
-            public_sum::<GROUPS, 11>(game, n - r.len(), claim, rows, evaluate)?;
+            public_sum::<GROUPS, INC>(game, n - r.len(), claim, rows, evaluate)?;
         r.extend(suffix);
         let v = game.send_public(row)?;
-        equal(end, incidence::<sum::Native>(&v))?;
+        equal(end, self.incidence::<sum::Native>(&v))?;
         let scales = powers::<GROUPS>(sample(&mut game.sponge));
         let claim = dot(&scales, &v);
         #[cfg(feature = "prover")]
-        let (mut p, claim, rows) = self.prefix(game, words, &r, &scales, claim)?;
+        let (mut p, claim, rows) = self.prefix::<ADDR>(game, words, &r, &scales, claim)?;
         #[cfg(not(feature = "prover"))]
         let (mut p, rows) = (Vec::new(), Vec::new());
         #[cfg(feature = "prover")]
-        let evaluate = |row: &[E; COLS]| combine::<Fast>(row, &scales);
+        let evaluate = |row: &[E; COLS]| self.combine::<Fast>(row, &scales);
         #[cfg(not(feature = "prover"))]
-        let evaluate = |row: &[E; COLS]| combine::<sum::Native>(row, &scales);
-        let (suffix, end, _) = public_sum::<COLS, 8>(game, n - p.len(), claim, rows, evaluate)?;
+        let evaluate = |row: &[E; COLS]| self.combine::<sum::Native>(row, &scales);
+        let (suffix, end, _) = public_sum::<COLS, ADDR>(game, n - p.len(), claim, rows, evaluate)?;
         p.extend(suffix);
         #[cfg(feature = "prover")]
         let bits = if words.is_empty() {
@@ -462,7 +539,7 @@ impl Factors {
         let bits = game.send_public(bits)?;
         equal(
             end,
-            combine::<sum::Native>(&self.terminal(&bits, eq_eval(&r, &p)?), &scales),
+            self.combine::<sum::Native>(&self.terminal(&bits, eq_eval(&r, &p)?), &scales),
         )?;
         let coins = from_fn(|_| sample(&mut game.sponge));
         let (target, weight) =

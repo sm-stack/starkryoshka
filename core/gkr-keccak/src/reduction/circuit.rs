@@ -14,15 +14,23 @@ use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim, PcsError};
 pub(crate) mod indexed;
 
 const DOMAIN: u64 = 0x4c45_414e_0000_0007;
-// Reserve space for every χ, linear, wiring and witness coefficient.
-// For B > 64 the product masks start at 2048 in a larger limb block.
-const ENDPOINT: usize = 1968;
-const PRODUCT: usize = ENDPOINT + 32;
+// Keep the original mask coordinates through B = 4096.
+const fn endpoint_offset(log_batch: usize) -> usize {
+    crate::binding::product_offset(log_batch) - 80
+}
 const PAIRS: usize = 32 + 12 + 3;
 const WIDTH: usize = 32 + PAIRS;
 const _: () = {
-    assert!(crate::binding::FIRST_COEFF + 24 * 3 * 21 + 12 + 54 + 34 <= ENDPOINT);
-    assert!(PRODUCT + PAIRS <= crate::binding::SIZE);
+    let mut log = 6;
+    while log <= crate::MAX_LOG_BATCH {
+        let n = log + 6;
+        let packed = if log < 8 { n } else { n - 1 };
+        let end = crate::binding::FIRST_COEFF + 24 * 3 * (n + 3) + 12 + 3 * n + 2 * packed;
+        // At B = 64 the product sumcheck immediately follows the witness.
+        assert!(end + if log == 6 { 24 } else { 0 } <= endpoint_offset(log));
+        assert!(endpoint_offset(log) + 32 + PAIRS <= crate::binding::product_offset(log));
+        log += 1;
+    }
     assert!(120 + PAIRS < 255);
 };
 const fn pair(i: usize) -> (usize, usize) {
@@ -37,11 +45,12 @@ const fn pair(i: usize) -> (usize, usize) {
         _ => (3, 1),
     }
 }
-pub(crate) fn circuit_triples() -> Vec<[usize; 3]> {
+pub(crate) fn circuit_triples(log_batch: usize) -> Vec<[usize; 3]> {
+    let offset = endpoint_offset(log_batch);
     let mut triples = crate::binding::chi_triples();
     for i in 0..PAIRS {
         let (a, b) = pair(i);
-        triples.push([ENDPOINT + a, ENDPOINT + b, PRODUCT + i]);
+        triples.push([offset + a, offset + b, offset + 32 + i]);
     }
     triples
 }
@@ -69,7 +78,7 @@ pub(crate) fn reduce_blueprint<H: HashSuite>(
         bp.extra.len() / 21,
         false,
         |game, output, _| wiring(game, bp, public, output),
-        &circuit_triples(),
+        &circuit_triples(bp.variables() - 6),
     )
 }
 
@@ -258,16 +267,16 @@ fn evaluate(v: &[E], w: &[E]) -> E {
     }
     sum
 }
-fn correction(v: &[E], w: &[E]) -> Form {
+fn correction(offset: usize, v: &[E], w: &[E]) -> Form {
     // Expand f(v+M)+f(v). The M_a M_b terms are bound by products().
-    let mut form = Form::block(ENDPOINT, &w[..32]);
+    let mut form = Form::block(offset, &w[..32]);
     for i in 0..PAIRS {
         let (a, b) = pair(i);
         let k = w[32 + i];
-        form.0.push((PRODUCT + i, k));
+        form.0.push((offset + 32 + i, k));
         if a != b {
-            form.0.push((ENDPOINT + a, k * v[b]));
-            form.0.push((ENDPOINT + b, k * v[a]));
+            form.0.push((offset + a, k * v[b]));
+            form.0.push((offset + b, k * v[a]));
         }
     }
     form
@@ -293,7 +302,7 @@ fn wiring<C: Channel, S: Duplex>(
         add_outputs(bp, &mut weights, output, scale);
     }
     let (point, end, row) = wire_sum(game, target, bp.variables(), &weights, &z)?;
-    let v: [E; 32] = game.masked(ENDPOINT, &row)?;
+    let v: [E; 32] = game.masked(endpoint_offset(bp.variables() - 6), &row)?;
     let w = endpoint(&point, &weights, &z);
     Ok(finish(game, bp.width(), point, end, &v, &w))
 }
@@ -389,14 +398,16 @@ fn finish<C: Channel, S: Duplex>(
     v: &[E; 32],
     w: &[E; WIDTH],
 ) -> Claim {
-    game.ledger.finish(end + evaluate(v, w), correction(v, w));
+    let offset = endpoint_offset(point.len() - 6);
+    game.ledger
+        .finish(end + evaluate(v, w), correction(offset, v, w));
     let mut lanes = powers::<32>(sample(&mut game.sponge));
     lanes[width..].fill(E::ZERO);
     Claim {
         point,
         lanes,
         value: dot(&lanes, v),
-        delta: Form::block(ENDPOINT, &lanes),
+        delta: Form::block(offset, &lanes),
     }
 }
 

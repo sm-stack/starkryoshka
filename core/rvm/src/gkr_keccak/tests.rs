@@ -426,3 +426,66 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "materialize large N25 programs in release")]
+fn large_indexed_blueprints_n25() -> Result<()> {
+    for log in [13, 14] {
+        let mut c = gkr::edsl::CircuitBuilder::new();
+        let seed = c.private_word64();
+        // A full block exercises the extra output address. Chain enough
+        // permutations to cross the previous physical slot boundary.
+        let rounds = (1 << (log - 1)) - 1;
+        let mut digest = c.keccak256(&[seed; 17]);
+        for _ in 0..rounds {
+            digest = c.keccak256(&digest);
+        }
+        let expected = c.public_digest();
+        c.assert_eq_digest(digest, expected);
+        let bp = c.compile().map_err(|_| RvmError::Statement)?;
+        assert_eq!((bp.batch_size(), bp.committed_n()), (1 << log, log + 8));
+        check_large_index::<false>(&bp, rounds)?;
+        check_large_index::<true>(&bp, rounds)?;
+    }
+    Ok(())
+}
+
+fn check_large_index<const LIGHT: bool>(
+    bp: &gkr::blueprint::Blueprint,
+    rounds: usize,
+) -> Result<()> {
+    let key = bp
+        .preprocess::<Poseidon2<LIGHT>>()
+        .map_err(|_| RvmError::Statement)?;
+    assert_eq!(key.vk().committed_n(), bp.committed_n());
+    let materialize = |seed: u8| -> Result<_> {
+        let inputs = gkr::blueprint::Inputs {
+            words: std::vec![u64::from_le_bytes([seed; 8])],
+            bits: std::vec![],
+        };
+        let mut digest = starkryoshka_leanpcs::sponge_block(&[seed; 136], 1);
+        for _ in 0..rounds {
+            digest = starkryoshka_leanpcs::sponge_block(&digest[..32], 1);
+        }
+        let public =
+            core::array::from_fn::<_, 4, _>(|i| u64::from_le_bytes(digest.as_chunks().0[i]));
+        assert!(bp.eval_native(&inputs, &public));
+        let proof = key
+            .prove_succinct(&inputs, &public)
+            .map_err(|_| RvmError::Relation)?;
+        let exec = BlueprintExecution::<LIGHT>::new(key.vk(), &public, &proof)?;
+        let base = exec.base()?;
+        std::println!(
+            "batch={} light={LIGHT} index={} rows={} checks={}",
+            bp.batch_size(),
+            key.vk().index_n(),
+            base.rows,
+            exec.equalities()
+        );
+        assert!(base.rows < crate::leanvm::build::HEIGHT);
+        let [fixed, _] = base.columns;
+        Ok((base.rows, exec.equalities(), fixed))
+    };
+    assert_eq!(materialize(7)?, materialize(42)?);
+    Ok(())
+}

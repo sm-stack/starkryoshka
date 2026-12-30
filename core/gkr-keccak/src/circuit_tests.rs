@@ -186,7 +186,7 @@ fn construction_and_comparison() -> Test {
     c.keccak256(&[x; 17]);
     assert!(c.compile().is_ok());
     let mut c = CircuitBuilder::new();
-    for _ in 0..4097 {
+    for _ in 0..32769 {
         c.keccak256(&[]);
     }
     assert!(c.compile().is_err());
@@ -266,7 +266,7 @@ fn key_binding_and_full_block_padding() -> Test {
 
 #[test]
 fn dynamic_layouts() -> Test {
-    for log in 6..=12 {
+    for log in 6..=15 {
         let mut c = CircuitBuilder::new();
         for _ in 0..1 << log {
             c.keccak256(&[]);
@@ -277,7 +277,21 @@ fn dynamic_layouts() -> Test {
             .prove::<Poseidon2Rate4>(&Inputs::default(), &[])
             .map_err(|_| "prove")?;
         bp.verify(&[], &proof).map_err(|_| "verify")?;
-        assert_eq!(bp.committed_n(), [16, 17, 17, 18, 18, 19, 20][log - 6]);
+        assert_eq!(
+            bp.committed_n(),
+            [16, 17, 17, 18, 18, 19, 20, 21, 22, 23][log - 6]
+        );
+        if log == 15 {
+            // Exercise the high slot and exponent bits on the complete table.
+            let key = bp.preprocess::<Poseidon2Rate4>().map_err(|_| "index")?;
+            assert_eq!(key.vk().committed_n(), 23);
+            let proof = key
+                .prove_succinct(&Inputs::default(), &[])
+                .map_err(|_| "indexed proof")?;
+            key.vk()
+                .verify_succinct(&[], &proof)
+                .map_err(|_| "indexed verification")?;
+        }
     }
     Ok(())
 }
