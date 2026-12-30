@@ -123,7 +123,10 @@ impl CircuitBuilder {
     fn pack(&mut self, parts: &[(Word64, usize, usize, usize)], literal: u64) -> Word64 {
         let fields = parts
             .iter()
-            .map(|&(word, src, dst, len)| [self.ids([word])[0], src, dst, len])
+            .map(|&(word, src, dst, len)| {
+                self.invalid |= !(1..=64).contains(&len) || src > 64 - len || dst > 64 - len;
+                [self.ids([word])[0], src, dst, len]
+            })
             .collect();
         self.emit(Op::Pack(fields, literal))
     }
@@ -380,6 +383,9 @@ impl CircuitBuilder {
         }
     }
     /// Root of a non-full frontier. Empty leaves are zero digests.
+    /// Authenticate `count` separately as a public input. Empty subtrees can
+    /// otherwise be presented as occupied, exhausting capacity without changing
+    /// the root. Use [`Self::merkle_frontier_root_bound`] for a single commitment.
     pub fn merkle_frontier_root(
         &mut self,
         mode: KeccakMode,
@@ -398,6 +404,19 @@ impl CircuitBuilder {
             empty = mode.hash(&crate::pair(empty, empty));
         }
         node
+    }
+    /// Commit to a non-full frontier and its exact count. Hash the eight
+    /// bytes `front/v1`, the raw 32-byte root and the little-endian u64 count.
+    /// Check against the trusted commitment before updating the frontier.
+    pub fn merkle_frontier_root_bound(
+        &mut self,
+        mode: KeccakMode,
+        frontier: &[Digest32],
+        count: Word64,
+    ) -> Digest32 {
+        let root = self.merkle_frontier_root(mode, frontier, count);
+        let tag = self.const_word64(u64::from_le_bytes(*b"front/v1"));
+        self.hash(mode, &[tag, root[0], root[1], root[2], root[3], count])
     }
     /// Append the final leaf of a full tree and return its root. The
     /// terminal count 2^64 does not require a Word64 representation.
@@ -452,3 +471,16 @@ impl CircuitBuilder {
 
 mod sphincs;
 pub use sphincs::{LeanSphincsParams, verify_lean_sphincs};
+
+#[test]
+fn pack_requires_nonempty_in_bounds_fields() {
+    for (src, dst, len) in [(0, 0, 0), (0, 0, 65), (1, 0, 64), (0, 63, 2), (0, 0, 64)] {
+        let mut c = CircuitBuilder::new();
+        let x = c.private_word64();
+        c.pack(&[(x, src, dst, len)], 0);
+        assert_eq!(c.compile().is_ok(), (src, dst, len) == (0, 0, 64));
+    }
+}
+
+#[cfg(all(test, feature = "prover"))]
+mod constraint_tests;

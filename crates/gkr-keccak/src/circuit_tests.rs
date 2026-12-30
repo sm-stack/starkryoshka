@@ -562,3 +562,48 @@ fn indexed_raw_output_reuses_only_public_table() -> Test {
     assert!(trusted.verify_succinct(&public, &first).is_err());
     Ok(())
 }
+
+#[test]
+fn frontier_commitment_authenticates_occupancy() -> Test {
+    // Inserting a zero leaf leaves the raw root unchanged.
+    let build = |bind| {
+        let mut c = CircuitBuilder::new();
+        let slots = [c.const_digest([0; 32]); 2];
+        let count = c.public_word64();
+        let root = if bind {
+            c.merkle_frontier_root_bound(MODE, &slots, count)
+        } else {
+            c.merkle_frontier_root(MODE, &slots, count)
+        };
+        let expected = c.public_digest();
+        c.assert_eq_digest(root, expected);
+        c.compile().map_err(|_| "compile")
+    };
+    let w = Inputs::default();
+    let empty = hash(MODE, &[0; 8]);
+    let root = hash(MODE, &[empty, empty].concat());
+    let raw = build(false)?;
+    for count in [0, 1] {
+        let public = [&[count][..], &root].concat();
+        let proof = raw
+            .prove::<Poseidon2Rate4>(&w, &public)
+            .map_err(|_| "raw")?;
+        raw.verify(&public, &proof).map_err(|_| "verify raw")?;
+    }
+    let bound = build(true)?;
+    let tag = u64::from_le_bytes(*b"front/v1");
+    let commit = |count| hash(MODE, &[&[tag][..], &root, &[count]].concat());
+    let mut public = [&[0][..], &commit(0)].concat();
+    let proof = bound
+        .prove::<Poseidon2Rate4>(&w, &public)
+        .map_err(|_| "bound")?;
+    bound.verify(&public, &proof).map_err(|_| "verify bound")?;
+    public[0] = 1;
+    assert!(bound.verify(&public, &proof).is_err());
+    assert!(bound.prove::<Poseidon2Rate4>(&w, &public).is_err());
+    let forged = bound
+        .batch(&w, &[&[1][..], &commit(1)].concat())
+        .ok_or("trace")?;
+    assert!(build_blueprint::<Poseidon2Rate4>(&bound, &public, &forged, [7; 32]).is_err());
+    Ok(())
+}

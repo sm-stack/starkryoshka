@@ -342,7 +342,23 @@ impl Blueprint {
         inputs: &Inputs,
         public: &[u64],
     ) -> Option<crate::prover::KeccakBatch> {
-        let registers = self.run(inputs, public)?;
+        self.batch_from_registers(&self.run(inputs, public)?)
+    }
+    #[cfg(all(test, feature = "prover"))]
+    pub(crate) fn altered_batch(
+        &self,
+        inputs: &Inputs,
+        public: &[u64],
+        changes: &[(usize, u64)],
+    ) -> Option<crate::prover::KeccakBatch> {
+        let mut registers = self.run(inputs, public)?;
+        for &(i, value) in changes {
+            registers[i] = value;
+        }
+        self.batch_from_registers(&registers)
+    }
+    #[cfg(feature = "prover")]
+    fn batch_from_registers(&self, registers: &[u64]) -> Option<crate::prover::KeccakBatch> {
         let table: Vec<[u64; 32]> = self
             .cells
             .as_chunks()

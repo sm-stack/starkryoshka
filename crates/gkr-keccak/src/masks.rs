@@ -375,19 +375,43 @@ fn reconstruct_indexed_circuit() -> Result<(), PcsError> {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "replay four large reductions in release")]
 fn reconstruct_indexed_half_share() -> Result<(), PcsError> {
+    reconstruct_large::<starkryoshka_leanpcs::Poseidon2Goldilocks>(2048, true)
+}
+
+#[test]
+fn reconstruct_large_blueprints() -> Result<(), PcsError> {
+    use starkryoshka_leanpcs::{Poseidon2Goldilocks, Shake256_320};
+    for size in [256, 1024] {
+        reconstruct_large::<Poseidon2Rate4>(size, false)?;
+        reconstruct_large::<Poseidon2Goldilocks>(size, true)?;
+        reconstruct_large::<Shake256_320>(size, false)?;
+    }
+    Ok(())
+}
+
+fn reconstruct_large<H: HashSuite>(size: usize, indexed: bool) -> Result<(), PcsError> {
     let mut c = crate::edsl::CircuitBuilder::new();
     let mut word = c.private_word64();
-    for _ in 0..1025 {
+    for _ in 0..=size / 2 {
         word = c.keccak256(&[word])[0];
     }
     let bp = c.compile().map_err(|_| PcsError::CommittedSize)?;
-    assert_eq!((bp.batch_size(), bp.committed_n()), (2048, 19));
+    assert_eq!(bp.batch_size(), size);
+    assert_eq!(
+        bp.committed_n(),
+        size.ilog2() as usize + if size == 256 { 9 } else { 8 }
+    );
     let inputs = crate::blueprint::Inputs {
         words: vec![42],
         bits: vec![],
     };
     let batch = bp.batch(&inputs, &[]).ok_or(PcsError::CommittedSize)?;
-    reconstruct::<starkryoshka_leanpcs::Poseidon2Goldilocks>(&Relation::Indexed(&bp, &[]), &batch)
+    let relation = if indexed {
+        Relation::Indexed(&bp, &[])
+    } else {
+        Relation::Circuit(&bp, &[])
+    };
+    reconstruct::<H>(&relation, &batch)
 }
 
 fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Result<(), PcsError> {
@@ -447,14 +471,21 @@ fn reconstruct<H: HashSuite>(relation: &Relation<'_>, batch: &KeccakBatch) -> Re
 #[test]
 fn ring_switch_hides_both_parity_slices() {
     let mut rng = ChaCha12Rng::from_seed([39; 32]);
-    let p: [E; 12] = from_fn(|_| random(&mut rng));
-    let eq = eq_kernel(&p);
-    for h in 0..2 {
-        assert!(full_rank(eq[2048 + h..].iter().step_by(2).copied()));
+    for batch in [64, 256, 1024, 2048, 4096] {
+        let log = crate::packed_len(batch).ilog2() as usize;
+        let free = batch * if batch >= 256 { 30 } else { 32 };
+        let mut point: Vec<_> = (0..log).map(|_| random(&mut rng)).collect();
+        for admitted in [true, false] {
+            if !admitted {
+                point[log - 1] = E::ZERO;
+            }
+            let eq = eq_kernel(&point);
+            for h in 0..2 {
+                let slice = eq[free + h..].iter().step_by(2).take(512).copied();
+                assert_eq!(full_rank(slice), admitted, "batch={batch} parity={h}");
+            }
+        }
     }
-    let mut bad = p;
-    bad[11] = E::ZERO;
-    assert!(!full_rank(eq_kernel(&bad)[2048..].iter().copied()));
 }
 
 use super::prover::{lane_column, rank};

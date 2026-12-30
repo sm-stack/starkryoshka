@@ -211,7 +211,9 @@ pub(crate) fn construct<H: HashSuite>(
     let claim = reduce(root, &mut writer)?;
     mark();
     let config = starkryoshka_leanpcs::schedule::<H>(claim.point.len())?;
-    super::reduction::check(config.fold_grind.first() == Some(&0))?;
+    super::reduction::check(
+        config.folds.first() == Some(&6) && config.fold_grind.first() == Some(&0),
+    )?;
     let opening = open(c, &claim.point, claim.value)?;
     let mut transcript =
         starkryoshka_leanvm_verifier::pcs::Transcript::seeded(&opening, H::claim_seed(&claim)?);

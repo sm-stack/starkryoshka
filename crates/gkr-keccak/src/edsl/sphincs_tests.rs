@@ -178,9 +178,22 @@ fn exercise(p: Params, pk: &[u8], m: &[u8], sig: &[u8]) -> Result<(), &'static s
         .prove::<Poseidon2Rate4>(&w, &public)
         .map_err(|_| "prove")?;
     bp.verify(&public, &proof).map_err(|_| "verify")?;
-    for i in 0..3 {
+    // Offsets in the unpadded byte stream, independently of circuit packing.
+    let counter = 20 * (1 + p.k * (p.a + 1));
+    for (i, offset) in [
+        (0, 0),  // PK.seed
+        (0, 20), // PK.root
+        (1, 0),  // message
+        (2, 0),  // R
+        (2, 20), // FORS secret
+        (2, 40), // FORS authentication path
+        (2, counter),
+        (2, counter + 4),                 // first WOTS chain
+        (2, counter + 4 + 20 * p.chains), // first hypertree path
+        (2, sig.len() - 1),               // final hypertree path
+    ] {
         let mut values = [pk.to_vec(), m.to_vec(), sig.to_vec()];
-        values[i][0] ^= 1;
+        values[i][offset] ^= 1;
         let [key, msg, signature] = values;
         assert!(verify(p, &key, &msg, &signature).is_none());
         let bad = [words(&key), words(&msg)].concat();
@@ -189,10 +202,26 @@ fn exercise(p: Params, pk: &[u8], m: &[u8], sig: &[u8]) -> Result<(), &'static s
             bits: vec![],
         };
         assert!(!bp.eval_native(&inputs, &bad));
+        assert!(bp.prove::<Poseidon2Rate4>(&inputs, &bad).is_err());
         if i < 2 {
             assert!(bp.verify(&bad, &proof).is_err());
         }
     }
+    // Digits are derived, not serialized. Preserve the digit sum so that
+    // rejection exercises the encoding check inside a well-formed circuit.
+    let mut wrong = digits;
+    let other = (1..p.chains)
+        .find(|&j| wrong[j] != wrong[0])
+        .ok_or("constant code")?;
+    wrong.swap(0, other);
+    let mut c = Builder::new();
+    let key = from_fn(|_| c.public_word64());
+    let message = from_fn(|_| c.public_word64());
+    let s: Vec<_> = w.words.iter().map(|_| c.private_word64()).collect();
+    verify_lean_sphincs(&mut c, p, key, message, &s, &wrong);
+    let altered = c.compile().map_err(|_| "altered code")?;
+    assert!(!altered.eval_native(&w, &public));
+    assert!(altered.verify(&public, &proof).is_err());
     Ok(())
 }
 #[test]

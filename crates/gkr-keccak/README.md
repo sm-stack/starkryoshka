@@ -59,7 +59,11 @@ circuit.verify(&public, &proof).unwrap();
   then checks that the final digit fits. `assert_le96`, `assert_eq_word96`
   and `select_word96` operate on canonical limbs.
 * `merkle_frontier_root` computes a non-full root from a count and up to
-  64 subtree roots, lowest height first. Empty leaves are zero. Assert
+  64 subtree roots, lowest height first. Empty leaves are zero. **Authenticate
+  the count separately as a public input** or empty subtrees can be claimed
+  as occupied, exhausting capacity. For a single authenticated commitment use
+  `merkle_frontier_root_bound` on both sides of the update. It hashes
+  `front/v1 || raw_root || count_le64` with the selected mode. Assert
   equality with the authenticated root before changing the frontier.
   `merkle_frontier_append` updates it and returns the checked count.
   `merkle_frontier_close` handles the final leaf and returns the full root.
@@ -459,7 +463,7 @@ For two data tables with equal opening claim, take their difference.
 1. Cancel each even lane's queried evaluations using its low 512 free rows.
    This requires full row rank of the restricted additive RS evaluation map.
    The first 512 basis polynomials span degree below 512 and the distinct
-   query counts are bounded by 175, 130 and 345 respectively for Rate4,
+   query counts are bounded by 176, 130 and 345 respectively for Rate4,
    Rate16 and SHAKE. The claim point ignores these low rows.
 2. For each row, use the same K-linear right inverse on the 32 odd lanes
    to cancel the five lane constants after the parity round and the final
