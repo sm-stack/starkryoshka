@@ -18,6 +18,9 @@ private def phaseTwo (m : Name) : Bool :=
   [`GkrKeccak.Char2Field, `GkrKeccak.SumcheckZk, `GkrKeccak.OpeningZk,
     `GkrKeccak.Simulator].contains m
 
+private def phaseThree (m : Name) : Bool :=
+  [`GkrKeccak.PiopSoundness, `GkrKeccak.Sphincs].contains m
+
 run_cmd do
   let env ← getEnv
   let source ← IO.FS.readFile "GkrKeccak.lean"
@@ -25,6 +28,7 @@ run_cmd do
     if line.startsWith "#print axioms " then some ((line.drop 14).toString.toName) else none
   if names.isEmpty then throwError "empty audit"
   let mut checked := 0
+  let mut third : Nat := 0
   for m in env.header.moduleNames, data in env.header.moduleData do
     if `GkrKeccak |>.isPrefixOf m then
       let path := (m.toString.replace "." "/") ++ ".lean"
@@ -37,8 +41,8 @@ run_cmd do
       for c in data.constants do
         if c.type.hasSorry || (c.value? true).any (·.hasSorry) then
           throwError "incomplete declaration {c.name}"
-        -- Include private lemmas as well as the exported Phase 2 results.
-        if phaseTwo m && c.isTheorem then
+        -- Include private lemmas as well as the exported constructive results.
+        if (phaseTwo m || phaseThree m) && c.isTheorem then
           for dep in ← collectAxioms c.name do
             unless [``propext, ``Quot.sound].contains dep do
               throwError "nonconstructive dependency {dep} in {c.name}"
@@ -48,6 +52,8 @@ run_cmd do
   let mut constructive : Nat := 0
   for n in names do
     unless (env.find? n).any (·.isTheorem) do throwError "missing theorem {n}"
+    if let some idx := env.getModuleIdxFor? n then
+      if phaseThree env.header.moduleNames[idx.toNat]! then third := third + 1
     if (`GkrKeccak.ZK).isPrefixOf n then
       let some idx := env.getModuleIdxFor? n | throwError "missing module for {n}"
       unless phaseTwo env.header.moduleNames[idx.toNat]! do throwError "unaudited module for {n}"
@@ -59,4 +65,4 @@ run_cmd do
       if env.getModuleIdxFor? n == env.getModuleIdx? `GkrKeccak.Frontier ||
           env.getModuleIdxFor? n == env.getModuleIdx? `GkrKeccak.ZkLayout then
         throwError "unexpected native evaluation in {n}"
-  logInfo m!"Checked {names.length} exported theorems, {constructive} constructive Phase 2 results, {checked} Phase 1 native LRAT certificates"
+  logInfo m!"Checked {names.length} exported theorems, {constructive} constructive Phase 2 results, {third} constructive Phase 3 results, {checked} Phase 1 native LRAT certificates"

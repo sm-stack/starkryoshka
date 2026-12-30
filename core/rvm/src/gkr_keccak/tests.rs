@@ -616,3 +616,13 @@ fn reject_blueprint_replay<const LIGHT: bool>() -> Result<()> {
     }
     reject_malformed(BlueprintExecution::<LIGHT>::new(vk, &public, &proof)?)
 }
+
+#[cfg(feature = "test-vectors")]
+mod binding;
+
+#[test]
+#[cfg(feature = "test-vectors")]
+fn blueprint_execution_binding_completeness() -> Result<()> {
+    binding::check::<false>()?;
+    binding::check::<true>()
+}
