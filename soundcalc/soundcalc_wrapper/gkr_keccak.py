@@ -16,6 +16,7 @@ MATERIALIZED = {
 
 # (batch, index log, active rows, equality checks) from indexed_blueprint_n25.
 INDEXED_N25 = (2048, 17, 446_863, 124)
+INDEXED_N25_RATE4 = (2048, 17, 509_887, 138)
 
 
 def dimensions(depth):
@@ -140,8 +141,10 @@ def indexed_terms(batch, index_n):
     return terms
 
 
-def indexed(batch, index_n, active_rows, equalities):
-    """Rate16 with two independent openings and one N25 binary verifier."""
+def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16):
+    """Poseidon2 with two independent openings and one N25 binary verifier."""
+    if rate not in (leanpcs.RATE16, leanpcs.RATE4):
+        raise ValueError("unsupported indexed RVM profile")
     if equalities <= 0:
         raise ValueError("missing equality checks")
     fixed = sum(v for k, v in vmless_core.compose().items()
@@ -151,15 +154,16 @@ def indexed(batch, index_n, active_rows, equalities):
         "wrapper": fixed + leanpcs.dedicated(track2.N25, active_rows=active_rows,
                                               equalities=equalities),
         "piop": Fraction(sum(indexed_terms(batch, index_n).values()), leanpcs.E),
-        "masked": sum(leanpcs.opening_terms(n, leanpcs.RATE16).values()),
-        "index": sum(leanpcs.opening_terms(index_n, leanpcs.RATE16).values()),
+        "masked": sum(leanpcs.opening_terms(n, rate).values()),
+        "index": sum(leanpcs.opening_terms(index_n, rate).values()),
     }
 
 
 if __name__ == "__main__":
-    indexed_budget = indexed(*INDEXED_N25)
-    print("Indexed Rate16 N25", {k: leanpcs.bits(v) for k, v in indexed_budget.items()},
-          "conditional total", leanpcs.bits(sum(indexed_budget.values())))
+    for rate, shape in ((leanpcs.RATE16, INDEXED_N25), (leanpcs.RATE4, INDEXED_N25_RATE4)):
+        indexed_budget = indexed(*shape, rate=rate)
+        print(f"Indexed Rate{1 << rate} N25", {k: leanpcs.bits(v) for k, v in indexed_budget.items()},
+              "conditional total", leanpcs.bits(sum(indexed_budget.values())))
     for suite in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
         print("Blueprint N26 estimate", suite, leanpcs.bits(sum(blueprint(suite).values())))
     for rate in (leanpcs.RATE16, leanpcs.RATE4):

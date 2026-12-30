@@ -394,14 +394,16 @@ impl Factors {
         #[cfg(feature = "prover")]
         use {crate::prover::kernels, rayon::prelude::*, sum::Fast};
         #[cfg(feature = "prover")]
-        let rows = self.incidence_rows(words);
+        let (mut r, claim, rows) = self.incidence_prefix(game, words, claim)?;
         #[cfg(not(feature = "prover"))]
-        let rows = Vec::new();
+        let (mut r, rows) = (Vec::new(), Vec::new());
         #[cfg(feature = "prover")]
         let evaluate = incidence::<Fast>;
         #[cfg(not(feature = "prover"))]
         let evaluate = incidence::<sum::Native>;
-        let (r, end, row) = public_sum::<GROUPS, 11>(game, n, claim, rows, evaluate)?;
+        let (suffix, end, row) =
+            public_sum::<GROUPS, 11>(game, n - r.len(), claim, rows, evaluate)?;
+        r.extend(suffix);
         let v = game.send_public(row)?;
         equal(end, incidence::<sum::Native>(&v))?;
         let scales = powers::<GROUPS>(sample(&mut game.sponge));
@@ -451,22 +453,23 @@ impl Factors {
         let (target, weight) =
             starkryoshka_leanvm_verifier::ring_switch_challenges(p.clone(), &bits, &coins);
         #[cfg(feature = "prover")]
-        let rows = if words.is_empty() {
-            Vec::new()
+        let (mut point, target, rows) = if words.is_empty() {
+            (Vec::new(), target, Vec::new())
         } else {
-            words
-                .par_iter()
-                .zip(kernels::ring_weights(&p, &coins))
-                .map(|(&word, e)| [E::from(K(word)), e])
-                .collect()
+            let mut claim = target;
+            let (first, rows) =
+                sum::ring_prefix(game, words, &kernels::ring_weights(&p, &coins), &mut claim)?;
+            (alloc::vec![first], claim, rows)
         };
         #[cfg(not(feature = "prover"))]
-        let rows = Vec::new();
+        let (mut point, rows) = (Vec::new(), Vec::new());
         #[cfg(feature = "prover")]
         let product = kernels::mul;
         #[cfg(not(feature = "prover"))]
         let product = sum::Native::mul;
-        let (point, end, row) = public_sum::<2, 2>(game, n, target, rows, |v| product(v[0], v[1]))?;
+        let (suffix, end, row) =
+            public_sum::<2, 2>(game, n - point.len(), target, rows, |v| product(v[0], v[1]))?;
+        point.extend(suffix);
         let [value] = game.send_public([row[0]])?;
         equal(end, value * weight(&point)?)?;
         Ok(PcsClaim { root, point, value })

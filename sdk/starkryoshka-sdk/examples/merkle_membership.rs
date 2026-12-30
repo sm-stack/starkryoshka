@@ -1,6 +1,6 @@
 //! Depth-32 membership with a nullifier derived from the same secret.
 use starkryoshka_sdk::{
-    GkrKeccakMembership, Inputs, KeccakMode, Poseidon2Goldilocks, Secret, merkle_membership,
+    GkrKeccakMembership, Inputs, KeccakMode, Poseidon2Rate4, Secret, merkle_membership,
 };
 
 fn main() -> Result<(), &'static str> {
@@ -30,10 +30,13 @@ fn main() -> Result<(), &'static str> {
     };
     // Applications pin the expected root and reject previously used nullifiers.
     let public = [words(statement.root), words(statement.nullifier)].concat();
-    let proof = circuit
-        .prove::<Poseidon2Goldilocks>(&private, &public)
-        .map_err(|_| "prove")?;
-    circuit.verify(&public, &proof).map_err(|_| "verify")?;
+    // Preprocess once and pin this RVM-compatible key before accepting proofs.
+    let key = circuit
+        .preprocess::<Poseidon2Rate4>()
+        .map_err(|_| "index")?;
+    let vk = key.vk();
+    let proof = key.prove_succinct(&private, &public).map_err(|_| "prove")?;
+    vk.verify_succinct(&public, &proof).map_err(|_| "verify")?;
     println!("Verified depth-32 membership and nullifier");
     Ok(())
 }

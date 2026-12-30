@@ -315,7 +315,19 @@ fn large_circuit(
     ignore = "materialize two complete N25 programs in release"
 )]
 fn indexed_blueprint_n25() -> Result<()> {
-    use starkryoshka_leanpcs::Poseidon2Goldilocks;
+    check_indexed::<false>()
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "materialize two complete N25 programs in release"
+)]
+fn indexed_blueprint_n25_rate4() -> Result<()> {
+    check_indexed::<true>()
+}
+
+fn check_indexed<const LIGHT: bool>() -> Result<()> {
     let (bp, inputs, public) = large_circuit(0)?;
     let (_, other_inputs, other_public) = large_circuit(1)?;
     assert_ne!(inputs.words, other_inputs.words);
@@ -325,24 +337,25 @@ fn indexed_blueprint_n25() -> Result<()> {
         (1432, 2048, 19)
     );
     let key = bp
-        .preprocess::<Poseidon2Goldilocks>()
+        .preprocess::<Poseidon2<LIGHT>>()
         .map_err(|_| RvmError::Statement)?;
     let mut proof = key
         .prove_succinct(&inputs, &public)
         .map_err(|_| RvmError::Relation)?;
-    let exec = BlueprintExecution::new(key.vk(), &public, &proof)?;
+    let exec = BlueprintExecution::<LIGHT>::new(key.vk(), &public, &proof)?;
+    assert_eq!(exec.air().0, Poseidon2::<LIGHT>::PROFILE.into());
     assert_eq!(exec.pvh, blueprint_hash(&public));
     let mut wrong = public.clone();
     wrong[0] ^= 1;
     let wrong_hash = blueprint_hash(&wrong);
     assert_ne!(exec.pvh, wrong_hash);
     assert!(matches!(
-        BlueprintExecution::new(key.vk(), &wrong, &proof),
+        BlueprintExecution::<LIGHT>::new(key.vk(), &wrong, &proof),
         Err(RvmError::Relation)
     ));
     proof.index_opening[0] ^= 1;
     assert!(matches!(
-        BlueprintExecution::new(key.vk(), &public, &proof),
+        BlueprintExecution::<LIGHT>::new(key.vk(), &public, &proof),
         Err(RvmError::Relation)
     ));
     let base = exec.base()?;
@@ -352,14 +365,18 @@ fn indexed_blueprint_n25() -> Result<()> {
         base.rows,
         exec.equalities()
     );
-    assert_eq!(
-        (key.vk().index_n(), base.rows, exec.equalities()),
-        (17, 446_863, 124)
-    );
+    assert!(base.rows < crate::leanvm::build::HEIGHT);
+    assert_eq!(key.vk().index_n(), 17);
+    let expected = if LIGHT {
+        (509_887, 138)
+    } else {
+        (446_863, 124)
+    };
+    assert_eq!((base.rows, exec.equalities()), expected);
     let other_proof = key
         .prove_succinct(&other_inputs, &other_public)
         .map_err(|_| RvmError::Relation)?;
-    let other = BlueprintExecution::new(key.vk(), &other_public, &other_proof)?;
+    let other = BlueprintExecution::<LIGHT>::new(key.vk(), &other_public, &other_proof)?;
     assert_ne!(exec.pvh, other.pvh);
     let fresh = other.base()?;
     assert_eq!(base.rows, fresh.rows);

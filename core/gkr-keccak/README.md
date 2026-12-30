@@ -248,7 +248,9 @@ The commitment and transcript assumptions below still apply.
 ### N25 row budget
 
 `starkryoshka_rvm::gkr_keccak::BlueprintExecution::new(vk, &public, &proof)`
-records both Rate16 openings on the existing binary verifier AIR.
+records both openings on the existing binary verifier AIR. Rate16 is the
+default. For Rate4 use `BlueprintExecution::<true>::new` with a
+`BlueprintVk<Poseidon2Rate4>`.
 The public values digest is the canonical Poseidon2 leaf hash of the
 little-endian word `index/v1` followed by the public words. The fixed
 program binds the index root and full commitment. A new program needs
@@ -289,14 +291,18 @@ The linear comparison uses fixed public values in the old transpose.
 | 1,441 permutations | 44 | 344,362 | 179,926 | 1,894,253 |
 | 1,200 permutations | 193 | 346,855 | 177,433 | 1,665,061 |
 
-The release test `indexed_blueprint_n25` uses a standard leanSPHINCS
+The release tests `indexed_blueprint_n25` and `indexed_blueprint_n25_rate4` use a standard leanSPHINCS
 vector with its public digit schedule, seven depth-64 paths and a depth-64
-frontier. Its 1,432 permutations use B = 2048, n = 19, index log 17,
-446,863 active rows and 124 equalities. With `test-vectors` it checks
-the AIR on all 524,288 rows and compares fixed columns across fresh proofs.
+frontier. The 1,432 permutations use B = 2048, n = 19 and index log 17.
+With `test-vectors` both tests check the AIR on all 524,288 rows and
+compare fixed columns across different witnesses and public inputs.
 `soundcalc_wrapper.gkr_keccak.indexed` charges both openings, the algebraic
-degrees and one N25 wrapper. The conditional interactive bound is
-129.047775325 bits under the existing BCHKS25/Johnson model.
+degrees and one N25 wrapper under the existing BCHKS25/Johnson model.
+
+| Profile | Active rows | Equalities | Conditional interactive bits |
+|---|---:|---:|---:|
+| Rate16 | 446,863 | 124 | 129.047775325 |
+| Rate4 | 509,887 | 138 | 129.073025035 |
 
 ### Historical depth-32 Blueprint benchmarks (v1)
 

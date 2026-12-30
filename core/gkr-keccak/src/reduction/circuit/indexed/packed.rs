@@ -38,9 +38,14 @@ fn group_range(j: usize) -> (usize, usize, usize) {
 impl Factors {
     // Each group reads at most seven bits, so all products on Boolean
     // addresses can be tabulated once per proof.
-    pub(super) fn incidence_rows(&self, words: &[u64]) -> Vec<[E; GROUPS]> {
+    pub(super) fn incidence_prefix(
+        &self,
+        game: &mut Game<'_, impl Channel, impl Duplex>,
+        words: &[u64],
+        mut claim: E,
+    ) -> Result<(Vec<E>, E, Vec<[E; GROUPS]>)> {
         if words.is_empty() {
-            return Vec::new();
+            return Ok((Vec::new(), claim, Vec::new()));
         }
         let tables: Vec<_> = (0..15)
             .map(|j| {
@@ -60,21 +65,55 @@ impl Factors {
             })
             .collect();
         let bytes = self.bytes(E::ONE);
-        words
+        let expand = |w: u64| {
+            let mut row = [E::ZERO; GROUPS];
+            for (group, shift, table) in &tables {
+                row[*group] = table[((w >> shift & 127) as usize) & (table.len() - 1)];
+            }
+            if w != 0 {
+                let i = (w >> 51).trailing_zeros() as usize;
+                row[13 + i.saturating_sub(4).min(6)] = self.coeff[i];
+            }
+            row[20] = bytes[(w >> 39 & 255) as usize];
+            row
+        };
+        // Read packed word pairs twice instead of allocating a full table of
+        // 23 extension elements per word. Padding has no active selector,
+        // but its affine factors still participate in the subsequent folds.
+        let pairs = words.as_chunks::<2>().0;
+        let values = pairs
             .par_iter()
-            .map(|&w| {
-                let mut row = [E::ZERO; GROUPS];
-                for (group, shift, table) in &tables {
-                    row[*group] = table[((w >> shift & 127) as usize) & (table.len() - 1)];
+            .with_min_len(64)
+            .map(|&[a, b]| {
+                if a | b == 0 {
+                    [E::ZERO; 11]
+                } else {
+                    sum::samples(&expand(a), &expand(b), super::incidence::<sum::Fast>)
                 }
-                if w != 0 {
-                    let i = (w >> 51).trailing_zeros() as usize;
-                    row[13 + i.saturating_sub(4).min(6)] = self.coeff[i];
-                }
-                row[20] = bytes[(w >> 39 & 255) as usize];
-                row
             })
-            .collect()
+            .reduce(|| [E::ZERO; 11], |a, b| from_fn(|j| xor(a[j], b[j])));
+        let coefficients = sum::coefficients(values, claim);
+        let r = sum::advance(game, &mut claim, coefficients)?;
+        let rows = pairs
+            .par_iter()
+            .with_min_len(64)
+            .map(|&[a, b]| {
+                let left = expand(a);
+                if a == b {
+                    return left;
+                }
+                let right = expand(b);
+                from_fn(|j| {
+                    let delta = xor(left[j], right[j]);
+                    if delta == E::ZERO {
+                        left[j]
+                    } else {
+                        xor(left[j], mul(r, delta))
+                    }
+                })
+            })
+            .collect();
+        Ok((alloc::vec![r], claim, rows))
     }
     fn bytes(&self, scale: E) -> [E; 256] {
         from_fn(|i| {

@@ -84,15 +84,20 @@ def test_blueprint(suite, batch, n, profile):
     assert sum(terms.values()) <= Fraction(1, 1 << 129)
 
 
-def test_indexed_materialized_n25():
-    # Match indexed_blueprint_n25 in core/rvm.
-    assert gkr.INDEXED_N25 == (2048, 17, 446_863, 124)
-    terms = gkr.indexed(*gkr.INDEXED_N25)
+@pytest.mark.parametrize("rate,shape,rows,checks,bits", [
+    (leanpcs.RATE16, gkr.INDEXED_N25, 446_863, 124, 129.04777532516317),
+    (leanpcs.RATE4, gkr.INDEXED_N25_RATE4, 509_887, 138, 129.07302503539657),
+])
+def test_indexed_materialized_n25(rate, shape, rows, checks, bits):
+    # Match both indexed_blueprint_n25 tests in core/rvm.
+    assert shape == (2048, 17, rows, checks)
+    assert rows < 1 << 19
+    terms = gkr.indexed(*shape, rate=rate)
     assert set(terms) == {"wrapper", "piop", "masked", "index"}
-    assert terms["masked"] == sum(leanpcs.opening_terms(19, leanpcs.RATE16).values())
-    assert terms["index"] == sum(leanpcs.opening_terms(17, leanpcs.RATE16).values())
-    assert terms["wrapper"] > leanpcs.dedicated(track2.N25, active_rows=446_863,
-                                                equalities=124)
+    assert terms["masked"] == sum(leanpcs.opening_terms(19, rate).values())
+    assert terms["index"] == sum(leanpcs.opening_terms(17, rate).values())
+    assert terms["wrapper"] > leanpcs.dedicated(track2.N25, active_rows=rows,
+                                                equalities=checks)
     degrees = gkr.indexed_terms(2048, 17)
     assert degrees["constraint powers"] == 143 * 2048 - 1
     assert degrees["incidence sumcheck"] == 11 * 17
@@ -102,7 +107,7 @@ def test_indexed_materialized_n25():
     assert terms["piop"] == Fraction(sum(degrees.values()), 1 << 192)
     total = sum(terms.values())
     assert total <= Fraction(1, 1 << 129)
-    assert leanpcs.bits(total) == pytest.approx(129.04777532516317, rel=0, abs=1e-12)
+    assert leanpcs.bits(total) == pytest.approx(bits, rel=0, abs=1e-12)
 
 
 @pytest.mark.parametrize("batch", [64, 128, 256, 512, 1024, 2048, 4096])

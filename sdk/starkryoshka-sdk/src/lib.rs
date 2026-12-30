@@ -24,6 +24,9 @@
 //! For indexed proofs, preprocess the same circuit once with the chosen suite.
 //! Keep the resulting proving key and pin its [`BlueprintVk`] independently.
 //! Reuse only public wiring. Each proof needs fresh masking randomness.
+//! Both Poseidon2 profiles support indexed RVM verification. Choose
+//! [`Poseidon2Rate4`] for faster proving or [`Poseidon2Goldilocks`] (Rate16)
+//! for the smallest proofs. [`Shake256_320`] targets native EIP-8288 verification.
 //! Disable default features for verification with core and alloc.
 //!
 //! Use [`CircuitBuilder::merkle_root`] for inclusion. For incremental trees,

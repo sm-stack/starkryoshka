@@ -267,19 +267,19 @@ pub fn blueprint_hash(public: &[u64]) -> [u8; 32] {
     encode(hash_leaf(&words))
 }
 
-/// Immutable verifier program for the indexed Rate16 reduction.
-pub struct BlueprintProgram(BlueprintVk<Poseidon2>);
+/// Immutable verifier program for the indexed Poseidon2 reduction.
+pub struct BlueprintProgram<const LIGHT: bool>(BlueprintVk<Poseidon2<LIGHT>>);
 /// A verified indexed client on the existing binary N25 AIR.
-pub type BlueprintExecution = Binary<BlueprintProgram>;
+pub type BlueprintExecution<const LIGHT: bool = false> = Binary<BlueprintProgram<LIGHT>>;
 
-impl BlueprintExecution {
+impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
     /// Record both openings and the shared public and masked reductions.
     /// # Errors
     /// Rejects invalid proofs, unsupported transcripts and oversized tables.
     pub fn new(
-        vk: BlueprintVk<Poseidon2>,
+        vk: BlueprintVk<Poseidon2<LIGHT>>,
         public: &[u64],
-        proof: &SuccinctProof<Poseidon2>,
+        proof: &SuccinctProof<Poseidon2<LIGHT>>,
     ) -> Result<Self> {
         let w = witness::generate_compact(|| vk.verify_succinct(public, proof))
             .map_err(|_| RvmError::Relation)?;
@@ -313,7 +313,7 @@ impl BlueprintExecution {
         reason = "same accessor as the membership execution"
     )]
     pub fn air(&self) -> GkrKeccakMembership {
-        GkrKeccakMembership(RateProfile::Rate16)
+        GkrKeccakMembership(Poseidon2::<LIGHT>::PROFILE.into())
     }
 
     /// Number of check pairs in the binary arithmetic graph.
@@ -353,7 +353,7 @@ impl BlueprintExecution {
             };
         }
         for n in [self.app.0.committed_n(), self.app.0.index_n()] {
-            let config = pcs::schedule::<Poseidon2>(n).map_err(|_| RvmError::Statement)?;
+            let config = pcs::schedule::<Poseidon2<LIGHT>>(n).map_err(|_| RvmError::Statement)?;
             for (bits, folds) in config.fold_grind.into_iter().zip(config.folds) {
                 if bits != 0 && bits != 17 {
                     rows +=
@@ -370,8 +370,8 @@ impl BlueprintExecution {
     }
 }
 
-impl Program for BlueprintProgram {
-    fn compile(exec: &BlueprintExecution) -> Result<(Base, usize)> {
+impl<const LIGHT: bool> Program for BlueprintProgram<LIGHT> {
+    fn compile(exec: &BlueprintExecution<LIGHT>) -> Result<(Base, usize)> {
         let mut b = Builder::new(crate::leanvm::build::HEIGHT);
         let w = &exec.w;
         let vk = &exec.app.0;
@@ -408,7 +408,7 @@ impl Program for BlueprintProgram {
         }
         literals.push(b.literal(vk.header().to_bytes()));
         literals.extend(witness.1);
-        openings::<false>(
+        openings::<LIGHT>(
             &mut b,
             w,
             &sources,

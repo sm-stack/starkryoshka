@@ -83,6 +83,78 @@ impl Gate for Fast {
     }
 }
 
+#[cfg(feature = "prover")]
+pub(super) fn samples<const N: usize, const D: usize>(
+    a: &[E; N],
+    b: &[E; N],
+    evaluate: impl Fn(&[E; N]) -> E,
+) -> [E; D] {
+    const {
+        assert!(D < 16);
+    }
+    // Walk consecutive field points with the four possible XOR
+    // differences (1,3,7,15), using only shifts and additions.
+    let delta: [E; N] = from_fn(|j| xor(a[j], b[j]));
+    let mut step = [delta; 4];
+    for i in 1..=D.ilog2() as usize {
+        for (j, &e) in delta.iter().enumerate() {
+            step[i][j] = xor(double(step[i - 1][j]), e);
+        }
+    }
+    let mut cur = *b;
+    from_fn(|i| {
+        if i == 0 {
+            evaluate(a)
+        } else {
+            let diff = &step[(i + 1).trailing_zeros() as usize];
+            for j in 0..N {
+                cur[j] = xor(cur[j], diff[j]);
+            }
+            evaluate(&cur)
+        }
+    })
+}
+
+// Only the index column is in K. Its ring-switch weights are already in E.
+// For (a + X da)(u + X du) the transmitted coefficients are au and da du.
+// Keep the words packed until the first extension-field challenge arrives.
+#[cfg(feature = "prover")]
+pub(super) fn ring_prefix(
+    game: &mut Game<'_, impl Channel, impl Duplex>,
+    words: &[u64],
+    weights: &[E],
+    claim: &mut E,
+) -> Result<(E, Vec<[E; 2]>)> {
+    use crate::prover::kernels::{base, mul};
+    let pairs = || {
+        words
+            .as_chunks::<2>()
+            .0
+            .par_iter()
+            .zip_eq(weights.as_chunks::<2>().0.par_iter())
+            .with_min_len(128)
+    };
+    let coefficients = pairs()
+        .map(|(&[a, b], &[u, v])| {
+            if a | b == 0 {
+                [E::ZERO; 2]
+            } else {
+                [base(u, a), base(xor(u, v), a ^ b)]
+            }
+        })
+        .reduce(|| [E::ZERO; 2], |a, b| from_fn(|j| xor(a[j], b[j])));
+    let r = advance(game, claim, coefficients)?;
+    let rows = pairs()
+        .map(|(&[a, b], &[u, v])| {
+            [
+                xor(E::new(a, 0, 0), base(r, a ^ b)),
+                xor(u, mul(r, xor(u, v))),
+            ]
+        })
+        .collect();
+    Ok((r, rows))
+}
+
 pub(super) fn public_sum<const N: usize, const D: usize>(
     game: &mut Game<'_, impl Channel, impl Duplex>,
     n: usize,
@@ -90,9 +162,6 @@ pub(super) fn public_sum<const N: usize, const D: usize>(
     mut rows: Vec<[E; N]>,
     evaluate: impl Fn(&[E; N]) -> E + Sync,
 ) -> Result<(Vec<E>, E, [E; N])> {
-    const {
-        assert!(D < 16);
-    }
     let mut point = Vec::with_capacity(n);
     #[cfg(feature = "prover")]
     let mut scratch = Vec::new();
@@ -105,29 +174,7 @@ pub(super) fn public_sum<const N: usize, const D: usize>(
             .0
             .par_iter()
             .with_min_len(64)
-            .map(|[a, b]| {
-                // Walk consecutive field points with the four possible XOR
-                // differences (1,3,7,15), using only shifts and additions.
-                let delta: [E; N] = from_fn(|j| xor(a[j], b[j]));
-                let mut step = [delta; 4];
-                for i in 1..4 {
-                    for (j, &e) in delta.iter().enumerate() {
-                        step[i][j] = xor(double(step[i - 1][j]), e);
-                    }
-                }
-                let mut cur = *b;
-                from_fn(|i| {
-                    if i == 0 {
-                        evaluate(a)
-                    } else {
-                        let diff = &step[(i + 1).trailing_zeros() as usize];
-                        for j in 0..N {
-                            cur[j] = xor(cur[j], diff[j]);
-                        }
-                        evaluate(&cur)
-                    }
-                })
-            })
+            .map(|[a, b]| samples(a, b, &evaluate))
             .reduce(|| [E::ZERO; D], |a, b| from_fn(|j| xor(a[j], b[j])));
         #[cfg(feature = "prover")]
         let values = if rows.is_empty() {

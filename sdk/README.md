@@ -22,6 +22,15 @@ cargo run --release -p starkryoshka-sdk --example pq_signature_verify
   a signing key in a Merkle tree and verifies a standard leanSPHINCS vector.
   The WOTS+C digit schedule is public and part of the circuit.
 
+## Choose a profile
+
+The [membership example](starkryoshka-sdk/examples/merkle_membership.rs)
+uses `Poseidon2Rate4` for fast indexed proving. It targets sub-second
+client proofs on multicore CPUs after preprocessing. Actual timing depends
+on circuit size, hardware and nonce search. `Poseidon2Goldilocks` (Rate16)
+gives the smallest proofs. Both support RVM verification when the compiled
+program fits N25. Use `Shake256_320` for native EIP-8288 verification.
+
 ## Choose how to verify
 
 Compile a `CircuitBuilder` once. Supply private `Inputs.words` and `Inputs.bits`
