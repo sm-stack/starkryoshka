@@ -37,7 +37,8 @@ def test_rust_dimensions():
     reduction = (src / "reduction.rs").read_text()
     size = int(re.search(r"const SIZE: usize = (\d+);", binding)[1])
     assert 4 * (2*size + 3*2*size) == 1 << 16
-    assert "self.draw(8)" in binding
+    assert "const PRODUCT_ROUNDS: usize = 8;" in binding
+    assert "self.draw(PRODUCT_ROUNDS)" in binding
     assert "target + beta * v," in binding
     assert "powers::<5>" in reduction and "powers::<73>" in reduction
     assert "packed.ilog2() as usize" in reduction

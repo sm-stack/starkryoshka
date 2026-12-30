@@ -219,20 +219,26 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 sums = [a, (b + a + t * claim) * inv + (t + E::ONE) * slope, slope];
             }
             let [a, b] = self.send([sums[0], sums[1]])?;
+            // The recorded membership program allocates q before the third message.
+            let q = if coefficients {
+                b
+            } else {
+                (b + a + t * claim) * inv
+            };
             let third = if cubic {
                 self.send([sums[2]])?[0]
             } else {
                 E::ZERO
             };
-            let (q, slope, shift) = if coefficients {
-                (b, third, E::ONE)
+            let (slope, shift) = if coefficients {
+                (third, E::ONE)
             } else {
                 let slope = if cubic {
                     (third + b + claim) * inv
                 } else {
                     E::ZERO
                 };
-                ((b + a + t * claim) * inv, slope, t)
+                (slope, t)
             };
             let r = sample(&mut self.sponge);
             if proving {
@@ -743,9 +749,16 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         // its kernel lazily on the verifier, with no challenge-indexed tables.
         let free = if stride >= 256 { 30 } else { 32 } * stride;
         let lo = eq_kernel(&p[..6]);
-        let hi = eq_kernel(&p[6..11]);
-        let top = eq_kernel(&p[11..]);
-        let at = |i: usize| (top[i >> 11] * hi[(i >> 6) & 31]) * lo[i & 63];
+        // Keep all six lane bits together for the registered membership graph.
+        // Splitting off its last coordinate interns a sum before the lane checks.
+        let split = if !self.ledger.indexed && p.len() == 12 {
+            12
+        } else {
+            11
+        };
+        let hi = eq_kernel(&p[6..split]);
+        let top = eq_kernel(&p[split..]);
+        let at = |i: usize| (top[i >> split] * hi[(i >> 6) % hi.len()]) * lo[i & 63];
         // A full-rank subset certifies the entire span. Bound even the
         // rejecting path independently of the number of free positions.
         let limit = if self.ledger.indexed { 512 } else { packed };
@@ -918,7 +931,7 @@ fn shared<H: HashSuite, C: Channel>(
     let (point, value) = game.combine(&[output, input, wiring])?;
     // Large circuits keep the last product masks above the endpoint block.
     if n > 12 {
-        game.ledger.offset = 2048;
+        game.ledger.offset = crate::binding::SIZE;
     }
     game.products(triples)?;
     game.bind::<H>(root, &point, &value)

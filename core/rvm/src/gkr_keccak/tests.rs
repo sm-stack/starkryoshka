@@ -44,6 +44,10 @@ fn measure<const LIGHT: bool>() -> Result<()> {
     #[cfg(feature = "test-vectors")]
     if !LIGHT {
         let pinned = fixture::execution()?.base()?;
+        let registered = include_bytes!("../../../stage-b-core-pcs/fixtures/gkr_keccak.key");
+        let (root, first) = crate::proof::late::fixed_commitment(&exec.air(), &pinned.columns[0])?;
+        assert_eq!(encode(root), registered[..32]);
+        assert_eq!(first.to_be_bytes(), registered[32..40]);
         assert_eq!(pinned.rows, base.rows);
         assert!(
             pinned.columns[0] == base.columns[0],
@@ -206,7 +210,9 @@ fn committed_columns() -> Result<()> {
     Ok(())
 }
 
-fn large_circuit() -> Result<(
+fn large_circuit(
+    leaf_byte: u8,
+) -> Result<(
     gkr::blueprint::Blueprint,
     gkr::blueprint::Inputs,
     std::vec::Vec<u64>,
@@ -273,7 +279,8 @@ fn large_circuit() -> Result<(
         let leaf = c.private_digest();
         let siblings = core::array::from_fn::<_, 64, _>(|_| c.private_digest());
         let bits = core::array::from_fn::<_, 64, _>(|_| c.private_bit());
-        inputs.words.extend([0; 65 * 4]);
+        inputs.words.extend([u64::from_le_bytes([leaf_byte; 8]); 4]);
+        inputs.words.extend([0; 64 * 4]);
         inputs.bits.extend([false; 64]);
         let root = c.merkle_root(mode, leaf, &siblings, &bits);
         c.assert_eq_digest(root, expected);
@@ -286,6 +293,7 @@ fn large_circuit() -> Result<(
     c.assert_eq_digest(root, claimed);
     let mut path = [0; 64];
     let mut empty = path;
+    path[..32].fill(leaf_byte);
     for _ in 0..64 {
         let next = sponge_block(&path, 1);
         path[..32].copy_from_slice(&next[..32]);
@@ -308,7 +316,10 @@ fn large_circuit() -> Result<(
 )]
 fn indexed_blueprint_n25() -> Result<()> {
     use starkryoshka_leanpcs::Poseidon2Goldilocks;
-    let (bp, inputs, public) = large_circuit()?;
+    let (bp, inputs, public) = large_circuit(0)?;
+    let (_, other_inputs, other_public) = large_circuit(1)?;
+    assert_ne!(inputs.words, other_inputs.words);
+    assert_ne!(public, other_public);
     assert_eq!(
         (bp.permutations(), bp.batch_size(), bp.committed_n()),
         (1432, 2048, 19)
@@ -316,13 +327,24 @@ fn indexed_blueprint_n25() -> Result<()> {
     let key = bp
         .preprocess::<Poseidon2Goldilocks>()
         .map_err(|_| RvmError::Statement)?;
-    let run = || {
-        let proof = key
-            .prove_succinct(&inputs, &public)
-            .map_err(|_| RvmError::Relation)?;
-        BlueprintExecution::new(key.vk(), &public, &proof)
-    };
-    let exec = run()?;
+    let mut proof = key
+        .prove_succinct(&inputs, &public)
+        .map_err(|_| RvmError::Relation)?;
+    let exec = BlueprintExecution::new(key.vk(), &public, &proof)?;
+    assert_eq!(exec.pvh, blueprint_hash(&public));
+    let mut wrong = public.clone();
+    wrong[0] ^= 1;
+    let wrong_hash = blueprint_hash(&wrong);
+    assert_ne!(exec.pvh, wrong_hash);
+    assert!(matches!(
+        BlueprintExecution::new(key.vk(), &wrong, &proof),
+        Err(RvmError::Relation)
+    ));
+    proof.index_opening[0] ^= 1;
+    assert!(matches!(
+        BlueprintExecution::new(key.vk(), &public, &proof),
+        Err(RvmError::Relation)
+    ));
     let base = exec.base()?;
     std::println!(
         "index n={} rows={} equalities={}",
@@ -334,11 +356,16 @@ fn indexed_blueprint_n25() -> Result<()> {
         (key.vk().index_n(), base.rows, exec.equalities()),
         (17, 446_863, 124)
     );
-    let fresh = run()?.base()?;
+    let other_proof = key
+        .prove_succinct(&other_inputs, &other_public)
+        .map_err(|_| RvmError::Relation)?;
+    let other = BlueprintExecution::new(key.vk(), &other_public, &other_proof)?;
+    assert_ne!(exec.pvh, other.pvh);
+    let fresh = other.base()?;
     assert_eq!(base.rows, fresh.rows);
     assert!(
         base.columns[0] == fresh.columns[0],
-        "fixed table changed under fresh masks"
+        "fixed table depends on witness, public inputs or masks"
     );
     drop(fresh);
     #[cfg(feature = "test-vectors")]
@@ -347,10 +374,12 @@ fn indexed_blueprint_n25() -> Result<()> {
             air::Native,
             leanvm::{build::prover::row, tests::relation},
         };
-        let rel = relation(&exec)?;
+        let mut rel = relation(&exec)?;
         let one = exec.first(&base, &rel.point)?;
         let two = exec.second(&base, &rel.point, &one, &rel.bus)?;
-        for r in 0..crate::leanvm::build::HEIGHT {
+        let height = crate::leanvm::build::HEIGHT;
+        let mut rejected_hash = false;
+        for r in 0..height {
             let open = [
                 base.columns[0].as_ref(),
                 base.columns[1].as_ref(),
@@ -363,7 +392,17 @@ fn indexed_blueprint_n25() -> Result<()> {
                 starkryoshka_field::Ef::ZERO,
                 "row {r}"
             );
+            if open[0][crate::leanvm::PUBLIC] == starkryoshka_field::Ef::ONE {
+                let expected = rel.public;
+                rel.public[5..].copy_from_slice(
+                    &crate::proof::lanes(&wrong_hash).map(starkryoshka_field::Ef::from_base),
+                );
+                rejected_hash |=
+                    exec.air().evaluate(&mut Native, &open, &rel) != starkryoshka_field::Ef::ZERO;
+                rel.public = expected;
+            }
         }
+        assert!(rejected_hash);
     }
     Ok(())
 }

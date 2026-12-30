@@ -5,6 +5,9 @@ use alloc::{vec, vec::Vec};
 use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim};
 
 pub(crate) const SIZE: usize = 2048;
+const PRODUCT_ROUNDS: usize = 8;
+const INDEXED_MASKS: usize = SIZE + 32;
+const _: () = assert!(SIZE + 3 * PRODUCT_ROUNDS <= INDEXED_MASKS);
 /// Map a physical block to a witness piece (0..4), limb (4..7) or padding.
 #[cfg(feature = "prover")]
 pub(super) fn block_index(half: bool, q: usize) -> usize {
@@ -141,12 +144,12 @@ impl Ledger {
                 let mut w = power * rho;
                 for (i, &r) in point.iter().enumerate().rev() {
                     let start = offset + i * degree;
-                    weights[start] = w;
+                    weights[start] += w;
                     w *= r;
                     let square = w * r;
-                    weights[start + 1] = square + w;
+                    weights[start + 1] += square + w;
                     if degree == 3 {
-                        weights[start + 2] = square * r + w;
+                        weights[start + 2] += square * r + w;
                     }
                 }
             }
@@ -171,7 +174,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 rec.data[c] = rec.data[a] * rec.data[b];
             }
         }
-        let mut selector = eq_kernel(&self.draw(8));
+        let mut selector = eq_kernel(&self.draw(PRODUCT_ROUNDS));
         selector[indices.len()..].fill(E::ZERO);
         let mut rows = Vec::<[E; 4]>::new();
         if !self.io.masks().is_empty() {
@@ -182,8 +185,9 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             }
             rows[255][..3].copy_from_slice(&data[DUMMY..DUMMY + 3]);
         }
-        let (p, end, row) =
-            self.sumcheck(E::ZERO, 8, true, rows, |v| v[3] * (v[0] * v[1] + v[2]))?;
+        let (p, end, row) = self.sumcheck(E::ZERO, PRODUCT_ROUNDS, true, rows, |v| {
+            v[3] * (v[0] * v[1] + v[2])
+        })?;
         let v = self.send([row[0], row[1], row[2]])?;
         let e = eq_kernel(&p);
         check(nonzero(e[255]))?;
@@ -228,7 +232,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         // Indexed mask positions end at 2048 + 8*3. Higher coordinates
         // have zero weight, regardless of the physical commitment length.
         let active = if self.ledger.indexed {
-            size.min(2048 + 32)
+            size.min(INDEXED_MASKS)
         } else {
             size
         };
@@ -328,18 +332,20 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             .map(|(row, e)| dot(row, &low) * e)
             .sum();
         let mask = mask * pad;
-        let (w, mix) = if half {
+        let a = if half {
             let mut w = E::ZERO;
             for (i, j) in [0, 3, 5, 6].into_iter().enumerate() {
                 point.extend([E::new((i & 1) as u64, 0, 0), E::new((i >> 1) as u64, 0, 0)]);
                 w += q[j] * weight(&point)?;
                 point.truncate(point.len() - 2);
             }
-            (w, dot(&basis[1..], &[q[1], q[2], q[4]]))
+            let mix = dot(&basis[1..], &[q[1], q[2], q[4]]);
+            w + beta * (E::ONE + r[0]) * mix * mask
         } else {
-            (q[0] * weight(&point)?, dot(&basis, &q))
+            // The pinned graph orders product inputs by creation time.
+            // Allocate the parity factor before evaluating the basis dot product.
+            q[0] * weight(&point)? + beta * (E::ONE + r[0]) * dot(&basis, &q) * mask
         };
-        let a = w + beta * (E::ONE + r[0]) * mix * mask;
         #[cfg(feature = "witness")]
         let inverse = starkryoshka_leanpcs::witness::checked_inverse(a)
             .ok_or(starkryoshka_leanpcs::PcsError::LengthMismatch)?;
