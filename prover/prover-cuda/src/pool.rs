@@ -78,7 +78,8 @@ pub(crate) fn reclaiming<T>(
         }
         // The first trim can free driver blocks without finding a lease.
         if !trim()? && trimmed {
-            return Ok(None);
+            // Memory outside the pool can come back during the last trim.
+            return attempt();
         }
         trimmed = true;
     }
@@ -86,22 +87,24 @@ pub(crate) fn reclaiming<T>(
 
 #[test]
 fn reclaiming_continues_while_lanes_return_leases() -> Result<()> {
-    // Words released by each trim, and whether three of them ever fit.
+    // Words freed by each trim, whether it reports a lease, and whether three
+    // words ever fit.
     for (released, fits) in [
-        (vec![3], true),
-        (vec![0, 1, 2], true),
-        (vec![1, 1, 1], true),
-        (vec![0, 0], false),
-        (vec![2, 0], false),
+        (vec![(3, true)], true),
+        (vec![(0, false), (1, true), (2, true)], true),
+        (vec![(1, true), (1, true), (1, true)], true),
+        (vec![(0, false), (3, false)], true),
+        (vec![(0, false), (0, false)], false),
+        (vec![(2, true), (0, false)], false),
     ] {
         let free = std::cell::Cell::new(0);
         let mut trims = released.iter();
         let found = reclaiming(
             || Ok((free.get() >= 3).then_some(())),
             || {
-                let words = trims.next().ok_or("trimmed after giving up")?;
+                let (words, lease) = trims.next().ok_or("trimmed after giving up")?;
                 free.set(free.get() + words);
-                Ok(*words > 0)
+                Ok(*lease)
             },
         )?;
         assert_eq!(found.is_some(), fits, "{released:?}");

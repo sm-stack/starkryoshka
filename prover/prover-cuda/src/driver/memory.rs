@@ -1,8 +1,8 @@
 //! Accounting for the driver's stream-ordered pool, which backs every buffer.
 use super::*;
-use crate::pool::{Idle, reclaiming};
+use crate::pool::reclaiming;
 use cudarc::driver::{
-    DevicePtrMut, DriverError,
+    DriverError,
     result::{device, mem_pool},
 };
 use sys::CUmemPool_attribute as Attribute;
@@ -55,7 +55,7 @@ impl Gpu {
     // Returns whether it dropped a lease or another lane returned one during
     // the wait. Either way a further attempt can find more memory.
     pub(super) fn trim(&self) -> Result<bool> {
-        let idle: Idle<Buf> = std::mem::take(&mut *self.pool.idle()?);
+        let idle = std::mem::take(&mut *self.pool.idle()?);
         let dropped = idle.words() > 0;
         drop(idle);
         self.stream.context().synchronize()?;
@@ -67,7 +67,7 @@ impl Gpu {
     }
 
     // Retained blocks can be too fragmented for a large request, so trim
-    // before giving up.
+    // before giving up. The allocation is ordered on this stream only.
     //
     // SAFETY: The caller must write every word before it is read.
     pub(super) unsafe fn alloc(&self, words: usize) -> Result<Buf> {
@@ -78,12 +78,6 @@ impl Gpu {
             Err(OOM) => Ok(None),
             result => Ok(Some(result?)),
         };
-        let mut buf: Buf = reclaiming(allocate, || self.trim())?.ok_or(OOM)?;
-        // The allocation is ordered on this stream only. Cudarc creates its
-        // events unrecorded, and waiting on such an event does nothing.
-        // Taking the pointer for a write records one after the allocation.
-        drop(buf.device_ptr_mut(s));
-        s.context().check_err()?;
-        Ok(buf)
+        Ok(reclaiming(allocate, || self.trim())?.ok_or(OOM)?)
     }
 }
