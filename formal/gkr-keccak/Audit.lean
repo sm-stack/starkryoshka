@@ -14,6 +14,10 @@ private def certificate (c : ConstantInfo) : Bool := Id.run do
     lhs.isAppOfArity ``Std.Tactic.BVDecide.Reflect.verifyBVExpr 2 &&
     lhs.getAppArgs.all (·.isConst)
 
+private def phaseTwo (m : Name) : Bool :=
+  [`GkrKeccak.Char2Field, `GkrKeccak.SumcheckZk, `GkrKeccak.OpeningZk,
+    `GkrKeccak.Simulator].contains m
+
 run_cmd do
   let env ← getEnv
   let source ← IO.FS.readFile "GkrKeccak.lean"
@@ -25,18 +29,29 @@ run_cmd do
     if `GkrKeccak |>.isPrefixOf m then
       let path := (m.toString.replace "." "/") ++ ".lean"
       for line in (← IO.FS.readFile path).splitOn "\n" do
-        if line.trimAscii.startsWith "theorem " then
-          let name := (line.trimAscii.toString.splitOn " ")[1]!
+        let decl := line.trimAscii.toString
+        if decl.startsWith "theorem " || decl.startsWith "@[simp] theorem " then
+          let name := ((decl.splitOn "theorem ")[1]!.splitOn " ")[0]!
           unless names.any (fun n => n.getString! == name && env.getModuleIdxFor? n == env.getModuleIdx? m) do
             throwError "missing #print axioms for {name} in {path}"
       for c in data.constants do
         if c.type.hasSorry || (c.value? true).any (·.hasSorry) then
           throwError "incomplete declaration {c.name}"
+        -- Include private lemmas as well as the exported Phase 2 results.
+        if phaseTwo m && c.isTheorem then
+          for dep in ← collectAxioms c.name do
+            unless [``propext, ``Quot.sound].contains dep do
+              throwError "nonconstructive dependency {dep} in {c.name}"
         if let .axiomInfo _ := c then
           unless (m == `GkrKeccak.GadgetProofs || m == `GkrKeccak.Layout) && certificate c do throwError "unexpected axiom {c.name}"
           checked := checked + 1
+  let mut constructive : Nat := 0
   for n in names do
     unless (env.find? n).any (·.isTheorem) do throwError "missing theorem {n}"
+    if (`GkrKeccak.ZK).isPrefixOf n then
+      let some idx := env.getModuleIdxFor? n | throwError "missing module for {n}"
+      unless phaseTwo env.header.moduleNames[idx.toNat]! do throwError "unaudited module for {n}"
+      constructive := constructive + 1
     for dep in ← collectAxioms n do
       if [``propext, ``Classical.choice, ``Quot.sound].contains dep then continue
       let some c := env.find? dep | throwError "unresolved axiom {dep}"
@@ -44,4 +59,4 @@ run_cmd do
       if env.getModuleIdxFor? n == env.getModuleIdx? `GkrKeccak.Frontier ||
           env.getModuleIdxFor? n == env.getModuleIdx? `GkrKeccak.ZkLayout then
         throwError "unexpected native evaluation in {n}"
-  logInfo m!"Checked {names.length} exported theorems and {checked} native LRAT certificates"
+  logInfo m!"Checked {names.length} exported theorems, {constructive} constructive Phase 2 results, {checked} Phase 1 native LRAT certificates"
