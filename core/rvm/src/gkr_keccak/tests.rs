@@ -24,7 +24,10 @@ fn measure<const LIGHT: bool>() -> Result<()> {
     );
     bytes.extend(proof.stream.iter().flat_map(|&x| element_bytes(x)));
     bytes.extend(&proof.opening);
-    if !LIGHT && let Some(path) = std::env::var_os("GKR_KECCAK_CLIENT") {
+    if !LIGHT
+        && std::env::var("RVM_WRITE_STATEMENT").as_deref() == Ok("1")
+        && let Some(path) = std::env::var_os("GKR_KECCAK_CLIENT")
+    {
         std::fs::write(path, &bytes).map_err(|_| RvmError::Encoding)?;
     }
     let exec = Execution::new(&s, &proof)?;
@@ -49,8 +52,8 @@ fn measure<const LIGHT: bool>() -> Result<()> {
         assert_eq!(encode(root), registered[..32]);
         assert_eq!(first.to_be_bytes(), registered[32..40]);
         assert_eq!(pinned.rows, base.rows);
-        assert!(
-            pinned.columns[0] == base.columns[0],
+        assert_eq!(
+            pinned.columns[0], base.columns[0],
             "fixed table depends on fresh client randomness"
         );
     }
@@ -380,8 +383,8 @@ fn check_indexed<const LIGHT: bool>() -> Result<()> {
     assert_ne!(exec.pvh, other.pvh);
     let fresh = other.base()?;
     assert_eq!(base.rows, fresh.rows);
-    assert!(
-        base.columns[0] == fresh.columns[0],
+    assert_eq!(
+        base.columns[0], fresh.columns[0],
         "fixed table depends on witness, public inputs or masks"
     );
     drop(fresh);

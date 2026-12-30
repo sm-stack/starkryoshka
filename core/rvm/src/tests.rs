@@ -1653,7 +1653,7 @@ fn chain_statement_fixtures() {
     ];
     for (name, bytes) in files {
         let path = fixture(name);
-        if std::env::var_os("RVM_WRITE_STATEMENT").is_some() {
+        if std::env::var("RVM_WRITE_STATEMENT").as_deref() == Ok("1") {
             ok(std::fs::write(&path, &bytes));
         }
         assert_eq!(ok(std::fs::read(path)), bytes, "{name}");
@@ -1696,11 +1696,10 @@ fn measure_layer() {
     }
     let proof = timed_proof(&key, public, &trace);
     assert_eq!(verify(&key, public, &proof), Ok(()));
-    if std::env::var_os("RVM_WRITE_LAYER").is_some() {
+    if std::env::var("RVM_WRITE_LAYER").as_deref() == Ok("1") {
         ok(std::fs::write(fixture(FIXTURES[layer]), &proof));
     }
-    let same = ok(std::fs::read(fixture(FIXTURES[layer]))) == proof;
-    std::println!("identical to the fixture: {same}");
+    assert_eq!(ok(std::fs::read(fixture(FIXTURES[layer]))), proof);
 }
 
 /// Rows of the verifier of each schedule in the file `RVM_SCHEDULES`, one
@@ -1990,7 +1989,7 @@ mod dedicated {
 
 /// Differential vectors of the L1 registry (`tarn/l1-verifier/contracts/registry`):
 /// depth 2 and 3 chains from the production fixtures, an aliased key and
-/// field-boundary lanes. `RVM_REGISTRY_VECTORS_OUTPUT=<path>` rewrites the
+/// field-boundary lanes. `RVM_WRITE_STATEMENT=1 RVM_REGISTRY_VECTORS_OUTPUT=<path>` exports the
 /// file; otherwise the checked-in file must match.
 #[test]
 fn registry_vectors_match_the_solidity_fixture() {
@@ -2106,11 +2105,12 @@ fn registry_vectors_match_the_solidity_fixture() {
     json += "}\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../l1-verifier/fixtures/registry.json");
-    if let Ok(out) = std::env::var("RVM_REGISTRY_VECTORS_OUTPUT") {
+    if std::env::var("RVM_WRITE_STATEMENT").as_deref() == Ok("1")
+        && let Ok(out) = std::env::var("RVM_REGISTRY_VECTORS_OUTPUT")
+    {
         ok(std::fs::write(out, &json));
-    } else {
-        assert_eq!(ok(std::fs::read_to_string(path)), json);
     }
+    assert_eq!(ok(std::fs::read_to_string(path)), json);
 }
 
 /// The registry model on the production chain fixtures: the generic chain

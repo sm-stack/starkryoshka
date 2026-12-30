@@ -233,6 +233,13 @@ fn malformed_key_inputs_are_rejected() -> Result<()> {
     exec.w.paths[0].zeros = 1;
     assert!(matches!(exec.base(), Err(RvmError::Statement)));
     exec.w.paths[0].zeros = 0;
+    // Extra queries used to disappear when paired with a shorter path list.
+    exec.w.queries.push(exec.w.queries[0]);
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    exec.w.queries.pop();
+    exec.w.queries[0].1 += 1;
+    assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    exec.w.queries[0].1 -= 1;
     let mut public = exec
         .w
         .cells

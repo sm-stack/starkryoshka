@@ -46,8 +46,11 @@ pub fn verify_statement<H: HashSuite>(
     claims: &[PcsClaim<H>],
     proofs: &[&[u8]],
 ) -> Result<(), PcsError> {
-    if claims.len() != proofs.len() || pcs_statement(claims)? != *statement {
-        return Err(PcsError::StackedClaims);
+    if claims.len() != proofs.len() {
+        return Err(PcsError::LengthMismatch);
+    }
+    if pcs_statement(claims)? != *statement {
+        return Err(PcsError::StatementMismatch);
     }
     for (claim, proof) in claims.iter().zip(proofs) {
         verify(claim, proof)?;

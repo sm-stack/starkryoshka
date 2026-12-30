@@ -23,15 +23,6 @@ DEVICE unsigned position(unsigned j,unsigned a,unsigned b) {
     unsigned col=j&((1u<<(b-a))-1);
     return (col<<a) | (__brev(j>>(b-a))>>(32-a));
 }
-extern "C" __global__ void whir_base(const F *code,const F *keys,F *tree,
-                                    unsigned a,unsigned b) {
-    unsigned base=position(tid(),a,b);
-    F s[16];
-    #pragma unroll
-    for(unsigned i=0;i<16;i++) s[i]=code[base+(__brev(i)>>28)];
-    compress(s,LEAF16,keys,tree+4*tid());
-}
-
 extern "C" __global__ void whir_extension(const F *code,const F *keys,F *tree,
                                          unsigned a,unsigned b) {
     unsigned base=position(tid(),a,b);

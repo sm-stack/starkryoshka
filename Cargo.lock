@@ -582,7 +582,6 @@ dependencies = [
  "hex",
  "hex-literal",
  "proofman-fields",
- "proofman-verifier",
  "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-field",

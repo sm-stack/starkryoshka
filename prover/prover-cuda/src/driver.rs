@@ -87,7 +87,6 @@ impl Gpu {
         for name in [
             "scale_cosets",
             "dif_pair",
-            "whir_base",
             "whir_extension",
             "open_rows",
             "open_nodes",

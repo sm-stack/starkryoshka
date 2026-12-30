@@ -9,7 +9,7 @@ use crate::{
     reduction::{Reader, verify_opening},
 };
 use alloc::vec::Vec;
-use starkryoshka_leanpcs::{K, eq_eval, shake320};
+use starkryoshka_leanpcs::{K, PcsError, eq_eval, shake320};
 #[cfg(feature = "prover")]
 mod index;
 #[cfg(feature = "prover")]
@@ -86,6 +86,7 @@ impl<H: HashSuite> BlueprintVk<H> {
                 && extra <= batch
                 && public <= 32 * batch
                 && (16..=26).contains(&index_n),
+            PcsError::InvalidCircuitShape,
         )?;
         let mut data = b"binary-circuit/index/v1".to_vec();
         data.extend(program);
@@ -108,7 +109,7 @@ impl<H: HashSuite> BlueprintVk<H> {
     pub fn verify_succinct(&self, public: &[u64], proof: &SuccinctProof<H>) -> Result<()> {
         let mut reader = Reader(&proof.proof.stream);
         let (masked, index) = self.reduce(public, proof.proof.root, &mut reader, None, &[])?;
-        check(reader.0.is_empty())?;
+        check(reader.0.is_empty(), PcsError::ProofNotConsumed)?;
         verify_opening(masked, &proof.proof.opening)?;
         verify_opening(index, &proof.index_opening)
     }
@@ -121,7 +122,7 @@ impl<H: HashSuite> BlueprintVk<H> {
         bp: Option<&Blueprint>,
         words: &[u64],
     ) -> Result<(PcsClaim<H>, PcsClaim<H>)> {
-        check(public.len() == self.public)?;
+        check(public.len() == self.public, PcsError::PublicInputCount)?;
         let mut sponge = H::tagged(DOMAIN, (1 << 32) | H::LOG_INV_RATE as u64)?;
         for &chunk in self.key.as_chunks().0 {
             sponge.observe(E::from(K(u64::from_le_bytes(chunk))));
@@ -157,10 +158,7 @@ impl<H: HashSuite> BlueprintVk<H> {
             },
             &super::circuit_triples(),
         )?;
-        Ok((
-            masked,
-            index.ok_or(starkryoshka_leanpcs::PcsError::LengthMismatch)?,
-        ))
+        Ok((masked, index.ok_or(PcsError::UncommittedColumn)?))
     }
 
     fn wiring<C: Channel, S: Duplex>(

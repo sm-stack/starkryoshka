@@ -71,7 +71,7 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
         .map_err(Error::Protocol)?;
         let index_opening = self
             .index
-            .open(&index.ok_or(Error::Protocol(PcsError::LengthMismatch))?)
+            .open(&index.ok_or(Error::Protocol(PcsError::UncommittedColumn))?)
             .map_err(Error::Protocol)?;
         Ok(SuccinctProof {
             proof,
@@ -191,7 +191,10 @@ fn encode(bp: &Blueprint) -> Result<Vec<u64>> {
             Output,
         )?);
     }
-    check(exponent <= 1 << 20 && entries.len() <= 1 << 26)?;
+    check(
+        exponent <= 1 << 20 && entries.len() <= 1 << 26,
+        PcsError::CommittedSize,
+    )?;
     entries.resize(entries.len().max(1 << 16).next_power_of_two(), 0);
     Ok(entries)
 }

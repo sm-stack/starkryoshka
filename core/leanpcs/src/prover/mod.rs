@@ -63,6 +63,9 @@ pub fn commit<H: HashSuite>(words: Vec<u64>) -> Result<Committed<H>, PcsError> {
 }
 
 pub fn open<H: HashSuite>(committed: Committed<H>, point: &[E], value: E) -> Result<Vec<u8>, PcsError> {
+    if committed.tree.data.len().ilog2() as usize != point.len() {
+        return Err(PcsError::MultilinearSize);
+    }
     let claim = PcsClaim::<H> {
         root: committed.root(),
         point: point.to_vec(),
@@ -185,8 +188,11 @@ impl<H: HashSuite> PublicTable<H> {
     }
 
     pub fn open(&self, claim: &PcsClaim<H>) -> Result<Vec<u8>, PcsError> {
-        if claim.root != self.root() || self.words().len().ilog2() as usize != claim.n() {
-            return Err(PcsError::LengthMismatch);
+        if claim.root != self.root() {
+            return Err(PcsError::MerkleRootMismatch);
+        }
+        if self.words().len().ilog2() as usize != claim.n() {
+            return Err(PcsError::MultilinearSize);
         }
         let policy = schedule::<H>(claim.n())?;
         let writer = Writer::new(H::claim_seed(claim)?);

@@ -75,17 +75,7 @@ impl Program for Parameters {
     fn compile(exec: &Execution) -> Result<(Base, usize)> {
         let height = 1 << (exec.air().schedule().log_degree - 6);
         let mut b = Builder::new(height);
-        let sources = b.sources(&exec.w);
-        b.edges(&exec.w);
-        b.zero = b.constant(0);
-        for (cell, bytes) in exec.w.cells.iter().zip(&sources) {
-            if cell.input.is_none() {
-                for (limb, chunk) in cell.word.iter().zip(bytes.chunks(8)) {
-                    let constant = b.literal(limb.to_le_bytes());
-                    b.same(chunk, &constant);
-                }
-            }
-        }
+        let sources = arithmetic(&mut b, &exec.w);
         // Source limbs are little endian. Statement::words and PUBLIC are big endian.
         let mut public = inputs(&exec.w, &sources, Input::Public);
         for i in 0..4 {
@@ -102,6 +92,22 @@ impl Program for Parameters {
         }
         Ok(b.finish())
     }
+}
+
+pub(crate) fn arithmetic(b: &mut Builder, w: &witness::Witness) -> Vec<Vec<Port>> {
+    let sources = b.sources(w);
+    b.edges(w);
+    b.zero = b.constant(0);
+    for (cell, bytes) in w.cells.iter().zip(&sources) {
+        if cell.input.is_none() {
+            for (limb, chunk) in cell.word.iter().zip(bytes.chunks(8)) {
+                let constant = b.literal(limb.to_le_bytes());
+                b.same(chunk, &constant);
+            }
+        }
+    }
+
+    sources
 }
 
 type Halves = [[Port; 24]; 2];
@@ -148,11 +154,37 @@ fn hashes<const LIGHT: bool>(
     }
     literals.extend(witness.1);
     literals.extend(table.1);
+    openings::<LIGHT>(
+        b,
+        w,
+        sources,
+        literals,
+        digests,
+        [
+            (app.log_rows + 4, witness),
+            (app.log_rows + 2, index),
+            (app.log_rows + 6, table),
+        ],
+    )
+}
+
+// Replay the same PCS schedule and path layout for each application.
+// The caller supplies its statement prefix and the initial roots in transcript order.
+type Root = (Hash, Halves);
+pub(crate) fn openings<const LIGHT: bool>(
+    b: &mut Builder,
+    w: &Witness,
+    sources: &[Vec<Port>],
+    mut literals: Vec<[Port; 24]>,
+    mut digests: impl Iterator<Item = Root>,
+    tables: impl IntoIterator<Item = (usize, Root)>,
+) -> Result<()> {
+    let mut tags = 1;
     let mut roots = Vec::new();
     let mut work = Vec::new();
-    for (delta, initial) in [(4, witness), (2, index), (6, table)] {
-        let config = pcs::schedule::<Poseidon2<LIGHT>>(app.log_rows + delta)
-            .map_err(|_| RvmError::Statement)?;
+    for (n, initial) in tables {
+        let config = pcs::schedule::<Poseidon2<LIGHT>>(n).map_err(|_| RvmError::Statement)?;
+        let mut remaining = n;
         for (level, &queries) in config.queries.iter().enumerate() {
             let (root, halves) = if level == 0 {
                 initial
@@ -160,33 +192,55 @@ fn hashes<const LIGHT: bool>(
                 digests.next().ok_or(RvmError::Statement)?
             };
             literals.extend(halves);
-            roots.push((root, queries));
+            let folds = config.folds[level];
+            remaining -= folds;
+            let depth = remaining + config.log_inv_rates[level];
+            let words = if level == 0 { 1 << folds } else { 3 << folds };
+            roots.push((root, queries, depth, words));
             let bits = config.fold_grind[level];
             if bits != 0 {
                 work.extend(core::iter::repeat_n(bits, config.folds[level]));
             }
             work.push(config.shape.grind);
         }
+        tags += 1;
     }
     if digests.next().is_some() {
         return Err(RvmError::Statement);
     }
-    duplex(b, w, sources, literals, work, 4)?;
+    let expected: usize = roots.iter().map(|(_, count, _, _)| *count).sum();
+    if w.paths.len() != expected || w.queries.len() != expected {
+        return Err(RvmError::Statement);
+    }
+    duplex(b, w, sources, literals, work, tags)?;
     let mut leaves = inputs(w, sources, Input::Leaf);
     let mut queries = inputs(w, sources, Input::Query);
     let mut paths = w.paths.iter().zip(&w.queries);
-    for (root, count) in roots {
-        for _ in 0..count {
+    for (root, count, expected_depth, expected_words) in roots {
+        for i in 0..count {
             let (path, &(id, offset, depth)) = paths.next().ok_or(RvmError::Statement)?;
-            if path.zeros != 0 {
+            if path.zeros != 0
+                || path.siblings.len() != depth
+                || depth != expected_depth
+                || path.words.len() != expected_words
+                || offset != (i % (192 / depth)) * depth
+                || w.cells.get(id).and_then(|c| c.input) != Some(Input::Challenge)
+                || sources.get(id).is_none_or(|sample| sample.len() != 24)
+            {
                 return Err(RvmError::Statement);
             }
             let index = queries.next().ok_or(RvmError::Statement)?;
+            if index.len() != 8 {
+                return Err(RvmError::Statement);
+            }
             b.query(&sources[id], offset, depth, index);
             // Both the level-zero lanes and the extension triples are ascending.
             let mut words = Vec::new();
             while words.len() < 8 * path.words.len() {
                 words.extend_from_slice(leaves.next().ok_or(RvmError::Statement)?);
+            }
+            if words.len() != 8 * path.words.len() {
+                return Err(RvmError::Statement);
             }
             b.merkle(&words, index, path, &root);
         }
@@ -197,7 +251,7 @@ fn hashes<const LIGHT: bool>(
     Ok(())
 }
 
-pub(crate) fn duplex(
+fn duplex(
     b: &mut Builder,
     w: &Witness,
     sources: &[Vec<Port>],

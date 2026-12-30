@@ -139,6 +139,16 @@ pub enum VerifierError {
     ArithmeticOverflow,
     /// A column the protocol opens has no place in the stack.
     UncommittedColumn,
+    /// Unsupported circuit dimensions.
+    InvalidCircuitShape,
+    /// Wrong number of public words.
+    PublicInputCount,
+    /// Claim digest does not match the statement.
+    StatementMismatch,
+    /// A required challenge or evaluation is zero.
+    ZeroChallenge,
+    /// Masking rank check failed.
+    MaskRank,
 }
 
 impl core::fmt::Display for VerifierError {
@@ -166,13 +176,18 @@ impl core::fmt::Display for VerifierError {
             Self::AnnouncedHighLimb => "announced size has a nonzero high limb",
             Self::PcsInverseRate => "invalid PCS inverse rate",
             Self::CommittedSize => "committed size outside the PCS window",
-            Self::StackedClaims => "too many stacked claims",
+            Self::StackedClaims => "invalid number of stacked claims",
             Self::BytecodeShape => "bytecode is not the encoding of a program",
             Self::DigestEncoding => "noncanonical digest",
             Self::UnsortedClaims => "a list of claims is not strictly sorted",
             Self::EmptyOpening => "Merkle opening of no query",
             Self::LengthMismatch => "operands of mismatched lengths",
             Self::ArithmeticOverflow => "size or index arithmetic out of range",
+            Self::InvalidCircuitShape => "unsupported circuit dimensions",
+            Self::PublicInputCount => "wrong number of public words",
+            Self::StatementMismatch => "claim digest does not match the statement",
+            Self::ZeroChallenge => "a required challenge or evaluation is zero",
+            Self::MaskRank => "masking rank check failed",
             Self::UncommittedColumn => "an opened column is not committed",
         };
         f.write_str(message)

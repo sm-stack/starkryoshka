@@ -333,7 +333,7 @@ impl Blueprint {
     pub fn verify<H: HashSuite>(&self, public: &[u64], proof: &Proof<H>) -> Result<(), PcsError> {
         let mut reader = Reader(&proof.stream);
         let claim = reduce_blueprint::<H>(self, public, proof.root, &mut reader)?;
-        check(reader.0.is_empty())?;
+        check(reader.0.is_empty(), PcsError::ProofNotConsumed)?;
         starkryoshka_leanpcs::verify(&claim, &proof.opening)
     }
     #[cfg(feature = "prover")]

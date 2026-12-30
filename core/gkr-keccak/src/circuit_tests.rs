@@ -471,7 +471,10 @@ fn indexed_openings_are_bound_and_framed() -> Test {
     let mut bad = public.clone();
     bad[0] ^= 1;
     assert!(vk.verify_succinct(&bad, &proof).is_err());
-    assert!(vk.verify_succinct(&public[1..], &proof).is_err());
+    assert_eq!(
+        vk.verify_succinct(&public[1..], &proof),
+        Err(starkryoshka_leanpcs::PcsError::PublicInputCount)
+    );
     let other = crate::BlueprintVk::<Poseidon2Goldilocks>::from_parts(
         bp.verifying_key(),
         proof.proof.root,
@@ -512,7 +515,10 @@ fn indexed_openings_are_bound_and_framed() -> Test {
     }
     let mut bad = proof;
     bad.proof.stream.push(E::ZERO);
-    assert!(vk.verify_succinct(&public, &bad).is_err());
+    assert_eq!(
+        vk.verify_succinct(&public, &bad),
+        Err(starkryoshka_leanpcs::PcsError::ProofNotConsumed)
+    );
     Ok(())
 }
 

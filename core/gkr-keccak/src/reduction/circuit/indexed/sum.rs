@@ -12,9 +12,13 @@ use {
 
 pub(super) fn equal(a: E, b: E) -> Result<()> {
     #[cfg(feature = "witness")]
-    return check(starkryoshka_leanpcs::witness::checked_equal(a, b));
+    let matches = starkryoshka_leanpcs::witness::checked_equal(a, b);
     #[cfg(not(feature = "witness"))]
-    check(a == b)
+    let matches = a == b;
+    check(
+        matches,
+        starkryoshka_leanpcs::PcsError::TableSumcheckTerminal,
+    )
 }
 
 #[cfg(feature = "prover")]

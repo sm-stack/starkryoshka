@@ -582,7 +582,6 @@ name = "starkryoshka-zisk-verifier"
 version = "0.1.0"
 dependencies = [
  "proofman-fields",
- "proofman-verifier",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
  "starkryoshka-l1-verifier",

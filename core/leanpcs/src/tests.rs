@@ -60,11 +60,14 @@ fn round_trip<H: HashSuite>() -> Result<(), PcsError> {
             let digest = pcs_statement(&batch)?;
             assert_ne!(digest, statement);
             verify_statement(&digest, &batch, &[proof.as_slice(); MAX_PCS_CLAIMS_PER_STATEMENT])?;
-            assert!(verify_statement(&digest, one, &[&proof]).is_err());
+            assert_eq!(
+                verify_statement(&digest, one, &[&proof]),
+                Err(PcsError::StatementMismatch)
+            );
         }
         assert!(verify_statement(&statement, &vec![claim.clone(); 17], &[proof.as_slice(); 17]).is_err());
         assert!(verify_statement::<H>(&statement, &[], &[]).is_err());
-        assert!(verify_statement(&statement, one, &[]).is_err());
+        assert_eq!(verify_statement(&statement, one, &[]), Err(PcsError::LengthMismatch));
         let mut changed = claim.clone();
         changed.value += E::ONE;
         assert!(verify(&changed, &proof).is_err());
@@ -83,6 +86,21 @@ fn round_trip<H: HashSuite>() -> Result<(), PcsError> {
     }
     Ok(())
 }
+#[test]
+fn public_table_claim_errors() -> Result<(), PcsError> {
+    let table = prover::PublicTable::<Poseidon2Rate4>::new(vec![0; 1 << 16])?;
+    let mut claim = PcsClaim::<Poseidon2Rate4> {
+        root: table.root(),
+        point: vec![E::ONE; 17],
+        value: E::ZERO,
+    };
+    assert_eq!(table.open(&claim), Err(PcsError::MultilinearSize));
+    claim.point.pop();
+    claim.root = <Poseidon2Rate4 as HashSuite>::Sponge::leaf(&[K::ZERO; 64]);
+    assert_eq!(table.open(&claim), Err(PcsError::MerkleRootMismatch));
+    Ok(())
+}
+
 #[test]
 fn default_openings() -> Result<(), PcsError> {
     round_trip::<Poseidon2Goldilocks>()

@@ -1,6 +1,6 @@
 //! Record the reduction and its WHIR openings in one graph.
 use super::{Air, GkrKeccakMembership, RateProfile};
-use crate::leanpcs::build::{digest, duplex};
+use crate::leanpcs::build::{arithmetic, digest, openings};
 use crate::{
     leanvm::{
         PUBLIC,
@@ -93,22 +93,6 @@ impl Program for Parameters {
     }
 }
 
-fn arithmetic(b: &mut Builder, w: &witness::Witness) -> Vec<Vec<Port>> {
-    let sources = b.sources(w);
-    b.edges(w);
-    b.zero = b.constant(0);
-    for (cell, bytes) in w.cells.iter().zip(&sources) {
-        if cell.input.is_none() {
-            for (limb, chunk) in cell.word.iter().zip(bytes.chunks(8)) {
-                let constant = b.literal(limb.to_le_bytes());
-                b.same(chunk, &constant);
-            }
-        }
-    }
-
-    sources
-}
-
 fn statement(b: &mut Builder, exec: &Execution, sources: &[Vec<Port>]) -> Result<()> {
     let s = &exec.app.public;
     let mut data = b.literal(DOMAIN).to_vec();
@@ -172,83 +156,6 @@ fn hashes<const LIGHT: bool>(
     let mut literals = witness.1.to_vec();
     literals.push(b.literal(meta.to_bytes()));
     openings::<LIGHT>(b, w, sources, literals, digests, [(16, witness)])
-}
-
-type Root = (crate::leanvm::build::Hash, [[Port; 24]; 2]);
-fn openings<const LIGHT: bool>(
-    b: &mut Builder,
-    w: &witness::Witness,
-    sources: &[Vec<Port>],
-    mut literals: Vec<[Port; 24]>,
-    mut digests: impl Iterator<Item = Root>,
-    tables: impl IntoIterator<Item = (usize, Root)>,
-) -> Result<()> {
-    let mut tags = 1;
-    let mut roots = Vec::new();
-    let mut work = Vec::new();
-    for (n, initial) in tables {
-        let config = pcs::schedule::<Poseidon2<LIGHT>>(n).map_err(|_| RvmError::Statement)?;
-        let mut remaining = n;
-        for (level, &queries) in config.queries.iter().enumerate() {
-            let (root, halves) = if level == 0 {
-                initial
-            } else {
-                digests.next().ok_or(RvmError::Statement)?
-            };
-            literals.extend(halves);
-            let folds = config.folds[level];
-            remaining -= folds;
-            let depth = remaining + config.log_inv_rates[level];
-            let words = if level == 0 { 1 << folds } else { 3 << folds };
-            roots.push((root, queries, depth, words));
-            let bits = config.fold_grind[level];
-            if bits != 0 {
-                work.extend(core::iter::repeat_n(bits, config.folds[level]));
-            }
-            work.push(config.shape.grind);
-        }
-        tags += 1;
-    }
-    if digests.next().is_some() {
-        return Err(RvmError::Statement);
-    }
-    duplex(b, w, sources, literals, work, tags)?;
-    if w.paths.len() != w.queries.len() {
-        return Err(RvmError::Statement);
-    }
-    let mut leaves = inputs(w, sources, Input::Leaf);
-    let mut queries = inputs(w, sources, Input::Query);
-    let mut paths = w.paths.iter().zip(&w.queries);
-    for (root, count, expected_depth, expected_words) in roots {
-        for i in 0..count {
-            let (path, &(id, offset, depth)) = paths.next().ok_or(RvmError::Statement)?;
-            if path.zeros != 0
-                || path.siblings.len() != depth
-                || depth != expected_depth
-                || path.words.len() != expected_words
-                || offset != (i % (192 / depth)) * depth
-                || w.cells.get(id).and_then(|c| c.input) != Some(Input::Challenge)
-                || sources[id].len() != 24
-            {
-                return Err(RvmError::Statement);
-            }
-            let index = queries.next().ok_or(RvmError::Statement)?;
-            b.query(&sources[id], offset, depth, index);
-            // Both the level-zero lanes and the extension triples are ascending.
-            let mut words = Vec::new();
-            while words.len() < 8 * path.words.len() {
-                words.extend_from_slice(leaves.next().ok_or(RvmError::Statement)?);
-            }
-            if words.len() != 8 * path.words.len() {
-                return Err(RvmError::Statement);
-            }
-            b.merkle(&words, index, path, &root);
-        }
-    }
-    if leaves.next().is_some() || queries.next().is_some() || paths.next().is_some() {
-        return Err(RvmError::Statement);
-    }
-    Ok(())
 }
 
 use gkr::{BlueprintVk, SuccinctProof};

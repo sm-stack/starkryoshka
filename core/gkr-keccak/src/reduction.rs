@@ -11,8 +11,8 @@ use rayon::prelude::*;
 use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim, PcsError, eq_eval, verify as verify_pcs};
 
 pub(super) type Result<T> = core::result::Result<T, PcsError>;
-pub(super) fn check(ok: bool) -> Result<()> {
-    ok.then_some(()).ok_or(PcsError::LengthMismatch)
+pub(super) fn check(ok: bool, error: PcsError) -> Result<()> {
+    ok.then_some(()).ok_or(error)
 }
 pub(super) fn dot(a: &[E], b: &[E]) -> E {
     a.iter().zip(b).map(|(&x, &y)| x * y).sum()
@@ -73,7 +73,7 @@ pub(crate) trait Channel {
 pub(super) struct Reader<'a>(pub &'a [E]);
 impl Channel for Reader<'_> {
     fn exchange<const N: usize>(&mut self, _: [E; N]) -> Result<[E; N]> {
-        let (v, tail) = self.0.split_first_chunk().ok_or(PcsError::LengthMismatch)?;
+        let (v, tail) = self.0.split_first_chunk().ok_or(PcsError::ProofExhausted)?;
         self.0 = tail;
         #[cfg(feature = "witness")]
         return Ok(v.map(starkryoshka_leanpcs::witness::scalar));
@@ -172,7 +172,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         } else {
             sample(&mut self.sponge)
         };
-        check(self.ledger.finalizing || nonzero(rho))?;
+        check(
+            self.ledger.finalizing || nonzero(rho),
+            PcsError::ZeroChallenge,
+        )?;
         for _ in 0..n {
             #[cfg(feature = "prover")]
             let first = point.is_empty();
@@ -762,7 +765,11 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         // A full-rank subset certifies the entire span. Bound even the
         // rejecting path independently of the number of free positions.
         let limit = if self.ledger.indexed { 512 } else { packed };
-        check(nonzero(p[0]) && full_rank((free..packed).step_by(2).take(limit).map(at)))?;
+        check(nonzero(p[0]), PcsError::ZeroChallenge)?;
+        check(
+            full_rank((free..packed).step_by(2).take(limit).map(at)),
+            PcsError::MaskRank,
+        )?;
         #[cfg(feature = "prover")]
         let eq: Vec<_> = if self.io.packed().is_empty() {
             Vec::new()
@@ -811,7 +818,7 @@ pub(crate) fn reduce<H: HashSuite>(
     root: H::Root,
     io: &mut impl Channel,
 ) -> Result<PcsClaim<H>> {
-    check(s.depth <= 32)?;
+    check(s.depth <= 32, PcsError::InvalidCircuitShape)?;
     let n = batch_log(s.depth) + 6;
     let mut sponge = H::tagged(DOMAIN_GKR_KECCAK, (2 << 32) | H::LOG_INV_RATE as u64)?;
     #[cfg(feature = "witness")]
@@ -955,7 +962,7 @@ pub struct Proof<H: HashSuite> {
 pub fn verify<H: HashSuite>(s: &Statement, proof: &Proof<H>) -> Result<()> {
     let mut reader = Reader(&proof.stream);
     let claim = reduce::<H>(s, proof.root, &mut reader)?;
-    check(reader.0.is_empty())?;
+    check(reader.0.is_empty(), PcsError::ProofNotConsumed)?;
     verify_opening(claim, &proof.opening)
 }
 

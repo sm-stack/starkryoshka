@@ -69,7 +69,7 @@ conditional interactive totals including the client are 129.084618489 and
 test to compare all five proofs against the pinned client. Set
 `GKR_KECCAK_OUTPUT` to a scratch directory with a `vmless` subdirectory
 to write a new chain. The `gkr_keccak_depth32` test writes a new Rate16 client
-if `GKR_KECCAK_CLIENT` names an output file.
+only when `RVM_WRITE_STATEMENT=1` and `GKR_KECCAK_CLIENT` names an output file.
 
 ## Cold Osaka replay
 

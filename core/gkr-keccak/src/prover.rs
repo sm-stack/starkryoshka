@@ -213,6 +213,7 @@ pub(crate) fn construct<H: HashSuite>(
     let config = starkryoshka_leanpcs::schedule::<H>(claim.point.len())?;
     super::reduction::check(
         config.folds.first() == Some(&6) && config.fold_grind.first() == Some(&0),
+        PcsError::WhirShape,
     )?;
     let opening = open(c, &claim.point, claim.value)?;
     let mut transcript =
@@ -223,7 +224,10 @@ pub(crate) fn construct<H: HashSuite>(
         transcript.next_scalar()?;
         *coin = transcript.sample();
     }
-    super::reduction::check(lane_guard(&claim.point[claim.point.len() - 6..], &coins))?;
+    super::reduction::check(
+        lane_guard(&claim.point[claim.point.len() - 6..], &coins),
+        PcsError::MaskRank,
+    )?;
     Ok(Proof {
         root,
         stream: writer.stream,

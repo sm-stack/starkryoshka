@@ -11,7 +11,6 @@ prover = ["starkryoshka-rvm/prover", "dep:starkryoshka-l1-verifier"]
 [dependencies]
 zisk-verifier = { version = "=1.4.0-alpha", default-features = false }
 proofman-fields = "=1.4.0-alpha"
-proofman-verifier = { version = "=1.4.0-alpha", default-features = false }
 starkryoshka-field.workspace = true
 starkryoshka-adapter-common.workspace = true
 starkryoshka-transcript.workspace = true

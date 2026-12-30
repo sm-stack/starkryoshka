@@ -9,7 +9,7 @@ use crate::{
 };
 use Constraint as C;
 use alloc::{vec, vec::Vec};
-use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim};
+use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim, PcsError};
 
 pub(crate) mod indexed;
 
@@ -51,7 +51,7 @@ pub(crate) fn reduce_blueprint<H: HashSuite>(
     root: H::Root,
     io: &mut impl Channel,
 ) -> Result<PcsClaim<H>> {
-    check(public.len() == bp.public_count)?;
+    check(public.len() == bp.public_count, PcsError::PublicInputCount)?;
     let mut sponge = H::tagged(DOMAIN, (1 << 32) | H::LOG_INV_RATE as u64)?;
     for &bytes in bp.verifying_key().as_chunks().0 {
         sponge.observe(E::new(u64::from_le_bytes(bytes), 0, 0));

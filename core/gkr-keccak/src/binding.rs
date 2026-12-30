@@ -2,7 +2,7 @@
 //! each of the three limb blocks and blind the combined sumcheck.
 use super::{E, eq_kernel, shift};
 use alloc::{vec, vec::Vec};
-use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim};
+use starkryoshka_leanpcs::{Duplex, HashSuite, PcsClaim, PcsError};
 
 pub(crate) const SIZE: usize = 2048;
 const PRODUCT_ROUNDS: usize = 8;
@@ -190,7 +190,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         })?;
         let v = self.send([row[0], row[1], row[2]])?;
         let e = eq_kernel(&p);
-        check(nonzero(e[255]))?;
+        check(nonzero(e[255]), PcsError::ZeroChallenge)?;
         #[cfg(all(test, feature = "prover"))]
         if let Some(rec) = self.io.reconstruction() {
             for i in 0..3 {
@@ -242,7 +242,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         // has weight rho (empty suffix, batching power one). It occurs
         // nowhere else, so this coordinate certifies a nonzero vector.
         let first_rounds = self.ledger.first_rounds;
-        check(nonzero(beta) && nonzero(m[FIRST_COEFF + 3 * (first_rounds - 1)]))?;
+        check(
+            nonzero(beta) && nonzero(m[FIRST_COEFF + 3 * (first_rounds - 1)]),
+            PcsError::ZeroChallenge,
+        )?;
         #[cfg(all(test, feature = "prover"))]
         self.io.simulate_final(&m, v);
         let y = E::new(0, 1, 0);
@@ -312,7 +315,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             if let Some(rec) = self.io.reconstruction() {
                 rec.fit_z(weights.clone(), &r);
             }
-            check(super::prover::blind_rank(weights, &r, half))?;
+            check(
+                super::prover::blind_rank(weights, &r, half),
+                PcsError::MaskRank,
+            )?;
         }
         let q = eq_kernel(&r[1..=selectors]);
         let mut point = vec![r[0]];
@@ -347,11 +353,11 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             q[0] * weight(&point)? + beta * (E::ONE + r[0]) * dot(&basis, &q) * mask
         };
         #[cfg(feature = "witness")]
-        let inverse = starkryoshka_leanpcs::witness::checked_inverse(a)
-            .ok_or(starkryoshka_leanpcs::PcsError::LengthMismatch)?;
+        let inverse =
+            starkryoshka_leanpcs::witness::checked_inverse(a).ok_or(PcsError::ZeroChallenge)?;
         #[cfg(not(feature = "witness"))]
         let inverse = {
-            check(nonzero(a))?;
+            check(nonzero(a), PcsError::ZeroChallenge)?;
             a.inv()
         };
         point.extend_from_slice(&r[1..=selectors]);
@@ -363,7 +369,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
         if self.io.reconstruction().is_some() {
             return Ok(PcsClaim { root, point, value });
         }
-        check(self.io.masks().is_empty() || value == row[0])?;
+        check(
+            self.io.masks().is_empty() || value == row[0],
+            PcsError::TableSumcheckTerminal,
+        )?;
         Ok(PcsClaim { root, point, value })
     }
 }

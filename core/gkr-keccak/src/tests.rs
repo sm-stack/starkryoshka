@@ -151,7 +151,9 @@ fn exercise<H: HashSuite>(depth: usize, mode: KeccakMode, measure: bool) -> Resu
         assert!(verify(&s, &proof).is_err());
         proof.root = original;
         proof.stream.push(E::ZERO);
-        assert!(verify(&s, &proof).is_err());
+        assert_eq!(verify(&s, &proof), Err(PcsError::ProofNotConsumed));
+        proof.stream.truncate(len - 1);
+        assert_eq!(verify(&s, &proof), Err(PcsError::ProofExhausted));
     }
     Ok(())
 }
