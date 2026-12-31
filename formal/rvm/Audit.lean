@@ -24,11 +24,11 @@ structure Policy where
 /-- The modules that a reviewer reads, with their imports. -/
 def specs : List (Name × List Name) :=
   [(`Rvm.Spec.Types, [`Rvm.Field, `Rvm.Rat]),
-    (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Compiled.Budget,
+    (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Chain, `Rvm.Compiled.Budget,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production]),
     (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
-      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Trace])]
+      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.Transcript])]
 
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
@@ -39,8 +39,8 @@ def policy? (m : Name) : Option Policy :=
       `Rvm.SecurityClaimsConstructive].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
-      `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Trace,
-      `Rvm.SecurityClaims].contains m then
+      `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain,
+      `Rvm.Trace, `Rvm.Transcript, `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else
     (specs.lookup m).map fun imports => { imports }

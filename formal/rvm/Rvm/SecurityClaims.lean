@@ -58,7 +58,7 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
         Chips.digits_chip_iff nodup⟩,
       fun _ => Chips.constant_chip_iff_base nodup⟩
   row_constraint_batches_82_equations := Bus.row_constraint_eq_batch
-  compression_fold_rows_sound _ _ _ _ _ _ _ := Chips.extension_fold_compresses
+  fold_rows_sound _ _ _ _ _ _ := Chips.fold_rows
   poseidon2_three_rows_iff _ nodup enough :=
     ⟨fun _ _ _ => ⟨Poseidon2.three_rows_trace nodup enough, fun trace => trace.output.1⟩,
       Poseidon2.poseidon2_three_rows_iff nodup enough⟩
@@ -69,11 +69,21 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
           ⟨fun _ => h.memory_bus_coherent, h.fixed_cells, fun _ => h.public_cells, fun _ hi => by
             rw [h.constant_word hi]
             exact Ef.ofBase_isBase _⟩⟩⟩⟩
+  merkle_chain_sound :=
+    ⟨fun _ _ _ hm hn => ⟨(generator_levels hm).1, (generator_levels hm).2 _ hn⟩,
+      fun _ _ _ _ _ h => ⟨fun _ _ _ => h.chain_sound,
+        fun _ canonical absorbs _ _ _ => h.alone canonical absorbs,
+        fun _ => h.compression_chain_ends⟩⟩
   accepted_trace_sound _ _ _ _ _ h :=
     ⟨fun _ => h.gate_row, fun _ => h.dot_row, fun _ low high _ => h.digit_row low high,
-      fun _ => h.permutation, h.program_digest, fun _ =>
-        ⟨fun _ even low high _ => h.fold_row even low high, fun _ => h.slice_satisfies⟩⟩
-  accepted_trace_commits _ _ _ :=
+      fun _ => h.sbox_row, fun _ => h.equality_row, fun _ => h.permutation, h.program_digest,
+      fun _ low block _ => h.extension_fold_row low block,
+      fun _ low block _ => h.base_fold_row low block, fun _ _ _ => FoldRow.Opens.holds,
+      fun _ => h.slice_satisfies⟩
+  transcript_tape_sound :=
+    ⟨fun _ _ _ _ _ h _ => h.transcript_tape,
+      fun tape _ _ _ start => transcriptInput_segment tape start⟩
+  accepted_trace_commits _ _ :=
     ⟨fun h => ⟨h.program_digest, accepted_commits2 h⟩,
       fun h => ⟨h.program_digest, accepted_commits4 h⟩⟩
 

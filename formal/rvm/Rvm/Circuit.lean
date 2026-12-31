@@ -41,6 +41,23 @@ structure DigitRow where
   width : Nat
 deriving DecidableEq
 
+/-- One of the four lanes of a seventh power row. -/
+structure Sbox where
+  x : Nat
+  y : Nat
+  out : Nat
+deriving DecidableEq
+
+/-- Eight steps of an equality product. -/
+structure EqualityRow where
+  /-- First of eight coins. -/
+  coins : Nat
+  point : Nat
+  weight : Nat
+  /-- The new weight. The new point is the next cell. -/
+  out : Nat
+deriving DecidableEq
+
 /-- An extension fold with the Merkle chain of its leaf. -/
 structure FoldRow where
   /-- First of sixteen leaf cells. -/
@@ -55,6 +72,23 @@ structure FoldRow where
   generator : Nat
   /-- Permutations of the chain. -/
   permutations : Nat
+deriving DecidableEq
+
+/-- A base fold with the Merkle chains of its two leaves. -/
+structure BaseFoldRow where
+  /-- First of the six cells of a leaf. They have its sixteen base elements. -/
+  leaf₀ : Nat
+  leaf₁ : Nat
+  /-- The coin that batches the two leaves. -/
+  batch : Nat
+  digest₀ : Nat
+  digest₁ : Nat
+  coins : Nat
+  value : Nat
+  index : Nat
+  generator : Nat
+  permutations₀ : Nat
+  permutations₁ : Nat
 deriving DecidableEq
 
 /-- The wiring of one compiled program. -/
@@ -80,9 +114,9 @@ structure LeafPorts where
   packed : List Nat
 deriving DecidableEq
 
-/-- The value and the point of a fold of sixteen cells with zero coins. The
-result is a function of the leaf, and no theorem about a commitment depends on
-which one. In an accepted trace it is `Chips.compressionFolding`. -/
+/-- The value and the point of a fold of sixteen cells with zero coins, as a function
+of the leaf. The theorems about commitments hold for any such function. In an accepted
+trace it is `Chips.compressionFolding`. -/
 abbrev Folding := (Fin 16 → Ef) → Ef × Ef
 
 /-- `subgroup(4)`, the generator of the domain of a tree without levels. -/
@@ -97,6 +131,19 @@ def Dot.Holds (a : Assignment) (g : Dot) : Prop :=
 
 def DigitRow.Holds (a : Assignment) (g : DigitRow) : Prop :=
   Digits.Check (a g.input) (a g.output) g.width
+
+def Sbox.Holds (a : Assignment) (g : Sbox) : Prop := a g.out = (a g.x + a g.y) ^ 7
+
+/-- `prod_(i < n) (c_i (x^(2^i) - 1) + 1)`. For a Boolean `c` this is `x` to the power of the
+number with the bits `c`. -/
+def equalityProduct (coins : Nat → Ef) (x : Ef) : Nat → Ef
+  | 0 => 1
+  | n + 1 => equalityProduct coins x n * (coins n * (x ^ 2 ^ n - 1) + 1)
+
+/-- The weight takes eight more factors, and the point is squared eight times. -/
+def EqualityRow.Holds (a : Assignment) (g : EqualityRow) : Prop :=
+  a g.out = a g.weight * equalityProduct (fun i => a (g.coins + i)) (a g.point) 8 ∧
+    a (g.out + 1) = a g.point ^ 256
 
 /-- The fold opens position zero of a tree without levels: its chain has two
 permutations, and the generator has the order of the leaf. A tree node would

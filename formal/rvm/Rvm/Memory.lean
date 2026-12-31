@@ -353,46 +353,48 @@ theorem tuples_cancel {beta : Ef} {points : List Ef} {terms : List Term}
   rw [Term.den, show gamma = fingerprint beta t.entry from e]
   exact Ef.sub_self _
 
-/-- A sum of zeros and ones that has a one is not zero, because the number of terms is
+/-- A sum of zeros and `c` that has a `c` is not zero, because the number of terms is
 below the characteristic. -/
-private theorem balance_ones {e : Nat → Ef} : ∀ {ts : List Term},
-    (∀ t ∈ ts, Same t.entry e → t.num = 0 ∨ t.num = 1) →
-    ∃ n : Nat, balance e ts = (n : Ef) ∧ n ≤ ts.length ∧
-      ((∃ t ∈ ts, Same t.entry e ∧ t.num = 1) → 0 < n)
-  | [], _ => ⟨0, rfl, Nat.le_refl _, fun ⟨_, m, _⟩ => absurd m List.not_mem_nil⟩
+private theorem balance_units {e : Nat → Ef} {c : Ef} : ∀ {ts : List Term},
+    (∀ t ∈ ts, Same t.entry e → t.num = 0 ∨ t.num = c) →
+    ∃ n : Nat, balance e ts = (n : Ef) * c ∧ n ≤ ts.length ∧
+      ((∃ t ∈ ts, Same t.entry e ∧ t.num = c) → c ≠ 0 → 0 < n)
+  | [], _ => ⟨0, (Semiring.zero_mul c).symm, Nat.le_refl _, fun ⟨_, m, _⟩ => absurd m List.not_mem_nil⟩
   | t :: ts, h => by
-    obtain ⟨n, value, small, pos⟩ := balance_ones fun t m => h t (List.mem_cons_of_mem _ m)
+    obtain ⟨n, value, small, pos⟩ := balance_units fun t m => h t (List.mem_cons_of_mem _ m)
     have skip (zero : (if Same t.entry e then t.num else 0) = 0)
-        (none : ¬(Same t.entry e ∧ t.num = 1)) :
-        ∃ n : Nat, balance e (t :: ts) = (n : Ef) ∧ n ≤ (t :: ts).length ∧
-          ((∃ v ∈ t :: ts, Same v.entry e ∧ v.num = 1) → 0 < n) := by
+        (none : c ≠ 0 → ¬(Same t.entry e ∧ t.num = c)) :
+        ∃ n : Nat, balance e (t :: ts) = (n : Ef) * c ∧ n ≤ (t :: ts).length ∧
+          ((∃ v ∈ t :: ts, Same v.entry e ∧ v.num = c) → c ≠ 0 → 0 < n) := by
       refine ⟨n, by rw [balance, zero, Ef.zero_add, value], Nat.le_succ_of_le small, ?_⟩
-      intro ⟨u, m, hu⟩
+      intro ⟨u, m, hu⟩ unit
       rcases List.mem_cons.1 m with rfl | m
-      · exact absurd hu none
-      · exact pos ⟨u, m, hu⟩
+      · exact absurd hu (none unit)
+      · exact pos ⟨u, m, hu⟩ unit
     by_cases same : Same t.entry e
     · rcases h t List.mem_cons_self same with zero | one
-      · exact skip (by rw [ite_eq_left same, zero]) fun x => Ef.zero_ne_one (zero.symm.trans x.2)
-      · refine ⟨n + 1, ?_, Nat.succ_le_succ small, fun _ => Nat.succ_pos n⟩
-        rw [balance, ite_eq_left same, one, value, Ef.natCast_add]
-        exact Semiring.add_comm _ _
-    · exact skip (ite_eq_right same) fun x => same x.1
+      · exact skip (by rw [ite_eq_left same, zero]) fun unit x => unit (x.2.symm.trans zero)
+      · refine ⟨n + 1, ?_, Nat.succ_le_succ small, fun _ _ => Nat.succ_pos n⟩
+        rw [balance, ite_eq_left same, one, value, Ef.natCast_add, show ((1 : Nat) : Ef) = 1 from rfl]
+        grobner
+    · exact skip (ite_eq_right same) fun _ x => same x.1
 
-/-- A tuple that a term asks for with multiplicity one has a supplier: if all other
-terms with this tuple have multiplicity zero or one, nothing can cancel it. -/
+/-- A tuple that a term has with multiplicity `c`, which is `1` or `-1` below, has a
+supplier: if all other terms with this tuple have multiplicity zero or `c`, nothing can
+cancel it. -/
 theorem supplier {beta : Ef} {points : List Ef} {terms : List Term}
     (h : Balanced beta points terms) (apart : Separates beta terms) (few : terms.length < P)
-    {u : Term} (mem : u ∈ terms) (one : u.num = 1) {S : Term → Prop}
-    (kinds : ∀ t ∈ terms, Same t.entry u.entry → (t.num = 0 ∨ t.num = 1) ∨ S t) :
+    {c : Ef} (unit : c ≠ 0) {u : Term} (mem : u ∈ terms) (one : u.num = c) {S : Term → Prop}
+    (kinds : ∀ t ∈ terms, Same t.entry u.entry → (t.num = 0 ∨ t.num = c) ∨ S t) :
     ∃ t ∈ terms, Same t.entry u.entry ∧ S t := by
   apply Classical.byContradiction
   intro none
-  obtain ⟨n, value, small, pos⟩ := balance_ones (e := u.entry) (ts := terms) fun t m same =>
+  obtain ⟨n, value, small, pos⟩ := balance_units (e := u.entry) (ts := terms) fun t m same =>
     (kinds t m same).resolve_right fun s => none ⟨t, m, same, s⟩
-  have := pos ⟨u, mem, fun _ _ => rfl, one⟩
+  have := pos ⟨u, mem, fun _ _ => rfl, one⟩ unit
   rw [tuples_cancel h apart mem] at value
-  have := (Ef.natCast_inj (m := 0) (by decide) (by omega)).1 value
+  have := (Ef.natCast_inj (m := 0) (by decide) (by omega)).1
+    ((Ef.mul_eq_zero value.symm).resolve_right unit).symm
   omega
 
 /-! ## From the columns of a trace to a balanced bus -/
@@ -650,6 +652,16 @@ theorem IsKind.closed (h : IsKind s K) (k : Nat) :
       Sel.DIGITS, Nat.reduceAdd, h3, h4, h5, h6, h9, h10, h11, h12, h13, h14, h15, h16, h17, h19]
   · simp only [fold, Sel.BASE, Sel.EXT, Nat.reduceAdd, h10, h12]
 
+/-- The rows of the program are the ones of its blocks. -/
+theorem IsKind.program (h : IsKind s K) :
+    program s = program (ofKind K) ∧ wired s = wired (ofKind K) := by
+  have v := fun i m => h i m
+  constructor <;>
+    simp only [Bus.program, leaf, wired, fold, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.EQUALITY, Sel.BASE,
+      Sel.EXT, Sel.DIGITS, Nat.reduceAdd, v 9 (by decide), v 10 (by decide), v 11 (by decide),
+      v 12 (by decide), v 13 (by decide), v 14 (by decide), v 15 (by decide), v 16 (by decide),
+      v 17 (by decide)]
+
 /-- A memory row has no reads. A chain transition has none in its ports. Every other row
 reads a port at most once. -/
 private theorem port_kinds : ∀ K ∈ kinds, ∀ k < 16,
@@ -670,21 +682,23 @@ private theorem memory_kinds : ∀ K ∈ kinds, ∀ k < TERMS, tag (ofKind K) k 
       (ofKind K 4 = 1 ∧ ofKind K 5 = 0 ∨ ofKind K 4 = 0 ∧ ofKind K 5 = 1)) := by decide +kernel
 
 /-- A chain transition has no other use, except that it can be in a chain itself. -/
-private theorem chain_kinds : ∀ K ∈ kinds, ofKind K 5 = 1 →
+theorem chain_kinds : ∀ K ∈ kinds, ofKind K 5 = 1 →
     ofKind K 3 = 0 ∧ ofKind K 4 = 0 ∧ ofKind K 10 = 0 ∧ ofKind K 18 = 0 ∧ ofKind K 19 = 0 ∧
       fold (ofKind K) = 0 := by decide +kernel
 
 /-- Only a fold and a chain transition have the tag of the start of a chain. -/
-private theorem start_slots : ∀ K ∈ kinds, ∀ k < TERMS, tag (ofKind K) k = 4 → k = 18 ∨ k = 23 := by
+theorem start_slots : ∀ K ∈ kinds, ∀ k < TERMS, tag (ofKind K) k = 4 → k = 18 ∨ k = 23 := by
   decide +kernel
 
-private theorem start_kinds : ∀ K ∈ kinds,
+/-- In slot 18 it is the second tree of a base fold. In slot 23 it is a chain transition or
+the first tree of a fold. -/
+theorem start_kinds : ∀ K ∈ kinds,
     (tag (ofKind K) 18 = 4 → ofKind K 10 = 1 ∧ ofKind K 4 = 0 ∧ ofKind K 5 = 0) ∧
     (tag (ofKind K) 23 = 4 → ofKind K 19 = 0 ∧
       (ofKind K 5 = 1 ∧ fold (ofKind K) = 0 ∨ ofKind K 5 = 0 ∧ fold (ofKind K) = 1)) := by
   decide +kernel
 
-private theorem ofKind_bit (K : List Nat) (i : Nat) : ofKind K i = 0 ∨ ofKind K i = 1 := by
+theorem ofKind_bit (K : List Nat) (i : Nat) : ofKind K i = 0 ∨ ofKind K i = 1 := by
   unfold ofKind
   split
   · exact .inr rfl
@@ -742,14 +756,15 @@ theorem mem_terms {t : Bus.Term} : t ∈ T.terms l restarts words ↔
     (∃ i < 9, t = Bus.publicTerm (fun i => Ef.ofBase (words i)) i) ∨
       ∃ r < l.rows, ∃ k < Bus.TERMS, t = T.term l restarts r k := Bus.mem_allTerms
 
-/-- A term with multiplicity one has a supplier. -/
-theorem Accepted.supplier (h : T.Accepted l restarts program words) {u : Bus.Term}
-    (mem : u ∈ T.terms l restarts words) (one : u.num = 1) {S : Bus.Term → Prop}
+/-- A term with multiplicity `c` has a supplier, for `c = 1` a term that puts its tuple on
+the bus, and for `c = -1` one that takes it. -/
+theorem Accepted.supplier (h : T.Accepted l restarts program words) {c : Ef} {u : Bus.Term}
+    (mem : u ∈ T.terms l restarts words) (one : u.num = c) {S : Bus.Term → Prop}
     (kinds : ∀ t ∈ T.terms l restarts words, Bus.Same t.entry u.entry →
-      (t.num = 0 ∨ t.num = 1) ∨ S t) :
+      (t.num = 0 ∨ t.num = c) ∨ S t) (unit : c ≠ 0 := by decide) :
     ∃ t ∈ T.terms l restarts words, Bus.Same t.entry u.entry ∧ S t := by
   obtain ⟨beta, points, balanced, apart⟩ := h.bus
-  refine Bus.supplier balanced apart ?_ mem one kinds
+  refine Bus.supplier balanced apart ?_ unit mem one kinds
   have := h.valid.rows_le
   have := P_val
   rw [terms, Bus.allTerms_length, Bus.TERMS]
@@ -932,26 +947,49 @@ theorem chip_block (valid : l.Valid) (hr : RestartsValid l restarts) {r b : Nat}
     set Sel.GATE Iff.rfl, Ef.zero_add]
   rfl
 
-/-- In a row that is only a third row, the equations of its flags hold. -/
-theorem Accepted.flags (h : T.Accepted l restarts program words) {r : Nat} (hr : r < l.rows)
-    (chain : markedAtRow l restarts r Sel.TO_CHAIN = 1) :
-    ∀ i < 12, Chips.flags (markedAtRow l restarts r) (T.row r) i = 0 := by
-  intro i hi
-  have third : l.isSet r Sel.TO_CHAIN :=
-    flag_one ((selector_eq l restarts r (by decide)).symm.trans chain)
-  have ⟨⟨perm, two⟩, _⟩ := third
-  have e := h.chips r hr (40 + i) (by unfold Chips.COUNT; omega)
-  rw [chip_permutation h.valid perm, flag_false (by omega), flag_false (by omega), flag_true two,
-    piece_off _ (by omega), piece_at _ hi, piece_off _ (by omega), piece_off _ (by omega),
-    Poseidon2.thirdEquation, piece_off _ (by omega), piece_off _ (by omega)] at e
+theorem next_eq {r : Nat} (h : r + 1 < l.rows) : T.next l r = T.row (r + 1) := ite_eq_left h
+
+/-- The number of the permutation that a third row ends. -/
+theorem index_eq {r : Nat} (third : r % 3 = 2) :
+    Bus.index (markedAtRow l restarts r) = ((r / 3 : Nat) : Ef) := by
+  have inverse : Ef.ofBase Bus.THIRD * 3 = 1 := by decide
+  show Ef.ofBase Bus.THIRD * (r : Ef) - 2 * Ef.ofBase Bus.THIRD = _
+  rw [show (r : Ef) = ((3 * (r / 3) + 2 : Nat) : Ef) from congrArg _ (by omega), Ef.natCast_add,
+    Ef.natCast_mul, show ((3 : Nat) : Ef) = 3 from rfl, show ((2 : Nat) : Ef) = 2 from rfl]
   grobner
 
+/-- A chain transition is the third row of a permutation. -/
+theorem third_of_chain {r : Nat} (chain : markedAtRow l restarts r Sel.TO_CHAIN = 1) :
+    r < 3 * l.permutations ∧ r % 3 = 2 :=
+  (flag_one ((selector_eq l restarts r (by decide)).symm.trans chain) : l.isSet r Sel.TO_CHAIN).1
+
+/-- In every third row of a permutation, the equations of its flags hold, and those that
+place the digest of a tree node in the next input. -/
+theorem Accepted.third_row (h : T.Accepted l restarts program words) {r : Nat}
+    (third : r < 3 * l.permutations ∧ r % 3 = 2) :
+    (∀ i < 12, Chips.flags (markedAtRow l restarts r) (T.row r) i = 0) ∧
+      ∀ i < 4, Chips.placed (T.row r) (T.next l r) i = 0 := by
+  have order := h.valid.order
+  constructor <;> intro i hi
+  · have e := h.chips r (by omega) (40 + i) (by unfold Chips.COUNT; omega)
+    rw [chip_permutation h.valid third.1, flag_false (by omega), flag_false (by omega),
+      flag_true third.2, piece_off _ (by omega), piece_at _ hi, piece_off _ (by omega),
+      piece_off _ (by omega), Poseidon2.thirdEquation, piece_off _ (by omega),
+      piece_off _ (by omega)] at e
+    grobner
+  · have e := h.chips r (by omega) (36 + i) (by unfold Chips.COUNT; omega)
+    rw [chip_permutation h.valid third.1, flag_false (by omega), flag_false (by omega),
+      flag_true third.2, piece_at _ hi, piece_off _ (by omega), piece_off _ (by omega),
+      piece_off _ (by omega), Poseidon2.thirdEquation, piece_off _ (by omega),
+      piece_off _ (by omega)] at e
+    grobner
+
 /-- The two flags of the next permutation in a chain. -/
-theorem Accepted.stop (h : T.Accepted l restarts program words) {r : Nat} (hr : r < l.rows)
-    (chain : markedAtRow l restarts r Sel.TO_CHAIN = 1) :
+theorem Accepted.stop (h : T.Accepted l restarts program words) {r : Nat}
+    (third : r < 3 * l.permutations ∧ r % 3 = 2) :
     (T.row r 61 = 0 ∨ T.row r 61 = 1) ∧
       (Bus.stop (T.row r) = 0 ∨ Bus.stop (T.row r) = 1) := by
-  have flags := h.flags hr chain
+  have flags := (h.third_row third).1
   have absorb := flags 0 (by decide)
   have node := flags 1 (by decide)
   have both := flags 2 (by decide)
@@ -1019,7 +1057,7 @@ theorem Accepted.start (h : T.Accepted l restarts program words) {r : Nat} (hr :
             markedAtRow l restarts r' 5 * Bus.stop _ = 0 ∨ markedAtRow l restarts r' 19 -
               Bus.fold _ + markedAtRow l restarts r' 5 * Bus.stop _ = 1
           rw [constant', fold', chain']
-          rcases (h.stop hr' chain').2 with e | e <;> rw [e]
+          rcases (h.stop (third_of_chain chain')).2 with e | e <;> rw [e]
           · exact .inl (by decide)
           · exact .inr (by decide)
         · refine .inr ?_
@@ -1095,7 +1133,7 @@ private theorem Accepted.memory_terms (h : T.Accepted l restarts program words) 
         show markedAtRow l restarts r Sel.TO_CHAIN = 1 from chain]
       by_cases low : k < 2
       · rw [ite_eq_left low]
-        rcases (h.stop hr chain).2 with e | e
+        rcases (h.stop (third_of_chain chain)).2 with e | e
         · exact .inl (by rw [e]; grobner)
         · rcases h.start hr chain e with b | b <;> rw [e, b]
           · exact .inl (by grobner)
@@ -1130,7 +1168,7 @@ private theorem Accepted.memory_terms (h : T.Accepted l restarts program words) 
     refine .inl ?_
     rcases kinds with ⟨a, b⟩ | ⟨a, b⟩ <;> rw [a, b]
     · exact .inr (by grobner)
-    · rcases (h.stop hr b).1 with e | e <;> rw [e]
+    · rcases (h.stop (third_of_chain b)).1 with e | e <;> rw [e]
       · exact .inr (by grobner)
       · exact .inl (by grobner)
 

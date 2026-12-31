@@ -11,6 +11,11 @@ commitments in `Compiled/Commit` at other cells, so the theorems about those
 apply. A row can also have lanes of a child verifier. They are listed, and they
 belong to the hypothesis of soundness and to the conclusion of completeness.
 
+The slice also has the second row of every fold of the program, in `chains`. The kernel
+checks that they agree with the folds of the commitment (`Canonical.shared`), and that the
+Merkle chains they name are disjoint ranges of the chain permutations (`Canonical.region`
+and `Canonical.disjoint`).
+
 The verifiers themselves are not here. Nothing below says that the statement of
 a child has a valid proof. -/
 namespace Rvm
@@ -34,8 +39,9 @@ def dotLanes (s : ProductionSlice) : List Dot := s.dots.flatMap fun r => decodeD
 def gateLanes (s : ProductionSlice) : List Gate :=
   s.gates.flatMap fun r => decodeGateRow r.words.chunk
 
-/-- The assignment satisfies every exported chunk for these public words. A chunk
-is unpacked first, and all of its lanes must hold. -/
+/-- The assignment satisfies every chunk of the commitment for these public words. A chunk
+is unpacked first, and all of its lanes must hold, also those that a child verifier uses.
+This says nothing about `chains`. They only matter for `Canonical` and `Trace.Absorbs`. -/
 structure Satisfies (s : ProductionSlice) (C : Compression) (F : Folding) (words : Nat → Fp)
     (a : Assignment) : Prop where
   fixed : ∀ c ∈ s.fixed, a c.1 = ⟨Fp.ofNat c.2.1, Fp.ofNat c.2.2.1, Fp.ofNat c.2.2.2⟩
@@ -46,6 +52,30 @@ structure Satisfies (s : ProductionSlice) (C : Compression) (F : Folding) (words
   dots : ∀ d ∈ s.dotLanes, d.Holds a
   gates : ∀ g ∈ s.gateLanes, g.Holds a
 
+/-- Two lists of ranges in the order of their starts, if both are in this order. -/
+def merge : List (Nat × Nat) → List (Nat × Nat) → List (Nat × Nat)
+  | [], ys => ys
+  | x :: xs, ys =>
+    ys.takeWhile (·.1 < x.1) ++ x :: merge xs (ys.dropWhile (·.1 < x.1))
+
+theorem mem_merge {p : Nat × Nat} : ∀ {xs ys : List (Nat × Nat)}, p ∈ xs ∨ p ∈ ys → p ∈ merge xs ys
+  | [], _, h => h.resolve_left List.not_mem_nil
+  | x :: xs, ys, h => by
+    rw [merge, List.mem_append, List.mem_cons]
+    rcases h with h | h
+    · rcases List.mem_cons.1 h with h | h
+      · exact .inr (.inl h)
+      · exact .inr (.inr (mem_merge (.inl h)))
+    · rw [← List.takeWhile_append_dropWhile (p := (·.1 < x.1)) (l := ys), List.mem_append] at h
+      exact h.imp_right fun h => .inr (mem_merge (.inr h))
+
+/-- First and last permutation of every Merkle chain of the program, by their position: two
+chains for each base fold and one for each extension fold. -/
+def spans (s : ProductionSlice) (baseFolds : Nat) : List (Nat × Nat) :=
+  merge ((s.chains.take baseFolds).flatMap fun c => [foldChain c.words.chunk,
+      (unpackControl c.words.chunk 3, unpackControl c.words.chunk 5)])
+    ((s.chains.drop baseFolds).map fun c => foldChain c.words.chunk)
+
 /-- Positions increase, so no chunk is listed twice. -/
 abbrev Increasing (rows : List Nat) : Prop := ∀ p ∈ rows.zip rows.tail, p.1 < p.2
 
@@ -53,11 +83,12 @@ abbrev Increasing (rows : List Nat) : Prop := ∀ p ∈ rows.zip rows.tail, p.1 
 structure Canonical (s : ProductionSlice) (l : Layout) : Prop where
   /-- All words are below the modulus. -/
   words : ∀ w ∈ s.values ++ s.folds.flatMap (fun r => r.first.words ++ r.second.words) ++
-    (s.digits ++ s.dots ++ s.gates).flatMap (·.words.words), w < P
+    (s.digits ++ s.dots ++ s.gates ++ s.chains).flatMap (·.words.words), w < P
   /-- All control entries are below `2^15`, so `pack_injective` applies. -/
   foldEntries : ∀ r ∈ s.folds,
     ValidControl (unpackControl r.first.chunk) ∧ ValidControl (unpackControl r.second.chunk)
-  entries : ∀ r ∈ s.digits ++ s.dots ++ s.gates, ValidControl (unpackControl r.words.chunk)
+  entries : ∀ r ∈ s.digits ++ s.dots ++ s.gates ++ s.chains,
+    ValidControl (unpackControl r.words.chunk)
   /-- Every fold and digit row has a meaning. -/
   decodes : none ∉ s.foldRows ∧ none ∉ s.digitRows
   /-- The machine row of chunk `i` is `programStart + i`. -/
@@ -73,11 +104,18 @@ structure Canonical (s : ProductionSlice) (l : Layout) : Prop where
     Increasing (s.dots.map (·.index)) ∧ Increasing (s.gates.map (·.index))
   /-- The constants follow the last program row and fill their block. -/
   constants : s.constantRow = l.programRows ∧ s.constants.length = Layout.CHUNK * l.constants
-  /-- The chains of the folds are disjoint ranges of chain permutations. -/
-  chains : (∀ r ∈ s.folds, 1 + l.hash + l.transcript ≤ (foldChain r.second.chunk).1 ∧
-      (foldChain r.second.chunk).2 < l.permutations) ∧
-    ∀ p ∈ s.folds.zip s.folds.tail,
-      (foldChain p.1.second.chunk).2 < (foldChain p.2.second.chunk).1
+  /-- `chains` has every fold of the program once. -/
+  complete : s.chains.map (·.index) =
+    (List.range (l.baseFolds + l.extFolds)).map fun j => 2 * j + 1
+  /-- The second row of a fold of the commitment is the entry of `chains` at its position.
+  If the two were different, no trace could absorb both. -/
+  shared : ∀ r ∈ s.folds, s.chains[r.index / 2]? = some ⟨r.index + 1, r.second⟩
+  /-- The chains of the whole program are ranges of chain permutations. By `shared` this
+  includes the folds of the commitment. -/
+  region : ∀ p ∈ s.spans l.baseFolds, 1 + l.hash + l.transcript ≤ p.1 ∧ p.2 < l.permutations
+  /-- The chains of the whole program are disjoint, also those of the child verifiers. -/
+  disjoint : (∀ p ∈ s.spans l.baseFolds, p.1 ≤ p.2) ∧
+    ∀ p ∈ (s.spans l.baseFolds).zip (s.spans l.baseFolds).tail, p.1.2 < p.2.1
 
 /-- The cells that the constraints fix, with their three lanes: `0`, `1`, `u` and `u²`. -/
 def FIXED_CELLS : List (Nat × Nat × Nat × Nat) :=

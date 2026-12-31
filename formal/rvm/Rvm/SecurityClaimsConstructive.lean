@@ -12,9 +12,10 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
   pack_roundtrip_and_injective :=
     ⟨fun _ _ _ _ => pack_word_lt_P, fun _ => unpack_pack, fun _ _ => pack_injective, pack_unpack⟩
   model_constants_match_rust :=
-    have ⟨modulus, half, hash, transcript, leaf, batch, generator, id, vkey, _⟩ :=
+    have ⟨modulus, half, hash, transcript, leaf, leaf16, node, batch, generator, id, vkey, _⟩ :=
       compiled_constants_agree
-    ⟨modulus, half, hash, transcript, leaf, batch, generator, id, vkey, by decide +kernel⟩
+    ⟨modulus, half, hash, transcript, leaf, leaf16, node, batch, generator, id, vkey,
+      by decide +kernel⟩
   aggregate_commit_slices_canonical := aggregate_commit_slices_canonical
   aggregate_commit_slices_pin_cells := aggregate_commit_slices_pin_cells
   batch_binding_and_domain_separation _ :=
@@ -34,7 +35,8 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
   budget_k2_single_chain_bridge_fits := ⟨admitted2_split, single_chain_bridge_fits_k2⟩
   rust_lean_drift_sample_matches :=
     ⟨compiled_digits_agree, compiled_capacity_agrees, compiled_hash_end_agrees, fun i hi =>
-      ⟨compiled_selectors_agree.1 i hi, compiled_selectors_agree.2 i hi⟩⟩
+      ⟨compiled_selectors_agree.1 i hi, compiled_selectors_agree.2 i hi⟩,
+      compiled_tree_hashes_agree, compiled_path_agrees, compiled_batches_agree⟩
   rust_lean_chips_match := compiled_chips_agree
   rust_lean_poseidon2_matches := ⟨compiled_permutation_rows_agree, compiled_permutation_agrees⟩
   rust_lean_lookups_match :=

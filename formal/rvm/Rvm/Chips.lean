@@ -100,6 +100,18 @@ def foldLast (middle x coins : Nat → Ef) : Ef :=
 /-- `2^-4`. -/
 def SIXTEENTH : Ef := Ef.ofBase (Digits.HALF ^ 4)
 
+/-- `coset_fold` of sixteen values at a point, with the scale of its output: four folds with
+one coin each, over the coset of the point. The equations of a fold row say that its value
+is this function of its leaf (`fold_rows`). -/
+def cosetFold (values : Nat → Ef) (point : Ef) (coins : Nat → Ef) : Ef :=
+  let inverses := fun j => point.inv ^ 2 ^ j
+  foldLast (foldFirst values inverses coins) inverses coins * SIXTEENTH
+
+/-- The values that the first row of a fold has: the ports of an extension fold, or the
+first columns of a base fold, where a coin batches the two leaves. -/
+def foldValues (base : Bool) (m : Nat → Ef) (i : Nat) : Ef :=
+  if base then m i + port m 12 * m (18 + i) else port m i
+
 /-- `Chips::folds`: the first and second rows of both kinds of folds. The kinds have
 their own selectors and share the equations. -/
 def folds (s m next : Nat → Ef) (i : Nat) : Ef :=
@@ -355,6 +367,54 @@ theorem constant_chip_iff_base {f : Nat → Fp} (nodup : points.Nodup)
       ∀ k < 16, (port (fun i => Ef.ofBase (f i)) k).isBase :=
   (batch_zero_iff nodup enough).trans constant_equations_iff
 
+/-- An equality row multiplies its weight by eight factors and squares its point eight
+times. The columns from 36 on have the values between. -/
+theorem equality_row_sound (h : ∀ i < 8, equality m i = 0) :
+    port m 10 = port m 9 * equalityProduct (port m) (port m 8) 8 ∧
+      port m 11 = port m 8 ^ 256 := by
+  have w0 := h 0 (by decide)
+  have x1 := h 1 (by decide)
+  have w1 := h 2 (by decide)
+  have x2 := h 3 (by decide)
+  have w2 := h 4 (by decide)
+  have x3 := h 5 (by decide)
+  have w3 := h 6 (by decide)
+  have x4 := h 7 (by decide)
+  simp only [equality, Nat.reduceDiv, Nat.reduceMod, Nat.reduceMul, Nat.reduceAdd, Nat.reduceSub,
+    ite_true, Nat.one_ne_zero, Nat.reduceEqDiff, ite_false, Nat.zero_div, Nat.zero_mod,
+    Nat.mul_zero, Nat.zero_add] at w0 x1 w1 x2 w2 x3 w3 x4
+  generalize triple m 36 = p1 at *
+  generalize triple m 39 = p2 at *
+  generalize triple m 42 = p3 at *
+  generalize triple m 45 = v1 at *
+  generalize triple m 48 = v2 at *
+  generalize triple m 51 = v3 at *
+  generalize port m 8 = x at *
+  have power (y : Ef) (n : Nat) : y ^ (4 * n) = (y ^ n) * (y ^ n) * ((y ^ n) * (y ^ n)) := by
+    rw [show 4 * n = (n + n) + (n + n) by omega, Semiring.pow_add, Semiring.pow_add]
+  have e1 : p1 = x ^ 4 := by grobner
+  have e2 : p2 = x ^ 16 := by rw [show 16 = 4 * 4 from rfl, power, ← e1]; grobner
+  have e3 : p3 = x ^ 64 := by rw [show 64 = 4 * 16 from rfl, power, ← e2]; grobner
+  have e4 : port m 11 = x ^ 256 := by rw [show 256 = 4 * 64 from rfl, power, ← e3]; grobner
+  refine ⟨?_, e4⟩
+  have double (n : Nat) : x ^ (n + n) = x ^ n * x ^ n := Semiring.pow_add ..
+  have minus (y : Ef) : y + -1 = y - 1 := by grobner
+  have x2 : x ^ 2 = x * x := Semiring.pow_two x
+  simp only [equalityProduct, Nat.reducePow]
+  rw [show x ^ 8 = _ from double 4, show x ^ 32 = _ from double 16, show x ^ 128 = _ from double 64,
+    x2, ← e1, ← e2, ← e3, Semiring.pow_one]
+  simp only [minus] at w0 w1 w2 w3
+  clear h x1 e1 e2 e3 e4 power double minus x2
+  generalize port m 0 * (x - 1) + 1 = a0 at *
+  generalize port m 1 * (x * x - 1) + 1 = a1 at *
+  generalize port m 2 * (p1 - 1) + 1 = a2 at *
+  generalize port m 3 * (p1 * p1 - 1) + 1 = a3 at *
+  generalize port m 4 * (p2 - 1) + 1 = a4 at *
+  generalize port m 5 * (p2 * p2 - 1) + 1 = a5 at *
+  generalize port m 6 * (p3 - 1) + 1 = a6 at *
+  generalize port m 7 * (p3 * p3 - 1) + 1 = a7 at *
+  grobner
+
 /-- A digit row is accepted exactly if its 47 equations hold. `Digits.digits_sound` says
 what they mean. -/
 theorem digits_chip_iff (nodup : points.Nodup) (enough : 47 ≤ points.length) :
@@ -413,52 +473,88 @@ theorem folds_absent {s m next : Nat → Ef} (base : s Sel.BASE = 0) (ext : s Se
   rw [folds_second base ext, base', ext']
   grobner
 
-/-- The two rows of an extension fold with zero coins. The first row has the leaf in its
-ports. The second has the value in port 5, its point in port 13, and in column 19 the
-point `X` of the leaf, which its Merkle chain computes. The value is the mean of the leaf
-and the point is `X^16`. -/
-theorem extension_fold_zero_coins {s s' m m' next : Nat → Ef}
-    (first : s Sel.EXT = 1 ∧ s Sel.BASE = 0 ∧ s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0)
-    (second : s' (Sel.EXT + 1) = 1 ∧ s' Sel.BASE = 0 ∧ s' (Sel.BASE + 1) = 0 ∧ s' Sel.EXT = 0)
-    (hold : ∀ i < COUNT, folds s m m' i = 0) (hold' : ∀ i < COUNT, folds s' m' next i = 0)
-    (zero : ∀ i < 4, port m' (1 + i) = 0) :
-    port m' 5 = sumTo (port m) 16 * SIXTEENTH ∧ port m' 13 = m' 19 ^ 16 := by
-  obtain ⟨ext, base, base', ext'⟩ := first
+/-- The two rows of a fold. The first has the leaf in its ports. The second has the coins in
+ports 1 to 4, the value in port 5, its point in port 13, and in column 19 the point `X` of
+the leaf, which its Merkle chain computes. The value is the fold of the leaf at `X`, and its
+point is `X^16`. -/
+theorem fold_rows {base : Bool} {s s' m m' next : Nat → Ef}
+    (first : s Sel.BASE = (if base then 1 else 0) ∧ s Sel.EXT = (if base then 0 else 1) ∧
+      s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0)
+    (second : s' Sel.BASE = 0 ∧ s' Sel.EXT = 0 ∧ s' (Sel.BASE + 1) = (if base then 1 else 0) ∧
+      s' (Sel.EXT + 1) = if base then 0 else 1)
+    (hold : ∀ i < COUNT, folds s m m' i = 0) (hold' : ∀ i < COUNT, folds s' m' next i = 0) :
+    port m' 5 = cosetFold (foldValues base m) (m' 19) (fun j => port m' (1 + j)) ∧
+      port m' 13 = m' 19 ^ 16 := by
+  have on : (if base then 1 else 0) + (if base then 0 else 1) = (1 : Ef) := by
+    cases base <;> decide
+  -- Each equation of the second row squares the point and its inverse.
+  obtain ⟨base₂, ext₂, base', ext'⟩ := second
+  have row (j : Nat) (hj : j < 7) := hold' (0 + j) (by unfold COUNT; omega)
+  simp only [folds_second base₂ ext₂, base', ext', on] at row
+  have value (j : Nat) (hj : j < 7) := by
+    have h := row j hj
+    rw [piece_at _ hj, piece_off _ (by omega), Semiring.mul_zero, Semiring.add_zero,
+      Semiring.one_mul] at h
+    exact h
+  have e0 := value 0 (by decide)
+  have e1 := value 1 (by decide)
+  have e2 := value 2 (by decide)
+  have e3 := value 3 (by decide)
+  have e4 := value 4 (by decide)
+  have e5 := value 5 (by decide)
+  have e6 := value 6 (by decide)
+  simp only [ite_true, Nat.reduceEqDiff, ite_false, Nat.reduceAdd] at e0 e1 e2 e3 e4 e5 e6
+  have nonzero : m' 19 ≠ 0 := fun zero => by
+    rw [zero] at e3
+    exact absurd (show (1 : Ef) = 0 by grobner) (by decide)
+  have cancel := Ef.mul_inv_cancel nonzero
+  have i0 : m' 0 = (m' 19).inv ^ 2 ^ 0 := by
+    show m' 0 = (m' 19).inv ^ 1
+    grobner
+  have i1 : m' 1 = (m' 19).inv ^ 2 ^ 1 := by
+    rw [show (2 : Nat) ^ 1 = 2 ^ 0 + 2 ^ 0 from rfl, Semiring.pow_add, ← i0]
+    grobner
+  have i2 : m' 2 = (m' 19).inv ^ 2 ^ 2 := by
+    rw [show (2 : Nat) ^ 2 = 2 ^ 1 + 2 ^ 1 from rfl, Semiring.pow_add, ← i1]
+    grobner
+  have i3 : m' 18 = (m' 19).inv ^ 2 ^ 3 := by
+    rw [show (2 : Nat) ^ 3 = 2 ^ 2 + 2 ^ 2 from rfl, Semiring.pow_add, ← i2]
+    grobner
   constructor
-  · have ⟨mean, last, _⟩ := coset_fold_zero_coins (fun i => port m i)
-      (fun j => if j = 3 then m' 18 else m' j) (coins := fun j => port m' (1 + j)) zero
+  · obtain ⟨base₁, ext₁, base₀, ext₀⟩ := first
+    have values : (fun i => (if base then 0 else 1) * port m i + (if base then 1 else 0) * m i +
+        (if base then 1 else 0) * port m 12 * m (18 + i)) = foldValues base m := funext fun i => by
+      unfold foldValues
+      cases base
+      · simp only [Bool.false_eq_true, ite_false]
+        grobner
+      · simp only [ite_true]
+        grobner
     have middle (g : Nat) (hg : g < 4) : triple m (48 + 3 * g) =
-        port m g + port m (g + 4) + port m (g + 8) + port m (g + 12) := by
+        foldFirst (foldValues base m) (fun j => (m' 19).inv ^ 2 ^ j) (fun j => port m' (1 + j)) g := by
       have h := hold (0 + g) (by unfold COUNT; omega)
-      simp only [folds, ext, base, base', ext', piece_at _ hg] at h
+      simp only [folds, ext₁, base₁, base₀, ext₀, piece_at _ hg, values, on] at h
       rw [piece_off _ (by omega), piece_off _ (by omega)] at h
-      have leaf : (fun i => 1 * port m i + 0 * m i + 0 * port m 12 * m (18 + i)) =
-          fun i => port m i := funext fun i => by grobner
-      rw [leaf, mean] at h
+      have same : foldFirst (foldValues base m) (fun j => if j = 3 then m' 18 else m' j)
+          (fun j => port m' (1 + j)) g = foldFirst (foldValues base m)
+            (fun j => (m' 19).inv ^ 2 ^ j) (fun j => port m' (1 + j)) g := by
+        simp only [foldFirst, show ¬(0 = 3) by decide, Nat.reduceEqDiff, ite_false, ← i0, ← i1]
+      rw [same] at h
       grobner
     have h := hold (4 + 0) (by decide)
-    simp only [folds, ext, base, base', ext', piece_at _ (show 0 < 1 by decide)] at h
-    rw [piece_off _ (by omega), piece_off _ (by omega), last, middle 0 (by decide),
-      middle 1 (by decide), middle 2 (by decide), middle 3 (by decide)] at h
-    simp only [sumTo, Nat.reduceAdd, Nat.zero_add] at h ⊢
+    simp only [folds, ext₁, base₁, base₀, ext₀, piece_at _ (show 0 < 1 by decide), on] at h
+    rw [piece_off _ (by omega), piece_off _ (by omega)] at h
+    have same : foldLast (fun g => triple m (48 + 3 * g)) (fun j => if j = 3 then m' 18 else m' j)
+        (fun j => port m' (1 + j)) = foldLast (foldFirst (foldValues base m)
+          (fun j => (m' 19).inv ^ 2 ^ j) fun j => port m' (1 + j))
+            (fun j => (m' 19).inv ^ 2 ^ j) fun j => port m' (1 + j) := by
+      simp only [foldLast, fold4, Nat.reduceEqDiff, ite_false, ite_true, ← i2, ← i3,
+        middle 0 (by decide), middle 1 (by decide), middle 2 (by decide), middle 3 (by decide)]
+    rw [same] at h
+    unfold cosetFold
+    dsimp only
     grobner
-  · obtain ⟨ext', base, base', ext⟩ := second
-    have row (j : Nat) (hj : j < 7) := hold' (0 + j) (by unfold COUNT; omega)
-    simp only [folds_second base ext, base', ext'] at row
-    have value (j : Nat) (hj : j < 7) := by
-      have h := row j hj
-      rw [piece_at _ hj, piece_off _ (by omega)] at h
-      exact h
-    have e0 := value 0 (by decide)
-    have e1 := value 1 (by decide)
-    have e2 := value 2 (by decide)
-    have e3 := value 3 (by decide)
-    have e4 := value 4 (by decide)
-    have e5 := value 5 (by decide)
-    have e6 := value 6 (by decide)
-    simp only [ite_true, Nat.reduceEqDiff, ite_false, Nat.reduceAdd] at e0 e1 e2 e3 e4 e5 e6
-    show m' 39 + Ef.U * m' 40 + Ef.U2 * m' 41 = m' 19 ^ 16
-    -- Each step squares the point and its inverse.
+  · show m' 39 + Ef.U * m' 40 + Ef.U2 * m' 41 = m' 19 ^ 16
     have h1 : m' 19 * m' 0 = 1 := by grobner
     have h2 : m' 19 ^ 2 * m' 1 = 1 := by grobner
     have h4 : (m' 19 ^ 2) ^ 2 * m' 2 = 1 := by grobner
@@ -468,6 +564,26 @@ theorem extension_fold_zero_coins {s s' m m' next : Nat → Ef}
     rw [power]
     generalize (((m' 19 ^ 2) ^ 2) ^ 2) ^ 2 = y at h16 ⊢
     grobner
+
+/-- A fold depends on sixteen values and four coins. -/
+theorem cosetFold_congr {v w : Nat → Ef} {x y : Ef} {c d : Nat → Ef} (values : ∀ i < 16, v i = w i)
+    (point : x = y) (coins : ∀ j < 4, c j = d j) : cosetFold v x c = cosetFold w y d := by
+  subst point
+  have first (z : Nat → Ef) (g : Nat) (hg : g < 4) : foldFirst v z c g = foldFirst w z d g := by
+    unfold foldFirst fold4
+    dsimp only
+    rw [coins 0 (by decide), coins 1 (by decide), values (g + 4 * 0) (by omega),
+      values (g + 4 * 1) (by omega), values (g + 4 * 2) (by omega), values (g + 4 * 3) (by omega)]
+  unfold cosetFold foldLast fold4
+  dsimp only
+  rw [coins 2 (by decide), coins 3 (by decide), first _ 0 (by decide), first _ 1 (by decide),
+    first _ 2 (by decide), first _ 3 (by decide)]
+
+/-- With zero coins the value is the mean of the leaf. -/
+theorem cosetFold_zero_coins (values : Nat → Ef) (point : Ef) {coins : Nat → Ef}
+    (zero : ∀ i < 4, coins i = 0) :
+    cosetFold values point coins = sumTo values 16 * SIXTEENTH :=
+  congrArg (· * SIXTEENTH) (coset_fold_zero_coins values _ zero).2.2
 
 /-- The control columns that the two rows of an extension fold do not use are zero: the
 pointers 61 to 63 of the first row, and in the second the columns of a second tree. -/
@@ -492,24 +608,6 @@ theorem extension_fold_unused {s s' m m' next next' : Nat → Ef}
     have h := hold' (7 + j) (by unfold COUNT; omega)
     rw [folds_second base ext, base', ext', piece_off _ (by omega), piece_at _ hj] at h
     grobner
-
-/-- So a fold row in the mode of `Circuit::compress` has the outputs that
-`FoldRow.Holds` asks for, with `compressionFolding` for the arbitrary fold there. The
-hypothesis on `m' 19` is that its chain of index zero ends in the point `7`. -/
-theorem extension_fold_compresses {s s' m m' next : Nat → Ef} {a : Assignment} {f : FoldRow}
-    (first : s Sel.EXT = 1 ∧ s Sel.BASE = 0 ∧ s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0)
-    (second : s' (Sel.EXT + 1) = 1 ∧ s' Sel.BASE = 0 ∧ s' (Sel.BASE + 1) = 0 ∧ s' Sel.EXT = 0)
-    (hold : ∀ i < COUNT, folds s m m' i = 0) (hold' : ∀ i < COUNT, folds s' m' next i = 0)
-    (leaf : ∀ k < 16, port m k = a (f.leaf + k)) (coins : ∀ i < 4, port m' (1 + i) = a (f.coins + i))
-    (value : port m' 5 = a f.value) (point : port m' 13 = a (f.value + 1)) (shift : m' 19 = 7)
-    (h : f.Compresses a) :
-    a f.value = (compressionFolding fun i => a (f.leaf + i)).1 ∧
-      a (f.value + 1) = (compressionFolding fun i => a (f.leaf + i)).2 := by
-  have ⟨mean, power⟩ := extension_fold_zero_coins first second hold hold' fun i hi =>
-    (coins i hi).trans (h.2.2.2 i hi)
-  rw [← value, ← point, mean, power, shift]
-  refine ⟨congrArg (· * SIXTEENTH) (sumTo_congr fun k hk => ?_), rfl⟩
-  exact (leaf k hk).trans (congrArg (fun i => a (f.leaf + i)) (Nat.mod_eq_of_lt hk).symm)
 
 end Chips
 

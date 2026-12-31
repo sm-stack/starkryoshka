@@ -1,4 +1,4 @@
-import Rvm.Memory
+import Rvm.Chain
 import Rvm.Production
 
 /-! From an accepted trace to the contracts of `Rvm.Circuit` and `Rvm.Production`.
@@ -8,16 +8,20 @@ their cells. The program hash receives each chunk where it absorbs it. So the co
 columns (`program_row`) and the constants (`constant_row`) are the chunks in the hash
 input. An address that a chip reads is a cell, hence below `2^15`, and `unpack_pack`
 recovers it from the packed word although no equation bounds the column. With the chips
-and `Accepted.memory_bus_coherent` this gives the contract of every gate, dot and digit
-row (`gate_row`, `dot_row`, `digit_row`), of the two rows of an extension fold
-(`fold_row`) and of the pinned cells (`pinned`).
+and `Accepted.memory_bus_coherent` this gives the contract of every gate, dot, digit,
+seventh power and equality row (`gate_row`, `dot_row`, `digit_row`, `sbox_row`,
+`equality_row`) and of the pinned cells (`pinned`).
 
-A fold takes the point and the digest of its leaf from a chain of permutations. No theorem
-here follows such a chain, so `fold_row` has what the chain delivers as its hypothesis,
-`ChainEnds`. `slice_satisfies` puts all rows together, and `ChainsEnd` is its one
-hypothesis about rows. `program_digest` says that the claimed program digest is the sponge
-hash of the absorbed chunks. That these are the chunks of one known program, `Absorbs`,
-follows from the collision resistance of that sponge, which is no theorem either. -/
+The two rows of a fold take the point and the digest of each leaf from a Merkle chain.
+With `Accepted.chain_sound` they authenticate the leaf in the memory and fold it, for any
+number of levels (`extension_fold_row`, `base_fold_row`). `chain_sound` needs that no other
+chain starts inside of this one. `Accepted.alone` derives this for every fold of a program,
+because the chunks of the program name disjoint chains.
+
+`slice_satisfies` puts all rows of the commitment together. `program_digest` says that the
+claimed program digest is the sponge hash of the absorbed chunks. That these are the chunks
+of one known program is the hypothesis `Absorbs`. It follows from the collision resistance
+of that sponge, which is no theorem. -/
 namespace Rvm
 
 open Lean.Grind (Semiring)
@@ -39,72 +43,81 @@ private theorem code_rest : ∀ K ∈ kinds, ∀ k < TERMS, 21 ≤ k → tag (of
 private theorem code_program : ∀ K ∈ kinds, ∀ b < 18, 9 ≤ b → ofKind K b = 1 →
     program (ofKind K) = 1 ∧ ofKind K 19 = 0 ∧ ofKind K 3 = 0 ∧ ofKind K 6 = 0 := by decide +kernel
 
-private theorem wired_kinds : ∀ K ∈ kinds, (ofKind K 15 = 1 → K = [15]) ∧
-    (ofKind K 17 = 1 → K = [17]) ∧ (ofKind K 13 = 1 → K = [13]) := by decide +kernel
+/-- The block of a program row is its kind. -/
+private theorem single_kinds : ∀ K ∈ kinds, ∀ b < 18, 9 ≤ b → ofKind K b = 1 → K = [b] := by
+  decide +kernel
 
 private theorem code_constant : ∀ K ∈ kinds, ofKind K 19 = 1 → K = [18, 19] := by decide +kernel
-
-private theorem fold_kinds : ∀ K ∈ kinds, (ofKind K 11 = 1 → K = [11]) ∧
-    (ofKind K 12 = 1 → K = [12]) := by decide +kernel
-
-/-- The slots with the tag of a chain state: the requests of both folds, the state of a
-chain permutation, and what a chain passes on. -/
-private theorem state_slots : ∀ K ∈ kinds, ∀ k < TERMS, tag (ofKind K) k = 3 →
-    k = 16 ∨ k = 20 ∨ k = 21 := by decide +kernel
-
-private theorem state_kinds : ∀ K ∈ kinds,
-    (tag (ofKind K) 16 = 3 → ofKind K 10 = 1 ∧ ofKind K 4 = 0 ∧ ofKind K 5 = 0) ∧
-    (tag (ofKind K) 20 = 3 →
-      ofKind K 6 = 1 ∧ program (ofKind K) = 0 ∧ ofKind K 19 = 0 ∧ ofKind K 3 = 0) ∧
-    (tag (ofKind K) 21 = 3 → ofKind K 19 = 0 ∧ ofKind K 3 = 0 ∧
-      (fold (ofKind K) = 1 ∧ ofKind K 5 = 0 ∨ fold (ofKind K) = 0 ∧ ofKind K 5 = 1)) := by
-  decide +kernel
 
 section
 variable {s m : Nat → Ef}
 
-/-- The first row of an extension fold reads one leaf. -/
-private theorem first_fold_ports (kind : IsKind s [11]) (l : Layout) (k : Nat) :
-    portAddress l s m k = m 60 + (k : Ef) := by
-  have h (i : Nat) (hi : i ∈ used) (ne : (i == 11) = false) : s i = 0 := by
-    rw [kind i hi, ofKind, List.contains_cons, ne]
-    rfl
-  have one : s 11 = 1 := kind 11 (by decide)
-  simp only [portAddress, wired, fold, Sel.MEMORY, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.TRANSCRIPT,
-    Sel.EQUALITY, Sel.BASE, Sel.EXT, Sel.DIGITS, Nat.reduceAdd, h 4 (by decide) rfl,
-    h 9 (by decide) rfl, h 10 (by decide) rfl, h 12 (by decide) rfl, h 13 (by decide) rfl,
-    h 14 (by decide) rfl, h 15 (by decide) rfl, h 16 (by decide) rfl, h 17 (by decide) rfl,
-    h 18 (by decide) rfl, one, Semiring.zero_mul, Semiring.one_mul, Ef.zero_add, Semiring.add_zero,
-    ite_self]
+private theorem IsKind.off {b : Nat} (kind : IsKind s [b]) (i : Nat) (hi : i ∈ used)
+    (ne : i ≠ b) : s i = 0 := by
+  rw [kind i hi, ofKind, List.contains_cons, beq_false_of_ne ne]
+  rfl
 
-/-- The second row reads four coins, the value with its point, the index, the digest and
-the generator. -/
-private theorem second_fold_ports (kind : IsKind s [12]) (l : Layout) (k : Nat) :
-    portAddress l s m k = if k = 0 then 0 else if k < 5 then m 60 + ((k - 1 : Nat) : Ef)
+/-- The first row of a fold reads the leaf of an extension fold, or both leaves of a base
+fold and the coin that batches them. -/
+private theorem first_fold_ports {base : Bool} (kind : IsKind s [if base then 9 else 11])
+    (l : Layout) (k : Nat) : portAddress l s m k =
+      if base then (if k < 6 then m 60 + (k : Ef) else if k < 12 then m 61 + ((k - 6 : Nat) : Ef)
+        else if k = 12 then m 62 else 0) else m 60 + (k : Ef) := by
+  cases base
+  · have h := kind.off
+    have one : s 11 = 1 := kind 11 (by decide)
+    simp only [Bool.false_eq_true, ite_false] at h ⊢
+    simp only [portAddress, wired, fold, Sel.MEMORY, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.TRANSCRIPT,
+      Sel.EQUALITY, Sel.BASE, Sel.EXT, Sel.DIGITS, Nat.reduceAdd, h 4 (by decide) (by decide),
+      h 9 (by decide) (by decide), h 10 (by decide) (by decide), h 12 (by decide) (by decide),
+      h 13 (by decide) (by decide), h 14 (by decide) (by decide), h 15 (by decide) (by decide),
+      h 16 (by decide) (by decide), h 17 (by decide) (by decide), h 18 (by decide) (by decide), one,
+      Semiring.zero_mul, Semiring.one_mul, Ef.zero_add, Semiring.add_zero, ite_self]
+  · have h := kind.off
+    have one : s 9 = 1 := kind 9 (by decide)
+    simp only [ite_true] at h ⊢
+    simp only [portAddress, wired, fold, Sel.MEMORY, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.TRANSCRIPT,
+      Sel.EQUALITY, Sel.BASE, Sel.EXT, Sel.DIGITS, Nat.reduceAdd, h 4 (by decide) (by decide),
+      h 10 (by decide) (by decide), h 11 (by decide) (by decide), h 12 (by decide) (by decide),
+      h 13 (by decide) (by decide), h 14 (by decide) (by decide), h 15 (by decide) (by decide),
+      h 16 (by decide) (by decide), h 17 (by decide) (by decide), h 18 (by decide) (by decide), one,
+      Semiring.zero_mul, Semiring.one_mul, Ef.zero_add, Semiring.add_zero, ite_self]
+
+/-- The second row reads four coins, the value with its point, the index, the generator and
+one digest, or two for a base fold. -/
+private theorem second_fold_ports {base : Bool} (kind : IsKind s [if base then 10 else 12])
+    (l : Layout) (k : Nat) (hk : k ≠ 10 ∧ k ≠ 11) : portAddress l s m k =
+      if k = 0 then 0 else if k < 5 then m 60 + ((k - 1 : Nat) : Ef)
       else if k = 5 then m 61 else if k = 7 then m 62 else if k = 8 then m 48
       else if k = 9 then m 48 + 1 else if k = 12 then m 63 else if k = 13 then m 61 + 1 else 0 := by
-  have h (i : Nat) (hi : i ∈ used) (ne : (i == 12) = false) : s i = 0 := by
-    rw [kind i hi, ofKind, List.contains_cons, ne]
-    rfl
-  have one : s 12 = 1 := kind 12 (by decide)
-  simp only [portAddress, wired, fold, Sel.MEMORY, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.TRANSCRIPT,
-    Sel.EQUALITY, Sel.BASE, Sel.EXT, Sel.DIGITS, Nat.reduceAdd, h 4 (by decide) rfl,
-    h 9 (by decide) rfl, h 10 (by decide) rfl, h 11 (by decide) rfl, h 13 (by decide) rfl,
-    h 14 (by decide) rfl, h 15 (by decide) rfl, h 16 (by decide) rfl, h 17 (by decide) rfl,
-    h 18 (by decide) rfl, one, Semiring.zero_mul, Semiring.one_mul, Ef.zero_add, Semiring.add_zero,
-    ite_self]
+  have h := kind.off
+  have one : fold s = 1 := (kind.closed 0).2.2.trans (by cases base <;> decide)
+  have wired : wired s = 0 := kind.program.2.trans (by cases base <;> decide)
+  have zero (i : Nat) (hi : i ∈ [4, 9, 11, 13, 14, 15, 17, 18]) : s i = 0 :=
+    h i ((show ∀ i ∈ [4, 9, 11, 13, 14, 15, 17, 18], i ∈ used by decide) i hi)
+      ((show ∀ i ∈ [4, 9, 11, 13, 14, 15, 17, 18], i ≠ if base then 10 else 12 by
+        cases base <;> decide) i hi)
+  simp only [portAddress, wired, one, Sel.MEMORY, Sel.GATE, Sel.DOT, Sel.TRANSCRIPT, Sel.EQUALITY,
+    Sel.BASE, Sel.EXT, Sel.DIGITS, zero 4 (by decide), zero 9 (by decide), zero 11 (by decide),
+    zero 13 (by decide), zero 14 (by decide), zero 15 (by decide), zero 17 (by decide),
+    zero 18 (by decide), hk.1, hk.2, Semiring.zero_mul, Semiring.mul_zero, Semiring.one_mul,
+    Ef.zero_add, Semiring.add_zero, ite_self, ite_false]
+
+/-- The second digest of a base fold. -/
+private theorem second_digest_ports (kind : IsKind s [10]) (l : Layout) :
+    portAddress l s m 10 = m 49 ∧ portAddress l s m 11 = m 49 + 1 := by
+  have h := kind.off
+  have one : s 10 = 1 := kind 10 (by decide)
+  constructor <;>
+    simp only [portAddress, Bus.wired, fold, Sel.MEMORY, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.TRANSCRIPT,
+      Sel.EQUALITY, Sel.BASE, Sel.EXT, Sel.DIGITS, Nat.reduceAdd, Nat.reduceLT, Nat.reduceEqDiff,
+      h 4 (by decide) (by decide), h 9 (by decide) (by decide), h 11 (by decide) (by decide),
+      h 12 (by decide) (by decide), h 13 (by decide) (by decide), h 14 (by decide) (by decide),
+      h 15 (by decide) (by decide), h 16 (by decide) (by decide), h 17 (by decide) (by decide),
+      h 18 (by decide) (by decide), one, Semiring.zero_mul, Semiring.mul_zero, Semiring.one_mul,
+      Ef.zero_add, Semiring.add_zero, ite_self, ite_false, ite_true]
 
 end
-
-/-- The rows of the program are the ones of its blocks. -/
-private theorem program_eq {s : Nat → Ef} {K : List Nat} (h : IsKind s K) :
-    program s = program (ofKind K) ∧ wired s = wired (ofKind K) := by
-  have v := fun i m => h i m
-  constructor <;>
-    simp only [program, leaf, wired, fold, Sel.GATE, Sel.DOT, Sel.SBOX, Sel.EQUALITY, Sel.BASE,
-      Sel.EXT, Sel.DIGITS, Nat.reduceAdd, v 9 (by decide), v 10 (by decide), v 11 (by decide),
-      v 12 (by decide), v 13 (by decide), v 14 (by decide), v 15 (by decide), v 16 (by decide),
-      v 17 (by decide)]
 
 end Bus
 
@@ -127,9 +140,6 @@ theorem selector_block (valid : l.Valid) (restarts : List Nat) {r b : Nat} (hb :
   have := valid.order
   rw [selector_eq _ _ _ (by unfold Sel.HASH_LAST Sel.INDEX; omega)]
   exact flag_true ((isSet_block hb).2 ⟨by omega, start, block⟩)
-
-private theorem next_eq {r : Nat} (h : r + 1 < l.rows) : T.next l r = T.row (r + 1) :=
-  ite_eq_left h
 
 /-- Chunk `i` in the input of the program hash. Permutation `i / 3 + 1` absorbs it. -/
 def absorbed (T : Trace) (i : Nat) : Chunk := fun j => T.main (3 * (i / 3) + 3) (4 * (i % 3) + j)
@@ -186,7 +196,7 @@ private theorem Accepted.code_terms (h : T.Accepted l restarts program words) {t
       · exact .inr (.inl e)
       · exact .inr (.inr ⟨e, by decide⟩)
     · exact .inr ((Bus.code_rest K hK _ hk (by omega) first).imp_right fun e => ⟨e.1, by omega⟩)
-  have program := Bus.program_eq kind
+  have program := kind.program
   have fold := (kind.closed 0).2.2
   rcases cases with ⟨rfl, one, constant, hash⟩ | rfl | ⟨rfl, lt⟩
   · refine .inl (.inr ?_)
@@ -253,7 +263,7 @@ theorem Accepted.program_row (h : T.Accepted l restarts program words) {r : Nat}
   rw [s b ((show ∀ b < 18, 9 ≤ b → b ∈ Bus.used by decide) b b18 b9)] at bit
   have ⟨one, constant, hash, own⟩ := Bus.code_program K hK b b18 b9 bit
   rw [← s _ (by decide)] at constant hash own
-  rw [← (Bus.program_eq kind).1] at one
+  rw [← kind.program.1] at one
   have entry (i : Nat) : (T.term l restarts r 20).entry i =
       Bus.instruction l (markedAtRow l restarts r) (T.row r) i := by
     show Bus.instruction l _ _ i + markedAtRow l restarts r 19 * _ + markedAtRow l restarts r 3 * _ +
@@ -305,7 +315,7 @@ theorem Accepted.constant_row (h : T.Accepted l restarts program words) {q j : N
   have bit : markedAtRow l restarts (l.memoryStart + (1 + q)) 19 = 1 :=
     (selector_eq _ _ _ (by decide)).trans (flag_true ⟨by omega, by omega⟩)
   obtain rfl := Bus.code_constant K hK ((s 19 (by decide)).symm.trans bit)
-  have program := Bus.program_eq kind
+  have program := kind.program
   have ⟨num, entry⟩ := code_entries (T := T) (s 5 (by decide)) (s 6 (by decide)) program.1
     program.2 (kind.closed 0).2.2 (s 13 (by decide)) hj
   rw [bit, s 3 (by decide), show Bus.ofKind [18, 19] 3 = 0 from rfl] at num entry
@@ -351,74 +361,87 @@ private theorem cell_small (valid : l.Valid) {n : Nat} (h : n < 16 * l.memory) :
 /-- The address columns of row `r`. -/
 def addresses (T : Trace) (r k : Nat) : Nat := (T.main r (48 + k)).val
 
-/-- A gate or dot row: its addresses are the entries of its chunk, and every port has the
-value of the cell that its address names. -/
+/-- A gate, dot or seventh power row: its addresses are the entries of its chunk, and every
+port has the value of the cell that its address names. The last four ports of a seventh
+power row are not wired. -/
 private theorem Accepted.wired_row (h : T.Accepted l restarts program words) {r b : Nat}
-    (hb : b = 15 ∨ b = 17) (low : l.programStart ≤ r) (high : r < l.memoryStart)
+    (hb : b = 15 ∨ b = 16 ∨ b = 17) (low : l.programStart ≤ r) (high : r < l.memoryStart)
     (block : l.block r = some b) :
-    (unpackControl (T.absorbed (r - l.programStart)) = fun k : Fin 16 => T.addresses r k) ∧
-      Chips.Reads (T.memory l) (T.row r) (T.addresses r) := by
+    ∀ k : Fin 16, (k.val < 12 ∨ b ≠ 16) →
+      unpackControl (T.absorbed (r - l.programStart)) k = T.addresses r k ∧
+        port (T.row r) k = T.memory l (T.addresses r k) := by
   have order := h.valid.order
   obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts r
   have s := fun i m => kind i m
   have bit := selector_block h.valid restarts (by omega) low block
-  have single : K = [b] := by
-    rcases hb with rfl | rfl
-    · exact (Bus.wired_kinds K hK).1 ((s _ (by decide)).symm.trans bit)
-    · exact (Bus.wired_kinds K hK).2.1 ((s _ (by decide)).symm.trans bit)
+  have single : K = [b] := Bus.single_kinds K hK b (by omega) (by omega)
+    ((s _ (by rcases hb with rfl | rfl | rfl <;> decide)).symm.trans bit)
   subst single
   have off (i : Nat) (hi : i ∈ [4, 5, 9, 10, 11, 12, 13, 14, 18]) : markedAtRow l restarts r i = 0 := by
     rw [s i ((show ∀ i ∈ [4, 5, 9, 10, 11, 12, 13, 14, 18], i ∈ Bus.used by decide) i hi)]
-    rcases hb with rfl | rfl <;> revert i <;> decide
-  have gate := s 17 (by decide)
-  have dot := s 15 (by decide)
-  have sbox := s 16 (by decide)
-  have sum : markedAtRow l restarts r 17 + markedAtRow l restarts r 15 = 1 ∧
-      markedAtRow l restarts r 16 = 0 := by
-    rw [gate, dot, sbox]
-    rcases hb with rfl | rfl <;> decide
-  have wired : Bus.wired (markedAtRow l restarts r) = 1 := by
-    show markedAtRow l restarts r 17 + markedAtRow l restarts r 15 + markedAtRow l restarts r 16 = 1
-    rw [sum.1, sum.2]
-    decide
-  have fold : Bus.fold (markedAtRow l restarts r) = 0 := by
-    show markedAtRow l restarts r 10 + markedAtRow l restarts r 12 = 0
-    rw [off 10 (by decide), off 12 (by decide)]
-    decide
-  have read (k : Nat) (hk : k < 16) := h.port_read (r := r) (by omega) hk (off 18 (by decide))
-    (off 5 (by decide)) (a := T.main r (48 + k))
+    rcases hb with rfl | rfl | rfl <;> revert i <;> decide
+  have wired : Bus.wired (markedAtRow l restarts r) = 1 :=
+    kind.program.2.trans (by rcases hb with rfl | rfl | rfl <;> decide)
+  have fold : Bus.fold (markedAtRow l restarts r) = 0 :=
+    (kind.closed 0).2.2.trans (by rcases hb with rfl | rfl | rfl <;> decide)
+  have sum (k : Nat) (hk : k < 12 ∨ b ≠ 16) :
+      (if k < 12 then 1 else markedAtRow l restarts r 17 + markedAtRow l restarts r 15) = 1 := by
+    split
+    · rfl
+    · rename_i c
+      rw [s 17 (by decide), s 15 (by decide)]
+      rcases hb with rfl | rfl | rfl
+      · decide
+      · exact absurd rfl (hk.resolve_left c)
+      · decide
+  have read (k : Nat) (hk : k < 16) (use : k < 12 ∨ b ≠ 16) := h.port_read (r := r) (by omega) hk
+    (off 18 (by decide)) (off 5 (by decide)) (a := T.main r (48 + k))
     (by
       simp only [Bus.portReads, wired, fold, Sel.EQUALITY, Sel.GATE, Sel.DOT, Sel.TRANSCRIPT,
         Sel.BASE, Sel.EXT, Sel.DIGITS, Nat.reduceAdd, off 4 (by decide), off 9 (by decide),
-        off 10 (by decide), off 11 (by decide), off 13 (by decide), off 14 (by decide), sum.1]
-      repeat' split
-      all_goals decide)
+        off 10 (by decide), off 11 (by decide), off 13 (by decide), off 14 (by decide),
+        Semiring.add_zero, ite_self]
+      exact sum k use)
     (by
       simp only [Bus.portAddress, wired, fold, Sel.EQUALITY, Sel.GATE, Sel.DOT, Sel.TRANSCRIPT,
         Sel.BASE, Sel.EXT, Sel.DIGITS, Sel.MEMORY, Nat.reduceAdd, off 4 (by decide),
         off 9 (by decide), off 10 (by decide), off 11 (by decide), off 13 (by decide),
-        off 14 (by decide), off 18 (by decide), sum.1, Semiring.zero_mul, Ef.zero_add,
-        Semiring.add_zero, ite_self, Semiring.one_mul]
+        off 14 (by decide), off 18 (by decide), Semiring.zero_mul, Ef.zero_add,
+        Semiring.add_zero, ite_self, sum k use, Semiring.one_mul]
       rfl)
-  have valid : ValidControl fun k : Fin 16 => T.addresses r k := fun k =>
-    cell_small h.valid (read k k.isLt).1
-  refine ⟨?_, fun k hk => (read k hk).2⟩
-  have ⟨w0, w1, w2, w3⟩ := h.program_row low high
-  rw [← unpack_pack valid]
-  congr 1
-  funext j
-  refine Ef.ofBase_inj.1 ?_
+  intro k use
+  refine ⟨?_, (read k k.isLt use).2⟩
+  have small (i : Nat) (hi : i < 4) : (T.main r (48 + (4 * (k.val / 4) + i))).val < 2 ^ 15 :=
+    cell_small h.valid (read _ (by omega) (use.imp_left (by omega))).1
   have second : Bus.wired (markedAtRow l restarts r) + Bus.fold (markedAtRow l restarts r) +
       markedAtRow l restarts r Sel.DIGITS = 1 := by
     rw [wired, fold, show markedAtRow l restarts r Sel.DIGITS = 0 from off 13 (by decide)]
     decide
+  have ⟨w0, w1, w2, w3⟩ := h.program_row low high
   rw [second, Semiring.one_mul] at w1 w2
   rw [wired, Semiring.one_mul] at w3
-  match j with
-  | 0 => exact w0.trans (word_pack r 60)
-  | 1 => exact w1.trans (word_pack r 48)
-  | 2 => exact w2.trans (word_pack r 52)
-  | 3 => exact w3.trans (word_pack r 56)
+  have word : T.absorbed (r - l.programStart) ⟨(k.val / 4 + 1) % 4, Nat.mod_lt _ (by decide)⟩ =
+      packWord (T.main r (48 + 4 * (k.val / 4))).val (T.main r (48 + 4 * (k.val / 4) + 1)).val
+        (T.main r (48 + 4 * (k.val / 4) + 2)).val (T.main r (48 + 4 * (k.val / 4) + 3)).val := by
+    refine Ef.ofBase_inj.1 (Eq.trans ?_ (word_pack r _))
+    obtain c | c | c | c : k.val / 4 = 0 ∨ k.val / 4 = 1 ∨ k.val / 4 = 2 ∨ k.val / 4 = 3 := by omega
+    all_goals simp only [c]
+    · exact w1
+    · exact w2
+    · exact w3
+    · exact w0
+  have ⟨l0, l1, l2, l3⟩ := limbs_pack (small 0 (by decide)) (small 1 (by decide))
+    (small 2 (by decide)) (small 3 (by decide))
+  unfold unpackControl
+  rw [word]
+  have last : k.val = 4 * (k.val / 4) + k.val % 4 := by omega
+  show limb16 _ _ = (T.main r (48 + k)).val
+  rw [show 48 + k.val = 48 + (4 * (k.val / 4) + k.val % 4) by omega]
+  obtain c | c | c | c : k.val % 4 = 0 ∨ k.val % 4 = 1 ∨ k.val % 4 = 2 ∨ k.val % 4 = 3 := by omega
+  · rw [c]; exact l0
+  · rw [c]; exact l1
+  · rw [c]; exact l2
+  · rw [c]; exact l3
 
 /-- Every gate of a gate row holds on the memory. The gates are read from the chunk that
 the program hash absorbs. -/
@@ -430,7 +453,10 @@ theorem Accepted.gate_row (h : T.Accepted l restarts program words) {r : Nat}
     unfold Layout.block
     repeat' split
     all_goals first | rfl | omega
-  have ⟨control, reads⟩ := h.wired_row (.inr rfl) (by omega) high block
+  have entries := fun k => h.wired_row (.inr (.inr rfl)) (by omega) high block k (.inr (by decide))
+  have control : unpackControl (T.absorbed (r - l.programStart)) = fun k : Fin 16 => T.addresses r k :=
+    funext fun k => (entries k).1
+  have reads : Chips.Reads (T.memory l) (T.row r) (T.addresses r) := fun k hk => (entries ⟨k, hk⟩).2
   have lanes := (Chips.gate_equations_iff reads).1 fun i hi => by
     have e := h.chips r (by omega) (0 + i) (by unfold Chips.COUNT; omega)
     rw [chip_block h.valid h.restartsValid (by omega) (by omega) block (by decide),
@@ -452,7 +478,10 @@ theorem Accepted.dot_row (h : T.Accepted l restarts program words) {r : Nat}
     unfold Layout.block
     repeat' split
     all_goals first | rfl | omega
-  have ⟨control, reads⟩ := h.wired_row (.inl rfl) (by omega) (by omega) block
+  have entries := fun k => h.wired_row (.inl rfl) (by omega) (by omega) block k (.inr (by decide))
+  have control : unpackControl (T.absorbed (r - l.programStart)) = fun k : Fin 16 => T.addresses r k :=
+    funext fun k => (entries k).1
+  have reads : Chips.Reads (T.memory l) (T.row r) (T.addresses r) := fun k hk => (entries ⟨k, hk⟩).2
   have lanes := (Chips.dot_equations_iff reads).1 fun i hi => by
     have e := h.chips r (by omega) (0 + i) (by unfold Chips.COUNT; omega)
     rw [chip_block h.valid h.restartsValid (by omega) (by omega) block (by decide),
@@ -464,6 +493,124 @@ theorem Accepted.dot_row (h : T.Accepted l restarts program words) {r : Nat}
   rw [control]
   simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
   exact ⟨lanes 0 (by decide), lanes 1 (by decide)⟩
+
+/-- Every lane of a seventh power row holds on the memory. The cubes are in the ports 12 to
+15, which name no cells. -/
+theorem Accepted.sbox_row (h : T.Accepted l restarts program words) {r : Nat}
+    (low : l.sboxesStart ≤ r) (high : r < l.gatesStart) :
+    (∀ g ∈ decodeSboxRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l)) ∧
+      ∀ i < 4, port (T.row r) (12 + i) = (port (T.row r) i + port (T.row r) (4 + i)) ^ 3 := by
+  have order := h.valid.order
+  have block : l.block r = some 16 := by
+    unfold Layout.block
+    repeat' split
+    all_goals first | rfl | omega
+  have entry := fun k (hk : k.val < 12) =>
+    h.wired_row (.inr (.inl rfl)) (by omega) (by omega) block k (.inl hk)
+  have lanes := Chips.sbox_equations_iff.1 fun i hi => by
+    have e := h.chips r (by omega) (0 + i) (by unfold Chips.COUNT; omega)
+    rw [chip_block h.valid h.restartsValid (by omega) (by omega) block (by decide),
+      flag_false (by decide), flag_false (by decide), flag_false (by decide), flag_true rfl,
+      flag_false (by decide), flag_false (by omega), flag_false (by omega)] at e
+    simpa only [Semiring.zero_mul, Semiring.one_mul, Ef.zero_add, Semiring.add_zero,
+      piece_at _ hi] using e
+  have lane (i : Nat) (hi : i < 4) : Sbox.Holds (T.memory l)
+      ⟨unpackControl (T.absorbed (r - l.programStart)) ⟨i, by omega⟩,
+        unpackControl (T.absorbed (r - l.programStart)) ⟨4 + i, by omega⟩,
+        unpackControl (T.absorbed (r - l.programStart)) ⟨8 + i, by omega⟩⟩ := by
+    have x := entry ⟨i, by omega⟩ (show i < 12 by omega)
+    have y := entry ⟨4 + i, by omega⟩ (show 4 + i < 12 by omega)
+    have z := entry ⟨8 + i, by omega⟩ (show 8 + i < 12 by omega)
+    show T.memory l (unpackControl _ _) = (T.memory l (unpackControl _ _) + T.memory l (unpackControl _ _)) ^ 7
+    rw [x.1, y.1, z.1, ← x.2, ← y.2, ← z.2]
+    exact (lanes i hi).2
+  refine ⟨?_, fun i hi => (lanes i hi).1⟩
+  unfold decodeSboxRow
+  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
+  exact ⟨lane 0 (by decide), lane 1 (by decide), lane 2 (by decide), lane 3 (by decide)⟩
+
+/-- A pointer is below `2^15`, so its address does not wrap around. -/
+private theorem offset {a : Fp} (small : a.val < 2 ^ 15) {i : Nat} (hi : i < 16) :
+    Ef.ofBase a + (i : Ef) = Ef.ofBase (Fp.ofNat (a.val + i)) ∧
+      (Fp.ofNat (a.val + i)).val = a.val + i := by
+  have prime := P_val
+  exact ⟨by rw [← Ef.ofBase_val, ← Ef.natCast_add]; rfl, Fp.val_ofNat_lt (by omega)⟩
+
+/-- An equality row holds on the memory. -/
+theorem Accepted.equality_row (h : T.Accepted l restarts program words) {r : Nat}
+    (low : l.equalityStart ≤ r) (high : r < l.dotsStart) :
+    (decodeEqualityRow (T.absorbed (r - l.programStart))).Holds (T.memory l) := by
+  have order := h.valid.order
+  have block : l.block r = some 14 := by
+    unfold Layout.block
+    repeat' split
+    all_goals first | rfl | omega
+  obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts r
+  have s := fun i m => kind i m
+  obtain rfl := Bus.single_kinds K hK 14 (by decide) (by decide) ((s _ (by decide)).symm.trans
+    (selector_block h.valid restarts (by decide) (by omega) block))
+  have ⟨weight, point⟩ := Chips.equality_row_sound (m := T.row r) fun i hi => by
+    have e := h.chips r (by omega) (0 + i) (by unfold Chips.COUNT; omega)
+    rw [chip_block h.valid h.restartsValid (by omega) (by omega) block (by decide),
+      flag_false (by decide), flag_true rfl, flag_false (by decide), flag_false (by decide),
+      flag_false (by decide), flag_false (by omega), flag_false (by omega)] at e
+    simpa only [Semiring.zero_mul, Semiring.one_mul, Ef.zero_add, Semiring.add_zero,
+      piece_at _ hi] using e
+  have wired : Bus.wired (markedAtRow l restarts r) = 0 := kind.program.2
+  have fold : Bus.fold (markedAtRow l restarts r) = 0 := (kind.closed 0).2.2
+  have reads : ∀ k < 12, Bus.portReads (Bus.ofKind [14]) k = 1 := by decide +kernel
+  have cell (k : Nat) (hk : k < 12) {a : Fp} (address : (if k < 8 then T.row r 60 + (k : Ef)
+      else if k < 11 then T.row r (60 + (k - 7)) else T.row r 63 + 1) = Ef.ofBase a) :=
+    h.port_read (r := r) (k := k) (by omega) (by omega) (s 18 (by decide)) (s 5 (by decide))
+      ((kind.closed k).1.trans (reads k hk)) (Eq.trans (by
+        simp only [Bus.portAddress, wired, fold, Sel.EQUALITY, Sel.BASE, Sel.EXT, Sel.DIGITS,
+          Sel.MEMORY, Sel.TRANSCRIPT, Nat.reduceAdd, s 9 (by decide), s 10 (by decide),
+          s 11 (by decide), s 13 (by decide), s 18 (by decide), hk, ite_true,
+          show markedAtRow l restarts r 14 = 1 from s 14 (by decide)]
+        simp only [Bus.ofKind, List.contains_cons, List.contains_nil, Nat.reduceBEq, Bool.or_false,
+          Bool.false_eq_true, ite_false, Semiring.zero_mul, Ef.zero_add, Semiring.add_zero,
+          Semiring.one_mul]
+        by_cases c : k < 11
+        · simp only [c, ite_true]
+        · simp only [show k = 11 by omega, ite_true]) address)
+  have small (k : Nat) (hk : k < 4) : (T.main r (60 + k)).val < 2 ^ 15 := by
+    match k, hk with
+    | 0, _ => exact cell_small h.valid (cell 0 (by decide) (a := T.main r 60)
+        (Semiring.add_zero (T.row r 60))).1
+    | 1, _ => exact cell_small h.valid (cell 8 (by decide) (a := T.main r 61) rfl).1
+    | 2, _ => exact cell_small h.valid (cell 9 (by decide) (a := T.main r 62) rfl).1
+    | 3, _ => exact cell_small h.valid (cell 10 (by decide) (a := T.main r 63) rfl).1
+  have coins (k : Nat) (hk : k < 8) : port (T.row r) k = T.memory l ((T.main r 60).val + k) := by
+    have ⟨address, value⟩ := offset (small 0 (by decide)) (show k < 16 by omega)
+    rw [(cell k (by omega) ((ite_eq_left hk).trans address)).2, value]
+  have next : port (T.row r) 11 = T.memory l ((T.main r 63).val + 1) := by
+    have ⟨address, value⟩ := offset (small 3 (by decide)) (show 1 < 16 by decide)
+    rw [(cell 11 (by decide) address).2, value]
+  have ⟨w0, _⟩ := h.program_row (r := r) (by omega) (by omega)
+  have ⟨c0, c1, c2, c3⟩ := limbs_pack (small 0 (by decide)) (small 1 (by decide))
+    (small 2 (by decide)) (small 3 (by decide))
+  rw [← Ef.ofBase_inj.1 (w0.trans (word_pack r 60))] at c0 c1 c2 c3
+  have decode : decodeEqualityRow (T.absorbed (r - l.programStart)) =
+      ⟨(T.main r 60).val, (T.main r 61).val, (T.main r 62).val, (T.main r 63).val⟩ := by
+    unfold decodeEqualityRow
+    dsimp only
+    rw [show unpackControl (T.absorbed (r - l.programStart)) 12 = _ from c0,
+      show unpackControl (T.absorbed (r - l.programStart)) 13 = _ from c1,
+      show unpackControl (T.absorbed (r - l.programStart)) 14 = _ from c2,
+      show unpackControl (T.absorbed (r - l.programStart)) 15 = _ from c3]
+  rw [decode]
+  have product : equalityProduct (port (T.row r)) (port (T.row r) 8) 8 = equalityProduct
+      (fun i => T.memory l ((T.main r 60).val + i)) (port (T.row r) 8) 8 := by
+    simp only [equalityProduct, coins 0 (by decide), coins 1 (by decide), coins 2 (by decide),
+      coins 3 (by decide), coins 4 (by decide), coins 5 (by decide), coins 6 (by decide),
+      coins 7 (by decide)]
+  rw [product, (cell 8 (by decide) (a := T.main r 61) rfl).2,
+    (cell 9 (by decide) (a := T.main r 62) rfl).2,
+    (cell 10 (by decide) (a := T.main r 63) rfl).2] at weight
+  rw [next, (cell 8 (by decide) (a := T.main r 61) rfl).2] at point
+  unfold EqualityRow.Holds
+  dsimp only
+  exact ⟨weight, point⟩
 
 /-- A digit row checks its input and output cells for the width in its chunk. Its flags are
 bits and its unused columns are zero by its own equations. -/
@@ -485,9 +632,9 @@ theorem Accepted.digit_row (h : T.Accepted l restarts program words) {r : Nat}
       piece_at _ hi] using e
   obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts r
   have s := fun i m => kind i m
-  obtain rfl := (Bus.wired_kinds K hK).2.2 ((s _ (by decide)).symm.trans
+  obtain rfl := Bus.single_kinds K hK 13 (by decide) (by decide) ((s _ (by decide)).symm.trans
     (selector_block h.valid restarts (by decide) (by omega) block))
-  have wired : Bus.wired (markedAtRow l restarts r) = 0 := (Bus.program_eq kind).2
+  have wired : Bus.wired (markedAtRow l restarts r) = 0 := kind.program.2
   have fold : Bus.fold (markedAtRow l restarts r) = 0 := (kind.closed 0).2.2
   have read (k : Nat) (hk : k < 2) := h.port_read (r := r) (k := k) (by omega) (by omega)
     (s 18 (by decide)) (s 5 (by decide)) (a := T.main r (60 + k))
@@ -605,15 +752,14 @@ theorem Accepted.digit_row (h : T.Accepted l restarts program words) {r : Nat}
 
 /-! ## Fold rows
 
-The two rows of an extension fold share the equations of `Chips.folds`. The reads bound
-every pointer but those of the chain, which are its first and last permutation and its
-leaf. The first permutation shares a packed word with the pointer to the digest, so
-`fold_row` needs a bound for it. It is the number of a permutation, because the state that
-starts the chain needs a supplier on the bus (`chain_start`). -/
+The two rows of both kinds of folds share the equations of `Chips.folds`. The reads bound
+every pointer but those of the chains, and `Accepted.chain_bounds` bounds these. So all
+control columns are the entries of the two chunks (`fold_reads`). The chains then
+authenticate the leaves (`Accepted.chain_sound`), and the equations fold them. -/
 
-/-- The equations of a row of an extension fold. -/
+/-- The equations of a row of a fold. -/
 private theorem Accepted.fold_equations (h : T.Accepted l restarts program words) {r b : Nat}
-    (hb : b = 11 ∨ b = 12) (low : l.programStart ≤ r) (high : r < l.memoryStart)
+    (hb : 9 ≤ b ∧ b < 13) (low : l.programStart ≤ r) (high : r < l.memoryStart)
     (block : l.block r = some b) : ∀ i < Chips.COUNT,
       Chips.folds (markedAtRow l restarts r) (T.row r) (T.next l r) i = 0 := by
   intro i hi
@@ -630,229 +776,399 @@ private theorem Accepted.fold_equations (h : T.Accepted l restarts program words
       (show ¬(l.memoryStart + 1 ≤ r ∧ r ≤ l.memoryStart + l.constants) by omega)] at e
   simpa only [Semiring.zero_mul, Semiring.add_zero] using e
 
-/-- The number of the permutation that a third row ends. -/
-private theorem index_eq {r : Nat} (third : r % 3 = 2) :
-    Bus.index (markedAtRow l restarts r) = ((r / 3 : Nat) : Ef) := by
-  have inverse : Ef.ofBase Bus.THIRD * 3 = 1 := by decide
-  show Ef.ofBase Bus.THIRD * (r : Ef) - 2 * Ef.ofBase Bus.THIRD = _
-  rw [show (r : Ef) = ((3 * (r / 3) + 2 : Nat) : Ef) from congrArg _ (by omega), Ef.natCast_add,
-    Ef.natCast_mul, show ((3 : Nat) : Ef) = 3 from rfl, show ((2 : Nat) : Ef) = 2 from rfl]
-  grobner
+/-- What the bus and the program hash say about the rows `r` and `r + 1` of a fold. -/
+private structure FoldReads (l : Layout) (T : Trace) (base : Bool) (r : Nat) : Prop where
+  requests : ∀ i ≤ (if base then 1 else 0), Requests l base (r + 1) i
+  /-- The entries of both chunks. -/
+  first : ∀ k : Fin 16, 12 ≤ k.val →
+    unpackControl (T.absorbed (r - l.programStart)) k = T.addresses r k
+  second : ∀ k : Fin 16, k.val < 8 ∨ 12 ≤ k.val →
+    unpackControl (T.absorbed (r + 1 - l.programStart)) k = T.addresses (r + 1) k
+  leaf : if base then
+      (∀ k < 6, port (T.row r) k = T.memory l (T.addresses r 12 + k)) ∧
+        (∀ k < 6, port (T.row r) (6 + k) = T.memory l (T.addresses r 13 + k)) ∧
+          port (T.row r) 12 = T.memory l (T.addresses r 14)
+    else ∀ k < 16, port (T.row r) k = T.memory l (T.addresses r 12 + k)
+  coins : ∀ i < 4, port (T.row (r + 1)) (1 + i) = T.memory l (T.addresses (r + 1) 12 + i)
+  value : port (T.row (r + 1)) 5 = T.memory l (T.addresses (r + 1) 13)
+  point : port (T.row (r + 1)) 13 = T.memory l (T.addresses (r + 1) 13 + 1)
+  index : T.main (r + 1) 21 = (T.memory l (T.addresses (r + 1) 14)).c0
+  generator : T.main (r + 1) 36 = (T.memory l (T.addresses (r + 1) 15)).c0
+  digest : ∀ i ≤ (if base then 1 else 0), ∀ k < 4, T.main (r + 1) (3 * (8 + 2 * i) + k) =
+    Digest.lane (T.memory l (T.addresses (r + 1) i), (T.memory l (T.addresses (r + 1) i + 1)).c0) k
+  /-- The equations of the two rows. -/
+  fold : port (T.row (r + 1)) 5 = Chips.cosetFold (Chips.foldValues base (T.row r))
+      (T.row (r + 1) 19) (fun j => port (T.row (r + 1)) (1 + j)) ∧
+    port (T.row (r + 1)) 13 = T.row (r + 1) 19 ^ 16
 
-/-- A chain that a fold starts begins at a permutation of the trace. -/
-private theorem Accepted.chain_start (h : T.Accepted l restarts program words) {r : Nat}
-    (hr : r < l.rows) (kind : Bus.IsKind (markedAtRow l restarts r) [12]) :
-    (T.main r 50).val < l.permutations := by
-  have fold : Bus.fold (markedAtRow l restarts r) = 1 := (kind.closed 0).2.2
-  have s19 : markedAtRow l restarts r 19 = 0 := kind 19 (by decide)
-  have s3 : markedAtRow l restarts r 3 = 0 := kind 3 (by decide)
-  have s5 : markedAtRow l restarts r 5 = 0 := kind 5 (by decide)
-  let u := T.term l restarts r 21
-  obtain ⟨t, _, same, p, hp, position⟩ := h.supplier (u := u)
-    (mem_terms.2 (.inr ⟨r, hr, 21, by decide, rfl⟩))
-    (by
-      show Bus.fold _ + markedAtRow l restarts r 19 - markedAtRow l restarts r 3 +
-        markedAtRow l restarts r 5 * _ = 1
-      rw [fold, s19, s3, s5]
-      grobner)
-    (S := fun t => ∃ p < l.permutations, t.entry 1 = (p : Ef)) fun t mem same => by
-      have first : t.entry 0 = 3 := (same 0 (by decide)).trans
-        ((Bus.tag_eq l _ _ _ (by decide)).trans ((kind.closed 21).2.1.trans (by decide)))
-      rcases mem_terms.1 mem with ⟨i, _, rfl⟩ | ⟨r', hr', k, hk, rfl⟩
-      · exact absurd first (by show (1 : Ef) ≠ 3; decide)
-      obtain ⟨K', hK', kind'⟩ := Bus.row_kind h.valid restarts r'
-      have s' := fun i m => kind' i m
-      rw [show (T.term l restarts r' k).entry 0 = _ from Bus.tag_eq l _ _ _ hk,
-        (kind'.closed k).2.1] at first
-      have ⟨second, state, pass⟩ := Bus.state_kinds K' hK'
-      rcases Bus.state_slots K' hK' k hk first with rfl | rfl | rfl
-      · have ⟨base, tape, chain⟩ := second first
-        rw [← s' _ (by decide)] at base tape chain
-        refine .inl (.inr ?_)
-        show markedAtRow l restarts r' 4 + markedAtRow l restarts r' 5 -
-          markedAtRow l restarts r' 5 * _ + markedAtRow l restarts r' 10 = 1
-        rw [base, tape, chain]
-        grobner
-      · have ⟨own, empty, constant, hash⟩ := state first
-        rw [← s' _ (by decide)] at own constant hash
-        rw [← (Bus.program_eq kind').1] at empty
-        have ⟨⟨perm, third⟩, _⟩ : l.isSet r' 6 :=
-          flag_one ((selector_eq l restarts r' (by decide)).symm.trans own)
-        refine .inr ⟨r' / 3, by omega, ?_⟩
-        show Bus.program _ * _ + markedAtRow l restarts r' 19 * _ +
-          markedAtRow l restarts r' 3 * _ + markedAtRow l restarts r' 6 * Bus.index (markedAtRow l restarts r') = _
-        rw [empty, constant, hash, own, index_eq third]
-        grobner
-      · have ⟨constant, hash, use⟩ := pass first
-        rw [← (kind'.closed 0).2.2, ← s' _ (by decide)] at use
-        rw [← s' _ (by decide)] at constant hash
-        refine .inl ?_
-        show Bus.fold _ + markedAtRow l restarts r' 19 - markedAtRow l restarts r' 3 +
-            markedAtRow l restarts r' 5 * (1 - Bus.stop _) = 0 ∨
-          Bus.fold _ + markedAtRow l restarts r' 19 - markedAtRow l restarts r' 3 +
-            markedAtRow l restarts r' 5 * (1 - Bus.stop _) = 1
-        rw [constant, hash]
-        rcases use with ⟨fold', chain⟩ | ⟨fold', chain⟩ <;> rw [fold', chain]
-        · exact .inr (by grobner)
-        · rcases (h.stop hr' chain).2 with e | e <;> rw [e]
-          · exact .inr (by grobner)
-          · exact .inl (by grobner)
-  have entry : u.entry 1 = T.row r 50 := by
-    show Bus.fold _ * T.row r 50 + markedAtRow l restarts r 19 * _ +
-      markedAtRow l restarts r 3 * _ + markedAtRow l restarts r 5 * _ = _
-    rw [fold, s19, s3, s5]
-    grobner
-  have := h.valid.rows_le
-  have := h.valid.order
-  have := P_val
-  have : (T.main r 50).val = p := by
-    refine (Ef.natCast_inj (T.main r 50).val_lt (by omega)).1 ?_
-    rw [Ef.ofBase_val, ← position, same 1 (by decide), entry]
-    rfl
-  omega
+private theorem fold_blocks (valid : l.Valid) {base : Bool} {r : Nat}
+    (block : l.block r = some (if base then 9 else 11)) :
+    l.block (r + 1) = some (if base then 10 else 12) ∧ r + 1 < l.memoryStart := by
+  have order := valid.order
+  unfold Layout.block at block ⊢
+  cases base <;> simp only [Sel.BASE, Sel.EXT, Sel.DIGITS, Sel.EQUALITY, Sel.DOT, Sel.SBOX, Sel.GATE,
+    Sel.MEMORY, Bool.false_eq_true, ite_false, ite_true] at block ⊢
+  · split at block
+    · have := Option.some.inj block
+      omega
+    · split at block
+      · have := Option.some.inj block
+        rw [ite_eq_right (by omega), ite_eq_left (by omega), show (r + 1) % 2 = 1 by omega]
+        exact ⟨rfl, by omega⟩
+      · repeat' split at block
+        all_goals first | exact absurd (Option.some.inj block) (by decide) | cases block
+  · split at block
+    · have := Option.some.inj block
+      rw [ite_eq_left (by omega), show (r + 1) % 2 = 1 by omega]
+      exact ⟨rfl, by omega⟩
+    · split at block
+      · have := Option.some.inj block
+        omega
+      · repeat' split at block
+        all_goals first | exact absurd (Option.some.inj block) (by decide) | cases block
 
-/-- What the Merkle chain of the fold row `f` has to deliver to its second row `r`. If `f`
-is a compression, then column 19, the point that the chain computed for the leaf, is `7`,
-and columns 24 to 27, the digest that the chain computed, are the compression of the first
-eight leaf cells. These columns are entries of the tuple with tag 5 that row `r` takes from
-the bus at the last permutation of the chain. No theorem follows a chain from its leaf to
-this tuple, so this is a hypothesis. -/
-def ChainEnds (l : Layout) (T : Trace) (C : Compression) (r : Nat) (f : FoldRow) : Prop :=
-  f.Compresses (T.memory l) →
-    T.row r 19 = 7 ∧ triple (T.row r) 24 = (C fun i => T.memory l (f.leaf + i)).1 ∧
-      T.main r 27 = (C fun i => T.memory l (f.leaf + i)).2
-
-/-- The two rows of an extension fold satisfy the fold row in their chunks, with
-`Chips.compressionFolding` for the fold, if the Merkle chain delivers the point and the
-digest. The reads of the leaf, the coins, the value, the point, the index, the generator and
-the digest cells come from the bus, and the value and the point from the equations. -/
-theorem Accepted.fold_row (h : T.Accepted l restarts program words) {r : Nat} (even : r % 2 = 0)
-    (low : l.extStart ≤ r) (high : r + 1 < l.digitsStart) {f : FoldRow} {C : Compression}
-    (decode : decodeFoldRow (T.absorbed (r - l.programStart))
-      (T.absorbed (r + 1 - l.programStart)) = some f) (chain : T.ChainEnds l C (r + 1) f) :
-    f.Holds C Chips.compressionFolding (T.memory l) := by
+private theorem Accepted.fold_reads (h : T.Accepted l restarts program words) {base : Bool} {r : Nat}
+    (low : l.programStart ≤ r) (block : l.block r = some (if base then 9 else 11)) :
+    T.FoldReads l base r := by
   have order := h.valid.order
-  have block : l.block r = some 11 := by
-    unfold Layout.block
-    rw [ite_eq_right (by omega), ite_eq_left (by omega), even]
-    rfl
-  have block' : l.block (r + 1) = some 12 := by
-    unfold Layout.block
-    rw [ite_eq_right (by omega), ite_eq_left (by omega), show (r + 1) % 2 = 1 by omega]
-    rfl
-  have equations := h.fold_equations (.inl rfl) (by omega) (by omega) block
-  have equations' := h.fold_equations (.inr rfl) (by omega) (by omega) block'
+  have ⟨block', high⟩ := fold_blocks h.valid block
+  have in₁ : 9 ≤ (if base then 9 else 11) ∧ (if base then 9 else 11) < 13 := by cases base <;> decide
+  have in₂ : 9 ≤ (if base then 10 else 12) ∧ (if base then 10 else 12) < 13 := by
+    cases base <;> decide
+  have equations := h.fold_equations in₁ low (by omega) block
+  have equations' := h.fold_equations in₂ (by omega) high block'
   rw [next_eq (by omega)] at equations
-  obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts r
-  obtain rfl := (Bus.fold_kinds K hK).1 ((kind 11 (by decide)).symm.trans
-    (selector_block h.valid restarts (by decide) (by omega) block))
-  obtain ⟨K', hK', kind'⟩ := Bus.row_kind h.valid restarts (r + 1)
-  obtain rfl := (Bus.fold_kinds K' hK').2 ((kind' 12 (by decide)).symm.trans
-    (selector_block h.valid restarts (by decide) (by omega) block'))
-  have first : markedAtRow l restarts r Sel.EXT = 1 ∧ markedAtRow l restarts r Sel.BASE = 0 ∧
-      markedAtRow l restarts r (Sel.BASE + 1) = 0 ∧ markedAtRow l restarts r (Sel.EXT + 1) = 0 :=
-    ⟨kind 11 (by decide), kind 9 (by decide), kind 10 (by decide), kind 12 (by decide)⟩
-  have second : markedAtRow l restarts (r + 1) (Sel.EXT + 1) = 1 ∧
-      markedAtRow l restarts (r + 1) Sel.BASE = 0 ∧
-      markedAtRow l restarts (r + 1) (Sel.BASE + 1) = 0 ∧
-      markedAtRow l restarts (r + 1) Sel.EXT = 0 :=
-    ⟨kind' 12 (by decide), kind' 9 (by decide), kind' 10 (by decide), kind' 11 (by decide)⟩
-  have ⟨unused, unused'⟩ := Chips.extension_fold_unused first second equations equations'
-  have zero {r c : Nat} (e : T.row r c = 0) : (T.main r c).val = 0 :=
-    congrArg Fp.val (Ef.ofBase_inj.1 (e : Ef.ofBase _ = Ef.ofBase 0))
-  have prime := P_val
-  -- A pointer is below `2^15`, so its address does not wrap around.
-  have offset {a : Fp} (small : a.val < 2 ^ 15) {i : Nat} (hi : i < 16) :
-      Ef.ofBase a + (i : Ef) = Ef.ofBase (Fp.ofNat (a.val + i)) ∧
-        (Fp.ofNat (a.val + i)).val = a.val + i :=
-    ⟨by rw [← Ef.ofBase_val, ← Ef.natCast_add]; rfl, Fp.val_ofNat_lt (by omega)⟩
-  -- The first row reads the leaf.
-  have reads : ∀ k < 16, Bus.portReads (Bus.ofKind [11]) k = 1 := by decide +kernel
-  have leaf (k : Nat) (hk : k < 16) {a : Fp} (address : T.row r 60 + (k : Ef) = Ef.ofBase a) :=
-    h.port_read (r := r) (k := k) (by omega) hk (kind 18 (by decide)) (kind 5 (by decide))
-      ((kind.closed k).1.trans (reads k hk)) ((Bus.first_fold_ports kind l k).trans address)
-  have small := cell_small h.valid (leaf 0 (by decide) (a := T.main r 60)
-    (Semiring.add_zero (T.row r 60))).1
-  have leaf (k : Nat) (hk : k < 16) :
-      port (T.row r) k = T.memory l ((T.main r 60).val + k) := by
-    have ⟨address, value⟩ := offset small hk
-    rw [(leaf k hk address).2, value]
-  -- The second row reads the other cells.
-  have reads' : ∀ k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13], Bus.portReads (Bus.ofKind [12]) k = 1 := by
-    decide +kernel
-  have cell (k : Nat) (hk : k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13]) {a : Fp}
-      (address : Bus.portAddress l (markedAtRow l restarts (r + 1)) (T.row (r + 1)) k =
-        Ef.ofBase a) :=
+  have used : ∀ b < 13, 9 ≤ b → b ∈ Bus.used := by decide
+  have kind : Bus.IsKind (markedAtRow l restarts r) [if base then 9 else 11] := by
+    obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts r
+    exact Bus.single_kinds K hK _ (by omega) in₁.1 ((kind _ (used _ in₁.2 in₁.1)).symm.trans
+      (selector_block h.valid restarts (by omega) low block)) ▸ kind
+  have kind' : Bus.IsKind (markedAtRow l restarts (r + 1)) [if base then 10 else 12] := by
+    obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts (r + 1)
+    exact Bus.single_kinds K hK _ (by omega) in₂.1 ((kind _ (used _ in₂.2 in₂.1)).symm.trans
+      (selector_block h.valid restarts (by omega) (by omega) block')) ▸ kind
+  have requests (i : Nat) (hi : i ≤ if base then 1 else 0) : Requests l base (r + 1) i :=
+    ⟨by omega, block', hi⟩
+  -- Columns that a kind does not use are zero.
+  have zero {r c : Nat} (e : T.row r c = 0) : (T.main r c).val < 2 ^ 15 := by
+    rw [show T.main r c = 0 from Ef.ofBase_inj.1 e]
+    decide
+  have last : (T.main r 63).val < 2 ^ 15 := zero (by
+    have e := equations (5 + 2) (by decide)
+    have ext' : markedAtRow l restarts r (Sel.EXT + 1) = 0 :=
+      (kind 12 (by decide)).trans (by cases base <;> decide)
+    have one : markedAtRow l restarts r Sel.BASE + markedAtRow l restarts r Sel.EXT = 1 := by
+      rw [show markedAtRow l restarts r Sel.BASE = _ from kind 9 (by decide),
+        show markedAtRow l restarts r Sel.EXT = _ from kind 11 (by decide)]
+      cases base <;> decide
+    simp only [Chips.folds, piece_at _ (show 2 < 3 by decide), ext', one] at e
+    rw [piece_off _ (by omega), piece_off _ (by omega), piece_off _ (by omega)] at e
+    simpa only [Nat.reduceEqDiff, ite_false, Semiring.mul_zero, Semiring.zero_mul, Semiring.add_zero,
+      Ef.zero_add, Semiring.one_mul] using e)
+  have unused (ext : base = false) := by
+    subst ext
+    exact Chips.extension_fold_unused
+      ⟨kind 11 (by decide), kind 9 (by decide), kind 10 (by decide), kind 12 (by decide)⟩
+      ⟨kind' 12 (by decide), kind' 9 (by decide), kind' 10 (by decide), kind' 11 (by decide)⟩
+      equations equations'
+  -- The first row.
+  have reads : ∀ k < 16, (base = true → k < 13) →
+      Bus.portReads (Bus.ofKind [if base then 9 else 11]) k = 1 := by
+    cases base <;> decide +kernel
+  have cell (k : Nat) (hk : k < 16) (use : base = true → k < 13) {a : Fp} (address :
+      Bus.portAddress l (markedAtRow l restarts r) (T.row r) k = Ef.ofBase a) :=
+    h.port_read (r := r) (k := k) (by omega) hk ((kind 18 (by decide)).trans (by cases base <;> decide))
+      ((kind 5 (by decide)).trans (by cases base <;> decide))
+      ((kind.closed k).1.trans (reads k hk use)) address
+  have ports := Bus.first_fold_ports (m := T.row r) kind l
+  have small₀ : (T.main r 60).val < 2 ^ 15 := cell_small h.valid (cell 0 (by decide)
+    (fun _ => by decide) (a := T.main r 60) ((ports 0).trans (by
+      cases base <;> exact Semiring.add_zero (T.row r 60)))).1
+  have smalls : (T.main r 61).val < 2 ^ 15 ∧ (T.main r 62).val < 2 ^ 15 := by
+    match base, cell, ports, unused with
+    | true, cell, ports, _ =>
+      exact ⟨cell_small h.valid (cell 6 (by decide) (fun _ => by decide) (a := T.main r 61)
+          ((ports 6).trans (Semiring.add_zero (T.row r 61)))).1,
+        cell_small h.valid (cell 12 (by decide) (fun _ => by decide) (a := T.main r 62) (ports 12)).1⟩
+    | false, _, _, unused => exact ⟨zero ((unused rfl).1 0 (by decide)), zero ((unused rfl).1 1 (by decide))⟩
+  have leaf : if base then
+      (∀ k < 6, port (T.row r) k = T.memory l (T.addresses r 12 + k)) ∧
+        (∀ k < 6, port (T.row r) (6 + k) = T.memory l (T.addresses r 13 + k)) ∧
+          port (T.row r) 12 = T.memory l (T.addresses r 14)
+      else ∀ k < 16, port (T.row r) k = T.memory l (T.addresses r 12 + k) := by
+    match base, cell, ports with
+    | true, cell, ports =>
+      refine ⟨fun k hk => ?_, fun k hk => ?_, (cell 12 (by decide) (fun _ => by decide)
+        (a := T.main r 62) (ports 12)).2⟩
+      · have ⟨address, value⟩ := offset small₀ (show k < 16 by omega)
+        have := (cell k (by omega) (fun _ => by omega) ((ports k).trans (by
+          rw [ite_eq_left rfl, ite_eq_left hk]; exact address))).2
+        rwa [value] at this
+      · have ⟨address, value⟩ := offset smalls.1 (show k < 16 by omega)
+        have := (cell (6 + k) (by omega) (fun _ => by omega) ((ports (6 + k)).trans (by
+          rw [ite_eq_left rfl, ite_eq_right (by omega), ite_eq_left (by omega),
+            Nat.add_sub_cancel_left]; exact address))).2
+        rwa [value] at this
+    | false, cell, ports =>
+      intro k hk
+      have ⟨address, value⟩ := offset small₀ hk
+      have := (cell k hk (fun c => absurd c (by decide)) ((ports k).trans address)).2
+      rwa [value] at this
+  -- The second row.
+  have reads' : ∀ k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13],
+      Bus.portReads (Bus.ofKind [if base then 10 else 12]) k = 1 := by
+    cases base <;> decide +kernel
+  have cell' (k : Nat) (hk : k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13]) {a : Fp} (address :
+      Bus.portAddress l (markedAtRow l restarts (r + 1)) (T.row (r + 1)) k = Ef.ofBase a) :=
     h.port_read (r := r + 1) (k := k) (by omega)
       ((show ∀ k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13], k < 16 by decide) k hk)
-      (kind' 18 (by decide)) (kind' 5 (by decide)) ((kind'.closed k).1.trans (reads' k hk)) address
-  have ports := Bus.second_fold_ports (m := T.row (r + 1)) kind' l
-  have coin := cell 1 (by decide) (a := T.main (r + 1) 60)
-    ((ports 1).trans (Semiring.add_zero (T.row (r + 1) 60)))
-  have value := cell 5 (by decide) (a := T.main (r + 1) 61) (ports 5)
-  have index := cell 7 (by decide) (a := T.main (r + 1) 62) (ports 7)
-  have digest := cell 8 (by decide) (a := T.main (r + 1) 48) (ports 8)
-  have generator := cell 12 (by decide) (a := T.main (r + 1) 63) (ports 12)
-  have small₀ := cell_small h.valid coin.1
-  have small₁ := cell_small h.valid value.1
-  have small₂ := cell_small h.valid index.1
-  have small₃ := cell_small h.valid generator.1
-  have small₄ := cell_small h.valid digest.1
-  have coins (i : Nat) (hi : i < 4) :
-      port (T.row (r + 1)) (1 + i) = T.memory l ((T.main (r + 1) 60).val + i) := by
-    have ⟨address, wrap⟩ := offset small₀ (i := i) (by omega)
-    have := (cell (1 + i) (by match i with | 0 | 1 | 2 | 3 => decide | i + 4 => omega)
-      ((ports (1 + i)).trans (by
-        rw [ite_eq_right (by omega), ite_eq_left (by omega), Nat.add_sub_cancel_left]
-        exact address))).2
-    rwa [wrap] at this
-  have point : port (T.row (r + 1)) 13 = T.memory l ((T.main (r + 1) 61).val + 1) := by
-    have ⟨address, wrap⟩ := offset small₁ (i := 1) (by decide)
-    have := (cell 13 (by decide) ((ports 13).trans address)).2
-    rwa [wrap] at this
-  have lane : port (T.row (r + 1)) 9 = T.memory l ((T.main (r + 1) 48).val + 1) := by
-    have ⟨address, wrap⟩ := offset small₄ (i := 1) (by decide)
-    have := (cell 9 (by decide) ((ports 9).trans address)).2
-    rwa [wrap] at this
+      ((kind' 18 (by decide)).trans (by cases base <;> decide))
+      ((kind' 5 (by decide)).trans (by cases base <;> decide))
+      ((kind'.closed k).1.trans (reads' k hk)) address
+  have ports' (k : Nat) (hk : k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13]) :=
+    Bus.second_fold_ports (m := T.row (r + 1)) kind' l k
+      ((show ∀ k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13], k ≠ 10 ∧ k ≠ 11 by decide) k hk)
+  have coin := cell' 1 (by decide) (a := T.main (r + 1) 60)
+    ((ports' 1 (by decide)).trans (Semiring.add_zero (T.row (r + 1) 60)))
+  have value := cell' 5 (by decide) (a := T.main (r + 1) 61) (ports' 5 (by decide))
+  have index := cell' 7 (by decide) (a := T.main (r + 1) 62) (ports' 7 (by decide))
+  have digest := cell' 8 (by decide) (a := T.main (r + 1) 48) (ports' 8 (by decide))
+  have generator := cell' 12 (by decide) (a := T.main (r + 1) 63) (ports' 12 (by decide))
+  have next (k : Nat) {c : Nat} (small : (T.main (r + 1) c).val < 2 ^ 15)
+      (hk : k ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13]) {i : Nat} (hi : i < 16) (address : Bus.portAddress l
+        (markedAtRow l restarts (r + 1)) (T.row (r + 1)) k = T.row (r + 1) c + (i : Ef)) :
+      port (T.row (r + 1)) k = T.memory l ((T.main (r + 1) c).val + i) := by
+    have ⟨wrap, value⟩ := offset small hi
+    have := (cell' k hk (address.trans wrap)).2
+    rwa [value] at this
+  have c0 {k : Nat} {x : Ef} (e : port (T.row (r + 1)) k = x) : T.main (r + 1) (3 * k) = x.c0 := by
+    rw [← e]
+    exact (congrArg Ef.c0 (triple_base (T.main (r + 1)) (3 * k))).symm
+  -- The digests, and the pointer to the second one.
+  have lanes {i : Nat} {x y : Ef} (hx : port (T.row (r + 1)) (8 + 2 * i) = x)
+      (hy : port (T.row (r + 1)) (8 + 2 * i + 1) = y) :
+      ∀ k < 4, T.main (r + 1) (3 * (8 + 2 * i) + k) = Digest.lane (x, y.c0) k := by
+    intro k hk
+    rw [← hx, ← hy, show port (T.row (r + 1)) (8 + 2 * i) = _ from triple_base (T.main (r + 1)) _,
+      show port (T.row (r + 1)) (8 + 2 * i + 1) = _ from triple_base (T.main (r + 1)) _]
+    match k, hk with
+    | 0, _ | 1, _ | 2, _ => rfl
+    | 3, _ => exact congrArg (T.main (r + 1)) (show 3 * (8 + 2 * i) + 3 = 3 * (8 + 2 * i + 1) by omega)
+  have digests : (T.main (r + 1) 49).val < 2 ^ 15 ∧ ∀ i ≤ (if base then 1 else 0), ∀ k < 4,
+      T.main (r + 1) (3 * (8 + 2 * i) + k) = Digest.lane (T.memory l (T.addresses (r + 1) i),
+        (T.memory l (T.addresses (r + 1) i + 1)).c0) k := by
+    have zeroth := lanes (i := 0) digest.2 (next 9 (cell_small h.valid digest.1) (by decide)
+      (i := 1) (by decide) (ports' 9 (by decide)))
+    match base, kind', unused with
+    | true, kind', _ =>
+      have ⟨a, b⟩ := Bus.second_digest_ports (m := T.row (r + 1)) kind' l
+      have read (k : Nat) (hk : k = 10 ∨ k = 11) {a : Fp} (address : Bus.portAddress l
+          (markedAtRow l restarts (r + 1)) (T.row (r + 1)) k = Ef.ofBase a) :=
+        h.port_read (r := r + 1) (k := k) (by omega) (by omega) (kind' 18 (by decide))
+          (kind' 5 (by decide)) ((kind'.closed k).1.trans (by rcases hk with rfl | rfl <;> decide)) address
+      have first := read 10 (.inl rfl) (a := T.main (r + 1) 49) a
+      have small := cell_small h.valid first.1
+      have ⟨wrap, value⟩ := offset small (show 1 < 16 by decide)
+      have second := (read 11 (.inr rfl) (b.trans wrap)).2
+      rw [value] at second
+      refine ⟨small, fun i hi => ?_⟩
+      match i, hi with
+      | 0, _ => exact zeroth
+      | 1, _ => exact lanes (i := 1) first.2 second
+      | _ + 2, hi => exact absurd hi (by rw [ite_eq_left rfl]; omega)
+    | false, _, unused =>
+      refine ⟨zero ((unused rfl).2 0 (by decide)), fun i hi => ?_⟩
+      obtain rfl : i = 0 := Nat.le_zero.1 hi
+      exact zeroth
+  have chain := h.chain_bounds (requests 0 (Nat.zero_le _))
+  have chain' : (T.main (r + 1) 51).val < 2 ^ 15 ∧ (T.main (r + 1) 53).val < 2 ^ 15 ∧
+      (T.main (r + 1) 55).val < 2 ^ 15 := by
+    match base, requests, unused with
+    | true, requests, _ => exact h.chain_bounds (requests 1 (Nat.le_refl _))
+    | false, _, unused => exact ⟨zero ((unused rfl).2 1 (by decide)),
+        zero ((unused rfl).2 2 (by decide)), zero ((unused rfl).2 3 (by decide))⟩
   -- The entries of both chunks.
   have ⟨w0, _⟩ := h.program_row (r := r) (by omega) (by omega)
-  have ⟨v0, v1, _⟩ := h.program_row (r := r + 1) (by omega) (by omega)
+  have ⟨v0, v1, v2, _⟩ := h.program_row (r := r + 1) (by omega) high
   have on : Bus.wired (markedAtRow l restarts (r + 1)) + Bus.fold (markedAtRow l restarts (r + 1)) +
       markedAtRow l restarts (r + 1) Sel.DIGITS = 1 := by
-    rw [(Bus.program_eq kind').2, (kind'.closed 0).2.2,
-      show markedAtRow l restarts (r + 1) Sel.DIGITS = 0 from kind' 13 (by decide)]
-    decide
-  rw [on, Semiring.one_mul] at v1
+    rw [kind'.program.2, (kind'.closed 0).2.2,
+      show markedAtRow l restarts (r + 1) Sel.DIGITS = _ from kind' 13 (by decide)]
+    cases base <;> decide
+  rw [on, Semiring.one_mul] at v1 v2
   replace w0 := Ef.ofBase_inj.1 (w0.trans (word_pack r 60))
   replace v0 := Ef.ofBase_inj.1 (v0.trans (word_pack (r + 1) 60))
   replace v1 := Ef.ofBase_inj.1 (v1.trans (word_pack (r + 1) 48))
-  have start := h.chain_start (by omega) kind'
-  have bound : l.permutations ≤ 2 ^ 15 := h.valid.2.2.2.2.2.2.2.2.1
-  have c12 : unpackControl (T.absorbed (r - l.programStart)) 12 = (T.main r 60).val :=
-    (congrArg (limb16 · 0) w0).trans (limbs_pack small
-      (by rw [zero (unused 0 (by decide))]; decide) (by rw [zero (unused 1 (by decide))]; decide)
-      (by rw [zero (unused 2 (by decide))]; decide)).1
-  have ⟨d12, d13, d14, d15⟩ := limbs_pack small₀ small₁ small₂ small₃
-  rw [← v0] at d12 d13 d14 d15
-  have d0 : unpackControl (T.absorbed (r + 1 - l.programStart)) 0 = (T.main (r + 1) 48).val :=
-    (congrArg (limb16 · 0) v1).trans (limbs_pack small₄
-      (by rw [zero (unused' 0 (by decide))]; decide) (Nat.lt_of_lt_of_le start bound)
-      (by rw [zero (unused' 1 (by decide))]; decide)).1
-  unfold decodeFoldRow at decode
+  replace v2 := Ef.ofBase_inj.1 (v2.trans (word_pack (r + 1) 52))
+  have l0 := limbs_pack small₀ smalls.1 smalls.2 last
+  have m0 := limbs_pack (cell_small h.valid coin.1) (cell_small h.valid value.1)
+    (cell_small h.valid index.1) (cell_small h.valid generator.1)
+  have m1 := limbs_pack (cell_small h.valid digest.1) digests.1
+    (show (T.main (r + 1) 50).val < 2 ^ 15 from chain.1) chain'.1
+  have m2 := limbs_pack (show (T.main (r + 1) 52).val < 2 ^ 15 from chain.2.1) chain'.2.1
+    (show (T.main (r + 1) 54).val < 2 ^ 15 from chain.2.2) chain'.2.2
+  rw [← w0] at l0
+  rw [← v0] at m0
+  rw [← v1] at m1
+  rw [← v2] at m2
+  refine ⟨requests, fun k hk => ?_, fun k hk => ?_, leaf, fun i hi => ?_, value.2, ?_, ?_, ?_,
+    digests.2, ?_⟩
+  · match k, hk with
+    | 12, _ => exact l0.1
+    | 13, _ => exact l0.2.1
+    | 14, _ => exact l0.2.2.1
+    | 15, _ => exact l0.2.2.2
+    | ⟨k + 16, h⟩, _ => omega
+  · match k, hk with
+    | 0, _ => exact m1.1
+    | 1, _ => exact m1.2.1
+    | 2, _ => exact m1.2.2.1
+    | 3, _ => exact m1.2.2.2
+    | 4, _ => exact m2.1
+    | 5, _ => exact m2.2.1
+    | 6, _ => exact m2.2.2.1
+    | 7, _ => exact m2.2.2.2
+    | 12, _ => exact m0.1
+    | 13, _ => exact m0.2.1
+    | 14, _ => exact m0.2.2.1
+    | 15, _ => exact m0.2.2.2
+    | ⟨k + 16, h⟩, _ => omega
+  · have mem : 1 + i ∈ [1, 2, 3, 4, 5, 7, 8, 9, 12, 13] := by
+      match i, hi with
+      | 0, _ | 1, _ | 2, _ | 3, _ => decide
+    refine next (1 + i) (cell_small h.valid coin.1) mem (by omega) ((ports' _ mem).trans ?_)
+    rw [ite_eq_right (by omega), ite_eq_left (by omega), Nat.add_sub_cancel_left]
+  · exact next 13 (cell_small h.valid value.1) (by decide) (i := 1) (by decide) (ports' 13 (by decide))
+  · exact c0 index.2
+  · exact c0 generator.2
+  · refine Chips.fold_rows (base := base) ?_ ?_ equations equations'
+    · refine ⟨(kind 9 (by decide)).trans ?_, (kind 11 (by decide)).trans ?_,
+        (kind 10 (by decide)).trans ?_, (kind 12 (by decide)).trans ?_⟩ <;> cases base <;> decide
+    · refine ⟨(kind' 9 (by decide)).trans ?_, (kind' 11 (by decide)).trans ?_,
+        (kind' 10 (by decide)).trans ?_, (kind' 12 (by decide)).trans ?_⟩ <;> cases base <;> decide
+
+/-- The chain of tree `i` of a fold authenticates its leaf for the cells of the row. -/
+private theorem FoldReads.authenticates {base : Bool} {r i blocks : Nat} {path : List Level}
+    (reads : T.FoldReads l base r) (hi : i ≤ if base then 1 else 0)
+    (opens : T.Opens l base (r + 1) i blocks path) :
+    Authenticates (T.memory l) (T.addresses (r + 1) i) (T.addresses (r + 1) 14)
+      (T.addresses (r + 1) 15)
+      (chainLeaf base (fun c => T.memory l (T.chainCell (r + 1) i + c)) blocks) path where
+  root := Digest.ext_lane fun k hk => (reads.digest i hi k hk).symm.trans (opens.root k hk)
+  index := (congrArg Fp.val reads.index).symm.trans opens.index
+  generator := reads.generator ▸ opens.generator
+
+/-- The value of a fold is the fold of its first row at the point of the chain. -/
+private theorem FoldReads.folds {base : Bool} {r i blocks : Nat} {path : List Level}
+    (reads : T.FoldReads l base r) (opens : T.Opens l base (r + 1) i blocks path) {v : Nat → Ef}
+    (values : ∀ k < 16, Chips.foldValues base (T.row r) k = v k) :
+    Folds (T.memory l) (T.addresses (r + 1) 12) (T.addresses (r + 1) 13) (T.addresses (r + 1) 15)
+      (pathIndex path) v := by
+  have point := opens.point
+  rw [reads.generator] at point
+  replace point : T.row (r + 1) 19 = _ := congrArg Ef.ofBase point
+  exact ⟨(reads.value.symm.trans reads.fold.1).trans (Chips.cosetFold_congr values point reads.coins),
+    (reads.point.symm.trans reads.fold.2).trans (congrArg (· ^ 16) point)⟩
+
+/-- The two rows of an extension fold. The Merkle chain authenticates the leaf cells at the
+index cell, for any number of blocks and levels, and the value is their fold. -/
+theorem Accepted.extension_fold_row (h : T.Accepted l restarts program words) {r : Nat}
+    (low : l.programStart ≤ r) (block : l.block r = some 11) {f : FoldRow}
+    (decode : decodeFoldRow (T.absorbed (r - l.programStart))
+      (T.absorbed (r + 1 - l.programStart)) = some f) (alone : T.Alone l (r + 1) 0) :
+    ∃ blocks path, f.Opens (T.memory l) blocks path := by
+  have reads := h.fold_reads (base := false) low block
+  have second (k : Fin 16) (hk : k.val < 8 ∨ 12 ≤ k.val) := reads.second k hk
+  have c12 : unpackControl (T.absorbed (r - l.programStart)) 12 = T.addresses r 12 :=
+    reads.first 12 (by decide)
+  have d0 : _ = T.addresses (r + 1) 0 := second 0 (by decide)
+  have d2 : _ = T.chainFirst (r + 1) 0 := second 2 (by decide)
+  have d4 : _ = T.chainLast (r + 1) 0 := second 4 (by decide)
+  have d6 : _ = T.chainCell (r + 1) 0 := second 6 (by decide)
+  have d12 : _ = T.addresses (r + 1) 12 := second 12 (by decide)
+  have d13 : _ = T.addresses (r + 1) 13 := second 13 (by decide)
+  have d14 : _ = T.addresses (r + 1) 14 := second 14 (by decide)
+  have d15 : _ = T.addresses (r + 1) 15 := second 15 (by decide)
+  unfold decodeFoldRow foldChain at decode
   dsimp only at decode
+  rw [d0, d2, d4, d6, d12, d13, d14, d15, c12] at decode
   split at decode
-  · have fields := Option.some.inj decode
-    rw [c12, d0, show unpackControl (T.absorbed (r + 1 - l.programStart)) 12 = _ from d12,
-      show unpackControl (T.absorbed (r + 1 - l.programStart)) 13 = _ from d13,
-      show unpackControl (T.absorbed (r + 1 - l.programStart)) 14 = _ from d14,
-      show unpackControl (T.absorbed (r + 1 - l.programStart)) 15 = _ from d15] at fields
+  · rename_i c
+    have ⟨_, _, same, order⟩ := c
+    have fields := Option.some.inj decode
     subst fields
-    intro compresses
-    have ⟨shift, root, last⟩ := chain compresses
-    refine ⟨⟨digest.2.symm.trans root, ?_⟩, Chips.extension_fold_compresses first second equations
-      equations' leaf (fun i hi => coins i hi) value.2 point shift compresses⟩
-    refine (congrArg Ef.c0 lane.symm).trans (Eq.trans ?_ last)
-    exact congrArg Ef.c0 (triple_base (T.main (r + 1)) 27)
+    obtain ⟨blocks, path, opens⟩ := h.chain_sound (reads.requests 0 (Nat.zero_le _)) order alone
+    have chain := reads.authenticates (Nat.zero_le _) opens
+    rw [chainLeaf, ite_eq_right (by decide), same] at chain
+    have length := opens.length
+    exact ⟨blocks, path, ⟨opens.some, by dsimp only; omega⟩, chain, reads.folds opens reads.leaf⟩
+  · cases decode
+
+/-- The two rows of a base fold. Both Merkle chains authenticate their leaf at the index cell,
+for any number of levels, and the value is the fold of the batched leaves. -/
+theorem Accepted.base_fold_row (h : T.Accepted l restarts program words) {r : Nat}
+    (low : l.programStart ≤ r) (block : l.block r = some 9) {f : BaseFoldRow}
+    (decode : decodeBaseFoldRow (T.absorbed (r - l.programStart))
+      (T.absorbed (r + 1 - l.programStart)) = some f) (alone : ∀ i ≤ 1, T.Alone l (r + 1) i) :
+    ∃ path₀ path₁, f.Opens (T.memory l) path₀ path₁ := by
+  have reads := h.fold_reads (base := true) low block
+  have second (k : Fin 16) (hk : k.val < 8 ∨ 12 ≤ k.val) := reads.second k hk
+  have c12 : unpackControl (T.absorbed (r - l.programStart)) 12 = T.addresses r 12 :=
+    reads.first 12 (by decide)
+  have c13 : _ = T.addresses r 13 := reads.first 13 (by decide)
+  have c14 : _ = T.addresses r 14 := reads.first 14 (by decide)
+  have d0 : _ = T.addresses (r + 1) 0 := second 0 (by decide)
+  have d1 : _ = T.addresses (r + 1) 1 := second 1 (by decide)
+  have d2 : _ = T.chainFirst (r + 1) 0 := second 2 (by decide)
+  have d3 : _ = T.chainFirst (r + 1) 1 := second 3 (by decide)
+  have d4 : _ = T.chainLast (r + 1) 0 := second 4 (by decide)
+  have d5 : _ = T.chainLast (r + 1) 1 := second 5 (by decide)
+  have d6 : _ = T.chainCell (r + 1) 0 := second 6 (by decide)
+  have d7 : _ = T.chainCell (r + 1) 1 := second 7 (by decide)
+  have d12 : _ = T.addresses (r + 1) 12 := second 12 (by decide)
+  have d13 : _ = T.addresses (r + 1) 13 := second 13 (by decide)
+  have d14 : _ = T.addresses (r + 1) 14 := second 14 (by decide)
+  have d15 : _ = T.addresses (r + 1) 15 := second 15 (by decide)
+  unfold decodeBaseFoldRow at decode
+  dsimp only at decode
+  rw [d0, d1, d2, d3, d4, d5, d6, d7, d12, d13, d14, d15, c12, c13, c14] at decode
+  split at decode
+  · rename_i c
+    have ⟨same₀, same₁, order₀, order₁⟩ := c
+    have fields := Option.some.inj decode
+    subst fields
+    obtain ⟨blocks₀, path₀, opens₀⟩ :=
+      h.chain_sound (reads.requests 0 (by decide)) order₀ (alone 0 (by decide))
+    obtain ⟨blocks₁, path₁, opens₁⟩ :=
+      h.chain_sound (reads.requests 1 (by decide)) order₁ (alone 1 (by decide))
+    have ⟨one₀, base₀⟩ := opens₀.leaf rfl
+    have ⟨one₁, base₁⟩ := opens₁.leaf rfl
+    have chain₀ := reads.authenticates (by decide) opens₀
+    have chain₁ := reads.authenticates (by decide) opens₁
+    rw [chainLeaf, ite_eq_left rfl, same₀] at chain₀
+    rw [chainLeaf, ite_eq_left rfl, same₁] at chain₁
+    rw [same₀] at base₀
+    rw [same₁] at base₁
+    have length₀ := opens₀.length
+    have length₁ := opens₁.length
+    have ⟨leaf₀, leaf₁, batch⟩ : (∀ k < 6, port (T.row r) k = T.memory l (T.addresses r 12 + k)) ∧
+        (∀ k < 6, port (T.row r) (6 + k) = T.memory l (T.addresses r 13 + k)) ∧
+          port (T.row r) 12 = T.memory l (T.addresses r 14) := reads.leaf
+    -- Column `3 k + j` is limb `j` of port `k`.
+    have limb (k j : Nat) (hj : j < 3) : T.main r (3 * k + j) = (port (T.row r) k).limb j := by
+      rw [show port (T.row r) k = _ from triple_base (T.main r) (3 * k)]
+      match j, hj with
+      | 0, _ | 1, _ | 2, _ => rfl
+    refine ⟨path₀, path₁, ⟨by dsimp only; omega, by dsimp only; omega⟩, ⟨base₀, base₁⟩, chain₀, chain₁,
+      reads.folds opens₀ fun k hk => ?_⟩
+    have e₀ : T.main r k = baseLeaf (T.memory l) (T.addresses r 12) k := by
+      rw [baseLeaf, ← leaf₀ _ (by omega), ← limb _ _ (by omega)]
+      exact congrArg _ (by omega)
+    have e₁ : T.main r (18 + k) = baseLeaf (T.memory l) (T.addresses r 13) k := by
+      rw [baseLeaf, ← leaf₁ _ (by omega), ← limb _ _ (by omega)]
+      exact congrArg _ (by omega)
+    rw [Chips.foldValues, ite_eq_left rfl, batch, ← e₀, ← e₁]
+    rfl
   · cases decode
 
 /-! ## Pinned cells and whole programs -/
@@ -892,8 +1208,11 @@ theorem Accepted.pinned (h : T.Accepted l restarts program words) {p : Program}
     obtain ⟨i, hi, cell, value⟩ := constants c m
     rw [cell, value, h.constant_word hi]
 
-/-- The program hash absorbs every chunk of a slice at its position. This is only about the
-trace. `ProductionSlice.PinsFixedPublic` has what the slice itself must satisfy. -/
+/-- The program hash absorbs every chunk of a slice at its position: the chunks of the
+commitment, and in `chains` the second row of every fold of the whole program, also of the
+child verifiers. Those rows say which permutations each Merkle chain has, so they show that
+all chains are disjoint. This is only about the trace. `ProductionSlice.Canonical` and
+`ProductionSlice.PinsFixedPublic` have what the slice itself must satisfy. -/
 structure Absorbs (T : Trace) (s : ProductionSlice) : Prop where
   constants : ∀ i < s.constants.length,
     T.absorbed (s.constantRow + i) = (s.constants.getD i (0, 0, 0, 0)).chunk
@@ -902,6 +1221,7 @@ structure Absorbs (T : Trace) (s : ProductionSlice) : Prop where
   digits : ∀ r ∈ s.digits, T.absorbed r.index = r.words.chunk
   dots : ∀ r ∈ s.dots, T.absorbed r.index = r.words.chunk
   gates : ∀ r ∈ s.gates, T.absorbed r.index = r.words.chunk
+  chains : ∀ r ∈ s.chains, T.absorbed r.index = r.words.chunk
 
 private theorem values_getD : ∀ (cs : List Packed) (i : Nat) (_ : i < 4 * cs.length),
     Fp.ofNat ((cs.flatMap Packed.words).getD i 0) =
@@ -926,17 +1246,139 @@ private theorem values_length : ∀ cs : List Packed, (cs.flatMap Packed.words).
     show 4 + _ = _
     omega
 
-/-- `ChainEnds` for every fold of a slice. The second row of the fold at chunk `i` is row
-`programStart + i + 1` of the machine. -/
-def ChainsEnd (l : Layout) (T : Trace) (C : Compression) (s : ProductionSlice) : Prop :=
-  ∀ r ∈ s.folds, ∀ f, decodeFoldRow r.first.chunk r.second.chunk = some f →
-    T.ChainEnds l C (l.programStart + r.index + 1) f
+/-- The second row of a fold is an odd row of its block. -/
+private theorem Requests.position {base : Bool} {r i : Nat} (req : Requests l base r i)
+    (valid : l.Valid) : ∃ j, r = l.programStart + 2 * j + 1 ∧
+      l.block (l.programStart + 2 * j) = some (if base then 9 else 11) ∧
+      if base then j < l.baseFolds else l.baseFolds ≤ j ∧ j < l.baseFolds + l.extFolds := by
+  have order := valid.order
+  obtain ⟨low, block, -⟩ := req
+  have ext : l.extStart = l.programStart + 2 * l.baseFolds := rfl
+  have digits : l.digitsStart = l.extStart + 2 * l.extFolds := rfl
+  unfold Layout.block at block ⊢
+  split at block
+  · have := Option.some.inj block
+    refine ⟨(r - l.programStart) / 2, ?_⟩
+    rw [ite_eq_left (by omega)]
+    cases base <;> simp only [Sel.BASE, Bool.false_eq_true, ite_false, ite_true] at this ⊢
+    · omega
+    · exact ⟨by omega, congrArg some (by omega), by omega⟩
+  · split at block
+    · have := Option.some.inj block
+      refine ⟨(r - l.programStart) / 2, ?_⟩
+      rw [ite_eq_right (by omega), ite_eq_left (by omega)]
+      cases base <;> simp only [Sel.EXT, Bool.false_eq_true, ite_false, ite_true] at this ⊢
+      · exact ⟨by omega, congrArg some (by omega), by omega, by omega⟩
+      · omega
+    · repeat' split at block
+      all_goals first
+        | exact absurd (Option.some.inj block) (by cases base <;> decide)
+        | cases block
 
-/-- An accepted trace satisfies every row of a slice that its program hash absorbs. The
-Merkle chains of the folds are the one hypothesis about rows that is left. -/
+/-- In a list of disjoint ranges in order, no range starts inside another one. -/
+private theorem disjoint_alone : ∀ {ps : List (Nat × Nat)}, (∀ p ∈ ps, p.1 ≤ p.2) →
+    (∀ p ∈ ps.zip ps.tail, p.1.2 < p.2.1) → ∀ p ∈ ps, ∀ q ∈ ps, ¬(p.1 < q.1 ∧ q.1 ≤ p.2)
+  | [], _, _ => fun _ h => absurd h List.not_mem_nil
+  | x :: ps, le, next => by
+    have le' : ∀ p ∈ ps, p.1 ≤ p.2 := fun p h => le p (.tail _ h)
+    have next' : ∀ p ∈ ps.zip ps.tail, p.1.2 < p.2.1 := by
+      cases ps with
+      | nil => exact fun _ h => absurd h List.not_mem_nil
+      | cons y ps => exact fun p h => next p (.tail _ h)
+    -- The first range ends before all later ones.
+    have after : ∀ {ps : List (Nat × Nat)} (x : Nat × Nat), (∀ p ∈ ps, p.1 ≤ p.2) →
+        (∀ p ∈ (x :: ps).zip ps, p.1.2 < p.2.1) → ∀ q ∈ ps, x.2 < q.1 := by
+      intro ps
+      induction ps with
+      | nil => exact fun _ _ _ _ h => absurd h List.not_mem_nil
+      | cons y ps ih =>
+        intro x le next q h
+        have first : x.2 < y.1 := next (x, y) (.head _)
+        rcases List.mem_cons.1 h with rfl | h
+        · exact first
+        · have := ih y (fun p h => le p (.tail _ h)) (fun p h => next p (.tail _ h)) q h
+          have := le y (.head _)
+          omega
+    have after := after x le' next
+    intro p hp q hq
+    have := le x (.head _)
+    rcases List.mem_cons.1 hp with rfl | mp <;> rcases List.mem_cons.1 hq with rfl | mq
+    · omega
+    · have := after q mq
+      omega
+    · have := after p mp
+      omega
+    · exact disjoint_alone le' next' p mp q mq
+
+/-- The Merkle chains of all folds of a program are the ranges that its slice names. -/
+private theorem Accepted.request_span (h : T.Accepted l restarts program words)
+    {s : ProductionSlice} (canonical : s.Canonical l) (absorbs : T.Absorbs s) {base : Bool}
+    {r i : Nat} (req : Requests l base r i) :
+    (T.chainFirst r i, T.chainLast r i) ∈ s.spans l.baseFolds := by
+  obtain ⟨j, rfl, block, range⟩ := req.position h.valid
+  have reads := h.fold_reads (Nat.le_add_right _ _) block
+  have length : s.chains.length = l.baseFolds + l.extFolds := by
+    have := congrArg List.length canonical.complete
+    rwa [List.length_map, List.length_map, List.length_range] at this
+  have lt : j < s.chains.length := by
+    cases base
+    · exact length ▸ range.2
+    · have : j < l.baseFolds := range
+      omega
+  have index : s.chains[j].index = 2 * j + 1 := by
+    have := List.getElem_of_eq canonical.complete (i := j) (by rwa [List.length_map])
+    rwa [List.getElem_map, List.getElem_map, List.getElem_range] at this
+  have chunk := absorbs.chains _ (List.getElem_mem lt)
+  rw [index] at chunk
+  have second (k : Fin 16) (hk : k.val < 8) : unpackControl s.chains[j].words.chunk k =
+      T.addresses (l.programStart + 2 * j + 1) k := by
+    rw [← chunk, ← reads.second k (.inl hk)]
+    exact congrArg (fun q => unpackControl (T.absorbed q) k) (by omega)
+  have d2 : _ = T.chainFirst (l.programStart + 2 * j + 1) 0 := second 2 (by decide)
+  have d3 : _ = T.chainFirst (l.programStart + 2 * j + 1) 1 := second 3 (by decide)
+  have d4 : _ = T.chainLast (l.programStart + 2 * j + 1) 0 := second 4 (by decide)
+  have d5 : _ = T.chainLast (l.programStart + 2 * j + 1) 1 := second 5 (by decide)
+  refine ProductionSlice.mem_merge ?_
+  have le := req.2.2
+  cases base
+  · obtain rfl : i = 0 := Nat.le_zero.1 le
+    have range : l.baseFolds ≤ j ∧ j < l.baseFolds + l.extFolds := range
+    refine .inr (List.mem_map.2 ⟨s.chains[j], List.mem_drop_iff_getElem.2
+      ⟨j - l.baseFolds, by omega, ?_⟩, ?_⟩)
+    · congr 1
+      omega
+    · rw [foldChain, d2, d4]
+  · have range : j < l.baseFolds := range
+    refine .inl (List.mem_flatMap.2 ⟨s.chains[j], List.mem_take_iff_getElem.2
+      ⟨j, by omega, rfl⟩, ?_⟩)
+    rw [foldChain, d2, d3, d4, d5]
+    match i, le with
+    | 0, _ => exact .head _
+    | 1, _ => exact .tail _ (.head _)
+    | i + 2, le => exact absurd (show i + 2 ≤ 1 from le) (by omega)
+
+/-- In a program with disjoint chains, no chain starts inside another one. This holds for the
+folds of the commitment and for those of the child verifiers. -/
+theorem Accepted.alone (h : T.Accepted l restarts program words) {s : ProductionSlice}
+    (canonical : s.Canonical l) (absorbs : T.Absorbs s) {base : Bool} {r i : Nat}
+    (req : Requests l base r i) : T.chainFirst r i ≤ T.chainLast r i ∧ T.Alone l r i := by
+  have ⟨le, next⟩ := canonical.disjoint
+  have mem := h.request_span canonical absorbs req
+  exact ⟨le _ mem, fun _ _ _ other => disjoint_alone le next _ mem _
+    (h.request_span canonical absorbs other)⟩
+
+/-- Every Merkle chain of every fold of such a program authenticates its leaf. -/
+theorem Accepted.program_chain_sound (h : T.Accepted l restarts program words)
+    {s : ProductionSlice} (canonical : s.Canonical l) (absorbs : T.Absorbs s) {base : Bool}
+    {r i : Nat} (req : Requests l base r i) : ∃ blocks path, T.Opens l base r i blocks path :=
+  have ⟨order, alone⟩ := h.alone canonical absorbs req
+  h.chain_sound req order alone
+
+/-- An accepted trace satisfies every row of a slice that its program hash absorbs. The folds
+of the slice are compressions with `quaternaryLeaf8`. -/
 theorem Accepted.slice_satisfies (h : T.Accepted l restarts program words) {s : ProductionSlice}
-    {C : Compression} (canonical : s.Canonical l) (pins : s.PinsFixedPublic) (absorbs : T.Absorbs s)
-    (chains : T.ChainsEnd l C s) : s.Satisfies C Chips.compressionFolding words (T.memory l) := by
+    (canonical : s.Canonical l) (pins : s.PinsFixedPublic) (absorbs : T.Absorbs s) :
+    s.Satisfies quaternaryLeaf8 Chips.compressionFolding words (T.memory l) := by
   have order := h.valid.order
   have back (i : Nat) : l.programStart + i - l.programStart = i := Nat.add_sub_cancel_left _ _
   constructor
@@ -958,9 +1400,16 @@ theorem Accepted.slice_satisfies (h : T.Accepted l restarts program words) {s : 
     match e : decodeFoldRow c.first.chunk c.second.chunk with
     | none => exact absurd (e ▸ m) canonical.decodes.1
     | some f =>
-      refine ⟨f, rfl, h.fold_row (r := l.programStart + c.index) (by omega) low high ?_
-        (chains c mc f e)⟩
-      rw [back, Nat.add_assoc, back, first, second, e]
+      have block : l.block (l.programStart + c.index) = some 11 := by
+        unfold Layout.block
+        rw [ite_eq_right (by omega), ite_eq_left (by omega),
+          show (l.programStart + c.index) % 2 = 0 by omega]
+        rfl
+      have block' := (fold_blocks (base := false) h.valid block).1
+      obtain ⟨_, _, opens⟩ := h.extension_fold_row (Nat.le_add_right _ _) block
+        (by rw [back, Nat.add_assoc, back, first, second, e])
+        (h.alone canonical absorbs ⟨by omega, block', Nat.zero_le _⟩).2
+      exact ⟨f, rfl, opens.holds⟩
   · intro r m
     obtain ⟨c, mc, rfl⟩ := List.mem_map.1 m
     have ⟨low, high⟩ := canonical.digits c mc
@@ -983,60 +1432,6 @@ theorem Accepted.slice_satisfies (h : T.Accepted l restarts program words) {s : 
     exact mg
 
 /-! ## Permutations and the program digest -/
-
-/-- The end of the program hash is the only third row where `hash_end` is not zero. -/
-private theorem hash_end_zero (valid : l.Valid) (hr : RestartsValid l restarts) {r : Nat}
-    (lt : r < l.rows) (ne : r ≠ turn l 0) : hashEnd l restarts (markedAtRow l restarts r) = 0 := by
-  rw [(hash_end_exact valid hr).2 r lt, ite_eq_right ne]
-
-/-- The first two rows of a permutation have no selectors of a third row. -/
-private theorem early_capacity {r : Nat} (early : r % 3 ≠ 2) (i : Nat) :
-    piece 52 4 (Chips.capacityEquation (markedAtRow l restarts r)
-      (Chips.thirdRow (T.row r) (T.next l r))) i = 0 := by
-  have zero : ∀ j ∈ [3, 4, 5, 7], markedAtRow l restarts r j = 0 := by
-    simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
-    refine ⟨?_, ?_, ?_, ?_⟩ <;>
-      exact (selector_eq _ _ _ (by decide)).trans (flag_false fun h => early h.1.2)
-  have last : markedAtRow l restarts r Sel.HASH_LAST = 0 := by
-    rw [markedAtRow, ite_eq_right, Layout.selectorsAtRow, ite_eq_right (by decide)]
-    · exact flag_false fun h => early h.1.2
-    · rintro ⟨-, m⟩
-      obtain ⟨b, _, rfl⟩ := List.mem_map.1 m
-      unfold turn at early
-      omega
-  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at zero
-  obtain ⟨h3, h4, h5, h7⟩ := zero
-  refine piece_zero fun j _ => ?_
-  simp only [Chips.capacityEquation, Sel.TO_CHAIN, Sel.HASH, Sel.TRANSCRIPT, Sel.HASH_FIRST, h3, h4,
-    h5, h7, last]
-  split <;> grobner
-
-/-- Rows `3 p` to `3 p + 2` prove permutation `p`: columns 36 to 51 of the third row are the
-Poseidon2 permutation of columns 0 to 15 of the first. -/
-theorem Accepted.permutation (h : T.Accepted l restarts program words) {p : Nat}
-    (hp : p < l.permutations) :
-    Poseidon2.IsTrace (T.row (3 * p)) (T.row (3 * p + 1)) (T.row (3 * p + 2)) := by
-  have order := h.valid.order
-  refine Poseidon2.equations_iff.1 ⟨fun i hi => ?_, fun i hi => ?_, fun i hi => ?_⟩
-  · have e := h.chips (3 * p) (by omega) i hi
-    rwa [chip_permutation h.valid (by omega), early_capacity (by omega),
-      hash_end_zero h.valid h.restartsValid (by omega) (by unfold turn; omega),
-      flag_true (by omega), flag_false (by omega), flag_false (by omega),
-      next_eq (by omega), Semiring.zero_mul, Semiring.zero_mul, Semiring.zero_mul,
-      Semiring.one_mul, Semiring.add_zero, Semiring.add_zero, Semiring.add_zero,
-      Semiring.add_zero] at e
-  · have e := h.chips (3 * p + 1) (by omega) i (by unfold Chips.COUNT; omega)
-    rwa [chip_permutation h.valid (by omega), early_capacity (by omega),
-      hash_end_zero h.valid h.restartsValid (by omega) (by unfold turn; omega),
-      flag_false (by omega), flag_true (by omega), flag_false (by omega),
-      next_eq (by omega), Semiring.zero_mul, Semiring.zero_mul, Semiring.zero_mul,
-      Semiring.one_mul, Ef.zero_add, Semiring.add_zero, Semiring.add_zero, Semiring.add_zero] at e
-  · have e := h.chips (3 * p + 2) (by omega) i (by unfold Chips.COUNT; omega)
-    rwa [chip_permutation h.valid (by omega), flag_false (by omega), flag_false (by omega),
-      flag_true (by omega), piece_off _ (by omega), piece_off _ (by omega), piece_off _ (by omega),
-      piece_off _ (by omega), Semiring.zero_mul, Semiring.zero_mul, Semiring.mul_zero,
-      Semiring.one_mul, Ef.zero_add, Ef.zero_add, Semiring.add_zero, Semiring.add_zero,
-      Semiring.add_zero, Semiring.add_zero] at e
 
 /-- The input of permutation `p + 1` of the program hash: chunks `3 p` to `3 p + 2` in the
 rate, and in the capacity the tag of the hash or what the last permutation left there. -/
@@ -1159,26 +1554,24 @@ of the key. If they are not, they and the program of the key collide in the spon
 
 section
 open Compiled.Production ProductionSlice
-variable {T : Trace} {words : Nat → Fp} {C : Compression}
+variable {T : Trace} {words : Nat → Fp}
 
 /-- An accepted trace of the machine of `Aggregate::KEY` with its program digest commits to
-the statements of both children, if its program hash absorbs the chunks of the commitment
-and the Merkle chains of the folds deliver their digests. -/
+the statements of both children with the quaternary tree hash, if its program hash absorbs
+the chunks of the slice. -/
 theorem accepted_commits2 (h : T.Accepted Compiled.Two.machine.layout Compiled.Two.machine.restarts
-      (fun i => Fp.ofNat (Compiled.Two.program.getD i 0)) words) (absorbs : T.Absorbs Two.slice)
-    (chains : T.ChainsEnd Compiled.Two.machine.layout C Two.slice) :
-    CommitSpec C (T.memory Compiled.Two.machine.layout) words Two.ports :=
+      (fun i => Fp.ofNat (Compiled.Two.program.getD i 0)) words) (absorbs : T.Absorbs Two.slice) :
+    CommitSpec quaternaryLeaf8 (T.memory Compiled.Two.machine.layout) words Two.ports :=
   production_commit2_sound (h.slice_satisfies aggregate_commit_slices_canonical.1.1
-    aggregate_commit_slices_pin_cells.1 absorbs chains)
+    aggregate_commit_slices_pin_cells.1 absorbs)
 
 /-- The same for `Aggregate4::KEY` and four children. -/
 theorem accepted_commits4 (h : T.Accepted Compiled.Four.machine.layout
       Compiled.Four.machine.restarts (fun i => Fp.ofNat (Compiled.Four.program.getD i 0)) words)
-    (absorbs : T.Absorbs Four.slice)
-    (chains : T.ChainsEnd Compiled.Four.machine.layout C Four.slice) :
-    CommitSpec C (T.memory Compiled.Four.machine.layout) words Four.ports :=
+    (absorbs : T.Absorbs Four.slice) :
+    CommitSpec quaternaryLeaf8 (T.memory Compiled.Four.machine.layout) words Four.ports :=
   production_commit4_sound (h.slice_satisfies aggregate_commit_slices_canonical.2.1
-    aggregate_commit_slices_pin_cells.2 absorbs chains)
+    aggregate_commit_slices_pin_cells.2 absorbs)
 
 end
 

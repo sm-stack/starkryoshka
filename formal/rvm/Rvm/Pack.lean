@@ -137,6 +137,7 @@ def Packed.words (p : Packed) : List Nat := [p.1, p.2.1, p.2.2.1, p.2.2.2]
 structure RowChunk where
   index : Nat
   words : Packed
+deriving DecidableEq
 
 /-- The two rows of a fold, at `index` and `index + 1`. -/
 structure FoldChunks where
@@ -146,7 +147,8 @@ structure FoldChunks where
 
 /-- The part of a production program that commits to the children: all constants
 and every chunk with a row of `leaf` or `commit`. The chunks also have the lanes
-of the child verifiers that share a row with them. -/
+of the child verifiers that share a row with them. `chains` is from the whole
+program. -/
 structure ProductionSlice where
   /-- Digest of the whole program. -/
   program : List Nat
@@ -162,6 +164,9 @@ structure ProductionSlice where
   digits : List RowChunk
   dots : List RowChunk
   gates : List RowChunk
+  /-- The second row of every fold of the program, which names its Merkle chains. Most of
+  them belong to the verifiers of the children. -/
+  chains : List RowChunk
 
 /-- Cells of a production program by their meaning. -/
 structure CommitCells where
@@ -212,6 +217,16 @@ def decodeDigitRow (w : Chunk) : Option DigitRow :=
     some ⟨c 12, c 13, Digits.MIN + flags⟩
   else none
 
+/-- A seventh power row has four lanes. Only three of its words name cells. -/
+def decodeSboxRow (w : Chunk) : List Sbox :=
+  let c := unpackControl w
+  [⟨c 0, c 4, c 8⟩, ⟨c 1, c 5, c 9⟩, ⟨c 2, c 6, c 10⟩, ⟨c 3, c 7, c 11⟩]
+
+/-- An equality row names its cells in one word. -/
+def decodeEqualityRow (w : Chunk) : EqualityRow :=
+  let c := unpackControl w
+  ⟨c 12, c 13, c 14, c 15⟩
+
 /-- First and last permutation of the Merkle chain of a fold, from its second row. -/
 def foldChain (second : Chunk) : Nat × Nat := (unpackControl second 2, unpackControl second 4)
 
@@ -226,6 +241,14 @@ def decodeFoldRow (first second : Chunk) : Option FoldRow :=
       [d 1, d 3, d 5, d 7, d 8, d 9, d 10, d 11] = List.replicate 8 0 ∧
       d 6 = c 12 ∧ start ≤ stop then
     some ⟨c 12, d 0, d 12, d 13, d 14, d 15, stop + 1 - start⟩
+  else none
+
+/-- The two rows of a base fold. Both name the two leaves. -/
+def decodeBaseFoldRow (first second : Chunk) : Option BaseFoldRow :=
+  let c := unpackControl first
+  let d := unpackControl second
+  if d 6 = c 12 ∧ d 7 = c 13 ∧ d 2 ≤ d 4 ∧ d 3 ≤ d 5 then
+    some ⟨c 12, c 13, c 14, d 0, d 1, d 12, d 13, d 14, d 15, d 4 + 1 - d 2, d 5 + 1 - d 3⟩
   else none
 
 end Rvm
