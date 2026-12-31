@@ -60,7 +60,7 @@ jobs:
       RUST_MIN_STACK: "8388608"
     steps:
       - uses: actions/checkout@v4
-      - name: Check both feature sets and test the wrap server on the host
+      - name: Check both feature sets, then test the wrap and aggregate paths on the host
         run: make -j 1 cuda-check
 
   rust-e2e:
@@ -157,5 +157,5 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.7.1
-      - name: Verify eight routes and the demo application on the Osaka EVM
+      - name: Verify eight routes, the aggregate and the demo applications on the Osaka EVM
         run: forge test --root contracts -vv

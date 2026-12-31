@@ -61,7 +61,7 @@ through every step unchanged.
 | leanVM (Poseidon2 outer) | leanVM AIR, bridge, shrink | 3 |
 | ZisK | ZisK AIR, bridge, shrink | 3 |
 | SP1 v2 | SP1 AIR, bridge, shrink | 3 |
-| Aggregate (not registered in this deployment) | aggregate, shrink | 2 |
+| Aggregate (VM ID 4, key `AGGREGATE_VKEY_V1`) | aggregate, shrink | 2 |
 
 1. Governance calls `addChain(id, programs)`. Lists are append-only.
    Programs must be canonical. The registry rejects duplicates and
@@ -344,6 +344,14 @@ Consumers must accept only leaf keys of chains whose bridge, or generic
 adapter, uses `AGG_BRIDGE_N22`. Keep an allowlist for aggregate leaves. Do not
 reuse `keyOf` of the single chains. The admitted bound does not hold otherwise.
 
+[StarkryoshkaAggregateApp](../contracts/src/StarkryoshkaAggregateApp.sol)
+enforces this rule. Its allowlist takes the programs and the inner key of a leaf
+chain, never a finished key, and requires the last program to be
+`AGG_SHRINK_PROGRAM`. That machine verifies bridges under `AGG_BRIDGE_N22` only,
+so a single chain is refused. The constant holds for the bridge layout that the
+chains of VM ID 3 share. ZisK and SP1 have other bridge layouts, and their
+shrink programs must be computed and added before they can be leaves.
+
 **Machine.** The generic machine starts one transcript. `Aggregate` is a
 separate AIR with its own protocol tag. It sets the capacity to
 `[TRANSCRIPT_TAG, 0, 0, 0]` at a second fixed transcript block, whose position
@@ -373,10 +381,28 @@ of eight cubic cells. `aggregate_public_hash` computes `A` natively. The circuit
 supports `K = 2`. It checks that every packed word is in the base field, that
 `z < 2¹⁶` and that `z ≠ 4`. The [vectors](../core/l1-verifier/fixtures/aggregate_public.json)
 cover mixed VM IDs, reversed order and noncanonical bytes.
+[AggregatePublic](../contracts/contracts/src/AggregatePublic.sol) is the same
+function in Solidity. It reads keys and hashes by their lanes modulo `p`, so two
+encodings of one leaf give one hash. An application must not use the raw bytes
+of a submitted hash to detect replays.
+
+**Registration.** Governance appends the two programs of `Aggregate::programs`
+under VM ID 4 once. The inner key to register is `AGGREGATE_VKEY_V1`. A chain
+key derived from zero or from any other value is another statement, and no
+aggregate verifies under it. The frozen registry and L1 verifier are unchanged.
+
+**Proving.** The device proves an aggregate with the kernels of the generic
+machine. The `Machine` enum in
+[accelerator.rs](../core/rvm/src/accelerator.rs) tells the backend which of the
+two AIRs it runs. The second transcript start is one more row of an uploaded
+selector column and one factor of the row program, which is traced from the Rust
+AIR. The program cache includes the position of the restart in its key.
+`cuda-prove --route aggregate` starts from the two pinned children, and
+`POST /aggregate` of the [prover server](../prover/prover-cuda/README.md#aggregates)
+joins client proofs or normalized proofs.
 
 The `aggregate` fixture joins the pinned leanVM and gkr-keccak first proofs.
-Proving runs on the CPU. The registry contract of this release has no aggregate
-chain. See the [security analysis](security.md#flat-aggregation) for the bound
+See the [security analysis](security.md#flat-aggregation) for the bound
 and its assumptions.
 
 ## BEEP and the L1 verifier
