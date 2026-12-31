@@ -29,6 +29,10 @@
 //! for the smallest proofs. [`Shake256_320`] targets native EIP-8288 verification.
 //! Disable default features for verification with core and alloc.
 //!
+//! [`BlueprintVk::to_bytes`] and [`SuccinctProof::to_bytes`] give versioned
+//! encodings for storage or a remote wrap server. Decoding a key checks its
+//! commitment against its other fields but does not make it trusted.
+//!
 //! A program wrapped with the Keccak-256 public hash exposes [`blueprint_keccak_hash`]
 //! of its public words as the `publicValuesHash` that contracts recompute.
 //!

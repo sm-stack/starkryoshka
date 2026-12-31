@@ -149,6 +149,8 @@ pub enum VerifierError {
     ZeroChallenge,
     /// Masking rank check failed.
     MaskRank,
+    /// Serialized bytes of another type or version.
+    EncodingVersion,
 }
 
 impl core::fmt::Display for VerifierError {
@@ -188,6 +190,7 @@ impl core::fmt::Display for VerifierError {
             Self::StatementMismatch => "claim digest does not match the statement",
             Self::ZeroChallenge => "a required challenge or evaluation is zero",
             Self::MaskRank => "masking rank check failed",
+            Self::EncodingVersion => "unsupported encoding type or version",
             Self::UncommittedColumn => "an opened column is not committed",
         };
         f.write_str(message)

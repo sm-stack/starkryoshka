@@ -211,8 +211,9 @@ vk.verify_succinct(&public, &proof).unwrap();
 ```
 
 Pin the 40-byte `vk.commitment()` independently when using
-`BlueprintVk::from_parts`. It hashes the program digest, rate, shape and
-encoded public WHIR root with domain `binary-circuit/index/v2`.
+`BlueprintVk::from_parts` or `BlueprintVk::from_bytes`. It hashes the program
+digest, rate, shape and encoded public WHIR root with domain
+`binary-circuit/index/v2`.
 The indexed duplex uses tag `0x4c45_414e_0000_0008`, the rate header,
 five key words, (public length, n, index log), public words and a fresh
 masked root. Reuse only the public index. It contains one K word per

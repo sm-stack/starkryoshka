@@ -61,5 +61,14 @@ mod rows;
 mod guest_tests;
 
 pub mod budget;
+mod cache;
 pub mod lane;
 pub mod metrics;
+pub mod server;
+pub mod stages;
+pub mod threads;
+pub mod wrap;
+
+#[cfg(test)]
+#[path = "../../../core/l1-verifier/src/tests/sdk_example.rs"]
+mod sdk_example;

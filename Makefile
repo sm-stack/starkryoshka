@@ -70,3 +70,8 @@ CUDA_ROUTE ?= all
 .PHONY: cuda-prove
 cuda-prove: cuda-kernels
 	@cargo run --locked --release --manifest-path $(CUDA_DIR)/Cargo.toml --features cuda --bin cuda-prove -- --route $(CUDA_ROUTE)
+
+CUDA_SERVER_ARGS ?=
+.PHONY: cuda-server
+cuda-server: cuda-kernels
+	@cargo run --locked --release --manifest-path $(CUDA_DIR)/Cargo.toml --features cuda --bin prover-server -- $(CUDA_SERVER_ARGS)

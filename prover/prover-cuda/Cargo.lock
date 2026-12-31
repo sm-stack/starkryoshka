@@ -512,12 +512,14 @@ dependencies = [
  "starkryoshka-adapter-common",
  "starkryoshka-beep",
  "starkryoshka-field",
+ "starkryoshka-gkr-keccak",
  "starkryoshka-l1-verifier",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
  "starkryoshka-membership",
  "starkryoshka-merkle",
  "starkryoshka-rvm",
+ "starkryoshka-sdk",
  "starkryoshka-sp1-verifier",
  "starkryoshka-transcript",
  "starkryoshka-whir",
@@ -543,6 +545,14 @@ dependencies = [
  "starkryoshka-merkle",
  "starkryoshka-transcript",
  "starkryoshka-whir",
+]
+
+[[package]]
+name = "starkryoshka-sdk"
+version = "0.1.0"
+dependencies = [
+ "starkryoshka-gkr-keccak",
+ "starkryoshka-leanpcs",
 ]
 
 [[package]]

@@ -17,6 +17,7 @@ mod packed;
 #[cfg(feature = "prover")]
 pub use index::BlueprintKey;
 mod sum;
+mod wire;
 use core::array::from_fn;
 use sum::{Gate, equal, public_sum};
 
@@ -25,6 +26,8 @@ const DOMAIN: u64 = 0x4c45_414e_0000_0008;
 /// Trusted public parameters. Keep these independently of the proof.
 #[derive(Clone, Copy, Debug)]
 pub struct BlueprintVk<H: HashSuite> {
+    // Kept so that a decoded key can be checked against its other fields.
+    program: [u8; 40],
     key: [u8; 40],
     root: H::Root,
     log_batch: usize,
@@ -98,6 +101,7 @@ impl<H: HashSuite> BlueprintVk<H> {
         }
         data.extend(H::Sponge::encode(root).as_ref());
         Ok(Self {
+            program,
             key: shake320(&data),
             root,
             log_batch: batch.ilog2() as usize,
