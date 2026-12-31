@@ -1,7 +1,7 @@
-"""Exact admission of the two-child aggregate, against the compiled relation."""
+"""Exact admission of both aggregates, against the compiled relations."""
 from dataclasses import asdict, replace
 from fractions import Fraction
-from itertools import combinations_with_replacement
+from itertools import combinations_with_replacement, product
 from pathlib import Path
 import re
 
@@ -12,12 +12,18 @@ from soundcalc_wrapper.field import P
 from soundcalc_wrapper.profiles import LIMIT
 
 WORST = "gkr-keccak full height Rate16 N26"
+WORST4 = f"{WORST}, more work"
 RVM = Path(__file__).resolve().parents[2] / "core/rvm/src"
 
 
 @pytest.fixture(scope="module")
 def admitted():
     return agg.profiles()
+
+
+@pytest.fixture(scope="module")
+def admitted4():
+    return agg.profiles4()
 
 
 def test_schedules_match_rust():
@@ -217,3 +223,212 @@ def test_gates(admitted):
 def test_expected_work():
     assert agg.expected_work() == 157_286_400
     assert asdict(agg.AIR)["rows"] == 16_418
+
+
+def total4(*children):
+    return round(agg.bits(sum(agg.layer_errors4(children).values())), 6)
+
+
+def test_relation4_matches_rust():
+    source = (RVM / "aggregate.rs").read_text()
+    source = source.split("impl Aggregate4 {", 1)[1].split("pub const SHRINK_PROGRAM", 1)[0]
+    assert "policy: Policy::AGG_BRIDGE_N22," in source
+    fields = {k: int(v.replace("_", "")) for k, v in re.findall(r"(\w+): ([\d_]+),", source)}
+    restarts = re.search(r"restarts: \[([\d, ]+)\],", source)
+    air = agg.AIR4
+    for name in ("row_log", "transcript", "chain"):
+        assert fields[name] == getattr(air, name)
+    assert tuple(int(x) for x in restarts[1].split(",")) == air.restarts == (201, 402, 603)
+    permutations = 1 + fields["hash"] + fields["transcript"] + fields["chain"]
+    start = 3 * permutations + permutations % 2
+    rows = start + 2 * (fields["base_folds"] + fields["ext_folds"]) + sum(
+        fields[k] for k in ("digits", "equality", "dots", "sboxes", "gates", "memory"))
+    assert (rows, 16 * fields["memory"]) == (air.rows, air.cells) == (32_751, 24_672)
+    # Four standalone transcripts and the terminal block. Four sets of paths,
+    # four chain keys and two commitment steps, two permutations each.
+    one = rvm.transcript_permutations(agg.AGG_SHRINK_N20)
+    assert air.restarts == (one, 2 * one, 3 * one)
+    assert air.transcript == 4 * one + 1
+    assert air.chain == 4 * rvm.merkle_permutations(agg.AGG_SHRINK_N20) + 2 * (4 + 2)
+    # Both relations are measured by the same function, with the same result.
+    four = (RVM / "aggregate/tests/four.rs").read_text()
+    assert "relation_size(&Aggregate4::KEY);" in four
+    assert "(32_751, 24_672)" in four and "[201, 402, 603]" in four
+    size = ("row_log", "constraints", "degree", "terms_per_row", "public_terms", "tuple_degree")
+    assert [getattr(air, k) for k in size] == [getattr(agg.AIR, k) for k in size]
+    assert agg.aggregate_layer(air) == agg.aggregate_layer()
+    for bad in (dict(rows=65537), dict(cells=32769), dict(degree=9), dict(row_log=17)):
+        with pytest.raises(ValueError, match="exceeds its machine"):
+            agg.aggregate_layer(replace(air, **bad))
+
+
+def test_first_proof_schedules_match_rust():
+    source = (RVM.parents[1] / "whir/src/lib.rs").read_text()
+    for name, spec, base in (("DUAL_N25_WORK18", track2.AGG4_N25, track2.N25),
+                             ("DUAL_N26_WORK22", track2.AGG4_N26, track2.N26)):
+        body = source.split(f"pub const {name}: ", 1)[1].split("};", 1)[0]
+        work, count = re.search(r"grinding_bits_queries: &\[(\d+); (\d+)\],", body).groups()
+        assert spec.grinding_bits_queries == [int(work)] * int(count)
+        assert f"..DUAL_N{spec.log_degree}\n" in body and body.count(":") == 1
+        # Same queries and geometry, so the same bridge.
+        assert replace(spec, explicit_m=0, grinding_bits_queries=[]) == \
+            replace(base, explicit_m=0, grinding_bits_queries=[])
+        def union(m):
+            return leanpcs.dedicated(replace(spec, explicit_m=m))
+        best = union(spec.explicit_m)
+        assert best < min(union(spec.explicit_m - 1), union(spec.explicit_m + 1))
+    alias = (RVM / "proof/late.rs").read_text()
+    assert "DUAL_N25_WORK18 as AGG4_N25" in alias and "DUAL_N26_WORK22 as AGG4_N26" in alias
+
+
+def test_every_batch_of_four_is_admitted(admitted, admitted4):
+    assert len(admitted4) == 17
+    single = {"leanVM", "ZisK", "leanPCS Rate16"}
+    assert {n for n in admitted4 if not n.endswith(", more work")} == single
+    assert all(admitted4[name] == admitted[name] for name in single)
+    # Four equal children of every profile, through the whole admission.
+    equal = {}
+    for name, child in admitted4.items():
+        layers = agg.compose4([child] * 4)
+        assert all(type(e) is Fraction for e in layers.values())
+        assert len(layers) == 4 * 4 + 4
+        equal[name] = sum(layers.values())
+        assert 2 * equal[name] <= LIMIT
+    worst = max(equal, key=equal.get)
+    assert worst == WORST4
+    assert round(agg.bits(equal[worst]), 6) == 129.004061
+    # The sum is linear, so every batch is a mean of batches of equal children.
+    batches = list(combinations_with_replacement(admitted4, 4))
+    assert len(batches) == 4845
+    for batch in batches:
+        assert 2 * sum(equal[name] for name in batch) <= 4 * LIMIT
+    for batch in batches[::97] + [(worst, "leanVM", worst, "ZisK")]:
+        layers = agg.compose4([admitted4[name] for name in batch])
+        assert 4 * sum(layers.values()) == sum(equal[name] for name in batch)
+
+
+@pytest.mark.parametrize("name,bits", [
+    ("leanVM", 129.045313), ("ZisK", 129.062501), ("leanPCS Rate16", 129.062194),
+    ("SP1 v2, more work", 129.130505), ("leanPCS Rate4, more work", 129.130505),
+    ("gkr-keccak full height Rate16 N25, more work", 129.007359),
+    ("gkr-keccak full height Rate4 N25, more work", 129.042030),
+    (WORST4, 129.004061),
+    ("gkr-keccak full height Rate4 N26, more work", 129.038653),
+])
+def test_bounds_of_four(admitted4, name, bits):
+    assert total4(*[admitted4[name]] * 4) == bits
+
+
+def test_single_chain_first_proofs_are_refused(admitted, admitted4):
+    """A pair admits these children. Four of any of them are below 129 bits."""
+    weak = {n: c for n, c in admitted.items() if n not in admitted4}
+    assert len(weak) == 12
+    assert {n for n in weak if not n.startswith("gkr-keccak")} == {"SP1 v2", "leanPCS Rate4"}
+    for name, child in weak.items():
+        agg.compose([child] * 2)
+        with pytest.raises(ValueError, match="below 129 bits"):
+            agg.compose4([child] * 4)
+        assert sum(admitted4[f"{name}, more work"]) < sum(child)
+    assert total4(*[weak[WORST]] * 4) == 128.846095
+    assert total4(*[weak["gkr-keccak full height Rate16 N25"]] * 4) == 128.941360
+    assert total4(*[weak["SP1 v2"]] * 4) == 128.958898
+    # One weak first proof next to three of the admitted worst case.
+    for name in (WORST, "gkr-keccak indexed Rate16 N25"):
+        for slot in range(4):
+            children = [admitted4[WORST4]] * 4
+            children[slot] = weak[name]
+            with pytest.raises(ValueError, match="below 129 bits"):
+                agg.compose4(children)
+
+
+@pytest.mark.parametrize("work", [[20] * 5, [22, 20, 20, 20, 20], [22, 22, 20, 20, 20]])
+def test_less_work_in_the_large_first_proof_is_refused(work):
+    """Full-height Rate16 N26 with 22 bits in none, one or two of its five rounds.
+
+    Each of these three schedules fails with its best Johnson m of 6..=15.
+    """
+    client = agg.profiles4()[WORST4][1]
+    def first(m):
+        profile = replace(track2.N26, explicit_m=m, grinding_bits_queries=work)
+        return leanpcs.dedicated(profile, active_rows=1 << 20, equalities=agg.EQUALITY_CAP)
+    best = min(map(first, range(6, 16)))
+    with pytest.raises(ValueError, match="below 129 bits"):
+        agg.compose4([(best, client)] * 4)
+
+
+def test_single_chain_bridges_are_refused_for_four(admitted4):
+    child = admitted4[WORST4]
+    strong = agg.compose4([child] * 4)
+    weak = agg.layer_errors4([child] * 4, bridge=rvm.BRIDGE_N22)
+    changed = {k for k in weak if weak[k] != strong[k]}
+    assert changed == {f"bridge n22 {i}" for i in range(4)}
+    for name in changed:
+        # One weak bridge is enough.
+        assert 2 * sum((strong | {name: weak[name]}).values()) > LIMIT
+    # No kind of child makes up for four weak bridges.
+    for child in admitted4.values():
+        with pytest.raises(ValueError, match="below 129 bits"):
+            agg.compose4([child] * 4, bridge=rvm.BRIDGE_N22)
+
+
+def test_leanpcs_clients_are_refused_for_four(admitted4):
+    """With any work of the first proof. The client error alone is too large."""
+    weak = agg.leanpcs_end_to_end()
+    strong = agg.leanpcs_end_to_end(track2.AGG4_N25, track2.AGG4_N26)
+    for full in (weak, strong):
+        for batch in product(full.values(), repeat=4):
+            assert 2 * sum(agg.layer_errors4(batch).values()) > LIMIT
+        for child in full.values():
+            with pytest.raises(ValueError, match="below 129 bits"):
+                agg.compose4([child] * 4)
+    assert [total4(*[c] * 4) for c in weak.values()] == [128.743742, 128.746827]
+    assert [total4(*[c] * 4) for c in strong.values()] == [128.801122, 128.893735]
+    free = [(Fraction(0), client) for _, client in strong.values()]
+    for child in free:
+        with pytest.raises(ValueError, match="below 129 bits"):
+            agg.compose4([child] * 4)
+    # One such child next to the worst gkr-keccak children does not fit either.
+    for child in strong.values():
+        with pytest.raises(ValueError, match="below 129 bits"):
+            agg.compose4([child] + [admitted4[WORST4]] * 3)
+
+
+def test_gates_of_four(admitted, admitted4):
+    child = admitted4["leanVM"]
+    for wrong in ([], [child] * 2, [child] * 3, [child] * 5, [child] * 8):
+        with pytest.raises(ValueError, match="exactly four"):
+            agg.compose4(wrong)
+    with pytest.raises(ValueError, match="exactly two"):
+        agg.compose([child] * 4)
+    zero = Fraction(0)
+    for slot in range(4):
+        def batch(value, good=child):
+            children = [good] * 4
+            children[slot] = value
+            return children
+        with pytest.raises(TypeError, match=f"first proof {slot} is not an exact"):
+            agg.compose4(batch((2.0**-140, zero)))
+        with pytest.raises(TypeError, match=f"client {slot} is not an exact"):
+            agg.compose4(batch((zero, False)))
+        with pytest.raises(ValueError, match=f"client {slot} is negative"):
+            agg.compose4(batch((zero, Fraction(-1, 2**200))))
+        with pytest.raises(ValueError, match=f"first proof {slot} below 131 bits"):
+            agg.compose4(batch((LIMIT / 8 + Fraction(1, 2**200), zero)))
+        # The exact cutoff of the sum.
+        spare = LIMIT / 2 - sum(agg.compose4([(zero, zero)] * 4).values())
+        layers = agg.compose4(batch((zero, spare), (zero, zero)))
+        assert 2 * sum(layers.values()) == LIMIT
+        with pytest.raises(ValueError, match="below 129 bits"):
+            agg.compose4(batch((zero, spare + Fraction(1, 2**400)), (zero, zero)))
+
+
+def test_frozen_layers_are_charged_once_for_four(admitted4):
+    base = vmless_core.compose()
+    layers = agg.compose4([admitted4["leanVM"]] * 4)
+    names = ("shrink n20", "fixed circuit n19", "Stage B n17")
+    for name in names:
+        assert layers[name] == base[name]
+    # The share of the budget that is spent before the first child.
+    share = 2 * sum(base[name] for name in names) / LIMIT
+    assert round(float(share), 4) == 0.8786
+    assert agg.expected_work(agg.ARITY4) == 285_212_672

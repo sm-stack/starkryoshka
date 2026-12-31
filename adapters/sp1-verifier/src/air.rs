@@ -496,3 +496,13 @@ fn line_samples_match_full_air() {
         }
     }
 }
+
+/// Below an aggregate of four the shrink proof needs more work.
+#[cfg(test)]
+#[test]
+fn four_children_need_more_work() {
+    use starkryoshka_rvm::{aggregate::Aggregate4, proof::late::MoreWork};
+    assert!(!Aggregate4::admits(&Shrink));
+    let strong = MoreWork::new(Shrink);
+    assert!(strong.is_some_and(|air| Aggregate4::admits(&air) && air.shape() == Shrink.shape()));
+}

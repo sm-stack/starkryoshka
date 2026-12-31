@@ -91,7 +91,7 @@ contract AggregateTest is OsakaDeployment {
     }
 
     function field(uint256 i, string memory name) private pure returns (string memory) {
-        return string.concat(i == 0 ? ".leaves[0]." : ".leaves[1].", name);
+        return string.concat(".leaves[", string(abi.encodePacked(uint8(48 + i))), "].", name);
     }
 
     function leafPrograms(uint256 i) private view returns (bytes32[] memory) {
@@ -102,10 +102,14 @@ contract AggregateTest is OsakaDeployment {
         return vm.parseJsonBytes32(info, field(i, "vk"));
     }
 
+    function batch() private view returns (AggregatePublic.Leaf[] memory) {
+        return batch(2);
+    }
+
     /// The leaves of the fixture, from the programs and key of each child.
-    function batch() private view returns (AggregatePublic.Leaf[] memory leaves) {
-        leaves = new AggregatePublic.Leaf[](2);
-        for (uint256 i; i < 2; ++i) {
+    function batch(uint256 count) private view returns (AggregatePublic.Leaf[] memory leaves) {
+        leaves = new AggregatePublic.Leaf[](count);
+        for (uint256 i; i < count; ++i) {
             leaves[i] = AggregatePublic.Leaf({
                 vmId: uint8(vm.parseJsonUint(info, field(i, "zkvmId"))),
                 chainKey: registry.chainVkey(leafPrograms(i), leafVkey(i)),
@@ -123,10 +127,10 @@ contract AggregateTest is OsakaDeployment {
         return AggregatePublic.leafHash(vmId, key, pvh);
     }
 
-    function rejectHash(AggregatePublic.Leaf[] memory leaves, bytes4 reason) private {
+    function rejectHash(AggregatePublic.Leaf[] memory leaves, bytes4 reason, bytes4 appReason) private {
         vm.expectRevert(reason);
         this.hashBatch(leaves);
-        vm.expectRevert(reason);
+        vm.expectRevert(appReason);
         app.check(leaves, proof);
     }
 
@@ -269,7 +273,7 @@ contract AggregateTest is OsakaDeployment {
         for (uint256 i; i < 2; ++i) {
             AggregatePublic.Leaf[] memory leaves = batch();
             leaves[i].vmId = AGGREGATE;
-            rejectHash(leaves, nested);
+            rejectHash(leaves, nested, nested);
         }
         vm.expectRevert(nested);
         this.hashLeaf(AGGREGATE, chainKey, aggPvh);
@@ -278,7 +282,8 @@ contract AggregateTest is OsakaDeployment {
         app.allow(AGGREGATE, programs, innerKey);
     }
 
-    function testRejectsEmptyAndOddBatches() public {
+    function testRejectsOtherBatchLengths() public {
+        bytes4 unsupported = StarkryoshkaAggregateApp.UnsupportedBatchLength.selector;
         AggregatePublic.Leaf[] memory leaves = batch();
         for (uint256 count; count < 6; ++count) {
             if (count == 2 || count == 4) continue;
@@ -286,14 +291,54 @@ contract AggregateTest is OsakaDeployment {
             for (uint256 i; i < count; ++i) {
                 other[i] = leaves[i % 2];
             }
-            rejectHash(other, AggregatePublic.InvalidBatchLength.selector);
+            rejectHash(other, AggregatePublic.InvalidBatchLength.selector, unsupported);
         }
         // Four leaves have a hash. The registered program never proves it.
         AggregatePublic.Leaf[] memory four = new AggregatePublic.Leaf[](4);
         for (uint256 i; i < 4; ++i) {
             four[i] = leaves[i % 2];
         }
-        rejectBatch(four, IProgramChainRegistry.InvalidProof.selector);
+        rejectBatch(four, unsupported);
+    }
+
+    /// With the index of an aggregate of four the app accepts nothing. The registry verifies the proof and
+    /// the allowlist takes all four leaves, since their last program does not show the work of the first
+    /// proof. Only the batch length stands in the way.
+    function testChainOfFourFailsClosed() public {
+        bytes4 unsupported = StarkryoshkaAggregateApp.UnsupportedBatchLength.selector;
+        AggregatePublic.Leaf[] memory two = batch();
+        bytes memory proofOfTwo = proof;
+        uint32 indexOfFour = registry.addChain(AGGREGATE, chain("aggregate4.json", ".programs"));
+        registry.register(AGGREGATE, indexOfFour, innerKey);
+        DemoBatchApp other = new DemoBatchApp(IStarkryoshkaVerifier(address(registry)), indexOfFour);
+        for (uint256 i; i < 2; ++i) {
+            other.allow(two[i].vmId, leafPrograms(i), leafVkey(i));
+        }
+
+        info = vm.readFile(string.concat(CORE, "aggregate4.json"));
+        proof = vm.readFileBinary(string.concat(CORE, "vmless/aggregate4.bin"));
+        AggregatePublic.Leaf[] memory four = batch(4);
+        for (uint256 i; i < 4; ++i) {
+            other.allow(four[i].vmId, leafPrograms(i), leafVkey(i));
+            app.allow(four[i].vmId, leafPrograms(i), leafVkey(i));
+            require(other.leafAllowed(four[i].vmId, four[i].chainKey), "allowed key");
+        }
+        bytes32 hash = AggregatePublic.batchHash(four);
+        require(hash == vm.parseJsonBytes32(info, ".pvh"), "aggregate hash");
+        require(registry.verifyFor(AGGREGATE, indexOfFour, innerKey, hash, proof), "verifyFor");
+
+        vm.expectRevert(unsupported);
+        other.check(four, proof);
+        vm.expectRevert(unsupported);
+        app.check(four, proof);
+
+        // Two leaves pass the length, and no proof of this chain covers them.
+        AggregatePublic.Leaf[] memory pair = batch(2);
+        vm.expectRevert(IProgramChainRegistry.InvalidProof.selector);
+        other.check(pair, proof);
+        vm.expectRevert(IProgramChainRegistry.InvalidProof.selector);
+        other.check(two, proofOfTwo);
+        app.check(two, proofOfTwo);
     }
 
     /// A registered single chain is no leaf, whether it is offered as a leaf or for the allowlist.

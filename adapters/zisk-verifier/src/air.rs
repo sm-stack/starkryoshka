@@ -200,3 +200,11 @@ impl Air for Vadcop {
         acc
     }
 }
+
+/// The work of the single chain is enough below an aggregate of four.
+#[cfg(test)]
+#[test]
+fn four_children_need_no_more_work() {
+    use starkryoshka_rvm::{aggregate::Aggregate4, proof::late::MoreWork};
+    assert!(Aggregate4::admits(&Vadcop) && MoreWork::new(Vadcop).is_none());
+}

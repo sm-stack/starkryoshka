@@ -20,7 +20,13 @@ fn extension(i: u64) -> Ef {
 
 #[test]
 fn expanded_buffers_are_for_the_pinned_dual_openings_only() {
-    for p in [DUAL_N22, DUAL_N25, DUAL_N26] {
+    for p in [
+        DUAL_N22,
+        DUAL_N25,
+        DUAL_N26,
+        DUAL_N25_WORK18,
+        DUAL_N26_WORK22,
+    ] {
         assert_eq!(p.validate_suite(true), Ok(()));
         assert_eq!(p.validate(), Err(Error::Params));
         for changed in [

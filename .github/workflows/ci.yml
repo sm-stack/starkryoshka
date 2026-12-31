@@ -112,6 +112,8 @@ jobs:
             gkr_keccak::tests::n26_and_registered_tables_match_n25 \
             proof::tests::schedules_are_valid \
             aggregate::tests::leaf_shrink_programs_cover_both_first_proof_sizes \
+            aggregate::tests::four::first_proofs::the_work_of_each_first_proof_is_admitted_or_refused \
+            aggregate::tests::four::first_proofs::the_leaf_key_binds_the_work_and_the_last_program_does_not \
             tests::known_nodes_do_not_change_the_chain \
             witness::traced_permutation_matches_the_gadgets \
             poly::tests::helpers_agree_with_their_definitions
@@ -121,6 +123,13 @@ jobs:
           cargo test --locked --release -j 1 -p starkryoshka-adapter-common --lib
           cargo test --locked --release -j 1 -p starkryoshka-rvm --lib \
             --features prover,test-vectors -- aggregate::tests::
+      # Whole libraries, so that a renamed test cannot leave an empty filter.
+      - name: Check the pinned opening schedules and the first proof work of SP1 and ZisK leaves
+        if: matrix.suite == 'rvm'
+        run: |
+          cargo test --locked --release -j 1 -p starkryoshka-whir --lib --features prover
+          cargo test --locked --release -j 1 -p starkryoshka-sp1-verifier --lib
+          cargo test --locked --release -j 1 -p starkryoshka-zisk-verifier --lib
 
   lean-formal:
     runs-on: ubuntu-latest

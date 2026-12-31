@@ -12,7 +12,11 @@ import {Poseidon2Goldilocks as P2} from "./Poseidon2Goldilocks.sol";
 /// that a caller supplied as an identifier, for instance against replays.
 ///
 /// The hash says which statements a proof covers and not whether they are acceptable. Check every
-/// leaf against an allowlist, as `StarkryoshkaAggregateApp` does.
+/// leaf against an allowlist, as `StarkryoshkaAggregateApp` does for batches of two.
+///
+/// **Batches of four need another allowlist.** `batchHash` is defined for them, but most of their first
+/// proofs need more work than those of a pair, and neither the hash nor the last program of a leaf
+/// chain shows it. Take their leaf keys from `leaf_programs4` of `core/rvm/src/aggregate/build.rs`.
 library AggregatePublic {
     /// @notice One proved statement of a batch.
     struct Leaf {
@@ -35,8 +39,9 @@ library AggregatePublic {
     /// @notice Last program of a leaf chain of `LEAN_VM_ID` with an N25 first proof.
     /// @dev It verifies one bridge layout, and only under `AGG_BRIDGE_N22`. A bridge under the weaker
     /// `BRIDGE_N22` needs another shrink program, so the last program of a leaf chain tells which of
-    /// the two was used. It does not tell which client system the chain wraps. ZisK and SP1 have other
-    /// bridge layouts, so neither constant fits them. See `docs/architecture.md`.
+    /// the two was used. It does not tell which client system the chain wraps, nor how much work the
+    /// first proof has, so it does not qualify a leaf for a batch of four. ZisK and SP1 have other bridge
+    /// layouts, so neither constant fits them. See `docs/architecture.md`.
     bytes32 internal constant AGG_SHRINK_PROGRAM = 0x97be8efde210e5f00185ec4f89be24e203f9b3191ea3f5a5abe048b2b4720828;
     /// @notice The same for an N26 first proof, whose bridge has a larger layout.
     bytes32 internal constant AGG_SHRINK_N26_PROGRAM =
@@ -66,7 +71,8 @@ library AggregatePublic {
     }
 
     /// @notice Commitment to an ordered batch, the `publicValuesHash` of its aggregate.
-    /// @dev Defined for every positive even length. The aggregate program proves batches of two.
+    /// @dev Defined for every positive even length. One aggregate program proves batches of two
+    /// and another one batches of four. No other length has a proof.
     function batchHash(Leaf[] memory leaves) internal pure returns (bytes32) {
         uint256 count = leaves.length;
         if (count == 0 || count % 2 != 0) revert InvalidBatchLength();

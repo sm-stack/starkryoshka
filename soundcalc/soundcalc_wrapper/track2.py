@@ -1,5 +1,6 @@
 """Five-layer Track 2 wrapper and separate, conditional leanVM execution budget."""
 
+from dataclasses import replace
 from fractions import Fraction
 from math import log2
 
@@ -23,6 +24,12 @@ N26 = Profile(
     num_queries=[128, 62, 41, 31, 25], grinding_bits_queries=[16] * 5,
     hash_size_bits=256, insecure_test_only=False,
 )
+
+# `DUAL_N25_WORK18` and `DUAL_N26_WORK22` in core/whir: first proofs below an
+# aggregate of four. Same queries, more work and a smaller Johnson m.
+AGG4_N25 = replace(N25, explicit_m=8, grinding_bits_queries=[18] * 4)
+AGG4_N26 = replace(N26, explicit_m=10, grinding_bits_queries=[22] * 5)
+
 # (remaining variables, log inverse rate, folds, draws, work).
 # This opening uses a binary additive domain and multilinear OOD samples.
 BYTECODE = ((23, 4, 6, 66, 17), (17, 7, 4, 38, 17),
@@ -77,9 +84,8 @@ def execution_terms():
     return terms
 
 
-def link_terms():
+def link_terms(profile=N25):
     """Charge both independently opened pairs and both lookup rounds."""
-    profile = N25
     rows = profile.log_degree - rvm.RVM_COL_LOG
     pair = analyze(profile, batch_size=2, row_log=rows, algebraic=True)
     pcs = pair.union - sum(pair.piop.values())

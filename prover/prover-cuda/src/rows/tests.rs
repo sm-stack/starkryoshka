@@ -2,10 +2,11 @@
 //! production dimensions. Sparse weights keep the CPU check small while
 //! exercising wave boundaries, padding and the shifted last row.
 use super::*;
+use starkryoshka_adapter_common::PublicInputs;
 use starkryoshka_rvm::{
     RvmError,
     accelerator::{Accelerator, Rows},
-    aggregate::Aggregate,
+    aggregate::{Aggregate, Aggregate4},
     air::Native,
     layout::Layout,
     poly::eq_table,
@@ -431,25 +432,33 @@ fn generic(backend: Option<&dyn Accelerator>) -> Result<()> {
     Ok(())
 }
 
-/// The machine that verifies both pinned children, under fresh challenges.
-struct Joined {
-    trace: starkryoshka_rvm::witness::Trace<Aggregate>,
+/// The machine that verifies the pinned children, under fresh challenges.
+struct Joined<M> {
+    trace: starkryoshka_rvm::witness::Trace<M>,
     relation: air::Relation<Ef>,
     aux: Vec<Fp>,
 }
-fn joined() -> Result<Joined> {
+fn joined<const K: usize, M: air::Air>(
+    order: [usize; K],
+    key: starkryoshka_rvm::Key<M>,
+    aggregate: impl FnOnce(
+        [starkryoshka_rvm::aggregate::Child<'_>; K],
+    ) -> std::result::Result<
+        (PublicInputs, starkryoshka_rvm::aggregate::Machine<M>),
+        RvmError,
+    >,
+) -> Result<Joined<M>> {
     use starkryoshka_rvm::{aggregate, proof::public_words, recursion::ProofReader, witness};
-    let children = crate::stages::pinned_children()?;
-    let (public, machine) = aggregate::aggregate(children.each_ref().map(|c| aggregate::Child {
+    let pinned = crate::stages::pinned_children()?;
+    let children = order.map(|i| &pinned[i]).map(|c| aggregate::Child {
         program: c.program,
         public: c.public,
         proof: ProofReader::new(&c.proof),
-    }))?;
-    let trace = machine.trace();
-    assert_eq!((trace.layout, trace.program), {
-        let key = Aggregate::KEY;
-        (key.layout, key.program)
     });
+    let (public, machine) = aggregate(children)?;
+    let trace = machine.trace();
+    assert_eq!(trace.layout, key.layout);
+    assert_eq!(trace.program, key.program);
     let relation = air::Relation::new(
         &mut Native,
         &trace.layout,
@@ -470,26 +479,68 @@ fn joined() -> Result<Joined> {
     })
 }
 
-/// The second transcript of the production aggregate, in the compiled program.
-/// Only `restart` tells this machine from the generic one of the same layout.
+/// The later transcripts of both production aggregates, in the compiled program.
 fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
+    use starkryoshka_rvm::aggregate::{aggregate, aggregate4};
+    let two = joined([0, 1], Aggregate::KEY, aggregate)?;
+    let air = two.trace.layout;
+    let moved = Aggregate {
+        restart: air.restart + 1,
+        ..air
+    };
+    let machines = [air, moved].map(Machine::Aggregate);
+    restart_rows(backend, two, machines, &[201], &[2936, 3539])?;
+
+    // These leaves are not admitted for four children. The rows do not care.
+    let four = joined([0, 1, 1, 0], Aggregate4::KEY, aggregate4)?;
+    let air = four.trace.layout;
+    let [second, third, fourth] = air.restarts;
+    let moved = Aggregate4 {
+        restarts: [second, third, fourth + 1],
+        ..air
+    };
+    let machines = [air, moved].map(Machine::Aggregate4);
+    restart_rows(
+        backend,
+        four,
+        machines,
+        &[201, 402, 603],
+        &[5807, 6410, 7013, 7616],
+    )
+}
+
+/// Only `restarts` tells a machine from the generic one of the same layout. The
+/// second machine has its last restart a block later. `ends` are the rows that
+/// end the program hash and the transcripts before each restart.
+fn restart_rows<M: air::Air>(
+    backend: Option<&dyn Accelerator>,
+    joined: Joined<M>,
+    [machine, moved]: [Machine; 2],
+    restarts: &[usize],
+    ends: &[usize],
+) -> Result<()> {
     let Joined {
         trace,
         relation: r,
         aux,
-    } = joined()?;
-    let air = trace.layout;
-    let [hash_end, turn] = [0, air.restart].map(|block| 3 * (air.layout.hash + block) + 2);
-    assert_eq!((air.restart, hash_end, turn), (201, 2936, 3539));
-    let machine = Machine::Aggregate(air);
+    } = joined;
+    let layout = *machine.layout();
+    let blocks = std::iter::once(&0).chain(restarts);
+    assert!(
+        blocks
+            .map(|b| 3 * (layout.hash + b) + 2)
+            .eq(ends.iter().copied())
+    );
+    let turns = &ends[1..];
+    let turn = turns[turns.len() - 1];
     let job = Job::Generic(&machine, &r, [&trace.main, &aux]);
     let sim = Simulation::new(job)?;
-    let last = air.layout.hash + air.layout.transcript;
+    let last = layout.hash + layout.transcript;
 
     // Real rows vanish in both evaluators, and lines through two of them agree
-    // outside the trace too. This covers both marked rows, their neighbours and
+    // outside the trace too. This covers all marked rows, their neighbours and
     // one pair of every block of 512 rows.
-    let marked = (hash_end - 3..=hash_end + 3).chain(turn - 3..=turn + 3);
+    let marked = ends.iter().flat_map(|end| end - 3..=end + 3);
     let blocks = (0..sim.height).step_by(2 * BLOCK);
     for row in marked.chain(3 * last - 2..3 * last + 2).chain(blocks) {
         let pair = row & !1;
@@ -515,7 +566,10 @@ fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
         line[GENERIC_FLAGS..].copy_from_slice(&flags(m, row));
         line
     };
-    for row in [hash_end, turn - 3, turn, turn + 3] {
+    let near: Vec<_> = std::iter::once(ends[0])
+        .chain(turns.iter().flat_map(|turn| [turn - 3, *turn, turn + 3]))
+        .collect();
+    for &row in &near {
         let line = line_of(&machine, row);
         let mut caught = 0;
         for i in 0..GENERIC_FLAGS {
@@ -530,13 +584,9 @@ fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
 
     // The generic machine and one that restarts a block later have the same
     // tables. Neither accepts this witness, and neither may reuse the program.
-    let moved = Machine::Aggregate(Aggregate {
-        restart: air.restart + 1,
-        ..air
-    });
     let input = Inputs::prepare(job, true)?.ok_or("rows")?;
     for (other, rows) in [
-        (Machine::Generic(air.layout), vec![turn]),
+        (Machine::Generic(layout), turns.to_vec()),
         (moved, vec![turn, turn + 3]),
     ] {
         let job = Job::Generic(&other, &r, [&trace.main, &aux]);
@@ -547,7 +597,7 @@ fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
         }
         let mut plan = Plan::compile(job, &theirs)?;
         plan.constants = plan.bind(&theirs.params);
-        for row in [hash_end, turn - 3, turn, turn + 3] {
+        for &row in &near {
             let line = line_of(&other, row);
             let value = native(job, &line);
             assert_eq!(value != Ef::ZERO, rows.contains(&row), "{other:?} {row}");

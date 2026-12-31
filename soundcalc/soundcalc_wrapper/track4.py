@@ -14,17 +14,17 @@ GRINDING = 22
 TERMS = 24 + 16 + 16 + 43 + 13 + 12 + 1
 
 
-def air_terms():
+def air_terms(profile=PROFILE):
     """One bus after late-1, two independently opened pairs."""
-    h = PROFILE.log_degree - rvm.RVM_COL_LOG
-    pair = analyze(PROFILE, batch_size=2, row_log=h, algebraic=True)
-    if (PROFILE.insecure_test_only or h != 20
+    h = profile.log_degree - rvm.RVM_COL_LOG
+    pair = analyze(profile, batch_size=2, row_log=h, algebraic=True)
+    if (profile.insecure_test_only or h != 20
             or any((d - k) % 2 for d, k in zip(pair.whir.log_domain_sizes[:-1],
-                                              PROFILE.folding_factors, strict=True))):
+                                              profile.folding_factors, strict=True))):
         raise ValueError("invalid SP1 schedule")
     pcs = pair.union - sum(pair.piop.values())
     size = GOLDILOCKS3.F
-    terminal = PROFILE.num_queries[-1] + 2 * pair.whir.log_degrees[-1] + 128
+    terminal = profile.num_queries[-1] + 2 * pair.whir.log_degrees[-1] + 128
     # At most 64 gated checks (disjoint fixed selectors), 16 canonical
     # boundaries, one start, 18 groups of up to seven terms and one end.
     checks = 64 + 16 + 2 + (TERMS + 6) // 7
@@ -36,7 +36,7 @@ def air_terms():
         "opening batch": Fraction(4 * 84, size),
         "terminal checks": Fraction(2 * terminal, size),
     }
-    work = max(PROFILE.grinding_bits_queries)
+    work = max(profile.grinding_bits_queries)
     terms["Goldilocks work inflation"] = sum(terms.values()) * Fraction((1 << work) - 1, P)
     return terms
 

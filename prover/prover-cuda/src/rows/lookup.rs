@@ -174,7 +174,11 @@ pub(super) mod tests {
 
     #[test]
     fn auxiliary_matches_cpu() -> Result<()> {
-        use starkryoshka_rvm::{aggregate::Aggregate, layout::Layout, witness};
+        use starkryoshka_rvm::{
+            aggregate::{Aggregate, Aggregate4},
+            layout::Layout,
+            witness,
+        };
         let coin = |i: usize| Ef([Fp::from_u64(11 + i as u64), Fp::TWO, Fp::MINUS_ONE]);
         let r = air::Relation {
             alpha: std::array::from_fn(coin),
@@ -202,6 +206,7 @@ pub(super) mod tests {
             Machine::Generic(sized(14)),
             Machine::Generic(sized(16)),
             Machine::Aggregate(Aggregate::KEY.layout),
+            Machine::Aggregate4(Aggregate4::KEY.layout),
         ] {
             let rows = machine.layout().rows();
             let launch = Launch::new(&Lookup::Auxiliary(&machine, &r)).unwrap();
@@ -212,6 +217,7 @@ pub(super) mod tests {
             let tables = match machine {
                 Machine::Generic(layout) => native(layout, &r),
                 Machine::Aggregate(air) => native(air, &r),
+                Machine::Aggregate4(air) => native(air, &r),
             };
             let [main, expected] = tables.ok_or("unexpected pole")?;
             let a = auxiliary(&machine, &r)?;
