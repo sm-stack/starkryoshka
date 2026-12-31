@@ -151,8 +151,10 @@ pub struct Circuit {
     heap: Vec<Ef>,
     memo: BTreeMap<Vec<Var>, Var>,
     /// Transcript state after the last block.
-    state: [Fp; 16],
+    pub(crate) state: [Fp; 16],
     pub(crate) blocks: Vec<[Fp; 16]>,
+    /// Blocks that start another transcript.
+    restarts: Vec<usize>,
     drawn: usize,
     pub(crate) gates: Vec<[Var; 4]>,
     pub(crate) dots: Vec<[Var; 8]>,
@@ -161,6 +163,13 @@ pub struct Circuit {
     pub(crate) digits: Vec<Digits>,
     pub(crate) folds: [Vec<Fold>; 2],
     pub(crate) chain: Vec<Link>,
+}
+
+/// State before the first block of a transcript.
+const fn fresh() -> [Fp; 16] {
+    let mut state = [Fp::ZERO; 16];
+    state[12] = TRANSCRIPT_TAG;
+    state
 }
 
 impl Circuit {
@@ -174,8 +183,6 @@ impl Circuit {
         for (f, w) in fixed[PUBLIC_CELL..].iter_mut().zip(public) {
             *f = Ef::from_base(w);
         }
-        let mut state = [Fp::ZERO; 16];
-        state[12] = TRANSCRIPT_TAG;
         Self {
             fixed,
             constants: Vec::new(),
@@ -185,8 +192,9 @@ impl Circuit {
             tape_out: vec![Ef::ZERO; 4],
             heap: Vec::new(),
             memo: BTreeMap::new(),
-            state,
+            state: fresh(),
             blocks: Vec::new(),
+            restarts: Vec::new(),
             drawn: 4,
             gates: Vec::new(),
             dots: Vec::new(),
@@ -236,6 +244,12 @@ impl Circuit {
         self.gates.push([a, v, Var::ZERO, Var::ONE]);
         v
     }
+    /// Overwrite a heap cell, as a cheating prover would.
+    #[cfg(test)]
+    pub(crate) fn forge(&mut self, v: Var, value: Ef) {
+        assert_eq!(v.0, Region::Heap);
+        self.heap[v.1] = value;
+    }
     /// Number of cells with free use.
     #[cfg(test)]
     pub(crate) const fn heap_len(&self) -> usize {
@@ -263,6 +277,14 @@ impl Circuit {
         v
     }
 
+    /// Start an independent transcript at the next block. The generic machine
+    /// has a single transcript, so only [`Self::finish_aggregate`] completes
+    /// such a circuit, for the relation that fixes the restart.
+    pub(crate) fn restart(&mut self) {
+        self.restarts.push(self.blocks.len());
+        self.state = fresh();
+        self.drawn = 4;
+    }
     /// Absorb one message, in whole blocks of four cells.
     ///
     /// The padding is constrained to zero. A prover who chose the padding of
@@ -335,6 +357,39 @@ impl Circuit {
         self.digits.push(Digits {
             input,
             output: Var::ZERO,
+            width,
+        });
+    }
+
+    /// Constrain a cell to hold a base element below `2^16`.
+    pub fn short(&mut self, x: Var) {
+        self.limb(x, digits::MIN);
+    }
+    /// Constrain a cell to hold a base element. Every element has this
+    /// decomposition into 28, 28 and 8 bits, including `-1`, which
+    /// [`Self::index`] refuses.
+    pub fn base_element(&mut self, x: Var) {
+        const WIDTH: usize = digits::MIN + digits::FLAGS;
+        const { assert!(4 * WIDTH + 2 * digits::MIN >= 64) };
+        let mut rest = self.get(x).0[0].as_u64();
+        let mut scale = Fp::ONE;
+        let terms = [WIDTH, WIDTH, digits::MIN].map(|width| {
+            let limb = self.witness(Ef::from_u64(rest & ((1 << (2 * width)) - 1)));
+            self.limb(limb, width);
+            rest >>= 2 * WIDTH;
+            let term = (scale, limb);
+            scale *= Fp::from_u64(1 << (2 * WIDTH));
+            term
+        });
+        let sum = self.linear(terms, Var::ZERO);
+        self.equal(x, sum);
+    }
+    /// The output of a digit row is a base element, so a cell that is its own
+    /// output is one, with at most `width` digits.
+    fn limb(&mut self, x: Var, width: usize) {
+        self.digits.push(Digits {
+            input: x,
+            output: x,
             width,
         });
     }
@@ -608,6 +663,9 @@ impl Circuit {
     /// if it does not fit.
     #[must_use]
     pub fn finish_as(mut self, target: &Layout) -> Option<Finished> {
+        if !self.restarts.is_empty() {
+            return None;
+        }
         self.pad(target)?;
         self.absorb_block(&[]);
         self.complete(target)
@@ -616,7 +674,19 @@ impl Circuit {
     /// Complete the circuit. Returns `None` if it exceeds every supported
     /// trace of at least `min_row_log`.
     #[must_use]
-    pub fn finish(mut self, min_row_log: usize) -> Option<Finished> {
+    pub fn finish(self, min_row_log: usize) -> Option<Finished> {
+        self.restarts
+            .is_empty()
+            .then(|| self.finish_any(min_row_log))?
+    }
+    /// Complete a circuit with exactly one restart. Returns the restart too.
+    pub(crate) fn finish_aggregate(self, min_row_log: usize) -> Option<(Finished, usize)> {
+        let &[restart] = &self.restarts[..] else {
+            return None;
+        };
+        Some((self.finish_any(min_row_log)?, restart))
+    }
+    fn finish_any(mut self, min_row_log: usize) -> Option<Finished> {
         self.absorb_block(&[]);
         let mut l = self.sizes();
         l.row_log = (min_row_log.max(MIN_ROW_LOG)..=MAX_ROW_LOG)

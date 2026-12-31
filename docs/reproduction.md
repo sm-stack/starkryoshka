@@ -71,6 +71,14 @@ test to compare all five proofs against the pinned client. Set
 to write a new chain. The `gkr_keccak_depth32` test writes a new Rate16 client
 only when `RVM_WRITE_STATEMENT=1` and `GKR_KECCAK_CLIENT` names an output file.
 
+The [aggregate](architecture.md#flat-aggregation) fixtures join the pinned
+leanVM and gkr-keccak first proofs. `aggregate_chain_verifies` compiles every key
+and replays the proofs. The ignored `generate_aggregate_chain` test proves both
+bridges and children, the aggregate and its three outer layers on the CPU, and
+compares every fixture. Set `AGGREGATE_OUTPUT` to a scratch directory to write
+them instead. `python3 -m soundcalc_wrapper.aggregate` in `soundcalc/` prints
+the bound for two children of each profile.
+
 ## Cold Osaka replay
 
 The [seven-route replay](../core/l1-verifier/fixtures/osaka.json) uses the pinned runtimes.

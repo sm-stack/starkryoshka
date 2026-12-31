@@ -1,0 +1,287 @@
+//! Flat aggregation: one proof that verifies two normalized proofs.
+//!
+//! A child is a proof under [`Policy::AGG_SHRINK_N20`] and
+//! [`Layout::SHRINK_N20`]. All children have this shape, whatever their
+//! programs, keys and zkVMs are. The aggregate runs on `2^16` rows and is
+//! shrunk onto the unchanged [`Layout::SHRINK_N20`], so the fixed core and the
+//! L1 verifier see an ordinary statement:
+//!
+//! ```text
+//! (ZkVmId::Aggregate, AGGREGATE_VKEY_V1, H)
+//! ```
+//!
+//! `H` is [`aggregate_public_hash`] of the ordered [`AggregateLeaf`]s. The
+//! circuit computes each leaf from the statement that the child proves. The
+//! chain of the aggregate is therefore the same for all children.
+//!
+//! Every child was proved with its own transcript. The generic machine starts
+//! one transcript, so [`Aggregate`] is a relation of its own that also fixes
+//! where the second one starts.
+
+use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
+use starkryoshka_field::{Ef, Fp};
+use starkryoshka_merkle::quaternary::leaf;
+use starkryoshka_transcript::poseidon2::{Digest, encode};
+
+use crate::{
+    Key, Policy, RvmError,
+    air::{Air, Arith, Inverse, PUBLIC_WORDS, Relation, Row, Terms, generic_constraints},
+    layout::{Layout, bus, row_at_point, sel, selectors_at_point, selectors_at_row, small},
+    proof::lanes,
+    registry::{chain_vkey, step},
+};
+
+#[cfg(feature = "prover")]
+mod build;
+#[cfg(feature = "prover")]
+pub use build::{Child, Machine, aggregate, key};
+#[cfg(all(test, feature = "prover"))]
+mod tests;
+
+/// Children of an aggregate.
+pub const ARITY: usize = 2;
+/// Program key in the statement of every aggregate. Its lanes are canonical.
+pub const AGGREGATE_VKEY_V1: [u8; 32] = *b"starkryoshka/rvm/aggregate/v1\0\0\0";
+/// Domain tag of the batch commitment.
+pub const AGG_LEAF_V1: Fp = Fp::from_u64(0x4147_474c_0000_0001);
+
+/// The generic machine with a second transcript.
+///
+/// The capacity of transcript block `restart` is that of an empty transcript,
+/// `[TRANSCRIPT_TAG, 0, 0, 0]`. Every other constraint and lookup is the one
+/// of [`Layout`]. The restart belongs to the protocol description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aggregate {
+    /// Block sizes of the machine.
+    pub layout: Layout,
+    /// Transcript permutations of the first child.
+    pub restart: usize,
+}
+
+impl Aggregate {
+    /// The key that every aggregate is proved for.
+    pub const KEY: Key<Self> = Key {
+        policy: Policy::AGG_BRIDGE_N22,
+        layout: Self {
+            layout: Layout {
+                row_log: 16,
+                hash: 978,
+                transcript: 403,
+                chain: 2874,
+                base_folds: 60,
+                ext_folds: 93,
+                digits: 236,
+                equality: 266,
+                dots: 1003,
+                sboxes: 75,
+                gates: 984,
+                constants: 16,
+                memory: 780,
+            },
+            restart: 201,
+        },
+        program: [
+            Fp::from_u64(12_991_702_504_495_989_735),
+            Fp::from_u64(14_124_040_849_419_724_094),
+            Fp::from_u64(1_332_965_214_861_252_939),
+            Fp::from_u64(10_652_731_506_390_300_921),
+        ],
+    };
+    /// Program digest of the machine that shrinks an aggregate.
+    pub const SHRINK_PROGRAM: Digest = [
+        Fp::from_u64(2_783_254_437_283_063_583),
+        Fp::from_u64(13_587_123_928_773_988_720),
+        Fp::from_u64(3_360_611_188_966_390_120),
+        Fp::from_u64(10_289_770_993_569_773_950),
+    ];
+
+    /// Programs of the chain to register for [`ZkVmId::Aggregate`].
+    #[must_use]
+    pub const fn programs() -> [Digest; 2] {
+        [Self::KEY.program, Self::SHRINK_PROGRAM]
+    }
+
+    /// Third row of the permutation before transcript block `block`.
+    const fn turn(&self, block: usize) -> usize {
+        3 * (self.layout.hash + block) + 2
+    }
+}
+
+impl Air for Aggregate {
+    type Id = [u8; 8 * 14];
+    fn row_log(&self) -> usize {
+        self.layout.row_log
+    }
+    fn is_valid(&self) -> bool {
+        // Block zero is the start that the generic machine already has.
+        self.layout.is_valid() && 0 < self.restart && self.restart < self.layout.transcript
+    }
+    fn id(&self) -> Self::Id {
+        let mut out = [0; 8 * 14];
+        out[..8 * 13].copy_from_slice(&self.layout.id());
+        out[8 * 13..].copy_from_slice(&(self.restart as u64).to_be_bytes());
+        out
+    }
+    fn tag(&self) -> &'static [u8] {
+        b"starkryoshka/rvm/aggregate-2/v1"
+    }
+    fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT] {
+        let mut s = selectors_at_row(&self.layout, row);
+        if row == self.turn(self.restart) {
+            s[sel::HASH_LAST] = Ef::ONE;
+        }
+        s
+    }
+    fn selectors_at_point<A: Arith>(&self, a: &mut A, point: &[A::V]) -> [A::V; sel::COUNT] {
+        let mut s = selectors_at_point(a, &self.layout, point);
+        let restart = row_at_point(a, point, self.turn(self.restart));
+        s[sel::HASH_LAST] = a.sum(&[s[sel::HASH_LAST], restart]);
+        s
+    }
+    fn public_sum<A: Arith>(
+        &self,
+        a: &mut A,
+        public: &[A::V; PUBLIC_WORDS],
+        beta: &[A::V; bus::WIDTH],
+        gamma: A::V,
+        inverse: &mut Inverse<'_, A>,
+    ) -> Option<A::V> {
+        self.layout.public_sum(a, public, beta, gamma, inverse)
+    }
+    fn terms<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+    ) -> Terms<A::V> {
+        self.layout.terms(a, row, s, r)
+    }
+    fn constraints<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+        lookups: impl FnOnce(&mut A, &Terms<A::V>) -> A::V,
+    ) -> A::V {
+        // Of the two marked rows only the first ends the program hash. This
+        // factor of the row index is one there and zero at the restart.
+        let hash_end = |a: &mut A| {
+            let scale = small(3 * self.restart).inv().unwrap_or(Fp::ZERO);
+            let first = a.base(scale * small(self.turn(self.restart)));
+            let first = a.linear([(-scale, s[sel::INDEX])], first);
+            a.mul(s[sel::HASH_LAST], first)
+        };
+        generic_constraints(a, row, s, r, &self.layout, hash_end, lookups)
+    }
+}
+
+/// One proved statement of a batch, as a consumer knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AggregateLeaf {
+    /// The zkVM.
+    pub zkvm_id: ZkVmId,
+    /// Chain key of all programs of the child, including the normalized one:
+    /// what [`crate::registry::chain_vkey`] returns.
+    ///
+    /// Accept only keys of chains whose bridge, or generic adapter, is proved
+    /// under [`Policy::AGG_BRIDGE_N22`]. The aggregate does not check this. A
+    /// proof under [`Policy::BRIDGE_N22`] can also be shrunk to a valid child,
+    /// whose key is the one registered for its single chain. Keep a separate
+    /// list of leaf keys and do not take them from the single-chain registry.
+    pub chain_vkey: [u8; 32],
+    /// Hash of the public values.
+    pub public_values_hash: [u8; 32],
+}
+
+impl AggregateLeaf {
+    /// Leaf of a child with this program digest and statement.
+    #[must_use]
+    pub fn new(program: &Digest, public: PublicInputs) -> Self {
+        Self {
+            zkvm_id: public.zkvm_id,
+            chain_vkey: step(program, &public.program_vkey),
+            public_values_hash: public.public_values_hash,
+        }
+    }
+    /// Nine base lanes in three cells.
+    fn cells(&self) -> [Ef; 3] {
+        let v = lanes(&self.chain_vkey);
+        let h = lanes(&self.public_values_hash);
+        let zkvm = Fp::from_u64(self.zkvm_id as u64);
+        [
+            Ef([v[0], v[1], v[2]]),
+            Ef([v[3], zkvm, h[0]]),
+            Ef([h[1], h[2], h[3]]),
+        ]
+    }
+}
+
+/// Commitment to an ordered batch. From `A = 0`, each pair of leaves gives
+///
+/// ```text
+/// A' = C(p(A0, A1, A2), p(A3, AGG_LEAF_V1, K), L[2j], L[2j + 1])
+/// ```
+///
+/// where `K` is the length of the batch, `p(a, b, c) = a + b u + c u^2`, a leaf
+/// is `L = [p(V0, V1, V2), p(V3, zkvm, h0), p(h1, h2, h3)]` and `C` is the
+/// digest of eight cells as a Merkle leaf. Keys and hashes are read by their
+/// [`lanes`], so byte strings that are equal modulo `p` commit alike.
+///
+/// [`aggregate`] proves batches of [`ARITY`]. The other lengths are defined so
+/// that a different count never has the same preimage.
+///
+/// # Errors
+/// Rejects an empty batch, an odd length and a leaf that is an aggregate.
+pub fn aggregate_public_hash(leaves: &[AggregateLeaf]) -> Result<[u8; 32], RvmError> {
+    if leaves.iter().any(|l| l.zkvm_id == ZkVmId::Aggregate) {
+        return Err(RvmError::Statement);
+    }
+    commitment(leaves)
+}
+
+/// [`aggregate_public_hash`] of leaves with any zkVM.
+fn commitment(leaves: &[AggregateLeaf]) -> Result<[u8; 32], RvmError> {
+    let (pairs, []) = leaves.as_chunks::<2>() else {
+        return Err(RvmError::Statement);
+    };
+    if pairs.is_empty() {
+        return Err(RvmError::Statement);
+    }
+    let count = Fp::from_u64(leaves.len() as u64);
+    let mut state = Digest::default();
+    for [left, right] in pairs {
+        let mut cells = [Ef::ZERO; 8];
+        cells[0] = Ef([state[0], state[1], state[2]]);
+        cells[1] = Ef([state[3], AGG_LEAF_V1, count]);
+        cells[2..5].copy_from_slice(&left.cells());
+        cells[5..].copy_from_slice(&right.cells());
+        state = leaf(0, &cells).map_err(|_| RvmError::Statement)?;
+    }
+    Ok(encode(state))
+}
+
+/// Statement that an aggregate of these leaves proves.
+///
+/// # Errors
+/// Propagates [`aggregate_public_hash`].
+pub fn aggregate_statement(leaves: &[AggregateLeaf; ARITY]) -> Result<PublicInputs, RvmError> {
+    Ok(PublicInputs {
+        zkvm_id: ZkVmId::Aggregate,
+        program_vkey: AGGREGATE_VKEY_V1,
+        public_values_hash: aggregate_public_hash(leaves)?,
+    })
+}
+
+/// Statement that the L1 verifier accepts for an aggregate of these leaves.
+///
+/// # Errors
+/// Propagates [`aggregate_public_hash`].
+pub fn aggregate_l1_statement(leaves: &[AggregateLeaf; ARITY]) -> Result<PublicInputs, RvmError> {
+    let public = aggregate_statement(leaves)?;
+    Ok(PublicInputs {
+        program_vkey: chain_vkey(&Aggregate::programs(), &public.program_vkey),
+        ..public
+    })
+}

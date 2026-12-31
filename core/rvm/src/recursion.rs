@@ -547,7 +547,7 @@ pub fn shrink<M: Air>(
 /// # Errors
 /// Rejects a circuit that exceeds the machine.
 pub fn complete(policy: Policy, circuit: Circuit) -> Result<Finished, RvmError> {
-    let finished = if policy == Policy::SHRINK_N20 {
+    let finished = if matches!(policy, Policy::SHRINK_N20 | Policy::AGG_SHRINK_N20) {
         circuit.finish_as(&Layout::SHRINK_N20)
     } else {
         circuit.finish(policy.row_log())

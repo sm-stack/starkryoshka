@@ -26,11 +26,11 @@ const LEANVM_VK: &str = "82c1c2270d10ead689fe83d3537ac551e9a15b074882fd03b458ccb
 const LEANVM_PVH: &str = "1f361583026c54ed31c33c355b5ad703fff5d50c6381a5bb0a2cd4b3cd807206";
 const LEANVM_WIRING: &str = "4ee995efce509b22d6e13d0d25ce90e3eed41457bc00bd392390c94933d24c2a";
 
-fn fixture_dir() -> PathBuf {
+pub(super) fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
-fn inputs(dir: &Path) -> Result<(late::Key, PublicInputs, Vec<u8>)> {
+pub(super) fn inputs(dir: &Path) -> Result<(late::Key, PublicInputs, Vec<u8>)> {
     let data = std::fs::read(dir.join("leanvm.key"))?;
     let guest = include_bytes!("../../../../adapters/leanvm-verifier/fixtures/guest.iv");
     let opening = include_bytes!("../../../../adapters/leanvm-verifier/fixtures/leanvm.opening");

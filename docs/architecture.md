@@ -61,6 +61,7 @@ through every step unchanged.
 | leanVM (Poseidon2 outer) | leanVM AIR, bridge, shrink | 3 |
 | ZisK | ZisK AIR, bridge, shrink | 3 |
 | SP1 v2 | SP1 AIR, bridge, shrink | 3 |
+| Aggregate (not registered in this deployment) | aggregate, shrink | 2 |
 
 1. Governance calls `addChain(id, programs)`. Lists are append-only.
    Programs must be canonical. The registry rejects duplicates and
@@ -115,7 +116,7 @@ The prover compiles the fixed and main columns once per proof.
 
 ### WHIR schedules
 
-All five schedules use four folds per round, quaternary Merkle paths,
+All schedules use four folds per round, quaternary Merkle paths,
 one OOD sample per transition and domain shrinks of two bits except
 for one bit in the final round. The explicit Johnson parameter m
 affects the soundness bound only. The two dedicated sessions each
@@ -128,6 +129,9 @@ use the full query schedule, with repetitions charged separately.
 | ZisK AIR n22 | 4× | 24 | 128, 62, 41, 31 | 16 each |
 | Bridge n22 | 16× | 17 | 60, 40, 30, 24 | 18 each |
 | Shrink n20 | 256× | 6 | 30, 24, 21 | 20, 18, 16 |
+
+[Aggregation](#flat-aggregation) uses the queries of the last two rows with
+more work.
 
 The [interactive soundness table](reproduction.md#interactive-wrapper-soundness)
 lists individual layers and their combined bounds. The [security analysis](security.md#wrapper-accounting)
@@ -307,6 +311,73 @@ The 5,540 packed words and 256 constants fill 483 rate-12 blocks.
 The verifier pins the digest `fixed::IMAGE`. LogUp checks successor
 labels and values, with tagged packets for the fixed block links.
 The quaternary GKR reduction checks the resulting fraction sums.
+
+## Flat aggregation
+
+An [aggregate](../core/rvm/src/aggregate.rs) is one proof of two statements.
+It joins two chains before the frozen part and leaves everything after it
+unchanged, including the L1 verifier.
+
+```text
+first proof → bridge n22 → child n20 ─┐
+                                      ├→ aggregate n22 → shrink n20 → n19 → n17
+first proof → bridge n22 → child n20 ─┘
+```
+
+| Proof | Policy | Work bits | m |
+|---|---|---|---:|
+| Bridges and aggregate n22 | `AGG_BRIDGE_N22` | 24, 22, 22, 22 | 11 |
+| Children n20 | `AGG_SHRINK_N20` | 24, 24, 20 | 4 |
+| Shrink n20 above the aggregate | `SHRINK_N20` | 20, 18, 16 | 6 |
+
+Every child has the layout `Layout::SHRINK_N20`. Its program is part of the
+statement, so children of different systems fit one aggregate program. The five
+proofs with more work need 157,286,400 expected grinding candidates.
+
+**Leaf keys.** The aggregate enforces `AGG_SHRINK_N20` for the children and does
+not enforce the policy of the bridges below them. The n20 proof of a single
+chain is not a child. Its weaker `BRIDGE_N22` proof can still be shrunk again
+under `AGG_SHRINK_N20`. Program digests exclude the policy of their own proof, so
+this child is valid and its leaf key is the registered key of the single chain.
+A bridge under `AGG_BRIDGE_N22` gives another shrink program and another key.
+Consumers must accept only leaf keys of chains whose bridge, or generic
+adapter, uses `AGG_BRIDGE_N22`. Keep an allowlist for aggregate leaves. Do not
+reuse `keyOf` of the single chains. The admitted bound does not hold otherwise.
+
+**Machine.** The generic machine starts one transcript. `Aggregate` is a
+separate AIR with its own protocol tag. It sets the capacity to
+`[TRANSCRIPT_TAG, 0, 0, 0]` at a second fixed transcript block, whose position
+is part of the protocol description. It adds no constraint and no lookup.
+
+| Aggregate n22 | Value |
+|---|---:|
+| Occupied rows of 65,536 | 16,418 |
+| Addressable cells of 32,768 | 12,480 |
+| Permutations: program hash, transcript, chains | 978, 403, 2,874 |
+| Second transcript starts at block | 201 |
+| Constraints, degree, lookup terms per row | 82, 8, 24 |
+
+**Statement.** The aggregate has the VM ID 4, the constant key
+`AGGREGATE_VKEY_V1 = "starkryoshka/rvm/aggregate/v1\0\0\0"` and a public
+values hash. One registered chain therefore serves all batches. For a child with
+program `P`, key `v`, VM ID `z` and hash `h`, let `V = step(P, v)`, which is its
+complete chain key. With four lanes each and `p(a, b, c) = a + b·u + c·u²`,
+
+```text
+L  = [p(V0, V1, V2), p(V3, z, h0), p(h1, h2, h3)]
+A' = C(p(A0, A1, A2), p(A3, 0x4147474c00000001, K), L[2j], L[2j + 1])
+```
+
+`K` is the number of leaves, `A` starts at zero and `C` is the Merkle leaf hash
+of eight cubic cells. `aggregate_public_hash` computes `A` natively. The circuit
+supports `K = 2`. It checks that every packed word is in the base field, that
+`z < 2¹⁶` and that `z ≠ 4`. The [vectors](../core/l1-verifier/fixtures/aggregate_public.json)
+cover mixed VM IDs, reversed order and noncanonical bytes.
+
+The `aggregate` fixture joins the pinned leanVM and gkr-keccak first proofs.
+Proving runs on the CPU. The registry contract of this release has no aggregate
+chain. See the [security analysis](security.md#flat-aggregation) for the bound
+and its assumptions.
 
 ## BEEP and the L1 verifier
 

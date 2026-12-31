@@ -13,6 +13,9 @@ pub enum ZkVmId {
     Airbender = 2,
     /// `leanVM` (binary tower `GF(2^64) -> GF(2^192)`, Goldilocks Poseidon2 outer hash).
     LeanVm = 3,
+    /// An ordered batch of wrapped statements, see `starkryoshka_rvm::aggregate`.
+    /// It is not an adapter: its proof verifies other normalized proofs.
+    Aggregate = 4,
 }
 
 /// Public inputs bound by the wrapper proof, in transcript order.
@@ -36,5 +39,6 @@ mod tests {
         assert_eq!(ZkVmId::Sp1 as u8, 1);
         assert_eq!(ZkVmId::Airbender as u8, 2);
         assert_eq!(ZkVmId::LeanVm as u8, 3);
+        assert_eq!(ZkVmId::Aggregate as u8, 4);
     }
 }

@@ -343,11 +343,26 @@ impl Air for Layout {
         r: &Relation<A::V>,
         lookups: impl FnOnce(&mut A, &Terms<A::V>) -> A::V,
     ) -> A::V {
-        evaluate_with(a, row, s, r, |a, g| {
-            let t = terms_with(a, row, s, g, r, self);
-            lookups(a, &t)
-        })
+        generic_constraints(a, row, s, r, self, |_| s[sel::HASH_LAST], lookups)
     }
+}
+
+/// The constraints of the generic machine. [`sel::HASH_LAST`] marks every row
+/// that starts a transcript, and `hash_end` returns the selector of the one
+/// that also ends the program hash.
+pub(crate) fn generic_constraints<A: Arith>(
+    a: &mut A,
+    row: &Row<A::V>,
+    s: &[A::V; sel::COUNT],
+    r: &Relation<A::V>,
+    l: &Layout,
+    hash_end: impl FnOnce(&mut A) -> A::V,
+    lookups: impl FnOnce(&mut A, &Terms<A::V>) -> A::V,
+) -> A::V {
+    evaluate_with(a, row, s, r, hash_end, |a, g| {
+        let t = terms_with(a, row, s, g, r, l);
+        lookups(a, &t)
+    })
 }
 
 /// Numerators and denominators of one row.
@@ -1120,6 +1135,7 @@ impl<A: Arith> Chips<'_, A> {
         s: &[A::V; sel::COUNT],
         g: &Groups<A::V>,
         program: &[A::V; 4],
+        hash_end: impl FnOnce(&mut A) -> A::V,
     ) -> A::V {
         let m = &row.main;
         let (zero, one) = (self.a.zero(), self.a.one());
@@ -1163,7 +1179,8 @@ impl<A: Arith> Chips<'_, A> {
         // Last block of the program hash.
         let claimed = self.batch(0, program);
         let claimed = self.a.sub(digest, claimed);
-        let claimed = self.a.mul(turn, claimed);
+        let hash_end = hash_end(self.a);
+        let claimed = self.a.mul(hash_end, claimed);
 
         // A node holds the digest at the position of its two bits.
         let both = self.a.mul(bits[0], bits[1]);
@@ -1555,6 +1572,7 @@ fn evaluate_with<A: Arith>(
     row: &Row<A::V>,
     s: &[A::V; sel::COUNT],
     r: &Relation<A::V>,
+    hash_end: impl FnOnce(&mut A) -> A::V,
     lookups: impl FnOnce(&mut A, &Groups<A::V>) -> A::V,
 ) -> A::V {
     let (zero, m) = (a.zero(), &row.main);
@@ -1576,7 +1594,7 @@ fn evaluate_with<A: Arith>(
             total.push(s[sel::P + 1], c.second(&w, row));
         }
         if active(c.a, &[sel::P + 2]) {
-            total.push(one, c.third(&w, row, s, &g, &r.program));
+            total.push(one, c.third(&w, row, s, &g, &r.program, hash_end));
         }
     }
     if active(
@@ -1716,5 +1734,6 @@ pub(crate) fn block_constraints<A: Arith>(
         public: zero,
         program: image.map(|v| a.base(v)),
     };
-    evaluate_with(a, row, selectors, &relation, |_, _| zero)
+    let hash_end = selectors[sel::HASH_LAST];
+    evaluate_with(a, row, selectors, &relation, |_| hash_end, |_, _| zero)
 }

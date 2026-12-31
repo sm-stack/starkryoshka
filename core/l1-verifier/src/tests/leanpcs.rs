@@ -99,7 +99,7 @@ impl Artifacts {
     }
 }
 
-fn read_commitment(path: &Path) -> Result<late::Commitment> {
+pub(super) fn read_commitment(path: &Path) -> Result<late::Commitment> {
     let raw = fs::read(path)?;
     let (digest, rest) = raw.split_first_chunk::<32>().ok_or("fixed")?;
     Ok((
@@ -158,7 +158,7 @@ fn chain<T: Prover + Sync>(
     raw.extend(public.program_vkey);
     raw.extend(public.public_values_hash);
     stage(&format!("{route}.key"), &raw)?;
-    let (statement, bridge_key) = registered_bridge(air, &key, public)?;
+    let (statement, bridge_key) = registered_bridge(Policy::BRIDGE_N22, air, &key, public)?;
     let n25 = if let Some((base, fixed)) = prepared {
         late::prove_prepared(air, &key, public, &exec, Some(&fixed), (base, None))?
     } else {
@@ -241,13 +241,13 @@ fn registration(
     check(&format!("{route}.json"), json.as_bytes())
 }
 
-fn registered_bridge(
+pub(super) fn registered_bridge(
+    policy: Policy,
     air: &impl Air,
     key: &late::Key,
     public: PublicInputs,
 ) -> Result<(PublicInputs, Key)> {
     let (statement, blank) = bridge(air, key, public, None)?;
-    let policy = Policy::BRIDGE_N22;
     let layout = blank.required_layout(policy.row_log());
     let dimensions = (layout.used_rows(), layout.memory * PORTS);
     std::println!("bridge rows/cells {dimensions:?}");

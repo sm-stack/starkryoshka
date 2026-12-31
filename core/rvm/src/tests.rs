@@ -39,14 +39,14 @@ use crate::{
 };
 
 /// Unwrap a value that exists by construction.
-fn some<T>(x: Option<T>) -> T {
+pub(crate) fn some<T>(x: Option<T>) -> T {
     x.unwrap_or_else(|| unreachable!())
 }
-fn ok<T, E: core::fmt::Debug>(x: Result<T, E>) -> T {
+pub(crate) fn ok<T, E: core::fmt::Debug>(x: Result<T, E>) -> T {
     x.unwrap_or_else(|e| unreachable!("{e:?}"))
 }
 
-fn ext(i: u64) -> Ef {
+pub(crate) fn ext(i: u64) -> Ef {
     Ef([3 * i + 1, 5 * i + 2, 7 * i + 3].map(Fp::from_u64))
 }
 fn statement() -> PublicInputs {
@@ -180,7 +180,7 @@ fn finished() -> Finished {
 
 /// Selectors at every boolean point equal those of its row: coordinate `b`
 /// is bit `b` of the row, least significant first.
-fn selectors_agree<M: crate::air::Air>(air: &M) {
+pub(crate) fn selectors_agree<M: crate::air::Air>(air: &M) {
     for row in 0..1 << air.row_log() {
         let point: Vec<Ef> = (0..air.row_log())
             .map(|b| if row >> b & 1 == 1 { Ef::ONE } else { Ef::ZERO })
