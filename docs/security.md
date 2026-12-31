@@ -131,7 +131,9 @@ exceptions. Consumers must accept only leaf keys of chains whose bridge, or
 generic adapter, uses `AGG_BRIDGE_N22`. They need an allowlist for aggregate
 leaves and must not reuse `keyOf` of the single chains.
 
-**Relation.** A valid aggregate means that for both `i` there is an accepting
+**Relation.** This is the relation that the circuit is meant to enforce. It is a
+specification, and only the parts under *Mechanization* below are proved about the
+compiled circuit. A valid aggregate means that for both `i` there is an accepting
 proof for `(P_i, z_i, v_i, h_i)` under `AGG_SHRINK_N20` and
 `Layout::SHRINK_N20`, that `z_i` is not the ID of an aggregate, and that the
 public values hash commits to the ordered leaves `(z_i, step(P_i, v_i), h_i)`.
@@ -159,17 +161,23 @@ The following obligations are specific to aggregation.
 - **Duplicates.** Two equal leaves are valid. The commitment shows both.
   Consumers that need distinct or fresh statements must check this.
 - **Mechanization.** [`formal/rvm`](../formal/rvm/README.md) proves parts of the
-  aggregate relation: the restarts and selectors of both keys, and soundness and
-  completeness of the compiled `leaf` and `commit` circuits over an arbitrary
-  compression function. It compiles them without the child verifiers. Those
-  verifiers, Poseidon2 and the lookup argument are outside, so it does not prove
-  that the children are valid.
+  aggregate relation: the restarts and selectors for the layouts of both keys, and
+  soundness and completeness of the `leaf` and `commit` rows inside the programs of
+  both keys. For the second part it reads the packed program chunks that a Rust test
+  exports from these programs. It assumes that each memory cell has one value and
+  takes an arbitrary function as the compression. The child verifiers, Poseidon2,
+  the lookup argument and the hash of the program are outside, so it does not prove
+  that the children are valid. The claims with all hypotheses are in
+  [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
 - **Mechanized budget.** The same package proves these statements about two and
   four children in exact arithmetic. All other figures of this section and the
   next come from `soundcalc` alone.
   - *Admission.* Every combination and order of admitted profiles has at least
-    131 bits in each layer below L1 and at least 129 bits in total. The error of
-    the aggregate layer follows from the exported layouts.
+    131 bits in each wrapper layer below L1 and at least 129 bits in total. The
+    profiles are records of errors that `soundcalc` computed. That a child proof has
+    the errors of its profile is not proved. Lean adds the error of the aggregate
+    layer from the exported layout, the imported commitment error and bits of work,
+    and literals for the constraint count, degree and lookup terms.
   - *Worst cases.* The largest sums round to 129.004265 and 129.004061 bits.
   - *Refused bridges.* For two children, one `BRIDGE_N22` bridge in the worst
     pair, and two below any pair of the twelve profiles above. For four, one in
@@ -240,7 +248,12 @@ holds only for leaf keys from `leaf_programs4`, or computed in the same way.
 The obligations above apply with 16 proofs in place of ten and three restarts in
 place of one. Each restart has the same constraint, on one row each. The digest
 `Aggregate4::KEY.program` covers wiring and constants and not these rows. They
-are in the protocol description, which `Aggregate4::SHRINK_PROGRAM` binds.
+are in the protocol description, and the shrink program `Aggregate4::SHRINK_PROGRAM`
+has the hash of this description as a constant. The Rust test
+`the_shrink_program_binds_every_restart` moves each restart by one block and gets
+another program. That a proof under `SHRINK_PROGRAM` implies these restarts also needs
+collision resistance of the hash and soundness of the shrink verifier, which are not
+proved.
 
 ### Inner execution
 

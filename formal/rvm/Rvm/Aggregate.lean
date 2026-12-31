@@ -29,29 +29,6 @@ theorem compiled_constants_agree :
       p.publicCells = (List.range 9).map (Compiled.Constants.publicCell + ·) := by
   decide +kernel
 
-/-- What every compiled aggregate machine satisfies. -/
-structure MachineSound (l : Layout) (restarts : List Nat) : Prop where
-  valid : l.Valid
-  restartsValid : RestartsValid l restarts
-  /-- At most `2^16` rows and `2^15` cells. -/
-  rows : l.usedRows ≤ 2 ^ 16 ∧ l.rows = 2 ^ 16
-  cells : Layout.PORTS * l.memory ≤ 2 ^ 15
-  /-- The verifier evaluates the extension of the marked row selectors. -/
-  selectors : ∀ r i, i < Sel.COUNT →
-    markedAtPoint l restarts r i = mle r l.rowLog fun row => markedAtRow l restarts row i
-  /-- `hash_end` singles out the end of the program hash. -/
-  hashEnd : ∀ row < 2 ^ l.rowLog,
-    Rvm.hashEnd l restarts (markedAtRow l restarts row) = if row = turn l 0 then 1 else 0
-  /-- Every transcript starts from the empty capacity. -/
-  reset : ∀ block ∈ 0 :: restarts, ∀ row : ThirdRow,
-    (∀ alpha, capacity (markedAtRow l restarts (turn l block)) row alpha = 0) →
-      row.next 12 = Ef.ofBase TRANSCRIPT_TAG ∧ row.next 13 = 0 ∧ row.next 14 = 0 ∧ row.next 15 = 0
-  /-- Every other transcript block continues the capacity before it. -/
-  carry : ∀ block, 0 < block → block < l.transcript → block ∉ restarts → ∀ row : ThirdRow,
-    (∀ alpha, capacity (markedAtRow l restarts (turn l block)) row alpha = 0) →
-      row.next 12 = row.out 12 ∧ row.next 13 = row.out 13 ∧ row.next 14 = row.out 14 ∧
-        row.next 15 = row.out 15
-
 private theorem machine_sound {l : Layout} {restarts : List Nat} (h : l.Valid)
     (hr : RestartsValid l restarts) (rows : l.usedRows ≤ 2 ^ 16 ∧ l.rows = 2 ^ 16)
     (cells : Layout.PORTS * l.memory ≤ 2 ^ 15) : MachineSound l restarts where
@@ -408,30 +385,6 @@ private theorem compress_rows_extend (e : Env a) {input : Nat → Nat} {h : Nat}
 end
 
 /-! ## A child -/
-
-/-- The statement of a child: the first lanes of its cells. -/
-def LeafPorts.statement (a : Assignment) (p : LeafPorts) : Statement where
-  program i := (a (p.program.getD i 0)).c0
-  zkvm := (a (p.words.getD 0 0)).c0
-  vkey i := (a (p.words.getD (1 + i) 0)).c0
-  hash i := (a (p.words.getD (5 + i) 0)).c0
-
-/-- What `leaf` enforces on the cells of one child. -/
-structure LeafSpec (C : Compression) (a : Assignment) (p : LeafPorts) : Prop where
-  /-- All cells of the program digest and of the statement are base elements. -/
-  base : ∀ c ∈ p.program ++ p.words, (a c).isBase
-  /-- The identifier is below `2^16` and is not the one of an aggregate. -/
-  admitted : (p.statement a).Admitted
-  /-- The first output is the chain key of the child. -/
-  key : a (p.packed.getD 0 0) = (C (p.statement a).step).1
-  /-- The cell after it has the last lane of the key and no other limbs. -/
-  keyLane : a (p.packed.getD 0 0 + 1) = Ef.ofBase (C (p.statement a).step).2
-  /-- `key.at(1) + u zkvm + u² h₀`. -/
-  second : a (p.packed.getD 1 0) = a (p.packed.getD 0 0 + 1) + Ef.U * a (p.words.getD 0 0) +
-    Ef.U2 * a (p.words.getD 5 0)
-  /-- `h₁ + u h₂ + u² h₃`. -/
-  third : a (p.packed.getD 2 0) = a (p.words.getD 6 0) + Ef.U * a (p.words.getD 7 0) +
-    Ef.U2 * a (p.words.getD 8 0)
 
 section
 variable {C : Compression} {F : Folding} {a : Assignment}
@@ -1102,14 +1055,6 @@ theorem leaf_spec_cells {p : LeafPorts} (s : LeafSpec C a p) (port : p ∈ Compi
     rcases port with rfl | (rfl | rfl) | rfl | rfl | rfl | rfl <;> exact ⟨_, rfl⟩
   obtain ⟨f, rfl⟩ := this
   exact Prod.ext s.key (Prod.ext (spec_second s) (spec_third s))
-
-/-- What a commitment program enforces: every child satisfies its leaf rows and
-the nine public words are `(4, AGGREGATE_VKEY_V1, aggregate_public_hash)`. -/
-structure CommitSpec (C : Compression) (a : Assignment) (words : Nat → Fp)
-    (ports : List LeafPorts) : Prop where
-  leaves : ∀ p ∈ ports, LeafSpec C a p
-  words : ∃ d, aggregatePublicHash C (ports.map fun p => (p.statement a).leaf C) = some d ∧
-    ∀ i < 9, words i = statementWords d i
 
 /-- The commitment of `Aggregate` is sound. -/
 theorem commit2_compiled_sound (h : Compiled.Commit2.program.Satisfies C F words a) :

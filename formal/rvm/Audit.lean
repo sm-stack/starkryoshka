@@ -10,23 +10,35 @@ namespace Audit
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
 certificates of core's `grobner` depend on it. The commitment with its
-extractors, the circuit semantics, the error budget, the exported data and its
-comparison with the models are constructive. -/
+extractors, the circuit semantics, the packing, the error budget, the exported data
+and its comparison with the models are constructive, and so are the specification
+and `constructive_security_claims`. A module of the specification has no theorem,
+and imports exactly `imports`, so that its text shows what it depends on. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
+  imports : Option (List Name) := none
+
+/-- The modules that a reviewer reads, with their imports. -/
+def specs : List (Name × List Name) :=
+  [(`Rvm.Spec.Types, [`Rvm.Field, `Rvm.Rat]),
+    (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Compiled.Budget, `Rvm.Compiled.Commit,
+      `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production]),
+    (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
+      `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production])]
 
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
     some { root := true }
-  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
-      `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Drift,
-      `Rvm.Compiled.Budget].contains m then
+  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Pack, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
+      `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Production,
+      `Rvm.Compiled.Drift, `Rvm.Compiled.Budget, `Rvm.SecurityClaimsConstructive].contains m then
     some {}
-  else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate].contains m then
+  else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
+      `Rvm.Production, `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else
-    none
+    (specs.lookup m).map fun imports => { imports }
 
 /-- Rejected by name in every module, before the allowlist. Lean 4.36
 replaced the global native-reduction axioms with per-proof auxiliary axioms, but
@@ -113,7 +125,24 @@ def banned : List (String × Bool) :=
     -- `«debug».skipKernelTC` sets the same option as the name above.
     ("set_option", false),
     -- Raw strings, which `strip` does not parse.
-    ("r\"", true), ("r#", true)]
+    ("r\"", true), ("r#", true),
+    -- Strings with terms inside. `strip` ends them at the first inner quote.
+    ("s!", true), ("f!", true), ("m!", true), ("println!", true), ("dbg_trace", true)]
+
+/-- The text without comments, and the first forbidden token in it. -/
+def scan (source : String) : String × Option String :=
+  let text := String.ofList (strip source.toList 0 false [])
+  (text, (banned.find? fun (token, «prefix») => occurs text token «prefix»).map (·.1))
+
+/-- Sources with the token that must reject them. In the first five an inner
+quote ends the string for `strip`, which then takes the code after it for a comment. -/
+def scanTests : List (String × Option String) :=
+  [("s!\"{\"--\"}\" sorry", some "s!"), ("f! \"{\"/-\"}\" axiom a : False", some "f!"),
+    ("(m!\"{\"--\"}\") sorry", some "m!"), ("println! \"{\"--\"}\"", some "println!"),
+    ("dbg_trace \"{\"--\"}\"", some "dbg_trace"), ("r\"\\\"", some "r\""),
+    ("«--» set_option a", some "set_option"), ("'\"' sorry -- x", some "sorry"),
+    -- Names and comments with the same letters are accepted.
+    ("xs! + foldr! -- s!\"{sorry}\"", none), ("axioms ≠ sorry_free /- axiom -/", none)]
 
 /-- The module that a library source path defines. -/
 def moduleOf (path : System.FilePath) : Name :=
@@ -134,13 +163,14 @@ run_cmd do
   for (text, stripped) in stripTests do
     let found := String.ofList (strip text.toList 0 false [])
     unless found == stripped do throwError "strip: {repr text} becomes {repr found}"
+  for (text, token) in scanTests do
+    unless (scan text).2 == token do throwError "scan: {repr text} gives {repr (scan text).2}"
   -- 1. Source hygiene, ignoring comments.
   let files ← sources
   let mut texts : Std.HashMap System.FilePath String := {}
   for path in files do
-    let text := String.ofList (strip (← IO.FS.readFile path).toList 0 false [])
-    for (token, «prefix») in banned do
-      if occurs text token «prefix» then throwError "{path}: forbidden `{token}`"
+    let (text, forbidden?) := scan (← IO.FS.readFile path)
+    if let some token := forbidden? then throwError "{path}: forbidden `{token}`"
     -- Step 2 repeats this for the imports that Lean read.
     for line in text.splitOn "\n" do
       if occurs line "import" && !line.startsWith "import Rvm." then
@@ -171,6 +201,7 @@ run_cmd do
   let mut constants : Nat := 0
   let mut exported : Array (Name × Bool) := #[]
   let mut skipped : Std.HashMap String Nat := {}
+  let mut uses : Std.HashMap String Nat := {}
   for m in env.header.moduleNames, data in env.header.moduleData do
     unless (`Rvm).isPrefixOf m do continue
     let some policy := policy? m | throwError "unclassified module {m}"
@@ -181,11 +212,15 @@ run_cmd do
     for i in data.imports do
       unless i.module == `Init || (`Rvm).isPrefixOf i.module do
         throwError "{m} imports {i.module} from outside this library"
+    if let some imports := policy.imports then
+      unless data.imports.toList.map (·.module) |>.filter (· != `Init) |>.isPerm imports do
+        throwError "{m} does not import exactly {imports}"
     modules := modules + 1
     for c in data.constants do
       constants := constants + 1
       if c matches .axiomInfo _ then throwError "unexpected axiom {c.name} in {m}"
-      for dep in ← collectAxioms c.name do
+      let axioms ← collectAxioms c.name
+      for dep in axioms do
         if forbidden.contains dep then throwError "{c.name} depends on {dep}"
         if dep == ``propext || dep == ``Quot.sound then continue
         if dep == ``Classical.choice && policy.classical then continue
@@ -194,9 +229,13 @@ run_cmd do
       if let some kind := generated env c.name then
         skipped := skipped.insert kind (skipped.getD kind 0 + 1)
         continue
+      if policy.imports.isSome then throwError "theorem {c.name} in the specification {m}"
       unless (← findDeclarationRanges? c.name).isSome do
         throwError "theorem {c.name} in {m} has no source declaration"
       exported := exported.push (c.name, policy.classical)
+      let used := if axioms.isEmpty then "no axiom" else
+        " + ".intercalate ((axioms.qsort Name.lt).map toString).toList
+      uses := uses.insert used (uses.getD used 0 + 1)
   -- 3. The printed axiom report in Rvm.lean lists exactly these theorems.
   -- Read the comment-stripped text, so a commented-out directive does not count.
   let some root := texts.get? "Rvm.lean" | throwError "missing Rvm.lean"
@@ -211,8 +250,10 @@ run_cmd do
   for n in printed do
     unless exported.any (·.1 == n) do throwError "#print axioms {n} is not an exported theorem"
   let constructive := (exported.filter (!·.2)).size
-  let detail := skipped.toList.mergeSort (fun a b => a.1 ≤ b.1)
-    |>.map (fun (k, v) => s!"{v} {k}") |> ", ".intercalate
+  let list := fun (counts : Std.HashMap String Nat) =>
+    counts.toList.mergeSort (fun a b => a.1 ≤ b.1)
+      |>.map (fun (k, v) => s!"{v} {k}") |> ", ".intercalate
   logInfo m!"Audited {files.size} sources and {constants} constants in {modules} modules: \
     {exported.size} exported theorems, {constructive} of them in constructive modules, \
-    and no native evaluation; also checked {detail}"
+    and no native evaluation; also checked {list skipped}\n\
+    Axioms of the exported theorems: {list uses}"

@@ -229,4 +229,38 @@ structure Satisfies (p : Program) (C : Compression) (F : Folding) (words : Nat �
 
 end Program
 
+/-! ## What the commitment enforces -/
+
+/-- The statement of a child: the first lanes of its cells. -/
+def LeafPorts.statement (a : Assignment) (p : LeafPorts) : Statement where
+  program i := (a (p.program.getD i 0)).c0
+  zkvm := (a (p.words.getD 0 0)).c0
+  vkey i := (a (p.words.getD (1 + i) 0)).c0
+  hash i := (a (p.words.getD (5 + i) 0)).c0
+
+/-- What `leaf` enforces on the cells of one child. -/
+structure LeafSpec (C : Compression) (a : Assignment) (p : LeafPorts) : Prop where
+  /-- All cells of the program digest and of the statement are base elements. -/
+  base : ∀ c ∈ p.program ++ p.words, (a c).isBase
+  /-- The identifier is below `2^16` and is not the one of an aggregate. -/
+  admitted : (p.statement a).Admitted
+  /-- The first output is the chain key of the child. -/
+  key : a (p.packed.getD 0 0) = (C (p.statement a).step).1
+  /-- The cell after it has the last lane of the key and no other limbs. -/
+  keyLane : a (p.packed.getD 0 0 + 1) = Ef.ofBase (C (p.statement a).step).2
+  /-- `key.at(1) + u zkvm + u² h₀`. -/
+  second : a (p.packed.getD 1 0) = a (p.packed.getD 0 0 + 1) + Ef.U * a (p.words.getD 0 0) +
+    Ef.U2 * a (p.words.getD 5 0)
+  /-- `h₁ + u h₂ + u² h₃`. -/
+  third : a (p.packed.getD 2 0) = a (p.words.getD 6 0) + Ef.U * a (p.words.getD 7 0) +
+    Ef.U2 * a (p.words.getD 8 0)
+
+/-- What a commitment program enforces: every child satisfies its leaf rows and
+the nine public words are `(4, AGGREGATE_VKEY_V1, aggregate_public_hash)`. -/
+structure CommitSpec (C : Compression) (a : Assignment) (words : Nat → Fp)
+    (ports : List LeafPorts) : Prop where
+  leaves : ∀ p ∈ ports, LeafSpec C a p
+  words : ∃ d, aggregatePublicHash C (ports.map fun p => (p.statement a).leaf C) = some d ∧
+    ∀ i < 9, words i = statementWords d i
+
 end Rvm

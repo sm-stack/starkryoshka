@@ -1,6 +1,11 @@
 import Rvm.Aggregate
 import Rvm.Drift
+import Rvm.Production
+import Rvm.SecurityClaims
 import Rvm.Soundness
+
+#print axioms Rvm.constructive_security_claims
+#print axioms Rvm.algebraic_security_claims
 
 #print axioms Rvm.P_eq
 #print axioms Rvm.P_val
@@ -148,6 +153,18 @@ import Rvm.Soundness
 #print axioms Rvm.compiled_domain_separation
 #print axioms Rvm.compiled_folds_compress
 #print axioms Rvm.compression_leaves_limbs_free
+
+#print axioms Rvm.pack_word_lt_P
+#print axioms Rvm.unpack_pack
+#print axioms Rvm.pack_injective
+#print axioms Rvm.pack_unpack
+#print axioms Rvm.production_chunks_canonical
+#print axioms Rvm.production_commit2_sound
+#print axioms Rvm.production_commit4_sound
+#print axioms Rvm.production_commit2_complete
+#print axioms Rvm.production_commit4_complete
+#print axioms Rvm.production_domain_separation
+#print axioms Rvm.production_folds_compress
 
 #print axioms Rvm.compiled_digits_agree
 #print axioms Rvm.compiled_capacity_agrees

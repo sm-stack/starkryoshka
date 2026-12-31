@@ -95,6 +95,12 @@ impl Machine<Aggregate4> {
 }
 
 impl<M: Air> Machine<M> {
+    /// The compiled circuit, whose chunks the program digest hashes.
+    #[cfg(test)]
+    pub(super) const fn finished(&self) -> &Finished {
+        &self.finished
+    }
+
     pub(super) fn key(&self, policy: Policy) -> Key<M> {
         Key {
             policy,
