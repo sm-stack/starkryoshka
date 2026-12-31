@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 from fractions import Fraction
 from itertools import combinations_with_replacement, product
+import os
 from pathlib import Path
 import re
 
@@ -13,7 +14,10 @@ from soundcalc_wrapper.profiles import LIMIT
 
 WORST = "gkr-keccak full height Rate16 N26"
 WORST4 = f"{WORST}, more work"
-RVM = Path(__file__).resolve().parents[2] / "core/rvm/src"
+ROOT = Path(__file__).resolve().parents[2]
+RVM = ROOT / "core/rvm/src"
+LEAN = ROOT / "formal/rvm/Rvm/Compiled"
+PINS = ROOT / "tarn/l1-verifier/soundness/BeepVmless/Pins.lean"
 
 
 @pytest.fixture(scope="module")
@@ -66,6 +70,14 @@ def test_relation_matches_rust():
                 "assert_eq!(TERMS, 24)", "assert_eq!(most.max(), Some(7))"):
         assert pin in measured
     assert (air.constraints, air.degree, air.terms_per_row, air.tuple_degree) == (82, 8, 24, 7)
+
+
+def test_public_terms_match_rust():
+    """LogUp has one public term for each public word of either aggregate."""
+    words = re.findall(r"^pub const PUBLIC_WORDS: usize = (\d+);$",
+                       (RVM / "air.rs").read_text(), flags=re.M)
+    assert words == ["9"]
+    assert agg.AIR.public_terms == agg.AIR4.public_terms == rvm.RVM_PUBLIC_TERMS == 9
 
 
 def test_layer_errors():
@@ -143,6 +155,21 @@ def test_single_chain_bridges_are_refused(admitted, name, one, two):
     assert round(agg.bits(sum(mixed.values())), 6) == one
     with pytest.raises(ValueError, match="below 129 bits"):
         agg.compose(pair, bridge=rvm.BRIDGE_N22)
+
+
+def test_pairs_that_fit_above_single_chain_bridges(admitted, admitted4):
+    """Two `BRIDGE_N22` bridges refuse all pairs of equal children but three.
+
+    Lean proves this and the pairs within each group. The mixed pairs, which have
+    no theorem, are the reason why the policy has no exceptions.
+    """
+    def total(*names):
+        return sum(agg.layer_errors([admitted[n] for n in names], bridge=rvm.BRIDGE_N22).values())
+    fits = {n: round(agg.bits(total(n, n)), 6) for n in admitted if 2 * total(n, n) <= LIMIT}
+    assert fits == {"leanVM": 129.019383, "ZisK": 129.027798, "leanPCS Rate16": 129.027649}
+    assert set(fits) == set(admitted) & set(admitted4)
+    mixed = [2 * total(a, b) <= LIMIT for a in fits for b in admitted if b not in fits]
+    assert (mixed.count(True), mixed.count(False)) == (15, 21)
 
 
 def test_leanpcs_clients_are_not_admitted(admitted):
@@ -432,3 +459,126 @@ def test_frozen_layers_are_charged_once_for_four(admitted4):
     share = 2 * sum(base[name] for name in names) / LIMIT
     assert round(float(share), 4) == 0.8786
     assert agg.expected_work(agg.ARITY4) == 285_212_672
+
+
+def lean_budget(admitted, admitted4):
+    """`Rvm/Compiled/Budget.lean`: the exact inputs of the Lean budget."""
+    bridge = rvm.analyze_rvm_layer(agg.AGG_BRIDGE_N22)
+    base = vmless_core.compose()
+    work = max(agg.AGG_BRIDGE_N22.profile.grinding_bits_queries)
+    pcs = bridge.union - sum(bridge.piop[k] for k in ("Work", "RVM-Zerocheck", "RVM-LogUp"))
+    relations = [[getattr(air, k) for k in (
+        "row_log", "rows", "cells", "constraints", "degree", "terms_per_row", "public_terms",
+        "tuple_degree")] for air in (agg.AIR, agg.AIR4)]
+    groups = {
+        "admitted2": ("Every admitted child of an aggregate of two.", admitted),
+        "admitted4": ("Every admitted child of an aggregate of four.", admitted4),
+        "admittedBoth": ("The part of `admitted2` that is in `admitted4` as well.",
+                         {n: c for n, c in admitted.items() if n in admitted4}),
+        "refusedWeak4": ("The rest of `admitted2`. Batches of four need more work for these.",
+                         {n: c for n, c in admitted.items() if n not in admitted4}),
+        "leanpcsClient": ("leanPCS with the error of its client.", agg.leanpcs_end_to_end()),
+        "leanpcsClientMoreWork": ("The same with the first proof work of `admitted4`.", {
+            f"{name}, more work": child for name, child in
+            agg.leanpcs_end_to_end(track2.AGG4_N25, track2.AGG4_N26).items()}),
+    }
+
+    def fraction(name, doc, x):
+        assert type(x) is Fraction and x > 0
+        return (f"/-- {doc} -/\ndef {name} : Q := ⟨\n"
+                f"  {x.numerator},\n  {x.denominator},\n  by decide⟩\n")
+
+    # Profiles share most of their errors. Each distinct value has one definition.
+    names, values = {("client", Fraction(0)): "0"}, []
+    for _, children in groups.values():
+        for name, pair in children.items():
+            for kind, x in zip(("first", "client"), pair):
+                if (kind, x) not in names:
+                    count = sum(k == kind for k, _ in names)
+                    names[kind, x] = f"{kind}{count + (kind == 'first')}"
+                    what = "First proof" if kind == "first" else "Client"
+                    values.append(fraction(names[kind, x], f"{what} of {name}.", x))
+
+    def child(name, pair):
+        first, client = pair
+        return f'⟨"{name}", {names["first", first]}, {names["client", client]}⟩'
+
+    out = [
+        "-- Generated by soundcalc/tests/test_aggregate.py. Do not edit.\n"
+        "import Rvm.Rat\n\nnamespace Rvm.Compiled.Budget\n",
+        "/-- Errors of the first proof of a child and of its client. A zero client error\n"
+        "means that the profile covers the wrapper alone. -/\n"
+        "structure Profile where\n  name : String\n  first : Q\n  client : Q\n",
+        fraction("shrinkN20", "Shrink n20 of the frozen tail.", base["shrink n20"]),
+        fraction("fixedN19", "Fixed circuit n19.", base["fixed circuit n19"]),
+        fraction("stageBN17", "L1 verifier n17.", base["Stage B n17"]),
+        fraction("aggBridgeN22", "Bridge of an aggregate leaf, `AGG_BRIDGE_N22`.", bridge.union),
+        fraction("aggShrinkN20", "Child of an aggregate, `AGG_SHRINK_N20`.",
+                 rvm.analyze_rvm_layer(agg.AGG_SHRINK_N20).union),
+        fraction("singleBridgeN22", "Bridge of a single chain, `BRIDGE_N22`.",
+                 rvm.analyze_rvm_layer(rvm.BRIDGE_N22).union),
+        fraction("aggBridgePcs", "`AGG_BRIDGE_N22` without zerocheck, LogUp and work.", pcs),
+        f"/-- Most bits of work of a round of `AGG_BRIDGE_N22`. -/\ndef work : Nat := {work}\n",
+        "/-- Row bits, rows, cells, constraints, degree, terms per row, public terms and\n"
+        "tuple degree of the aggregate of two, then of four. -/\n"
+        + "".join(f"def relation{k} : List Nat := {r}\n" for k, r in zip((2, 4), relations)),
+        fraction("aggregateLayer2", "`aggregate_layer(AIR)`.", agg.aggregate_layer(agg.AIR)),
+        fraction("aggregateLayer4", "`aggregate_layer(AIR4)`.", agg.aggregate_layer(agg.AIR4)),
+        *values,
+    ]
+    for name, (doc, children) in groups.items():
+        items = {n: child(n, pair) for n, pair in children.items()}
+        label = {"admitted2": "worst2", "admitted4": "worst4"}.get(name)
+        if label:
+            worst = max(children, key=lambda n: sum(children[n]))
+            out.append(f"/-- The largest error in `{name}`. -/\n"
+                       f"def {label} : Profile := {items[worst]}\n")
+            items[worst] = label
+        out.append(f"/-- {doc} -/\ndef {name} : List Profile := [\n  "
+                   + ",\n  ".join(items.values()) + "]\n")
+    return "\n".join(out) + "\nend Rvm.Compiled.Budget\n"
+
+
+def test_lean_budget_in_sync(admitted, admitted4):
+    """`formal/rvm` proves its bounds from these fractions.
+
+    Set UPDATE_LEAN_EXPORTS=1 to regenerate the module.
+    """
+    path = LEAN / "Budget.lean"
+    text = lean_budget(admitted, admitted4)
+    if os.environ.get("UPDATE_LEAN_EXPORTS") == "1":
+        path.write_text(text, encoding="utf-8")
+    assert path.read_bytes() == text.encode(), "regenerate with UPDATE_LEAN_EXPORTS=1"
+
+
+def test_lean_budget_matches_the_l1_pins():
+    """Both Lean packages use the same frozen tail. S-28 proves its last two layers."""
+    def fractions(path, pattern):
+        text = path.read_text(encoding="utf-8")
+        return {name: Fraction(int(n), int(d)) for name, n, d in re.findall(pattern, text)}
+    pins = fractions(PINS, r"def (\w+) : ℚ :=\n  (\d+) /\n  (\d+)\n")
+    budget = fractions(LEAN / "Budget.lean", r"def (\w+) : Q := ⟨\n  (\d+),\n  (\d+),\n")
+    base = vmless_core.compose()
+    for name, pin, layer in (
+        ("shrinkN20", "shrink", "shrink n20"), ("fixedN19", "core", "fixed circuit n19"),
+        ("stageBN17", "outer", "Stage B n17"), ("singleBridgeN22", "bridge", "bridge n22"),
+    ):
+        assert budget[name] == pins[pin] == base[layer], name
+
+
+def test_relations_match_the_lean_machines():
+    """The keys that `lean_export_in_sync` writes, in the order of `Layout::sizes`."""
+    source = (LEAN / "Machines.lean").read_text(encoding="utf-8")
+    machines = re.findall(r"def machine : (\w+) := ⟨⟨([\d, ]+)⟩, ([\d, ]+)⟩\n", source)
+    assert [kind for kind, _, _ in machines] == ["Aggregate", "Aggregate4"]
+    for (_, layout, restarts), air in zip(machines, (agg.AIR, agg.AIR4)):
+        (row_log, program_hash, transcript, chain, base_folds, ext_folds, digits, equality, dots,
+         sboxes, gates, constants, memory) = map(int, layout.split(","))
+        assert (row_log, transcript, chain) == (air.row_log, air.transcript, air.chain)
+        expected = air.restarts if air is agg.AIR4 else (air.restart,)
+        assert tuple(map(int, restarts.split(","))) == expected
+        permutations = 1 + program_hash + transcript + chain
+        start = 3 * permutations + permutations % 2
+        rows = start + 2 * (base_folds + ext_folds) + digits + equality + dots + sboxes + gates
+        assert 3 * program_hash == rows - start + 4 * constants
+        assert (rows + memory, 16 * memory) == (air.rows, air.cells)

@@ -1,5 +1,6 @@
 import Rvm.Aggregate
 import Rvm.Drift
+import Rvm.Soundness
 
 #print axioms Rvm.P_eq
 #print axioms Rvm.P_val
@@ -152,3 +153,59 @@ import Rvm.Drift
 #print axioms Rvm.compiled_capacity_agrees
 #print axioms Rvm.compiled_hash_end_agrees
 #print axioms Rvm.compiled_selectors_agree
+
+#print axioms Rvm.Q.le_iff
+#print axioms Rvm.Q.lt_iff
+#print axioms Rvm.Q.eqv_iff
+#print axioms Rvm.Q.le_refl
+#print axioms Rvm.Q.le_trans
+#print axioms Rvm.Q.not_le
+#print axioms Rvm.Q.le_total
+#print axioms Rvm.Q.lt_of_lt_of_le
+#print axioms Rvm.Q.eqv_iff_le_le
+#print axioms Rvm.Q.eqv_refl
+#print axioms Rvm.Q.eqv_symm
+#print axioms Rvm.Q.eqv_trans
+#print axioms Rvm.Q.eqv_le_iff
+#print axioms Rvm.Q.le_eqv_iff
+#print axioms Rvm.Q.lt_eqv_iff
+#print axioms Rvm.Q.zero_le
+#print axioms Rvm.Q.add_comm
+#print axioms Rvm.Q.add_assoc
+#print axioms Rvm.Q.zero_add
+#print axioms Rvm.Q.add_le_add_right
+#print axioms Rvm.Q.add_le_add
+#print axioms Rvm.Q.add_congr
+#print axioms Rvm.Q.mul_comm
+#print axioms Rvm.Q.mul_le_mul_right
+#print axioms Rvm.Q.mul_le_mul_left
+#print axioms Rvm.Q.mul_congr_left
+#print axioms Rvm.Q.pow_le_pow
+#print axioms Rvm.Q.sum_append
+#print axioms Rvm.Q.sum_perm
+#print axioms Rvm.Q.sum_flatMap
+#print axioms Rvm.Q.sum_le_mul
+#print axioms Rvm.Q.mul_le_sum
+#print axioms Rvm.Q.batch_le
+#print axioms Rvm.Q.lt_batch
+#print axioms Rvm.Q.RoundsTo.between
+
+#print axioms Rvm.Soundness.layerLimit_eq
+#print axioms Rvm.Soundness.aggregate2_layer_exact
+#print axioms Rvm.Soundness.aggregate4_layer_exact
+#print axioms Rvm.Soundness.total_eq
+#print axioms Rvm.Soundness.total_perm
+#print axioms Rvm.Soundness.batch_admitted
+#print axioms Rvm.Soundness.batch_refused
+#print axioms Rvm.Soundness.total_le_equal
+#print axioms Rvm.Soundness.aggregate2_all_pairs_admitted
+#print axioms Rvm.Soundness.aggregate2_worst_pair
+#print axioms Rvm.Soundness.single_chain_bridge_refused_k2
+#print axioms Rvm.Soundness.single_chain_bridge_fits_k2
+#print axioms Rvm.Soundness.admitted2_split
+#print axioms Rvm.Soundness.aggregate4_all_quads_admitted
+#print axioms Rvm.Soundness.aggregate4_worst_quad
+#print axioms Rvm.Soundness.single_chain_bridge_refused_k4
+#print axioms Rvm.Soundness.weak_first_proofs_refused_k4
+#print axioms Rvm.Soundness.leanpcs_end_to_end_refused_k4
+#print axioms Rvm.Soundness.leanpcs_client_refused_k4

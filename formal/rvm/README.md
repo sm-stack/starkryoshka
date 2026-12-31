@@ -1,9 +1,10 @@
 # RVM proofs
 
 This package proves the field, digit, restart and commitment arguments behind
-the two flat aggregates, `Aggregate` (two children) and `Aggregate4` (four). It
-uses Lean 4.36.0 without Lake dependencies, and its sources import nothing
-outside this package. Run `lake build` and `lake env lean Audit.lean` here.
+the two flat aggregates, `Aggregate` (two children) and `Aggregate4` (four), and
+the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies,
+and its sources import nothing outside this package. Run `lake build` and
+`lake env lean Audit.lean` here.
 
 ## Export
 
@@ -14,9 +15,16 @@ cargo test --locked --release -p starkryoshka-rvm --lib \
   --features prover,test-vectors -- aggregate::tests::lean_export_in_sync
 ```
 
-The test fails if any byte of `Rvm/Compiled` differs. After an intentional
-change, set `UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun
-both Lean commands.
+and
+
+```sh
+python3 -m pytest -q soundcalc/tests/test_aggregate.py
+```
+
+The first compares `Machines`, `Commit` and `Drift` in `Rvm/Compiled`, the second
+`Budget`. They fail if any byte differs. After an intentional change, set
+`UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun both Lean
+commands.
 
 - `Compiled/Machines` reads the pinned constants `Aggregate::KEY` and
   `Aggregate4::KEY`: layout, restarts, identifier, tag and program, with the
@@ -37,6 +45,12 @@ both Lean commands.
 - `Compiled/Drift` has values that the constraints of both relations take at one
   arbitrary row and point: each of the 47 digit equations, the capacity
   equation, `hash_end` and all 24 selectors.
+- `Compiled/Budget` has the exact fractions of `soundcalc`: the frozen tail, the
+  schedules of an aggregate, the bridge of a single chain, and the first proof and
+  client errors of all 15 and 17 admitted profiles and of the refused ones. The
+  same tests compare the tail and the single-chain bridge with the
+  [pins](../../tarn/l1-verifier/soundness/BeepVmless/Pins.lean) of the L1 package,
+  and the relations of `soundcalc` with `Compiled/Machines`.
 
 ## What is proved
 
@@ -81,6 +95,31 @@ both Lean commands.
   and the selectors take exactly the values of `Compiled/Drift`. The kernel
   evaluates them, so a formula, column or selector index that changes on one
   side only fails the build.
+- `Rat`: exact nonnegative rationals with their order. `batch_le` is the union
+  bound over `K` children: if `K` equal children fit for every cost in a set, then
+  any `K` children with costs in the set fit, in every combination and order.
+  `lt_batch` is the same statement for batches above the limit.
+- `Soundness`: the admission of `soundcalc/soundcalc_wrapper/aggregate.py`.
+  - `aggregate2_layer_exact` and `aggregate4_layer_exact`: the zerocheck, LogUp
+    and work terms, computed from the layouts in `Compiled/Machines` and added to
+    the pinned commitment error, equal `aggregate_layer` of `soundcalc` exactly.
+    Both layers have at least 131 bits and fit the machine.
+  - `aggregate2_all_pairs_admitted` and `aggregate4_all_quads_admitted`: for all
+    225 ordered pairs and all 83,521 ordered batches of four admitted profiles,
+    every layer below L1 has at least 131 bits and twice the sum is at most
+    `2^-128`. The kernel checks one batch of equal children for each profile.
+  - `aggregate2_worst_pair` and `aggregate4_worst_quad`: the largest sums, which
+    round to 129.004265 and 129.004061 bits.
+  - `single_chain_bridge_refused_k4`: no four admitted profiles fit above
+    `BRIDGE_N22` bridges, and one such bridge refuses the worst batch.
+    `single_chain_bridge_refused_k2`: one such bridge refuses the worst pair, and
+    two refuse every pair of twelve profiles. By `single_chain_bridge_fits_k2`,
+    pairs of the other three, leanVM, ZisK and leanPCS Rate16, still fit.
+  - `weak_first_proofs_refused_k4`: any four of the twelve profiles that need more
+    work do not fit without it.
+  - `leanpcs_end_to_end_refused_k4` and `leanpcs_client_refused_k4`: four leanPCS
+    children with their clients do not fit, whatever their first proofs are. One of
+    them does not fit next to three of the worst admitted children.
 
 The compression is an arbitrary function from eight cells to four lanes. It has
 collisions, so no theorem assumes that it is injective.
@@ -105,7 +144,15 @@ collisions, so no theorem assumes that it is injective.
 - **The recursive verifier.** The WHIR and sumcheck verifier circuit that
   checks each child is not modelled. These theorems do not say that a child
   proof is valid.
-- **Soundness error.** The rational budget of `soundcalc` is Phase 2.
+- **Errors of the other layers.** `Compiled/Budget` has inputs. That the WHIR
+  analysis of each schedule, the frozen tail, the first proofs and the clients have
+  these errors is computed by `soundcalc` and not proved here. The commitment part
+  of the aggregate layer is such an input too. The constraint count, degree and
+  LogUp terms of the relation are constants, which `soundcalc` compares with the
+  measurements of the Rust tests.
+- **Reduction.** `Soundness` adds errors. That a false aggregate implies one of
+  the summed events is assumed, as is the scope of each profile. A client error of
+  zero means that the profile covers the wrapper alone.
 
 ## Audit
 
@@ -115,10 +162,10 @@ elaborated environment, so it also checks cached builds. It rejects
 - any axiom besides `propext` and `Quot.sound`, for every constant with its
   private helpers. `Classical.choice` is also allowed in `Field`, `Digits`,
   `Layout`, `Restart` and `Aggregate`, because the certificates of core's
-  `grobner` depend on it. `Commitment`, `Circuit`, `Drift` and `Compiled` are
-  constructive.
+  `grobner` depend on it. `Commitment`, `Circuit`, `Drift`, `Rat`, `Soundness` and
+  `Compiled` are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
-  `implemented_by`, `extern`, kernel bypasses, notations, macros and
+  `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw strings, which its scanner does not
   parse.
 - any import from outside the package besides the implicit `Init`, in the text

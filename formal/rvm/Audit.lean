@@ -10,8 +10,8 @@ namespace Audit
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
 certificates of core's `grobner` depend on it. The commitment with its
-extractors, the circuit semantics, the exported data and its comparison with
-the models are constructive. -/
+extractors, the circuit semantics, the error budget, the exported data and its
+comparison with the models are constructive. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
@@ -19,8 +19,9 @@ structure Policy where
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
     some { root := true }
-  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Commit,
-      `Rvm.Compiled.Drift].contains m then
+  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
+      `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Drift,
+      `Rvm.Compiled.Budget].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate].contains m then
     some { classical := true }
@@ -53,8 +54,9 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   return none
 
 /-- Blank out nested block comments, line comments and character literals,
-keeping string literals so that comment markers inside them are not misread. A
-quote after an identifier character is part of the identifier. -/
+keeping string literals and escaped identifiers `«…»` so that comment markers
+inside them are not misread. A quote after an identifier character is part of the
+identifier. -/
 partial def strip : List Char → Nat → Bool → List Char → List Char
   | [], _, _, acc => acc.reverse
   | '/' :: '-' :: rest, d, false, acc => strip rest (d + 1) false (' ' :: ' ' :: acc)
@@ -72,15 +74,21 @@ partial def strip : List Char → Nat → Bool → List Char → List Char
       if acc.head?.any isIdRest then strip rest 0 false ('\'' :: acc)
       else strip rest' 0 false (' ' :: acc)
     | none => strip rest 0 false ('\'' :: acc)
+  | '«' :: rest, 0, false, acc =>
+    let (name, rest) := rest.span (· != '»')
+    strip rest 0 false (name.reverse ++ '«' :: acc)
   | '"' :: rest, 0, quoted, acc => strip rest 0 (!quoted) ('"' :: acc)
   | c :: rest, d, quoted, acc => strip rest d quoted (c :: acc)
 
-/-- The scanner must not lose track of strings, or a comment marker in one could
-hide the code after it. -/
+/-- The scanner must not lose track of strings or escaped identifiers, or a comment
+marker in one could hide the code after it. -/
 def stripTests : List (String × String) :=
   [("'\"' sorry -- x", "  sorry "), ("'\\\"' sorry", "  sorry"), ("'\\'' \"--\" a", "  \"--\" a"),
     ("'\\\\' b", "  b"), ("'\\x22' b", "  b"), ("⟨'\"', c⟩", "⟨ , c⟩"), ("h' '\"' d", "h'   d"),
-    ("f'' x' y", "f'' x' y"), ("\"'\" -- e", "\"'\" "), ("/- '\"' -/ g", "          g")]
+    ("f'' x' y", "f'' x' y"), ("\"'\" -- e", "\"'\" "), ("/- '\"' -/ g", "          g"),
+    ("«--» set_option a", "«--» set_option a"), ("«/-» sorry", "«/-» sorry"),
+    ("a.«-/ \"».b sorry -- c", "a.«-/ \"».b sorry "), ("'«' sorry -- »", "  sorry "),
+    ("\"«\" -- »", "\"«\" "), ("/- « -/ g", "        g")]
 
 def identChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '\''
 
@@ -102,6 +110,8 @@ def banned : List (String × Bool) :=
     ("notation", true), ("simproc", true), ("dsimproc", true), ("run_cmd", false),
     ("run_elab", false), ("run_meta", false), ("run_tac", false), ("#eval", false),
     ("initialize", false), ("builtin_initialize", false),
+    -- `«debug».skipKernelTC` sets the same option as the name above.
+    ("set_option", false),
     -- Raw strings, which `strip` does not parse.
     ("r\"", true), ("r#", true)]
 
