@@ -1,6 +1,9 @@
 //! JSON over HTTP for a [`WrapService`]. There is no authentication or TLS:
 //! listen on loopback or behind a proxy that provides both.
-use crate::wrap::{WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapService};
+use crate::{
+    threads::together,
+    wrap::{WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapService},
+};
 use serde_json::{Map, Value, json, value::RawValue};
 use std::{
     collections::BTreeMap,
@@ -8,16 +11,13 @@ use std::{
     io,
     net::{TcpListener, TcpStream},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-    },
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     thread,
     time::Duration,
 };
 
 mod http;
-use http::{Failure, Head, Socket, failure};
+use http::{Failure, Head, Socket, TIMEOUT, failure};
 
 /// Connections served beyond the admitted wraps, so that health checks and
 /// rejections stay prompt while every wrap is busy.
@@ -26,7 +26,7 @@ const SPARE: usize = 4;
 pub const MAX_INFLIGHT: usize = 256;
 
 /// The prover behind the server.
-pub trait Backend: Send + Sync + 'static {
+pub trait Backend: Sync {
     fn wrap(&self, request: &WrapRequest) -> Result<WrapResponse, WrapError>;
     fn lanes(&self) -> usize;
     fn cached_vks(&self) -> usize;
@@ -53,6 +53,8 @@ pub struct Server<B> {
     max_inflight: usize,
     inflight: AtomicUsize,
     completed: AtomicU64,
+    // Set by the first panic in the prover, which may have lost a lane.
+    degraded: AtomicBool,
 }
 
 /// One admitted wrap, running or waiting for a lane.
@@ -72,24 +74,18 @@ impl<B: Backend> Server<B> {
             max_inflight: max_inflight.clamp(1, MAX_INFLIGHT),
             inflight: AtomicUsize::new(0),
             completed: AtomicU64::new(0),
+            degraded: AtomicBool::new(false),
         }
     }
 
-    /// Serve until the process exits. Returns only if a worker cannot start.
-    pub fn run(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
-        let listener = Arc::new(listener);
-        let mut workers = Vec::new();
-        for i in 0..self.max_inflight + SPARE {
-            let (server, listener) = (self.clone(), listener.clone());
-            let worker = thread::Builder::new()
-                .name(format!("http-{i}"))
-                .stack_size(1 << 20);
-            workers.push(worker.spawn(move || server.accept(&listener))?);
-        }
-        for worker in workers {
-            let _ = worker.join();
-        }
-        Ok(())
+    /// Serve until the process exits. Returns only if a worker cannot start,
+    /// after stopping the others and before any connection is accepted.
+    pub fn run(&self, listener: &TcpListener) -> io::Result<()> {
+        let worker = |i| {
+            let name = format!("http-{i}");
+            Ok(thread::Builder::new().name(name).stack_size(1 << 20))
+        };
+        together(self.max_inflight + SPARE, worker, |_| self.accept(listener)).map(drop)
     }
 
     fn accept(&self, listener: &TcpListener) {
@@ -112,9 +108,9 @@ impl<B: Backend> Server<B> {
         let mut socket = Socket::new(stream);
         let result = self.route(&mut socket);
         if let Err(e) = &result
-            && e.status >= 500
+            && e.status == 500
         {
-            eprintln!("{} {}", e.status, e.message);
+            eprintln!("500 {}", e.body);
         }
         // The client may already be gone.
         let _ = socket.respond(result);
@@ -129,35 +125,50 @@ impl<B: Backend> Server<B> {
         };
         if head.method != allow {
             return Err(Failure {
-                allow: Some(allow),
+                header: Some(("Allow", allow)),
                 ..failure(405, format!("use {allow}"))
             });
         }
         if head.path == "/health" {
-            return Ok(self.health());
+            return self.health();
         }
+        // Refuse before asking for the body. `wrap` admits atomically.
+        if self.inflight.load(Relaxed) >= self.max_inflight {
+            return Err(busy());
+        }
+        socket.restart(TIMEOUT);
         let body = head.body(socket, start, self.max_body_bytes)?;
         let request = parse(&body).map_err(|e| failure(400, e))?;
         drop(body);
         self.wrap(&request)
     }
 
-    fn health(&self) -> Value {
-        json!({
-            "status": "ok",
+    fn health(&self) -> Result<Value, Failure> {
+        let degraded = self.degraded.load(Relaxed);
+        let body = json!({
+            "status": if degraded { "degraded" } else { "ok" },
+            "degraded": degraded,
             "cuda": cfg!(feature = "cuda"),
             "lanes": self.backend.lanes(),
             "cached_vks": self.backend.cached_vks(),
             "max_cached_vks": self.backend.max_cached_vks(),
             "inflight": self.inflight.load(Relaxed),
             "completed": self.completed.load(Relaxed),
-        })
+        });
+        if degraded {
+            return Err(Failure {
+                status: 503,
+                body,
+                header: None,
+            });
+        }
+        Ok(body)
     }
 
     fn wrap(&self, request: &WrapRequest) -> Result<Value, Failure> {
         let admit = |n| (n < self.max_inflight).then_some(n + 1);
         if self.inflight.try_update(Relaxed, Relaxed, admit).is_err() {
-            return Err(failure(503, "all wrap slots are busy, retry later"));
+            return Err(busy());
         }
         let _admission = Admission(&self.inflight);
         // The verifier records into thread-local state, which a panic would
@@ -180,9 +191,19 @@ impl<B: Backend> Server<B> {
             }
             Ok(Ok(Err(WrapError::Invalid(e)))) => Err(failure(422, e)),
             Ok(Ok(Err(WrapError::Internal(e)))) => Err(failure(500, e)),
-            Ok(Err(_)) => Err(failure(500, "prover panicked")),
+            Ok(Err(_)) => {
+                self.degraded.store(true, Relaxed);
+                Err(failure(500, "prover panicked"))
+            }
             Err(e) => Err(failure(503, format!("could not start the wrap: {e}"))),
         }
+    }
+}
+
+fn busy() -> Failure {
+    Failure {
+        header: Some(("Retry-After", "1")),
+        ..failure(503, "all wrap slots are busy, retry later")
     }
 }
 
@@ -260,8 +281,12 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::SocketAddr,
-        sync::{Condvar, Mutex},
+        sync::{Arc, Condvar, Mutex},
+        time::Instant,
     };
+
+    /// Bounds every wait, so that a failed assertion cannot hang the tests.
+    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Acts on the first public word instead of proving.
     #[derive(Default)]
@@ -278,7 +303,8 @@ mod tests {
                 3 => panic!("prover bug"),
                 _ => {
                     let released = self.released.lock().unwrap();
-                    drop(self.changed.wait_while(released, |r| !*r).unwrap());
+                    let wait = self.changed.wait_timeout_while(released, PATIENCE, |r| !*r);
+                    assert!(!wait.unwrap().1.timed_out());
                 }
             }
             Ok(WrapResponse {
@@ -309,11 +335,12 @@ mod tests {
         let server = Server::new(stub.clone(), max_body_bytes, max_inflight);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        thread::spawn(move || Arc::new(server).run(listener));
+        thread::spawn(move || server.run(&listener));
         (address, stub)
     }
     fn send(address: SocketAddr, raw: &[u8]) -> (u16, String, Value) {
         let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.write_all(raw).unwrap();
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
@@ -344,7 +371,7 @@ mod tests {
     fn routes_and_errors_over_a_socket() {
         let (address, _) = start(1000, 2);
         let (status, _, health) = get(address, "GET /health");
-        let expected = json!({"status": "ok", "cuda": cfg!(feature = "cuda"), "lanes": 2,
+        let expected = json!({"status": "ok", "degraded": false, "cuda": cfg!(feature = "cuda"), "lanes": 2,
             "cached_vks": 3, "max_cached_vks": 5, "inflight": 0, "completed": 0});
         assert_eq!((status, health), (200, expected));
 
@@ -378,28 +405,44 @@ mod tests {
             assert_eq!(post(address, &body(3)).0, 500);
         }
         assert_eq!(post(address, &body(0)).0, 200);
-        let health = get(address, "GET /health").2;
-        assert_eq!(
-            (&health["completed"], &health["inflight"]),
-            (&json!(2), &json!(0))
-        );
+        // Monitoring still learns that the prover may be damaged.
+        let (status, _, health) = get(address, "GET /health");
+        let expected = json!({"status": "degraded", "degraded": true,
+            "cuda": cfg!(feature = "cuda"), "lanes": 2, "cached_vks": 3,
+            "max_cached_vks": 5, "inflight": 0, "completed": 2});
+        assert_eq!((status, health), (503, expected));
+    }
+
+    /// Lets blocked wraps finish, also when an assertion fails.
+    struct Release<'a>(&'a Stub);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            *self.0.released.lock().unwrap() = true;
+            self.0.changed.notify_all();
+        }
     }
 
     #[test]
     fn a_full_server_rejects_wraps_but_stays_healthy() {
         let (address, stub) = start(1000, 2);
         thread::scope(|scope| {
+            let release = Release(&stub);
             let busy: Vec<_> = (0..2)
                 .map(|_| scope.spawn(|| post(address, &body(9)).0))
                 .collect();
+            let start = Instant::now();
             while get(address, "GET /health").2["inflight"] != 2 {
+                assert!(start.elapsed() < PATIENCE, "wraps were not admitted");
                 thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(post(address, &body(0)).0, 503);
-            // Malformed requests need no slot.
-            assert_eq!(post(address, "[]").0, 400);
-            *stub.released.lock().unwrap() = true;
-            stub.changed.notify_all();
+            // Refused from the head alone, without asking for the body.
+            let head = b"POST /wrap HTTP/1.1\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n";
+            let (status, head, _) = send(address, head);
+            assert_eq!(status, 503);
+            assert!(head.contains("\r\nRetry-After: 1"));
+            assert_eq!(get(address, "GET /health").0, 200);
+            drop(release);
             for request in busy {
                 assert_eq!(request.join().unwrap(), 200);
             }

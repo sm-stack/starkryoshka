@@ -194,7 +194,7 @@ That is much slower and needs several GiB of RAM per wrap.
 |---|---|---|
 | `--bind` | `127.0.0.1:8080` | Listen address |
 | `--lanes` | 2, or 1 on CPU | Wraps proved at once, at most 8 |
-| `--max-cached-vks` | 32 | Verifying keys kept ready, see below |
+| `--max-cached-vks` | 32, or 4 on CPU | Verifying keys kept ready, see below |
 | `--max-body-bytes` | 16777216 | Largest request body |
 | `--max-inflight` | 2 × lanes | Wraps running or waiting for a lane, at most 256 |
 
@@ -217,12 +217,16 @@ not round them to doubles. The reply holds `zkvm_id`, `program_vkey`,
 says nothing about which circuit was proved. Contracts must accept only
 registered keys.
 
-`GET /health` replies with `status`, `cuda`, `lanes`, `cached_vks`,
-`max_cached_vks`, `inflight` and `completed`. It answers while wraps run.
+`GET /health` replies with `status`, `degraded`, `cuda`, `lanes`,
+`cached_vks`, `max_cached_vks`, `inflight` and `completed`. It answers while
+wraps run. After a panic in the prover it replies 503 with status `degraded`
+until the process restarts. Wraps are still attempted.
 
 Errors are `{"error": "..."}` with status 400 (malformed HTTP, JSON or hex),
-404, 405, 408 (no complete request within 30 s), 413, 422 (rejected key,
-public words or proof), 500 (prover failure) or 503 (all wrap slots busy).
+404, 405, 408 (no complete head within 5 s or body within another 30 s), 413,
+422 (rejected key, public words or proof), 500 (prover failure) or 503 (all
+wrap slots busy, with `Retry-After`). A busy server replies before it reads
+the body.
 
 The first wrap of a key commits its fixed wiring and builds the bridge and
 shrink keys. Later wraps reuse them and report `cached_fixed: true`. They still
@@ -232,7 +236,7 @@ hashes and two rates are separate programs.
 
 A cached key holds about 3 GiB of device memory, and one n25 proof needs
 another 13 GiB. The server therefore lowers `--max-cached-vks` to what fits at
-startup, an estimated four or five on a 32 GB card, and reports the result in
+startup, four on an RTX 5090 with two lanes, and reports the result in
 `/health`. Beyond that it evicts the least recently used key that no wrap is
 using. If all are in use, a wrap with a new key waits. Cached keys and running
 stages share one memory budget, so more cached keys leave less room for

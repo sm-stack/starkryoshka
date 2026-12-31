@@ -1,4 +1,6 @@
 //! Shared by path with the wrap test in `prover/prover-cuda`.
+extern crate std;
+
 type SdkExample = (
     starkryoshka_sdk::Blueprint,
     starkryoshka_sdk::Inputs,

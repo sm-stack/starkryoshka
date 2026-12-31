@@ -217,12 +217,12 @@ mod tests {
             (0, 5),
             (0, 17),
             (0, 64),
-            (0, u64::MAX),
+            (0, u64::from(u32::MAX)),
             (1, 65),
             (2, 32 * 64 + 1),
             (3, 15),
             (3, 27),
-            (3, u64::MAX),
+            (3, u64::from(u32::MAX)),
         ] {
             let mut bad = bytes.clone();
             let at = shape + 8 * field;
@@ -259,10 +259,10 @@ mod tests {
             (stream, 47),
             (stream, 24),
             (stream, 72),
-            (stream, u64::MAX),
+            (stream, u64::from(u32::MAX)),
             (opening, 4),
             (opening, 6),
-            (opening, u64::MAX),
+            (opening, u64::from(u32::MAX)),
         ] {
             let mut bad = bytes.clone();
             bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
@@ -272,6 +272,10 @@ mod tests {
                 "length {value} at {at}"
             );
         }
+        // The error depends on the width of usize.
+        let mut bad = bytes.clone();
+        bad[stream..stream + 8].fill(0xff);
+        assert!(Decoded::from_bytes(&bad).is_err());
         let mut bad = bytes;
         bad[16..48].fill(0xff);
         assert_eq!(

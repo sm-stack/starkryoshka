@@ -17,6 +17,7 @@ jobs:
           cargo check --locked --no-default-features -p starkryoshka-sdk
           cargo check --locked --no-default-features -p starkryoshka-gkr-keccak
           cargo check --locked --no-default-features -p starkryoshka-rvm
+          cargo check --locked --no-default-features --tests -p starkryoshka-l1-verifier
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -38,6 +39,16 @@ jobs:
             -p starkryoshka-leanvm-verifier
           cargo test --locked --release -j 1 --lib --manifest-path prover/prover-isa/Cargo.toml \
             --target-dir target
+
+  # The CUDA package has its own workspace. This needs no toolkit or GPU.
+  cuda-host:
+    runs-on: ubuntu-latest
+    env:
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check both feature sets and test the wrap server on the host
+        run: make -j 1 cuda-check
 
   rust-e2e:
     runs-on: ubuntu-latest
@@ -61,7 +72,7 @@ jobs:
       - name: Exercise the SDK suites and examples
         if: matrix.suite == 'sdk'
         run: |
-          cargo test --locked --release -j 1 -p starkryoshka-sdk --test suites --test public_hash
+          cargo test --locked --release -j 1 -p starkryoshka-sdk --test suites --test public_hash --test encoding
           for example in merkle_membership pq_signature_verify shielded_transfer; do
             cargo run --locked --release -j 1 -p starkryoshka-sdk --example "$example"
           done

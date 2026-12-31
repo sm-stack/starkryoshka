@@ -7,23 +7,26 @@ use std::{
 };
 
 const MAX_HEAD: usize = 16 << 10;
-/// For a whole request or response, however slowly its bytes arrive.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// For the whole head, however slowly its bytes arrive. Idle connections
+/// would otherwise keep workers from others.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// For a whole request body, and again for a whole response.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(1);
 
-/// An error response.
-#[derive(Debug, PartialEq, Eq)]
+/// A response other than 200.
+#[derive(Debug, PartialEq)]
 pub(super) struct Failure {
     pub status: u16,
-    pub message: String,
-    /// The supported method, for 405.
-    pub allow: Option<&'static str>,
+    pub body: Value,
+    /// One additional header.
+    pub header: Option<(&'static str, &'static str)>,
 }
 pub(super) fn failure(status: u16, message: impl Into<String>) -> Failure {
     Failure {
         status,
-        message: message.into(),
-        allow: None,
+        body: serde_json::json!({"error": message.into()}),
+        header: None,
     }
 }
 impl From<io::Error> for Failure {
@@ -44,8 +47,11 @@ impl Socket {
     pub fn new(stream: TcpStream) -> Self {
         Self {
             stream,
-            deadline: Instant::now() + TIMEOUT,
+            deadline: Instant::now() + HEAD_TIMEOUT,
         }
+    }
+    pub fn restart(&mut self, timeout: Duration) {
+        self.deadline = Instant::now() + timeout;
     }
     fn remaining(&self) -> io::Result<Option<Duration>> {
         let left = self.deadline.saturating_duration_since(Instant::now());
@@ -55,10 +61,10 @@ impl Socket {
         Ok(Some(left))
     }
     pub fn respond(mut self, result: Result<Value, Failure>) -> io::Result<()> {
-        self.deadline = Instant::now() + TIMEOUT;
-        let (status, allow, body) = match result {
+        self.restart(TIMEOUT);
+        let (status, header, body) = match result {
             Ok(body) => (200, None, body),
-            Err(e) => (e.status, e.allow, serde_json::json!({"error": e.message})),
+            Err(e) => (e.status, e.header, e.body),
         };
         let reason = match status {
             200 => "OK",
@@ -72,17 +78,17 @@ impl Socket {
             _ => "Internal Server Error",
         };
         let body = body.to_string();
-        let allow = allow.map_or_else(String::new, |m| format!("Allow: {m}\r\n"));
+        let header = header.map_or_else(String::new, |(k, v)| format!("{k}: {v}\r\n"));
         let head = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n{allow}\r\n",
+             Content-Length: {}\r\nConnection: close\r\n{header}\r\n",
             body.len()
         );
         self.write_all(&[head.as_bytes(), body.as_bytes()].concat())?;
         // Closing with unread input would reset the connection and could
         // discard the response, for example after 413.
         self.stream.shutdown(Shutdown::Write)?;
-        self.deadline = Instant::now() + LINGER;
+        self.restart(LINGER);
         while self.read(&mut [0; 4096])? != 0 {}
         Ok(())
     }
@@ -260,6 +266,24 @@ mod tests {
             // Nothing to wait for when the body came with the head.
             assert_eq!(input.1.is_empty(), whole);
         }
+    }
+
+    #[test]
+    fn the_head_has_its_own_deadline() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let mut socket = Socket::new(listener.accept()?.0);
+        let left = socket.remaining()?.unwrap();
+        assert!(left <= HEAD_TIMEOUT && HEAD_TIMEOUT < TIMEOUT);
+        client.write_all(b"GET / HTTP/1.1\r\n")?;
+        // Bytes that arrive do not extend the deadline.
+        socket.restart(Duration::from_millis(20));
+        assert_eq!(Head::read(&mut socket).unwrap_err().status, 408);
+        assert!(socket.remaining().is_err());
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n")?;
+        socket.restart(TIMEOUT);
+        assert!(Head::read(&mut socket).is_ok());
+        Ok(())
     }
 
     #[test]

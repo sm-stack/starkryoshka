@@ -1,12 +1,12 @@
 //! Persistent wrap server. See the README for the endpoints.
 use starkryoshka_prover_cuda::{
     server::{MAX_INFLIGHT, Server},
-    wrap::{MAX_LANES, WrapService},
+    wrap::{DEFAULT_CACHED_VKS, MAX_LANES, WrapService},
 };
-use std::{net::TcpListener, process::ExitCode, sync::Arc};
+use std::{net::TcpListener, process::ExitCode};
 
 const USAGE: &str = "usage: prover-server [--bind 127.0.0.1:8080] [--lanes 1..8] \
-[--max-cached-vks 32] [--max-body-bytes 16777216] [--max-inflight 1..256]";
+[--max-cached-vks N] [--max-body-bytes 16777216] [--max-inflight 1..256]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
@@ -21,7 +21,7 @@ impl Options {
         let mut options = Self {
             bind: "127.0.0.1:8080".into(),
             lanes: if cfg!(feature = "cuda") { 2 } else { 1 },
-            max_cached_vks: 32,
+            max_cached_vks: DEFAULT_CACHED_VKS,
             max_body_bytes: 16 << 20,
             max_inflight: 0,
         };
@@ -67,7 +67,7 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         options.max_inflight
     );
     let server = Server::new(service, options.max_body_bytes, options.max_inflight);
-    Ok(Arc::new(server).run(listener)?)
+    Ok(server.run(&listener)?)
 }
 
 fn main() -> ExitCode {
@@ -99,7 +99,10 @@ fn options_have_defaults_and_bounds() {
     assert_eq!(defaults.bind, "127.0.0.1:8080");
     assert_eq!(defaults.lanes, if cfg!(feature = "cuda") { 2 } else { 1 });
     assert_eq!(defaults.max_inflight, 2 * defaults.lanes);
-    assert_eq!(defaults.max_cached_vks, 32);
+    assert_eq!(
+        defaults.max_cached_vks,
+        if cfg!(feature = "cuda") { 32 } else { 4 }
+    );
     assert_eq!(defaults.max_body_bytes, 16 << 20);
     let all =
         parse("--bind [::1]:0 --max-inflight 3 --lanes 8 --max-cached-vks 4 --max-body-bytes 1000");

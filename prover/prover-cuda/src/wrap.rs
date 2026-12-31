@@ -27,6 +27,9 @@ pub use starkryoshka_rvm::leanpcs::RateProfile as WrapProfile;
 
 /// Most wraps that can share the prover's worker pool.
 pub const MAX_LANES: usize = 8;
+/// Default number of cached keys. A device lowers it to its memory. On the
+/// CPU each key keeps a 256 MiB table in RAM and its tree in a scratch file.
+pub const DEFAULT_CACHED_VKS: usize = if cfg!(feature = "cuda") { 32 } else { 4 };
 
 /// One indexed proof under its encoded verifying key.
 #[derive(Clone, Debug)]

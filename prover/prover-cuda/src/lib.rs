@@ -66,6 +66,7 @@ pub mod lane;
 pub mod metrics;
 pub mod server;
 pub mod stages;
+pub mod threads;
 pub mod wrap;
 
 #[cfg(test)]
