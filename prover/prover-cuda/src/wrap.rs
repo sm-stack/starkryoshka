@@ -1,5 +1,5 @@
-//! Wrap indexed proofs of any `Blueprint` into L1 proofs, alone or two in one
-//! aggregate. With the `cuda` feature the stages run on the installed device,
+//! Wrap indexed proofs of any `Blueprint` into L1 proofs, alone or two or four
+//! in one aggregate. With the `cuda` feature the stages run on the installed device,
 //! otherwise on the CPU.
 use crate::{
     budget::{Budget, Permit},
@@ -13,11 +13,11 @@ use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_gkr_keccak::{BlueprintVk, SuccinctProof};
 use starkryoshka_leanpcs::Poseidon2;
 use starkryoshka_rvm::{
-    aggregate::{AGGREGATE_VKEY_V1, ARITY, Aggregate, AggregateLeaf},
+    aggregate::{AGGREGATE_VKEY_V1, Aggregate, Aggregate4, AggregateLeaf},
     gkr_keccak::{BlueprintExecution, GkrKeccakMembership},
     proof::{
         RvmError,
-        late::{self, Prover},
+        late::{self, MoreWork, Prover},
     },
     registry::chain_vkey,
 };
@@ -102,10 +102,61 @@ pub enum AggregateChild {
     Normalized(NormalizedProof),
 }
 
-/// Statements to join in this order. An aggregate always has two.
+/// Two or four children in their order. No other number has an aggregate.
+#[derive(Clone, Copy, Debug)]
+pub enum AggregateChildren<T = AggregateChild> {
+    /// For [`Aggregate`].
+    Two([T; 2]),
+    /// For [`Aggregate4`].
+    Four([T; 4]),
+}
+impl<T> AggregateChildren<T> {
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Two(children) => children,
+            Self::Four(children) => children,
+        }
+    }
+    pub fn each_ref(&self) -> AggregateChildren<&T> {
+        match self {
+            Self::Two(children) => AggregateChildren::Two(children.each_ref()),
+            Self::Four(children) => AggregateChildren::Four(children.each_ref()),
+        }
+    }
+    /// Apply `f` to every index and child in order, up to the first error.
+    pub fn try_map<U, E>(
+        self,
+        mut f: impl FnMut(usize, T) -> Result<U, E>,
+    ) -> Result<AggregateChildren<U>, E> {
+        Ok(match self {
+            Self::Two([a, b]) => AggregateChildren::Two([f(0, a)?, f(1, b)?]),
+            Self::Four([a, b, c, d]) => {
+                AggregateChildren::Four([f(0, a)?, f(1, b)?, f(2, c)?, f(3, d)?])
+            }
+        })
+    }
+}
+impl<T> From<[T; 2]> for AggregateChildren<T> {
+    fn from(children: [T; 2]) -> Self {
+        Self::Two(children)
+    }
+}
+impl<T> From<[T; 4]> for AggregateChildren<T> {
+    fn from(children: [T; 4]) -> Self {
+        Self::Four(children)
+    }
+}
+
+/// Statements to join in this order.
+///
+/// The service gives every client proof the work that its batch requires. It
+/// cannot tell how much a [`NormalizedProof`] has. In a batch of four, a
+/// normalized child whose first proof [`Aggregate4::admits`] refuses is joined
+/// as well and leaves the batch below 129 bits. Consumers have to refuse its
+/// leaf key.
 #[derive(Clone, Debug)]
 pub struct AggregateRequest {
-    pub children: [AggregateChild; ARITY],
+    pub children: AggregateChildren,
 }
 
 /// What an aggregate says about one child, and how the child was made.
@@ -113,7 +164,8 @@ pub struct AggregateRequest {
 pub struct AggregatedLeaf {
     pub leaf: AggregateLeaf,
     /// Last program of its chain. Consumers accept only programs that verify a
-    /// bridge under `AGG_BRIDGE_N22`.
+    /// bridge under `AGG_BRIDGE_N22`. It does not show the work of the first
+    /// proof, which a batch of four needs as well.
     pub program: [u8; 32],
     /// Present for a child that this request wrapped.
     pub wrapped: Option<WrappedLeaf>,
@@ -124,7 +176,9 @@ pub struct AggregatedLeaf {
     pub stage_ms: Vec<(&'static str, f64)>,
 }
 
-/// The chain of a child, which is not the chain of its own L1 proof.
+/// The chain of a child, which is not the chain of its own L1 proof. It also
+/// depends on the size of the batch: below an [`Aggregate4`] the first proof
+/// has more work, and with it another key and other programs.
 #[derive(Clone, Debug)]
 pub struct WrappedLeaf {
     pub inner_vkey: [u8; 32],
@@ -134,10 +188,11 @@ pub struct WrappedLeaf {
     pub cached_fixed: bool,
 }
 
-/// A verified L1 proof of two statements.
+/// A verified L1 proof of two or four statements.
 ///
-/// It shows that both have a proof, and not that a consumer should accept their
-/// programs. Consumers check each `chain_vkey` against their own allowlist.
+/// It shows that all have a proof, and not that a consumer should accept their
+/// programs. Consumers check each `chain_vkey` against their own allowlist, and
+/// keep one list for batches of two and another one for batches of four.
 #[derive(Clone, Debug)]
 pub struct AggregateResponse {
     pub zkvm_id: ZkVmId,
@@ -145,18 +200,20 @@ pub struct AggregateResponse {
     pub program_vkey: [u8; 32],
     /// The key of every aggregate. Registries store this one.
     pub inner_vkey: [u8; 32],
-    /// Programs below the L1 core, the same for every aggregate.
+    /// Programs below the L1 core, the same for every aggregate of this size:
+    /// [`Aggregate::programs`] or [`Aggregate4::programs`].
     pub chain: Vec<[u8; 32]>,
     /// `aggregate_public_hash` of the leaves, in this order.
     pub public_values_hash: [u8; 32],
     pub proof: Vec<u8>,
-    pub leaves: [AggregatedLeaf; ARITY],
+    /// One for each child, in this order.
+    pub leaves: Vec<AggregatedLeaf>,
     /// Wall time of the steps of the aggregate in order:
     ///
     /// - `queue` decodes the request and waits for a lane.
-    /// - `client` verifies both submitted proofs, of either kind.
+    /// - `client` verifies all submitted proofs, of either kind.
     /// - `children` proves the client proofs among them up to n20, one after
-    ///   the other. It is about zero if both are normalized already.
+    ///   the other. It is about zero if all are normalized already.
     /// - `n22`, `n20`, `n19` and `n17` are the proofs of the aggregate itself.
     pub stage_ms: Vec<(&'static str, f64)>,
     pub total_ms: f64,
@@ -191,8 +248,11 @@ struct Program {
     fixed: Fixed,
     /// Machines above the first proof for its own L1 proof.
     keys: OnceLock<Keys>,
-    /// The same as a child of an aggregate.
+    /// The same as a child of an aggregate of two.
     leaf_keys: OnceLock<Keys>,
+    /// The same as a child of an aggregate of four, where the first proof has
+    /// more work. Its key and its bridge differ from those above.
+    leaf4_keys: OnceLock<Keys>,
     // Returned only after the commitment above is gone.
     _memory: Option<Permit<Arc<Budget>>>,
 }
@@ -263,7 +323,6 @@ struct Verified<const LIGHT: bool> {
 /// A first proof with everything that its later stages need.
 struct First<'a> {
     program: &'a Program,
-    air: GkrKeccakMembership,
     public: PublicInputs,
     proof: Vec<u8>,
 }
@@ -364,9 +423,9 @@ impl WrapService {
             .map_err(|e| WrapError::Internal(e.to_string()))
     }
 
-    /// Verify both children, prove those that are not normalized up to n20,
-    /// join them in one L1 proof and verify it. All of this runs on one lane.
-    /// Blocks until a lane is free. Do not call from a prover worker.
+    /// Verify all children, prove those that are not normalized up to n20, join
+    /// them in one L1 proof and verify it. All of this runs on one lane. Blocks
+    /// until a lane is free. Do not call from a prover worker.
     pub fn aggregate(&self, request: &AggregateRequest) -> Result<AggregateResponse, WrapError> {
         let mut clock = Clock::start();
         // As for a single wrap, what can be refused at once takes no lane.
@@ -377,10 +436,11 @@ impl WrapService {
             }),
             AggregateChild::Normalized(proof) => proof.decode().map(Decoded::Normalized),
         })?;
+        let four = matches!(decoded, AggregateChildren::Four(_));
         let guard = self.lanes.acquire();
         let lane = self.lane(&guard);
         clock.lap("queue");
-        // Neither child costs any proving unless both are valid.
+        // No child costs any proving unless all are valid.
         let admitted = try_each(decoded, |child| {
             let mut clock = Clock::start();
             let child = match child {
@@ -408,8 +468,8 @@ impl WrapService {
         let children = try_each(admitted, |(child, mut clock)| {
             clock.resume();
             let (child, wrapped) = match child {
-                Admitted::Rate16(v) => self.normalize(lane, v, &mut clock).map_err(internal)?,
-                Admitted::Rate4(v) => self.normalize(lane, v, &mut clock).map_err(internal)?,
+                Admitted::Rate16(v) => self.child(lane, v, four, &mut clock).map_err(internal)?,
+                Admitted::Rate4(v) => self.child(lane, v, four, &mut clock).map_err(internal)?,
                 Admitted::Normalized(child) => (child, None),
             };
             let leaf = AggregatedLeaf {
@@ -421,18 +481,28 @@ impl WrapService {
             Ok((child, leaf))
         })?;
         clock.lap("children");
-        let [(first, left), (second, right)] = children;
-        // This ends with `vmless::verify` under the returned statement.
-        let (outer, proof) =
-            stages::aggregate(&lane, [&first, &second], false, &mut clock).map_err(internal)?;
+        // Both end with `vmless::verify` under the returned statement.
+        let ((outer, proof), chain) = match children.each_ref() {
+            AggregateChildren::Two(children) => {
+                let children = children.map(|(child, _)| child);
+                let made = stages::aggregate(&lane, children, false, &mut clock);
+                (made.map_err(internal)?, Aggregate::programs())
+            }
+            AggregateChildren::Four(children) => {
+                let children = children.map(|(child, _)| child);
+                let made = stages::aggregate4(&lane, children, false, &mut clock);
+                (made.map_err(internal)?, Aggregate4::programs())
+            }
+        };
+        let leaves = children.as_slice().iter().map(|(_, leaf)| leaf.clone());
         Ok(AggregateResponse {
             zkvm_id: outer.zkvm_id,
             program_vkey: outer.program_vkey,
             inner_vkey: AGGREGATE_VKEY_V1,
-            chain: Aggregate::programs().map(encode).to_vec(),
+            chain: chain.map(encode).to_vec(),
             public_values_hash: outer.public_values_hash,
             proof,
-            leaves: [left, right],
+            leaves: leaves.collect(),
             total_ms: ms(clock.start),
             stage_ms: clock.laps,
         })
@@ -465,15 +535,19 @@ impl WrapService {
     /// Make the first proof and pass it to `then`, which runs while the
     /// registered wiring is in use. Also returns whether it was cached. The
     /// caller holds no other wiring.
+    ///
+    /// `air` is the relation of the execution or its [`MoreWork`]. Both have the
+    /// same tables, and a commitment does not depend on the work. They share one
+    /// cache entry, so a second registration never takes up device memory.
     fn first<const LIGHT: bool, T>(
         &self,
         lane: Lane<'_>,
         verified: Verified<LIGHT>,
+        air: &(impl late::Air + Sync),
         clock: &mut Clock,
         then: impl FnOnce(First<'_>, &mut Clock) -> crate::Result<T>,
     ) -> crate::Result<(T, bool)> {
         let Verified { id, exec } = verified;
-        let air = exec.air();
         let need = need(id.schedule);
         clock.first = id.schedule.name();
         let lease = self.programs.lease(id, need);
@@ -487,7 +561,7 @@ impl WrapService {
             let memory = self.budget.as_ref().map(|b| b.reserve(need.resident));
             // The reservation already covers this commitment.
             let columns = table.table().clone();
-            let commitment = lane.run(0, || late::FixedCommitment::new(&air, columns))??;
+            let commitment = lane.run(0, || late::FixedCommitment::new(air, columns))??;
             Ok(Program {
                 fixed: Fixed {
                     key: exec.key(commitment.commitment()),
@@ -496,6 +570,7 @@ impl WrapService {
                 },
                 keys: OnceLock::new(),
                 leaf_keys: OnceLock::new(),
+                leaf4_keys: OnceLock::new(),
                 _memory: memory,
             })
         })?;
@@ -508,19 +583,18 @@ impl WrapService {
             reuse(table.table(), &mut base.columns[0])?;
         }
         let public = PublicInputs {
-            zkvm_id: late::Air::zkvm_id(&air),
-            program_vkey: key.vk(&air)?,
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(air)?,
             public_values_hash: exec.pvh,
         };
         drop(timer);
         clock.lap("prep");
         let proof = lane.run(need.stage >> 30, || {
-            late::prove_prepared(&air, key, public, &exec, Some(commitment), (base, None))
+            late::prove_prepared(air, key, public, &exec, Some(commitment), (base, None))
         })??;
         drop(exec);
         let first = First {
             program,
-            air,
             public,
             proof,
         };
@@ -534,10 +608,10 @@ impl WrapService {
         mut clock: Clock,
     ) -> crate::Result<WrapResponse> {
         let schedule = verified.id.schedule;
+        let air = verified.exec.air();
         let finish = |first: First<'_>, clock: &mut Clock| {
             let First {
                 program,
-                air,
                 public,
                 proof,
             } = first;
@@ -558,7 +632,7 @@ impl WrapService {
             Ok((outer, public.program_vkey, chain, proof))
         };
         let ((outer, inner_vkey, chain, proof), cached_fixed) =
-            self.first(lane, verified, &mut clock, finish)?;
+            self.first(lane, verified, &air, &mut clock, finish)?;
         Ok(WrapResponse {
             zkvm_id: outer.zkvm_id,
             program_vkey: outer.program_vkey,
@@ -573,29 +647,49 @@ impl WrapService {
         })
     }
 
-    /// Prove a client proof up to a child for an aggregate.
+    /// Prove a client proof up to a child for an aggregate of two or of `four`.
+    /// The latter shares its error budget among more proofs, so the first proof
+    /// needs more work.
+    fn child<const LIGHT: bool>(
+        &self,
+        lane: Lane<'_>,
+        verified: Verified<LIGHT>,
+        four: bool,
+        clock: &mut Clock,
+    ) -> crate::Result<(Normalized, Option<WrappedLeaf>)> {
+        let air = verified.exec.air();
+        if four {
+            let air = stronger(air)?;
+            return self.normalize(lane, verified, &air, |p| &p.leaf4_keys, clock);
+        }
+        self.normalize(lane, verified, &air, |p| &p.leaf_keys, clock)
+    }
+
+    /// Prove a client proof under `air` up to a child. `keys` selects the cell
+    /// for the machines above this relation.
     fn normalize<const LIGHT: bool>(
         &self,
         lane: Lane<'_>,
         verified: Verified<LIGHT>,
+        air: &(impl late::Air + Sync),
+        keys: fn(&Program) -> &OnceLock<Keys>,
         clock: &mut Clock,
     ) -> crate::Result<(Normalized, Option<WrappedLeaf>)> {
         let schedule = verified.id.schedule;
         let finish = |first: First<'_>, clock: &mut Clock| {
             let First {
                 program,
-                air,
                 public,
                 proof,
             } = first;
             let key = program.fixed.key;
             let tail = Tail {
                 lane,
-                keys: &program.leaf_keys,
+                keys: keys(program),
                 verify_intermediate: false,
             };
-            let (keys, child) = tail.normalize(&air, key, public, proof, clock)?;
-            let chain = [key.program(&air)?, keys.bridge.program, keys.shrink.program];
+            let (keys, child) = tail.normalize(air, key, public, proof, clock)?;
+            let chain = [key.program(air)?, keys.bridge.program, keys.shrink.program];
             if chain_vkey(&chain, &public.program_vkey) != child.leaf().chain_vkey
                 || child.public.public_values_hash != public.public_values_hash
             {
@@ -604,7 +698,7 @@ impl WrapService {
             Ok((child, public.program_vkey, chain))
         };
         let ((child, inner_vkey, chain), cached_fixed) =
-            self.first(lane, verified, clock, finish)?;
+            self.first(lane, verified, air, clock, finish)?;
         let wrapped = WrappedLeaf {
             inner_vkey,
             chain: chain.map(encode).to_vec(),
@@ -615,15 +709,18 @@ impl WrapService {
     }
 }
 
-/// Apply `f` to the children in order, up to the first error.
+/// The relation for a first proof below an [`Aggregate4`].
+fn stronger(air: GkrKeccakMembership) -> crate::Result<MoreWork<GkrKeccakMembership>> {
+    let air = MoreWork::new(air).filter(Aggregate4::admits);
+    air.ok_or_else(|| "no first proof of this size suits an aggregate of four".into())
+}
+
+/// Apply `f` to the children in order. An error names the child it comes from.
 fn try_each<T, U>(
-    children: [T; ARITY],
+    children: AggregateChildren<T>,
     mut f: impl FnMut(T) -> Result<U, WrapError>,
-) -> Result<[U; ARITY], WrapError> {
-    let [first, second] = children;
-    let first = f(first).map_err(|e| e.of_child(0))?;
-    let second = f(second).map_err(|e| e.of_child(1))?;
-    Ok([first, second])
+) -> Result<AggregateChildren<U>, WrapError> {
+    children.try_map(|i, child| f(child).map_err(|e| e.of_child(i)))
 }
 
 fn rejection(schedule: Option<WrapSchedule>, error: &RvmError) -> String {
@@ -740,12 +837,16 @@ impl Drop for LaneGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{sdk_example::sdk_example, stages::pinned_children};
+    use crate::{
+        sdk_example::sdk_example,
+        stages::{pinned_children, pinned_children4},
+    };
     use starkryoshka_l1_verifier::vmless;
     use starkryoshka_rvm::aggregate::{
-        AGG_SHRINK_N26_PROGRAM, AGG_SHRINK_PROGRAM, aggregate_l1_statement,
+        AGG_SHRINK_N26_PROGRAM, AGG_SHRINK_PROGRAM, aggregate_l1_statement, leaf_programs4,
     };
     use starkryoshka_sdk::Poseidon2Goldilocks;
+    use starkryoshka_transcript::poseidon2::Digest;
 
     #[test]
     fn cached_trees_leave_room_for_the_largest_stage() {
@@ -809,11 +910,62 @@ mod tests {
             proof: child.proof,
         }
     }
-    fn invalid(service: &WrapService, children: [&AggregateChild; ARITY]) -> String {
-        let children = children.map(Clone::clone);
+    fn invalid<'a>(
+        service: &WrapService,
+        children: impl Into<AggregateChildren<&'a AggregateChild>>,
+    ) -> String {
+        let children = children
+            .into()
+            .try_map(|_, child| Ok::<_, WrapError>(child.clone()));
+        let children = children.unwrap();
         match service.aggregate(&AggregateRequest { children }) {
             Err(WrapError::Invalid(e)) => e,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn children_keep_their_order_up_to_the_first_error() {
+        let two = AggregateChildren::from([10, 11]);
+        let four = AggregateChildren::from([10, 11, 12, 13]);
+        assert_eq!((two.as_slice().len(), four.as_slice().len()), (2, 4));
+        for children in [two, four] {
+            let same = children.each_ref().try_map(|i, &c| {
+                assert_eq!(c, 10 + i);
+                Ok::<_, ()>(c)
+            });
+            assert_eq!(same.unwrap().as_slice(), children.as_slice());
+            for bad in 0..children.as_slice().len() {
+                let mut seen = 0;
+                let result = children.try_map(|i, _| {
+                    seen += 1;
+                    if i == bad { Err(i) } else { Ok(()) }
+                });
+                assert_eq!((result.unwrap_err(), seen), (bad, bad + 1));
+            }
+        }
+    }
+
+    /// The service proves client proofs for a batch of four under a relation
+    /// that it admits. That of a pair or a single chain is refused.
+    #[test]
+    fn first_proofs_below_four_have_more_work() {
+        for (schedule, work) in [
+            (WrapSchedule::N25, late::AGG4_N25),
+            (WrapSchedule::N26, late::AGG4_N26),
+        ] {
+            for profile in [WrapProfile::Rate16, WrapProfile::Rate4] {
+                let weak = GkrKeccakMembership(profile, schedule);
+                let strong = stronger(weak).unwrap();
+                assert!(!Aggregate4::admits(&weak) && Aggregate4::admits(&strong));
+                assert_eq!(late::Air::schedule(&strong), work);
+                // One registration serves both, so only the work may differ.
+                let registered = late::Schedule {
+                    grinding_bits_queries: work.grinding_bits_queries,
+                    ..late::Air::schedule(&weak)
+                };
+                assert_eq!(registered, work);
+            }
         }
     }
 
@@ -895,16 +1047,89 @@ mod tests {
         Ok(())
     }
 
-    /// The response names both statements. Its proof is the checked-in one.
+    /// Each of the four children is checked like one of two.
+    #[test]
+    fn aggregates_of_four_are_checked_before_any_proving() -> crate::Result<()> {
+        let memory = 20 << 30;
+        let service = WrapService {
+            lanes: Lanes::new(1),
+            budget: Some(Arc::new(Budget::new(memory))),
+            programs: Cache::new(1, memory),
+        };
+        let children = pinned_children4()?.map(submitted);
+        let good = children.clone().map(AggregateChild::Normalized);
+        let with = |i: usize, child: AggregateChild| {
+            let mut children = good.clone();
+            children[i] = child;
+            invalid(&service, children.each_ref())
+        };
+        let changed = |i: usize, change: fn(&mut NormalizedProof)| {
+            let mut child = children[i].clone();
+            change(&mut child);
+            with(i, AggregateChild::Normalized(child))
+        };
+        let raw = |schedule| {
+            AggregateChild::Wrap(WrapRequest {
+                profile: WrapProfile::Rate4,
+                hash: WrapHash::Keccak256,
+                vk_bytes: Vec::new(),
+                public: Vec::new(),
+                proof_bytes: Vec::new(),
+                schedule,
+            })
+        };
+        // Refused while the only lane is taken.
+        let lane = service.lanes.acquire();
+        for i in 0..4 {
+            assert_eq!(
+                changed(i, |c| c.zkvm_id = ZkVmId::Aggregate),
+                format!("child {i}: an aggregate cannot be a child")
+            );
+            assert_eq!(
+                changed(i, |c| c.program[..8].fill(0xff)),
+                format!("child {i}: program is not canonical")
+            );
+            let error = with(i, raw(None));
+            let expected = format!("child {i}: verifying key: ");
+            assert!(error.starts_with(&expected), "{error}");
+            let error = with(i, raw(Some(WrapSchedule::N26)));
+            let expected = format!("child {i}: wrapping at n26 needs 24 GiB");
+            assert!(error.starts_with(&expected), "{error}");
+        }
+        drop(lane);
+        for i in 0..4 {
+            let edits: [fn(&mut NormalizedProof); 2] =
+                [|c| c.public_values_hash[0] ^= 1, |c| c.proof[1000] ^= 1];
+            for edit in edits {
+                let error = changed(i, edit);
+                let expected = format!("child {i}: proof rejected");
+                assert!(error.starts_with(&expected), "{error}");
+            }
+        }
+        assert_eq!(service.cached_vks(), 0);
+        assert_eq!(service.lanes.free.lock().unwrap().len(), 1);
+        drop(service.budget.unwrap().acquire(memory));
+        Ok(())
+    }
+
+    /// The response names all statements, and its proof verifies under the
+    /// chain for their number.
     fn check_aggregate(response: &AggregateResponse) -> crate::Result<()> {
-        let leaves = response.leaves.each_ref().map(|child| child.leaf);
+        let leaves: Vec<_> = response.leaves.iter().map(|child| child.leaf).collect();
         let statement = PublicInputs {
             zkvm_id: response.zkvm_id,
             program_vkey: response.program_vkey,
             public_values_hash: response.public_values_hash,
         };
-        assert_eq!(statement, aggregate_l1_statement(&leaves)?);
-        let chain = Aggregate::programs();
+        let (expected, chain) = match leaves[..] {
+            [a, b] => (aggregate_l1_statement(&[a, b])?, Aggregate::programs()),
+            [a, b, c, d] => (
+                Aggregate4::l1_statement(&[a, b, c, d])?,
+                Aggregate4::programs(),
+            ),
+            _ => return Err("number of leaves".into()),
+        };
+        assert_eq!(statement, expected);
         assert_eq!(response.chain, chain.map(encode));
         assert_eq!(
             response.program_vkey,
@@ -928,15 +1153,32 @@ mod tests {
     fn aggregate_of_normalized_children_matches_fixture() -> crate::Result<()> {
         const PROOF: &[u8] =
             include_bytes!("../../../core/l1-verifier/fixtures/vmless/aggregate.bin");
-        let children = pinned_children()?.map(|c| AggregateChild::Normalized(submitted(c)));
+        check_pinned(&pinned_children()?.into(), PROOF)
+    }
+
+    #[test]
+    #[ignore = "proves the four stages of an aggregate of four, run in release or on a device"]
+    fn aggregate4_of_pinned_children_matches_fixture() -> crate::Result<()> {
+        const PROOF: &[u8] =
+            include_bytes!("../../../core/l1-verifier/fixtures/vmless/aggregate4.bin");
+        check_pinned(&pinned_children4()?.into(), PROOF)
+    }
+
+    /// Join the children of a fixture and compare the proof with it.
+    fn check_pinned(pinned: &AggregateChildren<Normalized>, proof: &[u8]) -> crate::Result<()> {
+        let normalized = |_, c: &Normalized| -> crate::Result<_> {
+            Ok(AggregateChild::Normalized(submitted(c.clone())))
+        };
+        let children = pinned.each_ref().try_map(normalized)?;
         let service = WrapService::new(1, 1)?;
         let response = service.aggregate(&AggregateRequest { children })?;
         check_aggregate(&response)?;
         assert!(
-            response.proof == PROOF,
+            response.proof == proof,
             "aggregate differs from its fixture"
         );
-        for (leaf, child) in response.leaves.iter().zip(pinned_children()?) {
+        assert_eq!(response.leaves.len(), pinned.as_slice().len());
+        for (leaf, child) in response.leaves.iter().zip(pinned.as_slice()) {
             assert_eq!(
                 (leaf.leaf, leaf.program),
                 (child.leaf(), encode(child.program))
@@ -946,6 +1188,36 @@ mod tests {
         }
         assert_eq!(service.cached_vks(), 0);
         Ok(())
+    }
+
+    /// The leaf is the statement of this client, under the chain that a
+    /// consumer puts on its allowlist. Returns that chain with its key.
+    fn check_client<'a>(
+        child: &'a AggregatedLeaf,
+        request: &WrapRequest,
+        schedule: WrapSchedule,
+    ) -> crate::Result<(&'a WrappedLeaf, Vec<Digest>)> {
+        println!("child {:?}", child.stage_ms);
+        let wrapped = child.wrapped.as_ref().ok_or("wrapped")?;
+        assert_eq!(wrapped.schedule, schedule);
+        let stages: Vec<_> = child.stage_ms.iter().map(|lap| lap.0).collect();
+        assert_eq!(stages, ["client", "prep", schedule.name(), "n22", "n20"]);
+        assert_eq!(child.leaf.zkvm_id, ZkVmId::LeanVm);
+        let hash = request.hash.digest(&request.public);
+        assert_eq!(child.leaf.public_values_hash, hash);
+        let last = match schedule {
+            WrapSchedule::N25 => AGG_SHRINK_PROGRAM,
+            WrapSchedule::N26 => AGG_SHRINK_N26_PROGRAM,
+        };
+        assert_eq!(child.program, encode(last));
+        assert_eq!(wrapped.chain.last(), Some(&child.program));
+        let chain: Option<Vec<_>> = wrapped.chain.iter().map(decode).collect();
+        let chain = chain.ok_or("program")?;
+        assert_eq!(
+            child.leaf.chain_vkey,
+            chain_vkey(&chain, &wrapped.inner_vkey)
+        );
+        Ok((wrapped, chain))
     }
 
     /// Prove a circuit once, for a Keccak-256 public hash and any size.
@@ -1013,7 +1285,9 @@ mod tests {
         let [pinned, _] = pinned_children()?;
         let normalized = AggregateChild::Normalized(submitted(pinned.clone()));
         let children = [AggregateChild::Wrap(request.clone()), normalized];
-        let aggregate = AggregateRequest { children };
+        let aggregate = AggregateRequest {
+            children: children.into(),
+        };
         let cold = service.aggregate(&aggregate)?;
         let warm = service.aggregate(&aggregate)?;
         let single = service.wrap(&request)?;
@@ -1024,7 +1298,9 @@ mod tests {
                 response.proof == cold.proof,
                 "warm aggregate changed the proof"
             );
-            let [client, other] = &response.leaves;
+            let [client, other] = &response.leaves[..] else {
+                return Err("number of leaves".into());
+            };
             println!("child {:?}", client.stage_ms);
             assert_eq!(other.leaf, pinned.leaf());
             // Both chains end in the program that verifies their bridges.
@@ -1052,41 +1328,20 @@ mod tests {
     #[ignore = "proves a 65,536 permutation client and three pairs of n25 and n26, run on a device"]
     fn aggregate_of_two_client_proofs_with_one_cached_key() -> crate::Result<()> {
         let clients = [
-            (
-                client::<false>(sdk_example()?)?,
-                WrapSchedule::N25,
-                AGG_SHRINK_PROGRAM,
-            ),
-            (large_client()?, WrapSchedule::N26, AGG_SHRINK_N26_PROGRAM),
+            (client::<false>(sdk_example()?)?, WrapSchedule::N25),
+            (large_client()?, WrapSchedule::N26),
         ];
         let service = WrapService::new(1, 1)?;
         assert_eq!(service.max_cached_vks(), 1);
-        let run = |order: [usize; ARITY], warm| -> crate::Result<AggregateResponse> {
+        let run = |order: [usize; 2], warm| -> crate::Result<AggregateResponse> {
             let children = order.map(|i| AggregateChild::Wrap(clients[i].0.clone()));
+            let children = children.into();
             let response = service.aggregate(&AggregateRequest { children })?;
             check_aggregate(&response)?;
             let mut cached = Vec::new();
             for (child, i) in response.leaves.iter().zip(order) {
-                println!("child {:?}", child.stage_ms);
-                let (request, schedule, last) = &clients[i];
-                let wrapped = child.wrapped.as_ref().ok_or("wrapped")?;
-                assert_eq!(wrapped.schedule, *schedule);
-                let stages: Vec<_> = child.stage_ms.iter().map(|lap| lap.0).collect();
-                assert_eq!(stages, ["client", "prep", schedule.name(), "n22", "n20"]);
-                // The leaf is the statement of this client, under the chain
-                // that a consumer puts on its allowlist.
-                assert_eq!(child.leaf.zkvm_id, ZkVmId::LeanVm);
-                let hash = request.hash.digest(&request.public);
-                assert_eq!(child.leaf.public_values_hash, hash);
-                assert_eq!(child.program, encode(*last));
-                assert_eq!(wrapped.chain.last(), Some(&child.program));
-                let chain: Option<Vec<_>> = wrapped.chain.iter().map(decode).collect();
-                let chain = chain.ok_or("program")?;
-                assert_eq!(
-                    child.leaf.chain_vkey,
-                    chain_vkey(&chain, &wrapped.inner_vkey)
-                );
-                cached.push(wrapped.cached_fixed);
+                let (request, schedule) = &clients[i];
+                cached.push(check_client(child, request, *schedule)?.0.cached_fixed);
             }
             assert_eq!(cached, warm);
             assert_eq!(service.cached_vks(), 1);
@@ -1097,7 +1352,7 @@ mod tests {
         let again = run([0, 1], [true, false])?;
         assert!(again.proof == cold.proof, "eviction changed the proof");
 
-        let leaves = |r: &AggregateResponse| r.leaves.each_ref().map(|child| child.leaf);
+        let leaves = |r: &AggregateResponse| [&r.leaves[0], &r.leaves[1]].map(|child| child.leaf);
         let [small, large] = leaves(&cold);
         assert_ne!(small.chain_vkey, large.chain_vkey);
         assert_eq!(leaves(&swapped), [large, small]);
@@ -1107,6 +1362,98 @@ mod tests {
         let statement = aggregate_l1_statement(&[large, small])?;
         vmless::verify(statement, &swapped.proof)?;
         assert!(vmless::verify(statement, &cold.proof).is_err());
+        Ok(())
+    }
+
+    /// The programs and key of a leaf in a batch of four, derived from the
+    /// client key alone as the authority over an allowlist does it.
+    fn offline_leaf<const LIGHT: bool>(
+        request: &WrapRequest,
+    ) -> crate::Result<([Digest; 3], [u8; 32])> {
+        let Verified { exec, .. } = Client::<LIGHT>::decode(request)?.verify()?;
+        let table = prover_pool()?.install(|| exec.base())?.columns[0].clone();
+        let lane = Lane {
+            index: 0,
+            budget: None,
+        };
+        let weak = exec.air();
+        // The registration of a single chain, which also serves more work.
+        let fixed = lane.run(0, || late::FixedCommitment::new(&weak, table))??;
+        let key = exec.key(fixed.commitment());
+        assert!(leaf_programs4(&weak, &key).is_err());
+        let air = stronger(weak)?;
+        Ok((leaf_programs4(&air, &key)?, key.vk(&air)?))
+    }
+
+    /// Client proofs of both sizes and a normalized one in batches of four, with
+    /// room for one key. Every wrapped leaf has the key that `leaf_programs4`
+    /// admits. A pair and a single wrap reuse the same registered wiring next to
+    /// it, under their own keys.
+    #[test]
+    #[ignore = "proves a 65,536 permutation client and fourteen chains of n25 and n26, run on a device"]
+    fn aggregate4_of_client_proofs_with_one_cached_key() -> crate::Result<()> {
+        const PINNED: usize = 2;
+        let clients = [
+            (client::<false>(sdk_example()?)?, WrapSchedule::N25),
+            (large_client()?, WrapSchedule::N26),
+        ];
+        let service = WrapService::new(1, 1)?;
+        assert_eq!(service.max_cached_vks(), 1);
+        let offline = [
+            offline_leaf::<false>(&clients[0].0)?,
+            offline_leaf::<true>(&clients[1].0)?,
+        ];
+        let [pinned, ..] = pinned_children4()?;
+        let child = |i: usize| match clients.get(i) {
+            Some((request, _)) => AggregateChild::Wrap(request.clone()),
+            None => AggregateChild::Normalized(submitted(pinned.clone())),
+        };
+        let run = |order: [usize; 4], warm: [bool; 3]| -> crate::Result<AggregateResponse> {
+            let children = order.map(child).into();
+            let response = service.aggregate(&AggregateRequest { children })?;
+            check_aggregate(&response)?;
+            let mut cached = Vec::new();
+            for (child, i) in response.leaves.iter().zip(order) {
+                if i == PINNED {
+                    assert_eq!(child.leaf, pinned.leaf());
+                    assert!(child.wrapped.is_none());
+                    continue;
+                }
+                let (request, schedule) = &clients[i];
+                let (wrapped, chain) = check_client(child, request, *schedule)?;
+                assert_eq!(
+                    (&chain[..], wrapped.inner_vkey),
+                    (&offline[i].0[..], offline[i].1)
+                );
+                cached.push(wrapped.cached_fixed);
+            }
+            assert_eq!(cached, warm, "{order:?}");
+            assert_eq!(service.cached_vks(), 1);
+            Ok(response)
+        };
+        // Each size evicts the other. The last one stays for the next batch.
+        let cold = run([0, 1, PINNED, 0], [false, false, false])?;
+        let other = run([0, PINNED, 0, 1], [true, true, false])?;
+        assert_ne!(other.public_values_hash, cold.public_values_hash);
+        let again = run([0, 1, PINNED, 0], [false, false, false])?;
+        assert!(again.proof == cold.proof, "eviction changed the proof");
+
+        // The small client is registered now, for any amount of work.
+        let strong = &again.leaves[0];
+        let children = [0, PINNED].map(child).into();
+        let pair = service.aggregate(&AggregateRequest { children })?;
+        check_aggregate(&pair)?;
+        let (weak, chain) = check_client(&pair.leaves[0], &clients[0].0, WrapSchedule::N25)?;
+        assert!(weak.cached_fixed);
+        assert_ne!(weak.inner_vkey, offline[0].1);
+        assert!(chain[0] != offline[0].0[0] && chain[1] != offline[0].0[1]);
+        assert_eq!(chain[2], offline[0].0[2]);
+        assert_ne!(pair.leaves[0].leaf.chain_vkey, strong.leaf.chain_vkey);
+        let single = service.wrap(&clients[0].0)?;
+        assert!(single.cached_fixed);
+        assert_eq!(single.inner_vkey, weak.inner_vkey);
+        let warm = run([0, PINNED, 0, 1], [true, true, false])?;
+        assert!(warm.proof == other.proof, "a pair changed the proof");
         Ok(())
     }
 

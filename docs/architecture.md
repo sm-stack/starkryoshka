@@ -415,8 +415,9 @@ three machines it runs: the generic one, the aggregate of two or the aggregate
 uploaded selector column and one factor of the row program, which is traced from
 the Rust AIR. The program cache includes the positions of all restarts in its key.
 `cuda-prove --route aggregate` starts from the two pinned children, and
-`POST /aggregate` of the [prover server](../prover/prover-cuda/README.md#aggregates)
-joins client proofs or normalized proofs.
+`--route aggregate4` from the four. `POST /aggregate` of the
+[prover server](../prover/prover-cuda/README.md#aggregates) joins two or four
+client proofs or normalized proofs.
 
 The `aggregate` fixture joins the pinned leanVM and gkr-keccak first proofs.
 See the [security analysis](security.md#flat-aggregation) for the bound
@@ -480,17 +481,23 @@ binds all of them.
 Compute the programs of an accepted leaf with `leaf_programs4`. It takes the
 relation and the client key, refuses first proofs that the table refuses, and
 compiles the bridge under `AGG_BRIDGE_N22`. Accept a leaf only under the chain
-key of these programs. `StarkryoshkaAggregateApp` checks the last program alone.
-That is enough for the aggregate of two and **not for this one, so do not give it
-the index of an `Aggregate4` chain.** It reverts for every batch that does not
-have two leaves, so with that index it accepts nothing. No contract in this
-repository keeps an allowlist for batches of four yet.
+key of these programs.
+[StarkryoshkaAggregate4App](../contracts/src/StarkryoshkaAggregate4App.sol) keeps
+this allowlist. On chain it can only check the last program, as
+`StarkryoshkaAggregateApp` does. That is enough for the aggregate of two and
+**not for this one, so whoever fills the list must take every entry from
+`leaf_programs4` and none from a list for pairs.** Each of the two contracts
+reverts for a batch of the other size.
+
+**Registered wiring.** `MoreWork` changes no table and no commitment. A prover
+that registered the wiring of a client key for single chains or pairs proves
+below `Aggregate4` with the same handle. The prover server does so and keeps one
+copy in device memory. The keys of the two chains differ and are cached apart.
 
 The `aggregate4` fixture joins the leaves leanVM, gkr-keccak, gkr-keccak and
 leanVM. The leanVM leaf is the one of the aggregate of two. The gkr-keccak leaf
-has a new first proof under `AGG4_N25` of the same pinned client. `Machine` offers
-the relation to a device backend as well. The host tests compare its row and
-lookup programs with the Rust AIR, but no route or server proves it on a GPU.
+has a new first proof under `AGG4_N25` of the same pinned client. The host tests
+compare the row and lookup programs of the device with the Rust AIR.
 
 ## BEEP and the L1 verifier
 

@@ -12,10 +12,11 @@ import {Poseidon2Goldilocks as P2} from "./Poseidon2Goldilocks.sol";
 /// that a caller supplied as an identifier, for instance against replays.
 ///
 /// The hash says which statements a proof covers and not whether they are acceptable. Check every
-/// leaf against an allowlist, as `StarkryoshkaAggregateApp` does for batches of two.
+/// leaf against an allowlist, as `StarkryoshkaAggregateApp` does for batches of two and
+/// `StarkryoshkaAggregate4App` for batches of four.
 ///
-/// **Batches of four need another allowlist.** `batchHash` is defined for them, but most of their first
-/// proofs need more work than those of a pair, and neither the hash nor the last program of a leaf
+/// **The two need separate allowlists.** `batchHash` serves both, but most first proofs below a batch
+/// of four need more work than those of a pair, and neither the hash nor the last program of a leaf
 /// chain shows it. Take their leaf keys from `leaf_programs4` of `core/rvm/src/aggregate/build.rs`.
 library AggregatePublic {
     /// @notice One proved statement of a batch.

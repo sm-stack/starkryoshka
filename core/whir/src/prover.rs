@@ -925,6 +925,27 @@ impl SharedSetup {
             },
         }
     }
+
+    /// [`Self::staged`] for an opening under `params`. They may differ from
+    /// [`Self::params`] in the work per round alone. No commitment depends on
+    /// it, so one registration serves both schedules.
+    ///
+    /// # Errors
+    /// Rejects an invalid schedule and any other difference.
+    pub fn staged_for(&self, params: WhirParams<'static>) -> Result<StagedSetup<'_, StageA>> {
+        params.validate_suite(true)?;
+        let registered = WhirParams {
+            grinding_bits_queries: params.grinding_bits_queries,
+            ..self.params
+        };
+        if params != registered {
+            return Err(Error::Params);
+        }
+        Ok(StagedSetup {
+            params,
+            ..self.staged()
+        })
+    }
 }
 
 // A zero table has just one distinct digest per level. Avoid retaining
@@ -2262,5 +2283,65 @@ fn grouped_residues_preserve_row_order_and_roots() -> Result<()> {
     let pruned = commit::<StageA, Fp, 4>(params, 0, 0, &table)?;
     assert_eq!(StageA::root(&expected), StageA::root(&full));
     assert_eq!(StageA::root(&expected), StageA::root(&pruned));
+    Ok(())
+}
+
+/// More work changes no commitment, so a registration serves every amount of
+/// it. Each other field of the schedule needs a registration of its own.
+#[cfg(test)]
+#[test]
+fn one_registration_serves_every_amount_of_work() -> Result<()> {
+    let params = WhirParams {
+        log_degree: 12,
+        log_inv_rate: 4,
+        folding_factors: &[4, 4],
+        domain_shrink: &[2, 1],
+        num_queries: &[6, 4],
+        grinding_bits_queries: &[4, 4],
+        num_ood_samples: &[1],
+        ..super::DUAL_N26
+    };
+    let table = Arc::new((0..1 << 12).map(Fp::from_u64).collect::<Vec<_>>());
+    let shared = SharedSetup::new(params, table.clone(), false)?;
+    for bits in [&[4, 4], &[7, 5], &[0, 9]] {
+        let other = WhirParams {
+            grinding_bits_queries: bits,
+            ..params
+        };
+        let staged = shared.staged_for(other)?;
+        let fresh = SharedSetup::new(other, table.clone(), false)?;
+        assert_eq!(staged.root(), fresh.staged().root());
+        assert_eq!((staged.params, shared.params()), (other, params));
+    }
+    for other in [
+        WhirParams {
+            log_inv_rate: 6,
+            ..params
+        },
+        WhirParams {
+            log_degree: 14,
+            ..params
+        },
+        WhirParams {
+            num_queries: &[7, 4],
+            ..params
+        },
+        WhirParams {
+            domain_shrink: &[2, 2],
+            log_inv_rate: 6,
+            ..params
+        },
+        // Not a schedule at all.
+        WhirParams {
+            grinding_bits_queries: &[4],
+            ..params
+        },
+        WhirParams {
+            grinding_bits_queries: &[4, 64],
+            ..params
+        },
+    ] {
+        assert_eq!(shared.staged_for(other).err(), Some(Error::Params));
+    }
     Ok(())
 }

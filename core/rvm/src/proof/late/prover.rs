@@ -109,7 +109,9 @@ fn resident(schedule: super::Schedule) -> bool {
         && schedule.log_degree.saturating_add(schedule.log_inv_rate) <= 26
 }
 
-/// Immutable public wiring for repeated proofs under one schedule.
+/// Immutable public wiring for repeated proofs under one schedule, with any
+/// work per round. A relation and its [`MoreWork`](super::MoreWork) therefore
+/// share one handle.
 /// Large trees keep one anonymous scratch file until the handle is dropped.
 pub struct FixedCommitment(SharedSetup);
 
@@ -403,7 +405,8 @@ pub fn prove(
 /// As [`prove`], reusing public wiring from registration.
 ///
 /// # Errors
-/// Also rejects a different schedule, fixed table, root or first coefficient.
+/// Also rejects a different fixed table, root or first coefficient, and a
+/// schedule that differs in more than its work per round.
 pub fn prove_with_fixed(
     air: &(impl Air + Sync),
     key: &Key,
@@ -474,15 +477,9 @@ fn prepare(
     Ok((base, prepared))
 }
 
-fn share_fixed(
-    shared: Option<&FixedCommitment>,
-    policy: super::Schedule,
-    fixed: &mut Arc<Vec<Fp>>,
-) -> Result<()> {
+fn share_fixed(shared: Option<&FixedCommitment>, fixed: &mut Arc<Vec<Fp>>) -> Result<()> {
     if let Some(handle) = shared {
-        if handle.0.params() != policy
-            || (!Arc::ptr_eq(fixed, handle.0.table()) && fixed != handle.0.table())
-        {
+        if !Arc::ptr_eq(fixed, handle.0.table()) && fixed != handle.0.table() {
             return Err(RvmError::Statement);
         }
         // Release the compiler's duplicate 512 MiB before building the late tables.
@@ -506,9 +503,10 @@ pub(super) fn run(
     let mut out = Vec::new();
     let (mut base, prepared) = prepare(witness, tables, policy)?;
     timer.next("commit");
-    share_fixed(shared, policy, &mut base.columns[0])?;
+    share_fixed(shared, &mut base.columns[0])?;
     let setup = if let Some(handle) = shared {
-        handle.0.staged()
+        let staged = handle.0.staged_for(policy);
+        staged.map_err(|_| RvmError::Statement)?
     } else {
         Committed::<StageA>::commit_setup(policy, &base.columns[0]).map_err(|_| RvmError::Whir)?
     };

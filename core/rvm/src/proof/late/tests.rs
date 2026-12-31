@@ -36,11 +36,11 @@ impl Air for Test {
         }
         WhirParams {
             log_degree: 14,
-            log_inv_rate: 8,
+            log_inv_rate: if self.0 == [27] { 6 } else { 8 },
             folding_factors: &[4; 2],
             domain_shrink: &[2, 1],
             num_queries: &[4, 3],
-            grinding_bits_queries: &[16; 2],
+            grinding_bits_queries: if self.0 == [28] { &[17, 16] } else { &[16; 2] },
             num_ood_samples: &[1],
             ..N26
         }
@@ -206,15 +206,34 @@ fn reuse_checks_schedule_every_coefficient_and_both_key_fields() -> Result<()> {
         fixed: handle.commitment(),
         ..key
     };
-    let different_schedule = Test([26]);
-    let public = PublicInputs {
-        program_vkey: key.vk(&different_schedule)?,
-        ..public
-    };
-    assert_eq!(
-        prove_with_fixed(&different_schedule, &key, public, &air, &handle),
-        Err(RvmError::Statement)
-    );
+    // Another size, and the same tables at another rate.
+    for different_schedule in [Test([26]), Test([27])] {
+        let public = PublicInputs {
+            program_vkey: key.vk(&different_schedule)?,
+            ..public
+        };
+        assert_eq!(
+            prove_with_fixed(&different_schedule, &key, public, &air, &handle),
+            Err(RvmError::Statement)
+        );
+    }
+    Ok(())
+}
+
+/// More work needs no second registration. The proof is the one without any,
+/// and it does not verify as a proof with the registered amount.
+#[test]
+fn a_registration_serves_more_work() -> Result<()> {
+    let (weak, strong) = (Test([23]), Test([28]));
+    let [fixed, _] = weak.base()?.columns;
+    let handle = FixedCommitment::new(&weak, fixed)?;
+    let (key, public) = fixture(&strong)?;
+    assert_eq!(handle.commitment(), key.fixed);
+    let proof = prove_with_fixed(&strong, &key, public, &strong, &handle)?;
+    assert_eq!(proof, prove(&strong, &key, public, &strong)?);
+    verify(&strong, &key, public, &proof)?;
+    let (key, public) = fixture(&weak)?;
+    assert!(verify(&weak, &key, public, &proof).is_err());
     Ok(())
 }
 

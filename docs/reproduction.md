@@ -96,15 +96,19 @@ On a GPU, `cuda-prove --route aggregate` starts from the two pinned children
 `aggregate_leanvm.n20` and `aggregate_gkr_keccak.n20`. It verifies them, proves
 n22, n20, n19 and n17, and compares each proof with its fixture. The last one is
 `vmless/aggregate.bin`. It fails if any lookup or row sum fell back to the CPU.
+`--route aggregate4` does the same from its four children, `aggregate_leanvm.n20`
+and `aggregate4_gkr_keccak.n20` twice each, up to `vmless/aggregate4.bin`.
 
 ```sh
 make cuda-kernels CUDA_ARCHS=120
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE='aggregate --warm' >aggregate.json
+make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE='aggregate4 --warm' >aggregate4.json
 ```
 
-Four ignored tests cover the rest. Run them on the device with
-`--features cuda`, one process per test because the device can be installed
-once. The first two also run on the CPU in release, in about 1 GB of memory:
+Ignored tests cover the rest. Run them on the device with `--features cuda`, one
+process per test because the device can be installed once. The first two also run
+on the CPU in release, in about 1 GB of memory, and
+`aggregate4_of_pinned_children_matches_fixture` needs no device either:
 
 | Test in `prover/prover-cuda` | Compares |
 |---|---|
@@ -112,6 +116,9 @@ once. The first two also run on the CPU in release, in about 1 GB of memory:
 | `aggregate_of_normalized_children_matches_fixture` | The service behind `POST /aggregate` with `vmless/aggregate.bin` |
 | `aggregate_of_a_client_proof_is_warm_after_a_wrap` | Cold and warm aggregates of a fresh client proof, and `wrap` of the same proof |
 | `aggregate_of_two_client_proofs_with_one_cached_key` | Aggregates of an n25 and an n26 client in both orders, with a cache that holds one key |
+| `child_with_more_work_matches_fixture` | `aggregate4_gkr_keccak.n20`, from the pinned client under `AGG4_N25` with the wiring registered for a single chain |
+| `aggregate4_of_pinned_children_matches_fixture` | The service behind `POST /aggregate` with `vmless/aggregate4.bin` |
+| `aggregate4_of_client_proofs_with_one_cached_key` | Batches of four with n25 and n26 clients and a cache that holds one key. Every leaf chain against `leaf_programs4` |
 
 ## Cold Osaka replay
 
@@ -149,7 +156,8 @@ lengths at or above 40,000 bytes. The replay fails on any
 receipt at or above 4,600,000 gas.
 
 An aggregate consumer also computes the batch hash. `testGas` in
-[Aggregate.t.sol](../contracts/test/Aggregate.t.sol) makes each call a cold
+[Aggregate.t.sol](../contracts/test/Aggregate.t.sol) and
+[Aggregate4.t.sol](../contracts/test/Aggregate4.t.sol) makes each call a cold
 transaction. There the aggregate chain has index 1, which adds 12 gas.
 
 | Call for two leaves | Execution gas | Receipt gas |
@@ -157,6 +165,16 @@ transaction. There the aggregate chain has index 1, which adds 12 gas.
 | `AggregatePublic.batchHash` | 245,404 | |
 | `registry.verifyFor` | 3,931,173 | 4,578,613 |
 | `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,196,879 | 4,845,671 |
+
+| Call for four leaves | Execution gas | Receipt gas |
+|---|---:|---:|
+| `AggregatePublic.batchHash` | 490,485 | |
+| `registry.verifyFor` | 3,940,526 | 4,578,378 |
+| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,452,963 | 5,094,495 |
+
+The last row of each table is 2,422,835 gas per leaf for two leaves and
+1,273,623 for four. These batches have two different leaf keys. Every further key
+adds one cold storage read to the allowlist check.
 
 ## Quick start
 

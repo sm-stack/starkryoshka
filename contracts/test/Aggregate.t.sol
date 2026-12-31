@@ -4,10 +4,10 @@ pragma solidity 0.8.28;
 import {AggregatePublic} from "../contracts/src/AggregatePublic.sol";
 import {IProgramChainRegistry} from "../contracts/src/IProgramChainRegistry.sol";
 import {Poseidon2Goldilocks} from "../contracts/src/Poseidon2Goldilocks.sol";
-import {ProgramChainRegistry} from "../contracts/src/ProgramChainRegistry.sol";
 import {IStarkryoshkaVerifier} from "../src/IStarkryoshkaVerifier.sol";
 import {StarkryoshkaAggregateApp} from "../src/StarkryoshkaAggregateApp.sol";
-import {OsakaDeployment, vm} from "./OsakaDeployment.sol";
+import {AggregateFixture} from "./AggregateFixture.sol";
+import {vm} from "./OsakaDeployment.sol";
 
 /// @notice Accepts every allowed statement once.
 contract DemoBatchApp is StarkryoshkaAggregateApp {
@@ -48,34 +48,11 @@ contract DemoBatchApp is StarkryoshkaAggregateApp {
     }
 }
 
-contract AggregateTest is OsakaDeployment {
-    uint8 constant AGGREGATE = 4;
-
-    ProgramChainRegistry registry;
+contract AggregateTest is AggregateFixture {
     DemoBatchApp app;
-    string info;
-    bytes proof;
-    uint32 index;
-    bytes32 innerKey;
-    bytes32 chainKey;
-    bytes32 aggPvh;
 
     function setUp() public {
-        registry = deployRegistry();
-        info = vm.readFile(string.concat(CORE, "aggregate.json"));
-        proof = vm.readFileBinary(string.concat(CORE, "vmless/aggregate.bin"));
-        require(proof.length == 39168, "proof length");
-
-        // An unrelated chain first, so that the aggregate has an index other than the default.
-        registry.addChain(AGGREGATE, chain("leanvm.json", ".programs"));
-        index = registry.addChain(AGGREGATE, chain("aggregate.json", ".programs"));
-        require(index == 1, "index");
-        innerKey = vm.parseJsonBytes32(info, ".vk");
-        require(innerKey == AggregatePublic.AGGREGATE_VKEY, "inner key");
-        chainKey = registry.register(AGGREGATE, index, innerKey);
-        require(chainKey == vm.parseJsonBytes32(info, ".v"), "chain key");
-        aggPvh = vm.parseJsonBytes32(info, ".pvh");
-
+        load("aggregate", "leanvm.json", 39168);
         app = new DemoBatchApp(IStarkryoshkaVerifier(address(registry)), index);
         AggregatePublic.Leaf[] memory leaves = batch();
         for (uint256 i; i < leaves.length; ++i) {
@@ -86,45 +63,8 @@ contract AggregateTest is OsakaDeployment {
         }
     }
 
-    function chain(string memory file, string memory path) private view returns (bytes32[] memory) {
-        return vm.parseJsonBytes32Array(vm.readFile(string.concat(CORE, file)), path);
-    }
-
-    function field(uint256 i, string memory name) private pure returns (string memory) {
-        return string.concat(".leaves[", string(abi.encodePacked(uint8(48 + i))), "].", name);
-    }
-
-    function leafPrograms(uint256 i) private view returns (bytes32[] memory) {
-        return vm.parseJsonBytes32Array(info, field(i, "programs"));
-    }
-
-    function leafVkey(uint256 i) private view returns (bytes32) {
-        return vm.parseJsonBytes32(info, field(i, "vk"));
-    }
-
     function batch() private view returns (AggregatePublic.Leaf[] memory) {
         return batch(2);
-    }
-
-    /// The leaves of the fixture, from the programs and key of each child.
-    function batch(uint256 count) private view returns (AggregatePublic.Leaf[] memory leaves) {
-        leaves = new AggregatePublic.Leaf[](count);
-        for (uint256 i; i < count; ++i) {
-            leaves[i] = AggregatePublic.Leaf({
-                vmId: uint8(vm.parseJsonUint(info, field(i, "zkvmId"))),
-                chainKey: registry.chainVkey(leafPrograms(i), leafVkey(i)),
-                publicValuesHash: vm.parseJsonBytes32(info, field(i, "pvh"))
-            });
-        }
-    }
-
-    // External, so that `expectRevert` sees the errors of the library.
-    function hashBatch(AggregatePublic.Leaf[] memory leaves) external pure returns (bytes32) {
-        return AggregatePublic.batchHash(leaves);
-    }
-
-    function hashLeaf(uint8 vmId, bytes32 key, bytes32 pvh) external pure returns (uint256[9] memory) {
-        return AggregatePublic.leafHash(vmId, key, pvh);
     }
 
     function rejectHash(AggregatePublic.Leaf[] memory leaves, bytes4 reason, bytes4 appReason) private {
@@ -132,14 +72,6 @@ contract AggregateTest is OsakaDeployment {
         this.hashBatch(leaves);
         vm.expectRevert(appReason);
         app.check(leaves, proof);
-    }
-
-    /// The registry rejects the frozen proof for this batch.
-    function rejectProof(AggregatePublic.Leaf[] memory leaves) private {
-        bytes32 hash = AggregatePublic.batchHash(leaves);
-        require(hash != aggPvh, "unchanged hash");
-        vm.expectRevert(IProgramChainRegistry.InvalidProof.selector);
-        registry.verifyFor(AGGREGATE, index, innerKey, hash, proof);
     }
 
     function rejectBatch(AggregatePublic.Leaf[] memory leaves, bytes4 reason) private {
@@ -371,19 +303,6 @@ contract AggregateTest is OsakaDeployment {
         app.allow(3, new bytes32[](0), innerKey);
     }
 
-    /// `value` in all 32 bytes.
-    function word(bytes1 value) private pure returns (bytes32 out) {
-        for (uint256 i; i < 32; ++i) {
-            out |= bytes32(value) >> (8 * i);
-        }
-    }
-
-    /// Programs of a leaf chain that ends in `last`.
-    function programsTo(bytes32 last) private pure returns (bytes32[] memory programs) {
-        programs = new bytes32[](3);
-        (programs[0], programs[1], programs[2]) = (word(0x11), word(0x22), last);
-    }
-
     /// A leaf with an N26 first proof next to one with N25. No fixture proves this batch, so its hash is
     /// the one of `leaf_shrink_programs_match_solidity` in `core/rvm`, and a mock stands for the proof.
     function testN26Leaf() public {
@@ -473,20 +392,6 @@ contract AggregateTest is OsakaDeployment {
         new DemoBatchApp(IStarkryoshkaVerifier(address(0xE0A)), index);
     }
 
-    function measureBatchHash(AggregatePublic.Leaf[] memory leaves) external view returns (uint256 used) {
-        uint256 start = gasleft();
-        AggregatePublic.batchHash(leaves);
-        used = start - gasleft();
-    }
-
-    /// Base transaction and calldata, 4 gas per zero byte and 16 per other byte.
-    function intrinsic(bytes memory data) private pure returns (uint256 gas) {
-        gas = 21000;
-        for (uint256 i; i < data.length; ++i) {
-            gas += data[i] == 0 ? 4 : 16;
-        }
-    }
-
     /// Every call is a cold transaction of its own. Foundry reports its gas without the intrinsic part.
     /// forge-config: default.isolate = true
     function testGas() public {
@@ -503,12 +408,5 @@ contract AggregateTest is OsakaDeployment {
 
         app.check(leaves, wrapped);
         report("allowlist, batchHash and verifyFor", abi.encodeCall(DemoBatchApp.check, (leaves, wrapped)));
-    }
-
-    function report(string memory name, bytes memory data) private returns (uint256 receipt) {
-        uint256 execution = vm.lastCallGas().gasTotalUsed;
-        receipt = execution + intrinsic(data);
-        emit log_named_uint(string.concat(name, " execution gas"), execution);
-        emit log_named_uint(string.concat(name, " receipt gas"), receipt);
     }
 }

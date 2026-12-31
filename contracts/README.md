@@ -1,13 +1,14 @@
 # Verify a wrapped proof on Ethereum
 
 One verifier deployment serves every route: the eight single chains of the tests
-and the aggregate of two statements. The
+and the aggregates of two and of four statements. The
 [registry](../tarn/l1-verifier/contracts/registry/ProgramChainRegistry.sol)
 authenticates program chains and calls [Dispatch](../tarn/l1-verifier/contracts/Dispatch.sol),
 which checks the L1 reduction and opening. The
 [cold Osaka replay](../core/l1-verifier/fixtures/osaka.json) of seven single
 chains measures about 4.57M gas per transaction including calldata, excluding
-deployment and registration. An aggregate costs [about as much](../docs/reproduction.md#cold-osaka-replay).
+deployment and registration. An aggregate costs [about as much](../docs/reproduction.md#cold-osaka-replay),
+whether it covers two statements or four.
 
 ## Application call
 
@@ -77,25 +78,30 @@ inner keys and program chains. See the
 
 ## Aggregates
 
-One proof can cover two statements. Its registered chain is the same for every
-batch: VM ID 4, the two `programs` in
-[aggregate.json](../core/l1-verifier/fixtures/aggregate.json) and the inner key
+One proof can cover two statements or four. Each size has one registered chain
+that is the same for every batch: VM ID 4, two `programs` and the inner key
 `AggregatePublic.AGGREGATE_VKEY`. Register that key, not zero.
+
+| Leaves | Programs of the chain | Consumer |
+|---:|---|---|
+| 2 | [aggregate.json](../core/l1-verifier/fixtures/aggregate.json) | [StarkryoshkaAggregateApp](src/StarkryoshkaAggregateApp.sol) |
+| 4 | [aggregate4.json](../core/l1-verifier/fixtures/aggregate4.json) | [StarkryoshkaAggregate4App](src/StarkryoshkaAggregate4App.sol) |
+
 [AggregatePublic](contracts/src/AggregatePublic.sol) computes the public values
 hash from the ordered leaves:
 
 ```solidity
 // Excerpt. The caller fills `leaves` and pins `registry` and `aggregateIndex`.
-AggregatePublic.Leaf[] memory leaves; // (vmId, chainKey, publicValuesHash), two of them
+AggregatePublic.Leaf[] memory leaves; // (vmId, chainKey, publicValuesHash), two or four of them
 bytes32 batch = AggregatePublic.batchHash(leaves);
 require(registry.verifyFor(4, aggregateIndex, AggregatePublic.AGGREGATE_VKEY, batch, proof));
 ```
 
-This only shows that both leaves have a proof under some programs. **Check every
+This only shows that all leaves have a proof under some programs. **Check every
 leaf key against an allowlist of chains whose bridge uses `AGG_BRIDGE_N22`. Never
 take it from `registry.keyOf`.** The key of a single chain also gives a valid
 leaf, but with a weaker bridge that the security bound of the aggregate excludes.
-[StarkryoshkaAggregateApp](src/StarkryoshkaAggregateApp.sol) does this check:
+`StarkryoshkaAggregateApp` does this check for batches of two:
 
 ```solidity
 // Abbreviated: the imports, the constructor, `onlyOwner` and the replay check are left out.
@@ -117,19 +123,30 @@ leaves of VM ID 3 with an n25 or an n26 first proof. ZisK and SP1 chains need
 their own, see [leaf keys](../docs/architecture.md#flat-aggregation). Revoking a
 leaf that is not allowed reverts.
 
-These rules are for batches of two. A chain for
-[batches of four](../docs/architecture.md#four-children) can be registered next to
-it, but its leaves need more work in their first proofs, which the last program
-does not show. **Do not give `StarkryoshkaAggregateApp` the index of that chain.**
-It reverts with `UnsupportedBatchLength` unless a batch has two leaves, so with
-that index it accepts nothing.
+### Batches of four
+
+`StarkryoshkaAggregate4App` has the same functions, errors and events for the
+chain of [batches of four](../docs/architecture.md#four-children). Most first
+proofs below that chain need more work than those of a pair. **The contract
+cannot see that work.** Both kinds of leaves end in the same shrink programs, so
+`_allowLeaf` stops a weaker bridge and accepts a leaf whose first proof has too
+little work. Whoever fills the allowlist has to rule that out:
+
+- Derive `programs` and `vkey` offline with `leaf_programs4(air, key)` and
+  `key.vk(&air)`, for the same relation `air` that the first proof uses.
+  `leaf_programs4` refuses every relation with too little work.
+- Never copy an entry from the allowlist of a `StarkryoshkaAggregateApp`, and
+  never share one between the two.
+- Give each app the index of its own chain. An app reverts with
+  `UnsupportedBatchLength` for any other number of leaves, so with the wrong
+  index it accepts nothing.
 
 The library reverts on empty and odd batches and on a leaf with VM ID 4. The
 order of the leaves matters, and one batch can hold the same leaf twice. Hashes
 are read modulo the Goldilocks prime in four lanes, so several `bytes32` values
 stand for one leaf. Key replay protection by `Poseidon2Goldilocks.canonical` or
-by values from your own state. The
-[tests](test/Aggregate.t.sol) contain a complete consumer.
+by values from your own state. The tests contain a complete consumer for
+[two](test/Aggregate.t.sol) and for [four](test/Aggregate4.t.sol) leaves.
 
 ## Core encoding
 
@@ -150,12 +167,13 @@ a compatible wrapper and registered key before L1 use.
 Run `forge test --root contracts -vv` from the repository root. Every test
 contract that checks a proof deploys the same frozen reduction, opening, Dispatch
 and registry for itself. `StarkryoshkaE2E` verifies all eight single chains on one deployment.
-`AggregateTest` has the aggregate and deploys anew for each of its tests.
+`AggregateTest` and `Aggregate4Test` have the aggregates and deploy anew for each
+of their tests.
 
 `StarkryoshkaE2E` measures `verifyFor` with `gasleft()` in the calling contract.
 Its numbers include ABI encoding and reflect account warming within one test
 transaction. The cold replay above measures separate transactions, and so does
-`testGas` of the aggregate.
+`testGas` of both aggregates.
 
 Dispatch and ProgramChainRegistry import generated files by relative path.
 The suite compares both local sources byte for byte with their frozen
