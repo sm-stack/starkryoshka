@@ -1,9 +1,11 @@
 import Rvm.Aggregate
+import Rvm.Chain
 import Rvm.Drift
 import Rvm.Production
 import Rvm.SecurityClaims
 import Rvm.Soundness
 import Rvm.Trace
+import Rvm.Transcript
 
 #print axioms Rvm.constructive_security_claims
 #print axioms Rvm.algebraic_security_claims
@@ -160,6 +162,7 @@ import Rvm.Trace
 #print axioms Rvm.unpack_pack
 #print axioms Rvm.pack_injective
 #print axioms Rvm.pack_unpack
+#print axioms Rvm.ProductionSlice.mem_merge
 #print axioms Rvm.aggregate_commit_slices_canonical
 #print axioms Rvm.aggregate_commit_slices_pin_cells
 #print axioms Rvm.production_commit2_sound
@@ -176,6 +179,8 @@ import Rvm.Trace
 #print axioms Rvm.compiled_chips_agree
 #print axioms Rvm.compiled_permutation_rows_agree
 #print axioms Rvm.compiled_permutation_agrees
+#print axioms Rvm.compiled_tree_hashes_agree
+#print axioms Rvm.compiled_batches_agree
 #print axioms Rvm.compiled_public_sum_agrees
 #print axioms Rvm.compiled_terms_agree
 #print axioms Rvm.compiled_lookups_agree
@@ -295,9 +300,11 @@ import Rvm.Trace
 #print axioms Rvm.Chips.digits_chip_iff
 #print axioms Rvm.Chips.coset_fold_zero_coins
 #print axioms Rvm.Chips.folds_absent
-#print axioms Rvm.Chips.extension_fold_zero_coins
+#print axioms Rvm.Chips.equality_row_sound
+#print axioms Rvm.Chips.fold_rows
+#print axioms Rvm.Chips.cosetFold_congr
+#print axioms Rvm.Chips.cosetFold_zero_coins
 #print axioms Rvm.Chips.extension_fold_unused
-#print axioms Rvm.Chips.extension_fold_compresses
 
 #print axioms Rvm.Bus.Same.symm
 #print axioms Rvm.Bus.Same.trans
@@ -318,6 +325,11 @@ import Rvm.Trace
 #print axioms Rvm.Bus.row_kind
 #print axioms Rvm.Bus.tag_eq
 #print axioms Rvm.Bus.IsKind.closed
+#print axioms Rvm.Bus.IsKind.program
+#print axioms Rvm.Bus.chain_kinds
+#print axioms Rvm.Bus.start_slots
+#print axioms Rvm.Bus.start_kinds
+#print axioms Rvm.Bus.ofKind_bit
 #print axioms Rvm.Trace.mem_terms
 #print axioms Rvm.Trace.Accepted.supplier
 #print axioms Rvm.Trace.selector_eq
@@ -326,7 +338,10 @@ import Rvm.Trace
 #print axioms Rvm.Trace.chip_permutation
 #print axioms Rvm.Trace.chip_program
 #print axioms Rvm.Trace.chip_block
-#print axioms Rvm.Trace.Accepted.flags
+#print axioms Rvm.Trace.next_eq
+#print axioms Rvm.Trace.index_eq
+#print axioms Rvm.Trace.third_of_chain
+#print axioms Rvm.Trace.Accepted.third_row
 #print axioms Rvm.Trace.Accepted.stop
 #print axioms Rvm.Trace.Accepted.start
 #print axioms Rvm.Trace.Accepted.memory_bus_coherent
@@ -335,6 +350,19 @@ import Rvm.Trace
 #print axioms Rvm.Trace.Accepted.public_cells
 #print axioms Rvm.Trace.Accepted.constant_cells
 
+#print axioms Rvm.Digest.lane_ofLanes
+#print axioms Rvm.Digest.ext_lane
+#print axioms Rvm.quaternaryLeaf_eight
+#print axioms Rvm.pathIndex_lt
+#print axioms Rvm.generator_levels
+#print axioms Rvm.path_empty
+#print axioms Rvm.FoldRow.Opens.holds
+#print axioms Rvm.Trace.limb_row
+#print axioms Rvm.Trace.Accepted.permutation
+#print axioms Rvm.Trace.Accepted.chain_bounds
+#print axioms Rvm.Trace.Accepted.chain_sound
+#print axioms Rvm.Trace.Accepted.compression_chain_ends
+
 #print axioms Rvm.Trace.isSet_block
 #print axioms Rvm.Trace.selector_block
 #print axioms Rvm.Trace.Accepted.program_row
@@ -342,12 +370,20 @@ import Rvm.Trace
 #print axioms Rvm.Trace.Accepted.gate_row
 #print axioms Rvm.Trace.Accepted.dot_row
 #print axioms Rvm.Trace.Accepted.digit_row
-#print axioms Rvm.Trace.Accepted.fold_row
+#print axioms Rvm.Trace.Accepted.sbox_row
+#print axioms Rvm.Trace.Accepted.equality_row
+#print axioms Rvm.Trace.Accepted.extension_fold_row
+#print axioms Rvm.Trace.Accepted.base_fold_row
 #print axioms Rvm.Trace.Accepted.constant_word
 #print axioms Rvm.Trace.Accepted.pinned
+#print axioms Rvm.Trace.Accepted.alone
+#print axioms Rvm.Trace.Accepted.program_chain_sound
 #print axioms Rvm.Trace.Accepted.slice_satisfies
-#print axioms Rvm.Trace.Accepted.permutation
 #print axioms Rvm.Trace.Accepted.hash_input
 #print axioms Rvm.Trace.Accepted.program_digest
 #print axioms Rvm.accepted_commits2
 #print axioms Rvm.accepted_commits4
+
+#print axioms Rvm.transcriptInput_segment
+#print axioms Rvm.Trace.Accepted.tape_outputs
+#print axioms Rvm.Trace.Accepted.transcript_tape

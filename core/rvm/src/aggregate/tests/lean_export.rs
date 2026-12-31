@@ -9,10 +9,13 @@
 //! exporter does not understand is an error and never dropped.
 //!
 //! The production slices are the packed chunks of the two aggregates that the
-//! commitment touches, copied from the programs that the pinned keys hash.
+//! commitment touches, copied from the programs that the pinned keys hash. They
+//! also have the chunk of every fold that names its Merkle chains, because no
+//! other chain may start inside of a chain of the commitment.
 //!
 //! The samples evaluate every chip, the three permutation rows, the lookup terms
-//! and the whole constraint polynomial at one arbitrary row.
+//! and the whole constraint polynomial at one arbitrary row, and the hashes of
+//! the quaternary trees and of the batch commitment at arbitrary inputs.
 
 use super::*;
 use crate::{
@@ -25,8 +28,8 @@ use crate::{
 };
 use core::ops::Range;
 use starkryoshka_field::poseidon2_keys::{DIAG_16, KEYS_16};
-use starkryoshka_merkle::quaternary::LEAF;
-use starkryoshka_transcript::poseidon2::Poseidon2;
+use starkryoshka_merkle::quaternary::{LEAF, LEAF16, NODE, leaf, node};
+use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, encode};
 use std::{fs, path::Path};
 
 /// Line length of the generated lists.
@@ -117,6 +120,8 @@ fn machines() -> String {
         ("hashTag", HASH_TAG.as_u64()),
         ("transcriptTag", TRANSCRIPT_TAG.as_u64()),
         ("leafTag", LEAF[0].as_u64()),
+        ("leaf16Tag", LEAF16.as_u64()),
+        ("nodeTag", NODE.as_u64()),
         ("batchTag", AGG_LEAF_V1.as_u64()),
         ("foldGenerator", subgroup(crate::air::FOLD_LOG).as_u64()),
         ("aggregateId", ZkVmId::Aggregate as u64),
@@ -477,8 +482,11 @@ fn slice_chunks(out: &mut String, big: &Compiled) {
     list(out, "digits", "RowChunk", &plain(&touched[1]));
     list(out, "dots", "RowChunk", &plain(&touched[2]));
     list(out, "gates", "RowChunk", &plain(&touched[3]));
+    // The second row of every fold, also of the verifiers of the children.
+    let seconds: Vec<usize> = (0..l.base_folds + l.ext_folds).map(|j| 2 * j + 1).collect();
+    list(out, "chains", "RowChunk", &plain(&seconds));
     *out += "def slice : ProductionSlice := ⟨program, fixed, publicCells, constantRow, constants, \
-             folds,\n  digits, dots, gates⟩\n";
+             folds,\n  digits, dots, gates, chains⟩\n";
     list(out, "sharedDots", "Dot", &foreign(2));
     list(out, "sharedGates", "Gate", &foreign(3));
 }
@@ -824,6 +832,52 @@ fn bus_samples(out: &mut String, main: &[Ef; COLS], next: &[Ef; NEXT_COLS], alph
     lookup_samples(out, "Four", &four, (&row, &selectors, &r));
 }
 
+/// Digest `i` without structure.
+fn digest(i: usize) -> Digest {
+    core::array::from_fn(|k| sample(i + k).0[0])
+}
+
+/// Leaves, a node and batches of two and four, with their digests. Keys and
+/// hashes are byte strings, so this also compares how both sides read them.
+fn tree_samples(out: &mut String) {
+    let cells = samples::<8>(500);
+    let values = samples::<16>(510).map(|x| x.0[0]);
+    let children = [530, 540, 550, 560].map(digest);
+    elements(out, "cells", &cells);
+    numbers(out, "leaf8", ok(leaf(0, &cells)).map(Fp::as_u64));
+    numbers(out, "values", values.map(Fp::as_u64));
+    numbers(out, "leaf16", ok(leaf(0, &values)).map(Fp::as_u64));
+    numbers(
+        out,
+        "children",
+        children.as_flattened().iter().map(|x| x.as_u64()),
+    );
+    numbers(out, "node", node(children).map(Fp::as_u64));
+
+    let zkvms = [ZkVmId::Zisk, ZkVmId::Sp1, ZkVmId::LeanVm, ZkVmId::Airbender];
+    let leaves: [AggregateLeaf; 4] = core::array::from_fn(|i| AggregateLeaf {
+        zkvm_id: zkvms[i],
+        chain_vkey: encode(digest(600 + 10 * i)),
+        public_values_hash: encode(digest(605 + 10 * i)),
+    });
+    let bytes = |x: &[u8; 32]| -> Vec<u64> { x.iter().copied().map(u64::from).collect() };
+    let batch: Vec<String> = leaves
+        .iter()
+        .map(|l| {
+            format!(
+                "({}, {:?}, {:?})",
+                l.zkvm_id as u64,
+                bytes(&l.chain_vkey),
+                bytes(&l.public_values_hash)
+            )
+        })
+        .collect();
+    list(out, "batch", "(Nat × List Nat × List Nat)", &batch);
+    for (name, leaves) in [("hash2", &leaves[..2]), ("hash4", &leaves[..])] {
+        numbers(out, name, bytes(&ok(aggregate_public_hash(leaves))));
+    }
+}
+
 /// Values of the constraints at one arbitrary row and point.
 ///
 /// Lean evaluates its hand-written formulas at the same arguments. Everything
@@ -913,7 +967,9 @@ fn drift() -> String {
         "\n/-! All selectors, lookups and the constraint. -/\nnamespace Bus"
     ));
     bus_samples(&mut out, &main, &next, alpha);
-    out += "end Bus\n\nend Rvm.Compiled.Drift\n";
+    out += "end Bus\n\n/-! The hashes of trees and batches. -/\nnamespace Tree\n";
+    tree_samples(&mut out);
+    out += "end Tree\n\nend Rvm.Compiled.Drift\n";
     out
 }
 

@@ -125,86 +125,294 @@ private theorem strict_selectors_eq (l : Layout) (restarts : List Nat) (r : Nat 
     rfl
   · rfl
 
+/-! ### The permutation of base elements
+
+All samples of the permutation have base elements. The functions below compute with
+numerals modulo `P`, and `Computes` says that they follow `permute`. -/
+
+/-- The base element of a numeral. -/
+private def base (n : Nat) : Ef := Ef.ofBase (Fp.ofNat n)
+
+private theorem base_add (m n : Nat) : base (m + n) = base m + base n := by
+  rw [base, Fp.ofNat_add, Ef.ofBase_add]
+  rfl
+
+private theorem base_mul (m n : Nat) : base (m * n) = base m * base n := by
+  rw [base, Fp.ofNat_mul, Ef.ofBase_mul]
+  rfl
+
+private theorem base_pow (m : Nat) : ∀ n, base (m ^ n) = base m ^ n
+  | 0 => rfl
+  | n + 1 => by
+    rw [Nat.pow_succ, base_mul, base_pow m n]
+    rfl
+
+private theorem base_mod (n : Nat) : base (n % P) = base n :=
+  congrArg Ef.ofBase (Fp.ext (Nat.mod_mod n P))
+
 namespace Poseidon2
 variable {α : Type}
 
-private def forceList : List Ef → (List Ef → α) → α
+private def lift (f : Nat → Nat) : State := fun i => base (f i)
+
+private theorem get_lift (f : Nat → Nat) {i : Nat} (hi : i < 16) : get (lift f) i = base (f i) :=
+  congrArg (fun i => base (f i)) (Nat.mod_eq_of_lt hi)
+
+private def forceList : List Nat → (List Nat → α) → α
   | [], k => k []
-  | x :: xs, k => forceEf x fun x => forceList xs fun xs => k (x :: xs)
+  | x :: xs, k => force x fun x => forceList xs fun xs => k (x :: xs)
 
-private theorem forceList_eq : ∀ (xs : List Ef) (k : List Ef → α), forceList xs k = k xs
+private theorem forceList_eq : ∀ (xs : List Nat) (k : List Nat → α), forceList xs k = k xs
   | [], _ => rfl
-  | x :: xs, k => by rw [forceList, forceEf_eq, forceList_eq xs]
+  | x :: xs, k => by rw [forceList, force_eq, forceList_eq xs]
 
-/-- `k s` after the reduction of all sixteen lanes. -/
-private def forceState (s : State) (k : State → α) : α :=
-  forceList ((List.range 16).map (get s)) fun xs => k fun i => xs.getD i 0
+/-- `xs.getD i 0`. The kernel needs one step of each recursor for a position. -/
+private noncomputable def pick (xs : List Nat) : Nat → Nat :=
+  List.rec (fun _ => 0) (fun x _ rest i => Nat.casesOn i x rest) xs
 
-private theorem forceState_eq (s : State) (k : State → α) : forceState s k = k s := by
-  unfold forceState
-  rw [forceList_eq]
-  refine congrArg k (funext fun ⟨i, hi⟩ => ?_)
-  match i, hi with
-  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ | 11, _ | 12, _
-  | 13, _ | 14, _ | 15, _ => rfl
-  | _ + 16, h => exact absurd h (by omega)
+private theorem pick_eq : ∀ (xs : List Nat) (i : Nat), pick xs i = xs.getD i 0
+  | [], _ | _ :: _, 0 => rfl
+  | _ :: xs, i + 1 => pick_eq xs i
 
-/-- `external` with each block evaluated once. -/
-private def strictExternal (s : State) (k : State → α) : α :=
-  forceState (fun i => mixed s i) fun m => forceState (fun i =>
-    let j := i.val % 4
-    get m i + (get m j + get m (j + 4) + get m (j + 8) + get m (j + 12))) k
+/-- `run k` is `k` of the lanes of `s`. -/
+private def Computes (run : ((Nat → Nat) → α) → α) (s : State) : Prop :=
+  ∃ f, (∀ k, run k = k f) ∧ lift f = s
 
-private theorem strictExternal_eq (s : State) (k : State → α) :
-    strictExternal s k = k (external s) := by
-  have lane (j : Nat) (hj : j < 16) : get (fun i => mixed s i) j = mixed s j :=
-    congrArg (mixed s) (Nat.mod_eq_of_lt hj)
-  unfold strictExternal
-  rw [forceState_eq, forceState_eq]
-  refine congrArg k (funext fun i => ?_)
-  dsimp only
-  rw [lane _ i.isLt, lane _ (by omega), lane _ (by omega), lane _ (by omega), lane _ (by omega)]
+private theorem Computes.bind {run : ((Nat → Nat) → α) → α} {s t : State}
+    {next : (Nat → Nat) → ((Nat → Nat) → α) → α} (first : Computes run s)
+    (second : ∀ f, lift f = s → Computes (next f) t) :
+    Computes (fun k => run fun f => next f k) t :=
+  have ⟨f, e, same⟩ := first
+  have ⟨g, e', same'⟩ := second f same
+  ⟨g, fun k => (e _).trans (e' k), same'⟩
+
+/-- All lanes modulo `P`. -/
+private noncomputable def lanes (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  forceList ((List.range 16).map fun i => f i % P) fun xs => k (pick xs)
+
+private theorem lanes_computes (f : Nat → Nat) : Computes (α := α) (lanes f) (lift f) := by
+  refine ⟨_, fun k => forceList_eq _ _, funext fun i => ?_⟩
+  show base (pick _ i.val) = base (f i)
+  rw [pick_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range i.isLt]
+  exact base_mod _
+
+private def mixBase (a b c d j : Nat) : Nat :=
+  match j with
+  | 0 => 2 * a + 3 * b + c + d
+  | 1 => a + 2 * b + 3 * c + d
+  | 2 => a + b + 2 * c + 3 * d
+  | _ => 3 * a + b + c + 2 * d
+
+private theorem mix_base (a b c d j : Nat) :
+    base (mixBase a b c d j) = mix (base a) (base b) (base c) (base d) j := by
+  unfold mixBase mix
+  split <;> simp only [base_add, base_mul] <;> rfl
+
+private noncomputable def externalBase (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  lanes (fun i => let b := i / 4 * 4
+    mixBase (f b) (f (b + 1)) (f (b + 2)) (f (b + 3)) (i % 4)) fun m =>
+  lanes (fun i => let j := i % 4
+    m i + (m j + m (j + 4) + m (j + 8) + m (j + 12))) k
+
+private theorem external_computes (f : Nat → Nat) :
+    Computes (α := α) (externalBase f) (external (lift f)) := by
+  refine (lanes_computes _).bind fun m same => ?_
+  have lane (i : Nat) (hi : i < 16) : base (m i) = mixed (lift f) i := by
+    refine (congrFun same ⟨i, hi⟩).trans ((mix_base _ _ _ _ _).trans ?_)
+    unfold mixed
+    dsimp only
+    rw [get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega)]
+  have out : external (lift f) = lift fun i => let j := i % 4
+      m i + (m j + m (j + 4) + m (j + 8) + m (j + 12)) := funext fun i => by
+    show _ = base (m i + (m (i % 4) + m (i % 4 + 4) + m (i % 4 + 8) + m (i % 4 + 12)))
+    rw [base_add, base_add, base_add, base_add, lane _ i.isLt, lane _ (by omega), lane _ (by omega),
+      lane _ (by omega), lane _ (by omega)]
+    rfl
+  rw [out]
+  exact lanes_computes _
+
+private noncomputable def keyBase : Nat → Nat := pick Compiled.Poseidon2.keys
+
+private theorem key_base (i : Nat) : base (keyBase i) = key i := by
+  rw [keyBase, pick_eq]
   rfl
 
-/-- `k` of the state after the full rounds `rs`. -/
-private def fullRounds : List Nat → State → (State → α) → α
-  | [], s, k => k s
-  | r :: rs, s, k => forceState (fun i => (s i + fullKey r i) ^ 7) fun s =>
-    strictExternal s fun s => fullRounds rs s k
+private noncomputable def fullBase (r : Nat) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  lanes (fun i => (f i + keyBase (if r < 4 then 16 * r + i else 86 + 16 * (r - 4) + i)) ^ 7) fun f =>
+    externalBase f k
 
-private theorem fullRounds_eq : ∀ (rs : List Nat) (s : State) (k : State → α),
-    fullRounds rs s k = k (rs.foldl (fun s r => full r s) s)
-  | [], _, _ => rfl
-  | r :: rs, s, k => by
-    rw [fullRounds, forceState_eq, strictExternal_eq, fullRounds_eq rs, List.foldl_cons]
+private theorem full_computes (r : Nat) (f : Nat → Nat) :
+    Computes (α := α) (fullBase r f) (full r (lift f)) := by
+  refine (lanes_computes _).bind fun g same => ?_
+  have : (fun i => (lift f i + fullKey r i) ^ 7) = lift g := same.symm ▸ funext fun i => by
+    show _ = base (_ ^ 7)
+    rw [base_pow, base_add, key_base]
     rfl
+  rw [full, this]
+  exact external_computes g
 
-/-- `k` of the state after `n` partial rounds, with one sum of the lanes in each. -/
-private def firstRounds (s : State) : Nat → (State → α) → α
-  | 0, k => k s
-  | n + 1, k => firstRounds s n fun s => forceEf ((s 0 + partialKey n) ^ 7) fun x =>
-    forceEf (sumTo (get (replace s x)) 16) fun sum =>
-      forceState (fun i => sum + replace s x i * diag i) k
+private def sumBase (f : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => sumBase f n + f n
 
-private theorem firstRounds_eq (s : State) : ∀ (n : Nat) (k : State → α),
-    firstRounds s n k = k (partialRounds s n)
-  | 0, _ => rfl
-  | n + 1, k => by
-    rw [firstRounds, firstRounds_eq s n, forceEf_eq, forceEf_eq, forceState_eq]
+private def replaceBase (f : Nat → Nat) (x i : Nat) : Nat := if i = 0 then x else f i
+
+private noncomputable def partialBase (j : Nat) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  force ((f 0 + keyBase (64 + j)) ^ 7 % P) fun x =>
+    force (sumBase (replaceBase f x) 16 % P) fun sum =>
+      lanes (fun i => sum + replaceBase f x i * pick Compiled.Poseidon2.diag i) k
+
+private theorem partial_computes (j : Nat) (f : Nat → Nat) :
+    Computes (α := α) (partialBase j f) (partialRound j (lift f)) := by
+  unfold partialBase
+  simp only [force_eq]
+  generalize h : replaceBase f ((f 0 + keyBase (64 + j)) ^ 7 % P) = g
+  have same : replace (lift f) ((lift f 0 + partialKey j) ^ 7) = lift g := funext fun i => by
+    rw [← h]
+    show (if i = 0 then _ else _) = base (if i.val = 0 then _ else _)
+    by_cases first : i = 0
+    · rw [ite_eq_left first, ite_eq_left (show i.val = 0 from congrArg Fin.val first), base_mod, base_pow, base_add,
+        key_base]
+      rfl
+    · rw [ite_eq_right first, ite_eq_right fun e : i.val = 0 => first (Fin.ext e)]
+      rfl
+  have sum : ∀ n ≤ 16, base (sumBase g n) = sumTo (get (lift g)) n := by
+    intro n
+    induction n with
+    | zero => exact fun _ => rfl
+    | succ n ih =>
+      intro hn
+      rw [sumBase, base_add, ih (by omega), sumTo, get_lift _ (by omega)]
+  have out : partialRound j (lift f) =
+      lift fun i => sumBase g 16 % P + g i * pick Compiled.Poseidon2.diag i := by
+    rw [partialRound, same]
+    funext i
+    unfold internal
+    show _ = base _
+    rw [base_add, base_mul, base_mod, sum 16 (Nat.le_refl _), pick_eq]
     rfl
+  rw [out]
+  exact lanes_computes _
 
-/-- The lanes of `permute s`, evaluated strictly. -/
-private def strictPermute (s : State) : List Ef :=
-  strictExternal s fun s => fullRounds [0, 1, 2, 3] s fun s => firstRounds s 22 fun s =>
-    fullRounds [4, 5, 6, 7] s fun s => (List.range 16).map (get s)
+private noncomputable def partialsBase (f : Nat → Nat) : Nat → ((Nat → Nat) → α) → α
+  | 0, k => k f
+  | n + 1, k => partialsBase f n fun f => partialBase n f k
 
-private theorem strict_permute_eq (s : State) :
-    strictPermute s = (List.range 16).map (get (permute s)) := by
-  unfold strictPermute permute
-  rw [strictExternal_eq, fullRounds_eq, firstRounds_eq, fullRounds_eq]
-  simp only [List.foldl_cons, List.foldl_nil]
+private theorem partials_computes (f : Nat → Nat) :
+    ∀ n, Computes (α := α) (partialsBase f n) (partialRounds (lift f) n)
+  | 0 => ⟨f, fun _ => rfl, rfl⟩
+  | n + 1 => (partials_computes f n).bind fun g same => by
+    rw [partialRounds, ← same]
+    exact partial_computes n g
+
+private noncomputable def permuteBase (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  externalBase f fun f => fullBase 0 f fun f => fullBase 1 f fun f => fullBase 2 f fun f =>
+    fullBase 3 f fun f => partialsBase f 22 fun f => fullBase 4 f fun f => fullBase 5 f fun f =>
+      fullBase 6 f fun f => fullBase 7 f k
+
+private theorem permute_computes (f : Nat → Nat) :
+    Computes (α := α) (permuteBase f) (permute (lift f)) := by
+  have full (r : Nat) {s : State} (g : Nat → Nat) (same : lift g = s) :
+      Computes (α := α) (fullBase r g) (full r s) := same ▸ full_computes r g
+  exact (external_computes f).bind fun _ e => (full 0 _ e).bind fun _ e => (full 1 _ e).bind fun _ e =>
+    (full 2 _ e).bind fun _ e => (full 3 _ e).bind fun g e =>
+      (show Computes (partialsBase g 22) _ from e ▸ partials_computes g 22).bind fun _ e =>
+        (full 4 _ e).bind fun _ e => (full 5 _ e).bind fun _ e => (full 6 _ e).bind fun _ e => full 7 _ e
 
 end Poseidon2
+
+section
+open Poseidon2
+variable {α : Type}
+
+private theorem Poseidon2.lift_eq {s : State} (h : ∀ i, (s i).isBase) :
+    lift (fun i => (get s i).c0.val) = s := funext fun i => by
+  show base (get s i.val).c0.val = s i
+  rw [base, Fp.ofNat_val, get_val, ← Ef.isBase_iff.1 (h i)]
+
+private theorem tagged_isBase (a t : Fp) (c : Prop) [Decidable c] :
+    (Ef.ofBase a + if c then Ef.ofBase t else 0).isBase := by
+  split <;> exact ⟨rfl, rfl⟩
+
+private noncomputable def digestThen (f : Nat → Nat) (k : Digest → α) : α :=
+  lanes f fun f => permuteBase f fun g =>
+    force ((g 0 + f 0) % P) fun a => force ((g 1 + f 1) % P) fun b =>
+      force ((g 2 + f 2) % P) fun c => force ((g 3 + f 3) % P) fun d =>
+        k (⟨Fp.ofNat a, Fp.ofNat b, Fp.ofNat c⟩, Fp.ofNat d)
+
+private theorem digestThen_eq {f : Nat → Nat} {s : State} (h : lift f = s) (k : Digest → α) :
+    digestThen f k = k (.ofState s) := by
+  obtain ⟨f', e, same⟩ := lanes_computes (α := α) f
+  obtain ⟨g, e', out⟩ := permute_computes (α := α) f'
+  rw [same, h] at out
+  rw [h] at same
+  unfold digestThen
+  rw [e, e', force_eq, force_eq, force_eq, force_eq]
+  have lane (i : Nat) (hi : i < 16) :
+      Fp.ofNat ((g i + f' i) % P) = (get (permute s) i + get s i).c0 := by
+    rw [← out, ← same, get_lift _ hi, get_lift _ hi, ← base_add, ← base_mod]
+    rfl
+  rw [lane 0 (by decide), lane 1 (by decide), lane 2 (by decide), lane 3 (by decide)]
+  rfl
+
+private noncomputable def leafThen (cells : Fin 8 → Ef) (k : Digest → α) : α :=
+  permuteBase (fun i => (get (leafState (fun i => cells (Fin.ofNat 8 i)) 0) i).c0.val) fun g =>
+    digestThen (fun i =>
+      if i < 12 then ((cells (Fin.ofNat 8 (4 * (0 + 1) + i / 3))).limb (i % 3)).val else g i) k
+
+private theorem leafThen_eq (cells : Fin 8 → Ef) (k : Digest → α) :
+    leafThen cells k = k (quaternaryLeaf8 cells) := by
+  have start : ∀ i, (leafState (fun i => cells (Fin.ofNat 8 i)) 0 i).isBase := fun i => by
+    unfold leafState
+    split
+    · exact Ef.ofBase_isBase _
+    · split
+      · exact Ef.ofBase_isBase _
+      · exact ⟨rfl, rfl⟩
+  obtain ⟨g, e, out⟩ := permute_computes (α := α)
+    fun i => (get (leafState (fun i => cells (Fin.ofNat 8 i)) 0) i).c0.val
+  rw [lift_eq start] at out
+  unfold leafThen
+  rw [e]
+  refine digestThen_eq (s := leafState (fun i => cells (Fin.ofNat 8 i)) (0 + 1)) (funext fun i => ?_) k
+  unfold leafState
+  rw [← out]
+  show base (if i.val < 12 then _ else _) = _
+  split
+  · rw [base, Fp.ofNat_val]
+  · rfl
+
+private noncomputable def runThen (count : Fp) : List (Leaf × Leaf) → Digest → (Digest → α) → α
+  | [], s, k => k s
+  | p :: ps, s, k => leafThen (absorb count s p) fun s => runThen count ps s k
+
+private theorem runThen_eq (count : Fp) : ∀ (ps : List (Leaf × Leaf)) (s : Digest) (k : Digest → α),
+    runThen count ps s k = k (run quaternaryLeaf8 count s ps)
+  | [], _, _ => rfl
+  | p :: ps, s, k => by
+    rw [runThen, leafThen_eq, runThen_eq count ps, run, run, List.foldl_cons]
+
+/-- `aggregatePublicHash` with `quaternaryLeaf8`, evaluated strictly. -/
+private noncomputable def strictHash (leaves : List Leaf) (k : Digest → α) : Option α :=
+  if ∃ l ∈ leaves, l.zkvm = AGGREGATE_ID then none
+  else match inPairs leaves with
+    | none | some [] => none
+    | some (p :: ps) => some (runThen (Fp.ofNat leaves.length) (p :: ps) (0, 0) k)
+
+private theorem strictHash_eq (leaves : List Leaf) (k : Digest → α) :
+    strictHash leaves k = (aggregatePublicHash quaternaryLeaf8 leaves).map k := by
+  unfold strictHash aggregatePublicHash
+  split
+  · rfl
+  · generalize inPairs leaves = pairs
+    match pairs with
+    | none | some [] => rfl
+    | some (_ :: _) =>
+      dsimp only
+      rw [runThen_eq]
+      rfl
+
+end
 
 /-! ## Agreement -/
 
@@ -270,8 +478,38 @@ theorem compiled_permutation_rows_agree :
 theorem compiled_permutation_agrees :
     (List.range 16).map (Poseidon2.get (Poseidon2.permute driftState)) =
       Compiled.Drift.permuted.map fun x => Ef.ofBase (Fp.ofNat x) := by
-  rw [← Poseidon2.strict_permute_eq]
+  obtain ⟨f, e, out⟩ := Poseidon2.permute_computes (α := List Ef)
+    fun i => (Poseidon2.get driftState i).c0.val
+  rw [Poseidon2.lift_eq (s := driftState) fun _ => Ef.ofBase_isBase _] at out
+  rw [← out]
+  refine (e fun f => (List.range 16).map (Poseidon2.get (Poseidon2.lift f))).symm.trans ?_
   decide +kernel
+
+/-- The hashes of the quaternary trees: a leaf of eight cells, a leaf of sixteen base
+elements and a node. -/
+theorem compiled_tree_hashes_agree :
+    quaternaryLeaf8 (fun i => elements Compiled.Drift.Tree.cells i) =
+      driftDigest Compiled.Drift.Tree.leaf8 ∧
+    quaternaryLeaf16 (fun i => Fp.ofNat (Compiled.Drift.Tree.values.getD i 0)) =
+      driftDigest Compiled.Drift.Tree.leaf16 ∧
+    quaternaryNode (fun i => driftDigest (Compiled.Drift.Tree.children.drop (4 * i))) =
+      driftDigest Compiled.Drift.Tree.node := by
+  refine ⟨(leafThen_eq _ id).symm.trans ?_,
+    (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_,
+    (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_⟩ <;>
+    decide +kernel
+
+/-- `aggregate_public_hash` of two and of four leaves, from bytes to bytes. The keys of the
+leaves have the bytes that `encode` gives to their lanes. -/
+theorem compiled_batches_agree :
+    (aggregatePublicHash quaternaryLeaf8 (driftLeaves 2)).map digestBytes =
+      some Compiled.Drift.Tree.hash2 ∧
+    (aggregatePublicHash quaternaryLeaf8 (driftLeaves 4)).map digestBytes =
+      some Compiled.Drift.Tree.hash4 ∧
+    Compiled.Drift.Tree.batch.length = 4 ∧
+    ∀ x ∈ Compiled.Drift.Tree.batch, digestBytes (digestOfBytes x.2.1) = x.2.1 := by
+  refine ⟨(strictHash_eq _ _).symm.trans ?_, (strictHash_eq _ _).symm.trans ?_, rfl, ?_⟩ <;>
+    decide +kernel
 
 /-- The public side of the bus. -/
 theorem compiled_public_sum_agrees :

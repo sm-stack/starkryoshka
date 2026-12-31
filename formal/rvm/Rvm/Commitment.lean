@@ -13,8 +13,8 @@ namespace Rvm
 /-- Four digest lanes: three packed in one cell, then the fourth. -/
 abbrev Digest := Ef × Fp
 
-/-- The digest of eight cells, `Circuit::compress`. The permutation behind it
-is not modelled. -/
+/-- The digest of eight cells, `Circuit::compress`. The theorems of this module hold for
+any such function. The one of the circuit is `quaternaryLeaf8` of `Rvm.Chain`. -/
 abbrev Compression := (Fin 8 → Ef) → Digest
 
 /-- `ZkVmId::Aggregate`. -/

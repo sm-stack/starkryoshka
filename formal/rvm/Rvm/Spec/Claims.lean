@@ -10,7 +10,9 @@ import Rvm.Batch
 import Rvm.Chips
 import Rvm.Poseidon2
 import Rvm.Memory
+import Rvm.Chain
 import Rvm.Trace
+import Rvm.Transcript
 
 /-! What this package proves about the two aggregates.
 
@@ -41,14 +43,16 @@ structure ConstructiveClaims : Prop where
     ∀ w, packControl (unpackControl w) = w
 
   /-- The constants of the models are those of the Rust crate: the modulus, one
-  half, the capacity and batch tags, the fold generator, the aggregate ID and key,
-  and the cells of the public words in both commitment slices. -/
+  half, the tags of the program hash, the transcript, both kinds of tree leaves, tree
+  nodes and batches, the fold generator, the aggregate ID and key, and the cells of the public words in both commitment slices. -/
   model_constants_match_rust :
     Compiled.Constants.modulus = P ∧
     Fp.ofNat Compiled.Constants.half = Digits.HALF ∧
     Fp.ofNat Compiled.Constants.hashTag = HASH_TAG ∧
     Fp.ofNat Compiled.Constants.transcriptTag = TRANSCRIPT_TAG ∧
     Fp.ofNat Compiled.Constants.leafTag = LEAF_TAG ∧
+    Fp.ofNat Compiled.Constants.leaf16Tag = Bus.LEAF16 ∧
+    Fp.ofNat Compiled.Constants.nodeTag = Chips.NODE_TAG ∧
     Fp.ofNat Compiled.Constants.batchTag = AGG_LEAF_V1 ∧
     Fp.ofNat Compiled.Constants.foldGenerator = ROOT16 ∧
     Fp.ofNat Compiled.Constants.aggregateId = AGGREGATE_ID ∧
@@ -60,7 +64,8 @@ structure ConstructiveClaims : Prop where
   `Aggregate4::KEY`: their words and control entries are canonical, their positions
   lie in the blocks of their chips, the named cells hold the constants of the
   commitment, and the digest that was exported with the slice equals the exported
-  digest of the key.
+  digest of the key. The Merkle chains of all folds of the program, also those of the
+  child verifiers, are disjoint ranges of permutations.
 
   Lean does not hash the chunks. That they are chunks of the program with this
   digest is checked by the Rust test alone, in `slice` of `lean_export.rs`. -/
@@ -193,9 +198,13 @@ structure ConstructiveClaims : Prop where
     ∀ p₁ ∈ Compiled.Budget.admittedBoth, ∀ p₂ ∈ Compiled.Budget.admittedBoth,
       2 * total (aggregateLayerError machine2.layout) [single p₁, single p₂] ≤ Q.pow2 128
 
-  /-- At the one exported sample, the models take the values of the Rust
-  constraints: all 47 digit equations, the capacity equation, `hash_end` and all 24
-  selectors of both keys, which are 48 values. -/
+  /-- At the one exported sample, the models take the values of the Rust crate:
+  - all 47 digit equations, the capacity equation, `hash_end` and all 24 selectors of both
+    keys, which are 48 values,
+  - `quaternary::leaf` of eight cells and of sixteen base elements, and `quaternary::node`,
+  - `aggregate_public_hash` of two and of four leaves, with `quaternaryLeaf8` as the
+    compression. Keys, hashes and results are compared as the bytes of `encode`, which
+    are big-endian words. -/
   rust_lean_drift_sample_matches :
     (Compiled.Drift.digits.length = 47 ∧ ∀ i < 47,
       Digits.equation (elements Compiled.Drift.main) i = elements Compiled.Drift.digits i) ∧
@@ -206,11 +215,23 @@ structure ConstructiveClaims : Prop where
         element Compiled.Drift.Two.hashEnd ∧
       hashEnd machine4.layout machine4.restarts (elements Compiled.Drift.selectors) =
         element Compiled.Drift.Four.hashEnd) ∧
-    ∀ i < 24,
+    (∀ i < 24,
       markedAtPoint machine2.layout machine2.restarts (elements Compiled.Drift.point) i =
         elements Compiled.Drift.Two.selectors i ∧
       markedAtPoint machine4.layout machine4.restarts (elements Compiled.Drift.point) i =
-        elements Compiled.Drift.Four.selectors i
+        elements Compiled.Drift.Four.selectors i) ∧
+    (quaternaryLeaf8 (fun i => elements Compiled.Drift.Tree.cells i) =
+        driftDigest Compiled.Drift.Tree.leaf8 ∧
+      quaternaryLeaf16 (fun i => Fp.ofNat (Compiled.Drift.Tree.values.getD i 0)) =
+        driftDigest Compiled.Drift.Tree.leaf16 ∧
+      quaternaryNode (fun i => driftDigest (Compiled.Drift.Tree.children.drop (4 * i))) =
+        driftDigest Compiled.Drift.Tree.node) ∧
+    (aggregatePublicHash quaternaryLeaf8 (driftLeaves 2)).map digestBytes =
+      some Compiled.Drift.Tree.hash2 ∧
+    (aggregatePublicHash quaternaryLeaf8 (driftLeaves 4)).map digestBytes =
+      some Compiled.Drift.Tree.hash4 ∧
+    Compiled.Drift.Tree.batch.length = 4 ∧
+    ∀ x ∈ Compiled.Drift.Tree.batch, digestBytes (digestOfBytes x.2.1) = x.2.1
 
   /-- At the same sample, each equation of every other chip: a gate, a dot, a seventh
   power, an equality, the fixed and the constant cells, both rows of both folds, and of
@@ -387,7 +408,7 @@ structure AlgebraicClaims : Prop where
     (Machine.four machine4).serialized = (Compiled.Four.id, Compiled.Four.tag)
 
   /-- The commitments inside the programs of `Aggregate::KEY` and `Aggregate4::KEY`, on
-  all lanes of the exported chunks. The assignment of completeness sets the other cells
+  all lanes of their chunks. The assignment of completeness sets the other cells
   of the child verifiers to zero, so it does not show that a verifier accepts. Every
   fold is a compression, so no fold row holds for want of its preconditions. -/
   aggregate_k2_k4_commit_sound_complete_and_separated :
@@ -436,22 +457,21 @@ structure AlgebraicClaims : Prop where
       Bus.rowConstraint s m next program hashEnd lookups alpha = batch alpha 82 fun i =>
         if i < 68 then Chips.equation s m next program hashEnd i else lookups (i - 68)
 
-  /-- The two rows of an extension fold in the mode of a compression, with zero coins, on
-  the cells of a fold row `f`. Its value is the mean of the sixteen leaf cells and its
-  point is `7^16`, so the arbitrary fold of `FoldRow.Holds` is `compressionFolding`. That
-  the Merkle chain of the leaf ends in the point `7` is a hypothesis, and nothing here
-  says that the digest cells have the compression of the leaf. `accepted_trace_sound`
-  derives all other hypotheses from an accepted trace. -/
-  compression_fold_rows_sound :
-    ∀ (s s' m m' next : Nat → Ef) (a : Assignment) (f : FoldRow),
-      (s Sel.EXT = 1 ∧ s Sel.BASE = 0 ∧ s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0) →
-      (s' (Sel.EXT + 1) = 1 ∧ s' Sel.BASE = 0 ∧ s' (Sel.BASE + 1) = 0 ∧ s' Sel.EXT = 0) →
+  /-- The two rows of a fold, by their equations alone. The value in port 5 of the second row
+  is the fold of the sixteen values of the first row over the coset of the point in column
+  19, with the four coins in the ports 1 to 4. The point of the value is the sixteenth power.
+  The values of an extension fold are its ports. A base fold batches two leaves with the coin
+  in port 12. The Merkle chain provides the point (`merkle_chain_sound`). -/
+  fold_rows_sound :
+    ∀ (base : Bool) (s s' m m' next : Nat → Ef),
+      (s Sel.BASE = (if base then 1 else 0) ∧ s Sel.EXT = (if base then 0 else 1) ∧
+        s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0) →
+      (s' Sel.BASE = 0 ∧ s' Sel.EXT = 0 ∧ s' (Sel.BASE + 1) = (if base then 1 else 0) ∧
+        s' (Sel.EXT + 1) = (if base then 0 else 1)) →
       (∀ i < Chips.COUNT, Chips.folds s m m' i = 0) →
       (∀ i < Chips.COUNT, Chips.folds s' m' next i = 0) →
-      (∀ k < 16, port m k = a (f.leaf + k)) → (∀ i < 4, port m' (1 + i) = a (f.coins + i)) →
-      port m' 5 = a f.value → port m' 13 = a (f.value + 1) → m' 19 = 7 → f.Compresses a →
-      a f.value = (Chips.compressionFolding fun i => a (f.leaf + i)).1 ∧
-        a (f.value + 1) = (Chips.compressionFolding fun i => a (f.leaf + i)).2
+      port m' 5 = Chips.cosetFold (Chips.foldValues base m) (m' 19) (fun j => port m' (1 + j)) ∧
+        port m' 13 = m' 19 ^ 16
 
   /-- Three permutation rows whose constraints vanish at 68 distinct `alpha`.
   - They vanish there exactly if the columns are a trace: every full round, every
@@ -510,22 +530,56 @@ structure AlgebraicClaims : Prop where
           (∀ i < 9, T.memory l (Bus.PUBLIC_CELL + i) = Ef.ofBase (words i)) ∧
           ∀ i < 16 * l.constants, (T.memory l (16 + i)).isBase)
 
+  /-- The Merkle chains of an accepted trace. Row `r` is the second row of a fold, and
+  `Requests` says that it has a chain `i`: both `0` and `1` for a base fold, `0` for an
+  extension fold. It asks for the permutations `chainFirst` to `chainLast`, on the leaf from
+  the cell `chainCell`. Then the chain has absorbed some number of blocks and climbed some
+  path, one permutation each, for any number of levels:
+  - the four digest lanes of row `r` are the root of this path from this leaf,
+  - the index lane of row `r` is the position of the path, and column 19 is the point `7 g^index`
+    of the coset, for the generator `g` of the row,
+  - `g` to the power `4^levels` is `ROOT16`. This fixes the number of levels, and so also the
+    number of blocks.
+  `Alone` says that no other fold of the program has a chain that starts inside this one. It
+  is a fact about the program and not about the trace: without it, a program could let the
+  first chain end in the digest of the second. In a program with a `Canonical` slice that the
+  trace absorbs, it holds for every fold, also of the child verifiers.
+
+  In particular, an extension fold with two permutations and the generator `ROOT16` has the
+  point `7`, and its digest is `quaternaryLeaf8` of the first eight cells. -/
+  merkle_chain_sound :
+    (∀ (g : Fp) (m n : Nat), g ^ 4 ^ m = ROOT16 → g ^ 4 ^ n = ROOT16 → m ≤ 14 ∧ n = m) ∧
+    ∀ (l : Layout) (restarts : List Nat) (T : Trace) (program words : Nat → Fp),
+      T.Accepted l restarts program words →
+      (∀ base r i, Trace.Requests l base r i → T.chainFirst r i ≤ T.chainLast r i →
+        T.Alone l r i → ∃ blocks path, T.Opens l base r i blocks path) ∧
+      (∀ s : ProductionSlice, s.Canonical l → T.Absorbs s → ∀ base r i,
+        Trace.Requests l base r i → T.chainFirst r i ≤ T.chainLast r i ∧ T.Alone l r i) ∧
+      ∀ r, Trace.Requests l false r 0 → T.Alone l r 0 →
+        T.chainLast r 0 + 1 = T.chainFirst r 0 + 2 → T.main r 36 = ROOT16 →
+        T.row r 19 = 7 ∧
+          triple (T.row r) 24 = (quaternaryLeaf8 fun i => T.memory l (T.chainCell r 0 + i)).1 ∧
+          T.main r 27 = (quaternaryLeaf8 fun i => T.memory l (T.chainCell r 0 + i)).2
+
   /-- The rows of an accepted trace, on its memory. `T.absorbed i` is chunk `i` that the
   permutations of the program hash absorb.
-  - Rows of gates, dots and digits satisfy the instructions of their chunk.
+  - Rows of gates, dots, digits, seventh powers and equalities satisfy the instructions of
+    their chunk. A seventh power row has `out = (x + y)^7` in each of four lanes, and the
+    cubes in its four ports without wires. An equality
+    row does not compare two cells: it multiplies a weight by eight factors
+    `c_i (x^(2^i) - 1) + 1` of an equality polynomial, and squares the point eight times.
   - Rows `3 p` to `3 p + 2` prove permutation `p`.
   - The claimed program digest is the sponge hash of the absorbed chunks. Two programs
     with one digest are a collision of this hash, which no claim excludes.
-  - The two rows of an extension fold satisfy the fold row in their chunks, with
-    `compressionFolding` for the fold, if `ChainEnds` holds for the second row `r + 1`. That
-    is: if the fold is a compression, column 19 of this row is `7`, columns 24 to 26 are the
-    first cell of the digest `C` of the first eight leaf cells, and column 27 is the lane
-    after it. The Merkle chain of the leaf delivers these five columns on the bus. The leaf,
-    coins, value, point, index, generator and digest cells are read from the memory, and
-    the value and the point follow from the equations.
-  - The trace satisfies a slice whose chunks it absorbs, if `ChainsEnd`, which is
-    `ChainEnds` for each fold of the slice. `Canonical` and `PinsFixedPublic` are facts
-    about the slice alone. -/
+  - The two rows of an extension or a base fold (`FoldRow.Opens`, `BaseFoldRow.Opens`):
+    the digest cells are the root of a path from the leaf in the memory at the position in
+    the index cell, and the value cell is the fold of the leaf at the point of this position.
+    A base fold has two leaves at one position, and folds their combination with the
+    batching coin. The hypothesis `Alone` is that of `merkle_chain_sound`.
+  - An extension fold that opens is a compression with `quaternaryLeaf8`, if it has the
+    preconditions of one (`FoldRow.Holds`).
+  - The trace satisfies a slice whose chunks it absorbs. `Canonical` and `PinsFixedPublic`
+    are facts about the slice alone. -/
   accepted_trace_sound :
     ∀ (l : Layout) (restarts : List Nat) (T : Trace) (program words : Nat → Fp),
       T.Accepted l restarts program words →
@@ -535,38 +589,67 @@ structure AlgebraicClaims : Prop where
         ∀ g ∈ decodeDotRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l)) ∧
       (∀ r, l.digitsStart ≤ r → r < l.equalityStart → ∀ d,
         decodeDigitRow (T.absorbed (r - l.programStart)) = some d → d.Holds (T.memory l)) ∧
+      (∀ r, l.sboxesStart ≤ r → r < l.gatesStart →
+        (∀ g ∈ decodeSboxRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l)) ∧
+          ∀ i < 4, port (T.row r) (12 + i) = (port (T.row r) i + port (T.row r) (4 + i)) ^ 3) ∧
+      (∀ r, l.equalityStart ≤ r → r < l.dotsStart →
+        (decodeEqualityRow (T.absorbed (r - l.programStart))).Holds (T.memory l)) ∧
       (∀ p < l.permutations,
         Poseidon2.IsTrace (T.row (3 * p)) (T.row (3 * p + 1)) (T.row (3 * p + 2))) ∧
       (∀ i : Fin 4, Ef.ofBase (program i) = Trace.sponge T.absorbed l.hash i) ∧
-      ∀ C : Compression,
-        (∀ r, r % 2 = 0 → l.extStart ≤ r → r + 1 < l.digitsStart → ∀ f,
-          decodeFoldRow (T.absorbed (r - l.programStart))
-            (T.absorbed (r + 1 - l.programStart)) = some f →
-          T.ChainEnds l C (r + 1) f → f.Holds C Chips.compressionFolding (T.memory l)) ∧
-        ∀ s : ProductionSlice, s.Canonical l → s.PinsFixedPublic → T.Absorbs s →
-          T.ChainsEnd l C s → s.Satisfies C Chips.compressionFolding words (T.memory l)
+      (∀ r, l.programStart ≤ r → l.block r = some Sel.EXT → ∀ f,
+        decodeFoldRow (T.absorbed (r - l.programStart))
+          (T.absorbed (r + 1 - l.programStart)) = some f →
+        T.Alone l (r + 1) 0 → ∃ blocks path, f.Opens (T.memory l) blocks path) ∧
+      (∀ r, l.programStart ≤ r → l.block r = some Sel.BASE → ∀ f,
+        decodeBaseFoldRow (T.absorbed (r - l.programStart))
+          (T.absorbed (r + 1 - l.programStart)) = some f →
+        (∀ i ≤ 1, T.Alone l (r + 1) i) → ∃ path₀ path₁, f.Opens (T.memory l) path₀ path₁) ∧
+      (∀ (f : FoldRow) (blocks : Nat) (path : List Level), f.Opens (T.memory l) blocks path →
+        f.Holds quaternaryLeaf8 Chips.compressionFolding (T.memory l)) ∧
+      ∀ s : ProductionSlice, s.Canonical l → s.PinsFixedPublic → T.Absorbs s →
+        s.Satisfies quaternaryLeaf8 Chips.compressionFolding words (T.memory l)
+
+  /-- The transcript of an accepted trace, on its two tapes. The input of the permutation of
+  block `b` is that of an overwrite sponge over the first tape: four cells in the rate, and
+  in the capacity what the last permutation left, or the empty transcript at block zero and
+  at every restart (`transcriptInput`). Block `b + 1` of the second tape has the four
+  challenges of its output, if there is such a block. The output of the last block is not
+  written. From a restart to the next one this is a transcript of its own, which depends on
+  no cell before the restart. That these challenges are as good as random is no claim. -/
+  transcript_tape_sound :
+    (∀ (l : Layout) (restarts : List Nat) (T : Trace) (program words : Nat → Fp),
+      T.Accepted l restarts program words → ∀ b < l.transcript,
+        let input := transcriptInput (fun c => T.memory l (l.tapeIn + c)) restarts b
+        T.input (l.hash + 1 + b) = input ∧
+        (b + 1 < l.transcript → ∀ j < 4, T.memory l (l.tapeOut + 4 * (b + 1) + j) =
+          challenge (Poseidon2.permute input) j)) ∧
+    ∀ (tape : Nat → Ef) (restarts : List Nat) (s k : Nat), (s = 0 ∨ s ∈ restarts) →
+      (∀ b, s < b → b ≤ s + k → b ∉ restarts) →
+      transcriptInput tape restarts (s + k) = transcriptInput (fun c => tape (4 * s + c)) [] k
 
   /-- An accepted trace of either key, with the program digest of the key as the claimed
   digest. This digest is the sponge hash of the chunks that the trace absorbs. The trace
-  commits to the statements in the cells of its children under two hypotheses.
-  - `Absorbs`: the program hash absorbs the exported constants, folds, digits, dots and
-    gates at their positions. The program of the key has these chunks and the same digest,
-    which the Rust test checks. So a trace that absorbs other chunks than this program
-    gives a collision of the sponge. Its collision resistance is what connects the digest
-    to `Absorbs`, and it is assumed.
-  - `ChainsEnd`: the Merkle chain of each exported fold delivers the point `7` and the
-    digest `C` of its leaf, as in `accepted_trace_sound`. `C` is any function, so this also
-    says which one the chains compute. -/
-  accepted_trace_commits : ∀ (C : Compression) (T : Trace) (words : Nat → Fp),
+  commits to the statements in the cells of its children: its nine public words are `4`,
+  `AGGREGATE_VKEY_V1` and `aggregate_public_hash` of their leaves, for the quaternary tree
+  hash over Poseidon2.
+
+  The one hypothesis about the trace is `Absorbs`: the program hash absorbs the exported
+  chunks, which are the constants, folds, digits, dots and gates of the commitment and the
+  chains of all folds, at their positions. The program of the key has these chunks and the
+  same digest, which the Rust test checks. So a trace that absorbs other chunks than this
+  program gives a collision of the sponge. Its collision resistance is what connects the
+  digest to `Absorbs`, and it is assumed. -/
+  accepted_trace_commits : ∀ (T : Trace) (words : Nat → Fp),
     let key2 := fun i => Fp.ofNat (programHash2.getD i 0)
     let key4 := fun i => Fp.ofNat (programHash4.getD i 0)
     (T.Accepted machine2.layout machine2.restarts key2 words →
       (∀ i : Fin 4, Ef.ofBase (key2 i) = Trace.sponge T.absorbed machine2.layout.hash i) ∧
-      (T.Absorbs aggregate2CommitSlice → T.ChainsEnd machine2.layout C aggregate2CommitSlice →
-        CommitSpec C (T.memory machine2.layout) words aggregate2ChildPorts)) ∧
+      (T.Absorbs aggregate2CommitSlice →
+        CommitSpec quaternaryLeaf8 (T.memory machine2.layout) words aggregate2ChildPorts)) ∧
     (T.Accepted machine4.layout machine4.restarts key4 words →
       (∀ i : Fin 4, Ef.ofBase (key4 i) = Trace.sponge T.absorbed machine4.layout.hash i) ∧
-      (T.Absorbs aggregate4CommitSlice → T.ChainsEnd machine4.layout C aggregate4CommitSlice →
-        CommitSpec C (T.memory machine4.layout) words aggregate4ChildPorts))
+      (T.Absorbs aggregate4CommitSlice →
+        CommitSpec quaternaryLeaf8 (T.memory machine4.layout) words aggregate4ChildPorts))
 
 end Rvm.Spec

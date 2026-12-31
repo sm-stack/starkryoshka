@@ -1,5 +1,6 @@
 import Rvm.Spec.Types
 import Rvm.Memory
+import Rvm.Chain
 import Rvm.Compiled.Budget
 import Rvm.Compiled.Drift
 import Rvm.Compiled.Machines
@@ -21,22 +22,14 @@ No claim covers the following. Each is an assumption of the security argument.
 
 - **Hand-written models.** `Chips`, `Poseidon2`, `Bus`, `Digits` and `Restart` restate
   the constraints of `core/rvm/src/air.rs`. `Drift` compares every chip, the lookup terms,
-  the whole constraint and one permutation at one sample. It does not prove that the
-  formulas are equal. `Layout.Valid` and `aggregatePublicHash` restate `Layout::is_valid`
-  and the native `aggregate_public_hash`, and nothing compares these two. `Trace.next` and
-  the running sum read zero after the last row. This restates the shifted kernel in
-  `kernels` of `core/rvm/src/proof.rs`, which does not wrap around. `Drift` samples a
-  single row with its next columns given, so it cannot detect another rule there.
-- **Merkle chains of the folds.** For the two rows of an extension fold,
-  `accepted_trace_sound` derives the leaf, coins, value, point, index, generator and digest
-  cells and the folded value. What is left is `Trace.ChainEnds`, about the second row `r` of
-  a fold that is a compression: column 19 of `r` is `7`, columns 24 to 26 are the first cell
-  of the digest `C` of the first eight leaf cells, and column 27 is the lane after it. Row
-  `r` takes these five columns from the bus, in the tuple with tag 5 that a chain sends at
-  its last permutation. `Chips` and `Bus` have the equations and terms of a chain, but no
-  claim follows one from its leaf to this tuple. `C` is any function in the claims. The
-  hypothesis is meant for the one that the chains compute, `leaf_digest` of
-  `core/rvm/src/circuit.rs` on two blocks, and can be false for others.
+  the whole constraint and one permutation at one sample, one digest of each kind of leaf
+  and of a node, and `aggregatePublicHash` with the native `aggregate_public_hash` for one
+  batch of two and one of four. It does not prove that the formulas are equal. It has no
+  batch that the native function refuses. `Layout.Valid` restates `Layout::is_valid`, and
+  nothing compares these two. `Trace.next` and the running sum read zero after the last
+  row. This restates the shifted kernel in `kernels` of `core/rvm/src/proof.rs`, which does
+  not wrap around. `Drift` samples a single row with its next columns given, so it cannot
+  detect another rule there.
 - **Existence of accepted traces.** No claim says that a trace with `Trace.Accepted`
   exists. The Rust tests prove and verify aggregates of two and four children, under keys
   of a test policy.
@@ -44,16 +37,19 @@ No claim covers the following. Each is an assumption of the security argument.
   programs. It checks that the exported chunks are part of the program whose digest is
   `KEY.program`, that they include every row that `leaf` and `commit` add, so that no
   other chunk belongs to the commitment, and that the ports are exactly the cells
-  that each child verifier reads as its statement.
+  that each child verifier reads as its statement. `chains` has the second row of every
+  fold. Lean checks that there is one for each fold of the layout.
 - **Program hash.** In `accepted_trace_commits` the claimed digest is `programHash2` or
   `programHash4`, and it is the sponge hash of the chunks that the trace absorbs. That the
-  exported constants, folds, digits, dots and gates are among them is the hypothesis
-  `Trace.Absorbs`. The program of the key has these chunks and this digest, so a trace that
+  exported constants, folds, digits, dots, gates and chains are among them is the
+  hypothesis `Trace.Absorbs`, the only one about the trace. The program of the key has these chunks and this digest, so a trace that
   absorbs another program gives a collision of the sponge. That nobody finds one is
   assumed. Lean does not compute the digest of a program.
-- **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation.
-  That collisions of a compression made from it are hard to find is not proved, and
-  `Compression` stays an arbitrary function.
+- **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation,
+  and in `accepted_trace_commits` the compression is `quaternaryLeaf8`, made from it. That
+  collisions of this function, or of a tree over `quaternaryNode`, are hard to find is not
+  proved. `batch_binding_and_domain_separation` returns a collision and holds for any
+  compression.
 - **Challenges.** `logup_memory_coherent` and the claims about chips need constraints that
   vanish at several values of `alpha` and `gamma`, and a `beta` that separates the tuples
   of a trace. A verifier draws one of each. The probability that one draw misleads it is
@@ -61,7 +57,10 @@ No claim covers the following. Each is an assumption of the security argument.
   The same holds for the zerocheck and the commitment that carry the constraints to a
   verifier.
 - **Child verifiers.** The rest of the program of a key is the recursive WHIR
-  verifier of each child. No claim says that a child has a valid proof.
+  verifier of each child. `accepted_trace_sound`, `merkle_chain_sound` and
+  `transcript_tape_sound` say what each of its rows means, for the chunks that the trace
+  absorbs. Its chunks are not exported, apart from the rows in `chains`, and no claim puts
+  its rows together. So no claim says that a child has a valid proof.
 - **Lower layers.** The errors in `Budget` are results of `soundcalc`. Their
   derivation, and that a real child has the errors of its profile, is not proved.
 - **Fiat–Shamir and extraction.** That a false aggregate implies one of the added
@@ -84,8 +83,8 @@ abbrev programHash4 : List Nat := Compiled.Four.program
 /-! ## Commitments of the programs of both keys, from `Finished::chunks` -/
 
 /-- The part of a program that commits to the children: all constants, and every
-packed chunk that has a row of `leaf` or `commit`, with its position. The Rust test
-takes them from the programs whose digests are `Aggregate::KEY.program` and
+packed chunk that has a row of `leaf` or `commit`, with its position. The field `chains`
+also has the second row of every fold of the child verifiers. The Rust test takes them from the programs whose digests are `Aggregate::KEY.program` and
 `Aggregate4::KEY.program`. -/
 abbrev aggregate2CommitSlice : ProductionSlice := Compiled.Production.Two.slice
 abbrev aggregate4CommitSlice : ProductionSlice := Compiled.Production.Four.slice
@@ -141,6 +140,21 @@ def driftSelectors : Nat → Ef := elements Compiled.Drift.Bus.allSelectors
 
 /-- The input of the sampled permutation, the first lanes of sixteen columns. -/
 def driftState : Poseidon2.State := fun i => Ef.ofBase (elements Compiled.Drift.main i).c0
+
+/-- A digest from its exported lanes. -/
+def driftDigest (lanes : List Nat) : Digest := .ofLanes fun i => Fp.ofNat (lanes.getD i 0)
+
+/-- `Digest` from 32 bytes, four big-endian words. -/
+def digestOfBytes (bytes : List Nat) : Digest := .ofLanes fun i => Fp.ofNat (lane bytes i)
+
+/-- `encode`: four big-endian words of eight bytes. -/
+def digestBytes (d : Digest) : List Nat :=
+  (List.range 4).flatMap fun i => (List.range 8).map fun j => (d.lane i).val / 256 ^ (7 - j) % 256
+
+/-- The first `n` leaves of the exported batch. A leaf has an identifier and the bytes of
+its chain key and of the hash of its public values. -/
+def driftLeaves (n : Nat) : List Leaf := (Compiled.Drift.Tree.batch.take n).map fun x =>
+  ⟨Fp.ofNat x.1, digestOfBytes x.2.1, fun i => Fp.ofNat (lane x.2.2 i)⟩
 
 /-- Lookup term `k` of the exported row. -/
 def driftTerm (l : Layout) (k : Nat) : Bus.Term :=

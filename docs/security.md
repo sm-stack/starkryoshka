@@ -163,33 +163,37 @@ The following obligations are specific to aggregation.
 - **Mechanization.** [`formal/rvm`](../formal/rvm/README.md) proves parts of the
   aggregate relation:
   - the restarts and selectors for the layouts of `Aggregate::KEY` and `Aggregate4::KEY`;
-  - that the lookup argument gives each memory cell one value, that gate, dot and digit
-    rows enforce their instructions, that the rows of an extension fold do so up to what
-    their Merkle chain delivers, and that three permutation rows compute Poseidon2. All of
-    this holds if the constraints vanish at enough distinct challenges, none of them a pole,
-    for a `beta` that separates the tuples of the trace, with auxiliary columns fixed for
-    each `gamma`;
+  - that the lookup argument gives each memory cell one value, that gate, dot, digit,
+    seventh power and equality rows enforce their instructions, and that three permutation
+    rows compute Poseidon2;
+  - that the Merkle chain of a fold authenticates its leaf for the root and the index in
+    the cells of the fold, for any depth, that the two rows of an extension or a base fold
+    interpolate the leaf at the point of this index, and that the transcript permutations
+    are an overwrite sponge over the first tape with the given restarts;
   - soundness and completeness of the `leaf` and `commit` rows inside the programs of
     both keys (`aggregate_k2_k4_commit_sound_complete_and_separated`), read from the
     packed program chunks that a Rust test exports.
 
-  So a trace that satisfies the constraints of either key in this sense, with the program
-  digest of the key, commits to the statements of its children under two hypotheses that
-  are not proved:
-  - Its program hash absorbs the chunks of the commitment at their positions
-    (`Trace.Absorbs`). The digest of the key is proved to be the sponge hash of what the
-    trace absorbs. That this is the program of the key is the collision resistance of the
-    sponge.
-  - The Merkle chain of each fold of the commitment delivers the point `7` and the digest
-    of the first eight leaf cells to the second row of the fold (`Trace.ChainEnds`). The
-    value and the point of the fold, and all cells that its rows read, are proved.
+  The statements about a trace hold if the constraints vanish at enough distinct
+  challenges, none of them a pole, for a `beta` that separates the tuples of the trace, with
+  auxiliary columns fixed for each `gamma`. A trace that satisfies the constraints of either
+  key in this sense, with the program digest of the key, commits to the statements of its
+  children, with `quaternaryLeaf8` over Poseidon2 for the compression. This has one
+  hypothesis that is not proved: the program hash of the trace absorbs the exported chunks
+  at their positions (`Trace.Absorbs`). The digest of the key is proved to be the sponge
+  hash of what the trace absorbs. That this is the program of the key is the collision
+  resistance of the sponge.
 
-  The compression is an arbitrary function. The models are hand-written, and Lean compares
-  them with the Rust constraints at one sample. That an accepted trace exists is not
-  mechanized. The Merkle chains, the recursive verifier of each child, the step from many
-  challenges to one and Fiat–Shamir are outside, so it does not prove that the children are
-  valid. The claims with all hypotheses are in
-  [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
+  The models are hand-written, and Lean compares them with Rust at one sample: the whole
+  constraint at one row, one permutation, the tree hashes and the public hash of one batch
+  of two and of four children. In the model the next row and the running sum read zero
+  after the last row, because the shifted kernel of the prover does not wrap around. The
+  sample cannot detect another rule there.
+
+  That an accepted trace exists is not mechanized. The recursive verifier of each child is
+  not put together from its rows, and the step from many challenges to one and Fiat–Shamir
+  are outside, so the package does not prove that the children are valid. The claims with
+  all hypotheses are in [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
 - **Mechanized budget.** The same package proves these statements about two and
   four children in exact arithmetic. All other figures of this section and the
   next come from `soundcalc` alone.

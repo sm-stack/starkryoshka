@@ -1,5 +1,6 @@
 import Rvm.Compiled.Commit
 import Rvm.Compiled.Machines
+import Rvm.Memory
 
 /-! Theorems about the exported keys and circuits of the two aggregates.
 
@@ -21,6 +22,8 @@ theorem compiled_constants_agree :
     Fp.ofNat Compiled.Constants.hashTag = HASH_TAG ∧
     Fp.ofNat Compiled.Constants.transcriptTag = TRANSCRIPT_TAG ∧
     Fp.ofNat Compiled.Constants.leafTag = LEAF_TAG ∧
+    Fp.ofNat Compiled.Constants.leaf16Tag = Bus.LEAF16 ∧
+    Fp.ofNat Compiled.Constants.nodeTag = Chips.NODE_TAG ∧
     Fp.ofNat Compiled.Constants.batchTag = AGG_LEAF_V1 ∧
     Fp.ofNat Compiled.Constants.foldGenerator = ROOT16 ∧
     Fp.ofNat Compiled.Constants.aggregateId = AGGREGATE_ID ∧

@@ -502,13 +502,13 @@ theorem ofBase_zero : ofBase 0 = 0 := rfl
 theorem ofBase_one : ofBase 1 = 1 := rfl
 theorem ofBase_ofNat (n : Nat) : ofBase (OfNat.ofNat n) = OfNat.ofNat n := rfl
 theorem ofBase_add (x y : Fp) : ofBase (x + y) = ofBase x + ofBase y := by
-  ext <;> simp only [ofBase, add_def] <;> grobner
+  ext <;> simp only [ofBase, add_def, Semiring.add_zero]
 theorem ofBase_sub (x y : Fp) : ofBase (x - y) = ofBase x - ofBase y := by
   ext <;> simp only [ofBase, sub_def] <;> grobner
 theorem ofBase_neg (x : Fp) : ofBase (-x) = -ofBase x := by
   ext <;> simp only [ofBase, neg_def] <;> grobner
 theorem ofBase_mul (x y : Fp) : ofBase (x * y) = ofBase x * ofBase y := by
-  ext <;> simp only [ofBase, mul_def] <;> grobner
+  ext <;> simp only [ofBase, mul_def, Semiring.mul_zero, Semiring.zero_mul, Semiring.add_zero]
 
 theorem zero_ne_one : (0 : Ef) ≠ 1 := by decide
 
