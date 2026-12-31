@@ -109,8 +109,8 @@ fn dedicated<V>(r: &late::Relation, mut f: impl FnMut(Ef) -> V) -> late::Relatio
 #[derive(PartialEq, Eq, Debug)]
 enum Kind {
     Outer,
-    // The code of an aggregate also depends on where its second transcript
-    // starts, which masks do not show.
+    // The code of an aggregate also depends on where each later transcript
+    // starts, one for two children and three for four. Masks do not show it.
     Generic(Machine),
     Fixed,
     Late(Vec<u8>),

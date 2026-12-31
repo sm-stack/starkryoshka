@@ -279,6 +279,11 @@ pub fn key4() -> Result<Key<Aggregate4>, RvmError> {
 /// Derive the accepted leaf keys with this function. The last program alone
 /// shows the bridge schedule and not the work of the first proof.
 ///
+/// **leanPCS is admitted for the soundness of the wrapper alone**, without the
+/// error of its client. With that error no batch of four leanPCS leaves has 129
+/// bits: rate 1/16 has 128.743742 with 16 bits of work and 128.801122 with
+/// [`late::MoreWork`]. See `docs/security.md`.
+///
 /// # Errors
 /// Rejects a relation that [`Aggregate4::admits`] does not.
 pub fn leaf_programs4(air: &impl late::Air, key: &late::Key) -> Result<[Digest; 3], RvmError> {

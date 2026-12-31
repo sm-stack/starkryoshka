@@ -121,6 +121,8 @@ These rules are for batches of two. A chain for
 [batches of four](../docs/architecture.md#four-children) can be registered next to
 it, but its leaves need more work in their first proofs, which the last program
 does not show. **Do not give `StarkryoshkaAggregateApp` the index of that chain.**
+It reverts with `UnsupportedBatchLength` unless a batch has two leaves, so with
+that index it accepts nothing.
 
 The library reverts on empty and odd batches and on a leaf with VM ID 4. The
 order of the leaves matters, and one batch can hold the same leaf twice. Hashes

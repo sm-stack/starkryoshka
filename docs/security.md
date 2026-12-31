@@ -193,11 +193,14 @@ These batches are refused:
 | gkr-keccak at full height, Rate16 n26 | 16 | 128.846095 |
 | gkr-keccak at full height, Rate16 n26 | 22, 22, 20, 20, 20 | 128.998505 |
 | gkr-keccak at full height, Rate16 n26, below `BRIDGE_N22` | 22 | 128.836632 |
+| leanPCS Rate16 with its client | 16 | 128.743742 |
 | leanPCS Rate16 with its client | 18 | 128.801122 |
+| leanPCS Rate4 with its client | 16 | 128.746827 |
 | leanPCS Rate4 with its client | 22 | 128.893735 |
 
 No admitted profile allows a `BRIDGE_N22` bridge below all four children. For
 leanPCS the client error alone is too large, whatever the first proof is.
+`Aggregate4::admits` and `leaf_programs4` accept leanPCS for the wrapper alone.
 
 **The relation enforces less than the bound needs.** As for two children, it does
 not enforce the bridge policy. It does not enforce the work of the first proofs
@@ -207,7 +210,9 @@ in [four.rs](../core/rvm/src/aggregate/tests/four.rs) pins both facts. The bound
 holds only for leaf keys from `leaf_programs4`, or computed in the same way.
 
 The obligations above apply with 16 proofs in place of ten and three restarts in
-place of one. Each restart has the same constraint, on one row each.
+place of one. Each restart has the same constraint, on one row each. The digest
+`Aggregate4::KEY.program` covers wiring and constants and not these rows. They
+are in the protocol description, which `Aggregate4::SHRINK_PROGRAM` binds.
 
 ### Inner execution
 

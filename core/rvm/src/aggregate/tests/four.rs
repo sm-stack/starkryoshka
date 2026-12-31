@@ -151,6 +151,45 @@ fn restart_positions_are_checked() {
     assert!(!Aggregate4 { layout, ..air }.is_valid());
 }
 
+/// The program digest of the machine leaves the restarts open. Its description
+/// has all three, and the shrink program fixes the description.
+#[test]
+fn the_shrink_program_binds_every_restart() {
+    let machine = |blocks: [usize; 4]| {
+        let mut c = Circuit::new(public_words(public(ZkVmId::LeanVm, 1)));
+        for (i, blocks) in blocks.into_iter().enumerate() {
+            if i > 0 {
+                c.restart();
+            }
+            // Only the last message has padding, at the same cell every time.
+            c.absorb(&vec![ext(1); 4 * blocks - usize::from(i == 3)]);
+        }
+        let policy = Policy::insecure_test_only(8);
+        ok(Machine::four(policy, c)).key(policy)
+    };
+    let (a, b) = (machine([1, 2, 1, 1]), machine([2, 1, 1, 1]));
+    assert_eq!(
+        (a.layout.restarts, b.layout.restarts),
+        ([1, 3, 4], [2, 3, 4])
+    );
+    assert_eq!((a.layout.layout, a.program), (b.layout.layout, b.program));
+    assert_ne!(ok(a.description()), ok(b.description()));
+
+    let shrunk = |key: &Key<Aggregate4>| ok(shrink_key(Policy::SHRINK_N20, key));
+    let key = Aggregate4::KEY;
+    assert_eq!(shrunk(&key).program, Aggregate4::SHRINK_PROGRAM);
+    for i in 0..3 {
+        for restart in [key.layout.restarts[i] - 1, key.layout.restarts[i] + 1] {
+            let mut moved = key;
+            moved.layout.restarts[i] = restart;
+            assert_ne!(ok(moved.description()), ok(key.description()));
+            let shrunk = shrunk(&moved);
+            assert_eq!(shrunk.layout, Layout::SHRINK_N20);
+            assert_ne!(shrunk.program, Aggregate4::SHRINK_PROGRAM, "{i}: {restart}");
+        }
+    }
+}
+
 /// The three marked rows raise neither the degree nor the number of
 /// constraints that `soundcalc_wrapper/aggregate.py` charges.
 #[test]

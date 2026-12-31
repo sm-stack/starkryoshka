@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {AggregatePublic} from "../contracts/src/AggregatePublic.sol";
 import {IStarkryoshkaVerifier} from "./IStarkryoshkaVerifier.sol";
 
-/// @notice Base for an application that accepts one aggregate proof for a batch of statements.
+/// @notice Base for an application that accepts one aggregate proof for a batch of two statements.
 /// @dev An aggregate shows that every leaf has a valid proof under *some* programs. Its circuit does
 /// not decide which ones are approved, so this contract keeps the allowlist.
 ///
@@ -14,13 +14,21 @@ import {IStarkryoshkaVerifier} from "./IStarkryoshkaVerifier.sol";
 /// that `ProgramChainRegistry.keyOf` returns. Never fill the allowlist from `keyOf`. `_allowLeaf`
 /// takes the programs instead and requires a shrink program that only verifies `AGG_BRIDGE_N22`.
 ///
+/// **Batches of two only.** Never set `aggregateChainIndex` to the chain of an aggregate of four
+/// (`Aggregate4::programs`). Four leaves need more work in most first proofs. The last program of a
+/// leaf chain does not show that work, so `_allowLeaf` cannot check it and accepts leaves that leave a
+/// batch of four below 129 bits. `_verifyAggregate` therefore reverts for every other batch length, and
+/// a contract with the wrong index accepts nothing.
+///
 /// The application must also rebuild each `publicValuesHash` from its own state and prevent replays.
 /// One batch can hold the same leaf twice.
 abstract contract StarkryoshkaAggregateApp {
     /// @notice Trusted program chain registry.
     IStarkryoshkaVerifier public immutable verifier;
-    /// @notice Index of the aggregate chain within VM ID 4.
+    /// @notice Index within VM ID 4 of the chain for batches of two (`Aggregate::programs`).
     uint32 public immutable aggregateChainIndex;
+    /// @notice Leaves of every accepted batch. The allowlist is sound for this number alone.
+    uint256 public constant BATCH_LENGTH = 2;
 
     /// @notice Whether a batch may hold leaves of this VM ID and canonical chain key.
     mapping(uint8 vmId => mapping(bytes32 chainKey => bool)) public leafAllowed;
@@ -36,6 +44,8 @@ abstract contract StarkryoshkaAggregateApp {
     error BridgeNotQualified();
     /// @dev The VM ID and chain key of a leaf are not on the allowlist.
     error LeafNotAllowed();
+    /// @dev The batch does not have `BATCH_LENGTH` leaves.
+    error UnsupportedBatchLength();
 
     constructor(IStarkryoshkaVerifier verifier_, uint32 aggregateChainIndex_) {
         if (address(verifier_).code.length == 0) revert InvalidVerifier();
@@ -73,9 +83,10 @@ abstract contract StarkryoshkaAggregateApp {
             && (program == AggregatePublic.AGG_SHRINK_PROGRAM || program == AggregatePublic.AGG_SHRINK_N26_PROGRAM);
     }
 
-    /// @dev Revert unless every leaf is allowed and `proof` is valid for the batch in this order.
-    /// Allowed keys are canonical, so other encodings of a key are rejected as well.
+    /// @dev Revert unless the batch has two leaves, each is allowed and `proof` is valid for them in this
+    /// order. Allowed keys are canonical, so other encodings of a key are rejected as well.
     function _verifyAggregate(AggregatePublic.Leaf[] memory leaves, bytes calldata proof) internal view {
+        if (leaves.length != BATCH_LENGTH) revert UnsupportedBatchLength();
         bytes32 batch = AggregatePublic.batchHash(leaves);
         for (uint256 i; i < leaves.length; ++i) {
             if (!leafAllowed[leaves[i].vmId][leaves[i].chainKey]) revert LeafNotAllowed();

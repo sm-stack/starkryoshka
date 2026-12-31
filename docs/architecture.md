@@ -410,9 +410,10 @@ aggregate verifies under it. The frozen registry and L1 verifier are unchanged.
 **Proving.** The device proves an aggregate with the kernels of the generic
 machine. The `Machine` enum in
 [accelerator.rs](../core/rvm/src/accelerator.rs) tells the backend which of the
-two AIRs it runs. The second transcript start is one more row of an uploaded
-selector column and one factor of the row program, which is traced from the Rust
-AIR. The program cache includes the position of the restart in its key.
+three machines it runs: the generic one, the aggregate of two or the aggregate
+[of four](#four-children). Every later transcript start is one more row of an
+uploaded selector column and one factor of the row program, which is traced from
+the Rust AIR. The program cache includes the positions of all restarts in its key.
 `cuda-prove --route aggregate` starts from the two pinned children, and
 `POST /aggregate` of the [prover server](../prover/prover-cuda/README.md#aggregates)
 joins client proofs or normalized proofs.
@@ -438,11 +439,14 @@ layers above it are those of the aggregate of two. Its programs differ, so
 | Constraints, degree, lookup terms per row | 82, 8, 24 |
 | Shrink verifier rows of 16,384, before padding | 13,113 |
 
-The positions of the restarts are part of the protocol description. They must be
-nonzero, strictly increasing and inside the transcript. At each of them the
-constraints fix the capacity to `[TRANSCRIPT_TAG, 0, 0, 0]`, as they do for the
-first transcript. The nine proofs with more work need 285,212,672 expected
-grinding candidates, without the first proofs.
+The positions of the restarts are part of the protocol description, which the
+program of the shrink machine holds as a constant. `Aggregate4::SHRINK_PROGRAM`
+binds them. `Aggregate4::KEY.program` does not, since it is the digest of wiring
+and constants. The positions must be nonzero, strictly increasing and inside the
+transcript. At each of them the constraints fix the capacity to
+`[TRANSCRIPT_TAG, 0, 0, 0]`, as they do for the first transcript. The nine proofs
+with more work need 285,212,672 expected grinding candidates, without the first
+proofs.
 
 **First proofs need more work.** Four children share the error budget of two, and
 the work of most single chains is not enough. `MoreWork` in
@@ -478,8 +482,9 @@ relation and the client key, refuses first proofs that the table refuses, and
 compiles the bridge under `AGG_BRIDGE_N22`. Accept a leaf only under the chain
 key of these programs. `StarkryoshkaAggregateApp` checks the last program alone.
 That is enough for the aggregate of two and **not for this one, so do not give it
-the index of an `Aggregate4` chain.** No contract in this repository keeps an
-allowlist for batches of four yet.
+the index of an `Aggregate4` chain.** It reverts for every batch that does not
+have two leaves, so with that index it accepts nothing. No contract in this
+repository keeps an allowlist for batches of four yet.
 
 The `aggregate4` fixture joins the leaves leanVM, gkr-keccak, gkr-keccak and
 leanVM. The leanVM leaf is the one of the aggregate of two. The gkr-keccak leaf

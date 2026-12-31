@@ -343,7 +343,10 @@ def test_single_chain_first_proofs_are_refused(admitted, admitted4):
 
 @pytest.mark.parametrize("work", [[20] * 5, [22, 20, 20, 20, 20], [22, 22, 20, 20, 20]])
 def test_less_work_in_the_large_first_proof_is_refused(work):
-    """Full-height Rate16 N26 needs 22 bits in every round, for any Johnson m."""
+    """Full-height Rate16 N26 with 22 bits in none, one or two of its five rounds.
+
+    Each of these three schedules fails with its best Johnson m of 6..=15.
+    """
     client = agg.profiles4()[WORST4][1]
     def first(m):
         profile = replace(track2.N26, explicit_m=m, grinding_bits_queries=work)
@@ -378,6 +381,7 @@ def test_leanpcs_clients_are_refused_for_four(admitted4):
         for child in full.values():
             with pytest.raises(ValueError, match="below 129 bits"):
                 agg.compose4([child] * 4)
+    assert [total4(*[c] * 4) for c in weak.values()] == [128.743742, 128.746827]
     assert [total4(*[c] * 4) for c in strong.values()] == [128.801122, 128.893735]
     free = [(Fraction(0), client) for _, client in strong.values()]
     for child in free:

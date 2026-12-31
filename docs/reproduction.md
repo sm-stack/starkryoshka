@@ -156,7 +156,7 @@ transaction. There the aggregate chain has index 1, which adds 12 gas.
 |---|---:|---:|
 | `AggregatePublic.batchHash` | 245,404 | |
 | `registry.verifyFor` | 3,931,173 | 4,578,613 |
-| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,196,832 | 4,845,624 |
+| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,196,879 | 4,845,671 |
 
 ## Quick start
 

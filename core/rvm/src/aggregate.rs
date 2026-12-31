@@ -226,7 +226,15 @@ impl Air for Aggregate {
 /// The generic machine with four transcripts, as [`Aggregate`] has two.
 ///
 /// Each of the three blocks `restarts` starts from the capacity of an empty
-/// transcript. All of them belong to the protocol description.
+/// transcript.
+///
+/// **What binds the restarts.** [`Key::program`] is the digest of the wiring
+/// and the constants. It covers neither the block sizes nor the restarts, so
+/// two machines that differ only there share it. [`Air::id`] writes all three
+/// positions into [`Key::description`], which starts every transcript of the
+/// relation. The machine above verifies one description, which is a constant of
+/// its program. [`Self::SHRINK_PROGRAM`] therefore fixes the restarts, and with
+/// it every chain key of [`Self::programs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Aggregate4 {
     /// Block sizes of the machine.
@@ -238,7 +246,8 @@ pub struct Aggregate4 {
 impl Aggregate4 {
     /// Children of the aggregate.
     pub const ARITY: usize = 4;
-    /// The key that every aggregate of four is proved for.
+    /// The key that every aggregate of four is proved for. Its program alone
+    /// does not fix the restarts, see [`Aggregate4`].
     pub const KEY: Key<Self> = Key {
         policy: Policy::AGG_BRIDGE_N22,
         layout: Self {
@@ -266,7 +275,8 @@ impl Aggregate4 {
             Fp::from_u64(1_239_458_049_109_872_523),
         ],
     };
-    /// Program digest of the machine that shrinks an aggregate of four.
+    /// Program digest of the machine that shrinks an aggregate of four. It
+    /// binds the description of [`Self::KEY`] and so the restarts.
     pub const SHRINK_PROGRAM: Digest = [
         Fp::from_u64(10_608_116_377_217_996_061),
         Fp::from_u64(17_911_392_244_828_569_468),
@@ -403,6 +413,12 @@ pub struct AggregateLeaf {
     /// proof under [`Policy::BRIDGE_N22`] can also be shrunk to a valid child,
     /// whose key is the one registered for its single chain. Keep a separate
     /// list of leaf keys and do not take them from the single-chain registry.
+    ///
+    /// For an [`Aggregate`] of two this rule is enough. A leaf of an
+    /// [`Aggregate4`] also needs a first proof with the work that
+    /// [`Aggregate4::admits`] requires. Its bridge does not show that work, so
+    /// keep another list for batches of four, with keys from
+    /// [`leaf_programs4`].
     pub chain_vkey: [u8; 32],
     /// Hash of the public values.
     pub public_values_hash: [u8; 32],
