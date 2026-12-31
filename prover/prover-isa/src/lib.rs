@@ -7,7 +7,7 @@ mod poseidon2;
 
 pub use cubic::{Packed, Wide};
 
-/// Round keys prepared for [`poseidon2`].
+/// Round keys prepared for [`permute8`].
 #[cfg(target_arch = "aarch64")]
 pub use poseidon2::Keys;
 

@@ -353,26 +353,37 @@ crates forbid `unsafe` Rust, and `make verifier` builds an `unsafe`-free
 CLI. Its dependency checks exclude SIMD and architecture-specific
 crates from both the CLI and the no-default-features library graph.
 The optional [prover ISA crate](../prover/prover-isa) is outside the
-workspace and both verifier graphs. Its three `unsafe` blocks
-call AArch64 PMULL, paired SHA3 or x86-64 PCLMULQDQ kernels behind safe
-wrappers that check CPU features. Scalar code handles unsupported CPUs.
+workspace and both verifier graphs. It confines `unsafe` to three uses
+behind safe functions. AArch64 PMULL, paired SHA3 and x86-64 PCLMULQDQ
+kernels run only after a CPU feature check, and scalar code handles
+unsupported CPUs. Vector loads, stores and lane operations use only the
+NEON or SSE2 baseline or run inside those kernels. The AArch64 Poseidon2
+kernel needs only baseline NEON, and its Montgomery product is a short
+inline `asm!` block on general registers without memory access.
 The release profile uses fat LTO and one code generation unit.
 
 Local measurements cover AArch64 NEON. The Ubuntu workflow requires
 AVX2 and PCLMULQDQ and runs the field, transcript, leanVM witness and
-prover ISA unit tests with both features enabled.
+prover ISA unit tests with both features enabled. A second job runs the
+transcript, leanVM witness and prover ISA tests on an ARM64 runner.
 In `wide` 1.8.0, `src/u64x4_backend.rs` implements unsigned AVX2
 comparison by flipping bit 63 of both operands before signed
 `_mm256_cmpgt_epi64`. Less-than swaps the operands and greater-or-equal
 inverts the less-than mask. This source check covers the carry and
 borrow comparisons used in packed reduction.
 
-- Poseidon2 processes four independent width-16 states. On AArch64
+- leanVM and leanPCS leaves, tree nodes and grinding hash eight
+  independent width-16 Poseidon2 states at once and compute only the
+  four output lanes they need. On AArch64 the prover ISA crate
+  interleaves the eight states. NEON holds each lane as two 32-bit limbs
+  for the linear layers, and the integer unit computes the S-boxes with
+  Montgomery products. Other targets run two batches of four.
+- The remaining Poseidon2 callers process four states. On AArch64
   the linear layers stay packed. The S-box unpacks once, computes
   four seventh powers with lazy scalar products and repacks canonical
-  outputs. Grinding uses the same kernel with the constant part of
-  the first linear layer precomputed. The minimum-nonce rule stays
-  unchanged. AArch64 grinding staggers two four-state batches.
+  outputs. Grinding in the STARK transcript uses the same kernel with the
+  constant part of the first linear layer precomputed. AArch64 staggers
+  two such batches. The minimum-nonce rule is the same for both widths.
 - Full-width scalar products feed packed Goldilocks reduction.
   DIF butterflies and inverse DIT stages reuse the original twiddles.
 - WHIR and BEEP interpolate four adjacent pairs at the same challenge.

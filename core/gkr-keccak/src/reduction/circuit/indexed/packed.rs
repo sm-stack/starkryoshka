@@ -467,6 +467,7 @@ fn expand(l: &[[E; 2]]) -> ([E; 5], usize) {
 // plus one.
 struct Windows {
     count: usize,
+    direct: bool,
     table: Vec<u32>,
     pairs: Vec<[u32; 2]>,
     weights: Vec<E>,
@@ -478,27 +479,20 @@ struct Windows {
 )]
 impl Windows {
     fn new(count: usize) -> Self {
-        let len = if count * count <= DIRECT {
-            count * count
-        } else {
-            1 << 12
-        };
+        let square = count.checked_mul(count).filter(|&n| n <= DIRECT);
         Self {
             count,
-            table: vec![0; len],
+            direct: square.is_some(),
+            table: vec![0; square.unwrap_or(1 << 12)],
             pairs: Vec::new(),
             weights: Vec::new(),
         }
     }
 
-    fn direct(&self) -> bool {
-        self.count * self.count <= DIRECT
-    }
-
     #[inline]
     fn slot(&self, pair: [u32; 2]) -> usize {
         let [a, b] = pair.map(|x| x as usize);
-        if self.direct() {
+        if self.direct {
             return a * self.count + b;
         }
         let key = (a as u64) << 32 | b as u64;
@@ -521,7 +515,7 @@ impl Windows {
             *e = xor(*e, weight);
             return id;
         }
-        if !self.direct() && 2 * self.pairs.len() >= self.table.len() {
+        if !self.direct && 2 * self.pairs.len() >= self.table.len() {
             self.table = vec![0; 4 * self.table.len()];
             for i in 0..self.pairs.len() {
                 let slot = self.slot(self.pairs[i]);

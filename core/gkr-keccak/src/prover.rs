@@ -303,6 +303,41 @@ fn parallel_layout_matches_sequential_stream() {
     }
 }
 
+// Lanes that the batch fills completely never draw their words. All later
+// words must still come from their own positions in the stream.
+#[test]
+fn prepare_matches_sequential_stream() -> Result<(), PcsError> {
+    let seed = [31; 32];
+    // Batches of 4 are shorter than a lane, those of 64 and 256 fill it. The
+    // last also narrows the table to 30 columns.
+    for (count, width) in [(4, 32), (64, 30), (64, 32), (256, 32)] {
+        let inputs = (0..count).map(|i| [i + 1; 25]).collect();
+        let batch = KeccakBatch::trace(inputs).ok_or(PcsError::CommittedSize)?;
+        let (_, writer) = prepare::<starkryoshka_leanpcs::Poseidon2Rate4>(
+            &batch,
+            seed,
+            || {},
+            width,
+            vec![],
+            None,
+        )?;
+
+        let mut rng = ChaCha12Rng::from_seed(seed);
+        let stride = batch.table.len().max(64);
+        let mut packed: Vec<_> = (0..writer.packed.len()).map(|_| rng.next_u64()).collect();
+        for (j, row) in batch.table.iter().enumerate() {
+            for l in 0..if stride >= 256 { 30 } else { width } {
+                packed[l * stride + j] = row[l];
+            }
+        }
+        assert_eq!(writer.packed, packed, "batch {count}, width {width}");
+        for x in &writer.data {
+            assert_eq!(x.limbs(), [0; 3].map(|_| rng.next_u64()));
+        }
+    }
+    Ok(())
+}
+
 fn construct<H: HashSuite>(
     batch: &KeccakBatch,
     seed: [u8; 32],

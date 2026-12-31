@@ -309,6 +309,7 @@ impl Poseidon2 {
     #[inline]
     #[must_use]
     pub fn permute_x8<const FIRST: usize>(input: &[[Fp; 8]; 16]) -> [[Fp; 8]; 4] {
+        const { assert!(FIRST <= 12, "four lanes must follow FIRST") };
         #[cfg(feature = "metrics")]
         PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(8));
         #[cfg(target_arch = "aarch64")]

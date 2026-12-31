@@ -324,6 +324,7 @@ fn partial(s: &mut [State; 4], keys: &Keys) {
 /// Permute eight states and return the four lanes from `FIRST` on.
 #[target_feature(enable = "neon")]
 pub(super) fn permute<const FIRST: usize>(input: &[[u64; 8]; 16], keys: &Keys) -> [[u64; 8]; 4] {
+    const { assert!(FIRST <= 12, "four lanes must follow FIRST") };
     let mut s: [State; 4] = core::array::from_fn(|p| {
         external(&core::array::from_fn(|i| {
             Lane::split(pair(input[i][2 * p], input[i][2 * p + 1]))
