@@ -10,7 +10,8 @@ namespace Audit
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
 certificates of core's `grobner` depend on it. The commitment with its
-extractors, the circuit semantics and the exported data are constructive. -/
+extractors, the circuit semantics, the exported data and its comparison with
+the models are constructive. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
@@ -18,7 +19,8 @@ structure Policy where
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
     some { root := true }
-  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Compiled.Machines, `Rvm.Compiled.Commit].contains m then
+  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Commit,
+      `Rvm.Compiled.Drift].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate].contains m then
     some { classical := true }
@@ -50,8 +52,9 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   if s == "congr_simp" then return some "congruence"
   return none
 
-/-- Blank out nested block comments and line comments, keeping string literals
-so that comment markers inside them are not misread. -/
+/-- Blank out nested block comments, line comments and character literals,
+keeping string literals so that comment markers inside them are not misread. A
+quote after an identifier character is part of the identifier. -/
 partial def strip : List Char → Nat → Bool → List Char → List Char
   | [], _, _, acc => acc.reverse
   | '/' :: '-' :: rest, d, false, acc => strip rest (d + 1) false (' ' :: ' ' :: acc)
@@ -59,8 +62,25 @@ partial def strip : List Char → Nat → Bool → List Char → List Char
   | c :: rest, d + 1, false, acc => strip rest (d + 1) false ((if c == '\n' then c else ' ') :: acc)
   | '-' :: '-' :: rest, 0, false, acc => strip (rest.dropWhile (· != '\n')) 0 false acc
   | '\\' :: c :: rest, 0, true, acc => strip rest 0 true (c :: '\\' :: acc)
+  | '\'' :: rest, 0, false, acc =>
+    let literal := match rest with
+      | '\\' :: _ :: rest => some ((rest.dropWhile (· != '\'')).drop 1)
+      | _ :: '\'' :: rest => some rest
+      | _ => none
+    match literal with
+    | some rest' =>
+      if acc.head?.any isIdRest then strip rest 0 false ('\'' :: acc)
+      else strip rest' 0 false (' ' :: acc)
+    | none => strip rest 0 false ('\'' :: acc)
   | '"' :: rest, 0, quoted, acc => strip rest 0 (!quoted) ('"' :: acc)
   | c :: rest, d, quoted, acc => strip rest d quoted (c :: acc)
+
+/-- The scanner must not lose track of strings, or a comment marker in one could
+hide the code after it. -/
+def stripTests : List (String × String) :=
+  [("'\"' sorry -- x", "  sorry "), ("'\\\"' sorry", "  sorry"), ("'\\'' \"--\" a", "  \"--\" a"),
+    ("'\\\\' b", "  b"), ("'\\x22' b", "  b"), ("⟨'\"', c⟩", "⟨ , c⟩"), ("h' '\"' d", "h'   d"),
+    ("f'' x' y", "f'' x' y"), ("\"'\" -- e", "\"'\" "), ("/- '\"' -/ g", "          g")]
 
 def identChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '\''
 
@@ -78,9 +98,12 @@ def banned : List (String × Bool) :=
     ("bv_decide", false), ("ofReduceBool", false), ("ofReduceNat", false),
     ("trustCompiler", false), ("unsafe", false), ("implemented_by", false), ("extern", false),
     ("debug.skipKernelTC", false), ("addDecl", true), ("addAndCompile", false),
-    ("modifyEnv", false), ("elab", true), ("macro", true), ("syntax", false), ("run_cmd", false),
-    ("run_elab", false), ("run_meta", false), ("#eval", false), ("initialize", false),
-    ("builtin_initialize", false)]
+    ("modifyEnv", false), ("elab", true), ("by_elab", false), ("macro", true), ("syntax", false),
+    ("notation", true), ("simproc", true), ("dsimproc", true), ("run_cmd", false),
+    ("run_elab", false), ("run_meta", false), ("run_tac", false), ("#eval", false),
+    ("initialize", false), ("builtin_initialize", false),
+    -- Raw strings, which `strip` does not parse.
+    ("r\"", true), ("r#", true)]
 
 /-- The module that a library source path defines. -/
 def moduleOf (path : System.FilePath) : Name :=
@@ -98,6 +121,9 @@ end Audit
 
 open Audit in
 run_cmd do
+  for (text, stripped) in stripTests do
+    let found := String.ofList (strip text.toList 0 false [])
+    unless found == stripped do throwError "strip: {repr text} becomes {repr found}"
   -- 1. Source hygiene, ignoring comments.
   let files ← sources
   let mut texts : Std.HashMap System.FilePath String := {}
@@ -105,7 +131,7 @@ run_cmd do
     let text := String.ofList (strip (← IO.FS.readFile path).toList 0 false [])
     for (token, «prefix») in banned do
       if occurs text token «prefix» then throwError "{path}: forbidden `{token}`"
-    -- Without `import Lean` the elaborator API is not even in scope.
+    -- Step 2 repeats this for the imports that Lean read.
     for line in text.splitOn "\n" do
       if occurs line "import" && !line.startsWith "import Rvm." then
         throwError "{path}: `{line}` is not an import of this library"
@@ -140,6 +166,11 @@ run_cmd do
     let some policy := policy? m | throwError "unclassified module {m}"
     if policy.root && !data.constants.isEmpty then
       throwError "the root module {m} must only import and print"
+    -- Without `import Lean` the elaborator API is not even in scope. `Init` is
+    -- the implicit import of every module.
+    for i in data.imports do
+      unless i.module == `Init || (`Rvm).isPrefixOf i.module do
+        throwError "{m} imports {i.module} from outside this library"
     modules := modules + 1
     for c in data.constants do
       constants := constants + 1

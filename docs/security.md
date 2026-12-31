@@ -154,8 +154,13 @@ The following obligations are specific to aggregation.
   equal modulo p have the same leaf.
 - **Duplicates.** Two equal leaves are valid. The commitment shows both.
   Consumers that need distinct or fresh statements must check this.
-- **Mechanization.** The Lean composition covers single chains only. It has no
-  theorem for the aggregate relation.
+- **Mechanization.** The Lean composition of the error budget covers single
+  chains only. [`formal/rvm`](../formal/rvm/README.md) proves parts of the
+  aggregate relation: the restarts and selectors of both keys, and soundness and
+  completeness of the compiled `leaf` and `commit` circuits over an arbitrary
+  compression function. It compiles them without the child verifiers. Those
+  verifiers, Poseidon2, the lookup argument and the error bounds of this section
+  are outside its first phase, so it does not prove that the children are valid.
 
 ### Four children
 

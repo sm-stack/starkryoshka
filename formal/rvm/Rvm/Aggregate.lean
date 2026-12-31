@@ -1271,9 +1271,10 @@ theorem compiled_folds_compress {p : Program}
   exact ⟨two, index ▸ e.zero, generator ▸ e.root, fun i hi =>
     ((equal_iff e).1 (h.rows.gates _ (coins i hi))).symm.trans e.zero⟩
 
-/-- A compression alone leaves two limbs of `key.at(1)` open: for any leaf and
-any limbs `x` and `y`, the fold of the leaf program holds. Only the rows of
-`base_element` exclude them. -/
+/-- The fold row of the leaf program alone leaves two limbs of `key.at(1)` open:
+for any leaf and any limbs `x` and `y` an assignment satisfies it. The other
+rows of the program are not part of this statement. Those of `base_element`
+exclude nonzero limbs, see `leaf_compiled_sound`. -/
 theorem compression_leaves_limbs_free (C : Compression) (F : Folding) (leaf : Fin 8 → Ef)
     (x y : Fp) : ∃ a, (∀ f ∈ Compiled.Leaf.program.folds, f.Compresses a ∧ f.Holds C F a) ∧
       (∀ p ∈ Compiled.Leaf.ports, a (p.packed.getD 0 0) = (C leaf).1 ∧

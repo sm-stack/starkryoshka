@@ -1,14 +1,18 @@
-//! Exports the aggregate keys and the compiled commitment to `formal/rvm`.
+//! Exports the aggregate keys, the compiled commitment and samples of the
+//! constraints to `formal/rvm`.
 //!
-//! The rows are read back from the control columns and the constants of the
-//! finished programs, which are what the program digest hashes. A wire that the
+//! The keys are the pinned constants, which `aggregate_machine_is_fixed` and
+//! `aggregate4_machine_is_fixed` compare with the compiled aggregates. The
+//! commitments are compiled here, without the verifiers of the children. Their
+//! rows are read back from the control columns and the constants of the
+//! finished programs, which are what a program digest hashes. A wire that the
 //! exporter does not understand is an error and never dropped.
 
 use super::*;
 use crate::{
-    air::{HASH_TAG, PUBLIC_CELL},
+    air::{HASH_TAG, PUBLIC_CELL, Row},
     circuit::Finished,
-    layout::{CHUNK, digits, subgroup},
+    layout::{CHUNK, COLS, NEXT_COLS, bus, digits, p2, sel, subgroup},
 };
 use starkryoshka_merkle::quaternary::LEAF;
 use std::{fs, path::Path};
@@ -126,8 +130,10 @@ struct Ports {
 /// The rows of a finished program.
 fn emit(out: &mut String, name: &str, f: &Finished, ports: &[Ports]) {
     let l = &f.layout;
-    // Every other chip would need its own rows in Lean.
+    // Every other chip would need its own rows in Lean, and so would a
+    // transcript. The one block here is the terminal block of every circuit.
     assert_eq!((l.base_folds, l.equality, l.sboxes), (0, 0, 0));
+    assert_eq!(l.transcript, 1);
     let controls = f.controls();
     let (folds, rest) = controls.split_at(2 * l.ext_folds);
     let (checks, rest) = rest.split_at(l.digits);
@@ -155,6 +161,8 @@ fn emit(out: &mut String, name: &str, f: &Finished, ports: &[Ports]) {
     assert_eq!(constants.len(), PORTS * l.constants);
     list(out, "constants", "(Nat × Nat)", &constants);
 
+    // The chains fill the chain permutations in order, without a gap.
+    let mut permutation = 1 + l.hash + l.transcript;
     let folds: Vec<String> = folds
         .as_chunks::<2>()
         .0
@@ -166,11 +174,16 @@ fn emit(out: &mut String, name: &str, f: &Finished, ports: &[Ports]) {
             assert_eq!(first[13..], [0; 3]);
             assert_eq!(second[1..8], [0, second[2], 0, second[4], 0, leaf, 0]);
             assert_eq!(second[8..12], [0; 4]);
-            let permutations = second[4] - second[2] + 1;
+            let [from, to] = [second[2], second[4]];
+            assert_eq!(from, permutation);
+            assert!(from <= to);
+            permutation = to + 1;
+            let permutations = permutation - from;
             let [coins, value, index, generator] = [12, 13, 14, 15].map(|i| second[i]);
             tuple(&[leaf, digest, coins, value, index, generator, permutations])
         })
         .collect();
+    assert_eq!(permutation, l.permutations());
     list(out, "folds", "FoldRow", &folds);
     let checks: Vec<String> = checks
         .iter()
@@ -255,10 +268,172 @@ fn commitments() -> String {
     out
 }
 
+/// An element without structure, three outputs of `SplitMix64`.
+fn sample(i: usize) -> Ef {
+    Ef([0, 1, 2].map(|k| {
+        let mut z = (3 * i as u64 + k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Fp::from_u64((z ^ (z >> 31)) % MODULUS)
+    }))
+}
+fn samples<const N: usize>(from: usize) -> [Ef; N] {
+    core::array::from_fn(|i| sample(from + i))
+}
+/// Limbs of one element.
+fn limbs(x: Ef) -> String {
+    let limbs = x.0.map(|x| format!("{}", x.as_u64()));
+    format!("({})", limbs.join(", "))
+}
+fn element(out: &mut String, name: &str, x: Ef) {
+    ok(writeln!(
+        out,
+        "def {name} : Nat × Nat × Nat := {}",
+        limbs(x)
+    ));
+}
+fn elements(out: &mut String, name: &str, items: &[Ef]) {
+    let items: Vec<String> = items.iter().copied().map(limbs).collect();
+    list(out, name, "(Nat × Nat × Nat)", &items);
+}
+
+/// Row, selectors and challenges of one evaluation.
+type Arguments<'a> = (&'a Row<Ef>, &'a [Ef; sel::COUNT], &'a Relation<Ef>);
+
+/// The constraints of the chips, without the lookup argument.
+fn chips<M: Air>(air: &M, (row, s, r): Arguments) -> Ef {
+    air.constraints(&mut Native, row, s, r, |_, _| Ef::ZERO)
+}
+
+/// The selectors of one machine at `point`, and the coefficients of its
+/// constraints at two powers of `alpha`: the capacity and the program hash.
+fn samples_of<M: Air>(
+    out: &mut String,
+    name: &str,
+    air: &M,
+    point: &[Ef],
+    (row, s, r): Arguments,
+    powers: [usize; 2],
+) {
+    ok(writeln!(out, "\nnamespace {name}"));
+    elements(
+        out,
+        "selectors",
+        &air.selectors_at_point(&mut Native, point),
+    );
+    for (name, at) in ["capacity", "hashEnd"].into_iter().zip(powers) {
+        let [with, without] = [Ef::ONE, Ef::ZERO].map(|c| {
+            let mut r = *r;
+            r.alpha[at] = c;
+            chips(air, (row, s, &r))
+        });
+        element(out, name, with - without);
+    }
+    ok(writeln!(out, "end {name}"));
+}
+
+/// Values of the constraints at one arbitrary row and point.
+///
+/// Lean evaluates its hand-written formulas at the same arguments. Everything
+/// goes through the methods of [`Air`] that provers and verifiers call. The
+/// constraint polynomial is linear in the powers of `alpha`, so it is
+/// evaluated with other values in their place to read off one equation.
+fn drift() -> String {
+    /// Equations of a digit row.
+    const DIGIT_EQUATIONS: usize = 47;
+    /// Powers of `alpha` of the capacity equation and of the program hash.
+    const POWERS: [usize; 2] = [52, 56];
+
+    let mut out = String::from(
+        "-- Generated by lean_export_in_sync. Do not edit.\nnamespace Rvm.Compiled.Drift\n\n",
+    );
+    let (main, next) = (samples::<COLS>(0), samples::<NEXT_COLS>(100));
+    let row = Row::new(|i| main[i], |i| next[i], |_| Ef::ZERO, |_| Ef::ZERO);
+    let point = samples::<16>(200);
+    // Every selector except those that switch on another chip.
+    let mut selectors = [Ef::ZERO; sel::COUNT];
+    for i in [
+        sel::P + 2,
+        sel::HASH,
+        sel::TRANSCRIPT,
+        sel::TO_CHAIN,
+        sel::CHAIN,
+        sel::HASH_FIRST,
+        sel::HASH_LAST,
+        sel::MEMORY,
+        sel::FIRST,
+        sel::LAST,
+        sel::INDEX,
+    ] {
+        selectors[i] = sample(300 + i);
+    }
+    let alpha = sample(400);
+    elements(&mut out, "main", &main);
+    elements(&mut out, "next", &next);
+    elements(&mut out, "point", &point);
+    elements(&mut out, "selectors", &selectors);
+    element(&mut out, "alpha", alpha);
+
+    let mut r = Relation {
+        alpha: [Ef::ZERO; CONSTRAINTS],
+        beta: [Ef::ZERO; bus::WIDTH],
+        gamma: Ef::ZERO,
+        public: Ef::ZERO,
+        // The digest of the row minus one, so that the end of the program hash
+        // has the coefficient one.
+        program: core::array::from_fn(|i| main[p2::OUT + i]),
+    };
+    r.program[0] -= Ef::ONE;
+
+    let mut unit = [Ef::ZERO; sel::COUNT];
+    unit[sel::DIGITS] = Ef::ONE;
+    let equations: Vec<Ef> = (0..CONSTRAINTS)
+        .map(|i| {
+            let mut r = r;
+            r.alpha[i] = Ef::ONE;
+            let value = chips(&Aggregate::KEY.layout, (&row, &unit, &r));
+            assert_eq!(value, chips(&Aggregate4::KEY.layout, (&row, &unit, &r)));
+            value
+        })
+        .collect();
+    let (equations, rest) = equations.split_at(DIGIT_EQUATIONS);
+    assert!(rest.iter().all(|&e| e == Ef::ZERO));
+    elements(&mut out, "digits", equations);
+
+    let mut power = Ef::ONE;
+    for a in &mut r.alpha {
+        *a = power;
+        power *= alpha;
+    }
+    let arguments = (&row, &selectors, &r);
+    samples_of(
+        &mut out,
+        "Two",
+        &Aggregate::KEY.layout,
+        &point,
+        arguments,
+        POWERS,
+    );
+    samples_of(
+        &mut out,
+        "Four",
+        &Aggregate4::KEY.layout,
+        &point,
+        arguments,
+        POWERS,
+    );
+    out += "\nend Rvm.Compiled.Drift\n";
+    out
+}
+
 pub(super) fn check() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/rvm/Rvm/Compiled");
     let update = std::env::var("UPDATE_LEAN_EXPORTS").as_deref() == Ok("1");
-    for (file, text) in [("Machines", machines()), ("Commit", commitments())] {
+    for (file, text) in [
+        ("Machines", machines()),
+        ("Commit", commitments()),
+        ("Drift", drift()),
+    ] {
         let path = dir.join(format!("{file}.lean"));
         if update {
             ok(fs::write(&path, &text));

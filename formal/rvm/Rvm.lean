@@ -1,4 +1,5 @@
 import Rvm.Aggregate
+import Rvm.Drift
 
 #print axioms Rvm.P_eq
 #print axioms Rvm.P_val
@@ -146,3 +147,8 @@ import Rvm.Aggregate
 #print axioms Rvm.compiled_domain_separation
 #print axioms Rvm.compiled_folds_compress
 #print axioms Rvm.compression_leaves_limbs_free
+
+#print axioms Rvm.compiled_digits_agree
+#print axioms Rvm.compiled_capacity_agrees
+#print axioms Rvm.compiled_hash_end_agrees
+#print axioms Rvm.compiled_selectors_agree
