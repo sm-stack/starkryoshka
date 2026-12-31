@@ -117,7 +117,7 @@ jobs:
             tests::known_nodes_do_not_change_the_chain \
             witness::traced_permutation_matches_the_gadgets \
             poly::tests::helpers_agree_with_their_definitions
-      - name: Check statement IDs, leaf programs and shared wiring, then prove and attack small aggregates
+      - name: Check statement IDs, leaf programs, shared wiring and lean_export_in_sync, then prove and attack small aggregates
         if: matrix.suite == 'rvm'
         run: |
           cargo test --locked --release -j 1 -p starkryoshka-adapter-common --lib
@@ -145,9 +145,10 @@ jobs:
           path: |
             ~/.elan
             formal/gkr-keccak/.lake
-          key: lean-${{ runner.os }}-${{ hashFiles('formal/gkr-keccak/lean-toolchain') }}-${{ hashFiles('formal/gkr-keccak/**/*.lean', 'formal/gkr-keccak/*.toml', 'formal/gkr-keccak/*.json') }}
+            formal/rvm/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('formal/*/lean-toolchain') }}-${{ hashFiles('formal/**/*.lean', 'formal/*/*.toml', 'formal/*/*.json') }}
           restore-keys: |
-            lean-${{ runner.os }}-${{ hashFiles('formal/gkr-keccak/lean-toolchain') }}-
+            lean-${{ runner.os }}-${{ hashFiles('formal/*/lean-toolchain') }}-
       - name: Install the pinned Lean toolchain
         run: |
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
@@ -156,6 +157,11 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
       - name: Build proofs and check theorem dependencies
+        run: |
+          lake build
+          lake env lean Audit.lean
+      - name: Build the RVM proofs and check theorem dependencies
+        working-directory: formal/rvm
         run: |
           lake build
           lake env lean Audit.lean

@@ -3,6 +3,7 @@
 extern crate std;
 
 mod four;
+mod lean_export;
 
 use super::{
     build::{circuit, commit, leaf as leaf_cells},
@@ -10,7 +11,7 @@ use super::{
 };
 use crate::{
     air::{CHIP_CONSTRAINTS, CONSTRAINTS, Native, TRANSCRIPT_TAG, evaluate, lift, terms},
-    circuit::{Circuit, leaf_digest},
+    circuit::{Circuit, Var, leaf_digest},
     gadgets::U,
     layout::{DEGREE, MAX_CELLS, PORTS, TERMS},
     proof::{prove, public_words, run, verify},
@@ -961,4 +962,11 @@ fn one_registration_covers_all_batches() {
         crate::registry::canonical(&AGGREGATE_VKEY_V1),
         AGGREGATE_VKEY_V1
     );
+}
+
+/// `formal/rvm` proves its theorems about the keys and circuits of this crate.
+/// Set `UPDATE_LEAN_EXPORTS=1` to regenerate its `Compiled` modules.
+#[test]
+fn lean_export_in_sync() {
+    lean_export::check();
 }
