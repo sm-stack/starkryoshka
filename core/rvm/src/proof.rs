@@ -76,6 +76,8 @@ pub struct Policy {
     row_log: usize,
     production: bool,
     one_tree: bool,
+    /// More work per query round, for the proofs of an aggregate.
+    aggregation: bool,
 }
 
 impl Policy {
@@ -84,18 +86,33 @@ impl Policy {
         row_log: 13,
         production: true,
         one_tree: true,
+        aggregation: false,
     };
     /// Shrink machine between the adapter and the core, `2^14` rows.
     pub const SHRINK_N20: Self = Self {
         row_log: 14,
         production: true,
         one_tree: false,
+        aggregation: false,
     };
     /// Bridge and generic adapter machine, `2^16` rows.
     pub const BRIDGE_N22: Self = Self {
         row_log: 16,
         production: true,
         one_tree: false,
+        aggregation: false,
+    };
+    /// [`Self::BRIDGE_N22`] with more work: the bridges below an aggregate
+    /// and the aggregate itself. All of them share one error budget.
+    pub const AGG_BRIDGE_N22: Self = Self {
+        aggregation: true,
+        ..Self::BRIDGE_N22
+    };
+    /// [`Self::SHRINK_N20`] with more work: every child of an aggregate. The
+    /// proof above the aggregate keeps [`Self::SHRINK_N20`].
+    pub const AGG_SHRINK_N20: Self = Self {
+        aggregation: true,
+        ..Self::SHRINK_N20
     };
     /// A schedule with a handful of queries. It has no security.
     #[cfg(any(test, feature = "test-vectors"))]
@@ -105,6 +122,7 @@ impl Policy {
             row_log,
             production: false,
             one_tree: false,
+            aggregation: false,
         }
     }
     /// The same schedule with one tree, for odd `row_log`. It has no security.
@@ -115,6 +133,7 @@ impl Policy {
             row_log,
             production: false,
             one_tree: true,
+            aggregation: false,
         }
     }
     /// Whether the machine has no `aux` table. The recursion program verifies
@@ -158,6 +177,13 @@ impl Policy {
                 ),
                 _ => return Err(RvmError::Statement),
             };
+        // The same geometry and queries, so the verifiers have the same size.
+        let work = match (self.aggregation, self.row_log) {
+            (false, _) => work,
+            (true, 14) => &[24, 24, 20],
+            (true, 16) => &[24, 22, 22, 22],
+            _ => return Err(RvmError::Statement),
+        };
         Ok(WhirParams {
             log_degree: u32::try_from(self.row_log + COL_LOG).map_err(|_| RvmError::Statement)?,
             log_inv_rate: u32::try_from(log_inv_rate).map_err(|_| RvmError::Statement)?,
@@ -1095,6 +1121,8 @@ mod tests {
             Policy::CORE_SHRINK_N19,
             Policy::SHRINK_N20,
             Policy::BRIDGE_N22,
+            Policy::AGG_SHRINK_N20,
+            Policy::AGG_BRIDGE_N22,
         ]
         .into_iter()
         .chain((8..=18).map(Policy::insecure_test_only))

@@ -20,6 +20,7 @@ extern crate alloc;
 
 #[cfg(feature = "prover")]
 pub mod accelerator;
+pub mod aggregate;
 pub mod air;
 #[cfg(feature = "prover")]
 pub mod circuit;

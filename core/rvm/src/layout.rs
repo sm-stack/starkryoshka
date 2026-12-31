@@ -396,7 +396,8 @@ pub mod sel {
     pub const CHAIN: usize = 6;
     /// Third row of the idle permutation.
     pub const HASH_FIRST: usize = 7;
-    /// Third row of the last hash permutation.
+    /// Third row of the last hash permutation, which the transcript follows.
+    /// [`crate::aggregate::Aggregate`] adds the start of its second transcript.
     pub const HASH_LAST: usize = 8;
     /// The two rows of a base fold.
     pub const BASE: usize = 9;
@@ -509,6 +510,20 @@ impl<V: Copy> Point<'_, V> {
         }
         v
     }
+}
+
+/// Indicator of one row at a verifier point.
+pub(crate) fn row_at_point<A: Arith>(a: &mut A, point: &[A::V], row: usize) -> A::V {
+    let one = a.one();
+    let mut complement = [one; MAX_ROW_LOG];
+    for (c, &r) in complement.iter_mut().zip(point) {
+        *c = a.sub(one, r);
+    }
+    let point = Point {
+        r: point,
+        complement,
+    };
+    point.at(a, row)
 }
 
 /// Indicators of the rows below each end by their residue modulo three.

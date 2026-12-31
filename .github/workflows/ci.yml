@@ -113,6 +113,11 @@ jobs:
             tests::known_nodes_do_not_change_the_chain \
             witness::traced_permutation_matches_the_gadgets \
             poly::tests::helpers_agree_with_their_definitions
+      - name: Prove and attack small aggregates of two proofs
+        if: matrix.suite == 'rvm'
+        run: |
+          cargo test --locked --release -j 1 -p starkryoshka-rvm --lib \
+            --features prover,test-vectors -- aggregate::tests::
 
   lean-formal:
     runs-on: ubuntu-latest

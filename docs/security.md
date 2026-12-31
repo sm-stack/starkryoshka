@@ -67,6 +67,64 @@ the binding assumption. An additive tag in a full-width payload alone
 does not establish disjoint domains. Deployments must pin the new
 keys, image and reduction together.
 
+### Flat aggregation
+
+An aggregate is one more admission case of the same calculation. The
+[calculator](../soundcalc/soundcalc_wrapper/aggregate.py) uses the measured
+size of the compiled relation and adds both first proofs, both bridges, both children, the aggregate
+and the three frozen layers above it. Each proof is charged once.
+
+| Layer | Budget in bits | Count |
+|---|---:|---:|
+| Bridge n22, `AGG_BRIDGE_N22` | 137.419651 | 2 |
+| Child n20, `AGG_SHRINK_N20` | 137.501087 | 2 |
+| Aggregate n22, `AGG_BRIDGE_N22` | 137.419651 | 1 |
+| Shrink n20, fixed n19 and L1 verifier n17 | unchanged | 1 each |
+
+| Two children of the same kind | Combined bits |
+|---|---:|
+| leanVM | 129.112007 |
+| ZisK | 129.120983 |
+| SP1 v2 | 129.066111 |
+| leanPCS Rate16, Rate4 | 129.120823, 129.066111 |
+| gkr-keccak at full height, Rate16 n26, with client error | 129.004265 |
+
+The last row is the worst of all 120 unordered pairs of the 15 admitted
+profiles. The gkr-keccak rows at full height take the largest error over
+batches of 2⁶ to 2¹⁶ and index depths of 16 to 26. Admission is `2 × sum ≤ 2⁻¹²⁸` in exact fractions.
+With the single-chain schedules that pair misses the threshold. The leanPCS,
+leanVM, ZisK and SP1 rows charge the wrapper alone, as above.
+
+**Relation.** A valid aggregate means that for both `i` there is an accepting
+proof for `(P_i, z_i, v_i, h_i)` under `AGG_SHRINK_N20` and
+`Layout::SHRINK_N20`, that `z_i` is not the ID of an aggregate, and that the
+public values hash commits to the ordered leaves `(z_i, step(P_i, v_i), h_i)`.
+The program `P_i` is a witness. The circuit does not decide whether it is
+approved. Consumers must recompute each leaf from a chain key that they accept,
+because anyone can aggregate a proof of an unknown program.
+
+The following obligations are specific to aggregation.
+
+- **Extraction.** The bound adds the interactive errors of ten proofs. To
+  conclude that the children exist, an extractor must recover both child proofs
+  from the aggregate, and then the first proofs below them. This needs a
+  knowledge assumption for each layer, with an extractor that composes through
+  the recursion. No reduction in this repository provides it. The depth is
+  constant because an aggregate cannot be a child.
+- **Hashes in the circuit.** The circuit replays Poseidon2 transcripts. The
+  reduction must treat this concrete permutation as the oracle of the children.
+- **Restart.** The second transcript starts from `[TRANSCRIPT_TAG, 0, 0, 0]`
+  at a row that the constraints and the protocol description fix. Without the
+  restart its challenges would depend on the first child.
+- **Commitment.** Binding of the leaves is collision resistance of the
+  quaternary leaf hash with the tag `0x4147474c00000001` and the batch length
+  in its first block. The hash reads lanes modulo p, so byte strings that are
+  equal modulo p have the same leaf.
+- **Duplicates.** Two equal leaves are valid. The commitment shows both.
+  Consumers that need distinct or fresh statements must check this.
+- **Mechanization.** The Lean composition covers single chains only. It has no
+  theorem for the aggregate relation.
+
 ### Inner execution
 
 - **leanVM (Poseidon2 outer)** uses revision `521e2b2`. The execution estimate assumes

@@ -1,6 +1,7 @@
 //! Cross-check the compiled wire and constraint sizes against soundcalc.
 extern crate std;
 
+mod aggregate;
 #[cfg(feature = "prover")]
 mod leanpcs;
 mod sdk_example;
@@ -47,9 +48,13 @@ impl claims::Sink for Locations {
 }
 
 fn check(raw: &[u8; 65], proof: &[u8]) -> Result<(), crate::Error> {
-    assert_eq!(raw[0], 3);
+    check_as(ZkVmId::LeanVm, raw, proof)
+}
+
+fn check_as(zkvm_id: ZkVmId, raw: &[u8; 65], proof: &[u8]) -> Result<(), crate::Error> {
+    assert_eq!(raw[0], zkvm_id as u8);
     let public = PublicInputs {
-        zkvm_id: ZkVmId::LeanVm,
+        zkvm_id,
         program_vkey: core::array::from_fn(|i| raw[1 + i]),
         public_values_hash: core::array::from_fn(|i| raw[33 + i]),
     };
