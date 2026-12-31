@@ -10,8 +10,8 @@ namespace Audit
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
 certificates of core's `grobner` depend on it. The commitment with its
-extractors, the circuit semantics, the exported data and its comparison with
-the models are constructive. -/
+extractors, the circuit semantics, the error budget, the exported data and its
+comparison with the models are constructive. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
@@ -19,8 +19,9 @@ structure Policy where
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
     some { root := true }
-  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Commit,
-      `Rvm.Compiled.Drift].contains m then
+  else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
+      `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Drift,
+      `Rvm.Compiled.Budget].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate].contains m then
     some { classical := true }
@@ -102,6 +103,8 @@ def banned : List (String × Bool) :=
     ("notation", true), ("simproc", true), ("dsimproc", true), ("run_cmd", false),
     ("run_elab", false), ("run_meta", false), ("run_tac", false), ("#eval", false),
     ("initialize", false), ("builtin_initialize", false),
+    -- `«debug».skipKernelTC` sets the same option as the name above.
+    ("set_option", false),
     -- Raw strings, which `strip` does not parse.
     ("r\"", true), ("r#", true)]
 

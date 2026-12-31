@@ -123,9 +123,11 @@ the aggregate does not enforce it. A `BRIDGE_N22` proof shrunk under
 `AGG_SHRINK_N20` is a valid child with the key of its single chain. With two
 such bridges the worst pair has 128.918111 bits, and 128.976298 bits for the
 worst wrapper without a client. One such bridge already lowers the worst pair to
-128.960545. Consumers must therefore accept only leaf keys of chains whose
-bridge, or generic adapter, uses `AGG_BRIDGE_N22`. They need an allowlist for
-aggregate leaves and must not reuse `keyOf` of the single chains.
+128.960545. Two of them refuse every pair of the same kind except leanVM
+(129.019383 bits), ZisK (129.027798) and leanPCS Rate16 (129.027649). The policy
+makes no exception for these three. Consumers must therefore accept only leaf
+keys of chains whose bridge, or generic adapter, uses `AGG_BRIDGE_N22`. They need
+an allowlist for aggregate leaves and must not reuse `keyOf` of the single chains.
 
 **Relation.** A valid aggregate means that for both `i` there is an accepting
 proof for `(P_i, z_i, v_i, h_i)` under `AGG_SHRINK_N20` and
@@ -154,13 +156,21 @@ The following obligations are specific to aggregation.
   equal modulo p have the same leaf.
 - **Duplicates.** Two equal leaves are valid. The commitment shows both.
   Consumers that need distinct or fresh statements must check this.
-- **Mechanization.** The Lean composition of the error budget covers single
-  chains only. [`formal/rvm`](../formal/rvm/README.md) proves parts of the
+- **Mechanization.** [`formal/rvm`](../formal/rvm/README.md) proves parts of the
   aggregate relation: the restarts and selectors of both keys, and soundness and
   completeness of the compiled `leaf` and `commit` circuits over an arbitrary
   compression function. It compiles them without the child verifiers. Those
-  verifiers, Poseidon2, the lookup argument and the error bounds of this section
-  are outside its first phase, so it does not prove that the children are valid.
+  verifiers, Poseidon2 and the lookup argument are outside, so it does not prove
+  that the children are valid.
+- **Mechanized budget.** The same package proves the sums of this section and the
+  next in exact arithmetic: the `aggregate_layer` formula, at least 131 bits for
+  each layer below L1, at least 129 bits for every combination and order of
+  admitted children, and the refusal of single-chain bridges, of first proofs
+  with too little work and of leanPCS with its client in a batch of four. The
+  errors of the WHIR schedules, the frozen tail, the first proofs and the clients
+  are inputs. A test compares them byte for byte with `soundcalc`, and the frozen
+  tail with the pins of S-28. The reduction from a false aggregate to the summed
+  events is assumed.
 
 ### Four children
 
