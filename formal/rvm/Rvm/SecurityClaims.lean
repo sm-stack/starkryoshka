@@ -45,17 +45,36 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
           fun _ => normal_transcript_capacity_carry valid⟩,
       fun _ _ => Machine.air_id_tag_injective⟩
   compiled_machines_metadata_valid := compiled_machines_valid
-  production_k2_k4_commit_sound_complete_and_separated :=
+  aggregate_k2_k4_commit_sound_complete_and_separated :=
     ⟨⟨rfl, fun _ _ _ _ => production_commit2_sound, pair rfl production_commit2_complete⟩,
       ⟨rfl, fun _ _ _ _ => production_commit4_sound, quad rfl production_commit4_complete⟩,
       fun _ _ _ _ _ => production_domain_separation,
       List.forall_mem_cons.2 ⟨fun _ _ _ _ => production_folds_compress.1,
         List.forall_mem_singleton.2 fun _ _ _ _ => production_folds_compress.2⟩⟩
-  standalone_k2_k4_commit_sound_complete_and_separated :=
-    ⟨⟨rfl, fun _ _ _ _ => commit2_compiled_sound, pair rfl commit2_compiled_complete⟩,
-      ⟨rfl, fun _ _ _ _ => commit4_compiled_sound, quad rfl commit4_compiled_complete⟩,
-      fun _ _ _ _ _ => compiled_domain_separation,
-      List.forall_mem_cons.2 ⟨fun _ _ _ _ => compiled_folds_compress (.inr (.inl rfl)),
-        List.forall_mem_singleton.2 fun _ _ _ _ => compiled_folds_compress (.inr (.inr rfl))⟩⟩
+  chips_iff_contracts _ nodup :=
+    ⟨fun _ _ _ reads => ⟨fun enough => Chips.gate_chip_iff_row nodup enough reads,
+        fun enough => Chips.dot_chip_iff_row nodup enough reads⟩,
+      fun _ => ⟨Chips.sbox_chip_iff_seventh nodup, Chips.fixed_chip_iff nodup,
+        Chips.digits_chip_iff nodup⟩,
+      fun _ => Chips.constant_chip_iff_base nodup⟩
+  row_constraint_batches_82_equations := Bus.row_constraint_eq_batch
+  compression_fold_rows_sound _ _ _ _ _ _ _ := Chips.extension_fold_compresses
+  poseidon2_three_rows_iff _ nodup enough :=
+    ⟨fun _ _ _ => ⟨Poseidon2.three_rows_trace nodup enough, fun trace => trace.output.1⟩,
+      Poseidon2.poseidon2_three_rows_iff nodup enough⟩
+  logup_memory_coherent :=
+    ⟨fun _ _ ne _ => Bus.tuple_fingerprint_distinct ne, fun _ _ valid restarts =>
+      ⟨fun _ _ _ _ => Bus.memory_address_injective valid, fun _ _ _ =>
+        ⟨fun _ _ => Trace.accepted_of_constraints valid restarts, fun h =>
+          ⟨fun _ => h.memory_bus_coherent, h.fixed_cells, fun _ => h.public_cells, fun _ hi => by
+            rw [h.constant_word hi]
+            exact Ef.ofBase_isBase _⟩⟩⟩⟩
+  accepted_trace_sound _ _ _ _ _ h :=
+    ⟨fun _ => h.gate_row, fun _ => h.dot_row, fun _ low high _ => h.digit_row low high,
+      fun _ => h.permutation, h.program_digest, fun _ =>
+        ⟨fun _ even low high _ => h.fold_row even low high, fun _ => h.slice_satisfies⟩⟩
+  accepted_trace_commits _ _ _ :=
+    ⟨fun h => ⟨h.program_digest, accepted_commits2 h⟩,
+      fun h => ⟨h.program_digest, accepted_commits4 h⟩⟩
 
 end Rvm

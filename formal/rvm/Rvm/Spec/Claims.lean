@@ -6,6 +6,11 @@ import Rvm.Restart
 import Rvm.Digits
 import Rvm.Soundness
 import Rvm.Production
+import Rvm.Batch
+import Rvm.Chips
+import Rvm.Poseidon2
+import Rvm.Memory
+import Rvm.Trace
 
 /-! What this package proves about the two aggregates.
 
@@ -37,7 +42,7 @@ structure ConstructiveClaims : Prop where
 
   /-- The constants of the models are those of the Rust crate: the modulus, one
   half, the capacity and batch tags, the fold generator, the aggregate ID and key,
-  and the cells of the public words. -/
+  and the cells of the public words in both commitment slices. -/
   model_constants_match_rust :
     Compiled.Constants.modulus = P ∧
     Fp.ofNat Compiled.Constants.half = Digits.HALF ∧
@@ -48,21 +53,30 @@ structure ConstructiveClaims : Prop where
     Fp.ofNat Compiled.Constants.foldGenerator = ROOT16 ∧
     Fp.ofNat Compiled.Constants.aggregateId = AGGREGATE_ID ∧
     Compiled.Constants.aggregateVkey = (List.range 4).map (lane AGGREGATE_VKEY_V1) ∧
-    ∀ p ∈ [Compiled.Leaf.program, standalone2, standalone4],
-      p.publicCells = (List.range 9).map (Compiled.Constants.publicCell + ·)
+    ∀ cells ∈ [aggregate2CommitSlice.publicCells, aggregate4CommitSlice.publicCells],
+      cells = (List.range 9).map (Compiled.Constants.publicCell + ·)
 
-  /-- What Lean checks about the exported production chunks: their words and control
-  entries are canonical, their positions lie in the blocks of their chips, the named
-  cells hold the constants of the commitment, and the digest that was exported with
-  the slice equals the exported digest of the key.
+  /-- What Lean checks about the commitment slices of `Aggregate::KEY` and
+  `Aggregate4::KEY`: their words and control entries are canonical, their positions
+  lie in the blocks of their chips, the named cells hold the constants of the
+  commitment, and the digest that was exported with the slice equals the exported
+  digest of the key.
 
   Lean does not hash the chunks. That they are chunks of the program with this
   digest is checked by the Rust test alone, in `slice` of `lean_export.rs`. -/
-  production_chunks_canonical :
-    (production2.Canonical machine2.layout ∧ production2.program = programHash2 ∧
-      production2.Names productionCells2 2) ∧
-    (production4.Canonical machine4.layout ∧ production4.program = programHash4 ∧
-      production4.Names productionCells4 4)
+  aggregate_commit_slices_canonical :
+    (aggregate2CommitSlice.Canonical machine2.layout ∧
+      aggregate2CommitSlice.program = programHash2 ∧
+      aggregate2CommitSlice.Names aggregate2CommitCells 2) ∧
+    (aggregate4CommitSlice.Canonical machine4.layout ∧
+      aggregate4CommitSlice.program = programHash4 ∧
+      aggregate4CommitSlice.Names aggregate4CommitCells 4)
+
+  /-- Both slices name exactly the fixed cells `0`, `1`, `u` and `u²` and the nine public
+  cells that the constraints of every machine pin. So this part of a slice is no hypothesis
+  about a trace. -/
+  aggregate_commit_slices_pin_cells :
+    aggregate2CommitSlice.PinsFixedPublic ∧ aggregate4CommitSlice.PinsFixedPublic
 
   /-- For any compression: two batches with one commitment are equal, or
   `extractBatchCollision` returns a collision. For a batch of two and a batch of
@@ -198,10 +212,69 @@ structure ConstructiveClaims : Prop where
       markedAtPoint machine4.layout machine4.restarts (elements Compiled.Drift.point) i =
         elements Compiled.Drift.Four.selectors i
 
+  /-- At the same sample, each equation of every other chip: a gate, a dot, a seventh
+  power, an equality, the fixed and the constant cells, both rows of both folds, and of
+  a third permutation row the digest of a tree node and its flags. -/
+  rust_lean_chips_match :
+    (∀ i < 4, Chips.gate (elements Compiled.Drift.main) i = elements Compiled.Drift.gate i) ∧
+    (∀ i < 2, Chips.dot (elements Compiled.Drift.main) i = elements Compiled.Drift.dot i) ∧
+    (∀ i < 8, Chips.sbox (elements Compiled.Drift.main) i = elements Compiled.Drift.sbox i) ∧
+    (∀ i < 8, Chips.equality (elements Compiled.Drift.main) i =
+      elements Compiled.Drift.equality i) ∧
+    (∀ i < 4, Chips.fixed (elements Compiled.Drift.main) i = elements Compiled.Drift.fixed i) ∧
+    (∀ i < 16, Chips.constant (elements Compiled.Drift.main) i =
+      elements Compiled.Drift.constant i) ∧
+    (∀ i < 11, Chips.folds driftSelectors (elements Compiled.Drift.main)
+      (elements Compiled.Drift.next) i = elements Compiled.Drift.folds i) ∧
+    (∀ i < 4, Chips.placed (elements Compiled.Drift.main) (elements Compiled.Drift.next) i =
+      elements Compiled.Drift.placed i) ∧
+    ∀ i < 12, Chips.flags driftSelectors (elements Compiled.Drift.main) i =
+      elements Compiled.Drift.flags i
+
+  /-- The batched constraints of the three permutation rows, and all sixteen lanes of one
+  permutation of base elements. -/
+  rust_lean_poseidon2_matches :
+    (Poseidon2.first (element Compiled.Drift.alpha) (elements Compiled.Drift.main)
+        (elements Compiled.Drift.next) = elements Compiled.Drift.permutationRows 0 ∧
+      Poseidon2.second (element Compiled.Drift.alpha) (elements Compiled.Drift.main)
+        (elements Compiled.Drift.next) = elements Compiled.Drift.permutationRows 1 ∧
+      Poseidon2.third (element Compiled.Drift.alpha) (elements Compiled.Drift.main) =
+        elements Compiled.Drift.permutationRows 2) ∧
+    (List.range 16).map (Poseidon2.get (Poseidon2.permute driftState)) =
+      Compiled.Drift.permuted.map fun x => Ef.ofBase (Fp.ofNat x)
+
+  /-- The lookup argument of both keys with every selector on: the public sum, the
+  numerator and denominator of all 24 terms, and the equations of the twelve pairs, of the
+  running sum and of its start. -/
+  rust_lean_lookups_match :
+    Bus.publicSum (element Compiled.Drift.Bus.beta) (element Compiled.Drift.Bus.gamma)
+      (elements Compiled.Drift.Bus.words) = element Compiled.Drift.Bus.publicSum ∧
+    (∀ k < Bus.TERMS, (driftTerm machine2.layout k).num = elements Compiled.Drift.Bus.Two.nums k ∧
+      (driftTerm machine2.layout k).den (element Compiled.Drift.Bus.beta)
+        (element Compiled.Drift.Bus.gamma) = elements Compiled.Drift.Bus.Two.dens k) ∧
+    (∀ k < Bus.TERMS, (driftTerm machine4.layout k).num = elements Compiled.Drift.Bus.Four.nums k ∧
+      (driftTerm machine4.layout k).den (element Compiled.Drift.Bus.beta)
+        (element Compiled.Drift.Bus.gamma) = elements Compiled.Drift.Bus.Four.dens k) ∧
+    ∀ i < Bus.LOOKUPS,
+      driftLookup (elements Compiled.Drift.Bus.Two.nums) (elements Compiled.Drift.Bus.Two.dens) i =
+        elements Compiled.Drift.Bus.Two.lookups i ∧
+      driftLookup (elements Compiled.Drift.Bus.Four.nums) (elements Compiled.Drift.Bus.Four.dens) i =
+        elements Compiled.Drift.Bus.Four.lookups i
+
+  /-- The whole constraint of a row, which adds all chips and the lookups with powers of
+  one `alpha`, for both keys. `driftConstraint` is `Bus.rowConstraint` at the sample. So is
+  `Trace.constraint` at a row of a trace, and `row_constraint_batches_82_equations` says
+  what this function is. -/
+  rust_lean_constraint_matches :
+    driftConstraint machine2.layout machine2.restarts (elements Compiled.Drift.Bus.Two.lookups) =
+      element Compiled.Drift.Bus.Two.constraint ∧
+    driftConstraint machine4.layout machine4.restarts (elements Compiled.Drift.Bus.Four.lookups) =
+      element Compiled.Drift.Bus.Four.constraint
+
 /-! ## Outcomes of a commitment circuit
 
-`R C F words a` says that the assignment `a` satisfies all rows of a program or
-slice for the nine public words, with `C` as the compression and `F` as the fold. -/
+`R C F words a` says that the assignment `a` satisfies all rows of a slice for
+the nine public words, with `C` as the compression and `F` as the fold. -/
 
 abbrev Rel := Compression → Folding → (Nat → Fp) → Assignment → Prop
 
@@ -219,7 +292,7 @@ def CommitComplete (R : Rel) (ports : List LeafPorts) : Prop :=
     ∃ d a, aggregatePublicHash C (ss.map (·.leaf C)) = some d ∧
       R C F (statementWords d) a ∧ ports.map (·.statement a) = ss
 
-/-- Assignments to two programs with the same public words give a collision. -/
+/-- Assignments to two slices with the same public words give a collision. -/
 def CommitsSeparated (R : Rel) (ports : List LeafPorts) (R' : Rel) (ports' : List LeafPorts) :
     Prop :=
   ∀ C F words a b, R C F words a → R' C F words b →
@@ -313,29 +386,187 @@ structure AlgebraicClaims : Prop where
     (Machine.two machine2).serialized = (Compiled.Two.id, Compiled.Two.tag) ∧
     (Machine.four machine4).serialized = (Compiled.Four.id, Compiled.Four.tag)
 
-  /-- The commitments inside the two production programs, on all lanes of the
-  exported chunks. The assignment of completeness sets the other cells of the child
-  verifiers to zero, so it does not show that a verifier accepts. Every fold is a
-  compression, so no fold row holds for want of its preconditions. -/
-  production_k2_k4_commit_sound_complete_and_separated :
-    (productionPorts2.length = 2 ∧ CommitSound production2.Satisfies productionPorts2 ∧
-      CommitComplete production2.Satisfies productionPorts2) ∧
-    (productionPorts4.length = 4 ∧ CommitSound production4.Satisfies productionPorts4 ∧
-      CommitComplete production4.Satisfies productionPorts4) ∧
-    CommitsSeparated production2.Satisfies productionPorts2 production4.Satisfies
-      productionPorts4 ∧
-    ∀ s ∈ [production2, production4], ∀ C F words a, s.Satisfies C F words a →
+  /-- The commitments inside the programs of `Aggregate::KEY` and `Aggregate4::KEY`, on
+  all lanes of the exported chunks. The assignment of completeness sets the other cells
+  of the child verifiers to zero, so it does not show that a verifier accepts. Every
+  fold is a compression, so no fold row holds for want of its preconditions. -/
+  aggregate_k2_k4_commit_sound_complete_and_separated :
+    (aggregate2ChildPorts.length = 2 ∧
+      CommitSound aggregate2CommitSlice.Satisfies aggregate2ChildPorts ∧
+      CommitComplete aggregate2CommitSlice.Satisfies aggregate2ChildPorts) ∧
+    (aggregate4ChildPorts.length = 4 ∧
+      CommitSound aggregate4CommitSlice.Satisfies aggregate4ChildPorts ∧
+      CommitComplete aggregate4CommitSlice.Satisfies aggregate4ChildPorts) ∧
+    CommitsSeparated aggregate2CommitSlice.Satisfies aggregate2ChildPorts
+      aggregate4CommitSlice.Satisfies aggregate4ChildPorts ∧
+    ∀ s ∈ [aggregate2CommitSlice, aggregate4CommitSlice], ∀ C F words a, s.Satisfies C F words a →
       ∀ r ∈ s.foldRows, ∃ f, r = some f ∧ f.Compresses a
 
-  /-- The same for the commitments compiled alone. -/
-  standalone_k2_k4_commit_sound_complete_and_separated :
-    (standalonePorts2.length = 2 ∧ CommitSound standalone2.Satisfies standalonePorts2 ∧
-      CommitComplete standalone2.Satisfies standalonePorts2) ∧
-    (standalonePorts4.length = 4 ∧ CommitSound standalone4.Satisfies standalonePorts4 ∧
-      CommitComplete standalone4.Satisfies standalonePorts4) ∧
-    CommitsSeparated standalone2.Satisfies standalonePorts2 standalone4.Satisfies
-      standalonePorts4 ∧
-    ∀ p ∈ [standalone2, standalone4], ∀ C F words a, p.Satisfies C F words a →
-      ∀ f ∈ p.folds, f.Compresses a
+  /-- What a row of each chip enforces. A chip batches its equations with powers of
+  `alpha`. If the batch vanishes at as many distinct `alpha` as it has equations, the
+  row has the meaning on the right, and with that meaning the batch vanishes at every
+  `alpha`. A verifier checks one random `alpha`, and that error is not part of a claim.
+  - Gate and dot rows, whose ports have the values of the cells `c k` (`Reads`), are
+    exactly the `Holds` that `ProductionSlice.Satisfies` asks for.
+  - A seventh power row also has the cubes of its inputs in the ports 12 to 15.
+  - A row of constants has base elements in its columns, as every row has. -/
+  chips_iff_contracts : ∀ points : List Ef, points.Nodup →
+    (∀ (a : Assignment) (m : Nat → Ef) (c : Nat → Nat), Chips.Reads a m c →
+      (4 ≤ points.length → ((∀ alpha ∈ points, batch alpha 4 (Chips.gate m) = 0) ↔
+        ∀ i < 4, (Chips.gateLane c i).Holds a)) ∧
+      (2 ≤ points.length → ((∀ alpha ∈ points, batch alpha 2 (Chips.dot m) = 0) ↔
+        ∀ i < 2, (Chips.dotLane c i).Holds a))) ∧
+    (∀ m : Nat → Ef,
+      (8 ≤ points.length → ((∀ alpha ∈ points, batch alpha 8 (Chips.sbox m) = 0) ↔
+        ∀ i < 4, port m (12 + i) = (port m i + port m (4 + i)) ^ 3 ∧
+          port m (8 + i) = (port m i + port m (4 + i)) ^ 7)) ∧
+      (4 ≤ points.length → ((∀ alpha ∈ points, batch alpha 4 (Chips.fixed m) = 0) ↔
+        port m 0 = 0 ∧ port m 1 = 1 ∧ port m 2 = Ef.U ∧ port m 3 = Ef.U2)) ∧
+      (47 ≤ points.length → ((∀ alpha ∈ points, batch alpha 47 (Digits.equation m) = 0) ↔
+        Digits.Satisfied m))) ∧
+    ∀ f : Nat → Fp, 16 ≤ points.length →
+      ((∀ alpha ∈ points, batch alpha 16 (Chips.constant fun i => Ef.ofBase (f i)) = 0) ↔
+        ∀ k < 16, (port (fun i => Ef.ofBase (f i)) k).isBase)
+
+  /-- The function that `Drift` compares with Rust and that `Trace.constraint` applies to
+  the rows of a trace is one batch of 82 equations: the 68 of the chips, and then the 14
+  lookup equations. -/
+  row_constraint_batches_82_equations :
+    ∀ (s m next program : Nat → Ef) (hashEnd : Ef) (lookups : Nat → Ef) (alpha : Ef),
+      Bus.rowConstraint s m next program hashEnd lookups alpha = batch alpha 82 fun i =>
+        if i < 68 then Chips.equation s m next program hashEnd i else lookups (i - 68)
+
+  /-- The two rows of an extension fold in the mode of a compression, with zero coins, on
+  the cells of a fold row `f`. Its value is the mean of the sixteen leaf cells and its
+  point is `7^16`, so the arbitrary fold of `FoldRow.Holds` is `compressionFolding`. That
+  the Merkle chain of the leaf ends in the point `7` is a hypothesis, and nothing here
+  says that the digest cells have the compression of the leaf. `accepted_trace_sound`
+  derives all other hypotheses from an accepted trace. -/
+  compression_fold_rows_sound :
+    ∀ (s s' m m' next : Nat → Ef) (a : Assignment) (f : FoldRow),
+      (s Sel.EXT = 1 ∧ s Sel.BASE = 0 ∧ s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0) →
+      (s' (Sel.EXT + 1) = 1 ∧ s' Sel.BASE = 0 ∧ s' (Sel.BASE + 1) = 0 ∧ s' Sel.EXT = 0) →
+      (∀ i < Chips.COUNT, Chips.folds s m m' i = 0) →
+      (∀ i < Chips.COUNT, Chips.folds s' m' next i = 0) →
+      (∀ k < 16, port m k = a (f.leaf + k)) → (∀ i < 4, port m' (1 + i) = a (f.coins + i)) →
+      port m' 5 = a f.value → port m' 13 = a (f.value + 1) → m' 19 = 7 → f.Compresses a →
+      a f.value = (Chips.compressionFolding fun i => a (f.leaf + i)).1 ∧
+        a (f.value + 1) = (Chips.compressionFolding fun i => a (f.leaf + i)).2
+
+  /-- Three permutation rows whose constraints vanish at 68 distinct `alpha`.
+  - They vanish there exactly if the columns are a trace: every full round, every
+    seventh power of a partial round and the four repeated lanes are right.
+  - Columns 36 to 51 of the third row are then `permute` of columns 0 to 15 of the first.
+  - For an input `s`, an output and four lanes, such rows exist exactly if the output is
+    `permute s` and the lanes are the first four of `s`. The other columns are
+    witnesses, so for given rows the output alone is not enough. -/
+  poseidon2_three_rows_iff : ∀ points : List Ef, points.Nodup → 68 ≤ points.length →
+    (∀ m₀ m₁ m₂ : Nat → Ef,
+      ((∀ alpha ∈ points, Poseidon2.first alpha m₀ m₁ = 0 ∧ Poseidon2.second alpha m₁ m₂ = 0 ∧
+        Poseidon2.third alpha m₂ = 0) ↔ Poseidon2.IsTrace m₀ m₁ m₂) ∧
+      (Poseidon2.IsTrace m₀ m₁ m₂ →
+        Poseidon2.columns m₂ 36 = Poseidon2.permute (Poseidon2.columns m₀ 0))) ∧
+    ∀ (s out : Poseidon2.State) (lanes : Nat → Ef),
+      (∃ m₀ m₁ m₂ : Nat → Ef, Poseidon2.columns m₀ 0 = s ∧ Poseidon2.columns m₂ 36 = out ∧
+        (∀ i < 4, m₂ (16 + i) = lanes i) ∧
+        ∀ alpha ∈ points, Poseidon2.first alpha m₀ m₁ = 0 ∧ Poseidon2.second alpha m₁ m₂ = 0 ∧
+          Poseidon2.third alpha m₂ = 0) ↔
+      out = Poseidon2.permute s ∧ ∀ i < 4, lanes i = Poseidon2.get s i
+
+  /-- The lookup argument makes the memory a function of the cell. For any valid layout,
+  restarts and trace `T`:
+  - Two distinct tuples (`¬Bus.Same`) have one fingerprint for at most seven values of
+    `beta`.
+  - `Accepted` follows from the batched constraints if they vanish in every row at 82
+    values of `alpha`, for each of `9 + 24 rows` values of `gamma`. The pair and sum columns
+    `x` and `sum` may depend on `gamma`. No `gamma` is a pole, and `beta` separates the
+    tuples of the trace. These are hypotheses, and their probability is no claim.
+  - In an accepted trace, every term with multiplicity one and the tag of memory names
+    a cell of the memory rows and has the value of `T.memory` there. No other place
+    holds this cell.
+  - The first cells are `0`, `1`, `u` and `u²`, the next nine are the public words, and
+    all cells of the constants are base elements. -/
+  logup_memory_coherent :
+    (∀ t u : Nat → Ef, ¬Bus.Same t u → ∀ betas : List Ef, betas.Nodup →
+      (∀ beta ∈ betas, Bus.fingerprint beta t = Bus.fingerprint beta u) → betas.length ≤ 7) ∧
+    ∀ (l : Layout) (restarts : List Nat), l.Valid → RestartsValid l restarts →
+      (∀ row row' k k', l.memoryStart ≤ row → l.memoryStart ≤ row' → row < l.rows →
+        row' < l.rows → k < 16 → k' < 16 →
+        Bus.cellAddress l row k = Bus.cellAddress l row' k' → row = row' ∧ k = k') ∧
+      ∀ (T : Trace) (program words : Nat → Fp),
+        (∀ (beta : Ef) (gammas : List Ef), gammas.Nodup →
+          9 + l.rows * Bus.TERMS ≤ gammas.length →
+          (∀ gamma ∈ gammas, ∀ t ∈ T.terms l restarts words, t.den beta gamma ≠ 0) →
+          Bus.Separates beta (T.terms l restarts words) →
+          (∀ gamma ∈ gammas, ∃ x sum, ∃ alphas : List Ef, alphas.Nodup ∧ 82 ≤ alphas.length ∧
+            ∀ alpha ∈ alphas, ∀ r < l.rows,
+              Trace.constraint l restarts T program words beta gamma x sum alpha r = 0) →
+          T.Accepted l restarts program words) ∧
+        (T.Accepted l restarts program words →
+          (∀ t ∈ T.terms l restarts words, t.num = 1 → t.entry 0 = 1 →
+            ∃ c < 16 * l.memory, t.entry 1 = (c : Ef) ∧
+              t.entry 2 + Ef.U * t.entry 3 + Ef.U2 * t.entry 4 = T.memory l c) ∧
+          (T.memory l 0 = 0 ∧ T.memory l 1 = 1 ∧ T.memory l 2 = Ef.U ∧ T.memory l 3 = Ef.U2) ∧
+          (∀ i < 9, T.memory l (Bus.PUBLIC_CELL + i) = Ef.ofBase (words i)) ∧
+          ∀ i < 16 * l.constants, (T.memory l (16 + i)).isBase)
+
+  /-- The rows of an accepted trace, on its memory. `T.absorbed i` is chunk `i` that the
+  permutations of the program hash absorb.
+  - Rows of gates, dots and digits satisfy the instructions of their chunk.
+  - Rows `3 p` to `3 p + 2` prove permutation `p`.
+  - The claimed program digest is the sponge hash of the absorbed chunks. Two programs
+    with one digest are a collision of this hash, which no claim excludes.
+  - The two rows of an extension fold satisfy the fold row in their chunks, with
+    `compressionFolding` for the fold, if `ChainEnds` holds for the second row `r + 1`. That
+    is: if the fold is a compression, column 19 of this row is `7`, columns 24 to 26 are the
+    first cell of the digest `C` of the first eight leaf cells, and column 27 is the lane
+    after it. The Merkle chain of the leaf delivers these five columns on the bus. The leaf,
+    coins, value, point, index, generator and digest cells are read from the memory, and
+    the value and the point follow from the equations.
+  - The trace satisfies a slice whose chunks it absorbs, if `ChainsEnd`, which is
+    `ChainEnds` for each fold of the slice. `Canonical` and `PinsFixedPublic` are facts
+    about the slice alone. -/
+  accepted_trace_sound :
+    ∀ (l : Layout) (restarts : List Nat) (T : Trace) (program words : Nat → Fp),
+      T.Accepted l restarts program words →
+      (∀ r, l.gatesStart ≤ r → r < l.memoryStart →
+        ∀ g ∈ decodeGateRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l)) ∧
+      (∀ r, l.dotsStart ≤ r → r < l.sboxesStart →
+        ∀ g ∈ decodeDotRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l)) ∧
+      (∀ r, l.digitsStart ≤ r → r < l.equalityStart → ∀ d,
+        decodeDigitRow (T.absorbed (r - l.programStart)) = some d → d.Holds (T.memory l)) ∧
+      (∀ p < l.permutations,
+        Poseidon2.IsTrace (T.row (3 * p)) (T.row (3 * p + 1)) (T.row (3 * p + 2))) ∧
+      (∀ i : Fin 4, Ef.ofBase (program i) = Trace.sponge T.absorbed l.hash i) ∧
+      ∀ C : Compression,
+        (∀ r, r % 2 = 0 → l.extStart ≤ r → r + 1 < l.digitsStart → ∀ f,
+          decodeFoldRow (T.absorbed (r - l.programStart))
+            (T.absorbed (r + 1 - l.programStart)) = some f →
+          T.ChainEnds l C (r + 1) f → f.Holds C Chips.compressionFolding (T.memory l)) ∧
+        ∀ s : ProductionSlice, s.Canonical l → s.PinsFixedPublic → T.Absorbs s →
+          T.ChainsEnd l C s → s.Satisfies C Chips.compressionFolding words (T.memory l)
+
+  /-- An accepted trace of either key, with the program digest of the key as the claimed
+  digest. This digest is the sponge hash of the chunks that the trace absorbs. The trace
+  commits to the statements in the cells of its children under two hypotheses.
+  - `Absorbs`: the program hash absorbs the exported constants, folds, digits, dots and
+    gates at their positions. The program of the key has these chunks and the same digest,
+    which the Rust test checks. So a trace that absorbs other chunks than this program
+    gives a collision of the sponge. Its collision resistance is what connects the digest
+    to `Absorbs`, and it is assumed.
+  - `ChainsEnd`: the Merkle chain of each exported fold delivers the point `7` and the
+    digest `C` of its leaf, as in `accepted_trace_sound`. `C` is any function, so this also
+    says which one the chains compute. -/
+  accepted_trace_commits : ∀ (C : Compression) (T : Trace) (words : Nat → Fp),
+    let key2 := fun i => Fp.ofNat (programHash2.getD i 0)
+    let key4 := fun i => Fp.ofNat (programHash4.getD i 0)
+    (T.Accepted machine2.layout machine2.restarts key2 words →
+      (∀ i : Fin 4, Ef.ofBase (key2 i) = Trace.sponge T.absorbed machine2.layout.hash i) ∧
+      (T.Absorbs aggregate2CommitSlice → T.ChainsEnd machine2.layout C aggregate2CommitSlice →
+        CommitSpec C (T.memory machine2.layout) words aggregate2ChildPorts)) ∧
+    (T.Accepted machine4.layout machine4.restarts key4 words →
+      (∀ i : Fin 4, Ef.ofBase (key4 i) = Trace.sponge T.absorbed machine4.layout.hash i) ∧
+      (T.Absorbs aggregate4CommitSlice → T.ChainsEnd machine4.layout C aggregate4CommitSlice →
+        CommitSpec C (T.memory machine4.layout) words aggregate4ChildPorts))
 
 end Rvm.Spec
