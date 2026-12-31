@@ -84,9 +84,14 @@ def route(vm_id, path, proof):
     info = json.loads(path.read_text())
     programs = b"".join(bytes.fromhex(p[2:]) for p in info["programs"])
     key, digest, v = (bytes.fromhex(info[k][2:]) for k in ("vk", "pvh", "v"))
-    if len(programs) != 96 or not 0 < len(proof) <= 39_424:
+    # The aggregate enters the outer layers after its own proof and one shrink.
+    if len(programs) != (64 if vm_id == 4 else 96) or not 0 < len(proof) <= 39_424:
         raise ValueError("invalid chain or wire size")
     return vm_id, programs, key, digest, v, proof
+
+
+def add(vm_id, programs):
+    return ADD + word(vm_id) + word(64) + word(len(programs) // 32) + programs
 
 
 def receipt(node, registry, header, digest, proof):
@@ -112,7 +117,7 @@ def generic_routes(node, registry, receipts):
         if len(statement) != 65 or statement[0] != 3 or not 0 < len(proof) <= 39_424:
             raise ValueError("invalid generic route")
         programs = b"".join(bytes.fromhex(info[k][2:]) for k in (adapter, shrink))
-        tx(node, ADD + word(3) + word(64) + word(2) + programs, registry, word(i))
+        tx(node, add(3, programs), registry, word(i))
         header = word(3) + word(i) + bytes.fromhex(info[vk][2:])
         tx(node, REGISTER + header, registry, statement[1:33])
         receipts[name] = receipt(node, registry, header, statement[33:], proof)
@@ -128,7 +133,7 @@ def measure(node, contracts, routes):
         if name == "leanpcs":
             generic_routes(node, registry, receipts)
         index = {"leanpcs": 3, "gkr-keccak": 4}.get(name, 0)
-        tx(node, ADD + word(vm_id) + word(64) + word(3) + programs, registry, word(index))
+        tx(node, add(vm_id, programs), registry, word(index))
         header = word(vm_id) + word(index) + key
         tx(node, REGISTER + header, registry, v)
         headers[name] = header
@@ -147,11 +152,11 @@ def measure(node, contracts, routes):
     # Hold program key, hash and proof fixed and change only the VM ID.
     # These extra local entries are negative controls, never proof fixtures.
     for vm_id, programs, key, digest, v, proof in routes.values():
-        for other in {0, 1, 3} - {vm_id}:
+        for other in {0, 1, 3, 4} - {vm_id}:
             index = node.rpc("eth_call", {"to": registry, "data": "0x" + (
                 keccak(b"chainCount(uint8)")[:4] + word(other)).hex()}, "latest")
             slot = bytes.fromhex(index[2:])
-            tx(node, ADD + word(other) + word(64) + word(3) + programs, registry, slot)
+            tx(node, add(other, programs), registry, slot)
             header = word(other) + slot + key
             tx(node, REGISTER + header, registry, v)
             reject(node, registry, call(header, digest, proof))
@@ -170,6 +175,7 @@ if __name__ == "__main__":
         "sp1": route(1, sp1 / "sp1.json", (sp1 / "sp1.bin").read_bytes()),
         "leanpcs": route(3, vm.BASE / "leanpcs.json", (vm.PROOFS / "leanpcs.bin").read_bytes()),
         "gkr-keccak": route(3, vm.BASE / "gkr_keccak.json", (vm.PROOFS / "gkr_keccak.bin").read_bytes()),
+        "aggregate": route(4, vm.BASE / "aggregate.json", (vm.PROOFS / "aggregate.bin").read_bytes()),
     }
     with TemporaryDirectory(dir=vm.TMP) as work:
         built = stage(Path(work))

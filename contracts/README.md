@@ -1,6 +1,6 @@
 # Verify a wrapped proof on Ethereum
 
-All eight test routes share one verifier deployment. The
+All eight test routes and the aggregate share one verifier deployment. The
 [registry](../tarn/l1-verifier/contracts/registry/ProgramChainRegistry.sol)
 authenticates program chains and calls [Dispatch](../tarn/l1-verifier/contracts/Dispatch.sol),
 which checks the L1 reduction and opening. The
@@ -71,6 +71,48 @@ is part of the wrapped program, so both modes of one circuit have different
 inner keys and program chains. See the
 [demo application](test/StarkryoshkaApp.t.sol) for a complete flow with a real proof.
 
+## Aggregates
+
+One proof can cover two statements. Its registered chain is the same for every
+batch: VM ID 4, the two `programs` in
+[aggregate.json](../core/l1-verifier/fixtures/aggregate.json) and the inner key
+`AggregatePublic.AGGREGATE_VKEY`. Register that key, not zero.
+[AggregatePublic](contracts/src/AggregatePublic.sol) computes the public values
+hash from the ordered leaves:
+
+```solidity
+AggregatePublic.Leaf[] memory leaves; // (vmId, chainKey, publicValuesHash), two of them
+bytes32 batch = AggregatePublic.batchHash(leaves);
+require(registry.verifyFor(4, aggregateIndex, AggregatePublic.AGGREGATE_VKEY, batch, proof));
+```
+
+This only shows that both leaves have a proof under some programs. **Check every
+leaf key against an allowlist of chains whose bridge uses `AGG_BRIDGE_N22`. Never
+take it from `registry.keyOf`.** The key of a single chain also gives a valid
+leaf, but with a weaker bridge that the security bound of the aggregate excludes.
+[StarkryoshkaAggregateApp](src/StarkryoshkaAggregateApp.sol) does this check:
+
+```solidity
+contract Batches is StarkryoshkaAggregateApp {
+    // Only governance. Refuses a chain that does not end in AGG_SHRINK_PROGRAM.
+    function allow(uint8 vmId, bytes32[] calldata programs, bytes32 vkey) external onlyOwner {
+        _allowLeaf(vmId, programs, vkey);
+    }
+
+    function settle(AggregatePublic.Leaf[] calldata leaves, bytes calldata proof) external {
+        // Rebuild each publicValuesHash from state and reject replays here.
+        _verifyAggregate(leaves, proof);
+    }
+}
+```
+
+The library reverts on empty and odd batches and on a leaf with VM ID 4. The
+order of the leaves matters, and one batch can hold the same leaf twice. Hashes
+are read modulo the Goldilocks prime in four lanes, so several `bytes32` values
+stand for one leaf. Key replay protection by `Poseidon2Goldilocks.canonical` or
+by values from your own state. The
+[tests](test/Aggregate.t.sol) contain a complete consumer.
+
 ## Core encoding
 
 The registry calls `IStarkryoshkaCore.verify(bytes)` at the **Dispatch address**.
@@ -89,9 +131,10 @@ a compatible wrapper and registered key before L1 use.
 
 Run `forge test --root contracts -vv` from the repository root. The suite
 deploys the reduction, opening, Dispatch and registry once for all eight
-routes. It measures `verifyFor` with `gasleft()` in the calling contract.
-The numbers include ABI encoding and reflect account warming within one
-test transaction. The cold replay above measures separate transactions.
+routes, and again for each aggregate test. It measures `verifyFor` with
+`gasleft()` in the calling contract. The numbers include ABI encoding and
+reflect account warming within one test transaction. The cold replay above
+measures separate transactions, and so does `testGas` of the aggregate.
 
 Dispatch and ProgramChainRegistry import generated files by relative path.
 The suite compares both local sources byte for byte with their frozen
