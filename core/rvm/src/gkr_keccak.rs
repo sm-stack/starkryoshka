@@ -3,7 +3,7 @@ pub use crate::leanpcs::RateProfile;
 use crate::{
     air::Arith,
     leanvm::binary_verifier_evaluate,
-    proof::late::{Air, N25, Openings, Relation, Schedule},
+    proof::late::{Air, N25, N26, Openings, Relation, Schedule},
 };
 use starkryoshka_adapter_common::ZkVmId;
 
@@ -16,9 +16,51 @@ pub use starkryoshka_gkr_keccak::{BLUEPRINT_KECCAK_DOMAIN, blueprint_keccak_hash
 #[cfg(all(test, feature = "gkr-keccak"))]
 mod tests;
 
+/// First proof size of a GKR-Keccak wrap. Each size is a distinct AIR shape
+/// with its own program keys. Later stages keep their sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BlueprintSchedule {
+    /// 524,288 rows.
+    #[default]
+    N25,
+    /// 1,048,576 rows, for clients that exceed N25.
+    N26,
+}
+impl BlueprintSchedule {
+    /// Every size, smallest first.
+    pub const ALL: [Self; 2] = [Self::N25, Self::N26];
+
+    /// Parameters of the first proof.
+    #[must_use]
+    pub const fn schedule(self) -> Schedule {
+        match self {
+            Self::N25 => N25,
+            Self::N26 => N26,
+        }
+    }
+    /// Table height.
+    #[must_use]
+    pub const fn height(self) -> usize {
+        1 << (self.schedule().log_degree - 6)
+    }
+    /// Smallest size that holds the rows.
+    #[must_use]
+    pub fn for_rows(rows: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| rows <= s.height())
+    }
+    /// Lowercase stage label, `n25` or `n26`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::N25 => "n25",
+            Self::N26 => "n26",
+        }
+    }
+}
+
 /// Dedicated verifier for the V2 GKR-Keccak membership relation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct GkrKeccakMembership(pub RateProfile);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GkrKeccakMembership(pub RateProfile, pub BlueprintSchedule);
 
 impl Air for GkrKeccakMembership {
     type Shape = &'static [u8];
@@ -26,12 +68,24 @@ impl Air for GkrKeccakMembership {
         ZkVmId::LeanVm
     }
     fn schedule(&self) -> Schedule {
-        N25
+        self.1.schedule()
     }
+    // The N25 tags predate N26 and stay fixed, since every key binds them.
     fn shape(&self) -> Self::Shape {
-        match self.0 {
-            RateProfile::Rate16 => b"LeanPcs/v2/gkr-keccak/p2/r16f5/work17/no-retries/24x4",
-            RateProfile::Rate4 => b"LeanPcs/v2/gkr-keccak/p2/r4f5/work17/no-retries/24x4",
+        use BlueprintSchedule as Size;
+        match (self.0, self.1) {
+            (RateProfile::Rate16, Size::N25) => {
+                b"LeanPcs/v2/gkr-keccak/p2/r16f5/work17/no-retries/24x4"
+            }
+            (RateProfile::Rate4, Size::N25) => {
+                b"LeanPcs/v2/gkr-keccak/p2/r4f5/work17/no-retries/24x4"
+            }
+            (RateProfile::Rate16, Size::N26) => {
+                b"LeanPcs/v2/gkr-keccak/n26/p2/r16f5/work17/no-retries/24x4"
+            }
+            (RateProfile::Rate4, Size::N26) => {
+                b"LeanPcs/v2/gkr-keccak/n26/p2/r4f5/work17/no-retries/24x4"
+            }
         }
     }
     fn evaluate<A: Arith>(&self, a: &mut A, row: &Openings<A::V>, r: &Relation<A::V>) -> A::V {

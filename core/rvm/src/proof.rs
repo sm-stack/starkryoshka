@@ -758,10 +758,12 @@ mod prover {
 
     /// The batched opening functional: the columns of this row, then the
     /// leading columns of the next one.
-    pub(super) fn weights(eq: Vec<Ef>, eta: Ef) -> [Tensor; 2] {
-        let rows = eq.len();
-        let mut next = vec![Ef::ZERO; rows];
-        next[1..].copy_from_slice(&eq[..rows - 1]);
+    pub(super) fn weights(eq: Vec<Ef>, eta: Ef) -> [Tensor<'static>; 2] {
+        let next = (0..eq.len())
+            .into_par_iter()
+            .with_min_len(1 << 13)
+            .map(|r| r.checked_sub(1).map_or(Ef::ZERO, |r| eq[r]))
+            .collect();
         let mut power = Ef::ONE;
         let mut powers = |count| {
             let mut column = || {
@@ -771,8 +773,8 @@ mod prover {
             };
             (0..count).map(|_| column()).collect()
         };
-        [(eq, COLS), (next, NEXT_COLS)].map(|(rows, count)| Tensor {
-            rows,
+        [(eq, COLS), (next, NEXT_COLS)].map(|(rows, count): (Vec<_>, _)| Tensor {
+            rows: rows.into(),
             cols: powers(count),
         })
     }
@@ -1060,7 +1062,7 @@ mod prover {
             (dense.par_chunks_mut(term.rows.len()))
                 .zip(&term.cols)
                 .for_each(|(out, &c)| {
-                    for (w, &r) in out.iter_mut().zip(&term.rows) {
+                    for (w, &r) in out.iter_mut().zip(&*term.rows) {
                         *w += c * r;
                     }
                 });

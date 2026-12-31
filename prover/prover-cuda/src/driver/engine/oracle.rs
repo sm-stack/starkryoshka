@@ -27,15 +27,16 @@ impl Resident for Oracle {
         &self,
         setup: &dyn Resident,
         alpha: Ef,
-        term: &whir::Tensor,
+        n: usize,
+        term: &whir::Tensor<'_>,
     ) -> WResult<Option<whir::accelerator::Projection>> {
         let (Some(w), Some(s)) = (&self.base, base(setup)) else {
             crate::metrics::declined();
             return Ok(None);
         };
-        let n = term.rows.len();
         if !(4096..=1 << 26).contains(&n)
             || !n.is_power_of_two()
+            || term.rows.len() > n
             || term.cols.is_empty()
             || term.cols.len() > w.len() / n
             || s.len() != w.len()
@@ -49,7 +50,7 @@ impl Resident for Oracle {
             cols.extend(term.cols.iter().map(|&v| v * alpha));
             let packed = gpu.stream.clone_htod(extension_words(&cols))?;
             let mut pair = Pair::new(&self.engine, n)?;
-            gpu.copy(extension_words(&term.rows), &mut pair.weights.as_view_mut())?;
+            gpu.copy_padded(extension_words(&term.rows), &mut pair.weights)?;
             launch!(
                 gpu,
                 "whir_project",
@@ -72,7 +73,7 @@ impl Resident for Oracle {
         &self,
         setup: &dyn Resident,
         [eq, scaled]: [&[Ef]; 2],
-        terms: &[whir::Tensor],
+        terms: &[whir::Tensor<'_>],
     ) -> WResult<Option<Box<dyn Dense>>> {
         let (Some(w), Some(s)) = (&self.base, base(setup)) else {
             crate::metrics::declined();

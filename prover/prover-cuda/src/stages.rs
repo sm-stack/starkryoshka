@@ -22,6 +22,11 @@ use std::sync::{Arc, OnceLock};
 pub const N25_GIB: u64 = 13;
 /// Registered n25 wiring: coefficients, codeword and tree.
 pub const FIXED_GIB: u64 = 3;
+/// First proof at n26. Its live tables take 16 GiB. This also covers the peak
+/// of 25.47 GiB that the whole device reached for one n26 proof of SP1.
+pub const N26_GIB: u64 = 20;
+/// Registered n26 wiring. Both sizes have codewords of 2^28 elements.
+pub const FIXED_N26_GIB: u64 = 4;
 const BRIDGE_GIB: u64 = 3;
 const SHRINK_GIB: u64 = 8;
 const OUTER_GIB: u64 = 1;
@@ -44,14 +49,19 @@ impl Lane<'_> {
 
 /// Fixed wiring with its commitment resident on the device.
 pub struct Fixed {
-    pub table: Arc<Vec<Fp>>,
+    /// Lets later proofs of the same program skip rebuilding the table.
+    pub table: late::RegisteredTable,
     pub key: late::Key,
     pub commitment: late::FixedCommitment,
 }
 
-/// Replace a rebuilt table by the registered one, or fail if they differ.
+/// Replace a rebuilt table by the registered one, or fail if they differ. A
+/// table that already is the registered one needs no comparison.
 pub fn reuse(registered: &Arc<Vec<Fp>>, table: &mut Arc<Vec<Fp>>) -> Result<()> {
     use rayon::prelude::*;
+    if Arc::ptr_eq(registered, table) {
+        return Ok(());
+    }
     let same = registered.len() == table.len()
         && prover_pool()?.install(|| {
             let pairs = registered.par_chunks(1 << 16);

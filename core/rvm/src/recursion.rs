@@ -8,6 +8,7 @@
 
 use crate::gadgets::{U, U2};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
+use rayon::prelude::*;
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::node;
@@ -86,17 +87,13 @@ impl<'a> ProofReader<'a> {
             } else {
                 self.fields(1 << FOLD_LOG)
             };
-            if !self.blank {
-                nodes.insert(
-                    i,
-                    if in_base {
-                        base_digest(&leaf)
-                    } else {
-                        leaf_digest(&leaf)
-                    },
-                );
-            }
             leaves.insert(i, leaf);
+        }
+        if !self.blank {
+            let digest = if in_base { base_digest } else { leaf_digest };
+            let leaves: Vec<_> = leaves.iter().collect();
+            let digests = leaves.into_par_iter().map(|(&i, leaf)| (i, digest(leaf)));
+            nodes.extend(digests.collect::<Vec<_>>());
         }
         let mut tree = vec![nodes];
         for _ in 0..levels {
@@ -104,14 +101,17 @@ impl<'a> ProofReader<'a> {
             if let Some(level) = tree.last_mut().filter(|_| !self.blank) {
                 let mut keys: Vec<u64> = level.keys().map(|i| i / 4).collect();
                 keys.dedup();
-                for parent in keys {
-                    let children = core::array::from_fn(|j| {
+                let mut children = |parent| {
+                    core::array::from_fn(|j| {
                         *level
                             .entry(4 * parent + j as u64)
                             .or_insert_with(|| self.digest())
-                    });
-                    parents.insert(parent, node(children));
-                }
+                    })
+                };
+                let inputs: Vec<(u64, [Digest; 4])> =
+                    keys.into_iter().map(|p| (p, children(p))).collect();
+                let hashed = inputs.into_par_iter().with_min_len(8);
+                parents.extend(hashed.map(|(p, c)| (p, node(c))).collect::<Vec<_>>());
             }
             tree.push(parents);
         }
@@ -130,6 +130,12 @@ impl<'a> ProofReader<'a> {
                 })
                 .collect()
         };
+        let own = |i: u64| {
+            let nodes = tree.iter().enumerate();
+            nodes
+                .filter_map(|(d, level)| level.get(&(i >> (2 * d))).copied())
+                .collect()
+        };
         draws
             .iter()
             .map(|&i| {
@@ -138,6 +144,7 @@ impl<'a> ProofReader<'a> {
                     blocks: if in_base { 1 } else { leaf.len() / 4 },
                     leaf,
                     path: path(i),
+                    nodes: own(i),
                 }
             })
             .collect()

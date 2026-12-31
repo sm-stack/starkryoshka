@@ -1,11 +1,11 @@
 //! Record the reduction and its WHIR openings in one graph.
-use super::{Air, GkrKeccakMembership, RateProfile};
+use super::{Air, BlueprintSchedule, GkrKeccakMembership, RateProfile};
 use crate::leanpcs::build::{arithmetic, digest, openings};
 use crate::{
     leanvm::{
         PUBLIC,
         build::{
-            Base, Binary, Builder, Port, Program,
+            Binary, Builder, Port, Program,
             hashes::{inputs, keccak_rows},
         },
     },
@@ -59,7 +59,10 @@ impl Execution {
         Ok(Self {
             w,
             app: Parameters {
-                air: GkrKeccakMembership(Poseidon2::<LIGHT>::PROFILE.into()),
+                air: GkrKeccakMembership(
+                    Poseidon2::<LIGHT>::PROFILE.into(),
+                    BlueprintSchedule::N25,
+                ),
                 public: *public,
             },
             pvh: public_hash(public),
@@ -85,16 +88,16 @@ impl Execution {
 }
 
 impl Program for Parameters {
-    fn compile(exec: &Execution) -> Result<(Base, usize)> {
-        let height = 1 << (exec.air().schedule().log_degree - 6);
-        let mut b = Builder::new(height);
-        let sources = arithmetic(&mut b, &exec.w);
-        statement(&mut b, exec, &sources)?;
+    fn height(exec: &Execution) -> usize {
+        1 << (exec.air().schedule().log_degree - 6)
+    }
+    fn emit(exec: &Execution, b: &mut Builder) -> Result<()> {
+        let sources = arithmetic(b, &exec.w);
+        statement(b, exec, &sources)?;
         match exec.air().0 {
-            RateProfile::Rate16 => hashes::<false>(&mut b, exec, &sources)?,
-            RateProfile::Rate4 => hashes::<true>(&mut b, exec, &sources)?,
+            RateProfile::Rate16 => hashes::<false>(b, exec, &sources),
+            RateProfile::Rate4 => hashes::<true>(b, exec, &sources),
         }
-        Ok(b.finish())
     }
 }
 
@@ -220,8 +223,9 @@ impl PublicHash {
 pub struct BlueprintProgram<const LIGHT: bool> {
     vk: BlueprintVk<Poseidon2<LIGHT>>,
     hash: PublicHash,
+    schedule: BlueprintSchedule,
 }
-/// A verified indexed client on the existing binary N25 AIR.
+/// A verified indexed client on the binary AIR at N25 or N26.
 pub type BlueprintExecution<const LIGHT: bool = false> = Binary<BlueprintProgram<LIGHT>>;
 
 impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
@@ -248,7 +252,7 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
         Self::with_public_hash(vk, public, proof, PublicHash::Keccak256)
     }
 
-    /// Record the client verification under the selected public hash.
+    /// Record the client verification under the selected public hash at N25.
     /// # Errors
     /// Same as [`Self::new`].
     pub fn with_public_hash(
@@ -257,16 +261,37 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
         proof: &SuccinctProof<Poseidon2<LIGHT>>,
         hash: PublicHash,
     ) -> Result<Self> {
+        Self::with_schedule(vk, public, proof, hash, Some(BlueprintSchedule::N25))
+    }
+
+    /// Record the client verification for the given first proof size, or for
+    /// the smallest one that holds every row. Rows depend only on the
+    /// verifying key and hash, so all proofs of a circuit get the same size.
+    /// # Errors
+    /// Same as [`Self::new`].
+    pub fn with_schedule(
+        vk: BlueprintVk<Poseidon2<LIGHT>>,
+        public: &[u64],
+        proof: &SuccinctProof<Poseidon2<LIGHT>>,
+        hash: PublicHash,
+        schedule: Option<BlueprintSchedule>,
+    ) -> Result<Self> {
         let w = witness::generate_compact(|| vk.verify_succinct(public, proof))
             .map_err(|_| RvmError::Relation)?;
-        let exec = Self {
+        let mut exec = Self {
             w,
-            app: BlueprintProgram { vk, hash },
+            app: BlueprintProgram {
+                vk,
+                hash,
+                schedule: BlueprintSchedule::N25,
+            },
             pvh: hash.digest(public),
         };
-        if exec.rows()? > crate::leanvm::build::HEIGHT {
-            return Err(RvmError::Statement);
-        }
+        let rows = exec.rows()?;
+        exec.app.schedule = schedule
+            .or_else(|| BlueprintSchedule::for_rows(rows))
+            .filter(|s| rows <= s.height())
+            .ok_or(RvmError::Statement)?;
         Ok(exec)
     }
 
@@ -284,12 +309,14 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
 
     /// Reuse the registered verifier AIR and schedule with a distinct fixed program.
     #[must_use]
-    #[allow(
-        clippy::unused_self,
-        reason = "same accessor as the membership execution"
-    )]
     pub fn air(&self) -> GkrKeccakMembership {
-        GkrKeccakMembership(Poseidon2::<LIGHT>::PROFILE.into())
+        GkrKeccakMembership(Poseidon2::<LIGHT>::PROFILE.into(), self.app.schedule)
+    }
+
+    /// First proof size of this execution.
+    #[must_use]
+    pub fn schedule(&self) -> BlueprintSchedule {
+        self.app.schedule
     }
 
     /// Number of check pairs in the binary arithmetic graph.
@@ -298,8 +325,10 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
         self.w.checks.len()
     }
 
-    // Count the exact instruction stream before allocating the fixed-height tables.
-    pub(super) fn rows(&self) -> Result<usize> {
+    /// Count the exact instruction stream before allocating the tables.
+    /// # Errors
+    /// Rejects witnesses that do not match the verifying key.
+    pub fn rows(&self) -> Result<usize> {
         use witness::Message;
         let w = &self.w;
         let mut rows =
@@ -351,11 +380,13 @@ impl<const LIGHT: bool> BlueprintExecution<LIGHT> {
 }
 
 impl<const LIGHT: bool> Program for BlueprintProgram<LIGHT> {
-    fn compile(exec: &BlueprintExecution<LIGHT>) -> Result<(Base, usize)> {
-        let mut b = Builder::new(crate::leanvm::build::HEIGHT);
+    fn height(exec: &BlueprintExecution<LIGHT>) -> usize {
+        exec.app.schedule.height()
+    }
+    fn emit(exec: &BlueprintExecution<LIGHT>, b: &mut Builder) -> Result<()> {
         let w = &exec.w;
         let vk = &exec.app.vk;
-        let sources = arithmetic(&mut b, w);
+        let sources = arithmetic(b, w);
         let mut bytes = match exec.app.hash {
             PublicHash::Poseidon2 => b.literal(STATEMENT_TAG.to_le_bytes()).to_vec(),
             PublicHash::Keccak256 => b.literal(*BLUEPRINT_KECCAK_DOMAIN).to_vec(),
@@ -377,17 +408,17 @@ impl<const LIGHT: bool> Program for BlueprintProgram<LIGHT> {
                     }
                 }
             }
-            PublicHash::Keccak256 => keccak_public(&mut b, bytes),
+            PublicHash::Keccak256 => keccak_public(b, bytes),
         }
 
         let mut digests = w
             .digests
             .iter()
-            .map(|&d| digest(&mut b, d))
+            .map(|&d| digest(b, d))
             .collect::<Vec<_>>()
             .into_iter();
         let witness = digests.next().ok_or(RvmError::Statement)?;
-        let index = digest(&mut b, vk.index_root());
+        let index = digest(b, vk.index_root());
         let fixed = b.constants(vk.index_root());
         b.same(&index.0, &fixed);
         let mut literals = Vec::new();
@@ -397,17 +428,16 @@ impl<const LIGHT: bool> Program for BlueprintProgram<LIGHT> {
         literals.push(b.literal(vk.header().to_bytes()));
         literals.extend(witness.1);
         openings::<LIGHT>(
-            &mut b,
+            b,
             w,
             &sources,
             literals,
             digests,
             [(vk.committed_n(), witness, Some(index))],
         )?;
-        let (tables, rows) = b.finish();
-        if rows != exec.rows()? {
+        if b.rows() != exec.rows()? {
             return Err(RvmError::Statement);
         }
-        Ok((tables, rows))
+        Ok(())
     }
 }

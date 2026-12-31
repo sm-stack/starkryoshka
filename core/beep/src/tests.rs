@@ -476,3 +476,22 @@ mod prover {
         }
     }
 }
+
+/// Maximal products overflow 128 bits, so the carries must be counted.
+#[cfg(feature = "prover")]
+#[test]
+fn independent_products_match_horner() {
+    use crate::prover::{dot, leaf0, rows_at};
+    let max = Fp::MINUS_ONE;
+    let mixed = (0..WIDTH0 as u64).map(|i| Fp::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    let rows = [vec![max; WIDTH0], vec![Fp::ZERO; WIDTH0], mixed.collect()];
+    let powers = vec![[max; 2]; WIDTH0];
+    assert_eq!(dot(&rows[0], &powers), [Fp::from_u64(WIDTH0 as u64); 2]);
+    for x in [Fp::ZERO, Fp::ONE, max, Fp::from_u64(0xffff_ffff), Fp::TWO] {
+        let expected = |row: &Vec<Fp>| row.iter().rev().fold(Fp::ZERO, |v, &c| v * x + c);
+        assert_eq!(leaf0(&rows, x), rows.each_ref().map(expected));
+        let x = Ef([x, max, Fp::TWO]);
+        let expected = |row: &Vec<Fp>| row.iter().rev().fold(Ef::ZERO, |v, &c| v * x + c);
+        assert_eq!(rows_at(&rows, x), rows.each_ref().map(expected));
+    }
+}

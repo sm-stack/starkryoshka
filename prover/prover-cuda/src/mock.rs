@@ -101,12 +101,14 @@ impl w::Resident for Dense {
         &self,
         setup: &dyn w::Resident,
         alpha: Ef,
-        term: &whir::Tensor,
+        n: usize,
+        term: &whir::Tensor<'_>,
     ) -> std::result::Result<Option<w::Projection>, whir::Error> {
         let Some(s) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
             return Ok(None);
         };
-        let n = term.rows.len();
+        let mut rows = term.rows.to_vec();
+        rows.resize(n, Ef::ZERO);
         let table: Vec<Ef> = (0..n)
             .map(|r| {
                 term.cols
@@ -119,14 +121,14 @@ impl w::Resident for Dense {
                     .sum()
             })
             .collect();
-        let dot = table.iter().zip(&term.rows).map(|(&a, &b)| a * b).sum();
-        Ok(Some((dot, Box::new(Products(table, term.rows.clone())))))
+        let dot = table.iter().zip(&rows).map(|(&a, &b)| a * b).sum();
+        Ok(Some((dot, Box::new(Products(table, rows)))))
     }
     fn expand(
         &self,
         setup: &dyn w::Resident,
         [eq, scaled]: [&[Ef]; 2],
-        terms: &[whir::Tensor],
+        terms: &[whir::Tensor<'_>],
     ) -> std::result::Result<Option<Box<dyn w::Dense>>, whir::Error> {
         let Some(s) = (setup as &dyn std::any::Any).downcast_ref::<Dense>() else {
             return Ok(None);
@@ -513,15 +515,22 @@ fn cuda_resident_openings() -> Result<()> {
             if !extension && a >= 14 {
                 let weights = [&ext[..16], &ext[16..32]];
                 let term = whir::Tensor {
-                    rows: ext[..4096].to_vec(),
+                    rows: (&ext[..4096]).into(),
                     cols: ext[1..5].to_vec(),
                 };
-                let (claim, mut left) = cpu.project(&*cpu, ext[0], &term)?.unwrap();
-                let (dot, mut right) = gpu.project(&*gpu, ext[0], &term)?.unwrap();
-                assert_eq!(claim, dot);
-                assert_eq!(left.messages()?, right.messages()?);
+                let unit = whir::Tensor {
+                    rows: vec![Ef::ONE].into(),
+                    cols: vec![Ef::ONE],
+                };
+                // The unit vector leaves its padding to the device.
+                for term in [&unit, &term] {
+                    let (claim, mut left) = cpu.project(&*cpu, ext[0], 4096, term)?.unwrap();
+                    let (dot, mut right) = gpu.project(&*gpu, ext[0], 4096, term)?.unwrap();
+                    assert_eq!(claim, dot);
+                    assert_eq!(left.messages()?, right.messages()?);
+                }
                 let terms = [whir::Tensor {
-                    rows: ext[..256].to_vec(),
+                    rows: (&ext[..256]).into(),
                     cols: term.cols,
                 }];
                 let mut left = cpu.expand(&*cpu, weights, &terms)?.unwrap();
@@ -563,6 +572,15 @@ fn cuda_resident_openings() -> Result<()> {
             assert_eq!(reference.open(&ids)?, folded.open(&ids)?);
             assert_eq!(expected, read(gpu)?);
         }
+    }
+    // The upper half of recursive D1 is padding and cannot be opened.
+    let polys: Vec<_> = input(96 * 128).chunks(128).map(<[Fp]>::to_vec).collect();
+    let encoder = b::ENCODER.get().unwrap();
+    let tree = encoder.recursive(1, &polys)?.ok_or("CUDA declined D1")?;
+    let last = (1 << 21) - 1;
+    assert_eq!(tree.open(&[last])?.len(), 33);
+    for ids in [&[last + 1][..], &[last, last + 1], &[0, (1 << 22) - 1]] {
+        assert!(tree.open(ids).is_err());
     }
     let grinder = GRINDER.get().unwrap();
     let seed = [Fp::TWO; 4];

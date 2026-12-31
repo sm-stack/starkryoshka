@@ -12,10 +12,16 @@ use starkryoshka_transcript::poseidon2::encode;
 #[cfg(feature = "prover")]
 mod prover;
 #[cfg(feature = "prover")]
+mod registered;
+#[cfg(feature = "prover")]
 pub use prover::{
     BaseTables, FixedCommitment, Prepared, Prover, fixed_commitment, prove, prove_prepared,
     prove_with_fixed,
 };
+#[cfg(feature = "prover")]
+pub use registered::RegisteredTable;
+#[cfg(feature = "leanvm")]
+pub(crate) use registered::Wiring;
 #[cfg(all(test, feature = "prover"))]
 mod tests;
 

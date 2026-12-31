@@ -15,7 +15,7 @@ use starkryoshka_rvm::{
     proof::late::{self, Prover},
 };
 use starkryoshka_sp1_verifier::{self as sp1, Shrink};
-use starkryoshka_transcript::{phase, poseidon2::encode};
+use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
 use std::{
     process::ExitCode,
@@ -170,15 +170,16 @@ impl Warm {
     fn fixed(
         &self,
         table: &mut Arc<Vec<Fp>>,
+        compiled: late::RegisteredTable,
         register: impl FnOnce(&Arc<Vec<Fp>>) -> Result<(late::Key, late::FixedCommitment)>,
     ) -> Result<&Fixed> {
         if let Some(fixed) = self.fixed.get() {
-            reuse(&fixed.table, table)?;
+            reuse(fixed.table.table(), table)?;
             return Ok(fixed);
         }
-        let (key, commitment) = register(table)?;
+        let (key, commitment) = register(compiled.table())?;
         Ok(self.fixed.get_or_init(|| Fixed {
-            table: table.clone(),
+            table: compiled,
             key,
             commitment,
         }))
@@ -262,7 +263,8 @@ impl<'a> Run<'a> {
                 )?;
                 let mut table = exec.base()?.columns[0].clone();
                 let register = |_: &_| Ok(exec.checked_registration_with_fixed()?);
-                let fixed = self.warm.fixed(&mut table, register)?;
+                let plain = late::RegisteredTable::new(table.clone());
+                let fixed = self.warm.fixed(&mut table, plain, register)?;
                 let key = fixed.key;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Zisk,
@@ -290,7 +292,9 @@ impl<'a> Run<'a> {
                     (exec, tables, Some((key, fixed)))
                 };
                 let register = |_: &_| registered.ok_or_else(|| "SP1 registration".into());
-                let fixed = self.warm.fixed(&mut tables.0.columns[0], register)?;
+                let table = &mut tables.0.columns[0];
+                let plain = late::RegisteredTable::new(table.clone());
+                let fixed = self.warm.fixed(table, plain, register)?;
                 let key = fixed.key;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Sp1,
@@ -373,8 +377,10 @@ impl<'a> Run<'a> {
         reference: Option<&[u8]>,
     ) -> Result<()> {
         let timer = phase("prep");
-        let mut base = exec.base()?;
-        let fixed = self.warm.fixed(&mut base.columns[0], |table| {
+        // Each route proves a single program.
+        let known = self.warm.fixed.get().map(|fixed| &fixed.table);
+        let (mut base, table) = prover_pool()?.install(|| exec.base_with(known))?;
+        let fixed = self.warm.fixed(&mut base.columns[0], table, |table| {
             let fixed = late::FixedCommitment::new(&air, table.clone())?;
             Ok((registered(&exec, fixed.commitment()), fixed))
         })?;

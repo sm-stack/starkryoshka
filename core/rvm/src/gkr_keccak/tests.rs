@@ -1,3 +1,4 @@
+extern crate alloc;
 extern crate std;
 use super::*;
 use crate::proof::{Result, RvmError, late::Prover};
@@ -652,7 +653,7 @@ fn keccak_rows_exact() {
             hash.map(|p| p.value),
             expected.map(|x| Fp::from_u64(x.into()))
         );
-        assert_eq!(b.finish().1, 1 + keccak_rows(len), "{len} bytes");
+        assert_eq!(b.finish().rows, 1 + keccak_rows(len), "{len} bytes");
     }
 }
 
@@ -788,5 +789,116 @@ fn reject_malformed_public<const LIGHT: bool>(
         .ok_or(RvmError::Statement)?;
     exec.w.cells[id].input = Some(to);
     assert!(matches!(exec.base(), Err(RvmError::Statement)));
+    Ok(())
+}
+
+#[test]
+fn first_proof_sizes_are_distinct_programs() -> Result<()> {
+    use super::{BlueprintSchedule as Size, RateProfile};
+    use crate::proof::late::{Air, Key, N25, N26};
+    use starkryoshka_field::Fp;
+    assert_eq!(Size::default(), Size::N25);
+    assert_eq!(GkrKeccakMembership::default().schedule(), N25);
+    for (rows, size) in [
+        (1, Some(Size::N25)),
+        (524_288, Some(Size::N25)),
+        (524_289, Some(Size::N26)),
+        (1_048_576, Some(Size::N26)),
+        (1_048_577, None),
+    ] {
+        assert_eq!(Size::for_rows(rows), size);
+    }
+    assert_eq!(Size::ALL.map(Size::name), ["n25", "n26"]);
+    assert_eq!(Size::ALL.map(Size::schedule), [N25, N26]);
+    let key = Key {
+        bytecode: [Fp::ONE; 4],
+        iv: [7; 32],
+        fixed: ([Fp::TWO; 4], Fp::ZERO),
+    };
+    let mut seen = std::vec::Vec::new();
+    for rate in [RateProfile::Rate16, RateProfile::Rate4] {
+        for size in Size::ALL {
+            let air = GkrKeccakMembership(rate, size);
+            assert_eq!(air.zkvm_id(), GkrKeccakMembership::default().zkvm_id());
+            seen.push((air.shape(), key.vk(&air)?));
+        }
+    }
+    for (i, (shape, vk)) in seen.iter().enumerate() {
+        assert!(seen[..i].iter().all(|(s, v)| s != shape && v != vk));
+    }
+    Ok(())
+}
+
+// N26 keeps the instruction stream of N25 and only adds padding. A warm
+// compilation shares the registered table and still emits the same main.
+#[test]
+fn n26_and_registered_tables_match_n25() -> Result<()> {
+    use super::BlueprintSchedule as Size;
+    use starkryoshka_field::Fp;
+    type Light = Poseidon2<true>;
+    let bp = public_words(1)?;
+    let key = bp.preprocess::<Light>().map_err(|_| RvmError::Statement)?;
+    let vk = key.vk();
+    let prove = |seed: u64| -> Result<_> {
+        let block = starkryoshka_leanpcs::sponge_block(&seed.to_le_bytes(), 1);
+        let mut words = std::vec![seed];
+        let digest = block[..32].as_chunks().0.iter();
+        words.extend(digest.map(|x| u64::from_le_bytes(*x)));
+        words.push(seed ^ 1);
+        let inputs = gkr::blueprint::Inputs {
+            words,
+            bits: std::vec![],
+        };
+        let public = [seed ^ 1];
+        let proof = key
+            .prove_succinct(&inputs, &public)
+            .map_err(|_| RvmError::Relation)?;
+        Ok((public, proof))
+    };
+    let (public, proof) = prove(5)?;
+    let exec =
+        |size, hash| BlueprintExecution::<true>::with_schedule(vk, &public, &proof, hash, size);
+    let keccak = PublicHash::Keccak256;
+    let auto = exec(None, keccak)?;
+    assert_eq!(auto.schedule(), Size::N25);
+    let (small, registered) = auto.base_with(None)?;
+    let large = exec(Some(Size::N26), keccak)?;
+    assert_eq!((large.schedule(), large.air().1), (Size::N26, Size::N26));
+    assert_eq!(large.pvh, auto.pvh);
+    let (big, big_registered) = large.base_with(None)?;
+    assert_eq!(small.rows, big.rows);
+    for (small, big) in small.columns.iter().zip(&big.columns) {
+        assert_eq!(small.len(), 64 * Size::N25.height());
+        assert_eq!(big.len(), 64 * Size::N26.height());
+        let columns = small.chunks(Size::N25.height());
+        for (a, b) in columns.zip(big.chunks(Size::N26.height())) {
+            assert_eq!(a, &b[..a.len()]);
+            assert!(b[a.len()..].iter().all(|&x| x == Fp::ZERO));
+        }
+    }
+    drop(big);
+
+    // Another proof of the same program takes over the registered table.
+    let wiring = registered.wiring();
+    assert!(wiring.is_some());
+    assert_ne!(big_registered.wiring(), wiring);
+    drop(big_registered);
+    let (public, proof) = prove(9)?;
+    let other = BlueprintExecution::<true>::with_schedule(vk, &public, &proof, keccak, None)?;
+    let (warm, again) = other.base_with(Some(&registered))?;
+    assert_eq!(again.wiring(), wiring);
+    assert!(alloc::sync::Arc::ptr_eq(
+        &warm.columns[0],
+        &small.columns[0]
+    ));
+    let cold = other.base()?;
+    assert!(cold.columns == warm.columns && cold.rows == warm.rows);
+    drop((cold, warm));
+
+    // A different program gets its own table, which the caller then rejects.
+    let foreign = exec(None, PublicHash::Poseidon2)?;
+    let (fresh, own) = foreign.base_with(Some(&registered))?;
+    assert_ne!(own.wiring(), wiring);
+    assert_ne!(fresh.columns[0], small.columns[0]);
     Ok(())
 }

@@ -2,8 +2,9 @@
 //! while all four coefficient tables stay available to the prover.
 use super::{
     Air, Batch, Coins, Commitment, DEGREE, Digest, Early, Ef, Fp, Key, Lookup, Openings, Point,
-    PublicInputs, QUOTIENT, Relation, Result, RvmError, StageA, StageATranscript, batch, begin,
-    bind_quotient, continuation, encode, finish, horner, main_coins, second_bus, sumcheck_round,
+    PublicInputs, QUOTIENT, RegisteredTable, Relation, Result, RvmError, StageA, StageATranscript,
+    batch, begin, bind_quotient, continuation, encode, finish, horner, main_coins, second_bus,
+    sumcheck_round,
 };
 use crate::{
     accelerator::{self, Job},
@@ -15,7 +16,7 @@ use crate::{
 use alloc::{sync::Arc, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_transcript::prover_pool;
-use starkryoshka_whir::{Committed, SharedSetup, StagedSetup};
+use starkryoshka_whir::{Committed, SharedSetup, StagedSetup, Tensor};
 
 /// The same base columns feed both late phases, zerocheck and the opening.
 pub struct BaseTables {
@@ -39,6 +40,23 @@ pub trait Prover {
     /// # Errors
     /// Rejects an inadmissible witness.
     fn base(&self) -> Result<BaseTables>;
+    /// Like [`Self::base`], but take over the table of an earlier proof of
+    /// the same program if the compiler's fingerprint matches. Otherwise it
+    /// builds both tables, and the caller has to compare them. Also returns
+    /// the fixed table in the form to register.
+    ///
+    /// `registered` must belong to this very program, see [`RegisteredTable`].
+    ///
+    /// # Errors
+    /// Same as [`Self::base`].
+    fn base_with(
+        &self,
+        _registered: Option<&RegisteredTable>,
+    ) -> Result<(BaseTables, RegisteredTable)> {
+        let base = self.base()?;
+        let table = RegisteredTable::new(base.columns[0].clone());
+        Ok((base, table))
+    }
     /// Compile challenge-independent first columns together with main when possible.
     ///
     /// # Errors
@@ -67,6 +85,14 @@ pub trait Prover {
         first: &[Fp],
         bus: &Lookup,
     ) -> Result<Vec<Fp>>;
+    /// Take back the base tables of a finished proof. Unmapping hundreds of
+    /// MiB takes tens of milliseconds, so the default does it on a thread of
+    /// its own.
+    fn release(&self, base: BaseTables) {
+        extern crate std;
+        // Without a thread, the closure and its tables drop right here.
+        let _ = std::thread::Builder::new().spawn(move || drop(base));
+    }
 }
 
 /// Commit to the wiring independently at registration.
@@ -340,6 +366,7 @@ impl Batch<'_> {
         index: usize,
         context: Digest,
         [setup, witness]: [Fp; 2],
+        weights: &[Tensor<'_>],
         trees: Committed<'_, StageA>,
     ) -> Result<(Vec<u8>, Digest)> {
         let (w, s) = trees.roots();
@@ -349,7 +376,7 @@ impl Batch<'_> {
         let (proof, state) = trees
             .prove_direct_dual_state(
                 context,
-                &weights(eq_table(self.point), self.eta),
+                weights,
                 Ef::from_base(witness),
                 Ef::from_base(setup),
                 horner(&self.open[index + 1], self.eta),
@@ -551,20 +578,26 @@ pub(super) fn run(
         open: &open,
         commitments: [key.fixed, main, one, two],
     };
-    let (late, state) = batch.prove_pair(2, context, [one.1, two.1], late_trees)?;
-    drop((first, second));
+    // Both openings share the point and batching challenge.
+    let weights = weights(eq_table(&point), eta);
+    let (late, state) = batch.prove_pair(2, context, [one.1, two.1], &weights, late_trees)?;
     #[cfg(test)]
     assert_eq!(state, batch.verify_pair(2, context, &late)?);
-    out.extend(
-        u32::try_from(late.len())
-            .map_err(|_| RvmError::Encoding)?
-            .to_be_bytes(),
-    );
+    drop((first, second));
+    let length = u32::try_from(late.len()).map_err(|_| RvmError::Encoding)?;
+    out.extend(length.to_be_bytes());
     out.extend(late);
     out.extend(
         batch
-            .prove_pair(0, continuation(state), [fixed[0], values[0]], base_trees)?
+            .prove_pair(
+                0,
+                continuation(state),
+                [fixed[0], values[0]],
+                &weights,
+                base_trees,
+            )?
             .0,
     );
+    witness.release(base);
     Ok(out)
 }

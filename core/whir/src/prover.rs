@@ -1104,9 +1104,9 @@ fn messages(table: &[Ef], weights: &[Ef]) -> [Ef; 2] {
 /// One product term of a linear functional: the weight of the coefficient at
 /// `row + rows.len() * col` is `rows[row] * cols[col]`.
 #[derive(Clone, Debug)]
-pub struct Tensor {
+pub struct Tensor<'a> {
     /// Weights of the low index bits.
-    pub rows: Vec<Ef>,
+    pub rows: Cow<'a, [Ef]>,
     /// Weights of the high index bits. Missing entries are zero.
     pub cols: Vec<Ef>,
 }
@@ -1138,6 +1138,7 @@ impl Block {
     fn project(
         pair: [Option<&dyn Resident>; 2],
         alpha: Ef,
+        rows: usize,
         terms: &[Tensor],
         claim: Ef,
     ) -> Result<Option<Self>> {
@@ -1147,7 +1148,7 @@ impl Block {
         let mut total = Ef::ZERO;
         let mut sessions = Vec::new();
         for term in terms {
-            let Some((dot, session)) = witness.project(setup, alpha, term)? else {
+            let Some((dot, session)) = witness.project(setup, alpha, rows, term)? else {
                 return Ok(None);
             };
             total += dot;
@@ -1177,8 +1178,9 @@ impl Block {
         if let Some(state) = lazy {
             state.coins.extend_from_slice(coins);
             for (session, term) in self.0.into_iter().zip(&mut state.terms) {
-                term.rows.truncate(term.rows.len() >> coins.len());
-                session.read(None, &mut term.rows)?;
+                let mut rows = vec![Ef::ZERO; state.rows >> coins.len()];
+                session.read(None, &mut rows)?;
+                term.rows = rows.into();
             }
         } else {
             table.truncate(table.len() >> coins.len());
@@ -1196,15 +1198,17 @@ impl Block {
 struct Lazy<'t> {
     tables: [Cow<'t, [Fp]>; 2],
     alpha: Ef,
+    /// Rows per column before any fold.
+    rows: usize,
     /// Row weights of every term, folded along.
-    terms: Vec<Tensor>,
+    terms: Vec<Tensor<'t>>,
     /// The tables summed over the columns of every term, folded along.
     sums: Vec<Vec<Ef>>,
     coins: Vec<Ef>,
 }
 
 impl<'t> Lazy<'t> {
-    fn new(tables: [Cow<'t, [Fp]>; 2], alpha: Ef, terms: Vec<Tensor>) -> Self {
+    fn new(tables: [Cow<'t, [Fp]>; 2], alpha: Ef, terms: Vec<Tensor<'t>>) -> Self {
         let sums = terms
             .par_iter()
             .map(|t| {
@@ -1227,6 +1231,7 @@ impl<'t> Lazy<'t> {
         Self {
             tables,
             alpha,
+            rows: terms[0].rows.len(),
             terms,
             sums,
             coins: Vec::new(),
@@ -1235,7 +1240,7 @@ impl<'t> Lazy<'t> {
     fn claim(&self) -> Ef {
         let term = |(sum, t): (&Vec<Ef>, &Tensor)| -> Ef {
             sum.par_iter()
-                .zip(&t.rows)
+                .zip(&*t.rows)
                 .with_min_len(SERIAL)
                 .map(|(&x, &y)| x * y)
                 .sum()
@@ -1253,7 +1258,7 @@ impl<'t> Lazy<'t> {
     fn fold(&mut self, coin: Ef) {
         for (sum, t) in self.sums.iter_mut().zip(&mut self.terms) {
             fold(sum, coin);
-            fold(&mut t.rows, coin);
+            fold(t.rows.to_mut(), coin);
         }
         self.coins.push(coin);
     }
@@ -1310,7 +1315,7 @@ impl<'t> Lazy<'t> {
                 .par_chunks_mut(t.rows.len())
                 .zip(&t.cols)
                 .for_each(|(out, &c)| {
-                    for (w, &r) in out.iter_mut().zip(&t.rows) {
+                    for (w, &r) in out.iter_mut().zip(&*t.rows) {
                         *w += c * r;
                     }
                 });
@@ -1323,7 +1328,7 @@ impl<'t> Lazy<'t> {
 #[derive(Clone, Copy)]
 enum Functional<'w> {
     Dense(&'w [Ef]),
-    Tensor(&'w [Tensor]),
+    Tensor(&'w [Tensor<'w>]),
 }
 
 impl<'a, H: Backend> Committed<'a, H> {
@@ -1645,28 +1650,26 @@ impl<'a, H: Backend> Committed<'a, H> {
         let mut continuation: Option<Box<dyn Dense>> = None;
         if let Some((Functional::Tensor(terms), ..)) = direct {
             let setup = self.setup.as_ref().ok_or(Error::Params)?;
-            // The point claim is the coefficient in slot zero.
-            let unit = |len| {
-                let mut v = vec![Ef::ZERO; len];
-                v[0] = Ef::ONE;
-                v
-            };
+            let rows = terms[0].rows.len();
+            // The point claim is the coefficient in slot zero. Its other row
+            // weights are zero and materialized only for the host.
             let mut all = vec![Tensor {
-                rows: unit(terms[0].rows.len()),
-                cols: unit(1),
+                rows: vec![Ef::ONE].into(),
+                cols: vec![Ef::ONE],
             }];
             all.extend(terms.iter().map(|t| Tensor {
-                rows: t.rows.clone(),
+                rows: Cow::Borrowed(&*t.rows),
                 cols: t.cols.iter().map(|&c| st.beta * c).collect(),
             }));
             // Staged commitments borrow their tables, so this copies none.
             let tables = [self.witness.table.clone(), setup.table.clone()];
             let timer = starkryoshka_transcript::phase("whir_lazy");
-            projected = Block::project(self.residents(), st.alpha, &all, st.claim)?;
+            projected = Block::project(self.residents(), st.alpha, rows, &all, st.claim)?;
             let state = if projected.is_some() {
                 Lazy {
                     tables,
                     alpha: st.alpha,
+                    rows,
                     terms: all,
                     sums: Vec::new(),
                     coins: Vec::new(),
@@ -1675,6 +1678,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                 if device_only {
                     return Err(Error::Relation);
                 }
+                all[0].rows.to_mut().resize(rows, Ef::ZERO);
                 let state = Lazy::new(tables, st.alpha, all);
                 if state.claim() != st.claim {
                     return Err(Error::Claim);
@@ -1720,6 +1724,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             } else {
                 None
             };
+            let timer = starkryoshka_transcript::phase("whir_rounds");
             for slot in &mut *coins {
                 let msg = if let Some(device) = &mut block {
                     device.messages()?
@@ -1747,6 +1752,7 @@ impl<'a, H: Backend> Committed<'a, H> {
                     fold(&mut weight, coin);
                 }
             }
+            drop(timer);
             let domain = (!last && H::ALGEBRAIC && p.k(i + 1) == 4 && p.frontier_depth == 0)
                 .then(|| p.domain(i + 1));
             let mut folded = None;
@@ -1831,7 +1837,9 @@ impl<'a, H: Backend> Committed<'a, H> {
                 out.field(answer);
                 st.t.absorb_field(b"answer", round(i + 1), answer)?;
             }
+            let mut timer = starkryoshka_transcript::phase("whir_grind");
             let nonce = st.t.grind(round(i), p.grinding_bits_queries[i].into())?;
+            timer.next("whir_open");
             out.0.extend(nonce.to_be_bytes());
             let queries = Queries::sample(&mut st.t, p, i)?;
             let start = out.0.len();
@@ -1852,6 +1860,7 @@ impl<'a, H: Backend> Committed<'a, H> {
             {
                 setup.open(p, i, queries.indices(), p.frontier_depth.into(), &mut out)?;
             }
+            drop(timer);
             if let (Some(check), Some(snapshot)) = (&mut rank, before) {
                 for &index in queries.indices() {
                     check.coset(&snapshot, base_point(p, i, index)?, 1 << p.k(i), last);
@@ -2149,7 +2158,7 @@ fn stage_a_dual_tree_direct_roundtrip_and_tamper() -> Result<()> {
         Fp::from_u64(4),
     ];
     let tensor = Tensor {
-        rows: eq(&point[..7]),
+        rows: eq(&point[..7]).into(),
         cols: eq(&point[7..]),
     };
     let proof = dual

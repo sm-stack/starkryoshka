@@ -1,12 +1,13 @@
 //! Production row layouts and per-block AIR programs shared with the CPU simulator.
 use crate::Result;
+use rayon::prelude::*;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_l1_verifier::{self as outer, layout as stage};
 use starkryoshka_rvm::{
     accelerator::Job,
     air::{self, Arith, Row},
     fixed,
-    gkr_keccak::GkrKeccakMembership,
+    gkr_keccak::{BlueprintSchedule, GkrKeccakMembership},
     layout::{COLS, INV, Layout, NEXT_COLS, PAIRS, sel, selectors_at_row},
     leanpcs::{LeanPcsMembership, RateProfile},
     leanvm::LeanVm,
@@ -39,9 +40,11 @@ fn membership_air(shape: &[u8]) -> Option<LeanPcsMembership> {
 }
 
 fn gkr_air(shape: &[u8]) -> Option<GkrKeccakMembership> {
-    [RateProfile::Rate16, RateProfile::Rate4]
+    BlueprintSchedule::ALL
         .into_iter()
-        .map(GkrKeccakMembership)
+        .flat_map(|size| {
+            [RateProfile::Rate16, RateProfile::Rate4].map(|rate| GkrKeccakMembership(rate, size))
+        })
         .find(|air| air.shape() == shape)
 }
 
@@ -226,6 +229,45 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
     graph.compile(result, budget)
 }
 
+// Marks a block whose constraints need evaluation. Selectors use fewer bits.
+// Folding ORs the masks of both halves, so a skipped block covers only padding.
+const LIVE: u64 = 1 << 63;
+
+// Whether the relation is zero on every row whose fixed and lookup columns are
+// zero, for any main columns. Its value there is a low degree polynomial in
+// the main openings, so one pseudorandom row decides. The final zerocheck
+// evaluation would reject the proof if this were ever wrong.
+fn vanishes_on_padding(shape: &[u8], r: &late::Relation) -> bool {
+    let mut rows = [[Ef::ZERO; MAIN_OPENINGS]; 4];
+    let mut x = r.alpha;
+    for v in &mut rows[1] {
+        x = x * x + r.point.z + Ef::ONE;
+        *v = x;
+    }
+    let value = if let Some(air) = gkr_air(shape) {
+        air.evaluate(&mut air::Native, &rows, r)
+    } else if let Some(air) = membership_air(shape) {
+        air.evaluate(&mut air::Native, &rows, r)
+    } else if shape == LeanVm.shape() {
+        LeanVm.evaluate(&mut air::Native, &rows, r)
+    } else {
+        return false;
+    };
+    value == Ef::ZERO
+}
+
+// The fixed table and any lookup table on the host are zero on this block and
+// on the next row, which shifted columns read. Every compiled row sets a
+// selector and device lookups clear the rows behind the last one.
+fn is_padding(tables: &[&[Fp]; 4], height: usize, start: usize) -> bool {
+    [0, 2, 3].iter().all(|&t| {
+        tables[t].chunks_exact(height).all(|column| {
+            let end = height.min(start + 2 * BLOCK + 1);
+            column[start..end].iter().all(|&x| x == Fp::ZERO)
+        })
+    })
+}
+
 impl<'a> Inputs<'a> {
     pub fn new(job: Job<'a>) -> Result<Option<Self>> {
         Self::prepare(job, false)
@@ -299,22 +341,34 @@ impl<'a> Inputs<'a> {
                 if compact { sel::COUNT } else { width },
             )?),
         };
+        let skip = match (job, &base) {
+            (Job::Late(shape, r, _), Base::Tables(_)) => vanishes_on_padding(shape, r),
+            _ => false,
+        };
         // OR over the entire original support. Only identically zero
         // selectors may be elided after arbitrary folds.
-        let mut masks = vec![0u64; height / (2 * BLOCK)];
-        for (bit, col) in flags.enumerate() {
-            for (i, m) in masks.iter_mut().enumerate() {
-                let start = col * height + 2 * BLOCK * i;
-                let range = start..start + 2 * BLOCK;
-                let active = match &base {
+        let mask = |i: usize| {
+            let start = 2 * BLOCK * i;
+            let active = |col: usize| {
+                let at = col * height + start;
+                let range = at..at + 2 * BLOCK;
+                match &base {
                     Base::Tables(t) => t[0][range].iter().any(|&x| x != Fp::ZERO),
                     Base::Packed(v) => v[range].iter().any(|&x| x != 0),
-                };
-                if active {
-                    *m |= 1 << bit;
                 }
+            };
+            let bits = flags
+                .clone()
+                .enumerate()
+                .filter(|&(_, col)| active(col))
+                .fold(0, |bits, (bit, _)| bits | 1 << bit);
+            match &base {
+                Base::Tables(t) if skip && bits == 0 && is_padding(t, height, start) => 0,
+                _ => bits | LIVE,
             }
-        }
+        };
+        let blocks = (0..height / (2 * BLOCK)).into_par_iter();
+        let masks = blocks.with_min_len(8).map(mask).collect();
         Ok(Some(Self {
             height,
             width,
@@ -369,6 +423,8 @@ impl Plan {
         while !masks.is_empty() {
             for &mask in &masks {
                 let descriptor = match cache.get(&mask) {
+                    // An empty program evaluates to zero.
+                    _ if mask == 0 => [0, 0],
                     Some(&d) => d,
                     None => {
                         let program = trace(job, mask)?;
@@ -422,7 +478,6 @@ impl Plan {
 }
 
 fn columns<'a>(job: Job<'a>, h: usize, width: usize) -> Result<Vec<u64>> {
-    use rayon::prelude::*;
     let mut cols = Vec::with_capacity(width);
     let mut main = |t: &'a [Fp]| -> Result<()> {
         if t.len() != COLS * h {

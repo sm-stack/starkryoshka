@@ -3,7 +3,7 @@ use super::{K, KH, MACHINE, N, PUBLIC, Q, WORK, start};
 use crate::accelerator::{ENCODER, Resident};
 use crate::{
     DEEP, Error, Result, WIDTH0, WIDTH1, horner, point,
-    prover::{combine, encode, horner_base, horner_ext_at, row1_at, sumcheck},
+    prover::{combine, encode, leaf0, row1_at, rows_at, sumcheck},
     verifier::{absorb_answers, draw_samples},
 };
 use alloc::{vec, vec::Vec};
@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_merkle::quaternary::{Poseidon2Merkle4, leaf_x4};
 use starkryoshka_transcript::{
-    Transcript,
+    Transcript, phase,
     poseidon2::{self, Digest, StageATranscript},
     protocol::Coins,
 };
@@ -76,6 +76,8 @@ fn write(out: &mut Vec<u8>, values: &[Ef]) {
 /// The prover state after DEEP0, before the machine challenges.
 pub struct Commitment<'a> {
     table: &'a [Fp],
+    // The same entries by row.
+    polys: Vec<Vec<Fp>>,
     tree: CommitmentTree,
     t: Transcript<KH>,
     z: [Ef; 4],
@@ -93,6 +95,7 @@ impl<'a> Commitment<'a> {
         if table.len() != 1 << N {
             return Err(Error::Params);
         }
+        let mut timer = phase("beep_commit");
         let polys: Vec<Vec<Fp>> = (0..128usize)
             .into_par_iter()
             .map(|i| (0..WIDTH0).map(|j| table[i + 128 * j]).collect())
@@ -100,19 +103,16 @@ impl<'a> Commitment<'a> {
         let tree = commit(0, &polys)?;
         let root = poseidon2::encode(tree.root());
         let mut t = start(statement, root)?;
+        timer.next("beep_deep");
         let (z, beta) = draw_samples(&mut t, b"beep/z0", b"beep/b0")?;
-        let rows = core::array::from_fn(|i| {
-            polys
-                .par_iter()
-                .map(|p| horner_ext_at(p.iter().copied().map(Ef::from_base), z[i]))
-                .collect()
-        });
+        let rows = z.map(|x| rows_at(&polys, x));
         let y = combine(&beta, &rows);
         absorb_answers(&mut t, b"beep/y0", &y)?;
         let mut out = root.to_vec();
         write(&mut out, &y);
         Ok(Self {
             table,
+            polys,
             tree,
             t,
             z,
@@ -146,6 +146,7 @@ impl<'a> Commitment<'a> {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let Self {
             table,
+            polys: polys0,
             tree,
             mut t,
             z,
@@ -159,10 +160,20 @@ impl<'a> Commitment<'a> {
         let mut tape = Vec::new();
         write(&mut out, machine);
         t.absorb_fields(b"machine", 0, machine)?;
-        let mut f: Vec<Ef> = table.iter().copied().map(Ef::from_base).collect();
+        let mut timer = phase("beep_sumcheck");
+        let mut f = Vec::new();
         sumcheck(
-            &mut t, &mut f, &mut w, &mut claim, 0, &beta, &mut rows, &mut out,
+            &mut t,
+            Some(table),
+            &mut f,
+            &mut w,
+            &mut claim,
+            0,
+            &beta,
+            &mut rows,
+            &mut out,
         )?;
+        timer.next("beep_commit");
         let polys: Vec<Vec<Fp>> = (0..96usize)
             .into_par_iter()
             .map(|i| (0..WIDTH1).map(|j| f[i / 3 + 32 * j].0[i % 3]).collect())
@@ -171,6 +182,7 @@ impl<'a> Commitment<'a> {
         let root = poseidon2::encode(tree1.root());
         out.extend(root);
         t.absorb_digest(b"beep/root1", 0, &root)?;
+        timer.next("beep_deep");
         let (z1, b1) = draw_samples::<_, 5>(&mut t, b"beep/z1", b"beep/b1")?;
         let mut late =
             core::array::from_fn(|i| (0..32).map(|j| row1_at(&polys, j, z1[i])).collect());
@@ -178,8 +190,10 @@ impl<'a> Commitment<'a> {
         write(&mut out, &y1);
         absorb_answers(&mut t, b"beep/y1", &y1)?;
         for (r, merkle) in [&tree, &tree1].into_iter().enumerate() {
+            timer.next("beep_grind");
             let round = [0, 1][r];
             out.extend(t.grind(round, WORK[r])?.to_be_bytes());
+            timer.next("beep_open");
             let mut draws = vec![0; Q[r]];
             t.challenge_indices(b"beep/query", round, 22 - round, &mut draws)?;
             let gamma = t.challenge_field(b"beep/gamma", round)?;
@@ -217,11 +231,8 @@ impl<'a> Commitment<'a> {
                     let x = point([0, 1][r], index);
                     let mut bytes = Vec::with_capacity(128 * 8);
                     if r == 0 {
-                        for i in 0..128 {
-                            bytes.extend(
-                                horner_base((0..WIDTH0).map(|j| table[i + 128 * j]), x)
-                                    .to_be_bytes(),
-                            );
+                        for v in leaf0(&polys0, x) {
+                            bytes.extend(v.to_be_bytes());
                         }
                     } else {
                         for i in 0..32 {
@@ -237,9 +248,10 @@ impl<'a> Commitment<'a> {
             for sibling in merkle.open(&draws)? {
                 tape.extend(poseidon2::encode(sibling));
             }
+            timer.next("beep_sumcheck");
             if r == 0 {
                 sumcheck(
-                    &mut t, &mut f, &mut w, &mut claim, 7, &b1, &mut late, &mut out,
+                    &mut t, None, &mut f, &mut w, &mut claim, 7, &b1, &mut late, &mut out,
                 )?;
                 let mut sponge = StageATranscript::new(capacity);
                 sponge.absorb_fields(b"", 0, &f)?;

@@ -218,12 +218,27 @@ struct Tree {
     gpu: Arc<Gpu>,
     nodes: Buffer,
     leaves: u64,
+    /// Leaves that can be opened. The rest is padding.
+    active_leaves: u64,
     arity: u64,
     root: [u64; 4],
 }
 
 impl Tree {
-    fn new(gpu: Arc<Gpu>, mut nodes: Buffer, leaves: u32, binary: Option<Binary>) -> Result<Self> {
+    fn new(gpu: Arc<Gpu>, nodes: Buffer, leaves: u32, binary: Option<Binary>) -> Result<Self> {
+        Self::padded(gpu, nodes, leaves, leaves, binary)
+    }
+    /// Leaves from `active` on are zero digests, for quaternary trees only.
+    fn padded(
+        gpu: Arc<Gpu>,
+        mut nodes: Buffer,
+        leaves: u32,
+        active: u32,
+        binary: Option<Binary>,
+    ) -> Result<Self> {
+        if binary.is_some() && active != leaves {
+            return Err("binary trees have no padding".into());
+        }
         let arity = if let Some(kind) = binary {
             let mut src = 0usize;
             for depth in (0..leaves.ilog2()).rev() {
@@ -260,7 +275,7 @@ impl Tree {
             }
             2
         } else {
-            gpu.tree(&mut nodes, leaves)?;
+            gpu.padded_tree(&mut nodes, leaves, active)?;
             4
         };
         let root = gpu
@@ -273,13 +288,14 @@ impl Tree {
             gpu,
             nodes,
             leaves: leaves.into(),
+            active_leaves: active.into(),
             arity,
             root,
         })
     }
 
     fn siblings(&self, ids: &[u64]) -> Result<Vec<[u64; 4]>> {
-        let offsets = crate::paths::offsets(self.leaves, self.arity, ids)?;
+        let offsets = crate::paths::offsets(self.leaves, self.active_leaves, self.arity, ids)?;
         if offsets.is_empty() {
             return Ok(Vec::new());
         }
