@@ -279,6 +279,7 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
             let packed = self.io.packed();
             rows = (0..stride * size)
                 .into_par_iter()
+                .with_min_len(1024)
                 .map(|i| {
                     let (x, q, h) = (i / stride, i / 2 % (stride / 2), i % 2);
                     let block = block_index(half, q);
@@ -302,7 +303,10 @@ impl<C: Channel, S: Duplex> Game<'_, C, S> {
                 .collect();
         }
         #[cfg(feature = "prover")]
-        let weights: Vec<_> = rows.iter().map(|v| v[1]).collect();
+        let weights: Vec<_> = {
+            use rayon::prelude::*;
+            rows.par_iter().with_min_len(1024).map(|v| v[1]).collect()
+        };
         #[cfg(all(test, feature = "prover"))]
         if let Some(rec) = self.io.reconstruction() {
             rec.finalizing = true;

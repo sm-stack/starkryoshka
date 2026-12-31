@@ -542,6 +542,54 @@ fn indexed_openings_are_bound_and_framed() -> Test {
     Ok(())
 }
 
+// First bytes of the proof digest under a fixed seed. A change here means
+// that the prover sends different bytes.
+fn seeded<H: HashSuite>(
+    bp: &Blueprint,
+    w: &Inputs,
+    public: &[u64],
+) -> Result<[u8; 8], &'static str> {
+    let key = bp.preprocess::<H>().map_err(|_| "index")?;
+    let proof = key.prove_seeded(w, public, [7; 32]).map_err(|_| "prove")?;
+    key.vk()
+        .verify_succinct(public, &proof)
+        .map_err(|_| "verify")?;
+    let digest = starkryoshka_leanpcs::shake320(&proof.to_bytes());
+    Ok(core::array::from_fn(|i| digest[i]))
+}
+
+#[test]
+fn indexed_proofs_match_pinned_bytes() -> Test {
+    let (bp, w, public) = example(true, 8, KeccakMode::Keccak256, [60, 37, 3])?;
+    let spend = [
+        seeded::<Poseidon2Rate4>(&bp, &w, &public)?,
+        seeded::<Poseidon2Goldilocks>(&bp, &w, &public)?,
+        seeded::<Shake256_320>(&bp, &w, &public)?,
+    ];
+    // A full output activates the partial instance prefix of the last round.
+    let mut c = CircuitBuilder::new();
+    let input = c.private_word64();
+    let output = c.keccak_f1600([input; 25]);
+    let public = c.public_word64();
+    c.assert_eq_word64(output[24], public);
+    let bp = c.compile().map_err(|_| "compile")?;
+    let mut state = [3; 25];
+    tiny_keccak::keccakf(&mut state);
+    let w = Inputs {
+        words: vec![3],
+        bits: vec![],
+    };
+    let raw = seeded::<Poseidon2Rate4>(&bp, &w, &[state[24]])?;
+    let pins = [
+        [78, 2, 184, 82, 46, 163, 240, 0],
+        [181, 102, 112, 171, 17, 182, 1, 82],
+        [151, 211, 35, 216, 17, 215, 31, 228],
+        [160, 206, 134, 4, 24, 120, 72, 135],
+    ];
+    assert_eq!([spend[0], spend[1], spend[2], raw], pins);
+    Ok(())
+}
+
 #[test]
 fn indexed_raw_output_reuses_only_public_table() -> Test {
     let mut c = CircuitBuilder::new();
@@ -690,8 +738,12 @@ fn factored_mixed_kinds_at_8192() -> Test {
     let vk = key.vk();
     assert_eq!(vk.committed_n(), bp.committed_n());
     let start = Instant::now();
-    let proof = key.prove_succinct(&inputs, &public).map_err(|_| "prove")?;
+    let proof = key
+        .prove_seeded(&inputs, &public, [7; 32])
+        .map_err(|_| "prove")?;
     println!("B=8192 indexed proof {:?}", start.elapsed());
+    let digest = starkryoshka_leanpcs::shake320(&proof.to_bytes());
+    assert_eq!(digest[..8], [58, 166, 179, 156, 192, 33, 47, 126]);
     vk.verify_succinct(&public, &proof).map_err(|_| "verify")?;
     let mut tampered = public;
     tampered[2] ^= 1 << 24;

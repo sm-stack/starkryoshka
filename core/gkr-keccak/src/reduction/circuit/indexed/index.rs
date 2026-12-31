@@ -57,9 +57,18 @@ impl<H: HashSuite> BlueprintKey<'_, H> {
         inputs: &Inputs,
         public: &[u64],
     ) -> core::result::Result<SuccinctProof<H>, Error> {
-        let batch = self.program.batch(inputs, public).ok_or(Error::Witness)?;
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).map_err(|_| Error::Entropy)?;
+        self.prove_seeded(inputs, public, seed)
+    }
+
+    pub(crate) fn prove_seeded(
+        &self,
+        inputs: &Inputs,
+        public: &[u64],
+        seed: [u8; 32],
+    ) -> core::result::Result<SuccinctProof<H>, Error> {
+        let batch = self.program.batch(inputs, public).ok_or(Error::Witness)?;
         let (committed, mut writer) = prepare::<H>(
             &batch,
             seed,

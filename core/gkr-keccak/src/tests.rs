@@ -23,7 +23,7 @@ fn permutation_and_membership() -> OptionResult {
         for mode in [KeccakMode::Keccak256, KeccakMode::Shake256_320] {
             let s = GkrKeccakMembership::statement(mode, &w).ok_or("statement")?;
             let b = KeccakBatch::membership(&s, &w).ok_or("membership")?;
-            for (mut a, d) in b.states[0].iter().copied().zip(b.outputs()) {
+            for (mut a, d) in b.inputs.iter().copied().zip(b.outputs()) {
                 tiny_keccak::keccakf(&mut a);
                 assert_eq!(&a, d);
             }

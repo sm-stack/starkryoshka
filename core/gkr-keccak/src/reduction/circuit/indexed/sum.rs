@@ -1,13 +1,14 @@
-//! Public sumcheck. The prover interpolates at 0..=D and sends all
-//! coefficients except the linear one, recovered from the running claim.
+//! Public sumcheck. The prover sends all coefficients except the linear one,
+//! which the running claim determines.
 use super::{Channel, Duplex, E, Game, Result, check, sample};
 use alloc::vec::Vec;
 #[cfg(feature = "prover")]
 use rayon::prelude::*;
 #[cfg(feature = "prover")]
 use {
-    crate::prover::kernels::{double, fold, xor},
+    crate::prover::kernels::{fold, line, reduce, xor},
     core::array::from_fn,
+    starkryoshka_prover_isa::Wide,
 };
 
 pub(super) fn equal(a: E, b: E) -> Result<()> {
@@ -19,104 +20,6 @@ pub(super) fn equal(a: E, b: E) -> Result<()> {
         matches,
         starkryoshka_leanpcs::PcsError::TableSumcheckTerminal,
     )
-}
-
-#[cfg(feature = "prover")]
-pub(super) fn coefficients<const D: usize>(v: [E; D], total: E) -> [E; D] {
-    let x = |i: usize| E::new(i as u64, 0, 0);
-    let mut result = [E::ZERO; D];
-    result[0] = v[0];
-    for i in 0..=D {
-        let y = match i {
-            0 => v[0],
-            1 => total + v[0],
-            _ => v[i - 1],
-        };
-        let mut poly = alloc::vec![E::ZERO;D+1];
-        poly[0] = y;
-        let mut denom = E::ONE;
-        for j in (0..=D).filter(|&j| j != i) {
-            denom *= x(i ^ j);
-            for k in (1..=D).rev() {
-                poly[k] = poly[k] * x(j) + poly[k - 1];
-            }
-            poly[0] *= x(j);
-        }
-        let inv = denom.inv();
-        for k in 1..D {
-            result[k] += poly[k + 1] * inv;
-        }
-    }
-    result
-}
-
-// A single gate definition is used for both the packed prover and the
-// recorded verifier. The latter must never inspect tagged limbs.
-pub(super) trait Gate {
-    fn mul(a: E, b: E) -> E;
-    fn add(a: E, b: E) -> E;
-    fn selected(k: E, value: impl FnOnce() -> E) -> E {
-        Self::mul(k, value())
-    }
-}
-pub(super) struct Native;
-impl Gate for Native {
-    fn mul(a: E, b: E) -> E {
-        a * b
-    }
-    fn add(a: E, b: E) -> E {
-        a + b
-    }
-}
-#[cfg(feature = "prover")]
-pub(super) struct Fast;
-#[cfg(feature = "prover")]
-impl Gate for Fast {
-    fn selected(k: E, value: impl FnOnce() -> E) -> E {
-        if k == E::ZERO {
-            E::ZERO
-        } else {
-            Self::mul(k, value())
-        }
-    }
-    fn mul(a: E, b: E) -> E {
-        crate::prover::kernels::mul(a, b)
-    }
-    fn add(a: E, b: E) -> E {
-        xor(a, b)
-    }
-}
-
-#[cfg(feature = "prover")]
-pub(super) fn samples<const N: usize, const D: usize>(
-    a: &[E; N],
-    b: &[E; N],
-    evaluate: impl Fn(&[E; N]) -> E,
-) -> [E; D] {
-    const {
-        assert!(D < 16);
-    }
-    // Walk consecutive field points with the four possible XOR
-    // differences (1,3,7,15), using only shifts and additions.
-    let delta: [E; N] = from_fn(|j| xor(a[j], b[j]));
-    let mut step = [delta; 4];
-    for i in 1..=D.ilog2() as usize {
-        for (j, &e) in delta.iter().enumerate() {
-            step[i][j] = xor(double(step[i - 1][j]), e);
-        }
-    }
-    let mut cur = *b;
-    from_fn(|i| {
-        if i == 0 {
-            evaluate(a)
-        } else {
-            let diff = &step[(i + 1).trailing_zeros() as usize];
-            for j in 0..N {
-                cur[j] = xor(cur[j], diff[j]);
-            }
-            evaluate(&cur)
-        }
-    })
 }
 
 // Only the index column is in K. Its ring-switch weights are already in E.
@@ -159,18 +62,42 @@ pub(super) fn ring_prefix(
     Ok((r, rows))
 }
 
+#[cfg(feature = "prover")]
+pub(super) fn add<const D: usize>(mut a: [Wide; D], b: [Wide; D]) -> [Wide; D] {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x ^= y;
+    }
+    a
+}
+
+// The linear coefficient is not sent.
+#[cfg(feature = "prover")]
+pub(super) fn skip_linear<T: Copy, const D: usize>(v: &[T]) -> [T; D] {
+    from_fn(|i| v[i + usize::from(i > 0)])
+}
+
+#[cfg(feature = "prover")]
+pub(super) fn product(a: &[E; 2], b: &[E; 2]) -> [Wide; 2] {
+    let [[p, dp], [q, dq]] = from_fn(|i| line(a[i], b[i]));
+    [
+        crate::prover::kernels::wide(p, q),
+        crate::prover::kernels::wide(dp, dq),
+    ]
+}
+
 pub(super) fn public_sum<const N: usize, const D: usize>(
     game: &mut Game<'_, impl Channel, impl Duplex>,
     n: usize,
     mut claim: E,
     mut rows: Vec<[E; N]>,
-    evaluate: impl Fn(&[E; N]) -> E + Sync,
+    // Coefficients of one row pair in the order of `skip_linear`.
+    #[cfg(feature = "prover")] terms: impl Fn(&[E; N], &[E; N]) -> [Wide; D] + Sync,
 ) -> Result<(Vec<E>, E, [E; N])> {
     let mut point = Vec::with_capacity(n);
     #[cfg(feature = "prover")]
     let mut scratch = Vec::new();
     #[cfg(not(feature = "prover"))]
-    let _ = (&mut rows, evaluate);
+    let _ = &mut rows;
     for round in 0..n {
         #[cfg(feature = "prover")]
         let values = rows
@@ -178,14 +105,9 @@ pub(super) fn public_sum<const N: usize, const D: usize>(
             .0
             .par_iter()
             .with_min_len(64)
-            .map(|[a, b]| samples(a, b, &evaluate))
-            .reduce(|| [E::ZERO; D], |a, b| from_fn(|j| xor(a[j], b[j])));
-        #[cfg(feature = "prover")]
-        let values = if rows.is_empty() {
-            values
-        } else {
-            coefficients(values, claim)
-        };
+            .map(|[a, b]| terms(a, b))
+            .reduce(|| [Wide::default(); D], add)
+            .map(reduce);
         #[cfg(not(feature = "prover"))]
         let values = [E::ZERO; D];
         let r = advance(game, &mut claim, values)?;

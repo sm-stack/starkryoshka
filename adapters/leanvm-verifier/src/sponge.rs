@@ -210,38 +210,51 @@ impl Sponge {
     }
 }
 
+/// Eight leaves of `width` words. The rate is overwritten in every block, so
+/// only the capacity and the final digest leave the permutation.
 #[cfg(feature = "witness")]
-pub(crate) fn leaves(rows: &[u64], width: usize) -> [OuterDigest; 4] {
-    let mut s = [[Fp::ZERO; 4]; WIDTH];
-    s[RATE] = [Fp::from_u64(DOMAIN_LEAF); 4];
-    s[RATE + 1] = [Fp::from_u64(width as u64); 4];
-    let mut last = [[Fp::ZERO; 4]; 4];
-    for start in (0..width).step_by(9) {
+pub(crate) fn leaves(rows: &[u64], width: usize) -> [OuterDigest; 8] {
+    let mut s = [[Fp::ZERO; 8]; WIDTH];
+    s[RATE] = [Fp::from_u64(DOMAIN_LEAF); 8];
+    s[RATE + 1] = [Fp::from_u64(width as u64); 8];
+    let mut start = 0;
+    loop {
+        let take = (width - start).min(9);
         for (lane, row) in rows.chunks_exact(width).enumerate() {
-            for (i, group) in s[..RATE].as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let v = pack(core::array::from_fn(|j| {
-                    row.get(start + 3 * i + j).copied().unwrap_or_default()
-                }));
-                for (out, word) in group.iter_mut().zip(v) {
+            let mut block = [0; 9];
+            block[..take].copy_from_slice(&row[start..start + take]);
+            for (group, &words) in s[..RATE]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(block.as_chunks::<3>().0)
+            {
+                for (out, word) in group.iter_mut().zip(pack(words)) {
                     out[lane] = word;
                 }
             }
         }
-        last.copy_from_slice(&s[..4]);
-        Poseidon2::permute_x4(&mut s);
+        start += take;
+        if start == width {
+            break;
+        }
+        let capacity = Poseidon2::permute_x8::<RATE>(&s);
+        s[RATE..].copy_from_slice(&capacity);
     }
-    core::array::from_fn(|l| core::array::from_fn(|i| s[i][l] + last[i][l]))
+    let out = Poseidon2::permute_x8::<0>(&s);
+    core::array::from_fn(|l| core::array::from_fn(|i| out[i][l] + s[i][l]))
 }
 
+/// Eight parents of sixteen adjacent children.
 #[cfg(feature = "witness")]
-pub(crate) fn pairs(children: &[OuterDigest]) -> [OuterDigest; 4] {
-    let mut s = [[Fp::ZERO; 4]; WIDTH];
+pub(crate) fn pairs(children: &[OuterDigest]) -> [OuterDigest; 8] {
+    let mut s = [[Fp::ZERO; 8]; WIDTH];
     for (i, slot) in s[..8].iter_mut().enumerate() {
         *slot = core::array::from_fn(|l| children[2 * l + i / 4][i % 4]);
     }
-    s[RATE] = [Fp::from_u64(DOMAIN_NODE); 4];
-    Poseidon2::permute_x4(&mut s);
-    core::array::from_fn(|l| core::array::from_fn(|i| s[i][l] + children[2 * l][i]))
+    s[RATE] = [Fp::from_u64(DOMAIN_NODE); 8];
+    let out = Poseidon2::permute_x8::<0>(&s);
+    core::array::from_fn(|l| core::array::from_fn(|i| out[i][l] + children[2 * l][i]))
 }
 
 #[cfg(feature = "witness")]
@@ -260,19 +273,19 @@ impl Sponge {
             let nonce = E::new(n, 0, 0);
             return (self.absorb_nonce(nonce) & mask == 0).then_some(nonce);
         }
-        let mut template = [[Fp::ZERO; 4]; WIDTH];
+        let mut template = [[Fp::ZERO; 8]; WIDTH];
         for (slot, &v) in template[RATE..].iter_mut().zip(&self.state[RATE..]) {
-            *slot = [v; 4];
+            *slot = [v; 8];
         }
-        template[4] = [Fp::from_u64(DS_POW_NONCE); 4];
+        template[4] = [Fp::from_u64(DS_POW_NONCE); 8];
         for window in 0..=u64::MAX / BATCH {
-            let found = (0..BATCH / 4).into_par_iter().find_map_first(|i| {
+            let found = (0..BATCH / 8).into_par_iter().find_map_first(|i| {
                 let mut s = template;
-                let base = window * BATCH + 4 * i;
+                let base = window * BATCH + 8 * i;
                 s[0] = core::array::from_fn(|l| Fp::from_u64((base + l as u64) & MASK48));
-                s[1] = [Fp::from_u64(base >> 48); 4];
-                Poseidon2::permute_x4(&mut s);
-                s[0].iter()
+                s[1] = [Fp::from_u64(base >> 48); 8];
+                Poseidon2::permute_x8::<0>(&s)[0]
+                    .iter()
                     .position(|v| v.as_u64() & mask == 0)
                     .map(|l| base + l as u64)
             });
@@ -380,6 +393,17 @@ pub trait Duplex: Sized + Clone {
     fn pairs(nodes: &[Self::Root]) -> [Self::Root; 4] {
         core::array::from_fn(|i| Self::pair(nodes[2 * i], nodes[2 * i + 1]))
     }
+    /// The widest batches of the tree builder, by default two halves.
+    #[cfg(feature = "witness")]
+    fn leaves_x8(rows: &[u64], width: usize) -> [Self::Root; 8] {
+        let halves = [Self::leaves(rows, width), Self::leaves(&rows[4 * width..], width)];
+        core::array::from_fn(|i| halves[i / 4][i % 4])
+    }
+    #[cfg(feature = "witness")]
+    fn pairs_x8(nodes: &[Self::Root]) -> [Self::Root; 8] {
+        let halves = [Self::pairs(nodes), Self::pairs(&nodes[8..])];
+        core::array::from_fn(|i| halves[i / 4][i % 4])
+    }
 }
 
 impl Duplex for Sponge {
@@ -420,11 +444,11 @@ impl Duplex for Sponge {
         self.grind(mask)
     }
     #[cfg(feature = "witness")]
-    fn leaves(rows: &[u64], width: usize) -> [OuterDigest; 4] {
+    fn leaves_x8(rows: &[u64], width: usize) -> [OuterDigest; 8] {
         leaves(rows, width)
     }
     #[cfg(feature = "witness")]
-    fn pairs(nodes: &[OuterDigest]) -> [OuterDigest; 4] {
+    fn pairs_x8(nodes: &[OuterDigest]) -> [OuterDigest; 8] {
         pairs(nodes)
     }
 }

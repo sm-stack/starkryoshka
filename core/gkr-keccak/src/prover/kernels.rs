@@ -4,8 +4,7 @@ use super::super::{E, shift};
 use alloc::vec::Vec;
 use core::array::from_fn;
 use rayon::prelude::*;
-use starkryoshka_leanpcs::K;
-use starkryoshka_prover_isa::products;
+use starkryoshka_prover_isa::{Packed, Wide};
 
 fn scalar([a, b, c]: [u64; 3]) -> E {
     E::new(a, b, c)
@@ -26,25 +25,19 @@ pub(crate) fn double(a: E) -> E {
     )
 }
 
-// Reduce modulo x^64 + x^4 + x^3 + x + 1, including the four overflow bits.
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "low half of carry-less product"
-)]
-fn reduce(p: u128) -> u64 {
-    let hi = (p >> 64) as u64;
-    let v = hi ^ (hi >> 63) ^ (hi >> 61) ^ (hi >> 60);
-    p as u64 ^ v ^ (v << 1) ^ (v << 3) ^ (v << 4)
+#[inline]
+pub(crate) fn wide(a: E, b: E) -> Wide {
+    Wide::product(a.limbs(), b.limbs())
+}
+
+#[inline]
+pub(crate) fn reduce(v: Wide) -> E {
+    scalar(v.reduce())
 }
 
 #[inline]
 pub(crate) fn mul(a: E, b: E) -> E {
-    let extend = |[x, y, z]: [u64; 3]| [x, y, z, x ^ y, x ^ z, y ^ z];
-    let Some([p, q, r, s, t, u]) = products(extend(a.limbs()), extend(b.limbs())) else {
-        return a * b;
-    };
-    // Karatsuba followed by Y^3 = Y + 1.
-    E::new(reduce(p ^ u ^ q ^ r), reduce(s ^ p ^ u), reduce(t ^ p ^ q))
+    reduce(wide(a, b))
 }
 
 #[inline]
@@ -54,24 +47,76 @@ pub(crate) fn base(a: E, b: u64) -> E {
         1 => a,
         2 => double(a),
         3 => xor(a, double(a)),
-        _ => products(a.limbs(), [b; 3]).map_or_else(|| a * K(b), |p| scalar(p.map(reduce))),
+        _ => scalar(Wide::scaled(a.limbs(), b).reduce()),
     }
+}
+
+#[inline]
+pub(crate) fn is_zero(a: E) -> bool {
+    let [x, y, z] = a.limbs();
+    x | y | z == 0
+}
+
+#[inline]
+pub(crate) fn square(a: E) -> E {
+    scalar(Wide::square(a.limbs()).reduce())
+}
+
+// Add the coefficients of p(X) q(X). Reduction waits until all products
+// of a sum are in. Pass the factor that may have zero coefficients last.
+#[inline]
+pub(crate) fn add_product(sum: &mut [Wide], p: &[E], q: &[E]) {
+    for (j, &b) in q.iter().enumerate() {
+        if !is_zero(b) {
+            for (v, &a) in sum[j..].iter_mut().zip(p) {
+                *v ^= wide(a, b);
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn polynomial<const N: usize>(p: &[E], q: &[E]) -> [E; N] {
+    let mut sum = [Wide::default(); N];
+    add_product(&mut sum, p, q);
+    sum.map(reduce)
+}
+
+// Values at 0 and 1 as coefficients.
+#[inline]
+pub(crate) fn line(a: E, b: E) -> [E; 2] {
+    [a, xor(a, b)]
 }
 
 // The low six challenges only fold bits within a word. A table entry
 // evaluates one byte of a multilinear extension (or a shorter prefix).
-pub(crate) struct BitLookup(Vec<[E; 256]>);
+pub(crate) struct BitLookup(Vec<[Limbs; 256]>);
+
+// Table entries without the witness tag. Accumulate them as plain words.
+pub(crate) type Limbs = [u64; 3];
+#[inline]
+pub(crate) fn add_limbs(a: &mut Limbs, b: &Limbs) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x ^= y;
+    }
+}
 
 impl BitLookup {
     pub fn new(point: &[E]) -> Self {
+        Self::weighted(&kernel(point))
+    }
+
+    // Sum of the weights selected by a word.
+    pub fn weighted(weights: &[E]) -> Self {
         Self(
-            kernel(point)
+            weights
                 .chunks(8)
                 .map(|chunk| {
-                    let mut lut = [E::ZERO; 256];
-                    for (i, &x) in chunk.iter().enumerate() {
+                    let mut lut = [[0; 3]; 256];
+                    for (i, x) in chunk.iter().enumerate() {
                         for j in 0..1 << i {
-                            lut[j + (1 << i)] = xor(lut[j], x);
+                            lut[j + (1 << i)] = lut[j];
+                            add_limbs(&mut lut[j + (1 << i)], &x.limbs());
                         }
                     }
                     lut
@@ -81,38 +126,47 @@ impl BitLookup {
     }
 
     #[inline]
-    pub fn eval(&self, mut word: u64) -> E {
-        let mut v = E::ZERO;
-        for table in &self.0 {
-            v = xor(v, table[(word & 255) as usize]);
-            word >>= 8;
+    pub fn eval(&self, word: u64) -> E {
+        let mut v = Packed::default();
+        self.add(word, &mut v);
+        scalar(v.limbs())
+    }
+
+    #[inline]
+    fn add(&self, word: u64, v: &mut Packed) {
+        for (table, byte) in self.0.iter().zip(word.to_le_bytes()) {
+            *v ^= Packed::new(&table[usize::from(byte)]);
         }
-        v
     }
 }
 
+// Rounds computed from packed words. They cover at least the six bit
+// variables. Expanded rows take over afterwards.
 pub(crate) trait BitRounds<const N: usize> {
+    fn rounds(&self) -> usize {
+        6
+    }
     fn sums(&mut self, point: &[E]) -> [E; 3];
-    fn finish(&self, point: &[E], rows: &mut Vec<[E; N]>);
+    fn finish(&mut self, point: &[E], rows: &mut Vec<[E; N]>);
 }
 
-pub(crate) struct PackedChi {
-    pub extra_rows: usize,
-    pub states: Vec<[u64; 25]>,
-    pub batch: Vec<E>,
-    pub weights: Vec<[E; 25]>,
-    pub planes: Vec<Planes>,
-}
-
-// Batch-weighted chi at both endpoints and its quadratic coefficient.
-// The latter is the product of two differences, even after folding.
+// Weighted sums of a quadratic at both endpoints of every bit pair and its
+// leading coefficient. The latter is the product of two differences, even
+// after folding.
 pub(crate) struct Planes {
-    values: [E; 64],
-    quadratic: [E; 32],
+    pub values: [E; 64],
+    pub quadratic: [E; 32],
 }
 
 impl Planes {
-    fn fold(&mut self, n: usize, r: E) {
+    pub fn new() -> Self {
+        Self {
+            values: [E::ZERO; 64],
+            quadratic: [E::ZERO; 32],
+        }
+    }
+
+    pub fn fold(&mut self, n: usize, r: E) {
         let rr = mul(r, xor(E::ONE, r));
         for z in 0..n {
             let a = self.values[2 * z];
@@ -120,158 +174,517 @@ impl Planes {
             self.values[z] = xor(a, xor(mul(r, xor(a, b)), mul(rr, self.quadratic[z])));
         }
     }
+
+    // Values at 0, t and t+1 for one bit pair.
+    #[inline]
+    pub fn eval(&self, z: usize) -> [E; 3] {
+        let a = self.values[2 * z];
+        let delta = xor(a, self.values[2 * z + 1]);
+        let q = self.quadratic[z];
+        let b = xor(a, double(xor(delta, xor(q, double(q)))));
+        [a, b, xor(b, delta)]
+    }
 }
 
-// Histogram a small pair of binary differences before evaluating the
-// product. This makes the number of field products independent of B.
-fn differences<const D: usize, const SIZE: usize>(
-    states: &[[u64; 25]],
-    batch: &[E],
-    b: usize,
-    c: usize,
+// The same three values of a line.
+#[inline]
+pub(crate) fn line_eval(a: E, b: E) -> [E; 3] {
+    let d = xor(a, b);
+    let e = xor(a, double(d));
+    [a, e, xor(e, d)]
+}
+
+// Weighted products of two binary differences over pairs of 2^k bits.
+// Histogram short patterns first so that few field products depend on the
+// number of terms.
+pub(crate) fn differences(terms: &[([u64; 2], E)], point: &[E]) -> [E; 32] {
+    let lut = BitLookup::new(point);
+    terms
+        .par_chunks(1 << 12)
+        .map(|terms| match point.len() {
+            0 => histogram::<1, 4>(terms, &lut),
+            1 => histogram::<2, 16>(terms, &lut),
+            2 => histogram::<4, 256>(terms, &lut),
+            k => {
+                let d = 1 << k;
+                let mask = (1u64 << d) - 1;
+                let mut out = [Wide::default(); 32];
+                for &(words, e) in terms {
+                    let [x, y] = words.map(|w| w ^ (w >> d));
+                    for (z, v) in out[..32 / d].iter_mut().enumerate() {
+                        let [a, b] = [x, y].map(|w| lut.eval((w >> (2 * d * z)) & mask));
+                        *v ^= wide(e, mul(a, b));
+                    }
+                }
+                out.map(reduce)
+            }
+        })
+        .reduce(|| [E::ZERO; 32], |a, b| from_fn(|i| xor(a[i], b[i])))
+}
+
+fn histogram<const D: usize, const SIZE: usize>(
+    terms: &[([u64; 2], E)],
     lut: &BitLookup,
-    out: &mut [E; 32],
-) {
+) -> [E; 32] {
     const { assert!(D <= 4 && SIZE == 1 << (2 * D)) };
     let mask = (1 << D) - 1;
-    let mut bins = alloc::vec![[E::ZERO; SIZE]; 32/D];
-    for (s, &e) in states.iter().zip(batch) {
-        let mut x = s[b] ^ (s[b] >> D);
-        let mut y = s[c] ^ (s[c] >> D);
+    let mut bins = alloc::vec![[[0; 3]; SIZE]; 32 / D];
+    for &(words, e) in terms {
+        let e = e.limbs();
+        let [mut x, mut y] = words.map(|w| w ^ (w >> D));
         for row in &mut bins {
             let k = usize::from(((x & mask) | ((y & mask) << D)).to_le_bytes()[0]);
-            row[k] = xor(row[k], e);
+            add_limbs(&mut row[k], &e);
             x >>= 2 * D;
             y >>= 2 * D;
         }
     }
-    for (i, row) in bins.iter().enumerate() {
-        let mut sum = E::ZERO;
+    let mut out = [E::ZERO; 32];
+    for (row, out) in bins.iter().zip(&mut out) {
         // First contract the low D bits, then the high D bits.
+        let mut sum = Wide::default();
         for (j, chunk) in row.chunks_exact(1 << D).enumerate().skip(1) {
-            let mut inner = E::ZERO;
-            for (k, &v) in chunk.iter().enumerate().skip(1) {
-                inner = xor(inner, mul(lut.0[0][k], v));
+            let mut inner = Wide::default();
+            for (&a, &b) in lut.0[0].iter().zip(chunk) {
+                inner ^= Wide::product(a, b);
             }
-            sum = xor(sum, mul(lut.0[0][j], inner));
+            sum ^= Wide::product(lut.0[0][j], inner.reduce());
         }
-        out[i] = sum;
+        *out = reduce(sum);
     }
+    out
+}
+
+// Instances handled together. Bit z of every state in a block is stored as
+// one block word, so a subset sum of the low equality kernel covers the
+// block with one lookup per byte.
+const BLOCK: usize = 128;
+type Slice = [u64; BLOCK / 64];
+type Sliced = [[Slice; 64]; 25];
+type Subsets = [[Limbs; 256]; 8];
+
+fn transpose(a: &mut [u64; 64]) {
+    let mut j = 32;
+    let mut mask = u64::MAX >> 32;
+    while j != 0 {
+        for base in (0..64).step_by(2 * j) {
+            let (lo, hi) = a[base..base + 2 * j].split_at_mut(j);
+            for (x, y) in lo.iter_mut().zip(hi) {
+                let t = ((*x >> j) ^ *y) & mask;
+                *y ^= t;
+                *x ^= t << j;
+            }
+        }
+        j /= 2;
+        mask ^= mask << j;
+    }
+}
+
+#[allow(clippy::large_stack_arrays, reason = "one block of 25 KiB")]
+fn slice(states: &[[u64; 25]]) -> Sliced {
+    let mut out = [[[0; BLOCK / 64]; 64]; 25];
+    for (half, states) in states.chunks(64).enumerate() {
+        for (l, out) in out.iter_mut().enumerate() {
+            let mut words = [0; 64];
+            for (w, s) in words.iter_mut().zip(states) {
+                *w = s[l];
+            }
+            transpose(&mut words);
+            for (out, w) in out.iter_mut().zip(words) {
+                out[half] = w;
+            }
+        }
+    }
+    out
+}
+
+// Evaluations of a multilinear bit vector on (0, 1, sum)^k. A product of two
+// such vectors determines the product of the two multilinear extensions.
+fn karatsuba(bits: impl Iterator<Item = Slice>, k: usize, out: &mut [Slice; 81]) {
+    for (v, bit) in out.iter_mut().zip(bits) {
+        *v = bit;
+    }
+    let mut len = 1 << k;
+    let mut done = 1;
+    for _ in 0..k {
+        // Expand the lowest remaining variable into the outer index.
+        let src = *out;
+        let half = len / 2;
+        for i in 0..half {
+            for j in 0..done {
+                let [a, b] = [src[2 * i * done + j], src[(2 * i + 1) * done + j]];
+                out[3 * i * done + j] = a;
+                out[(3 * i + 1) * done + j] = b;
+                out[(3 * i + 2) * done + j] = from_fn(|w| a[w] ^ b[w]);
+            }
+        }
+        done *= 3;
+        len = half;
+    }
+}
+
+// Batch-weighted chi over (y, instance, z). The equality kernel of the
+// instances stays factored out, which leaves quadratic round polynomials.
+// One value serves all layers in turn and keeps its buffers.
+#[derive(Default)]
+pub(crate) struct PackedChi {
+    // Lanes 4.. only count in this many instances.
+    extra_rows: usize,
+    states: Vec<[u64; 25]>,
+    sliced: Vec<Sliced>,
+    // Challenges of the instance variables.
+    batch: Vec<E>,
+    weights: Vec<[E; 25]>,
+    planes: Vec<Planes>,
+    folded: Folded,
+}
+
+// Per instance: 25 lanes, their products with the lane weight of the chi
+// output they feed, and all terms linear in the lanes.
+#[derive(Default)]
+struct Folded {
+    rows: Vec<[E; 51]>,
+    scratch: Vec<[E; 51]>,
+    weights: Vec<E>,
+    prefix: E,
+    // Coefficients of the last round.
+    last: [E; 3],
 }
 
 impl PackedChi {
-    fn initial(&self, i: usize) -> Planes {
-        let mut p = Planes {
-            values: [E::ZERO; 64],
-            quadratic: [E::ZERO; 32],
-        };
-        let (b, c) = (shift(i, 1), shift(i, 2));
-        let count = if i < 4 {
+    pub fn load(
+        &mut self,
+        extra_rows: usize,
+        states: &[[u64; 25]],
+        batch: &[E],
+        weights: Vec<[E; 25]>,
+    ) {
+        self.extra_rows = extra_rows;
+        self.states.clear();
+        self.states.extend_from_slice(states);
+        states
+            .par_chunks(BLOCK)
+            .map(slice)
+            .collect_into_vec(&mut self.sliced);
+        self.batch = batch.to_vec();
+        self.weights = weights;
+        self.planes = (0..25).map(|_| Planes::new()).collect();
+    }
+
+    fn partial(&self) -> bool {
+        self.extra_rows < self.states.len()
+    }
+
+    fn active(&self, lane: usize) -> usize {
+        if lane < 4 {
             self.states.len()
         } else {
             self.extra_rows.min(self.states.len())
-        };
-        // Each nibble supplies four chi outputs and two coefficients.
-        // Bucket their common batch factor once, then marginalize each bit.
-        let mut bins = alloc::vec![[E::ZERO; 64]; 16];
-        for (s, &e) in self.states.iter().zip(&self.batch).take(count) {
-            let mut out = s[i] ^ (!s[b] & s[c]);
-            let mut q = (s[b] ^ (s[b] >> 1)) & (s[c] ^ (s[c] >> 1));
-            for row in &mut bins {
-                let k =
-                    usize::from(((out & 15) | ((q & 1) << 4) | ((q & 4) << 3)).to_le_bytes()[0]);
-                row[k] = xor(row[k], e);
-                out >>= 4;
-                q >>= 4;
-            }
         }
-        for (j, row) in bins.iter_mut().enumerate() {
-            for bit in (0..6).rev() {
-                let (lo, hi) = row[..2 << bit].split_at_mut(1 << bit);
-                let mut sum = E::ZERO;
-                for (a, &b) in lo.iter_mut().zip(hi.iter()) {
-                    sum = xor(sum, b);
-                    *a = xor(*a, b);
-                }
-                if bit < 4 {
-                    p.values[4 * j + bit] = sum;
-                } else {
-                    p.quadratic[2 * j + bit - 4] = sum;
-                }
-            }
-        }
-        p
     }
-}
 
-impl BitRounds<10> for PackedChi {
-    fn sums(&mut self, point: &[E]) -> [E; 3] {
-        let d = 1 << point.len();
-        let n = 64 / d;
+    // Subset sums over each block for all planes of one lane.
+    fn planes<const N: usize>(
+        &self,
+        lane: usize,
+        low: &[Subsets],
+        high: &[E],
+        fill: impl Fn(&Sliced, &mut [Slice; N]),
+    ) -> [E; N] {
+        let mut sums = [Wide::default(); N];
+        let mut words = [[0; BLOCK / 64]; N];
+        let active = self.active(lane);
+        for (i, (block, &e)) in self.sliced.iter().zip(high).enumerate() {
+            let count = active.saturating_sub(BLOCK * i);
+            if count == 0 {
+                break;
+            }
+            let e = Packed::new(&e.limbs());
+            fill(block, &mut words);
+            if count < BLOCK {
+                let mask: Slice = from_fn(|half| match count.saturating_sub(64 * half) {
+                    0 => 0,
+                    n => u64::MAX >> (64 - n.min(64)),
+                });
+                for w in &mut words {
+                    *w = from_fn(|half| w[half] & mask[half]);
+                }
+            }
+            for (sum, w) in sums.iter_mut().zip(&words) {
+                let mut v = Packed::default();
+                for (table, half) in low.iter().zip(w) {
+                    for (table, byte) in table.iter().zip(half.to_le_bytes()) {
+                        v ^= Packed::new(&table[usize::from(byte)]);
+                    }
+                }
+                *sum ^= Wide::packed(v, e);
+            }
+        }
+        sums.map(reduce)
+    }
+
+    fn quadratics<const N: usize, const K: usize>(
+        &self,
+        i: usize,
+        low: &[Subsets],
+        high: &[E],
+        point: &[E],
+    ) -> [E; 32] {
+        let d = 1 << K;
+        let size = N * d / 32;
+        let (b, c) = (shift(i, 1), shift(i, 2));
+        let sums = self.planes::<N>(i, low, high, |s, out| {
+            for (z, out) in out.chunks_exact_mut(size).enumerate() {
+                let [x, y] = [b, c].map(|l| {
+                    let (lo, hi) = s[l][2 * d * z..][..2 * d].split_at(d);
+                    let mut v = [[0; BLOCK / 64]; 81];
+                    let bits = lo.iter().zip(hi).map(|(a, b)| from_fn(|w| a[w] ^ b[w]));
+                    karatsuba(bits, K, &mut v);
+                    v
+                });
+                for ((v, a), b) in out.iter_mut().zip(x).zip(y) {
+                    *v = from_fn(|w| a[w] & b[w]);
+                }
+            }
+        });
+        // Interpolate the square of each variable from 0, 1 and the sum.
+        let mut scale = alloc::vec![E::ONE];
+        for &r in point {
+            let factors = [xor(E::ONE, r), r, mul(r, xor(E::ONE, r))];
+            scale = factors
+                .iter()
+                .flat_map(|&f| scale.iter().map(move |&v| mul(v, f)))
+                .collect();
+        }
+        let mut out = [E::ZERO; 32];
+        for (v, sums) in out.iter_mut().zip(sums.chunks_exact(size)) {
+            *v = dot(sums, &scale);
+        }
+        out
+    }
+
+    // The last bit pair. Evaluate every lane once per state.
+    fn last_quadratics(&mut self, point: &[E]) {
+        let lut = BitLookup::new(point);
+        let batch = kernel(&self.batch);
+        let sums = self
+            .states
+            .par_iter()
+            .zip(&batch)
+            .enumerate()
+            .with_min_len(256)
+            .fold(
+                || [Wide::default(); 25],
+                |mut sums, (j, (s, &e))| {
+                    let lanes = if j < self.extra_rows { 25 } else { 4 };
+                    let x = s.map(|w| lut.eval((w ^ (w >> 32)) & u64::from(u32::MAX)));
+                    let scaled = x.map(|v| mul(v, e));
+                    for (i, v) in sums[..lanes].iter_mut().enumerate() {
+                        *v ^= wide(scaled[shift(i, 1)], x[shift(i, 2)]);
+                    }
+                    sums
+                },
+            )
+            .reduce(|| [Wide::default(); 25], |a, b| from_fn(|i| a[i] ^ b[i]));
+        for (p, v) in self.planes.iter_mut().zip(sums) {
+            p.quadratic[0] = reduce(v);
+        }
+    }
+
+    fn bit_sums(&mut self, point: &[E]) -> [E; 3] {
+        let n = 64 >> point.len();
         if let Some(&r) = point.last() {
             for z in 0..n {
                 let a = self.weights[2 * z];
                 let b = self.weights[2 * z + 1];
                 self.weights[z] = from_fn(|i| xor(a[i], mul(r, xor(a[i], b[i]))));
             }
-            let lut = BitLookup::new(point);
-            self.planes.par_iter_mut().enumerate().for_each(|(i, p)| {
+            for p in &mut self.planes {
                 p.fold(n, r);
-                let (b, c) = (shift(i, 1), shift(i, 2));
-                let count = if i < 4 {
-                    self.states.len()
-                } else {
-                    self.extra_rows.min(self.states.len())
-                };
-                let states = &self.states[..count];
-                let q = &mut p.quadratic;
-                match d {
-                    2 => differences::<2, 16>(states, &self.batch, b, c, &lut, q),
-                    4 => differences::<4, 256>(states, &self.batch, b, c, &lut, q),
-                    _ => {
-                        q.fill(E::ZERO);
-                        let mask = (1u64 << d) - 1;
-                        for (s, &e) in states.iter().zip(&self.batch) {
-                            let x = s[b] ^ (s[b] >> d);
-                            let y = s[c] ^ (s[c] >> d);
-                            for (z, v) in q[..n / 2].iter_mut().enumerate() {
-                                let off = 2 * d * z;
-                                let a = lut.eval((x >> off) & mask);
-                                let b = lut.eval((y >> off) & mask);
-                                *v = xor(*v, mul(e, mul(a, b)));
-                            }
-                        }
-                    }
-                }
-            });
-        } else {
-            self.planes = (0..25).into_par_iter().map(|i| self.initial(i)).collect();
-        }
-        let mut sums = [E::ZERO; 3];
-        for (i, p) in self.planes.iter().enumerate() {
-            for z in 0..n / 2 {
-                let a = p.values[2 * z];
-                let delta = xor(a, p.values[2 * z + 1]);
-                let q = p.quadratic[z];
-                let eval = xor(a, double(xor(delta, xor(q, double(q)))));
-                let w = self.weights[2 * z][i];
-                let dw = xor(w, self.weights[2 * z + 1][i]);
-                let w2 = xor(w, double(dw));
-                sums[0] = xor(sums[0], mul(a, w));
-                sums[1] = xor(sums[1], mul(eval, w2));
-                sums[2] = xor(sums[2], mul(xor(eval, delta), xor(w2, dw)));
             }
         }
-        sums
+        if point.len() < 5 {
+            let split = self.batch.len().min(BLOCK.ilog2() as usize);
+            let mut low = kernel(&self.batch[..split]);
+            low.resize(BLOCK, E::ZERO);
+            let low = BitLookup::weighted(&low);
+            let low = low.0.as_chunks().0;
+            let high = kernel(&self.batch[split..]);
+            let mut planes = core::mem::take(&mut self.planes);
+            planes.par_iter_mut().enumerate().for_each(|(i, p)| {
+                p.quadratic = match point.len() {
+                    0 => {
+                        let (b, c) = (shift(i, 1), shift(i, 2));
+                        let sums = self.planes::<96>(i, low, &high, |s, out| {
+                            let (values, quadratic) = out.split_at_mut(64);
+                            for (z, v) in values.iter_mut().enumerate() {
+                                *v = from_fn(|w| s[i][z][w] ^ (!s[b][z][w] & s[c][z][w]));
+                            }
+                            for (z, v) in quadratic.iter_mut().enumerate() {
+                                *v = from_fn(|w| {
+                                    (s[b][2 * z][w] ^ s[b][2 * z + 1][w])
+                                        & (s[c][2 * z][w] ^ s[c][2 * z + 1][w])
+                                });
+                            }
+                        });
+                        p.values.copy_from_slice(&sums[..64]);
+                        from_fn(|z| sums[64 + z])
+                    }
+                    1 => self.quadratics::<48, 1>(i, low, &high, point),
+                    2 => self.quadratics::<72, 2>(i, low, &high, point),
+                    3 => self.quadratics::<108, 3>(i, low, &high, point),
+                    _ => self.quadratics::<162, 4>(i, low, &high, point),
+                };
+            });
+            self.planes = planes;
+        } else {
+            self.last_quadratics(point);
+        }
+        let mut sums = [Wide::default(); 3];
+        for (i, p) in self.planes.iter().enumerate() {
+            for z in 0..n / 2 {
+                let w = line_eval(self.weights[2 * z][i], self.weights[2 * z + 1][i]);
+                for ((sum, v), w) in sums.iter_mut().zip(p.eval(z)).zip(w) {
+                    *sum ^= wide(v, w);
+                }
+            }
+        }
+        sums.map(reduce)
     }
 
-    fn finish(&self, point: &[E], rows: &mut Vec<[E; 10]>) {
-        let lut = BitLookup::new(point);
-        let count = self.states.len();
-        let w: [E; 25] = from_fn(|i| {
+    fn lane_weights(&self, r: E) -> [E; 25] {
+        from_fn(|i| {
             let a = self.weights[0][i];
-            xor(a, mul(point[5], xor(a, self.weights[1][i])))
-        });
+            xor(a, mul(r, xor(a, self.weights[1][i])))
+        })
+    }
+
+    // w*(a + (1+b)*c) = w*(a+c) + (w*b)*c for each lane.
+    fn expand(&mut self, point: &[E]) {
+        let lut = BitLookup::new(point);
+        let w = self.lane_weights(point[5]);
+        let linear: [E; 25] = from_fn(|l| xor(w[l], w[shift(l, 3)]));
+        // Folding swaps the buffers. Start from the larger one.
+        let f = &mut self.folded;
+        if f.rows.capacity() < f.scratch.capacity() {
+            core::mem::swap(&mut f.rows, &mut f.scratch);
+        }
+        self.states
+            .par_iter()
+            .with_min_len(64)
+            .map(|s| {
+                let mut row = [E::ZERO; 51];
+                for (v, &word) in row.iter_mut().zip(s) {
+                    *v = lut.eval(word);
+                }
+                let (v, rest) = row.split_at_mut(25);
+                for (i, x) in rest[..25].iter_mut().enumerate() {
+                    *x = mul(w[i], v[shift(i, 1)]);
+                }
+                rest[25] = dot(v, &linear);
+                row
+            })
+            .collect_into_vec(&mut self.folded.rows);
+    }
+
+    fn instance_sums(&mut self, point: &[E]) -> [E; 3] {
+        let i = point.len() - 6;
+        let p = self.batch[i];
+        let known = if i == 0 {
+            self.expand(point);
+            self.folded.weights = kernel(&self.batch[1..]);
+            self.folded.prefix = E::ONE;
+            None
+        } else {
+            let r = point[point.len() - 1];
+            let f = &mut self.folded;
+            fold(&mut f.rows, &mut f.scratch, r, false);
+            f.weights = halve(&f.weights);
+            f.prefix = mul(f.prefix, xor(xor(E::ONE, self.batch[i - 1]), r));
+            // The last round fixes (1+p)*q(0) + p*q(1).
+            let [a, b, c] = f.last;
+            (!is_zero(p)).then(|| xor(a, mul(r, xor(b, mul(r, c)))))
+        };
+        let quadratic = |x: &[E], y: &[E]| {
+            let mut sum = Wide::default();
+            for l in 0..25 {
+                sum ^= wide(x[25 + l], y[shift(l, 2)]);
+            }
+            reduce(sum)
+        };
+        let f = &self.folded;
+        let [a, b, c] = f
+            .rows
+            .as_chunks::<2>()
+            .0
+            .par_iter()
+            .zip(&f.weights)
+            .with_min_len(128)
+            .map(|([a, b], &e)| {
+                let d: [E; 51] = from_fn(|l| xor(a[l], b[l]));
+                let at = |v: &[E; 51]| wide(e, xor(v[50], quadratic(v, v)));
+                [
+                    at(a),
+                    if known.is_none() {
+                        at(b)
+                    } else {
+                        Wide::default()
+                    },
+                    wide(e, quadratic(&d, &d)),
+                ]
+            })
+            .reduce(|| [Wide::default(); 3], |a, b| from_fn(|j| a[j] ^ b[j]))
+            .map(reduce);
+        let b = known.map_or(b, |v| mul(xor(v, mul(xor(E::ONE, p), a)), p.inv()));
+        let slope = xor(a, xor(b, c));
+        self.folded.last = [a, slope, c];
+        // Restore the equality factor of this variable.
+        let q = xor(a, double(xor(slope, double(c))));
+        let eq = line_eval(xor(E::ONE, p), p);
+        let q = [a, q, xor(q, xor(slope, c))];
+        from_fn(|j| mul(self.folded.prefix, mul(eq[j], q[j])))
+    }
+}
+
+impl BitRounds<10> for PackedChi {
+    fn rounds(&self) -> usize {
+        // With a partial prefix the instance weights are not a product.
+        if self.partial() {
+            6
+        } else {
+            6 + self.batch.len()
+        }
+    }
+
+    fn sums(&mut self, point: &[E]) -> [E; 3] {
+        if point.len() < 6 {
+            self.bit_sums(point)
+        } else {
+            self.instance_sums(point)
+        }
+    }
+
+    // The y rows hold five lanes and their weights.
+    fn finish(&mut self, point: &[E], rows: &mut Vec<[E; 10]>) {
+        let w = self.lane_weights(point[5]);
+        if !self.partial() {
+            let r = point[point.len() - 1];
+            let f = &mut self.folded;
+            fold(&mut f.rows, &mut f.scratch, r, false);
+            let last = self.batch[self.batch.len() - 1];
+            let e = mul(f.prefix, xor(xor(E::ONE, last), r));
+            rows.clear();
+            rows.extend((0..5).map(|y| {
+                from_fn(|i| {
+                    let l = 5 * y + i % 5;
+                    if i < 5 { f.rows[0][l] } else { mul(e, w[l]) }
+                })
+            }));
+            return;
+        }
+        let lut = BitLookup::new(point);
+        let batch = kernel(&self.batch);
+        let count = self.states.len();
         (0..5 * count)
             .into_par_iter()
             .with_min_len(64)
@@ -284,7 +697,7 @@ impl BitRounds<10> for PackedChi {
                     } else if l >= 4 && j >= self.extra_rows {
                         E::ZERO
                     } else {
-                        mul(self.batch[j], w[l])
+                        mul(batch[j], w[l])
                     }
                 })
             })
@@ -301,6 +714,20 @@ pub(crate) fn chi(v: &[E; 10], _: bool) -> E {
 }
 
 pub(crate) fn kernel(point: &[E]) -> Vec<E> {
+    // Expand long kernels from two factors to share the work.
+    const SPLIT: usize = 10;
+    if point.len() > SPLIT + 2 {
+        let low = kernel(&point[..SPLIT]);
+        let mut out = alloc::vec![E::ZERO; 1 << point.len()];
+        out.par_chunks_exact_mut(low.len())
+            .zip(kernel(&point[SPLIT..]))
+            .for_each(|(row, e)| {
+                for (v, &x) in row.iter_mut().zip(&low) {
+                    *v = mul(x, e);
+                }
+            });
+        return out;
+    }
     let mut out = alloc::vec![E::ZERO; 1 << point.len()];
     out[0] = E::ONE;
     for (i, &r) in point.iter().enumerate() {
@@ -313,37 +740,120 @@ pub(crate) fn kernel(point: &[E]) -> Vec<E> {
     out
 }
 
+// Sum out one variable of an equality kernel, lowest first.
+pub(crate) fn halve(e: &[E]) -> Vec<E> {
+    e.as_chunks::<2>()
+        .0
+        .par_iter()
+        .with_min_len(1024)
+        .map(|&[a, b]| xor(a, b))
+        .collect()
+}
+
+pub(crate) fn dot(a: &[E], b: &[E]) -> E {
+    let mut sum = Wide::default();
+    for (&x, &y) in a.iter().zip(b) {
+        sum ^= wide(x, y);
+    }
+    reduce(sum)
+}
+
 pub(crate) fn ring_weights(p: &[E], coins: &[E; 16]) -> Vec<E> {
-    // Phi(eq(p,x)) is a sum of 64 separable kernels. Split each
-    // kernel in half so expansion needs only 128 temporary entries.
-    let mut powers = p.to_vec();
-    let mut g = coins[8..].to_vec();
-    let mut factors = Vec::with_capacity(64);
+    // The ring map is a sum of 64 Frobenius powers with fixed coefficients,
+    // hence linear over GF(2). Tabulate it on the bytes of eq(p,x).
+    let mut coefficients = Vec::with_capacity(64);
+    let mut g: [E; 8] = from_fn(|i| coins[8 + i]);
     for &f in &coins[..8] {
         for b in &mut g {
-            let c = mul(f, *b);
-            let mut hi = kernel(&powers[6..]);
-            for a in &mut hi {
-                *a = mul(*a, c);
-            }
-            factors.push((kernel(&powers[..6]), hi));
-            for x in &mut powers {
-                *x = x.square();
-            }
+            coefficients.push(mul(f, *b));
             for _ in 0..8 {
-                *b = b.square();
+                *b = square(*b);
             }
         }
     }
-    let mut a = alloc::vec![E::ZERO; 1<<p.len()];
-    a.par_chunks_mut(64).enumerate().for_each(|(j, row)| {
-        for (lo, hi) in &factors {
-            for (dst, &x) in row.iter_mut().zip(lo) {
-                *dst = xor(*dst, mul(x, hi[j]));
+    let images: Vec<E> = (0..192)
+        .into_par_iter()
+        .map(|i| {
+            let mut limbs = [0; 3];
+            limbs[i / 64] = 1 << (i % 64);
+            let mut power = scalar(limbs);
+            let mut sum = Wide::default();
+            for &c in &coefficients {
+                sum ^= wide(c, power);
+                power = square(power);
             }
+            reduce(sum)
+        })
+        .collect();
+    let maps: Vec<_> = images.chunks(64).map(BitLookup::weighted).collect();
+    let mut out = kernel(p);
+    out.par_iter_mut().with_min_len(256).for_each(|v| {
+        let mut sum = Packed::default();
+        for (map, limb) in maps.iter().zip(v.limbs()) {
+            map.add(limb, &mut sum);
         }
+        *v = scalar(sum.limbs());
     });
-    a
+    out
+}
+
+// Sum of the weights at every bit position of one word per row.
+pub(crate) fn slices<T: Sync>(
+    rows: &[T],
+    word: impl Fn(&T) -> u64 + Sync,
+    weights: &[E],
+) -> [E; 64] {
+    rows.par_chunks(1 << 13)
+        .zip(weights.par_chunks(1 << 13))
+        .map(|(rows, weights)| {
+            let mut bytes = Bytes::new();
+            for (row, &e) in rows.iter().zip(weights) {
+                let word = word(row);
+                if word != 0 {
+                    bytes.add(word, e);
+                }
+            }
+            bytes.bits()
+        })
+        .reduce(|| [E::ZERO; 64], |a, b| from_fn(|i| xor(a[i], b[i])))
+}
+
+// Bucket weights by the bytes of a word, then marginalize each bit.
+pub(crate) struct Bytes(Vec<[Limbs; 256]>);
+
+impl Bytes {
+    pub fn new() -> Self {
+        Self(alloc::vec![[[0; 3]; 256]; 8])
+    }
+
+    #[inline]
+    pub fn add(&mut self, word: u64, e: E) {
+        let e = e.limbs();
+        for (row, byte) in self.0.iter_mut().zip(word.to_le_bytes()) {
+            add_limbs(&mut row[usize::from(byte)], &e);
+        }
+    }
+
+    pub fn bits(mut self) -> [E; 64] {
+        let mut out = [E::ZERO; 64];
+        for (row, out) in self.0.iter_mut().zip(out.as_chunks_mut::<8>().0) {
+            marginals(row, out);
+        }
+        out
+    }
+}
+
+// Total weight of the entries with each index bit set.
+pub(crate) fn marginals(row: &mut [Limbs], out: &mut [E]) {
+    for (bit, out) in out.iter_mut().enumerate().rev() {
+        let (lo, hi) = row[..2 << bit].split_at_mut(1 << bit);
+        let mut sum = [0; 3];
+        for (a, b) in lo.iter_mut().zip(hi) {
+            add_limbs(&mut sum, b);
+            add_limbs(a, b);
+        }
+        *out = scalar(sum);
+    }
 }
 
 pub(crate) fn wiring(v: &[E; 65], mix: &[E; 73], first: bool) -> E {
@@ -414,11 +924,13 @@ pub(crate) fn fold<const N: usize>(
             xor(a[i], scaled)
         })
     };
-    if rows.len() >= 512 {
+    // Tasks below a few thousand products cost more to hand out than to run.
+    let min = (1 << 12) / N;
+    if rows.len() >= 4 * min {
         rows.as_chunks::<2>()
             .0
             .par_iter()
-            .with_min_len(32)
+            .with_min_len(min)
             .map(fold_pair)
             .collect_into_vec(scratch);
         core::mem::swap(rows, scratch);
@@ -436,6 +948,7 @@ fn products_match_scalar_field() {
         ChaCha12Rng,
         rand_core::{RngCore, SeedableRng},
     };
+    use starkryoshka_leanpcs::K;
     let mut rng = ChaCha12Rng::from_seed([13; 32]);
     let mut sample = || E::new(rng.next_u64(), rng.next_u64(), rng.next_u64());
     for _ in 0..256 {
@@ -443,9 +956,52 @@ fn products_match_scalar_field() {
         let b = sample();
         assert_eq!(xor(a, b), a + b);
         assert_eq!(mul(a, b), a * b);
+        assert_eq!(square(a), a * a);
         assert_eq!(double(a), a * K(2));
         for k in [0, 1, 2, 3, u64::MAX, b.limbs()[0]] {
             assert_eq!(base(a, k), a * K(k));
+        }
+    }
+}
+
+#[test]
+fn ring_weights_match_frobenius_sum() {
+    use rand_chacha::{
+        ChaCha12Rng,
+        rand_core::{RngCore, SeedableRng},
+    };
+    let mut rng = ChaCha12Rng::from_seed([23; 32]);
+    let mut field = || E::new(rng.next_u64(), rng.next_u64(), rng.next_u64());
+    for n in [3, 14] {
+        let point: Vec<_> = (0..n).map(|_| field()).collect();
+        let coins: [E; 16] = from_fn(|_| field());
+        let eq = crate::eq_kernel(&point);
+        assert_eq!(kernel(&point), eq);
+        let weights = ring_weights(&point, &coins);
+        for x in (0..1 << n).step_by(if n == 3 { 1 } else { 1021 }) {
+            let (mut power, mut sum) = (eq[x], E::ZERO);
+            let mut g: [E; 8] = from_fn(|i| coins[8 + i]);
+            for &f in &coins[..8] {
+                for b in &mut g {
+                    sum += f * *b * power;
+                    power = power.square();
+                    for _ in 0..8 {
+                        *b = b.square();
+                    }
+                }
+            }
+            assert_eq!(weights[x], sum);
+        }
+        let words: Vec<_> = (0..1 << n).map(|i: u64| i * i * 0x9e37_79b9).collect();
+        let bits = slices(&words, |&word| word, &eq);
+        for (i, &v) in bits.iter().enumerate() {
+            let sum = words
+                .iter()
+                .zip(&eq)
+                .filter(|&(&w, _)| w >> i & 1 != 0)
+                .map(|(_, &e)| e)
+                .sum();
+            assert_eq!(v, sum);
         }
     }
 }
@@ -456,40 +1012,42 @@ fn packed_rounds_match_dense_chi() {
         ChaCha12Rng,
         rand_core::{RngCore, SeedableRng},
     };
-    let mut rng = ChaCha12Rng::from_seed([19; 32]);
-    let states: Vec<_> = (0..8).map(|_| from_fn(|_| rng.next_u64())).collect();
-    let mut field = || E::new(rng.next_u64(), rng.next_u64(), rng.next_u64());
-    let mut layer = PackedChi {
-        states,
-        batch: (0..8).map(|_| field()).collect(),
-        weights: (0..64).map(|_| from_fn(|_| field())).collect(),
-        extra_rows: 3,
-        planes: Vec::new(),
-    };
-    let mut rows: Vec<[E; 10]> = (0..5 * 8 * 64)
-        .map(|k| {
-            let j = k / 64 % 8;
-            let z = k % 64;
-            from_fn(|i| {
-                let l = k / 512 * 5 + i % 5;
-                if i < 5 {
-                    crate::bit(layer.states[j][l], z)
-                } else if l < 4 || j < 3 {
-                    layer.batch[j] * layer.weights[z][l]
-                } else {
-                    E::ZERO
-                }
+    let mut layer = PackedChi::default();
+    for (log, extra) in [(2, 4), (3, 3), (6, 64), (7, 70), (8, 131), (8, 256)] {
+        let count = 1usize << log;
+        let mut rng = ChaCha12Rng::from_seed([19; 32]);
+        let states: Vec<_> = (0..count).map(|_| from_fn(|_| rng.next_u64())).collect();
+        let mut field = || E::new(rng.next_u64(), rng.next_u64(), rng.next_u64());
+        let batch: Vec<_> = (0..log).map(|_| field()).collect();
+        let weights: Vec<[E; 25]> = (0..64).map(|_| from_fn(|_| field())).collect();
+        let eq = kernel(&batch);
+        let mut rows: Vec<[E; 10]> = (0..5 * count * 64)
+            .map(|k| {
+                let j = k / 64 % count;
+                let z = k % 64;
+                from_fn(|i| {
+                    let l = k / (64 * count) * 5 + i % 5;
+                    if i < 5 {
+                        crate::bit(states[j][l], z)
+                    } else if l < 4 || j < extra {
+                        eq[j] * weights[z][l]
+                    } else {
+                        E::ZERO
+                    }
+                })
             })
-        })
-        .collect();
-    let mut point = Vec::new();
-    for _ in 0..6 {
-        assert_eq!(layer.sums(&point), sums(&rows, true, |row| chi(row, false)));
-        let r = field();
-        point.push(r);
-        fold(&mut rows, &mut Vec::new(), r, false);
+            .collect();
+        layer.load(extra, &states, &batch, weights);
+        assert_eq!(layer.rounds(), if extra < count { 6 } else { 6 + log });
+        let mut point = Vec::new();
+        for _ in 0..layer.rounds() {
+            assert_eq!(layer.sums(&point), sums(&rows, true, |row| chi(row, false)));
+            let r = field();
+            point.push(r);
+            fold(&mut rows, &mut Vec::new(), r, false);
+        }
+        let mut packed = Vec::new();
+        layer.finish(&point, &mut packed);
+        assert_eq!(packed, rows);
     }
-    let mut packed = Vec::new();
-    layer.finish(&point, &mut packed);
-    assert_eq!(packed, rows);
 }
