@@ -69,6 +69,11 @@ end Aggregate4
 
 /-! ## Marked selectors -/
 
+/-- The instance that core finds for this membership is classical. This one keeps
+the definition constructive. -/
+local instance (row : Nat) (rows : List Nat) : Decidable (row ∈ rows) :=
+  decidable_of_iff (∃ x ∈ rows, x = row) ⟨fun ⟨_, h, e⟩ => e ▸ h, fun h => ⟨row, h, rfl⟩⟩
+
 /-- `marked_at_row`. -/
 def markedAtRow (l : Layout) (restarts : List Nat) (row i : Nat) : Ef :=
   if i = Sel.HASH_LAST ∧ row ∈ restarts.map (turn l) then 1 else l.selectorsAtRow row i
@@ -473,6 +478,31 @@ theorem normal_transcript_capacity_carry {l : Layout} {restarts : List Nat} (h :
     constructor <;> intro e <;> grobner
   rw [zero, batch4_eq_iff]
 
+/-! ## A sound machine -/
+
+/-- What every compiled aggregate machine satisfies. -/
+structure MachineSound (l : Layout) (restarts : List Nat) : Prop where
+  valid : l.Valid
+  restartsValid : RestartsValid l restarts
+  /-- At most `2^16` rows and `2^15` cells. -/
+  rows : l.usedRows ≤ 2 ^ 16 ∧ l.rows = 2 ^ 16
+  cells : Layout.PORTS * l.memory ≤ 2 ^ 15
+  /-- The verifier evaluates the extension of the marked row selectors. -/
+  selectors : ∀ r i, i < Sel.COUNT →
+    markedAtPoint l restarts r i = mle r l.rowLog fun row => markedAtRow l restarts row i
+  /-- `hash_end` singles out the end of the program hash. -/
+  hashEnd : ∀ row < 2 ^ l.rowLog,
+    Rvm.hashEnd l restarts (markedAtRow l restarts row) = if row = turn l 0 then 1 else 0
+  /-- Every transcript starts from the empty capacity. -/
+  reset : ∀ block ∈ 0 :: restarts, ∀ row : ThirdRow,
+    (∀ alpha, capacity (markedAtRow l restarts (turn l block)) row alpha = 0) →
+      row.next 12 = Ef.ofBase TRANSCRIPT_TAG ∧ row.next 13 = 0 ∧ row.next 14 = 0 ∧ row.next 15 = 0
+  /-- Every other transcript block continues the capacity before it. -/
+  carry : ∀ block, 0 < block → block < l.transcript → block ∉ restarts → ∀ row : ThirdRow,
+    (∀ alpha, capacity (markedAtRow l restarts (turn l block)) row alpha = 0) →
+      row.next 12 = row.out 12 ∧ row.next 13 = row.out 13 ∧ row.next 14 = row.out 14 ∧
+        row.next 15 = row.out 15
+
 /-! ## Protocol descriptions -/
 
 /-- `u64::to_be_bytes`. -/
@@ -521,10 +551,14 @@ def id : Machine → List Nat
   | two a => layoutId a.layout ++ be8 a.restart
   | four a => layoutId a.layout ++ a.restarts.flatMap be8
 
-/-- `b"starkryoshka/rvm/aggregate-2/v1"`. -/
-def TAG2 : List Nat := "starkryoshka/rvm/aggregate-2/v1".toList.map Char.toNat
-/-- `b"starkryoshka/rvm/aggregate-4/v1"`. -/
-def TAG4 : List Nat := "starkryoshka/rvm/aggregate-4/v1".toList.map Char.toNat
+/-- `b"starkryoshka/rvm/aggregate-2/v1"` and the same with a four. The characters
+are listed because the conversion of a string literal is classical in core. -/
+def tagOf (arity : Char) : List Nat :=
+  ['s', 't', 'a', 'r', 'k', 'r', 'y', 'o', 's', 'h', 'k', 'a', '/', 'r', 'v', 'm', '/', 'a', 'g',
+    'g', 'r', 'e', 'g', 'a', 't', 'e', '-', arity, '/', 'v', '1'].map Char.toNat
+
+def TAG2 : List Nat := tagOf '2'
+def TAG4 : List Nat := tagOf '4'
 
 /-- `Air::tag`. -/
 def tag : Machine → List Nat

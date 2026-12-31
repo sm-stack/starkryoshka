@@ -7,13 +7,20 @@
 //! rows are read back from the control columns and the constants of the
 //! finished programs, which are what a program digest hashes. A wire that the
 //! exporter does not understand is an error and never dropped.
+//!
+//! The production slices are the packed chunks of the two aggregates that the
+//! commitment touches, copied from the programs that the pinned keys hash.
 
 use super::*;
 use crate::{
+    aggregate::build::Machine,
     air::{HASH_TAG, PUBLIC_CELL, Row},
     circuit::Finished,
+    gadgets::U2,
     layout::{CHUNK, COLS, NEXT_COLS, bus, digits, p2, sel, subgroup},
+    recursion,
 };
+use core::ops::Range;
 use starkryoshka_merkle::quaternary::LEAF;
 use std::{fs, path::Path};
 
@@ -127,6 +134,41 @@ struct Ports {
     leaf: [Var; 3],
 }
 
+/// Cells that every program fixes, and those of the public words.
+fn fixed_cells(out: &mut String, f: &Finished) {
+    let fixed: Vec<String> = f.circuit.fixed[..PUBLIC_CELL]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let limbs = c.0.map(|x| format!("{}", x.as_u64()));
+            format!("⟨{i}, {}⟩", limbs.join(", "))
+        })
+        .collect();
+    list(out, "fixed", "(Nat × Nat × Nat × Nat)", &fixed);
+    let public = (0..PUBLIC_WORDS).map(|i| f.address(Var::public(i)) as u64);
+    numbers(out, "publicCells", public);
+}
+
+/// Addresses of the cells of all children.
+fn leaf_ports(out: &mut String, f: &Finished, ports: &[Ports]) {
+    let cells = |v: &[Var]| {
+        let v: Vec<String> = v.iter().map(|&v| format!("{}", f.address(v))).collect();
+        format!("[{}]", v.join(", "))
+    };
+    let ports: Vec<String> = ports
+        .iter()
+        .map(|p| {
+            format!(
+                "⟨{}, {}, {}⟩",
+                cells(&p.statement.program),
+                cells(&p.statement.public),
+                cells(&p.leaf)
+            )
+        })
+        .collect();
+    list(out, "ports", "LeafPorts", &ports);
+}
+
 /// The rows of a finished program.
 fn emit(out: &mut String, name: &str, f: &Finished, ports: &[Ports]) {
     let l = &f.layout;
@@ -141,17 +183,7 @@ fn emit(out: &mut String, name: &str, f: &Finished, ports: &[Ports]) {
     assert_eq!(gates.len(), l.gates);
 
     ok(writeln!(out, "\nnamespace {name}"));
-    let fixed: Vec<String> = f.circuit.fixed[..PUBLIC_CELL]
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let limbs = c.0.map(|x| format!("{}", x.as_u64()));
-            format!("⟨{i}, {}⟩", limbs.join(", "))
-        })
-        .collect();
-    list(out, "fixed", "(Nat × Nat × Nat × Nat)", &fixed);
-    let public = (0..PUBLIC_WORDS).map(|i| f.address(Var::public(i)) as u64);
-    numbers(out, "publicCells", public);
+    fixed_cells(out, f);
     let constants: Vec<String> = f.chunks[l.program_rows()..]
         .as_flattened()
         .iter()
@@ -211,48 +243,83 @@ fn emit(out: &mut String, name: &str, f: &Finished, ports: &[Ports]) {
     *out +=
         "def program : Program := ⟨fixed, publicCells, constants, folds, digits, dots, gates⟩\n";
 
-    let cells = |v: &[Var]| {
-        let v: Vec<String> = v.iter().map(|&v| format!("{}", f.address(v))).collect();
-        format!("[{}]", v.join(", "))
-    };
-    let ports: Vec<String> = ports
-        .iter()
-        .map(|p| {
-            format!(
-                "⟨{}, {}, {}⟩",
-                cells(&p.statement.program),
-                cells(&p.statement.public),
-                cells(&p.leaf)
-            )
-        })
-        .collect();
-    list(out, "ports", "LeafPorts", &ports);
+    leaf_ports(out, f, ports);
     ok(writeln!(out, "end {name}"));
+}
+
+/// Chips with commitment rows: extension folds, digits, dots and gates.
+const CHIPS: usize = 4;
+
+/// What one part of the commitment adds to a circuit.
+struct Span {
+    /// Fresh cells of the heap.
+    heap: Range<usize>,
+    /// Folds, digit rows, dots and gates, counted from the first of the circuit.
+    rows: [Range<usize>; CHIPS],
+}
+
+/// Run `part` and record what it adds. Rows of another chip are an error.
+fn span<T>(c: &mut Circuit, part: impl FnOnce(&mut Circuit) -> T) -> (T, Span) {
+    let sizes = |c: &Circuit| {
+        let rows = [
+            c.folds[1].len(),
+            c.digits.len(),
+            c.dots.len(),
+            c.gates.len(),
+        ];
+        let others = [
+            c.folds[0].len(),
+            c.equality.len(),
+            c.sboxes.len(),
+            c.blocks.len(),
+        ];
+        (c.heap_len(), rows, others)
+    };
+    let (heap, rows, others) = sizes(c);
+    let out = part(c);
+    let (heap_end, ends, others_after) = sizes(c);
+    assert_eq!(others, others_after);
+    let span = Span {
+        heap: heap..heap_end,
+        rows: core::array::from_fn(|i| rows[i]..ends[i]),
+    };
+    (out, span)
+}
+
+/// A finished program with the cells of its children and the parts of its
+/// commitment: one for each child, then one for `finish`.
+struct Compiled {
+    finished: Finished,
+    ports: Vec<Ports>,
+    spans: Vec<Span>,
 }
 
 /// Compile `leaf` for `K` children with free statement cells, then `finish`
 /// the leaves with the function that the aggregate calls.
-fn compile<const K: usize>(
-    out: &mut String,
-    name: &str,
-    finish: impl FnOnce(&mut Circuit, [[Var; 3]; K]),
-) {
+fn compile<const K: usize>(finish: impl FnOnce(&mut Circuit, [[Var; 3]; K])) -> Compiled {
     // The wiring does not depend on the values.
     let claim = public(ZkVmId::Aggregate, 1);
     let mut c = Circuit::new(public_words(claim));
+    let mut spans = Vec::new();
     let ports: [Ports; K] = core::array::from_fn(|i| {
         let statement = cells(&mut c, &core::array::from_fn(|j| ext((13 * i + j) as u64)));
-        let leaf = leaf_cells(&mut c, &statement);
+        let (leaf, added) = span(&mut c, |c| leaf_cells(c, &statement));
+        spans.push(added);
         Ports { statement, leaf }
     });
-    finish(&mut c, core::array::from_fn(|i| ports[i].leaf));
-    let f = some(c.finish(8));
+    let leaves = core::array::from_fn(|i| ports[i].leaf);
+    spans.push(span(&mut c, |c| finish(c, leaves)).1);
+    let finished = some(c.finish(8));
     // The program is what its digest hashes, four words a row.
     assert_eq!(
-        f.chunks.len(),
-        f.layout.program_rows() + CHUNK * f.layout.constants
+        finished.chunks.len(),
+        finished.layout.program_rows() + CHUNK * finished.layout.constants
     );
-    emit(out, name, &f, &ports);
+    Compiled {
+        finished,
+        ports: ports.into(),
+        spans,
+    }
 }
 
 /// `leaf` alone, then the commitments of both aggregates.
@@ -261,10 +328,271 @@ fn commitments() -> String {
         "-- Generated by lean_export_in_sync. Do not edit.\nimport Rvm.Circuit\n\n\
          namespace Rvm.Compiled\n",
     );
-    compile::<1>(&mut out, "Leaf", |_, _| {});
-    compile(&mut out, "Commit2", commit::<{ ARITY }>);
-    compile(&mut out, "Commit4", commit::<{ Aggregate4::ARITY }>);
+    for (name, c) in [
+        ("Leaf", compile::<1>(|_, _| {})),
+        ("Commit2", compile(commit::<{ ARITY }>)),
+        ("Commit4", compile(commit::<{ Aggregate4::ARITY }>)),
+    ] {
+        emit(&mut out, name, &c.finished, &c.ports);
+    }
     out += "\nend Rvm.Compiled\n";
+    out
+}
+
+/// The circuit of an aggregate of `K` children, by the steps of
+/// `build::circuit`. The caller compares its program with the one of
+/// [`aggregate`] or [`aggregate4`], so a difference between the two is an error.
+fn rebuild<const K: usize>(finish: impl FnOnce(Circuit) -> Finished) -> Compiled {
+    let children = [Child::blank(); K];
+    let leaves = children.map(|c| AggregateLeaf::new(&c.program, c.public));
+    let mut c = Circuit::new(public_words(ok(statement(&leaves))));
+    let mut spans = Vec::new();
+    let ports: [Ports; K] = core::array::from_fn(|i| {
+        let mut child = children[i];
+        if i > 0 {
+            c.restart();
+        }
+        let key = Child::key(child.program);
+        let statement = recursion::verify(
+            &mut c,
+            key.layout,
+            &ok(key.policy.schedule()),
+            ok(key.description()),
+            (child.program, public_words(child.public)),
+            &mut child.proof,
+        );
+        let (leaf, added) = span(&mut c, |c| leaf_cells(c, &statement));
+        spans.push(added);
+        Ports { statement, leaf }
+    });
+    let leaves: [_; K] = core::array::from_fn(|i| ports[i].leaf);
+    spans.push(span(&mut c, |c| commit(c, leaves)).1);
+    Compiled {
+        finished: finish(c),
+        ports: ports.into(),
+        spans,
+    }
+}
+
+/// Four words of a chunk.
+fn words(chunk: &[Fp; CHUNK]) -> String {
+    let words = chunk.map(|x| format!("{}", x.as_u64()));
+    format!("⟨{}⟩", words.join(", "))
+}
+
+/// Row `index` of a program with its chunk.
+fn chunk_row(index: usize, chunk: &[Fp; CHUNK]) -> String {
+    format!("⟨{index}, {}⟩", words(chunk))
+}
+
+/// The commitment inside one production aggregate: every packed chunk that has
+/// a row of `leaf` or `commit`, all constants and the cells of the children.
+///
+/// `production` is the machine whose key is pinned and `big` the same circuit
+/// with its parts. `small` is the standalone commitment to as many children.
+fn slice<M: Air + PartialEq + core::fmt::Debug>(
+    out: &mut String,
+    name: &str,
+    (production, key): (&Machine<M>, &Key<M>),
+    big: &Compiled,
+    small: &Compiled,
+) {
+    let f = production.finished();
+    assert_eq!(&production.key(Policy::AGG_BRIDGE_N22), key);
+    assert_eq!(f.program_digest(), key.program);
+    assert_eq!(f.chunks, big.finished.chunks);
+    assert_eq!(f.layout, big.finished.layout);
+    ok(writeln!(out, "\nnamespace {name}"));
+    numbers(out, "program", f.program_digest().map(Fp::as_u64));
+    fixed_cells(out, f);
+    slice_chunks(out, big);
+    leaf_ports(out, f, &big.ports);
+    named_cells(out, big);
+    moved_cells(out, small, big);
+    ok(writeln!(out, "end {name}"));
+}
+
+/// The chunks of a slice, then the lanes in them that belong to the verifiers
+/// of the children.
+fn slice_chunks(out: &mut String, big: &Compiled) {
+    let f = &big.finished;
+    let l = &f.layout;
+    let controls = f.controls();
+    let start = l.program_start();
+    // First row of each chip in the program, lanes of a row and all rows.
+    let blocks = [
+        (l.ext_start() - start, 1, 2 * l.ext_folds),
+        (l.digits_start() - start, 1, l.digits),
+        (l.dots_start() - start, 2, l.dots),
+        (l.gates_start() - start, 4, l.gates),
+    ];
+    // Every row that has a lane of the commitment, once and in order.
+    let touched: [Vec<usize>; CHIPS] = core::array::from_fn(|i| {
+        let (first, lanes, count) = blocks[i];
+        let own = big.spans.iter().flat_map(|s| s.rows[i].clone());
+        let mut rows: Vec<usize> = own.map(|lane| lane / lanes).collect();
+        assert!(rows.is_sorted());
+        rows.dedup();
+        assert!(rows.iter().all(|&r| r < count));
+        rows.into_iter().map(|r| first + r).collect()
+    });
+    let foreign = |i: usize| -> Vec<String> {
+        let (first, lanes, _) = blocks[i];
+        let width = PORTS / lanes;
+        let mut found = Vec::new();
+        for &row in &touched[i] {
+            for (k, lane) in controls[row].chunks(width).enumerate() {
+                let at = lanes * (row - first) + k;
+                let own = big.spans.iter().any(|s| s.rows[i].contains(&at));
+                if !own && lane.iter().any(|&x| x != 0) {
+                    found.push(tuple(lane));
+                }
+            }
+        }
+        found
+    };
+    let plain = |rows: &[usize]| -> Vec<String> {
+        rows.iter().map(|&r| chunk_row(r, &f.chunks[r])).collect()
+    };
+
+    let constants: Vec<String> = f.chunks[l.program_rows()..].iter().map(words).collect();
+    number(out, "constantRow", l.program_rows() as u64);
+    list(out, "constants", "Packed", &constants);
+    // A fold has two rows of its own, so nothing is shared.
+    let first = blocks[0].0;
+    let folds: Vec<String> = touched[0]
+        .iter()
+        .map(|&r| {
+            let at = first + 2 * (r - first);
+            let pair = [at, at + 1].map(|r| words(&f.chunks[r]));
+            format!("⟨{at}, {}⟩", pair.join(", "))
+        })
+        .collect();
+    list(out, "folds", "FoldChunks", &folds);
+    list(out, "digits", "RowChunk", &plain(&touched[1]));
+    list(out, "dots", "RowChunk", &plain(&touched[2]));
+    list(out, "gates", "RowChunk", &plain(&touched[3]));
+    *out += "def slice : ProductionSlice := ⟨program, fixed, publicCells, constantRow, constants, \
+             folds,\n  digits, dots, gates⟩\n";
+    list(out, "sharedDots", "Dot", &foreign(2));
+    list(out, "sharedGates", "Gate", &foreign(3));
+}
+
+/// Cell of a constant, by its value. No value but zero has two cells.
+fn constant(f: &Finished, x: Fp) -> usize {
+    let all = f.chunks[f.layout.program_rows()..].as_flattened();
+    PORTS + some(all.iter().position(|&c| c == x))
+}
+
+/// The cells that the commitment uses by their meaning.
+fn named_cells(out: &mut String, big: &Compiled) {
+    let f = &big.finished;
+    let fixed = |x: Ef| some(f.circuit.fixed.iter().position(|&c| c == x));
+    let commit = some(big.spans.last());
+    let frame = f.address(f.circuit.dots[commit.rows[2].start][7]);
+    let vkey = lanes(&AGGREGATE_VKEY_V1).map(|x| format!("{}", constant(f, x)));
+    let named = [
+        fixed(U),
+        fixed(U2),
+        constant(f, Fp::from_u64(1 << 28)),
+        constant(f, Fp::from_u64(1 << 56)),
+        constant(f, subgroup(crate::air::FOLD_LOG)),
+        constant(f, Fp::MINUS_ONE),
+        constant(f, Fp::from_u64(ZkVmId::Aggregate as u64)),
+        constant(f, AGG_LEAF_V1),
+        constant(f, Fp::from_u64(big.ports.len() as u64)),
+    ];
+    let named = named.map(|x| format!("{x}")).join(", ");
+    let vkey = vkey.join(", ");
+    ok(writeln!(
+        out,
+        "def cells : CommitCells := ⟨{named}, [{vkey}], {frame}⟩"
+    ));
+}
+
+/// Where the cells of the standalone commitment lie in the aggregate, in the
+/// order of the standalone memory.
+fn moved_cells(out: &mut String, small: &Compiled, big: &Compiled) {
+    let (source, target) = (&small.finished, &big.finished);
+    let (old, new) = (&source.layout, &target.layout);
+    let mut moves = vec![(0, PORTS, 0)];
+    let constants = source.chunks[old.program_rows()..].as_flattened();
+    for (i, &x) in constants.iter().enumerate() {
+        let to = if x == Fp::ZERO {
+            0
+        } else {
+            constant(target, x)
+        };
+        moves.push((PORTS + i, 1, to));
+    }
+    // Its only transcript block is the last one here.
+    let last = 4 * (new.transcript - 1);
+    moves.push((old.tape_in(), 4, new.tape_in() + last));
+    moves.push((old.tape_out(), 4, new.tape_out() + last));
+    assert_eq!(small.spans.len(), big.spans.len());
+    for (i, (from, to)) in small.spans.iter().zip(&big.spans).enumerate() {
+        // The last part has no statement.
+        if i < big.ports.len() {
+            let first = |f: &Finished, p: &Ports| {
+                let first = f.address(p.statement.program[0]);
+                let all = p.statement.program.iter().chain(&p.statement.public);
+                assert!(all.enumerate().all(|(i, &v)| f.address(v) == first + i));
+                first
+            };
+            moves.push((
+                first(source, &small.ports[i]),
+                4 + PUBLIC_WORDS,
+                first(target, &big.ports[i]),
+            ));
+        }
+        assert_eq!(from.heap.len(), to.heap.len());
+        assert_eq!(
+            from.rows.each_ref().map(Range::len),
+            to.rows.each_ref().map(Range::len)
+        );
+        moves.push((
+            old.heap() + from.heap.start,
+            from.heap.len(),
+            new.heap() + to.heap.start,
+        ));
+    }
+    let mut end = 0;
+    for &(from, count, _) in &moves {
+        assert_eq!(from, end);
+        end = from + count;
+    }
+    let moves: Vec<String> = moves
+        .iter()
+        .map(|&(from, count, to)| tuple(&[from, count, to]))
+        .collect();
+    list(out, "moves", "Move", &moves);
+}
+
+/// The commitments inside the programs of [`Aggregate::KEY`] and
+/// [`Aggregate4::KEY`].
+fn production() -> String {
+    let mut out = String::from(
+        "-- Generated by lean_export_in_sync. Do not edit.\nimport Rvm.Pack\n\n\
+         namespace Rvm.Compiled.Production\n",
+    );
+    let policy = Policy::AGG_BRIDGE_N22;
+    let (_, two) = ok(aggregate([Child::blank(); ARITY]));
+    slice(
+        &mut out,
+        "Two",
+        (&two, &Aggregate::KEY),
+        &rebuild::<{ ARITY }>(|c| ok(Machine::new(policy, c)).finished().clone()),
+        &compile(commit::<{ ARITY }>),
+    );
+    let (_, four) = ok(aggregate4([Child::blank(); Aggregate4::ARITY]));
+    slice(
+        &mut out,
+        "Four",
+        (&four, &Aggregate4::KEY),
+        &rebuild::<{ Aggregate4::ARITY }>(|c| ok(Machine::four(policy, c)).finished().clone()),
+        &compile(commit::<{ Aggregate4::ARITY }>),
+    );
+    out += "\nend Rvm.Compiled.Production\n";
     out
 }
 
@@ -432,6 +760,7 @@ pub(super) fn check() {
     for (file, text) in [
         ("Machines", machines()),
         ("Commit", commitments()),
+        ("Production", production()),
         ("Drift", drift()),
     ] {
         let path = dir.join(format!("{file}.lean"));

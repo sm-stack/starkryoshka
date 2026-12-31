@@ -1,6 +1,5 @@
-import Rvm.Compiled.Drift
-import Rvm.Compiled.Machines
 import Rvm.Digits
+import Rvm.Spec.Inputs
 
 /-! The hand-written formulas against values that the Rust crate computes.
 
@@ -10,12 +9,6 @@ evaluates the models at the same arguments. A formula that changes on one side
 only then differs there, unless the point happens to be a zero of the
 difference. This module is constructive. -/
 namespace Rvm
-
-/-- An element from its exported limbs. -/
-def element (x : Nat × Nat × Nat) : Ef := ⟨Fp.ofNat x.1, Fp.ofNat x.2.1, Fp.ofNat x.2.2⟩
-
-/-- An exported list as a function of the position. -/
-def elements (xs : List (Nat × Nat × Nat)) (i : Nat) : Ef := element (xs.getD i (0, 0, 0))
 
 /-! ## Strict evaluation
 
@@ -134,20 +127,12 @@ private theorem strict_selectors_eq (l : Layout) (restarts : List Nat) (r : Nat 
 
 /-! ## Agreement -/
 
-open Compiled (Drift.main Drift.next Drift.point Drift.alpha Drift.digits Drift.selectors)
+open Compiled (Drift.main Drift.point Drift.alpha Drift.digits Drift.selectors)
 
 /-- Each of the 47 digit equations has the value of the Rust constraint. -/
 theorem compiled_digits_agree : Drift.digits.length = 47 ∧
     ∀ i < 47, Digits.equation (elements Drift.main) i = elements Drift.digits i := by
   decide +kernel
-
-/-- The cells of the exported row that a third permutation row reads. -/
-def driftRow : ThirdRow where
-  next := elements Drift.next
-  out i := elements Drift.main (36 + i)
-  nextGenerator := elements Drift.main 59
-  absorb := elements Drift.main 60
-  node := elements Drift.main 61
 
 /-- The capacity equation of both relations. -/
 theorem compiled_capacity_agrees :
