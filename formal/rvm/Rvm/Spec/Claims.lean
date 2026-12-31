@@ -13,6 +13,9 @@ import Rvm.Memory
 import Rvm.Chain
 import Rvm.Trace
 import Rvm.Transcript
+import Rvm.Schedule
+import Rvm.Verifier
+import Rvm.Children
 
 /-! What this package proves about the two aggregates.
 
@@ -300,6 +303,94 @@ structure ConstructiveClaims : Prop where
       element Compiled.Drift.Bus.Two.constraint ∧
     driftConstraint machine4.layout machine4.restarts (elements Compiled.Drift.Bus.Four.lookups) =
       element Compiled.Drift.Bus.Four.constraint
+
+  /-- The key of every child of an aggregate. Its layout is valid, and its schedule is one
+  that the recursive verifier can run: three rounds with domains of `2^28`, `2^26` and
+  `2^24`, trees of 12, 11 and 10 levels, and a last polynomial in eight variables. The
+  verifier of such a child has 201 transcript blocks, for any proof. That is the distance
+  between the restarts of both aggregates, which come from the compiled programs. -/
+  child_key_and_schedule_fit :
+    Verifier.Fits childLayout childSchedule ∧
+    (childSchedule.rounds = 3 ∧
+      (List.range 3).map childSchedule.domain = [28, 26, 24] ∧
+      (List.range 3).map childSchedule.levels = [12, 11, 10] ∧
+      (List.range 3).map childSchedule.queryCount = [30, 24, 21] ∧
+      (List.range 3).map childSchedule.work = [24, 24, 20] ∧
+      (List.range 3).map childSchedule.claims = [31, 25, 21] ∧ childSchedule.closing = 8) ∧
+    (∀ (description : Digest) (program words : Nat → Ef) (π : VerifierProof) (run : Run),
+      Tape.blocksAfter 0 4 (RecursiveVerifier.steps childLayout childSchedule description program
+        words π run) = 201) ∧
+    machine2.restarts = [201] ∧ machine4.restarts = [201, 402, 603]
+
+  /-- The cells that the commitment reads as the statement of child `k` are those of the
+  first message of verifier `k`: after the four cells of the description, the program digest
+  and the nine public words. -/
+  child_ports_are_transcript_cells :
+    (∀ k (h : k < aggregate2ChildPorts.length),
+      let first := childCell machine2.layout machine2.restarts k
+      (∀ i < 4, aggregate2ChildPorts[k].program.getD i 0 = first + 4 + i) ∧
+        ∀ i < 9, aggregate2ChildPorts[k].words.getD i 0 = first + 8 + i) ∧
+    ∀ k (h : k < aggregate4ChildPorts.length),
+      let first := childCell machine4.layout machine4.restarts k
+      (∀ i < 4, aggregate4ChildPorts[k].program.getD i 0 = first + 4 + i) ∧
+        ∀ i < 9, aggregate4ChildPorts[k].words.getD i 0 = first + 8 + i
+
+  /-- The model of the native verifier on one proof of a small machine that Rust accepts:
+  - both kernels, the functional, `aux_value`, the batch of `main` with `horner`, and the
+    public side of the bus, at the opened values and challenges of the proof,
+  - `outer_statement` of its key and statement,
+  - `quaternary::leaf` of sixteen extension elements,
+  - two parts of the transcript: the first ten steps, which absorb the description, and the
+    first four of WHIR, which start a new session,
+  - the selectors at the point of the zerocheck and the lookup equations at the opened row,
+    which with the exported value of the chips give the last claim of the zerocheck,
+  - the first query of round one with its index, its path of eight levels and its fold, and
+    the fold of the first query of round zero,
+  - the work of both rounds, and the last equation of the opening with all claims.
+
+  So these checks are not all of `Verifier.Accepts` for this proof. The rest of the
+  transcript, the paths of the other queries and the value of the chips are not
+  evaluated here. -/
+  rust_lean_verifier_matches :
+    let l := Compiled.Verifier.Sample.layout
+    let s := Compiled.Verifier.Sample.schedule
+    let π := sampleProof
+    let run := sampleRun
+    let auxValue := element Compiled.Verifier.Sample.auxValue
+    let mainValue := element Compiled.Verifier.Sample.mainValue
+    let publicSum := element Compiled.Verifier.Sample.publicSum
+    (((Verifier.kernels run.point run.coin l.rowLog).equal =
+          elements Compiled.Verifier.Sample.kernels 0 ∧
+        (Verifier.kernels run.point run.coin l.rowLog).shifted =
+          elements Compiled.Verifier.Sample.kernels 1) ∧
+      Verifier.functional l.rowLog run.point run.eta run.coin =
+        element Compiled.Verifier.Sample.functional ∧
+      Verifier.auxValue π.aux run.eta = auxValue ∧
+      batch run.eta Verifier.MAIN_OPENINGS π.main = mainValue ∧
+      Bus.publicSum run.beta run.gamma (fun i => Ef.ofBase (sampleWords i)) = publicSum) ∧
+    (∀ i < 9, outerStatement sampleProgram sampleWords i =
+      Fp.ofNat (Compiled.Verifier.Sample.outer.getD i 0)) ∧
+    quaternaryLeaf (elements Compiled.Verifier.Sample.leaf) 4 =
+      driftDigest Compiled.Verifier.Sample.leafDigest ∧
+    ((Sponge.new emptyCapacity).Runs (sampleScript.take 10) ∧
+      (Sponge.new fun i => Ef.ofBase (Fp.ofNat (Compiled.Verifier.Sample.capacity.getD i 0))).Runs
+        ((sampleScript.drop 33).take 4)) ∧
+    ((∀ i < Sel.COUNT, markedAtPoint l [] run.point i =
+        elements Compiled.Verifier.Sample.selectors i) ∧
+      batch run.alpha Bus.LOOKUPS (Verifier.openedLookups l π run publicSum) =
+        element Compiled.Verifier.Sample.rowLookups ∧
+      element Compiled.Verifier.Sample.rowChips +
+          run.alpha ^ Chips.COUNT * element Compiled.Verifier.Sample.rowLookups =
+        Verifier.zerocheck run.rho run.point π.zerocheck l.rowLog) ∧
+    (Verifier.Authentic (π.opening 1 0) (quaternaryLeaf (π.opening 1 0).leaf 4) (π.root 1)
+        (s.levels 1) (Verifier.queryIndex s run 1 0) ∧
+      run.value 1 0 = Verifier.readFold (π.opening 1 0).leaf (Verifier.queryPoint s run 1 0).inv
+        (fun k => run.coin (WhirSchedule.FOLD_LOG + k)) ∧
+      run.value 0 0 = Verifier.readFold (fun k => Ef.ofBase ((π.auxOpening 0).leaf k) +
+        run.batch * Ef.ofBase ((π.mainOpening 0).leaf k)) (Verifier.queryPoint s run 0 0).inv
+          run.coin) ∧
+    (∀ i < s.rounds, (run.work i).c0.val % 2 ^ s.work i = 0) ∧
+    Verifier.terminal l s π run = Verifier.lastClaim s π run auxValue mainValue
 
 /-! ## Outcomes of a commitment circuit
 
@@ -670,5 +761,140 @@ structure AlgebraicClaims : Prop where
       (∀ i : Fin 4, Ef.ofBase (key4 i) = Trace.sponge T.absorbed machine4.layout.hash i) ∧
       (T.Absorbs aggregate4CommitSlice →
         CommitSpec quaternaryLeaf8 (T.memory machine4.layout) words aggregate4ChildPorts))
+
+  /-- The arithmetic of the recursive verifier in `recursion.rs` computes the values of the
+  native one in `proof.rs` and `core/whir`, for all inputs:
+  - `horner` from the last coefficient down, and `aux_value` with two products of squares,
+  - the claim of the zerocheck before every round,
+  - `eq_table`, `multilinear`, and `functional` with its kernels, which do not wrap around,
+  - one round of the sumcheck, and the fold of sixteen values in the fold chip.
+
+  With witnesses for the inverses of the nine public denominators, the last equation of the
+  zerocheck is the native one, and no denominator is zero. This is an equivalence. -/
+  recursive_arithmetic_matches_native :
+    (∀ (x : Ef) (n : Nat) (c : Nat → Ef), RecursiveVerifier.horner x n c = batch x n c) ∧
+    (∀ (aux : Nat → Ef) (eta : Ef),
+      RecursiveVerifier.auxValue aux eta = Verifier.auxValue aux eta) ∧
+    (∀ (rho point : Nat → Ef) (m : Nat → Nat → Ef) (n : Nat),
+      RecursiveVerifier.zerocheck rho point m n = Verifier.zerocheck rho point m n) ∧
+    ((∀ (point : Nat → Ef) (n i : Nat), i < 2 ^ n →
+        RecursiveVerifier.eqTable point n i = rowAtPoint point i n) ∧
+      (∀ (n : Nat) (table point : Nat → Ef),
+        RecursiveVerifier.multilinear n table point = mle point n table) ∧
+      ∀ (rowLog : Nat) (point : Nat → Ef) (eta : Ef) (coins : Nat → Ef),
+        RecursiveVerifier.functional rowLog point (RecursiveVerifier.squares eta) coins =
+          Verifier.functional rowLog point eta coins) ∧
+    (∀ (claim : Ef) (m : Nat → Ef) (r : Ef),
+      RecursiveVerifier.sumcheck claim m r = Verifier.sumcheck claim m r) ∧
+    (∀ (v : Nat → Ef) (point : Ef) (coins : Nat → Ef),
+      Chips.cosetFold v point coins = Verifier.readFold v point.inv coins) ∧
+    ∀ (l : Layout) (program words : Nat → Ef) (π : VerifierProof) (run : Run),
+      (∃ inverse : Nat → Ef,
+        (∀ i < 9, (Bus.publicTerm words i).den run.beta run.gamma * inverse i = 1) ∧
+        Verifier.rowValue l program π run (sumTo inverse 9) =
+          RecursiveVerifier.zerocheck run.rho run.point π.zerocheck l.rowLog) ↔
+      (∀ i < 9, (Bus.publicTerm words i).den run.beta run.gamma ≠ 0) ∧
+        Verifier.rowValue l program π run (Bus.publicSum run.beta run.gamma words) =
+          Verifier.zerocheck run.rho run.point π.zerocheck l.rowLog
+
+  /-- WHIR in the recursive verifier. The claims before each round and after all folds are the
+  native ones. The rows of `whir` (`RecursiveVerifier.Rows`) imply the native checks: the
+  work of each round, that no query has the lane `-1`, the authentic leaves at the index of
+  each query with their folds, and the last equation. The digit rows give the index and the
+  work, base folds the leaves of both tables, extension folds with four blocks the later
+  leaves, and equality rows the weights of the claims. The converse is not claimed: a digit
+  row refuses the lane `-1` as work, which the native verifier accepts. -/
+  recursive_whir_matches_native :
+    ∀ (l : Layout) (s : WhirSchedule) (π : VerifierProof) (run : Run),
+      (∀ x y i, RecursiveVerifier.claimBefore s π run x y i = Verifier.claimBefore s π run x y i) ∧
+      (∀ x y, RecursiveVerifier.lastClaim s π run x y = Verifier.lastClaim s π run x y) ∧
+      ∀ (description : Digest) (a : Assignment) (c : VerifierCells) (program words : Nat → Ef),
+        RecursiveVerifier.Rows l s description a c program words π run →
+        (∀ i < s.rounds, (run.work i).c0.val % 2 ^ s.work i = 0) ∧
+        (∀ i < s.rounds, ∀ j < s.queryCount i, (run.query i j).c0 ≠ -1) ∧
+        (∀ j < s.queryCount 0,
+          Verifier.Authentic (π.auxOpening j) (quaternaryLeaf16 fun k => (π.auxOpening j).leaf k)
+            π.auxRoot (s.levels 0) (Verifier.queryIndex s run 0 j) ∧
+          Verifier.Authentic (π.mainOpening j)
+            (quaternaryLeaf16 fun k => (π.mainOpening j).leaf k)
+            π.mainRoot (s.levels 0) (Verifier.queryIndex s run 0 j) ∧
+          run.value 0 j = Verifier.readFold (fun k => Ef.ofBase ((π.auxOpening j).leaf k) +
+            run.batch * Ef.ofBase ((π.mainOpening j).leaf k))
+              (Verifier.queryPoint s run 0 j).inv run.coin) ∧
+        (∀ i < s.rounds, 0 < i → ∀ j < s.queryCount i,
+          Verifier.Authentic (π.opening i j) (quaternaryLeaf (π.opening i j).leaf 4) (π.root i)
+            (s.levels i) (Verifier.queryIndex s run i j) ∧
+          run.value i j = Verifier.readFold (π.opening i j).leaf
+            (Verifier.queryPoint s run i j).inv
+              fun k => run.coin (WhirSchedule.FOLD_LOG * i + k)) ∧
+        Verifier.terminal l s π run =
+          Verifier.lastClaim s π run (Verifier.auxValue π.aux run.eta)
+            (batch run.eta Verifier.MAIN_OPENINGS π.main)
+
+  /-- The recursive verifier for the statement in its cells, in a machine whose transcript is
+  a sponge. Its values pass every check of the native verifier but two (`Verifier.Checks`
+  without `strict`): it takes the first point out of the domain without a filter, and some
+  cells need not be base elements. If they pass these two as well (`Verifier.Regular`), then
+  the native verifier accepts the proof for this statement. -/
+  recursive_verifier_sound :
+    ∀ (l : Layout) (s : WhirSchedule) (description program : Digest) (words : Nat → Fp)
+      (a : Assignment) (c : VerifierCells) (π : VerifierProof) (run : Run),
+      RecursiveVerifier.Satisfies l s description a c (fun i => Ef.ofBase (program.lane i))
+        (fun i => Ef.ofBase (words i)) π run →
+      Verifier.Checks false l s description program words π run ∧
+        (Verifier.Regular s π run → Verifier.Accepts l s description program words π)
+
+  /-- The program that proves one verification again. The leaf of a child in a batch is the
+  outer statement of its proof. In the wrapper the identifier and the hash of the public
+  values are those of the inner statement. For every inner statement with the outer public
+  words, either the inner proof passes the checks for it as above, or the eight cells of the
+  wrapper and those of this statement are a collision of `quaternaryLeaf8`. The wrapper does
+  not constrain the inner program and key to base elements, so nothing here says that such
+  a statement exists. That a program has the rows `ShrinkWrapper` is a hypothesis. -/
+  shrink_wrapper_sound :
+    (∀ s : Statement,
+      let outer := outerStatement s.digest s.words
+      let leaf := s.leaf quaternaryLeaf8
+      outer 0 = leaf.zkvm ∧ (∀ i < 4, outer (1 + i) = leaf.key.lane i) ∧
+        ∀ i : Fin 4, outer (5 + i) = leaf.hash i) ∧
+    ∀ (l : Layout) (s : WhirSchedule) (description : Digest) (a : Assignment) (c : VerifierCells)
+      (f : FoldRow) (π : VerifierProof) (run : Run) (outer : Nat → Fp),
+      RecursiveVerifier.Satisfies l s description a c (c.program a) (c.words a) π run →
+      ShrinkWrapper a c f outer →
+      (∀ i ∈ [0, 5, 6, 7, 8], c.words a i = Ef.ofBase (outer i)) ∧
+      ∀ (program : Digest) (words : Nat → Fp),
+        (∀ i < 9, outer i = outerStatement program words i) →
+        (Verifier.Checks false l s description program words π run ∧
+          (Verifier.Regular s π run → Verifier.Accepts l s description program words π)) ∨
+        IsCollision quaternaryLeaf8
+          (fun i => a (f.leaf + i), stepCells program fun k => words (1 + k))
+
+  /-- An accepted trace of either key that absorbs the chunks of the commitment and satisfies
+  the rows of every child verifier. For each child, with its statement `s` in the ports:
+  - the identifier of `s` is eligible,
+  - its proof passes the checks of the native verifier for `s`, under the key of the
+    children, and is accepted if it is `Regular`.
+
+  The nine public words are `4`, `AGGREGATE_VKEY_V1` and `aggregate_public_hash` of the leaves
+  of exactly these statements.
+
+  `ChildVerifier` is the hypothesis about child `k`: the memory of the trace satisfies the
+  rows of `verify` and `whir` at the transcript of this child, which starts at block zero or
+  at a restart. That the program of the key has these rows is not proved. That the
+  challenges are those of the sponge is no hypothesis. It follows from the trace, and so
+  does that the statement of the verifier is the one that the commitment reads. -/
+  accepted_aggregate_verifies_children :
+    ∀ (T : Trace) (words : Nat → Fp) (c : Nat → VerifierCells) (π : Nat → VerifierProof)
+      (run : Nat → Run),
+    (T.Accepted machine2.layout machine2.restarts (fun i => Fp.ofNat (programHash2.getD i 0))
+        words → T.Absorbs aggregate2CommitSlice →
+      (∀ k < aggregate2ChildPorts.length, ChildVerifier machine2.layout machine2.restarts
+        (T.memory machine2.layout) k (c k) (π k) (run k)) →
+      VerifiesChildren (T.memory machine2.layout) words aggregate2ChildPorts π run) ∧
+    (T.Accepted machine4.layout machine4.restarts (fun i => Fp.ofNat (programHash4.getD i 0))
+        words → T.Absorbs aggregate4CommitSlice →
+      (∀ k < aggregate4ChildPorts.length, ChildVerifier machine4.layout machine4.restarts
+        (T.memory machine4.layout) k (c k) (π k) (run k)) →
+      VerifiesChildren (T.memory machine4.layout) words aggregate4ChildPorts π run)
 
 end Rvm.Spec

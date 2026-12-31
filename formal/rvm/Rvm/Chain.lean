@@ -65,7 +65,7 @@ has `0 < blocks`. -/
 def quaternaryLeaf (cells : Nat → Ef) (blocks : Nat) : Digest :=
   .ofState (leafState cells (blocks - 1))
 
-private theorem quaternaryLeaf_congr {c d : Nat → Ef} {blocks : Nat} (pos : 0 < blocks)
+theorem quaternaryLeaf_congr {c d : Nat → Ef} {blocks : Nat} (pos : 0 < blocks)
     (h : ∀ k < 4 * blocks, c k = d k) : quaternaryLeaf c blocks = quaternaryLeaf d blocks := by
   have states : ∀ n, (∀ k < 4 * (n + 1), c k = d k) → leafState c n = leafState d n := by
     intro n
@@ -150,7 +150,7 @@ def chainLeaf (base : Bool) (cells : Nat → Ef) (blocks : Nat) : Digest :=
 
 /-! ## Powers -/
 
-private theorem pow_mul {R : Type} [Semiring R] (x : R) (m : Nat) : ∀ n, x ^ (m * n) = (x ^ m) ^ n
+theorem pow_mul {R : Type} [Semiring R] (x : R) (m : Nat) : ∀ n, x ^ (m * n) = (x ^ m) ^ n
   | 0 => by rw [Nat.mul_zero, Semiring.pow_zero, Semiring.pow_zero]
   | n + 1 => by rw [Nat.mul_succ, Semiring.pow_add, pow_mul x m n, Semiring.pow_succ]
 

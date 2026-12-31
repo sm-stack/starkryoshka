@@ -7,7 +7,12 @@ import Rvm.Spec.Inputs
 of the whole constraint at one arbitrary row and point, and one Poseidon2 permutation. The
 kernel evaluates the models at the same arguments. A formula that changes on one side
 only then differs there, unless the point happens to be a zero of the
-difference. This module is constructive. -/
+difference.
+
+`Compiled/Verifier` has one proof of a small machine that the native verifier accepts, with
+its challenges. The kernel evaluates the parts of `Verifier.Accepts` on it that the
+theorems at the end list. The other paths and most of the transcript are left out, because
+each permutation takes the kernel about a fifth of a second. This module is constructive. -/
 namespace Rvm
 
 /-! ## Strict evaluation
@@ -208,11 +213,20 @@ private theorem mix_base (a b c d j : Nat) :
   unfold mixBase mix
   split <;> simp only [base_add, base_mul] <;> rfl
 
+/-- The sum of the lanes in one column. -/
+private def columnSum (a b c d j : Nat) : Nat :=
+  match j with
+  | 0 => a
+  | 1 => b
+  | 2 => c
+  | _ => d
+
 private noncomputable def externalBase (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
   lanes (fun i => let b := i / 4 * 4
     mixBase (f b) (f (b + 1)) (f (b + 2)) (f (b + 3)) (i % 4)) fun m =>
-  lanes (fun i => let j := i % 4
-    m i + (m j + m (j + 4) + m (j + 8) + m (j + 12))) k
+  force (m 0 + m 4 + m 8 + m 12) fun a => force (m 1 + m 5 + m 9 + m 13) fun b =>
+  force (m 2 + m 6 + m 10 + m 14) fun c => force (m 3 + m 7 + m 11 + m 15) fun d =>
+  lanes (fun i => m i + columnSum a b c d (i % 4)) k
 
 private theorem external_computes (f : Nat → Nat) :
     Computes (α := α) (externalBase f) (external (lift f)) := by
@@ -222,23 +236,31 @@ private theorem external_computes (f : Nat → Nat) :
     unfold mixed
     dsimp only
     rw [get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega)]
-  have out : external (lift f) = lift fun i => let j := i % 4
-      m i + (m j + m (j + 4) + m (j + 8) + m (j + 12)) := funext fun i => by
-    show _ = base (m i + (m (i % 4) + m (i % 4 + 4) + m (i % 4 + 8) + m (i % 4 + 12)))
-    rw [base_add, base_add, base_add, base_add, lane _ i.isLt, lane _ (by omega), lane _ (by omega),
-      lane _ (by omega), lane _ (by omega)]
-    rfl
+  have sums : ∀ j < 4, columnSum (m 0 + m 4 + m 8 + m 12) (m 1 + m 5 + m 9 + m 13)
+      (m 2 + m 6 + m 10 + m 14) (m 3 + m 7 + m 11 + m 15) j =
+        m j + m (j + 4) + m (j + 8) + m (j + 12)
+    | 0, _ | 1, _ | 2, _ | 3, _ => rfl
+    | _ + 4, h => absurd h (by omega)
+  have out : external (lift f) = lift fun i => m i + columnSum (m 0 + m 4 + m 8 + m 12)
+      (m 1 + m 5 + m 9 + m 13) (m 2 + m 6 + m 10 + m 14) (m 3 + m 7 + m 11 + m 15) (i % 4) :=
+    funext fun i => by
+      show _ = base (m i + columnSum _ _ _ _ (i % 4))
+      rw [sums _ (Nat.mod_lt _ (by decide)), base_add, base_add, base_add, base_add, lane _ i.isLt,
+        lane _ (by omega), lane _ (by omega), lane _ (by omega), lane _ (by omega)]
+      rfl
+  simp only [force_eq]
   rw [out]
   exact lanes_computes _
 
-private noncomputable def keyBase : Nat → Nat := pick Compiled.Poseidon2.keys
+/-- Round key `m + i`. The kernel keeps the list without the first `m` keys. -/
+private noncomputable def keyBase (m : Nat) : Nat → Nat := pick (Compiled.Poseidon2.keys.drop m)
 
-private theorem key_base (i : Nat) : base (keyBase i) = key i := by
-  rw [keyBase, pick_eq]
+private theorem key_base (m i : Nat) : base (keyBase m i) = key (m + i) := by
+  rw [keyBase, pick_eq, List.getD_eq_getElem?_getD, List.getElem?_drop, ← List.getD_eq_getElem?_getD]
   rfl
 
 private noncomputable def fullBase (r : Nat) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  lanes (fun i => (f i + keyBase (if r < 4 then 16 * r + i else 86 + 16 * (r - 4) + i)) ^ 7) fun f =>
+  lanes (fun i => (f i + keyBase (if r < 4 then 16 * r else 86 + 16 * (r - 4)) i) ^ 7) fun f =>
     externalBase f k
 
 private theorem full_computes (r : Nat) (f : Nat → Nat) :
@@ -246,8 +268,8 @@ private theorem full_computes (r : Nat) (f : Nat → Nat) :
   refine (lanes_computes _).bind fun g same => ?_
   have : (fun i => (lift f i + fullKey r i) ^ 7) = lift g := same.symm ▸ funext fun i => by
     show _ = base (_ ^ 7)
-    rw [base_pow, base_add, key_base]
-    rfl
+    rw [base_pow, base_add, key_base, fullKey]
+    split <;> rfl
   rw [full, this]
   exact external_computes g
 
@@ -255,10 +277,11 @@ private def sumBase (f : Nat → Nat) : Nat → Nat
   | 0 => 0
   | n + 1 => sumBase f n + f n
 
-private def replaceBase (f : Nat → Nat) (x i : Nat) : Nat := if i = 0 then x else f i
+private noncomputable def replaceBase (f : Nat → Nat) (x i : Nat) : Nat :=
+  Nat.casesOn i x fun j => f (j + 1)
 
 private noncomputable def partialBase (j : Nat) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  force ((f 0 + keyBase (64 + j)) ^ 7 % P) fun x =>
+  force ((f 0 + keyBase 64 j) ^ 7 % P) fun x =>
     force (sumBase (replaceBase f x) 16 % P) fun sum =>
       lanes (fun i => sum + replaceBase f x i * pick Compiled.Poseidon2.diag i) k
 
@@ -266,16 +289,15 @@ private theorem partial_computes (j : Nat) (f : Nat → Nat) :
     Computes (α := α) (partialBase j f) (partialRound j (lift f)) := by
   unfold partialBase
   simp only [force_eq]
-  generalize h : replaceBase f ((f 0 + keyBase (64 + j)) ^ 7 % P) = g
+  generalize h : replaceBase f ((f 0 + keyBase 64 j) ^ 7 % P) = g
   have same : replace (lift f) ((lift f 0 + partialKey j) ^ 7) = lift g := funext fun i => by
     rw [← h]
-    show (if i = 0 then _ else _) = base (if i.val = 0 then _ else _)
-    by_cases first : i = 0
-    · rw [ite_eq_left first, ite_eq_left (show i.val = 0 from congrArg Fin.val first), base_mod, base_pow, base_add,
-        key_base]
+    match i with
+    | ⟨0, _⟩ =>
+      show _ = base (_ % P)
+      rw [base_mod, base_pow, base_add, key_base]
       rfl
-    · rw [ite_eq_right first, ite_eq_right fun e : i.val = 0 => first (Fin.ext e)]
-      rfl
+    | ⟨i + 1, hi⟩ => exact ite_eq_right fun e => absurd (congrArg Fin.val e) (Nat.succ_ne_zero i)
   have sum : ∀ n ≤ 16, base (sumBase g n) = sumTo (get (lift g)) n := by
     intro n
     induction n with
@@ -368,32 +390,48 @@ private theorem rootThen_eq (k : Digest → α) : ∀ (path : List Level) (d : D
   | _ :: path, _ => (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) _).trans
       (rootThen_eq k path _)
 
+/-- `leafState cells n`. -/
+private noncomputable def leafBase (cells : Nat → Ef) : Nat → ((Nat → Nat) → α) → α
+  | 0, k => lanes (fun i => (get (leafState cells 0) i).c0.val) k
+  | n + 1, k => leafBase cells n fun f => permuteBase f fun g =>
+      lanes (fun i => if i < 12 then ((cells (4 * (n + 1) + i / 3)).limb (i % 3)).val else g i) k
+
+private theorem leaf_computes (cells : Nat → Ef) :
+    ∀ n, Computes (α := α) (leafBase cells n) (leafState cells n)
+  | 0 => by
+    have start : ∀ i, (leafState cells 0 i).isBase := fun i => by
+      unfold leafState
+      split
+      · exact Ef.ofBase_isBase _
+      · split
+        · exact Ef.ofBase_isBase _
+        · exact ⟨rfl, rfl⟩
+    have := lanes_computes (α := α) fun i => (get (leafState cells 0) i).c0.val
+    rwa [lift_eq start] at this
+  | n + 1 => (leaf_computes cells n).bind fun f same => (permute_computes f).bind fun g out => by
+    have : leafState cells (n + 1) = lift fun i =>
+        if i < 12 then ((cells (4 * (n + 1) + i / 3)).limb (i % 3)).val else g i := funext fun i => by
+      rw [leafState, ← same, ← out]
+      show (if i.val < 12 then _ else lift g i) = base (if i.val < 12 then _ else _)
+      split
+      · rw [base, Fp.ofNat_val]
+      · rfl
+    exact this ▸ lanes_computes _
+
+/-- `k` of the digest of a leaf with `n + 1` blocks. -/
+private noncomputable def blocksThen (cells : Nat → Ef) (n : Nat) (k : Digest → α) : α :=
+  leafBase cells n fun f => digestThen f k
+
+private theorem blocksThen_eq (cells : Nat → Ef) (n : Nat) (k : Digest → α) :
+    blocksThen cells n k = k (quaternaryLeaf cells (n + 1)) := by
+  obtain ⟨f, e, same⟩ := leaf_computes (α := α) cells n
+  exact (e _).trans (digestThen_eq same k)
+
 private noncomputable def leafThen (cells : Fin 8 → Ef) (k : Digest → α) : α :=
-  permuteBase (fun i => (get (leafState (fun i => cells (Fin.ofNat 8 i)) 0) i).c0.val) fun g =>
-    digestThen (fun i =>
-      if i < 12 then ((cells (Fin.ofNat 8 (4 * (0 + 1) + i / 3))).limb (i % 3)).val else g i) k
+  blocksThen (fun i => cells (Fin.ofNat 8 i)) 1 k
 
 private theorem leafThen_eq (cells : Fin 8 → Ef) (k : Digest → α) :
-    leafThen cells k = k (quaternaryLeaf8 cells) := by
-  have start : ∀ i, (leafState (fun i => cells (Fin.ofNat 8 i)) 0 i).isBase := fun i => by
-    unfold leafState
-    split
-    · exact Ef.ofBase_isBase _
-    · split
-      · exact Ef.ofBase_isBase _
-      · exact ⟨rfl, rfl⟩
-  obtain ⟨g, e, out⟩ := permute_computes (α := α)
-    fun i => (get (leafState (fun i => cells (Fin.ofNat 8 i)) 0) i).c0.val
-  rw [lift_eq start] at out
-  unfold leafThen
-  rw [e]
-  refine digestThen_eq (s := leafState (fun i => cells (Fin.ofNat 8 i)) (0 + 1)) (funext fun i => ?_) k
-  unfold leafState
-  rw [← out]
-  show base (if i.val < 12 then _ else _) = _
-  split
-  · rw [base, Fp.ofNat_val]
-  · rfl
+    leafThen cells k = k (quaternaryLeaf8 cells) := blocksThen_eq _ 1 k
 
 private noncomputable def runThen (count : Fp) : List (Leaf × Leaf) → Digest → (Digest → α) → α
   | [], s, k => k s
@@ -424,6 +462,112 @@ private theorem strictHash_eq (leaves : List Leaf) (k : Digest → α) :
       dsimp only
       rw [runThen_eq]
       rfl
+
+/-! ### Transcripts -/
+
+/-- `Sponge.block`: four cells in the rate, and one permutation. -/
+private noncomputable def blockBase (cells : Nat → Ef) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  lanes (fun i => if i < 12 then ((cells (i / 3)).limb (i % 3)).val else f i) fun f => permuteBase f k
+
+private theorem block_computes (cells : Nat → Ef) (f : Nat → Nat) (d : Nat) :
+    Computes (α := α) (blockBase cells f) ((Sponge.mk (lift f) d).block cells).state := by
+  refine (lanes_computes _).bind fun g same => ?_
+  have : (fun i : Fin 16 => if i.val < 12 then Ef.ofBase ((cells (i / 3)).limb (i % 3))
+      else lift f i) = lift g := same.symm ▸ funext fun i => by
+    show _ = base (if i.val < 12 then _ else _)
+    split
+    · rw [base, Fp.ofNat_val]
+    · rfl
+  rw [Sponge.block, this]
+  exact permute_computes g
+
+private noncomputable def blocksBase (m : Nat → Ef) (f : Nat → Nat) :
+    Nat → ((Nat → Nat) → α) → α
+  | 0, k => k f
+  | b + 1, k => blocksBase m f b fun f => blockBase (fun i => m (4 * b + i)) f k
+
+private theorem blocks_computes (m : Nat → Ef) (f : Nat → Nat) (d : Nat) :
+    ∀ b, Computes (α := α) (blocksBase m f b) ((Sponge.mk (lift f) d).blocks m b).state
+  | 0 => ⟨f, fun _ => rfl, rfl⟩
+  | b + 1 => (blocks_computes m f d b).bind fun g same => by
+    have := block_computes (α := α) (fun i => m (4 * b + i)) g
+      ((Sponge.mk (lift f) d).blocks m b).drawn
+    rwa [same] at this
+
+/-- A step whose challenge has no filter. -/
+private inductive Plain where
+  | absorb (n : Nat) (m : Nat → Ef)
+  | session (n : Nat) (m : Nat → Ef)
+  | draw (x : Ef)
+
+private def Plain.step : Plain → Step
+  | absorb n m => .absorb n m
+  | session n m => .session n m
+  | draw x => Verifier.anyDraw x
+
+/-- Whether the sponge gives these challenges. -/
+private noncomputable def strictRuns : List Plain → (Nat → Nat) → Nat → Bool
+  | [], _, _ => true
+  | .absorb n m :: rest, f, _ => decide (0 < n) &&
+      blocksBase (fun i => if i < n then m i else 0) f ((n + 3) / 4) fun f => strictRuns rest f 0
+  | .session n m :: rest, f, _ => decide (0 < n) &&
+      blocksBase (fun i => if i < n then m i else 0) (fun i => if i < 12 then 0 else f i)
+        ((n + 3) / 4) fun f => strictRuns rest f 0
+  | .draw x :: rest, f, d =>
+    if d < 4 then decide (challenge (lift f) d = x) && strictRuns rest f (d + 1)
+    else blockBase (fun _ => 0) f fun f => decide (challenge (lift f) 0 = x) && strictRuns rest f 1
+
+private theorem absorbed {n d : Nat} (pos : 0 < n) (m : Nat → Ef) (f : Nat → Nat)
+    {next : (Nat → Nat) → Bool} (h : blocksBase (fun i => if i < n then m i else 0) f ((n + 3) / 4)
+      next = true) : ∃ g, next g = true ∧ (Sponge.mk (lift f) d).absorb n m = ⟨lift g, 0⟩ := by
+  obtain ⟨g, e, same⟩ := blocks_computes (α := Bool) (fun i => if i < n then m i else 0) f d
+    ((n + 3) / 4)
+  refine ⟨g, (e next).symm.trans h, ?_⟩
+  rw [Sponge.absorb, same]
+  obtain ⟨b, hb⟩ : ∃ b, (n + 3) / 4 = b + 1 := ⟨(n + 3) / 4 - 1, by omega⟩
+  rw [hb]
+  rfl
+
+private theorem first_draw {t : Sponge} {x : Ef} {rest : List Step} (h : t.draw.1 = x)
+    (runs : t.draw.2.Runs rest) : t.Runs (Verifier.anyDraw x :: rest) :=
+  ⟨0, fun _ h => absurd h (Nat.not_lt_zero _), trivial, h, runs⟩
+
+private theorem strict_runs : ∀ {steps : List Plain} {f : Nat → Nat} {d : Nat},
+    strictRuns steps f d = true → (Sponge.mk (lift f) d).Runs (steps.map Plain.step)
+  | [], _, _, _ => trivial
+  | .absorb n m :: rest, f, d, h => by
+    have ⟨pos, h⟩ := Bool.and_eq_true_iff.1 h
+    have ⟨g, h, e⟩ := absorbed (d := d) (of_decide_eq_true pos) m f h
+    show ((Sponge.mk (lift f) d).absorb n m).Runs _
+    exact e ▸ strict_runs h
+  | .session n m :: rest, f, d, h => by
+    have ⟨pos, h⟩ := Bool.and_eq_true_iff.1 h
+    have ⟨g, h, e⟩ := absorbed (d := 4) (of_decide_eq_true pos) m _ h
+    have start : (Sponge.mk (lift f) d).session = ⟨lift fun i => if i < 12 then 0 else f i, 4⟩ := by
+      refine congrArg (Sponge.mk · 4) (funext fun i => ?_)
+      show (if i.val < 12 then _ else get (lift f) (12 + (i.val - 12))) = base (if i.val < 12 then _ else _)
+      split
+      · rfl
+      · rw [show 12 + (i.val - 12) = i.val by omega, get_lift _ i.isLt]
+    show ((Sponge.mk (lift f) d).session.absorb n m).Runs _
+    rw [start, e]
+    exact strict_runs h
+  | .draw x :: rest, f, d, h => by
+    unfold strictRuns at h
+    by_cases more : d < 4
+    · rw [ite_eq_left more] at h
+      have ⟨value, h⟩ := Bool.and_eq_true_iff.1 h
+      have draw : (Sponge.mk (lift f) d).draw = (challenge (lift f) d, ⟨lift f, d + 1⟩) := by
+        rw [Sponge.draw, ite_eq_left more]
+      exact first_draw (by rw [draw]; exact of_decide_eq_true value) (by rw [draw]; exact strict_runs h)
+    · rw [ite_eq_right more] at h
+      obtain ⟨g, e, same⟩ := block_computes (α := Bool) (fun _ => 0) f d
+      rw [e] at h
+      have ⟨value, h⟩ := Bool.and_eq_true_iff.1 h
+      have draw : (Sponge.mk (lift f) d).draw = (challenge (lift g) 0, ⟨lift g, 1⟩) := by
+        rw [Sponge.draw, ite_eq_right more, same]
+        rfl
+      exact first_draw (by rw [draw]; exact of_decide_eq_true value) (by rw [draw]; exact strict_runs h)
 
 end
 
@@ -512,16 +656,17 @@ theorem compiled_tree_hashes_agree :
     (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_⟩ <;>
     decide +kernel
 
+private theorem strict_root {path : List Level} {d root : Digest} (h : rootThen id path d = root) :
+    merkleRoot d path = root := (rootThen_eq id path d).symm.trans h
+
 /-- A path of two levels that `Tree::verify` accepts leads from the leaf of eight cells to the
 root, and its position is the index of the leaf. -/
 theorem compiled_path_agrees :
     driftPath.length = 2 ∧
     merkleRoot (driftDigest Compiled.Drift.Tree.leaf8) driftPath =
       driftDigest Compiled.Drift.Tree.root ∧
-    pathIndex driftPath = Compiled.Drift.Tree.index := by
-  have strict (path : List Level) (d root : Digest) (h : rootThen id path d = root) :
-      merkleRoot d path = root := (rootThen_eq id path d).symm.trans h
-  exact ⟨by decide +kernel, strict _ _ _ (by decide +kernel), by decide +kernel⟩
+    pathIndex driftPath = Compiled.Drift.Tree.index :=
+  ⟨by decide +kernel, strict_root (by decide +kernel), by decide +kernel⟩
 
 /-- `aggregate_public_hash` of two and of four leaves, from bytes to bytes. The chain keys and
 the hashes of the public values have the bytes that `encode` gives to their lanes. -/
@@ -574,5 +719,126 @@ theorem compiled_constraint_agrees :
   simp only [driftConstraint, Bus.rowConstraint, Chips.evaluate, compiled_permutation_rows_agree.1,
     compiled_permutation_rows_agree.2.1, compiled_permutation_rows_agree.2.2]
   decide +kernel
+
+/-! ### The verifier
+
+`sampleProof` and `sampleRun` are a proof of a small machine that Rust accepts, and its
+challenges. -/
+
+section
+open Compiled.Verifier Verifier
+
+/-- The formulas of the native verifier at the opened values and challenges of the proof:
+both kernels, the functional, the batch of `aux`, that of `main` with `horner`, and the public
+side of the bus. -/
+theorem compiled_verifier_formulas_agree :
+    ((kernels sampleRun.point sampleRun.coin Sample.layout.rowLog).equal =
+        elements Sample.kernels 0 ∧
+      (kernels sampleRun.point sampleRun.coin Sample.layout.rowLog).shifted =
+        elements Sample.kernels 1) ∧
+    functional Sample.layout.rowLog sampleRun.point sampleRun.eta sampleRun.coin =
+      element Sample.functional ∧
+    auxValue sampleProof.aux sampleRun.eta = element Sample.auxValue ∧
+    batch sampleRun.eta MAIN_OPENINGS sampleProof.main = element Sample.mainValue ∧
+    Bus.publicSum sampleRun.beta sampleRun.gamma (fun i => Ef.ofBase (sampleWords i)) =
+      element Sample.publicSum := by
+  decide +kernel
+
+/-- `recursion::outer_statement` of the key and the statement of the proof. -/
+theorem compiled_outer_statement_agrees :
+    ∀ i < 9, outerStatement sampleProgram sampleWords i = Fp.ofNat (Sample.outer.getD i 0) := by
+  have key : registryStep sampleProgram (fun k => sampleWords (1 + k)) =
+      driftDigest (Sample.outer.drop 1) :=
+    (leafThen_eq _ id).symm.trans (by decide +kernel)
+  simp only [outerStatement, key]
+  decide +kernel
+
+/-- `quaternary::leaf` of sixteen extension elements, four blocks. The cells are the leaf that
+the first query of round one opens. -/
+theorem compiled_extension_leaf_agrees :
+    quaternaryLeaf (elements Sample.leaf) 4 = driftDigest Sample.leafDigest :=
+  (blocksThen_eq _ 3 id).symm.trans (by decide +kernel)
+
+/-- Four entries of the middle part of `Verifier.script`. -/
+private theorem middle {α : Type} {n : Nat} (a b c : List α) (x y z p q r s : α) (d e : List α)
+    (h : n = (a ++ b ++ c).length + 3) :
+    ((a ++ b ++ c ++ [x, y, z, p, q, r, s] ++ d ++ e).drop n).take 4 = [p, q, r, s] := by
+  rw [List.append_assoc, List.append_assoc, h, ← List.drop_drop, List.drop_left]
+  rfl
+
+/-- Two parts of the transcript of the proof. The first ten steps absorb the statement with
+the description of the key and both commitments, and draw `beta`, `gamma`, `alpha` and four
+coordinates of `rho`, the last one after a block of zeros. The other four are the start of
+WHIR: a new session from the capacity that the native transcript has there, two messages
+of one cell and two challenges. -/
+theorem compiled_transcript_agrees :
+    (Sponge.new emptyCapacity).Runs (sampleScript.take 10) ∧
+    (Sponge.new fun i => Ef.ofBase (Fp.ofNat (Sample.capacity.getD i 0))).Runs
+      ((sampleScript.drop 33).take 4) := by
+  have start (capacity : Nat → Nat) (steps : List Plain)
+      (h : strictRuns steps (fun i => if i < 12 then 0 else capacity (i - 12)) 4 = true) :
+      (Sponge.new fun i => Ef.ofBase (Fp.ofNat (capacity i))).Runs (steps.map Plain.step) := by
+    have := strict_runs h
+    rwa [show Poseidon2.lift (fun i => if i < 12 then 0 else capacity (i - 12)) =
+      (Sponge.new fun i => Ef.ofBase (Fp.ofNat (capacity i))).state from funext fun i => by
+        show base (if i.val < 12 then _ else _) = if i.val < 12 then _ else _
+        split <;> rfl] at this
+  have empty : emptyCapacity = fun i => Ef.ofBase (Fp.ofNat (if i = 0 then TRANSCRIPT_TAG.val else 0)) :=
+    funext fun i => by
+      unfold emptyCapacity
+      split
+      · rw [Fp.ofNat_val]
+      · rfl
+  rw [empty, sampleScript, script.eq_def, middle (h := by decide +kernel)]
+  exact ⟨start _ [.absorb 17 (headCells (driftDigest Sample.description)
+        (fun i => Ef.ofBase (sampleProgram.lane i)) fun i => Ef.ofBase (sampleWords i)),
+      .absorb 3 (commitCells sampleProof.mainRoot sampleProof.mainFirst), .draw sampleRun.beta,
+      .draw sampleRun.gamma, .absorb 3 (commitCells sampleProof.auxRoot sampleProof.auxFirst),
+      .draw sampleRun.alpha, .draw (sampleRun.rho 0), .draw (sampleRun.rho 1),
+      .draw (sampleRun.rho 2), .draw (sampleRun.rho 3)] (by decide +kernel),
+    start (fun i => Sample.capacity.getD i 0)
+      [.session 1 fun _ => auxValue sampleProof.aux sampleRun.eta,
+        .absorb 1 fun _ => batch sampleRun.eta MAIN_OPENINGS sampleProof.main,
+        .draw sampleRun.batch, .draw sampleRun.scale] (by decide +kernel)⟩
+
+/-- The zerocheck of the proof. The selectors at its point and the lookup equations at the
+opened row have the values of Rust, and with the exported value of the chips they give the
+last claim. `compiled_constraint_agrees` compares the chips. -/
+theorem compiled_zerocheck_agrees :
+    (∀ i < Sel.COUNT, markedAtPoint Sample.layout [] sampleRun.point i =
+      elements Sample.selectors i) ∧
+    batch sampleRun.alpha Bus.LOOKUPS (openedLookups Sample.layout sampleProof sampleRun
+      (element Sample.publicSum)) = element Sample.rowLookups ∧
+    element Sample.rowChips + sampleRun.alpha ^ Chips.COUNT * element Sample.rowLookups =
+      zerocheck sampleRun.rho sampleRun.point sampleProof.zerocheck Sample.layout.rowLog := by
+  decide +kernel
+
+/-- The first query of round one, on sixteen extension elements: its index and its path of
+eight levels to the root, and the fold of the leaf. The first query of round zero: the fold
+of the combination of both leaves. -/
+theorem compiled_query_agrees :
+    Authentic (sampleProof.opening 1 0) (quaternaryLeaf (sampleProof.opening 1 0).leaf 4)
+      (sampleProof.root 1) (Sample.schedule.levels 1) (queryIndex Sample.schedule sampleRun 1 0) ∧
+    sampleRun.value 1 0 = readFold (sampleProof.opening 1 0).leaf
+      (queryPoint Sample.schedule sampleRun 1 0).inv
+        (fun k => sampleRun.coin (WhirSchedule.FOLD_LOG + k)) ∧
+    sampleRun.value 0 0 = readFold (fun k => Ef.ofBase ((sampleProof.auxOpening 0).leaf k) +
+      sampleRun.batch * Ef.ofBase ((sampleProof.mainOpening 0).leaf k))
+        (queryPoint Sample.schedule sampleRun 0 0).inv sampleRun.coin := by
+  refine ⟨⟨by decide +kernel, by decide +kernel, ?_⟩, by decide +kernel, by decide +kernel⟩
+  show merkleRoot (quaternaryLeaf (elements Sample.leaf) 4) samplePath = _
+  rw [compiled_extension_leaf_agrees]
+  exact strict_root (by decide +kernel)
+
+/-- The work of both rounds, the folded claims of all rounds and the last equation of the
+opening, with every coin, message and claim of the proof. -/
+theorem compiled_terminal_agrees :
+    (∀ i < Sample.schedule.rounds, (sampleRun.work i).c0.val % 2 ^ Sample.schedule.work i = 0) ∧
+    terminal Sample.layout Sample.schedule sampleProof sampleRun =
+      lastClaim Sample.schedule sampleProof sampleRun (element Sample.auxValue)
+        (element Sample.mainValue) := by
+  decide +kernel
+
+end
 
 end Rvm

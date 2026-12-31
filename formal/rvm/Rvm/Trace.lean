@@ -13,10 +13,12 @@ seventh power and equality row (`gate_row`, `dot_row`, `digit_row`, `sbox_row`,
 `equality_row`) and of the pinned cells (`pinned`).
 
 The two rows of a fold take the point and the digest of each leaf from a Merkle chain.
-With `Accepted.chain_sound` they authenticate the leaf in the memory and fold it, for any
-number of levels (`extension_fold_row`, `base_fold_row`). `chain_sound` needs that no other
-chain starts inside of this one. `Accepted.alone` derives this for every fold of a program,
-because the chunks of the program name disjoint chains.
+With `Accepted.chain_sound` a base fold authenticates its two leaves and folds their
+combination, for any number of levels (`base_fold_row`). An extension fold authenticates
+`4 * blocks` cells and folds sixteen from the same cell on (`extension_fold_row`). These are
+the same cells only if `blocks = 4`. `chain_sound` needs that no chain starts in the
+half-open interval `(first, last]` of the permutations of this one. `Accepted.alone` derives
+this for every fold of a program, because the chunks of the program name disjoint chains.
 
 `slice_satisfies` puts all rows of the commitment together. `program_digest` says that the
 claimed program digest is the sponge hash of the absorbed chunks. That these are the chunks
@@ -1070,8 +1072,10 @@ private theorem FoldReads.folds {base : Bool} {r i blocks : Nat} {path : List Le
   exact ⟨(reads.value.symm.trans reads.fold.1).trans (Chips.cosetFold_congr values point reads.coins),
     (reads.point.symm.trans reads.fold.2).trans (congrArg (· ^ 16) point)⟩
 
-/-- The two rows of an extension fold. The Merkle chain authenticates the leaf cells at the
-index cell, for any number of blocks and levels, and the value is their fold. -/
+/-- The two rows of an extension fold. The Merkle chain authenticates `4 * blocks` cells from
+the leaf cell on, at the index cell, for any number of blocks and levels. The value is the
+fold of the sixteen cells from the same cell on, so of the authenticated ones only if
+`blocks = 4`. -/
 theorem Accepted.extension_fold_row (h : T.Accepted l restarts program words) {r : Nat}
     (low : l.programStart ≤ r) (block : l.block r = some 11) {f : FoldRow}
     (decode : decodeFoldRow (T.absorbed (r - l.programStart))

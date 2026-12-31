@@ -1,10 +1,10 @@
 # RVM proofs
 
 This package proves the field, digit, restart, memory, permutation, Merkle chain, fold,
-transcript and commitment arguments behind the two flat aggregates, `Aggregate` (two
-children) and `Aggregate4` (four), and the sum of their error budgets. It uses Lean 4.36.0
-without Lake dependencies, and its sources import nothing outside this package. Run
-`lake build` and `lake env lean Audit.lean` here.
+transcript, child verifier and commitment arguments behind the two flat aggregates,
+`Aggregate` (two children) and `Aggregate4` (four), and the sum of their error budgets. It
+uses Lean 4.36.0 without Lake dependencies, and its sources import nothing outside this
+package. Run `lake build` and `lake env lean Audit.lean` here.
 
 ## Start here: what a human has to read
 
@@ -21,7 +21,7 @@ right thing. They are in these files. The first three have no proofs:
 | [`Audit.lean`](Audit.lean) | What the build may depend on, for each module |
 
 Of the two `SecurityClaims` files only the types of the two theorems matter. The
-claims use definitions of other modules, about 1,900 lines in total, and a claim means
+claims use definitions of other modules, about 2,750 lines in total, and a claim means
 no more than these do. Read them where a claim names them:
 
 | Module | Definitions |
@@ -41,6 +41,9 @@ no more than these do. Read them where a claim names them:
 | `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 | `Transcript` | `transcriptInput`, `challenge` |
+| `Schedule` | `WhirSchedule` with its functions, `WellFormed` |
+| `Verifier` | `Sponge`, `Step`, `Sponge.Runs`, `Tape`, `VerifierProof`, `Opening`, `Run`, and the namespaces `Verifier` (up to `Checks`, `Regular` and `Accepts`) and `RecursiveVerifier` (up to `Rows` and `Satisfies`) |
+| `Children` | `Statement.digest`, `Statement.words`, `outerStatement`, `stepCells`, `childCell`, `ChildVerifier`, `VerifiesChildren`, `ShrinkWrapper` |
 
 `lake build` checks everything else. `Audit.lean` rejects a hand-written proof in
 `Rvm/Spec`, an import list there that differs from its policy, and any use of
@@ -62,10 +65,10 @@ and
 python3 -m pytest -q soundcalc/tests/test_aggregate.py
 ```
 
-The first compares `Machines`, `Production`, `Commit`, `Poseidon2Keys` and `Drift` in
-`Rvm/Compiled`, the second `Budget`. They fail if any byte differs. After an intentional
-change, set `UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun both Lean
-commands.
+The first compares `Machines`, `Production`, `Commit`, `Verifier`, `Poseidon2Keys` and
+`Drift` in `Rvm/Compiled`, the second `Budget`. They fail if any byte differs. After an
+intentional change, set `UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun
+both Lean commands.
 
 - `Compiled/Machines` reads the pinned constants `Aggregate::KEY` and
   `Aggregate4::KEY`: layout, restarts, identifier, tag and program, with the
@@ -101,6 +104,15 @@ commands.
   `quaternary::leaf` on eight cells and on sixteen base elements, of `quaternary::node`,
   and of `aggregate_public_hash` on two and on four leaves, as bytes. One opening is in a
   tree with two levels. `Tree::verify` accepts it at its index and at no other.
+- `Compiled/Verifier` has two parts.
+  - `Child` is the key of every child: `Layout::SHRINK_N20`, the schedule of
+    `Policy::AGG_SHRINK_N20`, and `Key::description`. The test checks for three programs
+    that the description does not depend on the program.
+  - `Sample` is one proof of a small machine with 256 rows, under a test policy, that the
+    native verifier accepts. The test reads its messages and challenges from the cells of
+    the recursive verifier, and checks each step against the native transcript.
+    It also has the values of `kernels`, `functional`, `aux_value`, `horner`, `public_sum` and
+    `outer_statement`, and `quaternary::leaf` of sixteen extension elements.
 - `Compiled/Budget` has the exact fractions of `soundcalc`: the frozen tail, the
   schedules of an aggregate, the bridge of a single chain, and the first proof and
   client errors of all 15 and 17 admitted profiles and of the refused ones. The
@@ -241,9 +253,9 @@ commands.
   - `gate_row`, `dot_row`, `digit_row`, `sbox_row` and `equality_row`: each such row
     satisfies on the memory the instructions in its chunk of the program hash.
   - `extension_fold_row`: if the two chunks of an extension fold decode and `Alone` holds for
-    its chain, the row does two things from the same leaf cell on (`FoldRow.Opens`). The
+    its chain, its two rows do two things from the same leaf cell on (`FoldRow.Opens`). The
     chain authenticates `4 * blocks` consecutive extension cells for the cells of the root
-    and the index, where `0 < blocks` and `blocks + path.length = f.permutations`. The value
+    and of the index, where `0 < blocks` and `blocks + path.length = f.permutations`. The value
     is `Chips.cosetFold` of sixteen cells: it folds them over the coset of the point of this
     index. Both are about the same cells if `blocks = 4`. A compression of the commitment has
     `blocks = 2`, so only the first eight of its sixteen cells are authenticated.
@@ -265,9 +277,43 @@ commands.
   overwrite sponge over the cells of the first tape, which starts again at each restart,
   and that the second tape has its challenges. By `transcriptInput_segment` the part from
   one restart to the next depends on nothing before it.
-- `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample.
+- `Schedule`: the rounds, domains, tree heights and query counts of a WHIR opening, and
+  what makes a schedule one that the recursive verifier can run.
+- `Verifier`: the native verifier of a machine proof (`Verifier.Accepts`), the rows of the
+  recursive one (`RecursiveVerifier.Satisfies`), and how they correspond.
+  - `tape_runs_sponge`: the cells of both tapes are a run of the native transcript, message
+    by message. A new session keeps the capacity and drops the rate.
+  - `horner_matches_native`, `aux_value_matches_native`, `zerocheck_matches_native`,
+    `eq_table_and_functional_matches_native`, `sumcheck_matches_native`,
+    `read_fold_matches_chip` and `whir_claims_match_native`: each formula of `recursion.rs`
+    equals the one of `proof.rs` or `core/whir`, for all inputs.
+  - `zerocheck_equation_iff`: the last equation of the zerocheck, with witnesses for the
+    inverses of the public denominators, holds exactly if no denominator is zero and the
+    native equation holds.
+  - `whir_matches_native`: the rows of `whir` imply the work, the authentic leaves and folds of
+    all queries, and the last equation.
+  - `recursive_verifier_sound`: `Satisfies` implies `Verifier.Checks false` for the same
+    statement. With `Verifier.Regular` it implies `Verifier.Accepts`. See below for the
+    two checks in `Regular`.
+- `Children`: these verifiers inside of an aggregate and of a shrink proof.
+  - `child_key_fits`: the layout and the schedule of the children are valid. A child verifier
+    has 201 transcript blocks for any proof, which is the distance of the restarts.
+  - `child_ports_are_transcript_cells`: the cells that the commitment reads as the statement
+    of a child are those of the first message of its verifier.
+  - `accepted_aggregate2_verifies_children` and `accepted_aggregate4_verifies_children`: take
+    an accepted trace with the program digest of a key, which absorbs the chunks of the
+    commitment and satisfies `ChildVerifier` for every child. Then every child is eligible
+    and has a proof that passes `Checks false` for its statement, and `Accepts` if it is
+    `Regular`. The public words are the commitment to exactly these statements. That the
+    challenges are those of a sponge follows from the trace.
+  - `shrink_wrapper_sound`: the same for the program that proves one verification again. The
+    outer statement keeps the identifier and the hash of the public values. Its key is
+    `quaternaryLeaf8` of the inner program and key. Every inner statement with this outer
+    statement passes the checks, or gives a collision.
+- `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample, and
+  parts of `Verifier` the values of the proof in `Compiled/Verifier`.
   This is a regression check. A change on one side only fails the build if it
-  changes a value at this sample, which is likely but not certain.
+  changes a value at a sample, which is likely but not certain.
 - `Rat`: exact nonnegative rationals with their order. `batch_le` is the union
   bound over `K` children: if `K` equal children fit for every cost in a set, then
   any `K` children with costs in the set fit, in every combination and order.
@@ -304,21 +350,21 @@ For an accepted trace it is `quaternaryLeaf8`.
 
 ## What is not proved
 
-- **The rest of the programs of both keys.** `Compiled/Production` has the constants
-  and the chunks of the commitment. That the digest of the key is the hash of a
-  program with these chunks, that no other chunk is a part of the commitment, and
-  that the exported cells are the ones that each child verifier reads as its
-  statement is checked by the Rust test and not in Lean.
-- **Hand-written models.** The formulas restate `core/rvm/src`. `Drift` compares
-  every chip, the selectors, the lookup argument and the whole constraint with Rust at
-  one row and two layouts, one permutation, three tree hashes, one path of two levels and
-  the native commitment of two batches. This detects drift and does not prove that the
-  formulas are equal. No sample is a batch that the native commitment refuses. `Pack` is
-  compared on the exported chunks, whose rows must be those of `Compiled/Commit`. The size
-  limits in `Layout.Valid` have no such comparison. `Trace.next` and the running sum read
-  zero after the last row, because the shifted kernel in `kernels` of
-  `core/rvm/src/proof.rs` does not wrap around. `Drift` samples a single row with its next
-  columns given, so it cannot detect another rule there.
+- **The rest of the programs of both keys.** `Compiled/Production` has the constants,
+  the chunks of the commitment and the second row of every fold. That the digest of the key
+  is the hash of a program with these chunks, that no other chunk is a part of the
+  commitment, and that the exported cells are the ones that each child verifier reads as
+  its statement is checked by the Rust test and not in Lean.
+- **Hand-written models.** The formulas restate `core/rvm/src`. `Drift` compares every
+  chip, the selectors, the lookup argument and the whole constraint with Rust at one row
+  and two layouts, one permutation, four tree hashes, one path of two levels, the native
+  commitment of two batches and parts of one accepted proof. This detects drift and does
+  not prove that the formulas are equal. No sample is a batch that the native commitment
+  refuses. `Pack` is compared on the exported chunks, whose rows must be those of
+  `Compiled/Commit`. The size limits in `Layout.Valid` have no such comparison.
+  `Trace.next` and the running sum read zero after the last row, because the shifted
+  kernel in `kernels` of `core/rvm/src/proof.rs` does not wrap around. `Drift` samples a
+  single row with its next columns given, so it cannot detect another rule there.
 - **Existence of accepted traces.** No theorem builds a trace with `Trace.Accepted`. So it
   is not mechanized that the theorems about accepted traces are not vacuous. The Rust tests
   prove and verify aggregates of two and four children, under keys of a test policy.
@@ -340,11 +386,30 @@ For an accepted trace it is `quaternaryLeaf8`.
   the summand bounds this event is not proved.
 - **The one-tree core.** Its lookup argument is a GKR reduction in place of the pair
   columns. It lies between an aggregate and the L1 verifier, and it is not modelled.
-- **The recursive verifier.** The theorems about `Trace` and `Transcript` say what each row
-  of the WHIR and sumcheck verifier of a child means, for the chunks that the trace
-  absorbs. These chunks are not exported, apart from the rows with the Merkle chains, and
-  no theorem puts the rows together to a verifier. So these theorems do not say that a
-  child proof is valid.
+- **The chunks of the child verifiers.** `ChildVerifier` is a hypothesis: the memory of the
+  trace satisfies the rows of `verify` and `whir` for each child. The theorems about `Trace`
+  say what each row means, for the chunks that the trace absorbs. That the programs of
+  `Aggregate::KEY` and `Aggregate4::KEY` have these rows is not proved. They have 2,870 and
+  5,741 program rows, of which `Compiled/Production` exports 273 and 547: those of the
+  commitment and the second row of every fold. The same holds for the program of a shrink
+  proof and `ShrinkWrapper`.
+- **Two checks that a recursive verifier does not make.** The native verifier draws a point
+  out of the domain again until it is outside of two subgroups. The recursive one takes the
+  first draw. The native one also decodes the last lane of each root, the first values of the
+  tables and the nonces as base elements, and the recursive one leaves these cells free.
+  So an aggregate gives `Checks false`, and `Accepts` only for a `Regular` proof. That the
+  opening is sound without these two checks is not proved.
+- **The converse.** An accepted proof need not satisfy the rows. A digit row refuses the lane
+  `-1`, which the native verifier takes as work. Completeness of the recursive verifier is
+  not proved. The Rust tests run it on real proofs.
+- **The model of the native verifier.** `Verifier.Accepts` is about a decoded proof. The
+  encoding as bytes, the nodes that Rust sends once for several paths and its limit of `2^32`
+  repeated draws are not modelled. `Drift` evaluates these parts of it on one real
+  proof: the formulas, 14 steps of the transcript, the zerocheck with an exported value of the
+  chips, one query with its path and fold, the fold of another, the work and the last
+  equation. The sample has two rounds, and the schedule of the children has three.
+- **What an accepted child proof means.** No theorem derives a trace of the child from
+  `Checks false` or `Accepts`. That is the soundness of the zerocheck and of WHIR.
 - **Errors of the other layers.** `Compiled/Budget` has inputs. That the WHIR
   analysis of each schedule, the frozen tail, the first proofs and the clients have
   these errors is computed by `soundcalc` and not proved here. The commitment part
@@ -360,14 +425,14 @@ For an accepted trace it is `quaternaryLeaf8`.
 `Rvm.lean` prints the axioms of every public theorem. `Audit.lean` reads the
 elaborated environment, so it also checks cached builds. It rejects
 
-- any axiom besides `propext` and `Quot.sound`, for every constant with its
-  private helpers. `Classical.choice` is also allowed in `Field`, `Digits`,
-  `Layout`, `Restart`, `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`,
-  `Chain`, `Trace`, `Transcript` and `SecurityClaims`, because the certificates of core's
-  `grobner` depend on it. `Memory` also calls `Classical.byContradiction` itself, to find the
-  supplier of a tuple and to read a selector. `Commitment`, `Circuit`, `Pack`, `Drift`,
-  `Rat`, `Soundness`, `Compiled`, `Spec` and `SecurityClaimsConstructive` are
-  constructive.
+- any axiom besides `propext` and `Quot.sound`, for every constant with its private
+  helpers. `Classical.choice` is also allowed in `Field`, `Digits`, `Layout`, `Restart`,
+  `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`, `Chain`, `Trace`,
+  `Transcript`, `Verifier`, `Children` and `SecurityClaims`, because the certificates of
+  core's `grobner` depend on it. `Memory` also calls `Classical.byContradiction` itself,
+  to find the supplier of a tuple and to read a selector. `Commitment`, `Circuit`,
+  `Pack`, `Drift`, `Rat`, `Schedule`, `Soundness`, `Compiled`, `Spec` and
+  `SecurityClaimsConstructive` are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw and interpolated strings, which its

@@ -43,5 +43,12 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
     ⟨compiled_public_sum_agrees, compiled_terms_agree.1, compiled_terms_agree.2, fun i hi =>
       ⟨compiled_lookups_agree.1 i hi, compiled_lookups_agree.2 i hi⟩⟩
   rust_lean_constraint_matches := compiled_constraint_agrees
+  child_key_and_schedule_fit :=
+    ⟨child_key_fits.1, child_schedule_rounds, child_key_fits.2⟩
+  child_ports_are_transcript_cells := child_ports_are_transcript_cells
+  rust_lean_verifier_matches :=
+    ⟨compiled_verifier_formulas_agree, compiled_outer_statement_agrees,
+      compiled_extension_leaf_agrees, compiled_transcript_agrees, compiled_zerocheck_agrees,
+      compiled_query_agrees, compiled_terminal_agrees⟩
 
 end Rvm

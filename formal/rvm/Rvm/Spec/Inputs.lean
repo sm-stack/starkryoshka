@@ -5,6 +5,8 @@ import Rvm.Compiled.Budget
 import Rvm.Compiled.Drift
 import Rvm.Compiled.Machines
 import Rvm.Compiled.Production
+import Rvm.Compiled.Verifier
+import Rvm.Children
 
 /-! The data that the claims are about, where it comes from, and what is missing.
 
@@ -12,8 +14,8 @@ Lean does not check where these values come from. Two tests outside of Lean comp
 every file in `Compiled` byte by byte with values that they compute again:
 
 - `lean_export_in_sync` in `core/rvm/src/aggregate/tests/lean_export.rs` for
-  `Machines`, `Production`, `Poseidon2Keys` and `Drift`, and for `Commit`, which only
-  the proofs use.
+  `Machines`, `Production`, `Verifier`, `Poseidon2Keys` and `Drift`, and for `Commit`,
+  which only the proofs use.
 - `test_lean_budget_in_sync` in `soundcalc/tests/test_aggregate.py` for `Budget`.
 
 ## What remains external
@@ -58,11 +60,29 @@ No claim covers the following. Each is an assumption of the security argument.
   in the error of the aggregate layer, and its connection to these claims is not proved.
   The same holds for the zerocheck and the commitment that carry the constraints to a
   verifier.
-- **Child verifiers.** The rest of the program of a key is the recursive WHIR
-  verifier of each child. `accepted_trace_sound`, `merkle_chain_sound` and
-  `transcript_tape_sound` say what each of its rows means, for the chunks that the trace
-  absorbs. Its chunks are not exported, apart from the rows in `chains`, and no claim puts
-  its rows together. So no claim says that a child has a valid proof.
+- **Child verifiers.** The rest of the program of a key is the recursive WHIR verifier of
+  each child. `accepted_aggregate_verifies_children` says that every child has a proof that
+  passes the checks of the native verifier, if the memory of the trace satisfies
+  `ChildVerifier` for every child: the rows of `verify` and `whir` in `recursion.rs`, each
+  with its meaning, on the transcript of this child. `accepted_trace_sound`,
+  `merkle_chain_sound` and `transcript_tape_sound` give the meaning of single rows, for the
+  chunks that the trace absorbs. That the program has exactly these rows is not proved. Its
+  chunks are not exported, apart from the rows in `chains`. The same holds for the program
+  of a shrink proof and `ShrinkWrapper`.
+- **Two checks of the native verifier.** A recursive verifier takes the first point out of
+  the domain, where the native one draws again until the point is outside of two subgroups.
+  It also does not constrain some transcript cells to base elements, which the native one
+  decodes as such: the last lane of each root, the first values of the tables and the
+  nonces. `Verifier.Checks false` is what it does enforce, and `Verifier.Regular` is the
+  rest. The soundness of the opening has to be argued for `Checks false`.
+- **Model of the native verifier.** `Verifier.Accepts` restates `verify` of `proof.rs` and
+  the direct opening of `core/whir` on a decoded proof. It has one whole path for each
+  query, where Rust sends each node once, and no limit of `2^32` on repeated draws. The
+  encoding of a proof as bytes is not modelled. `rust_lean_verifier_matches` compares it with one proof
+  of a small machine that Rust accepts, in part: see there.
+- **What a valid proof means.** No claim derives a trace of the child from
+  `Verifier.Accepts` or from `Checks false`. That is the soundness of the zerocheck and of
+  WHIR, whose error `soundcalc` computes.
 - **Lower layers.** The errors in `Budget` are results of `soundcalc`. Their
   derivation, and that a real child has the errors of its profile, is not proved.
 - **Fiat–Shamir and extraction.** That a false aggregate implies one of the added
@@ -100,6 +120,16 @@ abbrev aggregate4ChildPorts : List LeafPorts := Compiled.Production.Four.ports
 /-- Where the constants of the commitment are. -/
 abbrev aggregate2CommitCells : CommitCells := Compiled.Production.Two.cells
 abbrev aggregate4CommitCells : CommitCells := Compiled.Production.Four.cells
+
+/-! ## The key of every child, from `Child::key`
+
+The Rust test checks for three programs that `Key::description` does not depend on the
+program. -/
+
+/-- `Layout::SHRINK_N20`. -/
+abbrev childLayout : Layout := Compiled.Verifier.Child.layout
+/-- The schedule of `Policy::AGG_SHRINK_N20`. -/
+abbrev childSchedule : WhirSchedule := Compiled.Verifier.Child.schedule
 
 /-! ## Budget, from `soundcalc`
 
@@ -184,5 +214,68 @@ def driftConstraint (l : Layout) (restarts : List Nat) (lookups : Nat → Ef) : 
   Bus.rowConstraint driftSelectors (elements Compiled.Drift.main) (elements Compiled.Drift.next)
     (elements Compiled.Drift.Bus.program) (hashEnd l restarts driftSelectors) lookups
     (element Compiled.Drift.alpha)
+
+/-! ## The sample of `Compiled/Verifier`
+
+A proof of a small machine that the native `verify` accepts. The Rust test reads all messages
+and challenges from the tapes of the recursive verifier of this proof, and checks that the
+transcript of the native verifier gives the same challenges. -/
+
+section
+open Compiled.Verifier.Sample
+
+/-- Four lanes of the program digest and nine public words. -/
+def sampleProgram : Digest := driftDigest program
+def sampleWords (i : Nat) : Fp := Fp.ofNat (words.getD i 0)
+
+/-- The siblings of the exported path. Its nodes have four digests each. -/
+def samplePath : List Level := (List.range positions.length).map fun v =>
+  ⟨Fin.ofNat 4 (positions.getD v 0), fun i => driftDigest (nodes.drop (16 * v + 4 * i))⟩
+
+/-- The proof, with the leaves of the first query of each round in place of all others. Only
+the leaf of round one has its path. -/
+def sampleProof : VerifierProof where
+  mainRoot := (elements mainCommit 0, elements mainCommit 1)
+  mainFirst := elements mainCommit 2
+  auxRoot := (elements auxCommit 0, elements auxCommit 1)
+  auxFirst := elements auxCommit 2
+  zerocheck j i := elements zerocheck (Verifier.DEGREE * j + i)
+  main := elements main
+  aux := elements aux
+  fold k i := elements fold (2 * k + i)
+  root i := (elements root (2 * (i - 1)), elements root (2 * (i - 1) + 1))
+  answer := elements answer
+  closing := elements closing
+  nonce := elements nonce
+  auxOpening _ := ⟨fun k => Fp.ofNat (auxLeaf.getD k 0), []⟩
+  mainOpening _ := ⟨fun k => Fp.ofNat (mainLeaf.getD k 0), []⟩
+  opening _ _ := ⟨elements leaf, samplePath⟩
+
+/-- Its challenges. Round zero has four queries. -/
+def sampleRun : Run where
+  beta := elements bus 0
+  gamma := elements bus 1
+  alpha := elements bus 2
+  rho := elements rho
+  point := elements point
+  eta := element eta
+  batch := elements weights 0
+  scale := elements weights 1
+  coin := elements coin
+  ood := elements ood
+  work := elements work
+  query i j := elements query (4 * i + j)
+  value i j := elements value (4 * i + j)
+  mix := elements mix
+
+/-- The steps of its transcript. -/
+def sampleScript : List Step :=
+  Verifier.script true layout schedule
+    (Verifier.headCells (driftDigest description) (fun i => Ef.ofBase (sampleProgram.lane i))
+      fun i => Ef.ofBase (sampleWords i))
+    sampleProof sampleRun (Verifier.auxValue sampleProof.aux sampleRun.eta)
+    (batch sampleRun.eta Verifier.MAIN_OPENINGS sampleProof.main)
+
+end
 
 end Rvm
