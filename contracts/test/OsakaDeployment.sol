@@ -31,6 +31,7 @@ interface Vm {
     function lastCallGas() external view returns (Gas memory);
     function expectRevert(bytes4) external;
     function mockCall(address, bytes calldata, bytes calldata) external;
+    function store(address, bytes32, bytes32) external;
     function clearMockedCalls() external;
 }
 

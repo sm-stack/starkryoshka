@@ -26,9 +26,9 @@ cargo test --locked --release --manifest-path prover/prover-cuda/Cargo.toml \
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
 ```
 
-Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak`, `aggregate` or `all`. To reuse the built binary
-and CUBIN without compiling again, run
-`prover/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
+Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak`, `aggregate`,
+`aggregate4` or `all`. To reuse the built binary and CUBIN without compiling
+again, run `prover/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
 Use `--warm` to repeat each route in the same process, reusing its public
 bridge and shrink keys, fixed-wiring commitment, compiled plans, buffers
 and leanVM guest. The warm pass rebuilds the fixed table on the host and
@@ -67,6 +67,10 @@ host, which `POST /aggregate` reports as `client`. It then proves `aggregate
 n22`, `n20`, `n19` and `n17` and compares all four with their fixtures. Its total is `four_stage_ms`. The checks of `declined`, row sessions
 and lookups above apply to it as well. The warm pass reuses only the compiled
 row programs, since every key of an aggregate is a constant.
+
+`--route aggregate4` is the same for four children, with the same stage names. They
+are `aggregate_leanvm.n20`, `aggregate4_gkr_keccak.n20` twice and
+`aggregate_leanvm.n20` again. The references are the `aggregate4` fixtures.
 
 ### Concurrent wraps
 
@@ -234,7 +238,7 @@ registered keys.
 
 ### Aggregates
 
-`POST /aggregate` joins exactly two statements in one L1 proof. Each child has
+`POST /aggregate` joins two or four statements in one L1 proof. Each child has
 one tag. `wrap` holds a body of `POST /wrap`, and `normalized` a proof under
 `AGG_SHRINK_N20` that was made elsewhere. Both kinds can be mixed:
 
@@ -246,7 +250,7 @@ one tag. `wrap` holds a body of `POST /wrap`, and `normalized` a proof under
 ```
 
 `program` is the last program of the child's chain and `program_vkey` the key in
-its statement, which covers the programs before it. The server verifies both
+its statement, which covers the programs before it. The server verifies all
 children before it proves anything. It takes client proofs through the first
 proof, a bridge under `AGG_BRIDGE_N22` and n20 under `AGG_SHRINK_N20`, one after
 the other. It then proves the aggregate n22, n20, n19 and n17 on the same lane
@@ -259,6 +263,17 @@ ID 3 only. A normalized child can come from any chain that ends in n20 under
 a consumer has to add the shrink program of their bridges first. See
 [leaf keys](../../docs/architecture.md#flat-aggregation).
 
+A batch of four is another program with its own `chain`, and its
+[first proofs need more work](../../docs/architecture.md#four-children). The
+server proves every `wrap` child of such a batch with that work, 18 bits per round
+at n25 and 22 at n26. The leaf therefore has another `inner_vkey` and `chain_vkey`
+than in a batch of two, equal to those of `leaf_programs4`. **The server cannot
+check the work of a `normalized` child.** leanVM, ZisK and, for the wrapper alone,
+leanPCS Rate16 have enough at 16 bits, so one child serves batches of both sizes.
+gkr-keccak, SP1 and leanPCS Rate4 do not. With 16 bits they still give a valid
+proof here, but `leaf_programs4` refuses their leaf. Consumers have to approve
+every leaf key for batches of four independently with `leaf_programs4`.
+
 The reply holds the L1 statement (`zkvm_id` 4, `program_vkey` and
 `aggregate_public_hash`), `inner_vkey` and `chain` of the aggregate, `proof_hex`,
 `leaves`, `stage_ms` and `total_ms`. A leaf has the three values that
@@ -269,7 +284,7 @@ proof also has `inner_vkey`, `chain`, `schedule` and `cached_fixed`.
 | `stage_ms` of the reply | Time spent on |
 |---|---|
 | `queue` | Decoding the request and waiting for a lane |
-| `client` | Native verification of both submitted proofs, `wrap` or `normalized` |
+| `client` | Native verification of all submitted proofs, `wrap` or `normalized` |
 | `children` | Proving the `wrap` children up to n20, one after the other. About zero without any |
 | `n22`, `n20`, `n19`, `n17` | The proofs of the aggregate itself |
 
@@ -285,11 +300,14 @@ former belongs on that list.
 
 A request occupies one lane and one of the `--max-inflight` slots, whatever its
 children are. Client proofs share cached keys with `/wrap`, and each stage waits
-for device memory in the same queue. Unlike `/wrap`, this endpoint refuses
+for device memory in the same queue. The fixed wiring of a key is registered once
+for all three uses. Its bridge and shrink keys for batches of four are built on
+the first such batch. Unlike `/wrap`, this endpoint refuses
 unknown and repeated fields at every level. Its parser stops at the first of
-them, and where a third child begins. A wrong number of children, an unknown tag
-or `zkvm_id` 4 gives status 400, and a child that does not verify gives 422 with
-its index. Raise `--max-body-bytes` if two client proofs exceed 16 MiB of JSON.
+them, and where a fifth child begins. Any number of children but two or four, an
+unknown tag or `zkvm_id` 4 gives status 400, and a child that does not verify
+gives 422 with its index. Raise `--max-body-bytes` if the client proofs of a
+batch exceed 16 MiB of JSON.
 
 ### Status and errors
 
@@ -344,8 +362,8 @@ fold returns 256 rows in row-major order for the remaining eight rounds.
 
 The engine retains up to eight plans with their device instructions and
 block descriptors. A hit requires the same layout or dedicated shape and
-all original masks. For an aggregate it also requires the same start of the
-second transcript, which the row program contains as a constant. All programs bind fresh challenges and public
+all original masks. For an aggregate it also requires the same starts of all
+later transcripts, which the row program contains as constants. All programs bind fresh challenges and public
 inputs on each call, including the derived powers and batching weights of
 fixed n19. Tables stay private to the proof. The compiler tries dependency
 orders based on operand pressure, locality and original trace order. It

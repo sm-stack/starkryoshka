@@ -1,5 +1,6 @@
 //! Fresh proofs only. Fixtures are comparison inputs, never stage inputs. The
-//! one exception is `aggregate`, which starts from its two pinned children.
+//! exceptions are `aggregate` and `aggregate4`, which start from their pinned
+//! children.
 use serde_json::{Value, json};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::Fp;
@@ -7,7 +8,10 @@ use starkryoshka_leanvm_verifier::{opening, vectors};
 use starkryoshka_prover_cuda::{
     budget::Budget,
     metrics,
-    stages::{Fixed, Keys, Lane, N25_GIB, Observer, Tail, aggregate, pinned_children, reuse},
+    stages::{
+        Fixed, Keys, Lane, N25_GIB, Normalized, Observer, Tail, aggregate, aggregate4,
+        pinned_children, pinned_children4, reuse,
+    },
     threads::together,
 };
 use starkryoshka_rvm::{
@@ -26,7 +30,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|aggregate|all [--warm] [--verify-intermediate] [--concurrent 1..8]";
+const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|aggregate|aggregate4|all [--warm] [--verify-intermediate] [--concurrent 1..8]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -55,7 +59,7 @@ macro_rules! fixture {
         )))
     };
 }
-const ROUTES: [Route; 6] = [
+const ROUTES: [Route; 7] = [
     Route {
         name: "zisk",
         gib: 2,
@@ -128,7 +132,25 @@ const ROUTES: [Route; 6] = [
             fixture!("core/l1-verifier", "vmless/aggregate.bin"),
         ],
     },
+    Route {
+        name: "aggregate4",
+        gib: 0, // No first proof.
+        registry: include_str!("../../../../core/l1-verifier/fixtures/aggregate4.json"),
+        proofs: [
+            None,
+            fixture!("core/l1-verifier", "aggregate4.n22"),
+            fixture!("core/l1-verifier", "aggregate4.n20"),
+            fixture!("core/l1-verifier", "aggregate4.n19"),
+            fixture!("core/l1-verifier", "vmless/aggregate4.bin"),
+        ],
+    },
 ];
+impl Route {
+    /// Starts from normalized children, so it has four stages and not five.
+    fn joins(&self) -> bool {
+        matches!(self.name, "aggregate" | "aggregate4")
+    }
+}
 
 fn compare(name: &str, got: &[u8], expected: &[u8]) -> Result<()> {
     if got != expected {
@@ -257,7 +279,7 @@ impl<'a> Run<'a> {
     fn prove_gpu(&mut self) -> Result<()> {
         let start = self.rows.len();
         self.prove()?;
-        if matches!(self.route.name, "leanpcs" | "gkr-keccak" | "aggregate") {
+        if self.route.joins() || matches!(self.route.name, "leanpcs" | "gkr-keccak") {
             for row in &self.rows[start..] {
                 check_metrics(row["stage"].as_str().ok_or("stage")?, &row["metrics"])?;
             }
@@ -347,19 +369,26 @@ impl<'a> Run<'a> {
                     fixture!("core/l1-verifier", "gkr_keccak.key"),
                 )
             }
-            "aggregate" => self.aggregate(),
+            "aggregate" => {
+                let children = pinned_children()?;
+                self.children(&children)?;
+                let (lane, check) = (self.stream(), self.verify_intermediate);
+                aggregate(&lane, children.each_ref(), check, self).map(drop)
+            }
+            "aggregate4" => {
+                let children = pinned_children4()?;
+                self.children(&children)?;
+                let (lane, check) = (self.stream(), self.verify_intermediate);
+                aggregate4(&lane, children.each_ref(), check, self).map(drop)
+            }
             _ => Err(USAGE.into()),
         }
     }
-    fn aggregate(&mut self) -> Result<()> {
-        let children = pinned_children()?;
-        for child in &children {
+    fn children(&mut self, children: &[Normalized]) -> Result<()> {
+        for child in children {
             child.verify()?;
         }
-        self.record("children", None, None)?;
-        let (lane, [first, second]) = (self.stream(), &children);
-        aggregate(&lane, [first, second], self.verify_intermediate, self)?;
-        Ok(())
+        self.record("children", None, None)
     }
     fn leanvm(&mut self) -> Result<()> {
         let timer = phase("guest_setup");
@@ -451,7 +480,7 @@ impl Observer for Run<'_> {
             "zisk" => ["n22", "bridge n22"],
             "leanvm" | "leanpcs" | "gkr-keccak" => ["n25", "bridge n22"],
             "sp1" => ["n26", "bridge n22"],
-            "aggregate" => ["", "aggregate n22"],
+            "aggregate" | "aggregate4" => ["", "aggregate n22"],
             _ => return Err(USAGE.into()),
         };
         let warm = self.warm;
@@ -700,7 +729,7 @@ fn route_totals(rows: &[Value]) -> Vec<Value> {
                 })
                 .filter_map(|r| r["wall_ms"].as_f64())
                 .collect();
-            let (count, key, name) = if route.name == "aggregate" {
+            let (count, key, name) = if route.joins() {
                 (4, "four_stage_ms", "four")
             } else {
                 (5, "five_stage_ms", "five")
@@ -788,7 +817,18 @@ fn gkr_keccak_fixture_chain() -> Result<()> {
 #[test]
 #[ignore = "regenerates the four proofs of the aggregate on CPU, run in release"]
 fn aggregate_fixture_chain() -> Result<()> {
-    let rows = fixture_chain("aggregate")?;
+    joined_fixture_chain("aggregate")
+}
+
+#[test]
+#[ignore = "regenerates the four proofs of the aggregate of four on CPU, run in release"]
+fn aggregate4_fixture_chain() -> Result<()> {
+    joined_fixture_chain("aggregate4")
+}
+
+#[cfg(test)]
+fn joined_fixture_chain(name: &str) -> Result<()> {
+    let rows = fixture_chain(name)?;
     let stages: Vec<_> = rows.iter().map(|r| (&r["stage"], &r["parity"])).collect();
     let pass = ["aggregate n22", "n20", "n19", "n17"].map(|stage| (json!(stage), json!("PASS")));
     let children = (json!("children"), json!("-"));
@@ -866,60 +906,73 @@ fn binary_cold_and_warm_totals_include_n25() {
 /// those of a full chain.
 #[test]
 fn aggregate_totals_have_four_stages() {
-    let mut rows = Vec::new();
-    for pass in ["cold", "warm"] {
-        for (stage, wall) in [
-            ("children", 100),
-            ("aggregate n22", 5),
-            ("n20", 1),
-            ("n19", 1),
-            ("n17", 1),
-        ] {
-            let metrics = json!({"declined":0,"row_sessions":[{"live_slots":80}]});
-            rows.push(
-                json!({"route":"aggregate","pass":pass,"stage":stage,"wall_ms":wall,
-                "metrics":metrics}),
-            );
+    for route in ["aggregate", "aggregate4"] {
+        let mut rows = Vec::new();
+        for pass in ["cold", "warm"] {
+            for (stage, wall) in [
+                ("children", 100),
+                ("aggregate n22", 5),
+                ("n20", 1),
+                ("n19", 1),
+                ("n17", 1),
+            ] {
+                let metrics = json!({"declined":0,"row_sessions":[{"live_slots":80}]});
+                rows.push(
+                    json!({"route":route,"pass":pass,"stage":stage,"wall_ms":wall,
+                    "metrics":metrics}),
+                );
+            }
         }
+        let totals = route_totals(&rows);
+        assert_eq!(totals.len(), 2);
+        for total in &totals {
+            assert_eq!(total["route"], route);
+            assert_eq!(
+                (&total["four_stage_ms"], &total["common_tail_ms"]),
+                (&json!(8.0), &json!(3.0))
+            );
+            assert_eq!(
+                (&total["max_live_slots"], &total["declined"]),
+                (&json!(80), &json!(0))
+            );
+            assert!(total["five_stage_ms"].is_null());
+        }
+        // An unfinished pass has no total.
+        assert_eq!(route_totals(&rows[..9]).len(), 1);
     }
-    let totals = route_totals(&rows);
-    assert_eq!(totals.len(), 2);
-    for total in &totals {
-        assert_eq!(
-            (&total["four_stage_ms"], &total["common_tail_ms"]),
-            (&json!(8.0), &json!(3.0))
-        );
-        assert_eq!(
-            (&total["max_live_slots"], &total["declined"]),
-            (&json!(80), &json!(0))
-        );
-        assert!(total["five_stage_ms"].is_null());
-    }
-    // An unfinished pass has no total.
-    assert_eq!(route_totals(&rows[..9]).len(), 1);
 }
 
 /// The outer statement is compared with the registration of the aggregate.
 #[test]
-fn aggregate_route_starts_from_the_pinned_children() -> Result<()> {
-    use starkryoshka_rvm::aggregate::aggregate_l1_statement;
-    let route = ROUTES.iter().find(|r| r.name == "aggregate").ok_or(USAGE)?;
-    assert!(route.proofs[0].is_none() && route.proofs[1..].iter().all(Option::is_some));
-    let leaves = pinned_children()?.each_ref().map(|child| child.leaf());
-    let mut rows = Vec::new();
-    let mut run = Run {
-        route,
-        pass: "cold",
-        warm: &Warm::default(),
-        verify_intermediate: false,
-        rows: &mut rows,
-        start: Instant::now(),
-        lane: 0,
-        budget: None,
-    };
-    run.outer(aggregate_l1_statement(&leaves)?)?;
-    let swapped = aggregate_l1_statement(&[leaves[1], leaves[0]])?;
-    assert!(run.outer(swapped).is_err());
+fn aggregate_routes_start_from_the_pinned_children() -> Result<()> {
+    use starkryoshka_rvm::aggregate::{Aggregate4, aggregate_l1_statement};
+    fn outer(name: &str, statement: PublicInputs) -> Result<()> {
+        let route = ROUTES.iter().find(|r| r.name == name).ok_or(USAGE)?;
+        assert!(route.joins() && route.proofs[0].is_none());
+        assert!(route.proofs[1..].iter().all(Option::is_some));
+        let mut run = Run {
+            route,
+            pass: "cold",
+            warm: &Warm::default(),
+            verify_intermediate: false,
+            rows: &mut Vec::new(),
+            start: Instant::now(),
+            lane: 0,
+            budget: None,
+        };
+        run.outer(statement)
+    }
+    let [a, b] = pinned_children()?.each_ref().map(Normalized::leaf);
+    let two = aggregate_l1_statement(&[a, b])?;
+    outer("aggregate", two)?;
+    assert!(outer("aggregate", aggregate_l1_statement(&[b, a])?).is_err());
+
+    let [a, b, c, d] = pinned_children4()?.each_ref().map(Normalized::leaf);
+    let four = Aggregate4::l1_statement(&[a, b, c, d])?;
+    outer("aggregate4", four)?;
+    assert!(outer("aggregate4", Aggregate4::l1_statement(&[b, a, c, d])?).is_err());
+    // Neither route takes the statement of the other.
+    assert!(outer("aggregate", four).is_err() && outer("aggregate4", two).is_err());
     Ok(())
 }
 
@@ -945,11 +998,17 @@ fn options_keep_existing_flags_and_bound_concurrency() {
         options(true, false, 2)
     );
     assert!(parse("--route all --warm --concurrent 8").is_some());
-    let aggregate = parse("--route aggregate --warm --verify-intermediate").unwrap();
-    assert!(aggregate.route == "aggregate" && aggregate.warm && aggregate.verify_intermediate);
+    for route in ["aggregate", "aggregate4"] {
+        let options = parse(&format!("--route {route} --warm --verify-intermediate")).unwrap();
+        assert!(options.route == route && options.warm && options.verify_intermediate);
+    }
+    // The usage names every route.
+    let named = USAGE.split([' ', '|']).collect::<Vec<_>>();
+    assert!(ROUTES.iter().all(|route| named.contains(&route.name)));
     for bad in [
         "--route",
         "--route none",
+        "--route aggregate2",
         "--warm --route zisk",
         "--route zisk --concurrent",
         "--route zisk --concurrent 0",

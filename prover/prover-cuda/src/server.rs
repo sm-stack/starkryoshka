@@ -3,8 +3,9 @@
 use crate::{
     threads::together,
     wrap::{
-        AggregateChild, AggregateRequest, AggregateResponse, AggregatedLeaf, NormalizedProof,
-        WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapSchedule, WrapService,
+        AggregateChild, AggregateChildren, AggregateRequest, AggregateResponse, AggregatedLeaf,
+        NormalizedProof, WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapSchedule,
+        WrapService,
     },
 };
 use serde::{
@@ -13,7 +14,6 @@ use serde::{
 };
 use serde_json::{Map, Value, json, value::RawValue};
 use starkryoshka_adapter_common::ZkVmId;
-use starkryoshka_rvm::aggregate::ARITY;
 use std::{
     collections::BTreeMap,
     fmt::{self, Write},
@@ -39,8 +39,8 @@ pub const MAX_INFLIGHT: usize = 256;
 pub trait Backend: Sync {
     /// Serve `POST /wrap`: one client proof to one L1 proof.
     fn wrap(&self, request: &WrapRequest) -> Result<WrapResponse, WrapError>;
-    /// Serve `POST /aggregate`: join both children, in this order, in one L1
-    /// proof. A backend must verify both before it proves anything and return
+    /// Serve `POST /aggregate`: join two or four children, in this order, in one
+    /// L1 proof. A backend must verify all before it proves anything and return
     /// [`WrapError::Invalid`] with the index of the one that it rejects.
     ///
     /// The default is for backends that only wrap. It rejects every request.
@@ -322,37 +322,45 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for Strict<'_, V> {
     }
 }
 
-/// The unparsed children of an aggregate. Reading stops where a third begins,
-/// so a long list costs no memory.
-struct Children<'a>([&'a RawValue; ARITY]);
+/// The unparsed children of an aggregate, as slices of the request body. The
+/// server has read that body as a whole, up to `max_body_bytes`. Parsing stops
+/// where a fifth child begins, without deserializing or allocating it.
+struct Children<'a>(AggregateChildren<&'a RawValue>);
 impl<'de: 'a, 'a> Deserialize<'de> for Children<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct List;
         impl<'de> Visitor<'de> for List {
             type Value = Children<'de>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "a list of {ARITY} children")
+                f.write_str("a list of 2 or 4 children")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
-                let mut next = |i: usize| match list.next_element()? {
-                    Some(child) => Ok(child),
-                    None => Err(A::Error::custom(format_args!(
-                        "expected {ARITY} children, got {i}"
-                    ))),
-                };
-                let children = [next(0)?, next(1)?];
-                list.next_element::<Excess>()?;
-                Ok(Children(children))
+                let mut children = Vec::with_capacity(4);
+                while children.len() < 4 {
+                    let Some(child) = list.next_element()? else {
+                        break;
+                    };
+                    children.push(child);
+                }
+                Ok(Children(match children[..] {
+                    [a, b] => [a, b].into(),
+                    [a, b, c, d] => {
+                        list.next_element::<Excess>()?;
+                        [a, b, c, d].into()
+                    }
+                    _ => return Err(count(children.len())),
+                }))
             }
         }
         /// Fails before it reads any of its element.
         struct Excess;
         impl<'de> Deserialize<'de> for Excess {
             fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
-                Err(D::Error::custom(format_args!(
-                    "expected {ARITY} children, got more"
-                )))
+                Err(count("more"))
             }
+        }
+        fn count<E: Error>(got: impl fmt::Display) -> E {
+            E::custom(format_args!("expected 2 or 4 children, got {got}"))
         }
         deserializer.deserialize_seq(List)
     }
@@ -389,19 +397,17 @@ fn wrap_request(fields: &Fields<&RawValue>) -> Result<WrapRequest, String> {
     })
 }
 
-/// Two children, each `{"wrap": ...}` with the body of `/wrap` or
+/// Two or four children, each `{"wrap": ...}` with the body of `/wrap` or
 /// `{"normalized": ...}`. Unlike `/wrap`, this refuses unknown and repeated
 /// fields at every level.
 fn parse_aggregate(body: &[u8]) -> Result<AggregateRequest, String> {
     let mut fields = Fields::<Children>::strict(body, &["children"])?;
     let children = fields.0.remove("children");
-    let Children([first, second]) = children.ok_or_else(|| missing("children"))?;
-    let child = |i: usize, raw: &RawValue| {
+    let Children(children) = children.ok_or_else(|| missing("children"))?;
+    let children = children.try_map(|i, raw| {
         parse_child(raw.get().as_bytes()).map_err(|e| format!("child {i}: {e}"))
-    };
-    Ok(AggregateRequest {
-        children: [child(0, first)?, child(1, second)?],
-    })
+    })?;
+    Ok(AggregateRequest { children })
 }
 
 fn parse_child(body: &[u8]) -> Result<AggregateChild, String> {
@@ -551,7 +557,8 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Acts on the first public word instead of proving. For an aggregate this
-    /// is the word of its first child to wrap.
+    /// is the first word other than zero of its children to wrap, and an error
+    /// has the index of that child.
     #[derive(Default)]
     struct Stub {
         released: Mutex<bool>,
@@ -575,13 +582,16 @@ mod tests {
     }
     impl Backend for Arc<Stub> {
         fn aggregate(&self, request: &AggregateRequest) -> Result<AggregateResponse, WrapError> {
-            let word = request.children.iter().find_map(|child| match child {
-                AggregateChild::Wrap(wrap) => Some(wrap.public[0]),
-                AggregateChild::Normalized(_) => None,
-            });
-            self.act(word.unwrap_or(0))?;
+            for (i, child) in request.children.as_slice().iter().enumerate() {
+                if let AggregateChild::Wrap(wrap) = child {
+                    self.act(wrap.public[0]).map_err(|e| match e {
+                        WrapError::Invalid(e) => WrapError::Invalid(format!("child {i}: {e}")),
+                        internal => internal,
+                    })?;
+                }
+            }
             let mut proof = Vec::new();
-            let leaves = request.children.each_ref().map(|child| {
+            let leaves = request.children.as_slice().iter().map(|child| {
                 let (bytes, zkvm_id, chain_vkey, wrapped) = match child {
                     AggregateChild::Wrap(wrap) => {
                         let wrapped = WrappedLeaf {
@@ -607,6 +617,7 @@ mod tests {
                     stage_ms: vec![("client", 0.5)],
                 }
             });
+            let leaves = leaves.collect();
             Ok(AggregateResponse {
                 zkvm_id: ZkVmId::Aggregate,
                 program_vkey: [1; 32],
@@ -800,7 +811,7 @@ mod tests {
         assert_eq!(post_to(address, "/aggregate", &" ".repeat(1 << 20)).0, 413);
         let failing = |word| aggregate(json!([normalized_child(), raw_child(word)]));
         assert_eq!(failing(1).0, 422);
-        assert_eq!(failing(1).2, json!({"error": "rejected"}));
+        assert_eq!(failing(1).2, json!({"error": "child 1: rejected"}));
         assert_eq!(failing(2).0, 500);
         let (_, _, health) = get(address, "GET /health");
         assert_eq!(
@@ -821,16 +832,120 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_of_four_over_a_socket() {
+        let (address, _) = start(4000, 2);
+        let post = |body: &str| post_to(address, "/aggregate", body);
+        let aggregate = |children: &[Value]| post(&json!({ "children": children }).to_string());
+        // Children that differ in every field that the reply repeats.
+        let digest = |byte: &str| format!("0x{}", byte.repeat(32));
+        let wrap = |proof: &str, schedule: &str| {
+            let mut child = raw_child(0);
+            child["wrap"]["proof_hex"] = json!(proof);
+            child["wrap"]["schedule"] = json!(schedule);
+            child
+        };
+        let normalized = |proof: &str, zkvm_id: u8, key: &str| {
+            let mut child = normalized_child();
+            child["normalized"]["proof_hex"] = json!(proof);
+            child["normalized"]["zkvm_id"] = json!(zkvm_id);
+            child["normalized"]["program_vkey"] = json!(digest(key));
+            child
+        };
+        let children = [
+            wrap("0xa0", "n25"),
+            normalized("0xa1", 0, "21"),
+            normalized("0xa2", 1, "22"),
+            wrap("0xa3", "n26"),
+        ];
+        let wrapped = |schedule| {
+            json!({"zkvm_id": 3, "chain_vkey": digest("09"),
+                "public_values_hash": digest("05"), "program": digest("08"),
+                "stage_ms": {"client": 0.5}, "inner_vkey": digest("06"),
+                "chain": [digest("07"), digest("08")], "schedule": schedule, "cached_fixed": false})
+        };
+        let leaf = |zkvm_id, key| {
+            json!({"zkvm_id": zkvm_id, "chain_vkey": digest(key),
+                "public_values_hash": digest("05"), "program": digest("08"),
+                "stage_ms": {"client": 0.5}})
+        };
+        let leaves = [wrapped("n25"), leaf(0, "21"), leaf(1, "22"), wrapped("n26")];
+        let proofs = ["a0", "a1", "a2", "a3"];
+        let orders = [
+            [0, 1, 2, 3],
+            [3, 2, 1, 0],
+            [1, 0, 3, 2],
+            [2, 3, 0, 1],
+            [0, 0, 0, 0],
+            [1, 1, 2, 2],
+        ];
+        for order in orders {
+            let (status, _, reply) = aggregate(&order.map(|i| children[i].clone()));
+            let expected = json!({"zkvm_id": 4, "program_vkey": digest("01"),
+                "inner_vkey": digest("02"), "chain": [digest("03"), digest("04")],
+                "aggregate_public_hash": digest("0a"),
+                "proof_hex": format!("0x{}", order.map(|i| proofs[i]).concat()),
+                "leaves": order.map(|i| &leaves[i]),
+                "stage_ms": {"children": 1.5, "n17": 0.5}, "total_ms": 2.5});
+            assert_eq!((status, reply), (200, expected), "{order:?}");
+        }
+
+        // Every other number is refused by the parser, which has to stop where
+        // a fifth child starts. The body behind that point is not JSON.
+        for (count, got) in [(0, "0"), (1, "1"), (3, "3"), (5, "more"), (6, "more")] {
+            let error = json!({"error": format!("expected 2 or 4 children, got {got}")});
+            let (status, _, reply) = aggregate(&vec![normalized("0x", 3, "21"); count]);
+            assert_eq!((status, reply), (400, error), "{count}");
+        }
+        let list = children.each_ref().map(Value::to_string).join(",");
+        for fifth in ["!", "{\"wrap\":", "\"", "[[[["] {
+            let (status, _, reply) = post(&format!("{{\"children\":[{list},{fifth}"));
+            let error = json!({"error": "expected 2 or 4 children, got more"});
+            assert_eq!((status, reply), (400, error), "{fifth}");
+        }
+
+        // Unknown and repeated fields, and a rejection, name the child.
+        for i in 0..4 {
+            let with = |child: Value| {
+                let mut children = children.clone();
+                children[i] = child;
+                aggregate(&children)
+            };
+            let error = |e: &str| json!({"error": format!("child {i}: {e}")});
+            let mut unknown = normalized_child();
+            unknown["normalized"]["work"] = json!(18);
+            let (status, _, reply) = with(unknown);
+            assert_eq!((status, reply), (400, error("unknown field \"work\"")));
+            let (status, _, reply) = with(json!({"client": {}}));
+            assert_eq!((status, reply), (400, error("unknown field \"client\"")));
+
+            let inner = normalized_child()["normalized"].to_string();
+            let twice = format!("{{\"normalized\":{{\"zkvm_id\":3,{}}}", &inner[1..]);
+            let mut list = children.each_ref().map(Value::to_string);
+            list[i] = twice;
+            let (status, _, reply) = post(&format!("{{\"children\":[{}]}}", list.join(",")));
+            assert_eq!((status, reply), (400, error("duplicate field \"zkvm_id\"")));
+
+            let (status, _, reply) = with(raw_child(1));
+            assert_eq!((status, reply), (422, error("rejected")));
+        }
+        assert_eq!(aggregate(&[0, 0, 0, 2].map(raw_child)).0, 500);
+        let (status, _, health) = get(address, "GET /health");
+        assert_eq!((status, &health["completed"]), (200, &json!(orders.len())));
+    }
+
+    #[test]
     fn aggregate_fields_are_strict() {
         let parse = |body: &Value| parse_aggregate(body.to_string().as_bytes());
         let error = |body: &Value| parse(body).map(drop).unwrap_err();
         let pair = |child: Value| json!({"children": [raw_child(7), child]});
 
         let request = parse(&pair(normalized_child())).unwrap();
-        let [
-            AggregateChild::Wrap(wrap),
-            AggregateChild::Normalized(child),
-        ] = &request.children
+        let AggregateChildren::Two(
+            [
+                AggregateChild::Wrap(wrap),
+                AggregateChild::Normalized(child),
+            ],
+        ) = &request.children
         else {
             panic!("kinds")
         };
@@ -845,9 +960,15 @@ mod tests {
         assert_eq!((child.program, child.program_vkey), ([8; 32], [11; 32]));
         assert_eq!(child.public_values_hash, [5; 32]);
 
-        for (count, got) in [(0, "0"), (1, "1"), (3, "more"), (4, "more")] {
+        for (count, got) in [(0, "0"), (1, "1"), (3, "3"), (5, "more"), (8, "more")] {
             let children = json!({"children": vec![normalized_child(); count]});
-            assert_eq!(error(&children), format!("expected 2 children, got {got}"));
+            let expected = format!("expected 2 or 4 children, got {got}");
+            assert_eq!(error(&children), expected);
+        }
+        for count in [2, 4] {
+            let children = json!({"children": vec![normalized_child(); count]});
+            let request = parse(&children).unwrap();
+            assert_eq!(request.children.as_slice().len(), count);
         }
         for bad in [
             json!({}),
@@ -858,7 +979,7 @@ mod tests {
         }
         assert_eq!(
             error(&json!({"children": {}})),
-            "invalid type: map, expected a list of 2 children"
+            "invalid type: map, expected a list of 2 or 4 children"
         );
         let mut extra = pair(raw_child(7));
         extra["arity"] = json!(2);
@@ -887,7 +1008,7 @@ mod tests {
         let mut large = raw_child(7);
         large["wrap"]["schedule"] = json!("n26");
         let request = parse(&json!({"children": [large, normalized_child()]})).unwrap();
-        let AggregateChild::Wrap(wrap) = &request.children[0] else {
+        let AggregateChild::Wrap(wrap) = &request.children.as_slice()[0] else {
             panic!("kind")
         };
         assert_eq!(wrap.schedule, Some(WrapSchedule::N26));
@@ -1034,23 +1155,34 @@ mod tests {
         assert_eq!(error(&pair(&child)), "child 1: duplicate field \"public\"");
     }
 
-    /// What follows the start of a third child is not even JSON, so only a
+    /// What follows the start of a fifth child is not even JSON, so only a
     /// parser that stops there reports the count.
     #[test]
-    fn a_third_child_stops_the_parser() {
+    fn a_fifth_child_stops_the_parser() {
         let error = |body: &str| parse_aggregate(body.as_bytes()).map(drop).unwrap_err();
-        let more = "expected 2 children, got more";
-        for third in ["0", "!", "{\"wrap\":", "\"", "[[[["] {
-            assert_eq!(error(&format!("{{\"children\":[0,0,{third}")), more);
+        let more = "expected 2 or 4 children, got more";
+        for fifth in ["0", "!", "{\"wrap\":", "\"", "[[[["] {
+            assert_eq!(error(&format!("{{\"children\":[0,0,0,0,{fifth}")), more);
         }
         let long = format!("{{\"children\":[{}!", "0,".repeat(1 << 20));
         assert_eq!(error(&long), more);
-        // Two children need a complete document around them.
-        for end in ["", "]", ",]}", "]}!", "]}{}"] {
-            let error = error(&format!("{{\"children\":[0,0{end}"));
-            assert!(error.starts_with("invalid JSON: "), "{end}: {error}");
+        // A list of any smaller number has to be complete. So has the document.
+        for list in ["0,0", "0,0,0", "0,0,0,0"] {
+            for end in ["", ",", ",!", ",]}"] {
+                let error = error(&format!("{{\"children\":[{list}{end}"));
+                let stopped = list.len() == 7 && end == ",!";
+                assert_eq!(error == more, stopped, "{list}{end}: {error}");
+                assert!(stopped || error.starts_with("invalid JSON: "), "{error}");
+            }
         }
-        assert!(error("{\"children\":[0,0]} ").starts_with("child 0: invalid type"));
+        for list in ["0,0", "0,0,0,0"] {
+            for end in ["]", "]}!", "]}{}"] {
+                let error = error(&format!("{{\"children\":[{list}{end}"));
+                assert!(error.starts_with("invalid JSON: "), "{list}{end}: {error}");
+            }
+            let complete = format!("{{\"children\":[{list}]}} ");
+            assert!(error(&complete).starts_with("child 0: invalid type"));
+        }
     }
 
     /// A backend from before `/aggregate` still compiles, and refuses it.

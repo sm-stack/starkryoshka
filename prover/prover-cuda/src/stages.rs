@@ -1,13 +1,13 @@
 //! The proof stages shared by `cuda-prove` and the wrap service: registered
 //! wiring for the first proof, then bridge n22, n20, n19 and n17. An aggregate
-//! joins two chains that stop at n20 and replaces their last stages.
+//! joins two or four chains that stop at n20 and replaces their last stages.
 use crate::{Result, budget::Budget, lane};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::Fp;
 use starkryoshka_l1_verifier::vmless;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy, RvmError,
-    aggregate::{self as agg, Aggregate, AggregateLeaf, aggregate_l1_statement},
+    aggregate::{self as agg, Aggregate, Aggregate4, AggregateLeaf, aggregate_l1_statement},
     air::Air,
     layout::Layout,
     proof::late,
@@ -102,7 +102,7 @@ pub struct Keys {
 enum Chain {
     /// Its own L1 proof.
     Single,
-    /// A child of an aggregate.
+    /// A child of an aggregate of either size.
     Leaf,
 }
 impl Chain {
@@ -123,7 +123,8 @@ pub struct Normalized {
     pub proof: Vec<u8>,
 }
 impl Normalized {
-    /// Run the native verifier. [`aggregate`] expects this of its children.
+    /// Run the native verifier. [`aggregate`] and [`aggregate4`] expect this of
+    /// their children.
     pub fn verify(&self) -> std::result::Result<(), RvmError> {
         rvm::verify(&agg::Child::key(self.program), self.public, &self.proof)
     }
@@ -143,11 +144,31 @@ impl Normalized {
 /// The children of the checked-in aggregate, of two different systems. They
 /// are the stage inputs of `cuda-prove --route aggregate` and of the tests.
 pub fn pinned_children() -> Result<[Normalized; agg::ARITY]> {
-    let info: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../core/l1-verifier/fixtures/aggregate.json"
-    ))?;
-    let child = |i: usize, proof: &[u8]| -> Option<Normalized> {
-        let leaf = &info["leaves"][i];
+    pinned(
+        include_str!("../../../core/l1-verifier/fixtures/aggregate.json"),
+        [
+            include_bytes!("../../../core/l1-verifier/fixtures/aggregate_leanvm.n20"),
+            include_bytes!("../../../core/l1-verifier/fixtures/aggregate_gkr_keccak.n20"),
+        ],
+    )
+}
+
+/// The children of the checked-in aggregate of four, for `--route aggregate4`.
+/// The leanVM child is the one of [`pinned_children`]. The gkr-keccak child has
+/// another first proof with the work that [`Aggregate4::admits`] requires.
+pub fn pinned_children4() -> Result<[Normalized; Aggregate4::ARITY]> {
+    let leanvm = include_bytes!("../../../core/l1-verifier/fixtures/aggregate_leanvm.n20");
+    let gkr = include_bytes!("../../../core/l1-verifier/fixtures/aggregate4_gkr_keccak.n20");
+    pinned(
+        include_str!("../../../core/l1-verifier/fixtures/aggregate4.json"),
+        [leanvm, gkr, gkr, leanvm],
+    )
+}
+
+/// The leaves of a checked-in aggregate with their proofs, in this order.
+fn pinned<const K: usize>(info: &str, proofs: [&[u8]; K]) -> Result<[Normalized; K]> {
+    let info: serde_json::Value = serde_json::from_str(info)?;
+    let child = |(leaf, proof): (&serde_json::Value, &[u8])| -> Option<Normalized> {
         let bytes = |v: &serde_json::Value| -> Option<[u8; 32]> {
             crate::server::unhex(v.as_str()?)?.try_into().ok()
         };
@@ -163,12 +184,10 @@ pub fn pinned_children() -> Result<[Normalized; agg::ARITY]> {
             proof: proof.to_vec(),
         })
     };
-    let leanvm = include_bytes!("../../../core/l1-verifier/fixtures/aggregate_leanvm.n20");
-    let gkr = include_bytes!("../../../core/l1-verifier/fixtures/aggregate_gkr_keccak.n20");
-    let children = child(0, leanvm)
-        .zip(child(1, gkr))
-        .ok_or("aggregate.json")?;
-    Ok(children.into())
+    let leaves = info["leaves"].as_array().filter(|l| l.len() == K);
+    let children = leaves.and_then(|l| l.iter().zip(proofs).map(child).collect::<Option<Vec<_>>>());
+    let children = children.and_then(|c| c.try_into().ok());
+    children.ok_or_else(|| "leaves of the checked-in aggregate".into())
 }
 
 /// Receives each proof as soon as it exists. An error stops the wrap.
@@ -205,8 +224,10 @@ impl Tail<'_> {
         Ok((outer, keys, proof))
     }
 
-    /// Compress a first proof to a child for [`aggregate`]. The caller must
-    /// verify the final proof before releasing it.
+    /// Compress a first proof to a child for [`aggregate`] or [`aggregate4`].
+    /// Most children of the latter need [`late::MoreWork`] in `air`, see
+    /// [`Aggregate4::admits`]. The caller must verify the final proof before
+    /// releasing it.
     pub fn normalize(
         &self,
         air: &(impl late::Air + Sync),
@@ -324,11 +345,46 @@ pub fn aggregate(
     verify_intermediate: bool,
     observer: &mut impl Observer,
 ) -> Result<(PublicInputs, Vec<u8>)> {
+    let expected = aggregate_l1_statement(&children.map(Normalized::leaf))?;
+    let compile = || agg::aggregate(children.map(Normalized::child));
+    let keys = (Aggregate::KEY, Aggregate::SHRINK_PROGRAM);
+    join(lane, keys, compile, expected, verify_intermediate, observer)
+}
+
+/// [`aggregate`] for four children.
+///
+/// This proves the relation and no more. A child whose first proof
+/// [`Aggregate4::admits`] refuses is joined as well, and can leave the batch below
+/// 129 bits. Nothing in a [`Normalized`] shows that work. Callers that make the
+/// first proofs have to ensure it, and consumers accept only leaf keys from
+/// [`agg::leaf_programs4`].
+pub fn aggregate4(
+    lane: &Lane<'_>,
+    children: [&Normalized; Aggregate4::ARITY],
+    verify_intermediate: bool,
+    observer: &mut impl Observer,
+) -> Result<(PublicInputs, Vec<u8>)> {
+    let expected = Aggregate4::l1_statement(&children.map(Normalized::leaf))?;
+    let compile = || agg::aggregate4(children.map(Normalized::child));
+    let keys = (Aggregate4::KEY, Aggregate4::SHRINK_PROGRAM);
+    join(lane, keys, compile, expected, verify_intermediate, observer)
+}
+
+/// The four stages of an aggregate of any size. `keys` are the key of its
+/// machine and the program that shrinks it, and `expected` is the L1 statement
+/// of the leaves.
+fn join<M: Air + Send + Sync>(
+    lane: &Lane<'_>,
+    (key, shrink_program): (Key<M>, Digest),
+    compile: impl FnOnce() -> std::result::Result<(PublicInputs, agg::Machine<M>), RvmError> + Send,
+    expected: PublicInputs,
+    verify_intermediate: bool,
+    observer: &mut impl Observer,
+) -> Result<(PublicInputs, Vec<u8>)> {
     let pool = prover_pool()?;
     let timer = phase("prep");
-    let key = Aggregate::KEY;
     let (public, trace) = pool.install(|| {
-        let (public, machine) = agg::aggregate(children.map(Normalized::child))?;
+        let (public, machine) = compile()?;
         Ok::<_, RvmError>((public, machine.trace()))
     })?;
     if (trace.layout, trace.program) != (key.layout, key.program) {
@@ -342,7 +398,7 @@ pub fn aggregate(
     let key20 = Key {
         policy: Policy::SHRINK_N20,
         layout: Layout::SHRINK_N20,
-        program: Aggregate::SHRINK_PROGRAM,
+        program: shrink_program,
     };
     let (n20, trace) = pool.install(|| shrink_trace(key20.policy, &key, public, &proof))?;
     if trace.program != key20.program {
@@ -353,7 +409,7 @@ pub fn aggregate(
     observer.proof(2, &proof)?;
 
     let (outer, proof) = finish(lane, &key20, n20, &proof, observer)?;
-    if outer != aggregate_l1_statement(&children.map(Normalized::leaf))? {
+    if outer != expected {
         return Err("L1 statement differs from the children".into());
     }
     Ok((outer, proof))
@@ -461,13 +517,51 @@ fn pinned_children_belong_to_the_pinned_aggregate() -> Result<()> {
     Ok(())
 }
 
-/// Bridge and n20 of both children from the pinned first proofs. The bytes are
-/// those that `aggregate` starts from.
+/// The same for four children, in the order leanVM, gkr-keccak, gkr-keccak and
+/// leanVM.
 #[test]
-#[ignore = "proves two bridges and two children, run in release or on a device"]
-fn normalized_children_match_fixtures() -> Result<()> {
+fn pinned_children4_belong_to_the_pinned_aggregate4() -> Result<()> {
+    const STATEMENT: &[u8; 65] =
+        include_bytes!("../../../core/l1-verifier/fixtures/aggregate4.statement");
+    const PROOF: &[u8] = include_bytes!("../../../core/l1-verifier/fixtures/vmless/aggregate4.bin");
+    let children = pinned_children4()?;
+    for child in &children {
+        child.verify()?;
+        assert_eq!(child.program, agg::AGG_SHRINK_PROGRAM);
+    }
+    let leaves = children.each_ref().map(Normalized::leaf);
+    let [leanvm, gkr, ..] = leaves;
+    assert_eq!(leaves, [leanvm, gkr, gkr, leanvm]);
+    let outer = Aggregate4::l1_statement(&leaves)?;
+    assert_eq!(STATEMENT[0], outer.zkvm_id as u8);
+    assert_eq!(STATEMENT[1..33], outer.program_vkey);
+    assert_eq!(STATEMENT[33..], outer.public_values_hash);
+    vmless::verify(outer, PROOF)?;
+    let swapped = Aggregate4::l1_statement(&[gkr, leanvm, gkr, leanvm])?;
+    assert!(vmless::verify(swapped, PROOF).is_err());
+
+    // The gkr-keccak client of the pair makes the same statement with less work
+    // in its first proof. Only the leaf key tells them apart.
+    let [other, weak] = pinned_children()?;
+    assert_eq!(other.leaf(), leanvm);
+    assert_eq!(weak.program, children[1].program);
+    assert_eq!(weak.leaf().public_values_hash, gkr.public_values_hash);
+    assert_ne!(weak.leaf().chain_vkey, gkr.chain_vkey);
+    Ok(())
+}
+
+/// Proofs of the first three stages, taken one step further into children and
+/// compared with the pinned ones.
+#[cfg(test)]
+mod children {
+    use super::*;
     use starkryoshka_leanvm_verifier::vectors;
-    use starkryoshka_rvm::{gkr_keccak, leanvm::LeanVm};
+    use starkryoshka_rvm::{gkr_keccak, leanvm::LeanVm, proof::late::Prover as _};
+
+    const LANE: Lane<'_> = Lane {
+        index: 0,
+        budget: None,
+    };
 
     struct Expect<'a>(&'a Normalized, Vec<usize>);
     impl Observer for Expect<'_> {
@@ -479,30 +573,31 @@ fn normalized_children_match_fixtures() -> Result<()> {
             Ok(())
         }
     }
+    fn statement(air: &impl late::Air, key: &late::Key, pvh: [u8; 32]) -> Result<PublicInputs> {
+        Ok(PublicInputs {
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(air)?,
+            public_values_hash: pvh,
+        })
+    }
+    /// Returns the programs of the child, innermost first.
     fn check(
         air: &(impl late::Air + Sync),
         key: late::Key,
         pvh: [u8; 32],
-        first: &[u8],
+        first: Vec<u8>,
         expected: &Normalized,
-    ) -> Result<()> {
-        let public = PublicInputs {
-            zkvm_id: air.zkvm_id(),
-            program_vkey: key.vk(air)?,
-            public_values_hash: pvh,
-        };
+    ) -> Result<[Digest; 3]> {
+        let public = statement(air, &key, pvh)?;
         let keys = OnceLock::new();
         let tail = Tail {
-            lane: Lane {
-                index: 0,
-                budget: None,
-            },
+            lane: LANE,
             keys: &keys,
             verify_intermediate: true,
         };
         let start = std::time::Instant::now();
         let mut observer = Expect(expected, Vec::new());
-        let (made, child) = tail.normalize(air, key, public, first.to_vec(), &mut observer)?;
+        let (made, child) = tail.normalize(air, key, public, first, &mut observer)?;
         println!("child in {:.0} ms", start.elapsed().as_secs_f64() * 1000.);
         assert_eq!(observer.1, [0, 1, 2]);
         assert_eq!(
@@ -524,30 +619,72 @@ fn normalized_children_match_fixtures() -> Result<()> {
             shrink_key(Policy::SHRINK_N20, &bridge)?.program,
             made.shrink.program
         );
-        Ok(())
+        Ok(chain)
     }
     /// Digest and first value of the registered wiring.
     fn commitment(key: &[u8]) -> Option<late::Commitment> {
         let first = u64::from_be_bytes(*key[32..].first_chunk()?);
         Some((decode(key.first_chunk()?)?, Fp::from_u64(first)))
     }
+    fn gkr_keccak_client() -> Result<(gkr_keccak::Execution, late::Key)> {
+        let exec = gkr_keccak::fixture::execution()?;
+        let raw = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.key");
+        let key = exec.key(commitment(raw).ok_or("gkr_keccak.key")?);
+        Ok((exec, key))
+    }
 
-    #[cfg(feature = "cuda")]
-    crate::install()?;
-    let [leanvm, gkr] = pinned_children()?;
-    let raw = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.key");
-    let key = late::Key {
-        iv: *vectors::GUEST_IV,
-        bytecode: decode(vectors::OPENING.first_chunk().ok_or("opening")?).ok_or("root")?,
-        fixed: commitment(raw).ok_or("leanvm.key")?,
-    };
-    let first = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.n25");
-    let pvh = *raw.last_chunk().ok_or("leanvm.key")?;
-    check(&LeanVm, key, pvh, first, &leanvm)?;
+    /// Bridge and n20 of both children from the pinned first proofs. The bytes
+    /// are those that `aggregate` starts from.
+    #[test]
+    #[ignore = "proves two bridges and two children, run in release or on a device"]
+    fn normalized_children_match_fixtures() -> Result<()> {
+        #[cfg(feature = "cuda")]
+        crate::install()?;
+        let [leanvm, gkr] = pinned_children()?;
+        let raw = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.key");
+        let key = late::Key {
+            iv: *vectors::GUEST_IV,
+            bytecode: decode(vectors::OPENING.first_chunk().ok_or("opening")?).ok_or("root")?,
+            fixed: commitment(raw).ok_or("leanvm.key")?,
+        };
+        let first = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.n25");
+        let pvh = *raw.last_chunk().ok_or("leanvm.key")?;
+        check(&LeanVm, key, pvh, first.to_vec(), &leanvm)?;
 
-    let exec = gkr_keccak::fixture::execution()?;
-    let raw = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.key");
-    let key = exec.key(commitment(raw).ok_or("gkr_keccak.key")?);
-    let first = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.n25");
-    check(&exec.air(), key, exec.pvh, first, &gkr)
+        let (exec, key) = gkr_keccak_client()?;
+        let first = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.n25");
+        check(&exec.air(), key, exec.pvh, first.to_vec(), &gkr)?;
+        Ok(())
+    }
+
+    /// The gkr-keccak child of the aggregate of four. Its first proof has more
+    /// work and no fixture, so this makes it too. The wiring is registered for
+    /// the plain relation, as [`crate::wrap::WrapService`] does it.
+    #[test]
+    #[ignore = "proves an n25 proof with 18 bits of work, its bridge and child, run on a device"]
+    fn child_with_more_work_matches_fixture() -> Result<()> {
+        #[cfg(feature = "cuda")]
+        crate::install()?;
+        let [_, expected, ..] = pinned_children4()?;
+        let (exec, key) = gkr_keccak_client()?;
+        let weak = exec.air();
+        let air = late::MoreWork::new(weak).ok_or("schedule")?;
+        assert!(Aggregate4::admits(&air) && !Aggregate4::admits(&weak));
+        let public = statement(&air, &key, exec.pvh)?;
+
+        let base = prover_pool()?.install(|| exec.base())?;
+        let table = base.columns[0].clone();
+        let fixed = LANE.run(0, || late::FixedCommitment::new(&weak, table))??;
+        assert_eq!(fixed.commitment(), key.fixed);
+        let first = LANE.run(N25_GIB, || {
+            late::prove_prepared(&air, &key, public, &exec, Some(&fixed), (base, None))
+        })??;
+        late::verify(&air, &key, public, &first)?;
+        let weak = statement(&weak, &key, exec.pvh).map(|public| (weak, public))?;
+        assert!(late::verify(&weak.0, &key, weak.1, &first).is_err());
+
+        let chain = check(&air, key, exec.pvh, first, &expected)?;
+        assert_eq!(chain, agg::leaf_programs4(&air, &key)?);
+        Ok(())
+    }
 }
