@@ -93,7 +93,7 @@ adapters/    zkVM verifiers, membership and public statements
 core/        RVM, GKR, WHIR, leanPCS, L1 verifier and verification CLI
 prover/      Standalone CUDA and CPU instruction-set backends
 contracts/   Solidity interfaces, Keccak-256 public inputs and integration guide
-formal/      Lean 4 proofs for GKR-Keccak: 110 audited theorems, no Mathlib
+formal/      Lean 4 proofs for GKR-Keccak and the RVM aggregates, no Mathlib
 security/    Assumptions, verification steps and leanPCS migration
 soundcalc/   Exact interactive error budgets and regression tests
 tarn/        Frozen L1 verifier, registry and Lean proofs

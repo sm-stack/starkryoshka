@@ -10,3 +10,4 @@ __pycache__/
 .DS_Store
 .tarn/
 /formal/gkr-keccak/.lake/
+/formal/rvm/.lake/
