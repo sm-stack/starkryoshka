@@ -62,7 +62,7 @@ def compose(rate, depth=32, profile=track2.N25):
     fixed = sum(v for k, v in vmless_core.compose().items()
                 if not k.startswith("leanVM"))
     active, checks = MATERIALIZED[rate]
-    if depth != 32 or profile != track2.N25:
+    if depth != 32 or profile not in (track2.N25, track2.AGG4_N25):
         active = None
     return {
         "wrapper": fixed + leanpcs.dedicated(profile, active_rows=active, equalities=checks),
@@ -160,12 +160,13 @@ def paired_opening(n, rate):
 
 def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16,
             profile=track2.N25):
-    """One paired WHIR opening and the selected first proof, N25 or N26.
+    """One paired WHIR opening and the selected first proof, N25 or N26, with
+    the work of a single chain or of an aggregate of four.
 
     Active rows are those of the verifier circuit. They do not depend on the
     schedule, which only adds padding. SHAKE is a sizing estimate only.
     """
-    if profile not in (track2.N25, track2.N26):
+    if profile not in (track2.N25, track2.N26, track2.AGG4_N25, track2.AGG4_N26):
         raise ValueError("unsupported first proof")
     if rate not in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
         raise ValueError("unsupported indexed profile")
@@ -173,10 +174,16 @@ def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16,
         raise ValueError("missing equality checks")
     fixed = sum(v for k, v in vmless_core.compose().items()
                 if not k.startswith("leanVM"))
-    n = max(blueprint_dimensions(batch)[2], index_n + 1)
     return {
         "wrapper": fixed + leanpcs.dedicated(profile, active_rows=active_rows,
                                               equalities=equalities),
+    } | indexed_client(batch, index_n, rate)
+
+
+def indexed_client(batch, index_n, rate):
+    """The terms of `indexed` that do not depend on the first proof."""
+    n = max(blueprint_dimensions(batch)[2], index_n + 1)
+    return {
         "piop": Fraction(sum(indexed_terms(batch, index_n).values()), leanpcs.E),
         "paired": sum(paired_opening(n, rate).values()),
     }

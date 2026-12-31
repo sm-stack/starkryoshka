@@ -35,7 +35,10 @@ pub type Commitment = (Digest, Fp);
 /// Commitment and opening parameters chosen by a dedicated AIR.
 pub type Schedule = WhirParams<'static>;
 
-pub use starkryoshka_whir::{DUAL_N22 as N22, DUAL_N25 as N25, DUAL_N26 as N26};
+pub use starkryoshka_whir::{
+    DUAL_N22 as N22, DUAL_N25 as N25, DUAL_N25_WORK18 as AGG4_N25, DUAL_N26 as N26,
+    DUAL_N26_WORK22 as AGG4_N26,
+};
 
 /// Registration inputs. The admitted shape belongs to the relation, never
 /// to the supplied proof.
@@ -210,6 +213,66 @@ pub trait Air {
                 self.evaluate(a, at, relation)
             }
         })
+    }
+}
+
+/// The relation of `A` with more work per query round: [`AGG4_N25`] in place
+/// of [`N25`] and [`AGG4_N26`] in place of [`N26`]. First proofs below an
+/// [`crate::aggregate::Aggregate4`] need it, see
+/// [`crate::aggregate::Aggregate4::admits`].
+///
+/// Tables, constraints and their shape are those of `A`, and so is the fixed
+/// commitment. [`Key::vk`] hashes the work of every round, so the same client
+/// has another key and program here. A proof for one never verifies for the
+/// other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoreWork<A> {
+    air: A,
+    schedule: Schedule,
+}
+
+impl<A: Air> MoreWork<A> {
+    /// `None` for a relation with any other schedule.
+    #[must_use]
+    pub fn new(air: A) -> Option<Self> {
+        let schedule = match air.schedule() {
+            N25 => AGG4_N25,
+            N26 => AGG4_N26,
+            _ => return None,
+        };
+        Some(Self { air, schedule })
+    }
+}
+
+impl<A: Air> Air for MoreWork<A> {
+    type Shape = A::Shape;
+    fn zkvm_id(&self) -> ZkVmId {
+        self.air.zkvm_id()
+    }
+    fn schedule(&self) -> Schedule {
+        self.schedule
+    }
+    fn shape(&self) -> Self::Shape {
+        self.air.shape()
+    }
+    fn evaluate<B: Arith>(
+        &self,
+        a: &mut B,
+        row: &Openings<B::V>,
+        relation: &Relation<B::V>,
+    ) -> B::V {
+        self.air.evaluate(a, row, relation)
+    }
+    #[cfg(feature = "prover")]
+    fn samples<B: Arith<V = Ef>>(
+        &self,
+        a: &mut B,
+        at: &mut Openings,
+        step: &Openings,
+        relation: &Relation,
+        omit: usize,
+    ) -> [Ef; DEGREE + 1] {
+        self.air.samples(a, at, step, relation, omit)
     }
 }
 

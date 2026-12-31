@@ -397,7 +397,7 @@ pub mod sel {
     /// Third row of the idle permutation.
     pub const HASH_FIRST: usize = 7;
     /// Third row of the last hash permutation, which the transcript follows.
-    /// [`crate::aggregate::Aggregate`] adds the start of its second transcript.
+    /// The machines in [`crate::aggregate`] add the start of every later one.
     pub const HASH_LAST: usize = 8;
     /// The two rows of a base fold.
     pub const BASE: usize = 9;

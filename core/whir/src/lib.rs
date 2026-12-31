@@ -109,6 +109,19 @@ pub const DUAL_N22: WhirParams<'static> = WhirParams {
     ..DUAL_N26
 };
 
+/// [`DUAL_N25`] with more work per round, for first proofs below an aggregate
+/// of four.
+pub const DUAL_N25_WORK18: WhirParams<'static> = WhirParams {
+    grinding_bits_queries: &[18; 4],
+    ..DUAL_N25
+};
+
+/// [`DUAL_N26`] with more work per round, for the same use.
+pub const DUAL_N26_WORK22: WhirParams<'static> = WhirParams {
+    grinding_bits_queries: &[22; 5],
+    ..DUAL_N26
+};
+
 /// Public multilinear evaluation at a common point. Use zero for absent setup.
 #[derive(Clone, Copy)]
 pub struct Claim<'a> {
@@ -247,7 +260,15 @@ impl WhirParams<'_> {
     fn validate_suite(self, algebraic: bool) -> Result<()> {
         let m = self.rounds();
         // Only the pinned algebraic pairs need the larger verifier buffers.
-        let dedicated = algebraic && (self == DUAL_N26 || self == DUAL_N25 || self == DUAL_N22);
+        let dedicated = algebraic
+            && [
+                DUAL_N26,
+                DUAL_N25,
+                DUAL_N22,
+                DUAL_N25_WORK18,
+                DUAL_N26_WORK22,
+            ]
+            .contains(&self);
         if !(2..=5).contains(&m)
             || self.num_queries.len() != m
             || m - 1

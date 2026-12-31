@@ -278,8 +278,8 @@ impl Circuit {
     }
 
     /// Start an independent transcript at the next block. The generic machine
-    /// has a single transcript, so only [`Self::finish_aggregate`] completes
-    /// such a circuit, for the relation that fixes the restart.
+    /// has a single transcript, so only [`Self::finish_restarted`] completes
+    /// such a circuit, for a relation that fixes every restart.
     pub(crate) fn restart(&mut self) {
         self.restarts.push(self.blocks.len());
         self.state = fresh();
@@ -679,12 +679,14 @@ impl Circuit {
             .is_empty()
             .then(|| self.finish_any(min_row_log))?
     }
-    /// Complete a circuit with exactly one restart. Returns the restart too.
-    pub(crate) fn finish_aggregate(self, min_row_log: usize) -> Option<(Finished, usize)> {
-        let &[restart] = &self.restarts[..] else {
-            return None;
-        };
-        Some((self.finish_any(min_row_log)?, restart))
+    /// Complete a circuit with exactly `R > 0` restarts and return them too.
+    pub(crate) fn finish_restarted<const R: usize>(
+        self,
+        min_row_log: usize,
+    ) -> Option<(Finished, [usize; R])> {
+        const { assert!(R > 0) };
+        let restarts = self.restarts.as_slice().try_into().ok()?;
+        Some((self.finish_any(min_row_log)?, restarts))
     }
     fn finish_any(mut self, min_row_log: usize) -> Option<Finished> {
         self.absorb_block(&[]);

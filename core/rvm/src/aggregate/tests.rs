@@ -2,6 +2,8 @@
 
 extern crate std;
 
+mod four;
+
 use super::{
     build::{circuit, commit, leaf as leaf_cells},
     *,
@@ -179,7 +181,11 @@ fn degree(mut values: Vec<Ef>) -> usize {
 /// constraint polynomial at random points.
 #[test]
 fn aggregate_relation_size() {
-    let air = Aggregate::KEY.layout;
+    relation_size(&Aggregate::KEY);
+}
+
+fn relation_size<M: Air>(key: &Key<M>) {
+    let air = key.layout;
     let point = |seed: u64| {
         let cell = |i: usize| ext(seed * (i as u64 + 3) * (i as u64 + 7) + i as u64);
         let row = Row::new(
@@ -197,7 +203,7 @@ fn aggregate_relation_size() {
         some(Relation::new(
             &mut Native,
             &air,
-            lift(Aggregate::KEY.program),
+            lift(key.program),
             &core::array::from_fn(|i| ext(50 + i as u64)),
             [beta, ext(2000)],
             alpha,
@@ -631,6 +637,7 @@ fn backends_receive_the_restart() {
     let [aggregate, generic] = [Offered::Aggregate(air), Offered::Generic(layout)];
     let offered = some(OFFERED.lock().ok()).clone();
     assert!(offered.contains(&aggregate) && !offered.contains(&generic));
+    four::offered_with_every_restart(&|| some(OFFERED.lock().ok()).clone());
 
     // The restart is a selector and a constraint of the aggregate only.
     let turn = 3 * (layout.hash + air.restart) + 2;

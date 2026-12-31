@@ -112,6 +112,8 @@ jobs:
             gkr_keccak::tests::n26_and_registered_tables_match_n25 \
             proof::tests::schedules_are_valid \
             aggregate::tests::leaf_shrink_programs_cover_both_first_proof_sizes \
+            aggregate::tests::four::first_proofs::the_work_of_each_first_proof_is_admitted_or_refused \
+            aggregate::tests::four::first_proofs::the_leaf_key_binds_the_work_and_the_last_program_does_not \
             tests::known_nodes_do_not_change_the_chain \
             witness::traced_permutation_matches_the_gadgets \
             poly::tests::helpers_agree_with_their_definitions

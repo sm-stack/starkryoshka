@@ -3,7 +3,7 @@ extern crate std;
 
 use crate::{
     RvmError,
-    aggregate::Aggregate,
+    aggregate::{Aggregate, Aggregate4},
     air::{self, Air, Arith, Batch, Relation, Row, Terms},
     layout::{Layout, sel},
     proof::{Result, late},
@@ -26,6 +26,8 @@ pub enum Machine {
     Generic(Layout),
     /// The machine that starts a second transcript.
     Aggregate(Aggregate),
+    /// The machine that starts three more transcripts.
+    Aggregate4(Aggregate4),
 }
 
 impl Machine {
@@ -35,6 +37,7 @@ impl Machine {
             .copied()
             .map(Self::Generic)
             .or_else(|| air.downcast_ref().copied().map(Self::Aggregate))
+            .or_else(|| air.downcast_ref().copied().map(Self::Aggregate4))
     }
     /// Block sizes, which fix the shape of all tables.
     #[must_use]
@@ -42,6 +45,7 @@ impl Machine {
         match self {
             Self::Generic(layout) => layout,
             Self::Aggregate(air) => &air.layout,
+            Self::Aggregate4(air) => &air.layout,
         }
     }
     /// [`Air::selectors_at_row`] of the machine.
@@ -50,6 +54,7 @@ impl Machine {
         match self {
             Self::Generic(air) => air.selectors_at_row(row),
             Self::Aggregate(air) => air.selectors_at_row(row),
+            Self::Aggregate4(air) => air.selectors_at_row(row),
         }
     }
     /// [`Air::terms`] of the machine.
@@ -63,6 +68,7 @@ impl Machine {
         match self {
             Self::Generic(air) => air.terms(a, row, s, r),
             Self::Aggregate(air) => air.terms(a, row, s, r),
+            Self::Aggregate4(air) => air.terms(a, row, s, r),
         }
     }
     /// [`air::evaluate`] of the machine.
@@ -77,6 +83,7 @@ impl Machine {
         match self {
             Self::Generic(air) => air::evaluate(air, a, row, s, r),
             Self::Aggregate(air) => air::evaluate(air, a, row, s, r),
+            Self::Aggregate4(air) => air::evaluate(air, a, row, s, r),
         }
     }
 }
