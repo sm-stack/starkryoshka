@@ -42,7 +42,7 @@ structure ConstructiveClaims : Prop where
 
   /-- The constants of the models are those of the Rust crate: the modulus, one
   half, the capacity and batch tags, the fold generator, the aggregate ID and key,
-  and the cells of the public words. -/
+  and the cells of the public words in both commitment slices. -/
   model_constants_match_rust :
     Compiled.Constants.modulus = P ∧
     Fp.ofNat Compiled.Constants.half = Digits.HALF ∧
@@ -53,21 +53,24 @@ structure ConstructiveClaims : Prop where
     Fp.ofNat Compiled.Constants.foldGenerator = ROOT16 ∧
     Fp.ofNat Compiled.Constants.aggregateId = AGGREGATE_ID ∧
     Compiled.Constants.aggregateVkey = (List.range 4).map (lane AGGREGATE_VKEY_V1) ∧
-    ∀ p ∈ [Compiled.Leaf.program, standalone2, standalone4],
-      p.publicCells = (List.range 9).map (Compiled.Constants.publicCell + ·)
+    ∀ cells ∈ [aggregate2CommitSlice.publicCells, aggregate4CommitSlice.publicCells],
+      cells = (List.range 9).map (Compiled.Constants.publicCell + ·)
 
-  /-- What Lean checks about the exported production chunks: their words and control
-  entries are canonical, their positions lie in the blocks of their chips, the named
-  cells hold the constants of the commitment, and the digest that was exported with
-  the slice equals the exported digest of the key.
+  /-- What Lean checks about the commitment slices of `Aggregate::KEY` and
+  `Aggregate4::KEY`: their words and control entries are canonical, their positions
+  lie in the blocks of their chips, the named cells hold the constants of the
+  commitment, and the digest that was exported with the slice equals the exported
+  digest of the key.
 
   Lean does not hash the chunks. That they are chunks of the program with this
   digest is checked by the Rust test alone, in `slice` of `lean_export.rs`. -/
-  production_chunks_canonical :
-    (production2.Canonical machine2.layout ∧ production2.program = programHash2 ∧
-      production2.Names productionCells2 2) ∧
-    (production4.Canonical machine4.layout ∧ production4.program = programHash4 ∧
-      production4.Names productionCells4 4)
+  aggregate_commit_slices_canonical :
+    (aggregate2CommitSlice.Canonical machine2.layout ∧
+      aggregate2CommitSlice.program = programHash2 ∧
+      aggregate2CommitSlice.Names aggregate2CommitCells 2) ∧
+    (aggregate4CommitSlice.Canonical machine4.layout ∧
+      aggregate4CommitSlice.program = programHash4 ∧
+      aggregate4CommitSlice.Names aggregate4CommitCells 4)
 
   /-- For any compression: two batches with one commitment are equal, or
   `extractBatchCollision` returns a collision. For a batch of two and a batch of
@@ -262,8 +265,8 @@ structure ConstructiveClaims : Prop where
 
 /-! ## Outcomes of a commitment circuit
 
-`R C F words a` says that the assignment `a` satisfies all rows of a program or
-slice for the nine public words, with `C` as the compression and `F` as the fold. -/
+`R C F words a` says that the assignment `a` satisfies all rows of a slice for
+the nine public words, with `C` as the compression and `F` as the fold. -/
 
 abbrev Rel := Compression → Folding → (Nat → Fp) → Assignment → Prop
 
@@ -281,7 +284,7 @@ def CommitComplete (R : Rel) (ports : List LeafPorts) : Prop :=
     ∃ d a, aggregatePublicHash C (ss.map (·.leaf C)) = some d ∧
       R C F (statementWords d) a ∧ ports.map (·.statement a) = ss
 
-/-- Assignments to two programs with the same public words give a collision. -/
+/-- Assignments to two slices with the same public words give a collision. -/
 def CommitsSeparated (R : Rel) (ports : List LeafPorts) (R' : Rel) (ports' : List LeafPorts) :
     Prop :=
   ∀ C F words a b, R C F words a → R' C F words b →
@@ -375,37 +378,28 @@ structure AlgebraicClaims : Prop where
     (Machine.two machine2).serialized = (Compiled.Two.id, Compiled.Two.tag) ∧
     (Machine.four machine4).serialized = (Compiled.Four.id, Compiled.Four.tag)
 
-  /-- The commitments inside the two production programs, on all lanes of the
-  exported chunks. The assignment of completeness sets the other cells of the child
-  verifiers to zero, so it does not show that a verifier accepts. Every fold is a
-  compression, so no fold row holds for want of its preconditions. -/
-  production_k2_k4_commit_sound_complete_and_separated :
-    (productionPorts2.length = 2 ∧ CommitSound production2.Satisfies productionPorts2 ∧
-      CommitComplete production2.Satisfies productionPorts2) ∧
-    (productionPorts4.length = 4 ∧ CommitSound production4.Satisfies productionPorts4 ∧
-      CommitComplete production4.Satisfies productionPorts4) ∧
-    CommitsSeparated production2.Satisfies productionPorts2 production4.Satisfies
-      productionPorts4 ∧
-    ∀ s ∈ [production2, production4], ∀ C F words a, s.Satisfies C F words a →
+  /-- The commitments inside the programs of `Aggregate::KEY` and `Aggregate4::KEY`, on
+  all lanes of the exported chunks. The assignment of completeness sets the other cells
+  of the child verifiers to zero, so it does not show that a verifier accepts. Every
+  fold is a compression, so no fold row holds for want of its preconditions. -/
+  aggregate_k2_k4_commit_sound_complete_and_separated :
+    (aggregate2ChildPorts.length = 2 ∧
+      CommitSound aggregate2CommitSlice.Satisfies aggregate2ChildPorts ∧
+      CommitComplete aggregate2CommitSlice.Satisfies aggregate2ChildPorts) ∧
+    (aggregate4ChildPorts.length = 4 ∧
+      CommitSound aggregate4CommitSlice.Satisfies aggregate4ChildPorts ∧
+      CommitComplete aggregate4CommitSlice.Satisfies aggregate4ChildPorts) ∧
+    CommitsSeparated aggregate2CommitSlice.Satisfies aggregate2ChildPorts
+      aggregate4CommitSlice.Satisfies aggregate4ChildPorts ∧
+    ∀ s ∈ [aggregate2CommitSlice, aggregate4CommitSlice], ∀ C F words a, s.Satisfies C F words a →
       ∀ r ∈ s.foldRows, ∃ f, r = some f ∧ f.Compresses a
-
-  /-- The same for the commitments compiled alone. -/
-  standalone_k2_k4_commit_sound_complete_and_separated :
-    (standalonePorts2.length = 2 ∧ CommitSound standalone2.Satisfies standalonePorts2 ∧
-      CommitComplete standalone2.Satisfies standalonePorts2) ∧
-    (standalonePorts4.length = 4 ∧ CommitSound standalone4.Satisfies standalonePorts4 ∧
-      CommitComplete standalone4.Satisfies standalonePorts4) ∧
-    CommitsSeparated standalone2.Satisfies standalonePorts2 standalone4.Satisfies
-      standalonePorts4 ∧
-    ∀ p ∈ [standalone2, standalone4], ∀ C F words a, p.Satisfies C F words a →
-      ∀ f ∈ p.folds, f.Compresses a
 
   /-- What a row of each chip enforces. A chip batches its equations with powers of
   `alpha`. If the batch vanishes at as many distinct `alpha` as it has equations, the
   row has the meaning on the right, and with that meaning the batch vanishes at every
   `alpha`. A verifier checks one random `alpha`, and that error is not part of a claim.
   - Gate and dot rows, whose ports have the values of the cells `c k` (`Reads`), are
-    exactly the `Holds` that `Program.Satisfies` asks for.
+    exactly the `Holds` that `ProductionSlice.Satisfies` asks for.
   - A seventh power row also has the cubes of its inputs in the ports 12 to 15.
   - A row of constants has base elements in its columns, as every row has. -/
   chips_iff_contracts : ∀ points : List Ef, points.Nodup →
@@ -528,12 +522,14 @@ structure AlgebraicClaims : Prop where
   chains of the folds. -/
   accepted_trace_commits : ∀ (C : Compression) (F : Folding) (T : Trace) (program words : Nat → Fp),
     (T.Accepted machine2.layout machine2.restarts program words →
-      T.Absorbs machine2.layout production2 →
-      (∀ r ∈ production2.foldRows, ∃ f, r = some f ∧ f.Holds C F (T.memory machine2.layout)) →
-      CommitSpec C (T.memory machine2.layout) words productionPorts2) ∧
+      T.Absorbs machine2.layout aggregate2CommitSlice →
+      (∀ r ∈ aggregate2CommitSlice.foldRows, ∃ f, r = some f ∧
+        f.Holds C F (T.memory machine2.layout)) →
+      CommitSpec C (T.memory machine2.layout) words aggregate2ChildPorts) ∧
     (T.Accepted machine4.layout machine4.restarts program words →
-      T.Absorbs machine4.layout production4 →
-      (∀ r ∈ production4.foldRows, ∃ f, r = some f ∧ f.Holds C F (T.memory machine4.layout)) →
-      CommitSpec C (T.memory machine4.layout) words productionPorts4)
+      T.Absorbs machine4.layout aggregate4CommitSlice →
+      (∀ r ∈ aggregate4CommitSlice.foldRows, ∃ f, r = some f ∧
+        f.Holds C F (T.memory machine4.layout)) →
+      CommitSpec C (T.memory machine4.layout) words aggregate4ChildPorts)
 
 end Rvm.Spec

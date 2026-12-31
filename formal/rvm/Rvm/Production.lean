@@ -495,7 +495,7 @@ open ProductionSlice Compiled.Production
 /-- The exported chunks of both keys are canonical and lie in the blocks of
 `Compiled/Machines`. The slices have the program digests of the keys, and the
 named cells hold the constants of the commitment. -/
-theorem production_chunks_canonical :
+theorem aggregate_commit_slices_canonical :
     (Two.slice.Canonical Compiled.Two.machine.layout ∧
       Two.slice.program = Compiled.Two.program ∧ Names Two.slice Two.cells 2) ∧
     (Four.slice.Canonical Compiled.Four.machine.layout ∧

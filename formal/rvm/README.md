@@ -28,7 +28,7 @@ no more than these do. Read them where a claim names them:
 |---|---|
 | `Field`, `Rat` | `Fp`, `Ef`, `Ef.ofBase`, `Ef.isBase`, `IsPrime`, `Q` with its order, `Q.RoundsTo` |
 | `Commitment` | `Statement`, `Leaf`, `aggregatePublicHash`, `statementWords`, `IsCollision`, `separatingInputs` |
-| `Circuit` | `Assignment`, the `Holds` of each row, `FoldRow.Compresses`, `Program.Satisfies`, `LeafSpec`, `CommitSpec` |
+| `Circuit` | `Assignment`, the `Holds` of each row, `FoldRow.Compresses`, `LeafSpec`, `CommitSpec` |
 | `Pack` | `packControl`, `unpackControl`, `ProductionSlice` and the four `decode` functions |
 | `Production` | `ProductionSlice.Satisfies`, `Canonical` and `Names`, all in its first section |
 | `Digits` | `equation`, `Satisfied`, `Selects`, `Check`, `Short`, `Work`, `BaseElement`, `Narrow` |
@@ -72,7 +72,7 @@ commands.
   the batch tag, the fold generator, the aggregate ID, the first public cell and
   the lanes of `AGGREGATE_VKEY_V1`. `compiled_constants_agree` compares them with
   the constants of the models.
-- `Compiled/Production` comes from the two production programs. The test compiles
+- `Compiled/Production` comes from the programs of both keys. The test compiles
   both aggregates with their child verifiers and checks that their keys under
   `Policy::AGG_BRIDGE_N22` and their program digests are `Aggregate::KEY` and
   `Aggregate4::KEY`. It exports all constants, and every packed chunk that has a row
@@ -86,7 +86,8 @@ commands.
   keys. The rows are read back from the control columns and constants of the
   finished programs, which are what a program digest hashes. The test refuses
   other chips, transcript blocks before the terminal one, and Merkle chains that
-  do not fill the chain permutations in order.
+  do not fill the chain permutations in order. Only proofs use this file, and no
+  claim in `Rvm/Spec` is about it.
 - `Compiled/Poseidon2Keys` has the round keys and the diagonal of the permutation of
   width 16.
 - `Compiled/Drift` has values that the constraints of both relations take at one
@@ -132,7 +133,11 @@ commands.
 - `Production`: the commitments inside the programs of `Aggregate::KEY` and
   `Aggregate4::KEY`. `ProductionSlice.Satisfies` reads the rows from the packed
   chunks and requires every lane of them, also the lanes of a child verifier.
-  - `production_chunks_canonical`: all words are below the modulus, all control
+  `Spec/Inputs` calls the two slices `aggregate2CommitSlice` and `aggregate4CommitSlice`,
+  and the statement cells of the children `aggregate2ChildPorts` and
+  `aggregate4ChildPorts`. The claim about them is
+  `aggregate_k2_k4_commit_sound_complete_and_separated`.
+  - `aggregate_commit_slices_canonical`: all words are below the modulus, all control
     entries below `2^15`, every position lies in the block of its chip in
     `Compiled/Machines`, and the named cells have the constants of the commitment.
   - `production_commit2_sound` and `production_commit4_sound`: an assignment that
@@ -148,8 +153,9 @@ commands.
     words yield a collision.
   - `production_folds_compress`: every fold satisfies the preconditions of a
     compression, so `FoldRow.Holds` is never vacuous here.
-- `Aggregate`: theorems about the metadata of both keys and about the standalone
-  commitments. The proofs of `Production` map their cells to the production cells.
+- `Aggregate`: theorems about the metadata of both keys, and lemmas about the
+  standalone commitments in `Compiled/Commit`. The proofs of `Production` map the cells
+  of these to the cells of the slices.
   - `compiled_machines_valid`: the layouts and restarts of both keys are valid, with
     at most `2^16` rows and `2^15` cells, and the restart theorems apply to them. The
     lanes of the program digests are below the modulus. This says nothing about the
@@ -240,7 +246,7 @@ collisions, so no theorem assumes that it is injective.
 
 ## What is not proved
 
-- **The rest of the production programs.** `Compiled/Production` has the constants
+- **The rest of the programs of both keys.** `Compiled/Production` has the constants
   and the chunks of the commitment. That the digest of the key is the hash of a
   program with these chunks, that no other chunk is a part of the commitment, and
   that the exported cells are the ones that each child verifier reads as its

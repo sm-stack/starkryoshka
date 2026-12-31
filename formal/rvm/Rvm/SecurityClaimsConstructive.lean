@@ -11,8 +11,11 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
   statement_id_gate _ := Iff.rfl
   pack_roundtrip_and_injective :=
     ⟨fun _ _ _ _ => pack_word_lt_P, fun _ => unpack_pack, fun _ _ => pack_injective, pack_unpack⟩
-  model_constants_match_rust := compiled_constants_agree
-  production_chunks_canonical := production_chunks_canonical
+  model_constants_match_rust :=
+    have ⟨modulus, half, hash, transcript, leaf, batch, generator, id, vkey, _⟩ :=
+      compiled_constants_agree
+    ⟨modulus, half, hash, transcript, leaf, batch, generator, id, vkey, by decide +kernel⟩
+  aggregate_commit_slices_canonical := aggregate_commit_slices_canonical
   batch_binding_and_domain_separation _ :=
     ⟨fun _ _ _ => batch_binding, fun _ _ _ _ _ _ _ => batch_domain_separation⟩
   budget_aggregate_layers_exact := ⟨aggregate2_layer_exact, aggregate4_layer_exact⟩

@@ -848,7 +848,7 @@ theorem accepted_commits2 (h : T.Accepted Compiled.Two.machine.layout Compiled.T
     (folds : ∀ r ∈ Two.slice.foldRows, ∃ f, r = some f ∧
       f.Holds C F (T.memory Compiled.Two.machine.layout)) :
     CommitSpec C (T.memory Compiled.Two.machine.layout) words Two.ports :=
-  production_commit2_sound (h.slice_satisfies production_chunks_canonical.1.1 absorbs folds)
+  production_commit2_sound (h.slice_satisfies aggregate_commit_slices_canonical.1.1 absorbs folds)
 
 /-- The same for `Aggregate4::KEY` and four children. -/
 theorem accepted_commits4 (h : T.Accepted Compiled.Four.machine.layout
@@ -857,7 +857,7 @@ theorem accepted_commits4 (h : T.Accepted Compiled.Four.machine.layout
     (folds : ∀ r ∈ Four.slice.foldRows, ∃ f, r = some f ∧
       f.Holds C F (T.memory Compiled.Four.machine.layout)) :
     CommitSpec C (T.memory Compiled.Four.machine.layout) words Four.ports :=
-  production_commit4_sound (h.slice_satisfies production_chunks_canonical.2.1 absorbs folds)
+  production_commit4_sound (h.slice_satisfies aggregate_commit_slices_canonical.2.1 absorbs folds)
 
 end
 

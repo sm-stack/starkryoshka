@@ -24,8 +24,7 @@ structure Policy where
 def specs : List (Name × List Name) :=
   [(`Rvm.Spec.Types, [`Rvm.Field, `Rvm.Rat]),
     (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Compiled.Budget,
-      `Rvm.Compiled.Commit, `Rvm.Compiled.Drift, `Rvm.Compiled.Machines,
-      `Rvm.Compiled.Production]),
+      `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production]),
     (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
       `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Trace])]

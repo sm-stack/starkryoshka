@@ -1,7 +1,6 @@
 import Rvm.Spec.Types
 import Rvm.Memory
 import Rvm.Compiled.Budget
-import Rvm.Compiled.Commit
 import Rvm.Compiled.Drift
 import Rvm.Compiled.Machines
 import Rvm.Compiled.Production
@@ -12,7 +11,8 @@ Lean does not check where these values come from. Two tests outside of Lean comp
 every file in `Compiled` byte by byte with values that they compute again:
 
 - `lean_export_in_sync` in `core/rvm/src/aggregate/tests/lean_export.rs` for
-  `Machines`, `Production`, `Commit`, `Poseidon2Keys` and `Drift`.
+  `Machines`, `Production`, `Poseidon2Keys` and `Drift`, and for `Commit`, which only
+  the proofs use.
 - `test_lean_budget_in_sync` in `soundcalc/tests/test_aggregate.py` for `Budget`.
 
 ## What remains external
@@ -46,7 +46,7 @@ No claim covers the following. Each is an assumption of the security argument.
   in the error of the aggregate layer, and its connection to these claims is not proved.
   The same holds for the zerocheck and the commitment that carry the constraints to a
   verifier.
-- **Child verifiers.** The rest of a production program is the recursive WHIR
+- **Child verifiers.** The rest of the program of a key is the recursive WHIR
   verifier of each child. No claim says that a child has a valid proof.
 - **Lower layers.** The errors in `Budget` are results of `soundcalc`. Their
   derivation, and that a real child has the errors of its profile, is not proved.
@@ -67,29 +67,23 @@ abbrev machine4 : Aggregate4 := Compiled.Four.machine
 abbrev programHash2 : List Nat := Compiled.Two.program
 abbrev programHash4 : List Nat := Compiled.Four.program
 
-/-! ## Production programs, from `Finished::chunks` -/
+/-! ## Commitments of the programs of both keys, from `Finished::chunks` -/
 
-/-- All constants, and every packed chunk that has a row of `leaf` or `commit`,
-with its position. The Rust test takes them from the program whose digest is
-`KEY.program`. -/
-abbrev production2 : ProductionSlice := Compiled.Production.Two.slice
-abbrev production4 : ProductionSlice := Compiled.Production.Four.slice
+/-- The part of a program that commits to the children: all constants, and every
+packed chunk that has a row of `leaf` or `commit`, with its position. The Rust test
+takes them from the programs whose digests are `Aggregate::KEY.program` and
+`Aggregate4::KEY.program`. -/
+abbrev aggregate2CommitSlice : ProductionSlice := Compiled.Production.Two.slice
+abbrev aggregate4CommitSlice : ProductionSlice := Compiled.Production.Four.slice
 
 /-- The cells of each child: its program digest and public words, which are
 transcript cells of its verifier, and the three packed leaf cells. -/
-abbrev productionPorts2 : List LeafPorts := Compiled.Production.Two.ports
-abbrev productionPorts4 : List LeafPorts := Compiled.Production.Four.ports
+abbrev aggregate2ChildPorts : List LeafPorts := Compiled.Production.Two.ports
+abbrev aggregate4ChildPorts : List LeafPorts := Compiled.Production.Four.ports
 
 /-- Where the constants of the commitment are. -/
-abbrev productionCells2 : CommitCells := Compiled.Production.Two.cells
-abbrev productionCells4 : CommitCells := Compiled.Production.Four.cells
-
-/-! ## Standalone commitments, compiled by the test without child verifiers -/
-
-abbrev standalone2 : Program := Compiled.Commit2.program
-abbrev standalone4 : Program := Compiled.Commit4.program
-abbrev standalonePorts2 : List LeafPorts := Compiled.Commit2.ports
-abbrev standalonePorts4 : List LeafPorts := Compiled.Commit4.ports
+abbrev aggregate2CommitCells : CommitCells := Compiled.Production.Two.cells
+abbrev aggregate4CommitCells : CommitCells := Compiled.Production.Four.cells
 
 /-! ## Budget, from `soundcalc`
 

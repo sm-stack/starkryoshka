@@ -162,12 +162,13 @@ The following obligations are specific to aggregation.
   Consumers that need distinct or fresh statements must check this.
 - **Mechanization.** [`formal/rvm`](../formal/rvm/README.md) proves parts of the
   aggregate relation:
-  - the restarts and selectors for the layouts of both keys;
+  - the restarts and selectors for the layouts of `Aggregate::KEY` and `Aggregate4::KEY`;
   - that the lookup argument gives each memory cell one value, that gate, dot and digit
     rows enforce their instructions, and that three permutation rows compute Poseidon2,
     if the constraints vanish at enough challenges;
   - soundness and completeness of the `leaf` and `commit` rows inside the programs of
-    both keys, read from the packed program chunks that a Rust test exports.
+    both keys (`aggregate_k2_k4_commit_sound_complete_and_separated`), read from the
+    packed program chunks that a Rust test exports.
 
   So a trace that satisfies the constraints of either key at enough challenges commits to
   the statements of its children, under two hypotheses that are not proved. Its program

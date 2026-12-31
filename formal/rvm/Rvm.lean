@@ -159,7 +159,7 @@ import Rvm.Trace
 #print axioms Rvm.unpack_pack
 #print axioms Rvm.pack_injective
 #print axioms Rvm.pack_unpack
-#print axioms Rvm.production_chunks_canonical
+#print axioms Rvm.aggregate_commit_slices_canonical
 #print axioms Rvm.production_commit2_sound
 #print axioms Rvm.production_commit4_sound
 #print axioms Rvm.production_commit2_complete

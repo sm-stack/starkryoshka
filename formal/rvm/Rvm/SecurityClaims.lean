@@ -45,18 +45,12 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
           fun _ => normal_transcript_capacity_carry valid⟩,
       fun _ _ => Machine.air_id_tag_injective⟩
   compiled_machines_metadata_valid := compiled_machines_valid
-  production_k2_k4_commit_sound_complete_and_separated :=
+  aggregate_k2_k4_commit_sound_complete_and_separated :=
     ⟨⟨rfl, fun _ _ _ _ => production_commit2_sound, pair rfl production_commit2_complete⟩,
       ⟨rfl, fun _ _ _ _ => production_commit4_sound, quad rfl production_commit4_complete⟩,
       fun _ _ _ _ _ => production_domain_separation,
       List.forall_mem_cons.2 ⟨fun _ _ _ _ => production_folds_compress.1,
         List.forall_mem_singleton.2 fun _ _ _ _ => production_folds_compress.2⟩⟩
-  standalone_k2_k4_commit_sound_complete_and_separated :=
-    ⟨⟨rfl, fun _ _ _ _ => commit2_compiled_sound, pair rfl commit2_compiled_complete⟩,
-      ⟨rfl, fun _ _ _ _ => commit4_compiled_sound, quad rfl commit4_compiled_complete⟩,
-      fun _ _ _ _ _ => compiled_domain_separation,
-      List.forall_mem_cons.2 ⟨fun _ _ _ _ => compiled_folds_compress (.inr (.inl rfl)),
-        List.forall_mem_singleton.2 fun _ _ _ _ => compiled_folds_compress (.inr (.inr rfl))⟩⟩
   chips_iff_contracts _ nodup :=
     ⟨fun _ _ _ reads => ⟨fun enough => Chips.gate_chip_iff_row nodup enough reads,
         fun enough => Chips.dot_chip_iff_row nodup enough reads⟩,
