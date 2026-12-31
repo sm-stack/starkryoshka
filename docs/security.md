@@ -157,6 +157,58 @@ The following obligations are specific to aggregation.
 - **Mechanization.** The Lean composition covers single chains only. It has no
   theorem for the aggregate relation.
 
+### Four children
+
+[`Aggregate4`](architecture.md#four-children) is a third admission case. The
+frozen layers use 87.86% of the budget of 2⁻¹²⁹. Four first proofs, four bridges,
+four children and the aggregate share the rest. The aggregate layer has the same
+137.419651 bits as for two children, because its relation has the same height,
+degree and number of constraints.
+
+| Four children of the same kind | First proof work | Client error | Combined bits |
+|---|---|---|---:|
+| leanVM | 16 | excluded | 129.045313 |
+| ZisK | 16 | excluded | 129.062501 |
+| leanPCS Rate16 | 16 | excluded | 129.062194 |
+| leanVM | 18 | excluded | 129.116365 |
+| leanPCS Rate16 | 18 | excluded | 129.134105 |
+| SP1 v2, leanPCS Rate4 | 22 | excluded | 129.130505 |
+| gkr-keccak at full height, Rate16 n25 | 18 | included | 129.007359 |
+| gkr-keccak at full height, Rate4 n25 | 18 | included | 129.042030 |
+| gkr-keccak at full height, Rate16 n26 | 22 | included | **129.004061** |
+| gkr-keccak at full height, Rate4 n26 | 22 | included | 129.038653 |
+
+The sum is linear in the children. A set of profiles is therefore admitted in
+every combination if four equal children of each profile are. The worst of all
+4,845 batches of the 17 admitted profiles is four times gkr-keccak at full
+height, Rate16 n26.
+
+These batches are refused:
+
+| Four children of the same kind | First proof work | Combined bits |
+|---|---|---:|
+| SP1 v2, leanPCS Rate4 | 16 | 128.958898 |
+| gkr-keccak at full height, Rate16 n25 | 16 | 128.941360 |
+| gkr-keccak at full height, Rate4 n25 | 16 | 128.974464 |
+| gkr-keccak at full height, Rate16 n26 | 16 | 128.846095 |
+| gkr-keccak at full height, Rate16 n26 | 22, 22, 20, 20, 20 | 128.998505 |
+| gkr-keccak at full height, Rate16 n26, below `BRIDGE_N22` | 22 | 128.836632 |
+| leanPCS Rate16 with its client | 18 | 128.801122 |
+| leanPCS Rate4 with its client | 22 | 128.893735 |
+
+No admitted profile allows a `BRIDGE_N22` bridge below all four children. For
+leanPCS the client error alone is too large, whatever the first proof is.
+
+**The relation enforces less than the bound needs.** As for two children, it does
+not enforce the bridge policy. It does not enforce the work of the first proofs
+either, and here that matters. Unlike the bridge policy, the last program of a
+leaf chain does not show it. `the_leaf_key_binds_the_work_and_the_last_program_does_not`
+in [four.rs](../core/rvm/src/aggregate/tests/four.rs) pins both facts. The bound
+holds only for leaf keys from `leaf_programs4`, or computed in the same way.
+
+The obligations above apply with 16 proofs in place of ten and three restarts in
+place of one. Each restart has the same constraint, on one row each.
+
 ### Inner execution
 
 - **leanVM (Poseidon2 outer)** uses revision `521e2b2`. The execution estimate assumes

@@ -314,9 +314,9 @@ The quaternary GKR reduction checks the resulting fraction sums.
 
 ## Flat aggregation
 
-An [aggregate](../core/rvm/src/aggregate.rs) is one proof of two statements.
-It joins two chains before the frozen part and leaves everything after it
-unchanged, including the L1 verifier.
+An [aggregate](../core/rvm/src/aggregate.rs) is one proof of two statements,
+or of four with [`Aggregate4`](#four-children). It joins the chains before the
+frozen part and leaves everything after it unchanged, including the L1 verifier.
 
 ```text
 first proof → bridge n22 → child n20 ─┐
@@ -393,9 +393,9 @@ A' = C(p(A0, A1, A2), p(A3, 0x4147474c00000001, K), L[2j], L[2j + 1])
 ```
 
 `K` is the number of leaves, `A` starts at zero and `C` is the Merkle leaf hash
-of eight cubic cells. `aggregate_public_hash` computes `A` natively. The circuit
-supports `K = 2`. It checks that every packed word is in the base field, that
-`z < 2¹⁶` and that `z ≠ 4`. The [vectors](../core/l1-verifier/fixtures/aggregate_public.json)
+of eight cubic cells. `aggregate_public_hash` computes `A` natively. The circuits
+support `K = 2` and `K = 4`. They check that every packed word is in the base
+field, including `A3` between two pairs, that `z < 2¹⁶` and that `z ≠ 4`. The [vectors](../core/l1-verifier/fixtures/aggregate_public.json)
 cover mixed VM IDs, reversed order and noncanonical bytes.
 [AggregatePublic](../contracts/contracts/src/AggregatePublic.sol) is the same
 function in Solidity. It reads keys and hashes by their lanes modulo `p`, so two
@@ -420,6 +420,72 @@ joins client proofs or normalized proofs.
 The `aggregate` fixture joins the pinned leanVM and gkr-keccak first proofs.
 See the [security analysis](security.md#flat-aggregation) for the bound
 and its assumptions.
+
+### Four children
+
+`Aggregate4` verifies four children of the same shape on the same `2¹⁶` rows. It
+has its own protocol tag and three restarts. The policies, the statement and the
+layers above it are those of the aggregate of two. Its programs differ, so
+`Aggregate4::programs` is a second chain under VM ID 4 with the same inner key
+`AGGREGATE_VKEY_V1`. The keys and proofs of the aggregate of two are unchanged.
+
+| Aggregate n22 of four | Value |
+|---|---:|
+| Occupied rows of 65,536 | 32,751 |
+| Addressable cells of 32,768 | 24,672 |
+| Permutations: program hash, transcript, chains | 1,935, 805, 5,748 |
+| Later transcripts start at blocks | 201, 402, 603 |
+| Constraints, degree, lookup terms per row | 82, 8, 24 |
+| Shrink verifier rows of 16,384, before padding | 13,113 |
+
+The positions of the restarts are part of the protocol description. They must be
+nonzero, strictly increasing and inside the transcript. At each of them the
+constraints fix the capacity to `[TRANSCRIPT_TAG, 0, 0, 0]`, as they do for the
+first transcript. The nine proofs with more work need 285,212,672 expected
+grinding candidates, without the first proofs.
+
+**First proofs need more work.** Four children share the error budget of two, and
+the work of most single chains is not enough. `MoreWork` in
+[late.rs](../core/rvm/src/proof/late.rs) is the same relation with more work in
+every query round. Tables, constraints, queries and the fixed commitment stay.
+
+| First proof | Single chain | Below `Aggregate4` | m |
+|---|---|---|---:|
+| N25 | 16 bits each | `AGG4_N25`, 18 bits each | 8 |
+| N26 | 16 bits each | `AGG4_N26`, 22 bits each | 10 |
+
+| Client | 16 bits | `MoreWork` |
+|---|---|---|
+| leanVM, leanPCS Rate16 | admitted | admitted |
+| ZisK | admitted | does not exist |
+| leanPCS Rate4, SP1 v2 | refused | admitted |
+| gkr-keccak, every rate and size | refused | admitted |
+
+leanPCS is admitted for the wrapper alone. With the
+[error of its client](security.md#four-children) no batch of four leanPCS leaves
+has 129 bits.
+
+**Leaf keys of four.** The aggregate enforces neither the policy of the bridges
+nor the work of the first proofs. **The last program of a leaf chain does not show
+that work.** It depends on the layout and the policy of the bridge, and more work
+changes neither. A chain with 16 bits therefore also ends in
+`AGG_SHRINK_PROGRAM` or `AGG_SHRINK_N26_PROGRAM`. The work is in the client key,
+in the first program and in the bridge program, and only the complete leaf key
+binds all of them.
+
+Compute the programs of an accepted leaf with `leaf_programs4`. It takes the
+relation and the client key, refuses first proofs that the table refuses, and
+compiles the bridge under `AGG_BRIDGE_N22`. Accept a leaf only under the chain
+key of these programs. `StarkryoshkaAggregateApp` checks the last program alone.
+That is enough for the aggregate of two and **not for this one, so do not give it
+the index of an `Aggregate4` chain.** No contract in this repository keeps an
+allowlist for batches of four yet.
+
+The `aggregate4` fixture joins the leaves leanVM, gkr-keccak, gkr-keccak and
+leanVM. The leanVM leaf is the one of the aggregate of two. The gkr-keccak leaf
+has a new first proof under `AGG4_N25` of the same pinned client. `Machine` offers
+the relation to a device backend as well. The host tests compare its row and
+lookup programs with the Rust AIR, but no route or server proves it on a GPU.
 
 ## BEEP and the L1 verifier
 

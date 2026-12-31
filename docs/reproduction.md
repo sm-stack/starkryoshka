@@ -77,7 +77,20 @@ and replays the proofs. The ignored `generate_aggregate_chain` test proves both
 bridges and children, the aggregate and its three outer layers on the CPU, and
 compares every fixture. Set `AGGREGATE_OUTPUT` to a scratch directory to write
 them instead. `python3 -m soundcalc_wrapper.aggregate` in `soundcalc/` prints
-the bound for two children of each profile.
+the bound for two and for four children of each profile.
+
+The [aggregate of four](architecture.md#four-children) has its own fixtures with
+the prefix `aggregate4`. `aggregate4_chain_verifies` compiles its keys and replays
+its proofs. The ignored `generate_aggregate4_chain` test proves everything from
+the pinned gkr-keccak client and the pinned leanVM first proof, and compares or
+writes the fixtures in the same way. The first proof under `AGG4_N25` is not a
+fixture. `vmless/aggregate4.bin` has 38,592 bytes and passes the unchanged L1
+verifier.
+
+```sh
+cargo test --release -p starkryoshka-l1-verifier --lib --features prover -- \
+  --ignored --exact tests::aggregate::chain::generate_aggregate4_chain
+```
 
 On a GPU, `cuda-prove --route aggregate` starts from the two pinned children
 `aggregate_leanvm.n20` and `aggregate_gkr_keccak.n20`. It verifies them, proves

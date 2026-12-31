@@ -117,6 +117,11 @@ leaves of VM ID 3 with an n25 or an n26 first proof. ZisK and SP1 chains need
 their own, see [leaf keys](../docs/architecture.md#flat-aggregation). Revoking a
 leaf that is not allowed reverts.
 
+These rules are for batches of two. A chain for
+[batches of four](../docs/architecture.md#four-children) can be registered next to
+it, but its leaves need more work in their first proofs, which the last program
+does not show. **Do not give `StarkryoshkaAggregateApp` the index of that chain.**
+
 The library reverts on empty and odd batches and on a leaf with VM ID 4. The
 order of the leaves matters, and one batch can hold the same leaf twice. Hashes
 are read modulo the Goldilocks prime in four lanes, so several `bytes32` values
