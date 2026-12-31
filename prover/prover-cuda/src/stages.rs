@@ -6,7 +6,6 @@ use starkryoshka_field::Fp;
 use starkryoshka_l1_verifier::vmless;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy, RvmError,
-    leanvm::Wiring,
     proof::late,
     recursion::{
         ProofReader, complete,
@@ -50,17 +49,10 @@ impl Lane<'_> {
 
 /// Fixed wiring with its commitment resident on the device.
 pub struct Fixed {
-    pub table: Arc<Vec<Fp>>,
+    /// Lets later proofs of the same program skip rebuilding the table.
+    pub table: late::RegisteredTable,
     pub key: late::Key,
     pub commitment: late::FixedCommitment,
-    /// Lets later proofs of the same program skip rebuilding the table.
-    pub wiring: Option<Wiring>,
-}
-impl Fixed {
-    /// What [`late::Prover::base_with`] needs to reuse the table.
-    pub fn registered(&self) -> Option<(&Arc<Vec<Fp>>, Wiring)> {
-        self.wiring.map(|wiring| (&self.table, wiring))
-    }
 }
 
 /// Replace a rebuilt table by the registered one, or fail if they differ. A

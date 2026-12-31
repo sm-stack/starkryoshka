@@ -52,7 +52,8 @@ impl Resident for Nodes {
     }
     fn siblings(&self, ids: &[usize]) -> Result<Vec<Digest>, VerifierError> {
         let ids: Vec<_> = ids.iter().map(|&i| i as u64).collect();
-        let offsets = offsets(self.0.len().div_ceil(2) as u64, 2, &ids).unwrap();
+        let leaves = self.0.len().div_ceil(2) as u64;
+        let offsets = offsets(leaves, leaves, 2, &ids).unwrap();
         Ok(offsets.into_iter().map(|i| self.0[i as usize]).collect())
     }
 }

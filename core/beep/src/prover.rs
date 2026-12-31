@@ -185,14 +185,6 @@ pub(crate) fn combine<const K: usize>(
     })
 }
 
-/// Prove `K` sumcheck steps of `<w, f>`, folding the low index bit. Each
-/// message also carries, per out-of-domain point, the split value: the
-/// combined claim on the rows whose low bit is one, weighted by the coins of
-/// the remaining row bits. The row answers are folded along.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one sumcheck round in protocol order"
-)]
 /// Coefficients of `sum_i f_i(X) w_i(X)` over adjacent pairs.
 fn quadratic<T>(f: &[T], w: &[Ef]) -> (Ef, Ef, Ef)
 where
@@ -214,9 +206,17 @@ where
         .reduce(zero, sum)
 }
 
-/// Fold `f` and `w` once per coin. Before the first round the caller may
-/// pass `f` as a `base` table instead, which makes that round cheaper.
-#[allow(clippy::too_many_arguments, reason = "one sumcheck state")]
+/// Prove `K` sumcheck steps of `<w, f>`, folding the low index bit. Each
+/// message also carries, per out-of-domain point, the split value: the
+/// combined claim on the rows whose low bit is one, weighted by the coins of
+/// the remaining row bits. The row answers are folded along.
+///
+/// Before the first round the caller may pass `f` as a `base` table instead,
+/// which makes that round cheaper.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one sumcheck round in protocol order"
+)]
 pub(crate) fn sumcheck<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
     mut base: Option<&[Fp]>,

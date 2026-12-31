@@ -2,14 +2,14 @@
 //! while all four coefficient tables stay available to the prover.
 use super::{
     Air, Batch, Coins, Commitment, DEGREE, Digest, Early, Ef, Fp, Key, Lookup, Openings, Point,
-    PublicInputs, QUOTIENT, Relation, Result, RvmError, StageA, StageATranscript, batch, begin,
-    bind_quotient, continuation, encode, finish, horner, main_coins, second_bus, sumcheck_round,
+    PublicInputs, QUOTIENT, RegisteredTable, Relation, Result, RvmError, StageA, StageATranscript,
+    batch, begin, bind_quotient, continuation, encode, finish, horner, main_coins, second_bus,
+    sumcheck_round,
 };
 use crate::{
     accelerator::{self, Job},
     air::Native,
     layout::COLS,
-    leanvm::Wiring,
     poly::{eq_table, interpolate},
     proof::{prover::weights, prover_arith::ProverArith},
 };
@@ -40,18 +40,22 @@ pub trait Prover {
     /// # Errors
     /// Rejects an inadmissible witness.
     fn base(&self) -> Result<BaseTables>;
-    /// Like [`Self::base`], with the registered fixed table in place of a
-    /// rebuilt copy if the compiler writes exactly that table. Otherwise it
-    /// builds both, and the caller has to compare them. Returns the
-    /// fingerprint to register with the table, if the compiler has one.
+    /// Like [`Self::base`], but take over the table of an earlier proof of
+    /// the same program if the compiler's fingerprint matches. Otherwise it
+    /// builds both tables, and the caller has to compare them. Also returns
+    /// the fixed table in the form to register.
+    ///
+    /// `registered` must belong to this very program, see [`RegisteredTable`].
     ///
     /// # Errors
     /// Same as [`Self::base`].
     fn base_with(
         &self,
-        _: Option<(&Arc<Vec<Fp>>, Wiring)>,
-    ) -> Result<(BaseTables, Option<Wiring>)> {
-        Ok((self.base()?, None))
+        _registered: Option<&RegisteredTable>,
+    ) -> Result<(BaseTables, RegisteredTable)> {
+        let base = self.base()?;
+        let table = RegisteredTable::new(base.columns[0].clone());
+        Ok((base, table))
     }
     /// Compile challenge-independent first columns together with main when possible.
     ///

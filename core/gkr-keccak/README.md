@@ -570,8 +570,9 @@ survives at least one Frobenius row by independence of the polynomial basis
 (Moore matrix). Undoing that block's Frobenius gives a nonzero linear form
 in g. Conditional on survival the remaining test is linear in f. The N25
 wrapper uses measured depth-32 row and equality counts (306,810 and 91
-at Rate16, 334,014 and 112 at Rate4). The N26 column applies the same counts
-to the larger schedule.
+at Rate16, 334,014 and 112 at Rate4). The N26 column keeps these equality
+counts but charges all 1,048,576 rows as active. `indexed` instead takes the
+measured rows and either schedule.
 The RVM checks the masking rank during native admission. The binary AIR
 does not certify this privacy condition. The registered wrapper comparison covers the two Poseidon2 suites.
 

@@ -861,11 +861,11 @@ fn n26_and_registered_tables_match_n25() -> Result<()> {
     let keccak = PublicHash::Keccak256;
     let auto = exec(None, keccak)?;
     assert_eq!(auto.schedule(), Size::N25);
-    let (small, wiring) = auto.base_with(None)?;
+    let (small, registered) = auto.base_with(None)?;
     let large = exec(Some(Size::N26), keccak)?;
     assert_eq!((large.schedule(), large.air().1), (Size::N26, Size::N26));
     assert_eq!(large.pvh, auto.pvh);
-    let (big, big_wiring) = large.base_with(None)?;
+    let (big, big_registered) = large.base_with(None)?;
     assert_eq!(small.rows, big.rows);
     for (small, big) in small.columns.iter().zip(&big.columns) {
         assert_eq!(small.len(), 64 * Size::N25.height());
@@ -879,12 +879,14 @@ fn n26_and_registered_tables_match_n25() -> Result<()> {
     drop(big);
 
     // Another proof of the same program takes over the registered table.
-    let wiring = wiring.ok_or(RvmError::Statement)?;
-    assert_ne!(big_wiring, Some(wiring));
+    let wiring = registered.wiring();
+    assert!(wiring.is_some());
+    assert_ne!(big_registered.wiring(), wiring);
+    drop(big_registered);
     let (public, proof) = prove(9)?;
     let other = BlueprintExecution::<true>::with_schedule(vk, &public, &proof, keccak, None)?;
-    let (warm, again) = other.base_with(Some((&small.columns[0], wiring)))?;
-    assert_eq!(again, Some(wiring));
+    let (warm, again) = other.base_with(Some(&registered))?;
+    assert_eq!(again.wiring(), wiring);
     assert!(alloc::sync::Arc::ptr_eq(
         &warm.columns[0],
         &small.columns[0]
@@ -895,8 +897,8 @@ fn n26_and_registered_tables_match_n25() -> Result<()> {
 
     // A different program gets its own table, which the caller then rejects.
     let foreign = exec(None, PublicHash::Poseidon2)?;
-    let (fresh, own) = foreign.base_with(Some((&small.columns[0], wiring)))?;
-    assert_ne!(own, Some(wiring));
+    let (fresh, own) = foreign.base_with(Some(&registered))?;
+    assert_ne!(own.wiring(), wiring);
     assert_ne!(fresh.columns[0], small.columns[0]);
     Ok(())
 }

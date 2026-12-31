@@ -573,6 +573,15 @@ fn cuda_resident_openings() -> Result<()> {
             assert_eq!(expected, read(gpu)?);
         }
     }
+    // The upper half of recursive D1 is padding and cannot be opened.
+    let polys: Vec<_> = input(96 * 128).chunks(128).map(<[Fp]>::to_vec).collect();
+    let encoder = b::ENCODER.get().unwrap();
+    let tree = encoder.recursive(1, &polys)?.ok_or("CUDA declined D1")?;
+    let last = (1 << 21) - 1;
+    assert_eq!(tree.open(&[last])?.len(), 33);
+    for ids in [&[last + 1][..], &[last, last + 1], &[0, (1 << 22) - 1]] {
+        assert!(tree.open(ids).is_err());
+    }
     let grinder = GRINDER.get().unwrap();
     let seed = [Fp::TWO; 4];
     assert_eq!(grinder.stage_a(seed, 17)?, CpuMock.stage_a(seed, 17)?);

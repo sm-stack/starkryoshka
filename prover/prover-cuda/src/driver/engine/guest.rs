@@ -10,7 +10,7 @@ impl GuestTree {
     fn gather(&self, ids: &[usize]) -> Result<Vec<u64>> {
         let gpu = &self.tree.gpu;
         let ids: Vec<_> = ids.iter().map(|&i| i as u64).collect();
-        crate::paths::offsets(self.tree.leaves, 2, &ids)?;
+        crate::paths::offsets(self.tree.leaves, self.tree.active_leaves, 2, &ids)?;
         let count = u32::try_from(ids.len() * self.width as usize)?;
         let indices = gpu.stream.clone_htod(&ids)?;
         let mut out = gpu.stream.alloc_zeros(count as usize)?;

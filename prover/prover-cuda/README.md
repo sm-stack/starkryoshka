@@ -231,8 +231,8 @@ until the process restarts. Wraps are still attempted.
 
 Errors are `{"error": "..."}` with status 400 (malformed HTTP, JSON or hex),
 404, 405, 408 (no complete head within 5 s or body within another 30 s), 413,
-422 (rejected key, public words or proof, too many rows for the
-schedule, or an n26 wrap on a device that is too small), 500 (prover failure) or 503 (all
+422 (rejected key, public words or proof, too many rows for the schedule, or
+an n26 wrap on a device that is too small), 500 (prover failure) or 503 (all
 wrap slots busy, with `Retry-After`). A busy server replies before it reads
 the body.
 
@@ -245,12 +245,15 @@ two public hashes, two rates and two sizes are separate programs.
 
 A cached n25 key holds about 3 GiB of device memory, and one n25 proof needs
 another 13 GiB. At n26 these are 4 and 20 GiB, so n26 needs a card with 32 GB.
-While an n26 wrap runs, idle keys are evicted until its proof fits. The server therefore lowers `--max-cached-vks` to what fits at
-startup, four on an RTX 5090 with two lanes, and reports the result in
-`/health`. Beyond that it evicts the least recently used key that no wrap is
-using. If all are in use, a wrap with a new key waits. Cached keys and running
-stages share one memory budget, so more cached keys leave less room for
-concurrent stages.
+While an n26 wrap runs, idle keys are evicted until its proof fits. The server
+therefore lowers `--max-cached-vks` to what fits at startup, four on an RTX
+5090 with two lanes, and reports the result in `/health`. Beyond that it
+evicts the least recently used key that no wrap is using. If all are in use, a
+wrap with a new key waits. Later wraps queue behind it, even those with a
+cached key, while the admitted ones finish. Cached keys and running stages
+share one memory budget, so more cached keys leave less room for concurrent
+stages. A small stage may start before a larger one that waits for memory, but
+at most eight do so before the larger one gets its turn.
 
 ## Row zerocheck and guest opening
 

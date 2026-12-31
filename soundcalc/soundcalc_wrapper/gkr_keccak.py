@@ -158,8 +158,15 @@ def paired_opening(n, rate):
     return terms
 
 
-def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16):
-    """One paired WHIR opening and N25. SHAKE is a sizing estimate only."""
+def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16,
+            profile=track2.N25):
+    """One paired WHIR opening and the selected first proof, N25 or N26.
+
+    Active rows are those of the verifier circuit. They do not depend on the
+    schedule, which only adds padding. SHAKE is a sizing estimate only.
+    """
+    if profile not in (track2.N25, track2.N26):
+        raise ValueError("unsupported first proof")
     if rate not in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
         raise ValueError("unsupported indexed profile")
     if equalities <= 0:
@@ -168,7 +175,7 @@ def indexed(batch, index_n, active_rows, equalities, rate=leanpcs.RATE16):
                 if not k.startswith("leanVM"))
     n = max(blueprint_dimensions(batch)[2], index_n + 1)
     return {
-        "wrapper": fixed + leanpcs.dedicated(track2.N25, active_rows=active_rows,
+        "wrapper": fixed + leanpcs.dedicated(profile, active_rows=active_rows,
                                               equalities=equalities),
         "piop": Fraction(sum(indexed_terms(batch, index_n).values()), leanpcs.E),
         "paired": sum(paired_opening(n, rate).values()),
@@ -180,6 +187,9 @@ if __name__ == "__main__":
         indexed_budget = indexed(*shape, rate=rate)
         print(f"Indexed Rate{1 << rate} N25", {k: leanpcs.bits(v) for k, v in indexed_budget.items()},
               "conditional total", leanpcs.bits(sum(indexed_budget.values())))
+        full = indexed(65536, 20, 1 << 20, 160, rate, track2.N26)
+        print(f"Indexed Rate{1 << rate} N26, B = 65536 at full height",
+              leanpcs.bits(sum(full.values())))
     for suite in (leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE):
         print("Blueprint N26 estimate", suite, leanpcs.bits(sum(blueprint(suite).values())))
     for rate in (leanpcs.RATE16, leanpcs.RATE4):

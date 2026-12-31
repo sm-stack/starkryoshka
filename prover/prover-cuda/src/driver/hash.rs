@@ -57,8 +57,9 @@ impl Gpu {
 
     /// Hash a tree whose leaves from `active` on are zero digests. Nodes that
     /// cover only such leaves equal one constant per level. They stay
-    /// unwritten below the last 64 nodes, where no path of an active leaf
-    /// needs them as long as `active` is a multiple of a quarter tree.
+    /// unwritten below the last 64 nodes. No path of an active leaf needs
+    /// them, since `active` has to be a multiple of a quarter tree. The paths
+    /// of padding leaves do, so [`crate::paths::offsets`] rejects those.
     pub(super) fn padded_tree(
         &self,
         arena: &mut Buf,
@@ -68,7 +69,9 @@ impl Gpu {
         let mut src = 0u32;
         let mut levels = 0;
         assert!(count >= 64 && count.is_power_of_two() && count.ilog2().is_multiple_of(2));
-        assert!(active > 0 && active <= count && active.is_multiple_of(count / 4));
+        if active == 0 || active > count || !active.is_multiple_of(count / 4) {
+            return Err(format!("cannot pad {active} active leaves to {count}").into());
+        }
         while count > 64 {
             let dst = src + 4 * count;
             count /= 4;

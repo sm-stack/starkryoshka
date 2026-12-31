@@ -1,4 +1,5 @@
 """Pin arithmetic dimensions, WHIR openings and wrapper profiles."""
+from dataclasses import replace
 from fractions import Fraction
 import json
 from math import ceil
@@ -8,6 +9,9 @@ import re
 import pytest
 
 from soundcalc_wrapper import gkr_keccak as gkr, leanpcs, track2
+
+# Rows of the first proof by the log degree of its schedule.
+HEIGHT = {25: 1 << 19, 26: 1 << 20}
 
 
 @pytest.mark.parametrize("rate,profile,bits", [
@@ -114,11 +118,12 @@ def test_indexed_materialized_n25(rate, shape, rows, checks, bits):
 @pytest.mark.parametrize("batch", [1 << log for log in range(6, 17)])
 @pytest.mark.parametrize("index_n", range(16, 27))
 @pytest.mark.parametrize("rate", [leanpcs.RATE16, leanpcs.RATE4, leanpcs.SHAKE])
-def test_indexed_full_height(batch, index_n, rate):
-    # Budget the full N25 table at the pinned equality count. This checks
+@pytest.mark.parametrize("profile", [track2.N25, track2.N26])
+def test_indexed_full_height(batch, index_n, rate, profile):
+    # Budget the full table at the pinned equality count. This checks
     # the error model independently of whether a specific circuit fits.
     n = max(gkr.blueprint_dimensions(batch)[2], index_n + 1)
-    terms = gkr.indexed(batch, index_n, 1 << 19, 160, rate)
+    terms = gkr.indexed(batch, index_n, HEIGHT[profile.log_degree], 160, rate, profile)
     degrees = gkr.indexed_terms(batch, index_n)
     assert degrees["incidence sumcheck"] == (12 if batch > 4096 else 11) * index_n
     assert degrees["address sumcheck"] == (9 if batch > 4096 else 8) * index_n
@@ -132,7 +137,47 @@ def test_indexed_full_height(batch, index_n, rate):
     assert sum(terms.values()) <= Fraction(1, 1 << 129)
 
 
+@pytest.mark.parametrize("rate,shape", [
+    (leanpcs.RATE16, gkr.INDEXED_N25), (leanpcs.RATE4, gkr.INDEXED_N25_RATE4),
+])
+def test_indexed_schedules(rate, shape):
+    # Only the wrapper depends on the size of the first proof.
+    default = gkr.indexed(*shape, rate=rate)
+    small = gkr.indexed(*shape, rate=rate, profile=track2.N25)
+    large = gkr.indexed(*shape, rate=rate, profile=track2.N26)
+    assert default == small
+    assert {k for k in small if small[k] != large[k]} == {"wrapper"}
+    rows, checks = shape[2:]
+    delta = [leanpcs.dedicated(p, active_rows=rows, equalities=checks)
+             for p in (track2.N25, track2.N26)]
+    assert large["wrapper"] - small["wrapper"] == delta[1] - delta[0]
+    assert sum(large.values()) <= Fraction(1, 1 << 129)
+
+
+@pytest.mark.parametrize("profile", [track2.N25, track2.N26])
+def test_indexed_row_boundary(profile):
+    height = HEIGHT[profile.log_degree]
+    totals = [sum(gkr.indexed(65536, 20, rows, 160, leanpcs.RATE4, profile).values())
+              for rows in (1, height - 1, height)]
+    assert totals == sorted(set(totals))
+    for rows in (0, height + 1):
+        with pytest.raises(ValueError, match="active rows"):
+            gkr.indexed(65536, 20, rows, 160, leanpcs.RATE4, profile)
+
+
+def test_schedule_heights_match_rust():
+    source = (Path(__file__).resolve().parents[2] / "core/rvm/src/gkr_keccak/tests.rs").read_text()
+    # BlueprintSchedule::for_rows switches sizes at exactly these row counts.
+    sizes = re.findall(r"\(([\d_]+), (?:Some\(Size::N(\d+)\)|None)\)", source)
+    limits = [(int(rows), int(size or 0)) for rows, size in sizes]
+    small, large = HEIGHT[25], HEIGHT[26]
+    assert limits == [(1, 25), (small, 25), (small + 1, 26), (large, 26), (large + 1, 0)]
+
+
 def test_bad_indexed_shape():
+    other = replace(track2.N25, log_inv_rate=2)
+    with pytest.raises(ValueError, match="first proof"):
+        gkr.indexed(2048, 17, 1 << 18, 124, profile=other)
     for bad in (32, 8193, 65537, 131072):
         with pytest.raises(ValueError):
             gkr.blueprint_dimensions(bad)

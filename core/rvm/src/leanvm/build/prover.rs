@@ -1,16 +1,14 @@
 //! Build both late tables from one compilation of the base columns.
-use super::{
-    Base, Binary, Columns, Compiled, Execution, HEIGHT, Program, Result, RvmError, Wiring, slot,
-};
+use super::{Base, Binary, Columns, Compiled, Execution, HEIGHT, Program, Result, RvmError, slot};
 use crate::leanvm::{
     Air, CANON, END, Ef, Fp, LeanVm, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
     late_terms, main_terms, parts,
 };
 use crate::{
     air::Native,
-    proof::late::{BaseTables, Early, Lookup, Point, Prover, QUOTIENT},
+    proof::late::{BaseTables, Early, Lookup, Point, Prover, QUOTIENT, RegisteredTable},
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
 
 #[cfg(all(test, feature = "test-vectors"))]
@@ -333,15 +331,15 @@ impl<T: Program> Prover for Binary<T> {
     }
     fn base_with(
         &self,
-        registered: Option<(&Arc<Columns>, Wiring)>,
-    ) -> Result<(BaseTables, Option<Wiring>)> {
-        let reused = registered.map(|(fixed, wiring)| self.compile_with(fixed, wiring));
+        registered: Option<&RegisteredTable>,
+    ) -> Result<(BaseTables, RegisteredTable)> {
+        let reused = registered.map(|table| self.compile_with(table));
         let compiled = match reused.transpose()?.flatten() {
             Some(compiled) => compiled,
             None => self.compile()?,
         };
-        let wiring = compiled.wiring;
-        Ok((compiled.into(), Some(wiring)))
+        let table = RegisteredTable::compiled(compiled.base[0].clone(), compiled.wiring);
+        Ok((compiled.into(), table))
     }
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
         // Compiler::emit appends exactly one quotient per output, in wire

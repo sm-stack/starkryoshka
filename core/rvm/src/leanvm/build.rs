@@ -5,7 +5,10 @@ use super::{
     WIRE, WORK,
 };
 use crate::{
-    proof::{Result, RvmError},
+    proof::{
+        Result, RvmError,
+        late::{RegisteredTable, Wiring},
+    },
     witness::permutation,
 };
 use alloc::{sync::Arc, vec, vec::Vec};
@@ -52,15 +55,6 @@ pub(crate) struct Builder {
     next: usize,
     pub(crate) zero: Port,
     counts: Vec<usize>,
-}
-/// Fingerprint of every write to the fixed columns, in program order. Equal
-/// fingerprints let a proof take its registered table instead of a rebuilt
-/// copy. This is no security check. The root in the verifying key binds the
-/// table, so a wrong match can only produce a proof that fails to verify.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Wiring {
-    lanes: [u64; 2],
-    rows: usize,
 }
 impl Wiring {
     // Digits of pi.
@@ -121,6 +115,7 @@ impl Builder {
         }
     }
     /// Rows emitted so far.
+    #[cfg(feature = "gkr-keccak")]
     pub(crate) fn rows(&self) -> usize {
         self.next
     }
@@ -405,20 +400,17 @@ impl<T> Binary<T> {
         T::emit(self, &mut b)?;
         Ok(b.finish())
     }
-    /// Emit main next to a registered fixed table, or `None` if this program
-    /// does not write exactly that table.
-    pub(crate) fn compile_with(
-        &self,
-        fixed: &Arc<Columns>,
-        wiring: Wiring,
-    ) -> Result<Option<Compiled>>
+    /// Emit main next to the registered fixed table, or `None` if the
+    /// fingerprint of this program differs from the registered one.
+    pub(crate) fn compile_with(&self, registered: &RegisteredTable) -> Result<Option<Compiled>>
     where
         T: Program,
     {
         let mut b = Builder::main_only(T::height(self));
         T::emit(self, &mut b)?;
         let mut compiled = b.finish();
-        if compiled.wiring != wiring || fixed.len() != compiled.base[1].len() {
+        let fixed = registered.table();
+        if registered.wiring() != Some(compiled.wiring) || fixed.len() != compiled.base[1].len() {
             return Ok(None);
         }
         compiled.base[0] = Arc::clone(fixed);

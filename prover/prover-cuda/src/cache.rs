@@ -2,7 +2,10 @@
 //! device memory. Entries in use are never evicted, so the limits bound the
 //! live values and not only the reachable ones.
 use crate::Result;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+};
 
 type Entries<K, V> = Vec<(K, Arc<Slot<V>>)>;
 
@@ -18,9 +21,16 @@ pub(crate) struct Need {
 pub(crate) struct Cache<K: PartialEq, V> {
     capacity: usize,
     memory: u64,
+    state: Mutex<State<K, V>>,
+    /// Signals a dropped lease or an admission.
+    changed: Condvar,
+}
+struct State<K, V> {
     // Least recently used first.
-    entries: Mutex<Entries<K, V>>,
-    released: Condvar,
+    entries: Entries<K, V>,
+    /// Tickets of the requests not admitted yet, in order of arrival.
+    waiting: VecDeque<u64>,
+    next: u64,
 }
 struct Slot<V> {
     need: Need,
@@ -42,8 +52,12 @@ impl<K: PartialEq, V> Cache<K, V> {
         Self {
             capacity: capacity.max(1),
             memory,
-            entries: Mutex::default(),
-            released: Condvar::new(),
+            state: Mutex::new(State {
+                entries: Vec::new(),
+                waiting: VecDeque::new(),
+                next: 0,
+            }),
+            changed: Condvar::new(),
         }
     }
     pub fn capacity(&self) -> usize {
@@ -51,31 +65,49 @@ impl<K: PartialEq, V> Cache<K, V> {
     }
     /// Number of finished values.
     pub fn len(&self) -> usize {
-        let entries = self.lock();
-        entries.iter().filter(|e| e.1.value.get().is_some()).count()
+        let state = self.lock();
+        let entries = state.entries.iter();
+        entries.filter(|e| e.1.value.get().is_some()).count()
     }
-    fn lock(&self) -> MutexGuard<'_, Entries<K, V>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State<K, V>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Find or add `key`, evicting the oldest idle entries for lack of room.
-    /// Blocks while the entries in use leave none. Hold no other lease or
-    /// permit here. The caller checks that `need` fits on its own.
+    /// Blocks while the entries in use leave none. The caller checks that
+    /// `need` fits on its own.
+    ///
+    /// Requests are admitted in order of arrival. While one waits for room,
+    /// even a hit queues behind it, since a steady stream of hits would keep
+    /// its entry in use forever. Admitted wraps never come back here, so they
+    /// finish and make room. This needs callers to hold no other lease or
+    /// permit.
     pub fn lease(&self, key: K, need: Need) -> Lease<'_, K, V> {
-        let mut entries = self.lock();
-        while !self.fits(&entries, &key, need) {
+        let mut state = self.lock();
+        let ticket = state.next;
+        state.next += 1;
+        state.waiting.push_back(ticket);
+        loop {
+            let first = state.waiting.front() == Some(&ticket);
+            if first && self.fits(&state.entries, &key, need) {
+                break;
+            }
             let idle = |e: &(K, Arc<Slot<V>>)| e.0 != key && Arc::strong_count(&e.1) == 1;
-            if let Some(i) = entries.iter().position(idle) {
-                let evicted = entries.remove(i);
+            let oldest = state.entries.iter().position(idle).filter(|_| first);
+            if let Some(i) = oldest {
+                let evicted = state.entries.remove(i);
                 // Release its memory unlocked, and before waiting for others
                 // that may need it.
-                drop(entries);
+                drop(state);
                 drop(evicted);
-                entries = self.lock();
+                state = self.lock();
             } else {
-                let guard = self.released.wait(entries);
-                entries = guard.unwrap_or_else(PoisonError::into_inner);
+                let guard = self.changed.wait(state);
+                state = guard.unwrap_or_else(PoisonError::into_inner);
             }
         }
+        state.waiting.pop_front();
+        self.changed.notify_all();
+        let entries = &mut state.entries;
         let entry = match entries.iter().position(|e| e.0 == key) {
             Some(i) => entries.remove(i),
             None => {
@@ -124,14 +156,14 @@ impl<K: PartialEq, V> Lease<'_, K, V> {
 }
 impl<K: PartialEq, V> Drop for Lease<'_, K, V> {
     fn drop(&mut self) {
-        let mut entries = self.cache.lock();
+        let mut state = self.cache.lock();
         let slot = self.slot.take().unwrap();
         // The store and this lease are the last owners of a failed build.
         if slot.value.get().is_none() && Arc::strong_count(&slot) == 2 {
-            entries.retain(|e| !Arc::ptr_eq(&e.1, &slot));
+            state.entries.retain(|e| !Arc::ptr_eq(&e.1, &slot));
         }
         drop(slot);
-        self.cache.released.notify_all();
+        self.cache.changed.notify_all();
     }
 }
 
@@ -185,8 +217,6 @@ mod tests {
             let waiting = scope.spawn(|| touch(&cache, 4).1);
             thread::sleep(Duration::from_millis(20));
             assert!(!waiting.is_finished());
-            // A hit needs no room.
-            assert!(touch(&cache, 1).1);
             drop(full);
             assert!(!waiting.join().unwrap());
         });
@@ -243,6 +273,58 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
+    /// Wait until `n` requests queue for admission. Gives up after a while,
+    /// so that a broken queue fails the test and does not hang it.
+    fn queued<V>(cache: &Cache<u32, V>, n: usize) {
+        for _ in 0..2000 {
+            if cache.lock().waiting.len() == n {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // The small key alone would stay in use forever if hits could overtake.
+    #[test]
+    fn hits_queue_behind_a_request_that_waits_for_room() {
+        let small = Need {
+            resident: 3,
+            stage: 13,
+        };
+        let large = Need {
+            resident: 4,
+            stage: 20,
+        };
+        // One small wrap in use excludes a large one, and the reverse.
+        let cache = Cache::<u32, ()>::new(4, 26);
+        let order = Mutex::new(Vec::new());
+        let wrap = |key, need, name| {
+            let lease = cache.lease(key, need);
+            order.lock().unwrap().push(name);
+            lease.get_or_build(|| Ok(())).unwrap();
+        };
+        let mut held = Some(cache.lease(1, small));
+        thread::scope(|scope| {
+            let large = scope.spawn(|| wrap(2, large, "large"));
+            queued(&cache, 1);
+            let hits: Vec<_> = (2..5)
+                .map(|n| {
+                    let hit = scope.spawn(|| wrap(1, small, "hit"));
+                    queued(&cache, n);
+                    hit
+                })
+                .collect();
+            // The admitted wrap still finishes, and everyone follows.
+            let lease = held.take().unwrap();
+            lease.get_or_build(|| Ok(())).unwrap();
+            drop(lease);
+            large.join().unwrap();
+            hits.into_iter().for_each(|hit| hit.join().unwrap());
+        });
+        assert_eq!(order.into_inner().unwrap(), ["large", "hit", "hit", "hit"]);
+        assert!(cache.lock().waiting.is_empty());
+    }
+
     #[test]
     fn one_build_serves_concurrent_wraps() {
         let cache = Cache::new(1, 0);
@@ -271,7 +353,7 @@ mod tests {
         let lease = cache.lease(1, Need::default());
         assert!(lease.get_or_build(|| Err("build".into())).is_err());
         drop(lease);
-        assert!(cache.lock().is_empty());
+        assert!(cache.lock().entries.is_empty());
         let panics = || {
             cache
                 .lease(1, Need::default())
@@ -279,7 +361,7 @@ mod tests {
                 .is_ok()
         };
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(panics)).is_err());
-        assert!(cache.lock().is_empty());
+        assert!(cache.lock().entries.is_empty());
         assert!(
             !cache
                 .lease(1, Need::default())

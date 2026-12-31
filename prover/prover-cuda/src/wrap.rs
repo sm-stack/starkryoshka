@@ -173,6 +173,11 @@ impl WrapService {
 
     fn admit<const LIGHT: bool>(&self, request: &WrapRequest) -> Result<WrapResponse, WrapError> {
         let mut clock = Clock::start();
+        // An explicit size that can never run costs neither a lane nor a
+        // verification. The automatic choice is only known after both.
+        if let Some(schedule) = request.schedule {
+            self.check_memory(schedule)?;
+        }
         let vk = BlueprintVk::<Poseidon2<LIGHT>>::from_bytes(&request.vk_bytes)
             .map_err(|e| WrapError::Invalid(format!("verifying key: {e}")))?;
         let proof = SuccinctProof::from_bytes(&request.proof_bytes)
@@ -199,11 +204,14 @@ impl WrapService {
             commitment: vk.commitment(),
             index_root: encode(vk.index_root()),
         };
-        if let Some(budget) = &self.budget {
-            check_memory(exec.schedule(), budget.total()).map_err(WrapError::Invalid)?;
-        }
+        self.check_memory(id.schedule)?;
         self.prove(lane.index, id, exec, clock)
             .map_err(|e| WrapError::Internal(e.to_string()))
+    }
+
+    fn check_memory(&self, schedule: WrapSchedule) -> Result<(), WrapError> {
+        let memory = self.budget.as_ref().map_or(u64::MAX, |b| b.total());
+        check_memory(schedule, memory).map_err(WrapError::Invalid)
     }
 
     fn prove<const LIGHT: bool>(
@@ -223,20 +231,20 @@ impl WrapService {
         let lease = self.programs.lease(id, need);
         let timer = phase("prep");
         // The compiler emits the fixed columns together with the witness. For
-        // a registered program it only checks that they would be the same.
-        let registered = lease.get().and_then(|p| p.fixed.registered());
-        let (mut base, wiring) = prover_pool()?.install(|| exec.base_with(registered))?;
+        // a registered program it only takes their fingerprint. `id` covers
+        // everything the columns depend on, so this is the same program.
+        let registered = lease.get().map(|p| &p.fixed.table);
+        let (mut base, table) = prover_pool()?.install(|| exec.base_with(registered))?;
         let (program, cached_fixed) = lease.get_or_build(|| {
             let memory = self.budget.as_ref().map(|b| b.reserve(need.resident));
-            let table = base.columns[0].clone();
             // The reservation already covers this commitment.
-            let commitment = lane.run(0, || late::FixedCommitment::new(&air, table.clone()))??;
+            let columns = table.table().clone();
+            let commitment = lane.run(0, || late::FixedCommitment::new(&air, columns))??;
             Ok(Program {
                 fixed: Fixed {
                     key: exec.key(commitment.commitment()),
                     table,
                     commitment,
-                    wiring,
                 },
                 keys: OnceLock::new(),
                 _memory: memory,
@@ -246,10 +254,9 @@ impl WrapService {
             table,
             key,
             commitment,
-            ..
         } = &program.fixed;
         if cached_fixed {
-            reuse(table, &mut base.columns[0])?;
+            reuse(table.table(), &mut base.columns[0])?;
         }
         let public = PublicInputs {
             zkvm_id: late::Air::zkvm_id(&air),
@@ -423,6 +430,78 @@ mod tests {
             error,
             "wrapping at n26 needs 24 GiB of free device memory, found 20.0"
         );
+    }
+
+    // Runs without the device, whose memory the budget stands for.
+    #[test]
+    fn an_explicit_size_beyond_the_device_is_rejected_first() {
+        let memory = 20 << 30;
+        let service = WrapService {
+            lanes: Lanes::new(1),
+            budget: Some(Arc::new(Budget::new(memory))),
+            programs: Cache::new(1, memory),
+        };
+        // Neither the key nor the proof parse, so this has to come before
+        // both, and the only lane is taken.
+        let _lane = service.lanes.acquire();
+        let mut request = WrapRequest {
+            profile: WrapProfile::Rate4,
+            hash: WrapHash::Keccak256,
+            vk_bytes: Vec::new(),
+            public: Vec::new(),
+            proof_bytes: Vec::new(),
+            schedule: Some(WrapSchedule::N26),
+        };
+        let mut reason = |schedule| {
+            request.schedule = schedule;
+            service.wrap(&request).unwrap_err().to_string()
+        };
+        let error = "wrapping at n26 needs 24 GiB of free device memory, found 20.0";
+        assert_eq!(reason(Some(WrapSchedule::N26)), error);
+        for schedule in [None, Some(WrapSchedule::N25)] {
+            assert!(reason(schedule).starts_with("verifying key: "));
+        }
+    }
+
+    /// Two wraps of a small key overlap at all times. Each runs its stages
+    /// under the real memory needs. A large wrap in between has to finish.
+    #[test]
+    fn mixed_sizes_finish_under_sustained_small_traffic() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        // One n25 and one n26 tree leave 21 GiB, just over the 20 of n26.
+        let budget = Arc::new(Budget::new(28 << 30));
+        let cache = Cache::new(5, budget.total());
+        let (done, wraps) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let wrap = |schedule| {
+            let need = need(schedule);
+            let lease = cache.lease(schedule, need);
+            let build = || Ok(budget.reserve(need.resident));
+            lease.get_or_build(build).unwrap();
+            for gib in [need.stage >> 30, 3, 8, 1, 1] {
+                let _permit = budget.acquire(gib << 30);
+                std::thread::yield_now();
+            }
+            wraps.fetch_add(1, SeqCst);
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(SeqCst) {
+                        wrap(WrapSchedule::N25);
+                    }
+                });
+            }
+            while wraps.load(SeqCst) < 3 {
+                std::thread::yield_now();
+            }
+            for _ in 0..20 {
+                wrap(WrapSchedule::N26);
+            }
+            done.store(true, SeqCst);
+        });
+        assert_eq!(cache.len(), 2);
+        // Only the two trees still hold memory.
+        drop(budget.acquire(21 << 30));
     }
 
     #[test]
