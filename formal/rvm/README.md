@@ -38,7 +38,7 @@ no more than these do. Read them where a claim names them:
 | `Chips` | `port`, the equations of each chip, `equation`, `evaluate`, `cosetFold`, `foldValues`, `Reads`, `gateLane`, `dotLane`, `compressionFolding` |
 | `Poseidon2` | `permute`, `first`, `second`, `third`, `IsTrace` |
 | `Memory` | `Bus.term`, `Bus.publicTerm`, `Bus.lookup`, `Bus.rowConstraint`, `Bus.Balanced`, `Bus.Separates`, `Trace`, `Trace.next`, `Trace.constraint`, `Trace.Accepted`, `Trace.memory` |
-| `Chain` | `Digest.ofState`, `quaternaryLeaf`, `quaternaryLeaf8`, `quaternaryLeaf16`, `quaternaryNode`, `merkleRoot`, `pathIndex`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.Alone`, `Trace.Opens` |
+| `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 | `Transcript` | `transcriptInput`, `challenge` |
 
@@ -72,8 +72,8 @@ commands.
   pinned shrink program.
 - `Compiled/Machines` also has the modulus, one half, the capacity tags of the program
   hash and the transcript, the tags of tree leaves and nodes, the batch tag, the fold
-  generator, the aggregate ID, the first public cell and the lanes of `AGGREGATE_VKEY_V1`. `compiled_constants_agree` compares them with
-  the constants of the models.
+  generator, the aggregate ID, the first public cell and the lanes of `AGGREGATE_VKEY_V1`.
+  `compiled_constants_agree` compares them with the constants of the models.
 - `Compiled/Production` comes from the programs of both keys. The test compiles
   both aggregates with their child verifiers and checks that their keys under
   `Policy::AGG_BRIDGE_N22` and their program digests are `Aggregate::KEY` and
@@ -99,7 +99,8 @@ commands.
   denominators of all 24 lookup terms, the 14 lookup equations, the public sum and the
   whole constraint. It also has the output of `Poseidon2::permute` on 16 lanes, of
   `quaternary::leaf` on eight cells and on sixteen base elements, of `quaternary::node`,
-  and of `aggregate_public_hash` on two and on four leaves, as bytes.
+  and of `aggregate_public_hash` on two and on four leaves, as bytes. One opening is in a
+  tree with two levels. `Tree::verify` accepts it at its index and at no other.
 - `Compiled/Budget` has the exact fractions of `soundcalc`: the frozen tail, the
   schedules of an aggregate, the bridge of a single chain, and the first proof and
   client errors of all 15 and 17 admitted profiles and of the refused ones. The
@@ -136,16 +137,22 @@ commands.
   entries below `2^15` (`unpack_pack`), and so `pack` is injective on these rows
   (`pack_injective`). The `decode` functions read the rows of `Circuit` from a chunk.
 - `Production`: the commitments inside the programs of `Aggregate::KEY` and
-  `Aggregate4::KEY`. `ProductionSlice.Satisfies` reads the rows from the packed
-  chunks and requires every lane of them, also the lanes of a child verifier.
+  `Aggregate4::KEY`. `ProductionSlice.Satisfies` reads the rows of the commitment from
+  the packed chunks and requires every lane of them, also the lanes of a child verifier
+  that share a row with the commitment. It says nothing about the field `chains`, the
+  second row of every fold of the program. This is metadata for `Canonical` and
+  `Trace.Absorbs`.
   `Spec/Inputs` calls the two slices `aggregate2CommitSlice` and `aggregate4CommitSlice`,
   and the statement cells of the children `aggregate2ChildPorts` and
   `aggregate4ChildPorts`. The claim about them is
   `aggregate_k2_k4_commit_sound_complete_and_separated`.
   - `aggregate_commit_slices_canonical`: all words are below the modulus, all control
     entries below `2^15`, every position lies in the block of its chip in
-    `Compiled/Machines`, and the named cells have the constants of the commitment. The
-    Merkle chains of all folds of the program are disjoint ranges of permutations.
+    `Compiled/Machines`, and the named cells have the constants of the commitment. This
+    includes the control entries of `chains`. There is one entry for each fold of the
+    layout, and the entries of the folds of the commitment are the second rows of these
+    folds. The Merkle chains of all folds of the program, also of the child verifiers, are
+    pairwise disjoint ranges of the chain permutations.
   - `aggregate_commit_slices_pin_cells`: both slices name exactly the fixed and public
     cells that the constraints of every machine pin.
   - `production_commit2_sound` and `production_commit4_sound`: an assignment that
@@ -223,24 +230,37 @@ commands.
     index lane is the position of the path, and column 19 is the point `7 g^index`. It holds
     for any number of blocks and levels. `generator_levels` says that the generator of the
     row fixes the number of levels.
-  - `chain_sound` needs that no other chain of the program starts inside of this one
-    (`Alone`). A trace does not imply this by itself. If a program let a second chain start
-    there, the first fold would receive the digest of the second.
+  - `chain_sound` needs that no chain of the program starts in the half-open interval
+    `(first, last]` of the permutations of this one (`Alone`). A trace does not imply this by
+    itself. If a program let a second chain start there, the first fold would receive the
+    digest of the second. `Canonical` says more about the exported chains: their ranges are
+    pairwise disjoint.
   - `compression_chain_ends`: with two permutations and the generator `ROOT16` the point is
     `7`, and the digest is `quaternaryLeaf8` of the first eight cells.
 - `Trace`: an accepted trace in terms of the models above.
   - `gate_row`, `dot_row`, `digit_row`, `sbox_row` and `equality_row`: each such row
     satisfies on the memory the instructions in its chunk of the program hash.
-  - `extension_fold_row` and `base_fold_row`: the two rows of a fold authenticate each leaf
-    for the cells of its root and index, and fold it at the point of this index. The leaf,
-    coins, value, point, index, generator and digests are cells that the chunks name.
+  - `extension_fold_row`: if the two chunks of an extension fold decode and `Alone` holds for
+    its chain, the row does two things from the same leaf cell on (`FoldRow.Opens`). The
+    chain authenticates `4 * blocks` consecutive extension cells for the cells of the root
+    and the index, where `0 < blocks` and `blocks + path.length = f.permutations`. The value
+    is `Chips.cosetFold` of sixteen cells: it folds them over the coset of the point of this
+    index. Both are about the same cells if `blocks = 4`. A compression of the commitment has
+    `blocks = 2`, so only the first eight of its sixteen cells are authenticated.
+  - `base_fold_row`: the two rows of a base fold authenticate all sixteen elements of both
+    leaves, at the same index, and fold the combination of the two leaves over the coset of
+    the point.
+  - The leaf, coins, value, point, index, generator and digests of a fold are cells that its
+    chunks name.
   - `alone`: if the chunks of a program name disjoint chains, `Alone` holds for all of its
-    folds. The kernel checks this for both keys, on all 213 and 426 chains.
+    folds. The kernel checks that they are disjoint for both keys, on all 213 and 426 chains.
   - `program_digest`: the claimed program digest is the sponge hash of the chunks.
-  - `slice_satisfies`: the trace satisfies each `ProductionSlice` whose chunks it absorbs
-    (`Absorbs`), with `quaternaryLeaf8` for the compression. `accepted_commits2` and
-    `accepted_commits4` add the soundness of `Production`: such a trace with the program
-    digest of either key commits to the statements in the cells of its children.
+  - `slice_satisfies`: the trace satisfies each `ProductionSlice` whose chunks it absorbs,
+    with `quaternaryLeaf8` for the compression. `Absorbs` covers the chunks of the commitment
+    and the second row of every fold in the whole program, also of the child verifiers.
+    `accepted_commits2` and `accepted_commits4` add the soundness of `Production`: such a
+    trace with the program digest of either key commits to the statements in the cells of
+    its children.
 - `Transcript`: `transcript_tape` says that the permutations after the program hash are an
   overwrite sponge over the cells of the first tape, which starts again at each restart,
   and that the second tape has its challenges. By `transcriptInput_segment` the part from
@@ -291,24 +311,27 @@ For an accepted trace it is `quaternaryLeaf8`.
   statement is checked by the Rust test and not in Lean.
 - **Hand-written models.** The formulas restate `core/rvm/src`. `Drift` compares
   every chip, the selectors, the lookup argument and the whole constraint with Rust at
-  one row and two layouts, one permutation, three tree hashes and the native commitment of
-  two batches. This detects drift and does not prove that the formulas are equal. No
-  sample is a batch that the native commitment refuses. `Pack` is compared on the exported
-  chunks, whose rows must be those of `Compiled/Commit`. The size limits in `Layout.Valid`
-  have no such comparison. `Trace.next` and the running sum read zero after the
-  last row, because the shifted kernel in `kernels` of `core/rvm/src/proof.rs` does not wrap
-  around. `Drift` samples a single row with its next columns given, so it cannot detect
-  another rule there.
+  one row and two layouts, one permutation, three tree hashes, one path of two levels and
+  the native commitment of two batches. This detects drift and does not prove that the
+  formulas are equal. No sample is a batch that the native commitment refuses. `Pack` is
+  compared on the exported chunks, whose rows must be those of `Compiled/Commit`. The size
+  limits in `Layout.Valid` have no such comparison. `Trace.next` and the running sum read
+  zero after the last row, because the shifted kernel in `kernels` of
+  `core/rvm/src/proof.rs` does not wrap around. `Drift` samples a single row with its next
+  columns given, so it cannot detect another rule there.
 - **Existence of accepted traces.** No theorem builds a trace with `Trace.Accepted`. So it
   is not mechanized that the theorems about accepted traces are not vacuous. The Rust tests
   prove and verify aggregates of two and four children, under keys of a test policy.
 - **The program behind the digest.** An accepted trace with the digest of a key absorbs
-  chunks with this sponge hash (`program_digest`). That the chunks of the commitment are
-  among them is the hypothesis `Trace.Absorbs`, the only one about the trace apart from
-  `Trace.Accepted`. The program of the key has these chunks and the same hash, so if the
-  trace absorbs another program, the two collide. The collision resistance of the sponge
-  connects the digest to `Trace.Absorbs`, and it is assumed. Lean does not recompute the
-  digest of a key.
+  chunks with this sponge hash (`program_digest`). That the exported chunks are among them
+  is the hypothesis `Trace.Absorbs`, the only one about the trace apart from
+  `Trace.Accepted`. It covers the chunks of the commitment and the second row of every fold
+  in the entire program, also of the child verifiers. Those second rows are needed because
+  they establish that all Merkle chains are disjoint, and without this a chain of the
+  commitment could end in the digest of another one. The program of the key has all of
+  these chunks and the same hash, so if the trace absorbs another program, the two
+  collide. The collision resistance of the sponge connects the digest to `Trace.Absorbs`,
+  and it is assumed. Lean does not recompute the digest of a key.
 - **Collision resistance.** That collisions of `quaternaryLeaf8`, of the tree over
   `quaternaryNode` and of the program hash are hard to find is assumed.
 - **Challenges.** The theorems need constraints that vanish at many values of `alpha`
@@ -341,9 +364,10 @@ elaborated environment, so it also checks cached builds. It rejects
   private helpers. `Classical.choice` is also allowed in `Field`, `Digits`,
   `Layout`, `Restart`, `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`,
   `Chain`, `Trace`, `Transcript` and `SecurityClaims`, because the certificates of core's
-  `grobner` depend on it. `Memory` also calls `Classical.byContradiction` itself, to find the supplier of a tuple
-  and to read a selector. `Commitment`, `Circuit`, `Pack`, `Drift`, `Rat`, `Soundness`,
-  `Compiled`, `Spec` and `SecurityClaimsConstructive` are constructive.
+  `grobner` depend on it. `Memory` also calls `Classical.byContradiction` itself, to find the
+  supplier of a tuple and to read a selector. `Commitment`, `Circuit`, `Pack`, `Drift`,
+  `Rat`, `Soundness`, `Compiled`, `Spec` and `SecurityClaimsConstructive` are
+  constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw and interpolated strings, which its

@@ -28,7 +28,9 @@ use crate::{
 };
 use core::ops::Range;
 use starkryoshka_field::poseidon2_keys::{DIAG_16, KEYS_16};
-use starkryoshka_merkle::quaternary::{LEAF, LEAF16, NODE, leaf, node};
+use starkryoshka_merkle::quaternary::{
+    LEAF, LEAF16, NODE, Poseidon2Merkle4, Scratch, Tree, leaf, node,
+};
 use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, encode};
 use std::{fs, path::Path};
 
@@ -837,8 +839,8 @@ fn digest(i: usize) -> Digest {
     core::array::from_fn(|k| sample(i + k).0[0])
 }
 
-/// Leaves, a node and batches of two and four, with their digests. Keys and
-/// hashes are byte strings, so this also compares how both sides read them.
+/// Leaves, a node, a path and batches of two and four, with their digests. Keys
+/// and hashes are byte strings, so this also compares how both sides read them.
 fn tree_samples(out: &mut String) {
     let cells = samples::<8>(500);
     let values = samples::<16>(510).map(|x| x.0[0]);
@@ -853,6 +855,7 @@ fn tree_samples(out: &mut String) {
         children.as_flattened().iter().map(|x| x.as_u64()),
     );
     numbers(out, "node", node(children).map(Fp::as_u64));
+    path_sample(out, &cells);
 
     let zkvms = [ZkVmId::Zisk, ZkVmId::Sp1, ZkVmId::LeanVm, ZkVmId::Airbender];
     let leaves: [AggregateLeaf; 4] = core::array::from_fn(|i| AggregateLeaf {
@@ -876,6 +879,28 @@ fn tree_samples(out: &mut String) {
     for (name, leaves) in [("hash2", &leaves[..2]), ("hash4", &leaves[..])] {
         numbers(out, name, bytes(&ok(aggregate_public_hash(leaves))));
     }
+}
+
+/// An opening of `cells` in a tree with two levels. The leaf is child 2 of its
+/// parent, which is child 1 of the root, so the order of the levels matters.
+fn path_sample(out: &mut String, cells: &[Ef; 8]) {
+    let index = 2 + 4;
+    let mut leaves: [Digest; 16] = core::array::from_fn(|i| digest(700 + 10 * i));
+    leaves[index] = ok(leaf(index as u64, cells));
+    let tree = ok(Poseidon2Merkle4::build(leaves.to_vec()));
+    let siblings = ok(tree.open(&[index as u64]));
+    let root = tree.root();
+    let verify = |index: usize| {
+        let mut scratch = [Scratch::default()];
+        Tree { height: 2, root }.verify(&[index as u64], &[cells], &siblings, &mut scratch)
+    };
+    for i in 0..leaves.len() {
+        assert_eq!(verify(i).is_ok(), i == index);
+    }
+    number(out, "index", index as u64);
+    let lanes = siblings.as_flattened().iter().map(|x| x.as_u64());
+    numbers(out, "siblings", lanes);
+    numbers(out, "root", root.map(Fp::as_u64));
 }
 
 /// Values of the constraints at one arbitrary row and point.

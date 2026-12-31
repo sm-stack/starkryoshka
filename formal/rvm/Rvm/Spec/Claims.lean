@@ -44,7 +44,8 @@ structure ConstructiveClaims : Prop where
 
   /-- The constants of the models are those of the Rust crate: the modulus, one
   half, the tags of the program hash, the transcript, both kinds of tree leaves, tree
-  nodes and batches, the fold generator, the aggregate ID and key, and the cells of the public words in both commitment slices. -/
+  nodes and batches, the fold generator, the aggregate ID and key, and the cells of the
+  public words in both commitment slices. -/
   model_constants_match_rust :
     Compiled.Constants.modulus = P ∧
     Fp.ofNat Compiled.Constants.half = Digits.HALF ∧
@@ -64,8 +65,9 @@ structure ConstructiveClaims : Prop where
   `Aggregate4::KEY`: their words and control entries are canonical, their positions
   lie in the blocks of their chips, the named cells hold the constants of the
   commitment, and the digest that was exported with the slice equals the exported
-  digest of the key. The Merkle chains of all folds of the program, also those of the
-  child verifiers, are disjoint ranges of permutations.
+  digest of the key. The slice has the second row of every fold of the program, also of
+  the child verifiers. These rows agree with the folds of the commitment, and the Merkle
+  chains that they name are pairwise disjoint ranges of the chain permutations.
 
   Lean does not hash the chunks. That they are chunks of the program with this
   digest is checked by the Rust test alone, in `slice` of `lean_export.rs`. -/
@@ -202,9 +204,11 @@ structure ConstructiveClaims : Prop where
   - all 47 digit equations, the capacity equation, `hash_end` and all 24 selectors of both
     keys, which are 48 values,
   - `quaternary::leaf` of eight cells and of sixteen base elements, and `quaternary::node`,
+  - the root and the index of a path of two levels that `Tree::verify` accepts, from the
+    same leaf of eight cells,
   - `aggregate_public_hash` of two and of four leaves, with `quaternaryLeaf8` as the
-    compression. Keys, hashes and results are compared as the bytes of `encode`, which
-    are big-endian words. -/
+    compression. Chain keys, hashes of public values and results are compared as the bytes
+    of `encode`, which are big-endian words. -/
   rust_lean_drift_sample_matches :
     (Compiled.Drift.digits.length = 47 ∧ ∀ i < 47,
       Digits.equation (elements Compiled.Drift.main) i = elements Compiled.Drift.digits i) ∧
@@ -226,12 +230,17 @@ structure ConstructiveClaims : Prop where
         driftDigest Compiled.Drift.Tree.leaf16 ∧
       quaternaryNode (fun i => driftDigest (Compiled.Drift.Tree.children.drop (4 * i))) =
         driftDigest Compiled.Drift.Tree.node) ∧
+    (driftPath.length = 2 ∧
+      merkleRoot (driftDigest Compiled.Drift.Tree.leaf8) driftPath =
+        driftDigest Compiled.Drift.Tree.root ∧
+      pathIndex driftPath = Compiled.Drift.Tree.index) ∧
     (aggregatePublicHash quaternaryLeaf8 (driftLeaves 2)).map digestBytes =
       some Compiled.Drift.Tree.hash2 ∧
     (aggregatePublicHash quaternaryLeaf8 (driftLeaves 4)).map digestBytes =
       some Compiled.Drift.Tree.hash4 ∧
     Compiled.Drift.Tree.batch.length = 4 ∧
-    ∀ x ∈ Compiled.Drift.Tree.batch, digestBytes (digestOfBytes x.2.1) = x.2.1
+    ∀ x ∈ Compiled.Drift.Tree.batch, digestBytes (digestOfBytes x.2.1) = x.2.1 ∧
+      digestBytes (digestOfBytes x.2.2) = x.2.2
 
   /-- At the same sample, each equation of every other chip: a gate, a dot, a seventh
   power, an equality, the fixed and the constant cells, both rows of both folds, and of
@@ -540,10 +549,12 @@ structure AlgebraicClaims : Prop where
     of the coset, for the generator `g` of the row,
   - `g` to the power `4^levels` is `ROOT16`. This fixes the number of levels, and so also the
     number of blocks.
-  `Alone` says that no other fold of the program has a chain that starts inside this one. It
-  is a fact about the program and not about the trace: without it, a program could let the
-  first chain end in the digest of the second. In a program with a `Canonical` slice that the
-  trace absorbs, it holds for every fold, also of the child verifiers.
+  `Alone` says that no chain of a fold starts in the half-open interval
+  `(chainFirst, chainLast]`. It is a fact about the program and not about the trace: without
+  it, a program could let the first chain end in the digest of the second. In a program with
+  a `Canonical` slice that the trace absorbs, it holds for every fold, also of the child
+  verifiers. `Canonical` says more than `Alone`: the ranges of all chains are pairwise
+  disjoint.
 
   In particular, an extension fold with two permutations and the generator `ROOT16` has the
   point `7`, and its digest is `quaternaryLeaf8` of the first eight cells. -/
@@ -571,11 +582,18 @@ structure AlgebraicClaims : Prop where
   - Rows `3 p` to `3 p + 2` prove permutation `p`.
   - The claimed program digest is the sponge hash of the absorbed chunks. Two programs
     with one digest are a collision of this hash, which no claim excludes.
-  - The two rows of an extension or a base fold (`FoldRow.Opens`, `BaseFoldRow.Opens`):
-    the digest cells are the root of a path from the leaf in the memory at the position in
-    the index cell, and the value cell is the fold of the leaf at the point of this position.
-    A base fold has two leaves at one position, and folds their combination with the
-    batching coin. The hypothesis `Alone` is that of `merkle_chain_sound`.
+  - The two rows of a fold, if their chunks decode and its chains are ordered and `Alone`,
+    as in `merkle_chain_sound`. Chunks that decode have ordered chains.
+    - An extension fold (`FoldRow.Opens`) does two things from the same leaf cell on. The
+      digest cells are the root of a path from the `4 * blocks` consecutive cells of the
+      leaf, at the position in the index cell, with `0 < blocks` and
+      `blocks + path.length = f.permutations`. The value cell is `Chips.cosetFold` of
+      sixteen cells: it folds them over the coset of the point of this position. The two
+      are about the same cells if `blocks = 4`. A compression of the commitment has
+      `blocks = 2`, so only the first eight of its sixteen cells are authenticated.
+    - A base fold (`BaseFoldRow.Opens`) authenticates all sixteen elements of both of its
+      leaves, at one position, and folds their combination with the batching coin over the
+      coset of the point.
   - An extension fold that opens is a compression with `quaternaryLeaf8`, if it has the
     preconditions of one (`FoldRow.Holds`).
   - The trace satisfies a slice whose chunks it absorbs. `Canonical` and `PinsFixedPublic`
@@ -634,12 +652,13 @@ structure AlgebraicClaims : Prop where
   `AGGREGATE_VKEY_V1` and `aggregate_public_hash` of their leaves, for the quaternary tree
   hash over Poseidon2.
 
-  The one hypothesis about the trace is `Absorbs`: the program hash absorbs the exported
-  chunks, which are the constants, folds, digits, dots and gates of the commitment and the
-  chains of all folds, at their positions. The program of the key has these chunks and the
-  same digest, which the Rust test checks. So a trace that absorbs other chunks than this
-  program gives a collision of the sponge. Its collision resistance is what connects the
-  digest to `Absorbs`, and it is assumed. -/
+  The one other hypothesis about the trace is `Absorbs`: the program hash absorbs the
+  exported chunks at their positions. These are the constants, folds, digits, dots and gates
+  of the commitment, and the second row of every fold of the whole program, also of the
+  child verifiers, because those rows show that all Merkle chains are disjoint. The program
+  of the key has these chunks and the same digest, which the Rust test checks. So a trace
+  that absorbs other chunks than this program gives a collision of the sponge. Its collision
+  resistance is what connects the digest to `Absorbs`, and it is assumed. -/
   accepted_trace_commits : ∀ (T : Trace) (words : Nat → Fp),
     let key2 := fun i => Fp.ofNat (programHash2.getD i 0)
     let key4 := fun i => Fp.ofNat (programHash4.getD i 0)

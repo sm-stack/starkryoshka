@@ -180,6 +180,7 @@ import Rvm.Transcript
 #print axioms Rvm.compiled_permutation_rows_agree
 #print axioms Rvm.compiled_permutation_agrees
 #print axioms Rvm.compiled_tree_hashes_agree
+#print axioms Rvm.compiled_path_agrees
 #print axioms Rvm.compiled_batches_agree
 #print axioms Rvm.compiled_public_sum_agrees
 #print axioms Rvm.compiled_terms_agree

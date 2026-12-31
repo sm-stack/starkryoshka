@@ -355,6 +355,19 @@ private theorem digestThen_eq {f : Nat → Nat} {s : State} (h : lift f = s) (k 
   rw [lane 0 (by decide), lane 1 (by decide), lane 2 (by decide), lane 3 (by decide)]
   rfl
 
+/-- `k (merkleRoot d path)`. -/
+private noncomputable def rootThen (k : Digest → α) : List Level → Digest → α
+  | [], d => k d
+  | v :: path, d => digestThen
+      (fun i => (get (nodeState fun j => if j = v.child then d else v.digests j) i).c0.val)
+      fun d => rootThen k path d
+
+private theorem rootThen_eq (k : Digest → α) : ∀ (path : List Level) (d : Digest),
+    rootThen k path d = k (merkleRoot d path)
+  | [], _ => rfl
+  | _ :: path, _ => (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) _).trans
+      (rootThen_eq k path _)
+
 private noncomputable def leafThen (cells : Fin 8 → Ef) (k : Digest → α) : α :=
   permuteBase (fun i => (get (leafState (fun i => cells (Fin.ofNat 8 i)) 0) i).c0.val) fun g =>
     digestThen (fun i =>
@@ -499,15 +512,27 @@ theorem compiled_tree_hashes_agree :
     (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_⟩ <;>
     decide +kernel
 
-/-- `aggregate_public_hash` of two and of four leaves, from bytes to bytes. The keys of the
-leaves have the bytes that `encode` gives to their lanes. -/
+/-- A path of two levels that `Tree::verify` accepts leads from the leaf of eight cells to the
+root, and its position is the index of the leaf. -/
+theorem compiled_path_agrees :
+    driftPath.length = 2 ∧
+    merkleRoot (driftDigest Compiled.Drift.Tree.leaf8) driftPath =
+      driftDigest Compiled.Drift.Tree.root ∧
+    pathIndex driftPath = Compiled.Drift.Tree.index := by
+  have strict (path : List Level) (d root : Digest) (h : rootThen id path d = root) :
+      merkleRoot d path = root := (rootThen_eq id path d).symm.trans h
+  exact ⟨by decide +kernel, strict _ _ _ (by decide +kernel), by decide +kernel⟩
+
+/-- `aggregate_public_hash` of two and of four leaves, from bytes to bytes. The chain keys and
+the hashes of the public values have the bytes that `encode` gives to their lanes. -/
 theorem compiled_batches_agree :
     (aggregatePublicHash quaternaryLeaf8 (driftLeaves 2)).map digestBytes =
       some Compiled.Drift.Tree.hash2 ∧
     (aggregatePublicHash quaternaryLeaf8 (driftLeaves 4)).map digestBytes =
       some Compiled.Drift.Tree.hash4 ∧
     Compiled.Drift.Tree.batch.length = 4 ∧
-    ∀ x ∈ Compiled.Drift.Tree.batch, digestBytes (digestOfBytes x.2.1) = x.2.1 := by
+    ∀ x ∈ Compiled.Drift.Tree.batch, digestBytes (digestOfBytes x.2.1) = x.2.1 ∧
+      digestBytes (digestOfBytes x.2.2) = x.2.2 := by
   refine ⟨(strictHash_eq _ _).symm.trans ?_, (strictHash_eq _ _).symm.trans ?_, rfl, ?_⟩ <;>
     decide +kernel
 

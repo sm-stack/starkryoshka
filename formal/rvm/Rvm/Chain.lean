@@ -59,7 +59,9 @@ def leafState (cells : Nat → Ef) : Nat → State
   | n + 1 => fun i => if i.val < 12 then Ef.ofBase ((cells (4 * (n + 1) + i / 3)).limb (i % 3))
       else permute (leafState cells n) i
 
-/-- `quaternary::leaf` of `4 blocks` extension cells. -/
+/-- `quaternary::leaf` of `4 blocks` extension cells, for `0 < blocks`. Rust refuses a leaf
+without cells. Here zero blocks have the digest of one, and every theorem about a chain
+has `0 < blocks`. -/
 def quaternaryLeaf (cells : Nat → Ef) (blocks : Nat) : Digest :=
   .ofState (leafState cells (blocks - 1))
 
@@ -220,9 +222,12 @@ structure Folds (a : Assignment) (coins value generator position : Nat) (values 
     fun j => a (coins + j)
   point : a (value + 1) = Ef.ofBase (7 * (a generator).c0 ^ position) ^ 16
 
-/-- An extension fold: the chain absorbs `4 blocks` cells of the leaf and climbs `path`. The
-fold takes sixteen cells, so a leaf of a tree has four blocks. A compression has two, and
-its fold has no meaning. -/
+/-- An extension fold, of two parts that start at the same cell. The chain authenticates
+the `4 blocks` consecutive cells from `leaf`, and climbs `path`. The value is
+`Chips.cosetFold` of the sixteen cells from `leaf`. The number of permutations and the
+generator fix `blocks`. The two parts are about the same cells if `blocks = 4`. With fewer
+blocks the fold also takes cells that the chain does not authenticate. This is the case
+for a compression, which has two. -/
 structure FoldRow.Opens (a : Assignment) (f : FoldRow) (blocks : Nat) (path : List Level) :
     Prop where
   length : 0 < blocks ∧ blocks + path.length = f.permutations
@@ -233,8 +238,9 @@ structure FoldRow.Opens (a : Assignment) (f : FoldRow) (blocks : Nat) (path : Li
 /-- Element `i` of a base leaf: it has five cells and the first lane of a sixth. -/
 def baseLeaf (a : Assignment) (leaf i : Nat) : Fp := (a (leaf + i / 3)).limb (i % 3)
 
-/-- A base fold: both leaves are at the same position of their trees, and the fold takes
-their combination with the batching coin. -/
+/-- A base fold: each of the two chains authenticates all sixteen elements of its leaf, at
+the same position of both trees. The fold takes the combination of exactly these elements
+with the batching coin. -/
 structure BaseFoldRow.Opens (a : Assignment) (f : BaseFoldRow) (path₀ path₁ : List Level) :
     Prop where
   length : 1 + path₀.length = f.permutations₀ ∧ 1 + path₁.length = f.permutations₁
@@ -318,7 +324,10 @@ def chainFirst (T : Trace) (r i : Nat) : Nat := (T.main r (50 + i)).val
 def chainLast (T : Trace) (r i : Nat) : Nat := (T.main r (52 + i)).val
 def chainCell (T : Trace) (r i : Nat) : Nat := (T.main r (54 + i)).val
 
-/-- No chain of a fold starts inside chain `i` of row `r`. -/
+/-- No chain of a fold starts in the half-open interval `(first, last]` of the permutations
+of chain `i` of row `r`. A chain that starts at `first` itself is not excluded, because
+this one does. `ProductionSlice.Canonical.disjoint` says more about the program of a slice:
+the ranges of all its chains are pairwise disjoint. -/
 def Alone (l : Layout) (T : Trace) (r i : Nat) : Prop := ∀ base' r' i', Requests l base' r' i' →
   ¬(T.chainFirst r i < T.chainFirst r' i' ∧ T.chainFirst r' i' ≤ T.chainLast r i)
 

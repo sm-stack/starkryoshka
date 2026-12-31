@@ -137,6 +137,7 @@ def Packed.words (p : Packed) : List Nat := [p.1, p.2.1, p.2.2.1, p.2.2.2]
 structure RowChunk where
   index : Nat
   words : Packed
+deriving DecidableEq
 
 /-- The two rows of a fold, at `index` and `index + 1`. -/
 structure FoldChunks where

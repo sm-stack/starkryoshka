@@ -1208,8 +1208,11 @@ theorem Accepted.pinned (h : T.Accepted l restarts program words) {p : Program}
     obtain ⟨i, hi, cell, value⟩ := constants c m
     rw [cell, value, h.constant_word hi]
 
-/-- The program hash absorbs every chunk of a slice at its position. This is only about the
-trace. `ProductionSlice.PinsFixedPublic` has what the slice itself must satisfy. -/
+/-- The program hash absorbs every chunk of a slice at its position: the chunks of the
+commitment, and in `chains` the second row of every fold of the whole program, also of the
+child verifiers. Those rows say which permutations each Merkle chain has, so they show that
+all chains are disjoint. This is only about the trace. `ProductionSlice.Canonical` and
+`ProductionSlice.PinsFixedPublic` have what the slice itself must satisfy. -/
 structure Absorbs (T : Trace) (s : ProductionSlice) : Prop where
   constants : ∀ i < s.constants.length,
     T.absorbed (s.constantRow + i) = (s.constants.getD i (0, 0, 0, 0)).chunk

@@ -23,13 +23,13 @@ No claim covers the following. Each is an assumption of the security argument.
 - **Hand-written models.** `Chips`, `Poseidon2`, `Bus`, `Digits` and `Restart` restate
   the constraints of `core/rvm/src/air.rs`. `Drift` compares every chip, the lookup terms,
   the whole constraint and one permutation at one sample, one digest of each kind of leaf
-  and of a node, and `aggregatePublicHash` with the native `aggregate_public_hash` for one
-  batch of two and one of four. It does not prove that the formulas are equal. It has no
-  batch that the native function refuses. `Layout.Valid` restates `Layout::is_valid`, and
-  nothing compares these two. `Trace.next` and the running sum read zero after the last
-  row. This restates the shifted kernel in `kernels` of `core/rvm/src/proof.rs`, which does
-  not wrap around. `Drift` samples a single row with its next columns given, so it cannot
-  detect another rule there.
+  and of a node, one path of two levels with `Tree::verify`, and `aggregatePublicHash` with
+  the native `aggregate_public_hash` for one batch of two and one of four. It does not
+  prove that the formulas are equal. It has no batch that the native function refuses.
+  `Layout.Valid` restates `Layout::is_valid`, and nothing compares these two. `Trace.next`
+  and the running sum read zero after the last row. This restates the shifted kernel in
+  `kernels` of `core/rvm/src/proof.rs`, which does not wrap around. `Drift` samples a
+  single row with its next columns given, so it cannot detect another rule there.
 - **Existence of accepted traces.** No claim says that a trace with `Trace.Accepted`
   exists. The Rust tests prove and verify aggregates of two and four children, under keys
   of a test policy.
@@ -41,8 +41,10 @@ No claim covers the following. Each is an assumption of the security argument.
   fold. Lean checks that there is one for each fold of the layout.
 - **Program hash.** In `accepted_trace_commits` the claimed digest is `programHash2` or
   `programHash4`, and it is the sponge hash of the chunks that the trace absorbs. That the
-  exported constants, folds, digits, dots, gates and chains are among them is the
-  hypothesis `Trace.Absorbs`, the only one about the trace. The program of the key has these chunks and this digest, so a trace that
+  exported chunks are among them is the hypothesis `Trace.Absorbs`, the only one about the
+  trace apart from `Trace.Accepted`. These are the constants, folds, digits, dots and gates
+  of the commitment, and the second row of every fold of the whole program, also of the
+  child verifiers. The program of the key has these chunks and this digest, so a trace that
   absorbs another program gives a collision of the sponge. That nobody finds one is
   assumed. Lean does not compute the digest of a program.
 - **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation,
@@ -84,7 +86,8 @@ abbrev programHash4 : List Nat := Compiled.Four.program
 
 /-- The part of a program that commits to the children: all constants, and every
 packed chunk that has a row of `leaf` or `commit`, with its position. The field `chains`
-also has the second row of every fold of the child verifiers. The Rust test takes them from the programs whose digests are `Aggregate::KEY.program` and
+has the second row of every fold of the program, also of the child verifiers. The Rust test
+takes them from the programs whose digests are `Aggregate::KEY.program` and
 `Aggregate4::KEY.program`. -/
 abbrev aggregate2CommitSlice : ProductionSlice := Compiled.Production.Two.slice
 abbrev aggregate4CommitSlice : ProductionSlice := Compiled.Production.Four.slice
@@ -143,6 +146,14 @@ def driftState : Poseidon2.State := fun i => Ef.ofBase (elements Compiled.Drift.
 
 /-- A digest from its exported lanes. -/
 def driftDigest (lanes : List Nat) : Digest := .ofLanes fun i => Fp.ofNat (lanes.getD i 0)
+
+/-- The path of the exported opening. Its siblings go from the leaf to the root, three for each
+level, in the order of their positions. A level has any digest at the position of the
+path itself, where `Level` uses none. -/
+def driftPath : List Level := (List.range 2).map fun v =>
+  let child := Fin.ofNat 4 (Compiled.Drift.Tree.index / 4 ^ v)
+  ⟨child, fun i => driftDigest (Compiled.Drift.Tree.siblings.drop
+    (4 * (3 * v + if i.val < child.val then i.val else i.val - 1)))⟩
 
 /-- `Digest` from 32 bytes, four big-endian words. -/
 def digestOfBytes (bytes : List Nat) : Digest := .ofLanes fun i => Fp.ofNat (lane bytes i)

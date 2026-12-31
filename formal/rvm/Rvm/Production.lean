@@ -12,7 +12,9 @@ apply. A row can also have lanes of a child verifier. They are listed, and they
 belong to the hypothesis of soundness and to the conclusion of completeness.
 
 The slice also has the second row of every fold of the program, in `chains`. The kernel
-checks that the Merkle chains they name are disjoint (`Canonical.disjoint`).
+checks that they agree with the folds of the commitment (`Canonical.shared`), and that the
+Merkle chains they name are disjoint ranges of the chain permutations (`Canonical.region`
+and `Canonical.disjoint`).
 
 The verifiers themselves are not here. Nothing below says that the statement of
 a child has a valid proof. -/
@@ -38,7 +40,8 @@ def gateLanes (s : ProductionSlice) : List Gate :=
   s.gates.flatMap fun r => decodeGateRow r.words.chunk
 
 /-- The assignment satisfies every chunk of the commitment for these public words. A chunk
-is unpacked first, and all of its lanes must hold. This says nothing about `chains`. -/
+is unpacked first, and all of its lanes must hold, also those that a child verifier uses.
+This says nothing about `chains`. They only matter for `Canonical` and `Trace.Absorbs`. -/
 structure Satisfies (s : ProductionSlice) (C : Compression) (F : Folding) (words : Nat → Fp)
     (a : Assignment) : Prop where
   fixed : ∀ c ∈ s.fixed, a c.1 = ⟨Fp.ofNat c.2.1, Fp.ofNat c.2.2.1, Fp.ofNat c.2.2.2⟩
@@ -84,7 +87,8 @@ structure Canonical (s : ProductionSlice) (l : Layout) : Prop where
   /-- All control entries are below `2^15`, so `pack_injective` applies. -/
   foldEntries : ∀ r ∈ s.folds,
     ValidControl (unpackControl r.first.chunk) ∧ ValidControl (unpackControl r.second.chunk)
-  entries : ∀ r ∈ s.digits ++ s.dots ++ s.gates, ValidControl (unpackControl r.words.chunk)
+  entries : ∀ r ∈ s.digits ++ s.dots ++ s.gates ++ s.chains,
+    ValidControl (unpackControl r.words.chunk)
   /-- Every fold and digit row has a meaning. -/
   decodes : none ∉ s.foldRows ∧ none ∉ s.digitRows
   /-- The machine row of chunk `i` is `programStart + i`. -/
@@ -100,14 +104,15 @@ structure Canonical (s : ProductionSlice) (l : Layout) : Prop where
     Increasing (s.dots.map (·.index)) ∧ Increasing (s.gates.map (·.index))
   /-- The constants follow the last program row and fill their block. -/
   constants : s.constantRow = l.programRows ∧ s.constants.length = Layout.CHUNK * l.constants
-  /-- The chains of the folds are disjoint ranges of chain permutations. -/
-  chains : (∀ r ∈ s.folds, 1 + l.hash + l.transcript ≤ (foldChain r.second.chunk).1 ∧
-      (foldChain r.second.chunk).2 < l.permutations) ∧
-    ∀ p ∈ s.folds.zip s.folds.tail,
-      (foldChain p.1.second.chunk).2 < (foldChain p.2.second.chunk).1
   /-- `chains` has every fold of the program once. -/
   complete : s.chains.map (·.index) =
     (List.range (l.baseFolds + l.extFolds)).map fun j => 2 * j + 1
+  /-- The second row of a fold of the commitment is the entry of `chains` at its position.
+  If the two were different, no trace could absorb both. -/
+  shared : ∀ r ∈ s.folds, s.chains[r.index / 2]? = some ⟨r.index + 1, r.second⟩
+  /-- The chains of the whole program are ranges of chain permutations. By `shared` this
+  includes the folds of the commitment. -/
+  region : ∀ p ∈ s.spans l.baseFolds, 1 + l.hash + l.transcript ≤ p.1 ∧ p.2 < l.permutations
   /-- The chains of the whole program are disjoint, also those of the child verifiers. -/
   disjoint : (∀ p ∈ s.spans l.baseFolds, p.1 ≤ p.2) ∧
     ∀ p ∈ (s.spans l.baseFolds).zip (s.spans l.baseFolds).tail, p.1.2 < p.2.1
