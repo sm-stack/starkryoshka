@@ -89,20 +89,25 @@ make cuda-kernels CUDA_ARCHS=120
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE='aggregate --warm' >aggregate.json
 ```
 
-Three ignored tests cover the rest. They run on the CPU in release, or on the
-device with `--features cuda`, one process per test because the device can be
-installed once:
+Four ignored tests cover the rest. Run them on the device with
+`--features cuda`, one process per test because the device can be installed
+once. The first two also run on the CPU in release, in about 1 GB of memory:
 
 | Test in `prover/prover-cuda` | Compares |
 |---|---|
 | `normalized_children_match_fixtures` | Both children, from the pinned n25 proofs |
 | `aggregate_of_normalized_children_matches_fixture` | The service behind `POST /aggregate` with `vmless/aggregate.bin` |
 | `aggregate_of_a_client_proof_is_warm_after_a_wrap` | Cold and warm aggregates of a fresh client proof, and `wrap` of the same proof |
+| `aggregate_of_two_client_proofs_with_one_cached_key` | Aggregates of an n25 and an n26 client in both orders, with a cache that holds one key |
 
 ## Cold Osaka replay
 
-The [replay of the seven single chains](../core/l1-verifier/fixtures/osaka.json) and of the
-aggregate uses the pinned runtimes.
+The replay uses the pinned runtimes. [osaka.json](../core/l1-verifier/fixtures/osaka.json)
+records it for the seven single chains. **The aggregate row is not in that file.** It
+comes from a separate Anvil replay with the same runtimes and the measuring code
+of [track_osaka.py](../scripts/track_osaka.py). `testGas` below gives the same
+execution gas in Foundry.
+
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.

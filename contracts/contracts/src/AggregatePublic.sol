@@ -30,11 +30,17 @@ library AggregatePublic {
     bytes32 internal constant AGGREGATE_VKEY = "starkryoshka/rvm/aggregate/v1";
     /// @notice Domain tag of the batch commitment (`AGG_LEAF_V1`).
     uint256 internal constant LEAF_TAG = 0x4147474c00000001;
-    /// @notice Shrink program that verifies a bridge under `AGG_BRIDGE_N22`, for the bridge layout
-    /// that the registered chains of VM ID 3 share.
-    /// @dev A bridge under the weaker `BRIDGE_N22` needs another shrink program. The last program of
-    /// a leaf chain therefore tells which of the two was used. See `docs/architecture.md`.
+    /// @notice VM ID of leanVM, leanPCS and gkr-keccak chains (`ZkVmId::LeanVm`).
+    uint8 internal constant LEAN_VM_ID = 3;
+    /// @notice Last program of a leaf chain of `LEAN_VM_ID` with an N25 first proof.
+    /// @dev It verifies one bridge layout, and only under `AGG_BRIDGE_N22`. A bridge under the weaker
+    /// `BRIDGE_N22` needs another shrink program, so the last program of a leaf chain tells which of
+    /// the two was used. It does not tell which client system the chain wraps. ZisK and SP1 have other
+    /// bridge layouts, so neither constant fits them. See `docs/architecture.md`.
     bytes32 internal constant AGG_SHRINK_PROGRAM = 0x97be8efde210e5f00185ec4f89be24e203f9b3191ea3f5a5abe048b2b4720828;
+    /// @notice The same for an N26 first proof, whose bridge has a larger layout.
+    bytes32 internal constant AGG_SHRINK_N26_PROGRAM =
+        0x61236558740db450389ce2b84ac2488983db70c82ad4da9a8f907f606b8b138d;
 
     /// @dev The batch is empty or has an odd number of leaves.
     error InvalidBatchLength();

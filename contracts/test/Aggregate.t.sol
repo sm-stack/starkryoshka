@@ -326,6 +326,87 @@ contract AggregateTest is OsakaDeployment {
         app.allow(3, new bytes32[](0), innerKey);
     }
 
+    /// `value` in all 32 bytes.
+    function word(bytes1 value) private pure returns (bytes32 out) {
+        for (uint256 i; i < 32; ++i) {
+            out |= bytes32(value) >> (8 * i);
+        }
+    }
+
+    /// Programs of a leaf chain that ends in `last`.
+    function programsTo(bytes32 last) private pure returns (bytes32[] memory programs) {
+        programs = new bytes32[](3);
+        (programs[0], programs[1], programs[2]) = (word(0x11), word(0x22), last);
+    }
+
+    /// A leaf with an N26 first proof next to one with N25. No fixture proves this batch, so its hash is
+    /// the one of `leaf_shrink_programs_match_solidity` in `core/rvm`, and a mock stands for the proof.
+    function testN26Leaf() public {
+        bytes32 hash = 0x3783b8b31b20e0c2fa04faa4480325f15bdc51cd06c781f2e27c7ccc71a2bf9b;
+        bytes32[2] memory last = [AggregatePublic.AGG_SHRINK_N26_PROGRAM, AggregatePublic.AGG_SHRINK_PROGRAM];
+        AggregatePublic.Leaf[] memory leaves = new AggregatePublic.Leaf[](2);
+        for (uint256 i; i < 2; ++i) {
+            bytes32[] memory programs = programsTo(last[i]);
+            bytes32 key = registry.chainVkey(programs, word(0x33));
+            leaves[i] = AggregatePublic.Leaf(3, key, word(i == 0 ? bytes1(0x44) : bytes1(0x55)));
+            vm.expectRevert(StarkryoshkaAggregateApp.LeafNotAllowed.selector);
+            app.check(leaves, proof);
+            require(app.allow(3, programs, word(0x33)) == key && app.leafAllowed(3, key), "allowed key");
+        }
+        require(leaves[0].chainKey != leaves[1].chainKey, "sizes share a key");
+        require(AggregatePublic.batchHash(leaves) == hash, "N26 batch hash");
+        rejectBatch(leaves, IProgramChainRegistry.InvalidProof.selector);
+
+        // The mock accepts this one statement. All others still reach the registry.
+        vm.mockCall(
+            address(registry),
+            abi.encodeCall(IStarkryoshkaVerifier.verifyFor, (AGGREGATE, index, innerKey, hash, proof)),
+            abi.encode(true)
+        );
+        app.check(leaves, proof);
+        app.settle(leaves, proof);
+        (leaves[0], leaves[1]) = (leaves[1], leaves[0]);
+        rejectBatch(leaves, IProgramChainRegistry.InvalidProof.selector);
+        vm.clearMockedCalls();
+    }
+
+    /// The known programs verify bridges of VM ID 3. Under any other ID they qualify nothing.
+    function testRejectsProgramsOfAnotherVm() public {
+        bytes32[2] memory last = [AggregatePublic.AGG_SHRINK_PROGRAM, AggregatePublic.AGG_SHRINK_N26_PROGRAM];
+        for (uint256 i; i < 2; ++i) {
+            bytes32[] memory programs = programsTo(last[i]);
+            bytes32 key = registry.chainVkey(programs, innerKey);
+            for (uint256 vmId; vmId < 256; ++vmId) {
+                if (vmId == 3) continue;
+                vm.expectRevert(
+                    vmId == AGGREGATE
+                        ? AggregatePublic.NestedAggregate.selector
+                        : StarkryoshkaAggregateApp.BridgeNotQualified.selector
+                );
+                app.allow(uint8(vmId), programs, innerKey);
+                require(!app.leafAllowed(uint8(vmId), key), "allowlist");
+            }
+        }
+    }
+
+    /// Only an allowed leaf can be revoked, and only once.
+    function testRejectsNoOpRevocations() public {
+        AggregatePublic.Leaf[] memory leaves = batch();
+        (uint8 vmId, bytes32 key) = (leaves[0].vmId, leaves[0].chainKey);
+        bytes4 unknown = StarkryoshkaAggregateApp.LeafNotAllowed.selector;
+        vm.expectRevert(unknown);
+        app.revoke(vmId, key ^ bytes32(uint256(1)));
+        vm.expectRevert(unknown);
+        app.revoke(0, key);
+
+        app.revoke(vmId, key);
+        require(!app.leafAllowed(vmId, key) && app.leafAllowed(leaves[1].vmId, leaves[1].chainKey), "revoked");
+        vm.expectRevert(unknown);
+        app.revoke(vmId, key);
+        vm.expectRevert(unknown);
+        app.check(leaves, proof);
+    }
+
     function testRevokedLeafAndFalseVerifier() public {
         AggregatePublic.Leaf[] memory leaves = batch();
         app.revoke(leaves[1].vmId, leaves[1].chainKey);

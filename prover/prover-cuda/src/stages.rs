@@ -445,8 +445,12 @@ fn pinned_children_belong_to_the_pinned_aggregate() -> Result<()> {
         assert!(other.verify().is_err());
         assert_ne!(other.leaf(), child.leaf());
     }
-    // Two systems below the same last program.
-    assert_eq!(children[0].program, children[1].program);
+    // Two systems below the same last program, since both start at n25.
+    assert!(
+        children
+            .iter()
+            .all(|c| c.program == agg::AGG_SHRINK_PROGRAM)
+    );
     let leaves = children.each_ref().map(Normalized::leaf);
     assert_ne!(leaves[0].chain_vkey, leaves[1].chain_vkey);
     let outer = aggregate_l1_statement(&leaves)?;

@@ -7,12 +7,18 @@ use crate::{
         WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapSchedule, WrapService,
     },
 };
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Map, Value, json, value::RawValue};
 use starkryoshka_adapter_common::ZkVmId;
+use starkryoshka_rvm::aggregate::ARITY;
 use std::{
     collections::BTreeMap,
-    fmt::Write,
+    fmt::{self, Write},
     io,
+    marker::PhantomData,
     net::{TcpListener, TcpStream},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -31,8 +37,17 @@ pub const MAX_INFLIGHT: usize = 256;
 
 /// The prover behind the server.
 pub trait Backend: Sync {
+    /// Serve `POST /wrap`: one client proof to one L1 proof.
     fn wrap(&self, request: &WrapRequest) -> Result<WrapResponse, WrapError>;
-    fn aggregate(&self, request: &AggregateRequest) -> Result<AggregateResponse, WrapError>;
+    /// Serve `POST /aggregate`: join both children, in this order, in one L1
+    /// proof. A backend must verify both before it proves anything and return
+    /// [`WrapError::Invalid`] with the index of the one that it rejects.
+    ///
+    /// The default is for backends that only wrap. It rejects every request.
+    fn aggregate(&self, _: &AggregateRequest) -> Result<AggregateResponse, WrapError> {
+        let reason = "this server does not support aggregates";
+        Err(WrapError::Invalid(reason.into()))
+    }
     fn lanes(&self) -> usize;
     fn cached_vks(&self) -> usize;
     fn max_cached_vks(&self) -> usize;
@@ -234,22 +249,40 @@ fn busy() -> Failure {
 
 /// The fields of one JSON object. Raw values keep a large `public` list and the
 /// proofs out of a generic JSON tree.
-struct Fields<'a>(BTreeMap<String, &'a RawValue>);
-impl<'a> Fields<'a> {
-    fn parse(body: &'a [u8]) -> Result<Self, String> {
+struct Fields<V>(BTreeMap<String, V>);
+impl<V> Fields<V> {
+    /// Take any names. The last value of a repeated name wins.
+    fn parse<'a>(body: &'a [u8]) -> Result<Self, String>
+    where
+        V: Deserialize<'a>,
+    {
         let fields = serde_json::from_slice(body).map_err(|e| format!("invalid JSON: {e}"))?;
         Ok(Self(fields))
     }
-    /// Refuse a name that is not in `known`.
-    fn only(self, known: &[&str]) -> Result<Self, String> {
-        match self.0.keys().find(|name| !known.contains(&name.as_str())) {
-            Some(name) => Err(format!("unknown field {name:?}")),
-            None => Ok(self),
-        }
+    /// Take each of the `known` names at most once. Reading stops at the first
+    /// name that is unknown or repeated.
+    fn strict<'a>(body: &'a [u8], known: &[&str]) -> Result<Self, String>
+    where
+        V: Deserialize<'a>,
+    {
+        let mut json = serde_json::Deserializer::from_slice(body);
+        let fields = json.deserialize_map(Strict(known, PhantomData));
+        let fields = fields.and_then(|fields| json.end().map(|()| fields));
+        fields.map(Self).map_err(|e| {
+            if !e.is_data() {
+                return format!("invalid JSON: {e}");
+            }
+            // The position would be relative to `body`, which can be a child.
+            let place = format!(" at line {} column {}", e.line(), e.column());
+            let reason = e.to_string();
+            reason.strip_suffix(&place).unwrap_or(&reason).into()
+        })
     }
+}
+impl<'a> Fields<&'a RawValue> {
     fn raw(&self, name: &str) -> Result<&'a str, String> {
         let value = self.0.get(name);
-        value.map_or_else(|| Err(format!("missing \"{name}\"")), |v| Ok(v.get()))
+        value.map_or_else(|| Err(missing(name)), |v| Ok(v.get()))
     }
     fn text(&self, name: &str) -> Result<&'a str, String> {
         serde_json::from_str(self.raw(name)?).map_err(|_| format!("\"{name}\" is not a string"))
@@ -262,9 +295,75 @@ impl<'a> Fields<'a> {
         bytes.map_err(|_| format!("\"{name}\" is not 32 bytes long"))
     }
 }
+fn missing(name: &str) -> String {
+    format!("missing \"{name}\"")
+}
 
+/// Visitor behind [`Fields::strict`].
+struct Strict<'k, V>(&'k [&'k str], PhantomData<V>);
+impl<'de, V: Deserialize<'de>> Visitor<'de> for Strict<'_, V> {
+    type Value = BTreeMap<String, V>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = BTreeMap::new();
+        // Names are compared after their escapes are resolved.
+        while let Some(name) = map.next_key::<String>()? {
+            if !self.0.contains(&name.as_str()) {
+                return Err(A::Error::custom(format_args!("unknown field {name:?}")));
+            }
+            if fields.contains_key(&name) {
+                return Err(A::Error::custom(format_args!("duplicate field {name:?}")));
+            }
+            fields.insert(name, map.next_value()?);
+        }
+        Ok(fields)
+    }
+}
+
+/// The unparsed children of an aggregate. Reading stops where a third begins,
+/// so a long list costs no memory.
+struct Children<'a>([&'a RawValue; ARITY]);
+impl<'de: 'a, 'a> Deserialize<'de> for Children<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct List;
+        impl<'de> Visitor<'de> for List {
+            type Value = Children<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a list of {ARITY} children")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+                let mut next = |i: usize| match list.next_element()? {
+                    Some(child) => Ok(child),
+                    None => Err(A::Error::custom(format_args!(
+                        "expected {ARITY} children, got {i}"
+                    ))),
+                };
+                let children = [next(0)?, next(1)?];
+                list.next_element::<Excess>()?;
+                Ok(Children(children))
+            }
+        }
+        /// Fails before it reads any of its element.
+        struct Excess;
+        impl<'de> Deserialize<'de> for Excess {
+            fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+                Err(D::Error::custom(format_args!(
+                    "expected {ARITY} children, got more"
+                )))
+            }
+        }
+        deserializer.deserialize_seq(List)
+    }
+}
+
+/// The body of `/wrap`, which may hold other fields too.
 fn parse(body: &[u8]) -> Result<WrapRequest, String> {
-    let fields = Fields::parse(body)?;
+    wrap_request(&Fields::parse(body)?)
+}
+
+fn wrap_request(fields: &Fields<&RawValue>) -> Result<WrapRequest, String> {
     let raw = |name: &str| fields.raw(name);
     let text = |name: &str| fields.text(name);
     let bytes = |name: &str| fields.bytes(name);
@@ -291,14 +390,12 @@ fn parse(body: &[u8]) -> Result<WrapRequest, String> {
 }
 
 /// Two children, each `{"wrap": ...}` with the body of `/wrap` or
-/// `{"normalized": ...}`. Unlike `/wrap`, this refuses unknown fields.
+/// `{"normalized": ...}`. Unlike `/wrap`, this refuses unknown and repeated
+/// fields at every level.
 fn parse_aggregate(body: &[u8]) -> Result<AggregateRequest, String> {
-    let fields = Fields::parse(body)?.only(&["children"])?;
-    let children: Vec<&RawValue> = serde_json::from_str(fields.raw("children")?)
-        .map_err(|_| "\"children\" is not a list".to_string())?;
-    let [first, second] = children[..] else {
-        return Err(format!("expected 2 children, got {}", children.len()));
-    };
+    let mut fields = Fields::<Children>::strict(body, &["children"])?;
+    let children = fields.0.remove("children");
+    let Children([first, second]) = children.ok_or_else(|| missing("children"))?;
     let child = |i: usize, raw: &RawValue| {
         parse_child(raw.get().as_bytes()).map_err(|e| format!("child {i}: {e}"))
     };
@@ -309,31 +406,30 @@ fn parse_aggregate(body: &[u8]) -> Result<AggregateRequest, String> {
 
 fn parse_child(body: &[u8]) -> Result<AggregateChild, String> {
     const KINDS: &str = "expected either \"wrap\" or \"normalized\"";
-    let kinds = Fields::parse(body)?.only(&["wrap", "normalized"])?;
-    let Some((kind, value)) = kinds.0.first_key_value().filter(|_| kinds.0.len() == 1) else {
-        return Err(KINDS.into());
-    };
-    let body = value.get().as_bytes();
-    if kind == "wrap" {
-        let known = [
-            "profile",
-            "hash",
-            "vk_hex",
-            "public",
-            "proof_hex",
-            "schedule",
-        ];
-        Fields::parse(body)?.only(&known)?;
-        return parse(body).map(AggregateChild::Wrap);
-    }
-    let known = [
+    const WRAP: &[&str] = &[
+        "profile",
+        "hash",
+        "vk_hex",
+        "public",
+        "proof_hex",
+        "schedule",
+    ];
+    const NORMALIZED: &[&str] = &[
         "zkvm_id",
         "program",
         "program_vkey",
         "public_values_hash",
         "proof_hex",
     ];
-    let fields = Fields::parse(body)?.only(&known)?;
+    let kinds = Fields::<&RawValue>::strict(body, &["wrap", "normalized"])?;
+    let Some((kind, value)) = kinds.0.first_key_value().filter(|_| kinds.0.len() == 1) else {
+        return Err(KINDS.into());
+    };
+    let body = value.get().as_bytes();
+    if kind == "wrap" {
+        return wrap_request(&Fields::strict(body, WRAP)?).map(AggregateChild::Wrap);
+    }
+    let fields = Fields::strict(body, NORMALIZED)?;
     Ok(AggregateChild::Normalized(NormalizedProof {
         zkvm_id: zkvm_id(fields.raw("zkvm_id")?)?,
         program: fields.word("program")?,
@@ -749,12 +845,9 @@ mod tests {
         assert_eq!((child.program, child.program_vkey), ([8; 32], [11; 32]));
         assert_eq!(child.public_values_hash, [5; 32]);
 
-        for count in [0, 1, 3, 4] {
+        for (count, got) in [(0, "0"), (1, "1"), (3, "more"), (4, "more")] {
             let children = json!({"children": vec![normalized_child(); count]});
-            assert_eq!(
-                error(&children),
-                format!("expected 2 children, got {count}")
-            );
+            assert_eq!(error(&children), format!("expected 2 children, got {got}"));
         }
         for bad in [
             json!({}),
@@ -765,7 +858,7 @@ mod tests {
         }
         assert_eq!(
             error(&json!({"children": {}})),
-            "\"children\" is not a list"
+            "invalid type: map, expected a list of 2 children"
         );
         let mut extra = pair(raw_child(7));
         extra["arity"] = json!(2);
@@ -782,7 +875,9 @@ mod tests {
             assert!(error(&pair(bad)).starts_with("child 1: unknown field"));
         }
         for bad in [json!(null), json!([]), json!("wrap"), json!({"wrap": []})] {
-            assert!(error(&pair(bad)).starts_with("child 1: invalid JSON"));
+            let error = error(&pair(bad));
+            assert!(error.starts_with("child 1: invalid type: "), "{error}");
+            assert!(error.ends_with(", expected an object"), "{error}");
         }
 
         // The body of a child to wrap has the rules of `/wrap`, and no others.
@@ -888,6 +983,100 @@ mod tests {
             }
         });
         assert_eq!(post(address, &body(0)).0, 200);
+    }
+
+    /// Raw text, since a JSON tree cannot hold a repeated name.
+    #[test]
+    fn aggregates_refuse_repeated_fields() {
+        let error = |body: &str| parse_aggregate(body.as_bytes()).map(drop).unwrap_err();
+        let wrap = raw_child(7).to_string();
+        let normalized = normalized_child().to_string();
+        let pair = |child: &str| format!("{{\"children\":[{normalized},{child}]}}");
+        assert!(parse_aggregate(pair(&wrap).as_bytes()).is_ok());
+
+        let twice = format!("{{\"children\":[{wrap},{wrap}],\"children\":[{wrap},{wrap}]}}");
+        assert_eq!(error(&twice), "duplicate field \"children\"");
+        // The same name after its escape is resolved, with a value that is
+        // never read.
+        let escaped = format!("{{\"children\":[{wrap},{wrap}],\"\\u0063hildren\":!");
+        assert_eq!(error(&escaped), "duplicate field \"children\"");
+
+        // A child with its kind given twice, equal or not.
+        for (kind, child) in [("wrap", raw_child(7)), ("normalized", normalized_child())] {
+            let value = child[kind].to_string();
+            for second in [&value[..], "0"] {
+                let bad = format!("{{\"{kind}\":{value},\"{kind}\":{second}}}");
+                let expected = format!("child 1: duplicate field \"{kind}\"");
+                assert_eq!(error(&pair(&bad)), expected);
+            }
+        }
+
+        // Every field of both kinds, the optional one too.
+        let mut sized = raw_child(7);
+        sized["wrap"]["schedule"] = json!("n25");
+        for (kind, child) in [("wrap", sized), ("normalized", normalized_child())] {
+            let fields = child[kind].as_object().unwrap();
+            assert_eq!(fields.len(), if kind == "wrap" { 6 } else { 5 });
+            let inner = child[kind].to_string();
+            let inner = &inner[..inner.len() - 1];
+            for (name, value) in fields {
+                let bad = format!("{{\"{kind}\":{inner},\"{name}\":{value}}}}}");
+                let expected = format!("child 1: duplicate field \"{name}\"");
+                assert_eq!(error(&pair(&bad)), expected);
+            }
+        }
+
+        // `/wrap` keeps taking repeated and unknown names. The last one counts.
+        let body = body(7);
+        let lax = format!("{},\"public\":[9],\"lane\":0}}", &body[..body.len() - 1]);
+        assert_eq!(parse(lax.as_bytes()).unwrap().public, [9]);
+        let child = format!("{{\"wrap\":{lax}}}");
+        assert_eq!(error(&pair(&child)), "child 1: duplicate field \"public\"");
+    }
+
+    /// What follows the start of a third child is not even JSON, so only a
+    /// parser that stops there reports the count.
+    #[test]
+    fn a_third_child_stops_the_parser() {
+        let error = |body: &str| parse_aggregate(body.as_bytes()).map(drop).unwrap_err();
+        let more = "expected 2 children, got more";
+        for third in ["0", "!", "{\"wrap\":", "\"", "[[[["] {
+            assert_eq!(error(&format!("{{\"children\":[0,0,{third}")), more);
+        }
+        let long = format!("{{\"children\":[{}!", "0,".repeat(1 << 20));
+        assert_eq!(error(&long), more);
+        // Two children need a complete document around them.
+        for end in ["", "]", ",]}", "]}!", "]}{}"] {
+            let error = error(&format!("{{\"children\":[0,0{end}"));
+            assert!(error.starts_with("invalid JSON: "), "{end}: {error}");
+        }
+        assert!(error("{\"children\":[0,0]} ").starts_with("child 0: invalid type"));
+    }
+
+    /// A backend from before `/aggregate` still compiles, and refuses it.
+    #[test]
+    fn a_backend_may_only_wrap() {
+        struct WrapOnly;
+        impl Backend for WrapOnly {
+            fn wrap(&self, _: &WrapRequest) -> Result<WrapResponse, WrapError> {
+                Err(WrapError::Internal("unused".into()))
+            }
+            fn lanes(&self) -> usize {
+                1
+            }
+            fn cached_vks(&self) -> usize {
+                0
+            }
+            fn max_cached_vks(&self) -> usize {
+                1
+            }
+        }
+        let body = json!({"children": [normalized_child(), normalized_child()]}).to_string();
+        let request = parse_aggregate(body.as_bytes()).unwrap();
+        assert_eq!(
+            WrapOnly.aggregate(&request).unwrap_err(),
+            WrapError::Invalid("this server does not support aggregates".into())
+        );
     }
 
     #[test]

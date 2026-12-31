@@ -32,7 +32,7 @@ abstract contract StarkryoshkaAggregateApp {
     error InvalidVerifier();
     /// @dev The verifier rejected the proof without reverting.
     error ProofRejected();
-    /// @dev The last program of the chain is not known to verify an `AGG_BRIDGE_N22` bridge.
+    /// @dev The last program is not known to verify an `AGG_BRIDGE_N22` bridge of this VM ID.
     error BridgeNotQualified();
     /// @dev The VM ID and chain key of a leaf are not on the allowlist.
     error LeafNotAllowed();
@@ -47,22 +47,30 @@ abstract contract StarkryoshkaAggregateApp {
     /// Only the authority that approves programs may reach this function.
     function _allowLeaf(uint8 vmId, bytes32[] memory programs, bytes32 vkey) internal returns (bytes32 chainKey) {
         if (vmId == AggregatePublic.ZKVM_ID) revert AggregatePublic.NestedAggregate();
-        if (programs.length < 2 || !_qualifiedShrink(programs[programs.length - 1])) revert BridgeNotQualified();
+        if (programs.length < 2 || !_qualifiedShrink(vmId, programs[programs.length - 1])) {
+            revert BridgeNotQualified();
+        }
         chainKey = AggregatePublic.leafChainKey(programs, vkey);
         leafAllowed[vmId][chainKey] = true;
         emit LeafAllowed(vmId, chainKey);
     }
 
+    /// @dev Stop accepting leaves of this VM ID and key. Reverts unless exactly this canonical key is
+    /// allowed, so that a wrong ID or another encoding of the key does not pass for a revocation.
     function _revokeLeaf(uint8 vmId, bytes32 chainKey) internal {
+        if (!leafAllowed[vmId][chainKey]) revert LeafNotAllowed();
         leafAllowed[vmId][chainKey] = false;
         emit LeafRevoked(vmId, chainKey);
     }
 
-    /// @dev Whether `program` is a shrink program that verifies only `AGG_BRIDGE_N22` bridges.
-    /// Override this only for a bridge with another layout. Compute its program offline with
-    /// `shrink_key(AGG_SHRINK_N20, bridge)`, where the policy of `bridge` is `AGG_BRIDGE_N22`.
-    function _qualifiedShrink(bytes32 program) internal view virtual returns (bool) {
-        return program == AggregatePublic.AGG_SHRINK_PROGRAM;
+    /// @dev Whether `program` is a shrink program that verifies only `AGG_BRIDGE_N22` bridges of `vmId`.
+    /// The two known programs cover the N25 and N26 first proofs of VM ID 3. ZisK, SP1 and any other
+    /// bridge layout need their own program: override this function to add it for its VM ID, and keep
+    /// the programs of `super`. Compute it offline with `shrink_key(AGG_SHRINK_N20, bridge)`, where the
+    /// policy of `bridge` is `AGG_BRIDGE_N22`.
+    function _qualifiedShrink(uint8 vmId, bytes32 program) internal view virtual returns (bool) {
+        return vmId == AggregatePublic.LEAN_VM_ID
+            && (program == AggregatePublic.AGG_SHRINK_PROGRAM || program == AggregatePublic.AGG_SHRINK_N26_PROGRAM);
     }
 
     /// @dev Revert unless every leaf is allowed and `proof` is valid for the batch in this order.

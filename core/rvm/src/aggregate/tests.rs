@@ -438,6 +438,102 @@ fn the_leaf_key_binds_the_bridge_schedule() {
     assert_ne!(weak, strong);
 }
 
+/// Each first proof of VM ID 3 gives one of two bridge layouts, by its size.
+/// Its leaf chain ends in the pinned program of that size, and its single chain
+/// in neither. The key of the client does not matter.
+#[cfg(feature = "gkr-keccak")]
+#[test]
+fn leaf_shrink_programs_cover_both_first_proof_sizes() {
+    use crate::{
+        gkr_keccak::{BlueprintSchedule, GkrKeccakMembership},
+        leanpcs::{LeanPcsMembership, RateProfile},
+        leanvm::LeanVm,
+        proof::late,
+        recursion::late::bridge,
+    };
+    fn check(air: &impl late::Air) -> bool {
+        let word = |i: u64| Fp::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) % MODULUS);
+        let digest = |i| core::array::from_fn(|k| word(4 * i + k as u64 + 1));
+        assert_eq!(air.zkvm_id(), ZkVmId::LeanVm);
+        let large = air.schedule() == late::N26;
+        assert!(large || air.schedule() == late::N25);
+        for seed in [0u8, 2] {
+            let iv = [seed; 32];
+            let seed = u64::from(seed);
+            let key = late::Key {
+                iv,
+                bytecode: digest(seed),
+                fixed: (digest(seed + 1), Fp::from_u64(seed)),
+            };
+            let public = PublicInputs {
+                zkvm_id: air.zkvm_id(),
+                program_vkey: ok(key.vk(air)),
+                public_values_hash: [0; 32],
+            };
+            let (_, blank) = ok(bridge(air, &key, public, None));
+            let bridge = ok(complete(Policy::AGG_BRIDGE_N22, blank));
+            let last = |policy| {
+                let bridge = Key {
+                    policy,
+                    layout: bridge.layout,
+                    program: bridge.program_digest(),
+                };
+                ok(shrink_key(Policy::AGG_SHRINK_N20, &bridge)).program
+            };
+            let expected = [AGG_SHRINK_PROGRAM, AGG_SHRINK_N26_PROGRAM];
+            assert_eq!(last(Policy::AGG_BRIDGE_N22), expected[usize::from(large)]);
+            assert!(!expected.contains(&last(Policy::BRIDGE_N22)));
+        }
+        large
+    }
+    assert!(!check(&LeanVm));
+    for rate in [RateProfile::Rate16, RateProfile::Rate4] {
+        assert_eq!(check(&LeanPcsMembership(rate)), rate == RateProfile::Rate4);
+        for size in BlueprintSchedule::ALL {
+            let large = check(&GkrKeccakMembership(rate, size));
+            assert_eq!(large, size == BlueprintSchedule::N26);
+        }
+    }
+}
+
+/// `AggregatePublic.sol` holds the same programs. The batch of an N26 and an
+/// N25 leaf is the one of `testN26Leaf` in `Aggregate.t.sol`.
+#[test]
+fn leaf_shrink_programs_match_solidity() {
+    let hex = |bytes: [u8; 32]| {
+        bytes.iter().fold(String::from("0x"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+    };
+    let source = include_str!("../../../../contracts/contracts/src/AggregatePublic.sol");
+    let source = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let programs = [
+        ("AGG_SHRINK_PROGRAM", AGG_SHRINK_PROGRAM),
+        ("AGG_SHRINK_N26_PROGRAM", AGG_SHRINK_N26_PROGRAM),
+    ];
+    for (name, program) in programs {
+        let line = format!("constant {name} = {};", hex(encode(program)));
+        assert!(source.contains(&line), "{line}");
+    }
+    let leaf = |last, public_values_hash| {
+        let below = [[0x11; 32], [0x22; 32]].map(|p| some(decode(&p)));
+        AggregateLeaf {
+            zkvm_id: ZkVmId::LeanVm,
+            chain_vkey: chain_vkey(&[below[0], below[1], last], &[0x33; 32]),
+            public_values_hash,
+        }
+    };
+    let batch = [
+        leaf(AGG_SHRINK_N26_PROGRAM, [0x44; 32]),
+        leaf(AGG_SHRINK_PROGRAM, [0x55; 32]),
+    ];
+    assert_eq!(
+        hex(ok(aggregate_public_hash(&batch))),
+        "0x3783b8b31b20e0c2fa04faa4480325f15bdc51cd06c781f2e27c7ccc71a2bf9b"
+    );
+}
+
 /// Two transcripts. The second starts from `capacity`.
 fn restarted(capacity: [Fp; 4]) -> Trace<Aggregate> {
     let mut c = Circuit::new(public_words(public(ZkVmId::LeanVm, 1)));

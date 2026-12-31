@@ -62,9 +62,9 @@ with fresh masks and uses the full n26 table dimensions.
 
 Use `cuda-prove --route aggregate --warm` for the flat aggregate of two
 children. It starts from the pinned `aggregate_leanvm.n20` and
-`aggregate_gkr_keccak.n20`, which it verifies on the host (`children`). It then
-proves `aggregate n22`, `n20`, `n19` and `n17` and compares all four with their
-fixtures. Its total is `four_stage_ms`. The checks of `declined`, row sessions
+`aggregate_gkr_keccak.n20`. Its stage `children` is their verification on the
+host, which `POST /aggregate` reports as `client`. It then proves `aggregate
+n22`, `n20`, `n19` and `n17` and compares all four with their fixtures. Its total is `four_stage_ms`. The checks of `declined`, row sessions
 and lookups above apply to it as well. The warm pass reuses only the compiled
 row programs, since every key of an aggregate is a constant.
 
@@ -252,12 +252,30 @@ proof, a bridge under `AGG_BRIDGE_N22` and n20 under `AGG_SHRINK_N20`, one after
 the other. It then proves the aggregate n22, n20, n19 and n17 on the same lane
 and checks the result.
 
+A client proof ends in `AGG_SHRINK_PROGRAM` if its first proof is n25 and in
+`AGG_SHRINK_N26_PROGRAM` if it is n26. The Solidity allowlist knows both, for VM
+ID 3 only. A normalized child can come from any chain that ends in n20 under
+`AGG_SHRINK_N20`, ZisK and SP1 included. The server accepts these as well, but
+a consumer has to add the shrink program of their bridges first. See
+[leaf keys](../../docs/architecture.md#flat-aggregation).
+
 The reply holds the L1 statement (`zkvm_id` 4, `program_vkey` and
 `aggregate_public_hash`), `inner_vkey` and `chain` of the aggregate, `proof_hex`,
 `leaves`, `stage_ms` and `total_ms`. A leaf has the three values that
 `aggregate_public_hash` commits to (`zkvm_id`, `chain_vkey` and
 `public_values_hash`), `program` and its own `stage_ms`. A leaf from a client
 proof also has `inner_vkey`, `chain`, `schedule` and `cached_fixed`.
+
+| `stage_ms` of the reply | Time spent on |
+|---|---|
+| `queue` | Decoding the request and waiting for a lane |
+| `client` | Native verification of both submitted proofs, `wrap` or `normalized` |
+| `children` | Proving the `wrap` children up to n20, one after the other. About zero without any |
+| `n22`, `n20`, `n19`, `n17` | The proofs of the aggregate itself |
+
+`stage_ms` of a leaf splits up the same time for one child and does not add to
+it. Its `client` is the share in `client`. For a `wrap` child, `prep`, `n25` or
+`n26`, `n22` and `n20` are the share in `children`.
 
 The server does not decide which programs are acceptable. A consumer checks
 every `chain_vkey` against its own allowlist, see
@@ -268,9 +286,10 @@ former belongs on that list.
 A request occupies one lane and one of the `--max-inflight` slots, whatever its
 children are. Client proofs share cached keys with `/wrap`, and each stage waits
 for device memory in the same queue. Unlike `/wrap`, this endpoint refuses
-unknown fields. A wrong number of children, an unknown tag or `zkvm_id` 4 gives
-status 400, and a child that does not verify gives 422 with its index. Raise
-`--max-body-bytes` if two client proofs exceed 16 MiB of JSON.
+unknown and repeated fields at every level. Its parser stops at the first of
+them, and where a third child begins. A wrong number of children, an unknown tag
+or `zkvm_id` 4 gives status 400, and a child that does not verify gives 422 with
+its index. Raise `--max-body-bytes` if two client proofs exceed 16 MiB of JSON.
 
 ### Status and errors
 

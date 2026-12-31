@@ -346,11 +346,27 @@ reuse `keyOf` of the single chains. The admitted bound does not hold otherwise.
 
 [StarkryoshkaAggregateApp](../contracts/src/StarkryoshkaAggregateApp.sol)
 enforces this rule. Its allowlist takes the programs and the inner key of a leaf
-chain, never a finished key, and requires the last program to be
-`AGG_SHRINK_PROGRAM`. That machine verifies bridges under `AGG_BRIDGE_N22` only,
-so a single chain is refused. The constant holds for the bridge layout that the
-chains of VM ID 3 share. ZisK and SP1 have other bridge layouts, and their
-shrink programs must be computed and added before they can be leaves.
+chain, never a finished key, and requires the last program to be a shrink
+program that is known for the VM ID. Such a machine verifies one bridge layout,
+and only under `AGG_BRIDGE_N22`, so a single chain is refused.
+
+| VM ID | First proof | Clients | Last program of a leaf chain |
+|---|---|---|---|
+| 3 | N25 | leanVM, leanPCS Rate16, gkr-keccak of up to 524,288 rows | `AGG_SHRINK_PROGRAM` |
+| 3 | N26 | leanPCS Rate4, gkr-keccak of up to 1,048,576 rows | `AGG_SHRINK_N26_PROGRAM` |
+| 0, 1 | their own | ZisK, SP1 | none pinned, refused |
+
+The bridge layout of VM ID 3 depends only on the size of the first proof. A test
+in [aggregate/tests.rs](../core/rvm/src/aggregate/tests.rs) compiles the bridge
+of every client in the table and compares both programs, and another one compares
+them with the Solidity constants. ZisK and SP1 have other bridge layouts. Their
+shrink programs must be computed and added under their own VM ID before they can
+be leaves.
+
+A shrink program does not tell which client system is below it. leanPCS chains
+end in the same two programs, and the calculator refuses the leanPCS pairs whose
+[client error](security.md#flat-aggregation) takes them below 129 bits. Whoever
+fills the allowlist must decide that from the first program and the inner key.
 
 **Machine.** The generic machine starts one transcript. `Aggregate` is a
 separate AIR with its own protocol tag. It sets the capacity to

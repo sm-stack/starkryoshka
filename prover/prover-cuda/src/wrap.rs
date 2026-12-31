@@ -117,6 +117,10 @@ pub struct AggregatedLeaf {
     pub program: [u8; 32],
     /// Present for a child that this request wrapped.
     pub wrapped: Option<WrappedLeaf>,
+    /// Wall time of the steps of this child in order. `client` verifies the
+    /// submitted proof. A client proof also has `prep`, `n25` or `n26`, `n22`
+    /// and `n20`. They split up `client` and `children` of
+    /// [`AggregateResponse::stage_ms`] and do not add to them.
     pub stage_ms: Vec<(&'static str, f64)>,
 }
 
@@ -147,8 +151,13 @@ pub struct AggregateResponse {
     pub public_values_hash: [u8; 32],
     pub proof: Vec<u8>,
     pub leaves: [AggregatedLeaf; ARITY],
-    /// Wall time of the steps of the aggregate in order. All stages of both
-    /// children are in `children`.
+    /// Wall time of the steps of the aggregate in order:
+    ///
+    /// - `queue` decodes the request and waits for a lane.
+    /// - `client` verifies both submitted proofs, of either kind.
+    /// - `children` proves the client proofs among them up to n20, one after
+    ///   the other. It is about zero if both are normalized already.
+    /// - `n22`, `n20`, `n19` and `n17` are the proofs of the aggregate itself.
     pub stage_ms: Vec<(&'static str, f64)>,
     pub total_ms: f64,
 }
@@ -733,7 +742,9 @@ mod tests {
     use super::*;
     use crate::{sdk_example::sdk_example, stages::pinned_children};
     use starkryoshka_l1_verifier::vmless;
-    use starkryoshka_rvm::aggregate::aggregate_l1_statement;
+    use starkryoshka_rvm::aggregate::{
+        AGG_SHRINK_N26_PROGRAM, AGG_SHRINK_PROGRAM, aggregate_l1_statement,
+    };
     use starkryoshka_sdk::Poseidon2Goldilocks;
 
     #[test]
@@ -937,22 +948,67 @@ mod tests {
         Ok(())
     }
 
-    /// A client proof next to a normalized one. Its wiring is shared with
-    /// `wrap`, whose chain ends in another program.
-    #[test]
-    #[ignore = "proves four chains with an n25 proof each, run on a device"]
-    fn aggregate_of_a_client_proof_is_warm_after_a_wrap() -> crate::Result<()> {
-        let (blueprint, inputs, public) = sdk_example()?;
-        let key = blueprint.preprocess::<Poseidon2Goldilocks>()?;
+    /// Prove a circuit once, for a Keccak-256 public hash and any size.
+    fn client<const LIGHT: bool>(
+        (blueprint, inputs, public): (
+            starkryoshka_sdk::Blueprint,
+            starkryoshka_sdk::Inputs,
+            Vec<u64>,
+        ),
+    ) -> crate::Result<WrapRequest> {
+        let key = blueprint.preprocess::<Poseidon2<LIGHT>>()?;
         let proof = key.prove_succinct(&inputs, &public);
-        let request = WrapRequest {
-            profile: WrapProfile::Rate16,
+        Ok(WrapRequest {
+            profile: if LIGHT {
+                WrapProfile::Rate4
+            } else {
+                WrapProfile::Rate16
+            },
             hash: WrapHash::Keccak256,
             vk_bytes: key.vk().to_bytes(),
             public,
             proof_bytes: proof.map_err(|_| "client")?.to_bytes(),
             schedule: None,
+        })
+    }
+
+    /// 65,536 permutations at Rate4 with a Keccak-256 public hash exceed the
+    /// rows of n25, so the automatic choice is n26.
+    fn large_client() -> crate::Result<WrapRequest> {
+        use starkryoshka_leanpcs::sponge_block;
+        use starkryoshka_sdk::{CircuitBuilder, Inputs};
+        // The 17-lane first message takes two permutations.
+        const ROUNDS: usize = (1 << 15) - 1;
+        let mut c = CircuitBuilder::new();
+        let seed = c.private_word64();
+        let mut digest = c.keccak256(&[seed; 17]);
+        for _ in 0..ROUNDS {
+            digest = c.keccak256(&digest);
+        }
+        let expected = c.public_digest();
+        c.assert_eq_digest(digest, expected);
+        let blueprint = c.compile().map_err(|_| "compile")?;
+        assert_eq!(blueprint.batch_size(), 1 << 16);
+
+        let mut digest = sponge_block(&[7; 136], 1);
+        for _ in 0..ROUNDS {
+            digest = sponge_block(&digest[..32], 1);
+        }
+        let words = digest[..32].as_chunks().0;
+        let public = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        let inputs = Inputs {
+            words: vec![u64::from_le_bytes([7; 8])],
+            bits: Vec::new(),
         };
+        client::<true>((blueprint, inputs, public))
+    }
+
+    /// A client proof next to a normalized one. Its wiring is shared with
+    /// `wrap`, whose chain ends in another program.
+    #[test]
+    #[ignore = "proves four chains with an n25 proof each, run on a device"]
+    fn aggregate_of_a_client_proof_is_warm_after_a_wrap() -> crate::Result<()> {
+        let request = client::<false>(sdk_example()?)?;
         let service = WrapService::new(1, 32)?;
         let [pinned, _] = pinned_children()?;
         let normalized = AggregateChild::Normalized(submitted(pinned.clone()));
@@ -986,6 +1042,71 @@ mod tests {
         assert_eq!((cached(&cold), cached(&warm)), (Some(false), Some(true)));
         assert!(single.cached_fixed && cached(&again) == Some(true));
         assert_eq!(service.cached_vks(), 1);
+        Ok(())
+    }
+
+    /// Two client proofs of different circuits, rates and first proof sizes. The
+    /// cache holds one key, so each child evicts the wiring of the other, and
+    /// the last child of an aggregate is the only warm one of the next.
+    #[test]
+    #[ignore = "proves a 65,536 permutation client and three pairs of n25 and n26, run on a device"]
+    fn aggregate_of_two_client_proofs_with_one_cached_key() -> crate::Result<()> {
+        let clients = [
+            (
+                client::<false>(sdk_example()?)?,
+                WrapSchedule::N25,
+                AGG_SHRINK_PROGRAM,
+            ),
+            (large_client()?, WrapSchedule::N26, AGG_SHRINK_N26_PROGRAM),
+        ];
+        let service = WrapService::new(1, 1)?;
+        assert_eq!(service.max_cached_vks(), 1);
+        let run = |order: [usize; ARITY], warm| -> crate::Result<AggregateResponse> {
+            let children = order.map(|i| AggregateChild::Wrap(clients[i].0.clone()));
+            let response = service.aggregate(&AggregateRequest { children })?;
+            check_aggregate(&response)?;
+            let mut cached = Vec::new();
+            for (child, i) in response.leaves.iter().zip(order) {
+                println!("child {:?}", child.stage_ms);
+                let (request, schedule, last) = &clients[i];
+                let wrapped = child.wrapped.as_ref().ok_or("wrapped")?;
+                assert_eq!(wrapped.schedule, *schedule);
+                let stages: Vec<_> = child.stage_ms.iter().map(|lap| lap.0).collect();
+                assert_eq!(stages, ["client", "prep", schedule.name(), "n22", "n20"]);
+                // The leaf is the statement of this client, under the chain
+                // that a consumer puts on its allowlist.
+                assert_eq!(child.leaf.zkvm_id, ZkVmId::LeanVm);
+                let hash = request.hash.digest(&request.public);
+                assert_eq!(child.leaf.public_values_hash, hash);
+                assert_eq!(child.program, encode(*last));
+                assert_eq!(wrapped.chain.last(), Some(&child.program));
+                let chain: Option<Vec<_>> = wrapped.chain.iter().map(decode).collect();
+                let chain = chain.ok_or("program")?;
+                assert_eq!(
+                    child.leaf.chain_vkey,
+                    chain_vkey(&chain, &wrapped.inner_vkey)
+                );
+                cached.push(wrapped.cached_fixed);
+            }
+            assert_eq!(cached, warm);
+            assert_eq!(service.cached_vks(), 1);
+            Ok(response)
+        };
+        let cold = run([0, 1], [false, false])?;
+        let swapped = run([1, 0], [true, false])?;
+        let again = run([0, 1], [true, false])?;
+        assert!(again.proof == cold.proof, "eviction changed the proof");
+
+        let leaves = |r: &AggregateResponse| r.leaves.each_ref().map(|child| child.leaf);
+        let [small, large] = leaves(&cold);
+        assert_ne!(small.chain_vkey, large.chain_vkey);
+        assert_eq!(leaves(&swapped), [large, small]);
+        assert_eq!(leaves(&again), [small, large]);
+        // The order is part of the statement.
+        assert_ne!(swapped.public_values_hash, cold.public_values_hash);
+        let statement = aggregate_l1_statement(&[large, small])?;
+        vmless::verify(statement, &swapped.proof)?;
+        assert!(vmless::verify(statement, &cold.proof).is_err());
         Ok(())
     }
 
@@ -1262,46 +1383,10 @@ mod tests {
         Ok(())
     }
 
-    /// 65,536 permutations at Rate4 with a Keccak-256 public hash exceed the
-    /// rows of n25, so the automatic choice is n26.
     #[test]
     #[ignore = "proves a 65,536 permutation client and n26 twice, run on a device"]
     fn wrap_blueprint_rate4_keccak_65536_n26() -> crate::Result<()> {
-        use starkryoshka_leanpcs::sponge_block;
-        use starkryoshka_sdk::{CircuitBuilder, Inputs};
-        // The 17-lane first message takes two permutations.
-        const ROUNDS: usize = (1 << 15) - 1;
-        let mut c = CircuitBuilder::new();
-        let seed = c.private_word64();
-        let mut digest = c.keccak256(&[seed; 17]);
-        for _ in 0..ROUNDS {
-            digest = c.keccak256(&digest);
-        }
-        let expected = c.public_digest();
-        c.assert_eq_digest(digest, expected);
-        let blueprint = c.compile().map_err(|_| "compile")?;
-        assert_eq!(blueprint.batch_size(), 1 << 16);
-
-        let mut digest = sponge_block(&[7; 136], 1);
-        for _ in 0..ROUNDS {
-            digest = sponge_block(&digest[..32], 1);
-        }
-        let words = digest[..32].as_chunks().0;
-        let public: Vec<u64> = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
-        let inputs = Inputs {
-            words: vec![u64::from_le_bytes([7; 8])],
-            bits: Vec::new(),
-        };
-        let key = blueprint.preprocess::<Poseidon2<true>>()?;
-        let proof = key.prove_succinct(&inputs, &public);
-        let mut request = WrapRequest {
-            profile: WrapProfile::Rate4,
-            hash: WrapHash::Keccak256,
-            vk_bytes: key.vk().to_bytes(),
-            public,
-            proof_bytes: proof.map_err(|_| "client")?.to_bytes(),
-            schedule: None,
-        };
+        let mut request = large_client()?;
         let service = WrapService::new(1, 32)?;
         assert_eq!(
             cold_and_warm(&service, &request)?.schedule,

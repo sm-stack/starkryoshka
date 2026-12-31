@@ -1,11 +1,13 @@
 # Verify a wrapped proof on Ethereum
 
-All eight test routes and the aggregate share one verifier deployment. The
+One verifier deployment serves every route: the eight single chains of the tests
+and the aggregate of two statements. The
 [registry](../tarn/l1-verifier/contracts/registry/ProgramChainRegistry.sol)
 authenticates program chains and calls [Dispatch](../tarn/l1-verifier/contracts/Dispatch.sol),
 which checks the L1 reduction and opening. The
-[cold Osaka replay](../core/l1-verifier/fixtures/osaka.json) measures about
-4.57M gas per transaction including calldata, excluding deployment and registration.
+[cold Osaka replay](../core/l1-verifier/fixtures/osaka.json) of seven single
+chains measures about 4.57M gas per transaction including calldata, excluding
+deployment and registration. An aggregate costs [about as much](../docs/reproduction.md#cold-osaka-replay).
 
 ## Application call
 
@@ -14,7 +16,7 @@ address, VM ID, chain index and inner key. Governance adds the program chain.
 Anyone can register an inner key for that chain. Registration order determines the index.
 
 ```solidity
-// Compute expectedHash from the application's actual public values.
+// Excerpt. Compute expectedHash from the application's actual public values.
 require(registry.verifyFor(vmId, chainIndex, innerKey, expectedHash, proof));
 ```
 
@@ -22,8 +24,9 @@ Supply only the wrapped proof bytes (strictly below 40,000 bytes).
 Failures revert. The alternative registry call `verify` takes the registered
 chain key and returns the chain index and canonical inner key. Check both.
 The [CLI](../core/cli/src/main.rs) and [fixture metadata](../core/l1-verifier/fixtures/)
-illustrate the statements. The replay uses VM IDs 0 for ZisK, 1 for SP1,
-and 3 for the remaining routes, including the SDK blueprint. Never infer a chain from VM ID alone.
+illustrate the statements. The VM IDs are 0 for ZisK, 1 for SP1, 4 for an
+[aggregate](#aggregates) and 3 for all other routes, including the SDK blueprint.
+Never infer a chain from VM ID alone.
 
 ## Keccak-256 public inputs
 
@@ -40,11 +43,12 @@ A `bytes32` digest is packed as is, without any byte swap.
 [StarkryoshkaApp](src/StarkryoshkaApp.sol) pins the registry, VM ID, chain index and inner key:
 
 ```solidity
+// Abbreviated: the imports and the constructor are left out.
 contract Tree is StarkryoshkaApp {
     uint96 public immutable limit;
     bytes32 public root;
     uint64 public count;
-    // The constructor sets the limit and initial tree, and passes the pins to StarkryoshkaApp.
+    // constructor: sets the limit and initial tree, and passes the pins to StarkryoshkaApp.
 
     function append(bytes32 newRoot, bytes calldata proof) external {
         bytes memory payload = abi.encodePacked(
@@ -81,6 +85,7 @@ batch: VM ID 4, the two `programs` in
 hash from the ordered leaves:
 
 ```solidity
+// Excerpt. The caller fills `leaves` and pins `registry` and `aggregateIndex`.
 AggregatePublic.Leaf[] memory leaves; // (vmId, chainKey, publicValuesHash), two of them
 bytes32 batch = AggregatePublic.batchHash(leaves);
 require(registry.verifyFor(4, aggregateIndex, AggregatePublic.AGGREGATE_VKEY, batch, proof));
@@ -93,8 +98,9 @@ leaf, but with a weaker bridge that the security bound of the aggregate excludes
 [StarkryoshkaAggregateApp](src/StarkryoshkaAggregateApp.sol) does this check:
 
 ```solidity
+// Abbreviated: the imports, the constructor, `onlyOwner` and the replay check are left out.
 contract Batches is StarkryoshkaAggregateApp {
-    // Only governance. Refuses a chain that does not end in AGG_SHRINK_PROGRAM.
+    // Only governance. Refuses a chain whose last program is not a known shrink program of vmId.
     function allow(uint8 vmId, bytes32[] calldata programs, bytes32 vkey) external onlyOwner {
         _allowLeaf(vmId, programs, vkey);
     }
@@ -105,6 +111,11 @@ contract Batches is StarkryoshkaAggregateApp {
     }
 }
 ```
+
+The known programs are `AGG_SHRINK_PROGRAM` and `AGG_SHRINK_N26_PROGRAM`, for
+leaves of VM ID 3 with an n25 or an n26 first proof. ZisK and SP1 chains need
+their own, see [leaf keys](../docs/architecture.md#flat-aggregation). Revoking a
+leaf that is not allowed reverts.
 
 The library reverts on empty and odd batches and on a leaf with VM ID 4. The
 order of the leaves matters, and one batch can hold the same leaf twice. Hashes
@@ -129,12 +140,15 @@ a compatible wrapper and registered key before L1 use.
 
 ## Local Osaka tests
 
-Run `forge test --root contracts -vv` from the repository root. The suite
-deploys the reduction, opening, Dispatch and registry once for all eight
-routes, and again for each aggregate test. It measures `verifyFor` with
-`gasleft()` in the calling contract. The numbers include ABI encoding and
-reflect account warming within one test transaction. The cold replay above
-measures separate transactions, and so does `testGas` of the aggregate.
+Run `forge test --root contracts -vv` from the repository root. Every test
+contract that checks a proof deploys the same frozen reduction, opening, Dispatch
+and registry for itself. `StarkryoshkaE2E` verifies all eight single chains on one deployment.
+`AggregateTest` has the aggregate and deploys anew for each of its tests.
+
+`StarkryoshkaE2E` measures `verifyFor` with `gasleft()` in the calling contract.
+Its numbers include ABI encoding and reflect account warming within one test
+transaction. The cold replay above measures separate transactions, and so does
+`testGas` of the aggregate.
 
 Dispatch and ProgramChainRegistry import generated files by relative path.
 The suite compares both local sources byte for byte with their frozen

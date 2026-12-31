@@ -111,10 +111,11 @@ jobs:
             gkr_keccak::tests::first_proof_sizes_are_distinct_programs \
             gkr_keccak::tests::n26_and_registered_tables_match_n25 \
             proof::tests::schedules_are_valid \
+            aggregate::tests::leaf_shrink_programs_cover_both_first_proof_sizes \
             tests::known_nodes_do_not_change_the_chain \
             witness::traced_permutation_matches_the_gadgets \
             poly::tests::helpers_agree_with_their_definitions
-      - name: Check statement IDs, then prove and attack small aggregates
+      - name: Check statement IDs and leaf programs, then prove and attack small aggregates
         if: matrix.suite == 'rvm'
         run: |
           cargo test --locked --release -j 1 -p starkryoshka-adapter-common --lib

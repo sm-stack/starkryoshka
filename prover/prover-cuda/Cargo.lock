@@ -508,6 +508,7 @@ version = "0.1.0"
 dependencies = [
  "cudarc",
  "rayon",
+ "serde",
  "serde_json",
  "starkryoshka-adapter-common",
  "starkryoshka-beep",
