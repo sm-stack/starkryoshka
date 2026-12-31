@@ -27,17 +27,17 @@ no more than these do. Read them where a claim names them:
 | Module | Definitions |
 |---|---|
 | `Field`, `Rat` | `Fp`, `Ef`, `Ef.ofBase`, `Ef.isBase`, `IsPrime`, `Q` with its order, `Q.RoundsTo` |
-| `Commitment` | `Statement`, `Leaf`, `aggregatePublicHash`, `statementWords`, `IsCollision` |
+| `Commitment` | `Statement`, `Leaf`, `aggregatePublicHash`, `statementWords`, `IsCollision`, `separatingInputs` |
 | `Circuit` | `Assignment`, the `Holds` of each row, `FoldRow.Compresses`, `Program.Satisfies`, `LeafSpec`, `CommitSpec` |
 | `Pack` | `packControl`, `unpackControl`, `ProductionSlice` and the four `decode` functions |
 | `Production` | `ProductionSlice.Satisfies`, `Canonical` and `Names`, all in its first section |
 | `Digits` | `equation`, `Satisfied`, `Selects`, `Check`, `Short`, `Work`, `BaseElement`, `Narrow` |
-| `Layout`, `Restart` | `Layout.Valid`, `RestartsValid`, `turn`, `mle`, `markedAtRow`, `markedAtPoint`, `hashEnd`, `capacity`, `MachineSound`, `Machine.serialized` |
-| `Soundness` | `aggregateLayerError`, `strong`, `single`, `layers`, `total` |
+| `Layout`, `Restart` | `Layout.Valid`, `RestartsValid`, `turn`, `mle`, `markedAtRow`, `markedAtPoint`, `hashEnd`, `batch4`, `capacity`, `MachineSound`, `Machine.serialized` |
+| `Soundness` | `relation`, `aggregateLayerError`, `strong`, `single`, `layers`, `total` |
 
-`lake build` checks everything else. `Audit.lean` rejects a theorem in `Rvm/Spec`,
-an import there that its policy does not list, and any use of `Classical.choice` in
-`Rvm/Spec` or `SecurityClaimsConstructive`. Neither command checks where the data in
+`lake build` checks everything else. `Audit.lean` rejects a hand-written proof in
+`Rvm/Spec`, an import list there that differs from its policy, and any use of
+`Classical.choice` in `Rvm/Spec` or `SecurityClaimsConstructive`. Neither command checks where the data in
 `Rvm/Compiled` comes from. The two tests of the next section do.
 
 ## Export
@@ -240,7 +240,10 @@ elaborated environment, so it also checks cached builds. It rejects
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw and interpolated strings, which its
   scanner does not parse. The audit first tests the scanner on such sources.
-- a theorem in `Rvm/Spec`, or other imports there than its policy lists.
+- a hand-written proof in `Rvm/Spec`: any theorem, also a private one, any instance,
+  definition or opaque constant whose type is a proposition, and any `example`. Only
+  what the compiler makes is exempt: projections, and helpers without a source range.
+- imports in `Rvm/Spec` that differ from the list in its policy.
 - any import from outside the package besides the implicit `Init`, in the text
   and in the imports that Lean recorded for each module.
 - a source that is not imported, a module without a policy, and a public

@@ -34,21 +34,15 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
       fun _ _ => Ef.mul_eq_zero_iff, fun _ _ _ _ _ _ => Ef.ef_basis_injective,
       fun _ => Ef.quartic_roots_0123⟩
   digits_and_base_element_sound :=
-    ⟨fun _ h =>
-        have ⟨digits, _, lt, value, _, output, high⟩ := Digits.digits_sound h
-        ⟨digits, lt, value, output, high⟩,
-      fun _ => Digits.short_sound,
-      fun _ _ low top h =>
-        have ⟨lt, _, zero⟩ := Digits.work_sound low top h
-        ⟨lt, zero⟩,
+    ⟨fun _ => Digits.digits_sound, fun _ => Digits.short_sound, fun _ _ => Digits.work_sound,
       fun _ => Digits.base_element_iff, fun _ _ _ => Digits.index_narrow_sound⟩
   restarts_and_capacity_sound :=
     ⟨fun _ _ valid restarts =>
         ⟨fun _ row _ => marked_at_point_eq_row valid restarts row,
           fun r _ => marked_at_point_eq_mle valid restarts r,
-          (hash_end_exact valid restarts).2,
-          fun _ start row => (restart_capacity_reset valid restarts start row).2.2,
-          fun _ pos lt free row => (normal_transcript_capacity_carry valid pos lt free row).2.2⟩,
+          (hash_end_exact valid restarts).1, (hash_end_exact valid restarts).2,
+          fun _ => restart_capacity_reset valid restarts,
+          fun _ => normal_transcript_capacity_carry valid⟩,
       fun _ _ => Machine.air_id_tag_injective⟩
   compiled_machines_metadata_valid := compiled_machines_valid
   production_k2_k4_commit_sound_complete_and_separated :=

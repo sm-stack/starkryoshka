@@ -18,11 +18,21 @@ every file in `Compiled` byte by byte with values that they compute again:
 
 No claim covers the following. Each is an assumption of the security argument.
 
+- **Hand-written models.** `Gate.Holds`, `Dot.Holds`, `DigitRow.Holds` and
+  `FoldRow.Holds` say what the AIR enforces on a row of each kind, and `Layout.Valid`
+  and `aggregatePublicHash` restate `Layout::is_valid` and the native
+  `aggregate_public_hash`. That they agree with the Rust code is not proved. `Drift`
+  compares the digit equations at one sample, and nothing compares the others.
+- **Facts that only the Rust test checks.** `slice` in `lean_export.rs` compiles both
+  programs. It checks that the exported chunks are part of the program whose digest is
+  `KEY.program`, that they include every row that `leaf` and `commit` add, so that no
+  other chunk belongs to the commitment, and that the ports are exactly the cells
+  that each child verifier reads as its statement.
 - **Memory.** An `Assignment` gives one value to each cell. That the LogUp
   argument of the relation enforces this is assumed.
 - **Poseidon2.** `Compression` is an arbitrary function. That the permutation
-  rows compute one, that collisions of it are hard to find, and that the program
-  digests are the hashes of the exported chunks is not proved.
+  rows compute one, and that collisions of it are hard to find, is not proved. Lean
+  recomputes no program digest.
 - **Child verifiers.** The rest of a production program is the recursive WHIR
   verifier of each child. No claim says that a child has a valid proof.
 - **Lower layers.** The errors in `Budget` are results of `soundcalc`. Their

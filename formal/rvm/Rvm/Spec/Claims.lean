@@ -29,15 +29,35 @@ structure ConstructiveClaims : Prop where
   recovers every chunk. -/
   pack_roundtrip_and_injective :
     (∀ c₀ c₁ c₂ c₃ : Nat, c₀ < 2 ^ 16 → c₁ < 2 ^ 16 → c₂ < 2 ^ 16 → c₃ < 2 ^ 15 →
-      c₀ + 2 ^ 16 * c₁ + 2 ^ 32 * c₂ + 2 ^ 48 * c₃ < P ∧
+      c₀ + 2 ^ 16 * c₁ + 2 ^ 32 * c₂ + 2 ^ 48 * c₃ < 2 ^ 63 ∧ 2 ^ 63 < P ∧
       (packWord c₀ c₁ c₂ c₃).val = c₀ + 2 ^ 16 * c₁ + 2 ^ 32 * c₂ + 2 ^ 48 * c₃) ∧
     (∀ c, ValidControl c → unpackControl (packControl c) = c) ∧
     (∀ c d, ValidControl c → ValidControl d → packControl c = packControl d → c = d) ∧
     ∀ w, packControl (unpackControl w) = w
 
-  /-- The exported production chunks are canonical, lie in the blocks of their
-  chips, and belong to the programs of the keys. The named cells hold the
-  constants of the commitment. -/
+  /-- The constants of the models are those of the Rust crate: the modulus, one
+  half, the capacity and batch tags, the fold generator, the aggregate ID and key,
+  and the cells of the public words. -/
+  model_constants_match_rust :
+    Compiled.Constants.modulus = P ∧
+    Fp.ofNat Compiled.Constants.half = Digits.HALF ∧
+    Fp.ofNat Compiled.Constants.hashTag = HASH_TAG ∧
+    Fp.ofNat Compiled.Constants.transcriptTag = TRANSCRIPT_TAG ∧
+    Fp.ofNat Compiled.Constants.leafTag = LEAF_TAG ∧
+    Fp.ofNat Compiled.Constants.batchTag = AGG_LEAF_V1 ∧
+    Fp.ofNat Compiled.Constants.foldGenerator = ROOT16 ∧
+    Fp.ofNat Compiled.Constants.aggregateId = AGGREGATE_ID ∧
+    Compiled.Constants.aggregateVkey = (List.range 4).map (lane AGGREGATE_VKEY_V1) ∧
+    ∀ p ∈ [Compiled.Leaf.program, standalone2, standalone4],
+      p.publicCells = (List.range 9).map (Compiled.Constants.publicCell + ·)
+
+  /-- What Lean checks about the exported production chunks: their words and control
+  entries are canonical, their positions lie in the blocks of their chips, the named
+  cells hold the constants of the commitment, and the digest that was exported with
+  the slice equals the exported digest of the key.
+
+  Lean does not hash the chunks. That they are chunks of the program with this
+  digest is checked by the Rust test alone, in `slice` of `lean_export.rs`. -/
   production_chunks_canonical :
     (production2.Canonical machine2.layout ∧ production2.program = programHash2 ∧
       production2.Names productionCells2 2) ∧
@@ -46,7 +66,7 @@ structure ConstructiveClaims : Prop where
 
   /-- For any compression: two batches with one commitment are equal, or
   `extractBatchCollision` returns a collision. For a batch of two and a batch of
-  four it always does. -/
+  four it returns their last inputs, which are always one. -/
   batch_binding_and_domain_separation : ∀ C : Compression,
     (∀ (ls ms : List Leaf) (d : Digest), ls.length < P → ms.length < P →
       aggregatePublicHash C ls = some d → aggregatePublicHash C ms = some d →
@@ -55,37 +75,51 @@ structure ConstructiveClaims : Prop where
       | some w => IsCollision C w) ∧
     ∀ (l₀ l₁ m₀ m₁ m₂ m₃ : Leaf) (d : Digest), aggregatePublicHash C [l₀, l₁] = some d →
       aggregatePublicHash C [m₀, m₁, m₂, m₃] = some d →
-      ∃ w, extractBatchCollision C [l₀, l₁] [m₀, m₁, m₂, m₃] = some w ∧ IsCollision C w
+      IsCollision C (separatingInputs C l₀ l₁ m₀ m₁ m₂ m₃) ∧
+        extractBatchCollision C [l₀, l₁] [m₀, m₁, m₂, m₃] =
+          some (separatingInputs C l₀ l₁ m₀ m₁ m₂ m₃)
 
   /-- The error of the aggregate layer, from the layout, the stipulated sizes of the
   relation and the imported error of its commitment, is exactly that of
-  `soundcalc`. It is at most `2^-131`. -/
+  `soundcalc`. It is at most `2^-131`. Both use the same row bits, rows, cells,
+  constraint count, degree and lookup terms (`relation`), and the machines have at
+  most `2^16` rows and `2^15` cells. -/
   budget_aggregate_layers_exact :
-    (aggregateLayerError machine2.layout ≈ aggregateLayer2 ∧
-      aggregateLayerError machine2.layout ≤ Q.pow2 131) ∧
-    (aggregateLayerError machine4.layout ≈ aggregateLayer4 ∧
-      aggregateLayerError machine4.layout ≤ Q.pow2 131)
+    (relation machine2.layout = Compiled.Budget.relation2 ∧
+      aggregateLayerError machine2.layout ≈ aggregateLayer2 ∧
+      aggregateLayerError machine2.layout ≤ Q.pow2 131 ∧
+      machine2.layout.usedRows ≤ 2 ^ 16 ∧ cells machine2.layout ≤ 2 ^ 15) ∧
+    (relation machine4.layout = Compiled.Budget.relation4 ∧
+      aggregateLayerError machine4.layout ≈ aggregateLayer4 ∧
+      aggregateLayerError machine4.layout ≤ Q.pow2 131 ∧
+      machine4.layout.usedRows ≤ 2 ^ 16 ∧ cells machine4.layout ≤ 2 ^ 15)
 
   /-- Any two of the 15 profiles, in any order: every wrapper layer below the L1
   verifier has at most `2^-131`, and twice the sum of all errors is at most
-  `2^-128`. The profiles have different errors, so these are 225 pairs. -/
+  `2^-128`. No two profiles have the same two errors as rational numbers, so these
+  are 225 pairs. -/
   budget_k2_all_225_pairs_admitted :
-    profiles2.length = 15 ∧ (profiles2.map fun p => (p.first.num, p.client.num)).Nodup ∧
+    profiles2.length = 15 ∧
+    profiles2.Pairwise (fun a b => ¬(a.first ≈ b.first ∧ a.client ≈ b.client)) ∧
     ∀ p₁ ∈ profiles2, ∀ p₂ ∈ profiles2,
       (∀ e ∈ layers (aggregateLayerError machine2.layout) [strong p₁, strong p₂],
         e ≤ Q.pow2 131) ∧
       2 * total (aggregateLayerError machine2.layout) [strong p₁, strong p₂] ≤ Q.pow2 128
 
   /-- The largest sum of two rounds to 129.004265 bits. -/
-  budget_k2_worst_case : ∃ worst ∈ profiles2,
+  budget_k2_worst_case :
+    let worst := Compiled.Budget.worst2
+    worst ∈ profiles2 ∧
     (∀ p₁ ∈ profiles2, ∀ p₂ ∈ profiles2,
       total (aggregateLayerError machine2.layout) [strong p₁, strong p₂] ≤
         total (aggregateLayerError machine2.layout) [strong worst, strong worst]) ∧
     (total (aggregateLayerError machine2.layout) [strong worst, strong worst]).RoundsTo 129 4265
 
-  /-- Any four of the 17 profiles, in any order: 83521 batches. -/
+  /-- Any four of the 17 profiles, in any order: 83521 batches, because these
+  profiles differ in the same sense. -/
   budget_k4_all_83521_quads_admitted :
-    profiles4.length = 17 ∧ (profiles4.map fun p => (p.first.num, p.client.num)).Nodup ∧
+    profiles4.length = 17 ∧
+    profiles4.Pairwise (fun a b => ¬(a.first ≈ b.first ∧ a.client ≈ b.client)) ∧
     ∀ p₁ ∈ profiles4, ∀ p₂ ∈ profiles4, ∀ p₃ ∈ profiles4, ∀ p₄ ∈ profiles4,
       (∀ e ∈ layers (aggregateLayerError machine4.layout)
         [strong p₁, strong p₂, strong p₃, strong p₄], e ≤ Q.pow2 131) ∧
@@ -93,7 +127,9 @@ structure ConstructiveClaims : Prop where
         [strong p₁, strong p₂, strong p₃, strong p₄] ≤ Q.pow2 128
 
   /-- The largest sum of four rounds to 129.004061 bits. -/
-  budget_k4_worst_case : ∃ worst ∈ profiles4,
+  budget_k4_worst_case :
+    let worst := Compiled.Budget.worst4
+    worst ∈ profiles4 ∧
     (∀ p₁ ∈ profiles4, ∀ p₂ ∈ profiles4, ∀ p₃ ∈ profiles4, ∀ p₄ ∈ profiles4,
       total (aggregateLayerError machine4.layout) [strong p₁, strong p₂, strong p₃, strong p₄] ≤
         total (aggregateLayerError machine4.layout)
@@ -132,6 +168,16 @@ structure ConstructiveClaims : Prop where
     ∀ ps : List BudgetProfile, ps.length = 4 →
       (∀ p ∈ ps, ∃ q ∈ Compiled.Budget.leanpcsClientMoreWork, q.client = p.client) →
       refused (four (ps.map strong))
+
+  /-- Where the limit alone does not refuse a `BRIDGE_N22` bridge. `profiles2` is the
+  union of `admittedBoth`, three profiles, and `refusedWeak4`. Any two from
+  `admittedBoth` fit with such a bridge below both. A policy that refuses the bridge
+  for them is stricter than the limit. -/
+  budget_k2_single_chain_bridge_fits :
+    (∀ p, p ∈ profiles2 ↔
+      p ∈ Compiled.Budget.admittedBoth ∨ p ∈ Compiled.Budget.refusedWeak4) ∧
+    ∀ p₁ ∈ Compiled.Budget.admittedBoth, ∀ p₂ ∈ Compiled.Budget.admittedBoth,
+      2 * total (aggregateLayerError machine2.layout) [single p₁, single p₂] ≤ Q.pow2 128
 
   /-- At the one exported sample, the models take the values of the Rust
   constraints: all 47 digit equations, the capacity equation, `hash_end` and all 24
@@ -197,17 +243,19 @@ structure AlgebraicClaims : Prop where
     ∀ d : Ef, d * (d - 3) * (d * (d - 3) + 2) = 0 ↔ d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3
 
   /-- A row that satisfies the 47 equations has 32 base-four digits of the canonical
-  value of its first cell, which is not `-1`. With the flags of width `w` its output
-  is the low `w` digits. The gadgets built from such rows mean the stated ranges. -/
+  value of its first cell, which is not `-1`. The high 16 digits are not all three,
+  which excludes the second representation. With the flags of width `w` the output is
+  the low `w` digits. The gadgets built from such rows mean the stated ranges. -/
   digits_and_base_element_sound :
     (∀ m, Digits.Satisfied m →
       (∀ i < 32, Digits.digit m i < 4 ∧ m (Digits.DIGITS + i) = (Digits.digit m i : Nat)) ∧
-      Digits.raw m < P - 1 ∧ m 0 = (Digits.raw m : Nat) ∧
+      Digits.value (Digits.digit m) 16 16 < 2 ^ 32 - 1 ∧
+      Digits.raw m < P - 1 ∧ m 0 = (Digits.raw m : Nat) ∧ (m 0).c0.val = Digits.raw m ∧
       (∀ w, 8 ≤ w → w ≤ 14 → Digits.Selects m w → m 3 = (Digits.raw m % 4 ^ w : Nat)) ∧
       m 4 = 0 ∧ m 5 = 0) ∧
     (∀ x, Digits.Short x → x.isBase ∧ x.c0.val < 2 ^ 16) ∧
     (∀ x w, 8 ≤ w → w ≤ 14 → Digits.Work x w →
-      x.c0.val < P - 1 ∧ x.c0.val % 2 ^ (2 * w) = 0) ∧
+      x.c0.val < P - 1 ∧ 4 ^ w ∣ x.c0.val ∧ x.c0.val % 2 ^ (2 * w) = 0) ∧
     (∀ x, Digits.BaseElement x ↔ x.isBase) ∧
     ∀ x out w, w < 8 → Digits.Narrow x out w →
       x.c0.val < P - 1 ∧ out = (x.c0.val % 2 ^ (2 * w) : Nat)
@@ -215,9 +263,12 @@ structure AlgebraicClaims : Prop where
   /-- For every valid layout and list of restarts:
   - the selectors of the verifier are the row selectors at a row, and their
     multilinear extension at any point,
-  - `hash_end` is one at the end of the program hash and zero at every other row,
-  - the capacity equation at every `alpha` means an empty transcript at block zero
-    and at each restart, and a kept capacity at every other transcript block.
+  - `hash_end` is one at the end of the program hash and zero at every other row, and
+    each scale `3 block` that it inverts is not zero,
+  - at block zero and at each restart, the row has the selectors of a start, and the
+    capacity equation is the difference between the next capacity and an empty
+    transcript, batched by `alpha`. It holds at every `alpha` exactly if they agree,
+  - at every other transcript block, the same with the capacity of the row before.
   A verifier checks one random `alpha`. That error is not part of this claim. The
   last claim is about the identifier and tag, not about the whole description that
   the transcript absorbs. -/
@@ -227,16 +278,28 @@ structure AlgebraicClaims : Prop where
         markedAtPoint l restarts (bits row) i = markedAtRow l restarts row i) ∧
       (∀ r, ∀ i < 24, markedAtPoint l restarts r i =
         mle r l.rowLog fun row => markedAtRow l restarts row i) ∧
+      (∀ block ∈ restarts, Fp.ofNat (3 * block) ≠ 0 ∧
+        Fp.ofNat (3 * block) * (Fp.ofNat (3 * block)).inv = 1) ∧
       (∀ row < 2 ^ l.rowLog,
         hashEnd l restarts (markedAtRow l restarts row) = if row = turn l 0 then 1 else 0) ∧
       (∀ block ∈ 0 :: restarts, ∀ row : ThirdRow,
-        (∀ alpha, capacity (markedAtRow l restarts (turn l block)) row alpha = 0) ↔
+        let s := markedAtRow l restarts (turn l block)
+        (s Sel.HASH_LAST = 1 ∧ s Sel.TRANSCRIPT = 1 ∧ s Sel.HASH = 0 ∧ s Sel.HASH_FIRST = 0 ∧
+          s Sel.TO_CHAIN = 0) ∧
+        (∀ alpha, capacity s row alpha =
+          batch4 alpha (fun i => row.next (12 + i)) - batch4 alpha emptyCapacity) ∧
+        ((∀ alpha, capacity s row alpha = 0) ↔
           row.next 12 = Ef.ofBase TRANSCRIPT_TAG ∧ row.next 13 = 0 ∧ row.next 14 = 0 ∧
-            row.next 15 = 0) ∧
+            row.next 15 = 0)) ∧
       ∀ block, 0 < block → block < l.transcript → block ∉ restarts → ∀ row : ThirdRow,
-        (∀ alpha, capacity (markedAtRow l restarts (turn l block)) row alpha = 0) ↔
+        let s := markedAtRow l restarts (turn l block)
+        (s Sel.HASH_LAST = 0 ∧ s Sel.TRANSCRIPT = 1 ∧ s Sel.HASH = 0 ∧ s Sel.HASH_FIRST = 0 ∧
+          s Sel.TO_CHAIN = 0) ∧
+        (∀ alpha, capacity s row alpha =
+          batch4 alpha (fun i => row.next (12 + i)) - batch4 alpha (fun i => row.out (12 + i))) ∧
+        ((∀ alpha, capacity s row alpha = 0) ↔
           row.next 12 = row.out 12 ∧ row.next 13 = row.out 13 ∧ row.next 14 = row.out 14 ∧
-            row.next 15 = row.out 15) ∧
+            row.next 15 = row.out 15)) ∧
     ∀ m n : Machine, m.Valid → n.Valid → m.serialized = n.serialized → m = n
 
   /-- The layouts and restarts of both keys satisfy the claims above and the size

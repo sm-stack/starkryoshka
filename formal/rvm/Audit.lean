@@ -12,8 +12,9 @@ namespace Audit
 certificates of core's `grobner` depend on it. The commitment with its
 extractors, the circuit semantics, the packing, the error budget, the exported data
 and its comparison with the models are constructive, and so are the specification
-and `constructive_security_claims`. A module of the specification has no theorem,
-and imports exactly `imports`, so that its text shows what it depends on. -/
+and `constructive_security_claims`. A module of the specification has no proof that
+a person wrote, and imports exactly `imports`, so that its text shows what it depends
+on. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
@@ -64,6 +65,15 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   if ["brecOn", "below"].contains s && p matches .inductInfo _ then return some "recursor"
   if s == "congr_simp" then return some "congruence"
   return none
+
+/-- Whether the compiler made this proof in a module of the specification. Names do
+not decide it: a projection is one by its structure, and no other helper has a
+source range. A private theorem or an instance is never a helper. -/
+def helper (n : Name) : CoreM Bool := do
+  let env ← getEnv
+  if env.isProjectionFn n then return true
+  return !isPrivateName n && !isInstanceCore env n && (generated env n).isSome &&
+    (← findDeclarationRanges? n).isNone
 
 /-- Blank out nested block comments, line comments and character literals,
 keeping string literals and escaped identifiers `«…»` so that comment markers
@@ -119,7 +129,8 @@ def banned : List (String × Bool) :=
     ("trustCompiler", false), ("unsafe", false), ("implemented_by", false), ("extern", false),
     ("debug.skipKernelTC", false), ("addDecl", true), ("addAndCompile", false),
     ("modifyEnv", false), ("elab", true), ("by_elab", false), ("macro", true), ("syntax", false),
-    ("notation", true), ("simproc", true), ("dsimproc", true), ("run_cmd", false),
+    ("notation", true), ("infix", true), ("prefix", false), ("postfix", false),
+    ("simproc", true), ("dsimproc", true), ("run_cmd", false),
     ("run_elab", false), ("run_meta", false), ("run_tac", false), ("#eval", false),
     ("initialize", false), ("builtin_initialize", false),
     -- `«debug».skipKernelTC` sets the same option as the name above.
@@ -141,8 +152,11 @@ def scanTests : List (String × Option String) :=
     ("(m!\"{\"--\"}\") sorry", some "m!"), ("println! \"{\"--\"}\"", some "println!"),
     ("dbg_trace \"{\"--\"}\"", some "dbg_trace"), ("r\"\\\"", some "r\""),
     ("«--» set_option a", some "set_option"), ("'\"' sorry -- x", some "sorry"),
+    ("local infixl:65 \" ⊕ \" => f", some "infix"), ("prefix:max \"√\" => f", some "prefix"),
+    ("scoped postfix:max \"!\" => f", some "postfix"),
     -- Names and comments with the same letters are accepted.
-    ("xs! + foldr! -- s!\"{sorry}\"", none), ("axioms ≠ sorry_free /- axiom -/", none)]
+    ("xs! + foldr! -- s!\"{sorry}\"", none), ("axioms ≠ sorry_free /- axiom -/", none),
+    ("List.prefix_append xs.isPrefixOf", none)]
 
 /-- The module that a library source path defines. -/
 def moduleOf (path : System.FilePath) : Name :=
@@ -171,6 +185,9 @@ run_cmd do
   for path in files do
     let (text, forbidden?) := scan (← IO.FS.readFile path)
     if let some token := forbidden? then throwError "{path}: forbidden `{token}`"
+    -- An `example` leaves no constant for step 2.
+    if (specs.lookup (moduleOf path)).isSome && occurs text "example" then
+      throwError "{path}: a proof in the specification"
     -- Step 2 repeats this for the imports that Lean read.
     for line in text.splitOn "\n" do
       if occurs line "import" && !line.startsWith "import Rvm." then
@@ -225,11 +242,16 @@ run_cmd do
         if dep == ``propext || dep == ``Quot.sound then continue
         if dep == ``Classical.choice && policy.classical then continue
         throwError "{c.name} in {m} depends on {dep}, outside the module policy"
+      -- A proof can also be a definition or an instance. This comes before
+      -- `generated`, which skips private theorems and instances.
+      if policy.imports.isSome && !(c matches .ctorInfo _ | .recInfo _) then
+        if c.isTheorem || (← Elab.Command.liftTermElabM (isProp c.type)) then
+          unless ← Elab.Command.liftCoreM (helper c.name) do
+            throwError "{c.name} is a proof in the specification {m}"
       unless c.isTheorem do continue
       if let some kind := generated env c.name then
         skipped := skipped.insert kind (skipped.getD kind 0 + 1)
         continue
-      if policy.imports.isSome then throwError "theorem {c.name} in the specification {m}"
       unless (← findDeclarationRanges? c.name).isSome do
         throwError "theorem {c.name} in {m} has no source declaration"
       exported := exported.push (c.name, policy.classical)
