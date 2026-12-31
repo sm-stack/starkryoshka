@@ -1,6 +1,6 @@
 //! Witness layout shared by the CUDA driver and parity tests.
 use super::*;
-use starkryoshka_rvm::{accelerator::Lookup, air::Air as _};
+use starkryoshka_rvm::accelerator::Lookup;
 
 // Use the same launch dimensions and bus challenges in the driver and
 // the fixture simulator. h is the column stride, n is the scan length.
@@ -19,7 +19,10 @@ impl Launch {
         // cell count, and the fixed table determines its full stride.
         let binary_sizes = [late::N25, late::N26].map(|s| 1usize << s.log_degree);
         let (h, n, groups, check) = match job {
-            Lookup::Auxiliary(l, _) if matches!(l.row_log, 14 | 16) => (l.rows(), l.rows(), 12, 0),
+            Lookup::Auxiliary(m, _) if matches!(m.layout().row_log, 14 | 16) => {
+                let h = m.layout().rows();
+                (h, h, 12, 0)
+            }
             Lookup::First(fixed, n, _, p) if binary_sizes.contains(&fixed.len()) => {
                 let b = &p.early.bus;
                 params = [
@@ -76,11 +79,11 @@ pub(crate) struct Aux {
     pub slots: usize,
 }
 
-pub(crate) fn auxiliary(l: &Layout, r: &air::Relation<Ef>) -> Result<Aux> {
+pub(crate) fn auxiliary(m: &Machine, r: &air::Relation<Ef>) -> Result<Aux> {
     let mut groups = std::collections::BTreeMap::<u64, Vec<u32>>::new();
-    for i in 0..l.rows() {
+    for i in 0..m.layout().rows() {
         let mut mask = 0;
-        for (j, &x) in selectors_at_row(l, i).iter().enumerate() {
+        for (j, &x) in m.selectors_at_row(i).iter().enumerate() {
             if j != sel::INDEX && x != Ef::ZERO {
                 mask |= 1 << j;
             }
@@ -99,9 +102,9 @@ pub(crate) fn auxiliary(l: &Layout, r: &air::Relation<Ef>) -> Result<Aux> {
         let input = |i| graph.input(i);
         let zero = |_| Value::from(Ef::ZERO);
         let row = Row::new(input, |i| input(COLS + i), zero, zero);
-        let mut selectors = selectors_at_row(l, ids[0] as usize).map(Value::from);
+        let mut selectors = m.selectors_at_row(ids[0] as usize).map(Value::from);
         selectors[sel::INDEX] = input(MAIN_OPENINGS);
-        let terms = l.terms(&mut &graph, &row, &selectors, &generic(r, Value::from));
+        let terms = m.terms(&mut &graph, &row, &selectors, &generic(r, Value::from));
         // Dependency chain preserves pair order through scheduling.
         let mut token = zero(0);
         for (num, den) in terms.num.into_iter().zip(terms.den) {
@@ -171,7 +174,7 @@ pub(super) mod tests {
 
     #[test]
     fn auxiliary_matches_cpu() -> Result<()> {
-        use starkryoshka_rvm::witness;
+        use starkryoshka_rvm::{aggregate::Aggregate, layout::Layout, witness};
         let coin = |i: usize| Ef([Fp::from_u64(11 + i as u64), Fp::TWO, Fp::MINUS_ONE]);
         let r = air::Relation {
             alpha: std::array::from_fn(coin),
@@ -180,28 +183,43 @@ pub(super) mod tests {
             public: coin(2),
             program: std::array::from_fn(coin),
         };
-        for row_log in [14, 16] {
-            let layout = Layout {
-                row_log,
-                ..Layout::SHRINK_N20
-            };
+        fn native<M: air::Air>(layout: M, r: &air::Relation<Ef>) -> Option<[Vec<Fp>; 2]> {
+            let main = crate::reference::input(COLS << layout.row_log());
+            let program = [Fp::ZERO; 4];
             let trace = witness::Trace {
                 layout,
-                main: crate::reference::input(COLS << row_log),
-                program: [Fp::ZERO; 4],
+                main,
+                program,
             };
-            let launch = Launch::new(&Lookup::Auxiliary(&layout, &r)).unwrap();
+            let aux = witness::auxiliary(&trace, r)?;
+            Some([trace.main, aux])
+        }
+        let sized = |row_log| Layout {
+            row_log,
+            ..Layout::SHRINK_N20
+        };
+        for machine in [
+            Machine::Generic(sized(14)),
+            Machine::Generic(sized(16)),
+            Machine::Aggregate(Aggregate::KEY.layout),
+        ] {
+            let rows = machine.layout().rows();
+            let launch = Launch::new(&Lookup::Auxiliary(&machine, &r)).unwrap();
             assert_eq!(
                 (launch.h, launch.n, launch.groups, launch.check),
-                (layout.rows(), layout.rows(), 12, 0)
+                (rows, rows, 12, 0)
             );
-            let expected = witness::auxiliary(&trace, &r).ok_or("unexpected pole")?;
-            let a = auxiliary(&layout, &r)?;
+            let tables = match machine {
+                Machine::Generic(layout) => native(layout, &r),
+                Machine::Aggregate(air) => native(air, &r),
+            };
+            let [main, expected] = tables.ok_or("unexpected pole")?;
+            let a = auxiliary(&machine, &r)?;
             let mut sim = Simulator::new("lookup")?;
             let mut stream = std::io::BufWriter::new(sim.child.stdin.take().unwrap());
             for v in [
                 u32::MAX,
-                1 << row_log,
+                rows as u32,
                 a.slots as u32,
                 a.code.len() as u32,
                 a.constants.len() as u32,
@@ -218,7 +236,7 @@ pub(super) mod tests {
                 .constants
                 .into_iter()
                 .flat_map(|e| e.0)
-                .chain(trace.main)
+                .chain(main)
                 .chain(expected)
             {
                 stream.write_all(&x.as_u64().to_ne_bytes())?;

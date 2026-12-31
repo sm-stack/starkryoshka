@@ -1,4 +1,5 @@
-//! Fresh proofs only. Fixtures are comparison inputs, never stage inputs.
+//! Fresh proofs only. Fixtures are comparison inputs, never stage inputs. The
+//! one exception is `aggregate`, which starts from its two pinned children.
 use serde_json::{Value, json};
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::Fp;
@@ -6,7 +7,7 @@ use starkryoshka_leanvm_verifier::{opening, vectors};
 use starkryoshka_prover_cuda::{
     budget::Budget,
     metrics,
-    stages::{Fixed, Keys, Lane, N25_GIB, Observer, Tail, reuse},
+    stages::{Fixed, Keys, Lane, N25_GIB, Observer, Tail, aggregate, pinned_children, reuse},
     threads::together,
 };
 use starkryoshka_rvm::{
@@ -25,7 +26,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|all [--warm] [--verify-intermediate] [--concurrent 1..8]";
+const USAGE: &str = "usage: cuda-prove --route zisk|sp1|leanvm|leanpcs|gkr-keccak|aggregate|all [--warm] [--verify-intermediate] [--concurrent 1..8]";
 const ROM: [u64; 4] = [
     7_446_428_795_450_488_681,
     14_079_471_120_546_152_230,
@@ -54,7 +55,7 @@ macro_rules! fixture {
         )))
     };
 }
-const ROUTES: [Route; 5] = [
+const ROUTES: [Route; 6] = [
     Route {
         name: "zisk",
         gib: 2,
@@ -113,6 +114,18 @@ const ROUTES: [Route; 5] = [
             fixture!("core/l1-verifier", "gkr_keccak.n20"),
             fixture!("core/l1-verifier", "gkr_keccak.n19"),
             fixture!("core/l1-verifier", "vmless/gkr_keccak.bin"),
+        ],
+    },
+    Route {
+        name: "aggregate",
+        gib: 0, // No first proof.
+        registry: include_str!("../../../../core/l1-verifier/fixtures/aggregate.json"),
+        proofs: [
+            None,
+            fixture!("core/l1-verifier", "aggregate.n22"),
+            fixture!("core/l1-verifier", "aggregate.n20"),
+            fixture!("core/l1-verifier", "aggregate.n19"),
+            fixture!("core/l1-verifier", "vmless/aggregate.bin"),
         ],
     },
 ];
@@ -244,9 +257,9 @@ impl<'a> Run<'a> {
     fn prove_gpu(&mut self) -> Result<()> {
         let start = self.rows.len();
         self.prove()?;
-        if matches!(self.route.name, "leanpcs" | "gkr-keccak") {
+        if matches!(self.route.name, "leanpcs" | "gkr-keccak" | "aggregate") {
             for row in &self.rows[start..] {
-                check_membership_metrics(row["stage"].as_str().ok_or("stage")?, &row["metrics"])?;
+                check_metrics(row["stage"].as_str().ok_or("stage")?, &row["metrics"])?;
             }
         }
         Ok(())
@@ -334,8 +347,19 @@ impl<'a> Run<'a> {
                     fixture!("core/l1-verifier", "gkr_keccak.key"),
                 )
             }
+            "aggregate" => self.aggregate(),
             _ => Err(USAGE.into()),
         }
+    }
+    fn aggregate(&mut self) -> Result<()> {
+        let children = pinned_children()?;
+        for child in &children {
+            child.verify()?;
+        }
+        self.record("children", None, None)?;
+        let (lane, [first, second]) = (self.stream(), &children);
+        aggregate(&lane, [first, second], self.verify_intermediate, self)?;
+        Ok(())
     }
     fn leanvm(&mut self) -> Result<()> {
         let timer = phase("guest_setup");
@@ -423,10 +447,11 @@ impl<'a> Run<'a> {
 
 impl Observer for Run<'_> {
     fn proof(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
-        let first = match self.route.name {
-            "zisk" => "n22",
-            "leanvm" | "leanpcs" | "gkr-keccak" => "n25",
-            "sp1" => "n26",
+        let [first, n22] = match self.route.name {
+            "zisk" => ["n22", "bridge n22"],
+            "leanvm" | "leanpcs" | "gkr-keccak" => ["n25", "bridge n22"],
+            "sp1" => ["n26", "bridge n22"],
+            "aggregate" => ["", "aggregate n22"],
             _ => return Err(USAGE.into()),
         };
         let warm = self.warm;
@@ -438,11 +463,7 @@ impl Observer for Run<'_> {
             core.map(Vec::as_slice)
         };
         let expected = self.route.proofs[i].or_else(first_pass);
-        self.record(
-            [first, "bridge n22", "n20", "n19", "n17"][i],
-            Some(bytes),
-            expected,
-        )
+        self.record([first, n22, "n20", "n19", "n17"][i], Some(bytes), expected)
     }
     fn outer(&mut self, outer: PublicInputs) -> Result<()> {
         let pinned: Value = serde_json::from_str(self.route.registry)?;
@@ -457,18 +478,19 @@ impl Observer for Run<'_> {
 
 // Require positive evidence of resident lookup generation and row execution.
 // A missing resident handle can otherwise select the CPU before dispatch.
-fn check_membership_metrics(stage: &str, metrics: &Value) -> Result<()> {
+fn check_metrics(stage: &str, metrics: &Value) -> Result<()> {
     let expected = match stage {
         "n25" => json!(["first", "second"]),
-        "bridge n22" | "n20" => json!(["aux"]),
-        "prep + key" | "n19" | "n17" => json!([]),
-        _ => return Err("unexpected membership stage".into()),
+        "bridge n22" | "aggregate n22" | "n20" => json!(["aux"]),
+        "prep + key" | "children" | "n19" | "n17" => json!([]),
+        _ => return Err("unexpected stage".into()),
     };
+    let host = matches!(stage, "prep + key" | "children");
     if metrics["declined"] != 0
         || metrics["lookups"] != expected
-        || (stage != "prep + key" && metrics["row_sessions"][0].is_null())
+        || (!host && metrics["row_sessions"][0].is_null())
     {
-        return Err(format!("membership {stage} incomplete CUDA execution").into());
+        return Err(format!("{stage} incomplete CUDA execution").into());
     }
     Ok(())
 }
@@ -651,7 +673,8 @@ fn run(options: &Options, rows: &mut Vec<Value>, throughput: &mut Vec<Value>) ->
 }
 fn route_totals(rows: &[Value]) -> Vec<Value> {
     // Match the Phase 1A five-stage convention. Report initialization,
-    // registration and guest/prep separately in the stage list.
+    // registration and guest/prep separately in the stage list. An aggregate
+    // has four stages, since its children are inputs.
     let mut totals = Vec::new();
     for pass in ["cold", "warm"] {
         for route in &ROUTES {
@@ -663,12 +686,26 @@ fn route_totals(rows: &[Value]) -> Vec<Value> {
                 .filter(|r| {
                     matches!(
                         r["stage"].as_str(),
-                        Some("n22" | "n25" | "n26" | "bridge n22" | "n20" | "n19" | "n17")
+                        Some(
+                            "n22"
+                                | "n25"
+                                | "n26"
+                                | "bridge n22"
+                                | "aggregate n22"
+                                | "n20"
+                                | "n19"
+                                | "n17"
+                        )
                     )
                 })
                 .filter_map(|r| r["wall_ms"].as_f64())
                 .collect();
-            if times.len() == 5 {
+            let (count, key, name) = if route.name == "aggregate" {
+                (4, "four_stage_ms", "four")
+            } else {
+                (5, "five_stage_ms", "five")
+            };
+            if times.len() == count {
                 let tail: f64 = times[1..].iter().sum();
                 let max_session = |key: &str| {
                     stages
@@ -679,14 +716,14 @@ fn route_totals(rows: &[Value]) -> Vec<Value> {
                         .max()
                 };
                 totals.push(json!({
-                    "route":route.name, "pass":pass, "five_stage_ms":times[0]+tail,
+                    "route":route.name, "pass":pass, key:times[0]+tail,
                     "common_tail_ms":tail, "max_live_slots":max_session("live_slots"),
                     "max_instructions":max_session("instructions"),
                     "declined":stages.clone().filter_map(|r|r["metrics"]["declined"].as_u64()).sum::<u64>(),
                     "peak_vram_bytes":stages.filter_map(|r|r["metrics"]["peak_vram_bytes"].as_u64()).max()
                 }));
                 eprintln!(
-                    "{:<9} five stages {:.2} ms, common tail {:.2} ms",
+                    "{:<9} {name} stages {:.2} ms, common tail {:.2} ms",
                     route.name,
                     times[0] + tail,
                     tail
@@ -748,8 +785,23 @@ fn gkr_keccak_fixture_chain() -> Result<()> {
     binary_fixture_chain("gkr-keccak")
 }
 
+#[test]
+#[ignore = "regenerates the four proofs of the aggregate on CPU, run in release"]
+fn aggregate_fixture_chain() -> Result<()> {
+    let rows = fixture_chain("aggregate")?;
+    let stages: Vec<_> = rows.iter().map(|r| (&r["stage"], &r["parity"])).collect();
+    let pass = ["aggregate n22", "n20", "n19", "n17"].map(|stage| (json!(stage), json!("PASS")));
+    let children = (json!("children"), json!("-"));
+    let expected: Vec<_> = std::iter::once(&children).chain(&pass).collect();
+    assert_eq!(
+        stages,
+        expected.iter().map(|(a, b)| (a, b)).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
-fn binary_fixture_chain(name: &str) -> Result<()> {
+fn fixture_chain(name: &str) -> Result<Vec<Value>> {
     let route = ROUTES
         .iter()
         .find(|route| route.name == name)
@@ -766,6 +818,12 @@ fn binary_fixture_chain(name: &str) -> Result<()> {
         budget: None,
     }
     .prove()?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+fn binary_fixture_chain(name: &str) -> Result<()> {
+    let rows = fixture_chain(name)?;
     let stages: Vec<_> = rows.iter().map(|r| r["stage"].as_str().unwrap()).collect();
     let expected = [
         "guest",
@@ -804,6 +862,67 @@ fn binary_cold_and_warm_totals_include_n25() {
     }
 }
 
+/// The four stages of an aggregate have their own total. Its other fields are
+/// those of a full chain.
+#[test]
+fn aggregate_totals_have_four_stages() {
+    let mut rows = Vec::new();
+    for pass in ["cold", "warm"] {
+        for (stage, wall) in [
+            ("children", 100),
+            ("aggregate n22", 5),
+            ("n20", 1),
+            ("n19", 1),
+            ("n17", 1),
+        ] {
+            let metrics = json!({"declined":0,"row_sessions":[{"live_slots":80}]});
+            rows.push(
+                json!({"route":"aggregate","pass":pass,"stage":stage,"wall_ms":wall,
+                "metrics":metrics}),
+            );
+        }
+    }
+    let totals = route_totals(&rows);
+    assert_eq!(totals.len(), 2);
+    for total in &totals {
+        assert_eq!(
+            (&total["four_stage_ms"], &total["common_tail_ms"]),
+            (&json!(8.0), &json!(3.0))
+        );
+        assert_eq!(
+            (&total["max_live_slots"], &total["declined"]),
+            (&json!(80), &json!(0))
+        );
+        assert!(total["five_stage_ms"].is_null());
+    }
+    // An unfinished pass has no total.
+    assert_eq!(route_totals(&rows[..9]).len(), 1);
+}
+
+/// The outer statement is compared with the registration of the aggregate.
+#[test]
+fn aggregate_route_starts_from_the_pinned_children() -> Result<()> {
+    use starkryoshka_rvm::aggregate::aggregate_l1_statement;
+    let route = ROUTES.iter().find(|r| r.name == "aggregate").ok_or(USAGE)?;
+    assert!(route.proofs[0].is_none() && route.proofs[1..].iter().all(Option::is_some));
+    let leaves = pinned_children()?.each_ref().map(|child| child.leaf());
+    let mut rows = Vec::new();
+    let mut run = Run {
+        route,
+        pass: "cold",
+        warm: &Warm::default(),
+        verify_intermediate: false,
+        rows: &mut rows,
+        start: Instant::now(),
+        lane: 0,
+        budget: None,
+    };
+    run.outer(aggregate_l1_statement(&leaves)?)?;
+    let swapped = aggregate_l1_statement(&[leaves[1], leaves[0]])?;
+    assert!(run.outer(swapped).is_err());
+    Ok(())
+}
+
 #[test]
 fn options_keep_existing_flags_and_bound_concurrency() {
     let parse = |s: &str| Options::parse(&s.split(' ').map(String::from).collect::<Vec<_>>());
@@ -826,6 +945,8 @@ fn options_keep_existing_flags_and_bound_concurrency() {
         options(true, false, 2)
     );
     assert!(parse("--route all --warm --concurrent 8").is_some());
+    let aggregate = parse("--route aggregate --warm --verify-intermediate").unwrap();
+    assert!(aggregate.route == "aggregate" && aggregate.warm && aggregate.verify_intermediate);
     for bad in [
         "--route",
         "--route none",
@@ -856,17 +977,24 @@ fn concurrent_counters_ignore_completion_order() {
 }
 
 #[test]
-fn leanpcs_requires_gpu_execution() {
+fn routes_require_gpu_execution() {
     let mut m =
         json!({"declined":0,"lookups":["first","second"],"row_sessions":[{"live_slots":80}]});
-    assert!(check_membership_metrics("n25", &m).is_ok());
-    assert!(check_membership_metrics("bridge n22", &m).is_err());
+    assert!(check_metrics("n25", &m).is_ok());
+    assert!(check_metrics("bridge n22", &m).is_err());
     m["lookups"] = json!(["aux"]);
-    assert!(check_membership_metrics("n25", &m).is_err());
-    assert!(check_membership_metrics("bridge n22", &m).is_ok());
+    assert!(check_metrics("n25", &m).is_err());
+    assert!(check_metrics("bridge n22", &m).is_ok());
     m["declined"] = json!(1);
-    assert!(check_membership_metrics("n20", &m).is_err());
+    assert!(check_metrics("n20", &m).is_err());
+    assert!(check_metrics("aggregate n22", &m).is_err());
     m["declined"] = json!(0);
+    assert!(check_metrics("aggregate n22", &m).is_ok());
+    assert!(check_metrics("children", &m).is_err());
     m["row_sessions"] = json!([]);
-    assert!(check_membership_metrics("n20", &m).is_err());
+    assert!(check_metrics("n20", &m).is_err());
+    assert!(check_metrics("aggregate n22", &m).is_err());
+    m["lookups"] = json!([]);
+    assert!(check_metrics("children", &m).is_ok());
+    assert!(check_metrics("n17", &m).is_err());
 }

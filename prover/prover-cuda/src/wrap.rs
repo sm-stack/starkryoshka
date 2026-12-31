@@ -1,24 +1,31 @@
-//! Wrap indexed proofs of any `Blueprint` into L1 proofs. With the `cuda`
-//! feature the stages run on the installed device, otherwise on the CPU.
+//! Wrap indexed proofs of any `Blueprint` into L1 proofs, alone or two in one
+//! aggregate. With the `cuda` feature the stages run on the installed device,
+//! otherwise on the CPU.
 use crate::{
     budget::{Budget, Permit},
     cache::{Cache, Need},
     stages::{
-        FIXED_GIB, FIXED_N26_GIB, Fixed, Keys, Lane, N25_GIB, N26_GIB, Observer, Tail, reuse,
+        self, FIXED_GIB, FIXED_N26_GIB, Fixed, Keys, Lane, N25_GIB, N26_GIB, Normalized, Observer,
+        Tail, reuse,
     },
 };
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_gkr_keccak::{BlueprintVk, SuccinctProof};
 use starkryoshka_leanpcs::Poseidon2;
 use starkryoshka_rvm::{
-    gkr_keccak::BlueprintExecution,
+    aggregate::{AGGREGATE_VKEY_V1, ARITY, Aggregate, AggregateLeaf},
+    gkr_keccak::{BlueprintExecution, GkrKeccakMembership},
     proof::{
         RvmError,
         late::{self, Prover},
     },
     registry::chain_vkey,
 };
-use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
+use starkryoshka_transcript::{
+    phase,
+    poseidon2::{decode, encode},
+    prover_pool,
+};
 use std::{
     fmt,
     sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
@@ -75,6 +82,77 @@ pub struct WrapResponse {
     pub cached_fixed: bool,
 }
 
+/// A proof under `AGG_SHRINK_N20` that some prover made for an aggregate.
+#[derive(Clone, Debug)]
+pub struct NormalizedProof {
+    pub zkvm_id: ZkVmId,
+    /// Program of the last machine of its chain.
+    pub program: [u8; 32],
+    /// Program key of its statement, which covers the machines below.
+    pub program_vkey: [u8; 32],
+    pub public_values_hash: [u8; 32],
+    pub proof: Vec<u8>,
+}
+
+/// One of the statements to join.
+#[derive(Clone, Debug)]
+pub enum AggregateChild {
+    /// A client proof. It is wrapped up to its normalized proof first.
+    Wrap(WrapRequest),
+    Normalized(NormalizedProof),
+}
+
+/// Statements to join in this order. An aggregate always has two.
+#[derive(Clone, Debug)]
+pub struct AggregateRequest {
+    pub children: [AggregateChild; ARITY],
+}
+
+/// What an aggregate says about one child, and how the child was made.
+#[derive(Clone, Debug)]
+pub struct AggregatedLeaf {
+    pub leaf: AggregateLeaf,
+    /// Last program of its chain. Consumers accept only programs that verify a
+    /// bridge under `AGG_BRIDGE_N22`.
+    pub program: [u8; 32],
+    /// Present for a child that this request wrapped.
+    pub wrapped: Option<WrappedLeaf>,
+    pub stage_ms: Vec<(&'static str, f64)>,
+}
+
+/// The chain of a child, which is not the chain of its own L1 proof.
+#[derive(Clone, Debug)]
+pub struct WrappedLeaf {
+    pub inner_vkey: [u8; 32],
+    /// Programs below the aggregate, innermost first.
+    pub chain: Vec<[u8; 32]>,
+    pub schedule: WrapSchedule,
+    pub cached_fixed: bool,
+}
+
+/// A verified L1 proof of two statements.
+///
+/// It shows that both have a proof, and not that a consumer should accept their
+/// programs. Consumers check each `chain_vkey` against their own allowlist.
+#[derive(Clone, Debug)]
+pub struct AggregateResponse {
+    pub zkvm_id: ZkVmId,
+    /// Program key of the L1 statement, derived from `inner_vkey` and `chain`.
+    pub program_vkey: [u8; 32],
+    /// The key of every aggregate. Registries store this one.
+    pub inner_vkey: [u8; 32],
+    /// Programs below the L1 core, the same for every aggregate.
+    pub chain: Vec<[u8; 32]>,
+    /// `aggregate_public_hash` of the leaves, in this order.
+    pub public_values_hash: [u8; 32],
+    pub proof: Vec<u8>,
+    pub leaves: [AggregatedLeaf; ARITY],
+    /// Wall time of the steps of the aggregate in order. All stages of both
+    /// children are in `children`.
+    pub stage_ms: Vec<(&'static str, f64)>,
+    pub total_ms: f64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum WrapError {
     /// The key, public words or proof were rejected.
@@ -89,11 +167,23 @@ impl fmt::Display for WrapError {
     }
 }
 impl std::error::Error for WrapError {}
+impl WrapError {
+    /// Name the child of an aggregate that caused the error.
+    fn of_child(self, i: usize) -> Self {
+        match self {
+            Self::Invalid(e) => Self::Invalid(format!("child {i}: {e}")),
+            Self::Internal(e) => Self::Internal(format!("child {i}: {e}")),
+        }
+    }
+}
 
 /// Everything that depends only on the verifying key, public hash and size.
 struct Program {
     fixed: Fixed,
+    /// Machines above the first proof for its own L1 proof.
     keys: OnceLock<Keys>,
+    /// The same as a child of an aggregate.
+    leaf_keys: OnceLock<Keys>,
     // Returned only after the commitment above is gone.
     _memory: Option<Permit<Arc<Budget>>>,
 }
@@ -119,7 +209,89 @@ fn need(schedule: WrapSchedule) -> Need {
     }
 }
 
-/// Long-lived prover state. Calls to [`Self::wrap`] may run concurrently.
+/// A decoded client proof.
+struct Client<'a, const LIGHT: bool> {
+    request: &'a WrapRequest,
+    vk: BlueprintVk<Poseidon2<LIGHT>>,
+    proof: SuccinctProof<Poseidon2<LIGHT>>,
+}
+impl<'a, const LIGHT: bool> Client<'a, LIGHT> {
+    fn decode(request: &'a WrapRequest) -> Result<Self, WrapError> {
+        let vk = BlueprintVk::from_bytes(&request.vk_bytes)
+            .map_err(|e| WrapError::Invalid(format!("verifying key: {e}")))?;
+        let proof = SuccinctProof::from_bytes(&request.proof_bytes)
+            .map_err(|e| WrapError::Invalid(format!("proof: {e}")))?;
+        if request.public.len() != vk.public_count() {
+            return Err(WrapError::Invalid(format!(
+                "expected {} public words, got {}",
+                vk.public_count(),
+                request.public.len()
+            )));
+        }
+        Ok(Self { request, vk, proof })
+    }
+    /// Run `verify_succinct` while recording it.
+    fn verify(&self) -> Result<Verified<LIGHT>, WrapError> {
+        let Self { request, vk, proof } = self;
+        let (hash, schedule) = (request.hash, request.schedule);
+        let exec = BlueprintExecution::with_schedule(*vk, &request.public, proof, hash, schedule)
+            .map_err(|e| WrapError::Invalid(rejection(schedule, &e)))?;
+        let id = ProgramId {
+            profile: request.profile,
+            hash,
+            schedule: exec.schedule(),
+            commitment: vk.commitment(),
+            index_root: encode(vk.index_root()),
+        };
+        Ok(Verified { id, exec })
+    }
+}
+/// The recorded verification of a valid client proof.
+struct Verified<const LIGHT: bool> {
+    id: ProgramId,
+    exec: BlueprintExecution<LIGHT>,
+}
+/// A first proof with everything that its later stages need.
+struct First<'a> {
+    program: &'a Program,
+    air: GkrKeccakMembership,
+    public: PublicInputs,
+    proof: Vec<u8>,
+}
+
+/// A child through the steps of its admission.
+enum Decoded<'a> {
+    Rate16(Client<'a, false>),
+    Rate4(Client<'a, true>),
+    Normalized(Normalized),
+}
+enum Admitted {
+    Rate16(Verified<false>),
+    Rate4(Verified<true>),
+    Normalized(Normalized),
+}
+impl NormalizedProof {
+    fn decode(&self) -> Result<Normalized, WrapError> {
+        if self.zkvm_id == ZkVmId::Aggregate {
+            return Err(WrapError::Invalid("an aggregate cannot be a child".into()));
+        }
+        // Another encoding of a program would be echoed in the response.
+        let program = decode(&self.program)
+            .ok_or_else(|| WrapError::Invalid("program is not canonical".into()))?;
+        Ok(Normalized {
+            program,
+            public: PublicInputs {
+                zkvm_id: self.zkvm_id,
+                program_vkey: self.program_vkey,
+                public_values_hash: self.public_values_hash,
+            },
+            proof: self.proof.clone(),
+        })
+    }
+}
+
+/// Long-lived prover state. Calls to [`Self::wrap`] and [`Self::aggregate`] may
+/// run concurrently.
 pub struct WrapService {
     lanes: Lanes,
     // Present only with a device.
@@ -173,40 +345,100 @@ impl WrapService {
 
     fn admit<const LIGHT: bool>(&self, request: &WrapRequest) -> Result<WrapResponse, WrapError> {
         let mut clock = Clock::start();
-        // An explicit size that can never run costs neither a lane nor a
-        // verification. The automatic choice is only known after both.
+        let client = self.decode::<LIGHT>(request)?;
+        let lane = self.lanes.acquire();
+        clock.lap("queue");
+        let verified = client.verify()?;
+        clock.lap("client");
+        self.check_memory(verified.id.schedule)?;
+        self.prove(self.lane(&lane), verified, clock)
+            .map_err(|e| WrapError::Internal(e.to_string()))
+    }
+
+    /// Verify both children, prove those that are not normalized up to n20,
+    /// join them in one L1 proof and verify it. All of this runs on one lane.
+    /// Blocks until a lane is free. Do not call from a prover worker.
+    pub fn aggregate(&self, request: &AggregateRequest) -> Result<AggregateResponse, WrapError> {
+        let mut clock = Clock::start();
+        // As for a single wrap, what can be refused at once takes no lane.
+        let decoded = try_each(request.children.each_ref(), |child| match child {
+            AggregateChild::Wrap(r) => Ok(match r.profile {
+                WrapProfile::Rate16 => Decoded::Rate16(self.decode(r)?),
+                WrapProfile::Rate4 => Decoded::Rate4(self.decode(r)?),
+            }),
+            AggregateChild::Normalized(proof) => proof.decode().map(Decoded::Normalized),
+        })?;
+        let guard = self.lanes.acquire();
+        let lane = self.lane(&guard);
+        clock.lap("queue");
+        // Neither child costs any proving unless both are valid.
+        let admitted = try_each(decoded, |child| {
+            let mut clock = Clock::start();
+            let child = match child {
+                Decoded::Rate16(client) => Admitted::Rate16(client.verify()?),
+                Decoded::Rate4(client) => Admitted::Rate4(client.verify()?),
+                Decoded::Normalized(child) => {
+                    child
+                        .verify()
+                        .map_err(|e| WrapError::Invalid(format!("proof rejected: {e}")))?;
+                    Admitted::Normalized(child)
+                }
+            };
+            match &child {
+                Admitted::Rate16(v) => self.check_memory(v.id.schedule)?,
+                Admitted::Rate4(v) => self.check_memory(v.id.schedule)?,
+                Admitted::Normalized(_) => {}
+            }
+            clock.lap("client");
+            Ok((child, clock))
+        })?;
+        clock.lap("client");
+        let internal = |e: Box<dyn std::error::Error>| WrapError::Internal(e.to_string());
+        // One after the other. Each lets go of its registered wiring before
+        // the next one asks the cache for room.
+        let children = try_each(admitted, |(child, mut clock)| {
+            clock.resume();
+            let (child, wrapped) = match child {
+                Admitted::Rate16(v) => self.normalize(lane, v, &mut clock).map_err(internal)?,
+                Admitted::Rate4(v) => self.normalize(lane, v, &mut clock).map_err(internal)?,
+                Admitted::Normalized(child) => (child, None),
+            };
+            let leaf = AggregatedLeaf {
+                leaf: child.leaf(),
+                program: encode(child.program),
+                wrapped,
+                stage_ms: clock.laps,
+            };
+            Ok((child, leaf))
+        })?;
+        clock.lap("children");
+        let [(first, left), (second, right)] = children;
+        // This ends with `vmless::verify` under the returned statement.
+        let (outer, proof) =
+            stages::aggregate(&lane, [&first, &second], false, &mut clock).map_err(internal)?;
+        Ok(AggregateResponse {
+            zkvm_id: outer.zkvm_id,
+            program_vkey: outer.program_vkey,
+            inner_vkey: AGGREGATE_VKEY_V1,
+            chain: Aggregate::programs().map(encode).to_vec(),
+            public_values_hash: outer.public_values_hash,
+            proof,
+            leaves: [left, right],
+            total_ms: ms(clock.start),
+            stage_ms: clock.laps,
+        })
+    }
+
+    /// An explicit size that can never run costs neither a lane nor a
+    /// verification. The automatic choice is only known after both.
+    fn decode<'a, const LIGHT: bool>(
+        &self,
+        request: &'a WrapRequest,
+    ) -> Result<Client<'a, LIGHT>, WrapError> {
         if let Some(schedule) = request.schedule {
             self.check_memory(schedule)?;
         }
-        let vk = BlueprintVk::<Poseidon2<LIGHT>>::from_bytes(&request.vk_bytes)
-            .map_err(|e| WrapError::Invalid(format!("verifying key: {e}")))?;
-        let proof = SuccinctProof::from_bytes(&request.proof_bytes)
-            .map_err(|e| WrapError::Invalid(format!("proof: {e}")))?;
-        if request.public.len() != vk.public_count() {
-            return Err(WrapError::Invalid(format!(
-                "expected {} public words, got {}",
-                vk.public_count(),
-                request.public.len()
-            )));
-        }
-        let lane = self.lanes.acquire();
-        clock.lap("queue");
-        // This runs `verify_succinct` while recording it.
-        let schedule = request.schedule;
-        let exec =
-            BlueprintExecution::with_schedule(vk, &request.public, &proof, request.hash, schedule)
-                .map_err(|e| WrapError::Invalid(rejection(schedule, &e)))?;
-        clock.lap("client");
-        let id = ProgramId {
-            profile: request.profile,
-            hash: request.hash,
-            schedule: exec.schedule(),
-            commitment: vk.commitment(),
-            index_root: encode(vk.index_root()),
-        };
-        self.check_memory(id.schedule)?;
-        self.prove(lane.index, id, exec, clock)
-            .map_err(|e| WrapError::Internal(e.to_string()))
+        Client::decode(request)
     }
 
     fn check_memory(&self, schedule: WrapSchedule) -> Result<(), WrapError> {
@@ -214,17 +446,24 @@ impl WrapService {
         check_memory(schedule, memory).map_err(WrapError::Invalid)
     }
 
-    fn prove<const LIGHT: bool>(
-        &self,
-        lane: usize,
-        id: ProgramId,
-        exec: BlueprintExecution<LIGHT>,
-        mut clock: Clock,
-    ) -> crate::Result<WrapResponse> {
-        let lane = Lane {
-            index: lane,
+    fn lane(&self, guard: &LaneGuard<'_>) -> Lane<'_> {
+        Lane {
+            index: guard.index,
             budget: self.budget.as_deref(),
-        };
+        }
+    }
+
+    /// Make the first proof and pass it to `then`, which runs while the
+    /// registered wiring is in use. Also returns whether it was cached. The
+    /// caller holds no other wiring.
+    fn first<const LIGHT: bool, T>(
+        &self,
+        lane: Lane<'_>,
+        verified: Verified<LIGHT>,
+        clock: &mut Clock,
+        then: impl FnOnce(First<'_>, &mut Clock) -> crate::Result<T>,
+    ) -> crate::Result<(T, bool)> {
+        let Verified { id, exec } = verified;
         let air = exec.air();
         let need = need(id.schedule);
         clock.first = id.schedule.name();
@@ -247,6 +486,7 @@ impl WrapService {
                     commitment,
                 },
                 keys: OnceLock::new(),
+                leaf_keys: OnceLock::new(),
                 _memory: memory,
             })
         })?;
@@ -265,36 +505,116 @@ impl WrapService {
         };
         drop(timer);
         clock.lap("prep");
-        let first = lane.run(need.stage >> 30, || {
+        let proof = lane.run(need.stage >> 30, || {
             late::prove_prepared(&air, key, public, &exec, Some(commitment), (base, None))
         })??;
         drop(exec);
-        // The tail ends with `vmless::verify` under the returned statement.
-        let tail = Tail {
-            lane,
-            keys: &program.keys,
-            verify_intermediate: false,
+        let first = First {
+            program,
+            air,
+            public,
+            proof,
         };
-        let (outer, keys, proof) = tail.finish(&air, *key, public, first, &mut clock)?;
-        let chain = [key.program(&air)?, keys.bridge.program, keys.shrink.program];
-        if chain_vkey(&chain, &public.program_vkey) != outer.program_vkey
-            || outer.public_values_hash != public.public_values_hash
-        {
-            return Err("L1 statement differs from the submitted program".into());
-        }
+        Ok((then(first, clock)?, cached_fixed))
+    }
+
+    fn prove<const LIGHT: bool>(
+        &self,
+        lane: Lane<'_>,
+        verified: Verified<LIGHT>,
+        mut clock: Clock,
+    ) -> crate::Result<WrapResponse> {
+        let schedule = verified.id.schedule;
+        let finish = |first: First<'_>, clock: &mut Clock| {
+            let First {
+                program,
+                air,
+                public,
+                proof,
+            } = first;
+            let key = program.fixed.key;
+            // The tail ends with `vmless::verify` under the returned statement.
+            let tail = Tail {
+                lane,
+                keys: &program.keys,
+                verify_intermediate: false,
+            };
+            let (outer, keys, proof) = tail.finish(&air, key, public, proof, clock)?;
+            let chain = [key.program(&air)?, keys.bridge.program, keys.shrink.program];
+            if chain_vkey(&chain, &public.program_vkey) != outer.program_vkey
+                || outer.public_values_hash != public.public_values_hash
+            {
+                return Err("L1 statement differs from the submitted program".into());
+            }
+            Ok((outer, public.program_vkey, chain, proof))
+        };
+        let ((outer, inner_vkey, chain, proof), cached_fixed) =
+            self.first(lane, verified, &mut clock, finish)?;
         Ok(WrapResponse {
             zkvm_id: outer.zkvm_id,
             program_vkey: outer.program_vkey,
-            inner_vkey: public.program_vkey,
+            inner_vkey,
             chain: chain.map(encode).to_vec(),
             public_values_hash: outer.public_values_hash,
             proof,
-            schedule: id.schedule,
+            schedule,
             total_ms: ms(clock.start),
             stage_ms: clock.laps,
             cached_fixed,
         })
     }
+
+    /// Prove a client proof up to a child for an aggregate.
+    fn normalize<const LIGHT: bool>(
+        &self,
+        lane: Lane<'_>,
+        verified: Verified<LIGHT>,
+        clock: &mut Clock,
+    ) -> crate::Result<(Normalized, Option<WrappedLeaf>)> {
+        let schedule = verified.id.schedule;
+        let finish = |first: First<'_>, clock: &mut Clock| {
+            let First {
+                program,
+                air,
+                public,
+                proof,
+            } = first;
+            let key = program.fixed.key;
+            let tail = Tail {
+                lane,
+                keys: &program.leaf_keys,
+                verify_intermediate: false,
+            };
+            let (keys, child) = tail.normalize(&air, key, public, proof, clock)?;
+            let chain = [key.program(&air)?, keys.bridge.program, keys.shrink.program];
+            if chain_vkey(&chain, &public.program_vkey) != child.leaf().chain_vkey
+                || child.public.public_values_hash != public.public_values_hash
+            {
+                return Err("child differs from the submitted program".into());
+            }
+            Ok((child, public.program_vkey, chain))
+        };
+        let ((child, inner_vkey, chain), cached_fixed) =
+            self.first(lane, verified, clock, finish)?;
+        let wrapped = WrappedLeaf {
+            inner_vkey,
+            chain: chain.map(encode).to_vec(),
+            schedule,
+            cached_fixed,
+        };
+        Ok((child, Some(wrapped)))
+    }
+}
+
+/// Apply `f` to the children in order, up to the first error.
+fn try_each<T, U>(
+    children: [T; ARITY],
+    mut f: impl FnMut(T) -> Result<U, WrapError>,
+) -> Result<[U; ARITY], WrapError> {
+    let [first, second] = children;
+    let first = f(first).map_err(|e| e.of_child(0))?;
+    let second = f(second).map_err(|e| e.of_child(1))?;
+    Ok([first, second])
 }
 
 fn rejection(schedule: Option<WrapSchedule>, error: &RvmError) -> String {
@@ -358,6 +678,10 @@ impl Clock {
         self.laps.push((name, ms(self.last)));
         self.last = Instant::now();
     }
+    /// Leave out the time since the last lap.
+    fn resume(&mut self) {
+        self.last = Instant::now();
+    }
 }
 impl Observer for Clock {
     fn proof(&mut self, stage: usize, _: &[u8]) -> crate::Result<()> {
@@ -407,8 +731,9 @@ impl Drop for LaneGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdk_example::sdk_example;
+    use crate::{sdk_example::sdk_example, stages::pinned_children};
     use starkryoshka_l1_verifier::vmless;
+    use starkryoshka_rvm::aggregate::aggregate_l1_statement;
     use starkryoshka_sdk::Poseidon2Goldilocks;
 
     #[test]
@@ -463,8 +788,210 @@ mod tests {
         }
     }
 
+    /// A child that is normalized already, as a client would submit it.
+    fn submitted(child: Normalized) -> NormalizedProof {
+        NormalizedProof {
+            zkvm_id: child.public.zkvm_id,
+            program: encode(child.program),
+            program_vkey: child.public.program_vkey,
+            public_values_hash: child.public.public_values_hash,
+            proof: child.proof,
+        }
+    }
+    fn invalid(service: &WrapService, children: [&AggregateChild; ARITY]) -> String {
+        let children = children.map(Clone::clone);
+        match service.aggregate(&AggregateRequest { children }) {
+            Err(WrapError::Invalid(e)) => e,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Runs without the device, whose memory the budget stands for.
+    #[test]
+    fn aggregates_are_checked_before_any_proving() -> crate::Result<()> {
+        let memory = 20 << 30;
+        let service = WrapService {
+            lanes: Lanes::new(1),
+            budget: Some(Arc::new(Budget::new(memory))),
+            programs: Cache::new(1, memory),
+        };
+        let [first, second] = pinned_children()?.map(submitted);
+        let good = AggregateChild::Normalized(first);
+        let with = |change: &dyn Fn(&mut NormalizedProof)| {
+            let mut child = second.clone();
+            change(&mut child);
+            AggregateChild::Normalized(child)
+        };
+        let raw = |schedule| {
+            AggregateChild::Wrap(WrapRequest {
+                profile: WrapProfile::Rate4,
+                hash: WrapHash::Keccak256,
+                vk_bytes: Vec::new(),
+                public: Vec::new(),
+                proof_bytes: Vec::new(),
+                schedule,
+            })
+        };
+
+        // All of these are refused while the only lane is taken.
+        let lane = service.lanes.acquire();
+        let nested = with(&|c| c.zkvm_id = ZkVmId::Aggregate);
+        let reason = "an aggregate cannot be a child";
+        assert_eq!(
+            invalid(&service, [&good, &nested]),
+            format!("child 1: {reason}")
+        );
+        assert_eq!(
+            invalid(&service, [&nested, &good]),
+            format!("child 0: {reason}")
+        );
+        let alias = with(&|c| c.program[..8].fill(0xff));
+        assert_eq!(
+            invalid(&service, [&good, &alias]),
+            "child 1: program is not canonical"
+        );
+        let error = invalid(&service, [&good, &raw(None)]);
+        assert!(error.starts_with("child 1: verifying key: "), "{error}");
+        assert_eq!(
+            invalid(&service, [&raw(Some(WrapSchedule::N26)), &good]),
+            "child 0: wrapping at n26 needs 24 GiB of free device memory, found 20.0"
+        );
+        drop(lane);
+
+        // The native verifier covers every field of the statement.
+        let edits: [&dyn Fn(&mut NormalizedProof); 6] = [
+            &|c| c.zkvm_id = ZkVmId::Sp1,
+            &|c| c.program[31] ^= 1,
+            &|c| c.program_vkey[31] ^= 1,
+            &|c| c.public_values_hash[0] ^= 1,
+            &|c| c.proof[1000] ^= 1,
+            &|c| c.proof.truncate(1000),
+        ];
+        for edit in edits {
+            let error = invalid(&service, [&good, &with(edit)]);
+            assert!(error.starts_with("child 1: proof rejected"), "{error}");
+        }
+        // The n20 proof of a single chain has another schedule.
+        let single = with(&|c| {
+            let proof = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.n20");
+            c.proof = proof.to_vec();
+        });
+        let error = invalid(&service, [&single, &good]);
+        assert!(error.starts_with("child 0: proof rejected"), "{error}");
+        assert_eq!(service.cached_vks(), 0);
+        assert_eq!(service.lanes.free.lock().unwrap().len(), 1);
+        drop(service.budget.unwrap().acquire(memory));
+        Ok(())
+    }
+
+    /// The response names both statements. Its proof is the checked-in one.
+    fn check_aggregate(response: &AggregateResponse) -> crate::Result<()> {
+        let leaves = response.leaves.each_ref().map(|child| child.leaf);
+        let statement = PublicInputs {
+            zkvm_id: response.zkvm_id,
+            program_vkey: response.program_vkey,
+            public_values_hash: response.public_values_hash,
+        };
+        assert_eq!(statement, aggregate_l1_statement(&leaves)?);
+        let chain = Aggregate::programs();
+        assert_eq!(response.chain, chain.map(encode));
+        assert_eq!(
+            response.program_vkey,
+            chain_vkey(&chain, &response.inner_vkey)
+        );
+        vmless::verify(statement, &response.proof)?;
+        let names: Vec<_> = response.stage_ms.iter().map(|lap| lap.0).collect();
+        assert_eq!(
+            names,
+            ["queue", "client", "children", "n22", "n20", "n19", "n17"]
+        );
+        println!(
+            "aggregate {:.0} ms {:?}",
+            response.total_ms, response.stage_ms
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "proves the four stages of an aggregate, run in release or on a device"]
+    fn aggregate_of_normalized_children_matches_fixture() -> crate::Result<()> {
+        const PROOF: &[u8] =
+            include_bytes!("../../../core/l1-verifier/fixtures/vmless/aggregate.bin");
+        let children = pinned_children()?.map(|c| AggregateChild::Normalized(submitted(c)));
+        let service = WrapService::new(1, 1)?;
+        let response = service.aggregate(&AggregateRequest { children })?;
+        check_aggregate(&response)?;
+        assert!(
+            response.proof == PROOF,
+            "aggregate differs from its fixture"
+        );
+        for (leaf, child) in response.leaves.iter().zip(pinned_children()?) {
+            assert_eq!(
+                (leaf.leaf, leaf.program),
+                (child.leaf(), encode(child.program))
+            );
+            assert!(leaf.wrapped.is_none());
+            assert_eq!(leaf.stage_ms.len(), 1);
+        }
+        assert_eq!(service.cached_vks(), 0);
+        Ok(())
+    }
+
+    /// A client proof next to a normalized one. Its wiring is shared with
+    /// `wrap`, whose chain ends in another program.
+    #[test]
+    #[ignore = "proves four chains with an n25 proof each, run on a device"]
+    fn aggregate_of_a_client_proof_is_warm_after_a_wrap() -> crate::Result<()> {
+        let (blueprint, inputs, public) = sdk_example()?;
+        let key = blueprint.preprocess::<Poseidon2Goldilocks>()?;
+        let proof = key.prove_succinct(&inputs, &public);
+        let request = WrapRequest {
+            profile: WrapProfile::Rate16,
+            hash: WrapHash::Keccak256,
+            vk_bytes: key.vk().to_bytes(),
+            public,
+            proof_bytes: proof.map_err(|_| "client")?.to_bytes(),
+            schedule: None,
+        };
+        let service = WrapService::new(1, 32)?;
+        let [pinned, _] = pinned_children()?;
+        let normalized = AggregateChild::Normalized(submitted(pinned.clone()));
+        let children = [AggregateChild::Wrap(request.clone()), normalized];
+        let aggregate = AggregateRequest { children };
+        let cold = service.aggregate(&aggregate)?;
+        let warm = service.aggregate(&aggregate)?;
+        let single = service.wrap(&request)?;
+        let again = service.aggregate(&aggregate)?;
+        for response in [&cold, &warm, &again] {
+            check_aggregate(response)?;
+            assert!(
+                response.proof == cold.proof,
+                "warm aggregate changed the proof"
+            );
+            let [client, other] = &response.leaves;
+            println!("child {:?}", client.stage_ms);
+            assert_eq!(other.leaf, pinned.leaf());
+            // Both chains end in the program that verifies their bridges.
+            assert_eq!(client.program, other.program);
+            let wrapped = client.wrapped.as_ref().ok_or("wrapped")?;
+            assert_eq!(wrapped.chain.last(), Some(&client.program));
+            assert_eq!(wrapped.inner_vkey, single.inner_vkey);
+            assert_eq!(client.leaf.public_values_hash, single.public_values_hash);
+            // A leaf key is never the key of the single chain.
+            assert_eq!(wrapped.chain[..2], single.chain[..2]);
+            assert_ne!(wrapped.chain[2], single.chain[2]);
+            assert_ne!(client.leaf.chain_vkey, single.program_vkey);
+        }
+        let cached = |r: &AggregateResponse| r.leaves[0].wrapped.as_ref().map(|w| w.cached_fixed);
+        assert_eq!((cached(&cold), cached(&warm)), (Some(false), Some(true)));
+        assert!(single.cached_fixed && cached(&again) == Some(true));
+        assert_eq!(service.cached_vks(), 1);
+        Ok(())
+    }
+
     /// Two wraps of a small key overlap at all times. Each runs its stages
-    /// under the real memory needs. A large wrap in between has to finish.
+    /// under the real memory needs. A large wrap in between has to finish, and
+    /// so has an aggregate, whose last stages hold no tree.
     #[test]
     fn mixed_sizes_finish_under_sustained_small_traffic() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -472,15 +999,18 @@ mod tests {
         let budget = Arc::new(Budget::new(28 << 30));
         let cache = Cache::new(5, budget.total());
         let (done, wraps) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let stages = |needs: &[u64]| {
+            for gib in needs {
+                let _permit = budget.acquire(gib << 30);
+                std::thread::yield_now();
+            }
+        };
         let wrap = |schedule| {
             let need = need(schedule);
             let lease = cache.lease(schedule, need);
             let build = || Ok(budget.reserve(need.resident));
             lease.get_or_build(build).unwrap();
-            for gib in [need.stage >> 30, 3, 8, 1, 1] {
-                let _permit = budget.acquire(gib << 30);
-                std::thread::yield_now();
-            }
+            stages(&[need.stage >> 30, 3, 8, 1, 1]);
             wraps.fetch_add(1, SeqCst);
         };
         std::thread::scope(|scope| {
@@ -496,6 +1026,11 @@ mod tests {
             }
             for _ in 0..20 {
                 wrap(WrapSchedule::N26);
+            }
+            for _ in 0..10 {
+                wrap(WrapSchedule::N25);
+                wrap(WrapSchedule::N26);
+                stages(&[3, 8, 1, 1]);
             }
             done.store(true, SeqCst);
         });

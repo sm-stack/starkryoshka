@@ -1,19 +1,28 @@
 //! The proof stages shared by `cuda-prove` and the wrap service: registered
-//! wiring for the first proof, then bridge n22, n20, n19 and n17.
+//! wiring for the first proof, then bridge n22, n20, n19 and n17. An aggregate
+//! joins two chains that stop at n20 and replaces their last stages.
 use crate::{Result, budget::Budget, lane};
-use starkryoshka_adapter_common::PublicInputs;
+use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_field::Fp;
 use starkryoshka_l1_verifier::vmless;
 use starkryoshka_rvm::{
     self as rvm, Key, Policy, RvmError,
+    aggregate::{self as agg, Aggregate, AggregateLeaf, aggregate_l1_statement},
+    air::Air,
+    layout::Layout,
     proof::late,
     recursion::{
         ProofReader, complete,
         late::{bridge, build_bridge},
         shrink, shrink_key,
     },
+    registry::chain_vkey,
 };
-use starkryoshka_transcript::{phase, prover_pool};
+use starkryoshka_transcript::{
+    phase,
+    poseidon2::{Digest, decode},
+    prover_pool,
+};
 use std::sync::{Arc, OnceLock};
 
 // Peak device GiB of each stage beyond the shared tables, rounded up from
@@ -30,6 +39,9 @@ pub const FIXED_N26_GIB: u64 = 4;
 const BRIDGE_GIB: u64 = 3;
 const SHRINK_GIB: u64 = 8;
 const OUTER_GIB: u64 = 1;
+// An aggregate holds no registered wiring while it runs. Its stages still find
+// room, because the wiring of others always leaves that of a first proof.
+const _: () = assert!(BRIDGE_GIB <= N25_GIB && SHRINK_GIB <= N25_GIB);
 
 /// The device stream of one wrap.
 #[derive(Clone, Copy)]
@@ -74,7 +86,8 @@ pub fn reuse(registered: &Arc<Vec<Fp>>, table: &mut Arc<Vec<Fp>>) -> Result<()> 
     Ok(())
 }
 
-/// Bridge and shrink keys of one inner program, built by its first wrap.
+/// Bridge and shrink keys of one inner program, built by its first wrap. The
+/// two kinds of [`Chain`] have different keys.
 #[derive(Clone, Copy)]
 pub struct Keys {
     program_vkey: [u8; 32],
@@ -83,9 +96,85 @@ pub struct Keys {
     pub shrink: Key,
 }
 
+/// What a chain is proved for, which fixes the schedules of its bridge and of
+/// the n20 proof above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chain {
+    /// Its own L1 proof.
+    Single,
+    /// A child of an aggregate.
+    Leaf,
+}
+impl Chain {
+    const fn policies(self) -> (Policy, Policy) {
+        match self {
+            Self::Single => (Policy::BRIDGE_N22, Policy::SHRINK_N20),
+            Self::Leaf => (Policy::AGG_BRIDGE_N22, Policy::AGG_SHRINK_N20),
+        }
+    }
+}
+
+/// An n20 proof of the shape that aggregates verify.
+#[derive(Clone, Debug)]
+pub struct Normalized {
+    /// Program of the machine that made the proof.
+    pub program: Digest,
+    pub public: PublicInputs,
+    pub proof: Vec<u8>,
+}
+impl Normalized {
+    /// Run the native verifier. [`aggregate`] expects this of its children.
+    pub fn verify(&self) -> std::result::Result<(), RvmError> {
+        rvm::verify(&agg::Child::key(self.program), self.public, &self.proof)
+    }
+    /// What the aggregate says about this child.
+    pub fn leaf(&self) -> AggregateLeaf {
+        AggregateLeaf::new(&self.program, self.public)
+    }
+    fn child(&self) -> agg::Child<'_> {
+        agg::Child {
+            program: self.program,
+            public: self.public,
+            proof: ProofReader::new(&self.proof),
+        }
+    }
+}
+
+/// The children of the checked-in aggregate, of two different systems. They
+/// are the stage inputs of `cuda-prove --route aggregate` and of the tests.
+pub fn pinned_children() -> Result<[Normalized; agg::ARITY]> {
+    let info: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../core/l1-verifier/fixtures/aggregate.json"
+    ))?;
+    let child = |i: usize, proof: &[u8]| -> Option<Normalized> {
+        let leaf = &info["leaves"][i];
+        let bytes = |v: &serde_json::Value| -> Option<[u8; 32]> {
+            crate::server::unhex(v.as_str()?)?.try_into().ok()
+        };
+        let program = |i: usize| decode(&bytes(&leaf["programs"][i])?);
+        (leaf["zkvmId"] == ZkVmId::LeanVm as u8).then_some(())?;
+        Some(Normalized {
+            program: program(2)?,
+            public: PublicInputs {
+                zkvm_id: ZkVmId::LeanVm,
+                program_vkey: chain_vkey(&[program(0)?, program(1)?], &bytes(&leaf["vk"])?),
+                public_values_hash: bytes(&leaf["pvh"])?,
+            },
+            proof: proof.to_vec(),
+        })
+    };
+    let leanvm = include_bytes!("../../../core/l1-verifier/fixtures/aggregate_leanvm.n20");
+    let gkr = include_bytes!("../../../core/l1-verifier/fixtures/aggregate_gkr_keccak.n20");
+    let children = child(0, leanvm)
+        .zip(child(1, gkr))
+        .ok_or("aggregate.json")?;
+    Ok(children.into())
+}
+
 /// Receives each proof as soon as it exists. An error stops the wrap.
 pub trait Observer {
-    /// Stages count from zero, the first proof.
+    /// Stages count from zero, the first proof. A child ends with stage two,
+    /// and an aggregate starts with stage one.
     fn proof(&mut self, stage: usize, bytes: &[u8]) -> Result<()>;
     /// The L1 statement, before the last two proofs.
     fn outer(&mut self, _: PublicInputs) -> Result<()> {
@@ -93,9 +182,10 @@ pub trait Observer {
     }
 }
 
-/// The four stages behind the first proof.
+/// The stages behind the first proof.
 pub struct Tail<'a> {
     pub lane: Lane<'a>,
+    /// Keys of one program. Use another cell for [`Self::normalize`].
     pub keys: &'a OnceLock<Keys>,
     /// Add the native checks of the first three proofs.
     pub verify_intermediate: bool,
@@ -110,11 +200,52 @@ impl Tail<'_> {
         proof: Vec<u8>,
         observer: &mut impl Observer,
     ) -> Result<(PublicInputs, Keys, Vec<u8>)> {
+        let (keys, n20, proof) = self.compress(Chain::Single, air, key, public, proof, observer)?;
+        let (outer, proof) = finish(&self.lane, &keys.shrink, n20, &proof, observer)?;
+        Ok((outer, keys, proof))
+    }
+
+    /// Compress a first proof to a child for [`aggregate`]. The caller must
+    /// verify the final proof before releasing it.
+    pub fn normalize(
+        &self,
+        air: &(impl late::Air + Sync),
+        key: late::Key,
+        public: PublicInputs,
+        proof: Vec<u8>,
+        observer: &mut impl Observer,
+    ) -> Result<(Keys, Normalized)> {
+        let (keys, public, proof) =
+            self.compress(Chain::Leaf, air, key, public, proof, observer)?;
+        let program = keys.shrink.program;
+        if keys.shrink != agg::Child::key(program) {
+            return Err("child shape".into());
+        }
+        let child = Normalized {
+            program,
+            public,
+            proof,
+        };
+        Ok((keys, child))
+    }
+
+    /// Bridge n22 and n20. Returns the statement of the last proof with it.
+    fn compress(
+        &self,
+        chain: Chain,
+        air: &(impl late::Air + Sync),
+        key: late::Key,
+        public: PublicInputs,
+        proof: Vec<u8>,
+        observer: &mut impl Observer,
+    ) -> Result<(Keys, PublicInputs, Vec<u8>)> {
         observer.proof(0, &proof)?;
         let timer = phase("prep");
         let pool = prover_pool()?;
+        let (bridge_policy, shrink_policy) = chain.policies();
         let keys = self.keys.get().copied();
-        let keys = keys.filter(|k| k.program_vkey == public.program_vkey);
+        let keys = keys
+            .filter(|k| k.program_vkey == public.program_vkey && k.bridge.policy == bridge_policy);
         let (trusted, actual) = pool.install(|| {
             rayon::join(
                 || {
@@ -123,11 +254,11 @@ impl Tail<'_> {
                         return Ok((keys.statement, keys.bridge));
                     }
                     let (statement, blank) = bridge(air, &key, public, None)?;
-                    let machine = complete(Policy::BRIDGE_N22, blank)?;
+                    let machine = complete(bridge_policy, blank)?;
                     Ok::<_, RvmError>((
                         statement,
                         Key {
-                            policy: Policy::BRIDGE_N22,
+                            policy: bridge_policy,
                             layout: machine.layout,
                             program: machine.program_digest(),
                         },
@@ -139,7 +270,7 @@ impl Tail<'_> {
                     } else {
                         build_bridge(air, &key, public, Some(&proof))?
                     };
-                    Ok::<_, RvmError>((bound, complete(Policy::BRIDGE_N22, circuit)?.trace()))
+                    Ok::<_, RvmError>((bound, complete(bridge_policy, circuit)?.trace()))
                 },
             )
         });
@@ -150,14 +281,8 @@ impl Tail<'_> {
             return Err("bridge binding".into());
         }
         drop(timer);
-        let proof = self
-            .lane
-            .run(BRIDGE_GIB, || rvm::prove(&bridge_key, statement, &trace))??;
-        drop(trace);
-        if self.verify_intermediate {
-            let _timer = phase("verify");
-            rvm::verify(&bridge_key, statement, &proof)?;
-        }
+        let check = self.verify_intermediate;
+        let proof = layer(&self.lane, BRIDGE_GIB, &bridge_key, statement, trace, check)?;
         observer.proof(1, &proof)?;
 
         let timer = phase("prep");
@@ -165,15 +290,11 @@ impl Tail<'_> {
             rayon::join(
                 || {
                     keys.map_or_else(
-                        || shrink_key(Policy::SHRINK_N20, &bridge_key),
+                        || shrink_key(shrink_policy, &bridge_key),
                         |keys| Ok(keys.shrink),
                     )
                 },
-                || {
-                    let (n20, circuit) =
-                        shrink(&bridge_key, statement, &mut ProofReader::new(&proof))?;
-                    Ok::<_, RvmError>((n20, complete(Policy::SHRINK_N20, circuit)?.trace()))
-                },
+                || shrink_trace(shrink_policy, &bridge_key, statement, &proof),
             )
         });
         let key20 = key20?;
@@ -189,35 +310,108 @@ impl Tail<'_> {
         };
         self.keys.get_or_init(|| keys);
         drop(timer);
-        let proof = self
-            .lane
-            .run(SHRINK_GIB, || rvm::prove(&key20, n20, &trace))??;
-        drop(trace);
-        if self.verify_intermediate {
-            let _timer = phase("verify");
-            rvm::verify(&key20, n20, &proof)?;
-        }
+        let proof = layer(&self.lane, SHRINK_GIB, &key20, n20, trace, check)?;
         observer.proof(2, &proof)?;
-
-        let timer = phase("prep");
-        let (outer, table) = rvm::fixed::materialize_proved(&key20, n20, &proof)?;
-        if outer.zkvm_id != public.zkvm_id {
-            return Err("outer statement binding".into());
-        }
-        observer.outer(outer)?;
-        drop(timer);
-        let (core, checked) = self
-            .lane
-            .run(OUTER_GIB, || vmless::prove_checked_core(outer, &table))??;
-        observer.proof(3, &core)?;
-        let proof = self.lane.run(OUTER_GIB, || checked.prove())??;
-        {
-            let _timer = phase("verify");
-            vmless::verify(outer, &proof)?;
-        }
-        observer.proof(4, &proof)?;
-        Ok((outer, keys, proof))
+        Ok((keys, n20, proof))
     }
+}
+
+/// Join two children in one L1 proof and verify the result. Every key is a
+/// constant, so there is nothing to register or to keep.
+pub fn aggregate(
+    lane: &Lane<'_>,
+    children: [&Normalized; agg::ARITY],
+    verify_intermediate: bool,
+    observer: &mut impl Observer,
+) -> Result<(PublicInputs, Vec<u8>)> {
+    let pool = prover_pool()?;
+    let timer = phase("prep");
+    let key = Aggregate::KEY;
+    let (public, trace) = pool.install(|| {
+        let (public, machine) = agg::aggregate(children.map(Normalized::child))?;
+        Ok::<_, RvmError>((public, machine.trace()))
+    })?;
+    if (trace.layout, trace.program) != (key.layout, key.program) {
+        return Err("aggregate binding".into());
+    }
+    drop(timer);
+    let proof = layer(lane, BRIDGE_GIB, &key, public, trace, verify_intermediate)?;
+    observer.proof(1, &proof)?;
+
+    let timer = phase("prep");
+    let key20 = Key {
+        policy: Policy::SHRINK_N20,
+        layout: Layout::SHRINK_N20,
+        program: Aggregate::SHRINK_PROGRAM,
+    };
+    let (n20, trace) = pool.install(|| shrink_trace(key20.policy, &key, public, &proof))?;
+    if trace.program != key20.program {
+        return Err("aggregate shrink binding".into());
+    }
+    drop(timer);
+    let proof = layer(lane, SHRINK_GIB, &key20, n20, trace, verify_intermediate)?;
+    observer.proof(2, &proof)?;
+
+    let (outer, proof) = finish(lane, &key20, n20, &proof, observer)?;
+    if outer != aggregate_l1_statement(&children.map(Normalized::leaf))? {
+        return Err("L1 statement differs from the children".into());
+    }
+    Ok((outer, proof))
+}
+
+/// Prove one machine on the lane, and check the proof if `verify` is set.
+fn layer<M: Air + Sync>(
+    lane: &Lane<'_>,
+    gib: u64,
+    key: &Key<M>,
+    public: PublicInputs,
+    trace: rvm::witness::Trace<M>,
+    verify: bool,
+) -> Result<Vec<u8>> {
+    let proof = lane.run(gib, || rvm::prove(key, public, &trace))??;
+    drop(trace);
+    if verify {
+        let _timer = phase("verify");
+        rvm::verify(key, public, &proof)?;
+    }
+    Ok(proof)
+}
+
+/// The machine that verifies `proof`, with its statement.
+fn shrink_trace<M: Air>(
+    policy: Policy,
+    inner: &Key<M>,
+    public: PublicInputs,
+    proof: &[u8],
+) -> std::result::Result<(PublicInputs, rvm::witness::Trace), RvmError> {
+    let (outer, circuit) = shrink(inner, public, &mut ProofReader::new(proof))?;
+    Ok((outer, complete(policy, circuit)?.trace()))
+}
+
+/// The fixed core n19 and the L1 proof above an n20 proof.
+fn finish(
+    lane: &Lane<'_>,
+    key20: &Key,
+    public: PublicInputs,
+    proof: &[u8],
+    observer: &mut impl Observer,
+) -> Result<(PublicInputs, Vec<u8>)> {
+    let timer = phase("prep");
+    let (outer, table) = rvm::fixed::materialize_proved(key20, public, proof)?;
+    if outer.zkvm_id != public.zkvm_id {
+        return Err("outer statement binding".into());
+    }
+    observer.outer(outer)?;
+    drop(timer);
+    let (core, checked) = lane.run(OUTER_GIB, || vmless::prove_checked_core(outer, &table))??;
+    observer.proof(3, &core)?;
+    let proof = lane.run(OUTER_GIB, || checked.prove())??;
+    {
+        let _timer = phase("verify");
+        vmless::verify(outer, &proof)?;
+    }
+    observer.proof(4, &proof)?;
+    Ok((outer, proof))
 }
 
 #[test]
@@ -234,4 +428,122 @@ fn registered_wiring_is_reused_only_for_the_same_table() -> Result<()> {
     let short = registered[1..].to_vec();
     assert!(reuse(&registered, &mut Arc::new(short)).is_err());
     Ok(())
+}
+
+/// The children verify natively and give the statement of the checked-in L1
+/// proof, which verifies too.
+#[test]
+fn pinned_children_belong_to_the_pinned_aggregate() -> Result<()> {
+    const STATEMENT: &[u8; 65] =
+        include_bytes!("../../../core/l1-verifier/fixtures/aggregate.statement");
+    const PROOF: &[u8] = include_bytes!("../../../core/l1-verifier/fixtures/vmless/aggregate.bin");
+    let children = pinned_children()?;
+    for child in &children {
+        child.verify()?;
+        let mut other = child.clone();
+        other.public.public_values_hash[31] ^= 1;
+        assert!(other.verify().is_err());
+        assert_ne!(other.leaf(), child.leaf());
+    }
+    // Two systems below the same last program.
+    assert_eq!(children[0].program, children[1].program);
+    let leaves = children.each_ref().map(Normalized::leaf);
+    assert_ne!(leaves[0].chain_vkey, leaves[1].chain_vkey);
+    let outer = aggregate_l1_statement(&leaves)?;
+    assert_eq!(STATEMENT[0], outer.zkvm_id as u8);
+    assert_eq!(STATEMENT[1..33], outer.program_vkey);
+    assert_eq!(STATEMENT[33..], outer.public_values_hash);
+    vmless::verify(outer, PROOF)?;
+    Ok(())
+}
+
+/// Bridge and n20 of both children from the pinned first proofs. The bytes are
+/// those that `aggregate` starts from.
+#[test]
+#[ignore = "proves two bridges and two children, run in release or on a device"]
+fn normalized_children_match_fixtures() -> Result<()> {
+    use starkryoshka_leanvm_verifier::vectors;
+    use starkryoshka_rvm::{gkr_keccak, leanvm::LeanVm};
+
+    struct Expect<'a>(&'a Normalized, Vec<usize>);
+    impl Observer for Expect<'_> {
+        fn proof(&mut self, stage: usize, bytes: &[u8]) -> Result<()> {
+            self.1.push(stage);
+            if stage == 2 && bytes != self.0.proof {
+                return Err("child differs from its fixture".into());
+            }
+            Ok(())
+        }
+    }
+    fn check(
+        air: &(impl late::Air + Sync),
+        key: late::Key,
+        pvh: [u8; 32],
+        first: &[u8],
+        expected: &Normalized,
+    ) -> Result<()> {
+        let public = PublicInputs {
+            zkvm_id: air.zkvm_id(),
+            program_vkey: key.vk(air)?,
+            public_values_hash: pvh,
+        };
+        let keys = OnceLock::new();
+        let tail = Tail {
+            lane: Lane {
+                index: 0,
+                budget: None,
+            },
+            keys: &keys,
+            verify_intermediate: true,
+        };
+        let start = std::time::Instant::now();
+        let mut observer = Expect(expected, Vec::new());
+        let (made, child) = tail.normalize(air, key, public, first.to_vec(), &mut observer)?;
+        println!("child in {:.0} ms", start.elapsed().as_secs_f64() * 1000.);
+        assert_eq!(observer.1, [0, 1, 2]);
+        assert_eq!(
+            (child.program, child.public),
+            (expected.program, expected.public)
+        );
+        assert_eq!(made.bridge.policy, Policy::AGG_BRIDGE_N22);
+        let chain = [key.program(air)?, made.bridge.program, made.shrink.program];
+        assert_eq!(
+            chain_vkey(&chain, &public.program_vkey),
+            child.leaf().chain_vkey
+        );
+        // The single chain has the same programs up to its last machine.
+        let bridge = Key {
+            policy: Policy::BRIDGE_N22,
+            ..made.bridge
+        };
+        assert_ne!(
+            shrink_key(Policy::SHRINK_N20, &bridge)?.program,
+            made.shrink.program
+        );
+        Ok(())
+    }
+    /// Digest and first value of the registered wiring.
+    fn commitment(key: &[u8]) -> Option<late::Commitment> {
+        let first = u64::from_be_bytes(*key[32..].first_chunk()?);
+        Some((decode(key.first_chunk()?)?, Fp::from_u64(first)))
+    }
+
+    #[cfg(feature = "cuda")]
+    crate::install()?;
+    let [leanvm, gkr] = pinned_children()?;
+    let raw = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.key");
+    let key = late::Key {
+        iv: *vectors::GUEST_IV,
+        bytecode: decode(vectors::OPENING.first_chunk().ok_or("opening")?).ok_or("root")?,
+        fixed: commitment(raw).ok_or("leanvm.key")?,
+    };
+    let first = include_bytes!("../../../core/l1-verifier/fixtures/leanvm.n25");
+    let pvh = *raw.last_chunk().ok_or("leanvm.key")?;
+    check(&LeanVm, key, pvh, first, &leanvm)?;
+
+    let exec = gkr_keccak::fixture::execution()?;
+    let raw = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.key");
+    let key = exec.key(commitment(raw).ok_or("gkr_keccak.key")?);
+    let first = include_bytes!("../../../core/l1-verifier/fixtures/gkr_keccak.n25");
+    check(&exec.air(), key, exec.pvh, first, &gkr)
 }

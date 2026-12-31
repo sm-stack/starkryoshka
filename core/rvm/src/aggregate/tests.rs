@@ -495,6 +495,62 @@ fn the_second_transcript_starts_empty() {
     assert_eq!(failing(&wrong, claim), [3 * air.layout.hash + 2]);
 }
 
+/// A backend is told which machine it proves. As the generic machine of the
+/// same layout it would drop the constraint at the restart.
+#[test]
+fn backends_receive_the_restart() {
+    use crate::accelerator::{ACCELERATOR, Accelerator, Job, Machine as Offered, Rows};
+    use alloc::boxed::Box;
+    use std::sync::Mutex;
+
+    static OFFERED: Mutex<Vec<Offered>> = Mutex::new(Vec::new());
+    /// Declines everything, so tests that share the process are unaffected.
+    struct Recorder;
+    impl Accelerator for Recorder {
+        fn start(&self, job: Job<'_>) -> Result<Option<Box<dyn Rows>>, RvmError> {
+            if let Job::Generic(machine, ..) = job {
+                OFFERED
+                    .lock()
+                    .map_err(|_| RvmError::Relation)?
+                    .push(*machine);
+            }
+            Ok(None)
+        }
+    }
+    assert!(ACCELERATOR.set(Box::new(Recorder)).is_ok());
+
+    let policy = Policy::insecure_test_only(9);
+    let claim = public(ZkVmId::LeanVm, 9);
+    let mut c = Circuit::new(public_words(claim));
+    c.absorb(&[ext(11), ext(12), ext(13), ext(14), ext(15)]);
+    c.draw();
+    c.restart();
+    c.absorb(&[ext(16), ext(17)]);
+    c.draw();
+    let machine = ok(Machine::new(policy, c));
+    let (key, trace) = (machine.key(policy), machine.trace());
+    let proof = ok(prove(&key, claim, &trace));
+    assert_eq!(verify(&key, claim, &proof), Ok(()));
+    let (air, layout) = (key.layout, key.layout.layout);
+    let [aggregate, generic] = [Offered::Aggregate(air), Offered::Generic(layout)];
+    let offered = some(OFFERED.lock().ok()).clone();
+    assert!(offered.contains(&aggregate) && !offered.contains(&generic));
+
+    // The restart is a selector and a constraint of the aggregate only.
+    let turn = 3 * (layout.hash + air.restart) + 2;
+    let marked = aggregate.selectors_at_row(turn);
+    assert_eq!(marked, air.selectors_at_row(turn));
+    assert_eq!(marked[sel::HASH_LAST], Ef::ONE);
+    assert_eq!(generic.selectors_at_row(turn)[sel::HASH_LAST], Ef::ZERO);
+    let at = |start: u64| move |i| ext(start + i as u64);
+    let row = Row::new(at(1), at(100), at(200), at(300));
+    let r = relation(&trace, &public_words(claim));
+    let value = aggregate.evaluate(&mut Native, &row, &marked, &r);
+    assert_eq!(value, evaluate(&air, &mut Native, &row, &marked, &r));
+    assert_ne!(value, generic.evaluate(&mut Native, &row, &marked, &r));
+    assert_eq!((aggregate.layout(), generic.layout()), (&layout, &layout));
+}
+
 /// Verifying the second child on the running sponge of the first fails, and
 /// the generic machine cannot complete a circuit with a restart.
 #[test]

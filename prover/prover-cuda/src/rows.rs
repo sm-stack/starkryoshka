@@ -4,11 +4,11 @@ use rayon::prelude::*;
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_l1_verifier::{self as outer, layout as stage};
 use starkryoshka_rvm::{
-    accelerator::Job,
+    accelerator::{Job, Machine},
     air::{self, Arith, Row},
     fixed,
     gkr_keccak::{BlueprintSchedule, GkrKeccakMembership},
-    layout::{COLS, INV, Layout, NEXT_COLS, PAIRS, sel, selectors_at_row},
+    layout::{COLS, INV, NEXT_COLS, PAIRS, sel},
     leanpcs::{LeanPcsMembership, RateProfile},
     leanvm::LeanVm,
     proof::{
@@ -109,7 +109,9 @@ fn dedicated<V>(r: &late::Relation, mut f: impl FnMut(Ef) -> V) -> late::Relatio
 #[derive(PartialEq, Eq, Debug)]
 enum Kind {
     Outer,
-    Generic(Layout),
+    // The code of an aggregate also depends on where its second transcript
+    // starts, which masks do not show.
+    Generic(Machine),
     Fixed,
     Late(Vec<u8>),
 }
@@ -167,7 +169,7 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
                 bind(alpha),
             )
         }
-        Job::Generic(layout, r, _) => {
+        Job::Generic(machine, r, _) => {
             let row = Row::new(
                 input,
                 |i| input(COLS + i),
@@ -176,7 +178,7 @@ fn trace(job: Job<'_>, mask: u64) -> Result<Program> {
             );
             let s = std::array::from_fn(|i| flag(MAIN_OPENINGS + AUX_OPENINGS, i));
             let relation = generic(r, graph.parameters());
-            air::evaluate(layout, &mut a, &row, &s, &relation)
+            machine.evaluate(&mut a, &row, &s, &relation)
         }
         Job::Fixed(_, words, coins, alpha, weights) => {
             let zero = |_| Value::from(Ef::ZERO);
@@ -283,10 +285,11 @@ impl<'a> Inputs<'a> {
                 let width = stage::OPENINGS + stage::sel::COUNT;
                 (Kind::Outer, stage::ROWS, width, stage::OPENINGS..width)
             }
-            Job::Generic(l, r, _) if matches!(l.row_log, 14 | 16) => {
+            Job::Generic(m, r, _) if matches!(m.layout().row_log, 14 | 16) => {
                 generic(r, |x| params.push(x));
                 let width = GENERIC_FLAGS + sel::COUNT;
-                (Kind::Generic(*l), l.rows(), width, GENERIC_FLAGS..width)
+                let height = m.layout().rows();
+                (Kind::Generic(*m), height, width, GENERIC_FLAGS..width)
             }
             Job::Fixed(_, words, coins, alpha, weights) => {
                 let zero = |_| Ef::ZERO;
@@ -525,7 +528,7 @@ fn columns<'a>(job: Job<'a>, h: usize, width: usize) -> Result<Vec<u64>> {
         }
     }
     match job {
-        Job::Generic(l, ..) => transpose(flags, h, |i| selectors_at_row(l, i)),
+        Job::Generic(m, ..) => transpose(flags, h, |i| m.selectors_at_row(i)),
         Job::Outer(..) => transpose(flags, h, |i| {
             stage::selectors().map(|ap| Ef::from_u64(u64::from(outer::contains(ap, i))))
         }),
