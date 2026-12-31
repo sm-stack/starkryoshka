@@ -44,6 +44,24 @@ pub const ARITY: usize = 2;
 pub const AGGREGATE_VKEY_V1: [u8; 32] = *b"starkryoshka/rvm/aggregate/v1\0\0\0";
 /// Domain tag of the batch commitment.
 pub const AGG_LEAF_V1: Fp = Fp::from_u64(0x4147_474c_0000_0001);
+/// Last program of a [`ZkVmId::LeanVm`] leaf chain with an N25 first proof.
+///
+/// It verifies a bridge of the layout that these chains share, and only under
+/// [`Policy::AGG_BRIDGE_N22`]. A leaf chain that ends in it therefore has the
+/// bridge that the security bound requires. It says nothing about the client.
+pub const AGG_SHRINK_PROGRAM: Digest = [
+    Fp::from_u64(0x97be_8efd_e210_e5f0),
+    Fp::from_u64(0x0185_ec4f_89be_24e2),
+    Fp::from_u64(0x03f9_b319_1ea3_f5a5),
+    Fp::from_u64(0xabe0_48b2_b472_0828),
+];
+/// [`AGG_SHRINK_PROGRAM`] for an N26 first proof, whose bridge is larger.
+pub const AGG_SHRINK_N26_PROGRAM: Digest = [
+    Fp::from_u64(0x6123_6558_740d_b450),
+    Fp::from_u64(0x389c_e2b8_4ac2_4889),
+    Fp::from_u64(0x83db_70c8_2ad4_da9a),
+    Fp::from_u64(0x8f90_7f60_6b8b_138d),
+];
 
 /// The generic machine with a second transcript.
 ///

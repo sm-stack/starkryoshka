@@ -438,6 +438,102 @@ fn the_leaf_key_binds_the_bridge_schedule() {
     assert_ne!(weak, strong);
 }
 
+/// Each first proof of VM ID 3 gives one of two bridge layouts, by its size.
+/// Its leaf chain ends in the pinned program of that size, and its single chain
+/// in neither. The key of the client does not matter.
+#[cfg(feature = "gkr-keccak")]
+#[test]
+fn leaf_shrink_programs_cover_both_first_proof_sizes() {
+    use crate::{
+        gkr_keccak::{BlueprintSchedule, GkrKeccakMembership},
+        leanpcs::{LeanPcsMembership, RateProfile},
+        leanvm::LeanVm,
+        proof::late,
+        recursion::late::bridge,
+    };
+    fn check(air: &impl late::Air) -> bool {
+        let word = |i: u64| Fp::from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) % MODULUS);
+        let digest = |i| core::array::from_fn(|k| word(4 * i + k as u64 + 1));
+        assert_eq!(air.zkvm_id(), ZkVmId::LeanVm);
+        let large = air.schedule() == late::N26;
+        assert!(large || air.schedule() == late::N25);
+        for seed in [0u8, 2] {
+            let iv = [seed; 32];
+            let seed = u64::from(seed);
+            let key = late::Key {
+                iv,
+                bytecode: digest(seed),
+                fixed: (digest(seed + 1), Fp::from_u64(seed)),
+            };
+            let public = PublicInputs {
+                zkvm_id: air.zkvm_id(),
+                program_vkey: ok(key.vk(air)),
+                public_values_hash: [0; 32],
+            };
+            let (_, blank) = ok(bridge(air, &key, public, None));
+            let bridge = ok(complete(Policy::AGG_BRIDGE_N22, blank));
+            let last = |policy| {
+                let bridge = Key {
+                    policy,
+                    layout: bridge.layout,
+                    program: bridge.program_digest(),
+                };
+                ok(shrink_key(Policy::AGG_SHRINK_N20, &bridge)).program
+            };
+            let expected = [AGG_SHRINK_PROGRAM, AGG_SHRINK_N26_PROGRAM];
+            assert_eq!(last(Policy::AGG_BRIDGE_N22), expected[usize::from(large)]);
+            assert!(!expected.contains(&last(Policy::BRIDGE_N22)));
+        }
+        large
+    }
+    assert!(!check(&LeanVm));
+    for rate in [RateProfile::Rate16, RateProfile::Rate4] {
+        assert_eq!(check(&LeanPcsMembership(rate)), rate == RateProfile::Rate4);
+        for size in BlueprintSchedule::ALL {
+            let large = check(&GkrKeccakMembership(rate, size));
+            assert_eq!(large, size == BlueprintSchedule::N26);
+        }
+    }
+}
+
+/// `AggregatePublic.sol` holds the same programs. The batch of an N26 and an
+/// N25 leaf is the one of `testN26Leaf` in `Aggregate.t.sol`.
+#[test]
+fn leaf_shrink_programs_match_solidity() {
+    let hex = |bytes: [u8; 32]| {
+        bytes.iter().fold(String::from("0x"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+    };
+    let source = include_str!("../../../../contracts/contracts/src/AggregatePublic.sol");
+    let source = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let programs = [
+        ("AGG_SHRINK_PROGRAM", AGG_SHRINK_PROGRAM),
+        ("AGG_SHRINK_N26_PROGRAM", AGG_SHRINK_N26_PROGRAM),
+    ];
+    for (name, program) in programs {
+        let line = format!("constant {name} = {};", hex(encode(program)));
+        assert!(source.contains(&line), "{line}");
+    }
+    let leaf = |last, public_values_hash| {
+        let below = [[0x11; 32], [0x22; 32]].map(|p| some(decode(&p)));
+        AggregateLeaf {
+            zkvm_id: ZkVmId::LeanVm,
+            chain_vkey: chain_vkey(&[below[0], below[1], last], &[0x33; 32]),
+            public_values_hash,
+        }
+    };
+    let batch = [
+        leaf(AGG_SHRINK_N26_PROGRAM, [0x44; 32]),
+        leaf(AGG_SHRINK_PROGRAM, [0x55; 32]),
+    ];
+    assert_eq!(
+        hex(ok(aggregate_public_hash(&batch))),
+        "0x3783b8b31b20e0c2fa04faa4480325f15bdc51cd06c781f2e27c7ccc71a2bf9b"
+    );
+}
+
 /// Two transcripts. The second starts from `capacity`.
 fn restarted(capacity: [Fp; 4]) -> Trace<Aggregate> {
     let mut c = Circuit::new(public_words(public(ZkVmId::LeanVm, 1)));
@@ -493,6 +589,62 @@ fn the_second_transcript_starts_empty() {
     let mut wrong = honest.clone();
     wrong.program[0] += Fp::ONE;
     assert_eq!(failing(&wrong, claim), [3 * air.layout.hash + 2]);
+}
+
+/// A backend is told which machine it proves. As the generic machine of the
+/// same layout it would drop the constraint at the restart.
+#[test]
+fn backends_receive_the_restart() {
+    use crate::accelerator::{ACCELERATOR, Accelerator, Job, Machine as Offered, Rows};
+    use alloc::boxed::Box;
+    use std::sync::Mutex;
+
+    static OFFERED: Mutex<Vec<Offered>> = Mutex::new(Vec::new());
+    /// Declines everything, so tests that share the process are unaffected.
+    struct Recorder;
+    impl Accelerator for Recorder {
+        fn start(&self, job: Job<'_>) -> Result<Option<Box<dyn Rows>>, RvmError> {
+            if let Job::Generic(machine, ..) = job {
+                OFFERED
+                    .lock()
+                    .map_err(|_| RvmError::Relation)?
+                    .push(*machine);
+            }
+            Ok(None)
+        }
+    }
+    assert!(ACCELERATOR.set(Box::new(Recorder)).is_ok());
+
+    let policy = Policy::insecure_test_only(9);
+    let claim = public(ZkVmId::LeanVm, 9);
+    let mut c = Circuit::new(public_words(claim));
+    c.absorb(&[ext(11), ext(12), ext(13), ext(14), ext(15)]);
+    c.draw();
+    c.restart();
+    c.absorb(&[ext(16), ext(17)]);
+    c.draw();
+    let machine = ok(Machine::new(policy, c));
+    let (key, trace) = (machine.key(policy), machine.trace());
+    let proof = ok(prove(&key, claim, &trace));
+    assert_eq!(verify(&key, claim, &proof), Ok(()));
+    let (air, layout) = (key.layout, key.layout.layout);
+    let [aggregate, generic] = [Offered::Aggregate(air), Offered::Generic(layout)];
+    let offered = some(OFFERED.lock().ok()).clone();
+    assert!(offered.contains(&aggregate) && !offered.contains(&generic));
+
+    // The restart is a selector and a constraint of the aggregate only.
+    let turn = 3 * (layout.hash + air.restart) + 2;
+    let marked = aggregate.selectors_at_row(turn);
+    assert_eq!(marked, air.selectors_at_row(turn));
+    assert_eq!(marked[sel::HASH_LAST], Ef::ONE);
+    assert_eq!(generic.selectors_at_row(turn)[sel::HASH_LAST], Ef::ZERO);
+    let at = |start: u64| move |i| ext(start + i as u64);
+    let row = Row::new(at(1), at(100), at(200), at(300));
+    let r = relation(&trace, &public_words(claim));
+    let value = aggregate.evaluate(&mut Native, &row, &marked, &r);
+    assert_eq!(value, evaluate(&air, &mut Native, &row, &marked, &r));
+    assert_ne!(value, generic.evaluate(&mut Native, &row, &marked, &r));
+    assert_eq!((aggregate.layout(), generic.layout()), (&layout, &layout));
 }
 
 /// Verifying the second child on the running sponge of the first fails, and

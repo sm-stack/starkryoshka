@@ -26,7 +26,7 @@ cargo test --locked --release --manifest-path prover/prover-cuda/Cargo.toml \
 make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE=all >prove.json 2>prove.log
 ```
 
-Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak` or `all`. To reuse the built binary
+Choose `zisk`, `sp1`, `leanvm`, `leanpcs`, `gkr-keccak`, `aggregate` or `all`. To reuse the built binary
 and CUBIN without compiling again, run
 `prover/prover-cuda/target/release/cuda-prove --route leanpcs --warm`.
 Use `--warm` to repeat each route in the same process, reusing its public
@@ -59,6 +59,14 @@ bridge and n20. The CPU mock uses samples of all four real tables on a
 smaller domain, with the original 8× or 4× blowup. The host C++ simulator
 checks every active lookup row. The Rate4 test proves a separate client
 with fresh masks and uses the full n26 table dimensions.
+
+Use `cuda-prove --route aggregate --warm` for the flat aggregate of two
+children. It starts from the pinned `aggregate_leanvm.n20` and
+`aggregate_gkr_keccak.n20`. Its stage `children` is their verification on the
+host, which `POST /aggregate` reports as `client`. It then proves `aggregate
+n22`, `n20`, `n19` and `n17` and compares all four with their fixtures. Its total is `four_stage_ms`. The checks of `declined`, row sessions
+and lookups above apply to it as well. The warm pass reuses only the compiled
+row programs, since every key of an aggregate is a constant.
 
 ### Concurrent wraps
 
@@ -224,6 +232,67 @@ holds `zkvm_id`, `program_vkey`, `inner_vkey`, `chain`, `public_values_hash`,
 says nothing about which circuit was proved. Contracts must accept only
 registered keys.
 
+### Aggregates
+
+`POST /aggregate` joins exactly two statements in one L1 proof. Each child has
+one tag. `wrap` holds a body of `POST /wrap`, and `normalized` a proof under
+`AGG_SHRINK_N20` that was made elsewhere. Both kinds can be mixed:
+
+```json
+{"children": [
+  {"wrap": {"profile": "rate16", "hash": "keccak256", "vk_hex": "0x...", "public": [10, 1], "proof_hex": "0x..."}},
+  {"normalized": {"zkvm_id": 3, "program": "0x...", "program_vkey": "0x...", "public_values_hash": "0x...", "proof_hex": "0x..."}}
+]}
+```
+
+`program` is the last program of the child's chain and `program_vkey` the key in
+its statement, which covers the programs before it. The server verifies both
+children before it proves anything. It takes client proofs through the first
+proof, a bridge under `AGG_BRIDGE_N22` and n20 under `AGG_SHRINK_N20`, one after
+the other. It then proves the aggregate n22, n20, n19 and n17 on the same lane
+and checks the result.
+
+A client proof ends in `AGG_SHRINK_PROGRAM` if its first proof is n25 and in
+`AGG_SHRINK_N26_PROGRAM` if it is n26. The Solidity allowlist knows both, for VM
+ID 3 only. A normalized child can come from any chain that ends in n20 under
+`AGG_SHRINK_N20`, ZisK and SP1 included. The server accepts these as well, but
+a consumer has to add the shrink program of their bridges first. See
+[leaf keys](../../docs/architecture.md#flat-aggregation).
+
+The reply holds the L1 statement (`zkvm_id` 4, `program_vkey` and
+`aggregate_public_hash`), `inner_vkey` and `chain` of the aggregate, `proof_hex`,
+`leaves`, `stage_ms` and `total_ms`. A leaf has the three values that
+`aggregate_public_hash` commits to (`zkvm_id`, `chain_vkey` and
+`public_values_hash`), `program` and its own `stage_ms`. A leaf from a client
+proof also has `inner_vkey`, `chain`, `schedule` and `cached_fixed`.
+
+| `stage_ms` of the reply | Time spent on |
+|---|---|
+| `queue` | Decoding the request and waiting for a lane |
+| `client` | Native verification of both submitted proofs, `wrap` or `normalized` |
+| `children` | Proving the `wrap` children up to n20, one after the other. About zero without any |
+| `n22`, `n20`, `n19`, `n17` | The proofs of the aggregate itself |
+
+`stage_ms` of a leaf splits up the same time for one child and does not add to
+it. Its `client` is the share in `client`. For a `wrap` child, `prep`, `n25` or
+`n26`, `n22` and `n20` are the share in `children`.
+
+The server does not decide which programs are acceptable. A consumer checks
+every `chain_vkey` against its own allowlist, see
+[Aggregates](../../contracts/README.md#aggregates). The `chain_vkey` of a leaf
+differs from the `program_vkey` of `/wrap` for the same proof, and only the
+former belongs on that list.
+
+A request occupies one lane and one of the `--max-inflight` slots, whatever its
+children are. Client proofs share cached keys with `/wrap`, and each stage waits
+for device memory in the same queue. Unlike `/wrap`, this endpoint refuses
+unknown and repeated fields at every level. Its parser stops at the first of
+them, and where a third child begins. A wrong number of children, an unknown tag
+or `zkvm_id` 4 gives status 400, and a child that does not verify gives 422 with
+its index. Raise `--max-body-bytes` if two client proofs exceed 16 MiB of JSON.
+
+### Status and errors
+
 `GET /health` replies with `status`, `degraded`, `cuda`, `lanes`,
 `cached_vks`, `max_cached_vks`, `inflight` and `completed`. It answers while
 wraps run. After a panic in the prover it replies 503 with status `degraded`
@@ -275,7 +344,8 @@ fold returns 256 rows in row-major order for the remaining eight rounds.
 
 The engine retains up to eight plans with their device instructions and
 block descriptors. A hit requires the same layout or dedicated shape and
-all original masks. All programs bind fresh challenges and public
+all original masks. For an aggregate it also requires the same start of the
+second transcript, which the row program contains as a constant. All programs bind fresh challenges and public
 inputs on each call, including the derived powers and batching weights of
 fixed n19. Tables stay private to the proof. The compiler tries dependency
 orders based on operand pressure, locality and original trace order. It
@@ -300,8 +370,9 @@ device-only commitment aborts the proof because no host coefficients exist.
 The CPU simulator counted instructions across distinct selector masks,
 including masks formed by later folds. The bridge plans use blank
 recursive circuits. Phase 2A used the older leanVM n26 schedule,
-so the n25 rows have no Phase 2A baseline. Performance still needs
-hardware measurement.
+so the n25 rows have no Phase 2A baseline. The aggregate row uses the
+trace of the pinned aggregate. Performance still needs hardware
+measurement.
 
 | Machine | Phase 2A instructions | Slots | Phase 2B instructions |
 |---|---:|---:|---:|
@@ -315,6 +386,7 @@ hardware measurement.
 | leanVM bridge n22 | — | 80 | 37,927 |
 | leanPCS Rate16 bridge n22 | — | 80 | 37,927 |
 | leanPCS Rate4 bridge n22 | — | 80 | 40,241 |
+| Aggregate n22 | — | 80 | 42,641 |
 | n20 | 52,161 | 80 | 34,873 |
 | n19 | 51,415 | 48 | 51,415 |
 | n17 | 23,923 | 48 | 23,923 |

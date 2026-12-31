@@ -8,6 +8,15 @@ import {REDUCTION, OPENING} from "./generated/Targets.sol";
 import {StageBVmlessDeploy} from "./generated/StageBVmlessDeploy.sol";
 import {VmlessOpeningDeploy} from "./generated/VmlessOpeningDeploy.sol";
 
+/// @dev Gas of the last call from the test. In isolation this is its transaction without the intrinsic gas.
+struct Gas {
+    uint64 gasLimit;
+    uint64 gasTotalUsed;
+    uint64 gasMemoryUsed;
+    int64 gasRefunded;
+    uint64 gasRemaining;
+}
+
 interface Vm {
     function readFile(string calldata) external view returns (string memory);
     function readFileBinary(string calldata) external view returns (bytes memory);
@@ -16,6 +25,10 @@ interface Vm {
     function parseAddress(string calldata) external pure returns (address);
     function parseJsonBytes32(string calldata, string calldata) external pure returns (bytes32);
     function parseJsonBytes32Array(string calldata, string calldata) external pure returns (bytes32[] memory);
+    function parseJsonKeys(string calldata, string calldata) external pure returns (string[] memory);
+    function parseJsonUint(string calldata, string calldata) external pure returns (uint256);
+    function parseJsonUintArray(string calldata, string calldata) external pure returns (uint256[] memory);
+    function lastCallGas() external view returns (Gas memory);
     function expectRevert(bytes4) external;
     function mockCall(address, bytes calldata, bytes calldata) external;
     function clearMockedCalls() external;

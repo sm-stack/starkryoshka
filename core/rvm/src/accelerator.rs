@@ -3,19 +3,88 @@ extern crate std;
 
 use crate::{
     RvmError,
-    air::{Batch, Relation},
-    layout::Layout,
+    aggregate::Aggregate,
+    air::{self, Air, Arith, Batch, Relation, Row, Terms},
+    layout::{Layout, sel},
     proof::{Result, late},
 };
 use alloc::{boxed::Box, vec::Vec};
 use starkryoshka_field::{Ef, Fp};
 use starkryoshka_whir::{Committed, StageA, StagedSetup, accelerator::Resident};
-use std::sync::{Arc, OnceLock};
+use std::{
+    any::Any,
+    sync::{Arc, OnceLock},
+};
+
+/// A two-tree machine with the columns and lookup terms of [`Layout`].
+///
+/// Selectors and constraints depend on the variant. A backend must take both
+/// from here and must not run one machine as the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Machine {
+    /// The generic machine.
+    Generic(Layout),
+    /// The machine that starts a second transcript.
+    Aggregate(Aggregate),
+}
+
+impl Machine {
+    pub(crate) fn of(air: &impl Air) -> Option<Self> {
+        let air = air as &dyn Any;
+        air.downcast_ref()
+            .copied()
+            .map(Self::Generic)
+            .or_else(|| air.downcast_ref().copied().map(Self::Aggregate))
+    }
+    /// Block sizes, which fix the shape of all tables.
+    #[must_use]
+    pub const fn layout(&self) -> &Layout {
+        match self {
+            Self::Generic(layout) => layout,
+            Self::Aggregate(air) => &air.layout,
+        }
+    }
+    /// [`Air::selectors_at_row`] of the machine.
+    #[must_use]
+    pub fn selectors_at_row(&self, row: usize) -> [Ef; sel::COUNT] {
+        match self {
+            Self::Generic(air) => air.selectors_at_row(row),
+            Self::Aggregate(air) => air.selectors_at_row(row),
+        }
+    }
+    /// [`Air::terms`] of the machine.
+    pub fn terms<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+    ) -> Terms<A::V> {
+        match self {
+            Self::Generic(air) => air.terms(a, row, s, r),
+            Self::Aggregate(air) => air.terms(a, row, s, r),
+        }
+    }
+    /// [`air::evaluate`] of the machine.
+    #[must_use]
+    pub fn evaluate<A: Arith>(
+        &self,
+        a: &mut A,
+        row: &Row<A::V>,
+        s: &[A::V; sel::COUNT],
+        r: &Relation<A::V>,
+    ) -> A::V {
+        match self {
+            Self::Generic(air) => air::evaluate(air, a, row, s, r),
+            Self::Aggregate(air) => air::evaluate(air, a, row, s, r),
+        }
+    }
+}
 
 /// Inputs to a lookup table with an exclusive bus prefix in columns 0..3.
 pub enum Lookup<'a> {
-    /// Generic RVM machine and the challenges known before alpha.
-    Auxiliary(&'a Layout, &'a Relation<Ef>),
+    /// Two-tree machine and the challenges known before alpha.
+    Auxiliary(&'a Machine, &'a Relation<Ef>),
     /// leanVM fixed wiring, active rows, expected cells and first challenges.
     First(&'a [Fp], usize, usize, &'a late::Point),
     /// Dedicated shape, active rows, point and second bus.
@@ -87,9 +156,9 @@ pub(crate) fn generate(
 pub enum Job<'a> {
     /// L1 verifier. Tail order is current, next, offset-three, selectors.
     Outer(&'a [Fp], &'a [[Fp; 4]; 2], Ef),
-    /// Generic two-tree machine. Tail order is main, next, sum, pairs,
-    /// next sum, selectors.
-    Generic(&'a Layout, &'a Relation<Ef>, [&'a [Fp]; 2]),
+    /// Two-tree machine. Tail order is main, next, sum, pairs, next sum,
+    /// selectors.
+    Generic(&'a Machine, &'a Relation<Ef>, [&'a [Fp]; 2]),
     /// Fixed machine. Tail order is main, next, fixed selectors.
     Fixed(&'a [Fp], &'a [Fp; 9], [Ef; 2], Ef, &'a Batch<Ef>),
     /// Dedicated AIR identified by its protocol shape. Tail order is

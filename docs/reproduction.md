@@ -79,9 +79,35 @@ compares every fixture. Set `AGGREGATE_OUTPUT` to a scratch directory to write
 them instead. `python3 -m soundcalc_wrapper.aggregate` in `soundcalc/` prints
 the bound for two children of each profile.
 
+On a GPU, `cuda-prove --route aggregate` starts from the two pinned children
+`aggregate_leanvm.n20` and `aggregate_gkr_keccak.n20`. It verifies them, proves
+n22, n20, n19 and n17, and compares each proof with its fixture. The last one is
+`vmless/aggregate.bin`. It fails if any lookup or row sum fell back to the CPU.
+
+```sh
+make cuda-kernels CUDA_ARCHS=120
+make cuda-prove CUDA_ARCHS=120 CUDA_ROUTE='aggregate --warm' >aggregate.json
+```
+
+Four ignored tests cover the rest. Run them on the device with
+`--features cuda`, one process per test because the device can be installed
+once. The first two also run on the CPU in release, in about 1 GB of memory:
+
+| Test in `prover/prover-cuda` | Compares |
+|---|---|
+| `normalized_children_match_fixtures` | Both children, from the pinned n25 proofs |
+| `aggregate_of_normalized_children_matches_fixture` | The service behind `POST /aggregate` with `vmless/aggregate.bin` |
+| `aggregate_of_a_client_proof_is_warm_after_a_wrap` | Cold and warm aggregates of a fresh client proof, and `wrap` of the same proof |
+| `aggregate_of_two_client_proofs_with_one_cached_key` | Aggregates of an n25 and an n26 client in both orders, with a cache that holds one key |
+
 ## Cold Osaka replay
 
-The [seven-route replay](../core/l1-verifier/fixtures/osaka.json) uses the pinned runtimes.
+The replay uses the pinned runtimes. [osaka.json](../core/l1-verifier/fixtures/osaka.json)
+records it for the seven single chains. **The aggregate row is not in that file.** It
+comes from a separate Anvil replay with the same runtimes and the measuring code
+of [track_osaka.py](../scripts/track_osaka.py). `testGas` below gives the same
+execution gas in Foundry.
+
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
 and calldata. Deployment and registration are excluded.
@@ -95,6 +121,7 @@ and calldata. Deployment and registration are excluded.
 | GKR-Keccak (1/16) | 3 | 4 | 39,264 | 39,460 | 3,925,791 | 4,574,755 |
 | ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
 | SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
+| Aggregate | 4 | 0 | 39,168 | 39,364 | 3,931,173 | 4,578,601 |
 
 Production and Counter are generic machine fixtures. Dedicated routes
 start with a real aggregate, membership proof, Poseidon2 leaf or shrink proof. Indices
@@ -105,8 +132,18 @@ Counter has the smallest margin at 15,355 gas. The largest proof in
 this replay is 39,264 bytes. The largest pinned runtime is 23,204 bytes.
 The wire ceiling from independent outer multiproofs is 39,424 bytes.
 The verifier rejects
-lengths at or above 40,000 bytes. The seven-route replay fails on any
+lengths at or above 40,000 bytes. The replay fails on any
 receipt at or above 4,600,000 gas.
+
+An aggregate consumer also computes the batch hash. `testGas` in
+[Aggregate.t.sol](../contracts/test/Aggregate.t.sol) makes each call a cold
+transaction. There the aggregate chain has index 1, which adds 12 gas.
+
+| Call for two leaves | Execution gas | Receipt gas |
+|---|---:|---:|
+| `AggregatePublic.batchHash` | 245,404 | |
+| `registry.verifyFor` | 3,931,173 | 4,578,613 |
+| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,196,832 | 4,845,624 |
 
 ## Quick start
 

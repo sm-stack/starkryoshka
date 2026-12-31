@@ -5,6 +5,7 @@ use super::*;
 use starkryoshka_rvm::{
     RvmError,
     accelerator::{Accelerator, Rows},
+    aggregate::Aggregate,
     air::Native,
     layout::Layout,
     poly::eq_table,
@@ -189,7 +190,7 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
             &roots.map(|r| r.map(Ef::from_base)),
             alpha,
         ),
-        Job::Generic(l, r, _) => {
+        Job::Generic(m, r, _) => {
             let row = Row {
                 main: std::array::from_fn(main),
                 next: std::array::from_fn(next),
@@ -197,7 +198,7 @@ fn native(job: Job<'_>, x: &[Ef]) -> Ef {
                 pairs: std::array::from_fn(|i| std::array::from_fn(|k| x[87 + 3 * i + k])),
                 sum_next: x[123..126].try_into().unwrap(),
             };
-            air::evaluate(l, &mut Native, &row, x[126..].try_into().unwrap(), r)
+            m.evaluate(&mut Native, &row, x[126..].try_into().unwrap(), r)
         }
         Job::Fixed(_, words, coins, alpha, w) => {
             let row = Row::new(main, next, |_| Ef::ZERO, |_| Ef::ZERO);
@@ -268,7 +269,7 @@ fn check_rows(
         let (handles, job) = {
             use starkryoshka_whir::accelerator::{ACCELERATOR, Table};
             let (tables, log) = match &job {
-                Job::Generic(l, _, t) => (&t[..], if l.row_log == 14 { 28 } else { 26 }),
+                Job::Generic(m, _, t) => (&t[..], if m.layout().row_log == 14 { 28 } else { 26 }),
                 Job::Late(shape, _, t) => (&t[..], if *shape == Vadcop.shape() { 24 } else { 28 }),
                 _ => (&[][..], 0),
             };
@@ -410,14 +411,14 @@ fn generic(backend: Option<&dyn Accelerator>) -> Result<()> {
         program: std::array::from_fn(challenge),
     };
     for row_log in [14, 16] {
-        let layout = Layout {
+        let machine = Machine::Generic(Layout {
             row_log,
             ..Layout::SHRINK_N20
-        };
+        });
         let table = crate::reference::input(COLS << row_log);
         let mut aux = table.clone();
         aux.reverse();
-        let job = Job::Generic(&layout, &r, [&table, &aux]);
+        let job = Job::Generic(&machine, &r, [&table, &aux]);
         let full = Inputs::new(job)?.unwrap();
         let compact = Inputs::prepare(job, true)?.unwrap();
         assert!(full.key == compact.key);
@@ -429,6 +430,158 @@ fn generic(backend: Option<&dyn Accelerator>) -> Result<()> {
     }
     Ok(())
 }
+
+/// The machine that verifies both pinned children, under fresh challenges.
+struct Joined {
+    trace: starkryoshka_rvm::witness::Trace<Aggregate>,
+    relation: air::Relation<Ef>,
+    aux: Vec<Fp>,
+}
+fn joined() -> Result<Joined> {
+    use starkryoshka_rvm::{aggregate, proof::public_words, recursion::ProofReader, witness};
+    let children = crate::stages::pinned_children()?;
+    let (public, machine) = aggregate::aggregate(children.each_ref().map(|c| aggregate::Child {
+        program: c.program,
+        public: c.public,
+        proof: ProofReader::new(&c.proof),
+    }))?;
+    let trace = machine.trace();
+    assert_eq!((trace.layout, trace.program), {
+        let key = Aggregate::KEY;
+        (key.layout, key.program)
+    });
+    let relation = air::Relation::new(
+        &mut Native,
+        &trace.layout,
+        air::lift(trace.program),
+        &public_words(public).map(Ef::from_base),
+        [challenge(31), challenge(32)],
+        challenge(33),
+        |_, x| x.inv(),
+    )
+    .ok_or("relation")?;
+    let aux = witness::auxiliary(&trace, &relation).ok_or("pole")?;
+    // The native AIR accepts every row, the last one with the bus balance.
+    assert!(witness::violations(&trace, &aux, &relation).is_empty());
+    Ok(Joined {
+        trace,
+        relation,
+        aux,
+    })
+}
+
+/// The second transcript of the production aggregate, in the compiled program.
+/// Only `restart` tells this machine from the generic one of the same layout.
+fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
+    let Joined {
+        trace,
+        relation: r,
+        aux,
+    } = joined()?;
+    let air = trace.layout;
+    let [hash_end, turn] = [0, air.restart].map(|block| 3 * (air.layout.hash + block) + 2);
+    assert_eq!((air.restart, hash_end, turn), (201, 2936, 3539));
+    let machine = Machine::Aggregate(air);
+    let job = Job::Generic(&machine, &r, [&trace.main, &aux]);
+    let sim = Simulation::new(job)?;
+    let last = air.layout.hash + air.layout.transcript;
+
+    // Real rows vanish in both evaluators, and lines through two of them agree
+    // outside the trace too. This covers both marked rows, their neighbours and
+    // one pair of every block of 512 rows.
+    let marked = (hash_end - 3..=hash_end + 3).chain(turn - 3..=turn + 3);
+    let blocks = (0..sim.height).step_by(2 * BLOCK);
+    for row in marked.chain(3 * last - 2..3 * last + 2).chain(blocks) {
+        let pair = row & !1;
+        let mut line = sim.at(pair, &[Ef::ONE]);
+        let step = sim.at(pair + 1, &[Ef::ONE]);
+        let step: Vec<_> = step.iter().zip(&line).map(|(&b, &a)| b - a).collect();
+        for t in 0..9 {
+            let want = native(job, &line);
+            assert_eq!(sim.plan.interpret(pair / (2 * BLOCK), &line, true), want);
+            assert!(t > 1 || want == Ef::ZERO, "row {}", pair + t);
+            for (x, &d) in line.iter_mut().zip(&step) {
+                *x += d;
+            }
+        }
+    }
+
+    // Change one opening at a time. The compiled program rejects what the
+    // native AIR rejects. The capacity of the next block is free nowhere: at
+    // the restart it is the one of an empty transcript.
+    let flags = |m: &Machine, row| m.selectors_at_row(row);
+    let line_of = |m: &Machine, row: usize| {
+        let mut line = sim.at(row, &[Ef::ONE]);
+        line[GENERIC_FLAGS..].copy_from_slice(&flags(m, row));
+        line
+    };
+    for row in [hash_end, turn - 3, turn, turn + 3] {
+        let line = line_of(&machine, row);
+        let mut caught = 0;
+        for i in 0..GENERIC_FLAGS {
+            let mut line = line.clone();
+            line[i] += Ef::ONE;
+            let want = native(job, &line);
+            assert_eq!(sim.plan.run(row / (2 * BLOCK), &line), want, "{row} {i}");
+            caught += usize::from(want != Ef::ZERO);
+        }
+        assert!(caught > 0, "row {row}");
+    }
+
+    // The generic machine and one that restarts a block later have the same
+    // tables. Neither accepts this witness, and neither may reuse the program.
+    let moved = Machine::Aggregate(Aggregate {
+        restart: air.restart + 1,
+        ..air
+    });
+    let input = Inputs::prepare(job, true)?.ok_or("rows")?;
+    for (other, rows) in [
+        (Machine::Generic(air.layout), vec![turn]),
+        (moved, vec![turn, turn + 3]),
+    ] {
+        let job = Job::Generic(&other, &r, [&trace.main, &aux]);
+        let theirs = Inputs::prepare(job, true)?.ok_or("rows")?;
+        assert!(theirs.key != input.key);
+        if other == moved {
+            assert_eq!(theirs.key.masks, input.key.masks);
+        }
+        let mut plan = Plan::compile(job, &theirs)?;
+        plan.constants = plan.bind(&theirs.params);
+        for row in [hash_end, turn - 3, turn, turn + 3] {
+            let line = line_of(&other, row);
+            let value = native(job, &line);
+            assert_eq!(value != Ef::ZERO, rows.contains(&row), "{other:?} {row}");
+            assert_eq!(plan.run(row / (2 * BLOCK), &line), value);
+        }
+        // The bytecode of the right machine would miss the moved restart.
+        let line = line_of(&moved, turn + 3);
+        if other == moved {
+            let block = (turn + 3) / (2 * BLOCK);
+            assert_ne!(sim.plan.run(block, &line), plan.run(block, &line));
+        }
+    }
+    drop(sim);
+
+    // The device derives the lookup table from its own copy of the first tree.
+    #[cfg(feature = "cuda")]
+    if let Some(backend) = backend {
+        use starkryoshka_rvm::accelerator::Lookup;
+        use starkryoshka_whir::accelerator::{ACCELERATOR, Table};
+        let device = ACCELERATOR.get().unwrap();
+        let commit =
+            |table| -> Result<_> { Ok(device.commit(Table::Base(table), 26)?.ok_or("base tree")?) };
+        let main = commit(&trace.main)?;
+        let witness = backend.lookup(Lookup::Auxiliary(&machine, &r), &[main.as_ref()])?;
+        let tree = witness.ok_or("aggregate lookup declined")?.commit(26)?;
+        assert_eq!(tree.root(), commit(&aux)?.root());
+    }
+    check(job, backend)
+}
+#[test]
+fn aggregate_restart_matches_the_native_air() -> Result<()> {
+    aggregate_rows(None)
+}
+
 pub(crate) fn outer_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
     let table = crate::reference::input(stage::SIZE);
     check(
@@ -537,6 +690,7 @@ pub(crate) fn device() -> Result<()> {
         .unwrap()
         .as_ref();
     generic(Some(gpu))?;
+    aggregate_rows(Some(gpu))?;
     fixed_rows(Some(gpu))?;
     outer_rows(Some(gpu))?;
     zisk(Some(gpu))?;
@@ -903,7 +1057,8 @@ fn production_bridge_plans() -> Result<()> {
             program: std::array::from_fn(challenge),
             public: challenge(7),
         };
-        let job = Job::Generic(&l, &r, [&[]; 2]);
+        let machine = Machine::Generic(l);
+        let job = Job::Generic(&machine, &r, [&[]; 2]);
         let input = Inputs::prepare(job, true)?.unwrap();
         let mut plan = Plan::compile(job, &input)?;
         plan.constants = plan.bind(&input.params);

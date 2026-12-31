@@ -947,9 +947,11 @@ mod prover {
         // The auxiliary table does not depend on alpha.
         let partial = relation(key, &public, bus, Ef::ZERO)?;
         timer.next("aux");
-        let layout = (l as &dyn core::any::Any).downcast_ref::<crate::layout::Layout>();
+        let machine = accelerator::Machine::of(l);
         let (aux, source, aux_first) = accelerator::generate(
-            layout.map(|l| accelerator::Lookup::Auxiliary(l, &partial)),
+            machine
+                .as_ref()
+                .map(|m| accelerator::Lookup::Auxiliary(m, &partial)),
             &[staged.resident()],
             || auxiliary(trace, &partial).ok_or(RvmError::Relation),
         )?;
@@ -964,9 +966,9 @@ mod prover {
 
         timer.next("zc");
         let device = accelerator::start(1 << row_log, |a| {
-            if let Some(layout) = layout {
+            if let Some(machine) = &machine {
                 a.committed(
-                    Job::Generic(layout, &relation, [&trace.main, &aux]),
+                    Job::Generic(machine, &relation, [&trace.main, &aux]),
                     &committed.residents(),
                 )
             } else {
