@@ -19,7 +19,7 @@ pub use index::BlueprintKey;
 mod sum;
 mod wire;
 use core::array::from_fn;
-use sum::{Gate, equal, public_sum};
+use sum::{equal, public_sum};
 
 const DOMAIN: u64 = 0x4c45_414e_0000_0008;
 
@@ -382,54 +382,48 @@ fn selector(i: usize) -> usize {
 }
 
 impl Factors {
-    fn incidence<A: Gate>(&self, v: &[E; GROUPS]) -> E {
+    fn incidence(&self, v: &[E; GROUPS]) -> E {
         // Keep both one-hot groups linear through the address sumcheck.
         // Multiply their MLEs here, adding one degree to the incidence gate.
         let mut flags = [E::ZERO; 7];
         if self.layout.factored() {
             for (i, &k) in self.coeff.iter().enumerate() {
-                let term = A::selected(v[13 + i / 4], || A::selected(v[16 + i % 4], || k));
-                flags[selector(i)] = A::add(flags[selector(i)], term);
+                flags[selector(i)] += v[13 + i / 4] * (v[16 + i % 4] * k);
             }
         } else {
             flags.copy_from_slice(&v[13..20]);
         }
-        let m = A::mul;
-        let a = A::add;
-        let alpha = m(m(v[0], v[1]), v[2]);
-        let slot = m(m(v[3], v[4]), v[5]);
-        let src = || m(v[6], v[7]);
-        let word = a(flags[0], A::selected(flags[1], src));
-        let patch = a(
-            A::selected(flags[2], || m(src(), m(v[8], v[9]))),
-            A::selected(flags[3], || m(v[7], v[9])),
-        );
-        let pair = A::selected(flags[6], || m(v[21], v[22]));
-        let literal = A::selected(flags[4], || m(v[9], v[20]));
-        let value = a(a(word, patch), a(pair, literal));
-        let output = A::selected(flags[5], || m(m(v[10], v[11]), v[12]));
-        m(slot, a(m(alpha, value), output))
+        let alpha = v[0] * v[1] * v[2];
+        let slot = v[3] * v[4] * v[5];
+        let src = || v[6] * v[7];
+        let word = flags[0] + flags[1] * src();
+        let patch = flags[2] * (src() * (v[8] * v[9])) + flags[3] * (v[7] * v[9]);
+        let pair = flags[6] * (v[21] * v[22]);
+        let literal = flags[4] * (v[9] * v[20]);
+        let value = word + patch + (pair + literal);
+        let output = flags[5] * (v[10] * v[11] * v[12]);
+        slot * (alpha * value + output)
     }
-    fn products<A: Gate>(&self, row: &[E; COLS]) -> [E; GROUPS] {
+    fn products(&self, row: &[E; COLS]) -> [E; GROUPS] {
         from_fn(|i| {
             if i < 13 {
                 let (start, end) = self.layout.ranges()[i];
-                row[start + 1..end].iter().copied().fold(row[start], A::mul)
+                row[start + 1..end]
+                    .iter()
+                    .copied()
+                    .fold(row[start], |a, b| a * b)
             } else if i == 21 {
-                A::mul(row[self.layout.dst - 2], row[self.layout.dst - 1])
+                row[self.layout.dst - 2] * row[self.layout.dst - 1]
             } else if i == 22 {
-                A::mul(row[self.layout.kind - 2], row[self.layout.kind - 1])
+                row[self.layout.kind - 2] * row[self.layout.kind - 1]
             } else {
                 row[AFFINE + i - 13]
             }
         })
     }
-    fn combine<A: Gate>(&self, row: &[E; COLS], scales: &[E; GROUPS]) -> E {
-        let p = self.products::<A>(row);
-        A::mul(
-            row[COLS - 1],
-            (0..GROUPS).fold(E::ZERO, |a, i| A::add(a, A::mul(scales[i], p[i]))),
-        )
+    fn combine(&self, row: &[E; COLS], scales: &[E; GROUPS]) -> E {
+        let p = self.products(row);
+        row[COLS - 1] * (0..GROUPS).fold(E::ZERO, |a, i| a + scales[i] * p[i])
     }
 
     #[allow(
@@ -502,62 +496,50 @@ impl Factors {
         #[cfg(not(feature = "prover"))]
         let _ = words;
         #[cfg(feature = "prover")]
-        use {crate::prover::kernels, rayon::prelude::*, sum::Fast};
+        use {crate::prover::kernels, starkryoshka_prover_isa::Wide};
         #[cfg(feature = "prover")]
         let (mut r, claim, rows) = self.incidence_prefix::<INC>(game, words, claim)?;
         #[cfg(not(feature = "prover"))]
         let (mut r, rows) = (Vec::new(), Vec::new());
-        #[cfg(feature = "prover")]
-        let evaluate = |row: &[E; GROUPS]| self.incidence::<Fast>(row);
-        #[cfg(not(feature = "prover"))]
-        let evaluate = |row: &[E; GROUPS]| self.incidence::<sum::Native>(row);
-        let (suffix, end, row) =
-            public_sum::<GROUPS, INC>(game, n - r.len(), claim, rows, evaluate)?;
+        let (suffix, end, row) = public_sum::<GROUPS, INC>(
+            game,
+            n - r.len(),
+            claim,
+            rows,
+            #[cfg(feature = "prover")]
+            |a, b| self.incidence_terms(a, b),
+        )?;
         r.extend(suffix);
         let v = game.send_public(row)?;
-        equal(end, self.incidence::<sum::Native>(&v))?;
+        equal(end, self.incidence(&v))?;
         let scales = powers::<GROUPS>(sample(&mut game.sponge));
         let claim = dot(&scales, &v);
         #[cfg(feature = "prover")]
-        let (mut p, claim, rows) = self.prefix::<ADDR>(game, words, &r, &scales, claim)?;
+        let (mut p, claim) = self.address::<ADDR>(game, words, &r, &scales, claim)?;
         #[cfg(not(feature = "prover"))]
-        let (mut p, rows) = (Vec::new(), Vec::new());
-        #[cfg(feature = "prover")]
-        let evaluate = |row: &[E; COLS]| self.combine::<Fast>(row, &scales);
-        #[cfg(not(feature = "prover"))]
-        let evaluate = |row: &[E; COLS]| self.combine::<sum::Native>(row, &scales);
-        let (suffix, end, _) = public_sum::<COLS, ADDR>(game, n - p.len(), claim, rows, evaluate)?;
+        let mut p = Vec::new();
+        // The recorded and ideal transcripts have no table to fold.
+        let (suffix, end, _) = public_sum::<1, ADDR>(
+            game,
+            n - p.len(),
+            claim,
+            Vec::new(),
+            #[cfg(feature = "prover")]
+            |_, _| [Wide::default(); ADDR],
+        )?;
         p.extend(suffix);
         #[cfg(feature = "prover")]
         let bits = if words.is_empty() {
             [E::ZERO; 64]
         } else {
-            words
-                .par_iter()
-                .zip(kernels::kernel(&p))
-                .fold(
-                    || [E::ZERO; 64],
-                    |mut acc, (&word, e)| {
-                        let mut x = word;
-                        while x != 0 {
-                            let i = x.trailing_zeros() as usize;
-                            acc[i] = kernels::xor(acc[i], e);
-                            x &= x - 1;
-                        }
-                        acc
-                    },
-                )
-                .reduce(
-                    || [E::ZERO; 64],
-                    |a, b| from_fn(|i| kernels::xor(a[i], b[i])),
-                )
+            kernels::slices(words, |&word| word, &kernels::kernel(&p))
         };
         #[cfg(not(feature = "prover"))]
         let bits = [E::ZERO; 64];
         let bits = game.send_public(bits)?;
         equal(
             end,
-            self.combine::<sum::Native>(&self.terminal(&bits, eq_eval(&r, &p)?), &scales),
+            self.combine(&self.terminal(&bits, eq_eval(&r, &p)?), &scales),
         )?;
         let coins = from_fn(|_| sample(&mut game.sponge));
         let (target, weight) =
@@ -573,12 +555,14 @@ impl Factors {
         };
         #[cfg(not(feature = "prover"))]
         let (mut point, rows) = (Vec::new(), Vec::new());
-        #[cfg(feature = "prover")]
-        let product = kernels::mul;
-        #[cfg(not(feature = "prover"))]
-        let product = sum::Native::mul;
-        let (suffix, end, row) =
-            public_sum::<2, 2>(game, n - point.len(), target, rows, |v| product(v[0], v[1]))?;
+        let (suffix, end, row) = public_sum::<2, 2>(
+            game,
+            n - point.len(),
+            target,
+            rows,
+            #[cfg(feature = "prover")]
+            sum::product,
+        )?;
         point.extend(suffix);
         let [value] = game.send_public([row[0]])?;
         equal(end, value * weight(&point)?)?;

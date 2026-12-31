@@ -2,13 +2,15 @@
 pub(super) mod kernels;
 use super::{GkrKeccakMembership, RC, Secret, Statement, batch_log, linear, round};
 use alloc::{vec, vec::Vec};
+use rayon::prelude::*;
 
 /// Unpadded permutation state in x + 5y order.
 pub type State = [u64; 25];
 
 /// A power-of-two batch with 4 to 65,536 independent instances.
 pub struct KeccakBatch {
-    pub(crate) states: Vec<Vec<State>>,
+    pub(crate) inputs: Vec<State>,
+    outputs: Vec<State>,
     pub(crate) intermediates: Vec<Vec<State>>,
     pub(crate) table: Vec<[u64; 32]>,
 }
@@ -21,16 +23,23 @@ impl KeccakBatch {
         {
             return None;
         }
-        let mut states = vec![inputs];
+        let mut outputs = inputs.clone();
         let mut intermediates = Vec::with_capacity(24);
-        for (r, rc) in RC.into_iter().enumerate() {
-            let b: Vec<_> = states[r].iter().map(linear).collect();
-            states.push(b.iter().map(|v| round(v, rc)).collect());
+        for rc in RC {
+            let b: Vec<_> = outputs
+                .par_iter_mut()
+                .with_min_len(512)
+                .map(|state| {
+                    let b = linear(state);
+                    *state = round(&b, rc);
+                    b
+                })
+                .collect();
             intermediates.push(b);
         }
-        let table = states[0]
+        let table = inputs
             .iter()
-            .zip(&states[24])
+            .zip(&outputs)
             .map(|(a, d)| {
                 let mut row = [0; 32];
                 row[..25].copy_from_slice(a);
@@ -39,7 +48,8 @@ impl KeccakBatch {
             })
             .collect();
         Some(Self {
-            states,
+            inputs,
+            outputs,
             intermediates,
             table,
         })
@@ -47,7 +57,7 @@ impl KeccakBatch {
     /// Final permutation outputs in input order.
     #[must_use]
     pub fn outputs(&self) -> &[State] {
-        &self.states[24]
+        &self.outputs
     }
     /// Construct the private table only for a matching statement.
     #[must_use]
@@ -117,19 +127,52 @@ impl Channel for Writer<'_> {
     fn intermediate(&self, r: usize) -> &[[u64; 25]] {
         &self.batch.intermediates[r]
     }
-    fn state(&self, r: usize) -> &[[u64; 25]] {
-        &self.batch.states[r]
+    fn inputs(&self) -> &[[u64; 25]] {
+        &self.batch.inputs
+    }
+    fn outputs(&self) -> &[[u64; 25]] {
+        &self.batch.outputs
     }
 }
+// Fill chunks in parallel from their own positions in the stream. The
+// values are those of consecutive next_u64 calls over the whole range,
+// including chunks that the closure fills without drawing.
+fn random_chunks(
+    rng: &mut ChaCha12Rng,
+    out: &mut [u64],
+    size: usize,
+    fill: impl Fn(usize, &mut [u64], &mut dyn FnMut(&mut [u64])) + Sync,
+) {
+    let start = rng.get_word_pos();
+    let at = |i: usize| start + 2 * i as u128;
+    let shared = &*rng;
+    out.par_chunks_mut(size).enumerate().for_each(|(i, chunk)| {
+        fill(i, chunk, &mut |out| {
+            let mut rng = shared.clone();
+            rng.set_word_pos(at(i * size));
+            for v in out {
+                *v = rng.next_u64();
+            }
+        });
+    });
+    rng.set_word_pos(at(out.len()));
+}
+
 // Full Theorem 1 layout. Use a fresh stream for each proof.
 pub(crate) fn masked(mut data: Vec<u64>, rng: &mut ChaCha12Rng) -> Vec<u64> {
     data.resize(data.len().max(1 << 14), 0);
 
-    let mut out: Vec<_> = (0..4 * data.len()).map(|_| rng.next_u64()).collect();
+    let mut out = vec![0; 4 * data.len()];
     let half = data.len() / 32;
-    for (g, src) in data.chunks_exact(half).enumerate() {
-        out[(4 * g + 1) * half..][..half].copy_from_slice(src);
-    }
+    let size = half.min(1 << 12);
+    random_chunks(rng, &mut out, size, |i, chunk, random| {
+        let (block, offset) = (i * size / half, i * size % half);
+        if block % 4 == 1 {
+            chunk.copy_from_slice(&data[block / 4 * half + offset..][..size]);
+        } else {
+            random(chunk);
+        }
+    });
     out
 }
 
@@ -173,14 +216,26 @@ pub(crate) fn prepare<H: HashSuite>(
     let half = crate::half_share(len.ilog2() as usize);
     let size = len / if half { 8 } else { 2 };
     let width = if stride >= 256 { 30 } else { width };
-    let mut packed: Vec<_> = (0..len).map(|_| rng.next_u64()).collect();
-    for (j, row) in batch.table.iter().enumerate() {
-        for l in 0..width {
-            packed[l * stride + j] = row[l];
+    let mut packed = vec![0; len];
+    random_chunks(&mut rng, &mut packed, stride, |l, lane, random| {
+        if l >= width || batch.table.len() < stride {
+            random(lane);
         }
-    }
-    let mut data: Vec<E> = (0..2 * size)
-        .map(|_| E::new(rng.next_u64(), rng.next_u64(), rng.next_u64()))
+        if l < width {
+            for (v, row) in lane.iter_mut().zip(&batch.table) {
+                *v = row[l];
+            }
+        }
+    });
+    let mut limbs = vec![0; 6 * size];
+    random_chunks(&mut rng, &mut limbs, 3 << 10, |_, chunk, random| {
+        random(chunk);
+    });
+    let mut data: Vec<E> = limbs
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&[a, b, c]| E::new(a, b, c))
         .collect();
     for [a, b, c] in products {
         data[c] = data[a] * data[b];
@@ -188,7 +243,8 @@ pub(crate) fn prepare<H: HashSuite>(
     // Fill the physical order directly. Parity selects M or Z in
     // each limb block and selects an instance bit in witness blocks.
     let mut words = vec![0; len * if half { 2 } else { 4 }];
-    for (q, block) in words.chunks_exact_mut(2 * size).enumerate() {
+    let blocks = words.par_chunks_exact_mut(2 * size).enumerate();
+    blocks.for_each(|(q, block)| {
         match crate::binding::block_index(half, q) {
             i @ 0..4 => block.copy_from_slice(&packed[2 * size * i..][..2 * size]),
             i @ 4..7 => {
@@ -198,7 +254,7 @@ pub(crate) fn prepare<H: HashSuite>(
             }
             _ => {} // Unused eighth block has zero selector weight.
         }
-    }
+    });
     if let Some(n) = domain {
         // Insert extra row bits just below the quadrant selectors.
         let old = words.len() / 32;
@@ -223,6 +279,63 @@ pub(crate) fn prepare<H: HashSuite>(
         packed,
     };
     Ok((c, writer))
+}
+
+#[test]
+fn parallel_layout_matches_sequential_stream() {
+    let seed = [29; 32];
+    for (skip, len) in [(0, 1 << 14), (3, 1 << 15)] {
+        let data: Vec<u64> = (0..len).collect();
+        let mut rngs = [0; 2].map(|_| ChaCha12Rng::from_seed(seed));
+        for rng in &mut rngs {
+            for _ in 0..skip {
+                rng.next_u64();
+            }
+        }
+        let [parallel, sequential] = &mut rngs;
+        let mut expected: Vec<_> = (0..4 * len).map(|_| sequential.next_u64()).collect();
+        let half = data.len() / 32;
+        for (g, src) in data.chunks_exact(half).enumerate() {
+            expected[(4 * g + 1) * half..][..half].copy_from_slice(src);
+        }
+        assert_eq!(masked(data, parallel), expected);
+        assert_eq!(parallel.next_u64(), sequential.next_u64());
+    }
+}
+
+// Lanes that the batch fills completely never draw their words. All later
+// words must still come from their own positions in the stream.
+#[test]
+fn prepare_matches_sequential_stream() -> Result<(), PcsError> {
+    let seed = [31; 32];
+    // Batches of 4 are shorter than a lane, those of 64 and 256 fill it. The
+    // last also narrows the table to 30 columns.
+    for (count, width) in [(4, 32), (64, 30), (64, 32), (256, 32)] {
+        let inputs = (0..count).map(|i| [i + 1; 25]).collect();
+        let batch = KeccakBatch::trace(inputs).ok_or(PcsError::CommittedSize)?;
+        let (_, writer) = prepare::<starkryoshka_leanpcs::Poseidon2Rate4>(
+            &batch,
+            seed,
+            || {},
+            width,
+            vec![],
+            None,
+        )?;
+
+        let mut rng = ChaCha12Rng::from_seed(seed);
+        let stride = batch.table.len().max(64);
+        let mut packed: Vec<_> = (0..writer.packed.len()).map(|_| rng.next_u64()).collect();
+        for (j, row) in batch.table.iter().enumerate() {
+            for l in 0..if stride >= 256 { 30 } else { width } {
+                packed[l * stride + j] = row[l];
+            }
+        }
+        assert_eq!(writer.packed, packed, "batch {count}, width {width}");
+        for x in &writer.data {
+            assert_eq!(x.limbs(), [0; 3].map(|_| rng.next_u64()));
+        }
+    }
+    Ok(())
 }
 
 fn construct<H: HashSuite>(
@@ -319,7 +432,8 @@ pub(crate) fn weight_levels(weights: Vec<E>, r: &[E]) -> Vec<Vec<E>> {
             levels[i]
                 .as_chunks::<2>()
                 .0
-                .iter()
+                .par_iter()
+                .with_min_len(1024)
                 .map(|&[a, b]| kernels::xor(a, kernels::mul(x, kernels::xor(a, b))))
                 .collect(),
         );

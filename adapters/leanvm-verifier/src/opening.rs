@@ -1,11 +1,8 @@
 //! Independent opening of the two remaining claims on the guest bytecode.
 //! The first six folds select the high six (lane) bits. All other
 //! coefficients are LSB first in the additive novel basis.
-#[cfg(test)]
-use crate::sponge::{hash_pair, leaves};
 use crate::{
     BytecodeClaim, E, K, VerifierError, derive_config,
-    field::{base_mul, extension_product},
     hash::{Digest, keccak_hash},
     multilinear::eq_eval,
     require,
@@ -13,8 +10,14 @@ use crate::{
     transcript::Transcript,
     whir::{Subspace, WhirConfig, verify_config},
 };
+#[cfg(test)]
+use crate::{
+    field::{base_mul, extension_product},
+    sponge::{hash_pair, leaves},
+};
 use alloc::{boxed::Box, vec, vec::Vec};
 use rayon::prelude::*;
+use starkryoshka_prover_isa::Wide;
 use starkryoshka_transcript::poseidon2::encode;
 
 pub const QUERIES: [usize; 4] = [66, 38, 26, 21];
@@ -76,18 +79,10 @@ impl Value {
         Self(core::array::from_fn(|i| self.0[i] ^ other.0[i]))
     }
     fn scale(self, k: u64) -> Self {
-        Self(
-            starkryoshka_prover_isa::products(self.0, [k; 3])
-                .map_or_else(|| self.0.map(|v| base_mul(v, k)), |p| p.map(crate::field::reduce)),
-        )
+        Self(Wide::scaled(self.0, k).reduce())
     }
     fn product(self, other: Self) -> Self {
-        let extend = |[a, b, c]: [u64; 3]| [a, b, c, a ^ b, a ^ c, b ^ c];
-        if let Some(products) = starkryoshka_prover_isa::products(extend(self.0), extend(other.0)) {
-            Self(crate::field::combine_products(products))
-        } else {
-            Self(extension_product(self.0, other.0))
-        }
+        Self(Wide::product(self.0, other.0).reduce())
     }
 }
 
@@ -125,7 +120,7 @@ pub const TILE_ROWS: usize = 1 << TILE_BITS;
 /// Encode whole consecutive cosets, beginning at the given coset number.
 /// Rows are interleaved and every lane is active, including leanPCS partner lanes.
 pub fn encode_rows(values: &mut [u64], width: usize, mu: usize, coset: usize) {
-    let finish = encode_high(values, width, mu, coset);
+    let finish = encode_high(values, width, mu, coset, &|_| true);
     values
         .par_chunks_exact_mut(width << mu.min(TILE_BITS))
         .enumerate()
@@ -134,11 +129,13 @@ pub fn encode_rows(values: &mut [u64], width: usize, mu: usize, coset: usize) {
 
 // The high layers mix tiles. Once complete, each low transform is
 // independent and can run immediately before its consumer on the same core.
+// A block without included tiles feeds none of them and stays unfinished.
 fn encode_high(
     values: &mut [u64],
     width: usize,
     mu: usize,
     coset: usize,
+    include: &(dyn Fn(core::ops::Range<usize>) -> bool + Sync),
 ) -> impl Fn(usize, &mut [u64]) + Sync + Send + use<> {
     let depth = (values.len() / width).trailing_zeros() as usize;
     let subspace = Subspace::new(mu);
@@ -173,6 +170,10 @@ fn encode_high(
         values
             .par_chunks_exact_mut(width << (bit + 1))
             .enumerate()
+            .filter(|&(i, _)| {
+                let tiles = 1 << (bit + 1 - low);
+                include(i * tiles..(i + 1) * tiles)
+            })
             .for_each(|(i, block)| apply(bit, i, block));
     }
     move |tile, values| {
@@ -192,7 +193,7 @@ pub fn base_tiles(
     coset: usize,
     include: impl Fn(usize) -> bool + Sync + Send,
 ) -> impl ParallelIterator<Item = (usize, &[u64])> {
-    let finish = encode_high(values, WIDTH, mu, coset);
+    let finish = encode_high(values, WIDTH, mu, coset, &|mut tiles| tiles.any(&include));
     values
         .par_chunks_exact_mut(WIDTH * TILE_ROWS)
         .enumerate()
@@ -349,7 +350,7 @@ impl<S: Duplex> Merkle<S> {
     /// Encode a complete base oracle and hash the final tiles before eviction.
     pub fn encode_base(table: &mut [u64], mu: usize) -> Self {
         let len = table.len() / WIDTH;
-        let finish = encode_high(table, WIDTH, mu, 0);
+        let finish = encode_high(table, WIDTH, mu, 0, &|_| true);
         let mut hashes = vec![S::leaf(&[]); 2 * len];
         let rows = 1 << mu.min(TILE_BITS);
         table
@@ -365,12 +366,12 @@ impl<S: Duplex> Merkle<S> {
     }
 
     fn hash_rows(rows: &[u64], width: usize, leaves: &mut [S::Root]) {
-        for (out, input) in leaves
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(rows.chunks_exact(4 * width))
-        {
+        let (wide, rest) = leaves.as_chunks_mut::<8>();
+        for (out, input) in wide.iter_mut().zip(rows.chunks_exact(8 * width)) {
+            *out = S::leaves_x8(input, width);
+        }
+        let tail = &rows[8 * width * wide.len()..];
+        for (out, input) in rest.as_chunks_mut::<4>().0.iter_mut().zip(tail.chunks_exact(4 * width)) {
             *out = S::leaves(input, width);
         }
     }
@@ -390,22 +391,30 @@ impl<S: Duplex> Merkle<S> {
         Self { hashes }
     }
     pub fn parents(hashes: &mut [S::Root]) {
+        fn level<S: Duplex>(parents: &mut [S::Root], children: &[S::Root]) {
+            for (dst, input) in parents
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(children.as_chunks::<16>().0)
+            {
+                *dst = S::pairs_x8(input);
+            }
+        }
         let mut n = hashes.len() / 4;
-        while n >= 4 {
+        while n >= 8 {
             let (parents, children) = hashes.split_at_mut(2 * n);
-            let out = parents[n..].as_chunks_mut::<4>().0;
             if n < TILE_ROWS {
-                for (dst, input) in out.iter_mut().zip(children.as_chunks::<8>().0) {
-                    *dst = S::pairs(input);
-                }
+                level::<S>(&mut parents[n..], children);
             } else {
-                out.par_iter_mut()
-                    .zip(children.par_chunks_exact(8))
-                    .for_each(|(dst, input)| *dst = S::pairs(input));
+                parents[n..]
+                    .par_chunks_mut(TILE_ROWS / 4)
+                    .zip(children.par_chunks(TILE_ROWS / 2))
+                    .for_each(|(dst, input)| level::<S>(dst, input));
             }
             n /= 2;
         }
-        for i in (1..(hashes.len() / 2).min(4)).rev() {
+        for i in (1..(hashes.len() / 2).min(8)).rev() {
             hashes[i] = S::pair(hashes[2 * i], hashes[2 * i + 1]);
         }
     }
@@ -527,10 +536,11 @@ impl<S: Duplex> Writer<S> {
         let gamma = if let Some(other) = other {
             let public = [contract(other, &terms[0].2), contract(other, &terms[1].2)];
             let evaluate = |col: &[Value], lane: &[Value]| {
-                col.iter()
-                    .zip(lane)
-                    .fold(Value::default(), |a, (&v, &w)| a.xor(v.product(w)))
-                    .scalar()
+                let mut sum = Wide::default();
+                for (v, w) in col.iter().zip(lane) {
+                    sum ^= Wide::product(v.0, w.0);
+                }
+                Value(sum.reduce()).scalar()
             };
             self.scalar(evaluate(&terms[1].0, &terms[1].1));
             self.scalar(evaluate(&public[0], &terms[0].1));
@@ -565,22 +575,23 @@ impl<S: Duplex> Writer<S> {
         Ok((0..rows)
             .into_par_iter()
             .map(|i| {
-                let v = coeffs.iter().enumerate().fold(Value::default(), |sum, (j, &c)| {
-                    let word = words[j * rows + i];
-                    if word == 0 { sum } else { sum.xor(c.scale(word)) }
-                });
-                let v = if let Some(other) = other {
-                    scaled.iter().enumerate().fold(v, |sum, (j, &c)| {
-                        let word = other[j * rows + i];
-                        if word == 0 { sum } else { sum.xor(c.scale(word)) }
-                    })
-                } else {
-                    v
+                let mut v = Wide::default();
+                let mut add = |coeffs: &[Value], words: &[u64]| {
+                    for (c, col) in coeffs.iter().zip(words.chunks_exact(rows)) {
+                        if col[i] != 0 {
+                            v ^= Wide::scaled(c.0, col[i]);
+                        }
+                    }
                 };
-                let w = terms
-                    .iter()
-                    .fold(Value::default(), |sum, (_, lane, row)| sum.xor(lane[0].product(row[i])));
-                (v, w)
+                add(&coeffs, words);
+                if let Some(other) = other {
+                    add(&scaled, other);
+                }
+                let mut w = Wide::default();
+                for (_, lane, row) in &terms {
+                    w ^= Wide::product(lane[0].0, row[i].0);
+                }
+                (Value(v.reduce()), Value(w.reduce()))
             })
             .unzip())
     }
@@ -590,12 +601,13 @@ fn contract(words: &[u64], weights: &[Value]) -> Vec<Value> {
     words
         .par_chunks_exact(weights.len())
         .map(|col| {
-            col.iter().zip(weights).fold(
-                Value::default(),
-                |a, (&v, &w)| {
-                    if v == 0 { a } else { a.xor(w.scale(v)) }
-                },
-            )
+            let mut sum = Wide::default();
+            for (&v, w) in col.iter().zip(weights) {
+                if v != 0 {
+                    sum ^= Wide::scaled(w.0, v);
+                }
+            }
+            Value(sum.reduce())
         })
         .collect()
 }
@@ -618,7 +630,12 @@ fn messages(table: &[Value], weights: &[Value]) -> [Value; 2] {
         .par_iter()
         .zip(weights.as_chunks::<2>().0)
         .with_min_len(1024)
-        .map(|(&[a, b], &[c, d])| [a.product(c), a.xor(b).product(c.xor(d))])
+        .fold(<[Wide; 2]>::default, |mut sums, (&[a, b], &[c, d])| {
+            sums[0] ^= Wide::product(a.0, c.0);
+            sums[1] ^= Wide::product(a.xor(b).0, c.xor(d).0);
+            sums
+        })
+        .map(|sums| sums.map(|v| Value(v.reduce())))
         .reduce(Default::default, add_messages)
 }
 
@@ -905,14 +922,14 @@ fn generate_guest_opening() -> Result<(), VerifierError> {
 fn packed_guest_kernels_match_scalar() {
     use crate::sponge::hash_leaf;
     for width in [48, 64] {
-        let rows: Vec<_> = (0..4 * width)
+        let rows: Vec<_> = (0..8 * width)
             .map(|i| (i as u64).wrapping_mul(0x91b4_fd31_5fac_0913))
             .collect();
         let hashes = leaves(&rows, width);
         for (row, digest) in rows.chunks_exact(width).zip(hashes) {
             assert_eq!(digest, hash_leaf(&row.iter().copied().map(K).collect::<Vec<_>>()));
         }
-        let mut block = rows;
+        let mut block = rows[..4 * width].to_vec();
         if width == 64 {
             for row in block.chunks_exact_mut(width) {
                 row[..4].fill(0);
@@ -940,9 +957,6 @@ fn binary_products_match_portable_kernels() {
     for (offset, &k) in edge.iter().enumerate() {
         let mut rhs = edge;
         rhs.rotate_left(offset);
-        if let Some(products) = starkryoshka_prover_isa::products(edge, rhs) {
-            assert_eq!(products, core::array::from_fn(|i| crate::field::clmul(edge[i], rhs[i])));
-        }
         let left = [edge[0], edge[2], edge[4]];
         let right = [rhs[1], rhs[2], rhs[3]];
         assert_eq!(Value(left).product(Value(right)).0, extension_product(left, right));

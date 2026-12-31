@@ -303,6 +303,50 @@ impl Poseidon2 {
             *row = lane.map(Fp::from_u64);
         }
     }
+    /// Eight independent permutations, returning only the four lanes from
+    /// `FIRST` on. Compressions and sponge steps never need the others.
+    #[cfg(feature = "prover")]
+    #[inline]
+    #[must_use]
+    pub fn permute_x8<const FIRST: usize>(input: &[[Fp; 8]; 16]) -> [[Fp; 8]; 4] {
+        const { assert!(FIRST <= 12, "four lanes must follow FIRST") };
+        #[cfg(feature = "metrics")]
+        PERMUTATIONS.set(PERMUTATIONS.get().wrapping_add(8));
+        #[cfg(target_arch = "aarch64")]
+        {
+            static KEYS: starkryoshka_prover_isa::Keys = {
+                let mut keys = [0; SBOXES];
+                let mut i = 0;
+                while i < SBOXES {
+                    keys[i] = KEYS_16[i].as_u64();
+                    i += 1;
+                }
+                starkryoshka_prover_isa::Keys::new(&keys)
+            };
+            let input = input.map(|row| row.map(Fp::as_u64));
+            starkryoshka_prover_isa::permute8::<FIRST>(&input, &KEYS)
+                .map(|row| row.map(Fp::from_u64))
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut out = [[Fp::ZERO; 8]; 4];
+            for half in [0, 4] {
+                let mut s: [[Fp; 4]; 16] =
+                    core::array::from_fn(|i| core::array::from_fn(|l| input[i][half + l]));
+                if starkryoshka_field::packed::ENABLED {
+                    packed::permute::<true>(&mut s);
+                } else {
+                    let mut lanes = s.map(|row| row.map(Fp::as_u64));
+                    permute_lazy(&mut lanes);
+                    s = lanes.map(|row| row.map(Fp::from_u64));
+                }
+                for (row, x) in out.iter_mut().zip(&s[FIRST..]) {
+                    row[half..half + 4].copy_from_slice(x);
+                }
+            }
+            out
+        }
+    }
     /// Application permutation with eight rate lanes.
     pub fn permute12(s: &mut [Fp; 12]) {
         rounds(s, &KEYS_12, &DIAG_12, seventh);
@@ -725,6 +769,22 @@ mod tests {
                 let mut scalar = x4.map(|row| row.map(Fp::as_u64));
                 rounds_lazy(&mut scalar);
                 assert_eq!(work, scalar.map(|row| row.map(Fp::from_u64)));
+            }
+            #[cfg(feature = "prover")]
+            {
+                let x8: [[Fp; 8]; 16] =
+                    core::array::from_fn(|i| core::array::from_fn(|l| x4[(i + l / 4) % 16][l % 4]));
+                let (head, tail) = (
+                    Poseidon2::permute_x8::<0>(&x8),
+                    Poseidon2::permute_x8::<12>(&x8),
+                );
+                for l in 0..8 {
+                    let mut state = x8.map(|row| row[l]);
+                    rounds(&mut state, &KEYS_16, &DIAG_16, seventh);
+                    for i in 0..4 {
+                        assert_eq!((head[i][l], tail[i][l]), (state[i], state[12 + i]));
+                    }
+                }
             }
             let mut lanes = x4;
             Poseidon2::permute_x4(&mut lanes);

@@ -139,19 +139,33 @@ fn transpose(
     alpha: E,
     packed_pins: Option<E>,
 ) -> (Vec<Weights>, E) {
-    let mut rows = vec![Weights::empty(); bp.batch_size()];
-    let mut power = E::ONE;
+    // Only the prover of an indexed program packs its pins. Its challenges
+    // are never recorded.
+    #[cfg(feature = "prover")]
+    let packed = packed_pins.map(|_| packed::bitness(bp.batch_size(), bp.width(), alpha));
+    #[cfg(not(feature = "prover"))]
+    let packed = None::<(Vec<Weights>, E)>;
+    let bitness = packed.is_none();
+    let (mut rows, mut power) =
+        packed.unwrap_or_else(|| (vec![Weights::empty(); bp.batch_size()], E::ONE));
     let mut next = || {
         let p = power;
+        #[cfg(feature = "prover")]
+        if !bitness {
+            power = crate::prover::kernels::mul(power, alpha);
+            return p;
+        }
         power *= alpha;
         p
     };
     // Bitness on every cell, including otherwise unused columns.
-    for row in &mut rows {
-        for l in 0..bp.width() {
-            let k = next();
-            row.ordinary[l] += k;
-            row.ordinary[32 + l] += k;
+    if bitness {
+        for row in &mut rows {
+            for l in 0..bp.width() {
+                let k = next();
+                row.ordinary[l] += k;
+                row.ordinary[32 + l] += k;
+            }
         }
     }
     let mut target = E::ZERO;
@@ -368,12 +382,8 @@ fn wire_sum<C: Channel, S: Duplex>(
     #[cfg(not(feature = "prover"))]
     let _ = (weights, z);
     #[cfg(feature = "prover")]
-    let mut packed = (!game.io.table().is_empty()).then(|| packed::Wiring {
-        table: game.io.table().to_vec(),
-        weights,
-        z,
-        linear: packed::contract(game.io.table(), weights),
-    });
+    let mut packed =
+        (!game.io.table().is_empty()).then(|| packed::Wiring::new(game.io.table(), weights, z));
     game.sumcheck_rows::<{ 32 + WIDTH }>(
         target,
         n,
@@ -413,197 +423,444 @@ fn finish<C: Channel, S: Duplex>(
 
 #[cfg(feature = "prover")]
 mod packed {
-    use super::{PAIRS, WIDTH, Weights, pair};
+    use super::{PAIRS, Projection, WIDTH, Weights, pair};
     use crate::{
         E,
-        prover::kernels::{BitLookup, BitRounds, kernel, mul, xor},
+        prover::kernels::{
+            BitLookup, BitRounds, Bytes, Limbs, Planes, add_limbs, differences, dot, double,
+            is_zero, kernel, line_eval, marginals, mul, reduce, square, wide, xor,
+        },
     };
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
     use core::array::from_fn;
     use rayon::prelude::*;
+    use starkryoshka_prover_isa::Wide;
+
+    // The leading geometric series of `transpose` and its next term.
+    pub(super) fn bitness(count: usize, width: usize, alpha: E) -> (Vec<Weights>, E) {
+        const ROWS: usize = 256;
+        let mut rows = vec![Weights::empty(); count];
+        rows.par_chunks_mut(ROWS).enumerate().for_each(|(i, rows)| {
+            let mut power = alpha.pow((i * ROWS * width) as u64);
+            for row in rows {
+                for l in 0..width {
+                    row.ordinary[l] = power;
+                    row.ordinary[32 + l] = power;
+                    power = mul(power, alpha);
+                }
+            }
+        });
+        (rows, alpha.pow((count * width) as u64))
+    }
 
     pub(super) fn evaluate(r: &[E; 32 + WIDTH]) -> E {
-        let mut sum = E::ZERO;
+        let mut sum = Wide::default();
         for i in 0..32 {
-            sum = xor(sum, mul(r[32 + i], r[i]));
+            // The first 32 products are squares.
+            sum ^= wide(r[i], xor(r[32 + i], mul(r[64 + i], r[i])));
         }
-        for i in 0..PAIRS {
+        for i in 32..PAIRS {
             let k = r[64 + i];
-            if k != E::ZERO {
+            if !is_zero(k) {
                 let (a, b) = pair(i);
-                sum = xor(sum, mul(k, mul(r[a], r[b])));
+                sum ^= wide(k, mul(r[a], r[b]));
             }
         }
-        sum
+        reduce(sum)
     }
 
+    // Projections differ only in weight once (src, dst, len) is fixed, and
+    // few such shapes occur.
+    struct Shapes {
+        index: Vec<u32>,
+        list: Vec<[usize; 3]>,
+    }
+    impl Shapes {
+        const fn key(src: usize, dst: usize, len: usize) -> usize {
+            (src * 65 + dst) * 65 + len
+        }
+
+        fn new(weights: &[Weights]) -> Self {
+            let mut index = vec![u32::MAX; 64 * 65 * 65];
+            let mut list = Vec::new();
+            for p in weights.iter().flat_map(|w| &w.patches) {
+                let id = &mut index[Self::key(p.src, p.dst, p.len)];
+                if *id == u32::MAX {
+                    *id = u32::try_from(list.len()).unwrap_or(u32::MAX);
+                    list.push([p.src, p.dst, p.len]);
+                }
+            }
+            Self { index, list }
+        }
+
+        fn get(&self, p: &Projection) -> usize {
+            self.index[Self::key(p.src, p.dst, p.len)] as usize
+        }
+    }
+
+    // Weighted counts of the bits of a word through its nibbles. Shapes are
+    // too many for byte tables.
+    type Nibbles = [[Limbs; 16]; 16];
+    fn count(table: &mut Nibbles, mut word: u64, e: E) {
+        let e = e.limbs();
+        for row in table {
+            add_limbs(&mut row[(word & 15) as usize], &e);
+            word >>= 4;
+        }
+    }
+
+    // Terms linear in the word bits do not depend on the challenges except
+    // through the folded kernels, so contract the slots once. Terms with a
+    // fixed bit position k outside the common z kernel form a bilinear
+    // table over (k, bit). Squares contract with squared kernels.
     pub(super) struct Wiring<'a> {
-        pub table: Vec<[u64; 32]>,
-        pub weights: &'a [Weights],
-        pub z: &'a [E],
-        pub linear: [[E; 2]; 64],
+        table: Vec<[u64; 32]>,
+        weights: &'a [Weights],
+        z: Vec<E>,
+        shapes: Shapes,
+        bilinear: Vec<E>,
+        kernel: Vec<E>,
+        squares: Vec<E>,
+        planes: Planes,
+        products: Vec<([u64; 2], E)>,
     }
 
-    // Every ordinary linear term has the same z kernel. In characteristic
-    // two squaring is additive, so the diagonal products can be contracted
-    // the same way, with the square of the low-bit kernel.
-    pub(super) fn contract(table: &[[u64; 32]], weights: &[Weights]) -> [[E; 2]; 64] {
+    struct Tables {
+        linear: Bytes,
+        squares: Bytes,
+        shapes: Vec<Nibbles>,
+    }
+
+    // Weighted bit counts of the common linear terms, of the squares, and of
+    // each shape followed by the zero, last and shift terms.
+    type Counts = ([E; 64], [E; 64], Vec<[E; 64]>);
+    fn contract(table: &[[u64; 32]], weights: &[Weights], shapes: &Shapes) -> Counts {
+        let extra = shapes.list.len();
+        // Every task holds 6 KiB per shape.
+        let tasks = (8192 / (extra + 3)).clamp(1, 16);
+        let chunk = table.len().div_ceil(tasks).max(64);
         table
-            .par_iter()
-            .zip(weights)
-            .fold(
-                || [[E::ZERO; 2]; 64],
-                |mut sums, (words, w)| {
+            .par_chunks(chunk)
+            .zip(weights.par_chunks(chunk))
+            .map(|(table, weights)| {
+                let mut c = Tables {
+                    linear: Bytes::new(),
+                    squares: Bytes::new(),
+                    shapes: vec![[[[0; 3]; 16]; 16]; extra + 3],
+                };
+                for (words, w) in table.iter().zip(weights) {
                     for (i, &word) in words.iter().enumerate() {
-                        let mut bits = word;
-                        while bits != 0 {
-                            let v = &mut sums[bits.trailing_zeros() as usize];
-                            v[0] = xor(v[0], w.ordinary[i]);
-                            v[1] = xor(v[1], w.ordinary[32 + i]);
-                            bits &= bits - 1;
+                        if word == 0 {
+                            continue;
+                        }
+                        for (bytes, k) in [
+                            (&mut c.linear, w.ordinary[i]),
+                            (&mut c.squares, w.ordinary[32 + i]),
+                        ] {
+                            if !is_zero(k) {
+                                bytes.add(word, k);
+                            }
+                        }
+                        if !is_zero(w.zero[i]) {
+                            count(&mut c.shapes[extra], word, w.zero[i]);
                         }
                     }
-                    sums
-                },
-            )
+                    for (i, k) in [w.last, w.shift].into_iter().enumerate() {
+                        if !is_zero(k) {
+                            count(&mut c.shapes[extra + 1 + i], words[4], k);
+                        }
+                    }
+                    for p in &w.patches {
+                        count(&mut c.shapes[shapes.get(p)], words[p.lane], p.weight);
+                    }
+                }
+                let shapes: Vec<[E; 64]> = c
+                    .shapes
+                    .iter_mut()
+                    .map(|table| {
+                        let mut out = [E::ZERO; 64];
+                        for (row, out) in table.iter_mut().zip(out.as_chunks_mut::<4>().0) {
+                            marginals(row, out);
+                        }
+                        out
+                    })
+                    .collect();
+                (c.linear.bits(), c.squares.bits(), shapes)
+            })
             .reduce(
-                || [[E::ZERO; 2]; 64],
-                |a, b| from_fn(|i| from_fn(|j| xor(a[i][j], b[i][j]))),
+                || {
+                    let zero = [E::ZERO; 64];
+                    (zero, zero, vec![zero; extra + 3])
+                },
+                |a, b| {
+                    let add = |a: [E; 64], b: [E; 64]| from_fn(|i| xor(a[i], b[i]));
+                    let shapes = a.2.into_iter().zip(b.2).map(|(a, b)| add(a, b));
+                    (add(a.0, b.0), add(a.1, b.1), shapes.collect())
+                },
             )
     }
 
-    struct Sample {
-        eq: Vec<E>,
-        lut: BitLookup,
-        z: Vec<E>,
-        shift: Vec<E>,
-    }
-    impl Sample {
-        fn new(point: &[E], x: E, z: &[E]) -> Self {
-            let mut p = point.to_vec();
-            p.push(x);
-            let eq = kernel(&p);
-            let project = |offset: usize| {
-                (0..64 / eq.len())
-                    .map(|i| {
-                        eq.iter()
-                            .zip(&z[i * eq.len() + offset..])
-                            .fold(E::ZERO, |a, (&u, &v)| xor(a, mul(u, v)))
-                    })
-                    .collect()
+    impl<'a> Wiring<'a> {
+        pub fn new(table: &[[u64; 32]], weights: &'a [Weights], z: &[E]) -> Self {
+            let shapes = Shapes::new(weights);
+            let extra = shapes.list.len();
+            let (linear, squares, tables) = contract(table, weights, &shapes);
+            let mut bilinear = vec![E::ZERO; 64 * 64];
+            let mut add = |k: usize, scale: E, bits: &[E; 64]| {
+                for (v, &x) in bilinear[64 * k..][..64].iter_mut().zip(bits) {
+                    *v = xor(*v, mul(scale, x));
+                }
             };
+            for (&[src, dst, len], bits) in shapes.list.iter().zip(&tables) {
+                if len == 0 {
+                    add(src, E::ONE, bits);
+                }
+                for i in 0..len {
+                    add(src + i, z[dst + i], bits);
+                }
+            }
+            add(0, E::ONE, &tables[extra]);
+            add(63, E::ONE, &tables[extra + 1]);
+            for k in 0..63 {
+                add(k, z[k + 1], &tables[extra + 2]);
+            }
+            let products = table
+                .par_iter()
+                .zip(weights)
+                .with_min_len(256)
+                .flat_map_iter(|(words, w)| {
+                    (32..PAIRS).filter_map(|i| {
+                        let k = w.ordinary[32 + i];
+                        let (a, b) = pair(i);
+                        (!is_zero(k)).then_some(([words[a], words[b]], k))
+                    })
+                })
+                .collect();
+            let mut planes = Planes::new();
+            planes.values = linear;
             Self {
-                z: project(0),
-                shift: project(1),
-                eq,
-                lut: BitLookup::new(&p),
+                table: table.to_vec(),
+                weights,
+                z: z.to_vec(),
+                shapes,
+                bilinear,
+                kernel: z[..64].to_vec(),
+                squares: squares.to_vec(),
+                planes,
+                products,
             }
         }
-        fn word(&self, word: u64, i: usize) -> E {
-            let n = self.eq.len();
-            self.lut.eval((word >> (n * i)) & (u64::MAX >> (64 - n)))
-        }
-        fn sparse(&self, row: &[u64; 32], w: &Weights, z: &[E]) -> E {
-            let mut sum = E::ZERO;
-            let n = self.eq.len();
-            for i in 32..PAIRS {
-                let k = w.ordinary[32 + i];
-                if k == E::ZERO {
-                    continue;
-                }
-                let (a, b) = pair(i);
-                let mut v = E::ZERO;
-                for (j, &e) in self.z.iter().enumerate() {
-                    let product = mul(self.word(row[a], j), self.word(row[b], j));
-                    v = xor(v, mul(e, product));
-                }
-                sum = xor(sum, mul(k, v));
-            }
-            for (&word, &a) in row.iter().zip(&w.zero) {
-                if a != E::ZERO {
-                    sum = xor(sum, mul(a, mul(self.eq[0], self.word(word, 0))));
-                }
-            }
-            if w.shift != E::ZERO || w.last != E::ZERO {
-                let mut v = E::ZERO;
-                for (i, &e) in self.shift.iter().enumerate() {
-                    v = xor(v, mul(e, self.word(row[4], i)));
-                }
-                let last = mul(self.eq[n - 1], self.word(row[4], 64 / n - 1));
-                sum = xor(sum, xor(mul(w.shift, v), mul(w.last, last)));
-            }
-            for p in &w.patches {
-                let mut v = E::ZERO;
-                for i in 0..p.len.max(1) {
-                    let k = p.src + i;
-                    let e = self.eq[k % n];
-                    let coeff = if p.len == 0 { e } else { mul(e, z[p.dst + i]) };
-                    v = xor(v, mul(coeff, self.word(row[p.lane], k / n)));
-                }
-                sum = xor(sum, mul(p.weight, v));
-            }
-            sum
+
+        fn fold(&mut self, r: E) {
+            let s = xor(E::ONE, r);
+            let [ss, rs, rr] = [square(s), mul(r, s), square(r)];
+            let n = self.kernel.len() / 2;
+            self.planes.fold(n, r);
+            self.kernel = (0..n)
+                .map(|i| dot(&[s, r], &self.kernel[2 * i..][..2]))
+                .collect();
+            self.squares = (0..n)
+                .map(|i| dot(&[ss, rr], &self.squares[2 * i..][..2]))
+                .collect();
+            let old = &self.bilinear;
+            self.bilinear = (0..n * n)
+                .map(|i| {
+                    let k = 4 * n * (i / n) + 2 * (i % n);
+                    let cross = xor(old[k + 1], old[k + 2 * n]);
+                    dot(&[ss, rs, rr], &[old[k], cross, old[k + 2 * n + 1]])
+                })
+                .collect();
         }
     }
 
     impl BitRounds<{ 32 + WIDTH }> for Wiring<'_> {
         fn sums(&mut self, point: &[E]) -> [E; 3] {
-            let samples = [E::ZERO, E::GEN, xor(E::GEN, E::ONE)]
-                .map(|x| Sample::new(point, x, &self.z[..64]));
-            let sparse: [E; 3] = self
-                .table
-                .par_iter()
-                .zip(self.weights)
-                .with_min_len(16)
-                .map(|(row, w)| from_fn(|i| samples[i].sparse(row, w, self.z)))
-                .reduce(|| [E::ZERO; 3], |a, b| from_fn(|i| xor(a[i], b[i])));
-            from_fn(|i| {
-                let s = &samples[i];
-                let mut sum = sparse[i];
-                for (chunk, &e) in self.linear.chunks_exact(s.eq.len()).zip(&s.z) {
-                    for (&[a, b], &q) in chunk.iter().zip(&s.eq) {
-                        sum = xor(sum, mul(e, mul(q, xor(a, mul(q, b)))));
-                    }
+            if let Some(&r) = point.last() {
+                self.fold(r);
+            } else {
+                // Values of all products at Boolean z.
+                let mut bytes = Bytes::new();
+                for &([a, b], k) in &self.products {
+                    bytes.add(a & b, k);
                 }
-                sum
-            })
+                for ((v, x), &y) in self
+                    .planes
+                    .values
+                    .iter_mut()
+                    .zip(bytes.bits())
+                    .zip(&self.squares)
+                {
+                    *v = xor(*v, xor(x, y));
+                }
+            }
+            let n = self.kernel.len();
+            self.planes.quadratic = differences(&self.products, point);
+            for (v, d) in self
+                .planes
+                .quadratic
+                .iter_mut()
+                .zip(self.squares.as_chunks::<2>().0)
+            {
+                *v = xor(*v, xor(d[0], d[1]));
+            }
+            let mut sums = [Wide::default(); 3];
+            // (1+X)^2 a + X(1+X) b + X^2 c for the bilinear part.
+            let mut form = [E::ZERO; 3];
+            for z in 0..n / 2 {
+                let k = line_eval(self.kernel[2 * z], self.kernel[2 * z + 1]);
+                for ((sum, v), k) in sums.iter_mut().zip(self.planes.eval(z)).zip(k) {
+                    *sum ^= wide(v, k);
+                }
+                let row = &self.bilinear[2 * z * n + 2 * z..];
+                let [a, b, c] = form;
+                form = [
+                    xor(a, row[0]),
+                    xor(b, xor(row[1], row[n])),
+                    xor(c, row[n + 1]),
+                ];
+            }
+            let [a, b, c] = form;
+            let linear = double(b);
+            let lead = xor(a, xor(b, c));
+            let at = xor(a, xor(linear, double(double(lead))));
+            let form = [a, at, xor(at, xor(b, lead))];
+            from_fn(|i| xor(reduce(sums[i]), form[i]))
         }
 
-        fn finish(&self, point: &[E], rows: &mut Vec<[E; 32 + WIDTH]>) {
+        fn finish(&mut self, point: &[E], rows: &mut Vec<[E; 32 + WIDTH]>) {
             let eq = kernel(point);
             let lut = BitLookup::new(point);
-            let factor = super::dot(&eq, self.z);
-            let shift = super::dot(&eq, &self.z[1..64]);
+            let factor = dot(&eq, &self.z);
+            let shift = dot(&eq, &self.z[1..64]);
+            let shapes: Vec<_> = self
+                .shapes
+                .list
+                .iter()
+                .map(|&[src, dst, len]| {
+                    if len == 0 {
+                        eq[src]
+                    } else {
+                        dot(&eq[src..src + len], &self.z[dst..])
+                    }
+                })
+                .collect();
             self.table
                 .par_iter()
                 .zip(self.weights)
+                .with_min_len(16)
                 .map(|(words, w)| {
                     let mut row = [E::ZERO; 32 + WIDTH];
                     for (v, &word) in row.iter_mut().zip(words) {
                         *v = lut.eval(word);
                     }
-                    for (v, &a) in row[32..].iter_mut().zip(&w.ordinary) {
-                        if a != E::ZERO {
+                    let mut linear = [Wide::default(); 32];
+                    for ((v, &a), &b) in linear.iter_mut().zip(&w.ordinary).zip(&w.zero) {
+                        *v = wide(a, factor);
+                        if !is_zero(b) {
+                            *v ^= wide(b, eq[0]);
+                        }
+                    }
+                    linear[4] ^= wide(w.last, eq[63]) ^ wide(w.shift, shift);
+                    for p in &w.patches {
+                        linear[p.lane] ^= wide(p.weight, shapes[self.shapes.get(p)]);
+                    }
+                    for (v, x) in row[32..].iter_mut().zip(linear) {
+                        *v = reduce(x);
+                    }
+                    for (v, &a) in row[64..].iter_mut().zip(&w.ordinary[32..]) {
+                        if !is_zero(a) {
                             *v = mul(a, factor);
                         }
-                    }
-                    for (v, &a) in row[32..].iter_mut().zip(&w.zero) {
-                        if a != E::ZERO {
-                            *v = xor(*v, mul(a, eq[0]));
-                        }
-                    }
-                    row[36] = xor(row[36], xor(mul(w.last, eq[63]), mul(w.shift, shift)));
-                    for p in &w.patches {
-                        let e = if p.len == 0 {
-                            eq[p.src]
-                        } else {
-                            super::dot(&eq[p.src..p.src + p.len], &self.z[p.dst..])
-                        };
-                        row[32 + p.lane] = xor(row[32 + p.lane], mul(p.weight, e));
                     }
                     row
                 })
                 .collect_into_vec(rows);
+        }
+    }
+
+    #[test]
+    fn contracted_rounds_match_dense_wiring() {
+        use crate::prover::kernels::{fold, sums};
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let table: Vec<[u64; 32]> = (0..8).map(|_| from_fn(|_| next())).collect();
+        let mut field = || E::new(next(), next(), next());
+        let z: Vec<_> = (0..128).map(|_| field()).collect();
+        let weights: Vec<_> = (0..8usize)
+            .map(|j| {
+                let mut w = Weights::empty();
+                w.ordinary = from_fn(|i| if (i + j) % 5 == 0 { E::ZERO } else { field() });
+                w.zero[3 * j] = field();
+                if j % 2 == 0 {
+                    w.last = field();
+                    w.shift = field();
+                }
+                w.patches = [
+                    [8 * j, 0, 0],
+                    [8 * j, 56 - 8 * j, 8],
+                    [0, 64, 64],
+                    [j, 5, 1],
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, [src, dst, len])| Projection {
+                    lane: 7 * i + j,
+                    src,
+                    dst,
+                    len,
+                    weight: field(),
+                })
+                .collect();
+                w
+            })
+            .collect();
+        // One dense row per (slot, bit), straight from the definitions.
+        let mut rows: Vec<[E; 32 + WIDTH]> = (0..8 * 64)
+            .map(|k| {
+                let (j, bit) = (k / 64, k % 64);
+                let w = &weights[j];
+                let one = |b: bool| if b { E::ONE } else { E::ZERO };
+                let shift = if bit < 63 { z[bit + 1] } else { E::ZERO };
+                let mut c = w.at(z[bit], one(bit == 0), one(bit == 63), shift);
+                for p in &w.patches {
+                    if (p.src..p.src + p.len.max(1)).contains(&bit) {
+                        c[p.lane] += if p.len == 0 {
+                            p.weight
+                        } else {
+                            p.weight * z[p.dst + bit - p.src]
+                        };
+                    }
+                }
+                from_fn(|i| {
+                    if i < 32 {
+                        crate::bit(table[j][i], bit)
+                    } else {
+                        c[i - 32]
+                    }
+                })
+            })
+            .collect();
+        let mut wiring = Wiring::new(&table, &weights, &z);
+        let mut point = Vec::new();
+        for _ in 0..6 {
+            assert_eq!(
+                wiring.sums(&point),
+                sums(&rows, true, |r| super::evaluate(r, &r[32..]))
+            );
+            let r = field();
+            point.push(r);
+            fold(&mut rows, &mut Vec::new(), r, false);
+        }
+        let mut packed = Vec::new();
+        wiring.finish(&point, &mut packed);
+        assert_eq!(packed, rows);
+        for row in &rows {
+            assert_eq!(evaluate(row), super::evaluate(row, &row[32..]));
         }
     }
 }

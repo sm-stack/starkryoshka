@@ -288,8 +288,11 @@ impl Channel for Fit<'_> {
     fn table(&self) -> &[[u64; 32]] {
         &self.0.table
     }
-    fn state(&self, r: usize) -> &[[u64; 25]] {
-        &self.0.states[r]
+    fn inputs(&self) -> &[[u64; 25]] {
+        &self.0.inputs
+    }
+    fn outputs(&self) -> &[[u64; 25]] {
+        self.0.outputs()
     }
     fn intermediate(&self, r: usize) -> &[[u64; 25]] {
         &self.0.intermediates[r]

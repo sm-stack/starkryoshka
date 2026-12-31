@@ -47,7 +47,7 @@ fn commit_with_limit<H: HashSuite>(words: Vec<u64>, limit: usize) -> Result<Comm
         let count = (1 << (mu + H::LOG_INV_RATE)) / TILE_ROWS;
         let mut hashes = vec![H::Sponge::leaf(&[]); count];
         for coset in 0..1 << H::LOG_INV_RATE {
-            rows.copy_from_slice(&message);
+            copy(&mut rows, &message);
             hashes.par_extend(
                 base_tiles(&mut rows, mu, coset, |_| true)
                     .map(|(_, tile)| Merkle::<H::Sponge>::build(tile, 64).hashes[1]),
@@ -84,6 +84,13 @@ pub fn open<H: HashSuite>(committed: Committed<H>, point: &[E], value: E) -> Res
     #[cfg(any(test, debug_assertions))]
     crate::verify(&claim, &proof)?;
     Ok(proof)
+}
+
+fn copy(rows: &mut [u64], message: &[u64]) {
+    const CHUNK: usize = 1 << 16;
+    rows.par_chunks_mut(CHUNK)
+        .zip(message.par_chunks(CHUNK))
+        .for_each(|(dst, src)| dst.copy_from_slice(src));
 }
 
 fn transpose<H: HashSuite>(words: &[u64], rate: usize) -> Vec<u64> {
@@ -155,7 +162,7 @@ impl<H: HashSuite> Oracle<H::Sponge> for Tree<H> {
             let first = coset * (size / TILE_ROWS);
             let groups: Vec<_> = group.chunk_by(|a, b| a / TILE_ROWS == b / TILE_ROWS).collect();
             let tile_id = |part: &&[usize]| part[0] / TILE_ROWS - first;
-            rows.copy_from_slice(&message);
+            copy(&mut rows, &message);
             let tiles: Vec<_> = base_tiles(&mut rows, mu, coset, |i| {
                 groups.binary_search_by_key(&i, tile_id).is_ok()
             })

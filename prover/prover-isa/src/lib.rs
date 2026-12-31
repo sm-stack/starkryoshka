@@ -1,6 +1,25 @@
 //! Prover-only acceleration. No pointer arguments or caller-side feature contracts.
 #![deny(unsafe_op_in_unsafe_fn, missing_docs)]
 
+mod cubic;
+#[cfg(target_arch = "aarch64")]
+mod poseidon2;
+
+pub use cubic::{Packed, Wide};
+
+/// Round keys prepared for [`permute8`].
+#[cfg(target_arch = "aarch64")]
+pub use poseidon2::Keys;
+
+/// Eight width-16 Goldilocks Poseidon2 permutations on NEON. Lanes are canonical
+/// on both sides. Only the four output lanes from `FIRST` on are computed.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn permute8<const FIRST: usize>(input: &[[u64; 8]; 16], keys: &Keys) -> [[u64; 8]; 4] {
+    // SAFETY: NEON is part of the AArch64 baseline.
+    unsafe { poseidon2::permute::<FIRST>(input, keys) }
+}
+
 /// Whether this processor supports carry-less multiplication.
 #[inline]
 pub fn has_products() -> bool {
@@ -17,60 +36,6 @@ pub fn has_products() -> bool {
     {
         false
     }
-}
-
-/// Return the unreduced 64-by-64 binary products, or `None` on a scalar CPU.
-#[inline]
-pub fn products<const N: usize>(a: [u64; N], b: [u64; N]) -> Option<[u128; N]> {
-    #[cfg(target_arch = "aarch64")]
-    if has_products() {
-        // SAFETY: PMULL and PMULL2 are both available.
-        return Some(unsafe { arm_products(a, b) });
-    }
-    #[cfg(target_arch = "x86_64")]
-    if has_products() {
-        // SAFETY: PCLMULQDQ was detected and SSE2 is baseline on x86-64.
-        return Some(unsafe { x86_products(a, b) });
-    }
-    let _ = (a, b);
-    None
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-#[target_feature(enable = "aes")]
-fn arm_products<const N: usize>(a: [u64; N], b: [u64; N]) -> [u128; N] {
-    use std::arch::aarch64::{vdupq_n_u64, vmull_high_p64, vmull_p64, vsetq_lane_u64};
-    let mut out = [0; N];
-    let pair = |v: &[u64; N], i: usize| {
-        std::arch::aarch64::vreinterpretq_p64_u64(vsetq_lane_u64::<1>(v[i + 1], vdupq_n_u64(v[i])))
-    };
-    for i in (0..N / 2 * 2).step_by(2) {
-        out[i] = vmull_p64(a[i], b[i]);
-        out[i + 1] = vmull_high_p64(pair(&a, i), pair(&b, i));
-    }
-    if N % 2 == 1 {
-        out[N - 1] = vmull_p64(a[N - 1], b[N - 1]);
-    }
-    out
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "pclmulqdq")]
-fn x86_products<const N: usize>(a: [u64; N], b: [u64; N]) -> [u128; N] {
-    use std::arch::x86_64::{
-        _mm_clmulepi64_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_srli_si128,
-    };
-    core::array::from_fn(|i| {
-        let v = _mm_clmulepi64_si128::<0>(
-            _mm_cvtsi64_si128(a[i] as i64),
-            _mm_cvtsi64_si128(b[i] as i64),
-        );
-        let lo = _mm_cvtsi128_si64(v) as u64;
-        let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64;
-        u128::from(lo) | u128::from(hi) << 64
-    })
 }
 
 /// Apply `lo ^= hi * twist; hi ^= lo` over GF(2^64) to a whole butterfly.
@@ -355,20 +320,4 @@ fn paired([a, b]: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
         a[i] = vgetq_lane_u64::<0>(s[i]);
         b[i] = vgetq_lane_u64::<1>(s[i]);
     }
-}
-
-#[test]
-fn carryless_products_match_shift_and_xor() {
-    let a = std::hint::black_box([1 << 63, u64::MAX, 0x91b4_fd31_5fac_0913]);
-    let b = [1 << 63, 3, 0xfee2_3064_5ad6_1234];
-    let actual = products(a, b);
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    assert!(actual.is_some(), "PCLMULQDQ build took the scalar fallback");
-
-    let expected = core::array::from_fn(|i| {
-        (0..64)
-            .filter(|&bit| b[i] >> bit & 1 != 0)
-            .fold(0, |sum, bit| sum ^ (u128::from(a[i]) << bit))
-    });
-    assert_eq!(actual, has_products().then_some(expected));
 }

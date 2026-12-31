@@ -5,6 +5,8 @@ use crate::{
     reduction::{Reader, check, reduce_blueprint},
 };
 use alloc::{vec, vec::Vec};
+#[cfg(feature = "prover")]
+use rayon::prelude::*;
 use starkryoshka_leanpcs::{HashSuite, PcsError, shake320, sponge_block};
 
 /// Private words and bits in their respective declaration orders.
@@ -370,7 +372,8 @@ impl Blueprint {
             .cells
             .as_chunks()
             .0
-            .iter()
+            .par_iter()
+            .with_min_len(256)
             .map(|row: &[Cell; 32]| {
                 row.map(|cell| match cell {
                     Cell::Free => 0,

@@ -542,6 +542,69 @@ fn indexed_openings_are_bound_and_framed() -> Test {
     Ok(())
 }
 
+// SHAKE320 digest of the proof under a fixed seed. A change here means
+// that the prover sends different bytes.
+fn seeded<H: HashSuite>(
+    bp: &Blueprint,
+    w: &Inputs,
+    public: &[u64],
+) -> Result<[u8; 40], &'static str> {
+    let key = bp.preprocess::<H>().map_err(|_| "index")?;
+    let proof = key.prove_seeded(w, public, [7; 32]).map_err(|_| "prove")?;
+    key.vk()
+        .verify_succinct(public, &proof)
+        .map_err(|_| "verify")?;
+    Ok(starkryoshka_leanpcs::shake320(&proof.to_bytes()))
+}
+
+#[test]
+fn indexed_proofs_match_pinned_bytes() -> Test {
+    let (bp, w, public) = example(true, 8, KeccakMode::Keccak256, [60, 37, 3])?;
+    let spend = [
+        seeded::<Poseidon2Rate4>(&bp, &w, &public)?,
+        seeded::<Poseidon2Goldilocks>(&bp, &w, &public)?,
+        seeded::<Shake256_320>(&bp, &w, &public)?,
+    ];
+    // A full output activates the partial instance prefix of the last round.
+    let mut c = CircuitBuilder::new();
+    let input = c.private_word64();
+    let output = c.keccak_f1600([input; 25]);
+    let public = c.public_word64();
+    c.assert_eq_word64(output[24], public);
+    let bp = c.compile().map_err(|_| "compile")?;
+    let mut state = [3; 25];
+    tiny_keccak::keccakf(&mut state);
+    let w = Inputs {
+        words: vec![3],
+        bits: vec![],
+    };
+    let raw = seeded::<Poseidon2Rate4>(&bp, &w, &[state[24]])?;
+    let pins = [
+        [
+            78, 2, 184, 82, 46, 163, 240, 0, 196, 146, 9, 92, 196, 17, 32, 82, 89, 189, 247, 199,
+            150, 119, 245, 189, 56, 132, 93, 22, 233, 39, 159, 128, 220, 116, 140, 191, 49, 174,
+            87, 60,
+        ],
+        [
+            181, 102, 112, 171, 17, 182, 1, 82, 241, 20, 76, 8, 49, 144, 34, 53, 127, 42, 187, 139,
+            89, 101, 224, 90, 211, 244, 223, 0, 33, 139, 17, 234, 126, 235, 138, 196, 152, 228, 25,
+            104,
+        ],
+        [
+            151, 211, 35, 216, 17, 215, 31, 228, 136, 101, 14, 169, 197, 83, 249, 15, 71, 212, 20,
+            21, 250, 69, 57, 108, 32, 65, 85, 128, 149, 3, 138, 121, 250, 158, 59, 185, 67, 134,
+            47, 207,
+        ],
+        [
+            160, 206, 134, 4, 24, 120, 72, 135, 237, 122, 52, 149, 75, 65, 92, 85, 218, 172, 23,
+            147, 4, 13, 178, 76, 141, 153, 195, 199, 94, 67, 164, 88, 29, 119, 248, 237, 63, 69,
+            172, 242,
+        ],
+    ];
+    assert_eq!([spend[0], spend[1], spend[2], raw], pins);
+    Ok(())
+}
+
 #[test]
 fn indexed_raw_output_reuses_only_public_table() -> Test {
     let mut c = CircuitBuilder::new();
@@ -690,8 +753,19 @@ fn factored_mixed_kinds_at_8192() -> Test {
     let vk = key.vk();
     assert_eq!(vk.committed_n(), bp.committed_n());
     let start = Instant::now();
-    let proof = key.prove_succinct(&inputs, &public).map_err(|_| "prove")?;
+    let proof = key
+        .prove_seeded(&inputs, &public, [7; 32])
+        .map_err(|_| "prove")?;
     println!("B=8192 indexed proof {:?}", start.elapsed());
+    let digest = starkryoshka_leanpcs::shake320(&proof.to_bytes());
+    assert_eq!(
+        digest,
+        [
+            58, 166, 179, 156, 192, 33, 47, 126, 230, 35, 40, 209, 105, 220, 252, 29, 71, 87, 74,
+            77, 4, 83, 200, 235, 212, 184, 173, 60, 45, 191, 63, 90, 51, 221, 241, 134, 49, 60,
+            216, 136
+        ]
+    );
     vk.verify_succinct(&public, &proof).map_err(|_| "verify")?;
     let mut tampered = public;
     tampered[2] ^= 1 << 24;
