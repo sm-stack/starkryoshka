@@ -231,19 +231,27 @@ theorem lt_batch {K : Nat} (pos : 0 < K) {tail limit : Q} {S : Q → Prop}
 
 /-! ## Bits -/
 
-/-- `-log₂ a` is `whole + micro / 10^6`, rounded to six decimals. It lies between
-`whole + (micro - 1/2) / 10^6` and `whole + (micro + 1/2) / 10^6`. -/
+/-- `-log₂ a` is `whole + micro / 10^6`, rounded to six decimals. It is at least
+`whole + (micro - 1/2) / 10^6` and less than `whole + (micro + 1/2) / 10^6`. The
+upper bound `2 * 2^(-2 micro)` is `2^(1 - 2 micro)`, also for `micro = 0`. -/
 def RoundsTo (a : Q) (whole micro : Nat) : Prop :=
   pow2 (2 * micro + 1) < (((2 ^ whole : Nat) : Q) * a) ^ 2000000 ∧
-    (((2 ^ whole : Nat) : Q) * a) ^ 2000000 ≤ pow2 (2 * micro - 1)
+    (((2 ^ whole : Nat) : Q) * a) ^ 2000000 ≤ 2 * pow2 (2 * micro)
 
 /-- Values between two others that round to the same bits do so too. -/
 theorem RoundsTo.between {a lower upper : Q} {whole micro : Nat} (hl : lower ≤ a) (hu : a ≤ upper)
     (low : pow2 (2 * micro + 1) < (((2 ^ whole : Nat) : Q) * lower) ^ 2000000)
-    (high : (((2 ^ whole : Nat) : Q) * upper) ^ 2000000 ≤ pow2 (2 * micro - 1)) :
+    (high : (((2 ^ whole : Nat) : Q) * upper) ^ 2000000 ≤ 2 * pow2 (2 * micro)) :
     a.RoundsTo whole micro :=
   ⟨lt_of_lt_of_le low (pow_le_pow (mul_le_mul_left hl _) _),
     le_trans (pow_le_pow (mul_le_mul_left hu _) _) high⟩
+
+/-- An integer number of bits has both halves of its interval: `2^(-129)` times
+`1 ± 200 / 2^30` is less than half a millionth of a bit away from 129. -/
+example : RoundsTo ⟨2 ^ 30 + 200, 2 ^ 159, Nat.two_pow_pos _⟩ 129 0 ∧
+    RoundsTo ⟨2 ^ 30 - 200, 2 ^ 159, Nat.two_pow_pos _⟩ 129 0 := by
+  unfold RoundsTo
+  decide +kernel
 
 end Q
 

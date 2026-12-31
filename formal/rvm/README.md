@@ -2,8 +2,9 @@
 
 This package proves the field, digit, restart and commitment arguments behind
 the two flat aggregates, `Aggregate` (two children) and `Aggregate4` (four), and
-the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies, and its sources import nothing
-outside this package. Run `lake build` and `lake env lean Audit.lean` here.
+the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies,
+and its sources import nothing outside this package. Run `lake build` and
+`lake env lean Audit.lean` here.
 
 ## Export
 

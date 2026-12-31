@@ -308,9 +308,10 @@ private theorem refused4 {ps : List Profile}
   batch_refused (by decide) strong (· ∈ ps) equal (ps := [p₁, p₂, p₃, p₄]) rfl
     (quad h₁ h₂ h₃ h₄)
 
-/-- Children whose first proof has the work of a single chain do not fit in any
-combination, although every pair of them does. They need the work of `MoreWork`,
-which the aggregate does not enforce. -/
+/-- Any four of these twelve profiles do not fit, equal or mixed, although any two
+of them do in an aggregate of two. Their first proofs have the work of a single
+chain and need that of `MoreWork`, which the aggregate does not enforce. Batches
+that mix them with profiles in `admitted4` are not covered. -/
 theorem weak_first_proofs_refused_k4 :
     ∀ p₁ ∈ refusedWeak4, ∀ p₂ ∈ refusedWeak4, ∀ p₃ ∈ refusedWeak4, ∀ p₄ ∈ refusedWeak4,
       limit < 2 * totalError4 p₁ p₂ p₃ p₄ :=

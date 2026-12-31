@@ -72,6 +72,14 @@ def test_relation_matches_rust():
     assert (air.constraints, air.degree, air.terms_per_row, air.tuple_degree) == (82, 8, 24, 7)
 
 
+def test_public_terms_match_rust():
+    """LogUp has one public term for each public word of either aggregate."""
+    words = re.findall(r"^pub const PUBLIC_WORDS: usize = (\d+);$",
+                       (RVM / "air.rs").read_text(), flags=re.M)
+    assert words == ["9"]
+    assert agg.AIR.public_terms == agg.AIR4.public_terms == rvm.RVM_PUBLIC_TERMS == 9
+
+
 def test_layer_errors():
     layer = agg.aggregate_layer()
     # The restart adds no constraint, so the generic envelope is exact.
@@ -147,6 +155,21 @@ def test_single_chain_bridges_are_refused(admitted, name, one, two):
     assert round(agg.bits(sum(mixed.values())), 6) == one
     with pytest.raises(ValueError, match="below 129 bits"):
         agg.compose(pair, bridge=rvm.BRIDGE_N22)
+
+
+def test_pairs_that_fit_above_single_chain_bridges(admitted, admitted4):
+    """Two `BRIDGE_N22` bridges refuse all pairs of equal children but three.
+
+    Lean proves this and the pairs within each group. The mixed pairs, which have
+    no theorem, are the reason why the policy has no exceptions.
+    """
+    def total(*names):
+        return sum(agg.layer_errors([admitted[n] for n in names], bridge=rvm.BRIDGE_N22).values())
+    fits = {n: round(agg.bits(total(n, n)), 6) for n in admitted if 2 * total(n, n) <= LIMIT}
+    assert fits == {"leanVM": 129.019383, "ZisK": 129.027798, "leanPCS Rate16": 129.027649}
+    assert set(fits) == set(admitted) & set(admitted4)
+    mixed = [2 * total(a, b) <= LIMIT for a in fits for b in admitted if b not in fits]
+    assert (mixed.count(True), mixed.count(False)) == (15, 21)
 
 
 def test_leanpcs_clients_are_not_admitted(admitted):

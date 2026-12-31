@@ -54,8 +54,9 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   return none
 
 /-- Blank out nested block comments, line comments and character literals,
-keeping string literals so that comment markers inside them are not misread. A
-quote after an identifier character is part of the identifier. -/
+keeping string literals and escaped identifiers `«…»` so that comment markers
+inside them are not misread. A quote after an identifier character is part of the
+identifier. -/
 partial def strip : List Char → Nat → Bool → List Char → List Char
   | [], _, _, acc => acc.reverse
   | '/' :: '-' :: rest, d, false, acc => strip rest (d + 1) false (' ' :: ' ' :: acc)
@@ -73,15 +74,21 @@ partial def strip : List Char → Nat → Bool → List Char → List Char
       if acc.head?.any isIdRest then strip rest 0 false ('\'' :: acc)
       else strip rest' 0 false (' ' :: acc)
     | none => strip rest 0 false ('\'' :: acc)
+  | '«' :: rest, 0, false, acc =>
+    let (name, rest) := rest.span (· != '»')
+    strip rest 0 false (name.reverse ++ '«' :: acc)
   | '"' :: rest, 0, quoted, acc => strip rest 0 (!quoted) ('"' :: acc)
   | c :: rest, d, quoted, acc => strip rest d quoted (c :: acc)
 
-/-- The scanner must not lose track of strings, or a comment marker in one could
-hide the code after it. -/
+/-- The scanner must not lose track of strings or escaped identifiers, or a comment
+marker in one could hide the code after it. -/
 def stripTests : List (String × String) :=
   [("'\"' sorry -- x", "  sorry "), ("'\\\"' sorry", "  sorry"), ("'\\'' \"--\" a", "  \"--\" a"),
     ("'\\\\' b", "  b"), ("'\\x22' b", "  b"), ("⟨'\"', c⟩", "⟨ , c⟩"), ("h' '\"' d", "h'   d"),
-    ("f'' x' y", "f'' x' y"), ("\"'\" -- e", "\"'\" "), ("/- '\"' -/ g", "          g")]
+    ("f'' x' y", "f'' x' y"), ("\"'\" -- e", "\"'\" "), ("/- '\"' -/ g", "          g"),
+    ("«--» set_option a", "«--» set_option a"), ("«/-» sorry", "«/-» sorry"),
+    ("a.«-/ \"».b sorry -- c", "a.«-/ \"».b sorry "), ("'«' sorry -- »", "  sorry "),
+    ("\"«\" -- »", "\"«\" "), ("/- « -/ g", "        g")]
 
 def identChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '\''
 

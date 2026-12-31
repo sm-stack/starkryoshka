@@ -124,10 +124,12 @@ the aggregate does not enforce it. A `BRIDGE_N22` proof shrunk under
 such bridges the worst pair has 128.918111 bits, and 128.976298 bits for the
 worst wrapper without a client. One such bridge already lowers the worst pair to
 128.960545. Two of them refuse every pair of the same kind except leanVM
-(129.019383 bits), ZisK (129.027798) and leanPCS Rate16 (129.027649). The policy
-makes no exception for these three. Consumers must therefore accept only leaf
-keys of chains whose bridge, or generic adapter, uses `AGG_BRIDGE_N22`. They need
-an allowlist for aggregate leaves and must not reuse `keyOf` of the single chains.
+(129.019383 bits), ZisK (129.027798) and leanPCS Rate16 (129.027649). Mixed pairs
+of one of these three and one of the other twelve profiles split both ways: with
+two such bridges, 15 of the 36 fit and 21 do not. The policy therefore makes no
+exceptions. Consumers must accept only leaf keys of chains whose bridge, or
+generic adapter, uses `AGG_BRIDGE_N22`. They need an allowlist for aggregate
+leaves and must not reuse `keyOf` of the single chains.
 
 **Relation.** A valid aggregate means that for both `i` there is an accepting
 proof for `(P_i, z_i, v_i, h_i)` under `AGG_SHRINK_N20` and
@@ -162,15 +164,26 @@ The following obligations are specific to aggregation.
   compression function. It compiles them without the child verifiers. Those
   verifiers, Poseidon2 and the lookup argument are outside, so it does not prove
   that the children are valid.
-- **Mechanized budget.** The same package proves the sums of this section and the
-  next in exact arithmetic: the `aggregate_layer` formula, at least 131 bits for
-  each layer below L1, at least 129 bits for every combination and order of
-  admitted children, and the refusal of single-chain bridges, of first proofs
-  with too little work and of leanPCS with its client in a batch of four. The
-  errors of the WHIR schedules, the frozen tail, the first proofs and the clients
-  are inputs. A test compares them byte for byte with `soundcalc`, and the frozen
-  tail with the pins of S-28. The reduction from a false aggregate to the summed
-  events is assumed.
+- **Mechanized budget.** The same package proves these statements about two and
+  four children in exact arithmetic. All other figures of this section and the
+  next come from `soundcalc` alone.
+  - *Admission.* Every combination and order of admitted profiles has at least
+    131 bits in each layer below L1 and at least 129 bits in total. The error of
+    the aggregate layer follows from the exported layouts.
+  - *Worst cases.* The largest sums round to 129.004265 and 129.004061 bits.
+  - *Refused bridges.* For two children, one `BRIDGE_N22` bridge in the worst
+    pair, and two below any pair of the twelve profiles above. For four, one in
+    the worst batch, and four below any admitted batch.
+  - *Refused first proofs.* Any four of the twelve profiles that need more work,
+    equal or mixed (`weak_first_proofs_refused_k4`). Batches that mix them with
+    admitted profiles are not covered.
+  - *Refused clients.* Any four leanPCS children with their clients, and one of
+    them with more work next to three of the worst admitted children.
+
+  The errors of the WHIR schedules, the frozen tail, the first proofs and the
+  clients are inputs. A test compares them byte for byte with `soundcalc`, and the
+  frozen tail with the pins of S-28. The reduction from a false aggregate to the
+  summed events is assumed.
 
 ### Four children
 
