@@ -223,7 +223,17 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(gpu: Arc<Gpu>, mut nodes: Buffer, leaves: u32, binary: Option<Binary>) -> Result<Self> {
+    fn new(gpu: Arc<Gpu>, nodes: Buffer, leaves: u32, binary: Option<Binary>) -> Result<Self> {
+        Self::padded(gpu, nodes, leaves, leaves, binary)
+    }
+    /// Leaves from `active` on are zero digests, for quaternary trees only.
+    fn padded(
+        gpu: Arc<Gpu>,
+        mut nodes: Buffer,
+        leaves: u32,
+        active: u32,
+        binary: Option<Binary>,
+    ) -> Result<Self> {
         let arity = if let Some(kind) = binary {
             let mut src = 0usize;
             for depth in (0..leaves.ilog2()).rev() {
@@ -260,7 +270,7 @@ impl Tree {
             }
             2
         } else {
-            gpu.tree(&mut nodes, leaves)?;
+            gpu.padded_tree(&mut nodes, leaves, active)?;
             4
         };
         let root = gpu

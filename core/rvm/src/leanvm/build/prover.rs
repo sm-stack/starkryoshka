@@ -1,5 +1,7 @@
 //! Build both late tables from one compilation of the base columns.
-use super::{Base, Binary, Columns, Execution, HEIGHT, Program, Result, RvmError, slot};
+use super::{
+    Base, Binary, Columns, Compiled, Execution, HEIGHT, Program, Result, RvmError, Wiring, slot,
+};
 use crate::leanvm::{
     Air, CANON, END, Ef, Fp, LeanVm, NODE, Node, RefCell, Relation, SOURCE, WEIGHT, WIRE, X,
     late_terms, main_terms, parts,
@@ -8,7 +10,7 @@ use crate::{
     air::Native,
     proof::late::{BaseTables, Early, Lookup, Point, Prover, QUOTIENT},
 };
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use rayon::prelude::*;
 
 #[cfg(all(test, feature = "test-vectors"))]
@@ -299,7 +301,9 @@ impl Execution {
     /// # Errors
     /// Returns an error if the witness or its arithmetic lift is invalid.
     pub fn check(&self, relation: &Relation) -> Result<Option<usize>> {
-        let (base, count) = self.compile()?;
+        let Compiled {
+            base, rows: count, ..
+        } = self.compile()?;
         let one = self.first_with(&base, count, &relation.point)?;
         let two = Self::second_with(&base, count, &relation.point, &one, &relation.bus)?;
         for r in 0..HEIGHT {
@@ -312,13 +316,32 @@ impl Execution {
     }
 }
 
+impl From<Compiled> for BaseTables {
+    fn from(compiled: Compiled) -> Self {
+        Self {
+            columns: compiled.base,
+            rows: compiled.rows,
+        }
+    }
+}
 impl<T: Program> Prover for Binary<T> {
     fn cell_count(&self) -> Option<usize> {
         Some(self.w.cells.len())
     }
     fn base(&self) -> Result<BaseTables> {
-        let (columns, rows) = self.compile()?;
-        Ok(BaseTables { columns, rows })
+        Ok(self.compile()?.into())
+    }
+    fn base_with(
+        &self,
+        registered: Option<(&Arc<Columns>, Wiring)>,
+    ) -> Result<(BaseTables, Option<Wiring>)> {
+        let reused = registered.map(|(fixed, wiring)| self.compile_with(fixed, wiring));
+        let compiled = match reused.transpose()?.flatten() {
+            Some(compiled) => compiled,
+            None => self.compile()?,
+        };
+        let wiring = compiled.wiring;
+        Ok((compiled.into(), Some(wiring)))
     }
     fn quotient(&self, early: &Early) -> Result<[Ef; QUOTIENT]> {
         // Compiler::emit appends exactly one quotient per output, in wire

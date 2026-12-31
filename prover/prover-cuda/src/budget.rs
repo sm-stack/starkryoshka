@@ -25,6 +25,9 @@ impl Budget {
             total,
         }
     }
+    pub fn total(&self) -> u64 {
+        self.total
+    }
     /// Block until `bytes` are free. A stage larger than the budget runs alone.
     /// Any stage that fits may pass a larger waiter, so a proof past its first
     /// stage can always finish. Hold one permit at a time, and never wait on a

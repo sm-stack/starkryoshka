@@ -2,7 +2,10 @@
 //! Cudarc's per-buffer events order reuse across lanes, and [`Slot::ready`]
 //! orders the allocation itself.
 use super::*;
-use crate::pool::Idle;
+use crate::{
+    paths::{is_zero, runs},
+    pool::Idle,
+};
 use cudarc::driver::{CudaEvent, CudaViewMut, PinnedHostSlice};
 use rayon::prelude::*;
 use std::{
@@ -128,7 +131,17 @@ impl Gpu {
         })
     }
 
-    // Fill one pinned chunk while earlier ones are in flight. The source is
+    /// Copy a prefix and clear the rest of the destination.
+    pub(super) fn copy_padded(&self, data: &[u64], dst: &mut Buf) -> Result<()> {
+        if data.len() < dst.len() {
+            self.stream.memset_zeros(&mut dst.slice_mut(data.len()..))?;
+        }
+        self.copy(data, &mut dst.slice_mut(..data.len()))
+    }
+
+    // Fill one pinned chunk while earlier ones are in flight. Tables are
+    // column-major with padded rows and many constant zero columns, so pieces
+    // that are entirely zero are cleared on the device instead. The source is
     // fully read on return, but the last copies may still be pending. They
     // precede any later use of `dst` through its write event.
     //
@@ -147,11 +160,26 @@ impl Gpu {
             let slot = &mut ring[i % RING];
             slot.done.synchronize()?;
             let host = &mut slot.host.as_mut_slice()?[..src.len()];
-            host.par_chunks_mut(PIECE)
+            let zero: Vec<bool> = host
+                .par_chunks_mut(PIECE)
                 .zip(src.par_chunks(PIECE))
-                .for_each(|(dst, src)| dst.copy_from_slice(src));
-            let start = i * CHUNK;
-            let sent = s.memcpy_htod(&*host, &mut dst.slice_mut(start..start + src.len()));
+                .map(|(dst, src)| {
+                    let zero = is_zero(src);
+                    if !zero {
+                        dst.copy_from_slice(src);
+                    }
+                    zero
+                })
+                .collect();
+            let sent = runs(&zero, PIECE, src.len()).try_for_each(|(at, zero)| {
+                let start = i * CHUNK;
+                let mut dst = dst.slice_mut(start + at.start..start + at.end);
+                if zero {
+                    s.memset_zeros(&mut dst)
+                } else {
+                    s.memcpy_htod(&host[at], &mut dst)
+                }
+            });
             if let Err(e) = slot.done.record(s) {
                 // The event still names an older copy, so only the stream can
                 // show that this one is done. Leak the ring if it cannot.

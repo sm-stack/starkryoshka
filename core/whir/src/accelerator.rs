@@ -16,14 +16,16 @@ pub type Projection = (Ef, Box<dyn Dense>);
 
 /// Immutable full tree, including the children omitted by a pruned CPU tree.
 pub trait Resident: Send + Sync + core::any::Any {
-    /// Contract both base tables against one column vector.
+    /// Contract both base tables of `rows` rows per column against one
+    /// column vector. Missing row weights of the term are zero.
     /// # Errors
     /// Propagates device failures.
     fn project(
         &self,
         _setup: &dyn Resident,
         _alpha: Ef,
-        _term: &super::Tensor,
+        _rows: usize,
+        _term: &super::Tensor<'_>,
     ) -> Result<Option<Projection>> {
         Ok(None)
     }
@@ -35,7 +37,7 @@ pub trait Resident: Send + Sync + core::any::Any {
         &self,
         _setup: &dyn Resident,
         _weights: [&[Ef]; 2],
-        _terms: &[super::Tensor],
+        _terms: &[super::Tensor<'_>],
     ) -> Result<Option<Box<dyn Dense>>> {
         Ok(None)
     }

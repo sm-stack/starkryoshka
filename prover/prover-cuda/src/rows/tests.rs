@@ -247,6 +247,7 @@ fn check_rows(
         if shape == LeanVm.shape() {
             assert_eq!((h, rows), (1 << 19, 432_978));
         } else if let Some(air) = gkr_air(shape) {
+            assert_eq!(air.1, BlueprintSchedule::N25);
             let expected = match air.0 {
                 RateProfile::Rate16 => 306_810,
                 RateProfile::Rate4 => 334_014,
@@ -565,6 +566,59 @@ fn relation() -> late::Relation {
     }
 }
 
+fn gkr(rate: RateProfile, size: BlueprintSchedule) -> &'static [u8] {
+    GkrKeccakMembership(rate, size).shape()
+}
+
+// Selectors, sums and constraints of a skipped block all have to be zero, and
+// the first live row must keep both blocks that read it.
+#[test]
+fn padding_blocks_run_no_code() -> Result<()> {
+    const ROWS: usize = 5 * BLOCK;
+    let mut r = relation();
+    for shape in [
+        gkr(RateProfile::Rate4, BlueprintSchedule::N26),
+        gkr(RateProfile::Rate16, BlueprintSchedule::N25),
+        LeanPcsMembership(RateProfile::Rate4).shape(),
+        LeanVm.shape(),
+    ] {
+        let h = (1 << binary_schedule(shape).ok_or("binary shape")?.log_degree) / COLS;
+        let zero = vec![Fp::ZERO; COLS * h];
+        let mut fixed = zero.clone();
+        fixed[40 * h..][..ROWS].fill(Fp::ONE);
+        let masks = |fixed: &[Fp]| -> Result<_> {
+            let job = Job::Late(shape, &r, [fixed, &zero, &[], &[]]);
+            let input = Inputs::prepare(job, true)?.ok_or("rows")?;
+            Ok(input.key.masks)
+        };
+        let live = masks(&fixed)?;
+        assert_eq!(live.len(), h / (2 * BLOCK));
+        assert_eq!(live[..3], [1 | LIVE; 3]);
+        assert!(live[3..].iter().all(|&m| m == 0));
+        // A lone multiplicity in the first row of block 7 also reaches block 6.
+        fixed[17 * h + 7 * 2 * BLOCK] = Fp::ONE;
+        let live = masks(&fixed)?;
+        for (i, &m) in live.iter().enumerate().skip(3) {
+            assert_eq!(m, if i == 6 || i == 7 { LIVE } else { 0 }, "block {i}");
+        }
+        let plan = Plan::for_masks(Job::Late(shape, &r, [&[]; 4]), h, live)?;
+        assert_eq!(plan.blocks[3..6], [[0, 0]; 3]);
+        assert_eq!(plan.interpret(4, &[], false), Ef::ZERO);
+        // Every skipped row satisfies the relation for any main columns.
+        let mut line = vec![Ef::ZERO; 4 * MAIN_OPENINGS];
+        for (i, v) in line[MAIN_OPENINGS..2 * MAIN_OPENINGS]
+            .iter_mut()
+            .enumerate()
+        {
+            *v = challenge(i);
+        }
+        assert_eq!(native(Job::Late(shape, &r, [&[]; 4]), &line), Ef::ZERO);
+    }
+    r.alpha = Ef::ZERO;
+    assert!(!vanishes_on_padding(Vadcop.shape(), &r));
+    Ok(())
+}
+
 #[test]
 fn n25_n26_masked_lines() -> Result<()> {
     assert_eq!(wave(1 << 20, usize::MAX), None);
@@ -573,20 +627,23 @@ fn n25_n26_masked_lines() -> Result<()> {
     for (shape, height) in [
         (Shrink.shape(), 1 << 20),
         (LeanVm.shape(), 1 << 19),
-        (GkrKeccakMembership(RateProfile::Rate16).shape(), 1 << 19),
-        (GkrKeccakMembership(RateProfile::Rate4).shape(), 1 << 19),
+        (gkr(RateProfile::Rate16, BlueprintSchedule::N25), 1 << 19),
+        (gkr(RateProfile::Rate4, BlueprintSchedule::N25), 1 << 19),
+        (gkr(RateProfile::Rate16, BlueprintSchedule::N26), 1 << 20),
+        (gkr(RateProfile::Rate4, BlueprintSchedule::N26), 1 << 20),
         (LeanPcsMembership(RateProfile::Rate16).shape(), 1 << 19),
         (LeanPcsMembership(RateProfile::Rate4).shape(), 1 << 20),
     ] {
         let mut r = relation();
         let flags = flags(shape).unwrap();
         let all = (1 << flags.len()) - 1;
-        for mask in [0, 1, 0x101, all] {
+        assert_eq!(vanishes_on_padding(shape, &r), shape != Shrink.shape());
+        for mask in [0, 1, 0x101, all].map(|mask| mask | LIVE) {
             let job = Job::Late(shape, &r, [&[]; 4]);
             let mut plan = Plan::for_masks(job, height, vec![mask])?;
             assert!(plan.scratch_words() * 8 <= WORK_BYTES);
             assert!(plan.slots <= MAX_SLOTS);
-            if mask == all {
+            if mask == all | LIVE {
                 eprintln!(
                     "{} all selectors slots={} code={}",
                     String::from_utf8_lossy(shape),
@@ -678,7 +735,10 @@ fn production_rows(
             RateProfile::Rate16 => (80, 44_006),
             RateProfile::Rate4 => (80, 49_431),
         };
-        assert_eq!((sim.plan.slots, sim.plan.code.len()), expected);
+        // These counts include the code of an all-zero selector mask, which
+        // padding no longer needs.
+        let idle = Plan::for_masks(job, sim.height, vec![LIVE])?.code.len();
+        assert_eq!((sim.plan.slots, sim.plan.code.len() + idle), expected);
         eprintln!("{air:?} active rows={}", base.rows);
     }
     let mut seen = std::collections::HashSet::new();
@@ -878,7 +938,9 @@ fn production_bridge_plans() -> Result<()> {
     run(&Vadcop)?;
     run(&Shrink)?;
     run(&LeanVm)?;
-    run(&GkrKeccakMembership(RateProfile::Rate16))?;
+    for size in BlueprintSchedule::ALL {
+        run(&GkrKeccakMembership(RateProfile::Rate16, size))?;
+    }
     run(&LeanPcsMembership(RateProfile::Rate16))?;
     run(&LeanPcsMembership(RateProfile::Rate4))
 }

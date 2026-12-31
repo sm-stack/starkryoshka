@@ -35,7 +35,7 @@ use crate::{
     },
     proof::{AUX_OPENINGS, MAIN_OPENINGS, prove, public_words, run, verify},
     recursion::{ProofReader, complete, outer_statement, shrink, shrink_key},
-    witness::{Trace, auxiliary, permutation, row, violations},
+    witness::{Trace, auxiliary, faulty_permutation, row, violations},
 };
 
 /// Unwrap a value that exists by construction.
@@ -64,6 +64,7 @@ fn opening(leaf: Vec<Ef>, index: u64, levels: usize) -> (Opening, Digest) {
     } else {
         leaf_digest(&leaf)
     };
+    let mut nodes = vec![digest];
     let mut path = Vec::new();
     for d in 0..levels {
         let siblings: [Digest; 3] =
@@ -72,10 +73,50 @@ fn opening(leaf: Vec<Ef>, index: u64, levels: usize) -> (Opening, Digest) {
         let mut others = siblings.iter();
         let children = core::array::from_fn(|i| if i == b { digest } else { *some(others.next()) });
         digest = node(children);
+        nodes.push(digest);
         path.push(siblings);
     }
     let blocks = leaf.len() / 4;
-    (Opening { leaf, blocks, path }, digest)
+    (
+        Opening {
+            leaf,
+            blocks,
+            path,
+            nodes,
+        },
+        digest,
+    )
+}
+
+/// A reader that already hashed the path saves the circuit only the work.
+#[test]
+fn known_nodes_do_not_change_the_chain() {
+    const LEVELS: usize = 5;
+    let mut base = [Ef([Fp::TWO; 3]); 6].to_vec();
+    base[5] = Ef::from_base(Fp::TWO);
+    for leaf in [base, (0..16).map(ext).collect()] {
+        let (known, root) = opening(leaf, 677, LEVELS);
+        assert_eq!(known.nodes.len(), LEVELS + 1);
+        assert_eq!(known.nodes.last(), Some(&root));
+        let unknown = Opening {
+            nodes: Vec::new(),
+            ..known.clone()
+        };
+        let [a, b] = [known, unknown].map(|opening| {
+            let mut c = Circuit::new([Fp::ZERO; PUBLIC_WORDS]);
+            let round = Round {
+                coins: c.witnesses(&[ext(1), ext(2), ext(3), ext(4)]),
+                generator: c.base(subgroup(2 * LEVELS + 4)),
+                batch: c.witness(ext(5)),
+                roots: [None; 2],
+            };
+            let index = c.witness(Ef::from_u64(677));
+            let second = (opening.leaf.len() == 6).then_some(&opening);
+            c.query(&round, index, [Some(&opening), second]);
+            c.chain.iter().map(|link| link.input).collect::<Vec<_>>()
+        });
+        assert_eq!(a, b);
+    }
 }
 
 /// A circuit with every kind of row.
@@ -592,7 +633,7 @@ impl Forge {
     fn permute(&mut self, index: usize, error: Option<(usize, usize)>) {
         let input = self.cells(3 * index, p2::S_IN);
         let row_log = self.0.layout.row_log;
-        permutation(&input, error, |row, col, v| {
+        faulty_permutation(&input, error, |row, col, v| {
             self.0.main[slot(3 * index + row, col, row_log)] = v;
         });
     }

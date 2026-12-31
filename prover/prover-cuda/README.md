@@ -92,7 +92,9 @@ and their share of wall time in `attributed_pct`. The leanVM guest stage
 splits cache preparation (`guest_setup`), proving the two bytecode claims
 (`guest_opening`) and the remaining recorded execution (`generate`).
 Nested `whir_detail_ms` spans measure lazy column sums, finish (including
-the first folded commit), subsequent commits, OOD evaluation and combine.
+the first folded commit), subsequent commits, OOD evaluation, combine,
+sumcheck rounds, grinding and openings. Nested `beep_detail_ms` spans split
+n19 into commitments, DEEP rows, sumchecks, grinding and openings.
 Launches are asynchronous, so later spans can include earlier GPU work.
 These spans and `row_sessions` are already included in host wall times.
 Each completed row session reports GPU event time, wall time through tail
@@ -180,7 +182,7 @@ the remaining host cost on a 5090 machine require a separate run with
 ## Wrap server
 
 `prover-server` wraps indexed proofs of any `Blueprint` over HTTP. Each wrap
-verifies the submitted proof, proves n25, bridge n22, n20, n19 and n17 afresh
+verifies the submitted proof, proves n25 or n26, bridge n22, n20, n19 and n17 afresh
 and checks the result with `vmless::verify` before it replies.
 
 ```sh
@@ -205,15 +207,20 @@ proxy that adds both.
 `SuccinctProof::to_bytes` from `starkryoshka-sdk`:
 
 ```json
-{"profile": "rate16", "hash": "keccak256", "vk_hex": "0x...", "public": [10, 1], "proof_hex": "0x..."}
+{"profile": "rate16", "hash": "keccak256", "vk_hex": "0x...", "public": [10, 1], "proof_hex": "0x...", "schedule": "auto"}
 ```
 
 `profile` is `rate16` (`Poseidon2Goldilocks`) or `rate4` (`Poseidon2Rate4`).
 `hash` selects the public values hash, `keccak256` for contracts or
 `poseidon2`. Public words are JSON integers up to 2^64 - 1, so clients must
-not round them to doubles. The reply holds `zkvm_id`, `program_vkey`,
-`inner_vkey`, `chain`, `public_values_hash`, `proof_hex`, `stage_ms`,
-`total_ms` and `cached_fixed`. The server wraps any program, so a reply
+not round them to doubles. The optional `schedule` sets the size of the first
+proof, `n25` for up to 524,288 rows or `n26` for up to 1,048,576. The default
+`auto` picks the smaller one that fits. Rows depend only on the verifying key
+and `hash`, so every proof of a circuit gets the same size. The two sizes are
+separate programs with their own `inner_vkey` and `program_vkey`. The reply
+holds `zkvm_id`, `program_vkey`, `inner_vkey`, `chain`, `public_values_hash`,
+`proof_hex`, the chosen `schedule`, `stage_ms` (the first proof is `n25` or
+`n26`), `total_ms` and `cached_fixed`. The server wraps any program, so a reply
 says nothing about which circuit was proved. Contracts must accept only
 registered keys.
 
@@ -224,18 +231,21 @@ until the process restarts. Wraps are still attempted.
 
 Errors are `{"error": "..."}` with status 400 (malformed HTTP, JSON or hex),
 404, 405, 408 (no complete head within 5 s or body within another 30 s), 413,
-422 (rejected key, public words or proof), 500 (prover failure) or 503 (all
+422 (rejected key, public words or proof, too many rows for the
+schedule, or an n26 wrap on a device that is too small), 500 (prover failure) or 503 (all
 wrap slots busy, with `Retry-After`). A busy server replies before it reads
 the body.
 
 The first wrap of a key commits its fixed wiring and builds the bridge and
-shrink keys. Later wraps reuse them and report `cached_fixed: true`. They still
-rebuild the wiring columns on the host, because the compiler emits them with
-the witness, and fail unless they equal the registered ones. The two public
-hashes and two rates are separate programs.
+shrink keys. Later wraps reuse them and report `cached_fixed: true`. Their
+compiler only emits the witness columns and a fingerprint of the wiring it
+would have written. If the fingerprint differs from the registered one, the
+wrap rebuilds the wiring and fails unless it equals the registered table. The
+two public hashes, two rates and two sizes are separate programs.
 
-A cached key holds about 3 GiB of device memory, and one n25 proof needs
-another 13 GiB. The server therefore lowers `--max-cached-vks` to what fits at
+A cached n25 key holds about 3 GiB of device memory, and one n25 proof needs
+another 13 GiB. At n26 these are 4 and 20 GiB, so n26 needs a card with 32 GB.
+While an n26 wrap runs, idle keys are evicted until its proof fits. The server therefore lowers `--max-cached-vks` to what fits at
 startup, four on an RTX 5090 with two lanes, and reports the result in
 `/health`. Beyond that it evicts the least recently used key that no wrap is
 using. If all are in use, a wrap with a new key waits. Cached keys and running

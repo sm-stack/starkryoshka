@@ -4,7 +4,7 @@ use super::{Air, LeanPcsMembership, RateProfile};
 use crate::{
     leanvm::{
         PUBLIC,
-        build::{Base, Binary, Builder, Hash, Port, Program, hashes::inputs},
+        build::{Binary, Builder, Hash, Port, Program, hashes::inputs},
     },
     proof::{
         Result, RvmError,
@@ -72,10 +72,11 @@ impl Execution {
 }
 
 impl Program for Parameters {
-    fn compile(exec: &Execution) -> Result<(Base, usize)> {
-        let height = 1 << (exec.air().schedule().log_degree - 6);
-        let mut b = Builder::new(height);
-        let sources = arithmetic(&mut b, &exec.w);
+    fn height(exec: &Execution) -> usize {
+        1 << (exec.air().schedule().log_degree - 6)
+    }
+    fn emit(exec: &Execution, b: &mut Builder) -> Result<()> {
+        let sources = arithmetic(b, &exec.w);
         // Source limbs are little endian. Statement::words and PUBLIC are big endian.
         let mut public = inputs(&exec.w, &sources, Input::Public);
         for i in 0..4 {
@@ -87,10 +88,9 @@ impl Program for Parameters {
             }
         }
         match exec.air().0 {
-            RateProfile::Rate16 => hashes::<false>(&mut b, exec, &sources)?,
-            RateProfile::Rate4 => hashes::<true>(&mut b, exec, &sources)?,
+            RateProfile::Rate16 => hashes::<false>(b, exec, &sources),
+            RateProfile::Rate4 => hashes::<true>(b, exec, &sources),
         }
-        Ok(b.finish())
     }
 }
 

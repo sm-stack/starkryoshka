@@ -81,11 +81,9 @@ impl Engine {
         } else {
             (4 * leaves - 1) / 3
         };
-        // Unwritten upper half of recursive D1 must be zero digests.
+        // The upper half of recursive D1 stands for zero digests. It is never
+        // written, hashed or read.
         let mut nodes = gpu.buffer(4 * words)?;
-        if !binary && round == 1 {
-            s.memset_zeros(&mut nodes.slice_mut(4 * points..4 * leaves))?;
-        }
         let (kernel, threads, teams, blocks) = if round == 0 {
             ("tree4096", 512, 1, 32)
         } else {
@@ -136,10 +134,11 @@ impl Engine {
         }
         s.join(&self.consumer)?;
         drop(arena);
-        Tree::new(
+        Tree::padded(
             gpu.clone(),
             nodes,
             leaves as u32,
+            points as u32,
             binary.then_some(Binary::Beep(round)),
         )
     }

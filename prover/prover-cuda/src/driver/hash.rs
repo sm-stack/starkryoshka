@@ -51,16 +51,33 @@ impl Gpu {
         Ok(())
     }
 
-    pub(super) fn tree(&self, arena: &mut Buf, mut count: u32) -> Result<usize> {
+    pub(super) fn tree(&self, arena: &mut Buf, count: u32) -> Result<usize> {
+        self.padded_tree(arena, count, count)
+    }
+
+    /// Hash a tree whose leaves from `active` on are zero digests. Nodes that
+    /// cover only such leaves equal one constant per level. They stay
+    /// unwritten below the last 64 nodes, where no path of an active leaf
+    /// needs them as long as `active` is a multiple of a quarter tree.
+    pub(super) fn padded_tree(
+        &self,
+        arena: &mut Buf,
+        mut count: u32,
+        mut active: u32,
+    ) -> Result<usize> {
         let mut src = 0u32;
+        let mut levels = 0;
         assert!(count >= 64 && count.is_power_of_two() && count.ilog2().is_multiple_of(2));
+        assert!(active > 0 && active <= count && active.is_multiple_of(count / 4));
         while count > 64 {
             let dst = src + 4 * count;
             count /= 4;
+            active /= 4;
+            levels += 1;
             // Keep the medium levels distributed across SMs.
-            let threads = if count <= 4096 { 32 } else { 256 };
+            let threads = if active <= 4096 { 32 } else { 256 };
             let cfg = LaunchConfig {
-                grid_dim: (count.div_ceil(threads), 1, 1),
+                grid_dim: (active.div_ceil(threads), 1, 1),
                 block_dim: (threads, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -70,11 +87,18 @@ impl Gpu {
                 cfg,
                 &mut *arena,
                 &self.keys,
-                &count,
+                &active,
                 &src,
                 &dst
             )?;
             src = dst;
+        }
+        if active < count {
+            let pad = vec![crate::paths::zero_node(levels); (count - active) as usize];
+            let start = (src + 4 * active) as usize;
+            let mut rest = arena.slice_mut(start..(src + 4 * count) as usize);
+            self.stream
+                .memcpy_htod(&lanes(pad.as_flattened()), &mut rest)?;
         }
         let cfg = LaunchConfig {
             grid_dim: (1, 1, 1),

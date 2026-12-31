@@ -122,6 +122,9 @@ pub struct Opening {
     pub blocks: usize,
     /// Siblings of every level from the leaves, in order.
     pub path: Vec<[Digest; 3]>,
+    /// Digests of the leaf and of each node above it, if the reader already
+    /// hashed them. Otherwise empty.
+    pub nodes: Vec<Digest>,
 }
 
 /// Inputs of a query that all queries of one round share.
@@ -354,15 +357,7 @@ impl Circuit {
         w
     }
 
-    fn chain(
-        &mut self,
-        leaf: Var,
-        base: bool,
-        blocks: usize,
-        path: &[[Digest; 3]],
-        index: u64,
-        g: Fp,
-    ) -> [usize; 2] {
+    fn chain(&mut self, leaf: Var, base: bool, opening: &Opening, index: u64, g: Fp) -> [usize; 2] {
         let first = self.chain.len();
         let mut state = [Fp::ZERO; 16];
         state[12..].copy_from_slice(&LEAF);
@@ -377,8 +372,9 @@ impl Circuit {
             point,
             generator,
         };
+        let known = |level: usize| opening.nodes.get(level).copied();
         let mut digest = Digest::default();
-        for b in 0..blocks {
+        for b in 0..opening.blocks {
             let read = leaf.at(4 * b);
             for i in 0..4 {
                 state[3 * i..3 * i + 3].copy_from_slice(&self.get(read.at(i)).0);
@@ -389,11 +385,15 @@ impl Circuit {
             }
             (link.input, link.read, link.first) = (state, Some(read), b == 0);
             self.chain.push(link);
+            if let Some(node) = known(0).filter(|_| b + 1 == opening.blocks) {
+                digest = node;
+                continue;
+            }
             digest.copy_from_slice(&state[..4]);
             Poseidon2::permute(&mut state);
             digest = core::array::from_fn(|i| digest[i] + state[i]);
         }
-        for siblings in path {
+        for (level, siblings) in opening.path.iter().enumerate() {
             let b = (rest & 3) as usize;
             let mut children = [Digest::default(); 4];
             let mut others = siblings.iter();
@@ -419,9 +419,11 @@ impl Circuit {
                 point,
                 generator,
             });
-            digest.copy_from_slice(&state[..4]);
-            Poseidon2::permute(&mut state);
-            digest = core::array::from_fn(|i| digest[i] + state[i]);
+            digest = known(level + 1).unwrap_or_else(|| {
+                digest.copy_from_slice(&state[..4]);
+                Poseidon2::permute(&mut state);
+                core::array::from_fn(|i| digest[i] + state[i])
+            });
         }
         [first, self.chain.len() - 1]
     }
@@ -437,14 +439,7 @@ impl Circuit {
             if let Some(o) = opening {
                 let leaf = self.witnesses(&o.leaf);
                 leaves[i] = Some(leaf);
-                chains[i] = self.chain(
-                    leaf,
-                    openings[1].is_some(),
-                    o.blocks,
-                    &o.path,
-                    position,
-                    generator,
-                );
+                chains[i] = self.chain(leaf, openings[1].is_some(), o, position, generator);
             }
         }
         let batch = self.get(round.batch);
@@ -510,6 +505,7 @@ impl Circuit {
             leaf,
             blocks: 2,
             path: Vec::new(),
+            nodes: Vec::new(),
         };
         self.query(&round, Var::ZERO, [Some(&opening), None]);
         if let Some(leaf) = self.folds[1].last().and_then(|f| f.leaves[0]) {
@@ -582,6 +578,7 @@ impl Circuit {
             leaf: vec![Ef::ZERO; cells],
             blocks: length - levels,
             path: vec![[Digest::default(); 3]; levels],
+            nodes: Vec::new(),
         };
         let mut digest = if trees == 2 {
             base_digest(&opening.leaf)

@@ -223,12 +223,7 @@ fn permute_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
 #[inline]
 fn rounds_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
     for r in 0..4 {
-        for (row, k) in s.iter_mut().zip(&KEYS_16[16 * r..16 * r + 16]) {
-            for x in row.iter_mut() {
-                *x = sbox(*x, k.as_u64());
-            }
-        }
-        external_lazy(s);
+        full_lazy(s, r);
     }
     for k in &KEYS_16[64..64 + PARTIAL] {
         for x in &mut s[0] {
@@ -236,15 +231,21 @@ fn rounds_lazy<const L: usize>(s: &mut [[u64; L]; 16]) {
         }
         internal_lazy(s);
     }
-    for r in 0..4 {
-        let base = 64 + PARTIAL + r * 16;
-        for (row, k) in s.iter_mut().zip(&KEYS_16[base..base + 16]) {
-            for x in row.iter_mut() {
-                *x = sbox(*x, k.as_u64());
-            }
-        }
-        external_lazy(s);
+    for r in 4..8 {
+        full_lazy(s, r);
     }
+}
+
+/// Full round `r` of eight, with its linear layer.
+#[inline]
+fn full_lazy<const L: usize>(s: &mut [[u64; L]; 16], r: usize) {
+    let base = 16 * r + if r < 4 { 0 } else { PARTIAL };
+    for (row, k) in s.iter_mut().zip(&KEYS_16[base..base + 16]) {
+        for x in row.iter_mut() {
+            *x = sbox(*x, k.as_u64());
+        }
+    }
+    external_lazy(s);
 }
 
 #[inline]
@@ -264,6 +265,27 @@ impl Poseidon2 {
         for (x, lane) in s.iter_mut().zip(lanes) {
             *x = Fp::from_u64(lane[0]);
         }
+    }
+    /// As [`Self::permute`], also returning the witness of its S-boxes: the
+    /// state after each full round and the S-box output of each partial one.
+    #[must_use]
+    pub fn trace(input: &[Fp; 16]) -> ([[Fp; 16]; 8], [Fp; PARTIAL]) {
+        let mut s: [[u64; 1]; 16] = core::array::from_fn(|i| [input[i].as_u64()]);
+        let mut states = [[Fp::ZERO; 16]; 8];
+        let mut partial = [Fp::ZERO; PARTIAL];
+        external_lazy(&mut s);
+        for (r, state) in states.iter_mut().enumerate() {
+            if r == 4 {
+                for (y, k) in partial.iter_mut().zip(&KEYS_16[64..]) {
+                    s[0][0] = sbox(s[0][0], k.as_u64());
+                    *y = Fp::from_u64(s[0][0]);
+                    internal_lazy(&mut s);
+                }
+            }
+            full_lazy(&mut s, r);
+            *state = s.map(|[x]| Fp::from_u64(x));
+        }
+        (states, partial)
     }
     /// Four independent Stage A permutations interleaved to hide S-box latency.
     #[inline]

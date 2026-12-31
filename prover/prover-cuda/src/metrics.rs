@@ -1,5 +1,6 @@
 //! One cuda-prove stage at a time. Workers report whole operations, never
-//! individual lanes. WHIR details are nested under the enclosing WHIR time.
+//! individual lanes. WHIR and BEEP details are nested under the enclosing
+//! `whir` and `beep` times.
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
@@ -7,6 +8,7 @@ use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 struct Metrics {
     host: BTreeMap<&'static str, f64>,
     whir: BTreeMap<&'static str, f64>,
+    beep: BTreeMap<&'static str, f64>,
     sessions: Vec<Value>,
     lookups: Vec<&'static str>,
     declined: usize,
@@ -29,6 +31,8 @@ pub fn enable() {
         update(|stage| {
             let map = if name.starts_with("whir_") {
                 &mut stage.whir
+            } else if name.starts_with("beep_") {
+                &mut stage.beep
             } else {
                 &mut stage.host
             };
@@ -77,7 +81,7 @@ pub fn take(wall: f64) -> Value {
         .replace(Metrics::default())
         .unwrap_or_default();
     let covered: f64 = m.host.values().sum();
-    json!({"host_ms":m.host,"whir_detail_ms":m.whir,"row_sessions":m.sessions,"lookups":m.lookups,
+    json!({"host_ms":m.host,"whir_detail_ms":m.whir,"beep_detail_ms":m.beep,"row_sessions":m.sessions,"lookups":m.lookups,
            "bridge_pool":{"hits":m.bridge_hits,"misses":m.bridge_misses,"alloc_ms":m.bridge_alloc_ms},
            "declined":m.declined,"peak_vram_bytes":m.peak,
            "attributed_pct":100.*covered/wall.max(f64::EPSILON)})
@@ -89,6 +93,7 @@ fn nested_timings_and_row_counters_are_stage_local() {
     update(|s| {
         s.host.insert("whir", 90.);
         s.whir.insert("whir_ood", 15.);
+        s.beep.insert("beep_open", 4.);
     });
     sample(25);
     sample(12);
@@ -101,6 +106,7 @@ fn nested_timings_and_row_counters_are_stage_local() {
     let stage = take(100.);
     assert_eq!(stage["host_ms"]["whir"], 90.);
     assert_eq!(stage["whir_detail_ms"]["whir_ood"], 15.);
+    assert_eq!(stage["beep_detail_ms"]["beep_open"], 4.);
     assert_eq!(stage["attributed_pct"], 90.);
     assert_eq!(stage["peak_vram_bytes"], 25);
     assert_eq!(stage["lookups"], json!(["first", "second"]));

@@ -2,24 +2,31 @@
 //! feature the stages run on the installed device, otherwise on the CPU.
 use crate::{
     budget::{Budget, Permit},
-    cache::Cache,
-    stages::{FIXED_GIB, Fixed, Keys, Lane, N25_GIB, Observer, Tail, reuse},
+    cache::{Cache, Need},
+    stages::{
+        FIXED_GIB, FIXED_N26_GIB, Fixed, Keys, Lane, N25_GIB, N26_GIB, Observer, Tail, reuse,
+    },
 };
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_gkr_keccak::{BlueprintVk, SuccinctProof};
 use starkryoshka_leanpcs::Poseidon2;
 use starkryoshka_rvm::{
     gkr_keccak::BlueprintExecution,
-    proof::late::{self, Prover},
+    proof::{
+        RvmError,
+        late::{self, Prover},
+    },
     registry::chain_vkey,
 };
-use starkryoshka_transcript::{phase, poseidon2::encode};
+use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
 use std::{
     fmt,
     sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
 
+/// Size of the first recursive proof.
+pub use starkryoshka_rvm::gkr_keccak::BlueprintSchedule as WrapSchedule;
 /// Digest of the public words that the L1 statement exposes.
 pub use starkryoshka_rvm::gkr_keccak::PublicHash as WrapHash;
 /// Rate of the submitted proof.
@@ -28,7 +35,8 @@ pub use starkryoshka_rvm::leanpcs::RateProfile as WrapProfile;
 /// Most wraps that can share the prover's worker pool.
 pub const MAX_LANES: usize = 8;
 /// Default number of cached keys. A device lowers it to its memory. On the
-/// CPU each key keeps a 256 MiB table in RAM and its tree in a scratch file.
+/// CPU each key keeps its fixed table, 256 MiB at n25 and 512 MiB at n26, in
+/// RAM and its tree in a scratch file.
 pub const DEFAULT_CACHED_VKS: usize = if cfg!(feature = "cuda") { 32 } else { 4 };
 
 /// One indexed proof under its encoded verifying key.
@@ -41,6 +49,9 @@ pub struct WrapRequest {
     pub public: Vec<u64>,
     /// `SuccinctProof::to_bytes`.
     pub proof_bytes: Vec<u8>,
+    /// Size of the first proof, or `None` for the smallest that fits. Each
+    /// size is a program of its own with its own keys.
+    pub schedule: Option<WrapSchedule>,
 }
 
 /// A verified L1 proof and its statement.
@@ -55,6 +66,8 @@ pub struct WrapResponse {
     pub chain: Vec<[u8; 32]>,
     pub public_values_hash: [u8; 32],
     pub proof: Vec<u8>,
+    /// Size of the first proof, also the name of its stage.
+    pub schedule: WrapSchedule,
     /// Wall time of each step in order, including waits for device memory.
     pub stage_ms: Vec<(&'static str, f64)>,
     pub total_ms: f64,
@@ -77,15 +90,34 @@ impl fmt::Display for WrapError {
 }
 impl std::error::Error for WrapError {}
 
-/// Everything that depends only on the verifying key and public hash.
+/// Everything that depends only on the verifying key, public hash and size.
 struct Program {
     fixed: Fixed,
     keys: OnceLock<Keys>,
     // Returned only after the commitment above is gone.
     _memory: Option<Permit<Arc<Budget>>>,
 }
-// Profile, public hash, key commitment and index root.
-type ProgramId = (WrapProfile, WrapHash, [u8; 40], [u8; 32]);
+// The index root and commitment identify a verifying key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProgramId {
+    profile: WrapProfile,
+    hash: WrapHash,
+    schedule: WrapSchedule,
+    commitment: [u8; 40],
+    index_root: [u8; 32],
+}
+
+/// Device memory of the registered wiring and of the largest stage.
+fn need(schedule: WrapSchedule) -> Need {
+    let (resident, stage) = match schedule {
+        WrapSchedule::N25 => (FIXED_GIB, N25_GIB),
+        WrapSchedule::N26 => (FIXED_N26_GIB, N26_GIB),
+    };
+    Need {
+        resident: resident << 30,
+        stage: stage << 30,
+    }
+}
 
 /// Long-lived prover state. Calls to [`Self::wrap`] may run concurrently.
 pub struct WrapService {
@@ -113,10 +145,11 @@ impl WrapService {
         } else {
             (None, max_cached_vks)
         };
+        let memory = budget.as_ref().map_or(u64::MAX, |b| b.total());
         Ok(Self {
             lanes: Lanes::new(lanes),
             budget,
-            programs: Cache::new(capacity),
+            programs: Cache::new(capacity, memory),
         })
     }
     pub fn lanes(&self) -> usize {
@@ -154,15 +187,21 @@ impl WrapService {
         let lane = self.lanes.acquire();
         clock.lap("queue");
         // This runs `verify_succinct` while recording it.
-        let exec = BlueprintExecution::with_public_hash(vk, &request.public, &proof, request.hash)
-            .map_err(|e| WrapError::Invalid(format!("proof rejected: {e}")))?;
+        let schedule = request.schedule;
+        let exec =
+            BlueprintExecution::with_schedule(vk, &request.public, &proof, request.hash, schedule)
+                .map_err(|e| WrapError::Invalid(rejection(schedule, &e)))?;
         clock.lap("client");
-        let id = (
-            request.profile,
-            request.hash,
-            vk.commitment(),
-            encode(vk.index_root()),
-        );
+        let id = ProgramId {
+            profile: request.profile,
+            hash: request.hash,
+            schedule: exec.schedule(),
+            commitment: vk.commitment(),
+            index_root: encode(vk.index_root()),
+        };
+        if let Some(budget) = &self.budget {
+            check_memory(exec.schedule(), budget.total()).map_err(WrapError::Invalid)?;
+        }
         self.prove(lane.index, id, exec, clock)
             .map_err(|e| WrapError::Internal(e.to_string()))
     }
@@ -179,12 +218,16 @@ impl WrapService {
             budget: self.budget.as_deref(),
         };
         let air = exec.air();
-        let lease = self.programs.lease(id);
+        let need = need(id.schedule);
+        clock.first = id.schedule.name();
+        let lease = self.programs.lease(id, need);
         let timer = phase("prep");
-        // The compiler emits the fixed columns together with the witness.
-        let mut base = exec.base()?;
+        // The compiler emits the fixed columns together with the witness. For
+        // a registered program it only checks that they would be the same.
+        let registered = lease.get().and_then(|p| p.fixed.registered());
+        let (mut base, wiring) = prover_pool()?.install(|| exec.base_with(registered))?;
         let (program, cached_fixed) = lease.get_or_build(|| {
-            let memory = self.budget.as_ref().map(|b| b.reserve(FIXED_GIB << 30));
+            let memory = self.budget.as_ref().map(|b| b.reserve(need.resident));
             let table = base.columns[0].clone();
             // The reservation already covers this commitment.
             let commitment = lane.run(0, || late::FixedCommitment::new(&air, table.clone()))??;
@@ -193,6 +236,7 @@ impl WrapService {
                     key: exec.key(commitment.commitment()),
                     table,
                     commitment,
+                    wiring,
                 },
                 keys: OnceLock::new(),
                 _memory: memory,
@@ -202,6 +246,7 @@ impl WrapService {
             table,
             key,
             commitment,
+            ..
         } = &program.fixed;
         if cached_fixed {
             reuse(table, &mut base.columns[0])?;
@@ -213,7 +258,7 @@ impl WrapService {
         };
         drop(timer);
         clock.lap("prep");
-        let first = lane.run(N25_GIB, || {
+        let first = lane.run(need.stage >> 30, || {
             late::prove_prepared(&air, key, public, &exec, Some(commitment), (base, None))
         })??;
         drop(exec);
@@ -237,6 +282,7 @@ impl WrapService {
             chain: chain.map(encode).to_vec(),
             public_values_hash: outer.public_values_hash,
             proof,
+            schedule: id.schedule,
             total_ms: ms(clock.start),
             stage_ms: clock.laps,
             cached_fixed,
@@ -244,18 +290,39 @@ impl WrapService {
     }
 }
 
-/// Registered trees that fit beside one first proof, the largest stage.
-/// Stages then always make progress, whatever is cached.
-fn resident_capacity(memory: u64, requested: usize) -> crate::Result<usize> {
-    let fit = memory.saturating_sub(N25_GIB << 30) / (FIXED_GIB << 30);
-    if fit == 0 {
+fn rejection(schedule: Option<WrapSchedule>, error: &RvmError) -> String {
+    let largest = schedule.unwrap_or(WrapSchedule::N26);
+    // The recorded proof may be valid but have more rows than its size holds.
+    let hint = match error {
+        RvmError::Statement => format!(
+            ", or its verification exceeds the {} rows of {}",
+            largest.height(),
+            largest.name()
+        ),
+        _ => String::new(),
+    };
+    format!("proof rejected: {error}{hint}")
+}
+
+/// The device must hold one first proof beside its own fixed tree.
+fn check_memory(schedule: WrapSchedule, memory: u64) -> Result<(), String> {
+    let Need { resident, stage } = need(schedule);
+    if resident + stage > memory {
         return Err(format!(
-            "wrapping needs {} GiB of free device memory, found {:.1}",
-            N25_GIB + FIXED_GIB,
+            "wrapping at {} needs {} GiB of free device memory, found {:.1}",
+            schedule.name(),
+            (resident + stage) >> 30,
             memory as f64 / f64::from(1 << 30)
-        )
-        .into());
+        ));
     }
+    Ok(())
+}
+
+/// Registered n25 trees that fit beside one n25 proof. The cache also counts
+/// bytes, so that fewer entries are kept while n26 proofs are in use.
+fn resident_capacity(memory: u64, requested: usize) -> crate::Result<usize> {
+    check_memory(WrapSchedule::N25, memory)?;
+    let fit = memory.saturating_sub(N25_GIB << 30) / (FIXED_GIB << 30);
     Ok(requested.min(usize::try_from(fit)?))
 }
 
@@ -266,6 +333,8 @@ fn ms(start: Instant) -> f64 {
 struct Clock {
     start: Instant,
     last: Instant,
+    /// Name of the first proof.
+    first: &'static str,
     laps: Vec<(&'static str, f64)>,
 }
 impl Clock {
@@ -274,6 +343,7 @@ impl Clock {
         Self {
             start: now,
             last: now,
+            first: WrapSchedule::default().name(),
             laps: Vec::new(),
         }
     }
@@ -284,7 +354,7 @@ impl Clock {
 }
 impl Observer for Clock {
     fn proof(&mut self, stage: usize, _: &[u8]) -> crate::Result<()> {
-        self.lap(["n25", "n22", "n20", "n19", "n17"][stage]);
+        self.lap([self.first, "n22", "n20", "n19", "n17"][stage]);
         Ok(())
     }
 }
@@ -345,6 +415,56 @@ mod tests {
         for memory in [0, gib(13), gib(16) - 1] {
             assert!(resident_capacity(memory, 32).is_err());
         }
+        // A 24 GB card serves n25 but refuses n26 instead of waiting for it.
+        assert!(check_memory(WrapSchedule::N26, gib(24)).is_ok());
+        assert!(check_memory(WrapSchedule::N25, gib(20)).is_ok());
+        let error = check_memory(WrapSchedule::N26, gib(20)).unwrap_err();
+        assert_eq!(
+            error,
+            "wrapping at n26 needs 24 GiB of free device memory, found 20.0"
+        );
+    }
+
+    #[test]
+    fn schedules_never_share_a_cache_entry_or_a_label() {
+        let id = |schedule| ProgramId {
+            profile: WrapProfile::Rate4,
+            hash: WrapHash::Keccak256,
+            schedule,
+            commitment: [7; 40],
+            index_root: [8; 32],
+        };
+        let cache = Cache::<ProgramId, u8>::new(4, u64::MAX);
+        for (i, schedule) in (0..).zip(WrapSchedule::ALL) {
+            let lease = cache.lease(id(schedule), need(schedule));
+            assert_eq!(lease.get_or_build(|| Ok(i)).unwrap(), (&i, false));
+            let mut clock = Clock::start();
+            clock.first = schedule.name();
+            for stage in 0..5 {
+                clock.proof(stage, &[]).unwrap();
+            }
+            let names: Vec<_> = clock.laps.iter().map(|lap| lap.0).collect();
+            assert_eq!(
+                names,
+                [["n25", "n26"][i as usize], "n22", "n20", "n19", "n17"]
+            );
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache
+                .lease(id(WrapSchedule::N26), need(WrapSchedule::N26))
+                .get(),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn rejections_name_the_row_limit() {
+        let reason = |schedule| rejection(schedule, &RvmError::Statement);
+        assert!(reason(Some(WrapSchedule::N25)).ends_with("exceeds the 524288 rows of n25"));
+        assert!(reason(None).ends_with("exceeds the 1048576 rows of n26"));
+        let relation = rejection(None, &RvmError::Relation);
+        assert_eq!(relation, "proof rejected: RVM Relation");
     }
 
     #[test]
@@ -390,6 +510,7 @@ mod tests {
             vk_bytes: vk.to_bytes(),
             public: vec![1],
             proof_bytes: proof.to_bytes(),
+            schedule: None,
         };
         let reject = |change: fn(&mut WrapRequest), message: &str| {
             let mut bad = request.clone();
@@ -431,6 +552,7 @@ mod tests {
             vk_bytes: key.vk().to_bytes(),
             public: public.clone(),
             proof_bytes: client()?.to_bytes(),
+            schedule: None,
         };
         let service = WrapService::new(1, 32)?;
         let cold = service.wrap(&request)?;
@@ -458,6 +580,124 @@ mod tests {
             vmless::verify(statement, PROOF)?;
             vmless::verify(statement, &response.proof)?;
         }
+        Ok(())
+    }
+
+    /// Wrap one request twice. The warm proof must equal the cold one and both
+    /// must verify under the returned statement.
+    fn cold_and_warm(service: &WrapService, request: &WrapRequest) -> crate::Result<WrapResponse> {
+        let cold = service.wrap(request)?;
+        let warm = service.wrap(request)?;
+        for (pass, response) in [("cold", &cold), ("warm", &warm)] {
+            let (total, stages) = (response.total_ms, &response.stage_ms);
+            println!(
+                "{} {pass} {total:.0} ms {stages:?}",
+                response.schedule.name()
+            );
+            let first = stages.iter().find(|s| s.0.starts_with("n2"));
+            assert_eq!(first.unwrap().0, response.schedule.name());
+            assert_eq!(
+                response.public_values_hash,
+                request.hash.digest(&request.public)
+            );
+            let statement = PublicInputs {
+                zkvm_id: response.zkvm_id,
+                program_vkey: response.program_vkey,
+                public_values_hash: response.public_values_hash,
+            };
+            vmless::verify(statement, &response.proof)?;
+        }
+        assert!(!cold.cached_fixed && warm.cached_fixed);
+        assert_eq!(cold.schedule, warm.schedule);
+        assert_eq!(cold.program_vkey, warm.program_vkey);
+        assert_eq!(cold.inner_vkey, warm.inner_vkey);
+        assert_eq!(cold.chain, warm.chain);
+        assert!(cold.proof == warm.proof, "warm wrap changed the proof");
+        Ok(warm)
+    }
+
+    /// A small circuit fits n25. An explicit n26 is a separate program.
+    #[test]
+    #[ignore = "proves n26 and n25 chains twice, run in release or on a device"]
+    fn wrap_blueprint_rate4_keccak_n26() -> crate::Result<()> {
+        let (blueprint, inputs, public) = sdk_example()?;
+        let key = blueprint.preprocess::<Poseidon2<true>>()?;
+        let proof = key.prove_succinct(&inputs, &public);
+        let mut request = WrapRequest {
+            profile: WrapProfile::Rate4,
+            hash: WrapHash::Keccak256,
+            vk_bytes: key.vk().to_bytes(),
+            public,
+            proof_bytes: proof.map_err(|_| "client")?.to_bytes(),
+            schedule: Some(WrapSchedule::N26),
+        };
+        let service = WrapService::new(1, 32)?;
+        let large = cold_and_warm(&service, &request)?;
+        assert_eq!(large.schedule, WrapSchedule::N26);
+        request.schedule = None;
+        let small = cold_and_warm(&service, &request)?;
+        assert_eq!(small.schedule, WrapSchedule::N25);
+        assert_ne!(small.inner_vkey, large.inner_vkey);
+        assert_ne!(small.program_vkey, large.program_vkey);
+        assert_eq!(small.public_values_hash, large.public_values_hash);
+        // Both keys stay cached, and returning to n26 changes nothing.
+        assert_eq!(service.cached_vks(), 2);
+        request.schedule = Some(WrapSchedule::N26);
+        let again = service.wrap(&request)?;
+        assert!(again.cached_fixed && again.proof == large.proof);
+        Ok(())
+    }
+
+    /// 65,536 permutations at Rate4 with a Keccak-256 public hash exceed the
+    /// rows of n25, so the automatic choice is n26.
+    #[test]
+    #[ignore = "proves a 65,536 permutation client and n26 twice, run on a device"]
+    fn wrap_blueprint_rate4_keccak_65536_n26() -> crate::Result<()> {
+        use starkryoshka_leanpcs::sponge_block;
+        use starkryoshka_sdk::{CircuitBuilder, Inputs};
+        // The 17-lane first message takes two permutations.
+        const ROUNDS: usize = (1 << 15) - 1;
+        let mut c = CircuitBuilder::new();
+        let seed = c.private_word64();
+        let mut digest = c.keccak256(&[seed; 17]);
+        for _ in 0..ROUNDS {
+            digest = c.keccak256(&digest);
+        }
+        let expected = c.public_digest();
+        c.assert_eq_digest(digest, expected);
+        let blueprint = c.compile().map_err(|_| "compile")?;
+        assert_eq!(blueprint.batch_size(), 1 << 16);
+
+        let mut digest = sponge_block(&[7; 136], 1);
+        for _ in 0..ROUNDS {
+            digest = sponge_block(&digest[..32], 1);
+        }
+        let words = digest[..32].as_chunks().0;
+        let public: Vec<u64> = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+        let inputs = Inputs {
+            words: vec![u64::from_le_bytes([7; 8])],
+            bits: Vec::new(),
+        };
+        let key = blueprint.preprocess::<Poseidon2<true>>()?;
+        let proof = key.prove_succinct(&inputs, &public);
+        let mut request = WrapRequest {
+            profile: WrapProfile::Rate4,
+            hash: WrapHash::Keccak256,
+            vk_bytes: key.vk().to_bytes(),
+            public,
+            proof_bytes: proof.map_err(|_| "client")?.to_bytes(),
+            schedule: None,
+        };
+        let service = WrapService::new(1, 32)?;
+        assert_eq!(
+            cold_and_warm(&service, &request)?.schedule,
+            WrapSchedule::N26
+        );
+        request.schedule = Some(WrapSchedule::N25);
+        assert!(matches!(
+            service.wrap(&request),
+            Err(WrapError::Invalid(e)) if e.contains("524288 rows of n25")
+        ));
         Ok(())
     }
 }

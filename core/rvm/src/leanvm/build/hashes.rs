@@ -114,8 +114,7 @@ impl Builder {
                         let constant = rc.to_le_bytes()[k];
                         v ^= constant;
                         for h in 0..8 {
-                            self.fixed[slot(self.height, row, 32 + h)] =
-                                bit(u64::from(constant), h);
+                            self.fix(row, 32 + h, bit(u64::from(constant), h));
                         }
                     }
                     out[index][k] = self.give_byte(row, 4 * j + 3, v);

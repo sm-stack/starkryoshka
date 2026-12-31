@@ -11,11 +11,12 @@ use starkryoshka_prover_cuda::{
 };
 use starkryoshka_rvm::{
     self as rvm,
+    leanvm::Wiring,
     leanvm::{Execution, LeanVm},
     proof::late::{self, Prover},
 };
 use starkryoshka_sp1_verifier::{self as sp1, Shrink};
-use starkryoshka_transcript::{phase, poseidon2::encode};
+use starkryoshka_transcript::{phase, poseidon2::encode, prover_pool};
 use starkryoshka_zisk_verifier::{self as zisk, Vadcop};
 use std::{
     process::ExitCode,
@@ -170,6 +171,7 @@ impl Warm {
     fn fixed(
         &self,
         table: &mut Arc<Vec<Fp>>,
+        wiring: Option<Wiring>,
         register: impl FnOnce(&Arc<Vec<Fp>>) -> Result<(late::Key, late::FixedCommitment)>,
     ) -> Result<&Fixed> {
         if let Some(fixed) = self.fixed.get() {
@@ -181,6 +183,7 @@ impl Warm {
             table: table.clone(),
             key,
             commitment,
+            wiring,
         }))
     }
 }
@@ -262,7 +265,7 @@ impl<'a> Run<'a> {
                 )?;
                 let mut table = exec.base()?.columns[0].clone();
                 let register = |_: &_| Ok(exec.checked_registration_with_fixed()?);
-                let fixed = self.warm.fixed(&mut table, register)?;
+                let fixed = self.warm.fixed(&mut table, None, register)?;
                 let key = fixed.key;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Zisk,
@@ -290,7 +293,7 @@ impl<'a> Run<'a> {
                     (exec, tables, Some((key, fixed)))
                 };
                 let register = |_: &_| registered.ok_or_else(|| "SP1 registration".into());
-                let fixed = self.warm.fixed(&mut tables.0.columns[0], register)?;
+                let fixed = self.warm.fixed(&mut tables.0.columns[0], None, register)?;
                 let key = fixed.key;
                 let public = PublicInputs {
                     zkvm_id: ZkVmId::Sp1,
@@ -373,8 +376,9 @@ impl<'a> Run<'a> {
         reference: Option<&[u8]>,
     ) -> Result<()> {
         let timer = phase("prep");
-        let mut base = exec.base()?;
-        let fixed = self.warm.fixed(&mut base.columns[0], |table| {
+        let known = self.warm.fixed.get().and_then(Fixed::registered);
+        let (mut base, wiring) = prover_pool()?.install(|| exec.base_with(known))?;
+        let fixed = self.warm.fixed(&mut base.columns[0], wiring, |table| {
             let fixed = late::FixedCommitment::new(&air, table.clone())?;
             Ok((registered(&exec, fixed.commitment()), fixed))
         })?;

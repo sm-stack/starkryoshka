@@ -31,7 +31,7 @@ fn evaluate(wires: &[Wire], words: &[Word]) -> lift::Lift {
 
 impl Replay {
     pub(in crate::leanvm) fn new(exec: &Execution, rel: &Relation) -> Result<Self> {
-        let (base, n) = exec.compile()?;
+        let Compiled { base, rows: n, .. } = exec.compile()?;
         let (one, arithmetic) = exec.first_trace(&base, n, &rel.point)?;
         let two = Execution::second_with(&base, n, &rel.point, &one, &rel.bus)?;
         let words = exec.w.cells.iter().map(|c| c.word).collect();
@@ -133,7 +133,11 @@ impl Replay {
         assert_ne!(point.quotient, old.quotient);
         let mut delta = [Ef::ZERO, old.quotient - point.quotient, Ef::ZERO];
         rel.point = point;
-        let ([fixed, main], n) = exec.compile()?;
+        let Compiled {
+            base: [fixed, main],
+            rows: n,
+            ..
+        } = exec.compile()?;
         assert!(fixed == self.base[0], "mutation changed fixed wiring");
         drop(fixed);
         for (i, (prev, next)) in self.base[1].chunks(256).zip(main.chunks(256)).enumerate() {

@@ -19,10 +19,7 @@ use crate::{
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_adapter_common::PublicInputs;
-use starkryoshka_transcript::{
-    poseidon2::{Poseidon2, StageATranscript},
-    protocol::Coins,
-};
+use starkryoshka_transcript::{poseidon2::StageATranscript, protocol::Coins};
 
 const ROWS: usize = 1 << LOG;
 struct Builder {
@@ -45,8 +42,8 @@ impl Builder {
             .push(16 * (row - FIRST) + j);
         self.ef(row, j, c.get(var));
     }
-    fn perm(&mut self, p: usize, input: &[Fp; 16]) {
-        permutation(input, None, |r, i, v| self.set(3 * p + r, i, v));
+    fn perm(&mut self, p: usize, input: &[Fp; 16]) -> [Fp; 16] {
+        permutation(input, |r, i, v| self.set(3 * p + r, i, v))
     }
     fn hashes(&mut self, c: &Circuit) {
         self.perm(0, &[Fp::ZERO; 16]);
@@ -225,8 +222,7 @@ impl Builder {
         state[12] = air::HASH_TAG;
         for (p, chunk) in lanes.as_chunks::<12>().0.iter().enumerate() {
             state[..12].copy_from_slice(chunk);
-            self.perm(p + 1, &state);
-            Poseidon2::permute(&mut state);
+            state = self.perm(p + 1, &state);
         }
         // The tape begins on the last image permutation. Its rate has
         // no circuit consumers and occupies four singleton cycles.
@@ -382,6 +378,27 @@ pub struct OneTreePrefix {
     pub value: Ef,
 }
 
+/// Batch the openings into one inner product with the table. Returns its
+/// weights and value.
+fn opening_weights(openings: &[Ef], eq: &[Ef], eta: Ef) -> (Vec<Ef>, Ef) {
+    let mut powers = [Ef::ONE; MAIN_OPENINGS];
+    for j in 1..MAIN_OPENINGS {
+        powers[j] = powers[j - 1] * eta;
+    }
+    let value = openings.iter().zip(&powers).map(|(&x, &p)| x * p).sum();
+    // The last openings read the first columns again, one row further.
+    let mut dense = vec![Ef::ZERO; 64 * ROWS];
+    let columns = dense.par_chunks_exact_mut(ROWS).enumerate();
+    columns.for_each(|(col, column)| {
+        for (shift, &power) in powers[col..].iter().step_by(64).enumerate() {
+            for (weight, &e) in column[shift..].iter_mut().zip(eq) {
+                *weight += power * e;
+            }
+        }
+    });
+    (dense, value)
+}
+
 /// Prove the copy sum and row identities. The caller supplies the seed
 /// *after* the BEEP commitment and its four DEEP answers. Only private
 /// GKR and zerocheck messages appear in the returned `bytes`. The public
@@ -470,17 +487,7 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
     if terminal(&words, machine) != claim {
         return Err(RvmError::Relation);
     }
-    let eq = eq_table(&published[9..22]);
-    let mut dense = vec![Ef::ZERO; 64 * ROWS];
-    let mut power = Ef::ONE;
-    let mut value = Ef::ZERO;
-    for (j, &x) in openings.iter().enumerate() {
-        for i in j / 64..ROWS {
-            dense[slot(i, j % 64, LOG)] += power * eq[i - j / 64];
-        }
-        value += x * power;
-        power *= eta;
-    }
+    let (dense, value) = opening_weights(openings, &eq_table(&published[9..22]), eta);
     Ok(OneTreePrefix {
         bytes,
         state: t.state(),
@@ -494,7 +501,7 @@ pub fn prefix(public: PublicInputs, table: &[Fp], seed: Digest) -> Result<OneTre
 mod tests {
     use super::*;
     use starkryoshka_adapter_common::ZkVmId;
-    use starkryoshka_transcript::poseidon2::decode;
+    use starkryoshka_transcript::poseidon2::{Poseidon2, decode};
 
     #[test]
     fn fixed_image_and_geometry_across_guests() -> Result<()> {

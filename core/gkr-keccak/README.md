@@ -347,6 +347,11 @@ and public input sizes.
 | 32768 | 19 | 23 | 449,324 | 502,239 |
 | 65536 | 20 | 24 | 460,585 | 515,062 |
 
+These rows use the Poseidon2 public hash. Keccak-256 adds about 10,650 rows
+for up to 12 public words, so B = 65536 at Rate4 no longer fits the 524,288
+rows of N25. `BlueprintExecution::with_schedule` proves it at N26, with
+1,048,576 rows, a separate shape tag and separate keys.
+
 ### Historical depth-32 Blueprint benchmarks (v1)
 
 Apple M4 Pro, shared machine, release build, Keccak-256 application,
@@ -565,7 +570,8 @@ survives at least one Frobenius row by independence of the polynomial basis
 (Moore matrix). Undoing that block's Frobenius gives a nonzero linear form
 in g. Conditional on survival the remaining test is linear in f. The N25
 wrapper uses measured depth-32 row and equality counts (306,810 and 91
-at Rate16, 334,014 and 112 at Rate4). N26 is a sizing comparison.
+at Rate16, 334,014 and 112 at Rate4). The N26 column applies the same counts
+to the larger schedule.
 The RVM checks the masking rank during native admission. The binary AIR
 does not certify this privacy condition. The registered wrapper comparison covers the two Poseidon2 suites.
 

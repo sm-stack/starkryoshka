@@ -1,5 +1,5 @@
 extern crate std;
-use super::*;
+use super::{build::Compiled, *};
 use crate::{
     Policy,
     layout::{MAX_CELLS, PORTS},
@@ -71,7 +71,11 @@ fn leanvm_materialized() -> Result<(), crate::RvmError> {
             )
             .map_err(|_| crate::RvmError::Relation)?;
         }
-        let ([fixed, main], n) = exec.compile()?;
+        let Compiled {
+            base: [fixed, main],
+            rows: n,
+            ..
+        } = exec.compile()?;
         drop(main);
         let count = |op: usize| {
             fixed[op * build::HEIGHT..][..n]
@@ -139,7 +143,11 @@ fn second_aggregate_has_registered_wiring() -> Result<(), std::boxed::Box<dyn st
         root,
         opening,
     )?;
-    let ([fixed, main], n) = exec.compile()?;
+    let Compiled {
+        base: [fixed, main],
+        rows: n,
+        ..
+    } = exec.compile()?;
     drop(main);
     drop(exec);
     assert_eq!(n, 432_978);
@@ -192,7 +200,7 @@ fn oracle_parity() -> Result<(), std::boxed::Box<dyn std::error::Error>> {
     verify_aggregate(&guest, &claims, vectors::PROOF)?;
     let exec = execution()?;
     let relation = relation(&exec)?;
-    let (base, n) = exec.compile()?;
+    let Compiled { base, rows: n, .. } = exec.compile()?;
     let one = exec.first_with(&base, n, &relation.point)?;
     let two = Execution::second_with(&base, n, &relation.point, &one, &relation.bus)?;
     // Match transport offsets to the actual source slots, including all

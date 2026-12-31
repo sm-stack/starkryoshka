@@ -1,10 +1,9 @@
 //! Trace of a complete circuit and a row-by-row self check.
 
-use crate::gadgets::{external, full, internal, partial_key, sbox};
 use alloc::{vec, vec::Vec};
 use rayon::prelude::*;
 use starkryoshka_field::{Ef, Fp};
-use starkryoshka_transcript::poseidon2::Digest;
+use starkryoshka_transcript::poseidon2::{Digest, Poseidon2};
 
 use crate::{
     RvmError,
@@ -134,59 +133,93 @@ pub struct Trace<M = Layout> {
     pub program: Digest,
 }
 
-/// Columns of the three rows of one permutation. Tests add an error to one
+// Cells of the state after each full round.
+const FULL: [(usize, usize); 8] = [
+    (0, p2::F1),
+    (0, p2::F1 + 16),
+    (0, p2::F1 + 32),
+    (1, p2::F4),
+    (1, p2::F5),
+    (2, p2::F6),
+    (2, p2::F7),
+    (2, p2::OUT),
+];
+
+/// Columns of the three rows of one permutation. Returns its output.
+pub(crate) fn permutation(input: &[Fp; 16], mut set: impl FnMut(usize, usize, Fp)) -> [Fp; 16] {
+    let (states, partial) = Poseidon2::trace(input);
+    lay_out(input, &states, &partial, &mut set);
+    states[7]
+}
+
+fn lay_out(
+    input: &[Fp; 16],
+    states: &[[Fp; 16]; 8],
+    partial: &[Fp; 22],
+    set: &mut impl FnMut(usize, usize, Fp),
+) {
+    let mut all = |row, at, values: &[Fp]| {
+        for (i, &x) in values.iter().enumerate() {
+            set(row, at + i, x);
+        }
+    };
+    all(0, p2::S_IN, input);
+    for ((row, at), state) in FULL.into_iter().zip(states) {
+        all(row, at, state);
+    }
+    all(1, p2::PARTIAL, partial);
+    all(1, p2::CARRY, &input[..4]);
+    all(2, p2::CARRY, &input[..4]);
+}
+
+/// The same columns from the gadgets of the AIR, with an error added to one
 /// lane after one round, counting all 30 rounds.
-pub(crate) fn permutation(
+#[cfg(test)]
+pub(crate) fn faulty_permutation(
     input: &[Fp; 16],
     error: Option<(usize, usize)>,
     mut set: impl FnMut(usize, usize, Fp),
 ) {
-    let mut state = |row, at, s: &[Ef; 16]| {
-        for (i, x) in s.iter().enumerate() {
-            set(row, at + i, x.0[0]);
-        }
-    };
+    use crate::gadgets::{external, full, internal, partial_key, sbox};
+
     let mut s = input.map(Ef::from_base);
-    state(0, p2::S_IN, &s);
     external(&mut s);
-    let full = |s: &[Ef; 16], r: usize, round: usize| {
-        let mut out = full(s, r);
-        if let Some((_, lane)) = error.filter(|e| e.0 == round) {
-            out[lane] += Ef::ONE;
-        }
-        out
-    };
-    for r in 0..4 {
-        s = full(&s, r, r);
-        let (row, at) = if r < 3 {
-            (0, p2::F1 + 16 * r)
-        } else {
-            (1, p2::F4)
-        };
-        state(row, at, &s);
-    }
     let mut partial = [Fp::ZERO; 22];
-    for (j, y) in partial.iter_mut().enumerate() {
-        s[0] = sbox(s[0] + partial_key(j));
-        if error == Some((4 + j, 0)) {
-            s[0] += Ef::ONE;
+    let states = core::array::from_fn(|r| {
+        if r == 4 {
+            for (j, y) in partial.iter_mut().enumerate() {
+                s[0] = sbox(s[0] + partial_key(j));
+                if error == Some((4 + j, 0)) {
+                    s[0] += Ef::ONE;
+                }
+                *y = s[0].0[0];
+                internal(&mut s);
+            }
         }
-        *y = s[0].0[0];
-        internal(&mut s);
-    }
-    for (r, (row, at)) in [(1, p2::F5), (2, p2::F6), (2, p2::F7), (2, p2::OUT)]
-        .into_iter()
-        .enumerate()
-    {
-        s = full(&s, r + 4, 26 + r);
-        state(row, at, &s);
-    }
-    for (i, &y) in partial.iter().enumerate() {
-        set(1, p2::PARTIAL + i, y);
-    }
-    for (i, &x) in input[..4].iter().enumerate() {
-        set(1, p2::CARRY + i, x);
-        set(2, p2::CARRY + i, x);
+        s = full(&s, r);
+        let round = if r < 4 { r } else { r + 22 };
+        if let Some((_, lane)) = error.filter(|e| e.0 == round) {
+            s[lane] += Ef::ONE;
+        }
+        s.map(|x| x.0[0])
+    });
+    lay_out(input, &states, &partial, &mut set);
+}
+
+#[test]
+fn traced_permutation_matches_the_gadgets() {
+    let mut input: [Fp; 16] = core::array::from_fn(|i| Fp::from_u64(i as u64));
+    for case in 0..64 {
+        let mut cells = [[Fp::ZERO; COLS]; 3];
+        let output = permutation(&input, |r, c, v| cells[r][c] = v);
+        let mut expected = [[Fp::ZERO; COLS]; 3];
+        faulty_permutation(&input, None, |r, c, v| expected[r][c] = v);
+        assert_eq!(cells, expected);
+        let mut state = input;
+        Poseidon2::permute(&mut state);
+        assert_eq!(state, output);
+        input = state;
+        input[case % 16] = [Fp::ZERO, Fp::MINUS_ONE][case / 16 % 2];
     }
 }
 
@@ -220,7 +253,7 @@ impl Builder {
         let mut jobs = stripes(&mut self.main, self.layout.rows(), 3 * BLOCK);
         let write = |(columns, inputs): (&mut Vec<&mut [Fp]>, &[[Fp; 16]])| {
             for (i, input) in inputs.iter().enumerate() {
-                permutation(input, None, |r, c, value| columns[c][3 * i + r] = value);
+                permutation(input, |r, c, value| columns[c][3 * i + r] = value);
             }
         };
         if let Ok(pool) = starkryoshka_transcript::prover_pool() {

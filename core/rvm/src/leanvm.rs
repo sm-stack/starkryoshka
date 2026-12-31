@@ -24,7 +24,7 @@ use starkryoshka_field::Fp;
 #[cfg(feature = "leanvm")]
 pub(crate) mod build;
 #[cfg(feature = "leanvm")]
-pub use build::Execution;
+pub use build::{Execution, Wiring};
 #[cfg(all(feature = "leanvm", feature = "test-vectors", test))]
 pub(crate) mod tests;
 

@@ -2,7 +2,9 @@
 //! listen on loopback or behind a proxy that provides both.
 use crate::{
     threads::together,
-    wrap::{WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapService},
+    wrap::{
+        WrapError, WrapHash, WrapProfile, WrapRequest, WrapResponse, WrapSchedule, WrapService,
+    },
 };
 use serde_json::{Map, Value, json, value::RawValue};
 use std::{
@@ -236,7 +238,22 @@ fn parse(body: &[u8]) -> Result<WrapRequest, String> {
             .map_err(|_| "\"public\" is not a list of unsigned 64-bit integers")?,
         vk_bytes: bytes("vk_hex")?,
         proof_bytes: bytes("proof_hex")?,
+        schedule: match fields.contains_key("schedule").then(|| text("schedule")) {
+            None => None,
+            Some(name) => schedule(name?)?,
+        },
     })
+}
+
+/// `None` lets the prover pick the smallest size that fits.
+fn schedule(name: &str) -> Result<Option<WrapSchedule>, String> {
+    if name == "auto" {
+        return Ok(None);
+    }
+    let found = WrapSchedule::ALL.into_iter().find(|s| s.name() == name);
+    found
+        .map(Some)
+        .ok_or_else(|| "\"schedule\" must be \"auto\", \"n25\" or \"n26\"".into())
 }
 
 fn render(response: &WrapResponse) -> Value {
@@ -249,6 +266,7 @@ fn render(response: &WrapResponse) -> Value {
         "chain": response.chain.iter().map(|d| hex(d)).collect::<Vec<_>>(),
         "public_values_hash": hex(&response.public_values_hash),
         "proof_hex": hex(&response.proof),
+        "schedule": response.schedule.name(),
         "stage_ms": stages,
         "total_ms": response.total_ms,
         "cached_fixed": response.cached_fixed,
@@ -314,6 +332,7 @@ mod tests {
                 chain: vec![[3; 32], [4; 32]],
                 public_values_hash: [5; 32],
                 proof: request.proof_bytes.clone(),
+                schedule: request.schedule.unwrap_or_default(),
                 stage_ms: vec![("n25", 1.5)],
                 total_ms: 2.5,
                 cached_fixed: true,
@@ -380,8 +399,11 @@ mod tests {
         let expected = json!({"zkvm_id": 3, "program_vkey": digest("01"),
             "inner_vkey": digest("02"), "chain": [digest("03"), digest("04")],
             "public_values_hash": digest("05"), "proof_hex": "0xabcd",
-            "stage_ms": {"n25": 1.5}, "total_ms": 2.5, "cached_fixed": true});
+            "schedule": "n25", "stage_ms": {"n25": 1.5}, "total_ms": 2.5, "cached_fixed": true});
         assert_eq!((status, reply), (200, expected));
+        let mut large: Value = serde_json::from_str(&body(0)).unwrap();
+        large["schedule"] = json!("n26");
+        assert_eq!(post(address, &large.to_string()).2["schedule"], "n26");
 
         assert_eq!(get(address, "GET /").0, 404);
         assert_eq!(get(address, "POST /healthz").0, 404);
@@ -409,7 +431,7 @@ mod tests {
         let (status, _, health) = get(address, "GET /health");
         let expected = json!({"status": "degraded", "degraded": true,
             "cuda": cfg!(feature = "cuda"), "lanes": 2, "cached_vks": 3,
-            "max_cached_vks": 5, "inflight": 0, "completed": 2});
+            "max_cached_vks": 5, "inflight": 0, "completed": 3});
         assert_eq!((status, health), (503, expected));
     }
 
@@ -481,6 +503,23 @@ mod tests {
             missing.as_object_mut().unwrap().remove(field);
             let error = parse(missing.to_string().as_bytes()).unwrap_err();
             assert_eq!(error, format!("missing \"{field}\""));
+        }
+        for (name, expected) in [
+            ("auto", None),
+            ("n25", Some(WrapSchedule::N25)),
+            ("n26", Some(WrapSchedule::N26)),
+        ] {
+            let mut request = valid.clone();
+            request["schedule"] = json!(name);
+            let request = parse(request.to_string().as_bytes()).unwrap();
+            assert_eq!(request.schedule, expected);
+        }
+        assert_eq!(parse(body(7).as_bytes()).unwrap().schedule, None);
+        for name in [json!("N26"), json!("n24"), json!(26), Value::Null] {
+            let mut bad = valid.clone();
+            bad["schedule"] = name;
+            let error = parse(bad.to_string().as_bytes()).unwrap_err();
+            assert!(error.contains("\"schedule\""), "{error}");
         }
         for bad in ["", "[]", "{\"public\": [18446744073709551616]}", "\u{0}"] {
             assert!(parse(bad.as_bytes()).is_err());

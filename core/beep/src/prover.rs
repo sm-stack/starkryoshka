@@ -117,8 +117,41 @@ fn hash_block<H: Hasher, T: starkryoshka_field::Element + Copy + Default>(
     Ok(())
 }
 
-pub(crate) fn horner_base(coefs: impl DoubleEndedIterator<Item = Fp>, x: Fp) -> Fp {
-    coefs.rev().fold(Fp::ZERO, |acc, c| acc * x + c)
+/// The powers of `x` that [`dot`] pairs with one row of coefficients.
+pub(crate) fn ladder<T: Copy + core::ops::Mul<Output = T>>(one: T, x: T, len: usize) -> Vec<T> {
+    core::iter::successors(Some(one), |&p| Some(p * x))
+        .take(len)
+        .collect()
+}
+
+/// `sum_j coefs[j] powers[j]` in each limb, which is a row at one point.
+/// Unlike Horner's rule its products are independent, and each limb is
+/// reduced once.
+pub(crate) fn dot<const D: usize>(coefs: &[Fp], powers: &[[Fp; D]]) -> [Fp; D] {
+    debug_assert_eq!(coefs.len(), powers.len());
+    let mut sums = [(0u128, 0u32); D];
+    for (c, p) in coefs.iter().zip(powers) {
+        for ((sum, carries), limb) in sums.iter_mut().zip(p) {
+            let product = u128::from(c.as_u64()) * u128::from(limb.as_u64());
+            let (next, carry) = sum.overflowing_add(product);
+            *sum = next;
+            *carries += u32::from(carry);
+        }
+    }
+    // 2^128 = -2^32 in this field.
+    sums.map(|(sum, carries)| Fp::from_u128(sum) - Fp::from_u64(u64::from(carries) << 32))
+}
+
+/// Every row at the extension point `x`.
+pub(crate) fn rows_at(rows: &[Vec<Fp>], x: Ef) -> Vec<Ef> {
+    let powers: Vec<_> = ladder(Ef::ONE, x, WIDTH0).iter().map(|p| p.0).collect();
+    rows.par_iter().map(|row| Ef(dot(row, &powers))).collect()
+}
+
+/// Every row at the base point `x`.
+pub(crate) fn leaf0(rows: &[Vec<Fp>], x: Fp) -> Vec<Fp> {
+    let powers: Vec<_> = ladder(Fp::ONE, x, WIDTH0).iter().map(|&p| [p]).collect();
+    rows.iter().map(|row| dot(row, &powers)[0]).collect()
 }
 
 pub(crate) fn horner_ext_at(coefs: impl DoubleEndedIterator<Item = Ef>, x: Ef) -> Ef {
@@ -160,8 +193,33 @@ pub(crate) fn combine<const K: usize>(
     clippy::too_many_arguments,
     reason = "one sumcheck round in protocol order"
 )]
+/// Coefficients of `sum_i f_i(X) w_i(X)` over adjacent pairs.
+fn quadratic<T>(f: &[T], w: &[Ef]) -> (Ef, Ef, Ef)
+where
+    T: Copy + Sync + core::ops::Sub<Output = T>,
+    Ef: core::ops::Mul<T, Output = Ef>,
+{
+    let sum = |a: (Ef, Ef, Ef), b: (Ef, Ef, Ef)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+    let zero = || (Ef::ZERO, Ef::ZERO, Ef::ZERO);
+    f.par_chunks(1024)
+        .zip(w.par_chunks(1024))
+        .map(|(f, w)| {
+            let pairs = f.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0);
+            let (c0, one, c2) = pairs
+                .map(|(f, w)| (w[0] * f[0], w[1] * f[1], (w[1] - w[0]) * (f[1] - f[0])))
+                .fold(zero(), sum);
+            // p(1) = c0 + c1 + c2 saves one cubic multiplication per pair.
+            (c0, one - c0 - c2, c2)
+        })
+        .reduce(zero, sum)
+}
+
+/// Fold `f` and `w` once per coin. Before the first round the caller may
+/// pass `f` as a `base` table instead, which makes that round cheaper.
+#[allow(clippy::too_many_arguments, reason = "one sumcheck state")]
 pub(crate) fn sumcheck<H: Hasher, const K: usize>(
     t: &mut Transcript<H>,
+    mut base: Option<&[Fp]>,
     f: &mut Vec<Ef>,
     w: &mut Vec<Ef>,
     claim: &mut Ef,
@@ -172,21 +230,10 @@ pub(crate) fn sumcheck<H: Hasher, const K: usize>(
 ) -> Result<[Ef; K]> {
     let mut coins = [Ef::ZERO; K];
     for (s, (b, c)) in (first..).zip(&mut coins).enumerate() {
-        let (c0, c1, c2) = f
-            .par_chunks_exact(2)
-            .zip(w.par_chunks_exact(2))
-            .map(|(f, w)| {
-                let df = f[1] - f[0];
-                let dw = w[1] - w[0];
-                // p(1) = c0 + c1 + c2 saves one cubic multiplication.
-                let c0 = f[0] * w[0];
-                let c2 = df * dw;
-                (c0, f[1] * w[1] - c0 - c2, c2)
-            })
-            .reduce(
-                || (Ef::ZERO, Ef::ZERO, Ef::ZERO),
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
-            );
+        let (c0, c1, c2) = match base {
+            Some(table) => quadratic(table, w),
+            None => quadratic(f, w),
+        };
         if c0.double() + c1 + c2 != *claim {
             return Err(Error::Rejected);
         }
@@ -204,7 +251,16 @@ pub(crate) fn sumcheck<H: Hasher, const K: usize>(
         }
         t.absorb_fields(b"beep/sumcheck", b, &m)?;
         let r = t.challenge_field(b"beep/fold", b)?;
-        for v in [&mut *f, &mut *w] {
+        let mut tables = vec![&mut *w];
+        if let Some(table) = base.take() {
+            *f = table
+                .par_chunks_exact(2)
+                .map(|p| r * (p[1] - p[0]) + p[0])
+                .collect();
+        } else {
+            tables.push(&mut *f);
+        }
+        for v in tables {
             if starkryoshka_field::packed::ENABLED && v.len() >= 8 {
                 debug_assert_eq!(v.len() % 8, 0);
                 *v = v
@@ -355,6 +411,8 @@ impl<H: Hasher> Start<H> {
 pub struct Committed<H: Hasher, const K0: usize = FOLD> {
     params: Params,
     table: Vec<Fp>,
+    // The same entries by row.
+    rows: Vec<Vec<Fp>>,
     tree: Binary<H>,
     answers: std::sync::OnceLock<([Ef; DEEP], [Vec<Ef>; DEEP])>,
 }
@@ -383,6 +441,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         Ok(Self {
             params,
             table: table.to_vec(),
+            rows,
             answers: std::sync::OnceLock::new(),
             tree,
         })
@@ -394,20 +453,8 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         self.tree.root()
     }
 
-    fn row(&self, i: usize, x: Ef) -> Ef {
-        horner_ext_at(
-            (0..WIDTH0).map(|j| Ef::from_base(self.table[i + Self::ROWS0 * j])),
-            x,
-        )
-    }
-
     fn answers0(&self, z: &[Ef; DEEP]) -> [Vec<Ef>; DEEP] {
-        core::array::from_fn(|t| {
-            (0..Self::ROWS0)
-                .into_par_iter()
-                .map(|i| self.row(i, z[t]))
-                .collect()
-        })
+        z.map(|x| rows_at(&self.rows, x))
     }
 
     /// Draw the round-0 samples, absorb the combined answers and return them
@@ -492,7 +539,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         }
         let params = self.params;
         let mut out = Vec::new();
-        let mut f: Vec<Ef> = self.table.iter().map(|&x| Ef::from_base(x)).collect();
+        let mut f = Vec::new();
         let mut w = weights.to_vec();
         let mut claim = claim;
         let mut early = self
@@ -501,7 +548,15 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             .filter(|(z, _)| *z == deep.z)
             .map_or_else(|| self.answers0(&deep.z), |(_, a)| a.clone());
         sumcheck(
-            t, &mut f, &mut w, &mut claim, 0, &deep.beta, &mut early, &mut out,
+            t,
+            Some(&self.table),
+            &mut f,
+            &mut w,
+            &mut claim,
+            0,
+            &deep.beta,
+            &mut early,
+            &mut out,
         )?;
 
         // Round 1: rows `sum_j f[i + 32 j] Y^j` of the folded table.
@@ -579,18 +634,13 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
             beta1,
             closing,
         } = s;
-        let (t, params, r0) = (&mut t, self.params, Self::ROWS0);
-        let table = &self.table;
+        let (t, params) = (&mut t, self.params);
         let q0 = open(
             t,
             &params,
             0,
             &self.tree,
-            |x| {
-                (0..r0)
-                    .map(|i| horner_base((0..WIDTH0).map(|j| table[i + r0 * j]), x))
-                    .collect()
-            },
+            |x| leaf0(&self.rows, x),
             &mut out,
         )?;
         let gamma = t.challenge_field(b"beep/gamma", 0)?;
@@ -618,7 +668,7 @@ impl<H: Hasher + Send + Sync, const K0: usize> Committed<H, K0> {
         }
         let round1 = u32::try_from(K0).map_err(|_| Error::Params)?;
         sumcheck(
-            t, &mut f, &mut w, &mut claim, round1, &beta1, &mut late, &mut out,
+            t, None, &mut f, &mut w, &mut claim, round1, &beta1, &mut late, &mut out,
         )?;
         if f.len() != FINAL {
             return Err(Error::Params);
