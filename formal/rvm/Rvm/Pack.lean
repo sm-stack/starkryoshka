@@ -60,7 +60,8 @@ theorem pack_word_lt_P {c₀ c₁ c₂ c₃ : Nat} (h₀ : c₀ < 2 ^ 16) (h₁ 
   have lt : c₀ + 2 ^ 16 * c₁ + 2 ^ 32 * c₂ + 2 ^ 48 * c₃ < 2 ^ 63 := by omega
   exact ⟨lt, by decide, by rw [pack_word_eq, Fp.val_ofNat_lt (by omega)]⟩
 
-private theorem limbs_pack {c₀ c₁ c₂ c₃ : Nat} (h₀ : c₀ < 2 ^ 15) (h₁ : c₁ < 2 ^ 15)
+/-- One word determines its entries, whatever the other words of the row are. -/
+theorem limbs_pack {c₀ c₁ c₂ c₃ : Nat} (h₀ : c₀ < 2 ^ 15) (h₁ : c₁ < 2 ^ 15)
     (h₂ : c₂ < 2 ^ 15) (h₃ : c₃ < 2 ^ 15) :
     limb16 (packWord c₀ c₁ c₂ c₃) 0 = c₀ ∧ limb16 (packWord c₀ c₁ c₂ c₃) 1 = c₁ ∧
       limb16 (packWord c₀ c₁ c₂ c₃) 2 = c₂ ∧ limb16 (packWord c₀ c₁ c₂ c₃) 3 = c₃ := by

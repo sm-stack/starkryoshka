@@ -9,12 +9,13 @@ namespace Audit
 
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
-certificates of core's `grobner` depend on it. The commitment with its
-extractors, the circuit semantics, the packing, the error budget, the exported data
-and its comparison with the models are constructive, and so are the specification
-and `constructive_security_claims`. A module of the specification has no proof that
-a person wrote, and imports exactly `imports`, so that its text shows what it depends
-on. -/
+certificates of core's `grobner` depend on it, and for what follows from them. `Memory`
+also calls `Classical.byContradiction` itself, in `Bus.supplier` and `Trace.flag_one`.
+The commitment with its extractors, the circuit semantics, the packing, the error budget,
+the exported data and its comparison with the models are constructive, and so are the
+specification and `constructive_security_claims`. A module of the specification has no
+proof that a person wrote, and imports exactly `imports`, so that its text shows what it
+depends on. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false

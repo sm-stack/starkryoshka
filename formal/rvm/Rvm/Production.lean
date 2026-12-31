@@ -1,4 +1,5 @@
 import Rvm.Aggregate
+import Rvm.Memory
 import Rvm.Compiled.Production
 
 /-! The commitments inside the programs of `Aggregate::KEY` and `Aggregate4::KEY`.
@@ -77,6 +78,16 @@ structure Canonical (s : ProductionSlice) (l : Layout) : Prop where
       (foldChain r.second.chunk).2 < l.permutations) ∧
     ∀ p ∈ s.folds.zip s.folds.tail,
       (foldChain p.1.second.chunk).2 < (foldChain p.2.second.chunk).1
+
+/-- The cells that the constraints fix, with their three lanes: `0`, `1`, `u` and `u²`. -/
+def FIXED_CELLS : List (Nat × Nat × Nat × Nat) :=
+  [(0, 0, 0, 0), (1, 1, 0, 0), (2, 0, 1, 0), (3, 0, 0, 1)]
+
+/-- The fixed and public cells that the slice names are the ones that the constraints of
+every machine pin. This says nothing about a trace. -/
+structure PinsFixedPublic (s : ProductionSlice) : Prop where
+  fixed : s.fixed = FIXED_CELLS
+  publicCells : s.publicCells = (List.range 9).map (Bus.PUBLIC_CELL + ·)
 
 /-- The named cells hold the constants of the commitment to `count` children, and
 the frame is the output of a dot lane. -/
@@ -509,6 +520,11 @@ theorem aggregate_commit_slices_canonical :
       two, by decide +kernel, by decide +kernel, by decide +kernel⟩,
     ⟨by constructor <;> decide +kernel, by decide +kernel,
       four, by decide +kernel, by decide +kernel, by decide +kernel⟩⟩
+
+/-- Both slices name the fixed and public cells of every machine. -/
+theorem aggregate_commit_slices_pin_cells :
+    Two.slice.PinsFixedPublic ∧ Four.slice.PinsFixedPublic :=
+  ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩⟩
 
 section
 variable {C : Compression} {F : Folding} {words : Nat → Fp} {a b : Assignment}

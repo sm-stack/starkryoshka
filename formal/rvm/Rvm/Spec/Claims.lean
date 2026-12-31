@@ -72,6 +72,12 @@ structure ConstructiveClaims : Prop where
       aggregate4CommitSlice.program = programHash4 ∧
       aggregate4CommitSlice.Names aggregate4CommitCells 4)
 
+  /-- Both slices name exactly the fixed cells `0`, `1`, `u` and `u²` and the nine public
+  cells that the constraints of every machine pin. So this part of a slice is no hypothesis
+  about a trace. -/
+  aggregate_commit_slices_pin_cells :
+    aggregate2CommitSlice.PinsFixedPublic ∧ aggregate4CommitSlice.PinsFixedPublic
+
   /-- For any compression: two batches with one commitment are equal, or
   `extractBatchCollision` returns a collision. For a batch of two and a batch of
   four it returns their last inputs, which are always one. -/
@@ -256,7 +262,9 @@ structure ConstructiveClaims : Prop where
         elements Compiled.Drift.Bus.Four.lookups i
 
   /-- The whole constraint of a row, which adds all chips and the lookups with powers of
-  one `alpha`, for both keys. -/
+  one `alpha`, for both keys. `driftConstraint` is `Bus.rowConstraint` at the sample. So is
+  `Trace.constraint` at a row of a trace, and `row_constraint_batches_82_equations` says
+  what this function is. -/
   rust_lean_constraint_matches :
     driftConstraint machine2.layout machine2.restarts (elements Compiled.Drift.Bus.Two.lookups) =
       element Compiled.Drift.Bus.Two.constraint ∧
@@ -420,11 +428,20 @@ structure AlgebraicClaims : Prop where
       ((∀ alpha ∈ points, batch alpha 16 (Chips.constant fun i => Ef.ofBase (f i)) = 0) ↔
         ∀ k < 16, (port (fun i => Ef.ofBase (f i)) k).isBase)
 
+  /-- The function that `Drift` compares with Rust and that `Trace.constraint` applies to
+  the rows of a trace is one batch of 82 equations: the 68 of the chips, and then the 14
+  lookup equations. -/
+  row_constraint_batches_82_equations :
+    ∀ (s m next program : Nat → Ef) (hashEnd : Ef) (lookups : Nat → Ef) (alpha : Ef),
+      Bus.rowConstraint s m next program hashEnd lookups alpha = batch alpha 82 fun i =>
+        if i < 68 then Chips.equation s m next program hashEnd i else lookups (i - 68)
+
   /-- The two rows of an extension fold in the mode of a compression, with zero coins, on
   the cells of a fold row `f`. Its value is the mean of the sixteen leaf cells and its
   point is `7^16`, so the arbitrary fold of `FoldRow.Holds` is `compressionFolding`. That
   the Merkle chain of the leaf ends in the point `7` is a hypothesis, and nothing here
-  says that the digest cells have the compression of the leaf. -/
+  says that the digest cells have the compression of the leaf. `accepted_trace_sound`
+  derives all other hypotheses from an accepted trace. -/
   compression_fold_rows_sound :
     ∀ (s s' m m' next : Nat → Ef) (a : Assignment) (f : FoldRow),
       (s Sel.EXT = 1 ∧ s Sel.BASE = 0 ∧ s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0) →
@@ -439,7 +456,7 @@ structure AlgebraicClaims : Prop where
   /-- Three permutation rows whose constraints vanish at 68 distinct `alpha`.
   - They vanish there exactly if the columns are a trace: every full round, every
     seventh power of a partial round and the four repeated lanes are right.
-  - The last sixteen columns are then `permute` of the first sixteen.
+  - Columns 36 to 51 of the third row are then `permute` of columns 0 to 15 of the first.
   - For an input `s`, an output and four lanes, such rows exist exactly if the output is
     `permute s` and the lanes are the first four of `s`. The other columns are
     witnesses, so for given rows the output alone is not enough. -/
@@ -458,7 +475,8 @@ structure AlgebraicClaims : Prop where
 
   /-- The lookup argument makes the memory a function of the cell. For any valid layout,
   restarts and trace `T`:
-  - Two tuples have one fingerprint for at most seven values of `beta`.
+  - Two distinct tuples (`¬Bus.Same`) have one fingerprint for at most seven values of
+    `beta`.
   - `Accepted` follows from the batched constraints if they vanish in every row at 82
     values of `alpha`, for each of `9 + 24 rows` values of `gamma`. The pair and sum columns
     `x` and `sum` may depend on `gamma`. No `gamma` is a pole, and `beta` separates the
@@ -498,7 +516,16 @@ structure AlgebraicClaims : Prop where
   - Rows `3 p` to `3 p + 2` prove permutation `p`.
   - The claimed program digest is the sponge hash of the absorbed chunks. Two programs
     with one digest are a collision of this hash, which no claim excludes.
-  - The trace satisfies a slice whose chunks it absorbs if the fold rows hold. -/
+  - The two rows of an extension fold satisfy the fold row in their chunks, with
+    `compressionFolding` for the fold, if `ChainEnds` holds for the second row `r + 1`. That
+    is: if the fold is a compression, column 19 of this row is `7`, columns 24 to 26 are the
+    first cell of the digest `C` of the first eight leaf cells, and column 27 is the lane
+    after it. The Merkle chain of the leaf delivers these five columns on the bus. The leaf,
+    coins, value, point, index, generator and digest cells are read from the memory, and
+    the value and the point follow from the equations.
+  - The trace satisfies a slice whose chunks it absorbs, if `ChainsEnd`, which is
+    `ChainEnds` for each fold of the slice. `Canonical` and `PinsFixedPublic` are facts
+    about the slice alone. -/
   accepted_trace_sound :
     ∀ (l : Layout) (restarts : List Nat) (T : Trace) (program words : Nat → Fp),
       T.Accepted l restarts program words →
@@ -511,25 +538,35 @@ structure AlgebraicClaims : Prop where
       (∀ p < l.permutations,
         Poseidon2.IsTrace (T.row (3 * p)) (T.row (3 * p + 1)) (T.row (3 * p + 2))) ∧
       (∀ i : Fin 4, Ef.ofBase (program i) = Trace.sponge T.absorbed l.hash i) ∧
-      ∀ s : ProductionSlice, s.Canonical l → T.Absorbs l s → ∀ C F,
-        (∀ r ∈ s.foldRows, ∃ f, r = some f ∧ f.Holds C F (T.memory l)) →
-        s.Satisfies C F words (T.memory l)
+      ∀ C : Compression,
+        (∀ r, r % 2 = 0 → l.extStart ≤ r → r + 1 < l.digitsStart → ∀ f,
+          decodeFoldRow (T.absorbed (r - l.programStart))
+            (T.absorbed (r + 1 - l.programStart)) = some f →
+          T.ChainEnds l C (r + 1) f → f.Holds C Chips.compressionFolding (T.memory l)) ∧
+        ∀ s : ProductionSlice, s.Canonical l → s.PinsFixedPublic → T.Absorbs s →
+          T.ChainsEnd l C s → s.Satisfies C Chips.compressionFolding words (T.memory l)
 
-  /-- An accepted trace of either key commits to the statements in the cells of its
-  children, under two hypotheses: its program hash absorbs the exported chunks, and the
-  fold rows hold. The first is true if the hash absorbs the program of the key. Another
-  program with the digest of the key is a collision. The second stands for the Merkle
-  chains of the folds. -/
-  accepted_trace_commits : ∀ (C : Compression) (F : Folding) (T : Trace) (program words : Nat → Fp),
-    (T.Accepted machine2.layout machine2.restarts program words →
-      T.Absorbs machine2.layout aggregate2CommitSlice →
-      (∀ r ∈ aggregate2CommitSlice.foldRows, ∃ f, r = some f ∧
-        f.Holds C F (T.memory machine2.layout)) →
-      CommitSpec C (T.memory machine2.layout) words aggregate2ChildPorts) ∧
-    (T.Accepted machine4.layout machine4.restarts program words →
-      T.Absorbs machine4.layout aggregate4CommitSlice →
-      (∀ r ∈ aggregate4CommitSlice.foldRows, ∃ f, r = some f ∧
-        f.Holds C F (T.memory machine4.layout)) →
-      CommitSpec C (T.memory machine4.layout) words aggregate4ChildPorts)
+  /-- An accepted trace of either key, with the program digest of the key as the claimed
+  digest. This digest is the sponge hash of the chunks that the trace absorbs. The trace
+  commits to the statements in the cells of its children under two hypotheses.
+  - `Absorbs`: the program hash absorbs the exported constants, folds, digits, dots and
+    gates at their positions. The program of the key has these chunks and the same digest,
+    which the Rust test checks. So a trace that absorbs other chunks than this program
+    gives a collision of the sponge. Its collision resistance is what connects the digest
+    to `Absorbs`, and it is assumed.
+  - `ChainsEnd`: the Merkle chain of each exported fold delivers the point `7` and the
+    digest `C` of its leaf, as in `accepted_trace_sound`. `C` is any function, so this also
+    says which one the chains compute. -/
+  accepted_trace_commits : ∀ (C : Compression) (T : Trace) (words : Nat → Fp),
+    let key2 := fun i => Fp.ofNat (programHash2.getD i 0)
+    let key4 := fun i => Fp.ofNat (programHash4.getD i 0)
+    (T.Accepted machine2.layout machine2.restarts key2 words →
+      (∀ i : Fin 4, Ef.ofBase (key2 i) = Trace.sponge T.absorbed machine2.layout.hash i) ∧
+      (T.Absorbs aggregate2CommitSlice → T.ChainsEnd machine2.layout C aggregate2CommitSlice →
+        CommitSpec C (T.memory machine2.layout) words aggregate2ChildPorts)) ∧
+    (T.Accepted machine4.layout machine4.restarts key4 words →
+      (∀ i : Fin 4, Ef.ofBase (key4 i) = Trace.sponge T.absorbed machine4.layout.hash i) ∧
+      (T.Absorbs aggregate4CommitSlice → T.ChainsEnd machine4.layout C aggregate4CommitSlice →
+        CommitSpec C (T.memory machine4.layout) words aggregate4ChildPorts))
 
 end Rvm.Spec

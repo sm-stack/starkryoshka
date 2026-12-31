@@ -300,13 +300,15 @@ theorem compiled_lookups_agree :
   decide +kernel
 
 /-- The whole constraint of both keys with every selector on: the chips, and after them
-the lookups. -/
+the lookups. `driftConstraint` and `Trace.constraint` are both `Bus.rowConstraint`, so this
+compares the function that the soundness theorems use. By `Bus.row_constraint_eq_batch` it
+is a batch of 82 equations. That proof needs `Classical.choice`, so it is not used here. -/
 theorem compiled_constraint_agrees :
     driftConstraint Compiled.Two.machine.layout Compiled.Two.machine.restarts
       (elements Compiled.Drift.Bus.Two.lookups) = element Compiled.Drift.Bus.Two.constraint ∧
     driftConstraint Compiled.Four.machine.layout Compiled.Four.machine.restarts
       (elements Compiled.Drift.Bus.Four.lookups) = element Compiled.Drift.Bus.Four.constraint := by
-  simp only [driftConstraint, Chips.evaluate, compiled_permutation_rows_agree.1,
+  simp only [driftConstraint, Bus.rowConstraint, Chips.evaluate, compiled_permutation_rows_agree.1,
     compiled_permutation_rows_agree.2.1, compiled_permutation_rows_agree.2.2]
   decide +kernel
 

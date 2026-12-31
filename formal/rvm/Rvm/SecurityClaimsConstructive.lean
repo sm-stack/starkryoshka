@@ -16,6 +16,7 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
       compiled_constants_agree
     ⟨modulus, half, hash, transcript, leaf, batch, generator, id, vkey, by decide +kernel⟩
   aggregate_commit_slices_canonical := aggregate_commit_slices_canonical
+  aggregate_commit_slices_pin_cells := aggregate_commit_slices_pin_cells
   batch_binding_and_domain_separation _ :=
     ⟨fun _ _ _ => batch_binding, fun _ _ _ _ _ _ _ => batch_domain_separation⟩
   budget_aggregate_layers_exact := ⟨aggregate2_layer_exact, aggregate4_layer_exact⟩

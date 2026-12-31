@@ -676,8 +676,24 @@ fn samples_of<M: Air>(
     ok(writeln!(out, "end {name}"));
 }
 
-/// The equations of the chips at one row and selectors: the constraint with one
-/// power of `alpha` set to one and the others to zero.
+/// The constraint at one row and selectors with one entry of `alpha` set to one
+/// and all others to zero, for each entry.
+///
+/// Entry `i` of the result is equation `i` only where every equation has one entry
+/// of `alpha` as its whole weight, so that the constraint is linear in this vector.
+/// That holds for the digits, equalities, dots, seventh powers, gates, fixed and
+/// constant cells and folds, and for the flags of a third permutation row, entries
+/// 40 to 51. Only these may be read off here. The other parts of a permutation row
+/// multiply entries of `alpha` with each other and have their own samples:
+///
+/// - The rounds have the weights of `external_transposed`, times the power of their
+///   round. `permutation_samples` takes the whole batch of each row at one `alpha`.
+/// - `placed` has the weights `alpha[36] * alpha[i]`. `chip_samples` sets one
+///   `alpha[i]` to one and takes the difference between `alpha[36] = 1` and `0`.
+/// - The capacity and the program digest have the weights `alpha[52] * alpha[i]` and
+///   `alpha[56] * alpha[i]`, and the tags of the capacity stand for `alpha[0] = 1`.
+///   `samples_of` keeps the powers of a real `alpha` and takes the difference
+///   between one and zero at entry 52 or 56.
 fn equations(row: &Row<Ef>, s: &[Ef; sel::COUNT], r: &Relation<Ef>) -> Vec<Ef> {
     (0..CONSTRAINTS)
         .map(|i| {
@@ -811,9 +827,9 @@ fn bus_samples(out: &mut String, main: &[Ef; COLS], next: &[Ef; NEXT_COLS], alph
 /// Values of the constraints at one arbitrary row and point.
 ///
 /// Lean evaluates its hand-written formulas at the same arguments. Everything
-/// goes through the methods of [`Air`] that provers and verifiers call. The
-/// constraint polynomial is linear in the powers of `alpha`, so it is
-/// evaluated with other values in their place to read off one equation.
+/// goes through the methods of [`Air`] that provers and verifiers call. To read
+/// off one equation, the constraint is evaluated with other values in place of
+/// the powers of `alpha`. [`equations`] says where this is valid.
 fn drift() -> String {
     /// Equations of a digit row.
     const DIGIT_EQUATIONS: usize = 47;

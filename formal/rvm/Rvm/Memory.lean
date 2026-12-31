@@ -13,7 +13,7 @@ values of `gamma` as there are terms, none of them a pole, then the multipliciti
 tuple cancel (`tuples_cancel`). This is the algebraic part of the soundness of the
 argument: for a trace whose multiplicities do not cancel, fewer values of `gamma` than
 terms can work. `beta` must not give two different tuples of the trace one fingerprint.
-Two tuples collide for at most seven values (`tuple_fingerprint_distinct`). Neither
+Two distinct tuples collide for at most seven values (`tuple_fingerprint_distinct`). Neither
 theorem counts the probability of a bad challenge. -/
 namespace Rvm
 
@@ -144,7 +144,8 @@ def rateTerm (j : Nat) : Term where
     tuple [reads, first + reads * (j : Ef), reads * n (3 * j), reads * n (3 * j + 1),
       reads * n (3 * j + 2)] i
 
-/-- `COSET_SHIFT` and `subgroup(4)`. -/
+/-- `COSET_SHIFT`, the point of a leaf with index zero. The generator `subgroup(4)` is
+`ROOT16` of `Rvm.Circuit`. -/
 def SHIFT : Ef := 7
 
 /-- `requests`: a fold starts chain `i` at its first permutation (tag 3), says what
@@ -250,6 +251,24 @@ def lookup (num den x : Nat → Ef) (sum sumNext pub first last : Ef) (i : Nat) 
 
 /-- `PAIRS + 2`. -/
 def LOOKUPS : Nat := 14
+
+/-- The constraint of a row: the chips, and from the power `Chips.COUNT` of `alpha` on the
+lookup equations. The sample of `Rvm.Drift` compares this function with Rust, and
+`Trace.constraint` is this function on the rows of a trace. -/
+def rowConstraint (s m next program : Nat → Ef) (hashEnd : Ef) (lookups : Nat → Ef) (alpha : Ef) :
+    Ef :=
+  Chips.evaluate s m next program hashEnd alpha + alpha ^ Chips.COUNT * batch alpha LOOKUPS lookups
+
+/-- It is one batch of 82 equations: the 68 of the chips and the 14 lookup equations. -/
+theorem row_constraint_eq_batch (s m next program : Nat → Ef) (hashEnd : Ef) (lookups : Nat → Ef)
+    (alpha : Ef) : rowConstraint s m next program hashEnd lookups alpha =
+      batch alpha (Chips.COUNT + LOOKUPS) fun i =>
+        if i < Chips.COUNT then Chips.equation s m next program hashEnd i
+        else lookups (i - Chips.COUNT) := by
+  rw [rowConstraint, Chips.evaluate_eq_batch, batch_append]
+  refine congr (congrArg _ (batch_congr fun i hi => (ite_eq_left hi).symm))
+    (congrArg _ (batch_congr fun i _ => ?_))
+  rw [ite_eq_right (by omega), Nat.add_sub_cancel_left]
 
 /-- A pair equation says that `x` is the sum of its two fractions. -/
 theorem cleared_pair_eq_sum {x n₀ n₁ d₀ d₁ : Ef} (h₀ : d₀ ≠ 0) (h₁ : d₁ ≠ 0) :
@@ -686,7 +705,8 @@ variable (l : Layout) (restarts : List Nat) (T : Trace)
 
 /-- The columns of row `r`. -/
 def row (r i : Nat) : Ef := Ef.ofBase (T.main r i)
-/-- The columns of the row after `r`. After the last row come zeros. -/
+/-- The columns of the row after `r`. After the last row come zeros, because the shifted
+kernel in `kernels` of `core/rvm/src/proof.rs` does not wrap around. -/
 def next (r : Nat) : Nat → Ef := if r + 1 < l.rows then T.row (r + 1) else fun _ => 0
 /-- Lookup term `k` of row `r`. -/
 def term (r k : Nat) : Bus.Term := Bus.term l (markedAtRow l restarts r) (T.row r) (T.next l r) k
@@ -700,8 +720,9 @@ def chip (program : Nat → Fp) (r i : Nat) : Ef :=
 
 /-- What the constraints of a trace say without their random coefficients: every chip
 equation holds in every row, and the bus is balanced at enough challenges, for a `beta`
-that tells the tuples of the trace apart. `Rvm.Trace.accepted_of_constraints` derives the
-first and the third part from the batched constraints. -/
+that tells the tuples of the trace apart. `Rvm.Trace.accepted_of_constraints` assumes
+`valid` and `restartsValid` and derives `chips` and `bus` from the batched constraints.
+No theorem builds a trace that is accepted. -/
 structure Accepted (program words : Nat → Fp) : Prop where
   valid : l.Valid
   restartsValid : RestartsValid l restarts
@@ -747,13 +768,11 @@ is the sum of pair `k` and `sum r` the running sum, which are columns after `gam
 def constraint (l : Layout) (restarts : List Nat) (T : Trace) (program words : Nat → Fp)
     (beta gamma : Ef) (x : Nat → Nat → Ef) (sum : Nat → Ef) (alpha : Ef) (r : Nat) : Ef :=
   let s := markedAtRow l restarts r
-  batch alpha (Chips.COUNT + Bus.LOOKUPS) fun i =>
-    if i < Chips.COUNT then T.chip l restarts program r i
-    else Bus.lookup (fun k => (T.term l restarts r k).num)
+  Bus.rowConstraint s (T.row r) (T.next l r) (fun i => Ef.ofBase (program i)) (hashEnd l restarts s)
+    (Bus.lookup (fun k => (T.term l restarts r k).num)
       (fun k => (T.term l restarts r k).den beta gamma) (x r) (sum r)
       (if r + 1 < l.rows then sum (r + 1) else 0)
-      (Bus.publicSum beta gamma fun i => Ef.ofBase (words i)) (s Sel.FIRST) (s Sel.LAST)
-      (i - Chips.COUNT)
+      (Bus.publicSum beta gamma fun i => Ef.ofBase (words i)) (s Sel.FIRST) (s Sel.LAST)) alpha
 
 /-- A trace is accepted if its constraints hold at enough challenges: for each of
 `9 + 24 rows` values of `gamma`, which are not poles, there are lookup columns with which the
@@ -778,7 +797,7 @@ theorem accepted_of_constraints (valid : l.Valid) (restartsValid : RestartsValid
     intro gamma mem
     obtain ⟨x, sum, alphas, distinct, many, zero⟩ := h gamma mem
     refine ⟨x, sum, fun r hr => ?_⟩
-    simp only [constraint] at zero
+    simp only [constraint, Bus.row_constraint_eq_batch] at zero
     have each := batch_roots (n := Chips.COUNT + Bus.LOOKUPS) distinct many fun alpha m =>
       zero alpha m r hr
     refine ⟨fun i hi => ?_, fun i hi => ?_⟩

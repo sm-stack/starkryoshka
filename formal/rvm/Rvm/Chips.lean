@@ -469,6 +469,30 @@ theorem extension_fold_zero_coins {s s' m m' next : Nat → Ef}
     generalize (((m' 19 ^ 2) ^ 2) ^ 2) ^ 2 = y at h16 ⊢
     grobner
 
+/-- The control columns that the two rows of an extension fold do not use are zero: the
+pointers 61 to 63 of the first row, and in the second the columns of a second tree. -/
+theorem extension_fold_unused {s s' m m' next next' : Nat → Ef}
+    (first : s Sel.EXT = 1 ∧ s Sel.BASE = 0 ∧ s (Sel.BASE + 1) = 0 ∧ s (Sel.EXT + 1) = 0)
+    (second : s' (Sel.EXT + 1) = 1 ∧ s' Sel.BASE = 0 ∧ s' (Sel.BASE + 1) = 0 ∧ s' Sel.EXT = 0)
+    (hold : ∀ i < COUNT, folds s m next i = 0) (hold' : ∀ i < COUNT, folds s' m' next' i = 0) :
+    (∀ j < 3, m (61 + j) = 0) ∧ ∀ j < 4, m' (49 + 2 * j) = 0 := by
+  obtain ⟨ext, base, base', ext'⟩ := first
+  constructor
+  · intro j hj
+    have h := hold (5 + j) (by unfold COUNT; omega)
+    simp only [folds, ext, base, base', ext', piece_at _ hj] at h
+    rw [piece_off _ (by omega), piece_off _ (by omega)] at h
+    match j with
+    | 0 | 1 | 2 =>
+      simp only [ite_true, Nat.reduceEqDiff, ite_false] at h
+      grobner
+    | j + 3 => omega
+  · obtain ⟨ext', base, base', ext⟩ := second
+    intro j hj
+    have h := hold' (7 + j) (by unfold COUNT; omega)
+    rw [folds_second base ext, base', ext', piece_off _ (by omega), piece_at _ hj] at h
+    grobner
+
 /-- So a fold row in the mode of `Circuit::compress` has the outputs that
 `FoldRow.Holds` asks for, with `compressionFolding` for the arbitrary fold there. The
 hypothesis on `m' 19` is that its chain of index zero ends in the point `7`. -/

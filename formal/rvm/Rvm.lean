@@ -156,10 +156,12 @@ import Rvm.Trace
 #print axioms Rvm.compression_leaves_limbs_free
 
 #print axioms Rvm.pack_word_lt_P
+#print axioms Rvm.limbs_pack
 #print axioms Rvm.unpack_pack
 #print axioms Rvm.pack_injective
 #print axioms Rvm.pack_unpack
 #print axioms Rvm.aggregate_commit_slices_canonical
+#print axioms Rvm.aggregate_commit_slices_pin_cells
 #print axioms Rvm.production_commit2_sound
 #print axioms Rvm.production_commit4_sound
 #print axioms Rvm.production_commit2_complete
@@ -294,12 +296,14 @@ import Rvm.Trace
 #print axioms Rvm.Chips.coset_fold_zero_coins
 #print axioms Rvm.Chips.folds_absent
 #print axioms Rvm.Chips.extension_fold_zero_coins
+#print axioms Rvm.Chips.extension_fold_unused
 #print axioms Rvm.Chips.extension_fold_compresses
 
 #print axioms Rvm.Bus.Same.symm
 #print axioms Rvm.Bus.Same.trans
 #print axioms Rvm.Bus.Same.fingerprint
 #print axioms Rvm.Bus.tuple_fingerprint_distinct
+#print axioms Rvm.Bus.row_constraint_eq_batch
 #print axioms Rvm.Bus.cleared_pair_eq_sum
 #print axioms Rvm.Bus.running_sum_telescopes
 #print axioms Rvm.Bus.tuples_cancel
@@ -338,6 +342,7 @@ import Rvm.Trace
 #print axioms Rvm.Trace.Accepted.gate_row
 #print axioms Rvm.Trace.Accepted.dot_row
 #print axioms Rvm.Trace.Accepted.digit_row
+#print axioms Rvm.Trace.Accepted.fold_row
 #print axioms Rvm.Trace.Accepted.constant_word
 #print axioms Rvm.Trace.Accepted.pinned
 #print axioms Rvm.Trace.Accepted.slice_satisfies

@@ -6,9 +6,10 @@ import Rvm.Layout
 `batch` is `Chips::batch` of `core/rvm/src/air.rs`. A batch of `n` values that
 vanishes at `n` distinct points has only zero values. So for values that are not
 all zero, fewer than `n` challenges make the batch vanish. The same count is
-behind the two other facts here: two tuples of width `n` agree at fewer than `n`
-points, and a sum of fractions with `n` poles that vanishes at `n` points
-has only zero numerators. -/
+behind the two other facts here. Two distinct tuples of width `n` have the same batch
+at fewer than `n` points. A sum of `n` fractions with distinct poles that vanishes at `n`
+distinct points, none of them a pole, has only zero numerators. If poles are equal, their
+numerators are first added, and then these sums are zero (`multiplicities_vanish`). -/
 namespace Rvm
 
 open Lean.Grind (Semiring)
@@ -236,8 +237,8 @@ private theorem clear_pole (f : Ef) {a x : Ef} : ∀ {ts : List (Ef × Ef)}, (�
     generalize (x - t.2).inv = v at *
     grobner
 
-/-- A sum of fractions with distinct poles that vanishes at as many distinct
-points has only zero numerators. -/
+/-- A sum of fractions with distinct poles that vanishes at as many distinct points, none
+of them a pole, has only zero numerators. -/
 theorem partial_fraction_zero_implies_zero_mult : ∀ {terms : List (Ef × Ef)} {points : List Ef},
     (terms.map (·.2)).Nodup → points.Nodup → terms.length ≤ points.length →
     (∀ x ∈ points, (∀ t ∈ terms, x ≠ t.2) ∧ fractions x terms = 0) → ∀ t ∈ terms, t.1 = 0
@@ -352,8 +353,9 @@ private theorem fractions_collect (x : Ef) {ys : List Ef} (nodup : ys.Nodup) :
       rw [ih]
       grobner
 
-/-- If a sum of fractions vanishes at as many distinct points as it has terms, the
-numerators at every pole cancel. -/
+/-- If a sum of fractions vanishes at as many distinct points as it has terms, none of them
+a pole, then the numerators at every pole cancel. Poles may be equal: `multiplicity`
+collects the numerators of each. -/
 theorem multiplicities_vanish {terms : List (Ef × Ef)} {points : List Ef} (nodup : points.Nodup)
     (enough : terms.length ≤ points.length)
     (h : ∀ x ∈ points, (∀ t ∈ terms, x ≠ t.2) ∧ fractions x terms = 0) (f : Ef) :

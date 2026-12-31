@@ -81,7 +81,8 @@ structure LeafPorts where
 deriving DecidableEq
 
 /-- The value and the point of a fold of sixteen cells with zero coins. The
-result is a function of the leaf and no theorem depends on which one. -/
+result is a function of the leaf, and no theorem about a commitment depends on
+which one. In an accepted trace it is `Chips.compressionFolding`. -/
 abbrev Folding := (Fin 16 → Ef) → Ef × Ef
 
 /-- `subgroup(4)`, the generator of the domain of a tree without levels. -/

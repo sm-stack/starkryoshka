@@ -57,6 +57,7 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
       fun _ => ⟨Chips.sbox_chip_iff_seventh nodup, Chips.fixed_chip_iff nodup,
         Chips.digits_chip_iff nodup⟩,
       fun _ => Chips.constant_chip_iff_base nodup⟩
+  row_constraint_batches_82_equations := Bus.row_constraint_eq_batch
   compression_fold_rows_sound _ _ _ _ _ _ _ := Chips.extension_fold_compresses
   poseidon2_three_rows_iff _ nodup enough :=
     ⟨fun _ _ _ => ⟨Poseidon2.three_rows_trace nodup enough, fun trace => trace.output.1⟩,
@@ -70,8 +71,10 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
             exact Ef.ofBase_isBase _⟩⟩⟩⟩
   accepted_trace_sound _ _ _ _ _ h :=
     ⟨fun _ => h.gate_row, fun _ => h.dot_row, fun _ low high _ => h.digit_row low high,
-      fun _ => h.permutation, h.program_digest, fun _ canonical absorbs _ _ =>
-        h.slice_satisfies canonical absorbs⟩
-  accepted_trace_commits _ _ _ _ _ := ⟨accepted_commits2, accepted_commits4⟩
+      fun _ => h.permutation, h.program_digest, fun _ =>
+        ⟨fun _ even low high _ => h.fold_row even low high, fun _ => h.slice_satisfies⟩⟩
+  accepted_trace_commits _ _ _ :=
+    ⟨fun h => ⟨h.program_digest, accepted_commits2 h⟩,
+      fun h => ⟨h.program_digest, accepted_commits4 h⟩⟩
 
 end Rvm

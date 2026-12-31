@@ -23,20 +23,34 @@ No claim covers the following. Each is an assumption of the security argument.
   the constraints of `core/rvm/src/air.rs`. `Drift` compares every chip, the lookup terms,
   the whole constraint and one permutation at one sample. It does not prove that the
   formulas are equal. `Layout.Valid` and `aggregatePublicHash` restate `Layout::is_valid`
-  and the native `aggregate_public_hash`, and nothing compares these two.
-- **Fold rows.** `FoldRow.Holds` is a hypothesis of `accepted_trace_sound`.
-  `compression_fold_rows_sound` gives its value and point from the constraints. Its
-  digest needs the Merkle chains, whose transitions the bus connects. `Chips` and `Bus`
-  have their equations, but no claim says that a chain computes a compression.
+  and the native `aggregate_public_hash`, and nothing compares these two. `Trace.next` and
+  the running sum read zero after the last row. This restates the shifted kernel in
+  `kernels` of `core/rvm/src/proof.rs`, which does not wrap around. `Drift` samples a
+  single row with its next columns given, so it cannot detect another rule there.
+- **Merkle chains of the folds.** For the two rows of an extension fold,
+  `accepted_trace_sound` derives the leaf, coins, value, point, index, generator and digest
+  cells and the folded value. What is left is `Trace.ChainEnds`, about the second row `r` of
+  a fold that is a compression: column 19 of `r` is `7`, columns 24 to 26 are the first cell
+  of the digest `C` of the first eight leaf cells, and column 27 is the lane after it. Row
+  `r` takes these five columns from the bus, in the tuple with tag 5 that a chain sends at
+  its last permutation. `Chips` and `Bus` have the equations and terms of a chain, but no
+  claim follows one from its leaf to this tuple. `C` is any function in the claims. The
+  hypothesis is meant for the one that the chains compute, `leaf_digest` of
+  `core/rvm/src/circuit.rs` on two blocks, and can be false for others.
+- **Existence of accepted traces.** No claim says that a trace with `Trace.Accepted`
+  exists. The Rust tests prove and verify aggregates of two and four children, under keys
+  of a test policy.
 - **Facts that only the Rust test checks.** `slice` in `lean_export.rs` compiles both
   programs. It checks that the exported chunks are part of the program whose digest is
   `KEY.program`, that they include every row that `leaf` and `commit` add, so that no
   other chunk belongs to the commitment, and that the ports are exactly the cells
   that each child verifier reads as its statement.
-- **Program hash.** `accepted_trace_sound` says that the claimed digest is the sponge hash
-  of the absorbed chunks. That these are the chunks of the key needs collision
-  resistance of that hash, and is the hypothesis `Trace.Absorbs`. Lean does not compute
-  the digest of a program.
+- **Program hash.** In `accepted_trace_commits` the claimed digest is `programHash2` or
+  `programHash4`, and it is the sponge hash of the chunks that the trace absorbs. That the
+  exported constants, folds, digits, dots and gates are among them is the hypothesis
+  `Trace.Absorbs`. The program of the key has these chunks and this digest, so a trace that
+  absorbs another program gives a collision of the sponge. That nobody finds one is
+  assumed. Lean does not compute the digest of a program.
 - **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation.
   That collisions of a compression made from it are hard to find is not proved, and
   `Compression` stays an arbitrary function.
@@ -138,11 +152,12 @@ def driftLookup (num den : Nat → Ef) (i : Nat) : Ef :=
     (triple (elements Compiled.Drift.Bus.sum) 0) (triple (elements Compiled.Drift.Bus.sumNext) 0)
     (element Compiled.Drift.Bus.publicSum) (driftSelectors Sel.FIRST) (driftSelectors Sel.LAST) i
 
-/-- The constraint of the exported row, from the exported lookup equations. -/
+/-- The constraint of the exported row, from the exported lookup equations. It is
+`Bus.rowConstraint`, like `Trace.constraint`, and `row_constraint_batches_82_equations` in
+`Rvm.Spec.Claims` says that this function is one batch of all equations. -/
 def driftConstraint (l : Layout) (restarts : List Nat) (lookups : Nat → Ef) : Ef :=
-  let alpha := element Compiled.Drift.alpha
-  Chips.evaluate driftSelectors (elements Compiled.Drift.main) (elements Compiled.Drift.next)
-    (elements Compiled.Drift.Bus.program) (hashEnd l restarts driftSelectors) alpha +
-  alpha ^ Chips.COUNT * batch alpha Bus.LOOKUPS lookups
+  Bus.rowConstraint driftSelectors (elements Compiled.Drift.main) (elements Compiled.Drift.next)
+    (elements Compiled.Drift.Bus.program) (hashEnd l restarts driftSelectors) lookups
+    (element Compiled.Drift.alpha)
 
 end Rvm
