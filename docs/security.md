@@ -161,13 +161,22 @@ The following obligations are specific to aggregation.
 - **Duplicates.** Two equal leaves are valid. The commitment shows both.
   Consumers that need distinct or fresh statements must check this.
 - **Mechanization.** [`formal/rvm`](../formal/rvm/README.md) proves parts of the
-  aggregate relation: the restarts and selectors for the layouts of both keys, and
-  soundness and completeness of the `leaf` and `commit` rows inside the programs of
-  both keys. For the second part it reads the packed program chunks that a Rust test
-  exports from these programs. It assumes that each memory cell has one value and
-  takes an arbitrary function as the compression. The child verifiers, Poseidon2,
-  the lookup argument and the hash of the program are outside, so it does not prove
-  that the children are valid. The claims with all hypotheses are in
+  aggregate relation:
+  - the restarts and selectors for the layouts of both keys;
+  - that the lookup argument gives each memory cell one value, that gate, dot and digit
+    rows enforce their instructions, and that three permutation rows compute Poseidon2,
+    if the constraints vanish at enough challenges;
+  - soundness and completeness of the `leaf` and `commit` rows inside the programs of
+    both keys, read from the packed program chunks that a Rust test exports.
+
+  So a trace that satisfies the constraints of either key at enough challenges commits to
+  the statements of its children, under two hypotheses that are not proved. Its program
+  hash absorbs the chunks of the key, and each fold row outputs the compression of its
+  leaf. The
+  compression is an arbitrary function. The models are hand-written, and Lean compares
+  them with the Rust constraints at one sample. The Merkle chains, the recursive verifier
+  of each child, the step from many challenges to one and Fiat–Shamir are outside, so it
+  does not prove that the children are valid. The claims with all hypotheses are in
   [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
 - **Mechanized budget.** The same package proves these statements about two and
   four children in exact arithmetic. All other figures of this section and the

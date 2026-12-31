@@ -3,6 +3,7 @@ import Rvm.Drift
 import Rvm.Production
 import Rvm.SecurityClaims
 import Rvm.Soundness
+import Rvm.Trace
 
 #print axioms Rvm.constructive_security_claims
 #print axioms Rvm.algebraic_security_claims
@@ -170,6 +171,13 @@ import Rvm.Soundness
 #print axioms Rvm.compiled_capacity_agrees
 #print axioms Rvm.compiled_hash_end_agrees
 #print axioms Rvm.compiled_selectors_agree
+#print axioms Rvm.compiled_chips_agree
+#print axioms Rvm.compiled_permutation_rows_agree
+#print axioms Rvm.compiled_permutation_agrees
+#print axioms Rvm.compiled_public_sum_agrees
+#print axioms Rvm.compiled_terms_agree
+#print axioms Rvm.compiled_lookups_agree
+#print axioms Rvm.compiled_constraint_agrees
 
 #print axioms Rvm.Q.le_iff
 #print axioms Rvm.Q.lt_iff
@@ -226,3 +234,115 @@ import Rvm.Soundness
 #print axioms Rvm.Soundness.weak_first_proofs_refused_k4
 #print axioms Rvm.Soundness.leanpcs_end_to_end_refused_k4
 #print axioms Rvm.Soundness.leanpcs_client_refused_k4
+
+#print axioms Rvm.Ef.zero_add
+#print axioms Rvm.Ef.sub_self
+#print axioms Rvm.Ef.sub_eq_zero
+#print axioms Rvm.batch_congr
+#print axioms Rvm.batch_zero
+#print axioms Rvm.batch_add
+#print axioms Rvm.batch_mul
+#print axioms Rvm.batch_sub
+#print axioms Rvm.batch_append
+#print axioms Rvm.batch_eq_sum
+#print axioms Rvm.piece_at
+#print axioms Rvm.piece_off
+#print axioms Rvm.piece_zero
+#print axioms Rvm.batch_piece
+#print axioms Rvm.sumTo_congr
+#print axioms Rvm.sumTo_add
+#print axioms Rvm.sumTo_mul
+#print axioms Rvm.sumTo_front
+#print axioms Rvm.batch_roots
+#print axioms Rvm.naturals_nodup
+#print axioms Rvm.naturals_length
+#print axioms Rvm.batch_zero_iff
+#print axioms Rvm.batch_zero_forall
+#print axioms Rvm.fractions_append
+#print axioms Rvm.partial_fraction_zero_implies_zero_mult
+#print axioms Rvm.multiplicities_vanish
+
+#print axioms Rvm.Poseidon2.get_val
+#print axioms Rvm.Poseidon2.external_transposed_correct
+#print axioms Rvm.Poseidon2.round_eq
+#print axioms Rvm.Poseidon2.round_iff
+#print axioms Rvm.Poseidon2.second_partial_step_correct
+#print axioms Rvm.Poseidon2.second_partial_22_correct
+#print axioms Rvm.Poseidon2.first_eq_batch
+#print axioms Rvm.Poseidon2.second_eq_batch
+#print axioms Rvm.Poseidon2.third_eq_batch
+#print axioms Rvm.Poseidon2.equations_iff
+#print axioms Rvm.Poseidon2.IsTrace.output
+#print axioms Rvm.Poseidon2.rows_trace
+#print axioms Rvm.Poseidon2.three_rows_trace
+#print axioms Rvm.Poseidon2.poseidon2_three_rows_iff
+
+#print axioms Rvm.triple_base
+#print axioms Rvm.Chips.capacity_eq_batch
+#print axioms Rvm.Chips.evaluate_eq_batch
+#print axioms Rvm.Chips.gate_equations_iff
+#print axioms Rvm.Chips.dot_equations_iff
+#print axioms Rvm.Chips.gate_chip_iff_row
+#print axioms Rvm.Chips.dot_chip_iff_row
+#print axioms Rvm.Chips.sbox_equations_iff
+#print axioms Rvm.Chips.sbox_chip_iff_seventh
+#print axioms Rvm.Chips.fixed_equations_iff
+#print axioms Rvm.Chips.fixed_chip_iff
+#print axioms Rvm.Chips.constant_equations_iff
+#print axioms Rvm.Chips.constant_chip_iff_base
+#print axioms Rvm.Chips.digits_chip_iff
+#print axioms Rvm.Chips.coset_fold_zero_coins
+#print axioms Rvm.Chips.folds_absent
+#print axioms Rvm.Chips.extension_fold_zero_coins
+#print axioms Rvm.Chips.extension_fold_compresses
+
+#print axioms Rvm.Bus.Same.symm
+#print axioms Rvm.Bus.Same.trans
+#print axioms Rvm.Bus.Same.fingerprint
+#print axioms Rvm.Bus.tuple_fingerprint_distinct
+#print axioms Rvm.Bus.cleared_pair_eq_sum
+#print axioms Rvm.Bus.running_sum_telescopes
+#print axioms Rvm.Bus.tuples_cancel
+#print axioms Rvm.Bus.supplier
+#print axioms Rvm.Bus.total_append
+#print axioms Rvm.Bus.allTerms_length
+#print axioms Rvm.Bus.mem_allTerms
+#print axioms Rvm.Bus.lookups_cancel
+#print axioms Rvm.Bus.cellAddress_eq
+#print axioms Rvm.Bus.memory_address_injective
+#print axioms Rvm.Bus.block_range
+#print axioms Rvm.Bus.row_kind
+#print axioms Rvm.Bus.tag_eq
+#print axioms Rvm.Bus.IsKind.closed
+#print axioms Rvm.Trace.mem_terms
+#print axioms Rvm.Trace.Accepted.supplier
+#print axioms Rvm.Trace.selector_eq
+#print axioms Rvm.Trace.accepted_of_constraints
+#print axioms Rvm.Trace.flag_one
+#print axioms Rvm.Trace.chip_permutation
+#print axioms Rvm.Trace.chip_program
+#print axioms Rvm.Trace.chip_block
+#print axioms Rvm.Trace.Accepted.flags
+#print axioms Rvm.Trace.Accepted.stop
+#print axioms Rvm.Trace.Accepted.start
+#print axioms Rvm.Trace.Accepted.memory_bus_coherent
+#print axioms Rvm.Trace.Accepted.port_read
+#print axioms Rvm.Trace.Accepted.fixed_cells
+#print axioms Rvm.Trace.Accepted.public_cells
+#print axioms Rvm.Trace.Accepted.constant_cells
+
+#print axioms Rvm.Trace.isSet_block
+#print axioms Rvm.Trace.selector_block
+#print axioms Rvm.Trace.Accepted.program_row
+#print axioms Rvm.Trace.Accepted.constant_row
+#print axioms Rvm.Trace.Accepted.gate_row
+#print axioms Rvm.Trace.Accepted.dot_row
+#print axioms Rvm.Trace.Accepted.digit_row
+#print axioms Rvm.Trace.Accepted.constant_word
+#print axioms Rvm.Trace.Accepted.pinned
+#print axioms Rvm.Trace.Accepted.slice_satisfies
+#print axioms Rvm.Trace.Accepted.permutation
+#print axioms Rvm.Trace.Accepted.hash_input
+#print axioms Rvm.Trace.Accepted.program_digest
+#print axioms Rvm.accepted_commits2
+#print axioms Rvm.accepted_commits4

@@ -1,8 +1,8 @@
 # RVM proofs
 
-This package proves the field, digit, restart and commitment arguments behind
-the two flat aggregates, `Aggregate` (two children) and `Aggregate4` (four), and
-the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies,
+This package proves the field, digit, restart, memory, permutation and commitment
+arguments behind the two flat aggregates, `Aggregate` (two children) and `Aggregate4`
+(four), and the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies,
 and its sources import nothing outside this package. Run `lake build` and
 `lake env lean Audit.lean` here.
 
@@ -21,7 +21,7 @@ right thing. They are in these files. The first three have no proofs:
 | [`Audit.lean`](Audit.lean) | What the build may depend on, for each module |
 
 Of the two `SecurityClaims` files only the types of the two theorems matter. The
-claims use definitions of other modules, about 900 lines in total, and a claim means
+claims use definitions of other modules, about 1,600 lines in total, and a claim means
 no more than these do. Read them where a claim names them:
 
 | Module | Definitions |
@@ -34,6 +34,11 @@ no more than these do. Read them where a claim names them:
 | `Digits` | `equation`, `Satisfied`, `Selects`, `Check`, `Short`, `Work`, `BaseElement`, `Narrow` |
 | `Layout`, `Restart` | `Layout.Valid`, `RestartsValid`, `turn`, `mle`, `markedAtRow`, `markedAtPoint`, `hashEnd`, `batch4`, `capacity`, `MachineSound`, `Machine.serialized` |
 | `Soundness` | `relation`, `aggregateLayerError`, `strong`, `single`, `layers`, `total` |
+| `Batch` | `batch`, `piece` |
+| `Chips` | `port`, the equations of each chip, `equation`, `evaluate`, `Reads`, `gateLane`, `dotLane`, `compressionFolding` |
+| `Poseidon2` | `permute`, `first`, `second`, `third`, `IsTrace` |
+| `Memory` | `Bus.term`, `Bus.publicTerm`, `Bus.lookup`, `Bus.Balanced`, `Bus.Separates`, `Trace`, `Trace.constraint`, `Trace.Accepted`, `Trace.memory` |
+| `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 
 `lake build` checks everything else. `Audit.lean` rejects a hand-written proof in
 `Rvm/Spec`, an import list there that differs from its policy, and any use of
@@ -55,8 +60,8 @@ and
 python3 -m pytest -q soundcalc/tests/test_aggregate.py
 ```
 
-The first compares `Machines`, `Production`, `Commit` and `Drift` in `Rvm/Compiled`,
-the second `Budget`. They fail if any byte differs. After an intentional change, set
+The first compares `Machines`, `Production`, `Commit`, `Poseidon2Keys` and `Drift` in
+`Rvm/Compiled`, the second `Budget`. They fail if any byte differs. After an intentional change, set
 `UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun both Lean
 commands.
 
@@ -82,9 +87,13 @@ commands.
   finished programs, which are what a program digest hashes. The test refuses
   other chips, transcript blocks before the terminal one, and Merkle chains that
   do not fill the chain permutations in order.
+- `Compiled/Poseidon2Keys` has the round keys and the diagonal of the permutation of
+  width 16.
 - `Compiled/Drift` has values that the constraints of both relations take at one
-  arbitrary row and point: each of the 47 digit equations, the capacity
-  equation, `hash_end` and all 24 selectors.
+  arbitrary row and point: each equation of every chip, the capacity equation,
+  `hash_end`, all 24 selectors, the three permutation rows, the numerators and
+  denominators of all 24 lookup terms, the 14 lookup equations, the public sum and the
+  whole constraint. It also has the output of `Poseidon2::permute` on 16 lanes.
 - `Compiled/Budget` has the exact fractions of `soundcalc`: the frozen tail, the
   schedules of an aggregate, the bridge of a single chain, and the first proof and
   client errors of all 15 and 17 admitted profiles and of the refused ones. The
@@ -157,8 +166,43 @@ commands.
     alone, holds for any values of the last two limbs of `key.at(1)`. The
     statement leaves out all other rows. `leaf_compiled_sound` shows that the
     whole program, which has the rows of `base_element`, fixes these limbs.
-- `Drift`: the models of the digit equations, the capacity equation, `hash_end`
-  and the selectors take exactly the values of `Compiled/Drift` at its one sample.
+- `Batch`: a batch of `n` equations with powers of a challenge that vanishes at `n`
+  distinct challenges has only zero equations. A sum of fractions with distinct poles
+  that vanishes at as many points as it has terms has only zero numerators.
+- `Chips`: the equations of every chip. `gate_chip_iff_row` and `dot_chip_iff_row` say
+  that a row is accepted exactly if the `Holds` of its lanes in `Circuit` do. The
+  others say it for seventh powers with the cubes in their witness ports, for fixed
+  cells, for constants and for the 47 digit equations. With zero coins the two rows of
+  an extension fold output the mean of the leaf and the point `7^16`
+  (`extension_fold_compresses`), if the chain of the leaf ends in the point `7`.
+- `Poseidon2`: the reference permutation and the three rows of its proof.
+  `external_transposed_correct` moves the external layer from the state to the challenge.
+  `second_partial_step_correct` and `second_partial_22_correct` say that the second row
+  computes the 22 partial rounds in steps of three. By `three_rows_trace`, rows are
+  accepted exactly if all their columns are right. By `poseidon2_three_rows_iff`, rows
+  with a given input and output exist exactly if the output is the permutation. For
+  fixed rows the output alone is not enough, because the other columns are witnesses.
+- `Memory`: the 24 lookup terms of a row, the twelve pair columns and the running sum.
+  - `accepted_of_constraints`: if the constraint of every row vanishes at 82 values of
+    `alpha` for each of `9 + 24 rows` values of `gamma`, then every chip equation holds and
+    the terms cancel. No `gamma` may be a pole, and `beta` must separate the tuples of the
+    trace. Two tuples collide for at most seven `beta` (`tuple_fingerprint_distinct`).
+  - `memory_bus_coherent`: each read of the memory bus names a cell of the memory rows
+    and has its value. So `Trace.memory` is an `Assignment`. `memory_address_injective`
+    says that a cell has one place.
+  - `fixed_cells`, `public_cells` and `constant_cells`: the first cells are `0`, `1`, `u`
+    and `u²`, the next nine are the public words, and constants are base elements. A
+    public word is a read, like that of a port. The memory row supplies the cell.
+- `Trace`: an accepted trace in terms of the models above.
+  - `gate_row`, `dot_row` and `digit_row`: each such row satisfies on the memory the
+    instructions in its chunk of the program hash.
+  - `permutation` and `program_digest`: every three permutation rows compute the
+    permutation, and the claimed program digest is the sponge hash of the chunks.
+  - `slice_satisfies`: the trace satisfies each `ProductionSlice` whose chunks it
+    absorbs, if the fold rows hold. `accepted_commits2` and `accepted_commits4` add the
+    soundness of `Production`: such a trace of either key commits to the statements in
+    the cells of its children.
+- `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample.
   This is a regression check. A change on one side only fails the build if it
   changes a value at this sample, which is likely but not certain.
 - `Rat`: exact nonnegative rationals with their order. `batch_le` is the union
@@ -202,16 +246,29 @@ collisions, so no theorem assumes that it is injective.
   that the exported cells are the ones that each child verifier reads as its
   statement is checked by the Rust test and not in Lean.
 - **Hand-written models.** The formulas restate `core/rvm/src`. `Drift` compares
-  the digit equations, capacity equation, `hash_end` and selectors with Rust at
-  one point and two layouts. This detects drift and does not prove that the
-  formulas are equal. `Pack` is compared on the exported chunks, whose rows must be
-  those of `Compiled/Commit`. The meaning of a gate, dot, digit or fold row, the size
-  limits in `Layout.Valid` and the native commitment have no such comparison.
-- **Memory.** A cell is one value. That the lookup argument enforces this is
-  assumed.
-- **Poseidon2.** The permutation, its rounds and its collision resistance are
-  outside, and so is the claim that a fold row with zero coins computes the
-  compression. Program digests are exported but not recomputed.
+  every chip, the selectors, the lookup argument and the whole constraint with Rust at
+  one row and two layouts, and one permutation. This detects drift and does not prove
+  that the formulas are equal. `Pack` is compared on the exported chunks, whose rows
+  must be those of `Compiled/Commit`. The size limits in `Layout.Valid` and the native
+  commitment have no such comparison.
+- **Fold rows and Merkle chains.** That a fold row outputs the compression of its leaf
+  is a hypothesis of `slice_satisfies`. The equations of the chains and their terms on
+  the bus are modelled and compared, and every permutation is proved. That a chain of
+  permutations hashes a leaf and walks up a tree is not proved.
+- **Equality rows.** Their equations are modelled and compared. No theorem says what
+  they mean. Only the child verifiers use them.
+- **The program behind the digest.** An accepted trace has absorbed chunks with the
+  claimed digest. That these are the chunks of `Aggregate::KEY` or `Aggregate4::KEY` is the
+  hypothesis `Trace.Absorbs`. Otherwise two programs collide in the program hash, which
+  is assumed not to happen. Lean does not recompute the digest of a key.
+- **Collision resistance.** The compression of the commitment stays an arbitrary
+  function. That collisions of Poseidon2 are hard to find is assumed.
+- **Challenges.** The theorems need constraints that vanish at many values of `alpha`
+  and `gamma`. A verifier draws one of each and checks it through a zerocheck and a
+  commitment. The probability that this misleads it is a summand of `Soundness`. That
+  the summand bounds this event is not proved.
+- **The one-tree core.** Its lookup argument is a GKR reduction in place of the pair
+  columns. It lies between an aggregate and the L1 verifier, and it is not modelled.
 - **The recursive verifier.** The WHIR and sumcheck verifier circuit that
   checks each child is not modelled. These theorems do not say that a child
   proof is valid.
@@ -232,8 +289,8 @@ elaborated environment, so it also checks cached builds. It rejects
 
 - any axiom besides `propext` and `Quot.sound`, for every constant with its
   private helpers. `Classical.choice` is also allowed in `Field`, `Digits`,
-  `Layout`, `Restart`, `Aggregate`, `Production` and `SecurityClaims`, because the
-  certificates of core's `grobner` depend on it. `Commitment`, `Circuit`, `Pack`,
+  `Layout`, `Restart`, `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`,
+  `Trace` and `SecurityClaims`, because the certificates of core's `grobner` depend on it. `Commitment`, `Circuit`, `Pack`,
   `Drift`, `Rat`, `Soundness`, `Compiled`, `Spec` and `SecurityClaimsConstructive`
   are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,

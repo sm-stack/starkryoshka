@@ -1,4 +1,5 @@
 import Rvm.Spec.Types
+import Rvm.Memory
 import Rvm.Compiled.Budget
 import Rvm.Compiled.Commit
 import Rvm.Compiled.Drift
@@ -11,28 +12,40 @@ Lean does not check where these values come from. Two tests outside of Lean comp
 every file in `Compiled` byte by byte with values that they compute again:
 
 - `lean_export_in_sync` in `core/rvm/src/aggregate/tests/lean_export.rs` for
-  `Machines`, `Production`, `Commit` and `Drift`.
+  `Machines`, `Production`, `Commit`, `Poseidon2Keys` and `Drift`.
 - `test_lean_budget_in_sync` in `soundcalc/tests/test_aggregate.py` for `Budget`.
 
 ## What remains external
 
 No claim covers the following. Each is an assumption of the security argument.
 
-- **Hand-written models.** `Gate.Holds`, `Dot.Holds`, `DigitRow.Holds` and
-  `FoldRow.Holds` say what the AIR enforces on a row of each kind, and `Layout.Valid`
-  and `aggregatePublicHash` restate `Layout::is_valid` and the native
-  `aggregate_public_hash`. That they agree with the Rust code is not proved. `Drift`
-  compares the digit equations at one sample, and nothing compares the others.
+- **Hand-written models.** `Chips`, `Poseidon2`, `Bus`, `Digits` and `Restart` restate
+  the constraints of `core/rvm/src/air.rs`. `Drift` compares every chip, the lookup terms,
+  the whole constraint and one permutation at one sample. It does not prove that the
+  formulas are equal. `Layout.Valid` and `aggregatePublicHash` restate `Layout::is_valid`
+  and the native `aggregate_public_hash`, and nothing compares these two.
+- **Fold rows.** `FoldRow.Holds` is a hypothesis of `accepted_trace_sound`.
+  `compression_fold_rows_sound` gives its value and point from the constraints. Its
+  digest needs the Merkle chains, whose transitions the bus connects. `Chips` and `Bus`
+  have their equations, but no claim says that a chain computes a compression.
 - **Facts that only the Rust test checks.** `slice` in `lean_export.rs` compiles both
   programs. It checks that the exported chunks are part of the program whose digest is
   `KEY.program`, that they include every row that `leaf` and `commit` add, so that no
   other chunk belongs to the commitment, and that the ports are exactly the cells
   that each child verifier reads as its statement.
-- **Memory.** An `Assignment` gives one value to each cell. That the LogUp
-  argument of the relation enforces this is assumed.
-- **Poseidon2.** `Compression` is an arbitrary function. That the permutation
-  rows compute one, and that collisions of it are hard to find, is not proved. Lean
-  recomputes no program digest.
+- **Program hash.** `accepted_trace_sound` says that the claimed digest is the sponge hash
+  of the absorbed chunks. That these are the chunks of the key needs collision
+  resistance of that hash, and is the hypothesis `Trace.Absorbs`. Lean does not compute
+  the digest of a program.
+- **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation.
+  That collisions of a compression made from it are hard to find is not proved, and
+  `Compression` stays an arbitrary function.
+- **Challenges.** `logup_memory_coherent` and the claims about chips need constraints that
+  vanish at several values of `alpha` and `gamma`, and a `beta` that separates the tuples
+  of a trace. A verifier draws one of each. The probability that one draw misleads it is
+  in the error of the aggregate layer, and its connection to these claims is not proved.
+  The same holds for the zerocheck and the commitment that carry the constraints to a
+  verifier.
 - **Child verifiers.** The rest of a production program is the recursive WHIR
   verifier of each child. No claim says that a child has a valid proof.
 - **Lower layers.** The errors in `Budget` are results of `soundcalc`. Their
@@ -114,5 +127,28 @@ def driftRow : ThirdRow where
   nextGenerator := elements Compiled.Drift.main 59
   absorb := elements Compiled.Drift.main 60
   node := elements Compiled.Drift.main 61
+
+/-- All 24 selectors at once. No real row has them, but the constraint is a polynomial. -/
+def driftSelectors : Nat → Ef := elements Compiled.Drift.Bus.allSelectors
+
+/-- The input of the sampled permutation, the first lanes of sixteen columns. -/
+def driftState : Poseidon2.State := fun i => Ef.ofBase (elements Compiled.Drift.main i).c0
+
+/-- Lookup term `k` of the exported row. -/
+def driftTerm (l : Layout) (k : Nat) : Bus.Term :=
+  Bus.term l driftSelectors (elements Compiled.Drift.main) (elements Compiled.Drift.next) k
+
+/-- Lookup equation `i` of the exported row, from the exported terms. -/
+def driftLookup (num den : Nat → Ef) (i : Nat) : Ef :=
+  Bus.lookup num den (fun k => triple (elements Compiled.Drift.Bus.pairs) (3 * k))
+    (triple (elements Compiled.Drift.Bus.sum) 0) (triple (elements Compiled.Drift.Bus.sumNext) 0)
+    (element Compiled.Drift.Bus.publicSum) (driftSelectors Sel.FIRST) (driftSelectors Sel.LAST) i
+
+/-- The constraint of the exported row, from the exported lookup equations. -/
+def driftConstraint (l : Layout) (restarts : List Nat) (lookups : Nat → Ef) : Ef :=
+  let alpha := element Compiled.Drift.alpha
+  Chips.evaluate driftSelectors (elements Compiled.Drift.main) (elements Compiled.Drift.next)
+    (elements Compiled.Drift.Bus.program) (hashEnd l restarts driftSelectors) alpha +
+  alpha ^ Chips.COUNT * batch alpha Bus.LOOKUPS lookups
 
 end Rvm

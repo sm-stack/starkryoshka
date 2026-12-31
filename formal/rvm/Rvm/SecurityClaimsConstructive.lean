@@ -31,5 +31,11 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
   rust_lean_drift_sample_matches :=
     ⟨compiled_digits_agree, compiled_capacity_agrees, compiled_hash_end_agrees, fun i hi =>
       ⟨compiled_selectors_agree.1 i hi, compiled_selectors_agree.2 i hi⟩⟩
+  rust_lean_chips_match := compiled_chips_agree
+  rust_lean_poseidon2_matches := ⟨compiled_permutation_rows_agree, compiled_permutation_agrees⟩
+  rust_lean_lookups_match :=
+    ⟨compiled_public_sum_agrees, compiled_terms_agree.1, compiled_terms_agree.2, fun i hi =>
+      ⟨compiled_lookups_agree.1 i hi, compiled_lookups_agree.2 i hi⟩⟩
+  rust_lean_constraint_matches := compiled_constraint_agrees
 
 end Rvm

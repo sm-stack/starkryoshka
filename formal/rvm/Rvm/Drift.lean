@@ -1,11 +1,11 @@
-import Rvm.Digits
+import Rvm.Memory
 import Rvm.Spec.Inputs
 
 /-! The hand-written formulas against values that the Rust crate computes.
 
-`Compiled/Drift` has the values of the digit equations, the capacity equation,
-`hash_end` and the selectors at one arbitrary row and point. The kernel
-evaluates the models at the same arguments. A formula that changes on one side
+`Compiled/Drift` has the values of the selectors, of every chip, of the lookup terms and
+of the whole constraint at one arbitrary row and point, and one Poseidon2 permutation. The
+kernel evaluates the models at the same arguments. A formula that changes on one side
 only then differs there, unless the point happens to be a zero of the
 difference. This module is constructive. -/
 namespace Rvm
@@ -125,6 +125,87 @@ private theorem strict_selectors_eq (l : Layout) (restarts : List Nat) (r : Nat 
     rfl
   · rfl
 
+namespace Poseidon2
+variable {α : Type}
+
+private def forceList : List Ef → (List Ef → α) → α
+  | [], k => k []
+  | x :: xs, k => forceEf x fun x => forceList xs fun xs => k (x :: xs)
+
+private theorem forceList_eq : ∀ (xs : List Ef) (k : List Ef → α), forceList xs k = k xs
+  | [], _ => rfl
+  | x :: xs, k => by rw [forceList, forceEf_eq, forceList_eq xs]
+
+/-- `k s` after the reduction of all sixteen lanes. -/
+private def forceState (s : State) (k : State → α) : α :=
+  forceList ((List.range 16).map (get s)) fun xs => k fun i => xs.getD i 0
+
+private theorem forceState_eq (s : State) (k : State → α) : forceState s k = k s := by
+  unfold forceState
+  rw [forceList_eq]
+  refine congrArg k (funext fun ⟨i, hi⟩ => ?_)
+  match i, hi with
+  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ | 11, _ | 12, _
+  | 13, _ | 14, _ | 15, _ => rfl
+  | _ + 16, h => exact absurd h (by omega)
+
+/-- `external` with each block evaluated once. -/
+private def strictExternal (s : State) (k : State → α) : α :=
+  forceState (fun i => mixed s i) fun m => forceState (fun i =>
+    let j := i.val % 4
+    get m i + (get m j + get m (j + 4) + get m (j + 8) + get m (j + 12))) k
+
+private theorem strictExternal_eq (s : State) (k : State → α) :
+    strictExternal s k = k (external s) := by
+  have lane (j : Nat) (hj : j < 16) : get (fun i => mixed s i) j = mixed s j :=
+    congrArg (mixed s) (Nat.mod_eq_of_lt hj)
+  unfold strictExternal
+  rw [forceState_eq, forceState_eq]
+  refine congrArg k (funext fun i => ?_)
+  dsimp only
+  rw [lane _ i.isLt, lane _ (by omega), lane _ (by omega), lane _ (by omega), lane _ (by omega)]
+  rfl
+
+/-- `k` of the state after the full rounds `rs`. -/
+private def fullRounds : List Nat → State → (State → α) → α
+  | [], s, k => k s
+  | r :: rs, s, k => forceState (fun i => (s i + fullKey r i) ^ 7) fun s =>
+    strictExternal s fun s => fullRounds rs s k
+
+private theorem fullRounds_eq : ∀ (rs : List Nat) (s : State) (k : State → α),
+    fullRounds rs s k = k (rs.foldl (fun s r => full r s) s)
+  | [], _, _ => rfl
+  | r :: rs, s, k => by
+    rw [fullRounds, forceState_eq, strictExternal_eq, fullRounds_eq rs, List.foldl_cons]
+    rfl
+
+/-- `k` of the state after `n` partial rounds, with one sum of the lanes in each. -/
+private def firstRounds (s : State) : Nat → (State → α) → α
+  | 0, k => k s
+  | n + 1, k => firstRounds s n fun s => forceEf ((s 0 + partialKey n) ^ 7) fun x =>
+    forceEf (sumTo (get (replace s x)) 16) fun sum =>
+      forceState (fun i => sum + replace s x i * diag i) k
+
+private theorem firstRounds_eq (s : State) : ∀ (n : Nat) (k : State → α),
+    firstRounds s n k = k (partialRounds s n)
+  | 0, _ => rfl
+  | n + 1, k => by
+    rw [firstRounds, firstRounds_eq s n, forceEf_eq, forceEf_eq, forceState_eq]
+    rfl
+
+/-- The lanes of `permute s`, evaluated strictly. -/
+private def strictPermute (s : State) : List Ef :=
+  strictExternal s fun s => fullRounds [0, 1, 2, 3] s fun s => firstRounds s 22 fun s =>
+    fullRounds [4, 5, 6, 7] s fun s => (List.range 16).map (get s)
+
+private theorem strict_permute_eq (s : State) :
+    strictPermute s = (List.range 16).map (get (permute s)) := by
+  unfold strictPermute permute
+  rw [strictExternal_eq, fullRounds_eq, firstRounds_eq, fullRounds_eq]
+  simp only [List.foldl_cons, List.foldl_nil]
+
+end Poseidon2
+
 /-! ## Agreement -/
 
 open Compiled (Drift.main Drift.point Drift.alpha Drift.digits Drift.selectors)
@@ -155,6 +236,78 @@ theorem compiled_selectors_agree :
     (∀ i < Sel.COUNT, markedAtPoint Compiled.Four.machine.layout Compiled.Four.machine.restarts
       (elements Drift.point) i = elements Compiled.Drift.Four.selectors i) := by
   simp only [← strict_selectors_eq]
+  decide +kernel
+
+/-- Every chip but the digits: its equations at the exported row. The rows of a fold are
+sampled together with arbitrary selectors, and a third permutation row without its rounds
+and its capacity. -/
+theorem compiled_chips_agree :
+    (∀ i < 4, Chips.gate (elements Drift.main) i = elements Compiled.Drift.gate i) ∧
+    (∀ i < 2, Chips.dot (elements Drift.main) i = elements Compiled.Drift.dot i) ∧
+    (∀ i < 8, Chips.sbox (elements Drift.main) i = elements Compiled.Drift.sbox i) ∧
+    (∀ i < 8, Chips.equality (elements Drift.main) i = elements Compiled.Drift.equality i) ∧
+    (∀ i < 4, Chips.fixed (elements Drift.main) i = elements Compiled.Drift.fixed i) ∧
+    (∀ i < 16, Chips.constant (elements Drift.main) i = elements Compiled.Drift.constant i) ∧
+    (∀ i < 11, Chips.folds driftSelectors (elements Drift.main) (elements Compiled.Drift.next) i =
+      elements Compiled.Drift.folds i) ∧
+    (∀ i < 4, Chips.placed (elements Drift.main) (elements Compiled.Drift.next) i =
+      elements Compiled.Drift.placed i) ∧
+    ∀ i < 12, Chips.flags driftSelectors (elements Drift.main) i =
+      elements Compiled.Drift.flags i := by
+  decide +kernel
+
+/-- The constraints of the three permutation rows. -/
+theorem compiled_permutation_rows_agree :
+    Poseidon2.first (element Drift.alpha) (elements Drift.main) (elements Compiled.Drift.next) =
+      elements Compiled.Drift.permutationRows 0 ∧
+    Poseidon2.second (element Drift.alpha) (elements Drift.main) (elements Compiled.Drift.next) =
+      elements Compiled.Drift.permutationRows 1 ∧
+    Poseidon2.third (element Drift.alpha) (elements Drift.main) =
+      elements Compiled.Drift.permutationRows 2 := by
+  decide +kernel
+
+/-- One permutation of base elements. -/
+theorem compiled_permutation_agrees :
+    (List.range 16).map (Poseidon2.get (Poseidon2.permute driftState)) =
+      Compiled.Drift.permuted.map fun x => Ef.ofBase (Fp.ofNat x) := by
+  rw [← Poseidon2.strict_permute_eq]
+  decide +kernel
+
+/-- The public side of the bus. -/
+theorem compiled_public_sum_agrees :
+    Bus.publicSum (element Compiled.Drift.Bus.beta) (element Compiled.Drift.Bus.gamma)
+      (elements Compiled.Drift.Bus.words) = element Compiled.Drift.Bus.publicSum := by
+  decide +kernel
+
+/-- All lookup terms of both keys, with every selector on. -/
+theorem compiled_terms_agree :
+    (∀ k < Bus.TERMS, (driftTerm Compiled.Two.machine.layout k).num =
+        elements Compiled.Drift.Bus.Two.nums k ∧
+      (driftTerm Compiled.Two.machine.layout k).den (element Compiled.Drift.Bus.beta)
+        (element Compiled.Drift.Bus.gamma) = elements Compiled.Drift.Bus.Two.dens k) ∧
+    ∀ k < Bus.TERMS, (driftTerm Compiled.Four.machine.layout k).num =
+        elements Compiled.Drift.Bus.Four.nums k ∧
+      (driftTerm Compiled.Four.machine.layout k).den (element Compiled.Drift.Bus.beta)
+        (element Compiled.Drift.Bus.gamma) = elements Compiled.Drift.Bus.Four.dens k := by
+  decide +kernel
+
+/-- The twelve pairs, the running sum and its start. -/
+theorem compiled_lookups_agree :
+    (∀ i < Bus.LOOKUPS, driftLookup (elements Compiled.Drift.Bus.Two.nums)
+      (elements Compiled.Drift.Bus.Two.dens) i = elements Compiled.Drift.Bus.Two.lookups i) ∧
+    ∀ i < Bus.LOOKUPS, driftLookup (elements Compiled.Drift.Bus.Four.nums)
+      (elements Compiled.Drift.Bus.Four.dens) i = elements Compiled.Drift.Bus.Four.lookups i := by
+  decide +kernel
+
+/-- The whole constraint of both keys with every selector on: the chips, and after them
+the lookups. -/
+theorem compiled_constraint_agrees :
+    driftConstraint Compiled.Two.machine.layout Compiled.Two.machine.restarts
+      (elements Compiled.Drift.Bus.Two.lookups) = element Compiled.Drift.Bus.Two.constraint ∧
+    driftConstraint Compiled.Four.machine.layout Compiled.Four.machine.restarts
+      (elements Compiled.Drift.Bus.Four.lookups) = element Compiled.Drift.Bus.Four.constraint := by
+  simp only [driftConstraint, Chips.evaluate, compiled_permutation_rows_agree.1,
+    compiled_permutation_rows_agree.2.1, compiled_permutation_rows_agree.2.2]
   decide +kernel
 
 end Rvm
