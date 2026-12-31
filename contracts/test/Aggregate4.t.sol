@@ -412,6 +412,42 @@ contract Aggregate4Test is AggregateFixture {
         app.check(leaves, proof);
     }
 
+    /// Another encoding of an allowed key is neither accepted nor revoked. Only a lane below 2^32 - 1 has
+    /// a second encoding. Programs with such a chain key take about 2^30 hashes to find, so this test
+    /// writes the keys to the allowlist itself.
+    function testRejectsOtherEncodingsOfAnAllowedKey() public {
+        AggregatePublic.Leaf[] memory leaves = batch();
+        (uint8 vmId, uint256 pinned) = (leaves[0].vmId, uint256(leaves[0].chainKey));
+        for (uint256 shift; shift < 256; shift += 64) {
+            uint256 lane = uint256(type(uint64).max) << shift;
+            bytes32 key = bytes32((pinned & ~lane) | (5 << shift));
+            bytes32 other = bytes32(uint256(key) + (Poseidon2Goldilocks.P << shift));
+            require(Poseidon2Goldilocks.isCanonical(key) && other != key, "encodings");
+            require(Poseidon2Goldilocks.canonical(other) == key, "one key");
+            // `leafAllowed` is the first storage variable.
+            bytes32 slot = keccak256(abi.encode(key, keccak256(abi.encode(vmId, uint256(0)))));
+            vm.store(address(app), slot, bytes32(uint256(1)));
+            require(app.leafAllowed(vmId, key) && !app.leafAllowed(vmId, other), "allowlist");
+
+            // Both give one batch hash and so one proof. Only the allowlist tells them apart.
+            leaves[0].chainKey = key;
+            bytes32 hash = AggregatePublic.batchHash(leaves);
+            mockProof(hash);
+            app.check(leaves, proof);
+            leaves[0].chainKey = other;
+            require(AggregatePublic.batchHash(leaves) == hash, "one batch");
+            vm.expectRevert(UNKNOWN_LEAF);
+            app.check(leaves, proof);
+            vm.clearMockedCalls();
+
+            vm.expectRevert(UNKNOWN_LEAF);
+            app.revoke(vmId, other);
+            require(app.leafAllowed(vmId, key), "still allowed");
+            app.revoke(vmId, key);
+            require(!app.leafAllowed(vmId, key), "revoked");
+        }
+    }
+
     function testRevokedLeafAndFalseVerifier() public {
         AggregatePublic.Leaf[] memory leaves = batch();
         // The key of the second and the third leaf.

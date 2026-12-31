@@ -126,17 +126,28 @@ leaf that is not allowed reverts.
 ### Batches of four
 
 `StarkryoshkaAggregate4App` has the same functions, errors and events for the
-chain of [batches of four](../docs/architecture.md#four-children). Most first
-proofs below that chain need more work than those of a pair. **The contract
-cannot see that work.** Both kinds of leaves end in the same shrink programs, so
-`_allowLeaf` stops a weaker bridge and accepts a leaf whose first proof has too
-little work. Whoever fills the allowlist has to rule that out:
+chain of [batches of four](../docs/architecture.md#four-children). Four leaves
+share the error budget of two, so some first proofs need more work than in a pair:
+
+| Client | Leaf for a batch of four |
+|---|---|
+| leanVM, ZisK, leanPCS Rate16 | Can be the leaf of a pair, with 16 bits of work per round |
+| gkr-keccak, SP1, leanPCS Rate4 | Needs a first proof with `MoreWork`, and so has another key |
+
+leanPCS is admitted for the wrapper alone: once the error of its client is
+included, four leanPCS leaves have
+[less than 129 bits](../docs/security.md#four-children).
+
+**The contract cannot see the work of a first proof.** Both kinds of leaves end in
+the same shrink programs, so `_allowLeaf` stops a weaker bridge and accepts a leaf
+with too little work. Whoever fills the allowlist has to rule that out:
 
 - Derive `programs` and `vkey` offline with `leaf_programs4(air, key)` and
   `key.vk(&air)`, for the same relation `air` that the first proof uses.
   `leaf_programs4` refuses every relation with too little work.
-- Never copy an entry from the allowlist of a `StarkryoshkaAggregateApp`, and
-  never share one between the two.
+- Approve every leaf independently in this way, also one that a
+  `StarkryoshkaAggregateApp` already allows. Its place on that list shows nothing
+  about batches of four. Never share one allowlist between the two.
 - Give each app the index of its own chain. An app reverts with
   `UnsupportedBatchLength` for any other number of leaves, so with the wrong
   index it accepts nothing.

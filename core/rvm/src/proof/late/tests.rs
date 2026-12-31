@@ -4,7 +4,18 @@ use crate::layout::COLS;
 use alloc::{vec, vec::Vec};
 
 const ROWS: usize = 256;
-struct Test([u8; 1]);
+const SMALL: Schedule = WhirParams {
+    log_degree: 14,
+    log_inv_rate: 8,
+    folding_factors: &[4; 2],
+    domain_shrink: &[2, 1],
+    num_queries: &[4, 3],
+    grinding_bits_queries: &[16; 2],
+    num_ood_samples: &[1],
+    ..N26
+};
+/// Its shape and its schedule, which are independent of each other.
+struct Test([u8; 1], Schedule);
 
 fn pack(generate: impl Fn(usize) -> Ef) -> Vec<Fp> {
     let mut table = vec![Fp::ZERO; COLS * ROWS];
@@ -31,19 +42,7 @@ impl Air for Test {
         ZkVmId::LeanVm
     }
     fn schedule(&self) -> Schedule {
-        if self.0 == [26] {
-            return N26;
-        }
-        WhirParams {
-            log_degree: 14,
-            log_inv_rate: if self.0 == [27] { 6 } else { 8 },
-            folding_factors: &[4; 2],
-            domain_shrink: &[2, 1],
-            num_queries: &[4, 3],
-            grinding_bits_queries: if self.0 == [28] { &[17, 16] } else { &[16; 2] },
-            num_ood_samples: &[1],
-            ..N26
-        }
+        self.1
     }
     fn evaluate<A: Arith>(
         &self,
@@ -118,7 +117,7 @@ fn fixture(air: &Test) -> Result<(Key, PublicInputs)> {
 }
 #[test]
 fn worker_counts_and_tree_reuse_preserve_four_table_proof() -> Result<()> {
-    let air = Test([23]);
+    let air = Test([23], SMALL);
     let (key, public) = fixture(&air)?;
     let [fixed, _] = air.base()?.columns;
     let handle = FixedCommitment::new(&air, fixed)?;
@@ -169,7 +168,7 @@ fn worker_counts_and_tree_reuse_preserve_four_table_proof() -> Result<()> {
 
 #[test]
 fn reuse_checks_schedule_every_coefficient_and_both_key_fields() -> Result<()> {
-    let air = Test([23]);
+    let air = Test([23], SMALL);
     let (key, public) = fixture(&air)?;
     let [fixed, _] = air.base()?.columns;
     let handle = FixedCommitment::new(&air, fixed)?;
@@ -206,8 +205,13 @@ fn reuse_checks_schedule_every_coefficient_and_both_key_fields() -> Result<()> {
         fixed: handle.commitment(),
         ..key
     };
-    // Another size, and the same tables at another rate.
-    for different_schedule in [Test([26]), Test([27])] {
+    // The same shape at another size, and the same tables at another rate.
+    let other_rate = WhirParams {
+        log_inv_rate: 6,
+        ..SMALL
+    };
+    for schedule in [N26, other_rate] {
+        let different_schedule = Test(air.0, schedule);
         let public = PublicInputs {
             program_vkey: key.vk(&different_schedule)?,
             ..public
@@ -220,30 +224,42 @@ fn reuse_checks_schedule_every_coefficient_and_both_key_fields() -> Result<()> {
     Ok(())
 }
 
-/// More work needs no second registration. The proof is the one without any,
-/// and it does not verify as a proof with the registered amount.
+/// Two relations that differ only in the work per round share a registration,
+/// whichever of them made it. The proof is the same as without a registration,
+/// and it does not verify under the other relation.
 #[test]
-fn a_registration_serves_more_work() -> Result<()> {
-    let (weak, strong) = (Test([23]), Test([28]));
-    let [fixed, _] = weak.base()?.columns;
-    let handle = FixedCommitment::new(&weak, fixed)?;
-    let (key, public) = fixture(&strong)?;
-    assert_eq!(handle.commitment(), key.fixed);
-    let proof = prove_with_fixed(&strong, &key, public, &strong, &handle)?;
-    assert_eq!(proof, prove(&strong, &key, public, &strong)?);
-    verify(&strong, &key, public, &proof)?;
-    let (key, public) = fixture(&weak)?;
-    assert!(verify(&weak, &key, public, &proof).is_err());
+fn a_registration_serves_more_and_less_work() -> Result<()> {
+    let weak = Test([23], SMALL);
+    let more_work = WhirParams {
+        grinding_bits_queries: &[17, 16],
+        ..SMALL
+    };
+    let strong = Test(weak.0, more_work);
+    assert_eq!(weak.shape(), strong.shape());
+    for (registered, used) in [(&weak, &strong), (&strong, &weak)] {
+        let [fixed, _] = registered.base()?.columns;
+        let handle = FixedCommitment::new(registered, fixed)?;
+        let (key, public) = fixture(used)?;
+        assert_eq!(handle.commitment(), key.fixed);
+        let proof = prove_with_fixed(used, &key, public, used, &handle)?;
+        assert_eq!(proof, prove(used, &key, public, used)?);
+        verify(used, &key, public, &proof)?;
+
+        let (other_key, other) = fixture(registered)?;
+        assert_eq!(other_key.fixed, key.fixed);
+        assert_ne!(other.program_vkey, public.program_vkey);
+        assert!(verify(registered, &other_key, other, &proof).is_err());
+    }
     Ok(())
 }
 
 #[test]
 fn four_tables_bind_key_shape_and_late_values() -> Result<()> {
-    let air = Test([23]);
+    let air = Test([23], SMALL);
     let (key, public) = fixture(&air)?;
     let mut proof = prove(&air, &key, public, &air)?;
     verify(&air, &key, public, &proof)?;
-    let other = Test([22]);
+    let other = Test([22], SMALL);
     for (relation, key) in [
         (
             &air,
@@ -299,7 +315,7 @@ fn four_tables_bind_key_shape_and_late_values() -> Result<()> {
 
 #[test]
 fn point_before_quotient_is_rejected() -> Result<()> {
-    let air = Test([23]);
+    let air = Test([23], SMALL);
     let (key, public) = fixture(&air)?;
     // Under reversed timing Q_m = rho + x - z satisfies the sampled
     // equality. The rest of this proof, including both openings, is genuine.
@@ -317,7 +333,7 @@ fn point_before_quotient_is_rejected() -> Result<()> {
 
 #[test]
 fn absorption_order_changes_challenges() -> Result<()> {
-    let air = Test([23]);
+    let air = Test([23], SMALL);
     let (key, public) = fixture(&air)?;
     let mut a = begin(&air, &key, public)?;
     let mut b = a.clone();
@@ -369,7 +385,7 @@ fn bridge_checks_both_openings() -> Result<()> {
         recursion::late::bridge,
         witness::{auxiliary, violations},
     };
-    let air = Test([23]);
+    let air = Test([23], SMALL);
     let (key, public) = fixture(&air)?;
     let proof = prove(&air, &key, public, &air)?;
     let (outer, circuit) = bridge(&air, &key, public, Some(&proof))?;
@@ -406,7 +422,7 @@ fn n26_bridge_footprint() -> Result<()> {
         layout::{MAX_CELLS, PORTS},
         recursion::{complete, late::bridge},
     };
-    let air = Test([26]);
+    let air = Test([26], N26);
     let key = Key {
         bytecode: [Fp::ONE; 4],
         iv: [7; 32],

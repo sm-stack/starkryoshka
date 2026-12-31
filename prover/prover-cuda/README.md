@@ -268,8 +268,11 @@ A batch of four is another program with its own `chain`, and its
 server proves every `wrap` child of such a batch with that work, 18 bits per round
 at n25 and 22 at n26. The leaf therefore has another `inner_vkey` and `chain_vkey`
 than in a batch of two, equal to those of `leaf_programs4`. **The server cannot
-check the work of a `normalized` child.** A child that was made for a batch of two
-gives a valid proof whose leaf key no consumer of batches of four may allow.
+check the work of a `normalized` child.** leanVM, ZisK and, for the wrapper alone,
+leanPCS Rate16 have enough at 16 bits, so one child serves batches of both sizes.
+gkr-keccak, SP1 and leanPCS Rate4 do not. With 16 bits they still give a valid
+proof here, but `leaf_programs4` refuses their leaf. Consumers have to approve
+every leaf key for batches of four independently with `leaf_programs4`.
 
 The reply holds the L1 statement (`zkvm_id` 4, `program_vkey` and
 `aggregate_public_hash`), `inner_vkey` and `chain` of the aggregate, `proof_hex`,

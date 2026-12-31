@@ -2313,13 +2313,22 @@ fn one_registration_serves_every_amount_of_work() -> Result<()> {
         assert_eq!(staged.root(), fresh.staged().root());
         assert_eq!((staged.params, shared.params()), (other, params));
     }
+    // Each of these is a schedule too, and differs in one other field.
     for other in [
+        WhirParams {
+            log_degree: 14,
+            ..params
+        },
         WhirParams {
             log_inv_rate: 6,
             ..params
         },
         WhirParams {
-            log_degree: 14,
+            folding_factors: &[4, 2],
+            ..params
+        },
+        WhirParams {
+            domain_shrink: &[2, 2],
             ..params
         },
         WhirParams {
@@ -2327,20 +2336,20 @@ fn one_registration_serves_every_amount_of_work() -> Result<()> {
             ..params
         },
         WhirParams {
-            domain_shrink: &[2, 2],
-            log_inv_rate: 6,
-            ..params
-        },
-        // Not a schedule at all.
-        WhirParams {
-            grinding_bits_queries: &[4],
-            ..params
-        },
-        WhirParams {
-            grinding_bits_queries: &[4, 64],
+            batch_size: 1,
             ..params
         },
     ] {
+        other.validate_suite(true)?;
+        assert_eq!(shared.staged_for(other).err(), Some(Error::Params));
+    }
+    // More work, but no schedule.
+    for bits in [&[4][..], &[4, 64]] {
+        let other = WhirParams {
+            grinding_bits_queries: bits,
+            ..params
+        };
+        assert!(other.validate_suite(true).is_err());
         assert_eq!(shared.staged_for(other).err(), Some(Error::Params));
     }
     Ok(())

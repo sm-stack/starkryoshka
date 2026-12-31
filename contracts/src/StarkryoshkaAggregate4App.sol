@@ -9,21 +9,26 @@ import {IStarkryoshkaVerifier} from "./IStarkryoshkaVerifier.sol";
 /// leaf has a valid proof under *some* programs, and this contract keeps the allowlist of approved ones.
 ///
 /// **The contract cannot check a leaf completely. Derive its programs offline.** Four leaves share the
-/// error budget of two, so most first proofs need more work than in a single chain or in a pair:
-/// 18 bits per round at N25 and 22 bits at N26. That work is part of the inner key, of the first program
-/// and of the bridge program. **The last program does not show it.** Chains with 16 bits of work end in
-/// the same `AGG_SHRINK_PROGRAM` or `AGG_SHRINK_N26_PROGRAM`, so `_allowLeaf` would accept them, and a
-/// batch with such a leaf has less than 129 bits.
+/// error budget of two. For leanVM, ZisK and leanPCS Rate16 the 16 bits of work per round of a single
+/// chain are enough, so one leaf serves pairs and batches of four. gkr-keccak, SP1 and leanPCS Rate4 need
+/// `MoreWork`: 18 bits at N25 and 22 bits at N26. That work is part of the inner key, of the first program
+/// and of the bridge program. **The last program does not show it.** A gkr-keccak chain with 16 bits ends
+/// in the same `AGG_SHRINK_PROGRAM` or `AGG_SHRINK_N26_PROGRAM`, so `_allowLeaf` would accept it, and
+/// four such leaves have less than 129 bits.
+///
+/// **leanPCS is admitted for the wrapper alone:** once the error of its client is included, four leanPCS
+/// leaves have less than 129 bits, see `docs/security.md#four-children`.
 ///
 /// Whoever approves a leaf must therefore compute both arguments of `_allowLeaf` from the client key:
 /// `programs` with `starkryoshka_rvm::aggregate::leaf_programs4(air, key)` and `vkey` with `key.vk(air)`.
 /// `leaf_programs4` refuses every first proof that `Aggregate4::admits` refuses, and compiles the bridge
-/// under `AGG_BRIDGE_N22`. Never copy the programs from a response of a prover, from
-/// `ProgramChainRegistry.keyOf`, or from the allowlist of a `StarkryoshkaAggregateApp`.
+/// under `AGG_BRIDGE_N22`. A response of a prover, `ProgramChainRegistry.keyOf` and the allowlist of a
+/// `StarkryoshkaAggregateApp` are no substitute.
 ///
-/// **Never share an allowlist with batches of two.** Leaves that are sound in a pair can be too weak
-/// here. `leafAllowed` belongs to this contract alone, and `_verifyAggregate` reverts for every other
-/// batch length.
+/// **Never share an allowlist with batches of two.** Both lists can hold the same leaf, but its approval
+/// for a pair shows nothing here, since some leaves that are sound in a pair are too weak for a batch of
+/// four. Approve every leaf independently with `leaf_programs4`. `leafAllowed` belongs to this contract
+/// alone, and `_verifyAggregate` reverts for every other batch length.
 ///
 /// The check of the last program in `_allowLeaf` is defense in depth. It refuses single chains, whose
 /// bridge has the weaker policy `BRIDGE_N22`, and programs of another VM ID.

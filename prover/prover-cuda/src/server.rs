@@ -322,8 +322,9 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for Strict<'_, V> {
     }
 }
 
-/// The unparsed children of an aggregate. Reading stops where a fifth begins,
-/// so a long list costs no memory.
+/// The unparsed children of an aggregate, as slices of the request body. The
+/// server has read that body as a whole, up to `max_body_bytes`. Parsing stops
+/// where a fifth child begins, without deserializing or allocating it.
 struct Children<'a>(AggregateChildren<&'a RawValue>);
 impl<'de: 'a, 'a> Deserialize<'de> for Children<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

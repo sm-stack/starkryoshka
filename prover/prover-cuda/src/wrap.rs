@@ -152,7 +152,7 @@ impl<T> From<[T; 4]> for AggregateChildren<T> {
 /// The service gives every client proof the work that its batch requires. It
 /// cannot tell how much a [`NormalizedProof`] has. In a batch of four, a
 /// normalized child whose first proof [`Aggregate4::admits`] refuses is joined
-/// as well and leaves the batch below 129 bits. Consumers have to refuse its
+/// as well and can leave the batch below 129 bits. Consumers have to refuse its
 /// leaf key.
 #[derive(Clone, Debug)]
 pub struct AggregateRequest {

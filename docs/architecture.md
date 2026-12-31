@@ -485,9 +485,10 @@ key of these programs.
 [StarkryoshkaAggregate4App](../contracts/src/StarkryoshkaAggregate4App.sol) keeps
 this allowlist. On chain it can only check the last program, as
 `StarkryoshkaAggregateApp` does. That is enough for the aggregate of two and
-**not for this one, so whoever fills the list must take every entry from
-`leaf_programs4` and none from a list for pairs.** Each of the two contracts
-reverts for a batch of the other size.
+**not for this one, so whoever fills the list must approve every leaf
+independently with `leaf_programs4`.** A leaf that needs no `MoreWork` can be on
+both lists, but its place on the list for pairs does not show that. Each of the
+two contracts reverts for a batch of the other size.
 
 **Registered wiring.** `MoreWork` changes no table and no commitment. A prover
 that registered the wiring of a client key for single chains or pairs proves

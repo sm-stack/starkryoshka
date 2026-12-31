@@ -354,7 +354,7 @@ pub fn aggregate(
 /// [`aggregate`] for four children.
 ///
 /// This proves the relation and no more. A child whose first proof
-/// [`Aggregate4::admits`] refuses is joined as well, and leaves the batch below
+/// [`Aggregate4::admits`] refuses is joined as well, and can leave the batch below
 /// 129 bits. Nothing in a [`Normalized`] shows that work. Callers that make the
 /// first proofs have to ensure it, and consumers accept only leaf keys from
 /// [`agg::leaf_programs4`].
