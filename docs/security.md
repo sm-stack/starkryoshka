@@ -71,8 +71,9 @@ keys, image and reduction together.
 
 An aggregate is one more admission case of the same calculation. The
 [calculator](../soundcalc/soundcalc_wrapper/aggregate.py) uses the measured
-size of the compiled relation and adds both first proofs, both bridges, both children, the aggregate
-and the three frozen layers above it. Each proof is charged once.
+size of the compiled relation. It adds both first proofs, both bridges, both
+children, the aggregate and the three frozen layers above it. Each proof is
+charged once.
 
 | Layer | Budget in bits | Count |
 |---|---:|---:|
@@ -81,27 +82,58 @@ and the three frozen layers above it. Each proof is charged once.
 | Aggregate n22, `AGG_BRIDGE_N22` | 137.419651 | 1 |
 | Shrink n20, fixed n19 and L1 verifier n17 | unchanged | 1 each |
 
-| Two children of the same kind | Combined bits |
-|---|---:|
-| leanVM | 129.112007 |
-| ZisK | 129.120983 |
-| SP1 v2 | 129.066111 |
-| leanPCS Rate16, Rate4 | 129.120823, 129.066111 |
-| gkr-keccak at full height, Rate16 n26, with client error | 129.004265 |
+| Two children of the same kind | Client error | Combined bits |
+|---|---|---:|
+| leanVM | excluded | 129.112007 |
+| ZisK | excluded | 129.120983 |
+| SP1 v2 | excluded | 129.066111 |
+| leanPCS Rate16 | excluded | 129.120823 |
+| leanPCS Rate4 | excluded | 129.066111 |
+| gkr-keccak at full height, Rate16 n26 | included | 129.004265 |
 
 The last row is the worst of all 120 unordered pairs of the 15 admitted
-profiles. The gkr-keccak rows at full height take the largest error over
-batches of 2⁶ to 2¹⁶ and index depths of 16 to 26. Admission is `2 × sum ≤ 2⁻¹²⁸` in exact fractions.
-With the single-chain schedules that pair misses the threshold. The leanPCS,
-leanVM, ZisK and SP1 rows charge the wrapper alone, as above.
+profiles. Admission is `2 × sum ≤ 2⁻¹²⁸` in exact fractions. The table covers
+the wrapper alone for leanVM, ZisK, SP1 and leanPCS, with a client error of
+zero. Only the gkr-keccak profiles include their client.
+
+**leanPCS with its client.** The error of the production client is known, and
+these pairs are below 129 bits. They are not admitted end to end under the
+current schedules, and the calculator refuses them.
+
+| Pair, client errors included | Combined bits |
+|---|---:|
+| leanPCS Rate16, twice | 128.946266 |
+| leanPCS Rate4, twice | 128.948039 |
+| leanPCS Rate16 and Rate4 | 128.947152 |
+| leanPCS Rate16 and gkr-keccak at full height, Rate16 n26 | 128.974974 |
+| leanPCS Rate4 and gkr-keccak at full height, Rate16 n26 | 128.975878 |
+
+The same holds for leanPCS next to every other gkr-keccak profile with an n26
+first proof.
+
+**gkr-keccak at full height.** These profiles take the largest error over
+batches of 2⁶ to 2¹⁶ and index depths of 16 to 26. They assume at most 160
+equality check pairs in the first verifier. `check_large_index` in the
+[tests](../core/rvm/src/gkr_keccak/tests.rs) asserts this cap for the circuits
+that it builds, and CI runs one of them. No prover or verifier enforces it. The
+bound is insensitive to it: 10⁶ checks give the same 129.004265 bits.
+
+**Bridge policy.** The bound requires `AGG_BRIDGE_N22` below both children, and
+the aggregate does not enforce it. A `BRIDGE_N22` proof shrunk under
+`AGG_SHRINK_N20` is a valid child with the key of its single chain. With two
+such bridges the worst pair has 128.918111 bits, and 128.976298 bits for the
+worst wrapper without a client. One such bridge already lowers the worst pair to
+128.960545. Consumers must therefore accept only leaf keys of chains whose
+bridge, or generic adapter, uses `AGG_BRIDGE_N22`. They need an allowlist for
+aggregate leaves and must not reuse `keyOf` of the single chains.
 
 **Relation.** A valid aggregate means that for both `i` there is an accepting
 proof for `(P_i, z_i, v_i, h_i)` under `AGG_SHRINK_N20` and
 `Layout::SHRINK_N20`, that `z_i` is not the ID of an aggregate, and that the
 public values hash commits to the ordered leaves `(z_i, step(P_i, v_i), h_i)`.
 The program `P_i` is a witness. The circuit does not decide whether it is
-approved. Consumers must recompute each leaf from a chain key that they accept,
-because anyone can aggregate a proof of an unknown program.
+approved. Consumers must recompute each leaf from a chain key on their allowlist for
+aggregate leaves, because anyone can aggregate a proof of an unknown program.
 
 The following obligations are specific to aggregation.
 

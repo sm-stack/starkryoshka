@@ -8,6 +8,10 @@ The bridges, the children and the aggregate use the stronger schedules
 `AGG_BRIDGE_N22` and `AGG_SHRINK_N20`. The last three layers are the frozen ones
 and occur once. The union bound charges every proof once.
 
+The aggregate relation fixes the schedule of the children, but not that of the
+bridges below them: it is part of the program of the child, which is a witness.
+The bound holds only for leaf keys of chains with an `AGG_BRIDGE_N22` bridge.
+
 This is conditional interactive soundness, like the single chains. It is not a
 bound for Fiat-Shamir or for knowledge extraction through the recursion.
 """
@@ -21,6 +25,12 @@ from .field import GOLDILOCKS3, P
 from .profiles import LIMIT
 
 ARITY = 2
+
+# Assumed cap on the equality check pairs of a gkr-keccak verifier at full
+# height. `check_large_index` in core/rvm/src/gkr_keccak/tests.rs asserts it for
+# the circuits that it materializes. Neither prover nor verifier enforces it.
+# The bound is insensitive to it, see `test_equality_cap`.
+EQUALITY_CAP = 160
 
 # Queries and geometry of the single chain. More work and a smaller Johnson m.
 AGG_BRIDGE_N22 = replace(
@@ -86,8 +96,11 @@ def _split(terms):
 def profiles():
     """(first proof, client) errors of every admitted child.
 
-    The gkr-keccak entries include the client's own interactive error. Those at
-    full height bound every admitted batch, index and active row count.
+    Only the gkr-keccak entries include the client's own interactive error.
+    Those at full height bound every supported batch, index and active row
+    count, for at most `EQUALITY_CAP` equality checks. A zero client error
+    means that the entry covers the wrapper alone. For leanPCS the client
+    error is known and too large for some pairs, see `leanpcs_end_to_end`.
     """
     zero = Fraction(0)
     out = {
@@ -108,21 +121,42 @@ def profiles():
                 gkr_keccak.compose(rate, profile=profile))
             height = 1 << (profile.log_degree - rvm.RVM_COL_LOG)
             out[f"gkr-keccak full height {label}"] = max((
-                _split(gkr_keccak.indexed(1 << batch, index, height, 160, rate, profile))
+                _split(gkr_keccak.indexed(1 << batch, index, height, EQUALITY_CAP, rate, profile))
                 for batch in range(6, 17) for index in range(16, 27)
             ), key=sum)
     return out
 
 
-def compose(children, air=AIR):
-    """Exact layer errors for the (first proof, client) errors of two children.
+def leanpcs_end_to_end():
+    """leanPCS children with the error of the production client.
 
-    Raises unless every layer below L1 has its 131 bits and the sum has 129.
+    These are not admitted profiles. Two of them, or one next to a gkr-keccak
+    child with an N26 first proof, stay below 129 bits.
+    """
+    return {
+        f"leanPCS Rate{1 << rate}": (leanpcs.dedicated(profile), leanpcs.compose(rate)[1])
+        for rate, profile in ((leanpcs.RATE16, track2.N25), (leanpcs.RATE4, track2.N26))
+    }
+
+
+def _exact(name, error):
+    """An error as a Fraction. Floats, booleans and negative values raise."""
+    if type(error) not in (int, Fraction):
+        raise TypeError(f"{name} is not an exact fraction")
+    if error < 0:
+        raise ValueError(f"{name} is negative")
+    return Fraction(error)
+
+
+def layer_errors(children, air=AIR, bridge=None):
+    """Exact errors by layer, without the admission of `compose`.
+
+    `bridge` replaces the schedule of both bridges, to measure a weaker one.
     """
     if len(children) != ARITY:
         raise ValueError("an aggregate has exactly two children")
     base = vmless_core.compose()
-    bridge = rvm.analyze_rvm_layer(AGG_BRIDGE_N22).union
+    bridge = rvm.analyze_rvm_layer(bridge or AGG_BRIDGE_N22).union
     child = rvm.analyze_rvm_layer(AGG_SHRINK_N20).union
     layers = {}
     for i, (first, _) in enumerate(children):
@@ -132,12 +166,21 @@ def compose(children, air=AIR):
     layers["aggregate n22"] = aggregate_layer(air)
     layers["shrink n20"] = base["shrink n20"]
     layers["fixed circuit n19"] = base["fixed circuit n19"]
-    for name, error in layers.items():
-        if not 0 <= error <= LIMIT / 8:
-            raise ValueError(f"{name} below 131 bits")
     layers["Stage B n17"] = base["Stage B n17"]
     for i, (_, client) in enumerate(children):
         layers[f"client {i}"] = client
+    return {name: _exact(name, error) for name, error in layers.items()}
+
+
+def compose(children, air=AIR, bridge=None):
+    """Exact layer errors for the (first proof, client) errors of two children.
+
+    Raises unless every layer below L1 has its 131 bits and the sum has 129.
+    """
+    layers = layer_errors(children, air, bridge)
+    for name, error in layers.items():
+        if name != "Stage B n17" and not name.startswith("client") and error > LIMIT / 8:
+            raise ValueError(f"{name} below 131 bits")
     if 2 * sum(layers.values()) > LIMIT:
         raise ValueError("aggregate below 129 bits")
     return layers
@@ -161,4 +204,7 @@ if __name__ == "__main__":
     print("aggregate n22", bits(aggregate_layer()))
     for name, pair in admitted.items():
         print(f"two of {name:36} {bits(sum(compose([pair] * 2).values())):.6f} bits")
+    for name, pair in leanpcs_end_to_end().items():
+        total = sum(layer_errors([pair] * 2).values())
+        print(f"two of {name + ' with client':36} {bits(total):.6f} bits, not admitted")
     print("expected grinding candidates", expected_work())

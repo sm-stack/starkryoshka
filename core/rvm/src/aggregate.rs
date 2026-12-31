@@ -184,6 +184,12 @@ pub struct AggregateLeaf {
     pub zkvm_id: ZkVmId,
     /// Chain key of all programs of the child, including the normalized one:
     /// what [`crate::registry::chain_vkey`] returns.
+    ///
+    /// Accept only keys of chains whose bridge, or generic adapter, is proved
+    /// under [`Policy::AGG_BRIDGE_N22`]. The aggregate does not check this. A
+    /// proof under [`Policy::BRIDGE_N22`] can also be shrunk to a valid child,
+    /// whose key is the one registered for its single chain. Keep a separate
+    /// list of leaf keys and do not take them from the single-chain registry.
     pub chain_vkey: [u8; 32],
     /// Hash of the public values.
     pub public_values_hash: [u8; 32],
@@ -227,8 +233,16 @@ impl AggregateLeaf {
 /// that a different count never has the same preimage.
 ///
 /// # Errors
-/// Rejects an empty batch and an odd length.
+/// Rejects an empty batch, an odd length and a leaf that is an aggregate.
 pub fn aggregate_public_hash(leaves: &[AggregateLeaf]) -> Result<[u8; 32], RvmError> {
+    if leaves.iter().any(|l| l.zkvm_id == ZkVmId::Aggregate) {
+        return Err(RvmError::Statement);
+    }
+    commitment(leaves)
+}
+
+/// [`aggregate_public_hash`] of leaves with any zkVM.
+fn commitment(leaves: &[AggregateLeaf]) -> Result<[u8; 32], RvmError> {
     let (pairs, []) = leaves.as_chunks::<2>() else {
         return Err(RvmError::Statement);
     };

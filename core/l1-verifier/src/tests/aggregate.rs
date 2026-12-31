@@ -263,8 +263,17 @@ mod chain {
         let key = Aggregate::KEY;
         assert_eq!(agg::key()?, key);
         let (statement, machine) = agg::aggregate(children)?;
-        let n22 = run.layer("aggregate.n22", &key, statement, || machine.trace())?;
+        // The machine of the real children, also when only replaying.
+        let trace = machine.trace();
         drop(machine);
+        let compiled = Key {
+            policy: key.policy,
+            layout: trace.layout,
+            program: trace.program,
+        };
+        assert_eq!(compiled, key);
+        assert_eq!(compiled.description()?, key.description()?);
+        let n22 = run.layer("aggregate.n22", &key, statement, || trace)?;
 
         let key20 = Key {
             policy: Policy::SHRINK_N20,

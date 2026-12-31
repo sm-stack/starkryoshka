@@ -61,7 +61,7 @@ through every step unchanged.
 | leanVM (Poseidon2 outer) | leanVM AIR, bridge, shrink | 3 |
 | ZisK | ZisK AIR, bridge, shrink | 3 |
 | SP1 v2 | SP1 AIR, bridge, shrink | 3 |
-| Aggregate | aggregate, shrink | 2 |
+| Aggregate (not registered in this deployment) | aggregate, shrink | 2 |
 
 1. Governance calls `addChain(id, programs)`. Lists are append-only.
    Programs must be canonical. The registry rejects duplicates and
@@ -331,9 +331,18 @@ first proof → bridge n22 → child n20 ─┘
 | Shrink n20 above the aggregate | `SHRINK_N20` | 20, 18, 16 | 6 |
 
 Every child has the layout `Layout::SHRINK_N20`. Its program is part of the
-statement, so children of different systems fit one aggregate program. Proofs
-of single chains use weaker schedules and cannot be children. The five proofs
-with more work need 157,286,400 expected grinding candidates.
+statement, so children of different systems fit one aggregate program. The five
+proofs with more work need 157,286,400 expected grinding candidates.
+
+**Leaf keys.** The aggregate enforces `AGG_SHRINK_N20` for the children and does
+not enforce the policy of the bridges below them. The n20 proof of a single
+chain is not a child. Its weaker `BRIDGE_N22` proof can still be shrunk again
+under `AGG_SHRINK_N20`. Program digests exclude the policy of their own proof, so
+this child is valid and its leaf key is the registered key of the single chain.
+A bridge under `AGG_BRIDGE_N22` gives another shrink program and another key.
+Consumers must accept only leaf keys of chains whose bridge, or generic
+adapter, uses `AGG_BRIDGE_N22`. Keep an allowlist for aggregate leaves. Do not
+reuse `keyOf` of the single chains. The admitted bound does not hold otherwise.
 
 **Machine.** The generic machine starts one transcript. `Aggregate` is a
 separate AIR with its own protocol tag. It sets the capacity to

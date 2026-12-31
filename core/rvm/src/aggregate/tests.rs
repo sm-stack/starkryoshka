@@ -392,12 +392,50 @@ fn an_aggregate_is_not_a_child() {
         prove_child(6, public(ZkVmId::Sp1, 2)),
     ];
     let kids = [child(&proofs[0]), child(&proofs[1])];
-    let claim = ok(aggregate_statement(&leaves_of(&kids)));
+    let claim = PublicInputs {
+        zkvm_id: ZkVmId::Aggregate,
+        program_vkey: AGGREGATE_VKEY_V1,
+        public_values_hash: ok(commitment(&leaves_of(&kids))),
+    };
     let trace = machine(proofs[0].key.layout, claim, kids).trace();
     let l = trace.layout.layout;
     let rows = failing(&trace, claim);
     assert_eq!(rows.len(), 1);
     assert!((l.gates_start()..l.memory_start()).contains(&rows[0]));
+}
+
+/// No native helper commits to an aggregate, at any position.
+#[test]
+fn aggregate_leaves_are_rejected() {
+    let leaf = |id| AggregateLeaf::new(&[Fp::TWO; 4], public(id, 1));
+    let (plain, nested) = (leaf(ZkVmId::LeanVm), leaf(ZkVmId::Aggregate));
+    for pair in [[nested, plain], [plain, nested], [nested, nested]] {
+        assert_eq!(aggregate_public_hash(&pair), Err(RvmError::Statement));
+        assert_eq!(aggregate_statement(&pair), Err(RvmError::Statement));
+        assert_eq!(aggregate_l1_statement(&pair), Err(RvmError::Statement));
+    }
+    let last = [plain, plain, plain, nested];
+    assert_eq!(aggregate_public_hash(&last), Err(RvmError::Statement));
+    assert!(aggregate_public_hash(&[plain; 4]).is_ok());
+}
+
+/// The program of a child depends on the schedule of its bridge and not on its
+/// own. With the weaker bridge it is the program of the single chain, so only
+/// the leaf key tells a consumer which bridge was used.
+#[test]
+fn the_leaf_key_binds_the_bridge_schedule() {
+    let program = |shrink, policy| {
+        let bridge = Key {
+            policy,
+            layout: Aggregate::KEY.layout.layout,
+            program: [Fp::TWO; 4],
+        };
+        ok(shrink_key(shrink, &bridge)).program
+    };
+    let weak = program(Policy::AGG_SHRINK_N20, Policy::BRIDGE_N22);
+    let strong = program(Policy::AGG_SHRINK_N20, Policy::AGG_BRIDGE_N22);
+    assert_eq!(weak, program(Policy::SHRINK_N20, Policy::BRIDGE_N22));
+    assert_ne!(weak, strong);
 }
 
 /// Two transcripts. The second starts from `capacity`.

@@ -181,12 +181,6 @@ pub(super) fn circuit(
 /// # Errors
 /// Rejects an aggregate as a child.
 pub fn aggregate(children: [Child; ARITY]) -> Result<(PublicInputs, Machine), RvmError> {
-    if children
-        .iter()
-        .any(|c| c.public.zkvm_id == ZkVmId::Aggregate)
-    {
-        return Err(RvmError::Statement);
-    }
     let leaves = children.map(|c| AggregateLeaf::new(&c.program, c.public));
     let public = aggregate_statement(&leaves)?;
     let shape = (Policy::AGG_SHRINK_N20, Layout::SHRINK_N20);
