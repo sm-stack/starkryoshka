@@ -8,8 +8,13 @@ levels share the events of `BinaryLevel`, with the bounds of `Rvm.Soundcalc.Jbr`
 leanPCS uses unique decoding instead, where a query misses with probability `(1 + ρ) / 2`.
 
 The unions are functions of a number `root b` for each rate `2^(-b)`, in place of `√(2^b)`. They
-grow with it, so `invRoot` rounds them outward. That these errors bound those of a protocol, also
-for an additive domain in characteristic two, is assumed. This module is constructive. -/
+grow with it, so `invRoot` rounds them outward.
+
+That these errors bound those of a protocol is assumed. The levels in the Johnson regime use
+Theorem 4.2 of BCHKS25 as a bound for mutual correlated agreement on an additive domain in
+characteristic two. The last level of leanPCS and gkr-keccak has `m = 2` for larger sizes, which
+relies on the remark after Lemma 3.1 of that paper. Level zero with unique decoding uses BCIKS20.
+This module is constructive. -/
 namespace Rvm.Soundcalc
 
 open Soundness
@@ -264,12 +269,14 @@ def pairedErrorAt (root : Nat → Q) (rate : Rate) (n : Nat) : Q :=
 
 def pairedError : Rate → Nat → Q := pairedErrorAt invRoot
 
-/-- The shape of an opening: one entry of the table for each level, unique decoding without work
-before the folds in level zero, the strict regime in all others, and levels that continue each
-other until at most five variables are left. -/
+/-- The shape of an opening: a size with a row in the table, one entry of the row for each level,
+unique decoding without work before the folds in level zero, the strict regime in all others, and
+levels that continue each other until at most five variables are left. Without the lower bound a
+size below 16 would take the row of 16, because `n - 16` stops at zero in `Rate.ladder`. -/
 def ValidOpening (rate : Rate) (n : Nat) : Prop :=
   let ls := levels rate n
   let row := rate.ladder n
+  (16 ≤ n ∧ n ≤ 28) ∧
   (row.queries.length = ls.length ∧ row.foldWork.length = ls.length ∧
     row.johnsonM.length = ls.length) ∧
   (∀ l ∈ ls.take 1, (l.vars = n ∧ l.logInvRate = rate.log) ∧ l.johnsonM = 0 ∧ l.foldWork = 0 ∧

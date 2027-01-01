@@ -39,11 +39,11 @@ no more than these do. Read them where a claim names them:
 | `Soundcalc/Whir` | `WhirConfig` with its functions, `toSoundcalc`, `Valid`, `errorAt`, `events`, `conservativeOod`, `whirUnionAt`, `whirUnion` |
 | `Soundcalc/RvmLayer` | `RvmLayerSpec`, `rvmSpecs`, `rvmPcsError`, `rvmLayerError`, `aggregateLayerFromSpec`, `RvmLayerSpec.Valid`, `transcriptPermutations`, `merklePermutations` |
 | `Soundcalc/BinaryWhir` | `BinaryLevel` with its functions and `Johnson`, `uniqueMiss`, `bytecodeLevels`, `bytecodeErrorAt`, `Rate`, `levels` with its tables, `openingErrorAt`, `pairedErrorAt`, `ValidOpening` |
-| `Soundcalc/Profiles` | `dualSpecs`, `DualValid`, `dedicatedEvents`, `dedicatedError` and the first proofs after it, `indexedTerms`, `indexedClient`, `fullHeightClient`, `leanPcsClient`, `Beep.coreError`, `Beep.outerError`, `derivedProfiles`, `derivedFirst`, `derivedClient`, `derivedEndToEnd` |
+| `Soundcalc/Profiles` | `dualSpecs`, `DualValid`, `dedicatedEvents`, `dedicatedError` and the first proofs after it, `indexedTerms`, `indexedClient`, `fullHeightClient`, `leanPcsClient`, `Beep.fixedCost`, `Beep.coreError`, `Beep.outerError`, `derivedProfiles`, `derivedFirst`, `derivedClient`, `derivedEndToEnd` |
 | `Batch` | `batch`, `piece` |
 | `Chips` | `port`, the equations of each chip, `equation`, `evaluate`, `cosetFold`, `foldValues`, `Reads`, `gateLane`, `dotLane`, `compressionFolding` |
 | `Poseidon2` | `permute`, `first`, `second`, `third`, `IsTrace` |
-| `Memory` | `Bus.term`, `Bus.publicTerm`, `Bus.lookup`, `Bus.rowConstraint`, `Bus.Balanced`, `Bus.Separates`, `Trace`, `Trace.next`, `Trace.constraint`, `Trace.Accepted`, `Trace.memory` |
+| `Memory` | `Bus.term`, `Bus.publicTerm`, `Bus.lookup`, `Bus.rowConstraint`, `Bus.balance`, `Bus.Balanced`, `Bus.AllBalanced`, `Bus.Separates`, `Trace`, `Trace.next`, `Trace.constraint`, `Trace.Accepted`, `Trace.memory` |
 | `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 | `FullProgram`, `ProgramTrace` | `FullProgram`, `FullProgram.chunkAt`, `Packed.chunk` and `Trace.AbsorbsFull` |
@@ -258,11 +258,19 @@ Lean commands.
   - `row_constraint_eq_batch`: `Bus.rowConstraint`, the chips plus `alpha^68` times the
     lookups, is one batch of 82 equations. `Trace.constraint` and the sampled
     `driftConstraint` are both this function.
-  - `accepted_of_constraints`: if the constraint of every row vanishes at 82 values of
-    `alpha` for each of `9 + 24 rows` values of `gamma`, then every chip equation holds and
-    the terms cancel. No `gamma` may be a pole, and `beta` must separate the tuples of the
-    trace. The pair and sum columns are fixed for each `gamma`, before `alpha`. Two distinct
-    tuples collide for at most seven `beta` (`tuple_fingerprint_distinct`).
+  - `Trace.Accepted`: every chip equation holds, and the numerators of each tuple add up to
+    zero (`Bus.AllBalanced`). It has no challenge and no hypothesis about fingerprints.
+  - `accepted_of_bivariate_constraints`: a trace is accepted if the constraint of every row
+    vanishes at 82 values of `alpha`, for each of `7 N` values of `beta` and for each of `N`
+    values of `gamma`. Here `N = 9 + 24 rows` is the number of terms. The values of `gamma` can
+    depend on `beta`, and none may be a pole. The pair and sum columns are fixed for each `beta`
+    and `gamma`, before `alpha`. No `beta` has to separate all tuples of the trace.
+  - `exists_separating_for` and `tuples_cancel_of_betas` are the reason. Two distinct tuples
+    collide for at most seven `beta` (`tuple_fingerprint_distinct`). To show that one tuple
+    cancels, a `beta` has to tell it only from the `N - 1` others, so more than `7 (N - 1)` values
+    are enough, and each tuple can use another one.
+  - `accepted_of_constraints`: the same from a single `beta`, if it separates all tuples of the
+    trace (`Bus.Separates`). Only this theorem and the lemma `tuples_cancel` for it assume that.
   - `memory_bus_coherent`: each read of the memory bus names a cell of the memory rows
     and has its value. So `Trace.memory` is an `Assignment`. `memory_address_injective`
     says that a cell has one place.
@@ -497,8 +505,8 @@ Lean commands.
     and the least fraction over `2^96` above the root for an odd one (`invRoot_tight`,
     `invRoot_least`). All bounds grow with `r` (`errorLinear_mono` and others), so `invRoot` gives
     at least those of every rational number whose square is at most `2^b`. For an odd `b` the root
-    is irrational and not one of these numbers. They are at least the formula of the paper, with equality
-    for an exact root (`errorLinearGamma_le`, `errorLinearGamma_exact`). `StrictJbr` is the
+    is irrational and not one of these numbers. They are at least the formula of the paper, with
+    equality for an exact root (`errorLinearGamma_le`, `errorLinearGamma_exact`). `StrictJbr` is the
     condition `(1 - ρ) / 2 < γ` (`strictJbr_iff`). It implies that `γ` is positive, and
     `γ < 1 - √ρ` holds for every `m > 0` (`StrictJbr.miss_lt_one`, `rho_lt_miss_sq`). Both are
     statements about `1 - γ`, without a root.
@@ -522,7 +530,8 @@ Lean commands.
     gkr-keccak, which opens two words with one set of queries. Level zero of the last two has
     unique decoding, with the miss probability `(1 + ρ) / 2`. By `strictJbr_iff_uniqueMiss` the
     strict regime is where a query misses less often than that. All other levels in use are in it
-    (`bytecode_levels_valid`, `openings_valid`). `binary_outward` is the outward rounding of these
+    (`bytecode_levels_valid`, `openings_valid`). `ValidOpening` accepts only the sizes in use, 16 to
+    28 variables. `binary_outward` is the outward rounding of these
     openings. Only two levels of the bytecode opening are rounded (`opening_roots_exact`).
   - `Profiles`: the errors of all first proofs from the schedules `DUAL_*`, of all clients, and of
     the n19 circuit and the n17 verifier. `dual_schedules_valid` has the checks of the schedules.
@@ -536,13 +545,19 @@ Lean commands.
       to 32. This is not claimed for the schedules of a single chain.
     - `leanpcsClient` in `Budget` has the names of admitted profiles, whose client error is zero.
       So `derivedEndToEnd` has the client error of these two and `derivedClient` that of all others.
-    - `fixedN19_derived` and `stageBN17_derived` evaluate the errors of two BEEP games again. Their
-      theorems are `exact_core` and `exact_outer` in
-      [`BeepVmless/Budget.lean`](../../tarn/l1-verifier/soundness/BeepVmless/Budget.lean).
+    - `fixedN19_derived` and `stageBN17_derived` evaluate the errors of two BEEP games again. That
+      these bound the games is proved by `sound` in
+      [`BeepVmless/Schedules.lean`](../../tarn/l1-verifier/soundness/BeepVmless/Schedules.lean),
+      and by `core_n19` and `outer_n17` in
+      [`BeepVmlessSoundness.lean`](../../tarn/l1-verifier/soundness/BeepVmlessSoundness.lean).
+      `exact_core` and `exact_outer` there are numeric identities.
+    - `fixedN19` also has `Beep.fixedCost / |Ef|`, for 11,796,795 events of GKR and LogUp. They are
+      outside of the BEEP game and enter `composed` in the Tarn package as hypotheses.
   - `Tampered`: what these checks refuse. `strict_radius_required` has a schedule with
     `γ = (1 - ρ) / 2`, which is refused, and the next multiplicity, which is accepted.
     `invalid_schedules_refused` breaks six other conditions, one at a time, and
-    `invalid_first_proofs_and_openings_refused` those of first proofs and binary openings.
+    `invalid_first_proofs_and_openings_refused` those of first proofs and binary openings. It
+    refuses openings of 6, 15 and 29 variables at both rates.
     By `largest_client_is_not_worst`, a bound for the largest client would not cover the others. By
     `weaker_work_refused`, two bits less work in every round of the bridges or of the children put
     two children with the worst profile above the limit, for every multiplicity up to 32.
@@ -586,10 +601,12 @@ For an accepted trace it is `quaternaryLeaf8`.
   such a digest. `shrink_wrapper_sound` and `ProductionShrink` give one inner statement for it,
   and only this assumption excludes others. The chains of the registry (`registry::step`) are
   made of the same digests.
-- **Challenges.** The theorems need constraints that vanish at many values of `alpha`
-  and `gamma`. A verifier draws one of each and checks it through a zerocheck and a
-  commitment. The probability that this misleads it is a summand of `Soundness`. That
-  the summand bounds this event is not proved.
+- **Challenges.** The theorems need constraints that vanish at many values of `alpha`, `gamma`
+  and `beta`. A verifier draws one of each and checks it through a zerocheck and a
+  commitment. The probability that this misleads it is a summand of `Soundness`. By
+  `accepted_of_bivariate_constraints`, the bad values of `beta` and `gamma` have a share below
+  `9 N / |Ef|`, and the summand has `14 N / |Ef|`. That the summand bounds this event is not
+  proved.
 - **The one-tree core.** Its lookup argument is a GKR reduction in place of the pair
   columns. It lies between an aggregate and the L1 verifier, and it is not modelled.
 - **Shrink programs of other proofs.** The rows of four programs are proved: those of both keys
@@ -611,7 +628,10 @@ For an accepted trace it is `quaternaryLeaf8`.
   draw and leaves these cells free. These are the shrink programs in the chain of a single proof
   and the fixed n19 core, which the L1 verifier pins. The core also verifies the last shrink
   proof of an aggregate. They give `Checks false`, and `Accepts` only for a `Regular` proof. That
-  the opening is sound without these two checks is not proved. The bridge over a first proof
+  the opening is sound without these two checks is not proved, and no fraction of `Budget` charges
+  it. The upper limbs of the last lane of a root enter the transcript and no other check, so a
+  prover can draw later challenges again without another commitment. This needs an argument in the
+  random oracle model that counts hash queries. The bridge over a first proof
   lacks the two checks as well, and no theorem is about it. The proof of the sample is
   `Regular`.
 - **The converse.** An accepted proof need not satisfy the rows. A digit row refuses the lane
@@ -637,10 +657,15 @@ For an accepted trace it is `quaternaryLeaf8`.
   `Checks false` or `Accepts`. That is the soundness of the zerocheck and of WHIR.
 - **The theorems behind the formulas.** `Soundcalc` derives every fraction of `Compiled/Budget`.
   It evaluates the bounds of BCHKS25 (Theorem 4.2), WHIR (Theorem 5.2) and BCIKS20, and proves that
-  they are rounded outward and used in their range. The theorems themselves are assumed, for
-  `GF(2^192)` also on an additive domain in characteristic two. So are the bounds for every
-  zerocheck, sumcheck, batch and lookup argument. Outward rounding is about rational numbers up to
-  the root. For an odd `b`, that it also holds for the irrational root is not stated in Lean.
+  they are rounded outward and used in their range. The theorems themselves are assumed, and so are
+  the bounds for every zerocheck, sumcheck, batch and lookup argument. Theorem 4.2 is used as a
+  bound for mutual correlated agreement inside the Johnson bound. For leanPCS, gkr-keccak and the
+  bytecode of leanVM, which are over `GF(2^192)`, these are modeling assumptions: this theorem and
+  that of BCIKS20 on additive domains in characteristic two, the multiplicity `m = 2` in some last
+  levels, and the reductions of gkr-keccak to its ring switch and paired opening
+  ([security analysis](../../docs/security.md#modeling-assumptions)). Outward rounding is about
+  rational numbers up to the root. For an odd `b`, that it also holds for the irrational root is
+  not stated in Lean.
 - **Sizes behind the formulas.** The formulas are written by hand after the Python code. They give
   the fractions of `Budget`, and no test compares them for other parameters.
   - The multiplicities are literals, and so are the constraints, degrees, ports, active rows and
@@ -651,7 +676,13 @@ For an accepted trace it is `quaternaryLeaf8`.
   - `toSoundcalc` sets the degree of the constraints to 3 and the work before foldings, batches and
     points out of the domain to zero. The Rust test checks this degree. The two-adicity is 32.
 - **The BEEP games.** The theorems for the n19 circuit and the n17 verifier are in the Tarn package,
-  which uses Mathlib. Nothing connects the two packages but equal fractions.
+  which uses Mathlib. Nothing connects the two packages but equal fractions. The game for n19 is a
+  model and not the protocol of the one-tree core, which starts its zerocheck at the point and the
+  claim that GKR leaves ([S-28](../../docs/security.md#s-28-and-lean-4360)).
+- **Transcript framing.** The sponge absorbs no lengths and pads with zeros, three transcripts
+  start from the same state, and `Key::description` leaves out four fields of a policy. That this is
+  harmless depends on fixed message orders and on the current policies
+  ([security analysis](../../docs/security.md#transcript-framing)).
 - **Reduction.** `Soundness` adds errors. That a false aggregate implies one of
   the summed events is assumed, as is the scope of each profile. A client error of
   zero means that the profile covers the wrapper alone.

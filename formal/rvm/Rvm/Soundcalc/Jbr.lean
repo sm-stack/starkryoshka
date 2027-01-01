@@ -2,8 +2,9 @@ import Rvm.Soundness
 
 /-! The Johnson bound regime of `soundcalc_wrapper/whir_jbr.py`, and the cost of work.
 
-`ExplicitBounds` evaluates the proximity gap of BCHKS25 (Theorem 4.2) in exact fractions. The
-only irrational number in them is `1 / √ρ` for a rate `ρ = 2^(-b)`. This file has the same
+`ExplicitBounds` evaluates the bound of BCHKS25 (Theorem 4.2) in exact fractions. WHIR needs
+mutual correlated agreement, and the theorem is used as a bound for it, inside the Johnson bound.
+The only irrational number in them is `1 / √ρ` for a rate `ρ = 2^(-b)`. This file has the same
 formulas for any number `r` in its place, and proves four things about them for all
 parameters:
 
@@ -14,8 +15,11 @@ parameters:
 - In the strict regime, `(1 - ρ) / 2 < γ`, the proximity radius `γ` is positive and below the
   Johnson radius `1 - √ρ`.
 
-That these formulas bound the error of a protocol is the theorem of the paper. It is an
-assumption here. This module is constructive. -/
+That these formulas bound the error of a protocol is an assumption here. It is the theorem of the
+paper, in the form of mutual correlated agreement, for the smooth multiplicative domains of every
+layer over `Ef`. For the openings in `Rvm.Soundcalc.BinaryWhir` it is also assumed for additive
+domains in characteristic two, and for `m = 2`. The formulas make sense for any `m > 0`, and
+nothing here depends on a smallest `m`. This module is constructive. -/
 namespace Rvm.Soundcalc
 
 open Soundness

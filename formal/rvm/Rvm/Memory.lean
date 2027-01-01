@@ -10,11 +10,21 @@ terms of a row and `publicTerm` the nine of the statement. The denominator of a 
 
 `gamma` is chosen after the columns that the terms read. If the equations hold for as many
 values of `gamma` as there are terms, none of them a pole, then the multiplicities of every
-tuple cancel (`tuples_cancel`). This is the algebraic part of the soundness of the
-argument: for a trace whose multiplicities do not cancel, fewer values of `gamma` than
-terms can work. `beta` must not give two different tuples of the trace one fingerprint.
-Two distinct tuples collide for at most seven values (`tuple_fingerprint_distinct`). Neither
-theorem counts the probability of a bad challenge. -/
+tuple cancel, for a `beta` that gives no two different tuples one fingerprint
+(`tuples_cancel`). Two distinct tuples have one fingerprint for at most seven values of `beta`
+(`tuple_fingerprint_distinct`).
+
+No such `beta` has to be known. To show that one tuple cancels, it is enough to tell this tuple
+from the others, and seven values for each other term are too few to prevent that
+(`exists_separating_for`). So the multiplicities of all tuples cancel if the equations hold for
+more than seven values of `beta` for each term but one, each with its own values of `gamma`
+(`tuples_cancel_of_betas`). This is linear in the number of terms, while a `beta` that separates
+all pairs of tuples at once would exclude a number of values that is quadratic in it.
+
+This is the algebraic part of the soundness of the argument: for a trace whose multiplicities do
+not cancel, the equations hold for few values of `beta`, and for every other one for fewer values
+of `gamma` than there are terms, besides the poles. No theorem here counts the probability of a
+bad challenge. -/
 namespace Rvm
 
 open Lean.Grind (Semiring)
@@ -318,6 +328,9 @@ def balance (e : Nat → Ef) : List Term → Ef
   | [] => 0
   | t :: ts => (if Same t.entry e then t.num else 0) + balance e ts
 
+/-- The net multiplicity of the tuple of every term is zero. -/
+def AllBalanced (terms : List Term) : Prop := ∀ u ∈ terms, balance u.entry terms = 0
+
 /-- `beta` tells the tuples of these terms apart. -/
 def Separates (beta : Ef) (terms : List Term) : Prop := ∀ t ∈ terms, ∀ u ∈ terms,
   fingerprint beta t.entry = fingerprint beta u.entry → Same t.entry u.entry
@@ -341,17 +354,74 @@ private theorem balance_eq {beta : Ef} {u : Term} : ∀ {ts : List Term},
     · rw [ite_eq_left same, ite_eq_left (same.fingerprint beta)]
     · rw [ite_eq_right same, ite_eq_right fun e => same (h t List.mem_cons_self e)]
 
-/-- The multiplicities of every tuple cancel. -/
-theorem tuples_cancel {beta : Ef} {points : List Ef} {terms : List Term}
-    (h : Balanced beta points terms) (apart : Separates beta terms) {u : Term} (mem : u ∈ terms) :
+/-- The multiplicities of one tuple cancel, if `beta` tells it from all others. -/
+private theorem tuple_cancels {beta : Ef} {points : List Ef} {terms : List Term}
+    (h : Balanced beta points terms) {u : Term} (apart : ∀ t ∈ terms,
+      fingerprint beta t.entry = fingerprint beta u.entry → Same t.entry u.entry) :
     balance u.entry terms = 0 := by
-  rw [balance_eq fun t m => apart t m u mem]
+  rw [balance_eq apart]
   refine multiplicities_vanish h.nodup (by rw [List.length_map]; exact h.enough)
     (fun gamma hg => ⟨fun p m e => ?_, h.zero gamma hg⟩) _
   obtain ⟨t, ht, rfl⟩ := List.mem_map.1 m
   refine h.poles gamma hg t ht ?_
   rw [Term.den, show gamma = fingerprint beta t.entry from e]
   exact Ef.sub_self _
+
+/-- The multiplicities of every tuple cancel, if `beta` tells all tuples apart. -/
+theorem tuples_cancel {beta : Ef} {points : List Ef} {terms : List Term}
+    (h : Balanced beta points terms) (apart : Separates beta terms) : AllBalanced terms :=
+  fun u mem => tuple_cancels h fun t m => apart t m u mem
+
+/-- Each term excludes at most seven values of `beta`. So some value of a list with more than
+seven for each term tells the tuple `u` from every other one. -/
+private theorem exists_separating {u : Nat → Ef} : ∀ {ts : List Term} {betas : List Ef},
+    betas.Nodup → 7 * ts.length < betas.length →
+    ∃ beta ∈ betas, ∀ t ∈ ts, fingerprint beta t.entry = fingerprint beta u → Same t.entry u
+  | [], beta :: _, _, _ => ⟨beta, List.mem_cons_self, fun _ m => absurd m List.not_mem_nil⟩
+  | t :: ts, betas, nodup, many => by
+    rw [List.length_cons] at many
+    by_cases same : Same t.entry u
+    · obtain ⟨beta, mem, apart⟩ := exists_separating (ts := ts) nodup (by omega)
+      exact ⟨beta, mem, List.forall_mem_cons.2 ⟨fun _ => same, apart⟩⟩
+    · let meets := fun beta => decide (fingerprint beta t.entry = fingerprint beta u)
+      have few : (betas.filter meets).length ≤ 7 :=
+        tuple_fingerprint_distinct same (nodup.sublist List.filter_sublist) fun _ m =>
+          of_decide_eq_true (List.mem_filter.1 m).2
+      have split := List.length_eq_countP_add_countP (l := betas) meets
+      rw [List.countP_eq_length_filter, List.countP_eq_length_filter] at split
+      obtain ⟨beta, mem, apart⟩ := exists_separating (ts := ts)
+        (nodup.sublist (List.filter_sublist (p := fun beta => ¬meets beta))) (by omega)
+      have ⟨mem, other⟩ := List.mem_filter.1 mem
+      exact ⟨beta, mem, List.forall_mem_cons.2
+        ⟨fun e => absurd (decide_eq_true e) (of_decide_eq_true other), apart⟩⟩
+
+/-- More than seven values of `beta` for each other term have one that tells the tuple of `u` from
+every other tuple. It can depend on `u`, so it need not separate all pairs. -/
+theorem exists_separating_for {terms : List Term} {u : Term} (mem : u ∈ terms) {betas : List Ef}
+    (nodup : betas.Nodup) (many : 7 * (terms.length - 1) < betas.length) :
+    ∃ beta ∈ betas, ∀ t ∈ terms,
+      fingerprint beta t.entry = fingerprint beta u.entry → Same t.entry u.entry := by
+  obtain ⟨before, after, rfl⟩ := List.append_of_mem mem
+  obtain ⟨beta, mem, apart⟩ := exists_separating (u := u.entry) (ts := before ++ after) nodup (by
+    rw [List.length_append, List.length_cons] at many
+    rw [List.length_append]
+    omega)
+  refine ⟨beta, mem, fun t m e => ?_⟩
+  rcases List.mem_append.1 m with m | m
+  · exact apart t (List.mem_append_left _ m) e
+  · rcases List.mem_cons.1 m with rfl | m
+    · exact fun _ _ => rfl
+    · exact apart t (List.mem_append_right _ m) e
+
+/-- The multiplicities of every tuple cancel, if the argument holds for enough values of `beta`,
+each with its own values of `gamma`. None of them has to separate the tuples. -/
+theorem tuples_cancel_of_betas {terms : List Term} {betas : List Ef} (nodup : betas.Nodup)
+    (many : 7 * (terms.length - 1) < betas.length)
+    (h : ∀ beta ∈ betas, ∃ points, Balanced beta points terms) : AllBalanced terms := by
+  intro u mem
+  obtain ⟨beta, m, apart⟩ := exists_separating_for mem nodup many
+  obtain ⟨_, balanced⟩ := h beta m
+  exact tuple_cancels balanced apart
 
 /-- A sum of zeros and `c` that has a `c` is not zero, because the number of terms is
 below the characteristic. -/
@@ -382,8 +452,7 @@ private theorem balance_units {e : Nat → Ef} {c : Ef} : ∀ {ts : List Term},
 /-- A tuple that a term has with multiplicity `c`, which is `1` or `-1` below, has a
 supplier: if all other terms with this tuple have multiplicity zero or `c`, nothing can
 cancel it. -/
-theorem supplier {beta : Ef} {points : List Ef} {terms : List Term}
-    (h : Balanced beta points terms) (apart : Separates beta terms) (few : terms.length < P)
+theorem supplier {terms : List Term} (h : AllBalanced terms) (few : terms.length < P)
     {c : Ef} (unit : c ≠ 0) {u : Term} (mem : u ∈ terms) (one : u.num = c) {S : Term → Prop}
     (kinds : ∀ t ∈ terms, Same t.entry u.entry → (t.num = 0 ∨ t.num = c) ∨ S t) :
     ∃ t ∈ terms, Same t.entry u.entry ∧ S t := by
@@ -392,7 +461,7 @@ theorem supplier {beta : Ef} {points : List Ef} {terms : List Term}
   obtain ⟨n, value, small, pos⟩ := balance_units (e := u.entry) (ts := terms) fun t m same =>
     (kinds t m same).resolve_right fun s => none ⟨t, m, same, s⟩
   have := pos ⟨u, mem, fun _ _ => rfl, one⟩ unit
-  rw [tuples_cancel h apart mem] at value
+  rw [h u mem] at value
   have := (Ef.natCast_inj (m := 0) (by decide) (by omega)).1
     ((Ef.mul_eq_zero value.symm).resolve_right unit).symm
   omega
@@ -732,17 +801,17 @@ def chip (program : Nat → Fp) (r i : Nat) : Ef :=
   Chips.equation (markedAtRow l restarts r) (T.row r) (T.next l r) (fun i => Ef.ofBase (program i))
     (hashEnd l restarts (markedAtRow l restarts r)) i
 
-/-- What the constraints of a trace say without their random coefficients: every chip
-equation holds in every row, and the bus is balanced at enough challenges, for a `beta`
-that tells the tuples of the trace apart. `Rvm.Trace.accepted_of_constraints` assumes
-`valid` and `restartsValid` and derives `chips` and `bus` from the batched constraints.
+/-- What the constraints of a trace say without any challenge: every chip equation holds in
+every row, and the multiplicities of every tuple on the bus cancel. Both
+`Rvm.Trace.accepted_of_bivariate_constraints` and `Rvm.Trace.accepted_of_constraints` assume
+`valid` and `restartsValid` and derive `chips` and `bus` from the batched constraints. The
+first does not assume that a `beta` tells the tuples of the trace apart.
 No theorem builds a trace that is accepted. -/
 structure Accepted (program words : Nat → Fp) : Prop where
   valid : l.Valid
   restartsValid : RestartsValid l restarts
   chips : ∀ r < l.rows, ∀ i < Chips.COUNT, T.chip l restarts program r i = 0
-  bus : ∃ beta points, Bus.Balanced beta points (T.terms l restarts words) ∧
-    Bus.Separates beta (T.terms l restarts words)
+  bus : Bus.AllBalanced (T.terms l restarts words)
 
 /-- The value of memory cell `c`: port `c % 16` of memory row `c / 16`. -/
 def memory (c : Nat) : Ef := port (T.row (l.memoryStart + c / 16)) (c % 16)
@@ -763,8 +832,7 @@ theorem Accepted.supplier (h : T.Accepted l restarts program words) {c : Ef} {u 
     (kinds : ∀ t ∈ T.terms l restarts words, Bus.Same t.entry u.entry →
       (t.num = 0 ∨ t.num = c) ∨ S t) (unit : c ≠ 0 := by decide) :
     ∃ t ∈ T.terms l restarts words, Bus.Same t.entry u.entry ∧ S t := by
-  obtain ⟨beta, points, balanced, apart⟩ := h.bus
-  refine Bus.supplier balanced apart ?_ unit mem one kinds
+  refine Bus.supplier h.bus ?_ unit mem one kinds
   have := h.valid.rows_le
   have := P_val
   rw [terms, Bus.allTerms_length, Bus.TERMS]
@@ -789,18 +857,17 @@ def constraint (l : Layout) (restarts : List Nat) (T : Trace) (program words : N
       (if r + 1 < l.rows then sum (r + 1) else 0)
       (Bus.publicSum beta gamma fun i => Ef.ofBase (words i)) (s Sel.FIRST) (s Sel.LAST)) alpha
 
-/-- A trace is accepted if its constraints hold at enough challenges: for each of
-`9 + 24 rows` values of `gamma`, which are not poles, there are lookup columns with which the
-constraint of every row vanishes at 82 values of `alpha`. -/
-theorem accepted_of_constraints (valid : l.Valid) (restartsValid : RestartsValid l restarts)
-    {beta : Ef} {gammas : List Ef} (nodup : gammas.Nodup)
+/-- For one `beta`, and for each of `9 + 24 rows` values of `gamma`, which are not poles, there are
+lookup columns with which the constraint of every row vanishes at 82 values of `alpha`. Then all
+chip equations hold, and the bus is balanced at this `beta`. -/
+private theorem balanced_of_constraints {beta : Ef} {gammas : List Ef} (nodup : gammas.Nodup)
     (enough : 9 + l.rows * Bus.TERMS ≤ gammas.length)
     (poles : ∀ gamma ∈ gammas, ∀ t ∈ T.terms l restarts words, t.den beta gamma ≠ 0)
-    (apart : Bus.Separates beta (T.terms l restarts words))
     (h : ∀ gamma ∈ gammas, ∃ x sum, ∃ alphas : List Ef, alphas.Nodup ∧ 82 ≤ alphas.length ∧
       ∀ alpha ∈ alphas, ∀ r < l.rows,
         T.constraint l restarts program words beta gamma x sum alpha r = 0) :
-    T.Accepted l restarts program words := by
+    (∀ r < l.rows, ∀ i < Chips.COUNT, T.chip l restarts program r i = 0) ∧
+      Bus.Balanced beta gammas (T.terms l restarts words) := by
   have pos : 0 < l.rows := Nat.two_pow_pos _
   have all : ∀ gamma ∈ gammas, ∃ (x : Nat → Nat → Ef) (sum : Nat → Ef), ∀ r < l.rows,
       (∀ i < Chips.COUNT, T.chip l restarts program r i = 0) ∧
@@ -820,8 +887,8 @@ theorem accepted_of_constraints (valid : l.Valid) (restartsValid : RestartsValid
       rwa [ite_eq_left hi] at e
     · have e := each (Chips.COUNT + i) (Nat.add_lt_add_left hi _)
       rwa [ite_eq_right (by omega), Nat.add_sub_cancel_left] at e
-  refine ⟨valid, restartsValid, fun r hr i hi => ?_, beta, gammas,
-    ⟨nodup, by rw [terms, Bus.allTerms_length]; exact enough, poles, fun gamma mem => ?_⟩, apart⟩
+  refine ⟨fun r hr i hi => ?_,
+    ⟨nodup, by rw [terms, Bus.allTerms_length]; exact enough, poles, fun gamma mem => ?_⟩⟩
   · match gammas, enough, all with
     | gamma :: _, _, all =>
       obtain ⟨_, _, each⟩ := all gamma List.mem_cons_self
@@ -831,6 +898,48 @@ theorem accepted_of_constraints (valid : l.Valid) (restartsValid : RestartsValid
     refine Bus.lookups_cancel pos (poles gamma mem) ?_ (fun r _ => ?_) fun r hr => (each r hr).2
     · exact (selector_eq l restarts 0 (by decide)).trans (flag_true rfl)
     · exact selector_eq l restarts r (by decide)
+
+/-- A trace is accepted if its constraints hold at enough challenges: for one `beta` that tells
+its tuples apart and for each of `9 + 24 rows` values of `gamma`, which are not poles, there are
+lookup columns with which the constraint of every row vanishes at 82 values of `alpha`. -/
+theorem accepted_of_constraints (valid : l.Valid) (restartsValid : RestartsValid l restarts)
+    {beta : Ef} {gammas : List Ef} (nodup : gammas.Nodup)
+    (enough : 9 + l.rows * Bus.TERMS ≤ gammas.length)
+    (poles : ∀ gamma ∈ gammas, ∀ t ∈ T.terms l restarts words, t.den beta gamma ≠ 0)
+    (apart : Bus.Separates beta (T.terms l restarts words))
+    (h : ∀ gamma ∈ gammas, ∃ x sum, ∃ alphas : List Ef, alphas.Nodup ∧ 82 ≤ alphas.length ∧
+      ∀ alpha ∈ alphas, ∀ r < l.rows,
+        T.constraint l restarts program words beta gamma x sum alpha r = 0) :
+    T.Accepted l restarts program words :=
+  have ⟨chips, balanced⟩ := balanced_of_constraints nodup enough poles h
+  ⟨valid, restartsValid, chips, Bus.tuples_cancel balanced apart⟩
+
+/-- A trace is accepted if its constraints hold for seven values of `beta` for each of its
+`9 + 24 rows` terms. Each `beta` has its own values of `gamma`, as many as there are terms and
+none of them a pole, and each `gamma` its own lookup columns and 82 values of `alpha`. Nothing is
+assumed about the fingerprints of the tuples. -/
+theorem accepted_of_bivariate_constraints (valid : l.Valid)
+    (restartsValid : RestartsValid l restarts) {betas : List Ef} (nodup : betas.Nodup)
+    (enough : 7 * (9 + l.rows * Bus.TERMS) ≤ betas.length)
+    (h : ∀ beta ∈ betas, ∃ gammas : List Ef, gammas.Nodup ∧
+      9 + l.rows * Bus.TERMS ≤ gammas.length ∧
+      (∀ gamma ∈ gammas, ∀ t ∈ T.terms l restarts words, t.den beta gamma ≠ 0) ∧
+      ∀ gamma ∈ gammas, ∃ x sum, ∃ alphas : List Ef, alphas.Nodup ∧ 82 ≤ alphas.length ∧
+        ∀ alpha ∈ alphas, ∀ r < l.rows,
+          T.constraint l restarts program words beta gamma x sum alpha r = 0) :
+    T.Accepted l restarts program words := by
+  have each : ∀ beta ∈ betas, (∀ r < l.rows, ∀ i < Chips.COUNT, T.chip l restarts program r i = 0) ∧
+      ∃ gammas, Bus.Balanced beta gammas (T.terms l restarts words) := fun beta mem =>
+    have ⟨gammas, distinct, many, poles, zero⟩ := h beta mem
+    have ⟨chips, balanced⟩ := balanced_of_constraints distinct many poles zero
+    ⟨chips, gammas, balanced⟩
+  refine ⟨valid, restartsValid, ?_, Bus.tuples_cancel_of_betas nodup ?_ fun beta mem =>
+    (each beta mem).2⟩
+  · match betas, enough, each with
+    | beta :: _, _, each => exact (each beta List.mem_cons_self).1
+    | [], enough, _ => exact absurd enough (by rw [List.length_nil]; omega)
+  · rw [terms, Bus.allTerms_length]
+    omega
 
 /-! ### Selectors of a row -/
 

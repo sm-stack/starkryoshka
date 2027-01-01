@@ -8,7 +8,8 @@ import Rvm.Soundcalc.RvmLayer
   Rust, in `Compiled/Verifier`.
 - Clients follow `gkr_keccak.py` and `compose` of `leanpcs.py`.
 - The fixed circuit n19 and the verifier n17 follow `beep.py` and `vmless_core.py`. The theorems
-  behind these two are in `tarn/l1-verifier/soundness/BeepVmless`.
+  behind these two are in `tarn/l1-verifier/soundness`: `sound` in `BeepVmless/Schedules.lean`,
+  and `core_n19` and `outer_n17` in `BeepVmlessSoundness.lean`.
 
 With `Rvm.Soundcalc.RvmLayer` no fraction of `Budget` is an input any more. The sizes of each
 relation, its degrees and the multiplicities are literals. That they describe the proof of a
@@ -237,9 +238,11 @@ def leanPcsClient (rate : Rate) : Q :=
 
 /-! ## The fixed circuit n19 and the verifier n17
 
-`exact_core` and `exact_outer` in `tarn/l1-verifier/soundness/BeepVmless/Budget.lean` bound two BEEP
-games with Mathlib, and `Pins.lean` there has their errors. Here the same sums are evaluated again.
-The names are those of `Params.lean`. -/
+`tarn/l1-verifier/soundness` bounds two BEEP games with Mathlib. `sound` in
+`BeepVmless/Schedules.lean` bounds the game of either schedule, and `core_n19` and `outer_n17` in
+`BeepVmlessSoundness.lean` give the fractions in `Pins.lean`. `exact_core` and `exact_outer` in
+`Budget.lean` there only evaluate these fractions, and so does this section. The names are those of
+`Params.lean`. -/
 
 namespace Beep
 
@@ -304,10 +307,15 @@ def error (r : Round) (piop : Nat) : Q :=
   r.error + second.error +
     overExt (piop + (1 + DEEP + r.queries - 1) + ((DEEP + second.queries) + 2 * 7))
 
-/-- `core_terms`: 69 constraints, 13 rounds of degree nine, 84 openings, eight layers of GKR with 72
-rounds, and a bus with 40 terms of degree 18 in each of `2^13` rows. -/
-def coreError : Q :=
-  error (first 7 24) (69 - 1 + 9 * 13 + 84 + (4 * 72 + 3 * (8 + 1)) + 2 * 18 * (40 * 2 ^ 13))
+/-- `fixedCost` of `Budget.lean`, which is 11,796,795: eight layers of GKR with 72 rounds of degree
+four and nine last steps of degree three, and a bus with 40 terms of degree 18 in each of `2^13`
+rows. These events are not in the BEEP game. `core_n19` adds their number to the bound of the game,
+and `composed` takes the events themselves as hypotheses. -/
+def fixedCost : Nat := 72 * 4 + 9 * 3 + 2 * 18 * (40 * 2 ^ 13)
+
+/-- `core_terms`: the game with 69 constraints, 13 rounds of degree nine and 84 openings, and the
+events of `fixedCost`. -/
+def coreError : Q := error (first 7 24) (69 - 1 + 9 * 13 + 84 + fixedCost)
 
 /-- `outer_terms`: 200 constraints, 11 rounds of degree eight with their points, and a functional
 of degree 320 with two more coins. -/

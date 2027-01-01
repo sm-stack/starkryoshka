@@ -306,10 +306,16 @@ structure ConstructiveClaims : Prop where
     most `2^b` give a larger one. For leanPCS and gkr-keccak every root is exact.
   - Unique decoding in level zero has a miss probability `(1 + ρ) / 2` with the radius
     `(1 - ρ) / 2`. The strict regime is where a query misses less often than that.
-  - All levels of the bytecode opening are in the strict regime, with lists of at most 4096 and
-    batches of at most 128. So are all levels but the first of leanPCS, for all sizes in use, which
-    are 16 to 28 variables. Their shape is valid as well (`ValidOpening`). In each such level the
-    radius is positive and below the Johnson radius. -/
+  - All levels of the bytecode opening are in the strict regime. Its formula charges a list of 4096
+    and a batch of 128 claims in each level, and the lists and batches are within these two caps.
+  - All levels but the first of an opening of leanPCS or gkr-keccak are in the strict regime too,
+    for all sizes in use, which are 16 to 28 variables. Their shape is valid as well
+    (`ValidOpening`, which refuses every other size). Their formula has no caps: each level
+    charges its own list and the number of its claims, which can be above 128.
+  - In each level in the strict regime the radius is positive and below the Johnson radius.
+
+  That the formulas bound the error of an opening is not claimed. It needs the theorems of the
+  papers for additive domains in characteristic two, and for `m = 2` in some last levels. -/
   soundcalc_binary_openings :
     (∀ root : Nat → Q, (∀ b, root b ^ 2 ≤ ((2 ^ b : Nat) : Q)) →
       Soundcalc.bytecodeErrorAt root ≤ Soundcalc.bytecodeError ∧
@@ -328,16 +334,21 @@ structure ConstructiveClaims : Prop where
       let missed := Soundcalc.miss l.johnsonM l.logInvRate (Soundcalc.invRoot l.logInvRate)
       missed < 1 ∧ Soundcalc.rho l.logInvRate < missed ^ 2
 
-  /-- Every fraction of `Budget` follows from the schedules that Rust exports and the formulas of
-  `soundcalc`. So none is an input of the budget claims above.
+  /-- Every fraction of `Budget` follows from schedules and the formulas of `soundcalc`. So none is
+  an input of the budget claims above. The schedules over `Ef` are those that Rust exports. These
+  are written by hand: the ladders of leanPCS and gkr-keccak (`ladders16` and `ladders4`), the
+  levels of the guest bytecode (`bytecodeLevels`), and the parameters of both BEEP games
+  (`Beep.first`, `Beep.second`, `Beep.fixedCost` and the degrees in `Beep.coreError` and
+  `Beep.outerError`).
   - `dualSpecs` are the five schedules of first proofs with the multiplicity of their analysis, the
     height and the tables of one pair. Each passes the checks of `soundcalc`.
   - Every admitted profile has the derived errors of its name, in both lists. leanPCS with its
     client has the same name as without it, where the client error is zero, so its client error is
     another function.
   - So do all seven fractions of the recursion layers and the two of the frozen tail. Those of n19
-    and n17 evaluate the sums of `tarn/l1-verifier/soundness/BeepVmless` again. Their theorems are
-    there and not here.
+    and n17 only evaluate sums. That these bound two BEEP games is proved in
+    `tarn/l1-verifier/soundness`, by `sound`, `core_n19` and `outer_n17`, and not here. The sum for
+    n19 also has `Beep.fixedCost` events of GKR and LogUp, which are outside of its game.
   - The client of gkr-keccak at full height has the largest error of all 121 supported shapes,
     batches of `2^6` to `2^16` and public tables of `2^16` to `2^26`, and is one of them. Its first
     proof has at least the error of one with fewer rows or equality checks.
@@ -805,6 +816,7 @@ structure AlgebraicClaims : Prop where
     values of `alpha`, for each of `9 + 24 rows` values of `gamma`. The pair and sum columns
     `x` and `sum` may depend on `gamma`. No `gamma` is a pole, and `beta` separates the
     tuples of the trace. These are hypotheses, and their probability is no claim.
+    `logup_sound_without_separation` has no such `beta`.
   - In an accepted trace, every term with multiplicity one and the tag of memory names
     a cell of the memory rows and has the value of `T.memory` there. No other place
     holds this cell.
@@ -833,6 +845,36 @@ structure AlgebraicClaims : Prop where
           (T.memory l 0 = 0 ∧ T.memory l 1 = 1 ∧ T.memory l 2 = Ef.U ∧ T.memory l 3 = Ef.U2) ∧
           (∀ i < 9, T.memory l (Bus.PUBLIC_CELL + i) = Ef.ofBase (words i)) ∧
           ∀ i < 16 * l.constants, (T.memory l (16 + i)).isBase)
+
+  /-- The lookup argument without a `beta` that separates the tuples of the trace. It takes several
+  values of `beta`, each with its own values of `gamma`. With `N` terms:
+  - If the fractions of all terms cancel for more than `7 (N - 1)` values of `beta`, each at `N`
+    values of `gamma` that are no poles (`Bus.Balanced`), then the multiplicities of every tuple
+    cancel. To show this for one tuple, some `beta` has to tell it from the `N - 1` others, and each
+    of these excludes at most seven values (`logup_memory_coherent`).
+  - `Accepted` follows from the batched constraints if they vanish in every row at 82 values of
+    `alpha`, for each of `7 N` values of `beta` and for each of `N` values of `gamma`, which can
+    depend on `beta` and are no poles. Here `N = 9 + 24 rows`, and the columns `x` and `sum` can
+    depend on `beta` and `gamma`. No hypothesis is about fingerprints.
+
+  So for a trace that is not accepted, all but fewer than `7 N` values of `beta` leave fewer than
+  `N` values of `gamma`, besides at most `N` poles, for which some columns satisfy the constraints
+  at 82 values of `alpha`. That is linear in `N`, as is the term `2 * 7 * N / |Ef|` of `soundcalc`
+  (`Soundness.logup`). The probability itself is no claim. -/
+  logup_sound_without_separation :
+    (∀ (terms : List Bus.Term) (betas : List Ef), betas.Nodup →
+      7 * (terms.length - 1) < betas.length →
+      (∀ beta ∈ betas, ∃ points, Bus.Balanced beta points terms) → Bus.AllBalanced terms) ∧
+    ∀ (l : Layout) (restarts : List Nat), l.Valid → RestartsValid l restarts →
+      ∀ (T : Trace) (program words : Nat → Fp) (betas : List Ef), betas.Nodup →
+        7 * (9 + l.rows * Bus.TERMS) ≤ betas.length →
+        (∀ beta ∈ betas, ∃ gammas : List Ef, gammas.Nodup ∧
+          9 + l.rows * Bus.TERMS ≤ gammas.length ∧
+          (∀ gamma ∈ gammas, ∀ t ∈ T.terms l restarts words, t.den beta gamma ≠ 0) ∧
+          ∀ gamma ∈ gammas, ∃ x sum, ∃ alphas : List Ef, alphas.Nodup ∧ 82 ≤ alphas.length ∧
+            ∀ alpha ∈ alphas, ∀ r < l.rows,
+              Trace.constraint l restarts T program words beta gamma x sum alpha r = 0) →
+        T.Accepted l restarts program words
 
   /-- The Merkle chains of an accepted trace. Row `r` is the second row of a fold, and
   `Requests` says that it has a chain `i`: both `0` and `1` for a base fold, `0` for an

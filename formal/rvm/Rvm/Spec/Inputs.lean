@@ -74,12 +74,17 @@ No claim covers the following. Each is an assumption of the security argument.
   for an outer key. That nobody finds another one with the same key is this assumption for
   `quaternaryLeaf8`. `batch_binding_and_domain_separation` returns a collision and holds for any
   compression.
-- **Challenges.** `logup_memory_coherent` and the claims about chips need constraints that
-  vanish at several values of `alpha` and `gamma`, and a `beta` that separates the tuples
-  of a trace. A verifier draws one of each. The probability that one draw misleads it is
-  in the error of the aggregate layer, and its connection to these claims is not proved.
-  The same holds for the zerocheck and the commitment that carry the constraints to a
-  verifier.
+- **Challenges.** `logup_sound_without_separation` and the claims about chips need constraints that
+  vanish at several values of `alpha`, `gamma` and `beta`. A verifier draws one of each. The
+  probability that one draw misleads it is in the error of the aggregate layer, and its connection
+  to these claims is not proved. The same holds for the zerocheck and the commitment that carry the
+  constraints to a verifier.
+  - *Lookups.* With `N` terms, the claim leaves fewer than `7 N` bad values of `beta`, and for every
+    other one fewer than `N` values of `gamma` besides at most `N` poles. That is less than
+    `9 N / |Ef|`, and `Soundness.logup` charges `14 N / |Ef|`. No claim states this count.
+  - *Separation.* `Trace.Accepted` does not say that some `beta` tells all tuples of a trace apart.
+    Only the other way to an accepted trace, in `logup_memory_coherent`, assumes it. `soundcalc`
+    does not charge such an assumption, which would be quadratic in `N`.
 - **Shrink programs.** `Aggregate::SHRINK_PROGRAM` and `Aggregate4::SHRINK_PROGRAM` verify a proof
   of an aggregate. `accepted_shrink_verifies_aggregate` has no hypothesis about a row of them.
   - *The inner program is an input.* These programs fix the machine, the restarts, the schedule
@@ -107,7 +112,13 @@ No claim covers the following. Each is an assumption of the security argument.
     constrain some transcript cells to base elements, which the native one decodes as such: the
     last lane of each root, the first values of the tables and the nonces. It enforces
     `Verifier.Checks false`, and `Verifier.Regular` is the rest. The soundness of its opening has
-    to be argued for `Checks false`.
+    to be argued for `Checks false`, and no fraction of `Budget` charges the difference.
+    - The missing filter costs nothing. For a point from the whole field the error is at most
+      `n / |Ef|`, and `soundcalc` charges `n / (|Ef| - n - D)` for the filtered one, which is more.
+    - The free limbs are an open obligation. The upper limbs of the last lane of a root enter the
+      transcript and no other check. So a prover can draw all later challenges again without another
+      commitment. The sum of interactive errors has one draw for each commitment. This needs an
+      argument in the random oracle model that counts hash queries.
   - *Completeness.* The transcript of a recursive verifier has no second draw. If the filter
     refuses a first point, the native verifier accepts a proof with the next one, and the
     recursive verifier has no witness for this proof. An honest prover then has to change
@@ -148,8 +159,25 @@ No claim covers the following. Each is an assumption of the security argument.
   - *The theorems of the papers.* `Rvm.Soundcalc` evaluates the bounds of BCHKS25 (Theorem 4.2),
     of WHIR (Theorem 5.2) and of BCIKS20 for unique decoding. It proves that they are rounded
     outward and that the parameters are in their range. That they bound the error of an opening is
-    assumed, for `GF(2^192)` also for an additive domain in characteristic two. The same holds for
-    the errors of every zerocheck, sumcheck, batch and lookup argument.
+    assumed. The same holds for the errors of every zerocheck, sumcheck, batch and lookup argument.
+    - Every layer over `Ef` uses Theorem 4.2 of BCHKS25 as a bound for *mutual* correlated
+      agreement, which WHIR needs, inside the Johnson bound and with `m` from 4 to 24.
+    - The openings over `GF(2^192)` are those of leanPCS, of gkr-keccak and of the guest bytecode of
+      leanVM. For them this is a modeling assumption: the same bound, as mutual correlated
+      agreement, for additive domains in characteristic two.
+    - The last level of leanPCS and gkr-keccak has `m = 2`, for `RATE16` from 22 variables on and
+      for `RATE4` from 27 on. This relies on the remark after Lemma 3.1 of BCHKS25 that `m ≥ 1` is
+      enough, as `ethereum/soundcalc` reads it. It is a modeling assumption as well.
+    - Level zero of leanPCS and gkr-keccak uses unique decoding with the bound of BCIKS20, on the
+      same additive domains.
+  - *Reductions of gkr-keccak.* `indexedTerms` and `pairedErrorAt` have the degrees and events of
+    its argument, and the argument is not proved here. `formal/gkr-keccak` counts roots over an
+    abstract field of characteristic two and takes the reduction to these events as a hypothesis.
+    - A ring switch costs two linear tests. This needs that some Frobenius row of a nonzero
+      difference of slices does not vanish, because the Moore matrix of a basis is invertible.
+    - A paired opening reads two words at one set of positions, and counts as one interleaved word.
+      Its challenge `gamma` has one more proximity gap, with unique decoding, and `eta` one more
+      batch. Both cross values have to be fixed before these two are drawn.
   - *Irrational roots.* `Q` has only rational numbers. For an odd `b` the root `√(2^b)` is
     irrational, so outward rounding is a statement about all rational numbers whose square is at
     most `2^b`. That it also holds for the root, by continuity, is not stated in Lean. Odd rates
@@ -167,10 +195,32 @@ No claim covers the following. Each is an assumption of the security argument.
     fractions of `Budget`. Nothing in this repository compares them for other parameters. The
     multiplicities `explicit_m` belong to the analysis and not to a proof, and the bound holds for
     each one in the strict regime.
-  - *The last two layers.* `fixedN19` and `stageBN17` are the errors of two BEEP games. Their
-    theorems are `exact_core` and `exact_outer` in
-    `tarn/l1-verifier/soundness/BeepVmless/Budget.lean`, in another package with Mathlib. Here
-    only their sums are evaluated again, with the same parameters.
+  - *The last two layers.* `fixedN19` and `stageBN17` have the errors of two BEEP games. The bounds
+    of these games are theorems of another package with Mathlib, `tarn/l1-verifier/soundness`:
+    `sound` in `BeepVmless/Schedules.lean`, and `core_n19` and `outer_n17` in
+    `BeepVmlessSoundness.lean`. `exact_core` and `exact_outer` there only evaluate the sums, and so
+    does this package, with the same parameters.
+    - `fixedN19` also has `fixedCost / |Ef|`, for 11,796,795 events of GKR and LogUp. They are
+      outside of the bare BEEP game, and enter `composed` in `BeepVmlessSoundness.lean` as
+      hypotheses.
+    - The game for n19 is not the protocol of the core, and no theorem relates them. The core runs
+      GKR before it draws `alpha`. Its zerocheck starts at the row of the last GKR claim,
+      `leaf.row`, with the claim `alpha^68 * leaf.claim`. The model (`BeepRvm/Protocol.lean`) draws
+      a new point and starts with zero. Each of the nine last steps of GKR draws three coins at
+      once, and `composed` has an event in one coin for each. The numbers agree.
+- **Transcript framing.** These conventions of the Rust code are part of the argument for
+  Fiat–Shamir. `docs/security.md` explains them.
+  - The sponge overwrites its rate, pads a message with zeros and absorbs no length. Two messages
+    with the same blocks are told apart only because the protocol fixes the order and the length
+    of all messages.
+  - The transcripts of the recursion machine, of first proofs and of the fixed core start from the
+    same capacity `emptyCapacity`. Only their first messages tell them apart.
+  - `Key::description` leaves out the wrap mode, the degree of the constraints, the depth of the
+    frontier and the flag `aggregation`. All policies agree in the first three, and the flag changes
+    only the bits of work, which the description has.
+  - `initialize` in `core/whir` joins the opened functional and the first value of a table with a
+    challenge `beta`. This adds about `1 / |Ef|` for each polynomial of a list, which `whirUnion`
+    leaves out. It is below `2^-185` for each opening.
 - **Fiat–Shamir and extraction.** That a false aggregate implies one of the added
   errors needs the random oracle model and an extractor through the recursion. -/
 namespace Rvm
