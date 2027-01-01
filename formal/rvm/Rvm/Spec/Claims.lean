@@ -313,9 +313,10 @@ structure ConstructiveClaims : Prop where
     (`ValidOpening`, which refuses every other size). Their formula has no caps: each level
     charges its own list and the number of its claims, which can be above 128.
   - In each level in the strict regime the radius is positive and below the Johnson radius.
+  - `BinaryLevel.Johnson` also has a multiplicity of at least three, so all these levels have one.
 
   That the formulas bound the error of an opening is not claimed. It needs the theorems of the
-  papers for additive domains in characteristic two, and for `m = 2` in some last levels. -/
+  papers for additive domains in characteristic two. -/
   soundcalc_binary_openings :
     (∀ root : Nat → Q, (∀ b, root b ^ 2 ≤ ((2 ^ b : Nat) : Q)) →
       Soundcalc.bytecodeErrorAt root ≤ Soundcalc.bytecodeError ∧

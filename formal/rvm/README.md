@@ -530,9 +530,10 @@ Lean commands.
     gkr-keccak, which opens two words with one set of queries. Level zero of the last two has
     unique decoding, with the miss probability `(1 + ρ) / 2`. By `strictJbr_iff_uniqueMiss` the
     strict regime is where a query misses less often than that. All other levels in use are in it
-    (`bytecode_levels_valid`, `openings_valid`). `ValidOpening` accepts only the sizes in use, 16 to
-    28 variables. `binary_outward` is the outward rounding of these
-    openings. Only two levels of the bytecode opening are rounded (`opening_roots_exact`).
+    and have a multiplicity of at least three (`bytecode_levels_valid`, `openings_valid`).
+    `ValidOpening` accepts only the sizes in use, 16 to 28 variables. `binary_outward` is the
+    outward rounding of these openings. Only two levels of the bytecode opening are rounded
+    (`opening_roots_exact`).
   - `Profiles`: the errors of all first proofs from the schedules `DUAL_*`, of all clients, and of
     the n19 circuit and the n17 verifier. `dual_schedules_valid` has the checks of the schedules.
     `all_profiles_derived` and `all_layers_derived` compare everything with `Compiled/Budget`.
@@ -558,7 +559,9 @@ Lean commands.
     `γ = (1 - ρ) / 2`, which is refused, and the next multiplicity, which is accepted.
     `invalid_schedules_refused` breaks six other conditions, one at a time, and
     `invalid_first_proofs_and_openings_refused` those of first proofs and binary openings. It
-    refuses openings of 6, 15 and 29 variables at both rates.
+    refuses openings of 6, 15 and 29 variables at both rates. `multiplicity_two_refused` has a
+    level with `m = 2` in the strict regime, which only the bound `m ≥ 3` refuses, and one with
+    `m = 3` at the rate 1/2, which only the strict regime refuses.
     By `largest_client_is_not_worst`, a bound for the largest client would not cover the others. By
     `weaker_work_refused`, two bits less work in every round of the bridges or of the children put
     two children with the worst profile above the limit, for every multiplicity up to 32.
@@ -662,8 +665,8 @@ For an accepted trace it is `quaternaryLeaf8`.
   the bounds for every zerocheck, sumcheck, batch and lookup argument. Theorem 4.2 is used as a
   bound for mutual correlated agreement inside the Johnson bound. For leanPCS, gkr-keccak and the
   bytecode of leanVM, which are over `GF(2^192)`, these are modeling assumptions: this theorem and
-  that of BCIKS20 on additive domains in characteristic two, the multiplicity `m = 2` in some last
-  levels, and the reductions of gkr-keccak to its ring switch and paired opening
+  that of BCIKS20 on additive domains in characteristic two, and the reductions of gkr-keccak to its
+  ring switch and paired opening
   ([security analysis](../../docs/security.md#modeling-assumptions)). Outward rounding is about
   rational numbers up to the root. For an odd `b`, that it also holds for the irrational root is
   not stated in Lean.

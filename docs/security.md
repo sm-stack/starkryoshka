@@ -81,17 +81,17 @@ keys, image and reduction together.
 ### Modeling assumptions
 
 The formulas of `soundcalc` bound the error of an opening only under these assumptions. None of
-them is proved in this repository.
+them is proved in this repository. Every WHIR level in the Johnson regime has a multiplicity
+`m >= 3`: those of the recursion machine and of first proofs, of the guest bytecode of leanVM, of
+leanPCS and of gkr-keccak.
 
 - **Mutual correlated agreement.** WHIR needs mutual correlated agreement (MCA) of its codes.
   Every WHIR layer over Goldilocks³ uses Theorem 4.2 of BCHKS25 as an MCA bound, inside the
   Johnson bound and with a multiplicity `m` from 4 to 24.
 - **Characteristic two.** The openings of leanPCS, of gkr-keccak and of the guest bytecode of
   leanVM are over `GF(2^192)`. For them we use the same theorem, as an MCA bound, for
-  interleaved Reed–Solomon codes on additive domains in characteristic two.
-- **Multiplicity two.** The last level of leanPCS and gkr-keccak uses `m = 2`, for Rate16 at
-  `n >= 22` and for Rate4 at `n >= 27`. This relies on the remark after Lemma 3.1 of BCHKS25
-  that `m >= 1` is enough, as `ethereum/soundcalc` reads it.
+  interleaved Reed–Solomon codes on additive domains in characteristic two. The guest bytecode
+  has `m = 4`, and the levels of leanPCS and gkr-keccak after level zero have `m` from 3 to 92.
 - **Unique decoding.** Level zero of leanPCS and gkr-keccak uses the bound of BCIKS20 for unique
   decoding, on the same additive domains.
 - **gkr-keccak.** Its [reduction](../core/gkr-keccak/README.md) is assumed in three places:
@@ -106,8 +106,8 @@ them is proved in this repository.
     the number of query positions in level zero. For `eta` it is `1 / 2^192`, another batch. The
     total is `(2^depth + 2) / 2^192`. Both cross values are fixed before these two are drawn.
 
-The figures that include leanPCS as a client depend on the first four items, and those with
-gkr-keccak on all five. So do the worst cases of aggregation, 129.004265 and 129.004061 bits. Every
+The figures that include leanPCS as a client depend on the first three items, and those with
+gkr-keccak on all four. So do the worst cases of aggregation, 129.004265 and 129.004061 bits. Every
 wrapper figure depends on the first item, and those of leanVM also on the second through its
 bytecode opening.
 
@@ -169,11 +169,11 @@ calculator refuses them.
 
 | Pair, client errors included | Combined bits |
 |---|---:|
-| leanPCS Rate16, twice | 128.946266 |
-| leanPCS Rate4, twice | 128.948039 |
-| leanPCS Rate16 and Rate4 | 128.947152 |
-| leanPCS Rate16 and gkr-keccak at full height, Rate16 n26 | 128.974974 |
-| leanPCS Rate4 and gkr-keccak at full height, Rate16 n26 | 128.975878 |
+| leanPCS Rate16, twice | 128.952548 |
+| leanPCS Rate4, twice | 128.946117 |
+| leanPCS Rate16 and Rate4 | 128.949329 |
+| leanPCS Rate16 and gkr-keccak at full height, Rate16 n26 | 128.978175 |
+| leanPCS Rate4 and gkr-keccak at full height, Rate16 n26 | 128.974898 |
 
 The same holds for leanPCS next to every other gkr-keccak profile with an n26
 first proof.
@@ -416,7 +416,7 @@ The following obligations are specific to aggregation.
     and not the largest one.
   - *Openings over `GF(2^192)`.* Level zero of leanPCS and gkr-keccak uses unique decoding.
     Every other level in use, and every level of the bytecode opening of leanVM, is in the
-    strict Johnson regime (`soundcalc_binary_openings`).
+    strict Johnson regime with `m ≥ 3` (`soundcalc_binary_openings`).
   - *Outward rounding.* For all parameters, the formulas grow with the number that stands for
     `1 / sqrt(rate) = sqrt(2^b)`, and the square of the number in use is at least `2^b`. So no
     rational number up to the root gives a larger error. For an even `b` the root is one of
@@ -456,9 +456,9 @@ degree and number of constraints.
 | leanPCS Rate16 | 18 | excluded | 129.134105 |
 | SP1 v2, leanPCS Rate4 | 22 | excluded | 129.130505 |
 | gkr-keccak at full height, Rate16 n25 | 18 | included | 129.007359 |
-| gkr-keccak at full height, Rate4 n25 | 18 | included | 129.042030 |
+| gkr-keccak at full height, Rate4 n25 | 18 | included | 129.037930 |
 | gkr-keccak at full height, Rate16 n26 | 22 | included | **129.004061** |
-| gkr-keccak at full height, Rate4 n26 | 22 | included | 129.038653 |
+| gkr-keccak at full height, Rate4 n26 | 22 | included | 129.034562 |
 
 The sum is linear in the children. A set of profiles is therefore admitted in
 every combination if four equal children of each profile are. The worst of all
@@ -471,14 +471,14 @@ These batches are refused:
 |---|---|---:|
 | SP1 v2, leanPCS Rate4 | 16 | 128.958898 |
 | gkr-keccak at full height, Rate16 n25 | 16 | 128.941360 |
-| gkr-keccak at full height, Rate4 n25 | 16 | 128.974464 |
+| gkr-keccak at full height, Rate4 n25 | 16 | 128.970551 |
 | gkr-keccak at full height, Rate16 n26 | 16 | 128.846095 |
 | gkr-keccak at full height, Rate16 n26 | 22, 22, 20, 20, 20 | 128.998505 |
 | gkr-keccak at full height, Rate16 n26, below `BRIDGE_N22` | 22 | 128.836632 |
-| leanPCS Rate16 with its client | 16 | 128.743742 |
-| leanPCS Rate16 with its client | 18 | 128.801122 |
-| leanPCS Rate4 with its client | 16 | 128.746827 |
-| leanPCS Rate4 with its client | 22 | 128.893735 |
+| leanPCS Rate16 with its client | 16 | 128.754679 |
+| leanPCS Rate16 with its client | 18 | 128.812504 |
+| leanPCS Rate4 with its client | 16 | 128.743485 |
+| leanPCS Rate4 with its client | 22 | 128.890035 |
 
 No admitted profile allows a `BRIDGE_N22` bridge below all four children. For
 leanPCS the client error alone is too large, whatever the first proof is.
@@ -562,8 +562,11 @@ The test for exact pins checks the lower-layer numerical inputs.
 `fixedCost / |F|` to the error of the game. Here `fixedCost = 11,796,795` is the summed degree
 budget of the 83 root events that `composed` takes as hypotheses: 72 of degree four and nine of
 degree three for GKR, and two of degree 5,898,240 for LogUp. This number agrees with the calculator.
-The one-tree core is `verify_one_tree` in [proof.rs](../core/rvm/src/proof.rs), and its prover
-starts with `fixed::prefix` in [fixed/build.rs](../core/rvm/src/fixed/build.rs). Both differ from
+The deployed n19 core is proved from `fixed::prefix` in
+[fixed/build.rs](../core/rvm/src/fixed/build.rs) and checked in
+[`core/l1-verifier`](../core/l1-verifier/src/lib.rs), with BEEP as its opening. The generic
+`verify_one_tree` in [proof.rs](../core/rvm/src/proof.rs) has the same GKR and zerocheck order, with
+WHIR as its opening. Both differ from
 [the model](../tarn/l1-verifier/soundness/BeepRvm/Protocol.lean) in these points, and no theorem
 relates them:
 

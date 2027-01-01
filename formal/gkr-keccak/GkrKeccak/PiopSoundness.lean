@@ -1,4 +1,5 @@
 import GkrKeccak.Char2Field
+import GkrKeccak.Layout
 
 /-!
 Finite counting interface for the wrapper reduction in BeepVmlessSoundness.
@@ -186,10 +187,10 @@ private def circuitCharges (b extra : Nat) :=
 def blueprint_piop_degree (log_batch : Nat) := (circuitCharges log_batch 0).sum
 
 /-- Reassign the two additive roots in gamma and eta from paired_opening
-to the algebraic charge. The line exception 2^depth stays in WHIR. -/
+to the algebraic charge. The line exception 2^depth stays in WHIR.
+The degrees of the address and incidence sumchecks are those of the entry layout. -/
 def indexed_piop_degree (log_batch index_n : Nat) :=
-  let inc := if log_batch > 12 then 12 else 11
-  let addr := if log_batch > 12 then 9 else 8
+  let (addr, inc) := Layout.degrees (Layout.layout log_batch)
   (circuitCharges log_batch 12 ++
     [1, log_batch, 79-1, 1, -- public pin scale, zero slot, endpoints, literal
      inc * index_n, 23-1, addr * index_n, -- incidence, factors, address

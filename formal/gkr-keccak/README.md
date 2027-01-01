@@ -77,6 +77,10 @@ and for the witness-free `idealSim`.
   and explicit bijections. A permutation of any complete, duplicate-free
   list of draws preserves the exact count of every Boolean event, including
   each decidable transcript equality.
+  `GF2` and `GF8`, which is GF(2)[x] / (x³ + x + 1), are instances of the
+  field class and of the basis (`char2_ext3_nonvacuous`, `GF8.extension`), so
+  these hypotheses are not contradictory. They are not the field of the
+  protocol, GF(2^192), for which no instance is proved.
 - `SumcheckZk` proves the Boolean suffix sums of the mask recurrence,
   pointwise polynomial coupling, the running claims for any round count
   and the masked chi identity. Each free coefficient is translated by
@@ -147,12 +151,14 @@ history. The union bound adds the individual degrees without assuming
 independent events.
 
 The kernel checks all 33 supported depths, 11 batch logs and 121 indexed
-shapes. `python3 -m pytest -q soundcalc/tests` compares the same grid
-against Python and checks the four materialized N25 wrapper and opening
-ceilings. The indexed algebraic charge includes two roots from the paired
-opening (one each from gamma and eta). The opening allowance excludes
-those two roots and retains the line exception. Each external fraction
-is rounded **up** to an integer multiple of 2^-192.
+shapes. The degrees of the address and incidence sumchecks are those
+that `Layout.degrees` computes from the layout of an entry.
+`python3 -m pytest -q soundcalc/tests` compares the same grid against
+Python and checks the four materialized N25 wrapper and opening ceilings. The
+indexed algebraic charge includes two roots from the paired opening (one
+each from gamma and eta). The opening allowance excludes those two roots
+and retains the line exception. Each external fraction is rounded **up**
+to an integer multiple of 2^-192.
 
 `root_events_l1_bound` composes these counts at 129 bits using the additive
 interface of `BeepVmlessSoundness`. It assumes the reduction of verifier

@@ -26,8 +26,8 @@ def test_rust_tables_match_model():
 def test_openings(n, b):
     terms = pcs.opening_terms(n, b)
     assert all(isinstance(v, Fraction) and v > 0 for v in terms.values())
-    # Square for the exact half-bit threshold.
-    assert sum(terms.values())**2 <= Fraction(1, 1 << (269 if b == 4 else 270))
+    # Tenth power for the exact thresholds of 134.4 and 134.9 bits.
+    assert sum(terms.values())**10 <= Fraction(1, 1 << (1344 if b == 4 else 1349))
     assert "OOD 0" not in terms
     levels = pcs.geometry(n, b)
     # Closed form of derive_config_with for the leanPCS shape. The first
@@ -45,6 +45,28 @@ def test_openings(n, b):
     assert terms["fold 0.0"] == Fraction(block+2, pcs.E)
     assert 1 <= levels[-1][0]-levels[-1][1] <= 5
     assert max(pcs.TABLES[b, n][1]) <= 16
+
+
+def test_internal_multiplicities():
+    """BCHKS25 is used with m >= 3 in every internal level, and never with its relaxation."""
+    assert pcs.MIN_M == 3
+    assert {(b, n) for b in (pcs.RATE16, pcs.RATE4) for n in range(16, 33)} < set(pcs.TABLES)
+    for (b, n), (_, _, ms) in pcs.TABLES.items():
+        assert len(ms) >= 2 and ms[0] == 0, (b, n)
+        assert all(type(m) is int and m >= 3 for m in ms[1:]), (b, n)
+
+
+@pytest.mark.parametrize("b,n", [(pcs.RATE16, 22), (pcs.RATE4, 27), (pcs.SHAKE, 28)])
+def test_small_multiplicities_are_refused(monkeypatch, b, n):
+    queries, work, ms = pcs.TABLES[b, n]
+    for level in range(1, len(ms)):
+        for small in (0, 1, 2):
+            changed = ms[:level] + [small] + ms[level+1:]
+            monkeypatch.setitem(pcs.TABLES, (b, n), (queries, work, changed))
+            with pytest.raises(ValueError, match=f"internal level {level} .* at least 3"):
+                pcs.opening_terms(n, b)
+        monkeypatch.setitem(pcs.TABLES, (b, n), (queries, work, ms[:level] + [3] + ms[level+1:]))
+        pcs.opening_terms(n, b)
 
 
 @pytest.mark.parametrize("b,wrapper,e2e", [(4, 12910, 12902), (2, 12908, 12900)])

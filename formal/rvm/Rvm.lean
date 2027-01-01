@@ -349,6 +349,7 @@ import Rvm.Verifier
 #print axioms Rvm.Soundcalc.strict_radius_required
 #print axioms Rvm.Soundcalc.invalid_schedules_refused
 #print axioms Rvm.Soundcalc.invalid_first_proofs_and_openings_refused
+#print axioms Rvm.Soundcalc.multiplicity_two_refused
 #print axioms Rvm.Soundcalc.largest_client_is_not_worst
 #print axioms Rvm.Soundcalc.weaker_work_refused
 
