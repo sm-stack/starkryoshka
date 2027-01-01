@@ -6,6 +6,8 @@ The checks follow `external`, `external_transposed` and the methods `round`, `ca
 and `second` of `Chips` in `core/rvm/src/air.rs`. Their theorems give the functions with
 these names in `Rvm.Poseidon2`. The partial rounds advance by three at a time, and
 `check_steps` is an induction over these steps. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Poseidon2
@@ -15,7 +17,7 @@ open Lean.Grind (Semiring)
 def Lanes (a : Assignment) (c : Nat → Nat) (s : State) : Prop := ∀ i < 16, a (c i) = get s i
 
 /-- Lane `i` of a list of cells. -/
-abbrev lane (cs : List Nat) (i : Nat) : Nat := cs.getD i 0
+abbrev lane (cs : List Nat) (i : Nat) : Nat := nth 0 cs i
 
 /-! ## The external layer -/
 
@@ -64,9 +66,19 @@ def checkLanes (alphas weights : List Nat) (state out key : Nat → Nat) :
     let rest ← force (i + 1) (checkLanes alphas weights state out key n)
     pure ((lane alphas i, out i) :: (lane weights i, z) :: rest)
 
-/-- `full_key` as a numeral. -/
-def fullKeyAt (r i : Nat) : Nat :=
-  Compiled.Poseidon2.keys.getD (if r < 4 then 16 * r + i else 86 + 16 * (r - 4) + i) 0
+/-- `full_key` as a numeral. All keys of a round share the list that starts with them. -/
+def fullKeyAt (r : Nat) : Nat → Nat := nth 0 (Compiled.Poseidon2.keys.drop
+  (select (Nat.blt r 4) (Nat.mul 16 r) (Nat.add 86 (Nat.mul 16 (Nat.sub r 4)))))
+
+private theorem fullKeyAt_eq (r i : Nat) : fullKeyAt r i =
+    Compiled.Poseidon2.keys.getD (if r < 4 then 16 * r + i else 86 + 16 * (r - 4) + i) 0 := by
+  rw [fullKeyAt, nth_drop, select_eq]
+  by_cases first : r < 4
+  · rw [show Nat.blt r 4 = true from Nat.ble_eq_true_of_le first, ite_eq_left first]
+    rfl
+  · rw [show Nat.blt r 4 = false from Bool.eq_false_iff.2 fun c => first (Nat.le_of_ble_eq_true c),
+      ite_eq_right first]
+    rfl
 
 /-- `Chips::round`. -/
 def checkRound (alphas weights : List Nat) (r : Nat) (state out : Nat → Nat) : Replay Nat := do
@@ -92,7 +104,8 @@ def checkFirst (alphas weights : List Nat) (c : AirCells) : Replay Nat := do
 /-! ## Partial rounds -/
 
 /-- `DIAG_16[i]^e`. -/
-def diagAt (e i : Nat) : Nat := Compiled.Poseidon2.diag.getD i 0 ^ e % 18446744069414584321
+def diagAt (e i : Nat) : Nat :=
+  Nat.mod (Nat.pow (nth 0 Compiled.Poseidon2.diag i) e) 18446744069414584321
 
 /-- `x d + …` for the lanes from `i` on and the powers `e` of their constants. -/
 def diagTerms (e : Nat) : List Nat → Nat → List (Nat × Nat)
@@ -123,7 +136,7 @@ def checkOthers (e : Nat) (known : Nat → List (Nat × Nat)) (sum : Nat) :
     pure (y :: ys)
 
 /-- `partial_key` as a numeral. -/
-def partialKeyAt (j : Nat) : Nat := Compiled.Poseidon2.keys.getD (64 + j) 0
+def partialKeyAt : Nat → Nat := nth 0 (Compiled.Poseidon2.keys.drop 64)
 
 /-- Three rounds from round `j` on. The result is the list of products and the next state, its
 first lane apart. -/
@@ -149,7 +162,7 @@ def checkSteps (less d : Nat) (alphas : List Nat) (y : Nat → Nat) :
 /-- `Chips::second`. -/
 def checkSecond (alphas weights : List Nat) (c : AirCells) : Replay Nat := do
   let less ← checkConst p l 18446744069414584320
-  let d ← checkConst p l (Compiled.Poseidon2.diag.getD 0 0)
+  let d ← checkConst p l (nth 0 Compiled.Poseidon2.diag 0)
   let y := fun j => c.main (20 + j)
   let s ← checkSteps p l less d alphas y 7 0 (c.main 0) (cells (fun i => c.main (i + 1)) 15)
   let r ← checkInner p l less d (lane alphas 21) (y 21) (partialKeyAt 21) 0 s.2.1 s.2.2 []
@@ -278,7 +291,7 @@ theorem checkRound_sound (h : p.Realizes l words a) {alphas weights : List Nat} 
   unfold Denotes at o
   rw [o, e, realizes_zero h, Semiring.add_zero, round]
   refine sumTo_congr fun i hi => ?_
-  rw [Nat.zero_add, powers.all i (by omega), weighted i hi, hs i hi, ht i hi]
+  rw [Nat.zero_add, powers.all i (by omega), weighted i hi, hs i hi, ht i hi, fullKeyAt_eq]
   rfl
 
 theorem columns_lanes {f : Nat → Nat} {m : Nat → Ef} (main : ∀ i, a (f i) = m i) (start : Nat) :
@@ -342,7 +355,9 @@ theorem checkThirdRounds_sound (h : p.Realizes l words a) {alphas weights : List
 
 /-! ### Partial rounds -/
 
-private theorem diag_value (e i : Nat) : value (diagAt e i) = diag i ^ e := value_power _ e
+private theorem diag_value (e i : Nat) : value (diagAt e i) = diag i ^ e := by
+  rw [diagAt, nth_eq]
+  exact value_power _ e
 
 private theorem diag_sums : value (diagSum 0) = diagPowers 0 ∧ value (diagSum 1) = diagPowers 1 := by
   decide +kernel
@@ -391,7 +406,7 @@ private theorem check_inner (h : p.Realizes l words a) {less d c y first t j : N
   refine (checkLinear_sound h _ _).bind fun sum e₃ => ?_
   refine (checkFma_sound h _ _ _).bind fun lead e₄ => .pure ⟨?_, ?_, ?_⟩
   · unfold Denotes at e₁ e₂
-    have key : value (partialKeyAt j) = partialKey j := rfl
+    have key : value (partialKeyAt j) = partialKey j := congrArg value (nth_drop 0 _ 64 j)
     simp only [pairSum, e₁, e₂, hless, hc, hy, hx, key, term, Semiring.add_zero]
   · unfold Denotes at e₃
     rw [e₃, term_sum_append, split.sum, hy, Semiring.add_comm]
@@ -442,6 +457,11 @@ private theorem sums_eq (s : State) (ys : Nat → Ef) :
     sums s ys 2 = ys 2 + (Poseidon2.rest s 2 + diagPowers 1 * sums s ys 0 +
       diagPowers 0 * sums s ys 1) := ⟨rfl, rfl, rfl⟩
 
+private theorem lead_zero (s : State) (ys : Nat → Ef) : lead s ys 0 = s 0 := ite_eq_left rfl
+
+private theorem lead_succ (s : State) (ys : Nat → Ef) (t : Nat) :
+    lead s ys (t + 1) = diag 0 * ys t + sums s ys t := ite_eq_right (Nat.succ_ne_zero t)
+
 private theorem check_three (h : p.Realizes l words a) {less d first j : Nat} {alphas rest : List Nat}
     {y : Nat → Nat} {s : State} {alpha : Ef} {ys : Nat → Ef} (hless : a less = -1)
     (hd : a d = diag 0) (powers : ∀ i < 3, a (lane alphas (j + i)) = alpha ^ (j + i))
@@ -466,10 +486,9 @@ private theorem check_three (h : p.Realizes l words a) {less d first j : Nat} {a
   have s₂ : a r₂.2.1 = sums s (fun i => ys (j + i)) 2 := by
     rw [s₂, termSum, termSum, termSum, Semiring.add_zero, c₀, c₁, s₀, s₁, t₂, Semiring.add_assoc]
   refine (check_others h 3 _ _ rest 1).bind fun out ⟨size, all⟩ => .pure ⟨?_, ?_, ?_, ?_⟩
-  · rw [pair_sum_append, pair_sum_append, p₀, p₁, p₂, s₀, s₁, ← Semiring.add_assoc]
-    rfl
-  · rw [l₂, s₂]
-    rfl
+  · rw [pair_sum_append, pair_sum_append, p₀, p₁, p₂, s₀, s₁, ← Semiring.add_assoc,
+      lead_zero, lead_succ, lead_succ, Nat.add_zero]
+  · rw [l₂, s₂, after, ite_eq_left rfl, lead_succ]
   · rw [size, split.size]
   · intro i hi
     rw [split.size] at all
@@ -483,6 +502,12 @@ private def stepTerm (alpha : Ef) (s : State) (ys : Nat → Ef) (n : Nat) : Ef :
     term alpha ys (3 * n + 1) (lead (steps s ys n) (fun i => ys (3 * n + i)) 1) +
     term alpha ys (3 * n + 2) (lead (steps s ys n) (fun i => ys (3 * n + i)) 2)
 
+private theorem sum_front (f : Nat → Ef) (k n : Nat) : sumTo (fun i => f (k + i)) (n + 1) =
+    f k + sumTo (fun i => f (k + 1 + i)) n := by
+  rw [sumTo_front]
+  refine congrArg (f k + ·) (sumTo_congr fun i _ => ?_)
+  rw [show k + 1 + i = k + (i + 1) by omega]
+
 private theorem check_steps (h : p.Realizes l words a) {less d : Nat} {alphas : List Nat}
     {y : Nat → Nat} {s : State} {alpha : Ef} {ys : Nat → Ef} (hless : a less = -1)
     (hd : a d = diag 0) (powers : ∀ i < 22, a (lane alphas i) = alpha ^ i)
@@ -495,11 +520,11 @@ private theorem check_steps (h : p.Realizes l words a) {less d : Nat} {alphas : 
     simp only [checkSteps, force_eq]
     refine (check_three h hless hd (fun i hi => powers _ (by omega)) hy split).bind
       fun r ⟨e, next⟩ => ?_
+    have next : Split a r.2.1 r.2.2 (steps s ys (k + 1)) := next
     refine (check_steps h hless hd powers hy n (k + 1) _ _ (by omega) next).bind
       fun t ⟨f, last⟩ => .pure ⟨?_, ?_⟩
-    · rw [pair_sum_append, e, f, sumTo_front]
-      refine congrArg _ (sumTo_congr fun i _ => ?_)
-      rw [show k + 1 + i = k + (i + 1) by omega]
+    · rw [pair_sum_append, show _ = stepTerm alpha s ys k from e, f]
+      exact (sum_front (stepTerm alpha s ys) k n).symm
     · rwa [show k + 1 + n = k + (n + 1) by omega] at last
 
 private theorem partial_terms (alpha : Ef) (s : State) (ys : Nat → Ef) :

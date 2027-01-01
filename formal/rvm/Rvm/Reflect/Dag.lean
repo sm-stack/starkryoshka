@@ -10,32 +10,14 @@ for any values of the inputs there is an assignment that satisfies all rows
 
 The circuits are certificates of the exporter. `orderedCheck` is all that the kernel has to check
 about one. This module is constructive. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 /-- One numeral from numerals with 24 cells each. -/
 def packCells : List Nat → Nat
   | [] => 0
   | w :: ws => Nat.add w (Nat.shiftLeft (packCells ws) 384)
-
-/-- One item of evidence: its kind in the lowest two bits, and above them one more than its index. -/
-private def unpackItem (code : Nat) : Evidence :=
-  force (Nat.sub (Nat.div code 4) 1) fun k =>
-    match Nat.mod code 4 with
-    | 0 => .constant k
-    | 1 => .gate k
-    | 2 => .dot k
-    | _ => .sbox k
-
-/-- At most `n` items with 16 bits each, from the lowest one up, and then the others. -/
-private def unpackWord : Nat → Nat → List Evidence → List Evidence
-  | 0, _, rest => rest
-  | n + 1, w, rest => bif Nat.beq w 0 then rest else
-    unpackItem (Nat.mod w 65536) :: force (Nat.shiftRight w 16) fun w => unpackWord n w rest
-
-/-- Evidence from numerals with 24 items each. Lean reads a numeral much faster than 24 terms. -/
-def unpackEvidence : List Nat → List Evidence
-  | [] => []
-  | w :: ws => unpackWord 24 w (unpackEvidence ws)
 
 /-- The rows for one list of operations. -/
 structure DagCircuit where
@@ -45,8 +27,8 @@ structure DagCircuit where
   gates : Nat
   constants : Nat
   /-- The rows, packed as in a program. -/
-  chunks : Table Packed
-  /-- The cell of each operation, with 16 bits. The kernel reads an entry of a numeral much faster
+  chunks : Table
+  /-- The cell of each operation, with 16 bits. The kernel reads an entry of a numeral faster
   than one of a table. -/
   outputs : Nat
   /-- The rows that the operations use, in the order of the first use. Later uses may follow. -/
@@ -81,7 +63,7 @@ private def fill : List Evidence → Nat → Nat → Nat → Assignment → Assi
   | .constant _ :: ev, g, d, s, a | .digit _ :: ev, g, d, s, a => fill ev g d s a
 
 /-- The cell has a value before the cell `top` gets one. -/
-private def known (top cell : Nat) : Bool := Nat.blt cell top || Nat.ble INPUT_CELLS cell
+private def known (top cell : Nat) : Bool := orElse (Nat.blt cell top) (Nat.ble 16384 cell)
 
 /-- Rows that no evidence names are empty. -/
 private def restCheck (g d s : Nat) : Bool :=
@@ -128,7 +110,8 @@ private theorem beq_iff {m n : Nat} : Nat.beq m n = true ↔ m = n :=
   ⟨Nat.eq_of_beq_eq_true, fun h => h ▸ Nat.beq_refl m⟩
 
 private theorem known_iff {top cell : Nat} : known top cell = true ↔ cell < top ∨ INPUT_CELLS ≤ cell := by
-  rw [known, Bool.or_eq_true, blt_iff, Nat.ble_eq]
+  rw [known, orElse_eq, Bool.or_eq_true, blt_iff, Nat.ble_eq]
+  rfl
 
 /-- What `fill` leaves: it changes no cell that has a value, and all rows from the given ones on
 hold. -/
@@ -367,15 +350,18 @@ theorem realizes {c : DagCircuit} (h : c.orderedCheck = true) (x : Nat → Ef) :
   · obtain ⟨k, hk, rfl⟩ := dot_row hd
     have hi : i < c.dots := hi
     have := filled.dots (2 * i + k) (Nat.zero_le _) (show _ < 2 * c.dots by omega)
-    rwa [dotAt, show (2 * i + k) / 2 = i by omega, show (2 * i + k) % 2 = k by omega] at this
+    rwa [dotAt, show Nat.div (2 * i + k) 2 = i from (by omega : (2 * i + k) / 2 = i),
+      show Nat.mod (2 * i + k) 2 = k from (by omega : (2 * i + k) % 2 = k)] at this
   · obtain ⟨k, hk, rfl⟩ := sbox_row hs
     have hi : i < c.sboxes := hi
     have := filled.sboxes (4 * i + k) (Nat.zero_le _) (show _ < 4 * c.sboxes by omega)
-    rwa [sboxAt, show (4 * i + k) / 4 = i by omega, show (4 * i + k) % 4 = k by omega] at this
+    rwa [sboxAt, show Nat.div (4 * i + k) 4 = i from (by omega : (4 * i + k) / 4 = i),
+      show Nat.mod (4 * i + k) 4 = k from (by omega : (4 * i + k) % 4 = k)] at this
   · obtain ⟨k, hk, rfl⟩ := gate_row hg
     have hi : i < c.gates := hi
     have := filled.gates (4 * i + k) (Nat.zero_le _) (show _ < 4 * c.gates by omega)
-    rwa [gateAt, show (4 * i + k) / 4 = i by omega, show (4 * i + k) % 4 = k by omega] at this
+    rwa [gateAt, show Nat.div (4 * i + k) 4 = i from (by omega : (4 * i + k) / 4 = i),
+      show Nat.mod (4 * i + k) 4 = k from (by omega : (4 * i + k) % 4 = k)] at this
   · have le : INPUT_CELLS ≤ INPUT_CELLS + i := Nat.le_add_right _ _
     have big : 16 < INPUT_CELLS := by decide
     have : c.start ≤ INPUT_CELLS := top

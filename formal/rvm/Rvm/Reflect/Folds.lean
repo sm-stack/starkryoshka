@@ -1,6 +1,8 @@
 import Rvm.Reflect.Chips
 
 /-! Replaying `Chips::folds` and `coset_fold` of `core/rvm/src/air.rs`. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Chips
@@ -39,21 +41,21 @@ def checkSquare (less y x : Nat) : Replay Nat := do
 def checkFoldFirst (less : Nat) (c : AirCells) (ports : List Nat) : Replay (Nat × List Nat) := do
   let base := c.sel Sel.BASE
   let ext := c.sel Sel.EXT
-  let batch ← checkMul p l base (ports.getD 12 0)
-  let leaf ← checkList (fun i => checkDot p l [(ext, ports.getD i 0), (base, c.main i),
+  let batch ← checkMul p l base (nth 0 ports 12)
+  let leaf ← checkList (fun i => checkDot p l [(ext, nth 0 ports i), (base, c.main i),
     (batch, c.main (18 + i))] 0) 16 0
   let middle ← checkList (fun i => checkTriple p l c.main (48 + 3 * i)) 4 0
   let coins ← checkList (fun i => checkTriple p l c.next (3 * (1 + i))) 4 0
   let out ← checkTriple p l c.next 15
   let leaves ← checkSum p l [base, ext]
-  let first ← checkList (fun g => checkFold4 p l (fun j => leaf.getD (g + 4 * j) 0) (c.next 0)
-    (c.next 1) (coins.getD 0 0) (coins.getD 1 0) (twiddleAt g) (twiddleAt (g + 4))
+  let first ← checkList (fun g => checkFold4 p l (fun j => nth 0 leaf (g + 4 * j)) (c.next 0)
+    (c.next 1) (nth 0 coins 0) (nth 0 coins 1) (twiddleAt g) (twiddleAt (g + 4))
     (twiddleAt (2 * g))) 4 0
-  let last ← checkFold4 p l (fun j => middle.getD j 0) (c.next 2) (c.next 18) (coins.getD 2 0)
-    (coins.getD 3 0) 1 (twiddleAt 4) 1
+  let last ← checkFold4 p l (fun j => nth 0 middle j) (c.next 2) (c.next 18) (nth 0 coins 2)
+    (nth 0 coins 3) 1 (twiddleAt 4) 1
   let e ← checkList (fun i => do
     let off ← checkMul p l less leaves
-    checkFma p l off (middle.getD i 0) (first.getD i 0)) 4 0
+    checkFma p l off (nth 0 middle i) (nth 0 first i)) 4 0
   let scale ← checkConst p l 17293822565076172801
   let last ← checkFma p l scale last 0
   let last ← checkSub p l last out
@@ -173,8 +175,8 @@ private theorem fold_first (h : p.Realizes l words a) (air : c.Have a s m n) (hp
   refine (checkList_all (a := a) (g := firstValue s m n) 4 fun i hi =>
     (checkMul_sound h _ _).bind fun off e => (checkFma_sound h _ _ _).mono fun o e' => ?_).bind
       fun e ⟨size, e₉⟩ => ?_
-  · have mid : a (middle.getD i 0) = _ := e₃ i hi
-    have fst : a (first.getD i 0) = _ := e₇ i hi
+  · have mid : a (nth 0 middle i) = _ := e₃ i hi
+    have fst : a (nth 0 first i) = _ := e₇ i hi
     unfold Denotes at e e'
     rw [e', e, hl, e₆, mid, fst, firstValue, ite_eq_left hi]
     grobner
@@ -184,11 +186,11 @@ private theorem fold_first (h : p.Realizes l words a) (air : c.Have a s m n) (hp
   refine (checkMul_sound h _ _).bind fun o e₁₃ => .pure ⟨e₆, by
     rw [List.length_append, size]; rfl, fun i hi => ?_⟩
   by_cases low : i < 4
-  · rw [at', List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [size]; exact low),
-      ← List.getD_eq_getElem?_getD]
+  · rw [at', nth_eq_get, List.getElem?_append_left (by rw [size]; exact low),
+      ← nth_eq_get]
     exact e₉ i low
   · obtain rfl : i = 4 := by omega
-    rw [at', List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [size]; exact Nat.le_refl 4),
+    rw [at', nth_eq_get, List.getElem?_append_right (by rw [size]; exact Nat.le_refl 4),
       size]
     show a o = _
     have e₈ : a last = foldLast (fun g => triple m (48 + 3 * g)) (inverseAt n)

@@ -196,6 +196,43 @@ def roots (i : Nat) : Q := invRoot (c.logInvRates i)
 /-- The union bound of `profiles.analyze` without its terms `piop`. -/
 def whirUnion : Q := c.whirUnionAt c.roots
 
+/-! ### Another multiplicity
+
+Only the multiplicity changes in the comparisons of several ones. Here it is an argument of its own,
+so the kernel evaluates the rates, the dimensions and the roots of a schedule once for all of them. -/
+
+/-- `errorAt` with the roots of `ExplicitBounds`, for the multiplicity `m`. -/
+private def errorWith (m : Nat) : Event → Q
+  | .batching => errorPowers m (c.logInvRates 0) (c.dimension 0) c.fieldSize c.batchSize
+      (c.roots 0) * Q.pow2 c.batchWork
+  | .shift i => (miss m (c.logInvRates i) (c.roots i) ^ c.queryCount i +
+      listSize m (c.roots (i + 1)) * Q.over (c.queryCount i + 1) c.fieldSize) * Q.pow2 (c.work i)
+  | .fold i s => (listSize m (c.roots i) * Q.over c.constraintDegree c.fieldSize +
+      errorPowers m (c.logInvRates i) (c.dimension i / 2 ^ (s + 1)) c.fieldSize 2 (c.roots i)) *
+        Q.pow2 (c.coinWork i s)
+  | .fin => miss m (c.logInvRates (c.rounds - 1)) (c.roots (c.rounds - 1)) ^
+      c.queryCount (c.rounds - 1) * Q.pow2 (c.work (c.rounds - 1))
+
+/-- `conservativeOod` for the multiplicity `m`. -/
+private def oodWith (m i : Nat) : Q :=
+  exactListSizeSq m (c.logInvRates (i + 1)) * ⟨1, 2, by decide⟩ *
+    Q.over (c.dimension (i + 1))
+      (c.fieldSize - c.dimension (i + 1) - 2 ^ c.logDomainSizes (i + 1)) ^ c.samples i *
+    Q.pow2 (c.sampleWork i)
+
+/-- `whirUnion` for the multiplicity `m`. -/
+def whirUnionWith (m : Nat) : Q :=
+  Q.sum (c.events.map (c.errorWith m) ++ (List.range (c.rounds - 1)).map (c.oodWith m))
+
+/-- It is the union of the schedule with this multiplicity. -/
+theorem whirUnion_with (m : Nat) : { c with johnsonM := m }.whirUnion = c.whirUnionWith m := by
+  have errors : errorAt { c with johnsonM := m } (roots { c with johnsonM := m }) = c.errorWith m :=
+    funext fun e => by cases e <;> rfl
+  show Q.sum (c.events.map (errorAt { c with johnsonM := m } (roots { c with johnsonM := m })) ++
+    (List.range (c.rounds - 1)).map (conservativeOod { c with johnsonM := m })) = _
+  rw [errors]
+  rfl
+
 /-! ## Outward rounding -/
 
 variable {c}

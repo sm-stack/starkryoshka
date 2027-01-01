@@ -127,7 +127,12 @@ theorem dual_johnson_m_optimal :
       dualN25Work18.config.whirUnion < (dualN25Work18.withM (m + 1)).config.whirUnion) ∧
     ∀ m < 32, m + 1 ≠ 10 →
       dualN26Work22.config.whirUnion < (dualN26Work22.withM (m + 1)).config.whirUnion := by
-  decide +kernel
+  have first : ∀ m < 32, m + 1 ≠ 8 → dualN25Work18.config.whirUnionWith 8 <
+      dualN25Work18.config.whirUnionWith (m + 1) := by decide +kernel
+  have second : ∀ m < 32, m + 1 ≠ 10 → dualN26Work22.config.whirUnionWith 10 <
+      dualN26Work22.config.whirUnionWith (m + 1) := by decide +kernel
+  simp only [← WhirConfig.whirUnion_with] at first second
+  exact ⟨first, second⟩
 
 /-! ## Clients of gkr-keccak
 

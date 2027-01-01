@@ -265,7 +265,7 @@ private theorem holds_runs {T : Tape} {n : Nat} (filled : T.Filled n) :
       have ⟨state, ready⟩ := now.ready.block (cells := fun _ => 0) holds.1
       rw [Sponge.draw_high (now.drawn ▸ more), state, ← filled b (by omega) 0 (by decide)]
       exact ⟨holds.2.1, holds_runs filled ⟨fun i hi => state ▸ ready i hi, rfl,
-        fun _ => ⟨Nat.succ_pos b, rfl⟩⟩ holds.2.2 le ok⟩
+        fun _ => ⟨Nat.succ_pos b, by rw [Nat.succ_sub_one]⟩⟩ holds.2.2 le ok⟩
 
 /-- A tape that holds a transcript gives a run of the sponge with the same messages and
 challenges, if the filters accept the challenges. So no draw is repeated. -/

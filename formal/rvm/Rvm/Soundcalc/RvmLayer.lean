@@ -84,6 +84,17 @@ def logupError (rowLog : Nat) : Q :=
 def rvmLayerError (s : RvmLayerSpec) : Q :=
   (rvmPcsError s + zerocheckError s.rowLog + logupError s.rowLog) * inflation s.maxWork
 
+/-- `rvmLayerError` for the multiplicity `m`. The kernel evaluates what does not depend on `m` once
+for several of them. -/
+def rvmLayerWith (s : RvmLayerSpec) (m : Nat) : Q :=
+  (s.config.whirUnionWith m + terminalError s + zerocheckError s.rowLog + logupError s.rowLog) *
+    inflation s.maxWork
+
+theorem rvmLayerError_with (s : RvmLayerSpec) (m : Nat) :
+    rvmLayerError (s.withM m) = rvmLayerWith s m := by
+  rw [rvmLayerWith, ← WhirConfig.whirUnion_with]
+  rfl
+
 /-- `aggregate_layer`, without the imported error of the commitment in
 `Soundness.aggregateLayerError`. -/
 def aggregateLayerFromSpec (s : RvmLayerSpec) (l : Layout) : Q :=
@@ -212,7 +223,12 @@ theorem agg_johnson_m_optimal :
       rvmLayerError aggBridgeN22Spec < rvmLayerError (aggBridgeN22Spec.withM (m + 1))) ∧
     ∀ m < 32, m + 1 ≠ 4 →
       rvmLayerError aggShrinkN20Spec < rvmLayerError (aggShrinkN20Spec.withM (m + 1)) := by
-  decide +kernel
+  have first : ∀ m < 32, m + 1 ≠ 11 →
+      rvmLayerWith aggBridgeN22Spec 11 < rvmLayerWith aggBridgeN22Spec (m + 1) := by decide +kernel
+  have second : ∀ m < 32, m + 1 ≠ 4 →
+      rvmLayerWith aggShrinkN20Spec 4 < rvmLayerWith aggShrinkN20Spec (m + 1) := by decide +kernel
+  simp only [← rvmLayerError_with] at first second
+  exact ⟨first, second⟩
 
 /-- A child costs 201 transcript blocks and 1434 permutations for its paths. The machines of both
 aggregates have the blocks of their children and one more, a restart at the start of each child

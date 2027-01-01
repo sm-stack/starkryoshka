@@ -48,7 +48,7 @@ no more than these do. Read them where a claim names them:
 | `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 | `FullProgram`, `ProgramTrace` | `FullProgram`, `FullProgram.chunkAt`, `Packed.chunk` and `Trace.AbsorbsFull` |
-| `Reflect/Table` | `Table`, `Table.get`, `Table.entry` and `force`, by which a program is read at a position |
+| `Reflect/Table` | `Table`, `Table.get` with `bits`, `cut` and `split`, and `force`, by which a program is read at a position |
 | `Transcript` | `transcriptInput`, `challenge` |
 | `Frobenius` | `pow2`, `BaseCheck` |
 | `Schedule` | `WhirSchedule` with its functions, `WellFormed` |
@@ -329,7 +329,9 @@ Lean commands.
     trace with the program digest of either key commits to the statements in the cells of
     its children.
 - `FullProgram` and `ProgramTrace`: all rows of a program at once. A `FullProgram` has every
-  chunk that a program digest hashes, in a `Table` that the kernel reads by position. Its
+  chunk that a program digest hashes, in a `Table` that the kernel reads by position. The
+  exporter writes up to 64 chunks as one numeral with 64 bits for each word. `Table.entry_eq` says
+  that `Table.entry` takes each chunk out of a numeral that is packed like this (`Table.pack`). The
   field `program` is metadata: no check and no theorem connects it to the chunks.
   - `canonical_check_sound`: one Boolean check of the chunks gives `FullProgram.Canonical`.
     All words and control entries are in range, the folds and digit rows decode, and the
@@ -617,10 +619,12 @@ For an accepted trace it is `quaternaryLeaf8`.
   Rust test and not in Lean. Lean proves what the exported programs enforce.
 - **What surrounds the relation of `air.rs`.** `rust_air_symbolic_equiv` is about the recorded lists.
   - That they are what the crate runs, and that `AirOp.value` is what `Native` computes for each of
-    the four operations, is checked or read off in Rust. Other layouts have no recorded run, and
-    neither has `evaluate_one_tree`, the evaluation for machines without pair columns
-    (`verify_one_tree` in `proof.rs`). The fixed n19 core has another layout and uses this
-    function, so the theorem does not cover it.
+    the four operations, is checked or read off in Rust. Other layouts have no recorded run.
+    Neither have the two constraints for machines without pair columns, so the theorem covers
+    neither of them. One is `evaluate_one_tree`, for the generic one-tree machine
+    (`verify_one_tree` in `proof.rs`). The other is that of the deployed fixed n19 core,
+    `evaluate_with` and `evaluate_bound` in `fixed.rs`, which call `block_constraints` of `air.rs`
+    and add wiring of their own.
   - For `Relation::new` the theorem is about total arithmetic, where the inverse of zero is zero.
     Rust returns `None` if one of the nine public denominators is zero, and `relation` in `proof.rs`
     then rejects. So the theorem is about the result of Rust whenever all nine are nonzero.
@@ -629,9 +633,11 @@ For an accepted trace it is `quaternaryLeaf8`.
     the public words and the point. This is a part of the models of the two verifiers. The provers
     have two implementations of `Arith` of their own, which only matter for completeness.
     `ProverArith` in `proof/prover_arith.rs` skips a block like `Native`, if the value of its guard
-    is zero. `Graph` in `prover/prover-cuda/src/rows/program.rs` builds a program for all rows and
-    skips a block only if its guard is the constant zero. First proofs have relations of their own
-    (`proof/late.rs`), and nothing here is about them.
+    is zero. The CUDA prover builds one program for each selector mask (`trace` in
+    `prover/prover-cuda/src/rows.rs`, on the recorder `Graph`). A mask has the selectors that are
+    not zero on all rows of a range, and the others become the constant zero. `Graph` skips a block
+    only if its guard is this constant. First proofs have relations of their own (`proof/late.rs`),
+    and nothing here is about them.
   - The guards of `nativeConstraint` are written by hand. `native_skips_only_zero_blocks` compares
     the crate with and without skips, on rows of every kind and on random selectors. The values are
     the same if the four conditions hold. If one fails they can still be the same for particular
@@ -675,8 +681,9 @@ For an accepted trace it is `quaternaryLeaf8`.
   `9 N / |Ef|`, and the summand has `14 N / |Ef|`. That the summand bounds this event is not
   proved.
 - **The one-tree core.** Its lookup argument is a GKR reduction in place of the pair
-  columns, and its constraint is `evaluate_one_tree`. It lies between an aggregate and the L1
-  verifier, and it is not modelled.
+  columns. The constraint of the deployed core is `evaluate_with` in `core/rvm/src/fixed.rs`, and
+  that of the generic one-tree machine is `evaluate_one_tree`. The core lies between an aggregate
+  and the L1 verifier, and neither constraint is modelled.
 - **Shrink programs of other proofs.** The rows of four programs are proved: those of both keys
   and of both `SHRINK_PROGRAM`. An `AGG_*` proof of a single leaf bridge has a shrink program too
   (`AGG_SHRINK_PROGRAM`, and `AGG_SHRINK_N26_PROGRAM` for an N26 first proof). Its chunks are not

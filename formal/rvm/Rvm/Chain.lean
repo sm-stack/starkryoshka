@@ -1034,8 +1034,8 @@ private theorem Accepted.chain_step (h : T.Accepted l restarts program words) {l
         exact congrFun (congrArg permute state) i
     refine ⟨rfl, Nat.succ_pos _, fun c => absurd c (by decide), ?_, fun _ _ => ⟨state', ?_⟩,
       fun c => absurd c (by simp), ?_, ?_, ?_⟩
-    · rw [state']
-      rfl
+    · rw [state', merkleRoot, List.foldl_nil, chainLeaf, ite_eq_right Bool.false_ne_true, quaternaryLeaf,
+        Nat.add_sub_cancel]
     · rw [address, same, position, show leaf + 4 * (n + 1 + 1) = 4 + (leaf + 4 * (n + 1)) by omega,
         Ef.natCast_add 4]
       rfl
@@ -1121,7 +1121,7 @@ private theorem Accepted.chain_step (h : T.Accepted l restarts program words) {l
         | (show _ = T.row (3 * p + 2) 57 ^ 2; grobner)
         | (show _ = T.row (3 * p + 2) 57 ^ 3; grobner)
     refine ⟨⟨child, digests⟩, at'.some, at'.once, ?_, fun c => absurd c (by simp), fun _ => ?_, ?_, ?_, ?_⟩
-    · rw [state, merkleRoot, List.foldl_append]
+    · rw [state, merkleRoot, List.foldl_append, List.foldl_cons, List.foldl_nil, Level.parent]
       show quaternaryNode digests = quaternaryNode fun i =>
         if i = child then merkleRoot (chainLeaf base (fun c => T.memory l (leaf + c)) blocks) path
         else digests i

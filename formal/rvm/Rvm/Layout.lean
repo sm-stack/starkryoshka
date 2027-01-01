@@ -585,8 +585,55 @@ private theorem flag_add {p q : Prop} [Decidable p] [Decidable q] (h : ¬(p ∧ 
   unfold flag
   split <;> split <;> split <;> first | (exfalso; grind) | grobner
 
+/-- The block of a row, by the range of the row. -/
+theorem block_cases (l : Layout) (row : Nat) :
+    (row < l.extStart ∧ l.block row = some (9 + row % 2)) ∨
+    (l.extStart ≤ row ∧ row < l.digitsStart ∧ l.block row = some (11 + row % 2)) ∨
+    (l.digitsStart ≤ row ∧ row < l.equalityStart ∧ l.block row = some 13) ∨
+    (l.equalityStart ≤ row ∧ row < l.dotsStart ∧ l.block row = some 14) ∨
+    (l.dotsStart ≤ row ∧ row < l.sboxesStart ∧ l.block row = some 15) ∨
+    (l.sboxesStart ≤ row ∧ row < l.gatesStart ∧ l.block row = some 16) ∨
+    (l.gatesStart ≤ row ∧ row < l.memoryStart ∧ l.block row = some 17) ∨
+    (l.memoryStart ≤ row ∧ row < l.usedRows ∧ l.block row = some 18) ∨
+    (l.usedRows ≤ row ∧ l.block row = none) := by
+  generalize e : l.block row = b
+  unfold block at e
+  by_cases h₀ : row < l.extStart
+  · rw [ite_eq_left h₀] at e
+    exact .inl ⟨h₀, e.symm⟩
+  rw [ite_eq_right h₀] at e
+  by_cases h₁ : row < l.digitsStart
+  · rw [ite_eq_left h₁] at e
+    exact .inr (.inl ⟨Nat.le_of_not_lt h₀, h₁, e.symm⟩)
+  rw [ite_eq_right h₁] at e
+  by_cases h₂ : row < l.equalityStart
+  · rw [ite_eq_left h₂] at e
+    exact .inr (.inr (.inl ⟨Nat.le_of_not_lt h₁, h₂, e.symm⟩))
+  rw [ite_eq_right h₂] at e
+  by_cases h₃ : row < l.dotsStart
+  · rw [ite_eq_left h₃] at e
+    exact .inr (.inr (.inr (.inl ⟨Nat.le_of_not_lt h₂, h₃, e.symm⟩)))
+  rw [ite_eq_right h₃] at e
+  by_cases h₄ : row < l.sboxesStart
+  · rw [ite_eq_left h₄] at e
+    exact .inr (.inr (.inr (.inr (.inl ⟨Nat.le_of_not_lt h₃, h₄, e.symm⟩))))
+  rw [ite_eq_right h₄] at e
+  by_cases h₅ : row < l.gatesStart
+  · rw [ite_eq_left h₅] at e
+    exact .inr (.inr (.inr (.inr (.inr (.inl ⟨Nat.le_of_not_lt h₄, h₅, e.symm⟩)))))
+  rw [ite_eq_right h₅] at e
+  by_cases h₆ : row < l.memoryStart
+  · rw [ite_eq_left h₆] at e
+    exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨Nat.le_of_not_lt h₅, h₆, e.symm⟩))))))
+  rw [ite_eq_right h₆] at e
+  by_cases h₇ : row < l.usedRows
+  · rw [ite_eq_left h₇] at e
+    exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨Nat.le_of_not_lt h₆, h₇, e.symm⟩)))))))
+  rw [ite_eq_right h₇] at e
+  exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨Nat.le_of_not_lt h₇, e.symm⟩)))))))
+
 /-- The rows of each program block. -/
-private theorem block_iff {l : Layout} (h : l.Valid) (row : Nat) :
+theorem block_iff {l : Layout} (h : l.Valid) (row : Nat) :
     (l.block row = some 9 ↔ row < l.extStart ∧ row % 2 = 0) ∧
     (l.block row = some 10 ↔ row < l.extStart ∧ row % 2 = 1) ∧
     (l.block row = some 11 ↔ (l.extStart ≤ row ∧ row < l.digitsStart) ∧ row % 2 = 0) ∧
@@ -597,25 +644,122 @@ private theorem block_iff {l : Layout} (h : l.Valid) (row : Nat) :
     (l.block row = some 16 ↔ l.sboxesStart ≤ row ∧ row < l.gatesStart) ∧
     (l.block row = some 17 ↔ l.gatesStart ≤ row ∧ row < l.memoryStart) ∧
     (l.block row = some 18 ↔ l.memoryStart ≤ row ∧ row < l.usedRows) := by
-  have o := h.order
-  unfold block Sel.BASE Sel.EXT Sel.DIGITS Sel.EQUALITY Sel.DOT Sel.SBOX Sel.GATE Sel.MEMORY
-  repeat' split
-  all_goals simp only [Option.some.injEq, reduceCtorEq, true_iff, false_iff]
-  all_goals omega
+  have ⟨_, _, o₁, o₂, o₃, o₄, o₅, o₆, o₇, _⟩ := h.order
+  rcases block_cases l row with ⟨c, e⟩ | ⟨b, c, e⟩ | ⟨b, c, e⟩ | ⟨b, c, e⟩ | ⟨b, c, e⟩ | ⟨b, c, e⟩ |
+      ⟨b, c, e⟩ | ⟨b, c, e⟩ | ⟨b, e⟩ <;>
+    rw [e] <;> clear e h <;> simp only [Option.some.injEq, reduceCtorEq, true_iff, false_iff] <;> omega
+
+/-! The equivalences between the flags of a closed form and those of a selector are in lemmas of their
+own, because `omega` is fast only if it has few facts. -/
+
+private theorem rows_iff {c s a b x : Nat} (h : c ≤ s) (h' : s ≤ a) :
+    (a ≤ x ∧ x < b) ↔ ¬x < c ∧ s ≤ x ∧ a ≤ x ∧ x < b := by omega
+
+private theorem even_iff {c s a b x : Nat} (h : c ≤ s) (h' : s ≤ a) :
+    ((a ≤ x ∧ x < b) ∧ ¬((a ≤ x ∧ x < b) ∧ x % 2 = 1)) ↔
+      ¬x < c ∧ s ≤ x ∧ (a ≤ x ∧ x < b) ∧ x % 2 = 0 := by omega
+
+private theorem odd_iff {c s a b x : Nat} (h : c ≤ s) (h' : s ≤ a) :
+    ((a ≤ x ∧ x < b) ∧ x % 2 = 1) ↔ ¬x < c ∧ s ≤ x ∧ (a ≤ x ∧ x < b) ∧ x % 2 = 1 := by omega
+
+private theorem first_even_iff {c s b x : Nat} (h : c ≤ s) :
+    ((s ≤ x ∧ x < b) ∧ ¬((s ≤ x ∧ x < b) ∧ x % 2 = 1)) ↔ ¬x < c ∧ s ≤ x ∧ x < b ∧ x % 2 = 0 := by omega
+
+private theorem first_odd_iff {c s b x : Nat} (h : c ≤ s) :
+    ((s ≤ x ∧ x < b) ∧ x % 2 = 1) ↔ ¬x < c ∧ s ≤ x ∧ x < b ∧ x % 2 = 1 := by omega
+
+/-- The third rows of the hash, the transcript, the start of a chain and the chains. -/
+private theorem third_iff {h t c n x : Nat} (e : n = 1 + h + t + c) :
+    (x < 3 * h ∧ x % 3 = 2 ↔ (x < 3 * n ∧ x % 3 = 2) ∧ x / 3 < h) ∧
+    ((x < 3 * (h + t) ∧ x % 3 = 2) ∧ ¬(x < 3 * h ∧ x % 3 = 2) ↔
+      (x < 3 * n ∧ x % 3 = 2) ∧ h ≤ x / 3 ∧ x / 3 < h + t) ∧
+    ((x < 3 * (h + t + c) ∧ x % 3 = 2) ∧ ¬(x < 3 * (h + t) ∧ x % 3 = 2) ↔
+      (x < 3 * n ∧ x % 3 = 2) ∧ h + t ≤ x / 3 ∧ x / 3 < h + t + c) ∧
+    ((x < 3 * n ∧ x % 3 = 2) ∧ ¬((x < 3 * (h + t) ∧ x % 3 = 2) ∨ x = 3 * (h + t) + 2) ↔
+      (x < 3 * n ∧ x % 3 = 2) ∧ h + t < x / 3) ∧
+    (x = 2 ↔ (x < 3 * n ∧ x % 3 = 2) ∧ x / 3 = 0) ∧
+    (x = 3 * h + 2 ↔ (x < 3 * n ∧ x % 3 = 2) ∧ x / 3 = h) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- The closed forms of the program and memory blocks. -/
+private theorem blocks_at_point {l : Layout} (h : l.Valid) (r : Nat → Ef) {i : Nat} (low : 9 ≤ i)
+    (high : i < 19) : l.selectorsAtPoint r i = mle r l.rowLog fun row => l.selectorsAtRow row i := by
+  have ⟨c, o₁, o₂, o₃, o₄, o₅, o₆, o₇, o₈, _, even₁, even₂, even₃, _⟩ := h.order
+  have s₂ := Nat.le_trans o₁ o₂
+  have s₃ := Nat.le_trans s₂ o₃
+  have s₄ := Nat.le_trans s₃ o₄
+  have s₅ := Nat.le_trans s₄ o₅
+  have s₆ := Nat.le_trans s₅ o₆
+  have s₇ := Nat.le_trans s₆ o₇
+  have memory : l.memoryStart ≤ l.usedRows := Nat.le_add_right _ _
+  have range (a b : Nat) (le : a ≤ b) := mle_range (r := r) (n := l.rowLog) le
+  have odd (a b : Nat) (le : a ≤ b) (ha : a % 2 = 0) (hb : b % 2 = 0) :
+      (fromPoint r l.rowLog a - fromPoint r l.rowLog b) * r 0 =
+        mle r l.rowLog fun x => flag ((a ≤ x ∧ x < b) ∧ x % 2 = 1) := by
+    obtain ⟨n, hn⟩ := Nat.exists_eq_succ_of_ne_zero
+      (Nat.ne_of_gt (Nat.lt_of_lt_of_le (by decide : 0 < 8) h.1.1))
+    rw [hn]
+    exact mle_range_odd le ha hb
+  -- The selector of a block is the flag of its rows.
+  have set {i : Nat} {p q : Nat → Prop} [∀ x, Decidable (p x)] [∀ x, Decidable (l.isSet x i)]
+      (same : ∀ x, l.isSet x i ↔ ¬x < 3 * l.permutations ∧ l.programStart ≤ x ∧ l.block x = some i)
+      (block : ∀ x, l.block x = some i ↔ q x)
+      (rows : ∀ x, p x ↔ ¬x < 3 * l.permutations ∧ l.programStart ≤ x ∧ q x) :
+      mle r l.rowLog (fun x => flag (p x)) = mle r l.rowLog fun x => flag (l.isSet x i) :=
+    mle_congr fun x _ => flag_congr (by rw [same, block, rows])
+  have blocks := block_iff h
+  match i, low, high with
+  | 9, _, _ =>
+    refine (congr (congrArg HSub.hSub (range _ _ o₁)) (odd _ _ o₁ even₁ even₂)).trans ?_
+    rw [← mle_sub]
+    exact (mle_congr fun x _ => flag_sub And.left).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).1) fun _ => first_even_iff c)
+  | 10, _, _ =>
+    exact (odd _ _ o₁ even₁ even₂).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.1) fun _ => first_odd_iff c)
+  | 11, _, _ =>
+    refine (congr (congrArg HSub.hSub (range _ _ o₂)) (odd _ _ o₂ even₂ even₃)).trans ?_
+    rw [← mle_sub]
+    exact (mle_congr fun x _ => flag_sub And.left).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.1) fun _ => even_iff c o₁)
+  | 12, _, _ =>
+    exact (odd _ _ o₂ even₂ even₃).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.1) fun _ => odd_iff c o₁)
+  | 13, _, _ =>
+    exact (range _ _ o₃).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.2.1) fun _ => rows_iff c s₂)
+  | 14, _, _ =>
+    exact (range _ _ o₄).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.2.2.1) fun _ => rows_iff c s₃)
+  | 15, _, _ =>
+    exact (range _ _ o₅).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.2.2.2.1) fun _ => rows_iff c s₄)
+  | 16, _, _ =>
+    exact (range _ _ o₆).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.2.2.2.2.1) fun _ => rows_iff c s₅)
+  | 17, _, _ =>
+    exact (range _ _ o₇).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.2.2.2.2.2.1) fun _ => rows_iff c s₆)
+  | 18, _, _ =>
+    exact (range _ _ memory).trans
+      (set (fun _ => .rfl) (fun x => (blocks x).2.2.2.2.2.2.2.2.2) fun _ => rows_iff c s₇)
+
+  | _ + 19, _, high => exact absurd high (by omega)
 
 /-- Every closed form is the multilinear extension of its selector. -/
 theorem selectors_at_point_eq_mle {l : Layout} (h : l.Valid) (r : Nat → Ef) {i : Nat}
     (hi : i < Sel.COUNT) :
     l.selectorsAtPoint r i = mle r l.rowLog fun row => l.selectorsAtRow row i := by
-  have o := h.order
-  have size : l.rows = 2 ^ l.rowLog := rfl
-  obtain ⟨n, hn⟩ : ∃ n, l.rowLog = n + 1 :=
-    ⟨l.rowLog - 1, by have : 8 ≤ l.rowLog := h.1.1; omega⟩
+  by_cases block : 9 ≤ i ∧ i < 19
+  · exact blocks_at_point h r block.1 block.2
+  have ⟨first, top⟩ : 3 * l.permutations < l.rows ∧ l.memoryStart + l.constants < l.rows := by
+    have := h.order
+    omega
+  have perm : l.permutations = 1 + l.hash + l.transcript + l.chain := rfl
   have one (row : Nat) (lt : row < l.rows) := row_at_point_eq_mle r (n := l.rowLog) lt
   have residue (ends : List Nat) (e i : Nat) (mem : e ∈ ends) (lt : e < l.rows) (hi : i < 3) :=
     below_mod_eq_mle r (n := l.rowLog) mem lt hi
-  have perms (i : Nat) (hi : i < 3) :=
-    residue [3 * l.permutations] _ i List.mem_cons_self (by omega) hi
+  have perms (i : Nat) (hi : i < 3) := residue [3 * l.permutations] _ i List.mem_cons_self first hi
   have third (e : Nat) (mem : e ∈ [3 * l.hash, 3 * (l.hash + l.transcript),
       3 * (l.hash + l.transcript + l.chain)]) (lt : e < l.rows) := residue _ e 2 mem lt (by decide)
   have e0 := third (3 * l.hash) List.mem_cons_self (by omega)
@@ -623,114 +767,32 @@ theorem selectors_at_point_eq_mle {l : Layout} (h : l.Valid) (r : Nat → Ef) {i
     (List.mem_cons_of_mem _ List.mem_cons_self) (by omega)
   have e2 := third (3 * (l.hash + l.transcript + l.chain))
     (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)) (by omega)
-  have range (a b : Nat) (le : a ≤ b) := mle_range (r := r) (n := l.rowLog) le
-  have odd (a b : Nat) (le : a ≤ b) (ha : a % 2 = 0) (hb : b % 2 = 0) :
-      (fromPoint r l.rowLog a - fromPoint r l.rowLog b) * r 0 =
-        mle r l.rowLog fun x => flag ((a ≤ x ∧ x < b) ∧ x % 2 = 1) := by
-    rw [hn]
-    exact mle_range_odd le ha hb
-  have blocks := block_iff h
+  have rows (x : Nat) := third_iff (x := x) perm
   match i, hi with
   | 0, _ => exact (perms 0 (by decide)).trans (mle_congr fun x _ => rfl)
   | 1, _ => exact (perms 1 (by decide)).trans (mle_congr fun x _ => rfl)
   | 2, _ => exact (perms 2 (by decide)).trans (mle_congr fun x _ => rfl)
-  | 3, _ =>
-    refine e0.trans (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ (_ ∧ _) ∧ _
-    omega
+  | 3, _ => exact e0.trans (mle_congr fun x _ => flag_congr (rows x).1)
   | 4, _ =>
     refine (congr (congrArg HSub.hSub e1) e0).trans ?_
     rw [← mle_sub]
-    refine mle_congr fun x _ => (flag_sub (by omega)).trans (flag_congr ?_)
-    show _ ↔ (_ ∧ _) ∧ _ ∧ _
-    omega
+    exact mle_congr fun x _ => (flag_sub fun c => ⟨by omega, c.2⟩).trans (flag_congr (rows x).2.1)
   | 5, _ =>
     refine (congr (congrArg HSub.hSub e2) e1).trans ?_
     rw [← mle_sub]
-    refine mle_congr fun x _ => (flag_sub (by omega)).trans (flag_congr ?_)
-    show _ ↔ (_ ∧ _) ∧ _ ∧ _
-    omega
+    exact mle_congr fun x _ => (flag_sub fun c => ⟨by omega, c.2⟩).trans (flag_congr (rows x).2.2.1)
   | 6, _ =>
     refine (congr (congrArg HSub.hSub (perms 2 (by decide)))
       (congr (congrArg HAdd.hAdd e1) (one (3 * (l.hash + l.transcript) + 2) (by omega)))).trans ?_
     rw [← mle_add, ← mle_sub]
     refine mle_congr fun x _ => ?_
     rw [flag_add (by omega), flag_sub (by omega)]
-    refine flag_congr ?_
-    show _ ↔ (_ ∧ _) ∧ _
-    omega
-  | 7, _ =>
-    refine (one 2 (by omega)).trans (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ (_ ∧ _) ∧ _
-    omega
+    exact flag_congr (rows x).2.2.2.1
+  | 7, _ => exact (one 2 (by omega)).trans (mle_congr fun x _ => flag_congr (rows x).2.2.2.2.1)
   | 8, _ =>
-    refine (one (3 * l.hash + 2) (by omega)).trans (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ (_ ∧ _) ∧ _
-    omega
-  | 9, _ =>
-    refine (congr (congrArg HSub.hSub (range l.programStart l.extStart (by omega)))
-      (odd l.programStart l.extStart (by omega) (by omega) (by omega))).trans ?_
-    rw [← mle_sub]
-    refine mle_congr fun x _ => (flag_sub (by omega)).trans (flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 9
-    rw [(blocks x).1]
-    omega
-  | 10, _ =>
-    refine (odd l.programStart l.extStart (by omega) (by omega) (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 10
-    rw [(blocks x).2.1]
-    omega
-  | 11, _ =>
-    refine (congr (congrArg HSub.hSub (range l.extStart l.digitsStart (by omega)))
-      (odd l.extStart l.digitsStart (by omega) (by omega) (by omega))).trans ?_
-    rw [← mle_sub]
-    refine mle_congr fun x _ => (flag_sub (by omega)).trans (flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 11
-    rw [(blocks x).2.2.1]
-    omega
-  | 12, _ =>
-    refine (odd l.extStart l.digitsStart (by omega) (by omega) (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 12
-    rw [(blocks x).2.2.2.1]
-    omega
-  | 13, _ =>
-    refine (range l.digitsStart l.equalityStart (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 13
-    rw [(blocks x).2.2.2.2.1]
-    omega
-  | 14, _ =>
-    refine (range l.equalityStart l.dotsStart (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 14
-    rw [(blocks x).2.2.2.2.2.1]
-    omega
-  | 15, _ =>
-    refine (range l.dotsStart l.sboxesStart (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 15
-    rw [(blocks x).2.2.2.2.2.2.1]
-    omega
-  | 16, _ =>
-    refine (range l.sboxesStart l.gatesStart (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 16
-    rw [(blocks x).2.2.2.2.2.2.2.1]
-    omega
-  | 17, _ =>
-    refine (range l.gatesStart l.memoryStart (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 17
-    rw [(blocks x).2.2.2.2.2.2.2.2.1]
-    omega
-  | 18, _ =>
-    refine (range l.memoryStart l.usedRows (by omega)).trans
-      (mle_congr fun x _ => flag_congr ?_)
-    show _ ↔ _ ∧ _ ∧ l.block x = some 18
-    rw [(blocks x).2.2.2.2.2.2.2.2.2]
-    omega
+    exact (one (3 * l.hash + 2) (by omega)).trans (mle_congr fun x _ => flag_congr (rows x).2.2.2.2.2)
+  | 9, _ | 10, _ | 11, _ | 12, _ | 13, _ | 14, _ | 15, _ | 16, _ | 17, _ | 18, _ =>
+    exact absurd ⟨by decide, by decide⟩ block
   | 19, _ =>
     show (if 0 < l.constants then fromPoint r l.rowLog l.memoryStart -
       (fromPoint r l.rowLog (l.memoryStart + 1 + l.constants) +

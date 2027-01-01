@@ -94,6 +94,11 @@ theorem weaker_work_refused :
     ∀ m < 32, ((weakBridge (m + 1)).config.Valid ∧ (weakShrink (m + 1)).config.Valid) ∧
       limit < 2 * pair (rvmLayerError (weakBridge (m + 1))) Compiled.Budget.aggShrinkN20 ∧
       limit < 2 * pair Compiled.Budget.aggBridgeN22 (rvmLayerError (weakShrink (m + 1))) := by
+  have bridge (m : Nat) : rvmLayerError (weakBridge m) = rvmLayerWith (weakBridge 1) m :=
+    rvmLayerError_with (weakBridge 1) m
+  have shrink (m : Nat) : rvmLayerError (weakShrink m) = rvmLayerWith (weakShrink 1) m :=
+    rvmLayerError_with (weakShrink 1) m
+  simp only [bridge, shrink]
   decide +kernel
 
 end Rvm.Soundcalc

@@ -597,13 +597,13 @@ theorem block_range {l : Layout} (valid : l.Valid) {row : Nat} (_ : l.programSta
     (l.block row = none ∧ l.usedRows ≤ row) ∨
       (l.block row = some Sel.MEMORY ∧ l.memoryStart ≤ row ∧ row < l.usedRows) ∨
       ∃ b, l.block row = some b ∧ 9 ≤ b ∧ b < 18 ∧ row < l.memoryStart := by
-  have order := valid.order
-  simp only [Layout.block, Sel.BASE, Sel.EXT, Sel.DIGITS, Sel.EQUALITY, Sel.DOT, Sel.SBOX, Sel.GATE]
-  repeat' split
-  all_goals first
-    | exact .inr (.inr ⟨_, rfl, by omega⟩)
-    | exact .inr (.inl ⟨rfl, by omega⟩)
-    | exact .inl ⟨rfl, by omega⟩
+  have ⟨_, _, o₂, o₃, o₄, o₅, o₆, o₇, _⟩ := valid.order
+  rcases l.block_cases row with ⟨c, e⟩ | ⟨_, c, e⟩ | ⟨_, c, e⟩ | ⟨_, c, e⟩ | ⟨_, c, e⟩ | ⟨_, c, e⟩ |
+    ⟨_, c, e⟩ | ⟨low, c, e⟩ | ⟨high, e⟩
+  rotate_left 7
+  · exact .inr (.inl ⟨e, low, c⟩)
+  · exact .inl ⟨e, high⟩
+  all_goals exact .inr (.inr ⟨_, e, by omega⟩)
 
 /-- Every row has one of these kinds. -/
 theorem row_kind {l : Layout} (valid : l.Valid) (restarts : List Nat) (row : Nat) :

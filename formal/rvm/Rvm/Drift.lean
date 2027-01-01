@@ -1,4 +1,5 @@
 import Rvm.Memory
+import Rvm.Reflect.Table
 import Rvm.Spec.Inputs
 
 /-! The hand-written formulas against values that the Rust crate computes.
@@ -12,8 +13,12 @@ difference.
 `Compiled/Verifier` has one proof of a small machine that the native verifier accepts, with
 its challenges. The kernel evaluates the parts of `Verifier.Accepts` on it that the
 theorems at the end list. The other paths and most of the transcript are left out, because
-each permutation takes the kernel about a fifth of a second. This module is constructive. -/
+each permutation takes the kernel time. This module is constructive. -/
+noncomputable section
+
 namespace Rvm
+
+open Reflect (force force_eq nth nth_eq nth_drop)
 
 /-! ## Strict evaluation
 
@@ -24,15 +29,6 @@ functions below pass on numerals. -/
 section
 variable {α : Type}
 
-/-- `k n` after the reduction of `n` to a numeral. -/
-private def force (n : Nat) (k : Nat → α) : α :=
-  match n with
-  | 0 => k 0
-  | n + 1 => k (n + 1)
-
-private theorem force_eq (n : Nat) (k : Nat → α) : force n k = k n := by
-  cases n <;> rfl
-
 private def forceEf (x : Ef) (k : Ef → α) : α :=
   force x.c0.val fun a => force x.c1.val fun b => force x.c2.val fun c =>
     k ⟨Fp.ofNat a, Fp.ofNat b, Fp.ofNat c⟩
@@ -40,6 +36,31 @@ private def forceEf (x : Ef) (k : Ef → α) : α :=
 private theorem forceEf_eq (x : Ef) (k : Ef → α) : forceEf x k = k x := by
   unfold forceEf
   rw [force_eq, force_eq, force_eq, Fp.ofNat_val, Fp.ofNat_val, Fp.ofNat_val]
+
+/-- `s x + r y`, with one expression of numerals for each coordinate. The kernel multiplies numerals
+much faster than it unfolds the operations of `Fp`. -/
+private def lerp (s r x y : Ef) : Ef :=
+  let a := fun (x : Ef) => x.c0.val
+  let b := fun (x : Ef) => x.c1.val
+  let c := fun (x : Ef) => x.c2.val
+  ⟨Fp.ofNat (Nat.add (Nat.add (Nat.mul (a s) (a x)) (Nat.add (Nat.mul (b s) (c x)) (Nat.mul (c s) (b x))))
+      (Nat.add (Nat.mul (a r) (a y)) (Nat.add (Nat.mul (b r) (c y)) (Nat.mul (c r) (b y))))),
+    Fp.ofNat (Nat.add
+      (Nat.add (Nat.add (Nat.add (Nat.mul (a s) (b x)) (Nat.mul (b s) (a x)))
+        (Nat.add (Nat.mul (b s) (c x)) (Nat.mul (c s) (b x)))) (Nat.mul (c s) (c x)))
+      (Nat.add (Nat.add (Nat.add (Nat.mul (a r) (b y)) (Nat.mul (b r) (a y)))
+        (Nat.add (Nat.mul (b r) (c y)) (Nat.mul (c r) (b y)))) (Nat.mul (c r) (c y)))),
+    Fp.ofNat (Nat.add
+      (Nat.add (Nat.add (Nat.add (Nat.mul (a s) (c x)) (Nat.mul (b s) (b x))) (Nat.mul (c s) (a x)))
+        (Nat.mul (c s) (c x)))
+      (Nat.add (Nat.add (Nat.add (Nat.mul (a r) (c y)) (Nat.mul (b r) (b y))) (Nat.mul (c r) (a y)))
+        (Nat.mul (c r) (c y))))⟩
+
+private theorem lerp_eq (s r x y : Ef) : lerp s r x y = s * x + r * y := by
+  have add (m n : Nat) : Fp.ofNat (Nat.add m n) = Fp.ofNat m + Fp.ofNat n := Fp.ofNat_add m n
+  have mul (m n : Nat) : Fp.ofNat (Nat.mul m n) = Fp.ofNat m * Fp.ofNat n := Fp.ofNat_mul m n
+  simp only [lerp, add, mul, Fp.ofNat_val]
+  rfl
 
 /-- The three residues. -/
 private def three (a b c : Ef) : Nat → Ef
@@ -67,10 +88,10 @@ private def residues (r : Nat → Ef) (ends : List Nat) (e : Nat) :
   | b + 1, k => residues r ends e b fun all below =>
     forceThree (fun i =>
       if ends.any fun e => e / 2 ^ b / 2 ≠ 0 then
-        (1 - r b) * all i + r b * all ((i + 3 - weight b) % 3)
+        lerp (1 - r b) (r b) (all i) (all ((i + 3 - weight b) % 3))
       else all i) fun all' =>
     forceThree (fun i =>
-      if e / 2 ^ b % 2 = 1 then (1 - r b) * all i + r b * below ((i + 3 - weight b) % 3)
+      if e / 2 ^ b % 2 = 1 then lerp (1 - r b) (r b) (all i) (below ((i + 3 - weight b) % 3))
       else if e % 2 ^ b ≠ 0 then (1 - r b) * below i
       else below i) fun below' => k all' below'
 
@@ -82,7 +103,7 @@ private theorem residues_eq (r : Nat → Ef) (ends : List Nat) (e : Nat) :
   | b + 1, k => by
     have shift (i : Nat) : (i + 3 - weight b) % 3 < 3 := Nat.mod_lt _ (by decide)
     rw [residues, residues_eq r ends e b, forceThree_eq, forceThree_eq]
-    simp only [three_eq (allMod r ends b) (shift _), three_eq (belowMod r ends e b) (shift _)]
+    simp only [lerp_eq, three_eq (allMod r ends b) (shift _), three_eq (belowMod r ends e b) (shift _)]
     rfl
 
 end
@@ -171,14 +192,6 @@ private theorem forceList_eq : ∀ (xs : List Nat) (k : List Nat → α), forceL
   | [], _ => rfl
   | x :: xs, k => by rw [forceList, force_eq, forceList_eq xs]
 
-/-- `xs.getD i 0`. The kernel needs one step of each recursor for a position. -/
-private noncomputable def pick (xs : List Nat) : Nat → Nat :=
-  List.rec (fun _ => 0) (fun x _ rest i => Nat.casesOn i x rest) xs
-
-private theorem pick_eq : ∀ (xs : List Nat) (i : Nat), pick xs i = xs.getD i 0
-  | [], _ | _ :: _, 0 => rfl
-  | _ :: xs, i + 1 => pick_eq xs i
-
 /-- `run k` is `k` of the lanes of `s`. -/
 private def Computes (run : ((Nat → Nat) → α) → α) (s : State) : Prop :=
   ∃ f, (∀ k, run k = k f) ∧ lift f = s
@@ -192,14 +205,58 @@ private theorem Computes.bind {run : ((Nat → Nat) → α) → α} {s t : State
   ⟨g, fun k => (e _).trans (e' k), same'⟩
 
 /-- All lanes modulo `P`. -/
-private noncomputable def lanes (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  forceList ((List.range 16).map fun i => f i % P) fun xs => k (pick xs)
+private def lanes (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  forceList ((List.range 16).map fun i => f i % P) fun xs => k (nth 0 xs)
 
 private theorem lanes_computes (f : Nat → Nat) : Computes (α := α) (lanes f) (lift f) := by
   refine ⟨_, fun k => forceList_eq _ _, funext fun i => ?_⟩
-  show base (pick _ i.val) = base (f i)
-  rw [pick_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range i.isLt]
+  show base (nth 0 _ i.val) = base (f i)
+  rw [nth_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range i.isLt]
   exact base_mod _
+
+/-! Inside the permutation a state is a list of sixteen numerals, and each layer walks it once. -/
+
+/-- `run k` is `k` of a list with the lanes of `s`. -/
+private def Lists (run : (List Nat → α) → α) (s : State) : Prop :=
+  ∃ xs, xs.length = 16 ∧ (∀ k, run k = k xs) ∧ lift (nth 0 xs) = s
+
+private theorem Lists.bind {run : (List Nat → α) → α} {s t : State}
+    {next : List Nat → (List Nat → α) → α} (first : Lists run s)
+    (second : ∀ xs, xs.length = 16 → lift (nth 0 xs) = s → Lists (next xs) t) :
+    Lists (fun k => run fun xs => next xs k) t :=
+  have ⟨xs, size, e, same⟩ := first
+  have ⟨ys, size', e', same'⟩ := second xs size same
+  ⟨ys, size', fun k => (e _).trans (e' k), same'⟩
+
+/-- The entries `g x y` modulo `P` of two lists. -/
+private def zipThen (g : Nat → Nat → Nat) (xs : List Nat) : List Nat → (List Nat → α) → α :=
+  List.rec (motive := fun _ => List Nat → (List Nat → α) → α) (fun _ k => k [])
+    (fun x _ rest ys k => List.rec (motive := fun _ => α) (k []) (fun y ys _ =>
+      force (Nat.mod (g x y) P) fun z => rest ys fun zs => k (z :: zs)) ys) xs
+
+private theorem zipThen_eq (g : Nat → Nat → Nat) : ∀ (xs ys : List Nat) (k : List Nat → α),
+    zipThen g xs ys k = k (List.zipWith (fun x y => g x y % P) xs ys)
+  | [], _, _ | _ :: _, [], _ => rfl
+  | x :: xs, y :: ys, k => by
+    show force _ (fun z => zipThen g xs ys fun zs => k (z :: zs)) = _
+    rw [force_eq, zipThen_eq g xs ys]
+    rfl
+
+private theorem nth_zip (f : Nat → Nat → Nat) : ∀ {xs ys : List Nat} {i : Nat}, i < xs.length →
+    i < ys.length → nth 0 (List.zipWith f xs ys) i = f (nth 0 xs i) (nth 0 ys i)
+  | [], _, _, h, _ | _ :: _, [], _, _, h => absurd h (Nat.not_lt_zero _)
+  | _ :: _, _ :: _, 0, _, _ => rfl
+  | _ :: xs, _ :: ys, i + 1, h, h' =>
+    nth_zip f (xs := xs) (ys := ys) (i := i) (Nat.lt_of_succ_lt_succ h) (Nat.lt_of_succ_lt_succ h')
+
+private theorem zip_lists (g : Nat → Nat → Nat) {xs ys : List Nat} (hx : xs.length = 16)
+    (hy : 16 ≤ ys.length) : Lists (α := α) (zipThen g xs ys)
+      (fun i => base (g (nth 0 xs i) (nth 0 ys i))) := by
+  refine ⟨_, ?_, zipThen_eq g xs ys, funext fun i => ?_⟩
+  · rw [List.length_zipWith, hx, Nat.min_eq_left hy]
+  · show base (nth 0 _ i.val) = _
+    rw [nth_zip _ (Nat.lt_of_lt_of_eq i.isLt hx.symm) (Nat.lt_of_lt_of_le i.isLt hy)]
+    exact base_mod _
 
 private def mixBase (a b c d j : Nat) : Nat :=
   match j with
@@ -213,133 +270,197 @@ private theorem mix_base (a b c d j : Nat) :
   unfold mixBase mix
   split <;> simp only [base_add, base_mul] <;> rfl
 
-/-- The sum of the lanes in one column. -/
-private def columnSum (a b c d j : Nat) : Nat :=
-  match j with
-  | 0 => a
-  | 1 => b
-  | 2 => c
-  | _ => d
+/-- The next four entries and the others. -/
+private def fourThen (xs : List Nat) (k : Nat → Nat → Nat → Nat → List Nat → α) (none : α) : α :=
+  List.rec (motive := fun _ => α) none (fun a xs _ => List.rec (motive := fun _ => α) none
+    (fun b xs _ => List.rec (motive := fun _ => α) none (fun c xs _ =>
+      List.rec (motive := fun _ => α) none (fun d xs _ => k a b c d xs) xs) xs) xs) xs
 
-private noncomputable def externalBase (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  lanes (fun i => let b := i / 4 * 4
-    mixBase (f b) (f (b + 1)) (f (b + 2)) (f (b + 3)) (i % 4)) fun m =>
-  force (m 0 + m 4 + m 8 + m 12) fun a => force (m 1 + m 5 + m 9 + m 13) fun b =>
-  force (m 2 + m 6 + m 10 + m 14) fun c => force (m 3 + m 7 + m 11 + m 15) fun d =>
-  lanes (fun i => m i + columnSum a b c d (i % 4)) k
+/-- The products of `n` blocks with `BLOCK`, and the sums of their columns. -/
+private def blocksList (n : Nat) : List Nat → Nat → Nat → Nat → Nat →
+    (List Nat → Nat → Nat → Nat → Nat → α) → α :=
+  Nat.rec (motive := fun _ => List Nat → Nat → Nat → Nat → Nat →
+      (List Nat → Nat → Nat → Nat → Nat → α) → α) (fun _ s₀ s₁ s₂ s₃ k => k [] s₀ s₁ s₂ s₃)
+    (fun _ next xs s₀ s₁ s₂ s₃ k => fourThen xs (fun a b c d xs =>
+      force (Nat.add (Nat.add (Nat.add (Nat.mul 2 a) (Nat.mul 3 b)) c) d) fun x =>
+      force (Nat.add (Nat.add (Nat.add a (Nat.mul 2 b)) (Nat.mul 3 c)) d) fun y =>
+      force (Nat.add (Nat.add (Nat.add a b) (Nat.mul 2 c)) (Nat.mul 3 d)) fun z =>
+      force (Nat.add (Nat.add (Nat.add (Nat.mul 3 a) b) c) (Nat.mul 2 d)) fun w =>
+        next xs (Nat.add s₀ x) (Nat.add s₁ y) (Nat.add s₂ z) (Nat.add s₃ w) fun ms =>
+          k (x :: y :: z :: w :: ms)) (k [] s₀ s₁ s₂ s₃)) n
 
-private theorem external_computes (f : Nat → Nat) :
-    Computes (α := α) (externalBase f) (external (lift f)) := by
-  refine (lanes_computes _).bind fun m same => ?_
-  have lane (i : Nat) (hi : i < 16) : base (m i) = mixed (lift f) i := by
-    refine (congrFun same ⟨i, hi⟩).trans ((mix_base _ _ _ _ _).trans ?_)
-    unfold mixed
-    dsimp only
-    rw [get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega)]
-  have sums : ∀ j < 4, columnSum (m 0 + m 4 + m 8 + m 12) (m 1 + m 5 + m 9 + m 13)
-      (m 2 + m 6 + m 10 + m 14) (m 3 + m 7 + m 11 + m 15) j =
-        m j + m (j + 4) + m (j + 8) + m (j + 12)
-    | 0, _ | 1, _ | 2, _ | 3, _ => rfl
-    | _ + 4, h => absurd h (by omega)
-  have out : external (lift f) = lift fun i => m i + columnSum (m 0 + m 4 + m 8 + m 12)
-      (m 1 + m 5 + m 9 + m 13) (m 2 + m 6 + m 10 + m 14) (m 3 + m 7 + m 11 + m 15) (i % 4) :=
-    funext fun i => by
-      show _ = base (m i + columnSum _ _ _ _ (i % 4))
-      rw [sums _ (Nat.mod_lt _ (by decide)), base_add, base_add, base_add, base_add, lane _ i.isLt,
-        lane _ (by omega), lane _ (by omega), lane _ (by omega), lane _ (by omega)]
-      rfl
-  simp only [force_eq]
-  rw [out]
-  exact lanes_computes _
-
-/-- Round key `m + i`. The kernel keeps the list without the first `m` keys. -/
-private noncomputable def keyBase (m : Nat) : Nat → Nat := pick (Compiled.Poseidon2.keys.drop m)
-
-private theorem key_base (m i : Nat) : base (keyBase m i) = key (m + i) := by
-  rw [keyBase, pick_eq, List.getD_eq_getElem?_getD, List.getElem?_drop, ← List.getD_eq_getElem?_getD]
+private theorem blocks_step (n a b c d : Nat) (xs : List Nat) (s₀ s₁ s₂ s₃ : Nat)
+    (k : List Nat → Nat → Nat → Nat → Nat → α) :
+    blocksList (n + 1) (a :: b :: c :: d :: xs) s₀ s₁ s₂ s₃ k =
+      blocksList n xs (s₀ + mixBase a b c d 0) (s₁ + mixBase a b c d 1) (s₂ + mixBase a b c d 2)
+        (s₃ + mixBase a b c d 3) fun ms => k (mixBase a b c d 0 :: mixBase a b c d 1 ::
+          mixBase a b c d 2 :: mixBase a b c d 3 :: ms) := by
+  simp only [blocksList, fourThen, force_eq]
   rfl
 
-private noncomputable def fullBase (r : Nat) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  lanes (fun i => (f i + keyBase (if r < 4 then 16 * r else 86 + 16 * (r - 4)) i) ^ 7) fun f =>
-    externalBase f k
+private def externalList (xs : List Nat) (k : List Nat → α) : α :=
+  blocksList 4 xs 0 0 0 0 fun ms a b c d =>
+    zipThen Nat.add ms [a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d] k
 
-private theorem full_computes (r : Nat) (f : Nat → Nat) :
-    Computes (α := α) (fullBase r f) (full r (lift f)) := by
-  refine (lanes_computes _).bind fun g same => ?_
-  have : (fun i => (lift f i + fullKey r i) ^ 7) = lift g := same.symm ▸ funext fun i => by
-    show _ = base (_ ^ 7)
-    rw [base_pow, base_add, key_base, fullKey]
-    split <;> rfl
-  rw [full, this]
-  exact external_computes g
+/-- Lane `i` of the blocks. -/
+private def mixedBase (f : Nat → Nat) (i : Nat) : Nat :=
+  let b := i / 4 * 4
+  mixBase (f b) (f (b + 1)) (f (b + 2)) (f (b + 3)) (i % 4)
 
-private def sumBase (f : Nat → Nat) : Nat → Nat
-  | 0 => 0
-  | n + 1 => sumBase f n + f n
-
-private noncomputable def replaceBase (f : Nat → Nat) (x i : Nat) : Nat :=
-  Nat.casesOn i x fun j => f (j + 1)
-
-private noncomputable def partialBase (j : Nat) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  force ((f 0 + keyBase 64 j) ^ 7 % P) fun x =>
-    force (sumBase (replaceBase f x) 16 % P) fun sum =>
-      lanes (fun i => sum + replaceBase f x i * pick Compiled.Poseidon2.diag i) k
-
-private theorem partial_computes (j : Nat) (f : Nat → Nat) :
-    Computes (α := α) (partialBase j f) (partialRound j (lift f)) := by
-  unfold partialBase
-  simp only [force_eq]
-  generalize h : replaceBase f ((f 0 + keyBase 64 j) ^ 7 % P) = g
-  have same : replace (lift f) ((lift f 0 + partialKey j) ^ 7) = lift g := funext fun i => by
-    rw [← h]
-    match i with
-    | ⟨0, _⟩ =>
-      show _ = base (_ % P)
-      rw [base_mod, base_pow, base_add, key_base]
-      rfl
-    | ⟨i + 1, hi⟩ => exact ite_eq_right fun e => absurd (congrArg Fin.val e) (Nat.succ_ne_zero i)
-  have sum : ∀ n ≤ 16, base (sumBase g n) = sumTo (get (lift g)) n := by
-    intro n
-    induction n with
-    | zero => exact fun _ => rfl
-    | succ n ih =>
-      intro hn
-      rw [sumBase, base_add, ih (by omega), sumTo, get_lift _ (by omega)]
-  have out : partialRound j (lift f) =
-      lift fun i => sumBase g 16 % P + g i * pick Compiled.Poseidon2.diag i := by
-    rw [partialRound, same]
-    funext i
-    unfold internal
-    show _ = base _
-    rw [base_add, base_mul, base_mod, sum 16 (Nat.le_refl _), pick_eq]
+private theorem external_list : ∀ {xs : List Nat}, xs.length = 16 → ∀ k : List Nat → α,
+    externalList xs k = k ((List.range 16).map fun i =>
+      (mixedBase (nth 0 xs) i + (mixedBase (nth 0 xs) (i % 4) + mixedBase (nth 0 xs) (i % 4 + 4) +
+        mixedBase (nth 0 xs) (i % 4 + 8) + mixedBase (nth 0 xs) (i % 4 + 12))) % P)
+  | [x₀, x₁, x₂, x₃, x₄, x₅, x₆, x₇, x₈, x₉, xa, xb, xc, xd, xe, xf], _, k => by
+    show blocksList (0 + 1 + 1 + 1 + 1) _ 0 0 0 0 _ = _
+    simp only [blocks_step, zipThen_eq, Nat.zero_add]
     rfl
-  rw [out]
-  exact lanes_computes _
 
-private noncomputable def partialsBase (f : Nat → Nat) : Nat → ((Nat → Nat) → α) → α
-  | 0, k => k f
-  | n + 1, k => partialsBase f n fun f => partialBase n f k
+private theorem external_lists {xs : List Nat} (size : xs.length = 16) :
+    Lists (α := α) (externalList xs) (external (lift (nth 0 xs))) := by
+  refine ⟨_, ?_, external_list size, funext fun i => ?_⟩
+  · rw [List.length_map, List.length_range]
+  · have lane (i : Nat) (hi : i < 16) : base (mixedBase (nth 0 xs) i) = mixed (lift (nth 0 xs)) i := by
+      refine (mix_base _ _ _ _ _).trans ?_
+      unfold mixed
+      dsimp only
+      rw [get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega), get_lift _ (by omega)]
+    show base (nth 0 _ i.val) = _
+    rw [nth_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range i.isLt]
+    show base (_ % P) = _
+    rw [base_mod, base_add, base_add, base_add, base_add, lane _ i.isLt, lane _ (by omega),
+      lane _ (by omega), lane _ (by omega), lane _ (by omega)]
+    rfl
 
-private theorem partials_computes (f : Nat → Nat) :
-    ∀ n, Computes (α := α) (partialsBase f n) (partialRounds (lift f) n)
-  | 0 => ⟨f, fun _ => rfl, rfl⟩
-  | n + 1 => (partials_computes f n).bind fun g same => by
+private def fullList (r : Nat) (xs : List Nat) (k : List Nat → α) : α :=
+  zipThen (fun x key => Nat.pow (Nat.add x key) 7) xs
+    (Compiled.Poseidon2.keys.drop (if r < 4 then 16 * r else 86 + 16 * (r - 4))) fun ys =>
+      externalList ys k
+
+private theorem full_lists {r : Nat} (hr : r < 8) {xs : List Nat} (size : xs.length = 16) :
+    Lists (α := α) (fullList r xs) (full r (lift (nth 0 xs))) := by
+  have keys : 16 ≤ (Compiled.Poseidon2.keys.drop
+      (if r < 4 then 16 * r else 86 + 16 * (r - 4))).length := by
+    rw [List.length_drop, show Compiled.Poseidon2.keys.length = 150 from rfl]
+    split <;> omega
+  refine (zip_lists _ size keys).bind fun ys size' same => ?_
+  have : (fun i => (lift (nth 0 xs) i + fullKey r i) ^ 7) = lift (nth 0 ys) := same.symm ▸
+    funext fun i => by
+      show _ = base (_ ^ 7)
+      rw [base_pow, show base (Nat.add _ _) = _ from base_add _ _, nth_drop, fullKey]
+      split <;> rfl
+  rw [full, this]
+  exact external_lists size'
+
+private def sumList (xs : List Nat) : Nat :=
+  List.rec (motive := fun _ => Nat) 0 (fun x _ sum => Nat.add x sum) xs
+
+private theorem sum_list : ∀ xs : List Nat,
+    base (sumList xs) = sumTo (fun i => base (nth 0 xs i)) xs.length := by
+  have front (f : Nat → Nat) : ∀ n, sumTo (fun i => base (f i)) (n + 1) =
+      base (f 0) + sumTo (fun i => base (f (i + 1))) n := by
+    have total (g : Nat → Nat) : ∀ n, sumTo (fun i => base (g i)) n =
+        base (Nat.rec 0 (fun i sum => sum + g i) n) := fun n => by
+      induction n with
+      | zero => rfl
+      | succ n ih => rw [sumTo, ih, ← base_add]
+    intro n
+    rw [total, total, ← base_add]
+    refine congrArg base ?_
+    induction n with
+    | zero => exact (Nat.zero_add _).trans (Nat.add_zero _).symm
+    | succ n ih =>
+      dsimp only at ih ⊢
+      rw [ih, Nat.add_assoc]
+  intro xs
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [List.length_cons, front]
+    exact (base_add _ _).trans (congrArg (base x + ·) ih)
+
+private def partialList (j : Nat) (xs : List Nat) (k : List Nat → α) : α :=
+  List.rec (motive := fun _ => α) (k []) (fun x rest _ =>
+    force (Nat.mod (Nat.pow (Nat.add x (nth 0 (Compiled.Poseidon2.keys.drop 64) j)) 7) P) fun y =>
+      force (Nat.mod (Nat.add y (sumList rest)) P) fun sum =>
+        zipThen (fun x d => Nat.add sum (Nat.mul x d)) (y :: rest) Compiled.Poseidon2.diag k) xs
+
+private theorem partial_lists (j : Nat) : ∀ {xs : List Nat}, xs.length = 16 →
+    Lists (α := α) (partialList j xs) (partialRound j (lift (nth 0 xs)))
+  | x :: rest, size => by
+    unfold partialList
+    simp only [force_eq]
+    generalize h : Nat.mod (Nat.pow (Nat.add x (nth 0 (Compiled.Poseidon2.keys.drop 64) j)) 7) P = y
+    have first : base y = (base x + partialKey j) ^ 7 := by
+      rw [← h]
+      refine (base_mod _).trans ((base_pow _ 7).trans (congrArg (· ^ 7) ((base_add _ _).trans ?_)))
+      rw [nth_drop]
+      rfl
+    have same : replace (lift (nth 0 (x :: rest))) ((lift (nth 0 (x :: rest)) 0 + partialKey j) ^ 7) =
+        lift (nth 0 (y :: rest)) := funext fun i => by
+      match i with
+      | ⟨0, _⟩ => exact first.symm
+      | ⟨i + 1, hi⟩ => exact ite_eq_right fun e => absurd (congrArg Fin.val e) (Nat.succ_ne_zero i)
+    have sum : base (Nat.mod (Nat.add y (sumList rest)) P) = sumTo (get (lift (nth 0 (y :: rest)))) 16 := by
+      refine (base_mod _).trans ((sum_list (y :: rest)).trans ?_)
+      rw [show (y :: rest).length = 16 from size]
+      have : ∀ n ≤ 16, sumTo (fun i => base (nth 0 (y :: rest) i)) n =
+          sumTo (get (lift (nth 0 (y :: rest)))) n := by
+        intro n
+        induction n with
+        | zero => exact fun _ => rfl
+        | succ n ih => intro hn; rw [sumTo, sumTo, ih (by omega), get_lift _ (by omega)]
+      exact this 16 (Nat.le_refl _)
+    have out := zip_lists (α := α) (fun x d => Nat.add (Nat.mod (Nat.add y (sumList rest)) P) (Nat.mul x d))
+      (xs := y :: rest) (ys := Compiled.Poseidon2.diag) size (by decide)
+    have : partialRound j (lift (nth 0 (x :: rest))) = fun i : Fin 16 => base (Nat.add
+        (Nat.mod (Nat.add y (sumList rest)) P) (Nat.mul (nth 0 (y :: rest) i)
+          (nth 0 Compiled.Poseidon2.diag i))) := by
+      rw [partialRound, same]
+      funext i
+      refine Eq.trans ?_ (base_add _ _).symm
+      rw [sum, show base (Nat.mul _ _) = _ from base_mul _ _, nth_eq 0 Compiled.Poseidon2.diag]
+      rfl
+    rw [this]
+    exact out
+
+private def partialsList (xs : List Nat) : Nat → (List Nat → α) → α
+  | 0, k => k xs
+  | n + 1, k => partialsList xs n fun xs => partialList n xs k
+
+private theorem partials_lists {xs : List Nat} (size : xs.length = 16) :
+    ∀ n, Lists (α := α) (partialsList xs n) (partialRounds (lift (nth 0 xs)) n)
+  | 0 => ⟨xs, size, fun _ => rfl, rfl⟩
+  | n + 1 => (partials_lists size n).bind fun ys size' same => by
     rw [partialRounds, ← same]
-    exact partial_computes n g
+    exact partial_lists n size'
 
-private noncomputable def permuteBase (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
-  externalBase f fun f => fullBase 0 f fun f => fullBase 1 f fun f => fullBase 2 f fun f =>
-    fullBase 3 f fun f => partialsBase f 22 fun f => fullBase 4 f fun f => fullBase 5 f fun f =>
-      fullBase 6 f fun f => fullBase 7 f k
+private def permuteBase (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+  forceList ((List.range 16).map fun i => f i % P) fun xs => externalList xs fun xs =>
+    fullList 0 xs fun xs => fullList 1 xs fun xs => fullList 2 xs fun xs => fullList 3 xs fun xs =>
+      partialsList xs 22 fun xs => fullList 4 xs fun xs => fullList 5 xs fun xs =>
+        fullList 6 xs fun xs => fullList 7 xs fun xs => k (nth 0 xs)
 
 private theorem permute_computes (f : Nat → Nat) :
     Computes (α := α) (permuteBase f) (permute (lift f)) := by
-  have full (r : Nat) {s : State} (g : Nat → Nat) (same : lift g = s) :
-      Computes (α := α) (fullBase r g) (full r s) := same ▸ full_computes r g
-  exact (external_computes f).bind fun _ e => (full 0 _ e).bind fun _ e => (full 1 _ e).bind fun _ e =>
-    (full 2 _ e).bind fun _ e => (full 3 _ e).bind fun g e =>
-      (show Computes (partialsBase g 22) _ from e ▸ partials_computes g 22).bind fun _ e =>
-        (full 4 _ e).bind fun _ e => (full 5 _ e).bind fun _ e => (full 6 _ e).bind fun _ e => full 7 _ e
+  have start : Lists (α := α) (forceList ((List.range 16).map fun i => f i % P)) (lift f) := by
+    refine ⟨_, ?_, forceList_eq _, funext fun i => ?_⟩
+    · rw [List.length_map, List.length_range]
+    · show base (nth 0 _ i.val) = base (f i)
+      rw [nth_eq, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range i.isLt]
+      exact base_mod _
+  have full {r : Nat} (hr : r < 8) {s : State} (xs : List Nat) (size : xs.length = 16)
+      (same : lift (nth 0 xs) = s) : Lists (α := α) (fullList r xs) (full r s) :=
+    same ▸ full_lists hr size
+  have all : Lists (α := α) _ (permute (lift f)) :=
+    start.bind fun _ n e => (show Lists _ _ from e ▸ external_lists n).bind fun _ n e =>
+      (full (r := 0) (by decide) _ n e).bind fun _ n e => (full (r := 1) (by decide) _ n e).bind fun _ n e =>
+      (full (r := 2) (by decide) _ n e).bind fun _ n e => (full (r := 3) (by decide) _ n e).bind fun _ n e =>
+      (show Lists _ _ from e ▸ partials_lists n 22).bind fun _ n e =>
+      (full (r := 4) (by decide) _ n e).bind fun _ n e => (full (r := 5) (by decide) _ n e).bind fun _ n e =>
+      (full (r := 6) (by decide) _ n e).bind fun _ n e => full (r := 7) (by decide) _ n e
+  obtain ⟨xs, _, e, same⟩ := all
+  exact ⟨nth 0 xs, fun k => e fun xs => k (nth 0 xs), same⟩
 
 end Poseidon2
 
@@ -356,7 +477,7 @@ private theorem tagged_isBase (a t : Fp) (c : Prop) [Decidable c] :
     (Ef.ofBase a + if c then Ef.ofBase t else 0).isBase := by
   split <;> exact ⟨rfl, rfl⟩
 
-private noncomputable def digestThen (f : Nat → Nat) (k : Digest → α) : α :=
+private def digestThen (f : Nat → Nat) (k : Digest → α) : α :=
   lanes f fun f => permuteBase f fun g =>
     force ((g 0 + f 0) % P) fun a => force ((g 1 + f 1) % P) fun b =>
       force ((g 2 + f 2) % P) fun c => force ((g 3 + f 3) % P) fun d =>
@@ -378,7 +499,7 @@ private theorem digestThen_eq {f : Nat → Nat} {s : State} (h : lift f = s) (k 
   rfl
 
 /-- `k (merkleRoot d path)`. -/
-private noncomputable def rootThen (k : Digest → α) : List Level → Digest → α
+private def rootThen (k : Digest → α) : List Level → Digest → α
   | [], d => k d
   | v :: path, d => digestThen
       (fun i => (get (nodeState fun j => if j = v.child then d else v.digests j) i).c0.val)
@@ -391,7 +512,7 @@ private theorem rootThen_eq (k : Digest → α) : ∀ (path : List Level) (d : D
       (rootThen_eq k path _)
 
 /-- `leafState cells n`. -/
-private noncomputable def leafBase (cells : Nat → Ef) : Nat → ((Nat → Nat) → α) → α
+private def leafBase (cells : Nat → Ef) : Nat → ((Nat → Nat) → α) → α
   | 0, k => lanes (fun i => (get (leafState cells 0) i).c0.val) k
   | n + 1, k => leafBase cells n fun f => permuteBase f fun g =>
       lanes (fun i => if i < 12 then ((cells (4 * (n + 1) + i / 3)).limb (i % 3)).val else g i) k
@@ -419,7 +540,7 @@ private theorem leaf_computes (cells : Nat → Ef) :
     exact this ▸ lanes_computes _
 
 /-- `k` of the digest of a leaf with `n + 1` blocks. -/
-private noncomputable def blocksThen (cells : Nat → Ef) (n : Nat) (k : Digest → α) : α :=
+private def blocksThen (cells : Nat → Ef) (n : Nat) (k : Digest → α) : α :=
   leafBase cells n fun f => digestThen f k
 
 private theorem blocksThen_eq (cells : Nat → Ef) (n : Nat) (k : Digest → α) :
@@ -427,13 +548,13 @@ private theorem blocksThen_eq (cells : Nat → Ef) (n : Nat) (k : Digest → α)
   obtain ⟨f, e, same⟩ := leaf_computes (α := α) cells n
   exact (e _).trans (digestThen_eq same k)
 
-private noncomputable def leafThen (cells : Fin 8 → Ef) (k : Digest → α) : α :=
+private def leafThen (cells : Fin 8 → Ef) (k : Digest → α) : α :=
   blocksThen (fun i => cells (Fin.ofNat 8 i)) 1 k
 
 private theorem leafThen_eq (cells : Fin 8 → Ef) (k : Digest → α) :
     leafThen cells k = k (quaternaryLeaf8 cells) := blocksThen_eq _ 1 k
 
-private noncomputable def runThen (count : Fp) : List (Leaf × Leaf) → Digest → (Digest → α) → α
+private def runThen (count : Fp) : List (Leaf × Leaf) → Digest → (Digest → α) → α
   | [], s, k => k s
   | p :: ps, s, k => leafThen (absorb count s p) fun s => runThen count ps s k
 
@@ -444,7 +565,7 @@ private theorem runThen_eq (count : Fp) : ∀ (ps : List (Leaf × Leaf)) (s : Di
     rw [runThen, leafThen_eq, runThen_eq count ps, run, run, List.foldl_cons]
 
 /-- `aggregatePublicHash` with `quaternaryLeaf8`, evaluated strictly. -/
-private noncomputable def strictHash (leaves : List Leaf) (k : Digest → α) : Option α :=
+private def strictHash (leaves : List Leaf) (k : Digest → α) : Option α :=
   if ∃ l ∈ leaves, l.zkvm = AGGREGATE_ID then none
   else match inPairs leaves with
     | none | some [] => none
@@ -466,7 +587,7 @@ private theorem strictHash_eq (leaves : List Leaf) (k : Digest → α) :
 /-! ### Transcripts -/
 
 /-- `Sponge.block`: four cells in the rate, and one permutation. -/
-private noncomputable def blockBase (cells : Nat → Ef) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
+private def blockBase (cells : Nat → Ef) (f : Nat → Nat) (k : (Nat → Nat) → α) : α :=
   lanes (fun i => if i < 12 then ((cells (i / 3)).limb (i % 3)).val else f i) fun f => permuteBase f k
 
 private theorem block_computes (cells : Nat → Ef) (f : Nat → Nat) (d : Nat) :
@@ -481,7 +602,7 @@ private theorem block_computes (cells : Nat → Ef) (f : Nat → Nat) (d : Nat) 
   rw [Sponge.block, this]
   exact permute_computes g
 
-private noncomputable def blocksBase (m : Nat → Ef) (f : Nat → Nat) :
+private def blocksBase (m : Nat → Ef) (f : Nat → Nat) :
     Nat → ((Nat → Nat) → α) → α
   | 0, k => k f
   | b + 1, k => blocksBase m f b fun f => blockBase (fun i => m (4 * b + i)) f k
@@ -506,7 +627,7 @@ private def Plain.step : Plain → Step
   | draw x => Verifier.anyDraw x
 
 /-- Whether the sponge gives these challenges. -/
-private noncomputable def strictRuns : List Plain → (Nat → Nat) → Nat → Bool
+private def strictRuns : List Plain → (Nat → Nat) → Nat → Bool
   | [], _, _ => true
   | .absorb n m :: rest, f, _ => decide (0 < n) &&
       blocksBase (fun i => if i < n then m i else 0) f ((n + 3) / 4) fun f => strictRuns rest f 0
@@ -575,15 +696,23 @@ end
 
 open Compiled (Drift.main Drift.point Drift.alpha Drift.digits Drift.selectors)
 
+/-- `elements`, which the kernel reads faster. -/
+private def cells (xs : List (Nat × Nat × Nat)) (i : Nat) : Ef := element (nth (0, 0, 0) xs i)
+
+private theorem elements_eq : elements = cells :=
+  funext fun xs => funext fun i => congrArg element (nth_eq (0, 0, 0) xs i).symm
+
 /-- Each of the 47 digit equations has the value of the Rust constraint. -/
 theorem compiled_digits_agree : Drift.digits.length = 47 ∧
     ∀ i < 47, Digits.equation (elements Drift.main) i = elements Drift.digits i := by
+  rw [elements_eq]
   decide +kernel
 
 /-- The capacity equation of both relations. -/
 theorem compiled_capacity_agrees :
     ∀ value ∈ [Compiled.Drift.Two.capacity, Compiled.Drift.Four.capacity],
       capacity (elements Drift.selectors) driftRow (element Drift.alpha) = element value := by
+  rw [elements_eq]
   decide +kernel
 
 /-- The end of the program hash of both relations. -/
@@ -592,6 +721,7 @@ theorem compiled_hash_end_agrees :
       element Compiled.Drift.Two.hashEnd ∧
     hashEnd Compiled.Four.machine.layout Compiled.Four.machine.restarts (elements Drift.selectors) =
       element Compiled.Drift.Four.hashEnd := by
+  rw [elements_eq]
   decide +kernel
 
 /-- All selectors of both keys at a point that is not on the hypercube. -/
@@ -600,7 +730,7 @@ theorem compiled_selectors_agree :
       (elements Drift.point) i = elements Compiled.Drift.Two.selectors i) ∧
     (∀ i < Sel.COUNT, markedAtPoint Compiled.Four.machine.layout Compiled.Four.machine.restarts
       (elements Drift.point) i = elements Compiled.Drift.Four.selectors i) := by
-  simp only [← strict_selectors_eq]
+  simp only [← strict_selectors_eq, elements_eq]
   decide +kernel
 
 /-- Every chip but the digits: its equations at the exported row. The rows of a fold are
@@ -619,6 +749,7 @@ theorem compiled_chips_agree :
       elements Compiled.Drift.placed i) ∧
     ∀ i < 12, Chips.flags driftSelectors (elements Drift.main) i =
       elements Compiled.Drift.flags i := by
+  rw [elements_eq]
   decide +kernel
 
 /-- The constraints of the three permutation rows. -/
@@ -629,6 +760,7 @@ theorem compiled_permutation_rows_agree :
       elements Compiled.Drift.permutationRows 1 ∧
     Poseidon2.third (element Drift.alpha) (elements Drift.main) =
       elements Compiled.Drift.permutationRows 2 := by
+  rw [elements_eq]
   decide +kernel
 
 /-- One permutation of base elements. -/
@@ -652,8 +784,8 @@ theorem compiled_tree_hashes_agree :
     quaternaryNode (fun i => driftDigest (Compiled.Drift.Tree.children.drop (4 * i))) =
       driftDigest Compiled.Drift.Tree.node := by
   refine ⟨(leafThen_eq _ id).symm.trans ?_,
-    (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_,
-    (digestThen_eq (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_⟩ <;>
+    (digestThen_eq (s := leaf16State _) (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_,
+    (digestThen_eq (s := nodeState _) (Poseidon2.lift_eq fun _ => tagged_isBase _ _ _) id).symm.trans ?_⟩ <;>
     decide +kernel
 
 private theorem strict_root {path : List Level} {d root : Digest} (h : rootThen id path d = root) :
@@ -685,6 +817,7 @@ theorem compiled_batches_agree :
 theorem compiled_public_sum_agrees :
     Bus.publicSum (element Compiled.Drift.Bus.beta) (element Compiled.Drift.Bus.gamma)
       (elements Compiled.Drift.Bus.words) = element Compiled.Drift.Bus.publicSum := by
+  rw [elements_eq]
   decide +kernel
 
 /-- All lookup terms of both keys, with every selector on. -/
@@ -697,6 +830,7 @@ theorem compiled_terms_agree :
         elements Compiled.Drift.Bus.Four.nums k ∧
       (driftTerm Compiled.Four.machine.layout k).den (element Compiled.Drift.Bus.beta)
         (element Compiled.Drift.Bus.gamma) = elements Compiled.Drift.Bus.Four.dens k := by
+  rw [elements_eq]
   decide +kernel
 
 /-- The twelve pairs, the running sum and its start. -/
@@ -705,6 +839,7 @@ theorem compiled_lookups_agree :
       (elements Compiled.Drift.Bus.Two.dens) i = elements Compiled.Drift.Bus.Two.lookups i) ∧
     ∀ i < Bus.LOOKUPS, driftLookup (elements Compiled.Drift.Bus.Four.nums)
       (elements Compiled.Drift.Bus.Four.dens) i = elements Compiled.Drift.Bus.Four.lookups i := by
+  rw [elements_eq]
   decide +kernel
 
 /-- The whole constraint of both keys with every selector on: the chips, and after them
@@ -718,6 +853,7 @@ theorem compiled_constraint_agrees :
       (elements Compiled.Drift.Bus.Four.lookups) = element Compiled.Drift.Bus.Four.constraint := by
   simp only [driftConstraint, Bus.rowConstraint, Chips.evaluate, compiled_permutation_rows_agree.1,
     compiled_permutation_rows_agree.2.1, compiled_permutation_rows_agree.2.2]
+  rw [elements_eq]
   decide +kernel
 
 /-! ### The verifier
@@ -799,6 +935,8 @@ theorem compiled_verifier_formulas_agree :
     batch sampleRun.eta MAIN_OPENINGS sampleProof.main = element Sample.mainValue ∧
     Bus.publicSum sampleRun.beta sampleRun.gamma (fun i => Ef.ofBase (sampleWords i)) =
       element Sample.publicSum := by
+  unfold sampleProof sampleRun
+  rw [elements_eq]
   decide +kernel
 
 /-- `recursion::outer_statement` of the key and the statement of the proof. -/
@@ -810,11 +948,14 @@ theorem compiled_outer_statement_agrees :
   simp only [outerStatement, key]
   decide +kernel
 
+private theorem strict_leaf (cells : Nat → Ef) (n : Nat) :
+    quaternaryLeaf cells (n + 1) = blocksThen cells n id := (blocksThen_eq cells n id).symm
+
 /-- `quaternary::leaf` of sixteen extension elements, four blocks. The cells are the leaf that
 the first query of round one opens. -/
 theorem compiled_extension_leaf_agrees :
     quaternaryLeaf (elements Sample.leaf) 4 = driftDigest Sample.leafDigest :=
-  (blocksThen_eq _ 3 id).symm.trans (by decide +kernel)
+  (strict_leaf _ 3).trans (by decide +kernel)
 
 /-- Four entries of the middle part of `Verifier.script`. -/
 private theorem middle {α : Type} {n : Nat} (a b c : List α) (x y z p q r s : α) (d e : List α)
@@ -868,6 +1009,8 @@ theorem compiled_zerocheck_agrees :
       (element Sample.publicSum)) = element Sample.rowLookups ∧
     element Sample.rowChips + sampleRun.alpha ^ Chips.COUNT * element Sample.rowLookups =
       zerocheck sampleRun.rho sampleRun.point sampleProof.zerocheck Sample.layout.rowLog := by
+  unfold sampleProof sampleRun
+  rw [elements_eq]
   decide +kernel
 
 /-- The indices of all queries, four of round zero and three of round one, are those in the
@@ -899,6 +1042,8 @@ theorem compiled_terminal_agrees :
     terminal Sample.layout Sample.schedule sampleProof sampleRun =
       lastClaim Sample.schedule sampleProof sampleRun (element Sample.auxValue)
         (element Sample.mainValue) := by
+  unfold sampleProof sampleRun
+  rw [elements_eq]
   decide +kernel
 
 end

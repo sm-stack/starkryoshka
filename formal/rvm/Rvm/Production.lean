@@ -1,6 +1,7 @@
 import Rvm.Aggregate
 import Rvm.Memory
 import Rvm.Compiled.Production
+import Rvm.Reflect.Table
 
 /-! The commitments inside the programs of `Aggregate::KEY` and `Aggregate4::KEY`.
 
@@ -18,9 +19,12 @@ and `Canonical.disjoint`).
 
 The verifiers themselves are not here. Nothing below says that the statement of
 a child has a valid proof. -/
+noncomputable section
+
 namespace Rvm
 
 open Lean.Grind (Semiring)
+open Reflect (force force_eq select select_eq andThen andThen_eq orElse orElse_eq allBelow allBelow_sound)
 
 /-! ## The meaning of a slice -/
 
@@ -225,17 +229,17 @@ private theorem leaf_spec_map (zero : ρ 0 = 0) {p : LeafPorts}
 end
 
 /-- The new cell of each old cell. The moves cover the old cells in order. The
-tests are Boolean because the kernel evaluates those faster. -/
-private def relocate : List Move → Nat → Nat
-  | [], _ => 0
-  | m :: ms, c => bif Nat.blt c (m.source + m.count) then m.target + (c - m.source) else relocate ms c
+tests are Boolean, and the recursion is that of `List.rec`, because the kernel evaluates
+those faster. -/
+private def relocate (ms : List Move) : Nat → Nat :=
+  List.rec (motive := fun _ => Nat → Nat) (fun _ => 0) (fun m _ rest c =>
+    select (Nat.blt c (Nat.add m.source m.count)) (Nat.add m.target (Nat.sub c m.source)) (rest c)) ms
 
 /-- The old cell of a new cell, if it has one. -/
-private def origin : List Move → Nat → Option Nat
-  | [], _ => none
-  | m :: ms, x =>
-    bif Nat.ble m.target x && Nat.blt x (m.target + m.count) then some (m.source + (x - m.target))
-    else origin ms x
+private def origin (ms : List Move) : Nat → Option Nat :=
+  List.rec (motive := fun _ => Nat → Option Nat) (fun _ => none) (fun m _ rest x =>
+    select (andThen (Nat.ble m.target x) (Nat.blt x (Nat.add m.target m.count)))
+      (some (Nat.add m.source (Nat.sub x m.target))) (rest x)) ms
 
 namespace ProductionSlice
 
@@ -248,12 +252,10 @@ private def idle (top : Nat) (ms : List Move) (x : Nat) : Bool :=
 
 /-- Cell `c` keeps its place, is a constant, or can be found again. -/
 private def separate (constants : List (Nat × Nat)) (top : Nat) (ms : List Move) (c : Nat) : Bool :=
-  let x := relocate ms c
-  Nat.blt c 13 && Nat.beq x c ||
-    (!pinned top x && match origin ms x with
-      | some c' => Nat.beq c' c
-      | none => false) ||
-    constants.any fun v => Nat.beq v.1 c
+  force (relocate ms c) fun x =>
+    orElse (orElse (andThen (Nat.blt c 13) (Nat.beq x c))
+      (andThen (!pinned top x) (Option.rec (motive := fun _ => Bool) false (Nat.beq · c) (origin ms x))))
+      (constants.any fun v => Nat.beq v.1 c)
 
 private theorem not_pinned {top x : Nat} (h : (!pinned top x) = true) :
     ¬x < 13 ∧ ¬(Layout.PORTS ≤ x ∧ x < top) := by
@@ -279,15 +281,16 @@ private theorem separate_cases {constants : List (Nat × Nat)} {top : Nat} {ms :
     (c < 13 ∧ relocate ms c = c) ∨
       ((!pinned top (relocate ms c)) = true ∧ origin ms (relocate ms c) = some c) ∨
       ∃ v ∈ constants, v.1 = c := by
+  rw [separate, force_eq, orElse_eq, orElse_eq, andThen_eq, andThen_eq] at h
   rcases Bool.or_eq_true _ _ ▸ h with h | h
   · rcases Bool.or_eq_true _ _ ▸ h with h | h
     · have ⟨low, same⟩ := Bool.and_eq_true _ _ ▸ h
       exact .inl ⟨Nat.le_of_ble_eq_true low, Nat.eq_of_beq_eq_true same⟩
     · have ⟨free, back⟩ := Bool.and_eq_true _ _ ▸ h
       refine .inr (.inl ⟨free, ?_⟩)
-      split at back
-      · next eq => rw [eq, Nat.eq_of_beq_eq_true back]
-      · cases back
+      cases eq : origin ms (relocate ms c) with
+      | none => rw [eq] at back; cases back
+      | some c' => rw [eq] at back; rw [Nat.eq_of_beq_eq_true back]
   · obtain ⟨v, m, eq⟩ := List.any_eq_true.1 h
     exact .inr (.inr ⟨v, m, Nat.eq_of_beq_eq_true eq⟩)
 
@@ -326,7 +329,7 @@ private structure Embeds (p : Program) (old : List LeafPorts) (s : ProductionSli
   belowGates : ∀ g ∈ p.gates, g.a < n ∧ g.b < n ∧ g.d < n ∧ g.out < n
   belowPorts : ∀ q ∈ old, (∀ i < 4, q.program.getD i 0 < n) ∧ ∀ i < 9, q.words.getD i 0 < n
   /-- No two cells of `p` meet, except constants of one value. -/
-  separate : (List.range n).all (separate p.constants top ms) = true
+  separate : allBelow (separate p.constants top ms) n = true
   idleDots : ∀ d ∈ sharedDots, (idle top ms d.a₀ ∨ idle top ms d.b₀) ∧
     (idle top ms d.a₁ ∨ idle top ms d.b₁) ∧ (idle top ms d.a₂ ∨ idle top ms d.b₂) ∧
     idle top ms d.d ∧ idle top ms d.out
@@ -431,7 +434,7 @@ private theorem Embeds.extends (e : Embeds p ports s ports' ms dots gates n top)
     (h : p.Satisfies C F words a) : ∀ c < n, s.extend ms a (relocate ms c) = a c := by
   have zero : a 0 = 0 := h.pinned.fixed _ e.fixed.2.1
   intro c hc
-  rcases separate_cases (List.all_eq_true.1 e.separate c (List.mem_range.2 hc)) with
+  rcases separate_cases (allBelow_sound e.separate c hc) with
     ⟨low, same⟩ | ⟨free, back⟩ | ⟨v, m, rfl⟩
   · rw [same, extend_low low]
   · rw [extend_free e.lastConstant free, back]
@@ -527,15 +530,95 @@ end
 
 /-! ## The two programs -/
 
+/-- These rows have the input, the output and the width of these digits, in this order. -/
+private def sameDigits (ρ : Nat → Nat) : List RowChunk → List DigitRow → Bool
+  | [], [] => true
+  | r :: rs, d :: ds => (match digitFields r.words with
+      | some e => Nat.beq e.input (ρ d.input) && (Nat.beq e.output (ρ d.output) && Nat.beq e.width d.width)
+      | none => false) && sameDigits ρ rs ds
+  | _, _ => false
+
+private theorem same_digits {ρ : Nat → Nat} : ∀ {rs : List RowChunk} {ds : List DigitRow},
+    sameDigits ρ rs ds = true →
+      (rs.map fun r => decodeDigitRow r.words.chunk) = ds.map fun d => some (d.map ρ)
+  | [], [], _ => rfl
+  | r :: rs, d :: ds, h => by
+    rw [sameDigits, Bool.and_eq_true] at h
+    obtain ⟨first, rest⟩ := h
+    split at first
+    · next e fields =>
+      simp only [Bool.and_eq_true] at first
+      obtain ⟨input, output, width⟩ := first
+      rw [List.map_cons, List.map_cons, digit_fields_sound fields, same_digits rest]
+      obtain ⟨i, o, w⟩ := e
+      obtain rfl := Nat.eq_of_beq_eq_true input
+      obtain rfl := Nat.eq_of_beq_eq_true output
+      obtain rfl := Nat.eq_of_beq_eq_true width
+      rfl
+    · cases first
+  | [], _ :: _, h | _ :: _, [], h => nomatch h
+
+private theorem folds2 : Compiled.Production.Two.slice.foldRows =
+    Compiled.Commit2.program.folds.map fun f => some (f.map (relocate Compiled.Production.Two.moves)) := by
+  decide +kernel
+
+private theorem digits2 : Compiled.Production.Two.slice.digitRows =
+    Compiled.Commit2.program.digits.map fun d => some (d.map (relocate Compiled.Production.Two.moves)) :=
+  same_digits (by decide +kernel)
+
 private theorem embeds2 : Embeds Compiled.Commit2.program Compiled.Commit2.ports
     Compiled.Production.Two.slice Compiled.Production.Two.ports Compiled.Production.Two.moves
     Compiled.Production.Two.sharedDots Compiled.Production.Two.sharedGates 252 288 := by
-  constructor <;> decide +kernel
+  constructor
+  case folds => exact folds2
+  case digits => exact digits2
+  all_goals decide +kernel
+
+private theorem folds4 : Compiled.Production.Four.slice.foldRows =
+    Compiled.Commit4.program.folds.map fun f => some (f.map (relocate Compiled.Production.Four.moves)) := by
+  decide +kernel
+
+private theorem digits4 : Compiled.Production.Four.slice.digitRows =
+    Compiled.Commit4.program.digits.map fun d => some (d.map (relocate Compiled.Production.Four.moves)) :=
+  same_digits (by decide +kernel)
 
 private theorem embeds4 : Embeds Compiled.Commit4.program Compiled.Commit4.ports
     Compiled.Production.Four.slice Compiled.Production.Four.ports Compiled.Production.Four.moves
     Compiled.Production.Four.sharedDots Compiled.Production.Four.sharedGates 467 288 := by
-  constructor <;> decide +kernel
+  constructor
+  case folds => exact folds4
+  case digits => exact digits4
+  all_goals decide +kernel
+
+/-- The words and the entries of a slice. -/
+private def canonicalWords (s : ProductionSlice) : Bool :=
+  s.values.all (Nat.blt · P) && s.folds.all (fun r => controlCheck r.first && controlCheck r.second) &&
+    (s.digits ++ s.dots ++ s.gates ++ s.chains).all (controlCheck ·.words)
+
+private theorem canonical_words {s : ProductionSlice} (h : canonicalWords s = true) :
+    (∀ w ∈ s.values ++ s.folds.flatMap (fun r => r.first.words ++ r.second.words) ++
+      (s.digits ++ s.dots ++ s.gates ++ s.chains).flatMap (·.words.words), w < P) ∧
+    (∀ r ∈ s.folds,
+      ValidControl (unpackControl r.first.chunk) ∧ ValidControl (unpackControl r.second.chunk)) ∧
+    ∀ r ∈ s.digits ++ s.dots ++ s.gates ++ s.chains, ValidControl (unpackControl r.words.chunk) := by
+  simp only [canonicalWords, Bool.and_eq_true, List.all_eq_true] at h
+  obtain ⟨⟨values, folds⟩, rows⟩ := h
+  refine ⟨fun w m => ?_, fun r m => ⟨(control_check_sound (folds r m).1).2,
+    (control_check_sound (folds r m).2).2⟩, fun r m => (control_check_sound (rows r m)).2⟩
+  rcases List.mem_append.1 m with m | m
+  · rcases List.mem_append.1 m with m | m
+    · exact Nat.le_of_ble_eq_true (values w m)
+    · obtain ⟨r, m, hw⟩ := List.mem_flatMap.1 m
+      rcases List.mem_append.1 hw with hw | hw
+      · exact (control_check_sound (folds r m).1).1 w hw
+      · exact (control_check_sound (folds r m).2).1 w hw
+  · obtain ⟨r, m, hw⟩ := List.mem_flatMap.1 m
+    exact (control_check_sound (rows r m)).1 w hw
+
+private theorem none_not_mem {α β : Type} {f : α → β} {xs : List α} {ys : List (Option β)}
+    (h : ys = xs.map fun x => some (f x)) : none ∉ ys := fun m => by
+  obtain ⟨_, _, e⟩ := List.mem_map.1 (h ▸ m)
+  cases e
 
 end ProductionSlice
 
@@ -554,9 +637,23 @@ theorem aggregate_commit_slices_canonical :
     ⟨.tail _ (.tail _ (.head _)), .tail _ (.tail _ (.tail _ (.head _)))⟩
   have four : (2, 0, 1, 0) ∈ Four.slice.fixed ∧ (3, 0, 0, 1) ∈ Four.slice.fixed :=
     ⟨.tail _ (.tail _ (.head _)), .tail _ (.tail _ (.tail _ (.head _)))⟩
-  exact ⟨⟨by constructor <;> decide +kernel, by decide +kernel,
+  have ⟨words₂, folds₂, entries₂⟩ := canonical_words (s := Two.slice) (by decide +kernel)
+  have ⟨words₄, folds₄, entries₄⟩ := canonical_words (s := Four.slice) (by decide +kernel)
+  exact ⟨⟨by
+      constructor
+      case words => exact words₂
+      case foldEntries => exact folds₂
+      case entries => exact entries₂
+      case decodes => exact ⟨none_not_mem folds2, none_not_mem digits2⟩
+      all_goals decide +kernel, by decide +kernel,
       two, by decide +kernel, by decide +kernel, by decide +kernel⟩,
-    ⟨by constructor <;> decide +kernel, by decide +kernel,
+    ⟨by
+      constructor
+      case words => exact words₄
+      case foldEntries => exact folds₄
+      case entries => exact entries₄
+      case decodes => exact ⟨none_not_mem folds4, none_not_mem digits4⟩
+      all_goals decide +kernel, by decide +kernel,
       four, by decide +kernel, by decide +kernel, by decide +kernel⟩⟩
 
 /-- Both slices name the fixed and public cells of every machine. -/

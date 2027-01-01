@@ -451,10 +451,7 @@ theorem Accepted.gate_row (h : T.Accepted l restarts program words) {r : Nat}
     (low : l.gatesStart ≤ r) (high : r < l.memoryStart) :
     ∀ g ∈ decodeGateRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l) := by
   have order := h.valid.order
-  have block : l.block r = some 17 := by
-    unfold Layout.block
-    repeat' split
-    all_goals first | rfl | omega
+  have block : l.block r = some 17 := (Layout.block_iff h.valid r).2.2.2.2.2.2.2.2.1.2 ⟨low, high⟩
   have entries := fun k => h.wired_row (.inr (.inr rfl)) (by omega) high block k (.inr (by decide))
   have control : unpackControl (T.absorbed (r - l.programStart)) = fun k : Fin 16 => T.addresses r k :=
     funext fun k => (entries k).1
@@ -476,10 +473,7 @@ theorem Accepted.dot_row (h : T.Accepted l restarts program words) {r : Nat}
     (low : l.dotsStart ≤ r) (high : r < l.sboxesStart) :
     ∀ g ∈ decodeDotRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l) := by
   have order := h.valid.order
-  have block : l.block r = some 15 := by
-    unfold Layout.block
-    repeat' split
-    all_goals first | rfl | omega
+  have block : l.block r = some 15 := (Layout.block_iff h.valid r).2.2.2.2.2.2.1.2 ⟨low, high⟩
   have entries := fun k => h.wired_row (.inl rfl) (by omega) (by omega) block k (.inr (by decide))
   have control : unpackControl (T.absorbed (r - l.programStart)) = fun k : Fin 16 => T.addresses r k :=
     funext fun k => (entries k).1
@@ -503,10 +497,7 @@ theorem Accepted.sbox_row (h : T.Accepted l restarts program words) {r : Nat}
     (∀ g ∈ decodeSboxRow (T.absorbed (r - l.programStart)), g.Holds (T.memory l)) ∧
       ∀ i < 4, port (T.row r) (12 + i) = (port (T.row r) i + port (T.row r) (4 + i)) ^ 3 := by
   have order := h.valid.order
-  have block : l.block r = some 16 := by
-    unfold Layout.block
-    repeat' split
-    all_goals first | rfl | omega
+  have block : l.block r = some 16 := (Layout.block_iff h.valid r).2.2.2.2.2.2.2.1.2 ⟨low, high⟩
   have entry := fun k (hk : k.val < 12) =>
     h.wired_row (.inr (.inl rfl)) (by omega) (by omega) block k (.inl hk)
   have lanes := Chips.sbox_equations_iff.1 fun i hi => by
@@ -543,10 +534,7 @@ theorem Accepted.equality_row (h : T.Accepted l restarts program words) {r : Nat
     (low : l.equalityStart ≤ r) (high : r < l.dotsStart) :
     (decodeEqualityRow (T.absorbed (r - l.programStart))).Holds (T.memory l) := by
   have order := h.valid.order
-  have block : l.block r = some 14 := by
-    unfold Layout.block
-    repeat' split
-    all_goals first | rfl | omega
+  have block : l.block r = some 14 := (Layout.block_iff h.valid r).2.2.2.2.2.1.2 ⟨low, high⟩
   obtain ⟨K, hK, kind⟩ := Bus.row_kind h.valid restarts r
   have s := fun i m => kind i m
   obtain rfl := Bus.single_kinds K hK 14 (by decide) (by decide) ((s _ (by decide)).symm.trans
@@ -621,10 +609,7 @@ theorem Accepted.digit_row (h : T.Accepted l restarts program words) {r : Nat}
     (decode : decodeDigitRow (T.absorbed (r - l.programStart)) = some d) :
     d.Holds (T.memory l) := by
   have order := h.valid.order
-  have block : l.block r = some 13 := by
-    unfold Layout.block
-    repeat' split
-    all_goals first | rfl | omega
+  have block : l.block r = some 13 := (Layout.block_iff h.valid r).2.2.2.2.1.2 ⟨low, high⟩
   have satisfied : Digits.Satisfied (T.row r) := fun i hi => by
     have e := h.chips r (by omega) (0 + i) (by unfold Chips.COUNT; omega)
     rw [chip_block h.valid h.restartsValid (by omega) (by omega) block (by decide),
@@ -806,28 +791,16 @@ private structure FoldReads (l : Layout) (T : Trace) (base : Bool) (r : Nat) : P
 private theorem fold_blocks (valid : l.Valid) {base : Bool} {r : Nat}
     (block : l.block r = some (if base then 9 else 11)) :
     l.block (r + 1) = some (if base then 10 else 12) ∧ r + 1 < l.memoryStart := by
-  have order := valid.order
-  unfold Layout.block at block ⊢
-  cases base <;> simp only [Sel.BASE, Sel.EXT, Sel.DIGITS, Sel.EQUALITY, Sel.DOT, Sel.SBOX, Sel.GATE,
-    Sel.MEMORY, Bool.false_eq_true, ite_false, ite_true] at block ⊢
-  · split at block
-    · have := Option.some.inj block
-      omega
-    · split at block
-      · have := Option.some.inj block
-        rw [ite_eq_right (by omega), ite_eq_left (by omega), show (r + 1) % 2 = 1 by omega]
-        exact ⟨rfl, by omega⟩
-      · repeat' split at block
-        all_goals first | exact absurd (Option.some.inj block) (by decide) | cases block
-  · split at block
-    · have := Option.some.inj block
-      rw [ite_eq_left (by omega), show (r + 1) % 2 = 1 by omega]
-      exact ⟨rfl, by omega⟩
-    · split at block
-      · have := Option.some.inj block
-        omega
-      · repeat' split at block
-        all_goals first | exact absurd (Option.some.inj block) (by decide) | cases block
+  have ⟨_, _, o₂, o₃, o₄, o₅, o₆, o₇, _, _, _, even, even', _⟩ := valid.order
+  have here := Layout.block_iff valid r
+  have next := Layout.block_iff valid (r + 1)
+  cases base with
+  | false =>
+    have ⟨⟨low, high⟩, parity⟩ := here.2.2.1.1 block
+    exact ⟨next.2.2.2.1.2 (by omega), by omega⟩
+  | true =>
+    have ⟨high, parity⟩ := here.1.1 block
+    exact ⟨next.2.1.2 (by omega), by omega⟩
 
 private theorem Accepted.fold_reads (h : T.Accepted l restarts program words) {base : Bool} {r : Nat}
     (low : l.programStart ≤ r) (block : l.block r = some (if base then 9 else 11)) :
@@ -1255,29 +1228,20 @@ private theorem Requests.position {base : Bool} {r i : Nat} (req : Requests l ba
     (valid : l.Valid) : ∃ j, r = l.programStart + 2 * j + 1 ∧
       l.block (l.programStart + 2 * j) = some (if base then 9 else 11) ∧
       if base then j < l.baseFolds else l.baseFolds ≤ j ∧ j < l.baseFolds + l.extFolds := by
-  have order := valid.order
+  have ⟨_, _, _, _, _, _, _, _, _, _, even, _⟩ := valid.order
   obtain ⟨low, block, -⟩ := req
   have ext : l.extStart = l.programStart + 2 * l.baseFolds := rfl
   have digits : l.digitsStart = l.extStart + 2 * l.extFolds := rfl
-  unfold Layout.block at block ⊢
-  split at block
-  · have := Option.some.inj block
-    refine ⟨(r - l.programStart) / 2, ?_⟩
-    rw [ite_eq_left (by omega)]
-    cases base <;> simp only [Sel.BASE, Bool.false_eq_true, ite_false, ite_true] at this ⊢
-    · omega
-    · exact ⟨by omega, congrArg some (by omega), by omega⟩
-  · split at block
-    · have := Option.some.inj block
-      refine ⟨(r - l.programStart) / 2, ?_⟩
-      rw [ite_eq_right (by omega), ite_eq_left (by omega)]
-      cases base <;> simp only [Sel.EXT, Bool.false_eq_true, ite_false, ite_true] at this ⊢
-      · exact ⟨by omega, congrArg some (by omega), by omega, by omega⟩
-      · omega
-    · repeat' split at block
-      all_goals first
-        | exact absurd (Option.some.inj block) (by cases base <;> decide)
-        | cases block
+  have here := Layout.block_iff valid r
+  have first := Layout.block_iff valid (l.programStart + 2 * ((r - l.programStart) / 2))
+  refine ⟨(r - l.programStart) / 2, ?_⟩
+  cases base with
+  | false =>
+    have ⟨⟨_, _⟩, _⟩ := here.2.2.2.1.1 block
+    exact ⟨by omega, first.2.2.1.2 (by omega), show _ ∧ _ by omega⟩
+  | true =>
+    have ⟨_, _⟩ := here.2.1.1 block
+    exact ⟨by omega, first.1.2 (by omega), show _ < _ by omega⟩
 
 /-- In a list of disjoint ranges in order, no range starts inside another one. -/
 private theorem disjoint_alone : ∀ {ps : List (Nat × Nat)}, (∀ p ∈ ps, p.1 ≤ p.2) →
@@ -1404,11 +1368,8 @@ theorem Accepted.slice_satisfies (h : T.Accepted l restarts program words) {s : 
     match e : decodeFoldRow c.first.chunk c.second.chunk with
     | none => exact absurd (e ▸ m) canonical.decodes.1
     | some f =>
-      have block : l.block (l.programStart + c.index) = some 11 := by
-        unfold Layout.block
-        rw [ite_eq_right (by omega), ite_eq_left (by omega),
-          show (l.programStart + c.index) % 2 = 0 by omega]
-        rfl
+      have block : l.block (l.programStart + c.index) = some 11 :=
+        (Layout.block_iff h.valid _).2.2.1.2 (by omega)
       have block' := (fold_blocks (base := false) h.valid block).1
       obtain ⟨_, _, opens⟩ := h.extension_fold_row (Nat.le_add_right _ _) block
         (by rw [back, Nat.add_assoc, back, first, second, e])

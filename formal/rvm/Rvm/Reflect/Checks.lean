@@ -7,6 +7,8 @@ digit rows or with 64 squarings. `Checks::outside` squares a point up to two exp
 inverts two differences. `checkRegular` replays both for all cells that Rust treats so, and
 gives `RecursiveVerifier.CheckRows` in either mode. The squarings are a loop over one cell, so
 no power is ever evaluated: the induction is on `pow2`. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay

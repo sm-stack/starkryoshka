@@ -251,4 +251,159 @@ def decodeBaseFoldRow (first second : Chunk) : Option BaseFoldRow :=
     some ⟨c 12, c 13, c 14, d 0, d 1, d 12, d 13, d 14, d 15, d 4 + 1 - d 2, d 5 + 1 - d 3⟩
   else none
 
+/-! ## Checks on numerals
+
+The kernel evaluates these. It divides numerals directly, and unfolds neither `Fp` nor `Fin`. -/
+
+/-- Entry `i` of a word. The numerals are those that the kernel divides directly. -/
+def entry16 (w i : Nat) : Nat :=
+  Nat.mod (Nat.div (Nat.mod w 18446744069414584321) (Nat.pow 2 (Nat.mul 16 i))) 65536
+
+theorem entry16_eq (w i : Nat) : entry16 w i = limb16 (Fp.ofNat w) i := rfl
+
+/-- All entries of a word that is below `2^63` and has no bit of this mask are below `2^15`. -/
+def wordCheck (w : Nat) : Bool :=
+  Nat.blt w 9223372036854775808 && Nat.beq (Nat.land w 9223512776490647552) 0
+
+private theorem blt_iff {m n : Nat} : Nat.blt m n = true ↔ m < n :=
+  ⟨Nat.le_of_ble_eq_true, Nat.ble_eq_true_of_le⟩
+
+private theorem word_check {w : Nat} (h : wordCheck w = true) : w < P ∧ ∀ i < 4, entry16 w i < 2 ^ 15 := by
+  rw [wordCheck, Bool.and_eq_true, blt_iff] at h
+  obtain ⟨small, mask⟩ := h
+  have := P_val
+  have lt : w < P := by omega
+  refine ⟨lt, fun i hi => ?_⟩
+  have zero : ∀ b, (w &&& 9223512776490647552).testBit b = false := fun b => by
+    rw [show w &&& 9223512776490647552 = 0 from Nat.eq_of_beq_eq_true mask, Nat.zero_testBit]
+  have bit (b : Nat) (set : (9223512776490647552 : Nat).testBit b = true) : w / 2 ^ b % 2 = 0 := by
+    have := zero b
+    rw [Nat.testBit_and, set, Bool.and_true, Nat.testBit_eq_decide_div_mod_eq,
+      decide_eq_false_iff_not] at this
+    omega
+  have b₀ := bit 15 (by decide)
+  have b₁ := bit 31 (by decide)
+  have b₂ := bit 47 (by decide)
+  have b₃ := bit 63 (by decide)
+  show w % 18446744069414584321 / 2 ^ (16 * i) % 65536 < _
+  rw [Nat.mod_eq_of_lt (Nat.lt_of_lt_of_eq lt P_val)]
+  match i, hi with
+  | 0, _ | 1, _ | 2, _ | 3, _ => dsimp only [Nat.reduceMul, Nat.reducePow] at *; omega
+
+/-- All entries of all four words are below `2^15`. -/
+def controlCheck (w : Packed) : Bool :=
+  wordCheck w.1 && (wordCheck w.2.1 && (wordCheck w.2.2.1 && wordCheck w.2.2.2))
+
+/-- All four words are below the modulus. -/
+def wordsCheck (w : Packed) : Bool :=
+  Nat.blt w.1 18446744069414584321 && (Nat.blt w.2.1 18446744069414584321 &&
+    (Nat.blt w.2.2.1 18446744069414584321 && Nat.blt w.2.2.2 18446744069414584321))
+
+theorem control_check_sound {w : Packed} (h : controlCheck w = true) :
+    (∀ x ∈ w.words, x < P) ∧ ValidControl (unpackControl w.chunk) := by
+  simp only [controlCheck, Bool.and_eq_true] at h
+  have ⟨h₀, h₁, h₂, h₃⟩ := h
+  refine ⟨?_, fun i => ?_⟩
+  · simp only [Packed.words, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+      and_true]
+    exact ⟨(word_check h₀).1, (word_check h₁).1, (word_check h₂).1, (word_check h₃).1⟩
+  · have low : i.val % 4 < 4 := Nat.mod_lt _ (by decide)
+    unfold unpackControl
+    generalize e : (⟨(i.val / 4 + 1) % 4, Nat.mod_lt _ (by decide)⟩ : Fin 4) = k
+    match k with
+    | 0 => exact (word_check h₀).2 _ low
+    | 1 => exact (word_check h₁).2 _ low
+    | 2 => exact (word_check h₂).2 _ low
+    | 3 => exact (word_check h₃).2 _ low
+
+theorem words_check_sound {w : Packed} (h : wordsCheck w = true) : ∀ x ∈ w.words, x < P := by
+  simp only [wordsCheck, Bool.and_eq_true, blt_iff] at h
+  simp only [Packed.words, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+    and_true]
+  exact h
+
+/-- The input, the output and the width of a digit row, if its flags are `1, …, 1, 0, …, 0`. -/
+def digitFields (w : Packed) : Option DigitRow :=
+  let row := fun flags => bif Nat.blt w.1 4294967296 && Nat.beq w.2.2.2 0 then
+    some ⟨entry16 w.1 0, entry16 w.1 1, Digits.MIN + flags⟩ else none
+  bif Nat.beq w.2.2.1 0 then
+    bif Nat.beq w.2.1 0 then row 0 else
+    bif Nat.beq w.2.1 1 then row 1 else
+    bif Nat.beq w.2.1 65537 then row 2 else
+    bif Nat.beq w.2.1 4295032833 then row 3 else
+    bif Nat.beq w.2.1 281479271743489 then row 4 else none
+  else bif Nat.beq w.2.1 281479271743489 then
+    bif Nat.beq w.2.2.1 1 then row 5 else
+    bif Nat.beq w.2.2.1 65537 then row 6 else none
+  else none
+
+/-- The words `b` and `c` have `flags` flags, and nothing else. -/
+private def Flags (flags b c : Nat) : Prop :=
+  [limb16 (Fp.ofNat b) 0, limb16 (Fp.ofNat b) 1, limb16 (Fp.ofNat b) 2,
+      limb16 (Fp.ofNat b) 3, limb16 (Fp.ofNat c) 0, limb16 (Fp.ofNat c) 1] =
+        (List.range 6).map (fun i => if i < flags then 1 else 0) ∧
+    limb16 (Fp.ofNat c) 2 = 0 ∧ limb16 (Fp.ofNat c) 3 = 0 ∧
+    limb16 (Fp.ofNat b) 0 + limb16 (Fp.ofNat b) 1 + limb16 (Fp.ofNat b) 2 +
+      limb16 (Fp.ofNat b) 3 + limb16 (Fp.ofNat c) 0 + limb16 (Fp.ofNat c) 1 = flags
+
+private instance (flags b c : Nat) : Decidable (Flags flags b c) :=
+  inferInstanceAs (Decidable (_ ∧ _ ∧ _ ∧ _))
+
+private theorem digit_fields_row {a flags b c : Nat} {d : DigitRow} (ha : a < 4294967296)
+    (known : Flags flags b c)
+    (e : some (DigitRow.mk (entry16 a 0) (entry16 a 1) (Digits.MIN + flags)) = some d) :
+    decodeDigitRow (Packed.chunk (a, b, c, 0)) = some d := by
+  obtain ⟨flagged, c₂, c₃, sum⟩ := known
+  have := P_val
+  have a₂ : limb16 (Fp.ofNat a) 2 = 0 := by
+    show a % 18446744069414584321 / 2 ^ 32 % 65536 = 0
+    omega
+  have a₃ : limb16 (Fp.ofNat a) 3 = 0 := by
+    show a % 18446744069414584321 / 2 ^ 48 % 65536 = 0
+    omega
+  rw [← e, decodeDigitRow]
+  rw [show unpackControl (Packed.chunk (a, b, c, 0)) 0 = limb16 (Fp.ofNat b) 0 from rfl,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 1 = limb16 (Fp.ofNat b) 1 from rfl,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 2 = limb16 (Fp.ofNat b) 2 from rfl,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 3 = limb16 (Fp.ofNat b) 3 from rfl,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 4 = limb16 (Fp.ofNat c) 0 from rfl,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 5 = limb16 (Fp.ofNat c) 1 from rfl, sum, flagged,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 6 = limb16 (Fp.ofNat c) 2 from rfl, c₂,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 7 = limb16 (Fp.ofNat c) 3 from rfl, c₃,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 14 = limb16 (Fp.ofNat a) 2 from rfl, a₂,
+    show unpackControl (Packed.chunk (a, b, c, 0)) 15 = limb16 (Fp.ofNat a) 3 from rfl, a₃]
+  refine ite_eq_left ⟨rfl, ?_⟩
+  show [0, 0, limb16 (Fp.ofNat 0) 0, limb16 (Fp.ofNat 0) 1, limb16 (Fp.ofNat 0) 2,
+    limb16 (Fp.ofNat 0) 3, 0, 0] = List.replicate 8 0
+  decide
+
+theorem digit_fields_sound {w : Packed} {d : DigitRow} (h : digitFields w = some d) :
+    decodeDigitRow w.chunk = some d := by
+  obtain ⟨a, b, c, e⟩ := w
+  have row {flags b c : Nat} (known : Flags flags b c)
+      (k : (bif Nat.blt a 4294967296 && Nat.beq e 0 then
+        some (DigitRow.mk (entry16 a 0) (entry16 a 1) (Digits.MIN + flags)) else none) = some d) :
+      decodeDigitRow (Packed.chunk (a, b, c, e)) = some d := by
+    cases t : Nat.blt a 4294967296 && Nat.beq e 0
+    · rw [t] at k
+      cases k
+    · rw [t] at k
+      have ⟨small, zero⟩ := Bool.and_eq_true _ _ ▸ t
+      rw [Nat.eq_of_beq_eq_true zero]
+      exact digit_fields_row (blt_iff.1 small) known k
+  have pick {x n : Nat} {u v : Option DigitRow} {G : Prop} (yes : x = n → u = some d → G)
+      (no : v = some d → G) (k : (bif Nat.beq x n then u else v) = some d) : G := by
+    cases t : Nat.beq x n <;> rw [t] at k
+    · exact no k
+    · exact yes (Nat.eq_of_beq_eq_true t) k
+  have stop {G : Prop} (k : none = some d) : G := by cases k
+  revert h
+  unfold digitFields
+  refine pick (fun c₀ => ?_) (pick (fun b₀ => ?_) stop)
+  · subst c₀
+    refine pick ?_ (pick ?_ (pick ?_ (pick ?_ (pick ?_ stop)))) <;> intro b₀ <;> subst b₀ <;>
+      exact row (by decide)
+  · subst b₀
+    refine pick ?_ (pick ?_ stop) <;> intro c₀ <;> subst c₀ <;> exact row (by decide)
+
 end Rvm

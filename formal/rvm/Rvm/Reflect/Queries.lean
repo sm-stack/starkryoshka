@@ -10,6 +10,8 @@ domain, the batching coin and both cells of each root.
 
 That a fold authenticates its leaf is part of `FullProgram.Realizes`. So the conclusion
 `checkQueries_sound` has opened leaves with their paths, for every query of every round. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -179,7 +181,7 @@ theorem checkIndices_sound (h : p.Realizes l words a) (query : Nat → Nat) (wid
       exact this
 
 private theorem each_index {test : Nat → Nat → Bool} : ∀ {cs : List Nat} {j : Nat},
-    eachIndex test cs j = true → ∀ i < cs.length, test (cs.getD i 0) (j + i) = true
+    eachIndex test cs j = true → ∀ i < cs.length, test (nth 0 cs i) (j + i) = true
   | [], _, _, _, hi => absurd hi (Nat.not_lt_zero _)
   | c :: cs, j, e, i, hi => by
     rw [eachIndex, force_eq, Bool.and_eq_true] at e
@@ -236,7 +238,7 @@ theorem checkRoundQueries_sound (h : p.Realizes l words a) (s : WhirSchedule) (�
   rw [size] at each
   have cells {f : Nat} (j : Nat) (hj : j < s.queryCount i) {coins' value : Nat}
       (c : coins' = coins + FOLD_LOG * i) (v : value = run.value i j)
-      (x : f = indices.getD j 0) : RecursiveVerifier.QueryCells s a (run.run a) coins' value f
+      (x : f = nth 0 indices j) : RecursiveVerifier.QueryCells s a (run.run a) coins' value f
         generator i j := by
     refine ⟨?_, g, fun k hk => ?_, by rw [v]; rfl⟩
     · have := digits j hj
@@ -268,7 +270,7 @@ theorem checkRoundQueries_sound (h : p.Realizes l words a) (s : WhirSchedule) (�
   · subst zero
     have := each j hj
     rw [Nat.zero_add] at this
-    have this : tableCheck p l π run _ generator (indices.getD j 0) j (rows.table j) = true := this
+    have this : tableCheck p l π run _ generator (nth 0 indices j) j (rows.table j) = true := this
     unfold tableCheck at this
     rw [Bool.and_eq_true] at this
     obtain ⟨lt, ok⟩ := this

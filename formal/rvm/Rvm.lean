@@ -127,6 +127,8 @@ import Rvm.Verifier
 #print axioms Rvm.from_point_eq_mle
 #print axioms Rvm.below_mod_eq_mle
 #print axioms Rvm.Layout.Valid.order
+#print axioms Rvm.Layout.block_cases
+#print axioms Rvm.Layout.block_iff
 #print axioms Rvm.Layout.selectors_at_point_eq_mle
 #print axioms Rvm.Layout.selectors_at_point_eq_row
 
@@ -294,6 +296,7 @@ import Rvm.Verifier
 #print axioms Rvm.Soundcalc.grinding_count
 #print axioms Rvm.Soundcalc.grinding_prob_eq
 
+#print axioms Rvm.Soundcalc.WhirConfig.whirUnion_with
 #print axioms Rvm.Soundcalc.WhirConfig.missAll_mono
 #print axioms Rvm.Soundcalc.WhirConfig.errorAt_mono
 #print axioms Rvm.Soundcalc.WhirConfig.whirUnionAt_mono
@@ -304,6 +307,7 @@ import Rvm.Verifier
 #print axioms Rvm.Soundcalc.WhirConfig.exactListSizeSq_le
 
 #print axioms Rvm.Soundcalc.aggregateLayerFromSpec_eq
+#print axioms Rvm.Soundcalc.rvmLayerError_with
 #print axioms Rvm.Soundcalc.rvm_sizes_agree
 #print axioms Rvm.Soundcalc.rvm_rounds
 #print axioms Rvm.Soundcalc.all_rvm_schedules_valid
@@ -547,6 +551,8 @@ import Rvm.Verifier
 #print axioms Rvm.Layout.chunk_rows
 #print axioms Rvm.Layout.Valid.chunks_eq
 #print axioms Rvm.entry16_eq
+#print axioms Rvm.control_check_sound
+#print axioms Rvm.words_check_sound
 #print axioms Rvm.digit_fields_sound
 #print axioms Rvm.fold_fields_sound
 #print axioms Rvm.base_fold_fields_sound
@@ -559,6 +565,7 @@ import Rvm.Verifier
 #print axioms Rvm.FullProgram.Canonical.chains_disjoint
 #print axioms Rvm.FullProgram.canonical_of_checks
 #print axioms Rvm.FullProgram.canonical_check_sound
+#print axioms Rvm.FullProgram.wordAt_eq
 
 #print axioms Rvm.FullProgram.Canonical.chain_slice
 #print axioms Rvm.FullProgram.covers_check_sound
@@ -569,8 +576,17 @@ import Rvm.Verifier
 #print axioms Rvm.Trace.Accepted.covered_slice_satisfies
 
 #print axioms Rvm.Reflect.force_eq
+#print axioms Rvm.Reflect.select_eq
+#print axioms Rvm.Reflect.andThen_eq
+#print axioms Rvm.Reflect.andThen_iff
+#print axioms Rvm.Reflect.orElse_eq
+#print axioms Rvm.Reflect.nth_eq
+#print axioms Rvm.Reflect.nth_eq_get
+#print axioms Rvm.Reflect.nth_drop
 #print axioms Rvm.Reflect.allBelow_sound
+#print axioms Rvm.Reflect.allBelow_of
 #print axioms Rvm.Reflect.Table.entry_eq
+#print axioms Rvm.Reflect.Table.word_eq
 #print axioms Rvm.Reflect.Table.all_get
 #print axioms Rvm.Reflect.Table.all_node
 

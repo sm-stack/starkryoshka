@@ -16,13 +16,16 @@ one changes one thing in a certificate or in a program, and the kernel finds tha
 
 The certificates are that of child 0 of `Aggregate::KEY` and that of `Aggregate::SHRINK_PROGRAM`.
 Where only one part of a check can fail, the kernel evaluates this part alone. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Compiled.Verifier
 
-/-- The table with another entry at position `i`. -/
-def Table.replace {α : Type} (x : α) : Table α → Nat → Table α
-  | .page xs, i => .page (xs.set i x)
+/-- The table with another chunk at position `i`. -/
+def Table.replace (x : Packed) : Table → Nat → Table
+  | .page size bits, i => .page size (bits - Table.pack [Table.entry bits i] * 2 ^ (256 * i) +
+      Table.pack [x] * 2 ^ (256 * i))
   | .node left low high, i =>
     bif Nat.blt i left then .node left (low.replace x i) high
     else .node left low (high.replace x (i - left))
@@ -84,7 +87,22 @@ theorem tampered_certificates_refused :
       { Child1.certificate with input := good.input, output := good.output },
       { good with selectors := good.selectors.set 23 0 }],
       verifyChild program c = false) := by
-  decide +kernel
+  have h₁ : ∀ c ∈ [
+      { good with evidence.description := good.evidence.description.reverse },
+      { good with evidence.tape := .gate 0 :: good.evidence.tape },
+      { good with evidence.coins := good.evidence.coins.drop 1 }], tape program c = false := by
+    decide +kernel
+  have h₂ : ∀ c ∈ [{ good with claim := good.claim + 1 }, { good with sums := good.weights }],
+      claims program c = false := by decide +kernel
+  have h₃ : ∀ c ∈ [{ Child1.certificate with input := good.input, output := good.output }],
+      tape program c = false := by decide +kernel
+  have h₄ : ∀ c ∈ [{ good with selectors := good.selectors.set 23 0 }],
+      openedRow program c = false := by decide +kernel
+  show ∀ c ∈ [_, _, _] ++ ([_, _] ++ ([_] ++ [_])), _
+  simp only [List.forall_mem_append]
+  exact ⟨fun c m => refused_child (.inl (h₁ c m)), fun c m => refused_child (.inr (.inl (h₂ c m))),
+    fun c m => refused_child (.inl (h₃ c m)),
+    fun c m => refused_child (.inr (.inr (.inr (h₄ c m))))⟩
 
 /-- The check refuses other evidence for the constraint of the opened row: another row for its
 first step, its first two steps in the other order, and no row for its last step. -/

@@ -6,6 +6,8 @@ Each check is one method of `Chips` in `core/rvm/src/air.rs`, or the part of `ev
 a chip that has none. The cells of its equations are batched at the end, so a theorem here
 first gives the value of each equation and then uses `checkBatch_sound`. The third permutation
 row is in `Rvm.Reflect.ThirdRow`. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Chips
@@ -13,7 +15,7 @@ open Lean.Grind (Semiring)
 
 /-- The cells of the sixteen ports. -/
 def Ports (a : Assignment) (ports : List Nat) (m : Nat → Ef) : Prop :=
-  ∀ k < 16, a (ports.getD k 0) = port m k
+  ∀ k < 16, a (nth 0 ports k) = port m k
 
 section
 variable (p : FullProgram) (l : Layout)
@@ -30,7 +32,7 @@ def checkGateLane (q : Nat → Nat) (i : Nat) : Replay Nat := do
   checkFma p l (q (4 * i)) (q (4 * i + 1)) d
 
 def checkGateRow (alphas ports : List Nat) : Replay Nat := do
-  let e ← checkList (checkGateLane p l fun i => ports.getD i 0) 4 0
+  let e ← checkList (checkGateLane p l fun i => nth 0 ports i) 4 0
   checkBatch p l alphas 0 e
 
 /-- Dot lanes. `less` is the cell of minus one. -/
@@ -41,7 +43,7 @@ def checkDotLane (less : Nat) (q : Nat → Nat) (i : Nat) : Replay Nat := do
     (q (8 * i + 4), q (8 * i + 5))] start
 
 def checkDotRow (less : Nat) (alphas ports : List Nat) : Replay Nat := do
-  let e ← checkList (checkDotLane p l less fun i => ports.getD i 0) 2 0
+  let e ← checkList (checkDotLane p l less fun i => nth 0 ports i) 2 0
   checkBatch p l alphas 0 e
 
 /-- `Chips::sboxes`: two equations for each of `n` lanes from lane `i` on. -/
@@ -60,7 +62,7 @@ def checkSboxLanes (less : Nat) (c : AirCells) (q : Nat → Nat) : Nat → Nat �
 
 def checkSboxRow (alphas ports : List Nat) (c : AirCells) : Replay Nat := do
   let less ← checkConst p l 18446744069414584320
-  let e ← checkSboxLanes p l less c (fun i => ports.getD i 0) 4 0
+  let e ← checkSboxLanes p l less c (fun i => nth 0 ports i) 4 0
   checkBatch p l alphas 0 e
 
 /-- Minus the fixed value `i`, `Circuit::constant`. -/
@@ -77,11 +79,11 @@ def checkFixedValue : Nat → Replay Nat
 def checkFixedRow (alphas ports : List Nat) : Replay Nat := do
   let e ← checkList (fun i => do
     let c ← checkFixedValue p l i
-    checkSum p l [ports.getD i 0, c]) 4 0
+    checkSum p l [nth 0 ports i, c]) 4 0
   checkBatch p l alphas 0 e
 
 def checkConstantRow (alphas ports : List Nat) (c : AirCells) : Replay Nat := do
-  let e ← checkList (fun k => checkSub p l (ports.getD k 0) (c.main (3 * k))) 16 0
+  let e ← checkList (fun k => checkSub p l (nth 0 ports k) (c.main (3 * k))) 16 0
   checkBatch p l alphas 0 e
 
 /-! ## Equality rows -/
@@ -103,7 +105,7 @@ def checkEqualityStep (less : Nat) (q : Nat → Nat) (i x w x' w' : Nat) : Repla
   pure (e₀, e₁)
 
 def checkEqualityRow (alphas ports : List Nat) (c : AirCells) : Replay Nat := do
-  let q := fun i => ports.getD i 0
+  let q := fun i => nth 0 ports i
   let less ← checkConst p l 18446744069414584320
   let x₁ ← checkTriple p l c.main 36
   let w₁ ← checkTriple p l c.main 45
@@ -202,7 +204,7 @@ theorem checkDotRow_sound (h : p.Realizes l words a) (powers : Powers a alphas a
 
 private theorem sbox_lanes (h : p.Realizes l words a) (air : c.Have a s m n)
     (hp : Ports a ports m) {less : Nat} (hl : a less = -1) : ∀ r i, i + r ≤ 4 →
-    (checkSboxLanes p l less c (fun i => ports.getD i 0) r i).Ensures fun es =>
+    (checkSboxLanes p l less c (fun i => nth 0 ports i) r i).Ensures fun es =>
       es.length = 2 * r ∧ ∀ k < 2 * r, at' a es k = Chips.sbox m (2 * i + k)
   | 0, _, _ => .pure ⟨rfl, fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
   | r + 1, i, le => by
@@ -312,9 +314,9 @@ theorem checkEqualityRow_sound (h : p.Realizes l words a) (powers : Powers a alp
     (checkEqualityRow p l alphas ports c).Ensures fun o =>
       a o = batch alpha 8 (Chips.equality m) := by
   have triple' := checkTriple_columns h air.main
-  have port' (k : Nat) (hk : k < 16) : a (ports.getD k 0) = port m k := hp k hk
+  have port' (k : Nat) (hk : k < 16) : a (nth 0 ports k) = port m k := hp k hk
   refine (checkConst_sound h _).bind fun less e => ?_
-  have step := equality_step h (e.trans value_minus_one) fun i => ports.getD i 0
+  have step := equality_step h (e.trans value_minus_one) fun i => nth 0 ports i
   refine (triple' 36).bind fun x₁ hx₁ => (triple' 45).bind fun w₁ hw₁ => ?_
   refine (step 0 _ _ _ _).bind fun e₀ ⟨r₀, r₁⟩ => ?_
   refine (triple' 39).bind fun x₂ hx₂ => (triple' 48).bind fun w₂ hw₂ => ?_
@@ -328,14 +330,14 @@ theorem checkEqualityRow_sound (h : p.Realizes l words a) (powers : Powers a alp
     port' 6 (by decide), port' 7 (by decide), port' 8 (by decide), port' 9 (by decide),
     port' 10 (by decide), port' 11 (by decide), hx₁, hx₂, hx₃, hw₁, hw₂, hw₃] at r₀ r₁ r₂ r₃ r₄ r₅ r₆ r₇
   match i, hi with
-  | 0, _ => exact r₀
-  | 1, _ => exact r₁
-  | 2, _ => exact r₂
-  | 3, _ => exact r₃
-  | 4, _ => exact r₄
-  | 5, _ => exact r₅
-  | 6, _ => exact r₆
-  | 7, _ => exact r₇
+  | 0, _ => exact r₀.trans (by simp [Chips.equality])
+  | 1, _ => exact r₁.trans (by simp [Chips.equality])
+  | 2, _ => exact r₂.trans (by simp [Chips.equality])
+  | 3, _ => exact r₃.trans (by simp [Chips.equality])
+  | 4, _ => exact r₄.trans (by simp [Chips.equality])
+  | 5, _ => exact r₅.trans (by simp [Chips.equality])
+  | 6, _ => exact r₆.trans (by simp [Chips.equality])
+  | 7, _ => exact r₇.trans (by simp [Chips.equality])
 
 /-! ### Digit rows -/
 

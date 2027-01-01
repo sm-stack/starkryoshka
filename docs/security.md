@@ -407,9 +407,11 @@ The following obligations are specific to aggregation.
   all nine are nonzero. The model of the native verifier requires this as well
   (`Verifier.Checks.poles`).
 
-  Other layouts have no recorded run, and neither has `evaluate_one_tree`, the evaluation for
-  machines without pair columns (`verify_one_tree` in `proof.rs`). The fixed n19 core has another
-  layout and uses this function, so the theorem does not cover it.
+  Other layouts have no recorded run. Neither have the two constraints for machines without pair
+  columns, so the theorem covers neither of them. One is `evaluate_one_tree`, for the generic
+  one-tree machine (`verify_one_tree` in `proof.rs`). The other is that of the deployed fixed n19
+  core, `evaluate_with` and `evaluate_bound` in `fixed.rs`, which call `block_constraints` of
+  `air.rs` and add wiring of their own.
 
   The native evaluation also skips a block if its selector, or a sum of selectors, is zero
   (`Native::absent`). Lean proves that this changes nothing if the selectors satisfy four

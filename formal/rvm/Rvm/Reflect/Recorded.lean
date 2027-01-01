@@ -8,6 +8,8 @@ import Rvm.Reflect.Selectors
 for the recursive verifier find `Relation::new`, the selectors and `evaluate` in the rows of a
 program, and here they find them in the rows of this circuit. Both together say that a result of
 the recorded run is the value of the formula in Lean, for all inputs. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Spec
@@ -44,7 +46,7 @@ private theorem powers_of_cells {a : Assignment} {f : Nat → Nat} {n : Nat} {x 
 private theorem at_names {a : Assignment} {f : Nat → Nat} {cs names : List Nat} {i : Nat}
     (same : (cs == names.map f) = true) (hi : i < names.length) :
     at' a cs i = a (f (names.getD i 0)) := by
-  rw [eq_of_beq same, at', List.getD_eq_getElem?_getD, List.getElem?_map,
+  rw [eq_of_beq same, at', nth_eq_get, List.getElem?_map,
     List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
   rfl
 

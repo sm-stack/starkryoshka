@@ -11,6 +11,8 @@ equality, dot, seventh power and gate rows, and the constants. Chunk `i` is the 
 `Canonical` is what the kernel checks about the exported data, and `Realizes` what an
 assignment satisfies if it satisfies every row. `canonicalCheck` is a Boolean form of
 `Canonical` that the kernel evaluates on numerals. It walks the table once. -/
+noncomputable section
+
 namespace Rvm
 
 open Reflect
@@ -64,162 +66,14 @@ structure FullProgram where
   /-- Cells of the nine public words. -/
   publicCells : List Nat
   /-- The chunks in the order of `Finished::chunks`. -/
-  chunks : Table Packed
+  chunks : Table
 
-/-! ## Entries of a word -/
+/-! ## Rows of a chunk, on numerals
 
-/-- Entry `i` of a word. The numerals are those that the kernel divides directly. -/
-def entry16 (w i : Nat) : Nat :=
-  Nat.mod (Nat.div (Nat.mod w 18446744069414584321) (Nat.pow 2 (Nat.mul 16 i))) 65536
-
-theorem entry16_eq (w i : Nat) : entry16 w i = limb16 (Fp.ofNat w) i := rfl
-
-/-- All entries of a word that is below `2^63` and has no bit of this mask are below `2^15`. -/
-def wordCheck (w : Nat) : Bool :=
-  Nat.blt w 9223372036854775808 && Nat.beq (Nat.land w 9223512776490647552) 0
+Those of a digit row are in `Rvm.Pack`. -/
 
 private theorem blt_iff {m n : Nat} : Nat.blt m n = true ↔ m < n :=
   ⟨Nat.le_of_ble_eq_true, Nat.ble_eq_true_of_le⟩
-
-private theorem word_check {w : Nat} (h : wordCheck w = true) : w < P ∧ ∀ i < 4, entry16 w i < 2 ^ 15 := by
-  rw [wordCheck, Bool.and_eq_true, blt_iff] at h
-  obtain ⟨small, mask⟩ := h
-  have := P_val
-  have lt : w < P := by omega
-  refine ⟨lt, fun i hi => ?_⟩
-  have zero : ∀ b, (w &&& 9223512776490647552).testBit b = false := fun b => by
-    rw [show w &&& 9223512776490647552 = 0 from Nat.eq_of_beq_eq_true mask, Nat.zero_testBit]
-  have bit (b : Nat) (set : (9223512776490647552 : Nat).testBit b = true) : w / 2 ^ b % 2 = 0 := by
-    have := zero b
-    rw [Nat.testBit_and, set, Bool.and_true, Nat.testBit_eq_decide_div_mod_eq,
-      decide_eq_false_iff_not] at this
-    omega
-  have b₀ := bit 15 (by decide)
-  have b₁ := bit 31 (by decide)
-  have b₂ := bit 47 (by decide)
-  have b₃ := bit 63 (by decide)
-  show w % 18446744069414584321 / 2 ^ (16 * i) % 65536 < _
-  rw [Nat.mod_eq_of_lt (Nat.lt_of_lt_of_eq lt P_val)]
-  match i, hi with
-  | 0, _ | 1, _ | 2, _ | 3, _ => dsimp only [Nat.reduceMul, Nat.reducePow] at *; omega
-
-/-- All entries of all four words are below `2^15`. -/
-def controlCheck (w : Packed) : Bool :=
-  wordCheck w.1 && (wordCheck w.2.1 && (wordCheck w.2.2.1 && wordCheck w.2.2.2))
-
-/-- All four words are below the modulus. -/
-def wordsCheck (w : Packed) : Bool :=
-  Nat.blt w.1 18446744069414584321 && (Nat.blt w.2.1 18446744069414584321 &&
-    (Nat.blt w.2.2.1 18446744069414584321 && Nat.blt w.2.2.2 18446744069414584321))
-
-private theorem control_check {w : Packed} (h : controlCheck w = true) :
-    (∀ x ∈ w.words, x < P) ∧ ValidControl (unpackControl w.chunk) := by
-  simp only [controlCheck, Bool.and_eq_true] at h
-  have ⟨h₀, h₁, h₂, h₃⟩ := h
-  refine ⟨?_, fun i => ?_⟩
-  · simp only [Packed.words, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
-      and_true]
-    exact ⟨(word_check h₀).1, (word_check h₁).1, (word_check h₂).1, (word_check h₃).1⟩
-  · have low : i.val % 4 < 4 := Nat.mod_lt _ (by decide)
-    unfold unpackControl
-    generalize e : (⟨(i.val / 4 + 1) % 4, Nat.mod_lt _ (by decide)⟩ : Fin 4) = k
-    match k with
-    | 0 => exact (word_check h₀).2 _ low
-    | 1 => exact (word_check h₁).2 _ low
-    | 2 => exact (word_check h₂).2 _ low
-    | 3 => exact (word_check h₃).2 _ low
-
-private theorem words_check {w : Packed} (h : wordsCheck w = true) : ∀ x ∈ w.words, x < P := by
-  simp only [wordsCheck, Bool.and_eq_true, blt_iff] at h
-  simp only [Packed.words, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
-    and_true]
-  exact h
-
-/-! ## Rows of a chunk, on numerals -/
-
-/-- The input, the output and the width of a digit row, if its flags are `1, …, 1, 0, …, 0`. -/
-def digitFields (w : Packed) : Option DigitRow :=
-  let row := fun flags => bif Nat.blt w.1 4294967296 && Nat.beq w.2.2.2 0 then
-    some ⟨entry16 w.1 0, entry16 w.1 1, Digits.MIN + flags⟩ else none
-  bif Nat.beq w.2.2.1 0 then
-    bif Nat.beq w.2.1 0 then row 0 else
-    bif Nat.beq w.2.1 1 then row 1 else
-    bif Nat.beq w.2.1 65537 then row 2 else
-    bif Nat.beq w.2.1 4295032833 then row 3 else
-    bif Nat.beq w.2.1 281479271743489 then row 4 else none
-  else bif Nat.beq w.2.1 281479271743489 then
-    bif Nat.beq w.2.2.1 1 then row 5 else
-    bif Nat.beq w.2.2.1 65537 then row 6 else none
-  else none
-
-/-- The words `b` and `c` have `flags` flags, and nothing else. -/
-private def Flags (flags b c : Nat) : Prop :=
-  [limb16 (Fp.ofNat b) 0, limb16 (Fp.ofNat b) 1, limb16 (Fp.ofNat b) 2,
-      limb16 (Fp.ofNat b) 3, limb16 (Fp.ofNat c) 0, limb16 (Fp.ofNat c) 1] =
-        (List.range 6).map (fun i => if i < flags then 1 else 0) ∧
-    limb16 (Fp.ofNat c) 2 = 0 ∧ limb16 (Fp.ofNat c) 3 = 0 ∧
-    limb16 (Fp.ofNat b) 0 + limb16 (Fp.ofNat b) 1 + limb16 (Fp.ofNat b) 2 +
-      limb16 (Fp.ofNat b) 3 + limb16 (Fp.ofNat c) 0 + limb16 (Fp.ofNat c) 1 = flags
-
-private instance (flags b c : Nat) : Decidable (Flags flags b c) :=
-  inferInstanceAs (Decidable (_ ∧ _ ∧ _ ∧ _))
-
-private theorem digit_fields_row {a flags b c : Nat} {d : DigitRow} (ha : a < 4294967296)
-    (known : Flags flags b c)
-    (e : some (DigitRow.mk (entry16 a 0) (entry16 a 1) (Digits.MIN + flags)) = some d) :
-    decodeDigitRow (Packed.chunk (a, b, c, 0)) = some d := by
-  obtain ⟨flagged, c₂, c₃, sum⟩ := known
-  have := P_val
-  have a₂ : limb16 (Fp.ofNat a) 2 = 0 := by
-    show a % 18446744069414584321 / 2 ^ 32 % 65536 = 0
-    omega
-  have a₃ : limb16 (Fp.ofNat a) 3 = 0 := by
-    show a % 18446744069414584321 / 2 ^ 48 % 65536 = 0
-    omega
-  rw [← e, decodeDigitRow]
-  rw [show unpackControl (Packed.chunk (a, b, c, 0)) 0 = limb16 (Fp.ofNat b) 0 from rfl,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 1 = limb16 (Fp.ofNat b) 1 from rfl,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 2 = limb16 (Fp.ofNat b) 2 from rfl,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 3 = limb16 (Fp.ofNat b) 3 from rfl,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 4 = limb16 (Fp.ofNat c) 0 from rfl,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 5 = limb16 (Fp.ofNat c) 1 from rfl, sum, flagged,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 6 = limb16 (Fp.ofNat c) 2 from rfl, c₂,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 7 = limb16 (Fp.ofNat c) 3 from rfl, c₃,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 14 = limb16 (Fp.ofNat a) 2 from rfl, a₂,
-    show unpackControl (Packed.chunk (a, b, c, 0)) 15 = limb16 (Fp.ofNat a) 3 from rfl, a₃]
-  refine ite_eq_left ⟨rfl, ?_⟩
-  show [0, 0, limb16 (Fp.ofNat 0) 0, limb16 (Fp.ofNat 0) 1, limb16 (Fp.ofNat 0) 2,
-    limb16 (Fp.ofNat 0) 3, 0, 0] = List.replicate 8 0
-  decide
-
-theorem digit_fields_sound {w : Packed} {d : DigitRow} (h : digitFields w = some d) :
-    decodeDigitRow w.chunk = some d := by
-  obtain ⟨a, b, c, e⟩ := w
-  have row {flags b c : Nat} (known : Flags flags b c)
-      (k : (bif Nat.blt a 4294967296 && Nat.beq e 0 then
-        some (DigitRow.mk (entry16 a 0) (entry16 a 1) (Digits.MIN + flags)) else none) = some d) :
-      decodeDigitRow (Packed.chunk (a, b, c, e)) = some d := by
-    cases t : Nat.blt a 4294967296 && Nat.beq e 0
-    · rw [t] at k
-      cases k
-    · rw [t] at k
-      have ⟨small, zero⟩ := Bool.and_eq_true _ _ ▸ t
-      rw [Nat.eq_of_beq_eq_true zero]
-      exact digit_fields_row (blt_iff.1 small) known k
-  have pick {x n : Nat} {u v : Option DigitRow} {G : Prop} (yes : x = n → u = some d → G)
-      (no : v = some d → G) (k : (bif Nat.beq x n then u else v) = some d) : G := by
-    cases t : Nat.beq x n <;> rw [t] at k
-    · exact no k
-    · exact yes (Nat.eq_of_beq_eq_true t) k
-  have stop {G : Prop} (k : none = some d) : G := by cases k
-  revert h
-  unfold digitFields
-  refine pick (fun c₀ => ?_) (pick (fun b₀ => ?_) stop)
-  · subst c₀
-    refine pick ?_ (pick ?_ (pick ?_ (pick ?_ (pick ?_ stop)))) <;> intro b₀ <;> subst b₀ <;>
-      exact row (by decide)
-  · subst b₀
-    refine pick ?_ (pick ?_ stop) <;> intro c₀ <;> subst c₀ <;> exact row (by decide)
 
 private theorem of_bif {α : Type} {c : Bool} {u v : α}
     (h : (bif c then some u else none) = some v) : c = true ∧ u = v := by
@@ -286,22 +140,21 @@ theorem base_fold_fields_sound {x y : Packed} {f : BaseFoldRow} (h : baseFoldFie
     Nat.le_of_ble_eq_true c, Nat.le_of_ble_eq_true d⟩
 
 /-- Word `i` of a chunk. -/
-def Packed.word (w : Packed) : Nat → Nat
-  | 0 => w.1
-  | 1 => w.2.1
-  | 2 => w.2.2.1
-  | _ => w.2.2.2
+def Packed.word (w : Packed) (i : Nat) : Nat :=
+  Nat.rec (motive := fun _ => Nat) w.1 (fun i _ => Nat.rec (motive := fun _ => Nat) w.2.1
+    (fun i _ => Nat.rec (motive := fun _ => Nat) w.2.2.1 (fun _ _ => w.2.2.2) i) i) i
 
 theorem Packed.chunk_word (w : Packed) : ∀ {i : Nat} (h : i < 4), w.chunk ⟨i, h⟩ = Fp.ofNat (w.word i)
   | 0, _ | 1, _ | 2, _ | 3, _ => rfl
 
 /-- Gate `k` of a gate row. -/
 def gateLane (w : Packed) (k : Nat) : Gate :=
-  force (w.word ((k + 1) % 4)) fun x => ⟨entry16 x 0, entry16 x 1, entry16 x 2, entry16 x 3⟩
+  force (w.word (Nat.mod (Nat.succ k) 4)) fun x => ⟨entry16 x 0, entry16 x 1, entry16 x 2, entry16 x 3⟩
 
 /-- Sum `k` of a dot row. -/
 def dotLane (w : Packed) (k : Nat) : Dot :=
-  force (w.word (2 * k + 1)) fun x => force (w.word ((2 * k + 2) % 4)) fun y =>
+  force (w.word (Nat.succ (Nat.mul 2 k))) fun x =>
+    force (w.word (Nat.mod (Nat.add (Nat.mul 2 k) 2) 4)) fun y =>
     ⟨entry16 x 0, entry16 x 1, entry16 x 2, entry16 x 3, entry16 y 0, entry16 y 1, entry16 y 2,
       entry16 y 3⟩
 
@@ -358,11 +211,20 @@ end ProductionSlice
 namespace FullProgram
 
 /-- Chunk `i`, in the numerals of the export. -/
-def chunkAt (p : FullProgram) (i : Nat) : Packed := p.chunks.get (0, 0, 0, 0) i
+def chunkAt (p : FullProgram) (i : Nat) : Packed := p.chunks.get i
+
+/-- Word `j` of chunk `i`, for `j < 4`. The kernel reads no other word for it. -/
+def wordAt (p : FullProgram) (i j : Nat) : Nat := p.chunks.word i j
+
+theorem wordAt_eq (p : FullProgram) (i : Nat) : ∀ {j : Nat}, j < 4 → p.wordAt i j = (p.chunkAt i).word j
+  | 0, _ => (p.chunks.word_eq i).1
+  | 1, _ => (p.chunks.word_eq i).2.1
+  | 2, _ => (p.chunks.word_eq i).2.2.1
+  | 3, _ => (p.chunks.word_eq i).2.2.2
 
 /-- Constant `i`, which is word `i % 4` of its chunk. -/
 def constant (p : FullProgram) (l : Layout) (i : Nat) : Nat :=
-  (p.chunkAt (l.constantsRow + i / 4)).word (i % 4)
+  (p.chunkAt (Nat.add l.constantsRow (Nat.div i 4))).word (Nat.mod i 4)
 
 /-- The Merkle chains of base fold `j`: first and last permutation of both. -/
 def baseChains (p : FullProgram) (j : Nat) : List (Nat × Nat) :=
@@ -435,6 +297,19 @@ def rowCheck (l : Layout) (i : Nat) (w : Packed) : Bool :=
     controlCheck w && (!(Nat.ble l.digitsRow i && Nat.blt i l.equalityRow) || (digitFields w).isSome)
   else wordsCheck w
 
+/-- Bit 15 of each of the lowest `m` fields of 16 bits. -/
+def topBits (m : Nat) : Nat := Nat.div (Nat.mul 32768 (Nat.sub (Nat.pow 65536 m) 1)) 65535
+
+/-- `rowCheck` of all chunks. The entries of a page are below `2^15` if the page has no bit of one
+mask, so a page without digit rows and constants takes the kernel a single step. -/
+def rowsCheck (l : Layout) : Table → Nat → Bool
+  | .page size bits, s =>
+    bif Nat.ble (s + size) l.constantsRow &&
+        (Nat.ble (s + size) l.digitsRow || Nat.ble l.equalityRow s) then
+      Nat.beq (Nat.land bits (topBits (Nat.mul 16 size))) 0
+    else allBelow (fun i => force (s + i) fun k => rowCheck l k (Table.entry bits i)) size
+  | .node left low high, s => rowsCheck l low s && force (s + left) (rowsCheck l high)
+
 /-- Both rows of every fold have a meaning. -/
 def foldsCheck (p : FullProgram) (l : Layout) : Bool :=
   allBelow (fun j => (baseFoldFields (p.chunkAt (2 * j)) (p.chunkAt (2 * j + 1))).isSome)
@@ -475,10 +350,9 @@ def pinsCheck (p : FullProgram) : Bool :=
   decide (p.fixed = ProductionSlice.FIXED_CELLS) &&
     decide (p.publicCells = (List.range 9).map (Bus.PUBLIC_CELL + ·))
 
-/-- All of `Canonical`. A large program can have the chunks checked in several declarations
-with `Table.all_node`. -/
+/-- All of `Canonical`. -/
 def canonicalCheck (p : FullProgram) (l : Layout) : Bool :=
-  p.pinsCheck && p.chunks.fits l.chunks && p.chunks.all (rowCheck l) 0 && p.foldsCheck l &&
+  p.pinsCheck && p.chunks.fits l.chunks && rowsCheck l p.chunks 0 && p.foldsCheck l &&
     p.chainsCheck l
 
 private theorem base_spans (p : FullProgram) : ∀ n j,
@@ -524,12 +398,117 @@ private theorem ordered_sound {high : Nat} : ∀ {cs : List (Nat × Nat)} {low :
         · exact (all d (.head _)).1
         · exact next x m
 
+private theorem top_bits (m : Nat) : topBits (m + 1) = 65536 * topBits m + 32768 ∧
+    topBits m * 65535 = 32768 * (65536 ^ m - 1) := by
+  have pos (m : Nat) : 0 < 65536 ^ m := Nat.pow_pos (by decide)
+  have exact' : ∀ m, topBits m * 65535 = 32768 * (65536 ^ m - 1) := by
+    intro m
+    induction m with
+    | zero => decide +kernel
+    | succ m ih =>
+      show 32768 * (65536 ^ (m + 1) - 1) / 65535 * 65535 = _
+      have := pos m
+      rw [Nat.pow_succ]
+      generalize topBits m = t at ih
+      generalize 65536 ^ m = x at *
+      rw [show 32768 * (x * 65536 - 1) = (32768 * x + t) * 65535 by omega,
+        Nat.mul_div_cancel _ (by decide)]
+  refine ⟨?_, exact' m⟩
+  have a := exact' m
+  have b := exact' (m + 1)
+  have := pos m
+  rw [Nat.pow_succ] at b
+  generalize topBits m = t, topBits (m + 1) = t' at *
+  generalize 65536 ^ m = x at *
+  omega
+
+private theorem top_bit : ∀ {m j : Nat}, j < m → (topBits m).testBit (16 * j + 15) = true
+  | m + 1, j, h => by
+    rw [(top_bits m).1, Nat.testBit_eq_decide_div_mod_eq, decide_eq_true_eq]
+    cases j with
+    | zero => omega
+    | succ j =>
+      have ih := top_bit (Nat.lt_of_succ_lt_succ h)
+      rw [Nat.testBit_eq_decide_div_mod_eq, decide_eq_true_eq] at ih
+      rw [show 16 * (j + 1) + 15 = 16 + (16 * j + 15) by omega, Nat.pow_add, ← Nat.div_div_eq_div_mul,
+        show (65536 * topBits m + 32768) / 2 ^ 16 = topBits m by omega]
+      exact ih
+
+/-- A word passes its check if bit 15 of each entry is zero. -/
+private theorem word_clear {w : Nat} (lt : w < 2 ^ 64) (clear : ∀ j < 4, w.testBit (16 * j + 15) = false) :
+    wordCheck w = true := by
+  have top := clear 3 (by decide)
+  rw [Nat.testBit_eq_decide_div_mod_eq, decide_eq_false_iff_not] at top
+  have zero : Nat.land w 9223512776490647552 = 0 := Nat.eq_of_testBit_eq fun b => ?_
+  · rw [wordCheck, zero, Bool.and_eq_true, blt_iff]
+    exact ⟨by omega, rfl⟩
+  show (w &&& 9223512776490647552).testBit b = _
+  rw [Nat.testBit_and, Nat.zero_testBit]
+  by_cases low : b < 64
+  · have mask : ∀ b < 64, Nat.testBit 9223512776490647552 b = true → b / 16 < 4 ∧ b = 16 * (b / 16) + 15 := by
+      decide
+    cases set : Nat.testBit 9223512776490647552 b
+    · rw [Bool.and_false]
+    · have ⟨small, e⟩ := mask b low set
+      rw [e, clear _ small, Bool.false_and]
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le lt (Nat.pow_le_pow_right (by decide)
+      (Nat.le_of_not_lt low))), Bool.false_and]
+
+private theorem page_clear {size bits : Nat} (h : Nat.beq (Nat.land bits (topBits (Nat.mul 16 size))) 0 = true)
+    {i : Nat} (hi : i < size) : controlCheck (Table.entry bits i) = true := by
+  have clear (j : Nat) (hj : j < 16 * size) : bits.testBit (16 * j + 15) = false := by
+    have := congrArg (Nat.testBit · (16 * j + 15)) (show bits &&& topBits (16 * size) = 0 from
+      Nat.eq_of_beq_eq_true h)
+    simpa only [Nat.testBit_and, top_bit hj, Bool.and_true, Nat.zero_testBit] using this
+  have field (k j : Nat) (hk : k < 4) (hj : j < 4) :
+      (Table.cut bits i).testBit (64 * k + (16 * j + 15)) = false := by
+    show (bits >>> (256 * i) % 2 ^ 256).testBit _ = false
+    rw [Nat.testBit_mod_two_pow, Nat.testBit_shiftRight,
+      show 256 * i + (64 * k + (16 * j + 15)) = 16 * (16 * i + 4 * k + j) + 15 by omega,
+      clear _ (by omega), Bool.and_false]
+  have word (k : Nat) (hk : k < 4) : wordCheck (Table.cut bits i >>> (64 * k) % 2 ^ 64) = true :=
+    word_clear (Nat.mod_lt _ (by decide)) fun j hj => by
+      rw [Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, field k j hk hj, Bool.and_false]
+  have top : Table.cut bits i >>> 192 < 2 ^ 64 := by
+    have : Table.cut bits i < 2 ^ 256 := Nat.mod_lt _ (by decide)
+    rw [Nat.shiftRight_eq_div_pow]
+    omega
+  have last := word 3 (by decide)
+  rw [Nat.mod_eq_of_lt top] at last
+  rw [Table.entry, force_eq, controlCheck, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true]
+  exact ⟨word 0 (by decide), word 1 (by decide), word 2 (by decide), last⟩
+
+private theorem rows_check {l : Layout} : ∀ {t : Table} {s : Nat}, rowsCheck l t s = true →
+    t.all (rowCheck l) s = true
+  | .page size bits, s, h => by
+    rw [rowsCheck] at h
+    rw [Table.all]
+    cases fast : (Nat.ble (s + size) l.constantsRow &&
+      (Nat.ble (s + size) l.digitsRow || Nat.ble l.equalityRow s)) with
+    | false => rwa [fast] at h
+    | true =>
+      rw [fast, Bool.cond_true] at h
+      rw [Bool.and_eq_true, Bool.or_eq_true, Nat.ble_eq, Nat.ble_eq, Nat.ble_eq] at fast
+      refine allBelow_of fun i hi => ?_
+      rw [force_eq, rowCheck, blt_iff.2 (by omega), Bool.cond_true, page_clear h hi, Bool.true_and]
+      cases first : Nat.ble l.digitsRow (s + i) with
+      | false => rfl
+      | true =>
+        have := Nat.le_of_ble_eq_true first
+        have last : Nat.blt (s + i) l.equalityRow = false :=
+          Bool.eq_false_iff.2 fun c => by have := blt_iff.1 c; omega
+        rw [last]
+        rfl
+  | .node left low high, s, h => by
+    rw [rowsCheck, force_eq, Bool.and_eq_true] at h
+    exact Table.all_node (rows_check h.1) (rows_check h.2)
+
 /-- The check, in the parts that a large program proves one by one. -/
 theorem canonical_of_checks {p : FullProgram} {l : Layout} (pins : p.pinsCheck = true)
     (size : p.chunks.fits l.chunks = true) (rows : p.chunks.all (rowCheck l) 0 = true)
     (folds : p.foldsCheck l = true) (chains : p.chainsCheck l = true) : p.Canonical l := by
   have row (i : Nat) (hi : i < l.chunks) : rowCheck l i (p.chunkAt i) = true := by
-    have := Table.all_get (default := ((0, 0, 0, 0) : Packed)) size rows i hi
+    have := Table.all_get size rows i hi
     rwa [Nat.zero_add] at this
   have le : l.constantsRow ≤ l.chunks := Nat.le_add_right _ _
   have program (i : Nat) (hi : i < l.constantsRow) : controlCheck (p.chunkAt i) = true ∧
@@ -547,11 +526,11 @@ theorem canonical_of_checks {p : FullProgram} {l : Layout} (pins : p.pinsCheck =
   · exact size
   · intro i hi
     by_cases low : i < l.constantsRow
-    · exact (control_check (program i low).1).1
+    · exact (control_check_sound (program i low).1).1
     · have := row i hi
       rw [rowCheck, Bool.eq_false_iff.2 fun c => low (blt_iff.1 c), Bool.cond_false] at this
-      exact words_check this
-  · exact fun i hi => (control_check (program i hi).1).2
+      exact words_check_sound this
+  · exact fun i hi => (control_check_sound (program i hi).1).2
   · intro j hj
     obtain ⟨f, e⟩ := Option.isSome_iff_exists.1 (allBelow_sound base j hj)
     exact ⟨f, base_fold_fields_sound e⟩
@@ -573,7 +552,7 @@ theorem canonical_of_checks {p : FullProgram} {l : Layout} (pins : p.pinsCheck =
 theorem canonical_check_sound {p : FullProgram} {l : Layout} (h : p.canonicalCheck l = true) :
     p.Canonical l := by
   simp only [canonicalCheck, Bool.and_eq_true] at h
-  exact canonical_of_checks h.1.1.1.1 h.1.1.1.2 h.1.1.2 h.1.2 h.2
+  exact canonical_of_checks h.1.1.1.1 h.1.1.1.2 (rows_check h.1.1.2) h.1.2 h.2
 
 end FullProgram
 

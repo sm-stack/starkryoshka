@@ -6,6 +6,8 @@ import Rvm.Reflect.Combinators
 compiles this evaluation at the opened values. Its loops have a fixed number of steps, so
 `checkList` runs one check for each position. All chips batch their equations by the same
 powers of `alpha` (`checkBatch`), and many constants are negative (`minus`). -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -70,7 +72,7 @@ variable {a : Assignment}
 
 theorem checkList_each {f : Nat → Replay Nat} {Q : Nat → Nat → Prop} : ∀ n i,
     (∀ k < n, (f (i + k)).Ensures (Q (i + k))) →
-    (checkList f n i).Ensures fun cs => cs.length = n ∧ ∀ k < n, Q (i + k) (cs.getD k 0)
+    (checkList f n i).Ensures fun cs => cs.length = n ∧ ∀ k < n, Q (i + k) (nth 0 cs k)
   | 0, _, _ => .pure ⟨rfl, fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
   | n + 1, i, each => by
     simp only [checkList, force_eq]
@@ -117,17 +119,17 @@ theorem pair_sum_up : ∀ xs ys : List Nat, ys.length ≤ xs.length →
 
 theorem at_append_left {xs ys : List Nat} {i : Nat} (hi : i < xs.length) :
     at' a (xs ++ ys) i = at' a xs i := by
-  rw [at', at', List.getD_eq_getElem?_getD, List.getElem?_append_left hi,
-    ← List.getD_eq_getElem?_getD]
+  rw [at', at', nth_eq_get, List.getElem?_append_left hi,
+    ← nth_eq_get]
 
 theorem at_append_right {xs ys : List Nat} {i : Nat} :
     at' a (xs ++ ys) (xs.length + i) = at' a ys i := by
-  rw [at', at', List.getD_eq_getElem?_getD, List.getElem?_append_right (Nat.le_add_right _ _),
-    Nat.add_sub_cancel_left, ← List.getD_eq_getElem?_getD]
+  rw [at', at', nth_eq_get, List.getElem?_append_right (Nat.le_add_right _ _),
+    Nat.add_sub_cancel_left, ← nth_eq_get]
 
 theorem at_drop (xs : List Nat) (k i : Nat) : at' a (xs.drop k) i = at' a xs (k + i) := by
   unfold at'
-  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_drop]
+  rw [nth_eq_get, nth_eq_get, List.getElem?_drop]
 
 end
 

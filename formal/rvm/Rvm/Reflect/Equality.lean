@@ -6,6 +6,8 @@ import Rvm.Reflect.Queries
 takes its weight and its point from the output of the row before, which is the cell `out` and
 the next one. The coins are consecutive, and `checkCoins` shows that seven zeros follow them.
 The rows are never shared, so a function gives their positions. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -162,7 +164,7 @@ private theorem check_round (h : p.Realizes l words a) (s : WhirSchedule) (run :
       a (at₂ weights i t) = RecursiveVerifier.power ((run.run a).mix i) t) :
     ∀ n t, t + n ≤ s.claims i → (checkRoundEquality p l s run coins rows weights i n t).Ensures
       fun outs => outs.length = n ∧ ∀ j < n,
-        ClaimHolds s a run (verifierCells p l input output coins rows) i (t + j) (outs.getD j 0)
+        ClaimHolds s a run (verifierCells p l input output coins rows) i (t + j) (nth 0 outs j)
   | 0, _, _ => .pure ⟨rfl, fun _ hj => absurd hj (Nat.not_lt_zero _)⟩
   | n + 1, t, le => by
     simp only [checkRoundEquality, force_eq]
@@ -186,7 +188,7 @@ private theorem check_equality_from (h : p.Realizes l words a) (s : WhirSchedule
     (start : ∀ i < s.rounds, ∀ t < s.claims i,
       a (at₂ weights i t) = RecursiveVerifier.power ((run.run a).mix i) t) :
     ∀ n i, i + n ≤ s.rounds → (checkEqualityFrom p l s run coins rows weights n i).Ensures
-      fun sums => sums.length = n ∧ ∀ j < n, (sums.getD j []).length = s.claims (i + j) ∧
+      fun sums => sums.length = n ∧ ∀ j < n, (nth [] sums j).length = s.claims (i + j) ∧
         ∀ t < s.claims (i + j),
           ClaimHolds s a run (verifierCells p l input output coins rows) (i + j) t (at₂ sums j t)
   | 0, _, _ => .pure ⟨rfl, fun _ hj => absurd hj (Nat.not_lt_zero _)⟩

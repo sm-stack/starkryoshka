@@ -414,7 +414,7 @@ fn rebuild<const K: usize>(finish: impl FnOnce(Circuit) -> Finished) -> Compiled
 }
 
 /// Four words of a chunk.
-pub(super) fn words(chunk: &[Fp; CHUNK]) -> String {
+fn words(chunk: &[Fp; CHUNK]) -> String {
     let words = chunk.map(|x| format!("{}", x.as_u64()));
     format!("⟨{}⟩", words.join(", "))
 }
