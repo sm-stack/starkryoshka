@@ -28,8 +28,8 @@ use alloc::collections::BTreeMap;
 use starkryoshka_whir::WhirParams;
 
 /// Entries of a page of the program, and pages in one definition.
-const PAGE: usize = 16;
-const PAGES: usize = 8;
+pub(super) const PAGE: usize = 16;
+pub(super) const PAGES: usize = 8;
 /// References in one definition.
 const ITEMS: usize = 128;
 
@@ -404,7 +404,7 @@ fn certificate<M: Air>(
 }
 
 /// A line, broken after commas.
-fn wrapped(out: &mut String, line: &str) {
+pub(super) fn wrapped(out: &mut String, line: &str) {
     let mut width = 0;
     for (i, part) in line.split(' ').enumerate() {
         let size = part.chars().count() + 1;
@@ -420,26 +420,31 @@ fn wrapped(out: &mut String, line: &str) {
     *out += "\n";
 }
 
-/// The references of one part, in several lists if there are many.
+/// The references of one part.
 fn evidence(out: &mut String, names: &Names, name: &str, events: &[Event]) {
     let items: Vec<String> = events.iter().map(|e| names.item(e)).collect();
+    long_list(out, name, "Evidence", &items);
+}
+
+/// A list, in several definitions if it has many items.
+pub(super) fn long_list(out: &mut String, name: &str, kind: &str, items: &[String]) {
     if items.len() <= ITEMS {
-        return list(out, name, "Evidence", &items);
+        return list(out, name, kind, items);
     }
     let mut parts = Vec::new();
     for (k, items) in items.chunks(ITEMS).enumerate() {
         let part = format!("{name}{k}");
-        list(out, &part, "Evidence", items);
+        list(out, &part, kind, items);
         parts.push(part);
     }
     let brackets = parts.len() - 2;
     let end = some(parts.pop());
     let parts = format!("{} ++ {end}{}", parts.join(" ++ ("), ")".repeat(brackets));
-    wrapped(out, &format!("def {name} : List Evidence := {parts}"));
+    wrapped(out, &format!("def {name} : List {kind} := {parts}"));
 }
 
 /// A balanced tree over tables with their sizes. `gap` separates two halves.
-fn tree(tables: &[(usize, String)], gap: &str) -> String {
+pub(super) fn tree(tables: &[(usize, String)], gap: &str) -> String {
     if let [(_, table)] = tables {
         return table.clone();
     }

@@ -46,13 +46,17 @@ end
 section
 variable (p : FullProgram) (l : Layout)
 
-/-- The inverse of the denominator of public word `i`, in the cell `x`. -/
-def checkPublicTerm (beta : List Nat) (gamma x i : Nat) : Replay Nat := do
+/-- The denominator of public word `i`, in the cell `x`. -/
+def checkPublicDen (beta : List Nat) (gamma x i : Nat) : Replay Nat := do
   let less ← checkConst p l 18446744069414584320
   let place ← checkConst p l (minus (4 + i))
   let value ← checkMul p l (beta.getD 2 0) x
   let den ← checkDot p l [(place, beta.getD 1 0), (less, value)] gamma
-  let den ← checkFma p l less (beta.getD 0 0) den
+  checkFma p l less (beta.getD 0 0) den
+
+/-- Its inverse. -/
+def checkPublicTerm (beta : List Nat) (gamma x i : Nat) : Replay Nat := do
+  let den ← checkPublicDen p l beta gamma x i
   checkInverse p l den
 
 /-- `public_sum`: the nine inverses and their sum. -/
@@ -67,31 +71,35 @@ end
 section
 variable {p : FullProgram} {l : Layout} {words : Nat → Fp} {a : Assignment}
 
+theorem checkPublicDen_sound (h : p.Realizes l words a) {beta : List Nat} {b : Ef}
+    (powers : Powers a beta b 8) (gamma : Nat) (cells : Nat → Nat) (i : Nat) :
+    (checkPublicDen p l beta gamma (cells i) i).Ensures fun c =>
+      (Bus.publicTerm (fun i => a (cells i)) i).den b (a gamma) = a c := by
+  obtain ⟨b₀, b₁, b₂, _⟩ := powers.beta
+  refine (checkConst_sound h _).bind fun less e₁ => ?_
+  refine (checkConst_sound h _).bind fun place e₂ => ?_
+  refine (checkMul_sound h _ _).bind fun value e₃ => ?_
+  refine (checkDot_sound h _ _).bind fun den e₄ => ?_
+  refine (checkFma_sound h _ _ _).mono fun den' e₅ => ?_
+  unfold Denotes at *
+  rw [value_minus_one] at e₁
+  rw [value_minus] at e₂
+  rw [Bus.Term.den, Bus.publicTerm, fingerprint_tuple]
+  simp only [listBatch, e₅, e₄, e₃, e₂, e₁, pairSum, b₀, b₁, b₂, Bus.PUBLIC_CELL]
+  generalize ((4 + i : Nat) : Ef) = k
+  grobner
+
 theorem checkPublicSum_sound (h : p.Realizes l words a) {beta : List Nat} {b : Ef}
     (powers : Powers a beta b 8) (gamma : Nat) (cells : Nat → Nat) :
     (checkPublicSum p l beta gamma cells).Ensures fun r => ∃ inverse : Nat → Ef,
       (∀ i < 9, (Bus.publicTerm (fun i => a (cells i)) i).den b (a gamma) * inverse i = 1) ∧
       a r.2 = sumTo inverse 9 := by
-  obtain ⟨b₀, b₁, b₂, _⟩ := powers.beta
   refine (checkList_each (Q := fun i c => (Bus.publicTerm (fun i => a (cells i)) i).den b (a gamma) *
     a c = 1) 9 0 fun i hi => ?_).bind fun inverses ⟨size, all⟩ => (checkSum_sound h _).bind
       fun sum e => .pure ⟨at' a inverses, fun i hi => ?_, ?_⟩
-  · refine (checkConst_sound h _).bind fun less e₁ => ?_
-    refine (checkConst_sound h _).bind fun place e₂ => ?_
-    refine (checkMul_sound h _ _).bind fun value e₃ => ?_
-    refine (checkDot_sound h _ _).bind fun den e₄ => ?_
-    refine (checkFma_sound h _ _ _).bind fun den' e₅ => ?_
-    refine (checkInverse_sound h _).mono fun c e => ?_
-    unfold Denotes at *
-    rw [value_minus_one] at e₁
-    rw [value_minus] at e₂
-    have same : (Bus.publicTerm (fun i => a (cells i)) (0 + i)).den b (a gamma) = a den' := by
-      rw [Bus.Term.den, Bus.publicTerm, fingerprint_tuple]
-      simp only [listBatch, e₅, e₄, e₃, e₂, e₁, pairSum, b₀, b₁, b₂, Nat.zero_add, Bus.PUBLIC_CELL]
-      generalize ((4 + i : Nat) : Ef) = k
-      grobner
+  · refine (checkPublicDen_sound h powers gamma cells _).bind fun den same => ?_
     rw [same]
-    exact e
+    exact checkInverse_sound h _
   · have := all i hi
     rwa [Nat.zero_add] at this
   · unfold Denotes at e

@@ -24,10 +24,12 @@ elements that the native one decodes as such. `Checks false` is the rest.
 
 `Verifier.Accepts` is a model with expanded paths: every query has its own leaf and its own
 whole path. Rust removes duplicate indices (`Queries::sample`) and hashes one shared tree
-(`quaternary::Tree::authenticate`), in which each node has one digest. The native Rust
-verifier accepts a `Regular` proof, unless two of its openings yield a collision of the
-Merkle leaf or node hash. `Verifier.Checks.openings_consistent` is the part of this about the
-openings: without such a collision all of them agree wherever their paths meet.
+(`quaternary::Tree::authenticate`), in which each node has one digest. The model also evaluates
+the constraint without skips, and Rust leaves out blocks with a zero guard (`Native::absent`).
+The native Rust verifier accepts a proof with `Accepts` if no two of its openings yield a
+collision of the Merkle leaf or node hash, and if the selectors at its point have `SkipExact`.
+`Verifier.Checks.openings_consistent` is the part of this about the openings: without such a
+collision all of them agree wherever their paths meet. `Rvm.AirSkip` has the part about the skips.
 
 The machine is a layout with any list of restarts. The generic machine has none, and those of
 the aggregates have one and three.
@@ -1041,9 +1043,10 @@ structure Verifier.Regular (s : WhirSchedule) (π : VerifierProof) (run : Run) :
     outside true (s.logDegree - FOLD_LOG * (i + 1)) (s.domain (i + 1)) (run.ood i)
 
 /-- The checks of `verify` in `core/rvm/src/proof.rs` hold for this statement and some run of
-the transcript. This is acceptance in the model with expanded paths, one for each query. The
-native Rust verifier accepts such a proof, unless two of its openings yield a collision of the
-Merkle leaf or node hash (`Verifier.Checks.openings_consistent`).
+the transcript. This is acceptance in the model with expanded paths, one for each query, and with
+the constraint without skips. The native Rust verifier accepts such a proof if no two of its
+openings yield a collision of the Merkle leaf or node hash (`Verifier.Checks.openings_consistent`),
+and if the selectors at its point have `SkipExact` (`Rvm.AirSkip`).
 
 The definition is more general than Rust. It takes any `WellFormed` schedule, any
 `description` and any nine field elements as public words. Rust has a fixed list of schedules,
@@ -1761,8 +1764,8 @@ theorem legacy_recursive_verifier_sound {l : Layout} {restarts : List Nat} {s : 
 
 /-- The recursive verifier with the rows of `CheckRows` makes all checks of the native one for
 the statement in its cells, whatever the proof is. So `Accepts` holds, the model with expanded
-paths. The native Rust verifier accepts such a proof, unless two of its openings yield a
-collision of the Merkle leaf or node hash. -/
+paths and without skips. Its docstring has the two conditions under which the native Rust verifier
+accepts such a proof. -/
 theorem recursive_verifier_sound {check : BaseCheck} {l : Layout} {restarts : List Nat}
     {s : WhirSchedule} {description program : Digest} {words : Nat → Fp} {a : Assignment}
     {c : VerifierCells} {π : VerifierProof} {run : Run}

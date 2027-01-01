@@ -358,12 +358,19 @@ The following obligations are specific to aggregation.
   chunks. The kernel checks for all six verifiers inside of them that they have the rows of
   `verify` and `whir`, with the help of certificates from Rust that need no trust.
 
-  In the model of the native verifier each query has its own path. Rust removes duplicate
-  indices and hashes one shared tree. The native Rust verifier accepts a proof that passes the
-  checks of the model, unless two of its openings yield a collision of the Merkle leaf or node
-  hash. Lean proves
-  that without such a collision all openings of a tree agree
-  (`openings_form_one_tree_or_collide`), and the rest is read off the Rust code.
+  These are the checks of a model of the native verifier (`Verifier.Accepts`), which differs from
+  Rust in two ways. Each query has its own path in the model, and Rust removes duplicate indices
+  and hashes one shared tree. And the model evaluates the constraint of the row without skips,
+  while Rust leaves out blocks with a zero guard (`Native::absent`, see below). So the native Rust
+  verifier accepts a proof that passes the checks of the model if two conditions hold:
+
+  - No two of its openings yield a collision of the Merkle leaf or node hash. Lean proves that all
+    openings of a tree then agree (`openings_form_one_tree_or_collide`).
+  - The selectors at the point of its zerocheck satisfy the four conditions of
+    `native_skips_exact`. Both evaluations then have the same value. At a uniform point this fails
+    with a probability below `2^-185`.
+
+  That Rust then accepts is read off its code.
 
   The same holds one layer above, for the programs `Aggregate::SHRINK_PROGRAM` and
   `Aggregate4::SHRINK_PROGRAM` that verify a proof of an aggregate
@@ -387,12 +394,37 @@ The following obligations are specific to aggregation.
   digests is checked by a Rust test and not in Lean. What connects a digest to the chunks that a
   trace absorbs is the collision resistance of the sponge.
 
-  The models are hand-written, and Lean compares them with Rust at one sample: the whole
-  constraint at one row, one permutation, the tree hashes, one path of two levels, the
-  public hash of one batch of two and of four children, and parts of the native verifier on
-  one accepted proof of a small machine. In the model the next row and the running sum read
-  zero after the last row, because the shifted kernel of the prover does not wrap around.
-  The sample cannot detect another rule there.
+  The relation of this model is that of `core/rvm/src/air.rs` for all inputs
+  (`rust_air_symbolic_equiv`), for the machines of both aggregates and of their children. A Rust
+  test runs `Relation::new`, `selectors_at_point` and `evaluate` of the crate on a recorder and
+  exports every operation. Lean proves that these operations compute the public sum, the selectors
+  at any point and the constraint of a row with its lookups. That the export is what Rust runs is
+  checked by the test and not in Lean.
+
+  For the public sum the equality is about total arithmetic, where the inverse of zero is zero.
+  Rust has no such inverse: if one of the nine public denominators is zero, `Relation::new` returns
+  `None` and the verifier rejects. So the theorem is about the result of `Relation::new` whenever
+  all nine are nonzero. The model of the native verifier requires this as well
+  (`Verifier.Checks.poles`).
+
+  Other layouts have no recorded run, and neither has `evaluate_one_tree`, the evaluation for
+  machines without pair columns (`verify_one_tree` in `proof.rs`). The fixed n19 core has another
+  layout and uses this function, so the theorem does not cover it.
+
+  The native evaluation also skips a block if its selector, or a sum of selectors, is zero
+  (`Native::absent`). Lean proves that this changes nothing if the selectors satisfy four
+  conditions, that every row of a valid machine satisfies them, and that none can be dropped
+  (`native_skips_exact`). The guards in this statement are written by hand. The native verifier
+  evaluates at a random point, where a guard can be zero without its block. For `2^n` rows this has
+  a probability of at most `4 n / |F|` with `|F| ≈ 2^192`, which is less than `2^-185`. The error
+  budget does not include it. The recursive verifiers never skip.
+
+  The other models are hand-written, and Lean compares them with Rust at samples: one permutation,
+  the tree hashes, one path of two levels, the public hash of one batch of two and of four children,
+  and parts of the native verifier on one accepted proof of a small machine. So how `proof.rs` and
+  `recursion.rs` choose the inputs of the relation is not proved for all proofs. In the model the
+  next row and the running sum read zero after the last row, because the shifted kernel of the
+  prover does not wrap around. No sample can detect another rule there.
 
   That an accepted trace exists is not mechanized, and neither is that a proof exists which
   the model of the native verifier accepts. The step from many challenges to one,
