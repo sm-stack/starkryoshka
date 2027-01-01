@@ -11,11 +11,11 @@ namespace Audit
 `Classical.choice` is only for the modules with ring identities, because the
 certificates of core's `grobner` depend on it, and for what follows from them. `Memory`
 also calls `Classical.byContradiction` itself, in `Bus.supplier` and `Trace.flag_one`.
-The commitment with its extractors, the circuit semantics, the packing, the schedule of
-WHIR, the error budget, the exported data and its comparison with the models are
-constructive, and so are the specification and `constructive_security_claims`. A module of
-the specification has no proof that a person wrote, and imports exactly `imports`, so that
-its text shows what it depends on. -/
+The commitment with its extractors, the circuit semantics, the packing, the check of a whole
+program, the schedule of WHIR, the error budget, the exported data and its comparison with
+the models are constructive, and so are the specification and `constructive_security_claims`.
+A module of the specification has no proof that a person wrote, and imports exactly
+`imports`, so that its text shows what it depends on. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
@@ -38,12 +38,15 @@ def policy? (m : Name) : Option Policy :=
   else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Pack, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
       `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Production,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Budget, `Rvm.Compiled.Poseidon2Keys,
-      `Rvm.Compiled.Verifier, `Rvm.Schedule, `Rvm.SecurityClaimsConstructive].contains m then
+      `Rvm.Compiled.Verifier, `Rvm.Schedule, `Rvm.FullProgram, `Rvm.Reflect.Table,
+      `Rvm.Reflect.Equality, `Rvm.SecurityClaimsConstructive].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
       `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain,
       `Rvm.Trace, `Rvm.Transcript, `Rvm.Frobenius, `Rvm.Verifier, `Rvm.Children,
-      `Rvm.SecurityClaims].contains m then
+      `Rvm.ProgramTrace, `Rvm.Reflect.Arithmetic, `Rvm.Reflect.Combinators,
+      `Rvm.Reflect.Tape, `Rvm.Reflect.Queries, `Rvm.Reflect.Checks, `Rvm.Reflect.Selectors,
+      `Rvm.Reflect.Feasibility, `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else
     (specs.lookup m).map fun imports => { imports }
@@ -70,6 +73,9 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   if ["inj", "injEq", "sizeOf_spec"].contains s && p matches .ctorInfo _ then
     return some "constructor"
   if ["brecOn", "below"].contains s && p matches .inductInfo _ then return some "recursor"
+  -- `brecOn.eq`, for an inductive type with recursive constructors.
+  if let .str type "brecOn" := parent then
+    if s == "eq" && (env.find? type matches some (.inductInfo _)) then return some "recursor"
   if s == "congr_simp" then return some "congruence"
   return none
 

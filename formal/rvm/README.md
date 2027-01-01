@@ -278,6 +278,32 @@ both Lean commands.
     `accepted_commits2` and `accepted_commits4` add the soundness of `Production`: such a
     trace with the program digest of either key commits to the statements in the cells of
     its children.
+- `FullProgram` and `ProgramTrace`: all rows of a program at once. A `FullProgram` has every
+  chunk that a program digest hashes, in a `Table` that the kernel reads by position.
+  - `canonical_check_sound`: one Boolean check of the chunks gives `FullProgram.Canonical`.
+    All words and control entries are in range, the folds and digit rows decode, and the
+    Merkle chains of all folds are disjoint.
+  - `full_program_sound`: an accepted trace that absorbs the chunks of a canonical program
+    (`Trace.AbsorbsFull`) satisfies every row of it on its memory (`FullProgram.Realizes`).
+    The only hypothesis about the rows is that the program hash absorbs them.
+  - `AbsorbsFull.slice` and `covered_slice_satisfies` give `Trace.Absorbs` and
+    `ProductionSlice.Satisfies` for a slice of such a program. `coversCheck` decides whether
+    a slice is one.
+- `Reflect`: checks that replay the compiler on the addresses of a program, with their
+  soundness. Each function repeats a loop of `circuit.rs` or `recursion.rs` in its order. It
+  takes one item of evidence for each row that the compiler refers to, and compares the wires
+  of that row. Folds and equality rows are never shared, so a function gives their positions
+  instead. The evidence and the positions are not trusted. If a check succeeds and `Realizes` holds, the
+  output cells have the values of the formula in `RecursiveVerifier`. The proofs are
+  inductions along the loops, so there is no syntax tree and no case for each row.
+  - `Arithmetic` has the operations of the compiler, `Combinators` the zerocheck, the opened
+    values, the claims and the last equation, `Tape` the transcript with its copies, `Queries`
+    the work, the indices and the folds, `Equality` the equality rows, `Checks` the rows
+    `CheckRows` in both modes, and `Selectors` the selectors with and without restarts.
+  - `Feasibility` is a small program of 48 chunks with 104 gates. The kernel evaluates its
+    `Canonical` and five checks, among them a partial round of Poseidon2, and
+    `mini_accepted` gives the values of its cells in an accepted trace. It is no production
+    program.
 - `Transcript`: `transcript_tape` says that the permutations after the program hash are an
   overwrite sponge over the cells of the first tape, which starts again at each restart,
   and that the second tape has its challenges. By `transcriptInput_segment` the part from
@@ -430,6 +456,9 @@ For an accepted trace it is `quaternaryLeaf8`.
   proof, `ShrinkWrapper` and `ShrinkChecks`. The rows `CheckRows` are part of this hypothesis.
   The Rust tests in `core/rvm/src/aggregate/tests/checks.rs` find them in the compiled
   programs, and check that a proof with another limb in one of the cells is refused.
+  `ProgramTrace` and `Reflect` are the tools for such a proof. Nothing exports the full
+  programs or their evidence yet, no check covers the chips inside of a verifier, and no
+  claim in `Rvm/Spec` uses these modules.
 - **Two checks that a legacy program does not make.** The native verifier draws a point out of
   the domain again until it is outside of the folded-polynomial subgroup and the shifted
   evaluation coset. It also decodes the last lane of each root, the first values of the tables
@@ -479,11 +508,12 @@ elaborated environment, so it also checks cached builds. It rejects
 - any axiom besides `propext` and `Quot.sound`, for every constant with its private
   helpers. `Classical.choice` is also allowed in `Field`, `Digits`, `Layout`, `Restart`,
   `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`, `Chain`, `Trace`,
-  `Transcript`, `Frobenius`, `Verifier`, `Children` and `SecurityClaims`, because the certificates of
-  core's `grobner` depend on it. `Memory` also calls `Classical.byContradiction` itself,
-  to find the supplier of a tuple and to read a selector. `Commitment`, `Circuit`,
-  `Pack`, `Drift`, `Rat`, `Schedule`, `Soundness`, `Compiled`, `Spec` and
-  `SecurityClaimsConstructive` are constructive.
+  `Transcript`, `Frobenius`, `Verifier`, `Children`, `ProgramTrace`, `SecurityClaims` and
+  `Reflect` without `Table` and `Equality`, because the certificates of core's `grobner`
+  depend on it. `Memory` also calls `Classical.byContradiction` itself, to find the supplier
+  of a tuple and to read a selector. `Commitment`, `Circuit`, `Pack`, `FullProgram`, `Drift`,
+  `Rat`, `Schedule`, `Soundness`, `Compiled`, `Spec`, `SecurityClaimsConstructive`,
+  `Reflect/Table` and `Reflect/Equality` are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw and interpolated strings, which its
