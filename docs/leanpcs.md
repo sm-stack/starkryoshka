@@ -50,12 +50,20 @@ Level zero uses unique decoding with no OOD sample. Internal levels use the
 explicit BCHKS25 bound. Each query batch has 17 bits of work. The tables below
 omit the zero fold grind at level zero. Bits are rounded to nine decimal places.
 
-As in the leanVM analysis in `docs/security.md`, we apply BCHKS25 Theorem 4.2
-as mutual correlated agreement for a characteristic-2 interleaved Reed–Solomon
-code on an additive domain. Tail levels use Johnson multiplicity `m = 2` for
-Rate16 at `n >= 22` (including production sizes) and Rate4 at `n >= 27`.
+We apply BCHKS25 Theorem 4.2 as mutual correlated agreement for a
+characteristic-2 interleaved Reed–Solomon code on an additive domain. The
+bytecode opening of leanVM and gkr-keccak do the same, see
+[Modeling assumptions](security.md#modeling-assumptions). Tail levels use
+Johnson multiplicity `m = 2` for Rate16 at `n >= 22` (including production
+sizes) and Rate4 at `n >= 27`.
 This relies on the `m >= 1` relaxation that `ethereum/soundcalc` attributes to
-the remark after BCHKS25 Lemma 3.1. Both are modelling assumptions.
+the remark after BCHKS25 Lemma 3.1. Level zero applies the unique decoding bound
+of BCIKS20 on the same domains. All three are modelling assumptions.
+
+The tables and the calculator extend through `n = 32`. The
+[RVM formalization](../formal/rvm/README.md) derives these errors in Lean only
+for the production subset `n = 16..28`, and its `ValidOpening` refuses every
+other size. It does not cover `n = 29..32`.
 
 ### Rate16
 

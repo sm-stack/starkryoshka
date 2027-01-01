@@ -19,6 +19,14 @@ Neither establishes a guest execution guarantee. The dedicated rows
 charge the wrapper alone. A weaker inner system limits the combined
 claim. No route in this table establishes 128-bit end-to-end zkVM security.
 
+**Open obligation: legacy verifier programs.** Every wrapper chain contains recursive
+verifiers that leave out two checks of the native verifier (`Checks::Legacy` in Rust,
+`Checks false` in Lean). These are the fixed n19 core, all programs of a single chain, and the
+bridges over first proofs below an aggregate. They do not constrain the upper limbs of some
+cells that should be base elements. The soundness of such an opening needs an argument in
+the random oracle model that counts hash queries. No figure in this document charges it. See
+*Legacy programs* under [Flat aggregation](#flat-aggregation).
+
 ### Wrapper accounting
 
 The [calculator](../soundcalc/soundcalc_wrapper/vmless_core.py) adds
@@ -51,7 +59,10 @@ These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
 No independence between layer failures is required. WHIR uses explicit
 Johnson-bound estimates. BEEP uses the kernel-checked Dual-LP list bounds.
-The calculation uses zero conjectural list-decoding bounds.
+WHIR uses no bound beyond the Johnson radius. BEEP goes beyond it, with list
+bounds that are proved for random domains. The WHIR openings still rest on the
+[modeling assumptions](#modeling-assumptions) below, in particular for fields of
+characteristic two.
 
 The concrete protocol relies on Merkle binding, the hash functions,
 the transcript and Fiat–Shamir assumptions. The domain calculation
@@ -66,6 +77,60 @@ type and tree height for every commitment. This framing is part of
 the binding assumption. An additive tag in a full-width payload alone
 does not establish disjoint domains. Deployments must pin the new
 keys, image and reduction together.
+
+### Modeling assumptions
+
+The formulas of `soundcalc` bound the error of an opening only under these assumptions. None of
+them is proved in this repository.
+
+- **Mutual correlated agreement.** WHIR needs mutual correlated agreement (MCA) of its codes.
+  Every WHIR layer over Goldilocks³ uses Theorem 4.2 of BCHKS25 as an MCA bound, inside the
+  Johnson bound and with a multiplicity `m` from 4 to 24.
+- **Characteristic two.** The openings of leanPCS, of gkr-keccak and of the guest bytecode of
+  leanVM are over `GF(2^192)`. For them we use the same theorem, as an MCA bound, for
+  interleaved Reed–Solomon codes on additive domains in characteristic two.
+- **Multiplicity two.** The last level of leanPCS and gkr-keccak uses `m = 2`, for Rate16 at
+  `n >= 22` and for Rate4 at `n >= 27`. This relies on the remark after Lemma 3.1 of BCHKS25
+  that `m >= 1` is enough, as `ethereum/soundcalc` reads it.
+- **Unique decoding.** Level zero of leanPCS and gkr-keccak uses the bound of BCIKS20 for unique
+  decoding, on the same additive domains.
+- **gkr-keccak.** Its [reduction](../core/gkr-keccak/README.md) is assumed in three places:
+  - A nonzero difference of slices has to survive in some Frobenius row. That holds because the
+    Moore matrix of a basis of `GF(2^192)` over `GF(2)` is invertible.
+  - A ring switch is then two linear tests, one for its rows and one for its columns. It costs
+    `2 / 2^192`.
+  - A paired opening reads two committed words at one set of query positions. They count as one
+    interleaved word, and the two authentication paths give no more credit. Two challenges
+    combine them, and each has a charge that a single opening does not have. For `gamma` it is
+    `(2^depth + 1) / 2^192`, one more proximity gap and a batch of two words, where `2^depth` is
+    the number of query positions in level zero. For `eta` it is `1 / 2^192`, another batch. The
+    total is `(2^depth + 2) / 2^192`. Both cross values are fixed before these two are drawn.
+
+The figures that include leanPCS as a client depend on the first four items, and those with
+gkr-keccak on all five. So do the worst cases of aggregation, 129.004265 and 129.004061 bits. Every
+wrapper figure depends on the first item, and those of leanVM also on the second through its
+bytecode opening.
+
+### Transcript framing
+
+- The sponge overwrites its rate, pads the last block of a message with zeros, and absorbs neither
+  lengths nor labels. Messages that differ only in zeros at the end of the last block have the
+  same blocks. The encoding is injective only because the protocol fixes the order and the length
+  of all messages.
+- The transcripts of the recursion machine, of first proofs and of the fixed core start from the
+  same state `[TRANSCRIPT_TAG, 0, 0, 0]`. Only their first messages tell them apart: the digests of
+  the protocol and the program, the digest of the program alone, or the constants and the image of
+  the fixed core.
+- `Key::description` leaves out five fields of the schedule: `wrap_mode`, `constraint_degree`,
+  `hash_size_bits`, `frontier_depth` and `min_zk_blinding_dof`. `Policy::schedule` gives them the
+  same values for every policy. It also leaves out the flag `aggregation` of the policy. This flag
+  changes the bits of work, which the description contains. It also selects the checks of the
+  shrink program that verifies the proof (`Checks::of_shrink`). These are part of that program and
+  its digest, and not of the description. A policy that differs in one of the six fields alone
+  would have to add it.
+- WHIR joins the opened functional and the claim at the first point with a challenge `beta`. This
+  adds about `1 / |F|`, or `2^-192`, for each candidate polynomial. `soundcalc` leaves it out.
+  With the lists of these layers it is below `2^-185` for each opening, which is negligible.
 
 ### Flat aggregation
 
@@ -94,11 +159,13 @@ charged once.
 The last row is the worst of all 120 unordered pairs of the 15 admitted
 profiles. Admission is `2 × sum ≤ 2⁻¹²⁸` in exact fractions. The table covers
 the wrapper alone for leanVM, ZisK, SP1 and leanPCS, with a client error of
-zero. Only the gkr-keccak profiles include their client.
+zero. Only the gkr-keccak profiles include their client. Its error, and so the last
+row, rests on the [modeling assumptions](#modeling-assumptions) for characteristic two.
 
-**leanPCS with its client.** The error of the production client is known, and
-these pairs are below 129 bits. They are not admitted end to end under the
-current schedules, and the calculator refuses them.
+**leanPCS with its client.** The error of the production client is known, under the
+same [modeling assumptions](#modeling-assumptions), and these pairs are below 129
+bits. They are not admitted end to end under the current schedules, and the
+calculator refuses them.
 
 | Pair, client errors included | Combined bits |
 |---|---:|
@@ -173,6 +240,24 @@ proof, the bridges over a first proof, and the fixed n19 core, whose key the L1
 verifier pins. The core also verifies the shrink n20 above an aggregate. For these
 the error analysis has to cover an opening without the two checks.
 
+- The missing filter of points costs nothing. For a point from the whole field the error is at
+  most `n / |F|`, and the calculation charges `n / (|F| - n - D)` for the filtered one.
+- The missing base elements are open. The three kinds of cells have different roles. The names
+  below are those of [`Verifier.lean`](../formal/rvm/Rvm/Verifier.lean).
+  - *Roots.* The upper limbs of the last lane enter the transcript, and the comparison with the
+    Merkle path leaves them out (`Authentic`). A prover can change them and draw all later
+    challenges again, for the same commitment and one permutation each.
+  - *First values of both tables.* They enter the transcript with their roots, and they are also
+    summands of the first claim of WHIR (`claimBefore`, and `whir_with` in
+    [recursion.rs](../core/rvm/src/recursion.rs)). So another upper limb changes the claim that
+    the opening has to prove. Only the check that the value is a base element is missing.
+  - *Nonces.* The nonce of a round enters the transcript before the work challenge
+    (`roundSteps`), and no other check reads it. Its upper limbs give more nonces to try. Each
+    one draws the work challenge and the queries of the round again.
+
+  The sum of interactive errors has one draw for each commitment, so a proof has to count hash
+  queries in the random oracle model. It is not written, and no layer charges for it.
+
 The following obligations are specific to aggregation.
 
 - **Extraction.** The bound adds the interactive errors of ten proofs. To
@@ -222,17 +307,23 @@ The following obligations are specific to aggregation.
     both keys (`aggregate_k2_k4_commit_sound_complete_and_separated`), read from the
     packed program chunks that a Rust test exports.
 
-  The statements about a trace hold if the constraints vanish at enough distinct
-  challenges, none of them a pole, for a `beta` that separates the tuples of the trace, with
-  auxiliary columns fixed for each `gamma`. A trace that satisfies the constraints of either
-  key in this sense, with the program digest of the key, commits to the statements of its
-  children, with `quaternaryLeaf8` over Poseidon2 for the compression. This has one
-  hypothesis that is not proved: the program hash of the trace absorbs the exported chunks
-  at their positions (`Trace.Absorbs`). These are the chunks of the commitment and the
-  second row of every fold in the entire program, also of the child verifiers, because those
-  second rows establish that all Merkle chains are disjoint. The digest of the key is proved
-  to be the sponge hash of what the trace absorbs. That this is the program of the key is
-  the collision resistance of the sponge.
+  The statements about a trace hold if the constraints vanish at enough distinct challenges. For a
+  trace with `N` lookup terms these are `7 N` values of `beta`, with `N` values of `gamma` for
+  each of them and 82 values of `alpha` for each pair. No `gamma` is a pole, and the auxiliary
+  columns are fixed for each pair (`logup_sound_without_separation`). That no two tuples of the
+  trace have the same fingerprint is not assumed. So for a false trace one draw of `beta` and
+  `gamma` is bad with a probability below `9 N / |F|`, and `soundcalc` charges `14 N / |F|`. Lean
+  does not state this probability. One `beta` is enough if it separates the tuples
+  (`logup_memory_coherent`).
+
+  A trace that satisfies the constraints of either key in this sense, with the program digest of
+  the key, commits to the statements of its children, with `quaternaryLeaf8` over Poseidon2 for
+  the compression. This has one hypothesis that is not proved: the program hash of the trace
+  absorbs the exported chunks at their positions (`Trace.Absorbs`). These are the chunks of the
+  commitment and the second row of every fold in the entire program, also of the child verifiers,
+  because those second rows establish that all Merkle chains are disjoint. The digest of the key
+  is proved to be the sponge hash of what the trace absorbs. That this is the program of the key
+  is the collision resistance of the sponge.
 
   If the program hash absorbs every chunk of the program (`Trace.AbsorbsFull`), then each
   committed statement has a proof that passes all checks of the native verifier under the key of
@@ -310,8 +401,16 @@ The following obligations are specific to aggregation.
     even powers of 1/2, so no square root in these errors is rounded.
   - *First proofs, clients and the last two layers.* All other errors are computed in Lean as
     well (`soundcalc_budget_derived`), so no fraction of the budget is an input. First proofs
-    use the schedules `DUAL_*` that Rust exports. The errors of the fixed n19 circuit and the
-    n17 verifier are the sums that [S-28](#s-28-and-lean-4360) proves for its BEEP games.
+    use the schedules `DUAL_*` that Rust exports. Three sets of parameters are written by hand in
+    Lean, and tests compare the fractions with `soundcalc`: the levels of the openings of leanPCS
+    and gkr-keccak (`ladders16`, `ladders4`), the levels of the bytecode opening
+    (`bytecodeLevels`), and the parameters of both BEEP games.
+  - *BEEP games.* The errors of the fixed n19 circuit and the n17 verifier are sums that
+    [S-28](#s-28-and-lean-4360) proves to bound its BEEP games, in `sound`
+    (`BeepVmless/Schedules.lean`), `core_n19` and `outer_n17` (`BeepVmlessSoundness.lean`).
+    `exact_core` and `exact_outer` only evaluate them. The error of the fixed n19 circuit also
+    has `fixedCost / |F|`. The number 11,796,795 is the summed degree budget of 83 root events of
+    GKR and LogUp. They are outside of the BEEP game and enter `composed` as hypotheses.
   - *gkr-keccak at full height.* Its client has the largest error of all 121 supported shapes,
     for both rates. The worst shape for Rate16 is a batch of `2^13` with a table of `2^20`,
     and not the largest one.
@@ -322,13 +421,15 @@ The following obligations are specific to aggregation.
     `1 / sqrt(rate) = sqrt(2^b)`, and the square of the number in use is at least `2^b`. So no
     rational number up to the root gives a larger error. For an even `b` the root is one of
     them and is used exactly. For an odd `b`, as in the first proofs of n25 and two levels of
-    the bytecode opening, it is irrational. That the bound also holds for the root itself follows by continuity, which is not stated in
-    Lean. The share of field elements that pass `w ≤ 32` bits of work is exactly
-    `2^-w (1 + (2^w - 1) / p)` (`soundcalc_outward_rounding_and_work`).
+    the bytecode opening, it is irrational. That the bound also holds for the root itself
+    follows by continuity, which is not stated in Lean. The share of field elements that pass
+    `w ≤ 32` bits of work is exactly `2^-w (1 + (2^w - 1) / p)`
+    (`soundcalc_outward_rounding_and_work`).
 
   What remains outside of Lean:
   - The theorems of BCHKS25, BCIKS20 and WHIR, which say that the formulas bound the errors of
-    an opening, and the same for the zerocheck, sumcheck and lookup terms.
+    an opening, and the same for the zerocheck, sumcheck and lookup terms. BCHKS25 is used for
+    mutual correlated agreement, see [Modeling assumptions](#modeling-assumptions).
   - Literals. These are the constraints, degrees, ports, rows and equality checks of first
     proofs and clients, the multiplicities `m`, and the tables of leanPCS. The recursion
     machine has nine public lookup terms and tuples of degree 7. A schedule has constraints of
@@ -440,8 +541,8 @@ axiom-free. The other eleven use `propext`, `Classical.choice` and
 | `degrees`, `piop_bound` | Constraint, opening and independent copy-group degree accounting |
 | `factored_leaf`, `leaf_index` | Dense and factored leaf projections agree |
 | `closing_sound` | Terminal batching and seven quadratic rounds |
-| `core_n19`, `outer_n17` | Interactive BEEP games at their frozen schedules |
-| `exact_core`, `exact_outer` | Exact core and outer fractions |
+| `core_n19`, `outer_n17` | Bounds of the interactive BEEP games at their frozen schedules |
+| `exact_core`, `exact_outer` | Values of the core and outer sums as exact fractions |
 | `composed`, `sharp`, `i4` | Conditional composition and numerical admission |
 
 The game considers a causal prover without a valid trace, both random
@@ -449,6 +550,7 @@ domains and all verifier coins. The list bound is 2⁹⁶ at agreements
 20,000 and 942. Domain errors charge certificate failure and excess
 collisions. Sampling is with replacement. Work is a uniform draw per
 attempt. The prover fixes 128 coefficients before the second work draw.
+`core_n19` and `outer_n17` follow from `sound` in `BeepVmless/Schedules.lean`.
 
 The composition assumes a reduction from false acceptance to the stated
 AIR, bridge and shrink errors, the two BEEP games and nonzero polynomial
@@ -456,10 +558,35 @@ events. It counts 72 quartic and nine cubic GKR events. LogUp charges
 the bad fingerprint event and the cleared identity including poles.
 The test for exact pins checks the lower-layer numerical inputs.
 
+**The game for n19 is a model of the core and not its protocol.** `core_n19` adds
+`fixedCost / |F|` to the error of the game. Here `fixedCost = 11,796,795` is the summed degree
+budget of the 83 root events that `composed` takes as hypotheses: 72 of degree four and nine of
+degree three for GKR, and two of degree 5,898,240 for LogUp. This number agrees with the calculator.
+The one-tree core is `verify_one_tree` in [proof.rs](../core/rvm/src/proof.rs), and its prover
+starts with `fixed::prefix` in [fixed/build.rs](../core/rvm/src/fixed/build.rs). Both differ from
+[the model](../tarn/l1-verifier/soundness/BeepRvm/Protocol.lean) in these points, and no theorem
+relates them:
+
+- The core runs GKR first. Its zerocheck uses the row point of the last GKR claim (`leaf.row`)
+  and starts at `alpha^68 * leaf.claim`. The model draws a new point and starts at zero.
+- Each of the nine closing steps of GKR draws three coins at once (`u0`, `u1` and `lambda`).
+  `composed` has one event for each step, a root of a polynomial in one variable (`RootEvent`).
+
+**Unused constants.** `BeepVmless/Params.lean` also defines queries, work bits and sizes of the AIR
+that no theorem uses. They are those of the outer n17 schedule. The n19 schedule has other work
+bits in round zero, and other constraints, rows and openings. Both games take their values from
+`BeepVmless/Schedules.lean`. The values for n17 agree in both files, and nothing in Lean compares
+them.
+
 The following obligations remain outside S-28.
 
 - Derive the AIR semantics and nonzero polynomial conditions from the
   implementation, including all boundaries and wiring.
+- Relate the one-tree core to the BEEP game for n19, with its GKR point, its
+  starting claim and the closing steps with three coins.
+- Argue the soundness of the legacy verifier programs (`Checks false`). The
+  fixed n19 core is one of them, and so is every program of a single chain. Upper
+  limbs without a constraint need an argument that counts hash queries.
 - Relate concrete hashing and noninteractive transcripts to the games.
 - Refine the full deployed call sequence to the abstract verifier,
   including Solidity, ABI parsing and registry policy.

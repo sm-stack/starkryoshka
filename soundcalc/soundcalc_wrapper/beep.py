@@ -77,8 +77,10 @@ def beep_terms(fold0, piop, queries=None, work=None):
     lst = 2 ** c["listLog"]
     k0, k1, m, k1_folds = c["width0"], c["width1"], c["deep"], c["fold1"]
     e0, e1 = fold_constants()
-    if n_ext**3 * lst**3 * (k0 - 1 + fold0) ** m > e0**3 * n_ext**4:
-        raise ValueError("fold-chain constant e0 does not cover the round-0 folds")
+    # `he0` and `he1` in `BeepVmless/Schedules.lean`.
+    for name, e, width, folds in (("e0", e0, k0, fold0), ("e1", e1, k1, k1_folds)):
+        if n_ext**3 * lst**3 * (width - 1 + folds) ** m > e**3 * n_ext**m:
+            raise ValueError(f"fold-chain constant {name} does not cover its folds")
     n0, n1, a0, a1 = c["domain0"], c["domain1"], c["agree0"], c["agree1"]
     q0, q1, w0, w1 = c["queries0"], c["queries1"], c["work0"], c["work1"]
     return {

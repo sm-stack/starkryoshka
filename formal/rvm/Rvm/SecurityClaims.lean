@@ -71,6 +71,9 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
           ⟨fun _ => h.memory_bus_coherent, h.fixed_cells, fun _ => h.public_cells, fun _ hi => by
             rw [h.constant_word hi]
             exact Ef.ofBase_isBase _⟩⟩⟩⟩
+  logup_sound_without_separation :=
+    ⟨fun _ _ => Bus.tuples_cancel_of_betas, fun _ _ valid restarts _ _ _ _ =>
+      Trace.accepted_of_bivariate_constraints valid restarts⟩
   merkle_chain_sound :=
     ⟨fun _ _ _ hm hn => ⟨(generator_levels hm).1, (generator_levels hm).2 _ hn⟩,
       fun _ _ _ _ _ h => ⟨fun _ _ _ => h.chain_sound,

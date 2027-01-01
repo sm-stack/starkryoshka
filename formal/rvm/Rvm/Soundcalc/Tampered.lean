@@ -38,14 +38,16 @@ theorem invalid_schedules_refused :
   decide +kernel
 
 /-- A first proof and a level of a binary opening need the strict regime as well. At the rate 1/4,
-`m = 2` is refused and `m = 3` is accepted. An opening of a size without a row in the table, or with
-too few variables, is refused. -/
+`m = 2` is refused and `m = 3` is accepted. An opening of a size without a row in the table is
+refused: one below and one above the table, and one with too few variables. The levels of size 15
+fit the row of 16, which `Rate.ladder` gives for it. So only the lower bound on the size refuses
+this one. -/
 theorem invalid_first_proofs_and_openings_refused :
     (¬DualValid (dualN26.withM 2) ∧ DualValid (dualN26.withM 3)) ∧
     ¬DualValid { dualN25 with rowLog := 20 } ∧
     (let level := fun m => (⟨26, 2, 6, 176, 0, 17, m⟩ : BinaryLevel)
      ¬(level 2).Johnson ∧ (level 3).Johnson) ∧
-    ∀ rate ∈ [Rate.rate16, Rate.rate4], ¬ValidOpening rate 6 ∧ ¬ValidOpening rate 29 := by
+    ∀ rate ∈ [Rate.rate16, Rate.rate4], ∀ n ∈ [6, 15, 29], ¬ValidOpening rate n := by
   decide +kernel
 
 /-- For `RATE16` the largest supported client does not have the largest error. So a bound for it

@@ -17,6 +17,16 @@ def test_domain_and_fold_bounds():
         beep.beep_terms(1 << 30, 0)
 
 
+def test_second_fold_constant_is_checked(monkeypatch):
+    fold0 = beep.params()["fold0"]
+    e0, e1 = beep.fold_constants()
+    # Both frozen constants cover their folds, so only `e1` is wrong below.
+    beep.beep_terms(fold0, 0)
+    monkeypatch.setattr(beep, "fold_constants", lambda: (e0, e1 // 2))
+    with pytest.raises(ValueError, match="fold-chain constant e1 "):
+        beep.beep_terms(fold0, 0)
+
+
 def test_outer_piop():
     c = beep.params()
     assert c["functionalDegree"] == fixed.DEGREE

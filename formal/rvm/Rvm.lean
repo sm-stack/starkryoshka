@@ -424,6 +424,8 @@ import Rvm.Verifier
 #print axioms Rvm.Bus.cleared_pair_eq_sum
 #print axioms Rvm.Bus.running_sum_telescopes
 #print axioms Rvm.Bus.tuples_cancel
+#print axioms Rvm.Bus.exists_separating_for
+#print axioms Rvm.Bus.tuples_cancel_of_betas
 #print axioms Rvm.Bus.supplier
 #print axioms Rvm.Bus.total_append
 #print axioms Rvm.Bus.allTerms_length
@@ -444,6 +446,7 @@ import Rvm.Verifier
 #print axioms Rvm.Trace.Accepted.supplier
 #print axioms Rvm.Trace.selector_eq
 #print axioms Rvm.Trace.accepted_of_constraints
+#print axioms Rvm.Trace.accepted_of_bivariate_constraints
 #print axioms Rvm.Trace.flag_one
 #print axioms Rvm.Trace.chip_permutation
 #print axioms Rvm.Trace.chip_program
