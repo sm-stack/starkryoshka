@@ -8,7 +8,8 @@ formulas for any number `r` in its place, and proves four things about them for 
 parameters:
 
 - `invRoot b` is an upper bound of `√(2^b)`, and the least one among the fractions over `2^96`.
-- Every error grows with `r`. So `invRoot` never gives a smaller error than the exact root.
+- Every error grows with `r`. So `invRoot` gives at least the error of every rational number up to
+  the root. The root itself is rational only for an even `b`.
 - It is at least the formula of the paper, which has `γ / √ρ` in place of a difference.
 - In the strict regime, `(1 - ρ) / 2 < γ`, the proximity radius `γ` is positive and below the
   Johnson radius `1 - √ρ`.

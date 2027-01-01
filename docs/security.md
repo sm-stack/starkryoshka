@@ -280,19 +280,18 @@ The following obligations are specific to aggregation.
   That an accepted trace exists is not mechanized, and neither is that a proof exists which
   the model of the native verifier accepts. The step from many challenges to one,
   Fiat–Shamir, and the soundness of the zerocheck and WHIR of a child are outside. So the
-  package does not prove that the children are valid. The errors that `soundcalc` computes for
-  first proofs, clients and the last two frozen layers, the theorems behind its formulas, the
-  Solidity contracts and the step from the Tarn verifier to S-28 are outside as well. The
+  package does not prove that the children are valid. The theorems behind the formulas of
+  `soundcalc`, the sizes of the relations of first proofs and clients, the Solidity contracts and
+  the step from the Tarn verifier to S-28 are outside as well. The
   claims with all hypotheses are in
   [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
 - **Mechanized budget.** The same package proves these statements about two and
   four children in exact arithmetic. All other figures of this section and the
   next come from `soundcalc` alone.
   - *Admission.* Every combination and order of admitted profiles has at least
-    131 bits in each wrapper layer below L1 and at least 129 bits in total. The
-    profiles are records of errors that `soundcalc` computed. That a child proof has
-    the errors of its profile is not proved. Lean computes the error of the aggregate
-    layer from the exported layout and schedule.
+    131 bits in each wrapper layer below L1 and at least 129 bits in total. Lean
+    computes every error in this sum, see below. That a child proof has the errors of
+    its profile is not proved.
   - *Worst cases.* The largest sums round to 129.004265 and 129.004061 bits.
   - *Refused bridges.* For two children, one `BRIDGE_N22` bridge in the worst
     pair, and two below any pair of the twelve profiles above. For four, one in
@@ -309,17 +308,35 @@ The following obligations are specific to aggregation.
     of `soundcalc` as fractions (`soundcalc_rvm_layers_derived`). Each schedule passes the
     checks of `soundcalc`, with every round in the strict Johnson regime. Their rates are
     even powers of 1/2, so no square root in these errors is rounded.
-  - *Outward rounding.* For all parameters, the formulas grow with the bound for
-    `1 / sqrt(rate)`, and the bound in use is at least the root. So rounding never gives a
-    smaller error than the exact formula. The share of field elements that pass `w ≤ 32`
-    bits of work is exactly `2^-w (1 + (2^w - 1) / p)`
-    (`soundcalc_outward_rounding_and_work`).
+  - *First proofs, clients and the last two layers.* All other errors are computed in Lean as
+    well (`soundcalc_budget_derived`), so no fraction of the budget is an input. First proofs
+    use the schedules `DUAL_*` that Rust exports. The errors of the fixed n19 circuit and the
+    n17 verifier are the sums that [S-28](#s-28-and-lean-4360) proves for its BEEP games.
+  - *gkr-keccak at full height.* Its client has the largest error of all 121 supported shapes,
+    for both rates. The worst shape for Rate16 is a batch of `2^13` with a table of `2^20`,
+    and not the largest one.
+  - *Openings over `GF(2^192)`.* Level zero of leanPCS and gkr-keccak uses unique decoding.
+    Every other level in use, and every level of the bytecode opening of leanVM, is in the
+    strict Johnson regime (`soundcalc_binary_openings`).
+  - *Outward rounding.* For all parameters, the formulas grow with the number that stands for
+    `1 / sqrt(rate) = sqrt(2^b)`, and the square of the number in use is at least `2^b`. So no
+    rational number up to the root gives a larger error. For an even `b` the root is one of
+    them and is used exactly. For an odd `b`, as in the first proofs of n25 and two levels of
+    the bytecode opening, it is irrational. That the bound also holds for the root itself follows by continuity, which is not stated in
+    Lean. The share of field elements that pass `w ≤ 32` bits of work is exactly
+    `2^-w (1 + (2^w - 1) / p)` (`soundcalc_outward_rounding_and_work`).
 
-  The errors of the first proofs, the clients, the fixed n19 circuit and the n17 verifier
-  are inputs. A test compares them byte for byte with `soundcalc`, and the frozen tail with
-  the pins of S-28. The theorems of BCHKS25 and WHIR, which say that the formulas bound the
-  errors of an opening, are assumed, and so is the reduction from a false aggregate to the
-  summed events.
+  What remains outside of Lean:
+  - The theorems of BCHKS25, BCIKS20 and WHIR, which say that the formulas bound the errors of
+    an opening, and the same for the zerocheck, sumcheck and lookup terms.
+  - Literals. These are the constraints, degrees, ports, rows and equality checks of first
+    proofs and clients, the multiplicities `m`, and the tables of leanPCS. The recursion
+    machine has nine public lookup terms and tuples of degree 7. A schedule has constraints of
+    degree 3, a two-adicity of 32 and no work before foldings, batches and points out of the
+    domain. Tests compare some of these with Rust, the fractions byte for byte with
+    `soundcalc`, and the frozen tail with the pins of S-28.
+  - Fiat–Shamir, extraction through the recursion, and the reduction from a false aggregate to
+    the summed events.
 
 ### Four children
 
