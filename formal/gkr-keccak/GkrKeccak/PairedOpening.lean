@@ -51,8 +51,8 @@ theorem paired_complete {aP aQ bP bQ vA vB crossAB crossBA : E} (hA : aP = vA) (
   subst hA hB hAB hBA
   rfl
 
-/-- The check is a polynomial of degree one in `gamma` and in `eta`, in the differences from the
-claimed values. -/
+/-- The check is a polynomial of degree at most one in `gamma` and in `eta`, in the differences from
+the claimed values. -/
 theorem paired_diff_factor (aP aQ bP bQ vA vB crossAB crossBA gamma eta : E) :
     pairedEval aP aQ bP bQ gamma eta = pairedTarget vA vB crossAB crossBA gamma eta ↔
       ((aP + vA) + gamma * (bP + crossBA)) +
@@ -70,10 +70,10 @@ variable [DecidableEq E]
 def pairedBad (aP aQ bP bQ vA vB crossAB crossBA : E) (c : E × E) : Bool :=
   decide (pairedEval aP aQ bP bQ c.1 c.2 = pairedTarget vA vB crossAB crossBA c.1 c.2)
 
-/-- The two tests of a false claim. If `A(p) ≠ vA`, the first is the `eq(p, ·)` part in `gamma`,
-with a nonzero constant term. Otherwise `B(q) ≠ vB`, and it is the `eq(q, ·)` part, with a nonzero
-coefficient of `gamma`. Where it does not vanish, the check is linear in `eta` with a nonzero
-coefficient. -/
+/-- The two tests of a false claim. The first is a nonzero polynomial of degree at most one in
+`gamma`. If `A(p) ≠ vA`, it is the `eq(p, ·)` part, with a nonzero constant term. Otherwise
+`B(q) ≠ vB`, and it is the `eq(q, ·)` part, with a nonzero coefficient of `gamma`. Where it does not
+vanish, the check is a nonzero polynomial of degree at most one in `eta`. -/
 def pairedStage (field : Space E) (aP aQ bP bQ vA vB crossAB crossBA : E)
     (h : aP ≠ vA ∨ bQ ≠ vB) : TwoStage (Space.prod field field) field where
   History := Unit
@@ -165,9 +165,9 @@ theorem paired_batch_on_coins {R : Type} (field : Space E) (rest : Space R)
 
 The reduction from acceptance to three events is a hypothesis: the line exception of
 `A + gamma B` at level zero (`prox`), the bad draws of `gamma` and `eta` for the values that the two
-words decode to, and the single opening of the combined word (`opening`). The first two counts are
-hypotheses in units of `1 / |E|`. The unique decoding bound of BCIKS20 gives `prox` its `2^depth`.
-The batching term is proved. If the words are far from the code, the reduction need not use the
+words decode to, and the single opening of the combined word (`opening`). The counts of the first
+and the third event, `prox` and `opening`, are hypotheses in units of `1 / |E|`. The unique decoding
+bound of BCIKS20 gives `prox` its `2^depth`. The count of the second event, the batch, is proved. If the words are far from the code, the reduction need not use the
 batching event, and any values with `aP ≠ vA` serve. -/
 theorem paired_opening_error_bound {R : Type} (field : Space E) (rest : Space R)
     {aP aQ bP bQ vA vB crossAB crossBA : E} (h : aP ≠ vA ∨ bQ ≠ vB) (depth single : Nat)

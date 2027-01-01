@@ -306,9 +306,9 @@ def RootEvent.lift (rest : Space R) (e : RootEvent space field) :
 theorem RootEvent.lift_bad (rest : Space R) (e : RootEvent space field) (y : Ω × R) :
     (e.lift rest).bad y = e.bad y.1 := rfl
 
-/-- Two fresh draws after a history. The first list has degree one in the first draw and is
-never zero. The second has degree one in the second draw and is nonzero wherever the first does
-not vanish. -/
+/-- Two fresh draws after a history. The first list has degree at most one in the first draw and is
+never zero. The second has degree at most one in the second draw and is nonzero wherever the first
+does not vanish. -/
 structure TwoStage (space : Space Ω) (field : Space E) where
   History : Type
   histories : Space History

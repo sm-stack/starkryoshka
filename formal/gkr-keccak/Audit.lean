@@ -8,17 +8,23 @@ open Lean Meta
 namespace Audit
 
 /-- Axiom policy of one module. Phase 1 may use classical reasoning, except in
-the constructive `Collision` and `Frontier`, and only `GadgetProofs` and
-`Layout` may rely on native `bv_decide` certificates. -/
+the constructive `Collision` and `Frontier`, and only `GadgetProofs`, `Layout`
+and `SecurityClaims`, which states their results as `phase1_claims`, may rely on
+native `bv_decide` certificates. Phases 2 and 3, with `ProtocolField` and
+`SecurityClaimsConstructive`, are constructive. So is `Spec`, which also must not
+contain a proof. -/
 structure Policy where
   phase : Nat
   classical : Bool := false
   native : Bool := false
+  spec : Bool := false
 
 def policy? (m : Name) : Option Policy :=
   if m == `GkrKeccak then
     some { phase := 0 }
-  else if [`GkrKeccak.GadgetProofs, `GkrKeccak.Layout].contains m then
+  else if m == `GkrKeccak.Spec then
+    some { phase := 3, spec := true }
+  else if [`GkrKeccak.GadgetProofs, `GkrKeccak.Layout, `GkrKeccak.SecurityClaims].contains m then
     some { phase := 1, classical := true, native := true }
   else if [`GkrKeccak.Collision, `GkrKeccak.Frontier].contains m then
     some { phase := 1 }
@@ -29,7 +35,8 @@ def policy? (m : Name) : Option Policy :=
       `GkrKeccak.Simulator].contains m then
     some { phase := 2 }
   else if [`GkrKeccak.PiopSoundness, `GkrKeccak.RingSwitch, `GkrKeccak.PairedOpening,
-      `GkrKeccak.Sphincs].contains m then
+      `GkrKeccak.Sphincs, `GkrKeccak.ProtocolField,
+      `GkrKeccak.SecurityClaimsConstructive].contains m then
     some { phase := 3 }
   else
     none
@@ -78,6 +85,13 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   if ["brecOn", "below"].contains s && p matches .inductInfo _ then return some "recursor"
   if s == "congr_simp" then return some "congruence"
   return none
+
+/-- Whether the compiler made this proof in the specification: a projection of a
+structure, or a helper without a source range. -/
+def helper (env : Environment) (n : Name) : CoreM Bool := do
+  if env.isProjectionFn n then return true
+  return !isPrivateName n && !isInstanceCore env n && (generated env n).isSome &&
+    (← findDeclarationRanges? n).isNone
 
 /-- Blank out nested block comments and line comments, keeping string literals
 so that comment markers inside them are not misread. -/
@@ -132,6 +146,9 @@ run_cmd do
     let text := String.ofList (strip (← IO.FS.readFile path).toList 0 false [])
     for (token, «prefix») in banned do
       if occurs text token «prefix» then throwError "{path}: forbidden `{token}`"
+    -- An `example` leaves no constant for step 2.
+    if (policy? (moduleOf path)).any (·.spec) && occurs text "example" then
+      throwError "{path}: a proof in the specification"
     texts := texts.insert path text
   -- Every source is an imported module and every imported library module has
   -- a source, so no file escapes the declaration and axiom checks below.
@@ -183,6 +200,12 @@ run_cmd do
           let some idx := env.getModuleIdxFor? dep | throwError "unresolved {dep}"
           if (policy? env.header.moduleNames[idx.toNat]!).any (·.native) then continue
         throwError "{c.name} in {m} depends on {dep}, outside the Phase {policy.phase} policy"
+      -- A proof can also be a definition or an instance. This comes before
+      -- `generated`, which skips private theorems and instances.
+      if policy.spec && !(c matches .ctorInfo _ | .recInfo _) then
+        if c.isTheorem || (← Elab.Command.liftTermElabM (isProp c.type)) then
+          unless ← Elab.Command.liftCoreM (helper env c.name) do
+            throwError "{c.name} is a proof in the specification {m}"
       unless c.isTheorem do continue
       if let some kind := generated env c.name then
         skipped := skipped.insert kind (skipped.getD kind 0 + 1)
