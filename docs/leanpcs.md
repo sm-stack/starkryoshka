@@ -53,12 +53,11 @@ omit the zero fold grind at level zero. Bits are rounded to nine decimal places.
 We apply BCHKS25 Theorem 4.2 as mutual correlated agreement for a
 characteristic-2 interleaved Reed–Solomon code on an additive domain. The
 bytecode opening of leanVM and gkr-keccak do the same, see
-[Modeling assumptions](security.md#modeling-assumptions). Tail levels use
-Johnson multiplicity `m = 2` for Rate16 at `n >= 22` (including production
-sizes) and Rate4 at `n >= 27`.
-This relies on the `m >= 1` relaxation that `ethereum/soundcalc` attributes to
-the remark after BCHKS25 Lemma 3.1. Level zero applies the unique decoding bound
-of BCIKS20 on the same domains. All three are modelling assumptions.
+[Modeling assumptions](security.md#modeling-assumptions). Level zero applies the
+unique decoding bound of BCIKS20 on the same domains. Both are modelling
+assumptions. Every internal level has a Johnson multiplicity `m >= 3`, and the
+calculator refuses a smaller one. The multiplicity belongs to the analysis
+alone, so no proof or key depends on it.
 
 The tables and the calculator extend through `n = 32`. The
 [RVM formalization](../formal/rvm/README.md) derives these errors in Lean only
@@ -75,17 +74,17 @@ other size. It does not cover `n = 29..32`.
 | 19 | 130, 40, 24 | 8, 9 | 134.579020466 |
 | 20 | 130, 40, 24 | 9, 10 | 134.579020466 |
 | 21 | 130, 40, 24 | 10, 11 | 134.579020466 |
-| 22 | 130, 41, 25, 18 | 0, 0, 0 | 134.683496170 |
-| 23 | 130, 41, 25, 18 | 0, 0, 0 | 134.680303519 |
-| 24 | 130, 41, 25, 18 | 0, 0, 0 | 134.673939336 |
-| 25 | 130, 41, 25, 18 | 0, 0, 0 | 134.661294578 |
-| 26 | 130, 41, 25, 18 | 0, 0, 0 | 134.636332764 |
-| 27 | 130, 41, 25, 18, 14 | 2, 0, 2, 5 | 134.705259742 |
-| 28 | 130, 41, 25, 18, 14 | 3, 0, 3, 6 | 134.684029540 |
-| 29 | 130, 41, 25, 18, 14 | 4, 1, 4, 7 | 134.684029537 |
-| 30 | 130, 41, 25, 18, 14 | 5, 2, 5, 8 | 134.684029530 |
-| 31 | 130, 41, 25, 18, 14 | 6, 3, 6, 9 | 134.684029517 |
-| 32 | 130, 41, 25, 18, 14, 12 | 7, 4, 7, 10, 15 | 134.657692062 |
+| 22 | 130, 41, 25, 18 | 0, 0, 0 | 134.868654226 |
+| 23 | 130, 41, 25, 18 | 0, 0, 0 | 134.859499676 |
+| 24 | 130, 41, 25, 18 | 0, 0, 0 | 134.841363024 |
+| 25 | 130, 41, 25, 18 | 0, 0, 0 | 134.805759721 |
+| 26 | 130, 41, 25, 18 | 0, 0, 0 | 134.737085310 |
+| 27 | 130, 41, 25, 18, 14 | 2, 0, 2, 5 | 134.614309397 |
+| 28 | 130, 41, 25, 18, 14 | 3, 0, 3, 6 | 134.594367352 |
+| 29 | 130, 41, 25, 18, 14 | 4, 1, 4, 7 | 134.594367349 |
+| 30 | 130, 41, 25, 18, 14 | 5, 2, 5, 8 | 134.594367343 |
+| 31 | 130, 41, 25, 18, 14 | 6, 3, 6, 9 | 134.594367331 |
+| 32 | 130, 41, 25, 18, 14, 12 | 7, 4, 7, 10, 15 | 134.432517774 |
 
 ### Rate4
 
@@ -102,19 +101,19 @@ other size. It does not cover `n = 29..32`.
 | 24 | 176, 61, 31, 21 | 1, 0, 0 | 135.301810856 |
 | 25 | 176, 61, 31, 21 | 2, 0, 0 | 135.299038370 |
 | 26 | 176, 61, 31, 21 | 3, 0, 0 | 135.293509331 |
-| 27 | 178, 60, 31, 21, 16 | 6, 0, 0, 1 | 135.057645483 |
-| 28 | 178, 60, 31, 21, 16 | 7, 0, 0, 2 | 135.029630704 |
-| 29 | 178, 60, 31, 21, 16 | 8, 1, 0, 3 | 135.014466429 |
-| 30 | 178, 60, 31, 21, 16 | 9, 2, 1, 4 | 135.014466427 |
-| 31 | 178, 60, 31, 21, 16 | 10, 3, 2, 5 | 135.014466423 |
-| 32 | 178, 60, 31, 21, 16, 13 | 13, 4, 3, 6, 11 | 135.109856978 |
+| 27 | 178, 60, 31, 21, 16 | 6, 0, 0, 1 | 134.992724074 |
+| 28 | 178, 60, 31, 21, 16 | 7, 0, 0, 2 | 134.965930643 |
+| 29 | 178, 60, 31, 21, 16 | 8, 1, 0, 3 | 134.951418075 |
+| 30 | 178, 60, 31, 21, 16 | 9, 2, 1, 4 | 134.951418073 |
+| 31 | 178, 60, 31, 21, 16 | 10, 3, 2, 5 | 134.951418069 |
+| 32 | 178, 60, 31, 21, 16, 13 | 13, 4, 3, 6, 11 | 134.949406647 |
 
 ### Composition at depth 32
 
 | Profile | Dedicated AIR | Wrapper | Client | End to end |
 |---|---|---:|---:|---:|
-| Rate16 | n25 | 129.111557397 | 133.079658327 | 129.022198488 |
-| Rate4 | n26 | 129.084117025 | 133.617709314 | 129.023133022 |
+| Rate16 | n25 | 129.111557397 | 133.135743655 | 129.025506108 |
+| Rate4 | n26 | 129.084117025 | 133.593439073 | 129.022120336 |
 
 The upstream SHAKE schedules use a separate integer Jo26 certificate. The
 minimum per-message bits are 160.002242140 at n24, 160.000758529 at n26, 160.000016730 at n28.

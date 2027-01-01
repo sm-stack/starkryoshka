@@ -289,7 +289,7 @@ pub fn key4() -> Result<Key<Aggregate4>, RvmError> {
 ///
 /// **leanPCS is admitted for the soundness of the wrapper alone**, without the
 /// error of its client. With that error no batch of four leanPCS leaves has 129
-/// bits: rate 1/16 has 128.743742 with 16 bits of work and 128.801122 with
+/// bits: rate 1/16 has 128.754679 with 16 bits of work and 128.812504 with
 /// [`late::MoreWork`]. See `docs/security.md`.
 ///
 /// # Errors

@@ -12,8 +12,8 @@ grow with it, so `invRoot` rounds them outward.
 
 That these errors bound those of a protocol is assumed. The levels in the Johnson regime use
 Theorem 4.2 of BCHKS25 as a bound for mutual correlated agreement on an additive domain in
-characteristic two. The last level of leanPCS and gkr-keccak has `m = 2` for larger sizes, which
-relies on the remark after Lemma 3.1 of that paper. Level zero with unique decoding uses BCIKS20.
+characteristic two. Each of them has a multiplicity of at least three (`BinaryLevel.Johnson`).
+Level zero with unique decoding uses BCIKS20.
 This module is constructive. -/
 namespace Rvm.Soundcalc
 
@@ -76,10 +76,11 @@ def missAllAt (r : Q) : Q := miss l.johnsonM l.logInvRate r ^ l.queries
 polynomial of the list. -/
 def batchAt (r : Q) (previous : Nat) : Q := listSize l.johnsonM r * overBinary (previous + 1)
 
-/-- What an analysis in the strict regime needs. `soundcalc` checks neither the radius nor the
-positive multiplicity of a level over `GF(2^192)`. -/
+/-- What an analysis in the strict regime needs, with a multiplicity of at least three. For a level
+over `GF(2^192)` `soundcalc` does not check the radius, and the multiplicity only for the levels of
+leanPCS and gkr-keccak. -/
 def Johnson : Prop :=
-  0 < l.johnsonM ∧ (1 ≤ l.folds ∧ l.folds ≤ l.vars) ∧ (1 ≤ l.queries ∧ l.queries ≤ 2 ^ l.depth) ∧
+  3 ≤ l.johnsonM ∧ (1 ≤ l.folds ∧ l.folds ≤ l.vars) ∧ (1 ≤ l.queries ∧ l.queries ≤ 2 ^ l.depth) ∧
     l.foldWork ≤ 32 ∧ l.queryWork ≤ 32 ∧ StrictJbr l.johnsonM l.logInvRate (invRoot l.logInvRate)
 
 instance : Decidable l.Johnson := by unfold Johnson; infer_instance
@@ -105,7 +106,8 @@ theorem Johnson.radius (h : l.Johnson) :
     miss l.johnsonM l.logInvRate (invRoot l.logInvRate) < 1 ∧
     rho l.logInvRate < miss l.johnsonM l.logInvRate (invRoot l.logInvRate) ^ 2 ∧
     factor l.johnsonM < invRoot l.logInvRate :=
-  have ⟨pos, _, _, _, _, strict⟩ := h
+  have ⟨three, _, _, _, _, strict⟩ := h
+  have pos : 0 < l.johnsonM := Nat.lt_of_lt_of_le (by decide) three
   ⟨strict.miss_lt_one, rho_lt_miss_sq pos (invRoot_sq_ge _), strict.factor_lt (invRoot_sq_ge _)⟩
 
 end BinaryLevel
@@ -182,13 +184,13 @@ def ladders16 : List Ladder := [
   ⟨[130, 40, 24], [0, 8, 9], [0, 92, 55]⟩,
   ⟨[130, 40, 24], [0, 9, 10], [0, 92, 55]⟩,
   ⟨[130, 40, 24], [0, 10, 11], [0, 92, 55]⟩,
-  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 2]⟩,
-  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 2]⟩,
-  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 2]⟩,
-  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 2]⟩,
-  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 2]⟩,
-  ⟨[130, 41, 25, 18, 14], [0, 2, 0, 2, 5], [0, 12, 4, 3, 2]⟩,
-  ⟨[130, 41, 25, 18, 14], [0, 3, 0, 3, 6], [0, 12, 4, 3, 2]⟩]
+  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 3]⟩,
+  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 3]⟩,
+  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 3]⟩,
+  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 3]⟩,
+  ⟨[130, 41, 25, 18], [0, 0, 0, 0], [0, 10, 4, 3]⟩,
+  ⟨[130, 41, 25, 18, 14], [0, 2, 0, 2, 5], [0, 12, 4, 3, 3]⟩,
+  ⟨[130, 41, 25, 18, 14], [0, 3, 0, 3, 6], [0, 12, 4, 3, 3]⟩]
 
 /-- `TABLES[2, n]` for the same sizes. -/
 def ladders4 : List Ladder := [
@@ -203,8 +205,8 @@ def ladders4 : List Ladder := [
   ⟨[176, 61, 31, 21], [0, 1, 0, 0], [0, 32, 7, 3]⟩,
   ⟨[176, 61, 31, 21], [0, 2, 0, 0], [0, 32, 7, 3]⟩,
   ⟨[176, 61, 31, 21], [0, 3, 0, 0], [0, 32, 7, 3]⟩,
-  ⟨[178, 60, 31, 21, 16], [0, 6, 0, 0, 1], [0, 41, 8, 3, 2]⟩,
-  ⟨[178, 60, 31, 21, 16], [0, 7, 0, 0, 2], [0, 41, 8, 3, 2]⟩]
+  ⟨[178, 60, 31, 21, 16], [0, 6, 0, 0, 1], [0, 41, 8, 3, 3]⟩,
+  ⟨[178, 60, 31, 21, 16], [0, 7, 0, 0, 2], [0, 41, 8, 3, 3]⟩]
 
 /-- The two suites with Poseidon2. -/
 inductive Rate where

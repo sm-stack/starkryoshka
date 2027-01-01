@@ -165,10 +165,8 @@ No claim covers the following. Each is an assumption of the security argument.
       n19 and n17 use BEEP.
     - The openings over `GF(2^192)` are those of leanPCS, of gkr-keccak and of the guest bytecode of
       leanVM. For them this is a modeling assumption: the same bound, as mutual correlated
-      agreement, for additive domains in characteristic two.
-    - The last level of leanPCS and gkr-keccak has `m = 2`, for `RATE16` from 22 variables on and
-      for `RATE4` from 27 on. This relies on the remark after Lemma 3.1 of BCHKS25 that `m ≥ 1` is
-      enough, as `ethereum/soundcalc` reads it. It is a modeling assumption as well.
+      agreement, for additive domains in characteristic two. Every level with this bound has
+      `m ≥ 3`, which `BinaryLevel.Johnson` requires.
     - Level zero of leanPCS and gkr-keccak uses unique decoding with the bound of BCIKS20, on the
       same additive domains.
   - *Reductions of gkr-keccak.* `indexedTerms` and `pairedErrorAt` have the degrees and events of

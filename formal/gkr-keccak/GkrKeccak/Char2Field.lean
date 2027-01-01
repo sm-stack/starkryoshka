@@ -96,6 +96,109 @@ class Ext3 (K E : Type) [Char2Field K] [Char2Field E] where
   limbs_from (v : Fin 3 → K) : limbs (fromLimbs v) = v
   from_limbs (a : E) : fromLimbs (limbs a) = a
 
+/-! Two small fields show that the classes above have instances, so no statement about them is
+vacuous for lack of one. Neither is the field of the protocol, which has 2^192 elements. Both are
+new types, so `Bool` gets no arithmetic. -/
+
+/-- GF(2), with xor and and. -/
+structure GF2 where
+  bit : Bool
+  deriving DecidableEq
+
+scoped instance : Char2Field GF2 where
+  zero := ⟨false⟩
+  one := ⟨true⟩
+  add a b := ⟨a.bit ^^ b.bit⟩
+  mul a b := ⟨a.bit && b.bit⟩
+  inv a := a
+  neg a := a
+  sub a b := ⟨a.bit ^^ b.bit⟩
+  zero_add := by rintro ⟨_ | _⟩ <;> rfl
+  add_comm := by rintro ⟨_ | _⟩ ⟨_ | _⟩ <;> rfl
+  add_assoc := by rintro ⟨_ | _⟩ ⟨_ | _⟩ ⟨_ | _⟩ <;> rfl
+  add_self := by rintro ⟨_ | _⟩ <;> rfl
+  zero_ne_one := by decide
+  mul_comm := by rintro ⟨_ | _⟩ ⟨_ | _⟩ <;> rfl
+  mul_assoc := by rintro ⟨_ | _⟩ ⟨_ | _⟩ ⟨_ | _⟩ <;> rfl
+  one_mul := by rintro ⟨_ | _⟩ <;> rfl
+  mul_add := by rintro ⟨_ | _⟩ ⟨_ | _⟩ ⟨_ | _⟩ <;> rfl
+  inv_zero := rfl
+  mul_inv_cancel := by rintro ⟨_ | _⟩ h <;> first | rfl | exact (h rfl).elim
+  add_neg := by rintro ⟨_ | _⟩ <;> rfl
+  sub_def := by rintro ⟨_ | _⟩ ⟨_ | _⟩ <;> rfl
+
+/-- GF(8) as GF(2)[x] / (x^3 + x + 1). The element is `c0 + c1 x + c2 x^2`. -/
+structure GF8 where
+  c0 : GF2
+  c1 : GF2
+  c2 : GF2
+  deriving DecidableEq
+
+namespace GF8
+
+/-- The product of two polynomials, with `x^3 = x + 1` and `x^4 = x^2 + x`. -/
+protected def mul (a b : GF8) : GF8 :=
+  let x3 := a.c1 * b.c2 + a.c2 * b.c1
+  let x4 := a.c2 * b.c2
+  ⟨a.c0 * b.c0 + x3, a.c0 * b.c1 + a.c1 * b.c0 + x3 + x4,
+    a.c0 * b.c2 + a.c1 * b.c1 + a.c2 * b.c0 + x4⟩
+
+/-- `a^6`, because `a^7 = 1` for a nonzero `a`. -/
+protected def inv (a : GF8) : GF8 :=
+  let square := a.mul a
+  square.mul (square.mul square)
+
+-- Each law below is a check of all elements.
+private theorem all {p : GF8 → Prop} (h : ∀ a b c : Bool, p ⟨⟨a⟩, ⟨b⟩, ⟨c⟩⟩) : ∀ a, p a
+  | ⟨⟨a⟩, ⟨b⟩, ⟨c⟩⟩ => h a b c
+
+end GF8
+
+scoped instance : Char2Field GF8 where
+  zero := ⟨0, 0, 0⟩
+  one := ⟨1, 0, 0⟩
+  add a b := ⟨a.c0 + b.c0, a.c1 + b.c1, a.c2 + b.c2⟩
+  mul := GF8.mul
+  inv := GF8.inv
+  neg a := a
+  sub a b := ⟨a.c0 + b.c0, a.c1 + b.c1, a.c2 + b.c2⟩
+  zero_add := GF8.all (by decide +kernel)
+  add_comm := GF8.all fun a b c => GF8.all (by revert a b c; decide +kernel)
+  add_assoc := GF8.all fun a b c => GF8.all fun d e f => GF8.all (by
+    revert a b c d e f; decide +kernel)
+  add_self := GF8.all (by decide +kernel)
+  zero_ne_one := by decide
+  mul_comm := GF8.all fun a b c => GF8.all (by revert a b c; decide +kernel)
+  mul_assoc := GF8.all fun a b c => GF8.all fun d e f => GF8.all (by
+    revert a b c d e f; decide +kernel)
+  one_mul := GF8.all (by decide +kernel)
+  mul_add := GF8.all fun a b c => GF8.all fun d e f => GF8.all (by
+    revert a b c d e f; decide +kernel)
+  inv_zero := by decide
+  mul_inv_cancel := GF8.all (by decide +kernel)
+  add_neg := GF8.all (by decide +kernel)
+  sub_def _ _ := rfl
+
+scoped instance : Ext3 GF2 GF8 where
+  smul k a := ⟨k * a.c0, k * a.c1, k * a.c2⟩
+  limbs a := fun | 0 => a.c0 | 1 => a.c1 | 2 => a.c2
+  fromLimbs v := ⟨v 0, v 1, v 2⟩
+  limbs_add _ _ := funext fun | 0 | 1 | 2 => rfl
+  limbs_smul _ _ := funext fun | 0 | 1 | 2 => rfl
+  limbs_from _ := funext fun | 0 | 1 | 2 => rfl
+  from_limbs _ := rfl
+
+/-- `x` is a root of `x^3 + x + 1`, and a scalar acts as the element `k` of the subfield. So `GF8`
+is an extension of `GF2` and not just a space of three limbs. -/
+theorem GF8.extension : (⟨0, 1, 0⟩ * ⟨0, 1, 0⟩ * ⟨0, 1, 0⟩ : GF8) = ⟨0, 1, 0⟩ + 1 ∧
+    ∀ (k : GF2) (a : GF8), Ext3.smul k a = ⟨k, 0, 0⟩ * a :=
+  ⟨by decide, fun ⟨k⟩ => GF8.all (by revert k; decide +kernel)⟩
+
+/-- Some pair of fields has all classes that Phase 2 assumes of `K` and `E`. -/
+theorem char2_ext3_nonvacuous :
+    ∃ (K E : Type) (_ : Char2Field K) (_ : Char2Field E), Nonempty (Ext3 K E) :=
+  ⟨GF2, GF8, inferInstance, inferInstance, ⟨inferInstance⟩⟩
+
 structure Bijection (A B : Type) where
   toFun : A → B
   invFun : B → A

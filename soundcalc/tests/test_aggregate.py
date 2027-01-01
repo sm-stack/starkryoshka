@@ -183,9 +183,9 @@ def test_leanpcs_clients_are_not_admitted(admitted):
     rate16, rate4 = full["leanPCS Rate16"], full["leanPCS Rate4"]
     worst = admitted[WORST]
     refused = {
-        (rate16, rate16): 128.946266, (rate4, rate4): 128.948039,
-        (rate16, rate4): 128.947152,
-        (rate16, worst): 128.974974, (rate4, worst): 128.975878,
+        (rate16, rate16): 128.952548, (rate4, rate4): 128.946117,
+        (rate16, rate4): 128.949329,
+        (rate16, worst): 128.978175, (rate4, worst): 128.974898,
     }
     for pair, bits in refused.items():
         assert total(*pair) == bits
@@ -338,9 +338,9 @@ def test_every_batch_of_four_is_admitted(admitted, admitted4):
     ("leanVM", 129.045313), ("ZisK", 129.062501), ("leanPCS Rate16", 129.062194),
     ("SP1 v2, more work", 129.130505), ("leanPCS Rate4, more work", 129.130505),
     ("gkr-keccak full height Rate16 N25, more work", 129.007359),
-    ("gkr-keccak full height Rate4 N25, more work", 129.042030),
+    ("gkr-keccak full height Rate4 N25, more work", 129.037930),
     (WORST4, 129.004061),
-    ("gkr-keccak full height Rate4 N26, more work", 129.038653),
+    ("gkr-keccak full height Rate4 N26, more work", 129.034562),
 ])
 def test_bounds_of_four(admitted4, name, bits):
     assert total4(*[admitted4[name]] * 4) == bits
@@ -408,8 +408,8 @@ def test_leanpcs_clients_are_refused_for_four(admitted4):
         for child in full.values():
             with pytest.raises(ValueError, match="below 129 bits"):
                 agg.compose4([child] * 4)
-    assert [total4(*[c] * 4) for c in weak.values()] == [128.743742, 128.746827]
-    assert [total4(*[c] * 4) for c in strong.values()] == [128.801122, 128.893735]
+    assert [total4(*[c] * 4) for c in weak.values()] == [128.754679, 128.743485]
+    assert [total4(*[c] * 4) for c in strong.values()] == [128.812504, 128.890035]
     free = [(Fraction(0), client) for _, client in strong.values()]
     for child in free:
         with pytest.raises(ValueError, match="below 129 bits"):

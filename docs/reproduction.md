@@ -54,8 +54,8 @@ upstream execution security and a concrete quantum Fiat–Shamir reduction.
 
 The membership AIR uses N25 at rate 1/16 and N26 at rate 1/4. The
 production verifier for log_rows 22 materializes 424,975 and 554,297 rows
-respectively. Including the PIOP and all three openings gives 129.022198488
-and 129.023133022 interactive bits in soundcalc. The pinned 1/16 client uses 358,790. The ignored
+respectively. Including the PIOP and all three openings gives 129.025506108
+and 129.022120336 interactive bits in soundcalc. The pinned 1/16 client uses 358,790. The ignored
 `real_membership_client` test generates a fresh masked client with OS
 entropy. The ignored `generate_leanpcs_chain` test reproves all five
 stages from the checked-in client and compares every proof byte.

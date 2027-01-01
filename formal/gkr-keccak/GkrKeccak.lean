@@ -73,6 +73,8 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.ZK.mul_one
 #print axioms GkrKeccak.ZK.add_mul
 #print axioms GkrKeccak.ZK.scale_inv
+#print axioms GkrKeccak.ZK.GF8.extension
+#print axioms GkrKeccak.ZK.char2_ext3_nonvacuous
 #print axioms GkrKeccak.ZK.bijection_preserves_count
 #print axioms GkrKeccak.ZK.transcript_count_eq
 
