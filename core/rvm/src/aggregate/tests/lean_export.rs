@@ -46,7 +46,9 @@ use starkryoshka_transcript::{
     poseidon2::{Digest, Poseidon2, StageATranscript, encode},
     protocol::Coins,
 };
-use starkryoshka_whir::WhirParams;
+use starkryoshka_whir::{
+    DUAL_N22, DUAL_N25, DUAL_N25_WORK18, DUAL_N26, DUAL_N26_WORK22, WhirParams,
+};
 use std::{fs, path::Path};
 
 /// Line length of the generated lists.
@@ -1022,7 +1024,9 @@ fn drift() -> String {
 }
 
 /// The fields of a schedule that a direct opening of two tables reads.
+/// `toSoundcalc` in Lean has the degree of the constraints as a literal.
 fn schedule(out: &mut String, p: &WhirParams) {
+    assert_eq!(p.constraint_degree, 3);
     let bytes = |x: &[u8]| -> String { format!("{x:?}") };
     ok(writeln!(
         out,
@@ -1361,6 +1365,19 @@ fn verifier() -> String {
     ] {
         ok(writeln!(out, "namespace {name}"));
         schedule(&mut out, &ok(policy.schedule()));
+        ok(writeln!(out, "end {name}"));
+    }
+    out +=
+        "\n/-! The schedules of first proofs, `DUAL_*` of `core/whir`. Each opens two pairs. -/\n";
+    for (name, params) in [
+        ("DualN25", DUAL_N25),
+        ("DualN26", DUAL_N26),
+        ("DualN22", DUAL_N22),
+        ("DualN25Work18", DUAL_N25_WORK18),
+        ("DualN26Work22", DUAL_N26_WORK22),
+    ] {
+        ok(writeln!(out, "namespace {name}"));
+        schedule(&mut out, &params);
         ok(writeln!(out, "end {name}"));
     }
     out += "\n/-! The keys of both aggregates, without their programs. -/\n";

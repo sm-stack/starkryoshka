@@ -29,6 +29,28 @@ def schedule : WhirSchedule := ⟨20, 8, [4, 4, 4], [2, 2, 1], [30, 24, 21],
   [20, 18, 16], [1, 1], 2⟩
 end Shrink
 
+/-! The schedules of first proofs, `DUAL_*` of `core/whir`. Each opens two pairs. -/
+namespace DualN25
+def schedule : WhirSchedule := ⟨25, 3, [4, 4, 4, 4], [2, 2, 2, 1], [88, 52, 36, 28],
+  [16, 16, 16, 16], [1, 1, 1], 2⟩
+end DualN25
+namespace DualN26
+def schedule : WhirSchedule := ⟨26, 2, [4, 4, 4, 4, 4], [2, 2, 2, 2, 1], [128, 62, 41, 31, 25],
+  [16, 16, 16, 16, 16], [1, 1, 1, 1], 2⟩
+end DualN26
+namespace DualN22
+def schedule : WhirSchedule := ⟨22, 2, [4, 4, 4, 4], [2, 2, 2, 1], [128, 62, 41, 31],
+  [16, 16, 16, 16], [1, 1, 1], 2⟩
+end DualN22
+namespace DualN25Work18
+def schedule : WhirSchedule := ⟨25, 3, [4, 4, 4, 4], [2, 2, 2, 1], [88, 52, 36, 28],
+  [18, 18, 18, 18], [1, 1, 1], 2⟩
+end DualN25Work18
+namespace DualN26Work22
+def schedule : WhirSchedule := ⟨26, 2, [4, 4, 4, 4, 4], [2, 2, 2, 2, 1], [128, 62, 41, 31, 25],
+  [22, 22, 22, 22, 22], [1, 1, 1, 1], 2⟩
+end DualN26Work22
+
 /-! The keys of both aggregates, without their programs. -/
 namespace Two
 def description : List Nat := [

@@ -39,8 +39,9 @@ structure WhirConfig where
   /-- Whether the trees are quaternary. -/
   algebraic : Bool
 
-/-- `Profile.config` for a schedule of Rust: no work before foldings, batches and points out
-of the domain, and constraints of degree three. -/
+/-- `Profile.config` for a schedule of Rust. These fields are literals and not exported: no work
+before foldings, batches and points out of the domain, and constraints of degree three. The Rust
+test checks the degree of every schedule that it exports. -/
 def _root_.Rvm.WhirSchedule.toSoundcalc (s : WhirSchedule) (m fieldSize twoAdicity : Nat)
     (algebraic : Bool) : WhirConfig where
   logDegree := s.logDegree
@@ -225,8 +226,10 @@ theorem whirUnionAt_mono {r₁ r₂ : Nat → Q} (pos : 0 < c.rounds)
   (Q.eqv_le_iff (Q.sum_append ..)).2 <| (Q.le_eqv_iff (Q.sum_append ..)).2 <|
     Q.add_le_add (Q.sum_map_le (errorAt_mono pos h)) (Q.le_refl _)
 
-/-- `whirUnion` is an upper bound of the union for any roots up to `1 / √ρ`. So it is at least
-the union for the exact roots, which are not rational for an odd `b`. -/
+/-- `whirUnion` is an upper bound of the union for any rational numbers up to `1 / √ρ`. For an
+even `b` the root itself is one of them. For an odd `b` it is irrational and no value of `Q`, so
+this is about every rational number below it. That the union for the root is not larger either
+follows because it depends continuously on the roots, which is not stated in Lean. -/
 theorem whirUnionAt_le_whirUnion {r : Nat → Q} (pos : 0 < c.rounds)
     (h : ∀ i < c.rounds, r i ^ 2 ≤ ((2 ^ c.logInvRates i : Nat) : Q)) :
     c.whirUnionAt r ≤ c.whirUnion :=

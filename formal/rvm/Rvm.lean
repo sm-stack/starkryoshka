@@ -319,8 +319,37 @@ import Rvm.Verifier
 #print axioms Rvm.Soundcalc.aggregate_permutations_exact
 #print axioms Rvm.Soundcalc.rvm_permutations
 
+#print axioms Rvm.Soundcalc.overBinary_le
+#print axioms Rvm.Soundcalc.BinaryLevel.oodAt_mono
+#print axioms Rvm.Soundcalc.BinaryLevel.foldsAt_mono
+#print axioms Rvm.Soundcalc.BinaryLevel.missAllAt_mono
+#print axioms Rvm.Soundcalc.BinaryLevel.batchAt_mono
+#print axioms Rvm.Soundcalc.BinaryLevel.Johnson.radius
+#print axioms Rvm.Soundcalc.uniqueMiss_radius
+#print axioms Rvm.Soundcalc.uniqueMiss_bounds
+#print axioms Rvm.Soundcalc.strictJbr_iff_uniqueMiss
+#print axioms Rvm.Soundcalc.bytecode_levels_valid
+#print axioms Rvm.Soundcalc.openings_valid
+#print axioms Rvm.Soundcalc.bytecodeErrorAt_mono
+#print axioms Rvm.Soundcalc.openingErrorAt_mono
+#print axioms Rvm.Soundcalc.pairedErrorAt_mono
+#print axioms Rvm.Soundcalc.binary_outward
+#print axioms Rvm.Soundcalc.opening_roots_exact
+
+#print axioms Rvm.Soundcalc.dual_schedules_valid
+#print axioms Rvm.Soundcalc.dedicatedError_mono
+#print axioms Rvm.Soundcalc.dual_johnson_m_optimal
+#print axioms Rvm.Soundcalc.fullHeightClient_is_max
+#print axioms Rvm.Soundcalc.Beep.chains_cover
+#print axioms Rvm.Soundcalc.fixedN19_derived
+#print axioms Rvm.Soundcalc.stageBN17_derived
+#print axioms Rvm.Soundcalc.all_profiles_derived
+#print axioms Rvm.Soundcalc.all_layers_derived
+
 #print axioms Rvm.Soundcalc.strict_radius_required
 #print axioms Rvm.Soundcalc.invalid_schedules_refused
+#print axioms Rvm.Soundcalc.invalid_first_proofs_and_openings_refused
+#print axioms Rvm.Soundcalc.largest_client_is_not_worst
 #print axioms Rvm.Soundcalc.weaker_work_refused
 
 #print axioms Rvm.Ef.zero_add

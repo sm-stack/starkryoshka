@@ -141,22 +141,36 @@ No claim covers the following. Each is an assumption of the security argument.
 - **What a valid proof means.** No claim derives a trace of the child from
   `Verifier.Accepts` or from `Checks false`. That is the soundness of the zerocheck and of
   WHIR, whose error `soundcalc` computes.
-- **Lower layers.** `soundcalc_rvm_layers_derived` computes the errors of the recursion layers
-  with two tables from the exported schedules: both bridges, the child, the n20 shrink proof of
-  the frozen tail and the aggregate. So `aggBridgeN22`, `aggShrinkN20`, `singleBridgeN22`, `shrinkN20`, `aggBridgePcs`,
-  `aggregateLayer2` and `aggregateLayer4` of `Budget` are no inputs of the argument. What is left:
-  - *Other fractions.* The errors of all first proofs and clients, and of the last two frozen
-    layers `fixedN19` and `stageBN17`, are results of `soundcalc`. That a real child has the
-    errors of its profile is not proved.
-  - *The theorems of the papers.* `Rvm.Soundcalc` evaluates the bounds of BCHKS25 (Theorem 4.2)
-    and of WHIR (Theorem 5.2). It proves that they are rounded outward and that the parameters are
-    in their range. That they bound the error of an opening is assumed. The same holds for the
-    errors of the zerocheck, of LogUp and of the last equation in `RvmLayer`.
-  - *Transcription.* The formulas restate `whir_jbr.py`, `rvm.py` and `aggregate.py` by hand. Lean
-    checks that they give the fractions of `Budget` for the four schedules. Nothing in this
-    repository compares them for other ones. The multiplicities `explicit_m` are literals in
-    `RvmLayer`. They belong to the analysis and not to a proof, and the bound holds for each one in
-    the strict regime.
+- **Lower layers.** No fraction of `Budget` is an input of the argument.
+  `soundcalc_rvm_layers_derived` computes the errors of the recursion layers with two tables, and
+  `soundcalc_budget_derived` those of every first proof, every client, `fixedN19` and `stageBN17`.
+  What is left:
+  - *The theorems of the papers.* `Rvm.Soundcalc` evaluates the bounds of BCHKS25 (Theorem 4.2),
+    of WHIR (Theorem 5.2) and of BCIKS20 for unique decoding. It proves that they are rounded
+    outward and that the parameters are in their range. That they bound the error of an opening is
+    assumed, for `GF(2^192)` also for an additive domain in characteristic two. The same holds for
+    the errors of every zerocheck, sumcheck, batch and lookup argument.
+  - *Irrational roots.* `Q` has only rational numbers. For an odd `b` the root `√(2^b)` is
+    irrational, so outward rounding is a statement about all rational numbers whose square is at
+    most `2^b`. That it also holds for the root, by continuity, is not stated in Lean. Odd rates
+    occur in the first proofs of n25 and in two levels of the guest bytecode of leanVM.
+  - *Sizes of the relations.* That a real child has the errors of its profile is not proved. The
+    constraints, degrees, ports, active rows and equality checks of first proofs and clients are
+    literals in `Profiles`. So are the queries, the work and the multiplicities of the openings over
+    `GF(2^192)` in `BinaryWhir`. The tests of `soundcalc` and Rust check some of these numbers.
+    `publicTerms = 9` and `tupleDegree = 7` in `Soundness` are literals too. `soundcalc` compares
+    them with measurements of the Rust tests.
+  - *Fixed fields of a schedule.* `toSoundcalc` takes the lists of an exported schedule. It sets the
+    degree of the constraints to 3, and the work before foldings, batches and points out of the
+    domain to zero. The Rust test checks the degree. The two-adicity 32 of `Ef` is a literal.
+  - *Transcription.* The formulas restate the Python code by hand. Lean checks that they give the
+    fractions of `Budget`. Nothing in this repository compares them for other parameters. The
+    multiplicities `explicit_m` belong to the analysis and not to a proof, and the bound holds for
+    each one in the strict regime.
+  - *The last two layers.* `fixedN19` and `stageBN17` are the errors of two BEEP games. Their
+    theorems are `exact_core` and `exact_outer` in
+    `tarn/l1-verifier/soundness/BeepVmless/Budget.lean`, in another package with Mathlib. Here
+    only their sums are evaluated again, with the same parameters.
 - **Fiat–Shamir and extraction.** That a false aggregate implies one of the added
   errors needs the random oracle model and an extractor through the recursion. -/
 namespace Rvm
@@ -221,14 +235,20 @@ abbrev aggregateSchedule : WhirSchedule := Compiled.Verifier.Bridge.schedule
 the first below a single chain, the second for the last shrink proof above an aggregate. -/
 abbrev singleBridgeSchedule : WhirSchedule := Compiled.Verifier.SingleBridge.schedule
 abbrev shrinkSchedule : WhirSchedule := Compiled.Verifier.Shrink.schedule
+/-- The schedules of first proofs, `DUAL_*` of `core/whir`. Only the budget uses them. The last
+two have more work, for children of an aggregate of four. -/
+abbrev dualN25Schedule : WhirSchedule := Compiled.Verifier.DualN25.schedule
+abbrev dualN26Schedule : WhirSchedule := Compiled.Verifier.DualN26.schedule
+abbrev dualN22Schedule : WhirSchedule := Compiled.Verifier.DualN22.schedule
+abbrev dualN25Work18Schedule : WhirSchedule := Compiled.Verifier.DualN25Work18.schedule
+abbrev dualN26Work22Schedule : WhirSchedule := Compiled.Verifier.DualN26Work22.schedule
 
 /-! ## Budget, from `soundcalc`
 
-`soundcalc_rvm_layers_derived` proves the fractions of the recursion layers with two tables.
-The tests also compare the frozen tail (`shrinkN20`, `fixedN19`, `stageBN17`) and
-`singleBridgeN22` with the pins of S-28 in
-`tarn/l1-verifier/soundness/BeepVmless/Pins.lean`, and the relation sizes with
-`Machines`. -/
+`soundcalc_rvm_layers_derived` and `soundcalc_budget_derived` prove every fraction. The tests
+also compare the frozen tail (`shrinkN20`, `fixedN19`, `stageBN17`) and `singleBridgeN22` with
+the pins of S-28 in `tarn/l1-verifier/soundness/BeepVmless/Pins.lean`, and the relation sizes
+with `Machines`. -/
 
 /-- The profiles that `soundcalc` admits as children, 15 for two and 17 for four. -/
 abbrev profiles2 : List BudgetProfile := Compiled.Budget.admitted2

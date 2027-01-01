@@ -43,6 +43,7 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
         ⟨strict.factor_lt root, strict.miss_lt_one, Soundcalc.rho_lt_miss_sq pos root⟩,
       fun _ _ _ _ _ => Soundcalc.errorLinearGamma_le,
       Soundcalc.WhirConfig.exactListSizeSq_le, fun _ _ _ => Soundcalc.WhirConfig.excluded_ge,
+      fun m b _ _ _ _ => Soundcalc.WhirConfig.conservative_ge m b,
       fun w h => ⟨Soundcalc.grinding_count w, Soundcalc.grinding_prob_eq h⟩⟩
   soundcalc_rvm_layers_derived :=
     have ⟨⟨blocks, paths⟩, two, four⟩ := Soundcalc.aggregate_permutations_exact
@@ -57,6 +58,16 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
       Soundcalc.agg_johnson_m_optimal,
       ⟨blocks, paths, blocks ▸ paths ▸ two, blocks ▸ paths ▸ four⟩,
       Soundcalc.rvm_sizes_agree⟩
+  soundcalc_binary_openings :=
+    ⟨fun _ => Soundcalc.binary_outward, Soundcalc.opening_roots_exact,
+      fun b => ⟨Soundcalc.uniqueMiss_radius b, fun _ _ => Soundcalc.strictJbr_iff_uniqueMiss⟩,
+      Soundcalc.bytecode_levels_valid, Soundcalc.openings_valid,
+      fun _ h => ⟨h.radius.1, h.radius.2.1⟩⟩
+  soundcalc_budget_derived :=
+    ⟨⟨rfl, Soundcalc.dual_schedules_valid⟩, Soundcalc.all_profiles_derived.1,
+      Soundcalc.all_profiles_derived.2, Soundcalc.all_layers_derived,
+      Soundcalc.fullHeightClient_is_max, fun s _ _ => Soundcalc.dedicatedError_mono s,
+      Soundcalc.dual_johnson_m_optimal⟩
   rust_lean_drift_sample_matches :=
     ⟨compiled_digits_agree, compiled_capacity_agrees, compiled_hash_end_agrees, fun i hi =>
       ⟨compiled_selectors_agree.1 i hi, compiled_selectors_agree.2 i hi⟩,

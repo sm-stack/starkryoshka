@@ -21,6 +21,8 @@ import Rvm.Children
 import Rvm.Soundcalc.Jbr
 import Rvm.Soundcalc.Whir
 import Rvm.Soundcalc.RvmLayer
+import Rvm.Soundcalc.BinaryWhir
+import Rvm.Soundcalc.Profiles
 
 /-! What this package proves about the two aggregates.
 
@@ -208,20 +210,24 @@ structure ConstructiveClaims : Prop where
     ∀ p₁ ∈ Compiled.Budget.admittedBoth, ∀ p₂ ∈ Compiled.Budget.admittedBoth,
       2 * total (aggregateLayerError machine2.layout) [single p₁, single p₂] ≤ Q.pow2 128
 
-  /-- The formulas of `soundcalc` for an opening are rounded outward, for all parameters. They have
-  one irrational number, `1 / √ρ = √(2^b)` for the rate `ρ = 2^(-b)`, and take `invRoot b` for it.
-  - `invRoot b` is not below the root. It is exact for an even `b`, and less than `2^(-96)` above
-    the root for an odd one.
+  /-- The formulas of `soundcalc` for an opening are rounded outward, for all parameters. They
+  have the root `1 / √ρ = √(2^b)` for the rate `ρ = 2^(-b)`, and take `invRoot b` for it. The
+  root is an integer for an even `b` and irrational for an odd one. All numbers here are
+  rational, so what follows compares squares with `2^b` and never names an irrational root.
+  - The square of `invRoot b` is at least `2^b`. It is equal for an even `b`. For an odd one,
+    `2^(-96)` less would be too small.
   - The miss probability `1 - γ`, the list size and the errors of a proximity gap grow with the
-    number in place of the root, and so does the union over a whole opening. So no smaller number,
-    and in particular none up to the root, gives a larger union than `invRoot`. This needs no
-    condition on the numbers. The difference in `errorLinear` stops at zero, and the next part
-    says that it does not get there.
+    number in place of the root, and so does the union over a whole opening. So no rational number
+    whose square is at most `2^b` gives a larger union than `invRoot`. This needs no condition on
+    the numbers. The difference in `errorLinear` stops at zero, and the next part says that it
+    does not get there.
   - In the strict regime, `(1 - ρ) / 2 < γ`, any number from the root on is above `factor m`, the
     radius is positive, and it is below the Johnson radius: `ρ < (1 - γ)^2`.
   - `errorLinear` is at least the formula of the paper, which `errorLinearGamma` restates with `γ`.
   - The square of the list size is at least the exact one, by which a union over the points out of
-    the domain multiplies. Without the excluded points, `n / (F - n - D)` is at least `n / F`.
+    the domain multiplies. Without the excluded points, `n / (F - n - D)` is at least `n / F`. So
+    a term of `conservative_oods` is at least the term `L^2 (n / 2F)^s` that it replaces, if `L` is
+    the exact list size.
   - Exactly `grindingCount w` base elements are divisible by `2^w`. Their share is `2^(-w)` times
     `1 + (2^w - 1) / P`, the factor by which `w` bits of work inflate an error.
 
@@ -247,6 +253,9 @@ structure ConstructiveClaims : Prop where
     (∀ m b : Nat, Soundcalc.WhirConfig.exactListSizeSq m b ≤
       Soundcalc.listSize m (Soundcalc.invRoot b) ^ 2) ∧
     (∀ n D F : Nat, n + D < F → Q.over n F ≤ Q.over n (F - n - D)) ∧
+    (∀ m b n D F s : Nat, n + D < F → 1 ≤ s →
+      Soundcalc.WhirConfig.exactListSizeSq m b * Q.over n (2 * F) ^ s ≤
+        Soundcalc.WhirConfig.exactListSizeSq m b * Q.pow2 1 * Q.over n (F - n - D) ^ s) ∧
     ∀ w ≤ 32, (List.range P).countP (fun x => x % 2 ^ w = 0) = Soundcalc.grindingCount w ∧
       Soundcalc.grindingProb w ≈ Q.pow2 w * inflation w
 
@@ -291,6 +300,83 @@ structure ConstructiveClaims : Prop where
     constraints = Chips.COUNT + Bus.LOOKUPS ∧ degree = Verifier.DEGREE ∧
       termsPerRow = Bus.TERMS ∧ Soundcalc.RvmLayerSpec.OPENINGS = Verifier.MAIN_OPENINGS ∧
       Soundcalc.RvmLayerSpec.AUX_OPENINGS = Verifier.AUX_OPENINGS
+
+  /-- The openings over `GF(2^192)` of the guest bytecode of leanVM, of leanPCS and of gkr-keccak.
+  - Their errors are rounded outward like those above: no rational numbers whose squares are at
+    most `2^b` give a larger one. For leanPCS and gkr-keccak every root is exact.
+  - Unique decoding in level zero has a miss probability `(1 + ρ) / 2` with the radius
+    `(1 - ρ) / 2`. The strict regime is where a query misses less often than that.
+  - All levels of the bytecode opening are in the strict regime, with lists of at most 4096 and
+    batches of at most 128. So are all levels but the first of leanPCS, for all sizes in use, which
+    are 16 to 28 variables. Their shape is valid as well (`ValidOpening`). In each such level the
+    radius is positive and below the Johnson radius. -/
+  soundcalc_binary_openings :
+    (∀ root : Nat → Q, (∀ b, root b ^ 2 ≤ ((2 ^ b : Nat) : Q)) →
+      Soundcalc.bytecodeErrorAt root ≤ Soundcalc.bytecodeError ∧
+      ∀ rate n, Soundcalc.openingErrorAt root rate n ≤ Soundcalc.openingError rate n ∧
+        Soundcalc.pairedErrorAt root rate n ≤ Soundcalc.pairedError rate n) ∧
+    (∀ rate n, ∀ l ∈ Soundcalc.levels rate n,
+      Soundcalc.invRoot l.logInvRate ^ 2 ≈ ((2 ^ l.logInvRate : Nat) : Q)) ∧
+    (∀ b : Nat, 1 - Soundcalc.uniqueMiss b ≈ (1 - Soundcalc.rho b) * Q.pow2 1 ∧
+      ∀ (m : Nat) (r : Q),
+        Soundcalc.StrictJbr m b r ↔ Soundcalc.miss m b r < Soundcalc.uniqueMiss b) ∧
+    (∀ l ∈ Soundcalc.bytecodeLevels, l.Johnson ∧
+      Soundcalc.listSize l.johnsonM (Soundcalc.invRoot l.logInvRate) ≤ (4096 : Nat) ∧
+      l.queries + 1 ≤ 128) ∧
+    (∀ n < 13, Soundcalc.ValidOpening .rate16 (16 + n) ∧ Soundcalc.ValidOpening .rate4 (16 + n)) ∧
+    ∀ l : Soundcalc.BinaryLevel, l.Johnson →
+      let missed := Soundcalc.miss l.johnsonM l.logInvRate (Soundcalc.invRoot l.logInvRate)
+      missed < 1 ∧ Soundcalc.rho l.logInvRate < missed ^ 2
+
+  /-- Every fraction of `Budget` follows from the schedules that Rust exports and the formulas of
+  `soundcalc`. So none is an input of the budget claims above.
+  - `dualSpecs` are the five schedules of first proofs with the multiplicity of their analysis, the
+    height and the tables of one pair. Each passes the checks of `soundcalc`.
+  - Every admitted profile has the derived errors of its name, in both lists. leanPCS with its
+    client has the same name as without it, where the client error is zero, so its client error is
+    another function.
+  - So do all seven fractions of the recursion layers and the two of the frozen tail. Those of n19
+    and n17 evaluate the sums of `tarn/l1-verifier/soundness/BeepVmless` again. Their theorems are
+    there and not here.
+  - The client of gkr-keccak at full height has the largest error of all 121 supported shapes,
+    batches of `2^6` to `2^16` and public tables of `2^16` to `2^26`, and is one of them. Its first
+    proof has at least the error of one with fewer rows or equality checks.
+  - With more work, no other multiplicity up to 32 gives a smaller error of the commitment.
+
+  The sizes and degrees of each relation are literals in `Rvm.Soundcalc.Profiles`. That a real
+  proof has them is not claimed. -/
+  soundcalc_budget_derived :
+    (Soundcalc.dualSpecs = [⟨dualN25Schedule, 15, 19, 2⟩, ⟨dualN26Schedule, 15, 20, 2⟩,
+        ⟨dualN22Schedule, 24, 16, 2⟩, ⟨dualN25Work18Schedule, 8, 19, 2⟩,
+        ⟨dualN26Work22Schedule, 10, 20, 2⟩] ∧
+      ∀ s ∈ Soundcalc.dualSpecs, Soundcalc.DualValid s) ∧
+    (∀ p ∈ profiles2 ++ profiles4, p.first ≈ Soundcalc.derivedFirst p.name ∧
+      p.client ≈ Soundcalc.derivedClient p.name) ∧
+    (∀ p ∈ Compiled.Budget.leanpcsClient ++ Compiled.Budget.leanpcsClientMoreWork,
+      p.first ≈ Soundcalc.derivedFirst p.name ∧ p.client ≈ Soundcalc.derivedEndToEnd p.name) ∧
+    ((Soundcalc.rvmLayerError Soundcalc.aggBridgeN22Spec ≈ Compiled.Budget.aggBridgeN22 ∧
+        Soundcalc.rvmLayerError Soundcalc.aggShrinkN20Spec ≈ Compiled.Budget.aggShrinkN20 ∧
+        Soundcalc.rvmLayerError Soundcalc.singleBridgeN22Spec ≈ Compiled.Budget.singleBridgeN22 ∧
+        Soundcalc.rvmLayerError Soundcalc.shrinkN20Spec ≈ Compiled.Budget.shrinkN20 ∧
+        Soundcalc.rvmPcsError Soundcalc.aggBridgeN22Spec ≈ Compiled.Budget.aggBridgePcs) ∧
+      (Soundcalc.aggregateLayerFromSpec Soundcalc.aggBridgeN22Spec machine2.layout ≈
+          aggregateLayer2 ∧
+        Soundcalc.aggregateLayerFromSpec Soundcalc.aggBridgeN22Spec machine4.layout ≈
+          aggregateLayer4) ∧
+      Soundcalc.Beep.coreError ≈ Compiled.Budget.fixedN19 ∧
+      Soundcalc.Beep.outerError ≈ Compiled.Budget.stageBN17) ∧
+    (∀ rate : Soundcalc.Rate,
+      (∀ b index, 6 ≤ b → b ≤ 16 → 16 ≤ index → index ≤ 26 →
+        Soundcalc.indexedClient rate b index ≤ Soundcalc.fullHeightClient rate) ∧
+      ∃ b index, (6 ≤ b ∧ b ≤ 16) ∧ (16 ≤ index ∧ index ≤ 26) ∧
+        Soundcalc.indexedClient rate b index = Soundcalc.fullHeightClient rate) ∧
+    (∀ (s : Soundcalc.RvmLayerSpec) (rows equalities : Nat),
+      rows ≤ Soundcalc.height s → equalities ≤ Soundcalc.EQUALITY_CAP →
+      Soundcalc.dedicatedError s rows equalities ≤ Soundcalc.fullHeightFirst s) ∧
+    (∀ m < 32, m + 1 ≠ 8 → Soundcalc.dualN25Work18.config.whirUnion <
+      (Soundcalc.dualN25Work18.withM (m + 1)).config.whirUnion) ∧
+    ∀ m < 32, m + 1 ≠ 10 → Soundcalc.dualN26Work22.config.whirUnion <
+      (Soundcalc.dualN26Work22.withM (m + 1)).config.whirUnion
 
   /-- At the one exported sample, the models take the values of the Rust crate:
   - all 47 digit equations, the capacity equation, `hash_end` and all 24 selectors of both
@@ -380,7 +466,8 @@ structure ConstructiveClaims : Prop where
     ∀ i < Bus.LOOKUPS,
       driftLookup (elements Compiled.Drift.Bus.Two.nums) (elements Compiled.Drift.Bus.Two.dens) i =
         elements Compiled.Drift.Bus.Two.lookups i ∧
-      driftLookup (elements Compiled.Drift.Bus.Four.nums) (elements Compiled.Drift.Bus.Four.dens) i =
+      driftLookup (elements Compiled.Drift.Bus.Four.nums)
+          (elements Compiled.Drift.Bus.Four.dens) i =
         elements Compiled.Drift.Bus.Four.lookups i
 
   /-- The whole constraint of a row, which adds all chips and the lookups with powers of

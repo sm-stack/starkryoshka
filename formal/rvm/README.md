@@ -3,7 +3,7 @@
 This package proves the field, digit, restart, memory, permutation, Merkle chain, fold,
 transcript, child verifier and commitment arguments behind the two flat aggregates,
 `Aggregate` (two children) and `Aggregate4` (four), the verifier in the shrink program of each,
-the errors of the recursion layers with two tables, and the sum of the error budgets. It uses
+every error of the budget of `soundcalc`, and the sum of these budgets. It uses
 Lean 4.36.0 without Lake dependencies, and its sources import nothing outside this package. Run
 `lake build` and `lake env lean Audit.lean` here.
 
@@ -22,7 +22,7 @@ right thing. They are in these files. The first three have no proofs:
 | [`Audit.lean`](Audit.lean) | What the build may depend on, for each module |
 
 Of the two `SecurityClaims` files only the types of the two theorems matter. The
-claims use definitions of other modules, about 3,100 lines in total, and a claim means
+claims use definitions of other modules, about 3,600 lines in total, and a claim means
 no more than these do. Read them where a claim names them:
 
 | Module | Definitions |
@@ -38,6 +38,8 @@ no more than these do. Read them where a claim names them:
 | `Soundcalc/Jbr` | `invRoot`, `rho`, `factor`, `miss`, `listSize`, `errorLinear`, `errorPowers`, `StrictJbr`, `errorLinearGamma`, `grindingCount`, `grindingProb` |
 | `Soundcalc/Whir` | `WhirConfig` with its functions, `toSoundcalc`, `Valid`, `errorAt`, `events`, `conservativeOod`, `whirUnionAt`, `whirUnion` |
 | `Soundcalc/RvmLayer` | `RvmLayerSpec`, `rvmSpecs`, `rvmPcsError`, `rvmLayerError`, `aggregateLayerFromSpec`, `RvmLayerSpec.Valid`, `transcriptPermutations`, `merklePermutations` |
+| `Soundcalc/BinaryWhir` | `BinaryLevel` with its functions and `Johnson`, `uniqueMiss`, `bytecodeLevels`, `bytecodeErrorAt`, `Rate`, `levels` with its tables, `openingErrorAt`, `pairedErrorAt`, `ValidOpening` |
+| `Soundcalc/Profiles` | `dualSpecs`, `DualValid`, `dedicatedEvents`, `dedicatedError` and the first proofs after it, `indexedTerms`, `indexedClient`, `fullHeightClient`, `leanPcsClient`, `Beep.coreError`, `Beep.outerError`, `derivedProfiles`, `derivedFirst`, `derivedClient`, `derivedEndToEnd` |
 | `Batch` | `batch`, `piece` |
 | `Chips` | `port`, the equations of each chip, `equation`, `evaluate`, `cosetFold`, `foldValues`, `Reads`, `gateLane`, `dotLane`, `compressionFolding` |
 | `Poseidon2` | `permute`, `first`, `second`, `third`, `IsTrace` |
@@ -127,13 +129,15 @@ Lean commands.
   `quaternary::leaf` on eight cells and on sixteen base elements, of `quaternary::node`,
   and of `aggregate_public_hash` on two and on four leaves, as bytes. One opening is in a
   tree with two levels. `Tree::verify` accepts it at its index and at no other.
-- `Compiled/Verifier` has five parts.
+- `Compiled/Verifier` has six parts.
   - `Child` is the key of every child: `Layout::SHRINK_N20`, the schedule of
     `Policy::AGG_SHRINK_N20`, and `Key::description`. The test checks for three programs
     that the description does not depend on the program.
   - `Bridge` is the schedule of `Policy::AGG_BRIDGE_N22`, for the proofs of both aggregates.
   - `SingleBridge` and `Shrink` are the schedules of `Policy::BRIDGE_N22` and
     `Policy::SHRINK_N20`, for the error budget alone.
+  - `DualN25`, `DualN26`, `DualN22`, `DualN25Work18` and `DualN26Work22` are the schedules
+    `DUAL_*` of first proofs in `core/whir`, also for the error budget alone.
   - `Two` and `Four` have `Key::description` of `Aggregate::KEY` and `Aggregate4::KEY`, with the
     same test of their programs.
   - `Sample` is one proof of a small machine with 256 rows, under a test policy, that the
@@ -460,8 +464,8 @@ Lean commands.
   `lt_batch` is the same statement for batches above the limit. A difference stops at zero, and
   `sub_add_cancel` says where it is the true one.
 - `Soundness`: the admission of `soundcalc/soundcalc_wrapper/aggregate.py`. A
-  profile is a record of two errors that `soundcalc` computed. That a real child has
-  the errors of its profile is not proved.
+  profile is a record of two errors that `soundcalc` computed, and `all_profiles_derived` below
+  proves both. That a real child has the errors of its profile is not proved.
   - `aggregate2_layer_exact` and `aggregate4_layer_exact`: the zerocheck, LogUp
     and work terms, added to the commitment error of `Compiled/Budget`, equal `aggregate_layer`
     of `soundcalc` exactly. `aggBridgePcs_derived` below proves this commitment error. The
@@ -486,13 +490,14 @@ Lean commands.
     children with their clients do not fit, whatever their first proofs are. One of
     them does not fit next to three of the worst admitted children.
 
-- `Soundcalc`: the formulas of `whir_jbr.py`, `profiles.py`, `rvm.py` and `aggregate.py` in
-  `soundcalc/soundcalc_wrapper`, for every layer of the recursion machine with two tables.
+- `Soundcalc`: the formulas of `soundcalc/soundcalc_wrapper`, for every fraction of
+  `Compiled/Budget`.
   - `Jbr`: the bounds of `ExplicitBounds` with any number `r` in place of `1 / √ρ`, for the rate
     `ρ = 2^(-b)`. `invRoot b` is at least the root (`invRoot_sq_ge`). It is exact for an even `b`,
     and the least fraction over `2^96` above the root for an odd one (`invRoot_tight`,
-    `invRoot_least`). All bounds grow with `r` (`errorLinear_mono` and others), so `invRoot` never
-    gives a smaller one than the root. They are at least the formula of the paper, with equality
+    `invRoot_least`). All bounds grow with `r` (`errorLinear_mono` and others), so `invRoot` gives
+    at least those of every rational number whose square is at most `2^b`. For an odd `b` the root
+    is irrational and not one of these numbers. They are at least the formula of the paper, with equality
     for an exact root (`errorLinearGamma_le`, `errorLinearGamma_exact`). `StrictJbr` is the
     condition `(1 - ρ) / 2 < γ` (`strictJbr_iff`). It implies that `γ` is positive, and
     `γ < 1 - √ρ` holds for every `m > 0` (`StrictJbr.miss_lt_one`, `rho_lt_miss_sq`). Both are
@@ -513,9 +518,32 @@ Lean commands.
     multiplicities of both schedules of an aggregate with all others up to 32.
     `aggregate_permutations_exact` computes the cost of a child verifier and finds it in the
     machines of both aggregates.
+  - `BinaryWhir`: the openings over `GF(2^192)` of the guest bytecode of leanVM, of leanPCS and of
+    gkr-keccak, which opens two words with one set of queries. Level zero of the last two has
+    unique decoding, with the miss probability `(1 + ρ) / 2`. By `strictJbr_iff_uniqueMiss` the
+    strict regime is where a query misses less often than that. All other levels in use are in it
+    (`bytecode_levels_valid`, `openings_valid`). `binary_outward` is the outward rounding of these
+    openings. Only two levels of the bytecode opening are rounded (`opening_roots_exact`).
+  - `Profiles`: the errors of all first proofs from the schedules `DUAL_*`, of all clients, and of
+    the n19 circuit and the n17 verifier. `dual_schedules_valid` has the checks of the schedules.
+    `all_profiles_derived` and `all_layers_derived` compare everything with `Compiled/Budget`.
+    - `fullHeightClient_is_max`: the client of gkr-keccak at full height has the largest error of
+      all 121 supported shapes. For `RATE16` this is a batch of `2^13` with a table of `2^20`, and
+      for `RATE4` the largest shape.
+    - `dedicatedError_mono`: a first proof at full height has at least the error of one with fewer
+      rows or equality checks.
+    - `dual_johnson_m_optimal`: with more work, the multiplicities 8 and 10 are the best ones up
+      to 32. This is not claimed for the schedules of a single chain.
+    - `leanpcsClient` in `Budget` has the names of admitted profiles, whose client error is zero.
+      So `derivedEndToEnd` has the client error of these two and `derivedClient` that of all others.
+    - `fixedN19_derived` and `stageBN17_derived` evaluate the errors of two BEEP games again. Their
+      theorems are `exact_core` and `exact_outer` in
+      [`BeepVmless/Budget.lean`](../../tarn/l1-verifier/soundness/BeepVmless/Budget.lean).
   - `Tampered`: what these checks refuse. `strict_radius_required` has a schedule with
     `γ = (1 - ρ) / 2`, which is refused, and the next multiplicity, which is accepted.
-    `invalid_schedules_refused` breaks six other conditions, one at a time. By
+    `invalid_schedules_refused` breaks six other conditions, one at a time, and
+    `invalid_first_proofs_and_openings_refused` those of first proofs and binary openings.
+    By `largest_client_is_not_worst`, a bound for the largest client would not cover the others. By
     `weaker_work_refused`, two bits less work in every round of the bridges or of the children put
     two children with the worst profile above the limit, for every multiplicity up to 32.
 
@@ -607,18 +635,23 @@ For an accepted trace it is `quaternaryLeaf8`.
   no witness of `Verifier.Accepts`, and no theorem says that one exists.
 - **What an accepted child proof means.** No theorem derives a trace of the child from
   `Checks false` or `Accepts`. That is the soundness of the zerocheck and of WHIR.
-- **Errors of the other layers.** `Soundcalc` proves seven fractions of `Compiled/Budget`: those
-  of both bridges, of the child, of the shrink proof in the frozen tail, of the commitment of an
-  aggregate and of both aggregate layers. The others are inputs, which `soundcalc` computes: the
-  errors of all first proofs and clients, and of the fixed n19 circuit and the n17 verifier.
-- **The theorems behind the formulas.** `Soundcalc` evaluates the bounds of BCHKS25 (Theorem 4.2)
-  and WHIR (Theorem 5.2), and proves that they are rounded outward and used in their range. The
-  theorems themselves are assumed, and so are the bounds for the zerocheck, LogUp and the last
-  equation. The formulas are written by hand after the Python code. They give the same fractions
-  for the four schedules, and no test compares them for others. The multiplicities are literals.
-  The degree, the number of constraints and the lookup terms are those of the models
-  (`rvm_sizes_agree`). The tuple degree and the public terms are constants, which `soundcalc`
-  compares with the measurements of the Rust tests.
+- **The theorems behind the formulas.** `Soundcalc` derives every fraction of `Compiled/Budget`.
+  It evaluates the bounds of BCHKS25 (Theorem 4.2), WHIR (Theorem 5.2) and BCIKS20, and proves that
+  they are rounded outward and used in their range. The theorems themselves are assumed, for
+  `GF(2^192)` also on an additive domain in characteristic two. So are the bounds for every
+  zerocheck, sumcheck, batch and lookup argument. Outward rounding is about rational numbers up to
+  the root. For an odd `b`, that it also holds for the irrational root is not stated in Lean.
+- **Sizes behind the formulas.** The formulas are written by hand after the Python code. They give
+  the fractions of `Budget`, and no test compares them for other parameters.
+  - The multiplicities are literals, and so are the constraints, degrees, ports, active rows and
+    equality checks of first proofs and clients, and the tables of `BinaryWhir`.
+  - For the recursion machine, the degree, the number of constraints and the lookup terms are those
+    of the models (`rvm_sizes_agree`). `tupleDegree = 7` and `publicTerms = 9` are literals, which
+    `soundcalc` compares with the measurements of the Rust tests.
+  - `toSoundcalc` sets the degree of the constraints to 3 and the work before foldings, batches and
+    points out of the domain to zero. The Rust test checks this degree. The two-adicity is 32.
+- **The BEEP games.** The theorems for the n19 circuit and the n17 verifier are in the Tarn package,
+  which uses Mathlib. Nothing connects the two packages but equal fractions.
 - **Reduction.** `Soundness` adds errors. That a false aggregate implies one of
   the summed events is assumed, as is the scope of each profile. A client error of
   zero means that the profile covers the wrapper alone.
@@ -640,8 +673,8 @@ elaborated environment, so it also checks cached builds. It rejects
   `ProductionChildren` calls it to take one proof for each child.
   `Commitment`, `Circuit`, `Pack`, `FullProgram`, `Drift`, `Rat`, `Schedule`, `Soundness`,
   `Soundcalc`, `Compiled`, `Spec`, `SecurityClaimsConstructive`, `ProductionChecks2`,
-  `ProductionChecks4`, `ProductionChecksShrink2`, `ProductionChecksShrink4`, `Reflect/Table`, `Reflect/Evidence`,
-  `Reflect/Equality` and `Reflect/Tampered` are constructive.
+  `ProductionChecks4`, `ProductionChecksShrink2`, `ProductionChecksShrink4`, `Reflect/Table`,
+  `Reflect/Evidence`, `Reflect/Equality` and `Reflect/Tampered` are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw and interpolated strings, which its

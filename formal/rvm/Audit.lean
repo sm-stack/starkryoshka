@@ -14,9 +14,9 @@ also use it themselves. `Memory` calls `Classical.byContradiction` in `Bus.suppl
 `Trace.flag_one`, `Reflect.Queries` takes one opening for each query with `Classical.choose` in
 `checkQueries_sound`, and `ProductionChildren` takes one proof for each child.
 The commitment with its extractors, the circuit semantics, the packing, the check of a whole
-program, the schedule of WHIR, the error budget with its derivation, the exported data, its comparison with the
-models and the evaluated checks of the four programs are constructive, and so are the
-specification and `constructive_security_claims`.
+program, the schedule of WHIR, the error budget with its derivation, the exported data, its
+comparison with the models and the evaluated checks of the four programs are constructive, and
+so are the specification and `constructive_security_claims`.
 A module of the specification has no proof that a person wrote, and imports exactly
 `imports`, so that its text shows what it depends on. -/
 structure Policy where
@@ -35,7 +35,8 @@ def specs : List (Name × List Name) :=
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
       `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.ProgramTrace, `Rvm.Transcript,
       `Rvm.Frobenius, `Rvm.Schedule, `Rvm.Verifier, `Rvm.Children, `Rvm.Soundcalc.Jbr,
-      `Rvm.Soundcalc.Whir, `Rvm.Soundcalc.RvmLayer])]
+      `Rvm.Soundcalc.Whir, `Rvm.Soundcalc.RvmLayer, `Rvm.Soundcalc.BinaryWhir,
+      `Rvm.Soundcalc.Profiles])]
 
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
@@ -49,7 +50,8 @@ def policy? (m : Name) : Option Policy :=
       `Rvm.FullProgram, `Rvm.Reflect.Table, `Rvm.Reflect.Evidence, `Rvm.Reflect.Equality,
       `Rvm.Reflect.Tampered, `Rvm.ProductionChecks2, `Rvm.ProductionChecks4,
       `Rvm.ProductionChecksShrink2, `Rvm.ProductionChecksShrink4, `Rvm.Soundcalc.Jbr,
-      `Rvm.Soundcalc.Whir, `Rvm.Soundcalc.RvmLayer, `Rvm.Soundcalc.Tampered,
+      `Rvm.Soundcalc.Whir, `Rvm.Soundcalc.RvmLayer, `Rvm.Soundcalc.BinaryWhir,
+      `Rvm.Soundcalc.Profiles, `Rvm.Soundcalc.Tampered,
       `Rvm.SecurityClaimsConstructive].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
