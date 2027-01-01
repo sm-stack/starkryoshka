@@ -10,6 +10,7 @@ import Rvm.Batch
 import Rvm.Chips
 import Rvm.Poseidon2
 import Rvm.Memory
+import Rvm.AirSkip
 import Rvm.Chain
 import Rvm.Trace
 import Rvm.ProgramTrace
@@ -773,6 +774,57 @@ structure AlgebraicClaims : Prop where
     ∀ (s m next program : Nat → Ef) (hashEnd : Ef) (lookups : Nat → Ef) (alpha : Ef),
       Bus.rowConstraint s m next program hashEnd lookups alpha = batch alpha 82 fun i =>
         if i < 68 then Chips.equation s m next program hashEnd i else lookups (i - 68)
+
+  /-- The functions of `core/rvm/src/air.rs` compute these formulas for all inputs, and not only
+  at the sample of `Drift`. `recordedRelation`, `recordedSelectors` and `recordedEvaluate` have the
+  operations of `Relation::new`, `Air::selectors_at_point` and `evaluate` of the crate, and `airValue`
+  is the value of a result for the inputs `x`.
+  - `Relation::new` has the powers of `beta` and `alpha` and the public sum.
+  - For both aggregates and the machine of their children, `selectors_at_point` has the selectors
+    at any point.
+  - For the same three machines, `evaluate` has the constraint of a row with its lookups, for any
+    columns and any selectors, also those that no row has. The only hypotheses are that it gets the
+    powers of `alpha` and `beta`, which `Relation::new` computes by the first part.
+
+  That the lists are what Rust runs is checked by `lean_export_in_sync`. The recorder never skips a
+  block, like the recursive verifier. The native evaluation does (`native_skips_exact`). -/
+  rust_air_symbolic_equiv : ∀ x : AirInputs,
+    ((∀ i < 8, airValue recordedRelation x (relationResults.getD i 0) = x.beta ^ i) ∧
+      (∀ i < 82, airValue recordedRelation x (relationResults.getD (8 + i) 0) = x.alpha ^ i) ∧
+      airValue recordedRelation x (relationResults.getD 90 0) =
+        Bus.publicSum x.beta x.gamma x.words) ∧
+    ∀ r ∈ recordedMachines,
+      (∀ i < Sel.COUNT, airValue recordedSelectors x (r.selected.getD i 0) =
+        markedAtPoint r.layout r.restarts x.point i) ∧
+      ((∀ i < 82, x.alphas i = x.alpha ^ i) → (∀ i < 8, x.betas i = x.beta ^ i) →
+        airValue recordedEvaluate x (r.result.getD 0 0) =
+          Bus.rowConstraint x.selectors x.main x.next x.program
+            (hashEnd r.layout r.restarts x.selectors)
+            (Bus.lookup (fun k => (Bus.term r.layout x.selectors x.main x.next k).num)
+              (fun k => (Bus.term r.layout x.selectors x.main x.next k).den x.beta x.gamma)
+              (fun k => triple x.aux (3 + 3 * k)) (triple x.aux 0) (triple x.aux 39) x.publicSum
+              (x.selectors Sel.FIRST) (x.selectors Sel.LAST)) x.alpha)
+
+  /-- `Native::absent` leaves out a block if its selector, or a sum of selectors, is zero.
+  `rowValue` is the constraint of `rust_air_symbolic_equiv`, and `nativeRowValue` is the same with
+  these guards. The guards are written by hand after `air.rs`.
+  - Both are equal for any columns and challenges if the selectors have `SkipExact`, which is four
+    conditions, one for each block that is no multiple of its own guard.
+  - Every row of a valid machine has `SkipExact`.
+  - Other selectors need not have it. None of the four conditions can be dropped, and selectors
+    that are zero or one are not enough: with `TRANSCRIPT` alone the values differ.
+
+  The native verifier evaluates at a random point, where selectors are arbitrary elements. This
+  claim says nothing about the probability that a guard is zero there without its block. -/
+  native_skips_exact :
+    (∀ (l : Layout) (restarts : List Nat) (x : AirInputs), SkipExact x.selectors →
+      nativeRowValue l restarts x = rowValue l restarts x) ∧
+    (∀ (l : Layout) (restarts : List Nat), l.Valid → RestartsValid l restarts →
+      ∀ row, SkipExact (markedAtRow l restarts row)) ∧
+    (∀ i < 4, ∃ x : AirInputs, (∀ j < 4, j ≠ i → SkipCondition x.selectors j) ∧
+      nativeRowValue childLayout [] x ≠ rowValue childLayout [] x) ∧
+    ∃ x : AirInputs, (∀ i, x.selectors i = if i = Sel.TRANSCRIPT then 1 else 0) ∧
+      nativeRowValue childLayout [] x ≠ rowValue childLayout [] x
 
   /-- The two rows of a fold, by their equations alone. The value in port 5 of the second row
   is the fold of the sixteen values of the first row over the coset of the point in column

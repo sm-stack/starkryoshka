@@ -22,9 +22,11 @@
 //!
 //! [`lean_certificate`](super::lean_certificate) exports both aggregates and
 //! their shrink programs with every chunk, and says where Lean finds the
-//! verifiers in them.
+//! verifiers in them. [`lean_air`](super::lean_air) exports the operations of
+//! `air.rs` itself.
 
 use super::{
+    lean_air,
     lean_certificate::{Verifier, shrink_program},
     *,
 };
@@ -637,7 +639,7 @@ fn production() -> [String; 5] {
 }
 
 /// An element without structure, three outputs of `SplitMix64`.
-fn sample(i: usize) -> Ef {
+pub(super) fn sample(i: usize) -> Ef {
     Ef([0, 1, 2].map(|k| {
         let mut z = (3 * i as u64 + k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -1405,8 +1407,11 @@ pub(super) fn check() {
         Aggregate4::SHRINK_PROGRAM,
         [60, 95, 158, 351, 986, 150, 3654, 259, 202, 2680],
     );
+    let [air, air_certificates] = lean_air::modules();
     for (file, text) in [
         ("Machines", machines()),
+        ("Air", air),
+        ("AirCert", air_certificates),
         ("Commit", commitments()),
         ("Production", production),
         ("Aggregate2", two),

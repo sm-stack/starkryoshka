@@ -22,7 +22,7 @@ right thing. They are in these files. The first three have no proofs:
 | [`Audit.lean`](Audit.lean) | What the build may depend on, for each module |
 
 Of the two `SecurityClaims` files only the types of the two theorems matter. The
-claims use definitions of other modules, about 3,600 lines in total, and a claim means
+claims use definitions of other modules, about 3,700 lines in total, and a claim means
 no more than these do. Read them where a claim names them:
 
 | Module | Definitions |
@@ -44,6 +44,7 @@ no more than these do. Read them where a claim names them:
 | `Chips` | `port`, the equations of each chip, `equation`, `evaluate`, `cosetFold`, `foldValues`, `Reads`, `gateLane`, `dotLane`, `compressionFolding` |
 | `Poseidon2` | `permute`, `first`, `second`, `third`, `IsTrace` |
 | `Memory` | `Bus.term`, `Bus.publicTerm`, `Bus.lookup`, `Bus.rowConstraint`, `Bus.balance`, `Bus.Balanced`, `Bus.AllBalanced`, `Bus.Separates`, `Trace`, `Trace.next`, `Trace.constraint`, `Trace.Accepted`, `Trace.memory` |
+| `AirSkip` | `skip`, `Bus.nativeTerm`, `Bus.nativeConstraint`, `rowValue`, `nativeRowValue`, `SkipCondition`, `SkipExact` |
 | `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 | `FullProgram`, `ProgramTrace` | `FullProgram`, `FullProgram.chunkAt`, `Packed.chunk` and `Trace.AbsorbsFull` |
@@ -75,7 +76,7 @@ python3 -m pytest -q soundcalc/tests/test_aggregate.py
 ```
 
 The first compares `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Shrink2`, `Shrink4`,
-their certificates (`Aggregate2Cert` and so on), `Commit`, `Verifier`, `Poseidon2Keys` and
+`Air`, their certificates (`Aggregate2Cert` and so on), `Commit`, `Verifier`, `Poseidon2Keys` and
 `Drift` in `Rvm/Compiled`, the second `Budget`. They fail if any byte differs. After an
 intentional change, set `UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun both
 Lean commands.
@@ -111,6 +112,17 @@ Lean commands.
   uses. Test hooks in `circuit.rs` record the operations of the compiler in order, and
   `lean_certificate.rs` sorts them into the parts of the verifier. The certificates are not
   trusted: a wrong one makes the build fail. `Rvm/Spec` does not import them.
+- `Compiled/Air` has recorded runs of `core/rvm/src/air.rs`. Its functions are written once over the
+  trait `Arith`, and the test runs `Relation::new`, `Air::selectors_at_point` and `evaluate` of the
+  crate on a recorder that writes down every operation with the names of its operands. It computes
+  nothing and drops nothing. An operation that is called again with the same operands is exported
+  once. `Relation::new` has 137 operations, and the test finds the same calls for all machines.
+  The selectors and the constraint have one list each for `Aggregate::KEY`, `Aggregate4::KEY` and the
+  children, with 1,131 and 1,539 operations for 2,760 and 8,747 calls, and the results of each
+  machine.
+- `Compiled/AirCert` has one circuit for each of these lists, from the circuit builder of the
+  recursive verifier, and the rows that each machine uses. It is a certificate like those above, and
+  a wrong one makes the build fail.
 - `Compiled/Commit` is compiled by the test. It has every row that `leaf` emits
   for one child, and that `leaf` and `commit` emit for two and four. These are
   standalone circuits with free statement cells, not the circuits of the two
@@ -351,6 +363,11 @@ Lean commands.
     chips. `Air` joins them: by `checkAIR_sound` the result has the value
     `Verifier.rowValue`, and the nine inverses of the public sum have witnesses. This is for a
     machine with any restarts. `checkHashEnd` has the line in the row index for each of them.
+  - `Dag`, `Operations` and `Recorded` are for the recorded runs of `air.rs`. In the circuit of a
+    list every row computes a new cell from earlier ones, so any inputs have an assignment with
+    `Realizes` (`DagCircuit.realizes`). By `DagCircuit.computes` the cells have the values of the
+    recorded operations. `evaluates_sound`, `selects_sound` and `relates_sound` find the formula of
+    the models in the same rows, with the checks of the recursive verifier.
   - `Certificate`: `verifyCertificate` runs all checks with the evidence and the addresses of a
     `Certificate`, for the restarts of the inner machine and in either mode of `BaseCheck`. By
     `verifyCertificate_sound` an assignment with `Realizes` then satisfies
@@ -462,6 +479,24 @@ Lean commands.
     (`Trace.AbsorbsFull`), has `VerifiesProof` for some inner statement, proof and run. So the
     conclusion of `shrink_wrapper_sound` holds for the cells of the first message, and no
     hypothesis is about a row.
+- `AirEquiv`: `rust_air_symbolic_equiv` is about all inputs, and not about a sample. The recorded
+  run of `Relation::new` gives `beta^i`, `alpha^i` and `Bus.publicSum`. For both aggregates and
+  their children, that of `selectors_at_point` gives `markedAtPoint` at any point, and that of
+  `evaluate` gives `Bus.rowConstraint` with `Bus.lookup`, for any columns and any selectors. The one
+  hypothesis is that `evaluate` gets the powers of `alpha` and `beta`, as `Relation::new` computes
+  them. `AirChecks` has the evaluated checks. No polynomial is expanded: both sides are the value of
+  one cell.
+- `AirSkip`: `Native::absent` skips a block whose guard is zero. `nativeConstraint` is
+  `Bus.rowConstraint` with these guards.
+  - `native_skip_exact`: both are equal for any columns and challenges if the selectors have
+    `SkipExact`. Most blocks are multiples of their guard and need nothing. Four are not. If
+    `TRANSCRIPT + TO_CHAIN` is zero, so must be `TO_CHAIN`. If the second rows of both folds add up
+    to zero, so must that of the base fold. If all program rows add up to zero, so must the wired
+    rows, and the second fold rows with the digits. If the third permutation row is zero, so must
+    be `TO_CHAIN`, `HASH + TRANSCRIPT`, `HASH_FIRST` and `HASH_LAST`.
+  - `skip_exact_on_rows`: every row of a valid machine has `SkipExact`.
+  - `skip_conditions_needed`: none of the four can be dropped. Selectors that are zero or one are
+    not enough either. With `TRANSCRIPT` alone, the capacity equation is skipped and not zero.
 - `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample, and
   parts of `Verifier` the values of the proof in `Compiled/Verifier`.
   This is a regression check. A change on one side only fails the build if it
@@ -576,16 +611,29 @@ For an accepted trace it is `quaternaryLeaf8`.
   hash of the exported program, that no chunk outside of `Compiled/Production` is a part of the
   commitment, and that the certificates are about the programs that Rust runs is checked by the
   Rust test and not in Lean. Lean proves what the exported programs enforce.
-- **Hand-written models.** The formulas restate `core/rvm/src`. `Drift` compares every
-  chip, the selectors, the lookup argument and the whole constraint with Rust at one row
-  and two layouts, one permutation, four tree hashes, one path of two levels, the native
+- **What surrounds the relation of `air.rs`.** `rust_air_symbolic_equiv` is about the recorded lists.
+  - That they are what the crate runs, and that `AirOp.value` is what `Native` computes for each of
+    the four operations, is checked or read off in Rust. Other layouts have no recorded run.
+  - `proof.rs` and `recursion.rs` choose the inputs: the order of the opened columns, the challenges,
+    the public words and the point. This is a part of the models of the two verifiers. The provers
+    implement `Arith` once more, which only matters for completeness. First proofs have relations of
+    their own (`proof/late.rs`), and nothing here is about them.
+  - The guards of `nativeConstraint` are written by hand. `native_skips_only_zero_blocks` compares
+    the crate with and without skips, on rows of every kind and on random selectors, and expects
+    the same value exactly if the four conditions hold.
+  - The native verifier evaluates at a random point, and `Verifier.Accepts` has no skips. The two
+    differ if one of the four guards is zero at this point and its block is not. For a uniform point
+    and `2^n` rows this has a probability of at most `4 n / |Ef|`, less than `2^-185`. Lean does not
+    state this count, and no fraction of `Budget` charges it. The recursive verifiers never skip.
+- **Other hand-written models.** The rest of the models restates `core/rvm/src` too. `Drift`
+  compares one permutation, four tree hashes, one path of two levels, the native
   commitment of two batches and parts of one accepted proof. This detects drift and does
   not prove that the formulas are equal. No sample is a batch that the native commitment
   refuses. `Pack` is compared on the exported chunks, whose rows must be those of
   `Compiled/Commit`. The size limits in `Layout.Valid` have no such comparison.
   `Trace.next` and the running sum read zero after the last row, because the shifted
-  kernel in `kernels` of `core/rvm/src/proof.rs` does not wrap around. `Drift` samples a
-  single row with its next columns given, so it cannot detect another rule there.
+  kernel in `kernels` of `core/rvm/src/proof.rs` does not wrap around. The recorded runs and
+  `Drift` have a single row with its next columns given, so they cannot detect another rule there.
 - **Existence of accepted traces.** No theorem builds a trace with `Trace.Accepted`. So it
   is not mechanized that the theorems about accepted traces are not vacuous. The Rust tests
   prove and verify aggregates of two and four children, under keys of a test policy.
@@ -703,16 +751,17 @@ elaborated environment, so it also checks cached builds. It rejects
   helpers. `Classical.choice` is also allowed in `Field`, `Digits`, `Layout`, `Restart`,
   `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`, `Chain`, `Trace`,
   `Transcript`, `Frobenius`, `Verifier`, `Children`, `ProgramTrace`,
-  `ProductionChildren`, `ProductionShrink`, `SecurityClaims` and `Reflect` without `Table`,
-  `Evidence`, `Equality` and `Tampered`, because the certificates of core's `grobner`
-  depend on it. Three modules also use it themselves: `Memory` calls
-  `Classical.byContradiction` to find the supplier of a tuple and to read a selector,
-  `Reflect/Queries` calls `Classical.choose` to take one opening for each query, and
-  `ProductionChildren` calls it to take one proof for each child.
+  `ProductionChildren`, `ProductionShrink`, `AirEquiv`, `AirSkip`, `SecurityClaims` and
+  `Reflect` without `Table`, `Evidence`, `Equality`, `Dag` and `Tampered`, because the
+  certificates of core's `grobner` depend on it. Three modules also use it themselves:
+  `Memory` calls `Classical.byContradiction` to find the supplier of a tuple and to read a
+  selector, `Reflect/Queries` calls `Classical.choose` to take one opening for each query,
+  and `ProductionChildren` calls it to take one proof for each child.
   `Commitment`, `Circuit`, `Pack`, `FullProgram`, `Drift`, `Rat`, `Schedule`, `Soundness`,
   `Soundcalc`, `Compiled`, `Spec`, `SecurityClaimsConstructive`, `ProductionChecks2`,
-  `ProductionChecks4`, `ProductionChecksShrink2`, `ProductionChecksShrink4`, `Reflect/Table`,
-  `Reflect/Evidence`, `Reflect/Equality` and `Reflect/Tampered` are constructive.
+  `ProductionChecks4`, `ProductionChecksShrink2`, `ProductionChecksShrink4`, `AirChecks`,
+  `Reflect/Table`, `Reflect/Evidence`, `Reflect/Equality`, `Reflect/Dag` and `Reflect/Tampered` are
+  constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and
   metaprogramming outside comments, and raw and interpolated strings, which its

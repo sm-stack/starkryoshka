@@ -1,4 +1,6 @@
 import Rvm.Aggregate
+import Rvm.AirEquiv
+import Rvm.AirSkip
 import Rvm.Chain
 import Rvm.Children
 import Rvm.Drift
@@ -720,6 +722,7 @@ import Rvm.Verifier
 #print axioms Rvm.Reflect.list_batch
 #print axioms Rvm.Reflect.fingerprint_tuple
 #print axioms Rvm.Reflect.Powers.beta
+#print axioms Rvm.Reflect.checkPublicDen_sound
 #print axioms Rvm.Reflect.checkPublicSum_sound
 #print axioms Rvm.Reflect.checkGroups_sound
 #print axioms Rvm.Reflect.checkTapeBlock_sound
@@ -790,3 +793,15 @@ import Rvm.Verifier
 #print axioms Rvm.aggregate_verifier_blocks
 #print axioms Rvm.accepted_shrink2_verifies_aggregate
 #print axioms Rvm.accepted_shrink4_verifies_aggregate
+#print axioms Rvm.Reflect.DagCircuit.realizes
+#print axioms Rvm.Reflect.DagCircuit.computes
+#print axioms Rvm.Reflect.DagCircuit.evaluates_sound
+#print axioms Rvm.Reflect.DagCircuit.selects_sound
+#print axioms Rvm.Reflect.DagCircuit.relates_sound
+#print axioms Rvm.recorded_relation_passes
+#print axioms Rvm.recorded_selectors_pass
+#print axioms Rvm.recorded_constraints_pass
+#print axioms Rvm.rust_air_symbolic_equiv
+#print axioms Rvm.native_skip_exact
+#print axioms Rvm.skip_exact_on_rows
+#print axioms Rvm.skip_conditions_needed

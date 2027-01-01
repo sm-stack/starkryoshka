@@ -3,6 +3,7 @@ import Rvm.Memory
 import Rvm.Chain
 import Rvm.Compiled.Aggregate2
 import Rvm.Compiled.Aggregate4
+import Rvm.Compiled.Air
 import Rvm.Compiled.Budget
 import Rvm.Compiled.Drift
 import Rvm.Compiled.Machines
@@ -18,26 +19,49 @@ Lean does not check where these values come from. Two tests outside of Lean comp
 every file in `Compiled` byte by byte with values that they compute again:
 
 - `lean_export_in_sync` in `core/rvm/src/aggregate/tests/lean_export.rs` for
-  `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Shrink2`, `Shrink4`, `Verifier`,
+  `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Shrink2`, `Shrink4`, `Air`, `Verifier`,
   `Poseidon2Keys` and `Drift`, and for `Commit`, which only the proofs use. The modules whose
   names end with `Cert` are for the proofs too, and this file does not import them. They have the
-  certificates of the four programs. Nobody has to trust them, because the kernel checks them.
+  certificates of the four programs and of the recorded runs. Nobody has to trust them, because the
+  kernel checks them.
 - `test_lean_budget_in_sync` in `soundcalc/tests/test_aggregate.py` for `Budget`.
 
 ## What remains external
 
 No claim covers the following. Each is an assumption of the security argument.
 
-- **Hand-written models.** `Chips`, `Poseidon2`, `Bus`, `Digits` and `Restart` restate
-  the constraints of `core/rvm/src/air.rs`. `Drift` compares every chip, the lookup terms,
-  the whole constraint and one permutation at one sample, one digest of each kind of leaf
-  and of a node, one path of two levels with `Tree::verify`, and `aggregatePublicHash` with
-  the native `aggregate_public_hash` for one batch of two and one of four. It does not
-  prove that the formulas are equal. It has no batch that the native function refuses.
-  `Layout.Valid` restates `Layout::is_valid`, and nothing compares these two. `Trace.next`
-  and the running sum read zero after the last row. This restates the shifted kernel in
-  `kernels` of `core/rvm/src/proof.rs`, which does not wrap around. `Drift` samples a
-  single row with its next columns given, so it cannot detect another rule there.
+- **The relation of `air.rs`.** `rust_air_symbolic_equiv` proves for all inputs that
+  `Relation::new`, `Air::selectors_at_point` and `evaluate` of `core/rvm/src/air.rs` compute
+  `Bus.publicSum`, `markedAtPoint` and `Bus.rowConstraint`, for the layouts and restarts of both
+  aggregates and of their children. Four things about it are not proved.
+  - *The recording.* A Rust test runs the functions of the crate on a recorder of the trait `Arith`.
+    That the lists in `Compiled.Air` are its output without repeated operations, and that
+    `AirOp.value` is what `Native` computes for each of the four operations, is checked or read off in
+    Rust. The functions are generic, and no branch of them depends on a value except through `absent`.
+    Other layouts, as that of the n19 core, have no recorded run.
+  - *The callers.* `proof.rs` and `recursion.rs` choose the inputs: the order of the opened columns,
+    the challenges, the public words and the point. `Verifier.rowValue` and the checks of the
+    compiled programs restate this for the two verifiers. The provers implement `Arith` once more,
+    which only matters for completeness. First proofs have relations of their own
+    (`proof/late.rs`), and no claim is about them.
+  - *Skipped blocks.* `Native::absent` leaves out a block if its guard is zero.
+    `native_skips_exact` says when the value is the same, for guards that are written by hand. This
+    holds on every row of a valid machine. But `verify` evaluates at a random point, and
+    `Verifier.Accepts` has no skips. If one of the four guards that `SkipExact` is about is zero
+    there and its block is not, the two differ. A guard is a multilinear polynomial in the point
+    (`restarts_and_capacity_sound`), and if it is zero on all rows then so are the selectors of its
+    block. So for `2^n` rows and a uniform point this has a probability of at most `4 n / |Ef|`, which
+    is less than `2^-185`. No claim states this count, and no fraction of `Budget` charges it. The
+    recursive verifiers never skip.
+  - *`Layout::is_valid`.* `Layout.Valid` restates it, and nothing compares these two.
+- **Other hand-written models.** `Trace.next` and the running sum read zero after the last row. This
+  restates the shifted kernel in `kernels` of `core/rvm/src/proof.rs`, which does not wrap around.
+  The recorded runs and `Drift` have a single row with its next columns given, so they cannot detect
+  another rule there. `Drift` compares one permutation, one digest of each kind of leaf and of a
+  node, one path of two levels with `Tree::verify`, and `aggregatePublicHash` with the native
+  `aggregate_public_hash` for one batch of two and one of four. It does not prove that these are
+  equal, and it has no batch that the native function refuses. It also has the chips, the lookups and
+  the whole constraint at one sample, for a reader who wants to see numbers.
 - **Existence of accepted traces.** No claim says that a trace with `Trace.Accepted`
   exists. The Rust tests prove and verify aggregates of two and four children, under keys
   of a test policy.
@@ -309,6 +333,36 @@ abbrev dualN26Schedule : WhirSchedule := Compiled.Verifier.DualN26.schedule
 abbrev dualN22Schedule : WhirSchedule := Compiled.Verifier.DualN22.schedule
 abbrev dualN25Work18Schedule : WhirSchedule := Compiled.Verifier.DualN25Work18.schedule
 abbrev dualN26Work22Schedule : WhirSchedule := Compiled.Verifier.DualN26Work22.schedule
+
+/-! ## Recorded runs of `core/rvm/src/air.rs`
+
+The Rust test runs the functions of the crate on a recorder of `Arith`, which turns every call of
+an operation into one `AirOp`. An operation that is called again with the same operands is in a list
+once. -/
+
+/-- The runs for one machine: the 24 results of `Air::selectors_at_point`, and the one of
+`evaluate`. -/
+structure RecordedMachine where
+  layout : Layout
+  restarts : List Nat
+  selected : List Nat
+  result : List Nat
+
+/-- Both aggregates, and the machine of their children and shrink programs. -/
+abbrev recordedMachines : List RecordedMachine := [
+  ⟨machine2.layout, machine2.restarts, Compiled.Air.Selectors.outTwo, Compiled.Air.Evaluate.outTwo⟩,
+  ⟨machine4.layout, machine4.restarts, Compiled.Air.Selectors.outFour, Compiled.Air.Evaluate.outFour⟩,
+  ⟨childLayout, [], Compiled.Air.Selectors.outChild, Compiled.Air.Evaluate.outChild⟩]
+
+/-- The operations of `Air::selectors_at_point` for all three machines, one after the other. -/
+abbrev recordedSelectors : List AirOp := Compiled.Air.Selectors.ops
+/-- The operations of `evaluate` for all three machines. Most of them belong to all. -/
+abbrev recordedEvaluate : List AirOp := Compiled.Air.Evaluate.ops
+
+/-- `Relation::new`, with the eight powers of `beta`, the 82 powers of `alpha` and the public sum
+as its results. The Rust test checks that all three machines make the same calls. -/
+abbrev recordedRelation : List AirOp := Compiled.Air.Relation.ops
+abbrev relationResults : List Nat := Compiled.Air.Relation.out
 
 /-! ## Budget, from `soundcalc`
 

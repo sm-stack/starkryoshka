@@ -1,3 +1,5 @@
+import Rvm.AirEquiv
+import Rvm.AirSkip
 import Rvm.ProductionChildren
 import Rvm.ProductionShrink
 import Rvm.SecurityClaimsConstructive
@@ -60,6 +62,10 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
         Chips.digits_chip_iff nodup⟩,
       fun _ => Chips.constant_chip_iff_base nodup⟩
   row_constraint_batches_82_equations := Bus.row_constraint_eq_batch
+  rust_air_symbolic_equiv := rust_air_symbolic_equiv
+  native_skips_exact :=
+    ⟨fun _ restarts _ => native_skip_exact restarts, fun _ _ => skip_exact_on_rows,
+      skip_conditions_needed⟩
   fold_rows_sound _ _ _ _ _ _ := Chips.fold_rows
   poseidon2_three_rows_iff _ nodup enough :=
     ⟨fun _ _ _ => ⟨Poseidon2.three_rows_trace nodup enough, fun trace => trace.output.1⟩,
