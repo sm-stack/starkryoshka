@@ -348,7 +348,8 @@ structure ConstructiveClaims : Prop where
   - So do all seven fractions of the recursion layers and the two of the frozen tail. Those of n19
     and n17 only evaluate sums. That these bound two BEEP games is proved in
     `tarn/l1-verifier/soundness`, by `sound`, `core_n19` and `outer_n17`, and not here. The sum for
-    n19 also has `Beep.fixedCost` events of GKR and LogUp, which are outside of its game.
+    n19 also has `Beep.fixedCost / |Ef|`, where `Beep.fixedCost` is the summed degree budget of 83
+    root events of GKR and LogUp. They are outside of its game.
   - The client of gkr-keccak at full height has the largest error of all 121 supported shapes,
     batches of `2^6` to `2^16` and public tables of `2^16` to `2^26`, and is one of them. Its first
     proof has at least the error of one with fewer rows or equality checks.

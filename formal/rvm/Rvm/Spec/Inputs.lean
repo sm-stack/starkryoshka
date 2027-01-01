@@ -160,8 +160,9 @@ No claim covers the following. Each is an assumption of the security argument.
     of WHIR (Theorem 5.2) and of BCIKS20 for unique decoding. It proves that they are rounded
     outward and that the parameters are in their range. That they bound the error of an opening is
     assumed. The same holds for the errors of every zerocheck, sumcheck, batch and lookup argument.
-    - Every layer over `Ef` uses Theorem 4.2 of BCHKS25 as a bound for *mutual* correlated
-      agreement, which WHIR needs, inside the Johnson bound and with `m` from 4 to 24.
+    - Every WHIR layer over `Ef` uses Theorem 4.2 of BCHKS25 as a bound for *mutual* correlated
+      agreement, which WHIR needs, inside the Johnson bound and with `m` from 4 to 24. The layers
+      n19 and n17 use BEEP.
     - The openings over `GF(2^192)` are those of leanPCS, of gkr-keccak and of the guest bytecode of
       leanVM. For them this is a modeling assumption: the same bound, as mutual correlated
       agreement, for additive domains in characteristic two.
@@ -176,8 +177,10 @@ No claim covers the following. Each is an assumption of the security argument.
     - A ring switch costs two linear tests. This needs that some Frobenius row of a nonzero
       difference of slices does not vanish, because the Moore matrix of a basis is invertible.
     - A paired opening reads two words at one set of positions, and counts as one interleaved word.
-      Its challenge `gamma` has one more proximity gap, with unique decoding, and `eta` one more
-      batch. Both cross values have to be fixed before these two are drawn.
+      It has two charges more than a single opening. The challenge `gamma` has
+      `(2^depth + 1) / 2^192`, for one more proximity gap with unique decoding and a batch of two
+      words, and `eta` has `1 / 2^192` for another batch. The total is `(2^depth + 2) / 2^192`, with
+      the `depth` of level zero. Both cross values have to be fixed before these two are drawn.
   - *Irrational roots.* `Q` has only rational numbers. For an odd `b` the root `√(2^b)` is
     irrational, so outward rounding is a statement about all rational numbers whose square is at
     most `2^b`. That it also holds for the root, by continuity, is not stated in Lean. Odd rates
@@ -200,9 +203,9 @@ No claim covers the following. Each is an assumption of the security argument.
     `sound` in `BeepVmless/Schedules.lean`, and `core_n19` and `outer_n17` in
     `BeepVmlessSoundness.lean`. `exact_core` and `exact_outer` there only evaluate the sums, and so
     does this package, with the same parameters.
-    - `fixedN19` also has `fixedCost / |Ef|`, for 11,796,795 events of GKR and LogUp. They are
-      outside of the bare BEEP game, and enter `composed` in `BeepVmlessSoundness.lean` as
-      hypotheses.
+    - `fixedN19` also has `fixedCost / |Ef|`. The number 11,796,795 is the summed degree budget of
+      83 root events of GKR and LogUp. They are outside of the bare BEEP game, and enter `composed`
+      in `BeepVmlessSoundness.lean` as hypotheses.
     - The game for n19 is not the protocol of the core, and no theorem relates them. The core runs
       GKR before it draws `alpha`. Its zerocheck starts at the row of the last GKR claim,
       `leaf.row`, with the claim `alpha^68 * leaf.claim`. The model (`BeepRvm/Protocol.lean`) draws
@@ -215,9 +218,10 @@ No claim covers the following. Each is an assumption of the security argument.
     of all messages.
   - The transcripts of the recursion machine, of first proofs and of the fixed core start from the
     same capacity `emptyCapacity`. Only their first messages tell them apart.
-  - `Key::description` leaves out the wrap mode, the degree of the constraints, the depth of the
-    frontier and the flag `aggregation`. All policies agree in the first three, and the flag changes
-    only the bits of work, which the description has.
+  - `Key::description` leaves out `wrap_mode`, `constraint_degree`, `hash_size_bits`,
+    `frontier_depth` and `min_zk_blinding_dof`, which are the same for all policies. It also leaves
+    out the flag `aggregation`. This changes the bits of work, which the description has, and
+    selects `Checks` for the program that verifies the proof, which only that program has.
   - `initialize` in `core/whir` joins the opened functional and the first value of a table with a
     challenge `beta`. This adds about `1 / |Ef|` for each polynomial of a list, which `whirUnion`
     leaves out. It is below `2^-185` for each opening.

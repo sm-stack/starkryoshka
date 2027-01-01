@@ -22,8 +22,8 @@ claim. No route in this table establishes 128-bit end-to-end zkVM security.
 **Open obligation: legacy verifier programs.** Every wrapper chain contains recursive
 verifiers that leave out two checks of the native verifier (`Checks::Legacy` in Rust,
 `Checks false` in Lean). These are the fixed n19 core, all programs of a single chain, and the
-bridges over first proofs below an aggregate. In their proofs the upper limbs of some cells
-that should be base elements are free. The soundness of such an opening needs an argument in
+bridges over first proofs below an aggregate. They do not constrain the upper limbs of some
+cells that should be base elements. The soundness of such an opening needs an argument in
 the random oracle model that counts hash queries. No figure in this document charges it. See
 *Legacy programs* under [Flat aggregation](#flat-aggregation).
 
@@ -59,7 +59,8 @@ These interactive wrapper bounds credit 16–24 bits of proof-of-work
 (PoW) grinding per query phase, modeled as one uniform draw per attempt.
 No independence between layer failures is required. WHIR uses explicit
 Johnson-bound estimates. BEEP uses the kernel-checked Dual-LP list bounds.
-No bound beyond the Johnson radius is used. The openings still rest on the
+WHIR uses no bound beyond the Johnson radius. BEEP goes beyond it, with list
+bounds that are proved for random domains. The WHIR openings still rest on the
 [modeling assumptions](#modeling-assumptions) below, in particular for fields of
 characteristic two.
 
@@ -99,9 +100,11 @@ them is proved in this repository.
   - A ring switch is then two linear tests, one for its rows and one for its columns. It costs
     `2 / 2^192`.
   - A paired opening reads two committed words at one set of query positions. They count as one
-    interleaved word, and the two authentication paths give no more credit. Combining them costs
-    one more proximity gap and `1 / 2^192` for the batch. Both cross values are fixed before
-    these two challenges are drawn.
+    interleaved word, and the two authentication paths give no more credit. Two challenges
+    combine them, and each has a charge that a single opening does not have. For `gamma` it is
+    `(2^depth + 1) / 2^192`, one more proximity gap and a batch of two words, where `2^depth` is
+    the number of query positions in level zero. For `eta` it is `1 / 2^192`, another batch. The
+    total is `(2^depth + 2) / 2^192`. Both cross values are fixed before these two are drawn.
 
 The figures that include leanPCS as a client depend on the first four items, and those with
 gkr-keccak on all five. So do the worst cases of aggregation, 129.004265 and 129.004061 bits. Every
@@ -118,10 +121,13 @@ bytecode opening.
   same state `[TRANSCRIPT_TAG, 0, 0, 0]`. Only their first messages tell them apart: the digests of
   the protocol and the program, the digest of the program alone, or the constants and the image of
   the fixed core.
-- `Key::description` leaves out `wrap_mode`, `constraint_degree`, the depth of the Merkle frontier
-  and `aggregation`. All current policies agree in the first three, and `aggregation` only changes
-  bits of work, which the description contains. A policy that differs in nothing else would have
-  to add them.
+- `Key::description` leaves out five fields of the schedule: `wrap_mode`, `constraint_degree`,
+  `hash_size_bits`, `frontier_depth` and `min_zk_blinding_dof`. `Policy::schedule` gives them the
+  same values for every policy. It also leaves out the flag `aggregation` of the policy. This flag
+  changes the bits of work, which the description contains. It also selects the checks of the
+  shrink program that verifies the proof (`Checks::of_shrink`). These are part of that program and
+  its digest, and not of the description. A policy that differs in one of the six fields alone
+  would have to add it.
 - WHIR joins the opened functional and the claim at the first point with a challenge `beta`. This
   adds about `1 / |F|`, or `2^-192`, for each candidate polynomial. `soundcalc` leaves it out.
   With the lists of these layers it is below `2^-185` for each opening, which is negligible.
@@ -236,12 +242,21 @@ the error analysis has to cover an opening without the two checks.
 
 - The missing filter of points costs nothing. For a point from the whole field the error is at
   most `n / |F|`, and the calculation charges `n / (|F| - n - D)` for the filtered one.
-- The missing base elements are open. The upper limbs of the last lane of a root enter the
-  transcript and no other check. A prover can change them and draw all later challenges again,
-  for the same commitment and one permutation each. The same holds for the first values of the
-  tables and for nonces. The sum of interactive errors has one draw for each commitment, so a
-  proof has to count hash queries in the random oracle model. It is not written, and no layer
-  charges for it.
+- The missing base elements are open. The three kinds of cells have different roles. The names
+  below are those of [`Verifier.lean`](../formal/rvm/Rvm/Verifier.lean).
+  - *Roots.* The upper limbs of the last lane enter the transcript, and the comparison with the
+    Merkle path leaves them out (`Authentic`). A prover can change them and draw all later
+    challenges again, for the same commitment and one permutation each.
+  - *First values of both tables.* They enter the transcript with their roots, and they are also
+    summands of the first claim of WHIR (`claimBefore`, and `whir_with` in
+    [recursion.rs](../core/rvm/src/recursion.rs)). So another upper limb changes the claim that
+    the opening has to prove. Only the check that the value is a base element is missing.
+  - *Nonces.* The nonce of a round enters the transcript before the work challenge
+    (`roundSteps`), and no other check reads it. Its upper limbs give more nonces to try. Each
+    one draws the work challenge and the queries of the round again.
+
+  The sum of interactive errors has one draw for each commitment, so a proof has to count hash
+  queries in the random oracle model. It is not written, and no layer charges for it.
 
 The following obligations are specific to aggregation.
 
@@ -394,8 +409,8 @@ The following obligations are specific to aggregation.
     [S-28](#s-28-and-lean-4360) proves to bound its BEEP games, in `sound`
     (`BeepVmless/Schedules.lean`), `core_n19` and `outer_n17` (`BeepVmlessSoundness.lean`).
     `exact_core` and `exact_outer` only evaluate them. The error of the fixed n19 circuit also
-    has `fixedCost`, `11,796,795 / |F|` for GKR and LogUp. These events are outside of the BEEP
-    game and enter `composed` as hypotheses.
+    has `fixedCost / |F|`. The number 11,796,795 is the summed degree budget of 83 root events of
+    GKR and LogUp. They are outside of the BEEP game and enter `composed` as hypotheses.
   - *gkr-keccak at full height.* Its client has the largest error of all 121 supported shapes,
     for both rates. The worst shape for Rate16 is a batch of `2^13` with a table of `2^20`,
     and not the largest one.
@@ -544,8 +559,11 @@ the bad fingerprint event and the cleared identity including poles.
 The test for exact pins checks the lower-layer numerical inputs.
 
 **The game for n19 is a model of the core and not its protocol.** `core_n19` adds
-`fixedCost / |F|` for 11,796,795 GKR and LogUp events to the error of the game. This number
-agrees with the calculator. The one-tree core in [proof.rs](../core/rvm/src/proof.rs) differs from
+`fixedCost / |F|` to the error of the game. Here `fixedCost = 11,796,795` is the summed degree
+budget of the 83 root events that `composed` takes as hypotheses: 72 of degree four and nine of
+degree three for GKR, and two of degree 5,898,240 for LogUp. This number agrees with the calculator.
+The one-tree core is `verify_one_tree` in [proof.rs](../core/rvm/src/proof.rs), and its prover
+starts with `fixed::prefix` in [fixed/build.rs](../core/rvm/src/fixed/build.rs). Both differ from
 [the model](../tarn/l1-verifier/soundness/BeepRvm/Protocol.lean) in these points, and no theorem
 relates them:
 
@@ -553,9 +571,12 @@ relates them:
   and starts at `alpha^68 * leaf.claim`. The model draws a new point and starts at zero.
 - Each of the nine closing steps of GKR draws three coins at once (`u0`, `u1` and `lambda`).
   `composed` has one event for each step, a root of a polynomial in one variable (`RootEvent`).
-- `BeepRvm/Params.lean` also defines queries, work bits and sizes of the AIR that no theorem
-  uses. The games take theirs from `BeepVmless/Schedules.lean`. The values agree, and nothing in
-  Lean compares them.
+
+**Unused constants.** `BeepVmless/Params.lean` also defines queries, work bits and sizes of the AIR
+that no theorem uses. They are those of the outer n17 schedule. The n19 schedule has other work
+bits in round zero, and other constraints, rows and openings. Both games take their values from
+`BeepVmless/Schedules.lean`. The values for n17 agree in both files, and nothing in Lean compares
+them.
 
 The following obligations remain outside S-28.
 
@@ -564,8 +585,8 @@ The following obligations remain outside S-28.
 - Relate the one-tree core to the BEEP game for n19, with its GKR point, its
   starting claim and the closing steps with three coins.
 - Argue the soundness of the legacy verifier programs (`Checks false`). The
-  fixed n19 core is one of them, and so is every program of a single chain. Free
-  upper limbs need an argument that counts hash queries.
+  fixed n19 core is one of them, and so is every program of a single chain. Upper
+  limbs without a constraint need an argument that counts hash queries.
 - Relate concrete hashing and noninteractive transcripts to the games.
 - Refine the full deployed call sequence to the abstract verifier,
   including Solidity, ABI parsing and registry policy.

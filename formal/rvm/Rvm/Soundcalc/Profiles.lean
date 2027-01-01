@@ -307,14 +307,15 @@ def error (r : Round) (piop : Nat) : Q :=
   r.error + second.error +
     overExt (piop + (1 + DEEP + r.queries - 1) + ((DEEP + second.queries) + 2 * 7))
 
-/-- `fixedCost` of `Budget.lean`, which is 11,796,795: eight layers of GKR with 72 rounds of degree
-four and nine last steps of degree three, and a bus with 40 terms of degree 18 in each of `2^13`
-rows. These events are not in the BEEP game. `core_n19` adds their number to the bound of the game,
-and `composed` takes the events themselves as hypotheses. -/
+/-- `fixedCost` of `Budget.lean`, which is 11,796,795. That is no number of events but the summed
+degree budget of 83 root events: 72 rounds of degree four and nine last steps of degree three in the
+eight layers of GKR, and two events of LogUp, for a bus with 40 terms of degree 18 in each of `2^13`
+rows. They are not in the BEEP game. `core_n19` adds `fixedCost / |Ef|` to the bound of the game,
+and `composed` takes the 83 events as hypotheses. -/
 def fixedCost : Nat := 72 * 4 + 9 * 3 + 2 * 18 * (40 * 2 ^ 13)
 
-/-- `core_terms`: the game with 69 constraints, 13 rounds of degree nine and 84 openings, and the
-events of `fixedCost`. -/
+/-- `core_terms`: the game with 69 constraints, 13 rounds of degree nine and 84 openings, and
+`fixedCost`. -/
 def coreError : Q := error (first 7 24) (69 - 1 + 9 * 13 + 84 + fixedCost)
 
 /-- `outer_terms`: 200 constraints, 11 rounds of degree eight with their points, and a functional

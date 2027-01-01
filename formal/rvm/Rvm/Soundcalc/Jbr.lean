@@ -17,7 +17,7 @@ parameters:
 
 That these formulas bound the error of a protocol is an assumption here. It is the theorem of the
 paper, in the form of mutual correlated agreement, for the smooth multiplicative domains of every
-layer over `Ef`. For the openings in `Rvm.Soundcalc.BinaryWhir` it is also assumed for additive
+WHIR layer over `Ef`. For the openings in `Rvm.Soundcalc.BinaryWhir` it is also assumed for additive
 domains in characteristic two, and for `m = 2`. The formulas make sense for any `m > 0`, and
 nothing here depends on a smallest `m`. This module is constructive. -/
 namespace Rvm.Soundcalc

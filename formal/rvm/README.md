@@ -551,8 +551,9 @@ Lean commands.
       and by `core_n19` and `outer_n17` in
       [`BeepVmlessSoundness.lean`](../../tarn/l1-verifier/soundness/BeepVmlessSoundness.lean).
       `exact_core` and `exact_outer` there are numeric identities.
-    - `fixedN19` also has `Beep.fixedCost / |Ef|`, for 11,796,795 events of GKR and LogUp. They are
-      outside of the BEEP game and enter `composed` in the Tarn package as hypotheses.
+    - `fixedN19` also has `Beep.fixedCost / |Ef|`. The number 11,796,795 is the summed degree budget
+      of 83 root events of GKR and LogUp. They are outside of the BEEP game and enter `composed` in
+      the Tarn package as hypotheses.
   - `Tampered`: what these checks refuse. `strict_radius_required` has a schedule with
     `γ = (1 - ρ) / 2`, which is refused, and the next multiplicity, which is accepted.
     `invalid_schedules_refused` breaks six other conditions, one at a time, and
@@ -680,8 +681,10 @@ For an accepted trace it is `quaternaryLeaf8`.
   model and not the protocol of the one-tree core, which starts its zerocheck at the point and the
   claim that GKR leaves ([S-28](../../docs/security.md#s-28-and-lean-4360)).
 - **Transcript framing.** The sponge absorbs no lengths and pads with zeros, three transcripts
-  start from the same state, and `Key::description` leaves out four fields of a policy. That this is
-  harmless depends on fixed message orders and on the current policies
+  start from the same state, and `Key::description` leaves out `wrap_mode`, `constraint_degree`,
+  `hash_size_bits`, `frontier_depth`, `min_zk_blinding_dof` and `aggregation`. The last one also
+  selects the checks of the program that verifies the proof. That this is harmless depends on fixed
+  message orders and on the current policies
   ([security analysis](../../docs/security.md#transcript-framing)).
 - **Reduction.** `Soundness` adds errors. That a false aggregate implies one of
   the summed events is assumed, as is the scope of each profile. A client error of

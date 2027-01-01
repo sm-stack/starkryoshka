@@ -60,6 +60,11 @@ This relies on the `m >= 1` relaxation that `ethereum/soundcalc` attributes to
 the remark after BCHKS25 Lemma 3.1. Level zero applies the unique decoding bound
 of BCIKS20 on the same domains. All three are modelling assumptions.
 
+The tables and the calculator extend through `n = 32`. The
+[RVM formalization](../formal/rvm/README.md) derives these errors in Lean only
+for the production subset `n = 16..28`, and its `ValidOpening` refuses every
+other size. It does not cover `n = 29..32`.
+
 ### Rate16
 
 | n | Queries | Internal fold grinds | Bits per opening |
