@@ -140,6 +140,24 @@ pub struct Round {
     pub roots: [Option<Var>; 2],
 }
 
+/// What `formal/rvm` needs to find the rows of a program again: every use of a
+/// row in the order of the program, also of a row that exists already, and the
+/// steps of the transcript.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// The cell of a constant, or the output of a gate, a dot or a seventh power.
+    Cell(Var),
+    /// A gate without an output of its own.
+    Gate(usize),
+    /// A digit row.
+    Digit(usize),
+    /// The first cell of a message. Its padding follows.
+    Absorb(Var),
+    Absorbed,
+    Draw(Var),
+}
+
 /// A circuit under construction with all its values.
 #[derive(Clone, Debug)]
 pub struct Circuit {
@@ -163,6 +181,8 @@ pub struct Circuit {
     pub(crate) digits: Vec<Digits>,
     pub(crate) folds: [Vec<Fold>; 2],
     pub(crate) chain: Vec<Link>,
+    #[cfg(test)]
+    pub(crate) events: Vec<Event>,
 }
 
 /// State before the first block of a transcript.
@@ -203,6 +223,8 @@ impl Circuit {
             digits: Vec::new(),
             folds: [Vec::new(), Vec::new()],
             chain: Vec::new(),
+            #[cfg(test)]
+            events: Vec::new(),
         }
     }
     pub(crate) fn constant_count(&self) -> usize {
@@ -235,12 +257,16 @@ impl Circuit {
     }
     /// Constrain two cells to be equal.
     pub fn equal(&mut self, a: Var, b: Var) {
+        #[cfg(test)]
+        self.events.push(Event::Gate(self.gates.len()));
         self.gates.push([a, Var::ONE, Var::ZERO, b]);
     }
     /// The reciprocal of a cell.
     pub fn inverse(&mut self, a: Var) -> Var {
         let value = self.get(a).inv().unwrap_or_default();
         let v = self.witness(value);
+        #[cfg(test)]
+        self.events.push(Event::Gate(self.gates.len()));
         self.gates.push([a, v, Var::ZERO, Var::ONE]);
         v
     }
@@ -298,12 +324,16 @@ impl Circuit {
     /// at a time.
     pub fn absorb(&mut self, message: &[Ef]) -> Var {
         let first = Var(Region::TapeIn, self.tape_in.len());
+        #[cfg(test)]
+        self.events.push(Event::Absorb(first));
         for block in message.chunks(4) {
             self.absorb_block(block);
         }
         for i in message.len()..message.len().next_multiple_of(4) {
             self.equal(Var::ZERO, first.at(i));
         }
+        #[cfg(test)]
+        self.events.push(Event::Absorbed);
         first
     }
     /// Absorb one block without a constraint on its padding.
@@ -323,13 +353,19 @@ impl Circuit {
     pub fn draw(&mut self) -> Var {
         if self.drawn == 4 {
             let first = Var(Region::TapeIn, self.tape_in.len());
+            #[cfg(test)]
+            self.events.push(Event::Absorb(first));
             self.absorb_block(&[]);
             for i in 0..4 {
                 self.equal(Var::ZERO, first.at(i));
             }
+            #[cfg(test)]
+            self.events.push(Event::Absorbed);
         }
         let i = self.tape_out.len() - 4 + self.drawn;
         self.drawn += 1;
+        #[cfg(test)]
+        self.events.push(Event::Draw(Var(Region::TapeOut, i)));
         Var(Region::TapeOut, i)
     }
 
@@ -350,6 +386,8 @@ impl Circuit {
         let mask = (1 << (2 * width)) - 1;
         let value = Fp::from_u64(self.get(input).0[0].as_u64() & mask);
         let output = self.witness(Ef::from_base(value));
+        #[cfg(test)]
+        self.events.push(Event::Digit(self.digits.len()));
         self.digits.push(Digits {
             input,
             output,
@@ -359,6 +397,8 @@ impl Circuit {
     }
     /// Constrain the low `width` base-four digits of a lane to be zero.
     pub fn work(&mut self, input: Var, width: usize) {
+        #[cfg(test)]
+        self.events.push(Event::Digit(self.digits.len()));
         self.digits.push(Digits {
             input,
             output: Var::ZERO,
@@ -401,6 +441,8 @@ impl Circuit {
     /// The output of a digit row is a base element, so a cell that is its own
     /// output is one, with at most `width` digits.
     fn limb(&mut self, x: Var, width: usize) {
+        #[cfg(test)]
+        self.events.push(Event::Digit(self.digits.len()));
         self.digits.push(Digits {
             input: x,
             output: x,
@@ -804,6 +846,8 @@ impl Arith for Circuit {
         if v == next {
             self.constants.push(c);
         }
+        #[cfg(test)]
+        self.events.push(Event::Cell(v));
         v
     }
     fn fma(&mut self, a: Var, b: Var, d: Var) -> Var {
@@ -815,10 +859,14 @@ impl Arith for Circuit {
         }
         let key = vec![a.min(b), a.max(b), d];
         if let Some(&v) = self.memo.get(&key) {
+            #[cfg(test)]
+            self.events.push(Event::Cell(v));
             return v;
         }
         let value = self.get(a) * self.get(b) + self.get(d);
         let out = self.witness(value);
+        #[cfg(test)]
+        self.events.push(Event::Cell(out));
         self.gates.push([a, b, d, out]);
         self.memo.insert(key, out);
         out
@@ -860,6 +908,8 @@ impl Arith for Circuit {
                 self.memo.insert(key, wires[7]);
                 wires[7]
             };
+            #[cfg(test)]
+            self.events.push(Event::Cell(sum));
         }
         sum
     }
@@ -867,6 +917,8 @@ impl Arith for Circuit {
         let value = sbox(self.get(x) + k);
         let k = self.base(k);
         let out = self.witness(value);
+        #[cfg(test)]
+        self.events.push(Event::Cell(out));
         self.sboxes.push([x, k, out]);
         out
     }

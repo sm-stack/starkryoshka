@@ -279,8 +279,8 @@ theorem mini_computes {words : Nat → Fp} {a : Assignment} (h : program.Realize
         rw [equalityProduct, equalityProduct, ih (by omega), coins n hn]
     exact same 8 (Nat.le_refl 8)
 
-/-- The layout is one that the verifier accepts, so the next theorem is not about an empty
-set of machines for a trivial reason. -/
+/-- The layout is valid. `Trace.Accepted` demands this, so the layout alone does not make the
+hypotheses of `mini_accepted` impossible. That theorem is at the end of this file. -/
 theorem mini_layout_valid : layout.Valid := by decide +kernel
 
 /-! ## An honest assignment

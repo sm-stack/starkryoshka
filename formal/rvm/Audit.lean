@@ -9,10 +9,10 @@ namespace Audit
 
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
-certificates of core's `grobner` depend on it, and for what follows from them. Two modules
+certificates of core's `grobner` depend on it, and for what follows from them. Three modules
 also use it themselves. `Memory` calls `Classical.byContradiction` in `Bus.supplier` and
-`Trace.flag_one`, and `Reflect.Queries` takes one opening for each query with
-`Classical.choose` in `checkQueries_sound`.
+`Trace.flag_one`, `Reflect.Queries` takes one opening for each query with `Classical.choose` in
+`checkQueries_sound`, and `ProductionChildren` takes one proof for each child.
 The commitment with its extractors, the circuit semantics, the packing, the check of a whole
 program, the schedule of WHIR, the error budget, the exported data and its comparison with
 the models are constructive, and so are the specification and `constructive_security_claims`.
@@ -26,13 +26,14 @@ structure Policy where
 /-- The modules that a reviewer reads, with their imports. -/
 def specs : List (Name × List Name) :=
   [(`Rvm.Spec.Types, [`Rvm.Field, `Rvm.Rat]),
-    (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Chain, `Rvm.Compiled.Budget,
+    (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Chain, `Rvm.Compiled.Aggregate2,
+      `Rvm.Compiled.Aggregate4, `Rvm.Compiled.Budget,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production,
       `Rvm.Compiled.Verifier, `Rvm.Children]),
     (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
-      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.Transcript, `Rvm.Frobenius,
-      `Rvm.Schedule, `Rvm.Verifier, `Rvm.Children])]
+      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.ProgramTrace, `Rvm.Transcript,
+      `Rvm.Frobenius, `Rvm.Schedule, `Rvm.Verifier, `Rvm.Children])]
 
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
@@ -40,15 +41,20 @@ def policy? (m : Name) : Option Policy :=
   else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Pack, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
       `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Production,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Budget, `Rvm.Compiled.Poseidon2Keys,
-      `Rvm.Compiled.Verifier, `Rvm.Schedule, `Rvm.FullProgram, `Rvm.Reflect.Table,
-      `Rvm.Reflect.Equality, `Rvm.SecurityClaimsConstructive].contains m then
+      `Rvm.Compiled.Verifier, `Rvm.Compiled.Aggregate2, `Rvm.Compiled.Aggregate4, `Rvm.Schedule,
+      `Rvm.FullProgram, `Rvm.Reflect.Table, `Rvm.Reflect.Evidence, `Rvm.Reflect.Equality,
+      `Rvm.Reflect.Tampered, `Rvm.SecurityClaimsConstructive].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
       `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain,
       `Rvm.Trace, `Rvm.Transcript, `Rvm.Frobenius, `Rvm.Verifier, `Rvm.Children,
       `Rvm.ProgramTrace, `Rvm.Reflect.Arithmetic, `Rvm.Reflect.Combinators,
       `Rvm.Reflect.Tape, `Rvm.Reflect.Queries, `Rvm.Reflect.Checks, `Rvm.Reflect.Selectors,
-      `Rvm.Reflect.Feasibility, `Rvm.SecurityClaims].contains m then
+      `Rvm.Reflect.Feasibility, `Rvm.Reflect.Row, `Rvm.Reflect.Permutation, `Rvm.Reflect.Relation,
+      `Rvm.Reflect.Bus, `Rvm.Reflect.Terms, `Rvm.Reflect.Lookups, `Rvm.Reflect.Chips,
+      `Rvm.Reflect.Folds, `Rvm.Reflect.ThirdRow, `Rvm.Reflect.Air, `Rvm.Reflect.Certificate,
+      `Rvm.ProductionChecks2, `Rvm.ProductionChecks4, `Rvm.ProductionChildren,
+      `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else
     (specs.lookup m).map fun imports => { imports }
