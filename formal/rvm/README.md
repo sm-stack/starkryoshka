@@ -3,9 +3,9 @@
 This package proves the field, digit, restart, memory, permutation, Merkle chain, fold,
 transcript, child verifier and commitment arguments behind the two flat aggregates,
 `Aggregate` (two children) and `Aggregate4` (four), the verifier in the shrink program of each,
-and the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies, and its
-sources import nothing outside this package. Run `lake build` and `lake env lean Audit.lean`
-here.
+the errors of the recursion layers with two tables, and the sum of the error budgets. It uses
+Lean 4.36.0 without Lake dependencies, and its sources import nothing outside this package. Run
+`lake build` and `lake env lean Audit.lean` here.
 
 ## Start here: what a human has to read
 
@@ -22,7 +22,7 @@ right thing. They are in these files. The first three have no proofs:
 | [`Audit.lean`](Audit.lean) | What the build may depend on, for each module |
 
 Of the two `SecurityClaims` files only the types of the two theorems matter. The
-claims use definitions of other modules, about 2,800 lines in total, and a claim means
+claims use definitions of other modules, about 3,100 lines in total, and a claim means
 no more than these do. Read them where a claim names them:
 
 | Module | Definitions |
@@ -34,7 +34,10 @@ no more than these do. Read them where a claim names them:
 | `Production` | `ProductionSlice.Satisfies`, `spans`, `Canonical`, `PinsFixedPublic` and `Names`, all in its first section |
 | `Digits` | `equation`, `Satisfied`, `Selects`, `Check`, `Short`, `Work`, `BaseElement`, `Narrow` |
 | `Layout`, `Restart` | `Layout.Valid`, `RestartsValid`, `turn`, `mle`, `markedAtRow`, `markedAtPoint`, `hashEnd`, `batch4`, `capacity`, `MachineSound`, `Machine.serialized` |
-| `Soundness` | `relation`, `aggregateLayerError`, `strong`, `single`, `layers`, `total` |
+| `Soundness` | `relation`, `aggregateLayerError`, `inflation`, `strong`, `single`, `layers`, `total` |
+| `Soundcalc/Jbr` | `invRoot`, `rho`, `factor`, `miss`, `listSize`, `errorLinear`, `errorPowers`, `StrictJbr`, `errorLinearGamma`, `grindingCount`, `grindingProb` |
+| `Soundcalc/Whir` | `WhirConfig` with its functions, `toSoundcalc`, `Valid`, `errorAt`, `events`, `conservativeOod`, `whirUnionAt`, `whirUnion` |
+| `Soundcalc/RvmLayer` | `RvmLayerSpec`, `rvmSpecs`, `rvmPcsError`, `rvmLayerError`, `aggregateLayerFromSpec`, `RvmLayerSpec.Valid`, `transcriptPermutations`, `merklePermutations` |
 | `Batch` | `batch`, `piece` |
 | `Chips` | `port`, the equations of each chip, `equation`, `evaluate`, `cosetFold`, `foldValues`, `Reads`, `gateLane`, `dotLane`, `compressionFolding` |
 | `Poseidon2` | `permute`, `first`, `second`, `third`, `IsTrace` |
@@ -124,11 +127,13 @@ Lean commands.
   `quaternary::leaf` on eight cells and on sixteen base elements, of `quaternary::node`,
   and of `aggregate_public_hash` on two and on four leaves, as bytes. One opening is in a
   tree with two levels. `Tree::verify` accepts it at its index and at no other.
-- `Compiled/Verifier` has four parts.
+- `Compiled/Verifier` has five parts.
   - `Child` is the key of every child: `Layout::SHRINK_N20`, the schedule of
     `Policy::AGG_SHRINK_N20`, and `Key::description`. The test checks for three programs
     that the description does not depend on the program.
   - `Bridge` is the schedule of `Policy::AGG_BRIDGE_N22`, for the proofs of both aggregates.
+  - `SingleBridge` and `Shrink` are the schedules of `Policy::BRIDGE_N22` and
+    `Policy::SHRINK_N20`, for the error budget alone.
   - `Two` and `Four` have `Key::description` of `Aggregate::KEY` and `Aggregate4::KEY`, with the
     same test of their programs.
   - `Sample` is one proof of a small machine with 256 rows, under a test policy, that the
@@ -452,15 +457,17 @@ Lean commands.
 - `Rat`: exact nonnegative rationals with their order. `batch_le` is the union
   bound over `K` children: if `K` equal children fit for every cost in a set, then
   any `K` children with costs in the set fit, in every combination and order.
-  `lt_batch` is the same statement for batches above the limit.
+  `lt_batch` is the same statement for batches above the limit. A difference stops at zero, and
+  `sub_add_cancel` says where it is the true one.
 - `Soundness`: the admission of `soundcalc/soundcalc_wrapper/aggregate.py`. A
   profile is a record of two errors that `soundcalc` computed. That a real child has
   the errors of its profile is not proved.
   - `aggregate2_layer_exact` and `aggregate4_layer_exact`: the zerocheck, LogUp
-    and work terms, added to the imported commitment error, equal `aggregate_layer`
-    of `soundcalc` exactly. The terms use the layouts in `Compiled/Machines`, the
-    imported bits of work, and the constraint count, degree and tuple counts, which
-    are literals. Both layers have at least 131 bits and fit the machine.
+    and work terms, added to the commitment error of `Compiled/Budget`, equal `aggregate_layer`
+    of `soundcalc` exactly. `aggBridgePcs_derived` below proves this commitment error. The
+    terms use the layouts in `Compiled/Machines`, the exported bits of work, and the
+    constraint count, degree and tuple counts, which are literals. Both
+    layers have at least 131 bits and fit the machine.
   - `aggregate2_all_pairs_admitted` and `aggregate4_all_quads_admitted`: for all
     225 ordered pairs of the 15 exported profiles and all 83,521 ordered batches of
     four of the 17, every wrapper layer below L1 has at least 131 bits, and twice the
@@ -478,6 +485,39 @@ Lean commands.
   - `leanpcs_end_to_end_refused_k4` and `leanpcs_client_refused_k4`: four leanPCS
     children with their clients do not fit, whatever their first proofs are. One of
     them does not fit next to three of the worst admitted children.
+
+- `Soundcalc`: the formulas of `whir_jbr.py`, `profiles.py`, `rvm.py` and `aggregate.py` in
+  `soundcalc/soundcalc_wrapper`, for every layer of the recursion machine with two tables.
+  - `Jbr`: the bounds of `ExplicitBounds` with any number `r` in place of `1 / √ρ`, for the rate
+    `ρ = 2^(-b)`. `invRoot b` is at least the root (`invRoot_sq_ge`). It is exact for an even `b`,
+    and the least fraction over `2^96` above the root for an odd one (`invRoot_tight`,
+    `invRoot_least`). All bounds grow with `r` (`errorLinear_mono` and others), so `invRoot` never
+    gives a smaller one than the root. They are at least the formula of the paper, with equality
+    for an exact root (`errorLinearGamma_le`, `errorLinearGamma_exact`). `StrictJbr` is the
+    condition `(1 - ρ) / 2 < γ` (`strictJbr_iff`). It implies that `γ` is positive, and
+    `γ < 1 - √ρ` holds for every `m > 0` (`StrictJbr.miss_lt_one`, `rho_lt_miss_sq`). Both are
+    statements about `1 - γ`, without a root.
+  - `grinding_count` and `grinding_prob_eq`: of all `P` base elements, exactly
+    `(P - 1) / 2^w + 1` are divisible by `2^w`. For `w ≤ 32` their share is `2^(-w)` times
+    `1 + (2^w - 1) / P`, the factor by which work inflates an error.
+  - `Whir`: the union bound of an opening under any `WhirConfig`, and `Valid`, the conditions that
+    `WHIR.__init__` and `profiles.analyze` check. Every round with queries is in the strict
+    regime, also the last. `whirUnionAt_mono` and `whirUnionAt_le_whirUnion` lift the outward
+    rounding to the union. `conservative_ge` says that the terms of `conservative_oods` are at
+    least those that they replace, for an exact list size.
+  - `RvmLayer`: the errors of `AGG_BRIDGE_N22`, `AGG_SHRINK_N20`, `BRIDGE_N22` and `SHRINK_N20`
+    from the schedules in `Compiled/Verifier`. They equal the fractions in `Compiled/Budget`
+    exactly (`aggBridgeN22_derived` and others), and so do the commitment part of the bridge and
+    both aggregate layers. `all_rvm_schedules_valid` has the conditions of `analyze_rvm_layer`.
+    By `rvm_roots_exact` no root in these errors is rounded. `agg_johnson_m_optimal` compares the
+    multiplicities of both schedules of an aggregate with all others up to 32.
+    `aggregate_permutations_exact` computes the cost of a child verifier and finds it in the
+    machines of both aggregates.
+  - `Tampered`: what these checks refuse. `strict_radius_required` has a schedule with
+    `γ = (1 - ρ) / 2`, which is refused, and the next multiplicity, which is accepted.
+    `invalid_schedules_refused` breaks six other conditions, one at a time. By
+    `weaker_work_refused`, two bits less work in every round of the bridges or of the children put
+    two children with the worst profile above the limit, for every multiplicity up to 32.
 
 In `Commitment`, `Production` and `Aggregate` the compression is an arbitrary function from
 eight cells to four lanes. It has collisions, so no theorem assumes that it is injective.
@@ -567,12 +607,18 @@ For an accepted trace it is `quaternaryLeaf8`.
   no witness of `Verifier.Accepts`, and no theorem says that one exists.
 - **What an accepted child proof means.** No theorem derives a trace of the child from
   `Checks false` or `Accepts`. That is the soundness of the zerocheck and of WHIR.
-- **Errors of the other layers.** `Compiled/Budget` has inputs. That the WHIR
-  analysis of each schedule, the frozen tail, the first proofs and the clients have
-  these errors is computed by `soundcalc` and not proved here. The commitment part
-  of the aggregate layer is such an input too. The constraint count, degree and
-  LogUp terms of the relation are constants, which `soundcalc` compares with the
-  measurements of the Rust tests.
+- **Errors of the other layers.** `Soundcalc` proves seven fractions of `Compiled/Budget`: those
+  of both bridges, of the child, of the shrink proof in the frozen tail, of the commitment of an
+  aggregate and of both aggregate layers. The others are inputs, which `soundcalc` computes: the
+  errors of all first proofs and clients, and of the fixed n19 circuit and the n17 verifier.
+- **The theorems behind the formulas.** `Soundcalc` evaluates the bounds of BCHKS25 (Theorem 4.2)
+  and WHIR (Theorem 5.2), and proves that they are rounded outward and used in their range. The
+  theorems themselves are assumed, and so are the bounds for the zerocheck, LogUp and the last
+  equation. The formulas are written by hand after the Python code. They give the same fractions
+  for the four schedules, and no test compares them for others. The multiplicities are literals.
+  The degree, the number of constraints and the lookup terms are those of the models
+  (`rvm_sizes_agree`). The tuple degree and the public terms are constants, which `soundcalc`
+  compares with the measurements of the Rust tests.
 - **Reduction.** `Soundness` adds errors. That a false aggregate implies one of
   the summed events is assumed, as is the scope of each profile. A client error of
   zero means that the profile covers the wrapper alone.
@@ -593,8 +639,8 @@ elaborated environment, so it also checks cached builds. It rejects
   `Reflect/Queries` calls `Classical.choose` to take one opening for each query, and
   `ProductionChildren` calls it to take one proof for each child.
   `Commitment`, `Circuit`, `Pack`, `FullProgram`, `Drift`, `Rat`, `Schedule`, `Soundness`,
-  `Compiled`, `Spec`, `SecurityClaimsConstructive`, `ProductionChecks2`, `ProductionChecks4`,
-  `ProductionChecksShrink2`, `ProductionChecksShrink4`, `Reflect/Table`, `Reflect/Evidence`,
+  `Soundcalc`, `Compiled`, `Spec`, `SecurityClaimsConstructive`, `ProductionChecks2`,
+  `ProductionChecks4`, `ProductionChecksShrink2`, `ProductionChecksShrink4`, `Reflect/Table`, `Reflect/Evidence`,
   `Reflect/Equality` and `Reflect/Tampered` are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and

@@ -19,6 +19,16 @@ def schedule : WhirSchedule := ⟨22, 4, [4, 4, 4, 4], [2, 2, 2, 1], [60, 40, 30
   [24, 22, 22, 22], [1, 1, 1], 2⟩
 end Bridge
 
+/-! `Policy::BRIDGE_N22` and `Policy::SHRINK_N20`, with the work of a single chain. -/
+namespace SingleBridge
+def schedule : WhirSchedule := ⟨22, 4, [4, 4, 4, 4], [2, 2, 2, 1], [60, 40, 30, 24],
+  [18, 18, 18, 18], [1, 1, 1], 2⟩
+end SingleBridge
+namespace Shrink
+def schedule : WhirSchedule := ⟨20, 8, [4, 4, 4], [2, 2, 1], [30, 24, 21],
+  [20, 18, 16], [1, 1], 2⟩
+end Shrink
+
 /-! The keys of both aggregates, without their programs. -/
 namespace Two
 def description : List Nat := [

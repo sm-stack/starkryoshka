@@ -11,6 +11,7 @@ import Rvm.Reflect.Feasibility
 import Rvm.Reflect.Queries
 import Rvm.Reflect.Tampered
 import Rvm.SecurityClaims
+import Rvm.Soundcalc.Tampered
 import Rvm.Soundness
 import Rvm.Trace
 import Rvm.Transcript
@@ -227,13 +228,24 @@ import Rvm.Verifier
 #print axioms Rvm.Q.add_le_add
 #print axioms Rvm.Q.add_congr
 #print axioms Rvm.Q.mul_comm
+#print axioms Rvm.Q.mul_assoc
 #print axioms Rvm.Q.mul_le_mul_right
 #print axioms Rvm.Q.mul_le_mul_left
 #print axioms Rvm.Q.mul_congr_left
+#print axioms Rvm.Q.mul_le_mul
+#print axioms Rvm.Q.mul_congr
 #print axioms Rvm.Q.pow_le_pow
+#print axioms Rvm.Q.le_of_sq_le
+#print axioms Rvm.Q.sub_le_sub_right
+#print axioms Rvm.Q.sub_le_sub_left
+#print axioms Rvm.Q.sub_add_cancel
+#print axioms Rvm.Q.sub_mul
+#print axioms Rvm.Q.sub_congr
+#print axioms Rvm.Q.over_le_over
 #print axioms Rvm.Q.sum_append
 #print axioms Rvm.Q.sum_perm
 #print axioms Rvm.Q.sum_flatMap
+#print axioms Rvm.Q.sum_map_le
 #print axioms Rvm.Q.sum_le_mul
 #print axioms Rvm.Q.mul_le_sum
 #print axioms Rvm.Q.batch_le
@@ -259,6 +271,57 @@ import Rvm.Verifier
 #print axioms Rvm.Soundness.weak_first_proofs_refused_k4
 #print axioms Rvm.Soundness.leanpcs_end_to_end_refused_k4
 #print axioms Rvm.Soundness.leanpcs_client_refused_k4
+
+#print axioms Rvm.Soundcalc.ceilSqrtFrom_spec
+#print axioms Rvm.Soundcalc.invRoot_sq_ge
+#print axioms Rvm.Soundcalc.invRoot_tight
+#print axioms Rvm.Soundcalc.invRoot_least
+#print axioms Rvm.Soundcalc.le_invRoot
+#print axioms Rvm.Soundcalc.miss_mono
+#print axioms Rvm.Soundcalc.listSize_mono
+#print axioms Rvm.Soundcalc.errorLinear_mono
+#print axioms Rvm.Soundcalc.errorPowers_mono
+#print axioms Rvm.Soundcalc.factor_num
+#print axioms Rvm.Soundcalc.strictJbr_iff
+#print axioms Rvm.Soundcalc.StrictJbr.miss_lt_one
+#print axioms Rvm.Soundcalc.StrictJbr.factor_lt
+#print axioms Rvm.Soundcalc.rho_lt_miss_sq
+#print axioms Rvm.Soundcalc.errorLinearGamma_le
+#print axioms Rvm.Soundcalc.errorLinearGamma_exact
+#print axioms Rvm.Soundcalc.two_pow_dvd
+#print axioms Rvm.Soundcalc.grinding_count
+#print axioms Rvm.Soundcalc.grinding_prob_eq
+
+#print axioms Rvm.Soundcalc.WhirConfig.missAll_mono
+#print axioms Rvm.Soundcalc.WhirConfig.errorAt_mono
+#print axioms Rvm.Soundcalc.WhirConfig.whirUnionAt_mono
+#print axioms Rvm.Soundcalc.WhirConfig.whirUnionAt_le_whirUnion
+#print axioms Rvm.Soundcalc.WhirConfig.Valid.radius
+#print axioms Rvm.Soundcalc.WhirConfig.excluded_ge
+#print axioms Rvm.Soundcalc.WhirConfig.conservative_ge
+#print axioms Rvm.Soundcalc.WhirConfig.exactListSizeSq_le
+
+#print axioms Rvm.Soundcalc.aggregateLayerFromSpec_eq
+#print axioms Rvm.Soundcalc.rvm_sizes_agree
+#print axioms Rvm.Soundcalc.rvm_rounds
+#print axioms Rvm.Soundcalc.all_rvm_schedules_valid
+#print axioms Rvm.Soundcalc.rvm_roots_exact
+#print axioms Rvm.Soundcalc.aggBridgeN22_derived
+#print axioms Rvm.Soundcalc.aggShrinkN20_derived
+#print axioms Rvm.Soundcalc.singleBridgeN22_derived
+#print axioms Rvm.Soundcalc.shrinkN20_derived
+#print axioms Rvm.Soundcalc.aggBridgePcs_derived
+#print axioms Rvm.Soundcalc.maxWork_derived
+#print axioms Rvm.Soundcalc.aggregateLayerFromSpec_eqv
+#print axioms Rvm.Soundcalc.aggregateLayer2_derived
+#print axioms Rvm.Soundcalc.aggregateLayer4_derived
+#print axioms Rvm.Soundcalc.agg_johnson_m_optimal
+#print axioms Rvm.Soundcalc.aggregate_permutations_exact
+#print axioms Rvm.Soundcalc.rvm_permutations
+
+#print axioms Rvm.Soundcalc.strict_radius_required
+#print axioms Rvm.Soundcalc.invalid_schedules_refused
+#print axioms Rvm.Soundcalc.weaker_work_refused
 
 #print axioms Rvm.Ef.zero_add
 #print axioms Rvm.Ef.sub_self
