@@ -529,12 +529,12 @@ end
 
 private theorem embeds2 : Embeds Compiled.Commit2.program Compiled.Commit2.ports
     Compiled.Production.Two.slice Compiled.Production.Two.ports Compiled.Production.Two.moves
-    Compiled.Production.Two.sharedDots Compiled.Production.Two.sharedGates 252 272 := by
+    Compiled.Production.Two.sharedDots Compiled.Production.Two.sharedGates 252 288 := by
   constructor <;> decide +kernel
 
 private theorem embeds4 : Embeds Compiled.Commit4.program Compiled.Commit4.ports
     Compiled.Production.Four.slice Compiled.Production.Four.ports Compiled.Production.Four.moves
-    Compiled.Production.Four.sharedDots Compiled.Production.Four.sharedGates 467 272 := by
+    Compiled.Production.Four.sharedDots Compiled.Production.Four.sharedGates 467 288 := by
   constructor <;> decide +kernel
 
 end ProductionSlice

@@ -34,7 +34,7 @@ use crate::{
         fold, p2, sbox as seventh, sel, selectors_at_row, slot, small, subgroup,
     },
     proof::{AUX_OPENINGS, MAIN_OPENINGS, prove, public_words, run, verify},
-    recursion::{ProofReader, complete, outer_statement, shrink, shrink_key},
+    recursion::{Checks, ProofReader, complete, outer_statement, shrink, shrink_key},
     witness::{Trace, auxiliary, faulty_permutation, row, violations},
 };
 
@@ -1443,6 +1443,7 @@ fn missing_work_is_rejected() {
         let description = ok(key.description());
         crate::recursion::verify(
             &mut c,
+            Checks::Legacy,
             key.layout,
             &schedule,
             description,
@@ -1780,6 +1781,7 @@ fn measure_schedules() {
         let mut c = Circuit::new(words);
         crate::recursion::verify(
             &mut c,
+            Checks::Legacy,
             layout,
             &schedule,
             [Fp::ZERO; 4],

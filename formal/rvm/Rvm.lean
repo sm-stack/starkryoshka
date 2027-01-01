@@ -2,6 +2,7 @@ import Rvm.Aggregate
 import Rvm.Chain
 import Rvm.Children
 import Rvm.Drift
+import Rvm.Frobenius
 import Rvm.Production
 import Rvm.SecurityClaims
 import Rvm.Soundness
@@ -367,6 +368,7 @@ import Rvm.Verifier
 #print axioms Rvm.quaternaryLeaf_eight
 #print axioms Rvm.pathIndex_lt
 #print axioms Rvm.pow_mul
+#print axioms Rvm.Ef.ofBase_pow
 #print axioms Rvm.generator_levels
 #print axioms Rvm.path_empty
 #print axioms Rvm.FoldRow.Opens.holds
@@ -401,6 +403,10 @@ import Rvm.Verifier
 #print axioms Rvm.Trace.Accepted.tape_outputs
 #print axioms Rvm.Trace.Accepted.transcript_tape
 
+#print axioms Rvm.pow2_eq
+#print axioms Rvm.frobenius_isBase
+#print axioms Rvm.BaseCheck.holds_iff
+
 #print axioms Rvm.tape_runs_sponge
 #print axioms Rvm.horner_matches_native
 #print axioms Rvm.aux_value_matches_native
@@ -417,7 +423,10 @@ import Rvm.Verifier
 #print axioms Rvm.Verifier.Checks.openings_consistent
 #print axioms Rvm.script_blocks
 #print axioms Rvm.zerocheck_equation_iff
-#print axioms Rvm.Verifier.Checks.accepts
+#print axioms Rvm.Verifier.Checks.strict
+#print axioms Rvm.outside_rows_iff
+#print axioms Rvm.check_rows_iff_regular
+#print axioms Rvm.legacy_recursive_verifier_sound
 #print axioms Rvm.recursive_verifier_sound
 
 #print axioms Rvm.outer_statement_is_leaf
@@ -425,7 +434,9 @@ import Rvm.Verifier
 #print axioms Rvm.child_key_fits
 #print axioms Rvm.aggregate_keys_fit
 #print axioms Rvm.child_schedule_rounds
+#print axioms Rvm.ood_exponents
 #print axioms Rvm.child_ports_are_transcript_cells
 #print axioms Rvm.accepted_aggregate2_verifies_children
 #print axioms Rvm.accepted_aggregate4_verifies_children
+#print axioms Rvm.legacy_shrink_wrapper_sound
 #print axioms Rvm.shrink_wrapper_sound

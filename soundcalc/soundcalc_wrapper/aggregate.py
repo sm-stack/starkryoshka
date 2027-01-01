@@ -60,8 +60,8 @@ class Air:
     `aggregate_relation_size` in core/rvm/src/aggregate/tests.rs."""
 
     row_log: int = 16
-    rows: int = 16_418
-    cells: int = 12_480
+    rows: int = 16_630
+    cells: int = 12_672
     transcript: int = 403
     chain: int = 2_874
     restart: int = 201
@@ -81,8 +81,8 @@ class Air4:
     `aggregate4_relation_size` in core/rvm/src/aggregate/tests/four.rs."""
 
     row_log: int = 16
-    rows: int = 32_751
-    cells: int = 24_672
+    rows: int = 33_160
+    cells: int = 25_056
     transcript: int = 805
     chain: int = 5_748
     restarts: tuple[int, ...] = (201, 402, 603)

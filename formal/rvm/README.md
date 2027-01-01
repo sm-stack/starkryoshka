@@ -41,9 +41,10 @@ no more than these do. Read them where a claim names them:
 | `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
 | `Transcript` | `transcriptInput`, `challenge` |
+| `Frobenius` | `pow2`, `BaseCheck` |
 | `Schedule` | `WhirSchedule` with its functions, `WellFormed` |
-| `Verifier` | `Sponge`, `Step`, `Sponge.Runs`, `Tape`, `VerifierProof`, `Opening`, `Run`, and the namespaces `Verifier` (up to `Checks`, `Regular` and `Accepts`) and `RecursiveVerifier` (up to `Rows` and `Satisfies`) |
-| `Children` | `Statement.digest`, `Statement.words`, `outerStatement`, `stepCells`, `childCell`, `ChildVerifier`, `VerifiesChildren`, `ShrinkWrapper` |
+| `Verifier` | `Sponge`, `Step`, `Sponge.Runs`, `Tape`, `VerifierProof`, `Opening`, `Run`, and the namespaces `Verifier` (up to `Checks`, `Regular` and `Accepts`) and `RecursiveVerifier` (up to `Rows`, `Satisfies` and `CheckRows`) |
+| `Children` | `Statement.digest`, `Statement.words`, `outerStatement`, `stepCells`, `childCell`, `ChildVerifier`, `VerifiesChildren`, `ShrinkWrapper`, `ShrinkChecks` |
 
 `lake build` checks everything else. `Audit.lean` rejects a hand-written proof in
 `Rvm/Spec`, an import list there that differs from its policy, and any use of
@@ -281,6 +282,11 @@ both Lean commands.
   overwrite sponge over the cells of the first tape, which starts again at each restart,
   and that the second tape has its challenges. By `transcriptInput_segment` the part from
   one restart to the next depends on nothing before it.
+- `Frobenius`: `frobenius_isBase` says that `x^(2^64) = x^(2^32)` holds exactly for base
+  elements. This is `Circuit::base_power`. For `x ≠ 0` the equation is `x^P = x`, and a
+  polynomial of degree `P` has at most `P` roots. The exponents stay variables in the proof.
+  `BaseCheck.holds_iff` says the same for both ways in which a program constrains a cell, by
+  digit rows and by squarings.
 - `Schedule`: the rounds, domains, tree heights and query counts of a WHIR opening, and
   what makes a schedule one that the recursive verifier can run.
 - `Verifier`: the native verifier of a machine proof (`Verifier.Accepts`), the rows of the
@@ -296,13 +302,20 @@ both Lean commands.
     native equation holds.
   - `whir_matches_native`: the rows of `whir` imply the work, the authentic leaves and folds of
     all queries, and the last equation.
-  - `recursive_verifier_sound`: `Satisfies` implies `Verifier.Checks false` for the same
-    statement. With `Verifier.Regular` it implies `Verifier.Accepts`. See below for the
-    two checks in `Regular`. It holds for a machine with any restarts that fit its layout.
+  - `check_rows_iff_regular`: the rows `CheckRows`, which only a program for a proof with a
+    policy `AGG_*` has, hold exactly if the proof is `Verifier.Regular`. They constrain every
+    cell that Rust decodes as a base element, and every point out of the domain
+    (`outside_rows_iff`).
+  - `recursive_verifier_sound`: `Satisfies` and `CheckRows` imply `Verifier.Checks true` for the
+    same statement, and so `Verifier.Accepts`. There is no hypothesis about the proof. It holds
+    for a machine with any restarts that fit its layout.
+  - `legacy_recursive_verifier_sound`: without `CheckRows`, `Satisfies` implies
+    `Verifier.Checks false`, and `Verifier.Accepts` only for a `Regular` proof. This is about
+    the programs for all other proofs, such as the fixed core.
   - `openings_consistent`: in `Verifier.Accepts` each query has its own path, and Rust hashes
     one shared tree. Any two openings of a tree agree wherever their paths meet, or they
     give a collision of the Merkle leaf or node hash, which the theorem names. So the native
-    Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision of
+    Rust verifier accepts such a proof, unless two of its openings yield a collision of
     the Merkle leaf or node hash. The step from one tree to acceptance is read off the Rust
     code and not proved.
 - `Children`: these verifiers inside of an aggregate and of a shrink proof.
@@ -315,16 +328,21 @@ both Lean commands.
   - `accepted_aggregate2_verifies_children` and `accepted_aggregate4_verifies_children`: take
     an accepted trace with the program digest of a key, which absorbs the chunks of the
     commitment and satisfies `ChildVerifier` for every child. Then every child is eligible
-    and has a proof that passes `Checks false` for its statement, and `Accepts` if it is
-    `Regular`. The public words are the commitment to exactly these statements. That the
+    and has a proof that passes `Checks true` for its statement, so `Accepts` holds. The
+    public words are the commitment to exactly these statements. That the
     challenges are those of a sponge follows from the trace.
-  - `shrink_wrapper_sound`: the program that proves one verification again, for an inner
-    machine without restarts and for both aggregates with theirs. It assumes that an
-    assignment satisfies `RecursiveVerifier.Satisfies` and `ShrinkWrapper`, and does not
-    derive these from an accepted trace. Then the outer statement keeps the identifier and
-    the hash of the public values. Its key is `quaternaryLeaf8` of the inner program and key.
-    Every inner statement with this outer statement passes the checks, or gives a collision
-    of `quaternaryLeaf8`.
+  - `shrink_wrapper_sound`: the program that proves one verification of an `AGG_*` proof
+    again, for an inner machine without restarts and for both aggregates with theirs. It
+    assumes that an assignment satisfies `RecursiveVerifier.Satisfies`, `ShrinkWrapper` and
+    `ShrinkChecks`, and does not derive these from an accepted trace. Then the cells of the
+    wrapper are an inner statement of base elements. The outer statement is that of
+    `outer_statement` for it, and its proof passes `Checks true`. If another inner statement
+    has the same outer one, the eight cells of both are a collision of `quaternaryLeaf8`.
+  - `legacy_shrink_wrapper_sound`: the same program for all other proofs. Its cells need not be
+    base elements. Every inner statement with the outer statement passes `Checks false`, or its
+    eight cells and those of the wrapper are a collision.
+  - `ood_exponents`: the exponents of the filter for every point out of the domain, in a child
+    and in a proof of an aggregate.
 - `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample, and
   parts of `Verifier` the values of the proof in `Compiled/Verifier`.
   This is a regression check. A change on one side only fails the build if it
@@ -394,7 +412,9 @@ For an accepted trace it is `quaternaryLeaf8`.
   collide. The collision resistance of the sponge connects the digest to `Trace.Absorbs`,
   and it is assumed. Lean does not recompute the digest of a key.
 - **Collision resistance.** That collisions of `quaternaryLeaf8`, of the tree over
-  `quaternaryNode` and of the program hash are hard to find is assumed.
+  `quaternaryNode` and of the program hash are hard to find is assumed. The key of a child is
+  such a digest. `shrink_wrapper_sound` gives one inner statement for it, and only this
+  assumption excludes others.
 - **Challenges.** The theorems need constraints that vanish at many values of `alpha`
   and `gamma`. A verifier draws one of each and checks it through a zerocheck and a
   commitment. The probability that this misleads it is a summand of `Soundness`. That
@@ -404,20 +424,28 @@ For an accepted trace it is `quaternaryLeaf8`.
 - **The chunks of the child verifiers.** `ChildVerifier` is a hypothesis: the memory of the
   trace satisfies the rows of `verify` and `whir` for each child. The theorems about `Trace`
   say what each row means, for the chunks that the trace absorbs. That the programs of
-  `Aggregate::KEY` and `Aggregate4::KEY` have these rows is not proved. They have 2,870 and
-  5,741 program rows, of which `Compiled/Production` exports 273 and 547: those of the
+  `Aggregate::KEY` and `Aggregate4::KEY` have these rows is not proved. They have 2,968 and
+  5,932 program rows, of which `Compiled/Production` exports 273 and 547: those of the
   commitment and the second row of every fold. The same holds for the program of a shrink
-  proof and `ShrinkWrapper`.
-- **Two checks that a recursive verifier does not make.** The native verifier draws a point
-  out of the domain again until it is outside of the folded-polynomial subgroup and the
-  shifted evaluation coset. The recursive one takes the first draw. The native one also
-  decodes the last lane of each root, the first values of the tables and the nonces as base
-  elements, and the recursive one leaves these cells free. So an aggregate gives
-  `Checks false`, and `Accepts` only for a `Regular` proof. That the opening is sound without
-  these two checks is not proved. The proof of the sample is `Regular`.
+  proof, `ShrinkWrapper` and `ShrinkChecks`. The rows `CheckRows` are part of this hypothesis.
+  The Rust tests in `core/rvm/src/aggregate/tests/checks.rs` find them in the compiled
+  programs, and check that a proof with another limb in one of the cells is refused.
+- **Two checks that a legacy program does not make.** The native verifier draws a point out of
+  the domain again until it is outside of the folded-polynomial subgroup and the shifted
+  evaluation coset. It also decodes the last lane of each root, the first values of the tables
+  and the nonces as base elements. A program for a proof without a policy `AGG_*` takes the first
+  draw and leaves these cells free. These are the shrink programs in the chain of a single proof
+  and the fixed n19 core, which the L1 verifier pins. The core also verifies the last shrink
+  proof of an aggregate. They give `Checks false`, and `Accepts` only for a `Regular` proof. That
+  the opening is sound without these two checks is not proved. The bridge over a first proof
+  lacks the two checks as well, and no theorem is about it. The proof of the sample is
+  `Regular`.
 - **The converse.** An accepted proof need not satisfy the rows. A digit row refuses the lane
-  `-1`, which the native verifier takes as work. Completeness of the recursive verifier is
-  not proved. The Rust tests run it on real proofs.
+  `-1`, which the native verifier takes as work. And if the filter refuses the first point out
+  of the domain, the native verifier draws again, but `CheckRows` has no witness. Over all proofs
+  that such programs verify in an aggregate of four, this has a probability of at most
+  `2^-163.26` ([security analysis](../../docs/security.md#flat-aggregation)). Completeness of the
+  recursive verifier is not proved. The Rust tests run it on real proofs.
 - **The model of the native verifier.** `Verifier.Accepts` is about a decoded proof with
   expanded paths, one for each query. Rust removes duplicate indices (`Queries::sample`) and
   hashes one shared tree (`quaternary::Tree::authenticate`), so its acceptance follows only
@@ -451,7 +479,7 @@ elaborated environment, so it also checks cached builds. It rejects
 - any axiom besides `propext` and `Quot.sound`, for every constant with its private
   helpers. `Classical.choice` is also allowed in `Field`, `Digits`, `Layout`, `Restart`,
   `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`, `Chain`, `Trace`,
-  `Transcript`, `Verifier`, `Children` and `SecurityClaims`, because the certificates of
+  `Transcript`, `Frobenius`, `Verifier`, `Children` and `SecurityClaims`, because the certificates of
   core's `grobner` depend on it. `Memory` also calls `Classical.byContradiction` itself,
   to find the supplier of a tuple and to read a selector. `Commitment`, `Circuit`,
   `Pack`, `Drift`, `Rat`, `Schedule`, `Soundness`, `Compiled`, `Spec` and

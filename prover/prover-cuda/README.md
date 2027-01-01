@@ -404,7 +404,7 @@ measurement.
 | leanVM bridge n22 | — | 80 | 37,927 |
 | leanPCS Rate16 bridge n22 | — | 80 | 37,927 |
 | leanPCS Rate4 bridge n22 | — | 80 | 40,241 |
-| Aggregate n22 | — | 80 | 42,641 |
+| Aggregate n22 | — | 80 | 39,069 |
 | n20 | 52,161 | 80 | 34,873 |
 | n19 | 51,415 | 48 | 51,415 |
 | n17 | 23,923 | 48 | 23,923 |

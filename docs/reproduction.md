@@ -84,7 +84,7 @@ the prefix `aggregate4`. `aggregate4_chain_verifies` compiles its keys and repla
 its proofs. The ignored `generate_aggregate4_chain` test proves everything from
 the pinned gkr-keccak client and the pinned leanVM first proof, and compares or
 writes the fixtures in the same way. The first proof under `AGG4_N25` is not a
-fixture. `vmless/aggregate4.bin` has 38,592 bytes and passes the unchanged L1
+fixture. `vmless/aggregate4.bin` has 39,008 bytes and passes the unchanged L1
 verifier.
 
 ```sh
@@ -124,9 +124,8 @@ on the CPU in release, in about 1 GB of memory, and
 
 The replay uses the pinned runtimes. [osaka.json](../core/l1-verifier/fixtures/osaka.json)
 records it for the seven single chains. **The aggregate row is not in that file.** It
-comes from a separate Anvil replay with the same runtimes and the measuring code
-of [track_osaka.py](../scripts/track_osaka.py). `testGas` below gives the same
-execution gas in Foundry.
+is the result of `testGas` below in Foundry, less 12 gas for the index. For an
+earlier proof of this route, an Anvil replay and `testGas` agreed in this way.
 
 Each completed row measures a separate `verifyFor` transaction after registration
 on one fresh Anvil Osaka deployment. Receipts include the base transaction
@@ -141,7 +140,7 @@ and calldata. Deployment and registration are excluded.
 | GKR-Keccak (1/16) | 3 | 4 | 39,264 | 39,460 | 3,925,791 | 4,574,755 |
 | ZisK | 0 | 0 | 39,072 | 39,268 | 3,933,046 | 4,578,734 |
 | SP1 v2 | 1 | 0 | 38,976 | 39,172 | 3,929,143 | 4,573,487 |
-| Aggregate | 4 | 0 | 39,168 | 39,364 | 3,931,173 | 4,578,601 |
+| Aggregate | 4 | 0 | 39,040 | 39,236 | 3,931,167 | 4,576,007 |
 
 Production and Counter are generic machine fixtures. Dedicated routes
 start with a real aggregate, membership proof, Poseidon2 leaf or shrink proof. Indices
@@ -163,17 +162,17 @@ transaction. There the aggregate chain has index 1, which adds 12 gas.
 | Call for two leaves | Execution gas | Receipt gas |
 |---|---:|---:|
 | `AggregatePublic.batchHash` | 245,404 | |
-| `registry.verifyFor` | 3,931,173 | 4,578,613 |
-| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,196,879 | 4,845,671 |
+| `registry.verifyFor` | 3,931,167 | 4,576,019 |
+| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,196,827 | 4,843,031 |
 
 | Call for four leaves | Execution gas | Receipt gas |
 |---|---:|---:|
-| `AggregatePublic.batchHash` | 490,485 | |
-| `registry.verifyFor` | 3,940,526 | 4,578,378 |
-| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,452,963 | 5,094,495 |
+| `AggregatePublic.batchHash` | 490,499 | |
+| `registry.verifyFor` | 3,933,251 | 4,577,795 |
+| `_verifyAggregate`: allowlist, `batchHash` and `verifyFor` | 4,445,844 | 5,094,068 |
 
-The last row of each table is 2,422,835 gas per leaf for two leaves and
-1,273,623 for four. These batches have two different leaf keys. Every further key
+The last row of each table is 2,421,515 gas per leaf for two leaves and
+1,273,517 for four. These batches have two different leaf keys. Every further key
 adds one cold storage read to the allowlist check.
 
 ## Quick start

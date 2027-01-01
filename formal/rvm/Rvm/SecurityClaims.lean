@@ -94,9 +94,14 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
     have ⟨before, last, _⟩ := whir_claims_match_native l s π run
     ⟨before, last, fun _ _ _ _ _ => whir_matches_native⟩
   openings_form_one_tree_or_collide _ _ _ _ _ _ _ _ _ := Verifier.Checks.openings_consistent
-  recursive_verifier_sound _ _ _ _ _ _ _ _ _ _ := recursive_verifier_sound
+  aggregation_rows_enforce_regular :=
+    ⟨frobenius_isBase, fun _ _ _ le => outside_rows_iff le, fun check _ _ _ =>
+      check_rows_iff_regular check⟩
+  recursive_verifier_sound _ _ _ _ _ _ _ _ _ _ _ := recursive_verifier_sound
+  legacy_recursive_verifier_sound _ _ _ _ _ _ _ _ _ _ := legacy_recursive_verifier_sound
   shrink_wrapper_sound :=
     ⟨outer_statement_is_leaf, fun _ _ _ _ _ _ _ _ _ _ => shrink_wrapper_sound⟩
+  legacy_shrink_wrapper_sound _ _ _ _ _ _ _ _ _ _ := legacy_shrink_wrapper_sound
   accepted_aggregate_verifies_children _ _ _ _ _ :=
     ⟨accepted_aggregate2_verifies_children, accepted_aggregate4_verifies_children⟩
 

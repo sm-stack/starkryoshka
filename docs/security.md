@@ -141,6 +141,38 @@ The program `P_i` is a witness. The circuit does not decide whether it is
 approved. Consumers must recompute each leaf from a chain key on their allowlist for
 aggregate leaves, because anyone can aggregate a proof of an unknown program.
 
+**Checks of the recursive verifiers.** A program that verifies a proof under an
+`AGG_*` policy makes every check of the native verifier. The mode is
+`recursion::Checks`. It follows from the policy of the key that the program is
+compiled for, so a prover cannot choose it. Two checks were missing in the first
+release of the recursion:
+
+- *Base elements.* The native verifier decodes the last lane of each root, the
+  first value of both tables and each nonce as base elements. The circuit
+  constrains these cells. An aggregate uses three digit rows for each
+  (`Checks::Digits`). A shrink program for an n22 proof has no digit rows left. It
+  squares the cell 64 times and compares `x^(2^32)` with `x^(2^64)`
+  (`Checks::Powers`). For `p = 2^64 - 2^32 + 1` they are equal exactly in the base
+  field. Shrink also constrains the inner program digest and key before it
+  compresses them, as `leaf` does in an aggregate.
+- *Points out of the domain.* The native verifier draws a point `x` again if
+  `x^(2^d) = 1` or `x^(2^D) = 7^(2^D)`. Here `d` is the number of variables left
+  and `2^D` the size of the next domain. The circuit asks for the inverse of both
+  differences.
+
+*Completeness.* The transcript of the circuit has no second draw. A proof whose
+first point is refused is valid for the native verifier, and no witness exists for
+the circuit. The prover then has to make another proof of the same statement. The two
+sets have at most `2^D + 2^d` elements of `p^3`. The union over all proofs that
+such programs verify in one aggregate of four (the four bridges, the four children
+and the aggregate) has a probability of at most `2^-163.26`. For two children it is
+at most `2^-164.19`. A digit row also refuses the lane `-1` as work, as before.
+
+*Legacy programs.* All other programs keep both gaps: the chains of a single
+proof, the bridges over a first proof, and the fixed n19 core, whose key the L1
+verifier pins. The core also verifies the shrink n20 above an aggregate. For these
+the error analysis has to cover an opening without the two checks.
+
 The following obligations are specific to aggregation.
 
 - **Extraction.** The bound adds the interactive errors of ten proofs. To
@@ -179,10 +211,13 @@ The following obligations are specific to aggregation.
     its leaves, at one index, and folds their combination over the coset of the point;
   - that the transcript permutations are an overwrite sponge over the first tape with the
     given restarts;
-  - that the formulas of the recursive verifier equal those of the native one, and that its
-    rows imply the native checks of the transcript, the zerocheck, the work, all Merkle
-    paths, all folds and the last equation of WHIR (`recursive_verifier_sound`), except for
-    the two named below;
+  - that the formulas of the recursive verifier equal those of the native one, and that the
+    rows of a program for an `AGG_*` proof imply all native checks: the transcript with the
+    filter of its points, the base elements, the zerocheck, the work, all Merkle paths, all
+    folds and the last equation of WHIR (`recursive_verifier_sound`). For legacy programs it
+    is the same without the two checks above (`legacy_recursive_verifier_sound`);
+  - that the comparison of `x^(2^32)` with `x^(2^64)` accepts exactly the base field
+    (`frobenius_isBase`);
   - soundness and completeness of the `leaf` and `commit` rows inside the programs of
     both keys (`aggregate_k2_k4_commit_sound_complete_and_separated`), read from the
     packed program chunks that a Rust test exports.
@@ -200,30 +235,30 @@ The following obligations are specific to aggregation.
   the collision resistance of the sponge.
 
   If such a trace also satisfies the rows of the recursive verifier for each child
-  (`ChildVerifier`), then each committed statement has a proof that passes the checks of the
+  (`ChildVerifier`), then each committed statement has a proof that passes all checks of the
   native verifier under the key of the children (`accepted_aggregate_verifies_children`).
-  Two checks of the native verifier are missing in the circuit, so they are missing here.
-  The circuit takes the first point out of the domain, where the native verifier draws again
-  if the point is in the folded-polynomial subgroup or the shifted evaluation coset. And it
-  does not constrain the last lane of each root, the first values of the tables and the
-  nonces to base elements. A proof is `Regular` if it passes these two as well. The error
-  analysis has to cover an opening without them.
+  This has no further hypothesis about the proof.
 
   In the model of the native verifier each query has its own path. Rust removes duplicate
-  indices and hashes one shared tree. The native Rust verifier accepts a `Regular` proof,
-  unless two of its openings yield a collision of the Merkle leaf or node hash. Lean proves
+  indices and hashes one shared tree. The native Rust verifier accepts a proof that passes the
+  checks of the model, unless two of its openings yield a collision of the Merkle leaf or node
+  hash. Lean proves
   that without such a collision all openings of a tree agree
   (`openings_form_one_tree_or_collide`), and the rest is read off the Rust code.
 
-  `shrink_wrapper_sound` is about the program that proves one verification again, for the
-  generic machine and for both aggregates with their restarts. It assumes the rows of the
-  recursive verifier (`RecursiveVerifier.Satisfies`) and of the compression (`ShrinkWrapper`),
-  and does not derive them from an accepted trace. Then every inner statement with the outer
-  public words passes the same checks, or gives a collision of `quaternaryLeaf8`.
+  `shrink_wrapper_sound` is about the program that proves one verification again, for an
+  `AGG_*` proof of the generic machine and of both aggregates with their restarts. It assumes
+  the rows of the recursive verifier (`RecursiveVerifier.Satisfies`), of the compression
+  (`ShrinkWrapper`) and of `Checks::Powers` (`ShrinkChecks`), and does not derive them from an
+  accepted trace. Then the cells of the wrapper are an inner statement in the base field, whose
+  outer statement is the public one, and its proof passes all checks. Another inner statement
+  with the same outer one is a collision of `quaternaryLeaf8`. For a legacy program the cells
+  need not be base elements (`legacy_shrink_wrapper_sound`).
 
-  That the compiled programs have the rows of `ChildVerifier` is a hypothesis and not
-  proved. They have 2,870 program rows for two children and 5,741 for four. Lean has 273 and
-  547 of them, those of the commitment and the second row of every fold.
+  That the compiled programs have the rows of `ChildVerifier`, `ShrinkWrapper` and
+  `ShrinkChecks` is a hypothesis and not proved. The aggregates have 2,968 program rows for two
+  children and 5,932 for four. Lean has 273 and 547 of them, those of the commitment and the
+  second row of every fold.
 
   The models are hand-written, and Lean compares them with Rust at one sample: the whole
   constraint at one row, one permutation, the tree hashes, one path of two levels, the

@@ -11,7 +11,7 @@ use crate::{
     gadgets::{U, U2},
     layout::Layout,
     proof::{lanes, late, public_words},
-    recursion::{self, ProofReader, Statement, complete, shrink_key, verify},
+    recursion::{self, Checks, ProofReader, Statement, complete, shrink_key, verify},
     witness::Trace,
 };
 use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
@@ -125,6 +125,7 @@ impl<M: Air> Machine<M> {
 ///
 /// The verifier absorbs its statement as extension elements. Each packed word
 /// must be in the base field, otherwise one cell could hold several triples.
+/// [`Checks`] leaves the statement to its caller.
 pub(super) fn leaf(c: &mut Circuit, child: &Statement) -> [Var; 3] {
     let mut step = [Var::ZERO; 8];
     step[..4].copy_from_slice(&child.program);
@@ -219,6 +220,7 @@ pub(super) fn circuit<const K: usize>(
         let description = key.description()?;
         let inner = verify(
             c,
+            Checks::Digits,
             layout,
             &schedule,
             description,

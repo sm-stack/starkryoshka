@@ -13,6 +13,7 @@ import Rvm.Memory
 import Rvm.Chain
 import Rvm.Trace
 import Rvm.Transcript
+import Rvm.Frobenius
 import Rvm.Schedule
 import Rvm.Verifier
 import Rvm.Children
@@ -330,6 +331,18 @@ structure ConstructiveClaims : Prop where
     Verifier.Fits machine2.layout machine2.restarts aggregateSchedule ∧
     Verifier.Fits machine4.layout machine4.restarts aggregateSchedule
 
+  /-- The filter of every point `x` out of the domain in both schedules. A pair `(d, D)` stands
+  for the two conditions `x^(2^d) ≠ 1` and `x^(2^D) ≠ 7^(2^D)`: `d` is the number of variables
+  that are left, and `2^D` the size of the next domain. The rows of `Checks::outside` need
+  `d ≤ D`. -/
+  ood_filter_exponents :
+    let exponents := fun s : WhirSchedule => (List.range (s.rounds - 1)).map fun i =>
+      (s.logDegree - WhirSchedule.FOLD_LOG * (i + 1), s.domain (i + 1))
+    exponents childSchedule = [(16, 26), (12, 24)] ∧
+    exponents aggregateSchedule = [(18, 24), (14, 22), (10, 20)] ∧
+    ∀ s ∈ [childSchedule, aggregateSchedule], ∀ i, i + 1 < s.rounds →
+      s.logDegree - WhirSchedule.FOLD_LOG * (i + 1) ≤ s.domain (i + 1)
+
   /-- The cells that the commitment reads as the statement of child `k` are those of the
   first message of verifier `k`: after the four cells of the description, the program digest
   and the nine public words. -/
@@ -356,7 +369,7 @@ structure ConstructiveClaims : Prop where
   - the indices of all seven queries, the path of eight levels and the fold of the first query
     of round one, and the fold of the first query of round zero,
   - the work of both rounds, and the last equation of the opening with all claims,
-  - the two checks that a recursive verifier does not make (`Verifier.Regular`).
+  - the two checks that a legacy recursive verifier does not make (`Verifier.Regular`).
 
   `sampleProof` is a partial projection of that proof. It has the leaves of two queries and
   the path of one. So this is no witness of `Verifier.Accepts`, and no claim says that one
@@ -800,7 +813,7 @@ structure AlgebraicClaims : Prop where
       (∀ (n : Nat) (table point : Nat → Ef),
         RecursiveVerifier.multilinear n table point = mle point n table) ∧
       ∀ (rowLog : Nat) (point : Nat → Ef) (eta : Ef) (coins : Nat → Ef),
-        RecursiveVerifier.functional rowLog point (RecursiveVerifier.squares eta) coins =
+        RecursiveVerifier.functional rowLog point (pow2 eta) coins =
           Verifier.functional rowLog point eta coins) ∧
     (∀ (claim : Ef) (m : Nat → Ef) (r : Ef),
       RecursiveVerifier.sumcheck claim m r = Verifier.sumcheck claim m r) ∧
@@ -874,23 +887,62 @@ structure AlgebraicClaims : Prop where
           (Verifier.queryIndex s run i j) (Verifier.queryIndex s run i j') ∨
         Verifier.Collide Verifier.extensionLeaf (π.opening i j) (π.opening i j') (s.levels i)
 
+  /-- The rows that a program has only for a proof with a policy `AGG_*`, which are the modes
+  `Checks::Digits` and `Checks::Powers` of `recursion.rs`.
+  - `Circuit::base_power`: the 64th squaring of an element is equal to the 32nd exactly for the
+    base elements. This is for every element of the cubic field. The digit rows of
+    `Circuit::base_element` say the same (`digits_and_base_element_sound`).
+  - `Checks::outside`: the witnesses for two inverses exist exactly for the points that the
+    native filter accepts.
+  - All these rows together hold exactly if the proof is `Verifier.Regular`: the cells that
+    Rust decodes as base elements are such, and every point out of the domain passes the
+    filter. The order of the exponents is a fact about the schedule (`ood_filter_exponents`). -/
+  aggregation_rows_enforce_regular :
+    (∀ x : Ef, pow2 x 64 = pow2 x 32 ↔ x.isBase) ∧
+    (∀ (degree domain : Nat) (x : Ef), degree ≤ domain →
+      (RecursiveVerifier.Outside degree domain x ↔ Verifier.outside true degree domain x)) ∧
+    ∀ (check : BaseCheck) (s : WhirSchedule) (π : VerifierProof) (run : Run),
+      (∀ i, i + 1 < s.rounds →
+        s.logDegree - WhirSchedule.FOLD_LOG * (i + 1) ≤ s.domain (i + 1)) →
+      (RecursiveVerifier.CheckRows check s π run ↔ Verifier.Regular s π run)
+
   /-- The recursive verifier for the statement in its cells, in a machine whose transcript is
-  a sponge. Its values pass every check of the native verifier but two (`Verifier.Checks`
-  without `strict`): it takes the first point out of the domain without a filter, and some
-  cells need not be base elements. If they pass these two as well (`Verifier.Regular`), then
-  `Verifier.Accepts` holds for this statement. That is acceptance in the model with one whole
-  path for each query. The native Rust verifier accepts a `Regular` proof, unless two of its
-  openings yield a collision of the Merkle leaf or node hash. Of this sentence Lean proves the
-  part about the openings (`openings_form_one_tree_or_collide`), because the Rust code itself
-  is not modelled.
+  a sponge, with the rows `CheckRows` of a program for a proof with a policy `AGG_*`. The values
+  of any such assignment pass every check of the native verifier, so `Verifier.Accepts` holds
+  for this statement. There is no further hypothesis about the proof. `Accepts` is acceptance
+  in the model with one whole path for each query. The native Rust verifier accepts such a
+  proof, unless two of its openings yield a collision of the Merkle leaf or node hash. Of this
+  sentence Lean proves the part about the openings (`openings_form_one_tree_or_collide`),
+  because the Rust code itself is not modelled.
 
   `restarts` belongs to the machine of the verified proof, and `Verifier.Fits` checks it as
   `Key::description` does. It is empty for the generic machine. Both sides are more general
   than Rust. `s` is any schedule that is `WellFormed`, `description` is any digest, and the
   public words are any field elements. Rust derives the description from the `Key` and
   checks a typed `ZkVmId`. For the children the schedule and the description are those of
-  `Child::key`. -/
+  `Child::key`.
+
+  The converse is not claimed. The native verifier draws again after a point that its filter
+  refuses, and this verifier has no witness for such a proof. -/
   recursive_verifier_sound :
+    ∀ (check : BaseCheck) (l : Layout) (restarts : List Nat) (s : WhirSchedule)
+      (description program : Digest) (words : Nat → Fp) (a : Assignment) (c : VerifierCells)
+      (π : VerifierProof) (run : Run),
+      RecursiveVerifier.Satisfies l restarts s description a c (fun i => Ef.ofBase (program.lane i))
+        (fun i => Ef.ofBase (words i)) π run →
+      RecursiveVerifier.CheckRows check s π run →
+      Verifier.Checks true l restarts s description program words π run ∧
+        Verifier.Accepts l restarts s description program words π
+
+  /-- **Legacy programs only.** A program for a proof without a policy `AGG_*` does not have the
+  rows `CheckRows`. These are the shrink programs in the chain of a single proof, and the fixed
+  core that the L1 verifier pins. The core also verifies the last shrink proof of an aggregate.
+  The bridge over a first proof lacks these rows too, but it is another verifier, and no claim
+  is about it. The values of a legacy program pass every check of the native verifier but two
+  (`Verifier.Checks` without `strict`): it takes the first point out of the domain without a
+  filter, and some cells need not be base elements. Only if they pass these two as well
+  (`Verifier.Regular`) does this claim give `Verifier.Accepts`. -/
+  legacy_recursive_verifier_sound :
     ∀ (l : Layout) (restarts : List Nat) (s : WhirSchedule) (description program : Digest)
       (words : Nat → Fp) (a : Assignment) (c : VerifierCells) (π : VerifierProof) (run : Run),
       RecursiveVerifier.Satisfies l restarts s description a c (fun i => Ef.ofBase (program.lane i))
@@ -898,28 +950,56 @@ structure AlgebraicClaims : Prop where
       Verifier.Checks false l restarts s description program words π run ∧
         (Verifier.Regular s π run → Verifier.Accepts l restarts s description program words π)
 
-  /-- The program that proves one verification again. The leaf of a child in a batch is the
-  outer statement of its proof. In the wrapper the identifier and the hash of the public
-  values are those of the inner statement. For every inner statement with the outer public
-  words, either the inner proof passes the checks for it as above, or the eight cells of the
-  wrapper and those of this statement are a collision of `quaternaryLeaf8`. The wrapper does
-  not constrain the inner program and key to base elements, so nothing here says that such
-  a statement exists.
+  /-- The program that proves one verification again, for a proof with a policy `AGG_*`: the
+  shrink proof of a leaf bridge and that of an aggregate. The leaf of a child in a batch is the
+  outer statement of its proof.
 
-  Two hypotheses are about the shrink program: the assignment satisfies the rows of the
-  recursive verifier on a sponge (`RecursiveVerifier.Satisfies`) and those of the compression
-  (`ShrinkWrapper`). They are assumed here and not derived from an accepted trace of that
-  program. `restarts` belongs to the machine of the inner proof. It is empty for the generic
-  machine. With those of `aggregate_keys_fit` this is about the shrink programs of both
-  aggregates. As above, `Verifier.Accepts` is the model with expanded paths. The native
-  Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision of the
-  Merkle leaf or node hash. -/
+  The cells of such a wrapper always have an inner statement in the base field: a program
+  digest and nine public words. The outer statement is `outerStatement` of it, and the inner
+  proof passes every check of the native verifier for it, as above.
+
+  An outer statement does not determine the inner one by itself, because the outer key is a
+  digest. If another inner statement has the same outer one, then its eight cells and those of
+  the statement in the wrapper are a collision of `quaternaryLeaf8`. That nobody finds one is
+  assumed.
+
+  Three hypotheses are about the shrink program: the assignment satisfies the rows of the
+  recursive verifier on a sponge (`RecursiveVerifier.Satisfies`), those of the compression
+  (`ShrinkWrapper`), and those of the mode `Checks::Powers` (`ShrinkChecks`). They are assumed
+  here and not derived from an accepted trace of that program. `restarts` belongs to the
+  machine of the inner proof. It is empty for the generic machine. With those of
+  `aggregate_keys_fit` this is about the shrink programs of both aggregates. -/
   shrink_wrapper_sound :
     (∀ s : Statement,
       let outer := outerStatement s.digest s.words
       let leaf := s.leaf quaternaryLeaf8
       outer 0 = leaf.zkvm ∧ (∀ i < 4, outer (1 + i) = leaf.key.lane i) ∧
         ∀ i : Fin 4, outer (5 + i) = leaf.hash i) ∧
+    ∀ (l : Layout) (restarts : List Nat) (s : WhirSchedule) (description : Digest)
+      (a : Assignment) (c : VerifierCells) (f : FoldRow) (π : VerifierProof) (run : Run)
+      (outer : Nat → Fp),
+      RecursiveVerifier.Satisfies l restarts s description a c (c.program a) (c.words a) π run →
+      ShrinkWrapper a c f outer → ShrinkChecks s a f π run →
+      ∃ (program : Digest) (words : Nat → Fp),
+        ((∀ i < 4, c.program a i = Ef.ofBase (program.lane i)) ∧
+          ∀ i < 9, c.words a i = Ef.ofBase (words i)) ∧
+        (∀ i < 9, outer i = outerStatement program words i) ∧
+        (Verifier.Checks true l restarts s description program words π run ∧
+          Verifier.Accepts l restarts s description program words π) ∧
+        ∀ (program' : Digest) (words' : Nat → Fp),
+          (∀ i < 9, outer i = outerStatement program' words' i) →
+          (program' = program ∧ ∀ i < 9, words' i = words i) ∨
+          IsCollision quaternaryLeaf8
+            (stepCells program fun k => words (1 + k), stepCells program' fun k => words' (1 + k))
+
+  /-- **Legacy programs only.** The same for a proof without a policy `AGG_*`, such as the last
+  shrink proof below the fixed core. The identifier and the hash of the public values are those
+  of the inner statement. For every inner statement with the outer public words, either the
+  inner proof passes the checks for it as in `legacy_recursive_verifier_sound`, or the eight
+  cells of the wrapper and those of this statement are a collision of `quaternaryLeaf8`. Such a
+  wrapper does not constrain the inner program and key to base elements, so nothing here says
+  that such a statement exists. -/
+  legacy_shrink_wrapper_sound :
     ∀ (l : Layout) (restarts : List Nat) (s : WhirSchedule) (description : Digest)
       (a : Assignment) (c : VerifierCells) (f : FoldRow) (π : VerifierProof) (run : Run)
       (outer : Nat → Fp),
@@ -936,19 +1016,20 @@ structure AlgebraicClaims : Prop where
   /-- An accepted trace of either key that absorbs the chunks of the commitment and satisfies
   the rows of every child verifier. For each child, with its statement `s` in the ports:
   - the identifier of `s` is eligible,
-  - its proof passes the checks of the native verifier for `s`, under the key of the
-    children, which has no restarts, and `Verifier.Accepts` holds if it is `Regular`. The
-    native Rust verifier accepts a `Regular` proof, unless two of its openings yield a
-    collision of the Merkle leaf or node hash.
+  - its proof passes every check of the native verifier for `s`, under the key of the
+    children, which has no restarts. So `Verifier.Accepts` holds. The native Rust verifier
+    accepts such a proof, unless two of its openings yield a collision of the Merkle leaf or
+    node hash.
 
   The nine public words are `4`, `AGGREGATE_VKEY_V1` and `aggregate_public_hash` of the leaves
   of exactly these statements.
 
   `ChildVerifier` is the hypothesis about child `k`: the memory of the trace satisfies the
-  rows of `verify` and `whir` at the transcript of this child, which starts at block zero or
-  at a restart. That the program of the key has these rows is not proved. That the
-  challenges are those of the sponge is no hypothesis. It follows from the trace, and so
-  does that the statement of the verifier is the one that the commitment reads. -/
+  rows of `verify` and `whir` with the mode `Checks::Digits`, at the transcript of this child,
+  which starts at block zero or at a restart. That the program of the key has these rows is not
+  proved. That the challenges are those of the sponge is no hypothesis. It follows from the
+  trace, and so does that the statement of the verifier is the one that the commitment
+  reads. -/
   accepted_aggregate_verifies_children :
     ∀ (T : Trace) (words : Nat → Fp) (c : Nat → VerifierCells) (π : Nat → VerifierProof)
       (run : Nat → Run),
