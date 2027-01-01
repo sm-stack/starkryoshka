@@ -15,10 +15,14 @@ equality row and 3 folds, in 48 chunks. They compute
 - one partial round of Poseidon2 on sixteen cells,
 - eight factors of an equality product.
 
+The folds only fill the layout, as those of `Circuit::pad` do. Each opens leaves of zeros in a
+tree with one level, and has a root and an output of its own.
+
 This is not a program of a production key. It shows that the parts fit together: the kernel
 evaluates the checks (`mini_program_canonical`, `mini_checks`), and their theorems give the
 values of the cells in an accepted trace (`mini_accepted`), without a hypothesis about any
-row. -/
+row. `mini_realizable` has an assignment that satisfies all rows, so the conclusions are not
+about an empty set of assignments. -/
 namespace Rvm.Reflect.Feasibility
 
 open Replay
@@ -101,7 +105,7 @@ end
 /-! ## The program -/
 
 /-- The blocks of the small machine. -/
-def layout : Layout := ⟨8, 16, 1, 8, 1, 2, 3, 1, 3, 1, 26, 2, 15⟩
+def layout : Layout := ⟨8, 16, 1, 8, 1, 2, 3, 1, 3, 1, 26, 2, 17⟩
 
 /-- Its chunks. -/
 def program : FullProgram where
@@ -109,12 +113,12 @@ def program : FullProgram where
   fixed := [(0, 0, 0, 0), (1, 1, 0, 0), (2, 0, 1, 0), (3, 0, 0, 1)]
   publicCells := [4, 5, 6, 7, 8, 9, 10, 11, 12]
   chunks := .node 16 (.page [
-    (949201600717, 0, 0, 0),
-    (281474991456477, 5629576858239197, 59392100555620371, 0),
-    (205, 0, 0, 0),
-    (281474991587549, 94489280733, 880468295703, 0),
-    (205, 0, 0, 0),
-    (281474991587549, 103079215325, 880468295705, 0),
+    (14483671, 0, 0, 0),
+    (9851624199749837, 5629576857583829, 62206893272399891, 0),
+    (231, 0, 0, 0),
+    (9851624201060557, 94489280741, 992137445399, 0),
+    (251, 0, 0, 0),
+    (9851624202371277, 103079215353, 1078036791321, 0),
     (10158235, 281479271743489, 65537, 0),
     (10223772, 281479271743489, 65537, 0),
     (10289309, 0, 0, 0),
@@ -155,7 +159,7 @@ def program : FullProgram where
     (18446744069414584319, 2, 9223372034707292161, 3),
     (4, 9223372034707292160, 18446744069414584318, 18446744069414584317),
     (16140901060737761281, 17293822565076172801, 17870283317245378561, 2305843008676823040),
-    (1152921504338411520, 576460752169205760, 18446744065119617026, 0),
+    (1152921504338411520, 576460752169205760, 18446744065119617026, 549755813888),
     (0, 0, 0, 0),
     (0, 0, 0, 0),
     (0, 0, 0, 0)]))
@@ -200,7 +204,7 @@ def checkRows : Replay (Nat × Nat) := do
   pure (row, range)
 
 /-- The chunks are canonical: all words and entries, the folds, the digit rows and the Merkle
-chains, also those of the two folds that nothing uses. -/
+chains, also those of the folds that nothing uses. -/
 theorem mini_program_canonical : program.Canonical layout :=
   FullProgram.canonical_check_sound (by decide +kernel)
 
@@ -279,8 +283,203 @@ theorem mini_computes {words : Nat → Fp} {a : Assignment} (h : program.Realize
 set of machines for a trivial reason. -/
 theorem mini_layout_valid : layout.Valid := by decide +kernel
 
+/-! ## An honest assignment
+
+`mini_computes` would say nothing if no assignment satisfied the program. This section has one.
+Every cell holds a base element, which the kernel checks against all rows, except for `u`,
+`u²` and the roots of the three trees. A root is the digest of a zero leaf under one level,
+and it stays a term: no other row reads these cells, so the kernel never computes a hash. -/
+
+/-- The values of the cells. Those of the roots are not used. -/
+def values : Table Nat := .node 144 (.node 80 (.node 48 (.node 32 (.node 16 (.page [
+    0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    (.page [
+    268435456, 72057594037927936, 18446744069414584320, 2949845317987848448, 18446744069414584319,
+    2, 9223372034707292161, 3, 4, 9223372034707292160, 18446744069414584318, 18446744069414584317,
+    16140901060737761281, 17293822565076172801, 17870283317245378561, 2305843008676823040]))
+    (.page [
+    1152921504338411520, 576460752169205760, 18446744065119617026, 549755813888, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0]))
+    (.node 16 (.page [
+    0, 0, 0, 0, 0, 0, 0, 0, 1234567890123456789, 2, 3, 4, 5, 6, 7, 8])
+    (.page [
+    9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])))
+    (.node 32 (.node 16 (.page [
+    16, 1, 0, 1, 1, 0, 0, 1, 0, 3, 5, 9334971894759207560, 3907502692918006341,
+    5157208622787804426, 12771716421560238868, 2592237209056195530])
+    (.page [
+    12890047880623015032, 165081109346573507, 3128693158794354550, 17311922333308943308,
+    4551518645840126583, 9894859435131426924, 15670494877790567248, 2260443534696847619,
+    18420988352092971194, 9369488434116816323, 15385944794466635501, 12072820909600618401,
+    3777547469807664137, 16483439162908384969, 13995559996176218930, 10048260240272914306]))
+    (.node 16 (.page [
+    3766941281018542005, 16889182183439345371, 12120003719537653121, 5774304798051789556,
+    16116425442071567792, 8706946094865727807, 18087438572851802590, 5399063096542365940,
+    174946170369946300, 129803791821505146, 9900528957676753036, 2565719628354491418,
+    6164697923350416570, 5381801175951072773, 9405744745557725120, 848915066014461698])
+    (.page [
+    112702202176800439, 16862189806415907307, 15671295874317588268, 7869387448537276752,
+    3282432491568446245, 18407623105505380434, 11662503850880998239, 1843927203229698351,
+    9970041657580389779, 597573656777495749, 10630109561845115683, 11432503310561952045,
+    13110848922032758727, 10910834833843631795, 12609995955082965579, 15102593924145521994]))))
+    (.node 64 (.node 32 (.node 16 (.page [
+    18414491012877402765, 2660911645477360743, 9508645941620022292, 1638569699878120871,
+    7087271291894249422, 1434522561535250652, 8668904792207092472, 11800586246756511810,
+    18271797899044638021, 129803791821505146, 9900528957676753036, 233406741, 35721031, 17,
+    1234567890123456789, 18446744069414584320])
+    (.page [
+    18446744069414584319, 18446744069414584318, 18446744069414584317, 18446744069414584316,
+    18446744069414584315, 18446744069414584314, 18446744069414584313, 18446744069414584317,
+    18446744069414584305, 18446744069414584241, 400, 2800, 18446744069414564721,
+    18446744069414407921, 18446744069414584302, 18446744069414584188]))
+    (.node 16 (.page [
+    939, 18446744069414576818, 18446744069414583257, 8521, 18446744069414568297,
+    9776595739329251688, 9776595739329251697, 9776595739329251715, 9776595739329251742,
+    9776595739329251778, 9776595739329251823, 8670148330085332768, 9776595739329251825,
+    9776595739329251829, 9776595739329251825, 9776595739329251838])
+    (.page [
+    9776595739329251847, 553223704621959659, 9776595739329251799, 9776595739329251787,
+    5164909721975605744, 15541203261021309424, 2859066713298782703, 2859066713298782701,
+    7470752730652428782, 18423507021867338223, 9776595670609775103, 4035380867407280336,
+    11546913548084982662, 0, 0, 0])))
+    (.node 32 (.node 16 (.page [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    (.page [
+    0, 0, 0, 0, 33232930569601, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    (.node 16 (.page [
+    0, 0, 0, 0, 0, 0, 0, 0, 33232930569601, 0, 0, 0, 0, 0, 0, 0])
+    (.page [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33232930569601]))))
+
+/-- The path of the first leaf in a tree with one level, whose other leaves have a zero digest. -/
+def path : List Level := [⟨0, fun _ => (0, 0)⟩]
+
+/-- The root over a leaf of sixteen base elements that are zero. -/
+def baseRoot : Digest := merkleRoot (quaternaryLeaf16 fun _ => 0) path
+
+/-- The root over a leaf of four extension elements that are zero. -/
+def extRoot : Digest := merkleRoot (quaternaryLeaf (fun _ => 0) 1) path
+
+/-- The cells of a root: its first three lanes, then the last one. -/
+def rootCell (d : Digest) : Nat → Ef
+  | 0 => d.1
+  | _ => Ef.ofBase d.2
+
+/-- The assignment. Every fold has a root of its own. -/
+def witness : Assignment := fun c =>
+  if c = 2 then Ef.U else if c = 3 then Ef.U2
+  else if c = 213 ∨ c = 213 + 1 then rootCell baseRoot (c - 213)
+  else if c = 229 ∨ c = 229 + 1 then rootCell extRoot (c - 229)
+  else if c = 249 ∨ c = 249 + 1 then rootCell extRoot (c - 249)
+  else value (values.get 0 c)
+
+section
+variable {a : Assignment}
+
+/-- The fold of a zero leaf at position zero is zero, at the point `7^16`. -/
+private theorem zero_folds {coins out generator : Nat} {leaf : Nat → Ef}
+    (zero : ∀ i < 16, leaf i = 0) (coin : ∀ i < 4, a (coins + i) = 0) (folded : a out = 0)
+    (point : a (out + 1) = Ef.ofBase 7 ^ 16) : Folds a coins out generator (pathIndex path) leaf where
+  folded := by
+    have sum : sumTo leaf 16 = sumTo (fun _ => 0) 16 := sumTo_congr zero
+    rw [folded, Chips.cosetFold_zero_coins _ _ coin, sum]
+    decide +kernel
+  point := by
+    rw [point, show pathIndex path = 0 from rfl, Semiring.pow_zero, Semiring.mul_one]
+
+/-- An extension fold of zeros opens if its generator belongs to a tree with one level. -/
+private theorem zero_fold_opens {f : FoldRow} (length : f.permutations = 2)
+    (root : (a f.digest, (a (f.digest + 1)).c0) = extRoot) (index : (a f.index).c0.val = 0)
+    (generator : (a f.generator).c0 ^ 4 ^ 1 = ROOT16) (leaf : ∀ i < 16, a (f.leaf + i) = 0)
+    (coins : ∀ i < 4, a (f.coins + i) = 0) (folded : a f.value = 0)
+    (point : a (f.value + 1) = Ef.ofBase 7 ^ 16) : f.Opens a 1 path where
+  length := ⟨Nat.one_pos, length.symm⟩
+  chain := ⟨by
+    rw [root, quaternaryLeaf_congr Nat.one_pos fun k hk => leaf k (Nat.lt_trans hk (by decide))]
+    rfl, index, generator⟩
+  fold := zero_folds leaf coins folded point
+
+/-- The same for a base fold, whose two leaves have six cells each. -/
+private theorem zero_base_fold_opens {f : BaseFoldRow}
+    (length : f.permutations₀ = 2 ∧ f.permutations₁ = 2)
+    (root₀ : (a f.digest₀, (a (f.digest₀ + 1)).c0) = baseRoot)
+    (root₁ : (a f.digest₁, (a (f.digest₁ + 1)).c0) = baseRoot)
+    (index : (a f.index).c0.val = 0) (generator : (a f.generator).c0 ^ 4 ^ 1 = ROOT16)
+    (leaf₀ : ∀ i < 6, a (f.leaf₀ + i) = 0) (leaf₁ : ∀ i < 6, a (f.leaf₁ + i) = 0)
+    (batch : a f.batch = 0) (coins : ∀ i < 4, a (f.coins + i) = 0) (folded : a f.value = 0)
+    (point : a (f.value + 1) = Ef.ofBase 7 ^ 16) : f.Opens a path path := by
+  have element {leaf : Nat} (zero : ∀ i < 6, a (leaf + i) = 0) (i : Nat) (hi : i < 16) :
+      baseLeaf a leaf i = 0 := by
+    rw [baseLeaf, zero _ (by omega)]
+    unfold Ef.limb
+    split
+    · rfl
+    · split <;> rfl
+  have digest {leaf : Nat} (zero : ∀ i < 6, a (leaf + i) = 0) :
+      (fun i : Fin 16 => baseLeaf a leaf i) = fun _ => 0 := funext fun i => element zero i i.isLt
+  refine ⟨⟨length.1.symm, length.2.symm⟩, ⟨?_, ?_⟩, ⟨?_, index, generator⟩, ⟨?_, index, generator⟩,
+    zero_folds (fun i hi => ?_) coins folded point⟩
+  · rw [leaf₀ 5 (by decide)]
+    decide
+  · rw [leaf₁ 5 (by decide)]
+    decide
+  · rw [root₀, digest leaf₀]
+    rfl
+  · rw [root₁, digest leaf₁]
+    rfl
+  · rw [element leaf₀ i hi, element leaf₁ i hi, batch]
+    decide
+
+end
+
+/-- An assignment satisfies every row of the program, with all public words zero. So the
+hypothesis of `mini_computes` holds for some cells. -/
+theorem mini_realizable : ∃ words a, program.Realizes layout words a := by
+  refine ⟨fun _ => 0, witness, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · decide +kernel
+  · decide +kernel
+  · decide +kernel
+  · intro j hj
+    obtain rfl : j = 0 := Nat.lt_one_iff.1 hj
+    exact ⟨⟨215, 221, 0, 213, 213, 205, 227, 0, 35, 2, 2⟩,
+      base_fold_fields_sound (by decide +kernel), path, path,
+      zero_base_fold_opens ⟨rfl, rfl⟩ rfl rfl (by decide +kernel) (by decide +kernel)
+        (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+        (by decide +kernel) (by decide +kernel)⟩
+  · intro j hj
+    match j, hj with
+    | 0, _ =>
+      exact ⟨⟨231, 229, 205, 247, 0, 35, 2⟩, fold_fields_sound (by decide +kernel), 1, path,
+        zero_fold_opens rfl rfl (by decide +kernel) (by decide +kernel) (by decide +kernel)
+          (by decide +kernel) (by decide +kernel) (by decide +kernel)⟩
+    | 1, _ =>
+      exact ⟨⟨251, 249, 205, 267, 0, 35, 2⟩, fold_fields_sound (by decide +kernel), 1, path,
+        zero_fold_opens rfl rfl (by decide +kernel) (by decide +kernel) (by decide +kernel)
+          (by decide +kernel) (by decide +kernel) (by decide +kernel)⟩
+  · have rows : ∀ i < layout.digits, ∃ d, digitFields (program.chunkAt (layout.digitsRow + i)) =
+        some d ∧ (Digits.MIN ≤ d.width ∧ d.width ≤ Digits.MIN + Digits.FLAGS) ∧
+          (witness d.input).c0.val < P - 1 ∧
+          witness d.output = ((witness d.input).c0.val % 4 ^ d.width : Nat) := by
+      intro i hi
+      match i, hi with
+      | 0, _ => exact ⟨⟨155, 155, 14⟩, by decide +kernel⟩
+      | 1, _ => exact ⟨⟨156, 156, 14⟩, by decide +kernel⟩
+      | 2, _ => exact ⟨⟨157, 157, 8⟩, by decide +kernel⟩
+    intro i hi
+    obtain ⟨d, fields, ⟨low, high⟩, holds⟩ := rows i hi
+    exact ⟨d, digit_fields_sound fields, (Digits.check_iff low high).2 holds⟩
+  · unfold EqualityRow.Holds
+    decide +kernel
+  · unfold Dot.Holds
+    decide +kernel
+  · unfold Sbox.Holds
+    decide +kernel
+  · unfold Gate.Holds
+    decide +kernel
+
 /-- From an accepted trace of the small machine to all values, without a hypothesis about its
-rows. The program hash absorbs the chunks of this program. -/
+rows. The program hash absorbs the chunks of this program. No theorem builds such a trace, as
+for the production keys: `mini_realizable` is about the rows alone. -/
 theorem mini_accepted {T : Trace} {restarts : List Nat} {key words : Nat → Fp}
     (h : T.Accepted layout restarts key words) (absorbs : T.AbsorbsFull layout program) :
     Computes (T.memory layout) :=

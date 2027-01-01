@@ -9,8 +9,10 @@ namespace Audit
 
 /-- Axiom policy of one module. Every module may use `propext` and `Quot.sound`.
 `Classical.choice` is only for the modules with ring identities, because the
-certificates of core's `grobner` depend on it, and for what follows from them. `Memory`
-also calls `Classical.byContradiction` itself, in `Bus.supplier` and `Trace.flag_one`.
+certificates of core's `grobner` depend on it, and for what follows from them. Two modules
+also use it themselves. `Memory` calls `Classical.byContradiction` in `Bus.supplier` and
+`Trace.flag_one`, and `Reflect.Queries` takes one opening for each query with
+`Classical.choose` in `checkQueries_sound`.
 The commitment with its extractors, the circuit semantics, the packing, the check of a whole
 program, the schedule of WHIR, the error budget, the exported data and its comparison with
 the models are constructive, and so are the specification and `constructive_security_claims`.
@@ -57,13 +59,17 @@ keep their names in case a toolchain reintroduces them. -/
 def forbidden : List Name :=
   [``sorryAx, `Lean.ofReduceBool, `Lean.ofReduceNat, `Lean.trustCompiler]
 
-/-- Why a theorem constant is not a user-written exported theorem, if it is not. -/
-def generated (env : Environment) (n : Name) : Option String := Id.run do
+/-- Why a theorem constant is not a user-written exported theorem, if it is not. A name alone
+is no reason: what has a source range was written by a person, also as `T.below` or
+`T.brecOn.eq`. Only a private theorem, a projection or an instance may have one. -/
+def generated (n : Name) : CoreM (Option String) := do
+  let env ← getEnv
   if isPrivateName n then return some "private"
-  -- `_proof_i`, `_simp_i`, `_auxLemma`, `_native` and similar compiler helpers.
-  if n.isInternal then return some "internal"
   if env.isProjectionFn n then return some "projection"
   if isInstanceCore env n then return some "instance"
+  if (← findDeclarationRanges? n).isSome then return none
+  -- `_proof_i`, `_simp_i`, `_auxLemma`, `_native` and similar compiler helpers.
+  if n.isInternal then return some "internal"
   let .str parent s := n | return none
   let some p := env.find? parent | return none
   let index := s.drop 3
@@ -73,9 +79,8 @@ def generated (env : Environment) (n : Name) : Option String := Id.run do
   if ["inj", "injEq", "sizeOf_spec"].contains s && p matches .ctorInfo _ then
     return some "constructor"
   if ["brecOn", "below"].contains s && p matches .inductInfo _ then return some "recursor"
-  -- `brecOn.eq`, for an inductive type with recursive constructors.
-  if let .str type "brecOn" := parent then
-    if s == "eq" && (env.find? type matches some (.inductInfo _)) then return some "recursor"
+  -- `brecOn.eq`, for the `brecOn` that the compiler registers for a recursive type.
+  if s == "eq" && isBRecOnRecursor env parent then return some "recursor"
   if s == "congr_simp" then return some "congruence"
   return none
 
@@ -85,7 +90,7 @@ source range. A private theorem or an instance is never a helper. -/
 def helper (n : Name) : CoreM Bool := do
   let env ← getEnv
   if env.isProjectionFn n then return true
-  return !isPrivateName n && !isInstanceCore env n && (generated env n).isSome &&
+  return !isPrivateName n && !isInstanceCore env n && (← generated n).isSome &&
     (← findDeclarationRanges? n).isNone
 
 /-- Blank out nested block comments, line comments and character literals,
@@ -262,7 +267,7 @@ run_cmd do
           unless ← Elab.Command.liftCoreM (helper c.name) do
             throwError "{c.name} is a proof in the specification {m}"
       unless c.isTheorem do continue
-      if let some kind := generated env c.name then
+      if let some kind ← Elab.Command.liftCoreM (generated c.name) then
         skipped := skipped.insert kind (skipped.getD kind 0 + 1)
         continue
       unless (← findDeclarationRanges? c.name).isSome do

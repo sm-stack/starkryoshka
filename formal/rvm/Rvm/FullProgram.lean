@@ -50,9 +50,14 @@ theorem Valid.chunks_eq {l : Layout} (h : l.Valid) : l.chunks = 3 * l.hash := by
 
 end Layout
 
-/-- Every chunk of a program, with its digest and its pinned cells. -/
+/-- Every chunk of a program, with its digest and its pinned cells.
+
+The field `program` is metadata of the exporter. Neither `canonicalCheck` nor
+`Trace.AbsorbsFull` reads it, so nothing here says that it is the digest of the chunks. What a
+trace claims as its digest is the sponge hash of the chunks that it absorbs
+(`Trace.Accepted.program_digest`). -/
 structure FullProgram where
-  /-- Digest of the program. -/
+  /-- The claimed digest of the program. No theorem connects it to `chunks`. -/
   program : List Nat
   /-- Cells that every program fixes, with their three lanes. -/
   fixed : List (Nat × Nat × Nat × Nat)

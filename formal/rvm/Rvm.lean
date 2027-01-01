@@ -592,4 +592,5 @@ import Rvm.Verifier
 #print axioms Rvm.Reflect.Feasibility.mini_checks
 #print axioms Rvm.Reflect.Feasibility.mini_computes
 #print axioms Rvm.Reflect.Feasibility.mini_layout_valid
+#print axioms Rvm.Reflect.Feasibility.mini_realizable
 #print axioms Rvm.Reflect.Feasibility.mini_accepted
