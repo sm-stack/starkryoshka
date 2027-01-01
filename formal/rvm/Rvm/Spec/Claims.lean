@@ -967,9 +967,9 @@ structure AlgebraicClaims : Prop where
   Three hypotheses are about the shrink program: the assignment satisfies the rows of the
   recursive verifier on a sponge (`RecursiveVerifier.Satisfies`), those of the compression
   (`ShrinkWrapper`), and those of the mode `Checks::Powers` (`ShrinkChecks`). They are assumed
-  here and not derived from an accepted trace of that program. `restarts` belongs to the
-  machine of the inner proof. It is empty for the generic machine. With those of
-  `aggregate_keys_fit` this is about the shrink programs of both aggregates. -/
+  here, because this claim is about any machine. `restarts` belongs to the machine of the inner
+  proof. It is empty for the generic machine. For the shrink programs of both aggregates
+  `accepted_shrink_verifies_aggregate` has none of these hypotheses. -/
   shrink_wrapper_sound :
     (∀ s : Statement,
       let outer := outerStatement s.digest s.words
@@ -1041,5 +1041,35 @@ structure AlgebraicClaims : Prop where
         words → T.AbsorbsFull machine4.layout aggregate4Program →
       ∃ (π : Nat → VerifierProof) (run : Nat → Run),
         VerifiesChildren (T.memory machine4.layout) words aggregate4ChildPorts π run)
+
+  /-- An accepted trace of `Layout::SHRINK_N20` that absorbs `Aggregate::SHRINK_PROGRAM` or
+  `Aggregate4::SHRINK_PROGRAM`. Its public words are `outer`. There is an inner statement of a
+  program digest and nine public words, and a proof `π` of it with the run `run`
+  (`VerifiesProof`):
+  - the first message of the verifier has this statement, in cells of the base field,
+  - `outer` is its outer statement,
+  - the proof passes every check of the native verifier for it, under the machine with its
+    restarts, the schedule and the description of `Aggregate::KEY` or `Aggregate4::KEY`. So
+    `Verifier.Accepts` holds, with the same remark on the native Rust verifier as above,
+  - any other inner statement with the same outer one gives a collision of `quaternaryLeaf8`.
+
+  The inner program digest is part of the statement, and nothing here says that it is
+  `KEY.program`. This follows from the last point if `outer` is the outer statement for
+  `KEY.program`, unless there is a collision.
+
+  As above, `AbsorbsFull` is the one other hypothesis about the trace. That the program has the
+  rows of the verifier with the restarts of the key, those of the compression and the squarings
+  of the mode `Checks::Powers` is proved from its chunks. -/
+  accepted_shrink_verifies_aggregate : ∀ (T : Trace) (outer : Nat → Fp),
+    (T.Accepted childLayout [] (fun i => Fp.ofNat (shrinkHash2.getD i 0)) outer →
+        T.AbsorbsFull childLayout aggregate2ShrinkProgram →
+      ∃ (program : Digest) (words : Nat → Fp) (π : VerifierProof) (run : Run),
+        VerifiesProof machine2.layout machine2.restarts aggregateSchedule aggregate2Description
+          (T.memory childLayout) childLayout.tapeIn outer program words π run) ∧
+    (T.Accepted childLayout [] (fun i => Fp.ofNat (shrinkHash4.getD i 0)) outer →
+        T.AbsorbsFull childLayout aggregate4ShrinkProgram →
+      ∃ (program : Digest) (words : Nat → Fp) (π : VerifierProof) (run : Run),
+        VerifiesProof machine4.layout machine4.restarts aggregateSchedule aggregate4Description
+          (T.memory childLayout) childLayout.tapeIn outer program words π run)
 
 end Rvm.Spec

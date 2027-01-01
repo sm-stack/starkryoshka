@@ -5,6 +5,7 @@ import Rvm.Drift
 import Rvm.Frobenius
 import Rvm.Production
 import Rvm.ProductionChildren
+import Rvm.ProductionShrink
 import Rvm.ProgramTrace
 import Rvm.Reflect.Feasibility
 import Rvm.Reflect.Queries
@@ -658,14 +659,27 @@ import Rvm.Verifier
 #print axioms Rvm.Reflect.twiddle_value
 #print axioms Rvm.Reflect.checkFold4_sound
 #print axioms Rvm.Reflect.checkFoldRow_sound
+#print axioms Rvm.Reflect.value_reciprocal
+#print axioms Rvm.Reflect.checkHashEnd_sound
 #print axioms Rvm.Reflect.checkThird_sound
 #print axioms Rvm.Reflect.checkHashRows_sound
 #print axioms Rvm.Reflect.checkPortRows_sound
 #print axioms Rvm.Reflect.checkEvaluate_sound
 #print axioms Rvm.Reflect.checkAIR_sound
 #print axioms Rvm.Reflect.verifyCertificate_sound
+#print axioms Rvm.Reflect.checkEqs_sound
+#print axioms Rvm.Reflect.checkWrapper_sound
+#print axioms Rvm.Reflect.verifyShrink_sound
 #print axioms Rvm.Reflect.tampered_certificates_refused
+#print axioms Rvm.Reflect.tampered_row_evidence_refused
 #print axioms Rvm.Reflect.tampered_programs_refused
+#print axioms Rvm.Reflect.tampered_wires_refused
+#print axioms Rvm.Reflect.tampered_wrappers_refused
+#print axioms Rvm.Reflect.tampered_shrink_certificates_refused
+#print axioms Rvm.Reflect.other_restarts_refused
+#print axioms Rvm.Reflect.other_base_check_refused
+#print axioms Rvm.Reflect.tampered_shrink_programs_refused
+#print axioms Rvm.Reflect.tampered_shrink_wires_refused
 #print axioms Rvm.aggregate2_program_canonical
 #print axioms Rvm.aggregate2_certificates_pass
 #print axioms Rvm.aggregate4_program_canonical
@@ -673,3 +687,10 @@ import Rvm.Verifier
 #print axioms Rvm.child_verifier_of_certificate
 #print axioms Rvm.accepted_aggregate2_verifies_children
 #print axioms Rvm.accepted_aggregate4_verifies_children
+#print axioms Rvm.shrink2_program_canonical
+#print axioms Rvm.shrink2_certificate_passes
+#print axioms Rvm.shrink4_program_canonical
+#print axioms Rvm.shrink4_certificate_passes
+#print axioms Rvm.aggregate_verifier_blocks
+#print axioms Rvm.accepted_shrink2_verifies_aggregate
+#print axioms Rvm.accepted_shrink4_verifies_aggregate

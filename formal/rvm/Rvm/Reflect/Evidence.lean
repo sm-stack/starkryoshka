@@ -1,8 +1,8 @@
-/-! The data of a certificate for one recursive verifier.
+/-! The data of a certificate for one recursive verifier, and for a shrink program.
 
-`core/rvm/src/aggregate/tests/lean_certificate.rs` writes it, and `Rvm.Reflect.Certificate`
-checks it. This module has only the types, so the exported data does not depend on the checks. It
-imports nothing. -/
+`core/rvm/src/aggregate/tests/lean_certificate.rs` writes it, and `Rvm.Reflect.Certificate` and
+`Rvm.Reflect.Wrapper` check it. This module has only the types, so the exported data does not
+depend on the checks. It imports nothing. -/
 namespace Rvm.Reflect
 
 /-- A reference of the compiler to one row or cell of the program. -/
@@ -92,5 +92,13 @@ structure Certificate where
   sums : List (List Nat)
   selectors : List Nat
   evidence : Sections
+
+/-- The verifier of a shrink program, and the rows that wrap its statement into the outer one. -/
+structure ShrinkCertificate where
+  verifier : Certificate
+  /-- The extension fold that compresses the inner program and key. -/
+  compress : Nat
+  /-- The squarings of the eight cells, the compression and the public words. -/
+  wrapper : List Evidence
 
 end Rvm.Reflect

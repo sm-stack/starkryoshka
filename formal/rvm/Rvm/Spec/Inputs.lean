@@ -7,6 +7,8 @@ import Rvm.Compiled.Budget
 import Rvm.Compiled.Drift
 import Rvm.Compiled.Machines
 import Rvm.Compiled.Production
+import Rvm.Compiled.Shrink2
+import Rvm.Compiled.Shrink4
 import Rvm.Compiled.Verifier
 import Rvm.Children
 
@@ -16,9 +18,10 @@ Lean does not check where these values come from. Two tests outside of Lean comp
 every file in `Compiled` byte by byte with values that they compute again:
 
 - `lean_export_in_sync` in `core/rvm/src/aggregate/tests/lean_export.rs` for
-  `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Verifier`, `Poseidon2Keys` and
-  `Drift`, and for `Commit`, which only the proofs use. The certificates in `Aggregate2` and
-  `Aggregate4` are for the proofs too. Nobody has to trust them, because the kernel checks them.
+  `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Shrink2`, `Shrink4`, `Verifier`,
+  `Poseidon2Keys` and `Drift`, and for `Commit`, which only the proofs use. The modules whose
+  names end with `Cert` are for the proofs too, and this file does not import them. They have the
+  certificates of the four programs. Nobody has to trust them, because the kernel checks them.
 - `test_lean_budget_in_sync` in `soundcalc/tests/test_aggregate.py` for `Budget`.
 
 ## What remains external
@@ -46,15 +49,20 @@ No claim covers the following. Each is an assumption of the security argument.
   fold. Lean checks that there is one for each fold of the layout. The test also checks that
   `aggregate2Program` and `aggregate4Program` are the programs whose digests are `KEY.program`,
   and counts their rows of each kind. Lean checks that these programs contain the exported
-  slices, but it computes no digest.
+  slices, but it computes no digest. For the shrink programs of both keys the test runs `shrink`
+  and the padding to `Layout::SHRINK_N20`. It checks that `aggregate2ShrinkProgram` and
+  `aggregate4ShrinkProgram` have the digests `SHRINK_PROGRAM`, and counts the rows before the
+  padding. It also exports `Key::description` of both keys.
 - **Program hash.** In `accepted_trace_commits` and `accepted_aggregate_verifies_children` the
-  claimed digest is `programHash2` or `programHash4`, and it is the sponge hash of the chunks
-  that the trace absorbs. What these chunks are is the only hypothesis about the trace apart
-  from `Trace.Accepted`:
+  claimed digest is `programHash2` or `programHash4`, and in `accepted_shrink_verifies_aggregate`
+  it is `shrinkHash2` or `shrinkHash4`. It is the sponge hash of the chunks that the trace
+  absorbs. What these chunks are is the only hypothesis about the trace apart from
+  `Trace.Accepted`:
   - `accepted_trace_commits` needs `Trace.Absorbs`. The chunks are the constants, folds, digits,
     dots and gates of the commitment, and the second row of every fold of the whole program,
     also of the child verifiers.
-  - `accepted_aggregate_verifies_children` needs `Trace.AbsorbsFull`, every chunk of the program.
+  - `accepted_aggregate_verifies_children` and `accepted_shrink_verifies_aggregate` need
+    `Trace.AbsorbsFull`, every chunk of the program.
 
   The program of the key has these chunks and this digest, so a trace that absorbs another
   program gives a collision of the sponge. That nobody finds one is assumed. Lean does not
@@ -62,8 +70,9 @@ No claim covers the following. Each is an assumption of the security argument.
 - **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation,
   and in `accepted_trace_commits` the compression is `quaternaryLeaf8`, made from it. That
   collisions of this function, or of a tree over `quaternaryNode`, are hard to find is not
-  proved. `shrink_wrapper_sound` gives an inner statement for the key of a child. That nobody
-  finds another one with the same key is this assumption for `quaternaryLeaf8`. `batch_binding_and_domain_separation` returns a collision and holds for any
+  proved. `shrink_wrapper_sound` and `accepted_shrink_verifies_aggregate` give an inner statement
+  for an outer key. That nobody finds another one with the same key is this assumption for
+  `quaternaryLeaf8`. `batch_binding_and_domain_separation` returns a collision and holds for any
   compression.
 - **Challenges.** `logup_memory_coherent` and the claims about chips need constraints that
   vanish at several values of `alpha` and `gamma`, and a `beta` that separates the tuples
@@ -71,15 +80,24 @@ No claim covers the following. Each is an assumption of the security argument.
   in the error of the aggregate layer, and its connection to these claims is not proved.
   The same holds for the zerocheck and the commitment that carry the constraints to a
   verifier.
-- **Shrink programs.** `shrink_wrapper_sound` assumes that an assignment satisfies the rows of
-  the recursive verifier, `ShrinkWrapper` and `ShrinkChecks`. That the program of a shrink proof
-  has these rows is not proved, and its chunks are not exported. For the child verifiers in both
-  aggregates nothing like this is assumed: `accepted_aggregate_verifies_children` has no
-  hypothesis about a row.
+- **Shrink programs.** `Aggregate::SHRINK_PROGRAM` and `Aggregate4::SHRINK_PROGRAM` verify a proof
+  of an aggregate. `accepted_shrink_verifies_aggregate` has no hypothesis about a row of them.
+  - *The inner program is an input.* These programs fix the machine, the restarts, the schedule
+    and the description of `KEY`, but not `KEY.program`. The inner program digest is part of the
+    inner statement, and the outer key is the digest of it and of the inner key. So whoever reads
+    the outer statement has to compare the outer key with the one for `KEY.program`. The last part
+    of `VerifiesProof` then gives `KEY.program` or a collision.
+  - *Two layers.* `Verifier.Accepts` for an aggregate does not give a trace of it, as the item on
+    valid proofs below says. So `accepted_shrink_verifies_aggregate` and
+    `accepted_aggregate_verifies_children` are not composed here.
+  - *Shrink programs of leaves.* An `AGG_*` proof of a single leaf bridge also has a shrink
+    program (`AGG_SHRINK_PROGRAM` and `AGG_SHRINK_N26_PROGRAM`). Their chunks are not exported. For
+    them `shrink_wrapper_sound` still assumes that the program has the rows of the verifier, of
+    `ShrinkWrapper` and of `ShrinkChecks`.
 - **Which programs have all checks.** `recursive_verifier_sound` and `shrink_wrapper_sound` are
   about programs with the rows `CheckRows`. In Rust these verify a proof with a policy `AGG_*`:
-  a child, the bridge below a child, or an aggregate. For the verifiers of the children in both
-  aggregates Lean proves that the program has these rows. For the other programs only the tests
+  a child, the bridge below a child, or an aggregate. Lean proves that the programs of both
+  aggregates and of their shrink proofs have these rows. For the other programs only the tests
   in `core/rvm/src/aggregate/tests/checks.rs` check it.
   - *Legacy programs.* The chain of a single proof, the bridge over a first proof and the fixed
     core keep their old programs, because the L1 verifier pins the key of the core. So the core
@@ -157,6 +175,14 @@ names the digest. The Rust test checks that it is the one of these chunks. -/
 abbrev aggregate2Program : FullProgram := Compiled.Aggregate2.program
 abbrev aggregate4Program : FullProgram := Compiled.Aggregate4.program
 
+/-- `SHRINK_PROGRAM` of both keys: the digest of the program that verifies a proof of an
+aggregate, and every chunk of it, with the padding to `Layout::SHRINK_N20`. The Rust test
+checks that the digest is the one of these chunks. -/
+abbrev shrinkHash2 : List Nat := Compiled.Two.shrinkProgram
+abbrev shrinkHash4 : List Nat := Compiled.Four.shrinkProgram
+abbrev aggregate2ShrinkProgram : FullProgram := Compiled.Shrink2.program
+abbrev aggregate4ShrinkProgram : FullProgram := Compiled.Shrink4.program
+
 /-- The cells of each child: its program digest and public words, which are
 transcript cells of its verifier, and the three packed leaf cells. -/
 abbrev aggregate2ChildPorts : List LeafPorts := Compiled.Production.Two.ports
@@ -171,7 +197,7 @@ abbrev aggregate4CommitCells : CommitCells := Compiled.Production.Four.cells
 The Rust test checks for three programs that `Key::description` does not depend on the
 program. -/
 
-/-- `Layout::SHRINK_N20`. -/
+/-- `Layout::SHRINK_N20`, which is also the layout of the shrink programs of both aggregates. -/
 abbrev childLayout : Layout := Compiled.Verifier.Child.layout
 /-- The schedule of `Policy::AGG_SHRINK_N20`. -/
 abbrev childSchedule : WhirSchedule := Compiled.Verifier.Child.schedule

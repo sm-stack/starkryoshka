@@ -5,7 +5,7 @@ import Rvm.Reflect.Row
 The checks follow `external`, `external_transposed` and the methods `round`, `carry`, `first`
 and `second` of `Chips` in `core/rvm/src/air.rs`. Their theorems give the functions with
 these names in `Rvm.Poseidon2`. The partial rounds advance by three at a time, and
-`checkSteps_sound` is an induction over these steps. -/
+`check_steps` is an induction over these steps. -/
 namespace Rvm.Reflect
 
 open Replay Poseidon2

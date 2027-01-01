@@ -82,8 +82,8 @@ def sameLists : List (List Nat) → List (List Nat) → Bool
   | _, _ => false
 
 section
-variable (p : FullProgram) (l : Layout) (inner : Layout) (s : WhirSchedule)
-  (description : List Nat) (c : Certificate)
+variable (p : FullProgram) (l : Layout) (inner : Layout) (restarts : List Nat) (s : WhirSchedule)
+  (check : BaseCheck) (description : List Nat) (c : Certificate)
 
 /-- The batched openings: the squarings of `eta`, the value of `main` and that of `aux`. -/
 def checkOpenings (π : ProofCells) (eta : Nat) : Replay (List Nat × Nat × Nat) := do
@@ -95,7 +95,7 @@ def checkOpenings (π : ProofCells) (eta : Nat) : Replay (List Nat × Nat × Nat
 /-- The constraint of the opened row is the claim of the zerocheck. -/
 def checkRow (sel : Nat → Nat) (π : ProofCells) (run : RunCells) (program public' : Nat → Nat)
     (claim : Nat) : Replay Unit := do
-  let value ← checkAIR p l inner sel π run program public'
+  let value ← checkAIR p l inner restarts sel π run program public'
   checkEq p l value claim
 
 /-- The transcript: the description, the tape and the folding coins. -/
@@ -119,20 +119,21 @@ def verifyClaims : Bool :=
 
 /-- The checks of single cells, and the queries. -/
 def verifyQueries : Bool :=
-  (checkRegular p l .digits s c.proof c.run).run c.evidence.regular (fun _ => true) &&
+  (checkRegular p l check s c.proof c.run).run c.evidence.regular (fun _ => true) &&
   (checkQueries p l s c.proof c.run c.coins c.rows).run c.evidence.queries (fun _ => true)
 
 /-- The selectors and the constraint of the opened row. -/
 def verifyRow : Bool :=
-  (checkSelectors p l inner c.run.point).run c.evidence.selectors (sameList · c.selectors) &&
-  (checkRow p l inner (c.selectors.getD · 0) c.proof c.run (c.input + 4 + ·) (c.input + 8 + ·)
-    c.claim).run c.evidence.row (fun _ => true)
+  (checkMarked p l inner restarts c.run.point).run c.evidence.selectors (sameList · c.selectors) &&
+  (checkRow p l inner restarts (c.selectors.getD · 0) c.proof c.run (c.input + 4 + ·)
+    (c.input + 8 + ·) c.claim).run c.evidence.row (fun _ => true)
 
-/-- The whole check. `inner` is the layout of the machine whose proof the verifier checks, `s`
-the schedule of this proof and `description` the one of its key. -/
+/-- The whole check. `inner` and `restarts` describe the machine whose proof the verifier checks,
+`s` is the schedule of this proof and `description` the one of its key. `check` says how the
+verifier constrains a cell to the base field. -/
 def verifyCertificate : Bool :=
-  verifyTape p l inner s description c && verifyClaims p l inner s c && verifyQueries p l s c &&
-    verifyRow p l inner c
+  verifyTape p l inner s description c && verifyClaims p l inner s c &&
+    verifyQueries p l s check c && verifyRow p l inner restarts c
 
 end
 
@@ -154,7 +155,8 @@ private theorem same_lists : ∀ {xs ys : List (List Nat)}, sameLists xs ys = tr
 
 section
 variable {p : FullProgram} {l : Layout} {words : Nat → Fp} {a : Assignment} {inner : Layout}
-  {s : WhirSchedule} {description : Digest} {lanes : List Nat} {c : Certificate}
+  {restarts : List Nat} {s : WhirSchedule} {check : BaseCheck} {description : Digest}
+  {lanes : List Nat} {c : Certificate}
 
 private theorem checkOpenings_sound (h : p.Realizes l words a) (π : ProofCells) (run : RunCells)
     (o : Openings) : (checkOpenings p l π run.eta).Ensures fun r =>
@@ -167,13 +169,13 @@ private theorem checkOpenings_sound (h : p.Realizes l words a) (π : ProofCells)
 
 private theorem checkRow_sound (h : p.Realizes l words a) {sel : Nat → Nat} (π : ProofCells)
     (run : RunCells) (o : Openings) (program public' : Nat → Nat) (claim : Nat)
-    (selectors : ∀ i < 24, a (sel i) = markedAtPoint inner [] (run.run a).point i) :
-    (checkRow p l inner sel π run program public' claim).Ensures fun _ => ∃ inverse : Nat → Ef,
+    (selectors : ∀ i < 24, a (sel i) = markedAtPoint inner restarts (run.run a).point i) :
+    (checkRow p l inner restarts sel π run program public' claim).Ensures fun _ => ∃ inverse : Nat → Ef,
       (∀ i < 9, (Bus.publicTerm (fun i => a (public' i)) i).den (run.run a).beta (run.run a).gamma *
         inverse i = 1) ∧
-      Verifier.rowValue inner [] (fun i => a (program i)) (π.proof a o) (run.run a)
+      Verifier.rowValue inner restarts (fun i => a (program i)) (π.proof a o) (run.run a)
         (sumTo inverse 9) = a claim :=
-  (checkAIR_sound h inner π run o program public' selectors).bind fun _ ⟨inverse, one, value⟩ =>
+  (checkAIR_sound h inner restarts π run o program public' selectors).bind fun _ ⟨inverse, one, value⟩ =>
     (checkEq_sound h _ _).mono fun _ e => ⟨inverse, one, by
       unfold Denotes at value
       rw [← value, e]⟩
@@ -181,13 +183,13 @@ private theorem checkRow_sound (h : p.Realizes l words a) {sel : Nat → Nat} (�
 /-- An assignment that satisfies the program satisfies all rows of this verifier. The values of
 the proof and of the run are those of the cells in the certificate, and the opened leaves are
 those of the Merkle chains. -/
-theorem verifyCertificate_sound (h : p.Realizes l words a) (fits : Verifier.Fits inner [] s)
+theorem verifyCertificate_sound (h : p.Realizes l words a) (fits : Verifier.Fits inner restarts s)
     (size : lanes.length = 4) (known : ∀ i < 4, value (lanes.getD i 0) = Ef.ofBase (description.lane i))
-    (ok : verifyCertificate p l inner s lanes c = true) :
+    (ok : verifyCertificate p l inner restarts s check lanes c = true) :
     ∃ (π : VerifierProof) (run : Run),
-      RecursiveVerifier.Rows inner [] s description a (c.cells p l)
+      RecursiveVerifier.Rows inner restarts s description a (c.cells p l)
         (fun i => a (c.input + 4 + i)) (fun i => a (c.input + 8 + i)) π run ∧
-      RecursiveVerifier.CheckRows .digits s π run := by
+      RecursiveVerifier.CheckRows check s π run := by
   simp only [verifyCertificate, verifyTape, verifyClaims, verifyQueries, verifyRow,
     Bool.and_eq_true] at ok
   obtain ⟨⟨⟨⟨⟨ok₁, ok₂⟩, ok₃⟩, ⟨⟨⟨ok₄, ok₅⟩, ok₆⟩, ok₇⟩, ok₈⟩, ok₉, ok₁₀⟩, ok₁₁, ok₁₂⟩ := ok
@@ -220,13 +222,10 @@ theorem verifyCertificate_sound (h : p.Realizes l words a) (fits : Verifier.Fits
   obtain ⟨_, _, terminal⟩ := run_sound ok₈ (checkTerminal_sound h inner s c.proof c.run o
     (c.coins + ·) (Nat.le_of_eq fits.size.symm) (Nat.add_sub_cancel' folds) copies seven powers shape
     last')
-  obtain ⟨_, _, regular⟩ := run_sound ok₉ (checkRegular_sound h .digits s c.proof c.run o)
-  obtain ⟨_, same, _, selectors⟩ := run_sound ok₁₁ (checkSelectors_sound h inner _)
+  obtain ⟨_, _, regular⟩ := run_sound ok₉ (checkRegular_sound h check s c.proof c.run o)
+  obtain ⟨_, same, _, selectors⟩ := run_sound ok₁₁ (checkMarked_sound h inner restarts _)
   obtain rfl := same_list same
-  obtain ⟨_, _, row⟩ := run_sound ok₁₂ (checkRow_sound h c.proof c.run o _ _ _ fun i hi => by
-    refine (selectors i hi).trans ?_
-    unfold markedAtPoint
-    split <;> rfl)
+  obtain ⟨_, _, row⟩ := run_sound ok₁₂ (checkRow_sound h c.proof c.run o _ _ _ selectors)
   refine ⟨c.proof.proof a o, c.run.run a, ⟨fits, ?_, coins, ?_, work, fun j hj => tables j hj
     fits.schedule.1, rounds, fun i hi t ht => (equality i hi t ht).1, ?_⟩, regular⟩
   · exact (steps_hold (o := o) size known (fun i hi => head i hi) aux' main' tape).1
