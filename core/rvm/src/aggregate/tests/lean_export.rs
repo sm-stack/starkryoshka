@@ -16,14 +16,18 @@
 //! The samples evaluate every chip, the three permutation rows, the lookup terms
 //! and the whole constraint polynomial at one arbitrary row, and the hashes of
 //! the quaternary trees and of the batch commitment at arbitrary inputs.
+//!
+//! For the verifier there is the key of every child, and a proof of a small
+//! machine that [`verify`] accepts, with the challenges of its transcript.
 
 use super::*;
 use crate::{
     aggregate::build::Machine,
     air::{self, CHIP_CONSTRAINTS, HASH_TAG, PUBLIC_CELL, Row},
-    circuit::Finished,
+    circuit::{Finished, Region},
     gadgets::U2,
     layout::{CHUNK, COLS, INV, NEXT_COLS, PAIRS, SUM, bus, digits, p2, sel, subgroup},
+    proof::{AUX_OPENINGS, MAIN_OPENINGS, native},
     recursion,
 };
 use core::ops::Range;
@@ -31,7 +35,11 @@ use starkryoshka_field::poseidon2_keys::{DIAG_16, KEYS_16};
 use starkryoshka_merkle::quaternary::{
     LEAF, LEAF16, NODE, Poseidon2Merkle4, Scratch, Tree, leaf, node,
 };
-use starkryoshka_transcript::poseidon2::{Digest, Poseidon2, encode};
+use starkryoshka_transcript::{
+    poseidon2::{Digest, Poseidon2, StageATranscript, encode},
+    protocol::Coins,
+};
+use starkryoshka_whir::WhirParams;
 use std::{fs, path::Path};
 
 /// Line length of the generated lists.
@@ -998,6 +1006,325 @@ fn drift() -> String {
     out
 }
 
+/// The fields of a schedule that a direct opening of two tables reads.
+fn schedule(out: &mut String, p: &WhirParams) {
+    let bytes = |x: &[u8]| -> String { format!("{x:?}") };
+    ok(writeln!(
+        out,
+        "def schedule : WhirSchedule := ⟨{}, {}, {}, {}, {},\n  {}, {}, {}⟩",
+        p.log_degree,
+        p.log_inv_rate,
+        bytes(p.folding_factors),
+        bytes(p.domain_shrink),
+        bytes(p.num_queries),
+        bytes(p.grinding_bits_queries),
+        bytes(p.num_ood_samples),
+        p.batch_size
+    ));
+}
+
+/// The layout, the schedule and the description of a key, which are all that a
+/// verifier knows of it but the program.
+fn verifier_key(out: &mut String, key: &Key) {
+    // The description does not depend on the program.
+    for program in [[Fp::ZERO; 4], digest(900), Aggregate::KEY.program] {
+        let other = Key { program, ..*key };
+        assert_eq!(ok(other.description()), ok(key.description()));
+    }
+    ok(writeln!(
+        out,
+        "def layout : Layout := {}",
+        tuple(&key.layout.sizes())
+    ));
+    schedule(out, &ok(key.policy.schedule()));
+    let description = ok(key.description());
+    numbers(out, "description", description.map(Fp::as_u64));
+}
+
+/// Both tapes of a recursive verifier, read in the order of its transcript, next
+/// to a native transcript.
+///
+/// This is no trace of the native verifier. The callers below write the order of
+/// all messages and challenges once more, after `verify` in `proof.rs` and
+/// `replay` in `core/whir`, which are not instrumented. That the native verifier
+/// has the same order is tested only through its acceptance of the same proof.
+struct Script<'a> {
+    circuit: &'a Circuit,
+    native: StageATranscript,
+    block: usize,
+    drawn: usize,
+}
+impl Script<'_> {
+    /// The next message, which both transcripts absorb.
+    fn message(&mut self, n: usize) -> Vec<Ef> {
+        let cell = |i| self.circuit.get(Var(Region::TapeIn, 4 * self.block + i));
+        let message: Vec<Ef> = (0..n).map(cell).collect();
+        ok(self.native.absorb_fields(b"", 0, &message));
+        self.block += n.div_ceil(4);
+        self.drawn = 0;
+        message
+    }
+    /// The next challenge, on which both agree.
+    fn draw(&mut self, accept: impl Fn(Ef) -> bool) -> Ef {
+        if self.drawn == 4 {
+            self.block += 1;
+            self.drawn = 0;
+        }
+        // Block `b` of the outputs follows block `b` of the inputs.
+        let at = 4 * self.block + self.drawn;
+        self.drawn += 1;
+        let x = self.circuit.get(Var(Region::TapeOut, at));
+        let native = ok(self.native.challenge_field_with_filter(b"", 0, accept));
+        assert_eq!(native, x);
+        x
+    }
+    fn draws(&mut self, n: usize) -> Vec<Ef> {
+        (0..n).map(|_| self.draw(|_| true)).collect()
+    }
+    /// The messages and coins of `n` folded variables.
+    fn folds(&mut self, n: usize) -> (Vec<Ef>, Vec<Ef>) {
+        let mut all = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            all.0.extend(self.message(2));
+            all.1.extend(self.draws(1));
+        }
+        all
+    }
+}
+
+/// A proof that [`verify`] accepts (`prove_child` asserts it), with all
+/// messages and challenges in the order of the script of `Rvm/Verifier.lean`,
+/// one opened leaf of each round, and one path. The recursive verifier reads
+/// the proof, and a native transcript gives the same challenges.
+fn verifier_sample(out: &mut String) {
+    let Proof { key, public, bytes } = prove_child(5, public(ZkVmId::Zisk, 1));
+    let p = ok(key.policy.schedule());
+    let words = public_words(public);
+    let mut c = Circuit::new(words);
+    let mut proof = ProofReader::new(&bytes);
+    let head = (key.program, words);
+    let description = ok(key.description());
+    recursion::verify(&mut c, key.layout, &p, description, head, &mut proof);
+
+    verifier_key(out, &key);
+    numbers(out, "program", key.program.map(Fp::as_u64));
+    numbers(out, "words", words.map(Fp::as_u64));
+    let outer = public_words(outer_statement(&key, public));
+    numbers(out, "outer", outer.map(Fp::as_u64));
+
+    let zero = [TRANSCRIPT_TAG, Fp::ZERO, Fp::ZERO, Fp::ZERO];
+    let mut t = Script {
+        circuit: &c,
+        native: StageATranscript::new(zero),
+        block: 0,
+        drawn: 4,
+    };
+    assert_eq!(
+        t.message(8 + PUBLIC_WORDS),
+        ok(native::statement(&key, &words))
+    );
+    elements(out, "mainCommit", &t.message(3));
+    let bus = t.draws(2);
+    elements(out, "auxCommit", &t.message(3));
+    let alpha = t.draws(1);
+    elements(out, "bus", &[&bus[..], &alpha].concat());
+    let rows = key.policy.row_log();
+    elements(out, "rho", &t.draws(rows));
+    let mut zerocheck = Vec::new();
+    let mut point = Vec::new();
+    for _ in 0..rows {
+        zerocheck.extend(t.message(DEGREE));
+        point.extend(t.draws(1));
+    }
+    elements(out, "zerocheck", &zerocheck);
+    elements(out, "point", &point);
+    let main: [Ef; MAIN_OPENINGS] = ok(t.message(MAIN_OPENINGS).try_into());
+    elements(out, "main", &main);
+    let aux: [Ef; AUX_OPENINGS] = ok(t.message(AUX_OPENINGS).try_into());
+    elements(out, "aux", &aux);
+    let eta = t.draw(|_| true);
+    element(out, "eta", eta);
+
+    // WHIR starts from the capacity.
+    let capacity = t.native.state();
+    numbers(out, "capacity", capacity.map(Fp::as_u64));
+    t.native = StageATranscript::new(capacity);
+    // `verify` gives the values of `aux_value` and `horner` to WHIR. The native
+    // `aux_value` is private to `proof.rs`, so this is the value of the recursive
+    // one on its tape. `verify` calls the native one and accepts the proof, which
+    // compares the two only indirectly. The value of `main` is compared here.
+    element(out, "auxValue", t.message(1)[0]);
+    let value = t.message(1)[0];
+    assert_eq!(value, native::value(&main, eta));
+    element(out, "mainValue", value);
+    elements(out, "weights", &t.draws(2));
+    whir_sample(out, &mut t, &p, (&point, eta));
+    query_sample(out, &c);
+    let challenges = ([bus[0], bus[1]], alpha[0]);
+    row_sample(out, &key, &words, challenges, &point, (&main, &aux));
+}
+
+/// The constraint at the opened row, which is the last claim of the zerocheck,
+/// as the value of the chips and the batch of the lookup equations.
+fn row_sample(
+    out: &mut String,
+    key: &Key,
+    words: &[Fp; PUBLIC_WORDS],
+    (bus, alpha): ([Ef; 2], Ef),
+    point: &[Ef],
+    (main, aux): (&[Ef; MAIN_OPENINGS], &[Ef; AUX_OPENINGS]),
+) {
+    let row = Row::new(
+        |i| main[i],
+        |i| main[COLS + i],
+        |i| aux[if i < 3 { i } else { 3 + i.saturating_sub(INV) }],
+        |i| aux[3 + 3 * PAIRS + i],
+    );
+    let mut r = some(Relation::new(
+        &mut Native,
+        &key.layout,
+        lift(key.program),
+        &words.map(Ef::from_base),
+        bus,
+        alpha,
+        |_, x| x.inv(),
+    ));
+    assert_eq!(r.public, ok(native::public_sum(key, words, bus)));
+    element(out, "publicSum", r.public);
+    let s = key.layout.selectors_at_point(&mut Native, point);
+    elements(out, "selectors", &s);
+    let value = air::evaluate(&key.layout, &mut Native, &row, &s, &r);
+    let chips = chips(&key.layout, (&row, &s, &r));
+    r.alpha[..CHIP_CONSTRAINTS].fill(Ef::ZERO);
+    let mut power = Ef::ONE;
+    for a in &mut r.alpha[CHIP_CONSTRAINTS..] {
+        *a = power;
+        power *= alpha;
+    }
+    let lookups = air::evaluate(&key.layout, &mut Native, &row, &s, &r);
+    assert_eq!(value, chips + alpha.pow(CHIP_CONSTRAINTS as u64) * lookups);
+    element(out, "rowChips", chips);
+    element(out, "rowLookups", lookups);
+}
+
+/// The rounds of the opening, and the functional at its coins.
+fn whir_sample(out: &mut String, t: &mut Script, p: &WhirParams, (point, eta): (&[Ef], Ef)) {
+    let rounds = p.folding_factors.len();
+    let folded: usize = p.folding_factors.iter().map(|&k| usize::from(k)).sum();
+    let closing = p.log_degree as usize - folded;
+    let [mut fold, mut coin, mut root, mut ood] = [const { Vec::new() }; 4];
+    let [mut answer, mut nonce, mut work, mut mix] = [const { Vec::new() }; 4];
+    let [mut query, mut value] = [const { Vec::new() }; 2];
+    let mut log_degree = p.log_degree;
+    let mut domain = p.log_degree + p.log_inv_rate;
+    let mut table = Vec::new();
+    for i in 0..rounds {
+        let (messages, coins) = t.folds(usize::from(p.folding_factors[i]));
+        fold.extend(messages);
+        coin.extend(coins);
+        log_degree -= u32::from(p.folding_factors[i]);
+        domain -= u32::from(p.domain_shrink[i]);
+        if i + 1 < rounds {
+            root.extend(t.message(2));
+            let shift = Fp::COSET_SHIFT.pow(1 << domain);
+            ood.push(t.draw(|x| {
+                x.pow(1 << log_degree) != Ef::ONE && x.pow(1 << domain) != Ef::from_base(shift)
+            }));
+            answer.extend(t.message(1));
+        } else {
+            table = t.message(1 << closing);
+        }
+        nonce.extend(t.message(1));
+        work.extend(t.draws(1));
+        let queries = usize::from(p.num_queries[i]);
+        query.extend((0..queries).map(|_| t.draw(|x| x.0[0] != Fp::MINUS_ONE)));
+        value.extend(t.message(queries));
+        mix.extend(t.draws(1));
+    }
+    let (messages, coins) = t.folds(closing);
+    fold.extend(messages);
+    coin.extend(coins);
+    for (name, items) in [
+        ("fold", &fold),
+        ("coin", &coin),
+        ("root", &root),
+        ("ood", &ood),
+        ("answer", &answer),
+        ("closing", &table),
+        ("nonce", &nonce),
+        ("work", &work),
+        ("query", &query),
+        ("value", &value),
+        ("mix", &mix),
+    ] {
+        elements(out, name, items);
+    }
+    // At the column `eta = 0` with zero coins only the first kernel is left, and
+    // at `eta = 1` both have the weight one.
+    let mut rows = coin[..point.len()].to_vec();
+    rows.resize(coin.len(), Ef::ZERO);
+    let [equal, both] = [Ef::ZERO, Ef::ONE].map(|eta| native::functional(point, eta, &rows));
+    elements(out, "kernels", &[equal, both - equal]);
+    element(out, "functional", native::functional(point, eta, &coin));
+}
+
+/// The leaves of the first query of rounds zero and one, and the path of the
+/// second one.
+fn query_sample(out: &mut String, c: &Circuit) {
+    let [tables, later] = [&c.folds[0][0], &c.folds[1][0]];
+    for (name, leaf) in ["auxLeaf", "mainLeaf"].into_iter().zip(tables.leaves) {
+        let leaf = some(leaf);
+        numbers(
+            out,
+            name,
+            (0..16).map(|k| c.get(leaf.at(k / 3)).0[k % 3].as_u64()),
+        );
+    }
+    let first = some(later.leaves[0]);
+    let cells: [Ef; 16] = core::array::from_fn(|k| c.get(first.at(k)));
+    elements(out, "leaf", &cells);
+    numbers(out, "leafDigest", ok(leaf(0, &cells)).map(Fp::as_u64));
+    let [from, to] = later.chains[0];
+    let nodes: Vec<_> = c.chain[from..=to]
+        .iter()
+        .filter_map(|link| Some((link.node?, link.input)))
+        .collect();
+    numbers(out, "positions", nodes.iter().map(|&(i, _)| i as u64));
+    let lanes = nodes.iter().flat_map(|&(_, mut lanes)| {
+        lanes[15] -= NODE;
+        lanes.map(Fp::as_u64)
+    });
+    numbers(out, "nodes", lanes);
+    numbers(
+        out,
+        "indices",
+        c.folds
+            .iter()
+            .flatten()
+            .map(|f| c.get(f.index).0[0].as_u64()),
+    );
+}
+
+/// The key of the children and one small proof.
+fn verifier() -> String {
+    let mut out = String::from(
+        "-- Generated by lean_export_in_sync. Do not edit.\nimport Rvm.Layout\n\
+         import Rvm.Schedule\n\nnamespace Rvm.Compiled.Verifier\n\n\
+         /-! `Child::key` without its program. -/\nnamespace Child\n",
+    );
+    verifier_key(&mut out, &Child::key([Fp::ZERO; 4]));
+    // The schedule of a proof of either aggregate. `Machines` has the layouts.
+    let policy = Aggregate::KEY.policy;
+    assert_eq!(policy, Aggregate4::KEY.policy);
+    out += "end Child\n\n\
+        /-! `Aggregate::KEY.policy`, which is that of `Aggregate4::KEY`. -/\nnamespace Bridge\n";
+    schedule(&mut out, &ok(policy.schedule()));
+    out += "end Bridge\n\n/-! A proof of a small machine. -/\nnamespace Sample\n";
+    verifier_sample(&mut out);
+    out += "end Sample\n\nend Rvm.Compiled.Verifier\n";
+    out
+}
+
 pub(super) fn check() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/rvm/Rvm/Compiled");
     let update = std::env::var("UPDATE_LEAN_EXPORTS").as_deref() == Ok("1");
@@ -1006,6 +1333,7 @@ pub(super) fn check() {
         ("Commit", commitments()),
         ("Production", production()),
         ("Drift", drift()),
+        ("Verifier", verifier()),
         ("Poseidon2Keys", poseidon2()),
     ] {
         let path = dir.join(format!("{file}.lean"));

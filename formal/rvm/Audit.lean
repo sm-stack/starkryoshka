@@ -11,11 +11,11 @@ namespace Audit
 `Classical.choice` is only for the modules with ring identities, because the
 certificates of core's `grobner` depend on it, and for what follows from them. `Memory`
 also calls `Classical.byContradiction` itself, in `Bus.supplier` and `Trace.flag_one`.
-The commitment with its extractors, the circuit semantics, the packing, the error budget,
-the exported data and its comparison with the models are constructive, and so are the
-specification and `constructive_security_claims`. A module of the specification has no
-proof that a person wrote, and imports exactly `imports`, so that its text shows what it
-depends on. -/
+The commitment with its extractors, the circuit semantics, the packing, the schedule of
+WHIR, the error budget, the exported data and its comparison with the models are
+constructive, and so are the specification and `constructive_security_claims`. A module of
+the specification has no proof that a person wrote, and imports exactly `imports`, so that
+its text shows what it depends on. -/
 structure Policy where
   root : Bool := false
   classical : Bool := false
@@ -25,10 +25,12 @@ structure Policy where
 def specs : List (Name × List Name) :=
   [(`Rvm.Spec.Types, [`Rvm.Field, `Rvm.Rat]),
     (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Chain, `Rvm.Compiled.Budget,
-      `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production]),
+      `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production,
+      `Rvm.Compiled.Verifier, `Rvm.Children]),
     (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
-      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.Transcript])]
+      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.Transcript,
+      `Rvm.Schedule, `Rvm.Verifier, `Rvm.Children])]
 
 def policy? (m : Name) : Option Policy :=
   if m == `Rvm then
@@ -36,11 +38,11 @@ def policy? (m : Name) : Option Policy :=
   else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Pack, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
       `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Production,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Budget, `Rvm.Compiled.Poseidon2Keys,
-      `Rvm.SecurityClaimsConstructive].contains m then
+      `Rvm.Compiled.Verifier, `Rvm.Schedule, `Rvm.SecurityClaimsConstructive].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
       `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain,
-      `Rvm.Trace, `Rvm.Transcript, `Rvm.SecurityClaims].contains m then
+      `Rvm.Trace, `Rvm.Transcript, `Rvm.Verifier, `Rvm.Children, `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else
     (specs.lookup m).map fun imports => { imports }

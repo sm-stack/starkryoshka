@@ -179,6 +179,10 @@ The following obligations are specific to aggregation.
     its leaves, at one index, and folds their combination over the coset of the point;
   - that the transcript permutations are an overwrite sponge over the first tape with the
     given restarts;
+  - that the formulas of the recursive verifier equal those of the native one, and that its
+    rows imply the native checks of the transcript, the zerocheck, the work, all Merkle
+    paths, all folds and the last equation of WHIR (`recursive_verifier_sound`), except for
+    the two named below;
   - soundness and completeness of the `leaf` and `commit` rows inside the programs of
     both keys (`aggregate_k2_k4_commit_sound_complete_and_separated`), read from the
     packed program chunks that a Rust test exports.
@@ -195,16 +199,46 @@ The following obligations are specific to aggregation.
   to be the sponge hash of what the trace absorbs. That this is the program of the key is
   the collision resistance of the sponge.
 
-  The models are hand-written, and Lean compares them with Rust at one sample: the whole
-  constraint at one row, one permutation, the tree hashes, one path of two levels and the
-  public hash of one batch of two and of four children. In the model the next row and the
-  running sum read zero after the last row, because the shifted kernel of the prover does
-  not wrap around. The sample cannot detect another rule there.
+  If such a trace also satisfies the rows of the recursive verifier for each child
+  (`ChildVerifier`), then each committed statement has a proof that passes the checks of the
+  native verifier under the key of the children (`accepted_aggregate_verifies_children`).
+  Two checks of the native verifier are missing in the circuit, so they are missing here.
+  The circuit takes the first point out of the domain, where the native verifier draws again
+  if the point is in the folded-polynomial subgroup or the shifted evaluation coset. And it
+  does not constrain the last lane of each root, the first values of the tables and the
+  nonces to base elements. A proof is `Regular` if it passes these two as well. The error
+  analysis has to cover an opening without them.
 
-  That an accepted trace exists is not mechanized. The recursive verifier of each child is
-  not put together from its rows, and the step from many challenges to one and Fiat–Shamir
-  are outside, so the package does not prove that the children are valid. The claims with
-  all hypotheses are in [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
+  In the model of the native verifier each query has its own path. Rust removes duplicate
+  indices and hashes one shared tree. The native Rust verifier accepts a `Regular` proof,
+  unless two of its openings yield a collision of the Merkle leaf or node hash. Lean proves
+  that without such a collision all openings of a tree agree
+  (`openings_form_one_tree_or_collide`), and the rest is read off the Rust code.
+
+  `shrink_wrapper_sound` is about the program that proves one verification again, for the
+  generic machine and for both aggregates with their restarts. It assumes the rows of the
+  recursive verifier (`RecursiveVerifier.Satisfies`) and of the compression (`ShrinkWrapper`),
+  and does not derive them from an accepted trace. Then every inner statement with the outer
+  public words passes the same checks, or gives a collision of `quaternaryLeaf8`.
+
+  That the compiled programs have the rows of `ChildVerifier` is a hypothesis and not
+  proved. They have 2,870 program rows for two children and 5,741 for four. Lean has 273 and
+  547 of them, those of the commitment and the second row of every fold.
+
+  The models are hand-written, and Lean compares them with Rust at one sample: the whole
+  constraint at one row, one permutation, the tree hashes, one path of two levels, the
+  public hash of one batch of two and of four children, and parts of the native verifier on
+  one accepted proof of a small machine. In the model the next row and the running sum read
+  zero after the last row, because the shifted kernel of the prover does not wrap around.
+  The sample cannot detect another rule there.
+
+  That an accepted trace exists is not mechanized, and neither is that a proof exists which
+  the model of the native verifier accepts. The step from many challenges to one,
+  Fiat–Shamir, and the soundness of the zerocheck and WHIR of a child are outside. So the
+  package does not prove that the children are valid. The lower layers of `soundcalc`, the
+  Solidity contracts and the step from the Tarn verifier to S-28 are outside as well. The
+  claims with all hypotheses are in
+  [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
 - **Mechanized budget.** The same package proves these statements about two and
   four children in exact arithmetic. All other figures of this section and the
   next come from `soundcalc` alone.

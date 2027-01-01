@@ -1,11 +1,13 @@
 import Rvm.Aggregate
 import Rvm.Chain
+import Rvm.Children
 import Rvm.Drift
 import Rvm.Production
 import Rvm.SecurityClaims
 import Rvm.Soundness
 import Rvm.Trace
 import Rvm.Transcript
+import Rvm.Verifier
 
 #print axioms Rvm.constructive_security_claims
 #print axioms Rvm.algebraic_security_claims
@@ -186,6 +188,14 @@ import Rvm.Transcript
 #print axioms Rvm.compiled_terms_agree
 #print axioms Rvm.compiled_lookups_agree
 #print axioms Rvm.compiled_constraint_agrees
+#print axioms Rvm.compiled_verifier_formulas_agree
+#print axioms Rvm.compiled_outer_statement_agrees
+#print axioms Rvm.compiled_extension_leaf_agrees
+#print axioms Rvm.compiled_transcript_agrees
+#print axioms Rvm.compiled_zerocheck_agrees
+#print axioms Rvm.compiled_query_agrees
+#print axioms Rvm.compiled_sample_regular
+#print axioms Rvm.compiled_terminal_agrees
 
 #print axioms Rvm.Q.le_iff
 #print axioms Rvm.Q.lt_iff
@@ -353,8 +363,10 @@ import Rvm.Transcript
 
 #print axioms Rvm.Digest.lane_ofLanes
 #print axioms Rvm.Digest.ext_lane
+#print axioms Rvm.quaternaryLeaf_congr
 #print axioms Rvm.quaternaryLeaf_eight
 #print axioms Rvm.pathIndex_lt
+#print axioms Rvm.pow_mul
 #print axioms Rvm.generator_levels
 #print axioms Rvm.path_empty
 #print axioms Rvm.FoldRow.Opens.holds
@@ -388,3 +400,32 @@ import Rvm.Transcript
 #print axioms Rvm.transcriptInput_segment
 #print axioms Rvm.Trace.Accepted.tape_outputs
 #print axioms Rvm.Trace.Accepted.transcript_tape
+
+#print axioms Rvm.tape_runs_sponge
+#print axioms Rvm.horner_matches_native
+#print axioms Rvm.aux_value_matches_native
+#print axioms Rvm.zerocheck_matches_native
+#print axioms Rvm.multilinear_matches_native
+#print axioms Rvm.eq_table_and_functional_matches_native
+#print axioms Rvm.sumcheck_matches_native
+#print axioms Rvm.read_fold_matches_chip
+#print axioms Rvm.equality_chain_sound
+#print axioms Rvm.whir_claims_match_native
+#print axioms Rvm.whir_matches_native
+#print axioms Rvm.Verifier.extension_leaf_eq
+#print axioms Rvm.Verifier.openings_consistent_or_collide
+#print axioms Rvm.Verifier.Checks.openings_consistent
+#print axioms Rvm.script_blocks
+#print axioms Rvm.zerocheck_equation_iff
+#print axioms Rvm.Verifier.Checks.accepts
+#print axioms Rvm.recursive_verifier_sound
+
+#print axioms Rvm.outer_statement_is_leaf
+#print axioms Rvm.Trace.Accepted.recursive_verifier
+#print axioms Rvm.child_key_fits
+#print axioms Rvm.aggregate_keys_fit
+#print axioms Rvm.child_schedule_rounds
+#print axioms Rvm.child_ports_are_transcript_cells
+#print axioms Rvm.accepted_aggregate2_verifies_children
+#print axioms Rvm.accepted_aggregate4_verifies_children
+#print axioms Rvm.shrink_wrapper_sound
