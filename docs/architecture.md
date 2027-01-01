@@ -368,6 +368,21 @@ end in the same two programs, and the calculator refuses the leanPCS pairs whose
 [client error](security.md#flat-aggregation) takes them below 129 bits. Whoever
 fills the allowlist must decide that from the first program and the inner key.
 
+**Checks.** Every program that verifies an `AGG_*` proof makes all checks of the
+native verifier. It constrains the cells that the native one decodes as base
+elements, and it refuses points out of the domain that the native one draws again.
+The policy of the verified key selects the mode, `recursion::Checks`:
+
+| Verified proof | Program | Mode | Base element |
+|---|---|---|---|
+| Children n20, `AGG_SHRINK_N20` | `Aggregate`, `Aggregate4` | `Digits` | 3 digit rows |
+| Bridges and aggregate n22, `AGG_BRIDGE_N22` | leaf and aggregate shrink n20 | `Powers` | 64 squarings |
+| All others | single chains, fixed n19 core | `Legacy` | not checked |
+
+The legacy mode keeps the programs of the registered single chains and the wiring
+image of the core, which the L1 verifier pins. See the
+[security analysis](security.md#flat-aggregation) for what it leaves open.
+
 **Machine.** The generic machine starts one transcript. `Aggregate` is a
 separate AIR with its own protocol tag. It sets the capacity to
 `[TRANSCRIPT_TAG, 0, 0, 0]` at a second fixed transcript block, whose position
@@ -375,9 +390,9 @@ is part of the protocol description. It adds no constraint and no lookup.
 
 | Aggregate n22 | Value |
 |---|---:|
-| Occupied rows of 65,536 | 16,418 |
-| Addressable cells of 32,768 | 12,480 |
-| Permutations: program hash, transcript, chains | 978, 403, 2,874 |
+| Occupied rows of 65,536 | 16,630 |
+| Addressable cells of 32,768 | 12,672 |
+| Permutations: program hash, transcript, chains | 1,012, 403, 2,874 |
 | Second transcript starts at block | 201 |
 | Constraints, degree, lookup terms per row | 82, 8, 24 |
 
@@ -433,12 +448,12 @@ layers above it are those of the aggregate of two. Its programs differ, so
 
 | Aggregate n22 of four | Value |
 |---|---:|
-| Occupied rows of 65,536 | 32,751 |
-| Addressable cells of 32,768 | 24,672 |
-| Permutations: program hash, transcript, chains | 1,935, 805, 5,748 |
+| Occupied rows of 65,536 | 33,160 |
+| Addressable cells of 32,768 | 25,056 |
+| Permutations: program hash, transcript, chains | 2,000, 805, 5,748 |
 | Later transcripts start at blocks | 201, 402, 603 |
 | Constraints, degree, lookup terms per row | 82, 8, 24 |
-| Shrink verifier rows of 16,384, before padding | 13,113 |
+| Shrink verifier rows of 16,384, before padding | 13,856 |
 
 The positions of the restarts are part of the protocol description, which the
 program of the shrink machine holds as a constant. `Aggregate4::SHRINK_PROGRAM`

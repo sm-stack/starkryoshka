@@ -55,17 +55,17 @@ pub const AGG_LEAF_V1: Fp = Fp::from_u64(0x4147_474c_0000_0001);
 /// bridge that the security bound requires. It says nothing about the client,
 /// nor about the work of the first proof, see [`Aggregate4::admits`].
 pub const AGG_SHRINK_PROGRAM: Digest = [
-    Fp::from_u64(0x97be_8efd_e210_e5f0),
-    Fp::from_u64(0x0185_ec4f_89be_24e2),
-    Fp::from_u64(0x03f9_b319_1ea3_f5a5),
-    Fp::from_u64(0xabe0_48b2_b472_0828),
+    Fp::from_u64(0xeb65_bf07_d65b_2171),
+    Fp::from_u64(0x4332_1c04_468e_5bce),
+    Fp::from_u64(0x456c_91d2_4bd5_0751),
+    Fp::from_u64(0xc8d7_c337_ceaa_4d29),
 ];
 /// [`AGG_SHRINK_PROGRAM`] for an N26 first proof, whose bridge is larger.
 pub const AGG_SHRINK_N26_PROGRAM: Digest = [
-    Fp::from_u64(0x6123_6558_740d_b450),
-    Fp::from_u64(0x389c_e2b8_4ac2_4889),
-    Fp::from_u64(0x83db_70c8_2ad4_da9a),
-    Fp::from_u64(0x8f90_7f60_6b8b_138d),
+    Fp::from_u64(0xfa4a_4c73_615f_d8e9),
+    Fp::from_u64(0x90a2_a902_866e_012e),
+    Fp::from_u64(0x4c3f_d2a6_afad_b5cb),
+    Fp::from_u64(0xaef4_5529_160d_0ded),
 ];
 
 /// The generic machine with a second transcript.
@@ -88,34 +88,34 @@ impl Aggregate {
         layout: Self {
             layout: Layout {
                 row_log: 16,
-                hash: 978,
+                hash: 1012,
                 transcript: 403,
                 chain: 2874,
                 base_folds: 60,
                 ext_folds: 93,
-                digits: 236,
+                digits: 290,
                 equality: 266,
-                dots: 1003,
+                dots: 1012,
                 sboxes: 75,
-                gates: 984,
-                constants: 16,
-                memory: 780,
+                gates: 1019,
+                constants: 17,
+                memory: 792,
             },
             restart: 201,
         },
         program: [
-            Fp::from_u64(12_991_702_504_495_989_735),
-            Fp::from_u64(14_124_040_849_419_724_094),
-            Fp::from_u64(1_332_965_214_861_252_939),
-            Fp::from_u64(10_652_731_506_390_300_921),
+            Fp::from_u64(17_511_214_228_234_945_196),
+            Fp::from_u64(2_059_350_146_278_432_644),
+            Fp::from_u64(11_962_646_444_481_886_034),
+            Fp::from_u64(5_218_216_581_694_596_672),
         ],
     };
     /// Program digest of the machine that shrinks an aggregate.
     pub const SHRINK_PROGRAM: Digest = [
-        Fp::from_u64(2_783_254_437_283_063_583),
-        Fp::from_u64(13_587_123_928_773_988_720),
-        Fp::from_u64(3_360_611_188_966_390_120),
-        Fp::from_u64(10_289_770_993_569_773_950),
+        Fp::from_u64(1_077_901_314_968_356_570),
+        Fp::from_u64(16_238_981_973_310_742_941),
+        Fp::from_u64(18_030_711_279_875_482_744),
+        Fp::from_u64(5_976_194_668_578_874_944),
     ];
 
     /// Programs of the chain to register for [`ZkVmId::Aggregate`].
@@ -253,35 +253,35 @@ impl Aggregate4 {
         layout: Self {
             layout: Layout {
                 row_log: 16,
-                hash: 1935,
+                hash: 2000,
                 transcript: 805,
                 chain: 5748,
                 base_folds: 120,
                 ext_folds: 186,
-                digits: 475,
+                digits: 583,
                 equality: 532,
-                dots: 2006,
+                dots: 2024,
                 sboxes: 150,
-                gates: 1966,
-                constants: 16,
-                memory: 1542,
+                gates: 2031,
+                constants: 17,
+                memory: 1566,
             },
             restarts: [201, 402, 603],
         },
         program: [
-            Fp::from_u64(12_500_566_779_493_001_057),
-            Fp::from_u64(11_458_922_074_593_295_995),
-            Fp::from_u64(7_594_584_898_140_653_495),
-            Fp::from_u64(1_239_458_049_109_872_523),
+            Fp::from_u64(15_487_515_212_971_660_853),
+            Fp::from_u64(2_464_399_915_912_279_333),
+            Fp::from_u64(521_721_296_332_752_488),
+            Fp::from_u64(3_137_201_323_818_375_742),
         ],
     };
     /// Program digest of the machine that shrinks an aggregate of four. It
     /// binds the description of [`Self::KEY`] and so the restarts.
     pub const SHRINK_PROGRAM: Digest = [
-        Fp::from_u64(10_608_116_377_217_996_061),
-        Fp::from_u64(17_911_392_244_828_569_468),
-        Fp::from_u64(13_243_997_579_827_096_512),
-        Fp::from_u64(13_871_928_398_050_217_221),
+        Fp::from_u64(12_396_406_223_625_344_405),
+        Fp::from_u64(5_663_404_897_097_484_934),
+        Fp::from_u64(14_934_761_588_848_653_544),
+        Fp::from_u64(14_579_839_267_671_649_013),
     ];
 
     /// Programs of the chain to register for [`ZkVmId::Aggregate`]. The inner

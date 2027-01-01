@@ -43,7 +43,7 @@ fn aggregate4_machine_is_fixed() {
     let air = Aggregate4::KEY.layout;
     let l = air.layout;
     assert!(air.is_valid());
-    assert_eq!((l.used_rows(), PORTS * l.memory), (32_751, 24_672));
+    assert_eq!((l.used_rows(), PORTS * l.memory), (33_160, 25_056));
     assert!(l.used_rows() <= 1 << 16 && PORTS * l.memory <= MAX_CELLS);
     // Four standalone transcripts and the terminal block.
     assert_eq!(air.restarts, [201, 402, 603]);
@@ -60,17 +60,7 @@ fn aggregate4_machine_is_fixed() {
         shrink_key(Policy::CORE_SHRINK_N19, &shrunk),
         Ok(Key::CORE_SHRINK)
     );
-    let blank = &mut ProofReader::blank();
-    let (_, c) = ok(shrink(
-        &Aggregate4::KEY,
-        public(ZkVmId::Aggregate, 1),
-        blank,
-    ));
-    let used = some(c.finish(14)).layout;
-    assert_eq!(used.used_rows(), 13_113);
-    for (used, room) in used.sizes().into_iter().zip(Layout::SHRINK_N20.sizes()) {
-        assert!(used <= room);
-    }
+    assert_eq!(footprint(&Aggregate4::KEY), [13_856, 158, 916, 604]);
 
     // Neither size stands in for the other.
     for (a, b) in Aggregate4::programs().iter().zip(&Aggregate::programs()) {

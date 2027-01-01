@@ -2,6 +2,7 @@
 
 extern crate std;
 
+mod checks;
 mod four;
 mod lean_export;
 
@@ -15,7 +16,9 @@ use crate::{
     gadgets::U,
     layout::{DEGREE, MAX_CELLS, PORTS, TERMS},
     proof::{prove, public_words, run, verify},
-    recursion::{ProofReader, Statement, complete, outer_statement, shrink, shrink_key},
+    recursion::{
+        Checks, ProofReader, Statement, complete, outer_statement, shrink, shrink_key, shrink_with,
+    },
     registry::Registry,
     tests::{ext, ok, selectors_agree, some},
     witness::{Trace, auxiliary, violations},
@@ -99,13 +102,25 @@ fn machine(layout: Layout, claim: PublicInputs, children: [Child; ARITY]) -> Mac
     ok(Machine::new(POLICY, ok(circuit(shape, claim, children))))
 }
 
+/// Used rows, digit rows, gate rows and memory rows of the shrink program for
+/// `key`, before its padding to [`Layout::SHRINK_N20`].
+fn footprint<M: Air>(key: &Key<M>) -> [usize; 4] {
+    let blank = &mut ProofReader::blank();
+    let (_, c) = ok(shrink(key, public(ZkVmId::Aggregate, 1), blank));
+    let used = some(c.finish(14)).layout;
+    for (used, room) in used.sizes().into_iter().zip(Layout::SHRINK_N20.sizes()) {
+        assert!(used <= room);
+    }
+    [used.used_rows(), used.digits, used.gates, used.memory]
+}
+
 #[test]
 fn aggregate_machine_is_fixed() {
     assert_eq!(key(), Ok(Aggregate::KEY));
     let air = Aggregate::KEY.layout;
     let l = air.layout;
     assert!(air.is_valid());
-    assert_eq!((l.used_rows(), PORTS * l.memory), (16_418, 12_480));
+    assert_eq!((l.used_rows(), PORTS * l.memory), (16_630, 12_672));
     assert!(l.used_rows() <= 1 << 16 && PORTS * l.memory <= MAX_CELLS);
     // `soundcalc/tests/test_aggregate.py` reads these numbers.
     assert_eq!(l.transcript, 2 * air.restart + 1);
@@ -118,14 +133,8 @@ fn aggregate_machine_is_fixed() {
         shrink_key(Policy::CORE_SHRINK_N19, &shrunk),
         Ok(Key::CORE_SHRINK)
     );
-    // Occupied blocks of the shrink verifier before its padding.
-    let blank = &mut ProofReader::blank();
-    let (_, c) = ok(shrink(&Aggregate::KEY, public(ZkVmId::Aggregate, 1), blank));
-    let used = some(c.finish(14)).layout;
-    std::println!("shrink verifier {} rows, {used:?}", used.used_rows());
-    for (used, room) in used.sizes().into_iter().zip(Layout::SHRINK_N20.sizes()) {
-        assert!(used <= room);
-    }
+    // Of 16,384 rows, 160 digit rows, 961 gate rows and 1,160 memory rows.
+    assert_eq!(footprint(&Aggregate::KEY), [13_820, 158, 906, 600]);
 
     // Neither key accepts the schedule of the other.
     let descriptions = [
@@ -275,6 +284,13 @@ fn heterogeneous_children_end_to_end() {
     assert_eq!(outer, outer_statement(&key, claim));
     let shrunk = ok(complete(Policy::insecure_test_only(12), c));
     assert_eq!(failing(&shrunk.trace(), outer), []);
+    // So does the one with every check, which the policy of a real aggregate
+    // selects.
+    let reader = &mut ProofReader::new(&bytes);
+    let (_, c) = ok(shrink_with(Checks::Powers, &key, claim, reader));
+    let strict = ok(complete(Policy::insecure_test_only(12), c));
+    assert_eq!(failing(&strict.trace(), outer), []);
+    assert_ne!(strict.program_digest(), shrunk.program_digest());
     let (_, c) = ok(shrink(&moved, claim, &mut ProofReader::new(&bytes)));
     let shrunk = ok(complete(Policy::insecure_test_only(12), c));
     assert_ne!(failing(&shrunk.trace(), outer_statement(&moved, claim)), []);
@@ -441,8 +457,10 @@ fn the_leaf_key_binds_the_bridge_schedule() {
     };
     let weak = program(Policy::AGG_SHRINK_N20, Policy::BRIDGE_N22);
     let strong = program(Policy::AGG_SHRINK_N20, Policy::AGG_BRIDGE_N22);
-    assert_eq!(weak, program(Policy::SHRINK_N20, Policy::BRIDGE_N22));
     assert_ne!(weak, strong);
+    // The program does not depend on the work of the proof that it makes.
+    assert_eq!(weak, program(Policy::SHRINK_N20, Policy::BRIDGE_N22));
+    assert_eq!(strong, program(Policy::SHRINK_N20, Policy::AGG_BRIDGE_N22));
 }
 
 /// Each first proof of VM ID 3 gives one of two bridge layouts, by its size.
@@ -490,6 +508,13 @@ fn leaf_shrink_programs_cover_both_first_proof_sizes() {
             let expected = [AGG_SHRINK_PROGRAM, AGG_SHRINK_N26_PROGRAM];
             assert_eq!(last(Policy::AGG_BRIDGE_N22), expected[usize::from(large)]);
             assert!(!expected.contains(&last(Policy::BRIDGE_N22)));
+            let used = footprint(&Key {
+                policy: Policy::AGG_BRIDGE_N22,
+                layout: bridge.layout,
+                program: bridge.program_digest(),
+            });
+            let expected = [[13_814, 158, 897, 599], [13_832, 158, 899, 600]];
+            assert_eq!(used, expected[usize::from(large)]);
         }
         large
     }
@@ -537,7 +562,7 @@ fn leaf_shrink_programs_match_solidity() {
     ];
     assert_eq!(
         hex(ok(aggregate_public_hash(&batch))),
-        "0x3783b8b31b20e0c2fa04faa4480325f15bdc51cd06c781f2e27c7ccc71a2bf9b"
+        "0xaf92dd3ddacbd08aad57f67e7b7cfcd2640a2ca302e39a6e93c2c2d13bc61487"
     );
 }
 
@@ -673,6 +698,7 @@ fn independent_proofs_need_the_restart() {
             let reader = &mut ProofReader::new(&p.bytes);
             crate::recursion::verify(
                 &mut c,
+                Checks::Digits,
                 p.key.layout,
                 &schedule,
                 description,
@@ -722,6 +748,7 @@ fn base_elements_are_exact() {
         for x in boundary {
             let x = c.witness(Ef::from_u64(x));
             c.base_element(x);
+            c.base_power(x);
         }
         for x in [0, 255, u64::from(u16::MAX)] {
             let x = c.witness(Ef::from_u64(x));
@@ -733,14 +760,10 @@ fn base_elements_are_exact() {
         for x in boundary {
             let mut x = Ef::from_u64(x);
             x.0[limb] = Fp::ONE;
-            for short in [false, true] {
+            for check in [Circuit::short, Circuit::base_element, Circuit::base_power] {
                 let (rows, l) = small_circuit(|c| {
                     let x = c.witness(x);
-                    if short {
-                        c.short(x);
-                    } else {
-                        c.base_element(x);
-                    }
+                    check(c, x);
                 });
                 assert_eq!(rows.len(), 1);
                 let checks = l.digits_start()..l.memory_start();

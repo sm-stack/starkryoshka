@@ -52,8 +52,8 @@ def work : Nat := 24
 
 /-- Row bits, rows, cells, constraints, degree, terms per row, public terms and
 tuple degree of the aggregate of two, then of four. -/
-def relation2 : List Nat := [16, 16418, 12480, 82, 8, 24, 9, 7]
-def relation4 : List Nat := [16, 32751, 24672, 82, 8, 24, 9, 7]
+def relation2 : List Nat := [16, 16630, 12672, 82, 8, 24, 9, 7]
+def relation4 : List Nat := [16, 33160, 25056, 82, 8, 24, 9, 7]
 
 /-- `aggregate_layer(AIR)`. -/
 def aggregateLayer2 : Q := ⟨

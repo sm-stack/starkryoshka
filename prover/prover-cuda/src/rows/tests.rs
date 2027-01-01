@@ -489,7 +489,7 @@ fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
         ..air
     };
     let machines = [air, moved].map(Machine::Aggregate);
-    restart_rows(backend, two, machines, &[201], &[2936, 3539])?;
+    restart_rows(backend, two, machines, &[201], &[3038, 3641])?;
 
     // These leaves are not admitted for four children. The rows do not care.
     let four = joined([0, 1, 1, 0], Aggregate4::KEY, aggregate4)?;
@@ -505,7 +505,7 @@ fn aggregate_rows(backend: Option<&dyn Accelerator>) -> Result<()> {
         four,
         machines,
         &[201, 402, 603],
-        &[5807, 6410, 7013, 7616],
+        &[6002, 6605, 7208, 7811],
     )
 }
 

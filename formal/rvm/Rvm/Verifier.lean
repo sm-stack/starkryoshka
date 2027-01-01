@@ -1,3 +1,4 @@
+import Rvm.Frobenius
 import Rvm.Schedule
 import Rvm.Transcript
 
@@ -10,11 +11,16 @@ WHIR with their work, queries, Merkle paths and folds. `RecursiveVerifier.Satisf
 the meaning that `Rvm.Trace` proves for it.
 
 The two compute the same values with different formulas (the `_matches_native` theorems).
-`recursive_verifier_sound` says that the rows imply the native checks for the same statement.
-There are two exceptions, which `Verifier.Regular` states. The recursive verifier takes the
-first point out of the domain, where the native one draws again until `outside` holds. And it
-does not constrain all cells to base elements that the native one decodes as such.
-`Checks false` is what holds without them.
+`recursive_verifier_sound` says that the rows imply all native checks for the same statement.
+It is about the programs with the rows of `RecursiveVerifier.CheckRows`: those that verify a
+proof of an aggregate, of its children or of a bridge to them. In Rust these are all proofs
+with a policy `AGG_*`.
+
+The programs for other proofs do not have these rows, and the key of the fixed core is one of
+them. `legacy_recursive_verifier_sound` is what holds there. Two checks are missing, which
+`Verifier.Regular` states. Such a program takes the first point out of the domain, where the
+native verifier draws again until `outside` holds. And it does not constrain all cells to base
+elements that the native one decodes as such. `Checks false` is the rest.
 
 `Verifier.Accepts` is a model with expanded paths: every query has its own leaf and its own
 whole path. Rust removes duplicate indices (`Queries::sample`) and hashes one shared tree
@@ -26,8 +32,9 @@ openings: without such a collision all of them agree wherever their paths meet.
 The machine is a layout with any list of restarts. The generic machine has none, and those of
 the aggregates have one and three.
 
-The rows also refuse some proofs that the native verifier accepts: a digit row takes no lane
-`-1` as work. So the theorems about whole verifiers are implications. That a program has
+The rows also refuse some proofs that the native verifier accepts. A digit row takes no lane
+`-1` as work, and a first point out of the domain that the native verifier would draw again
+has no witness. So the theorems about whole verifiers are implications. That a program has
 these rows is not a subject of this module. -/
 namespace Rvm
 
@@ -362,11 +369,6 @@ def horner (x : Ef) : Nat → (Nat → Ef) → Ef
   | 1, c => c 0
   | n + 2, c => horner x (n + 1) (fun i => c (i + 1)) * x + c 0
 
-/-- `squares`: `eta^(2^i)`. -/
-def squares (eta : Ef) : Nat → Ef
-  | 0 => eta
-  | i + 1 => squares eta i * squares eta i
-
 /-- The claim before zerocheck round `n`. -/
 def zerocheck (rho point : Nat → Ef) (m : Nat → Nat → Ef) : Nat → Ef
   | 0 => 0
@@ -375,8 +377,8 @@ def zerocheck (rho point : Nat → Ef) (m : Nat → Nat → Ef) : Nat → Ef
 
 /-- `aux_value`. -/
 def auxValue (aux : Nat → Ef) (eta : Ef) : Ef :=
-  squares eta 2 * squares eta 4 * horner eta 36 (fun i => aux (3 + i)) +
-    squares eta 6 * horner eta 3 (fun i => aux (39 + i)) + horner eta 3 aux
+  pow2 eta 2 * pow2 eta 4 * horner eta 36 (fun i => aux (3 + i)) +
+    pow2 eta 6 * horner eta 3 (fun i => aux (39 + i)) + horner eta 3 aux
 
 /-- `eq_table`: entry `i` after `n` coordinates. -/
 def eqTable (point : Nat → Ef) : Nat → Nat → Ef
@@ -447,15 +449,11 @@ theorem horner_matches_native (x : Ef) : ∀ (n : Nat) (c : Nat → Ef),
     show _ = c 0 + x * batch x (n + 1) fun i => c (i + 1)
     grobner
 
-private theorem squares_eq (eta : Ef) : ∀ i, squares eta i = eta ^ 2 ^ i
-  | 0 => (Semiring.pow_one eta).symm
-  | i + 1 => by rw [squares, squares_eq eta i, ← Semiring.pow_add, Nat.pow_succ, Nat.mul_two]
-
 /-- The recursive `aux_value`: `eta^4 eta^16` is the place of the first pair, and `eta^64` that
 of the next row. -/
 theorem aux_value_matches_native (aux : Nat → Ef) (eta : Ef) :
     auxValue aux eta = Verifier.auxValue aux eta := by
-  simp only [auxValue, Verifier.auxValue, horner_matches_native, squares_eq, ← Semiring.pow_add]
+  simp only [auxValue, Verifier.auxValue, horner_matches_native, pow2_eq, ← Semiring.pow_add]
   show eta ^ 20 * _ + eta ^ 64 * _ + _ = _
   grobner
 
@@ -561,7 +559,7 @@ theorem eq_table_and_functional_matches_native :
     (∀ (point : Nat → Ef) (n i : Nat), i < 2 ^ n → eqTable point n i = rowAtPoint point i n) ∧
     (∀ (n : Nat) (table point : Nat → Ef), multilinear n table point = mle point n table) ∧
     ∀ (rowLog : Nat) (point : Nat → Ef) (eta : Ef) (coins : Nat → Ef),
-      functional rowLog point (squares eta) coins =
+      functional rowLog point (pow2 eta) coins =
         Verifier.functional rowLog point eta coins := by
   refine ⟨fun point n _ => eqTable_eq point n, multilinear_matches_native,
     fun rowLog point eta coins => ?_⟩
@@ -570,7 +568,7 @@ theorem eq_table_and_functional_matches_native :
   generalize Verifier.kernels point coins rowLog = k
   generalize e : (fun b => coins (rowLog + b)) = cols
   have at_ (b : Nat) : coins (rowLog + b) = cols b := congrFun e b
-  simp only [at_, squares_eq]
+  simp only [at_, pow2_eq]
   have all := columns_eq cols eta 6
   have sixteen := columns_eq cols eta 4
   have four := columns_eq cols eta 2
@@ -723,7 +721,8 @@ def commitCells (root : Ef × Ef) (first : Ef) (i : Nat) : Ef :=
 def headCells (description : Digest) (program words : Nat → Ef) (i : Nat) : Ef :=
   if i < 4 then Ef.ofBase (description.lane i) else if i < 8 then program (i - 4) else words (i - 8)
 
-/-- The points that `ood` accepts. The recursive verifier has no such filter. -/
+/-- The points that `ood` accepts. The transcript of the recursive verifier has no such filter.
+`RecursiveVerifier.Outside` has the rows that refuse other points. -/
 def outside (strict : Bool) (degree domain : Nat) (x : Ef) : Prop :=
   strict = true → x ^ 2 ^ degree ≠ 1 ∧ x ^ 2 ^ domain ≠ 7 ^ 2 ^ domain
 
@@ -863,9 +862,8 @@ structure Verifier.Fits (l : Layout) (restarts : List Nat) (s : WhirSchedule) : 
 
 open Verifier WhirSchedule in
 /-- The checks of `verify` in `core/rvm/src/proof.rs` on a decoded proof and the values of its
-run. With `strict` they are those of Rust. Without it, two of them are missing, which the
-recursive verifier does not make: the filter of the points out of the domain, and that some
-cells are base elements. -/
+run. With `strict` they are those of Rust. Without it, two of them are missing: the filter of
+the points out of the domain, and that some cells are base elements. -/
 structure Verifier.Checks (strict : Bool) (l : Layout) (restarts : List Nat) (s : WhirSchedule)
     (description program : Digest) (words : Nat → Fp) (π : VerifierProof) (run : Run) : Prop where
   fits : Fits l restarts s
@@ -1034,8 +1032,9 @@ theorem Verifier.Checks.openings_consistent {strict : Bool} {l : Layout} {restar
 open Verifier WhirSchedule in
 /-- What `Checks false` lacks. The points out of the domain are neither in the folded-polynomial
 subgroup nor in the shifted evaluation coset, and the cells that Rust decodes as base
-elements are such. The recursive verifier does not enforce either. An honest prover meets
-both, up to the small probability that a point is refused. -/
+elements are such. `RecursiveVerifier.CheckRows` enforces both, and a legacy recursive
+verifier neither. An honest prover meets both, up to the small probability that a point is
+refused. -/
 structure Verifier.Regular (s : WhirSchedule) (π : VerifierProof) (run : Run) : Prop where
   canonical : π.Canonical s
   ood : ∀ i, i + 1 < s.rounds →
@@ -1043,8 +1042,8 @@ structure Verifier.Regular (s : WhirSchedule) (π : VerifierProof) (run : Run) :
 
 /-- The checks of `verify` in `core/rvm/src/proof.rs` hold for this statement and some run of
 the transcript. This is acceptance in the model with expanded paths, one for each query. The
-native Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision
-of the Merkle leaf or node hash (`Verifier.Checks.openings_consistent`).
+native Rust verifier accepts such a proof, unless two of its openings yield a collision of the
+Merkle leaf or node hash (`Verifier.Checks.openings_consistent`).
 
 The definition is more general than Rust. It takes any `WellFormed` schedule, any
 `description` and any nine field elements as public words. Rust has a fixed list of schedules,
@@ -1121,7 +1120,7 @@ def chainValue (a : Assignment) (rows : Nat → EqualityRow) (steps : Nat) (weig
 /-- The left side of the last equation in `whir`, before the product with the value of the
 last polynomial. `sums` has the outputs of the equality rows. -/
 def total (l : Layout) (s : WhirSchedule) (run : Run) (sums : Nat → Nat → Ef) : Ef :=
-  run.scale * functional l.rowLog run.point (squares run.eta) run.coin +
+  run.scale * functional l.rowLog run.point (pow2 run.eta) run.coin +
     prodTo (fun b => 1 - run.coin b) s.logDegree +
     sumTo (fun i => sumTo (sums i) (s.claims i)) s.rounds
 
@@ -1131,9 +1130,10 @@ def steps (l : Layout) (s : WhirSchedule) (description : Digest) (program words 
   script false l s (headCells description program words) π run (auxValue π.aux run.eta)
     (RecursiveVerifier.horner run.eta MAIN_OPENINGS π.main)
 
-/-- The rows of `verify` and `whir` in `core/rvm/src/recursion.rs`, for the values `π` and `run`
-of its cells. `statement` has the cells of the program digest and of the public words, which
-the caller constrains. This does not say that the challenges are those of a sponge. -/
+/-- The rows of `verify` and `whir` in `core/rvm/src/recursion.rs` that every program has, for
+the values `π` and `run` of its cells. `CheckRows` has the others. `program` and `words` are
+the cells of the statement, which the caller constrains. This does not say that the challenges
+are those of a sponge. -/
 structure Rows (l : Layout) (restarts : List Nat) (s : WhirSchedule) (description : Digest)
     (a : Assignment) (c : VerifierCells) (program words : Nat → Ef) (π : VerifierProof)
     (run : Run) : Prop where
@@ -1180,6 +1180,29 @@ structure Satisfies (l : Layout) (restarts : List Nat) (s : WhirSchedule) (descr
     (run : Run) : Prop where
   rows : Rows l restarts s description a c program words π run
   sponge : (c.tape a).Filled (Tape.blocksAfter 0 4 (steps l s description program words π run))
+
+/-- `Checks::outside`: squarings of a point up to the exponent `2^degree` and from there to
+`2^domain`, and witnesses for the inverses of two differences. Rust subtracts the two
+logarithms, so a program exists only if they are in order. -/
+structure Outside (degree domain : Nat) (x : Ef) : Prop where
+  order : degree ≤ domain
+  subgroup : ∃ inverse, (pow2 x degree - 1) * inverse = 1
+  coset : ∃ inverse, (pow2 (pow2 x degree) (domain - degree) - Ef.ofBase (7 ^ 2 ^ domain)) *
+    inverse = 1
+
+/-- The rows that `verify` and `whir` have only for a proof with a policy `AGG_*`, in Rust the
+mode `Checks::Digits` or `Checks::Powers`. They constrain every cell that Rust decodes as a base
+element, apart from the statement, and every point out of the domain. -/
+structure CheckRows (check : BaseCheck) (s : WhirSchedule) (π : VerifierProof) (run : Run) :
+    Prop where
+  mainRoot : check.Holds π.mainRoot.2
+  mainFirst : check.Holds π.mainFirst
+  auxRoot : check.Holds π.auxRoot.2
+  auxFirst : check.Holds π.auxFirst
+  root : ∀ i < s.rounds, 0 < i → check.Holds (π.root i).2
+  nonce : ∀ i < s.rounds, check.Holds (π.nonce i)
+  ood : ∀ i, i + 1 < s.rounds →
+    Outside (s.logDegree - FOLD_LOG * (i + 1)) (s.domain (i + 1)) (run.ood i)
 
 end RecursiveVerifier
 
@@ -1657,23 +1680,64 @@ theorem zerocheck_equation_iff (l : Layout) (restarts : List Nat) (program words
     grobner
   · exact fun ⟨ne, equation⟩ => ⟨_, fun i hi => Ef.mul_inv_cancel (ne i hi), equation⟩
 
-/-- `Checks` without the two checks that only the native verifier makes, together with these
-two, are all checks of the model. -/
-theorem Verifier.Checks.accepts {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+/-- `Checks false` with the two checks that it lacks are all checks of the model. -/
+theorem Verifier.Checks.strict {l : Layout} {restarts : List Nat} {s : WhirSchedule}
     {description program : Digest} {words : Nat → Fp} {π : VerifierProof} {run : Run}
     (h : Checks false l restarts s description program words π run) (regular : Regular s π run) :
-    Accepts l restarts s description program words π :=
-  ⟨run, { h with
+    Checks true l restarts s description program words π run :=
+  { h with
     transcript := (script_sharper regular.ood).runs h.transcript
-    canonical := fun _ => regular.canonical }⟩
+    canonical := fun _ => regular.canonical }
 
-/-- The recursive verifier makes the checks of the native verifier for the statement in its
-cells, except for two. It takes the first point out of the domain, whatever it is, and it
-does not constrain all cells that Rust decodes as base elements. A proof that also passes
-these two satisfies `Accepts`, the model with expanded paths. The native Rust verifier accepts
-a `Regular` proof, unless two of its openings yield a collision of the Merkle leaf or node
-hash. -/
-theorem recursive_verifier_sound {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+/-- The rows of `Checks::outside` accept exactly the points that the native filter does. -/
+theorem outside_rows_iff {degree domain : Nat} (order : degree ≤ domain) {x : Ef} :
+    RecursiveVerifier.Outside degree domain x ↔ outside true degree domain x := by
+  have low : (∃ inverse, (pow2 x degree - 1) * inverse = 1) ↔ x ^ 2 ^ degree ≠ 1 := by
+    rw [Ef.exists_inverse_iff, pow2_eq]
+    exact not_congr ⟨Ef.sub_eq_zero, fun e => by rw [e, Ef.sub_self]⟩
+  have high : (∃ inverse, (pow2 (pow2 x degree) (domain - degree) -
+      Ef.ofBase (7 ^ 2 ^ domain)) * inverse = 1) ↔ x ^ 2 ^ domain ≠ 7 ^ 2 ^ domain := by
+    rw [Ef.exists_inverse_iff, pow2_eq, pow2_eq, ← pow_mul, ← Nat.pow_add,
+      Nat.add_sub_cancel' order, Ef.ofBase_pow, Ef.ofBase_ofNat]
+    exact not_congr ⟨Ef.sub_eq_zero, fun e => by rw [e, Ef.sub_self]⟩
+  exact ⟨fun h _ => ⟨low.1 h.subgroup, high.1 h.coset⟩, fun h =>
+    have ⟨subgroup, coset⟩ := h rfl
+    ⟨order, low.2 subgroup, high.2 coset⟩⟩
+
+/-- With either kind of check for base elements, the additional rows say exactly that the
+proof is `Regular`. The order of the exponents is a fact about the schedule. -/
+theorem check_rows_iff_regular (check : BaseCheck) {s : WhirSchedule} {π : VerifierProof}
+    {run : Run} (order : ∀ i, i + 1 < s.rounds →
+      s.logDegree - FOLD_LOG * (i + 1) ≤ s.domain (i + 1)) :
+    RecursiveVerifier.CheckRows check s π run ↔ Regular s π run := by
+  have base {x : Ef} := check.holds_iff (x := x)
+  constructor
+  · intro h
+    exact {
+      canonical :=
+        { mainRoot := base.1 h.mainRoot
+          mainFirst := base.1 h.mainFirst
+          auxRoot := base.1 h.auxRoot
+          auxFirst := base.1 h.auxFirst
+          root := fun i hi pos => base.1 (h.root i hi pos)
+          nonce := fun i hi => base.1 (h.nonce i hi) }
+      ood := fun i hi => (outside_rows_iff (order i hi)).1 (h.ood i hi) }
+  · intro ⟨h, ood⟩
+    exact {
+      mainRoot := base.2 h.mainRoot
+      mainFirst := base.2 h.mainFirst
+      auxRoot := base.2 h.auxRoot
+      auxFirst := base.2 h.auxFirst
+      root := fun i hi pos => base.2 (h.root i hi pos)
+      nonce := fun i hi => base.2 (h.nonce i hi)
+      ood := fun i hi => (outside_rows_iff (order i hi)).2 (ood i hi) }
+
+/-- **Legacy programs only**: those that verify a proof without a policy `AGG_*`, such as the
+fixed core. They do not have the rows of `CheckRows`. They make the checks of the native
+verifier for the statement in their cells, except for two. They take the first point out of the
+domain, whatever it is, and do not constrain all cells that Rust decodes as base elements. A
+proof that also passes these two satisfies `Accepts`. -/
+theorem legacy_recursive_verifier_sound {l : Layout} {restarts : List Nat} {s : WhirSchedule}
     {description program : Digest} {words : Nat → Fp} {a : Assignment} {c : VerifierCells}
     {π : VerifierProof} {run : Run}
     (h : RecursiveVerifier.Satisfies l restarts s description a c
@@ -1681,7 +1745,7 @@ theorem recursive_verifier_sound {l : Layout} {restarts : List Nat} {s : WhirSch
     Checks false l restarts s description program words π run ∧
       (Regular s π run → Accepts l restarts s description program words π) := by
   suffices checks : Checks false l restarts s description program words π run from
-    ⟨checks, checks.accepts⟩
+    ⟨checks, fun regular => ⟨run, checks.strict regular⟩⟩
   have ⟨rows, sponge⟩ := h
   have ⟨work, lanes, tables, rounds, terminal⟩ := whir_matches_native rows
   have ⟨poles, zerocheck⟩ := (zerocheck_equation_iff ..).1 rows.zerocheck
@@ -1694,6 +1758,22 @@ theorem recursive_verifier_sound {l : Layout} {restarts : List Nat} {s : WhirSch
     transcript
     canonical := fun strict => absurd strict Bool.false_ne_true
     poles, zerocheck, work, tables, rounds, terminal }
+
+/-- The recursive verifier with the rows of `CheckRows` makes all checks of the native one for
+the statement in its cells, whatever the proof is. So `Accepts` holds, the model with expanded
+paths. The native Rust verifier accepts such a proof, unless two of its openings yield a
+collision of the Merkle leaf or node hash. -/
+theorem recursive_verifier_sound {check : BaseCheck} {l : Layout} {restarts : List Nat}
+    {s : WhirSchedule} {description program : Digest} {words : Nat → Fp} {a : Assignment}
+    {c : VerifierCells} {π : VerifierProof} {run : Run}
+    (h : RecursiveVerifier.Satisfies l restarts s description a c
+      (fun i => Ef.ofBase (program.lane i)) (fun i => Ef.ofBase (words i)) π run)
+    (rows : RecursiveVerifier.CheckRows check s π run) :
+    Checks true l restarts s description program words π run ∧
+      Accepts l restarts s description program words π :=
+  have regular := (check_rows_iff_regular check fun i hi => (rows.ood i hi).order).1 rows
+  have checks := (legacy_recursive_verifier_sound h).1.strict regular
+  ⟨checks, run, checks⟩
 
 end
 

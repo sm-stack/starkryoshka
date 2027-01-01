@@ -8,7 +8,7 @@ use starkryoshka_rvm::{
     self as rvm, Key, Policy,
     layout::Layout,
     proof::late,
-    recursion::{complete, late::bridge, outer_statement, shrink_key},
+    recursion::{self, ProofReader, complete, late::bridge, outer_statement, shrink_key},
     registry::chain_vkey,
 };
 use starkryoshka_sp1_verifier::{Execution, PROGRAM, Shrink};
@@ -73,6 +73,7 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
             hex!("37c74d9f4b87334bfc50433fd5245acd6b2d4ba49838955c269d176a3c52d04b"),
         ]
     );
+    fits_as_leaf(adapter, statement)?;
     assert_eq!(chain_vkey(&chain, &public.program_vkey), outer.program_vkey);
     assert_eq!(
         outer.program_vkey,
@@ -111,5 +112,24 @@ fn registered_leaf() -> Result<(), Box<dyn std::error::Error>> {
     let mut bad = proof.to_vec();
     bad[5040] ^= 1;
     assert!(vmless::verify(outer, &bad).is_err());
+    Ok(())
+}
+
+/// The leaf bridge of an aggregate has more work, and its verifier makes more
+/// checks. They fit the same shrink machine.
+fn fits_as_leaf(bridge: Key, statement: PublicInputs) -> Result<(), rvm::RvmError> {
+    let strong = Key {
+        policy: Policy::AGG_BRIDGE_N22,
+        ..bridge
+    };
+    let shrunk = shrink_key(Policy::AGG_SHRINK_N20, &strong)?;
+    assert_eq!(shrunk.layout, Layout::SHRINK_N20);
+    assert_ne!(shrunk, shrink_key(Policy::AGG_SHRINK_N20, &bridge)?);
+    let (_, circuit) = recursion::shrink(&strong, statement, &mut ProofReader::blank())?;
+    let used = circuit.required_layout(Policy::AGG_SHRINK_N20.row_log());
+    assert_eq!(
+        (used.used_rows(), used.digits, used.gates),
+        (13_819, 158, 897)
+    );
     Ok(())
 }

@@ -769,9 +769,9 @@ private theorem outside_of {strict : Bool} {m n : Nat} {x : Ef}
   rw [squareThen_eq, squareThen_eq, squareThen_eq] at h
   exact fun _ => ⟨of_decide_eq_true h.1, of_decide_eq_true h.2⟩
 
-/-- The two checks that a recursive verifier does not make hold for this proof. The point out of
-the domain is not in the subgroup of the folded polynomial, of order `2^10`, nor in the
-shifted evaluation coset, of order `2^20`. -/
+/-- The two checks that a legacy recursive verifier does not make hold for this proof. The
+point out of the domain is not in the subgroup of the folded polynomial, of order `2^10`, nor
+in the shifted evaluation coset, of order `2^20`. -/
 theorem compiled_sample_regular : Regular Sample.schedule sampleProof sampleRun where
   canonical :=
     { mainRoot := by decide +kernel

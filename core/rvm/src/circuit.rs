@@ -247,8 +247,13 @@ impl Circuit {
     /// Overwrite a heap cell, as a cheating prover would.
     #[cfg(test)]
     pub(crate) fn forge(&mut self, v: Var, value: Ef) {
-        assert_eq!(v.0, Region::Heap);
-        self.heap[v.1] = value;
+        match v.0 {
+            Region::TapeIn => self.tape_in[v.1] = value,
+            region => {
+                assert_eq!(region, Region::Heap);
+                self.heap[v.1] = value;
+            }
+        }
     }
     /// Number of cells with free use.
     #[cfg(test)]
@@ -383,6 +388,15 @@ impl Circuit {
         });
         let sum = self.linear(terms, Var::ZERO);
         self.equal(x, sum);
+    }
+    /// The constraint of [`Self::base_element`] without a digit row. The base
+    /// field is where `x^p = x`. For `p = 2^64 - 2^32 + 1` that is
+    /// `x^(2^64) = x^(2^32)`, also at zero. It takes 64 squarings.
+    pub fn base_power(&mut self, x: Var) {
+        let square = |c: &mut Self, x: Var| (0..32).fold(x, |x, _| c.mul(x, x));
+        let half = square(self, x);
+        let full = square(self, half);
+        self.equal(half, full);
     }
     /// The output of a digit row is a base element, so a cell that is its own
     /// output is one, with at most `width` digits.

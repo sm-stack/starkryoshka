@@ -43,10 +43,10 @@ library AggregatePublic {
     /// the two was used. It does not tell which client system the chain wraps, nor how much work the
     /// first proof has, so it does not qualify a leaf for a batch of four. ZisK and SP1 have other bridge
     /// layouts, so neither constant fits them. See `docs/architecture.md`.
-    bytes32 internal constant AGG_SHRINK_PROGRAM = 0x97be8efde210e5f00185ec4f89be24e203f9b3191ea3f5a5abe048b2b4720828;
+    bytes32 internal constant AGG_SHRINK_PROGRAM = 0xeb65bf07d65b217143321c04468e5bce456c91d24bd50751c8d7c337ceaa4d29;
     /// @notice The same for an N26 first proof, whose bridge has a larger layout.
     bytes32 internal constant AGG_SHRINK_N26_PROGRAM =
-        0x61236558740db450389ce2b84ac2488983db70c82ad4da9a8f907f606b8b138d;
+        0xfa4a4c73615fd8e990a2a902866e012e4c3fd2a6afadb5cbaef45529160d0ded;
 
     /// @dev The batch is empty or has an odd number of leaves.
     error InvalidBatchLength();

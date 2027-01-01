@@ -52,7 +52,7 @@ contract AggregateTest is AggregateFixture {
     DemoBatchApp app;
 
     function setUp() public {
-        load("aggregate", "leanvm.json", 39168);
+        load("aggregate", "leanvm.json", 39040);
         app = new DemoBatchApp(IStarkryoshkaVerifier(address(registry)), index);
         AggregatePublic.Leaf[] memory leaves = batch();
         for (uint256 i; i < leaves.length; ++i) {
@@ -306,7 +306,7 @@ contract AggregateTest is AggregateFixture {
     /// A leaf with an N26 first proof next to one with N25. No fixture proves this batch, so its hash is
     /// the one of `leaf_shrink_programs_match_solidity` in `core/rvm`, and a mock stands for the proof.
     function testN26Leaf() public {
-        bytes32 hash = 0x3783b8b31b20e0c2fa04faa4480325f15bdc51cd06c781f2e27c7ccc71a2bf9b;
+        bytes32 hash = 0xaf92dd3ddacbd08aad57f67e7b7cfcd2640a2ca302e39a6e93c2c2d13bc61487;
         bytes32[2] memory last = [AggregatePublic.AGG_SHRINK_N26_PROGRAM, AggregatePublic.AGG_SHRINK_PROGRAM];
         AggregatePublic.Leaf[] memory leaves = new AggregatePublic.Leaf[](2);
         for (uint256 i; i < 2; ++i) {

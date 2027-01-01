@@ -46,6 +46,7 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
   child_key_and_schedule_fit :=
     ⟨child_key_fits.1, child_schedule_rounds, child_key_fits.2⟩
   aggregate_keys_fit := aggregate_keys_fit
+  ood_filter_exponents := ood_exponents
   child_ports_are_transcript_cells := child_ports_are_transcript_cells
   rust_lean_verifier_matches :=
     ⟨compiled_verifier_formulas_agree, compiled_outer_statement_agrees,

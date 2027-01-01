@@ -151,6 +151,64 @@ impl<'a> ProofReader<'a> {
     }
 }
 
+/// Checks of the native verifier that the first recursive verifier left out.
+///
+/// The native verifier decodes the last lane of each root, the first value of
+/// each table and each nonce as base elements. It also draws the points out of
+/// the domain again until they avoid two small sets. A circuit has cells of
+/// the cubic field and takes the first draw, so it has to constrain both.
+///
+/// The mode follows from the policy of the proof that a program verifies. It
+/// is part of the program and never depends on a proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checks {
+    /// Neither check. The fixed core and every chain of a single proof are
+    /// compiled with this mode, and the L1 verifier pins the core.
+    Legacy,
+    /// Both, with the digit rows of [`Circuit::base_element`]. An aggregate has
+    /// room for them.
+    Digits,
+    /// Both, with the squarings of [`Circuit::base_power`]. The verifier of an
+    /// n22 proof leaves two digit rows of [`Layout::SHRINK_N20`].
+    Powers,
+}
+
+impl Checks {
+    /// Mode of a shrink program for a proof under `policy`.
+    #[must_use]
+    pub const fn of_shrink(policy: Policy) -> Self {
+        if policy.aggregation() {
+            Self::Powers
+        } else {
+            Self::Legacy
+        }
+    }
+    /// Constrain a cell that the native verifier decodes as a base element.
+    fn base(self, c: &mut Circuit, x: Var) {
+        match self {
+            Self::Legacy => {}
+            Self::Digits => c.base_element(x),
+            Self::Powers => c.base_power(x),
+        }
+    }
+    /// The filter of `ood` in `starkryoshka_whir`. The point is no root of unity
+    /// of order `2^degree` and not in the evaluation domain of the next round,
+    /// a coset of size `2^domain`.
+    pub(crate) fn outside(self, c: &mut Circuit, point: Var, degree: usize, domain: usize) {
+        if self == Self::Legacy {
+            return;
+        }
+        let square = |c: &mut Circuit, x: Var, times: usize| (0..times).fold(x, |x, _| c.mul(x, x));
+        let low = square(c, point, degree);
+        let high = square(c, low, domain - degree);
+        let shift = c.base(Fp::COSET_SHIFT.pow(1 << domain));
+        for (power, excluded) in [(low, Var::ONE), (high, shift)] {
+            let other = c.sub(power, excluded);
+            c.inverse(other);
+        }
+    }
+}
+
 /// Statement of a verified proof.
 #[derive(Clone, Copy, Debug)]
 pub struct Statement {
@@ -241,9 +299,11 @@ fn lift(d: &Digest) -> [Ef; 4] {
 /// `description` is the digest of its protocol description.
 ///
 /// The program digest and the public words of the proof are read from the
-/// transcript, so that the caller constrains them.
+/// transcript, so that the caller constrains them. `checks` covers the cells
+/// of the proof alone.
 pub fn verify<M: Air>(
     c: &mut Circuit,
+    checks: Checks,
     air: M,
     p: &WhirParams,
     description: Digest,
@@ -265,7 +325,11 @@ pub fn verify<M: Air>(
 
     let commit = |c: &mut Circuit, proof: &mut ProofReader| {
         let ([x, y, z, w], first) = (proof.digest(), proof.base());
-        c.absorb(&[Ef([x, y, z]), Ef::from_base(w), Ef::from_base(first)])
+        let root = c.absorb(&[Ef([x, y, z]), Ef::from_base(w), Ef::from_base(first)]);
+        for i in 1..3 {
+            checks.base(c, root.at(i));
+        }
+        root
     };
     let main_table = commit(c, proof);
     let bus = [c.draw(), c.draw()];
@@ -331,9 +395,9 @@ pub fn verify<M: Air>(
         let place_next = squares[6];
         c.dot(&[(place, pairs), (place_next, next)], sum)
     };
-    whir(
+    whir_with(
         c,
-        p,
+        (checks, p),
         proof,
         [aux_table, main_table],
         [aux_value, main_value],
@@ -342,11 +406,24 @@ pub fn verify<M: Air>(
     statement
 }
 
-/// Open both tables at one functional.
-#[expect(clippy::too_many_lines, reason = "one protocol in order")]
+/// [`whir_with`] for the tables of a first proof.
 fn whir(
     c: &mut Circuit,
     p: &WhirParams,
+    proof: &mut ProofReader,
+    tables: [Var; 2],
+    values: [Var; 2],
+    functional: impl FnOnce(&mut Circuit, &[Var]) -> Var,
+) {
+    let mode = (Checks::Legacy, p);
+    whir_with(c, mode, proof, tables, values, functional);
+}
+
+/// Open both tables at one functional.
+#[expect(clippy::too_many_lines, reason = "one protocol in order")]
+fn whir_with(
+    c: &mut Circuit,
+    (checks, p): (Checks, &WhirParams),
     proof: &mut ProofReader,
     tables: [Var; 2],
     values: [Var; 2],
@@ -403,14 +480,18 @@ fn whir(
         let next = if i + 1 < rounds {
             let [x, y, z, w] = proof.digest();
             let next = c.absorb(&[Ef([x, y, z]), Ef::from_base(w)]);
+            checks.base(c, next.at(1));
             let point = c.draw();
+            let domain = domain - usize::from(p.domain_shrink[i]);
+            checks.outside(c, point, n - used, domain);
             answers.push((c.absorb(&proof.fields(1)), point));
             Some(next)
         } else {
             closing = Some(c.absorb(&proof.fields(1 << (n - used))));
             None
         };
-        c.absorb(&[Ef::from_base(proof.base())]);
+        let nonce = c.absorb(&[Ef::from_base(proof.base())]);
+        checks.base(c, nonce);
         let work = c.draw();
         let bits = usize::from(p.grinding_bits_queries[i]);
         assert!(bits.is_multiple_of(2) && bits >= 2 * digits::MIN);
@@ -504,9 +585,21 @@ pub fn outer_statement<M: Air>(key: &Key<M>, public: PublicInputs) -> PublicInpu
 /// generic machine or any dedicated [`Air`]; the circuit is the same kind
 /// either way, so [`complete`] places both on the same shrink machine.
 ///
+/// The policy of `key` decides the [`Checks`].
+///
 /// # Errors
 /// Rejects an invalid key and one-tree machines.
 pub fn shrink<M: Air>(
+    key: &Key<M>,
+    public: PublicInputs,
+    proof: &mut ProofReader,
+) -> Result<(PublicInputs, Circuit), RvmError> {
+    shrink_with(Checks::of_shrink(key.policy), key, public, proof)
+}
+
+/// [`shrink`] with any [`Checks`].
+pub(crate) fn shrink_with<M: Air>(
+    checks: Checks,
     key: &Key<M>,
     public: PublicInputs,
     proof: &mut ProofReader,
@@ -521,6 +614,7 @@ pub fn shrink<M: Air>(
     let statement = (key.program, public_words(public));
     let inner = verify(
         c,
+        checks,
         key.layout,
         &schedule,
         key.description()?,
@@ -530,6 +624,11 @@ pub fn shrink<M: Air>(
     let mut lanes = [Var::ZERO; 8];
     lanes[..4].copy_from_slice(&inner.program);
     lanes[4..].copy_from_slice(&inner.public[1..5]);
+    // The other public words equal those of the machine, which are base
+    // elements, and so does the second cell of the digest.
+    for lane in lanes {
+        checks.base(c, lane);
+    }
     let digest = c.compress(lanes);
     let word = |i: usize| Var::public(1 + i);
     let [u, u2] = [U, U2].map(|x| c.constant(x));

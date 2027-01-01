@@ -142,6 +142,12 @@ impl Policy {
     pub const fn one_tree(self) -> bool {
         self.one_tree
     }
+    /// Whether the proof belongs to the chain of an aggregate: a leaf bridge,
+    /// a child or the aggregate itself.
+    #[must_use]
+    pub const fn aggregation(self) -> bool {
+        self.aggregation
+    }
     /// Logarithm of the trace height.
     #[must_use]
     pub const fn row_log(self) -> usize {

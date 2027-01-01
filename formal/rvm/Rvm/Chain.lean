@@ -154,9 +154,9 @@ theorem pow_mul {R : Type} [Semiring R] (x : R) (m : Nat) : ∀ n, x ^ (m * n) =
   | 0 => by rw [Nat.mul_zero, Semiring.pow_zero, Semiring.pow_zero]
   | n + 1 => by rw [Nat.mul_succ, Semiring.pow_add, pow_mul x m n, Semiring.pow_succ]
 
-private theorem ofBase_pow (x : Fp) : ∀ n : Nat, Ef.ofBase (x ^ n) = Ef.ofBase x ^ n
+theorem Ef.ofBase_pow (x : Fp) : ∀ n : Nat, Ef.ofBase (x ^ n) = Ef.ofBase x ^ n
   | 0 => by rw [Semiring.pow_zero, Semiring.pow_zero]; rfl
-  | n + 1 => by rw [Semiring.pow_succ, Semiring.pow_succ, Ef.ofBase_mul, ofBase_pow x n]
+  | n + 1 => by rw [Semiring.pow_succ, Semiring.pow_succ, Ef.ofBase_mul, Ef.ofBase_pow x n]
 
 /-- The generator of a tree fixes its number of levels, and there are at most 14 of them: the
 order of an element is at most `P - 1`, which has 32 factors of two. -/
@@ -1352,7 +1352,7 @@ theorem Accepted.chain_sound (h : T.Accepted l restarts program words) {base : B
   obtain ⟨n, rfl⟩ := Nat.exists_eq_add_of_le order
   obtain ⟨blocks, path, count, at'⟩ := climb n (Nat.le_refl _)
   have generator : T.main r 36 ^ 4 ^ path.length = ROOT16 := Ef.ofBase_inj.1
-    ((ofBase_pow _ _).trans (at'.generator.symm.trans generator'))
+    ((Ef.ofBase_pow _ _).trans (at'.generator.symm.trans generator'))
   refine ⟨blocks, path, ?_, at'.some, fun k hk => ?_, ?_, ?_, generator, fun c => ⟨at'.once c, start.2 c⟩⟩
   · rw [first, eLast]
     omega
@@ -1369,7 +1369,7 @@ theorem Accepted.chain_sound (h : T.Accepted l restarts program words) {base : B
     have : 4 ^ path.length ≤ 4 ^ 14 := Nat.pow_le_pow_right (by decide) (generator_levels generator).1
     exact (Ef.natCast_inj (Fp.val_lt _) (by omega)).1 ((Ef.ofBase_val _).trans value)
   · refine Ef.ofBase_inj.1 (point'.symm.trans (at'.point.trans ?_))
-    rw [Ef.ofBase_mul, ofBase_pow]
+    rw [Ef.ofBase_mul, Ef.ofBase_pow]
     rfl
 
 /-- The chain of `Circuit::compress`, without a hypothesis about its blocks: two

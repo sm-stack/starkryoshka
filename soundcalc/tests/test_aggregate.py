@@ -249,7 +249,7 @@ def test_gates(admitted):
 
 def test_expected_work():
     assert agg.expected_work() == 157_286_400
-    assert asdict(agg.AIR)["rows"] == 16_418
+    assert asdict(agg.AIR)["rows"] == 16_630
 
 
 def total4(*children):
@@ -270,7 +270,7 @@ def test_relation4_matches_rust():
     start = 3 * permutations + permutations % 2
     rows = start + 2 * (fields["base_folds"] + fields["ext_folds"]) + sum(
         fields[k] for k in ("digits", "equality", "dots", "sboxes", "gates", "memory"))
-    assert (rows, 16 * fields["memory"]) == (air.rows, air.cells) == (32_751, 24_672)
+    assert (rows, 16 * fields["memory"]) == (air.rows, air.cells) == (33_160, 25_056)
     # Four standalone transcripts and the terminal block. Four sets of paths,
     # four chain keys and two commitment steps, two permutations each.
     one = rvm.transcript_permutations(agg.AGG_SHRINK_N20)
@@ -280,7 +280,7 @@ def test_relation4_matches_rust():
     # Both relations are measured by the same function, with the same result.
     four = (RVM / "aggregate/tests/four.rs").read_text()
     assert "relation_size(&Aggregate4::KEY);" in four
-    assert "(32_751, 24_672)" in four and "[201, 402, 603]" in four
+    assert "(33_160, 25_056)" in four and "[201, 402, 603]" in four
     size = ("row_log", "constraints", "degree", "terms_per_row", "public_terms", "tuple_degree")
     assert [getattr(air, k) for k in size] == [getattr(agg.AIR, k) for k in size]
     assert agg.aggregate_layer(air) == agg.aggregate_layer()

@@ -14,8 +14,9 @@ ports of its leaf in the commitment (`child_ports_are_transcript_cells`). So the
 That the program of an aggregate has the rows of these verifiers is a hypothesis,
 `ChildVerifier`. The chunks of these rows are not exported.
 
-`shrink_wrapper_sound` is about the program that proves one verification again. Its outer
-key is the digest of the inner program and the inner key. -/
+`shrink_wrapper_sound` is about the program that proves one verification again, for a proof
+with a policy `AGG_*`. Its outer key is the digest of the inner program and the inner key. The
+programs for other proofs have fewer rows, and `legacy_shrink_wrapper_sound` is about them. -/
 namespace Rvm
 
 open Verifier WhirSchedule
@@ -172,8 +173,8 @@ def childCell (m : Layout) (restarts : List Nat) (k : Nat) : Nat :=
   m.tapeIn + 4 * childStart restarts k
 
 /-- The hypothesis about child `k`: the assignment satisfies the rows of `verify` in
-`recursion.rs` for the key of the children, at the transcript of this child. The statement
-of the verifier is in its own first message. -/
+`recursion.rs` for the key of the children, at the transcript of this child, with the mode
+`Checks::Digits`. The statement of the verifier is in its own first message. -/
 structure ChildVerifier (m : Layout) (restarts : List Nat) (a : Assignment) (k : Nat)
     (c : VerifierCells) (π : VerifierProof) (run : Run) : Prop where
   input : c.input = childCell m restarts k
@@ -181,20 +182,19 @@ structure ChildVerifier (m : Layout) (restarts : List Nat) (a : Assignment) (k :
   output : c.output = m.tapeOut + 4 * (childStart restarts k + 1)
   rows : RecursiveVerifier.Rows Child.layout [] Child.schedule childDescription a c (c.program a)
     (c.words a) π run
+  checks : RecursiveVerifier.CheckRows .digits Child.schedule π run
 
 /-- What an aggregate enforces with the verifiers of its children. -/
 structure VerifiesChildren (a : Assignment) (words : Nat → Fp) (ports : List LeafPorts)
     (π : Nat → VerifierProof) (run : Nat → Run) : Prop where
-  /-- The identifier of each child is eligible, and its proof passes the checks of the
-  native verifier for its statement. `Accepts` holds if it also passes the two checks that
-  the recursive verifier does not make. This is acceptance with expanded paths. The native
-  Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision of
-  the Merkle leaf or node hash. -/
+  /-- The identifier of each child is eligible, and its proof passes all checks of the native
+  verifier for its statement. This is acceptance with expanded paths. The native Rust verifier
+  accepts such a proof, unless two of its openings yield a collision of the Merkle leaf or node
+  hash. -/
   children : ∀ k (h : k < ports.length), let s := ports[k].statement a
     s.Admitted ∧
-    Checks false Child.layout [] Child.schedule childDescription s.digest s.words (π k) (run k) ∧
-    (Regular Child.schedule (π k) (run k) →
-      Accepts Child.layout [] Child.schedule childDescription s.digest s.words (π k))
+    Checks true Child.layout [] Child.schedule childDescription s.digest s.words (π k) (run k) ∧
+    Accepts Child.layout [] Child.schedule childDescription s.digest s.words (π k)
   /-- The nine public words are `(4, AGGREGATE_VKEY_V1, aggregate_public_hash)` of exactly
   these statements. -/
   words : ∃ d, aggregatePublicHash quaternaryLeaf8
@@ -232,6 +232,20 @@ theorem child_schedule_rounds :
     (List.range 3).map Child.schedule.work = [24, 24, 20] ∧
     (List.range 3).map Child.schedule.claims = [31, 25, 21] ∧ Child.schedule.closing = 8 := by
   decide +kernel
+
+/-- The exponents `(degree, domain)` of the filter for every point out of the domain, in a
+child and in a proof of an aggregate. They are in order, as `Checks::outside` needs. -/
+theorem ood_exponents :
+    let exponents := fun s : WhirSchedule => (List.range (s.rounds - 1)).map fun i =>
+      (s.logDegree - FOLD_LOG * (i + 1), s.domain (i + 1))
+    exponents Child.schedule = [(16, 26), (12, 24)] ∧
+    exponents Bridge.schedule = [(18, 24), (14, 22), (10, 20)] ∧
+    ∀ s ∈ [Child.schedule, Bridge.schedule], ∀ i, i + 1 < s.rounds →
+      s.logDegree - FOLD_LOG * (i + 1) ≤ s.domain (i + 1) := by
+  refine ⟨by decide +kernel, by decide +kernel, ?_⟩
+  have bounded : ∀ s ∈ [Child.schedule, Bridge.schedule], ∀ i < s.rounds, i + 1 < s.rounds →
+      s.logDegree - FOLD_LOG * (i + 1) ≤ s.domain (i + 1) := by decide +kernel
+  exact fun s mem i hi => bounded s mem i (Nat.lt_of_succ_lt hi) hi
 
 /-- How the transcripts of the children lie on the tape of an aggregate. -/
 private def Wired (m : Layout) (restarts : List Nat) (ports : List LeafPorts) : Prop :=
@@ -276,13 +290,13 @@ private theorem verifies {T : Trace} {m : Layout} {restarts : List Nat} {key wor
     VerifiesChildren (T.memory m) words ports π run := by
   refine ⟨fun k hk => ?_, commit.words⟩
   have ⟨first, free, room, sizes, program, public_⟩ := wired k hk
-  have ⟨input, output, rows⟩ := children k hk
+  have ⟨input, output, rows, checks⟩ := children k hk
   have leaf := commit.leaves _ (List.getElem_mem hk)
   have ⟨cells, cells'⟩ := port_cells leaf sizes
   have blocks := child_key_fits.2.1
   refine ⟨leaf.admitted, recursive_verifier_sound (h.recursive_verifier (rows_congr rows
     (fun i hi => ?_) fun i hi => ?_) input output first (fun b pos hb => ?_)
-    (by rw [blocks]; exact room))⟩
+    (by rw [blocks]; exact room)) checks⟩
   · rw [← cells i hi, program i hi, VerifierCells.program, input]
   · rw [← cells' i hi, public_ i hi, VerifierCells.words, input]
   · rw [blocks] at hb
@@ -294,7 +308,7 @@ variable {T : Trace} {words : Nat → Fp} {c : Nat → VerifierCells} {π : Nat 
 
 /-- An accepted trace of the machine of `Aggregate::KEY`, whose program hash absorbs the
 chunks of the commitment and which satisfies the rows of both child verifiers: both
-children have a proof that passes the checks of the native verifier, and the public words
+children have a proof that passes all checks of the native verifier, and the public words
 are the commitment to their statements. -/
 theorem accepted_aggregate2_verifies_children
     (h : T.Accepted Compiled.Two.machine.layout Compiled.Two.machine.restarts
@@ -317,8 +331,8 @@ end
 
 /-! ## The shrink wrapper -/
 
-/-- The rows of `shrink` in `recursion.rs` after its verifier. `f` is the fold of the
-compression, and `outer` are the public words. -/
+/-- The rows of `shrink` in `recursion.rs` after its verifier, in every program. `f` is the fold
+of the compression, and `outer` are the public words. -/
 structure ShrinkWrapper (a : Assignment) (c : VerifierCells) (f : FoldRow) (outer : Nat → Fp) :
     Prop where
   fold : f.Compresses a ∧ f.Holds quaternaryLeaf8 Chips.compressionFolding a
@@ -328,26 +342,49 @@ structure ShrinkWrapper (a : Assignment) (c : VerifierCells) (f : FoldRow) (oute
   /-- The identifier and the hash of the public values. -/
   same : ∀ i ∈ [0, 5, 6, 7, 8], c.words a i = Ef.ofBase (outer i)
 
-/-- For any compression `C`: a wrapper whose outer key is `C y` has cells with the digest
-`C y`. The function is a variable, so that no proof can unfold the permutation. -/
-private theorem compressed_key {C : Compression} {F : Folding} {a : Assignment} {f : FoldRow}
+/-- The rows of `shrink` and its verifier only for a proof with a policy `AGG_*`, the mode
+`Checks::Powers`. They also constrain the eight cells of the compression to base elements. -/
+structure ShrinkChecks (s : WhirSchedule) (a : Assignment) (f : FoldRow) (π : VerifierProof)
+    (run : Run) : Prop where
+  verifier : RecursiveVerifier.CheckRows .powers s π run
+  leaf : ∀ i < 8, BaseCheck.powers.Holds (a (f.leaf + i))
+
+/-! The next lemmas are for any compression `C`. The function is a variable, so that no proof
+can unfold the permutation. -/
+
+/-- The outer key is the digest of the eight cells. -/
+private theorem wrapped_key {C : Compression} {F : Folding} {a : Assignment} {f : FoldRow}
     {outer : Nat → Fp} {y : Fin 8 → Ef} (fold : f.Compresses a ∧ f.Holds C F a)
     (key : a f.digest = ⟨outer 1, outer 2, outer 3⟩ ∧ a (f.digest + 1) = Ef.ofBase (outer 4))
-    (same : ∀ i < 4, outer (1 + i) = (C y).lane i) : C (fun i => a (f.leaf + i)) = C y := by
+    (cells : (fun i : Fin 8 => a (f.leaf + i)) = y) : ∀ i < 4, outer (1 + i) = (C y).lane i := by
+  subst cells
   have ⟨⟨first, last⟩, _⟩ := fold.2 fold.1
   rw [key.1] at first
   rw [key.2] at last
   generalize C (fun i => a (f.leaf + i)) = d at first last ⊢
-  generalize C y = e at same ⊢
-  refine Digest.ext_lane fun i hi => Eq.trans ?_ (same i hi)
+  intro i hi
   match i, hi with
-  | 0, _ => exact (congrArg Ef.c0 first).symm
-  | 1, _ => exact (congrArg Ef.c1 first).symm
-  | 2, _ => exact (congrArg Ef.c2 first).symm
-  | 3, _ => exact last.symm
+  | 0, _ => exact congrArg Ef.c0 first
+  | 1, _ => exact congrArg Ef.c1 first
+  | 2, _ => exact congrArg Ef.c2 first
+  | 3, _ => exact last
 
-private theorem collides {α β : Type} {f : α → β} {x y : α} (ne : x ≠ y) (e : f x = f y) :
-    IsCollision f (x, y) := ⟨ne, e⟩
+/-- Two inputs with the same digest are equal, or they are a collision. -/
+private theorem equal_or_collide {C : Compression} {x y : Fin 8 → Ef}
+    (same : ∀ i < 4, (C x).lane i = (C y).lane i) : x = y ∨ IsCollision C (x, y) := by
+  by_cases equal : x = y
+  · exact .inl equal
+  · exact .inr ⟨equal, Digest.ext_lane same⟩
+
+private theorem stepCells_eq {p q : Digest} {k m : Nat → Fp} (h : stepCells p k = stepCells q m) :
+    p = q ∧ ∀ i < 4, k i = m i := by
+  have cell (i : Nat) (hi : i < 8) : (if i < 4 then p.lane i else k (i - 4)) =
+      if i < 4 then q.lane i else m (i - 4) := Ef.ofBase_inj.1 (congrFun h ⟨i, hi⟩)
+  refine ⟨Digest.ext_lane fun i hi => ?_, fun i hi => ?_⟩
+  · have := cell i (by omega)
+    rwa [ite_eq_left hi, ite_eq_left hi] at this
+  · have := cell (i + 4) (by omega)
+    rwa [ite_eq_right (by omega), ite_eq_right (by omega), Nat.add_sub_cancel] at this
 
 /-- The statement cells of a wrapper whose eight cells are those of a statement. -/
 private theorem wrapped_words {a : Assignment} {c : VerifierCells} {f : FoldRow}
@@ -373,18 +410,33 @@ private theorem wrapped_words {a : Assignment} {c : VerifierCells} {f : FoldRow}
         omega
       rw [wrapper.same i mem, passed i hi middle]
 
-/-- A verifier with the rows of `shrink`, for a machine with any restarts: the generic one,
-which has none, and those of `Aggregate::KEY` and `Aggregate4::KEY` (`aggregate_keys_fit`).
-That the assignment satisfies these rows is a hypothesis here. It is not derived from an
-accepted trace of a shrink program. The identifier and the hash of the outer
-statement are those of the inner one. For every inner statement `(program, words)` with
-this outer statement, either the proof passes the checks of the native verifier for it, or
-the eight cells of the wrapper and those of the statement are a collision of the leaf hash.
-The wrapper does not constrain the inner program and key to base elements, so it does not
-say that such a statement exists. -/
-theorem shrink_wrapper_sound {l : Layout} {restarts : List Nat} {s : WhirSchedule}
-    {description : Digest} {a : Assignment} {c : VerifierCells} {f : FoldRow}
-    {π : VerifierProof} {run : Run} {outer : Nat → Fp}
+/-- A verifier of the statement in its cells is one of any statement with the same cells. -/
+private theorem satisfies_congr {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+    {description : Digest} {a : Assignment} {c : VerifierCells}
+    {program words program' words' : Nat → Ef} {π : VerifierProof} {run : Run}
+    (h : RecursiveVerifier.Satisfies l restarts s description a c program words π run)
+    (same : ∀ i < 4, program i = program' i) (same' : ∀ i < 9, words i = words' i) :
+    RecursiveVerifier.Satisfies l restarts s description a c program' words' π run := by
+  refine ⟨rows_congr h.rows same same', ?_⟩
+  rw [RecursiveVerifier.steps, script_blocks (strict' := false) (π' := π) (run' := run)
+    (head' := headCells description program words)
+    (x' := RecursiveVerifier.auxValue π.aux run.eta)
+    (y' := RecursiveVerifier.horner run.eta MAIN_OPENINGS π.main)]
+  exact h.sponge
+
+section
+variable {l : Layout} {restarts : List Nat} {s : WhirSchedule} {description : Digest}
+  {a : Assignment} {c : VerifierCells} {f : FoldRow} {π : VerifierProof} {run : Run}
+  {outer : Nat → Fp}
+
+/-- **Legacy programs only**: `shrink` for a proof without a policy `AGG_*`, such as the fixed
+core. That the assignment satisfies these rows is a hypothesis here. It is not derived from an
+accepted trace of a shrink program. The identifier and the hash of the outer statement are
+those of the inner one. For every inner statement `(program, words)` with this outer
+statement, either the proof passes `Checks false` for it, or the eight cells of the wrapper and
+those of the statement are a collision of the leaf hash. Such a program does not constrain the
+inner program and key to base elements, so this does not say that such a statement exists. -/
+theorem legacy_shrink_wrapper_sound
     (inner : RecursiveVerifier.Satisfies l restarts s description a c (c.program a) (c.words a)
       π run)
     (wrapper : ShrinkWrapper a c f outer) :
@@ -395,17 +447,94 @@ theorem shrink_wrapper_sound {l : Layout} {restarts : List Nat} {s : WhirSchedul
       IsCollision quaternaryLeaf8
         (fun i => a (f.leaf + i), stepCells program fun k => words (1 + k)) := by
   refine ⟨wrapper.same, fun program words same => ?_⟩
-  by_cases equal : (fun i : Fin 8 => a (f.leaf + i)) = stepCells program fun k => words (1 + k)
+  refine (equal_or_collide fun i hi => ?_).imp_left fun equal => ?_
+  · rw [← wrapped_key wrapper.fold wrapper.key rfl i hi, same _ (by omega), outerStatement,
+      ite_eq_left (by omega), Nat.add_sub_cancel_left, registryStep]
   · have ⟨program', words'⟩ := wrapped_words wrapper (fun i hi middle => by
       rw [same i hi, outerStatement, ite_eq_right middle]) equal
-    refine .inl (recursive_verifier_sound ⟨rows_congr inner.rows program' words', ?_⟩)
-    rw [RecursiveVerifier.steps, script_blocks (strict' := false) (π' := π) (run' := run)
-      (head' := headCells description (c.program a) (c.words a))
-      (x' := RecursiveVerifier.auxValue π.aux run.eta)
-      (y' := RecursiveVerifier.horner run.eta MAIN_OPENINGS π.main)]
-    exact inner.sponge
-  · refine .inr (collides equal (compressed_key wrapper.fold wrapper.key fun i hi => ?_))
-    rw [same _ (by omega), outerStatement, ite_eq_left (by omega), Nat.add_sub_cancel_left,
-      registryStep]
+    exact legacy_recursive_verifier_sound (satisfies_congr inner program' words')
+
+/-- `shrink` for a proof with a policy `AGG_*`, for a machine with any restarts: the generic
+one, which has none, and those of `Aggregate::KEY` and `Aggregate4::KEY` (`aggregate_keys_fit`).
+The cells of the inner statement are a program digest and nine words of the base field. The
+outer statement is that of `outer_statement` for them, and the proof passes all checks of the
+native verifier for them.
+
+Another inner statement can have the same outer one. Its eight cells and those of this one are
+then a collision of the leaf hash. That nobody finds such a collision is assumed.
+
+That the assignment satisfies these rows is a hypothesis here. It is not derived from an
+accepted trace of a shrink program. -/
+theorem shrink_wrapper_sound
+    (inner : RecursiveVerifier.Satisfies l restarts s description a c (c.program a) (c.words a)
+      π run)
+    (wrapper : ShrinkWrapper a c f outer) (checks : ShrinkChecks s a f π run) :
+    ∃ (program : Digest) (words : Nat → Fp),
+      ((∀ i < 4, c.program a i = Ef.ofBase (program.lane i)) ∧
+        ∀ i < 9, c.words a i = Ef.ofBase (words i)) ∧
+      (∀ i < 9, outer i = outerStatement program words i) ∧
+      (Checks true l restarts s description program words π run ∧
+        Accepts l restarts s description program words π) ∧
+      ∀ (program' : Digest) (words' : Nat → Fp),
+        (∀ i < 9, outer i = outerStatement program' words' i) →
+        (program' = program ∧ ∀ i < 9, words' i = words i) ∨
+        IsCollision quaternaryLeaf8
+          (stepCells program fun k => words (1 + k), stepCells program' fun k => words' (1 + k)) := by
+  let program : Digest := .ofLanes fun i => (c.program a i).c0
+  let words := fun i => (c.words a i).c0
+  have base (i : Nat) (hi : i < 8) :
+      (if i < 4 then c.program a i else c.words a (i - 3)).isBase := by
+    rw [← wrapper.leaf i hi]
+    exact BaseCheck.powers.holds_iff.1 (checks.leaf i hi)
+  have digest : ∀ i < 4, c.program a i = Ef.ofBase (program.lane i) := fun i hi => by
+    have := base i (by omega)
+    rw [ite_eq_left hi] at this
+    exact (Ef.isBase_iff.1 this).trans (congrArg Ef.ofBase
+      (Digest.lane_ofLanes (fun i => (c.program a i).c0) hi).symm)
+  have passed : ∀ i < 9, ¬(1 ≤ i ∧ i < 5) → c.words a i = Ef.ofBase (outer i) :=
+    fun i hi middle => wrapper.same i (by
+      simp only [List.mem_cons, List.not_mem_nil, or_false]
+      omega)
+  have public_ : ∀ i < 9, c.words a i = Ef.ofBase (words i) := fun i hi => by
+    refine Ef.isBase_iff.1 ?_
+    by_cases middle : 1 ≤ i ∧ i < 5
+    · have := base (i + 3) (by omega)
+      rwa [ite_eq_right (by omega), Nat.add_sub_cancel] at this
+    · rw [passed i hi middle]
+      exact Ef.ofBase_isBase _
+  have cells : (fun i : Fin 8 => a (f.leaf + i)) = stepCells program fun k => words (1 + k) :=
+    funext fun i => by
+      have top := i.isLt
+      show a (f.leaf + i.val) =
+        Ef.ofBase (if i.val < 4 then program.lane i.val else words (1 + (i.val - 4)))
+      rw [wrapper.leaf i.val top]
+      by_cases low : i.val < 4
+      · rw [ite_eq_left low, ite_eq_left low, digest i low]
+      · rw [ite_eq_right low, ite_eq_right low, public_ _ (by omega),
+          show i.val - 3 = 1 + (i.val - 4) by omega]
+  have key := wrapped_key wrapper.fold wrapper.key cells
+  have rest : ∀ i < 9, ¬(1 ≤ i ∧ i < 5) → outer i = words i := fun i hi middle =>
+    (congrArg Ef.c0 (passed i hi middle)).symm
+  refine ⟨program, words, ⟨digest, public_⟩, fun i hi => ?_,
+    recursive_verifier_sound (satisfies_congr inner digest public_) checks.verifier,
+    fun program' words' same => ?_⟩
+  · unfold outerStatement
+    split
+    · rename_i middle
+      rw [registryStep, ← key (i - 1) (by omega), show 1 + (i - 1) = i by omega]
+    · rename_i middle
+      exact rest i hi middle
+  · refine (equal_or_collide fun i hi => ?_).imp_left fun equal => ?_
+    · rw [← key i hi, same _ (by omega), outerStatement, ite_eq_left (by omega),
+        Nat.add_sub_cancel_left, registryStep]
+    · have ⟨digests, keys⟩ := stepCells_eq equal
+      refine ⟨digests.symm, fun i hi => ?_⟩
+      by_cases middle : 1 ≤ i ∧ i < 5
+      · have : words (1 + (i - 1)) = words' (1 + (i - 1)) := keys (i - 1) (by omega)
+        rw [show 1 + (i - 1) = i by omega] at this
+        exact this.symm
+      · rw [← rest i hi middle, same i hi, outerStatement, ite_eq_right middle]
+
+end
 
 end Rvm

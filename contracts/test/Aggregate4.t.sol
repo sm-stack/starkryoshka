@@ -69,7 +69,7 @@ contract Aggregate4Test is AggregateFixture {
     DemoBatch4App app;
 
     function setUp() public {
-        load("aggregate4", "aggregate.json", 38592);
+        load("aggregate4", "aggregate.json", 39008);
         app = deployApp(index);
         AggregatePublic.Leaf[] memory leaves = batch();
         for (uint256 i; i < 4; ++i) {

@@ -52,7 +52,8 @@ No claim covers the following. Each is an assumption of the security argument.
 - **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation,
   and in `accepted_trace_commits` the compression is `quaternaryLeaf8`, made from it. That
   collisions of this function, or of a tree over `quaternaryNode`, are hard to find is not
-  proved. `batch_binding_and_domain_separation` returns a collision and holds for any
+  proved. `shrink_wrapper_sound` gives an inner statement for the key of a child. That nobody
+  finds another one with the same key is this assumption for `quaternaryLeaf8`. `batch_binding_and_domain_separation` returns a collision and holds for any
   compression.
 - **Challenges.** `logup_memory_coherent` and the claims about chips need constraints that
   vanish at several values of `alpha` and `gamma`, and a `beta` that separates the tuples
@@ -62,27 +63,38 @@ No claim covers the following. Each is an assumption of the security argument.
   verifier.
 - **Child verifiers.** The rest of the program of a key is the recursive WHIR verifier of
   each child. `accepted_aggregate_verifies_children` says that every child has a proof that
-  passes the checks of the native verifier, if the memory of the trace satisfies
+  passes all checks of the native verifier, if the memory of the trace satisfies
   `ChildVerifier` for every child: the rows of `verify` and `whir` in `recursion.rs`, each
   with its meaning, on the transcript of this child. `accepted_trace_sound`,
   `merkle_chain_sound` and `transcript_tape_sound` give the meaning of single rows, for the
   chunks that the trace absorbs. That the program has exactly these rows is not proved. Its
   chunks are not exported, apart from the rows in `chains`. The same holds for the program
-  of a shrink proof and `ShrinkWrapper`.
-- **Two checks of the native verifier.** A recursive verifier takes the first point out of
-  the domain, where the native one draws again until the point is outside of the
-  folded-polynomial subgroup and the shifted evaluation coset. It also does not constrain
-  some transcript cells to base elements, which the native one decodes as such: the last
-  lane of each root, the first values of the tables and the nonces. `Verifier.Checks false`
-  is what it does enforce, and `Verifier.Regular` is the rest. The soundness of the opening
-  has to be argued for `Checks false`.
+  of a shrink proof, `ShrinkWrapper` and `ShrinkChecks`.
+- **Which programs have all checks.** `recursive_verifier_sound` and `shrink_wrapper_sound` are
+  about programs with the rows `CheckRows`. In Rust these verify a proof with a policy `AGG_*`:
+  a child, the bridge below a child, or an aggregate. That the compiled programs have these rows
+  is checked by the tests in `core/rvm/src/aggregate/tests/checks.rs` and not in Lean.
+  - *Legacy programs.* The chain of a single proof, the bridge over a first proof and the fixed
+    core keep their old programs, because the L1 verifier pins the key of the core. So the core
+    also verifies the last shrink proof of an aggregate without these rows. Such a verifier takes
+    the first point out of the domain, where the native one draws again until the point is
+    outside of the folded-polynomial subgroup and the shifted evaluation coset. It also does not
+    constrain some transcript cells to base elements, which the native one decodes as such: the
+    last lane of each root, the first values of the tables and the nonces. It enforces
+    `Verifier.Checks false`, and `Verifier.Regular` is the rest. The soundness of its opening has
+    to be argued for `Checks false`.
+  - *Completeness.* The transcript of a recursive verifier has no second draw. If the filter
+    refuses a first point, the native verifier accepts a proof with the next one, and the
+    recursive verifier has no witness for this proof. An honest prover then has to change
+    something and prove again. `docs/security.md` bounds the probability.
 - **Model of the native verifier.** `Verifier.Accepts` restates `verify` of `proof.rs` and
   the direct opening of `core/whir` on a decoded proof. The encoding of a proof as bytes and
   the limit of `2^32` on repeated draws are not modelled.
   - *Expanded paths.* Every query has its own leaf and its own whole path. Rust removes
     duplicate indices (`Queries::sample`) and hashes one shared tree
-    (`quaternary::Tree::authenticate`). The native Rust verifier accepts a `Regular` proof,
-    unless two of its openings yield a collision of the Merkle leaf or node hash.
+    (`quaternary::Tree::authenticate`). The native Rust verifier accepts a proof with
+    `Verifier.Accepts`, unless two of its openings yield a collision of the Merkle leaf or node
+    hash.
     `openings_form_one_tree_or_collide` proves that without such a collision all openings of
     a tree agree wherever their paths meet. That Rust then accepts is read off its code.
   - *Free parameters.* The model takes any `WellFormed` schedule, any restarts that fit the

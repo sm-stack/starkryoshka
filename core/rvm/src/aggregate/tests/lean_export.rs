@@ -375,6 +375,7 @@ fn rebuild<const K: usize>(finish: impl FnOnce(Circuit) -> Finished) -> Compiled
         let key = Child::key(child.program);
         let statement = recursion::verify(
             &mut c,
+            Checks::Digits,
             key.layout,
             &ok(key.policy.schedule()),
             ok(key.description()),
@@ -1104,7 +1105,16 @@ fn verifier_sample(out: &mut String) {
     let mut proof = ProofReader::new(&bytes);
     let head = (key.program, words);
     let description = ok(key.description());
-    recursion::verify(&mut c, key.layout, &p, description, head, &mut proof);
+    let checks = Checks::Digits;
+    recursion::verify(
+        &mut c,
+        checks,
+        key.layout,
+        &p,
+        description,
+        head,
+        &mut proof,
+    );
 
     verifier_key(out, &key);
     numbers(out, "program", key.program.map(Fp::as_u64));

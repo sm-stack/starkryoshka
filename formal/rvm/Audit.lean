@@ -29,7 +29,7 @@ def specs : List (Name × List Name) :=
       `Rvm.Compiled.Verifier, `Rvm.Children]),
     (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
-      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.Transcript,
+      `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.Transcript, `Rvm.Frobenius,
       `Rvm.Schedule, `Rvm.Verifier, `Rvm.Children])]
 
 def policy? (m : Name) : Option Policy :=
@@ -42,7 +42,8 @@ def policy? (m : Name) : Option Policy :=
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
       `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain,
-      `Rvm.Trace, `Rvm.Transcript, `Rvm.Verifier, `Rvm.Children, `Rvm.SecurityClaims].contains m then
+      `Rvm.Trace, `Rvm.Transcript, `Rvm.Frobenius, `Rvm.Verifier, `Rvm.Children,
+      `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else
     (specs.lookup m).map fun imports => { imports }
