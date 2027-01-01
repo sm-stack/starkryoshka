@@ -172,13 +172,20 @@ No claim covers the following. Each is an assumption of the security argument.
   - *Reductions of gkr-keccak.* `indexedTerms` and `pairedErrorAt` have the degrees and events of
     its argument, and the argument is not proved here. `formal/gkr-keccak` counts roots over an
     abstract field of characteristic two and takes the reduction to these events as a hypothesis.
-    - A ring switch costs two linear tests. This needs that some Frobenius row of a nonzero
-      difference of slices does not vanish, because the Moore matrix of a basis is invertible.
+    Its modules `RingSwitch` and `PairedOpening` prove the algebraic steps constructively.
+    - A ring switch costs two linear tests. Some Frobenius row of a nonzero difference of slices
+      does not vanish (`moore_row_survives`), because the rows are a Vandermonde matrix at the 64
+      conjugates of `x`, which the kernel checks to be distinct in `K`. A false vector of slices
+      then passes for at most `2 / |E|` of the coins (`ring_switch_sound`).
     - A paired opening reads two words at one set of positions, and counts as one interleaved word.
       It has two charges more than a single opening. The challenge `gamma` has
       `(2^depth + 1) / 2^192`, for one more proximity gap with unique decoding and a batch of two
       words, and `eta` has `1 / 2^192` for another batch. The total is `(2^depth + 2) / 2^192`, with
-      the `depth` of level zero. Both cross values have to be fixed before these two are drawn.
+      the `depth` of level zero. The two batches are proved for any cross values fixed before
+      `gamma` and `eta` are drawn (`paired_eval_bad_count`). The proximity gap `2^depth / 2^192` is
+      the unique decoding above, a hypothesis of `paired_opening_error_bound`.
+    - Still assumed are the reduction of a failed verification to these events, and that the Rust
+      verifier and the embedding of `K` into `E = GF(2^192)` agree with the models.
   - *Irrational roots.* `Q` has only rational numbers. For an odd `b` the root `√(2^b)` is
     irrational, so outward rounding is a statement about all rational numbers whose square is at
     most `2^b`. That it also holds for the root, by continuity, is not stated in Lean. Odd rates

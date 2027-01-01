@@ -28,7 +28,8 @@ def policy? (m : Name) : Option Policy :=
   else if [`GkrKeccak.Char2Field, `GkrKeccak.SumcheckZk, `GkrKeccak.OpeningZk,
       `GkrKeccak.Simulator].contains m then
     some { phase := 2 }
-  else if [`GkrKeccak.PiopSoundness, `GkrKeccak.Sphincs].contains m then
+  else if [`GkrKeccak.PiopSoundness, `GkrKeccak.RingSwitch, `GkrKeccak.PairedOpening,
+      `GkrKeccak.Sphincs].contains m then
     some { phase := 3 }
   else
     none
