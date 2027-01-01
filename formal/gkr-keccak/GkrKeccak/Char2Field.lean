@@ -228,9 +228,10 @@ end Bijection
 
 def Complete {M : Type} (domain : List M) := ∀ m, m ∈ domain
 
--- The general library permutation extensionality lemma uses classical
--- decidable equality. Split at a supplied membership proof instead.
-private theorem perm_unique {M : Type} {xs ys : List M} (nx : xs.Nodup) (ny : ys.Nodup)
+/-- Two duplicate-free lists with the same members are permutations of each other. The general
+library lemma uses classical decidable equality, so this one splits at a supplied membership proof
+instead. -/
+theorem perm_unique {M : Type} {xs ys : List M} (nx : xs.Nodup) (ny : ys.Nodup)
     (mem : ∀ a, a ∈ xs ↔ a ∈ ys) : xs.Perm ys := by
   induction xs generalizing ys with
   | nil =>

@@ -5,6 +5,8 @@ import GkrKeccak.Layout
 import GkrKeccak.ZkLayout
 import GkrKeccak.Simulator
 import GkrKeccak.PiopSoundness
+import GkrKeccak.RingSwitch
+import GkrKeccak.PairedOpening
 import GkrKeccak.Sphincs
 
 #print axioms GkrKeccak.checked_add64_sound
@@ -75,6 +77,7 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.ZK.scale_inv
 #print axioms GkrKeccak.ZK.GF8.extension
 #print axioms GkrKeccak.ZK.char2_ext3_nonvacuous
+#print axioms GkrKeccak.ZK.perm_unique
 #print axioms GkrKeccak.ZK.bijection_preserves_count
 #print axioms GkrKeccak.ZK.transcript_count_eq
 
@@ -107,9 +110,20 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.ZK.fixed_claim_simulator
 
 -- Phase 3
+#print axioms GkrKeccak.Piop.distinct_roots
 #print axioms GkrKeccak.Piop.polynomial_root_count
 #print axioms GkrKeccak.Piop.root_event_bound
+#print axioms GkrKeccak.Piop.count_or
 #print axioms GkrKeccak.Piop.roots_union_bound
+#print axioms GkrKeccak.Piop.Space.length_prod
+#print axioms GkrKeccak.Piop.Space.length_pi
+#print axioms GkrKeccak.Piop.Space.countP_bijection
+#print axioms GkrKeccak.Piop.Space.countP_fst
+#print axioms GkrKeccak.Piop.RootEvent.lift_bad
+#print axioms GkrKeccak.Piop.TwoStage.count_le
+#print axioms GkrKeccak.Piop.TwoStage.events_degree
+#print axioms GkrKeccak.Piop.TwoStage.events_cover
+#print axioms GkrKeccak.Piop.TwoStage.union_bound
 #print axioms GkrKeccak.Piop.depth32_piop_below_2_neg_170
 #print axioms GkrKeccak.Piop.blueprint_piop_below_2_neg_150
 #print axioms GkrKeccak.Piop.indexed_piop_below_2_neg_150
@@ -117,6 +131,73 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.Piop.pinned_l1_bound
 #print axioms GkrKeccak.Piop.root_events_l1_bound
 #print axioms GkrKeccak.Piop.degree_grid
+
+#print axioms GkrKeccak.RingSwitch.eq_iff_add_eq_zero
+#print axioms GkrKeccak.RingSwitch.sum_congr
+#print axioms GkrKeccak.RingSwitch.sum_zero
+#print axioms GkrKeccak.RingSwitch.sum_add
+#print axioms GkrKeccak.RingSwitch.mul_sum
+#print axioms GkrKeccak.RingSwitch.sum_comm
+#print axioms GkrKeccak.RingSwitch.sum_append
+#print axioms GkrKeccak.RingSwitch.sum_mul_index
+#print axioms GkrKeccak.RingSwitch.sum_single
+#print axioms GkrKeccak.RingSwitch.lsum_add
+#print axioms GkrKeccak.RingSwitch.mul_lsum
+#print axioms GkrKeccak.RingSwitch.sum_lsum
+#print axioms GkrKeccak.RingSwitch.sq_add
+#print axioms GkrKeccak.RingSwitch.sq_mul
+#print axioms GkrKeccak.RingSwitch.sq_ne_zero
+#print axioms GkrKeccak.RingSwitch.frob_zero
+#print axioms GkrKeccak.RingSwitch.frob_one
+#print axioms GkrKeccak.RingSwitch.frob_add
+#print axioms GkrKeccak.RingSwitch.frob_mul
+#print axioms GkrKeccak.RingSwitch.frob_pow
+#print axioms GkrKeccak.RingSwitch.frob_add_exp
+#print axioms GkrKeccak.RingSwitch.frob_sum
+#print axioms GkrKeccak.RingSwitch.frob_prod
+#print axioms GkrKeccak.RingSwitch.frob_lsum
+#print axioms GkrKeccak.RingSwitch.frob_ne_zero
+#print axioms GkrKeccak.RingSwitch.frob_ne
+#print axioms GkrKeccak.RingSwitch.frob_injective
+#print axioms GkrKeccak.RingSwitch.frob_conj
+#print axioms GkrKeccak.RingSwitch.eval_append
+#print axioms GkrKeccak.RingSwitch.eval_range
+#print axioms GkrKeccak.RingSwitch.polyEval_eq_eval
+#print axioms GkrKeccak.RingSwitch.phi_eq_coefficients
+#print axioms GkrKeccak.RingSwitch.frob_inner
+#print axioms GkrKeccak.RingSwitch.ringTarget_eq_expanded
+#print axioms GkrKeccak.RingSwitch.ringTarget_add
+#print axioms GkrKeccak.RingSwitch.ringTarget_eq_iff
+#print axioms GkrKeccak.RingSwitch.ringTarget_blocks
+#print axioms GkrKeccak.RingSwitch.frob_block
+#print axioms GkrKeccak.RingSwitch.row_eq_frob_eval
+#print axioms GkrKeccak.RingSwitch.moore_rows_not_all_vanish
+#print axioms GkrKeccak.RingSwitch.moore_row_survives
+#print axioms GkrKeccak.RingSwitch.GF64.gf2_64_orbit_certified
+#print axioms GkrKeccak.RingSwitch.GF64.rust_square_orbit
+#print axioms GkrKeccak.RingSwitch.transfer_orbit_hom
+#print axioms GkrKeccak.RingSwitch.phi_add
+#print axioms GkrKeccak.RingSwitch.phi_zero
+#print axioms GkrKeccak.RingSwitch.phi_lsum
+#print axioms GkrKeccak.RingSwitch.phi_mul_bit
+#print axioms GkrKeccak.RingSwitch.ringWeight_eq_phi
+#print axioms GkrKeccak.RingSwitch.ringWeight_completeness
+#print axioms GkrKeccak.RingSwitch.eval_pair
+#print axioms GkrKeccak.RingSwitch.ring_switch_bad_count
+#print axioms GkrKeccak.RingSwitch.ring_switch_bad_fraction
+#print axioms GkrKeccak.RingSwitch.ring_switch_root_events
+#print axioms GkrKeccak.RingSwitch.ring_switch_sound
+#print axioms GkrKeccak.RingSwitch.ring_switch_sound_gen
+
+#print axioms GkrKeccak.PairedOpening.pairedEval_functional
+#print axioms GkrKeccak.PairedOpening.paired_complete
+#print axioms GkrKeccak.PairedOpening.paired_diff_factor
+#print axioms GkrKeccak.PairedOpening.paired_eval_bad_count
+#print axioms GkrKeccak.PairedOpening.paired_eval_bad_fraction
+#print axioms GkrKeccak.PairedOpening.paired_eval_root_events
+#print axioms GkrKeccak.PairedOpening.paired_batch_on_coins
+#print axioms GkrKeccak.PairedOpening.paired_opening_error_bound
+#print axioms GkrKeccak.PairedOpening.paired_opening_root_split
 
 #print axioms GkrKeccak.Sphincs.chain_iter_compose
 #print axioms GkrKeccak.Sphincs.chain_complete

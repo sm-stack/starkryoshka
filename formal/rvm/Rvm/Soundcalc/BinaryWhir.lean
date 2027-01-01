@@ -264,7 +264,9 @@ def openingErrorAt (root : Nat → Q) (rate : Rate) (n : Nat) : Q :=
 def openingError : Rate → Nat → Q := openingErrorAt invRoot
 
 /-- `sum(paired_opening(n, rate))`: two words with one set of queries. The challenge `gamma` joins
-them, with one more proximity gap and a batch of two values, and `eta` another batch of two. -/
+them, with one more proximity gap and a batch of two values, and `eta` another batch of two.
+`PairedOpening` in `formal/gkr-keccak` proves the two batches. The proximity gap is unique
+decoding. -/
 def pairedErrorAt (root : Nat → Q) (rate : Rate) (n : Nat) : Q :=
   openingErrorAt root rate n + Q.sum ((levels rate n).take 1 |>.map fun l =>
     overBinary (2 ^ l.depth + 1)) + overBinary 1

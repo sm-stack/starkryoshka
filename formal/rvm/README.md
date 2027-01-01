@@ -666,7 +666,8 @@ For an accepted trace it is `quaternaryLeaf8`.
   bound for mutual correlated agreement inside the Johnson bound. For leanPCS, gkr-keccak and the
   bytecode of leanVM, which are over `GF(2^192)`, these are modeling assumptions: this theorem and
   that of BCIKS20 on additive domains in characteristic two, and the reductions of gkr-keccak to its
-  ring switch and paired opening
+  ring switch and paired opening. `formal/gkr-keccak` proves the algebraic steps of these two, but
+  not the reductions to them
   ([security analysis](../../docs/security.md#modeling-assumptions)). Outward rounding is about
   rational numbers up to the root. For an odd `b`, that it also holds for the irrational root is
   not stated in Lean.
