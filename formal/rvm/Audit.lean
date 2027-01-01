@@ -14,8 +14,9 @@ also use it themselves. `Memory` calls `Classical.byContradiction` in `Bus.suppl
 `Trace.flag_one`, `Reflect.Queries` takes one opening for each query with `Classical.choose` in
 `checkQueries_sound`, and `ProductionChildren` takes one proof for each child.
 The commitment with its extractors, the circuit semantics, the packing, the check of a whole
-program, the schedule of WHIR, the error budget, the exported data and its comparison with
-the models are constructive, and so are the specification and `constructive_security_claims`.
+program, the schedule of WHIR, the error budget, the exported data, its comparison with the
+models and the evaluated checks of the four programs are constructive, and so are the
+specification and `constructive_security_claims`.
 A module of the specification has no proof that a person wrote, and imports exactly
 `imports`, so that its text shows what it depends on. -/
 structure Policy where
@@ -29,7 +30,7 @@ def specs : List (Name × List Name) :=
     (`Rvm.Spec.Inputs, [`Rvm.Spec.Types, `Rvm.Memory, `Rvm.Chain, `Rvm.Compiled.Aggregate2,
       `Rvm.Compiled.Aggregate4, `Rvm.Compiled.Budget,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Machines, `Rvm.Compiled.Production,
-      `Rvm.Compiled.Verifier, `Rvm.Children]),
+      `Rvm.Compiled.Shrink2, `Rvm.Compiled.Shrink4, `Rvm.Compiled.Verifier, `Rvm.Children]),
     (`Rvm.Spec.Claims, [`Rvm.Spec.Types, `Rvm.Spec.Inputs, `Rvm.Commitment, `Rvm.Circuit,
       `Rvm.Restart, `Rvm.Digits, `Rvm.Soundness, `Rvm.Production, `Rvm.Batch, `Rvm.Chips,
       `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain, `Rvm.Trace, `Rvm.ProgramTrace, `Rvm.Transcript,
@@ -41,9 +42,13 @@ def policy? (m : Name) : Option Policy :=
   else if [`Rvm.Commitment, `Rvm.Circuit, `Rvm.Pack, `Rvm.Drift, `Rvm.Rat, `Rvm.Soundness,
       `Rvm.Compiled.Machines, `Rvm.Compiled.Commit, `Rvm.Compiled.Production,
       `Rvm.Compiled.Drift, `Rvm.Compiled.Budget, `Rvm.Compiled.Poseidon2Keys,
-      `Rvm.Compiled.Verifier, `Rvm.Compiled.Aggregate2, `Rvm.Compiled.Aggregate4, `Rvm.Schedule,
+      `Rvm.Compiled.Verifier, `Rvm.Compiled.Aggregate2, `Rvm.Compiled.Aggregate2Cert,
+      `Rvm.Compiled.Aggregate4, `Rvm.Compiled.Aggregate4Cert, `Rvm.Compiled.Shrink2,
+      `Rvm.Compiled.Shrink2Cert, `Rvm.Compiled.Shrink4, `Rvm.Compiled.Shrink4Cert, `Rvm.Schedule,
       `Rvm.FullProgram, `Rvm.Reflect.Table, `Rvm.Reflect.Evidence, `Rvm.Reflect.Equality,
-      `Rvm.Reflect.Tampered, `Rvm.SecurityClaimsConstructive].contains m then
+      `Rvm.Reflect.Tampered, `Rvm.ProductionChecks2, `Rvm.ProductionChecks4,
+      `Rvm.ProductionChecksShrink2, `Rvm.ProductionChecksShrink4,
+      `Rvm.SecurityClaimsConstructive].contains m then
     some {}
   else if [`Rvm.Field, `Rvm.Digits, `Rvm.Layout, `Rvm.Restart, `Rvm.Aggregate,
       `Rvm.Production, `Rvm.Batch, `Rvm.Chips, `Rvm.Poseidon2, `Rvm.Memory, `Rvm.Chain,
@@ -53,7 +58,7 @@ def policy? (m : Name) : Option Policy :=
       `Rvm.Reflect.Feasibility, `Rvm.Reflect.Row, `Rvm.Reflect.Permutation, `Rvm.Reflect.Relation,
       `Rvm.Reflect.Bus, `Rvm.Reflect.Terms, `Rvm.Reflect.Lookups, `Rvm.Reflect.Chips,
       `Rvm.Reflect.Folds, `Rvm.Reflect.ThirdRow, `Rvm.Reflect.Air, `Rvm.Reflect.Certificate,
-      `Rvm.ProductionChecks2, `Rvm.ProductionChecks4, `Rvm.ProductionChildren,
+      `Rvm.Reflect.Wrapper, `Rvm.ProductionChildren, `Rvm.ProductionShrink,
       `Rvm.SecurityClaims].contains m then
     some { classical := true }
   else

@@ -22,12 +22,12 @@ section
 variable (p : FullProgram) (l : Layout)
 
 /-- The rows of a permutation. `stop` is the cell of `Bus.stop`. -/
-def checkHashRows (alphas : List Nat) (c : AirCells) (stop : Nat) (program : Nat → Nat) :
-    Replay (List (Nat × Nat)) := do
+def checkHashRows (inner : Layout) (restarts alphas : List Nat) (c : AirCells) (stop : Nat)
+    (program : Nat → Nat) : Replay (List (Nat × Nat)) := do
   let weights ← checkTransposed p l alphas
   let first ← checkFirst p l alphas weights c
   let second ← checkSecond p l alphas weights c
-  let third ← checkThird p l alphas weights c stop program
+  let third ← checkThird p l inner restarts alphas weights c stop program
   pure [(c.sel 0, first), (c.sel 1, second), (1, third)]
 
 /-- The rows with ports. `less` is the cell of minus one. -/
@@ -47,23 +47,23 @@ def checkPortRows (less : Nat) (alphas : List Nat) (c : AirCells) :
     (c.sel Sel.DIGITS, digits)]
 
 /-- `evaluate` from the tables of powers on. -/
-def checkEvaluate (inner : Layout) (c : AirCells) (aux program : Nat → Nat) (beta alphas : List Nat)
-    (gamma publicSum : Nat) : Replay Nat := do
+def checkEvaluate (inner : Layout) (restarts : List Nat) (c : AirCells) (aux program : Nat → Nat)
+    (beta alphas : List Nat) (gamma publicSum : Nat) : Replay Nat := do
   let g ← checkGroups p l c
   let less ← checkConst p l 18446744069414584320
   let slots ← checkTerms p l inner c g beta gamma
   let lookups ← checkLookups p l c aux alphas publicSum slots
-  let hash ← checkHashRows p l alphas c g.stop program
+  let hash ← checkHashRows p l inner restarts alphas c g.stop program
   let rest ← checkPortRows p l less alphas c
   checkDot p l ((1, lookups) :: (hash ++ rest)) 0
 
-/-- `Relation::new` and `evaluate` of `inner` for the cells of a proof. -/
-def checkAIR (inner : Layout) (sel : Nat → Nat) (π : ProofCells) (run : RunCells)
-    (program public' : Nat → Nat) : Replay Nat := do
+/-- `Relation::new` and `evaluate` of `inner` with its restarts, for the cells of a proof. -/
+def checkAIR (inner : Layout) (restarts : List Nat) (sel : Nat → Nat) (π : ProofCells)
+    (run : RunCells) (program public' : Nat → Nat) : Replay Nat := do
   let beta ← checkTable p l run.beta 6
   let sum ← checkPublicSum p l beta run.gamma public'
   let alphas ← checkTable p l run.alpha 80
-  checkEvaluate p l inner (openedCells sel π) π.aux program beta alphas run.gamma sum.2
+  checkEvaluate p l inner restarts (openedCells sel π) π.aux program beta alphas run.gamma sum.2
 
 end
 
@@ -71,17 +71,18 @@ section
 variable {p : FullProgram} {l : Layout} {words : Nat → Fp} {a : Assignment}
   {s m n : Nat → Ef} {c : AirCells} {alphas beta : List Nat} {alpha b : Ef}
 
-theorem checkHashRows_sound (h : p.Realizes l words a) (powers : Powers a alphas alpha 82)
+theorem checkHashRows_sound (h : p.Realizes l words a) (inner : Layout) (restarts : List Nat)
+    (powers : Powers a alphas alpha 82)
     (air : c.Have a s m n) {stop : Nat} (hs : a stop = Bus.stop m) (program : Nat → Nat) :
-    (checkHashRows p l alphas c stop program).Ensures fun o => pairSum a o =
+    (checkHashRows p l inner restarts alphas c stop program).Ensures fun o => pairSum a o =
       s 0 * Poseidon2.first alpha m n + s 1 * Poseidon2.second alpha m n +
       s 2 * (Poseidon2.third alpha m + alpha ^ 36 * batch alpha 4 (placed m n) +
         alpha ^ 40 * batch alpha 12 (flags s m)) + alpha ^ 52 * capacity s (thirdRow m n) alpha +
-      s Sel.HASH_LAST * (alpha ^ 56 * batch alpha 4 fun i => m (36 + i) - a (program i)) := by
+      hashEnd inner restarts s * (alpha ^ 56 * batch alpha 4 fun i => m (36 + i) - a (program i)) := by
   refine (checkTransposed_sound h powers (by decide)).bind fun weights weighted => ?_
   refine (checkFirst_sound h powers weighted air).bind fun first e₁ => ?_
   refine (checkSecond_sound h powers weighted air).bind fun second e₂ => ?_
-  refine (checkThird_sound h powers weighted air hs program).bind fun third e₃ => .pure ?_
+  refine (checkThird_sound h inner restarts powers weighted air hs program).bind fun third e₃ => .pure ?_
   simp only [pairSum, e₁, e₂, e₃, air.sel 0 (by decide), air.sel 1 (by decide), realizes_one h]
   generalize Poseidon2.first alpha m n = x₁
   generalize Poseidon2.second alpha m n = x₂
@@ -123,11 +124,12 @@ theorem checkPortRows_sound (h : p.Realizes l words a) (powers : Powers a alphas
   grobner
 
 /-- The row constraint of `inner`, for any columns. -/
-theorem checkEvaluate_sound (h : p.Realizes l words a) (inner : Layout) (air : c.Have a s m n)
+theorem checkEvaluate_sound (h : p.Realizes l words a) (inner : Layout) (restarts : List Nat)
+    (air : c.Have a s m n)
     (aux program : Nat → Nat) (weights : Powers a beta b 8) (powers : Powers a alphas alpha 82)
     (gamma publicSum : Nat) :
-    (checkEvaluate p l inner c aux program beta alphas gamma publicSum).Ensures fun o => a o =
-      Bus.rowConstraint s m n (fun i => a (program i)) (s Sel.HASH_LAST)
+    (checkEvaluate p l inner restarts c aux program beta alphas gamma publicSum).Ensures fun o => a o =
+      Bus.rowConstraint s m n (fun i => a (program i)) (hashEnd inner restarts s)
         (Bus.lookup (fun k => (Bus.term inner s m n k).num)
           (fun k => (Bus.term inner s m n k).den b (a gamma))
           (fun k => triple (fun i => a (aux i)) (3 + 3 * k)) (triple (fun i => a (aux i)) 0)
@@ -136,7 +138,7 @@ theorem checkEvaluate_sound (h : p.Realizes l words a) (inner : Layout) (air : c
   refine (checkConst_sound h _).bind fun less e => ?_
   refine (checkTerms_sound h air groups weights gamma).bind fun slots terms => ?_
   refine (checkLookups_sound h air aux powers publicSum terms).bind fun _ e₁ => ?_
-  refine (checkHashRows_sound h powers air groups.stop program).bind fun hash e₂ => ?_
+  refine (checkHashRows_sound h inner restarts powers air groups.stop program).bind fun hash e₂ => ?_
   refine (checkPortRows_sound h powers air (e.trans value_minus_one)).bind fun rest e₃ => ?_
   refine (checkDot_sound h _ _).mono fun o e₄ => ?_
   unfold Denotes at e₄
@@ -148,7 +150,7 @@ theorem checkEvaluate_sound (h : p.Realizes l words a) (inner : Layout) (air : c
   generalize s 1 * _ = x₂
   generalize s 2 * _ = x₃
   generalize alpha ^ 52 * _ = x₄
-  generalize s Sel.HASH_LAST * _ = x₅
+  generalize hashEnd inner restarts s * _ = x₅
   generalize batch alpha COUNT _ = x₆
   generalize s Sel.DIGITS * _ = x₇
   generalize s Sel.EQUALITY * _ = x₈
@@ -161,15 +163,15 @@ theorem checkEvaluate_sound (h : p.Realizes l words a) (inner : Layout) (air : c
 
 /-- The result is the value of the opened row, with a witness for each of the nine inverses in
 the sum of the public words. -/
-theorem checkAIR_sound (h : p.Realizes l words a) (inner : Layout) {sel : Nat → Nat}
+theorem checkAIR_sound (h : p.Realizes l words a) (inner : Layout) (restarts : List Nat) {sel : Nat → Nat}
     (π : ProofCells) (run : RunCells) (o : Openings) (program public' : Nat → Nat)
-    (selectors : ∀ i < 24, a (sel i) = markedAtPoint inner [] (run.run a).point i) :
-    (checkAIR p l inner sel π run program public').Ensures fun out => ∃ inverse : Nat → Ef,
+    (selectors : ∀ i < 24, a (sel i) = markedAtPoint inner restarts (run.run a).point i) :
+    (checkAIR p l inner restarts sel π run program public').Ensures fun out => ∃ inverse : Nat → Ef,
       (∀ i < 9, (Bus.publicTerm (fun i => a (public' i)) i).den (run.run a).beta (run.run a).gamma *
         inverse i = 1) ∧
-      Denotes a out (Verifier.rowValue inner [] (fun i => a (program i)) (π.proof a o) (run.run a)
+      Denotes a out (Verifier.rowValue inner restarts (fun i => a (program i)) (π.proof a o) (run.run a)
         (sumTo inverse 9)) := by
-  have air : (openedCells sel π).Have a (markedAtPoint inner [] (run.run a).point)
+  have air : (openedCells sel π).Have a (markedAtPoint inner restarts (run.run a).point)
       (Verifier.openedMain (π.proof a o)) (Verifier.openedNext (π.proof a o)) := by
     have pick (i k : Nat) (cell : Nat) : a (bif Nat.blt i k then cell else 0) =
         if i < k then a cell else 0 := by
@@ -182,7 +184,7 @@ theorem checkAIR_sound (h : p.Realizes l words a) (inner : Layout) {sel : Nat �
   refine (checkTable_sound h run.beta 6).bind fun beta weights => ?_
   refine (checkPublicSum_sound h weights run.gamma public').bind fun sum ⟨inverse, one, e⟩ => ?_
   refine (checkTable_sound h run.alpha 80).bind fun alphas powers => ?_
-  refine (checkEvaluate_sound h inner air π.aux program weights powers run.gamma sum.2).mono
+  refine (checkEvaluate_sound h inner restarts air π.aux program weights powers run.gamma sum.2).mono
     fun out value => ⟨inverse, one, ?_⟩
   rw [e] at value
   have beta' : (run.run a).beta = a run.beta := rfl
@@ -191,7 +193,7 @@ theorem checkAIR_sound (h : p.Realizes l words a) (inner : Layout) {sel : Nat �
   have aux' : (π.proof a o).aux = fun i => a (π.aux i) := rfl
   unfold Denotes
   rw [value]
-  simp only [Verifier.rowValue, Verifier.openedLookups, hashEnd, List.foldl_nil, beta', gamma',
+  simp only [Verifier.rowValue, Verifier.openedLookups, beta', gamma',
     alpha', aux']
 
 end

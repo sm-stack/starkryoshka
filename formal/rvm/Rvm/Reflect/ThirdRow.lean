@@ -82,10 +82,23 @@ def checkFlagList (c : AirCells) (stop base notNode : Nat) : Replay (List Nat) :
   let f₁₁ ← checkSub p l (m 59) generator
   pure [f₀, f₁, f₂, f₃, f₄, f₅, f₆, f₇, f₈, f₉, f₁₀, f₁₁]
 
-/-- `Chips::third` for a machine without restarts, where `HASH_LAST` also ends the program
+/-- The inverse of `n` in the base field, as a numeral. -/
+def reciprocal (n : Nat) : Nat := powMod 64 n 18446744069414584319 1
+
+/-- `hash_end`: the cell of the mark `e` times one line in the row index for each restart. -/
+def checkHashEnd (inner : Layout) (index : Nat) : List Nat → Nat → Replay Nat
+  | [], e => pure e
+  | block :: restarts, e => do
+    let e ← force (reciprocal (3 * block)) fun scale => do
+      let line ← checkConst p l (scale * turn inner block % 18446744069414584321)
+      let line ← checkLinear p l [(minus scale, index)] line
+      checkMul p l e line
+    checkHashEnd inner index restarts e
+
+/-- `Chips::third` for a machine with restarts. Without one, `HASH_LAST` also ends the program
 hash. -/
-def checkThird (alphas weights : List Nat) (c : AirCells) (stop : Nat) (program : Nat → Nat) :
-    Replay Nat := do
+def checkThird (inner : Layout) (restarts alphas weights : List Nat) (c : AirCells) (stop : Nat)
+    (program : Nat → Nat) : Replay Nat := do
   let s := c.sel
   let less ← checkConst p l 18446744069414584320
   let rounds ← checkThirdRounds p l alphas weights c
@@ -96,7 +109,8 @@ def checkThird (alphas weights : List Nat) (c : AirCells) (stop : Nat) (program 
   let capacity ← checkCapacity p l c stop less sponge own (lanes.getD 3 0)
   let claimed ← checkBatch p l alphas 0 (cells program 4)
   let claimed ← checkSub p l digest claimed
-  let claimed ← checkMul p l (s Sel.HASH_LAST) claimed
+  let ends ← checkHashEnd p l inner (s Sel.INDEX) restarts (s Sel.HASH_LAST)
+  let claimed ← checkMul p l ends claimed
   let placed ← checkPlaced p l alphas c less digest lanes
   let flags ← checkFlagList p l c stop capacity.2.1 capacity.2.2
   let flags ← checkBatch p l alphas 40 flags
@@ -258,13 +272,44 @@ private theorem check_flags (h : p.Realizes l words a) (air : c.Have a s m n)
     rw [r₁₁, e₇]
     grobner
 
-theorem checkThird_sound (h : p.Realizes l words a) (powers : Powers a alphas alpha 82)
+theorem value_reciprocal (n : Nat) : value (reciprocal n) = Ef.ofBase (Fp.ofNat n).inv := by
+  rw [value, reciprocal, powMod_eq 64 _ _ _ (by decide), Fp.inv_eq_pow,
+    show P - 2 = 18446744069414584319 from rfl]
+  show Ef.ofBase (1 * _) = _
+  rw [Semiring.one_mul]
+
+theorem checkHashEnd_sound (h : p.Realizes l words a) (inner : Layout) {index : Nat}
+    (hi : a index = s Sel.INDEX) : ∀ restarts e, (checkHashEnd p l inner index restarts e).Ensures
+      fun o => a o = restarts.foldl (fun e block =>
+        e * (Ef.ofBase (-(Fp.ofNat (3 * block)).inv) * s Sel.INDEX +
+          Ef.ofBase ((Fp.ofNat (3 * block)).inv * Fp.ofNat (turn inner block)))) (a e)
+  | [], _ => .pure rfl
+  | block :: restarts, e => by
+    simp only [checkHashEnd, force_eq]
+    refine Ensures.bind (Q := fun o => a o = a e * (Ef.ofBase (-(Fp.ofNat (3 * block)).inv) *
+      s Sel.INDEX + Ef.ofBase ((Fp.ofNat (3 * block)).inv * Fp.ofNat (turn inner block)))) ?_
+        fun o first => (checkHashEnd_sound h inner hi restarts o).mono fun _ all => by
+          rw [all, first, List.foldl_cons]
+    refine (checkConst_sound h _).bind fun line e₁ => ?_
+    refine (checkLinear_sound h _ _).bind fun line' e₂ => (checkMul_sound h _ _).mono fun o e₃ => ?_
+    have v := value_reciprocal (3 * block)
+    have v₁ : value (reciprocal (3 * block) * turn inner block % 18446744069414584321) =
+        Ef.ofBase ((Fp.ofNat (3 * block)).inv * Fp.ofNat (turn inner block)) := by
+      rw [Ef.ofBase_mul, ← v, value, value, ← Ef.ofBase_mul, ← Fp.ofNat_mul]
+      exact congrArg Ef.ofBase (Fp.ext (Nat.mod_mod _ _))
+    have v₂ : value (minus (reciprocal (3 * block))) = Ef.ofBase (-(Fp.ofNat (3 * block)).inv) := by
+      rw [value_minus, ← value_nat, v, Ef.ofBase_neg]
+    unfold Denotes at *
+    rw [e₃, e₂, termSum, termSum, e₁, v₁, v₂, hi, Semiring.add_zero]
+
+theorem checkThird_sound (h : p.Realizes l words a) (inner : Layout) (restarts : List Nat)
+    (powers : Powers a alphas alpha 82)
     (weighted : Weights a weights alpha) (air : c.Have a s m n) {stop : Nat}
     (hs : a stop = Bus.stop m) (program : Nat → Nat) :
-    (checkThird p l alphas weights c stop program).Ensures fun o => a o =
+    (checkThird p l inner restarts alphas weights c stop program).Ensures fun o => a o =
       s 2 * (Poseidon2.third alpha m + alpha ^ 36 * batch alpha 4 (placed m n) +
         alpha ^ 40 * batch alpha 12 (flags s m)) + alpha ^ 52 * capacity s (thirdRow m n) alpha +
-      s Sel.HASH_LAST * (alpha ^ 56 * batch alpha 4 fun i => m (36 + i) - a (program i)) := by
+      hashEnd inner restarts s * (alpha ^ 56 * batch alpha 4 fun i => m (36 + i) - a (program i)) := by
   refine (checkConst_sound h _).bind fun less e => ?_
   have hl : a less = -1 := e.trans value_minus_one
   refine (checkThirdRounds_sound h powers weighted air).bind fun rounds e₁ => ?_
@@ -277,19 +322,23 @@ theorem checkThird_sound (h : p.Realizes l words a) (powers : Powers a alphas al
   refine (check_capacity h air hs hl e₄ e₅ (e₃ 3 (by decide))).bind fun cap ⟨e₆, e₇, e₈⟩ => ?_
   refine (batch_cells h powers fun i => rfl).bind fun claimed e₉ => ?_
   refine (checkSub_sound h _ _).bind fun claimed' e₁₀ => ?_
+  refine (checkHashEnd_sound h inner (air.sel Sel.INDEX (by decide)) restarts _).bind fun ends e₀ => ?_
   refine (checkMul_sound h _ _).bind fun claimed'' e₁₁ => ?_
   refine (check_placed h powers air hl e₂ e₃).bind fun placed' e₁₂ => ?_
   refine (check_flags h air hs e₇ e₈).bind fun flags' ⟨size, e₁₃⟩ => ?_
   refine (checkBatch_sound h powers 40 size (by decide) e₁₃).bind fun flag e₁₄ => ?_
   refine (checkDot_sound h _ _).bind fun whole e₁₅ => (checkDot_sound h _ _).mono fun o e₁₆ => ?_
+  have e₀ : a ends = hashEnd inner restarts s := by
+    rw [e₀, air.sel Sel.HASH_LAST (by decide)]
+    rfl
   have p₁ : a (alphas.getD 16 0) = _ := powers.all 16 (by decide)
   have p₂ : a (alphas.getD 36 0) = _ := powers.all 36 (by decide)
   have p₃ : a (alphas.getD 52 0) = _ := powers.all 52 (by decide)
   have p₄ : a (alphas.getD 56 0) = _ := powers.all 56 (by decide)
   unfold Denotes at *
   rw [batch_sub, ← e₁]
-  simp only [e₁₆, e₁₅, pairSum, p₁, p₂, p₃, p₄, e₁₄, e₁₂, e₁₁, e₁₀, e₉, e₆, e₂, air.sel 2 (by decide),
-    air.sel Sel.HASH_LAST (by decide), realizes_zero h, realizes_one h]
+  simp only [e₁₆, e₁₅, pairSum, p₁, p₂, p₃, p₄, e₁₄, e₁₂, e₁₁, e₁₀, e₀, e₉, e₆, e₂, air.sel 2 (by decide),
+    realizes_zero h, realizes_one h]
   generalize batch alpha 4 _ = x₁
   generalize batch alpha 4 _ = x₂
   generalize batch alpha 4 _ = x₃

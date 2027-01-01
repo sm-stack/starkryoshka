@@ -1,5 +1,6 @@
 import Rvm.Children
 import Rvm.Compiled.Aggregate4
+import Rvm.Compiled.Aggregate4Cert
 import Rvm.ProgramTrace
 import Rvm.Reflect.Certificate
 
@@ -19,14 +20,14 @@ theorem aggregate4_program_canonical :
   ⟨FullProgram.canonical_check_sound (by decide +kernel), by decide +kernel,
     FullProgram.covers_check_sound (by decide +kernel)⟩
 
-private theorem child₀ : verifyCertificate program Compiled.Four.machine.layout Child.layout
-    Child.schedule Child.description Child0.certificate = true := by decide +kernel
-private theorem child₁ : verifyCertificate program Compiled.Four.machine.layout Child.layout
-    Child.schedule Child.description Child1.certificate = true := by decide +kernel
-private theorem child₂ : verifyCertificate program Compiled.Four.machine.layout Child.layout
-    Child.schedule Child.description Child2.certificate = true := by decide +kernel
-private theorem child₃ : verifyCertificate program Compiled.Four.machine.layout Child.layout
-    Child.schedule Child.description Child3.certificate = true := by decide +kernel
+private theorem child₀ : verifyCertificate program Compiled.Four.machine.layout Child.layout []
+    Child.schedule .digits Child.description Child0.certificate = true := by decide +kernel
+private theorem child₁ : verifyCertificate program Compiled.Four.machine.layout Child.layout []
+    Child.schedule .digits Child.description Child1.certificate = true := by decide +kernel
+private theorem child₂ : verifyCertificate program Compiled.Four.machine.layout Child.layout []
+    Child.schedule .digits Child.description Child2.certificate = true := by decide +kernel
+private theorem child₃ : verifyCertificate program Compiled.Four.machine.layout Child.layout []
+    Child.schedule .digits Child.description Child3.certificate = true := by decide +kernel
 
 /-- There is one certificate for each child. All of them pass, and the first message of each
 verifier is at the start of the transcript of its child. -/
@@ -38,7 +39,7 @@ theorem aggregate4_certificates_pass :
       certificates[k].output = Compiled.Four.machine.layout.tapeOut +
         4 * (childStart Compiled.Four.machine.restarts k + 1)) ∧
     ∀ k (h : k < certificates.length), verifyCertificate program Compiled.Four.machine.layout
-      Child.layout Child.schedule Child.description certificates[k] = true :=
+      Child.layout [] Child.schedule .digits Child.description certificates[k] = true :=
   ⟨by decide +kernel, by decide +kernel, fun k h => match k, h with
     | 0, _ => child₀
     | 1, _ => child₁

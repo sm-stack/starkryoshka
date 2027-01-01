@@ -3,8 +3,9 @@ import Rvm.ProductionChecks4
 
 /-! The programs of `Aggregate::KEY` and `Aggregate4::KEY` verify their children.
 
-`Compiled/Aggregate2` and `Compiled/Aggregate4` have every chunk of these programs, and a
-certificate for the verifier of each child. The kernel checks that the programs are canonical,
+`Compiled/Aggregate2` and `Compiled/Aggregate4` have every chunk of these programs, and
+`Compiled/Aggregate2Cert` and `Compiled/Aggregate4Cert` a certificate for the verifier of each
+child. The kernel checks that the programs are canonical,
 that they contain the commitments of `Compiled/Production`, and all six certificates. So the
 memory of an accepted trace satisfies the rows of all verifiers as soon as the program hash
 absorbs these chunks, and no hypothesis about a row is left.
@@ -26,7 +27,7 @@ theorem child_verifier_of_certificate {p : FullProgram} {m : Layout} {words : Na
     {a : Assignment} {restarts : List Nat} {k : Nat} {c : Certificate} (h : p.Realizes m words a)
     (place : c.input = childCell m restarts k ∧
       c.output = m.tapeOut + 4 * (childStart restarts k + 1))
-    (ok : verifyCertificate p m Child.layout Child.schedule Child.description c = true) :
+    (ok : verifyCertificate p m Child.layout [] Child.schedule .digits Child.description c = true) :
     ∃ (π : VerifierProof) (run : Run), ChildVerifier m restarts a k (c.cells p m) π run := by
   have known : ∀ i < 4, value (Child.description.getD i 0) = Ef.ofBase (childDescription.lane i) :=
     fun i hi => by
@@ -41,7 +42,7 @@ private theorem children_of_certificates {p : FullProgram} {m : Layout} {words :
     (place : ∀ k (hk : k < cs.length), cs[k].input = childCell m restarts k ∧
       cs[k].output = m.tapeOut + 4 * (childStart restarts k + 1))
     (ok : ∀ k (hk : k < cs.length),
-      verifyCertificate p m Child.layout Child.schedule Child.description cs[k] = true) :
+      verifyCertificate p m Child.layout [] Child.schedule .digits Child.description cs[k] = true) :
     ∃ (c : Nat → VerifierCells) (π : Nat → VerifierProof) (run : Nat → Run),
       ∀ k < cs.length, ChildVerifier m restarts a k (c k) (π k) (run k) := by
   have each (k : Nat) : ∃ x : VerifierCells × VerifierProof × Run, k < cs.length →

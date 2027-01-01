@@ -248,18 +248,27 @@ The following obligations are specific to aggregation.
   that without such a collision all openings of a tree agree
   (`openings_form_one_tree_or_collide`), and the rest is read off the Rust code.
 
-  `shrink_wrapper_sound` is about the program that proves one verification again, for an
-  `AGG_*` proof of the generic machine and of both aggregates with their restarts. It assumes
-  the rows of the recursive verifier (`RecursiveVerifier.Satisfies`), of the compression
-  (`ShrinkWrapper`) and of `Checks::Powers` (`ShrinkChecks`), and does not derive them from an
-  accepted trace. Then the cells of the wrapper are an inner statement in the base field, whose
-  outer statement is the public one, and its proof passes all checks. Another inner statement
-  with the same outer one is a collision of `quaternaryLeaf8`. For a legacy program the cells
-  need not be base elements (`legacy_shrink_wrapper_sound`).
+  The same holds one layer above, for the programs `Aggregate::SHRINK_PROGRAM` and
+  `Aggregate4::SHRINK_PROGRAM` that verify a proof of an aggregate
+  (`accepted_shrink_verifies_aggregate`). If the program hash of an accepted trace absorbs all
+  2,793 chunks of such a program, then its first message has an inner statement in the base field,
+  the public words are the outer statement of it, and a proof of it passes all checks of the
+  native verifier for the machine, the restarts, the schedule and the description of
+  `Aggregate::KEY` or `Aggregate4::KEY`. Another inner statement with the same outer one is a
+  collision of `quaternaryLeaf8`. The inner program digest is an input of these programs, and the
+  outer key is a digest of it. So that the inner program is the one of the key follows from a
+  comparison of the outer key, up to such a collision.
 
-  That the compiled programs have the rows of `ShrinkWrapper`, `ShrinkChecks` and the verifier
-  in a shrink proof is a hypothesis and not proved. That the exported programs of both
-  aggregates have the digests of their keys is checked by a Rust test and not in Lean.
+  No row of these four programs is a hypothesis: two aggregates and their two shrink programs.
+  `shrink_wrapper_sound` is the general statement for an `AGG_*` proof of any machine. It assumes
+  the rows of the recursive verifier (`RecursiveVerifier.Satisfies`), of the compression
+  (`ShrinkWrapper`) and of `Checks::Powers` (`ShrinkChecks`). The shrink programs of single leaf
+  bridges are not in Lean, so for them this remains a hypothesis. For a legacy program, such as
+  the fixed n19 core, the cells need not be base elements (`legacy_shrink_wrapper_sound`).
+
+  That the four exported programs have the digests of their keys and the pinned `SHRINK_PROGRAM`
+  digests is checked by a Rust test and not in Lean. What connects a digest to the chunks that a
+  trace absorbs is the collision resistance of the sponge.
 
   The models are hand-written, and Lean compares them with Rust at one sample: the whole
   constraint at one row, one permutation, the tree hashes, one path of two levels, the

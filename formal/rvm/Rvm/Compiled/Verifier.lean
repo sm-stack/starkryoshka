@@ -19,6 +19,16 @@ def schedule : WhirSchedule := ⟨22, 4, [4, 4, 4, 4], [2, 2, 2, 1], [60, 40, 30
   [24, 22, 22, 22], [1, 1, 1], 2⟩
 end Bridge
 
+/-! The keys of both aggregates, without their programs. -/
+namespace Two
+def description : List Nat := [
+  11277952699572296215, 13589461186993281315, 6356006330866884023, 7617986621010682930]
+end Two
+namespace Four
+def description : List Nat := [
+  9470112636273853847, 7445924743057665202, 3392100404376902348, 22274779410082885]
+end Four
+
 /-! A proof of a small machine. -/
 namespace Sample
 def layout : Layout := ⟨8, 2, 2, 0, 0, 0, 0, 0, 0, 0, 2, 1, 4⟩

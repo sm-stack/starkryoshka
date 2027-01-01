@@ -2,9 +2,10 @@
 
 This package proves the field, digit, restart, memory, permutation, Merkle chain, fold,
 transcript, child verifier and commitment arguments behind the two flat aggregates,
-`Aggregate` (two children) and `Aggregate4` (four), and the sum of their error budgets. It
-uses Lean 4.36.0 without Lake dependencies, and its sources import nothing outside this
-package. Run `lake build` and `lake env lean Audit.lean` here.
+`Aggregate` (two children) and `Aggregate4` (four), the verifier in the shrink program of each,
+and the sum of their error budgets. It uses Lean 4.36.0 without Lake dependencies, and its
+sources import nothing outside this package. Run `lake build` and `lake env lean Audit.lean`
+here.
 
 ## Start here: what a human has to read
 
@@ -40,12 +41,13 @@ no more than these do. Read them where a claim names them:
 | `Memory` | `Bus.term`, `Bus.publicTerm`, `Bus.lookup`, `Bus.rowConstraint`, `Bus.Balanced`, `Bus.Separates`, `Trace`, `Trace.next`, `Trace.constraint`, `Trace.Accepted`, `Trace.memory` |
 | `Chain` | `Ef.limb`, `Digest.lane`, `Digest.ofLanes`, `Digest.ofState`, `leafState`, `quaternaryLeaf`, `quaternaryLeaf8`, `leaf16State`, `quaternaryLeaf16`, `nodeState`, `quaternaryNode`, `Level`, `Level.parent`, `merkleRoot`, `pathIndex`, `chainLeaf`, `baseLeaf`, `Authenticates`, `Folds`, `FoldRow.Opens`, `BaseFoldRow.Opens`, `Trace.Requests`, `Trace.chainFirst`, `Trace.chainLast`, `Trace.chainCell`, `Trace.Alone`, `Trace.input`, `Trace.Opens` |
 | `Trace` | `Trace.absorbed`, `Trace.Absorbs`, `Trace.sponge` |
-| `FullProgram`, `ProgramTrace` | `FullProgram`, `FullProgram.chunkAt` with `Table.get` of `Reflect/Table`, and `Trace.AbsorbsFull` |
+| `FullProgram`, `ProgramTrace` | `FullProgram`, `FullProgram.chunkAt`, `Packed.chunk` and `Trace.AbsorbsFull` |
+| `Reflect/Table` | `Table`, `Table.get`, `Table.entry` and `force`, by which a program is read at a position |
 | `Transcript` | `transcriptInput`, `challenge` |
 | `Frobenius` | `pow2`, `BaseCheck` |
 | `Schedule` | `WhirSchedule` with its functions, `WellFormed` |
 | `Verifier` | `Sponge`, `Step`, `Sponge.Runs`, `Tape`, `VerifierProof`, `Opening`, `Run`, and the namespaces `Verifier` (up to `Checks`, `Regular` and `Accepts`) and `RecursiveVerifier` (up to `Rows`, `Satisfies` and `CheckRows`) |
-| `Children` | `Statement.digest`, `Statement.words`, `outerStatement`, `stepCells`, `VerifiesChildren`, `ShrinkWrapper`, `ShrinkChecks` |
+| `Children` | `Statement.digest`, `Statement.words`, `outerStatement`, `stepCells`, `VerifiesChildren`, `aggregate2Description`, `aggregate4Description`, `VerifiesProof`, `ShrinkWrapper`, `ShrinkChecks` |
 
 `lake build` checks everything else. `Audit.lean` rejects a hand-written proof in
 `Rvm/Spec`, an import list there that differs from its policy, and any use of
@@ -67,10 +69,11 @@ and
 python3 -m pytest -q soundcalc/tests/test_aggregate.py
 ```
 
-The first compares `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Commit`,
-`Verifier`, `Poseidon2Keys` and `Drift` in `Rvm/Compiled`, the second `Budget`. They fail if
-any byte differs. After an intentional change, set `UPDATE_LEAN_EXPORTS=1` on that command,
-review the diff and rerun both Lean commands.
+The first compares `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Shrink2`, `Shrink4`,
+their certificates (`Aggregate2Cert` and so on), `Commit`, `Verifier`, `Poseidon2Keys` and
+`Drift` in `Rvm/Compiled`, the second `Budget`. They fail if any byte differs. After an
+intentional change, set `UPDATE_LEAN_EXPORTS=1` on that command, review the diff and rerun both
+Lean commands.
 
 - `Compiled/Machines` reads the pinned constants `Aggregate::KEY` and
   `Aggregate4::KEY`: layout, restarts, identifier, tag and program, with the
@@ -91,11 +94,18 @@ review the diff and rerun both Lean commands.
 - `Compiled/Aggregate2` and `Compiled/Aggregate4` have every chunk of these two programs, 3,036
   and 6,000. The test compares all chunks and the digest with the keys, and the number of folds,
   digit rows, equality rows, dots, seventh powers, gates, constants, transcript blocks and chain
-  permutations with literals. Each file also has one certificate for each child. It says where
-  the verifier of this child keeps its cells and which row each step uses. Test hooks in
-  `circuit.rs` record the operations of the compiler in order, and `lean_certificate.rs` sorts
-  them into the parts of the verifier. The certificates are not trusted: a wrong one makes the
-  build fail.
+  permutations with literals.
+- `Compiled/Shrink2` and `Compiled/Shrink4` have every chunk of the programs behind
+  `Aggregate::SHRINK_PROGRAM` and `Aggregate4::SHRINK_PROGRAM`, 2,793 each. The test compiles them
+  with `shrink` for both keys and pads them to `Layout::SHRINK_N20`, as `shrink_key` does. It
+  compares the digest with the pinned one, and the same ten numbers before the padding with
+  literals. The padding adds one fold, which is in the program like all others.
+- `Compiled/Aggregate2Cert`, `Aggregate4Cert`, `Shrink2Cert` and `Shrink4Cert` have the
+  certificates: one for each child of an aggregate, and one for the verifier and the wrapper of
+  each shrink program. A certificate says where a verifier keeps its cells and which row each step
+  uses. Test hooks in `circuit.rs` record the operations of the compiler in order, and
+  `lean_certificate.rs` sorts them into the parts of the verifier. The certificates are not
+  trusted: a wrong one makes the build fail. `Rvm/Spec` does not import them.
 - `Compiled/Commit` is compiled by the test. It has every row that `leaf` emits
   for one child, and that `leaf` and `commit` emit for two and four. These are
   standalone circuits with free statement cells, not the circuits of the two
@@ -114,11 +124,13 @@ review the diff and rerun both Lean commands.
   `quaternary::leaf` on eight cells and on sixteen base elements, of `quaternary::node`,
   and of `aggregate_public_hash` on two and on four leaves, as bytes. One opening is in a
   tree with two levels. `Tree::verify` accepts it at its index and at no other.
-- `Compiled/Verifier` has two parts.
+- `Compiled/Verifier` has four parts.
   - `Child` is the key of every child: `Layout::SHRINK_N20`, the schedule of
     `Policy::AGG_SHRINK_N20`, and `Key::description`. The test checks for three programs
     that the description does not depend on the program.
   - `Bridge` is the schedule of `Policy::AGG_BRIDGE_N22`, for the proofs of both aggregates.
+  - `Two` and `Four` have `Key::description` of `Aggregate::KEY` and `Aggregate4::KEY`, with the
+    same test of their programs.
   - `Sample` is one proof of a small machine with 256 rows, under a test policy, that the
     native verifier accepts, without most of its leaves and paths. The test reads its
     messages and challenges from the cells of the recursive verifier, and compares them with
@@ -321,13 +333,22 @@ review the diff and rerun both Lean commands.
     rows of Poseidon2 with the capacity and the Merkle chain, and `Chips` and `Folds` all other
     chips. `Air` joins them: by `checkAIR_sound` the result has the value
     `Verifier.rowValue`, and the nine inverses of the public sum have witnesses. This is for a
-    machine without restarts, as the children are.
+    machine with any restarts. `checkHashEnd` has the line in the row index for each of them.
   - `Certificate`: `verifyCertificate` runs all checks with the evidence and the addresses of a
-    `Certificate`. By `verifyCertificate_sound` an assignment with `Realizes` then satisfies
+    `Certificate`, for the restarts of the inner machine and in either mode of `BaseCheck`. By
+    `verifyCertificate_sound` an assignment with `Realizes` then satisfies
     `RecursiveVerifier.Rows` and `CheckRows`, for some proof and run. The types of the data are
     in `Evidence`.
-  - `Tampered`: the kernel refuses seven changed certificates of a child of `Aggregate::KEY`, and
-    the right one for seven programs with one chunk missing.
+  - `Wrapper`: `checkWrapper` repeats the rows of `shrink` after its verifier: 64 squarings for
+    each of the eight cells of the inner program and key, the fold that compresses them, the
+    outer key and the five other public words. By `verifyShrink_sound` an assignment with
+    `Realizes` satisfies the rows of the verifier, `ShrinkWrapper` and `ShrinkChecks`.
+  - `Tampered`: what the kernel refuses. For a child of `Aggregate::KEY` these are ten changed
+    certificates, three of them with other evidence for the opened row, and the right certificate
+    for seven programs with one chunk zeroed and for six with a single wire moved to the next
+    cell. For `Aggregate::SHRINK_PROGRAM` they are nine changed certificates, six of them in the
+    wrapper, other restarts, the other mode of `BaseCheck`, and the right certificate for six
+    programs with a zeroed chunk and 46 with a single moved wire, all in the wrapper.
   - `Feasibility` is a small program of 48 chunks with 104 gates. The kernel evaluates its
     `Canonical` and five checks, among them a partial round of Poseidon2, and
     `mini_accepted` gives the values of its cells in an accepted trace. `mini_realizable` has
@@ -388,10 +409,11 @@ review the diff and rerun both Lean commands.
   - `shrink_wrapper_sound`: the program that proves one verification of an `AGG_*` proof
     again, for an inner machine without restarts and for both aggregates with theirs. It
     assumes that an assignment satisfies `RecursiveVerifier.Satisfies`, `ShrinkWrapper` and
-    `ShrinkChecks`, and does not derive these from an accepted trace. Then the cells of the
-    wrapper are an inner statement of base elements. The outer statement is that of
-    `outer_statement` for it, and its proof passes `Checks true`. If another inner statement
-    has the same outer one, the eight cells of both are a collision of `quaternaryLeaf8`.
+    `ShrinkChecks`. `ProductionShrink` derives these for the programs of both aggregates. Then
+    the cells of the wrapper are an inner statement of base elements. The outer statement is
+    that of `outer_statement` for it, and its proof passes `Checks true`. If another inner
+    statement has the same outer one, the eight cells of both are a collision of
+    `quaternaryLeaf8`.
   - `legacy_shrink_wrapper_sound`: the same program for all other proofs. Its cells need not be
     base elements. Every inner statement with the outer statement passes `Checks false`, or its
     eight cells and those of the wrapper are a collision.
@@ -408,6 +430,21 @@ review the diff and rerun both Lean commands.
     accepted trace with the program digest of a key, which absorbs the program of this key
     (`Trace.AbsorbsFull`), has `VerifiesChildren` for some proofs and runs. So every child has a
     proof that passes all checks of the native verifier. No hypothesis is about a row.
+- `ProductionChecksShrink2`, `ProductionChecksShrink4` and `ProductionShrink`: the shrink
+  programs of both keys.
+  - `shrink2_program_canonical` and `shrink4_program_canonical`: the kernel checks all chunks of
+    both programs, with their padding. The Merkle chains of all 156 folds are disjoint, also that
+    of the fold in the padding.
+  - `shrink2_certificate_passes` and `shrink4_certificate_passes`: it evaluates `verifyShrink` for
+    the layout, the restarts, the schedule and the description of `Aggregate::KEY` and
+    `Aggregate4::KEY`, with the mode `Checks::Powers`.
+  - `aggregate_verifier_blocks`: the verifier of a proof of either aggregate has 202 of the 264
+    transcript blocks of the program, for any proof.
+  - `accepted_shrink2_verifies_aggregate` and `accepted_shrink4_verifies_aggregate`: an accepted
+    trace with the program digest `SHRINK_PROGRAM`, which absorbs this program
+    (`Trace.AbsorbsFull`), has `VerifiesProof` for some inner statement, proof and run. So the
+    conclusion of `shrink_wrapper_sound` holds for the cells of the first message, and no
+    hypothesis is about a row.
 - `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample, and
   parts of `Verifier` the values of the proof in `Compiled/Verifier`.
   This is a regression check. A change on one side only fails the build if it
@@ -448,10 +485,10 @@ For an accepted trace it is `quaternaryLeaf8`.
 
 ## What is not proved
 
-- **Where the programs come from.** That the digest of each key is the hash of the exported
-  program, that no chunk outside of `Compiled/Production` is a part of the commitment, and that
-  the certificates are about the programs that Rust runs is checked by the Rust test and not in
-  Lean. Lean proves what the exported programs enforce.
+- **Where the programs come from.** That the digest of each key and each `SHRINK_PROGRAM` is the
+  hash of the exported program, that no chunk outside of `Compiled/Production` is a part of the
+  commitment, and that the certificates are about the programs that Rust runs is checked by the
+  Rust test and not in Lean. Lean proves what the exported programs enforce.
 - **Hand-written models.** The formulas restate `core/rvm/src`. `Drift` compares every
   chip, the selectors, the lookup argument and the whole constraint with Rust at one row
   and two layouts, one permutation, four tree hashes, one path of two levels, the native
@@ -471,27 +508,34 @@ For an accepted trace it is `quaternaryLeaf8`.
   the exported chunks are among them. They are the chunks of the commitment and the second row
   of every fold in the entire program, also of the child verifiers, which establish that all
   Merkle chains are disjoint. Without this a chain of the commitment could end in the digest of
-  another one. For the children it is `Trace.AbsorbsFull`, every chunk of the program. The
-  program of the key has all of these chunks and the same hash, so if the trace absorbs another
-  program, the two collide. The collision resistance of the sponge connects the digest to both
-  hypotheses, and it is assumed. Lean does not recompute the digest of a key.
+  another one. For the children and for a shrink program it is `Trace.AbsorbsFull`, every chunk
+  of the program. The program with this digest has all of these chunks and the same hash, so if
+  the trace absorbs another program, the two collide. The collision resistance of the sponge
+  connects the digest to both hypotheses, and it is assumed. Lean does not recompute the digest
+  of a key.
 - **Collision resistance.** That collisions of `quaternaryLeaf8`, of the tree over
   `quaternaryNode` and of the program hash are hard to find is assumed. The key of a child is
-  such a digest. `shrink_wrapper_sound` gives one inner statement for it, and only this
-  assumption excludes others.
+  such a digest. `shrink_wrapper_sound` and `ProductionShrink` give one inner statement for it,
+  and only this assumption excludes others. The chains of the registry (`registry::step`) are
+  made of the same digests.
 - **Challenges.** The theorems need constraints that vanish at many values of `alpha`
   and `gamma`. A verifier draws one of each and checks it through a zerocheck and a
   commitment. The probability that this misleads it is a summand of `Soundness`. That
   the summand bounds this event is not proved.
 - **The one-tree core.** Its lookup argument is a GKR reduction in place of the pair
   columns. It lies between an aggregate and the L1 verifier, and it is not modelled.
-- **The programs of shrink proofs.** `shrink_wrapper_sound` assumes that an assignment satisfies
-  `RecursiveVerifier.Satisfies`, `ShrinkWrapper` and `ShrinkChecks`. That the compiled program has
-  these rows is not proved. Its chunks are not exported, and `Reflect` has no check for its
-  compression fold and none for the constraint of a machine with restarts. The Rust tests in
-  `core/rvm/src/aggregate/tests/checks.rs` find the rows of `ShrinkChecks` in the compiled
-  programs, and check that a proof with another limb in one of the cells is refused. They also
-  do this for `CheckRows` in both aggregates, where Lean proves it.
+- **Shrink programs of other proofs.** The rows of four programs are proved: those of both keys
+  and of both `SHRINK_PROGRAM`. An `AGG_*` proof of a single leaf bridge has a shrink program too
+  (`AGG_SHRINK_PROGRAM`, and `AGG_SHRINK_N26_PROGRAM` for an N26 first proof). Its chunks are not
+  exported, so for it `shrink_wrapper_sound` still assumes `RecursiveVerifier.Satisfies`,
+  `ShrinkWrapper` and `ShrinkChecks`. The Rust tests in `core/rvm/src/aggregate/tests/checks.rs`
+  find the rows of `ShrinkChecks` in the compiled programs, and check that a proof with another
+  limb in one of the cells is refused. They also do this for the four programs, where Lean proves
+  it.
+- **Which inner program a shrink proof has.** A shrink program fixes the machine and the
+  description of the inner key, but its program digest is an input. The outer key is a digest of
+  it. So `accepted_shrink_verifies_aggregate` is about an aggregate of `Aggregate::KEY` only for a
+  reader who compares the outer key with the one for `KEY.program`, and up to a collision.
 - **Two checks that a legacy program does not make.** The native verifier draws a point out of
   the domain again until it is outside of the folded-polynomial subgroup and the shifted
   evaluation coset. It also decodes the last lane of each root, the first values of the tables
@@ -541,15 +585,16 @@ elaborated environment, so it also checks cached builds. It rejects
 - any axiom besides `propext` and `Quot.sound`, for every constant with its private
   helpers. `Classical.choice` is also allowed in `Field`, `Digits`, `Layout`, `Restart`,
   `Aggregate`, `Production`, `Batch`, `Chips`, `Poseidon2`, `Memory`, `Chain`, `Trace`,
-  `Transcript`, `Frobenius`, `Verifier`, `Children`, `ProgramTrace`, `ProductionChecks2`,
-  `ProductionChecks4`, `ProductionChildren`, `SecurityClaims` and `Reflect` without `Table`,
+  `Transcript`, `Frobenius`, `Verifier`, `Children`, `ProgramTrace`,
+  `ProductionChildren`, `ProductionShrink`, `SecurityClaims` and `Reflect` without `Table`,
   `Evidence`, `Equality` and `Tampered`, because the certificates of core's `grobner`
   depend on it. Three modules also use it themselves: `Memory` calls
   `Classical.byContradiction` to find the supplier of a tuple and to read a selector,
   `Reflect/Queries` calls `Classical.choose` to take one opening for each query, and
   `ProductionChildren` calls it to take one proof for each child.
   `Commitment`, `Circuit`, `Pack`, `FullProgram`, `Drift`, `Rat`, `Schedule`, `Soundness`,
-  `Compiled`, `Spec`, `SecurityClaimsConstructive`, `Reflect/Table`, `Reflect/Evidence`,
+  `Compiled`, `Spec`, `SecurityClaimsConstructive`, `ProductionChecks2`, `ProductionChecks4`,
+  `ProductionChecksShrink2`, `ProductionChecksShrink4`, `Reflect/Table`, `Reflect/Evidence`,
   `Reflect/Equality` and `Reflect/Tampered` are constructive.
 - `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `unsafe`,
   `implemented_by`, `extern`, kernel bypasses, `set_option`, notations, macros and

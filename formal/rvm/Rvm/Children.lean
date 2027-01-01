@@ -15,8 +15,10 @@ Here it is a hypothesis that the memory satisfies the rows of these verifiers
 (`ChildVerifier`). `Rvm.ProductionChildren` proves it for the programs of both keys.
 
 `shrink_wrapper_sound` is about the program that proves one verification again, for a proof
-with a policy `AGG_*`. Its outer key is the digest of the inner program and the inner key. The
-programs for other proofs have fewer rows, and `legacy_shrink_wrapper_sound` is about them. -/
+with a policy `AGG_*`. Its outer key is the digest of the inner program and the inner key. That
+the memory satisfies the rows of such a program is a hypothesis here too. `Rvm.ProductionShrink`
+proves it for the shrink programs of both keys and gives `VerifiesProof`. The programs for other
+proofs have fewer rows, and `legacy_shrink_wrapper_sound` is about them. -/
 namespace Rvm
 
 open Verifier WhirSchedule
@@ -163,6 +165,11 @@ open Compiled.Production Compiled.Verifier
 
 /-- `Child::key` without its program. -/
 def childDescription : Digest := .ofLanes fun i => Fp.ofNat (Child.description.getD i 0)
+
+/-- `Key::description` of `Aggregate::KEY` and of `Aggregate4::KEY`. It is the digest of the
+machine with its restarts and of the policy. -/
+def aggregate2Description : Digest := .ofLanes fun i => Fp.ofNat (Two.description.getD i 0)
+def aggregate4Description : Digest := .ofLanes fun i => Fp.ofNat (Four.description.getD i 0)
 
 /-- First transcript block of child `k`. The first one starts at block zero, and the others
 at the restarts. -/
@@ -344,6 +351,27 @@ structure ShrinkChecks (s : WhirSchedule) (a : Assignment) (f : FoldRow) (π : V
   verifier : RecursiveVerifier.CheckRows .powers s π run
   leaf : ∀ i < 8, BaseCheck.powers.Holds (a (f.leaf + i))
 
+/-- What a shrink program enforces for a proof of the machine `l` with these restarts, when its
+first message starts at cell `input` and `outer` are its public words. The inner statement is
+the program digest and the nine public words `words`. -/
+structure VerifiesProof (l : Layout) (restarts : List Nat) (s : WhirSchedule)
+    (description : Digest) (a : Assignment) (input : Nat) (outer : Nat → Fp) (program : Digest)
+    (words : Nat → Fp) (π : VerifierProof) (run : Run) : Prop where
+  /-- The cells of the first message have this statement, so they are in the base field. -/
+  cells : (∀ i < 4, a (input + 4 + i) = Ef.ofBase (program.lane i)) ∧
+    ∀ i < 9, a (input + 8 + i) = Ef.ofBase (words i)
+  /-- The public words are the outer statement of it. -/
+  statement : ∀ i < 9, outer i = outerStatement program words i
+  /-- The proof passes all checks of the native verifier for it. -/
+  accepts : Checks true l restarts s description program words π run ∧
+    Accepts l restarts s description program words π
+  /-- Any other inner statement with the same outer one gives a collision of the leaf hash. -/
+  unique : ∀ (program' : Digest) (words' : Nat → Fp),
+    (∀ i < 9, outer i = outerStatement program' words' i) →
+    (program' = program ∧ ∀ i < 9, words' i = words i) ∨
+    IsCollision quaternaryLeaf8
+      (stepCells program fun k => words (1 + k), stepCells program' fun k => words' (1 + k))
+
 /-! The next lemmas are for any compression `C`. The function is a variable, so that no proof
 can unfold the permutation. -/
 
@@ -458,8 +486,8 @@ native verifier for them.
 Another inner statement can have the same outer one. Its eight cells and those of this one are
 then a collision of the leaf hash. That nobody finds such a collision is assumed.
 
-That the assignment satisfies these rows is a hypothesis here. It is not derived from an
-accepted trace of a shrink program. -/
+That the assignment satisfies these rows is a hypothesis here, because this is about any machine.
+`Rvm.ProductionShrink` derives it from an accepted trace for the shrink programs of both keys. -/
 theorem shrink_wrapper_sound
     (inner : RecursiveVerifier.Satisfies l restarts s description a c (c.program a) (c.words a)
       π run)
