@@ -4,6 +4,9 @@ import Rvm.Children
 import Rvm.Drift
 import Rvm.Frobenius
 import Rvm.Production
+import Rvm.ProgramTrace
+import Rvm.Reflect.Feasibility
+import Rvm.Reflect.Queries
 import Rvm.SecurityClaims
 import Rvm.Soundness
 import Rvm.Trace
@@ -440,3 +443,154 @@ import Rvm.Verifier
 #print axioms Rvm.accepted_aggregate4_verifies_children
 #print axioms Rvm.legacy_shrink_wrapper_sound
 #print axioms Rvm.shrink_wrapper_sound
+
+#print axioms Rvm.Layout.chunk_rows
+#print axioms Rvm.Layout.Valid.chunks_eq
+#print axioms Rvm.entry16_eq
+#print axioms Rvm.digit_fields_sound
+#print axioms Rvm.fold_fields_sound
+#print axioms Rvm.base_fold_fields_sound
+#print axioms Rvm.Packed.chunk_word
+#print axioms Rvm.gate_lane_mem
+#print axioms Rvm.dot_lane_mem
+#print axioms Rvm.sbox_lane_mem
+#print axioms Rvm.equality_lane_eq
+#print axioms Rvm.ProductionSlice.merge_perm
+#print axioms Rvm.FullProgram.Canonical.chains_disjoint
+#print axioms Rvm.FullProgram.canonical_of_checks
+#print axioms Rvm.FullProgram.canonical_check_sound
+
+#print axioms Rvm.FullProgram.Canonical.chain_slice
+#print axioms Rvm.FullProgram.covers_check_sound
+#print axioms Rvm.FullProgram.covers_chain_slice
+#print axioms Rvm.Trace.AbsorbsFull.slice
+#print axioms Rvm.Trace.Accepted.full_alone
+#print axioms Rvm.Trace.full_program_sound
+#print axioms Rvm.Trace.Accepted.covered_slice_satisfies
+
+#print axioms Rvm.Reflect.force_eq
+#print axioms Rvm.Reflect.allBelow_sound
+#print axioms Rvm.Reflect.Table.entry_eq
+#print axioms Rvm.Reflect.Table.all_get
+#print axioms Rvm.Reflect.Table.all_node
+
+#print axioms Rvm.Reflect.Replay.Ensures.pure
+#print axioms Rvm.Reflect.Replay.Ensures.bind
+#print axioms Rvm.Reflect.Replay.Ensures.mono
+#print axioms Rvm.Reflect.Replay.Ensures.and
+#print axioms Rvm.Reflect.Replay.ensures_fail
+#print axioms Rvm.Reflect.Replay.ensures_require
+#print axioms Rvm.Reflect.Replay.run_sound
+#print axioms Rvm.Reflect.powMod_eq
+#print axioms Rvm.Reflect.cell_sum_eq
+#print axioms Rvm.Reflect.realizes_zero
+#print axioms Rvm.Reflect.realizes_one
+#print axioms Rvm.Reflect.realizes_u
+#print axioms Rvm.Reflect.gate_at_holds
+#print axioms Rvm.Reflect.dot_at_holds
+#print axioms Rvm.Reflect.sbox_at_holds
+#print axioms Rvm.Reflect.takeGate_sound
+#print axioms Rvm.Reflect.takeDot_sound
+#print axioms Rvm.Reflect.takeSbox_sound
+#print axioms Rvm.Reflect.takeDigit_sound
+#print axioms Rvm.Reflect.checkConst_sound
+#print axioms Rvm.Reflect.checkPublic_sound
+#print axioms Rvm.Reflect.checkFixed_sound
+#print axioms Rvm.Reflect.checkFma_sound
+#print axioms Rvm.Reflect.checkMul_sound
+#print axioms Rvm.Reflect.checkAdd_sound
+#print axioms Rvm.Reflect.value_minus_one
+#print axioms Rvm.Reflect.value_one
+#print axioms Rvm.Reflect.value_zero
+#print axioms Rvm.Reflect.checkSub_sound
+#print axioms Rvm.Reflect.checkEq_sound
+#print axioms Rvm.Reflect.checkInverse_sound
+#print axioms Rvm.Reflect.checkSeventh_sound
+#print axioms Rvm.Reflect.checkThree_sound
+#print axioms Rvm.Reflect.checkParts_sound
+#print axioms Rvm.Reflect.checkDot_sound
+#print axioms Rvm.Reflect.checkSum_sound
+#print axioms Rvm.Reflect.checkFactors_sound
+#print axioms Rvm.Reflect.checkLinear_sound
+
+#print axioms Rvm.Reflect.cells_from_length
+#print axioms Rvm.Reflect.cells_length
+#print axioms Rvm.Reflect.at_cells
+#print axioms Rvm.Reflect.cell_sum_cells
+#print axioms Rvm.Reflect.cell_sum_append
+#print axioms Rvm.Reflect.pow2_front
+#print axioms Rvm.Reflect.checkSquarings_sound
+#print axioms Rvm.Reflect.checkSquares_sound
+#print axioms Rvm.Reflect.checkPowersFrom_sound
+#print axioms Rvm.Reflect.checkPowers_sound
+#print axioms Rvm.Reflect.horner_congr
+#print axioms Rvm.Reflect.checkHorner_sound
+#print axioms Rvm.Reflect.checkZero_sound
+#print axioms Rvm.Reflect.checkAux_sound
+#print axioms Rvm.Reflect.checkSumcheck_sound
+#print axioms Rvm.Reflect.checkFolded_sound
+#print axioms Rvm.Reflect.checkPowers_length
+#print axioms Rvm.Reflect.claim_cell
+#print axioms Rvm.Reflect.checkClaimsFrom_sound
+#print axioms Rvm.Reflect.checkClaims_sound
+#print axioms Rvm.Reflect.checkEqTable_sound
+#print axioms Rvm.Reflect.checkMultilinear_sound
+#print axioms Rvm.Reflect.checkKernels_sound
+#print axioms Rvm.Reflect.checkComplements_sound
+#print axioms Rvm.Reflect.checkSquares_length
+#print axioms Rvm.Reflect.checkFunctional_sound
+#print axioms Rvm.Reflect.checkTotal_sound
+#print axioms Rvm.Reflect.checkTerminal_sound
+
+#print axioms Rvm.Reflect.Matches.append
+#print axioms Rvm.Reflect.Matches.flatMap
+#print axioms Rvm.Reflect.Matches.map
+#print axioms Rvm.Reflect.cell_script_matches
+#print axioms Rvm.Reflect.checkZeros_sound
+#print axioms Rvm.Reflect.checkCopies_sound
+#print axioms Rvm.Reflect.checkMessage_sound
+#print axioms Rvm.Reflect.checkTape_sound
+#print axioms Rvm.Reflect.checkCoins_sound
+#print axioms Rvm.Reflect.checkDescription_sound
+#print axioms Rvm.Reflect.steps_hold
+
+#print axioms Rvm.Reflect.base_fold_at_opens
+#print axioms Rvm.Reflect.ext_fold_at_opens
+#print axioms Rvm.Reflect.equality_at_holds
+#print axioms Rvm.Reflect.value_generator
+#print axioms Rvm.Reflect.checkWork_sound
+#print axioms Rvm.Reflect.checkIndices_sound
+#print axioms Rvm.Reflect.checkRoundQueries_sound
+#print axioms Rvm.Reflect.checkQueries_sound
+
+#print axioms Rvm.Reflect.checkChain_sound
+#print axioms Rvm.Reflect.checkEquality_sound
+
+#print axioms Rvm.Reflect.pow2_add
+#print axioms Rvm.Reflect.checkLimb_sound
+#print axioms Rvm.Reflect.checkBaseElement_sound
+#print axioms Rvm.Reflect.checkBasePower_sound
+#print axioms Rvm.Reflect.checkBase_sound
+#print axioms Rvm.Reflect.checkBases_sound
+#print axioms Rvm.Reflect.checkOutside_sound
+#print axioms Rvm.Reflect.checkRegular_sound
+
+#print axioms Rvm.Reflect.checkEach_sound
+#print axioms Rvm.Reflect.checkResidues_sound
+#print axioms Rvm.Reflect.factor_cell
+#print axioms Rvm.Reflect.checkAt_sound
+#print axioms Rvm.Reflect.checkFrom_sound
+#print axioms Rvm.Reflect.checkFroms_sound
+#print axioms Rvm.Reflect.checkIndex_sound
+#print axioms Rvm.Reflect.checkPair_sound
+#print axioms Rvm.Reflect.value_two
+#print axioms Rvm.Reflect.checkSelectors_sound
+#print axioms Rvm.Reflect.checkMarked_sound
+
+#print axioms Rvm.Reflect.Feasibility.checkPartialRound_sound
+#print axioms Rvm.Reflect.Feasibility.mini_program_canonical
+#print axioms Rvm.Reflect.Feasibility.mini_checks
+#print axioms Rvm.Reflect.Feasibility.mini_computes
+#print axioms Rvm.Reflect.Feasibility.mini_layout_valid
+#print axioms Rvm.Reflect.Feasibility.mini_realizable
+#print axioms Rvm.Reflect.Feasibility.mini_accepted
