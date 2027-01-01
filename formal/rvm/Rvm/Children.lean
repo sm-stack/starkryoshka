@@ -195,9 +195,9 @@ structure ChildVerifier (m : Layout) (restarts : List Nat) (a : Assignment) (k :
 structure VerifiesChildren (a : Assignment) (words : Nat → Fp) (ports : List LeafPorts)
     (π : Nat → VerifierProof) (run : Nat → Run) : Prop where
   /-- The identifier of each child is eligible, and its proof passes all checks of the native
-  verifier for its statement. This is acceptance with expanded paths. The native Rust verifier
-  accepts such a proof, unless two of its openings yield a collision of the Merkle leaf or node
-  hash. -/
+  verifier for its statement. This is acceptance with expanded paths and without skips. The
+  docstring of `Verifier.Accepts` has the two conditions under which the native Rust verifier
+  accepts such a proof. -/
   children : ∀ k (h : k < ports.length), let s := ports[k].statement a
     s.Admitted ∧
     Checks true Child.layout [] Child.schedule childDescription s.digest s.words (π k) (run k) ∧

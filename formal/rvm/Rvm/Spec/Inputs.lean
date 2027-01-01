@@ -33,22 +33,34 @@ No claim covers the following. Each is an assumption of the security argument.
 - **The relation of `air.rs`.** `rust_air_symbolic_equiv` proves for all inputs that
   `Relation::new`, `Air::selectors_at_point` and `evaluate` of `core/rvm/src/air.rs` compute
   `Bus.publicSum`, `markedAtPoint` and `Bus.rowConstraint`, for the layouts and restarts of both
-  aggregates and of their children. Four things about it are not proved.
+  aggregates and of their children. For `Relation::new` this is about its result when the nine
+  public denominators are nonzero. Five things about it are not proved.
   - *The recording.* A Rust test runs the functions of the crate on a recorder of the trait `Arith`.
     That the lists in `Compiled.Air` are its output without repeated operations, and that
     `AirOp.value` is what `Native` computes for each of the four operations, is checked or read off in
-    Rust. The functions are generic, and no branch of them depends on a value except through `absent`.
-    Other layouts, as that of the n19 core, have no recorded run.
+    Rust. The functions are generic, and a branch of them depends on a value only through `absent` and
+    through a missing inverse, which the next items are about. Other layouts have no recorded run, and
+    neither has `evaluate_one_tree`, the evaluation for machines without pair columns
+    (`verify_one_tree` in `proof.rs`). The fixed n19 core has another layout and uses this function,
+    so no claim covers it.
+  - *Poles.* The equality for the public sum is about total arithmetic, where the inverse of zero is
+    zero (`AirOp.inverse`). Rust has no such inverse. If one of the nine public denominators is zero,
+    `Relation::new` returns `None`, and `relation` in `proof.rs` rejects. So the claim is about the
+    result of Rust whenever all nine are nonzero. `Verifier.Checks` requires this (`poles`), and a
+    recursive verifier has no witness otherwise. That Rust returns `None` is read off its code.
   - *The callers.* `proof.rs` and `recursion.rs` choose the inputs: the order of the opened columns,
     the challenges, the public words and the point. `Verifier.rowValue` and the checks of the
-    compiled programs restate this for the two verifiers. The provers implement `Arith` once more,
-    which only matters for completeness. First proofs have relations of their own
-    (`proof/late.rs`), and no claim is about them.
+    compiled programs restate this for the two verifiers. The provers have two implementations of
+    `Arith` of their own, which only matter for completeness. `ProverArith` in
+    `proof/prover_arith.rs` skips a block like `Native`, if the value of its guard is zero. `Graph`
+    in `prover/prover-cuda/src/rows/program.rs` builds a program for all rows and skips a block only
+    if its guard is the constant zero. First proofs have relations of their own (`proof/late.rs`),
+    and no claim is about them.
   - *Skipped blocks.* `Native::absent` leaves out a block if its guard is zero.
     `native_skips_exact` says when the value is the same, for guards that are written by hand. This
     holds on every row of a valid machine. But `verify` evaluates at a random point, and
-    `Verifier.Accepts` has no skips. If one of the four guards that `SkipExact` is about is zero
-    there and its block is not, the two differ. A guard is a multilinear polynomial in the point
+    `Verifier.Accepts` has no skips. If one of the four conditions of `SkipExact` fails there, the two
+    can differ. A guard is a multilinear polynomial in the point
     (`restarts_and_capacity_sound`), and if it is zero on all rows then so are the selectors of its
     block. So for `2^n` rows and a uniform point this has a probability of at most `4 n / |Ef|`, which
     is less than `2^-185`. No claim states this count, and no fraction of `Budget` charges it. The
@@ -152,11 +164,16 @@ No claim covers the following. Each is an assumption of the security argument.
   the limit of `2^32` on repeated draws are not modelled.
   - *Expanded paths.* Every query has its own leaf and its own whole path. Rust removes
     duplicate indices (`Queries::sample`) and hashes one shared tree
-    (`quaternary::Tree::authenticate`). The native Rust verifier accepts a proof with
-    `Verifier.Accepts`, unless two of its openings yield a collision of the Merkle leaf or node
-    hash.
-    `openings_form_one_tree_or_collide` proves that without such a collision all openings of
-    a tree agree wherever their paths meet. That Rust then accepts is read off its code.
+    (`quaternary::Tree::authenticate`). `openings_form_one_tree_or_collide` proves that all openings
+    of a tree agree wherever their paths meet, unless two of them yield a collision of the Merkle
+    leaf or node hash.
+  - *No skipped blocks.* The model evaluates the whole constraint, and Rust uses `Native::absent`.
+    Both have the same value if the selectors at the point of the proof have `SkipExact`
+    (`native_skips_exact`). At a uniform point this fails with a probability below `2^-185`, as the
+    item on skipped blocks above says.
+  - *Acceptance.* So the native Rust verifier accepts a proof with `Verifier.Accepts` if no two of
+    its openings yield such a collision and the selectors at its point have `SkipExact`. That Rust
+    then accepts is read off its code.
   - *Free parameters.* The model takes any `WellFormed` schedule, any restarts that fit the
     layout, any digest as `description` and any field elements as public words. Rust derives
     the schedule and the description from a `Key`, and computes the nine words from

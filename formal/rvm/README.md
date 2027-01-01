@@ -424,10 +424,12 @@ Lean commands.
     the programs for all other proofs, such as the fixed core.
   - `openings_consistent`: in `Verifier.Accepts` each query has its own path, and Rust hashes
     one shared tree. Any two openings of a tree agree wherever their paths meet, or they
-    give a collision of the Merkle leaf or node hash, which the theorem names. So the native
-    Rust verifier accepts such a proof, unless two of its openings yield a collision of
-    the Merkle leaf or node hash. The step from one tree to acceptance is read off the Rust
-    code and not proved.
+    give a collision of the Merkle leaf or node hash, which the theorem names.
+  - `Verifier.Accepts` also evaluates the constraint without skips, and Rust uses
+    `Native::absent`. So the native Rust verifier accepts such a proof if no two of its openings
+    yield a collision of the Merkle leaf or node hash, and if the selectors at its point have
+    `SkipExact`, the four conditions of `AirSkip`. At a uniform point the second one fails with a
+    probability below `2^-185`. That Rust then accepts is read off its code and not proved.
 - `Children`: these verifiers inside of an aggregate and of a shrink proof.
   - `child_key_fits`: the layout and the schedule of the children are valid. A child verifier
     has 201 transcript blocks for any proof, which is the distance of the restarts.
@@ -480,11 +482,13 @@ Lean commands.
     conclusion of `shrink_wrapper_sound` holds for the cells of the first message, and no
     hypothesis is about a row.
 - `AirEquiv`: `rust_air_symbolic_equiv` is about all inputs, and not about a sample. The recorded
-  run of `Relation::new` gives `beta^i`, `alpha^i` and `Bus.publicSum`. For both aggregates and
-  their children, that of `selectors_at_point` gives `markedAtPoint` at any point, and that of
-  `evaluate` gives `Bus.rowConstraint` with `Bus.lookup`, for any columns and any selectors. The one
-  hypothesis is that `evaluate` gets the powers of `alpha` and `beta`, as `Relation::new` computes
-  them. `AirChecks` has the evaluated checks. No polynomial is expanded: both sides are the value of
+  run of `Relation::new` gives `beta^i`, `alpha^i` and `Bus.publicSum`, in total arithmetic with
+  `0⁻¹ = 0`. Rust returns no relation if one of the nine public denominators is zero, so this is
+  its result whenever all nine are nonzero. For both aggregates and their children, the recorded
+  run of `selectors_at_point` gives `markedAtPoint` at any point, and that of `evaluate` gives
+  `Bus.rowConstraint` with `Bus.lookup`, for any columns and any selectors. The one hypothesis is
+  that `evaluate` gets the powers of `alpha` and `beta`, as `Relation::new` computes them.
+  `AirChecks` has the evaluated checks. No polynomial is expanded: both sides are the value of
   one cell.
 - `AirSkip`: `Native::absent` skips a block whose guard is zero. `nativeConstraint` is
   `Bus.rowConstraint` with these guards.
@@ -613,16 +617,27 @@ For an accepted trace it is `quaternaryLeaf8`.
   Rust test and not in Lean. Lean proves what the exported programs enforce.
 - **What surrounds the relation of `air.rs`.** `rust_air_symbolic_equiv` is about the recorded lists.
   - That they are what the crate runs, and that `AirOp.value` is what `Native` computes for each of
-    the four operations, is checked or read off in Rust. Other layouts have no recorded run.
+    the four operations, is checked or read off in Rust. Other layouts have no recorded run, and
+    neither has `evaluate_one_tree`, the evaluation for machines without pair columns
+    (`verify_one_tree` in `proof.rs`). The fixed n19 core has another layout and uses this
+    function, so the theorem does not cover it.
+  - For `Relation::new` the theorem is about total arithmetic, where the inverse of zero is zero.
+    Rust returns `None` if one of the nine public denominators is zero, and `relation` in `proof.rs`
+    then rejects. So the theorem is about the result of Rust whenever all nine are nonzero.
+    `Verifier.Checks` requires this (`poles`), and a recursive verifier has no witness otherwise.
   - `proof.rs` and `recursion.rs` choose the inputs: the order of the opened columns, the challenges,
     the public words and the point. This is a part of the models of the two verifiers. The provers
-    implement `Arith` once more, which only matters for completeness. First proofs have relations of
-    their own (`proof/late.rs`), and nothing here is about them.
+    have two implementations of `Arith` of their own, which only matter for completeness.
+    `ProverArith` in `proof/prover_arith.rs` skips a block like `Native`, if the value of its guard
+    is zero. `Graph` in `prover/prover-cuda/src/rows/program.rs` builds a program for all rows and
+    skips a block only if its guard is the constant zero. First proofs have relations of their own
+    (`proof/late.rs`), and nothing here is about them.
   - The guards of `nativeConstraint` are written by hand. `native_skips_only_zero_blocks` compares
-    the crate with and without skips, on rows of every kind and on random selectors, and expects
-    the same value exactly if the four conditions hold.
+    the crate with and without skips, on rows of every kind and on random selectors. The values are
+    the same if the four conditions hold. If one fails they can still be the same for particular
+    inputs, but they differ in all samples of this test.
   - The native verifier evaluates at a random point, and `Verifier.Accepts` has no skips. The two
-    differ if one of the four guards is zero at this point and its block is not. For a uniform point
+    can differ if one of the four conditions fails at this point. For a uniform point
     and `2^n` rows this has a probability of at most `4 n / |Ef|`, less than `2^-185`. Lean does not
     state this count, and no fraction of `Budget` charges it. The recursive verifiers never skip.
 - **Other hand-written models.** The rest of the models restates `core/rvm/src` too. `Drift`
@@ -660,7 +675,8 @@ For an accepted trace it is `quaternaryLeaf8`.
   `9 N / |Ef|`, and the summand has `14 N / |Ef|`. That the summand bounds this event is not
   proved.
 - **The one-tree core.** Its lookup argument is a GKR reduction in place of the pair
-  columns. It lies between an aggregate and the L1 verifier, and it is not modelled.
+  columns, and its constraint is `evaluate_one_tree`. It lies between an aggregate and the L1
+  verifier, and it is not modelled.
 - **Shrink programs of other proofs.** The rows of four programs are proved: those of both keys
   and of both `SHRINK_PROGRAM`. An `AGG_*` proof of a single leaf bridge has a shrink program too
   (`AGG_SHRINK_PROGRAM`, and `AGG_SHRINK_N26_PROGRAM` for an N26 first proof). Its chunks are not
@@ -693,9 +709,11 @@ For an accepted trace it is `quaternaryLeaf8`.
   `2^-163.26` ([security analysis](../../docs/security.md#flat-aggregation)). Completeness of the
   recursive verifier is not proved. The Rust tests run it on real proofs.
 - **The model of the native verifier.** `Verifier.Accepts` is about a decoded proof with
-  expanded paths, one for each query. Rust removes duplicate indices (`Queries::sample`) and
-  hashes one shared tree (`quaternary::Tree::authenticate`), so its acceptance follows only
-  up to a collision of the Merkle leaf or node hash. The encoding as bytes and the limit of
+  expanded paths, one for each query, and with the constraint without skips. Rust removes
+  duplicate indices (`Queries::sample`), hashes one shared tree
+  (`quaternary::Tree::authenticate`) and skips blocks with a zero guard. So its acceptance follows
+  only up to a collision of the Merkle leaf or node hash, and if the selectors at the point of the
+  proof have `SkipExact`. The encoding as bytes and the limit of
   `2^32` repeated draws are not modelled. The model takes any `WellFormed` schedule, any
   `description` and any field elements as public words. Rust derives the first two from a
   `Key` and takes a typed `ZkVmId`.

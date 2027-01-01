@@ -636,8 +636,11 @@ fn check_skips<M: Air>(air: &M, dag: &Shared, run: usize) {
     assert!(exact[0] > 500 && exact[1] > 500, "{exact:?}");
 }
 
-/// The recorder never skips a block. [`Native`] has the same value exactly if
-/// the conditions of `Rvm.AirSkip` hold, which they do on every row.
+/// The recorder never skips a block. [`Native`] has the same value if the four
+/// conditions of `Rvm.AirSkip` hold, which they do on every row. None of them
+/// can be dropped. If one fails, particular inputs can still give the same
+/// value. The columns and challenges here have no structure, and with them the
+/// values differ for all such selectors that the test tries.
 #[test]
 fn native_skips_only_zero_blocks() {
     let dag = evaluate_dag().shared();

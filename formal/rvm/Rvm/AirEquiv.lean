@@ -6,7 +6,9 @@ import Rvm.Spec.Inputs
 The Rust test runs `Relation::new`, `Air::selectors_at_point` and `evaluate` of the crate on a
 recorder, which writes down every operation (`Compiled.Air`). The theorem here is about these
 lists. It has no hypothesis about the inputs apart from the powers of `alpha` and `beta` that
-`evaluate` gets, and its first part says that `Relation::new` computes these powers.
+`evaluate` gets, and its first part says that `Relation::new` computes these powers. The lists have
+total arithmetic, where the inverse of zero is zero. Rust returns no relation if one of the nine
+public denominators is zero, so the first part is about its result whenever all nine are nonzero.
 
 The proof does not expand the polynomials. Each list is also a circuit, whose rows are a
 certificate. The checks for the recursive verifier (`Rvm.Reflect`) find the formula of Lean in these

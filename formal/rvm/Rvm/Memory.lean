@@ -263,7 +263,8 @@ def lookup (num den x : Nat → Ef) (sum sumNext pub first last : Ef) (i : Nat) 
 def LOOKUPS : Nat := 14
 
 /-- The constraint of a row: the chips, and from the power `Chips.COUNT` of `alpha` on the
-lookup equations. The sample of `Rvm.Drift` compares this function with Rust, and
+lookup equations. By `rust_air_symbolic_equiv` the recorded operations of `evaluate` in `air.rs`
+compute this function for all inputs, and `Rvm.Drift` has its value at one sample.
 `Trace.constraint` is this function on the rows of a trace. -/
 def rowConstraint (s m next program : Nat → Ef) (hashEnd : Ef) (lookups : Nat → Ef) (alpha : Ef) :
     Ef :=

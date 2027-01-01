@@ -26,8 +26,13 @@ an admitted profile. That is an obligation outside of this package.
 `core/rvm/src/air.rs` is written once over the trait `Arith`. A test runs it on a recorder that
 turns every call of an operation into one `AirOp`, and exports the lists without repeated
 operations (`Compiled.Air`).
-`airValue` is the value of a result of such a list. It follows `impl Arith for Native`, which is
-what the prover and the native verifier run, except for `absent` (`Rvm.AirSkip`). -/
+`airValue` is the value of a result of such a list. It follows `impl Arith for Native`, which the
+native verifier runs, with two differences. `Native::absent` skips blocks with a zero guard
+(`Rvm.AirSkip`), and Rust has no inverse of zero (`AirOp.inverse`).
+
+The provers have two implementations of their own, and nothing here is about them. `ProverArith`
+skips a block like `Native`, if the value of its guard is zero. `Graph` in
+`prover/prover-cuda/src/rows/program.rs` skips one only if its guard is the constant zero. -/
 namespace Rvm.Spec
 
 /-- The gate of `leaf` in `core/rvm/src/aggregate/build.rs` on the zkVM
@@ -53,7 +58,8 @@ inductive AirOp where
   | dot (pairs : List (Nat × Nat)) (d : Nat)
   /-- `seventh`: `(x + k)^7` for a base element `k`. -/
   | seventh (x k : Nat)
-  /-- The reciprocal that `Relation::new` asks for. Rust stops at zero, and here it is zero. -/
+  /-- The reciprocal that `Relation::new` asks for. That of zero is zero here. In Rust
+  `Relation::new` returns `None` then, and the verifier rejects. -/
   | inverse (x : Nat)
 
 /-- The value of an operation, where `v` has the values of all names. -/

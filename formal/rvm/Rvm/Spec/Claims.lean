@@ -779,7 +779,11 @@ structure AlgebraicClaims : Prop where
   at the sample of `Drift`. `recordedRelation`, `recordedSelectors` and `recordedEvaluate` have the
   operations of `Relation::new`, `Air::selectors_at_point` and `evaluate` of the crate, and `airValue`
   is the value of a result for the inputs `x`.
-  - `Relation::new` has the powers of `beta` and `alpha` and the public sum.
+  - `Relation::new` has the powers of `beta` and `alpha` and the public sum. This is an equality in
+    total arithmetic, where the inverse of zero is zero. Rust has no such inverse. It returns `None`
+    if one of the nine public denominators is zero, and `verify` then rejects. So this is the result
+    of `Relation::new` in Rust whenever all nine are nonzero, which `Verifier.Checks` requires too
+    (`poles`).
   - For both aggregates and the machine of their children, `selectors_at_point` has the selectors
     at any point.
   - For the same three machines, `evaluate` has the constraint of a row with its lookups, for any
@@ -1181,10 +1185,16 @@ structure AlgebraicClaims : Prop where
   a sponge, with the rows `CheckRows` of a program for a proof with a policy `AGG_*`. The values
   of any such assignment pass every check of the native verifier, so `Verifier.Accepts` holds
   for this statement. There is no further hypothesis about the proof. `Accepts` is acceptance
-  in the model with one whole path for each query. The native Rust verifier accepts such a
-  proof, unless two of its openings yield a collision of the Merkle leaf or node hash. Of this
-  sentence Lean proves the part about the openings (`openings_form_one_tree_or_collide`),
-  because the Rust code itself is not modelled.
+  in the model with one whole path for each query and with the constraint without skips. The native
+  Rust verifier accepts such a proof under two conditions:
+  - no two of its openings yield a collision of the Merkle leaf or node hash
+    (`openings_form_one_tree_or_collide`),
+  - the selectors at its point, `markedAtPoint l restarts run.point`, have `SkipExact`. The value with
+    `Native::absent` is then the one of the model (`native_skips_exact`). At a uniform point this
+    fails with a probability below `2^-185`, which no claim states.
+
+  Lean proves what the two named claims say. That Rust then accepts is read off its code, which is
+  not modelled.
 
   `restarts` belongs to the machine of the verified proof, and `Verifier.Fits` checks it as
   `Key::description` does. It is empty for the generic machine. Both sides are more general
@@ -1289,8 +1299,9 @@ structure AlgebraicClaims : Prop where
   - the identifier of `s` is eligible,
   - a proof `π k` with the run `run k` passes every check of the native verifier for `s`, under
     the key of the children, which has no restarts. So `Verifier.Accepts` holds. The native Rust
-    verifier accepts such a proof, unless two of its openings yield a collision of the Merkle
-    leaf or node hash.
+    verifier accepts such a proof under the two conditions of `recursive_verifier_sound`: no two of
+    its openings yield a collision of the Merkle leaf or node hash, and the selectors at its point
+    have `SkipExact`, because Rust skips blocks and the model does not.
 
   The nine public words are `4`, `AGGREGATE_VKEY_V1` and `aggregate_public_hash` of the leaves
   of exactly these statements.
@@ -1320,7 +1331,8 @@ structure AlgebraicClaims : Prop where
   - `outer` is its outer statement,
   - the proof passes every check of the native verifier for it, under the machine with its
     restarts, the schedule and the description of `Aggregate::KEY` or `Aggregate4::KEY`. So
-    `Verifier.Accepts` holds, with the same remark on the native Rust verifier as above,
+    `Verifier.Accepts` holds, and the native Rust verifier accepts under the same two conditions as
+    above: no collision between two openings, and `SkipExact` at the point of the proof,
   - any other inner statement with the same outer one gives a collision of `quaternaryLeaf8`.
 
   The inner program digest is part of the statement, and nothing here says that it is
