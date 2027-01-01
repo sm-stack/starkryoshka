@@ -722,11 +722,68 @@ theorem compiled_constraint_agrees :
 
 /-! ### The verifier
 
-`sampleProof` and `sampleRun` are a proof of a small machine that Rust accepts, and its
-challenges. -/
+`sampleProof` and `sampleRun` are a part of a proof of a small machine that Rust accepts, and
+its challenges. The leaves and paths of most queries are missing in `sampleProof`, so it is
+a partial projection and no witness of `Verifier.Accepts`. No theorem here says that one
+exists. The native `aux_value` is private in Rust, so `Sample.auxValue` comes from the tape
+of the recursive verifier. -/
 
 section
+variable {α : Type}
 open Compiled.Verifier Verifier
+open Lean.Grind (Semiring)
+
+/-! Powers with the exponent `2^n` by `n` squarings. The ring laws of `Ef` in `Rvm.Field` need
+`Classical.choice`, so the two that this takes have their own proofs. -/
+
+private theorem mul_assoc' (x y z : Ef) : x * y * z = x * (y * z) := by
+  have comm : Std.Commutative (α := Fp) (· + ·) := ⟨Semiring.add_comm⟩
+  have assoc : Std.Associative (α := Fp) (· + ·) := ⟨Semiring.add_assoc⟩
+  simp only [Ef.mul_def, Semiring.left_distrib, Semiring.right_distrib, Semiring.mul_assoc]
+  congr 1 <;> ac_rfl
+
+private theorem pow_double (x : Ef) : ∀ n : Nat, (x * x) ^ n = x ^ (n + n)
+  | 0 => rfl
+  | n + 1 => by
+    show (x * x) ^ n * (x * x) = x ^ (n + 1 + (n + 1))
+    rw [pow_double x n, show n + 1 + (n + 1) = n + n + 1 + 1 by omega, ← mul_assoc']
+    rfl
+
+private def squareThen : Nat → Ef → (Ef → α) → α
+  | 0, x, k => k x
+  | n + 1, x, k => forceEf (x * x) fun y => squareThen n y k
+
+private theorem squareThen_eq : ∀ (n : Nat) (x : Ef) (k : Ef → α),
+    squareThen n x k = k (x ^ 2 ^ n)
+  | 0, x, k => by
+    show k x = k (1 * x)
+    refine congrArg k ?_
+    simp only [Ef.mul_def, Ef.one_def, Semiring.one_mul, Semiring.zero_mul, Semiring.add_zero]
+  | n + 1, x, k => by
+    rw [squareThen, forceEf_eq, squareThen_eq n, pow_double, Nat.pow_succ, Nat.mul_two]
+
+private theorem outside_of {strict : Bool} {m n : Nat} {x : Ef}
+    (h : (squareThen m x fun y => decide (y ≠ 1)) = true ∧
+      (squareThen n x fun y => squareThen n 7 fun z => decide (y ≠ z)) = true) :
+    outside strict m n x := by
+  rw [squareThen_eq, squareThen_eq, squareThen_eq] at h
+  exact fun _ => ⟨of_decide_eq_true h.1, of_decide_eq_true h.2⟩
+
+/-- The two checks that a recursive verifier does not make hold for this proof. The point out of
+the domain is not in the subgroup of the folded polynomial, of order `2^10`, nor in the
+shifted evaluation coset, of order `2^20`. -/
+theorem compiled_sample_regular : Regular Sample.schedule sampleProof sampleRun where
+  canonical :=
+    { mainRoot := by decide +kernel
+      mainFirst := by decide +kernel
+      auxRoot := by decide +kernel
+      auxFirst := by decide +kernel
+      root := by decide +kernel
+      nonce := by decide +kernel }
+  ood i hi := by
+    have rounds : Sample.schedule.rounds = 2 := rfl
+    obtain rfl : i = 0 := by omega
+    exact outside_of (m := 10) (n := 20) (by decide +kernel)
 
 /-- The formulas of the native verifier at the opened values and challenges of the proof:
 both kernels, the functional, the batch of `aux`, that of `main` with `horner`, and the public
@@ -807,16 +864,20 @@ last claim. `compiled_constraint_agrees` compares the chips. -/
 theorem compiled_zerocheck_agrees :
     (∀ i < Sel.COUNT, markedAtPoint Sample.layout [] sampleRun.point i =
       elements Sample.selectors i) ∧
-    batch sampleRun.alpha Bus.LOOKUPS (openedLookups Sample.layout sampleProof sampleRun
+    batch sampleRun.alpha Bus.LOOKUPS (openedLookups Sample.layout [] sampleProof sampleRun
       (element Sample.publicSum)) = element Sample.rowLookups ∧
     element Sample.rowChips + sampleRun.alpha ^ Chips.COUNT * element Sample.rowLookups =
       zerocheck sampleRun.rho sampleRun.point sampleProof.zerocheck Sample.layout.rowLog := by
   decide +kernel
 
-/-- The first query of round one, on sixteen extension elements: its index and its path of
-eight levels to the root, and the fold of the leaf. The first query of round zero: the fold
-of the combination of both leaves. -/
+/-- The indices of all queries, four of round zero and three of round one, are those in the
+fold rows of the recursive verifier. The first query of round one, on sixteen extension
+elements: its path of eight levels to the root, and the fold of the leaf. The first query of
+round zero: the fold of the combination of both leaves. -/
 theorem compiled_query_agrees :
+    ((List.range Sample.schedule.rounds).flatMap fun i =>
+      (List.range (Sample.schedule.queryCount i)).map (queryIndex Sample.schedule sampleRun i)) =
+        Sample.indices ∧
     Authentic (sampleProof.opening 1 0) (quaternaryLeaf (sampleProof.opening 1 0).leaf 4)
       (sampleProof.root 1) (Sample.schedule.levels 1) (queryIndex Sample.schedule sampleRun 1 0) ∧
     sampleRun.value 1 0 = readFold (sampleProof.opening 1 0).leaf
@@ -825,7 +886,8 @@ theorem compiled_query_agrees :
     sampleRun.value 0 0 = readFold (fun k => Ef.ofBase ((sampleProof.auxOpening 0).leaf k) +
       sampleRun.batch * Ef.ofBase ((sampleProof.mainOpening 0).leaf k))
         (queryPoint Sample.schedule sampleRun 0 0).inv sampleRun.coin := by
-  refine ⟨⟨by decide +kernel, by decide +kernel, ?_⟩, by decide +kernel, by decide +kernel⟩
+  refine ⟨by decide +kernel, ⟨by decide +kernel, by decide +kernel, ?_⟩, by decide +kernel,
+    by decide +kernel⟩
   show merkleRoot (quaternaryLeaf (elements Sample.leaf) 4) samplePath = _
   rw [compiled_extension_leaf_agrees]
   exact strict_root (by decide +kernel)

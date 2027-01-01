@@ -204,11 +204,22 @@ The following obligations are specific to aggregation.
   native verifier under the key of the children (`accepted_aggregate_verifies_children`).
   Two checks of the native verifier are missing in the circuit, so they are missing here.
   The circuit takes the first point out of the domain, where the native verifier draws again
-  if the point is in one of two subgroups. And it does not constrain the last lane of each
-  root, the first values of the tables and the nonces to base elements. The native verifier
-  accepts a proof that passes these two as well. The error analysis has to cover an opening
-  without them. `shrink_wrapper_sound` is the same statement for the program that proves one
-  verification again.
+  if the point is in the folded-polynomial subgroup or the shifted evaluation coset. And it
+  does not constrain the last lane of each root, the first values of the tables and the
+  nonces to base elements. A proof is `Regular` if it passes these two as well. The error
+  analysis has to cover an opening without them.
+
+  In the model of the native verifier each query has its own path. Rust removes duplicate
+  indices and hashes one shared tree. The native Rust verifier accepts a `Regular` proof,
+  unless two of its openings yield a collision of the Merkle leaf or node hash. Lean proves
+  that without such a collision all openings of a tree agree
+  (`openings_form_one_tree_or_collide`), and the rest is read off the Rust code.
+
+  `shrink_wrapper_sound` is about the program that proves one verification again, for the
+  generic machine and for both aggregates with their restarts. It assumes the rows of the
+  recursive verifier (`RecursiveVerifier.Satisfies`) and of the compression (`ShrinkWrapper`),
+  and does not derive them from an accepted trace. Then every inner statement with the outer
+  public words passes the same checks, or gives a collision of `quaternaryLeaf8`.
 
   That the compiled programs have the rows of `ChildVerifier` is a hypothesis and not
   proved. They have 2,870 program rows for two children and 5,741 for four. Lean has 273 and
@@ -221,7 +232,8 @@ The following obligations are specific to aggregation.
   zero after the last row, because the shifted kernel of the prover does not wrap around.
   The sample cannot detect another rule there.
 
-  That an accepted trace exists is not mechanized. The step from many challenges to one,
+  That an accepted trace exists is not mechanized, and neither is that a proof exists which
+  the model of the native verifier accepts. The step from many challenges to one,
   Fiat–Shamir, and the soundness of the zerocheck and WHIR of a child are outside. So the
   package does not prove that the children are valid. The lower layers of `soundcalc`, the
   Solidity contracts and the step from the Tarn verifier to S-28 are outside as well. The

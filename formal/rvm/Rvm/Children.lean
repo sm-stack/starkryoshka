@@ -96,19 +96,21 @@ def words (c : VerifierCells) (a : Assignment) (i : Nat) : Ef := a (c.input + 8 
 
 end VerifierCells
 
-private theorem rowValue_congr {l : Layout} {p q : Nat → Ef} {π : VerifierProof} {run : Run} {x : Ef}
-    (same : ∀ i < 4, p i = q i) : rowValue l p π run x = rowValue l q π run x := by
+private theorem rowValue_congr {l : Layout} {restarts : List Nat} {p q : Nat → Ef}
+    {π : VerifierProof} {run : Run} {x : Ef} (same : ∀ i < 4, p i = q i) :
+    rowValue l restarts p π run x = rowValue l restarts q π run x := by
   have digest : batch run.alpha 4 (fun i => openedMain π (36 + i) - p i) =
       batch run.alpha 4 fun i => openedMain π (36 + i) - q i :=
     batch_congr fun i hi => by rw [same i hi]
   rw [rowValue, rowValue, Bus.rowConstraint, Bus.rowConstraint, Chips.evaluate, Chips.evaluate, digest]
 
 /-- A verifier reads only four cells of the program digest and nine public words. -/
-private theorem rows_congr {l : Layout} {s : WhirSchedule} {description : Digest} {a : Assignment}
-    {c : VerifierCells} {program words program' words' : Nat → Ef} {π : VerifierProof} {run : Run}
-    (h : RecursiveVerifier.Rows l s description a c program words π run)
+private theorem rows_congr {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+    {description : Digest} {a : Assignment} {c : VerifierCells}
+    {program words program' words' : Nat → Ef} {π : VerifierProof} {run : Run}
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run)
     (same : ∀ i < 4, program i = program' i) (same' : ∀ i < 9, words i = words' i) :
-    RecursiveVerifier.Rows l s description a c program' words' π run := by
+    RecursiveVerifier.Rows l restarts s description a c program' words' π run := by
   refine ⟨h.fits, ?_, h.coins, ?_, h.work, h.tables, h.rounds, h.equality, h.terminal⟩
   · have ⟨head, rest⟩ := h.tape
     refine ⟨fun i hi => (head i hi).trans ?_, rest⟩
@@ -126,19 +128,20 @@ private theorem rows_congr {l : Layout} {s : WhirSchedule} {description : Digest
     rwa [Bus.publicTerm, same' i hi] at this
 
 /-- In an accepted trace, the rows of a verifier whose transcript starts at block `start` and
-ends before the next restart have the challenges of the sponge. -/
-theorem Trace.Accepted.recursive_verifier {T : Trace} {m l : Layout} {restarts : List Nat}
+ends before the next restart have the challenges of the sponge. `inner` are the restarts of
+the machine whose proof it verifies, and `restarts` those of the trace. -/
+theorem Trace.Accepted.recursive_verifier {T : Trace} {m l : Layout} {restarts inner : List Nat}
     {key public_ : Nat → Fp} {s : WhirSchedule} {description : Digest} {c : VerifierCells}
     {program words : Nat → Ef} {π : VerifierProof} {run : Run} {start : Nat}
     (h : T.Accepted m restarts key public_)
-    (rows : RecursiveVerifier.Rows l s description (T.memory m) c program words π run)
+    (rows : RecursiveVerifier.Rows l inner s description (T.memory m) c program words π run)
     (input : c.input = m.tapeIn + 4 * start) (output : c.output = m.tapeOut + 4 * (start + 1))
     (first : start = 0 ∨ start ∈ restarts)
     (free : ∀ b, 0 < b → b < Tape.blocksAfter 0 4
       (RecursiveVerifier.steps l s description program words π run) → start + b ∉ restarts)
     (room : start + Tape.blocksAfter 0 4
       (RecursiveVerifier.steps l s description program words π run) < m.transcript) :
-    RecursiveVerifier.Satisfies l s description (T.memory m) c program words π run := by
+    RecursiveVerifier.Satisfies l inner s description (T.memory m) c program words π run := by
   refine ⟨rows, fun b hb j hj => ?_⟩
   have out := (h.transcript_tape (b := start + b) (by omega)).2 (by omega) j hj
   have segment := transcriptInput_segment (fun c => T.memory m (m.tapeIn + c)) first (k := b)
@@ -176,20 +179,22 @@ structure ChildVerifier (m : Layout) (restarts : List Nat) (a : Assignment) (k :
   input : c.input = childCell m restarts k
   /-- Output block `b + 1` follows input block `b`. -/
   output : c.output = m.tapeOut + 4 * (childStart restarts k + 1)
-  rows : RecursiveVerifier.Rows Child.layout Child.schedule childDescription a c (c.program a)
+  rows : RecursiveVerifier.Rows Child.layout [] Child.schedule childDescription a c (c.program a)
     (c.words a) π run
 
 /-- What an aggregate enforces with the verifiers of its children. -/
 structure VerifiesChildren (a : Assignment) (words : Nat → Fp) (ports : List LeafPorts)
     (π : Nat → VerifierProof) (run : Nat → Run) : Prop where
   /-- The identifier of each child is eligible, and its proof passes the checks of the
-  native verifier for its statement. The proof is one that the native verifier accepts if
-  it also passes the two checks that the recursive verifier does not make. -/
+  native verifier for its statement. `Accepts` holds if it also passes the two checks that
+  the recursive verifier does not make. This is acceptance with expanded paths. The native
+  Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision of
+  the Merkle leaf or node hash. -/
   children : ∀ k (h : k < ports.length), let s := ports[k].statement a
     s.Admitted ∧
-    Checks false Child.layout Child.schedule childDescription s.digest s.words (π k) (run k) ∧
+    Checks false Child.layout [] Child.schedule childDescription s.digest s.words (π k) (run k) ∧
     (Regular Child.schedule (π k) (run k) →
-      Accepts Child.layout Child.schedule childDescription s.digest s.words (π k))
+      Accepts Child.layout [] Child.schedule childDescription s.digest s.words (π k))
   /-- The nine public words are `(4, AGGREGATE_VKEY_V1, aggregate_public_hash)` of exactly
   these statements. -/
   words : ∃ d, aggregatePublicHash quaternaryLeaf8
@@ -197,17 +202,29 @@ structure VerifiesChildren (a : Assignment) (words : Nat → Fp) (ports : List L
     ∀ i < 9, words i = statementWords d i
 
 /-- The key of the children is valid, and its verifier has as many transcript blocks as the
-aggregates have between two restarts. -/
-theorem child_key_fits : Fits Child.layout Child.schedule ∧
+aggregates have between two restarts. A child has one transcript, so it has no restarts. -/
+theorem child_key_fits : Fits Child.layout [] Child.schedule ∧
     (∀ (description : Digest) (program words : Nat → Ef) (π : VerifierProof) (run : Run),
       Tape.blocksAfter 0 4 (RecursiveVerifier.steps Child.layout Child.schedule description program
         words π run) = 201) ∧
     Compiled.Two.machine.restarts = [201] ∧ Compiled.Four.machine.restarts = [201, 402, 603] :=
-  ⟨⟨by decide +kernel, by decide +kernel, by decide +kernel⟩, fun _ _ _ _ _ =>
+  ⟨⟨by decide +kernel, ⟨.cons nofun .nil, nofun⟩, by decide +kernel, by decide +kernel⟩,
+    fun _ _ _ _ _ =>
     (script_blocks (strict' := true) (head' := fun _ => 0) (π' := default) (run' := default)
       (x' := 0) (y' := 0) _ _).trans (by decide +kernel), rfl, rfl⟩
 
-/-- The rounds of this schedule. -/
+/-- The keys of both aggregates fit the schedule of `Policy::AGG_BRIDGE_N22`. So
+`recursive_verifier_sound` and `shrink_wrapper_sound` apply to the programs that verify a
+proof of an aggregate, with the restarts of its machine. -/
+theorem aggregate_keys_fit :
+    Fits Compiled.Two.machine.layout Compiled.Two.machine.restarts Bridge.schedule ∧
+    Fits Compiled.Four.machine.layout Compiled.Four.machine.restarts Bridge.schedule :=
+  ⟨⟨by decide +kernel, ⟨by decide +kernel, by decide +kernel⟩, by decide +kernel,
+      by decide +kernel⟩,
+    ⟨by decide +kernel, ⟨by decide +kernel, by decide +kernel⟩, by decide +kernel,
+      by decide +kernel⟩⟩
+
+/-- The rounds of the schedule of the children. -/
 theorem child_schedule_rounds :
     Child.schedule.rounds = 3 ∧ (List.range 3).map Child.schedule.domain = [28, 26, 24] ∧
     (List.range 3).map Child.schedule.levels = [12, 11, 10] ∧
@@ -356,20 +373,25 @@ private theorem wrapped_words {a : Assignment} {c : VerifierCells} {f : FoldRow}
         omega
       rw [wrapper.same i mem, passed i hi middle]
 
-/-- A verifier with the rows of `shrink`. The identifier and the hash of the outer
+/-- A verifier with the rows of `shrink`, for a machine with any restarts: the generic one,
+which has none, and those of `Aggregate::KEY` and `Aggregate4::KEY` (`aggregate_keys_fit`).
+That the assignment satisfies these rows is a hypothesis here. It is not derived from an
+accepted trace of a shrink program. The identifier and the hash of the outer
 statement are those of the inner one. For every inner statement `(program, words)` with
 this outer statement, either the proof passes the checks of the native verifier for it, or
 the eight cells of the wrapper and those of the statement are a collision of the leaf hash.
 The wrapper does not constrain the inner program and key to base elements, so it does not
 say that such a statement exists. -/
-theorem shrink_wrapper_sound {l : Layout} {s : WhirSchedule} {description : Digest} {a : Assignment}
-    {c : VerifierCells} {f : FoldRow} {π : VerifierProof} {run : Run} {outer : Nat → Fp}
-    (inner : RecursiveVerifier.Satisfies l s description a c (c.program a) (c.words a) π run)
+theorem shrink_wrapper_sound {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+    {description : Digest} {a : Assignment} {c : VerifierCells} {f : FoldRow}
+    {π : VerifierProof} {run : Run} {outer : Nat → Fp}
+    (inner : RecursiveVerifier.Satisfies l restarts s description a c (c.program a) (c.words a)
+      π run)
     (wrapper : ShrinkWrapper a c f outer) :
     (∀ i ∈ [0, 5, 6, 7, 8], c.words a i = Ef.ofBase (outer i)) ∧
     ∀ (program : Digest) (words : Nat → Fp), (∀ i < 9, outer i = outerStatement program words i) →
-      (Checks false l s description program words π run ∧
-        (Regular s π run → Accepts l s description program words π)) ∨
+      (Checks false l restarts s description program words π run ∧
+        (Regular s π run → Accepts l restarts s description program words π)) ∨
       IsCollision quaternaryLeaf8
         (fun i => a (f.leaf + i), stepCells program fun k => words (1 + k)) := by
   refine ⟨wrapper.same, fun program words same => ?_⟩

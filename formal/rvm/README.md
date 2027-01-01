@@ -108,11 +108,15 @@ both Lean commands.
   - `Child` is the key of every child: `Layout::SHRINK_N20`, the schedule of
     `Policy::AGG_SHRINK_N20`, and `Key::description`. The test checks for three programs
     that the description does not depend on the program.
+  - `Bridge` is the schedule of `Policy::AGG_BRIDGE_N22`, for the proofs of both aggregates.
   - `Sample` is one proof of a small machine with 256 rows, under a test policy, that the
-    native verifier accepts. The test reads its messages and challenges from the cells of
-    the recursive verifier, and checks each step against the native transcript.
-    It also has the values of `kernels`, `functional`, `aux_value`, `horner`, `public_sum` and
-    `outer_statement`, and `quaternary::leaf` of sixteen extension elements.
+    native verifier accepts, without most of its leaves and paths. The test reads its
+    messages and challenges from the cells of the recursive verifier, and compares them with
+    a native transcript. It writes their order itself. The native verifier is not
+    instrumented, and takes part because it accepts the proof. `Sample` also has the values
+    of `kernels`, `functional`, `horner`, `public_sum` and `outer_statement`, and
+    `quaternary::leaf` of sixteen extension elements. The value of `aux_value` is that of the
+    recursive verifier, because the native function is private.
 - `Compiled/Budget` has the exact fractions of `soundcalc`: the frozen tail, the
   schedules of an aggregate, the bridge of a single chain, and the first proof and
   client errors of all 15 and 17 admitted profiles and of the refused ones. The
@@ -294,10 +298,18 @@ both Lean commands.
     all queries, and the last equation.
   - `recursive_verifier_sound`: `Satisfies` implies `Verifier.Checks false` for the same
     statement. With `Verifier.Regular` it implies `Verifier.Accepts`. See below for the
-    two checks in `Regular`.
+    two checks in `Regular`. It holds for a machine with any restarts that fit its layout.
+  - `openings_consistent`: in `Verifier.Accepts` each query has its own path, and Rust hashes
+    one shared tree. Any two openings of a tree agree wherever their paths meet, or they
+    give a collision of the Merkle leaf or node hash, which the theorem names. So the native
+    Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision of
+    the Merkle leaf or node hash. The step from one tree to acceptance is read off the Rust
+    code and not proved.
 - `Children`: these verifiers inside of an aggregate and of a shrink proof.
   - `child_key_fits`: the layout and the schedule of the children are valid. A child verifier
     has 201 transcript blocks for any proof, which is the distance of the restarts.
+  - `aggregate_keys_fit`: the layouts and restarts of both aggregates are valid with the
+    schedule of their proofs, so the theorems about a verifier apply to these proofs too.
   - `child_ports_are_transcript_cells`: the cells that the commitment reads as the statement
     of a child are those of the first message of its verifier.
   - `accepted_aggregate2_verifies_children` and `accepted_aggregate4_verifies_children`: take
@@ -306,10 +318,13 @@ both Lean commands.
     and has a proof that passes `Checks false` for its statement, and `Accepts` if it is
     `Regular`. The public words are the commitment to exactly these statements. That the
     challenges are those of a sponge follows from the trace.
-  - `shrink_wrapper_sound`: the same for the program that proves one verification again. The
-    outer statement keeps the identifier and the hash of the public values. Its key is
-    `quaternaryLeaf8` of the inner program and key. Every inner statement with this outer
-    statement passes the checks, or gives a collision.
+  - `shrink_wrapper_sound`: the program that proves one verification again, for an inner
+    machine without restarts and for both aggregates with theirs. It assumes that an
+    assignment satisfies `RecursiveVerifier.Satisfies` and `ShrinkWrapper`, and does not
+    derive these from an accepted trace. Then the outer statement keeps the identifier and
+    the hash of the public values. Its key is `quaternaryLeaf8` of the inner program and key.
+    Every inner statement with this outer statement passes the checks, or gives a collision
+    of `quaternaryLeaf8`.
 - `Drift`: the models take exactly the values of `Compiled/Drift` at its one sample, and
   parts of `Verifier` the values of the proof in `Compiled/Verifier`.
   This is a regression check. A change on one side only fails the build if it
@@ -394,20 +409,28 @@ For an accepted trace it is `quaternaryLeaf8`.
   commitment and the second row of every fold. The same holds for the program of a shrink
   proof and `ShrinkWrapper`.
 - **Two checks that a recursive verifier does not make.** The native verifier draws a point
-  out of the domain again until it is outside of two subgroups. The recursive one takes the
-  first draw. The native one also decodes the last lane of each root, the first values of the
-  tables and the nonces as base elements, and the recursive one leaves these cells free.
-  So an aggregate gives `Checks false`, and `Accepts` only for a `Regular` proof. That the
-  opening is sound without these two checks is not proved.
+  out of the domain again until it is outside of the folded-polynomial subgroup and the
+  shifted evaluation coset. The recursive one takes the first draw. The native one also
+  decodes the last lane of each root, the first values of the tables and the nonces as base
+  elements, and the recursive one leaves these cells free. So an aggregate gives
+  `Checks false`, and `Accepts` only for a `Regular` proof. That the opening is sound without
+  these two checks is not proved. The proof of the sample is `Regular`.
 - **The converse.** An accepted proof need not satisfy the rows. A digit row refuses the lane
   `-1`, which the native verifier takes as work. Completeness of the recursive verifier is
   not proved. The Rust tests run it on real proofs.
-- **The model of the native verifier.** `Verifier.Accepts` is about a decoded proof. The
-  encoding as bytes, the nodes that Rust sends once for several paths and its limit of `2^32`
-  repeated draws are not modelled. `Drift` evaluates these parts of it on one real
-  proof: the formulas, 14 steps of the transcript, the zerocheck with an exported value of the
-  chips, one query with its path and fold, the fold of another, the work and the last
-  equation. The sample has two rounds, and the schedule of the children has three.
+- **The model of the native verifier.** `Verifier.Accepts` is about a decoded proof with
+  expanded paths, one for each query. Rust removes duplicate indices (`Queries::sample`) and
+  hashes one shared tree (`quaternary::Tree::authenticate`), so its acceptance follows only
+  up to a collision of the Merkle leaf or node hash. The encoding as bytes and the limit of
+  `2^32` repeated draws are not modelled. The model takes any `WellFormed` schedule, any
+  `description` and any field elements as public words. Rust derives the first two from a
+  `Key` and takes a typed `ZkVmId`.
+- **The comparison of this model.** `Drift` evaluates these parts of it on one real proof:
+  the formulas, 14 steps of the transcript, the zerocheck with an exported value of the
+  chips, the indices of all seven queries, one path with its fold, the fold of another query,
+  the work, the last equation and `Regular`. The sample has two rounds, and the schedule of
+  the children has three. `sampleProof` is a partial projection of the accepted proof. It is
+  no witness of `Verifier.Accepts`, and no theorem says that one exists.
 - **What an accepted child proof means.** No theorem derives a trace of the child from
   `Checks false` or `Accepts`. That is the soundness of the zerocheck and of WHIR.
 - **Errors of the other layers.** `Compiled/Budget` has inputs. That the WHIR

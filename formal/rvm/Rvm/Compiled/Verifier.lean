@@ -13,6 +13,12 @@ def description : List Nat := [
   2080583635386579218, 11834637290979444859, 5596749070543688121, 11382425789847384137]
 end Child
 
+/-! `Aggregate::KEY.policy`, which is that of `Aggregate4::KEY`. -/
+namespace Bridge
+def schedule : WhirSchedule := ⟨22, 4, [4, 4, 4, 4], [2, 2, 2, 1], [60, 40, 30, 24],
+  [24, 22, 22, 22], [1, 1, 1], 2⟩
+end Bridge
+
 /-! A proof of a small machine. -/
 namespace Sample
 def layout : Layout := ⟨8, 2, 2, 0, 0, 0, 0, 0, 0, 0, 2, 1, 4⟩

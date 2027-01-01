@@ -90,12 +90,13 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
     ⟨horner_matches_native, aux_value_matches_native, zerocheck_matches_native,
       eq_table_and_functional_matches_native, sumcheck_matches_native, read_fold_matches_chip,
       zerocheck_equation_iff⟩
-  recursive_whir_matches_native l s π run :=
+  recursive_whir_matches_native l _ s π run :=
     have ⟨before, last, _⟩ := whir_claims_match_native l s π run
     ⟨before, last, fun _ _ _ _ _ => whir_matches_native⟩
-  recursive_verifier_sound _ _ _ _ _ _ _ _ _ := recursive_verifier_sound
+  openings_form_one_tree_or_collide _ _ _ _ _ _ _ _ _ := Verifier.Checks.openings_consistent
+  recursive_verifier_sound _ _ _ _ _ _ _ _ _ _ := recursive_verifier_sound
   shrink_wrapper_sound :=
-    ⟨outer_statement_is_leaf, fun _ _ _ _ _ _ _ _ _ => shrink_wrapper_sound⟩
+    ⟨outer_statement_is_leaf, fun _ _ _ _ _ _ _ _ _ _ => shrink_wrapper_sound⟩
   accepted_aggregate_verifies_children _ _ _ _ _ :=
     ⟨accepted_aggregate2_verifies_children, accepted_aggregate4_verifies_children⟩
 

@@ -16,6 +16,16 @@ first point out of the domain, where the native one draws again until `outside` 
 does not constrain all cells to base elements that the native one decodes as such.
 `Checks false` is what holds without them.
 
+`Verifier.Accepts` is a model with expanded paths: every query has its own leaf and its own
+whole path. Rust removes duplicate indices (`Queries::sample`) and hashes one shared tree
+(`quaternary::Tree::authenticate`), in which each node has one digest. The native Rust
+verifier accepts a `Regular` proof, unless two of its openings yield a collision of the
+Merkle leaf or node hash. `Verifier.Checks.openings_consistent` is the part of this about the
+openings: without such a collision all of them agree wherever their paths meet.
+
+The machine is a layout with any list of restarts. The generic machine has none, and those of
+the aggregates have one and three.
+
 The rows also refuse some proofs that the native verifier accepts: a digit row takes no lane
 `-1` as work. So the theorems about whole verifiers are implications. That a program has
 these rows is not a subject of this module. -/
@@ -286,7 +296,9 @@ def zerocheck (rho point : Nat → Ef) (m : Nat → Nat → Ef) : Nat → Ef
   | j + 1 => zerocheck rho point m j - rho j * sumTo (m j) DEGREE +
       point j * batch (point j) DEGREE (m j)
 
-/-- `aux_value`: the columns between the running sum and the pairs are zero. -/
+/-- `aux_value` of `3 + 36 + 3 = 42` openings: the three columns of the running sum, three for
+each of the twelve pairs, and the running sum in the next row. The columns between the running
+sum and the pairs are zero, so the pairs start at the power 20. -/
 def auxValue (aux : Nat → Ef) (eta : Ef) : Ef :=
   batch eta 3 aux + eta ^ 20 * batch eta 36 (fun i => aux (3 + i)) +
     eta ^ 64 * batch eta 3 fun i => aux (39 + i)
@@ -763,19 +775,20 @@ def openedNext (π : VerifierProof) (i : Nat) : Ef := if i < 20 then π.main (64
 
 /-- The lookup equations at `opened_row`. The first three openings of `aux` are the running
 sum, then come the twelve pairs, and the last three are the running sum in the next row. -/
-def openedLookups (l : Layout) (π : VerifierProof) (run : Run) (publicSum : Ef) : Nat → Ef :=
-  let s := markedAtPoint l [] run.point
+def openedLookups (l : Layout) (restarts : List Nat) (π : VerifierProof) (run : Run)
+    (publicSum : Ef) : Nat → Ef :=
+  let s := markedAtPoint l restarts run.point
   let term := Bus.term l s (openedMain π) (openedNext π)
   Bus.lookup (fun k => (term k).num) (fun k => (term k).den run.beta run.gamma)
     (fun k => triple π.aux (3 + 3 * k)) (triple π.aux 0) (triple π.aux 39) publicSum
     (s Sel.FIRST) (s Sel.LAST)
 
 /-- `evaluate` at `opened_row`: the constraint of a row whose columns are the openings. -/
-def rowValue (l : Layout) (program : Nat → Ef) (π : VerifierProof) (run : Run) (publicSum : Ef) :
-    Ef :=
-  let s := markedAtPoint l [] run.point
-  Bus.rowConstraint s (openedMain π) (openedNext π) program (hashEnd l [] s)
-    (openedLookups l π run publicSum) run.alpha
+def rowValue (l : Layout) (restarts : List Nat) (program : Nat → Ef) (π : VerifierProof)
+    (run : Run) (publicSum : Ef) : Ef :=
+  let s := markedAtPoint l restarts run.point
+  Bus.rowConstraint s (openedMain π) (openedNext π) program (hashEnd l restarts s)
+    (openedLookups l restarts π run publicSum) run.alpha
 
 /-- The index of query `j` in round `i`: the low bits of the first lane. -/
 def queryIndex (s : WhirSchedule) (run : Run) (i j : Nat) : Nat :=
@@ -840,9 +853,11 @@ structure VerifierProof.Canonical (π : VerifierProof) (s : WhirSchedule) : Prop
   root : ∀ i < s.rounds, 0 < i → (π.root i).2.isBase
   nonce : ∀ i < s.rounds, (π.nonce i).isBase
 
-/-- The layout and the schedule fit together, which `Key::description` checks. -/
-structure Verifier.Fits (l : Layout) (s : WhirSchedule) : Prop where
+/-- The layout, the restarts and the schedule fit together, which `Key::description` checks. Its
+`is_valid` also refuses a restart outside of the transcript or out of order. -/
+structure Verifier.Fits (l : Layout) (restarts : List Nat) (s : WhirSchedule) : Prop where
   layout : l.Valid
+  restarts : RestartsValid l restarts
   schedule : s.WellFormed
   size : s.logDegree = l.rowLog + Verifier.COL_LOG
 
@@ -851,9 +866,9 @@ open Verifier WhirSchedule in
 run. With `strict` they are those of Rust. Without it, two of them are missing, which the
 recursive verifier does not make: the filter of the points out of the domain, and that some
 cells are base elements. -/
-structure Verifier.Checks (strict : Bool) (l : Layout) (s : WhirSchedule)
+structure Verifier.Checks (strict : Bool) (l : Layout) (restarts : List Nat) (s : WhirSchedule)
     (description program : Digest) (words : Nat → Fp) (π : VerifierProof) (run : Run) : Prop where
-  fits : Fits l s
+  fits : Fits l restarts s
   /-- The run has the challenges of the transcript. -/
   transcript : (Sponge.new emptyCapacity).Runs
     (script strict l s (headCells description (fun i => Ef.ofBase (program.lane i))
@@ -862,7 +877,7 @@ structure Verifier.Checks (strict : Bool) (l : Layout) (s : WhirSchedule)
   canonical : strict = true → π.Canonical s
   /-- `Relation::new` refuses a public word at a pole of the bus. -/
   poles : ∀ i < 9, (Bus.publicTerm (fun i => Ef.ofBase (words i)) i).den run.beta run.gamma ≠ 0
-  zerocheck : rowValue l (fun i => Ef.ofBase (program.lane i)) π run
+  zerocheck : rowValue l restarts (fun i => Ef.ofBase (program.lane i)) π run
       (Bus.publicSum run.beta run.gamma fun i => Ef.ofBase (words i)) =
     Verifier.zerocheck run.rho run.point π.zerocheck l.rowLog
   /-- `verify_grinding`. -/
@@ -884,9 +899,141 @@ structure Verifier.Checks (strict : Bool) (l : Layout) (s : WhirSchedule)
   terminal : Verifier.terminal l s π run =
     lastClaim s π run (auxValue π.aux run.eta) (batch run.eta MAIN_OPENINGS π.main)
 
+/-! ### Openings of one tree -/
+
+namespace Verifier
+
+/-- The four children whose hash is node `v` of a path, from the leaf up. -/
+def pathNode : Digest → List Level → Nat → Fin 4 → Digest
+  | leaf, [], _ => fun _ => leaf
+  | leaf, v :: _, 0 => fun i => if i = v.child then leaf else v.digests i
+  | leaf, v :: path, n + 1 => pathNode (v.parent leaf) path n
+
+/-- Two openings can be parts of one tree. They have the same leaf if their index is the same,
+and the same four children in each node that is on both paths. -/
+def Consistent {α : Type} (o o' : Opening α) (leaf leaf' : Digest) (levels index index' : Nat) :
+    Prop :=
+  (index = index' → ∀ k < 16, o.leaf k = o'.leaf k) ∧
+  ∀ v < levels, index / 4 ^ (v + 1) = index' / 4 ^ (v + 1) →
+    pathNode leaf o.path v = pathNode leaf' o'.path v
+
+/-- The two leaves are a collision of the leaf hash, or the nodes at one level of both paths are
+one of the node hash. This names the two inputs. That some collision exists says nothing,
+because both functions have shorter outputs than inputs. -/
+def Collide {α : Type} (hash : (Fin 16 → α) → Digest) (o o' : Opening α) (levels : Nat) : Prop :=
+  IsCollision hash (fun k => o.leaf k, fun k => o'.leaf k) ∨
+  ∃ v < levels, IsCollision quaternaryNode
+    (pathNode (hash fun k => o.leaf k) o.path v, pathNode (hash fun k => o'.leaf k) o'.path v)
+
+/-- `quaternary::leaf` of sixteen extension elements, as a function of these only. -/
+def extensionLeaf (cells : Fin 16 → Ef) : Digest :=
+  quaternaryLeaf (fun k => cells (Fin.ofNat 16 k)) 4
+
+theorem extension_leaf_eq (cells : Nat → Ef) :
+    quaternaryLeaf cells 4 = extensionLeaf fun k => cells k :=
+  quaternaryLeaf_congr (by decide) fun k hk => by
+    show cells k = cells (Fin.ofNat 16 k).val
+    rw [show (Fin.ofNat 16 k).val = k from Nat.mod_eq_of_lt hk]
+
+private theorem children_eq {hash : (Fin 4 → Digest) → Digest} {x y : Fin 4 → Digest}
+    (e : hash x = hash y) : x = y ∨ IsCollision hash (x, y) := by
+  by_cases same : x = y
+  · exact .inl same
+  · exact .inr ⟨same, e⟩
+
+private theorem same_leaf : ∀ {p q : List Level} {d e : Digest}, p.length = q.length →
+    pathIndex p = pathIndex q → merkleRoot d p = merkleRoot e q →
+    d = e ∨ ∃ v < p.length, IsCollision quaternaryNode (pathNode d p v, pathNode e q v)
+  | [], [], _, _, _, _, root => .inl root
+  | v :: p, w :: q, d, e, length, index, root => by
+    simp only [pathIndex] at index
+    have child : v.child = w.child := Fin.ext (by omega)
+    rcases same_leaf (Nat.succ.inj length) (by omega) root with parents | ⟨n, lt, hit⟩
+    · rcases children_eq (x := pathNode d (v :: p) 0) (y := pathNode e (w :: q) 0) parents with
+        same | hit
+      · have := congrFun same v.child
+        simp only [pathNode, child, ite_true] at this
+        exact .inl this
+      · exact .inr ⟨0, Nat.succ_pos _, hit⟩
+    · exact .inr ⟨n + 1, Nat.succ_lt_succ lt, hit⟩
+
+private theorem same_node : ∀ {p q : List Level} {d e : Digest} (v : Nat), p.length = q.length →
+    v < p.length → pathIndex p / 4 ^ (v + 1) = pathIndex q / 4 ^ (v + 1) →
+    merkleRoot d p = merkleRoot e q → pathNode d p v = pathNode e q v ∨
+      ∃ n < p.length, IsCollision quaternaryNode (pathNode d p n, pathNode e q n)
+  | v :: p, w :: q, d, e, 0, length, _, index, root => by
+    simp only [pathIndex] at index
+    rcases same_leaf (Nat.succ.inj length) (by omega) root with parents | ⟨n, lt, hit⟩
+    · exact (children_eq (x := pathNode d (v :: p) 0) (y := pathNode e (w :: q) 0)
+        parents).imp_right fun hit => ⟨0, Nat.succ_pos _, hit⟩
+    · exact .inr ⟨n + 1, Nat.succ_lt_succ lt, hit⟩
+  | v :: p, w :: q, _, _, n + 1, length, lt, index, root => by
+    have up (u : Level) (path : List Level) :
+        pathIndex (u :: path) / 4 ^ (n + 1 + 1) = pathIndex path / 4 ^ (n + 1) := by
+      rw [Nat.pow_succ 4 (n + 1), Nat.mul_comm, ← Nat.div_div_eq_div_mul, pathIndex]
+      exact congrArg (· / 4 ^ (n + 1)) (by omega)
+    rw [up, up] at index
+    exact (same_node n (Nat.succ.inj length) (Nat.lt_of_succ_lt_succ lt) index root).imp_right
+      fun ⟨k, lt, hit⟩ => ⟨k + 1, Nat.succ_lt_succ lt, hit⟩
+
+/-- Two openings of one root agree wherever their paths meet, or they give a collision of the
+leaf hash or of the node hash. -/
+theorem openings_consistent_or_collide {α : Type} {hash : (Fin 16 → α) → Digest}
+    {o o' : Opening α} {root : Ef × Ef} {levels index index' : Nat}
+    (h : Authentic o (hash fun k => o.leaf k) root levels index)
+    (h' : Authentic o' (hash fun k => o'.leaf k) root levels index') :
+    Consistent o o' (hash fun k => o.leaf k) (hash fun k => o'.leaf k) levels index index' ∨
+      Collide hash o o' levels := by
+  by_cases collide : Collide hash o o' levels
+  · exact .inr collide
+  obtain ⟨length, rfl, root⟩ := h
+  obtain ⟨length', rfl, root'⟩ := h'
+  have lengths := length.trans length'.symm
+  have roots := root.trans root'.symm
+  have none {n : Nat} (lt : n < o.path.length) : ¬IsCollision quaternaryNode _ := fun hit =>
+    collide (.inr ⟨n, length ▸ lt, hit⟩)
+  refine .inl ⟨fun index k hk => ?_, fun v hv index => ?_⟩
+  · rcases same_leaf lengths index roots with leaf | ⟨_, lt, hit⟩
+    · by_cases cells : (fun k : Fin 16 => o.leaf k) = fun k : Fin 16 => o'.leaf k
+      · exact congrFun cells ⟨k, hk⟩
+      · exact absurd (.inl ⟨cells, leaf⟩) collide
+    · exact absurd hit (none lt)
+  · rcases same_node v lengths (length ▸ hv) index roots with node | ⟨_, lt, hit⟩
+    · exact node
+    · exact absurd hit (none lt)
+
+end Verifier
+
+open Verifier in
+/-- The openings of a proof that passes the checks. In each of its trees any two of them agree
+wherever their paths meet, or they give a collision. -/
+theorem Verifier.Checks.openings_consistent {strict : Bool} {l : Layout} {restarts : List Nat}
+    {s : WhirSchedule} {description program : Digest} {words : Nat → Fp} {π : VerifierProof}
+    {run : Run} (h : Checks strict l restarts s description program words π run) :
+    (∀ j < s.queryCount 0, ∀ j' < s.queryCount 0, ∀ opening ∈ [π.auxOpening, π.mainOpening],
+      Consistent (opening j) (opening j') (quaternaryLeaf16 fun k => (opening j).leaf k)
+        (quaternaryLeaf16 fun k => (opening j').leaf k) (s.levels 0) (queryIndex s run 0 j)
+        (queryIndex s run 0 j') ∨ Collide quaternaryLeaf16 (opening j) (opening j') (s.levels 0)) ∧
+    ∀ i < s.rounds, 0 < i → ∀ j < s.queryCount i, ∀ j' < s.queryCount i,
+      Consistent (π.opening i j) (π.opening i j') (extensionLeaf fun k => (π.opening i j).leaf k)
+        (extensionLeaf fun k => (π.opening i j').leaf k) (s.levels i) (queryIndex s run i j)
+        (queryIndex s run i j') ∨
+      Collide extensionLeaf (π.opening i j) (π.opening i j') (s.levels i) := by
+  refine ⟨fun j hj j' hj' opening mem => ?_, fun i hi pos j hj j' hj' => ?_⟩
+  · have ⟨aux, main, _⟩ := h.tables j hj
+    have ⟨aux', main', _⟩ := h.tables j' hj'
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+    rcases mem with rfl | rfl
+    · exact openings_consistent_or_collide aux aux'
+    · exact openings_consistent_or_collide main main'
+  · have first := (h.rounds i hi pos j hj).1
+    have second := (h.rounds i hi pos j' hj').1
+    rw [extension_leaf_eq] at first second
+    exact openings_consistent_or_collide first second
+
 open Verifier WhirSchedule in
-/-- What `Checks false` lacks. The points out of the domain are neither in the subgroup of
-the folded polynomial nor in the evaluation domain, and the cells that Rust decodes as base
+/-- What `Checks false` lacks. The points out of the domain are neither in the folded-polynomial
+subgroup nor in the shifted evaluation coset, and the cells that Rust decodes as base
 elements are such. The recursive verifier does not enforce either. An honest prover meets
 both, up to the small probability that a point is refused. -/
 structure Verifier.Regular (s : WhirSchedule) (π : VerifierProof) (run : Run) : Prop where
@@ -894,10 +1041,17 @@ structure Verifier.Regular (s : WhirSchedule) (π : VerifierProof) (run : Run) :
   ood : ∀ i, i + 1 < s.rounds →
     outside true (s.logDegree - FOLD_LOG * (i + 1)) (s.domain (i + 1)) (run.ood i)
 
-/-- `verify` of `core/rvm/src/proof.rs` accepts the proof for this statement. -/
-def Verifier.Accepts (l : Layout) (s : WhirSchedule) (description program : Digest)
-    (words : Nat → Fp) (π : VerifierProof) : Prop :=
-  ∃ run, Checks true l s description program words π run
+/-- The checks of `verify` in `core/rvm/src/proof.rs` hold for this statement and some run of
+the transcript. This is acceptance in the model with expanded paths, one for each query. The
+native Rust verifier accepts a `Regular` proof, unless two of its openings yield a collision
+of the Merkle leaf or node hash (`Verifier.Checks.openings_consistent`).
+
+The definition is more general than Rust. It takes any `WellFormed` schedule, any
+`description` and any nine field elements as public words. Rust has a fixed list of schedules,
+derives the description from the `Key` and takes a typed `ZkVmId`. -/
+def Verifier.Accepts (l : Layout) (restarts : List Nat) (s : WhirSchedule)
+    (description program : Digest) (words : Nat → Fp) (π : VerifierProof) : Prop :=
+  ∃ run, Checks true l restarts s description program words π run
 
 /-! ## The recursive verifier -/
 
@@ -980,15 +1134,19 @@ def steps (l : Layout) (s : WhirSchedule) (description : Digest) (program words 
 /-- The rows of `verify` and `whir` in `core/rvm/src/recursion.rs`, for the values `π` and `run`
 of its cells. `statement` has the cells of the program digest and of the public words, which
 the caller constrains. This does not say that the challenges are those of a sponge. -/
-structure Rows (l : Layout) (s : WhirSchedule) (description : Digest) (a : Assignment)
-    (c : VerifierCells) (program words : Nat → Ef) (π : VerifierProof) (run : Run) : Prop where
-  fits : Fits l s
+structure Rows (l : Layout) (restarts : List Nat) (s : WhirSchedule) (description : Digest)
+    (a : Assignment) (c : VerifierCells) (program words : Nat → Ef) (π : VerifierProof)
+    (run : Run) : Prop where
+  fits : Fits l restarts s
   tape : (c.tape a).Holds 0 4 (steps l s description program words π run)
   coins : ∀ i < s.logDegree + 7, a (c.coins + i) = if i < s.logDegree then run.coin i else 0
-  /-- `Circuit::inverse` multiplies each denominator with a witness to one. -/
+  /-- `Circuit::inverse` multiplies each denominator with a witness to one. The constraint of the
+  opened row is `rowValue`, the same function as in `Checks`. In Rust, too, both verifiers call
+  the same generic `selectors_at_point` and `evaluate`, one on values and one on cells. So the
+  two agree here by definition and not by a theorem. -/
   zerocheck : ∃ inverse : Nat → Ef,
     (∀ i < 9, (Bus.publicTerm words i).den run.beta run.gamma * inverse i = 1) ∧
-    rowValue l program π run (sumTo inverse 9) =
+    rowValue l restarts program π run (sumTo inverse 9) =
       RecursiveVerifier.zerocheck run.rho run.point π.zerocheck l.rowLog
   work : ∀ i < s.rounds, Digits.Work (run.work i) (s.work i / 2)
   tables : ∀ j < s.queryCount 0, let f := c.tables j
@@ -1017,9 +1175,10 @@ structure Rows (l : Layout) (s : WhirSchedule) (description : Digest) (a : Assig
     lastClaim s π run (auxValue π.aux run.eta) (RecursiveVerifier.horner run.eta MAIN_OPENINGS π.main)
 
 /-- The recursive verifier in a machine whose transcript is a sponge. -/
-structure Satisfies (l : Layout) (s : WhirSchedule) (description : Digest) (a : Assignment)
-    (c : VerifierCells) (program words : Nat → Ef) (π : VerifierProof) (run : Run) : Prop where
-  rows : Rows l s description a c program words π run
+structure Satisfies (l : Layout) (restarts : List Nat) (s : WhirSchedule) (description : Digest)
+    (a : Assignment) (c : VerifierCells) (program words : Nat → Ef) (π : VerifierProof)
+    (run : Run) : Prop where
+  rows : Rows l restarts s description a c program words π run
   sponge : (c.tape a).Filled (Tape.blocksAfter 0 4 (steps l s description program words π run))
 
 end RecursiveVerifier
@@ -1215,10 +1374,12 @@ private theorem readFold_congr (v : Nat → Ef) (x : Ef) {c d : Nat → Ef} (sam
   simp only [readFold, same 0 (by decide), same 1 (by decide), same 2 (by decide),
     same 3 (by decide)]
 
-variable {l : Layout} {s : WhirSchedule} {description : Digest} {a : Assignment} {c : VerifierCells}
+variable {l : Layout} {restarts : List Nat} {s : WhirSchedule} {description : Digest}
+  {a : Assignment} {c : VerifierCells}
   {program words : Nat → Ef} {π : VerifierProof} {run : Run}
 
-private theorem table_query (h : RecursiveVerifier.Rows l s description a c program words π run)
+private theorem table_query
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run)
     {j : Nat} (hj : j < s.queryCount 0) :
     Authentic (π.auxOpening j) (quaternaryLeaf16 fun k => (π.auxOpening j).leaf k) π.auxRoot
       (s.levels 0) (queryIndex s run 0 j) ∧
@@ -1245,7 +1406,8 @@ private theorem table_query (h : RecursiveVerifier.Rows l s description a c prog
     rw [Nat.mul_zero, Nat.zero_add]), value.2, (query_cells wf pos cells).1⟩
   exact opens.chain₁
 
-private theorem round_query (h : RecursiveVerifier.Rows l s description a c program words π run)
+private theorem round_query
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run)
     {i j : Nat} (hi : i < s.rounds) (after : 0 < i) (hj : j < s.queryCount i) :
     Authentic (π.opening i j) (quaternaryLeaf (π.opening i j).leaf 4) (π.root i)
       (s.levels i) (queryIndex s run i j) ∧
@@ -1264,7 +1426,8 @@ private theorem round_query (h : RecursiveVerifier.Rows l s description a c prog
   exact ⟨path, value.1, value.2, (query_cells wf hi cells).1⟩
 
 /-- The point that an equality chain starts from is that of its claim. -/
-private theorem claim_cell (h : RecursiveVerifier.Rows l s description a c program words π run)
+private theorem claim_cell
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run)
     {i t : Nat} (hi : i < s.rounds) (ht : t < s.claims i) :
     entry s i run.ood (fun i j => a ((if i = 0 then (c.tables j).value
       else (c.rounds i j).value) + 1)) t = claimPoint s run i t := by
@@ -1287,7 +1450,8 @@ private theorem claim_cell (h : RecursiveVerifier.Rows l s description a c progr
     rw [ite_eq_right last] at ht
     exact cell _ ht
 
-private theorem last_equation (h : RecursiveVerifier.Rows l s description a c program words π run) :
+private theorem last_equation
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run) :
     Verifier.terminal l s π run =
       Verifier.lastClaim s π run (Verifier.auxValue π.aux run.eta)
         (batch run.eta MAIN_OPENINGS π.main) := by
@@ -1305,7 +1469,8 @@ private theorem last_equation (h : RecursiveVerifier.Rows l s description a c pr
   · refine congrArg _ (equalityProduct_congr _ fun b hb => ?_)
     rw [Nat.add_assoc, h.coins _ (by omega), ite_eq_left (by omega)]
 
-private theorem work_bits (h : RecursiveVerifier.Rows l s description a c program words π run)
+private theorem work_bits
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run)
     {i : Nat} (hi : i < s.rounds) : (run.work i).c0.val % 2 ^ s.work i = 0 := by
   have ⟨_, even, low, high⟩ := h.fits.schedule.2.2.2.2.2.2.2 i hi
   have := ((Digits.work_iff (by unfold Digits.MIN; omega)
@@ -1319,7 +1484,7 @@ leaves at this index and fold them. A row of a later round has four permutations
 leaf, because the generator fixes the number of its levels. The equality rows give the
 weights of the claims, and the last equation is the one of `terminal`. -/
 theorem whir_matches_native
-    (h : RecursiveVerifier.Rows l s description a c program words π run) :
+    (h : RecursiveVerifier.Rows l restarts s description a c program words π run) :
     (∀ i < s.rounds, (run.work i).c0.val % 2 ^ s.work i = 0) ∧
     (∀ i < s.rounds, ∀ j < s.queryCount i, (run.query i j).c0 ≠ -1) ∧
     (∀ j < s.queryCount 0,
@@ -1471,14 +1636,14 @@ theorem script_blocks {strict strict' : Bool} (l : Layout) (s : WhirSchedule) {h
 
 /-- The statement and the zerocheck: with witnesses for the inverses of the denominators, the
 recursive equation is the native one, and no public word is at a pole. -/
-theorem zerocheck_equation_iff (l : Layout) (program words : Nat → Ef) (π : VerifierProof)
-    (run : Run) :
+theorem zerocheck_equation_iff (l : Layout) (restarts : List Nat) (program words : Nat → Ef)
+    (π : VerifierProof) (run : Run) :
     (∃ inverse : Nat → Ef,
       (∀ i < 9, (Bus.publicTerm words i).den run.beta run.gamma * inverse i = 1) ∧
-      rowValue l program π run (sumTo inverse 9) =
+      rowValue l restarts program π run (sumTo inverse 9) =
         RecursiveVerifier.zerocheck run.rho run.point π.zerocheck l.rowLog) ↔
     (∀ i < 9, (Bus.publicTerm words i).den run.beta run.gamma ≠ 0) ∧
-      rowValue l program π run (Bus.publicSum run.beta run.gamma words) =
+      rowValue l restarts program π run (Bus.publicSum run.beta run.gamma words) =
         Verifier.zerocheck run.rho run.point π.zerocheck l.rowLog := by
   rw [zerocheck_matches_native]
   constructor
@@ -1492,12 +1657,12 @@ theorem zerocheck_equation_iff (l : Layout) (program words : Nat → Ef) (π : V
     grobner
   · exact fun ⟨ne, equation⟩ => ⟨_, fun i hi => Ef.mul_inv_cancel (ne i hi), equation⟩
 
-/-- `Checks` without the two checks that only Rust makes, together with these two, are the
-checks of Rust. -/
-theorem Verifier.Checks.accepts {l : Layout} {s : WhirSchedule} {description program : Digest}
-    {words : Nat → Fp} {π : VerifierProof} {run : Run}
-    (h : Checks false l s description program words π run) (regular : Regular s π run) :
-    Accepts l s description program words π :=
+/-- `Checks` without the two checks that only the native verifier makes, together with these
+two, are all checks of the model. -/
+theorem Verifier.Checks.accepts {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+    {description program : Digest} {words : Nat → Fp} {π : VerifierProof} {run : Run}
+    (h : Checks false l restarts s description program words π run) (regular : Regular s π run) :
+    Accepts l restarts s description program words π :=
   ⟨run, { h with
     transcript := (script_sharper regular.ood).runs h.transcript
     canonical := fun _ => regular.canonical }⟩
@@ -1505,14 +1670,17 @@ theorem Verifier.Checks.accepts {l : Layout} {s : WhirSchedule} {description pro
 /-- The recursive verifier makes the checks of the native verifier for the statement in its
 cells, except for two. It takes the first point out of the domain, whatever it is, and it
 does not constrain all cells that Rust decodes as base elements. A proof that also passes
-these two is one that the native verifier accepts. -/
-theorem recursive_verifier_sound {l : Layout} {s : WhirSchedule} {description program : Digest}
-    {words : Nat → Fp} {a : Assignment} {c : VerifierCells} {π : VerifierProof} {run : Run}
-    (h : RecursiveVerifier.Satisfies l s description a c (fun i => Ef.ofBase (program.lane i))
-      (fun i => Ef.ofBase (words i)) π run) :
-    Checks false l s description program words π run ∧
-      (Regular s π run → Accepts l s description program words π) := by
-  suffices checks : Checks false l s description program words π run from
+these two satisfies `Accepts`, the model with expanded paths. The native Rust verifier accepts
+a `Regular` proof, unless two of its openings yield a collision of the Merkle leaf or node
+hash. -/
+theorem recursive_verifier_sound {l : Layout} {restarts : List Nat} {s : WhirSchedule}
+    {description program : Digest} {words : Nat → Fp} {a : Assignment} {c : VerifierCells}
+    {π : VerifierProof} {run : Run}
+    (h : RecursiveVerifier.Satisfies l restarts s description a c
+      (fun i => Ef.ofBase (program.lane i)) (fun i => Ef.ofBase (words i)) π run) :
+    Checks false l restarts s description program words π run ∧
+      (Regular s π run → Accepts l restarts s description program words π) := by
+  suffices checks : Checks false l restarts s description program words π run from
     ⟨checks, checks.accepts⟩
   have ⟨rows, sponge⟩ := h
   have ⟨work, lanes, tables, rounds, terminal⟩ := whir_matches_native rows

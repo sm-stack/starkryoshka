@@ -194,6 +194,7 @@ import Rvm.Verifier
 #print axioms Rvm.compiled_transcript_agrees
 #print axioms Rvm.compiled_zerocheck_agrees
 #print axioms Rvm.compiled_query_agrees
+#print axioms Rvm.compiled_sample_regular
 #print axioms Rvm.compiled_terminal_agrees
 
 #print axioms Rvm.Q.le_iff
@@ -411,6 +412,9 @@ import Rvm.Verifier
 #print axioms Rvm.equality_chain_sound
 #print axioms Rvm.whir_claims_match_native
 #print axioms Rvm.whir_matches_native
+#print axioms Rvm.Verifier.extension_leaf_eq
+#print axioms Rvm.Verifier.openings_consistent_or_collide
+#print axioms Rvm.Verifier.Checks.openings_consistent
 #print axioms Rvm.script_blocks
 #print axioms Rvm.zerocheck_equation_iff
 #print axioms Rvm.Verifier.Checks.accepts
@@ -419,6 +423,7 @@ import Rvm.Verifier
 #print axioms Rvm.outer_statement_is_leaf
 #print axioms Rvm.Trace.Accepted.recursive_verifier
 #print axioms Rvm.child_key_fits
+#print axioms Rvm.aggregate_keys_fit
 #print axioms Rvm.child_schedule_rounds
 #print axioms Rvm.child_ports_are_transcript_cells
 #print axioms Rvm.accepted_aggregate2_verifies_children

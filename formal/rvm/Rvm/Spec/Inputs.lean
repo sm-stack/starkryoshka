@@ -70,16 +70,37 @@ No claim covers the following. Each is an assumption of the security argument.
   chunks are not exported, apart from the rows in `chains`. The same holds for the program
   of a shrink proof and `ShrinkWrapper`.
 - **Two checks of the native verifier.** A recursive verifier takes the first point out of
-  the domain, where the native one draws again until the point is outside of two subgroups.
-  It also does not constrain some transcript cells to base elements, which the native one
-  decodes as such: the last lane of each root, the first values of the tables and the
-  nonces. `Verifier.Checks false` is what it does enforce, and `Verifier.Regular` is the
-  rest. The soundness of the opening has to be argued for `Checks false`.
+  the domain, where the native one draws again until the point is outside of the
+  folded-polynomial subgroup and the shifted evaluation coset. It also does not constrain
+  some transcript cells to base elements, which the native one decodes as such: the last
+  lane of each root, the first values of the tables and the nonces. `Verifier.Checks false`
+  is what it does enforce, and `Verifier.Regular` is the rest. The soundness of the opening
+  has to be argued for `Checks false`.
 - **Model of the native verifier.** `Verifier.Accepts` restates `verify` of `proof.rs` and
-  the direct opening of `core/whir` on a decoded proof. It has one whole path for each
-  query, where Rust sends each node once, and no limit of `2^32` on repeated draws. The
-  encoding of a proof as bytes is not modelled. `rust_lean_verifier_matches` compares it with one proof
-  of a small machine that Rust accepts, in part: see there.
+  the direct opening of `core/whir` on a decoded proof. The encoding of a proof as bytes and
+  the limit of `2^32` on repeated draws are not modelled.
+  - *Expanded paths.* Every query has its own leaf and its own whole path. Rust removes
+    duplicate indices (`Queries::sample`) and hashes one shared tree
+    (`quaternary::Tree::authenticate`). The native Rust verifier accepts a `Regular` proof,
+    unless two of its openings yield a collision of the Merkle leaf or node hash.
+    `openings_form_one_tree_or_collide` proves that without such a collision all openings of
+    a tree agree wherever their paths meet. That Rust then accepts is read off its code.
+  - *Free parameters.* The model takes any `WellFormed` schedule, any restarts that fit the
+    layout, any digest as `description` and any field elements as public words. Rust derives
+    the schedule and the description from a `Key`, and computes the nine words from
+    `PublicInputs` with a typed `ZkVmId`. The layout and the schedule of the children are those of
+    `Child::key`, which the Rust test exports.
+- **Comparison of the native verifier.** `rust_lean_verifier_matches` evaluates parts of the
+  model on parts of one proof of a small machine that Rust accepts.
+  - `sampleProof` is a partial projection of that proof, with the leaves of two queries and
+    one path. It is no witness of `Verifier.Accepts`. As for `Trace.Accepted`, no claim says
+    that a proof with `Verifier.Accepts` exists.
+  - The order of messages and challenges comes from the Rust test, which writes it once more
+    and compares it with the tapes of the recursive verifier and with a native transcript.
+    The native verifier is not instrumented. It takes part because it accepts the same proof.
+  - The value of `aux_value` is read from the tape of the recursive verifier, because the
+    native function is private. The native `verify` calls it when it accepts the proof, so
+    it is compared only indirectly.
 - **What a valid proof means.** No claim derives a trace of the child from
   `Verifier.Accepts` or from `Checks false`. That is the soundness of the zerocheck and of
   WHIR, whose error `soundcalc` computes.
@@ -130,6 +151,8 @@ program. -/
 abbrev childLayout : Layout := Compiled.Verifier.Child.layout
 /-- The schedule of `Policy::AGG_SHRINK_N20`. -/
 abbrev childSchedule : WhirSchedule := Compiled.Verifier.Child.schedule
+/-- The schedule of `Policy::AGG_BRIDGE_N22`, for the proofs of both aggregates themselves. -/
+abbrev aggregateSchedule : WhirSchedule := Compiled.Verifier.Bridge.schedule
 
 /-! ## Budget, from `soundcalc`
 
@@ -217,9 +240,9 @@ def driftConstraint (l : Layout) (restarts : List Nat) (lookups : Nat → Ef) : 
 
 /-! ## The sample of `Compiled/Verifier`
 
-A proof of a small machine that the native `verify` accepts. The Rust test reads all messages
-and challenges from the tapes of the recursive verifier of this proof, and checks that the
-transcript of the native verifier gives the same challenges. -/
+A part of a proof of a small machine that the native `verify` accepts. The Rust test reads all
+messages and challenges from the tapes of the recursive verifier of this proof, in an order
+that it writes itself, and checks that a native transcript gives the same challenges. -/
 
 section
 open Compiled.Verifier.Sample
@@ -232,8 +255,9 @@ def sampleWords (i : Nat) : Fp := Fp.ofNat (words.getD i 0)
 def samplePath : List Level := (List.range positions.length).map fun v =>
   ⟨Fin.ofNat 4 (positions.getD v 0), fun i => driftDigest (nodes.drop (16 * v + 4 * i))⟩
 
-/-- The proof, with the leaves of the first query of each round in place of all others. Only
-the leaf of round one has its path. -/
+/-- A partial projection of the proof. The leaves of the first query of each round stand in
+place of all others, and only the leaf of round one has its path. So `Verifier.Accepts` does
+not hold for it. -/
 def sampleProof : VerifierProof where
   mainRoot := (elements mainCommit 0, elements mainCommit 1)
   mainFirst := elements mainCommit 2

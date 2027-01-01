@@ -1042,7 +1042,12 @@ fn verifier_key(out: &mut String, key: &Key) {
 }
 
 /// Both tapes of a recursive verifier, read in the order of its transcript, next
-/// to the transcript of the native verifier.
+/// to a native transcript.
+///
+/// This is no trace of the native verifier. The callers below write the order of
+/// all messages and challenges once more, after `verify` in `proof.rs` and
+/// `replay` in `core/whir`, which are not instrumented. That the native verifier
+/// has the same order is tested only through its acceptance of the same proof.
 struct Script<'a> {
     circuit: &'a Circuit,
     native: StageATranscript,
@@ -1087,10 +1092,10 @@ impl Script<'_> {
     }
 }
 
-/// A proof that [`verify`] accepts, with all messages and challenges in the order
-/// of the script of `Rvm/Verifier.lean`, one opened leaf of each round, and one
-/// path. The recursive verifier reads the proof, and the transcript of the
-/// native one gives the same challenges.
+/// A proof that [`verify`] accepts (`prove_child` asserts it), with all
+/// messages and challenges in the order of the script of `Rvm/Verifier.lean`,
+/// one opened leaf of each round, and one path. The recursive verifier reads
+/// the proof, and a native transcript gives the same challenges.
 fn verifier_sample(out: &mut String) {
     let Proof { key, public, bytes } = prove_child(5, public(ZkVmId::Zisk, 1));
     let p = ok(key.policy.schedule());
@@ -1144,7 +1149,10 @@ fn verifier_sample(out: &mut String) {
     let capacity = t.native.state();
     numbers(out, "capacity", capacity.map(Fp::as_u64));
     t.native = StageATranscript::new(capacity);
-    // `verify` gives the values of `aux_value` and `horner` to WHIR.
+    // `verify` gives the values of `aux_value` and `horner` to WHIR. The native
+    // `aux_value` is private to `proof.rs`, so this is the value of the recursive
+    // one on its tape. `verify` calls the native one and accepts the proof, which
+    // compares the two only indirectly. The value of `main` is compared here.
     element(out, "auxValue", t.message(1)[0]);
     let value = t.message(1)[0];
     assert_eq!(value, native::value(&main, eta));
@@ -1305,7 +1313,13 @@ fn verifier() -> String {
          /-! `Child::key` without its program. -/\nnamespace Child\n",
     );
     verifier_key(&mut out, &Child::key([Fp::ZERO; 4]));
-    out += "end Child\n\n/-! A proof of a small machine. -/\nnamespace Sample\n";
+    // The schedule of a proof of either aggregate. `Machines` has the layouts.
+    let policy = Aggregate::KEY.policy;
+    assert_eq!(policy, Aggregate4::KEY.policy);
+    out += "end Child\n\n\
+        /-! `Aggregate::KEY.policy`, which is that of `Aggregate4::KEY`. -/\nnamespace Bridge\n";
+    schedule(&mut out, &ok(policy.schedule()));
+    out += "end Bridge\n\n/-! A proof of a small machine. -/\nnamespace Sample\n";
     verifier_sample(&mut out);
     out += "end Sample\n\nend Rvm.Compiled.Verifier\n";
     out
