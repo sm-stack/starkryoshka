@@ -8,6 +8,10 @@ import GkrKeccak.PiopSoundness
 import GkrKeccak.RingSwitch
 import GkrKeccak.PairedOpening
 import GkrKeccak.Sphincs
+import GkrKeccak.ProtocolField
+import GkrKeccak.Spec
+import GkrKeccak.SecurityClaims
+import GkrKeccak.SecurityClaimsConstructive
 
 #print axioms GkrKeccak.checked_add64_sound
 #print axioms GkrKeccak.checked_add64_complete
@@ -212,3 +216,60 @@ import GkrKeccak.Sphincs
 #print axioms GkrKeccak.Sphincs.encoding_unique
 #print axioms GkrKeccak.Sphincs.sphincs_verify_extract
 #print axioms GkrKeccak.Sphincs.sphincs_verify_sound
+
+#print axioms GkrKeccak.ProtocolField.Poly2.zero_add
+#print axioms GkrKeccak.ProtocolField.Poly2.add_comm
+#print axioms GkrKeccak.ProtocolField.Poly2.add_assoc
+#print axioms GkrKeccak.ProtocolField.Poly2.add_self
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_add
+#print axioms GkrKeccak.ProtocolField.Poly2.add_mul
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_zero
+#print axioms GkrKeccak.ProtocolField.Poly2.zero_mul
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_one
+#print axioms GkrKeccak.ProtocolField.Poly2.one_mul
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_assoc
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_comm
+#print axioms GkrKeccak.ProtocolField.Poly2.deg_mul
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_ne_zero
+#print axioms GkrKeccak.ProtocolField.Poly2.mul_eq_zero_iff
+#print axioms GkrKeccak.ProtocolField.Poly2.euclidean_division
+#print axioms GkrKeccak.ProtocolField.Poly2.polyExtGcd_spec
+#print axioms GkrKeccak.ProtocolField.QuotField.cls_eq_iff
+#print axioms GkrKeccak.ProtocolField.QuotField.cls_rem
+#print axioms GkrKeccak.ProtocolField.QuotField.cls_add
+#print axioms GkrKeccak.ProtocolField.QuotField.cls_mul
+#print axioms GkrKeccak.ProtocolField.frob_eq_pow
+#print axioms GkrKeccak.ProtocolField.QuotField.frob_deg
+#print axioms GkrKeccak.ProtocolField.frob_mul_index
+#print axioms GkrKeccak.ProtocolField.frob_gcd
+#print axioms GkrKeccak.ProtocolField.rabin_64
+#print axioms GkrKeccak.ProtocolField.P64_irreducible
+#print axioms GkrKeccak.ProtocolField.K64.word_injective
+#print axioms GkrKeccak.ProtocolField.K64.frob_64
+#print axioms GkrKeccak.ProtocolField.K64.space_card
+#print axioms GkrKeccak.ProtocolField.cubic_no_root_in_K64
+#print axioms GkrKeccak.ProtocolField.Cubic.mul_adj
+#print axioms GkrKeccak.ProtocolField.Cubic.norm_eq_zero_iff
+#print axioms GkrKeccak.ProtocolField.K64.mul_matches_rust
+#print axioms GkrKeccak.ProtocolField.reduce_matches_rust
+#print axioms GkrKeccak.ProtocolField.K64.square_matches_rust
+#print axioms GkrKeccak.ProtocolField.E192.extension
+#print axioms GkrKeccak.ProtocolField.E192.basis
+#print axioms GkrKeccak.ProtocolField.E192.mul_matches_rust
+#print axioms GkrKeccak.ProtocolField.E192.rust_vectors
+#print axioms GkrKeccak.ProtocolField.E192.frob_64
+#print axioms GkrKeccak.ProtocolField.E192.frob_192
+#print axioms GkrKeccak.ProtocolField.E192.inv_matches_rust
+#print axioms GkrKeccak.ProtocolField.E192.gen_orbit_valid
+#print axioms GkrKeccak.ProtocolField.E192.space_card
+#print axioms GkrKeccak.ProtocolField.ring_switch_sound_E192
+#print axioms GkrKeccak.ProtocolField.paired_eval_sound_E192
+#print axioms GkrKeccak.ProtocolField.paired_opening_error_E192
+#print axioms GkrKeccak.ProtocolField.root_events_l1_bound_E192
+#print axioms GkrKeccak.ProtocolField.hvzk_counts_E192
+#print axioms GkrKeccak.ProtocolField.protocol_field_nonvacuous
+
+-- The claims of `GkrKeccak.Spec`
+#print axioms GkrKeccak.phase1_claims
+#print axioms GkrKeccak.phase2_claims
+#print axioms GkrKeccak.phase3_claims

@@ -1,5 +1,15 @@
 # GKR-Keccak proofs
 
+To review what is proved, read [`GkrKeccak/Spec.lean`](GkrKeccak/Spec.lean). It states every claim
+with all of its hypotheses, lists what no claim covers, and has no proofs.
+
+| File | Content |
+|---|---|
+| [`GkrKeccak/Spec.lean`](GkrKeccak/Spec.lean) | `Phase1Claims`, `Phase2Claims` and `Phase3Claims` |
+| [`GkrKeccak/SecurityClaims.lean`](GkrKeccak/SecurityClaims.lean) | `phase1_claims`, with `bv_decide` certificates |
+| [`GkrKeccak/SecurityClaimsConstructive.lean`](GkrKeccak/SecurityClaimsConstructive.lean) | `phase2_claims` and `phase3_claims`, without `Classical.choice` |
+| [`GkrKeccak/ProtocolField.lean`](GkrKeccak/ProtocolField.lean) | The fields `GF(2^64)` and `GF(2^192)` of the protocol |
+
 This package uses Lean 4.36.0 and Std with no Lake dependencies. Run
 `lake build` and `lake env lean Audit.lean` here. The root prints the
 axioms of each exported theorem. The standalone audit reads the elaborated
@@ -9,11 +19,13 @@ constants, including private helpers and generated lemmas. `sorryAx` and
 custom axioms are rejected everywhere. Phases 2 and 3 allow only `propext`
 and `Quot.sound`. Phase 1 also allows `Classical.choice`, except in the
 constructive `Collision` and `Frontier` modules, and only the gadget and
-entry proofs (`GadgetProofs`, `Layout`) may use Lean 4.36's
+entry proofs (`GadgetProofs`, `Layout`) and `SecurityClaims`, which
+collects them in `phase1_claims`, may use Lean 4.36's
 native LRAT checks `_native.bv_decide.ax_…`. The audit checks their name
 and type (`verifyBVExpr expression certificate = true`), and that the
 named theorem depends on the check. These Phase 1 checks trust Lean's
-native evaluator. The `.lean` files under `GkrKeccak/` must be exactly the
+native evaluator. `Spec` follows the rules of Phase 3 and must not contain a
+proof: no theorem, no `example` and no definition of a proof. The `.lean` files under `GkrKeccak/` must be exactly the
 imported library modules, so no unimported source escapes the audit.
 Every public theorem written in the sources must appear exactly once in
 the root's `#print axioms` list, read with comments removed. Outside
@@ -79,8 +91,8 @@ and for the witness-free `idealSim`.
   each decidable transcript equality.
   `GF2` and `GF8`, which is GF(2)[x] / (x³ + x + 1), are instances of the
   field class and of the basis (`char2_ext3_nonvacuous`, `GF8.extension`), so
-  these hypotheses are not contradictory. They are not the field of the
-  protocol, GF(2^192), for which no instance is proved.
+  these hypotheses are not contradictory. The fields of the protocol,
+  GF(2^64) and GF(2^192), are instances in `ProtocolField`.
 - `SumcheckZk` proves the Boolean suffix sums of the mask recurrence,
   pointwise polynomial coupling, the running claims for any round count
   and the masked chi identity. Each free coefficient is translated by
@@ -170,9 +182,9 @@ security bound.
 `PiopSoundness` also builds spaces from smaller ones (`Space.prod`,
 `Space.pi`, `Space.map`) and root events from any bijection onto a history
 and a fresh draw (`RootEvent.ofSplit`, `RootEvent.lift`). A `TwoStage`
-has two fresh draws after each history. Its first list has degree one in
-the first draw and is never zero. Its second list has degree one in the
-second draw and is nonzero wherever the first does not vanish.
+has two fresh draws after each history. Its first list has degree at most
+one in the first draw and is never zero. Its second list has degree at most
+one in the second draw and is nonzero wherever the first does not vanish.
 `TwoStage.count_le` counts at most `2 |E| - 1` bad pairs per history, and
 `TwoStage.union_bound` gives `2 / |E|` through two root events of degree
 one (`TwoStage.events`).
@@ -209,8 +221,7 @@ and `frob_ne` shows without decidable equality that it is injective.
   that the 64 conjugates of `x` are distinct and below `2^64`, and that
   `gcd(x^64 + x^4 + x^3 + x + 1, x^(2^32) + x) = 1`, computed from the
   remainder of `x^(2^32)`. These are the two conditions of Rabin's test for
-  degree 64. Rabin's theorem, which makes them a proof of irreducibility,
-  is not formalized, and no theorem here uses it. `rust_square_orbit` checks
+  degree 64, which `ProtocolField` proves. `rust_square_orbit` checks
   that `reduce ∘ spread` of `field.rs` gives the same 65 powers.
   `transfer_orbit_hom` carries the orbit of `x` into `E` along any map that
   is multiplicative and injective on the words of `K`.
@@ -230,8 +241,8 @@ and `frob_ne` shows without decidable equality that it is injective.
 against `eq(p, ·) + eta eq(q, ·)` (`pairedEval_functional`).
 
 - `paired_complete` says that honest cross values pass for all `gamma` and
-  `eta`, and `paired_diff_factor` that the check is a polynomial of degree
-  one in each of them.
+  `eta`, and `paired_diff_factor` that the check is a polynomial of
+  degree at most one in each of them.
 - Let `A(p) ≠ vA` or `B(q) ≠ vB` for the values that the two words decode
   to. For any cross values fixed before `gamma` and `eta`,
   `paired_eval_bad_count` bounds the draws that pass by `2 |E| - 1` of
@@ -245,11 +256,49 @@ against `eq(p, ·) + eta eq(q, ·)` (`pairedEval_functional`).
   same total as the pinned budgets do: two root events for the algebraic
   charge, and `2^depth` with the single opening for the opening allowance.
 
-No instance of the protocol field `GF(2^192)` is proved. The theorems take
-`x`, the finite enumeration of `E` and its decidable equality as
-hypotheses. The line exception, the reduction of a failed verification to
-these events, and the agreement of the Rust verifier and of `K ↪ E` with
-the Lean models remain outside Lean.
+`ProtocolField` constructs the fields of `adapters/leanvm-verifier/src/field.rs`
+and states the results above over them, without hypotheses on the field.
+
+- `Poly2` is a polynomial over `GF(2)`, stored as a natural number whose bit
+  `i` is the coefficient of `x^i`. The module proves the ring laws, that
+  degrees add up (`deg_mul`), division with remainder (`euclidean_division`)
+  and Bézout's identity for Euclid's algorithm (`polyExtGcd_spec`).
+- `QuotField` is the quotient by an irreducible polynomial `p`. Euclid's
+  algorithm gives the inverses. Multiplication by a nonzero `u` permutes the
+  nonzero elements, so the products of both lists agree and
+  `u^(2^(deg p)) = u` (`frob_deg`).
+- `rabin_64` is Rabin's test for any `p` of degree 64. If `p` is reducible, it
+  has an irreducible divisor `q` of degree `d ≤ 32`. In the quotient by `q`,
+  both `d` and 64 squarings fix `x`, so `gcd(d, 64)` squarings do
+  (`frob_gcd`), and then 32 squarings do. So `q` divides `x^(2^32) + x`, which
+  has no common divisor with `p`. The kernel computes the two conditions for
+  `P64 = x^64 + x^4 + x^3 + x + 1` (`P64_irreducible`).
+- `K64` is the quotient by `P64`. A root `a` of `y^3 + y + 1` in it would
+  satisfy `a^8 = a` and `a^(2^64) = a`, hence `a^2 = a`, which is false
+  (`cubic_no_root_in_K64`). `E192` is `K64[y] / (y^3 + y + 1)`. Its inverse
+  divides the product of the two conjugates by the norm, and
+  `norm_eq_zero_iff` shows that only zero has norm zero.
+- `E192.space` lists the `2^192` elements (`E192.space_card`) through the
+  bijection `E192.toFin` with the numbers below `2^192`. The list is never
+  computed.
+- `K64.mul_matches_rust`, `K64.square_matches_rust` and `reduce_matches_rust`
+  show on all words that the product of `K64` is `GF64.mul`, the reference
+  product of the Rust tests, that its square is `reduce ∘ spread`, and that
+  `reduce` is the remainder modulo `P64`. `E192.mul_matches_rust`,
+  `E192.frob_64` and `E192.inv_matches_rust` do the same for the six products
+  of `extension_product`, for `frobenius` and for the formula of `inv`. The
+  Lean functions are copies of the Rust code, written by hand.
+- `ring_switch_sound_E192`, `paired_eval_sound_E192`,
+  `paired_opening_error_E192` and `root_events_l1_bound_E192` are the results
+  above for `E192` and its generator, whose orbit is `E192.gen_orbit_valid`.
+  `hvzk_counts_E192` is the perfect simulation of Phase 2 for `K64` and
+  `E192`, counted over the list `coinSpace` of all coins.
+
+These parts remain outside Lean: the line exception, the reduction of the
+acceptance of a false claim to these events, and the agreement of the Rust
+verifier with the models. In `field.rs`, the integer multiplications that
+compute a carry-less product in `clmul`, the addition chain of `K::inv` and
+the table of `Scaled` are not modeled.
 
 `Sphincs` models the standard 160-bit hash graph with 17 FORS trees of
 height 10 and three hypertree layers of heights 5, 5 and 20. Each layer

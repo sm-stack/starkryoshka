@@ -96,32 +96,41 @@ first proofs, of the guest bytecode of leanVM, of leanPCS and of gkr-keccak.
   decoding, on the same additive domains.
 - **gkr-keccak.** Its [reduction](../core/gkr-keccak/README.md) has three algebraic steps.
   [`formal/gkr-keccak`](../formal/gkr-keccak/README.md) proves them constructively over any field
-  of characteristic two, in `RingSwitch` and `PairedOpening`:
+  of characteristic two, in `RingSwitch` and `PairedOpening`. Its file `GkrKeccak/Spec.lean` lists
+  all claims without proofs.
+
+  The module `ProtocolField` constructs the field of the protocol and states the steps over it.
+  `x^64 + x^4 + x^3 + x + 1` is irreducible over `GF(2)` (`P64_irreducible`), by Rabin's test for
+  degree 64, which is proved (`rabin_64`). So `K = GF(2)[x] / (x^64 + x^4 + x^3 + x + 1)` is a field
+  with `2^64` elements (`K64`). `y^3 + y + 1` has no root in it, and `E = K[y] / (y^3 + y + 1)` is a
+  field with `2^192` elements (`E192`, `E192.space_card`) and a basis of three limbs over `K`.
+
+  The steps are:
   - A nonzero difference of slices survives in some Frobenius row (`moore_row_survives`). The rows
-    are the Moore matrix of the basis `1, x, …, x^63` of
-    `K = GF(2)[x] / (x^64 + x^4 + x^3 + x + 1)`, a Vandermonde matrix at the 64 conjugates of `x`.
-    The Lean kernel checks that in `K` these conjugates are distinct, that `x^(2^64) = x` and that
-    `gcd(x^64 + x^4 + x^3 + x + 1, x^(2^32) + x) = 1` (`gf2_64_orbit_certified`).
+    are the Moore matrix of the basis `1, x, …, x^63` of `K`, a Vandermonde matrix at the 64
+    conjugates of `x`. In `E` these conjugates are distinct and `x^(2^64) = x`
+    (`E192.gen_orbit_valid`).
   - A ring switch is then two linear tests, one in a coin `g_b` and one in a coin `f_p`. A false
-    vector of slices passes for at most `2 / 2^192` of the coins (`ring_switch_sound`).
+    vector of slices passes for at most `2 / 2^192` of the coins (`ring_switch_sound_E192`).
   - A paired opening reads two committed words at one set of query positions. They count as one
     interleaved word, and the two authentication paths give no more credit. Two challenges
     combine the two claims. For any cross values fixed before them, a false claim passes the
     batch for at most `1 / 2^192` in `gamma` and `1 / 2^192` in `eta`
-    (`paired_eval_bad_count`).
+    (`paired_eval_sound_E192`).
 
   These parts are still assumed:
   - The challenge `gamma` also has the line exception of `A + gamma B` in level zero,
     `2^depth / 2^192`, where `2^depth` is the number of query positions there. It is an instance
-    of the unique decoding above. `paired_opening_error_bound` takes it as a hypothesis and adds
+    of the unique decoding above. `paired_opening_error_E192` takes it as a hypothesis and adds
     the proved batch, for the total `(2^depth + 2) / 2^192` of `soundcalc`.
-  - The reduction of a failed verification to these events and to the other root events of GKR
-    and its sumchecks. `root_events_l1_bound` takes it as a hypothesis.
+  - The reduction of the acceptance of a false claim to these events and to the other root events of
+    GKR and its sumchecks. `root_events_l1_bound_E192` takes it as a hypothesis.
   - The agreement of Rust and Lean. The verifier has to compute the modeled target, weight and
-    paired target. `E = K[y] / (y^3 + y + 1)` has to be a field with `2^192` elements, and the
-    embedding of `K` into `E` injective and multiplicative, as `transfer_orbit_hom` assumes. Lean
-    has no instance of this field. Rabin's theorem, which turns the last two checks on `K` into
-    irreducibility, is not formalized either. The theorems about the ring switch do not use it.
+    paired target. For the field, Lean proves on all words that `K64` has the reference product of
+    the tests of `field.rs` and its square `reduce(spread(a))`, and that `E192` has its product of
+    six carry-less products, its Frobenius map and its inverse. These Lean functions are copies of
+    the Rust code, written by hand. The integer multiplications that compute a carry-less product in
+    `clmul` and the addition chain of `K::inv` are not modeled. The Rust tests check them on samples.
 
 The figures that include leanPCS as a client depend on the first three items, and those with
 gkr-keccak on all four, the last through the parts that are still assumed. So do the worst cases

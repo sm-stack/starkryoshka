@@ -97,8 +97,8 @@ class Ext3 (K E : Type) [Char2Field K] [Char2Field E] where
   from_limbs (a : E) : fromLimbs (limbs a) = a
 
 /-! Two small fields show that the classes above have instances, so no statement about them is
-vacuous for lack of one. Neither is the field of the protocol, which has 2^192 elements. Both are
-new types, so `Bool` gets no arithmetic. -/
+vacuous for lack of one. Neither is the field of the protocol, which has 2^192 elements and is built
+in `ProtocolField`. Both are new types, so `Bool` gets no arithmetic. -/
 
 /-- GF(2), with xor and and. -/
 structure GF2 where

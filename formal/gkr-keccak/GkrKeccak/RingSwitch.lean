@@ -565,8 +565,8 @@ private theorem rust_check :
 /-- In `K`, `x^(2^64) = x`, the 64 conjugates `x^(2^k)` for `k < 64` are distinct, and
 `gcd(x^64 + x^4 + x^3 + x + 1, x^(2^32) + x) = 1`, computed from the remainder of `x^(2^32)`.
 The first and the third are the two conditions of Rabin's irreducibility test for degree 64.
-Rabin's theorem itself is not proved here, and no theorem uses it. The conjugates stay below
-`2^64`. -/
+`ProtocolField.rabin_64` proves that these conditions imply irreducibility, and
+`ProtocolField.P64_irreducible` applies it to this modulus. The conjugates stay below `2^64`. -/
 theorem gf2_64_orbit_certified :
     frob 64 2 = 2 ∧ ((List.range 64).map fun k => frob k 2).Nodup ∧
       polyGcd 130 modulus (frob 32 2 ^^^ 2) = 1 ∧ (∀ k < 65, frob k 2 < 2^64) :=
@@ -662,8 +662,9 @@ theorem phi_mul_bit (f g : Fin 8 → E) (v : E) (c : Bool) :
   · show phi f g (v * 0) = _ * 0; rw [mul_zero, mul_zero, phi_zero]
   · show phi f g (v * 1) = _ * 1; rw [mul_one, mul_one]
 
-/-- `ring_weight` at a Boolean point is `W(u) = Φ(eq(r, u))`. The opening evaluates its
-multilinear extension, since each factor is affine in `r'_n`. -/
+/-- `ring_weight` at a Boolean point is `W(u) = Φ(eq(r, u))`. Only these Boolean values are proved.
+The opening evaluates `ring_weight` at other points too. That this is the multilinear extension of
+`W` holds because each factor is affine in its own `r'_n`, and is not stated in Lean. -/
 theorem ringWeight_eq_phi {m : Nat} (f g : Fin 8 → E) (r : Fin m → E) (u : Fin m → Bool) :
     phi f g (eqAt r u) = ringWeight r (fun n => bit (u n)) (ringCoefficients f g) := by
   rw [phi_eq_coefficients, ringWeight]
