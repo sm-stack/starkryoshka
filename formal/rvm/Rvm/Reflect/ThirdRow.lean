@@ -4,6 +4,8 @@ import Rvm.Reflect.Chips
 /-! Replaying `Chips::third` of `core/rvm/src/air.rs`: the last two full rounds of a
 permutation, the capacity of the next one, the end of the program hash and the state of a
 Merkle chain. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Chips
@@ -41,9 +43,9 @@ def checkPlaced (alphas : List Nat) (c : AirCells) (less digest : Nat) (lanes : 
   let none ← checkLinear p l [(18446744069414584320, m 62), (18446744069414584320, only₁)] 1
   let carried ← checkBatch p l alphas 0 (cells (fun i => m (16 + i)) 4)
   let tag ← checkConst p l (minus 0x4e4f444500000001)
-  let tag ← checkFma p l tag (alphas.getD 3 0) (lanes.getD 3 0)
-  let placed ← checkDot p l [(none, lanes.getD 0 0), (only₀, lanes.getD 1 0),
-    (only₁, lanes.getD 2 0), (both, tag), (less, carried), (less, digest)] 0
+  let tag ← checkFma p l tag (nth 0 alphas 3) (nth 0 lanes 3)
+  let placed ← checkDot p l [(none, nth 0 lanes 0), (only₀, nth 0 lanes 1),
+    (only₁, nth 0 lanes 2), (both, tag), (less, carried), (less, digest)] 0
   checkMul p l (m 61) placed
 
 /-- `bit (g - 1) + 1`. -/
@@ -106,7 +108,7 @@ def checkThird (inner : Layout) (restarts alphas weights : List Nat) (c : AirCel
   let lanes ← checkList (fun b => checkBatch p l alphas 0 (cells (fun i => c.next (4 * b + i)) 4)) 4 0
   let sponge ← checkSum p l [s Sel.HASH, s Sel.TRANSCRIPT]
   let own ← checkBatch p l alphas 0 (cells (fun i => c.main (48 + i)) 4)
-  let capacity ← checkCapacity p l c stop less sponge own (lanes.getD 3 0)
+  let capacity ← checkCapacity p l c stop less sponge own (nth 0 lanes 3)
   let claimed ← checkBatch p l alphas 0 (cells program 4)
   let claimed ← checkSub p l digest claimed
   let ends ← checkHashEnd p l inner (s Sel.INDEX) restarts (s Sel.HASH_LAST)
@@ -114,9 +116,9 @@ def checkThird (inner : Layout) (restarts alphas weights : List Nat) (c : AirCel
   let placed ← checkPlaced p l alphas c less digest lanes
   let flags ← checkFlagList p l c stop capacity.2.1 capacity.2.2
   let flags ← checkBatch p l alphas 40 flags
-  let whole ← checkDot p l [(alphas.getD 16 0, rounds.2), (alphas.getD 36 0, placed), (1, flags)]
+  let whole ← checkDot p l [(nth 0 alphas 16, rounds.2), (nth 0 alphas 36, placed), (1, flags)]
     rounds.1
-  checkDot p l [(s 2, whole), (alphas.getD 52 0, capacity.1), (alphas.getD 56 0, claimed)] 0
+  checkDot p l [(s 2, whole), (nth 0 alphas 52, capacity.1), (nth 0 alphas 56, claimed)] 0
 
 end
 
@@ -181,7 +183,7 @@ private theorem check_capacity (h : p.Realizes l words a) (air : c.Have a s m n)
 private theorem check_placed (h : p.Realizes l words a) (powers : Powers a alphas alpha 82)
     (air : c.Have a s m n) {less digest : Nat} {lanes : List Nat} (hl : a less = -1)
     (hd : a digest = batch alpha 4 fun i => m (36 + i))
-    (hn : ∀ b < 4, a (lanes.getD b 0) = batch alpha 4 fun i => n (4 * b + i)) :
+    (hn : ∀ b < 4, a (nth 0 lanes b) = batch alpha 4 fun i => n (4 * b + i)) :
     (checkPlaced p l alphas c less digest lanes).Ensures fun o =>
       a o = batch alpha 4 (placed m n) := by
   have ⟨_, _, _, v⟩ := tags
@@ -194,7 +196,7 @@ private theorem check_placed (h : p.Realizes l words a) (powers : Powers a alpha
   refine (checkFma_sound h _ _ _).bind fun tag' e₇ => ?_
   refine (checkDot_sound h _ _).bind fun sum e₈ => ?_
   refine (checkMul_sound h _ _).mono fun o e₉ => ?_
-  have cube : a (alphas.getD 3 0) = alpha ^ 3 := powers.all 3 (by decide)
+  have cube : a (nth 0 alphas 3) = alpha ^ 3 := powers.all 3 (by decide)
   unfold Denotes at *
   simp only [e₉, e₈, pairSum, e₇, e₆, v, e₅, e₄, termSum, value_minus_one, e₃, e₂, e₁, hl, hd, cube,
     hn 0 (by decide), hn 1 (by decide), hn 2 (by decide), hn 3 (by decide), air.main, realizes_zero h,
@@ -331,10 +333,10 @@ theorem checkThird_sound (h : p.Realizes l words a) (inner : Layout) (restarts :
   have e₀ : a ends = hashEnd inner restarts s := by
     rw [e₀, air.sel Sel.HASH_LAST (by decide)]
     rfl
-  have p₁ : a (alphas.getD 16 0) = _ := powers.all 16 (by decide)
-  have p₂ : a (alphas.getD 36 0) = _ := powers.all 36 (by decide)
-  have p₃ : a (alphas.getD 52 0) = _ := powers.all 52 (by decide)
-  have p₄ : a (alphas.getD 56 0) = _ := powers.all 56 (by decide)
+  have p₁ : a (nth 0 alphas 16) = _ := powers.all 16 (by decide)
+  have p₂ : a (nth 0 alphas 36) = _ := powers.all 36 (by decide)
+  have p₃ : a (nth 0 alphas 52) = _ := powers.all 52 (by decide)
+  have p₄ : a (nth 0 alphas 56) = _ := powers.all 56 (by decide)
   unfold Denotes at *
   rw [batch_sub, ← e₁]
   simp only [e₁₆, e₁₅, pairSum, p₁, p₂, p₃, p₄, e₁₄, e₁₂, e₁₁, e₁₀, e₀, e₉, e₆, e₂, air.sel 2 (by decide),

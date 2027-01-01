@@ -7,6 +7,8 @@ import Rvm.Reflect.ThirdRow
 `checkAIR` repeats the whole row constraint of the machine: the lookup terms, the three rows of
 a permutation and all chips. `checkAIR_sound` names its result: `Verifier.rowValue` of the proof
 that the cells hold. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Chips

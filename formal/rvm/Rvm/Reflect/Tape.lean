@@ -8,6 +8,8 @@ output tape, and after four of them it absorbs a block of zeros. `checkTape` wal
 steps with the number of blocks and of challenges, and compares every address. A message
 that comes from other cells has a gate for each copy. The result is `Tape.Holds`
 (`checkTape_sound`), for the whole script of the verifier with `cell_script_matches`. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -359,7 +361,7 @@ theorem checkCoins_sound (h : p.Realizes l words a) (coins : Nat) (coin : Nat �
 
 theorem checkDescription_sound (h : p.Realizes l words a) : ∀ vs first,
     (checkDescription p l vs first).Ensures fun _ =>
-      ∀ i < vs.length, a (first + i) = value (vs.getD i 0)
+      ∀ i < vs.length, a (first + i) = value (nth 0 vs i)
   | [], _ => .pure fun _ hi => absurd hi (Nat.not_lt_zero _)
   | v :: vs, first => by
     simp only [checkDescription, force_eq]

@@ -6,6 +6,8 @@ Rust adds the contribution of each chip to the numerator and the denominator of 
 checks do the same with a `Slot`, and `Slot.Is` says what it has so far: a multiplicity and
 the fingerprint that the denominator subtracts from `gamma`. At the end these are the terms of
 `Rvm.Bus` (`checkTerms_sound`). -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Bus
@@ -119,22 +121,22 @@ def stepPairs (c : AirCells) (g : GroupCells) (q : PortCells) (step back k : Nat
   if k < 8 then [(q.lead, step), (c.sel Sel.BASE, back), (1, q.steps)] else
   if k < 12 then
     (g.leaf, step) :: (c.sel Sel.BASE, back) :: (1, q.twoLeaves) ::
-      (1, q.equality.getD (if k < 10 then k - 8 else 2) 0) ::
+      (1, nth 0 q.equality (if k < 10 then k - 8 else 2)) ::
       if k = 11 then [(1, c.sel Sel.EQUALITY)] else []
   else [(c.sel Sel.EXT, step), (c.sel Sel.EXT, c.main 60)]
 
 /-- The addresses that the second row of a fold has. -/
 def foldPairs (c : AirCells) (g : GroupCells) (q : PortCells) (near : Nat) :
     Nat → List (Nat × Nat)
-  | 1 | 2 | 3 | 4 => [(1, q.fold.getD 0 0), (g.fold, near)]
-  | 5 => [(1, q.fold.getD 1 0)]
-  | 7 => [(1, q.fold.getD 2 0)]
-  | 8 => [(1, q.fold.getD 4 0)]
-  | 9 => [(1, q.fold.getD 4 0), (1, g.fold)]
+  | 1 | 2 | 3 | 4 => [(1, nth 0 q.fold 0), (g.fold, near)]
+  | 5 => [(1, nth 0 q.fold 1)]
+  | 7 => [(1, nth 0 q.fold 2)]
+  | 8 => [(1, nth 0 q.fold 4)]
+  | 9 => [(1, nth 0 q.fold 4), (1, g.fold)]
   | 10 => [(1, q.secondRoot)]
   | 11 => [(1, q.secondRoot), (1, c.sel (Sel.BASE + 1))]
-  | 12 => [(1, q.fold.getD 3 0)]
-  | 13 => [(1, q.fold.getD 1 0), (1, g.fold)]
+  | 12 => [(1, nth 0 q.fold 3)]
+  | 13 => [(1, nth 0 q.fold 1), (1, g.fold)]
   | _ => []
 
 /-- The reads of the second row of a fold. -/
@@ -149,7 +151,7 @@ def addressPairs (c : AirCells) (g : GroupCells) (q : PortCells) (step back wire
   (c.sel Sel.MEMORY, step) :: (1, q.cells) :: (wired, c.main (48 + k)) ::
     ((if k < 12 then [] else [(c.sel Sel.TRANSCRIPT, offset), (1, q.tapeOut)]) ++
     (stepPairs c g q step back k ++ ((if k = 12 then [(1, q.batch)] else []) ++
-    (foldPairs c g q near k ++ if k < 2 then [(1, q.digits.getD k 0)] else []))))
+    (foldPairs c g q near k ++ if k < 2 then [(1, nth 0 q.digits k)] else []))))
 
 /-- All summands of the multiplicity of port `k`, without the count of a memory row. -/
 def readPairs (c : AirCells) (g : GroupCells) (wired k : Nat) : List (Nat × Nat) :=
@@ -171,8 +173,8 @@ def checkPort (c : AirCells) (g : GroupCells) (q : PortCells) (less : List Nat) 
   let offset ← optional (¬k < 12) (checkConst p l (k - 12)) 0
   let near ← optional (0 < k ∧ k < 5) (checkConst p l (k - 1)) 0
   let address ← checkDot p l (addressPairs c g q step back wired offset near k) 0
-  let den ← checkDot p l [(less.getD 1 0, address), (less.getD 2 0, c.main (3 * k)),
-    (less.getD 3 0, c.main (3 * k + 1)), (less.getD 4 0, c.main (3 * k + 2))] q.fixed
+  let den ← checkDot p l [(nth 0 less 1, address), (nth 0 less 2, c.main (3 * k)),
+    (nth 0 less 3, c.main (3 * k + 1)), (nth 0 less 4, c.main (3 * k + 2))] q.fixed
   let minus ← checkConst p l 18446744069414584320
   let count ← checkMul p l minus (c.main (48 + k))
   let num ← checkDot p l (readPairs c g wired k ++ [(c.sel Sel.MEMORY, count)]) 0
@@ -245,7 +247,7 @@ theorem checkTapeBlock_sound (h : p.Realizes l words a) (inner : Layout) (groups
 
 theorem checkProducts_sound (h : p.Realizes l words a) (x : Nat) {f : Nat → Nat} {m : Nat → Ef}
     (main : ∀ i, a (f i) = m i) : ∀ is : List Nat, (checkProducts p l x f is).Ensures fun ys =>
-      ∀ k < is.length, a (ys.getD k 0) = a x * m (is.getD k 0)
+      ∀ k < is.length, a (nth 0 ys k) = a x * m (nth 0 is k)
   | [] => .pure fun _ hk => absurd hk (Nat.not_lt_zero _)
   | i :: is => (checkMul_sound h _ _).bind fun y e => (checkProducts_sound h x main is).bind
     fun ys all => .pure fun k hk => by
@@ -261,13 +263,13 @@ structure PortCells.Have (q : PortCells) (a : Assignment) (inner : Layout) (s m 
   first : a q.first = (s Sel.EQUALITY + (s Sel.BASE + s Sel.EXT)) * m 60
   twoLeaves : a q.twoLeaves = s Sel.EXT * m 60 + s Sel.BASE * m 61
   steps : a q.steps = s Sel.EQUALITY * m 60 + (s Sel.EXT * m 60 + s Sel.BASE * m 61)
-  equality : ∀ k < 3, a (q.equality.getD k 0) = s Sel.EQUALITY * m (61 + k)
-  fold : a (q.fold.getD 0 0) = Bus.fold s * m 60 ∧ a (q.fold.getD 1 0) = Bus.fold s * m 61 ∧
-    a (q.fold.getD 2 0) = Bus.fold s * m 62 ∧ a (q.fold.getD 3 0) = Bus.fold s * m 63 ∧
-    a (q.fold.getD 4 0) = Bus.fold s * m 48
+  equality : ∀ k < 3, a (nth 0 q.equality k) = s Sel.EQUALITY * m (61 + k)
+  fold : a (nth 0 q.fold 0) = Bus.fold s * m 60 ∧ a (nth 0 q.fold 1) = Bus.fold s * m 61 ∧
+    a (nth 0 q.fold 2) = Bus.fold s * m 62 ∧ a (nth 0 q.fold 3) = Bus.fold s * m 63 ∧
+    a (nth 0 q.fold 4) = Bus.fold s * m 48
   secondRoot : a q.secondRoot = s (Sel.BASE + 1) * m 49
   batch : a q.batch = s Sel.BASE * m 62
-  digits : a (q.digits.getD 0 0) = s Sel.DIGITS * m 60 ∧ a (q.digits.getD 1 0) = s Sel.DIGITS * m 61
+  digits : a (nth 0 q.digits 0) = s Sel.DIGITS * m 60 ∧ a (nth 0 q.digits 1) = s Sel.DIGITS * m 61
   cells : a q.cells = s Sel.MEMORY * (16 * s Sel.INDEX - ((16 * inner.memoryStart : Nat) : Ef))
   tapeOut : a q.tapeOut = s Sel.TRANSCRIPT * (tapeBlock inner s + (inner.tapeOut : Ef))
   fixed : a q.fixed = gamma - 1
@@ -328,7 +330,7 @@ theorem checkPortCells_sound (h : p.Realizes l words a) (inner : Layout) (air : 
 
 /-- The cells of `-beta^i`. -/
 def Less (a : Assignment) (less : List Nat) (beta : Ef) : Prop :=
-  ∀ i < 5, a (less.getD i 0) = -1 * beta ^ i
+  ∀ i < 5, a (nth 0 less i) = -1 * beta ^ i
 
 private theorem cases_sixteen {k : Nat} (hk : k < 16) : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨
     k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k = 13 ∨ k = 14 ∨ k = 15 := by
@@ -401,7 +403,7 @@ private theorem address_sum (one : a 1 = 1) (air : c.Have a s m n) (groups : g.H
     · simp only [pairSum, ports.batch, one]
       grobner
     · rfl
-  have digits : pairSum a (if k < 2 then [(1, q.digits.getD k 0)] else []) =
+  have digits : pairSum a (if k < 2 then [(1, nth 0 q.digits k)] else []) =
       s Sel.DIGITS * (if k = 0 then m 60 else if k = 1 then m 61 else 0) := by
     split
     · next c =>
@@ -495,7 +497,7 @@ theorem checkPort_sound (h : p.Realizes l words a) (air : c.Have a s m n) (group
 theorem checkPortSlots_sound (h : p.Realizes l words a) (air : c.Have a s m n)
     (groups : g.Have a s m) (ports : q.Have a inner s m gamma) {less : List Nat} {beta : Ef}
     (lesses : Less a less beta) : ∀ r k, k + r ≤ 16 →
-    (checkPortSlots p l c g q less r k).Ensures fun ts => ∀ i < r, (ts.getD i ⟨0, 0⟩).Is a gamma
+    (checkPortSlots p l c g q less r k).Ensures fun ts => ∀ i < r, (nth ⟨0, 0⟩ ts i).Is a gamma
       (portReads s (k + i) - s Sel.MEMORY * m (48 + (k + i))) (portPrint inner s m beta (k + i))
   | 0, _, _ => .pure fun _ hi => absurd hi (Nat.not_lt_zero _)
   | r + 1, k, le => by

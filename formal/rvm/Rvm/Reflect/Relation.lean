@@ -2,6 +2,8 @@ import Rvm.Reflect.Row
 
 /-! Replaying the public side of the lookup argument, `Relation::new` and `public_sum` of
 `core/rvm/src/air.rs`. The fingerprint of every public word has an inverse among the cells. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -31,9 +33,9 @@ variable {a : Assignment}
 
 /-- The cells of the powers of `beta`. -/
 theorem Powers.beta {cs : List Nat} {beta : Ef} (h : Powers a cs beta 8) :
-    a (cs.getD 0 0) = 1 ∧ a (cs.getD 1 0) = beta ∧ a (cs.getD 2 0) = beta ^ 2 ∧
-      a (cs.getD 3 0) = beta ^ 3 ∧ a (cs.getD 4 0) = beta ^ 4 ∧ a (cs.getD 5 0) = beta ^ 5 ∧
-      a (cs.getD 6 0) = beta ^ 6 ∧ a (cs.getD 7 0) = beta ^ 7 := by
+    a (nth 0 cs 0) = 1 ∧ a (nth 0 cs 1) = beta ∧ a (nth 0 cs 2) = beta ^ 2 ∧
+      a (nth 0 cs 3) = beta ^ 3 ∧ a (nth 0 cs 4) = beta ^ 4 ∧ a (nth 0 cs 5) = beta ^ 5 ∧
+      a (nth 0 cs 6) = beta ^ 6 ∧ a (nth 0 cs 7) = beta ^ 7 := by
   have one : beta ^ 1 = beta := by rw [Semiring.pow_succ, Semiring.pow_zero, Semiring.one_mul]
   exact ⟨(h.all 0 (by decide)).trans (Semiring.pow_zero beta), (h.all 1 (by decide)).trans one,
     h.all 2 (by decide), h.all 3 (by decide), h.all 4 (by decide), h.all 5 (by decide),
@@ -50,9 +52,9 @@ variable (p : FullProgram) (l : Layout)
 def checkPublicDen (beta : List Nat) (gamma x i : Nat) : Replay Nat := do
   let less ← checkConst p l 18446744069414584320
   let place ← checkConst p l (minus (4 + i))
-  let value ← checkMul p l (beta.getD 2 0) x
-  let den ← checkDot p l [(place, beta.getD 1 0), (less, value)] gamma
-  checkFma p l less (beta.getD 0 0) den
+  let value ← checkMul p l (nth 0 beta 2) x
+  let den ← checkDot p l [(place, nth 0 beta 1), (less, value)] gamma
+  checkFma p l less (nth 0 beta 0) den
 
 /-- Its inverse. -/
 def checkPublicTerm (beta : List Nat) (gamma x i : Nat) : Replay Nat := do

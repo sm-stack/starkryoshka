@@ -1,6 +1,8 @@
 import Rvm.Reflect.Terms
 
 /-! Replaying `terms_with` and `lookups` of `core/rvm/src/air.rs` as a whole. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Bus
@@ -12,7 +14,7 @@ variable (p : FullProgram) (l : Layout)
 /-- The cells of `-beta^i`. -/
 def checkLess (beta : List Nat) : Replay (List Nat) := do
   let less ← checkConst p l 18446744069414584320
-  checkList (fun i => checkMul p l less (beta.getD i 0)) 5 0
+  checkList (fun i => checkMul p l less (nth 0 beta i)) 5 0
 
 /-- `program_hash`, on the slots from 20 on. -/
 def checkProgramHash (inner : Layout) (c : AirCells) (beta : List Nat) (t₀ t₁ t₂ t₃ : Slot) :
@@ -39,8 +41,8 @@ def checkTerms (inner : Layout) (c : AirCells) (g : GroupCells) (beta : List Nat
   let q ← checkPortCells p l inner c g gamma
   let ports ← checkPortSlots p l c g q less 16 0
   let reads ← checkSum p l [c.sel Sel.TRANSCRIPT, c.sel Sel.TO_CHAIN]
-  let r ← checkRate p l inner c g beta gamma reads (ports.getD 0 ⟨0, 0⟩) (ports.getD 1 ⟨0, 0⟩)
-  let rate := fun j => r.2.2.getD j ⟨0, 0⟩
+  let r ← checkRate p l inner c g beta gamma reads (nth ⟨0, 0⟩ ports 0) (nth ⟨0, 0⟩ ports 1)
+  let rate := fun j => nth ⟨0, 0⟩ r.2.2 j
   let empty := ⟨0, gamma⟩
   let t ← checkRequests p l c g beta empty empty empty (rate 0) (rate 1) (rate 2)
   let first ← checkInstruction p l inner c g beta empty
@@ -64,7 +66,7 @@ def checkPairs (aux : Nat → Nat) (less : Nat) (slots : List Slot) :
     Nat → Nat → Replay (List Nat × List Nat)
   | 0, _ => pure ([], [])
   | n + 1, k => do
-    let r ← checkPair' p l aux less (slots.getD (2 * k) ⟨0, 0⟩) (slots.getD (2 * k + 1) ⟨0, 0⟩) k
+    let r ← checkPair' p l aux less (nth ⟨0, 0⟩ slots (2 * k)) (nth ⟨0, 0⟩ slots (2 * k + 1)) k
     let rest ← force (k + 1) (checkPairs aux less slots n)
     pure (r.1 :: rest.1, r.2 :: rest.2)
 
@@ -188,8 +190,8 @@ theorem Slot.Is.cast {t : Slot} {N N' D D' : Ef} (h : t.Is a gamma N D) (hn : N 
 /-- The slots have the terms of the row. -/
 def TermSlots (a : Assignment) (inner : Layout) (s m n : Nat → Ef) (b gamma : Ef)
     (slots : List Slot) : Prop :=
-  ∀ k < 24, a (slots.getD k ⟨0, 0⟩).num = (term inner s m n k).num ∧
-    a (slots.getD k ⟨0, 0⟩).den = (term inner s m n k).den b gamma
+  ∀ k < 24, a (nth ⟨0, 0⟩ slots k).num = (term inner s m n k).num ∧
+    a (nth ⟨0, 0⟩ slots k).den = (term inner s m n k).den b gamma
 
 theorem checkTerms_sound (h : p.Realizes l words a) (air : c.Have a s m n) (groups : g.Have a s m)
     (powers : Powers a beta b 8) (cell : Nat) :
@@ -226,38 +228,38 @@ theorem checkTerms_sound (h : p.Realizes l words a) (air : c.Have a s m n) (grou
   refine (checkOwnState_sound h air groups powers v₀ v₂).bind fun v ⟨w₀, w₂⟩ => ?_
   refine (checkNextState_sound h air groups powers v₁ v₃).bind fun w ⟨w₁, w₃⟩ => .pure ?_
   -- The ports from the second on.
-  have port (k : Nat) (hk : k < 16) (high : ¬k < 2) : (ts.getD k ⟨0, 0⟩).Is a (a cell)
+  have port (k : Nat) (hk : k < 16) (high : ¬k < 2) : (nth ⟨0, 0⟩ ts k).Is a (a cell)
       (term inner s m n k).num (fingerprint b (term inner s m n k).entry) := by
     have ⟨num, print⟩ := port_print_rest (b := b) (inner := inner) (s := s) (m := m) (n := n) high
     have := slots k hk
     rw [Nat.zero_add] at this
     rw [term, ite_eq_left hk]
     exact this.cast num.symm print.symm
-  suffices all : ∀ k < 24, ((r.1 :: r.2.1 :: (ts.drop 2 ++ [t.2.1, t.2.2.1, t.2.2.2,
-      r.2.2.getD 3 ⟨0, 0⟩, v.1, w.1, v.2, w.2])).getD k ⟨0, 0⟩).Is a (a cell)
+  suffices all : ∀ k < 24, (nth ⟨0, 0⟩ (r.1 :: r.2.1 :: (ts.drop 2 ++ [t.2.1, t.2.2.1, t.2.2.2,
+      nth ⟨0, 0⟩ r.2.2 3, v.1, w.1, v.2, w.2])) k).Is a (a cell)
         (term inner s m n k).num (fingerprint b (term inner s m n k).entry) from
     fun k hk => ⟨(all k hk).num, (all k hk).den⟩
   intro k hk
-  have tail (i : Nat) : (ts.drop 2 ++ [t.2.1, t.2.2.1, t.2.2.2, r.2.2.getD 3 ⟨0, 0⟩, v.1, w.1, v.2,
-      w.2]).getD (14 + i) ⟨0, 0⟩ = [t.2.1, t.2.2.1, t.2.2.2, r.2.2.getD 3 ⟨0, 0⟩, v.1, w.1, v.2,
-        w.2].getD i ⟨0, 0⟩ := by
-    rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by
+  have tail (i : Nat) : nth ⟨0, 0⟩ (ts.drop 2 ++ [t.2.1, t.2.2.1, t.2.2.2, nth ⟨0, 0⟩ r.2.2 3, v.1, w.1, v.2,
+      w.2]) (14 + i) = nth ⟨0, 0⟩ [t.2.1, t.2.2.1, t.2.2.2, nth ⟨0, 0⟩ r.2.2 3, v.1, w.1, v.2,
+        w.2] i := by
+    rw [nth_eq_get, List.getElem?_append_right (by
       rw [List.length_drop, size]; omega), List.length_drop, size, Nat.add_sub_cancel_left,
-      ← List.getD_eq_getElem?_getD]
+      ← nth_eq_get]
   match k, hk with
   | 0, _ => exact rate.first
   | 1, _ => exact rate.second
   | k + 2, hk =>
     by_cases low : k < 14
-    · have : (r.1 :: r.2.1 :: (ts.drop 2 ++ [t.2.1, t.2.2.1, t.2.2.2, r.2.2.getD 3 ⟨0, 0⟩, v.1, w.1,
-          v.2, w.2])).getD (k + 2) ⟨0, 0⟩ = ts.getD (k + 2) ⟨0, 0⟩ := by
-        rw [List.getD_cons_succ, List.getD_cons_succ, List.getD_eq_getElem?_getD,
+    · have : nth ⟨0, 0⟩ (r.1 :: r.2.1 :: (ts.drop 2 ++ [t.2.1, t.2.2.1, t.2.2.2, nth ⟨0, 0⟩ r.2.2 3, v.1, w.1,
+          v.2, w.2])) (k + 2) = nth ⟨0, 0⟩ ts (k + 2) := by
+        rw [nth_eq, List.getD_cons_succ, List.getD_cons_succ, ← nth_eq, nth_eq_get,
           List.getElem?_append_left (by rw [List.length_drop, size]; omega), List.getElem?_drop,
-          Nat.add_comm 2 k, ← List.getD_eq_getElem?_getD]
+          Nat.add_comm 2 k, ← nth_eq_get]
       rw [this]
       exact port _ (by omega) (by omega)
     · obtain ⟨i, rfl⟩ := Nat.exists_eq_add_of_le (Nat.le_of_not_lt low)
-      rw [List.getD_cons_succ, List.getD_cons_succ, tail]
+      rw [nth_eq, List.getD_cons_succ, List.getD_cons_succ, ← nth_eq, tail]
       have : i < 8 := by omega
       match i, this with
       | 0, _ => exact u₀.cast rfl (print_add _ _ _).symm

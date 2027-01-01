@@ -101,7 +101,17 @@ def Fp : Type := Fin P
 namespace Fp
 
 instance : NeZero P := ⟨by decide⟩
-instance : CommRing Fp := inferInstanceAs (CommRing (Fin P))
+
+/-! The operations of `Fin P`, written out: the kernel unfolds these instances much faster. -/
+
+instance : Add Fp := ⟨fun x y => ⟨Nat.mod (Nat.add x.1 y.1) P, Nat.mod_lt _ (by decide)⟩⟩
+instance : Mul Fp := ⟨fun x y => ⟨Nat.mod (Nat.mul x.1 y.1) P, Nat.mod_lt _ (by decide)⟩⟩
+instance : Sub Fp := ⟨fun x y => ⟨Nat.mod (Nat.add (Nat.sub P y.1) x.1) P, Nat.mod_lt _ (by decide)⟩⟩
+instance : Neg Fp := ⟨fun x => ⟨Nat.mod (Nat.sub P x.1) P, Nat.mod_lt _ (by decide)⟩⟩
+
+instance : CommRing Fp :=
+  { (inferInstanceAs (CommRing (Fin P)) : CommRing Fp) with
+    add := Add.add, mul := Mul.mul, sub := Sub.sub, neg := Neg.neg }
 instance : Lean.Grind.IsCharP Fp 18446744069414584321 :=
   inferInstanceAs (Lean.Grind.IsCharP (Fin P) P)
 instance : DecidableEq Fp := inferInstanceAs (DecidableEq (Fin P))

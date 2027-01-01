@@ -16,6 +16,8 @@ assignment of the program.
 The check has eleven parts with their own evidence. A part may use cells that another part
 computes, such as the claim after the last fold. The certificate has these cells, and every
 part compares its result with them. So the kernel can evaluate the parts one by one. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -30,31 +32,31 @@ def proof (c : Certificate) : ProofCells where
   mainFirst := c.commits.1 + 2
   auxRoot := (c.commits.2, c.commits.2 + 1)
   auxFirst := c.commits.2 + 2
-  zerocheck i j := c.zerocheck.getD i 0 + j
+  zerocheck i j := nth 0 c.zerocheck i + j
   main i := c.opened.1 + i
   aux i := c.opened.2 + i
-  fold i j := c.fold.getD i 0 + j
-  root i := (c.root.getD (i - 1) 0, c.root.getD (i - 1) 0 + 1)
-  answer i := c.answer.getD i 0
+  fold i j := nth 0 c.fold i + j
+  root i := (nth 0 c.root (i - 1), nth 0 c.root (i - 1) + 1)
+  answer i := nth 0 c.answer i
   closing i := c.closing + i
-  nonce i := c.nonce.getD i 0
+  nonce i := nth 0 c.nonce i
 
 /-- The cells of the challenges, and of the folds of the queries. -/
 def run (c : Certificate) : RunCells where
   beta := c.bus.1
   gamma := c.bus.2.1
   alpha := c.bus.2.2
-  rho i := c.rho.getD i 0
-  point i := c.point.getD i 0
+  rho i := nth 0 c.rho i
+  point i := nth 0 c.point i
   eta := c.batch.1
   batch := c.batch.2.1
   scale := c.batch.2.2
-  coin i := c.coin.getD i 0
-  ood i := c.ood.getD i 0
-  work i := c.work.getD i 0
+  coin i := nth 0 c.coin i
+  ood i := nth 0 c.ood i
+  work i := nth 0 c.work i
   query := at₂ c.query
   value := at₂ c.value
-  mix i := c.mix.getD i 0
+  mix i := nth 0 c.mix i
 
 /-- The positions of the folds and of the equality rows. -/
 def rows (c : Certificate) : RowCells where
@@ -125,7 +127,7 @@ def verifyQueries : Bool :=
 /-- The selectors and the constraint of the opened row. -/
 def verifyRow : Bool :=
   (checkMarked p l inner restarts c.run.point).run c.evidence.selectors (sameList · c.selectors) &&
-  (checkRow p l inner restarts (c.selectors.getD · 0) c.proof c.run (c.input + 4 + ·)
+  (checkRow p l inner restarts (nth 0 c.selectors) c.proof c.run (c.input + 4 + ·)
     (c.input + 8 + ·) c.claim).run c.evidence.row (fun _ => true)
 
 /-- The whole check. `inner` and `restarts` describe the machine whose proof the verifier checks,
@@ -228,7 +230,7 @@ theorem verifyCertificate_sound (h : p.Realizes l words a) (fits : Verifier.Fits
   obtain ⟨_, _, row⟩ := run_sound ok₁₂ (checkRow_sound h c.proof c.run o _ _ _ selectors)
   refine ⟨c.proof.proof a o, c.run.run a, ⟨fits, ?_, coins, ?_, work, fun j hj => tables j hj
     fits.schedule.1, rounds, fun i hi t ht => (equality i hi t ht).1, ?_⟩, regular⟩
-  · exact (steps_hold (o := o) size known (fun i hi => head i hi) aux' main' tape).1
+  · exact (steps_hold (o := o) size known (fun i hi => (head i hi).trans (congrArg value (nth_eq 0 _ _))) aux' main' tape).1
   · obtain ⟨inverse, one, equation⟩ := row
     exact ⟨inverse, one, equation.trans zero⟩
   · rw [aux', main'] at terminal

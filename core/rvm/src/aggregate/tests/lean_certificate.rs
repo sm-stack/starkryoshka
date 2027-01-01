@@ -15,23 +15,38 @@
 //! statements of `formal/rvm` can name a program without its certificates.
 
 use super::{
-    lean_export::{Compiled, fixed_cells, list, numbers, words},
+    lean_export::{Compiled, fixed_cells, list, numbers},
     *,
 };
 use crate::{
     aggregate::build::Machine,
     circuit::{Event, Finished, Region},
-    layout::sel,
+    layout::{CHUNK, sel},
     recursion::complete,
 };
 use alloc::collections::BTreeMap;
 use starkryoshka_whir::WhirParams;
 
-/// Entries of a page of the program, and pages in one definition.
-pub(super) const PAGE: usize = 16;
-pub(super) const PAGES: usize = 8;
-/// References in one definition.
+/// Chunks in a page of a table. The kernel shifts the numeral of a whole page to
+/// read one of them, so a page is much longer than a list could be.
+const PAGE: usize = 64;
+/// Operations in one definition.
 const ITEMS: usize = 128;
+/// References in one numeral, with four hexadecimal digits for each.
+const CODES: usize = 24;
+/// The kinds of `Rvm.Reflect.unpackItem`. No kind is zero, so no code is.
+pub(super) const GATE: usize = 1;
+pub(super) const CONSTANT: usize = 2;
+pub(super) const DOT: usize = 3;
+pub(super) const SBOX: usize = 4;
+pub(super) const DIGIT: usize = 5;
+
+/// A reference to row or constant `k`.
+pub(super) fn code(kind: usize, k: usize) -> usize {
+    let code = 8 * k + kind;
+    assert!(code < 1 << 16);
+    code
+}
 
 /// What one verifier adds to a circuit.
 pub(super) struct Verifier {
@@ -105,7 +120,7 @@ fn nested(lists: impl Iterator<Item = String>) -> String {
 struct Names<'a> {
     f: &'a Finished,
     /// The row that computes a cell.
-    rows: BTreeMap<Var, String>,
+    rows: BTreeMap<Var, usize>,
 }
 
 impl<'a> Names<'a> {
@@ -113,23 +128,23 @@ impl<'a> Names<'a> {
         let c = &f.circuit;
         let mut rows = BTreeMap::new();
         for (k, d) in c.dots.iter().enumerate() {
-            rows.entry(d[7]).or_insert(format!(".dot {k}"));
+            rows.entry(d[7]).or_insert(code(DOT, k));
         }
         for (k, s) in c.sboxes.iter().enumerate() {
-            rows.entry(s[2]).or_insert(format!(".sbox {k}"));
+            rows.entry(s[2]).or_insert(code(SBOX, k));
         }
         // A later gate may compare the cell with another one.
         for (k, g) in c.gates.iter().enumerate() {
-            rows.entry(g[3]).or_insert(format!(".gate {k}"));
+            rows.entry(g[3]).or_insert(code(GATE, k));
         }
         Self { f, rows }
     }
-    fn item(&self, e: &Event) -> String {
+    fn item(&self, e: &Event) -> usize {
         match *e {
-            Event::Cell(Var(Region::Constant, k)) => format!(".constant {k}"),
-            Event::Cell(v) => self.rows[&v].clone(),
-            Event::Gate(k) => format!(".gate {k}"),
-            Event::Digit(k) => format!(".digit {k}"),
+            Event::Cell(Var(Region::Constant, k)) => code(CONSTANT, k),
+            Event::Cell(v) => self.rows[&v],
+            Event::Gate(k) => code(GATE, k),
+            Event::Digit(k) => code(DIGIT, k),
             Event::Absorb(_) | Event::Absorbed | Event::Draw(_) => unreachable!("no row"),
         }
     }
@@ -422,8 +437,35 @@ pub(super) fn wrapped(out: &mut String, line: &str) {
 
 /// The references of one part.
 fn evidence(out: &mut String, names: &Names, name: &str, events: &[Event]) {
-    let items: Vec<String> = events.iter().map(|e| names.item(e)).collect();
-    long_list(out, name, "Evidence", &items);
+    let codes: Vec<usize> = events.iter().map(|e| names.item(e)).collect();
+    evidence_list(out, name, &codes);
+}
+
+/// A raw numeral. Lean reads a long one much faster than one that could be of any
+/// type.
+fn numeral(digits: &str) -> String {
+    format!("nat_lit 0x{digits}")
+}
+
+/// Entries of 16 bits as numerals, each with its first entry in the lowest digits.
+pub(super) fn packed(entries: &[usize]) -> Vec<String> {
+    let digits = |entries: &[usize]| {
+        let digits = entries.iter().rev().map(|c| format!("{c:04x}"));
+        digits.collect::<Vec<_>>().concat()
+    };
+    entries
+        .chunks(CODES)
+        .map(|entries| numeral(&digits(entries)))
+        .collect()
+}
+
+/// References, in numerals.
+pub(super) fn evidence_list(out: &mut String, name: &str, codes: &[usize]) {
+    let words = packed(codes).join(",\n  ");
+    ok(writeln!(
+        out,
+        "def {name} : List Evidence := unpackEvidence [\n  {words}]"
+    ));
 }
 
 /// A list, in several definitions if it has many items.
@@ -443,38 +485,33 @@ pub(super) fn long_list(out: &mut String, name: &str, kind: &str, items: &[Strin
     wrapped(out, &format!("def {name} : List {kind} := {parts}"));
 }
 
-/// A balanced tree over tables with their sizes. `gap` separates two halves.
-pub(super) fn tree(tables: &[(usize, String)], gap: &str) -> String {
+/// A balanced tree over tables with their sizes.
+fn tree(tables: &[(usize, String)]) -> String {
     if let [(_, table)] = tables {
         return table.clone();
     }
     let (low, high) = tables.split_at(tables.len().div_ceil(2));
     let size: usize = low.iter().map(|t| t.0).sum();
-    format!("(.node {size} {}{gap}{})", tree(low, gap), tree(high, gap))
+    format!("(.node {size} {} {})", tree(low), tree(high))
 }
 
-/// All chunks of a program.
-fn chunks(out: &mut String, f: &Finished) {
-    let mut parts = Vec::new();
-    for (k, part) in f.chunks.chunks(PAGE * PAGES).enumerate() {
-        let pages: Vec<(usize, String)> = part
-            .chunks(PAGE)
-            .map(|page| {
-                let rows: Vec<String> = page.iter().map(|c| format!("  {}", words(c))).collect();
-                (page.len(), format!("(.page [\n{}])", rows.join(",\n")))
-            })
-            .collect();
+/// All chunks of a program or of a circuit. Each page is one numeral with 16
+/// hexadecimal digits for each word. The first word of the first chunk has the
+/// lowest ones.
+pub(super) fn table(out: &mut String, chunks: &[[u64; CHUNK]]) {
+    let mut pages = Vec::new();
+    for (k, page) in chunks.chunks(PAGE).enumerate() {
+        let digits = page.iter().flatten().rev().map(|w| format!("{w:016x}"));
+        let digits = digits.collect::<Vec<_>>().concat();
+        let size = page.len();
         ok(writeln!(
             out,
-            "def part{k} : Table Packed := {}",
-            tree(&pages, "\n  ")
+            "def page{k} : Table := .page {size}\n  ({})",
+            numeral(&digits)
         ));
-        parts.push((part.len(), format!("part{k}")));
+        pages.push((size, format!("page{k}")));
     }
-    wrapped(
-        out,
-        &format!("def chunks : Table Packed := {}", tree(&parts, " ")),
-    );
+    wrapped(out, &format!("def chunks : Table := {}", tree(&pages)));
 }
 
 /// Everything in a circuit: base folds, extension folds, digit rows, equality
@@ -505,7 +542,8 @@ fn data(name: &str, f: &Finished) -> String {
     );
     numbers(&mut out, "digest", f.program_digest().map(Fp::as_u64));
     fixed_cells(&mut out, f);
-    chunks(&mut out, f);
+    let words: Vec<_> = f.chunks.iter().map(|c| c.map(Fp::as_u64)).collect();
+    table(&mut out, &words);
     out += "def program : FullProgram := ⟨digest, fixed, publicCells, chunks⟩\n\n";
     ok(writeln!(out, "end Rvm.Compiled.{name}"));
     out
@@ -515,7 +553,7 @@ fn data(name: &str, f: &Finished) -> String {
 fn certificates(name: &str, body: impl FnOnce(&mut String)) -> String {
     let mut out = format!(
         "-- Generated by lean_export_in_sync. Do not edit.\nimport Rvm.Reflect.Evidence\n\n\
-         namespace Rvm.Compiled.{name}\nopen Reflect\n"
+         noncomputable section\n\nnamespace Rvm.Compiled.{name}\nopen Reflect\n"
     );
     body(&mut out);
     ok(writeln!(out, "\nend Rvm.Compiled.{name}"));

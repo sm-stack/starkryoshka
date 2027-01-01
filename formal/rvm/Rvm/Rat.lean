@@ -323,20 +323,23 @@ def RoundsTo (a : Q) (whole micro : Nat) : Prop :=
   pow2 (2 * micro + 1) < (((2 ^ whole : Nat) : Q) * a) ^ 2000000 ∧
     (((2 ^ whole : Nat) : Q) * a) ^ 2000000 ≤ 2 * pow2 (2 * micro)
 
-/-- Values between two others that round to the same bits do so too. -/
-theorem RoundsTo.between {a lower upper : Q} {whole micro : Nat} (hl : lower ≤ a) (hu : a ≤ upper)
-    (low : pow2 (2 * micro + 1) < (((2 ^ whole : Nat) : Q) * lower) ^ 2000000)
-    (high : (((2 ^ whole : Nat) : Q) * upper) ^ 2000000 ≤ 2 * pow2 (2 * micro)) :
+/-- Bounds of `2^whole a` that round to the same bits are enough. The powers of short fractions are
+much faster to compute than those of `2^whole a`. -/
+theorem RoundsTo.between {a lower upper : Q} {whole micro : Nat}
+    (hl : lower ≤ ((2 ^ whole : Nat) : Q) * a) (hu : ((2 ^ whole : Nat) : Q) * a ≤ upper)
+    (low : pow2 (2 * micro + 1) < lower ^ 2000000) (high : upper ^ 2000000 ≤ 2 * pow2 (2 * micro)) :
     a.RoundsTo whole micro :=
-  ⟨lt_of_lt_of_le low (pow_le_pow (mul_le_mul_left hl _) _),
-    le_trans (pow_le_pow (mul_le_mul_left hu _) _) high⟩
+  ⟨lt_of_lt_of_le low (pow_le_pow hl _), le_trans (pow_le_pow hu _) high⟩
 
 /-- An integer number of bits has both halves of its interval: `2^(-129)` times
 `1 ± 200 / 2^30` is less than half a millionth of a bit away from 129. -/
 example : RoundsTo ⟨2 ^ 30 + 200, 2 ^ 159, Nat.two_pow_pos _⟩ 129 0 ∧
     RoundsTo ⟨2 ^ 30 - 200, 2 ^ 159, Nat.two_pow_pos _⟩ 129 0 := by
-  unfold RoundsTo
-  decide +kernel
+  constructor
+  · exact .between (lower := 1) (upper := ⟨2 ^ 22 + 1, 2 ^ 22, by decide⟩)
+      (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  · exact .between (lower := ⟨2 ^ 22 - 1, 2 ^ 22, by decide⟩) (upper := 1)
+      (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 end Q
 

@@ -283,8 +283,8 @@ private theorem expand (x a g r n B : Q) (pos : 0 < B.num) :
     (2 * x.num * r.num * 1 * B.num * (a.den * (g.den * r.den)) +
         a.num * (g.num * r.num) * (1 * x.den * r.den * 3 * B.den)) * n.num * B.num *
       (1 * x.den * (1 * a.den * (g.den * B.num)) * (n.den * B.den) * (3 * B.den * r.den))
-  simp only [Nat.one_mul, Nat.mul_one, Nat.mul_add, Nat.mul_assoc, Nat.mul_comm,
-    Nat.mul_left_comm]
+  simp only [Nat.one_mul, Nat.mul_one, Nat.add_mul]
+  congr 1 <;> ac_rfl
 
 private theorem errorLinearGamma_eqv (m b n F : Nat) (r : Q) :
     errorLinearGamma m b n F r ≈ errorLinearWith m b n F r (gamma m b r * r) :=

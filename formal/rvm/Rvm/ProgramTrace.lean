@@ -13,6 +13,8 @@ a block of the layout.
 `Accepted.alone` needs the chains of all folds of the program. They are the second rows of
 its folds (`FullProgram.chainSlice`). `FullProgram.Covers` is how a slice of the same program
 relates to its chunks, so that the theorems about the commitment apply as well. -/
+noncomputable section
+
 namespace Rvm
 
 open Reflect
@@ -226,6 +228,12 @@ theorem Accepted.full_alone (h : T.Accepted l restarts key words) (absorbs : T.A
     T.chainFirst r i ≤ T.chainLast r i ∧ T.Alone l r i :=
   h.alone canonical.chain_slice (absorbs.slice h.valid (p.covers_chain_slice l)) req
 
+/-- A row of a block, by its position in the block. In a lemma of its own, because `omega` is fast
+only if it has few facts. -/
+private theorem at_row {start a b n i lo hi top : Nat} (first : lo = start + a) (last : hi = start + b)
+    (size : b = a + n) (fits : b ≤ top) (h : i < n) :
+    lo ≤ start + (a + i) ∧ start + (a + i) < hi ∧ a + i < top := by omega
+
 /-- The memory of an accepted trace satisfies every row of a canonical program whose chunks
 its program hash absorbs. -/
 theorem full_program_sound (h : T.Accepted l restarts key words) (absorbs : T.AbsorbsFull l p)
@@ -233,6 +241,12 @@ theorem full_program_sound (h : T.Accepted l restarts key words) (absorbs : T.Ab
   have order := h.valid.order
   have ⟨ext, digits, equality, dots, sboxes, gates, memory, rows⟩ := l.chunk_rows
   have all := h.valid.chunks_eq
+  have ⟨fits₁, fits₂, fits₃, fits₄, fits₅⟩ : l.equalityRow ≤ 3 * l.hash ∧ l.dotsRow ≤ 3 * l.hash ∧
+      l.sboxesRow ≤ 3 * l.hash ∧ l.gatesRow ≤ 3 * l.hash ∧ l.constantsRow ≤ 3 * l.hash := by
+    rw [← all]
+    clear order rows memory gates sboxes dots equality digits ext
+    unfold Layout.chunks Layout.constantsRow Layout.gatesRow Layout.sboxesRow Layout.dotsRow
+    omega
   have back (i : Nat) : l.programStart + i - l.programStart = i := Nat.add_sub_cancel_left _ _
   have fold := canonical.chain_slice
   have pinned := h.slice_satisfies fold ⟨canonical.pins.1, canonical.pins.2⟩
@@ -240,11 +254,7 @@ theorem full_program_sound (h : T.Accepted l restarts key words) (absorbs : T.Ab
   have alone {base : Bool} {r i : Nat} (req : Requests l base r i) := h.full_alone absorbs canonical req
   simp only [Layout.chunks, Layout.CHUNK] at all
   have step₁ : l.digitsRow = 2 * (l.baseFolds + l.extFolds) := rfl
-  have step₂ : l.equalityRow = l.digitsRow + l.digits := rfl
-  have step₃ : l.dotsRow = l.equalityRow + l.equality := rfl
-  have step₄ : l.sboxesRow = l.dotsRow + l.dots := rfl
-  have step₅ : l.gatesRow = l.sboxesRow + l.sboxes := rfl
-  have step₆ : l.constantsRow = l.gatesRow + l.gates := rfl
+  have inside : l.digitsRow ≤ l.equalityRow := Nat.le_add_right _ _
   constructor
   · exact fun c m => pinned.fixed c (show c ∈ p.fixed from canonical.pins.1 ▸ m)
   · exact fun i hi => h.public_cells hi
@@ -254,50 +264,45 @@ theorem full_program_sound (h : T.Accepted l restarts key words) (absorbs : T.Ab
     rfl
   · intro j hj
     obtain ⟨f, e⟩ := canonical.baseFolds j hj
-    have at₀ : l.block (l.programStart + 2 * j) = some 9 := by
-      unfold Layout.block
-      rw [ite_eq_left (by omega), show (l.programStart + 2 * j) % 2 = 0 by omega]
-      rfl
-    have at₁ : l.block (l.programStart + 2 * j + 1) = some 10 := by
-      unfold Layout.block
-      rw [ite_eq_left (by omega), show (l.programStart + 2 * j + 1) % 2 = 1 by omega]
-      rfl
+    have at₀ : l.block (l.programStart + 2 * j) = some 9 :=
+      (Layout.block_iff h.valid _).1.2 (by omega)
+    have at₁ : l.block (l.programStart + 2 * j + 1) = some 10 :=
+      (Layout.block_iff h.valid _).2.1.2 (by omega)
     obtain ⟨path₀, path₁, opens⟩ := h.base_fold_row (f := f) (Nat.le_add_right _ _) at₀
       (by rw [back, Nat.add_assoc, back, absorbs _ (by omega), absorbs _ (by omega), e])
       fun i hi => (alone (base := true) ⟨by omega, at₁, hi⟩).2
     exact ⟨f, e, path₀, path₁, opens⟩
   · intro j hj
     obtain ⟨f, e⟩ := canonical.extFolds j hj
-    have at₀ : l.block (l.programStart + 2 * (l.baseFolds + j)) = some 11 := by
-      unfold Layout.block
-      rw [ite_eq_right (by omega), ite_eq_left (by omega),
-        show (l.programStart + 2 * (l.baseFolds + j)) % 2 = 0 by omega]
-      rfl
-    have at₁ : l.block (l.programStart + 2 * (l.baseFolds + j) + 1) = some 12 := by
-      unfold Layout.block
-      rw [ite_eq_right (by omega), ite_eq_left (by omega),
-        show (l.programStart + 2 * (l.baseFolds + j) + 1) % 2 = 1 by omega]
-      rfl
+    have at₀ : l.block (l.programStart + 2 * (l.baseFolds + j)) = some 11 :=
+      (Layout.block_iff h.valid _).2.2.1.2 (by omega)
+    have at₁ : l.block (l.programStart + 2 * (l.baseFolds + j) + 1) = some 12 :=
+      (Layout.block_iff h.valid _).2.2.2.1.2 (by omega)
     obtain ⟨blocks, path, opens⟩ := h.extension_fold_row (f := f) (Nat.le_add_right _ _) at₀
       (by rw [back, Nat.add_assoc, back, absorbs _ (by omega), absorbs _ (by omega), e])
       (alone (base := false) ⟨by omega, at₁, Nat.zero_le _⟩).2
     exact ⟨f, e, blocks, path, opens⟩
   · intro i hi
     obtain ⟨d, e⟩ := canonical.digits i hi
-    refine ⟨d, e, h.digit_row (r := l.programStart + (l.digitsRow + i)) (by omega) (by omega) ?_⟩
-    rw [back, absorbs _ (by omega), e]
+    have ⟨low, high, lt⟩ := at_row digits equality rfl fits₁ hi
+    refine ⟨d, e, h.digit_row low high ?_⟩
+    rw [back, absorbs _ lt, e]
   · intro i hi
-    have := h.equality_row (r := l.programStart + (l.equalityRow + i)) (by omega) (by omega)
-    rwa [back, absorbs _ (by omega)] at this
+    have ⟨low, high, lt⟩ := at_row equality dots rfl fits₂ hi
+    have := h.equality_row low high
+    rwa [back, absorbs _ lt] at this
   · intro i hi d m
-    refine h.dot_row (r := l.programStart + (l.dotsRow + i)) (by omega) (by omega) d ?_
-    rwa [back, absorbs _ (by omega)]
+    have ⟨low, high, lt⟩ := at_row dots sboxes rfl fits₃ hi
+    refine h.dot_row low high d ?_
+    rwa [back, absorbs _ lt]
   · intro i hi s m
-    refine (h.sbox_row (r := l.programStart + (l.sboxesRow + i)) (by omega) (by omega)).1 s ?_
-    rwa [back, absorbs _ (by omega)]
+    have ⟨low, high, lt⟩ := at_row sboxes gates rfl fits₄ hi
+    refine (h.sbox_row low high).1 s ?_
+    rwa [back, absorbs _ lt]
   · intro i hi g m
-    refine h.gate_row (r := l.programStart + (l.gatesRow + i)) (by omega) (by omega) g ?_
-    rwa [back, absorbs _ (by omega)]
+    have ⟨low, high, lt⟩ := at_row gates memory rfl fits₅ hi
+    refine h.gate_row low high g ?_
+    rwa [back, absorbs _ lt]
 
 /-- The rows of the commitment, from the hypothesis about the whole program. With the slices
 of `Compiled/Production` this gives the hypotheses of `production_commit2_sound` and

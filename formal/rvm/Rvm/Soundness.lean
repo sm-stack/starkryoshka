@@ -209,8 +209,8 @@ theorem aggregate2_worst_pair : worst2 ∈ admitted2 ∧
   have max : ∀ p ∈ admitted2, cost (strong p) ≤ cost (strong worst2) := by decide +kernel
   refine ⟨by simp only [admitted2, List.mem_cons, true_or, or_true], fun p₁ h₁ p₂ h₂ =>
     total_le_equal (ps := [p₁, p₂]) (pair (max _ h₁) (max _ h₂)), ?_⟩
-  exact Q.RoundsTo.between (lower := ⟨66910778, 2 ^ 155, by decide +kernel⟩)
-    (upper := ⟨66910779, 2 ^ 155, by decide +kernel⟩)
+  exact Q.RoundsTo.between (lower := ⟨66910778, 2 ^ 26, by decide⟩)
+    (upper := ⟨66910779, 2 ^ 26, by decide⟩)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 /-- One child with a `BRIDGE_N22` bridge refuses the worst pair, in either place by
@@ -286,8 +286,8 @@ theorem aggregate4_worst_quad : worst4 ∈ admitted4 ∧
   refine ⟨by simp only [admitted4, List.mem_cons, true_or, or_true],
     fun p₁ h₁ p₂ h₂ p₃ h₃ p₄ h₄ => total_le_equal (ps := [p₁, p₂, p₃, p₄])
       (quad (max _ h₁) (max _ h₂) (max _ h₃) (max _ h₄)), ?_⟩
-  exact Q.RoundsTo.between (lower := ⟨66920226, 2 ^ 155, by decide +kernel⟩)
-    (upper := ⟨66920227, 2 ^ 155, by decide +kernel⟩)
+  exact Q.RoundsTo.between (lower := ⟨66920226, 2 ^ 26, by decide⟩)
+    (upper := ⟨66920227, 2 ^ 26, by decide⟩)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 /-- No four admitted children fit with `BRIDGE_N22` bridges below all of them, and

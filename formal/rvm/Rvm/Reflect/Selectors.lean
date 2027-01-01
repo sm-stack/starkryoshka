@@ -11,6 +11,8 @@ cells, and the theorems are inductions along `belowMod`, `rowAtPoint` and `fromL
 result has the values of `Layout.selectorsAtPoint`, and with the restarts of an aggregate
 those of `markedAtPoint`. The layout `inner` is the one of the machine whose proof is
 verified, and `l` the one of the program. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -123,15 +125,15 @@ def checkPair (x y first : Nat) : Replay (Nat × Nat) := do
 def checkSelectors (inner : Layout) (point : Nat → Nat) : Replay (List Nat) :=
   force inner.rowLog fun n => do
   let complements ← checkComplements p l (cells point n)
-  let comp := fun b => complements.getD b 0
+  let comp := fun b => nth 0 complements b
   let chain := inner.hash + inner.transcript
   let ends ← force (3 * inner.hash) fun e₀ => force (3 * chain) fun e₁ =>
     force (3 * (chain + inner.chain)) fun e₂ => checkResidues p l point comp [e₀, e₁, e₂] n
-  let hash := (ends.2.getD 0 ⟨0, 0, 0⟩).two
-  let transcript := (ends.2.getD 1 ⟨0, 0, 0⟩).two
-  let last := (ends.2.getD 2 ⟨0, 0, 0⟩).two
+  let hash := (nth ⟨0, 0, 0⟩ ends.2 0).two
+  let transcript := (nth ⟨0, 0, 0⟩ ends.2 1).two
+  let last := (nth ⟨0, 0, 0⟩ ends.2 2).two
   let perms ← force (3 * inner.permutations) fun e => checkResidues p l point comp [e] n
-  let rows := perms.2.getD 0 ⟨0, 0, 0⟩
+  let rows := nth ⟨0, 0, 0⟩ perms.2 0
   let s₄ ← checkSub p l transcript hash
   let s₅ ← checkSub p l last transcript
   let s₇ ← checkAt p l point comp 2 n
@@ -142,7 +144,7 @@ def checkSelectors (inner : Layout) (point : Nat → Nat) : Replay (List Nat) :=
   let froms ← checkFroms p l point comp n [inner.programStart, inner.extStart, inner.digitsStart,
     inner.equalityStart, inner.dotsStart, inner.sboxesStart, inner.gatesStart, inner.memoryStart,
     inner.usedRows] none
-  let start := fun i => froms.getD i 0
+  let start := fun i => nth 0 froms i
   let base ← force (point 0) (checkPair p l (start 0) (start 1))
   let ext ← force (point 0) (checkPair p l (start 1) (start 2))
   let s₁₃ ← checkSub p l (start 2) (start 3)
@@ -170,14 +172,14 @@ def checkMarks (inner : Layout) (point : Nat → Nat) : List Nat → Nat → Rep
   | block :: restarts, s => do
     let complements ← checkComplements p l (cells point inner.rowLog)
     let row ← force (turn inner block) fun row => force inner.rowLog
-      (checkAt p l point (fun b => complements.getD b 0) row)
+      (checkAt p l point (fun b => nth 0 complements b) row)
     let s ← checkSum p l [s, row]
     checkMarks inner point restarts s
 
 /-- `marked_at_point`. -/
 def checkMarked (inner : Layout) (restarts : List Nat) (point : Nat → Nat) : Replay (List Nat) := do
   let s ← checkSelectors p l inner point
-  let mark ← checkMarks p l inner point restarts (s.getD 8 0)
+  let mark ← checkMarks p l inner point restarts (nth 0 s 8)
   pure (s.set 8 mark)
 
 end
@@ -216,10 +218,10 @@ private theorem check_below (h : p.Realizes l words a) {r : Nat → Ef} {ends : 
     {all : Residues} (hc : a c = 1 - r b) (hr : a x = r b)
     (hall : ∀ i < 3, a (all.get i) = allMod r ends b i) : ∀ (es : List Nat) (vs : List Residues),
     vs.length = es.length →
-    (∀ k < es.length, ∀ i < 3, a ((vs.getD k ⟨0, 0, 0⟩).get i) = belowMod r ends (es.getD k 0) b i) →
+    (∀ k < es.length, ∀ i < 3, a ((nth ⟨0, 0, 0⟩ vs k).get i) = belowMod r ends (nth 0 es k) b i) →
     (checkBelow p l c x (weight b) b all es vs).Ensures fun out => out.length = es.length ∧
       ∀ k < es.length, ∀ i < 3,
-        a ((out.getD k ⟨0, 0, 0⟩).get i) = belowMod r ends (es.getD k 0) (b + 1) i
+        a ((nth ⟨0, 0, 0⟩ out k).get i) = belowMod r ends (nth 0 es k) (b + 1) i
   | [], [], _, _ => .pure ⟨rfl, fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
   | e :: es, v :: vs, size, hv => by
     have first := hv 0 (Nat.zero_lt_succ _)
@@ -252,13 +254,13 @@ theorem checkResidues_sound (h : p.Realizes l words a) (comps : ∀ b < n, a (co
     (ends : List Nat) : ∀ b ≤ n, (checkResidues p l point comp ends b).Ensures fun s =>
       (∀ i < 3, a (s.1.get i) = allMod (fun b => a (point b)) ends b i) ∧
       s.2.length = ends.length ∧ ∀ k < ends.length, ∀ i < 3,
-        a ((s.2.getD k ⟨0, 0, 0⟩).get i) = belowMod (fun b => a (point b)) ends (ends.getD k 0) b i
+        a ((nth ⟨0, 0, 0⟩ s.2 k).get i) = belowMod (fun b => a (point b)) ends (nth 0 ends k) b i
   | 0, _ => by
     refine .pure ⟨fun i hi => ?_, List.length_map _, fun k hk i _ => ?_⟩
     · match i, hi with
       | 0, _ => exact realizes_one h
       | 1, _ | 2, _ => exact realizes_zero h
-    · rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hk]
+    · rw [nth_eq_get, List.getElem?_map, List.getElem?_eq_getElem hk]
       show a (Residues.get ⟨0, 0, 0⟩ i) = 0
       unfold Residues.get
       split <;> exact realizes_zero h
@@ -341,7 +343,7 @@ theorem checkFroms_sound (h : p.Realizes l words a) (comps : ∀ b < n, a (comp 
     ∀ (ends : List Nat) (last : Option (Nat × Nat)),
     (∀ e v, last = some (e, v) → a v = fromPoint (fun b => a (point b)) n e) →
     (checkFroms p l point comp n ends last).Ensures fun vs => ∀ k < ends.length,
-      a (vs.getD k 0) = fromPoint (fun b => a (point b)) n (ends.getD k 0)
+      a (nth 0 vs k) = fromPoint (fun b => a (point b)) n (nth 0 ends k)
   | [], _, _ => .pure fun _ hk => absurd hk (Nat.not_lt_zero _)
   | e :: ends, last, known => by
     simp only [checkFroms, force_eq]
@@ -394,7 +396,7 @@ private theorem check_sum_two (h : p.Realizes l words a) (x y : Nat) :
 
 private theorem complement_cells (h : p.Realizes l words a) (point : Nat → Nat) (n : Nat) :
     (checkComplements p l (cells point n)).Ensures fun cs => ∀ b < n,
-      a (cs.getD b 0) = 1 - a (point b) :=
+      a (nth 0 cs b) = 1 - a (point b) :=
   (checkComplements_sound h _).mono fun cs all b hb => by
     have := all b (by rwa [cells_length])
     rw [at_cells point hb] at this
@@ -406,15 +408,15 @@ theorem checkSelectors_sound (h : p.Realizes l words a) (inner : Layout) (point 
       ∀ i < Sel.COUNT, at' a s i = inner.selectorsAtPoint (fun b => a (point b)) i := by
   simp only [checkSelectors, force_eq]
   refine (complement_cells h point _).bind fun complements comps => ?_
-  have at'' := fun row => checkAt_sound (comp := fun b => complements.getD b 0) h comps row
+  have at'' := fun row => checkAt_sound (comp := fun b => nth 0 complements b) h comps row
     inner.rowLog (Nat.le_refl _)
-  refine (checkResidues_sound (comp := fun b => complements.getD b 0) h comps _ _
+  refine (checkResidues_sound (comp := fun b => nth 0 complements b) h comps _ _
     (Nat.le_refl _)).bind fun ends ⟨_, _, below⟩ => ?_
-  refine (checkResidues_sound (comp := fun b => complements.getD b 0) h comps _ _
+  refine (checkResidues_sound (comp := fun b => nth 0 complements b) h comps _ _
     (Nat.le_refl _)).bind fun perms ⟨_, _, rows⟩ => ?_
-  have hash : a (ends.2.getD 0 ⟨0, 0, 0⟩).two = _ := below 0 (by show 0 < 3; decide) 2 (by decide)
-  have transcript : a (ends.2.getD 1 ⟨0, 0, 0⟩).two = _ := below 1 (by show 1 < 3; decide) 2 (by decide)
-  have last : a (ends.2.getD 2 ⟨0, 0, 0⟩).two = _ := below 2 (by show 2 < 3; decide) 2 (by decide)
+  have hash : a (nth ⟨0, 0, 0⟩ ends.2 0).two = _ := below 0 (by show 0 < 3; decide) 2 (by decide)
+  have transcript : a (nth ⟨0, 0, 0⟩ ends.2 1).two = _ := below 1 (by show 1 < 3; decide) 2 (by decide)
+  have last : a (nth ⟨0, 0, 0⟩ ends.2 2).two = _ := below 2 (by show 2 < 3; decide) 2 (by decide)
   have row := rows 0 (by show 0 < 1; decide)
   refine (checkSub_sound h _ _).bind fun s₄ e₄ => ?_
   refine (checkSub_sound h _ _).bind fun s₅ e₅ => ?_
@@ -423,7 +425,7 @@ theorem checkSelectors_sound (h : p.Realizes l words a) (inner : Layout) (point 
   refine (at'' _).bind fun before e₀ => ?_
   refine (check_sum_two h _ _).bind fun sum e₁ => ?_
   refine (checkSub_sound h _ _).bind fun s₆ e₆ => ?_
-  refine (checkFroms_sound (comp := fun b => complements.getD b 0) h comps _ none
+  refine (checkFroms_sound (comp := fun b => nth 0 complements b) h comps _ none
     (fun _ _ c => by cases c)).bind fun froms starts => ?_
   have f₀ := starts 0 (by show 0 < 9; decide)
   have f₁ := starts 1 (by show 1 < 9; decide)
@@ -447,7 +449,7 @@ theorem checkSelectors_sound (h : p.Realizes l words a) (inner : Layout) (point 
     fun s₁₉ e₁₉ => ?_
   · by_cases some : 0 < inner.constants
     · rw [show Nat.blt 0 inner.constants = true from Nat.ble_eq_true_of_le some, Bool.cond_true]
-      refine (checkFrom_sound (comp := fun b => complements.getD b 0) h comps _).bind fun rest r => ?_
+      refine (checkFrom_sound (comp := fun b => nth 0 complements b) h comps _).bind fun rest r => ?_
       refine (check_sum_two h _ _).bind fun sum s => (checkSub_sound h _ _).mono fun c o => ?_
       unfold Denotes at o
       rw [o, s, r, e₂₀, f₇]
@@ -463,7 +465,7 @@ theorem checkSelectors_sound (h : p.Realizes l words a) (inner : Layout) (point 
   rw [transcript, hash] at e₄
   rw [last, transcript] at e₅
   rw [transcript, e₀] at e₁
-  rw [show a (perms.2.getD 0 ⟨0, 0, 0⟩).two = _ from row 2 (by decide), e₁] at e₆
+  rw [show a (nth ⟨0, 0, 0⟩ perms.2 0).two = _ from row 2 (by decide), e₁] at e₆
   rw [f₀, f₁] at e₉ e₁₀
   rw [f₁, f₂] at e₁₁ e₁₂
   rw [f₂, f₃] at e₁₃
@@ -509,7 +511,7 @@ private theorem check_marks (h : p.Realizes l words a) (inner : Layout) (point :
   | block :: restarts, s => by
     simp only [checkMarks, force_eq]
     refine (complement_cells h point _).bind fun complements comps => ?_
-    refine (checkAt_sound (comp := fun b => complements.getD b 0) h comps _ _
+    refine (checkAt_sound (comp := fun b => nth 0 complements b) h comps _ _
       (Nat.le_refl _)).bind fun row e => ?_
     refine (check_sum_two h _ _).bind fun sum f => (check_marks h inner point restarts sum).mono
       fun c o => ?_
@@ -523,16 +525,16 @@ theorem checkMarked_sound (h : p.Realizes l words a) (inner : Layout) (restarts 
   refine (checkSelectors_sound h inner point).bind fun s ⟨size, all⟩ => ?_
   refine (check_marks h inner point restarts _).bind fun mark e => .pure
     ⟨by rw [List.length_set, size], fun i hi => ?_⟩
-  have last : a (s.getD 8 0) = _ := all 8 (by decide)
+  have last : a (nth 0 s 8) = _ := all 8 (by decide)
   rw [last] at e
   unfold markedAtPoint at' Sel.HASH_LAST
-  rw [List.getD_eq_getElem?_getD]
+  rw [nth_eq_get]
   by_cases same : i = 8
   · subst same
     rw [List.getElem?_set_self (by rw [size]; exact hi), ite_eq_left rfl]
     exact e
   · rw [List.getElem?_set_ne (fun c => same c.symm), ite_eq_right same,
-      ← List.getD_eq_getElem?_getD]
+      ← nth_eq_get]
     exact all i hi
 
 end

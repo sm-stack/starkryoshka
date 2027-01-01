@@ -12,6 +12,8 @@ through.
 `checkWrapper_sound` gives `ShrinkWrapper` and the part of `ShrinkChecks` about the eight cells,
 for every assignment of the program. `verifyShrink_sound` adds the verifier. So the two
 hypotheses of `shrink_wrapper_sound` about rows follow from `FullProgram.Realizes`. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay

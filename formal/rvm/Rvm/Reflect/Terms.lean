@@ -5,6 +5,8 @@ import Rvm.Reflect.Bus
 `checkTerms` joins the functions `rate`, `requests`, `instructions`, `program_hash` and `chains` of
 `core/rvm/src/air.rs` with the ports of `Rvm.Reflect.Bus`, and `checkLookups` is `lookups`. Every
 function adds to slots that others have begun, so each theorem here is about one addition. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay Bus
@@ -25,8 +27,8 @@ def checkTail (c : AirCells) (beta : List Nat) (base k : Nat) (x y z : Nat) (t :
   let address ← checkSum p l [offset, c.main 52]
   let less ← checkConst p l 18446744069414584320
   let address ← checkMul p l less address
-  let correction ← checkDot p l [(beta.getD 1 0, address), (beta.getD 2 0, d₀), (beta.getD 3 0, d₁),
-    (beta.getD 4 0, d₂)] 0
+  let correction ← checkDot p l [(nth 0 beta 1, address), (nth 0 beta 2, d₀), (nth 0 beta 3, d₁),
+    (nth 0 beta 4, d₂)] 0
   let num ← checkSum p l [t.num, base]
   let den ← checkFma p l (c.sel Sel.TO_CHAIN) correction t.den
   pure ⟨num, den⟩
@@ -35,10 +37,10 @@ def checkTail (c : AirCells) (beta : List Nat) (base k : Nat) (x y z : Nat) (t :
 def checkRateCell (c : AirCells) (beta : List Nat) (gamma less reads address j : Nat) :
     Replay Nat := do
   let offset ← checkConst p l j
-  let tuple ← checkDot p l [(beta.getD 1 0, offset), (beta.getD 2 0, c.next (3 * j)),
-    (beta.getD 3 0, c.next (3 * j + 1)), (beta.getD 4 0, c.next (3 * j + 2))] 1
+  let tuple ← checkDot p l [(nth 0 beta 1, offset), (nth 0 beta 2, c.next (3 * j)),
+    (nth 0 beta 3, c.next (3 * j + 1)), (nth 0 beta 4, c.next (3 * j + 2))] 1
   let on ← checkMul p l less reads
-  let place ← checkMul p l less (beta.getD 1 0)
+  let place ← checkMul p l less (nth 0 beta 1)
   checkDot p l [(place, address), (on, tuple)] gamma
 
 /-- `rate`: the first two ports and the slots from 16 to 19. -/
@@ -76,7 +78,7 @@ def checkAddition (num off tuple : Nat) (t : Slot) : Replay Slot := do
 /-- The three requests of a fold to chain `i`. -/
 def checkRequest (c : AirCells) (beta : List Nat) (four less begins ends on i : Nat)
     (t₀ t₁ t₂ : Slot) : Replay (Slot × Slot × Slot) := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let d := fun k => c.main (3 * (8 + 2 * i) + k)
   let off ← checkMul p l less on
   let place ← checkDot p l [(b 1, c.main (50 + i)), (b 2, c.main (54 + i))] 0
@@ -92,7 +94,7 @@ def checkRequest (c : AirCells) (beta : List Nat) (four less begins ends on i : 
 /-- `requests`, on the slots from 21 on and from 16 on. -/
 def checkRequests (c : AirCells) (g : GroupCells) (beta : List Nat)
     (t₀ t₁ t₂ u₀ u₁ u₂ : Slot) : Replay ((Slot × Slot × Slot) × (Slot × Slot × Slot)) := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let base := c.sel (Sel.BASE + 1)
   let four ← checkConst p l 4
   let shift ← checkConst p l 7
@@ -115,7 +117,7 @@ def checkWord (m : Nat → Nat) (i : Nat) : Replay Nat :=
 /-- `instructions`. -/
 def checkInstruction (inner : Layout) (c : AirCells) (g : GroupCells) (beta : List Nat) (t : Slot) :
     Replay Slot := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let w₀ ← checkWord p l c.main 60
   let w₁ ← checkWord p l c.main 48
   let w₂ ← checkWord p l c.main 52
@@ -138,7 +140,7 @@ def checkInstruction (inner : Layout) (c : AirCells) (g : GroupCells) (beta : Li
 /-- `program_hash`: chunk `j` of a row of constants. -/
 def checkConstantChunk (inner : Layout) (c : AirCells) (beta : List Nat) (two off four j : Nat)
     (t : Slot) : Replay Slot := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let shift ← checkConst p l
     ((inner.programRows + minus (4 * (inner.memoryStart + 1)) + j) % 18446744069414584321)
   let chunk ← checkFma p l four (c.sel Sel.INDEX) shift
@@ -148,7 +150,7 @@ def checkConstantChunk (inner : Layout) (c : AirCells) (beta : List Nat) (two of
 
 /-- `program_hash`: chunk `j` that the next permutation absorbs. -/
 def checkHashChunk (c : AirCells) (beta : List Nat) (two off j : Nat) (t : Slot) : Replay Slot := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let shift ← checkConst p l ((minus 2 + j) % 18446744069414584321)
   let chunk ← checkSum p l [c.sel Sel.INDEX, shift]
   let tuple ← checkDot p l [(b 1, chunk), (b 2, c.next (4 * j)), (b 3, c.next (4 * j + 1)),
@@ -164,7 +166,7 @@ def checkProduct (x y off tuple : Nat) (t : Slot) : Replay Slot := do
 /-- `chains`: the state and the end of this permutation. -/
 def checkOwnState (c : AirCells) (g : GroupCells) (beta : List Nat) (t₀ t₂ : Slot) :
     Replay (Slot × Slot) := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let m := c.main
   let less ← checkConst p l 18446744069414584320
   let off ← checkMul p l less (c.sel Sel.CHAIN)
@@ -185,7 +187,7 @@ def checkOwnState (c : AirCells) (g : GroupCells) (beta : List Nat) (t₀ t₂ :
 /-- `chains`: the state and the start of the next permutation. -/
 def checkNextState (c : AirCells) (g : GroupCells) (beta : List Nat) (t₁ t₃ : Slot) :
     Replay (Slot × Slot) := do
-  let b := fun i => beta.getD i 0
+  let b := fun i => nth 0 beta i
   let m := c.main
   let chain := c.sel Sel.TO_CHAIN
   let less ← checkConst p l 18446744069414584320
@@ -269,7 +271,7 @@ structure RateSlots (a : Assignment) (inner : Layout) (s m n : Nat → Ef) (b ga
   first : r.1.Is a gamma (portTerm inner s m n 0).num (fingerprint b (portTerm inner s m n 0).entry)
   second : r.2.1.Is a gamma (portTerm inner s m n 1).num
     (fingerprint b (portTerm inner s m n 1).entry)
-  rest : ∀ j < 4, (r.2.2.getD j ⟨0, 0⟩).Is a gamma (rateTerm inner s m n j).num
+  rest : ∀ j < 4, (nth ⟨0, 0⟩ r.2.2 j).Is a gamma (rateTerm inner s m n j).num
     (fingerprint b (rateTerm inner s m n j).entry)
 
 private theorem port_print {k : Nat} (hk : k < 2) : fingerprint b (portTerm inner s m n k).entry =

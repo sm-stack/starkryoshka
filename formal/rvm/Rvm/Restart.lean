@@ -344,12 +344,19 @@ theorem batch4_injective {v w : Nat → Ef} {a b c d : Ef}
   have hab := first ab ha hb
   have hac := first ac ha hc
   have had := first ad ha hd
-  have hbc : (v 2 - w 2) + (a + b + c) * (v 3 - w 3) = 0 := cancel bc (by grobner)
-  have hbd : (v 2 - w 2) + (a + b + d) * (v 3 - w 3) = 0 := cancel bd (by grobner)
-  have h3 : v 3 - w 3 = 0 := cancel cd (by grobner)
-  have h2 : v 2 - w 2 = 0 := by grobner
-  have h1 : v 1 - w 1 = 0 := by grobner
-  exact ⟨by grobner, by grobner, by grobner, by grobner⟩
+  have hbc : (v 2 - w 2) + (a + b + c) * (v 3 - w 3) = 0 :=
+    cancel bc (by clear ha hb hc hd had; grobner)
+  have hbd : (v 2 - w 2) + (a + b + d) * (v 3 - w 3) = 0 :=
+    cancel bd (by clear ha hb hc hd hac hbc; grobner)
+  have h3 : v 3 - w 3 = 0 := cancel cd (by clear ha hb hc hd hab hac had; grobner)
+  rw [h3, Semiring.mul_zero, Semiring.add_zero] at hbc hab
+  rw [hbc, Semiring.mul_zero, Semiring.add_zero] at hab
+  have equal {x y : Ef} (h : x - y = 0) : x = y := by clear ha hb hc hd hab hac had hbc hbd h3; grobner
+  have e1 := equal hab
+  have e2 := equal hbc
+  have e3 := equal h3
+  rw [e1, e2, e3] at ha
+  exact ⟨by clear hb hc hd hac had hbd; grobner, e1, e2, e3⟩
 
 /-- Agreement at every `alpha` is agreement of the four values. -/
 theorem batch4_eq_iff {v w : Nat → Ef} : (∀ alpha, batch4 alpha v = batch4 alpha w) ↔
@@ -510,11 +517,23 @@ def be8 (n : Nat) : List Nat :=
   [n / 2 ^ 56 % 256, n / 2 ^ 48 % 256, n / 2 ^ 40 % 256, n / 2 ^ 32 % 256, n / 2 ^ 24 % 256,
     n / 2 ^ 16 % 256, n / 2 ^ 8 % 256, n % 256]
 
+/-- One more digit of two equal numbers. -/
+private theorem next_digit {m n : Nat} (k : Nat) (high : m / (k * 256) = n / (k * 256))
+    (low : m / k % 256 = n / k % 256) : m / k = n / k := by
+  rw [← Nat.div_add_mod (m / k) 256, ← Nat.div_add_mod (n / k) 256, Nat.div_div_eq_div_mul,
+    Nat.div_div_eq_div_mul, high, low]
+
 private theorem be8_append {m n : Nat} {s t : List Nat} (hm : m < 2 ^ 64) (hn : n < 2 ^ 64)
     (h : be8 m ++ s = be8 n ++ t) : m = n ∧ s = t := by
   simp only [be8, List.cons_append, List.nil_append, List.cons.injEq] at h
   obtain ⟨h0, h1, h2, h3, h4, h5, h6, h7, e⟩ := h
-  exact ⟨by omega, e⟩
+  have top : m / (2 ^ 56 * 256) = n / (2 ^ 56 * 256) :=
+    (Nat.div_eq_of_lt hm).trans (Nat.div_eq_of_lt hn).symm
+  have h := next_digit (2 ^ 8) (next_digit (2 ^ 16) (next_digit (2 ^ 24) (next_digit (2 ^ 32)
+    (next_digit (2 ^ 40) (next_digit (2 ^ 48) (next_digit (2 ^ 56) top h0) h1) h2) h3) h4) h5) h6
+  have h := next_digit 1 h (by rw [Nat.div_one, Nat.div_one]; exact h7)
+  rw [Nat.div_one, Nat.div_one] at h
+  exact ⟨h, e⟩
 
 private theorem be8_flat : ∀ {xs ys : List Nat} {s t : List Nat}, xs.length = ys.length →
     (∀ x ∈ xs, x < 2 ^ 64) → (∀ y ∈ ys, y < 2 ^ 64) →

@@ -1,8 +1,12 @@
+import Rvm.Reflect.Table
+
 /-! The data of a certificate for one recursive verifier, and for a shrink program.
 
 `core/rvm/src/aggregate/tests/lean_certificate.rs` writes it, and `Rvm.Reflect.Certificate` and
-`Rvm.Reflect.Wrapper` check it. This module has only the types, so the exported data does not
-depend on the checks. It imports nothing. -/
+`Rvm.Reflect.Wrapper` check it. This module has only the types and the format of the references,
+so the exported data does not depend on the checks. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 /-- A reference of the compiler to one row or cell of the program. -/
@@ -17,6 +21,34 @@ inductive Evidence where
   | digit (k : Nat)
   /-- Constant `k` of the program, in cell `16 + k`. -/
   | constant (k : Nat)
+
+/-! ## References in numerals
+
+Lean elaborates a numeral much faster than 24 terms, so the exporter packs the references. No
+theorem is about this format: a reference that is read wrong makes a check fail. -/
+
+/-- One of six values, by a numeral. -/
+private def choose {α : Type} (x₀ x₁ x₂ x₃ x₄ x₅ : α) (i : Nat) : α :=
+  Nat.rec (motive := fun _ => α) x₀ (fun i _ => Nat.rec (motive := fun _ => α) x₁
+    (fun i _ => Nat.rec (motive := fun _ => α) x₂ (fun i _ => Nat.rec (motive := fun _ => α) x₃
+      (fun i _ => Nat.rec (motive := fun _ => α) x₄ (fun _ _ => x₅) i) i) i) i) i
+
+/-- The reference with this code: its kind in the lowest three bits, and above them its index. -/
+def unpackItem (code : Nat) : Evidence :=
+  choose (.digit (Nat.div code 8)) (.gate (Nat.div code 8)) (.constant (Nat.div code 8))
+    (.dot (Nat.div code 8)) (.sbox (Nat.div code 8)) (.digit (Nat.div code 8)) (Nat.mod code 8)
+
+/-- At most `n` references with 16 bits each, from the lowest one up, and then the others. No code
+is zero. -/
+def unpackWord (n : Nat) : Nat → List Evidence → List Evidence :=
+  Nat.rec (motive := fun _ => Nat → List Evidence → List Evidence) (fun _ rest => rest)
+    (fun _ next w rest => Bool.rec (motive := fun _ => List Evidence)
+      (unpackItem (Nat.mod w 65536) :: next (Nat.shiftRight w 16) rest)
+      rest (Nat.beq w 0)) n
+
+/-- The references of numerals with 24 of them each. -/
+def unpackEvidence (ws : List Nat) : List Evidence :=
+  List.rec (motive := fun _ => List Evidence) [] (fun w _ rest => unpackWord 24 w rest) ws
 
 /-- The rows that the steps of each part use, in the order of the steps. -/
 structure Sections where

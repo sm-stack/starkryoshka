@@ -11,6 +11,8 @@ large table costs the kernel one comparison for each row.
 
 `ProofCells` and `RunCells` have the addresses of a proof and of the challenges. With an
 assignment they give a `VerifierProof` and a `Run`, and the theorems are about those. -/
+noncomputable section
+
 namespace Rvm.Reflect
 
 open Replay
@@ -286,8 +288,8 @@ def checkAux (aux : Nat → Nat) (eta : Nat) (squares : List Nat) : Replay Nat :
   let sum ← checkHorner p l eta (cells aux 3)
   let pairs ← checkHorner p l eta (cells (fun i => aux (3 + i)) 36)
   let next ← checkHorner p l eta (cells (fun i => aux (39 + i)) 3)
-  let place ← checkMul p l (squares.getD 2 0) (squares.getD 4 0)
-  checkDot p l [(place, pairs), (squares.getD 6 0, next)] sum
+  let place ← checkMul p l (nth 0 squares 2) (nth 0 squares 4)
+  checkDot p l [(place, pairs), (nth 0 squares 6, next)] sum
 
 end
 
@@ -320,9 +322,9 @@ theorem checkAux_sound (h : p.Realizes l words a) (aux : Nat → Nat) (eta : Nat
   refine (checkHorner_sound h _ _ _).bind fun next n => ?_
   refine (checkMul_sound h _ _).bind fun place e => ?_
   refine (checkDot_sound h _ _).mono fun c o => ?_
-  have p₂ : a (squares.getD 2 0) = _ := powers 2 (by decide)
-  have p₄ : a (squares.getD 4 0) = _ := powers 4 (by decide)
-  have p₆ : a (squares.getD 6 0) = _ := powers 6 (by decide)
+  have p₂ : a (nth 0 squares 2) = _ := powers 2 (by decide)
+  have p₄ : a (nth 0 squares 4) = _ := powers 4 (by decide)
+  have p₆ : a (nth 0 squares 6) = _ := powers 6 (by decide)
   unfold Denotes at *
   simp only [o, pairSum, e, s, q, n, p₂, p₄, p₆, RecursiveVerifier.auxValue]
   grobner
@@ -389,7 +391,7 @@ def checkClaims (s : WhirSchedule) (π : ProofCells) (run : RunCells) (auxValue 
 end
 
 /-- Cell `t` of list `i`. -/
-def at₂ (cells : List (List Nat)) (i t : Nat) : Nat := (cells.getD i []).getD t 0
+def at₂ (cells : List (List Nat)) (i t : Nat) : Nat := nth 0 (nth [] cells i) t
 
 section
 variable {p : FullProgram} {l : Layout} {words : Nat → Fp} {a : Assignment}
@@ -598,7 +600,7 @@ private theorem check_minus (h : p.Realizes l words a) : ∀ vs hs : List Nat, h
 private theorem at_append (xs ys : List Nat) (i : Nat) :
     at' a (xs ++ ys) i = if i < xs.length then at' a xs i else at' a ys (i - xs.length) := by
   unfold at'
-  simp only [List.getD_eq_getElem?_getD]
+  simp only [nth_eq_get]
   split
   · next lt => rw [List.getElem?_append_left lt]
   · next ge => rw [List.getElem?_append_right (Nat.le_of_not_lt ge)]
@@ -707,18 +709,18 @@ def checkFunctional (rowLog : Nat) (point : Nat → Nat) (squares : List Nat) (c
   let cols := cells (fun b => coins (rowLog + b)) 6
   let less ← checkComplements p l cols
   let factors ← checkColumnFactors p l cols squares less
-  let four ← checkMul p l (factors.getD 0 0) (factors.getD 1 0)
-  let eight ← checkMul p l four (factors.getD 2 0)
-  let sixteen ← checkMul p l eight (factors.getD 3 0)
-  let most ← checkMul p l sixteen (factors.getD 4 0)
-  let all ← checkMul p l most (factors.getD 5 0)
-  let first ← checkMul p l (less.getD 4 0) sixteen
-  let second ← checkMul p l (less.getD 2 0) (less.getD 3 0)
+  let four ← checkMul p l (nth 0 factors 0) (nth 0 factors 1)
+  let eight ← checkMul p l four (nth 0 factors 2)
+  let sixteen ← checkMul p l eight (nth 0 factors 3)
+  let most ← checkMul p l sixteen (nth 0 factors 4)
+  let all ← checkMul p l most (nth 0 factors 5)
+  let first ← checkMul p l (nth 0 less 4) sixteen
+  let second ← checkMul p l (nth 0 less 2) (nth 0 less 3)
   let second ← checkMul p l second four
-  let scale ← checkMul p l (cols.getD 4 0) (squares.getD 4 0)
+  let scale ← checkMul p l (nth 0 cols 4) (nth 0 squares 4)
   let leading ← checkFma p l second scale first
-  let leading ← checkMul p l leading (less.getD 5 0)
-  let leading ← checkMul p l leading (squares.getD 6 0)
+  let leading ← checkMul p l leading (nth 0 less 5)
+  let leading ← checkMul p l leading (nth 0 squares 6)
   checkDot p l [(k.equal, all), (k.shifted, leading)] 0
 
 end
@@ -812,13 +814,13 @@ theorem checkFunctional_sound (h : p.Realizes l words a) (rowLog : Nat) (point c
   refine (check_column_factors h _ _ _).bind fun factors fs => ?_
   rw [cells_length, size, lsize] at fs
   have col (i : Nat) (hi : i < 6) := at_cells (a := a) (fun b => coins (rowLog + b)) hi
-  have less' (i : Nat) (hi : i < 6) : a (less.getD i 0) = 1 - a (coins (rowLog + i)) :=
+  have less' (i : Nat) (hi : i < 6) : a (nth 0 less i) = 1 - a (coins (rowLog + i)) :=
     (ls i hi).trans (congrArg _ (col i hi))
-  have factor (i : Nat) (hi : i < 6) : a (factors.getD i 0) =
+  have factor (i : Nat) (hi : i < 6) : a (nth 0 factors i) =
       a (coins (rowLog + i)) * pow2 eta i + (1 - a (coins (rowLog + i))) :=
     (fs i hi (by omega) hi).trans (by rw [col i hi, powers i (by omega), ls i hi, col i hi])
-  have square (i : Nat) (hi : i ≤ 6) : a (squares.getD i 0) = pow2 eta i := powers i hi
-  have col₄ : a ((cells (fun b => coins (rowLog + b)) 6).getD 4 0) = _ := col 4 (by decide)
+  have square (i : Nat) (hi : i ≤ 6) : a (nth 0 squares i) = pow2 eta i := powers i hi
+  have col₄ : a (nth 0 (cells (fun b => coins (rowLog + b)) 6) 4) = _ := col 4 (by decide)
   refine (checkMul_sound h _ _).bind fun four e₁ => ?_
   refine (checkMul_sound h _ _).bind fun eight e₂ => ?_
   refine (checkMul_sound h _ _).bind fun sixteen e₃ => ?_
@@ -958,7 +960,7 @@ theorem checkTotal_sound (h : p.Realizes l words a) : ∀ n cs total,
     grobner
 
 private theorem flat_sum : ∀ sums : List (List Nat), cellSum a (flat sums) =
-    sumTo (fun i => cellSum a (sums.getD i [])) sums.length
+    sumTo (fun i => cellSum a (nth [] sums i)) sums.length
   | [] => rfl
   | xs :: rest => by
     rw [flat, cell_sum_append, flat_sum rest, List.length_cons, sumTo_front]
@@ -966,7 +968,7 @@ private theorem flat_sum : ∀ sums : List (List Nat), cellSum a (flat sums) =
 
 /-- The lists have one cell for every claim. -/
 def ClaimShape (s : WhirSchedule) (sums : List (List Nat)) : Prop :=
-  sums.length = s.rounds ∧ ∀ i < s.rounds, (sums.getD i []).length = s.claims i
+  sums.length = s.rounds ∧ ∀ i < s.rounds, (nth [] sums i).length = s.claims i
 
 theorem checkTerminal_sound (h : p.Realizes l words a) (inner : Layout) (s : WhirSchedule)
     (π : ProofCells) (run : RunCells) (o : Openings) (coins : Nat → Nat) {squares : List Nat}

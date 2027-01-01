@@ -39,10 +39,11 @@ No claim covers the following. Each is an assumption of the security argument.
     That the lists in `Compiled.Air` are its output without repeated operations, and that
     `AirOp.value` is what `Native` computes for each of the four operations, is checked or read off in
     Rust. The functions are generic, and a branch of them depends on a value only through `absent` and
-    through a missing inverse, which the next items are about. Other layouts have no recorded run, and
-    neither has `evaluate_one_tree`, the evaluation for machines without pair columns
-    (`verify_one_tree` in `proof.rs`). The fixed n19 core has another layout and uses this function,
-    so no claim covers it.
+    through a missing inverse, which the next items are about. Other layouts have no recorded run.
+    Neither have the two constraints for machines without pair columns, so no claim covers them. One
+    is `evaluate_one_tree`, for the generic one-tree machine (`verify_one_tree` in `proof.rs`). The
+    other is that of the deployed fixed n19 core, `evaluate_with` and `evaluate_bound` in `fixed.rs`,
+    which call `block_constraints` of `air.rs` and add wiring of their own.
   - *Poles.* The equality for the public sum is about total arithmetic, where the inverse of zero is
     zero (`AirOp.inverse`). Rust has no such inverse. If one of the nine public denominators is zero,
     `Relation::new` returns `None`, and `relation` in `proof.rs` rejects. So the claim is about the
@@ -52,10 +53,11 @@ No claim covers the following. Each is an assumption of the security argument.
     the challenges, the public words and the point. `Verifier.rowValue` and the checks of the
     compiled programs restate this for the two verifiers. The provers have two implementations of
     `Arith` of their own, which only matter for completeness. `ProverArith` in
-    `proof/prover_arith.rs` skips a block like `Native`, if the value of its guard is zero. `Graph`
-    in `prover/prover-cuda/src/rows/program.rs` builds a program for all rows and skips a block only
-    if its guard is the constant zero. First proofs have relations of their own (`proof/late.rs`),
-    and no claim is about them.
+    `proof/prover_arith.rs` skips a block like `Native`, if the value of its guard is zero. The CUDA
+    prover builds one program for each selector mask (`trace` in `prover/prover-cuda/src/rows.rs`,
+    on the recorder `Graph`). A mask has the selectors that are not zero on all rows of a range, and
+    the others become the constant zero. `Graph` skips a block only if its guard is this constant.
+    First proofs have relations of their own (`proof/late.rs`), and no claim is about them.
   - *Skipped blocks.* `Native::absent` leaves out a block if its guard is zero.
     `native_skips_exact` says when the value is the same, for guards that are written by hand. This
     holds on every row of a valid machine. But `verify` evaluates at a random point, and
