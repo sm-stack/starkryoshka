@@ -5,7 +5,8 @@ import Rvm.Field
 /-! The error budget of both aggregates, as in `soundcalc_wrapper/aggregate.py`.
 
 `Compiled/Budget` has the exact errors that `soundcalc` computes for each layer
-and each kind of child. They are inputs here. The error of the aggregate itself
+and each kind of child. They are inputs here. `Rvm.Soundcalc.RvmLayer` proves those
+of the recursion machine. The error of the aggregate itself
 is computed again from the exported layouts. The theorems add the layers in
 exact arithmetic for every batch of admitted children, and show which children
 and bridges do not fit. This module is constructive. -/

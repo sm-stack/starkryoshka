@@ -33,6 +33,30 @@ theorem constructive_security_claims : Spec.ConstructiveClaims where
       weak_first_proofs_refused_k4, leanpcs_end_to_end_refused_k4,
       fun _ => leanpcs_client_refused_k4⟩
   budget_k2_single_chain_bridge_fits := ⟨admitted2_split, single_chain_bridge_fits_k2⟩
+  soundcalc_outward_rounding_and_work :=
+    ⟨fun b => ⟨Soundcalc.invRoot_sq_ge b, Soundcalc.invRoot_tight b⟩,
+      fun _ _ _ _ _ _ _ h => ⟨Soundcalc.miss_mono h, Soundcalc.listSize_mono h,
+        Soundcalc.errorLinear_mono h, Soundcalc.errorPowers_mono h⟩,
+      fun _ pos => ⟨fun _ _ => Soundcalc.WhirConfig.whirUnionAt_mono pos,
+        fun _ => Soundcalc.WhirConfig.whirUnionAt_le_whirUnion pos⟩,
+      fun _ _ _ pos root strict =>
+        ⟨strict.factor_lt root, strict.miss_lt_one, Soundcalc.rho_lt_miss_sq pos root⟩,
+      fun _ _ _ _ _ => Soundcalc.errorLinearGamma_le,
+      Soundcalc.WhirConfig.exactListSizeSq_le, fun _ _ _ => Soundcalc.WhirConfig.excluded_ge,
+      fun w h => ⟨Soundcalc.grinding_count w, Soundcalc.grinding_prob_eq h⟩⟩
+  soundcalc_rvm_layers_derived :=
+    have ⟨⟨blocks, paths⟩, two, four⟩ := Soundcalc.aggregate_permutations_exact
+    ⟨rfl, fun s hs => ⟨Soundcalc.all_rvm_schedules_valid s hs, fun i hi =>
+        ⟨(Soundcalc.all_rvm_schedules_valid s hs).1.radius i hi |>.1,
+          Soundcalc.rvm_roots_exact s hs i hi⟩⟩,
+      ⟨Soundcalc.aggBridgeN22_derived, Soundcalc.aggShrinkN20_derived,
+        Soundcalc.singleBridgeN22_derived, Soundcalc.shrinkN20_derived,
+        Soundcalc.aggBridgePcs_derived⟩,
+      ⟨Soundcalc.aggregateLayer2_derived.1, Soundcalc.aggregateLayer2_derived.2,
+        Soundcalc.aggregateLayer4_derived.1, Soundcalc.aggregateLayer4_derived.2⟩,
+      Soundcalc.agg_johnson_m_optimal,
+      ⟨blocks, paths, blocks ▸ paths ▸ two, blocks ▸ paths ▸ four⟩,
+      Soundcalc.rvm_sizes_agree⟩
   rust_lean_drift_sample_matches :=
     ⟨compiled_digits_agree, compiled_capacity_agrees, compiled_hash_end_agrees, fun i hi =>
       ⟨compiled_selectors_agree.1 i hi, compiled_selectors_agree.2 i hi⟩,

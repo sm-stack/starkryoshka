@@ -34,8 +34,17 @@ instance (a b : Q) : Decidable (a < b) :=
 instance (a b : Q) : Decidable (a ≈ b) :=
   inferInstanceAs (Decidable (a.num * b.den = b.num * a.den))
 
+/-- `a - b`, or zero if `b` is larger. `sub_add_cancel` says that it is the difference if
+`b ≤ a`. -/
+instance : Sub Q :=
+  ⟨fun a b => ⟨a.num * b.den - b.num * a.den, a.den * b.den, Nat.mul_pos a.den_pos b.den_pos⟩⟩
+
 /-- `2^(-k)`. -/
 def pow2 (k : Nat) : Q := ⟨1, 2 ^ k, Nat.two_pow_pos k⟩
+
+/-- `a / d` for a positive `d`. A zero denominator counts as one, so a definition with it is
+only meaningful where `d` is positive. -/
+def over (a d : Nat) : Q := ⟨a, max d 1, Nat.lt_of_lt_of_le Nat.one_pos (Nat.le_max_right d 1)⟩
 
 def sum : List Q → Q
   | [] => 0
@@ -125,6 +134,11 @@ theorem mul_comm (a b : Q) : a * b ≈ b * a := by
   show a.num * b.num * (b.den * a.den) = b.num * a.num * (a.den * b.den)
   rw [Nat.mul_comm a.num, Nat.mul_comm b.den]
 
+theorem mul_assoc (a b c : Q) : a * b * c ≈ a * (b * c) := by
+  show a.num * b.num * c.num * (a.den * (b.den * c.den)) =
+    a.num * (b.num * c.num) * (a.den * b.den * c.den)
+  rw [Nat.mul_assoc a.num, Nat.mul_assoc a.den]
+
 theorem mul_le_mul_right {a b : Q} (h : a ≤ b) (c : Q) : a * c ≤ b * c := by
   show a.num * c.num * (b.den * c.den) ≤ b.num * c.num * (a.den * c.den)
   have := Nat.mul_le_mul_right (c.num * c.den) (le_iff.1 h)
@@ -137,10 +151,73 @@ theorem mul_congr_left {a b : Q} (h : a ≈ b) (c : Q) : c * a ≈ c * b :=
   eqv_iff_le_le.2 ⟨mul_le_mul_left (eqv_iff_le_le.1 h).1 c,
     mul_le_mul_left (eqv_iff_le_le.1 h).2 c⟩
 
+theorem mul_le_mul {a b c d : Q} (h : a ≤ b) (h' : c ≤ d) : a * c ≤ b * d :=
+  le_trans (mul_le_mul_right h c) (mul_le_mul_left h' b)
+
+theorem mul_congr {a b c d : Q} (h : a ≈ b) (h' : c ≈ d) : a * c ≈ b * d :=
+  eqv_iff_le_le.2 ⟨mul_le_mul (eqv_iff_le_le.1 h).1 (eqv_iff_le_le.1 h').1,
+    mul_le_mul (eqv_iff_le_le.1 h).2 (eqv_iff_le_le.1 h').2⟩
+
 theorem pow_le_pow {a b : Q} (h : a ≤ b) (k : Nat) : a ^ k ≤ b ^ k := by
   show a.num ^ k * b.den ^ k ≤ b.num ^ k * a.den ^ k
   rw [← Nat.mul_pow, ← Nat.mul_pow]
   exact Nat.pow_le_pow_left h k
+
+/-- Squares compare like their roots. -/
+theorem le_of_sq_le {a b : Q} (h : a ^ 2 ≤ b ^ 2) : a ≤ b := by
+  have h : a.num ^ 2 * b.den ^ 2 ≤ b.num ^ 2 * a.den ^ 2 := h
+  rw [← Nat.mul_pow, ← Nat.mul_pow] at h
+  exact (Nat.pow_le_pow_iff_left (by decide)).1 h
+
+theorem sub_le_sub_right {a b : Q} (h : a ≤ b) (c : Q) : a - c ≤ b - c := by
+  show (a.num * c.den - c.num * a.den) * (b.den * c.den) ≤
+    (b.num * c.den - c.num * b.den) * (a.den * c.den)
+  rw [Nat.sub_mul, Nat.sub_mul]
+  have same : c.num * a.den * (b.den * c.den) = c.num * b.den * (a.den * c.den) := by
+    simp only [Nat.mul_comm, Nat.mul_left_comm]
+  have := Nat.mul_le_mul_right (c.den * c.den) (le_iff.1 h)
+  rw [same]
+  refine Nat.sub_le_sub_right ?_ _
+  simpa only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm] using this
+
+/-- A larger number leaves less. -/
+theorem sub_le_sub_left {a b : Q} (h : a ≤ b) (c : Q) : c - b ≤ c - a := by
+  show (c.num * b.den - b.num * c.den) * (c.den * a.den) ≤
+    (c.num * a.den - a.num * c.den) * (c.den * b.den)
+  rw [Nat.sub_mul, Nat.sub_mul]
+  have same : c.num * b.den * (c.den * a.den) = c.num * a.den * (c.den * b.den) := by
+    simp only [Nat.mul_comm, Nat.mul_left_comm]
+  have := Nat.mul_le_mul_right (c.den * c.den) (le_iff.1 h)
+  rw [same]
+  refine Nat.sub_le_sub_left ?_ _
+  simpa only [Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm] using this
+
+/-- `-` is the difference wherever there is one. -/
+theorem sub_add_cancel {a b : Q} (h : b ≤ a) : a - b + b ≈ a := by
+  show ((a.num * b.den - b.num * a.den) * b.den + b.num * (a.den * b.den)) * a.den =
+    a.num * (a.den * b.den * b.den)
+  have part : b.num * (a.den * b.den) = b.num * a.den * b.den := (Nat.mul_assoc ..).symm
+  rw [part, ← Nat.add_mul, Nat.sub_add_cancel h]
+  simp only [Nat.mul_comm, Nat.mul_left_comm]
+
+theorem sub_mul (a b c : Q) : (a - b) * c ≈ a * c - b * c := by
+  show (a.num * b.den - b.num * a.den) * c.num * (a.den * c.den * (b.den * c.den)) =
+    (a.num * c.num * (b.den * c.den) - b.num * c.num * (a.den * c.den)) *
+      (a.den * b.den * c.den)
+  rw [Nat.sub_mul, Nat.sub_mul, Nat.sub_mul]
+  congr 1 <;> simp only [Nat.mul_comm, Nat.mul_left_comm]
+
+theorem sub_congr {a b c d : Q} (h : a ≈ b) (h' : c ≈ d) : a - c ≈ b - d :=
+  eqv_iff_le_le.2
+    ⟨le_trans (sub_le_sub_right (eqv_iff_le_le.1 h).1 c) (sub_le_sub_left (eqv_iff_le_le.1 h').2 b),
+      le_trans (sub_le_sub_right (eqv_iff_le_le.1 h).2 d)
+        (sub_le_sub_left (eqv_iff_le_le.1 h').1 a)⟩
+
+/-- A smaller positive denominator makes a larger fraction. -/
+theorem over_le_over {a d d' : Nat} (pos : 0 < d') (h : d' ≤ d) : over a d ≤ over a d' := by
+  show a * max d' 1 ≤ a * max d 1
+  rw [Nat.max_eq_left pos, Nat.max_eq_left (Nat.le_trans pos h)]
+  exact Nat.mul_le_mul_left a h
 
 /-! ## Sums -/
 
@@ -163,6 +240,14 @@ theorem sum_flatMap {α : Type} (f : α → List Q) (l : List α) :
   induction l with
   | nil => exact eqv_refl _
   | cons a l ih => exact eqv_trans (sum_append (f a) _) (add_congr (eqv_refl _) ih)
+
+/-- Sums compare term by term. -/
+theorem sum_map_le {α : Type} {f g : α → Q} {l : List α} (h : ∀ a ∈ l, f a ≤ g a) :
+    sum (l.map f) ≤ sum (l.map g) := by
+  induction l with
+  | nil => exact le_refl _
+  | cons a l ih =>
+    exact add_le_add (h a List.mem_cons_self) (ih fun c hc => h c (List.mem_cons_of_mem _ hc))
 
 private theorem succ_mul (n : Nat) (a : Q) : ((n + 1 : Nat) : Q) * a ≈ a + (n : Q) * a := by
   show (n + 1) * a.num * (a.den * (1 * a.den)) =

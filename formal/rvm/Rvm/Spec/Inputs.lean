@@ -141,8 +141,22 @@ No claim covers the following. Each is an assumption of the security argument.
 - **What a valid proof means.** No claim derives a trace of the child from
   `Verifier.Accepts` or from `Checks false`. That is the soundness of the zerocheck and of
   WHIR, whose error `soundcalc` computes.
-- **Lower layers.** The errors in `Budget` are results of `soundcalc`. Their
-  derivation, and that a real child has the errors of its profile, is not proved.
+- **Lower layers.** `soundcalc_rvm_layers_derived` computes the errors of the recursion layers
+  with two tables from the exported schedules: both bridges, the child, the n20 shrink proof of
+  the frozen tail and the aggregate. So `aggBridgeN22`, `aggShrinkN20`, `singleBridgeN22`, `shrinkN20`, `aggBridgePcs`,
+  `aggregateLayer2` and `aggregateLayer4` of `Budget` are no inputs of the argument. What is left:
+  - *Other fractions.* The errors of all first proofs and clients, and of the last two frozen
+    layers `fixedN19` and `stageBN17`, are results of `soundcalc`. That a real child has the
+    errors of its profile is not proved.
+  - *The theorems of the papers.* `Rvm.Soundcalc` evaluates the bounds of BCHKS25 (Theorem 4.2)
+    and of WHIR (Theorem 5.2). It proves that they are rounded outward and that the parameters are
+    in their range. That they bound the error of an opening is assumed. The same holds for the
+    errors of the zerocheck, of LogUp and of the last equation in `RvmLayer`.
+  - *Transcription.* The formulas restate `whir_jbr.py`, `rvm.py` and `aggregate.py` by hand. Lean
+    checks that they give the fractions of `Budget` for the four schedules. Nothing in this
+    repository compares them for other ones. The multiplicities `explicit_m` are literals in
+    `RvmLayer`. They belong to the analysis and not to a proof, and the bound holds for each one in
+    the strict regime.
 - **Fiat–Shamir and extraction.** That a false aggregate implies one of the added
   errors needs the random oracle model and an extractor through the recursion. -/
 namespace Rvm
@@ -203,9 +217,14 @@ abbrev childLayout : Layout := Compiled.Verifier.Child.layout
 abbrev childSchedule : WhirSchedule := Compiled.Verifier.Child.schedule
 /-- The schedule of `Policy::AGG_BRIDGE_N22`, for the proofs of both aggregates themselves. -/
 abbrev aggregateSchedule : WhirSchedule := Compiled.Verifier.Bridge.schedule
+/-- The schedules of `Policy::BRIDGE_N22` and `Policy::SHRINK_N20`. Only the budget uses them:
+the first below a single chain, the second for the last shrink proof above an aggregate. -/
+abbrev singleBridgeSchedule : WhirSchedule := Compiled.Verifier.SingleBridge.schedule
+abbrev shrinkSchedule : WhirSchedule := Compiled.Verifier.Shrink.schedule
 
 /-! ## Budget, from `soundcalc`
 
+`soundcalc_rvm_layers_derived` proves the fractions of the recursion layers with two tables.
 The tests also compare the frozen tail (`shrinkN20`, `fixedN19`, `stageBN17`) and
 `singleBridgeN22` with the pins of S-28 in
 `tarn/l1-verifier/soundness/BeepVmless/Pins.lean`, and the relation sizes with

@@ -1353,7 +1353,17 @@ fn verifier() -> String {
     out += "end Child\n\n\
         /-! `Aggregate::KEY.policy`, which is that of `Aggregate4::KEY`. -/\nnamespace Bridge\n";
     schedule(&mut out, &ok(policy.schedule()));
-    out += "end Bridge\n\n/-! The keys of both aggregates, without their programs. -/\n";
+    out += "end Bridge\n\n\
+        /-! `Policy::BRIDGE_N22` and `Policy::SHRINK_N20`, with the work of a single chain. -/\n";
+    for (name, policy) in [
+        ("SingleBridge", Policy::BRIDGE_N22),
+        ("Shrink", Policy::SHRINK_N20),
+    ] {
+        ok(writeln!(out, "namespace {name}"));
+        schedule(&mut out, &ok(policy.schedule()));
+        ok(writeln!(out, "end {name}"));
+    }
+    out += "\n/-! The keys of both aggregates, without their programs. -/\n";
     description(&mut out, "Two", &Aggregate::KEY);
     description(&mut out, "Four", &Aggregate4::KEY);
     out += "\n/-! A proof of a small machine. -/\nnamespace Sample\n";

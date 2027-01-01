@@ -280,7 +280,8 @@ The following obligations are specific to aggregation.
   That an accepted trace exists is not mechanized, and neither is that a proof exists which
   the model of the native verifier accepts. The step from many challenges to one,
   Fiat–Shamir, and the soundness of the zerocheck and WHIR of a child are outside. So the
-  package does not prove that the children are valid. The lower layers of `soundcalc`, the
+  package does not prove that the children are valid. The errors that `soundcalc` computes for
+  first proofs, clients and the last two frozen layers, the theorems behind its formulas, the
   Solidity contracts and the step from the Tarn verifier to S-28 are outside as well. The
   claims with all hypotheses are in
   [`Spec/Claims.lean`](../formal/rvm/Rvm/Spec/Claims.lean).
@@ -290,9 +291,8 @@ The following obligations are specific to aggregation.
   - *Admission.* Every combination and order of admitted profiles has at least
     131 bits in each wrapper layer below L1 and at least 129 bits in total. The
     profiles are records of errors that `soundcalc` computed. That a child proof has
-    the errors of its profile is not proved. Lean adds the error of the aggregate
-    layer from the exported layout, the imported commitment error and bits of work,
-    and literals for the constraint count, degree and lookup terms.
+    the errors of its profile is not proved. Lean computes the error of the aggregate
+    layer from the exported layout and schedule.
   - *Worst cases.* The largest sums round to 129.004265 and 129.004061 bits.
   - *Refused bridges.* For two children, one `BRIDGE_N22` bridge in the worst
     pair, and two below any pair of the twelve profiles above. For four, one in
@@ -303,10 +303,23 @@ The following obligations are specific to aggregation.
   - *Refused clients.* Any four leanPCS children with their clients, and one of
     them with more work next to three of the worst admitted children.
 
-  The errors of the WHIR schedules, the frozen tail, the first proofs and the
-  clients are inputs. A test compares them byte for byte with `soundcalc`, and the
-  frozen tail with the pins of S-28. The reduction from a false aggregate to the
-  summed events is assumed.
+  - *Recursion layers with two tables.* The errors of both bridges, the n20 child, the n20
+    layer of the frozen tail and the aggregate are computed in Lean from the schedules that
+    Rust exports and the multiplicities 17, 11, 4 and 6 of their analysis. They equal those
+    of `soundcalc` as fractions (`soundcalc_rvm_layers_derived`). Each schedule passes the
+    checks of `soundcalc`, with every round in the strict Johnson regime. Their rates are
+    even powers of 1/2, so no square root in these errors is rounded.
+  - *Outward rounding.* For all parameters, the formulas grow with the bound for
+    `1 / sqrt(rate)`, and the bound in use is at least the root. So rounding never gives a
+    smaller error than the exact formula. The share of field elements that pass `w ≤ 32`
+    bits of work is exactly `2^-w (1 + (2^w - 1) / p)`
+    (`soundcalc_outward_rounding_and_work`).
+
+  The errors of the first proofs, the clients, the fixed n19 circuit and the n17 verifier
+  are inputs. A test compares them byte for byte with `soundcalc`, and the frozen tail with
+  the pins of S-28. The theorems of BCHKS25 and WHIR, which say that the formulas bound the
+  errors of an opening, are assumed, and so is the reduction from a false aggregate to the
+  summed events.
 
 ### Four children
 

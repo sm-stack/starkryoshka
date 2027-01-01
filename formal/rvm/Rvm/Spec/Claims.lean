@@ -18,6 +18,9 @@ import Rvm.Frobenius
 import Rvm.Schedule
 import Rvm.Verifier
 import Rvm.Children
+import Rvm.Soundcalc.Jbr
+import Rvm.Soundcalc.Whir
+import Rvm.Soundcalc.RvmLayer
 
 /-! What this package proves about the two aggregates.
 
@@ -204,6 +207,90 @@ structure ConstructiveClaims : Prop where
       p ∈ Compiled.Budget.admittedBoth ∨ p ∈ Compiled.Budget.refusedWeak4) ∧
     ∀ p₁ ∈ Compiled.Budget.admittedBoth, ∀ p₂ ∈ Compiled.Budget.admittedBoth,
       2 * total (aggregateLayerError machine2.layout) [single p₁, single p₂] ≤ Q.pow2 128
+
+  /-- The formulas of `soundcalc` for an opening are rounded outward, for all parameters. They have
+  one irrational number, `1 / √ρ = √(2^b)` for the rate `ρ = 2^(-b)`, and take `invRoot b` for it.
+  - `invRoot b` is not below the root. It is exact for an even `b`, and less than `2^(-96)` above
+    the root for an odd one.
+  - The miss probability `1 - γ`, the list size and the errors of a proximity gap grow with the
+    number in place of the root, and so does the union over a whole opening. So no smaller number,
+    and in particular none up to the root, gives a larger union than `invRoot`. This needs no
+    condition on the numbers. The difference in `errorLinear` stops at zero, and the next part
+    says that it does not get there.
+  - In the strict regime, `(1 - ρ) / 2 < γ`, any number from the root on is above `factor m`, the
+    radius is positive, and it is below the Johnson radius: `ρ < (1 - γ)^2`.
+  - `errorLinear` is at least the formula of the paper, which `errorLinearGamma` restates with `γ`.
+  - The square of the list size is at least the exact one, by which a union over the points out of
+    the domain multiplies. Without the excluded points, `n / (F - n - D)` is at least `n / F`.
+  - Exactly `grindingCount w` base elements are divisible by `2^w`. Their share is `2^(-w)` times
+    `1 + (2^w - 1) / P`, the factor by which `w` bits of work inflate an error.
+
+  That the formulas bound the error of a protocol is not claimed. -/
+  soundcalc_outward_rounding_and_work :
+    (∀ b : Nat, ((2 ^ b : Nat) : Q) ≤ Soundcalc.invRoot b ^ 2 ∧
+      (b % 2 = 0 → Soundcalc.invRoot b ^ 2 ≈ ((2 ^ b : Nat) : Q)) ∧
+      (b % 2 = 1 → (Soundcalc.invRoot b - Q.pow2 96) ^ 2 < ((2 ^ b : Nat) : Q))) ∧
+    (∀ (m b n F k : Nat) (r₁ r₂ : Q), r₁ ≤ r₂ →
+      Soundcalc.miss m b r₁ ≤ Soundcalc.miss m b r₂ ∧
+      Soundcalc.listSize m r₁ ≤ Soundcalc.listSize m r₂ ∧
+      Soundcalc.errorLinear m b n F r₁ ≤ Soundcalc.errorLinear m b n F r₂ ∧
+      Soundcalc.errorPowers m b n F k r₁ ≤ Soundcalc.errorPowers m b n F k r₂) ∧
+    (∀ c : Soundcalc.WhirConfig, 0 < c.rounds →
+      (∀ r₁ r₂ : Nat → Q, (∀ i < c.rounds, r₁ i ≤ r₂ i) → c.whirUnionAt r₁ ≤ c.whirUnionAt r₂) ∧
+      ∀ r : Nat → Q, (∀ i < c.rounds, r i ^ 2 ≤ ((2 ^ c.logInvRates i : Nat) : Q)) →
+        c.whirUnionAt r ≤ c.whirUnion) ∧
+    (∀ (m b : Nat) (r : Q), 0 < m → ((2 ^ b : Nat) : Q) ≤ r ^ 2 → Soundcalc.StrictJbr m b r →
+      Soundcalc.factor m < r ∧ Soundcalc.miss m b r < 1 ∧
+        Soundcalc.rho b < Soundcalc.miss m b r ^ 2) ∧
+    (∀ (m b n F : Nat) (r : Q), ((2 ^ b : Nat) : Q) ≤ r ^ 2 →
+      Soundcalc.errorLinearGamma m b n F r ≤ Soundcalc.errorLinear m b n F r) ∧
+    (∀ m b : Nat, Soundcalc.WhirConfig.exactListSizeSq m b ≤
+      Soundcalc.listSize m (Soundcalc.invRoot b) ^ 2) ∧
+    (∀ n D F : Nat, n + D < F → Q.over n F ≤ Q.over n (F - n - D)) ∧
+    ∀ w ≤ 32, (List.range P).countP (fun x => x % 2 ^ w = 0) = Soundcalc.grindingCount w ∧
+      Soundcalc.grindingProb w ≈ Q.pow2 w * inflation w
+
+  /-- The errors of every proof of the recursion machine with two tables, from the schedules that
+  Rust exports. `rvmSpecs` are these schedules with the multiplicity `m` of their analysis, the
+  height `2^rowLog` and two trees.
+  - Each passes all checks of `soundcalc` (`RvmLayerSpec.Valid`): the shape of the schedule, the
+    strict regime in every round with queries, and at most `2^-128`. The rates of these rounds are
+    even powers of 1/2, so `invRoot` is exact and nothing is rounded.
+  - The error of each is the fraction in `Budget`, and so is the commitment part of the bridge.
+  - The layer of the aggregate follows from the same schedule and the layout of its key. So the
+    imported part in `aggregateLayerError` is not an assumption. It is at most `2^-131`.
+  - Every other `m` up to 32 gives a larger error for the two schedules of an aggregate.
+  - A verifier of a child costs 201 transcript blocks and 1434 permutations for Merkle paths, and
+    the exported machines of both aggregates have exactly these numbers for their children.
+  - The sizes of the relation are those of the models in `Chips`, `Memory` and `Verifier`. -/
+  soundcalc_rvm_layers_derived :
+    Soundcalc.rvmSpecs = [⟨aggregateSchedule, 11, 16, 2⟩, ⟨childSchedule, 4, 14, 2⟩,
+      ⟨singleBridgeSchedule, 17, 16, 2⟩, ⟨shrinkSchedule, 6, 14, 2⟩] ∧
+    (∀ s ∈ Soundcalc.rvmSpecs, s.Valid ∧ ∀ i < s.config.rounds,
+      Soundcalc.StrictJbr s.johnsonM (s.config.logInvRates i) (s.config.roots i) ∧
+      s.config.roots i ^ 2 ≈ ((2 ^ s.config.logInvRates i : Nat) : Q)) ∧
+    (Soundcalc.rvmLayerError ⟨aggregateSchedule, 11, 16, 2⟩ ≈ Compiled.Budget.aggBridgeN22 ∧
+      Soundcalc.rvmLayerError ⟨childSchedule, 4, 14, 2⟩ ≈ Compiled.Budget.aggShrinkN20 ∧
+      Soundcalc.rvmLayerError ⟨singleBridgeSchedule, 17, 16, 2⟩ ≈
+        Compiled.Budget.singleBridgeN22 ∧
+      Soundcalc.rvmLayerError ⟨shrinkSchedule, 6, 14, 2⟩ ≈ Compiled.Budget.shrinkN20 ∧
+      Soundcalc.rvmPcsError ⟨aggregateSchedule, 11, 16, 2⟩ ≈ Compiled.Budget.aggBridgePcs) ∧
+    (let aggregate := Soundcalc.aggregateLayerFromSpec ⟨aggregateSchedule, 11, 16, 2⟩
+     aggregate machine2.layout ≈ aggregateLayer2 ∧ aggregate machine2.layout ≤ Q.pow2 131 ∧
+     aggregate machine4.layout ≈ aggregateLayer4 ∧ aggregate machine4.layout ≤ Q.pow2 131) ∧
+    ((∀ m < 32, m + 1 ≠ 11 → Soundcalc.rvmLayerError ⟨aggregateSchedule, 11, 16, 2⟩ <
+        Soundcalc.rvmLayerError ⟨aggregateSchedule, m + 1, 16, 2⟩) ∧
+      ∀ m < 32, m + 1 ≠ 4 → Soundcalc.rvmLayerError ⟨childSchedule, 4, 14, 2⟩ <
+        Soundcalc.rvmLayerError ⟨childSchedule, m + 1, 14, 2⟩) ∧
+    (Soundcalc.transcriptPermutations ⟨childSchedule, 4, 14, 2⟩ = 201 ∧
+      Soundcalc.merklePermutations ⟨childSchedule, 4, 14, 2⟩ = 1434 ∧
+      (machine2.restarts = [201] ∧ machine2.layout.transcript = 2 * 201 + 1 ∧
+        machine2.layout.chain = 2 * 1434 + 2 * (2 + 1)) ∧
+      machine4.restarts = [201, 2 * 201, 3 * 201] ∧ machine4.layout.transcript = 4 * 201 + 1 ∧
+        machine4.layout.chain = 4 * 1434 + 2 * (4 + 2)) ∧
+    constraints = Chips.COUNT + Bus.LOOKUPS ∧ degree = Verifier.DEGREE ∧
+      termsPerRow = Bus.TERMS ∧ Soundcalc.RvmLayerSpec.OPENINGS = Verifier.MAIN_OPENINGS ∧
+      Soundcalc.RvmLayerSpec.AUX_OPENINGS = Verifier.AUX_OPENINGS
 
   /-- At the one exported sample, the models take the values of the Rust crate:
   - all 47 digit equations, the capacity equation, `hash_end` and all 24 selectors of both
