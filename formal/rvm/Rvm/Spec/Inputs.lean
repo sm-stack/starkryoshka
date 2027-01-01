@@ -1,6 +1,8 @@
 import Rvm.Spec.Types
 import Rvm.Memory
 import Rvm.Chain
+import Rvm.Compiled.Aggregate2
+import Rvm.Compiled.Aggregate4
 import Rvm.Compiled.Budget
 import Rvm.Compiled.Drift
 import Rvm.Compiled.Machines
@@ -14,8 +16,9 @@ Lean does not check where these values come from. Two tests outside of Lean comp
 every file in `Compiled` byte by byte with values that they compute again:
 
 - `lean_export_in_sync` in `core/rvm/src/aggregate/tests/lean_export.rs` for
-  `Machines`, `Production`, `Verifier`, `Poseidon2Keys` and `Drift`, and for `Commit`,
-  which only the proofs use.
+  `Machines`, `Production`, `Aggregate2`, `Aggregate4`, `Verifier`, `Poseidon2Keys` and
+  `Drift`, and for `Commit`, which only the proofs use. The certificates in `Aggregate2` and
+  `Aggregate4` are for the proofs too. Nobody has to trust them, because the kernel checks them.
 - `test_lean_budget_in_sync` in `soundcalc/tests/test_aggregate.py` for `Budget`.
 
 ## What remains external
@@ -40,15 +43,22 @@ No claim covers the following. Each is an assumption of the security argument.
   `KEY.program`, that they include every row that `leaf` and `commit` add, so that no
   other chunk belongs to the commitment, and that the ports are exactly the cells
   that each child verifier reads as its statement. `chains` has the second row of every
-  fold. Lean checks that there is one for each fold of the layout.
-- **Program hash.** In `accepted_trace_commits` the claimed digest is `programHash2` or
-  `programHash4`, and it is the sponge hash of the chunks that the trace absorbs. That the
-  exported chunks are among them is the hypothesis `Trace.Absorbs`, the only one about the
-  trace apart from `Trace.Accepted`. These are the constants, folds, digits, dots and gates
-  of the commitment, and the second row of every fold of the whole program, also of the
-  child verifiers. The program of the key has these chunks and this digest, so a trace that
-  absorbs another program gives a collision of the sponge. That nobody finds one is
-  assumed. Lean does not compute the digest of a program.
+  fold. Lean checks that there is one for each fold of the layout. The test also checks that
+  `aggregate2Program` and `aggregate4Program` are the programs whose digests are `KEY.program`,
+  and counts their rows of each kind. Lean checks that these programs contain the exported
+  slices, but it computes no digest.
+- **Program hash.** In `accepted_trace_commits` and `accepted_aggregate_verifies_children` the
+  claimed digest is `programHash2` or `programHash4`, and it is the sponge hash of the chunks
+  that the trace absorbs. What these chunks are is the only hypothesis about the trace apart
+  from `Trace.Accepted`:
+  - `accepted_trace_commits` needs `Trace.Absorbs`. The chunks are the constants, folds, digits,
+    dots and gates of the commitment, and the second row of every fold of the whole program,
+    also of the child verifiers.
+  - `accepted_aggregate_verifies_children` needs `Trace.AbsorbsFull`, every chunk of the program.
+
+  The program of the key has these chunks and this digest, so a trace that absorbs another
+  program gives a collision of the sponge. That nobody finds one is assumed. Lean does not
+  compute the digest of a program.
 - **Poseidon2.** `poseidon2_three_rows_iff` says that three rows compute the permutation,
   and in `accepted_trace_commits` the compression is `quaternaryLeaf8`, made from it. That
   collisions of this function, or of a tree over `quaternaryNode`, are hard to find is not
@@ -61,19 +71,16 @@ No claim covers the following. Each is an assumption of the security argument.
   in the error of the aggregate layer, and its connection to these claims is not proved.
   The same holds for the zerocheck and the commitment that carry the constraints to a
   verifier.
-- **Child verifiers.** The rest of the program of a key is the recursive WHIR verifier of
-  each child. `accepted_aggregate_verifies_children` says that every child has a proof that
-  passes all checks of the native verifier, if the memory of the trace satisfies
-  `ChildVerifier` for every child: the rows of `verify` and `whir` in `recursion.rs`, each
-  with its meaning, on the transcript of this child. `accepted_trace_sound`,
-  `merkle_chain_sound` and `transcript_tape_sound` give the meaning of single rows, for the
-  chunks that the trace absorbs. That the program has exactly these rows is not proved. Its
-  chunks are not exported, apart from the rows in `chains`. The same holds for the program
-  of a shrink proof, `ShrinkWrapper` and `ShrinkChecks`.
+- **Shrink programs.** `shrink_wrapper_sound` assumes that an assignment satisfies the rows of
+  the recursive verifier, `ShrinkWrapper` and `ShrinkChecks`. That the program of a shrink proof
+  has these rows is not proved, and its chunks are not exported. For the child verifiers in both
+  aggregates nothing like this is assumed: `accepted_aggregate_verifies_children` has no
+  hypothesis about a row.
 - **Which programs have all checks.** `recursive_verifier_sound` and `shrink_wrapper_sound` are
   about programs with the rows `CheckRows`. In Rust these verify a proof with a policy `AGG_*`:
-  a child, the bridge below a child, or an aggregate. That the compiled programs have these rows
-  is checked by the tests in `core/rvm/src/aggregate/tests/checks.rs` and not in Lean.
+  a child, the bridge below a child, or an aggregate. For the verifiers of the children in both
+  aggregates Lean proves that the program has these rows. For the other programs only the tests
+  in `core/rvm/src/aggregate/tests/checks.rs` check it.
   - *Legacy programs.* The chain of a single proof, the bridge over a first proof and the fixed
     core keep their old programs, because the L1 verifier pins the key of the core. So the core
     also verifies the last shrink proof of an aggregate without these rows. Such a verifier takes
@@ -144,6 +151,11 @@ takes them from the programs whose digests are `Aggregate::KEY.program` and
 `Aggregate4::KEY.program`. -/
 abbrev aggregate2CommitSlice : ProductionSlice := Compiled.Production.Two.slice
 abbrev aggregate4CommitSlice : ProductionSlice := Compiled.Production.Four.slice
+
+/-- Every chunk that the program digest of each key hashes. The field `program` only
+names the digest. The Rust test checks that it is the one of these chunks. -/
+abbrev aggregate2Program : FullProgram := Compiled.Aggregate2.program
+abbrev aggregate4Program : FullProgram := Compiled.Aggregate4.program
 
 /-- The cells of each child: its program digest and public words, which are
 transcript cells of its verifier, and the three packed leaf cells. -/

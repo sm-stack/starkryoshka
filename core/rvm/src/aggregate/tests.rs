@@ -4,6 +4,7 @@ extern crate std;
 
 mod checks;
 mod four;
+mod lean_certificate;
 mod lean_export;
 
 use super::{

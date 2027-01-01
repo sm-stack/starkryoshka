@@ -234,10 +234,12 @@ The following obligations are specific to aggregation.
   to be the sponge hash of what the trace absorbs. That this is the program of the key is
   the collision resistance of the sponge.
 
-  If such a trace also satisfies the rows of the recursive verifier for each child
-  (`ChildVerifier`), then each committed statement has a proof that passes all checks of the
-  native verifier under the key of the children (`accepted_aggregate_verifies_children`).
-  This has no further hypothesis about the proof.
+  If the program hash absorbs every chunk of the program (`Trace.AbsorbsFull`), then each
+  committed statement has a proof that passes all checks of the native verifier under the key of
+  the children (`accepted_aggregate_verifies_children`). This has no hypothesis about the proof
+  or about a row. The compiled programs of both keys are in Lean, with 3,036 and 6,000
+  chunks. The kernel checks for all six verifiers inside of them that they have the rows of
+  `verify` and `whir`, with the help of certificates from Rust that need no trust.
 
   In the model of the native verifier each query has its own path. Rust removes duplicate
   indices and hashes one shared tree. The native Rust verifier accepts a proof that passes the
@@ -255,10 +257,9 @@ The following obligations are specific to aggregation.
   with the same outer one is a collision of `quaternaryLeaf8`. For a legacy program the cells
   need not be base elements (`legacy_shrink_wrapper_sound`).
 
-  That the compiled programs have the rows of `ChildVerifier`, `ShrinkWrapper` and
-  `ShrinkChecks` is a hypothesis and not proved. The aggregates have 2,968 program rows for two
-  children and 5,932 for four. Lean has 273 and 547 of them, those of the commitment and the
-  second row of every fold.
+  That the compiled programs have the rows of `ShrinkWrapper`, `ShrinkChecks` and the verifier
+  in a shrink proof is a hypothesis and not proved. That the exported programs of both
+  aggregates have the digests of their keys is checked by a Rust test and not in Lean.
 
   The models are hand-written, and Lean compares them with Rust at one sample: the whole
   constraint at one row, one permutation, the tree hashes, one path of two levels, the

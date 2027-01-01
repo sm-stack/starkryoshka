@@ -12,6 +12,7 @@ import Rvm.Poseidon2
 import Rvm.Memory
 import Rvm.Chain
 import Rvm.Trace
+import Rvm.ProgramTrace
 import Rvm.Transcript
 import Rvm.Frobenius
 import Rvm.Schedule
@@ -1013,35 +1014,32 @@ structure AlgebraicClaims : Prop where
         IsCollision quaternaryLeaf8
           (fun i => a (f.leaf + i), stepCells program fun k => words (1 + k))
 
-  /-- An accepted trace of either key that absorbs the chunks of the commitment and satisfies
-  the rows of every child verifier. For each child, with its statement `s` in the ports:
+  /-- An accepted trace of either key that absorbs the program of this key. For each child,
+  with its statement `s` in the ports:
   - the identifier of `s` is eligible,
-  - its proof passes every check of the native verifier for `s`, under the key of the
-    children, which has no restarts. So `Verifier.Accepts` holds. The native Rust verifier
-    accepts such a proof, unless two of its openings yield a collision of the Merkle leaf or
-    node hash.
+  - a proof `π k` with the run `run k` passes every check of the native verifier for `s`, under
+    the key of the children, which has no restarts. So `Verifier.Accepts` holds. The native Rust
+    verifier accepts such a proof, unless two of its openings yield a collision of the Merkle
+    leaf or node hash.
 
   The nine public words are `4`, `AGGREGATE_VKEY_V1` and `aggregate_public_hash` of the leaves
   of exactly these statements.
 
-  `ChildVerifier` is the hypothesis about child `k`: the memory of the trace satisfies the
-  rows of `verify` and `whir` with the mode `Checks::Digits`, at the transcript of this child,
-  which starts at block zero or at a restart. That the program of the key has these rows is not
-  proved. That the challenges are those of the sponge is no hypothesis. It follows from the
-  trace, and so does that the statement of the verifier is the one that the commitment
-  reads. -/
-  accepted_aggregate_verifies_children :
-    ∀ (T : Trace) (words : Nat → Fp) (c : Nat → VerifierCells) (π : Nat → VerifierProof)
-      (run : Nat → Run),
+  The one other hypothesis about the trace is `AbsorbsFull`: the program hash absorbs every chunk
+  of the exported program at its position. As in `accepted_trace_commits`, the collision
+  resistance of the sponge is what connects the digest of the key to it. There is no hypothesis
+  about the rows of the program. That they are those of `verify` and `whir` with the mode
+  `Checks::Digits`, at the transcript of each child, is proved from the chunks, and so is that
+  each verifier reads the statement that the commitment reads. That the challenges are those of
+  the sponge follows from the trace. -/
+  accepted_aggregate_verifies_children : ∀ (T : Trace) (words : Nat → Fp),
     (T.Accepted machine2.layout machine2.restarts (fun i => Fp.ofNat (programHash2.getD i 0))
-        words → T.Absorbs aggregate2CommitSlice →
-      (∀ k < aggregate2ChildPorts.length, ChildVerifier machine2.layout machine2.restarts
-        (T.memory machine2.layout) k (c k) (π k) (run k)) →
-      VerifiesChildren (T.memory machine2.layout) words aggregate2ChildPorts π run) ∧
+        words → T.AbsorbsFull machine2.layout aggregate2Program →
+      ∃ (π : Nat → VerifierProof) (run : Nat → Run),
+        VerifiesChildren (T.memory machine2.layout) words aggregate2ChildPorts π run) ∧
     (T.Accepted machine4.layout machine4.restarts (fun i => Fp.ofNat (programHash4.getD i 0))
-        words → T.Absorbs aggregate4CommitSlice →
-      (∀ k < aggregate4ChildPorts.length, ChildVerifier machine4.layout machine4.restarts
-        (T.memory machine4.layout) k (c k) (π k) (run k)) →
-      VerifiesChildren (T.memory machine4.layout) words aggregate4ChildPorts π run)
+        words → T.AbsorbsFull machine4.layout aggregate4Program →
+      ∃ (π : Nat → VerifierProof) (run : Nat → Run),
+        VerifiesChildren (T.memory machine4.layout) words aggregate4ChildPorts π run)
 
 end Rvm.Spec

@@ -9,10 +9,10 @@ its transcript, and `recursive_verifier_sound` then gives the checks of the nati
 verifier. The statement of a child is part of its first message, and these cells are the
 ports of its leaf in the commitment (`child_ports_are_transcript_cells`). So the
 `k`-th leaf of the batch is the statement that the `k`-th verifier checks
-(`accepted_aggregate2_verifies_children`, `accepted_aggregate4_verifies_children`).
+(`children_verified`).
 
-That the program of an aggregate has the rows of these verifiers is a hypothesis,
-`ChildVerifier`. The chunks of these rows are not exported.
+Here it is a hypothesis that the memory satisfies the rows of these verifiers
+(`ChildVerifier`). `Rvm.ProductionChildren` proves it for the programs of both keys.
 
 `shrink_wrapper_sound` is about the program that proves one verification again, for a proof
 with a policy `AGG_*`. Its outer key is the digest of the inner program and the inner key. The
@@ -172,7 +172,7 @@ def childStart (restarts : List Nat) (k : Nat) : Nat := (0 :: restarts).getD k 0
 def childCell (m : Layout) (restarts : List Nat) (k : Nat) : Nat :=
   m.tapeIn + 4 * childStart restarts k
 
-/-- The hypothesis about child `k`: the assignment satisfies the rows of `verify` in
+/-- What the rows of child `k` enforce: the assignment satisfies the rows of `verify` in
 `recursion.rs` for the key of the children, at the transcript of this child, with the mode
 `Checks::Digits`. The statement of the verifier is in its own first message. -/
 structure ChildVerifier (m : Layout) (restarts : List Nat) (a : Assignment) (k : Nat)
@@ -303,29 +303,24 @@ private theorem verifies {T : Trace} {m : Layout} {restarts : List Nat} {key wor
     have := free (b - 1) (by omega)
     rwa [Nat.sub_add_cancel pos] at this
 
-variable {T : Trace} {words : Nat → Fp} {c : Nat → VerifierCells} {π : Nat → VerifierProof}
-  {run : Nat → Run}
-
-/-- An accepted trace of the machine of `Aggregate::KEY`, whose program hash absorbs the
-chunks of the commitment and which satisfies the rows of both child verifiers: both
-children have a proof that passes all checks of the native verifier, and the public words
-are the commitment to their statements. -/
-theorem accepted_aggregate2_verifies_children
-    (h : T.Accepted Compiled.Two.machine.layout Compiled.Two.machine.restarts
-      (fun i => Fp.ofNat (Compiled.Two.program.getD i 0)) words) (absorbs : T.Absorbs Two.slice)
-    (children : ∀ k < Two.ports.length, ChildVerifier Compiled.Two.machine.layout
-      Compiled.Two.machine.restarts (T.memory Compiled.Two.machine.layout) k (c k) (π k) (run k)) :
-    VerifiesChildren (T.memory Compiled.Two.machine.layout) words Two.ports π run :=
-  verifies h wired2 (accepted_commits2 h absorbs) children
-
-/-- The same for `Aggregate4::KEY` and four children. -/
-theorem accepted_aggregate4_verifies_children
-    (h : T.Accepted Compiled.Four.machine.layout Compiled.Four.machine.restarts
-      (fun i => Fp.ofNat (Compiled.Four.program.getD i 0)) words) (absorbs : T.Absorbs Four.slice)
-    (children : ∀ k < Four.ports.length, ChildVerifier Compiled.Four.machine.layout
-      Compiled.Four.machine.restarts (T.memory Compiled.Four.machine.layout) k (c k) (π k) (run k)) :
-    VerifiesChildren (T.memory Compiled.Four.machine.layout) words Four.ports π run :=
-  verifies h wired4 (accepted_commits4 h absorbs) children
+/-- The transcripts of `Aggregate::KEY` and of `Aggregate4::KEY` are `Wired`, and their first
+messages have the ports of the leaves. So an accepted trace whose memory satisfies the rows of
+all child verifiers, and has the commitment to the ports, is an aggregate of proofs that the
+native verifier accepts. `Rvm.ProductionChildren` proves `children` for both programs. -/
+theorem children_verified {T : Trace} {words : Nat → Fp} {c : Nat → VerifierCells}
+    {π : Nat → VerifierProof} {run : Nat → Run} :
+    (∀ {key : Nat → Fp}, T.Accepted Compiled.Two.machine.layout Compiled.Two.machine.restarts key
+        words → CommitSpec quaternaryLeaf8 (T.memory Compiled.Two.machine.layout) words Two.ports →
+      (∀ k < Two.ports.length, ChildVerifier Compiled.Two.machine.layout
+        Compiled.Two.machine.restarts (T.memory Compiled.Two.machine.layout) k (c k) (π k) (run k)) →
+      VerifiesChildren (T.memory Compiled.Two.machine.layout) words Two.ports π run) ∧
+    ∀ {key : Nat → Fp}, T.Accepted Compiled.Four.machine.layout Compiled.Four.machine.restarts key
+        words → CommitSpec quaternaryLeaf8 (T.memory Compiled.Four.machine.layout) words Four.ports →
+      (∀ k < Four.ports.length, ChildVerifier Compiled.Four.machine.layout
+        Compiled.Four.machine.restarts (T.memory Compiled.Four.machine.layout) k (c k) (π k)
+        (run k)) →
+      VerifiesChildren (T.memory Compiled.Four.machine.layout) words Four.ports π run :=
+  ⟨fun h => verifies h wired2, fun h => verifies h wired4⟩
 
 end
 

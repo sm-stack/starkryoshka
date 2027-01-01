@@ -1,4 +1,5 @@
 import Rvm.ProgramTrace
+import Rvm.Reflect.Evidence
 
 /-! Replaying the arithmetic of a compiled verifier against its rows.
 
@@ -20,23 +21,6 @@ namespace Rvm.Reflect
 open Lean.Grind (Semiring)
 
 /-! ## Evidence -/
-
-/-- A reference of the compiler to one row or cell of the program. -/
-inductive Evidence where
-  /-- Gate `k`, counted over all lanes of the gate rows. -/
-  | gate (k : Nat)
-  /-- Sum `k` of the dot rows. -/
-  | dot (k : Nat)
-  /-- Lane `k` of the seventh power rows. -/
-  | sbox (k : Nat)
-  /-- Digit row `k`. -/
-  | digit (k : Nat)
-  /-- Cell `k` of the cells that every machine fixes. -/
-  | fixed (k : Nat)
-  /-- Public word `k`. -/
-  | publicWord (k : Nat)
-  /-- Constant `k` of the program, in cell `16 + k`. -/
-  | constant (k : Nat)
 
 /-- A check that reads evidence from the front of a list. It fails or returns a result and the
 evidence that is left. -/
@@ -235,7 +219,10 @@ end
 section
 variable (p : FullProgram) (l : Layout)
 
-/-- The cell of a constant, `Circuit::base`. Zero and one are fixed cells. -/
+/-- The cell of a constant, `Circuit::base`. Zero and one are fixed cells. They, `u`, `u²` and
+the public words have the same address in every program, so a use of one is no reference to a
+row and reads no evidence. `realizes_zero`, `realizes_one`, `realizes_u` and
+`FullProgram.Realizes.publicCells` have their values. -/
 def checkConst (v : Nat) : Replay Nat := fun ev =>
   force v fun v =>
     bif Nat.beq v 0 then some (0, ev) else
@@ -246,20 +233,6 @@ def checkConst (v : Nat) : Replay Nat := fun ev =>
         force (16 + i) fun c => some (c, rest)
       else none
     | _ => none
-
-/-- The cell of a public word. -/
-def checkPublic (i : Nat) : Replay Nat := fun ev =>
-  match ev with
-  | .publicWord k :: rest =>
-    bif Nat.beq k i && Nat.blt k 9 then force (4 + k) fun c => some (c, rest) else none
-  | _ => none
-
-/-- One of the cells with `0`, `1`, `u` and `u²`. -/
-def checkFixed (i : Nat) : Replay Nat := fun ev =>
-  match ev with
-  | .fixed k :: rest =>
-    bif Nat.beq k i && Nat.blt k 4 then force k fun c => some (c, rest) else none
-  | _ => none
 
 /-- The same two wires, in any order. -/
 def sameWires (x y x' y' : Nat) : Bool :=
@@ -491,41 +464,6 @@ theorem checkConst_sound (h : p.Realizes l words a) (v : Nat) :
   · cases e
     rw [beq_iff.1 zero]
     exact realizes_zero h
-
-theorem checkPublic_sound (h : p.Realizes l words a) (i : Nat) :
-    (checkPublic i).Ensures fun c => Denotes a c (Ef.ofBase (words i)) := by
-  intro ev x rest e
-  unfold checkPublic at e
-  split at e
-  · next k tail =>
-    rw [force_eq] at e
-    cases t : Nat.beq k i && Nat.blt k 9 <;> rw [t] at e
-    · cases e
-    · have ⟨same, lt⟩ := Bool.and_eq_true _ _ ▸ t
-      cases e
-      exact beq_iff.1 same ▸ h.publicCells k (blt_iff.1 lt)
-  · cases e
-
-theorem checkFixed_sound (h : p.Realizes l words a) (i : Nat) : (checkFixed i).Ensures fun c =>
-    i < 4 ∧ Denotes a c (if i = 0 then 0 else if i = 1 then 1 else if i = 2 then Ef.U else Ef.U2) := by
-  intro ev x rest e
-  unfold checkFixed at e
-  split at e
-  · next k tail =>
-    rw [force_eq] at e
-    cases t : Nat.beq k i && Nat.blt k 4 <;> rw [t] at e
-    · cases e
-    · have ⟨same, lt⟩ := Bool.and_eq_true _ _ ▸ t
-      obtain rfl := beq_iff.1 same
-      cases e
-      have lt := blt_iff.1 lt
-      refine ⟨lt, ?_⟩
-      match x, lt with
-      | 0, _ => exact realizes_zero h
-      | 1, _ => exact realizes_one h
-      | 2, _ => exact (realizes_u h).1
-      | 3, _ => exact (realizes_u h).2
-  · cases e
 
 private theorem same_wires {x y x' y' : Nat} (h : sameWires x y x' y' = true) :
     a x * a y = a x' * a y' := by

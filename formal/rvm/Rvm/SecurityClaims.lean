@@ -1,3 +1,4 @@
+import Rvm.ProductionChildren
 import Rvm.SecurityClaimsConstructive
 
 /-! The proof of `Spec.AlgebraicClaims`. -/
@@ -102,7 +103,7 @@ theorem algebraic_security_claims : Spec.AlgebraicClaims where
   shrink_wrapper_sound :=
     ⟨outer_statement_is_leaf, fun _ _ _ _ _ _ _ _ _ _ => shrink_wrapper_sound⟩
   legacy_shrink_wrapper_sound _ _ _ _ _ _ _ _ _ _ := legacy_shrink_wrapper_sound
-  accepted_aggregate_verifies_children _ _ _ _ _ :=
+  accepted_aggregate_verifies_children _ _ :=
     ⟨accepted_aggregate2_verifies_children, accepted_aggregate4_verifies_children⟩
 
 end Rvm
