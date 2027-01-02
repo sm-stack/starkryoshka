@@ -1,0 +1,122 @@
+/// Products in GF(2^64)[Y] / (Y^3 + Y + 1), with one reduction per sum of products.
+/// GF(2^64) is taken modulo X^64 + X^4 + X^3 + X + 1.
+namespace prover_isa
+
+/// Carry-less product by integer multiplication on bits spaced four apart, as low and high
+/// words. The reference for the hardware products.
+pub fn soft_product(a: u64, b: u64) -> std.u64.Wide {
+    std.u64.Wide {
+        hi: soft_low(a.reverse_bits(), b.reverse_bits()).reverse_bits() >> 1
+        lo: soft_low(a, b)
+    }
+}
+
+priv fn spaced(x: u64, i: u64) -> u64 { x & (0x1111_1111_1111_1111 << i) }
+
+priv fn soft_low(a: u64, b: u64) -> u64 {
+    let sum: u64 = 0
+    for k in 0..4u64 {
+        let z: u64 = 0
+        for i in 0..4u64 { z ^= spaced(a, i).wrapping_mul(spaced(b, (4 + k - i) % 4)) }
+        sum |= spaced(z, k)
+    }
+    sum
+}
+
+/// An extension element kept in registers between products.
+@derive(Copy, Eq, Default)
+pub struct Packed {
+    priv words: [u64; 3]
+}
+
+/// Load one element.
+@inline(always)
+pub fn Packed.new(a: [u64; 3]) -> Packed { Packed { words: a } }
+
+/// Store one element.
+@inline(always)
+pub fn Packed.limbs(a: Packed) -> [u64; 3] { a.words }
+
+/// The sum, which is also the difference.
+@inline(always)
+pub fn Packed.xor(a: Packed, b: Packed) -> Packed {
+    Packed { words: [a.words[0] ^ b.words[0], a.words[1] ^ b.words[1], a.words[2] ^ b.words[2]] }
+}
+
+/// A sum of products before reduction modulo the degree-64 polynomial.
+///
+/// `mirror` holds the high halves bit-reversed: only the low word of a carry-less product is a
+/// machine operation, and the low word of the product of mirrored factors is the mirrored high
+/// half. Reversal is linear, so a sum needs it once, in [[Wide.reduce]].
+@derive(Copy, Default)
+pub struct Wide {
+    priv low: [u64; 3]
+    priv mirror: [u64; 3]
+}
+
+/// Six products by Karatsuba, then Y^3 = Y + 1. Applies to the low and the mirrored halves.
+@inline(always)
+priv fn karatsuba(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
+    let p = a[0].clmul(b[0])
+    let q = a[1].clmul(b[1])
+    let r = a[2].clmul(b[2])
+    let s = (a[0] ^ a[1]).clmul(b[0] ^ b[1])
+    let t = (a[0] ^ a[2]).clmul(b[0] ^ b[2])
+    let u = (a[1] ^ a[2]).clmul(b[1] ^ b[2])
+    let pu = p ^ u
+    [pu ^ q ^ r, pu ^ s, t ^ p ^ q]
+}
+
+@inline(always)
+priv fn mirrored(a: [u64; 3]) -> [u64; 3] {
+    [a[0].reverse_bits(), a[1].reverse_bits(), a[2].reverse_bits()]
+}
+
+/// The product of two extension elements.
+@inline(always)
+pub fn Wide.product(a: [u64; 3], b: [u64; 3]) -> Wide {
+    Wide { low: karatsuba(a, b), mirror: karatsuba(mirrored(a), mirrored(b)) }
+}
+
+/// The product of two packed elements.
+@inline(always)
+pub fn Wide.packed(a: Packed, b: Packed) -> Wide { Wide.product(a.words, b.words) }
+
+/// The square of an extension element. Uses Y^4 = Y^2 + Y.
+@inline(always)
+pub fn Wide.square(a: [u64; 3]) -> Wide {
+    let m = mirrored(a)
+    let (p, q, r) = (a[0].clmul(a[0]), a[1].clmul(a[1]), a[2].clmul(a[2]))
+    let (x, y, z) = (m[0].clmul(m[0]), m[1].clmul(m[1]), m[2].clmul(m[2]))
+    Wide { low: [p, r, q ^ r], mirror: [x, z, y ^ z] }
+}
+
+/// The product of an extension element and a base element.
+@inline(always)
+pub fn Wide.scaled(a: [u64; 3], k: u64) -> Wide {
+    let m = mirrored(a)
+    let n = k.reverse_bits()
+    Wide {
+        low: [a[0].clmul(k), a[1].clmul(k), a[2].clmul(k)]
+        mirror: [m[0].clmul(n), m[1].clmul(n), m[2].clmul(n)]
+    }
+}
+
+/// The sum of two unreduced values.
+@inline(always)
+pub fn Wide.xor(a: Wide, b: Wide) -> Wide {
+    Wide {
+        low: [a.low[0] ^ b.low[0], a.low[1] ^ b.low[1], a.low[2] ^ b.low[2]]
+        mirror: [a.mirror[0] ^ b.mirror[0], a.mirror[1] ^ b.mirror[1], a.mirror[2] ^ b.mirror[2]]
+    }
+}
+
+/// Reduce to one word per coefficient.
+@inline(always)
+pub fn Wide.reduce(a: Wide) -> [u64; 3] {
+    [
+        a.low[0] ^ fold_high(a.mirror[0].reverse_bits() >> 1),
+        a.low[1] ^ fold_high(a.mirror[1].reverse_bits() >> 1),
+        a.low[2] ^ fold_high(a.mirror[2].reverse_bits() >> 1),
+    ]
+}

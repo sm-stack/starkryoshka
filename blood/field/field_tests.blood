@@ -1,0 +1,238 @@
+namespace field
+
+/// The linear congruential generator of the Rust tests.
+@derive(Copy)
+priv struct Lcg { seed: u64 }
+
+priv fn Lcg.next(mut r: Lcg) -> Fp {
+    r.seed = r.seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+    Fp.from_u64(r.seed)
+}
+
+priv fn Lcg.cubic(mut r: Lcg) -> Ef {
+    let (a, b, c) = (r.next(), r.next(), r.next())
+    Ef.new(a, b, c)
+}
+
+test "dif rejects invalid lengths before scaling" {
+    let plan = DifPlan.new(3)?
+    for len in [7u64, 9] {
+        let values = Vec.filled(len, Fp.ONE)
+        let original = values.clone()
+        assert (try plan.coset_transform_bit_reversed(mut values, Fp.COSET_SHIFT)) == .Err(.InvalidDomainSize)
+        assert values == original
+    }
+}
+
+priv fn check_dif_order<T: Element + std.Copy + std.Storable + std.Eq>(values: Vec<T>) -> bool fails { FieldError } {
+    let log = values.len().trailing_zeros().to_u32()
+    let plan = DifPlan.new(log)?
+    let reversed = values.clone()
+    plan.coset_transform_bit_reversed(mut reversed, Fp.COSET_SHIFT)?
+    let natural = values.clone()
+    coset_ntt_in_place(mut natural, Fp.COSET_SHIFT)?
+    for i in 0..natural.len() {
+        if natural[i] != reversed[reverse_index(i, log)] { return false }
+    }
+    true
+}
+
+test "dif matches natural order" {
+    let rng = Lcg { seed: 17 }
+    for log in [0u64, 1, 2, 3, 6, 12, 13] {
+        let base: Vec<Fp> = []
+        for _ in 0..1u64 << log { base.push(rng.next()) }
+        assert check_dif_order(base)?
+        let cubic: Vec<Ef> = []
+        for _ in 0..1u64 << log { cubic.push(rng.cubic()) }
+        assert check_dif_order(cubic)?
+    }
+}
+
+priv fn big(x: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(x) }
+
+priv fn is_residue(x: Fp, want: std.bigint.BigInt) -> bool {
+    let reduced = want.rem(big(MODULUS)) ?? std.bigint.BigInt.zero()
+    big(x.to_u64()) == reduced && Fp.from_be_bytes(x.to_be_bytes()) == .Some(x)
+}
+
+test "bigint oracle" {
+    let rng = Lcg { seed: 1 }
+    let inputs: Vec<u64> = [0, 1, MODULUS - 1, MODULUS, std.u64.MAX]
+    for _ in 0..2048u64 { inputs.push(rng.next().to_u64()) }
+    for x in inputs {
+        let (a, b) = (Fp.from_u64(x), Fp.from_u64(x.rotate_left(19)))
+        let (l, r) = (big(x), big(b.to_u64()))
+        assert is_residue(a.add(b), l.add(r))
+        assert is_residue(a.sub(b), l.add(big(MODULUS)).sub(r))
+        assert is_residue(a.mul(b), l.mul(r))
+        assert is_residue(a.square(), l.mul(l))
+    }
+    let max = std.u64.MAX
+    for (hi, lo) in [(0u64, 0u64), (max, max), (1 << 32, 0), (1, 0), ((1 << 32) - 1, max)] {
+        assert is_residue(Fp.from_wide(std.u64.Wide { hi, lo }), big(hi).shl(64).add(big(lo)))
+    }
+    assert Fp.from_be_bytes(MODULUS_BE_BYTES) == .None
+}
+
+test "cubic products match karatsuba" {
+    let rng = Lcg { seed: 11 }
+    for _ in 0..4096u64 {
+        let v: [Fp; 6] = [Fp.ZERO; 6]
+        for i in 0..6u64 {
+            v[i] = match rng.next().to_u64() % 6 {
+                0 => Fp.MINUS_ONE
+                1 => Fp.ZERO
+                _ => rng.next()
+            }
+        }
+        let (a0, a1, a2, b0, b1, b2) = (v[0], v[1], v[2], v[3], v[4], v[5])
+        let (low, mid, high) = (a0.mul(b0), a1.mul(b1), a2.mul(b2))
+        let linear = a0.add(a1).mul(b0.add(b1)).sub(low).sub(mid)
+        let quadratic = a0.add(a2).mul(b0.add(b2)).sub(low).sub(high).add(mid)
+        let cubic = a1.add(a2).mul(b1.add(b2)).sub(mid).sub(high)
+        assert Ef.new(a0, a1, a2).mul(Ef.new(b0, b1, b2))
+            == Ef.new(low.add(cubic), linear.add(cubic).add(high), quadratic.add(high))
+    }
+    let m = Fp.MINUS_ONE
+    assert Ef.new(m, m, m).square() == Ef.new(Fp.from_u64(3), Fp.from_u64(5), Fp.from_u64(4))
+}
+
+test "cubic extension" {
+    let u = Ef.new(Fp.ZERO, Fp.ONE, Fp.ZERO)
+    assert u.pow(3) == u.add_base(Fp.ONE)
+    let v = u.pow(MODULUS)
+    assert v != u
+    assert v.pow(MODULUS).pow(MODULUS) == u
+    let rng = Lcg { seed: 42 }
+    for _ in 0..200u64 {
+        let (a, b) = (rng.cubic(), rng.cubic())
+        let conv: [Fp; 5] = [Fp.ZERO; 5]
+        for i in 0..3u64 {
+            for j in 0..3u64 { conv[i + j] = conv[i + j].add(a.c[i].mul(b.c[j])) }
+        }
+        for i in [4u64, 3] {
+            conv[i - 3] = conv[i - 3].add(conv[i])
+            conv[i - 2] = conv[i - 2].add(conv[i])
+        }
+        assert a.mul(b) == Ef.new(conv[0], conv[1], conv[2])
+        assert a.pow(MODULUS) == v.square().scale(a.c[2]).add(v.scale(a.c[1])).add_base(a.c[0])
+        assert a.sub_base(a.c[0]).add_base(a.c[0]) == a
+        let .Some(inverse) = a.inv() else { return }
+        assert a.mul(inverse) == Ef.ONE
+        assert Ef.from_be_bytes(a.to_be_bytes()) == .Some(a)
+    }
+    for i in 0..3u64 {
+        let bytes: [u8; 24] = [0; 24]
+        for j in 0..8u64 { bytes[8 * i + j] = MODULUS_BE_BYTES[j] }
+        assert Ef.from_be_bytes(bytes) == .None
+    }
+}
+
+test "domains" {
+    for k in 0..33u64 {
+        let w = Fp.two_adic_root_of_unity(k.to_u32())?
+        assert w.pow(1 << k) == Fp.ONE
+        if k > 0 { assert w.pow(1 << (k - 1)) == Fp.MINUS_ONE }
+        assert w.mul(Fp.inv_two_adic_root_of_unity(k.to_u32())?) == Fp.ONE
+    }
+    assert (try Fp.two_adic_root_of_unity(33)) == .Err(.InvalidDomainSize)
+    assert (try Fp.inv_two_adic_root_of_unity(33)) == .Err(.InvalidDomainSize)
+    let three = [Fp.ONE; 3]
+    assert (try ntt_in_place(mut three)) == .Err(.InvalidDomainSize)
+    let four = [Ef.ZERO; 4]
+    assert (try coset_ntt_in_place(mut four, Fp.ZERO)) == .Err(.ZeroCosetShift)
+}
+
+/// Inversion, evaluation, interpolation and multiplication of one small polynomial.
+priv fn check_transforms<T: Element + std.Copy + std.Storable + std.Eq>(x: T) fails { FieldError } {
+    let (zero, one) = (Element.zero<T>(), Element.one<T>())
+    let original: [T; 4] = [x.clone(), x.mul(x), zero.sub(x), one.clone()]
+    let input = original.clone()
+    let scratch: [T; 4] = [zero.clone(), zero.clone(), zero.clone(), zero.clone()]
+    batch_inv_in_place(mut input, mut scratch)?
+    for i in 0..4u64 { assert input[i].mul(original[i]) == one }
+    input[2] = zero.clone()
+    let copy = input.clone()
+    assert (try batch_inv_in_place(mut input, mut scratch)) == .Err(.ZeroInverse)
+    for i in 0..4u64 { assert input[i] == copy[i] }
+
+    let a = Vec.filled(64, zero.clone())
+    for i in 0..4u64 { a[i] = original[i].clone() }
+    let before = a.clone()
+    coset_ntt_in_place(mut a, Fp.COSET_SHIFT)?
+    for i in 0..64u64 {
+        let z = Fp.COSET_SHIFT.mul(Fp.two_adic_root_of_unity(6)?.pow(i))
+        let horner = zero.clone()
+        for k in 0..4u64 { horner = horner.scale(z).add(original[3 - k]) }
+        assert a[i] == horner
+    }
+    coset_intt_in_place(mut a, Fp.COSET_SHIFT)?
+    assert a == before
+    ntt_in_place(mut a)?
+    let lde = coset_lde(a, 1, Fp.COSET_SHIFT)?
+    coset_intt_in_place(mut lde, Fp.COSET_SHIFT)?
+    lde.truncate(64)
+    assert lde == before
+
+    for v in mut a { v = v.mul(v) }
+    intt_in_place(mut a)?
+    let want = Vec.filled(64, zero.clone())
+    for i in 0..4u64 {
+        for j in 0..4u64 { want[i + j] = want[i + j].add(original[i].mul(original[j])) }
+    }
+    assert a == want
+}
+
+test "base transforms" { check_transforms(Fp.from_u64(23))? }
+
+test "extension transforms" { check_transforms(Ef.new(Fp.ONE, Fp.TWO, Fp.MINUS_ONE))? }
+
+test "extension shift" {
+    let u = Ef.new(Fp.ZERO, Fp.ONE, Fp.ZERO)
+    let poly = [Ef.ONE, u, u.square(), u.neg()]
+    let original = poly
+    coset_ntt_ext_in_place(mut poly, u)?
+    assert poly[0] == Ef.ONE.add(u.square())
+    coset_intt_ext_in_place(mut poly, u)?
+    assert poly == original
+    assert (try coset_ntt_ext_in_place(mut poly, Ef.ZERO)) == .Err(.ZeroCosetShift)
+    // An extension shift that lies in the base field agrees with the base entry point.
+    let shift = Fp.COSET_SHIFT
+    assert coset_lde_ext(original, 2, Ef.from_base(shift))? == coset_lde(original, 2, shift)?
+}
+
+test "batch boundaries" {
+    assert Ef.ZERO.inv() == .None
+    assert Fp.ZERO.inv() == .None
+    let none: Vec<Ef> = []
+    let no_scratch: Vec<Ef> = []
+    batch_inv_in_place(mut none, mut no_scratch)?
+    let one = [Fp.ONE]
+    let empty: Vec<Fp> = []
+    assert (try batch_inv_in_place(mut one, mut empty)) == .Err(.ScratchLengthMismatch)
+    let values = [Ef.ONE, Ef.ONE.neg()]
+    assert batch_inv(values)? == values.to_vec()
+    assert batch_inv([Fp.TWO])? == [Fp.HALF]
+}
+
+test "scaled copies match the in-place coset transform" {
+    for log_n in [0u32, 2, 4, 8, 13] {
+        let n: u64 = 1 << log_n.to_u64()
+        let src: Vec<Fp> = []
+        for i in 0..n { src.push(Fp.from_u64(i + 1)) }
+        for shift in [Fp.from_u64(17), Fp.ONE] {
+            let expected = src.clone()
+            coset_ntt_in_place(mut expected, shift)?
+            let plan = DifPlan.new(log_n)?
+            let got = Vec.filled(n, Fp.ZERO)
+            plan.coset_scale_and_transform_bit_reversed(src, mut got, shift)?
+            for i in 0..n { assert got[reverse_index(i, log_n)] == expected[i] }
+        }
+    }
+}
+
+test "failures print their reason" {
+    assert "${FieldError.ZeroInverse}" == "cannot invert zero"
+    assert "${FieldError.InvalidDomainSize}" == "invalid power-of-two domain size"
+}

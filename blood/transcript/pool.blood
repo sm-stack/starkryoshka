@@ -1,0 +1,75 @@
+/// Host settings shared by all nested prover stages.
+namespace transcript
+
+/// ASCII `+` and `0`.
+const PLUS: u8 = 0x2b
+const ZERO: u8 = 0x30
+
+/// An unsigned decimal as Rust parses it, with an optional plus sign.
+priv fn decimal(bytes: [u8]) -> Option<u64> {
+    let digits = if bytes.len() > 0 && bytes[0] == PLUS { bytes[1..] } else { bytes }
+    if digits.len() == 0 { return .None }
+    let n = 0u64
+    for d in digits {
+        if d < ZERO || d > ZERO + 9 { return .None }
+        n = (try { n.checked_mul(10)?.checked_add((d - ZERO).to_u64())? } catch { std.Overflow { .. } => return .None })
+    }
+    .Some(n)
+}
+
+priv fn workers(prover: Option<std.bytes.Bytes>, shared: Option<std.bytes.Bytes>, available: u64) -> u64 {
+    let maximum = std.num.max(1, std.num.min(available, 8))
+    let threads = if prover is .Some(v) { decimal(v.view_of()) ?? 1 }
+        else if shared is .Some(v) { decimal(v.view_of()) ?? 1 }
+        else { maximum }
+    std.num.max(1, std.num.min(threads, maximum))
+}
+
+/// Effective number of prover workers. `STARKRYOSHKA_PROVER_THREADS` takes precedence over
+/// `RAYON_NUM_THREADS`, the name the Rust prover honors. Invalid settings select one worker. With
+/// neither set, use the width of the enclosing pool capped at eight.
+pub fn prover_threads() -> u64 needs { std.sys.Env, std.tasks.Tasks } {
+    workers(
+        std.sys.Env.var_bytes("STARKRYOSHKA_PROVER_THREADS"), std.sys.Env.var_bytes("RAYON_NUM_THREADS"),
+        std.tasks.Tasks.width(),
+    )
+}
+
+/// The enclosing pool with `threads` workers. Provide `ProverPool(prover_threads())` around
+/// standalone primitives to run them with the same bound as the full provers.
+pub layer ProverPool(threads: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { threads }
+    ..
+}
+
+/// Receives coarse phase timings for prover diagnostics. A phase spans an entire parallel
+/// operation, never an individual task or row.
+pub shareable service Phases default Phases.Off {
+    fn enabled() -> bool
+    fn report(name: str, nanoseconds: u64)
+}
+
+/// No instrumentation.
+pub layer Phases.Off: Phases {
+    fn enabled() -> bool { false }
+    fn report(name: str, nanoseconds: u64) {}
+}
+
+/// A running phase. End it with `defer p.finish()`.
+pub struct Phase { priv name: str, priv start: Option<u64> }
+
+/// Start a coarse prover phase.
+pub fn phase(name: str) -> Phase needs { Phases } {
+    Phase { name: name.clone(), start: if Phases.enabled() { .Some(std.perf.now_ns()) } else { .None } }
+}
+
+/// Report the elapsed wall time if instrumentation is installed.
+pub fn Phase.finish(p: Phase) needs { Phases } {
+    if p.start is .Some(t) { Phases.report(p.name, std.perf.now_ns() - t) }
+}
+
+/// Finish this phase and start the next one on the same thread.
+pub fn Phase.next(mut p: Phase, name: str) needs { Phases } {
+    p.finish()
+    p = phase(name)
+}

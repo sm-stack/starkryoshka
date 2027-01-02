@@ -1,0 +1,341 @@
+/// Goldilocks Poseidon2 as in Plonky3, in widths 12 and 16.
+namespace transcript.poseidon2
+
+/// Number of partial rounds.
+pub const PARTIAL: u64 = 22
+/// Seventh powers per width-16 permutation.
+pub const SBOXES: u64 = 150
+/// Number of rate lanes.
+pub const RATE: u64 = 12
+
+/// `2^64 mod p`.
+const EPSILON: u64 = 0xffff_ffff
+/// `4 p` as 32-bit limbs that stay above any two limbs subtracted from them.
+const BIAS: [u64; 2] = [(1 << 33) + 4, (1 << 34) - 6]
+/// Round keys in the form of the vector kernel.
+const KERNEL_KEYS: prover_isa.Keys = prover_isa.Keys.new(field.poseidon2_keys.KEYS_16)
+
+/// What the reference rounds need of a lane: addition and products with constants. Circuit wires
+/// implement it too.
+pub trait Lane {
+    fn add(a: Self, b: Self) -> Self
+    /// The product with a constant.
+    fn scale(x: Self, k: field.Fp) -> Self
+}
+
+impl Lane for field.Fp {
+    @inline(always)
+    fn add(a: field.Fp, b: field.Fp) -> field.Fp { field.Fp.add(a, b) }
+    @inline(always)
+    fn scale(x: field.Fp, k: field.Fp) -> field.Fp { field.Fp.mul(x, k) }
+}
+
+/// The external linear layer on a multiple of four lanes.
+@inline(always)
+priv fn external<T: Lane + std.Copy + std.Storable>(mut s: [T]) {
+    let n = s.len()
+    for i in 0..n / 4 {
+        let at = 4 * i
+        let (a, b, c, d) = (s[at].clone(), s[at + 1].clone(), s[at + 2].clone(), s[at + 3].clone())
+        let (ab, cd) = (a.add(b), c.add(d))
+        let sum = ab.add(cd)
+        let (left, right) = (sum.add(b), sum.add(d))
+        s[at] = left.add(ab)
+        s[at + 1] = left.add(c).add(c)
+        s[at + 2] = right.add(cd)
+        s[at + 3] = right.add(a).add(a)
+    }
+    for j in 0..4u64 {
+        let sum = s[j].clone()
+        for i in 1..n / 4 { sum = sum.add(s[4 * i + j]) }
+        for i in 0..n / 4 { s[4 * i + j] = s[4 * i + j].add(sum) }
+    }
+}
+
+/// The reference permutation. Keys are in permutation order: one per lane in each of the eight
+/// full rounds, and [[PARTIAL]] in between.
+priv fn reference<T: Lane + std.Copy + std.Storable>(
+    mut s: [T], keys: [field.Fp], diagonal: [field.Fp], sbox: (T, field.Fp) -> T,
+) {
+    let n = s.len()
+    external(mut s)
+    for i in 0..keys.len() {
+        if i >= 4 * n && i < 4 * n + PARTIAL {
+            s[0] = sbox(s[0], keys[i])
+            let sum = s[0].clone()
+            for j in 1..n { sum = sum.add(s[j]) }
+            for j in 0..n { s[j] = sum.add(s[j].scale(diagonal[j])) }
+        } else {
+            let j = (if i < 4 * n { i } else { i - PARTIAL }) % n
+            s[j] = sbox(s[j], keys[i])
+            if j == n - 1 { external(mut s) }
+        }
+    }
+}
+
+// The width-16 permutation runs on lazily reduced lanes: arbitrary `u64` representatives modulo
+// p, made canonical once at the end. Every step is exact field arithmetic, so the canonical
+// outputs are unchanged.
+
+/// `h` if `carry`, without a branch.
+@inline(always)
+priv fn when(carry: bool, h: u64) -> u64 { if carry { h } else { 0 } }
+
+/// The product of two representatives as a representative.
+@inline(always) @overflow(wrap)
+priv fn mul(a: u64, b: u64) -> u64 {
+    let x = a.mul_wide(b)
+    let (t, borrow) = std.u64.borrowing_sub(x.lo, x.hi >> 32, false)
+    let (r, carry) = std.u64.carrying_add(t - when(borrow, EPSILON), (x.hi & EPSILON) * EPSILON, false)
+    r + when(carry, EPSILON)
+}
+
+/// A lazy lane plus a canonical key.
+@inline(always) @overflow(wrap)
+priv fn add_key(lane: u64, key: u64) -> u64 {
+    let (first, over) = std.u64.carrying_add(lane, key, false)
+    let (second, again) = std.u64.carrying_add(first, when(over, EPSILON), false)
+    // A second carry leaves `second < 2^32`, so this cannot wrap.
+    second + when(again, EPSILON)
+}
+
+/// `(x + k)^7` on a lazy lane and a canonical key.
+@inline(always)
+priv fn sbox(lane: u64, key: u64) -> u64 { seventh_power(add_key(lane, key)) }
+
+@inline(always)
+priv fn seventh_power(x: u64) -> u64 {
+    let x2 = mul(x, x)
+    mul(mul(x2, x2), mul(x2, x))
+}
+
+/// `lo + hi * 2^32` for limbs below `2^40`, as a representative.
+@inline(always) @overflow(wrap)
+priv fn merge(lo: u64, hi: u64) -> u64 {
+    let (r, carry) = std.u64.carrying_add(lo + (hi >> 32) * EPSILON, hi << 32, false)
+    r + when(carry, EPSILON)
+}
+
+/// The external layer of four lanes in one limb. Below 7 times the largest input.
+@inline(always) @overflow(wrap)
+priv fn block4(a: u64, b: u64, c: u64, d: u64) -> [u64; 4] {
+    let (ab, cd) = (a + b, c + d)
+    let (left, right) = (ab + cd + b, ab + cd + d)
+    [left + ab, left + c + c, right + cd, right + a + a]
+}
+
+@inline(always)
+priv fn limb(x: u64, shift: u64) -> u64 { (x >> shift) & EPSILON }
+
+@inline(always)
+priv fn block_at(s: [u64; 16], at: u64, shift: u64) -> [u64; 4] {
+    block4(limb(s[at], shift), limb(s[at + 1], shift), limb(s[at + 2], shift), limb(s[at + 3], shift))
+}
+
+/// One limb of the external layer on all lanes.
+@inline(always) @overflow(wrap)
+priv fn external_limb(s: [u64; 16], shift: u64) -> [u64; 16] {
+    let (a, b) = (block_at(s, 0, shift), block_at(s, 4, shift))
+    let (c, d) = (block_at(s, 8, shift), block_at(s, 12, shift))
+    let out: [u64; 16] = [0; 16]
+    for j in 0..4u64 {
+        let sum = a[j] + b[j] + c[j] + d[j]
+        out[j] = a[j] + sum
+        out[4 + j] = b[j] + sum
+        out[8 + j] = c[j] + sum
+        out[12 + j] = d[j] + sum
+    }
+    out
+}
+
+@inline(always)
+priv fn mul4(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [mul(a[0], b[0]), mul(a[1], b[1]), mul(a[2], b[2]), mul(a[3], b[3])]
+}
+
+/// Seventh powers, one step across all four lanes at a time, which hides the latency.
+@inline(always)
+priv fn seventh_powers(x: [u64; 4]) -> [u64; 4] {
+    let x2 = mul4(x, x)
+    mul4(mul4(x2, x2), mul4(x2, x))
+}
+
+@inline(always)
+priv fn external_lazy(mut s: [u64; 16]) {
+    let (lo, hi) = (external_limb(s, 0), external_limb(s, 32))
+    for i in 0..16u64 { s[i] = merge(lo[i], hi[i]) }
+}
+
+/// `sum + m x` for a small multiple.
+@inline(always) @overflow(wrap)
+priv fn plus(sum: [u64; 2], x: u64, m: u64) -> u64 { merge(sum[0] + m * (x & EPSILON), sum[1] + m * (x >> 32)) }
+
+/// `sum - m x` for `m <= 4`. Two more multiples of p keep the limbs positive.
+@inline(always) @overflow(wrap)
+priv fn minus(sum: [u64; 2], x: u64, m: u64) -> u64 {
+    merge(sum[0] + 2 * BIAS[0] - m * (x & EPSILON), sum[1] + 2 * BIAS[1] - m * (x >> 32))
+}
+
+/// `sum + x / 2^k` for `1 <= k <= 32`, as `2^-k = 2^(32 - k) * (1 - 2^32)`. The bias in `sum`
+/// covers the subtraction.
+@inline(always) @overflow(wrap)
+priv fn plus_div(sum: [u64; 2], x: u64, k: u64) -> u64 {
+    let (q, r) = (x >> k, (x & ((1u64 << k) - 1)) << (32 - k))
+    merge(sum[0] + (q & EPSILON) + r, sum[1] + (q >> 32) - r)
+}
+
+/// `sum - x / 2^k` for `1 <= k <= 32`.
+@inline(always) @overflow(wrap)
+priv fn minus_div(sum: [u64; 2], x: u64, k: u64) -> u64 {
+    let (q, r) = (x >> k, (x & ((1u64 << k) - 1)) << (32 - k))
+    merge(sum[0] - (q & EPSILON) - r, sum[1] - (q >> 32) + r)
+}
+
+/// The internal layer. The diagonal is exactly [-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/8, 1/16,
+/// 1/32, -1/8, -1/16, -1/32, 2^-32].
+@inline(always) @overflow(wrap)
+priv fn internal_lazy(mut s: [u64; 16]) {
+    // Lane zero arrives last.
+    let t = BIAS
+    for i in 1..17u64 {
+        let x = s[i % 16]
+        t[0] = t[0] + (x & EPSILON)
+        t[1] = t[1] + (x >> 32)
+    }
+    s[0] = minus(t, s[0], 2)
+    s[1] = plus(t, s[1], 1)
+    s[2] = plus(t, s[2], 2)
+    s[3] = plus_div(t, s[3], 1)
+    s[4] = plus(t, s[4], 3)
+    s[5] = plus(t, s[5], 4)
+    s[6] = minus_div(t, s[6], 1)
+    s[7] = minus(t, s[7], 3)
+    s[8] = minus(t, s[8], 4)
+    s[9] = plus_div(t, s[9], 3)
+    s[10] = plus_div(t, s[10], 4)
+    s[11] = plus_div(t, s[11], 5)
+    s[12] = minus_div(t, s[12], 3)
+    s[13] = minus_div(t, s[13], 4)
+    s[14] = minus_div(t, s[14], 5)
+    s[15] = plus_div(t, s[15], 32)
+}
+
+/// Full round `r` of eight, with its linear layer.
+@inline(always)
+priv fn full_lazy(mut s: [u64; 16], r: u64) {
+    let base = 16 * r + (if r < 4 { 0 } else { PARTIAL })
+    for g in 0..4u64 {
+        let (i, k) = (4 * g, base + 4 * g)
+        let y = seventh_powers([
+            add_key(s[i], field.poseidon2_keys.KEYS_16[k]), add_key(s[i + 1], field.poseidon2_keys.KEYS_16[k + 1]),
+            add_key(s[i + 2], field.poseidon2_keys.KEYS_16[k + 2]), add_key(s[i + 3], field.poseidon2_keys.KEYS_16[k + 3]),
+        ])
+        for l in 0..4u64 { s[i + l] = y[l] }
+    }
+    external_lazy(mut s)
+}
+
+/// The width-16 rounds after the initial linear layer.
+@inline(always)
+priv fn rounds_lazy(mut s: [u64; 16]) {
+    for r in 0..4u64 { full_lazy(mut s, r) }
+    for i in 0..PARTIAL {
+        s[0] = sbox(s[0], field.poseidon2_keys.KEYS_16[64 + i])
+        internal_lazy(mut s)
+    }
+    for r in 4..8u64 { full_lazy(mut s, r) }
+}
+
+@inline(always)
+priv fn words(s: [field.Fp; 16]) -> [u64; 16] {
+    let out: [u64; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = s[i].to_u64() }
+    out
+}
+
+@inline(always)
+priv fn elements(s: [u64; 16]) -> [field.Fp; 16] {
+    let out: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..16u64 { out[i] = field.Fp.from_u64(s[i]) }
+    out
+}
+
+@inline
+priv fn seventh(x: field.Fp, k: field.Fp) -> field.Fp {
+    let a = x.add(k)
+    let b = a.square()
+    b.square().mul(b).mul(a)
+}
+
+priv fn constants(raw: [u64]) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(raw.len())
+    for x in raw { out.push(field.Fp.from_u64(x)) }
+    out
+}
+
+/// The Stage A suite on [[StageA]].
+@derive(Copy)
+pub struct Poseidon2 {}
+
+/// Stage A permutation.
+pub fn Poseidon2.permute(mut s: [field.Fp; 16]) {
+    let lanes = words(s)
+    external_lazy(mut lanes)
+    rounds_lazy(mut lanes)
+    s = elements(lanes)
+}
+
+/// The witness of a permutation: the state after each full round and the S-box output of each
+/// partial one.
+pub struct Trace {
+    pub states: [[field.Fp; 16]; 8]
+    pub partial: [field.Fp; 22]
+}
+
+/// As [[Poseidon2.permute]], returning the witness of its S-boxes.
+pub fn Poseidon2.trace(input: [field.Fp; 16]) -> Trace {
+    let out = Trace { states: [[field.Fp.ZERO; 16]; 8], partial: [field.Fp.ZERO; 22] }
+    let s = words(input)
+    external_lazy(mut s)
+    for r in 0..8u64 {
+        if r == 4 {
+            for i in 0..PARTIAL {
+                s[0] = sbox(s[0], field.poseidon2_keys.KEYS_16[64 + i])
+                out.partial[i] = field.Fp.from_u64(s[0])
+                internal_lazy(mut s)
+            }
+        }
+        full_lazy(mut s, r)
+        out.states[r] = elements(s)
+    }
+    out
+}
+
+/// Four independent Stage A permutations.
+pub fn Poseidon2.permute_x4(mut s: [[field.Fp; 4]; 16]) { permute_packed(mut s, true) }
+
+/// Eight independent permutations, returning only the four lanes from `first` on. Compressions and
+/// sponge steps never need the others.
+@inline
+pub fn Poseidon2.permute_x8(input: [[field.Fp; 8]; 16], first: u64) -> [[field.Fp; 8]; 4] requires first <= 12 {
+    let raw: [[u64; 8]; 16] = [[0; 8]; 16]
+    for i in 0..16u64 {
+        for l in 0..8u64 { raw[i][l] = input[i][l].to_u64() }
+    }
+    let lanes = prover_isa.permute8(raw, KERNEL_KEYS, first)
+    let out: [[field.Fp; 8]; 4] = [[field.Fp.ZERO; 8]; 4]
+    for i in 0..4u64 {
+        for l in 0..8u64 { out[i][l] = field.Fp.from_u64(lanes[i][l]) }
+    }
+    out
+}
+
+/// Application permutation with eight rate lanes.
+pub fn Poseidon2.permute12(mut s: [field.Fp; 12]) {
+    reference(mut s, constants(field.poseidon2_keys.KEYS_12), constants(field.poseidon2_keys.DIAG_12), seventh)
+}
+
+/// Apply linear layers to circuit wires, delegating `(x + k)^7` to the caller.
+pub fn Poseidon2.rounds<T: Lane + std.Copy + std.Storable>(mut s: [T; 16], sbox: (T, field.Fp) -> T) {
+    reference(mut s, constants(field.poseidon2_keys.KEYS_16), constants(field.poseidon2_keys.DIAG_16), sbox)
+}

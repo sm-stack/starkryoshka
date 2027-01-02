@@ -1,0 +1,40 @@
+/// Public statement shared by zkVM adapters and the L1 verifier.
+namespace statement
+
+/// Stable adapter identifiers for the Solidity ABI.
+@derive(Copy, Eq, Show) @repr(u8)
+pub enum ZkVmId {
+    /// `ZisK`.
+    Zisk
+    /// SP1.
+    Sp1
+    /// Airbender.
+    Airbender
+    /// `leanVM` (binary tower `GF(2^64) -> GF(2^192)`, Goldilocks Poseidon2 outer hash).
+    LeanVm
+    /// An ordered batch of wrapped statements, see the RVM aggregate. It is not an adapter: its
+    /// proof verifies other normalized proofs.
+    Aggregate
+}
+
+/// The identifier on the wire.
+pub fn ZkVmId.to_u8(id: ZkVmId) -> u8 {
+    match id {
+        .Zisk => 0
+        .Sp1 => 1
+        .Airbender => 2
+        .LeanVm => 3
+        .Aggregate => 4
+    }
+}
+
+/// Public inputs bound by the wrapper proof, in transcript order.
+@derive(Eq, Show)
+pub struct PublicInputs {
+    /// Inner proof system.
+    pub zkvm_id: ZkVmId
+    /// Verification key identifying the guest program.
+    pub program_vkey: [u8; 32]
+    /// Commitment to the program's public values.
+    pub public_values_hash: [u8; 32]
+}

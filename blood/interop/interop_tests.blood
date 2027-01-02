@@ -1,0 +1,45 @@
+/// Byte equality with the Rust crates, from output of `rust/` that is checked in. `check.sh` repeats it
+/// live. Run from the workspace root.
+namespace interop.tests
+
+priv fn same(got: str, want: str) needs { std.test.Asserts } {
+    let (a, b) = (std.text.lines(got), std.text.lines(want))
+    for i in 0..std.num.min(a.len(), b.len()) { std.test.assert_eq_str("line ${i + 1}", a[i], b[i]) }
+    std.test.assert_eq("number of lines", a.len(), b.len())
+}
+
+test "every vector equals the output of Rust" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu } {
+        let want = std.sys.Fs.read_text("interop/fixtures/vectors.txt")?
+        assert std.text.lines(want).len() == 263
+        same(interop.vectors.all()?, want)
+    }
+}
+
+// Rust has verified these proofs, so Blood's are good for Rust when they are the same bytes.
+test "openings and nonces equal the output of Rust" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu } {
+        same(interop.exchange.prove(1)?, std.sys.Fs.read_text("interop/fixtures/proofs.txt")?)
+    }
+}
+
+test "proofs from Rust verify and tampered copies do not" {
+    provide { std.sys.Host } {
+        let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
+        assert interop.exchange.verify(proofs)? == interop.exchange.Tally { records: 32, tampered: 5301 }
+    }
+}
+
+test "a proof with a wrong root is refused" {
+    provide { std.sys.Host } {
+        let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
+        let lines = std.text.lines(proofs)
+        let fields = std.text.split(lines[2], " ")
+        let good = fields[3].clone()
+        fields[3] = std.text.split(lines[1], " ")[3].clone()
+        assert good != fields[3]
+        lines[2] = std.text.join(fields, " ")
+        let refused = try interop.exchange.verify(std.text.join(lines, "\n"))
+        assert refused == .Err(interop.exchange.Refusal.Rejected { record: 2 })
+    }
+}

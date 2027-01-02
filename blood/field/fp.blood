@@ -1,0 +1,150 @@
+/// Canonical Goldilocks arithmetic and its cubic extension.
+namespace field
+
+/// Prime characteristic.
+pub const MODULUS: u64 = 0xffff_ffff_0000_0001
+/// First invalid big-endian base word.
+pub const MODULUS_BE_BYTES: [u8; 8] = be_bytes(MODULUS)
+/// Bytes per canonical base element.
+pub const BASE_BYTES: u64 = 8
+/// Bytes per canonical extension element.
+pub const EXT_BYTES: u64 = 24
+/// Maximum radix-two domain logarithm.
+pub const TWO_ADICITY: u32 = 32
+/// Poseidon2 power map.
+pub const POSEIDON2_SBOX_EXP: u64 = 7
+
+/// `2^64 mod p`. Also `2^96 = -1`.
+const EPSILON: u64 = 0xffff_ffff
+
+/// Failure of a field operation or transform. Blood traps when memory runs out, so the Rust
+/// `AllocationFailed` has no counterpart.
+@derive(Copy, Eq)
+pub enum FieldError {
+    /// The domain is empty, too large or not a power of two.
+    InvalidDomainSize
+    /// A multiplicative coset requires a nonzero shift.
+    ZeroCosetShift
+    /// Batch inversion encountered a zero element.
+    ZeroInverse
+    /// Batch inversion needs one scratch element per input.
+    ScratchLengthMismatch
+}
+
+impl std.Show for FieldError {
+    fn show(e: FieldError, mut s: str) {
+        s.push(match e {
+            .InvalidDomainSize => "invalid power-of-two domain size"
+            .ZeroCosetShift => "coset shift is zero"
+            .ZeroInverse => "cannot invert zero"
+            .ScratchLengthMismatch => "scratch length differs from input length"
+        })
+    }
+}
+
+/// Canonical residue strictly less than the modulus.
+@derive(Copy, Eq, Hash, Default, Show) @repr(transparent)
+pub struct Fp { priv raw: u64 }
+
+/// Additive identity.
+pub const Fp.ZERO: Fp = Fp { raw: 0 }
+/// Multiplicative identity.
+pub const Fp.ONE: Fp = Fp { raw: 1 }
+/// Two.
+pub const Fp.TWO: Fp = Fp { raw: 2 }
+/// Additive inverse of one.
+pub const Fp.MINUS_ONE: Fp = Fp { raw: MODULUS - 1 }
+/// Inverse of two.
+pub const Fp.HALF: Fp = Fp { raw: MODULUS / 2 + 1 }
+/// Multiplicative generator.
+pub const Fp.PRIMITIVE_ROOT: Fp = Fp { raw: 7 }
+/// Outside every supported two-adic subgroup.
+pub const Fp.COSET_SHIFT: Fp = Fp { raw: 7 }
+
+/// Reduce a machine word.
+@inline(always)
+pub fn Fp.from_u64(x: u64) -> Fp { Fp { raw: if x >= MODULUS { x - MODULUS } else { x } } }
+
+/// Canonical unsigned representative.
+@inline(always)
+pub fn Fp.to_u64(x: Fp) -> u64 { x.raw }
+
+/// Reduce a double-width product without division.
+@inline(always) @overflow(wrap)
+pub fn Fp.from_wide(x: std.u64.Wide) -> Fp {
+    let (t, borrow) = std.u64.borrowing_sub(x.lo, x.hi >> 32, false)
+    let t0 = if borrow { t - EPSILON } else { t }
+    let (r, carry) = std.u64.carrying_add(t0, (x.hi & EPSILON) * EPSILON, false)
+    Fp.from_u64(if carry { r + EPSILON } else { r })
+}
+
+@inline(always) @overflow(wrap)
+pub fn Fp.add(a: Fp, b: Fp) -> Fp {
+    let (x, carry) = std.u64.carrying_add(a.raw, b.raw, false)
+    if carry { Fp { raw: x + EPSILON } } else { Fp.from_u64(x) }
+}
+
+@inline(always) @overflow(wrap)
+pub fn Fp.sub(a: Fp, b: Fp) -> Fp {
+    let (x, borrow) = std.u64.borrowing_sub(a.raw, b.raw, false)
+    Fp { raw: if borrow { x - EPSILON } else { x } }
+}
+
+@inline(always)
+pub fn Fp.mul(a: Fp, b: Fp) -> Fp { Fp.from_wide(a.raw.mul_wide(b.raw)) }
+
+@inline(always)
+pub fn Fp.neg(x: Fp) -> Fp { Fp.ZERO.sub(x) }
+
+/// Double this element.
+@inline(always)
+pub fn Fp.double(x: Fp) -> Fp { x.add(x) }
+
+/// Square this element.
+@inline(always)
+pub fn Fp.square(x: Fp) -> Fp { x.mul(x) }
+
+/// Raise to a public exponent.
+pub fn Fp.pow(x: Fp, n: u64) -> Fp { power(x, n) }
+
+/// Multiplicative inverse for nonzero inputs.
+pub fn Fp.inv(x: Fp) -> Option<Fp> { if x == Fp.ZERO { .None } else { .Some(x.pow(MODULUS - 2)) } }
+
+/// Canonical root of order 2^k. Rejects k above 32.
+pub fn Fp.two_adic_root_of_unity(k: u32) -> Fp fails { FieldError } {
+    if k > TWO_ADICITY { fail .InvalidDomainSize }
+    Fp.PRIMITIVE_ROOT.pow((MODULUS - 1) >> k)
+}
+
+/// Inverse root of order 2^k. Rejects k above 32.
+pub fn Fp.inv_two_adic_root_of_unity(k: u32) -> Fp fails { FieldError } {
+    if k > TWO_ADICITY { fail .InvalidDomainSize }
+    Fp.PRIMITIVE_ROOT.pow(MODULUS - 1 - ((MODULUS - 1) >> k))
+}
+
+/// Canonical big-endian encoding.
+@inline
+pub fn Fp.to_be_bytes(x: Fp) -> [u8; 8] { be_bytes(x.raw) }
+
+/// Reject noncanonical encodings.
+@inline
+pub fn Fp.from_be_bytes(bytes: [u8; 8]) -> Option<Fp> {
+    let x = be_word(bytes, 0)
+    if x < MODULUS { .Some(Fp { raw: x }) } else { .None }
+}
+
+@inline(always)
+priv fn be_bytes(x: u64) -> [u8; 8] {
+    [
+        (x >> 56).to_u8(), (x >> 48).to_u8(), (x >> 40).to_u8(), (x >> 32).to_u8(),
+        (x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8(),
+    ]
+}
+
+/// The big-endian word of `bytes` at `at`.
+@inline(always)
+priv fn be_word(bytes: [u8], at: u64) -> u64 {
+    let w = bytes[at..at + 8]
+    (w[0].to_u64() << 56) | (w[1].to_u64() << 48) | (w[2].to_u64() << 40) | (w[3].to_u64() << 32)
+        | (w[4].to_u64() << 24) | (w[5].to_u64() << 16) | (w[6].to_u64() << 8) | w[7].to_u64()
+}

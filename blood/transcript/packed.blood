@@ -1,0 +1,120 @@
+/// Four Poseidon2 permutations on packed lanes. The linear layers stay in the vector unit and
+/// cross to scalar registers only once per seventh power, not once per product.
+namespace transcript.poseidon2
+
+impl Lane for field.Packed {
+    @inline(always)
+    fn add(a: field.Packed, b: field.Packed) -> field.Packed { field.Packed.add(a, b) }
+    @inline(always)
+    fn scale(x: field.Packed, k: field.Fp) -> field.Packed { field.Packed.mul(x, field.Packed.splat(k)) }
+}
+
+/// The lazy sum of a canonical lane and key. A carry leaves the low word below
+/// `2^64 - 2 * EPSILON`, so folding it once cannot overflow.
+@inline(always) @overflow(wrap)
+priv fn lazy_sum(x: field.Fp, key: u64) -> u64 {
+    let (lo, carry) = std.u64.carrying_add(x.to_u64(), key, false)
+    lo + when(carry, EPSILON)
+}
+
+/// `(x + k)^7` on canonical lanes, one step across all lanes at a time. This spells out
+/// [[seventh_powers]]: with that call in between, Blood 0.0.30 generates 13% slower code.
+@inline(always)
+priv fn seventh_packed(x: field.Packed, key: u64) -> field.Packed {
+    let v = x.unpack()
+    let base: [u64; 4] = [lazy_sum(v[0], key), lazy_sum(v[1], key), lazy_sum(v[2], key), lazy_sum(v[3], key)]
+    let square = mul4(base, base)
+    let out = mul4(mul4(square, square), mul4(base, square))
+    field.Packed.new([
+        field.Fp.from_u64(out[0]), field.Fp.from_u64(out[1]), field.Fp.from_u64(out[2]), field.Fp.from_u64(out[3]),
+    ])
+}
+
+@inline(always)
+priv fn twice(a: field.Packed) -> field.Packed { a.add(a) }
+
+@inline(always)
+priv fn internal_packed(mut x: [field.Packed; 16]) {
+    let sum = field.Packed.sum16(x)
+    x[0] = sum.sub(twice(x[0]))
+    x[1] = sum.add(x[1])
+    x[2] = sum.add(twice(x[2]))
+    x[3] = sum.add(x[3].div_pow2(1))
+    x[4] = sum.add(twice(x[4]).add(x[4]))
+    x[5] = sum.add(twice(twice(x[5])))
+    x[6] = sum.sub(x[6].div_pow2(1))
+    x[7] = sum.sub(twice(x[7]).add(x[7]))
+    x[8] = sum.sub(twice(twice(x[8])))
+    x[9] = sum.add(x[9].div_pow2(3))
+    x[10] = sum.add(x[10].div_pow2(4))
+    x[11] = sum.add(x[11].div_pow2(5))
+    x[12] = sum.sub(x[12].div_pow2(3))
+    x[13] = sum.sub(x[13].div_pow2(4))
+    x[14] = sum.sub(x[14].div_pow2(5))
+    x[15] = sum.add(x[15].div_pow2(32))
+}
+
+/// Four full rounds with the keys from `base` on.
+@inline(always)
+priv fn full_packed(mut s: [field.Packed; 16], base: u64) {
+    for r in 0..4u64 {
+        for i in 0..16u64 { s[i] = seventh_packed(s[i], field.poseidon2_keys.KEYS_16[base + 16 * r + i]) }
+        external(mut s)
+    }
+}
+
+/// Partial round `i`.
+@inline(always)
+priv fn partial_packed(mut s: [field.Packed; 16], i: u64) {
+    s[0] = seventh_packed(s[0], field.poseidon2_keys.KEYS_16[64 + i])
+    internal_packed(mut s)
+}
+
+@inline(always)
+priv fn pack(x: [[field.Fp; 4]; 16]) -> [field.Packed; 16] {
+    let out: [field.Packed; 16] = [field.Packed.splat(field.Fp.ZERO); 16]
+    for i in 0..16u64 { out[i] = field.Packed.new(x[i]) }
+    out
+}
+
+@inline(always)
+priv fn unpack(x: [field.Packed; 16]) -> [[field.Fp; 4]; 16] {
+    let out: [[field.Fp; 4]; 16] = [[field.Fp.ZERO; 4]; 16]
+    for i in 0..16u64 { out[i] = x[i].unpack() }
+    out
+}
+
+/// The permutation, with its initial linear layer only if `initial`.
+priv fn permute_packed(mut states: [[field.Fp; 4]; 16], initial: bool) {
+    let s = pack(states)
+    if initial { external(mut s) }
+    full_packed(mut s, 0)
+    for i in 0..PARTIAL { partial_packed(mut s, i) }
+    full_packed(mut s, 64 + PARTIAL)
+    states = unpack(s)
+}
+
+/// Four full rounds of `s` interleaved with all partial rounds of `other`.
+@inline(always)
+priv fn overlap(mut s: [field.Packed; 16], mut other: [field.Packed; 16], base: u64) {
+    for r in 0..4u64 {
+        for g in 0..4u64 {
+            for i in 4 * g..4 * g + 4 { s[i] = seventh_packed(s[i], field.poseidon2_keys.KEYS_16[base + 16 * r + i]) }
+            partial_packed(mut other, 4 * r + g)
+        }
+        external(mut s)
+    }
+    for i in 16..PARTIAL { partial_packed(mut other, i) }
+}
+
+/// Keep the integer S-boxes of one batch busy while the vector unit executes the partial rounds of
+/// the other. Both inputs already passed the initial linear layer in the grinding loop.
+priv fn grind_pair(mut first: [[field.Fp; 4]; 16], mut second: [[field.Fp; 4]; 16]) {
+    let (a, b) = (pack(first), pack(second))
+    full_packed(mut a, 0)
+    overlap(mut b, mut a, 0)
+    overlap(mut a, mut b, 64 + PARTIAL)
+    full_packed(mut b, 64 + PARTIAL)
+    first = unpack(a)
+    second = unpack(b)
+}

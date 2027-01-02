@@ -1,0 +1,217 @@
+namespace transcript.poseidon2
+
+@derive(Copy)
+priv struct XorShift { seed: u64 }
+
+priv fn XorShift.next(mut r: XorShift) -> u64 {
+    r.seed ^= r.seed << 13
+    r.seed ^= r.seed >> 7
+    r.seed ^= r.seed << 17
+    r.seed
+}
+
+/// Often one of the edge residues.
+priv fn XorShift.lane(mut r: XorShift) -> field.Fp {
+    let x = r.next()
+    match x % 5 {
+        0 => field.Fp.MINUS_ONE
+        1 => field.Fp.ZERO
+        2 => field.Fp.ONE
+        _ => field.Fp.from_u64(x)
+    }
+}
+
+// p3-goldilocks 0.8.0 src/poseidon2.rs default vectors.
+test "plonky3 vectors" {
+    let v: [field.Fp; 12] = [field.Fp.ZERO; 12]
+    for i in 0..12u64 { v[i] = field.Fp.from_u64(i) }
+    Poseidon2.permute12(mut v)
+    let want: [u64; 12] = [
+        0xf292_ab67_c0f1_4b03, 0x0a32_f1b3_7656_544c, 0x053c_61ab_8954_98de, 0x02ff_92e5_5b19_6ffb,
+        0x5817_6e8f_6f58_cab2, 0xb0aa_1206_e7ae_c0f8, 0xe90c_13f3_dce8_3ca4, 0xf4da_1533_3edf_39c2,
+        0x23b7_01c0_53c2_ca6c, 0xd233_d593_dcdf_bf58, 0x4eff_a5f9_516f_b52e, 0x0aaf_4489_f1f4_0166,
+    ]
+    for i in 0..12u64 { assert v[i].to_u64() == want[i] }
+    let input: [u64; 16] = [
+        0x4d3f_967f_ab9d_4979, 0x57e1_fba5_5677_697e, 0x5742_9a86_e75a_3774, 0x31d3_79f3_a592_b5eb,
+        0x4972_32e1_b648_e3f1, 0x325a_7db5_7173_c39e, 0xa802_252d_78be_e916, 0x8920_f55e_154a_def8,
+        0xa122_5bc9_c791_3658, 0xd687_be50_97ff_d038, 0x89f5_14ef_0c91_3e48, 0x21fd_4a9c_f548_cd84,
+        0x570a_1586_ada4_36ff, 0x46bf_bf38_ccd7_40ae, 0x2365_1b3f_3ab2_6484, 0xe90f_3b02_127f_a552,
+    ]
+    let output: [u64; 16] = [
+        0xf0f7_7178_37c7_032a, 0xf12f_bcc8_38fe_b15b, 0xd866_1f6f_a416_5ad8, 0x351c_dc54_6760_d1a9,
+        0x9947_4334_bf02_445f, 0x46fc_4e9c_eb37_6d6a, 0x4601_8083_21fc_d920, 0xc58b_fd03_42dc_60df,
+        0xb7f3_acd4_3f3c_029c, 0x5c7a_fa6a_6997_dfc5, 0xecbe_f8b8_2906_c887, 0xd490_e3b4_e945_d87c,
+        0x3186_6766_b83e_be0b, 0xb32d_52f6_e7a5_bea2, 0x9522_4316_67b3_c5f9, 0xeaf5_638a_6951_8f65,
+    ]
+    let w = elements(input)
+    Poseidon2.permute(mut w)
+    assert words(w) == output
+}
+
+/// Lane `l` of four interleaved states.
+priv fn column(x: [[field.Fp; 4]; 16], l: u64) -> [field.Fp; 16] {
+    let out: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..16u64 { out[i] = x[i][l] }
+    out
+}
+
+// The lazy, packed and vector kernels agree with the generic reference rounds, including on the
+// largest canonical inputs.
+test "kernels match the reference" {
+    let rng = XorShift { seed: 0x0123_4567_89ab_cdef }
+    for _ in 0..64u64 {
+        let x4: [[field.Fp; 4]; 16] = [[field.Fp.ZERO; 4]; 16]
+        for i in 0..16u64 {
+            for l in 0..4u64 { x4[i][l] = rng.lane() }
+        }
+        // Grinding precomputes the initial linear layer.
+        let work = x4
+        permute_packed(mut work, false)
+        let (left, right) = (x4, work)
+        let expected = work
+        permute_packed(mut expected, false)
+        grind_pair(mut left, mut right)
+        assert left == work
+        assert right == expected
+        for l in 0..4u64 {
+            let scalar = words(column(x4, l))
+            rounds_lazy(mut scalar)
+            assert elements(scalar) == column(work, l)
+        }
+
+        let x8: [[field.Fp; 8]; 16] = [[field.Fp.ZERO; 8]; 16]
+        for i in 0..16u64 {
+            for l in 0..8u64 { x8[i][l] = x4[(i + l / 4) % 16][l % 4] }
+        }
+        for first in [0u64, 5, 12] {
+            let out = Poseidon2.permute_x8(x8, first)
+            for l in 0..8u64 {
+                let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+                for i in 0..16u64 { state[i] = x8[i][l] }
+                Poseidon2.rounds(mut state, seventh)
+                for i in 0..4u64 { assert out[i][l] == state[first + i] }
+            }
+        }
+
+        let lanes = x4
+        Poseidon2.permute_x4(mut lanes)
+        for l in 0..4u64 {
+            let slow = column(x4, l)
+            let fast = slow
+            Poseidon2.rounds(mut slow, seventh)
+            Poseidon2.permute(mut fast)
+            assert fast == slow
+            assert column(lanes, l) == slow
+            let witness = Poseidon2.trace(column(x4, l))
+            assert witness.states[7] == slow
+        }
+    }
+}
+
+// The witness satisfies each round on its own.
+test "trace matches the reference S-boxes" {
+    let input: [field.Fp; 16] = [field.Fp.MINUS_ONE; 16]
+    for i in 0..8u64 { input[i] = field.Fp.from_u64(i * i) }
+    let witness = Poseidon2.trace(input)
+    let seen: Vec<field.Fp> = []
+    let s = input
+    external(mut s)
+    for r in 0..8u64 {
+        let base = 16 * r + (if r < 4 { 0 } else { PARTIAL })
+        if r == 4 {
+            for i in 0..PARTIAL {
+                s[0] = seventh(s[0], field.Fp.from_u64(field.poseidon2_keys.KEYS_16[64 + i]))
+                seen.push(s[0])
+                let sum = field.sum(s[0..16])
+                for j in 0..16u64 { s[j] = sum.add(s[j].mul(field.Fp.from_u64(field.poseidon2_keys.DIAG_16[j]))) }
+            }
+        }
+        for i in 0..16u64 { s[i] = seventh(s[i], field.Fp.from_u64(field.poseidon2_keys.KEYS_16[base + i])) }
+        external(mut s)
+        assert witness.states[r] == s
+    }
+    assert seen == witness.partial[0..22]
+}
+
+// Limbs near their bounds and representatives above p.
+test "lazy arithmetic on noncanonical lanes" {
+    let edges: [u64; 6] = [0, 1, EPSILON, field.MODULUS - 1, field.MODULUS, std.u64.MAX]
+    for a in edges {
+        for b in edges {
+            let (x, y) = (field.Fp.from_u64(a), field.Fp.from_u64(b))
+            assert field.Fp.from_u64(mul(a, b)) == x.mul(y)
+            if b < field.MODULUS { assert field.Fp.from_u64(sbox(a, b)) == seventh(x, y) }
+            let rotated: [u64; 16] = [a; 16]
+            for i in 0..8u64 { rotated[2 * i] = b }
+            let (fast, slow) = (rotated, elements(rotated))
+            external_lazy(mut fast)
+            external(mut slow)
+            assert elements(fast) == slow
+            fast = rotated
+            internal_lazy(mut fast)
+            let canonical = elements(rotated)
+            let sum = field.sum(canonical[0..16])
+            for j in 0..16u64 {
+                let want = sum.add(canonical[j].mul(field.Fp.from_u64(field.poseidon2_keys.DIAG_16[j])))
+                assert field.Fp.from_u64(fast[j]) == want
+            }
+        }
+    }
+}
+
+test "packed seventh matches scalar including the lazy maximum" {
+    let edges: [field.Fp; 4] = [field.Fp.ZERO, field.Fp.ONE, field.Fp.MINUS_ONE, field.Fp.from_u64(std.u64.MAX)]
+    let rng = XorShift { seed: 0x0123_4567_89ab_cdef }
+    let keys: Vec<field.Fp> = constants(field.poseidon2_keys.KEYS_16)
+    for e in edges { keys.push(e) }
+    for key in keys {
+        let random: [field.Fp; 4] = [field.Fp.ZERO; 4]
+        for i in 0..4u64 { random[i] = field.Fp.from_u64(rng.next()) }
+        // For nonzero keys include a sum of exactly u64::MAX where possible.
+        let boundary: [field.Fp; 4] = [field.Fp.from_u64(std.u64.MAX - key.to_u64()); 4]
+        let cases: [[field.Fp; 4]; 3] = [edges, random, boundary]
+        for lanes in cases {
+            let got = seventh_packed(field.Packed.new(lanes), key.to_u64()).unpack()
+            for i in 0..4u64 { assert got[i] == seventh(lanes[i], key) }
+        }
+    }
+}
+
+test "work boundary" {
+    for bits in 1..64u64 {
+        assert meets_work(field.Fp.from_u64(1 << bits), bits)
+        assert !meets_work(field.Fp.from_u64(1 << (bits - 1)), bits)
+    }
+    assert meets_work(field.Fp.ONE, 0)
+}
+
+test "blocks" {
+    let base = StageA.description([b"test", b""])?
+    assert base != StageA.description([b"", b"test"])?
+    assert base != StageA.description([b"test"])?
+    let t = StageA.new(base)
+    // Two permutations absorb six elements, whose output is the last state.
+    let s: [field.Fp; 16] = [field.Fp.ONE; 16]
+    for i in 0..4u64 { s[12 + i] = base.lanes[i] }
+    for elements in [4u64, 2] {
+        for i in 0..RATE { s[i] = if i < 3 * elements && i % 3 == 0 { field.Fp.ONE } else { field.Fp.ZERO } }
+        Poseidon2.permute(mut s)
+    }
+    t.absorb_fields(b"", 0, [field.Ef.ONE; 6])?
+    assert t.capacity() == Digest { lanes: [s[12], s[13], s[14], s[15]] }
+    let out: [field.Ef; 5] = [field.Ef.ZERO; 5]
+    t.challenge_fields(b"", 0, mut out)?
+    assert out[3] == field.Ef.new(s[9], s[10], s[11])
+    for i in 0..RATE { s[i] = field.Fp.ZERO }
+    Poseidon2.permute(mut s)
+    assert out[4] == field.Ef.new(s[0], s[1], s[2])
+    let indices: [u64; 18] = [0; 18]
+    t.challenge_indices(b"query", 0, 24, mut indices)?
+    for i in indices { assert i < 1 << 24 }
+    let state = t.capacity()
+    assert (try t.verify_grinding(0, 64, 0)) == .Err(.InvalidDifficulty)
+    assert (try t.verify_grinding(0, 0, field.MODULUS)) == .Err(.InvalidNonce)
+    assert state == t.capacity()
+    assert (try t.challenge_indices(b"query", 0, 33, mut indices)) == .Err(.InvalidDomainSize)
+}

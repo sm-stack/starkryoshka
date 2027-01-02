@@ -1,0 +1,405 @@
+namespace transcript
+
+/// The 32 bytes written in hexadecimal. Spaces are ignored.
+priv fn hex(s: str) -> Digest fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    let _ = bytes.push_hex_decoded(s)?
+    let d = Digest.ZERO
+    let _ = std.slice.copy_from(mut d.bytes, bytes)
+    d
+}
+
+priv fn start<H: Hasher + std.Storable>() -> Transcript<H> fails { TranscriptError } {
+    let statement: [u8; 65] = [0; 65]
+    for i in 0..65u64 { statement[i] = i.to_u8() }
+    Transcript.init<H>(0, 0, Digest { bytes: [1; 32] }, Digest { bytes: [2; 32] }, statement)?
+}
+
+priv fn digest_of(chunks: [[u8]]) -> Digest {
+    let h = Hasher.fresh<Keccak256>()
+    for c in chunks { h.update(c) }
+    h.finalize()
+}
+
+test "ethereum keccak and framing" {
+    assert digest_of([]) == hex("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")?
+    assert digest_of([b"abc"]) == hex("4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45")?
+    let tags: [Domain; 6] = [.Init, .Absorb, .Challenge, .Leaf, .Node, .Grind]
+    for i in 0..6u64 { assert tags[i].to_u8().to_u64() == i + 1 }
+    let raw = digest_of([[2, 0, 0, 0, 2, 0, 0, 0, 2], b"ab", [0, 0, 0, 1], b"c"])
+    let digest = Hasher.hash<Keccak256>(.Absorb, [b"ab", b"c"])?
+    assert digest == raw
+    assert digest != Hasher.hash<Keccak256>(.Absorb, [b"a", b"bc"])?
+    assert digest != Hasher.hash<Keccak256>(.Absorb, [b"ab", b"c", b""])?
+    assert digest != Hasher.hash<Keccak256>(.Challenge, [b"ab", b"c"])?
+    assert (try size(1 << 32)) == .Err(.FrameOverflow)
+    assert size((1 << 32) - 1)? == 0xffff_ffff
+}
+
+// Every length around the block boundaries, split at every kind of offset.
+test "sponge matches the standard library" {
+    let data: [u8; 300] = [0; 300]
+    for i in 0..300u64 { data[i] = (i * 7 + 3).to_u8() }
+    for len in 0..300u64 {
+        let want = Digest { bytes: std.crypto.keccak256(data[0..len]) }
+        assert digest_of([data[0..len]]) == want
+        let cut = len * 5 % 13 + len / 3
+        let at = std.num.min(cut, len)
+        assert digest_of([data[0..at], data[at..len]]) == want
+    }
+}
+
+// Independent preimages packed big-endian and hashed with Foundry's cast keccak.
+test "evm state chain" {
+    let t = start<Keccak256>()?
+    assert t.state() == hex("4b7909d64c447fd46c2694848c33af2bc8c523849e03e0be385b7295908e0ee9")?
+    t.absorb_fields(b"vals", 42, [field.Fp.ONE, field.Fp.TWO])?
+    assert t.state() == hex("aa8c80c4a515a24205c067813e7940448d7b3f81837d98cac422c8bad3867358")?
+    let value = t.challenge_field(b"field", 1)?
+    let state = hex("502846a4f6d1fd79c78b3ae22cc956c50ebd2d0f9b74b08dd6d1769e871a6d34")?
+    assert value.to_be_bytes() == state.bytes[0..24]
+    assert t.state() == state
+    t.verify_grinding(3, 0, 0x0102_0304_0506_0708)?
+    assert t.state() == hex("d290ad1c45d3bac2c30f9bfcbb688175ead78ca1a3ffcb6dc493e908290caa44")?
+    let indices: [u64; 5] = [0; 5]
+    t.challenge_indices(b"idx", 3, 13, mut indices)?
+    assert indices == [805, 3902, 2965, 5365, 1396]
+    assert t.state() == hex("2ba7ab0c8854a1f8acd5ad08a8eae1e6ec895c14129b38e68f8e5a3d9b34c3cb")?
+    assert t.challenge_bytes(b"end", 4)? == hex("79b74176c54ef626bd19c4364b5b2c1215c4af25c869448c540cd35d002e46df")?
+}
+
+test "convenience messages are single parts" {
+    let a = start<Keccak256>()?
+    let b = start<Keccak256>()?
+    a.absorb_field(b"one", 0, field.Fp.ONE)?
+    b.absorb(b"one", 0, field.Fp.ONE.to_be_bytes())?
+    a.absorb_digest(b"d", 1, Digest { bytes: [7; 32] })?
+    b.absorb(b"d", 1, [7; 32])?
+    let none: [field.Fp; 0] = []
+    a.absorb_fields(b"empty", 2, none)?
+    b.absorb(b"empty", 2, [])?
+    a.absorb_fields(b"many", 3, [field.Fp.ZERO; 20])?
+    b.absorb(b"many", 3, [0; 160])?
+    assert a.challenge_field(b"c", 4)? == b.challenge_field(b"c", 4)?
+    assert a.state() == b.state()
+}
+
+/// Returns the final byte (retry or nonce) as a field candidate.
+@derive(Copy)
+priv struct LastByte { x: u8 }
+
+impl Hasher for LastByte {
+    fn fresh() -> LastByte { LastByte { x: 0 } }
+    fn update(mut h: LastByte, bytes: [u8]) { if bytes.len() > 0 { h.x = bytes[bytes.len() - 1] } }
+    fn finalize(move h: LastByte) -> Digest {
+        let d = Digest.ZERO
+        d.bytes[7] = h.x
+        d
+    }
+}
+
+test "alternate suite filter and exact difficulty" {
+    let t = start<LastByte>()?
+    let x = t.challenge_field_with_filter(b"oods", 1, { x => x != field.Ef.ZERO && x != field.Ef.ONE })?
+    assert x == field.Ef.from_base(field.Fp.TWO)
+    assert t.state().bytes[7] == 2
+    let before = t.state()
+    assert (try t.verify_grinding(1, 64, 1)) == .Err(.InvalidNonce)
+    assert t.state() == before
+    t.verify_grinding(1, 63, 1)?
+    assert t.state().bytes[7] == 1
+    t.verify_grinding(1, 256, 0)?
+    assert t.state() == Digest.ZERO
+}
+
+test "index widths and repeated draws" {
+    let t = start<Keccak256>()?
+    let before = t.state()
+    let out: [u64; 3] = [99; 3]
+    assert (try t.challenge_indices(b"q", 0, 65, mut out)) == .Err(.InvalidDomainSize)
+    assert out == [99; 3]
+    let none: [u64; 0] = []
+    t.challenge_indices(b"q", 0, 32, mut none)?
+    assert t.state() == before
+    for bits in [0u32, 1, 32, 64] {
+        let state = t.state()
+        t.challenge_indices(b"q", 2, bits, mut out)?
+        for i in 0..3u64 {
+            state = Hasher.hash<Keccak256>(.Challenge, [state.bytes, b"q", be4(2), be4(i.to_u32()), [0; 4]])?
+            let high = 0u64
+            for b in state.bytes[0..8] { high = high << 8 | b.to_u64() }
+            let want = if bits == 0 { 0 } else { high >> (64 - bits) }
+            assert out[i] == want
+        }
+        assert t.state() == state
+    }
+}
+
+test "evm grinding threshold and round binding" {
+    // First 8-bit nonce for this state and round, checked with cast keccak.
+    let t = start<Keccak256>()?
+    let before = t.state()
+    assert (try t.verify_grinding(7, 8, 897)) == .Err(.InvalidNonce)
+    assert (try t.verify_grinding(8, 8, 898)) == .Err(.InvalidNonce)
+    assert (try t.verify_grinding(7, 9, 898)) == .Err(.InvalidNonce)
+    assert t.state() == before
+    t.verify_grinding(7, 8, 898)?
+    assert t.state() == hex("00d212a94540c23bc89879920c5b126a5d6aba8c575ec9f4104f9e93b0497afd")?
+}
+
+test "invalid grinding preserves state" {
+    let t = start<Keccak256>()?
+    let before = t.state()
+    assert (try t.verify_grinding(0, 257, 0)) == .Err(.InvalidDifficulty)
+    assert (try t.verify_grinding(0, 256, std.u64.MAX)) == .Err(.InvalidNonce)
+    assert t.state() == before
+}
+
+test "worker counts preserve grinding" {
+    let capacity = poseidon2.Digest {
+        lanes: [field.Fp.MINUS_ONE, field.Fp.TWO, field.Fp.ONE, field.Fp.from_u64(123)],
+    }
+    let results: Vec<(u64, poseidon2.Digest, u64, Digest)> = []
+    provide { std.tasks.PoolTasks, Grinder.Cpu } {
+        for threads in [1u64, 4] {
+            provide { ProverPool(threads) } {
+                let stage = poseidon2.StageA.new(capacity)
+                let outer = start<Keccak256>()?
+                let a = grind<poseidon2.Digest, poseidon2.StageA>(mut stage, 0, 14)?
+                let b = outer.grind_from(1, 14, 97)?
+                results.push((a, stage.capacity(), b, outer.state()))
+            }
+        }
+    }
+    assert results[0] == results[1]
+    let stage = poseidon2.StageA.new(capacity)
+    let outer = start<Keccak256>()?
+    stage.verify_grinding(0, 14, results[0].0)?
+    outer.verify_grinding(1, 14, results[0].2)?
+    assert stage.capacity() == results[0].1
+    assert outer.state() == results[0].3
+    // No smaller nonce is valid.
+    for n in 0..results[0].0 {
+        let trial = poseidon2.StageA.new(capacity)
+        assert (try trial.verify_grinding(0, 14, n)) == .Err(.InvalidNonce)
+    }
+}
+
+test "grinding binds queries" {
+    provide { std.tasks.PoolTasks, Grinder.Cpu } {
+        for bits in [0u32, 8, 14, 16] {
+            let prover = start<Keccak256>()?
+            let verifier = start<Keccak256>()?
+            let nonce = prover.grind(7, bits)?
+            if bits == 8 { assert nonce == 898 }
+            if bits == 0 {
+                assert nonce == 0
+            } else {
+                assert nonce > 0
+                assert (try verifier.verify_grinding(7, bits, nonce - 1)) == .Err(.InvalidNonce)
+            }
+            verifier.verify_grinding(7, bits, nonce)?
+            assert leading_zeros(verifier.state()) >= bits.to_u64()
+            assert prover.challenge_bytes(b"q", 7)? == verifier.challenge_bytes(b"q", 7)?
+        }
+        // A search from past the first nonce finds the next valid one.
+        let base = start<Keccak256>()?
+        let trial = base.fork()
+        let first = trial.grind(7, 8)?
+        let again = base.fork()
+        let next = again.grind_from(7, 8, first + 1)?
+        assert next > first
+        let check = base.fork()
+        check.verify_grinding(7, 8, next)?
+        let same = base.fork()
+        assert same.grind_from(7, 8, first)? == first
+        assert (try same.grind(0, 257)) == .Err(.InvalidDifficulty)
+    }
+}
+
+/// Rejects the first draw with a noncanonical middle word.
+@derive(Copy)
+priv struct RejectFirst { x: u8 }
+
+impl Hasher for RejectFirst {
+    fn fresh() -> RejectFirst { RejectFirst { x: 0 } }
+    fn update(mut h: RejectFirst, bytes: [u8]) { if bytes.len() > 0 { h.x = bytes[bytes.len() - 1] } }
+    fn finalize(move h: RejectFirst) -> Digest {
+        let d = Digest.ZERO
+        if h.x == 0 { let _ = std.slice.copy_from(mut d.bytes[8..16], be8(field.MODULUS)) }
+        d.bytes[23] = h.x
+        d
+    }
+}
+
+test "retry and cubic encoding" {
+    let channel = start<RejectFirst>()?
+    assert channel.challenge_field(b"c", 0)? == field.Ef.new(field.Fp.ZERO, field.Fp.ZERO, field.Fp.ONE)
+    assert channel.state().bytes[23] == 1
+    let a = start<Keccak256>()?
+    let b = start<Keccak256>()?
+    let x = field.Ef.new(field.Fp.ONE, field.Fp.TWO, field.Fp.MINUS_ONE)
+    a.absorb_field(b"cubic", 1, x)?
+    b.absorb(b"cubic", 1, x.to_be_bytes())?
+    assert a.state() == b.state()
+}
+
+test "algebraic frames" {
+    let a = poseidon2.StageA.new(poseidon2.Digest { lanes: [field.Fp.ONE; 4] })
+    let b = a.fork()
+    let x = field.Ef.new(field.Fp.ONE, field.Fp.TWO, field.Fp.MINUS_ONE)
+    // Extension elements are flattened, with zero padding in the last block.
+    a.absorb_base_fields(x.c)
+    b.absorb_fields(b"w", 2, [x, field.Ef.ZERO])?
+    assert a.capacity() == b.capacity()
+    b.absorb_fields(b"w", 2, [x])?
+    assert a.capacity() != b.capacity()
+    let bytes = a.capacity().encode()
+    assert poseidon2.Digest.decode(bytes) == .Some(a.capacity())
+    let _ = std.slice.copy_from(mut bytes[24..32], be8(field.MODULUS))
+    assert poseidon2.Digest.decode(bytes) == .None
+    let coins: [field.Ef; 5] = [field.Ef.ZERO; 5]
+    a.challenge_fields(b"round", 2, mut coins)?
+    assert coins[0] != coins[4]
+    let other = a.fork()
+    a.verify_grinding(1, 0, 0)?
+    assert (try other.verify_grinding(1, 0, field.MODULUS)) == .Err(.InvalidNonce)
+    other.verify_grinding(1, 0, 1)?
+    assert a.capacity() != other.capacity()
+}
+
+/// Independent rows of counters.
+priv fn leaves() -> [[field.Fp; 32]; 4] {
+    let out: [[field.Fp; 32]; 4] = [[field.Fp.ZERO; 32]; 4]
+    for l in 0..4u64 {
+        for k in 0..32u64 { out[l][k] = field.Fp.from_u64(l * 100 + k + 1) }
+    }
+    out
+}
+
+test "batched keccak matches scalar" {
+    let children: [Digest; 8] = [Digest.ZERO; 8]
+    for i in 0..4u64 {
+        children[2 * i].bytes[0] = (i + 1).to_u8()
+        children[2 * i + 1].bytes[31] = (7 * (i + 1)).to_u8()
+    }
+    let fast = Hasher.hash_nodes_x4<Keccak256>(2, 11, children)
+    for i in 0..4u64 {
+        let parts: [[u8]; 4] = [[2], be4(11), children[2 * i].bytes, children[2 * i + 1].bytes]
+        assert fast[i] == Hasher.hash<Keccak256>(.Node, parts)?
+        assert fast[i] == Hasher.hash_node<Keccak256>(2, 11, children[2 * i], children[2 * i + 1])
+    }
+    let rows = leaves()
+    let indices: [u64; 4] = [10, 11, 12, 13]
+    // Equal lengths around the block boundary, then pairs of different lengths.
+    for len in [0u64, 1, 13, 14, 15, 16, 32] {
+        for shorter in [0u64, 1] {
+            let other = len.saturating_sub(shorter)
+            let values: [[field.Fp]; 4] = [rows[0][0..len], rows[1][0..other], rows[2][0..len], rows[3][0..len]]
+            let got = Hasher.hash_field_leaves_x4<Keccak256, field.Fp>(1, indices, values)?
+            for i in 0..4u64 {
+                assert got[i] == Hasher.hash_fields<Keccak256, field.Fp>(.Leaf, [[1], be8(indices[i])], values[i])?
+            }
+        }
+    }
+    let cubic: [field.Ef; 4] = [field.Ef.ONE; 4]
+    for i in 0..4u64 { cubic[i] = field.Ef.new(rows[i][0], rows[i][1], rows[i][2]) }
+    let values: [[field.Ef]; 4] = [cubic[0..4], cubic[0..4], cubic[1..3], cubic[2..4]]
+    let got = Hasher.hash_field_leaves_x4<Keccak256, field.Ef>(1, indices, values)?
+    for i in 0..4u64 {
+        assert got[i] == Hasher.hash_fields<Keccak256, field.Ef>(.Leaf, [[1], be8(indices[i])], values[i])?
+    }
+}
+
+test "independent states match scalar" {
+    let a: [u64; 25] = [0; 25]
+    let b: [u64; 25] = [0; 25]
+    for i in 0..25u64 { b[i] = ~i }
+    for _ in 0..17u64 {
+        let (x, y) = (a, b)
+        keccak_f1600(mut x)
+        keccak_f1600(mut y)
+        let pair = [std.simd.u64x2.splat(0); 25]
+        for i in 0..25u64 { pair[i] = std.simd.u64x2.from_array([a[i], b[i]]) }
+        prover_isa.keccak_pair(mut pair, ROUND_CONSTANTS)
+        for i in 0..25u64 {
+            a[i] = pair[i].lane(0)
+            b[i] = pair[i].lane(1)
+        }
+        assert a == x
+        assert b == y
+    }
+}
+
+test "both searches include the last nonce" {
+    provide { std.tasks.PoolTasks, Grinder.Cpu } {
+        // The fast Keccak search uses `u64::MAX` as its sentinel. The generic search is inclusive.
+        // Both must return it.
+        let fast = start<Keccak256>()?
+        let check = fast.fork()
+        let none = fast.fork()
+        assert fast.grind_from(3, 0, std.u64.MAX)? == std.u64.MAX
+        check.verify_grinding(3, 0, std.u64.MAX)?
+        assert fast.state() == check.state()
+        let generic = start<LastByte>()?
+        assert generic.grind_from(3, 0, std.u64.MAX)? == std.u64.MAX
+        // Past the last valid nonce the space is exhausted.
+        assert (try none.grind_from(3, 256, std.u64.MAX - 1)) == .Err(.NonceExhausted)
+    }
+}
+
+/// Answers every search with the same nonce.
+priv layer Fixed(nonce: u64): Grinder {
+    fn stage_a(capacity: poseidon2.Digest, bits: u32) -> Option<u64> fails { TranscriptError } { .Some(nonce) }
+    fn keccak(state: Digest, round: u32, bits: u32, first: u64) -> Option<u64> fails { TranscriptError } { .Some(nonce) }
+}
+
+test "provider answers are checked" {
+    provide { std.tasks.PoolTasks, Grinder.Cpu } {
+        provide { Fixed(898) } {
+            let t = start<Keccak256>()?
+            let before = t.state()
+            assert (try t.grind_from(7, 8, 899)) == .Err(.InvalidNonce)
+            assert (try t.grind_from(7, 9, 0)) == .Err(.InvalidNonce)
+            assert t.state() == before
+            assert t.grind(7, 8)? == 898
+            let stage = poseidon2.StageA.new(poseidon2.Digest.ZERO)
+            assert (try grind<poseidon2.Digest, poseidon2.StageA>(mut stage, 0, 40)) == .Err(.InvalidNonce)
+            assert grind<poseidon2.Digest, poseidon2.StageA>(mut stage, 0, 0)? == 898
+        }
+    }
+}
+
+/// A protocol written once for every suite.
+priv fn session<D: std.Copy, C: Coins<D> + std.Storable, S: Suite<D, C>>(
+    base: D,
+) -> (D, u64) needs { std.tasks.Tasks, Grinder } fails { TranscriptError } {
+    let t = Suite.session_with<S>(1, base, b"kind", b"params")?
+    t.absorb_field(b"x", 0, field.Ef.ONE)?
+    let _ = t.challenge_field(b"y", 1)?
+    let nonce = grind<D, C>(mut t, 2, 6)?
+    (t.state(), nonce)
+}
+
+test "generic sessions" {
+    provide { std.tasks.PoolTasks, Grinder.Cpu } {
+        let (state, nonce) = session<Digest, Transcript<Keccak256>, Keccak256>(Digest.ZERO)?
+        let param = Hasher.hash<Keccak256>(.Init, [b"starkryoshka/params/v2", Digest.ZERO.bytes, [1]])?
+        let t = Transcript.init_with_mode<Keccak256>(0, 0, 1, param, Digest.ZERO, b"kind")?
+        t.absorb(b"shape", 0, b"params")?
+        t.absorb_field(b"x", 0, field.Ef.ONE)?
+        let _ = t.challenge_field(b"y", 1)?
+        t.verify_grinding(2, 6, nonce)?
+        assert t.state() == state
+        let (capacity, work) = session<poseidon2.Digest, poseidon2.StageA, poseidon2.Poseidon2>(poseidon2.Digest.ZERO)?
+        let s = poseidon2.StageA.new(poseidon2.Digest.ZERO)
+        s.absorb_field(b"", 0, field.Ef.ONE)?
+        let _ = s.challenge_field(b"", 0)?
+        s.verify_grinding(0, 6, work)?
+        assert s.capacity() == capacity
+    }
+    assert !Suite.compact<Keccak256>()
+    assert Suite.compact<poseidon2.Poseidon2>()
+    assert (try Hasher.session<Keccak256>(2, Digest.ZERO, b"")) is .Err(.InvalidMode)
+    assert (try Suite.session<poseidon2.Poseidon2>(2, poseidon2.Digest.ZERO, b"")) is .Err(.InvalidMode)
+}

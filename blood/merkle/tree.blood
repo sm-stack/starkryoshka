@@ -1,0 +1,127 @@
+/// Heap-backed binary trees for hosts.
+namespace merkle
+
+/// Parents per parallel job. Smaller levels run on the caller.
+const JOB: u64 = 256
+
+/// A complete binary tree.
+pub struct MerkleTree<H> {
+    /// From the leaves up to the root.
+    priv levels: Vec<Vec<transcript.Digest>>
+}
+
+/// Commit to payloads in ascending leaf order.
+///
+/// Fails for invalid sizes and oversized payloads.
+pub fn MerkleTree.from_leaf_payloads<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, payloads: [[u8]],
+) -> MerkleTree<H> needs { std.tasks.Tasks } fails { MerkleError } {
+    check_size(payloads.len())?
+    let leaves = Vec.with_capacity<transcript.Digest>(payloads.len())
+    for i in 0..payloads.len() { leaves.push(hash_leaf<H>(tree_id, i, payloads[i])?) }
+    MerkleTree.from_leaf_digests<H>(tree_id, move leaves)?
+}
+
+/// Build from prehashed leaves already bound to this tree and their indices.
+///
+/// Fails for invalid sizes.
+pub fn MerkleTree.from_leaf_digests<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, move leaves: Vec<transcript.Digest>,
+) -> MerkleTree<H> needs { std.tasks.Tasks } fails { MerkleError } {
+    check_size(leaves.len())?
+    let height = leaves.len().trailing_zeros()
+    let levels = Vec.with_capacity<Vec<transcript.Digest>>(height + 1)
+    levels.push(move leaves)
+    for i in 0..height {
+        let depth = (height - 1 - i).to_u32()
+        let parents = Vec.filled(levels[i].len() / 2, transcript.Digest.ZERO)
+        fill_parents<H>(tree_id, depth, levels[i], mut parents)
+        levels.push(move parents)
+    }
+    MerkleTree { levels }
+}
+
+priv fn check_size(n: u64) fails { MerkleError } {
+    if n.popcount() != 1 || n > 1u64 << MAX_HEIGHT { fail .InvalidTreeSize }
+}
+
+/// Hash one level from its children.
+priv fn fill_parents<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, depth: u32, children: [transcript.Digest], mut parents: [transcript.Digest],
+) needs { std.tasks.Tasks } {
+    if parents.len() < 4 {
+        for i in 0..parents.len() { parents[i] = hash_node<H>(tree_id, depth, children[2 * i], children[2 * i + 1]) }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut parents, JOB) { job, mut chunk =>
+        let base = 2 * JOB * job
+        for i in 0..chunk.len() / 4 {
+            let four = hash_node_x4<H>(tree_id, depth, children[base + 8 * i..base + 8 * i + 8])
+            for l in 0..4u64 { chunk[4 * i + l] = four[l] }
+        }
+    }
+}
+
+/// Return the full root digest.
+pub fn MerkleTree.root<H>(t: MerkleTree<H>) -> transcript.Digest { t.levels[t.levels.len() - 1][0] }
+
+/// Absolute depth of the leaves.
+pub fn MerkleTree.height<H>(t: MerkleTree<H>) -> u32 { (t.levels.len() - 1).to_u32() }
+
+/// The level at an absolute depth.
+priv fn MerkleTree.level<H>(t: MerkleTree<H>, depth: u32) -> [transcript.Digest] from { t } fails { MerkleError } {
+    if depth > t.height() { fail .InvalidFrontier }
+    t.levels[(t.height() - depth).to_u64()].view_of()
+}
+
+/// Copy one complete level in left-to-right order.
+///
+/// Fails for a depth beyond the leaves.
+pub fn MerkleTree.frontier<H>(t: MerkleTree<H>, frontier_depth: u32) -> Vec<transcript.Digest> fails { MerkleError } {
+    t.level(frontier_depth)?.to_vec()
+}
+
+/// Concatenate a frontier's full digests without header or padding.
+///
+/// Fails for a depth beyond the leaves.
+pub fn MerkleTree.frontier_bytes<H>(t: MerkleTree<H>, frontier_depth: u32) -> Vec<u8> fails { MerkleError } {
+    let nodes = t.level(frontier_depth)?
+    let out = Vec.with_capacity<u8>(32 * nodes.len())
+    for node in nodes { out.push_bytes(node.bytes) }
+    out
+}
+
+/// Emit canonical bottom-up siblings for sorted, unique leaf indices.
+///
+/// Fails for empty, out-of-bounds or unordered openings.
+pub fn MerkleTree.open_multi<H>(t: MerkleTree<H>, indices: [u64]) -> Vec<transcript.Digest> fails { MerkleError } {
+    t.open_multi_to_frontier(indices, 0)?
+}
+
+/// Emit just the sibling stream below the frontier.
+///
+/// Fails for invalid depths and for empty, unordered or invalid indices.
+pub fn MerkleTree.open_multi_to_frontier<H>(
+    t: MerkleTree<H>, indices: [u64], frontier_depth: u32,
+) -> Vec<transcript.Digest> fails { MerkleError } {
+    let _ = t.level(frontier_depth)?
+    validate_indices(t.height(), indices)?
+    let active = indices.to_vec()
+    let proof: Vec<transcript.Digest> = []
+    for i in 0..(t.height() - frontier_depth).to_u64() {
+        let (read, written) = (0u64, 0u64)
+        while read < active.len() {
+            let index = active[read]
+            read += 1
+            if read < active.len() && active[read] == index ^ 1 {
+                read += 1
+            } else {
+                proof.push(t.levels[i][index ^ 1])
+            }
+            active[written] = index >> 1
+            written += 1
+        }
+        active.truncate(written)
+    }
+    proof
+}

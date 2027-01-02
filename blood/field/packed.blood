@@ -1,0 +1,216 @@
+/// Prover kernels for four independent Goldilocks lanes.
+namespace field
+
+/// Four canonical base elements in input order.
+@derive(Copy)
+pub struct Packed { priv v: simd<u64, 4> }
+
+/// All ones in the low half of each lane where `m` holds: `2^64 mod p`.
+@inline(always)
+priv fn epsilon_if(m: simd<bool, 4>) -> simd<u64, 4> {
+    std.simd.u64x4.select(m, std.simd.u64x4.splat(EPSILON), std.simd.u64x4.splat(0))
+}
+
+// Adding 2^32 - 1 to the canonical right operand cannot overflow. A carry in the biased sum means
+// we already subtracted p.
+@inline(always) @overflow(wrap)
+priv fn add_lanes(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> {
+    let sum = a + (b + std.simd.u64x4.splat(EPSILON))
+    sum - epsilon_if(sum >= a)
+}
+
+@inline(always) @overflow(wrap)
+priv fn sub_lanes(a: simd<u64, 4>, b: simd<u64, 4>) -> simd<u64, 4> { a - b - epsilon_if(a < b) }
+
+/// Pack four independent elements.
+@inline(always)
+pub fn Packed.new(x: [Fp; 4]) -> Packed {
+    Packed { v: std.simd.u64x4.from_array([x[0].to_u64(), x[1].to_u64(), x[2].to_u64(), x[3].to_u64()]) }
+}
+
+/// Broadcast one element.
+@inline(always)
+pub fn Packed.splat(x: Fp) -> Packed { Packed { v: std.simd.u64x4.splat(x.to_u64()) } }
+
+/// Return the four elements in lane order.
+@inline(always)
+pub fn Packed.unpack(x: Packed) -> [Fp; 4] {
+    let w = x.v.to_array()
+    [Fp { raw: w[0] }, Fp { raw: w[1] }, Fp { raw: w[2] }, Fp { raw: w[3] }]
+}
+
+@inline(always)
+pub fn Packed.add(a: Packed, b: Packed) -> Packed { Packed { v: add_lanes(a.v, b.v) } }
+
+@inline(always)
+pub fn Packed.sub(a: Packed, b: Packed) -> Packed { Packed { v: sub_lanes(a.v, b.v) } }
+
+/// There is no packed 64-bit multiply on the targets that matter, so scalar units form the full
+/// products and the vector unit reduces them. With B = 2^32, p = B^2 - B + 1.
+@inline(always) @overflow(wrap)
+pub fn Packed.mul(a: Packed, b: Packed) -> Packed {
+    let (x, y) = (a.v.to_array(), b.v.to_array())
+    let (p, q, r, s) = (x[0].mul_wide(y[0]), x[1].mul_wide(y[1]), x[2].mul_wide(y[2]), x[3].mul_wide(y[3]))
+    let lo = std.simd.u64x4.from_array([p.lo, q.lo, r.lo, s.lo])
+    let hi = std.simd.u64x4.from_array([p.hi, q.hi, r.hi, s.hi])
+    // B^3 = -1 and B^2 = B - 1. The left term is at most B^2 - 1. The right is at most (B - 1)^2,
+    // so the sum is below 2p.
+    let left = sub_lanes(lo, hi >> 32)
+    // Low limb h times (B - 1), biased by B - 1, is h * B + (B - 1 - h).
+    let biased = (hi << 32) | (~hi & std.simd.u64x4.splat(EPSILON))
+    let sum = left + biased
+    Packed { v: sum - epsilon_if(sum >= left) }
+}
+
+/// Accumulate both 32-bit limbs before reducing once.
+@inline(always) @overflow(wrap)
+pub fn Packed.sum16(values: [Packed; 16]) -> Packed {
+    let mask = std.simd.u64x4.splat(EPSILON)
+    let lo = std.simd.u64x4.splat(0)
+    let hi = std.simd.u64x4.splat(0)
+    for i in 0..16u64 {
+        lo = lo + (values[i].v & mask)
+        hi = hi + (values[i].v >> 32)
+    }
+    let top = hi >> 32
+    Packed { v: add_lanes(lo + (top << 32) - top, hi << 32) }
+}
+
+/// Divide by 2^k using the sparse Poseidon2 diagonal, for `1 <= k <= 32`.
+/// 2^-k = -(2^32 - 1) * 2^(32 - k) modulo p.
+@inline(always) @overflow(wrap)
+pub fn Packed.div_pow2(x: Packed, k: u64) -> Packed {
+    let rem = (x.v << std.simd.u64x4.splat(32 - k)) & std.simd.u64x4.splat(EPSILON)
+    Packed { v: sub_lanes(x.v >> std.simd.u64x4.splat(k), (rem << 32) - rem) }
+}
+
+/// Four independent extension-field interpolations at the same challenge: `x + (y - x) * coin`.
+@inline
+priv fn interpolate(x: [Packed; 3], y: [Packed; 3], coin: Ef) -> [Packed; 3] {
+    let (a, b, c) = (y[0].sub(x[0]), y[1].sub(x[1]), y[2].sub(x[2]))
+    let (d, e, f) = (Packed.splat(coin.c[0]), Packed.splat(coin.c[1]), Packed.splat(coin.c[2]))
+    // Six products followed by reduction modulo u^3 - u - 1.
+    let ad = a.mul(d)
+    let be = b.mul(e)
+    let cf = c.mul(f)
+    let cross = b.add(c).mul(e.add(f)).sub(be)
+    [
+        x[0].add(ad).add(cross).sub(cf),
+        x[1].add(a.add(b).mul(d.add(e))).sub(ad).sub(be).add(cross),
+        x[2].add(a.add(c).mul(d.add(f))).sub(ad).add(be),
+    ]
+}
+
+/// Coefficient `k` of four elements spaced two apart.
+@inline(always)
+priv fn gather(values: [Ef; 8], first: u64, k: u64) -> Packed {
+    Packed.new([values[first].c[k], values[first + 2].c[k], values[first + 4].c[k], values[first + 6].c[k]])
+}
+
+/// Evaluate four adjacent multilinear pairs at the same coordinate.
+@inline
+pub fn fold4(values: [Ef; 8], coin: Ef) -> [Ef; 4] {
+    let left = [gather(values, 0, 0), gather(values, 0, 1), gather(values, 0, 2)]
+    let right = [gather(values, 1, 0), gather(values, 1, 1), gather(values, 1, 2)]
+    let out = interpolate(left, right, coin)
+    let (a, b, c) = (out[0].unpack(), out[1].unpack(), out[2].unpack())
+    [
+        Ef.new(a[0], b[0], c[0]),
+        Ef.new(a[1], b[1], c[1]),
+        Ef.new(a[2], b[2], c[2]),
+        Ef.new(a[3], b[3], c[3]),
+    ]
+}
+
+/// Fold adjacent pairs into the first half of a table. The input may be any even length.
+pub fn fold_in_place(mut table: [Ef], coin: Ef) {
+    let count = table.len() / 2
+    let pos: u64 = 0
+    while pos + 4 <= count {
+        let v = table[2 * pos..2 * pos + 8]
+        let folded = fold4([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]], coin)
+        for i in 0..4u64 { table[pos + i] = folded[i] }
+        pos += 4
+    }
+    for j in pos..count {
+        let (x, y) = (table[2 * j], table[2 * j + 1])
+        table[j] = x.add(coin.mul(y.sub(x)))
+    }
+}
+
+/// Add successive zerocheck differences to the openings. Traps if the row and its differences
+/// have different lengths.
+pub fn advance(mut row: [Ef], step: [Ef]) requires row.len() == step.len() {
+    let n = row.len()
+    let pos: u64 = 0
+    while pos + 4 <= n {
+        // Group adjacent limbs to avoid transposing both cubic inputs.
+        let (x, d) = (limbs(row, pos), limbs(step, pos))
+        put_limbs(mut row[pos..pos + 4], [x[0].add(d[0]), x[1].add(d[1]), x[2].add(d[2])])
+        pos += 4
+    }
+    for i in pos..n { row[i] = row[i].add(step[i]) }
+}
+
+/// The twelve contiguous coefficients of four adjacent elements.
+@inline(always)
+priv fn limbs(values: [Ef], at: u64) -> [Packed; 3] {
+    let v = values[at..at + 4]
+    [
+        Packed.new([v[0].c[0], v[0].c[1], v[0].c[2], v[1].c[0]]),
+        Packed.new([v[1].c[1], v[1].c[2], v[2].c[0], v[2].c[1]]),
+        Packed.new([v[2].c[2], v[3].c[0], v[3].c[1], v[3].c[2]]),
+    ]
+}
+
+@inline(always)
+priv fn put_limbs(mut v: [Ef], x: [Packed; 3]) {
+    let (a, b, c) = (x[0].unpack(), x[1].unpack(), x[2].unpack())
+    v[0] = Ef.new(a[0], a[1], a[2])
+    v[1] = Ef.new(a[3], b[0], b[1])
+    v[2] = Ef.new(b[2], b[3], c[0])
+    v[3] = Ef.new(c[1], c[2], c[3])
+}
+
+/// Four independent base-field DIF butterflies: `(lo + hi, (lo - hi) * tw)`. The product stays in
+/// scalar registers all the way to the store. Only the sum and difference need the vector unit.
+@inline(always)
+pub fn butterfly(lo: [Fp; 4], hi: [Fp; 4], tw: [Fp; 4]) -> ([Fp; 4], [Fp; 4]) {
+    let (a, b) = (Packed.new(lo), Packed.new(hi))
+    let diff = a.sub(b).unpack()
+    (a.add(b).unpack(), [diff[0].mul(tw[0]), diff[1].mul(tw[1]), diff[2].mul(tw[2]), diff[3].mul(tw[3])])
+}
+
+/// Four independent base-field inverse DIT butterflies: `(lo + hi * tw, lo - hi * tw)`.
+@inline(always)
+pub fn inverse_butterfly(lo: [Fp; 4], hi: [Fp; 4], tw: [Fp; 4]) -> ([Fp; 4], [Fp; 4]) {
+    let a = Packed.new(lo)
+    let v = Packed.new(hi).mul(Packed.new(tw))
+    (a.add(v).unpack(), a.sub(v).unpack())
+}
+
+/// Four cubic DIF butterflies with distinct twiddles, on the values at `lo..` and `hi..`. The
+/// limbs stay contiguous, so each twiddle spans three coefficients.
+@inline(always)
+pub fn dif_ext(mut values: [Ef], lo: u64, hi: u64, tw: [Fp; 4]) {
+    let (x, y) = (limbs(values, lo), limbs(values, hi))
+    let (a, b, c, d) = (tw[0], tw[1], tw[2], tw[3])
+    let p = x[0].sub(y[0]).unpack()
+    let q = x[1].sub(y[1]).unpack()
+    let r = x[2].sub(y[2]).unpack()
+    put_limbs(mut values[lo..lo + 4], [x[0].add(y[0]), x[1].add(y[1]), x[2].add(y[2])])
+    put_cubics(mut values[hi..hi + 4], [
+        Ef.new(p[0].mul(a), p[1].mul(a), p[2].mul(a)),
+        Ef.new(p[3].mul(b), q[0].mul(b), q[1].mul(b)),
+        Ef.new(q[2].mul(c), q[3].mul(c), r[0].mul(c)),
+        Ef.new(r[1].mul(d), r[2].mul(d), r[3].mul(d)),
+    ])
+}
+
+@inline(always)
+priv fn put_cubics(mut v: [Ef], x: [Ef; 4]) {
+    v[0] = x[0]
+    v[1] = x[1]
+    v[2] = x[2]
+    v[3] = x[3]
+}

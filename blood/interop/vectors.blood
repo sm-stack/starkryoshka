@@ -1,0 +1,463 @@
+/// Deterministic vectors, one `name hex` line each. `rust/src/vectors.rs` writes the same text. Long
+/// outputs are hashed with Keccak-256.
+namespace interop.vectors
+
+/// SplitMix64, with the edge residues over-represented in field elements.
+@derive(Copy)
+pub struct Rng { pub state: u64 }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    let y = (r.state ^ (r.state >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let z = (y ^ (y >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+pub fn Rng.fp(mut r: Rng) -> field.Fp {
+    let x = r.next()
+    match x % 11 {
+        0 => field.Fp.ZERO
+        1 => field.Fp.ONE
+        2 => field.Fp.MINUS_ONE
+        3 => field.Fp.from_u64(std.u64.MAX)
+        _ => field.Fp.from_u64(x)
+    }
+}
+
+pub fn Rng.ef(mut r: Rng) -> field.Ef {
+    let a = r.fp()
+    let b = r.fp()
+    let c = r.fp()
+    field.Ef.new(a, b, c)
+}
+
+/// 32 bytes, as a commitment or a transcript sample.
+pub fn Rng.digest(mut r: Rng) -> transcript.Digest {
+    let d = transcript.Digest.ZERO
+    for i in 0..4u64 { let _ = std.slice.copy_from(mut d.bytes[8 * i..8 * i + 8], transcript.be8(r.next())) }
+    d
+}
+
+/// Four base elements.
+pub fn Rng.lanes(mut r: Rng) -> transcript.poseidon2.Digest {
+    let d = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { d.lanes[i] = r.fp() }
+    d
+}
+
+priv fn Rng.triple(mut r: Rng) -> [u64; 3] {
+    let a = r.next()
+    let b = r.next()
+    let c = r.next()
+    [a, b, c]
+}
+
+pub fn Rng.bases(mut r: Rng, n: u64) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(n)
+    for _ in 0..n { out.push(r.fp()) }
+    out
+}
+
+pub fn Rng.cubics(mut r: Rng, n: u64) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(n)
+    for _ in 0..n { out.push(r.ef()) }
+    out
+}
+
+/// Append bytes in hexadecimal.
+pub fn push_hex(mut out: str, bytes: [u8]) {
+    let text: Vec<u8> = []
+    for b in bytes { text.push_hex(b.to_u64(), 2, .Lower) }
+    out.push(str.from_utf8(text) ?? "")
+}
+
+priv fn line(mut out: str, name: str, bytes: [u8]) {
+    out.push(name)
+    out.push(" ")
+    push_hex(mut out, bytes)
+    out.push("\n")
+}
+
+priv fn hashed(mut out: str, name: str, bytes: [u8]) {
+    let h = transcript.Hasher.fresh<transcript.Keccak256>()
+    h.update(bytes)
+    line(mut out, name, h.finalize().bytes)
+}
+
+/// Canonical bytes of a vector.
+pub fn encode<T: field.Element>(values: [T]) -> Vec<u8> {
+    let degree = field.Element.degree<T>()
+    let out = Vec.with_capacity<u8>(8 * degree * values.len())
+    for v in values {
+        for i in 0..degree { out.push_bytes(v.coefficient(i).to_be_bytes()) }
+    }
+    out
+}
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in values { out.push_bytes(transcript.be8(x)) }
+    out
+}
+
+/// The digests one after the other.
+pub fn flatten(digests: [transcript.Digest]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for d in digests { out.push_bytes(d.bytes) }
+    out
+}
+
+/// The canonical bytes of field digests one after the other.
+pub fn flatten_lanes(digests: [transcript.poseidon2.Digest]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for d in digests { out.push_bytes(d.encode()) }
+    out
+}
+
+priv fn elements<T: field.Element>(mut out: str, name: str, values: [T]) { hashed(mut out, name, encode(values)) }
+
+/// All vectors.
+pub fn all() -> str needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder } fails { field.FieldError, transcript.TranscriptError, merkle.MerkleError } {
+    let out = ""
+    statement_vectors(mut out)
+    field_vectors(mut out)?
+    isa_vectors(mut out)
+    permutation_vectors(mut out)
+    transcript_vectors(mut out)?
+    merkle_vectors(mut out)?
+    out
+}
+
+priv fn statement_vectors(mut out: str) {
+    let ids: [statement.ZkVmId; 5] = [.Zisk, .Sp1, .Airbender, .LeanVm, .Aggregate]
+    let bytes: [u8; 5] = [0; 5]
+    for i in 0..5u64 { bytes[i] = ids[i].to_u8() }
+    line(mut out, "statement.ids", bytes)
+}
+
+priv fn map2<T: std.Copy + std.Storable>(a: [T], b: [T], f: (T, T) -> T) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..a.len() { out.push(f(a[i], b[i])) }
+    out
+}
+
+/// Ring operations on 256 pairs.
+priv fn arithmetic<T: field.Element + std.Copy + std.Storable>(
+    mut out: str, name: str, a: [T], b: [T], pow: (T, u64) -> T,
+) {
+    line(mut out, "field.$name.sample", encode(a[0..4]))
+    elements(mut out, "field.$name.add", map2(a, b, { x, y => x.add(y) }))
+    elements(mut out, "field.$name.sub", map2(a, b, { x, y => x.sub(y) }))
+    elements(mut out, "field.$name.mul", map2(a, b, { x, y => x.mul(y) }))
+    elements(mut out, "field.$name.neg", map2(a, b, { x, _ => field.Element.zero<T>().sub(x) }))
+    elements(mut out, "field.$name.square", map2(a, b, { x, _ => x.mul(x) }))
+    elements(mut out, "field.$name.pow", map2(a, b, { x, _ => pow(x, 0xdead_beef_0123) }))
+    let inverses: Vec<T> = []
+    for x in a {
+        if x.inv() is .Some(y) { inverses.push(y.clone()) }
+    }
+    elements(mut out, "field.$name.inv", inverses)
+}
+
+/// Every transform of one size, each on a fresh copy.
+priv fn transforms<T: field.Element + std.Copy + std.Storable>(
+    mut out: str, name: str, log: u64, values: [T],
+) fails { field.FieldError } {
+    let shift = field.Fp.from_u64(0x1234_5678_9abc)
+    let plan = field.DifPlan.new(log.to_u32())?
+    let forward = values.to_vec()
+    field.ntt_in_place(mut forward)?
+    elements(mut out, "ntt.$name.forward.$log", forward)
+    let inverse = values.to_vec()
+    field.intt_in_place(mut inverse)?
+    elements(mut out, "ntt.$name.inverse.$log", inverse)
+    let coset = values.to_vec()
+    field.coset_ntt_in_place(mut coset, shift)?
+    elements(mut out, "ntt.$name.coset.$log", coset)
+    let back = values.to_vec()
+    field.coset_intt_in_place(mut back, shift)?
+    elements(mut out, "ntt.$name.coset_inverse.$log", back)
+    let dif = values.to_vec()
+    plan.transform_bit_reversed(mut dif)?
+    elements(mut out, "ntt.$name.dif.$log", dif)
+    let dif_coset = values.to_vec()
+    plan.coset_transform_bit_reversed(mut dif_coset, shift)?
+    elements(mut out, "ntt.$name.dif_coset.$log", dif_coset)
+    let copy = values.to_vec()
+    plan.coset_scale_and_transform_bit_reversed(values, mut copy, shift)?
+    elements(mut out, "ntt.$name.dif_copy.$log", copy)
+    if log <= 12 { elements(mut out, "ntt.$name.lde.$log", field.coset_lde(values, 2, shift)?) }
+}
+
+priv fn field_vectors(mut out: str) fails { field.FieldError } {
+    let rng = Rng { state: 1 }
+    let (a, b) = (rng.bases(256), rng.bases(256))
+    arithmetic(mut out, "fp", a, b, { x, n => x.pow(n) })
+    let (c, d) = (rng.cubics(256), rng.cubics(256))
+    arithmetic(mut out, "ef", c, d, { x, n => x.pow(n) })
+    let scaled: Vec<field.Ef> = []
+    for _ in 0..64u64 {
+        let x = rng.ef()
+        scaled.push(x.scale(rng.fp()))
+    }
+    elements(mut out, "field.ef.scale", scaled)
+    let roots: Vec<field.Fp> = []
+    for k in 0..33u32 {
+        roots.push(field.Fp.two_adic_root_of_unity(k)?)
+        roots.push(field.Fp.inv_two_adic_root_of_unity(k)?)
+    }
+    elements(mut out, "field.roots", roots)
+    let base: Vec<field.Fp> = []
+    while base.len() < 1000 {
+        let x = rng.fp()
+        if x != field.Fp.ZERO { base.push(x) }
+    }
+    elements(mut out, "field.fp.batch_inv", field.batch_inv(base)?)
+    let cubic: Vec<field.Ef> = []
+    while cubic.len() < 1000 {
+        let x = rng.ef()
+        if x != field.Ef.ZERO { cubic.push(x) }
+    }
+    elements(mut out, "field.ef.batch_inv", field.batch_inv(cubic)?)
+    // Canonical triples only, so about one sample in 2^32 is rejected. Force some rejections.
+    let samples: Vec<u8> = []
+    for i in 0..64u64 {
+        let bytes = rng.digest().bytes
+        if i % 4 == 0 {
+            let at = 8 * (i / 4 % 3)
+            let _ = std.slice.copy_from(mut bytes[at..at + 8], transcript.be8(field.MODULUS + i / 8))
+        }
+        match field.Ef.from_transcript_sample(bytes) {
+            .Some(x) => samples.push_bytes(x.to_be_bytes())
+            .None => samples.push(0xff)
+        }
+    }
+    hashed(mut out, "field.ef.samples", samples)
+    for log in [0u64, 1, 2, 3, 5, 8, 12, 14, 17, 18] { transforms(mut out, "fp", log, rng.bases(1u64 << log))? }
+    for log in [0u64, 1, 2, 3, 5, 8, 12, 15] {
+        let values = rng.cubics(1u64 << log)
+        transforms(mut out, "ef", log, values)?
+        if log > 12 { continue }
+        let shift = rng.ef()
+        let forward = values.clone()
+        field.coset_ntt_ext_in_place(mut forward, shift)?
+        elements(mut out, "ntt.ef.coset_ext.$log", forward)
+        let inverse = values.clone()
+        field.coset_intt_ext_in_place(mut inverse, shift)?
+        elements(mut out, "ntt.ef.coset_ext_inverse.$log", inverse)
+        elements(mut out, "ntt.ef.lde_ext.$log", field.coset_lde_ext(values, 1, shift)?)
+    }
+    for n in [2u64, 4, 8, 16, 1024] {
+        let table = rng.cubics(n)
+        field.fold_in_place(mut table, rng.ef())
+        elements(mut out, "field.fold.$n", table[0..n / 2])
+    }
+}
+
+priv fn isa_vectors(mut out: str) {
+    let rng = Rng { state: 2 }
+    let results: Vec<u64> = []
+    for _ in 0..64u64 {
+        let a = rng.triple()
+        let b = rng.triple()
+        let c = rng.triple()
+        let d = rng.triple()
+        let k = rng.next()
+        let sum = prover_isa.Wide.product(a, b).xor(prover_isa.Wide.packed(prover_isa.Packed.new(c), prover_isa.Packed.new(d)))
+        let wides: [prover_isa.Wide; 4] = [prover_isa.Wide.product(a, b), prover_isa.Wide.square(a), prover_isa.Wide.scaled(a, k), sum]
+        for w in wides {
+            for x in w.reduce() { results.push(x) }
+        }
+    }
+    hashed(mut out, "isa.cubic", words(results))
+    for len in [0u64, 2, 64, 1024] {
+        let lo: Vec<u64> = []
+        for _ in 0..len { lo.push(rng.next()) }
+        let hi: Vec<u64> = []
+        for _ in 0..len { hi.push(rng.next()) }
+        let _ = prover_isa.butterfly_pmull(mut lo, mut hi, rng.next())
+        for x in hi { lo.push(x) }
+        hashed(mut out, "isa.butterfly.$len", words(lo))
+    }
+}
+
+priv fn permutation_vectors(mut out: str) {
+    let rng = Rng { state: 3 }
+    let wide: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..16u64 { wide[i] = rng.fp() }
+    for _ in 0..100u64 { transcript.poseidon2.Poseidon2.permute(mut wide) }
+    line(mut out, "poseidon2.width16", encode(wide[0..16]))
+    let narrow: [field.Fp; 12] = [field.Fp.ZERO; 12]
+    for i in 0..12u64 { narrow[i] = rng.fp() }
+    for _ in 0..100u64 { transcript.poseidon2.Poseidon2.permute12(mut narrow) }
+    line(mut out, "poseidon2.width12", encode(narrow[0..12]))
+    for i in 0..16u64 { wide[i] = rng.fp() }
+    let witness = transcript.poseidon2.Poseidon2.trace(wide)
+    let wires: Vec<field.Fp> = []
+    for state in witness.states {
+        for x in state { wires.push(x) }
+    }
+    for x in witness.partial { wires.push(x) }
+    elements(mut out, "poseidon2.trace", wires)
+    let x4: [[field.Fp; 4]; 16] = [[field.Fp.ZERO; 4]; 16]
+    for i in 0..16u64 {
+        for l in 0..4u64 { x4[i][l] = rng.fp() }
+    }
+    for _ in 0..50u64 { transcript.poseidon2.Poseidon2.permute_x4(mut x4) }
+    let flat: Vec<field.Fp> = []
+    for row in x4 {
+        for x in row { flat.push(x) }
+    }
+    elements(mut out, "poseidon2.x4", flat)
+    let x8: [[field.Fp; 8]; 16] = [[field.Fp.ZERO; 8]; 16]
+    for i in 0..16u64 {
+        for l in 0..8u64 { x8[i][l] = rng.fp() }
+    }
+    for first in [0u64, 7, 12] {
+        let lanes: Vec<field.Fp> = []
+        for row in transcript.poseidon2.Poseidon2.permute_x8(x8, first) {
+            for x in row { lanes.push(x) }
+        }
+        elements(mut out, "poseidon2.x8.$first", lanes)
+    }
+}
+
+/// A whole session over any suite, as the protocols use it.
+priv fn session<D: std.Copy, C: transcript.Coins<D> + std.Storable, S: transcript.Suite<D, C>>(
+    mut out: str, name: str, mode: u8, base: D, mut rng: Rng, show: D -> Vec<u8>,
+) needs { std.tasks.Tasks, transcript.Grinder } fails { transcript.TranscriptError } {
+    let t = transcript.Suite.session_with<S>(mode, base, b"vectors", [1, 2, 3])?
+    let states = show(t.state())
+    for i in 0..8u32 {
+        let bytes: Vec<u8> = []
+        for k in 0..i * 19 { bytes.push(k.to_u8()) }
+        t.absorb(b"bytes", i, bytes)?
+        t.absorb_fields(b"fields", i, rng.cubics((3 * i).to_u64()))?
+        t.absorb_field(b"field", i, rng.ef())?
+        let d = t.state()
+        t.absorb_digest(b"digest", i, d)?
+        let coins: [field.Ef; 8] = [field.Ef.ZERO; 8]
+        coins[0] = t.challenge_field(b"coin", i)?
+        t.challenge_fields(b"coins", i, mut coins[1..7])?
+        coins[7] = t.challenge_field_with_filter(b"even", i, { x => x.c[1].to_u64() % 2 == 0 })?
+        states.push_bytes(encode(coins[0..8]))
+        let indices: [u64; 9] = [0; 9]
+        t.challenge_indices(b"query", i, 4 * i, mut indices)?
+        states.push_bytes(words(indices))
+        let nonce = transcript.grind<D, C>(mut t, i, 2 * i)?
+        states.push_bytes(transcript.be8(nonce))
+        states.push_bytes(show(t.state()))
+    }
+    line(mut out, "session.$name.$mode", show(t.state()))
+    hashed(mut out, "session.$name.$mode.all", states)
+}
+
+/// A nonce and the state after it.
+priv fn bound(nonce: u64, state: [u8]) -> Vec<u8> {
+    let bytes = transcript.be8(nonce).to_vec()
+    bytes.push_bytes(state)
+    bytes
+}
+
+priv fn transcript_vectors(mut out: str) needs { std.tasks.Tasks, transcript.Grinder } fails { transcript.TranscriptError } {
+    let rng = Rng { state: 4 }
+    let domains: [transcript.Domain; 6] = [.Init, .Absorb, .Challenge, .Leaf, .Node, .Grind]
+    let data: [u8; 400] = [0; 400]
+    for i in 0..400u64 { data[i] = (i * 13 + 5).to_u8() }
+    let digests: Vec<transcript.Digest> = []
+    for i in 0..6u64 {
+        for n in 0..150u64 {
+            digests.push(transcript.Hasher.hash<transcript.Keccak256>(domains[i], [data[0..i], data[n..2 * n], data[0..n]])?)
+        }
+    }
+    hashed(mut out, "hash.frames", flatten(digests))
+    let values = rng.cubics(100)
+    for n in [0u64, 1, 5, 99] {
+        let d = transcript.Hasher.hash_fields<transcript.Keccak256, field.Ef>(.Absorb, [b"x"], values[0..n])?
+        line(mut out, "hash.fields.$n", d.bytes)
+    }
+    let d: [transcript.Digest; 8] = [transcript.Digest.ZERO; 8]
+    for i in 0..8u64 { d[i] = rng.digest() }
+    line(mut out, "hash.nodes_x4", flatten(transcript.Hasher.hash_nodes_x4<transcript.Keccak256>(9, 31, d)[0..4]))
+
+    let t = transcript.Transcript.init<transcript.Keccak256>(3, 4, d[0], d[1], data[0..65])?
+    line(mut out, "transcript.init", t.state().bytes)
+    for bits in [0u32, 1, 8, 13, 17] {
+        let nonce = t.grind(bits, bits)?
+        line(mut out, "transcript.grind.$bits", bound(nonce, t.state().bytes))
+    }
+    let nonce = t.grind_from(5, 9, 1_000_003)?
+    line(mut out, "transcript.grind_from", bound(nonce, t.state().bytes))
+    for mode in [0u8, 1] {
+        session<transcript.Digest, transcript.Transcript<transcript.Keccak256>, transcript.Keccak256>(
+            mut out, "keccak", mode, d[2], mut rng, { s => s.bytes.to_vec() })?
+        let base = rng.lanes()
+        session<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
+            mut out, "stage_a", mode, base, mut rng, { s => s.encode().to_vec() })?
+    }
+    let description = transcript.poseidon2.StageA.description([b"", b"vectors", data[0..100]])?
+    line(mut out, "stage_a.description", description.encode())
+    for bits in [1u32, 10, 18] {
+        let s = transcript.poseidon2.StageA.new(description)
+        let work = transcript.grind<transcript.poseidon2.Digest, transcript.poseidon2.StageA>(mut s, 0, bits)?
+        line(mut out, "stage_a.grind.$bits", bound(work, s.capacity().encode()))
+    }
+}
+
+/// A few positions of a tree with `n` leaves, in order.
+pub fn spread(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in [0u64, n / 5, n / 3, n / 2, n - 1] {
+        if out.len() == 0 || out[out.len() - 1] != i { out.push(i) }
+    }
+    out
+}
+
+priv fn merkle_vectors(mut out: str) needs { std.tasks.Tasks, std.sys.Fs } fails { merkle.MerkleError } {
+    let rng = Rng { state: 5 }
+    let fields = rng.bases(200)
+    let cubic = rng.cubics(60)
+    line(mut out, "merkle.leaf", merkle.hash_leaf<transcript.Keccak256>(1, 77, b"payload")?.bytes)
+    line(mut out, "merkle.field_leaf", merkle.hash_field_leaf<transcript.Keccak256, field.Ef>(1, 78, cubic[0..9])?.bytes)
+    let rows: [[field.Fp]; 4] = [fields[0..40], fields[40..80], fields[80..120], fields[120..160]]
+    let four = merkle.hash_field_leaf_x4<transcript.Keccak256, field.Fp>(2, [1, 2, 3, 1 << 31], rows)?
+    line(mut out, "merkle.field_leaf_x4", flatten(four[0..4]))
+
+    let leaves: Vec<transcript.Digest> = []
+    for i in 0..4096u64 { leaves.push(merkle.hash_leaf<transcript.Keccak256>(6, i, transcript.be8(i))?) }
+    for log in [0u64, 1, 2, 5, 9, 12] {
+        let n = 1u64 << log
+        let tree = merkle.MerkleTree.from_leaf_digests<transcript.Keccak256>(6, leaves[0..n].to_vec())?
+        line(mut out, "merkle.binary.root.$log", tree.root().bytes)
+        let indices = spread(n)
+        hashed(mut out, "merkle.binary.open.$log", flatten(tree.open_multi(indices)?))
+        if log >= merkle.FRONTIER_DEPTH.to_u64() {
+            hashed(mut out, "merkle.binary.frontier.$log", tree.frontier_bytes(merkle.FRONTIER_DEPTH)?)
+            hashed(mut out, "merkle.binary.short.$log", flatten(tree.open_multi_to_frontier(indices, merkle.FRONTIER_DEPTH)?))
+        }
+    }
+
+    let digests: Vec<transcript.poseidon2.Digest> = []
+    for n in 1..60u64 {
+        digests.push(merkle.quaternary.leaf(n, fields[0..n])?)
+        digests.push(merkle.quaternary.leaf(n, cubic[0..n])?)
+    }
+    hashed(mut out, "merkle.quaternary.leaves", flatten_lanes(digests))
+    for n in [1u64, 16, 17, 50] {
+        let values: [[field.Fp]; 4] = [fields[0..n], fields[50..50 + n], fields[100..100 + n], fields[150..150 + n]]
+        line(mut out, "merkle.quaternary.leaf_x4.$n", flatten_lanes(merkle.quaternary.leaf_x4([0, 1, 2, 3], values)?[0..4]))
+    }
+    let children: [transcript.poseidon2.Digest; 16] = [transcript.poseidon2.Digest.ZERO; 16]
+    for i in 0..64u64 { children[i / 4].lanes[i % 4] = fields[i] }
+    line(mut out, "merkle.quaternary.node", merkle.quaternary.node(children[4..8]).encode())
+    line(mut out, "merkle.quaternary.node_x4", flatten_lanes(merkle.quaternary.node_x4(children)[0..4]))
+    let hashes: Vec<transcript.poseidon2.Digest> = []
+    for i in 0..4096u64 { hashes.push(merkle.quaternary.leaf(i, [field.Fp.from_u64(i), fields[i % 200]])?) }
+    for (used, count) in [(1u64, 1u64), (3, 4), (16, 16), (37, 256), (1025, 4096), (4096, 4096)] {
+        let tree = merkle.quaternary.Poseidon2Merkle4.build_padded(hashes[0..used].to_vec(), count)?
+        defer tree.release()
+        line(mut out, "merkle.quaternary.root.$used.$count", tree.root().encode())
+        hashed(mut out, "merkle.quaternary.open.$used.$count", flatten_lanes(tree.open(spread(count))?))
+    }
+}

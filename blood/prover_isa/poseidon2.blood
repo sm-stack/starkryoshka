@@ -1,0 +1,308 @@
+/// Eight interleaved width-16 Goldilocks Poseidon2 permutations on 128-bit vectors.
+///
+/// A lane is held as two signed 64-bit limbs in two's complement, `lo + hi * 2^32`, so the linear
+/// layers are plain wrapping additions. S-boxes run in the integer unit, which has the only 64-bit multipliers.
+///
+/// Two identities modulo p remove most reductions. A seventh power takes six Montgomery factors
+/// `2^-64`, and `2^384 = 1`, so Montgomery products return it exactly. Scaling the state by 32 in
+/// each partial round makes the diagonal integral, except for `2^-32 = 1 - 2^32`, which only
+/// moves limbs. The scale is a power of two, known in advance, and leaves with the output.
+namespace prover_isa
+
+const MODULUS: u64 = 0xffff_ffff_0000_0001
+const PARTIAL: u64 = 22
+const LOW: u64 = 0xffff_ffff
+/// Multiple of p that keeps the high limb positive before a merge.
+const BIAS: u64 = 1 << 24
+/// Exponent of the scale after all partial rounds.
+const SCALE: u64 = 5 * PARTIAL
+/// Removes the final scale by a Montgomery product.
+const UNSCALE: u64 = power(192 + 64 - FULL_SCALE[8])
+/// The bias of a merge without a key.
+const PLAIN: [u64; 2] = key(0, 0)
+
+/// Scale exponents before each full round and in the output.
+const FULL_SCALE: [u64; 9] = full_scale()
+
+priv fn full_scale() -> [u64; 9] {
+    let e: [u64; 9] = [0; 9]
+    e[4] = SCALE
+    for r in 4..8u64 { e[r + 1] = 7 * e[r] % 192 }
+    e
+}
+
+/// `2^e mod p`. The order of two is 192 and `2^96 = -1`.
+priv fn power(exponent: u64) -> u64 {
+    let wrapped = exponent % 192
+    let e = wrapped % 96
+    // 2^64 = 2^32 - 1, so 2^e = 2^(e - 32) - 2^(e - 64) from 64 on.
+    let x = if e < 64 { (1u64 << e) % MODULUS } else { residue_power(e) }
+    if wrapped >= 96 { MODULUS - x } else { x }
+}
+
+/// `2^(e - 32) - 2^(e - 64)` for `64 <= e < 96`. Both terms are below p.
+priv fn residue_power(e: u64) -> u64 { (1u64 << (e - 32)) - (1u64 << (e - 64)) }
+
+/// A round key times `2^e`, plus the bias, in limbs.
+priv fn key(k: u64, e: u64) -> [u64; 2] {
+    let w = k.mul_wide(power(e))
+    let (lo, carry) = std.u64.add_carry(w.lo, BIAS, 0)
+    let x = residue(w.hi + carry, lo)
+    [x & LOW, (x >> 32) + BIAS * LOW]
+}
+
+/// `hi * 2^64 + lo` modulo p, by shift and subtract. Only used on constants.
+priv fn residue(hi: u64, lo: u64) -> u64 {
+    let r = hi % MODULUS
+    for i in 0..64u64 {
+        let bit = (lo >> (63 - i)) & 1
+        // 2r + bit is below 2p. A carry out of the doubling stands for 2^64.
+        let (twice, carry) = std.u64.add_carry(r, r, bit)
+        r = if carry == 1 || twice >= MODULUS { twice.wrapping_sub(MODULUS) } else { twice }
+    }
+    r
+}
+
+/// Round keys of the width-16 permutation in the form of the packed kernel.
+pub struct Keys {
+    priv full: [[[u64; 2]; 16]; 8]
+    /// Key of each partial round.
+    priv inner: [[u64; 2]; 22]
+    /// Output correction of each partial round. With `s = 32^t`, the S-box maps `s x` to
+    /// `s^7 x^7`. The product by `s^-6` is not reduced and still takes the factor `2^-64`.
+    priv fix: [u64; 22]
+}
+
+/// Four full rounds, the partial rounds, then four full rounds.
+pub fn Keys.new(keys: [u64; 150]) -> Keys {
+    let out = Keys { full: [[[0; 2]; 16]; 8], inner: [[0; 2]; 22], fix: [0; 22] }
+    for i in 0..128u64 {
+        let r = i / 16
+        let at = if r < 4 { i } else { i + PARTIAL }
+        out.full[r][i % 16] = key(keys[at], FULL_SCALE[r])
+    }
+    for t in 0..PARTIAL {
+        out.inner[t] = key(keys[64 + t], 5 * t)
+        out.fix[t] = power(192 * 4 + 64 - 30 * t)
+    }
+    out
+}
+
+/// `a * b / 2^64` as a `u64` representative. With 2^32 + 1 the inverse of p, the low words of
+/// `a * b` and `m * p` agree, and the difference of the high words is the quotient up to one
+/// multiple of p.
+@inline(always)
+priv fn mont(a: u64, b: u64) -> u64 {
+    let lo = a.wrapping_mul(b)
+    let m = lo.wrapping_add(lo << 32)
+    let (r, borrow) = std.u64.borrowing_sub(a.mul_hi(b), m.mul_hi(MODULUS), false)
+    if borrow { r.wrapping_add(MODULUS) } else { r }
+}
+
+/// Two states' values of one lane.
+@derive(Copy)
+struct Lane {
+    lo: simd<u64, 2>
+    hi: simd<u64, 2>
+}
+
+/// Arithmetic shift right by 32 of a two's complement word. `std.simd` has no signed 64-bit
+/// vectors, so shift a biased value and remove what is left of the bias.
+@inline(always) @overflow(wrap)
+priv fn sign_shift32(x: simd<u64, 2>) -> simd<u64, 2> {
+    ((x + std.simd.u64x2.splat(1 << 63)) >> 32) - std.simd.u64x2.splat(1 << 31)
+}
+
+@inline(always)
+priv fn Lane.split(x: simd<u64, 2>) -> Lane {
+    Lane { lo: x & std.simd.u64x2.splat(LOW), hi: x >> 32 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Lane.add(a: Lane, b: Lane) -> Lane { Lane { lo: a.lo + b.lo, hi: a.hi + b.hi } }
+
+@inline(always) @overflow(wrap)
+priv fn Lane.sub(a: Lane, b: Lane) -> Lane { Lane { lo: a.lo - b.lo, hi: a.hi - b.hi } }
+
+@inline(always) @overflow(wrap)
+priv fn Lane.shl(a: Lane, k: u64) -> Lane {
+    let n = std.simd.u64x2.splat(k)
+    Lane { lo: a.lo << n, hi: a.hi << n }
+}
+
+@inline(always)
+priv fn Lane.triple(a: Lane) -> Lane { a.add(a.shl(1)) }
+
+/// Bring both limbs back to about 32 bits.
+@inline(always) @overflow(wrap)
+priv fn Lane.carry(a: Lane) -> Lane {
+    let mask = std.simd.u64x2.splat(LOW)
+    // 2^64 = 2^32 - 1.
+    let top = sign_shift32(a.hi)
+    let lo = a.lo - top
+    let hi = (a.hi & mask) + top
+    Lane { lo: lo & mask, hi: hi + sign_shift32(lo) }
+}
+
+/// Add a biased key and return a `u64` representative. The limbs must be below `2^55` in
+/// magnitude.
+@inline(always) @overflow(wrap)
+priv fn Lane.merge(a: Lane, k: [u64; 2]) -> [u64; 2] {
+    let lo = a.lo + std.simd.u64x2.splat(k[0])
+    let hi = a.hi + std.simd.u64x2.splat(k[1])
+    let base = lo + (hi & std.simd.u64x2.splat(0xffff_ffff_0000_0000)) - (hi >> 32)
+    let sum = base + (hi << 32)
+    let carry = std.simd.u64x2.select(base > sum, std.simd.u64x2.splat(LOW), std.simd.u64x2.splat(0))
+    (sum + carry).to_array()
+}
+
+/// Two 128-bit products times `2^-64`, using `2^-32 = 1 - 2^32`.
+@inline(always) @overflow(wrap)
+priv fn Lane.product(p: std.u64.Wide, q: std.u64.Wide) -> Lane {
+    let l = Lane.split(std.simd.u64x2.from_array([p.lo, q.lo]))
+    let h = Lane.split(std.simd.u64x2.from_array([p.hi, q.hi]))
+    Lane { lo: h.lo + l.hi, hi: h.hi - l.lo - l.hi }
+}
+
+/// Products of all eight values at once.
+@inline(always)
+priv fn mont8(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    [
+        mont(a[0], b[0]), mont(a[1], b[1]), mont(a[2], b[2]), mont(a[3], b[3]),
+        mont(a[4], b[4]), mont(a[5], b[5]), mont(a[6], b[6]), mont(a[7], b[7]),
+    ]
+}
+
+/// The unreduced powers of lane `i`, as factors: `x^4` and `x^3`. Each step runs across all eight
+/// values before the next one starts, so the long multiplication chains do not fill the scheduler.
+@inline(always)
+priv fn powers(s: [[Lane; 16]; 4], i: u64, k: [u64; 2]) -> ([u64; 8], [u64; 8]) {
+    let (a, b) = (s[0][i].merge(k), s[1][i].merge(k))
+    let (c, d) = (s[2][i].merge(k), s[3][i].merge(k))
+    let x: [u64; 8] = [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]]
+    let x2 = mont8(x, x)
+    let x3 = mont8(x2, x)
+    (mont8(x2, x2), x3)
+}
+
+/// Store the unreduced products of two factors in lane `i`.
+@inline(always)
+priv fn multiply(mut s: [[Lane; 16]; 4], i: u64, a: [u64; 8], b: [u64; 8]) {
+    for p in 0..4u64 {
+        let l = 2 * p
+        s[p][i] = Lane.product(a[l].mul_wide(b[l]), a[l + 1].mul_wide(b[l + 1]))
+    }
+}
+
+/// Seventh powers of lane `i` of all states.
+@inline(always)
+priv fn sbox(mut s: [[Lane; 16]; 4], i: u64, k: [u64; 2]) {
+    let (x4, x3) = powers(s, i, k)
+    multiply(mut s, i, x4, x3)
+}
+
+/// As [[sbox]], times `fix`.
+@inline(always)
+priv fn sbox_scaled(mut s: [[Lane; 16]; 4], i: u64, k: [u64; 2], fix: u64) {
+    let (x4, x3) = powers(s, i, k)
+    multiply(mut s, i, mont8(x4, x3), [fix; 8])
+}
+
+@inline(always)
+priv fn external(mut s: [Lane; 16]) {
+    for block in 0..4u64 {
+        let at = 4 * block
+        let (a, b, c, d) = (s[at], s[at + 1], s[at + 2], s[at + 3])
+        let ab = a.add(b)
+        let cd = c.add(d)
+        let sum = ab.add(cd)
+        let (l, r) = (sum.add(b), sum.add(d))
+        s[at] = l.add(ab)
+        s[at + 1] = l.add(c.shl(1))
+        s[at + 2] = r.add(cd)
+        s[at + 3] = r.add(a.shl(1))
+    }
+    for j in 0..4u64 {
+        let t = s[j].add(s[4 + j]).add(s[8 + j].add(s[12 + j]))
+        s[j] = s[j].add(t)
+        s[4 + j] = s[4 + j].add(t)
+        s[8 + j] = s[8 + j].add(t)
+        s[12 + j] = s[12 + j].add(t)
+    }
+}
+
+/// 32 times the internal layer. Limbs grow by a factor of at most 640.
+@inline(always) @overflow(wrap)
+priv fn internal(mut x: [Lane; 16]) {
+    // Lane zero arrives last.
+    let rest = x[1]
+    for i in 2..16u64 { rest = rest.add(x[i]) }
+    let s = rest.add(x[0])
+    let t = s.shl(5)
+    let last = x[15]
+    let swapped = Lane { lo: last.lo + last.hi, hi: std.simd.u64x2.splat(0) - last.lo }
+    x[0] = t.sub(x[0].shl(6))
+    x[1] = s.add(x[1]).shl(5)
+    x[2] = t.add(x[2].shl(6))
+    x[3] = t.add(x[3].shl(4))
+    x[4] = s.add(x[4].triple()).shl(5)
+    x[5] = t.add(x[5].shl(7))
+    x[6] = t.sub(x[6].shl(4))
+    x[7] = s.sub(x[7].triple()).shl(5)
+    x[8] = t.sub(x[8].shl(7))
+    x[9] = t.add(x[9].shl(2))
+    x[10] = t.add(x[10].shl(1))
+    x[11] = t.add(x[11])
+    x[12] = t.sub(x[12].shl(2))
+    x[13] = t.sub(x[13].shl(1))
+    x[14] = t.sub(x[14])
+    x[15] = s.add(swapped).shl(5)
+}
+
+@inline(always)
+priv fn full(mut s: [[Lane; 16]; 4], keys: [[u64; 2]; 16]) {
+    for i in 0..16u64 { sbox(mut s, i, keys[i]) }
+    for p in 0..4u64 { external(mut s[p]) }
+}
+
+/// The partial rounds, leaving the state scaled by `2^SCALE`.
+@inline(always)
+priv fn partial(mut s: [[Lane; 16]; 4], keys: Keys) {
+    for t in 0..PARTIAL {
+        sbox_scaled(mut s, 0, keys.inner[t], keys.fix[t])
+        for p in 0..4u64 {
+            internal(mut s[p])
+            if t % 3 == 1 && t + 2 < PARTIAL {
+                for i in 0..16u64 { s[p][i] = s[p][i].carry() }
+            }
+        }
+    }
+}
+
+/// Eight width-16 Goldilocks Poseidon2 permutations. Lanes are canonical on both sides. Only
+/// the four output lanes from `first` on are computed.
+pub fn permute8(input: [[u64; 8]; 16], keys: Keys, first: u64) -> [[u64; 8]; 4] requires first <= 12 {
+    let zero = std.simd.u64x2.splat(0)
+    let s: [[Lane; 16]; 4] = [[Lane { lo: zero, hi: zero }; 16]; 4]
+    for p in 0..4u64 {
+        for i in 0..16u64 {
+            s[p][i] = Lane.split(std.simd.u64x2.from_array([input[i][2 * p], input[i][2 * p + 1]]))
+        }
+        external(mut s[p])
+    }
+    for r in 0..4u64 { full(mut s, keys.full[r]) }
+    partial(mut s, keys)
+    for r in 4..8u64 { full(mut s, keys.full[r]) }
+    let out: [[u64; 8]; 4] = [[0; 8]; 4]
+    for p in 0..4u64 {
+        for i in 0..4u64 {
+            let x = s[p][first + i].merge(PLAIN)
+            out[i][2 * p] = canonical(mont(x[0], UNSCALE))
+            out[i][2 * p + 1] = canonical(mont(x[1], UNSCALE))
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn canonical(x: u64) -> u64 { if x < MODULUS { x } else { x - MODULUS } }

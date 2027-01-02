@@ -1,0 +1,49 @@
+namespace transcript
+
+priv fn setting(s: [u8]) -> Option<std.bytes.Bytes> { .Some(std.bytes.Bytes.from_vec(s.to_vec())) }
+
+test "worker precedence and bounds" {
+    assert workers(.None, .None, 12) == 8
+    assert workers(.None, .None, 3) == 3
+    assert workers(.None, setting(b"1"), 12) == 1
+    assert workers(setting(b"4"), setting(b"1"), 12) == 4
+    assert workers(.None, setting(b"64"), 4) == 4
+    assert workers(setting(b"64"), setting(b"1"), 12) == 8
+    assert workers(.None, setting(b"64"), 12) == 8
+    assert workers(setting(b"+3"), .None, 12) == 3
+}
+
+test "invalid worker settings fail closed" {
+    let invalid: [[u8]; 8] = [b"", b"0", b"invalid", b"-1", b" 4", b"18446744073709551616", b"+", [0xff]]
+    for value in invalid {
+        assert workers(setting(value), setting(b"8"), 12) == 1
+        assert workers(.None, setting(value), 12) == 1
+    }
+}
+
+test "nested calls share the reported width" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Fixed(std.sys.EnvMap.from([("STARKRYOSHKA_PROVER_THREADS", "1")])?) } {
+        assert prover_threads() == 1
+        provide { ProverPool(prover_threads()) } {
+            assert prover_threads() == std.tasks.Tasks.width()
+        }
+    }
+}
+
+/// Adds the length of each reported name.
+priv layer Recorder(total: std.sync.Shared<std.sync.Atomic<u64>>): Phases {
+    fn enabled() -> bool { true }
+    fn report(name: str, nanoseconds: u64) { let _ = total.with { t => t.fetch_add(name.len(), .Relaxed) } }
+}
+
+test "phases report once each" {
+    let total = std.sync.Shared.new_atomic<u64>(0)
+    provide { Recorder(total) } {
+        let p = phase("one")
+        p.next("three")
+        assert total.with({ t => t.load(.Relaxed) }) == 3
+        p.finish()
+    }
+    assert total.with({ t => t.load(.Relaxed) }) == 8
+    total.release_atomic()
+}

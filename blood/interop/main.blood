@@ -1,0 +1,30 @@
+/// Blood half of the interop harness. `rust/` has the same commands.
+namespace interop
+
+priv fn usage() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | vectors | prove SEED | verify\n")?
+    std.sys.Process.exit(2)
+}
+
+priv fn verify() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?
+    match try interop.exchange.verify(text) {
+        .Ok(t) => std.sys.Stdio.write_out("verified ${t.records} records, rejected ${t.tampered} tampered copies\n")?
+        .Err(e) => {
+            std.sys.Stdio.write_err_bytes("$e\n")?
+            std.sys.Process.exit(1)
+        }
+    }
+}
+
+pub fn main() fails { field.FieldError, transcript.TranscriptError, merkle.MerkleError, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu } {
+        match (std.sys.Env.arg(0) ?? "", std.sys.Env.arg(1)) {
+            ("bench", _) => interop.bench.run()?
+            ("vectors", .None) => std.sys.Stdio.write_out(interop.vectors.all()?)?
+            ("prove", .Some(seed)) => std.sys.Stdio.write_out(interop.exchange.prove(std.text.parse_u64(seed)?)?)?
+            ("verify", .None) => verify()?
+            _ => usage()?
+        }
+    }
+}

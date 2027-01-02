@@ -1,0 +1,7 @@
+Package {
+    name: "merkle"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "transcript" }
+    ]
+}

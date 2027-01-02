@@ -1,0 +1,11 @@
+Package {
+    name: "interop"
+    entry: "interop.main"
+    deps: [
+        Dep { name: "prover_isa" }
+        Dep { name: "statement" }
+        Dep { name: "field" }
+        Dep { name: "transcript" }
+        Dep { name: "merkle" }
+    ]
+}

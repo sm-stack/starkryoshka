@@ -1,0 +1,146 @@
+/// Shared protocol operations. The suite fixes both the channel and digest width.
+///
+/// Traits are pure in Blood, so the work search, which runs on the pool, is the free function
+/// [[grind]] over a description of the work from [[Coins.work]].
+namespace transcript
+
+/// A protocol suite with a fixed transcript representation: `D` is the full commitment and
+/// context, `C` the Fiat-Shamir implementation.
+pub trait Suite<D, C> {
+    /// Stage A v2 batches independent coins and binds fixed gate tables by digest.
+    fn compact() -> bool { false }
+    /// Bind a mode, enclosing context and relation name.
+    fn session(mode: u8, base: D, kind: [u8]) -> C fails { TranscriptError }
+    /// Bind verifier-fixed parameters too. Algebraic suites place them ahead of the context, which
+    /// leaves a constant sponge prefix.
+    fn session_with(mode: u8, base: D, kind: [u8], params: [u8]) -> C fails { TranscriptError }
+}
+
+/// The search a channel needs for a nonce, from its current state.
+@derive(Copy)
+pub enum Work {
+    /// Leading zero bits of a Keccak frame.
+    Keccak { state: Digest }
+    /// Trailing zero bits of the first lane after a one-word message.
+    StageA { capacity: poseidon2.Digest }
+    /// No kernel. Try the nonces in order.
+    Scan
+}
+
+/// Operations on a protocol transcript with the context type `D`.
+pub trait Coins<D> {
+    /// Commit to the current prefix.
+    fn state(t: Self) -> D
+    /// Bind bytes.
+    fn absorb(mut t: Self, label: [u8], round: u32, bytes: [u8]) fails { TranscriptError }
+    /// Bind a commitment.
+    fn absorb_digest(mut t: Self, label: [u8], round: u32, d: D) fails { TranscriptError }
+    /// Bind a field vector.
+    fn absorb_fields(mut t: Self, label: [u8], round: u32, values: [field.Ef]) fails { TranscriptError }
+    /// Bind a scalar.
+    fn absorb_field(mut t: Self, label: [u8], round: u32, value: field.Ef) fails { TranscriptError }
+    /// Draw a scalar.
+    fn challenge_field(mut t: Self, label: [u8], round: u32) -> field.Ef fails { TranscriptError }
+    /// Draw a vector starting at a given round.
+    fn challenge_fields(mut t: Self, label: [u8], round: u32, mut out: [field.Ef]) fails { TranscriptError }
+    /// Draw from an accepted subset.
+    fn challenge_field_with_filter(mut t: Self, label: [u8], round: u32, accept: field.Ef -> bool) -> field.Ef fails { TranscriptError }
+    /// Draw indices with replacement.
+    fn challenge_indices(mut t: Self, label: [u8], round: u32, width: u32, mut out: [u64]) fails { TranscriptError }
+    /// Bind a valid nonce.
+    fn verify_grinding(mut t: Self, round: u32, bits: u32, nonce: u64) fails { TranscriptError }
+    /// Describe the search for a nonce. Fails for an invalid difficulty.
+    fn work(t: Self, bits: u32) -> Work fails { TranscriptError }
+}
+
+/// Find the smallest valid nonce and bind it.
+///
+/// Fails with `InvalidDifficulty` or `NonceExhausted`.
+pub fn grind<D, C: Coins<D> + std.Storable>(
+    mut t: C, round: u32, bits: u32,
+) -> u64 needs { std.tasks.Tasks, Grinder } fails { TranscriptError } {
+    let nonce = match t.work(bits)? {
+        .Keccak { state } => grind_keccak(state, round, bits, 0)?
+        .StageA { capacity } => poseidon2.grind_stage_a(capacity, bits)?
+        .Scan => return scan<D, C>(mut t, round, bits, 0)?
+    }
+    t.verify_grinding(round, bits, nonce)?
+    nonce
+}
+
+/// Try every nonce from `first` on and bind the first valid one.
+priv fn scan<D, C: Coins<D> + std.Storable>(mut t: C, round: u32, bits: u32, first: u64) -> u64 fails { TranscriptError } {
+    let nonce = first
+    loop {
+        match try t.verify_grinding(round, bits, nonce) {
+            .Ok(_) => return nonce
+            .Err(.InvalidNonce) => {}
+            .Err(e) => fail e
+        }
+        if nonce == std.u64.MAX { fail .NonceExhausted }
+        nonce += 1
+    }
+}
+
+/// The session of every hash suite. An `impl Suite<Digest, Transcript<H>> for H` forwards here.
+pub fn Hasher.session<H: Hasher + std.Storable>(mode: u8, base: Digest, kind: [u8]) -> Transcript<H> fails { TranscriptError } {
+    let param = Hasher.hash<H>(.Init, [b"starkryoshka/params/v2", base.bytes, [mode]])?
+    Transcript.init_with_mode<H>(0, 0, mode, param, Digest.ZERO, kind)?
+}
+
+/// [[Hasher.session]] followed by the parameters as the first message.
+pub fn Hasher.session_with<H: Hasher + std.Storable>(
+    mode: u8, base: Digest, kind: [u8], params: [u8],
+) -> Transcript<H> fails { TranscriptError } {
+    let t = Hasher.session<H>(mode, base, kind)?
+    t.absorb(b"shape", 0, params)?
+    t
+}
+
+impl Suite<Digest, Transcript<Keccak256>> for Keccak256 {
+    fn session(mode: u8, base: Digest, kind: [u8]) -> Transcript<Keccak256> fails { TranscriptError } {
+        Hasher.session<Keccak256>(mode, base, kind)?
+    }
+    fn session_with(mode: u8, base: Digest, kind: [u8], params: [u8]) -> Transcript<Keccak256> fails { TranscriptError } {
+        Hasher.session_with<Keccak256>(mode, base, kind, params)?
+    }
+}
+
+impl<H: Hasher + std.Storable> Coins<Digest> for Transcript<H> {
+    fn state(t: Transcript<H>) -> Digest { t.state }
+    fn absorb(mut t: Transcript<H>, label: [u8], round: u32, bytes: [u8]) fails { TranscriptError } {
+        Transcript.absorb(mut t, label, round, bytes)?
+    }
+    fn absorb_digest(mut t: Transcript<H>, label: [u8], round: u32, d: Digest) fails { TranscriptError } {
+        Transcript.absorb_digest(mut t, label, round, d)?
+    }
+    fn absorb_fields(mut t: Transcript<H>, label: [u8], round: u32, values: [field.Ef]) fails { TranscriptError } {
+        Transcript.absorb_fields(mut t, label, round, values)?
+    }
+    fn absorb_field(mut t: Transcript<H>, label: [u8], round: u32, value: field.Ef) fails { TranscriptError } {
+        Transcript.absorb_field(mut t, label, round, value)?
+    }
+    fn challenge_field(mut t: Transcript<H>, label: [u8], round: u32) -> field.Ef fails { TranscriptError } {
+        Transcript.challenge_field(mut t, label, round)?
+    }
+    fn challenge_fields(mut t: Transcript<H>, label: [u8], round: u32, mut out: [field.Ef]) fails { TranscriptError } {
+        for i in 0..out.len() {
+            let at = round.to_u64() + size(i)?.to_u64()
+            if at > 0xffff_ffff { fail .CounterOverflow }
+            out[i] = Transcript.challenge_field(mut t, label, at.to_u32())?
+        }
+    }
+    fn challenge_field_with_filter(mut t: Transcript<H>, label: [u8], round: u32, accept: field.Ef -> bool) -> field.Ef fails { TranscriptError } {
+        Transcript.challenge_field_with_filter(mut t, label, round, accept)?
+    }
+    fn challenge_indices(mut t: Transcript<H>, label: [u8], round: u32, width: u32, mut out: [u64]) fails { TranscriptError } {
+        Transcript.challenge_indices(mut t, label, round, width, mut out)?
+    }
+    fn verify_grinding(mut t: Transcript<H>, round: u32, bits: u32, nonce: u64) fails { TranscriptError } {
+        Transcript.verify_grinding(mut t, round, bits, nonce)?
+    }
+    fn work(t: Transcript<H>, bits: u32) -> Work fails { TranscriptError } {
+        if bits > 256 { fail .InvalidDifficulty }
+        if Hasher.keccak<H>() { .Keccak { state: t.state } } else { .Scan }
+    }
+}

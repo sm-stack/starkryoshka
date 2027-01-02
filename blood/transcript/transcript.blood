@@ -1,0 +1,368 @@
+/// Shared hash interface for Fiat-Shamir, Merkle trees and WHIR.
+namespace transcript
+
+/// Full commitment or transcript digest.
+@derive(Copy, Eq, Show)
+pub struct Digest { pub bytes: [u8; 32] }
+
+/// All zero bytes.
+pub const Digest.ZERO: Digest = Digest { bytes: [0; 32] }
+
+/// Single-byte domain separators in the Phase 0 wire format.
+@derive(Copy, Eq, Show)
+pub enum Domain {
+    /// Protocol version, parameters and public statement.
+    Init
+    /// Prover message absorbed into the transcript.
+    Absorb
+    /// Verifier randomness derived from the transcript.
+    Challenge
+    /// Ordered Merkle leaf payload.
+    Leaf
+    /// Ordered pair of child digests.
+    Node
+    /// Proof-of-work nonce check.
+    Grind
+}
+
+/// The separator on the wire.
+pub fn Domain.to_u8(d: Domain) -> u8 {
+    match d {
+        .Init => 1
+        .Absorb => 2
+        .Challenge => 3
+        .Leaf => 4
+        .Node => 5
+        .Grind => 6
+    }
+}
+
+/// A wire limit, sampling limit or proof-of-work check failed. The Rust `WorkerPool` has no
+/// counterpart, since the Blood pool runs jobs inline when it cannot start a thread.
+@derive(Copy, Eq)
+pub enum TranscriptError {
+    /// Unsupported wrapper privacy mode.
+    InvalidMode
+    /// A part count or byte length exceeds the u32 framing limit.
+    FrameOverflow
+    /// The requested indices do not fit in u64.
+    InvalidDomainSize
+    /// A draw count or retry counter would overflow u32.
+    CounterOverflow
+    /// A digest contains only 256 bits.
+    InvalidDifficulty
+    /// The nonce does not meet the required difficulty.
+    InvalidNonce
+    /// The prover tried every u64 nonce.
+    NonceExhausted
+}
+
+impl std.Show for TranscriptError {
+    fn show(e: TranscriptError, mut s: str) {
+        s.push(match e {
+            .InvalidMode => "unknown wrap mode"
+            .FrameOverflow => "frame count or length exceeds u32"
+            .InvalidDomainSize => "query width exceeds 64 bits"
+            .CounterOverflow => "draw or retry counter overflow"
+            .InvalidDifficulty => "grinding difficulty exceeds 256 bits"
+            .InvalidNonce => "nonce fails the grinding check"
+            .NonceExhausted => "no valid u64 nonce"
+        })
+    }
+}
+
+/// Big-endian bytes of a word.
+@inline
+pub fn be4(x: u32) -> [u8; 4] { [(x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8()] }
+
+/// Big-endian bytes of a double word.
+@inline
+pub fn be8(x: u64) -> [u8; 8] {
+    [
+        (x >> 56).to_u8(), (x >> 48).to_u8(), (x >> 40).to_u8(), (x >> 32).to_u8(),
+        (x >> 24).to_u8(), (x >> 16).to_u8(), (x >> 8).to_u8(), x.to_u8(),
+    ]
+}
+
+/// A length or count as it is framed.
+priv fn size(n: u64) -> u32 fails { TranscriptError } {
+    if n > 0xffff_ffff { fail .FrameOverflow }
+    n.to_u32()
+}
+
+/// A streaming hash suite. Splitting a byte string across updates must leave the digest unchanged.
+pub trait Hasher {
+    /// A fresh, empty hash.
+    fn fresh() -> Self
+    /// Append raw bytes, without padding or framing this chunk.
+    fn update(mut h: Self, bytes: [u8])
+    /// Finish the stream and return the full digest.
+    fn finalize(move h: Self) -> Digest
+    /// Whether this is exactly Ethereum Keccak-256, which selects the paired kernels.
+    fn keccak() -> bool { false }
+}
+
+/// Start a frame after checking its lengths. A final part of known length can be streamed without
+/// a contiguous buffer.
+priv fn frame<H: Hasher + std.Storable>(domain: Domain, parts: [[u8]], tail: Option<u32>) -> H fails { TranscriptError } {
+    let extra = if tail is .Some(_) { 1u64 } else { 0 }
+    let count = size(parts.len() + extra)?
+    for part in parts { let _ = size(part.len())? }
+    let h = framed<H>(domain, count, parts)
+    if tail is .Some(len) { h.update(be4(len)) }
+    h
+}
+
+/// A frame of `count` parts, starting with `parts`. Counts and lengths must fit in u32.
+priv fn framed<H: Hasher + std.Storable>(domain: Domain, count: u32, parts: [[u8]]) -> H {
+    let h = Hasher.fresh<H>()
+    h.update([domain.to_u8()])
+    h.update(be4(count))
+    for part in parts {
+        h.update(be4(part.len().to_u32()))
+        h.update(part)
+    }
+    h
+}
+
+/// Hash the domain and the ordered, length-framed parts.
+///
+/// Fails with `FrameOverflow` if the part count or a length exceeds u32.
+pub fn Hasher.hash<H: Hasher + std.Storable>(domain: Domain, parts: [[u8]]) -> Digest fails { TranscriptError } {
+    let h = frame<H>(domain, parts, .None)?
+    h.finalize()
+}
+
+/// Append a canonical field vector as the final length-framed part.
+///
+/// Fails with `FrameOverflow` if a length exceeds u32.
+pub fn Hasher.hash_fields<H: Hasher + std.Storable, T: field.Element>(
+    domain: Domain, parts: [[u8]], values: [T],
+) -> Digest fails { TranscriptError } {
+    let degree = field.Element.degree<T>()
+    let h = frame<H>(domain, parts, .Some(payload_size<T>(values.len())?))?
+    for value in values {
+        for i in 0..degree { h.update(value.coefficient(i).to_be_bytes()) }
+    }
+    h.finalize()
+}
+
+/// Bytes of `n` encoded elements.
+priv fn payload_size<T: field.Element>(n: u64) -> u32 fails { TranscriptError } {
+    size(n.saturating_mul(field.Element.degree<T>() * field.BASE_BYTES))?
+}
+
+/// Hash an ordered pair of child digests. The frame has a fixed size, so this cannot fail.
+pub fn Hasher.hash_node<H: Hasher + std.Storable>(tree_id: u8, parent_depth: u32, left: Digest, right: Digest) -> Digest {
+    let h = framed<H>(.Node, 4, [[tree_id], be4(parent_depth), left.bytes, right.bytes])
+    h.finalize()
+}
+
+/// Hash four Merkle internal nodes. `children` holds the four ordered pairs one after the other.
+pub fn Hasher.hash_nodes_x4<H: Hasher + std.Storable>(
+    tree_id: u8, parent_depth: u32, children: [Digest],
+) -> [Digest; 4] requires children.len() == 8 {
+    if Hasher.keccak<H>() { return keccak_nodes_x4(tree_id, parent_depth, children) }
+    let out: [Digest; 4] = [Digest.ZERO; 4]
+    for i in 0..4u64 { out[i] = Hasher.hash_node<H>(tree_id, parent_depth, children[2 * i], children[2 * i + 1]) }
+    out
+}
+
+/// Hash four Merkle field leaves.
+///
+/// Fails with `FrameOverflow` if a length exceeds u32.
+pub fn Hasher.hash_field_leaves_x4<H: Hasher + std.Storable, T: field.Element>(
+    tree_id: u8, indices: [u64; 4], values: [[T]; 4],
+) -> [Digest; 4] fails { TranscriptError } {
+    let out: [Digest; 4] = [Digest.ZERO; 4]
+    for half in 0..2u64 {
+        let i = 2 * half
+        if Hasher.keccak<H>() && values[i].len() == values[i + 1].len() {
+            let bytes = payload_size<T>(values[i].len())?
+            let (a, b) = keccak_leaf_pair(tree_id, [indices[i], indices[i + 1]], bytes, values[i], values[i + 1])
+            out[i] = a
+            out[i + 1] = b
+        } else {
+            for k in i..i + 2 {
+                out[k] = Hasher.hash_fields<H, T>(.Leaf, [[tree_id], be8(indices[k])], values[k])?
+            }
+        }
+    }
+    out
+}
+
+/// Leading zero bits of a digest, most significant byte first.
+priv fn leading_zeros(digest: Digest) -> u64 {
+    let total = 0u64
+    for byte in digest.bytes {
+        if byte != 0 { return total + byte.to_u64().leading_zeros() - 56 }
+        total += 8
+    }
+    total
+}
+
+/// A Fiat-Shamir state bound to one hash suite and public statement. It is never copied
+/// implicitly, see [[Transcript.fork]].
+pub struct Transcript<H> { priv state: Digest }
+
+/// Bind the protocol version, suite, schedule, setup and public statement.
+///
+/// Fails with `FrameOverflow` for an oversized statement.
+pub fn Transcript.init<H: Hasher + std.Storable>(
+    stage_id: u8, suite_id: u8, param_digest: Digest, setup_root: Digest, statement: [u8],
+) -> Transcript<H> fails { TranscriptError } {
+    let parts: [[u8]; 6] = [b"starkryoshka/v2", [stage_id], [suite_id], param_digest.bytes, setup_root.bytes, statement]
+    Transcript { state: Hasher.hash<H>(.Init, parts)? }
+}
+
+/// Initialize the seven-part wrapper frame with a mode-bound parameter digest. The six-part
+/// [[Transcript.init]] is the original primitive vector format.
+///
+/// Fails with `InvalidMode` for unsupported modes or `FrameOverflow` for oversized statements.
+pub fn Transcript.init_with_mode<H: Hasher + std.Storable>(
+    stage_id: u8, suite_id: u8, mode: u8, param_digest: Digest, setup_root: Digest, statement: [u8],
+) -> Transcript<H> fails { TranscriptError } {
+    if mode > 1 { fail .InvalidMode }
+    let parts: [[u8]; 7] = [
+        b"starkryoshka/v2", [stage_id], [suite_id], [mode], param_digest.bytes, setup_root.bytes, statement,
+    ]
+    Transcript { state: Hasher.hash<H>(.Init, parts)? }
+}
+
+/// Full digest of the most recent accepted transition.
+pub fn Transcript.state<H>(t: Transcript<H>) -> Digest { t.state }
+
+/// A copy of the state, to try several continuations.
+pub fn Transcript.fork<H>(t: Transcript<H>) -> Transcript<H> { Transcript { state: t.state } }
+
+/// Append a single labeled message.
+///
+/// Fails with `FrameOverflow` for an oversized label or message.
+pub fn Transcript.absorb<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, label: [u8], round: u32, message: [u8],
+) fails { TranscriptError } {
+    t.state = Hasher.hash<H>(.Absorb, [t.state.bytes, label, be4(round), message])?
+}
+
+/// Append one canonical field encoding.
+///
+/// Fails with `FrameOverflow` for an oversized label.
+pub fn Transcript.absorb_field<H: Hasher + std.Storable, T: field.Element + std.Copy>(
+    mut t: Transcript<H>, label: [u8], round: u32, value: T,
+) fails { TranscriptError } {
+    t.absorb_fields(label, round, [value.clone()])?
+}
+
+/// Append concatenated canonical field encodings as one message.
+///
+/// Fails with `FrameOverflow` for an oversized label or encoded message.
+pub fn Transcript.absorb_fields<H: Hasher + std.Storable, T: field.Element>(
+    mut t: Transcript<H>, label: [u8], round: u32, values: [T],
+) fails { TranscriptError } {
+    t.state = Hasher.hash_fields<H, T>(.Absorb, [t.state.bytes, label, be4(round)], values)?
+}
+
+/// Append one full digest.
+///
+/// Fails with `FrameOverflow` for an oversized label.
+pub fn Transcript.absorb_digest<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, label: [u8], round: u32, digest: Digest,
+) fails { TranscriptError } {
+    t.absorb(label, round, digest.bytes)?
+}
+
+priv fn Transcript.draw<H: Hasher + std.Storable>(
+    t: Transcript<H>, label: [u8], round: u32, draw: u32, retry: u32,
+) -> Digest fails { TranscriptError } {
+    Hasher.hash<H>(.Challenge, [t.state.bytes, label, be4(round), be4(draw), be4(retry)])?
+}
+
+/// Draw a full digest and advance the state.
+///
+/// Fails with `FrameOverflow` for an oversized label.
+pub fn Transcript.challenge_bytes<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, label: [u8], round: u32,
+) -> Digest fails { TranscriptError } {
+    t.state = t.draw(label, round, 0, 0)?
+    t.state
+}
+
+/// Draw an unbiased field element by rejection sampling.
+///
+/// Fails on label or retry overflow.
+pub fn Transcript.challenge_field<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, label: [u8], round: u32,
+) -> field.Ef fails { TranscriptError } {
+    t.challenge_field_with_filter(label, round, { _ => true })?
+}
+
+/// Draw from the subset accepted by a deterministic protocol predicate. Rejections change only
+/// the retry counter. The predicate must admit enough values for rejection sampling to terminate
+/// efficiently.
+///
+/// Fails on label or retry overflow.
+pub fn Transcript.challenge_field_with_filter<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, label: [u8], round: u32, accept: field.Ef -> bool,
+) -> field.Ef fails { TranscriptError } {
+    let retry = 0u32
+    loop {
+        let digest = t.draw(label, round, 0, retry)?
+        if field.Ef.from_transcript_sample(digest.bytes) is .Some(x) && accept(x) {
+            t.state = digest
+            return x
+        }
+        if retry == 0xffff_ffff { fail .CounterOverflow }
+        retry += 1
+    }
+}
+
+/// Draw with replacement, taking the high bits of each successive digest. Each output advances
+/// the state, even for a singleton domain.
+///
+/// Fails for widths above 64, counts above u32 and oversized labels.
+pub fn Transcript.challenge_indices<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, label: [u8], round: u32, log_domain_size: u32, mut out: [u64],
+) fails { TranscriptError } {
+    if log_domain_size > 64 { fail .InvalidDomainSize }
+    let _ = size(label.len())?
+    if out.len() > 0xffff_ffff { fail .CounterOverflow }
+    for i in 0..out.len() {
+        t.state = t.draw(label, round, i.to_u32(), 0)?
+        let high = std.bytes.load_u64_be(t.state.bytes, 0)
+        out[i] = if log_domain_size == 0 { 0 } else { high >> (64 - log_domain_size) }
+    }
+}
+
+/// Check the leading zero bits and bind the accepted nonce before queries.
+///
+/// Fails with `InvalidDifficulty` above 256 or `InvalidNonce`, without advancing.
+pub fn Transcript.verify_grinding<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, round: u32, pow_bits: u32, nonce: u64,
+) fails { TranscriptError } {
+    if pow_bits > 256 { fail .InvalidDifficulty }
+    let digest = Hasher.hash<H>(.Grind, [t.state.bytes, be4(round), be8(nonce)])?
+    if leading_zeros(digest) < pow_bits.to_u64() { fail .InvalidNonce }
+    t.state = digest
+}
+
+/// Search in ascending nonce order and advance exactly as the verifier does.
+///
+/// Fails with `InvalidDifficulty` above 256 or `NonceExhausted`.
+pub fn Transcript.grind<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, round: u32, pow_bits: u32,
+) -> u64 needs { std.tasks.Tasks, Grinder } fails { TranscriptError } {
+    t.grind_from(round, pow_bits, 0)?
+}
+
+/// [[Transcript.grind]] from the nonce `first` on, for a prover that wants another valid nonce.
+///
+/// Fails with `InvalidDifficulty` above 256 or `NonceExhausted`.
+pub fn Transcript.grind_from<H: Hasher + std.Storable>(
+    mut t: Transcript<H>, round: u32, pow_bits: u32, first: u64,
+) -> u64 needs { std.tasks.Tasks, Grinder } fails { TranscriptError } {
+    if !Hasher.keccak<H>() { return scan<Digest, Transcript<H>>(mut t, round, pow_bits, first)? }
+    if pow_bits > 256 { fail .InvalidDifficulty }
+    let nonce = grind_keccak(t.state, round, pow_bits, first)?
+    t.verify_grinding(round, pow_bits, nonce)?
+    nonce
+}

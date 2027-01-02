@@ -1,0 +1,106 @@
+/// Prover work search. Only a nonce crosses the boundary of a provider.
+namespace transcript
+
+/// An optional accelerated search. Implementations must return the minimum valid nonce or decline
+/// with none. Every answer is checked before use.
+pub shareable service Grinder default Grinder.Cpu {
+    /// Search the canonical base field starting at zero, for the Stage A sponge.
+    fn stage_a(capacity: poseidon2.Digest, bits: u32) -> Option<u64> fails { TranscriptError }
+    /// Search the inclusive range starting at `first`, for Keccak frames.
+    fn keccak(state: Digest, round: u32, bits: u32, first: u64) -> Option<u64> fails { TranscriptError }
+}
+
+/// Declines every search, which leaves it to the CPU workers.
+pub layer Grinder.Cpu: Grinder {
+    fn stage_a(capacity: poseidon2.Digest, bits: u32) -> Option<u64> fails { TranscriptError } { .None }
+    fn keccak(state: Digest, round: u32, bits: u32, first: u64) -> Option<u64> fails { TranscriptError } { .None }
+}
+
+/// Nonces per parallel sweep.
+const CHUNK: u64 = 262_144
+/// Nonces per job of a Keccak sweep.
+const KECCAK_SPAN: u64 = 4_096
+
+/// Lower `best` to `n`.
+pub fn lower(best: std.sync.Atomic<u64>, n: u64) {
+    let seen = best.load(.Relaxed)
+    while n < seen {
+        let (now, done) = best.compare_exchange(seen, n, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+/// The smallest nonce from `first` on. The sentinel `u64::MAX` is checked last, by itself.
+priv fn grind_keccak(
+    state: Digest, round: u32, pow_bits: u32, first: u64,
+) -> u64 needs { std.tasks.Tasks, Grinder } fails { TranscriptError } {
+    if Grinder.keccak(state, round, pow_bits, first)? is .Some(nonce) {
+        if nonce < first { fail .InvalidNonce }
+        return nonce
+    }
+    let base = grind_block(state, round)
+    let lo = first
+    loop {
+        let best = std.sync.Atomic.new<u64>(std.u64.MAX)
+        std.tasks.for_n_unordered(CHUNK / KECCAK_SPAN, std.tasks.Tasks.width()) { job =>
+            let start = lo.saturating_add(job * KECCAK_SPAN)
+            scan_keccak(base, pow_bits.to_u64(), start, start.saturating_add(KECCAK_SPAN), best)
+        }
+        let found = best.load(.Relaxed)
+        if found != std.u64.MAX { return found }
+        if lo > std.u64.MAX - CHUNK { break }
+        lo += CHUNK
+    }
+    let last = Hasher.hash<Keccak256>(.Grind, [state.bytes, be4(round), be8(std.u64.MAX)])?
+    if leading_zeros(last) < pow_bits.to_u64() { fail .NonceExhausted }
+    std.u64.MAX
+}
+
+/// The 61-byte grinding frame with its padding and a zero nonce. The nonce belongs at byte 53.
+priv fn grind_block(state: Digest, round: u32) -> [u64; 25] {
+    let s: [u64; 25] = [0; 25]
+    place(mut s, 0, Domain.Grind.to_u8().to_u64())
+    place(mut s, 1, be32(3))
+    place(mut s, 5, be32(32))
+    for i in 0..4u64 { place(mut s, 9 + 8 * i, std.bytes.load_u64_le(state.bytes, 8 * i)) }
+    place(mut s, 41, be32(4))
+    place(mut s, 45, be32(round))
+    place(mut s, 49, be32(8))
+    place(mut s, 61, 1)
+    s[RATE_WORDS - 1] ^= 1 << 63
+    s
+}
+
+/// Lower `best` to the first valid nonce of `start..end`. Gives up once another job found less.
+priv fn scan_keccak(base: [u64; 25], bits: u64, start: u64, end: u64, best: std.sync.Atomic<u64>) {
+    let frame = twice(base)
+    let n = start
+    while n < end {
+        if n >= best.load(.Relaxed) { return }
+        let pair = frame
+        place_pair(mut pair, 53, n.swap_bytes(), (n + 1).swap_bytes())
+        prover_isa.keccak_pair(mut pair, ROUND_CONSTANTS)
+        let (first, second) = digest_words(pair)
+        if zero_bits(first) >= bits {
+            lower(best, n)
+            return
+        }
+        if n + 1 < end && zero_bits(second) >= bits {
+            lower(best, n + 1)
+            return
+        }
+        n = n.saturating_add(2)
+    }
+}
+
+/// Leading zero bits of a digest given as little-endian words.
+@inline(always)
+priv fn zero_bits(words: [u64; 4]) -> u64 {
+    let total = 0u64
+    for w in words {
+        if w != 0 { return total + w.swap_bytes().leading_zeros() }
+        total += 64
+    }
+    total
+}

@@ -1,0 +1,291 @@
+/// Openings and grinding nonces that one language proves and the other verifies.
+/// `rust/src/exchange.rs` has the same two halves. A record is a line `kind field field ...` with every
+/// field in hexadecimal and `-` for an empty one.
+namespace interop.exchange
+
+/// What was checked.
+@derive(Copy, Eq, Show)
+pub struct Tally { pub records: u64, pub tampered: u64 }
+
+/// Why a set of records was refused.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    Malformed { record: u64 }
+    Rejected { record: u64 }
+    TamperedAccepted { record: u64, field: u64 }
+}
+
+priv fn record(mut out: str, kind: str, fields: [[u8]]) {
+    out.push(kind)
+    for f in fields {
+        out.push(" ")
+        if f.len() == 0 { out.push("-") } else { interop.vectors.push_hex(mut out, f) }
+    }
+    out.push("\n")
+}
+
+/// Sorted, distinct positions below `n`.
+priv fn pick(mut rng: interop.vectors.Rng, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..7u64 { out.push(rng.next() % n) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in values { out.push_bytes(transcript.be8(x)) }
+    out
+}
+
+/// Append a length-prefixed payload.
+priv fn pack(mut out: Vec<u8>, payload: [u8]) {
+    out.push_bytes(transcript.be4(payload.len().to_u32()))
+    out.push_bytes(payload)
+}
+
+/// Records for everything that a proof of this workspace opens.
+pub fn prove(seed: u64) -> str needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder } fails { transcript.TranscriptError, merkle.MerkleError } {
+    let rng = interop.vectors.Rng { state: seed }
+    let out = ""
+    for height in [0u32, 1, 3, 6, 10] { binary(mut out, mut rng, height)? }
+    for height in 0..5u32 {
+        quaternary(mut out, mut rng, "base", height, { mut r => r.fp() })?
+        quaternary(mut out, mut rng, "cubic", height, { mut r => r.ef() })?
+    }
+    for bits in [0u32, 7, 14] {
+        ground<transcript.Digest, transcript.Transcript<transcript.Keccak256>, transcript.Keccak256>(
+            mut out, "grind.keccak", bits, rng.digest(), { s => s.bytes.to_vec() })?
+        ground<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
+            mut out, "grind.stage_a", bits, rng.lanes(), { s => s.encode().to_vec() })?
+    }
+    out
+}
+
+priv fn binary(mut out: str, mut rng: interop.vectors.Rng, height: u32) needs { std.tasks.Tasks } fails { merkle.MerkleError } {
+    let n = 1u64 << height
+    let payloads: Vec<Vec<u8>> = []
+    for _ in 0..n {
+        let bytes: Vec<u8> = []
+        for _ in 0..rng.next() % 80 { bytes.push((rng.next() & 0xff).to_u8()) }
+        payloads.push(move bytes)
+    }
+    let views: Vec<[u8]> = []
+    for p in payloads { views.push(p[..]) }
+    let id = height.to_u8() + 1
+    let tree = merkle.MerkleTree.from_leaf_payloads<transcript.Keccak256>(id, views)?
+    let indices = pick(mut rng, n)
+    let opened: Vec<u8> = []
+    for i in indices { pack(mut opened, payloads[i]) }
+    let (at, root) = (words(indices), tree.root())
+    let path = interop.vectors.flatten(tree.open_multi(indices)?)
+    record(mut out, "binary", [[id], transcript.be4(height), root.bytes, at, opened, path])
+    if height < merkle.FRONTIER_DEPTH { return }
+    let short = interop.vectors.flatten(tree.open_multi_to_frontier(indices, merkle.FRONTIER_DEPTH)?)
+    let frontier = tree.frontier_bytes(merkle.FRONTIER_DEPTH)?
+    record(mut out, "frontier", [[id], transcript.be4(height), root.bytes, at, opened, short, frontier])
+}
+
+priv fn quaternary<T: field.Element + std.Copy + std.Storable>(
+    mut out: str, mut rng: interop.vectors.Rng, name: str, height: u32, draw: (mut interop.vectors.Rng) -> T,
+) needs { std.tasks.Tasks, std.sys.Fs } fails { merkle.MerkleError } {
+    let count = 1u64 << (2 * height)
+    let used = count / 2 + 1
+    let width = 1 + rng.next() % 40
+    let rows: Vec<Vec<T>> = []
+    let leaves: Vec<transcript.poseidon2.Digest> = []
+    for i in 0..used {
+        let row: Vec<T> = []
+        for _ in 0..width { row.push(draw(mut rng)) }
+        leaves.push(merkle.quaternary.leaf(i, row)?)
+        rows.push(move row)
+    }
+    let tree = merkle.quaternary.Poseidon2Merkle4.build_padded(leaves.clone(), count)?
+    defer tree.release()
+    let indices = pick(mut rng, used)
+    let opened: Vec<u8> = []
+    let hashes: Vec<transcript.poseidon2.Digest> = []
+    for i in indices {
+        pack(mut opened, interop.vectors.encode(rows[i]))
+        hashes.push(leaves[i])
+    }
+    let (root, at) = (tree.root().encode(), words(indices))
+    let path = interop.vectors.flatten_lanes(tree.open(indices)?)
+    record(mut out, "quaternary.$name", [transcript.be4(height), root, at, opened, path])
+    record(mut out, "quaternary.encoded", [transcript.be4(height), root, at, interop.vectors.flatten_lanes(hashes), path])
+}
+
+priv fn ground<D: std.Copy, C: transcript.Coins<D> + std.Storable, S: transcript.Suite<D, C>>(
+    mut out: str, kind: str, bits: u32, base: D, show: D -> Vec<u8>,
+) needs { std.tasks.Tasks, transcript.Grinder } fails { transcript.TranscriptError } {
+    let t = transcript.Suite.session<S>(0, base, b"exchange")?
+    let nonce = transcript.grind<D, C>(mut t, bits, bits)?
+    record(mut out, kind, [transcript.be4(bits), show(base), transcript.be8(nonce), show(t.state())])
+}
+
+/// Check every record, and that no tampered copy passes.
+pub fn verify(text: str) -> Tally fails { Refusal } {
+    let tally = Tally { records: 0, tampered: 0 }
+    for line in std.text.lines(text) {
+        let parts = std.text.split(line, " ")
+        let kind = parts[0]
+        let fields: Vec<Vec<u8>> = []
+        for p in parts[1..] {
+            fields.push(if p == "-" { [] } else {
+                std.text.from_hex(p) catch { std.Malformed { .. } => fail .Malformed { record: tally.records } }
+            })
+        }
+        if !holds(kind, fields) { fail .Rejected { record: tally.records } }
+        // A verifier fixes the difficulty, so a nonce says nothing about that field.
+        let first = if kind.starts_with("grind") { 1u64 } else { 0 }
+        for at in first..fields.len() {
+            let original = fields[at].clone()
+            for copy in changed(original) {
+                fields[at] = copy.clone()
+                if holds(kind, fields) { fail .TamperedAccepted { record: tally.records, field: at } }
+                tally.tampered += 1
+            }
+            fields[at] = move original
+        }
+        tally.records += 1
+    }
+    tally
+}
+
+/// Copies with one flipped bit at up to 64 places, one without its tail and one with a longer tail.
+priv fn changed(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let step = std.num.max((bytes.len() + 63) / 64, 1)
+    for i in 0..(bytes.len() + step - 1) / step {
+        let copy = bytes.to_vec()
+        copy[i * step] = copy[i * step] ^ (1u8 << (i % 8).to_u8())
+        out.push(move copy)
+    }
+    if bytes.len() > 0 { out.push(bytes[..bytes.len().saturating_sub(32)].to_vec()) }
+    let longer = bytes.to_vec()
+    for _ in 0..32u64 { longer.push(0) }
+    out.push(move longer)
+    out
+}
+
+priv fn holds(kind: str, f: [Vec<u8>]) -> bool {
+    let checked: Option<bool> = match (kind, f.len()) {
+        ("binary", 6) => binary_holds(f, .None)
+        ("frontier", 7) => binary_holds(f, .Some(f[6]))
+        ("quaternary.base", 5) => opening_holds(f, 8, { b => field.Fp.from_be_bytes(eight(b)?) })
+        ("quaternary.cubic", 5) => opening_holds(f, 24, { b => cubic(b) })
+        ("quaternary.encoded", 5) => hashed_holds(f)
+        ("grind.keccak", 4) => ground_holds<transcript.Digest, transcript.Transcript<transcript.Keccak256>, transcript.Keccak256>(
+            f, { b => digest(b) })
+        ("grind.stage_a", 4) => ground_holds<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
+            f, { b => lanes(b) })
+        _ => .None
+    }
+    checked ?? false
+}
+
+priv fn eight(bytes: [u8]) -> Option<[u8; 8]> {
+    if bytes.len() != 8 { return .None }
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8u64 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+priv fn exact(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+priv fn word(bytes: [u8]) -> Option<u64> { .Some(std.bytes.load_u64_be(eight(bytes)?, 0)) }
+
+priv fn half(bytes: [u8]) -> Option<u32> {
+    if bytes.len() != 4 { return .None }
+    .Some(std.bytes.load_u32_be(bytes, 0))
+}
+
+priv fn digest(bytes: [u8]) -> Option<transcript.Digest> { .Some(transcript.Digest { bytes: exact(bytes)? }) }
+
+priv fn lanes(bytes: [u8]) -> Option<transcript.poseidon2.Digest> { transcript.poseidon2.Digest.decode(exact(bytes)?) }
+
+priv fn cubic(bytes: [u8]) -> Option<field.Ef> {
+    if bytes.len() != 24 { return .None }
+    let out: [u8; 24] = [0; 24]
+    for i in 0..24u64 { out[i] = bytes[i] }
+    field.Ef.from_be_bytes(out)
+}
+
+/// Decode pieces of `size` bytes. A shorter last piece is for `decode` to refuse.
+priv fn pieces<T: std.Storable>(bytes: [u8], size: u64, decode: [u8] -> Option<T>) -> Option<Vec<T>> {
+    let out: Vec<T> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        out.push(decode(bytes[at..end])?)
+        at = end
+    }
+    .Some(move out)
+}
+
+/// The payloads behind their length prefixes.
+priv fn unpack(bytes: [u8]) -> Option<Vec<[u8]>> from { bytes } {
+    let out: Vec<[u8]> = []
+    let at = 0u64
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { return .None }
+        let start = at + 4
+        let n = half(bytes[at..start])?.to_u64()
+        if bytes.len() - start < n { return .None }
+        out.push(bytes[start..start + n])
+        at = start + n
+    }
+    .Some(move out)
+}
+
+priv fn binary_holds(f: [Vec<u8>], frontier: Option<[u8]>) -> Option<bool> {
+    if f[0].len() != 1 { return .None }
+    let (id, height, root) = (f[0][0], half(f[1])?, digest(f[2])?)
+    let indices = pieces(f[3], 8, { b => word(b) })?
+    let opened = unpack(f[4])?
+    let path = pieces(f[5], 32, { b => digest(b) })?
+    let proof = merkle.MerkleMultiProof.new<transcript.Keccak256>(indices, opened, path)
+    let .Some(bytes) = frontier else { return .Some((try proof.verify(id, height, root)).is_ok()) }
+    let nodes = pieces(bytes, 32, { b => digest(b) })?
+    let pinned = try merkle.verify_frontier_root<transcript.Keccak256>(id, merkle.FRONTIER_DEPTH, nodes, root)
+    let opening = try proof.verify_to_frontier(id, height, merkle.FRONTIER_DEPTH, { i =>
+        if i < nodes.len() { Option.Some(nodes[i]) } else { Option.None }
+    })
+    .Some(pinned.is_ok() && opening.is_ok())
+}
+
+priv fn opening_holds<T: field.Element + std.Copy + std.Storable>(f: [Vec<u8>], size: u64, decode: [u8] -> Option<T>) -> Option<bool> {
+    let tree = merkle.quaternary.Tree { height: half(f[0])?, root: lanes(f[1])? }
+    let indices = pieces(f[2], 8, { b => word(b) })?
+    let rows: Vec<Vec<T>> = []
+    for p in unpack(f[3])? { rows.push(pieces(p, size, decode)?) }
+    let views: Vec<[T]> = []
+    for r in rows { views.push(r[..]) }
+    let path = pieces(f[4], 32, { b => lanes(b) })?
+    let scratch = Vec.filled(indices.len(), merkle.quaternary.Scratch.EMPTY)
+    .Some((try tree.verify(indices, views, path, mut scratch)).is_ok())
+}
+
+priv fn hashed_holds(f: [Vec<u8>]) -> Option<bool> {
+    let tree = merkle.quaternary.Tree { height: half(f[0])?, root: lanes(f[1])? }
+    let indices = pieces(f[2], 8, { b => word(b) })?
+    let leaves = pieces(f[3], 32, { b => lanes(b) })?
+    let path = pieces(f[4], 32, { b => exact(b) })?
+    let scratch = Vec.filled(indices.len(), merkle.quaternary.Scratch.EMPTY)
+    .Some((try tree.verify_encoded(indices, leaves, path, mut scratch)).is_ok())
+}
+
+priv fn ground_holds<D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable, S: transcript.Suite<D, C>>(
+    f: [Vec<u8>], decode: [u8] -> Option<D>,
+) -> Option<bool> {
+    let (bits, base, nonce, state) = (half(f[0])?, decode(f[1])?, word(f[2])?, decode(f[3])?)
+    let .Ok(t) = try transcript.Suite.session<S>(0, base, b"exchange") else { return .None }
+    let checked = try t.verify_grinding(bits, bits, nonce)
+    .Some(checked.is_ok() && t.state() == state)
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "transcript"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "prover_isa" }
+    ]
+}

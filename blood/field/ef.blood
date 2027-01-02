@@ -1,0 +1,141 @@
+namespace field
+
+/// Coefficients in ascending order modulo u^3 - u - 1.
+@derive(Copy, Eq, Hash, Default, Show) @repr(transparent)
+pub struct Ef { pub c: [Fp; 3] }
+
+/// Additive identity.
+pub const Ef.ZERO: Ef = Ef.from_base(Fp.ZERO)
+/// Multiplicative identity.
+pub const Ef.ONE: Ef = Ef.from_base(Fp.ONE)
+/// Two.
+pub const Ef.TWO: Ef = Ef.from_base(Fp.TWO)
+/// Negative one.
+pub const Ef.MINUS_ONE: Ef = Ef.from_base(Fp.MINUS_ONE)
+/// Inverse of two.
+pub const Ef.HALF: Ef = Ef.from_base(Fp.HALF)
+/// Embedded base generator.
+pub const Ef.BASE_GENERATOR: Ef = Ef.from_base(Fp.PRIMITIVE_ROOT)
+
+/// The element `a + b u + c u^2`.
+@inline(always)
+pub fn Ef.new(a: Fp, b: Fp, c: Fp) -> Ef { Ef { c: [a, b, c] } }
+
+/// Embed a constant.
+@inline(always)
+pub fn Ef.from_base(x: Fp) -> Ef { Ef { c: [x, Fp.ZERO, Fp.ZERO] } }
+
+/// Embed an integer.
+@inline(always)
+pub fn Ef.from_u64(x: u64) -> Ef { Ef.from_base(Fp.from_u64(x)) }
+
+@inline(always)
+pub fn Ef.add(a: Ef, b: Ef) -> Ef {
+    Ef { c: [a.c[0].add(b.c[0]), a.c[1].add(b.c[1]), a.c[2].add(b.c[2])] }
+}
+
+@inline(always)
+pub fn Ef.sub(a: Ef, b: Ef) -> Ef {
+    Ef { c: [a.c[0].sub(b.c[0]), a.c[1].sub(b.c[1]), a.c[2].sub(b.c[2])] }
+}
+
+/// A sum of at most five double-width products: `top * 2^128 + hi * 2^64 + lo`.
+@derive(Copy)
+struct Sum { lo: u64, hi: u64, top: u64 }
+
+@inline(always)
+priv fn Sum.of(x: Fp, y: Fp) -> Sum {
+    let p = x.raw.mul_wide(y.raw)
+    Sum { lo: p.lo, hi: p.hi, top: 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Sum.add(a: Sum, b: Sum) -> Sum {
+    let (lo, carry) = std.u64.carrying_add(a.lo, b.lo, false)
+    let (hi, high_carry) = std.u64.carrying_add(a.hi, b.hi, carry)
+    let (top, _) = std.u64.carrying_add(a.top, b.top, high_carry)
+    Sum { lo, hi, top }
+}
+
+/// 2^128 = -2^32, and `top` is below five.
+@inline(always)
+priv fn Sum.reduce(a: Sum) -> Fp {
+    Fp.from_wide(std.u64.Wide { hi: a.hi, lo: a.lo }).sub(Fp { raw: a.top << 32 })
+}
+
+/// Reduction modulo u^3 = u + 1 happens on the unreduced products, so a cubic product needs only
+/// three canonical reductions.
+@inline(always)
+pub fn Ef.mul(x: Ef, y: Ef) -> Ef {
+    let (a, b, c) = (x.c[0], x.c[1], x.c[2])
+    let (d, e, f) = (y.c[0], y.c[1], y.c[2])
+    let cubic = Sum.of(b, f).add(Sum.of(c, e))
+    let quartic = Sum.of(c, f)
+    Ef.new(
+        Sum.of(a, d).add(cubic).reduce(),
+        Sum.of(a, e).add(Sum.of(b, d)).add(cubic).add(quartic).reduce(),
+        Sum.of(a, f).add(Sum.of(b, e)).add(Sum.of(c, d)).add(quartic).reduce(),
+    )
+}
+
+@inline(always)
+pub fn Ef.neg(x: Ef) -> Ef { Ef.ZERO.sub(x) }
+
+/// The sum with a base element.
+@inline(always)
+pub fn Ef.add_base(x: Ef, k: Fp) -> Ef { Ef { c: [x.c[0].add(k), x.c[1], x.c[2]] } }
+
+/// The difference with a base element.
+@inline(always)
+pub fn Ef.sub_base(x: Ef, k: Fp) -> Ef { Ef { c: [x.c[0].sub(k), x.c[1], x.c[2]] } }
+
+/// The product with a base element.
+@inline(always)
+pub fn Ef.scale(x: Ef, k: Fp) -> Ef { Ef { c: [x.c[0].mul(k), x.c[1].mul(k), x.c[2].mul(k)] } }
+
+/// Double this element.
+@inline(always)
+pub fn Ef.double(x: Ef) -> Ef { x.add(x) }
+
+/// Square this element.
+@inline(always)
+pub fn Ef.square(x: Ef) -> Ef { x.mul(x) }
+
+/// Raise to a public exponent.
+pub fn Ef.pow(x: Ef, n: u64) -> Ef { power(x, n) }
+
+/// Invert via the adjugate of multiplication and one base inversion.
+pub fn Ef.inv(v: Ef) -> Option<Ef> {
+    let (a, b, c) = (v.c[0], v.c[1], v.c[2])
+    let d = a.add(c)
+    let x = d.square().sub(b.mul(b.add(c)))
+    let y = c.mul(b.add(c)).sub(b.mul(d))
+    let z = b.square().sub(c.mul(d))
+    let norm = a.mul(x).add(c.mul(y)).add(b.mul(z))
+    .Some(Ef.new(x, y, z).scale(norm.inv()?))
+}
+
+/// Encode c0, c1, c2 in order.
+pub fn Ef.to_be_bytes(x: Ef) -> [u8; 24] {
+    let out: [u8; 24] = [0; 24]
+    for i in 0..3u64 {
+        let word = x.c[i].to_be_bytes()
+        for j in 0..8u64 { out[8 * i + j] = word[j] }
+    }
+    out
+}
+
+/// Reject any noncanonical coefficient.
+pub fn Ef.from_be_bytes(bytes: [u8; 24]) -> Option<Ef> { canonical_triple(bytes) }
+
+/// Rejection sample from the first 24 digest bytes.
+pub fn Ef.from_transcript_sample(bytes: [u8; 32]) -> Option<Ef> { canonical_triple(bytes) }
+
+priv fn canonical_triple(bytes: [u8]) -> Option<Ef> {
+    let (a, b, c) = (be_word(bytes, 0), be_word(bytes, 8), be_word(bytes, 16))
+    if a < MODULUS && b < MODULUS && c < MODULUS {
+        .Some(Ef.new(Fp { raw: a }, Fp { raw: b }, Fp { raw: c }))
+    } else {
+        .None
+    }
+}

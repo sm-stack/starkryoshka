@@ -1,0 +1,273 @@
+/// Ordered Merkle authentication for setup and proof commitments.
+///
+/// The verifier uses one caller-owned [[ScratchNode]] per unique opening and does not allocate.
+namespace merkle
+
+/// Absolute depth of the pinned setup frontier, counting from the root.
+pub const FRONTIER_DEPTH: u32 = 9
+/// Number of subtree digests in the pinned frontier.
+pub const FRONTIER_NODES: u64 = 1u64 << FRONTIER_DEPTH.to_u64()
+/// Size of the raw frontier payload, excluding any contract prefix.
+pub const FRONTIER_PAYLOAD_BYTES: u64 = FRONTIER_NODES * 32
+const MAX_HEIGHT: u32 = 32
+
+/// Malformed tree, opening or authentication path. Blood traps when memory runs out, so the Rust
+/// `AllocationFailed` has no counterpart.
+@derive(Copy, Eq)
+pub enum MerkleError {
+    /// Height exceeds 32 or the leaf count is not a positive power of two.
+    InvalidTreeSize
+    /// Frontier depth or digest count is inconsistent with the tree.
+    InvalidFrontier
+    /// At least one leaf must be opened.
+    EmptyOpening
+    /// Each unique index needs exactly one payload.
+    PayloadCount
+    /// The indices are unsorted or contain a duplicate.
+    InvalidOrder
+    /// A leaf index exceeds the tree or protocol limit.
+    IndexOutOfBounds
+    /// A payload does not fit the hash frame.
+    FrameOverflow
+    /// Scratch capacity is smaller than the opening count.
+    InsufficientScratch
+    /// The next required sibling is missing.
+    MissingSibling
+    /// The stream contains unused digests.
+    TrailingSibling
+    /// A pinned digest is missing or differs from the computed digest.
+    DigestMismatch
+    /// A prover scratch file could not be written or read.
+    ScratchIo
+}
+
+impl std.Show for MerkleError {
+    fn show(e: MerkleError, mut s: str) {
+        s.push(match e {
+            .InvalidTreeSize => "invalid Merkle tree size"
+            .InvalidFrontier => "invalid frontier depth or node count"
+            .EmptyOpening => "no leaves opened"
+            .PayloadCount => "leaf and payload counts differ"
+            .InvalidOrder => "leaf indices must be strictly increasing"
+            .IndexOutOfBounds => "leaf index outside the tree"
+            .FrameOverflow => "oversized Merkle hash frame"
+            .InsufficientScratch => "too few scratch slots"
+            .MissingSibling => "missing sibling digest"
+            .TrailingSibling => "unused sibling digest"
+            .ScratchIo => "Merkle scratch file I/O failed"
+            .DigestMismatch => "missing or mismatched commitment"
+        })
+    }
+}
+
+/// Hash one ordered leaf with its full eight-byte big-endian index.
+///
+/// Fails for indices at or above 2^32 and oversized frames.
+pub fn hash_leaf<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, leaf_index: u64, payload: [u8],
+) -> transcript.Digest fails { MerkleError } {
+    if leaf_index >= 1u64 << MAX_HEIGHT { fail .IndexOutOfBounds }
+    transcript.Hasher.hash<H>(.Leaf, [[tree_id], transcript.be8(leaf_index), payload]) catch { _ => fail .FrameOverflow }
+}
+
+/// Hash a vector of canonical base or extension elements as one byte payload.
+///
+/// Fails for oversized indices and frames.
+pub fn hash_field_leaf<H: transcript.Hasher + std.Storable, T: field.Element>(
+    tree_id: u8, index: u64, values: [T],
+) -> transcript.Digest fails { MerkleError } {
+    if index >= 1u64 << MAX_HEIGHT { fail .IndexOutOfBounds }
+    transcript.Hasher.hash_fields<H, T>(.Leaf, [[tree_id], transcript.be8(index)], values) catch { _ => fail .FrameOverflow }
+}
+
+/// Hash four field leaves simultaneously.
+///
+/// Fails for oversized indices and frames.
+pub fn hash_field_leaf_x4<H: transcript.Hasher + std.Storable, T: field.Element>(
+    tree_id: u8, indices: [u64; 4], values: [[T]; 4],
+) -> [transcript.Digest; 4] fails { MerkleError } {
+    for index in indices {
+        if index >= 1u64 << MAX_HEIGHT { fail .IndexOutOfBounds }
+    }
+    transcript.Hasher.hash_field_leaves_x4<H, T>(tree_id, indices, values) catch { _ => fail .FrameOverflow }
+}
+
+/// Hash an ordered pair at the absolute depth of the parent (root = 0).
+pub fn hash_node<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, parent_depth: u32, left: transcript.Digest, right: transcript.Digest,
+) -> transcript.Digest {
+    transcript.Hasher.hash_node<H>(tree_id, parent_depth, left, right)
+}
+
+/// Hash four ordered pairs, one after the other in `children`, at the same absolute parent depth.
+pub fn hash_node_x4<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, parent_depth: u32, children: [transcript.Digest],
+) -> [transcript.Digest; 4] requires children.len() == 8 {
+    transcript.Hasher.hash_nodes_x4<H>(tree_id, parent_depth, children)
+}
+
+/// Check that an opening is nonempty, strictly increasing and inside a tree of `2^height` leaves.
+pub fn validate_indices(height: u32, indices: [u64]) fails { MerkleError } {
+    if height > MAX_HEIGHT { fail .InvalidTreeSize }
+    let n = indices.len()
+    if n == 0 { fail .EmptyOpening }
+    for i in 1..n {
+        if indices[i - 1] >= indices[i] { fail .InvalidOrder }
+    }
+    if indices[n - 1] >= 1u64 << height { fail .IndexOutOfBounds }
+}
+
+/// One live node in the in-place verification queue.
+@derive(Copy)
+pub struct ScratchNode {
+    priv index: u64
+    priv digest: transcript.Digest
+}
+
+/// An unused slot.
+pub const ScratchNode.EMPTY: ScratchNode = ScratchNode { index: 0, digest: transcript.Digest.ZERO }
+
+/// Borrowed opening data. Indices come from sorted, deduplicated query draws.
+@derive(Copy)
+pub struct MerkleMultiProof<H> {
+    priv indices: [u64]
+    priv payloads: [[u8]]
+    priv siblings: [transcript.Digest]
+}
+
+/// Borrow an opening. Verification checks lengths, indices and sibling order.
+pub fn MerkleMultiProof.new<H: transcript.Hasher>(
+    indices: [u64], payloads: [[u8]], siblings: [transcript.Digest],
+) -> MerkleMultiProof<H> from { indices, payloads, siblings } {
+    MerkleMultiProof { indices, payloads, siblings }
+}
+
+/// Allocate scratch and check a complete proof. See [[MerkleVerifier.verify]].
+pub fn MerkleMultiProof.verify<H: transcript.Hasher + std.Storable>(
+    p: MerkleMultiProof<H>, tree_id: u8, height: u32, root: transcript.Digest,
+) fails { MerkleError } {
+    let scratch = Vec.filled(p.indices.len(), ScratchNode.EMPTY)
+    MerkleVerifier.new<H>(tree_id, height).verify(root, p, mut scratch)?
+}
+
+/// Allocate scratch and check a proof against trusted frontier digests. See
+/// [[MerkleVerifier.verify_to_frontier]].
+pub fn MerkleMultiProof.verify_to_frontier<H: transcript.Hasher + std.Storable>(
+    p: MerkleMultiProof<H>, tree_id: u8, height: u32, depth: u32, node_at: u64 -> Option<transcript.Digest>,
+) fails { MerkleError } {
+    let scratch = Vec.filled(p.indices.len(), ScratchNode.EMPTY)
+    MerkleVerifier.new<H>(tree_id, height).verify_to_frontier(depth, node_at, p, mut scratch)?
+}
+
+/// Public tree parameters for verifying openings with a fixed hash suite.
+@derive(Copy)
+pub struct MerkleVerifier<H> {
+    priv tree_id: u8
+    priv height: u32
+}
+
+/// Select the tree identifier and height from the protocol parameters.
+pub fn MerkleVerifier.new<H: transcript.Hasher>(tree_id: u8, height: u32) -> MerkleVerifier<H> {
+    MerkleVerifier { tree_id, height }
+}
+
+/// Authenticate the complete opening against a pinned root.
+///
+/// Fails for malformed paths, insufficient scratch or a root mismatch.
+pub fn MerkleVerifier.verify<H: transcript.Hasher + std.Storable>(
+    v: MerkleVerifier<H>, root: transcript.Digest, proof: MerkleMultiProof<H>, mut scratch: [ScratchNode],
+) fails { MerkleError } {
+    v.verify_to_frontier(0, { _ => .Some(root) }, proof, mut scratch)?
+}
+
+/// Authenticate against trusted nodes at the given absolute depth. The callback receives ascending
+/// positions and must return the pinned digest.
+///
+/// Fails for malformed paths, insufficient scratch, absent nodes or mismatches.
+pub fn MerkleVerifier.verify_to_frontier<H: transcript.Hasher + std.Storable>(
+    v: MerkleVerifier<H>, depth: u32, node_at: u64 -> Option<transcript.Digest>,
+    proof: MerkleMultiProof<H>, mut scratch: [ScratchNode],
+) fails { MerkleError } {
+    if depth > v.height { fail .InvalidFrontier }
+    validate_indices(v.height, proof.indices)?
+    let count = proof.indices.len()
+    if count != proof.payloads.len() { fail .PayloadCount }
+    if scratch.len() < count { fail .InsufficientScratch }
+    for i in 0..count {
+        let index = proof.indices[i]
+        scratch[i] = ScratchNode { index, digest: hash_leaf<H>(v.tree_id, index, proof.payloads[i])? }
+    }
+
+    let used = 0u64
+    for level in depth..v.height {
+        let parent_depth = v.height - 1 - (level - depth)
+        // Each parent consumes one or two children, so writes never overwrite unread children.
+        // Only the active prefix is valid.
+        let (read, written) = (0u64, 0u64)
+        while read < count {
+            let child = scratch[read]
+            read += 1
+            let parent = if read < count && scratch[read].index == child.index ^ 1 {
+                read += 1
+                hash_node<H>(v.tree_id, parent_depth, child.digest, scratch[read - 1].digest)
+            } else {
+                if used == proof.siblings.len() { fail .MissingSibling }
+                let other = proof.siblings[used]
+                used += 1
+                if child.index & 1 == 0 {
+                    hash_node<H>(v.tree_id, parent_depth, child.digest, other)
+                } else {
+                    hash_node<H>(v.tree_id, parent_depth, other, child.digest)
+                }
+            }
+            scratch[written] = ScratchNode { index: child.index >> 1, digest: parent }
+            written += 1
+        }
+        count = written
+    }
+    if used != proof.siblings.len() { fail .TrailingSibling }
+    for node in scratch[0..count] {
+        if node_at(node.index) != .Some(node.digest) { fail .DigestMismatch }
+    }
+}
+
+/// Verify a canonical sibling stream using one scratch slot per opening.
+///
+/// Fails for malformed inputs, insufficient scratch or a root mismatch.
+pub fn verify_multi_proof<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, tree_height: u32, expected_root: transcript.Digest, indices: [u64],
+    leaf_payloads: [[u8]], siblings: [transcript.Digest], mut scratch: [ScratchNode],
+) fails { MerkleError } {
+    let proof = MerkleMultiProof.new<H>(indices, leaf_payloads, siblings)
+    MerkleVerifier.new<H>(tree_id, tree_height).verify(expected_root, proof, mut scratch)?
+}
+
+/// Verify paths ending at pinned frontier nodes. Missing positions fail closed.
+///
+/// Fails for invalid dimensions, malformed paths, insufficient scratch or mismatches.
+pub fn verify_multi_proof_to_frontier<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, tree_height: u32, frontier_depth: u32, frontier_node_at: u64 -> Option<transcript.Digest>,
+    indices: [u64], leaf_payloads: [[u8]], siblings: [transcript.Digest], mut scratch: [ScratchNode],
+) fails { MerkleError } {
+    let proof = MerkleMultiProof.new<H>(indices, leaf_payloads, siblings)
+    MerkleVerifier.new<H>(tree_id, tree_height).verify_to_frontier(frontier_depth, frontier_node_at, proof, mut scratch)?
+}
+
+/// Reconstruct the pinned root from an entire left-to-right frontier.
+///
+/// Fails for a wrong node count, depth above 32 or a root mismatch.
+pub fn verify_frontier_root<H: transcript.Hasher + std.Storable>(
+    tree_id: u8, frontier_depth: u32, frontier_nodes: [transcript.Digest], expected_root: transcript.Digest,
+) fails { MerkleError } {
+    if frontier_depth > MAX_HEIGHT || frontier_nodes.len() != 1u64 << frontier_depth { fail .InvalidFrontier }
+    if subtree<H>(tree_id, 0, frontier_nodes) != expected_root { fail .DigestMismatch }
+}
+
+/// The root of a power-of-two number of nodes. At most 32 splits on the stack.
+priv fn subtree<H: transcript.Hasher + std.Storable>(tree_id: u8, depth: u32, nodes: [transcript.Digest]) -> transcript.Digest {
+    if nodes.len() == 1 { return nodes[0] }
+    let half = nodes.len() / 2
+    let left = subtree<H>(tree_id, depth + 1, nodes[..half])
+    let right = subtree<H>(tree_id, depth + 1, nodes[half..])
+    hash_node<H>(tree_id, depth, left, right)
+}

@@ -1,0 +1,311 @@
+/// Radix-2 transforms, in natural order at both boundaries unless the name says otherwise.
+namespace field
+
+priv fn log_size(len: u64) -> u32 fails { FieldError } {
+    if len.popcount() != 1 || len.trailing_zeros() > TWO_ADICITY.to_u64() { fail .InvalidDomainSize }
+    len.trailing_zeros().to_u32()
+}
+
+/// Reverse the low `bits` bits of an index below `2^bits`.
+@inline(always)
+pub fn reverse_index(i: u64, bits: u32) -> u64 {
+    if bits == 0 { 0 } else { i.reverse_bits() >> (64 - bits.to_u64()) }
+}
+
+/// Gentleman-Sande decimation in frequency. Each stage squares the root to halve its order. The
+/// final permutation restores increasing exponents.
+priv fn transform<T: Element + std.Copy + std.Storable>(mut values: [T], log_n: u32, first_root: Fp) {
+    let n = values.len()
+    let root = first_root
+    let width = n
+    while width > 1 {
+        let at: u64 = 0
+        while at < n {
+            dif_block(mut values[at..at + width], root)
+            at += width
+        }
+        width /= 2
+        root = root.square()
+    }
+    for i in 0..n {
+        let j = reverse_index(i, log_n)
+        if i < j { values.swap(i, j) }
+    }
+}
+
+/// One block of a stage. The first twiddle is always one, including the entire last stage.
+priv fn dif_block<T: Element + std.Copy + std.Storable>(mut block: [T], root: Fp) {
+    let half = block.len() / 2
+    let (a, b) = (block[0], block[half])
+    block[0] = a.add(b)
+    block[half] = a.sub(b)
+    let twiddle = root
+    for i in 1..half {
+        let (x, y) = (block[i], block[half + i])
+        block[i] = x.add(y)
+        block[half + i] = x.sub(y).scale(twiddle)
+        twiddle = twiddle.mul(root)
+    }
+}
+
+/// Multiply element `i` by `first * base^i`.
+priv fn scale_powers<T: Element + std.Copy + std.Storable>(mut values: [T], first: Fp, base: Fp) {
+    let power = first
+    for v in mut values {
+        v = v.scale(power)
+        power = power.mul(base)
+    }
+}
+
+/// As [[scale_powers]], for an extension base.
+priv fn scale_ext_powers(mut values: [Ef], first: Ef, base: Ef) {
+    let power = first
+    for v in mut values {
+        v = v.mul(power)
+        power = power.mul(base)
+    }
+}
+
+priv fn inverse_size(log_n: u32) -> Fp { Fp.HALF.pow(log_n.to_u64()) }
+
+/// Evaluate low-degree-first coefficients at consecutive powers of the canonical root of unity,
+/// starting at one. Fails with `InvalidDomainSize` for an empty or non-power-of-two slice.
+pub fn ntt_in_place<T: Element + std.Copy + std.Storable>(mut values: [T]) fails { FieldError } {
+    let log_n = log_size(values.len())?
+    transform(mut values, log_n, Fp.two_adic_root_of_unity(log_n)?)
+}
+
+/// Interpolate subgroup evaluations into low-degree-first coefficients. Fails with
+/// `InvalidDomainSize` for an empty or non-power-of-two slice.
+pub fn intt_in_place<T: Element + std.Copy + std.Storable>(mut values: [T]) fails { FieldError } {
+    let log_n = log_size(values.len())?
+    let inverse = inverse_size(log_n)
+    transform(mut values, log_n, Fp.inv_two_adic_root_of_unity(log_n)?)
+    for v in mut values { v = v.scale(inverse) }
+}
+
+/// Evaluate the polynomial at `shift * root^i` in increasing index order. Fails with
+/// `InvalidDomainSize` for invalid lengths or `ZeroCosetShift` for a zero shift.
+pub fn coset_ntt_in_place<T: Element + std.Copy + std.Storable>(mut values: [T], shift: Fp) fails { FieldError } {
+    let log_n = log_size(values.len())?
+    if shift == Fp.ZERO { fail .ZeroCosetShift }
+    let root = Fp.two_adic_root_of_unity(log_n)?
+    scale_powers(mut values, Fp.ONE, shift)
+    transform(mut values, log_n, root)
+}
+
+/// As [[coset_ntt_in_place]], for an extension shift.
+pub fn coset_ntt_ext_in_place(mut values: [Ef], shift: Ef) fails { FieldError } {
+    let log_n = log_size(values.len())?
+    if shift == Ef.ZERO { fail .ZeroCosetShift }
+    let root = Fp.two_adic_root_of_unity(log_n)?
+    scale_ext_powers(mut values, Ef.ONE, shift)
+    transform(mut values, log_n, root)
+}
+
+/// Interpolate coset evaluations into low-degree-first coefficients. Fails with
+/// `InvalidDomainSize` for invalid lengths or `ZeroCosetShift` for a zero shift.
+pub fn coset_intt_in_place<T: Element + std.Copy + std.Storable>(mut values: [T], shift: Fp) fails { FieldError } {
+    let log_n = log_size(values.len())?
+    let .Some(inverse) = shift.inv() else { fail .ZeroCosetShift }
+    transform(mut values, log_n, Fp.inv_two_adic_root_of_unity(log_n)?)
+    // Normalize and undo the shift in a single pass.
+    scale_powers(mut values, inverse_size(log_n), inverse)
+}
+
+/// As [[coset_intt_in_place]], for an extension shift.
+pub fn coset_intt_ext_in_place(mut values: [Ef], shift: Ef) fails { FieldError } {
+    let log_n = log_size(values.len())?
+    let .Some(inverse) = shift.inv() else { fail .ZeroCosetShift }
+    transform(mut values, log_n, Fp.inv_two_adic_root_of_unity(log_n)?)
+    scale_ext_powers(mut values, Ef.from_base(inverse_size(log_n)), inverse)
+}
+
+/// The output size of a low-degree extension.
+priv fn extended_size(len: u64, log_blowup: u32) -> u64 fails { FieldError } {
+    let log = log_size(len)?.to_u64() + log_blowup.to_u64()
+    if log > TWO_ADICITY.to_u64() { fail .InvalidDomainSize }
+    1u64 << log
+}
+
+/// The coefficients of a polynomial given on H, zero-extended to `size` values.
+priv fn extended_coefficients<T: Element + std.Copy + std.Storable>(values: [T], size: u64) -> Vec<T> fails { FieldError } {
+    let output = Vec.filled(size, Element.zero<T>())
+    let _ = std.slice.copy_from(mut output[0..values.len()], values)
+    intt_in_place(mut output[0..values.len()])?
+    output
+}
+
+/// Interpolate evaluations on H and evaluate on a shifted domain enlarged by a factor of
+/// 2^`log_blowup`. The input is left unchanged. Fails with `InvalidDomainSize` for invalid or
+/// overflowing sizes or `ZeroCosetShift` for a zero shift.
+pub fn coset_lde<T: Element + std.Copy + std.Storable>(values: [T], log_blowup: u32, shift: Fp) -> Vec<T> fails { FieldError } {
+    let size = extended_size(values.len(), log_blowup)?
+    if shift == Fp.ZERO { fail .ZeroCosetShift }
+    let output = extended_coefficients(values, size)?
+    coset_ntt_in_place(mut output, shift)?
+    output
+}
+
+/// As [[coset_lde]], for an extension shift.
+pub fn coset_lde_ext(values: [Ef], log_blowup: u32, shift: Ef) -> Vec<Ef> fails { FieldError } {
+    let size = extended_size(values.len(), log_blowup)?
+    if shift == Ef.ZERO { fail .ZeroCosetShift }
+    let output = extended_coefficients(values, size)?
+    coset_ntt_ext_in_place(mut output, shift)?
+    output
+}
+
+/// Values per tile that fit the first-level data cache.
+const L1_BLOCK: u64 = 4096
+
+/// Precomputed twiddle tables for repeated forward DIF transforms of one size.
+pub struct DifPlan {
+    priv log_n: u32
+    /// Stage `half` (for half = n/2, n/4, ..., 1) occupies `twiddles[half..2 * half]`.
+    priv twiddles: Vec<Fp>
+}
+
+/// Precompute forward two-adic twiddles for length `2^log_n`. Fails with `InvalidDomainSize`
+/// above the two-adicity.
+pub fn DifPlan.new(log_n: u32) -> DifPlan fails { FieldError } {
+    if log_n > TWO_ADICITY { fail .InvalidDomainSize }
+    let n: u64 = 1 << log_n.to_u64()
+    let twiddles = Vec.filled(n, Fp.ONE)
+    if n >= 2 {
+        let root = Fp.two_adic_root_of_unity(log_n)?
+        let top = n / 2
+        let acc = Fp.ONE
+        for i in top..n {
+            twiddles[i] = acc
+            acc = acc.mul(root)
+        }
+        let half = top / 2
+        while half >= 1 {
+            for j in 0..half { twiddles[half + j] = twiddles[2 * half + 2 * j] }
+            half /= 2
+        }
+    }
+    DifPlan { log_n, twiddles }
+}
+
+/// One stage over all blocks of `width >= 8` values.
+priv fn butterfly_stage<T: Element + std.Copy + std.Storable>(mut values: [T], twiddles: [Fp], width: u64) {
+    let half = width / 2
+    let n = values.len()
+    let at: u64 = 0
+    while at < n {
+        butterfly_block(mut values[at..at + width], twiddles[half..width])
+        at += width
+    }
+}
+
+priv fn butterfly_block<T: Element + std.Copy + std.Storable>(mut block: [T], tw: [Fp]) {
+    let half = tw.len()
+    let j: u64 = 0
+    while j < half {
+        block.dif4(j, half + j, quad(tw, j))
+        j += 4
+    }
+}
+
+/// Fuse the width-four and width-two stages. Only the odd difference needs a twiddle, for both
+/// base and cubic values.
+@inline(always)
+priv fn last_stages<T: Element + std.Copy + std.Storable>(mut v: [T], root: Fp) {
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    let (even, odd) = (a.sub(c), b.sub(d).scale(root))
+    let (x, y) = (a.add(c), b.add(d))
+    v[0] = x.add(y)
+    v[1] = x.sub(y)
+    v[2] = even.add(odd)
+    v[3] = even.sub(odd)
+}
+
+/// Forward DIF transform leaving outputs in bit-reversed order. Fails with `InvalidDomainSize`
+/// if `values.len() != 2^log_n`.
+pub fn DifPlan.transform_bit_reversed<T: Element + std.Copy + std.Storable>(p: DifPlan, mut values: [T]) fails { FieldError } {
+    let n = p.twiddles.len()
+    if values.len() != n { fail .InvalidDomainSize }
+    if n == 1 { return }
+    if n == 2 {
+        let (a, b) = (values[0], values[1])
+        values[0] = a.add(b)
+        values[1] = a.sub(b)
+        return
+    }
+    let twiddles: [Fp] = p.twiddles
+    let l2_block: u64 = if Element.degree<T>() == 1 { 1 << 16 } else { 1 << 14 }
+    let width = n
+    while width > l2_block {
+        butterfly_stage(mut values, twiddles, width)
+        width /= 2
+    }
+    let at: u64 = 0
+    while at < n {
+        tile(mut values[at..at + width], twiddles)
+        at += width
+    }
+}
+
+/// Finish one block that fits the second-level cache.
+priv fn tile<T: Element + std.Copy + std.Storable>(mut values: [T], twiddles: [Fp]) {
+    let n = values.len()
+    let size = n
+    while size > L1_BLOCK {
+        butterfly_stage(mut values, twiddles, size)
+        size /= 2
+    }
+    let root = twiddles[3]
+    let at: u64 = 0
+    while at < n {
+        let w = size
+        while w > 4 {
+            butterfly_stage(mut values[at..at + size], twiddles, w)
+            w /= 2
+        }
+        let q = at
+        while q < at + size {
+            last_stages(mut values[q..q + 4], root)
+            q += 4
+        }
+        at += size
+    }
+}
+
+/// Successive powers of `shift` for eight interleaved streams, and the common step.
+priv fn eight_powers(shift: Fp) -> ([Fp; 8], Fp) {
+    let powers = [Fp.ONE; 8]
+    for k in 1..8u64 { powers[k] = powers[k - 1].mul(shift) }
+    (powers, powers[7].mul(shift))
+}
+
+/// Scale by powers of `shift`, then apply the forward DIF transform without the final
+/// bit-reversal permutation. Fails with `InvalidDomainSize` if `values.len() != 2^log_n`.
+pub fn DifPlan.coset_transform_bit_reversed<T: Element + std.Copy + std.Storable>(p: DifPlan, mut values: [T], shift: Fp) fails { FieldError } {
+    if values.len() != p.twiddles.len() { fail .InvalidDomainSize }
+    let (powers, step) = eight_powers(shift)
+    for i in 0..values.len() {
+        values[i] = values[i].scale(powers[i % 8])
+        powers[i % 8] = powers[i % 8].mul(step)
+    }
+    p.transform_bit_reversed(mut values)?
+}
+
+/// Copy `src` into `dst` scaled by powers of `shift`, then apply the forward DIF transform
+/// without the final bit-reversal permutation. Fails with `InvalidDomainSize` for mismatched
+/// lengths.
+pub fn DifPlan.coset_scale_and_transform_bit_reversed<T: Element + std.Copy + std.Storable>(p: DifPlan, src: [T], mut dst: [T], shift: Fp) fails { FieldError } {
+    let n = p.twiddles.len()
+    if src.len() != n || dst.len() != n { fail .InvalidDomainSize }
+    if shift == Fp.ONE {
+        let _ = dst.copy_from(src)
+    } else {
+        let (powers, step) = eight_powers(shift)
+        for i in 0..n {
+            dst[i] = src[i].scale(powers[i % 8])
+            powers[i % 8] = powers[i % 8].mul(step)
+        }
+    }
+    p.transform_bit_reversed(mut dst)?
+}

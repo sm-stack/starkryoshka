@@ -1,0 +1,165 @@
+/// Micro-benchmarks. `rust/src/bench.rs` runs the same work under the same names.
+namespace interop.bench
+
+/// Print the best of several timings in nanoseconds per operation.
+priv fn report(name: str, best: u64, ops: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let scaled = best * 1000 / ops
+    let frac = "${scaled % 1000}"
+    while frac.len() < 3 { frac = "0$frac" }
+    std.sys.Stdio.write_out("$name ${scaled / 1000}.$frac\n")?
+}
+
+/// Best of `runs` timings. `setup` is not timed. The argument after `bench`, if any, selects the
+/// benchmarks with that text in their name.
+priv fn time<S: std.Storable>(
+    name: str, runs: u64, ops: u64, setup: () -> S, work: (mut S) -> () fails E,
+) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, E } {
+    if std.sys.Env.arg(1) is .Some(part) && !name.contains(part) { return }
+    let best = std.u64.MAX
+    for _ in 0..runs {
+        let state = setup()
+        let start = std.perf.now_ns()
+        work(mut state)?
+        best = std.num.min(best, std.perf.now_ns() - start)
+        let _ = (best).black_box()
+    }
+    report(name, best, ops)?
+}
+
+priv fn base(n: u64) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(n)
+    for i in 0..n { out.push(field.Fp.from_u64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))) }
+    out
+}
+
+priv fn cubic(n: u64) -> Vec<field.Ef> {
+    let b = base(3 * n)
+    let out = Vec.with_capacity<field.Ef>(n)
+    for i in 0..n { out.push(field.Ef.new(b[3 * i], b[3 * i + 1], b[3 * i + 2])) }
+    out
+}
+
+priv fn field_benches() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, field.FieldError } {
+    let x = field.Fp.from_u64((42u64).black_box())
+    time("fp_mul_chain", 5, 20_000_000, { => x }, { mut a =>
+        for _ in 0..20_000_000u64 { a = a.mul(x) }
+        let _ = a.to_u64().black_box()
+    })?
+    let y = field.Ef.new(field.Fp.from_u64((1u64).black_box()), field.Fp.TWO, field.Fp.MINUS_ONE)
+    time("ef_mul_chain", 5, 10_000_000, { => y }, { mut a =>
+        for _ in 0..10_000_000u64 { a = a.mul(y) }
+        let _ = a.c[0].to_u64().black_box()
+    })?
+    time("fp_batch_inv_64k", 5, 1 << 16, { => (base(1 << 16), Vec.filled(1 << 16, field.Fp.ZERO)) }, { mut s =>
+        s.0[0] = field.Fp.ONE
+        field.batch_inv_in_place(mut s.0, mut s.1)?
+    })?
+    time("ntt_fp_2e20", 5, 20 << 19, { => base(1 << 20) }, { mut v =>
+        field.ntt_in_place(mut v)?
+    })?
+    let p20 = field.DifPlan.new(20)?
+    time("dif_plan_fp_2e20", 7, 20 << 19, { => base(1 << 20) }, { mut v =>
+        p20.transform_bit_reversed(mut v)?
+    })?
+    let p18 = field.DifPlan.new(18)?
+    time("dif_plan_ef_2e18", 7, 18 << 17, { => cubic(1 << 18) }, { mut v =>
+        p18.transform_bit_reversed(mut v)?
+    })?
+    time("fold_ef_2e20", 7, 1 << 19, { => cubic(1 << 20) }, { mut v => field.fold_in_place(mut v, y) })?
+}
+
+/// Words of the multiplicative generator sequence.
+priv fn words(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n { out.push(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) }
+    out
+}
+
+priv fn isa_benches() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let twist = (0x1234_5678_9abc_def1u64).black_box()
+    time("butterfly_pmull_64k", 9, 1 << 15, { => (words(1 << 15), words(1 << 15)) }, { mut s =>
+        let _ = prover_isa.butterfly_pmull(mut s.0, mut s.1, twist).black_box()
+    })?
+    time("cubic_wide_chain", 5, 5_000_000, { => [twist, 3u64, 5u64] }, { mut a =>
+        for _ in 0..5_000_000u64 { a = prover_isa.Wide.product(a, [7, twist, 11]).reduce() }
+        let _ = (a[0]).black_box()
+    })?
+}
+
+priv fn hash_benches() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, transcript.TranscriptError } {
+    time("poseidon2_x1", 5, 200_000, { => [field.Fp.from_u64((3u64).black_box()); 16] }, { mut s =>
+        for _ in 0..200_000u64 { transcript.poseidon2.Poseidon2.permute(mut s) }
+        let _ = s[0].to_u64().black_box()
+    })?
+    time("poseidon2_x4", 5, 400_000, { => [[field.Fp.from_u64((3u64).black_box()); 4]; 16] }, { mut s =>
+        for _ in 0..100_000u64 { transcript.poseidon2.Poseidon2.permute_x4(mut s) }
+        let _ = s[0][0].to_u64().black_box()
+    })?
+    time("poseidon2_x8", 5, 800_000, { => [[field.Fp.from_u64((3u64).black_box()); 8]; 16] }, { mut s =>
+        for _ in 0..100_000u64 {
+            let out = transcript.poseidon2.Poseidon2.permute_x8(s, 0)
+            for i in 0..4u64 { s[i] = out[i] }
+        }
+        let _ = s[0][0].to_u64().black_box()
+    })?
+    let message = Vec.filled(1 << 20, 7u8)
+    time("keccak256_1mib_per_byte", 5, 1 << 20, { => 0u8 }, { mut x =>
+        let h = transcript.Hasher.fresh<transcript.Keccak256>()
+        h.update(message)
+        x = h.finalize().bytes[0].black_box()
+    })?
+    time("keccak_nodes_x4", 5, 400_000, { => [transcript.Digest { bytes: [(5u8).black_box(); 32] }; 8] }, { mut s =>
+        for _ in 0..100_000u64 {
+            let out = transcript.Hasher.hash_nodes_x4<transcript.Keccak256>(1, 3, s)
+            for i in 0..4u64 { s[i] = out[i] }
+        }
+        let _ = s[0].bytes[0].black_box()
+    })?
+    time("transcript_absorb_ef", 5, 200_000, { => transcript.Digest.ZERO }, { mut s =>
+        let t = transcript.Transcript.init<transcript.Keccak256>(0, 0, s, s, b"bench")?
+        for i in 0..200_000u32 { t.absorb_field(b"x", i, field.Ef.ONE)? }
+        s = t.state()
+    })?
+}
+
+priv fn pool_benches() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, transcript.Grinder } fails { std.sys.IoError, transcript.TranscriptError, merkle.MerkleError } {
+    // The smallest nonces are far enough out to fill every worker.
+    time("grind_keccak_20", 3, 1, { => transcript.Digest.ZERO }, { mut s =>
+        let t = transcript.Transcript.init<transcript.Keccak256>(0, 0, s, s, b"bench")?
+        let _ = t.grind(0, 20)?.black_box()
+    })?
+    time("grind_stage_a_20", 3, 1, { => transcript.poseidon2.Digest.ZERO }, { mut s =>
+        let _ = transcript.poseidon2.grind_stage_a(s, 20)?.black_box()
+    })?
+    let rows = base(1 << 20)
+    time("leaf_x4_16_lanes", 5, 1 << 16, { => 0u64 }, { mut x =>
+        for i in 0..1u64 << 14 {
+            let r = rows[64 * i..64 * i + 64]
+            let values: [[field.Fp]; 4] = [r[0..16], r[16..32], r[32..48], r[48..64]]
+            let d = merkle.quaternary.leaf_x4([0, 1, 2, 3], values)?
+            x ^= d[0].lanes[0].to_u64()
+        }
+        let _ = x.black_box()
+    })?
+    let keccak: Vec<transcript.Digest> = []
+    for i in 0..1u64 << 18 { keccak.push(transcript.Digest { bytes: [i.to_u8(); 32] }) }
+    time("merkle_keccak_2e18", 5, 1 << 18, { => keccak.clone() }, { mut v =>
+        let tree = merkle.MerkleTree.from_leaf_digests<transcript.Keccak256>(1, v.clone())?
+        let _ = tree.root().bytes[0].black_box()
+    })?
+    let algebraic: Vec<transcript.poseidon2.Digest> = []
+    for i in 0..1u64 << 18 { algebraic.push(transcript.poseidon2.Digest { lanes: [field.Fp.from_u64(i); 4] }) }
+    time("merkle_poseidon2_4e9", 5, 1 << 18, { => algebraic.clone() }, { mut v =>
+        let tree = merkle.quaternary.Poseidon2Merkle4.build(v.clone())?
+        let _ = tree.root().lanes[0].to_u64().black_box()
+        tree.release()
+    })?
+}
+
+/// Run everything that the second program argument selects.
+pub fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, transcript.Grinder } fails { std.sys.IoError, field.FieldError, transcript.TranscriptError, merkle.MerkleError } {
+    field_benches()?
+    isa_benches()?
+    hash_benches()?
+    pool_benches()?
+}

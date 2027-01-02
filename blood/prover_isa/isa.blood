@@ -1,0 +1,35 @@
+/// Prover-only acceleration: carry-less products, paired Keccak-f and a packed Poseidon2.
+///
+/// Everything here is plain Blood. `std.u64.clmul` lowers to `pmull` or `pclmulqdq` where the
+/// target has it and to a portable loop elsewhere. The vector operators of the Keccak rounds
+/// select `eor3`, `rax1`, `xar` and `bcax` on targets with SHA3 instructions.
+namespace prover_isa
+
+/// Whether carry-less products are available. `std.u64.clmul` has a portable fallback, so no
+/// caller ever needs a second code path.
+pub fn has_products() -> bool { true }
+
+/// Apply `lo ^= hi * twist; hi ^= lo` over GF(2^64) to a whole butterfly.
+/// Returns false without writing on mismatched or odd lengths.
+pub fn butterfly_pmull(mut lo: [u64], mut hi: [u64], twist: u64) -> bool {
+    if lo.len() != hi.len() || lo.len() % 2 != 0 { return false }
+    let mirrored = twist.reverse_bits()
+    for i in 0..lo.len() {
+        let y = hi[i]
+        let low = y.clmul(twist)
+        let high = y.reverse_bits().clmul(mirrored).reverse_bits() >> 1
+        let out = lo[i] ^ low ^ fold_high(high)
+        lo[i] = out
+        hi[i] = y ^ out
+    }
+    true
+}
+
+/// The high half of a product, folded into the low word. It wraps by 1 + X + X^3 + X^4, and its
+/// four overflow bits wrap once more. Fold both at once, using (1 + X)(1 + X^3).
+@inline(always)
+priv fn fold_high(high: u64) -> u64 {
+    let v = high ^ (high >> 63) ^ (high >> 61) ^ (high >> 60)
+    let t = v ^ (v << 1)
+    t ^ (t << 3)
+}

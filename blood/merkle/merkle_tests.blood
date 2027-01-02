@@ -1,0 +1,271 @@
+namespace merkle
+
+/// The 32 bytes written in hexadecimal.
+priv fn hex(s: str) -> transcript.Digest fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    let _ = bytes.push_hex_decoded(s)?
+    let d = transcript.Digest.ZERO
+    let _ = std.slice.copy_from(mut d.bytes, bytes)
+    d
+}
+
+// Foundry cast keccak over independently packed frames, tree 7 with payload [i].
+priv fn pinned_root() -> transcript.Digest fails { std.Malformed } {
+    hex("444b4612cbe93e09dd359cf0b6ff263851e4bf0787e228fe808173dccbcb35cf")?
+}
+
+const INDICES: [u64; 3] = [0, 1, 6]
+
+// Depth 3 position 7, then depth 2 positions 1 and 2.
+priv fn pinned_path() -> [transcript.Digest; 3] fails { std.Malformed } {
+    [
+        hex("9b0a56d8c70a61e0ea02a39fb548c849e5a77f928794527dc465b0306d4026af")?,
+        hex("d2f79dd78ea630e6b876c99f247da0b083bc584f58c230a3205be786212e0443")?,
+        hex("95b2f2c9ecb3db7d6435cb35e61e3c72d5189c7e12e96fa8e3f9188970d53147")?,
+    ]
+}
+
+/// Check an opening of a tree of height 3 with three scratch slots.
+priv fn check(
+    id: u8, root: transcript.Digest, indices: [u64], payloads: [[u8]], path: [transcript.Digest],
+) fails { MerkleError } {
+    let scratch: [ScratchNode; 3] = [ScratchNode.EMPTY; 3]
+    verify_multi_proof<transcript.Keccak256>(id, 3, root, indices, payloads, path, mut scratch)?
+}
+
+test "evm proof and absolute depths" {
+    let (root, path) = (pinned_root()?, pinned_path()?)
+    let payloads: [[u8]; 3] = [[0], [1], [6]]
+    check(7, root, INDICES, payloads, path)?
+    let left = hex("9e7e8ba28973ea0b17ccc5944b8311973287b1528b8c932557c727ad88ccb21f")?
+    let right = hex("578a43d5aa191338f1250191af07d58a8ed2ba26bbdef8e13f19b8ac16c83dd4")?
+    assert hash_node<transcript.Keccak256>(7, 0, left, right) == root
+    assert hash_node<transcript.Keccak256>(7, 1, left, right) != root
+    assert hash_node<transcript.Keccak256>(7, 0, right, left) != root
+    verify_frontier_root<transcript.Keccak256>(7, 1, [left, right], root)?
+    verify_frontier_root<transcript.Keccak256>(7, 0, [root], root)?
+    let scratch: [ScratchNode; 4] = [ScratchNode.EMPTY; 4]
+    verify_multi_proof_to_frontier<transcript.Keccak256>(7, 3, 1, { p => match p {
+        0 => Option.Some(left)
+        1 => Option.Some(right)
+        _ => Option.None
+    } }, INDICES, payloads, path, mut scratch)?
+    let absent = try verify_multi_proof_to_frontier<transcript.Keccak256>(
+        7, 3, 1, { _ => Option.None }, INDICES, payloads, path, mut scratch)
+    assert absent == .Err(.DigestMismatch)
+}
+
+test "mutations and extra or missing hashes" {
+    let (root, path) = (pinned_root()?, pinned_path()?)
+    let payloads: [[u8]; 3] = [[0], [1], [6]]
+    let wrong = root
+    wrong.bytes[31] ^= 1
+    assert (try check(7, wrong, INDICES, payloads, path)) == .Err(.DigestMismatch)
+    assert (try check(6, root, INDICES, payloads, path)) == .Err(.DigestMismatch)
+    assert (try check(7, root, INDICES, [[1], [1], [6]], path)) == .Err(.DigestMismatch)
+    let changed = path
+    changed[0].bytes[0] ^= 1
+    assert (try check(7, root, INDICES, payloads, changed)) == .Err(.DigestMismatch)
+    assert (try check(7, root, INDICES, payloads, [path[0], path[2], path[1]])) == .Err(.DigestMismatch)
+    let wrong_depth = hash_node<transcript.Keccak256>(
+        7, 1, hash_leaf<transcript.Keccak256>(7, 2, [2])?, hash_leaf<transcript.Keccak256>(7, 3, [3])?)
+    assert (try check(7, root, INDICES, payloads, [path[0], wrong_depth, path[2]])) == .Err(.DigestMismatch)
+    assert (try check(7, root, INDICES, payloads, path[0..2])) == .Err(.MissingSibling)
+    assert (try check(7, root, INDICES, payloads, [path[0], path[1], path[2], root])) == .Err(.TrailingSibling)
+}
+
+test "reject invalid dimensions and indices" {
+    let (root, path) = (pinned_root()?, pinned_path()?)
+    let payloads: [[u8]; 3] = [[0], [1], [6]]
+    assert (try check(7, root, [0, 0, 6], payloads, path)) == .Err(.InvalidOrder)
+    assert (try check(7, root, [1, 0, 6], payloads, path)) == .Err(.InvalidOrder)
+    assert (try check(7, root, [0, 1, 8], payloads, path)) == .Err(.IndexOutOfBounds)
+    assert (try check(7, root, [], [], [])) == .Err(.EmptyOpening)
+    assert (try check(7, root, INDICES, payloads[0..2], path)) == .Err(.PayloadCount)
+    let none: [ScratchNode; 0] = []
+    let short = try verify_multi_proof<transcript.Keccak256>(7, 3, root, INDICES, payloads, path, mut none)
+    assert short == .Err(.InsufficientScratch)
+    let tall = try verify_multi_proof<transcript.Keccak256>(7, 33, root, INDICES, payloads, path, mut none)
+    assert tall == .Err(.InvalidTreeSize)
+    let deep = try verify_multi_proof_to_frontier<transcript.Keccak256>(
+        7, 3, 4, { _ => Option.None }, INDICES, payloads, path, mut none)
+    assert deep == .Err(.InvalidFrontier)
+    assert (try verify_frontier_root<transcript.Keccak256>(7, 1, [root], root)) == .Err(.InvalidFrontier)
+    assert (try verify_frontier_root<transcript.Keccak256>(7, 33, [], root)) == .Err(.InvalidFrontier)
+    assert (try hash_leaf<transcript.Keccak256>(7, 1 << 32, [])) == .Err(.IndexOutOfBounds)
+}
+
+test "rightmost leaf at height 32" {
+    let index = (1u64 << 32) - 1
+    let root = hash_leaf<transcript.Keccak256>(7, index, b"x")?
+    for i in 0..32u32 { root = hash_node<transcript.Keccak256>(7, 31 - i, transcript.Digest.ZERO, root) }
+    let scratch: [ScratchNode; 1] = [ScratchNode.EMPTY]
+    verify_multi_proof<transcript.Keccak256>(7, 32, root, [index], [b"x"], [transcript.Digest.ZERO; 32], mut scratch)?
+}
+
+/// Independent path count from the union of all sibling sets at each level.
+priv fn count(indices: [u64], height: u32, stop: u32) -> u64 {
+    let total = 0u64
+    for shift in 0..height - stop {
+        let active: Set<u64> = Set.new()
+        for i in indices { let _ = active.insert(i >> shift) }
+        for i in active.items_view() {
+            if !active.contains(i ^ 1) { total += 1 }
+        }
+    }
+    total
+}
+
+priv fn check_frontier<H: transcript.Hasher + std.Storable>(
+    tree: MerkleTree<H>, indices: [u64], payloads: [[u8]], full: [transcript.Digest],
+) -> bool fails { MerkleError } {
+    let height = tree.height()
+    let nodes = tree.frontier(FRONTIER_DEPTH)?
+    let bytes = tree.frontier_bytes(FRONTIER_DEPTH)?
+    if nodes.len() != FRONTIER_NODES || bytes.len() != FRONTIER_PAYLOAD_BYTES || bytes.len() != 16_384 { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != nodes[i / 32].bytes[i % 32] { return false }
+    }
+    verify_frontier_root<H>(7, FRONTIER_DEPTH, nodes, tree.root())?
+    let short = tree.open_multi_to_frontier(indices, FRONTIER_DEPTH)?
+    let positions: Vec<u64> = []
+    for i in indices {
+        let p = i >> (height - FRONTIER_DEPTH)
+        if positions.len() == 0 || positions[positions.len() - 1] != p { positions.push(p) }
+    }
+    let saved = count(positions, FRONTIER_DEPTH, 0)
+    if full.len() - short.len() != saved || short[0..short.len()] != full[0..short.len()] { return false }
+    if indices.len() == 1 && saved != 9 { return false }
+    let accesses: Vec<u64> = []
+    MerkleMultiProof.new<H>(indices, payloads, short).verify_to_frontier(7, height, FRONTIER_DEPTH, { pos =>
+        accesses.push(pos)
+        nodes.get_cloned(pos)
+    })?
+    accesses == positions
+}
+
+/// Open several index patterns of one tree and verify each.
+priv fn patterns<H: transcript.Hasher + std.Storable>(height: u32) -> bool needs { std.tasks.Tasks } fails { MerkleError } {
+    let n = 1u64 << height
+    let values: Vec<[u8; 8]> = []
+    for i in 0..n { values.push(transcript.be8(i)) }
+    let payloads: Vec<[u8]> = []
+    for i in 0..n { payloads.push(values[i][0..8]) }
+    let tree = MerkleTree.from_leaf_payloads<H>(7, payloads)?
+    if tree.height() != height { return false }
+    let all: Vec<u64> = []
+    for i in 0..n { all.push(i) }
+    let cases: Vec<Vec<u64>> = [[n - 1], [0, 1 % n], [0, n / 7, n / 3, n / 2, n - 1], all]
+    for indices in cases {
+        let unique: Vec<u64> = []
+        for i in indices {
+            if unique.len() == 0 || unique[unique.len() - 1] != i { unique.push(i) }
+        }
+        let opened: Vec<[u8]> = []
+        for i in unique { opened.push(values[i][0..8]) }
+        let full = tree.open_multi(unique)?
+        if full.len() != count(unique, height, 0) { return false }
+        MerkleMultiProof.new<H>(unique, opened, full).verify(7, height, tree.root())?
+        if height >= FRONTIER_DEPTH && !check_frontier(tree, unique, opened, full)? { return false }
+    }
+    true
+}
+
+test "canonical openings and frontier savings" {
+    provide { std.tasks.PoolTasks } {
+        for height in [0u32, 1, 4, 9, 12, 14] { assert patterns<transcript.Keccak256>(height)? }
+    }
+}
+
+test "prehashed tree and invalid prover inputs" {
+    provide { std.tasks.PoolTasks } {
+        let leaves: Vec<transcript.Digest> = []
+        for i in 0..8u64 { leaves.push(hash_leaf<transcript.Keccak256>(7, i, [i.to_u8()])?) }
+        let tree = MerkleTree.from_leaf_digests<transcript.Keccak256>(7, move leaves)?
+        assert tree.root() == pinned_root()?
+        let path = pinned_path()?
+        assert tree.open_multi(INDICES)?[0..3] == path[0..3]
+        assert (try tree.open_multi([])) == .Err(.EmptyOpening)
+        assert (try tree.open_multi([2, 2])) == .Err(.InvalidOrder)
+        assert (try tree.open_multi([2, 1])) == .Err(.InvalidOrder)
+        assert (try tree.open_multi([8])) == .Err(.IndexOutOfBounds)
+        assert (try tree.frontier(4)) == .Err(.InvalidFrontier)
+        assert (try tree.open_multi_to_frontier([1], 4)) == .Err(.InvalidFrontier)
+        assert (try MerkleTree.from_leaf_digests<transcript.Keccak256>(7, [])) is .Err(.InvalidTreeSize)
+        assert (try MerkleTree.from_leaf_payloads<transcript.Keccak256>(7, [b"a", b"b", b"c"])) is .Err(.InvalidTreeSize)
+    }
+}
+
+test "corrupted frontier and unused top path" {
+    provide { std.tasks.PoolTasks } {
+        let x: [u8; 1] = [0x78]
+        let payloads: Vec<[u8]> = []
+        for _ in 0..1024u64 { payloads.push(x[0..1]) }
+        let tree = MerkleTree.from_leaf_payloads<transcript.Keccak256>(7, payloads)?
+        let nodes = tree.frontier(9)?
+        let short = tree.open_multi_to_frontier([5], 9)?
+        let full = tree.open_multi([5])?
+        nodes[2].bytes[31] ^= 1
+        assert (try verify_frontier_root<transcript.Keccak256>(7, 9, nodes, tree.root())) == .Err(.DigestMismatch)
+        let a = MerkleMultiProof.new<transcript.Keccak256>([5], [b"x"], short)
+        assert (try a.verify_to_frontier(7, 10, 9, { i => nodes.get_cloned(i) })) == .Err(.DigestMismatch)
+        let b = MerkleMultiProof.new<transcript.Keccak256>([5], [b"x"], full)
+        assert (try b.verify_to_frontier(7, 10, 9, { i => nodes.get_cloned(i) })) == .Err(.TrailingSibling)
+    }
+}
+
+/// Deliberately incompatible suite to catch accidental Keccak calls.
+priv struct Alternate { inner: transcript.Keccak256 }
+
+impl transcript.Hasher for Alternate {
+    fn fresh() -> Alternate { Alternate { inner: transcript.Hasher.fresh<transcript.Keccak256>() } }
+    fn update(mut h: Alternate, bytes: [u8]) { h.inner.update(bytes) }
+    fn finalize(move h: Alternate) -> transcript.Digest {
+        let Alternate { inner } = move h
+        let d = inner.finalize()
+        let out = transcript.Digest.ZERO
+        for i in 0..32u64 { out.bytes[i] = d.bytes[31 - i] }
+        out
+    }
+}
+
+test "alternate suite from draws to openings" {
+    provide { std.tasks.PoolTasks } {
+        assert patterns<Alternate>(12)?
+        let payloads: [[u8]; 4] = [b"a", b"b", b"c", b"d"]
+        let tree = MerkleTree.from_leaf_payloads<Alternate>(7, payloads)?
+        let t = transcript.Transcript.init<Alternate>(1, 1, transcript.Digest.ZERO, tree.root(), b"s")?
+        let queries: [u64; 8] = [0; 8]
+        t.challenge_indices(b"q", 1, 2, mut queries)?
+        let indices: Vec<u64> = []
+        let opened: Vec<[u8]> = []
+        for i in 0..4u64 {
+            let drawn = false
+            for q in queries { drawn = drawn || q == i }
+            if drawn {
+                indices.push(i)
+                opened.push(payloads[i])
+            }
+        }
+        assert indices.len() < queries.len()
+        let siblings = tree.open_multi(indices)?
+        MerkleMultiProof.new<Alternate>(indices, opened, siblings).verify(7, 2, tree.root())?
+        let other = MerkleMultiProof.new<transcript.Keccak256>(indices, opened, siblings)
+        assert (try other.verify(7, 2, tree.root())) == .Err(.DigestMismatch)
+    }
+}
+
+test "typed leaves" {
+    let x = field.Ef.new(field.Fp.ONE, field.Fp.TWO, field.Fp.MINUS_ONE)
+    let cubic = hash_field_leaf<transcript.Keccak256, field.Ef>(1, 0, [x])?
+    assert cubic == hash_leaf<transcript.Keccak256>(1, 0, x.to_be_bytes())?
+    let base = hash_field_leaf<transcript.Keccak256, field.Fp>(1, 0, [field.Fp.ONE])?
+    assert base == hash_leaf<transcript.Keccak256>(1, 0, field.Fp.ONE.to_be_bytes())?
+    let (one, two) = ([x, x], [x, field.Ef.ONE])
+    let values: [[field.Ef]; 4] = [one[0..2], two[0..2], one[0..1], two[1..2]]
+    let four = hash_field_leaf_x4<transcript.Keccak256, field.Ef>(3, [0, 1, 2, 9], values)?
+    for i in 0..4u64 { assert four[i] == hash_field_leaf<transcript.Keccak256, field.Ef>(3, [0u64, 1, 2, 9][i], values[i])? }
+    assert (try hash_field_leaf_x4<transcript.Keccak256, field.Ef>(3, [0, 1, 1 << 32, 9], values)) == .Err(.IndexOutOfBounds)
+    // Leaves are fixed-shape field payloads, so no type tag is hashed.
+    assert quaternary.leaf(1, [x])? == quaternary.leaf(1, x.c)?
+}

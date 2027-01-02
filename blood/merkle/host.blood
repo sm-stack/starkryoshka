@@ -1,0 +1,203 @@
+/// The prover's four-way tree, in memory or in a scratch file.
+namespace merkle.quaternary
+
+/// Parents per parallel job.
+const JOB: u64 = 256
+/// Digests per write of a scratch file.
+const WRITE: u64 = 1 << 15
+
+/// Levels in ascending order from the leaves to the root.
+enum Levels {
+    Resident { levels: Vec<Vec<transcript.poseidon2.Digest>> }
+    /// All levels but the root, one after the other, in an unlinked file.
+    Spilled { file: std.os.Fd }
+}
+
+/// Host tree. Shares are cheap and immutable. Every share must be released, since a spilled tree
+/// owns an open file.
+pub linear struct Poseidon2Merkle4 {
+    priv root: transcript.poseidon2.Digest
+    priv leaves: u64
+    priv levels: std.sync.Shared<Levels>
+}
+
+/// Consume a power of four pre-hashed leaves.
+///
+/// Fails for unsupported sizes.
+pub fn Poseidon2Merkle4.build(
+    move leaves: Vec<transcript.poseidon2.Digest>,
+) -> Poseidon2Merkle4 needs { std.tasks.Tasks } fails { merkle.MerkleError } {
+    let count = leaves.len()
+    Poseidon2Merkle4.build_padded(move leaves, count)?
+}
+
+/// Extend a pre-hashed prefix with zero digests. Hash each wholly padded subtree once per height.
+///
+/// Fails for oversized prefixes or a target other than a power of four.
+pub fn Poseidon2Merkle4.build_padded(
+    move leaves: Vec<transcript.poseidon2.Digest>, count: u64,
+) -> Poseidon2Merkle4 needs { std.tasks.Tasks } fails { merkle.MerkleError } {
+    let bits = if count == 0 { 0 } else { count.trailing_zeros() }
+    if leaves.len() > count || count.popcount() != 1 || bits > 32 || bits % 2 != 0 { fail .InvalidTreeSize }
+    let active = leaves.len()
+    let pad = transcript.poseidon2.Digest.ZERO
+    leaves.reserve(count - active)
+    for _ in active..count { leaves.push(pad) }
+    let levels = Vec.with_capacity<Vec<transcript.poseidon2.Digest>>(bits / 2 + 1)
+    levels.push(move leaves)
+    for i in 0..bits / 2 {
+        let n = levels[i].len() / 4
+        active = (active + 3) / 4
+        if active < n { pad = node([pad; 4]) }
+        let parents = Vec.filled(n, pad)
+        fill_parents(levels[i], mut parents[0..active])
+        levels.push(move parents)
+    }
+    let root = levels[bits / 2][0]
+    Poseidon2Merkle4 { root, leaves: count, levels: std.sync.Shared.new(Levels.Resident { levels }) }
+}
+
+/// Hash the parents of a prefix of a level. Groups of four go through the packed kernel.
+priv fn fill_parents(
+    children: [transcript.poseidon2.Digest], mut parents: [transcript.poseidon2.Digest],
+) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut parents, JOB) { job, mut chunk =>
+        let base = 4 * JOB * job
+        let whole = chunk.len() / 4
+        for i in 0..whole {
+            let four = node_x4(children[base + 16 * i..base + 16 * i + 16])
+            for l in 0..4u64 { chunk[4 * i + l] = four[l] }
+        }
+        for i in 4 * whole..chunk.len() { chunk[i] = node(children[base + 4 * i..base + 4 * i + 4]) }
+    }
+}
+
+/// Another handle on the same immutable levels.
+pub fn Poseidon2Merkle4.share(t: Poseidon2Merkle4) -> Poseidon2Merkle4 {
+    Poseidon2Merkle4 { root: t.root, leaves: t.leaves, levels: t.levels.share() }
+}
+
+/// Give up a handle. The last one frees the levels and closes the scratch file.
+pub fn Poseidon2Merkle4.release(move t: Poseidon2Merkle4) needs { std.sys.Fs } {
+    let Poseidon2Merkle4 { levels, .. } = move t
+    release_levels(move levels)
+}
+
+priv fn release_levels(move levels: std.sync.Shared<Levels>) needs { std.sys.Fs } {
+    levels.release_with { move l =>
+        match move l {
+            .Resident { .. } => {}
+            .Spilled { file } => std.sys.Fs.close_quiet(move file)
+        }
+    }
+}
+
+/// Move the authentication levels to an anonymous file owned by this tree and its later shares.
+/// The root stays resident. Earlier shares keep the resident levels.
+///
+/// Fails with `ScratchIo` on creation or write failure, and leaves the tree unchanged.
+pub fn Poseidon2Merkle4.spill(mut t: Poseidon2Merkle4) needs { std.sys.Fs, std.sys.Env } fails { merkle.MerkleError } {
+    let .Some(file) = t.levels.with({ l => try write_levels(l) })? else { return }
+    let old = std.mem.replace(mut t.levels, std.sync.Shared.new(Levels.Spilled { file }))
+    release_levels(move old)
+}
+
+/// Write resident levels below the root to a new file, or none if they are already in one.
+priv fn write_levels(l: Levels) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } fails { merkle.MerkleError } {
+    let .Resident { levels } = l else { return .None }
+    let file = scratch_file()?
+    write_all(file, levels[0..levels.len() - 1]) catch { e => {
+        std.sys.Fs.close_quiet(move file)
+        fail e
+    } }
+    .Some(move file)
+}
+
+/// Create a private file and unlink its name at once.
+priv fn scratch_file() -> std.os.Fd needs { std.sys.Fs, std.sys.Env } fails { merkle.MerkleError } {
+    let dir = std.sys.temp_dir()
+    for _ in 0..16u64 {
+        let (process, seed) = std.sys.Fs.temp_seed("merkle")
+        let path = "$dir/starkryoshka-merkle-$process-$seed-${std.sync.next_unique_id()}"
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            std.sys.IoError { .. } => fail .ScratchIo
+        }
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move file)
+            fail .ScratchIo
+        } }
+        return file
+    }
+    fail .ScratchIo
+}
+
+priv fn write_all(file: std.os.Fd, levels: [Vec<transcript.poseidon2.Digest>]) needs { std.sys.Fs } fails { merkle.MerkleError } {
+    for level in levels {
+        let at = 0u64
+        while at < level.len() {
+            let end = std.num.min(at + WRITE, level.len())
+            let bytes = Vec.with_capacity<u8>(32 * (end - at))
+            for digest in level[at..end] { bytes.push_bytes(digest.encode()) }
+            std.sys.Fs.write_all(file, bytes) catch { std.sys.IoError { .. } => fail .ScratchIo }
+            at = end
+        }
+    }
+}
+
+/// Digest `index` of the level `depth` above the leaves, which starts at digest `offset` of a file.
+priv fn Levels.at(
+    l: Levels, depth: u64, offset: u64, index: u64,
+) -> transcript.poseidon2.Digest needs { std.sys.Fs } fails { merkle.MerkleError } {
+    match l {
+        .Resident { levels } => levels[depth][index]
+        .Spilled { file } => {
+            let bytes = std.sys.Fs.read_exact_at(file, 32 * (offset + index), 32) catch { std.sys.IoError { .. } => fail .ScratchIo }
+            let word: [u8; 32] = [0; 32]
+            if bytes.len() != 32 { fail .ScratchIo }
+            let _ = std.slice.copy_from(mut word, bytes)
+            let .Some(d) = transcript.poseidon2.Digest.decode(word) else { fail .DigestMismatch }
+            d
+        }
+    }
+}
+
+/// Return the four-word root.
+pub fn Poseidon2Merkle4.root(t: Poseidon2Merkle4) -> transcript.poseidon2.Digest { t.root }
+
+/// Emit missing children in level, parent and lane order.
+///
+/// Fails for empty, unsorted, duplicate or out-of-range indices.
+pub fn Poseidon2Merkle4.open(
+    t: Poseidon2Merkle4, indices: [u64],
+) -> Vec<transcript.poseidon2.Digest> needs { std.sys.Fs } fails { merkle.MerkleError } {
+    let height = t.leaves.trailing_zeros() / 2
+    validate(height.to_u32(), indices)?
+    t.levels.with({ l => try open_levels(l, t.leaves, height, indices) })?
+}
+
+priv fn open_levels(
+    l: Levels, leaves: u64, height: u64, indices: [u64],
+) -> Vec<transcript.poseidon2.Digest> needs { std.sys.Fs } fails { merkle.MerkleError } {
+    let offset = 0u64
+    let active = indices.to_vec()
+    let out: Vec<transcript.poseidon2.Digest> = []
+    for depth in 0..height {
+        let (read, written) = (0u64, 0u64)
+        while read < active.len() {
+            let parent = active[read] / 4
+            for i in 4 * parent..4 * parent + 4 {
+                if read < active.len() && active[read] == i {
+                    read += 1
+                } else {
+                    out.push(l.at(depth, offset, i)?)
+                }
+            }
+            active[written] = parent
+            written += 1
+        }
+        active.truncate(written)
+        offset += leaves >> (2 * depth)
+    }
+    out
+}

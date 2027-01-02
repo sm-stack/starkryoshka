@@ -1,0 +1,156 @@
+namespace field
+
+/// What [[Fp]] and [[Ef]] share: ring operations, base-field twiddles and the canonical wire
+/// encoding. Write generic code over `<T: Element + std.Copy + std.Storable>`.
+@sealed
+pub trait Element {
+    /// Number of base coefficients.
+    fn degree() -> u64
+    /// Additive identity.
+    fn zero() -> Self
+    /// Multiplicative identity.
+    fn one() -> Self
+    /// Embed a base element.
+    fn embed(x: Fp) -> Self
+    /// Coefficient `i` in wire order.
+    fn coefficient(x: Self, i: u64) -> Fp
+    fn add(a: Self, b: Self) -> Self
+    fn sub(a: Self, b: Self) -> Self
+    fn mul(a: Self, b: Self) -> Self
+    /// The product with a base element.
+    fn scale(x: Self, k: Fp) -> Self
+    /// The inverse, or none for zero.
+    fn inv(x: Self) -> Option<Self>
+    /// Four independent DIF butterflies from the same stage, at `lo..` and `hi..`.
+    fn dif4(mut values: [Self], lo: u64, hi: u64, tw: [Fp; 4])
+}
+
+impl Element for Fp {
+    @inline(always)
+    fn degree() -> u64 { 1 }
+    @inline(always)
+    fn zero() -> Fp { Fp.ZERO }
+    @inline(always)
+    fn one() -> Fp { Fp.ONE }
+    @inline(always)
+    fn embed(x: Fp) -> Fp { x }
+    @inline(always)
+    fn coefficient(x: Fp, i: u64) -> Fp { x }
+    @inline(always)
+    fn add(a: Fp, b: Fp) -> Fp { Fp.add(a, b) }
+    @inline(always)
+    fn sub(a: Fp, b: Fp) -> Fp { Fp.sub(a, b) }
+    @inline(always)
+    fn mul(a: Fp, b: Fp) -> Fp { Fp.mul(a, b) }
+    @inline(always)
+    fn scale(x: Fp, k: Fp) -> Fp { Fp.mul(x, k) }
+    fn inv(x: Fp) -> Option<Fp> { Fp.inv(x) }
+    @inline(always)
+    fn dif4(mut values: [Fp], lo: u64, hi: u64, tw: [Fp; 4]) {
+        let (a, b) = (quad(values, lo), quad(values, hi))
+        let (x, y) = butterfly(a, b, tw)
+        put_quad(mut values[lo..lo + 4], x)
+        put_quad(mut values[hi..hi + 4], y)
+    }
+}
+
+impl Element for Ef {
+    @inline(always)
+    fn degree() -> u64 { 3 }
+    @inline(always)
+    fn zero() -> Ef { Ef.ZERO }
+    @inline(always)
+    fn one() -> Ef { Ef.ONE }
+    @inline(always)
+    fn embed(x: Fp) -> Ef { Ef.from_base(x) }
+    @inline(always)
+    fn coefficient(x: Ef, i: u64) -> Fp { x.c[i] }
+    @inline(always)
+    fn add(a: Ef, b: Ef) -> Ef { Ef.add(a, b) }
+    @inline(always)
+    fn sub(a: Ef, b: Ef) -> Ef { Ef.sub(a, b) }
+    @inline(always)
+    fn mul(a: Ef, b: Ef) -> Ef { Ef.mul(a, b) }
+    @inline(always)
+    fn scale(x: Ef, k: Fp) -> Ef { Ef.scale(x, k) }
+    fn inv(x: Ef) -> Option<Ef> { Ef.inv(x) }
+    @inline(always)
+    fn dif4(mut values: [Ef], lo: u64, hi: u64, tw: [Fp; 4]) {
+        dif_ext(mut values, lo, hi, tw)
+    }
+}
+
+/// Four adjacent elements.
+@inline(always)
+priv fn quad(values: [Fp], at: u64) -> [Fp; 4] {
+    let v = values[at..at + 4]
+    [v[0], v[1], v[2], v[3]]
+}
+
+/// Write four elements to a slice of exactly four.
+@inline(always)
+priv fn put_quad(mut v: [Fp], x: [Fp; 4]) {
+    v[0] = x[0]
+    v[1] = x[1]
+    v[2] = x[2]
+    v[3] = x[3]
+}
+
+priv fn power<T: Element + std.Copy + std.Storable>(x: T, exponent: u64) -> T {
+    let n = exponent
+    let result = Element.one<T>()
+    let base = x.clone()
+    while n != 0 {
+        if n & 1 == 1 { result = result.mul(base) }
+        base = base.mul(base)
+        n >>= 1
+    }
+    result
+}
+
+/// The sum of all elements.
+pub fn sum<T: Element + std.Copy + std.Storable>(values: [T]) -> T {
+    let acc = Element.zero<T>()
+    for x in values { acc = acc.add(x) }
+    acc
+}
+
+/// The product of all elements.
+pub fn product<T: Element + std.Copy + std.Storable>(values: [T]) -> T {
+    let acc = Element.one<T>()
+    for x in values { acc = acc.mul(x) }
+    acc
+}
+
+/// Invert a batch with one inversion and caller-provided prefix storage. An empty batch succeeds.
+/// On failure the input values are unchanged.
+///
+/// Fails with `ScratchLengthMismatch` for unequal lengths or `ZeroInverse` if any element is zero.
+pub fn batch_inv_in_place<T: Element + std.Copy + std.Storable>(mut values: [T], mut scratch: [T]) fails { FieldError } {
+    let n = values.len()
+    if n != scratch.len() { fail .ScratchLengthMismatch }
+    if n == 0 { return }
+    let acc = values[0].clone()
+    for i in 1..n {
+        scratch[i - 1] = acc.clone()
+        acc = acc.mul(values[i])
+    }
+    let .Some(inverse) = acc.inv() else { fail .ZeroInverse }
+    let rest = inverse
+    for k in 1..n {
+        let i = n - k
+        let original = values[i]
+        values[i] = rest.mul(scratch[i - 1])
+        rest = rest.mul(original)
+    }
+    values[0] = rest
+}
+
+/// Invert a batch without modifying the original slice. Fails with `ZeroInverse` for a zero
+/// element.
+pub fn batch_inv<T: Element + std.Copy + std.Storable>(values: [T]) -> Vec<T> fails { FieldError } {
+    let result = values.to_vec()
+    let scratch = Vec.filled(values.len(), Element.zero<T>())
+    batch_inv_in_place(mut result, mut scratch)?
+    result
+}

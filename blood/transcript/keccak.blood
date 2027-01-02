@@ -1,0 +1,310 @@
+/// Ethereum Keccak-256 and the paired frames of Merkle trees.
+namespace transcript
+
+const RATE: u64 = 136
+const RATE_WORDS: u64 = 17
+
+const ROUND_CONSTANTS: [u64; 24] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+]
+
+@inline(always)
+priv fn chi(a: u64, b: u64, c: u64) -> u64 { a ^ (~b & c) }
+
+/// Apply Keccak-f[1600] to one 25-lane state held completely in 64-bit registers.
+priv fn keccak_f1600(mut s: [u64; 25]) {
+    let a00 = s[0]
+    let a01 = s[1]
+    let a02 = s[2]
+    let a03 = s[3]
+    let a04 = s[4]
+    let a05 = s[5]
+    let a06 = s[6]
+    let a07 = s[7]
+    let a08 = s[8]
+    let a09 = s[9]
+    let a10 = s[10]
+    let a11 = s[11]
+    let a12 = s[12]
+    let a13 = s[13]
+    let a14 = s[14]
+    let a15 = s[15]
+    let a16 = s[16]
+    let a17 = s[17]
+    let a18 = s[18]
+    let a19 = s[19]
+    let a20 = s[20]
+    let a21 = s[21]
+    let a22 = s[22]
+    let a23 = s[23]
+    let a24 = s[24]
+
+    for rc in ROUND_CONSTANTS {
+        // Theta.
+        let c0 = a00 ^ a05 ^ a10 ^ a15 ^ a20
+        let c1 = a01 ^ a06 ^ a11 ^ a16 ^ a21
+        let c2 = a02 ^ a07 ^ a12 ^ a17 ^ a22
+        let c3 = a03 ^ a08 ^ a13 ^ a18 ^ a23
+        let c4 = a04 ^ a09 ^ a14 ^ a19 ^ a24
+        let d0 = c4 ^ c1.rotate_left(1)
+        let d1 = c0 ^ c2.rotate_left(1)
+        let d2 = c1 ^ c3.rotate_left(1)
+        let d3 = c2 ^ c4.rotate_left(1)
+        let d4 = c3 ^ c0.rotate_left(1)
+
+        // Rho and Pi, with every rotation visible as an immediate.
+        let b00 = a00 ^ d0
+        let b10 = (a01 ^ d1).rotate_left(1)
+        let b20 = (a02 ^ d2).rotate_left(62)
+        let b05 = (a03 ^ d3).rotate_left(28)
+        let b15 = (a04 ^ d4).rotate_left(27)
+        let b16 = (a05 ^ d0).rotate_left(36)
+        let b01 = (a06 ^ d1).rotate_left(44)
+        let b11 = (a07 ^ d2).rotate_left(6)
+        let b21 = (a08 ^ d3).rotate_left(55)
+        let b06 = (a09 ^ d4).rotate_left(20)
+        let b07 = (a10 ^ d0).rotate_left(3)
+        let b17 = (a11 ^ d1).rotate_left(10)
+        let b02 = (a12 ^ d2).rotate_left(43)
+        let b12 = (a13 ^ d3).rotate_left(25)
+        let b22 = (a14 ^ d4).rotate_left(39)
+        let b23 = (a15 ^ d0).rotate_left(41)
+        let b08 = (a16 ^ d1).rotate_left(45)
+        let b18 = (a17 ^ d2).rotate_left(15)
+        let b03 = (a18 ^ d3).rotate_left(21)
+        let b13 = (a19 ^ d4).rotate_left(8)
+        let b14 = (a20 ^ d0).rotate_left(18)
+        let b24 = (a21 ^ d1).rotate_left(2)
+        let b09 = (a22 ^ d2).rotate_left(61)
+        let b19 = (a23 ^ d3).rotate_left(56)
+        let b04 = (a24 ^ d4).rotate_left(14)
+
+        // Chi and Iota.
+        a00 = chi(b00, b01, b02) ^ rc
+        a01 = chi(b01, b02, b03)
+        a02 = chi(b02, b03, b04)
+        a03 = chi(b03, b04, b00)
+        a04 = chi(b04, b00, b01)
+        a05 = chi(b05, b06, b07)
+        a06 = chi(b06, b07, b08)
+        a07 = chi(b07, b08, b09)
+        a08 = chi(b08, b09, b05)
+        a09 = chi(b09, b05, b06)
+        a10 = chi(b10, b11, b12)
+        a11 = chi(b11, b12, b13)
+        a12 = chi(b12, b13, b14)
+        a13 = chi(b13, b14, b10)
+        a14 = chi(b14, b10, b11)
+        a15 = chi(b15, b16, b17)
+        a16 = chi(b16, b17, b18)
+        a17 = chi(b17, b18, b19)
+        a18 = chi(b18, b19, b15)
+        a19 = chi(b19, b15, b16)
+        a20 = chi(b20, b21, b22)
+        a21 = chi(b21, b22, b23)
+        a22 = chi(b22, b23, b24)
+        a23 = chi(b23, b24, b20)
+        a24 = chi(b24, b20, b21)
+    }
+    let out: [u64; 25] = [
+        a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12,
+        a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24,
+    ]
+    s = out
+}
+
+/// The first four lanes as a digest.
+priv fn squeeze(s: [u64; 25]) -> Digest { from_lanes([s[0], s[1], s[2], s[3]]) }
+
+@inline(always)
+priv fn from_lanes(lanes: [u64; 4]) -> Digest {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4u64 {
+        let w = be8(lanes[i].swap_bytes())
+        for j in 0..8u64 { out[8 * i + j] = w[j] }
+    }
+    Digest { bytes: out }
+}
+
+/// Ethereum Keccak-256 with the original Keccak padding.
+pub struct Keccak256 {
+    priv lanes: [u64; 25]
+    /// Bytes absorbed into the current block, below the rate.
+    priv filled: u64
+}
+
+/// Absorb eight bytes at any offset.
+@inline
+priv fn Keccak256.word(mut h: Keccak256, w: u64) {
+    let (k, shift) = (h.filled / 8, 8 * (h.filled % 8))
+    h.lanes[k] ^= w << shift
+    h.filled += 8
+    if h.filled >= RATE {
+        keccak_f1600(mut h.lanes)
+        h.filled -= RATE
+        if shift != 0 { h.lanes[0] ^= w >> (64 - shift) }
+    } else if shift != 0 {
+        h.lanes[k + 1] ^= w >> (64 - shift)
+    }
+}
+
+impl Hasher for Keccak256 {
+    fn fresh() -> Keccak256 { Keccak256 { lanes: [0; 25], filled: 0 } }
+    fn keccak() -> bool { true }
+    fn update(mut h: Keccak256, bytes: [u8]) {
+        let i = 0u64
+        while bytes.len() - i >= 8 {
+            h.word(std.bytes.load_u64_le(bytes, i))
+            i += 8
+        }
+        while i < bytes.len() {
+            h.lanes[h.filled / 8] ^= bytes[i].to_u64() << (8 * (h.filled % 8))
+            h.filled += 1
+            if h.filled == RATE {
+                keccak_f1600(mut h.lanes)
+                h.filled = 0
+            }
+            i += 1
+        }
+    }
+    fn finalize(move h: Keccak256) -> Digest {
+        h.lanes[h.filled / 8] ^= 1u64 << (8 * (h.filled % 8))
+        h.lanes[RATE_WORDS - 1] ^= 1 << 63
+        keccak_f1600(mut h.lanes)
+        squeeze(h.lanes)
+    }
+}
+
+/// XOR the eight bytes of `w` into a block at the byte offset `at`.
+@inline(always)
+priv fn place(mut s: [u64; 25], at: u64, w: u64) {
+    let (k, shift) = (at / 8, 8 * (at % 8))
+    s[k] ^= w << shift
+    if shift != 0 { s[k + 1] ^= w >> (64 - shift) }
+}
+
+/// The same block in both vector lanes.
+@inline(always)
+priv fn twice(s: [u64; 25]) -> [simd<u64, 2>; 25] {
+    let out = [std.simd.u64x2.splat(0); 25]
+    for i in 0..25u64 { out[i] = std.simd.u64x2.splat(s[i]) }
+    out
+}
+
+/// [[place]] for one word per vector lane.
+@inline(always)
+priv fn place_pair(mut s: [simd<u64, 2>; 25], at: u64, x: u64, y: u64) {
+    let (k, shift) = (at / 8, 8 * (at % 8))
+    s[k] = s[k] ^ std.simd.u64x2.from_array([x << shift, y << shift])
+    if shift != 0 { s[k + 1] = s[k + 1] ^ std.simd.u64x2.from_array([x >> (64 - shift), y >> (64 - shift)]) }
+}
+
+/// The words of both digests.
+@inline(always)
+priv fn digest_words(s: [simd<u64, 2>; 25]) -> ([u64; 4], [u64; 4]) {
+    (
+        [s[0].lane(0), s[1].lane(0), s[2].lane(0), s[3].lane(0)],
+        [s[0].lane(1), s[1].lane(1), s[2].lane(1), s[3].lane(1)],
+    )
+}
+
+@inline(always)
+priv fn squeeze_pair(s: [simd<u64, 2>; 25]) -> (Digest, Digest) {
+    let (x, y) = digest_words(s)
+    (from_lanes(x), from_lanes(y))
+}
+
+/// A big-endian u32 as the low bytes of a little-endian word.
+@inline(always)
+priv fn be32(x: u32) -> u64 { x.to_u64().swap_bytes() >> 32 }
+
+/// The parts of a parent frame that its level fixes, with the padding. The left child belongs at
+/// byte 22 and the right one at byte 58.
+priv fn node_block(tree_id: u8, parent_depth: u32) -> [u64; 25] {
+    let s: [u64; 25] = [0; 25]
+    place(mut s, 0, Domain.Node.to_u8().to_u64())
+    place(mut s, 1, be32(4))
+    place(mut s, 5, be32(1))
+    place(mut s, 9, tree_id.to_u64())
+    place(mut s, 10, be32(4))
+    place(mut s, 14, be32(parent_depth))
+    place(mut s, 18, be32(32))
+    place(mut s, 54, be32(32))
+    place(mut s, 90, 1)
+    s[RATE_WORDS - 1] ^= 1 << 63
+    s
+}
+
+/// Place a child of each of two parents.
+@inline(always)
+priv fn fill_child(mut s: [simd<u64, 2>; 25], at: u64, x: Digest, y: Digest) {
+    for i in 0..4u64 {
+        place_pair(mut s, at + 8 * i, std.bytes.load_u64_le(x.bytes, 8 * i), std.bytes.load_u64_le(y.bytes, 8 * i))
+    }
+}
+
+/// Hash four parents, each a 90-byte single-block frame.
+priv fn keccak_nodes_x4(tree_id: u8, parent_depth: u32, children: [Digest]) -> [Digest; 4] {
+    let base = twice(node_block(tree_id, parent_depth))
+    let out: [Digest; 4] = [Digest.ZERO; 4]
+    for half in 0..2u64 {
+        let pair = base
+        fill_child(mut pair, 22, children[4 * half], children[4 * half + 2])
+        fill_child(mut pair, 58, children[4 * half + 1], children[4 * half + 3])
+        prover_isa.keccak_pair(mut pair, ROUND_CONSTANTS)
+        let (x, y) = squeeze_pair(pair)
+        out[2 * half] = x
+        out[2 * half + 1] = y
+    }
+    out
+}
+
+/// Absorb a word two bytes into lane `k` of a block and return the next lane. Leaf headers have
+/// 26 bytes, so every payload word straddles two lanes this way.
+@inline(always)
+priv fn absorb_pair(mut s: [simd<u64, 2>; 25], k: u64, x: u64, y: u64) -> u64 {
+    s[k] = s[k] ^ std.simd.u64x2.from_array([x << 16, y << 16])
+    let next = k + 1
+    if next == RATE_WORDS {
+        prover_isa.keccak_pair(mut s, ROUND_CONSTANTS)
+        next = 0
+    }
+    s[next] = s[next] ^ std.simd.u64x2.from_array([x >> 48, y >> 48])
+    next
+}
+
+/// The header of a leaf frame without its index, which belongs at byte 14.
+priv fn leaf_block(tree_id: u8, bytes: u32) -> [u64; 25] {
+    let s: [u64; 25] = [0; 25]
+    place(mut s, 0, Domain.Leaf.to_u8().to_u64())
+    place(mut s, 1, be32(3))
+    place(mut s, 5, be32(1))
+    place(mut s, 9, tree_id.to_u64())
+    place(mut s, 10, be32(8))
+    place(mut s, 22, be32(bytes))
+    s
+}
+
+/// Hash two leaves of the same length, `bytes` encoded.
+priv fn keccak_leaf_pair<T: field.Element>(
+    tree_id: u8, indices: [u64; 2], bytes: u32, left: [T], right: [T],
+) -> (Digest, Digest) {
+    let s = twice(leaf_block(tree_id, bytes))
+    place_pair(mut s, 14, indices[0].swap_bytes(), indices[1].swap_bytes())
+    let k = 3u64
+    for i in 0..left.len() {
+        for j in 0..field.Element.degree<T>() {
+            let (x, y) = (left[i].coefficient(j).to_u64(), right[i].coefficient(j).to_u64())
+            k = absorb_pair(mut s, k, x.swap_bytes(), y.swap_bytes())
+        }
+    }
+    s[k] = s[k] ^ std.simd.u64x2.splat(1 << 16)
+    s[RATE_WORDS - 1] = s[RATE_WORDS - 1] ^ std.simd.u64x2.splat(1 << 63)
+    prover_isa.keccak_pair(mut s, ROUND_CONSTANTS)
+    squeeze_pair(s)
+}

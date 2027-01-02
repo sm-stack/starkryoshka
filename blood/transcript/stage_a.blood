@@ -1,0 +1,257 @@
+/// Field-native Fiat-Shamir duplex over the width-16 permutation.
+namespace transcript.poseidon2
+
+/// Four canonical base elements.
+@derive(Copy, Eq, Default, Show)
+pub struct Digest { pub lanes: [field.Fp; 4] }
+
+/// All zero lanes.
+pub const Digest.ZERO: Digest = Digest { lanes: [field.Fp.ZERO; 4] }
+
+/// Encode a full Stage A commitment.
+pub fn Digest.encode(root: Digest) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4u64 {
+        let _ = std.slice.copy_from(mut out[8 * i..8 * i + 8], root.lanes[i].to_be_bytes())
+    }
+    out
+}
+
+/// Reject a noncanonical word in any lane.
+pub fn Digest.decode(bytes: [u8; 32]) -> Option<Digest> {
+    let d = Digest.ZERO
+    for i in 0..4u64 {
+        let word: [u8; 8] = [0; 8]
+        let _ = std.slice.copy_from(mut word, bytes[8 * i..8 * i + 8])
+        d.lanes[i] = field.Fp.from_be_bytes(word)?
+    }
+    .Some(d)
+}
+
+/// Extension challenges per permutation.
+pub const DRAWS: u64 = RATE / 3
+
+/// Overwrite-mode duplex with block-aligned messages.
+///
+/// Every message starts a fresh block: up to twelve lanes replace the rate, padded with zeros, and
+/// one permutation follows. A long message takes several blocks. The twelve output lanes hold four
+/// extension challenges. Drawing past them processes an empty block. A session continues from the
+/// four capacity lanes, which are also the context digest.
+///
+/// There are no labels or lengths in the state. The enclosing policy fixes the whole sequence of
+/// messages and draws, and must bind its description into the initial capacity with
+/// [[StageA.description]].
+pub struct StageA {
+    priv state: [field.Fp; 16]
+    /// Consumed output triples.
+    priv cursor: u64
+}
+
+/// The low `bits` bits of the canonical representative are zero.
+@inline
+priv fn meets_work(x: field.Fp, bits: u64) -> bool { x.to_u64().trailing_zeros() >= bits }
+
+/// Continue from a capacity value.
+pub fn StageA.new(capacity: Digest) -> StageA {
+    let t = StageA { state: [field.Fp.ZERO; 16], cursor: DRAWS }
+    for i in 0..4u64 { t.state[RATE + i] = capacity.lanes[i] }
+    t
+}
+
+/// A copy, to try several continuations.
+pub fn StageA.fork(t: StageA) -> StageA { StageA { state: t.state, cursor: t.cursor } }
+
+/// Hash the length-prefixed parts of a fixed protocol description.
+///
+/// Fails with `FrameOverflow` for oversized parts.
+pub fn StageA.description(parts: [[u8]]) -> Digest fails { transcript.TranscriptError } {
+    let tag = field.Fp.from_u64(0x5354_4147_4541_0003)
+    let t = StageA.new(Digest { lanes: [tag, field.Fp.from_u64(parts.len()), field.Fp.ZERO, field.Fp.ZERO] })
+    for part in parts { t.absorb_bytes(part)? }
+    t.capacity()
+}
+
+/// The capacity lanes.
+pub fn StageA.capacity(t: StageA) -> Digest {
+    Digest { lanes: [t.state[12], t.state[13], t.state[14], t.state[15]] }
+}
+
+/// Bind an explicit vector of base elements.
+pub fn StageA.absorb_base_fields(mut t: StageA, values: [field.Fp]) { t.message(values.len(), { i => values[i] }) }
+
+/// Absorb `n` lanes in as many blocks as they need, at least one.
+priv fn StageA.message(mut t: StageA, n: u64, lane: u64 -> field.Fp) {
+    let at = 0u64
+    loop {
+        for i in 0..RATE {
+            t.state[i] = if at + i < n { lane(at + i) } else { field.Fp.ZERO }
+        }
+        Poseidon2.permute(mut t.state)
+        at += RATE
+        if at >= n { break }
+    }
+    t.cursor = 0
+}
+
+/// The length, then big-endian groups of seven bytes.
+priv fn StageA.absorb_bytes(mut t: StageA, bytes: [u8]) fails { transcript.TranscriptError } {
+    if bytes.len() > 0xffff_ffff { fail .FrameOverflow }
+    t.message(1 + (bytes.len() + 6) / 7, { i =>
+        if i == 0 { field.Fp.from_u64(bytes.len()) } else { group(bytes, 7 * (i - 1)) }
+    })
+}
+
+/// Up to seven bytes from `at` on, left-aligned in the low 56 bits.
+priv fn group(bytes: [u8], at: u64) -> field.Fp {
+    let word = 0u64
+    for i in at..at + 7 { word = (word << 8) | (if i < bytes.len() { bytes[i].to_u64() } else { 0 }) }
+    field.Fp.from_u64(word)
+}
+
+priv fn StageA.draw(mut t: StageA) -> field.Ef {
+    if t.cursor == DRAWS { t.message(0, { _ => field.Fp.ZERO }) }
+    let i = 3 * t.cursor
+    t.cursor += 1
+    field.Ef.new(t.state[i], t.state[i + 1], t.state[i + 2])
+}
+
+/// Bind a nonce if it meets the work. The work lane belongs to the first triple, which is consumed.
+priv fn StageA.trial(t: StageA, nonce: u64, bits: u64) -> Option<StageA> {
+    let next = t.fork()
+    next.message(1, { _ => field.Fp.from_u64(nonce) })
+    if meets_work(next.draw().c[0], bits) { .Some(next) } else { .None }
+}
+
+impl transcript.Suite<Digest, StageA> for Poseidon2 {
+    fn compact() -> bool { true }
+    /// Continue the enclosing sponge. The base must already bind the mode, the relation and its
+    /// parameters.
+    fn session(mode: u8, base: Digest, kind: [u8]) -> StageA fails { transcript.TranscriptError } {
+        if mode > 1 { fail .InvalidMode }
+        StageA.new(base)
+    }
+    fn session_with(mode: u8, base: Digest, kind: [u8], params: [u8]) -> StageA fails { transcript.TranscriptError } {
+        if mode > 1 { fail .InvalidMode }
+        StageA.new(base)
+    }
+}
+
+impl transcript.Coins<Digest> for StageA {
+    fn state(t: StageA) -> Digest { t.capacity() }
+    fn absorb(mut t: StageA, label: [u8], round: u32, bytes: [u8]) fails { transcript.TranscriptError } {
+        t.absorb_bytes(bytes)?
+    }
+    fn absorb_digest(mut t: StageA, label: [u8], round: u32, d: Digest) fails { transcript.TranscriptError } {
+        t.absorb_base_fields(d.lanes)
+    }
+    fn absorb_fields(mut t: StageA, label: [u8], round: u32, values: [field.Ef]) fails { transcript.TranscriptError } {
+        t.message(3 * values.len(), { i => values[i / 3].c[i % 3] })
+    }
+    fn absorb_field(mut t: StageA, label: [u8], round: u32, value: field.Ef) fails { transcript.TranscriptError } {
+        t.absorb_base_fields(value.c)
+    }
+    fn challenge_field(mut t: StageA, label: [u8], round: u32) -> field.Ef fails { transcript.TranscriptError } { t.draw() }
+    fn challenge_fields(mut t: StageA, label: [u8], round: u32, mut out: [field.Ef]) fails { transcript.TranscriptError } {
+        for i in 0..out.len() { out[i] = t.draw() }
+    }
+    fn challenge_field_with_filter(mut t: StageA, label: [u8], round: u32, accept: field.Ef -> bool) -> field.Ef fails { transcript.TranscriptError } {
+        for _ in 0..1u64 << 32 {
+            let x = t.draw()
+            if accept(x) { return x }
+        }
+        fail .CounterOverflow
+    }
+    /// One output triple per index, using the low bits of its first lane.
+    fn challenge_indices(mut t: StageA, label: [u8], round: u32, width: u32, mut out: [u64]) fails { transcript.TranscriptError } {
+        if width > 32 { fail .InvalidDomainSize }
+        // p-1 is a multiple of every supported domain size.
+        for i in 0..out.len() {
+            let x = t.challenge_field_with_filter(b"", 0, { x => x.c[0] != field.Fp.MINUS_ONE })?
+            out[i] = x.c[0].to_u64() & ((1u64 << width) - 1)
+        }
+    }
+    fn verify_grinding(mut t: StageA, round: u32, bits: u32, nonce: u64) fails { transcript.TranscriptError } {
+        if bits > 63 { fail .InvalidDifficulty }
+        if nonce >= field.MODULUS { fail .InvalidNonce }
+        let .Some(next) = t.trial(nonce, bits.to_u64()) else { fail .InvalidNonce }
+        t = next
+    }
+    fn work(t: StageA, bits: u32) -> transcript.Work fails { transcript.TranscriptError } {
+        if bits > 63 { fail .InvalidDifficulty }
+        .StageA { capacity: t.capacity() }
+    }
+}
+
+/// Nonces per parallel sweep.
+const CHUNK: u64 = 262_144
+/// Nonces per job.
+const SPAN: u64 = 512
+
+/// The smallest canonical nonce whose block leaves `bits` trailing zero bits in the first lane.
+pub fn grind_stage_a(
+    capacity: Digest, bits: u32,
+) -> u64 needs { std.tasks.Tasks, transcript.Grinder } fails { transcript.TranscriptError } {
+    if transcript.Grinder.stage_a(capacity, bits)? is .Some(nonce) { return nonce }
+    // The image of the constant capacity block under the first step of the linear layer.
+    let image = capacity.lanes
+    external_block(mut image)
+    let lo = 0u64
+    while lo < field.MODULUS - CHUNK {
+        let best = std.sync.Atomic.new<u64>(std.u64.MAX)
+        std.tasks.for_n_unordered(CHUNK / SPAN, std.tasks.Tasks.width()) { job =>
+            let start = lo + job * SPAN
+            scan_span(image, bits.to_u64(), start, start + SPAN, best)
+        }
+        let found = best.load(.Relaxed)
+        if found != std.u64.MAX { return found }
+        lo += CHUNK
+    }
+    fail .NonceExhausted
+}
+
+/// The external layer of one block, without the sum over blocks.
+priv fn external_block(mut s: [field.Fp; 4]) {
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3])
+    let (ab, cd) = (a.add(b), c.add(d))
+    let sum = ab.add(cd)
+    s = [sum.add(b).add(ab), sum.add(b).add(c.double()), sum.add(d).add(cd), sum.add(d).add(a.double())]
+}
+
+/// The states of four one-word messages after the initial linear layer. `c` is the image of the
+/// capacity block. The two middle blocks are zero, so they have the same image.
+@inline(always)
+priv fn work_lanes(c: [field.Fp; 4], n: u64) -> [[field.Fp; 4]; 16] {
+    let lanes: [[field.Fp; 4]; 16] = [[field.Fp.ZERO; 4]; 16]
+    for l in 0..4u64 {
+        let a = field.Fp.from_u64(n + l)
+        let twice = a.double()
+        let image: [field.Fp; 4] = [twice, a, a, twice.add(a)]
+        for i in 0..4u64 {
+            let col = image[i].add(c[i])
+            lanes[i][l] = image[i].add(col)
+            lanes[4 + i][l] = col
+            lanes[8 + i][l] = col
+            lanes[12 + i][l] = c[i].add(col)
+        }
+    }
+    lanes
+}
+
+/// Lower `best` to the first valid nonce of `start..end`, which is a multiple of eight long. Gives
+/// up once another job found less.
+priv fn scan_span(c: [field.Fp; 4], bits: u64, start: u64, end: u64, best: std.sync.Atomic<u64>) {
+    let n = start
+    while n < end {
+        if n >= best.load(.Relaxed) { return }
+        let (first, second) = (work_lanes(c, n), work_lanes(c, n + 4))
+        grind_pair(mut first, mut second)
+        for l in 0..8u64 {
+            let x = if l < 4 { first[0][l] } else { second[0][l - 4] }
+            if meets_work(x, bits) {
+                transcript.lower(best, n + l)
+                return
+            }
+        }
+        n += 8
+    }
+}

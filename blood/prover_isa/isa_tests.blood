@@ -1,0 +1,94 @@
+namespace prover_isa
+
+/// Marsaglia's xorshift64, as in the Rust tests.
+@derive(Copy)
+priv struct XorShift { state: u64 }
+
+priv fn XorShift.next(mut r: XorShift) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+/// Shift-and-xor product over GF(2^64).
+priv fn slow_product(a: u64, b: u64) -> u64 {
+    let x = a
+    let out: u64 = 0
+    for bit in 0..64u64 {
+        if (b >> bit) & 1 == 1 { out ^= x }
+        x = (x << 1) ^ ((x >> 63) * 0x1b)
+    }
+    out
+}
+
+test "butterfly matches polynomial multiplication" {
+    let rng = XorShift { state: 0x91b4_fd31_5fac_0913 }
+    let edges: [u64; 4] = [0, 1, std.u64.MAX, 1 << 63]
+    let twists: Vec<u64> = edges.to_vec()
+    for _ in 0..128u64 { twists.push(rng.next()) }
+    for twist in twists {
+        let a: [u64; 96] = [0; 96]
+        let b: [u64; 96] = [0; 96]
+        for i in 0..96u64 { a[i] = rng.next() }
+        for i in 0..96u64 { b[i] = rng.next() }
+        for i in 0..4u64 { b[i] = edges[i] }
+        let (x, y) = (a, b)
+        assert butterfly_pmull(mut a, mut b, twist) == has_products()
+        for i in 0..96u64 {
+            x[i] ^= slow_product(twist, y[i])
+            y[i] ^= x[i]
+        }
+        assert a == x && b == y
+    }
+    let a: [u64; 3] = [1, 2, 3]
+    let b: [u64; 3] = [4, 5, 6]
+    assert !butterfly_pmull(mut a, mut b, 1)
+    assert !butterfly_pmull(mut a[..2], mut b, 1)
+    assert a == [1, 2, 3] && b == [4, 5, 6]
+}
+
+priv fn slow_cubic(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
+    let c: [u64; 5] = [0; 5]
+    for i in 0..3u64 {
+        for j in 0..3u64 { c[i + j] ^= slow_product(a[i], b[j]) }
+    }
+    [c[0] ^ c[3], c[1] ^ c[3] ^ c[4], c[2] ^ c[4]]
+}
+
+priv fn xor3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2]] }
+
+priv fn edge_or_random(mut rng: XorShift) -> u64 {
+    let x = rng.next()
+    match x % 7 {
+        0 => 0
+        1 => std.u64.MAX
+        2 => 1 << 63
+        _ => x
+    }
+}
+
+test "cubic products match shift and xor" {
+    let rng = XorShift { state: 0x91b4_fd31_5fac_0913 }
+    let sum = Wide.default()
+    let expected: [u64; 3] = [0; 3]
+    for _ in 0..512u64 {
+        let a: [u64; 3] = [0; 3]
+        let b: [u64; 3] = [0; 3]
+        for i in 0..3u64 { a[i] = edge_or_random(mut rng) }
+        for i in 0..3u64 { b[i] = edge_or_random(mut rng) }
+        let product = slow_cubic(a, b)
+        assert Wide.product(a, b).reduce() == product
+        let (x, y) = (Packed.new(a), Packed.new(b))
+        assert Wide.packed(x, y).reduce() == product
+        assert x.xor(y).limbs() == xor3(a, b)
+        assert Wide.square(a).reduce() == slow_cubic(a, a)
+        assert Wide.scaled(a, b[0]).reduce() == slow_cubic(a, [b[0], 0, 0])
+        let soft = soft_product(a[0], b[0])
+        assert soft.lo == a[0].clmul(b[0])
+        assert soft.hi == a[0].reverse_bits().clmul(b[0].reverse_bits()).reverse_bits() >> 1
+        sum = sum.xor(Wide.product(a, b))
+        expected = xor3(expected, product)
+        assert sum.reduce() == expected
+    }
+}

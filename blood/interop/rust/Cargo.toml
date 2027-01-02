@@ -1,0 +1,21 @@
+[package]
+name = "blood-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone, so the root workspace and its lockfile stay as they are.
+[workspace]
+
+[dependencies]
+starkryoshka-prover-isa = { path = "../../../prover/prover-isa" }
+starkryoshka-adapter-common = { path = "../../../adapters/statement" }
+starkryoshka-field = { path = "../../../core/field", features = ["std", "prover"] }
+starkryoshka-transcript = { path = "../../../core/transcript", features = ["prover"] }
+starkryoshka-merkle = { path = "../../../core/merkle", features = ["prover"] }
+rayon = "1.12"
+
+# Same settings as the release profile of the main workspace.
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,81 @@
+namespace field
+
+@derive(Copy)
+priv struct XorShift { seed: u64 }
+
+priv fn XorShift.next(mut r: XorShift) -> Fp {
+    r.seed ^= r.seed << 13
+    r.seed ^= r.seed >> 7
+    r.seed ^= r.seed << 17
+    Fp.from_u64(r.seed)
+}
+
+priv fn XorShift.cubic(mut r: XorShift) -> Ef {
+    let (a, b, c) = (r.next(), r.next(), r.next())
+    Ef.new(a, b, c)
+}
+
+priv fn lanewise(a: [Fp; 4], b: [Fp; 4], f: (Fp, Fp) -> Fp) -> [Fp; 4] {
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
+}
+
+test "packed arithmetic" {
+    let edges = [
+        Fp.ZERO, Fp.ONE, Fp.MINUS_ONE, Fp.HALF, Fp.from_u64(1 << 32), Fp.from_u64(0xffff_ffff),
+    ]
+    let rng = XorShift { seed: 0x32f3_9a67_91ef_ba13 }
+    let half32 = Fp.HALF.pow(32)
+    for i in 0..8192u64 {
+        let left = [edges[i % 6], rng.next(), Fp.MINUS_ONE, rng.next()]
+        let right = [edges[i / 6 % 6], rng.next(), rng.next(), Fp.ONE]
+        let (a, b) = (Packed.new(left), Packed.new(right))
+        assert a.add(b).unpack() == lanewise(left, right, { x, y => x.add(y) })
+        assert a.sub(b).unpack() == lanewise(left, right, { x, y => x.sub(y) })
+        assert a.mul(b).unpack() == lanewise(left, right, { x, y => x.mul(y) })
+        assert a.div_pow2(1).unpack() == lanewise(left, left, { x, _ => x.mul(Fp.HALF) })
+        assert a.div_pow2(32).unpack() == lanewise(left, left, { x, _ => x.mul(half32) })
+        assert Packed.sum16([a; 16]).unpack() == lanewise(left, left, { x, _ => x.mul(Fp.from_u64(16)) })
+
+        let w = [rng.next(), rng.next(), Fp.ONE, Fp.MINUS_ONE]
+        let (lo, hi) = butterfly(left, right, w)
+        assert lo == lanewise(left, right, { x, y => x.add(y) })
+        assert hi == lanewise(lanewise(left, right, { x, y => x.sub(y) }), w, { x, y => x.mul(y) })
+        let (lo2, hi2) = inverse_butterfly(left, right, w)
+        let scaled = lanewise(right, w, { x, y => x.mul(y) })
+        assert lo2 == lanewise(left, scaled, { x, y => x.add(y) })
+        assert hi2 == lanewise(left, scaled, { x, y => x.sub(y) })
+    }
+}
+
+test "packed cubic kernels" {
+    let rng = XorShift { seed: 0x32f3_9a67_91ef_ba13 }
+    for _ in 0..8192u64 {
+        let x = [rng.cubic(), rng.cubic(), Ef.ZERO, Ef.ONE]
+        let y = [rng.cubic(), rng.cubic(), Ef.MINUS_ONE, rng.cubic()]
+        let coin = rng.cubic()
+        let w = [rng.next(), rng.next(), Fp.ONE, Fp.MINUS_ONE]
+        let pairs = [x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]]
+        let folded = fold4(pairs, coin)
+        for j in 0..4u64 { assert folded[j] == x[j].add(y[j].sub(x[j]).mul(coin)) }
+
+        let table = [x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[0], y[1]]
+        let before = table
+        fold_in_place(mut table, coin)
+        for j in 0..5u64 {
+            assert table[j] == before[2 * j].add(coin.mul(before[2 * j + 1].sub(before[2 * j])))
+        }
+
+        let row = [x[0], x[1], x[2], x[3], coin]
+        let step = [y[0], y[1], y[2], y[3], coin]
+        let start = row
+        advance(mut row, step)
+        for j in 0..5u64 { assert row[j] == start[j].add(step[j]) }
+
+        let values = [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]
+        dif_ext(mut values, 0, 4, w)
+        for j in 0..4u64 {
+            assert values[j] == x[j].add(y[j])
+            assert values[4 + j] == x[j].sub(y[j]).scale(w[j])
+        }
+    }
+}
