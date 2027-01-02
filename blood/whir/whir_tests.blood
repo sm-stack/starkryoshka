@@ -1,0 +1,388 @@
+namespace whir
+
+/// A second suite, which ends every input with a suffix.
+struct Alternate { inner: transcript.Keccak256 }
+
+impl transcript.Hasher for Alternate {
+    fn fresh() -> Alternate { Alternate { inner: transcript.Hasher.fresh<transcript.Keccak256>() } }
+    fn update(mut h: Alternate, bytes: [u8]) { h.inner.update(bytes) }
+    fn finalize(move h: Alternate) -> transcript.Digest {
+        h.inner.update(b"alternate suite")
+        transcript.Hasher.finalize(move h.inner)
+    }
+}
+
+/// A suite whose leaves ignore their rows. So a proof can change its rows, and only the relations are left to refuse it.
+struct Blind { inner: transcript.Keccak256, fresh: bool, leaf: bool }
+
+impl transcript.Hasher for Blind {
+    fn fresh() -> Blind { Blind { inner: transcript.Hasher.fresh<transcript.Keccak256>(), fresh: true, leaf: false } }
+    fn update(mut h: Blind, bytes: [u8]) {
+        // A frame starts with the byte of its domain.
+        if h.fresh && bytes == [transcript.Domain.Leaf.to_u8()] { h.leaf = true }
+        h.fresh = false
+        if !h.leaf { h.inner.update(bytes) }
+    }
+    fn finalize(move h: Blind) -> transcript.Digest { transcript.Hasher.finalize(move h.inner) }
+}
+
+/// Base-valued points make later messages redundant and fail the rank gate.
+fn extension(i: u64) -> field.Ef {
+    field.Ef.new(field.Fp.from_u64(i), field.Fp.from_u64(i * i + 1), field.Fp.from_u64(i + 9))
+}
+
+/// `extension(2), extension(3), ..`
+fn test_point(n: u64) -> Vec<field.Ef> {
+    let out: Vec<field.Ef> = []
+    for i in 2..n + 2 { out.push(extension(i)) }
+    out
+}
+
+/// `a i^2 + b i + c`
+fn test_table(n: u64, a: u64, b: u64, c: u64) -> Vec<field.Fp> {
+    let out: Vec<field.Fp> = []
+    for i in 0..n { out.push(field.Fp.from_u64(a * i * i + b * i + c)) }
+    out
+}
+
+test "expanded buffers are for the pinned dual openings only" {
+    for p in [DUAL_N22, DUAL_N25, DUAL_N26, DUAL_N25_WORK18, DUAL_N26_WORK22] {
+        p.validate_suite(true)?
+        assert (try p.validate()) == .Err(.Params)
+        let none = [0u8, 0, 0, 0, 0]
+        for changed in [
+            WhirParams { batch_size: 1, ..p },
+            WhirParams { log_inv_rate: 4, ..p },
+            WhirParams { grinding_bits_queries: Rounds.of(none[..p.rounds()]), ..p },
+        ] { assert (try changed.validate_suite(true)) == .Err(.Params) }
+    }
+    for (p, terms) in [(DUAL_N26, MAX_TERMS), (DUAL_N22, 265), (DUAL_N25, 207)] {
+        let sum = p.rounds() - 1
+        for q in p.num_queries.list() { sum += q.to_u64() }
+        assert sum == terms
+    }
+    assert [DUAL_N25.height(0), DUAL_N25.height(1), DUAL_N25.height(2), DUAL_N25.height(3)] == [24, 22, 20, 18]
+    let folds = 0u32
+    for k in DUAL_N25.folding_factors.list() { folds += k.to_u32() }
+    assert DUAL_N25.log_degree - folds == 9
+}
+
+fn schedule(mode: WrapMode, batch_size: u8, frontier_depth: u8) -> WhirParams {
+    WhirParams {
+        log_degree: 10, log_inv_rate: 2, folding_factors: Rounds.of([3, 3]), domain_shrink: Rounds.of([2, 1]),
+        num_queries: Rounds.of([3, 2]), grinding_bits_queries: Rounds.of([4, 3]), num_ood_samples: Rounds.of([1]),
+        batch_size, constraint_degree: 3, hash_size_bits: 256, wrap_mode: mode, frontier_depth, min_zk_blinding_dof: 399,
+    }
+}
+
+fn digest_of(byte: u8) -> transcript.Digest {
+    let bytes: [u8; 32] = [byte; 32]
+    transcript.Digest { bytes }
+}
+
+fn check<H: transcript.Hasher + std.Storable>(
+    p: WhirParams, s: Statement<transcript.Digest>, frontier: Option<Vec<transcript.Digest>>, proof: [u8],
+) -> Result<(), Error> {
+    let nodes: Option<[transcript.Digest]> = .None
+    if frontier is .Some(v) { nodes = .Some(v[..]) }
+    try verify<Binary<H>, transcript.Digest, transcript.Transcript<H>>(p, s, nodes, proof)
+}
+
+fn exercise<H: transcript.Hasher + std.Storable>(p: WhirParams) -> transcript.Digest needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator, std.test.Asserts,
+} fails { Error } {
+    let (table, setup, point) = (test_table(1024, 1, 0, 7), test_table(1024, 0, 17, 3), test_point(10))
+    let (fixed, second): (Option<[field.Fp]>, field.Ef) = (.None, field.Ef.ZERO)
+    if p.batch_size == 2 {
+        fixed = .Some(setup[..])
+        second = evaluate(setup, point)?
+    }
+    let claims = [Claim { point, value: evaluate(table, point)?, setup: second }]
+    let committed = Committed.new<Binary<H>, transcript.Digest>(p, table, fixed)?
+    let ((witness_root, setup_root), made) = (committed.roots(), try committed.frontier())
+    let s = Statement { context: digest_of(7), setup_root, linear: .None, witness_root, claims }
+    let proof = committed.prove<Binary<H>, transcript.Digest, transcript.Transcript<H>>(s.context, claims)?
+    let frontier = made?
+    check<H>(p, s, frontier, proof)?
+    if p.batch_size == 1 && !p.zk() { mutations<H>(p, s, proof)? }
+    let wrong = [Claim { value: claims[0].value.add(field.Ef.ONE), ..claims[0] }]
+    assert check<H>(p, Statement { claims: wrong, ..s }, frontier, proof).is_err()
+    let misplaced: Option<Vec<transcript.Digest>> = if frontier is .Some(_) { .None } else { .Some([witness_root]) }
+    assert check<H>(p, s, misplaced, proof) == .Err(.Params)
+    let other = if p.zk() { WrapMode.NonZk } else { WrapMode.Zk }
+    assert check<H>(WhirParams { wrap_mode: other, ..p }, s, frontier, proof).is_err()
+    if frontier is .Some(nodes) {
+        let bad = nodes.clone()
+        bad[0].bytes[0] ^= 1
+        assert check<H>(p, s, .Some(bad), proof).is_err()
+    }
+    witness_root
+}
+
+test "private and public roundtrips" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        for mode in [WrapMode.NonZk, WrapMode.Zk] {
+            for (batch, depth) in [(1u8, 0u8), (2, 0), (2, 9)] {
+                let _ = exercise<transcript.Keccak256>(schedule(mode, batch, depth))?
+            }
+        }
+    }
+}
+
+/// The algebraic suite folds the public table to the end, where the verifier evaluates the weights of private claims.
+test "private openings of the algebraic suite" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        let p = WhirParams {
+            folding_factors: Rounds.of([3, 4]), domain_shrink: Rounds.of([1, 1]), min_zk_blinding_dof: 410, ..schedule(.Zk, 1, 0)
+        }
+        let (table, point) = (test_table(1024, 1, 0, 7), test_point(10))
+        let context = transcript.poseidon2.Digest { lanes: [field.Fp.TWO; 4] }
+        // Claims that share a suffix share its products.
+        let second = point.clone()
+        second[3] = second[3].add(field.Ef.ONE)
+        let claims = [
+            Claim { point, value: evaluate(table, point)?, setup: field.Ef.ZERO },
+            Claim { point: second, value: evaluate(table, second)?, setup: field.Ef.ZERO },
+        ]
+        let c = Committed.new<StageA, transcript.poseidon2.Digest>(p, table, .None)?
+        let (witness_root, setup_root) = c.roots()
+        let s = Statement { context, setup_root, linear: .None, witness_root, claims }
+        let proof = c.prove<StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(context, claims)?
+        verify<StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(p, s, .None, proof)?
+        let wrong = [claims[0], Claim { value: claims[1].value.add(field.Ef.ONE), ..claims[1] }]
+        let result = try verify<StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+            p, Statement { claims: wrong, ..s }, .None, proof)
+        assert result.is_err()
+    }
+}
+
+/// Paths and the transcript do not see the rows of the last round here.
+test "the last rows are bound to the final table" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        let (p, table, point) = (schedule(.NonZk, 1, 0), test_table(1024, 1, 0, 7), test_point(10))
+        let claims = [Claim { point, value: evaluate(table, point)?, setup: field.Ef.ZERO }]
+        let c = Committed.new<Binary<Blind>, transcript.Digest>(p, table, .None)?
+        let (witness_root, setup_root) = c.roots()
+        let s = Statement { context: digest_of(7), setup_root, linear: .None, witness_root, claims }
+        let proof = c.prove<Binary<Blind>, transcript.Digest, transcript.Transcript<Blind>>(s.context, claims)?
+        check<Blind>(p, s, .None, proof)?
+        // The rows, of eight elements each, and then at most two paths to a root of height seven.
+        let relations = 0u64
+        for back in 0..(2 * 7 * 32 + 2 * 8 * 24) / 8 {
+            let bad = proof.clone()
+            bad[proof.len() - 1 - 8 * back] ^= 1
+            let result = check<Blind>(p, s, .None, bad)
+            assert result.is_err()
+            if result == .Err(.Relation) { relations += 1 }
+        }
+        assert relations >= 8 * 3
+    }
+}
+
+test "a dual opening needs two tables" {
+    let (one, zero) = (digest_of(1), field.Ef.ZERO)
+    let d = Dual {
+        context: one, witness_root: one, setup_root: one, first_witness: zero, first_setup: zero, value_witness: zero, value_setup: zero,
+    }
+    let result = try verify_direct_dual<Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(
+        schedule(.NonZk, 1, 0), d, [], { _, _ => Result.Ok(field.Ef.ZERO) })
+    assert result is .Err(.Params)
+}
+
+test "alternate suite and fresh masks" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        let p = schedule(.Zk, 2, 9)
+        assert exercise<Alternate>(p)? != exercise<Alternate>(p)?
+        let _ = exercise<Alternate>(schedule(.NonZk, 2, 0))?
+    }
+}
+
+test "invalid schedules" {
+    let good = schedule(.Zk, 2, 9)
+    good.validate()?
+    for bad in [
+        WhirParams { hash_size_bits: 200, ..good },
+        WhirParams { min_zk_blinding_dof: 398, ..good },
+        WhirParams { min_zk_blinding_dof: 1025, ..good },
+        WhirParams { batch_size: 1, ..good },
+        WhirParams { num_ood_samples: Rounds.of([]), ..good },
+        WhirParams { grinding_bits_queries: Rounds.of([8]), ..good },
+        WhirParams { num_queries: Rounds.of([0, 2]), ..good },
+        WhirParams { num_queries: Rounds.of([65, 2]), ..good },
+        WhirParams { domain_shrink: Rounds.of([3, 1]), ..good },
+        WhirParams { folding_factors: Rounds.of([6, 1]), ..good },
+        WhirParams { log_degree: std.u32.MAX, ..good },
+        WhirParams { log_degree: 2, ..good },
+    ] { assert (try bad.validate()) == .Err(.Params) }
+}
+
+/// A Boolean point touches one logical entry. The next message of a fold would expose three coordinates protected by a
+/// single base mask.
+test "private boolean claim aborts" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        let oracle = Committed.new<Binary<transcript.Keccak256>, transcript.Digest>(
+            schedule(.Zk, 1, 0), Vec.filled(1024, field.Fp.ONE), .None)?
+        let claims = [Claim { point: Vec.filled(10, field.Ef.ZERO), value: field.Ef.ONE, setup: field.Ef.ZERO }]
+        let proof = try oracle.prove<Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(
+            digest_of(0), claims)
+        assert proof is .Err(.MaskRank)
+    }
+}
+
+fn mutations<H: transcript.Hasher + std.Storable>(
+    p: WhirParams, s: Statement<transcript.Digest>, proof: [u8],
+) needs { std.test.Asserts } fails { Error } {
+    // Two batches of folds, one root and one out-of-domain answer. Locate the final table by replaying the first round,
+    // to count its canonical siblings.
+    let st = initialize<Binary<H>, transcript.Digest, transcript.Transcript<H>>(p, s, .None, .None)?
+    let (wire, coins) = (Reader.new(proof), Vec.filled(3, field.Ef.ZERO))
+    wire.folds<transcript.Digest, transcript.Transcript<H>>(mut st, 0, mut coins, false)?
+    let root = wire.root<Binary<H>, transcript.Digest, transcript.Transcript<H>>()?
+    st.t.absorb_digest(b"root", 1, root) catch { e => fail .Transcript(e) }
+    let _ = ood<transcript.Digest, transcript.Transcript<H>>(mut st.t, 1, 7, 10)?
+    let answer = wire.element()?
+    st.t.absorb_field(b"answer", 1, answer) catch { e => fail .Transcript(e) }
+    let nonce = wire.integer()?
+    st.t.verify_grinding(0, 4, nonce) catch { e => fail .Transcript(e) }
+    let q = Queries.sample<transcript.Digest, transcript.Transcript<H>>(mut st.t, p, 0)?
+    let sibling = 208 + q.sorted.len() * 64
+    let final_start = sibling + 32 * sibling_count(q.sorted, 9, 1) + 144
+    for offset in [23u64, 47, 144, 199, 207, 208, sibling, final_start + 23, proof.len() - 1] {
+        let bad = proof.to_vec()
+        bad[offset] ^= 1
+        assert check<H>(p, s, .None, bad).is_err()
+    }
+    let bad = proof.to_vec()
+    let _ = std.slice.copy_from(mut bad[8..16], field.MODULUS_BE_BYTES)
+    assert check<H>(p, s, .None, bad) == .Err(.Encoding)
+    assert check<H>(p, s, .None, proof[..proof.len() - 1]).is_err()
+    let long = proof.to_vec()
+    long.push(0)
+    assert check<H>(p, s, .None, long) == .Err(.Encoding)
+}
+
+test "sparse batches" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        for mode in [WrapMode.NonZk, WrapMode.Zk] {
+            for (batch, depth) in [(1u8, 0u8), (2, 9)] { sparse<transcript.Keccak256>(mode, batch, depth)? }
+        }
+    }
+}
+
+fn sparse<H: transcript.Hasher + std.Storable>(mode: WrapMode, batch: u8, depth: u8) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator, std.test.Asserts,
+} fails { Error } {
+    let (table, setup, point, offset) = (test_table(1024, 0, 1, 0), test_table(1024, 0, 1, 0), test_point(10), 957u64)
+    let (weights, value): (Vec<field.Ef>, field.Ef) = ([], field.Ef.ZERO)
+    for j in 0..67u64 {
+        weights.push(field.Ef.from_u64(j + 1))
+        value = value.add(weights[j].scale(table[offset + j]))
+    }
+    let (linear, p) = (LinearClaim { offset, weights, value }, schedule(mode, batch, depth))
+    let (fixed, second): (Option<[field.Fp]>, field.Ef) = (.None, field.Ef.ZERO)
+    if batch == 2 {
+        fixed = .Some(setup[..])
+        second = evaluate(setup, point)?
+    }
+    let claims = [Claim { point, value: evaluate(table, point)?, setup: second }]
+    let oracle = Committed.new<Binary<H>, transcript.Digest>(p, table, fixed)?
+    let ((witness_root, setup_root), made) = (oracle.roots(), try oracle.frontier())
+    let s = Statement { context: digest_of(1), witness_root, setup_root, claims, linear: .Some(linear) }
+    let wire = oracle.prove_batch<Binary<H>, transcript.Digest, transcript.Transcript<H>>(s.context, claims, s.linear)?
+    let frontier = made?
+    if batch == 2 {
+        assert wire[..24] == value.to_be_bytes()
+        let bad = wire.clone()
+        bad[23] ^= 1
+        assert check<H>(p, s, frontier, bad).is_err()
+    }
+    check<H>(p, s, frontier, wire)?
+    assert check<H>(p, Statement { linear: .None, ..s }, frontier, wire).is_err()
+    let (wrong, changed) = (weights.clone(), value.to_be_bytes())
+    wrong[1] = field.Ef.from_u64(3)
+    changed[23] ^= 1
+    for bad in [
+        LinearClaim { offset: offset ^ 1, ..linear },
+        LinearClaim { weights: wrong, ..linear },
+        LinearClaim { value: field.Ef.from_be_bytes(changed) ?? value, ..linear },
+    ] { assert check<H>(p, Statement { linear: .Some(bad), ..s }, frontier, wire).is_err() }
+    for bad in [
+        LinearClaim { offset: std.u64.MAX, ..linear },
+        LinearClaim { offset: offset + 1, ..linear },
+        LinearClaim { weights: weights[..0], ..linear },
+    ] { assert check<H>(p, Statement { linear: .Some(bad), ..s }, frontier, wire) == .Err(.Claim) }
+    assert check<H>(schedule(mode, 3 - batch, 0), s, .None, wire).is_err()
+}
+
+test "direct projection and unit are both bound" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        direct<transcript.Keccak256>()?
+    }
+}
+
+fn direct<H: transcript.Hasher + std.Storable>() needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator, std.test.Asserts,
+} fails { Error } {
+    let (p, table, weights) = (schedule(.NonZk, 1, 0), test_table(1024, 0, 1, 1), Vec.filled(1024, field.Ef.ZERO))
+    weights[1023] = field.Ef.ONE
+    let (value, context) = (field.Ef.from_base(table[1023]), digest_of(91))
+    let oracle = Committed.new<Binary<H>, transcript.Digest>(p, table, .None)?
+    let root = oracle.roots().0
+    let proof = oracle.prove_direct<Binary<H>, transcript.Digest, transcript.Transcript<H>>(context, weights, value)?
+    for (claim, error, good) in [
+        (value, field.Ef.ZERO, true), (value.add(field.Ef.ONE), field.Ef.ZERO, false), (value, field.Ef.ONE, false),
+    ] {
+        // The last slot has all low and high coordinate bits set.
+        let result = try verify_direct<Binary<H>, transcript.Digest, transcript.Transcript<H>>(p, context, root, claim, proof,
+            { coins, poly => Result.Ok(field.product(coins).mul(poly[poly.len() - 1]).add(error)) })
+        assert result.is_ok() == good
+    }
+    table[0] = field.Fp.ZERO
+    let oracle = Committed.new<Binary<H>, transcript.Digest>(p, table, .None)?
+    let wrong = try oracle.prove_direct<Binary<H>, transcript.Digest, transcript.Transcript<H>>(context, weights, value)
+    assert wrong is .Err(.Claim)
+}
+
+test "terminal prefix is canonical" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        // Six folds leave sixteen blocks. Use the final slot of block seven.
+        let (table, weights) = (Vec.filled(1024, field.Fp.ZERO), Vec.filled(1024, field.Ef.ZERO))
+        for j in [0u64, 511] {
+            table[j] = field.Fp.ONE
+            weights[j] = field.Ef.ONE
+        }
+        let (root, full) = prefixed(table, weights, .None)?
+        let (_, short) = prefixed(table, weights, .Some(8))?
+        assert full.len() == short.len() + 8 * 24
+        check_prefix(root, short, .Some(8))?
+        check_prefix(root, full, .None)?
+        assert (try check_prefix(root, full, .Some(8))).is_err()
+        assert (try check_prefix(root, short, .None)).is_err()
+        for n in [0u64, 7, 17] {
+            assert (try prefixed(table, weights, .Some(n))).is_err()
+            let refused = try check_prefix(root, short, .Some(n))
+            assert refused == .Err(.Params) || n == 7 && refused.is_err()
+        }
+    }
+}
+
+fn prefixed(table: [field.Fp], weights: [field.Ef], prefix: Option<u64>) -> (transcript.Digest, Vec<u8>) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator,
+} fails { Error } {
+    let oracle = Committed.new<Binary<transcript.Keccak256>, transcript.Digest>(schedule(.NonZk, 1, 0), table, .None)?
+    let root = oracle.roots().0
+    let proof = oracle.prove_direct_prefix<Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(
+        digest_of(42), weights, field.Ef.ONE, field.Ef.TWO, prefix)?
+    (root, move proof)
+}
+
+fn check_prefix(root: transcript.Digest, proof: [u8], prefix: Option<u64>) fails { Error } {
+    verify_direct_prefix<Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(
+        schedule(.NonZk, 1, 0), digest_of(42), root, field.Ef.ONE, field.Ef.TWO, proof, prefix, { coins, poly =>
+            let low = field.Ef.ONE
+            for x in coins { low = low.mul(field.Ef.ONE.sub(x)) }
+            if std.slice.any(poly[8..], { v => v != field.Ef.ZERO }) { Result.Err(Error.Relation) } else {
+                Result.Ok(low.mul(poly[0]).add(field.product(coins).mul(poly[7])))
+            }
+        })?
+}

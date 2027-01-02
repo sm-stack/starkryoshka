@@ -1,0 +1,152 @@
+/// The Cantor basis of GF(2^64), its subspaces, and the additive transform between a polynomial's novel-basis coefficients
+/// and its values on a coset.
+///
+/// Adapted from leanVM, branch PCS-openings-aggregation, commit 651453c6, `crates/flock/src/quotient/domain.rs`, and from
+/// leanEthereum/leanPCS 67e63be3. MIT OR Apache-2.0.
+namespace membership
+
+pub const EXT_BASIS: u64 = 36
+
+/// `S(x) = x^2 + x`.
+pub fn s(x: u64) -> u64 { mul1(x, x) ^ x }
+
+/// The basis: `beta[0] = 1` and `S(beta[k]) = beta[k - 1]`.
+pub const BETA: [u64; 36] = cantor_basis()
+
+fn cantor_basis() -> [u64; 36] {
+    // `S` is linear over GF(2): reduce its matrix once, keeping what each pivot was made of.
+    let pivots: [[u64; 2]; 64] = [[0; 2]; 64]
+    for j in 0..64u64 {
+        let (image, source) = (s(1u64 << j), 1u64 << j)
+        while image != 0 {
+            let top = 63 - image.leading_zeros()
+            if pivots[top][0] == 0 {
+                pivots[top] = [image, source]
+                break
+            }
+            image ^= pivots[top][0]
+            source ^= pivots[top][1]
+        }
+    }
+    let beta: [u64; 36] = [1; 36]
+    for k in 1..EXT_BASIS {
+        let (image, source) = (beta[k - 1], 0u64)
+        while image != 0 {
+            let top = 63 - image.leading_zeros()
+            image ^= pivots[top][0]
+            source ^= pivots[top][1]
+        }
+        beta[k] = source & ~1
+    }
+    beta
+}
+
+/// Sums of the basis over the bits of each byte of an index.
+const POINTS: [[u64; 256]; 5] = point_tables()
+
+fn point_tables() -> [[u64; 256]; 5] {
+    let out: [[u64; 256]; 5] = [[0; 256]; 5]
+    for byte in 0..5u64 {
+        for low in 1..256u64 {
+            let bit = 8 * byte + low.trailing_zeros()
+            out[byte][low] = out[byte][low & (low - 1)] ^ (if bit < EXT_BASIS { BETA[bit] } else { 0 })
+        }
+    }
+    out
+}
+
+/// `B(i)`: the point of index `i`, the sum of `beta[k]` over its bits.
+@inline
+pub fn point(index: u64) -> u64 requires index >> EXT_BASIS == 0 {
+    POINTS[0][index & 255] ^ POINTS[1][(index >> 8) & 255] ^ POINTS[2][(index >> 16) & 255]
+        ^ POINTS[3][(index >> 24) & 255] ^ POINTS[4][index >> 32]
+}
+
+/// `w_k(x)` for `k < count`: `w_0 = x` and `w_(k+1) = S(w_k)`.
+pub fn chain(x: u64, count: u64) -> Vec<u64> {
+    let (out, w) = (Vec.with_capacity<u64>(count), x)
+    for _ in 0..count {
+        out.push(w)
+        w = s(w)
+    }
+    out
+}
+
+/// [[chain]] in the extension.
+pub fn chain3(x: [u64; 3], count: u64) -> Vec<[u64; 3]> {
+    let (out, w) = (Vec.with_capacity<[u64; 3]>(count), x)
+    for _ in 0..count {
+        out.push(w)
+        w = add3(mul3(w, w), w)
+    }
+    out
+}
+
+/// What the transform moves: words of the field, or elements of its extension.
+pub trait Module {
+    /// Add `by` times `b` to `a`.
+    fn add_scaled(a: Self, b: Self, by: u64) -> Self
+    fn add(a: Self, b: Self) -> Self
+}
+
+impl Module for u64 {
+    @inline(always)
+    fn add_scaled(a: u64, b: u64, by: u64) -> u64 { a ^ mul1(b, by) }
+    @inline(always)
+    fn add(a: u64, b: u64) -> u64 { a ^ b }
+}
+
+impl Module for [u64; 3] {
+    @inline(always)
+    fn add_scaled(a: [u64; 3], b: [u64; 3], by: u64) -> [u64; 3] { add3(a, scale3(b, by)) }
+    @inline(always)
+    fn add(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { add3(a, b) }
+}
+
+/// From coefficients to values on `offset` plus the span of the first basis elements, or back.
+pub fn transform<M: Module + std.Copy + std.Storable>(
+    mut data: [M], offset: u64, forward: bool,
+) requires data.len().popcount() == 1 {
+    let h = data.len().trailing_zeros()
+    let offsets = chain(offset, h)
+    for i in 0..h {
+        let k = if forward { h - 1 - i } else { i }
+        let half = 1u64 << k
+        for j in 0..data.len() / (2 * half) {
+            // `w_k` is constant on a block's low half.
+            layer(mut data[2 * j * half..2 * (j + 1) * half], offsets[k] ^ point(2 * j), forward)
+        }
+    }
+}
+
+@inline(always)
+fn layer<M: Module + std.Copy + std.Storable>(mut block: [M], lambda: u64, forward: bool) {
+    let half = block.len() / 2
+    for i in 0..half {
+        let (a, b) = (block[i], block[half + i])
+        if forward {
+            a = Module.add_scaled(a, b, lambda)
+            b = Module.add(b, a)
+        } else {
+            b = Module.add(b, a)
+            a = Module.add_scaled(a, b, lambda)
+        }
+        block[i] = a
+        block[half + i] = b
+    }
+}
+
+/// The value of the novel-basis coefficients `first`, `first + step`, .. at a point with these basis digits.
+pub fn evaluate(coefs: [u64], first: u64, step: u64, digits: [[u64; 3]]) -> [u64; 3] {
+    if digits.len() == 0 { return [coefs[first], 0, 0] }
+    let half = 1u64 << (digits.len() - 1)
+    let folded = Vec.with_capacity<[u64; 3]>(half)
+    for i in 0..half {
+        folded.push(add3([coefs[first + 2 * step * i], 0, 0], scale3(digits[0], coefs[first + step * (2 * i + 1)])))
+    }
+    for digit in digits[1..] {
+        half /= 2
+        for i in 0..half { folded[i] = add3(folded[2 * i], mul3(digit, folded[2 * i + 1])) }
+    }
+    folded[0]
+}

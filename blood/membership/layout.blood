@@ -1,0 +1,83 @@
+/// The two committed tables. `W` uses a random low half and partners. `T` uses the kernel of the fixed limb weights
+/// `(1, Y^2, Y, Y^3)` and four unconstrained partner slots.
+namespace membership
+
+/// The numbers of the mask streams.
+const STREAM_W: u64 = 1u64 << 56
+const STREAM_T: u64 = 2u64 << 56
+const STREAM_PADDING: u64 = 3u64 << 56
+
+/// Words of a slot that share a mask stream.
+const MASK_CHUNK: u64 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Full, Pruned }
+
+/// The table `W` of `4 * data.len()` words: in lane `l` of 64, a random low half, and a high half that holds group `l / 2` of
+/// the data, or random words if `l` is odd.
+fn masked_witness(data: [u64], key: [u8; 32], mode: Mode) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (half, full) = (data.len() / 32, mode == .Full)
+    let table: Vec<u64> = Vec.filled(4 * data.len(), 0)
+    std.tasks.par_for_chunks_mut(mut table, 2 * half) { lane, mut block =>
+        if full || w_lane_masked(lane) {
+            let group = lane / 2
+            chacha.ChaCha12.stream(key, STREAM_W + lane).fill(0, mut block[..if full { half } else { RUN }])
+            if lane % 2 == 0 {
+                let _ = std.slice.copy_from(mut block[half..], data[group * half..(group + 1) * half])
+            } else {
+                let n = if full || dense(group) { half } else { H_RUN }
+                chacha.ChaCha12.stream(key, STREAM_W + 64 + lane).fill(0, mut block[half..half + n])
+            }
+        }
+    }
+    table
+}
+
+/// The table `T` of `32 n` words for three coefficient columns of `n` elements, `A0`, `A1` and `B0`, and the constant `B1`.
+fn copy_table(
+    a0: [[u64; 3]], a1: [[u64; 3]], b0: [[u64; 3]], b1: [u64; 3], key: [u8; 32], mode: Mode,
+) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (run, full) = (a0.len() / 8, mode == .Full)
+    let out: Vec<u64> = Vec.filled(32 * a0.len(), 0)
+    std.tasks.par_for_chunks_mut(mut out, 4 * run) { lane, mut slots =>
+        let group = lane / 2
+        if lane % 2 == 0 && group < 24 {
+            let (part, at) = (group / 8, (group % 8) * run)
+            for i in 0..run {
+                let x = if part == 0 { a0[at + i] } else if part == 1 { a1[at + i] } else { b0[at + i] }
+                slots[i] = x[0]
+                slots[2 * run + i] = x[1]
+                slots[run + i] = x[2]
+            }
+        }
+        if lane == 48 {
+            slots[0] = b1[0]
+            slots[2 * run] = b1[1]
+            slots[run] = b1[2]
+        }
+        if full || t_lane_masked(lane) { mask_slots(mut slots, lane, if full || dense(group) { run } else { std.num.min(RUN, run) }, key) }
+    }
+    out
+}
+
+/// Mask the first `len` words of the four slots of a lane of `T`.
+fn mask_slots(mut slots: [u64], lane: u64, len: u64, key: [u8; 32]) {
+    let (run, start) = (slots.len() / 4, 0u64)
+    let words: Vec<u64> = Vec.filled(if lane % 2 == 0 { std.num.min(len, MASK_CHUNK) } else { 0 }, 0)
+    while start < len {
+        let n = std.num.min(len - start, MASK_CHUNK)
+        let rng = chacha.ChaCha12.stream(key, STREAM_T + (lane << 24) + start / MASK_CHUNK)
+        if lane % 2 == 1 {
+            for f in 0..4u64 { rng.fill(f * n, mut slots[f * run + start..f * run + start + n]) }
+        } else {
+            // The kernel is (1, 0, 1, 1), since 1 + Y + Y^3 = 0.
+            rng.fill(0, mut words[..n])
+            for i in 0..n {
+                slots[start + i] ^= words[i]
+                slots[2 * run + start + i] ^= words[i]
+                slots[3 * run + start + i] ^= words[i]
+            }
+        }
+        start += n
+    }
+}

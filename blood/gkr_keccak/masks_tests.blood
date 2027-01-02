@@ -583,7 +583,7 @@ priv fn check_first_block() needs { std.tasks.Tasks, std.test.Asserts } {
     for case in [[14u64, 2], [14, 4], [15, 2], [15, 4]] {
         let (m, rate) = (case[0], case[1])
         let (count, data) = (1u64 << (m - 4), Vec.filled(1u64 << m, 0u64))
-        let (a, b) = (masked(data, ChaCha12.new([5; 32]), 0), masked(data, ChaCha12.new([8; 32]), 0))
+        let (a, b) = (masked(data, chacha.ChaCha12.new([5; 32]), 0), masked(data, chacha.ChaCha12.new([8; 32]), 0))
         let delta = Vec.filled(64 * count, 0u64)
         for i in 0..count { for j in 0..64u64 { delta[64 * i + j] = a[j * count + i] ^ b[j * count + i] } }
         for coset in 0..1u64 << rate {

@@ -1,0 +1,45 @@
+namespace chacha
+
+/// The words of a stream from the start, one block at a time.
+@overflow(wrap)
+fn reference(seed: [u8; 32], number: u64, count: u64) -> Vec<u64> {
+    let (out, block): (Vec<u64>, u64) = ([], 0)
+    while out.len() < count {
+        let start: [u32; 16] = [0; 16]
+        let constants: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+        for i in 0..4u64 { start[i] = constants[i] }
+        for i in 0..8u64 { start[4 + i] = std.bytes.load_u32_le(seed, 4 * i) }
+        start[12] = (block & 0xffff_ffff).to_u32()
+        start[13] = (block >> 32).to_u32()
+        start[14] = (number & 0xffff_ffff).to_u32()
+        start[15] = (number >> 32).to_u32()
+        let s = start
+        for _ in 0..6u64 {
+            for q in [[0u64, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]] {
+                for turn in [[16u32, 12], [8, 7]] {
+                    s[q[0]] += s[q[1]]
+                    s[q[3]] = (s[q[3]] ^ s[q[0]]).rotate_left(turn[0])
+                    s[q[2]] += s[q[3]]
+                    s[q[1]] = (s[q[1]] ^ s[q[2]]).rotate_left(turn[1])
+                }
+            }
+        }
+        for i in 0..8u64 { out.push((s[2 * i] + start[2 * i]).to_u64() | ((s[2 * i + 1] + start[2 * i + 1]).to_u64() << 32)) }
+        block += 1
+    }
+    out.truncate(count)
+    out
+}
+
+test "every part of the stream is seekable" {
+    for number in [0u64, 3u64 << 56, 0x0102_0304_0506_0708] {
+        let (rng, all) = (ChaCha12.stream([29; 32], number), reference([29; 32], number, 700))
+        for at in [0u64, 1, 7, 8, 63, 64, 65, 200] {
+            for len in [0u64, 1, 7, 8, 9, 63, 64, 65, 130, 500] {
+                let out: Vec<u64> = Vec.filled(len, 0)
+                rng.fill(at, mut out)
+                assert out[..] == all[at..at + len]
+            }
+        }
+    }
+}

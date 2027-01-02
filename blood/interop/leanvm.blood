@@ -406,7 +406,7 @@ priv fn layout_vectors(mut out: str) needs { leanvm_verifier.Trace } fails { lea
 }
 
 /// Every cell of a witness, in order.
-priv fn witness_lines(mut out: str, name: str, w: leanvm_verifier.Witness) {
+fn witness_lines(mut out: str, name: str, w: leanvm_verifier.Witness) {
     let prefix = "leanvm.witness.$name"
     listed(mut out, "$prefix.quotients") { mut t => for q in w.quotients { for x in q { t.bytes.push_bytes(le4(x)) } } }
     listed(mut out, "$prefix.cells") { mut t =>

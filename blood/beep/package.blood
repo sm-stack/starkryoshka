@@ -1,0 +1,8 @@
+Package {
+    name: "beep"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "transcript" }
+        Dep { name: "merkle" }
+    ]
+}

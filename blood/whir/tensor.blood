@@ -1,0 +1,12 @@
+/// Product weights, which a prover never expands.
+namespace whir
+
+/// One product term of a linear functional: the weight of the coefficient at `row + rows.len() * col` is
+/// `rows[row] * cols[col]`.
+@derive(Copy)
+pub struct Tensor {
+    /// Weights of the low index bits.
+    pub rows: [field.Ef]
+    /// Weights of the high index bits. Missing entries are zero.
+    pub cols: [field.Ef]
+}

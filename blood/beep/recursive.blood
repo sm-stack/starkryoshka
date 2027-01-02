@@ -1,0 +1,304 @@
+/// Fixed core commitment, using the two BEEP codes with 128 and 32 rows.
+///
+/// [[reduce]] performs the public part of the reduction. Its result is a set of obligations, **not** an acceptance
+/// decision. The L1 verifier binds the machine transcript, both weighted sums of authenticated leaves, the final
+/// polynomial digest and the last multilinear value.
+namespace beep.recursive
+
+/// Number of queries, counting repetitions.
+pub const Q: [u64; 2] = [14, 10]
+/// Keccak work before drawing the two query vectors.
+pub const WORK: [u32; 2] = [24, 21]
+/// Bytes crossing the recursive boundary.
+pub const PUBLIC: u64 = 5008
+/// Machine challenges and openings between the DEEP samples and the folds.
+pub const MACHINE: u64 = 107
+/// First-round interleaving log.
+pub const K: u64 = 7
+/// Two folding rounds followed by a terminal quadratic sumcheck.
+pub const N: u64 = 19
+/// Pinned width of the final polynomial.
+pub const LAST: u64 = 128
+/// Bytes of the statement that the transcript binds.
+pub const STATEMENT: u64 = 65
+
+fn start(statement: [u8], root: transcript.Digest) -> transcript.Transcript<transcript.Keccak256> fails { beep.Error } {
+    if statement.len() != STATEMENT { fail .Encoding }
+    // This inner domain is part of the verified Tarn wire format (Front.lean).
+    let t = transcript.Transcript.init_with_mode<transcript.Keccak256>(
+        0, 0, 0, root, transcript.Digest.ZERO, b"starkryoshka/b1/core/v1",
+    ) catch { e => fail .Transcript(e) }
+    t.absorb(b"publics", 0, statement) catch { e => fail .Transcript(e) }
+    t
+}
+
+/// Public obligations of the two rounds and the seven terminal folds.
+@derive(Eq)
+pub struct Reduction {
+    /// State bound by the machine before deriving its bus challenges.
+    pub seed: transcript.Digest
+    /// Machine Fiat-Shamir draws and openings, checked by the L1 verifier.
+    pub machine: Vec<field.Ef>
+    /// Merkle commitments.
+    pub roots: [transcript.poseidon2.Digest; 2]
+    /// Final coefficient commitment.
+    pub closing: transcript.poseidon2.Digest
+    /// In-order queries of both rounds.
+    pub indices: [Vec<u64>; 2]
+    /// Point of the projected functional.
+    pub coins: Vec<field.Ef>
+    /// Batch challenges. The first leaf has weight `gamma^5`.
+    pub gamma: [field.Ef; 2]
+    /// Claimed weighted sums of folded leaves.
+    pub sums: [field.Ef; 2]
+    /// Multilinear evaluation of the committed final coefficients.
+    pub v: field.Ef
+}
+
+fn decode(d: transcript.Digest) -> transcript.poseidon2.Digest fails { beep.Error } {
+    let .Some(out) = transcript.poseidon2.Digest.decode(d.bytes) else { fail .Encoding }
+    out
+}
+
+/// Draw the queries and the batching coin of a round after its work.
+fn queries(
+    mut t: transcript.Transcript<transcript.Keccak256>, r: u64,
+) -> (Vec<u64>, field.Ef) fails { beep.Error } {
+    let drawn = beep.draw_queries(mut t, r, 22 - r.to_u32(), Q[r])?
+    (drawn, beep.draw(mut t, b"beep/gamma", r)?)
+}
+
+/// Weights at the coins of the out-of-domain points and the queries of round `r`.
+fn suffix(r: u64, coins: [field.Ef], z: [field.Ef; 4], drawn: [u64], gamma: field.Ef) -> field.Ef {
+    let (acc, g) = (field.Ef.ZERO, gamma)
+    for x in z {
+        acc = acc.add(g.mul(beep.eq_powers(coins, x)))
+        g = g.mul(gamma)
+    }
+    for index in drawn {
+        acc = acc.add(g.mul(beep.eq_powers(coins, field.Ef.from_base(beep.point(beep.TREE[r], index)))))
+        g = g.mul(gamma)
+    }
+    acc
+}
+
+/// Replay the transcript of the commitment and check the terminal identity. The caller must also check every returned
+/// obligation. `project(machine, coins)` is the caller's functional at the coins.
+///
+/// Rejects invalid encodings, work or terminal equations.
+pub fn reduce(
+    statement: [u8], raw: [u8], project: ([field.Ef], [field.Ef]) -> field.Ef,
+) -> Reduction fails { beep.Error } {
+    let r = beep.Reader.new(raw)
+    let root = transcript.Digest { bytes: r.word()? }
+    let t = start(statement, root)?
+    let (z0, b0) = beep.draw_samples(mut t, b"beep/z0", b"beep/b0", K)?
+    let y0 = r.four()?
+    beep.bind(mut t, b"beep/y0", 0, y0)?
+    let seed = t.state()
+    let machine = r.exts(MACHINE)?
+    beep.bind(mut t, b"machine", 0, machine)?
+    let claim = beep.horner(machine[22..106], machine[106])
+    let coins = r.sumcheck(mut t, mut claim, 0, b0, mut y0)?
+    let next = transcript.Digest { bytes: r.word()? }
+    beep.bind_root(mut t, b"beep/root1", next)?
+    let roots = [decode(root)?, decode(next)?]
+    let (z1, b1) = beep.draw_samples(mut t, b"beep/z1", b"beep/b1", beep.FOLD)?
+    let y1 = r.four()?
+    beep.bind(mut t, b"beep/y1", 0, y1)?
+
+    beep.check_work(mut t, 0, WORK[0], r.integer()?)?
+    let (first, gamma0) = queries(mut t, 0)?
+    let sum0 = leaf_sum(mut r, mut t, mut claim, 0, y0, gamma0)?
+    coins.append_copy(r.sumcheck(mut t, mut claim, K, b1, mut y1)?)
+    let last = transcript.Digest { bytes: r.word()? }
+    let closing = decode(last)?
+    beep.bind_root(mut t, b"beep/pf", last)?
+
+    beep.check_work(mut t, 1, WORK[1], r.integer()?)?
+    let (second, gamma1) = queries(mut t, 1)?
+    let sum1 = leaf_sum(mut r, mut t, mut claim, 1, y1, gamma1)?
+    for j in K + beep.FOLD..N { coins.push(r.closing(mut t, mut claim, j)?) }
+    let v = r.ext()?
+    let w = project(machine, coins)
+    w = w.add(suffix(0, coins[K..], z0, first, gamma0)).add(suffix(1, coins[K + beep.FOLD..], z1, second, gamma1))
+    if !r.done() || claim != v.mul(w) { fail .Rejected }
+    Reduction {
+        seed, machine: move machine, roots, closing, indices: [move first, move second], coins: move coins,
+        gamma: [gamma0, gamma1], sums: [sum0, sum1], v,
+    }
+}
+
+/// Batch the folded answers and the claimed sum over the opened leaves into the claim. Returns the sum.
+fn leaf_sum(
+    mut r: beep.Reader, mut t: transcript.Transcript<transcript.Keccak256>, mut claim: field.Ef, round: u64,
+    y: [field.Ef; 4], gamma: field.Ef,
+) -> field.Ef fails { beep.Error } {
+    let g = gamma
+    for x in y {
+        claim = claim.add(g.mul(x))
+        g = g.mul(gamma)
+    }
+    let sum = r.ext()?
+    claim = claim.add(sum)
+    beep.bind(mut t, b"leafsum", round, [sum])?
+    sum
+}
+
+/// The prover state after the first out-of-domain samples, before the machine challenges.
+pub linear struct Commitment {
+    priv table: Vec<field.Fp>
+    /// The same entries by row.
+    priv polys: Vec<field.Fp>
+    priv tree: beep.Quaternary
+    priv t: transcript.Transcript<transcript.Keccak256>
+    priv z: [field.Ef; 4]
+    priv beta: Vec<field.Ef>
+    priv rows: Vec<field.Ef>
+    priv out: Vec<u8>
+}
+
+/// Commit the core table and absorb its four combined answers.
+///
+/// Rejects a wrong table length, encoding or transcript error.
+pub fn Commitment.new(
+    statement: [u8], move table: Vec<field.Fp>,
+) -> Commitment needs { std.tasks.Tasks, std.sys.Fs, transcript.Phases, beep.Domains, beep.Encoder } fails { beep.Error } {
+    if table.len() != 1u64 << N { fail .Params }
+    let timer = transcript.phase("beep_commit")
+    defer timer.finish()
+    let polys = beep.by_row(table, 1u64 << K)
+    let tree = beep.Quaternary.commit(0, polys, beep.WIDTH0)?
+    timer.next("beep_deep")
+    match try answer(statement, tree.root, polys) {
+        .Ok(a) => {
+            let Answered { t, z, beta, rows, out } = move a
+            Commitment {
+                table: move table, polys: move polys, tree: move tree, t: move t, z, beta: move beta, rows: move rows,
+                out: move out,
+            }
+        }
+        .Err(e) => {
+            tree.release()
+            fail e
+        }
+    }
+}
+
+/// The start of a transcript with the samples of round 0.
+struct Answered {
+    t: transcript.Transcript<transcript.Keccak256>
+    z: [field.Ef; 4]
+    beta: Vec<field.Ef>
+    rows: Vec<field.Ef>
+    out: Vec<u8>
+}
+
+fn answer(
+    statement: [u8], root: transcript.Digest, polys: [field.Fp],
+) -> Answered needs { std.tasks.Tasks } fails { beep.Error } {
+    let t = start(statement, root)?
+    let (z, beta) = beep.draw_samples(mut t, b"beep/z0", b"beep/b0", K)?
+    let (rows, out): (Vec<field.Ef>, Vec<u8>) = ([], root.bytes[..].to_vec())
+    for x in z { rows.append_copy(beep.rows_at(polys, beep.WIDTH0, x)) }
+    let y = beep.combine(beta, rows)
+    beep.bind(mut t, b"beep/y0", 0, y)?
+    beep.write(mut out, y)
+    Answered { t: move t, z, beta: move beta, rows: move rows, out: move out }
+}
+
+/// State that seeds the fixed machine.
+pub fn Commitment.seed(c: Commitment) -> transcript.Digest { c.t.state() }
+
+/// Give up before the opening.
+pub fn Commitment.release(move c: Commitment) needs { std.sys.Fs, beep.Encoder } {
+    let Commitment { tree, .. } = move c
+    tree.release()
+}
+
+/// Open the machine projection `<w, table> = claim`.
+///
+/// Returns the public bytes and a private tape of sorted distinct leaves, multipaths and coefficients. Rejects a
+/// malformed reduction, a bad claim or a failed commitment.
+pub fn Commitment.open(
+    move c: Commitment, machine: [field.Ef], capacity: transcript.poseidon2.Digest, move w: Vec<field.Ef>, claim: field.Ef,
+) -> (Vec<u8>, Vec<u8>) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder,
+} fails { beep.Error } {
+    let Commitment { table, polys: polys0, tree: tree0, t, z: z0, beta: b0, rows: early, out } = move c
+    defer tree0.release()
+    if machine.len() != MACHINE || w.len() != table.len() { fail .Params }
+    let (s, tape): (beep.State<transcript.Keccak256>, Vec<u8>) = (beep.State { t: move t, out: move out, f: [], w: move w, claim }, [])
+    beep.write(mut s.out, machine)
+    beep.bind(mut s.t, b"machine", 0, machine)?
+    let timer = transcript.phase("beep_sumcheck")
+    defer timer.finish()
+    let _ = s.sumcheck(.Some(table[..]), 0, b0, mut early)?
+
+    timer.next("beep_commit")
+    let polys1 = beep.limbs_by_row(s.f)
+    let tree1 = beep.Quaternary.commit(1, polys1, beep.WIDTH1)?
+    defer tree1.release()
+    s.out.push_bytes(tree1.root.bytes)
+    beep.bind_root(mut s.t, b"beep/root1", tree1.root)?
+    timer.next("beep_deep")
+    let (z1, b1) = beep.draw_samples(mut s.t, b"beep/z1", b"beep/b1", beep.FOLD)?
+    let late = beep.answers_of(s.f, z1)
+    let y1 = beep.combine(b1, late)
+    beep.write(mut s.out, y1)
+    beep.bind(mut s.t, b"beep/y1", 0, y1)?
+
+    let drawn = s.batch_round(mut timer, 0, z0, early)?
+    open_leaves(mut tape, 0, polys0, beep.WIDTH0, tree0, move drawn)?
+    timer.next("beep_sumcheck")
+    let _ = s.sumcheck(.None, K, b1, mut late)?
+    let sponge = transcript.poseidon2.StageA.new(capacity)
+    transcript.Coins.absorb_fields(mut sponge, b"", 0, s.f) catch { e => fail .Transcript(e) }
+    let closing = transcript.Digest { bytes: sponge.capacity().encode() }
+    s.out.push_bytes(closing.bytes)
+    beep.bind_root(mut s.t, b"beep/pf", closing)?
+    beep.write(mut tape, s.f)
+
+    drawn = s.batch_round(mut timer, 1, z1, late)?
+    open_leaves(mut tape, 1, polys1, beep.WIDTH1, tree1, move drawn)?
+    timer.next("beep_sumcheck")
+    for j in K + beep.FOLD..N { s.closing(j)? }
+    if s.claim != s.f[0].mul(s.w[0]) { fail .Rejected }
+    beep.write(mut s.out, [s.f[0]])
+    let beep.State { out: bytes, .. } = move s
+    (bytes, tape)
+}
+
+/// Grind, draw the queries of a round and batch the folded answers and leaves into the claim. Returns the queries.
+fn beep.State.batch_round(
+    mut s: beep.State<transcript.Keccak256>, mut timer: transcript.Phase, round: u64, z: [field.Ef; 4], folded: [field.Ef],
+) -> Vec<u64> needs { std.tasks.Tasks, transcript.Grinder, transcript.Phases } fails { beep.Error } {
+    timer.next("beep_grind")
+    s.out.push_u64_be(s.t.grind(round.to_u32(), WORK[round]) catch { e => fail .Transcript(e) })
+    timer.next("beep_open")
+    let (drawn, gamma) = queries(mut s.t, round)?
+    let (points, values) = (z[..].to_vec(), folded.to_vec())
+    let (sum, coeff) = (field.Ef.ZERO, gamma.pow(5))
+    for index in drawn {
+        let x = field.Ef.from_base(beep.point(beep.TREE[round], index))
+        let v = beep.horner(s.f, x)
+        sum = sum.add(coeff.mul(v))
+        coeff = coeff.mul(gamma)
+        points.push(x)
+        values.push(v)
+    }
+    let _ = s.batch(gamma, points, values)
+    beep.write(mut s.out, [sum])
+    beep.bind(mut s.t, b"leafsum", round, [sum])?
+    drawn
+}
+
+/// Append the distinct leaves at the queries, in order, and their siblings.
+fn open_leaves(
+    mut tape: Vec<u8>, round: u64, polys: [field.Fp], n: u64, tree: beep.Quaternary, move drawn: Vec<u64>,
+) needs { std.tasks.Tasks, std.sys.Fs, beep.Encoder } fails { beep.Error } {
+    drawn.sort_unstable()
+    drawn.dedup()
+    tape.push_bytes(beep.payloads(round, polys, n, drawn))
+    for d in tree.siblings(drawn)? { tape.push_bytes(d.bytes) }
+}

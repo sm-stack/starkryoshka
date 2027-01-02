@@ -23,7 +23,7 @@ impl Channel for Sender {
 
 /// The full layout of Theorem 1: of four parts of every table, the second holds data and the others are random. `at`
 /// is the next position in the random stream, which moves over all words of the layout.
-priv fn masked(data: [u64], rng: ChaCha12, at: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+priv fn masked(data: [u64], rng: chacha.ChaCha12, at: u64) -> Vec<u64> needs { std.tasks.Tasks } {
     let len = std.num.max(data.len(), 1u64 << 14)
     let out: Vec<u64> = Vec.filled(4 * len, 0)
     let half = len / 32
@@ -45,7 +45,7 @@ priv struct Prepared<R> { committed: leanpcs.Committed<R>, tables: Tables }
 
 /// The random parts of a table: the packed table itself, and the masks with the products of `products`.
 priv fn randomize(
-    move batch: KeccakBatch, rng: ChaCha12, width: u64, products: [[u64; 3]],
+    move batch: KeccakBatch, rng: chacha.ChaCha12, width: u64, products: [[u64; 3]],
 ) -> Tables needs { std.tasks.Tasks } {
     let count = batch.table.len()
     let stride = lane_stride(count)
@@ -100,7 +100,7 @@ priv fn prepare<
 ) -> Prepared<R> needs {
     leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
 } fails { leanvm_verifier.VerifierError } {
-    let rng = ChaCha12.new(seed)
+    let rng = chacha.ChaCha12.new(seed)
     let tables = randomize(move batch, rng, width, products)
     let words = tables.arrange(domain)?
     let layout = masked(words, rng, tables.packed.len() + 3 * tables.masks.len())

@@ -1,0 +1,10 @@
+Package {
+    name: "membership"
+    deps: [
+        Dep { name: "prover_isa" }
+        Dep { name: "transcript" }
+        Dep { name: "leanvm_verifier" }
+        Dep { name: "leanpcs" }
+        Dep { name: "chacha" }
+    ]
+}

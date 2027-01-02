@@ -1,0 +1,75 @@
+/// Optional Stage A prover operations. The host owns the transcript and the wire format.
+namespace whir
+
+/// Coefficients in increasing monomial order.
+@derive(Copy)
+pub enum Coefficients {
+    /// Of a base commitment.
+    Base([field.Fp])
+    /// Of a folded commitment.
+    Cubic([field.Ef])
+}
+
+/// Rows of sixteen values in coefficient order, and the missing children bottom up, by parent and lane.
+pub struct Opened { pub rows: Vec<field.Fp>, pub siblings: Vec<transcript.poseidon2.Digest> }
+
+/// The inner product with a tensor and the session of its first sumcheck.
+@derive(Copy)
+pub struct Projection { pub value: field.Ef, pub session: u64 }
+
+/// A device. Trees and sessions are handles that it gives out. A tree is complete, including the children that a pruned
+/// CPU tree omits. A session holds a pair of coefficients and weights across consecutive coins. Where an operation
+/// returns an option, `.None` selects the CPU.
+pub service Accelerator default Accelerator.Cpu {
+    /// Whether there is a device at all.
+    fn present() -> bool
+    /// Commit on the shifted domain of size `2^log_domain`, with rows of sixteen elements. Gives a tree.
+    fn commit(table: Coefficients, log_domain: u32) -> Option<u64> fails { Error }
+    /// The commitment to the complete codeword.
+    fn root(tree: u64) -> transcript.poseidon2.Digest
+    /// Open sorted rows. Fails on invalid queries.
+    fn open(tree: u64, indices: [u64]) -> Opened fails { Error }
+    fn release(tree: u64)
+    /// Contract two base tables of `rows` rows per column, the second scaled by `alpha`, with one column vector. Missing
+    /// row weights of the term are zero.
+    fn project(witness: u64, setup: u64, alpha: field.Ef, rows: u64, term: Tensor) -> Option<Projection> fails { Error }
+    /// The session of the folded tables and their dense weights after the folds of a tensor.
+    fn expand(witness: u64, setup: u64, weights: [[field.Ef]; 2], terms: [Tensor]) -> Option<u64> fails { Error }
+    /// Fold both tables with their interpolation weights, write the coefficients and commit to them. Gives a tree.
+    fn fold_pair(witness: u64, setup: u64, weights: [[field.Ef]; 2], log_domain: u32, mut out: [field.Ef]) -> Option<u64> fails { Error }
+    /// Start one block of a sumcheck. The host needs the folded coefficients only after all its coins. Gives a session.
+    fn dense(table: [field.Ef], weights: [field.Ef], folds: u64) -> Option<u64> fails { Error }
+    /// The polynomial of a session at a point.
+    fn evaluate(session: u64, point: field.Ef) -> field.Ef fails { Error }
+    /// Add scaled geometric progressions, each a point and its scale, to the weights of a session.
+    fn combine(session: u64, terms: [(field.Ef, field.Ef)]) fails { Error }
+    /// Commit to the coefficients of a session. Gives a tree.
+    fn commit_session(session: u64, log_domain: u32) -> Option<u64> fails { Error }
+    /// Sums of the products of pairs at zero and two.
+    fn messages(session: u64) -> [field.Ef; 2] fails { Error }
+    /// Interpolate consecutive pairs of both vectors.
+    fn fold(session: u64, coin: field.Ef) fails { Error }
+    /// Copy a session back. The host discards sums over columns, so their table is empty.
+    fn read(session: u64, mut table: [field.Ef], mut weights: [field.Ef]) fails { Error }
+    fn close(session: u64)
+}
+
+/// No device.
+pub layer Accelerator.Cpu: Accelerator {
+    fn present() -> bool { false }
+    fn commit(table: Coefficients, log_domain: u32) -> Option<u64> fails { Error } { .None }
+    fn root(tree: u64) -> transcript.poseidon2.Digest { transcript.poseidon2.Digest.ZERO }
+    fn open(tree: u64, indices: [u64]) -> Opened fails { Error } { fail .Params }
+    fn release(tree: u64) {}
+    fn project(witness: u64, setup: u64, alpha: field.Ef, rows: u64, term: Tensor) -> Option<Projection> fails { Error } { .None }
+    fn expand(witness: u64, setup: u64, weights: [[field.Ef]; 2], terms: [Tensor]) -> Option<u64> fails { Error } { .None }
+    fn fold_pair(witness: u64, setup: u64, weights: [[field.Ef]; 2], log_domain: u32, mut out: [field.Ef]) -> Option<u64> fails { Error } { .None }
+    fn dense(table: [field.Ef], weights: [field.Ef], folds: u64) -> Option<u64> fails { Error } { .None }
+    fn evaluate(session: u64, point: field.Ef) -> field.Ef fails { Error } { fail .Relation }
+    fn combine(session: u64, terms: [(field.Ef, field.Ef)]) fails { Error } { fail .Relation }
+    fn commit_session(session: u64, log_domain: u32) -> Option<u64> fails { Error } { .None }
+    fn messages(session: u64) -> [field.Ef; 2] fails { Error } { fail .Relation }
+    fn fold(session: u64, coin: field.Ef) fails { Error } { fail .Relation }
+    fn read(session: u64, mut table: [field.Ef], mut weights: [field.Ef]) fails { Error } { fail .Relation }
+    fn close(session: u64) {}
+}

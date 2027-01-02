@@ -1,0 +1,232 @@
+/// The trees that a prover holds. It computes opened rows again from their table.
+namespace whir
+
+/// Parents per parallel job.
+const JOB: u64 = 256
+
+/// Nodes of a tree, from its lowest stored level up.
+enum Levels<D> {
+    Binary { levels: Vec<Vec<D>> }
+    Quaternary { tree: merkle.quaternary.Poseidon2Merkle4 }
+    /// A tree of the [[Accelerator]], which goes with this commitment if it is owned.
+    Resident { handle: u64, owned: bool }
+    /// A zero table has just one distinct digest per level. No coefficients are kept or read.
+    Zero { levels: Vec<transcript.poseidon2.Digest> }
+}
+
+/// A Merkle commitment to the codeword of a table. A pruned tree omits its leaves and, if binary, their parents. So it
+/// keeps one node per four leaves.
+linear struct Commitment<B, D> { root: D, pruned: bool, levels: Levels<D> }
+
+/// Commit to `table` in round `i`.
+fn Commitment.new<
+    B: Hashing<D>, T: Scalar + field.Element + std.Copy + std.Storable + std.Shareable + std.Portable,
+    D: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    p: WhirParams, i: u64, id: u8, table: [T], pruned: bool,
+) -> Commitment<B, D> needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    if Hashing.algebraic<B>() && p.k(i) == 4 && p.frontier_depth == 0 {
+        if Accelerator.commit(Scalar.coefficients(table), p.domain(i))? is .Some(handle) {
+            return Commitment.resident<B, D>(handle, pruned)
+        }
+    }
+    Commitment.build<B, D>(id, hash_codeword<B, T, D>(p, i, id, table, pruned)?, pruned)?
+}
+
+/// A tree that the device made.
+fn Commitment.resident<B: Hashing<D>, D>(handle: u64, pruned: bool) -> Commitment<B, D> needs { Accelerator } {
+    Commitment { root: Hashing.of_stage<B>(Accelerator.root(handle)), pruned, levels: .Resident { handle, owned: true } }
+}
+
+/// Hash the levels above `nodes`.
+fn Commitment.build<B: Hashing<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    id: u8, move nodes: Vec<D>, pruned: bool,
+) -> Commitment<B, D> needs { std.tasks.Tasks } fails { Error } {
+    match Hashing.leaves<B>(move nodes) {
+        .Quaternary(leaves) => {
+            let tree = merkle.quaternary.Poseidon2Merkle4.build(move leaves) catch { e => fail .Merkle(e) }
+            Commitment { root: Hashing.of_stage<B>(tree.root()), pruned, levels: .Quaternary { tree: move tree } }
+        }
+        .Binary(leaves) => {
+            let (height, levels): (u64, Vec<Vec<D>>) = (leaves.len().trailing_zeros(), [])
+            levels.push(move leaves)
+            for i in 0..height {
+                let parents = Vec.filled(levels[i].len() / 2, Hashing.zero<B>())
+                fill_parents<B, D>(id, (height - 1 - i).to_u32(), levels[i], mut parents)
+                levels.push(move parents)
+            }
+            let root = levels[height][0].clone()
+            Commitment { root, pruned, levels: .Binary { levels: move levels } }
+        }
+    }
+}
+
+fn fill_parents<B: Hashing<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    id: u8, depth: u32, children: [D], mut parents: [D],
+) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut parents, JOB) { job, mut chunk =>
+        let (base, whole) = (2 * JOB * job, chunk.len() / 4)
+        for i in 0..whole {
+            let four = Hashing.parent_x4<B>(id, depth, children[base + 8 * i..base + 8 * i + 8])
+            for l in 0..4u64 { chunk[4 * i + l] = four[l] }
+        }
+        for i in 4 * whole..chunk.len() { chunk[i] = Hashing.parent<B>(id, depth, children[base + 2 * i..base + 2 * i + 2]) }
+    }
+}
+
+fn Commitment.release<B, D>(move c: Commitment<B, D>) needs { std.sys.Fs, Accelerator } {
+    let Commitment { levels, .. } = move c
+    match move levels {
+        .Quaternary { tree } => tree.release()
+        .Resident { handle, owned } => if owned { Accelerator.release(handle) }
+        .Binary { .. } => {}
+        .Zero { .. } => {}
+    }
+}
+
+/// The tree of the [[Accelerator]], if there is one.
+fn Commitment.handle<B, D>(c: Commitment<B, D>) -> Option<u64> {
+    if c.levels is .Resident { handle, .. } { .Some(handle) } else { .None }
+}
+
+/// Move the levels to a scratch file, if they are of the kind that can. A failure frees the tree.
+fn Commitment.spill<B, D>(move c: Commitment<B, D>) -> Commitment<B, D> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let Commitment { root, pruned, levels } = move c
+    match move levels {
+        .Quaternary { tree } => {
+            let moved = try tree.spill()
+            if moved is .Err(e) {
+                tree.release()
+                fail .Merkle(e)
+            }
+            Commitment { root, pruned, levels: .Quaternary { tree: move tree } }
+        }
+        other => Commitment { root, pruned, levels: move other }
+    }
+}
+
+/// Write the rows at sorted `indices` of `table` and the siblings that authenticate them at absolute depth `stop`.
+fn Commitment.open<
+    B: Hashing<D>, T: Scalar + field.Element + std.Copy + std.Storable + std.Shareable + std.Portable,
+    D: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    c: Commitment<B, D>, table: [T], p: WhirParams, i: u64, indices: [u64], stop: u32, mut out: Vec<u8>,
+) needs { std.tasks.Tasks, std.sys.Fs, Accelerator } fails { Error } {
+    let size = field.Element.degree<T>() << p.k(i)
+    match c.levels {
+        .Resident { handle, .. } => {
+            let opened = Accelerator.open(handle, indices)?
+            if opened.rows.len() != indices.len() * size || stop != 0 { fail .Encoding }
+            push_values(mut out, opened.rows)
+            for d in opened.siblings { out.push_bytes(d.encode()) }
+            return
+        }
+        .Zero { levels } => {
+            for _ in 0..indices.len() * size { out.push_u64_be(0) }
+            let active = indices.to_vec()
+            for digest in levels {
+                let children = active.len()
+                active = parents_of(active, 4)
+                for _ in 0..4 * active.len() - children { out.push_bytes(digest.encode()) }
+            }
+            return
+        }
+        .Binary { .. } => {}
+        .Quaternary { .. } => {}
+    }
+    if !c.pruned {
+        push_values(mut out, flatten(rows_at(table, p, i, indices)?))
+        c.siblings(indices, stop, mut out)?
+        return
+    }
+    // Compute the siblings that the tree omits together with the rows.
+    let (groups, all) = (parents_of(indices, 4), indices.to_vec())
+    for g in groups {
+        for j in 4 * g..4 * g + 4 {
+            if find(indices, j) is .None { all.push(j) }
+        }
+    }
+    let values = flatten(rows_at(table, p, i, all)?)
+    push_values(mut out, values[..indices.len() * size])
+    let (omitted, id) = (all[indices.len()..], tree_id(i))
+    let digests: Vec<D> = []
+    for j in indices.len()..all.len() { digests.push(Hashing.leaf<B>(id, all[j], values[j * size..(j + 1) * size])) }
+    if Hashing.algebraic<B>() {
+        for d in digests { out.push_bytes(Hashing.encode<B>(d)) }
+    } else {
+        for j in indices {
+            if find(omitted, j ^ 1) is .Some(at) { out.push_bytes(Hashing.encode<B>(digests[at])) }
+        }
+        let active = parents_of(indices, 2)
+        for a in active {
+            // A parent whose both children were omitted.
+            if find(active, a ^ 1) is .Some(_) { continue }
+            let .Some(at) = find(omitted, 2 * (a ^ 1)) else { fail .Encoding }
+            out.push_bytes(Hashing.encode<B>(Hashing.parent<B>(id, p.height(i) - 1, digests[at..at + 2])))
+        }
+    }
+    c.siblings(groups, stop, mut out)?
+}
+
+/// Where `x` is in a sorted list.
+fn find(sorted: [u64], x: u64) -> Option<u64> {
+    let found = try std.slice.binary_search_by(sorted, { v => v.cmp(x) })
+    found.ok()
+}
+
+/// The distinct parents of sorted nodes.
+fn parents_of(nodes: [u64], arity: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in nodes {
+        if out.len() == 0 || out[out.len() - 1] != j / arity { out.push(j / arity) }
+    }
+    out
+}
+
+/// Siblings of nodes at the lowest stored level.
+fn Commitment.siblings<B: Hashing<D>, D: std.Copy>(
+    c: Commitment<B, D>, indices: [u64], stop: u32, mut out: Vec<u8>,
+) needs { std.sys.Fs } fails { Error } {
+    match c.levels {
+        .Quaternary { tree } => {
+            let path = tree.open(indices) catch { e => fail .Merkle(e) }
+            for d in path { out.push_bytes(d.encode()) }
+        }
+        .Binary { levels } => {
+            let active = indices.to_vec()
+            for i in 0..levels.len() - 1 - stop.to_u64() {
+                for at in 0..active.len() {
+                    let other = active[at] ^ 1
+                    if at > 0 && active[at - 1] == other || at + 1 < active.len() && active[at + 1] == other { continue }
+                    out.push_bytes(Hashing.encode<B>(levels[i][other]))
+                }
+                active = parents_of(active, 2)
+            }
+        }
+        .Resident { .. } => fail .Params
+        .Zero { .. } => fail .Params
+    }
+}
+
+/// The complete level at the absolute depth of a pinned frontier.
+fn Commitment.frontier<B, D: std.Copy>(c: Commitment<B, D>) -> Vec<D> fails { Error } {
+    let .Binary { levels } = c.levels else { fail .Params }
+    levels[levels.len() - 1 - FRONTIER.to_u64()].clone()
+}
+
+/// The base coefficients of consecutive elements.
+fn flatten<T: field.Element>(values: [T]) -> Vec<field.Fp> {
+    let degree = field.Element.degree<T>()
+    let out = Vec.with_capacity<field.Fp>(degree * values.len())
+    for v in values {
+        for k in 0..degree { out.push(v.coefficient(k)) }
+    }
+    out
+}
+
+fn push_values(mut out: Vec<u8>, values: [field.Fp]) {
+    out.reserve(8 * values.len())
+    for x in values { out.push_u64_be(x.to_u64()) }
+}
+
+fn push_cubic(mut out: Vec<u8>, x: field.Ef) { out.push_bytes(x.to_be_bytes()) }

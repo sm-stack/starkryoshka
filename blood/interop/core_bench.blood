@@ -1,0 +1,342 @@
+/// WHIR, BEEP and the membership proof. `rust/src/core_bench.rs` runs the same work under the same names. Times are
+/// milliseconds.
+namespace interop.core_bench
+
+priv const MS: u64 = 1_000_000
+
+/// Whether the filter on the command line is a part of a name. A `$` in it stands for the end of the name.
+priv fn selected(prefix: str, parts: [str]) -> bool needs { std.sys.Env } {
+    let .Some(filter) = std.sys.Env.arg(1) else { return true }
+    for p in parts { if "${prefix}_$p$$".contains(filter) { return true } }
+    false
+}
+
+pub fn run() needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Fs, std.sys.Stdio,
+    std.sys.Env, std.sys.Random, transcript.Grinder,
+} fails { whir.Error, beep.Error, transcript.TranscriptError, membership.Error, std.sys.IoError } {
+    provide { transcript.Phases.Off, whir.Accelerator.Cpu } {
+        for n in [16u32, 18, 20] {
+            whir_benches<whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(
+                "keccak", n, transcript.Digest { bytes: [7; 32] })?
+            whir_benches<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+                "stage_a", n, transcript.poseidon2.Digest { lanes: [field.Fp.ONE; 4] })?
+        }
+        whir_dual()?
+        if selected("beep_rows32", PARTS) || selected("beep_rows64", PARTS) || selected("beep_recursive", PARTS) {
+            // The Rust crate keeps the points of both domains, so they are not timed here either.
+            let points = std.sync.Shared.new(beep.Points.new())
+            defer points.release()
+            provide { beep.Domains.Cached(points), beep.Encoder.Cpu } {
+                beep_rows("beep_rows32", 5)?
+                beep_rows("beep_rows64", 6)?
+                beep_recursive()?
+            }
+        }
+    }
+    for (log, depth) in [(18u64, 0u64), (19, 1), (20, 7)] {
+        member<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate4", log, depth)?
+        member<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate16", log, depth)?
+        member<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>("shake", log, depth)?
+    }
+}
+
+const PARTS: [str; 4] = ["commit", "prove", "verify", "bytes"]
+
+@derive(Copy)
+priv struct Lcg { state: u64 }
+
+@overflow(wrap)
+priv fn Lcg.fp(mut r: Lcg) -> field.Fp {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    field.Fp.from_u64(r.state)
+}
+
+priv fn Lcg.ef(mut r: Lcg) -> field.Ef {
+    let a = r.fp()
+    let b = r.fp()
+    field.Ef.new(a, b, r.fp())
+}
+
+priv fn Lcg.bases(mut r: Lcg, n: u64) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(n)
+    for _ in 0..n { out.push(r.fp()) }
+    out
+}
+
+priv fn Lcg.cubics(mut r: Lcg, n: u64) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(n)
+    for _ in 0..n { out.push(r.ef()) }
+    out
+}
+
+priv fn inner(table: [field.Fp], weights: [field.Ef]) -> field.Ef {
+    let sum = field.Ef.ZERO
+    for i in 0..table.len() { sum = sum.add(weights[i].scale(table[i])) }
+    sum
+}
+
+priv fn size(prefix: str, bytes: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${prefix}_bytes $bytes\n")?
+}
+
+/// Rate 1/4 with the query counts of the production schedules, as far as one table admits them.
+priv fn schedule(n: u32) -> whir.WhirParams {
+    let m = if n < 18 { 2u64 } else { 3 }
+    let (folds, shrink, queries, work, samples): ([u8; 3], [u8; 3], [u8; 3], [u8; 3], [u8; 2]) =
+        ([4; 3], [2; 3], [64, 62, 41], [16; 3], [1; 2])
+    whir.WhirParams {
+        log_degree: n, log_inv_rate: 2, folding_factors: whir.Rounds.of(folds[..m]), domain_shrink: whir.Rounds.of(shrink[..m]),
+        num_queries: whir.Rounds.of(queries[..m]), grinding_bits_queries: whir.Rounds.of(work[..m]),
+        num_ood_samples: whir.Rounds.of(samples[..m - 1]), batch_size: 1, constraint_degree: 3, hash_size_bits: 256,
+        wrap_mode: .NonZk, frontier_depth: 0, min_zk_blinding_dof: 0,
+    }
+}
+
+priv fn rounds(n: u32) -> u64 { if n < 20 { 5 } else { 3 } }
+
+priv fn whir_benches<
+    B: whir.Hashing<D> + whir.Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(suite: str, n: u32, context: D) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { whir.Error, std.sys.IoError } {
+    let prefix = "whir_${suite}_$n"
+    if !selected(prefix, PARTS) { return }
+    let (p, rng) = (schedule(n), Lcg { state: 1 })
+    let table = rng.bases(1u64 << n)
+    let point = rng.cubics(n.to_u64())
+    let claims = [whir.Claim { point, value: whir.evaluate(table, point)?, setup: field.Ef.ZERO }]
+    if selected(prefix, ["commit"]) {
+        let best = std.u64.MAX
+        for _ in 0..rounds(n) {
+            let start = std.perf.now_ns()
+            let c = whir.Committed.new<B, D>(p, table, .None)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+            c.release()
+        }
+        interop.bench.report("${prefix}_commit", best, MS)?
+    }
+    if selected(prefix, ["prove"]) {
+        let best = std.u64.MAX
+        for _ in 0..rounds(n) {
+            let c = whir.Committed.new<B, D>(p, table, .None)?
+            let start = std.perf.now_ns()
+            let proof = c.prove<B, D, C>(context, claims)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+            let _ = (proof[0]).black_box()
+        }
+        interop.bench.report("${prefix}_prove", best, MS)?
+    }
+    let c = whir.Committed.new<B, D>(p, table, .None)?
+    let roots = c.roots()
+    let proof = c.prove<B, D, C>(context, claims)?
+    let s = whir.Statement { context, setup_root: roots.1, witness_root: roots.0, claims, linear: .None }
+    if selected(prefix, ["verify"]) {
+        let best = std.u64.MAX
+        for _ in 0..50u64 {
+            let start = std.perf.now_ns()
+            whir.verify<B, D, C>(p, s, .None, proof)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        interop.bench.report("${prefix}_verify", best, MS)?
+    }
+    size(prefix, proof.len())?
+}
+
+/// The production schedule of one opening of two tables of `2^22` elements.
+priv fn whir_dual() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { whir.Error, std.sys.IoError } {
+    let prefix = "whir_dual_22"
+    if !selected(prefix, PARTS) { return }
+    let (p, rng, context) = (whir.DUAL_N22, Lcg { state: 1 }, transcript.poseidon2.Digest { lanes: [field.Fp.ONE; 4] })
+    let table = rng.bases(1 << 22)
+    let setup = rng.bases(1 << 22)
+    let point = rng.cubics(22)
+    let (row, col) = (beep.eq_table(point[..11]), beep.eq_table(point[11..]))
+    let v = whir.DualValues {
+        first_witness: field.Ef.from_base(table[0]), first_setup: field.Ef.from_base(setup[0]), value_witness: whir.evaluate(table, point)?,
+        value_setup: whir.evaluate(setup, point)?,
+    }
+    if selected(prefix, ["commit"]) {
+        let best = std.u64.MAX
+        for _ in 0..2u64 {
+            let start = std.perf.now_ns()
+            let c = whir.Committed.new<whir.StageA, transcript.poseidon2.Digest>(p, table, .Some(setup))?
+            best = std.num.min(best, std.perf.now_ns() - start)
+            c.release()
+        }
+        interop.bench.report("${prefix}_commit", best, MS)?
+    }
+    let (best, proof): (u64, Vec<u8>) = (std.u64.MAX, [])
+    let (witness_root, setup_root) = (transcript.poseidon2.Digest.ZERO, transcript.poseidon2.Digest.ZERO)
+    for _ in 0..if selected(prefix, ["prove"]) { 2u64 } else { 1 } {
+        let c = whir.Committed.new<whir.StageA, transcript.poseidon2.Digest>(p, table, .Some(setup))?
+        let roots = c.roots()
+        witness_root = roots.0
+        setup_root = roots.1
+        let start = std.perf.now_ns()
+        let (bytes, _) = c.prove_direct_dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+            context, [whir.Tensor { rows: row, cols: col }], v)?
+        best = std.num.min(best, std.perf.now_ns() - start)
+        proof = move bytes
+    }
+    if selected(prefix, ["prove"]) { interop.bench.report("${prefix}_prove", best, MS)? }
+    let d = whir.Dual {
+        context, witness_root, setup_root, first_witness: v.first_witness, first_setup: v.first_setup, value_witness: v.value_witness,
+        value_setup: v.value_setup,
+    }
+    if selected(prefix, ["verify"]) {
+        best = std.u64.MAX
+        for _ in 0..50u64 {
+            let start = std.perf.now_ns()
+            let _ = whir.verify_direct_dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(p, d, proof, { coins, poly =>
+                let (low, high, rest) = (field.Ef.ONE, field.Ef.ZERO, beep.eq_table(point[coins.len()..]))
+                for j in 0..coins.len() {
+                    let (r, c) = (point[j], coins[j])
+                    low = low.mul(field.Ef.ONE.sub(r).mul(field.Ef.ONE.sub(c)).add(r.mul(c)))
+                }
+                for i in 0..poly.len() { high = high.add(rest[i].mul(poly[i])) }
+                Result.Ok(low.mul(high))
+            })?
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        interop.bench.report("${prefix}_verify", best, MS)?
+    }
+    size(prefix, proof.len())?
+}
+
+priv fn session(root: transcript.Digest) -> transcript.Transcript<transcript.Keccak256> fails { transcript.TranscriptError } {
+    transcript.Transcript.init_with_mode<transcript.Keccak256>(0, 0, 0, transcript.Digest { bytes: [1; 32] }, root, b"bench")?
+}
+
+priv fn beep_rows(prefix: str, fold0: u64) needs {
+    std.tasks.Tasks, std.sys.Stdio, std.sys.Env, transcript.Grinder, beep.Domains, beep.Encoder,
+} fails { beep.Error, transcript.TranscriptError, std.sys.IoError } {
+    if !selected(prefix, PARTS) { return }
+    let (params, rng) = (beep.Params { domain_log: [22, 21], queries: [14, 10], work: [22, 21] }, Lcg { state: 1 })
+    let table = rng.bases(beep.WIDTH0 << fold0)
+    let weights = rng.cubics(table.len())
+    let claim = inner(table, weights)
+    if selected(prefix, ["commit"]) {
+        let best = std.u64.MAX
+        for _ in 0..2u64 {
+            let start = std.perf.now_ns()
+            let c = beep.Committed.new<transcript.Keccak256>(params, table, fold0)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+            c.release()
+        }
+        interop.bench.report("${prefix}_commit", best, MS)?
+    }
+    let c = beep.Committed.new<transcript.Keccak256>(params, table, fold0)?
+    defer c.release()
+    let (answers, proof, best): (Vec<u8>, Vec<u8>, u64) = ([], [], std.u64.MAX)
+    for _ in 0..if selected(prefix, ["prove"]) { 3u64 } else { 1 } {
+        let start = std.perf.now_ns()
+        let t = session(c.root())?
+        let (deep, bytes) = c.deep(mut t)?
+        proof = c.open(mut t, deep, weights, claim)?
+        best = std.num.min(best, std.perf.now_ns() - start)
+        answers = move bytes
+    }
+    if selected(prefix, ["prove"]) { interop.bench.report("${prefix}_prove", best, MS)? }
+    // The weights of a caller are structured, so their projection is not timed.
+    let t = session(c.root())?
+    let deep = beep.read_deep_rows(mut t, answers, fold0)?
+    let known = std.sync.Mutex.new(field.Ef.ZERO)
+    let checked = try beep.verify(params, mut t, c.root(), deep, claim, proof, { coins, poly =>
+        let (eq, sum) = (beep.eq_table(coins), field.Ef.ZERO)
+        for i in 0..poly.len() {
+            let part = field.Ef.ZERO
+            for j in 0..eq.len() { part = part.add(weights[i * eq.len() + j].mul(eq[j])) }
+            sum = sum.add(part.mul(poly[i]))
+        }
+        known.with({ mut slot => slot = sum })
+        Result.Ok(sum)
+    })
+    let folded = std.sync.Mutex.into_inner(move known)
+    checked?
+    if selected(prefix, ["verify"]) {
+        best = std.u64.MAX
+        for _ in 0..50u64 {
+            let start = std.perf.now_ns()
+            let t = session(c.root())?
+            let deep = beep.read_deep_rows(mut t, answers, fold0)?
+            beep.verify(params, mut t, c.root(), deep, claim, proof, { _, _ => Result.Ok(folded) })?
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        interop.bench.report("${prefix}_verify", best, MS)?
+    }
+    size(prefix, answers.len() + proof.len())?
+}
+
+priv fn beep_recursive() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder,
+} fails { beep.Error, std.sys.IoError } {
+    let prefix = "beep_recursive"
+    if !selected(prefix, ["commit", "prove"]) { return }
+    let rng = Lcg { state: 1 }
+    let table = rng.bases(1u64 << beep.recursive.N)
+    let weights = rng.cubics(table.len())
+    let machine = rng.cubics(beep.recursive.MACHINE)
+    let claim = inner(table, weights)
+    machine[22] = machine[22].add(claim.sub(beep.horner(machine[22..106], machine[106])))
+    let start = std.perf.now_ns()
+    let c = beep.recursive.Commitment.new([7; 65], table.clone())?
+    let (commit, w) = (std.perf.now_ns() - start, weights.clone())
+    if !selected(prefix, ["prove"]) {
+        c.release()
+        interop.bench.report("${prefix}_commit", commit, MS)?
+        return
+    }
+    let start = std.perf.now_ns()
+    let (raw, _) = c.open(machine, transcript.poseidon2.Digest { lanes: [field.Fp.ONE; 4] }, move w, claim)?
+    let time = std.perf.now_ns() - start
+    let _ = (raw[0]).black_box()
+    if selected(prefix, ["commit"]) { interop.bench.report("${prefix}_commit", commit, MS)? }
+    interop.bench.report("${prefix}_prove", time, MS)?
+}
+
+/// The time to prove is a mean over the masks of two seeds of the better of two runs.
+priv fn member<
+    H: leanpcs.HashSuite<S, R> + membership.AppSuite<A, R>, S: leanvm_verifier.Duplex<R> + std.Storable, A: std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(suite: str, log: u64, depth: u64) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Stdio, std.sys.Env,
+} fails { membership.Error, std.sys.IoError } {
+    let prefix = "membership_${suite}_$log"
+    if !selected(prefix, ["index", "prove", "verify", "bytes"]) { return }
+    let secret = membership.Secret { x: [8; 32], siblings: [], directions: 0x5a3c96f0 }
+    for i in 0..depth { secret.siblings.push([(i + 1).to_u8(); 40]) }
+    let (public, start) = (secret.statement(), std.perf.now_ns())
+    let index = membership.Index.new<H, S, R>(log, depth)?
+    let time = std.perf.now_ns() - start
+    if selected(prefix, ["index"]) { interop.bench.report("${prefix}_index", time, MS)? }
+    if selected(prefix, ["prove"]) {
+        let total = 0u64
+        for seed in 1..=2u64 {
+            let best = std.u64.MAX
+            for _ in 0..2u64 {
+                let start = std.perf.now_ns()
+                let proof = provide { interop.client.Seeded(seed) } { membership.prove<H, S, A, R>(index, public, secret)? }
+                best = std.num.min(best, std.perf.now_ns() - start)
+                let _ = (proof.stream[0]).black_box()
+            }
+            total += best
+        }
+        interop.bench.report("${prefix}_prove", total, 2 * MS)?
+    }
+    if !selected(prefix, ["verify", "bytes"]) { return }
+    let (proof, vk) = (provide { interop.client.Seeded(1) } { membership.prove<H, S, A, R>(index, public, secret)? }, index.verifying_key())
+    if selected(prefix, ["verify"]) {
+        let best = std.u64.MAX
+        for _ in 0..50u64 {
+            let start = std.perf.now_ns()
+            membership.verify<H, S, A, R>(vk, public, proof)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        interop.bench.report("${prefix}_verify", best, MS)?
+    }
+    size(prefix, proof.stream.len() + proof.openings[0].len() + proof.openings[1].len() + proof.openings[2].len())?
+}

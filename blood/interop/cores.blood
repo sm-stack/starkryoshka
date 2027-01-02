@@ -1,0 +1,667 @@
+/// The commitments WHIR and BEEP and the membership proof: vectors, and proofs for the other language.
+/// `rust/src/cores.rs` has the same halves, and writes the same bytes.
+namespace interop.cores
+
+/// Fixed bytes in place of fresh masks. Each draw continues where the last one stopped.
+pub layer Stream(state: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let rng = interop.vectors.Rng { state: state.with({ s => s.load(.Relaxed) }) }
+        let out = Vec.with_capacity<u8>(n)
+        for _ in 0..n { out.push((rng.next() & 0xff).to_u8()) }
+        state.with({ s => s.store(rng.state, .Relaxed) })
+        out
+    }
+}
+
+priv fn filled(mut rng: interop.vectors.Rng, mut out: [u8]) { for i in 0..out.len() { out[i] = (rng.next() & 0xff).to_u8() } }
+
+priv fn le(words: [u64]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8 * words.len())
+    for w in words { out.push_u64_le(w) }
+    out
+}
+
+priv fn scalars(bytes: [u8]) -> Option<Vec<field.Ef>> { interop.exchange.pieces(bytes, 24, { b => interop.exchange.cubic(b) }) }
+
+priv fn scalar(bytes: [u8]) -> Option<field.Ef> { interop.exchange.cubic(bytes) }
+
+/// The generator of the functional that a context determines.
+priv fn functional(context: [u8]) -> interop.vectors.Rng { interop.vectors.Rng { state: std.bytes.load_u64_be(context, 0) } }
+
+priv fn weights(context: [u8], n: u64) -> Vec<field.Ef> {
+    let rng = functional(context)
+    rng.cubics(n)
+}
+
+priv fn inner(table: [field.Fp], weights: [field.Ef]) -> field.Ef {
+    let sum = field.Ef.ZERO
+    for i in 0..weights.len() { sum = sum.add(weights[i].scale(table[i])) }
+    sum
+}
+
+/// `w` folded at the coins of its low bits, paired with `poly`.
+priv fn project(w: [field.Ef], coins: [field.Ef], poly: [field.Ef]) -> field.Ef {
+    let (eq, sum) = (beep.eq_table(coins), field.Ef.ZERO)
+    for i in 0..poly.len() {
+        let part = field.Ef.ZERO
+        for j in 0..eq.len() { part = part.add(w[i * eq.len() + j].mul(eq[j])) }
+        sum = sum.add(part.mul(poly[i]))
+    }
+    sum
+}
+
+// Small schedules with little work, and one of a size that streams its first tree.
+const SINGLE: whir.WhirParams = whir.WhirParams {
+    log_degree: 12
+    log_inv_rate: 2
+    folding_factors: whir.Rounds.of([4, 4])
+    domain_shrink: whir.Rounds.of([2, 2])
+    num_queries: whir.Rounds.of([6, 4])
+    grinding_bits_queries: whir.Rounds.of([4, 3])
+    num_ood_samples: whir.Rounds.of([1])
+    batch_size: 1
+    constraint_degree: 3
+    hash_size_bits: 256
+    wrap_mode: whir.WrapMode.NonZk
+    frontier_depth: 0
+    min_zk_blinding_dof: 0
+}
+const DUAL: whir.WhirParams = whir.WhirParams { batch_size: 2, ..SINGLE }
+const PRIVATE: whir.WhirParams = whir.WhirParams { wrap_mode: whir.WrapMode.Zk, min_zk_blinding_dof: 700, ..SINGLE }
+const LARGE: whir.WhirParams = whir.WhirParams {
+    log_degree: 22
+    folding_factors: whir.Rounds.of([4, 4, 4, 4])
+    domain_shrink: whir.Rounds.of([2, 2, 2, 1])
+    num_queries: whir.Rounds.of([30, 18, 12, 8])
+    grinding_bits_queries: whir.Rounds.of([10, 8, 6, 4])
+    num_ood_samples: whir.Rounds.of([1, 1, 1])
+    ..SINGLE
+}
+
+priv fn schedule(name: str) -> Option<whir.WhirParams> {
+    match name {
+        "single" => .Some(SINGLE)
+        "dual" => .Some(DUAL)
+        "frontier" => .Some(whir.WhirParams { frontier_depth: 9, ..DUAL })
+        "private" => .Some(PRIVATE)
+        "private_dual" => .Some(whir.WhirParams { batch_size: 2, frontier_depth: 9, ..PRIVATE })
+        "large" => .Some(LARGE)
+        _ => .None
+    }
+}
+
+/// Coefficients that a shortened terminal polynomial keeps.
+const PREFIX: u64 = 8
+
+/// How the two suites of WHIR draw, write and read their digests.
+priv trait Wire<D> {
+    fn name() -> str
+    fn draw(mut rng: interop.vectors.Rng) -> D
+    fn show(d: D) -> [u8; 32]
+    fn read(bytes: [u8]) -> Option<D>
+}
+
+priv impl Wire<transcript.Digest> for whir.Binary<transcript.Keccak256> {
+    fn name() -> str { "keccak" }
+    fn draw(mut rng: interop.vectors.Rng) -> transcript.Digest { rng.digest() }
+    fn show(d: transcript.Digest) -> [u8; 32] { d.bytes }
+    fn read(bytes: [u8]) -> Option<transcript.Digest> { interop.exchange.digest(bytes) }
+}
+
+priv impl Wire<transcript.poseidon2.Digest> for whir.StageA {
+    fn name() -> str { "stage_a" }
+    fn draw(mut rng: interop.vectors.Rng) -> transcript.poseidon2.Digest { rng.lanes() }
+    fn show(d: transcript.poseidon2.Digest) -> [u8; 32] { d.encode() }
+    fn read(bytes: [u8]) -> Option<transcript.poseidon2.Digest> { interop.exchange.lanes(bytes) }
+}
+
+/// Two points and a slice of the witness.
+priv fn claims<
+    B: Wire<D> + whir.Hashing<D> + whir.Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    mut out: str, mut rng: interop.vectors.Rng, name: str,
+) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { whir.Error } {
+    let p = schedule(name) ?? SINGLE
+    let n = p.log_degree.to_u64()
+    let (table, dual) = (rng.bases(1u64 << n), p.batch_size == 2)
+    let setup: Vec<field.Fp> = if dual { rng.bases(1u64 << n) } else { [] }
+    let first = rng.cubics(n)
+    let points: [Vec<field.Ef>; 2] = [move first, rng.cubics(n)]
+    let (claims, listed): (Vec<whir.Claim>, Vec<u8>) = ([], [])
+    for i in 0..2u64 {
+        let value = whir.evaluate(table, points[i])?
+        let other = if dual { whir.evaluate(setup, points[i])? } else { field.Ef.ZERO }
+        listed.append_copy(interop.vectors.encode(points[i]))
+        listed.append_copy(interop.vectors.encode([value, other]))
+        claims.push(whir.Claim { point: points[i], value, setup: other })
+    }
+    let (offset, slice) = (100u64, rng.cubics(300))
+    let value = inner(table[offset..], slice)
+    let context = Wire.draw<B>(mut rng)
+    let c = whir.Committed.new<B, D>(p, table, if dual { .Some(setup) } else { .None })?
+    let roots = c.roots()
+    let frontier: Vec<u8> = []
+    match try c.frontier() {
+        .Ok(.Some(nodes)) => { for d in nodes { frontier.push_bytes(Wire.show<B>(d)) } }
+        .Ok(.None) => {}
+        .Err(e) => {
+            c.release()
+            fail e
+        }
+    }
+    let proof = c.prove_batch<B, D, C>(context, claims, .Some(whir.LinearClaim { offset, weights: slice, value }))?
+    interop.exchange.record(mut out, "whir.claims.${Wire.name<B>()}.$name", [
+        Wire.show<B>(context), Wire.show<B>(roots.0), Wire.show<B>(roots.1), listed, transcript.be8(offset),
+        interop.vectors.encode(slice), interop.vectors.encode([value]), frontier, proof,
+    ])
+}
+
+priv fn claims_hold<B: Wire<D> + whir.Backend<D, C>, D: std.Copy + std.Eq + std.Storable, C: transcript.Coins<D> + std.Storable>(
+    name: str, f: [Vec<u8>],
+) -> Option<bool> {
+    let p = schedule(name)?
+    if f.len() != 9 || f[4].len() != 8 { return .None }
+    let (all, slice, n) = (scalars(f[3])?, scalars(f[5])?, p.log_degree.to_u64())
+    if all.len() % (n + 2) != 0 { return .None }
+    let claims: Vec<whir.Claim> = []
+    for i in 0..all.len() / (n + 2) {
+        let at = i * (n + 2)
+        claims.push(whir.Claim { point: all[at..at + n], value: all[at + n], setup: all[at + n + 1] })
+    }
+    let s = whir.Statement {
+        context: Wire.read<B>(f[0])?, setup_root: Wire.read<B>(f[2])?, witness_root: Wire.read<B>(f[1])?, claims,
+        linear: .Some(whir.LinearClaim { offset: std.bytes.load_u64_be(f[4], 0), weights: slice, value: scalar(f[6])? }),
+    }
+    let nodes = interop.exchange.pieces(f[7], 32, { b => Wire.read<B>(b) })?
+    let frontier: Option<[D]> = if nodes.len() == 0 { .None } else { .Some(nodes) }
+    .Some((try whir.verify<B, D, C>(p, s, frontier, f[8])).is_ok())
+}
+
+/// A dense functional, with the terminal polynomial in full or only its [[PREFIX]].
+priv fn direct<
+    B: Wire<D> + whir.Hashing<D> + whir.Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    mut out: str, mut rng: interop.vectors.Rng, form: str,
+) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { whir.Error } {
+    let table = rng.bases(1u64 << SINGLE.log_degree)
+    let prefix: Option<u64> = if form == "prefix" { .Some(PREFIX) } else { .None }
+    if prefix is .Some(n) {
+        for i in n << 8..table.len() { table[i] = field.Fp.ZERO }
+    }
+    let context = Wire.draw<B>(mut rng)
+    let w = weights(Wire.show<B>(context), table.len())
+    let (first, value) = (field.Ef.from_base(table[0]), inner(table, w))
+    let c = whir.Committed.new<B, D>(SINGLE, table, .None)?
+    let root = c.roots().0
+    let proof = c.prove_direct_prefix<B, D, C>(context, w, first, value, prefix)?
+    interop.exchange.record(mut out, "whir.$form.${Wire.name<B>()}", [
+        Wire.show<B>(context), Wire.show<B>(root), interop.vectors.encode([first]), interop.vectors.encode([value]), proof,
+    ])
+}
+
+priv fn direct_holds<B: Wire<D> + whir.Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    form: str, f: [Vec<u8>],
+) -> Option<bool> {
+    if f.len() != 5 { return .None }
+    let (context, root, first, value) = (Wire.read<B>(f[0])?, Wire.read<B>(f[1])?, scalar(f[2])?, scalar(f[3])?)
+    let prefix: Option<u64> = if form == "prefix" { .Some(PREFIX) } else { .None }
+    let checked = try whir.verify_direct_prefix<B, D, C>(SINGLE, context, root, first, value, f[4], prefix, { coins, poly =>
+        Result.Ok(project(weights(f[0], 1u64 << SINGLE.log_degree), coins, poly))
+    })
+    .Some(checked.is_ok())
+}
+
+/// Two terms of 64 row weights each. The second has fewer columns.
+priv fn terms(context: [u8]) -> [Vec<field.Ef>; 4] {
+    let rng = functional(context)
+    let a = rng.cubics(64)
+    let b = rng.cubics(64)
+    let c = rng.cubics(64)
+    [move a, move b, move c, rng.cubics(40)]
+}
+
+priv fn expanded(t: [Vec<field.Ef>; 4]) -> Vec<field.Ef> {
+    let out = Vec.filled(1u64 << DUAL.log_degree, field.Ef.ZERO)
+    for k in 0..2u64 {
+        for j in 0..t[2 * k + 1].len() {
+            for i in 0..64u64 { out[64 * j + i] = out[64 * j + i].add(t[2 * k][i].mul(t[2 * k + 1][j])) }
+        }
+    }
+    out
+}
+
+/// One functional of two tables.
+priv fn dual<
+    B: Wire<D> + whir.Hashing<D> + whir.Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    mut out: str, mut rng: interop.vectors.Rng,
+) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { whir.Error } {
+    let table = rng.bases(1u64 << DUAL.log_degree)
+    let setup = rng.bases(1u64 << DUAL.log_degree)
+    let context = Wire.draw<B>(mut rng)
+    let t = terms(Wire.show<B>(context))
+    let w = expanded(t)
+    let v = whir.DualValues {
+        first_witness: field.Ef.from_base(table[0]), first_setup: field.Ef.from_base(setup[0]), value_witness: inner(table, w),
+        value_setup: inner(setup, w),
+    }
+    let c = whir.Committed.new<B, D>(DUAL, table, .Some(setup))?
+    let roots = c.roots()
+    let (proof, state) = c.prove_direct_dual<B, D, C>(
+        context, [whir.Tensor { rows: t[0], cols: t[1] }, whir.Tensor { rows: t[2], cols: t[3] }], v)?
+    interop.exchange.record(mut out, "whir.terms.${Wire.name<B>()}", [
+        Wire.show<B>(context), Wire.show<B>(roots.0), Wire.show<B>(roots.1),
+        interop.vectors.encode([v.first_witness, v.first_setup, v.value_witness, v.value_setup]), proof, Wire.show<B>(state),
+    ])
+}
+
+priv fn dual_holds<B: Wire<D> + whir.Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    f: [Vec<u8>],
+) -> Option<bool> {
+    if f.len() != 6 { return .None }
+    let (v, state) = (scalars(f[3])?, Wire.read<B>(f[5])?)
+    if v.len() != 4 { return .None }
+    let d = whir.Dual {
+        context: Wire.read<B>(f[0])?, witness_root: Wire.read<B>(f[1])?, setup_root: Wire.read<B>(f[2])?, first_witness: v[0],
+        first_setup: v[1], value_witness: v[2], value_setup: v[3],
+    }
+    let end = try whir.verify_direct_dual<B, D, C>(DUAL, d, f[4], { coins, poly =>
+        Result.Ok(project(expanded(terms(f[0])), coins, poly))
+    })
+    .Some(if end is .Ok(x) { x == state } else { false })
+}
+
+/// The caller's transcript, which binds the root.
+priv fn session(context: transcript.Digest, root: transcript.Digest) -> transcript.Transcript<transcript.Keccak256> fails {
+    transcript.TranscriptError,
+} { transcript.Transcript.init_with_mode<transcript.Keccak256>(0, 0, 0, context, root, b"exchange")? }
+
+/// What BEEP proves: a table of `2^fold0` rows.
+@derive(Copy)
+priv struct Form { fold0: u64, folded: bool }
+
+priv fn form_of(name: str) -> Option<Form> {
+    match name {
+        "rows32" => .Some(Form { fold0: 5, folded: false })
+        "rows64" => .Some(Form { fold0: 6, folded: false })
+        "folded32" => .Some(Form { fold0: 5, folded: true })
+        "folded64" => .Some(Form { fold0: 6, folded: true })
+        _ => .None
+    }
+}
+
+/// An opening, or with `less` a second one that is at least that much shorter if the prover finds one.
+priv fn rows(mut out: str, mut rng: interop.vectors.Rng, name: str, less: Option<u64>) needs {
+    std.tasks.Tasks, transcript.Grinder, beep.Domains, beep.Encoder,
+} fails { beep.Error, transcript.TranscriptError } {
+    let form = form_of(name) ?? Form { fold0: 5, folded: false }
+    let table = rng.bases(beep.WIDTH0 << form.fold0)
+    let context = rng.digest()
+    let w = weights(context.bytes, table.len())
+    let claim = inner(table, w)
+    let c = beep.Committed.new<transcript.Keccak256>(beep.Params.TEST, table, form.fold0)?
+    defer c.release()
+    let t = session(context, c.root())?
+    let (deep, answers) = c.deep(mut t)?
+    t.absorb_field(b"claim", 0, claim)?
+    let again = t.clone()
+    let proof = if form.folded { c.open_folded(mut t, deep, w, claim)? } else { c.open(mut t, deep, w, claim)? }
+    if less is .Some(n) { proof = c.open_within(mut again, deep, w, claim, proof.len() - n)? }
+    interop.exchange.record(mut out, "beep.$name", [context.bytes, c.root().bytes, interop.vectors.encode([claim]), answers, proof])
+}
+
+priv fn rows_hold(name: str, f: [Vec<u8>]) -> Option<bool> {
+    let form = form_of(name)?
+    if f.len() != 5 || f[3].len() != beep.DEEP_BYTES { return .None }
+    let (context, root, claim) = (interop.exchange.digest(f[0])?, interop.exchange.digest(f[1])?, scalar(f[2])?)
+    let .Ok(t) = try session(context, root) else { return .None }
+    let checked = try {
+        let deep = beep.read_deep_rows(mut t, f[3], form.fold0)?
+        t.absorb_field(b"claim", 0, claim) catch { e => fail beep.Error.Transcript(e) }
+        let n = beep.WIDTH0 << form.fold0
+        if form.folded {
+            beep.verify_folded(beep.Params.TEST, mut t, root, deep, claim, f[4], { coins, poly =>
+                Result.Ok(project(weights(context.bytes, n), coins, poly))
+            })?
+        } else {
+            beep.verify(beep.Params.TEST, mut t, root, deep, claim, f[4], { coins, poly =>
+                Result.Ok(project(weights(context.bytes, n), coins, poly))
+            })?
+        }
+    }
+    .Some(checked.is_ok())
+}
+
+/// The digest of all obligations that the recursive reduction leaves.
+priv fn reduced(statement: [u8], raw: [u8]) -> Option<Vec<u8>> {
+    let .Ok(r) = try beep.recursive.reduce(statement, raw, { _, coins =>
+        project(weights(statement, 1u64 << beep.recursive.N), coins, [field.Ef.ONE])
+    }) else { return .None }
+    let out = r.seed.bytes[..].to_vec()
+    out.append_copy(interop.vectors.encode(r.machine))
+    out.append_copy(interop.vectors.flatten_lanes([r.roots[0], r.roots[1], r.closing]))
+    for list in r.indices {
+        for x in list { out.push_bytes(transcript.be8(x)) }
+    }
+    for part in [r.coins[..], r.gamma[..], r.sums[..], [r.v][..]] { out.append_copy(interop.vectors.encode(part)) }
+    let h = transcript.Hasher.fresh<transcript.Keccak256>()
+    h.update(out)
+    .Some(h.finalize().bytes[..].to_vec())
+}
+
+priv fn recursive_opening(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder,
+} fails { beep.Error } {
+    let statement: [u8; 65] = [0; 65]
+    filled(mut rng, mut statement)
+    let table = rng.bases(1u64 << beep.recursive.N)
+    let machine = rng.cubics(beep.recursive.MACHINE)
+    let (capacity, w) = (rng.lanes(), weights(statement, table.len()))
+    let claim = inner(table, w)
+    machine[22] = machine[22].add(claim.sub(beep.horner(machine[22..106], machine[106])))
+    let c = beep.recursive.Commitment.new(statement, move table)?
+    let (raw, tape) = c.open(machine, capacity, move w, claim)?
+    interop.vectors.hashed(mut out, "beep.recursive.tape", tape)
+    interop.exchange.record(mut out, "beep.recursive", [statement, raw, reduced(statement, raw) ?? []])
+}
+
+priv fn secret(mut rng: interop.vectors.Rng, depth: u64) -> membership.Secret {
+    let out = membership.Secret { x: [0; 32], siblings: [], directions: 0 }
+    filled(mut rng, mut out.x)
+    for _ in 0..depth {
+        let sibling: [u8; 40] = [0; 40]
+        filled(mut rng, mut sibling)
+        out.siblings.push(sibling)
+    }
+    out.directions = (rng.next() & 0xffff_ffff).to_u32()
+    out
+}
+
+priv fn statement(mut rng: interop.vectors.Rng, secret: membership.Secret) -> membership.Statement {
+    let address: [u8; 20] = [0; 20]
+    filled(mut rng, mut address)
+    secret.statement_for(membership.key_of(address))
+}
+
+priv fn member<
+    H: leanpcs.HashSuite<S, R> + membership.AppSuite<A, R>, S: leanvm_verifier.Duplex<R> + std.Storable, A: std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    mut out: str, mut rng: interop.vectors.Rng, name: str, log: u64, depth: u64,
+) -> (membership.VerifyingKey<R>, membership.Statement, membership.Proof) needs {
+    std.tasks.Tasks, std.sys.Random, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { membership.Error } {
+    let secret = secret(mut rng, depth)
+    let s = statement(mut rng, secret)
+    provide { leanvm_verifier.Trace.Off } {
+        let index = membership.Index.new<H, S, R>(log, depth)?
+        let (proof, vk) = (membership.prove<H, S, A, R>(index, s, secret)?, index.verifying_key())
+        let public = s.msg[..].to_vec()
+        public.push_bytes(s.piop)
+        interop.exchange.record(mut out, "membership.$name.$log.$depth", [
+            leanvm_verifier.Duplex.encode<S>(vk.root), public, proof.stream, proof.openings[0], proof.openings[1], proof.openings[2],
+        ])
+        (vk, s, move proof)
+    }
+}
+
+/// A proof and every cell of its recorded verification.
+priv fn poseidon2_member<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    mut out: str, mut rng: interop.vectors.Rng, name: str, log: u64, depth: u64,
+) needs { std.tasks.Tasks, std.sys.Random, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder } fails {
+    membership.Error, leanvm_verifier.VerifierError,
+} {
+    let (vk, s, proof) = member<H, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+        mut out, mut rng, name, log, depth)?
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+    let passed = provide { leanvm_verifier.Trace.Record(g) } {
+        (try membership.verify<H, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(vk, s, proof)).is_ok()
+    }
+    let result: Result<(), leanvm_verifier.VerifierError> = if passed { .Ok(()) } else { .Err(.WhirShape) }
+    interop.leanvm.witness_lines(mut out, "membership.$name.$log.$depth", leanvm_verifier.Graph.finish(move g, result, false)?)
+}
+
+priv fn membership_holds<
+    H: leanpcs.HashSuite<S, R> + membership.AppSuite<A, R>, S: leanvm_verifier.Duplex<R> + std.Storable, A: std.Storable,
+    R: std.Copy + std.Storable + std.Eq,
+>(
+    log_rows: u64, depth: u64, f: [Vec<u8>],
+) -> Option<bool> {
+    if f.len() != 6 || f[1].len() != 72 { return .None }
+    let (root, s) = (leanvm_verifier.Duplex.decode<S>(f[0])?, membership.Statement { msg: [0; 40], piop: [0; 32] })
+    let _ = std.slice.copy_from(mut s.msg, f[1][..40])
+    let _ = std.slice.copy_from(mut s.piop, f[1][40..])
+    let proof = membership.Proof { stream: f[2].clone(), openings: [f[3].clone(), f[4].clone(), f[5].clone()] }
+    let vk = membership.VerifyingKey { log_rows, depth, root }
+    provide { leanvm_verifier.Trace.Off } { .Some((try membership.verify<H, S, A, R>(vk, s, proof)).is_ok()) }
+}
+
+/// Proofs of every kind of one package, `whir`, `beep` or `membership`.
+pub fn prove(package: str, seed: u64) -> str needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError } {
+    let (out, rng, masks) = ("", interop.vectors.Rng { state: seed ^ 0x636f_7265_73 }, std.sync.Shared.new_atomic(seed))
+    defer masks.release_atomic()
+    provide {
+        Stream(masks), transcript.Phases.Off, whir.Accelerator.Cpu, beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        match package {
+            "whir" => prove_whir(mut out, mut rng)?
+            "beep" => prove_beep(mut out, mut rng)?
+            _ => prove_membership(mut out, mut rng)?
+        }
+    }
+    out
+}
+
+priv fn prove_whir(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { whir.Error } {
+    for name in ["single", "dual", "frontier", "private", "private_dual", "large"] {
+        claims<whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(mut out, mut rng, name)?
+    }
+    for name in ["single", "dual", "large"] {
+        claims<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(mut out, mut rng, name)?
+    }
+    for form in ["direct", "prefix"] {
+        direct<whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(mut out, mut rng, form)?
+        direct<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(mut out, mut rng, form)?
+    }
+    dual<whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(mut out, mut rng)?
+    dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(mut out, mut rng)?
+}
+
+priv fn prove_beep(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder,
+} fails { beep.Error, transcript.TranscriptError } {
+    rows(mut out, mut rng, "rows32", .None)?
+    rows(mut out, mut rng, "rows64", .None)?
+    rows(mut out, mut rng, "rows64", .Some(32))?
+    rows(mut out, mut rng, "folded32", .None)?
+    rows(mut out, mut rng, "folded64", .None)?
+    recursive_opening(mut out, mut rng)?
+}
+
+priv fn prove_membership(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { membership.Error, leanvm_verifier.VerifierError } {
+    poseidon2_member<leanpcs.Poseidon2Rate4>(mut out, mut rng, "rate4", 18, 0)?
+    poseidon2_member<leanpcs.Poseidon2Goldilocks>(mut out, mut rng, "rate16", 18, 0)?
+    let _ = member<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>(mut out, mut rng, "shake", 18, 0)?
+    poseidon2_member<leanpcs.Poseidon2Rate4>(mut out, mut rng, "rate4", 19, 1)?
+}
+
+/// Whether a record of this module holds. None for a malformed one.
+pub fn holds(kind: str, f: [Vec<u8>]) -> Option<bool> {
+    let parts = std.text.split(kind, ".")
+    let last = parts[parts.len() - 1]
+    match (parts[0], parts.len()) {
+        ("whir", 4) => match parts[2] {
+            "keccak" => claims_hold<
+                whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>,
+            >(last, f)
+            "stage_a" => claims_hold<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(last, f)
+            _ => .None
+        }
+        ("whir", 3) => match (parts[1] == "terms", last == "keccak") {
+            (true, true) => dual_holds<
+                whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>,
+            >(f)
+            (true, false) => dual_holds<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(f)
+            (false, true) => direct_holds<
+                whir.Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>,
+            >(parts[1], f)
+            (false, false) => direct_holds<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(parts[1], f)
+        }
+        ("beep", 2) => if last == "recursive" {
+            if f.len() != 3 || f[0].len() != 65 { return .None }
+            .Some(reduced(f[0], f[1])? == f[2])
+        } else { rows_hold(last, f) }
+        ("membership", 4) => {
+            let (size, path): (Option<u64>, Option<u64>) = (try std.text.parse_u64(parts[2]), try std.text.parse_u64(last))
+            let (log, depth) = (size?, path?)
+            match parts[1] {
+                "rate4" => membership_holds<
+                    leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest,
+                >(log, depth, f)
+                "rate16" => membership_holds<
+                    leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest,
+                >(log, depth, f)
+                "shake" => membership_holds<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>(log, depth, f)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Deterministic results.
+pub fn vectors(mut out: str) needs { std.tasks.Tasks, leanvm_verifier.Accelerator } fails {
+    whir.Error, beep.Error, transcript.TranscriptError, membership.Error,
+} {
+    let rng = interop.vectors.Rng { state: 0x636f_7265_73 }
+    whir_vectors(mut out, mut rng)?
+    beep_vectors(mut out, mut rng)?
+    membership_vectors(mut out, mut rng)?
+}
+
+priv fn whir_vectors(mut out: str, mut rng: interop.vectors.Rng) needs { std.tasks.Tasks } fails { whir.Error, transcript.TranscriptError } {
+    for (name, p) in [
+        ("n22", whir.DUAL_N22), ("n25", whir.DUAL_N25), ("n26", whir.DUAL_N26), ("n25_work18", whir.DUAL_N25_WORK18),
+        ("n26_work22", whir.DUAL_N26_WORK22),
+    ] {
+        let bytes: Vec<u8> = [p.log_degree.to_u8(), p.log_inv_rate.to_u8()]
+        for list in [p.folding_factors, p.domain_shrink, p.num_queries, p.grinding_bits_queries, p.num_ood_samples] {
+            bytes.push(list.list().len().to_u8())
+            bytes.push_bytes(list.list())
+        }
+        bytes.push_bytes([p.batch_size, p.constraint_degree, p.wrap_mode.to_u8(), p.frontier_depth])
+        interop.vectors.line(mut out, "whir.schedule.$name", bytes)
+    }
+    for (name, mode) in [("public", whir.WrapMode.NonZk), ("private", whir.WrapMode.Zk)] {
+        let base = rng.digest()
+        let setup = rng.digest()
+        interop.vectors.line(mut out, "whir.mode.$name.params", mode.param_digest<transcript.Keccak256>(base)?.bytes)
+        let t = mode.init<transcript.Keccak256>(3, 5, base, setup, b"statement")?
+        interop.vectors.line(mut out, "whir.mode.$name.challenge", interop.vectors.encode([t.challenge_field(b"x", 1)?]))
+    }
+    for n in [1u64, 4, 9, 15] {
+        let base = rng.bases(1u64 << n)
+        let cubic = rng.cubics(1u64 << n)
+        let point = rng.cubics(n)
+        interop.vectors.line(mut out, "whir.evaluate.$n", interop.vectors.encode([whir.evaluate(base, point)?, whir.evaluate(cubic, point)?]))
+    }
+    for (name, p) in [("public", SINGLE), ("private", PRIVATE)] {
+        let n = p.log_degree.to_u64()
+        let first = rng.cubics(n)
+        let second = rng.cubics(n)
+        let slice = rng.cubics(77)
+        let beta = rng.ef()
+        let v = rng.ef()
+        let coins = rng.cubics(n + if name == "private" { 1 } else { 0 })
+        let claims = [
+            whir.Claim { point: first, value: field.Ef.ONE, setup: field.Ef.ZERO },
+            whir.Claim { point: second, value: field.Ef.ONE, setup: field.Ef.ZERO },
+        ]
+        let linear = whir.LinearClaim { offset: 1000, weights: slice, value: field.Ef.ONE }
+        interop.vectors.line(mut out, "whir.inner.$name.points", interop.vectors.encode([whir.algebraic_inner(p, claims, .None, beta, coins, v)]))
+        interop.vectors.line(mut out, "whir.inner.$name.slice", interop.vectors.encode([whir.algebraic_inner(p, claims, .Some(linear), beta, coins, v)]))
+    }
+}
+
+priv fn beep_vectors(mut out: str, mut rng: interop.vectors.Rng) fails { beep.Error } {
+    for round in [0u8, 1] {
+        let points: Vec<field.Fp> = []
+        for i in 0..64u64 { points.push(beep.point(round, if i < 32 { i } else { rng.next() >> 42 })) }
+        interop.vectors.hashed(mut out, "beep.points.$round", interop.vectors.encode(points))
+    }
+    let coins = rng.cubics(5)
+    let z = rng.ef()
+    interop.vectors.hashed(mut out, "beep.eq", interop.vectors.encode(beep.eq_table(coins)))
+    interop.vectors.line(mut out, "beep.eq_powers", interop.vectors.encode([beep.eq_powers(coins, z)]))
+    interop.vectors.line(mut out, "beep.horner", interop.vectors.encode([beep.horner(rng.cubics(100), z)]))
+    for n in [beep.WIDTH0, beep.WIDTH1] {
+        let plan = beep.EvaluationPlan.new(n)?
+        let (forward, inverse) = plan.twiddles()
+        let both = interop.vectors.encode(forward)
+        both.append_copy(interop.vectors.encode(inverse))
+        interop.vectors.hashed(mut out, "beep.twiddles.$n", both)
+        let poly = rng.bases(n)
+        interop.vectors.hashed(mut out, "beep.reversed.$n", interop.vectors.encode(plan.reversed(poly)?))
+        interop.vectors.hashed(mut out, "beep.spectra.$n", interop.vectors.encode(plan.spectra(rng.bases(n))?))
+    }
+}
+
+priv fn narrow(list: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4 * list.len())
+    for x in list { out.push_u32_le(x) }
+    out
+}
+
+priv fn membership_vectors(mut out: str, mut rng: interop.vectors.Rng) needs { std.tasks.Tasks, leanvm_verifier.Accelerator } fails {
+    membership.Error,
+} {
+    for depth in [0u64, 1, 7, 32] {
+        let secret = secret(mut rng, depth)
+        let s = statement(mut rng, secret)
+        let bytes = secret.y()[..].to_vec()
+        for part in [secret.root()[..], s.pvh()[..], s.resolved_claim()[..]] { bytes.push_bytes(part) }
+        bytes.append_copy(le(s.words()))
+        interop.vectors.line(mut out, "membership.statement.$depth", bytes)
+    }
+    let constants = le(membership.PINS.points)
+    constants.append_copy(le(membership.PINS.lambda))
+    for x in membership.LIMBS { constants.append_copy(le(x)) }
+    interop.vectors.line(mut out, "membership.constants", constants)
+    for h in 15..=23u64 { interop.vectors.line(mut out, "membership.vanishing.$h", le(membership.rows_vanishing(h))) }
+    for (log, depth) in [(18u64, 0u64), (19, 1), (22, 32)] {
+        let (c, name) = (membership.membership(log, depth)?, "membership.circuit.$log.$depth")
+        let sigma = membership.padded_sigma(c)
+        let found = membership.peel(sigma)
+        interop.vectors.line(mut out, "$name.sizes", le([
+            c.used_rows, c.packing.0, c.packing.1, found.terms, found.resolved, found.at_double_poles, membership.double_poles(sigma),
+            membership.seeded(sigma),
+        ]))
+        interop.vectors.hashed(mut out, "$name.inputs", narrow(c.inputs))
+        interop.vectors.hashed(mut out, "$name.sigma", narrow(c.sigma))
+        interop.vectors.hashed(mut out, "$name.padded", narrow(sigma))
+        interop.vectors.hashed(mut out, "$name.cells", le(c.cells(membership.membership_inputs(secret(mut rng, depth)))))
+    }
+    // The key of the production tree, in the suite with the smallest code.
+    provide { leanvm_verifier.Trace.Off } {
+        let index = membership.Index.new<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(22, 32)?
+        interop.vectors.line(mut out, "membership.key.rate4.22.32", index.verifying_key().root.encode())
+    }
+}

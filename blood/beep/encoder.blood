@@ -1,0 +1,182 @@
+/// Whole encodings: the values of polynomials on a domain, hashed point by point.
+namespace beep
+
+/// A device that encodes and hashes. The caller keeps the polynomials for sparse openings. Trees are handles that it gives
+/// out, and digests have their wire format. Where an operation returns an option, `.None` selects the CPU.
+pub service Encoder default Encoder.Cpu {
+    /// Indexed Keccak binary tree of the encodings of consecutive polynomials with `n` coefficients. Gives a tree.
+    fn keccak(round: u8, log: u32, polys: [field.Fp], n: u64) -> Option<u64> fails { Error }
+    /// Recursive Poseidon2 tree padded to `4^11` leaves. Gives a tree.
+    fn recursive(round: u8, polys: [field.Fp], n: u64) -> Option<u64> fails { Error }
+    fn root(tree: u64) -> transcript.Digest
+    /// Missing siblings for sorted, unique indices, in wire order. Fails on a read or query failure.
+    fn open(tree: u64, indices: [u64]) -> Vec<transcript.Digest> fails { Error }
+    fn release(tree: u64)
+}
+
+/// No device.
+pub layer Encoder.Cpu: Encoder {
+    fn keccak(round: u8, log: u32, polys: [field.Fp], n: u64) -> Option<u64> fails { Error } { .None }
+    fn recursive(round: u8, polys: [field.Fp], n: u64) -> Option<u64> fails { Error } { .None }
+    fn root(tree: u64) -> transcript.Digest { transcript.Digest.ZERO }
+    fn open(tree: u64, indices: [u64]) -> Vec<transcript.Digest> fails { Error } { fail .Params }
+    fn release(tree: u64) {}
+}
+
+/// How the leaves of an encoding are hashed. A leaf holds the values of all polynomials at one point. A row of extension
+/// elements is three polynomials, so its values are in wire order too.
+pub trait Leaves<D> {
+    fn zero() -> D
+    /// The leaves of four consecutive points.
+    fn leaf_x4(round: u8, first: u64, values: [[field.Fp]; 4]) -> [D; 4]
+}
+
+/// Leaves of a binary tree that bind the round and the index.
+@derive(Copy)
+pub struct Indexed<H> {}
+
+/// Leaves of a quaternary Poseidon2 tree.
+@derive(Copy)
+pub struct Algebraic {}
+
+/// The result of hashing, which fails only for indices and lengths that no encoding has.
+fn certain<D>(move hashed: Result<D, merkle.MerkleError>, move zero: D) -> D {
+    match move hashed {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            zero
+        }
+    }
+}
+
+impl<H: transcript.Hasher + std.Storable> Leaves<transcript.Digest> for Indexed<H> {
+    fn zero() -> transcript.Digest { transcript.Digest.ZERO }
+    fn leaf_x4(round: u8, first: u64, values: [[field.Fp]; 4]) -> [transcript.Digest; 4] {
+        let hashed = try merkle.hash_field_leaf_x4<H, field.Fp>(round, [first, first + 1, first + 2, first + 3], values)
+        certain(hashed, [transcript.Digest.ZERO; 4])
+    }
+}
+
+impl Leaves<transcript.poseidon2.Digest> for Algebraic {
+    fn zero() -> transcript.poseidon2.Digest { transcript.poseidon2.Digest.ZERO }
+    fn leaf_x4(round: u8, first: u64, values: [[field.Fp]; 4]) -> [transcript.poseidon2.Digest; 4] {
+        let hashed = try merkle.quaternary.leaf_x4([first, first + 1, first + 2, first + 3], values)
+        certain(hashed, [transcript.poseidon2.Digest.ZERO; 4])
+    }
+}
+
+/// Polynomials evaluated together. Both remainder buffers take at most 512 KiB for the production blocks of 4,096 points.
+const BATCH: u64 = 8
+
+/// Points per parallel job, unless a polynomial is longer.
+const JOB: u64 = 16384
+
+/// Encode consecutive base polynomials with `n` coefficients on the domain of round `round` and hash every leaf.
+///
+/// Rejects incompatible dimensions. The length is a power of two and at least four.
+pub fn encode<L: Leaves<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    round: u8, log_domain: u32, polys: [field.Fp], n: u64,
+) -> Vec<D> needs { std.tasks.Tasks, Domains } fails { Error } {
+    if n < 4 || n.popcount() != 1 || polys.len() == 0 || polys.len() % n != 0 { fail .Params }
+    let log = n.trailing_zeros().to_u32()
+    if log_domain < log || log_domain > 30 { fail .Params }
+    let (ntt, count) = (Ntt.new(log + 1)?, polys.len() / n)
+    let revs = Vec.filled(2 * polys.len(), field.Fp.ZERO)
+    std.tasks.par_for_chunks_mut(mut revs, 2 * n) { p, mut out => Tree.reversed(ntt, polys[p * n..(p + 1) * n], mut out) }
+    let digests = Vec.filled(1u64 << log_domain, Leaves.zero<L>())
+    let job = std.num.max(JOB, n)
+    std.tasks.par_for_chunks_mut(mut digests, job) { j, mut out =>
+        let scratch = Scratch.new(n, std.num.min(BATCH, count))
+        let (values, leaves) = (Vec.filled(n * count, field.Fp.ZERO), Vec.filled(4 * count, field.Fp.ZERO))
+        for b in 0..out.len() / n {
+            let (first, points) = (j * job + b * n, Vec.filled(n, field.Fp.ZERO))
+            Domains.block(round, log_domain, first, mut points)
+            let (tree, p) = (Tree.new(ntt, move points), 0u64)
+            while p < count {
+                let end = std.num.min(p + BATCH, count)
+                tree.eval(ntt, revs[2 * p * n..2 * end * n], mut values[p * n..end * n], mut scratch)
+                p = end
+            }
+            for g in 0..n / 4 {
+                for p in 0..count {
+                    let four = quad(values, p * n + 4 * g)
+                    for l in 0..4u64 { leaves[l * count + p] = four[l] }
+                }
+                let lanes = [leaves[..count], leaves[count..2 * count], leaves[2 * count..3 * count], leaves[3 * count..]]
+                let four = Leaves.leaf_x4<L>(round, first + 4 * g, lanes)
+                for l in 0..4u64 { out[b * n + 4 * g + l] = four[l] }
+            }
+        }
+    }
+    digests
+}
+
+/// The nodes of a tree, or the handle of a tree of the [[Encoder]].
+enum Levels<T> {
+    Host(T)
+    Device(u64)
+}
+
+/// A binary commitment to an encoding.
+linear struct Binary<H> { root: transcript.Digest, levels: Levels<merkle.MerkleTree<H>> }
+
+fn Binary.commit<H: transcript.Hasher + std.Storable>(
+    round: u8, log: u32, polys: [field.Fp], n: u64,
+) -> Binary<H> needs { std.tasks.Tasks, Domains, Encoder } fails { Error } {
+    if transcript.Hasher.keccak<H>() {
+        if Encoder.keccak(round, log, polys, n)? is .Some(tree) {
+            return Binary { root: Encoder.root(tree), levels: .Device(tree) }
+        }
+    }
+    let leaves = encode<Indexed<H>, transcript.Digest>(round, log, polys, n)?
+    let tree = merkle.MerkleTree.from_leaf_digests<H>(round, move leaves) catch { e => fail .Merkle(e) }
+    Binary { root: tree.root(), levels: .Host(move tree) }
+}
+
+fn Binary.siblings<H>(b: Binary<H>, indices: [u64]) -> Vec<transcript.Digest> needs { Encoder } fails { Error } {
+    match b.levels {
+        .Host(tree) => tree.open_multi(indices) catch { e => fail .Merkle(e) }
+        .Device(tree) => Encoder.open(tree, indices)?
+    }
+}
+
+fn Binary.release<H>(move b: Binary<H>) needs { Encoder } {
+    let Binary { levels, .. } = move b
+    if levels is .Device(tree) { Encoder.release(tree) }
+}
+
+/// A quaternary commitment to an encoding of the recursive profile.
+linear struct Quaternary { root: transcript.Digest, levels: Levels<merkle.quaternary.Poseidon2Merkle4> }
+
+fn Quaternary.commit(
+    round: u8, polys: [field.Fp], n: u64,
+) -> Quaternary needs { std.tasks.Tasks, Domains, Encoder } fails { Error } {
+    if Encoder.recursive(round, polys, n)? is .Some(tree) {
+        return Quaternary { root: Encoder.root(tree), levels: .Device(tree) }
+    }
+    let leaves = encode<Algebraic, transcript.poseidon2.Digest>(round, 22 - round.to_u32(), polys, n)?
+    // The 21-bit tree uses the bottom half of an eleven-level tree.
+    let tree = merkle.quaternary.Poseidon2Merkle4.build_padded(move leaves, 1u64 << 22) catch { e => fail .Merkle(e) }
+    Quaternary { root: transcript.Digest { bytes: tree.root().encode() }, levels: .Host(move tree) }
+}
+
+fn Quaternary.siblings(q: Quaternary, indices: [u64]) -> Vec<transcript.Digest> needs { std.sys.Fs, Encoder } fails { Error } {
+    match q.levels {
+        .Host(tree) => {
+            let nodes = tree.open(indices) catch { e => fail .Merkle(e) }
+            let out = Vec.with_capacity<transcript.Digest>(nodes.len())
+            for d in nodes { out.push(transcript.Digest { bytes: d.encode() }) }
+            out
+        }
+        .Device(tree) => Encoder.open(tree, indices)?
+    }
+}
+
+fn Quaternary.release(move q: Quaternary) needs { std.sys.Fs, Encoder } {
+    let Quaternary { levels, .. } = move q
+    match move levels {
+        .Host(tree) => tree.release()
+        .Device(tree) => Encoder.release(tree)
+    }
+}

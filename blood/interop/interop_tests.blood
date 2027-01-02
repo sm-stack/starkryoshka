@@ -14,7 +14,7 @@ test "every vector equals the output of Rust" {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
     } {
         let want = std.sys.Fs.read_text("interop/fixtures/vectors.txt")?
-        assert std.text.lines(want).len() == 409
+        assert std.text.lines(want).len() == 467
         same(interop.vectors.all()?, want)
     }
 }
@@ -47,6 +47,47 @@ test "client proofs equal the output of Rust, verify, and tampered copies do not
         same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/client_proofs.txt")?)
         assert interop.exchange.verify(proofs, interop.leanvm.Guest.none(), circuits)? == interop.exchange.Tally { records: 30, tampered: 5413 }
     }
+}
+
+/// The same for a package of [[interop.cores.prove]].
+priv fn check_cores(package: str, tally: interop.exchange.Tally) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails {
+    whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
+    interop.exchange.Refusal,
+} {
+    let proofs = interop.cores.prove(package, 1)?
+    same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/${package}_proofs.txt")?)
+    let records = ""
+    for line in std.text.lines(proofs) {
+        if std.text.split(line, " ").len() > 2 {
+            records.push(line)
+            records.push("\n")
+        }
+    }
+    assert interop.exchange.verify(records, interop.leanvm.Guest.none(), interop.client.Circuits.none())? == tally
+}
+
+@timeout(ms: 120000)
+test "openings of WHIR equal the output of Rust, verify, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_cores("whir", interop.exchange.Tally { records: 15, tampered: 4397 })? }
+}
+
+@timeout(ms: 240000)
+test "openings of BEEP equal the output of Rust, verify, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_cores("beep", interop.exchange.Tally { records: 6, tampered: 1185 })? }
+}
+
+// Each Poseidon2 proof comes with every cell of its recorded verification.
+@timeout(ms: 240000)
+test "membership proofs equal the output of Rust, verify, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_cores("membership", interop.exchange.Tally { records: 4, tampered: 1332 })? }
 }
 
 test "a proof with a wrong root is refused" {

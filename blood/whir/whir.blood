@@ -1,0 +1,360 @@
+/// WHIR over low-bit-first multilinear tables and shifted Reed-Solomon codes. Parameters, claims and commitment roots
+/// are trusted verifier inputs.
+///
+/// A port of `core/whir`. Functions are generic over a backend `B`, its digest `D` and its transcript `C`, in this order.
+namespace whir
+
+const MAX_Q: u64 = 128
+/// Every draw, including repetitions, plus one out-of-domain sample per transition.
+const MAX_TERMS: u64 = 128 + 62 + 41 + 31 + 25 + 4
+const MAX_N: u64 = 26
+const MAX_BLOCK: u64 = 32
+const MAX_FINAL: u64 = 512
+/// Identifier of the setup tree.
+const SETUP: u8 = 128
+/// Absolute depth of a pinned setup frontier.
+const FRONTIER: u8 = 9
+
+/// A small number per round, at most five of them.
+@derive(Copy, Eq, Show)
+pub struct Rounds { priv len: u64, priv items: [u8; 5] }
+
+pub fn Rounds.of(list: [u8]) -> Rounds requires list.len() <= 5 {
+    let items: [u8; 5] = [0; 5]
+    for i in 0..list.len() { items[i] = list[i] }
+    Rounds { len: list.len(), items }
+}
+
+pub fn Rounds.list(r: Rounds) -> [u8] from { r } { r.items[..r.len] }
+
+fn Rounds.at(r: Rounds, i: u64) -> u32 { r.items[i].to_u32() }
+
+/// Public schedule. Use generated values for production. Structural checks cannot certify a custom schedule's soundness.
+@derive(Copy, Eq, Show)
+pub struct WhirParams {
+    /// Logarithm of the logical input table length.
+    pub log_degree: u32
+    /// Initial log blowup.
+    pub log_inv_rate: u32
+    /// Variables eliminated per iteration.
+    pub folding_factors: Rounds
+    /// Logarithmic domain reductions.
+    pub domain_shrink: Rounds
+    /// Number of draws before deduplication.
+    pub num_queries: Rounds
+    /// Leading zero bits per query phase.
+    pub grinding_bits_queries: Rounds
+    /// Out-of-domain samples per transition.
+    pub num_ood_samples: Rounds
+    /// One witness, or witness plus setup.
+    pub batch_size: u8
+    /// Upper bound on the degree of the sumcheck.
+    pub constraint_degree: u8
+    /// Digest width in bits.
+    pub hash_size_bits: u32
+    /// Pinned privacy policy.
+    pub wrap_mode: WrapMode
+    /// Zero for a full path or nine for setup pruning.
+    pub frontier_depth: u8
+    /// Required mask dimension for this encoding.
+    pub min_zk_blinding_dof: u32
+}
+
+/// One dual opening of the dedicated SP1 AIR.
+pub const DUAL_N26: WhirParams = WhirParams {
+    log_degree: 26
+    log_inv_rate: 2
+    folding_factors: Rounds.of([4, 4, 4, 4, 4])
+    domain_shrink: Rounds.of([2, 2, 2, 2, 1])
+    num_queries: Rounds.of([128, 62, 41, 31, 25])
+    grinding_bits_queries: Rounds.of([16, 16, 16, 16, 16])
+    num_ood_samples: Rounds.of([1, 1, 1, 1])
+    batch_size: 2
+    constraint_degree: 3
+    hash_size_bits: 256
+    wrap_mode: WrapMode.NonZk
+    frontier_depth: 0
+    min_zk_blinding_dof: 0
+}
+
+/// leanVM uses eight cosets at the same initial domain size as SP1. The four folds leave 512 coefficients.
+pub const DUAL_N25: WhirParams = WhirParams {
+    log_degree: 25
+    log_inv_rate: 3
+    folding_factors: Rounds.of([4, 4, 4, 4])
+    domain_shrink: Rounds.of([2, 2, 2, 1])
+    num_queries: Rounds.of([88, 52, 36, 28])
+    grinding_bits_queries: Rounds.of([16, 16, 16, 16])
+    num_ood_samples: Rounds.of([1, 1, 1])
+    ..DUAL_N26
+}
+
+/// One dual opening of the dedicated ZisK AIR. The bridge has its own schedule.
+pub const DUAL_N22: WhirParams = WhirParams {
+    log_degree: 22
+    folding_factors: Rounds.of([4, 4, 4, 4])
+    domain_shrink: Rounds.of([2, 2, 2, 1])
+    num_queries: Rounds.of([128, 62, 41, 31])
+    grinding_bits_queries: Rounds.of([16, 16, 16, 16])
+    num_ood_samples: Rounds.of([1, 1, 1])
+    ..DUAL_N26
+}
+
+/// [[DUAL_N25]] with more work per round, for first proofs below an aggregate of four.
+pub const DUAL_N25_WORK18: WhirParams = WhirParams { grinding_bits_queries: Rounds.of([18, 18, 18, 18]), ..DUAL_N25 }
+
+/// [[DUAL_N26]] with more work per round, for the same use.
+pub const DUAL_N26_WORK22: WhirParams = WhirParams { grinding_bits_queries: Rounds.of([22, 22, 22, 22, 22]), ..DUAL_N26 }
+
+/// Public multilinear evaluation at a common point. Use zero for an absent setup.
+@derive(Copy)
+pub struct Claim {
+    /// Point, least significant variable first.
+    pub point: [field.Ef]
+    /// Claimed witness evaluation.
+    pub value: field.Ef
+    /// Claimed setup evaluation.
+    pub setup: field.Ef
+}
+
+/// Inner product with a contiguous slice of the logical witness. Dual proofs bind the corresponding inner product of the
+/// setup before batching.
+@derive(Copy, Eq)
+pub struct LinearClaim {
+    /// First logical index, before private expansion.
+    pub offset: u64
+    /// Nonempty coefficients, with implicit zeros outside the slice.
+    pub weights: [field.Ef]
+    /// Claimed witness inner product.
+    pub value: field.Ef
+}
+
+/// External binding for the PCS instance.
+@derive(Copy)
+pub struct Statement<D> {
+    /// Pinned digest of the enclosing protocol and public statement.
+    pub context: D
+    /// Pinned fixed tree root, zero for a witness only.
+    pub setup_root: D
+    /// Previously committed witness root.
+    pub witness_root: D
+    /// Public evaluation claims.
+    pub claims: [Claim]
+    /// Optional final functional, batched after all point claims.
+    pub linear: Option<LinearClaim>
+}
+
+/// A protocol, wire, entropy or authentication failure.
+@derive(Copy, Eq)
+pub enum Error {
+    /// Unsupported or inconsistent configuration.
+    Params
+    /// Incorrect input shape or evaluation.
+    Claim
+    /// Truncated, noncanonical or trailing proof data.
+    Encoding
+    /// Authentication failed.
+    Merkle(merkle.MerkleError)
+    /// Challenge or nonce failed.
+    Transcript(transcript.TranscriptError)
+    /// A sumcheck or final opening failed.
+    Relation
+    /// The required independent mask span could not be certified.
+    MaskRank
+    /// Operating system entropy unavailable.
+    Entropy
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        s.push("WHIR ")
+        match e {
+            .Params => s.push("Params")
+            .Claim => s.push("Claim")
+            .Encoding => s.push("Encoding")
+            .Merkle(m) => s.push("Merkle($m)")
+            .Transcript(t) => s.push("Transcript($t)")
+            .Relation => s.push("Relation")
+            .MaskRank => s.push("MaskRank")
+            .Entropy => s.push("Entropy")
+        }
+    }
+}
+
+fn WhirParams.zk(p: WhirParams) -> bool { p.wrap_mode is .Zk }
+/// Variables of the committed table.
+fn WhirParams.n(p: WhirParams) -> u32 { p.log_degree + (if p.zk() { 1 } else { 0 }) }
+/// Logarithm of the domain of round `i`.
+fn WhirParams.domain(p: WhirParams, i: u64) -> u32 {
+    let log = p.n() + p.log_inv_rate
+    for j in 0..i { log -= p.domain_shrink.at(j) }
+    log
+}
+fn WhirParams.k(p: WhirParams, i: u64) -> u32 { p.folding_factors.at(i) }
+/// Height of the tree of round `i`, in index bits.
+fn WhirParams.height(p: WhirParams, i: u64) -> u32 { p.domain(i) - p.k(i) }
+fn WhirParams.rounds(p: WhirParams) -> u64 { p.folding_factors.len }
+
+/// Check dimensions, local resource bounds and the expanded private budget. Rejects malformed shapes, unsupported sizes
+/// and insufficient masks.
+pub fn WhirParams.validate(p: WhirParams) fails { Error } { p.validate_suite(false)? }
+
+fn within(x: u64, low: u64, high: u64) -> bool { low <= x && x <= high }
+
+fn WhirParams.validate_suite(p: WhirParams, algebraic: bool) fails { Error } {
+    let m = p.rounds()
+    // Only the pinned algebraic pairs need the larger verifier buffers.
+    let dedicated = algebraic
+        && (p == DUAL_N26 || p == DUAL_N25 || p == DUAL_N22 || p == DUAL_N25_WORK18 || p == DUAL_N26_WORK22)
+    if !within(m, 2, 5) || p.num_queries.len != m { fail .Params }
+    let (terms, largest) = (m - 1, 0u64)
+    for q in p.num_queries.list() {
+        terms += q.to_u64()
+        largest = std.num.max(largest, q.to_u64())
+    }
+    if terms > MAX_TERMS || p.grinding_bits_queries.len != m || p.domain_shrink.len != m { fail .Params }
+    if p.num_ood_samples.len != m - 1 || std.slice.any(p.num_ood_samples.list(), { s => s != 1 }) { fail .Params }
+    if !dedicated && (m > 4 || !within(p.log_degree.to_u64(), 1, 24) || largest > 64) { fail .Params }
+    if !within(p.log_inv_rate.to_u64(), 1, 12) || !within(p.batch_size.to_u64(), 1, 2) { fail .Params }
+    if p.constraint_degree != 3 || p.hash_size_bits != 256 { fail .Params }
+    let pruned = p.batch_size == 2 && p.frontier_depth == FRONTIER
+    if p.frontier_depth != 0 && (algebraic || !pruned) { fail .Params }
+    let (degree, exposure) = (p.n(), 3u32 * 64)
+    if p.domain(0) > 32 { fail .Params }
+    for i in 0..m {
+        let (k, delta, q) = (p.k(i), p.domain_shrink.at(i), p.num_queries.at(i).to_u64())
+        if !within(k.to_u64(), 1, 5) || k > degree || !within(delta.to_u64(), 1, 2) || delta > k { fail .Params }
+        if p.height(i) > 32 || (algebraic && p.height(i) % 2 != 0) { fail .Params }
+        if q == 0 || q > MAX_Q || q > 1u64 << p.height(i) || p.grinding_bits_queries.at(i) > 63 { fail .Params }
+        degree -= k
+        let width = if i == 0 { 1u32 } else { 3 }
+        exposure += (q.to_u32() << k) * width + 3 * (2 * k + (if i > 0 { 1 } else { 0 }))
+    }
+    if 1u64 << degree > MAX_FINAL || p.height(0) < p.frontier_depth.to_u32() { fail .Params }
+    exposure += 3u32 << degree
+    if p.zk() {
+        if p.min_zk_blinding_dof < exposure { fail .Params }
+        let _ = ZkBlindingBudget.new(1u32 << p.log_degree, p.min_zk_blinding_dof) catch { _ => fail .Params }
+    }
+}
+
+/// The transcript after the statement, its batching coins and the batched claim.
+struct Start<C> { t: C, alpha: field.Ef, beta: field.Ef, claim: field.Ef }
+
+/// Bind the statement. The direct variant binds the two values of a functional derived entirely from the context. Its
+/// point claim fixes the value of slot zero.
+fn initialize<B: Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    p: WhirParams, s: Statement<D>, linear_setup: Option<field.Ef>, direct: Option<(field.Ef, field.Ef)>,
+) -> Start<C> fails { Error } {
+    let algebraic = Backend.algebraic<B>()
+    p.validate_suite(algebraic)?
+    if direct is .Some(_) && (p.zk() || s.linear is .Some(_) || s.claims.len() != 1) { fail .Params }
+    if linear_setup.is_some() != (p.batch_size == 2 && s.linear.is_some()) { fail .Claim }
+    if !within(s.claims.len(), 1, 64) || (p.batch_size == 1 && s.setup_root != Backend.zero<B>()) { fail .Claim }
+    let t = Backend.channel<B>(p, s)?
+    for j in 0..s.claims.len() {
+        let c = s.claims[j]
+        if c.point.len() != p.log_degree.to_u64() || (p.batch_size == 1 && c.setup != field.Ef.ZERO) { fail .Claim }
+        if !algebraic {
+            t.absorb_fields(b"point", j.to_u32(), c.point) catch { e => fail .Transcript(e) }
+            t.absorb_fields(b"values", j.to_u32(), [c.value, c.setup]) catch { e => fail .Transcript(e) }
+        }
+    }
+    if s.linear is .Some(l) {
+        let size = 1u64 << p.log_degree
+        if l.weights.len() == 0 || l.offset > size || l.weights.len() > size - l.offset { fail .Claim }
+        if !algebraic {
+            let j = s.claims.len().to_u32()
+            t.absorb(b"offset", j, transcript.be4(l.offset.to_u32())) catch { e => fail .Transcript(e) }
+            t.absorb_fields(b"linear", j, l.weights) catch { e => fail .Transcript(e) }
+            t.absorb_field(b"value", j, l.value) catch { e => fail .Transcript(e) }
+            if linear_setup is .Some(fixed) {
+                t.absorb_field(b"linear-setup", j, fixed) catch { e => fail .Transcript(e) }
+            }
+        }
+    }
+    if direct is .Some(values) {
+        t.absorb_field(b"direct", 0, values.0) catch { e => fail .Transcript(e) }
+        if p.batch_size == 2 {
+            t.absorb_field(b"direct-setup", 0, values.1) catch { e => fail .Transcript(e) }
+        } else if values.1 != field.Ef.ZERO {
+            fail .Claim
+        }
+    }
+    let coins: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    if Backend.compact<B>() {
+        t.challenge_fields(b"alpha-beta", 0, mut coins) catch { e => fail .Transcript(e) }
+    } else {
+        coins[0] = t.challenge_field(b"alpha", 0) catch { e => fail .Transcript(e) }
+        coins[1] = t.challenge_field(b"beta", 0) catch { e => fail .Transcript(e) }
+    }
+    let (alpha, beta, claim) = (coins[0], coins[1], field.Ef.ZERO)
+    if s.linear is .Some(l) { claim = l.value.add(alpha.mul(linear_setup ?? field.Ef.ZERO)) }
+    if direct is .Some(values) { claim = values.0.add(alpha.mul(values.1)) }
+    for back in 1..=s.claims.len() {
+        let c = s.claims[s.claims.len() - back]
+        claim = claim.mul(beta).add(c.value).add(alpha.mul(c.setup))
+    }
+    Start { t: move t, alpha, beta, claim }
+}
+
+@inline(always)
+fn interpolate(a: field.Ef, b: field.Ef, r: field.Ef) -> field.Ef { a.add(r.mul(b.sub(a))) }
+
+/// A polynomial at `x`, coefficients in increasing order.
+fn horner(f: [field.Ef], x: field.Ef) -> field.Ef {
+    let v = field.Ef.ZERO
+    for back in 1..=f.len() { v = v.mul(x).add(f[f.len() - back]) }
+    v
+}
+
+fn root_of_unity(log: u32) -> field.Fp fails { Error } { field.Fp.two_adic_root_of_unity(log) catch { _ => fail .Params } }
+
+/// Domain point `index` of round `i`.
+fn base_point(p: WhirParams, i: u64, index: u64) -> field.Fp fails { Error } {
+    field.Fp.COSET_SHIFT.mul(root_of_unity(p.domain(i))?.pow(index))
+}
+
+/// Draw a point outside the domain and the subgroup of the next degree.
+fn ood<D, C: transcript.Coins<D> + std.Storable>(mut t: C, round: u32, degree: u32, domain: u32) -> field.Ef fails { Error } {
+    let shift = field.Ef.BASE_GENERATOR.pow(1u64 << domain)
+    t.challenge_field_with_filter(b"ood", round, { x =>
+        x.pow(1u64 << degree) != field.Ef.ONE && x.pow(1u64 << domain) != shift
+    }) catch { e => fail .Transcript(e) }
+}
+
+/// Bind the values of a round polynomial at zero and two, draw its coin and fold the claim.
+fn sumcheck<D, C: transcript.Coins<D> + std.Storable>(
+    mut t: C, step: u32, values: [field.Ef; 2], mut claim: field.Ef, zk: bool,
+) -> field.Ef fails { Error } {
+    t.absorb_fields(b"sc", step, values) catch { e => fail .Transcript(e) }
+    let label: Vec<u8> = if zk && step == 0 { b"rho_zk".to_vec() } else { b"fold".to_vec() }
+    let r = t.challenge_field(label, step) catch { e => fail .Transcript(e) }
+    if zk && (r == field.Ef.ZERO || r == field.Ef.ONE) { fail .MaskRank }
+    let (h0, h2) = (values[0], values[1])
+    let h1 = claim.sub(h0)
+    let bend = r.mul(r.sub(field.Ef.ONE)).mul(h0.add(h2).sub(h1.double()))
+    claim = interpolate(h0, h1, r).add(bend.scale(field.Fp.HALF))
+    r
+}
+
+/// The query positions of a round, as drawn and as opened.
+struct Queries { draws: Vec<u64>, sorted: Vec<u64> }
+
+fn Queries.sample<D, C: transcript.Coins<D> + std.Storable>(mut t: C, p: WhirParams, i: u64) -> Queries fails { Error } {
+    let draws: Vec<u64> = Vec.filled(p.num_queries.at(i).to_u64(), 0)
+    t.challenge_indices(b"query", i.to_u32(), p.height(i), mut draws) catch { e => fail .Transcript(e) }
+    let sorted = draws.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    Queries { draws, sorted }
+}
+
+/// Where draw `j` is among the opened rows.
+fn Queries.position(q: Queries, j: u64) -> u64 fails { Error } {
+    q.sorted.binary_search(q.draws[j]) catch { _ => fail .Encoding }
+}
+
+/// The digest of an oracle and the identifier of its tree are its round.
+fn tree_id(i: u64) -> u8 { i.to_u8() }
+

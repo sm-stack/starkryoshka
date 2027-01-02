@@ -1,0 +1,24 @@
+/// Support of the masks in the two zero-knowledge theorems and their pruned versions. The extra query in the unopened-row
+/// hybrid fits below 2^9 at every rate.
+namespace membership
+
+/// Groups of lanes with dense masks.
+pub const DENSE: [u64; 4] = [0, 1, 2, 3]
+/// Groups of lanes with short masks.
+pub const SHORT: [u64; 6] = [4, 8, 16, 17, 18, 19]
+pub const R: u64 = 9
+/// Masked words of a lane that is not dense.
+pub const RUN: u64 = 1u64 << (R + 3)
+/// Masked words in the high half of an odd lane of `W` that is not dense.
+pub const H_RUN: u64 = 64
+
+fn dense(group: u64) -> bool { group < 4 }
+
+pub fn partner(group: u64) -> bool { dense(group) || std.slice.any(SHORT, { g => g == group }) }
+
+pub fn w_lane_masked(lane: u64) -> bool { lane % 2 == 0 || partner(lane / 2) }
+
+pub fn t_lane_masked(lane: u64) -> bool { if lane % 2 == 0 { lane / 2 < 25 } else { partner(lane / 2) } }
+
+/// Where the copy table of `2^(m + 4)` words keeps coefficient `x` of limb slot `f`, half `a` and group `g`.
+pub fn kernel_index(m: u64, f: u64, a: u64, g: u64, x: u64) -> u64 { x + ((f + 4 * (a + 2 * g)) << (m - 4)) }

@@ -1,0 +1,471 @@
+/// Multipoint evaluation at arbitrary points with subproduct trees.
+///
+/// The transposed algorithm of Bostan, Lecerf and Schost: the evaluation map is the transpose of
+/// `v -> (sum_i v_i / (1 - a_i X)) mod X^n`. One multiplication by `1 / rev(T)` at the root, then one middle product per
+/// child on the way down, each a cyclic convolution against cached transforms of the subproduct tree. All polynomials
+/// evaluated at the same block of points share the tree.
+///
+/// Remainders stay in the transform domain between levels: the next level's transform of a child comes from two half-size
+/// transforms of the parent's product (see [[Tree.halve]]), and the root folds its coefficient reversal into precomputed
+/// spectra. The lowest levels use direct middle products on coefficients. Every step is exact field arithmetic, so the
+/// values, and hence the commitments, do not depend on the schedule.
+namespace beep
+
+/// Four adjacent elements.
+@inline(always)
+fn quad(v: [field.Fp], at: u64) -> [field.Fp; 4] {
+    let q = v[at..at + 4]
+    [q[0], q[1], q[2], q[3]]
+}
+
+@inline(always)
+fn packed(v: [field.Fp], at: u64) -> field.Packed { field.Packed.new(quad(v, at)) }
+
+@inline(always)
+fn store(mut v: [field.Fp], x: [field.Fp; 4]) {
+    for l in 0..4u64 { v[l] = x[l] }
+}
+
+/// One nontrivial transform stage of a block, with a half-width of at least four.
+@inline(always)
+fn stage(mut block: [field.Fp], tw: [field.Fp], inverse: bool) {
+    let half = tw.len()
+    let j = 0u64
+    while j < half {
+        let (lo, hi, w) = (quad(block, j), quad(block, half + j), quad(tw, j))
+        let (a, b) = if inverse { field.inverse_butterfly(lo, hi, w) } else { field.butterfly(lo, hi, w) }
+        store(mut block[j..j + 4], a)
+        store(mut block[half + j..half + j + 4], b)
+        j += 4
+    }
+}
+
+/// Radix-2 transforms with twiddles for every size up to a maximum.
+struct Ntt { tw: Vec<field.Fp>, itw: Vec<field.Fp> }
+
+fn Ntt.new(log_max: u32) -> Ntt fails { Error } {
+    let n = 1u64 << log_max
+    let (tw, itw, h) = (Vec.filled(n, field.Fp.ONE), Vec.filled(n, field.Fp.ONE), 1u64)
+    while h < n {
+        let log = (2 * h).trailing_zeros().to_u32()
+        let w = field.Fp.two_adic_root_of_unity(log) catch { _ => fail .Params }
+        let iw = field.Fp.inv_two_adic_root_of_unity(log) catch { _ => fail .Params }
+        let (a, b) = (field.Fp.ONE, field.Fp.ONE)
+        for j in 0..h {
+            tw[h + j] = a
+            itw[h + j] = b
+            a = a.mul(w)
+            b = b.mul(iw)
+        }
+        h *= 2
+    }
+    Ntt { tw, itw }
+}
+
+/// Decimation in frequency: natural order in, bit-reversed order out.
+fn Ntt.forward(t: Ntt, mut x: [field.Fp]) {
+    let n = x.len()
+    let h = n / 2
+    while h >= 4 {
+        let at = 0u64
+        while at < n {
+            stage(mut x[at..at + 2 * h], t.tw[h..2 * h], false)
+            at += 2 * h
+        }
+        h /= 2
+    }
+    if n < 4 {
+        small(mut x)
+        return
+    }
+    let (w, at) = (t.tw[3], 0u64)
+    while at < n {
+        let q = quad(x, at)
+        let (s0, s2) = (q[0].add(q[2]), q[0].sub(q[2]))
+        let (s1, s3) = (q[1].add(q[3]), q[1].sub(q[3]).mul(w))
+        store(mut x[at..at + 4], [s0.add(s1), s0.sub(s1), s2.add(s3), s2.sub(s3)])
+        at += 4
+    }
+}
+
+/// Decimation in time: bit-reversed order in, natural order out, times the length.
+fn Ntt.inverse(t: Ntt, mut x: [field.Fp]) {
+    let n = x.len()
+    if n < 4 {
+        small(mut x)
+        return
+    }
+    let (w, at) = (t.itw[3], 0u64)
+    while at < n {
+        let q = quad(x, at)
+        let (s0, s1) = (q[0].add(q[1]), q[0].sub(q[1]))
+        let (s2, s3) = (q[2].add(q[3]), q[2].sub(q[3]).mul(w))
+        store(mut x[at..at + 4], [s0.add(s2), s1.add(s3), s0.sub(s2), s1.sub(s3)])
+        at += 4
+    }
+    let h = 4u64
+    while h < n {
+        let at = 0u64
+        while at < n {
+            stage(mut x[at..at + 2 * h], t.itw[h..2 * h], true)
+            at += 2 * h
+        }
+        h *= 2
+    }
+}
+
+/// The transform of at most two elements.
+fn small(mut x: [field.Fp]) {
+    if x.len() == 2 {
+        let (a, b) = (x[0], x[1])
+        x[0] = a.add(b)
+        x[1] = a.sub(b)
+    }
+}
+
+/// Bit-reversed position of `-K mod n` for the bit-reversed position `p` of `K`: reversing coefficients maps the value at
+/// `w^K` to `w^-K`.
+fn mirror(log: u32, p: u64) -> u64 {
+    let n = 1u64 << log
+    field.reverse_index((n - field.reverse_index(p, log)) & (n - 1), log)
+}
+
+fn inv_len(n: u64) -> field.Fp { field.Fp.HALF.pow(n.trailing_zeros()) }
+
+/// `dst = a b`, or `dst += a b`.
+@inline(always)
+fn multiply(mut dst: [field.Fp], a: [field.Fp], b: [field.Fp], add: bool) {
+    let (n, j) = (dst.len(), 0u64)
+    while j + 4 <= n {
+        let p = packed(a, j).mul(packed(b, j))
+        let r = if add { packed(dst, j).add(p) } else { p }
+        store(mut dst[j..j + 4], r.unpack())
+        j += 4
+    }
+    for i in j..n {
+        let p = a[i].mul(b[i])
+        dst[i] = if add { dst[i].add(p) } else { p }
+    }
+}
+
+/// `dst = dst b`
+@inline(always)
+fn multiply_by(mut dst: [field.Fp], b: [field.Fp]) {
+    let (n, j) = (dst.len(), 0u64)
+    while j + 4 <= n {
+        let r = packed(dst, j).mul(packed(b, j))
+        store(mut dst[j..j + 4], r.unpack())
+        j += 4
+    }
+    for i in j..n { dst[i] = dst[i].mul(b[i]) }
+}
+
+fn scale(mut x: [field.Fp], s: field.Fp) {
+    for i in 0..x.len() { x[i] = x[i].mul(s) }
+}
+
+/// `1 / a mod X^n` by Newton iteration, for `a[0] = 1`.
+fn inverse_series(t: Ntt, a: [field.Fp]) -> Vec<field.Fp> {
+    let (g, m): (Vec<field.Fp>, u64) = ([field.Fp.ONE], 1)
+    while m < a.len() {
+        // The degree of a g is at most 3m - 2, so cyclic wrap can only land below degree m. The second product has degree
+        // at most 2m - 2.
+        let size = 2 * m
+        let (s, ga) = (inv_len(size), Vec.filled(size, field.Fp.ZERO))
+        let _ = std.slice.copy_from(mut ga[..m], g)
+        t.forward(mut ga)
+        let e = a[..size].to_vec()
+        t.forward(mut e)
+        multiply_by(mut e, ga)
+        t.inverse(mut e)
+        // a g = 1 mod X^m. Keep the next m coefficients.
+        let h = Vec.filled(size, field.Fp.ZERO)
+        for j in 0..m { h[j] = e[m + j].mul(s) }
+        t.forward(mut h)
+        multiply_by(mut h, ga)
+        t.inverse(mut h)
+        for j in 0..m { g.push(h[j].mul(s).neg()) }
+        m *= 2
+    }
+    g
+}
+
+/// An unreduced sum of products, in three words.
+@derive(Copy)
+struct Sum { lo: u64, hi: u64, over: u64 }
+
+const Sum.ZERO: Sum = Sum { lo: 0, hi: 0, over: 0 }
+
+@inline(always) @overflow(wrap)
+fn Sum.add(s: Sum, a: field.Fp, b: field.Fp) -> Sum {
+    let p = a.to_u64().mul_wide(b.to_u64())
+    let (lo, c) = std.u64.add_carry(s.lo, p.lo, 0)
+    let (hi, d) = std.u64.add_carry(s.hi, p.hi, c)
+    Sum { lo, hi, over: s.over + d }
+}
+
+/// 2^128 = -2^32 in this field.
+@inline(always)
+fn Sum.reduce(s: Sum) -> field.Fp {
+    field.Fp.from_wide(std.u64.Wide { hi: s.hi, lo: s.lo }).sub(field.Fp.from_u64(s.over << 32))
+}
+
+/// Levels at or below this one use direct middle products on coefficients.
+const DIRECT: u64 = 4
+
+/// Coefficients `h..2h` of `q s` for `q` of length `2h` and the monic `s` of degree `h` given by its low coefficients.
+@inline(always)
+fn middle(q: [field.Fp], s: [field.Fp], mut out: [field.Fp], h: u64) {
+    for m in 0..h {
+        let sum = Sum { lo: q[m].to_u64(), hi: 0, over: 0 }
+        for j in 0..h { sum = sum.add(q[m + h - j], s[j]) }
+        out[m] = sum.reduce()
+    }
+}
+
+/// One level of direct middle products: node `k` of `cur` (length `2h`) yields children `2k` and `2k + 1` against their
+/// siblings in `nodes`.
+@inline(always)
+fn direct_level(cur: [field.Fp], nodes: [field.Fp], mut next: [field.Fp], h: u64) {
+    let (at, end) = (0u64, cur.len())
+    while at < end {
+        let q = cur[at..at + 2 * h]
+        middle(q, nodes[at + h..at + 2 * h], mut next[at..at + h], h)
+        middle(q, nodes[at..at + h], mut next[at + h..at + 2 * h], h)
+        at += 2 * h
+    }
+}
+
+/// Subproduct tree of one block of `n = 2^log` points.
+struct Tree {
+    log: u32
+    points: Vec<field.Fp>
+    /// `nodes[c]` for `1 <= c < DIRECT`: low coefficients of the monic level-`c` node polynomials, concatenated.
+    nodes: Vec<Vec<field.Fp>>
+    /// `cache[c]` for `DIRECT <= c < log`: transforms of size `2^(c+1)` of the level-`c` node polynomials, scaled by
+    /// `2^-(c+1)`. Above `DIRECT` the first (even) half of each transform is scaled by a further `2^c`.
+    cache: Vec<Vec<field.Fp>>
+    /// Transform of size `2n` of `1 / rev(T) mod X^n`, scaled by `1/(2n)`. The even half is mirrored and scaled further,
+    /// see [[Tree.top]].
+    root: Vec<field.Fp>
+}
+
+fn Tree.new(t: Ntt, move points: Vec<field.Fp>) -> Tree {
+    let (n, log) = (points.len(), points.len().trailing_zeros())
+    // Low coefficients of the monic nodes of a level, concatenated.
+    let lower = Vec.filled(n, field.Fp.ZERO)
+    for k in 0..n / 2 {
+        lower[2 * k] = points[2 * k].mul(points[2 * k + 1])
+        lower[2 * k + 1] = points[2 * k].add(points[2 * k + 1]).neg()
+    }
+    let (nodes, cache): (Vec<Vec<field.Fp>>, Vec<Vec<field.Fp>>) = (Vec.filled(DIRECT, []), Vec.filled(log, []))
+    for c in 1..log {
+        let s = 1u64 << c
+        let size = 2 * s
+        let (inv, up) = (inv_len(size), field.Fp.from_u64(size))
+        let (cc, next) = (Vec.filled(2 * n, field.Fp.ZERO), Vec.filled(n, field.Fp.ZERO))
+        for k in 0..n / s {
+            let _ = std.slice.copy_from(mut cc[k * size..k * size + s], lower[k * s..(k + 1) * s])
+            cc[k * size + s] = field.Fp.ONE
+            t.forward(mut cc[k * size..(k + 1) * size])
+            scale(mut cc[k * size..(k + 1) * size], inv)
+        }
+        for k in 0..n / size {
+            let at = k * size
+            multiply(mut next[at..at + size], cc[2 * at..2 * at + size], cc[2 * at + size..2 * at + 2 * size], false)
+            t.inverse(mut next[at..at + size])
+            scale(mut next[at..at + size], up)
+            // The product is X^size + lower. The cycle folds X^size to one.
+            next[at] = next[at].sub(field.Fp.ONE)
+        }
+        if c < DIRECT { nodes[c] = move lower } else {
+            if c > DIRECT {
+                for k in 0..n / s { scale(mut cc[k * size..k * size + s], field.Fp.from_u64(s)) }
+            }
+            cache[c] = move cc
+        }
+        lower = move next
+    }
+    // rev(T) = 1 + sum_k lower[n - k] X^k.
+    let (rev, root) = (Vec.filled(n, field.Fp.ONE), Vec.filled(2 * n, field.Fp.ZERO))
+    for k in 1..n { rev[k] = lower[n - k] }
+    let _ = std.slice.copy_from(mut root[..n], inverse_series(t, rev))
+    t.forward(mut root)
+    scale(mut root, inv_len(2 * n))
+    // Even half: mirrored and scaled by `n w_n^-K`, see [[Tree.top]].
+    let (bits, even) = (log.to_u32(), Vec.with_capacity<field.Fp>(n))
+    for p in 0..n {
+        let k = field.reverse_index(p, bits)
+        let w = if k < n / 2 { t.itw[n / 2 + k] } else { t.itw[k].neg() }
+        even.push(field.Fp.from_u64(n).mul(w).mul(root[mirror(bits, p)]))
+    }
+    let _ = std.slice.copy_from(mut root[..n], even)
+    Tree { log: bits, points: move points, nodes, cache, root }
+}
+
+/// Transform of size `2n` of the reversed coefficients of `f`, with the even half mirrored (position `p` holds position
+/// `mirror(p)`).
+fn Tree.reversed(t: Ntt, f: [field.Fp], mut out: [field.Fp]) {
+    let (n, even) = (f.len(), Vec.with_capacity<field.Fp>(f.len()))
+    for j in 0..n {
+        out[j] = f[n - 1 - j]
+        out[n + j] = field.Fp.ZERO
+    }
+    t.forward(mut out)
+    for p in 0..n { even.push(out[mirror(n.trailing_zeros().to_u32(), p)]) }
+    let _ = std.slice.copy_from(mut out[..n], even)
+}
+
+/// One transform-domain step at level `l > DIRECT + 1` for node `k`: from the size-`2h` transform `a` of its remainder to
+/// the size-`h` transforms of its two children in `dst`.
+///
+/// The upper half `c` of the cyclic product `b` with transform `B` satisfies
+/// `DFT_h(c) = h B_even - DFT_h(w^-m IDFT_h(B_odd))`, so each child costs two half-size transforms instead of a full-size
+/// inverse followed by the next level's forward transform.
+fn Tree.halve(tree: Tree, t: Ntt, l: u64, k: u64, a: [field.Fp], mut dst: [field.Fp], mut y: [field.Fp]) {
+    let h = 1u64 << (l - 1)
+    let size = 2 * h
+    let both = tree.cache[l - 1][2 * k * size..(2 * k + 2) * size]
+    for child in 0..2u64 {
+        let sibling = both[(1 - child) * size..(2 - child) * size]
+        multiply(mut y, a[h..size], sibling[h..size], false)
+        t.inverse(mut y)
+        multiply_by(mut y, t.itw[h..size])
+        t.forward(mut y)
+        subtract_from_product(mut dst[child * h..(child + 1) * h], a[..h], sibling[..h], y)
+    }
+}
+
+/// `dst = a b - y` for lengths that are multiples of four.
+@inline(always)
+fn subtract_from_product(mut dst: [field.Fp], a: [field.Fp], b: [field.Fp], y: [field.Fp]) {
+    let (n, j) = (dst.len(), 0u64)
+    while j < n {
+        store(mut dst[j..j + 4], packed(a, j).mul(packed(b, j)).sub(packed(y, j)).unpack())
+        j += 4
+    }
+}
+
+/// The last transform-domain step, at level `DIRECT + 1` for node `k`: children of the remainder with transform `q` in
+/// coefficients.
+fn Tree.unfold(tree: Tree, t: Ntt, k: u64, q: [field.Fp], mut dst: [field.Fp], mut b: [field.Fp]) {
+    let h = 1u64 << DIRECT
+    let size = 2 * h
+    let both = tree.cache[DIRECT][2 * k * size..(2 * k + 2) * size]
+    for child in 0..2u64 {
+        multiply(mut b, q, both[(1 - child) * size..(2 - child) * size], false)
+        t.inverse(mut b)
+        let _ = std.slice.copy_from(mut dst[child * h..(child + 1) * h], b[h..size])
+    }
+}
+
+/// The root step: the transform of size `n` of the remainder of the whole block, or its coefficients when no transform
+/// level follows.
+fn Tree.top(tree: Tree, t: Ntt, rev: [field.Fp], mut cur: [field.Fp], mut b: [field.Fp]) {
+    let n = tree.points.len()
+    // The lower half `c` of the size-2n cyclic product `a` with spectrum `A` is
+    // `IDFT_n(A_even) + w_2n^-m IDFT_n(A_odd)`. Its reversal in the size-n transform domain: the even part becomes the
+    // mirrored `n w_n^-K A_even`, folded into `reversed` and `root`. The odd part is reversed in coefficients and
+    // transformed.
+    multiply(mut b, rev[n..2 * n], tree.root[n..2 * n], false)
+    t.inverse(mut b)
+    let twist = t.itw[n..2 * n]
+    for j in 0..n { cur[j] = b[n - 1 - j].mul(twist[n - 1 - j]) }
+    t.forward(mut cur)
+    multiply(mut cur, rev[..n], tree.root[..n], true)
+    if tree.log.to_u64() <= DIRECT {
+        t.inverse(mut cur)
+        scale(mut cur, inv_len(n))
+    }
+}
+
+/// Reusable buffers of the evaluation of several polynomials.
+struct Scratch { cur: Vec<field.Fp>, next: Vec<field.Fp>, b: Vec<field.Fp> }
+
+fn Scratch.new(n: u64, polys: u64) -> Scratch {
+    Scratch { cur: Vec.filled(n * polys, field.Fp.ZERO), next: Vec.filled(n * polys, field.Fp.ZERO), b: Vec.filled(n, field.Fp.ZERO) }
+}
+
+/// Evaluate every polynomial, given by consecutive [[Tree.reversed]], at every point of the block, level by level with all
+/// polynomials at each node.
+fn Tree.eval(tree: Tree, t: Ntt, revs: [field.Fp], mut outs: [field.Fp], mut s: Scratch) {
+    let (n, log) = (tree.points.len(), tree.log.to_u64())
+    let polys = outs.len() / n
+    for p in 0..polys { tree.top(t, revs[2 * p * n..2 * (p + 1) * n], mut s.cur[p * n..(p + 1) * n], mut s.b) }
+    for back in 0..log.saturating_sub(DIRECT) {
+        let l = log - back
+        let size = 1u64 << l
+        for k in 0..n / size {
+            for p in 0..polys {
+                let at = p * n + k * size
+                if l > DIRECT + 1 {
+                    tree.halve(t, l, k, s.cur[at..at + size], mut s.next[at..at + size], mut s.b[..size / 2])
+                } else {
+                    tree.unfold(t, k, s.cur[at..at + size], mut s.next[at..at + size], mut s.b[..size])
+                }
+            }
+        }
+        std.mem.swap(mut s.cur, mut s.next)
+    }
+    for back in 0..std.num.min(log, DIRECT) - 1 {
+        let l = std.num.min(log, DIRECT) - back
+        for p in 0..polys {
+            let (at, end) = (p * n, (p + 1) * n)
+            match l {
+                2 => direct_level(s.cur[at..end], tree.nodes[1], mut s.next[at..end], 2)
+                3 => direct_level(s.cur[at..end], tree.nodes[2], mut s.next[at..end], 4)
+                _ => direct_level(s.cur[at..end], tree.nodes[3], mut s.next[at..end], 8)
+            }
+        }
+        std.mem.swap(mut s.cur, mut s.next)
+    }
+    for p in 0..polys { evaluate_pairs(tree.points, s.cur[p * n..(p + 1) * n], mut outs[p * n..(p + 1) * n]) }
+}
+
+/// Evaluate linear remainders at their two points.
+fn evaluate_pairs(points: [field.Fp], c: [field.Fp], mut out: [field.Fp]) {
+    let (n, j) = (c.len(), 0u64)
+    while j + 4 <= n {
+        let (u, q) = (quad(points, j), quad(c, j))
+        let right = field.Packed.new([u[1], u[0], u[3], u[2]]).mul(field.Packed.new([q[1], q[1], q[3], q[3]]))
+        store(mut out[j..j + 4], field.Packed.new([q[0], q[0], q[2], q[2]]).sub(right).unpack())
+        j += 4
+    }
+    if n == 2 {
+        out[0] = c[0].sub(points[1].mul(c[1]))
+        out[1] = c[0].sub(points[0].mul(c[1]))
+    }
+}
+
+/// Public evaluation data for batched implementations of the transposed product tree. One plan covers all blocks of
+/// points of the same length.
+pub struct EvaluationPlan { priv ntt: Ntt, priv n: u64 }
+
+/// Construct the plan for a production row width. Rejects other lengths.
+pub fn EvaluationPlan.new(n: u64) -> EvaluationPlan fails { Error } {
+    if n != WIDTH0 && n != WIDTH1 { fail .Params }
+    EvaluationPlan { ntt: Ntt.new(n.trailing_zeros().to_u32() + 1)?, n }
+}
+
+/// Forward and inverse twiddles, each indexed by half-width plus offset.
+pub fn EvaluationPlan.twiddles(p: EvaluationPlan) -> ([field.Fp], [field.Fp]) from { p } { (p.ntt.tw[..], p.ntt.itw[..]) }
+
+/// Mirrored spectrum of one reversed polynomial. Rejects a polynomial of the wrong length.
+pub fn EvaluationPlan.reversed(p: EvaluationPlan, poly: [field.Fp]) -> Vec<field.Fp> fails { Error } {
+    if poly.len() != p.n { fail .Params }
+    let out = Vec.filled(2 * p.n, field.Fp.ZERO)
+    Tree.reversed(p.ntt, poly, mut out)
+    out
+}
+
+/// Points, low monic coefficients (sizes 2, 4, 8), scaled spectra (sizes 16 through n/2), then the mirrored root. No
+/// witness data. Rejects a block of the wrong length.
+pub fn EvaluationPlan.spectra(p: EvaluationPlan, move points: Vec<field.Fp>) -> Vec<field.Fp> fails { Error } {
+    if points.len() != p.n { fail .Params }
+    let tree = Tree.new(p.ntt, move points)
+    let data = tree.points.clone()
+    for v in tree.nodes { data.append_copy(v) }
+    for v in tree.cache { data.append_copy(v) }
+    data.append_copy(tree.root)
+    data
+}

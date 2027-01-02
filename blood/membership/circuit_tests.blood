@@ -1,0 +1,97 @@
+/// The statement's known answer, the packing of the public words, the labels and the pole condition.
+namespace membership
+
+priv fn hex(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(2 * bytes.len())
+    for b in bytes {
+        for digit in [b >> 4, b & 15] { out.push(if digit < 10 { 48 + digit } else { 87 + digit }) }
+    }
+    out
+}
+
+/// A known answer, computed independently (Python's `hashlib.shake_256`): `x = 00 01 .. 1f`, sibling `i` the byte `i + 1`
+/// forty times, directions `0x5A3C96F0`. It pins the tags, both halves of [[xh]], the left/right order and the message's
+/// bytes.
+test "statement known answer" {
+    let (x, siblings): ([u8; 32], Vec<[u8; 40]>) = ([0; 32], [])
+    for i in 0..32u64 {
+        x[i] = i.to_u8()
+        siblings.push([(i + 1).to_u8(); 40])
+    }
+    let secret = Secret { x, siblings, directions: 0x5A3C96F0 }
+    assert hex(leaf(x))[..] == b"b53310988047fc600ebf3dba44c6d235f2ed07546790af1911238856df83c8ffc524dd4965d3fa0c"
+    assert leaf(x) == leanpcs.h40(X_TAG, x)
+    assert hex(secret.root())[..] == b"193c573aec4b4b87303bbeec2fe24448314d518ede1061c3171a38c14560244b138ad56b85f649a3"
+    assert hex(secret.y())[..] == b"0980a7f1bddf8084e79ee8c2b7f67fb4c2b1bbd3f73c61fec0c70cb0d40bc405fea7f9f7962dbacd"
+    let statement = secret.statement_for(key_of(TEST_PIOP))
+    assert hex(statement.msg)[..] == b"7e00be28e77cb66911028d98259911a7a87e0a0057536ef6e17877063940a851179e2012a91230ba"
+    let claim = statement.resolved_claim()
+    assert claim[0] == 32 && claim[1] == 40
+    assert claim[MSG_AT..] == statement.msg
+}
+
+/// A circuit whose inputs are just the bits of the message.
+fn packing_circuit(log_rows: u64) -> Circuit {
+    let b = Builder.new()
+    let wires = b.input_bits(320)
+    Builder.finish(move b, log_rows, wires)
+}
+
+test "public packing satisfies gates, copies and pins" {
+    let s = Statement { msg: [0; 40], piop: [0; 32] }
+    for i in 0..40u64 { s.msg[i] = ((7 * i + 1) & 255).to_u8() }
+    let circuit = packing_circuit(10)
+    let cells = circuit.cells(input_bits(s.msg))
+    for r in 0..circuit.used_rows { assert gate(cells[4 * r], cells[4 * r + 1], cells[4 * r + 2]) == cells[4 * r + 3] }
+    for i in 0..cells.len() { assert cells[i] == cells[circuit.sigma[i].to_u64()] }
+    let values = anchor_values(s.words())
+    for k in 0..PUBLIC_ROWS {
+        assert cells[anchor_cell(k)] == values[k]
+        assert cells[pinned_cell(k)] == values[k]
+    }
+}
+
+test "half labels and owned edges round trip" {
+    let cells = 1u64 << 10
+    for c in 0..cells {
+        let i = label_index(c, cells)
+        assert cell_at(i % (cells / 2), i / (cells / 2)) == c
+        assert label(c, cells) == point(c / 2) ^ if column(c) == 1 { point(cells / 2) } else { 0 }
+        if owner(c) is .Some(term) { assert std.slice.any(term.edges(), { e => e == c }) }
+    }
+    for r in 0..cells / 4 { assert Term.Gate(r).edges() == [cell_at(2 * r, 0), cell_at(2 * r + 1, 1)].to_vec() }
+}
+
+@timeout(ms: 120000)
+test "pole condition and negative control" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        for log in 14..=17u64 {
+            let c = packing_circuit(log)
+            let sigma = padded_sigma(c)
+            assert peel(sigma).complete()
+            assert seeded(sigma) == 0
+            for i in 0..c.sigma.len() { c.sigma[i] = i.to_u32() }
+            c.sigma.swap(32, 36)
+            c.sigma.swap(34, 38)
+            assert !peel(c.sigma).complete()
+            assert seeded(c.sigma) == 2
+            let refused = try Index.build<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move c, 0)
+            assert refused is .Err(.Wiring)
+        }
+    }
+    let c = membership(22, 32)?
+    assert c.used_rows == 3_899_810
+    let sigma = padded_sigma(c)
+    assert double_poles(sigma) == 588_996
+    assert peel(sigma).complete()
+}
+
+test "real path and pins" {
+    for bad in [[13u64, 0], [23, 1], [22, 33], [17, 0]] { assert (try membership(bad[0], bad[1])) is .Err(.Shape) }
+    for directions in [0u32, 1] {
+        let secret = Secret { x: [42; 32], siblings: [[9; 40]], directions }
+        let (cells, public) = (membership(19, 1)?.cells(membership_inputs(secret)), secret.statement())
+        for i in 0..PUBLIC_WORDS { assert cells[pinned_cell(i)] == public.words()[i] }
+        assert public.pvh() == public.msg[..32]
+    }
+}

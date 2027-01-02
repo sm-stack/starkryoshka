@@ -12,15 +12,19 @@ blood build interop.main --lto thin -o "$out/interop"
 rust=$out/release/blood-interop
 blood=$out/interop
 
+# Both sides run at the same time.
 same() {
-    "$rust" "$@" > "$out/rust.txt"
+    "$rust" "$@" > "$out/rust.txt" &
+    job=$!
     "$blood" "$@" > "$out/blood.txt"
+    wait "$job"
     cmp "$out/rust.txt" "$out/blood.txt"
 }
-# Each side checks the records in the other one's output, at the same time. Other lines are vectors.
+# Each side checks the records in the other one's output, at the same time. A record has at least two
+# fields, other lines are vectors.
 cross() {
-    grep -E "$2" "$out/rust.txt" > "$out/rust_records.txt"
-    grep -E "$2" "$out/blood.txt" > "$out/blood_records.txt"
+    awk 'NF > 2' "$out/rust.txt" > "$out/rust_records.txt"
+    awk 'NF > 2' "$out/blood.txt" > "$out/blood_records.txt"
     "$blood" verify < "$out/rust_records.txt" > "$out/to_blood.txt" &
     job=$!
     "$rust" verify < "$out/blood_records.txt" > "$out/to_rust.txt"
@@ -34,19 +38,26 @@ echo "vectors: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
 same prove 1
 cmp "$out/rust.txt" interop/fixtures/proofs.txt
 same client-proofs 1
-for side in rust blood; do
-    "$rust" digests < "$out/$side.txt" | cmp - interop/fixtures/client_proofs.txt
+"$rust" digests < "$out/rust.txt" | cmp - interop/fixtures/client_proofs.txt
+for part in whir beep membership; do
+    same core-proofs "$part" 1
+    "$rust" digests < "$out/rust.txt" | cmp - "interop/fixtures/${part}_proofs.txt"
 done
 for seed in "${@:-2027}"; do
     same prove "$seed"
-    cross "seed $seed" .
+    cross "seed $seed"
     # Everything about the leanVM guest's 2^23 words: witnesses, counts, aggregate proofs and openings.
     same guest "$seed"
     echo "guest: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
-    cross "guest, seed $seed" '^leanvm\.(aggregate|guest_opening) '
+    cross "guest, seed $seed"
     # leanPCS, memberships, circuits and leanSPHINCS signatures, in every suite.
     same client-proofs "$seed"
-    cross "client, seed $seed" .
+    cross "client, seed $seed"
+    # Openings of WHIR and BEEP, and membership proofs with every cell of their recorded verification.
+    for part in whir beep membership; do
+        same core-proofs "$part" "$seed"
+        cross "$part, seed $seed"
+    done
 done
 # A value that the witness recorder tags must not be read outside it. Blood cannot catch a trap in a test.
 for kind in limb limbs bytes equal inverse; do

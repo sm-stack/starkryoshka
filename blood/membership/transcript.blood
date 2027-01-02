@@ -1,0 +1,163 @@
+/// Three chain steps after the resolved claim. The SHAKE chain uses domain 0x02 throughout, including the circuit's initial
+/// value. The Poseidon2 duplex observes the same fields and keeps the public words as sources of a recording.
+namespace membership
+
+/// The application transcript of an outer suite, with the state `A` and roots `R`.
+pub trait AppSuite<A, R> {
+    /// The bytes that bind the index and the statement.
+    fn label(index: R, public: Statement) -> Vec<u8>
+    /// The state after the label, whose last five words are `words`.
+    fn start(index: R, public: Statement, words: [leanvm_verifier.E; 5]) -> A
+    /// Absorb a commitment and draw a challenge.
+    fn root(mut s: A, root: R) -> leanvm_verifier.E
+    /// Absorb the revealed values and draw two challenges.
+    fn pair(mut s: A, values: [leanvm_verifier.E; 5]) -> [leanvm_verifier.E; 2]
+    /// What the state did since the last call, for a recorder. Later events are logged only if `keep`.
+    fn events(mut s: A, keep: bool) -> Vec<leanvm_verifier.Event> { [] }
+}
+
+fn duplex_label(index: transcript.poseidon2.Digest, public: Statement) -> Vec<u8> {
+    let out = NAME.to_vec()
+    out.push_bytes(IV_TAG)
+    out.push_bytes(index.encode())
+    out.push_bytes(public.resolved_claim())
+    out
+}
+
+fn duplex_start(
+    rate: u64, index: transcript.poseidon2.Digest, public: Statement, words: [leanvm_verifier.E; 5],
+) -> leanvm_verifier.Sponge {
+    let (s, label) = (leanvm_verifier.Sponge.tagged(leanvm_verifier.DOMAIN_MEMBERSHIP, rate), duplex_label(index, public))
+    // Fixed lengths make the final zero padding unambiguous.
+    let (end, at) = (label.len() - HASH_BYTES, 0u64)
+    while at < end {
+        let (block, n): ([u8; 24], u64) = ([0; 24], std.num.min(24, end - at))
+        let _ = std.slice.copy_from(mut block[..n], label[at..at + n])
+        leanvm_verifier.Duplex.observe(mut s, leanpcs.element_of_bytes(block))
+        at += 24
+    }
+    for w in words { leanvm_verifier.Duplex.observe(mut s, w) }
+    s
+}
+
+fn duplex_root(mut s: leanvm_verifier.Sponge, root: transcript.poseidon2.Digest) -> leanvm_verifier.E {
+    leanvm_verifier.Duplex.observe_root(mut s, root)
+    leanvm_verifier.Duplex.sample(mut s)
+}
+
+fn duplex_pair(mut s: leanvm_verifier.Sponge, values: [leanvm_verifier.E; 5]) -> [leanvm_verifier.E; 2] {
+    for x in values { leanvm_verifier.Duplex.observe(mut s, x) }
+    let first = leanvm_verifier.Duplex.sample(mut s)
+    [first, leanvm_verifier.Duplex.sample(mut s)]
+}
+
+impl AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest> for leanpcs.Poseidon2Goldilocks {
+    fn label(index: transcript.poseidon2.Digest, public: Statement) -> Vec<u8> { duplex_label(index, public) }
+    fn start(index: transcript.poseidon2.Digest, public: Statement, words: [leanvm_verifier.E; 5]) -> leanvm_verifier.Sponge {
+        duplex_start(4, index, public, words)
+    }
+    fn root(mut s: leanvm_verifier.Sponge, root: transcript.poseidon2.Digest) -> leanvm_verifier.E { duplex_root(mut s, root) }
+    fn pair(mut s: leanvm_verifier.Sponge, values: [leanvm_verifier.E; 5]) -> [leanvm_verifier.E; 2] { duplex_pair(mut s, values) }
+    fn events(mut s: leanvm_verifier.Sponge, keep: bool) -> Vec<leanvm_verifier.Event> { leanvm_verifier.Duplex.events(mut s, keep) }
+}
+
+impl AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest> for leanpcs.Poseidon2Rate4 {
+    fn label(index: transcript.poseidon2.Digest, public: Statement) -> Vec<u8> { duplex_label(index, public) }
+    fn start(index: transcript.poseidon2.Digest, public: Statement, words: [leanvm_verifier.E; 5]) -> leanvm_verifier.Sponge {
+        duplex_start(2, index, public, words)
+    }
+    fn root(mut s: leanvm_verifier.Sponge, root: transcript.poseidon2.Digest) -> leanvm_verifier.E { duplex_root(mut s, root) }
+    fn pair(mut s: leanvm_verifier.Sponge, values: [leanvm_verifier.E; 5]) -> [leanvm_verifier.E; 2] { duplex_pair(mut s, values) }
+    fn events(mut s: leanvm_verifier.Sponge, keep: bool) -> Vec<leanvm_verifier.Event> { leanvm_verifier.Duplex.events(mut s, keep) }
+}
+
+/// The first 40 bytes of the chain's sponge.
+fn seed(input: [u8]) -> [u8; 40] {
+    let out: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_from(mut out, leanpcs.sponge_block(input, 2)[..40])
+    out
+}
+
+/// The next state is the first 40 bytes of the sponge, and the challenges are bytes 16 to 64, as in leanPCS.
+fn step(mut state: [u8; 40], message: [u8]) -> [leanvm_verifier.E; 2] {
+    let input = state[..].to_vec()
+    input.push_bytes(message)
+    let block = leanpcs.sponge_block(input, 2)
+    let _ = std.slice.copy_from(mut state, block[..40])
+    [leanpcs.element_of_bytes(block[16..40]), leanpcs.element_of_bytes(block[40..64])]
+}
+
+impl AppSuite<[u8; 40], [u8; 40]> for leanpcs.Shake256_320 {
+    fn label(index: [u8; 40], public: Statement) -> Vec<u8> {
+        let (out, input) = (NAME.to_vec(), IV_TAG.to_vec())
+        input.push_bytes(index)
+        out.push_bytes(seed(input))
+        out.push_bytes(public.resolved_claim())
+        out
+    }
+    fn start(index: [u8; 40], public: Statement, words: [leanvm_verifier.E; 5]) -> [u8; 40] {
+        seed(AppSuite.label<leanpcs.Shake256_320>(index, public))
+    }
+    fn root(mut s: [u8; 40], root: [u8; 40]) -> leanvm_verifier.E { step(mut s, root)[0] }
+    fn pair(mut s: [u8; 40], values: [leanvm_verifier.E; 5]) -> [leanvm_verifier.E; 2] {
+        let message = Vec.with_capacity<u8>(120)
+        for x in values { message.push_bytes(leanpcs.element_bytes(x)) }
+        step(mut s, message)
+    }
+}
+
+/// The challenges and revealed values of a proof stream.
+@derive(Copy)
+pub struct Coins {
+    /// The statement's five words.
+    pub public: [leanvm_verifier.E; 5]
+    pub alpha: leanvm_verifier.E
+    pub s: leanvm_verifier.E
+    /// `X`, `C`, `S`, `next_u` and `next_v`, see [[reduce]].
+    pub revealed: [leanvm_verifier.E; 5]
+    pub t: leanvm_verifier.E
+    pub r: leanvm_verifier.E
+}
+
+/// Report events and mark a drawn challenge.
+fn challenge<H: AppSuite<A, R>, A: std.Storable, R>(mut state: A, x: leanvm_verifier.E) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    if leanvm_verifier.Trace.active() { leanvm_verifier.report(AppSuite.events<H>(mut state, true)) }
+    x.sourced(.Challenge)
+}
+
+/// Replay a proof stream: the roots of `W` and `T`, each with the challenge it gives, then the five revealed values and the
+/// last two challenges. Returns the challenges and both roots.
+///
+/// Fails on a truncated or longer stream and on a root that is not canonical.
+fn replay<H: AppSuite<A, R>, S: leanvm_verifier.Duplex<R>, A: std.Storable, R: std.Copy>(
+    index: R, public: Statement, bytes: [u8],
+) -> (Coins, [R; 2]) needs { leanvm_verifier.Trace } fails { Error } {
+    let (words, size): ([leanvm_verifier.E; 5], u64) = ([leanvm_verifier.E.ZERO; 5], leanvm_verifier.Duplex.root_bytes<S>())
+    for i in 0..5u64 { words[i] = leanvm_verifier.E.from_base(leanvm_verifier.K.new(public.words()[i]).sourced(.Public)) }
+    let state = AppSuite.start<H>(index, public, words)
+    leanvm_verifier.report(AppSuite.events<H>(mut state, leanvm_verifier.Trace.active()))
+    let w = read_root<S, R>(bytes, 0)?
+    let alpha = challenge<H, A, R>(mut state, AppSuite.root<H>(mut state, w))
+    let t = read_root<S, R>(bytes, size)?
+    let s = challenge<H, A, R>(mut state, AppSuite.root<H>(mut state, t))
+    if bytes.len() != 2 * size + 120 { fail .Transcript }
+    let revealed: [leanvm_verifier.E; 5] = [leanvm_verifier.E.ZERO; 5]
+    for i in 0..5u64 {
+        let x = leanpcs.element_of_bytes(bytes[2 * size + 24 * i..2 * size + 24 * (i + 1)])
+        // Only the Poseidon2 suites have recordings.
+        revealed[i] = if size == 32 { x.sourced(.Scalar) } else { x }
+    }
+    let last = AppSuite.pair<H>(mut state, revealed)
+    let c = Coins {
+        public: words, alpha, s, revealed, t: challenge<H, A, R>(mut state, last[0]), r: challenge<H, A, R>(mut state, last[1]),
+    }
+    (c, [w, t])
+}
+
+fn read_root<S: leanvm_verifier.Duplex<R>, R: std.Copy>(bytes: [u8], at: u64) -> R needs { leanvm_verifier.Trace } fails { Error } {
+    let size = leanvm_verifier.Duplex.root_bytes<S>()
+    if bytes.len() < at + size { fail .Transcript }
+    let .Some(root) = leanvm_verifier.Duplex.decode<S>(bytes[at..at + size]) else { fail .Transcript }
+    if leanvm_verifier.Duplex.outer<S>(root) is .Some(d) { leanvm_verifier.Trace.digest(d) }
+    root
+}

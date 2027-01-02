@@ -1,0 +1,8 @@
+Package {
+    name: "whir"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "transcript" }
+        Dep { name: "merkle" }
+    ]
+}

@@ -191,7 +191,11 @@ priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest, circuits: in
             f, { b => digest(b) })
         ("grind.stage_a", 4) => ground_holds<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
             f, { b => lanes(b) })
-        _ => if kind.starts_with("leanvm") { interop.leanvm.holds(kind, f, guest) } else { interop.client.holds(kind, f, circuits) }
+        _ => if kind.starts_with("leanvm") {
+            interop.leanvm.holds(kind, f, guest)
+        } else if kind.starts_with("leanpcs") || kind.starts_with("gkr") {
+            interop.client.holds(kind, f, circuits)
+        } else { interop.cores.holds(kind, f) }
     }
     checked ?? false
 }
@@ -217,11 +221,11 @@ priv fn half(bytes: [u8]) -> Option<u32> {
     .Some(std.bytes.load_u32_be(bytes, 0))
 }
 
-priv fn digest(bytes: [u8]) -> Option<transcript.Digest> { .Some(transcript.Digest { bytes: exact(bytes)? }) }
+fn digest(bytes: [u8]) -> Option<transcript.Digest> { .Some(transcript.Digest { bytes: exact(bytes)? }) }
 
-priv fn lanes(bytes: [u8]) -> Option<transcript.poseidon2.Digest> { transcript.poseidon2.Digest.decode(exact(bytes)?) }
+fn lanes(bytes: [u8]) -> Option<transcript.poseidon2.Digest> { transcript.poseidon2.Digest.decode(exact(bytes)?) }
 
-priv fn cubic(bytes: [u8]) -> Option<field.Ef> {
+fn cubic(bytes: [u8]) -> Option<field.Ef> {
     if bytes.len() != 24 { return .None }
     let out: [u8; 24] = [0; 24]
     for i in 0..24u64 { out[i] = bytes[i] }
@@ -229,7 +233,7 @@ priv fn cubic(bytes: [u8]) -> Option<field.Ef> {
 }
 
 /// Decode pieces of `size` bytes. A shorter last piece is for `decode` to refuse.
-priv fn pieces<T: std.Storable>(bytes: [u8], size: u64, decode: [u8] -> Option<T>) -> Option<Vec<T>> {
+fn pieces<T: std.Storable>(bytes: [u8], size: u64, decode: [u8] -> Option<T>) -> Option<Vec<T>> {
     let out: Vec<T> = []
     let at = 0u64
     while at < bytes.len() {

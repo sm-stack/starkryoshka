@@ -1,0 +1,125 @@
+/// Tables of weights and coefficients during a sumcheck.
+namespace whir
+
+/// Interpolate neighbours at `coin`. Long tables go to `spare`, which then holds the old table.
+fn fold(mut table: Vec<field.Ef>, mut spare: Vec<field.Ef>, coin: field.Ef) needs { std.tasks.Tasks } {
+    let half = table.len() / 2
+    if half <= SERIAL {
+        field.fold_in_place(mut table, coin)
+        table.truncate(half)
+        return
+    }
+    if spare.len() < half { spare = Vec.filled(half, field.Ef.ZERO) }
+    spare.truncate(half)
+    let source = table[..]
+    std.tasks.par_for_chunks_mut(mut spare, SERIAL / 2) { part, mut out =>
+        let base = part * SERIAL
+        for i in 0..out.len() / 4 {
+            let at = base + 8 * i
+            let four = field.fold4([source[at], source[at + 1], source[at + 2], source[at + 3],
+                source[at + 4], source[at + 5], source[at + 6], source[at + 7]], coin)
+            for l in 0..4u64 { out[4 * i + l] = four[l] }
+        }
+    }
+    std.mem.swap(mut table, mut spare)
+}
+
+/// Evaluate a Boolean table with the low variable first. Fails for an inconsistent dimension.
+pub fn evaluate<T: Scalar + field.Element + std.Copy + std.Storable>(
+    table: [T], point: [field.Ef],
+) -> field.Ef needs { std.tasks.Tasks } fails { Error } {
+    if table.len() != 1u64 << point.len() { fail .Claim }
+    let (values, spare): (Vec<field.Ef>, Vec<field.Ef>) = (Scalar.widen(table), [])
+    for coin in point { fold(mut values, mut spare, coin) }
+    values[0]
+}
+
+/// Sums of the products of pairs at zero and two.
+fn messages(table: [field.Ef], weights: [field.Ef]) -> [field.Ef; 2] needs { std.tasks.Tasks } {
+    let parts: Vec<[field.Ef; 2]> = Vec.filled((table.len() + SERIAL - 1) / SERIAL, [field.Ef.ZERO; 2])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { part, mut out =>
+        let (at, end) = (part * SERIAL, std.num.min((part + 1) * SERIAL, table.len()))
+        let (zero, two) = (field.Ef.ZERO, field.Ef.ZERO)
+        for i in at / 2..end / 2 {
+            let (a, b) = (table[2 * i], weights[2 * i])
+            zero = zero.add(a.mul(b))
+            two = two.add(table[2 * i + 1].double().sub(a).mul(weights[2 * i + 1].double().sub(b)))
+        }
+        out[0] = [zero, two]
+    }
+    let out: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    for p in parts { out = [out[0].add(p[0]), out[1].add(p[1])] }
+    out
+}
+
+/// The sum of the products of two tables.
+fn inner(a: [field.Ef], b: [field.Ef]) -> field.Ef needs { std.tasks.Tasks } {
+    let parts: Vec<field.Ef> = Vec.filled((a.len() + SERIAL - 1) / SERIAL, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut parts, 1) { part, mut out =>
+        for i in part * SERIAL..std.num.min((part + 1) * SERIAL, a.len()) { out[0] = out[0].add(a[i].mul(b[i])) }
+    }
+    field.sum(parts)
+}
+
+/// The equality polynomial of a point on all corners, low variable first.
+fn eq_table(point: [field.Ef]) -> Vec<field.Ef> {
+    let out: Vec<field.Ef> = Vec.filled(1u64 << point.len(), field.Ef.ONE)
+    for i in 0..point.len() {
+        let half = 1u64 << i
+        for j in 0..half {
+            let high = out[j].mul(point[i])
+            out[j] = out[j].sub(high)
+            out[half + j] = high
+        }
+    }
+    out
+}
+
+/// The weights of a statement on the committed table.
+fn weights_of<D>(p: WhirParams, s: Statement<D>, beta: field.Ef) -> Vec<field.Ef> {
+    let weights: Vec<field.Ef> = Vec.filled(1u64 << p.log_degree, field.Ef.ZERO)
+    if s.linear is .Some(l) { let _ = std.slice.copy_from(mut weights[l.offset..l.offset + l.weights.len()], l.weights) }
+    for back in 1..=s.claims.len() {
+        let eq = eq_table(s.claims[s.claims.len() - back].point)
+        for j in 0..weights.len() { weights[j] = weights[j].mul(beta).add(eq[j]) }
+    }
+    if !p.zk() { return weights }
+    // Lift once, using the absolute logical index even for sparse terms.
+    let (lifted, factor): (Vec<field.Ef>, field.Fp) = ([], field.Fp.ONE)
+    for w in weights {
+        lifted.push(w)
+        lifted.push(w.scale(factor.neg()))
+        factor = factor.mul(field.Fp.PRIMITIVE_ROOT)
+    }
+    lifted
+}
+
+/// [[horner]] in parallel. Reduces the values of chunks in reverse order at `x^SERIAL`.
+fn parallel_horner(table: [field.Ef], x: field.Ef) -> field.Ef needs { std.tasks.Tasks } {
+    if table.len() <= SERIAL { return horner(table, x) }
+    let parts: Vec<field.Ef> = Vec.filled((table.len() + SERIAL - 1) / SERIAL, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut parts, 1) { part, mut out =>
+        out[0] = horner(table[part * SERIAL..std.num.min((part + 1) * SERIAL, table.len())], x)
+    }
+    horner(parts, x.pow(SERIAL))
+}
+
+/// Add scaled geometric progressions, each a point and its scale, to a table.
+fn add_powers(mut weights: [field.Ef], terms: [(field.Ef, field.Ef)]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut weights, SERIAL) { part, mut chunk =>
+        for (point, scale) in terms {
+            let power = scale.mul(point.pow(part * SERIAL))
+            if point.c[1] == field.Fp.ZERO && point.c[2] == field.Fp.ZERO {
+                for j in 0..chunk.len() {
+                    chunk[j] = chunk[j].add(power)
+                    power = power.scale(point.c[0])
+                }
+            } else {
+                for j in 0..chunk.len() {
+                    chunk[j] = chunk[j].add(power)
+                    power = power.mul(point)
+                }
+            }
+        }
+    }
+}

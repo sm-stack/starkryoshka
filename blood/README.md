@@ -12,12 +12,17 @@ Rust crates are unchanged, and every package here has to produce the same bytes.
 | `merkle` | `core/merkle` | 1,557 | 1,289 |
 | `leanvm_verifier` | `adapters/leanvm-verifier` | 9,150 | 8,255 |
 | `leanpcs` | `core/leanpcs` | 1,124 | 941 |
-| `gkr_keccak` | `core/gkr-keccak` | 9,964 | 8,961 |
+| `gkr_keccak` | `core/gkr-keccak` | 9,964 | 8,841 |
+| `whir` | `core/whir` | 4,999 | 3,983 |
+| `beep` | `core/beep` | 3,066 | 2,561 |
+| `membership` | `adapters/membership` | 3,080 | 2,596 |
+| `chacha` | shared by two crates | | 138 |
 | `sdk`, `sdk_examples` | `sdk/starkryoshka-sdk` | 538 | 636 |
-| total | | 28,046 | 25,218 |
+| total | | 39,191 | 34,376 |
 
 Lines include tests and comments. Part of the difference is x86-64 and AArch64 intrinsics, which Blood replaces
-with `std.simd` and `std.u64.clmul`. Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its
+with `std.simd` and `std.u64.clmul`. `chacha` is the generator of the masks. `gkr_keccak` and `membership` share it, where
+Rust uses `rand_chacha`. Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its
 tests and examples.
 
 ## Commands
@@ -31,12 +36,13 @@ blood test --skip-tag slow      # without optimization, except a proof about 2^2
 interop/check.sh 7 8            # needs cargo: live comparison with Rust, for the given seeds
 blood build interop.main --lto thin -o /tmp/interop && /tmp/interop bench [NAME]
 /tmp/interop client [NAME]      # client proofs: leanPCS, the Keccak GKR and leanSPHINCS
+/tmp/interop cores [NAME]       # WHIR, BEEP and the membership proof
 blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && /tmp/example
 ```
 
 `interop` has the same commands in both languages (`interop/rust` is a standalone crate):
 
-- `vectors` prints 409 deterministic results of all packages.
+- `vectors` prints 467 deterministic results of all packages.
 - `prove SEED` prints Merkle openings, grinding nonces and openings of binary tables. `verify` checks such records
   from standard input, and checks that about 6,300 tampered copies of them are rejected.
 - `guest SEED` prints what needs the 2^23 words of the leanVM guest: every cell of four aggregate witnesses, the
@@ -45,16 +51,21 @@ blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && 
 - `client-proofs SEED` prints 30 proofs: single and paired openings of leanPCS, memberships, and a transfer, a chain of
   64 hashes and a leanSPHINCS:160-v1 signature, each direct and indexed, in all three suites. `verify` takes them and
   rejects 5,413 tampered copies. `digests` shortens such records from standard input.
-- `bench [NAME]` and `client [NAME]` time the same work under the same names. A `$` in a name stands for its end.
+- `core-proofs PART SEED` prints openings of `whir` (15: single, dual, private, with a pinned frontier, direct, with a
+  terminal prefix, and with univariate terms, in both suites) and of `beep` (6: both row widths, with coefficients or
+  folded to the end, and the recursive profile), or proofs of `membership` (4, in all three suites) with every cell of
+  the recorded verifications. `verify` takes them and rejects 4,397, 1,185 and 1,332 tampered copies.
+- `bench [NAME]`, `client [NAME]` and `cores [NAME]` time the same work under the same names. A `$` in a name stands for
+  its end.
 - `trap KIND` (Blood only) reads a value that the witness recorder tags. It has to exit with 101.
 
 `interop/fixtures` holds Rust's output, so `blood test interop` compares bytes without cargo. `check.sh` repeats it
-live, adds `guest`, and lets each side verify what the other one proved. Of the client proofs, which are 9 MB, the
-fixture has only digests.
+live, adds `guest`, and lets each side verify what the other one proved. Of the client and core proofs, which are large,
+the fixtures have only digests.
 
 A client proof has fresh masks, so two of them never agree. `interop/rust` therefore replaces the randomness of the
 operating system (`RUSTFLAGS='--cfg getrandom_backend="custom"'`, see `interop/rust/src/entropy.rs`), and Blood provides
-the layer `interop.client.Seeded` for `std.sys.Random`. Neither touches the crates or packages themselves.
+the layers `interop.client.Seeded` and `interop.cores.Stream` for `std.sys.Random`. Neither touches the crates or packages themselves.
 
 ## Speed
 
@@ -136,8 +147,10 @@ What the compiler limits:
   NTT moves a whole oracle by a few percent only.
 
 The Rust verifier and its field operators use portable products, since the crate also runs inside a zkVM. Blood's
-use `prover_isa`. The gain in those rows would be open to a native Rust verifier too. Their Rust baseline is a build
-without the witness recorder and the counters (`cargo build --no-default-features`).
+use `prover_isa`. The gain in those rows would be open to a native Rust verifier too. Their Rust baseline was a build
+without the witness recorder and the counters. `cargo build --no-default-features` gave that until the client crates
+joined the harness: their `prover` features turn the recorder on, so the Rust verifiers in the tables below contain it.
+For memberships it takes 5 to 6% with Poseidon2 and 12% with SHAKE.
 
 ### Client proofs
 
@@ -289,8 +302,113 @@ Blood is behind in a few rows. On one thread, openings take 1 to 3% longer. Prep
 on twelve threads. An opening at rate 1/4 and 2^20 words needs 12% more memory. Commitments are Poseidon2 hashing, where
 both languages are equal, so on one thread the proofs of both Poseidon2 suites are close.
 
+### WHIR, BEEP and the membership proof
+
+The same machine and builds, one process per row group, alternating between the languages. On twelve threads, a run
+waited until nothing else was busy. Both languages get the same inputs and masks, so the bytes and the nonces are the
+same. Rows are the best of 1 to 25 runs, and proofs of membership the mean over the masks of two seeds, with the better
+of two runs for each. Nearly all repeated runs were within 10% of the best.
+
+- WHIR opens one multilinear claim on a table of 2^n base elements, at rate 1/4, with folds of four variables and
+  64, 62 and 41 queries after 16 bits of work (two rounds at 2^16). `DUAL_N22` is the production opening of two tables of
+  2^22 elements with Poseidon2. Grinding is part of every proof.
+- BEEP uses the production parameters: domains 2^22 and 2^21, 14 and 10 queries, 22 and 21 bits of work. Its table has
+  2^17 elements with 32 rows and 2^18 with 64. The projection of the caller's weights is not in the time of the
+  verifier.
+- Membership is given by the logarithm of the rows. Three leanPCS openings belong to it, the largest of 2^(n+6) words.
+  The production size is 2^22 rows with a path of 32, so 2^28 words. It did not fit the memory limit of this shared
+  machine and is not measured. The paths here have length 0 (2^18) and 1 (2^19).
+
+| WHIR, BEEP and membership, ms | 1 thread: Blood | Rust | Rust / Blood | 12 threads: Blood | Rust | Rust / Blood |
+|---|---|---|---|---|---|---|
+| WHIR, Keccak, 2^16: commit | 7.64 | 7.55 | 0.99 | 1.18 | 1.27 | 1.08 |
+| WHIR, Keccak, 2^16: prove | 24.3 | 27.1 | 1.12 | 5.50 | 7.91 | 1.44 |
+| WHIR, Keccak, 2^18: commit | 31.7 | 31.6 | 0.99 | 3.98 | 4.22 | 1.06 |
+| WHIR, Keccak, 2^18: prove | 62.0 | 76.9 | 1.24 | 15.1 | 21.2 | 1.41 |
+| WHIR, Keccak, 2^20: commit | 130 | 128 | 0.99 | 15.5 | 15.7 | 1.01 |
+| WHIR, Keccak, 2^20: prove | 228 | 291 | 1.28 | 40.8 | 51.8 | 1.27 |
+| WHIR, Poseidon2, 2^16: commit | 14.6 | 15.5 | 1.07 | 3.08 | 3.60 | 1.17 |
+| WHIR, Poseidon2, 2^16: prove | 83.1 | 92.4 | 1.11 | 13.6 | 17.9 | 1.32 |
+| WHIR, Poseidon2, 2^18: commit | 59.3 | 62.3 | 1.05 | 9.12 | 10.3 | 1.13 |
+| WHIR, Poseidon2, 2^18: prove | 200 | 228 | 1.14 | 33.4 | 43.8 | 1.31 |
+| WHIR, Poseidon2, 2^20: commit | 241 | 253 | 1.05 | 30.1 | 31.8 | 1.06 |
+| WHIR, Poseidon2, 2^20: prove | 525 | 609 | 1.16 | 75.9 | 94.1 | 1.24 |
+| WHIR, `DUAL_N22`: commit | 1,985 | 2,089 | 1.05 | 235 | 243 | 1.04 |
+| WHIR, `DUAL_N22`: prove | 2,140 | 2,664 | 1.25 | 278 | 347 | 1.25 |
+| BEEP, 32 rows: commit | 12,076 | 11,814 | 0.98 | 1,491 | 1,447 | 0.97 |
+| BEEP, 32 rows: prove | 7,541 | 7,953 | 1.05 | 936 | 959 | 1.02 |
+| BEEP, 64 rows: commit | - | - | - | 2,913 | 2,944 | 1.01 |
+| BEEP, 64 rows: prove | 8,091 | 8,447 | 1.04 | 1,017 | 1,056 | 1.04 |
+| BEEP, recursive profile: commit | 71,609 | 71,093 | 0.99 | 7,755 | 8,199 | 1.06 |
+| BEEP, recursive profile: prove | 17,078 | 18,153 | 1.06 | 1,939 | 2,219 | 1.14 |
+| Membership, Poseidon2, 1/4, 2^18: preprocess, once | 351 | 883 | 2.52 | 82.9 | 625 | 7.54 |
+| Membership, Poseidon2, 1/4, 2^18: prove | 9,198 | 11,073 | 1.20 | 1,450 | 3,461 | 2.39 |
+| Membership, Poseidon2, 1/4, 2^19: preprocess, once | - | - | - | 171 | 1,286 | 7.52 |
+| Membership, Poseidon2, 1/4, 2^19: prove | - | - | - | 2,887 | 7,132 | 2.47 |
+| Membership, Poseidon2, 1/16, 2^18: preprocess, once | 1,185 | 1,724 | 1.45 | 189 | 724 | 3.82 |
+| Membership, Poseidon2, 1/16, 2^18: prove | 32,053 | 34,346 | 1.07 | 4,680 | 6,593 | 1.41 |
+| Membership, SHAKE, 1/2, 2^18: preprocess, once | 94.5 | 637 | 6.74 | 53.5 | 589 | 11.00 |
+| Membership, SHAKE, 1/2, 2^18: prove | 1,616 | 3,355 | 2.08 | 491 | 2,488 | 5.07 |
+| Membership, SHAKE, 1/2, 2^19: preprocess, once | - | - | - | 115 | 1,239 | 10.78 |
+| Membership, SHAKE, 1/2, 2^19: prove | - | - | - | 1,061 | 5,216 | 4.92 |
+
+| Verifier (serial in both) | Blood, ms | Rust, ms | Rust / Blood | Proof, bytes |
+|---|---|---|---|---|
+| WHIR, Keccak, 2^16 | 0.510 | 0.583 | 1.14 | 64,040 |
+| WHIR, Keccak, 2^18 | 0.516 | 0.566 | 1.10 | 89,480 |
+| WHIR, Keccak, 2^20 | 0.834 | 0.917 | 1.10 | 105,832 |
+| WHIR, Poseidon2, 2^16 | 0.668 | 0.777 | 1.16 | 75,144 |
+| WHIR, Poseidon2, 2^18 | 0.942 | 1.10 | 1.17 | 109,448 |
+| WHIR, Poseidon2, 2^20 | 1.12 | 1.30 | 1.16 | 129,800 |
+| WHIR, `DUAL_N22` | 2.54 | 2.72 | 1.07 | 300,584 |
+| BEEP, 32 rows | 0.159 | 0.165 | 1.04 | 29,392 |
+| BEEP, 64 rows | 0.162 | 0.187 | 1.15 | 32,544 |
+| Membership, Poseidon2, 1/4, 2^18 | 13.02 | 15.94 | 1.22 | 766,248 |
+| Membership, Poseidon2, 1/4, 2^19 | 13.67 | 16.94 | 1.24 | 792,552 |
+| Membership, Poseidon2, 1/16, 2^18 | 10.80 | 13.12 | 1.21 | 614,368 |
+| Membership, SHAKE, 1/2, 2^18 | 3.86 | 7.41 | 1.92 | 1,330,400 |
+| Membership, SHAKE, 1/2, 2^19 | 4.21 | 7.88 | 1.87 | 1,389,440 |
+
+| Peak memory, MB | 1 thread: Blood | Rust | 12 threads: Blood | Rust |
+|---|---|---|---|---|
+| WHIR, Keccak, 2^16 | 10 | 21 | 18 | 21 |
+| WHIR, Keccak, 2^18 | 41 | 84 | 40 | 87 |
+| WHIR, Keccak, 2^20 | 135 | 260 | 143 | 259 |
+| WHIR, Poseidon2, 2^16 | 11 | 11 | 17 | 18 |
+| WHIR, Poseidon2, 2^18 | 34 | 70 | 35 | 77 |
+| WHIR, Poseidon2, 2^20 | 118 | 238 | 120 | 239 |
+| WHIR, `DUAL_N22` | 333 | 429 | 342 | 441 |
+| BEEP, 32 rows | 472 | 813 | 524 | 855 |
+| BEEP, 64 rows | - | - | 535 | 889 |
+| BEEP, recursive profile | 473 | 478 | 558 | 553 |
+| Membership, Poseidon2, 1/4, 2^18 | 864 | 872 | 893 | 876 |
+| Membership, Poseidon2, 1/4, 2^19 | - | - | 1,771 | 1,730 |
+| Membership, Poseidon2, 1/16, 2^18 | 1,323 | 1,334 | 1,356 | 1,326 |
+| Membership, SHAKE, 1/2, 2^18 | 876 | 792 | 904 | 793 |
+| Membership, SHAKE, 1/2, 2^19 | - | - | 1,552 | 1,484 |
+
+What to read from them:
+
+- The membership prover. Apart from leanPCS, Rust runs it on one thread. Here the columns, the cosets, the chunks of the
+  quotient and the layouts run in parallel. So the gain on twelve threads is mostly parallelism that Rust could have
+  too. One thread compares the same work. There the Poseidon2 suites spend most of their time on hashing, where both
+  languages are equal, and the SHAKE suite shows the rest.
+- The membership verifier uses `prover_isa`, as in the sections above. Against a Rust build without the recorder (15.1,
+  12.5 and 6.6 ms at 2^18), the ratios are 1.16, 1.16 and 1.70.
+- BEEP is level. Its time goes into leaves, which are evaluations of every row at four million points, and into hashing.
+  On one thread and with 32 rows, Blood's commitment takes 2% longer.
+- WHIR's commitments are level too, and its openings take 10 to 30% less time. They need about half of Rust's memory from
+  2^18 on, and three quarters for the dual one.
+
 ## What is not ported
 
+- The test of membership with a table of 2^28 words, which Rust ignores by default too, and the example of `beep`, whose
+  work `interop cores` times.
+- Traits with one implementer: `AppPiop`, `Scalar`, `Channel` and `Gates` of `membership`. The const generic
+  parameters of `beep` are one runtime number of row bits, which the verifier checks.
+- `Arc<dyn Resident>` in `whir` and the trees of an encoder in `beep`. Both are handles here, and the owner calls
+  `release`. A caller that imports a tree frees it.
+- `Proof.decode` of `whir`. A proof is its bytes, and the verifier reads them in place.
 - The Rust counters `permutations()`, `parents()` and `leaves()`, and the global counters and recorder of
   `leanvm-verifier`. Blood has no mutable globals or thread-locals. The service `leanvm_verifier.Trace` replaces the
   latter: its layers `Trace.Count` and `Trace.Record` see every operation, and the default `Trace.Off` costs nothing.
@@ -340,7 +458,28 @@ Language:
   which is why the examples of the SDK are a package of their own.
 - Declarations in `_tests.blood` files are invisible to `blood build`, but their names still have to be unique.
 - Arrays are not `Hash`: use tuples as keys. There is no `enumerate`, `split_at_mut` or `div_ceil`.
-- `try` wraps one kind of failure. A call with three needs a handler that names them.
+- `try` wraps one kind of failure. A call with three needs a handler that names them. With two, state the type of the
+  result (`let x: Option<T> = try ..`) or catch one inside. `try x.f() is .Err(e)` parses as `try (.. is ..)`.
+- A type parameter can name a trait only once, and two implementations of one generic trait for the same type give
+  `ambiguous_impl`. So a type that serves two suites needs a wrapper for each, such as `whir.Binary<H>`.
+- A parallel worker cannot copy a generic `T: std.Copy` element out of a borrowed slice (`view_escapes`). A trait
+  method with concrete implementations can, as `Scalar.load(mut out, part)` in `whir`.
+- A constant can borrow ASCII `[u8]` literals only. Constants from functions with loops work.
+- `from { .. }` belongs on the trait's method and is a syntax error on the implementation. A fallible call cannot
+  return a borrow of a `move` parameter.
+- A struct that keeps reassigning a borrowed slice passes `check` and fails in lowering with `LenderKilled`. Keep the
+  slice and an offset, as `whir.Reader` does.
+- A linear value cannot be overwritten or moved out of a borrowed struct. Use `std.mem.replace`, or functions that take
+  and return the whole value. A `?` between `std.sync.Mutex.new` and `into_inner` is refused, since a mutex is linear:
+  bind the result with `try`, take the mutex apart, then write `?`.
+- A `_` cannot drop a generic payload of a `linear enum`. Use a plain `enum` and list it under `"affine"`.
+- A layer of a `shareable service` cannot hold a view, not even of an atomic. Use `std.sync.Shared`, and release it.
+- Passing `move x` to a parameter that only reads is refused. To free a table early, give it to a helper with a `move`
+  parameter, as `membership.copy_words` does.
+- There are no match guards, no mutable bindings in patterns, no `&&=`, and no `std.slice.binary_search`.
+  `Vec.binary_search` raises `std.NotFound`. `assert` takes no message.
+- `@derive(Show)` fails on structs with slices, and `@derive(Clone)` is refused, as types that are not linear have it.
+- `f(mut xs[..], g(xs))` is refused (`live_view`). Bind the second argument first.
 
 Performance:
 
@@ -365,4 +504,8 @@ Tools:
   `--release` for a quick run.
 - Nothing embeds a file. Tests read fixtures through `std.sys.Fs`, relative to the current directory.
 - `blood lint` warns about catch-all arms that drop a failure. Name the failures.
+- `blood test` runs what it can reach and skips the rest, so a green run does not mean that `blood check` passes.
+- `blood map --sig 'std.Vec.*'` lists signatures of the standard library.
+- A mistake that prover and verifier share passes every roundtrip. The transcript of the SHAKE chain took its
+  challenges from the wrong bytes, and only a vector from upstream showed it.
 - `blood-lint.json` allows `large_copy_struct`. Vector bundles such as `WidePair` have to be `Copy` to stay in registers.

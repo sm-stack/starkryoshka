@@ -1,0 +1,203 @@
+/// A row-matrix interleaved Reed-Solomon commitment over random evaluation domains, with combined-row out-of-domain
+/// sampling and sumcheck folding. A port of `core/beep`.
+///
+/// The committed table has `2^17` base entries. Table index `t = i0 + 32 (i1 + 32 j)` splits into a round-0 row `i0`, a
+/// round-1 row `i1` and a final coefficient `j`. Round 0 encodes each of the 32 rows `sum_j' T[i0 + 32 j'] X^j'` on the
+/// public random domain `D_0` of `2^22` base points. Five sumcheck folds of the low row bits give a folded table of 4,096
+/// extension elements. Round 1 commits to it again as 32 rows of 128 coefficients on `D_1` of `2^21` points, folds five
+/// more row bits and sends the final 128 coefficients in the clear.
+///
+/// The protocol is the one of `tarn/l1-verifier/soundness` (`BeepVmless`): the round-0 samples ([[DEEP]] points `z0`, each
+/// with one row coin `b0` per row bit) and the combined answers `y0` come right after the commitment, before the caller's
+/// own challenges. The answer at point `t` is `sum_i prod_s b[t][s]^(bit s of i) row_i(z[t])`. Then the caller's linear
+/// claim is folded. Each message of the sumcheck also carries one split value per point, the claim on the rows whose
+/// current low bit is one, which the verifier folds with the coin. `U1` is committed, `z1`, `b1` and `y1` follow, then
+/// proof of work, the round-0 queries, the batching coin `gamma`, the round-1 folds, the final polynomial, proof of work
+/// and the round-1 queries.
+///
+/// The same protocol runs on a `2^18` table, with six round-0 folds of 64 rows and an unchanged second round. Both codes
+/// are then the codes of the `2^17` table. The number of round-0 row bits selects it. With [[FOLD]] of them, this is the
+/// `2^17` protocol, byte for byte.
+namespace beep
+
+/// Rows of each committed matrix.
+pub const ROWS: u64 = 32
+/// Row bits folded per round.
+pub const FOLD: u64 = 5
+/// Largest number of round-0 row bits.
+pub const MAX_FOLD0: u64 = 6
+/// Variables of the committed table.
+pub const LOG: u64 = 17
+/// Entries of the committed table.
+pub const SIZE: u64 = 1u64 << LOG
+/// Coefficients per round-0 row.
+pub const WIDTH0: u64 = SIZE / ROWS
+/// Coefficients per round-1 row.
+pub const WIDTH1: u64 = WIDTH0 / ROWS
+/// Final polynomial coefficients.
+pub const FINAL: u64 = WIDTH1
+/// Folds from the final polynomial down to one value.
+const LAST_FOLDS: u64 = 7
+/// Folding coins of both rounds.
+pub const COINS: u64 = 2 * FOLD
+/// Out-of-domain points per round.
+pub const DEEP: u64 = 4
+/// Largest number of queries per round.
+pub const MAX_QUERIES: u64 = 16
+/// Bytes of the combined answers at the out-of-domain points of one round.
+pub const DEEP_BYTES: u64 = DEEP * 24
+
+/// Merkle tree identifiers of the two rounds.
+pub const TREE: [u8; 2] = [0, 1]
+
+/// Domain sizes, queries and proof of work.
+@derive(Copy, Eq, Show)
+pub struct Params {
+    /// Log sizes of `D_0` and `D_1`.
+    pub domain_log: [u32; 2]
+    /// Queries per round.
+    pub queries: [u64; 2]
+    /// Bits of work before each round of queries.
+    pub work: [u32; 2]
+}
+
+/// Reduced schedule for fast tests only. It is not sound.
+pub const Params.TEST: Params = Params { domain_log: [16, 11], queries: [4, 3], work: [8, 8] }
+
+/// Check structural limits. Rejects domains smaller than a row or out of range, and too many queries.
+pub fn Params.check(p: Params) fails { Error } {
+    if p.domain_log[0].to_u64() <= WIDTH0.trailing_zeros() || p.domain_log[1].to_u64() <= WIDTH1.trailing_zeros() { fail .Params }
+    for r in 0..2u64 {
+        if p.domain_log[r] > 30 || p.queries[r] == 0 || p.queries[r] > MAX_QUERIES || p.work[r] > 64 { fail .Params }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// Truncated, trailing or noncanonical proof bytes.
+    Encoding
+    /// A check of the verifier failed.
+    Rejected
+    /// Unsupported parameters.
+    Params
+    /// Fiat-Shamir failure, including invalid proof of work.
+    Transcript(transcript.TranscriptError)
+    /// Merkle authentication failure.
+    Merkle(merkle.MerkleError)
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        s.push("BEEP ")
+        match e {
+            .Encoding => s.push("Encoding")
+            .Rejected => s.push("Rejected")
+            .Params => s.push("Params")
+            .Transcript(t) => s.push("Transcript($t)")
+            .Merkle(m) => s.push("Merkle($m)")
+        }
+    }
+}
+
+/// Sequential reader over proof bytes.
+struct Reader { bytes: [u8], at: u64 }
+
+fn Reader.new(bytes: [u8]) -> Reader from { bytes } { Reader { bytes, at: 0 } }
+
+/// Skip `n` bytes and return where they start.
+fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Error } {
+    if r.bytes.len() - r.at < n { fail .Encoding }
+    r.at += n
+    r.at - n
+}
+
+fn Reader.integer(mut r: Reader) -> u64 fails { Error } {
+    let at = r.take(8)?
+    std.bytes.load_u64_be(r.bytes, at)
+}
+
+fn Reader.base(mut r: Reader) -> field.Fp fails { Error } {
+    let x = r.integer()?
+    if x >= field.MODULUS { fail .Encoding }
+    field.Fp.from_u64(x)
+}
+
+fn Reader.ext(mut r: Reader) -> field.Ef fails { Error } {
+    let (a, b, c) = (r.base()?, r.base()?, r.base()?)
+    field.Ef.new(a, b, c)
+}
+
+fn Reader.exts(mut r: Reader, n: u64) -> Vec<field.Ef> fails { Error } {
+    let out = Vec.with_capacity<field.Ef>(n)
+    for _ in 0..n { out.push(r.ext()?) }
+    out
+}
+
+fn Reader.word(mut r: Reader) -> [u8; 32] fails { Error } {
+    let (at, out): (u64, [u8; 32]) = (r.take(32)?, [0; 32])
+    let _ = std.slice.copy_from(mut out, r.bytes[at..at + 32])
+    out
+}
+
+/// Four elements, one per out-of-domain point.
+fn Reader.four(mut r: Reader) -> [field.Ef; 4] fails { Error } {
+    let (a, b) = (r.ext()?, r.ext()?)
+    let (c, d) = (r.ext()?, r.ext()?)
+    [a, b, c, d]
+}
+
+fn Reader.done(r: Reader) -> bool { r.at == r.bytes.len() }
+
+/// `eq(r, i)` for every `i < 2^len(r)`, bit `b` of `i` paired with `r[b]`.
+pub fn eq_table(r: [field.Ef]) -> Vec<field.Ef> {
+    let out = Vec.filled(1u64 << r.len(), field.Ef.ZERO)
+    eq_fill(r, mut out)
+    out
+}
+
+/// Write [[eq_table]] into `out`, which must have exactly that length.
+pub fn eq_fill(r: [field.Ef], mut out: [field.Ef]) requires out.len() == 1u64 << r.len() {
+    out[0] = field.Ef.ONE
+    for b in 0..r.len() {
+        let size = 1u64 << b
+        for i in 0..size {
+            let e = out[i].mul(r[b])
+            out[i + size] = e
+            out[i] = out[i].sub(e)
+        }
+    }
+}
+
+/// `sum_i eq(r, i) z^i = prod_b (1 - r_b + r_b z^(2^b))`: folds the coefficients of an evaluation at `z`.
+pub fn eq_powers(r: [field.Ef], z: field.Ef) -> field.Ef {
+    let (acc, p) = (field.Ef.ONE, z)
+    for x in r {
+        acc = acc.mul(field.Ef.ONE.sub(x).add(x.mul(p)))
+        p = p.square()
+    }
+    acc
+}
+
+/// Evaluate coefficients, low degree first, at `x`.
+pub fn horner(coefs: [field.Ef], x: field.Ef) -> field.Ef {
+    let acc = field.Ef.ZERO
+    for back in 1..=coefs.len() { acc = acc.mul(x).add(coefs[coefs.len() - back]) }
+    acc
+}
+
+/// Siblings in the canonical multiproof of sorted unique leaves.
+fn sibling_count(height: u32, sorted: [u64]) -> u64 {
+    let (active, count) = (sorted.to_vec(), 0u64)
+    for _ in 0..height {
+        let (read, written) = (0u64, 0u64)
+        while read < active.len() {
+            let index = active[read]
+            read += 1
+            if read < active.len() && active[read] == index ^ 1 { read += 1 } else { count += 1 }
+            active[written] = index >> 1
+            written += 1
+        }
+        active.truncate(written)
+    }
+    count
+}

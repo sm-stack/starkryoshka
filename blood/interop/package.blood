@@ -10,6 +10,9 @@ Package {
         Dep { name: "leanvm_verifier" }
         Dep { name: "leanpcs" }
         Dep { name: "gkr_keccak" }
+        Dep { name: "whir" }
+        Dep { name: "beep" }
+        Dep { name: "membership" }
         Dep { name: "sdk" }
     ]
 }

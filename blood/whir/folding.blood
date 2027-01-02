@@ -1,0 +1,210 @@
+/// The product of coefficients and weights that a sumcheck folds: dense, as tensors, or on the device.
+namespace whir
+
+/// A product term, folded along.
+struct Factored {
+    rows: Vec<field.Ef>
+    cols: Vec<field.Ef>
+    /// The tables summed over the columns. Empty if the device has it.
+    sum: Vec<field.Ef>
+}
+
+/// Exactly one of three forms holds the current tables: `sessions` if there are any, else `terms` if there are any,
+/// else `table` and `weight`.
+struct Folding {
+    table: Vec<field.Ef>
+    weight: Vec<field.Ef>
+    spare: Vec<field.Ef>
+    /// The opening of two base tables before the first folds, without dense weights.
+    terms: Vec<Factored>
+    /// Sessions of the device, one per term.
+    sessions: Vec<u64>
+    /// Whether the single session goes on over several rounds, and the host tables are empty.
+    resident: bool
+}
+
+fn Folding.new() -> Folding {
+    Folding { table: [], weight: [], spare: [], terms: [], sessions: [], resident: false }
+}
+
+fn Folding.close(mut f: Folding) needs { Accelerator } {
+    for s in f.sessions { Accelerator.close(s) }
+    f.sessions = []
+    f.resident = false
+}
+
+/// Contract `tables`, the second scaled by `alpha`, with the columns of every term, and check the claim. `handles` are
+/// their trees on the device.
+fn Folding.contract(
+    mut f: Folding, tables: [[field.Fp]; 2], alpha: field.Ef, rows: u64, handles: Option<(u64, u64)>, claim: field.Ef,
+) needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    if handles is .Some(pair) {
+        if f.project(pair, alpha, rows, claim)? { return }
+    }
+    if tables[0].len() == 0 || tables[1].len() == 0 { fail .Relation }
+    // The first term is the coefficient in slot zero. Only the host needs its other row weights.
+    for _ in f.terms[0].rows.len()..rows { f.terms[0].rows.push(field.Ef.ZERO) }
+    let (size, terms) = (std.num.min(rows, SERIAL), f.terms[..])
+    let sums: Vec<field.Ef> = Vec.filled(terms.len() * rows, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut sums, size) { job, mut sum =>
+        let (cols, part) = (terms[job / (rows / size)].cols[..], job % (rows / size))
+        for c in 0..cols.len() {
+            if cols[c] == field.Ef.ZERO { continue }
+            let (at, second) = (c * rows + part * size, alpha.mul(cols[c]))
+            add_scaled(mut sum, tables[0][at..at + size], cols[c])
+            add_scaled(mut sum, tables[1][at..at + size], second)
+        }
+    }
+    let total = field.Ef.ZERO
+    for j in 0..f.terms.len() {
+        let sum = sums[j * rows..(j + 1) * rows].to_vec()
+        total = total.add(inner(sum, f.terms[j].rows))
+        f.terms[j].sum = move sum
+    }
+    if total != claim { fail .Claim }
+}
+
+@inline
+fn add_scaled(mut sum: [field.Ef], values: [field.Fp], k: field.Ef) {
+    for j in 0..sum.len() { sum[j] = sum[j].add(k.scale(values[j])) }
+}
+
+/// [[Folding.contract]] on the device, if it can.
+fn Folding.project(
+    mut f: Folding, pair: (u64, u64), alpha: field.Ef, rows: u64, claim: field.Ef,
+) -> bool needs { Accelerator } fails { Error } {
+    let total = field.Ef.ZERO
+    for j in 0..f.terms.len() {
+        let term = Tensor { rows: f.terms[j].rows, cols: f.terms[j].cols }
+        let .Some(part) = Accelerator.project(pair.0, pair.1, alpha, rows, term)? else {
+            f.close()
+            return false
+        }
+        total = total.add(part.value)
+        f.sessions.push(part.session)
+    }
+    if total != claim { fail .Claim }
+    true
+}
+
+/// Move the next `folds` folds to the device, if it takes them.
+fn Folding.offload(mut f: Folding, folds: u64) needs { Accelerator } fails { Error } {
+    if f.sessions.len() > 0 { return }
+    if f.terms.len() == 0 {
+        if Accelerator.dense(f.table, f.weight, folds)? is .Some(s) { f.sessions.push(s) }
+        return
+    }
+    for j in 0..f.terms.len() {
+        let .Some(s) = Accelerator.dense(f.terms[j].sum, f.terms[j].rows, folds)? else {
+            f.close()
+            return
+        }
+        f.sessions.push(s)
+    }
+}
+
+/// The round polynomial at zero and two.
+fn Folding.messages(f: Folding) -> [field.Ef; 2] needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    if f.sessions.len() == 0 && f.terms.len() == 0 { return messages(f.table, f.weight) }
+    let out: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    for j in 0..std.num.max(f.sessions.len(), f.terms.len()) {
+        let part = if f.sessions.len() > 0 { Accelerator.messages(f.sessions[j])? } else { messages(f.terms[j].sum, f.terms[j].rows) }
+        out = [out[0].add(part[0]), out[1].add(part[1])]
+    }
+    out
+}
+
+fn Folding.fold(mut f: Folding, coin: field.Ef) needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    if f.sessions.len() > 0 {
+        for s in f.sessions { Accelerator.fold(s, coin)? }
+    } else if f.terms.len() > 0 {
+        for j in 0..f.terms.len() {
+            fold(mut f.terms[j].sum, mut f.spare, coin)
+            fold(mut f.terms[j].rows, mut f.spare, coin)
+        }
+    } else {
+        fold(mut f.table, mut f.spare, coin)
+        fold(mut f.weight, mut f.spare, coin)
+    }
+}
+
+/// Bring the tables back to the host after all folds of a round, where each has `len` elements, or the weights of a term have
+/// `rows`.
+fn Folding.read(mut f: Folding, len: u64, rows: u64) needs { Accelerator } fails { Error } {
+    if f.sessions.len() == 0 { return }
+    if f.terms.len() == 0 {
+        for t in [0u64, 1] {
+            let v = if t == 0 { std.mem.take(mut f.table) } else { std.mem.take(mut f.weight) }
+            v.truncate(len)
+            for _ in v.len()..len { v.push(field.Ef.ZERO) }
+            if t == 0 { f.table = move v } else { f.weight = move v }
+        }
+        Accelerator.read(f.sessions[0], mut f.table, mut f.weight)?
+    } else {
+        let none: Vec<field.Ef> = []
+        for j in 0..f.terms.len() {
+            f.terms[j].rows = Vec.filled(rows, field.Ef.ZERO)
+            Accelerator.read(f.sessions[j], mut none, mut f.terms[j].rows)?
+        }
+    }
+    f.close()
+}
+
+/// Combine both base tables, folded by `coins`, and the dense weights of the terms. With `device`, the trees of the
+/// tables and the domain of the next commitment, this may leave everything there. Returns the tree of that commitment.
+fn Folding.expand(
+    mut f: Folding, tables: [[field.Fp]; 2], alpha: field.Ef, coins: [field.Ef], device: Option<((u64, u64), u32)>,
+) -> Option<u64> needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    let (eq, scaled) = (eq_table(coins), eq_table(coins))
+    for j in 0..scaled.len() { scaled[j] = alpha.mul(scaled[j]) }
+    let (terms, width, committed): (Vec<Factored>, u64, Option<u64>) = (std.mem.take(mut f.terms), eq.len(), .None)
+    f.spare = []
+    if device is .Some(d) {
+        let ((witness, setup), log) = d
+        let views: Vec<Tensor> = []
+        for t in terms { views.push(Tensor { rows: t.rows, cols: t.cols }) }
+        if Accelerator.expand(witness, setup, [eq, scaled], views)? is .Some(s) {
+            f.sessions = [s]
+            f.resident = true
+            let .Some(tree) = Accelerator.commit_session(s, log)? else { fail .Relation }
+            return .Some(tree)
+        }
+        if tables[0].len() == 0 || tables[1].len() == 0 { fail .Relation }
+        f.table = Vec.filled(tables[0].len() / width, field.Ef.ZERO)
+        committed = Accelerator.fold_pair(witness, setup, [eq, scaled], log, mut f.table)?
+    }
+    if committed is .None {
+        if tables[0].len() == 0 || tables[1].len() == 0 { fail .Relation }
+        f.table = Vec.filled(tables[0].len() / width, field.Ef.ZERO)
+        std.tasks.par_for_chunks_mut(mut f.table, SERIAL / width) { part, mut out =>
+            for j in 0..out.len() {
+                let (at, v) = ((part * (SERIAL / width) + j) * width, field.Ef.ZERO)
+                for l in 0..width { v = v.add(eq[l].scale(tables[0][at + l])).add(scaled[l].scale(tables[1][at + l])) }
+                out[j] = v
+            }
+        }
+    }
+    f.weight = Vec.filled(f.table.len(), field.Ef.ZERO)
+    for t in terms {
+        let (rows, cols) = (t.rows[..], t.cols[..])
+        std.tasks.par_for_chunks_mut(mut f.weight, rows.len()) { c, mut out =>
+            if c < cols.len() {
+                for j in 0..out.len() { out[j] = out[j].add(cols[c].mul(rows[j])) }
+            }
+        }
+    }
+    committed
+}
+
+/// Batch new evaluations into the claim by powers of `gamma` and their weights into the table.
+fn Folding.combine(
+    mut f: Folding, mut claim: field.Ef, gamma: field.Ef, points: [field.Ef], answers: [field.Ef],
+) needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    let (power, terms): (field.Ef, Vec<(field.Ef, field.Ef)>) = (field.Ef.ONE, [])
+    for j in 0..points.len() {
+        power = power.mul(gamma)
+        claim = claim.add(power.mul(answers[j]))
+        terms.push((points[j], power))
+    }
+    if f.resident { Accelerator.combine(f.sessions[0], terms)? } else { add_powers(mut f.weight, terms) }
+}

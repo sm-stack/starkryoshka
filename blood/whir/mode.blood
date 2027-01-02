@@ -1,0 +1,86 @@
+/// The privacy policy of a wrapper and the size of its masks.
+namespace whir
+
+/// Verifier-selected wrapper privacy policy.
+@derive(Copy, Eq, Show)
+pub enum WrapMode {
+    /// Public validity or an already hiding inner proof.
+    NonZk
+    /// Private inner proof. Requires a separately certified masking construction.
+    Zk
+}
+
+/// The byte that transcripts bind.
+pub fn WrapMode.to_u8(m: WrapMode) -> u8 { if m is .Zk { 1 } else { 0 } }
+
+/// Domain-separate a pinned circuit and schedule digest by privacy policy. Fails with the framing error of the hash
+/// suite.
+pub fn WrapMode.param_digest<H: transcript.Hasher + std.Storable>(
+    m: WrapMode, base: transcript.Digest,
+) -> transcript.Digest fails { transcript.TranscriptError } {
+    transcript.Hasher.hash<H>(.Init, [b"starkryoshka/params/v1", base.bytes, [m.to_u8()]])?
+}
+
+/// Bind the mode both directly and through the parameter digest. This primitive does not authorize a circuit for
+/// private proving. Fails on oversized input.
+pub fn WrapMode.init<H: transcript.Hasher + std.Storable>(
+    m: WrapMode, stage: u8, suite: u8, base: transcript.Digest, setup: transcript.Digest, statement: [u8],
+) -> transcript.Transcript<H> fails { transcript.TranscriptError } {
+    transcript.Transcript.init_with_mode<H>(stage, suite, m.to_u8(), m.param_digest<H>(base)?, setup, statement)?
+}
+
+/// Mask sizing error, independent of the separate joint-rank certificate.
+@derive(Copy, Eq)
+pub enum BlindingError {
+    /// No exposure analysis was provided.
+    MissingExposure
+    /// The proposed independent mask dimension is too small.
+    InsufficientDof
+    /// Operating system entropy was unavailable.
+    EntropyUnavailable
+}
+
+impl std.Show for BlindingError {
+    fn show(e: BlindingError, mut s: str) {
+        s.push(match e {
+            .MissingExposure => "missing linear exposure bound"
+            .InsufficientDof => "insufficient independent mask dimensions"
+            .EntropyUnavailable => "operating system entropy unavailable"
+        })
+    }
+}
+
+/// Check the conservative linear exposure gate for a private wrapper. Rejects a missing analysis or any budget below
+/// the calculated minimum.
+pub fn validate_zk_dof(blinding_dof: u32, exposed_linear_evals: u32) fails { BlindingError } {
+    if exposed_linear_evals == 0 { fail .MissingExposure }
+    if blinding_dof < exposed_linear_evals { fail .InsufficientDof }
+}
+
+/// Independent WHIR masking dimensions, including the PCS sumcheck. The enclosing PIOP needs its own masks. Sizing
+/// alone cannot establish hiding.
+@derive(Copy, Eq, Show)
+pub struct ZkBlindingBudget { priv blinding_dof: u32, priv exposed_linear_evals: u32 }
+
+/// Use the trusted schedule's generated minimum as `exposed_linear_evals`. Fails if [[validate_zk_dof]] rejects the
+/// budget.
+pub fn ZkBlindingBudget.new(blinding_dof: u32, exposed_linear_evals: u32) -> ZkBlindingBudget fails { BlindingError } {
+    validate_zk_dof(blinding_dof, exposed_linear_evals)?
+    ZkBlindingBudget { blinding_dof, exposed_linear_evals }
+}
+
+/// Available independent mask dimensions.
+pub fn ZkBlindingBudget.blinding_dof(b: ZkBlindingBudget) -> u32 { b.blinding_dof }
+
+/// Upper bound on linear responses charged to the witness.
+pub fn ZkBlindingBudget.exposed_linear_evals(b: ZkBlindingBudget) -> u32 { b.exposed_linear_evals }
+
+/// Sample one independent uniform field mask directly from the operating system. Neither a seed nor a generator of the
+/// caller is accepted. Abort proving on a failure.
+pub fn sample_zk_mask() -> field.Fp needs { std.sys.Random } fails { BlindingError } {
+    loop {
+        let bytes = std.sys.Random.bytes(8) catch { _ => fail .EntropyUnavailable }
+        let x = std.bytes.load_u64_be(bytes, 0)
+        if x < field.MODULUS { break field.Fp.from_u64(x) }
+    }
+}

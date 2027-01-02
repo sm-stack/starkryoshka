@@ -1,5 +1,5 @@
 /// A seekable ChaCha12 stream: the 64-bit words of `ChaCha12Rng` in the crate `rand_chacha`, version 0.9.
-namespace gkr_keccak
+namespace chacha
 
 /// Blocks that are computed together.
 const LANES: u64 = 8
@@ -8,16 +8,19 @@ const BLOCK_WORDS: u64 = 8
 
 /// Random words by their position. The key must be fresh for every proof.
 @derive(Copy)
-priv struct ChaCha12 { key: [u32; 8] }
+pub struct ChaCha12 { priv key: [u32; 8], priv number: u64 }
 
-pub fn ChaCha12.new(seed: [u8; 32]) -> ChaCha12 {
+pub fn ChaCha12.new(seed: [u8; 32]) -> ChaCha12 { ChaCha12.stream(seed, 0) }
+
+/// The independent stream `number` of the same key.
+pub fn ChaCha12.stream(seed: [u8; 32], number: u64) -> ChaCha12 {
     let key: [u32; 8] = [0; 8]
     for i in 0..4u64 {
         let w = std.bytes.load_u64_le(seed, 8 * i)
         key[2 * i] = (w & 0xffff_ffff).to_u32()
         key[2 * i + 1] = (w >> 32).to_u32()
     }
-    ChaCha12 { key }
+    ChaCha12 { key, number }
 }
 
 /// Write the words from position `at` on.
@@ -66,6 +69,8 @@ priv fn ChaCha12.blocks(c: ChaCha12, counter: u64, mut out: [u64]) requires out.
     }
     start[12] = std.simd.u32x8.from_array(low)
     start[13] = std.simd.u32x8.from_array(high)
+    start[14] = std.simd.u32x8.splat((c.number & 0xffff_ffff).to_u32())
+    start[15] = std.simd.u32x8.splat((c.number >> 32).to_u32())
     let s = start
     for _ in 0..6u64 {
         for i in 0..4u64 { quarter(mut s, i, 4 + i, 8 + i, 12 + i) }

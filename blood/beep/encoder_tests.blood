@@ -1,0 +1,43 @@
+namespace beep
+
+/// Trees of the two kinds. Handles are positions, those of quaternary trees after all binary ones.
+struct Device { binary: Vec<merkle.MerkleTree<transcript.Keccak256>>, live: u64, opened: u64 }
+
+/// An encoder on the CPU.
+layer Encoder.Test(d: view std.sync.Mutex<Device>): Encoder needs { std.tasks.Tasks, Domains } {
+    fn keccak(round: u8, log: u32, polys: [field.Fp], n: u64) -> Option<u64> fails { Error } {
+        let leaves = encode<Indexed<transcript.Keccak256>, transcript.Digest>(round, log, polys, n)?
+        let tree = merkle.MerkleTree.from_leaf_digests<transcript.Keccak256>(round, move leaves) catch { e => fail .Merkle(e) }
+        .Some(d.with({ d =>
+            d.live += 1
+            d.binary.push(move tree)
+            d.binary.len() - 1
+        }))
+    }
+    fn recursive(round: u8, polys: [field.Fp], n: u64) -> Option<u64> fails { Error } { .None }
+    fn root(tree: u64) -> transcript.Digest { d.with({ d => d.binary[tree].root() }) }
+    fn open(tree: u64, indices: [u64]) -> Vec<transcript.Digest> fails { Error } {
+        let siblings = d.with({ d =>
+            d.opened += 1
+            try d.binary[tree].open_multi(indices)
+        })
+        match move siblings {
+            .Ok(s) => s
+            .Err(e) => fail .Merkle(e)
+        }
+    }
+    fn release(tree: u64) { d.with({ d => d.live -= 1 }) }
+}
+
+@timeout(ms: 300000)
+test "a device gives the same proof" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed } {
+        let expected = provide { Encoder.Cpu } { random_case(31, FOLD)? }
+        let m = std.sync.Mutex.new(Device { binary: [], live: 0, opened: 0 })
+        let made = provide { Encoder.Test(m) } { try random_case(31, FOLD) }
+        let d = std.sync.Mutex.into_inner(move m)
+        let case = made?
+        assert case.root == expected.root && case.proof == expected.proof
+        assert d.binary.len() == 2 && d.live == 0 && d.opened == 2
+    }
+}

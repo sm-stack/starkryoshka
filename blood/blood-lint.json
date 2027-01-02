@@ -1,4 +1,4 @@
 {
-    "affine": ["transcript.Transcript", "leanvm_verifier.Transcript", "leanpcs.Committed", "gkr_keccak.Input"],
+    "affine": ["transcript.Transcript", "leanvm_verifier.Transcript", "leanpcs.Committed", "gkr_keccak.Input", "whir.Reader", "beep.Reader", "beep.Levels", "beep.Rng"],
     "allow": ["large_copy_struct"]
 }

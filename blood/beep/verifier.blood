@@ -1,0 +1,308 @@
+/// The verifier. Transcripts stay with the caller, which binds the root first.
+namespace beep
+
+/// Out-of-domain samples and combined answers of one round.
+@derive(Eq)
+pub struct Deep {
+    /// The points.
+    pub z: [field.Ef; 4]
+    /// Row coins, those of one point after the other: coin `s` of point `t` weights row bit `s`. Their number gives the
+    /// number of row bits `k`.
+    pub beta: Vec<field.Ef>
+    /// Combined answers: `y[t] = sum_i prod_s beta[t][s]^(bit s of i) row_i(z[t])`.
+    pub y: [field.Ef; 4]
+}
+
+/// Row bits of the committed table.
+pub fn Deep.fold(d: Deep) -> u64 { d.beta.len() / DEEP }
+
+/// Whether the tables have a supported number of round-0 row bits.
+fn supported(fold0: u64) -> bool { fold0 >= FOLD && fold0 <= MAX_FOLD0 }
+
+fn bind<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, label: [u8], round: u64, values: [field.Ef],
+) fails { Error } {
+    t.absorb_fields(label, round.to_u32(), values) catch { e => fail .Transcript(e) }
+}
+
+fn bind_root<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, label: [u8], root: transcript.Digest,
+) fails { Error } {
+    t.absorb_digest(label, 0, root) catch { e => fail .Transcript(e) }
+}
+
+fn draw<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, label: [u8], round: u64,
+) -> field.Ef fails { Error } {
+    t.challenge_field(label, round.to_u32()) catch { e => fail .Transcript(e) }
+}
+
+/// Draw the queries of a round.
+fn draw_queries<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, round: u64, log: u32, count: u64,
+) -> Vec<u64> fails { Error } {
+    let drawn = Vec.filled(count, 0u64)
+    t.challenge_indices(b"beep/query", round.to_u32(), log, mut drawn) catch { e => fail .Transcript(e) }
+    drawn
+}
+
+fn check_work<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, round: u64, bits: u32, nonce: u64,
+) fails { Error } {
+    t.verify_grinding(round.to_u32(), bits, nonce) catch { e => fail .Transcript(e) }
+}
+
+/// Draw the points (`label_z`, index `t`), then `k` row coins per point (`label_b`, index `k t + s`).
+fn draw_samples<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, label_z: [u8], label_b: [u8], k: u64,
+) -> ([field.Ef; 4], Vec<field.Ef>) fails { Error } {
+    let (z, beta) = ([field.Ef.ZERO; 4], Vec.with_capacity<field.Ef>(DEEP * k))
+    for j in 0..DEEP { z[j] = draw(mut t, label_z, j)? }
+    for j in 0..DEEP * k { beta.push(draw(mut t, label_b, j)?) }
+    (z, beta)
+}
+
+/// Draw the round-0 samples, then read and absorb the combined answers `y0`. Call right after binding the commitment root,
+/// before any other challenge.
+///
+/// Rejects noncanonical answers and transcript failures.
+pub fn read_deep<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, bytes: [u8],
+) -> Deep fails { Error } {
+    read_deep_rows(mut t, bytes, FOLD)?
+}
+
+/// [[read_deep]] for a table with `2^fold0` round-0 rows.
+///
+/// Rejects noncanonical answers and transcript failures.
+pub fn read_deep_rows<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, bytes: [u8], fold0: u64,
+) -> Deep fails { Error } {
+    if !supported(fold0) { fail .Params }
+    if bytes.len() != DEEP_BYTES { fail .Encoding }
+    let (z, beta) = draw_samples(mut t, b"beep/z0", b"beep/b0", fold0)?
+    let r = Reader.new(bytes)
+    let y = r.four()?
+    bind(mut t, b"beep/y0", 0, y)?
+    Deep { z, beta, y }
+}
+
+/// Read one sumcheck message `c0 + c1 X + c2 X^2`, sent as `(c0, c2)`, per row coin of a point. Each comes with the split
+/// values `s[t]`. At step `b`, the combined claim `y[t]` splits into `e0 = y[t] - beta[t][b] s[t]` and `e1 = s[t]`, then
+/// folds to `e0 + r (e1 - e0)`. Returns the coins.
+fn Reader.sumcheck<H: transcript.Hasher + std.Storable>(
+    mut r: Reader, mut t: transcript.Transcript<H>, mut claim: field.Ef, first: u64, beta: [field.Ef], mut y: [field.Ef; 4],
+) -> Vec<field.Ef> fails { Error } {
+    let k = beta.len() / DEEP
+    let coins = Vec.with_capacity<field.Ef>(k)
+    for s in 0..k {
+        // The prover sends c0 and c2, and c1 follows from c0 + (c0 + c1 + c2) = claim.
+        let (c0, c2) = (r.ext()?, r.ext()?)
+        let (split, c1) = (r.four()?, claim.sub(c0.double()).sub(c2))
+        bind(mut t, b"beep/sumcheck", first + s, [c0, c1, c2, split[0], split[1], split[2], split[3]])?
+        let c = draw(mut t, b"beep/fold", first + s)?
+        claim = c0.add(c1.add(c2.mul(c)).mul(c))
+        for j in 0..DEEP {
+            let e0 = y[j].sub(beta[j * k + s].mul(split[j]))
+            y[j] = e0.add(c.mul(split[j].sub(e0)))
+        }
+        coins.push(c)
+    }
+    coins
+}
+
+/// Read one round of the terminal sumcheck, a quadratic sent as `(c0, c2)`. Returns the coin.
+fn Reader.closing<H: transcript.Hasher + std.Storable>(
+    mut r: Reader, mut t: transcript.Transcript<H>, mut claim: field.Ef, round: u64,
+) -> field.Ef fails { Error } {
+    let (c0, c2) = (r.ext()?, r.ext()?)
+    bind(mut t, b"closing", round, [c0, c2])?
+    let c = draw(mut t, b"beep/fold", round)?
+    claim = c0.add(c.mul(claim.sub(c0.double()).sub(c2).add(c.mul(c2))))
+    c
+}
+
+/// Authenticated leaves of one query round: the queries in order, and where the leaf of each starts.
+struct Queries { drawn: Vec<u64>, leaves: Vec<u64> }
+
+/// Consecutive parts of `n` bytes.
+fn chunks(bytes: [u8], n: u64) -> Vec<[u8]> from { bytes } {
+    let out = Vec.with_capacity<[u8]>(bytes.len() / n)
+    for i in 0..bytes.len() / n { out.push(bytes[i * n..(i + 1) * n]) }
+    out
+}
+
+/// Draw the queries of a round and check their leaves, of `width` base elements, against `root`.
+fn Reader.queries<H: transcript.Hasher + std.Storable>(
+    mut r: Reader, mut t: transcript.Transcript<H>, params: Params, round: u64, root: transcript.Digest, width: u64,
+) -> Queries fails { Error } {
+    let log = params.domain_log[round]
+    let drawn = draw_queries(mut t, round, log, params.queries[round])?
+    let sorted = drawn.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    let (bytes, at) = (8 * width, r.take(8 * width * sorted.len())?)
+    let siblings: Vec<transcript.Digest> = []
+    for _ in 0..sibling_count(log, sorted) { siblings.push(transcript.Digest { bytes: r.word()? }) }
+    let proof = merkle.MerkleMultiProof.new<H>(sorted, chunks(r.bytes[at..at + bytes * sorted.len()], bytes), siblings)
+    proof.verify(TREE[round], log, root) catch { e => fail .Merkle(e) }
+    let leaves = Vec.with_capacity<u64>(drawn.len())
+    for index in drawn {
+        let i = sorted.binary_search(index) catch { _ => fail .Rejected }
+        leaves.push(at + i * bytes)
+    }
+    Queries { drawn: move drawn, leaves: move leaves }
+}
+
+/// Fold the base-field rows of the leaf at `at`.
+fn fold_base(proof: [u8], at: u64, eq: [field.Ef]) -> field.Ef fails { Error } {
+    let (r, acc) = (Reader { bytes: proof, at }, field.Ef.ZERO)
+    for e in eq { acc = acc.add(e.scale(r.base()?)) }
+    acc
+}
+
+/// Fold the extension rows of the leaf at `at`.
+fn fold_ext(proof: [u8], at: u64, eq: [field.Ef]) -> field.Ef fails { Error } {
+    let (r, acc) = (Reader { bytes: proof, at }, field.Ef.ZERO)
+    for e in eq { acc = acc.add(e.mul(r.ext()?)) }
+    acc
+}
+
+/// Verify the opening of `root` for the caller's claim `<W, T> = claim`, after [[read_deep]] or [[read_deep_rows]] and the
+/// caller's challenges.
+///
+/// There are `C = k + 5` coins for `k` round-0 row bits. `project(coins, poly)` must return
+/// `sum_t W[t] eq(coins, t mod 2^C) poly[t >> C]`: the caller's weights folded at the coins, paired with the final
+/// polynomial.
+///
+/// Rejects malformed proofs, failed checks, invalid work and paths.
+pub fn verify<H: transcript.Hasher + std.Storable>(
+    params: Params, mut t: transcript.Transcript<H>, root: transcript.Digest, deep: Deep, claim: field.Ef, proof: [u8],
+    project: ([field.Ef], [field.Ef]) -> Result<field.Ef, Error>,
+) fails { Error } {
+    let v = replay(params, mut t, root, deep, claim, proof)?
+    for j in 0..DEEP {
+        if horner(v.poly, v.z1[j]) != v.y1[j] { fail .Rejected }
+    }
+    for k in 0..v.q1.drawn.len() {
+        let x = field.Ef.from_base(point(TREE[1], v.q1.drawn[k]))
+        if horner(v.poly, x) != fold_ext(proof, v.q1.leaves[k], v.eq1)? { fail .Rejected }
+    }
+    if v.at != proof.len() { fail .Encoding }
+    let total = project(v.coins, v.poly)?
+    let power = v.gamma
+    for z in v.points {
+        total = total.add(power.mul(eq_powers(v.coins[deep.fold()..], z)).mul(horner(v.poly, z.pow(ROWS))))
+        power = power.mul(v.gamma)
+    }
+    if total != v.claim { fail .Rejected }
+}
+
+/// Verify the seven-round terminal variant from [[Committed.open_folded]].
+///
+/// The callback receives the equality weights of the seven final coins instead of the coefficients. It must return the
+/// projected weight at the complete point. Select this variant before drawing any challenge.
+///
+/// Rejects malformed encodings and false claims or openings.
+pub fn verify_folded<H: transcript.Hasher + std.Storable>(
+    params: Params, mut t: transcript.Transcript<H>, root: transcript.Digest, deep: Deep, claim: field.Ef, proof: [u8],
+    project: ([field.Ef], [field.Ef]) -> Result<field.Ef, Error>,
+) fails { Error } {
+    let v = replay(params, mut t, root, deep, claim, proof)?
+    let (r, left) = (Reader { bytes: proof, at: v.at }, v.claim)
+    let mix = draw(mut t, b"beep/gamma", 1)?
+    let g = mix
+    for y in v.y1 {
+        left = left.add(g.mul(y))
+        g = g.mul(mix)
+    }
+    for at in v.q1.leaves {
+        left = left.add(g.mul(fold_ext(proof, at, v.eq1)?))
+        g = g.mul(mix)
+    }
+    let last = Vec.with_capacity<field.Ef>(LAST_FOLDS)
+    for j in 0..LAST_FOLDS { last.push(r.closing(mut t, mut left, j)?) }
+    if !r.done() { fail .Encoding }
+    let eq = eq_table(last)
+    let total = project(v.coins, eq)?
+    g = mix
+    for z in v.z1 {
+        total = total.add(g.mul(eq_powers(last, z)))
+        g = g.mul(mix)
+    }
+    for index in v.q1.drawn {
+        total = total.add(g.mul(eq_powers(last, field.Ef.from_base(point(TREE[1], index)))))
+        g = g.mul(mix)
+    }
+    let power = v.gamma
+    for z in v.points {
+        total = total.add(power.mul(eq_powers(v.coins[deep.fold()..], z)).mul(eq_powers(last, z.pow(ROWS))))
+        power = power.mul(v.gamma)
+    }
+    let scale = field.Ef.ZERO
+    for j in 0..FINAL { scale = scale.add(v.poly[j].mul(eq[j])) }
+    if total.mul(scale) != left { fail .Rejected }
+}
+
+/// What is left of an opening after the round-1 queries.
+struct Replay {
+    /// Bytes of the proof that were read.
+    at: u64
+    /// The batched claim on the final polynomial.
+    claim: field.Ef
+    gamma: field.Ef
+    /// Coins of both rounds.
+    coins: Vec<field.Ef>
+    /// Points of the round-0 answers and queries.
+    points: Vec<field.Ef>
+    poly: Vec<field.Ef>
+    z1: [field.Ef; 4]
+    y1: [field.Ef; 4]
+    q1: Queries
+    /// Row weights of the round-1 leaves.
+    eq1: Vec<field.Ef>
+}
+
+/// Follow the transcript up to the round-1 queries, which both variants share.
+fn replay<H: transcript.Hasher + std.Storable>(
+    params: Params, mut t: transcript.Transcript<H>, root: transcript.Digest, deep: Deep, claim: field.Ef, proof: [u8],
+) -> Replay fails { Error } {
+    let fold0 = deep.fold()
+    if !supported(fold0) { fail .Params }
+    params.check()?
+    let (r, left, y0) = (Reader.new(proof), claim, deep.y)
+    let coins = r.sumcheck(mut t, mut left, 0, deep.beta, mut y0)?
+    let root1 = transcript.Digest { bytes: r.word()? }
+    bind_root(mut t, b"beep/root1", root1)?
+    let (z1, beta1) = draw_samples(mut t, b"beep/z1", b"beep/b1", FOLD)?
+    let y1 = r.four()?
+    bind(mut t, b"beep/y1", 0, y1)?
+    check_work(mut t, 0, params.work[0], r.integer()?)?
+    let q0 = r.queries(mut t, params, 0, root, 1u64 << fold0)?
+    let gamma = draw(mut t, b"beep/gamma", 0)?
+
+    // Round-1 claim: the folded claim, folded answers and folded leaves.
+    let (eq0, power, points) = (eq_table(coins), gamma, deep.z[..].to_vec())
+    for y in y0 {
+        left = left.add(power.mul(y))
+        power = power.mul(gamma)
+    }
+    for k in 0..q0.drawn.len() {
+        left = left.add(power.mul(fold_base(proof, q0.leaves[k], eq0)?))
+        power = power.mul(gamma)
+        points.push(field.Ef.from_base(point(TREE[0], q0.drawn[k])))
+    }
+
+    let rho1 = r.sumcheck(mut t, mut left, fold0, beta1, mut y1)?
+    let poly = r.exts(FINAL)?
+    // Seven-byte labels give the answers and the final polynomial a 64-byte frame header, so EVM verifiers hash them as
+    // whole words.
+    bind(mut t, b"beep/pf", 0, poly)?
+    check_work(mut t, 1, params.work[1], r.integer()?)?
+    let q1 = r.queries(mut t, params, 1, root1, 3 * ROWS)?
+    let eq1 = eq_table(rho1)
+    coins.append_copy(rho1)
+    Replay {
+        at: r.at, claim: left, gamma, coins: move coins, points: move points, poly: move poly, z1, y1, q1: move q1, eq1: move eq1,
+    }
+}

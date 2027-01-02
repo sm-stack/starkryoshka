@@ -2,7 +2,7 @@
 namespace interop
 
 priv fn usage() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | digests | verify | trap KIND\n")?
+    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | cores [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership SEED | digests | verify | trap KIND\n")?
     std.sys.Process.exit(2)
 }
 
@@ -24,7 +24,7 @@ priv fn verify() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.tasks.T
 
 pub fn main() fails {
     field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
-    std.Overflow, gkr_keccak.BuildError, gkr_keccak.ProverError,
+    std.Overflow, gkr_keccak.BuildError, gkr_keccak.ProverError, whir.Error, beep.Error, membership.Error,
 } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
@@ -32,11 +32,16 @@ pub fn main() fails {
         match (std.sys.Env.arg(0) ?? "", std.sys.Env.arg(1)) {
             ("bench", _) => interop.bench.run()?
             ("client", _) => provide { leanvm_verifier.Trace.Off } { interop.client_bench.run()? }
+            ("cores", _) => provide { leanvm_verifier.Trace.Off } { interop.core_bench.run()? }
             ("vectors", .None) => std.sys.Stdio.write_out(interop.vectors.all()?)?
             ("prove", .Some(seed)) => std.sys.Stdio.write_out(interop.exchange.prove(std.text.parse_u64(seed)?)?)?
             ("guest", .Some(seed)) => std.sys.Stdio.write_out(interop.leanvm.prove_guest(std.text.parse_u64(seed)?)?)?
             ("client-proofs", .Some(seed)) => {
                 std.sys.Stdio.write_out(interop.client.prove(std.text.parse_u64(seed)?, interop.client.Circuits.load()?)?)?
+            }
+            ("core-proofs", .Some(package)) => {
+                if !std.slice.any(["whir", "beep", "membership"], { p => p == package }) { usage()? }
+                std.sys.Stdio.write_out(interop.cores.prove(package, std.text.parse_u64(std.sys.Env.arg(2) ?? "")?)?)?
             }
             ("digests", .None) => std.sys.Stdio.write_out(interop.client.digests(std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?))?
             ("trap", .Some(kind)) => interop.leanvm.read_tagged(kind)?

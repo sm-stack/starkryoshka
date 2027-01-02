@@ -1,0 +1,211 @@
+/// Reduce a proof stream to three one-point leanPCS claims.
+///
+/// The transcript binds the index and the resolved claim. It reads the root of `W`, samples `alpha`, reads the root of `T`,
+/// samples `s`, then reads `X, C, S, next_u` and `next_v` before sampling `t` and `r`.
+///
+/// **Revealed**: `X = u(s)`, `C = v(s + 1)` (the gate's product and the copy slot at `s`), `S = u(s + 1) + v(s)` (`V + Y`,
+/// which the gate reads only as a sum).
+///
+/// **Claims**, `p_k = w_k(s) / (1 + w_k(s))` the coordinates of `s` in the novel basis (`k < m - 1`):
+/// - **witness**, on `W` at the embedding of `(c_0, p_1 .. p_(m-2), t)`, `c_0 = (t + s)/(1 + t + s)`: the point of the conic
+///   of rank-one points that read `W` through `X, C, S` alone, which reads
+///   `N' [(1 + t^2) X + t^2 C + (t + t^2) S] / (1 + t + s)`, `N' = prod_(1 <= k < m-1) 1/(1 + w_k(s))`. Its three coefficients
+///   are independent quadratics in `t`, so a wrong revealed triple passes for two `t` at most.
+/// - **wiring**, on the index at `(p_0 .. p_(m-2), r)`: `N ((1 + r) next_u + r next_v)`, `N = prod_(k < m-1) 1/(1 + w_k(s))`.
+/// - **copy**, on `T` at `(p_0 .. p_(x-1), e_0, e_1, 0, p_x .. p_(m-2), zeta/(1 + zeta), kappa)`, `e_0 = Y^2/(1 + Y^2)`,
+///   `e_1 = Y/(1 + Y)` (the limbs' weights), `zeta = Z'(s) s`, `kappa = D_u D_v(s) / (zeta + D_u D_v(s))`. It reads
+///   `e N/(1 + zeta) . s Z' (q + (D_u D_v / (s Z')) P)(s) / (zeta + D_u D_v)`, and the verifier sets it to
+///   `e N/(1 + zeta) . s . rest(s) / (zeta + D_u D_v(s))` (`e = 1/((1 + Y)(1 + Y^2))`), `rest = X S_u D_v + C S_v D_u +
+///   Y^3 [(Z'/Z_P')(X + v) D_v + Z_R'(s + 1) G]`, `G = S + C + X C`, `S_v = s + 1 + gamma + next_v`,
+///   `D_v = (alpha + s + 1 + gamma)(alpha + next_v)`.
+///
+/// The verifier checks one nonzero product: of the inverted `1 + w_k(s)`, `1 + zeta`, `zeta + D_u D_v`, `s + p_k` (the pins)
+/// and `1 + t + s`, and of `s` and `Z'(s)`. It does not reject `s` in the base field: soundness does not need it, and zero
+/// knowledge counts its probability `2^-128`.
+///
+/// Adapted from leanEthereum/leanPCS 67e63be3, MIT OR Apache-2.0.
+namespace membership
+
+/// `Y^3 = Y + 1`.
+const Y3: [u64; 3] = [1, 1, 0]
+
+/// The limb coordinates of `T`, `(e_0, e_1) = (Y^2/(1 + Y^2), Y/(1 + Y))`: limb bit 0 is read with weight `Y^2` and limb bit
+/// 1 with `Y`. The last value is the scale `1/((1 + Y)(1 + Y^2))` of their weights.
+pub const LIMBS: [[u64; 3]; 3] = limb_coordinates()
+
+fn limb_coordinates() -> [[u64; 3]; 3] {
+    let (y, y2, d1, d0): ([u64; 3], [u64; 3], [u64; 3], [u64; 3]) = ([0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1])
+    [mul3(y2, inverse3(d0)), mul3(y, inverse3(d1)), inverse3(mul3(d0, d1))]
+}
+
+/// A point and the value of a multilinear table there.
+@derive(Eq, Show)
+pub struct Claim { pub point: Vec<leanvm_verifier.E>, pub value: leanvm_verifier.E }
+
+/// The three claims that are left.
+pub struct Reduced { pub witness: Claim, pub wiring: Claim, pub copy: Claim }
+
+fn base(x: u64) -> leanvm_verifier.E { leanvm_verifier.E.from_base(leanvm_verifier.K.new(x)) }
+
+/// `x^(2^64)`.
+fn frobenius(x: leanvm_verifier.E) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let out = x
+    for _ in 0..64u64 { out = out.square() }
+    out
+}
+
+/// The inverse of a nonzero value, as recorded products: `m = x^(2^64) x^(2^128)` makes `x m` the norm to GF(2^64), whose
+/// inverse is its power `2^64 - 2`, reached through the powers `2^k - 1`.
+fn inverse(x: leanvm_verifier.E) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let conjugate = frobenius(x)
+    let m = conjugate.mul(frobenius(conjugate))
+    let norm = x.mul(m)
+    let (ones, k) = (norm, 1u64)
+    for back in 0..5u64 {
+        let shifted = ones
+        for _ in 0..k { shifted = shifted.mul(shifted) }
+        ones = shifted.mul(ones)
+        k *= 2
+        if (63u64 >> (4 - back)) & 1 == 1 {
+            ones = ones.mul(ones).mul(norm)
+            k += 1
+        }
+    }
+    m.mul(ones.mul(ones))
+}
+
+/// The verifier on the challenges and revealed values of a stream, down to three claims.
+///
+/// Fails with `.Shape` on a size out of range and with `.Degenerate` if a denominator vanishes.
+pub fn reduce(c: Coins, log_rows: u64) -> Reduced needs { leanvm_verifier.Trace } fails { Error } {
+    if log_rows < MIN_LOG_ROWS || log_rows > LOG_ROWS { fail .Shape }
+    // The dimension of T' and the coefficient bits.
+    let h = log_rows + 1
+    let (one, zero, s, t, r) = (leanvm_verifier.E.ONE, leanvm_verifier.E.ZERO, c.s, c.t, c.r)
+    let (x, product, sum, next_u, next_v) = (c.revealed[0], c.revealed[1], c.revealed[2], c.revealed[3], c.revealed[4])
+
+    // w_k(s) for k <= h, with w_h = Z'(s).
+    let w: Vec<leanvm_verifier.E> = [s]
+    for k in 0..h { w.push(w[k].mul(w[k]).add(w[k])) }
+    let (z, gamma) = (w[h], base(gamma1(1u64 << h)))
+    let zeta = z.mul(s)
+    let du = c.alpha.add(s).mul(c.alpha.add(next_u))
+    let dv = c.alpha.add(s).add(gamma).mul(c.alpha.add(next_v))
+    let dd = du.mul(dv)
+
+    // One inversion: 1 + w_k (k < h), 1 + zeta, zeta + D_u D_v, s + p_k, 1 + t + s. Of s and Z'(s) only that they are not
+    // zero.
+    let denominators: Vec<leanvm_verifier.E> = []
+    for k in 0..h { denominators.push(one.add(w[k])) }
+    denominators.push(one.add(zeta))
+    denominators.push(zeta.add(dd))
+    for p in PINS.points { denominators.push(s.add(base(p))) }
+    denominators.push(one.add(t).add(s))
+    let prefix: Vec<leanvm_verifier.E> = [one]
+    for i in 0..denominators.len() { prefix.push(prefix[i].mul(denominators[i])) }
+    let all = prefix[denominators.len()]
+    if !leanvm_verifier.E.checked_nonzero(all.mul(s).mul(z)) { fail .Degenerate }
+    let (running, inverses) = (inverse(all), denominators.clone())
+    for back in 1..=denominators.len() {
+        let i = denominators.len() - back
+        inverses[i] = running.mul(prefix[i])
+        running = running.mul(denominators[i])
+    }
+    let p: Vec<leanvm_verifier.E> = []
+    for k in 0..h { p.push(w[k].mul(inverses[k])) }
+    let (zeta_inverse, copy_inverse, conic_inverse) = (inverses[h], inverses[h + 1], inverses[h + 2 + PUBLIC_ROWS])
+    // N' and N.
+    let n_rest = inverses[1]
+    for k in 2..h { n_rest = n_rest.mul(inverses[k]) }
+    let n_all = n_rest.mul(inverses[0])
+
+    // The witness claim: coordinate 0 at c_0 = (t + s)/(1 + t + s), the top one at t. The data are in the high half of the
+    // even lanes, so the last coordinate in a lane is 1 and the first one of the lane's number 0.
+    let (c0, t2) = (t.add(s).mul(conic_inverse), t.mul(t))
+    let witness_value = n_rest.mul(conic_inverse).mul(
+        one.add(t2).mul(x).add(t2.mul(product)).add(t.add(t2).mul(sum)))
+    let witness_point: Vec<leanvm_verifier.E> = [c0]
+    for k in 1..h - 4 { witness_point.push(p[k]) }
+    witness_point.push(one)
+    witness_point.push(zero)
+    for k in h - 4..h { witness_point.push(p[k]) }
+    witness_point.push(t)
+
+    // The wiring claim.
+    let wiring_value = n_all.mul(one.add(r).mul(next_u).add(r.mul(next_v)))
+    let wiring_point = p.clone()
+    wiring_point.push(r)
+
+    // The copy claim: rest(s).
+    let gate = sum.add(product).add(x.mul(product))
+    let tau = rows_vanishing(h)
+    let z_rows_next = base(tau[0])
+    for k in 0..h { z_rows_next = z_rows_next.add(base(tau[k]).mul(w[k])) }
+    // (X + v)/Z_P' = X prod_k 1/(s + p_k) + sum_k v_k lambda_k/(s + p_k): the words, then the constants 0 (no term), 1, 3.
+    let (all_pins, constants) = (one, anchor_values([0; 5]))
+    for k in 0..PUBLIC_ROWS { all_pins = all_pins.mul(inverses[h + 2 + k]) }
+    let pinned = x.mul(all_pins)
+    for k in 0..PUBLIC_ROWS {
+        let lambda = PINS.lambda[k]
+        if k >= PUBLIC_WORDS && constants[k] == 0 { continue }
+        let weight = if k < PUBLIC_WORDS { c.public[k].mul(base(lambda)) } else { base(mul1(lambda, constants[k])) }
+        pinned = pinned.add(weight.mul(inverses[h + 2 + k]))
+    }
+    let rest = x.mul(s.add(next_u)).mul(dv)
+        .add(product.mul(s.add(gamma).add(next_v)).mul(du))
+        .add(leanvm_verifier.E.from_limbs(Y3).mul(z.mul(pinned).mul(dv).add(z_rows_next.mul(gate))))
+    let copy_value = leanvm_verifier.E.from_limbs(LIMBS[2]).mul(n_all).mul(zeta_inverse).mul(s).mul(rest).mul(copy_inverse)
+    let (kappa, copy_point): (leanvm_verifier.E, Vec<leanvm_verifier.E>) = (dd.mul(copy_inverse), [])
+    for k in 0..h - 3 { copy_point.push(p[k]) }
+    copy_point.push(leanvm_verifier.E.from_limbs(LIMBS[0]))
+    copy_point.push(leanvm_verifier.E.from_limbs(LIMBS[1]))
+    copy_point.push(zero)
+    for k in h - 3..h { copy_point.push(p[k]) }
+    copy_point.push(zeta.mul(zeta_inverse))
+    copy_point.push(kappa)
+    Reduced {
+        witness: Claim { point: witness_point, value: witness_value }, wiring: Claim { point: wiring_point, value: wiring_value },
+        copy: Claim { point: copy_point, value: copy_value },
+    }
+}
+
+/// Trusted circuit parameters. Never obtain the index root from a proof.
+@derive(Copy)
+pub struct VerifyingKey<R> { pub log_rows: u64, pub depth: u64, pub root: R }
+
+/// The stream and the openings of `W`, the wiring and `T`.
+pub struct Proof { pub stream: Vec<u8>, pub openings: [Vec<u8>; 3] }
+
+/// The claims that the openings must prove, in order.
+///
+/// Fails on a key out of range, on a nonempty `piop_key`, and on a malformed or degenerate stream.
+pub fn claims<
+    H: leanpcs.HashSuite<S, R> + AppSuite<A, R>, S: leanvm_verifier.Duplex<R>, A: std.Storable, R: std.Copy,
+>(
+    vk: VerifyingKey<R>, public: Statement, stream: [u8],
+) -> Vec<leanpcs.PcsClaim<R>> needs { leanvm_verifier.Trace } fails { Error } {
+    if vk.depth > DEPTH || vk.log_rows < MIN_LOG_ROWS || vk.log_rows > LOG_ROWS { fail .Shape }
+    if !key_is_empty(public.piop) { fail .Key }
+    let (coins, roots) = replay<H, S, A, R>(vk.root, public, stream)?
+    let Reduced { witness, wiring, copy } = reduce(coins, vk.log_rows)?
+    [claimed(roots[0], witness), claimed(vk.root, wiring), claimed(roots[1], copy)]
+}
+
+/// The claim for the opening, whose transcript takes copies of the recorded values.
+fn claimed<R: std.Copy>(root: R, claim: Claim) -> leanpcs.PcsClaim<R> needs { leanvm_verifier.Trace } {
+    if !leanvm_verifier.Trace.active() { return leanpcs.PcsClaim { root, point: claim.point.clone(), value: claim.value } }
+    let point: Vec<leanvm_verifier.E> = []
+    for x in claim.point { point.push(x.claimed()) }
+    leanpcs.PcsClaim { root, point, value: claim.value.claimed() }
+}
+
+/// Check a proof. Fails on an invalid stream or opening.
+pub fn verify<
+    H: leanpcs.HashSuite<S, R> + AppSuite<A, R>, S: leanvm_verifier.Duplex<R> + std.Storable, A: std.Storable,
+    R: std.Copy + std.Storable + std.Eq,
+>(
+    vk: VerifyingKey<R>, public: Statement, proof: Proof,
+) needs { leanvm_verifier.Trace } fails { Error } {
+    let all = claims<H, S, A, R>(vk, public, proof.stream)?
+    for i in 0..3u64 { leanpcs.verify<H, S, R>(all[i], proof.openings[i]) catch { e => fail .Opening(e) } }
+}

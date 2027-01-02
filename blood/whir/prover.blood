@@ -1,0 +1,412 @@
+/// Commitments of a host and the writer of compact proofs.
+namespace whir
+
+/// A base table, which an opening reads until the first rows are out.
+enum Table {
+    Owned(Vec<field.Fp>)
+    Borrowed([field.Fp])
+}
+
+fn Table.view(t: Table) -> [field.Fp] from { t } {
+    match t {
+        .Owned(v) => v[..]
+        .Borrowed(v) => v
+    }
+}
+
+/// A committed base table.
+linear struct Oracle<B, D> { table: Table, tree: Commitment<B, D> }
+
+/// A single-use commitment. Consuming it prevents reusing masks across openings.
+pub linear struct Committed<B, D> {
+    priv params: WhirParams
+    priv witness: Oracle<B, D>
+    priv setup: Option<Oracle<B, D>>
+}
+
+/// The first committed base table of a dual commitment in two rounds (`batch_size == 2`, `NonZk`).
+///
+/// A protocol can commit to its main table, derive challenges from the root, and attach an auxiliary table without
+/// committing to the first again.
+pub linear struct StagedSetup<B, D> { priv params: WhirParams, priv setup: Oracle<B, D> }
+
+/// Reusable public wiring of Stage A. The coefficients and their authentication levels are immutable. Witness tables and
+/// transcripts of openings are never shared.
+pub linear struct SharedSetup {
+    priv params: WhirParams
+    priv table: Vec<field.Fp>
+    priv tree: Commitment<StageA, transcript.poseidon2.Digest>
+}
+
+/// Whether the trees of the main table omit the levels below four leaves. For algebraic commitments, each quaternary
+/// parent then folds four columns at once, without a change of the expansion across rounds.
+fn prunes(p: WhirParams, algebraic: bool) -> bool {
+    if algebraic { return p.log_inv_rate >= 2 && !(p.log_degree == 22 && p.log_inv_rate == 4) }
+    p.batch_size == 1 && p.domain(0) >= 24 && p.log_inv_rate >= 2
+}
+
+fn Oracle.release<B, D>(move o: Oracle<B, D>) needs { std.sys.Fs, Accelerator } {
+    let Oracle { tree, .. } = move o
+    tree.release()
+}
+
+/// Commit to the logical witness and an optional fixed setup. The private mode samples every odd coordinate
+/// independently from the operating system. Fails on invalid dimensions and without entropy.
+pub fn Committed.new<B: Hashing<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    p: WhirParams, witness: [field.Fp], setup: Option<[field.Fp]>,
+) -> Committed<B, D> needs { std.tasks.Tasks, std.sys.Random, std.sys.Fs, Accelerator } fails { Error } {
+    let algebraic = Hashing.algebraic<B>()
+    p.validate_suite(algebraic)?
+    if witness.len() != 1u64 << p.log_degree || setup.is_some() != (p.batch_size == 2) { fail .Params }
+    let table = Vec.with_capacity<field.Fp>(1u64 << p.n())
+    if p.zk() {
+        let factor = field.Fp.ONE
+        for v in witness {
+            let mask = sample_zk_mask() catch { _ => fail .Entropy }
+            table.push(v.add(factor.mul(mask)))
+            table.push(mask)
+            factor = factor.mul(field.Fp.PRIMITIVE_ROOT)
+        }
+    } else {
+        for v in witness { table.push(v) }
+    }
+    let .Some(s) = setup else {
+        let tree = Commitment.new<B, field.Fp, D>(p, 0, 0, table, prunes(p, algebraic))?
+        return Committed { params: p, witness: Oracle { table: .Owned(move table), tree: move tree }, setup: .None }
+    }
+    if s.len() != witness.len() { fail .Params }
+    let fixed = Vec.with_capacity<field.Fp>(table.len())
+    for v in s {
+        fixed.push(v)
+        if p.zk() { fixed.push(field.Fp.ZERO) }
+    }
+    let tree = Commitment.new<B, field.Fp, D>(p, 0, 0, table, prunes(p, algebraic))?
+    let second = Commitment.new<B, field.Fp, D>(p, 0, SETUP, fixed, algebraic && prunes(p, algebraic)) catch { e => {
+        tree.release()
+        fail e
+    } }
+    Committed {
+        params: p
+        witness: Oracle { table: .Owned(move table), tree: move tree }
+        setup: .Some(Oracle { table: .Owned(move fixed), tree: move second })
+    }
+}
+
+/// Commit to only the first (setup) table of a dual commitment in two rounds. Fails on parameters that are private or
+/// not dual, and on other lengths.
+pub fn Committed.commit_setup<B: Hashing<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    p: WhirParams, setup: [field.Fp],
+) -> StagedSetup<B, D> from { setup } needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    let algebraic = Hashing.algebraic<B>()
+    p.validate_suite(algebraic)?
+    if p.batch_size != 2 || p.zk() || setup.len() != 1u64 << p.log_degree { fail .Params }
+    let tree = Commitment.new<B, field.Fp, D>(p, 0, SETUP, setup, algebraic && prunes(p, algebraic))?
+    StagedSetup { params: p, setup: Oracle { table: .Borrowed(setup), tree: move tree } }
+}
+
+/// Give up a commitment without an opening.
+pub fn Committed.release<B, D>(move c: Committed<B, D>) needs { std.sys.Fs, Accelerator } {
+    let Committed { witness, setup, .. } = move c
+    witness.release()
+    if move setup is .Some(s) { s.release() }
+}
+
+/// Trees on the device in the order of coefficients: setup, then witness. They are the exact commitments of this
+/// opening, even when the setup came from a shared registration.
+pub fn Committed.residents<B, D>(c: Committed<B, D>) -> [Option<u64>; 2] {
+    let setup: Option<u64> = .None
+    if c.setup is .Some(s) { setup = s.tree.handle() }
+    [setup, c.witness.tree.handle()]
+}
+
+/// Public roots of the witness and the setup.
+pub fn Committed.roots<B: Hashing<D>, D: std.Copy>(c: Committed<B, D>) -> (D, D) {
+    (c.witness.tree.root.clone(), if c.setup is .Some(s) { s.tree.root.clone() } else { Hashing.zero<B>() })
+}
+
+/// The frontier of the setup for deployment or replay, if the schedule pins one.
+pub fn Committed.frontier<B, D: std.Copy>(c: Committed<B, D>) -> Option<Vec<D>> fails { Error } {
+    if c.params.frontier_depth == 0 { return .None }
+    let .Some(s) = c.setup else { fail .Params }
+    .Some(s.tree.frontier()?)
+}
+
+/// Merkle root of the committed first table.
+pub fn StagedSetup.root<B, D: std.Copy>(s: StagedSetup<B, D>) -> D { s.setup.tree.root }
+
+/// Give up a commitment without an opening.
+pub fn StagedSetup.release<B, D>(move s: StagedSetup<B, D>) needs { std.sys.Fs, Accelerator } {
+    let StagedSetup { setup, .. } = move s
+    setup.release()
+}
+
+fn StagedSetup.join<B, D>(move s: StagedSetup<B, D>, move witness: Oracle<B, D>) -> Committed<B, D> {
+    let StagedSetup { params, setup } = move s
+    Committed { params, witness: move witness, setup: .Some(move setup) }
+}
+
+/// Commit to the second (witness) table and combine both. Fails on another length.
+pub fn StagedSetup.attach_witness<B: Hashing<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    move s: StagedSetup<B, D>, witness: [field.Fp],
+) -> Committed<B, D> from { s, witness } needs { std.tasks.Tasks, std.sys.Fs, Accelerator } fails { Error } {
+    match try s.witness_tree(witness) {
+        .Ok(tree) => s.join(Oracle { table: .Borrowed(witness), tree: move tree })
+        .Err(e) => {
+            s.release()
+            fail e
+        }
+    }
+}
+
+fn StagedSetup.witness_tree<B: Hashing<D>, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    s: StagedSetup<B, D>, witness: [field.Fp],
+) -> Commitment<B, D> needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    if witness.len() != 1u64 << s.params.log_degree { fail .Params }
+    Commitment.new<B, field.Fp, D>(s.params, 0, 0, witness, s.setup.tree.pruned)?
+}
+
+/// The tree of the first table on the device, for a later operation there.
+pub fn StagedSetup.resident(s: StagedSetup<StageA, transcript.poseidon2.Digest>) -> Option<u64> { s.setup.tree.handle() }
+
+/// Import a base commitment that the device generated, for tensor openings only. The caller frees the tree after the
+/// opening. Fails on schedules outside the resident dual profile.
+pub fn StagedSetup.from_resident(
+    p: WhirParams, tree: u64,
+) -> StagedSetup<StageA, transcript.poseidon2.Digest> needs { Accelerator } fails { Error } {
+    p.validate_suite(true)?
+    if p.batch_size != 2 || p.zk() || p.k(0) != 4 || p.frontier_depth != 0 { fail .Params }
+    let kept: Commitment<StageA, transcript.poseidon2.Digest> = Commitment { root: Accelerator.root(tree), pruned: false, levels: .Resident { handle: tree, owned: false } }
+    StagedSetup { params: p, setup: Oracle { table: .Owned([]), tree: move kept } }
+}
+
+/// Attach a base commitment that the device generated, for tensor openings only. The caller frees the tree after the
+/// opening. Fails unless the first table is on the device too.
+pub fn StagedSetup.attach_resident(
+    move s: StagedSetup<StageA, transcript.poseidon2.Digest>, tree: u64,
+) -> Committed<StageA, transcript.poseidon2.Digest> from { s } needs { std.sys.Fs, Accelerator } fails { Error } {
+    if s.resident().is_none() {
+        s.release()
+        fail .Params
+    }
+    let other = StagedSetup.from_resident(s.params, tree) catch { e => {
+        s.release()
+        fail e
+    } }
+    let StagedSetup { setup: witness, .. } = move other
+    s.join(move witness)
+}
+
+/// Attach a witness of Stage A. Only this backend hashes a payload independently of its index, so an all-zero transform
+/// can repeat a leaf. Fails on another length.
+pub fn StagedSetup.attach_stage_a(
+    move s: StagedSetup<StageA, transcript.poseidon2.Digest>, witness: [field.Fp],
+) -> Committed<StageA, transcript.poseidon2.Digest> from { s, witness } needs { std.tasks.Tasks, std.sys.Fs, Accelerator } fails { Error } {
+    match try s.stage_a_tree(witness) {
+        .Ok(tree) => s.join(Oracle { table: .Borrowed(witness), tree: move tree })
+        .Err(e) => {
+            s.release()
+            fail e
+        }
+    }
+}
+
+fn StagedSetup.stage_a_tree(
+    s: StagedSetup<StageA, transcript.poseidon2.Digest>, witness: [field.Fp],
+) -> Commitment<StageA, transcript.poseidon2.Digest> needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    let fits = s.setup.tree.pruned && witness.len() == 1u64 << s.params.log_degree
+    if !fits || std.slice.any(witness, { v => v != field.Fp.ZERO }) { return s.witness_tree(witness)? }
+    zero_tree(s.params, witness[..1u64 << s.params.k(0)])?
+}
+
+/// The tree of a zero table, given one of its rows.
+fn zero_tree(
+    p: WhirParams, row: [field.Fp],
+) -> Commitment<StageA, transcript.poseidon2.Digest> needs { std.tasks.Tasks, Accelerator } fails { Error } {
+    let root = Hashing.leaf<StageA>(0, 0, row)
+    if row.len() != 16 || !Accelerator.present() {
+        let node = merkle.quaternary.node([root, root, root, root])
+        return Commitment.build<StageA, transcript.poseidon2.Digest>(0, Vec.filled((1u64 << p.height(0)) / 4, node), true)?
+    }
+    let levels: Vec<transcript.poseidon2.Digest> = []
+    for _ in 0..p.height(0) / 2 {
+        levels.push(root)
+        root = merkle.quaternary.node([root, root, root, root])
+    }
+    Commitment { root, pruned: true, levels: .Zero { levels } }
+}
+
+/// As [[StagedSetup.attach_stage_a]], but move each tree to a scratch file before building the next. Both tables remain
+/// borrowed for the sumcheck and the computation of queried rows. Fails also if the file fails.
+pub fn StagedSetup.attach_spilled(
+    move s: StagedSetup<StageA, transcript.poseidon2.Digest>, witness: [field.Fp],
+) -> Committed<StageA, transcript.poseidon2.Digest> from { s, witness } needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, Accelerator,
+} fails { Error } {
+    // A fallible call cannot return a borrow from a `move` parameter, so only the infallible join does.
+    let StagedSetup { params, setup } = move s
+    let Oracle { table, tree } = move setup
+    let first = StagedSetup { params, setup: Oracle { table: move table, tree: tree.spill()? } }
+    let second = first.stage_a_tree(witness) catch { e => {
+        first.release()
+        fail e
+    } }
+    let spilled = second.spill() catch { e => {
+        first.release()
+        fail e
+    } }
+    first.join(Oracle { table: .Borrowed(witness), tree: move spilled })
+}
+
+/// Commit to a public, unmasked setup table, and move its levels to a scratch file once if `spill`. Fails on invalid
+/// schedules and dimensions, and if the file fails.
+pub fn SharedSetup.new(
+    p: WhirParams, move table: Vec<field.Fp>, spill: bool,
+) -> SharedSetup needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, Accelerator } fails { Error } {
+    let staged = Committed.commit_setup<StageA, transcript.poseidon2.Digest>(p, table)?
+    let StagedSetup { setup, .. } = move staged
+    let Oracle { tree, .. } = move setup
+    let kept = if spill { tree.spill()? } else { move tree }
+    SharedSetup { params: p, table: move table, tree: move kept }
+}
+
+/// The schedule bound to these coefficients.
+pub fn SharedSetup.params(s: SharedSetup) -> WhirParams { s.params }
+
+/// The original coefficients, to compare with the output of a witness compiler.
+pub fn SharedSetup.table(s: SharedSetup) -> [field.Fp] from { s } { s.table[..] }
+
+pub fn SharedSetup.release(move s: SharedSetup) needs { std.sys.Fs, Accelerator } {
+    let SharedSetup { tree, .. } = move s
+    tree.release()
+}
+
+/// Borrow the registered coefficients for one fresh dual commitment.
+pub fn SharedSetup.staged(s: SharedSetup) -> StagedSetup<StageA, transcript.poseidon2.Digest> from { s } {
+    let t = s.tree
+    let levels: Levels<transcript.poseidon2.Digest> = match t.levels {
+        .Quaternary { tree } => .Quaternary { tree: tree.share() }
+        .Resident { handle, .. } => .Resident { handle, owned: false }
+        .Binary { levels } => .Binary { levels: levels.clone() }
+        .Zero { levels } => .Zero { levels: levels.clone() }
+    }
+    let tree: Commitment<StageA, transcript.poseidon2.Digest> = Commitment { root: t.root, pruned: t.pruned, levels: move levels }
+    StagedSetup { params: s.params, setup: Oracle { table: .Borrowed(s.table[..]), tree: move tree } }
+}
+
+/// [[SharedSetup.staged]] for an opening under `p`, which may differ from [[SharedSetup.params]] in the work per round
+/// alone. No commitment depends on it, so one registration serves both schedules. Fails on an invalid schedule and any
+/// other difference.
+pub fn SharedSetup.staged_for(
+    s: SharedSetup, p: WhirParams,
+) -> StagedSetup<StageA, transcript.poseidon2.Digest> from { s } fails { Error } {
+    p.validate_suite(true)?
+    if p != (WhirParams { grinding_bits_queries: p.grinding_bits_queries, ..s.params }) { fail .Params }
+    let StagedSetup { setup, .. } = s.staged()
+    StagedSetup { params: p, setup: move setup }
+}
+
+/// The weights of a functional of the caller.
+@derive(Copy)
+enum Functional {
+    Dense([field.Ef])
+    Tensors([Tensor])
+}
+
+/// A direct opening.
+@derive(Copy)
+struct Request { functional: Functional, direct: Direct }
+
+/// Prove the batch of evaluations, and check the rank of private responses before release. Fails on inconsistent claims,
+/// failed openings or a deficient rank of masks.
+pub fn Committed.prove<
+    B: Hashing<D> + Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    move c: Committed<B, D>, context: D, claims: [Claim],
+) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator } fails { Error } {
+    c.prove_batch<B, D, C>(context, claims, .None)?
+}
+
+/// Open point claims and an optional slice of the logical witness in one proof. Fails as [[Committed.prove]].
+pub fn Committed.prove_batch<
+    B: Hashing<D> + Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    move c: Committed<B, D>, context: D, claims: [Claim], linear: Option<LinearClaim>,
+) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator } fails { Error } {
+    c.open<B, D, C>(context, claims, linear, .None)?.0
+}
+
+/// Open a full linear functional that the context determines, and the constant one in slot zero. The verifier must derive
+/// the functional from the context on its own. Fails on other dimensions, false relations and private or dual profiles.
+pub fn Committed.prove_direct<
+    B: Hashing<D> + Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    move c: Committed<B, D>, context: D, weights: [field.Ef], value: field.Ef,
+) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator } fails { Error } {
+    c.prove_direct_prefix<B, D, C>(context, weights, field.Ef.ONE, value, .None)?
+}
+
+/// Encode only a prefix of the terminal polynomial, which the verifier fixes, but absorb the full coefficient vector with
+/// the omitted zeros. `first` is the value of slot zero, which the verifier knows. Fails on nonzero omitted coefficients,
+/// bad lengths and invalid direct claims.
+pub fn Committed.prove_direct_prefix<
+    B: Hashing<D> + Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    move c: Committed<B, D>, context: D, weights: [field.Ef], first: field.Ef, value: field.Ef, prefix: Option<u64>,
+) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator } fails { Error } {
+    if weights.len() != c.witness.table.view().len() {
+        c.release()
+        fail .Claim
+    }
+    let point = Vec.filled(c.params.log_degree.to_u64(), field.Ef.ZERO)
+    let claims = [Claim { point, value: first, setup: field.Ef.ZERO }]
+    let request = Request { functional: .Dense(weights), direct: Direct { witness: value, setup: field.Ef.ZERO, prefix } }
+    c.open<B, D, C>(context, claims, .None, .Some(request))?.0
+}
+
+/// Values of a direct dual opening: of slot zero and of the functional, on the witness and the setup.
+@derive(Copy)
+pub struct DualValues {
+    pub first_witness: field.Ef
+    pub first_setup: field.Ef
+    pub value_witness: field.Ef
+    pub value_setup: field.Ef
+}
+
+/// Open a linear functional that the context determines on both committed base tables (`batch_size == 2`, `NonZk`) in one
+/// proof. It is a sum of products over the row and column bits, with at least as many row bits as the first round folds.
+/// The prover never expands it. Also returns the final state of the transcript for the next prover. Fails on private or
+/// single parameters, other lengths and false claims.
+pub fn Committed.prove_direct_dual<
+    B: Hashing<D> + Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    move c: Committed<B, D>, context: D, terms: [Tensor], v: DualValues,
+) -> (Vec<u8>, D) needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator } fails { Error } {
+    let (size, fits) = (1u64 << c.params.log_degree, c.params.batch_size == 2 && terms.len() > 0)
+    for t in terms {
+        let rows = t.rows.len()
+        if rows.popcount() != 1 || rows < 1u64 << c.params.k(0) || rows != terms[0].rows.len() || t.cols.len() > size / rows {
+            fits = false
+        }
+    }
+    if !fits {
+        c.release()
+        fail .Claim
+    }
+    let point = Vec.filled(c.params.log_degree.to_u64(), field.Ef.ZERO)
+    let claims = [Claim { point, value: v.first_witness, setup: v.first_setup }]
+    let direct = Direct { witness: v.value_witness, setup: v.value_setup, prefix: .None }
+    c.open<B, D, C>(context, claims, .None, .Some(Request { functional: .Tensors(terms), direct }))?
+}
+
+/// The inner product of a linear claim with the setup.
+fn setup_inner(p: WhirParams, setup: [field.Fp], l: LinearClaim) -> field.Ef fails { Error } {
+    let (stride, size, sum) = (if p.zk() { 2u64 } else { 1 }, 1u64 << p.log_degree, field.Ef.ZERO)
+    if l.offset > size || l.weights.len() > size - l.offset { fail .Claim }
+    for j in 0..l.weights.len() { sum = sum.add(l.weights[j].scale(setup[stride * (l.offset + j)])) }
+    sum
+}

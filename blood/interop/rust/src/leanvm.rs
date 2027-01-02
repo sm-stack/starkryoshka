@@ -495,7 +495,7 @@ fn source(input: Option<Input>) -> u64 {
 }
 
 /// Every cell of a witness, in order.
-fn witness_lines(name: &str, w: &Witness) {
+pub fn witness_lines(name: &str, w: &Witness) {
     let part = |part: &str, fill: &dyn Fn(&mut Text)| {
         listed(&format!("leanvm.witness.{name}.{part}"), |t| fill(t))
     };

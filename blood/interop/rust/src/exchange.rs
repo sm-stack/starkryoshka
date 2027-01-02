@@ -2,7 +2,7 @@
 //! `interop/exchange.blood` has the same two halves. A record is a line `kind field field ...` with
 //! every field in hexadecimal and `-` for an empty one.
 use crate::{
-    client_proofs, leanvm,
+    client_proofs, cores, leanvm,
     vectors::{Rng, encode, hex},
 };
 use rayon::prelude::*;
@@ -243,7 +243,9 @@ fn holds(kind: &str, fields: &[Vec<u8>]) -> bool {
         ("grind.stage_a", &[bits, base, nonce, state]) => lanes(base)
             .zip(lanes(state))
             .and_then(|(b, s)| works::<Poseidon2>(bits, b, nonce, s)),
-        _ => leanvm::holds(kind, fields).or_else(|| client_proofs::holds(kind, fields)),
+        _ => leanvm::holds(kind, fields)
+            .or_else(|| cores::holds(kind, fields))
+            .or_else(|| client_proofs::holds(kind, fields)),
     }
     .unwrap_or(false)
 }

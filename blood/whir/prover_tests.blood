@@ -1,0 +1,288 @@
+namespace whir
+
+fn cubic_of(a: u64, b: u64, c: u64) -> field.Ef { field.Ef.new(field.Fp.from_u64(a), field.Fp.from_u64(b), field.Fp.from_u64(c)) }
+
+fn support_of(values: [field.Ef]) -> Vec<u64> {
+    let s = Support { basis: [] }
+    for v in values { s.add(v) }
+    s.coordinates()
+}
+
+test "base span of weights" {
+    let (zero, full) = (Vec.filled(3, field.Ef.ZERO), [cubic_of(1, 1, 0), cubic_of(2, 2, 0), cubic_of(0, 1, 0), cubic_of(3, 5, 7)])
+    assert support_of(zero).len() == 0
+    assert support_of([cubic_of(0, 2, 5), cubic_of(0, 4, 10)]) == [1]
+    assert support_of(full) == [0, 1, 2]
+}
+
+/// Independent over the extension, but one base mask cannot hide three coordinates.
+test "extension response needs three base masks" {
+    provide { std.tasks.PoolTasks } {
+        let check = Rank { columns: [Column { index: 0, even: field.Ef.ONE, odd: field.Ef.ONE }], paired: false, remaining: 0, rows: [] }
+        check.push([cubic_of(1, 2, 1)], [0, 1, 2])
+        assert (try check.verify()) == .Err(.MaskRank)
+    }
+}
+
+test "dependent rows abort" {
+    provide { std.tasks.PoolTasks } {
+        let columns = Vec.filled(2, Column { index: 0, even: field.Ef.ONE, odd: field.Ef.ONE })
+        let good = Rank { columns: columns.clone(), paired: false, remaining: 0, rows: [] }
+        good.push([cubic_of(1, 0, 0), cubic_of(2, 0, 0)], [0])
+        good.push([cubic_of(2, 0, 0), cubic_of(5, 0, 0)], [0])
+        good.verify()?
+        let check = Rank { columns, paired: false, remaining: 0, rows: [] }
+        check.push([cubic_of(1, 0, 0), cubic_of(2, 0, 0)], [0])
+        check.push([cubic_of(2, 0, 0), cubic_of(4, 0, 0)], [0])
+        assert (try check.verify()) == .Err(.MaskRank)
+    }
+}
+
+@overflow(wrap)
+fn scrambled(n: u64, factor: u64) -> Vec<field.Fp> {
+    let out: Vec<field.Fp> = []
+    for i in 0..n { out.push(field.Fp.from_u64(i * factor)) }
+    out
+}
+
+test "base horner matches scalar across blocks" {
+    for width in [1u64, 2, 4, 16, 2048, 4096] {
+        let table = scrambled(16 * width, 0x9e37_79b9_7f4a_7c15)
+        for i in 0..table.len() {
+            if i % 7 == 0 { table[i] = field.Fp.ZERO }
+            if i % 7 == 1 { table[i] = field.Fp.ONE }
+            if i % 7 == 2 { table[i] = field.Fp.MINUS_ONE }
+        }
+        for power in [field.Fp.ZERO, field.Fp.ONE, field.Fp.MINUS_ONE, field.Fp.COSET_SHIFT] {
+            let actual = Vec.filled(width, field.Fp.ZERO)
+            let expected = actual.clone()
+            reduce(table, mut actual, power)
+            for back in 1..=16u64 {
+                for j in 0..width { expected[j] = expected[j].mul(power).add(table[(16 - back) * width + j]) }
+            }
+            assert actual == expected
+        }
+    }
+}
+
+/// The complete tree, from one transform of the whole domain.
+fn dense_tree<B: Hashing<D>, T: Scalar + field.Element + std.Copy + std.Storable, D: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    p: WhirParams, i: u64, table: [T],
+) -> Commitment<B, D> needs { std.tasks.Tasks } fails { Error } {
+    let values = table.to_vec()
+    for _ in table.len()..1u64 << p.domain(i) { values.push(field.Element.zero<T>()) }
+    field.coset_ntt_in_place(mut values, field.Fp.COSET_SHIFT) catch { _ => fail .Params }
+    let (n, width, leaves): (u64, u64, Vec<D>) = (1u64 << p.height(i), 1u64 << p.k(i), [])
+    for j in 0..n {
+        let row: Vec<field.Fp> = []
+        for l in 0..width {
+            for k in 0..field.Element.degree<T>() { row.push(values[j + l * n].coefficient(k)) }
+        }
+        leaves.push(Hashing.leaf<B>(tree_id(i), j, row))
+    }
+    Commitment.build<B, D>(tree_id(i), move leaves, false)?
+}
+
+/// A row by direct evaluation of the polynomial on the points of the leaf.
+fn slow_row(table: [field.Fp], p: WhirParams, i: u64, index: u64) -> Vec<field.Fp> fails { Error } {
+    let (x, step, out): (field.Fp, field.Fp, Vec<field.Fp>) = (base_point(p, i, index)?, root_of_unity(p.k(i))?, [])
+    for _ in 0..1u64 << p.k(i) {
+        let v = field.Fp.ZERO
+        for back in 1..=table.len() { v = v.mul(x).add(table[table.len() - back]) }
+        out.push(v)
+        x = x.mul(step)
+    }
+    out
+}
+
+/// Storage of a tree: dense, full or pruned.
+@derive(Copy)
+enum Kind { Dense, Full, Pruned }
+
+fn streamed(kind: Kind, p: WhirParams, table: [field.Fp], claims: [Claim]) -> (transcript.Digest, Vec<u8>, Vec<u8>) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator,
+} fails { Error } {
+    let tree: Commitment<Binary<transcript.Keccak256>, transcript.Digest> = match kind {
+        .Dense => dense_tree(p, 0, table)?
+        .Full => Commitment.new(p, 0, 0, table, false)?
+        .Pruned => Commitment.new(p, 0, 0, table, true)?
+    }
+    let (root, opened): (transcript.Digest, Vec<u8>) = (tree.root, [])
+    let done = try tree.open(table, p, 0, [0, 1, 2, 3, 4, 6, 30, 31, 1023], 0, mut opened)
+    let c = Committed { params: p, witness: Oracle { table: .Borrowed(table), tree: move tree }, setup: .None }
+    let proof = c.prove<Binary<transcript.Keccak256>, transcript.Digest, transcript.Transcript<transcript.Keccak256>>(digest_of(9), claims)?
+    done?
+    (root, move opened, move proof)
+}
+
+test "streaming matches a dense transform" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        let p = WhirParams {
+            log_degree: 12, log_inv_rate: 2, folding_factors: Rounds.of([4, 5]), domain_shrink: Rounds.of([1, 1]),
+            num_queries: Rounds.of([18, 15]), grinding_bits_queries: Rounds.of([4, 3]), num_ood_samples: Rounds.of([1]),
+            batch_size: 1, constraint_degree: 3, hash_size_bits: 256, wrap_mode: .NonZk, frontier_depth: 0, min_zk_blinding_dof: 0,
+        }
+        let (table, point) = (test_table(4096, 0, 1, 1), Vec.filled(12, field.Ef.from_u64(7)))
+        let claims = [Claim { point, value: evaluate(table, point)?, setup: field.Ef.ZERO }]
+        let reference = streamed(.Dense, p, table, claims)?
+        assert streamed(.Full, p, table, claims)? == reference
+        assert streamed(.Pruned, p, table, claims)? == reference
+        let ids = [0u64, 5, 27, 31, 37, 100, 1023]
+        let rows = rows_at(table, p, 0, ids)?
+        for j in 0..ids.len() { assert rows[16 * j..16 * (j + 1)] == slow_row(table, p, 0, ids[j])? }
+    }
+}
+
+test "grouped residues preserve row order and roots" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Accelerator.Cpu } {
+        let (p, table, ids) = (WhirParams { log_degree: 18, ..DUAL_N22 }, scrambled(1 << 18, 0x93f2_857a_6bb1_3005), Vec.with_capacity<u64>(132))
+        for back in 1..=128u64 { ids.push((128 - back) * 509 % 65536) }
+        for j in [0u64, 1, 0, 65535] { ids.push(j) }
+        let rows = rows_at(table, p, 0, ids)?
+        for j in 0..ids.len() {
+            // Four rows at a time take the other path.
+            assert rows[16 * j..16 * (j + 1)] == rows_at(table, p, 0, [ids[j]])?
+        }
+        let expected = dense_tree<StageA, field.Fp, transcript.poseidon2.Digest>(p, 0, table)?
+        let root = expected.root
+        expected.release()
+        for pruned in [false, true] {
+            let tree = Commitment.new<StageA, field.Fp, transcript.poseidon2.Digest>(p, 0, 0, table, pruned)?
+            let same = tree.root == root
+            tree.release()
+            assert same
+        }
+    }
+}
+
+const SMALL: WhirParams = WhirParams {
+    log_degree: 12, log_inv_rate: 4, folding_factors: Rounds.of([4, 4]), domain_shrink: Rounds.of([2, 1]),
+    num_queries: Rounds.of([6, 4]), grinding_bits_queries: Rounds.of([4, 4]), num_ood_samples: Rounds.of([1]), ..DUAL_N26,
+}
+
+/// More work changes no commitment, so a registration serves every amount of it. Each other field of the schedule needs a
+/// registration of its own.
+test "one registration serves every amount of work" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Accelerator.Cpu } {
+        let table = test_table(4096, 0, 1, 0)
+        let shared = SharedSetup.new(SMALL, table.clone(), false)?
+        defer shared.release()
+        for bits in [[4u8, 4], [7, 5], [0, 9]] {
+            let other = WhirParams { grinding_bits_queries: Rounds.of(bits), ..SMALL }
+            let fresh = SharedSetup.new(other, table.clone(), false)?
+            defer fresh.release()
+            let (a, b) = (shared.staged_for(other)?, fresh.staged())
+            let (same, params) = (a.root() == b.root(), a.params)
+            a.release()
+            b.release()
+            assert same && params == other && shared.params() == SMALL
+        }
+        // Each of these is a schedule too, and differs in one other field.
+        for other in [
+            WhirParams { log_degree: 14, ..SMALL },
+            WhirParams { log_inv_rate: 6, ..SMALL },
+            WhirParams { folding_factors: Rounds.of([4, 2]), ..SMALL },
+            WhirParams { domain_shrink: Rounds.of([2, 2]), ..SMALL },
+            WhirParams { num_queries: Rounds.of([7, 4]), ..SMALL },
+            WhirParams { batch_size: 1, ..SMALL },
+        ] {
+            other.validate_suite(true)?
+            assert refused(shared, other)
+        }
+        // More work, but no schedule.
+        for bits in [Rounds.of([4]), Rounds.of([4, 64])] {
+            let other = WhirParams { grinding_bits_queries: bits, ..SMALL }
+            assert (try other.validate_suite(true)).is_err() && refused(shared, other)
+        }
+    }
+}
+
+fn refused(shared: SharedSetup, p: WhirParams) -> bool needs { std.sys.Fs, Accelerator } {
+    match try shared.staged_for(p) {
+        .Ok(s) => {
+            s.release()
+            false
+        }
+        .Err(e) => e == Error.Params
+    }
+}
+
+fn check_dual(p: WhirParams, d: Dual<transcript.poseidon2.Digest>, point: [field.Ef], proof: [u8]) -> Result<transcript.poseidon2.Digest, Error> {
+    try verify_direct_dual<StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(p, d, proof, { coins, poly =>
+        let inner = field.Ef.ONE
+        for j in 0..point.len() {
+            let (r, c) = (point[j], coins[j])
+            inner = inner.mul(field.Ef.ONE.sub(r).mul(field.Ef.ONE.sub(c)).add(r.mul(c)))
+        }
+        Result.Ok(inner.mul(poly[0]))
+    })
+}
+
+/// The ways to attach a witness.
+@derive(Copy)
+enum Attach { Plain, Spilled, Shared }
+
+/// A dual opening of `aux` next to the setup `test_table(3, 7)` at a tensor point.
+fn dual_opening(how: Attach, p: WhirParams, aux: [field.Fp]) -> (Dual<transcript.poseidon2.Digest>, Vec<field.Ef>, Vec<u8>, transcript.poseidon2.Digest) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, Accelerator,
+} fails { Error } {
+    let (main, point): (Vec<field.Fp>, Vec<field.Ef>) = (test_table(aux.len(), 0, 3, 7), [])
+    for i in 0..p.log_degree.to_u64() { point.push(cubic_of(i + 2, i + 17, i + 31)) }
+    let (rows, cols) = (eq_table(point[..7]), eq_table(point[7..]))
+    let v = DualValues {
+        first_witness: field.Ef.from_base(aux[0]), first_setup: field.Ef.from_base(main[0]),
+        value_witness: evaluate(aux, point)?, value_setup: evaluate(main, point)?,
+    }
+    let lanes: [field.Fp; 4] = [field.Fp.ONE, field.Fp.TWO, field.Fp.from_u64(3), field.Fp.from_u64(4)]
+    let (context, terms) = (transcript.poseidon2.Digest { lanes }, [Tensor { rows, cols }])
+    let shared = SharedSetup.new(p, main.clone(), how is .Shared)?
+    defer shared.release()
+    let committed = match how {
+        .Plain => Committed.commit_setup<StageA, transcript.poseidon2.Digest>(p, main)?.attach_witness(aux)?
+        .Spilled => Committed.commit_setup<StageA, transcript.poseidon2.Digest>(p, main)?.attach_spilled(aux)?
+        .Shared => shared.staged_for(p)?.attach_stage_a(aux)?
+    }
+    let (witness_root, setup_root) = committed.roots()
+    let (proof, state) = committed.prove_direct_dual<StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(context, terms, v)?
+    let d = Dual {
+        context, witness_root, setup_root, first_witness: v.first_witness, first_setup: v.first_setup,
+        value_witness: v.value_witness, value_setup: v.value_setup,
+    }
+    (d, move point, move proof, state)
+}
+
+test "stage a dual tree direct roundtrip and tamper" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, Accelerator.Cpu } {
+        // A zero witness is constant under the transform. One nonzero coefficient at the very end must disable the
+        // shortcut of repeated leaves.
+        let (main, zero) = (test_table(4096, 0, 3, 7), Vec.filled(4096, field.Fp.ZERO))
+        for last in [field.Fp.ZERO, field.Fp.ONE] {
+            zero[4095] = last
+            let pair = Committed.commit_setup<StageA, transcript.poseidon2.Digest>(SMALL, main)?.attach_stage_a(zero)?
+            let root = pair.roots().0
+            pair.release()
+            let reference = dense_tree<StageA, field.Fp, transcript.poseidon2.Digest>(SMALL, 0, zero)?
+            let expected = reference.root
+            reference.release()
+            assert root == expected
+        }
+
+        let aux = test_table(4096, 0, 5, 11)
+        let (d, point, proof, state) = dual_opening(.Plain, SMALL, aux)?
+        assert check_dual(SMALL, d, point, proof) == .Ok(state)
+        for how in [Attach.Spilled, Attach.Shared] {
+            let (_, _, other, end) = dual_opening(how, SMALL, aux)?
+            assert other == proof && end == state
+        }
+        let root = d.setup_root
+        root.lanes[0] = root.lanes[0].add(field.Fp.ONE)
+        for bad in [
+            Dual { setup_root: root, ..d },
+            Dual { value_setup: d.value_setup.add(field.Ef.ONE), ..d },
+            Dual { value_witness: d.value_witness.add(field.Ef.ONE), ..d },
+            Dual { first_setup: d.first_setup.add(field.Ef.ONE), ..d },
+        ] { assert check_dual(SMALL, bad, point, proof).is_err() }
+        proof[proof.len() - 1] ^= 1
+        assert check_dual(SMALL, d, point, proof).is_err()
+    }
+}

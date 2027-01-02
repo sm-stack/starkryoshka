@@ -159,44 +159,11 @@ test "fresh randomness" {
     }
 }
 
-/// The words of ChaCha12 from the start, one block at a time.
-@overflow(wrap)
-priv fn chacha_reference(seed: [u8; 32], count: u64) -> Vec<u64> {
-    let (out, block): (Vec<u64>, u64) = ([], 0)
-    while out.len() < count {
-        let start: [u32; 16] = [0; 16]
-        let constants: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
-        for i in 0..4u64 { start[i] = constants[i] }
-        for i in 0..8u64 { start[4 + i] = std.bytes.load_u32_le(seed, 4 * i) }
-        start[12] = (block & 0xffff_ffff).to_u32()
-        start[13] = (block >> 32).to_u32()
-        let s = start
-        for _ in 0..6u64 {
-            for q in [[0u64, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]] {
-                for turn in [[16u32, 12], [8, 7]] {
-                    s[q[0]] += s[q[1]]
-                    s[q[3]] = (s[q[3]] ^ s[q[0]]).rotate_left(turn[0])
-                    s[q[2]] += s[q[3]]
-                    s[q[1]] = (s[q[1]] ^ s[q[2]]).rotate_left(turn[1])
-                }
-            }
-        }
-        for i in 0..8u64 { out.push((s[2 * i] + start[2 * i]).to_u64() | ((s[2 * i + 1] + start[2 * i + 1]).to_u64() << 32)) }
-        block += 1
-    }
-    out.truncate(count)
+/// The words of ChaCha12 from the start.
+priv fn chacha_words(seed: [u8; 32], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(count, 0)
+    chacha.ChaCha12.new(seed).fill(0, mut out)
     out
-}
-
-test "every part of the stream is seekable" {
-    let (rng, all) = (ChaCha12.new([29; 32]), chacha_reference([29; 32], 700))
-    for at in [0u64, 1, 7, 8, 63, 64, 65, 200] {
-        for len in [0u64, 1, 7, 8, 9, 63, 64, 65, 130, 500] {
-            let out: Vec<u64> = Vec.filled(len, 0)
-            rng.fill(at, mut out)
-            assert out[..] == all[at..at + len]
-        }
-    }
 }
 
 test "the parallel layout matches the sequential stream" {
@@ -204,10 +171,10 @@ test "the parallel layout matches the sequential stream" {
         for size in [[0u64, 1 << 14], [3, 1 << 15]] {
             let (skip, len, data): (u64, u64, Vec<u64>) = (size[0], size[1], [])
             for i in 0..len { data.push(i) }
-            let (stream, half) = (chacha_reference([29; 32], skip + 4 * len), len / 32)
+            let (stream, half) = (chacha_words([29; 32], skip + 4 * len), len / 32)
             let expected = stream[skip..].to_vec()
             for i in 0..len { expected[(4 * (i / half) + 1) * half + i % half] = data[i] }
-            assert masked(data, ChaCha12.new([29; 32]), skip) == expected
+            assert masked(data, chacha.ChaCha12.new([29; 32]), skip) == expected
         }
     }
 }
@@ -222,9 +189,9 @@ test "the prepared table matches the sequential stream" {
             let (count, width, inputs): (u64, u64, Vec<[u64; 25]>) = (shape[0], shape[1], [])
             for i in 0..count { inputs.push([i + 1; 25]) }
             let .Some(batch) = KeccakBatch.trace(move inputs) else { fail Missing.Value }
-            let t = randomize(move batch, ChaCha12.new([31; 32]), width, [])
+            let t = randomize(move batch, chacha.ChaCha12.new([31; 32]), width, [])
             let (len, stride) = (t.packed.len(), lane_stride(count))
-            let stream = chacha_reference([31; 32], len + 3 * t.masks.len())
+            let stream = chacha_words([31; 32], len + 3 * t.masks.len())
             let packed = stream[..len].to_vec()
             for j in 0..count { for l in 0..if stride >= 256 { 30 } else { width } { packed[l * stride + j] = t.batch.table[j][l] } }
             assert t.packed == packed
@@ -237,7 +204,7 @@ test "every part but the data is random" {
     provide { std.tasks.PoolTasks } {
         for m in 14..=17u64 {
             let (half, ones) = (1u64 << (m - 5), Vec.filled(1u64 << m, 1u64))
-            let (a, b) = (masked(ones, ChaCha12.new([1; 32]), 0), masked(ones, ChaCha12.new([2; 32]), 0))
+            let (a, b) = (masked(ones, chacha.ChaCha12.new([1; 32]), 0), masked(ones, chacha.ChaCha12.new([2; 32]), 0))
             for lane in 0..64u64 {
                 let k = lane * 2 * half
                 assert a[k..k + half] != b[k..k + half]

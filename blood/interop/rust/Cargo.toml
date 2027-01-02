@@ -10,7 +10,8 @@ publish = false
 [features]
 default = ["witness"]
 # The recorder and the counters slow the verifier of leanVM, so a fair baseline for it is a build with
-# `--no-default-features`. It has only `bench`.
+# `--no-default-features`. It has only the benchmarks. The `prover` features of the client crates turn the recorder on in
+# that build as well.
 witness = ["starkryoshka-leanvm-verifier/witness", "starkryoshka-leanvm-verifier/count"]
 
 [dependencies]
@@ -23,6 +24,9 @@ starkryoshka-leanpcs = { path = "../../../core/leanpcs", features = ["shake", "p
 starkryoshka-gkr-keccak = { path = "../../../core/gkr-keccak", features = ["prover"] }
 starkryoshka-sdk = { path = "../../../sdk/starkryoshka-sdk" }
 starkryoshka-merkle = { path = "../../../core/merkle", features = ["prover"] }
+starkryoshka-whir = { path = "../../../core/whir", features = ["prover"] }
+starkryoshka-beep = { path = "../../../core/beep", features = ["prover"] }
+starkryoshka-membership = { path = "../../../adapters/membership", features = ["shake", "prover"] }
 rayon = "1.12"
 # The crates draw their masks from it. `check.sh` swaps its backend for fixed bytes.
 getrandom = "0.3"

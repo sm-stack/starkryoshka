@@ -21,14 +21,17 @@ dependencies = [
  "getrandom",
  "rayon",
  "starkryoshka-adapter-common",
+ "starkryoshka-beep",
  "starkryoshka-field",
  "starkryoshka-gkr-keccak",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
+ "starkryoshka-membership",
  "starkryoshka-merkle",
  "starkryoshka-prover-isa",
  "starkryoshka-sdk",
  "starkryoshka-transcript",
+ "starkryoshka-whir",
  "tiny-keccak",
 ]
 
@@ -226,6 +229,17 @@ name = "starkryoshka-adapter-common"
 version = "0.1.0"
 
 [[package]]
+name = "starkryoshka-beep"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "starkryoshka-field",
+ "starkryoshka-merkle",
+ "starkryoshka-transcript",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "starkryoshka-field"
 version = "0.1.0"
 dependencies = [
@@ -266,6 +280,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-membership"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "rand_chacha",
+ "starkryoshka-leanpcs",
+ "starkryoshka-leanvm-verifier",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "starkryoshka-merkle"
 version = "0.1.0"
 dependencies = [
@@ -295,6 +320,17 @@ dependencies = [
  "starkryoshka-field",
  "starkryoshka-prover-isa",
  "tiny-keccak",
+]
+
+[[package]]
+name = "starkryoshka-whir"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "rayon",
+ "starkryoshka-field",
+ "starkryoshka-merkle",
+ "starkryoshka-transcript",
 ]
 
 [[package]]

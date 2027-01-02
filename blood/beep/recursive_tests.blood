@@ -1,0 +1,90 @@
+namespace beep.recursive
+
+/// The functional of dense weights at all coins.
+fn projected(w: [field.Ef], coins: [field.Ef]) -> field.Ef {
+    let (eq, acc) = (beep.eq_table(coins), field.Ef.ZERO)
+    for t in 0..w.len() { acc = acc.add(w[t].mul(eq[t])) }
+    acc
+}
+
+/// The weighted sum of the first leaves on the tape, folded with the row weights of their round.
+fn sum_of(r: Reduction, round: u64, tape: [u8]) -> field.Ef {
+    let sorted = r.indices[round].clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    let (acc, g) = (field.Ef.ZERO, r.gamma[round].pow(5))
+    for index in r.indices[round] {
+        let .Ok(i) = try sorted.binary_search(index) else { return field.Ef.ZERO }
+        let folded = if round == 0 {
+            try beep.fold_base(tape, 1024 * i, beep.eq_table(r.coins[..K]))
+        } else {
+            try beep.fold_ext(tape, 768 * i, beep.eq_table(r.coins[K..K + beep.FOLD]))
+        }
+        let .Ok(v) = folded else { return field.Ef.ZERO }
+        acc = acc.add(g.mul(v))
+        g = g.mul(r.gamma[round])
+    }
+    acc
+}
+
+@timeout(ms: 600000)
+test "the recursive profile opens a machine claim" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        let rng = beep.Rng { state: 41 }
+        let (table, w, machine) = (rng.bases(1u64 << N), rng.exts(1u64 << N), rng.exts(MACHINE))
+        let claim = beep.inner(table, w)
+        machine[22] = machine[22].add(claim.sub(beep.horner(machine[22..106], machine[106])))
+        let (statement, capacity) = ([7u8; 65], transcript.poseidon2.Digest { lanes: [field.Fp.ONE; 4] })
+        let c = Commitment.new(statement, move table)?
+        let seed = c.seed()
+        let (raw, tape) = c.open(machine, capacity, w.clone(), claim)?
+        assert raw.len() == PUBLIC
+        let r = reduce(statement, raw, { _, coins => projected(w, coins) })?
+        assert r.seed == seed && r.machine == machine
+        assert r.sums[0] == sum_of(r, 0, tape)
+        // The final coefficients follow the leaves and paths of round 0. Their digest and last value are obligations.
+        let (at, sorted) = (0u64, r.indices[0].clone())
+        sorted.sort_unstable()
+        sorted.dedup()
+        at = 1024 * sorted.len() + 32 * siblings(sorted)
+        let rest = beep.Reader { bytes: tape, at }
+        let f = rest.exts(LAST)?
+        let sponge = transcript.poseidon2.StageA.new(capacity)
+        transcript.Coins.absorb_fields(mut sponge, b"", 0, f)?
+        assert sponge.capacity() == r.closing && projected(f, r.coins[K + beep.FOLD..]) == r.v
+        assert r.sums[1] == sum_of(r, 1, tape[at + 24 * LAST..])
+
+        let (i, step) = (0u64, 1u64)
+        while i < raw.len() {
+            raw[i] ^= 1
+            assert (try reduce(statement, raw, { _, coins => projected(w, coins) })) is .Err(_)
+            raw[i] ^= 1
+            i += step
+            step = 2 * step + 1
+        }
+        // The last value is not in the transcript, and only the terminal equation binds it and the functional.
+        raw[PUBLIC - 1] ^= 1
+        assert (try reduce(statement, raw, { _, coins => projected(w, coins) })) is .Err(.Rejected)
+        raw[PUBLIC - 1] ^= 1
+        assert (try reduce(statement, raw, { _, coins => projected(w, coins).add(field.Ef.ONE) })) is .Err(.Rejected)
+        let long = raw.clone()
+        long.push(0)
+        assert (try reduce(statement, long, { _, coins => projected(w, coins) })) is .Err(.Rejected)
+        assert (try reduce(statement, raw[..PUBLIC - 1], { _, coins => projected(w, coins) })) is .Err(_)
+    }
+}
+
+/// Siblings of sorted leaves in the eleven-level quaternary tree.
+fn siblings(sorted: [u64]) -> u64 {
+    let (level, total) = (sorted.to_vec(), 0u64)
+    for _ in 0..11u64 {
+        let parents: Vec<u64> = []
+        for i in level { parents.push(i / 4) }
+        parents.dedup()
+        total += 4 * parents.len() - level.len()
+        level = move parents
+    }
+    total
+}

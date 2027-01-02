@@ -2,13 +2,22 @@
 //! them the length of every search for a grinding nonce. With `--cfg getrandom_backend="custom"` in `RUSTFLAGS`, every
 //! draw gives the same bytes instead, which are also those of the layer `Seeded` in `interop/client.blood`. Then both
 //! languages write the same proofs and do the same work. Inputs here are synthetic.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static SEED: AtomicU64 = AtomicU64::new(0);
+static STREAM: AtomicBool = AtomicBool::new(false);
 
 /// Choose the bytes of the next draws. No effect with the backend of the operating system.
 pub fn set(seed: u64) {
     SEED.store(seed, Ordering::Relaxed);
+    STREAM.store(false, Ordering::Relaxed);
+}
+
+/// As [`set`], but each draw continues where the last one stopped. For masks that one thread draws one by one.
+#[cfg(feature = "witness")]
+pub fn stream(seed: u64) {
+    SEED.store(seed, Ordering::Relaxed);
+    STREAM.store(true, Ordering::Relaxed);
 }
 
 #[cfg(getrandom_backend = "custom")]
@@ -21,6 +30,9 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     for i in 0..len {
         // SAFETY: the caller passes `len` writable bytes.
         unsafe { dest.add(i).write(split_mix(&mut state) as u8) };
+    }
+    if STREAM.load(Ordering::Relaxed) {
+        SEED.store(state, Ordering::Relaxed);
     }
     Ok(())
 }

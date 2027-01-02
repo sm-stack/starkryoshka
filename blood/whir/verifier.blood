@@ -1,0 +1,449 @@
+/// Bounded verification of compact proofs.
+namespace whir
+
+/// A cursor over the wire.
+struct Reader { bytes: [u8], at: u64 }
+
+fn Reader.new(bytes: [u8]) -> Reader from { bytes } { Reader { bytes, at: 0 } }
+
+/// Skip `n` bytes and return where they start.
+fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Error } {
+    if r.bytes.len() - r.at < n { fail .Encoding }
+    r.at += n
+    r.at - n
+}
+
+fn Reader.base(mut r: Reader) -> field.Fp fails { Error } {
+    let at = r.take(field.BASE_BYTES)?
+    canonical(r.bytes, at)?
+}
+
+fn Reader.element(mut r: Reader) -> field.Ef fails { Error } {
+    let at = r.take(field.EXT_BYTES)?
+    cubic(r.bytes, at)?
+}
+
+fn Reader.integer(mut r: Reader) -> u64 fails { Error } {
+    let at = r.take(8)?
+    std.bytes.load_u64_be(r.bytes, at)
+}
+
+fn Reader.root<B: Backend<D, C>, D, C>(mut r: Reader) -> D fails { Error } {
+    let at = r.take(32)?
+    let .Some(d) = Backend.decode<B>(word(r.bytes, at)) else { fail .Encoding }
+    d
+}
+
+@inline(always)
+fn canonical(bytes: [u8], at: u64) -> field.Fp fails { Error } {
+    let x = std.bytes.load_u64_be(bytes, at)
+    if x >= field.MODULUS { fail .Encoding }
+    field.Fp.from_u64(x)
+}
+
+@inline(always)
+fn cubic(bytes: [u8], at: u64) -> field.Ef fails { Error } {
+    let (a, b, c) = (canonical(bytes, at)?, canonical(bytes, at + 8)?, canonical(bytes, at + 16)?)
+    field.Ef.new(a, b, c)
+}
+
+/// Replay one round of the sumcheck per coin.
+fn Reader.folds<D, C: transcript.Coins<D> + std.Storable>(mut r: Reader, mut st: Start<C>, begin: u64, mut coins: [field.Ef], zk: bool) fails { Error } {
+    for j in 0..coins.len() {
+        let (a, b) = (r.element()?, r.element()?)
+        coins[j] = sumcheck<D, C>(mut st.t, (begin + j).to_u32(), [a, b], mut st.claim, zk)?
+    }
+}
+
+/// Authenticate the rows at `indices` and return where they start.
+fn Reader.opening<B: Backend<D, C>, D: std.Copy, C>(
+    mut r: Reader, tree: Tree<D>, indices: [u64], frontier: Option<[D]>,
+) -> u64 fails { Error } {
+    let rows = r.take(indices.len() * tree.row_bytes())?
+    let end = r.at
+    let path = r.take(32 * Backend.siblings<B>(indices, tree.height, tree.stop))?
+    Backend.authenticate<B>(tree, indices, r.bytes[rows..end], r.bytes[path..r.at], frontier)?
+    rows
+}
+
+/// Domain points of a round and the folds of its rows. Both roots come from their ancestors of order `2^32`. All draws
+/// share one table of four-bit windows. The complement gives the inverse since `omega^(2^height)` is the root of order
+/// `width`.
+struct Coset {
+    windows: [[field.Fp; 16]; 8]
+    complement: field.Fp
+    twiddles: [field.Fp; 16]
+    normalize: field.Fp
+    height: u32
+}
+
+fn Coset.new(p: WhirParams, i: u64) -> Coset fails { Error } {
+    let omega = root_of_unity(p.domain(i))?
+    let inverse = field.Fp.inv_two_adic_root_of_unity(p.k(i)) catch { _ => fail .Params }
+    let .Some(unshift) = field.Fp.COSET_SHIFT.inv() else { fail .Params }
+    let c = Coset {
+        windows: [[field.Fp.ONE; 16]; 8], twiddles: [field.Fp.ONE; 16], height: p.height(i),
+        complement: omega.mul(inverse).mul(unshift), normalize: field.Fp.HALF.pow(p.k(i).to_u64()),
+    }
+    for j in 1..1u64 << (p.k(i) - 1) { c.twiddles[j] = c.twiddles[j - 1].mul(inverse) }
+    for t in 0..c.used() {
+        for j in 1..16u64 { c.windows[t][j] = c.windows[t][j - 1].mul(omega) }
+        omega = c.windows[t][15].mul(omega)
+    }
+    c
+}
+
+/// Windows that cover an index.
+fn Coset.used(c: Coset) -> u64 { (c.height.to_u64() + 3) / 4 }
+
+/// The domain point of a row and its inverse.
+fn Coset.pair(c: Coset, draw: u64) -> (field.Fp, field.Fp) {
+    let (x, inverse) = (field.Fp.COSET_SHIFT, c.complement)
+    let other = draw ^ ((1u64 << c.height) - 1)
+    for i in 0..c.used() {
+        x = x.mul(c.windows[i][(draw >> (4 * i)) & 15])
+        inverse = inverse.mul(c.windows[i][(other >> (4 * i)) & 15])
+    }
+    (x, inverse)
+}
+
+/// Fold the row at byte `at`, of base elements or not, plus `alpha` times a row of the setup.
+fn Coset.read_fold(
+    c: Coset, bytes: [u8], at: u64, base: bool, setup: Option<u64>, alpha: field.Ef, inverse: field.Fp, coins: [field.Ef],
+) -> field.Ef fails { Error } {
+    let (width, buf) = (1u64 << coins.len(), [field.Ef.ZERO; 32])
+    for i in 0..width {
+        buf[i] = if base { field.Ef.from_base(canonical(bytes, at + 8 * i)?) } else { cubic(bytes, at + 24 * i)? }
+    }
+    if setup is .Some(start) {
+        for i in 0..width { buf[i] = buf[i].add(alpha.scale(canonical(bytes, start + 8 * i)?)) }
+    }
+    // Pair f(z), f(-z). The next table evaluates (1-r) even + r odd at z^2. All queries share the inverse twiddles.
+    let (half, point) = (width / 2, inverse)
+    for i in 0..coins.len() {
+        let (left, right) = (field.Ef.ONE.sub(coins[i]), coins[i].scale(point))
+        for j in 0..half {
+            let (a, b) = (buf[j], buf[j + half])
+            let odd = if j == 0 { right } else { right.scale(c.twiddles[j << i]) }
+            buf[j] = left.mul(a.add(b)).add(odd.mul(a.sub(b)))
+        }
+        point = point.square()
+        half /= 2
+    }
+    buf[0].scale(c.normalize)
+}
+
+/// The equality weight of a univariate evaluation, from the variable where it entered.
+@derive(Copy)
+struct Term { point: field.Ef, weight: field.Ef, start: u64 }
+
+fn Term.evaluate(t: Term, r: [field.Ef], poly: [field.Ef]) -> field.Ef {
+    let (x, w) = (t.point, t.weight)
+    for v in r[t.start..] {
+        w = w.mul(interpolate(field.Ef.ONE, x, v))
+        x = x.square()
+    }
+    w.mul(if poly.len() == 1 { poly[0] } else { horner(poly, x) })
+}
+
+/// At most eight high bits remain. Boolean column coordinates select a single subcube, including all the fixed padding
+/// addresses.
+fn multilinear(values: [field.Ef], point: [field.Ef]) -> field.Ef {
+    if point.len() == 0 { return values[0] }
+    let (last, low, half) = (point[point.len() - 1], point[..point.len() - 1], values.len() / 2)
+    if last == field.Ef.ZERO { return multilinear(values[..half], low) }
+    if last == field.Ef.ONE { return multilinear(values[half..], low) }
+    interpolate(multilinear(values[..half], low), multilinear(values[half..], low), last)
+}
+
+/// The private lift of linear weights: entry `i` gets `1 - r - r g^i` for the first coin `r`.
+@derive(Copy)
+struct Lift { on: bool, even: field.Ef, odd: field.Ef }
+
+fn Lift.apply(mut l: Lift, w: field.Ef) -> field.Ef {
+    if !l.on { return w }
+    let v = w.mul(l.even.sub(l.odd))
+    l.odd = l.odd.scale(field.Fp.PRIMITIVE_ROOT)
+    v
+}
+
+/// Fold weights that start at slot `pos` of a block of `2^len(r)`.
+fn segment(w: [field.Ef], pos: u64, r: [field.Ef], mut lift: Lift) -> field.Ef {
+    if w.len() == 0 { return field.Ef.ZERO }
+    if r.len() == 0 { return lift.apply(w[0]) }
+    let low = r[..r.len() - 1]
+    let mid = 1u64 << low.len()
+    let split = std.num.min(mid.saturating_sub(pos), w.len())
+    let a = segment(w[..split], pos, low, mut lift)
+    let b = segment(w[split..], pos.saturating_sub(mid), low, mut lift)
+    interpolate(a, b, r[r.len() - 1])
+}
+
+/// Consecutive mini-circuit claims share prefixes. Reuse both equality products and evaluate Boolean suffixes without
+/// general interpolation.
+fn point_weight<D>(p: WhirParams, s: Statement<D>, beta: field.Ef, coins: [field.Ef]) -> field.Ef {
+    let (zk, low) = (p.zk(), coins[(if p.zk() { 1u64 } else { 0 })..])
+    let n = low.len()
+    let scaled: Vec<field.Ef> = []
+    if zk {
+        let factor = field.Ef.BASE_GENERATOR
+        for r in low {
+            scaled.push(r.mul(factor))
+            factor = factor.square()
+        }
+    }
+    let normal: Vec<field.Ef> = Vec.filled(n + 1, field.Ef.ONE)
+    let lifted = normal.clone()
+    let total = field.Ef.ZERO
+    for back in 1..=s.claims.len() {
+        let at = s.claims.len() - back
+        let (point, skip) = (s.claims[at].point, 0u64)
+        if back > 1 {
+            while skip < n && point[skip] == s.claims[at + 1].point[skip] { skip += 1 }
+        }
+        for j in skip..n {
+            normal[j + 1] = normal[j].mul(eq_factor(point[j], low[j], low[j]))
+            if zk { lifted[j + 1] = lifted[j].mul(eq_factor(point[j], low[j], scaled[j])) }
+        }
+        total = total.mul(beta).add(if zk { interpolate(normal[n], lifted[n].neg(), coins[0]) } else { normal[n] })
+    }
+    total
+}
+
+/// `(1 - z) (1 - r) + z right`.
+fn eq_factor(z: field.Ef, r: field.Ef, right: field.Ef) -> field.Ef {
+    if z == field.Ef.ZERO { return field.Ef.ONE.sub(r) }
+    if z == field.Ef.ONE { return right }
+    interpolate(field.Ef.ONE.sub(r), right, z)
+}
+
+/// The inner product of the statement's weights and the table that `poly` is after the folds.
+fn initial_inner<D>(p: WhirParams, s: Statement<D>, beta: field.Ef, coins: [field.Ef], poly: [field.Ef]) -> field.Ef {
+    let (zk, low, total) = (p.zk(), coins[(if p.zk() { 1u64 } else { 0 })..], field.Ef.ZERO)
+    if s.linear is .Some(l) {
+        // Fold each contiguous block of low bits once, sharing the prefix products across its entries and applying the
+        // private lift at the leaves.
+        let lift = Lift { on: zk, even: field.Ef.ZERO, odd: field.Ef.ZERO }
+        if zk {
+            lift.even = field.Ef.ONE.sub(coins[0])
+            lift.odd = field.Ef.BASE_GENERATOR.pow(l.offset).mul(coins[0])
+        }
+        let (block, done) = (1u64 << low.len(), 0u64)
+        while done < l.weights.len() {
+            let offset = l.offset + done
+            let pos = offset % block
+            let end = std.num.min(done + block - pos, l.weights.len())
+            total = total.add(poly[offset / block].mul(segment(l.weights[done..end], pos, low, mut lift)))
+            done = end
+        }
+    }
+    if poly.len() == 1 {
+        return total.mul(beta.pow(s.claims.len())).add(poly[0].mul(point_weight(p, s, beta, coins)))
+    }
+    // Factor the low-coordinate equality polynomial out of the final inner product. High coordinates evaluate the
+    // residual multilinear table directly. The private copy scales entry i by g^(i * 2^low).
+    let scaled: Vec<field.Ef> = []
+    if zk {
+        let (stride, power) = (field.Ef.BASE_GENERATOR.pow(1u64 << low.len()), field.Ef.ONE)
+        for v in poly {
+            scaled.push(v.mul(power))
+            power = power.mul(stride)
+        }
+    }
+    for back in 1..=s.claims.len() {
+        let point = s.claims[s.claims.len() - back].point
+        let high = point[low.len()..]
+        let normal = multilinear(poly, high)
+        let lifted = if zk { multilinear(scaled, high) } else { field.Ef.ZERO }
+        let factor = field.Ef.BASE_GENERATOR
+        for j in 0..low.len() {
+            let (z, even) = (point[j], field.Ef.ONE.sub(point[j]))
+            normal = normal.mul(interpolate(even, z, low[j]))
+            if zk {
+                lifted = lifted.mul(interpolate(even, factor.mul(z), low[j]))
+                factor = factor.square()
+            }
+        }
+        total = total.mul(beta).add(if zk { interpolate(normal, lifted.neg(), coins[0]) } else { normal })
+    }
+    total
+}
+
+/// Batch new evaluations into the claim by powers of `gamma`, and keep their weights.
+fn mix(mut terms: Vec<Term>, points: [field.Ef], answers: [field.Ef], start: u64, gamma: field.Ef) -> field.Ef {
+    let (power, sum) = (gamma, field.Ef.ZERO)
+    for i in 0..points.len() {
+        terms.push(Term { point: points[i], weight: power, start })
+        sum = sum.add(power.mul(answers[i]))
+        power = power.mul(gamma)
+    }
+    sum
+}
+
+/// Check the residual claim against the final table. `projection` is the value of a direct functional.
+fn terminal<D, C>(
+    p: WhirParams, s: Statement<D>, st: Start<C>, coins: [field.Ef], poly: [field.Ef], terms: [Term],
+    projection: Option<field.Ef>,
+) fails { Error } {
+    let check = initial_inner(p, s, st.beta, coins, poly)
+    if projection is .Some(v) { check = check.add(st.beta.mul(v)) }
+    for t in terms { check = check.add(t.evaluate(coins, poly)) }
+    if check != st.claim { fail .Relation }
+}
+
+/// Terminal inner product of an algebraic statement with a constant final table `v`, for recursive verifiers that
+/// receive the folding coins publicly.
+pub fn algebraic_inner(
+    p: WhirParams, claims: [Claim], linear: Option<LinearClaim>, beta: field.Ef, coins: [field.Ef], v: field.Ef,
+) -> field.Ef {
+    let zero = transcript.Digest.ZERO
+    initial_inner(p, Statement { context: zero, setup_root: zero, witness_root: zero, claims, linear }, beta, coins, [v])
+}
+
+/// The values of a direct functional on the two tables, and the length of the encoded prefix of the final table.
+@derive(Copy)
+struct Direct { witness: field.Ef, setup: field.Ef, prefix: Option<u64> }
+
+/// Decode and authenticate a compact proof. A supplied frontier is reconstructed against the trusted setup root before
+/// authenticating any shortened path. Rejects malformed statements, wire data, commitments or failed relations.
+pub fn verify<B: Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    p: WhirParams, s: Statement<D>, frontier: Option<[D]>, proof: [u8],
+) fails { Error } {
+    let _ = replay<B, D, C>(p, s, frontier, proof, .None, { _, _ => Result.Err(Error.Params) })?
+}
+
+/// Verify a context-derived linear opening with slot zero fixed to one. The callback evaluates the verifier's functional
+/// against the tensor product of low equality weights and the remaining coefficient table. Rejects invalid proofs,
+/// dimensions, projections or unsupported profiles.
+pub fn verify_direct<B: Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    p: WhirParams, context: D, root: D, value: field.Ef, proof: [u8],
+    project: ([field.Ef], [field.Ef]) -> Result<field.Ef, Error>,
+) fails { Error } {
+    verify_direct_prefix<B, D, C>(p, context, root, field.Ef.ONE, value, proof, .None, project)?
+}
+
+/// Verify a direct opening with a trusted terminal prefix length and a verifier-known value `first` of slot zero. The
+/// transcript and all polynomial identities use the zero-extended table. Rejects invalid prefix lengths and all ordinary
+/// failures of direct verification.
+pub fn verify_direct_prefix<B: Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    p: WhirParams, context: D, root: D, first: field.Ef, value: field.Ef, proof: [u8], prefix: Option<u64>,
+    project: ([field.Ef], [field.Ef]) -> Result<field.Ef, Error>,
+) fails { Error } {
+    p.validate_suite(Backend.algebraic<B>())?
+    let point = Vec.filled(p.log_degree.to_u64(), field.Ef.ZERO)
+    let claims = [Claim { point, value: first, setup: field.Ef.ZERO }]
+    let s = Statement { context, witness_root: root, setup_root: Backend.zero<B>(), linear: .None, claims }
+    let direct = Direct { witness: value, setup: field.Ef.ZERO, prefix }
+    let _ = replay<B, D, C>(p, s, .None, proof, .Some(direct), project)?
+}
+
+/// A direct statement about two committed base tables: their roots, the values of slot zero and of the functional.
+@derive(Copy)
+pub struct Dual<D> {
+    pub context: D
+    pub witness_root: D
+    pub setup_root: D
+    pub first_witness: field.Ef
+    pub first_setup: field.Ef
+    pub value_witness: field.Ef
+    pub value_setup: field.Ef
+}
+
+/// Verify a shared direct linear opening on two committed base tables (`batch_size == 2`, `NonZk`) in one WHIR proof.
+/// Returns the final capacity for a domain-separated continuation in an enclosing protocol. Rejects parameters that are
+/// private or not dual, invalid commitments and failed polynomial relations.
+pub fn verify_direct_dual<B: Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    p: WhirParams, d: Dual<D>, proof: [u8], project: ([field.Ef], [field.Ef]) -> Result<field.Ef, Error>,
+) -> D fails { Error } {
+    p.validate_suite(Backend.algebraic<B>())?
+    if p.batch_size != 2 { fail .Params }
+    let point = Vec.filled(p.log_degree.to_u64(), field.Ef.ZERO)
+    let claims = [Claim { point, value: d.first_witness, setup: d.first_setup }]
+    let s = Statement { context: d.context, witness_root: d.witness_root, setup_root: d.setup_root, linear: .None, claims }
+    let direct = Direct { witness: d.value_witness, setup: d.value_setup, prefix: .None }
+    replay<B, D, C>(p, s, .None, proof, .Some(direct), project)?
+}
+
+/// Keep the transitions of the transcript in wire order.
+fn replay<B: Backend<D, C>, D: std.Copy + std.Eq, C: transcript.Coins<D> + std.Storable>(
+    p: WhirParams, s: Statement<D>, frontier: Option<[D]>, proof: [u8], direct: Option<Direct>,
+    project: ([field.Ef], [field.Ef]) -> Result<field.Ef, Error>,
+) -> D fails { Error } {
+    let (input, algebraic) = (Reader.new(proof), Backend.algebraic<B>())
+    let fixed: Option<field.Ef> = .None
+    if p.batch_size == 2 && s.linear.is_some() { fixed = .Some(input.element()?) }
+    let values: Option<(field.Ef, field.Ef)> = .None
+    if direct is .Some(d) { values = .Some((d.witness, d.setup)) }
+    let st = initialize<B, D, C>(p, s, fixed, values)?
+    if frontier.is_some() != (p.frontier_depth == FRONTIER) { fail .Params }
+    if frontier is .Some(nodes) { Backend.frontier<B>(nodes, s.setup_root)? }
+
+    let (root, used) = (s.witness_root, 0u64)
+    let coins = Vec.filled(p.n().to_u64(), field.Ef.ZERO)
+    let (terms, poly): (Vec<Term>, Vec<field.Ef>) = ([], [])
+    for i in 0..p.rounds() {
+        let (begin, round) = (used, i.to_u32())
+        used += p.k(i).to_u64()
+        input.folds<D, C>(mut st, begin, mut coins[begin..used], p.zk())?
+        let (last, degree, next) = (i + 1 == p.rounds(), p.n() - used.to_u32(), Backend.zero<B>())
+        let (points, answers): (Vec<field.Ef>, Vec<field.Ef>) = ([], [])
+        if last {
+            let size = 1u64 << degree
+            let len = size
+            if direct is .Some(d) { len = d.prefix ?? size }
+            if len == 0 || len > size { fail .Params }
+            poly = Vec.filled(size, field.Ef.ZERO)
+            for j in 0..len { poly[j] = input.element()? }
+            st.t.absorb_fields(b"closing", round, poly) catch { e => fail .Transcript(e) }
+            if !algebraic {
+                let projection: Option<field.Ef> = .None
+                if direct is .Some(_) { projection = .Some(project(coins[..used], poly)?) }
+                terminal(p, s, st, coins[..used], poly, terms, projection)?
+            }
+        } else {
+            next = input.root<B, D, C>()?
+            st.t.absorb_digest(b"root", round + 1, next) catch { e => fail .Transcript(e) }
+            points.push(ood<D, C>(mut st.t, round + 1, degree, p.domain(i + 1))?)
+            answers.push(input.element()?)
+            st.t.absorb_field(b"answer", round + 1, answers[0]) catch { e => fail .Transcript(e) }
+        }
+        let nonce = input.integer()?
+        st.t.verify_grinding(round, p.grinding_bits_queries.at(i), nonce) catch { e => fail .Transcript(e) }
+        let queries = Queries.sample<D, C>(mut st.t, p, i)?
+        let tree = Tree { id: tree_id(i), height: p.height(i), width: 1u64 << p.k(i), root, stop: 0 }
+        let rows = input.opening<B, D, C>(tree, queries.sorted, .None)?
+        let (setup, size): (Option<u64>, u64) = (.None, tree.row_bytes())
+        if i == 0 && p.batch_size == 2 {
+            let pinned = Tree { id: SETUP, root: s.setup_root, stop: p.frontier_depth.to_u32(), ..tree }
+            setup = .Some(input.opening<B, D, C>(pinned, queries.sorted, frontier)?)
+        }
+        let coset = Coset.new(p, i)?
+        let opened = points.len()
+        for j in 0..queries.draws.len() {
+            let pos = size * queries.position(j)?
+            let (x, inverse) = coset.pair(queries.draws[j])
+            let fixed_row: Option<u64> = .None
+            if setup is .Some(start) { fixed_row = .Some(start + pos) }
+            let value = coset.read_fold(proof, rows + pos, tree.base(), fixed_row, st.alpha, inverse, coins[begin..used])?
+            let point = field.Ef.from_base(x.pow(tree.width))
+            if !algebraic && last && horner(poly, point) != value { fail .Relation }
+            points.push(point)
+            answers.push(value)
+        }
+        if !last || algebraic {
+            st.t.absorb_fields(b"shift", round, answers[opened..]) catch { e => fail .Transcript(e) }
+            let gamma = st.t.challenge_field(b"gamma", round) catch { e => fail .Transcript(e) }
+            st.claim = st.claim.add(mix(mut terms, points, answers, used, gamma))
+        }
+        root = next
+    }
+    if algebraic {
+        input.folds<D, C>(mut st, used, mut coins[used..], false)?
+        let v = [multilinear(poly, coins[used..])]
+        let projection: Option<field.Ef> = .None
+        if direct is .Some(_) { projection = .Some(project(coins, v)?) }
+        terminal(p, s, st, coins, v, terms, projection)?
+    }
+    if input.at != proof.len() { fail .Encoding }
+    st.t.state()
+}

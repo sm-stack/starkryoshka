@@ -1,0 +1,60 @@
+/// Deterministic public random evaluation domains.
+///
+/// Point `i` of round `r` is the first eight bytes, big-endian, of `keccak256("starkryoshka/beep/domain/v1" || r || i)`
+/// with `i` as eight big-endian bytes, shifted right by one bit. The point is a uniform 63-bit word `w < 2^63 < p`,
+/// embedded in the base field without reduction, as in the unconditional soundness proof
+/// (`tarn/l1-verifier/soundness/Beep/Domain.lean`). The proof averages over the words of the domain and tolerates repeated
+/// points. The tests still check that both production domains have none.
+namespace beep
+
+/// Domain separation tag of the evaluation points.
+pub const TAG: [u8] = b"starkryoshka/beep/domain/v1"
+
+/// Point `index` of the evaluation domain of round `round`.
+pub fn point(round: u8, index: u64) -> field.Fp {
+    let h = transcript.Hasher.fresh<transcript.Keccak256>()
+    h.update(TAG)
+    h.update([round])
+    h.update(transcript.be8(index))
+    field.Fp.from_u64(std.bytes.load_u64_be(transcript.Hasher.finalize(move h).bytes, 0) >> 1)
+}
+
+/// Points for whole encodings.
+pub shareable service Domains default Domains.Hashed {
+    /// The points from `first` on.
+    fn block(round: u8, log: u32, first: u64, mut out: [field.Fp])
+}
+
+/// Hash every point again.
+pub layer Domains.Hashed: Domains {
+    fn block(round: u8, log: u32, first: u64, mut out: [field.Fp]) { hash_points(round, first, mut out) }
+}
+
+fn hash_points(round: u8, first: u64, mut out: [field.Fp]) {
+    for i in 0..out.len() { out[i] = point(round, first + i) }
+}
+
+/// Both production domains, which tables of `2^17` and `2^19` entries share. They take 48 MiB. Products that depend on a
+/// witness are never kept.
+pub struct Points { priv first: Vec<field.Fp>, priv second: Vec<field.Fp> }
+
+pub fn Points.new() -> Points needs { std.tasks.Tasks } {
+    let (first, second) = (Vec.filled(1u64 << 22, field.Fp.ZERO), Vec.filled(1u64 << 21, field.Fp.ZERO))
+    std.tasks.par_for_chunks_mut(mut first, WIDTH0) { j, mut out => hash_points(0, j * WIDTH0, mut out) }
+    std.tasks.par_for_chunks_mut(mut second, WIDTH0) { j, mut out => hash_points(1, j * WIDTH0, mut out) }
+    Points { first, second }
+}
+
+/// Take the points of the production domains from a table.
+pub layer Domains.Cached(points: std.sync.Shared<Points>): Domains {
+    fn block(round: u8, log: u32, first: u64, mut out: [field.Fp]) {
+        points.with({ p =>
+            let all = if round == 0 { p.first[..] } else { p.second[..] }
+            if (round, log) == (0, 22) || (round, log) == (1, 21) {
+                let _ = out.copy_from(all[first..first + out.len()])
+            } else {
+                hash_points(round, first, mut out)
+            }
+        })
+    }
+}

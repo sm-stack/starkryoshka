@@ -1,0 +1,40 @@
+/// Zero-knowledge membership over binary WHIR, a port of `adapters/membership`.
+///
+/// The circuit and the state tree always use SHAKE. The outer suite selects both commitments and the application
+/// transcript. A proof stream reduces to three claims, about the witness table `W`, the wiring and the copy table `T`, in
+/// that order. Each has its own leanPCS opening.
+///
+/// Adapted from leanEthereum/leanPCS 67e63be3, MIT OR Apache-2.0.
+namespace membership
+
+@derive(Copy, Eq)
+pub enum Error {
+    Shape
+    Key
+    Transcript
+    Degenerate
+    Wiring
+    Entropy
+    Witness
+    Opening(leanvm_verifier.VerifierError)
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        s.push("membership ")
+        match e {
+            .Shape => s.push("Shape")
+            .Key => s.push("Key")
+            .Transcript => s.push("Transcript")
+            .Degenerate => s.push("Degenerate")
+            .Wiring => s.push("Wiring")
+            .Entropy => s.push("Entropy")
+            .Witness => s.push("Witness")
+            .Opening(x) => s.push("Opening($x)")
+        }
+    }
+}
+
+/// The protocol name, which labels its transcripts.
+pub const NAME: [u8] = b"membership-v5g"
+pub const IV_TAG: [u8] = b"membership-iv-v5g"

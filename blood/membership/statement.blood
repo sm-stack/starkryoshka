@@ -1,0 +1,140 @@
+/// The statement: the hash of `x`, [[xh]]` = SHAKE256(tag32("membership-x") | x)`, its first 80 bytes, one Keccak-f. The
+/// leaf is its first 40 bytes, `h40("membership-x", x)`, the tag `y` its last 40. A Merkle path of depth at most
+/// [[DEPTH]] leads from the leaf up to `root`, each node `h40("membership-node", left | right)`. The proof frame's message
+/// is `msg = h40("membership-msg", y | root)`, the one public value.
+///
+/// `h40(tag, m)` is SHAKE256-320 of `tag32 | m`, one Keccak-f each (64 and 112 bytes). A consumer holds `root` and `y` and
+/// recomputes `msg`. The tags keep these hashes apart from each other and from the frame's `h40`s. The chain of the
+/// transcripts is another sponge with its own domain byte.
+///
+/// Adapted from leanEthereum/leanPCS 67e63be3 and from leanVM, branch PCS-openings-aggregation, commit 651453c6,
+/// `crates/flock/src/membership.rs`, with the SHAKE256 statement. MIT OR Apache-2.0.
+namespace membership
+
+pub const DEPTH: u64 = 32
+
+/// The bytes of a hash: `y`, a node, the root, a sibling, the message.
+pub const HASH_BYTES: u64 = 40
+
+/// The bytes of [[xh]]: the leaf, then `y`.
+pub const XH_BYTES: u64 = 2 * HASH_BYTES
+
+/// The tags of the hash of `x`, of a node and of the message. They keep the three uses apart, and apart from the trees of
+/// leanPCS (untagged) and the frame's `h40`s (`leanPCS-claim`, `leanPCS-statement`).
+pub const X_TAG: [u8] = b"membership-x"
+pub const NODE_TAG: [u8] = b"membership-node"
+pub const MSG_TAG: [u8] = b"membership-msg"
+
+fn tagged(tag: [u8], left: [u8; 40], right: [u8; 40]) -> [u8; 40] {
+    let input = left[..].to_vec()
+    input.push_bytes(right)
+    leanpcs.h40(tag, input)
+}
+
+/// A node: `h40("membership-node", left | right)`.
+pub fn pair(left: [u8; 40], right: [u8; 40]) -> [u8; 40] { tagged(NODE_TAG, left, right) }
+
+/// The hash of `x`: `SHAKE256(tag32("membership-x") | x)`, its first 80 bytes (64 bytes in a block of 136).
+pub fn xh(x: [u8; 32]) -> [u8; 80] {
+    let (input, out): (Vec<u8>, [u8; 80]) = (leanpcs.tag32(X_TAG)[..].to_vec(), [0; 80])
+    input.push_bytes(x)
+    let _ = std.slice.copy_from(mut out, leanpcs.sponge_block(input, 0x1f)[..80])
+    out
+}
+
+fn half_of(h: [u8; 80], at: u64) -> [u8; 40] {
+    let out: [u8; 40] = [0; 40]
+    let _ = std.slice.copy_from(mut out, h[at..at + 40])
+    out
+}
+
+/// A leaf: the first 40 bytes of [[xh]], `h40("membership-x", x)`.
+pub fn leaf(x: [u8; 32]) -> [u8; 40] { half_of(xh(x), 0) }
+
+/// The tag `y`: the last 40 bytes of [[xh]].
+pub fn tag_of(x: [u8; 32]) -> [u8; 40] { half_of(xh(x), 40) }
+
+/// The frame's message `h40("membership-msg", y | root)`.
+pub fn msg_of(y: [u8; 40], root: [u8; 40]) -> [u8; 40] { tagged(MSG_TAG, y, root) }
+
+/// The PIOP contract's address in tests and examples: any 20 nonzero bytes, as a deployed address has about.
+pub const TEST_PIOP: [u8; 20] = [0x5c; 20]
+
+/// The bytes of a proof frame's key: the PIOP contract's 20-byte address, then its `piop_key`, 12 zero bytes.
+pub const KEY_BYTES: u64 = 32
+
+/// Where the resolved claim's message starts: after `k`, `m` and the key.
+pub const MSG_AT: u64 = 2 + KEY_BYTES
+
+/// The bytes of a membership proof frame's resolved claim, [[Statement.resolved_claim]].
+pub const RESOLVED_CLAIM_BYTES: u64 = MSG_AT + HASH_BYTES
+
+/// Whether `key` is a PIOP contract's address with an empty `piop_key`: the only key that the membership contract and
+/// verifier accept.
+fn key_is_empty(key: [u8; 32]) -> bool { std.slice.all(key[20..], { b => b == 0 }) }
+
+/// The key of the PIOP contract at `address`: the address, then zeros.
+pub fn key_of(address: [u8; 20]) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut key[..20], address)
+    key
+}
+
+/// The public values: the frame's message, and the PIOP contract the proof is for, whose transcript absorbs the frame's
+/// resolved claim.
+@derive(Copy, Eq, Show)
+pub struct Statement {
+    pub msg: [u8; 40]
+    /// The proof frame's key: the PIOP contract's address, then its `piop_key`, see [[key_of]].
+    pub piop: [u8; 32]
+}
+
+/// The statement of `y` and `root` for the PIOP contract whose key is `piop`.
+pub fn Statement.of(y: [u8; 40], root: [u8; 40], piop: [u8; 32]) -> Statement { Statement { msg: msg_of(y, root), piop } }
+
+/// Starkryoshka binds the first 256 bits. All five words remain pinned.
+pub fn Statement.pvh(s: Statement) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut out, s.msg[..32])
+    out
+}
+
+/// The proof frame's resolved claim: `32 | 40 | piop | msg`.
+pub fn Statement.resolved_claim(s: Statement) -> [u8; 74] {
+    let claim: [u8; 74] = [0; 74]
+    claim[0] = 32
+    claim[1] = 40
+    let _ = std.slice.copy_from(mut claim[2..MSG_AT], s.piop)
+    let _ = std.slice.copy_from(mut claim[MSG_AT..], s.msg)
+    claim
+}
+
+/// The words of the message that the circuit packs its public bits into and the verifier pins. Each is eight bytes read
+/// as a big-endian number: bit `j` of word `k` is bit `j % 8` of byte `8 k + 7 - j / 8`.
+pub fn Statement.words(s: Statement) -> [u64; 5] {
+    let out: [u64; 5] = [0; 5]
+    for k in 0..5u64 { out[k] = std.bytes.load_u64_be(s.msg, 8 * k) }
+    out
+}
+
+/// What the prover knows. Bit `i` of `directions` says the sibling is on the left at level `i`.
+pub struct Secret { pub x: [u8; 32], pub siblings: Vec<[u8; 40]>, pub directions: u32 }
+
+/// Whether the sibling of a level is on the left.
+fn Secret.left(s: Secret, level: u64) -> bool { level < 32 && (s.directions.to_u64() >> level) & 1 == 1 }
+
+/// The tag `y` of the leaf.
+pub fn Secret.y(s: Secret) -> [u8; 40] { tag_of(s.x) }
+
+/// The root the path reaches.
+pub fn Secret.root(s: Secret) -> [u8; 40] {
+    let node = leaf(s.x)
+    for i in 0..s.siblings.len() { node = if s.left(i) { pair(s.siblings[i], node) } else { pair(node, s.siblings[i]) } }
+    node
+}
+
+/// The statement this secret proves, by hashing natively, for no PIOP contract in particular.
+pub fn Secret.statement(s: Secret) -> Statement { s.statement_for(key_of([0; 20])) }
+
+/// The statement this secret proves, for the PIOP contract whose key is `piop`.
+pub fn Secret.statement_for(s: Secret, piop: [u8; 32]) -> Statement { Statement.of(s.y(), s.root(), piop) }

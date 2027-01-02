@@ -1,1 +1,1 @@
-Package { name: "gkr_keccak", deps: [Dep { name: "prover_isa" }, Dep { name: "field" }, Dep { name: "transcript" }, Dep { name: "leanvm_verifier" }, Dep { name: "leanpcs" }] }
+Package { name: "gkr_keccak", deps: [Dep { name: "prover_isa" }, Dep { name: "field" }, Dep { name: "transcript" }, Dep { name: "leanvm_verifier" }, Dep { name: "leanpcs" }, Dep { name: "chacha" }] }

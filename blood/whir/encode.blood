@@ -1,0 +1,395 @@
+/// Codewords: their leaves for a commitment, and single rows for an opening.
+namespace whir
+
+/// Below this many elements, threads cost more than they save.
+const SERIAL: u64 = 1 << 13
+/// Independent tasks that keep all threads busy.
+const TASKS: u64 = 64
+/// Largest number of cosets that replace one.
+const MAX_PARTS: u64 = 16
+
+/// The two kinds of coefficients.
+pub trait Scalar {
+    /// `sum * power + part` in four independent lanes.
+    fn horner4(sum: [Self; 4], part: [Self; 4], power: field.Fp) -> [Self; 4]
+    /// `out.copy_from(part)`. A parallel worker refuses that call for a generic element.
+    fn load(mut out: [Self], part: [Self])
+    fn coefficients(table: [Self]) -> Coefficients from { table }
+    /// The table in the cubic extension.
+    fn widen(table: [Self]) -> Vec<field.Ef>
+}
+
+impl Scalar for field.Fp {
+    @inline(always)
+    fn horner4(sum: [field.Fp; 4], part: [field.Fp; 4], power: field.Fp) -> [field.Fp; 4] {
+        field.Packed.new(sum).mul(field.Packed.splat(power)).add(field.Packed.new(part)).unpack()
+    }
+    @inline(always)
+    fn load(mut out: [field.Fp], part: [field.Fp]) { let _ = out.copy_from(part) }
+    fn coefficients(table: [field.Fp]) -> Coefficients { .Base(table) }
+    fn widen(table: [field.Fp]) -> Vec<field.Ef> {
+        let out = Vec.with_capacity<field.Ef>(table.len())
+        for x in table { out.push(field.Ef.from_base(x)) }
+        out
+    }
+}
+
+impl Scalar for field.Ef {
+    @inline(always)
+    fn horner4(sum: [field.Ef; 4], part: [field.Ef; 4], power: field.Fp) -> [field.Ef; 4] {
+        let out = part
+        for l in 0..4u64 { out[l] = sum[l].scale(power).add(part[l]) }
+        out
+    }
+    @inline(always)
+    fn load(mut out: [field.Ef], part: [field.Ef]) { let _ = out.copy_from(part) }
+    fn coefficients(table: [field.Ef]) -> Coefficients { .Cubic(table) }
+    fn widen(table: [field.Ef]) -> Vec<field.Ef> { table.to_vec() }
+}
+
+/// `out * power + part` for every element.
+fn horner_step<T: Scalar + field.Element + std.Copy + std.Storable>(mut out: [T], part: [T], power: field.Fp) {
+    let whole = out.len() / 4
+    for i in 0..whole {
+        let at = 4 * i
+        let sum = Scalar.horner4(
+            [out[at], out[at + 1], out[at + 2], out[at + 3]], [part[at], part[at + 1], part[at + 2], part[at + 3]], power)
+        for l in 0..4u64 { out[at + l] = sum[l] }
+    }
+    for i in 4 * whole..out.len() { out[i] = out[i].scale(power).add(part[i]) }
+}
+
+/// Coefficients of `table` modulo `X^len - power`, for `len = out.len()`.
+fn reduce<T: Scalar + field.Element + std.Copy + std.Storable>(table: [T], mut out: [T], power: field.Fp) {
+    let (len, block, at) = (out.len(), 2048u64, 0u64)
+    while at < len {
+        let end = std.num.min(at + block, len)
+        Scalar.load(mut out[at..end], table[table.len() - len + at..table.len() - len + end])
+        for back in 2..=table.len() / len {
+            let start = table.len() - back * len
+            horner_step(mut out[at..end], table[start + at..start + end], power)
+        }
+        at = end
+    }
+}
+
+/// Reduce modulo `X^(4 len) - power^4`, then split into the residues at `power * (1, i, -1, -i)`. A quarter turn of the
+/// evaluation point keeps its power `4 len`. Writes coefficients `start..` of the four residues, one after the other.
+fn residue_four<T: Scalar + field.Element + std.Copy + std.Storable>(
+    table: [T], len: u64, start: u64, power: field.Fp, imag: field.Fp, mut out: [T],
+) {
+    let (tile, stride, fourth) = (out.len() / 4, 4 * len, power.pow(4))
+    for j in 0..4u64 {
+        let (to, pos) = (j * tile, start + j * len)
+        for back in 1..=table.len() / stride {
+            let from = table.len() - back * stride + pos
+            let part = table[from..from + tile]
+            if back == 1 {
+                Scalar.load(mut out[to..to + tile], part)
+            } else {
+                horner_step(mut out[to..to + tile], part, fourth)
+            }
+        }
+    }
+    let (square, odd) = (power.square(), power.mul(imag))
+    for j in 0..tile {
+        let a = out[j]
+        let b = out[tile + j]
+        let u = out[2 * tile + j].scale(square)
+        let v = out[3 * tile + j].scale(square)
+        let e = a.add(u)
+        let f = a.sub(u)
+        let g = b.add(v).scale(power)
+        let h = b.sub(v).scale(odd)
+        out[j] = e.add(g)
+        out[tile + j] = f.add(h)
+        out[2 * tile + j] = e.sub(g)
+        out[3 * tile + j] = f.sub(h)
+    }
+}
+
+/// Copy a row out of the bit-reversed order of a transform, as base coefficients.
+@inline(always)
+fn load_row<T: field.Element>(values: [T], bits: u32, mut out: [field.Fp]) {
+    let degree = field.Element.degree<T>()
+    for l in 0..values.len() {
+        let x = field.reverse_index(l, bits)
+        for k in 0..degree { out[degree * l + k] = values[x].coefficient(k) }
+    }
+}
+
+/// Hash four consecutive rows of a transform. Each has `2^bits` elements.
+fn hash_four<B: Hashing<D>, T: field.Element, D>(id: u8, indices: [u64; 4], rows: [T], bits: u32) -> [D; 4] {
+    let (payload, width) = ([field.Fp.ZERO; 384], 1u64 << bits)
+    let size = width * field.Element.degree<T>()
+    for l in 0..4u64 { load_row(rows[l * width..(l + 1) * width], bits, mut payload[l * size..(l + 1) * size]) }
+    Hashing.leaf_x4<B>(id, indices, payload[..4 * size])
+}
+
+/// The roots of four subtrees with four consecutive leaves each.
+fn graft_x4<B: Hashing<D>, D: std.Copy>(id: u8, depth: u32, leaves: [D]) -> [D; 4] {
+    if Hashing.algebraic<B>() { return Hashing.parent_x4<B>(id, depth, leaves) }
+    let (a, b) = (Hashing.parent_x4<B>(id, depth, leaves[..8]), Hashing.parent_x4<B>(id, depth, leaves[8..]))
+    Hashing.parent_x4<B>(id, depth - 1, [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+/// [[graft_x4]] for one subtree.
+fn graft<B: Hashing<D>, D: std.Copy>(id: u8, depth: u32, leaves: [D]) -> D {
+    if Hashing.algebraic<B>() { return Hashing.parent<B>(id, depth, leaves) }
+    Hashing.parent<B>(id, depth - 1, [Hashing.parent<B>(id, depth, leaves[..2]), Hashing.parent<B>(id, depth, leaves[2..])])
+}
+
+/// A transform plan for validated sizes.
+fn plan_of(log: u32) -> field.DifPlan fails { Error } { field.DifPlan.new(log) catch { _ => fail .Params } }
+
+/// Hash the codeword of `table` in round `i`, and every four neighbours into one node if `grouped`. A column holds
+/// one coset. Its rows are complete leaves, and four consecutive columns form a subtree in every row.
+fn hash_codeword<
+    B: Hashing<D>, T: Scalar + field.Element + std.Copy + std.Storable + std.Shareable + std.Portable,
+    D: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(p: WhirParams, i: u64, id: u8, table: [T], grouped: bool) -> Vec<D> needs { std.tasks.Tasks } fails { Error } {
+    let (size, k, degree) = (1u64 << p.domain(i), p.k(i), field.Element.degree<T>())
+    let (width, count) = (1u64 << k, if grouped { 4u64 } else { 1 })
+    // Split the domain into cosets of `len` points. The table is first reduced modulo `X^len - shift^len`, which costs
+    // one product per coefficient, so the number of parts stays small. More cosets give every thread work at low rates,
+    // and each of them needs a smaller buffer.
+    let len = table.len()
+    // At the first extension round of n26 both base trees are still live. Limit its buffer to 12 MiB per worker.
+    let max_len = if degree == 3 { 1u64 << 19 } else { std.u64.MAX }
+    while (size / len < 4 * TASKS || len > max_len) && table.len() / len < MAX_PARTS && len > 64 * width { len /= 2 }
+    let (rate, rows) = (size / len, len / width)
+    let groups = rate / count
+    if Hashing.algebraic<B>() && degree == 1 && k == 4 && groups % 8 == 0 && table.len() == 16 * len && len >= 2048 {
+        return hash_quads<B, T, D>(p, i, id, table, len, count)?
+    }
+    let (omega, log) = (root_of_unity(p.domain(i))?, len.trailing_zeros().to_u32())
+    let (plan, row_bits, depth) = (plan_of(log)?, log - k, p.height(i).saturating_sub(1))
+    let columns: Vec<D> = Vec.filled(rows * groups, Hashing.zero<B>())
+    std.tasks.par_for_chunks_mut(mut columns, rows) { group, mut roots =>
+        let values: Vec<T> = Vec.filled(len, field.Element.zero<T>())
+        // Children in the order of the transform. The last column compresses at once and scatters only parents.
+        let pending: Vec<D> = Vec.filled(if grouped { 4 * rows } else { 0 }, Hashing.zero<B>())
+        for offset in 0..count {
+            let col = group * count + offset
+            let shift = field.Fp.COSET_SHIFT.mul(omega.pow(col))
+            encode_coset(plan, table, shift, mut values)
+            // Natural index `row + l * rows` sits at `rev(row) * width + rev(l)`, so each leaf is contiguous.
+            for four in 0..rows / 4 {
+                let at = 4 * four
+                let indices: [u64; 4] = [0; 4]
+                for l in 0..4u64 { indices[l] = field.reverse_index(at + l, row_bits) * rate + col }
+                let hashed = hash_four<B, T, D>(id, indices, values[at * width..(at + 4) * width], k)
+                for l in 0..4u64 {
+                    if grouped { pending[4 * (at + l) + offset] = hashed[l] } else { roots[field.reverse_index(at + l, row_bits)] = hashed[l] }
+                }
+                if grouped && offset == 3 {
+                    let nodes = graft_x4<B, D>(id, depth, pending[4 * at..4 * at + 16])
+                    for l in 0..4u64 { roots[field.reverse_index(at + l, row_bits)] = nodes[l] }
+                }
+            }
+            if rows >= 4 { continue }
+            for c in 0..rows {
+                let payload: [field.Fp; 96] = [field.Fp.ZERO; 96]
+                load_row(values[c * width..(c + 1) * width], k, mut payload[..width * degree])
+                let hashed = Hashing.leaf<B>(id, field.reverse_index(c, row_bits) * rate + col, payload[..width * degree])
+                if !grouped { roots[field.reverse_index(c, row_bits)] = hashed } else {
+                    pending[4 * c + offset] = hashed
+                    if offset == 3 { roots[field.reverse_index(c, row_bits)] = graft<B, D>(id, depth, pending[4 * c..4 * c + 4]) }
+                }
+            }
+        }
+    }
+    let out: Vec<D> = Vec.filled(columns.len(), Hashing.zero<B>())
+    std.tasks.par_for_chunks_mut(mut out, SERIAL) { part, mut chunk =>
+        for l in 0..chunk.len() {
+            let j = part * SERIAL + l
+            chunk[l] = columns[j % groups * rows + j / groups]
+        }
+    }
+    out
+}
+
+/// The values of a table on the coset `shift H`, in bit-reversed order.
+fn encode_coset<T: Scalar + field.Element + std.Copy + std.Storable>(
+    plan: field.DifPlan, table: [T], shift: field.Fp, mut values: [T],
+) {
+    let done = if values.len() == table.len() {
+        try plan.coset_scale_and_transform_bit_reversed(table, mut values, shift)
+    } else {
+        reduce(table, mut values, shift.pow(values.len()))
+        try plan.coset_transform_bit_reversed(mut values, shift)
+    }
+    assert done.is_ok()
+}
+
+/// Coefficients of four residues that one task computes.
+const TILE: u64 = 2048
+
+/// [[hash_codeword]] for a base table sixteen times as long as a coset, in the algebraic backend. Four shifts that are a
+/// quarter turn apart share most of their reduction. Works in waves of eight columns, which bounds the live transforms
+/// and siblings.
+fn hash_quads<
+    B: Hashing<D>, T: Scalar + field.Element + std.Copy + std.Storable + std.Shareable + std.Portable,
+    D: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(p: WhirParams, i: u64, id: u8, table: [T], len: u64, count: u64) -> Vec<D> needs { std.tasks.Tasks } fails { Error } {
+    let (k, log) = (p.k(i), len.trailing_zeros().to_u32())
+    let width = 1u64 << k
+    let (rows, groups, row_bits) = (len / width, (1u64 << p.domain(i)) / len / count, log - k)
+    let quarter = groups / 4
+    let (omega, imag, plan) = (root_of_unity(p.domain(i))?, root_of_unity(2)?, plan_of(log)?)
+    let (wave_rows, job) = (8 * rows, 256u64)
+    let columns: Vec<D> = Vec.filled(rows * groups, Hashing.zero<B>())
+    let values: Vec<T> = Vec.filled(8 * len, field.Element.zero<T>())
+    let tiles: Vec<T> = Vec.filled(4 * len, field.Element.zero<T>())
+    let pending: Vec<Vec<D>> = Vec.filled(count - 1, Vec.filled(wave_rows, Hashing.zero<B>()))
+    for wave in 0..groups / 8 {
+        for offset in 0..count {
+            // Column `slot` of the wave. Slots of a quad are a quarter turn apart.
+            let shifts: [field.Fp; 8] = [field.Fp.ONE; 8]
+            for slot in 0..8u64 {
+                let j = 8 * wave + slot
+                shifts[slot] = field.Fp.COSET_SHIFT.mul(omega.pow((j / 4 + j % 4 * quarter) * count + offset))
+            }
+            for quad in 0..2u64 {
+                let power = shifts[4 * quad].pow(len)
+                std.tasks.par_for_chunks_mut(mut tiles, 4 * TILE) { t, mut out =>
+                    residue_four(table, len, t * TILE, power, imag, mut out)
+                }
+                let done = tiles[..]
+                std.tasks.par_for_chunks_mut(mut values[4 * quad * len..4 * (quad + 1) * len], TILE) { t, mut out =>
+                    let from = (4 * (t % (len / TILE)) + t / (len / TILE)) * TILE
+                    Scalar.load(mut out, done[from..from + TILE])
+                }
+            }
+            std.tasks.par_for_chunks_mut(mut values, len) { slot, mut column =>
+                let done = try plan.coset_transform_bit_reversed(mut column, shifts[slot])
+                assert done.is_ok()
+            }
+            // The algebraic leaf hash ignores the index. Everything stays in the order of the transform until the one
+            // final transpose into natural order.
+            let encoded = values[..]
+            if offset + 1 < count {
+                std.tasks.par_for_chunks_mut(mut pending[offset], job) { part, mut out =>
+                    for four in 0..out.len() / 4 {
+                        let at = part * job + 4 * four
+                        let hashed = hash_four<B, T, D>(id, [0; 4], encoded[at * width..(at + 4) * width], k)
+                        for l in 0..4u64 { out[4 * four + l] = hashed[l] }
+                    }
+                }
+                continue
+            }
+            let children = pending[..]
+            std.tasks.par_for_chunks_mut(mut columns[wave * wave_rows..(wave + 1) * wave_rows], job) { part, mut out =>
+                for four in 0..out.len() / 4 {
+                    let at = part * job + 4 * four
+                    let hashed = hash_four<B, T, D>(id, [0; 4], encoded[at * width..(at + 4) * width], k)
+                    if count == 4 {
+                        let nodes: [D; 16] = [Hashing.zero<B>(); 16]
+                        for l in 0..4u64 {
+                            for c in 0..3u64 { nodes[4 * l + c] = children[c][at + l] }
+                            nodes[4 * l + 3] = hashed[l]
+                        }
+                        hashed = Hashing.parent_x4<B>(id, 0, nodes)
+                    }
+                    for l in 0..4u64 { out[4 * four + l] = hashed[l] }
+                }
+            }
+        }
+    }
+    let out: Vec<D> = Vec.filled(columns.len(), Hashing.zero<B>())
+    std.tasks.par_for_chunks_mut(mut out, SERIAL) { part, mut chunk =>
+        for l in 0..chunk.len() {
+            let j = part * SERIAL + l
+            let (g, row) = (j % groups, field.reverse_index(j / groups, row_bits))
+            chunk[l] = columns[(4 * (g % quarter) + g / quarter) * rows + row]
+        }
+    }
+    out
+}
+
+/// Rows at several leaves of round `i`, one after the other in the order of `indices`.
+fn rows_at<T: Scalar + field.Element + std.Copy + std.Storable + std.Shareable + std.Portable>(
+    table: [T], p: WhirParams, i: u64, indices: [u64],
+) -> Vec<T> needs { std.tasks.Tasks } fails { Error } {
+    if table.len() >= 16 * ROW_TILE && indices.len() >= 64 && 1u64 << p.domain(i) == 4 * table.len() {
+        return grouped_rows(table, p, i, indices)?
+    }
+    let width = 1u64 << p.k(i)
+    let (points, jumps) = row_points(p, i, indices)?
+    let out: Vec<T> = Vec.filled(indices.len() * width, field.Element.zero<T>())
+    // Scan the coefficients once per four rows, reducing modulo `X^width - x^width`, then evaluate on the tiny coset.
+    std.tasks.par_for_chunks_mut(mut out, 4 * width) { job, mut rows =>
+        let count = rows.len() / width
+        for back in 1..=table.len() / width {
+            let part = table[table.len() - back * width..table.len() - (back - 1) * width]
+            for l in 0..count {
+                if back == 1 {
+                    Scalar.load(mut rows[l * width..(l + 1) * width], part)
+                } else {
+                    horner_step(mut rows[l * width..(l + 1) * width], part, jumps[4 * job + l])
+                }
+            }
+        }
+        for l in 0..count { evaluate_row(mut rows[l * width..(l + 1) * width], points[4 * job + l]) }
+    }
+    out
+}
+
+fn evaluate_row<T: field.Element + std.Copy + std.Storable>(mut row: [T], x: field.Fp) {
+    let done = try field.coset_ntt_in_place(mut row, x)
+    assert done.is_ok()
+}
+
+/// The domain points of leaves and their powers by the width of a row.
+fn row_points(p: WhirParams, i: u64, indices: [u64]) -> (Vec<field.Fp>, Vec<field.Fp>) fails { Error } {
+    let (points, jumps): (Vec<field.Fp>, Vec<field.Fp>) = ([], [])
+    for index in indices {
+        let x = base_point(p, i, index)?
+        points.push(x)
+        jumps.push(x.pow(1u64 << p.k(i)))
+    }
+    (move points, move jumps)
+}
+
+/// Coefficients per tile of [[grouped_rows]].
+const ROW_TILE: u64 = 8192
+
+/// [[rows_at]] for many rows at a rate of one quarter. A row at `x` depends only on the polynomial modulo `X^L - x^L`,
+/// where `L` is a sixteenth of its length. That leaves just 64 classes. Tile over coefficients, never over witnesses.
+fn grouped_rows<T: Scalar + field.Element + std.Copy + std.Storable + std.Shareable + std.Portable>(
+    table: [T], p: WhirParams, i: u64, indices: [u64],
+) -> Vec<T> needs { std.tasks.Tasks } fails { Error } {
+    let (len, width) = (table.len() / 16, 1u64 << p.k(i))
+    let (rate, imag) = ((1u64 << p.domain(i)) / len, root_of_unity(2)?)
+    let (points, jumps) = row_points(p, i, indices)?
+    let classes: Vec<Vec<u64>> = Vec.filled(rate, [])
+    for j in 0..indices.len() { classes[indices[j] % rate].push(j) }
+    let powers: Vec<field.Fp> = []
+    for j in 0..rate / 4 { powers.push(base_point(p, i, j)?.pow(len)) }
+    let (tiles, size) = (len / ROW_TILE, indices.len() * width)
+    let jobs = std.num.min(tiles, TASKS)
+    let sums: Vec<T> = Vec.filled(jobs * size, field.Element.zero<T>())
+    std.tasks.par_for_chunks_mut(mut sums, size) { job, mut sum =>
+        let scratch: Vec<T> = Vec.filled(4 * ROW_TILE, field.Element.zero<T>())
+        let tmp: Vec<T> = Vec.filled(width, field.Element.zero<T>())
+        for tile in job * tiles / jobs..(job + 1) * tiles / jobs {
+            let start = tile * ROW_TILE
+            for j in 0..powers.len() {
+                residue_four(table, len, start, powers[j], imag, mut scratch)
+                for k in 0..4u64 {
+                    for index in classes[j + k * rate / 4] {
+                        reduce(scratch[k * ROW_TILE..(k + 1) * ROW_TILE], mut tmp, jumps[index])
+                        let shift = points[index].pow(start)
+                        for l in 0..width { sum[index * width + l] = sum[index * width + l].add(tmp[l].scale(shift)) }
+                    }
+                }
+            }
+        }
+    }
+    let out = sums[..size].to_vec()
+    for job in 1..jobs {
+        for l in 0..size { out[l] = out[l].add(sums[job * size + l]) }
+    }
+    for j in 0..indices.len() { evaluate_row(mut out[j * width..(j + 1) * width], points[j]) }
+    out
+}

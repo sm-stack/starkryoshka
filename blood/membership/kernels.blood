@@ -1,0 +1,36 @@
+/// Arithmetic on plain words, for circuits and prover tables. The verifier's traced arithmetic stays out of them.
+namespace membership
+
+const ZERO3: [u64; 3] = [0, 0, 0]
+const ONE3: [u64; 3] = [1, 0, 0]
+
+/// A product in GF(2^64).
+@inline(always)
+fn mul1(a: u64, b: u64) -> u64 { prover_isa.Wide.scaled([a, 0, 0], b).reduce()[0] }
+
+@inline(always)
+fn add3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2]] }
+
+@inline(always)
+fn mul3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { prover_isa.Wide.product(a, b).reduce() }
+
+@inline(always)
+fn scale3(a: [u64; 3], k: u64) -> [u64; 3] { prover_isa.Wide.scaled(a, k).reduce() }
+
+/// The inverse in GF(2^64) as the power `2^64 - 2`. Zero maps to zero.
+fn inverse1(x: u64) -> u64 {
+    let (square, out) = (x, 1u64)
+    for _ in 1..64u64 {
+        square = mul1(square, square)
+        out = mul1(out, square)
+    }
+    out
+}
+
+/// The inverse in the extension. Zero maps to zero.
+fn inverse3(x: [u64; 3]) -> [u64; 3] {
+    // The product of the two conjugates takes `x` to its norm. `t -> t^(2^64)` fixes words and maps Y to Y^2.
+    let c = [x[0], x[2], x[1] ^ x[2]]
+    let m = mul3(c, [c[0], c[2], c[1] ^ c[2]])
+    scale3(m, inverse1(mul3(x, m)[0]))
+}

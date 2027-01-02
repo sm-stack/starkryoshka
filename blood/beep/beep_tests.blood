@@ -1,0 +1,396 @@
+/// Tests of the two-round protocol, the transforms and the domains.
+namespace beep
+
+/// SplitMix64.
+struct Rng { state: u64 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+fn Rng.base(mut r: Rng) -> field.Fp { field.Fp.from_u64(r.next()) }
+fn Rng.ext(mut r: Rng) -> field.Ef {
+    let (a, b, c) = (r.base(), r.base(), r.base())
+    field.Ef.new(a, b, c)
+}
+fn Rng.bases(mut r: Rng, n: u64) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(n)
+    for _ in 0..n { out.push(r.base()) }
+    out
+}
+fn Rng.exts(mut r: Rng, n: u64) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(n)
+    for _ in 0..n { out.push(r.ext()) }
+    out
+}
+
+fn inner(table: [field.Fp], weights: [field.Ef]) -> field.Ef {
+    let acc = field.Ef.ZERO
+    for i in 0..table.len() { acc = acc.add(weights[i].scale(table[i])) }
+    acc
+}
+
+fn base_horner(coefs: [field.Fp], x: field.Fp) -> field.Fp {
+    let acc = field.Fp.ZERO
+    for back in 1..=coefs.len() { acc = acc.mul(x).add(coefs[coefs.len() - back]) }
+    acc
+}
+
+test "eq_powers_matches_table" {
+    let rng = Rng { state: 1 }
+    let (r, z) = (rng.exts(FOLD), rng.ext())
+    let (eq, direct) = (eq_table(r), field.Ef.ZERO)
+    for i in 0..ROWS { direct = direct.add(eq[i].mul(z.pow(i))) }
+    assert direct == eq_powers(r, z)
+}
+
+test "sibling_count_matches_tree" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let leaves: Vec<transcript.Digest> = []
+        for i in 0..64u8 { leaves.push(transcript.Digest { bytes: [i; 32] }) }
+        let tree = merkle.MerkleTree.from_leaf_digests<transcript.Keccak256>(0, move leaves)?
+        let sets: [[u64]] = [[0u64], [0u64, 1], [3u64, 9, 10, 11, 40], [5u64, 6, 7, 8, 63]]
+        for set in sets { assert tree.open_multi(set)?.len() == sibling_count(6, set) }
+    }
+}
+
+test "ntt_round_trip" {
+    let (ntt, rng) = (Ntt.new(6)?, Rng { state: 2 })
+    let x = rng.bases(64)
+    let y = x.clone()
+    ntt.forward(mut y)
+    ntt.inverse(mut y)
+    let inv = field.Fp.HALF.pow(6)
+    for i in 0..64u64 { assert x[i] == y[i].mul(inv) }
+}
+
+test "multipoint_matches_horner" {
+    let rng = Rng { state: 3 }
+    for log in [1u32, 2, 3, 4, 5, 6, 7, 10] {
+        let (n, ntt, polys) = (1u64 << log, Ntt.new(log + 1)?, 3u64)
+        let points = rng.bases(n)
+        let (tree, scratch) = (Tree.new(ntt, points.clone()), Scratch.new(n, polys))
+        let (fs, revs) = (rng.bases(polys * n), Vec.filled(2 * polys * n, field.Fp.ZERO))
+        for p in 0..polys { Tree.reversed(ntt, fs[p * n..(p + 1) * n], mut revs[2 * p * n..2 * (p + 1) * n]) }
+        let outs = Vec.filled(polys * n, field.Fp.ZERO)
+        tree.eval(ntt, revs, mut outs, mut scratch)
+        for p in 0..polys {
+            for i in 0..n { assert base_horner(fs[p * n..(p + 1) * n], points[i]) == outs[p * n + i] }
+        }
+    }
+}
+
+/// Maximal products overflow 128 bits, so the carries must be counted.
+test "independent_products_match_horner" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let (most, two) = (field.Fp.MINUS_ONE, field.Fp.from_u64(2))
+        let rows = Vec.filled(3 * WIDTH0, field.Fp.ZERO)
+        for i in 0..WIDTH0 {
+            rows[i] = most
+            rows[2 * WIDTH0 + i] = field.Fp.from_u64(std.u64.wrapping_mul(i, 0x9e37_79b9_7f4a_7c15))
+        }
+        let count = field.Fp.from_u64(WIDTH0)
+        assert dot(rows[..WIDTH0], Vec.filled(WIDTH0, field.Ef.new(most, most, most))) == field.Ef.new(count, count, count)
+        assert dot_base(rows[..WIDTH0], Vec.filled(WIDTH0, most)) == count
+        for x in [field.Fp.ZERO, field.Fp.ONE, most, field.Fp.from_u64(0xffff_ffff), two] {
+            let (leaf, z) = (leaf_at(rows, WIDTH0, x), field.Ef.new(x, most, two))
+            let wide = rows_at(rows, WIDTH0, z)
+            for i in 0..3u64 {
+                let (row, acc) = (rows[i * WIDTH0..(i + 1) * WIDTH0], field.Ef.ZERO)
+                for back in 1..=WIDTH0 { acc = acc.mul(z).add(field.Ef.from_base(row[WIDTH0 - back])) }
+                assert leaf[i] == base_horner(row, x)
+                assert wide[i] == acc
+            }
+        }
+    }
+}
+
+/// The caller's weights folded at the coins and paired with `poly`.
+fn fold_dense(weights: [field.Ef], coins: [field.Ef], poly: [field.Ef]) -> field.Ef {
+    let (e, acc) = (eq_table(coins), field.Ef.ZERO)
+    for t in 0..weights.len() { acc = acc.add(weights[t].mul(e[t % e.len()]).mul(poly[t >> coins.len()])) }
+    acc
+}
+
+fn open_transcript(root: transcript.Digest) -> transcript.Transcript<transcript.Keccak256> fails { Error } {
+    let param = transcript.Digest { bytes: [7; 32] }
+    let t = transcript.Transcript.init_with_mode<transcript.Keccak256>(0, 0, 0, param, transcript.Digest.ZERO, b"beep/test") catch {
+        e => fail .Transcript(e)
+    }
+    bind_root(mut t, b"root", root)?
+    t
+}
+
+struct Case { fold0: u64, weights: Vec<field.Ef>, claim: field.Ef, root: transcript.Digest, deep: Vec<u8>, proof: Vec<u8> }
+
+/// Prove that `weights` and `table` have their inner product, under `root` if there is one.
+fn prove(
+    table: [field.Fp], move weights: Vec<field.Ef>, fold0: u64, root: Option<transcript.Digest>, target: u64,
+) -> Case needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    let (claim, c) = (inner(table, weights), Committed.new<transcript.Keccak256>(Params.TEST, table, fold0)?)
+    defer c.release()
+    let bound = root ?? c.root()
+    let t = open_transcript(bound)?
+    let (deep, bytes) = c.deep(mut t)?
+    let _ = draw(mut t, b"caller", 0)?
+    let proof = c.open_within(mut t, deep, weights, claim, target)?
+    Case { fold0, weights: move weights, claim, root: bound, deep: move bytes, proof: move proof }
+}
+
+fn check(case: Case, weights: [field.Ef], deep: [u8], proof: [u8], claim: field.Ef) fails { Error } {
+    let t = open_transcript(case.root)?
+    let d = read_deep_rows(mut t, deep, case.fold0)?
+    let _ = draw(mut t, b"caller", 0)?
+    verify(Params.TEST, mut t, case.root, d, claim, proof, { coins, poly => Result.Ok(fold_dense(weights, coins, poly)) })?
+}
+
+/// The case itself holds, and no change of it does.
+fn check_mutations(case: Case) fails { Error } {
+    check(case, case.weights, case.deep, case.proof, case.claim)?
+    assert (try check(case, case.weights, case.deep, case.proof, case.claim.add(field.Ef.ONE))) is .Err(_)
+    let deep = case.deep.clone()
+    deep[5] ^= 1
+    assert (try check(case, case.weights, deep, case.proof, case.claim)) is .Err(_)
+    deep[5] ^= 1
+    deep.push(0)
+    assert (try check(case, case.weights, deep, case.proof, case.claim)) is .Err(.Encoding)
+    let (step, i, bad) = (1u64, 0u64, case.proof.clone())
+    while i < bad.len() {
+        bad[i] ^= 0x40
+        assert (try check(case, case.weights, case.deep, bad, case.claim)) is .Err(_)
+        bad[i] ^= 0x40
+        i += step
+        step = step * 3 / 2 + 1
+    }
+    let n = bad.len()
+    assert (try check(case, case.weights, case.deep, bad[..n - 1], case.claim)) is .Err(_)
+    bad.push(0)
+    assert (try check(case, case.weights, case.deep, bad, case.claim)) is .Err(_)
+}
+
+test "only canonical elements are read" {
+    let most = Reader.new(field.Fp.MINUS_ONE.to_be_bytes())
+    assert most.base()? == field.Fp.MINUS_ONE
+    let over = Reader.new(field.MODULUS_BE_BYTES)
+    assert (try over.base()) is .Err(.Encoding)
+}
+
+/// A suite whose leaves ignore their rows, and whose transcript ignores the answers of round 1. So a proof can change
+/// both, and only the relations are left to refuse it.
+struct Blind { inner: transcript.Keccak256, fresh: bool, off: bool }
+
+impl transcript.Hasher for Blind {
+    fn fresh() -> Blind { Blind { inner: transcript.Hasher.fresh<transcript.Keccak256>(), fresh: true, off: false } }
+    fn update(mut h: Blind, bytes: [u8]) {
+        // A frame starts with the byte of its domain.
+        if h.fresh && bytes == [transcript.Domain.Leaf.to_u8()] || bytes == b"beep/y1" { h.off = true }
+        h.fresh = false
+        if !h.off { h.inner.update(bytes) }
+    }
+    fn finalize(move h: Blind) -> transcript.Digest { transcript.Hasher.finalize(move h.inner) }
+}
+
+fn blind_transcript(root: transcript.Digest) -> transcript.Transcript<Blind> fails { Error } {
+    transcript.Transcript.init_with_mode<Blind>(0, 0, 0, root, root, b"beep/blind") catch { e => fail .Transcript(e) }
+}
+
+@timeout(ms: 300000)
+test "the last rows and answers are bound to the final polynomial" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let rng = Rng { state: 12 }
+        let (table, weights) = (rng.bases(size(FOLD)), rng.exts(size(FOLD)))
+        let (claim, c) = (inner(table, weights), Committed.new<Blind>(Params.TEST, table, FOLD)?)
+        defer c.release()
+        let t = blind_transcript(c.root())?
+        let (deep, answers) = c.deep(mut t)?
+        let proof = c.open(mut t, deep, weights, claim)?
+        let t = blind_transcript(c.root())?
+        let again = read_deep_rows(mut t, answers, FOLD)?
+        let v = replay(Params.TEST, mut t, c.root(), again, claim, proof)?
+        // The messages of round 0 and the root of round 1 come before its answers.
+        let (row, answer) = (v.q1.leaves[0], 144 * FOLD + 32)
+        for at in [proof.len(), row, row + 767 - 7, answer, answer + 72] {
+            let bad = proof.clone()
+            if at < bad.len() { bad[at + 7] ^= 1 }
+            let t = blind_transcript(c.root())?
+            let d = read_deep_rows(mut t, answers, FOLD)?
+            let result = try verify(Params.TEST, mut t, c.root(), d, claim, bad,
+                { coins, poly => Result.Ok(fold_dense(weights, coins, poly)) })
+            if at == proof.len() { assert result is .Ok(_) } else { assert result is .Err(.Rejected) }
+        }
+    }
+}
+
+/// The size of the table with `fold0` round-0 row bits.
+fn size(fold0: u64) -> u64 { WIDTH0 << fold0 }
+
+fn random_case(
+    seed: u64, fold0: u64,
+) -> Case needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    let rng = Rng { state: seed }
+    let table = rng.bases(size(fold0))
+    prove(table, rng.exts(size(fold0)), fold0, .None, std.u64.MAX)?
+}
+
+@timeout(ms: 300000)
+test "complete_and_sound_on_mutation" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        check_mutations(random_case(11, FOLD)?)?
+    }
+}
+
+@timeout(ms: 300000)
+test "rows64_complete_and_sound_on_mutation" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let case = random_case(21, 6)?
+        check_mutations(case)?
+        let other = case.weights.clone()
+        other[size(6) - 1] = other[size(6) - 1].add(field.Ef.ONE)
+        assert (try check(case, other, case.deep, case.proof, case.claim)) == .Err(.Rejected)
+    }
+}
+
+/// The same proof does not verify a different functional.
+@timeout(ms: 300000)
+test "other_weights_are_rejected" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let case = random_case(15, FOLD)?
+        let other = case.weights.clone()
+        other[SIZE - 1] = other[SIZE - 1].add(field.Ef.ONE)
+        assert (try check(case, other, case.deep, case.proof, case.claim)) == .Err(.Rejected)
+    }
+}
+
+/// A forger proves a different table's claim with challenges bound to the honest root: the round-0 openings do not
+/// authenticate.
+fn check_foreign(
+    seed: u64, fold0: u64,
+) needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    let (honest, rng) = (random_case(seed, fold0)?, Rng { state: seed + 1 })
+    let case = prove(rng.bases(size(fold0)), honest.weights.clone(), fold0, .Some(honest.root), std.u64.MAX)?
+    assert (try check(case, case.weights, case.deep, case.proof, case.claim)) is .Err(.Merkle(_))
+}
+
+@timeout(ms: 300000)
+test "foreign_table_under_honest_root_is_rejected" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        check_foreign(13, FOLD)?
+    }
+}
+
+@timeout(ms: 300000)
+test "rows64_foreign_table_under_honest_root_is_rejected" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        check_foreign(24, 6)?
+    }
+}
+
+@timeout(ms: 300000)
+test "false_claim_is_refused_by_the_prover" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let rng = Rng { state: 5 }
+        let c = Committed.new<transcript.Keccak256>(Params.TEST, rng.bases(SIZE), FOLD)?
+        defer c.release()
+        let t = open_transcript(transcript.Digest.ZERO)?
+        let (deep, _) = c.deep(mut t)?
+        assert (try c.open(mut t, deep, rng.exts(SIZE), field.Ef.ONE)) == .Err(.Rejected)
+    }
+}
+
+@timeout(ms: 300000)
+test "folded_terminal_binds_both_rounds" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let rng = Rng { state: 331 }
+        let (table, weights) = (rng.bases(SIZE), rng.exts(SIZE))
+        let (claim, c) = (inner(table, weights), Committed.new<transcript.Keccak256>(Params.TEST, table, FOLD)?)
+        defer c.release()
+        let t = open_transcript(c.root())?
+        let (deep, _) = c.deep(mut t)?
+        let before = t.fork()
+        let bytes = c.open_folded(mut t, deep, weights, claim)?
+        let root = c.root()
+        check_folded(before, root, deep, weights, bytes, claim)?
+        assert (try check_folded(before, root, deep, weights, bytes, claim.add(field.Ef.ONE))) is .Err(_)
+        let start = bytes.len() - 7 * 48
+        assert (try check_folded(before, root, deep, weights, bytes[..start], claim)) is .Err(_)
+        for i in 0..14u64 {
+            bytes[start + 24 * i + 23] ^= 1
+            assert (try check_folded(before, root, deep, weights, bytes, claim)) is .Err(_)
+            bytes[start + 24 * i + 23] ^= 1
+        }
+        bytes.push(0)
+        assert (try check_folded(before, root, deep, weights, bytes, claim)) is .Err(_)
+    }
+}
+
+fn check_folded(
+    before: transcript.Transcript<transcript.Keccak256>, root: transcript.Digest, deep: Deep, weights: [field.Ef],
+    proof: [u8], claim: field.Ef,
+) fails { Error } {
+    let t = before.fork()
+    verify_folded(Params.TEST, mut t, root, deep, claim, proof, { coins, eq => Result.Ok(fold_dense(weights, coins, eq)) })?
+}
+
+/// A reachable length target changes the last nonce and nothing before it. An unreachable one falls back to new round-0
+/// nonces and returns the shortest opening. The verifier accepts both.
+@timeout(ms: 300000)
+test "rows64_a_length_target_moves_the_last_nonce_first" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let rng = Rng { state: 27 }
+        let (table, weights) = (rng.bases(size(6)), rng.exts(size(6)))
+        let case = prove(table, weights.clone(), 6, .None, std.u64.MAX)?
+        let n = case.proof.len()
+        assert prove(table, weights.clone(), 6, .None, n)?.proof == case.proof
+        // One byte shorter: another nonce of the last round suffices.
+        let shorter = prove(table, weights.clone(), 6, .None, n - 1)?
+        assert shorter.proof.len() < n
+        let same = 0u64
+        while same < shorter.proof.len() && shorter.proof[same] == case.proof[same] { same += 1 }
+        assert same > n / 2
+        check(case, weights, shorter.deep, shorter.proof, case.claim)?
+        // Nothing meets a target of zero: the shortest of all attempts.
+        let best = prove(table, weights.clone(), 6, .None, 0)?
+        assert best.proof.len() <= shorter.proof.len()
+        assert prove(table, weights.clone(), 6, .None, best.proof.len())?.proof.len() == best.proof.len()
+        check(case, weights, best.deep, best.proof, case.claim)?
+    }
+}
+
+/// Leaves of 64 rows, one more round-0 message than the `2^17` table.
+@timeout(ms: 300000)
+test "rows64_proof_is_longer_by_the_extra_rows" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        assert random_case(22, 6)?.proof.len() > random_case(23, FOLD)?.proof.len()
+    }
+}
+
+test "rows64_the_seventeen_variable_table_is_refused" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let rng = Rng { state: 26 }
+        match try Committed.new<transcript.Keccak256>(Params.TEST, rng.bases(SIZE), 6) {
+            .Ok(c) => {
+                c.release()
+                assert false
+            }
+            .Err(e) => assert e == .Params
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "production_domains_have_distinct_points" {
+    provide { std.tasks.PoolTasks, transcript.Grinder.Cpu, Domains.Hashed, Encoder.Cpu } {
+        let points = Points.new()
+        for all in [points.first[..], points.second[..]] {
+            let v = Vec.with_capacity<u64>(all.len())
+            for x in all { v.push(x.to_u64()) }
+            v.sort_unstable()
+            for i in 1..v.len() { assert v[i - 1] != v[i] }
+            assert v[v.len() - 1] < 1u64 << 63
+        }
+    }
+}

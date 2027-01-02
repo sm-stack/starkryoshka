@@ -1,0 +1,308 @@
+/// The linear algebra of the masks: what the opened rows and the revealed values can show.
+namespace membership
+
+fn limbs_of(values: [leanvm_verifier.E]) -> Vec<[u64; 3]> {
+    let out = Vec.with_capacity<[u64; 3]>(values.len())
+    for x in values { out.push(x.limbs()) }
+    out
+}
+
+fn elements(values: [[u64; 3]]) -> Vec<leanvm_verifier.E> {
+    let out = Vec.with_capacity<leanvm_verifier.E>(values.len())
+    for x in values { out.push(leanvm_verifier.E.from_limbs(x)) }
+    out
+}
+
+fn eq_table(point: [[u64; 3]]) -> Vec<[u64; 3]> needs { leanvm_verifier.Trace } {
+    limbs_of(leanvm_verifier.eq_kernel(elements(point)))
+}
+
+priv fn rank(matrix: [Vec<[u64; 3]>]) -> u64 {
+    let (rows, n) = (matrix.to_vec(), 0u64)
+    for i in 0..matrix[0].len() {
+        let pivot = n
+        while pivot < rows.len() && rows[pivot][i] == ZERO3 { pivot += 1 }
+        if pivot == rows.len() { continue }
+        rows.swap(n, pivot)
+        let p = rows[n].clone()
+        let inverse = inverse3(p[i])
+        for r in n + 1..rows.len() {
+            let scale = mul3(rows[r][i], inverse)
+            for j in 0..p.len() { rows[r][j] = add3(rows[r][j], mul3(scale, p[j])) }
+        }
+        n += 1
+    }
+    n
+}
+
+/// The Moore matrix of a row. Its rank is the rank of the elements over GF(2^64).
+priv fn conjugates(row: [[u64; 3]]) -> Vec<Vec<[u64; 3]>> {
+    let rows: Vec<Vec<[u64; 3]>> = [row.to_vec()]
+    for i in 0..2u64 {
+        let next = rows[i].clone()
+        for j in 0..next.len() {
+            for _ in 0..64u64 { next[j] = mul3(next[j], next[j]) }
+        }
+        rows.push(next)
+    }
+    rows
+}
+
+priv fn selected(row: [[u64; 3]], groups: [u64]) -> Vec<[u64; 3]> {
+    let out = Vec.with_capacity<[u64; 3]>(groups.len())
+    for g in groups { out.push(row[g]) }
+    out
+}
+
+priv fn restrict(rows: [Vec<[u64; 3]>], groups: [u64]) -> Vec<Vec<[u64; 3]>> {
+    let out: Vec<Vec<[u64; 3]>> = []
+    for row in rows { out.push(selected(row, groups)) }
+    out
+}
+
+/// `(i, a + i^2, b i)` for `i = 1, 2, ..`.
+priv fn coins(n: u64, a: u64, b: u64) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = []
+    for i in 1..=n { out.push([i, a + i * i, b * i]) }
+    out
+}
+
+test "dense basis and pruned separation" { provide { leanvm_verifier.Trace.Off } { check_separation() } }
+
+priv fn check_separation() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    let (alpha, p): (Vec<[u64; 3]>, Vec<[u64; 3]>) = (coins(6, 11, 7), [])
+    for i in 1..=5u64 { p.push([i + 5, i * i, 3]) }
+    let weights = eq_table(alpha[1..])
+    // The four dense partner weights span the cubic field over its base. In T the three free limb slots modulo the kernel
+    // are independent.
+    let dense = selected(weights, DENSE)
+    for i in 0..4u64 { dense[i] = mul3(dense[i], alpha[0]) }
+    assert rank(conjugates(dense)) == 3
+    let fw = eq_table(LIMBS[..2])
+    assert rank(conjugates(fw)) == 3
+    assert add3(add3(fw[0], fw[2]), fw[3]) == ZERO3
+    // Five partial evaluations must be independent modulo the three conjugate equations for the folded column.
+    let rows = conjugates(weights)
+    for j in 0..5u64 {
+        let at = alpha[1..=j].to_vec()
+        for x in p[j..] { at.push(x) }
+        rows.push(eq_table(at))
+    }
+    assert rank(rows) == 8
+    let partners = DENSE[..].to_vec()
+    for g in SHORT { partners.push(g) }
+    assert rank(restrict(rows, partners)) == 8
+    assert rank(restrict(rows, [0, 1, 2, 3, 4, 5, 6, 7])) < 8
+}
+
+/// The four maximal minors give a dependence over GF(2^64) between four elements.
+priv fn dependence(v: [[u64; 3]; 4]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4u64 {
+        let (a, b, c) = (v[(i + 1) % 4], v[(i + 2) % 4], v[(i + 3) % 4])
+        out[i] = mul1(a[0], mul1(b[1], c[2]) ^ mul1(b[2], c[1])) ^ mul1(a[1], mul1(b[2], c[0]) ^ mul1(b[0], c[2]))
+            ^ mul1(a[2], mul1(b[0], c[1]) ^ mul1(b[1], c[0]))
+    }
+    out
+}
+
+test "pruned views cancel on encoded rows" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        for n in [18u64, 20] {
+            check_views(n, leanpcs.schedule<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(n)?)?
+            check_views(n, leanpcs.schedule<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(n)?)?
+        }
+    }
+}
+
+/// Change the data in group 4 and compensate with three dense partners. The same lane relation kills every coefficient of
+/// the first folded polynomial. `n = 18` is `W`, `n = 20` is `T`.
+priv fn check_views(
+    n: u64, config: leanvm_verifier.WhirConfig,
+) needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } fails { leanvm_verifier.VerifierError } {
+    let (copy, d, weights, lanes) = (n == 20, n - 6, eq_table(coins(6, 11, 7)), [8u64, 1, 3, 5])
+    let mix = dependence([weights[8], weights[1], weights[3], weights[5]])
+    assert mix[0] != 0
+    let (size, run): (u64, u64) = (1 << d, 1 << if copy { d - 2 } else { d - 1 })
+    let point: Vec<[u64; 3]> = []
+    for i in 1..=d { point.push([i + 5, i * i, 3]) }
+    if copy { point[d - 2] = LIMBS[0] }
+    point[d - 1] = if copy { LIMBS[1] } else { ONE3 }
+    let low = eq_table(point[..2])
+    let data = dependence([low[0], low[1], low[2], low[3]])
+    assert data[0] != 0
+    assert config.shape.order == .Ascending
+    let coset = (1u64 << config.log_inv_rates[0]) - 1
+    let at = leanvm_verifier.Subspace.new(d).at(leanvm_verifier.K.new(coset << d))
+    let (w1, w2) = (at[d - 1].limb(), at[d - 2].limb())
+    // Throughout the queried subspace the high bits are fixed. Cancel the high half of W with its low half, or slot 0 of T
+    // with a multiple of the limb kernel (slots 0, 2, 3).
+    let (scale, rows) = (if copy { inverse1(1 ^ w1 ^ mul1(w2, w1)) } else { w1 }, Vec.filled(64 * size, 0u64))
+    for l in 0..4u64 {
+        let (lane, delta) = (lanes[l], Vec.filled(size, 0u64))
+        assert if copy { t_lane_masked(lane) } else { w_lane_masked(lane) }
+        for x in 0..4u64 {
+            let value = mul1(mix[l], data[x])
+            let scaled = mul1(value, scale)
+            if copy {
+                delta[x] = value ^ scaled
+                delta[2 * run + x] = scaled
+                delta[3 * run + x] = scaled
+            } else {
+                delta[run + x] = value
+                delta[x] = scaled
+            }
+        }
+        // Zero in every lane implies an identical claim and identical partial lane evaluations, the six rounds included.
+        assert leanvm_verifier.multilinear_eval(leanvm_verifier.base_table(delta), elements(point))? == leanvm_verifier.E.ZERO
+        for i in 0..size { rows[64 * i + lane] = delta[i] }
+    }
+    for i in 0..size {
+        let sum = ZERO3
+        for lane in lanes { sum = add3(sum, scale3(weights[lane], rows[64 * i + lane])) }
+        assert sum == ZERO3
+    }
+    leanvm_verifier.encode_rows(mut rows, 64, d, coset)
+    assert std.slice.all(rows[..64 * config.queries[0]], { v => v == 0 })
+    assert std.slice.any(rows[64 * run..], { v => v != 0 })
+}
+
+test "the kernel is nonzero on every encoding coset" { provide { leanvm_verifier.Trace.Off } { check_kernel() } }
+
+/// Both normalized polynomials vanish on the low `d - 2` bits, so their values are constant on each such coset.
+priv fn check_kernel() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    for d in 14..=22u64 {
+        let space = leanvm_verifier.Subspace.new(d)
+        for rate in [1u64, 2, 4] {
+            for coset in 0..1u64 << (rate + 2) {
+                let w = space.at(leanvm_verifier.K.new(coset << (d - 2)))
+                let (lo, hi) = (w[d - 2].limb(), w[d - 1].limb())
+                assert 1 ^ hi ^ mul1(lo, hi) != 0
+                // Swapping the limb bits would kill this coset.
+                if coset == 1 { assert 1 ^ lo ^ mul1(lo, hi) == 0 }
+            }
+        }
+    }
+}
+
+test "an unopened block has nine free words" { provide { leanvm_verifier.Trace.Off } { check_block() } }
+
+/// The polynomial `prod (x + q)` vanishes on every opened row. In `W` put it in the low half, in `T` multiply it by the
+/// slot kernel. Neither move changes the in-lane evaluation of the claim. The other masked lanes must still be able to
+/// cancel the folded polynomial.
+priv fn check_block() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    let weights = eq_table(coins(6, 3, 71))
+    for table in 0..2u64 {
+        let other: Vec<[u64; 3]> = []
+        for i in 9..64u64 {
+            if if table == 0 { w_lane_masked(i) } else { t_lane_masked(i) } { other.push(weights[i]) }
+        }
+        assert rank(conjugates(other)) == 3
+    }
+    let (queries, shift) = (345u64, 1u64)
+    assert queries < 1u64 << R
+    for q in 0..queries { shift = mul1(shift, 0x2def ^ q) }
+    assert shift != 0
+}
+
+test "the first leaf block of Poseidon2 is masked" { provide { std.tasks.PoolTasks } { check_first_block() } }
+
+priv fn images(seed: u8) -> [Vec<u64>; 2] needs { std.tasks.Tasks } {
+    let (data, column) = (Vec.filled(1u64 << 16, 1u64), Vec.filled(1u64 << 15, ONE3))
+    [masked_witness(data, [seed; 32], .Pruned), copy_table(column, column, column, ONE3, [seed; 32], .Pruned)]
+}
+
+/// Pin the actual nine input words, group 4 of `T` included. Change the mask seed with the data held fixed and check both
+/// images.
+priv fn check_first_block() needs { std.tasks.Tasks, std.test.Asserts } {
+    let (a, b) = (images(3), images(4))
+    let order: leanvm_verifier.LeafOrder = .Ascending
+    for i in 0..9u64 {
+        let lane = order.lane(i, 64)
+        assert lane == i
+        assert w_lane_masked(lane) && t_lane_masked(lane)
+        for table in 0..2u64 {
+            // At evaluation position zero the novel basis selects coefficient 0.
+            let at = lane * (a[table].len() / 64)
+            assert a[table][at] != b[table][at]
+        }
+    }
+}
+
+test "the tables are laid out" {
+    provide { std.tasks.PoolTasks } {
+        check_layout(.Full)
+        check_layout(.Pruned)
+    }
+}
+
+priv fn check_layout(mode: Mode) needs { std.tasks.Tasks, std.test.Asserts } {
+    let (m, n, key, full) = (18u64, 1u64 << 17, [5u8; 32], mode == .Full)
+    let (data, column) = (Vec.with_capacity<u64>(2 * n), Vec.with_capacity<[u64; 3]>(n))
+    for j in 0..2 * n { data.push(1 + j) }
+    for j in 0..n { column.push([1 + j, 2, 3]) }
+    let (w, t) = (masked_witness(data, key, mode), copy_table(column, column, column, ONE3, key, mode))
+    let (half, run, good) = (n / 16, n / 8, true)
+    for lane in 0..64u64 {
+        let (group, odd) = (lane / 2, lane % 2)
+        let (wide, block) = (full || dense(group), 2 * lane * half)
+        let masked = full || w_lane_masked(lane)
+        for i in 0..half {
+            good = good && (w[block + i] != 0) == (masked && (full || i < RUN))
+            let high = w[block + half + i]
+            good = good && if odd == 0 { high == data[group * half + i] } else { (high != 0) == (masked && (wide || i < H_RUN)) }
+        }
+        for x in 0..run {
+            let slots: [u64; 4] = [0; 4]
+            for f in 0..4u64 { slots[f] = t[kernel_index(m, f, odd, group, x)] }
+            let hidden = (full || t_lane_masked(lane)) && (wide || x < RUN)
+            good = good && (slots[3] != 0) == hidden
+            if odd == 1 {
+                for f in 0..3u64 { good = good && (slots[f] != 0) == hidden }
+            } else {
+                let expected = if group < 24 { column[(group % 8) * run + x] } else if group == 24 && x == 0 { ONE3 } else { ZERO3 }
+                good = good && [slots[0] ^ slots[3], slots[2] ^ slots[3], slots[1]] == expected
+            }
+        }
+    }
+    assert good
+    let (in_w, in_t) = (0u64, 0u64)
+    for lane in 0..64u64 {
+        if w_lane_masked(lane) { in_w += 1 }
+        if t_lane_masked(lane) { in_t += 1 }
+    }
+    assert in_w == 42 && in_t == 35
+}
+
+@timeout(ms: 120000)
+test "revealed values are uniform by the padding rows" { provide { std.tasks.PoolTasks } { check_padding() } }
+
+priv fn check_padding() needs { std.tasks.Tasks, std.test.Asserts } {
+    let s: [u64; 3] = [5, 31, 123]
+    for log in 14..=22u64 {
+        let n = 1u64 << log
+        // Only the last sixteen rows enter the rank calculation. Keep the full transform cross-check for the smaller domains.
+        let start = if log <= 17 { 0 } else { n - 16 }
+        let (cells, matrix): (Vec<u64>, Vec<Vec<[u64; 3]>>) = (Vec.filled(4 * (n - start), 0), [])
+        pad(mut cells, n - start - 16, [7; 32])
+        let z = chain3(s, log + 2)[log + 1]
+        for r in n - 16..n {
+            // Z' has derivative one. The two evaluation weights are therefore Z'(s)/(s + point(2r + j)).
+            let (at, weights) = (4 * (r - start), [ZERO3; 2])
+            for j in 0..2u64 { weights[j] = mul3(z, inverse3(add3(s, [point(2 * r + j), 0, 0]))) }
+            let (a, b, factor) = (weights[0], weights[1], 1 ^ cells[at])
+            let (delta, row): ([[u64; 3]; 3], Vec<[u64; 3]>) = ([scale3(b, factor), a, add3(scale3(a, factor), b)], [])
+            for i in 0..9u64 { row.push([delta[i / 3][i % 3], 0, 0]) }
+            matrix.push(row)
+            if start == 0 && r == n - 1 {
+                let wiring = Vec.filled(4 * n, 0u64)
+                let before = revealed(columns(cells), wiring, s)
+                cells[at + 2] ^= 1
+                cells[at + 3] ^= factor
+                let after = revealed(columns(cells), wiring, s)
+                for i in 0..3u64 { assert delta[i] == add3(before[i], after[i]) }
+            }
+        }
+        assert rank(matrix) == 9
+    }
+}

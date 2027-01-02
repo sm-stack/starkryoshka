@@ -1,0 +1,217 @@
+/// The one opening behind all proofs. Keeps the transitions of the transcript in wire order.
+namespace whir
+
+fn Committed.open<
+    B: Hashing<D> + Backend<D, C>, D: std.Copy + std.Eq + std.Storable + std.Shareable + std.Portable,
+    C: transcript.Coins<D> + std.Storable,
+>(
+    move c: Committed<B, D>, context: D, claims: [Claim], linear: Option<LinearClaim>, request: Option<Request>,
+) -> (Vec<u8>, D) needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator } fails { Error } {
+    let (roots, residents, algebraic) = (c.roots(), c.residents(), Hashing.algebraic<B>())
+    let Committed { params: p, witness, setup } = move c
+    let Oracle { table: main, tree } = move witness
+    let (held, pinned, fixed): (Option<Commitment<B, D>>, Option<Commitment<B, D>>, Table) = (.Some(move tree), .None, .Borrowed([]))
+    defer if move held is .Some(t) { t.release() }
+    defer if move pinned is .Some(t) { t.release() }
+    if move setup is .Some(o) {
+        let Oracle { table, tree } = move o
+        fixed = move table
+        put(mut pinned, move tree)
+    }
+    let pruned = if held is .Some(t) { t.pruned } else { false }
+    let on_device = main.view().len() == 0 || pinned.is_some() && fixed.view().len() == 0
+    if on_device && !(request is .Some(Request { functional: .Tensors(_), .. })) { fail .Params }
+
+    let s = Statement { context, setup_root: roots.1, witness_root: roots.0, claims, linear }
+    let setup_value: Option<field.Ef> = .None
+    if linear is .Some(l) && pinned.is_some() { setup_value = .Some(setup_inner(p, fixed.view(), l)?) }
+    let values: Option<(field.Ef, field.Ef)> = .None
+    if request is .Some(r) { values = .Some((r.direct.witness, r.direct.setup)) }
+    let st = initialize<B, D, C>(p, s, setup_value, values)?
+    let (f, coins) = (Folding.new(), Vec.filled(p.n().to_u64(), field.Ef.ZERO))
+    defer f.close()
+    let pair: Option<(u64, u64)> = .None
+    if residents[0] is .Some(a) && residents[1] is .Some(b) { pair = .Some((b, a)) }
+    if request is .Some(Request { functional: .Tensors(terms), .. }) {
+        // The point claim is the coefficient in slot zero.
+        f.terms.push(Factored { rows: [field.Ef.ONE], cols: [field.Ef.ONE], sum: [] })
+        for t in terms {
+            let cols = t.cols.to_vec()
+            for j in 0..cols.len() { cols[j] = cols[j].mul(st.beta) }
+            f.terms.push(Factored { rows: t.rows.to_vec(), cols, sum: [] })
+        }
+        let timer = transcript.phase("whir_lazy")
+        f.contract([main.view(), fixed.view()], st.alpha, terms[0].rows.len(), pair, st.claim)?
+        timer.finish()
+    } else {
+        f.table = Scalar.widen(main.view())
+        let second = fixed.view()
+        for j in 0..second.len() { f.table[j] = f.table[j].add(st.alpha.scale(second[j])) }
+        f.weight = weights_of(p, s, st.beta)
+        if request is .Some(Request { functional: .Dense(w), .. }) {
+            for j in 0..w.len() { f.weight[j] = f.weight[j].add(st.beta.mul(w[j])) }
+        }
+        if inner(f.table, f.weight) != st.claim { fail .Claim }
+    }
+
+    let (out, kept, used): (Vec<u8>, Vec<field.Ef>, u64) = ([], [], 0)
+    if setup_value is .Some(v) { push_cubic(mut out, v) }
+    let (zk, rank) = (p.zk(), Rank { columns: [], paired: true, rows: [], remaining: 0 })
+    if zk { rank = Rank.new(p, f.weight, linear) }
+    for i in 0..p.rounds() {
+        let (last, begin, round) = (i + 1 == p.rounds(), used, i.to_u32())
+        used += p.k(i).to_u64()
+        let (before, len) = (rank.columns.clone(), 1u64 << (p.n().to_u64() - used))
+        // A private certificate reads individual weights at every fold.
+        if !zk { f.offload(used - begin)? }
+        let timer = transcript.phase("whir_rounds")
+        for step in begin..used {
+            let msg = f.messages()?
+            for v in msg { push_cubic(mut out, v) }
+            coins[step] = sumcheck<D, C>(mut st.t, step.to_u32(), msg, mut st.claim, zk)?
+            if zk { rank.fold(f.weight, coins[step])? }
+            f.fold(coins[step])?
+        }
+        timer.finish()
+
+        // The next commitment, if all of this stays on the device.
+        let next: Option<Commitment<B, D>> = .None
+        defer if move next is .Some(t) { t.release() }
+        let domain: Option<u32> = .None
+        if !last && algebraic && p.k(i + 1) == 4 && p.frontier_depth == 0 { domain = .Some(p.domain(i + 1)) }
+        if f.terms.len() == 0 {
+            if domain is .Some(log) && f.sessions.len() > 0 {
+                let timer = transcript.phase("whir_commit")
+                if Accelerator.commit_session(f.sessions[0], log)? is .Some(t) { put(mut next, Commitment.resident(t, pruned)) }
+                timer.finish()
+            }
+            if !f.resident || next.is_none() { f.read(len, 0)? }
+        } else {
+            // On the device, the first term still is a single weight.
+            f.read(len, f.terms[1].rows.len() >> (used - begin))?
+            let timer = transcript.phase("whir_finish")
+            let device: Option<((u64, u64), u32)> = .None
+            if domain is .Some(log) && pair is .Some(trees) { device = .Some((trees, log)) }
+            let folded = f.expand([main.view(), fixed.view()], st.alpha, coins[begin..used], device)?
+            if folded is .Some(t) { put(mut next, Commitment.resident(t, pruned)) }
+            timer.finish()
+        }
+
+        let (points, answers): (Vec<field.Ef>, Vec<field.Ef>) = ([], [])
+        if last {
+            let prefix = len
+            if request is .Some(r) { prefix = r.direct.prefix ?? len }
+            if prefix == 0 || prefix > len || std.slice.any(f.table[prefix..], { v => v != field.Ef.ZERO }) { fail .Claim }
+            for v in f.table[..prefix] { push_cubic(mut out, v) }
+            st.t.absorb_fields(b"closing", round, f.table) catch { e => fail .Transcript(e) }
+            if zk { rank.terminal(len) }
+        } else {
+            let timer = transcript.phase("whir_commit")
+            if next.is_none() {
+                // Give up the buffer first. The transform needs more.
+                f.spare = []
+                put(mut next, Commitment.new<B, field.Ef, D>(p, i + 1, tree_id(i + 1), f.table, pruned)?)
+            }
+            timer.finish()
+            let root = if next is .Some(t) { t.root.clone() } else { Hashing.zero<B>() }
+            out.push_bytes(Hashing.encode<B>(root))
+            st.t.absorb_digest(b"root", round + 1, root) catch { e => fail .Transcript(e) }
+            let point = ood<D, C>(mut st.t, round + 1, len.trailing_zeros().to_u32(), p.domain(i + 1))?
+            let timer = transcript.phase("whir_ood")
+            let answer = if f.resident { Accelerator.evaluate(f.sessions[0], point)? } else { parallel_horner(f.table, point) }
+            timer.finish()
+            if zk { rank.ood(point) }
+            points.push(point)
+            answers.push(answer)
+            push_cubic(mut out, answer)
+            st.t.absorb_field(b"answer", round + 1, answer) catch { e => fail .Transcript(e) }
+        }
+
+        let timer = transcript.phase("whir_grind")
+        let nonce = transcript.grind<D, C>(mut st.t, round, p.grinding_bits_queries.at(i)) catch { e => fail .Transcript(e) }
+        timer.next("whir_open")
+        out.push_u64_be(nonce)
+        let queries = Queries.sample<D, C>(mut st.t, p, i)?
+        let (rows, setup_rows) = (out.len(), 0u64)
+        if held is .Some(t) {
+            if i == 0 { t.open(main.view(), p, i, queries.sorted, 0, mut out)? } else { t.open(kept, p, i, queries.sorted, 0, mut out)? }
+        }
+        setup_rows = out.len()
+        if pinned is .Some(t) { t.open(fixed.view(), p, i, queries.sorted, p.frontier_depth.to_u32(), mut out)? }
+        let dual = pinned.is_some()
+        // Both trees and their tables go before the copy of the next one.
+        if std.mem.replace(mut held, .None) is .Some(t) { t.release() }
+        if std.mem.replace(mut pinned, .None) is .Some(t) { t.release() }
+        main = .Borrowed([])
+        fixed = .Borrowed([])
+        timer.finish()
+        if zk {
+            for index in queries.sorted { rank.coset(before, base_point(p, i, index)?, 1u64 << p.k(i), last) }
+        }
+        if std.mem.replace(mut next, .None) is .Some(t) {
+            kept = if t.handle().is_some() { [] } else { f.table.clone() }
+            put(mut held, move t)
+        } else if !algebraic {
+            continue
+        }
+
+        let opened = points.len()
+        if algebraic && Accelerator.present() {
+            // The emitted rows are the exact evaluations needed for the shift constraints, including repeated draws and
+            // dual tables. The host may have no other copy.
+            let (coset, size) = (Coset.new(p, i)?, (if i == 0 { field.BASE_BYTES } else { field.EXT_BYTES }) << p.k(i))
+            for j in 0..queries.draws.len() {
+                let pos = size * queries.position(j)?
+                let (x, inverse) = coset.pair(queries.draws[j])
+                let second: Option<u64> = if dual { .Some(setup_rows + pos) } else { .None }
+                answers.push(coset.read_fold(out, rows + pos, i == 0, second, st.alpha, inverse, coins[begin..used])?)
+                points.push(field.Ef.from_base(x.pow(1u64 << p.k(i))))
+            }
+        } else {
+            let shifts: Vec<field.Fp> = []
+            for index in queries.draws { shifts.push(base_point(p, i, index)?.pow(1u64 << p.k(i))) }
+            let table = f.table[..]
+            for v in std.tasks.par_map_dynamic(shifts, 1, { x => horner_base(table, x) }) { answers.push(v) }
+            for x in shifts { points.push(field.Ef.from_base(x)) }
+        }
+        st.t.absorb_fields(b"shift", round, answers[opened..]) catch { e => fail .Transcript(e) }
+        let gamma = st.t.challenge_field(b"gamma", round) catch { e => fail .Transcript(e) }
+        let timer = transcript.phase("whir_combine")
+        f.combine(mut st.claim, gamma, points, answers)?
+        // Return small pairs before the next block would underfill a reduction.
+        if !last && len <= 4096 && f.resident { f.read(len, 0)? }
+        timer.finish()
+        // Only public data remain. Reduce the final evaluations and the residual inner product together, with no new
+        // oracle.
+        if last { finish<D, C>(mut st, mut out, used, mut f)? }
+    }
+    if zk { rank.verify()? }
+    (move out, st.t.state())
+}
+
+/// Fill a slot. Assignment cannot, since it would drop a linear value.
+fn put<B, D: std.Storable>(mut slot: Option<Commitment<B, D>>, move tree: Commitment<B, D>) needs { std.sys.Fs, Accelerator } {
+    if std.mem.replace(mut slot, .Some(move tree)) is .Some(t) { t.release() }
+}
+
+/// A polynomial at a base point.
+fn horner_base(f: [field.Ef], x: field.Fp) -> field.Ef {
+    let v = field.Ef.ZERO
+    for back in 1..=f.len() { v = v.scale(x).add(f[f.len() - back]) }
+    v
+}
+
+fn finish<D, C: transcript.Coins<D> + std.Storable>(
+    mut st: Start<C>, mut out: Vec<u8>, used: u64, mut f: Folding,
+) needs { std.tasks.Tasks } fails { Error } {
+    let step = used.to_u32()
+    while f.table.len() > 1 {
+        let msg = messages(f.table, f.weight)
+        for v in msg { push_cubic(mut out, v) }
+        let x = sumcheck<D, C>(mut st.t, step, msg, mut st.claim, false)?
+        fold(mut f.table, mut f.spare, x)
+        fold(mut f.weight, mut f.spare, x)
+        step += 1
+    }
+    if f.table[0].mul(f.weight[0]) != st.claim { fail .Relation }
+}

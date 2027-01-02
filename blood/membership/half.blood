@@ -1,0 +1,281 @@
+/// The pole condition of the half-domain membership proof, whose gate and pins are merged into the quotient with the fixed
+/// constant `Y^3`.
+///
+/// **Labels.** Cell `c` of a domain of `n = 2^m` cells sits at position `c >> 1` of the column `u` or `v` ([[column]]) over
+/// `T' = span(beta_0 .. beta_(m-2))`, and its label is `point(c >> 1) + column(c) gamma`, `gamma = beta_(m-1)`: a bijection of
+/// the cells onto `span(beta_0 .. beta_(m-1))`. Row `r`'s cells `X, Y, C, V` (`4r .. 4r + 3`) are `u(y)`, `v(y)`, `v(y + 1)`,
+/// `u(y + 1)` at `y = point(2r)`, in `R' = span(beta_1 .. beta_(m-2))`. The copy argument pairs, at each point `y` of `T'`,
+/// the cells `u(y)` and `v(y + 1)`: a row's `X` and `C` (the gate's product) at its own point.
+///
+/// **The errors' part.** On `T'` the identity forces `sum_T' h = A(alpha) + Y^3 B(alpha)`, with
+///
+///   `B(alpha) = sum_r Z_R'(1) G_r / [D(X_r) D(C_r)] + sum_p (Z'/Z_P')(p) (u(p) + v(p)) / D(p)`,
+///
+/// `D(c) = (alpha + l(c)) (alpha + l(sigma c))`, `G_r` row `r`'s gate error, `p` the pinned cells. Each error term **owns**
+/// the edges `c -> sigma c` of the cells in its denominator: a row's term its `X` and `C` cells' edges, a pin's its cell's
+/// ([[owner]]). **Lemma**: if at some cell exactly one term whose error is not yet known to be zero owns one of the cell's
+/// two edges (in and out), that term's top coefficient at the cell's label is its error times a nonzero constant, and
+/// nothing else has a pole there, so `B = 0` forces that error to zero. [[peel]] applies the lemma until nothing changes:
+/// when it leaves no term, `B = 0` forces every gate and pin error to zero. [[seeded]] states the same condition by cycles,
+/// an independent computation of it.
+///
+/// Adapted from leanEthereum/leanPCS 67e63be3, MIT OR Apache-2.0.
+namespace membership
+
+/// The column of a cell: `0` (`u`) for roles `X, V`, `1` (`v`) for roles `Y, C`.
+@inline
+pub fn column(cell: u64) -> u64 { (cell ^ (cell >> 1)) & 1 }
+
+/// The cell at a position of a column, the inverse of [[label_index]]: row `position >> 1`, role `X, Y` at an even position
+/// (`u`, `v`), `V, C` at an odd one.
+@inline
+pub fn cell_at(position: u64, column: u64) -> u64 { 2 * position + (column ^ (position & 1)) }
+
+/// The index of a cell's label among `cells = 2^m` cells: `(cell >> 1) | column(cell) << (m - 1)`.
+@inline
+pub fn label_index(cell: u64, cells: u64) -> u64 { (cell >> 1) | (column(cell) * (cells >> 1)) }
+
+/// A cell's label: `point(cell >> 1)`, plus `gamma = beta_(m-1)` for a `v`-cell.
+@inline
+pub fn label(cell: u64, cells: u64) -> u64 { point(label_index(cell, cells)) }
+
+/// An error term of `B`: a row's gate, or an anchor's pin.
+@derive(Copy, Eq, Show)
+pub enum Term {
+    Gate(u64)
+    Pin(u64)
+}
+
+/// The cells whose edges a term owns: a row's `X` and `C` cells, which are the copy slot at its point, or a pin's cell.
+pub fn Term.edges(t: Term) -> Vec<u64> {
+    match t {
+        .Gate(r) => [4 * r, 4 * r + 2]
+        .Pin(k) => [pinned_cell(k)]
+    }
+}
+
+/// The term owning the edge out of a cell, if any, for the pins of the first [[PUBLIC_ROWS]] rows.
+pub fn owner(cell: u64) -> Option<Term> {
+    if cell % 2 == 0 { return .Some(.Gate(cell / 4)) }
+    if cell % 4 == 3 && cell / 4 < PUBLIC_ROWS { .Some(.Pin(cell / 4)) } else { .None }
+}
+
+/// Its number: the gates are `0 .. rows`, then the pins.
+fn Term.id(t: Term, rows: u64) -> u64 {
+    match t {
+        .Gate(r) => r
+        .Pin(k) => rows + k
+    }
+}
+
+fn Term.from_id(id: u64, rows: u64) -> Term { if id < rows { .Gate(id) } else { .Pin(id - rows) } }
+
+/// No term.
+const UNOWNED: u64 = 0xffff_ffff_ffff_ffff
+
+/// The number of a cell's [[owner]], or [[UNOWNED]].
+@inline(always)
+fn owner_id(cell: u64, rows: u64) -> u64 {
+    if cell % 2 == 0 { return cell / 4 }
+    if cell % 4 == 3 && cell / 4 < PUBLIC_ROWS { rows + cell / 4 } else { UNOWNED }
+}
+
+/// What [[peel]] found.
+@derive(Eq, Show)
+pub struct Peeling {
+    /// The error terms: one gate a row and one a pin.
+    pub terms: u64
+    /// The terms the lemma forces to zero.
+    pub resolved: u64
+    /// Of those, the ones forced at a double pole: a cell whose two edges the term owns, a fixed point included.
+    pub at_double_poles: u64
+    /// The first terms left, if any.
+    pub left: Vec<Term>
+}
+
+/// Whether `B = 0` forces every error to zero by the lemma.
+pub fn Peeling.complete(p: Peeling) -> bool { p.resolved == p.terms }
+
+/// Each cell's predecessor on its cycle.
+fn predecessors(sigma: [u32]) -> Vec<u32> {
+    let pred = Vec.filled(sigma.len(), 0u32)
+    for c in 0..sigma.len() { pred[sigma[c].to_u64()] = c.to_u32() }
+    pred
+}
+
+/// The lemma applied until nothing changes, on the wiring `sigma`. A cell whose edges, from its predecessor and to its
+/// successor, have exactly one owner not yet resolved resolves it. Resolving a term examines the ends of its edges again.
+pub fn peel(sigma: [u32]) -> Peeling requires sigma.len() % 4 == 0 && sigma.len() / 4 >= PUBLIC_ROWS {
+    let (cells, rows) = (sigma.len(), sigma.len() / 4)
+    let (terms, pred) = (rows + PUBLIC_ROWS, predecessors(sigma))
+    let (resolved, work) = (Vec.filled(terms, false), Vec.with_capacity<u32>(cells))
+    for back in 1..=cells { work.push((cells - back).to_u32()) }
+    let (count, doubles) = (0u64, 0u64)
+    loop {
+        let .Ok(next) = try work.pop() else { break }
+        let c = next.to_u64()
+        let (a, b) = (owner_id(pred[c].to_u64(), rows), owner_id(c, rows))
+        if a != UNOWNED && resolved[a] { a = UNOWNED }
+        if b != UNOWNED && resolved[b] { b = UNOWNED }
+        if a == UNOWNED && b == UNOWNED { continue }
+        if a == b { doubles += 1 } else if a != UNOWNED && b != UNOWNED { continue }
+        let t = if a != UNOWNED { a } else { b }
+        resolved[t] = true
+        count += 1
+        for e in Term.from_id(t, rows).edges() {
+            work.push(e.to_u32())
+            work.push(sigma[e])
+        }
+    }
+    let left: Vec<Term> = []
+    for t in 0..terms {
+        if left.len() < 16 && !resolved[t] { left.push(Term.from_id(t, rows)) }
+    }
+    Peeling { terms, resolved: count, at_double_poles: doubles, left }
+}
+
+/// The same condition by cycles: join each term to the cycles of the edges it owns. A component is **seeded** if one of its
+/// cycles has an edge no term owns, or a cell whose two edges one term owns. Returns the number of terms in unseeded
+/// components, zero exactly when [[peel]] is complete.
+pub fn seeded(sigma: [u32]) -> u64 {
+    let (cells, rows) = (sigma.len(), sigma.len() / 4)
+    let terms = rows + PUBLIC_ROWS
+    // Nodes: the cycles, named by their least cell, then the terms.
+    let (parent, cycle) = (Vec.with_capacity<u32>(cells + terms), Vec.filled(cells, NONE))
+    for i in 0..cells + terms { parent.push(i.to_u32()) }
+    for start in 0..cells {
+        let at = start
+        while cycle[at] == NONE {
+            cycle[at] = start.to_u32()
+            at = sigma[at].to_u64()
+        }
+    }
+    for c in 0..cells {
+        let t = owner_id(c, rows)
+        if t != UNOWNED {
+            let (a, b) = (find(mut parent, cycle[c].to_u64()), find(mut parent, cells + t))
+            parent[a] = b.to_u32()
+        }
+    }
+    let seed = Vec.filled(cells + terms, false)
+    for c in 0..cells {
+        // The edge out of `c` unowned, or its end with both edges of one term.
+        let t = owner_id(c, rows)
+        if t == UNOWNED || t == owner_id(sigma[c].to_u64(), rows) { seed[find(mut parent, cycle[c].to_u64())] = true }
+    }
+    let count = 0u64
+    for t in 0..terms {
+        if !seed[find(mut parent, cells + t)] { count += 1 }
+    }
+    count
+}
+
+/// The labels where `B` may have a double pole: the cells whose two edges one term owns, a fixed point of a row's `X` or `C`
+/// cell included. The common denominator of `sum_T' h` has degree at most `cells` plus this.
+pub fn double_poles(sigma: [u32]) -> u64 {
+    let (pred, count) = (predecessors(sigma), 0u64)
+    for c in 0..sigma.len() {
+        let t = owner_id(c, sigma.len() / 4)
+        if t != UNOWNED && t == owner_id(pred[c].to_u64(), sigma.len() / 4) { count += 1 }
+    }
+    count
+}
+
+/// The padding layout of a circuit: every row from `used_rows` on (the idle rows and the random rows' places) made a
+/// padding row whose four cells are fixed points of the wiring, taken out of the cycles they were on. The other cells keep
+/// their order.
+pub fn padded_sigma(circuit: Circuit) -> Vec<u32> {
+    let sigma = circuit.sigma.clone()
+    let pred = predecessors(sigma)
+    for c in 4 * circuit.used_rows..sigma.len() {
+        let (p, s) = (pred[c], sigma[c])
+        sigma[p.to_u64()] = s
+        pred[s.to_u64()] = p
+        sigma[c] = c.to_u32()
+        pred[c] = c.to_u32()
+    }
+    sigma
+}
+
+/// A circuit on the half domain, its idle rows and random rows made **padding rows**.
+///
+/// The four cells of a padding row are fixed points of the wiring, `X, C, Y` uniform and `V = Y + C + X C`, so the gate
+/// holds. They are drawn independently per proof and make the revealed values uniform. The masked layouts do not need them.
+pub struct HalfCircuit {
+    pub log_rows: u64
+    /// The rows the gates use, the anchors included. The rest are padding rows.
+    pub used_rows: u64
+    /// Each cell's successor on its cycle.
+    pub sigma: Vec<u32>
+}
+
+pub fn HalfCircuit.of(c: Circuit) -> HalfCircuit {
+    HalfCircuit { log_rows: c.log_rows, used_rows: c.used_rows, sigma: padded_sigma(c) }
+}
+
+/// The cells, `2^(log_rows + 2)`.
+pub fn HalfCircuit.cells(h: HalfCircuit) -> u64 { 4u64 << h.log_rows }
+
+/// `1 + gamma` for `n` positions, `gamma = point(n)`: the copy slot's `v`-cell at `y` sits at `y + 1`, labelled
+/// `y + 1 + gamma`.
+fn gamma1(n: u64) -> u64 { point(n) ^ 1 }
+
+/// The pole condition on the wiring: `B = 0` forces every gate and pin error to zero, by the peeling lemma. [[Index.new]]
+/// checks it, so no circuit that fails it is indexed.
+pub fn pole_condition_holds(sigma: [u32]) -> bool { peel(sigma).complete() }
+
+/// The pins' points `p_k = label(pinned_cell(k)) = point(2k + 1)` and their Lagrange weights.
+@derive(Copy)
+pub struct Pins {
+    pub points: [u64; 8]
+    /// `1 / prod_(j != k) (p_k + p_j)`. The interpolant of values `v_k` is `Z_P'(x) sum_k v_k lambda_k / (x + p_k)`.
+    pub lambda: [u64; 8]
+}
+
+/// The pins do not depend on the size of the circuit.
+pub const PINS: Pins = pins()
+
+fn pins() -> Pins {
+    let p = Pins { points: [0; 8], lambda: [0; 8] }
+    for k in 0..PUBLIC_ROWS { p.points[k] = point(label_index(pinned_cell(k), 1u64 << 20)) }
+    for k in 0..PUBLIC_ROWS {
+        let product = 1u64
+        for j in 0..PUBLIC_ROWS {
+            if j != k { product = mul1(product, p.points[k] ^ p.points[j]) }
+        }
+        p.lambda[k] = inverse1(product)
+    }
+    p
+}
+
+/// `tau` with `Z_R' = sum_(k <= h-1) tau_k w_k` vanishing on `R' = span(beta_1 .. beta_(h-1))`, `h = m - 1` (`tau_(h-1) = 1`,
+/// degree `n'/2`): one equation `sum_(k <= j) tau_k beta_(j-k) = 0` a basis vector `beta_j`, as `w_k(beta_j) = beta_(j-k)`.
+///
+/// Its linear coefficient `tau_0 = Z_R'(1)` is the gate's weight on `R'`, since `Z_R'(y + 1) = Z_R'(y) + tau_0`.
+pub fn rows_vanishing(h: u64) -> Vec<u64> {
+    // Unknowns tau_0 .. tau_(h-2), with the right-hand side of equation j = 1 .. h - 1 in the last column.
+    let n = h - 1
+    let rows: Vec<Vec<u64>> = []
+    for j in 1..h {
+        let row = Vec.with_capacity<u64>(n + 1)
+        for k in 0..n { row.push(if k <= j { BETA[j - k] } else { 0 }) }
+        row.push(if j + 1 >= h { BETA[j + 1 - h] } else { 0 })
+        rows.push(row)
+    }
+    for col in 0..n {
+        let pivot = col
+        while rows[pivot][col] == 0 { pivot += 1 }
+        rows.swap(col, pivot)
+        let inverse = inverse1(rows[col][col])
+        for k in col..=n { rows[col][k] = mul1(rows[col][k], inverse) }
+        for r in 0..n {
+            let factor = rows[r][col]
+            if r == col || factor == 0 { continue }
+            for k in col..=n { rows[r][k] ^= mul1(factor, rows[col][k]) }
+        }
+    }
+    let tau = Vec.with_capacity<u64>(h)
+    for k in 0..n { tau.push(rows[k][n]) }
+    tau.push(1)
+    tau
+}

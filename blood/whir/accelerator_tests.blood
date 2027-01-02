@@ -1,0 +1,284 @@
+namespace whir
+
+/// A tree of the test device, with its coefficients and the rows of its leaves.
+struct DeviceTree { table: Vec<field.Ef>, rows: Vec<field.Fp>, size: u64, levels: Vec<Vec<transcript.poseidon2.Digest>> }
+
+/// How much the test device takes over.
+@derive(Copy, Eq)
+enum Reach {
+    /// Commitments, and sumchecks of single rounds.
+    Blocks
+    /// Also the folds of both base tables.
+    Pairs
+    /// Everything. The host needs no tables.
+    All
+}
+
+/// A reference device on the CPU. Handles are positions.
+struct Device {
+    reach: Reach
+    trees: Vec<DeviceTree>
+    sessions: Vec<(Vec<field.Ef>, Vec<field.Ef>)>
+    /// Trees and sessions given out and not taken back.
+    live: u64
+    /// Names of the calls that did work.
+    calls: Vec<str>
+}
+
+fn Device.new(reach: Reach) -> Device { Device { reach, trees: [], sessions: [], live: 0, calls: [] } }
+
+fn Device.note(mut d: Device, call: str) { d.calls.push(call.clone()) }
+
+fn Device.commit(mut d: Device, table: [field.Ef], base: bool, log: u32) -> u64 fails { Error } {
+    let (values, degree, n) = (table.to_vec(), if base { 1u64 } else { 3 }, 1u64 << (log - 4))
+    for _ in table.len()..1u64 << log { values.push(field.Ef.ZERO) }
+    field.coset_ntt_in_place(mut values, field.Fp.COSET_SHIFT) catch { _ => fail .Params }
+    let (rows, level): (Vec<field.Fp>, Vec<transcript.poseidon2.Digest>) = ([], [])
+    for j in 0..n {
+        for l in 0..16u64 {
+            for k in 0..degree { rows.push(values[j + l * n].c[k]) }
+        }
+        level.push(Hashing.leaf<StageA>(0, j, rows[16 * degree * j..]))
+    }
+    let levels: Vec<Vec<transcript.poseidon2.Digest>> = [level.clone()]
+    while level.len() > 1 {
+        let next: Vec<transcript.poseidon2.Digest> = []
+        for j in 0..level.len() / 4 { next.push(merkle.quaternary.node(level[4 * j..4 * j + 4])) }
+        levels.push(next.clone())
+        level = move next
+    }
+    d.trees.push(DeviceTree { table: table.to_vec(), rows, size: 16 * degree, levels })
+    d.live += 1
+    d.trees.len() - 1
+}
+
+fn Device.session(mut d: Device, move table: Vec<field.Ef>, move weights: Vec<field.Ef>) -> u64 {
+    d.sessions.push((move table, move weights))
+    d.live += 1
+    d.sessions.len() - 1
+}
+
+/// Both tables folded with their weights.
+fn Device.folded(d: Device, witness: u64, setup: u64, weights: [[field.Ef]; 2]) -> Vec<field.Ef> {
+    let (a, b, width, out): ([field.Ef], [field.Ef], u64, Vec<field.Ef>) = (d.trees[witness].table, d.trees[setup].table, weights[0].len(), [])
+    for j in 0..a.len() / width {
+        let v = field.Ef.ZERO
+        for l in 0..width { v = v.add(weights[0][l].mul(a[j * width + l])).add(weights[1][l].mul(b[j * width + l])) }
+        out.push(v)
+    }
+    out
+}
+
+layer Accelerator.Test(d: view std.sync.Mutex<Device>): Accelerator {
+    fn present() -> bool { true }
+    fn commit(table: Coefficients, log_domain: u32) -> Option<u64> fails { Error } {
+        let wide = match table {
+            .Base(v) => Scalar.widen(v)
+            .Cubic(v) => v.to_vec()
+        }
+        let base = table is .Base(_)
+        let made = d.with { mut d => {
+            d.note(if base { "commit base" } else { "commit cubic" })
+            try d.commit(wide, base, log_domain)
+        } }
+        .Some(made?)
+    }
+    fn root(tree: u64) -> transcript.poseidon2.Digest {
+        d.with { mut d => d.trees[tree].levels[d.trees[tree].levels.len() - 1][0] }
+    }
+    fn open(tree: u64, indices: [u64]) -> Opened fails { Error } {
+        d.with { mut d => {
+            d.note("open")
+            let (out, active) = (Opened { rows: [], siblings: [] }, indices.to_vec())
+            let t = d.trees[tree]
+            for j in indices {
+                for x in t.rows[j * t.size..(j + 1) * t.size] { out.rows.push(x) }
+            }
+            for level in t.levels[..t.levels.len() - 1] {
+                let parents = parents_of(active, 4)
+                for p in parents {
+                    for j in 4 * p..4 * p + 4 {
+                        if find(active, j).is_none() { out.siblings.push(level[j]) }
+                    }
+                }
+                active = move parents
+            }
+            out
+        } }
+    }
+    fn release(tree: u64) { d.with { mut d => d.live -= 1 } }
+    fn project(witness: u64, setup: u64, alpha: field.Ef, rows: u64, term: Tensor) -> Option<Projection> fails { Error } {
+        if d.with({ mut d => d.reach }) != Reach.All { return .None }
+        d.with { mut d => {
+            d.note("project")
+            let (sum, weights, value) = (Vec.filled(rows, field.Ef.ZERO), term.rows.to_vec(), field.Ef.ZERO)
+            for _ in weights.len()..rows { weights.push(field.Ef.ZERO) }
+            for c in 0..term.cols.len() {
+                for r in 0..rows {
+                    let both = d.trees[witness].table[c * rows + r].add(alpha.mul(d.trees[setup].table[c * rows + r]))
+                    sum[r] = sum[r].add(term.cols[c].mul(both))
+                }
+            }
+            for r in 0..rows { value = value.add(sum[r].mul(weights[r])) }
+            Option.Some(Projection { value, session: d.session(move sum, move weights) })
+        } }
+    }
+    fn expand(witness: u64, setup: u64, weights: [[field.Ef]; 2], terms: [Tensor]) -> Option<u64> fails { Error } {
+        if d.with({ mut d => d.reach }) != Reach.All { return .None }
+        d.with { mut d => {
+            d.note("expand")
+            let table = d.folded(witness, setup, weights)
+            let dense = Vec.filled(table.len(), field.Ef.ZERO)
+            for t in terms {
+                for c in 0..t.cols.len() {
+                    for r in 0..t.rows.len() { dense[c * t.rows.len() + r] = dense[c * t.rows.len() + r].add(t.cols[c].mul(t.rows[r])) }
+                }
+            }
+            Option.Some(d.session(move table, move dense))
+        } }
+    }
+    fn fold_pair(witness: u64, setup: u64, weights: [[field.Ef]; 2], log_domain: u32, mut out: [field.Ef]) -> Option<u64> fails { Error } {
+        if d.with({ mut d => d.reach }) != Reach.Pairs { return .None }
+        let (table, tree) = d.with { mut d => {
+            d.note("fold pair")
+            let table = d.folded(witness, setup, weights)
+            let tree = try d.commit(table, false, log_domain)
+            (move table, tree)
+        } }
+        let _ = out.copy_from(table)
+        .Some(tree?)
+    }
+    fn dense(table: [field.Ef], weights: [field.Ef], folds: u64) -> Option<u64> fails { Error } {
+        d.with { mut d => {
+            d.note("dense")
+            Option.Some(d.session(table.to_vec(), weights.to_vec()))
+        } }
+    }
+    fn evaluate(session: u64, point: field.Ef) -> field.Ef fails { Error } {
+        d.with { mut d => {
+            d.note("evaluate")
+            horner(d.sessions[session].0, point)
+        } }
+    }
+    fn combine(session: u64, terms: [(field.Ef, field.Ef)]) fails { Error } {
+        d.with { mut d => {
+            d.note("combine")
+            for (point, scale) in terms {
+                let power = scale
+                for j in 0..d.sessions[session].1.len() {
+                    d.sessions[session].1[j] = d.sessions[session].1[j].add(power)
+                    power = power.mul(point)
+                }
+            }
+        } }
+    }
+    fn commit_session(session: u64, log_domain: u32) -> Option<u64> fails { Error } {
+        let made = d.with { mut d => {
+            d.note("commit session")
+            let table = d.sessions[session].0.clone()
+            try d.commit(table, false, log_domain)
+        } }
+        .Some(made?)
+    }
+    fn messages(session: u64) -> [field.Ef; 2] fails { Error } {
+        d.with { mut d => {
+            let (a, b, zero, two): ([field.Ef], [field.Ef], field.Ef, field.Ef) = (d.sessions[session].0, d.sessions[session].1, field.Ef.ZERO, field.Ef.ZERO)
+            for j in 0..a.len() / 2 {
+                zero = zero.add(a[2 * j].mul(b[2 * j]))
+                two = two.add(a[2 * j + 1].double().sub(a[2 * j]).mul(b[2 * j + 1].double().sub(b[2 * j])))
+            }
+            [zero, two]
+        } }
+    }
+    fn fold(session: u64, coin: field.Ef) fails { Error } {
+        d.with { mut d => {
+            let (a, b, half): (Vec<field.Ef>, Vec<field.Ef>, u64) = ([], [], d.sessions[session].0.len() / 2)
+            for j in 0..half {
+                a.push(interpolate(d.sessions[session].0[2 * j], d.sessions[session].0[2 * j + 1], coin))
+                b.push(interpolate(d.sessions[session].1[2 * j], d.sessions[session].1[2 * j + 1], coin))
+            }
+            d.sessions[session] = (move a, move b)
+        } }
+    }
+    fn read(session: u64, mut table: [field.Ef], mut weights: [field.Ef]) fails { Error } {
+        let (a, b) = d.with { mut d => {
+            d.note("read")
+            d.sessions[session].clone()
+        } }
+        if table.len() > 0 && table.len() != a.len() || weights.len() != b.len() { fail .Params }
+        let _ = table.copy_from(a[..table.len()])
+        let _ = weights.copy_from(b)
+    }
+    fn close(session: u64) { d.with { mut d => d.live -= 1 } }
+}
+
+/// Two rounds stay above the size where sessions return to the host.
+const LARGE: WhirParams = WhirParams {
+    log_degree: 17, log_inv_rate: 1, folding_factors: Rounds.of([4, 4, 4]), domain_shrink: Rounds.of([2, 2, 1]),
+    num_queries: Rounds.of([6, 4, 4]), grinding_bits_queries: Rounds.of([4, 4, 4]), num_ood_samples: Rounds.of([1, 1]), ..DUAL_N26,
+}
+
+@timeout(ms: 120000)
+test "a device gives the same proofs" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off } {
+        for p in [SMALL, LARGE] {
+            let aux = test_table(1u64 << p.log_degree, 0, 5, 11)
+            for zero in [false, true] {
+                if zero {
+                    for j in 0..aux.len() { aux[j] = field.Fp.ZERO }
+                }
+                let expected = provide { Accelerator.Cpu } { dual_opening(.Shared, p, aux)? }
+                assert check_dual(p, expected.0, expected.1, expected.2) == .Ok(expected.3)
+                for reach in [Reach.Blocks, Reach.Pairs, Reach.All] {
+                    let m = std.sync.Mutex.new(Device.new(reach))
+                    let made = provide { Accelerator.Test(m) } { try dual_opening(.Shared, p, aux) }
+                    let d = std.sync.Mutex.into_inner(move m)
+                    let opening = made?
+                    assert opening.2 == expected.2 && opening.3 == expected.3
+                    assert d.live == 0 && d.calls.contains("open")
+                    // The repeated leaf of a zero witness needs no tree on the device, but then the host folds.
+                    let both = !zero || !prunes(p, true)
+                    assert d.calls.contains("fold pair") == (reach == Reach.Pairs && both)
+                    assert d.calls.contains("expand") == (reach == Reach.All && both)
+                    assert d.calls.contains("evaluate") == (reach == Reach.All && both)
+                    assert d.calls.contains("combine") == (reach == Reach.All && both)
+                    // Small tables go back to the host, which then starts a new session for each round.
+                    assert d.calls.contains("dense")
+                }
+            }
+        }
+    }
+}
+
+test "a resident pair needs no host tables" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off } {
+        for p in [SMALL, LARGE] {
+            let (main, aux) = (test_table(1u64 << p.log_degree, 0, 3, 7), test_table(1u64 << p.log_degree, 0, 5, 11))
+            let expected = provide { Accelerator.Cpu } { dual_opening(.Plain, p, aux)? }
+            for reach in [Reach.All, Reach.Pairs] {
+                let m = std.sync.Mutex.new(Device.new(reach))
+                let made = provide { Accelerator.Test(m) } { try resident_opening(p, main, aux, expected.0, expected.1) }
+                let d = std.sync.Mutex.into_inner(move m)
+                assert d.live == 0
+                if reach == Reach.All { assert made? == (expected.2.clone(), expected.3) } else { assert made is .Err(.Relation) }
+            }
+        }
+    }
+}
+
+fn resident_opening(
+    p: WhirParams, main: [field.Fp], aux: [field.Fp], d: Dual<transcript.poseidon2.Digest>, point: [field.Ef],
+) -> (Vec<u8>, transcript.poseidon2.Digest) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, Accelerator,
+} fails { Error } {
+    let .Some(first) = Accelerator.commit(.Base(main), p.domain(0))? else { fail .Params }
+    defer Accelerator.release(first)
+    let .Some(second) = Accelerator.commit(.Base(aux), p.domain(0))? else { fail .Params }
+    defer Accelerator.release(second)
+    let (rows, cols) = (eq_table(point[..7]), eq_table(point[7..]))
+    let v = DualValues {
+        first_witness: d.first_witness, first_setup: d.first_setup, value_witness: d.value_witness, value_setup: d.value_setup,
+    }
+    let pair = StagedSetup.from_resident(p, first)?.attach_resident(second)?
+    pair.prove_direct_dual<StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(d.context, [Tensor { rows, cols }], v)?
+}

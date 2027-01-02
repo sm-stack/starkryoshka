@@ -1,0 +1,429 @@
+/// Rows of one gate and the permutation that wires them, and the circuit of the membership statement.
+///
+/// **The gate.** A row has four cells, `X, Y, C, V`, and says `V = Y + C + X C`. On bits that is `Y ^ (C & !X)`: Keccak's
+/// chi when `(X, Y, C)` are `(a[x+1], a[x], a[x+2])`, an XOR when `X = 0`, a NOT when `X = 0, Y = 1`. A free input bit is a
+/// row whose three inputs are wired to its own output, so the gate reads `v = v + v + v^2`, that is `v^2 = v`. Every other
+/// row reads constants or rows before it, and the gate sends bits to bits: by induction every cell is a bit, and the one
+/// the circuit computes.
+///
+/// The product is of the row's first cell `X` (role 0) and `C` (role 2), the rest is `V + Y`. [[HalfCircuit]] relabels the
+/// circuit on the half domain.
+///
+/// **The public values** are five words, the frame's message, each packed from its 64 bits by 63 rows of Horner's rule
+/// (`(X, Y, C) = (3, b, acc)`: `V = b + 2 acc`, `2` the generator of the field's polynomial basis, so the word is the number
+/// its bits spell), built after every other row. The first [[PUBLIC_ROWS]] rows are **anchors**: anchor `k` is
+/// `(0, 0, s_k)`, its `C` cell on the cycle of `s_k`, the packed word `k` for `k < 5`, then the constants `0`, `1` and `3`.
+/// Its output `V = s_k` reads nothing else. The verifier pins the anchors' `V` cells to those values. With the anchor's
+/// gate that pins its `C` cell, and every cell on its cycle.
+///
+/// **Soundness** asks a condition of the wiring, the pole condition of [[pole_condition_holds]], which the membership
+/// circuit meets.
+///
+/// **The random rows**, the last [[RANDOM_ROWS]], are rows of two free cells, each its own cycle, of three shapes in turn.
+/// The earlier membership protocol filled them with random words. Here they are padding rows, as every row from
+/// `used_rows` on. They stay in the circuit's wiring, which its Lean transcription reads
+/// (`formal/Spec/Membership/Circuit.lean`).
+///
+/// Adapted from leanEthereum/leanPCS 67e63be3 and from leanVM, branch PCS-openings-aggregation, commit 651453c6,
+/// `crates/flock/src/quotient/circuit.rs`: the wiring is the same. The gate, the SHAKE256-320 statement, the anchors with
+/// the packing of the public words and the shapes of the random rows are new, and the gate's roles are swapped. MIT OR
+/// Apache-2.0.
+namespace membership
+
+/// The public words, of [[WORD_BITS]] bits each.
+pub const PUBLIC_WORDS: u64 = HASH_BYTES / 8
+pub const WORD_BITS: u64 = 64
+/// The anchor rows, the first rows of the circuit: one a public word, then one a constant (`0`, `1`, `3`).
+pub const PUBLIC_ROWS: u64 = PUBLIC_WORDS + 3
+/// The constant the packing rows read as `X`: `V = Y + C + 3 C = Y + 2 C`.
+pub const THREE: u64 = 3
+/// Production row log for the depth-32 tree.
+pub const LOG_ROWS: u64 = 22
+/// The smallest row log.
+pub const MIN_LOG_ROWS: u64 = 14
+/// Idle rows the builder turns into rows of two free cells, the last ones of the circuit.
+pub const RANDOM_ROWS: u64 = 16
+
+/// Anchor `k`'s `C` cell, on the cycle of the value it anchors.
+pub fn anchor_cell(k: u64) -> u64 { 4 * k + 2 }
+
+/// The cell the verifier pins for anchor `k`: its `V` cell, a fixed point of the wiring. The anchor's gate `V = C` carries
+/// the pin to [[anchor_cell]].
+pub fn pinned_cell(k: u64) -> u64 { 4 * k + 3 }
+
+/// The values of the anchors' cells: the public words, then the constants `0`, `1`, `3`.
+pub fn anchor_values(words: [u64; 5]) -> [u64; 8] { [words[0], words[1], words[2], words[3], words[4], 0, 1, THREE] }
+
+/// What a cell reads.
+@derive(Copy, Eq, Show)
+pub enum Src {
+    Zero
+    One
+    /// The constant [[THREE]], which the packing rows read.
+    Three
+    /// The `V` cell of a row.
+    Row(u32)
+    /// Nothing. The cell is on a cycle of its own, with any value.
+    Free
+}
+
+/// The constant bit `b`.
+pub fn Src.bit(b: bool) -> Src { if b { .One } else { .Zero } }
+
+/// One gate: `V = Y + C + X C`.
+@derive(Copy, Eq, Show)
+pub struct Row { pub x: Src, pub y: Src, pub c: Src }
+
+const IDLE: Row = Row { x: .Zero, y: .Zero, c: .Zero }
+
+/// The `k`-th random row. With the words `(r, s)` its cells `(X, Y, C, V)` are `(0, r, s, r + s)`, `(s, r, 0, r)` or
+/// `(1, r, s, r)`.
+fn random_row(k: u64) -> Row {
+    match k % 3 {
+        0 => Row { x: .Zero, y: .Free, c: .Free }
+        1 => Row { x: .Free, y: .Free, c: .Zero }
+        _ => Row { x: .One, y: .Free, c: .Free }
+    }
+}
+
+pub struct Circuit {
+    pub log_rows: u64
+    /// Rows the gates use, the public ones included. The rest are idle.
+    pub used_rows: u64
+    pub rows: Vec<Row>
+    /// The rows that are free input bits, in the order [[Circuit.cells]] takes them.
+    pub inputs: Vec<u32>
+    /// Each cell's successor on its cycle. Cell `4 r + role`, the roles `X, Y, C, V`.
+    pub sigma: Vec<u32>
+    /// The packing rows, as their start and number. [[Circuit.cells]] evaluates them over the field.
+    pub packing: (u64, u64)
+}
+
+/// Builds XOR, NOT, Keccak-f and SHAKE256 from the gate, folding constants as the circuit is built.
+pub struct Builder {
+    priv rows: Vec<Row>
+    priv inputs: Vec<u32>
+    /// Pairs of sources asserted equal. [[Builder.finish]] merges their cycles.
+    priv equal: Vec<(Src, Src)>
+}
+
+/// A builder holding the anchor rows, which [[Builder.finish]] makes.
+pub fn Builder.new() -> Builder { Builder { rows: Vec.filled(PUBLIC_ROWS, IDLE), inputs: [], equal: [] } }
+
+/// Assert that two sources hold the same value: [[Builder.finish]] puts the cells reading them on one cycle of the wiring,
+/// so the copy argument forces their values equal. Traps on a free source.
+///
+/// A merged cycle keeps the unowned output cells of its sources, so the pole condition still peels it, unless every source
+/// is an anchor's pinned output (row `r < 8`), which [[Index.new]] refuses.
+pub fn Builder.assert_eq(mut b: Builder, left: Src, right: Src) requires left != .Free && right != .Free {
+    if left != right { b.equal.push((left, right)) }
+}
+
+/// Rows used so far, the public ones included.
+pub fn Builder.len(b: Builder) -> u64 { b.rows.len() }
+
+/// A gate row: its output.
+pub fn Builder.row(mut b: Builder, x: Src, y: Src, c: Src) -> Src {
+    b.rows.push(Row { x, y, c })
+    .Row((b.rows.len() - 1).to_u32())
+}
+
+/// A free bit: a row reading its own output three times, which the gate then makes `0` or `1`.
+pub fn Builder.input(mut b: Builder) -> Src {
+    let at = b.rows.len().to_u32()
+    b.inputs.push(at)
+    b.row(.Row(at), .Row(at), .Row(at))
+}
+
+/// Free bits.
+pub fn Builder.input_bits(mut b: Builder, n: u64) -> Vec<Src> {
+    let out = Vec.with_capacity<Src>(n)
+    for _ in 0..n { out.push(b.input()) }
+    out
+}
+
+/// A free cell: a row `(0, self, 0)`, `V = V`, any value, which an assertion must pin.
+pub fn Builder.cell(mut b: Builder) -> Src {
+    let at: Src = .Row(b.rows.len().to_u32())
+    b.row(.Zero, at, .Zero)
+}
+
+pub fn Builder.invert(mut b: Builder, a: Src) -> Src {
+    match a {
+        .Zero => .One
+        .One => .Zero
+        _ => b.row(.Zero, .One, a)
+    }
+}
+
+pub fn Builder.xor(mut b: Builder, left: Src, right: Src) -> Src {
+    if left == .Zero { return right }
+    if right == .Zero { return left }
+    if left == .One { return b.invert(right) }
+    if right == .One { return b.invert(left) }
+    b.row(.Zero, left, right)
+}
+
+/// `a ^ (!b & c)`, Keccak's chi, in one row unless a constant makes it cheaper.
+pub fn Builder.chi(mut g: Builder, a: Src, b: Src, c: Src) -> Src {
+    if b == .One || c == .Zero { return a }
+    if b == .Zero { return g.xor(a, c) }
+    if c == .One {
+        let inverted = g.invert(b)
+        return g.xor(a, inverted)
+    }
+    g.row(b, a, c)
+}
+
+/// Keccak-f[1600]. Lane `x + 5 y` starts at wire `64 (x + 5 y)`, low bit first.
+pub fn Builder.keccak_f(mut g: Builder, mut a: [Src]) requires a.len() == 1600 {
+    let (c, d, b) = (Vec.filled(320, Src.Zero), Vec.filled(320, Src.Zero), Vec.filled(1600, Src.Zero))
+    for rc in leanvm_verifier.KECCAK_RC {
+        // Theta: the column parities, then each lane XORed with its two neighbours' columns.
+        for i in 0..320u64 {
+            let acc = a[i]
+            for y in 1..5u64 { acc = g.xor(acc, a[i + 320 * y]) }
+            c[i] = acc
+        }
+        for x in 0..5u64 {
+            for z in 0..64u64 { d[64 * x + z] = g.xor(c[64 * ((x + 4) % 5) + z], c[64 * ((x + 1) % 5) + (z + 63) % 64]) }
+        }
+        for i in 0..1600u64 { a[i] = g.xor(a[i], d[i % 320]) }
+        // Rho and pi: wiring only. A lane, rotated left, goes to its place.
+        for i in 0..25u64 {
+            let (to, r) = (leanvm_verifier.KECCAK_PI[i], leanvm_verifier.KECCAK_RHO[i])
+            for z in 0..64u64 { b[64 * to + (z + r) % 64] = a[64 * i + z] }
+        }
+        // Chi: one row a bit.
+        for y in 0..5u64 {
+            for x in 0..5u64 {
+                let (at, next, after) = (64 * (x + 5 * y), 64 * ((x + 1) % 5 + 5 * y), 64 * ((x + 2) % 5 + 5 * y))
+                for z in 0..64u64 { a[at + z] = g.chi(b[at + z], b[next + z], b[after + z]) }
+            }
+        }
+        // Iota: a NOT where the round constant has a one.
+        for z in 0..64u64 {
+            if (rc >> z) & 1 == 1 { a[z] = g.invert(a[z]) }
+        }
+    }
+}
+
+/// SHAKE256 of a message of whole bytes (its bits in byte order, low bit first), read to `out` bytes, at most the rate.
+///
+/// The padding is pad10*1 with SHAKE's suffix: `0x1F` at the message's end, `0x80` in its last block's last byte. Each
+/// 136-byte block is XORed into the rate, with Keccak-f after each. A one-block message makes no XOR row, since the state
+/// is zero.
+pub fn Builder.shake(mut g: Builder, message: [Src], out: u64) -> Vec<Src> requires message.len() % 8 == 0 && out <= 136 {
+    let rate = 8 * 136u64
+    let blocks = message.len() / rate + 1
+    let padded = message.to_vec()
+    for i in message.len()..blocks * rate { padded.push(Src.bit(i < message.len() + 5)) }
+    padded[blocks * rate - 1] = .One
+    let state = Vec.filled(1600, Src.Zero)
+    for k in 0..blocks {
+        for i in 0..rate { state[i] = g.xor(state[i], padded[k * rate + i]) }
+        g.keccak_f(mut state)
+    }
+    state.truncate(8 * out)
+    state
+}
+
+/// [[Builder.shake]] of `tag32 | m`, the tag's bits constants.
+fn Builder.tagged(mut g: Builder, tag: [u8], left: [Src], right: [Src], out: u64) -> Vec<Src> {
+    let message = Vec.with_capacity<Src>(256 + left.len() + right.len())
+    for bit in input_bits(leanpcs.tag32(tag)) { message.push(Src.bit(bit)) }
+    for part in [left, right] {
+        for bit in part { message.push(bit) }
+    }
+    g.shake(message, out)
+}
+
+/// `h40(tag, left | right)`.
+pub fn Builder.h40(mut g: Builder, tag: [u8], left: [Src], right: [Src]) -> Vec<Src> { g.tagged(tag, left, right, HASH_BYTES) }
+
+/// The hash of `x`: the leaf and `y`, see [[xh]].
+pub fn Builder.xh(mut g: Builder, x: [Src]) -> (Vec<Src>, Vec<Src>) {
+    let all = g.tagged(X_TAG, x, [], XH_BYTES)
+    let y = all[8 * HASH_BYTES..].to_vec()
+    all.truncate(8 * HASH_BYTES)
+    (all, y)
+}
+
+/// The cycle of a source: the three constants, then the rows.
+fn slot(src: Src) -> Option<u64> {
+    match src {
+        .Zero => .Some(0)
+        .One => .Some(1)
+        .Three => .Some(2)
+        .Row(r) => .Some(3 + r.to_u64())
+        .Free => .None
+    }
+}
+
+/// The root of the class of `x` in a union-find's parent table, halving the path on the way.
+fn find(mut parent: [u32], x: u64) -> u64 {
+    let at = x
+    while parent[at].to_u64() != at {
+        parent[at] = parent[parent[at].to_u64()]
+        at = parent[at].to_u64()
+    }
+    at
+}
+
+/// No cell.
+const NONE: u32 = 0xffff_ffff
+
+/// Cycles under construction: the first and last cell of each.
+struct Cycles { first: Vec<u32>, last: Vec<u32>, sigma: Vec<u32> }
+
+@inline(always)
+fn Cycles.join(mut c: Cycles, at: u64, cell: u64) {
+    let id = cell.to_u32()
+    if c.first[at] == NONE { c.first[at] = id } else { c.sigma[c.last[at].to_u64()] = id }
+    c.last[at] = id
+    c.sigma[cell] = c.first[at]
+}
+
+/// Close the circuit on `2^log_rows` rows. The wires of the message are `message`, bit `i` being bit `i % 8` of byte
+/// `i / 8`. The packing rows come after every row built, the anchors are the first [[PUBLIC_ROWS]] rows, and the random
+/// rows are last. Traps if the rows do not fit.
+pub fn Builder.finish(move b: Builder, log_rows: u64, message: [Src]) -> Circuit requires message.len() == PUBLIC_WORDS * WORD_BITS {
+    let (n, start) = (1u64 << log_rows, b.rows.len())
+    for k in 0..PUBLIC_WORDS {
+        // A word is eight bytes, big-endian.
+        let acc = message[64 * k + 7]
+        for back in 1..WORD_BITS {
+            let j = WORD_BITS - 1 - back
+            acc = b.row(.Three, message[8 * (8 * k + 7 - j / 8) + j % 8], acc)
+        }
+        b.rows[k] = Row { x: .Zero, y: .Zero, c: acc }
+    }
+    let used_rows = b.rows.len()
+    assert used_rows + RANDOM_ROWS <= n
+    b.rows[PUBLIC_WORDS] = IDLE
+    b.rows[PUBLIC_WORDS + 1] = Row { x: .Zero, y: .Zero, c: .One }
+    b.rows[PUBLIC_WORDS + 2] = Row { x: .Zero, y: .Zero, c: .Three }
+    for r in used_rows..n { b.rows.push(if r >= n - RANDOM_ROWS { random_row(n - 1 - r) } else { IDLE }) }
+
+    // The equalities asserted: a union-find over the slots, each cell joining the cycle of its slot's representative.
+    // Membership asserts none.
+    let (rep, sigma) = (Vec.with_capacity<u32>(n + 3), Vec.with_capacity<u32>(4 * n))
+    for i in 0..n + 3 { rep.push(i.to_u32()) }
+    for i in 0..4 * n { sigma.push(i.to_u32()) }
+    for (left, right) in b.equal {
+        if slot(left) is .Some(l) && slot(right) is .Some(r) {
+            let (i, j) = (find(mut rep, l), find(mut rep, r))
+            rep[std.num.max(i, j)] = std.num.min(i, j).to_u32()
+        }
+    }
+    for i in 0..n + 3 { rep[i] = find(mut rep, i).to_u32() }
+
+    // A cycle is a source and the cells reading it, in cell order.
+    let cycles = Cycles { first: Vec.filled(n + 3, NONE), last: Vec.filled(n + 3, NONE), sigma: move sigma }
+    for r in 0..n { cycles.join(rep[3 + r].to_u64(), 4 * r + 3) }
+    for r in 0..n {
+        let row = b.rows[r]
+        if slot(row.x) is .Some(at) { cycles.join(rep[at].to_u64(), 4 * r) }
+        if slot(row.y) is .Some(at) { cycles.join(rep[at].to_u64(), 4 * r + 1) }
+        if slot(row.c) is .Some(at) { cycles.join(rep[at].to_u64(), 4 * r + 2) }
+    }
+    let (Builder { rows, inputs, .. }, Cycles { sigma: wired, .. }) = (move b, move cycles)
+    Circuit { log_rows, used_rows, rows: move rows, inputs: move inputs, sigma: move wired, packing: (start, used_rows - start) }
+}
+
+/// The value a source holds, given every row's output. A free cell's is the witness's `0`.
+@inline(always)
+pub fn read(v: [u64], src: Src) -> u64 {
+    match src {
+        .Zero => 0
+        .One => 1
+        .Three => THREE
+        .Row(r) => v[r.to_u64()]
+        .Free => 0
+    }
+}
+
+/// The gate over the field: `y + c + x c`.
+@inline(always)
+pub fn gate(x: u64, y: u64, c: u64) -> u64 { y ^ c ^ mul1(x, c) }
+
+/// Every row's output bit, from the free inputs. The outputs of the packing rows and the anchors are not bits, so they are
+/// not meaningful here. Traps on a wrong number of inputs.
+pub fn Circuit.outputs(c: Circuit, inputs: [bool]) -> Vec<u64> requires inputs.len() == c.inputs.len() {
+    let v: Vec<u64> = Vec.filled(c.rows.len(), 0)
+    for i in 0..inputs.len() { v[c.inputs[i].to_u64()] = if inputs[i] { 1 } else { 0 } }
+    // A row reads rows before it, or itself. The public rows read the outputs.
+    for i in 0..c.rows.len() {
+        let r = if i + PUBLIC_ROWS < c.rows.len() { i + PUBLIC_ROWS } else { i + PUBLIC_ROWS - c.rows.len() }
+        let row = c.rows[r]
+        v[r] = (read(v, row.y) ^ (read(v, row.c) & ~read(v, row.x))) & 1
+    }
+    v
+}
+
+/// Every cell's value, from the free inputs: the rows' bits, then the packing rows and the anchors over the field.
+pub fn Circuit.cells(c: Circuit, inputs: [bool]) -> Vec<u64> { c.cells_from_outputs(c.outputs(inputs)) }
+
+/// Every cell's value from the rows' outputs `v`, one a row: a row's `X, Y, C` are the values of what they read, its `V`
+/// its output. The outputs of the packing rows and the anchors are evaluated here. Traps on a wrong number of outputs.
+pub fn Circuit.cells_from_outputs(c: Circuit, move v: Vec<u64>) -> Vec<u64> requires v.len() == c.rows.len() {
+    for i in 0..c.packing.1 + PUBLIC_ROWS {
+        let r = if i < c.packing.1 { c.packing.0 + i } else { i - c.packing.1 }
+        let row = c.rows[r]
+        v[r] = gate(read(v, row.x), read(v, row.y), read(v, row.c))
+    }
+    let out = Vec.with_capacity<u64>(4 * v.len())
+    for r in 0..v.len() {
+        let row = c.rows[r]
+        out.push(read(v, row.x))
+        out.push(read(v, row.y))
+        out.push(read(v, row.c))
+        out.push(v[r])
+    }
+    out
+}
+
+/// The membership statement: the hash of `x`, the path from the leaf up to `root`, and the message.
+///
+/// Fails with `.Shape` on a depth or size out of range, and if the rows do not fit.
+pub fn membership(log_rows: u64, depth: u64) -> Circuit fails { Error } {
+    if depth > DEPTH || log_rows < MIN_LOG_ROWS || log_rows > LOG_ROWS { fail .Shape }
+    let b = Builder.new()
+    let x = b.input_bits(256)
+    let (node, y) = b.xh(x)
+    for _ in 0..depth {
+        let sibling = b.input_bits(8 * HASH_BYTES)
+        let direction = b.input()
+        // Chi negates its middle input, so `left = node ^ (direction & differ)` reads `!direction` there.
+        let (keep, left, right): (Src, Vec<Src>, Vec<Src>) = (b.invert(direction), [], [])
+        for i in 0..8 * HASH_BYTES {
+            let differ = b.xor(node[i], sibling[i])
+            let l = b.chi(node[i], keep, differ)
+            right.push(b.xor(l, differ))
+            left.push(l)
+        }
+        node = b.h40(NODE_TAG, left, right)
+    }
+    let msg = b.h40(MSG_TAG, y, node)
+    if b.len() + PUBLIC_WORDS * (WORD_BITS - 1) + RANDOM_ROWS > 1u64 << log_rows { fail .Shape }
+    Builder.finish(move b, log_rows, msg)
+}
+
+/// Bytes as free inputs, bit `i` being bit `i % 8` of byte `i / 8`.
+pub fn input_bits(bytes: [u8]) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(8 * bytes.len())
+    for b in bytes {
+        for i in 0..8u8 { out.push((b >> i) & 1 == 1) }
+    }
+    out
+}
+
+/// The free inputs of [[membership]] for a secret.
+pub fn membership_inputs(secret: Secret) -> Vec<bool> {
+    let inputs = input_bits(secret.x)
+    for i in 0..secret.siblings.len() {
+        inputs.append_copy(input_bits(secret.siblings[i]))
+        inputs.push(secret.left(i))
+    }
+    inputs
+}

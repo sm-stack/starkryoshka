@@ -1,0 +1,242 @@
+/// The commitment backend: how oracles are hashed and which transcript binds them.
+namespace whir
+
+/// A Merkle tree that the verifier knows.
+@derive(Copy)
+pub struct Tree<D> {
+    /// Round of the oracle, or the identifier of the setup.
+    pub id: u8
+    /// Index bits of its leaves.
+    pub height: u32
+    /// Absolute depth where paths end.
+    pub stop: u32
+    /// Elements per leaf.
+    pub width: u64
+    pub root: D
+}
+
+/// Whether the rows hold base elements.
+fn Tree.base<D>(t: Tree<D>) -> bool { t.id == 0 || t.id == SETUP }
+fn Tree.row_bytes<D>(t: Tree<D>) -> u64 { t.width * (if t.base() { field.BASE_BYTES } else { field.EXT_BYTES }) }
+
+/// Hashed leaves, in the form that the builder of their tree takes.
+pub enum Leaves<D> {
+    Binary(Vec<D>)
+    Quaternary(Vec<transcript.poseidon2.Digest>)
+}
+
+/// How a prover hashes its oracles. Leaves are rows of base coefficients. Inputs are in range for validated parameters,
+/// and the implementations trap otherwise.
+pub trait Hashing<D> {
+    /// Whether nodes have four children and hash neither their position nor a tree identifier.
+    fn algebraic() -> bool
+    fn zero() -> D
+    fn encode(root: D) -> [u8; 32]
+    fn leaf(id: u8, index: u64, values: [field.Fp]) -> D
+    /// Four rows, one after the other.
+    fn leaf_x4(id: u8, indices: [u64; 4], values: [field.Fp]) -> [D; 4]
+    /// The parent at absolute depth `depth` of two children, or of four if algebraic.
+    fn parent(id: u8, depth: u32, children: [D]) -> D
+    /// Four parents of consecutive children.
+    fn parent_x4(id: u8, depth: u32, children: [D]) -> [D; 4]
+    fn leaves(move digests: Vec<D>) -> Leaves<D>
+    /// A digest of a quaternary tree, for the algebraic backend only.
+    fn of_stage(d: transcript.poseidon2.Digest) -> D
+}
+
+/// What a verifier needs.
+pub trait Backend<D, C> {
+    fn algebraic() -> bool
+    /// Whether the batching coins come from one draw.
+    fn compact() -> bool { false }
+    fn zero() -> D
+    fn decode(bytes: [u8; 32]) -> Option<D>
+    /// The transcript after the schedule and the commitments.
+    fn channel(p: WhirParams, s: Statement<D>) -> C fails { Error }
+    /// Check a complete frontier against its root.
+    fn frontier(nodes: [D], root: D) fails { Error }
+    /// Number of siblings that authenticate sorted leaves.
+    fn siblings(indices: [u64], height: u32, stop: u32) -> u64
+    /// Authenticate consecutive encoded rows, against a frontier if there is one.
+    fn authenticate(tree: Tree<D>, indices: [u64], rows: [u8], siblings: [u8], frontier: Option<[D]>) fails { Error }
+}
+
+/// Byte-oriented binary trees over a hash suite.
+@derive(Copy)
+pub struct Binary<H> {}
+
+/// Algebraic WHIR for the Stage A mini-circuit only, over quaternary Poseidon2 trees.
+///
+/// The enclosing transcript must already bind the witness root, all points, answers, sparse coefficients, offsets and
+/// their order before deriving the batching coins. Do not use this backend for externally supplied claims.
+@derive(Copy)
+pub struct StageA {}
+
+/// Siblings of sorted leaves in a tree with `2^bits` children per node, over `levels` levels.
+fn sibling_count(indices: [u64], levels: u32, bits: u32) -> u64 {
+    let (total, children) = (0u64, indices.len())
+    for d in 1..=levels.to_u64() {
+        let parents = 1u64
+        let shift = d * bits.to_u64()
+        for i in 1..indices.len() {
+            if indices[i - 1] >> shift != indices[i] >> shift { parents += 1 }
+        }
+        total += (parents << bits) - children
+        children = parents
+    }
+    total
+}
+
+/// The 32 bytes at `at`.
+fn word(bytes: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut out, bytes[at..at + 32])
+    out
+}
+
+/// The four equal parts of a slice.
+@inline(always)
+fn quarters<T>(values: [T]) -> [[T]; 4] from { values } {
+    let n = values.len() / 4
+    [values[..n], values[n..2 * n], values[2 * n..3 * n], values[3 * n..]]
+}
+
+/// The result of hashing. Validation keeps every index below `2^32` and every row short, so that cannot fail.
+fn certain<T>(move hashed: Result<T, merkle.MerkleError>, move zero: T) -> T {
+    match move hashed {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            zero
+        }
+    }
+}
+
+impl<H: transcript.Hasher + std.Storable> Hashing<transcript.Digest> for Binary<H> {
+    fn algebraic() -> bool { false }
+    fn zero() -> transcript.Digest { transcript.Digest.ZERO }
+    fn encode(root: transcript.Digest) -> [u8; 32] { root.bytes }
+    fn leaf(id: u8, index: u64, values: [field.Fp]) -> transcript.Digest {
+        certain(try merkle.hash_field_leaf<H, field.Fp>(id, index, values), transcript.Digest.ZERO)
+    }
+    fn leaf_x4(id: u8, indices: [u64; 4], values: [field.Fp]) -> [transcript.Digest; 4] {
+        certain(try merkle.hash_field_leaf_x4<H, field.Fp>(id, indices, quarters(values)), [transcript.Digest.ZERO; 4])
+    }
+    fn parent(id: u8, depth: u32, children: [transcript.Digest]) -> transcript.Digest {
+        merkle.hash_node<H>(id, depth, children[0], children[1])
+    }
+    fn parent_x4(id: u8, depth: u32, children: [transcript.Digest]) -> [transcript.Digest; 4] {
+        merkle.hash_node_x4<H>(id, depth, children)
+    }
+    fn leaves(move digests: Vec<transcript.Digest>) -> Leaves<transcript.Digest> { .Binary(move digests) }
+    fn of_stage(d: transcript.poseidon2.Digest) -> transcript.Digest {
+        assert false
+        transcript.Digest.ZERO
+    }
+}
+
+impl<H: transcript.Hasher + std.Storable> Backend<transcript.Digest, transcript.Transcript<H>> for Binary<H> {
+    fn algebraic() -> bool { false }
+    fn zero() -> transcript.Digest { transcript.Digest.ZERO }
+    fn decode(bytes: [u8; 32]) -> Option<transcript.Digest> { .Some(transcript.Digest { bytes }) }
+    fn channel(p: WhirParams, s: Statement<transcript.Digest>) -> transcript.Transcript<H> fails { Error } {
+        let base = transcript.Hasher.hash<H>(.Init, [
+            b"whir/v2",
+            s.context.bytes,
+            transcript.be4(p.log_degree),
+            transcript.be4(p.log_inv_rate),
+            [p.batch_size, p.constraint_degree, p.frontier_depth],
+            transcript.be4(p.min_zk_blinding_dof),
+            p.folding_factors.list(),
+            p.domain_shrink.list(),
+            p.num_queries.list(),
+            p.grinding_bits_queries.list(),
+            p.num_ood_samples.list(),
+        ]) catch { e => fail .Transcript(e) }
+        p.wrap_mode.init<H>(0, 0, base, s.setup_root, s.witness_root.bytes) catch { e => fail .Transcript(e) }
+    }
+    fn frontier(nodes: [transcript.Digest], root: transcript.Digest) fails { Error } {
+        merkle.verify_frontier_root<H>(SETUP, FRONTIER.to_u32(), nodes, root) catch { e => fail .Merkle(e) }
+    }
+    fn siblings(indices: [u64], height: u32, stop: u32) -> u64 { sibling_count(indices, height - stop, 1) }
+    fn authenticate(
+        tree: Tree<transcript.Digest>, indices: [u64], rows: [u8], siblings: [u8], frontier: Option<[transcript.Digest]>,
+    ) fails { Error } {
+        let size = tree.row_bytes()
+        let (opened, path): (Vec<[u8]>, Vec<transcript.Digest>) = ([], [])
+        for i in 0..indices.len() { opened.push(rows[i * size..(i + 1) * size]) }
+        for i in 0..siblings.len() / 32 { path.push(transcript.Digest { bytes: word(siblings, 32 * i) }) }
+        let proof = merkle.MerkleMultiProof.new<H>(indices, opened, path)
+        if frontier is .Some(nodes) {
+            proof.verify_to_frontier(tree.id, tree.height, tree.stop, { i =>
+                if i < nodes.len() { Option.Some(nodes[i]) } else { Option.None }
+            }) catch { e => fail .Merkle(e) }
+        } else {
+            proof.verify(tree.id, tree.height, tree.root) catch { e => fail .Merkle(e) }
+        }
+    }
+}
+
+impl Hashing<transcript.poseidon2.Digest> for StageA {
+    fn algebraic() -> bool { true }
+    fn zero() -> transcript.poseidon2.Digest { transcript.poseidon2.Digest.ZERO }
+    fn encode(root: transcript.poseidon2.Digest) -> [u8; 32] { root.encode() }
+    fn leaf(id: u8, index: u64, values: [field.Fp]) -> transcript.poseidon2.Digest {
+        certain(try merkle.quaternary.leaf(index, values), transcript.poseidon2.Digest.ZERO)
+    }
+    fn leaf_x4(id: u8, indices: [u64; 4], values: [field.Fp]) -> [transcript.poseidon2.Digest; 4] {
+        certain(try merkle.quaternary.leaf_x4(indices, quarters(values)), [transcript.poseidon2.Digest.ZERO; 4])
+    }
+    fn parent(id: u8, depth: u32, children: [transcript.poseidon2.Digest]) -> transcript.poseidon2.Digest {
+        merkle.quaternary.node(children)
+    }
+    fn parent_x4(id: u8, depth: u32, children: [transcript.poseidon2.Digest]) -> [transcript.poseidon2.Digest; 4] {
+        merkle.quaternary.node_x4(children)
+    }
+    fn leaves(move digests: Vec<transcript.poseidon2.Digest>) -> Leaves<transcript.poseidon2.Digest> { .Quaternary(move digests) }
+    fn of_stage(d: transcript.poseidon2.Digest) -> transcript.poseidon2.Digest { d }
+}
+
+impl Backend<transcript.poseidon2.Digest, transcript.poseidon2.StageA> for StageA {
+    fn algebraic() -> bool { true }
+    fn compact() -> bool { true }
+    fn zero() -> transcript.poseidon2.Digest { transcript.poseidon2.Digest.ZERO }
+    fn decode(bytes: [u8; 32]) -> Option<transcript.poseidon2.Digest> { transcript.poseidon2.Digest.decode(bytes) }
+    /// Stage A only. The enclosing context must already bind the schedule, the root, every point, every answer and the
+    /// linear functional.
+    fn channel(p: WhirParams, s: Statement<transcript.poseidon2.Digest>) -> transcript.poseidon2.StageA fails { Error } {
+        transcript.Suite.session<transcript.poseidon2.Poseidon2>(p.wrap_mode.to_u8(), s.context, b"whir/a") catch {
+            e => fail .Transcript(e)
+        }
+    }
+    fn frontier(nodes: [transcript.poseidon2.Digest], root: transcript.poseidon2.Digest) fails { Error } { fail .Params }
+    fn siblings(indices: [u64], height: u32, stop: u32) -> u64 { sibling_count(indices, height / 2, 2) }
+    fn authenticate(
+        tree: Tree<transcript.poseidon2.Digest>, indices: [u64], rows: [u8], siblings: [u8],
+        frontier: Option<[transcript.poseidon2.Digest]>,
+    ) fails { Error } {
+        // The two initial oracles stay in base representation. In particular a row of width 16 is one full compression,
+        // while the same logical width in later rounds takes four sponge blocks.
+        let size = tree.row_bytes() / 8
+        let values = Vec.with_capacity<field.Fp>(rows.len() / 8)
+        for i in 0..rows.len() / 8 {
+            let x = std.bytes.load_u64_be(rows, 8 * i)
+            if x >= field.MODULUS { fail .Encoding }
+            values.push(field.Fp.from_u64(x))
+        }
+        let leaves = Vec.with_capacity<transcript.poseidon2.Digest>(indices.len())
+        for i in 0..indices.len() / 4 {
+            let four = Hashing.leaf_x4<StageA>(tree.id, [indices[4 * i], indices[4 * i + 1], indices[4 * i + 2], indices[4 * i + 3]],
+                values[4 * i * size..4 * (i + 1) * size])
+            for d in four { leaves.push(d) }
+        }
+        for i in leaves.len()..indices.len() {
+            leaves.push(Hashing.leaf<StageA>(tree.id, indices[i], values[i * size..(i + 1) * size]))
+        }
+        let path: Vec<[u8; 32]> = []
+        for i in 0..siblings.len() / 32 { path.push(word(siblings, 32 * i)) }
+        let scratch = Vec.filled(indices.len(), merkle.quaternary.Scratch.EMPTY)
+        let quaternary = merkle.quaternary.Tree { height: tree.height / 2, root: tree.root }
+        quaternary.verify_encoded(indices, leaves, path, mut scratch) catch { e => fail .Merkle(e) }
+    }
+}

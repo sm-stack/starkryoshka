@@ -100,6 +100,7 @@ pub fn run() {
     merkle();
     crate::leanvm::run();
     crate::client_proofs::vectors();
+    crate::cores::vectors();
 }
 
 fn statement() {

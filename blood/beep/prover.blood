@@ -1,0 +1,496 @@
+/// The streaming prover. Codewords are never stored: each block of evaluation points is encoded, hashed and dropped, and
+/// opened leaves are computed again.
+namespace beep
+
+/// Table entries per parallel job of a sumcheck.
+const SERIAL: u64 = 4096
+
+/// Rows one after the other: row `i` is `sum_j table[i + rows j] X^j`.
+fn by_row(table: [field.Fp], rows: u64) -> Vec<field.Fp> needs { std.tasks.Tasks } {
+    let n = table.len() / rows
+    let out = Vec.filled(table.len(), field.Fp.ZERO)
+    std.tasks.par_for_chunks_mut(mut out, n) { i, mut row =>
+        for j in 0..n { row[j] = table[i + rows * j] }
+    }
+    out
+}
+
+/// The limbs of the 32 rows of a folded table, one polynomial after the other: limb `l` of row `i` is `3 i + l`.
+fn limbs_by_row(f: [field.Ef]) -> Vec<field.Fp> {
+    let (n, out) = (f.len() / ROWS, Vec.with_capacity<field.Fp>(3 * f.len()))
+    for i in 0..ROWS {
+        for l in 0..3u64 {
+            for j in 0..n { out.push(f[i + ROWS * j].c[l]) }
+        }
+    }
+    out
+}
+
+/// The powers of `x` that [[dot]] pairs with one row of coefficients.
+fn ladder(x: field.Ef, n: u64) -> Vec<field.Ef> {
+    let (out, p) = (Vec.with_capacity<field.Ef>(n), field.Ef.ONE)
+    for _ in 0..n {
+        out.push(p)
+        p = p.mul(x)
+    }
+    out
+}
+
+/// `sum_j coefs[j] powers[j]`, which is a row at one point. Unlike Horner's rule its products are independent, and each
+/// limb is reduced once.
+fn dot(coefs: [field.Fp], powers: [field.Ef]) -> field.Ef requires coefs.len() == powers.len() {
+    let (a, b, c) = (Sum.ZERO, Sum.ZERO, Sum.ZERO)
+    for j in 0..coefs.len() {
+        let (x, p) = (coefs[j], powers[j])
+        a = a.add(x, p.c[0])
+        b = b.add(x, p.c[1])
+        c = c.add(x, p.c[2])
+    }
+    field.Ef.new(a.reduce(), b.reduce(), c.reduce())
+}
+
+/// [[dot]] with base powers.
+fn dot_base(coefs: [field.Fp], powers: [field.Fp]) -> field.Fp requires coefs.len() == powers.len() {
+    let sum = Sum.ZERO
+    for j in 0..coefs.len() { sum = sum.add(coefs[j], powers[j]) }
+    sum.reduce()
+}
+
+/// Every row, of `n` coefficients, at the extension point `x`.
+fn rows_at(rows: [field.Fp], n: u64, x: field.Ef) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let (powers, out) = (ladder(x, n), Vec.filled(rows.len() / n, field.Ef.ZERO))
+    std.tasks.par_for_chunks_mut(mut out, 1) { i, mut y => y[0] = dot(rows[i * n..(i + 1) * n], powers) }
+    out
+}
+
+/// Every row, of `n` coefficients, at the base point `x`. This is a leaf of either round.
+fn leaf_at(rows: [field.Fp], n: u64, x: field.Fp) -> Vec<field.Fp> {
+    let (powers, p) = (Vec.with_capacity<field.Fp>(n), field.Fp.ONE)
+    for _ in 0..n {
+        powers.push(p)
+        p = p.mul(x)
+    }
+    let out = Vec.with_capacity<field.Fp>(rows.len() / n)
+    for i in 0..rows.len() / n { out.push(dot_base(rows[i * n..(i + 1) * n], powers)) }
+    out
+}
+
+/// The 32 rows of a folded table at each of four points.
+fn answers_of(f: [field.Ef], z: [field.Ef; 4]) -> Vec<field.Ef> {
+    let (n, out) = (f.len() / ROWS, Vec.with_capacity<field.Ef>(DEEP * ROWS))
+    for x in z {
+        for i in 0..ROWS {
+            let acc = field.Ef.ZERO
+            for back in 1..=n { acc = acc.mul(x).add(f[i + ROWS * (n - back)]) }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+/// Monomial row weights: entry `i` is `prod_b beta[b]^(bit b of i)`.
+fn mono(beta: [field.Ef]) -> Vec<field.Ef> {
+    let t: Vec<field.Ef> = [field.Ef.ONE]
+    for x in beta {
+        for i in 0..t.len() { t.push(t[i].mul(x)) }
+    }
+    t
+}
+
+/// Combine the rows at each point, `rows[t 2^k + i] = row_i(z[t])`, with the coins of the point.
+fn combine(beta: [field.Ef], rows: [field.Ef]) -> [field.Ef; 4] {
+    let (k, width, out) = (beta.len() / DEEP, rows.len() / DEEP, [field.Ef.ZERO; 4])
+    for t in 0..DEEP {
+        let weights = mono(beta[t * k..(t + 1) * k])
+        for i in 0..width { out[t] = out[t].add(weights[i].mul(rows[t * width + i])) }
+    }
+    out
+}
+
+/// Values at zero, at one and at infinity of `sum_i f_i(X) w_i(X)` over adjacent pairs.
+fn pairs(f: [field.Ef], w: [field.Ef]) -> [field.Ef; 3] {
+    let (zero, one, top) = (field.Ef.ZERO, field.Ef.ZERO, field.Ef.ZERO)
+    for i in 0..f.len() / 2 {
+        let (a, b) = (f[2 * i], f[2 * i + 1])
+        let (u, v) = (w[2 * i], w[2 * i + 1])
+        zero = zero.add(u.mul(a))
+        one = one.add(v.mul(b))
+        top = top.add(v.sub(u).mul(b.sub(a)))
+    }
+    [zero, one, top]
+}
+
+/// [[pairs]] for a base table.
+fn base_pairs(f: [field.Fp], w: [field.Ef]) -> [field.Ef; 3] {
+    let (zero, one, top) = (field.Ef.ZERO, field.Ef.ZERO, field.Ef.ZERO)
+    for i in 0..f.len() / 2 {
+        let (a, b) = (f[2 * i], f[2 * i + 1])
+        let (u, v) = (w[2 * i], w[2 * i + 1])
+        zero = zero.add(u.scale(a))
+        one = one.add(v.scale(b))
+        top = top.add(v.sub(u).scale(b.sub(a)))
+    }
+    [zero, one, top]
+}
+
+/// Coefficients of `sum_i f_i(X) w_i(X)` over adjacent pairs, with the base table instead of `f` if there is one.
+fn quadratic(base: Option<[field.Fp]>, f: [field.Ef], w: [field.Ef]) -> [field.Ef; 3] needs { std.tasks.Tasks } {
+    let parts = Vec.filled((w.len() + SERIAL - 1) / SERIAL, [field.Ef.ZERO; 3])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { i, mut out =>
+        let (at, end) = (i * SERIAL, std.num.min((i + 1) * SERIAL, w.len()))
+        out[0] = match base {
+            .Some(table) => base_pairs(table[at..end], w[at..end])
+            .None => pairs(f[at..end], w[at..end])
+        }
+    }
+    let sum = [field.Ef.ZERO; 3]
+    for p in parts {
+        for l in 0..3u64 { sum[l] = sum[l].add(p[l]) }
+    }
+    // p(1) = c0 + c1 + c2 saves one cubic multiplication per pair.
+    [sum[0], sum[1].sub(sum[0]).sub(sum[2]), sum[2]]
+}
+
+/// Interpolate neighbours at `coin`. Long tables go to `spare`, which then holds the old table.
+fn fold_table(mut table: Vec<field.Ef>, mut spare: Vec<field.Ef>, coin: field.Ef) needs { std.tasks.Tasks } {
+    let half = table.len() / 2
+    if half <= SERIAL {
+        field.fold_in_place(mut table, coin)
+        table.truncate(half)
+        return
+    }
+    if spare.len() < half { spare = Vec.filled(half, field.Ef.ZERO) }
+    spare.truncate(half)
+    let source = table[..]
+    std.tasks.par_for_chunks_mut(mut spare, SERIAL / 2) { part, mut out =>
+        for i in 0..out.len() / 4 {
+            let p = source[part * SERIAL + 8 * i..part * SERIAL + 8 * i + 8]
+            let four = field.fold4([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]], coin)
+            for l in 0..4u64 { out[4 * i + l] = four[l] }
+        }
+    }
+    std.mem.swap(mut table, mut spare)
+}
+
+/// Interpolate neighbours of a base table at `coin`.
+fn fold_base_table(table: [field.Fp], coin: field.Ef) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let out = Vec.filled(table.len() / 2, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut out, SERIAL) { part, mut half =>
+        for i in 0..half.len() {
+            let (a, b) = (table[2 * (part * SERIAL + i)], table[2 * (part * SERIAL + i) + 1])
+            half[i] = coin.scale(b.sub(a)).add(field.Ef.from_base(a))
+        }
+    }
+    out
+}
+
+fn write(mut out: Vec<u8>, values: [field.Ef]) {
+    for x in values { out.push_bytes(x.to_be_bytes()) }
+}
+
+/// A prover in the middle of an opening.
+struct State<H> {
+    t: transcript.Transcript<H>
+    out: Vec<u8>
+    /// The folded table. Empty until the first fold of the committed table.
+    f: Vec<field.Ef>
+    w: Vec<field.Ef>
+    claim: field.Ef
+}
+
+fn State.fork<H: transcript.Hasher + std.Storable>(s: State<H>) -> State<H> {
+    State { t: s.t.fork(), out: s.out.clone(), f: s.f.clone(), w: s.w.clone(), claim: s.claim }
+}
+
+/// Prove one sumcheck step of `<w, f> = claim` per row coin of a point, folding the low index bit. Returns the coins.
+///
+/// Each message also carries, per out-of-domain point, the split value: the combined claim on the rows whose low bit is
+/// one, weighted by the coins of the remaining row bits. The row answers are folded along. Before the first round the
+/// caller may pass the table as `base` instead of `f`, which makes that round cheaper.
+fn State.sumcheck<H: transcript.Hasher + std.Storable>(
+    mut s: State<H>, base: Option<[field.Fp]>, first: u64, beta: [field.Ef], mut rows: Vec<field.Ef>,
+) -> Vec<field.Ef> needs { std.tasks.Tasks } fails { Error } {
+    let (k, pending, spare): (u64, Option<[field.Fp]>, Vec<field.Ef>) = (beta.len() / DEEP, base, [])
+    let coins = Vec.with_capacity<field.Ef>(k)
+    for b in 0..k {
+        let c = quadratic(pending, s.f, s.w)
+        if c[0].double().add(c[1]).add(c[2]) != s.claim { fail .Rejected }
+        let (m, width) = ([c[0], c[1], c[2], field.Ef.ZERO, field.Ef.ZERO, field.Ef.ZERO, field.Ef.ZERO], rows.len() / DEEP)
+        for t in 0..DEEP {
+            let weights = mono(beta[t * k + b + 1..(t + 1) * k])
+            for i in 0..weights.len() { m[3 + t] = m[3 + t].add(weights[i].mul(rows[t * width + 2 * i + 1])) }
+        }
+        write(mut s.out, [m[0], m[2], m[3], m[4], m[5], m[6]])
+        bind(mut s.t, b"beep/sumcheck", first + b, m)?
+        let r = draw(mut s.t, b"beep/fold", first + b)?
+        if pending is .Some(table) {
+            s.f = fold_base_table(table, r)
+            pending = .None
+        } else {
+            fold_table(mut s.f, mut spare, r)
+        }
+        fold_table(mut s.w, mut spare, r)
+        // The answers at the four points have even lengths, so their pairs are neighbours here as well.
+        field.fold_in_place(mut rows, r)
+        rows.truncate(rows.len() / 2)
+        s.claim = c[0].add(c[1].add(c[2].mul(r)).mul(r))
+        coins.push(r)
+    }
+    coins
+}
+
+/// Batch the claim with evaluations of the folded table, given by points and values, and return the next power of `gamma`.
+fn State.batch<H>(mut s: State<H>, gamma: field.Ef, points: [field.Ef], values: [field.Ef]) -> field.Ef {
+    let g = gamma
+    for i in 0..points.len() {
+        s.claim = s.claim.add(g.mul(values[i]))
+        let p = g
+        for j in 0..s.w.len() {
+            s.w[j] = s.w[j].add(p)
+            p = p.mul(points[i])
+        }
+        g = g.mul(gamma)
+    }
+    g
+}
+
+/// Prove one round of the terminal sumcheck. The terminal polynomial is public, so the verifier can fold it locally. Only
+/// the scalar products with the combined weights need a proof.
+fn State.closing<H: transcript.Hasher + std.Storable>(mut s: State<H>, round: u64) fails { Error } {
+    let c = pairs(s.f, s.w)
+    write(mut s.out, [c[0], c[2]])
+    bind(mut s.t, b"closing", round, [c[0], c[2]])?
+    let r = draw(mut s.t, b"beep/fold", round)?
+    for i in 0..s.f.len() / 2 {
+        s.f[i] = s.f[2 * i].add(r.mul(s.f[2 * i + 1].sub(s.f[2 * i])))
+        s.w[i] = s.w[2 * i].add(r.mul(s.w[2 * i + 1].sub(s.w[2 * i])))
+    }
+    s.f.truncate(s.f.len() / 2)
+    s.w.truncate(s.w.len() / 2)
+    s.claim = c[0].add(r.mul(s.claim.sub(c[0].double()).sub(c[2]).add(r.mul(c[2]))))
+}
+
+/// The leaves at sorted, unique queries, in wire format.
+fn payloads(round: u64, rows: [field.Fp], n: u64, sorted: [u64]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let width = 8 * (rows.len() / n)
+    let out = Vec.filled(width * sorted.len(), 0u8)
+    std.tasks.par_for_chunks_mut(mut out, width) { i, mut bytes =>
+        let leaf = leaf_at(rows, n, point(TREE[round], sorted[i]))
+        for k in 0..leaf.len() { let _ = std.slice.copy_from(mut bytes[8 * k..8 * k + 8], leaf[k].to_be_bytes()) }
+    }
+    out
+}
+
+/// Draw the queries of one round and append the opened leaves and siblings. Returns the queries.
+fn open_queries<H: transcript.Hasher + std.Storable>(
+    mut t: transcript.Transcript<H>, mut out: Vec<u8>, params: Params, round: u64, tree: Binary<H>, rows: [field.Fp], n: u64,
+) -> Vec<u64> needs { std.tasks.Tasks, Encoder } fails { Error } {
+    let drawn = draw_queries(mut t, round, params.domain_log[round], params.queries[round])?
+    let sorted = drawn.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    out.push_bytes(payloads(round, rows, n, sorted))
+    for d in tree.siblings(sorted)? { out.push_bytes(d.bytes) }
+    drawn
+}
+
+/// Nonces of the last round that [[Committed.open_within]] tries for one nonce of round 0.
+pub const ATTEMPTS: u64 = 64
+/// Nonces of round 0 that [[Committed.open_within]] tries if no nonce of the last round meets the target.
+pub const ATTEMPTS0: u64 = 4
+
+/// Out-of-domain points and every row at them.
+struct Answers { z: [field.Ef; 4], rows: Vec<field.Ef> }
+
+/// A committed table of `2^fold0` rows of [[WIDTH0]] base-field entries: `2^17` for [[FOLD]] row bits, `2^18` for six.
+pub linear struct Committed<H> {
+    priv params: Params
+    priv fold0: u64
+    priv table: Vec<field.Fp>
+    /// The same entries by row.
+    priv rows: Vec<field.Fp>
+    priv tree: Binary<H>
+    priv answers: Option<Answers>
+}
+
+/// Encode the rows `sum_j T[i + 2^fold0 j] X^j` on `D_0` and commit.
+///
+/// Rejects a wrong table size or unsupported parameters.
+pub fn Committed.new<H: transcript.Hasher + std.Storable>(
+    params: Params, table: [field.Fp], fold0: u64,
+) -> Committed<H> needs { std.tasks.Tasks, Domains, Encoder } fails { Error } {
+    params.check()?
+    if !supported(fold0) || table.len() != WIDTH0 << fold0 { fail .Params }
+    let rows = by_row(table, 1u64 << fold0)
+    let tree = Binary.commit<H>(TREE[0], params.domain_log[0], rows, WIDTH0)?
+    Committed { params, fold0, table: table.to_vec(), rows: move rows, tree: move tree, answers: .None }
+}
+
+/// The commitment root.
+pub fn Committed.root<H>(c: Committed<H>) -> transcript.Digest { c.tree.root }
+
+pub fn Committed.release<H>(move c: Committed<H>) needs { Encoder } {
+    let Committed { tree, .. } = move c
+    tree.release()
+}
+
+fn Committed.answers0<H>(c: Committed<H>, z: [field.Ef; 4]) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let out: Vec<field.Ef> = []
+    for x in z { out.append_copy(rows_at(c.rows, WIDTH0, x)) }
+    out
+}
+
+/// Draw the round-0 samples, absorb the combined answers and return them with their bytes.
+pub fn Committed.deep<H: transcript.Hasher + std.Storable>(
+    mut c: Committed<H>, mut t: transcript.Transcript<H>,
+) -> (Deep, Vec<u8>) needs { std.tasks.Tasks } fails { Error } {
+    let (z, beta) = draw_samples(mut t, b"beep/z0", b"beep/b0", c.fold0)?
+    let (rows, bytes): (Vec<field.Ef>, Vec<u8>) = (c.answers0(z), [])
+    let y = combine(beta, rows)
+    c.answers = .Some(Answers { z, rows: move rows })
+    bind(mut t, b"beep/y0", 0, y)?
+    write(mut bytes, y)
+    (Deep { z, beta: move beta, y }, bytes)
+}
+
+/// Prove `<weights, T> = claim` after [[Committed.deep]] and the caller's challenges.
+///
+/// Rejects a false claim, wrong sizes and transcript failures.
+pub fn Committed.open<H: transcript.Hasher + std.Storable>(
+    c: Committed<H>, mut t: transcript.Transcript<H>, deep: Deep, weights: [field.Ef], claim: field.Ef,
+) -> Vec<u8> needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    c.open_within(mut t, deep, weights, claim, std.u64.MAX)?
+}
+
+/// As [[Committed.open]], batching the final answers after both query vectors and sending seven additional quadratic
+/// rounds. The final coefficients are still transmitted and bound before the last draws.
+///
+/// Rejects a wrong table, opening or transcript.
+pub fn Committed.open_folded<H: transcript.Hasher + std.Storable>(
+    c: Committed<H>, mut t: transcript.Transcript<H>, deep: Deep, weights: [field.Ef], claim: field.Ef,
+) -> Vec<u8> needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    c.open_to(mut t, deep, weights, claim, .Folded)?
+}
+
+/// [[Committed.open]] with a target length.
+///
+/// The length depends on how far the authentication paths overlap, so the prover takes the first valid nonce of the last
+/// round whose queries meet the target. If none of [[ATTEMPTS]] does, it grinds the next nonce of round 0 and tries again,
+/// up to [[ATTEMPTS0]] times. It returns the first opening within the target, or else the shortest one, so the caller must
+/// check the length. The verifier is the same.
+///
+/// Rejects a false claim, wrong sizes and transcript failures.
+pub fn Committed.open_within<H: transcript.Hasher + std.Storable>(
+    c: Committed<H>, mut t: transcript.Transcript<H>, deep: Deep, weights: [field.Ef], claim: field.Ef, target: u64,
+) -> Vec<u8> needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    c.open_to(mut t, deep, weights, claim, .Within(target))?
+}
+
+/// How an opening ends.
+@derive(Copy)
+enum Ending {
+    /// With the final coefficients and a target length.
+    Within(u64)
+    /// With seven more rounds.
+    Folded
+}
+
+/// The second round and what it opens.
+struct Second {
+    /// Limbs of the folded table by row.
+    polys: Vec<field.Fp>
+    z: [field.Ef; 4]
+    beta: Vec<field.Ef>
+    /// Every row at the points.
+    rows: Vec<field.Ef>
+    /// The same for the rows of round 0, folded to one value per point.
+    early: Vec<field.Ef>
+}
+
+fn Committed.open_to<H: transcript.Hasher + std.Storable>(
+    c: Committed<H>, mut t: transcript.Transcript<H>, deep: Deep, weights: [field.Ef], claim: field.Ef, ending: Ending,
+) -> Vec<u8> needs { std.tasks.Tasks, transcript.Grinder, Domains, Encoder } fails { Error } {
+    if weights.len() != c.table.len() || deep.fold() != c.fold0 { fail .Params }
+    let early = if c.answers is .Some(a) && a.z == deep.z { a.rows.clone() } else { c.answers0(deep.z) }
+    let s = State { t: t.fork(), out: [], f: [], w: weights.to_vec(), claim }
+    let _ = s.sumcheck(.Some(c.table[..]), 0, deep.beta, mut early)?
+
+    // Round 1: rows `sum_j f[i + 32 j] Y^j` of the folded table.
+    let polys = limbs_by_row(s.f)
+    let tree = Binary.commit<H>(TREE[1], c.params.domain_log[1], polys, WIDTH1)?
+    defer tree.release()
+    s.out.push_bytes(tree.root.bytes)
+    bind_root(mut s.t, b"beep/root1", tree.root)?
+    let (z, beta) = draw_samples(mut s.t, b"beep/z1", b"beep/b1", FOLD)?
+    let rows = answers_of(s.f, z)
+    let y = combine(beta, rows)
+    write(mut s.out, y)
+    bind(mut s.t, b"beep/y1", 0, y)?
+    let second = Second { polys: move polys, z, beta: move beta, rows: move rows, early: move early }
+
+    // The length depends on the queries of both rounds. Another nonce of round 1 is cheap. A new nonce of round 0 redoes
+    // everything after it and is the fallback.
+    let (best, first): (Option<State<H>>, u64) = (.None, 0)
+    for _ in 0..ATTEMPTS0 {
+        let attempt = s.fork()
+        let nonce = attempt.t.grind_from(0, c.params.work[0], first) catch { e => fail .Transcript(e) }
+        attempt.out.push_u64_be(nonce)
+        let end = c.finish(move attempt, deep, tree, second, ending)?
+        let len = end.out.len()
+        if best is .Some(b) && b.out.len() <= len {} else { best = .Some(move end) }
+        if ending is .Within(target) && len > target && nonce != std.u64.MAX { first = nonce + 1 } else { break }
+    }
+    let .Some(end) = move best else { fail .Params }
+    let State { t: after, out, .. } = move end
+    t = move after
+    out
+}
+
+/// Everything after the round-0 nonce: its queries, the batched claim, round 1 and the shortest last round of
+/// [[ATTEMPTS]] nonces.
+fn Committed.finish<H: transcript.Hasher + std.Storable>(
+    c: Committed<H>, move s: State<H>, deep: Deep, tree: Binary<H>, second: Second, ending: Ending,
+) -> State<H> needs { std.tasks.Tasks, transcript.Grinder, Encoder } fails { Error } {
+    let drawn = open_queries(mut s.t, mut s.out, c.params, 0, c.tree, c.rows, WIDTH0)?
+    let gamma = draw(mut s.t, b"beep/gamma", 0)?
+
+    // Batch the round-0 claim, answers and queries into one claim on f.
+    let (points, values) = (deep.z[..].to_vec(), second.early.clone())
+    for index in drawn {
+        let x = field.Ef.from_base(point(TREE[0], index))
+        points.push(x)
+        values.push(horner(s.f, x))
+    }
+    let _ = s.batch(gamma, points, values)
+    let late = second.rows.clone()
+    let _ = s.sumcheck(.None, c.fold0, second.beta, mut late)?
+    if s.f.len() != FINAL { fail .Params }
+    write(mut s.out, s.f)
+    bind(mut s.t, b"beep/pf", 0, s.f)?
+
+    let (best, first): (Option<(transcript.Transcript<H>, Vec<u8>)>, u64) = (.None, 0)
+    for _ in 0..ATTEMPTS {
+        let (t, last): (transcript.Transcript<H>, Vec<u8>) = (s.t.fork(), [])
+        let nonce = t.grind_from(1, c.params.work[1], first) catch { e => fail .Transcript(e) }
+        last.push_u64_be(nonce)
+        let queries = open_queries(mut t, mut last, c.params, 1, tree, second.polys, WIDTH1)?
+        let .Within(target) = ending else {
+            s.t = move t
+            s.out.push_bytes(last)
+            let mix = draw(mut s.t, b"beep/gamma", 1)?
+            let (points, values): (Vec<field.Ef>, Vec<field.Ef>) = (second.z[..].to_vec(), [])
+            for index in queries { points.push(field.Ef.from_base(point(TREE[1], index))) }
+            for x in points { values.push(horner(s.f, x)) }
+            let _ = s.batch(mix, points, values)
+            for j in 0..LAST_FOLDS { s.closing(j)? }
+            return s
+        }
+        let len = last.len()
+        if best is .Some((_, b)) && b.len() <= len {} else { best = .Some((move t, move last)) }
+        if s.out.len() + len > target && nonce != std.u64.MAX { first = nonce + 1 } else { break }
+    }
+    let .Some((t, last)) = move best else { fail .Params }
+    s.t = move t
+    s.out.push_bytes(last)
+    s
+}

@@ -1,0 +1,279 @@
+/// Whole proofs of every suite, and the prover's identities without WHIR.
+namespace membership
+
+/// The circuit of [[packing_circuit]] and a statement for it.
+fn small<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    log_rows: u64,
+) -> Index<R> needs { leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator } fails { Error } {
+    Index.build<H, S, R>(packing_circuit(log_rows), 0)?
+}
+
+const SMALL: Statement = Statement { msg: [0x53; 40], piop: [0; 32] }
+
+fn Proof.copied(p: Proof) -> Proof {
+    Proof { stream: p.stream.clone(), openings: [p.openings[0].clone(), p.openings[1].clone(), p.openings[2].clone()] }
+}
+
+/// Prove, verify, and refuse changed statements, streams and openings.
+priv fn complete<
+    H: leanpcs.HashSuite<S, R> + AppSuite<A, R>, S: leanvm_verifier.Duplex<R> + std.Storable, A: std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>() -> (VerifyingKey<R>, Proof) needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { Error } {
+    let index = small<H, S, R>(14)?
+    let (vk, cells) = (index.verifying_key(), index.circuit.cells(input_bits(SMALL.msg)))
+    let proof = prove_cells<H, S, A, R>(index, SMALL, move cells, [42; 32])?
+    verify<H, S, A, R>(vk, SMALL, proof)?
+    let (wrong, other_key) = (SMALL, SMALL)
+    wrong.msg[32] ^= 1
+    assert (try verify<H, S, A, R>(vk, wrong, proof)) is .Err(_)
+    other_key.piop[0] ^= 1
+    assert (try verify<H, S, A, R>(vk, other_key, proof)) is .Err(_)
+    other_key.piop[20] = 1
+    assert (try verify<H, S, A, R>(vk, other_key, proof)) is .Err(.Key)
+    for other in [
+        VerifyingKey { depth: DEPTH + 1, ..vk }, VerifyingKey { log_rows: MIN_LOG_ROWS - 1, ..vk },
+        VerifyingKey { log_rows: LOG_ROWS + 1, ..vk },
+    ] { assert (try claims<H, S, A, R>(other, SMALL, proof.stream)) is .Err(.Shape) }
+    let longer = proof.stream.clone()
+    longer.push(0)
+    assert (try claims<H, S, A, R>(vk, SMALL, longer)) is .Err(.Transcript)
+    assert (try claims<H, S, A, R>(vk, SMALL, proof.stream[1..])) is .Err(.Transcript)
+    let swapped = Proof {
+        stream: proof.stream.clone(), openings: [proof.openings[2].clone(), proof.openings[1].clone(), proof.openings[0].clone()],
+    }
+    assert (try verify<H, S, A, R>(vk, SMALL, swapped)) is .Err(_)
+    for i in 0..5u64 {
+        let bad = proof.copied()
+        bad.stream[2 * leanvm_verifier.Duplex.root_bytes<S>() + 24 * i] ^= 1
+        assert (try verify<H, S, A, R>(vk, SMALL, bad)) is .Err(_)
+    }
+    (vk, move proof)
+}
+
+/// Record the verification of a Poseidon2 proof and inspect the recording.
+priv fn recorded<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    vk: VerifyingKey<transcript.poseidon2.Digest>, proof: Proof,
+) needs { std.test.Asserts } fails { leanvm_verifier.VerifierError } {
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+    let result: Result<(), leanvm_verifier.VerifierError> = provide { leanvm_verifier.Trace.Record(g) } {
+        if (try verify<H, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(vk, SMALL, proof)) is .Ok(_) {
+            .Ok(())
+        } else { .Err(.WhirShape) }
+    }
+    let graph = leanvm_verifier.Graph.finish(move g, result, false)?
+    let copies = 0u64
+    for c in graph.cells {
+        if c.input is .Some(.Claim) { copies += 1 }
+    }
+    assert copies == 16 + 18 + 20 + 3
+    assert graph.sponge.len() > 100
+    provide { leanvm_verifier.Trace.Off } { check_rows<H>(graph.paths)? }
+}
+
+/// The authenticated rows of a real proof. Only the first level of `W` and `T` carries the masks.
+priv fn check_rows<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    paths: [leanvm_verifier.Path],
+) needs { leanvm_verifier.Trace, std.test.Asserts } fails { leanvm_verifier.VerifierError } {
+    let at = 0u64
+    for n in [18u64, 16, 20] {
+        let config = leanpcs.schedule<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(n)?
+        let first = at
+        for q in config.queries { at += q }
+        // The wiring is public.
+        if n == 16 { continue }
+        assert config.shape.order == .Ascending
+        assert config.queries[0] > 100
+        for i in first..first + config.queries[0] {
+            assert paths[i].siblings.len() == n - 6 + config.log_inv_rates[0]
+            assert paths[i].words.len() == 64
+            assert paths[i].zeros == 0
+            for lane in 0..64u64 {
+                assert (paths[i].words[lane] != 0) == if n == 18 { w_lane_masked(lane) } else { t_lane_masked(lane) }
+            }
+            assert std.slice.all(paths[i].words[..9], { x => x != 0 })
+        }
+    }
+    assert at == paths.len()
+}
+
+@timeout(ms: 120000)
+test "default membership" {
+    let (vk, proof) = provide {
+        std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu
+    } { complete<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()? }
+    recorded<leanpcs.Poseidon2Goldilocks>(vk, proof)?
+}
+
+@timeout(ms: 120000)
+test "light membership" {
+    let (vk, proof) = provide {
+        std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu
+    } { complete<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()? }
+    recorded<leanpcs.Poseidon2Rate4>(vk, proof)?
+}
+
+@timeout(ms: 120000)
+test "upstream membership" {
+    provide {
+        std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu
+    } { let _ = complete<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>()? }
+}
+
+@timeout(ms: 120000)
+test "a real path of depth zero" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Random.Live, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu,
+        leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let secret = Secret { x: [8; 32], siblings: [], directions: 0 }
+        let (public, index) = (secret.statement(), Index.new<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(18, 0)?)
+        let proof = prove<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>(index, public, secret)?
+        assert proof.stream.len() == 200
+        verify<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>(index.verifying_key(), public, proof)?
+        // Another statement, or a path of another length, is refused before any work.
+        let other = secret.statement_for(key_of(TEST_PIOP))
+        other.msg[0] ^= 1
+        assert (try prove<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>(index, other, secret)) is .Err(.Witness)
+        let longer = Secret { x: [8; 32], siblings: [[1; 40]], directions: 0 }
+        let refused = try prove<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40], [u8; 40]>(index, longer.statement(), longer)
+        assert refused is .Err(.Witness)
+    }
+}
+
+priv fn triple(a: u64, b: u64, c: u64) -> leanvm_verifier.E { leanvm_verifier.E.new(a, b, c) }
+
+/// Fixed challenges for a statement and revealed values.
+fn fixed(
+    public: Statement, alpha: leanvm_verifier.E, s: leanvm_verifier.E, t: leanvm_verifier.E, revealed: [leanvm_verifier.E; 5],
+) -> Coins {
+    let words: [leanvm_verifier.E; 5] = [leanvm_verifier.E.ZERO; 5]
+    for i in 0..5u64 { words[i] = base(public.words()[i]) }
+    Coins { public: words, alpha, s, revealed, t, r: triple(23, 7, 11) }
+}
+
+priv fn outcome(s: leanvm_verifier.E, t: leanvm_verifier.E, v: leanvm_verifier.E) -> Option<Error> needs { leanvm_verifier.Trace } {
+    let zero = leanvm_verifier.E.ZERO
+    let coins = fixed(Statement { msg: [0; 40], piop: [0; 32] }, triple(4, 6, 8), s, t, [zero, zero, zero, zero, v])
+    match try reduce(coins, 14) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "degenerate challenges are rejected" { provide { leanvm_verifier.Trace.Off } { check_degenerate() } }
+
+priv fn check_degenerate() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    let (s, t, zero, one) = (triple(3, 5, 7), triple(2, 3, 4), leanvm_verifier.E.ZERO, leanvm_verifier.E.ONE)
+    assert outcome(s, t, zero) is .None
+    for bad in [zero, one, base(point(7)), base(point(256))] { assert outcome(bad, t, zero) is .Some(.Degenerate) }
+    assert outcome(s, one.add(s), zero) is .Some(.Degenerate)
+    // Choose next_v so that the denominator zeta + D_u D_v vanishes.
+    let (alpha, z) = ([4u64, 6, 8], chain3([3, 5, 7], 16)[15])
+    let (sum, product) = (add3(alpha, [3, 5, 7]), mul3([3, 5, 7], z))
+    let factor = mul3(mul3(sum, alpha), add3(sum, [gamma1(1u64 << 15), 0, 0]))
+    let next = add3(alpha, mul3(product, inverse3(factor)))
+    assert outcome(s, t, leanvm_verifier.E.from_limbs(next)) is .Some(.Degenerate)
+}
+
+priv fn value_at(words: [u64], at: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } fails { Error } {
+    leanvm_verifier.multilinear_eval(leanvm_verifier.base_table(words), at) catch { e => fail .Opening(e) }
+}
+
+priv fn revealed_elements(w: [u64], wiring: [u64], s: [u64; 3]) -> [leanvm_verifier.E; 5] {
+    let out: [leanvm_verifier.E; 5] = [leanvm_verifier.E.ZERO; 5]
+    let values = revealed(w, wiring, s)
+    for i in 0..5u64 { out[i] = leanvm_verifier.E.from_limbs(values[i]) }
+    out
+}
+
+/// Check the reduction independently of WHIR. Both layouts must give the same three evaluations even as the number of
+/// bits in a lane changes.
+@timeout(ms: 120000)
+test "full and pruned claims agree" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        for log in 14..=17u64 {
+            let index = small<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(log)?
+            let (cells, key) = (index.circuit.cells(input_bits(SMALL.msg)), [7u8; 32])
+            pad(mut cells, index.half.used_rows, key)
+            let (w, alpha, s) = (columns(cells), [5u64, 4, 19], [11u64, 8, 9])
+            let h = h_coefficients(index.half, cells, alpha, .None)?
+            let (q, p) = (quotient(w, index.wiring, h, alpha, SMALL)?, times_y(h))
+            let coins = fixed(SMALL, triple(5, 4, 19), triple(11, 8, 9), triple(4, 3, 6), revealed_elements(w, index.wiring, s))
+            let r = reduce(coins, log)?
+            assert value_at(index.wiring, r.wiring.point)? == r.wiring.value
+            for mode in [Mode.Full, Mode.Pruned] {
+                assert value_at(masked_witness(w, key, mode), r.witness.point)? == r.witness.value
+                assert value_at(copy_table(q.a0, q.a1, p, q.b, key, mode), r.copy.point)? == r.copy.value
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Fault { None, Gate, Pin, Copy, Padding }
+
+@timeout(ms: 120000)
+test "absorbed errors fail the copy claim" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        let index = small<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(14)?
+        for fault in [Fault.None, Fault.Gate, Fault.Pin, Fault.Copy, Fault.Padding] { check_fault(index, fault)? }
+    }
+}
+
+priv fn check_fault(
+    index: Index<transcript.poseidon2.Digest>, fault: Fault,
+) needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } fails { Error } {
+    let (public, used, sound) = (SMALL, index.half.used_rows, fault is .None)
+    let (cells, alpha, s, key) = (index.circuit.cells(input_bits(public.msg)), [3u64, 4, 19], [7u64, 8, 9], [2u8; 32])
+    pad(mut cells, used, [42; 32])
+    match fault {
+        .None => {}
+        // A free input has all four cells on one cycle. Keep the copies consistent while violating its bit equation.
+        .Gate => { for c in 32..36u64 { cells[c] = 7 } }
+        .Pin => { public.msg[0] ^= 1 }
+        // Change X on a packing row with C = 0. The gate still holds.
+        .Copy => {
+            let row = index.circuit.packing.0
+            while cells[4 * row + 2] != 0 { row += 1 }
+            assert row < used
+            cells[4 * row] = 14
+        }
+        .Padding => { cells[4 * used + 3] ^= 1 }
+    }
+    let w = columns(cells)
+    let h = h_coefficients(index.half, cells, alpha, .Some(public))?
+    let top = h[h.len() - 1]
+    assert (top == ZERO3) == sound
+    let (q, p) = (quotient(w, index.wiring, h, alpha, public)?, times_y(h))
+    let coins = fixed(public, triple(3, 4, 19), triple(7, 8, 9), triple(4, 3, 6), revealed_elements(w, index.wiring, s))
+    let r = reduce(coins, 14)?
+    assert value_at(masked_witness(w, key, .Pruned), r.witness.point)? == r.witness.value
+    assert value_at(index.wiring, r.wiring.point)? == r.wiring.value
+    for spill in [ZERO3, top] {
+        let t = copy_table(q.a0, q.a1, p, add3(q.b, spill), key, .Pruned)
+        assert (value_at(t, r.copy.point)? == r.copy.value) == sound
+    }
+}
+
+/// leanEthereum/leanPCS 67e63be3, `evm_link::chain::{chain_seed, step}`.
+test "upstream chain vector" {
+    let public = Statement { msg: [0x53; 40], piop: key_of(TEST_PIOP) }
+    let (words, bytes): ([leanvm_verifier.E; 5], [u8; 120]) = ([leanvm_verifier.E.ZERO; 5], [0; 120])
+    for i in 0..120u64 { bytes[i] = i.to_u8() }
+    let state = AppSuite.start<leanpcs.Shake256_320>([3; 40], public, words)
+    let alpha = AppSuite.root<leanpcs.Shake256_320>(mut state, [11; 40])
+    let s = AppSuite.root<leanpcs.Shake256_320>(mut state, [12; 40])
+    for i in 0..5u64 { words[i] = leanpcs.element_of_bytes(bytes[24 * i..24 * (i + 1)]) }
+    let last = AppSuite.pair<leanpcs.Shake256_320>(mut state, words)
+    assert hex(leanpcs.element_bytes(alpha))[..] == b"a20322983860c5d8716b8f17468180d136d2deaf202a0096"
+    assert hex(leanpcs.element_bytes(s))[..] == b"3a35a29621db175e330534c3d3d22a0b595440b5ff613319"
+    assert hex(leanpcs.element_bytes(last[0]))[..] == b"ca765f162d9835c48dc57b02d48b2a6d5ea799e8bf59dd29"
+    assert hex(leanpcs.element_bytes(last[1]))[..] == b"55ae44928672e240db2c266128338d3d4f7ffb98528e43f9"
+}

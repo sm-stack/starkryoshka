@@ -1,0 +1,200 @@
+/// A certificate that the linear map from private masks to responses has full row rank.
+///
+/// Masks are independent base elements, so the rank is taken over the base field, and a cubic response gives one row per
+/// coefficient. Fewer columns only make the check stricter. A failure aborts and is never retried.
+namespace whir
+
+/// A mask and its weight in the folded table at `index`. Before the first fold, `odd` is that in the next entry.
+@derive(Copy)
+struct Column { index: u64, even: field.Ef, odd: field.Ef }
+
+struct Rank {
+    columns: Vec<Column>
+    paired: bool
+    rows: Vec<Vec<field.Fp>>
+    remaining: u32
+}
+
+/// Coordinates that span the base span of some elements. They fix any sum of base multiples of the elements.
+struct Support { basis: Vec<(u64, field.Ef)> }
+
+/// Take in an element, unless the span is complete.
+fn Support.add(mut s: Support, value: field.Ef) {
+    if s.basis.len() == 3 { return }
+    let v = value
+    for (j, b) in s.basis { v = v.sub(b.scale(v.c[j])) }
+    for j in 0..3u64 {
+        if v.c[j].inv() is .Some(inverse) {
+            s.basis.push((j, v.scale(inverse)))
+            return
+        }
+    }
+}
+
+fn Support.coordinates(s: Support) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for (j, _) in s.basis { out.push(j) }
+    out
+}
+
+/// The masks to watch, for the table of weights of the statement.
+fn Rank.new(p: WhirParams, weights: [field.Ef], linear: Option<LinearClaim>) -> Rank {
+    let remaining = 0u32
+    for k in p.folding_factors.list() { remaining += k.to_u32() }
+    let (group, buckets) = (1u64 << (remaining - 1), 1u64 << (p.n() - remaining))
+    // Cycle through all final slots. Both strides are odd, so within each power-of-two group the cycle visits every
+    // mask exactly once.
+    let indices: Vec<u64> = []
+    for i in 0..std.num.min(p.min_zk_blinding_dof.to_u64() + 64, group * buckets) {
+        let bucket = i % buckets
+        indices.push(bucket * group + (bucket * 37 + i / buckets * 113) % group)
+    }
+    // Include entire initial blocks for sparse claims. A Boolean point may depend on just one of the logical entries.
+    let (block, taken, j) = (1u64 << (p.k(0) - 1), 0u64, 0u64)
+    while taken < 4 && j < weights.len() / (2 * block) {
+        if std.slice.any(weights[2 * block * j..2 * block * (j + 1)], { w => w != field.Ef.ZERO }) {
+            for at in j * block..(j + 1) * block { indices.push(at) }
+            taken += 1
+        }
+        j += 1
+    }
+    // Dense equality tensors can hide the sparse support from this scan. Include every intersecting block for claims
+    // of the size of a GKR. Bound wider inputs by sampling blocks, still requiring full rank.
+    if linear is .Some(l) {
+        let (first, end) = (l.offset / block, (l.offset + l.weights.len() + block - 1) / block)
+        let (most, at) = (1024 / block, first)
+        while at < end {
+            for j in at * block..(at + 1) * block { indices.push(j) }
+            at += (end - first + most - 1) / most
+        }
+    }
+    indices.sort_unstable()
+    indices.dedup()
+    let columns: Vec<Column> = []
+    for j in indices { columns.push(Column { index: 2 * j, even: field.Ef.BASE_GENERATOR.pow(j), odd: field.Ef.ONE }) }
+    Rank { columns, paired: true, rows: [], remaining }
+}
+
+/// Add some coordinates of a response.
+fn Rank.push(mut r: Rank, row: [field.Ef], coordinates: [u64]) {
+    for j in coordinates {
+        let out = Vec.with_capacity<field.Fp>(row.len())
+        for v in row { out.push(v.c[j]) }
+        r.rows.push(move out)
+    }
+}
+
+/// Account for the round polynomial at `coin`. `weights` is the table before the fold.
+fn Rank.fold(mut r: Rank, weights: [field.Ef], coin: field.Ef) fails { Error } {
+    if coin == field.Ef.ZERO || coin == field.Ef.ONE { fail .MaskRank }
+    r.remaining -= 1
+    let (zero, two): (Vec<field.Ef>, Vec<field.Ef>) = ([], [])
+    for at in 0..r.columns.len() {
+        let c = r.columns[at]
+        let j = c.index - c.index % 2
+        let (lo, hi) = if r.paired || c.index == j { (c.even, c.odd) } else { (field.Ef.ZERO, c.even) }
+        zero.push(lo.mul(weights[j]))
+        two.push(hi.double().sub(lo).mul(weights[j + 1].double().sub(weights[j])))
+        r.columns[at] = Column { index: c.index / 2, even: interpolate(lo, hi, coin), odd: field.Ef.ZERO }
+    }
+    // The initial table is base valued. Its messages stay in the base span of the weights, so any other coordinate is
+    // already public.
+    let (low, high): (Vec<u64>, Vec<u64>) = ([0, 1, 2], [0, 1, 2])
+    let half = weights.len() / 2
+    if r.paired {
+        let (a, b) = (Support { basis: [] }, Support { basis: [] })
+        for j in 0..half {
+            a.add(weights[2 * j])
+            b.add(weights[2 * j + 1].double().sub(weights[2 * j]))
+        }
+        low = a.coordinates()
+        high = b.coordinates()
+    }
+    r.paired = false
+    // If either slice of the weights vanishes, h(0) is zero or the running claim. For proportional nonzero slices, h(0)
+    // and h(1) fix h(2).
+    let (pivot, odd) = (half, false)
+    for j in 0..half {
+        if pivot == half && weights[2 * j] != field.Ef.ZERO { pivot = j }
+        if weights[2 * j + 1] != field.Ef.ZERO { odd = true }
+    }
+    let both = pivot < half && odd
+    if both { r.push(zero, low) }
+    let proportional = both
+    if both {
+        let (a, b) = (weights[2 * pivot], weights[2 * pivot + 1])
+        for j in 0..half {
+            if a.mul(weights[2 * j + 1]) != b.mul(weights[2 * j]) {
+                proportional = false
+                break
+            }
+        }
+    }
+    // The terminal inner product uniquely determines the final h(2).
+    if r.remaining != 0 && !proportional { r.push(two, high) }
+}
+
+/// Account for the value of the folded table at a point.
+fn Rank.ood(mut r: Rank, point: field.Ef) {
+    let row: Vec<field.Ef> = []
+    for c in r.columns { row.push(c.even.mul(point.pow(c.index))) }
+    r.push(row, [0, 1, 2])
+}
+
+/// Account for the final table.
+fn Rank.terminal(mut r: Rank, len: u64) {
+    for j in 0..len {
+        let row: Vec<field.Ef> = []
+        for c in r.columns { row.push(if c.index == j { c.even } else { field.Ef.ZERO }) }
+        r.push(row, [0, 1, 2])
+    }
+}
+
+/// Account for an opened row at `x`, with the columns from before the folds of its round.
+fn Rank.coset(mut r: Rank, columns: [Column], x: field.Fp, width: u64, last: bool) {
+    // Inverse basis of the coset transform. On the last oracle the final polynomial determines the last residue, since
+    // every coin is nonzero.
+    let (point, base) = (x.pow(width), false)
+    let rows: Vec<Vec<field.Ef>> = Vec.filled(width, Vec.filled(columns.len(), field.Ef.ZERO))
+    for j in 0..columns.len() {
+        let c = columns[j]
+        let scale = point.pow(c.index / width)
+        rows[c.index % width][j] = c.even.scale(scale)
+        if c.odd != field.Ef.ZERO {
+            rows[c.index % width + 1][j] = c.odd.scale(scale)
+            // Only the initial oracle opens base leaves.
+            base = true
+        }
+    }
+    let coordinates: Vec<u64> = if base { [0] } else { [0, 1, 2] }
+    for j in 0..width - (if last { 1 } else { 0 }) { r.push(rows[j], coordinates) }
+}
+
+/// Eliminate. Fails unless the rows are independent.
+fn Rank.verify(move r: Rank) needs { std.tasks.Tasks } fails { Error } {
+    let Rank { rows, columns, .. } = move r
+    let rank = 0u64
+    for col in 0..columns.len() {
+        let pivot = rank
+        while pivot < rows.len() && rows[pivot][col] == field.Fp.ZERO { pivot += 1 }
+        if pivot == rows.len() { continue }
+        rows.swap(rank, pivot)
+        let row = std.mem.take(mut rows[rank])
+        let .Some(inverse) = row[col].inv() else { fail .MaskRank }
+        for j in col..row.len() { row[j] = row[j].mul(inverse) }
+        rank += 1
+        if rank == rows.len() { return }
+        let pivot_row = row[col..]
+        std.tasks.par_for_chunks_mut(mut rows[rank..], 16) { _, mut chunk =>
+            for other in mut chunk { eliminate(mut other[col..], pivot_row) }
+        }
+    }
+    fail .MaskRank
+}
+
+/// Clear the first entry with a multiple of a row that starts with one.
+fn eliminate(mut other: [field.Fp], row: [field.Fp]) {
+    let factor = other[0]
+    if factor == field.Fp.ZERO { return }
+    for j in 0..row.len() { other[j] = other[j].sub(factor.mul(row[j])) }
+}
