@@ -140,7 +140,8 @@ fn encode_high(
     let depth = (values.len() / width).trailing_zeros() as usize;
     let subspace = Subspace::new(mu);
     let offset = coset << mu;
-    let basis: Vec<_> = (0..depth.max(usize::BITS as usize - offset.leading_zeros() as usize))
+    let top = offset + (1usize << depth) - 1;
+    let basis: Vec<_> = (0..depth.max(usize::BITS as usize - top.leading_zeros() as usize))
         .map(|i| subspace.at(K(1 << i)))
         .collect();
     let (first, others) = values.split_at_mut(width << mu);
@@ -1084,4 +1085,31 @@ fn guest_opening_matches_scalar_bytes() -> Result<(), VerifierError> {
         assert_eq!(fast.sponge.sample().to_bytes(), sponge.sample().to_bytes());
     }
     Ok(())
+}
+
+#[test]
+fn encode_rows_coset_crossing_power_of_two() {
+    const MU: usize = 4;
+    const WIDTH: usize = 4;
+    let mut seed = vec![0u64; WIDTH << MU];
+    for (i, slot) in seed.iter_mut().enumerate() {
+        *slot = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    for (coset, extra_bits) in [(3usize, 1usize), (1usize, 2usize), (7usize, 1usize)] {
+        let count = 1usize << extra_bits;
+        let mut combined = vec![0u64; WIDTH << (MU + extra_bits)];
+        combined[..seed.len()].copy_from_slice(&seed);
+        encode_rows(&mut combined, WIDTH, MU, coset);
+
+        for k in 0..count {
+            let mut single = seed.clone();
+            encode_rows(&mut single, WIDTH, MU, coset + k);
+            let start = k * seed.len();
+            assert_eq!(
+                &combined[start..start + seed.len()],
+                single.as_slice(),
+                "coset={coset}, k={k}"
+            );
+        }
+    }
 }

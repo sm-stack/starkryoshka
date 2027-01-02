@@ -332,3 +332,25 @@ fn sdk_blueprint_keccak_vmless_verifies() -> Result<(), crate::Error> {
     }
     Ok(())
 }
+
+// The openings and all claims of this proof are valid, so only the final
+// AIR relation check in `vmless::verify` can reject it.
+#[cfg(feature = "prover")]
+#[test]
+fn broken_relation_is_refused() -> Result<(), crate::Error> {
+    let raw = include_bytes!("../fixtures/leanpcs.statement");
+    let public = PublicInputs {
+        zkvm_id: ZkVmId::LeanVm,
+        program_vkey: core::array::from_fn(|i| raw[1 + i]),
+        public_values_hash: core::array::from_fn(|i| raw[33 + i]),
+    };
+    let mut checked =
+        crate::vmless::CheckedCore::new(public, include_bytes!("../fixtures/leanpcs.n19"))?;
+    // No claim covers the inverse cell of a layer.
+    let at = layout::slot(layout::layer_row(3), layout::INVERSE);
+    checked.table_mut()[at] += starkryoshka_field::Fp::ONE;
+    let (proof, holds) = checked.wrap_unchecked()?;
+    assert!(!holds);
+    assert_eq!(verify(public, &proof), Err(crate::Error::Relation));
+    Ok(())
+}

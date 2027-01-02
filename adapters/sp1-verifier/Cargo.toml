@@ -6,7 +6,8 @@ publish.workspace = true
 
 [features]
 default = []
-prover = ["starkryoshka-rvm/prover", "dep:starkryoshka-l1-verifier"]
+std = []
+prover = ["std", "starkryoshka-rvm/prover", "dep:starkryoshka-l1-verifier"]
 
 [dependencies]
 miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
