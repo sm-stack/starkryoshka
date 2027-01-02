@@ -1,0 +1,410 @@
+/// Fixed Goldilocks circuit for SP1 shrink. All limbs and multiplicities are committed before the second lookup challenge.
+///
+/// As in [[rvm.Air]], the order of the operations fixes the digest of the circuit. A row is the slice of [[rvm.late.Air]]: the
+/// fixed table comes first, and the second late table last.
+namespace sp1_verifier
+
+/// SP1 v6.10.0 shrink with its published verifying key.
+@derive(Copy, Eq, Show)
+pub struct Shrink {}
+
+/// Lookup terms of a row, and how many share one sum.
+const TERMS: u64 = 125
+const GROUP: u64 = 7
+const GROUPS: u64 = (TERMS + GROUP - 1) / GROUP
+
+/// First opening of the second late table.
+const LATE: u64 = 3 * rvm.late.OPENINGS
+
+impl rvm.late.Air for Shrink {
+    fn zkvm_id(m: Shrink) -> statement.ZkVmId { .Sp1 }
+    fn schedule(m: Shrink) -> whir.WhirParams { whir.DUAL_N26 }
+    fn shape(m: Shrink) -> Vec<u8> { std.bytes.of_str("sp1/d83ed91f/v6.1.0/shrink/koalabear/v2") }
+    fn evaluate(m: Shrink, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+        let a = rvm.Native {}
+        constraints(mut a, row, r)
+    }
+    fn evaluate_cell(m: Shrink, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>) -> rvm.Var {
+        constraints(mut c, row, r)
+    }
+    fn samples(
+        m: Shrink, mut at: [field.Ef], step: [field.Ef], r: rvm.late.Relation<field.Ef>, omit: u64,
+    ) -> [field.Ef; 9] {
+        let (a, zero, five, seen) = (rvm.Native {}, field.Ef.ZERO, field.Fp.from_u64(5), 0u64)
+        let (gates, out): ([field.Ef; 9], [field.Ef; 9]) = ([zero; 9], [zero; 9])
+        let (poles, delta): ([field.Ef; 125], [field.Ef; 125]) = ([zero; 125], [zero; 125])
+        let (beta, square, gamma) = (r.bus.powers[1], r.bus.powers[2], r.bus.gamma)
+        for i in 0..9u64 {
+            if i != 0 { field.advance(mut at, step) }
+            if omit == 2 && i < 2 { continue }
+            let check = Check.new(mut a, at, r.alpha)
+            // Two selector factors times a quadratic instruction. At round zero both real-row gate values are already zero.
+            if i < 5 {
+                let _ = check.instructions(mut a, at, r)
+                gates[i] = check.acc
+            } else {
+                // The fifth forward difference is zero.
+                let (u, v) = (gates[i - 1].sub(gates[i - 4]), gates[i - 3].sub(gates[i - 2]))
+                gates[i] = gates[i - 5].add(u.add(v).add(v).scale(five))
+                check.acc = gates[i]
+            }
+            if i == omit && omit < 2 { continue }
+            check.ranges(mut a, field.Ef.from_base(lift(MAX_HI)))
+            // Each pole is affine, including the varying tags. Advance every denominator, even when its multiplicity is zero.
+            if seen < 2 {
+                for j in 0..TERMS {
+                    let (x, tag) = check.tuple(at, j, zero, field.Ef.ONE)
+                    let value = a.dot([(beta, x), (square, tag)], gamma)
+                    if seen == 1 {
+                        delta[j] = value.sub(poles[j])
+                        if omit == 1 { delta[j] = delta[j].scale(field.Fp.HALF) }
+                    }
+                    poles[j] = value
+                }
+            } else {
+                for j in 0..TERMS { poles[j] = poles[j].add(delta[j]) }
+            }
+            check.lookups(mut a, at, r, .Some(poles[..]))
+            seen += 1
+            out[i] = check.acc
+        }
+        out
+    }
+}
+
+fn constraints<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: [V], r: rvm.late.Relation<V>,
+) -> V {
+    let check = Check.new(mut a, row, r.alpha)
+    let top = check.instructions(mut a, row, r)
+    check.ranges(mut a, top)
+    check.lookups(mut a, row, r, .None)
+    check.acc
+}
+
+/// The values of a row, the state lanes of the next one, the centered values and the running constraint batch.
+struct Check<V> { v: [V; 128], next: [V; 36], k: [V; 16], alpha: V, acc: V }
+
+fn Check.new<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: [V], alpha: V,
+) -> Check<V> {
+    let zero = a.zero()
+    let s = Check { v: [zero; 128], next: [zero; 36], k: [zero; 16], alpha, acc: zero }
+    for i in 0..128u64 {
+        let col = physical(i)
+        s.v[i] = row[rvm.late.OPENINGS + col + (if col < 64 { 0u64 } else { rvm.late.OPENINGS - 64 })]
+    }
+    for i in 0..36u64 {
+        let col = raw(i)
+        s.next[i] = row[rvm.late.OPENINGS + 64 + col + (if col < 64 { 0u64 } else { rvm.late.OPENINGS - 64 })]
+    }
+    s
+}
+
+@inline(always)
+fn Check.eq<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, left: V, right: V) {
+    let diff = a.sub(left, right)
+    s.acc = a.fma(s.acc, s.alpha, diff)
+}
+
+@inline(always)
+fn cubic<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, x: V, y: V, z: V) -> V {
+    let u = a.constant(rvm.U)
+    let square = a.constant(rvm.U2)
+    a.dot([(u, y), (square, z)], x)
+}
+
+/// The number in `n` limbs.
+@inline(always)
+fn Check.signed<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    s: Check<V>, mut a: A, i: u64, n: u64, external: bool,
+) -> V {
+    let result = a.base(field.Fp.from_u64(1u64 << (16 * n - 1)).neg())
+    for j in 0..n {
+        let coeff = a.base(field.Fp.from_u64(1u64 << (16 * j)))
+        result = a.fma(coeff, s.v[limb(i + j, external)], result)
+    }
+    result
+}
+
+/// `x` is value `k` plus a multiple of `P`.
+@inline(always)
+fn Check.reduce<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut s: Check<V>, mut a: A, x: V, k: u64, offset: u64, n: u64, external: bool,
+) {
+    let factor = s.signed(mut a, offset, n, external)
+    let modulus = a.base(lift(P))
+    let rhs = a.fma(factor, modulus, s.k[k])
+    s.eq(mut a, x, rhs)
+}
+
+/// The cube of value `2 j`, which is value `2 j + 1`.
+@inline(always)
+fn Check.cube<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut s: Check<V>, mut a: A, row: [V], j: u64, offset: u64, external: bool,
+) -> V {
+    let x = s.k[2 * j]
+    let lower = s.v[limb(offset, external)]
+    let upper = s.v[limb(offset + 1, external)]
+    let inverse = if j == 7 { s.v[35] } else { row[LATE + 57 + j] }
+    let top = a.base(lift(MAX_HI))
+    let delta = a.sub(upper, top)
+    let product = a.mul(delta, inverse)
+    s.eq(mut a, product, lower)
+    let scale = a.base(lift(B))
+    let pair = a.fma(scale, upper, lower)
+    let shift = a.base(lift(H))
+    let y = a.sub(pair, shift)
+    let factor = s.signed(mut a, offset + 2, 2, external)
+    let modulus = a.base(lift(P))
+    let rhs = a.fma(factor, modulus, y)
+    let square = a.mul(x, x)
+    s.eq(mut a, square, rhs)
+    let third = a.mul(x, y)
+    s.reduce(mut a, third, 2 * j + 1, offset + 4, 2, external)
+    s.k[2 * j + 1]
+}
+
+/// Value `k` is a product of a matrix row with the state, plus `rc`. Two relations keep the sums below the modulus.
+fn Check.wide<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut s: Check<V>, mut a: A, initial: bool, index: u64, k: u64, q: u64, rc: V,
+) {
+    let (lo, hi) = (rc, a.zero())
+    for j in 0..(if index < 10 { 16 + index } else { 26u64 }) {
+        let c = coefficient(initial, index, j)
+        let lower = a.base(lift(low(c)))
+        let upper = a.base(lift(high(c)))
+        lo = a.fma(lower, s.v[j], lo)
+        hi = a.fma(upper, s.v[j], hi)
+    }
+    let p = a.base(lift(P))
+    let radix = a.base(lift(B))
+    let carry = s.signed(mut a, q + 3, 3, false)
+    let qhi = s.signed(mut a, q + 1, 2, false)
+    let reduced = a.fma(s.v[limb(q, false)], p, s.k[k])
+    let lower = a.fma(radix, carry, reduced)
+    s.eq(mut a, lo, lower)
+    let upper = a.sum([hi, carry])
+    let expected = a.mul(p, qhi)
+    s.eq(mut a, upper, expected)
+}
+
+fn Check.partial<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, row: [V], op: u64) {
+    let (step, initial) = ((op - PART) % 5, op < PART + 5)
+    if step < 3 {
+        let n = if step == 2 { 2u64 } else { 4u64 }
+        for j in 0..n {
+            let i = 4 * step + j
+            s.wide(mut a, initial, i, 2 * j, 12 * j, row[12 + j])
+            let z = s.cube(mut a, row, j, 12 * j + 6, false)
+            s.eq(mut a, z, s.v[16 + i])
+        }
+        for j in 0..16 + 4 * step + n { s.eq(mut a, s.v[j], s.next[j]) }
+        return
+    }
+    let zero = a.zero()
+    for j in 0..8u64 {
+        s.wide(mut a, initial, 10 + 8 * (step - 3) + j, j, 6 * j, zero)
+        s.eq(mut a, s.k[j], s.next[if step == 3 { 26 + j } else { 8 + j }])
+    }
+    if step == 3 {
+        for j in 0..26u64 { s.eq(mut a, s.v[j], s.next[j]) }
+    } else {
+        for j in 0..8u64 { s.eq(mut a, s.v[26 + j], s.next[j]) }
+    }
+}
+
+/// The external matrix on sixteen values.
+fn Check.mix<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(s: Check<V>, mut a: A, start: u64) -> [V; 16] {
+    let zero = a.zero()
+    let (w, sums, out) = ([zero; 16], [zero; 4], [zero; 16])
+    for i in 0..16u64 {
+        let (m, at) = (M4[i % 4], start + 4 * (i / 4))
+        w[i] = a.linear([(lift(m[0]), s.v[at]), (lift(m[1]), s.v[at + 1]), (lift(m[2]), s.v[at + 2]), (lift(m[3]), s.v[at + 3])], zero)
+    }
+    for i in 0..4u64 { sums[i] = a.sum([w[i], w[i + 4], w[i + 8], w[i + 12]]) }
+    for i in 0..16u64 { out[i] = a.sum([sums[i % 4], w[i]]) }
+    out
+}
+
+fn Check.external<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, row: [V], op: u64) {
+    let state = [s.acc; 16]
+    if op == MIX { state = s.mix(mut a, 0) } else { for i in 0..16u64 { state[i] = s.v[i] } }
+    for j in 0..8u64 {
+        let i = if op == SECOND || op == LAST { 8 + j } else { j }
+        let shifted = a.sum([state[i], row[16 + j]])
+        s.reduce(mut a, shifted, 2 * j, 7 * j, 1, true)
+        state[i] = s.cube(mut a, row, j, 7 * j + 1, true)
+    }
+    let offset = if op == LAST { 16u64 } else { 0u64 }
+    for j in 0..16u64 { s.eq(mut a, state[j], s.next[offset + j]) }
+}
+
+fn Check.quartic<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, start: u64, k: u64) {
+    let out = [a.zero(); 4]
+    for j in 0..8u64 {
+        let sum = out[LANES[j]]
+        for i in 0..TERMS_OF[j] {
+            let (l, r) = PRODUCTS[j][i]
+            sum = a.fma(s.v[start + l], s.v[start + 4 + r], sum)
+        }
+        s.reduce(mut a, sum, k + j, 2 * (k + j), 2, false)
+        out[LANES[j]] = s.k[k + j]
+    }
+    for j in 0..4u64 { s.eq(mut a, out[j], s.v[start + 8 + j]) }
+}
+
+/// Eight bytes of the digest. The word is the public one, and its high half is not all ones.
+fn Check.public<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, public: V) {
+    let radix = a.base(field.Fp.from_u64(256))
+    let word = a.zero()
+    let one = a.one()
+    for i in 0..8u64 {
+        s.eq(mut a, s.v[i], s.v[84 + i])
+        let shifted = a.mul(radix, s.v[i])
+        s.eq(mut a, shifted, s.v[92 + i])
+        word = a.fma(word, radix, s.v[i])
+        if i == 3 {
+            let max = a.base(field.Fp.from_u64(0xffff_ffff))
+            let delta = a.sub(word, max)
+            let check = a.mul(delta, s.v[8])
+            s.eq(mut a, check, one)
+        }
+    }
+    s.eq(mut a, word, public)
+}
+
+/// Eight sums, differences or products.
+fn Check.scalars<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, op: u64) {
+    for i in 0..8u64 {
+        let (left, right) = (s.v[i * 3], s.v[i * 3 + 1])
+        let value = if op == ADD { a.sum([left, right]) } else if op == SUB { a.sub(left, right) } else { a.mul(left, right) }
+        s.reduce(mut a, value, i, 2 * i, 2, false)
+        s.eq(mut a, s.v[i * 3 + 2], s.k[i])
+    }
+}
+
+/// Four pairs, each ordered by its bit.
+fn Check.selects<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A) {
+    for j in 0..4u64 {
+        let i = 5 * j
+        let bit = s.v[i]
+        let square = a.mul(bit, bit)
+        s.eq(mut a, square, bit)
+        let delta = a.sub(s.v[i + 2], s.v[i + 1])
+        let lo = a.fma(bit, delta, s.v[i + 1])
+        s.eq(mut a, lo, s.v[i + 3])
+        let sum = a.sum([s.v[i + 1], s.v[i + 2]])
+        let hi = a.sub(sum, lo)
+        s.eq(mut a, hi, s.v[i + 4])
+    }
+}
+
+fn Check.instruction<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut s: Check<V>, mut a: A, row: [V], r: rvm.late.Relation<V>, op: u64,
+) {
+    match op {
+        CONST => for i in 0..12u64 { s.eq(mut a, s.v[i], row[12 + i]) }
+        RANGE => for i in 0..16u64 { s.eq(mut a, s.v[i], s.k[i]) }
+        ADD | SUB | MUL => s.scalars(mut a, op)
+        QUARTIC => {
+            s.quartic(mut a, 0, 0)
+            s.quartic(mut a, 12, 8)
+        }
+        SELECT => s.selects(mut a)
+        MIX | DIRECT | SECOND | LAST => s.external(mut a, row, op)
+        END => {
+            let mixed = s.mix(mut a, 16)
+            for i in 0..16u64 {
+                s.reduce(mut a, mixed[i], i, i, 1, false)
+                s.eq(mut a, s.v[i], s.k[i])
+            }
+        }
+        _ => if op < PART { s.public(mut a, r.public[5 + op - PUBLIC]) } else { s.partial(mut a, row, op) }
+    }
+}
+
+/// The constraints of the instruction, times its selector. Gives the constant of the largest high limb.
+fn Check.instructions<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut s: Check<V>, mut a: A, row: [V], r: rvm.late.Relation<V>,
+) -> V {
+    let shift = a.base(lift(H))
+    let radix = a.base(lift(B))
+    // Preserve the circuit constant allocation order.
+    let top = a.base(lift(MAX_HI))
+    for j in 0..16u64 {
+        let pair = a.fma(radix, s.v[37 + 3 * j], s.v[36 + 3 * j])
+        s.k[j] = a.sub(pair, shift)
+    }
+    let acc = a.zero()
+    for op in 1..=LAST {
+        let flag = a.mul(row[48 + op % 8], row[56 + op / 8])
+        if a.absent(flag) { continue }
+        s.acc = a.zero()
+        s.instruction(mut a, row, r, op)
+        acc = a.fma(flag, s.acc, acc)
+    }
+    s.acc = acc
+    top
+}
+
+/// A high limb at its maximum leaves a low limb of zero.
+fn Check.ranges<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut s: Check<V>, mut a: A, top: V) {
+    for j in 0..16u64 {
+        let index = 36 + 3 * j
+        let delta = a.sub(s.v[index + 1], top)
+        let lower = a.mul(delta, s.v[index + 2])
+        s.eq(mut a, lower, s.v[index])
+    }
+}
+
+/// Value and tag of lookup term `i`. Tag zero is the table of 16 bits, and tag one that of the high limbs.
+@inline(always)
+fn Check.tuple<V: std.Copy + std.Storable>(s: Check<V>, row: [V], i: u64, zero: V, one: V) -> (V, V) {
+    if i < 24 { return (s.v[i], row[i]) }
+    if i == 124 { return (row[61], row[62]) }
+    (s.v[lookup_value(i)], if i < 40 || i >= 112 { one } else { zero })
+}
+
+/// The column of the limb in lookup term `24 <= i < 124`.
+@inline(always)
+fn lookup_value(i: u64) -> u64 {
+    if i < 40 { 37 + 3 * (i - 24) } else if i < 56 { 36 + 3 * (i - 40) } else if i < 99 { 28 + i }
+    else if i < 112 { i - 83 } else if i < 120 { limb((i - 112) * 7 + 2, true) } else { limb((i - 120) * 12 + 7, false) }
+}
+
+/// The lookup sums of the row. `poles` has the denominators if the caller already knows them.
+fn Check.lookups<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut s: Check<V>, mut a: A, row: [V], r: rvm.late.Relation<V>, poles: Option<[V]>,
+) {
+    let one = a.one()
+    let zero = a.zero()
+    let wide = a.sum([row[48], row[49], row[53], row[54]])
+    let short = a.sum([wide, row[50], row[55]])
+    let part4 = a.mul(row[58], wide)
+    let part2 = a.mul(row[58], short)
+    let sum = cubic(mut a, row[LATE], row[LATE + 1], row[LATE + 2])
+    let start = a.mul(sum, row[60])
+    s.eq(mut a, start, zero)
+    for group in 0..GROUPS {
+        let (den, num) = (one, zero)
+        for i in group * GROUP..std.num.min(TERMS, (group + 1) * GROUP) {
+            let pole = if poles is .Some(known) { known[i] } else {
+                let (x, tag) = s.tuple(row, i, zero, one)
+                a.dot([(r.bus.powers[1], x), (r.bus.powers[2], tag)], r.bus.gamma)
+            }
+            let mult = if i < 24 { row[24 + i] } else if i < 99 { one } else if i < 120 { row[63] } else if i < 122 { part2 }
+                else if i < 124 { part4 } else { s.v[127] }
+            let term = a.mul(mult, den)
+            num = a.fma(num, pole, term)
+            den = a.mul(den, pole)
+        }
+        let at = LATE + 3 + 3 * group
+        let value = cubic(mut a, row[at], row[at + 1], row[at + 2])
+        let lhs = a.mul(value, den)
+        s.eq(mut a, lhs, num)
+        sum = a.sum([sum, value])
+    }
+    let end = cubic(mut a, row[LATE + 64], row[LATE + 65], row[LATE + 66])
+    s.eq(mut a, sum, end)
+}

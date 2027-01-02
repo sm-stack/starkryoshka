@@ -1,0 +1,72 @@
+/// Strict ZisK v1.4 Poseidon2 vadcop final leaf admission.
+namespace zisk_verifier
+
+/// Size of a seed-free, uncompressed Poseidon2 leaf.
+pub const SIZE: u64 = 369_976
+/// Root of the constant tree of the release's `vadcop_final` stage for Poseidon2. All programs share it.
+const KEY: [u64; 4] = [7_235_627_588_029_747_190, 4_964_294_244_843_319_518, 15_944_021_041_411_876_293, 9_165_814_394_267_558_940]
+const OUTPUT_DOMAIN: u64 = 0x5a49_534b_0001_0040
+
+/// Words of a leaf before the roots: the form, the number of public values, the flag of a leaf, the program and the outputs.
+const HEADER: u64 = 71
+const PROGRAM_AT: u64 = 3
+const OUTPUTS_AT: u64 = 7
+
+/// Failure to admit a ZisK leaf.
+@derive(Copy, Eq)
+pub enum Error {
+    /// Invalid length, header, setup identifier or field encoding.
+    Encoding
+    /// Proof or program mismatch.
+    Verification
+    /// Output is not a vector of 32-bit words. Verification already refuses those, as in the Rust crate.
+    Output
+}
+
+/// Shows the name of the variant, like the Rust crate.
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) { s.push(match e { .Encoding => "ZisK Encoding", .Verification => "ZisK Verification", .Output => "ZisK Output" }) }
+}
+
+/// Compute the I-1 public values hash from the 64 verified output words.
+pub fn outputs_hash(outputs: [u32; 64]) -> [u8; 32] {
+    let message: [field.Fp; 65] = [field.Fp.from_u64(OUTPUT_DOMAIN); 65]
+    for i in 0..64u64 { message[i + 1] = field.Fp.from_u64(outputs[i].to_u64()) }
+    transcript.poseidon2.Digest { lanes: linear_hash(message) }.encode()
+}
+
+fn decode(bytes: [u8]) -> Vec<u64> fails { Error } {
+    if bytes.len() != SIZE { fail .Encoding }
+    let words = Vec.with_capacity<u64>(SIZE / 8)
+    for i in 0..SIZE / 8 { words.push(std.bytes.load_u64_le(bytes, 8 * i)) }
+    let end = words.len() - 5
+    if words[0] != 0 || words[1] != 69 || words[2] != 1 || words[end + 4] != 1 { fail .Encoding }
+    for i in 0..4u64 { if words[end + i] != KEY[i] { fail .Encoding } }
+    for w in words { if w >= field.MODULUS { fail .Encoding } }
+    // The final 2^5 tree needs eight of the sixteen reserved cap nodes. The other eight are padding before the 32 cubic
+    // evaluations and nonce.
+    let terminal = end - 3 * 32 - 1
+    for i in terminal - 32..terminal { if words[i] != 0 { fail .Encoding } }
+    words
+}
+
+/// Verify a canonical uncompressed leaf against the release setup and a trusted ROM root.
+///
+/// Refuses aggregates, other families, trailing metadata, invalid STARKs and non-u32 outputs.
+pub fn verify(program: [u64; 4], bytes: [u8]) -> [u32; 64] fails { Error } {
+    let words = decode(bytes)?
+    for i in 0..4u64 { if words[PROGRAM_AT + i] != program[i] { fail .Verification } }
+    let outputs = outputs_of(words)?
+    if !stark_holds(words) { fail .Verification }
+    outputs
+}
+
+fn outputs_of(words: [u64]) -> [u32; 64] fails { Error } {
+    let out: [u32; 64] = [0; 64]
+    for i in 0..64u64 {
+        let word = words[OUTPUTS_AT + i]
+        if word > 0xffff_ffff { fail .Verification }
+        out[i] = word.to_u32()
+    }
+    out
+}

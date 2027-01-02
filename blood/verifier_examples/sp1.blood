@@ -1,0 +1,72 @@
+/// Regenerate or replay the SP1 chain. Run it in the directory of the Blood workspace with an output directory.
+namespace verifier_examples.sp1
+
+/// With `shared`, the registration keeps the commitment to the fixed columns for the prover.
+pub fn run(dir: str, shared: bool) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, beep.Domains, beep.Encoder,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let code = sp1_verifier.Bytecode.load(std.sys.Fs.read("../adapters/sp1-verifier/src/verifier.z")?)?
+    let words = std.sys.Fs.read("../adapters/sp1-verifier/fixtures/shrink.words")?
+    let guest = sp1_verifier.PROGRAM
+    let (execution, prepared): (sp1_verifier.Execution, Option<rvm.late.Prepared>) = if std.sys.Fs.exists("$dir/sp1.n26")? {
+        (sp1_verifier.Execution.new(code, guest, words)?, .None)
+    } else {
+        let (execution, prepared) = sp1_verifier.Execution.prepare_proof(code, guest, words)?
+        (execution, .Some(move prepared))
+    }
+    std.sys.Stdio.write_out("AIR rows ${execution.rows()}\n")?
+    let start = std.perf.now_ns()
+    if !shared {
+        let key = sp1_verifier.registration(code, guest)?
+        std.sys.Stdio.write_out("registration ${verifier_examples.millis(start)} ms shared false\n")?
+        return layers(dir, execution, key, .None, move prepared)?
+    }
+    let (key, handle) = sp1_verifier.registration_with_fixed(code, guest)?
+    defer handle.release()
+    std.sys.Stdio.write_out("registration ${verifier_examples.millis(start)} ms shared true\n")?
+    layers(dir, execution, key, .Some(handle), move prepared)?
+}
+
+fn layers(
+    dir: str, execution: sp1_verifier.Execution, key: rvm.late.Key, fixed: Option<view rvm.late.FixedCommitment>,
+    move prepared: Option<rvm.late.Prepared>,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, beep.Domains, beep.Encoder,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    let fixed_root = verifier_examples.prefixed(key.fixed.root.encode())
+    std.sys.Stdio.write_out("fixed $fixed_root first ${key.fixed.first.to_u64()}\n")?
+    let air = sp1_verifier.Shrink {}
+    let public = statement.PublicInputs { zkvm_id: .Sp1, program_vkey: key.vk(air)?, public_values_hash: execution.hash() }
+    let chain = verifier_examples.Chain.new(air, key, public)?
+    let l = verifier_examples.Layer.open("$dir/sp1.n26")?
+    let leaf = if l.found is .Some(p) {
+        p.clone()
+    } else {
+        let .Some(tables) = move prepared else { fail rvm.RvmError.Statement }
+        let start = std.perf.now_ns()
+        let bytes = provide { sp1_verifier.Prover(execution) } { rvm.late.prove_prepared(air, key, public, fixed, move tables)? }
+        std.sys.Stdio.write_out("n26 prove only ${verifier_examples.millis(start)} ms\n")?
+        bytes
+    }
+    let (bound, circuit) = rvm.recursion.late.bridge(air, key, public, .Some(leaf))?
+    l.close(leaf)?
+    chain.finish(dir, "sp1", "sp1.n22", bound, move circuit)?
+}
+
+pub fn main() fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        let args = std.os.args()
+        let shared = args.len() == 2 && args[1] == "--shared-fixed"
+        if args.len() != 1 && !shared {
+            std.sys.Stdio.write_err_bytes("usage: sp1 OUTPUT [--shared-fixed]\n")?
+            std.sys.Process.exit(1)
+        }
+        run(args[0], shared)?
+    }
+}

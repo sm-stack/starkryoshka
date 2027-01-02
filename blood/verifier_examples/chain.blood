@@ -1,0 +1,99 @@
+/// What the chains of SP1 and ZisK have in common: every layer above the first proof, each in a file of its own.
+///
+/// A file that exists is verified, under a key derived from the guest and a program that depends on no proof, and is not
+/// proved again.
+namespace verifier_examples
+
+fn check(holds: bool) fails { rvm.RvmError } { if !holds { fail .Statement } }
+
+fn millis(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }
+
+/// The file of one layer.
+struct Layer { path: str, start: u64, found: Option<Vec<u8>> }
+
+fn Layer.open(path: str) -> Layer needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    Layer { path: path.clone(), start, found: if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read(path)?) } else { .None } }
+}
+
+/// Keep a new proof, which the caller has verified.
+fn Layer.close(l: Layer, proof: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if l.found is .None { std.sys.Fs.write(l.path, proof.to_vec())? }
+    std.sys.Stdio.write_out("${l.path} verified ${proof.len()} bytes in ${millis(l.start)} ms\n")?
+}
+
+fn prefixed(bytes: [u8]) -> str { "0x${std.enc.hex_str(bytes)}" }
+
+/// The keys above a registered first proof, and the statement of the bridge.
+struct Chain<A> {
+    air: A
+    leaf: rvm.late.Key
+    public: statement.PublicInputs
+    bound: statement.PublicInputs
+    bridge: rvm.Key<rvm.Layout>
+    shrink: rvm.Key<rvm.Layout>
+}
+
+/// Compile the bridge with an empty witness.
+fn Chain.new<A: rvm.late.Air + std.Copy>(
+    air: A, leaf: rvm.late.Key, public: statement.PublicInputs,
+) -> Chain<A> needs { std.sys.Stdio } fails { rvm.RvmError, std.sys.IoError } {
+    let (bound, blank) = rvm.recursion.late.bridge(air, leaf, public, .None)?
+    let used = blank.required_layout(rvm.Policy.BRIDGE_N22.row_log())
+    std.sys.Stdio.write_out("bridge rows ${used.used_rows()} cells ${used.memory * 16}\n")?
+    let trusted = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move blank)?
+    let bridge = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: trusted.layout, program: trusted.program_digest() }
+    let shrink = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, bridge)?
+    check(shrink.layout == rvm.Layout.SHRINK_N20)?
+    Chain { air, leaf, public: public.clone(), bound, bridge, shrink }
+}
+
+/// Prove or replay all layers above the first proof, and write or compare the registration. `circuit` is the bridge of that
+/// proof with its statement.
+fn Chain.finish<A: rvm.late.Air + std.Copy>(
+    c: Chain<A>, dir: str, name: str, bridge_file: str, bound: statement.PublicInputs, move circuit: rvm.Circuit,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, beep.Domains, beep.Encoder,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    check(bound == c.bound)?
+    let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move circuit)?
+    check(machine.program_digest() == c.bridge.program)?
+    let l = Layer.open("$dir/$bridge_file")?
+    let n22 = match l.found { .Some(p) => p.clone(), .None => rvm.prove(c.bridge, bound, machine.trace())? }
+    rvm.verify(c.bridge, bound, n22)?
+    l.close(n22)?
+
+    let reader = rvm.recursion.ProofReader.new(n22)
+    let (inner, upper) = rvm.recursion.shrink(c.bridge, bound, mut reader)?
+    let machine = rvm.recursion.complete(rvm.Policy.SHRINK_N20, move upper)?
+    check(machine.program_digest() == c.shrink.program)?
+    let l = Layer.open("$dir/$name.n20")?
+    let n20 = match l.found { .Some(p) => p.clone(), .None => rvm.prove(c.shrink, inner, machine.trace())? }
+    let (outer, table) = rvm.fixed.materialize(c.shrink.program, inner, n20)?
+    l.close(n20)?
+    let chain = [c.leaf.program(c.air)?, c.bridge.program, c.shrink.program]
+    check(outer.program_vkey == rvm.registry.chain_vkey(chain, c.public.program_vkey))?
+    check(outer.public_values_hash == c.public.public_values_hash && outer.zkvm_id == c.air.zkvm_id())?
+
+    let l = Layer.open("$dir/$name.n19")?
+    let core = match l.found { .Some(p) => p.clone(), .None => l1_verifier.prove_core(outer, move table)? }
+    let checked = l1_verifier.CheckedCore.new(outer, core)?
+    l.close(core)?
+    let l = Layer.open("$dir/$name.bin")?
+    let last = match l.found { .Some(p) => p.clone(), .None => checked.prove()? }
+    l1_verifier.verify(outer, last)?
+    l.close(last)?
+    check(last.len() <= 39_424)?
+
+    let json = "{\n  \"programs\": [\"${prefixed(chain[0].encode())}\", \"${prefixed(chain[1].encode())}\", \"${prefixed(chain[2].encode())}\"],\n"
+    json.push("  \"vk\": \"${prefixed(c.public.program_vkey)}\",\n  \"pvh\": \"${prefixed(c.public.public_values_hash)}\",\n")
+    json.push("  \"v\": \"${prefixed(outer.program_vkey)}\",\n  \"wiring\": \"${prefixed(c.leaf.fixed.root.encode())}\",\n")
+    json.push("  \"first\": ${c.leaf.fixed.first.to_u64()}\n}\n")
+    let path = "$dir/$name.json"
+    if std.sys.Fs.exists(path)? {
+        check(std.sys.Fs.read(path)?[..] == std.bytes.of_str(json)[..])?
+    } else {
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+    }
+}

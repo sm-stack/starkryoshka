@@ -1,0 +1,356 @@
+/// Stream the fixed and both witness tables from the same instruction schedule.
+namespace sp1_verifier
+
+const HEIGHT: u64 = 1 << 20
+/// Entries of the table of 16 bits and of the table of high limbs after it.
+const TABLE: u64 = 65536 + 32513
+
+const VK: [u32; 8] = [
+    1_843_197_303, 1_189_877_595, 323_121_421, 879_073_421, 1_108_714_432, 1_560_759_808, 795_257_326, 276_992_684,
+]
+
+fn digest(words: [u32; 8]) -> transcript.poseidon2.Digest {
+    let lanes: [field.Fp; 4] = [field.Fp.ZERO; 4]
+    for i in 0..4u64 { lanes[i] = field.Fp.from_u64((words[2 * i].to_u64() << 32) | words[2 * i + 1].to_u64()) }
+    transcript.poseidon2.Digest { lanes }
+}
+
+/// A validated SP1 witness. Only the requested table columns are materialized.
+@derive(Copy)
+pub struct Execution { priv code: [u8], priv guest: [u32; 8], priv proof: [u8], priv hash: [u8; 32], priv rows: u64 }
+
+/// Check the complete shrink STARK and record its statement. Rejects invalid or noncanonical proofs.
+pub fn Execution.new(
+    bytecode: view Bytecode, guest: [u32; 8], proof: [u8],
+) -> Execution from { bytecode, proof } fails { rvm.RvmError } {
+    let Run { digest, rows, .. } = run(bytecode.code, guest, .Some(proof), Nothing {})?
+    Execution { code: bytecode.code[..], guest, proof, hash: digest, rows }
+}
+
+/// Verified committed values digest.
+pub fn Execution.hash(e: Execution) -> [u8; 32] { e.hash }
+
+/// Rows before padding.
+pub fn Execution.rows(e: Execution) -> u64 { e.rows }
+
+/// Commit the program with no proof input. Refuses invalid keys and unsupported shapes.
+pub fn registration(
+    bytecode: Bytecode, guest: [u32; 8],
+) -> rvm.late.Key needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    let Replay { fixed, .. } = replay(bytecode.code, guest, .None, WIRING)?
+    key(guest, rvm.late.fixed_commitment(Shrink {}, fixed)?)
+}
+
+/// Register the same program and keep its public commitment for [[rvm.late.prove_with_fixed]]. Refuses invalid keys,
+/// unsupported shapes or scratch I/O failures.
+pub fn registration_with_fixed(
+    bytecode: Bytecode, guest: [u32; 8],
+) -> (rvm.late.Key, rvm.late.FixedCommitment)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, whir.Accelerator } fails { rvm.RvmError } {
+    let Replay { fixed, .. } = replay(bytecode.code, guest, .None, WIRING)?
+    let handle = rvm.late.FixedCommitment.new(Shrink {}, move fixed, .None)?
+    (key(guest, handle.commitment()), move handle)
+}
+
+fn key(guest: [u32; 8], fixed: rvm.late.Commitment) -> rvm.late.Key {
+    rvm.late.Key { bytecode: digest(guest), iv: digest(VK).encode(), fixed }
+}
+
+/// Validate the proof and emit all three challenge-independent tables in one replay. Rejects invalid proofs or table
+/// overflows.
+pub fn Execution.prepare_proof(
+    bytecode: view Bytecode, guest: [u32; 8], proof: [u8],
+) -> (Execution, rvm.late.Prepared) from { bytecode, proof } fails { rvm.RvmError } {
+    let Replay { fixed, main, first, hash, rows } = replay(bytecode.code, guest, .Some(proof), ALL)?
+    let base = rvm.late.BaseTables { fixed: move fixed, main: move main, rows, wiring: .None }
+    let prepared = rvm.late.Prepared { base: move base, first: .Some(move first) }
+    (Execution { code: bytecode.code[..], guest, proof, hash, rows }, move prepared)
+}
+
+/// Register the exact public columns emitted by this replay. The tables leave the fixed columns empty, since the handle keeps
+/// them. Rejects invalid proofs, commitment failures or invalid table dimensions.
+pub fn Execution.prepare_registered(
+    bytecode: view Bytecode, guest: [u32; 8], proof: [u8],
+) -> (Execution, rvm.late.Prepared, rvm.late.Key, rvm.late.FixedCommitment) from { bytecode, proof }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, whir.Accelerator } fails { rvm.RvmError } {
+    let Replay { fixed, main, first, hash, rows } = replay(bytecode.code, guest, .Some(proof), ALL)?
+    let handle = rvm.late.FixedCommitment.new(Shrink {}, move fixed, .None)?
+    let base = rvm.late.BaseTables { fixed: [], main: move main, rows, wiring: .None }
+    let prepared = rvm.late.Prepared { base: move base, first: .Some(move first) }
+    let key = key(guest, handle.commitment())
+    (Execution { code: bytecode.code[..], guest, proof, hash, rows }, move prepared, key, move handle)
+}
+
+/// Rows of [[PERM_ROWS]] or of other operations have this many cubes.
+fn cubes(op: u64) -> u64 {
+    if full(op) { return 8 }
+    if op < PART || op >= LAST { return 0 }
+    match (op - PART) % 5 { 0 | 1 => 4, 2 => 2, _ => 0 }
+}
+
+@inline(always)
+fn square_limb(j: u64, external: bool, delta: u64) -> u64 {
+    if external { limb(j * 7 + 1 + delta, true) } else { limb(j * 12 + 6 + delta, false) }
+}
+
+/// The reciprocal of `n - MAX_HI` for each high limb `n`, and zero for the largest.
+fn inverses() -> Vec<field.Fp> fails { rvm.RvmError } {
+    let out = Vec.with_capacity<field.Fp>(MAX_HI.to_u64() + 1)
+    for n in 0..MAX_HI { out.push(lift(n - MAX_HI)) }
+    let scratch = Vec.filled(out.len(), field.Fp.ZERO)
+    field.batch_inv_in_place(mut out, mut scratch) catch { _ => fail .Relation }
+    out.push(field.Fp.ZERO)
+    out
+}
+
+/// Collects the columns. A table that is not wanted stays empty.
+struct Tables {
+    fixed: Vec<field.Fp>
+    main: Vec<field.Fp>
+    first: Vec<field.Fp>
+    /// The fixed cell that counts the uses of each register.
+    sender: Vec<u64>
+    frequency: Vec<u64>
+    inverses: Vec<field.Fp>
+    invalid: bool
+}
+
+impl Sink for Tables {
+    fn row(mut s: Tables, i: u64, r: Row) {
+        if i >= HEIGHT { s.invalid = true }
+        if s.invalid { return }
+        if s.fixed.len() != 0 { s.wiring(i, r) }
+        if s.main.len() == 0 && s.first.len() == 0 { return }
+        let values: [field.Fp; 128] = [field.Fp.ZERO; 128]
+        for j in 0..128u64 { values[j] = lift(r.v[j]) }
+        s.invalid = !s.witnesses(mut values, r.op) || s.first.len() != 0 && !s.count(values, r.op)
+        if s.invalid { return }
+        for j in 0..128u64 {
+            let col = physical(j)
+            if col < 64 {
+                if s.main.len() != 0 { s.main[col * HEIGHT + i] = values[j] }
+            } else if s.first.len() != 0 { s.first[(col - 64) * HEIGHT + i] = values[j] }
+        }
+    }
+}
+
+/// The first appearance sends to all other uses, even when row packing schedules an operand before the row computing its
+/// value. Tags 0 and 1 belong to the two range tables, so wire addresses start at 2.
+fn Tables.wiring(mut s: Tables, i: u64, r: Row) {
+    s.fixed[(48 + r.op % 8) * HEIGHT + i] = field.Fp.ONE
+    s.fixed[(56 + r.op / 8) * HEIGHT + i] = field.Fp.ONE
+    if full(r.op) { s.fixed[63 * HEIGHT + i] = field.Fp.ONE }
+    for j in 0..24u64 {
+        let id = r.ids[j]
+        if id == 0 { continue }
+        if s.sender.len() <= id {
+            s.sender.reserve(id + 1 - s.sender.len())
+            while s.sender.len() <= id { s.sender.push(0) }
+        }
+        s.fixed[j * HEIGHT + i] = field.Fp.from_u64(id + 1)
+        let (pos, sender) = ((24 + j) * HEIGHT + i, s.sender[id])
+        if sender == 0 {
+            s.sender[id] = pos
+        } else {
+            s.fixed[pos] = field.Fp.ONE
+            s.fixed[sender] = s.fixed[sender].sub(field.Fp.ONE)
+        }
+    }
+    let start = if full(r.op) { 16u64 } else { 12u64 }
+    for j in 0..12u64 { if r.aux[j] != 0 { s.fixed[(start + j) * HEIGHT + i] = lift(r.aux[j]) } }
+}
+
+/// The reciprocals that prove canonical limbs. Gives false for a limb out of range.
+fn Tables.witnesses(s: Tables, mut values: [field.Fp], op: u64) -> bool requires values.len() == 128 {
+    for j in 0..16u64 {
+        let (pos, upper) = (36 + 3 * j, values[37 + 3 * j].to_u64())
+        if upper >= s.inverses.len() { return false }
+        values[pos + 2] = values[pos].mul(s.inverses[upper])
+    }
+    if op >= PUBLIC && op < PUBLIC + 4 {
+        let word = field.Fp.ZERO
+        for j in 0..4u64 { word = word.mul(field.Fp.from_u64(256)).add(values[j]) }
+        values[8] = word.sub(field.Fp.from_u64(0xffff_ffff)).inv() ?? field.Fp.ZERO
+    }
+    if full(op) {
+        let upper = values[limb(51, true)].to_u64()
+        if upper >= s.inverses.len() { return false }
+        values[35] = values[limb(50, true)].mul(s.inverses[upper])
+    }
+    true
+}
+
+/// All counts enter late-1 before the bus challenge is sampled.
+fn Tables.count(mut s: Tables, values: [field.Fp; 128], op: u64) -> bool {
+    let valid = true
+    for j in 0..16u64 { valid = s.record(values[36 + 3 * j], 0) && s.record(values[37 + 3 * j], 65536) && valid }
+    for col in 84..127u64 { valid = s.record(values[col], 0) && valid }
+    for j in 0..cubes(op) { valid = s.record(values[square_limb(j, full(op), 1)], 65536) && valid }
+    if full(op) { for col in 16..29u64 { valid = s.record(values[col], 0) && valid } }
+    valid
+}
+
+@inline(always)
+fn Tables.record(mut s: Tables, value: field.Fp, offset: u64) -> bool {
+    let x = value.to_u64()
+    if x >= 65536 || x + offset >= TABLE { return false }
+    s.frequency[x + offset] += 1
+    true
+}
+
+struct Replay { fixed: Vec<field.Fp>, main: Vec<field.Fp>, first: Vec<field.Fp>, hash: [u8; 32], rows: u64 }
+
+fn empty_table(wanted: bool) -> Vec<field.Fp> { if wanted { Vec.filled(64 * HEIGHT, field.Fp.ZERO) } else { [] } }
+
+/// The tables that a replay fills.
+@derive(Copy)
+struct Wanted { fixed: bool, main: bool, first: bool }
+const WIRING: Wanted = Wanted { fixed: true, main: false, first: false }
+const ALL: Wanted = Wanted { fixed: true, main: true, first: true }
+
+/// Run the program for the wanted tables. Without a proof only the fixed one has a meaning.
+fn replay(
+    code: [u8], guest: [u32; 8], proof: Option<[u8]>, wanted: Wanted,
+) -> Replay fails { rvm.RvmError } {
+    let s = Tables {
+        fixed: empty_table(wanted.fixed), main: empty_table(wanted.main), first: empty_table(wanted.first), sender: [],
+        frequency: Vec.filled(TABLE, 0u64), inverses: inverses()?, invalid: false,
+    }
+    let Run { sink, digest, rows } = run(code, guest, proof, move s)?
+    let Tables { fixed: wires, main: values, first: late, frequency, invalid, .. } = move sink
+    if invalid || rows > HEIGHT { fail .Relation }
+    if wanted.fixed {
+        wires[60 * HEIGHT] = field.Fp.ONE
+        for i in 0..TABLE {
+            wires[61 * HEIGHT + i] = field.Fp.from_u64(i % 65536)
+            if i >= 65536 { wires[62 * HEIGHT + i] = field.Fp.ONE }
+        }
+    }
+    if wanted.first {
+        let padding = HEIGHT - rows
+        frequency[0] += 59 * padding
+        frequency[65536] += 16 * padding
+        for i in 0..TABLE { late[63 * HEIGHT + i] = field.Fp.from_u64(frequency[i]).neg() }
+    }
+    Replay { fixed: move wires, main: move values, first: move late, hash: digest, rows }
+}
+
+/// The second late table: the sums of all groups of a row and the reciprocals of its squares.
+@derive(Copy)
+struct Sums { fixed: [field.Fp], main: [field.Fp], first: [field.Fp], inverses: [field.Fp], beta: field.Ef, square: field.Ef, gamma: field.Ef }
+
+@inline(always)
+fn Sums.value(f: Sums, j: u64, r: u64) -> field.Fp {
+    let col = physical(j)
+    if col < 64 { f.main[col * HEIGHT + r] } else { f.first[(col - 64) * HEIGHT + r] }
+}
+
+/// The operation of a row, or zero for padding.
+fn Sums.op(f: Sums, r: u64) -> u64 {
+    for op in 1..=LAST {
+        if f.fixed[(48 + op % 8) * HEIGHT + r] == field.Fp.ONE && f.fixed[(56 + op / 8) * HEIGHT + r] == field.Fp.ONE { return op }
+    }
+    0
+}
+
+/// Value, tag and multiplicity of lookup term `i`.
+@inline(always)
+fn Sums.term(f: Sums, i: u64, r: u64, external: bool, cubes: u64) -> (field.Fp, field.Fp, field.Fp) {
+    let (zero, one) = (field.Fp.ZERO, field.Fp.ONE)
+    if i < 24 { return (f.value(i, r), f.fixed[i * HEIGHT + r], f.fixed[(24 + i) * HEIGHT + r]) }
+    if i == 124 { return (f.fixed[61 * HEIGHT + r], f.fixed[62 * HEIGHT + r], f.value(127, r)) }
+    let used = if i < 99 { true } else if i < 120 { external } else { !external && i - 120 < cubes }
+    (f.value(lookup_value(i), r), if i < 40 || i >= 112 { one } else { zero }, if used { one } else { zero })
+}
+
+/// Write each numerator multiplied by all other denominators, and give the product of the denominators.
+fn Sums.fractions(f: Sums, mut row: [field.Fp], r: u64) -> field.Ef requires row.len() == rvm.COLS {
+    let (op, total): (u64, field.Ef) = (f.op(r), field.Ef.ONE)
+    let (external, count) = (full(op), cubes(op))
+    let (nums, dens, before): ([field.Ef; 18], [field.Ef; 18], [field.Ef; 18]) = (
+        [field.Ef.ZERO; 18], [field.Ef.ONE; 18], [field.Ef.ONE; 18])
+    for j in 0..GROUPS {
+        for t in GROUP * j..std.num.min(TERMS, GROUP * (j + 1)) {
+            let (x, tag, mult) = f.term(t, r, external, count)
+            if mult == field.Fp.ZERO { continue }
+            let pole = f.gamma.add(f.beta.scale(x)).add(f.square.scale(tag))
+            nums[j] = nums[j].mul(pole).add(dens[j].scale(mult))
+            dens[j] = dens[j].mul(pole)
+        }
+        before[j] = total
+        total = total.mul(dens[j])
+    }
+    let after = field.Ef.ONE
+    for k in 0..GROUPS {
+        let j = GROUPS - 1 - k
+        let fraction = nums[j].mul(after).mul(before[j])
+        after = after.mul(dens[j])
+        for c in 0..3u64 { row[3 + 3 * j + c] = fraction.c[c] }
+    }
+    total
+}
+
+impl rvm.Filler for Sums {
+    fn fill(f: Sums, start: u64, mut rows: [field.Fp], mut sums: [field.Ef]) fails { rvm.RvmError } {
+        // One batch inverse normalizes every group in the block.
+        for i in 0..sums.len() {
+            let r = start + i
+            sums[i] = f.fractions(mut rows[rvm.COLS * i..rvm.COLS * (i + 1)], r)
+            let op = f.op(r)
+            for j in 0..std.num.min(cubes(op), 7) {
+                let upper = f.value(square_limb(j, full(op), 1), r).to_u64()
+                if upper >= f.inverses.len() { fail .Relation }
+                rows[rvm.COLS * i + 57 + j] = f.value(square_limb(j, full(op), 0), r).mul(f.inverses[upper])
+            }
+        }
+        let scratch = Vec.filled(sums.len(), field.Ef.ZERO)
+        field.batch_inv_in_place(mut sums, mut scratch) catch { _ => fail .Relation }
+        for i in 0..sums.len() {
+            let (den, sum) = (sums[i], field.Ef.ZERO)
+            for j in 0..GROUPS {
+                let at = rvm.COLS * i + 3 + 3 * j
+                let v = field.Ef.new(rows[at], rows[at + 1], rows[at + 2]).mul(den)
+                for c in 0..3u64 { rows[at + c] = v.c[c] }
+                sum = sum.add(v)
+            }
+            sums[i] = sum
+        }
+    }
+}
+
+/// Rejects a bus that does not balance, and a pole.
+fn sums_of(
+    fixed: [field.Fp], main: [field.Fp], first: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+) -> Vec<field.Fp> needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let lut = inverses()?
+    let f = Sums { fixed, main, first, inverses: lut[..], beta: bus.powers[1], square: bus.powers[2], gamma: bus.gamma }
+    let (table, sum) = rvm.lookup_table(HEIGHT, f)?
+    if sum != field.Ef.ZERO { fail .Relation }
+    table
+}
+
+/// The tables of a verified shrink proof.
+pub layer Prover(e: view Execution): rvm.late.Prover needs { std.tasks.Tasks } {
+    fn cell_count() -> Option<u64> { .None }
+    fn base(registered: Option<rvm.late.Wiring>) -> rvm.late.BaseTables fails { rvm.RvmError } {
+        let Replay { fixed, main, .. } = replay(e.code, e.guest, .Some(e.proof), Wanted { first: false, ..ALL })?
+        rvm.late.BaseTables { fixed: move fixed, main: move main, rows: e.rows, wiring: .None }
+    }
+    fn prepare() -> rvm.late.Prepared fails { rvm.RvmError } {
+        let Replay { fixed, main, first, .. } = replay(e.code, e.guest, .Some(e.proof), ALL)?
+        rvm.late.Prepared {
+            base: rvm.late.BaseTables { fixed: move fixed, main: move main, rows: e.rows, wiring: .None }, first: .Some(move first),
+        }
+    }
+    fn quotient(early: rvm.late.Early<field.Ef>) -> Vec<field.Ef> fails { rvm.RvmError } {
+        Vec.filled(rvm.late.QUOTIENT, field.Ef.ZERO)
+    }
+    fn first(base: rvm.late.Columns, point: rvm.late.Point<field.Ef>) -> Vec<field.Fp> fails { rvm.RvmError } {
+        let Replay { first, .. } = replay(e.code, e.guest, .Some(e.proof), Wanted { fixed: false, main: false, first: true })?
+        first
+    }
+    fn second(
+        base: rvm.late.Columns, point: rvm.late.Point<field.Ef>, first: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+    ) -> Vec<field.Fp> fails { rvm.RvmError } { sums_of(base.fixed, base.main, first, bus)? }
+    fn release(move base: rvm.late.BaseTables) {}
+}

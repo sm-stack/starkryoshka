@@ -125,7 +125,7 @@ priv fn bridge<A: rvm.late.Air + std.Copy + std.Shareable>(
     interop.rvm_bench.prover("${prefix}_n22", 2, outer(policy, air, key, public, n25)?)?
 }
 
-priv fn outer<A: rvm.late.Air>(
+fn outer<A: rvm.late.Air>(
     policy: rvm.Policy, air: A, key: rvm.late.Key, inner: statement.PublicInputs, n25: [u8],
 ) -> interop.machine.Sample needs { std.tasks.Tasks } fails { rvm.RvmError } {
     let (public, circuit) = rvm.recursion.late.bridge(air, key, inner, .Some(n25))?

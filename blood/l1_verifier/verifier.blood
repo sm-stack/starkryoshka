@@ -1,0 +1,199 @@
+/// Verifier of the fixed circuit and its outer BEEP opening.
+namespace l1_verifier
+
+/// Row variables that the first fold of the outer opening consumes.
+const FOLD0: u64 = 5
+/// Coins of both folds.
+const COINS: u64 = 10
+/// Rows that they select from.
+const BLOCK: u64 = 1u64 << COINS
+/// Bytes of the zerocheck and of the openings.
+const ZERO_BYTES: u64 = (ROUNDS * DEGREE + layout.OPENINGS) * field.EXT_BYTES
+
+/// The outer transcript after the statement, the commitment and the reduction.
+fn outer_transcript(
+    public: statement.PublicInputs, root: transcript.Digest, raw: [u8],
+) -> transcript.Transcript<transcript.Keccak256> fails { Error } {
+    let domain = b"starkryoshka/vmless/outer/v1"
+    let t = transcript.Transcript.init_with_mode<transcript.Keccak256>(
+        0, 0, 0, root, transcript.Digest.ZERO, domain,
+    ) catch { _ => fail .Transcript }
+    t.absorb(b"publics", 0, encode_statement(public)) catch { _ => fail .Transcript }
+    // L1 hashes the fixed-size reduction as one contiguous slice of calldata.
+    let digest = transcript.Hasher.fresh<transcript.Keccak256>()
+    digest.update(raw)
+    t.absorb_digest(b"opening", 0, digest.finalize()) catch { _ => fail .Transcript }
+    t
+}
+
+fn bind(
+    mut t: transcript.Transcript<transcript.Keccak256>, label: [u8], round: u64, values: [field.Ef],
+) fails { Error } { t.absorb_fields(label, round.to_u32(), values) catch { _ => fail .Transcript } }
+
+fn draw(mut t: transcript.Transcript<transcript.Keccak256>, label: [u8], round: u64) -> field.Ef fails { Error } {
+    t.challenge_field(label, round.to_u32()) catch { _ => fail .Transcript }
+}
+
+/// The coin of the constraints and the point of the zerocheck.
+fn relation_coins(mut t: transcript.Transcript<transcript.Keccak256>) -> (field.Ef, [field.Ef; 11]) fails { Error } {
+    let (alpha, rho) = (draw(mut t, b"alpha", 0)?, [field.Ef.ZERO; 11])
+    for j in 0..ROUNDS { rho[j] = draw(mut t, b"rho", j)? }
+    (alpha, rho)
+}
+
+/// The coin of the claims and that of the copies, after the openings.
+fn claim_coins(
+    mut t: transcript.Transcript<transcript.Keccak256>, open: [field.Ef],
+) -> (field.Ef, field.Ef) fails { Error } {
+    bind(mut t, b"stage-b-rvm/opening", 0, open)?
+    let delta = draw(mut t, b"delta", 0)?
+    (delta, draw(mut t, b"copies", 0)?)
+}
+
+/// Column and row offset of an opening.
+fn offset(i: u64) -> (u64, u64) {
+    if i < layout.COLS { return (i, 0) }
+    let j = i - layout.COLS
+    if j < layout.NEXT.len() { (layout.NEXT[j], 1) } else { (layout.SHIFT[j - layout.NEXT.len()], 3) }
+}
+
+/// Only the values of the claims.
+struct Values { total: field.Ef }
+
+impl Sink for Values {
+    fn term(mut s: Values, row: u64, pattern: Pattern, coef: field.Ef) {}
+    fn value(mut s: Values, v: field.Ef) { s.total = s.total.add(v) }
+    fn leaf_sum(mut s: Values, round: u64, coins: [field.Ef], ratio: field.Ef, weight: field.Ef) {}
+}
+
+/// Row terms against the final polynomial: `eq` over the ten low row bits times the final coefficient at
+/// `row / 1024 + 2 col`.
+struct Folded {
+    /// `eq` at the coins of each fold.
+    low: Vec<field.Ef>
+    high: Vec<field.Ef>
+    poly: Vec<field.Ef>
+    total: field.Ef
+}
+
+/// `eq(coins, row)` over the ten low bits of a row.
+@inline(always)
+fn Folded.eq(s: Folded, row: u64) -> field.Ef { s.low[row % 32].mul(s.high[row / 32 % 32]) }
+
+/// The pattern on the final coefficients of one half of the rows.
+@inline(always)
+fn Folded.columns(s: Folded, pattern: Pattern, half: u64) -> field.Ef {
+    let sum = field.Ef.ZERO
+    for c in 0..pattern.len { sum = sum.add(pattern.weights[c].mul(s.poly[half + 2 * (pattern.start + c)])) }
+    sum
+}
+
+impl Sink for Folded {
+    fn term(mut s: Folded, row: u64, pattern: Pattern, coef: field.Ef) {
+        let v = coef.mul(s.eq(row)).mul(s.columns(pattern, row / BLOCK))
+        s.total = s.total.add(v)
+    }
+    fn value(mut s: Folded, v: field.Ef) {}
+    /// A base block consists of three groups of four lanes, a cubic block of one group of four triples. For a leaf index
+    /// `4 q + l` the weight factors as `eq(coins[2..], q)` times `eq(coins[..2], l)`.
+    fn leaf_sum(mut s: Folded, round: u64, coins: [field.Ef], ratio: field.Ef, weight: field.Ef) {
+        let (low, high, groups) = (beep.eq_table(coins[..2]), beep.eq_table(coins[2..]), if round == 0 { 3u64 } else { 1 })
+        let (blocks, count) = ([[field.Ef.ZERO; 11]; 2], layout.LEAF_BLOCKS[round])
+        for half in 0..2u64 {
+            for k in 0..groups {
+                let value = field.Ef.ZERO
+                for l in 0..4u64 {
+                    let pattern = if round == 0 { Pattern.unit(4 * k + l) } else { Pattern.triple(3 * l) }
+                    value = value.add(low[l].mul(s.columns(pattern, half)))
+                }
+                let q = k
+                while q < high.len() {
+                    blocks[half][q / groups] = blocks[half][q / groups].add(high[q].mul(value))
+                    q += groups
+                }
+            }
+        }
+        let gamma = weight.mul(ratio.pow(5))
+        for j in 0..beep.recursive.Q[round] {
+            let value = field.Ef.ZERO
+            for k in 0..count {
+                let row = 3 * (layout.chain(round, j) + k)
+                value = value.add(s.eq(row).mul(blocks[row / BLOCK][k]))
+            }
+            s.total = s.total.add(gamma.mul(value))
+            gamma = gamma.mul(ratio)
+        }
+    }
+}
+
+@inline(always)
+fn bit(r: field.Ef, b: u64) -> field.Ef { if b == 1 { r } else { field.Ef.ONE.sub(r) } }
+
+/// `sum_y eq(r, y) eq(coins, y + k)` over the rows of each half.
+fn kernel(r: [field.Ef], coins: [field.Ef], k: u64) -> [field.Ef; 2] {
+    let d = [field.Ef.ONE, field.Ef.ZERO]
+    for b in 0..COINS {
+        let (kb, next) = ((k >> b) & 1, [field.Ef.ZERO; 2])
+        for carry in 0..2u64 {
+            for y in 0..2u64 {
+                let s = y + kb + carry
+                next[s >> 1] = next[s >> 1].add(d[carry].mul(bit(r[b], y)).mul(bit(coins[b], s & 1)))
+            }
+        }
+        d = next
+    }
+    let (low, high) = (bit(r[COINS], 0), bit(r[COINS], 1))
+    [low.mul(d[0]), high.mul(d[0]).add(low.mul(d[1]))]
+}
+
+/// The openings, batched by powers of `delta`, against the final polynomial.
+fn project(point: [field.Ef], coins: [field.Ef], poly: [field.Ef], delta: field.Ef) -> field.Ef {
+    let k = [kernel(point, coins, 0), kernel(point, coins, 1), kernel(point, coins, 3)]
+    let (total, power) = (field.Ef.ZERO, field.Ef.ONE)
+    for i in 0..layout.OPENINGS {
+        let (col, shift) = offset(i)
+        let at = if shift == 3 { 2 } else { shift }
+        total = total.add(power.mul(poly[2 * col].mul(k[at][0]).add(poly[2 * col + 1].mul(k[at][1]))))
+        power = power.mul(delta)
+    }
+    total
+}
+
+/// Check the fixed circuit proof against the exact statement.
+///
+/// Rejects malformed bytes, an invalid inner reduction or a failed outer proof.
+pub fn verify(public: statement.PublicInputs, bytes: [u8]) fails { Error } {
+    let head = 32 + beep.recursive.PUBLIC
+    let zero = head + beep.DEEP_BYTES
+    if bytes.len() >= MAX_BYTES || bytes.len() < zero + ZERO_BYTES { fail .Encoding }
+    let (root, raw) = (transcript.Digest.ZERO, bytes[32..head])
+    for i in 0..32u64 { root.bytes[i] = bytes[i] }
+    let p = reduce(public, raw)?
+    let (replay, t) = (Replay.new(public, p), outer_transcript(public, root, raw)?)
+    let deep = beep.read_deep_rows(mut t, bytes[head..zero], FOLD0) catch { e => fail .Beep(e) }
+    let (alpha, rho) = relation_coins(mut t)?
+    let (r, claim, point) = (Reader.new(bytes[zero..zero + ZERO_BYTES]), field.Ef.ZERO, [field.Ef.ZERO; 11])
+    for j in 0..ROUNDS {
+        let message = r.exts(DEGREE)?
+        bind(mut t, b"round", j, message)?
+        point[j] = draw(mut t, b"coin", j)?
+        let power = field.Ef.ONE
+        for c in message {
+            power = power.mul(point[j])
+            claim = claim.add(c.mul(power.sub(rho[j])))
+        }
+    }
+    let row = r.exts(layout.OPENINGS)?
+    let (delta, group) = claim_coins(mut t, row)?
+    let (value, w0) = (beep.horner(row, delta), delta.pow(layout.OPENINGS))
+    for s in selectors_at(point) { row.push(s) }
+    if evaluate(row, [p.roots[0].lanes, p.roots[1].lanes], alpha) != claim { fail .Relation }
+    let (values, _, _) = emit(replay, p, w0, delta, group, Values { total: value })
+    beep.verify_folded(PRODUCTION, mut t, root, deep, values.total, bytes[zero + ZERO_BYTES..], { coins, poly =>
+        let sink = Folded {
+            low: beep.eq_table(coins[..FOLD0]), high: beep.eq_table(coins[FOLD0..]), poly: poly.to_vec(),
+            total: project(point, coins, poly, delta),
+        }
+        Result.Ok(emit(replay, p, w0, delta, group, sink).0.total)
+    }) catch { e => fail .Beep(e) }
+}

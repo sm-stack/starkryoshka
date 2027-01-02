@@ -1,0 +1,135 @@
+/// Replay each layer from the checked-in proofs of the Rust crate, and prove it again.
+namespace zisk_verifier
+
+fn hex(text: str) -> [u8; 32] needs { std.test.Asserts } fails { std.Malformed } {
+    let (bytes, out): (Vec<u8>, [u8; 32]) = (std.enc.hex_decode_vec(text)?, [0; 32])
+    assert bytes.len() == 32
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+/// The words of `zisk.json` in order: three programs, the key, the hash of the public values, the outer key and the wiring.
+fn pinned() -> Vec<[u8; 32]> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let (out, parts): (Vec<[u8; 32]>, Vec<str>) = ([], std.text.split(std.sys.Fs.read_text("../adapters/zisk-verifier/fixtures/zisk.json")?, "\"0x"))
+    for i in 1..parts.len() { out.push(hex(std.text.split(parts[i], "\"")[0])?) }
+    assert out.len() == 7
+    out
+}
+
+/// The leaf bridge of an aggregate has more work, and its verifier makes more checks. They fit the same shrink machine.
+fn fits_as_leaf(bridge: rvm.Key<rvm.Layout>, public: statement.PublicInputs) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let strong = rvm.Key { policy: rvm.Policy.AGG_BRIDGE_N22, ..bridge }
+    let shrunk = rvm.recursion.shrink_key(rvm.Policy.AGG_SHRINK_N20, strong)?
+    assert shrunk.layout == rvm.Layout.SHRINK_N20 && shrunk != rvm.recursion.shrink_key(rvm.Policy.AGG_SHRINK_N20, bridge)?
+    let reader = rvm.recursion.ProofReader.blank()
+    let (_, circuit) = rvm.recursion.shrink(strong, public, mut reader)?
+    let used = circuit.required_layout(rvm.Policy.AGG_SHRINK_N20.row_log())
+    assert used.used_rows() == 13_807 && used.digits == 158 && used.gates == 901
+}
+
+@timeout(ms: 1_800_000)
+test "the registered leaf and its chain" {
+    provide { std.tasks.PoolTasks, std.sys.Host, whir.Accelerator.Cpu } {
+        let (pins, exec) = (pinned()?, Execution.new(ROM, load_file("fixtures/poseidon2_leaf.bin")?)?)
+        let key = registration(ROM)?
+        assert exec.checked_registration()? == key && exec.key()? == key
+        assert key.fixed.root.encode() == pins[6] && key.fixed.first == field.Fp.ONE
+        let public = statement.PublicInputs { zkvm_id: .Zisk, program_vkey: pins[3], public_values_hash: pins[4] }
+        assert key.vk(Vadcop {})? == public.program_vkey && public.public_values_hash == exec.hash()
+        let leaf = load_file("fixtures/zisk.n22")?
+        rvm.late.verify(Vadcop {}, key, public, leaf)?
+        for i in [0u64, leaf.len() / 2, leaf.len() - 1] {
+            leaf[i] ^= 1
+            assert (try rvm.late.verify(Vadcop {}, key, public, leaf)) is .Err(_)
+            leaf[i] ^= 1
+        }
+        let (statement_n22, blank) = rvm.recursion.late.bridge(Vadcop {}, key, public, .None)?
+        let used = blank.required_layout(rvm.Policy.BRIDGE_N22.row_log())
+        assert used.used_rows() == 39_076 && used.memory * 16 == 21_088
+        let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move blank)?
+        let adapter = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: machine.layout, program: machine.program_digest() }
+        rvm.verify(adapter, statement_n22, load_file("fixtures/zisk.bridge.n22")?)?
+        let shrink = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, adapter)?
+        assert shrink.layout == rvm.Layout.SHRINK_N20
+        let inner = rvm.recursion.outer_statement(adapter, statement_n22)
+        rvm.verify(shrink, inner, load_file("fixtures/zisk.n20")?)?
+        let outer = rvm.recursion.outer_statement(shrink, inner)
+        let chain = [key.program(Vadcop {})?, adapter.program, shrink.program]
+        for i in 0..3u64 { assert chain[i].encode() == pins[i] }
+        fits_as_leaf(adapter, statement_n22)?
+        assert rvm.registry.chain_vkey(chain, public.program_vkey) == outer.program_vkey && outer.program_vkey == pins[5]
+        l1_verifier.verify_core(outer, load_file("fixtures/zisk.n19")?)?
+        let last = load_file("fixtures/zisk.bin")?
+        assert last.len() == 39_072
+        l1_verifier.verify(outer, last)?
+        for zkvm_id in [statement.ZkVmId.Sp1, statement.ZkVmId.LeanVm] {
+            let wrong = statement.PublicInputs { zkvm_id, ..public }
+            assert (try rvm.late.verify(Vadcop {}, key, wrong, leaf)) == .Err(.Statement)
+            assert (try rvm.recursion.late.bridge(Vadcop {}, key, wrong, .None)) is .Err(.Statement)
+            assert (try l1_verifier.verify(statement.PublicInputs { zkvm_id, ..outer }, last)) is .Err(_)
+        }
+        let wrong = outer.clone()
+        wrong.program_vkey[0] ^= 1
+        assert (try l1_verifier.verify(wrong, last)) is .Err(_)
+        let wrong = outer.clone()
+        wrong.public_values_hash[0] ^= 1
+        assert (try l1_verifier.verify(wrong, last)) is .Err(_)
+        last[5040] ^= 1
+        assert (try l1_verifier.verify(outer, last)) is .Err(_)
+    }
+}
+
+/// The chain down to the input of a layer, from the pinned key and without a new registration.
+struct Chain { leaf: rvm.late.Key, public: statement.PublicInputs, adapter: rvm.Key<rvm.Layout>, statement_n22: statement.PublicInputs }
+
+fn Chain.pinned() -> Chain
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    let pins = pinned()?
+    let root = transcript.poseidon2.Digest.decode(pins[6]) ?? fail .Encoding
+    let leaf = key_with(ROM, rvm.late.Commitment { root, first: field.Fp.ONE })
+    let public = statement.PublicInputs { zkvm_id: .Zisk, program_vkey: pins[3], public_values_hash: pins[4] }
+    let (statement_n22, blank) = rvm.recursion.late.bridge(Vadcop {}, leaf, public, .None)?
+    let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move blank)?
+    let adapter = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: machine.layout, program: machine.program_digest() }
+    Chain { leaf, public, adapter, statement_n22 }
+}
+
+@timeout(ms: 1_800_000)
+test "the bridge reproduces the proof of the Rust crate" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu } {
+        let (c, leaf) = (Chain.pinned()?, load_file("fixtures/zisk.n22")?)
+        let (bound, circuit) = rvm.recursion.late.bridge(Vadcop {}, c.leaf, c.public, .Some(leaf))?
+        let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move circuit)?
+        assert bound == c.statement_n22 && machine.program_digest() == c.adapter.program
+        assert rvm.prove(c.adapter, bound, machine.trace())? == load_file("fixtures/zisk.bridge.n22")?
+    }
+}
+
+@timeout(ms: 1_800_000)
+test "the shrink layers reproduce the proofs of the Rust crate" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu
+    } {
+        let (c, bytes) = (Chain.pinned()?, load_file("fixtures/zisk.bridge.n22")?)
+        let reader = rvm.recursion.ProofReader.new(bytes)
+        let (inner, circuit) = rvm.recursion.shrink(c.adapter, c.statement_n22, mut reader)?
+        let machine = rvm.recursion.complete(rvm.Policy.SHRINK_N20, move circuit)?
+        let shrink = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, c.adapter)?
+        assert machine.program_digest() == shrink.program
+        let n20 = rvm.prove(shrink, inner, machine.trace())?
+        assert n20 == load_file("fixtures/zisk.n20")?
+        let (outer, table) = rvm.fixed.materialize(shrink.program, inner, n20)?
+        let n19 = l1_verifier.prove_core(outer, move table)?
+        assert n19 == load_file("fixtures/zisk.n19")?
+        assert l1_verifier.prove(outer, n19)? == load_file("fixtures/zisk.bin")?
+    }
+}
+
+@timeout(ms: 1_800_000)
+test "the leaf proof is that of the Rust crate" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu } {
+        let (c, exec) = (Chain.pinned()?, Execution.new(ROM, load_file("fixtures/poseidon2_leaf.bin")?)?)
+        provide { Prover(exec) } { assert rvm.late.prove(Vadcop {}, c.leaf, c.public)? == load_file("fixtures/zisk.n22")? }
+    }
+}

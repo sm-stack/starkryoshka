@@ -2,18 +2,15 @@
 namespace interop
 
 priv fn usage() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | bridges [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm|bridges SEED | digests | verify | trap KIND\n")?
+    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | bridges [NAME] | verifiers [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm|bridges|l1|sp1|zisk SEED | digests | verify | trap KIND\n")?
     std.sys.Process.exit(2)
 }
 
 priv fn verify() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails {
-    std.sys.IoError, std.Malformed, leanvm_verifier.VerifierError, gkr_keccak.BuildError,
+    std.sys.IoError, std.Malformed, leanvm_verifier.VerifierError, gkr_keccak.BuildError, rvm.RvmError,
 } {
     let text = std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?
-    // Only aggregate proofs need the guest's program.
-    let guest = if text.contains("leanvm.aggregate") { interop.leanvm.Guest.load()? } else { interop.leanvm.Guest.none() }
-    let circuits = if text.contains("gkr.") { interop.client.Circuits.load()? } else { interop.client.Circuits.none() }
-    match try interop.exchange.verify(text, guest, circuits) {
+    match try interop.exchange.verify(text, interop.exchange.Programs.needed(text)?) {
         .Ok(t) => std.sys.Stdio.write_out("verified ${t.records} records, rejected ${t.tampered} tampered copies\n")?
         .Err(e) => {
             std.sys.Stdio.write_err_bytes("$e\n")?
@@ -24,7 +21,7 @@ priv fn verify() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.tasks.T
 
 pub fn main() fails {
     field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
-    std.Overflow, gkr_keccak.BuildError, gkr_keccak.ProverError, whir.Error, beep.Error, membership.Error, rvm.RvmError,
+    std.Overflow, gkr_keccak.BuildError, gkr_keccak.ProverError, whir.Error, beep.Error, membership.Error, rvm.RvmError, l1_verifier.Error,
 } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
@@ -35,6 +32,7 @@ pub fn main() fails {
             ("cores", _) => provide { leanvm_verifier.Trace.Off } { interop.core_bench.run()? }
             ("rvm", _) => interop.rvm_bench.run()?
             ("bridges", _) => interop.bridge_bench.run()?
+            ("verifiers", _) => interop.verifier_bench.run()?
             ("vectors", .None) => std.sys.Stdio.write_out(interop.vectors.all()?)?
             ("prove", .Some(seed)) => std.sys.Stdio.write_out(interop.exchange.prove(std.text.parse_u64(seed)?)?)?
             ("guest", .Some(seed)) => std.sys.Stdio.write_out(interop.leanvm.prove_guest(std.text.parse_u64(seed)?)?)?
@@ -42,7 +40,7 @@ pub fn main() fails {
                 std.sys.Stdio.write_out(interop.client.prove(std.text.parse_u64(seed)?, interop.client.Circuits.load()?)?)?
             }
             ("core-proofs", .Some(package)) => {
-                if !std.slice.any(["whir", "beep", "membership", "rvm", "bridges"], { p => p == package }) { usage()? }
+                if !std.slice.any(["whir", "beep", "membership", "rvm", "bridges", "l1", "sp1", "zisk"], { p => p == package }) { usage()? }
                 std.sys.Stdio.write_out(interop.cores.prove(package, std.text.parse_u64(std.sys.Env.arg(2) ?? "")?)?)?
             }
             ("digests", .None) => std.sys.Stdio.write_out(interop.client.digests(std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?))?

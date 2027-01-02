@@ -1,0 +1,165 @@
+/// Fixed wiring circuit for the v1.4 Poseidon2 leaf. Every cell is a base-field value. A fixed signed fan-out balances all
+/// occurrences on one LogUp bus.
+///
+/// As in [[rvm.Air]], the order of the operations fixes the digest of the circuit. A row is the slice of [[rvm.late.Air]]: the
+/// fixed table, main and the first late table. The second late table is empty.
+namespace zisk_verifier
+
+/// PIL2 Poseidon2 `vadcop_final` leaf at ZisK 1.4.0-alpha.
+@derive(Copy, Eq, Show)
+pub struct Vadcop {}
+
+const PORTS: u64 = 24
+// Fixed columns 0..24 are addresses, 24..48 are signed multiplicities, 48..54 constants, 54..63 one-hot instruction flags, 63
+// first row. The permutation has three rows, and a fourth one for its results has no flag.
+const CONST: u64 = 54
+const BASE: u64 = 55
+const CUBIC: u64 = 56
+const SELECT: u64 = 57
+const PUBLIC: u64 = 58
+const PERM: u64 = 59
+const FIRST: u64 = 63
+
+impl rvm.late.Air for Vadcop {
+    fn zkvm_id(m: Vadcop) -> statement.ZkVmId { .Zisk }
+    fn schedule(m: Vadcop) -> whir.WhirParams { whir.DUAL_N22 }
+    fn shape(m: Vadcop) -> Vec<u8> { std.bytes.of_str("zisk/85d48027/poseidon2/vadcop_final/leaf-u32/v1") }
+    fn evaluate(m: Vadcop, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+        let a = rvm.Native {}
+        constraints(mut a, row, r)
+    }
+    fn evaluate_cell(m: Vadcop, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>) -> rvm.Var {
+        constraints(mut c, row, r)
+    }
+}
+
+@inline(always)
+fn combine<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, x: [V]) -> V {
+    let u = a.constant(rvm.U)
+    let u2 = a.constant(rvm.U2)
+    a.dot([(x[1], u), (x[2], u2)], x[0])
+}
+
+/// The external matrix.
+fn mixed<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, s: [V; 16]) -> [V; 16] {
+    let zero = a.zero()
+    let (blocks, sums, out) = ([zero; 16], [zero; 4], [zero; 16])
+    for i in 0..16u64 {
+        let (m, at) = (M4[i % 4], i / 4 * 4)
+        blocks[i] = a.linear([
+            (field.Fp.from_u64(m[0]), s[at]), (field.Fp.from_u64(m[1]), s[at + 1]), (field.Fp.from_u64(m[2]), s[at + 2]),
+            (field.Fp.from_u64(m[3]), s[at + 3]),
+        ], zero)
+    }
+    for i in 0..4u64 { sums[i] = a.sum([blocks[i], blocks[i + 4], blocks[i + 8], blocks[i + 12]]) }
+    for i in 0..16u64 { out[i] = a.sum([blocks[i], sums[i % 4]]) }
+    out
+}
+
+/// Add the claim `x == y` to the batch.
+@inline(always)
+fn check<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, alpha: V, mut acc: V, x: V, y: V) {
+    let residual = a.sub(x, y)
+    acc = a.fma(acc, alpha, residual)
+}
+
+/// [[part_of]] on the cells of a row. Each sealed intermediate is a new committed base cell. Its next use is linear, so even
+/// with the fixed selector the row degree is at most eight.
+fn permutation<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, part: u64, main: [V], alpha: V, mut acc: V,
+) {
+    let s = [main[0]; 16]
+    for i in 0..16u64 { s[i] = main[i] }
+    if part == 0 { s = mixed(mut a, s) }
+    if part == 1 {
+        for j in 0..22u64 {
+            let x = a.seventh(s[0], field.Fp.from_u64(field.poseidon2_keys.KEYS_16[64 + j]))
+            check(mut a, alpha, mut acc, x, main[16 + j])
+            s[0] = main[16 + j]
+            let sum = a.sum(s)
+            for i in 0..16u64 {
+                let d = a.base(field.Fp.from_u64(DIAG_16[i]))
+                s[i] = a.fma(s[i], d, sum)
+            }
+        }
+    }
+    let (rounds, keys) = FULL[part]
+    for round in 0..rounds {
+        let powered = [s[0]; 16]
+        for i in 0..16u64 { powered[i] = a.seventh(s[i], field.Fp.from_u64(field.poseidon2_keys.KEYS_16[keys + round * 16 + i])) }
+        let (out, at) = (mixed(mut a, powered), SLOTS[part][round])
+        for i in 0..16u64 {
+            check(mut a, alpha, mut acc, out[i], main[at + i])
+            s[i] = main[at + i]
+        }
+    }
+}
+
+fn instruction<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, op: u64, row: [V], r: rvm.late.Relation<V>,
+) -> V {
+    let acc = a.zero()
+    let (main, alpha) = (row[rvm.late.OPENINGS..2 * rvm.late.OPENINGS], r.alpha)
+    match op {
+        CONST => for i in 0..6u64 { check(mut a, alpha, mut acc, main[i], row[48 + i]) }
+        BASE => for j in 0..6u64 {
+            let value = a.fma(main[4 * j], main[4 * j + 1], main[4 * j + 2])
+            check(mut a, alpha, mut acc, value, main[4 * j + 3])
+        }
+        CUBIC => for j in 0..2u64 {
+            let lhs = combine(mut a, main[12 * j..])
+            let rhs = combine(mut a, main[12 * j + 3..])
+            let addend = combine(mut a, main[12 * j + 6..])
+            let expected = combine(mut a, main[12 * j + 9..])
+            let value = a.fma(lhs, rhs, addend)
+            check(mut a, alpha, mut acc, value, expected)
+        }
+        SELECT => for j in 0..4u64 {
+            let delta = a.sub(main[4 + j], main[j])
+            let lo = a.fma(main[16], delta, main[j])
+            let delta = a.sub(main[12 + j], main[8 + j])
+            let hi = a.fma(main[16], delta, main[8 + j])
+            let delta = a.sub(hi, lo)
+            let value = a.fma(main[17], delta, lo)
+            check(mut a, alpha, mut acc, value, main[18 + j])
+        }
+        PUBLIC => for i in 0..4u64 { check(mut a, alpha, mut acc, main[i], r.public[5 + i]) }
+        _ => permutation(mut a, op - PERM, main, alpha, mut acc)
+    }
+    acc
+}
+
+fn constraints<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: [V], r: rvm.late.Relation<V>,
+) -> V {
+    let (main, late) = (rvm.late.OPENINGS, 2 * rvm.late.OPENINGS)
+    let zero = a.zero()
+    let acc = zero
+    for op in CONST..PERM + 3 {
+        let flag = row[op]
+        if a.absent(flag) { continue }
+        let v = instruction(mut a, op, row, r)
+        acc = a.fma(flag, v, acc)
+    }
+    // The fixed table chooses a single sender per address. All other appearances have multiplicity +1. Padding has
+    // multiplicity zero.
+    let (beta, square, gamma) = (r.point.early.bus.powers[1], r.point.early.bus.powers[2], r.point.early.bus.gamma)
+    let before = combine(mut a, row[late..])
+    let start = a.mul(row[FIRST], before)
+    check(mut a, r.alpha, mut acc, start, zero)
+    let sum = before
+    for j in 0..PORTS / 2 {
+        let i = 2 * j
+        let even = a.dot([(beta, row[main + i]), (square, row[i])], gamma)
+        let odd = a.dot([(beta, row[main + i + 1]), (square, row[i + 1])], gamma)
+        let value = combine(mut a, row[late + 3 + 3 * j..])
+        let product = a.mul(even, odd)
+        let left = a.mul(product, value)
+        let right = a.dot([(row[PORTS + i], odd), (row[PORTS + i + 1], even)], zero)
+        check(mut a, r.alpha, mut acc, left, right)
+        sum = a.sum([sum, value])
+    }
+    let after = combine(mut a, row[late + 64..])
+    check(mut a, r.alpha, mut acc, after, sum)
+    acc
+}

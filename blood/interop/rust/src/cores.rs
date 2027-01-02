@@ -507,6 +507,7 @@ pub fn prove(crate_name: &str, seed: u64) {
         "beep" => prove_beep(&mut rng),
         "rvm" => crate::rvm::proofs(&mut rng),
         "bridges" => crate::bridges::proofs(&mut rng),
+        "l1" | "sp1" | "zisk" => crate::verifiers::proofs(crate_name, &mut rng),
         _ => prove_membership(&mut rng),
     }
 }

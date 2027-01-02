@@ -128,9 +128,32 @@ priv fn ground<D: std.Copy, C: transcript.Coins<D> + std.Storable, S: transcript
     record(mut out, kind, [transcript.be4(bits), show(base), transcript.be8(nonce), show(t.state())])
 }
 
+/// What some records need besides their fields: the program of the leanVM guest, the circuits of client proofs and the program
+/// of the SP1 verifier.
+pub struct Programs { priv guest: interop.leanvm.Guest, priv circuits: interop.client.Circuits, priv sp1: Option<sp1_verifier.Bytecode> }
+
+pub fn Programs.none() -> Programs { Programs.of(interop.client.Circuits.none()) }
+
+pub fn Programs.of(move circuits: interop.client.Circuits) -> Programs {
+    Programs { guest: interop.leanvm.Guest.none(), circuits, sp1: .None }
+}
+
+/// Load what the records of a text need.
+pub fn Programs.needed(text: str) -> Programs needs { std.sys.Fs } fails {
+    leanvm_verifier.VerifierError, gkr_keccak.BuildError, rvm.RvmError, std.sys.IoError, std.Malformed,
+} {
+    let p = Programs.none()
+    if text.contains("leanvm.aggregate") { p.guest = interop.leanvm.Guest.load()? }
+    if text.contains("gkr.") { p.circuits = interop.client.Circuits.load()? }
+    if text.contains("sp1.shrink") {
+        p.sp1 = .Some(sp1_verifier.Bytecode.load(interop.verifiers.file("adapters/sp1-verifier/src/verifier.z")?)?)
+    }
+    p
+}
+
 /// Check every record, and that no tampered copy passes.
 pub fn verify(
-    text: str, guest: interop.leanvm.Guest, circuits: interop.client.Circuits,
+    text: str, programs: Programs,
 ) -> Tally needs { std.tasks.Tasks } fails { Refusal } {
     let tally = Tally { records: 0, tampered: 0 }
     for line in std.text.lines(text) {
@@ -142,7 +165,7 @@ pub fn verify(
                 std.text.from_hex(p) catch { std.Malformed { .. } => fail .Malformed { record: tally.records } }
             })
         }
-        if !holds(kind, fields, guest, circuits) { fail .Rejected { record: tally.records } }
+        if !holds(kind, fields, programs) { fail .Rejected { record: tally.records } }
         // A verifier fixes the difficulty, so a nonce says nothing about that field.
         let first = if kind.starts_with("grind") { 1u64 } else { 0 }
         let copies: Vec<(u64, Vec<u8>)> = []
@@ -153,7 +176,7 @@ pub fn verify(
             let (at, copy) = c
             let changed_fields = fields[..].to_vec()
             changed_fields[at] = copy.clone()
-            holds(kind, changed_fields, guest, circuits)
+            holds(kind, changed_fields, programs)
         }
         for i in 0..passed.len() {
             if passed[i] { fail .TamperedAccepted { record: tally.records, field: copies[i].0 } }
@@ -180,7 +203,7 @@ priv fn changed(bytes: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest, circuits: interop.client.Circuits) -> bool {
+priv fn holds(kind: str, f: [Vec<u8>], p: Programs) -> bool {
     let checked: Option<bool> = match (kind, f.len()) {
         ("binary", 6) => binary_holds(f, .None)
         ("frontier", 7) => binary_holds(f, .Some(f[6]))
@@ -192,13 +215,15 @@ priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest, circuits: in
         ("grind.stage_a", 4) => ground_holds<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
             f, { b => lanes(b) })
         _ => if kind.starts_with("leanvm") {
-            interop.leanvm.holds(kind, f, guest)
+            interop.leanvm.holds(kind, f, p.guest)
         } else if kind.starts_with("leanpcs") || kind.starts_with("gkr") {
-            interop.client.holds(kind, f, circuits)
+            interop.client.holds(kind, f, p.circuits)
         } else if kind.starts_with("rvm") {
             interop.rvm.holds(kind, f)
         } else if kind.starts_with("bridge") {
             interop.bridges.holds(kind, f)
+        } else if kind.starts_with("l1") || kind.starts_with("sp1") || kind.starts_with("zisk") {
+            if p.sp1 is .Some(code) { interop.verifiers.holds(kind, f, .Some(code)) } else { interop.verifiers.holds(kind, f, .None) }
         } else { interop.cores.holds(kind, f) }
     }
     checked ?? false

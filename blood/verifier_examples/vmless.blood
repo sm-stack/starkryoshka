@@ -1,0 +1,130 @@
+/// Regenerate and check the proofs of the fixed circuit, starting at shrink n20. Run it in the directory of the Blood workspace
+/// with a route and an output directory, which keeps the core proof too. Unlike the Rust example it has no default directory,
+/// and so never replaces a fixture.
+namespace verifier_examples.vmless
+
+fn word(b: [u8]) -> [u8; 32] fails { rvm.RvmError } {
+    if b.len() != 32 { fail .Encoding }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+fn digest(b: [u8]) -> transcript.poseidon2.Digest fails { rvm.RvmError } {
+    transcript.poseidon2.Digest.decode(word(b)?) ?? fail .Encoding
+}
+
+fn read_public(raw: [u8]) -> statement.PublicInputs fails { rvm.RvmError } {
+    if raw.len() != 65 || raw[0] != 3 { fail .Statement }
+    statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: word(raw[1..33])?, public_values_hash: word(raw[33..])? }
+}
+
+/// The dedicated circuit of `rvm.example` and its shrink proof, which the route `counter` starts from.
+fn counter(dir: str) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let (now, log) = (std.perf.now_ns(), rvm.Policy.BRIDGE_N22.row_log())
+    let key = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: rvm.example.Counter { row_log: log }, program: rvm.example.PROGRAM }
+    let input = rvm.example.statement_of(5, 1u64 << log)
+    let bytes = rvm.prove(key, input, rvm.example.trace(key.layout, 5))?
+    rvm.verify(key, input, bytes)?
+    let reader = rvm.recursion.ProofReader.new(bytes)
+    let (public, circuit) = rvm.recursion.shrink(key, input, mut reader)?
+    let finished = rvm.recursion.complete(rvm.Policy.SHRINK_N20, move circuit)?
+    let key = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: finished.layout, program: finished.program_digest() }
+    verifier_examples.check(key.layout == rvm.Layout.SHRINK_N20)?
+    let proof = rvm.prove(key, public, finished.trace())?
+    rvm.verify(key, public, proof)?
+    std.sys.Fs.write("$dir/counter.n20", proof)?
+    std.sys.Fs.write("$dir/counter.program", key.program.encode()[..].to_vec())?
+    std.sys.Fs.write("$dir/counter.input", l1_verifier.encode_statement(public)[..].to_vec())?
+    std.sys.Stdio.write_out("Counter n22 and n20 regenerated in ${verifier_examples.millis(now)} ms\n")?
+}
+
+/// A shrink proof with its program and statement.
+struct Inputs { program: transcript.poseidon2.Digest, public: statement.PublicInputs, proof: Vec<u8> }
+
+fn inputs(name: str, base: str, dir: str) -> Inputs needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError, std.Malformed } {
+    match name {
+        "production" => {
+            let prod = "../core/rvm/fixtures/shrink_n20"
+            Inputs {
+                program: digest(std.sys.Fs.read("$prod.program")?)?, public: read_public(std.sys.Fs.read("$prod.statement")?)?,
+                proof: std.sys.Fs.read("$prod.bin")?,
+            }
+        }
+        "counter" => Inputs {
+            program: digest(std.sys.Fs.read("$dir/counter.program")?)?, public: read_public(std.sys.Fs.read("$dir/counter.input")?)?,
+            proof: std.sys.Fs.read("$dir/counter.n20")?,
+        }
+        "leanvm" => {
+            let (data, programs) = (std.sys.Fs.read("$base/leanvm.key")?, Vec.with_capacity<transcript.poseidon2.Digest>(3))
+            let parts = std.text.split(std.sys.Fs.read_text("$base/leanvm.json")?, "\"0x")
+            if data.len() != 104 || parts.len() < 4 { fail rvm.RvmError.Encoding }
+            for i in 1..4u64 { programs.push(digest(std.enc.hex_decode_vec(std.text.split(parts[i], "\"")[0])?)?) }
+            let program_vkey = rvm.registry.chain_vkey(programs[..2], word(data[40..72])?)
+            let public = statement.PublicInputs { zkvm_id: .LeanVm, program_vkey, public_values_hash: word(data[72..])? }
+            Inputs { program: programs[2], public, proof: std.sys.Fs.read("$base/leanvm.n20")? }
+        }
+        _ => fail rvm.RvmError.Statement
+    }
+}
+
+fn is_valid(public: statement.PublicInputs, proof: [u8]) -> bool { (try l1_verifier.verify(public, proof)) is .Ok(_) }
+
+pub fn run(name: str, dir: str) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, beep.Domains, beep.Encoder,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(dir)?
+    if name == "prepare-counter" { return counter(dir)? }
+    let base = "../core/l1-verifier/fixtures"
+    let Inputs { program, public, proof } = inputs(name, base, dir)?
+    let (outer, table) = rvm.fixed.materialize(program, public, proof)?
+    verifier_examples.check(outer == read_public(std.sys.Fs.read("$base/$name.statement")?)?)?
+    let path = "$dir/$name.vmless"
+    if std.sys.Env.var("VMLESS_REBUILD") is .Some(_) || !std.sys.Fs.exists(path)? {
+        let now = std.perf.now_ns()
+        let core = l1_verifier.prove_core(outer, move table)?
+        std.sys.Stdio.write_out("core ${core.len()} bytes in ${verifier_examples.millis(now)} ms\n")?
+        std.sys.Fs.write(path, core)?
+    }
+    let (now, core) = (std.perf.now_ns(), std.sys.Fs.read(path)?)
+    let checked = l1_verifier.CheckedCore.new(outer, core)?
+    std.sys.Stdio.write_out("$name.n19 verified ${core.len()} bytes in ${verifier_examples.millis(now)} ms\n")?
+    core[beep.recursive.PUBLIC] ^= 1
+    verifier_examples.check((try l1_verifier.verify_core(outer, core)) is .Err(_))?
+    let now = std.perf.now_ns()
+    let wrapped = checked.prove()?
+    std.sys.Stdio.write_out("L1 verifier ${l1_verifier.layout.USED} rows ${wrapped.len()} bytes in ${verifier_examples.millis(now)} ms\n")?
+    l1_verifier.verify(outer, wrapped)?
+    std.sys.Stdio.write_out("$name.bin verified ${wrapped.len()} bytes in ${verifier_examples.millis(now)} ms\n")?
+    let wrong = outer.clone()
+    wrong.program_vkey[0] ^= 1
+    verifier_examples.check(!is_valid(wrong, wrapped))?
+    let wrong = outer.clone()
+    wrong.public_values_hash[0] ^= 1
+    verifier_examples.check(!is_valid(wrong, wrapped))?
+    for i in [0u64, 32 + beep.recursive.PUBLIC - 1, 32 + beep.recursive.PUBLIC, wrapped.len() - 1] {
+        wrapped[i] ^= 1
+        verifier_examples.check(!is_valid(outer, wrapped))?
+        wrapped[i] ^= 1
+    }
+    std.sys.Fs.write("$dir/$name.bin", wrapped)?
+    std.sys.Stdio.write_out("$name accepted, mutations rejected\n")?
+}
+
+pub fn main() fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError, std.Malformed } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.write_err_bytes("usage: vmless production|leanvm|counter|prepare-counter OUTPUT\n")?
+            std.sys.Process.exit(1)
+        }
+        run(args[0], args[1])?
+    }
+}

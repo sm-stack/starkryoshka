@@ -1,0 +1,144 @@
+/// Random linear combination of 200 constraints. The highest degree is eight, including the selector. The chain offset tracks
+/// the query index directly, with no coset point or private digit decomposition.
+namespace l1_verifier
+
+/// Constraints in groups with one selector each.
+struct Batch { alpha: field.Ef, total: field.Ef, group: field.Ef, count: u64 }
+
+@inline(always)
+fn Batch.push(mut b: Batch, e: field.Ef) {
+    b.group = b.group.mul(b.alpha).add(e)
+    b.count += 1
+}
+
+/// Finish the constraints since the last call, which all hold where `selector` is one.
+fn Batch.close(mut b: Batch, selector: field.Ef) {
+    b.total = b.total.mul(b.alpha.pow(b.count)).add(selector.mul(b.group))
+    b.group = field.Ef.ZERO
+    b.count = 0
+}
+
+/// One constraint for each lane of `got` and `want`.
+@inline(always)
+fn Batch.equal(mut b: Batch, got: [field.Ef], want: [field.Ef]) { for l in 0..want.len() { b.push(got[l].sub(want[l])) } }
+
+@inline(always)
+fn sixteen(v: [field.Ef]) -> [field.Ef; 16] {
+    let out = [field.Ef.ZERO; 16]
+    for l in 0..16u64 { out[l] = v[l] }
+    out
+}
+
+/// One round of the lookup argument: the claim after the message `m`, the coordinate `rho` and the coin `r`. The message holds
+/// coefficients one to four of a polynomial `p` with `(1 - rho) p(0) + rho p(1) = claim`.
+fn round(claim: field.Ef, m: [field.Ef], rho: field.Ef, r: field.Ef) -> field.Ef requires m.len() == 4 {
+    let sum = m[0].add(m[1]).add(m[2]).add(m[3])
+    claim.sub(rho.mul(sum)).add(r.mul(m[0].add(r.mul(m[1].add(r.mul(m[2].add(r.mul(m[3]))))))))
+}
+
+/// Width of a row: the openings, then the selectors.
+pub const WIDTH: u64 = layout.OPENINGS + layout.sel.COUNT
+
+/// The batched constraints at one point. `row` has the openings in their order, then the selectors.
+pub fn evaluate(row: [field.Ef], roots: [[field.Fp; 4]; 2], alpha: field.Ef) -> field.Ef requires row.len() == WIDTH {
+    let (b, one) = (Batch { alpha, total: field.Ef.ZERO, group: field.Ef.ZERO, count: 0 }, field.Ef.ONE)
+    let (cur, next) = (row[..layout.COLS], row[layout.COLS..layout.COLS + layout.NEXT.len()])
+    let (shift, s) = (row[layout.COLS + layout.NEXT.len()..layout.OPENINGS], row[layout.OPENINGS..])
+    // First rows: the initial layer and four full rounds.
+    let state = sixteen(cur[layout.S_IN..])
+    rvm.external(mut state)
+    for r in 0..3u64 {
+        let at = layout.F1 + 16 * r
+        b.equal(cur[at..at + 16], rvm.full(state, r))
+        state = sixteen(cur[at..])
+    }
+    b.equal(next[..16], rvm.full(state, 3))
+    b.equal(next[16..], cur[layout.S_IN..layout.S_IN + 4])
+    b.close(s[layout.sel.P0])
+    // Second rows: partial rounds, the fifth and sixth full rounds.
+    let z = sixteen(cur[layout.F4..])
+    for j in 0..22u64 {
+        let p = cur[layout.PARTIAL + j]
+        b.push(p.sub(rvm.sbox(z[0].add_base(rvm.partial_key(j)))))
+        z[0] = p
+        rvm.internal(mut z)
+    }
+    b.equal(cur[layout.F5..layout.F5 + 16], rvm.full(z, 4))
+    b.equal(next[..16], rvm.full(sixteen(cur[layout.F5..]), 5))
+    b.equal(next[16..], cur[layout.CARRY..layout.CARRY + 4])
+    b.close(s[layout.sel.P1])
+    // Third rows: the last two full rounds.
+    b.equal(cur[layout.F7..layout.F7 + 16], rvm.full(sixteen(cur[layout.F6..]), 6))
+    b.equal(cur[layout.OUT..layout.OUT + 16], rvm.full(sixteen(cur[layout.F7..]), 7))
+    b.close(s[layout.sel.P2])
+    // Transcript capacity continuity.
+    b.equal(next[12..16], cur[layout.OUT + 12..layout.OUT + 16])
+    b.close(s[layout.sel.T])
+    chain_rows(mut b, cur, next, shift, s, roots)
+    // Rounds of the lookup argument. The rows before a permutation of values are not rounds, but the constraint holds there as
+    // well: their coordinate is not claimed, and it makes up for the difference.
+    let m = [rvm.triple(next[..3]), rvm.triple(next[3..6]), rvm.triple(next[6..9]), rvm.triple(next[9..12])]
+    let rho = rvm.triple(cur[layout.RHO..])
+    b.push(rvm.triple(cur[layout.COIN..]).sub(rvm.triple(cur[layout.OUT..])))
+    b.push(rvm.triple(shift).sub(round(rvm.triple(cur[layout.CLAIM..]), m, rho, rvm.triple(shift[3..]))))
+    b.close(s[layout.sel.GR])
+    // Zerocheck: the part of a round that is not linear in the table.
+    b.push(rvm.triple(cur[layout.PRODUCT..]).sub(rho.mul(m[0].add(m[1]).add(m[2]).add(m[3]))))
+    b.close(s[layout.sel.ZR])
+    // Layers of the lookup argument.
+    let nodes = [field.Ef.ZERO; 8]
+    for k in 0..8u64 { nodes[k] = rvm.triple(cur[layout.NODES + 3 * k..]) }
+    let at = layout.NEXT_COINS
+    let (u, lambda) = ([rvm.triple(cur[at..]), rvm.triple(cur[at + 3..])], rvm.triple(cur[at + 6..]))
+    let (n, d) = rvm.gkr.combine(nodes)
+    b.push(n.add(rvm.triple(cur[layout.LAMBDA..]).mul(d)).sub(rvm.triple(cur[layout.CLAIM_IN..])))
+    // `d` is the product of the four claimed child denominators. Requiring an inverse only adds a check, so it costs no
+    // soundness. It is stricter than the native GKR verifier, which needs `d != 0` at the top only, so it is a completeness
+    // condition: below the top the children are values of multilinear extensions at random coordinates. Honest denominators are
+    // nonzero on the hypercube (barring a LogUp pole), so each extension is a nonzero polynomial, and by Schwartz-Zippel an
+    // honest proof fails here with probability at most its number of variables over `|F|`.
+    b.push(d.mul(rvm.triple(cur[layout.INVERSE..])).sub(one))
+    b.push(rvm.triple(cur[layout.CLAIM_OUT..]).sub(rvm.gkr.descend(nodes, u, lambda)))
+    b.close(s[layout.sel.LR])
+    b.total
+}
+
+/// The chains that authenticate the leaves.
+fn chain_rows(
+    mut b: Batch, cur: [field.Ef], next: [field.Ef], shift: [field.Ef], s: [field.Ef], roots: [[field.Fp; 4]; 2],
+) {
+    // Flags and routing, on every chain row.
+    let one = field.Ef.ONE
+    let (fa, fb, b0, b1) = (cur[layout.FA], cur[layout.FB], cur[layout.B0], cur[layout.B1])
+    let fe = one.sub(fa).sub(fb)
+    for f in [fa, fb, b0, b1] { b.push(f.mul(f).sub(f)) }
+    b.push(fa.mul(fb))
+    b.push(one.sub(fa).mul(cur[layout.A]))
+    b.push(fe.mul(cur[layout.B]))
+    b.push(fe.mul(cur[layout.REM]))
+    for l in 12..16u64 { b.push(fa.mul(next[l].sub(cur[layout.OUT + l]))) }
+    let (n0, n1, digest) = (one.sub(b0), one.sub(b1), [field.Ef.ZERO; 4])
+    let pick = [n0.mul(n1), b0.mul(n1), n0.mul(b1), b0.mul(b1)]
+    for l in 0..4u64 {
+        digest[l] = cur[layout.OUT + l].add(cur[layout.CARRY + l])
+        let child = field.Ef.ZERO
+        for k in 0..4u64 { child = child.add(pick[k].mul(next[4 * k + l])) }
+        if l == 3 { child = child.sub(pick[3].scale(layout.NODE)) }
+        b.push(fb.mul(digest[l].sub(child)))
+    }
+    b.close(s[layout.sel.C0].add(s[layout.sel.C1]))
+    for r in 0..2u64 {
+        for l in 0..4u64 { b.push(fe.mul(digest[l].sub_base(roots[r][l]))) }
+        b.close(s[layout.sel.C0 + r])
+    }
+    // Transitions to the next chain row, with the corrections for round one.
+    let (sc, sn, rem) = (s[layout.sel.C], s[layout.sel.N1], cur[layout.REM])
+    let absorb = shift[1].sub(cur[layout.A]).add(fa).sub(fe.mul(field.Ef.from_u64(layout.LEAF_BLOCKS[0] - 1)))
+    let fewer = field.Ef.from_u64(layout.LEAF_BLOCKS[0] - layout.LEAF_BLOCKS[1])
+    b.push(sc.mul(absorb).add(sn.mul(fe).mul(fewer)))
+    b.push(sc.mul(shift[2].sub(cur[layout.B]).add(fb).sub(fe.mul(field.Ef.from_u64(layout.LEVELS[0])))))
+    b.push(sc.mul(fb).mul(rem.sub(shift[0].double().double()).sub(b0).sub(b1.double())))
+    b.push(sc.mul(fa).mul(shift[0].sub(rem)))
+    for l in 0..4u64 { b.push(sc.mul(fe).mul(next[12 + l].sub_base(layout.LEAF_CAP[l]))) }
+    b.close(one)
+}

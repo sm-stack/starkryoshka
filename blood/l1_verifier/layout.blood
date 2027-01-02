@@ -1,0 +1,189 @@
+/// Three rows per permutation. The last nine blocks use their middle rows to check the four-way additions of the machine's
+/// lookup argument.
+namespace l1_verifier.layout
+
+/// Base columns.
+pub const COLS: u64 = 64
+/// Row variables.
+pub const ROW_LOG: u64 = 11
+/// Rows.
+pub const ROWS: u64 = 1u64 << ROW_LOG
+/// Variables of the committed table.
+pub const LOG: u64 = 17
+/// Slots of the committed table.
+pub const SIZE: u64 = 1u64 << LOG
+
+/// Slot of a cell.
+@inline(always)
+pub fn slot(row: u64, col: u64) -> u64 { row + ROWS * col }
+
+/// Permutation state input, first row of a permutation.
+pub const S_IN: u64 = 0
+/// State after the first full round, first row.
+pub const F1: u64 = 16
+/// Second full round.
+pub const F2: u64 = 32
+/// Third full round.
+pub const F3: u64 = 48
+/// State after four full rounds, second row.
+pub const F4: u64 = 0
+/// Outputs of the twenty-two partial S-boxes, second row.
+pub const PARTIAL: u64 = 16
+/// Fifth full round, second row.
+pub const F5: u64 = 38
+/// Copy of input lanes zero to three, second and third rows.
+pub const CARRY: u64 = 54
+/// Sixth full round, third row.
+pub const F6: u64 = 0
+/// Seventh full round.
+pub const F7: u64 = 16
+/// Output state, third row.
+pub const OUT: u64 = 32
+/// Remaining index bits of a chain.
+pub const REM: u64 = 48
+/// Remaining absorptions.
+pub const A: u64 = 49
+/// Remaining routing steps.
+pub const B: u64 = 50
+/// Accumulated coset point.
+pub const ACC: u64 = 51
+/// Generator power of the current level.
+pub const POW: u64 = 52
+/// Absorb flag.
+pub const FA: u64 = 53
+/// Route flag.
+pub const FB: u64 = 58
+/// Low routing bit.
+pub const B0: u64 = 59
+/// High routing bit.
+pub const B1: u64 = 60
+
+/// Columns opened on the next row.
+pub const NEXT: [u64; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 54, 55, 56, 57]
+/// Leaf sponge capacity.
+pub const LEAF_CAP: [field.Fp; 4] = merkle.quaternary.LEAF.lanes
+/// Internal node offset on lane fifteen.
+pub const NODE: field.Fp = merkle.quaternary.NODE
+
+/// Columns that the machine and the chains use at offset three.
+pub const SHIFT: [u64; 6] = [REM, A, B, ACC, POW, FA]
+/// Openings: the columns, then [[NEXT]] and [[SHIFT]].
+pub const OPENINGS: u64 = 90
+/// Transcript third row: claim of the lookup argument after this permutation, three lanes. The same columns are [[REM]],
+/// [[A]] and [[B]] of a chain.
+pub const CLAIM: u64 = REM
+/// Transcript third row: the first coin of this permutation.
+pub const COIN: u64 = ACC
+/// Transcript third row: coordinate of the round that the next permutation absorbs.
+pub const RHO: u64 = FB
+/// Transcript third row: [[RHO]] times the sum of the four elements that the next permutation absorbs, during the zerocheck.
+pub const PRODUCT: u64 = RHO + 3
+/// Layer row: four numerators and four denominators.
+pub const NODES: u64 = 0
+/// Layer row: the two coordinates of the child and the next weight.
+pub const NEXT_COINS: u64 = 24
+/// Layer row: claim after the rounds of the layer.
+pub const CLAIM_IN: u64 = 33
+/// Layer row: weight of the denominators in that claim.
+pub const LAMBDA: u64 = 36
+/// Layer row: claim on the children.
+pub const CLAIM_OUT: u64 = 39
+/// Layer row: inverse of the product of the denominators.
+pub const INVERSE: u64 = 42
+
+/// Leaf blocks per BEEP round.
+pub const LEAF_BLOCKS: [u64; 2] = [11, 8]
+/// Levels, with the padded top node of round one.
+pub const LEVELS: [u64; 2] = [11, 11]
+/// First block holding closing coefficients.
+pub const CLOSING: u64 = 143
+/// All transcript permutations.
+pub const NT: u64 = CLOSING + 32
+/// Layers of the lookup argument below the top nodes.
+pub const LAYERS: u64 = 8
+/// Permutation that absorbs the first values of the lookup argument, after the statement and the commitment.
+const GKR: u64 = 6
+
+/// First of the two permutations that absorb the values of a layer.
+pub fn nodes(layer: u64) -> u64 { round(layer, 2 * layer) }
+
+/// Permutation that absorbs round `j` of a layer. Layer `i` has `2 i` rounds and two permutations of values.
+pub fn round(layer: u64, j: u64) -> u64 { GKR + layer * (layer + 1) + j }
+
+/// First permutation of the zerocheck, two for each round.
+pub const ZEROCHECK: u64 = nodes(LAYERS) + 2
+
+/// Middle row of the block that checks a lookup layer.
+pub fn layer_row(layer: u64) -> u64 { 3 * (NP + layer) + 1 }
+
+/// Permutations of one chain of a BEEP round.
+pub fn chain_len(round: u64) -> u64 { LEAF_BLOCKS[round] + LEVELS[round] }
+
+/// First permutation of chain `j` of a BEEP round: round zero opens the `main` table.
+pub fn chain(round: u64, j: u64) -> u64 {
+    let base = if round == 0 { NT } else { NT + beep.recursive.Q[0] * chain_len(0) }
+    base + j * chain_len(round)
+}
+
+/// All permutations.
+pub const NP: u64 = chain(1, beep.recursive.Q[1])
+
+/// End of the last block that is in use, just before row 2046.
+pub const USED: u64 = 3 * (NP + LAYERS + 1)
+
+/// Every third row from `start`, `count` of them.
+@derive(Copy, Eq, Show)
+pub struct Rows { pub start: u64, pub count: u64 }
+
+/// Whether a row belongs to a selector.
+pub fn Rows.contains(s: Rows, row: u64) -> bool {
+    row >= s.start && row < s.start + 3 * s.count && (row - s.start) % 3 == 0
+}
+
+/// The rows of each selector.
+pub const SELECTORS: [Rows; 11] = selectors()
+
+fn selectors() -> [Rows; 11] {
+    let c1 = chain(1, 0)
+    [
+        Rows { start: 0, count: NP },
+        Rows { start: 1, count: NP },
+        Rows { start: 2, count: NP },
+        Rows { start: 2, count: NT - 1 },
+        Rows { start: 3 * NT + 2, count: NP - NT - 1 },
+        Rows { start: 3 * NT + 2, count: c1 - NT },
+        Rows { start: 3 * c1 + 2, count: NP - c1 },
+        Rows { start: 3 * (c1 - 1) + 2, count: NP - c1 },
+        Rows { start: 3 * (round(1, 0) - 1) + 2, count: nodes(LAYERS) - round(1, 0) + 1 },
+        Rows { start: 3 * (ZEROCHECK - 1) + 2, count: 2 * l1_verifier.ZC },
+        Rows { start: layer_row(0), count: LAYERS + 1 },
+    ]
+}
+
+/// Public selectors.
+namespace l1_verifier.layout.sel
+
+/// First permutation rows.
+pub const P0: u64 = 0
+/// Second permutation rows.
+pub const P1: u64 = 1
+/// Third permutation rows.
+pub const P2: u64 = 2
+/// Transcript third rows except the last.
+pub const T: u64 = 3
+/// Chain third rows except the last.
+pub const C: u64 = 4
+/// Third rows of the chains of round zero.
+pub const C0: u64 = 5
+/// Third rows of the chains of round one.
+pub const C1: u64 = 6
+/// Chain third rows whose next chain belongs to round one.
+pub const N1: u64 = 7
+/// Third rows from the top values to the last round of the lookup argument.
+pub const GR: u64 = 8
+/// Third rows before each block of the zerocheck.
+pub const ZR: u64 = 9
+/// Layer rows.
+pub const LR: u64 = 10
+/// Count. Array lengths are literals, so `[V; 11]` stands for it.
+pub const COUNT: u64 = 11

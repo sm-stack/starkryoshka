@@ -1,0 +1,147 @@
+/// Poseidon2-authenticated core BEEP openings and the n17 proofs of the L1 verifier.
+///
+/// The core is the fixed machine of `rvm.fixed`, which checks a normalized n20 proof, with its one table committed by
+/// `beep.recursive`. [[prove]] puts everything about it that a contract should not check into one more table of 2,048 rows,
+/// and [[verify]] is what the contract runs.
+///
+/// ```text
+/// root 32 | reduction 5008 | combined answers 96 | (11 * 8 + 90) * 24 zerocheck | BEEP opening
+/// ```
+namespace l1_verifier
+
+/// Exclusive cap on the length of a proof.
+pub const MAX_BYTES: u64 = 40000
+/// Keccak BEEP parameters of the n17 outer proof.
+pub const PRODUCTION: beep.Params = beep.Params { domain_log: [22, 21], queries: [14, 10], work: [22, 21] }
+/// Row variables of the core machine.
+pub const ZC: u64 = 13
+/// Degree of either zerocheck.
+pub const DEGREE: u64 = 8
+/// Row variables of the L1 verifier.
+pub const ROUNDS: u64 = 11
+
+/// Failure of either proof.
+@derive(Copy, Eq)
+pub enum Error {
+    /// Invalid or noncanonical bytes.
+    Encoding
+    /// The proof of the inner machine failed.
+    Inner
+    /// Invalid constraint, projection or opening.
+    Relation
+    /// Failed transcript draw.
+    Transcript
+    /// BEEP verification failed.
+    Beep(beep.Error)
+}
+
+/// Shows the names of the variants, like the Rust crate, whose command line prints them.
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        s.push("L1 verifier ")
+        match e {
+            .Encoding => s.push("Encoding")
+            .Inner => s.push("Inner")
+            .Relation => s.push("Relation")
+            .Transcript => s.push("Transcript")
+            .Beep(.Encoding) => s.push("Beep(Encoding)")
+            .Beep(.Rejected) => s.push("Beep(Rejected)")
+            .Beep(.Params) => s.push("Beep(Params)")
+            .Beep(.Transcript(t)) => s.push("Beep(Transcript(${transcript_name(t)}))")
+            .Beep(.Merkle(m)) => s.push("Beep(Merkle(${merkle_name(m)}))")
+        }
+    }
+}
+
+fn transcript_name(e: transcript.TranscriptError) -> str {
+    match e {
+        .InvalidMode => "InvalidMode"
+        .FrameOverflow => "FrameOverflow"
+        .InvalidDomainSize => "InvalidDomainSize"
+        .CounterOverflow => "CounterOverflow"
+        .InvalidDifficulty => "InvalidDifficulty"
+        .InvalidNonce => "InvalidNonce"
+        .NonceExhausted => "NonceExhausted"
+    }
+}
+
+fn merkle_name(e: merkle.MerkleError) -> str {
+    match e {
+        .InvalidTreeSize => "InvalidTreeSize"
+        .InvalidFrontier => "InvalidFrontier"
+        .EmptyOpening => "EmptyOpening"
+        .PayloadCount => "PayloadCount"
+        .InvalidOrder => "InvalidOrder"
+        .IndexOutOfBounds => "IndexOutOfBounds"
+        .FrameOverflow => "FrameOverflow"
+        .InsufficientScratch => "InsufficientScratch"
+        .MissingSibling => "MissingSibling"
+        .TrailingSibling => "TrailingSibling"
+        .DigestMismatch => "DigestMismatch"
+        .ScratchIo => "ScratchIo"
+    }
+}
+
+/// The 65 bytes of a statement: the zkVM, its program key and the hash of its public values.
+pub fn encode_statement(public: statement.PublicInputs) -> [u8; 65] {
+    let out: [u8; 65] = [public.zkvm_id.to_u8(); 65]
+    for i in 0..32u64 {
+        out[1 + i] = public.program_vkey[i]
+        out[33 + i] = public.public_values_hash[i]
+    }
+    out
+}
+
+/// The public part of the core proof.
+fn reduce(public: statement.PublicInputs, raw: [u8]) -> beep.recursive.Reduction fails { Error } {
+    beep.recursive.reduce(encode_statement(public), raw, { m, coins => rvm.functional(m[9..22], m[106], coins) }) catch { e => fail .Beep(e) }
+}
+
+/// What the claims need besides the reduction.
+struct Replay {
+    /// The first message of the machine's transcript.
+    statement: [field.Ef; 17]
+    /// Weight of the lookup terms in the zerocheck.
+    leaf: field.Ef
+    /// The machine's relation at the claimed openings.
+    air: field.Ef
+}
+
+fn Replay.new(public: statement.PublicInputs, p: beep.recursive.Reduction) -> Replay {
+    let words = rvm.public_words(public)
+    Replay {
+        statement: rvm.fixed.message(words), leaf: rvm.native.leaf_weight(p.machine[8]), air: rvm.fixed.terminal(words, p.machine),
+    }
+}
+
+/// A cursor over field elements and digests. Rejects what is not canonical.
+struct Reader { bytes: [u8], at: u64 }
+
+fn Reader.new(bytes: [u8]) -> Reader from { bytes } { Reader { bytes, at: 0 } }
+
+fn Reader.base(mut r: Reader) -> field.Fp fails { Error } {
+    if r.bytes.len() - r.at < 8 { fail .Encoding }
+    let x = std.bytes.load_u64_be(r.bytes, r.at)
+    if x >= field.MODULUS { fail .Encoding }
+    r.at += 8
+    field.Fp.from_u64(x)
+}
+
+fn Reader.ext(mut r: Reader) -> field.Ef fails { Error } {
+    let (a, b, c) = (r.base()?, r.base()?, r.base()?)
+    field.Ef.new(a, b, c)
+}
+
+fn Reader.exts(mut r: Reader, n: u64) -> Vec<field.Ef> fails { Error } {
+    let out = Vec.with_capacity<field.Ef>(n)
+    for _ in 0..n { out.push(r.ext()?) }
+    out
+}
+
+fn Reader.digest(mut r: Reader) -> transcript.poseidon2.Digest fails { Error } {
+    let (a, b) = (r.base()?, r.base()?)
+    let (c, d) = (r.base()?, r.base()?)
+    transcript.poseidon2.Digest { lanes: [a, b, c, d] }
+}
+
+fn Reader.done(r: Reader) -> bool { r.at == r.bytes.len() }

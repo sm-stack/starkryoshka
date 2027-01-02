@@ -1,0 +1,200 @@
+/// The L1 verifier and the chains of SP1 and ZisK. `rust/src/verifier_bench.rs` runs the same work under the same names. Times
+/// are milliseconds.
+///
+/// Every layer starts from a proof that is checked in, so that a run of one benchmark has the memory of that one alone.
+namespace interop.verifier_bench
+
+priv const L1: [str; 4] = ["check", "prove", "verify", "bytes"]
+priv const FIRST: [str; 3] = ["prove", "verify", "bytes"]
+priv const MACHINE: [str; 4] = ["witness", "prove", "verify", "bytes"]
+
+pub fn run() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder } fails {
+    rvm.RvmError, l1_verifier.Error, std.sys.IoError, std.Malformed,
+} {
+    provide { transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu } {
+        if interop.rvm_bench.selected("l1", L1) { l1()? }
+        sp1()?
+        zisk()?
+    }
+}
+
+/// The best of `runs` calls that succeed.
+priv fn timed(prefix: str, part: str, runs: u64, work: () -> Option<u64>) needs { std.sys.Stdio, std.sys.Env } fails {
+    std.sys.IoError, rvm.RvmError,
+} {
+    if !interop.rvm_bench.selected(prefix, [part.clone()]) { return }
+    let w = interop.rvm_bench.Watch.new()
+    for _ in 0..runs {
+        w.go()
+        let x = work()
+        w.stop()
+        let _ = (x ?? fail .Relation).black_box()
+    }
+    w.report(prefix, part)?
+}
+
+priv fn bytes(prefix: str, proof: [u8]) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if interop.rvm_bench.selected(prefix, ["bytes"]) { std.sys.Stdio.write_out("${prefix}_bytes ${proof.len()}\n")? }
+}
+
+/// The n17 proof over the fixed core of an aggregate: check that core and fill the table, prove it, and verify the result.
+priv fn l1() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, rvm.Accelerator,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    let core = interop.bridge_bench.fixture("aggregate.n19")?
+    let public = interop.rvm.read_statement(interop.bridge_bench.fixture("aggregate.statement")?) ?? fail rvm.RvmError.Statement
+    timed("l1", "check", 50) { if (try l1_verifier.CheckedCore.new(public, core)).is_ok() { Option.Some(1) } else { Option.None } }?
+    let (w, proof) = (interop.rvm_bench.Watch.new(), interop.bridge_bench.fixture("vmless/aggregate.bin")?)
+    if interop.rvm_bench.selected("l1", ["prove"]) {
+        let (checked, points) = (l1_verifier.CheckedCore.new(public, core)?, std.sync.Shared.new(beep.Points.new()))
+        defer points.release()
+        // Rust keeps the points of the domains after its first proof, too.
+        provide { beep.Domains.Cached(points), beep.Encoder.Cpu } {
+            for _ in 0..2u64 {
+                w.go()
+                let made = checked.prove()?
+                w.stop()
+                if made != proof { fail rvm.RvmError.Relation }
+            }
+        }
+        w.report("l1", "prove")?
+    }
+    timed("l1", "verify", 500) { if (try l1_verifier.verify(public, proof)).is_ok() { Option.Some(1) } else { Option.None } }?
+    bytes("l1", proof)?
+}
+
+/// The registered key of a chain and its statement.
+priv fn registered(
+    name: str,
+) -> (statement.PublicInputs, rvm.late.Key) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    for line in std.text.lines(std.sys.Fs.read_text("interop/fixtures/verifier_keys.txt")?) {
+        let parts = std.text.split(line, " ")
+        if parts[0] != name { continue }
+        let public = interop.rvm.read_statement(std.text.from_hex(parts[1])?) ?? fail rvm.RvmError.Statement
+        return (public, interop.rvm.read_late_key(std.text.from_hex(parts[2])?) ?? fail rvm.RvmError.Statement)
+    }
+    fail rvm.RvmError.Statement
+}
+
+/// The first proof, its bridge and the shrink machine above it, each from the files of the crate.
+priv struct Files { dir: str, first: str, bridge: str }
+
+priv fn sp1() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError, std.Malformed } {
+    let files = Files { dir: "adapters/sp1-verifier/fixtures", first: "sp1.n26", bridge: "sp1.n22" }
+    let (air, guest) = (sp1_verifier.Shrink {}, sp1_verifier.PROGRAM)
+    let (compressed, words) = (interop.verifiers.file("adapters/sp1-verifier/src/verifier.z")?, interop.verifiers.file("${files.dir}/shrink.words")?)
+    // The Rust crate decompresses the program in every call.
+    timed("sp1", "native", 5) {
+        let code = (try sp1_verifier.Bytecode.load(compressed)).ok()?
+        let hash = (try sp1_verifier.verify(code, guest, words)).ok()?
+        Option.Some(hash[0].to_u64())
+    }?
+    timed("sp1", "tables", 2) {
+        let code = (try sp1_verifier.Bytecode.load(compressed)).ok()?
+        let made = (try sp1_verifier.Execution.prepare_proof(code, guest, words)).ok()?
+        Option.Some(made.1.base.main[0].to_u64())
+    }?
+    if interop.rvm_bench.selected("sp1", ["register"]) {
+        let w = interop.rvm_bench.Watch.new()
+        for _ in 0..2u64 {
+            w.go()
+            let code = sp1_verifier.Bytecode.load(compressed)?
+            let (_, handle) = sp1_verifier.registration_with_fixed(code, guest)?
+            w.stop()
+            handle.release()
+        }
+        w.report("sp1", "register")?
+    }
+    if interop.rvm_bench.selected("sp1_first", ["prove"]) { sp1_first(files, compressed, words)? }
+    layers("sp1", air, files)?
+}
+
+priv fn sp1_first(files: Files, compressed: [u8], words: [u8]) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError, std.Malformed } {
+    let (public, pinned) = registered("sp1")?
+    let code = sp1_verifier.Bytecode.load(compressed)?
+    let (e, prepared, key, handle) = sp1_verifier.Execution.prepare_registered(code, sp1_verifier.PROGRAM, words)?
+    defer handle.release()
+    if key != pinned { fail rvm.RvmError.Statement }
+    let w = interop.rvm_bench.Watch.new()
+    provide { sp1_verifier.Prover(e) } {
+        w.go()
+        let proof = rvm.late.prove_prepared(sp1_verifier.Shrink {}, key, public, .Some(handle), move prepared)?
+        w.stop()
+        if proof != interop.verifiers.file("${files.dir}/${files.first}")? { fail rvm.RvmError.Relation }
+    }
+    w.report("sp1_first", "prove")?
+}
+
+priv fn zisk() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError, std.Malformed } {
+    let files = Files { dir: "adapters/zisk-verifier/fixtures", first: "zisk.n22", bridge: "zisk.bridge.n22" }
+    let (air, rom, leaf) = (zisk_verifier.Vadcop {}, interop.verifiers.ROM, interop.verifiers.file("${files.dir}/poseidon2_leaf.bin")?)
+    timed("zisk", "native", 50) { Option.Some((try zisk_verifier.verify(rom, leaf)).ok()?[0].to_u64()) }?
+    timed("zisk", "tables", 20) { Option.Some((try zisk_verifier.Execution.new(rom, leaf)).ok()?.hash()[0].to_u64()) }?
+    if interop.rvm_bench.selected("zisk", ["register"]) {
+        let (w, e) = (interop.rvm_bench.Watch.new(), zisk_verifier.Execution.new(rom, leaf)?)
+        for _ in 0..3u64 {
+            w.go()
+            let (_, handle) = e.checked_registration_with_fixed()?
+            w.stop()
+            handle.release()
+        }
+        w.report("zisk", "register")?
+    }
+    if interop.rvm_bench.selected("zisk_first", ["prove"]) {
+        let ((public, pinned), e, w) = (registered("zisk")?, zisk_verifier.Execution.new(rom, leaf)?, interop.rvm_bench.Watch.new())
+        let (key, handle) = e.checked_registration_with_fixed()?
+        defer handle.release()
+        if key != pinned { fail rvm.RvmError.Statement }
+        provide { zisk_verifier.Prover(e) } {
+            for _ in 0..2u64 {
+                w.go()
+                let proof = rvm.late.prove_with_fixed(air, key, public, handle)?
+                w.stop()
+                if proof != interop.verifiers.file("${files.dir}/${files.first}")? { fail rvm.RvmError.Relation }
+            }
+        }
+        w.report("zisk_first", "prove")?
+    }
+    layers("zisk", air, files)?
+}
+
+priv fn layers<A: rvm.late.Air + std.Copy>(name: str, air: A, files: Files) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError, std.Malformed } {
+    let (prefix, above, top) = ("${name}_first", "${name}_bridge", "${name}_shrink")
+    let (public, key) = registered(name)?
+    if interop.rvm_bench.selected(prefix, FIRST) {
+        let proof = interop.verifiers.file("${files.dir}/${files.first}")?
+        timed(prefix, "verify", 50) { if (try rvm.late.verify(air, key, public, proof)).is_ok() { Option.Some(1) } else { Option.None } }?
+        bytes(prefix, proof)?
+    }
+    if interop.rvm_bench.selected(above, MACHINE) {
+        let first = interop.verifiers.file("${files.dir}/${files.first}")?
+        timed(above, "witness", 3) {
+            let s = (try interop.bridge_bench.outer(rvm.Policy.BRIDGE_N22, air, key, public, first)).ok()?
+            Option.Some(s.trace.main[0].to_u64())
+        }?
+        if interop.rvm_bench.selected(above, FIRST) {
+            interop.rvm_bench.prover(above, 2, interop.bridge_bench.outer(rvm.Policy.BRIDGE_N22, air, key, public, first)?)?
+        }
+    }
+    if interop.rvm_bench.selected(top, MACHINE) {
+        let (bound, blank) = rvm.recursion.late.bridge(air, key, public, .None)?
+        let f = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move blank)?
+        let bridge = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: f.layout, program: f.program_digest() }
+        let inner = interop.machine.Wrapped { key: bridge, public: bound, bytes: interop.verifiers.file("${files.dir}/${files.bridge}")? }
+        timed(top, "witness", 3) {
+            Option.Some((try interop.machine.wrap(rvm.Policy.SHRINK_N20, inner)).ok()?.trace.main[0].to_u64())
+        }?
+        if interop.rvm_bench.selected(top, FIRST) { interop.rvm_bench.prover(top, 1, interop.machine.wrap(rvm.Policy.SHRINK_N20, inner)?)? }
+    }
+}

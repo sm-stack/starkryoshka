@@ -1,0 +1,13 @@
+Package {
+    name: "l1_verifier"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "statement" }
+        Dep { name: "transcript" }
+        Dep { name: "merkle" }
+        Dep { name: "beep" }
+        Dep { name: "rvm" }
+        Dep { name: "gkr_keccak" }
+        Dep { name: "sdk" }
+    ]
+}

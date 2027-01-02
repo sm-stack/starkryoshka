@@ -7,8 +7,12 @@ out=../target/blood-interop
 # Client proofs have fresh masks. This backend gives Rust the fixed bytes that Blood takes from a layer.
 RUSTFLAGS='--cfg getrandom_backend="custom"' \
     cargo build --release --offline -j 4 --manifest-path interop/rust/Cargo.toml --target-dir "$out"
+# The command line of the main workspace, whose lockfile stays as it is.
+RUSTFLAGS='--cfg getrandom_backend="custom"' \
+    cargo build --release --offline --locked -j 4 -p starkryoshka-cli --manifest-path ../Cargo.toml --target-dir "$out"
 # Without link-time optimization, calls between compilation shards are not inlined.
 blood build interop.main --lto thin -o "$out/interop"
+blood build cli.main --lto thin -o "$out/cli"
 rust=$out/release/blood-interop
 blood=$out/interop
 
@@ -56,6 +60,14 @@ for seed in 1 "$@"; do
     [ "$seed" != 1 ] || "$rust" digests < "$out/rust.txt" | cmp - interop/fixtures/bridges_proofs.txt
     cross "bridges, seed $seed"
 done
+# The chains of ZisK and SP1 start from the one proof of each that is checked in, so no seed changes them. That of SP1 needs
+# 3.5 GB of memory.
+for part in zisk sp1; do
+    same_in_turn core-proofs "$part" 1
+    "$rust" digests < "$out/rust.txt" | cmp - "interop/fixtures/${part}_proofs.txt"
+    cross "$part"
+done
+python3 -I interop/cli_check.py "$out/release/starkryoshka" "$out/cli" "$out/cli-files"
 for seed in "${@:-2027}"; do
     same prove "$seed"
     cross "seed $seed"
@@ -72,6 +84,9 @@ for seed in "${@:-2027}"; do
         same core-proofs "$part" "$seed"
         cross "$part, seed $seed"
     done
+    # A chain from a random start up to the proof that the contract verifies.
+    same_in_turn core-proofs l1 "$seed"
+    cross "l1, seed $seed"
 done
 # A value that the witness recorder tags must not be read outside it. Blood cannot catch a trap in a test.
 for kind in limb limbs bytes equal inverse; do

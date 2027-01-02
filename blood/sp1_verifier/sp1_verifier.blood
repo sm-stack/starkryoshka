@@ -1,0 +1,36 @@
+/// SP1 6.10.0 shrink verifier for the pinned recursion machine and proof shape. All protocol operations are compiled from
+/// the upstream recursive verifier.
+namespace sp1_verifier
+
+/// SP1 program digest in the recorded upstream shrink input.
+pub const PROGRAM: [u32; 8] = [
+    1_576_162_852, 1_519_705_343, 53_940_743, 115_650_763, 1_855_924_357, 1_027_613_949, 1_956_555_979, 905_169_881,
+]
+
+/// SHA-256 of the only bytecode that [[Bytecode.load]] accepts, in its compressed form.
+const BYTECODE: [u8; 32] = [
+    0x40, 0x5c, 0xcd, 0xa2, 0x64, 0x4d, 0x18, 0x6c, 0x32, 0x16, 0x8e, 0x53, 0xc5, 0xee, 0xa4, 0xbc, 0x78, 0xac, 0xd6, 0x36,
+    0x9c, 0x06, 0xd9, 0x45, 0x24, 0x5b, 0xa2, 0x35, 0xa9, 0x8e, 0xd3, 0xb9,
+]
+const MAX_BYTECODE: u64 = 32 << 20
+
+/// The instructions of the upstream verifier. Blood cannot embed a file, so the caller reads `verifier.z` of the Rust crate,
+/// and the pinned hash replaces the trust in the embedded copy.
+pub struct Bytecode { priv code: Vec<u8> }
+
+/// Rejects every file but the pinned one.
+pub fn Bytecode.load(compressed: [u8]) -> Bytecode fails { rvm.RvmError } {
+    if std.crypto.sha256(compressed) != BYTECODE { fail .Encoding }
+    let options = std.compress.deflate.Options { max_out: MAX_BYTECODE, ..std.compress.deflate.Options.default() }
+    Bytecode { code: std.compress.deflate.inflate_zlib(compressed, options) catch { _ => fail .Encoding } }
+}
+
+/// The decompressed instructions.
+pub fn Bytecode.bytes(b: Bytecode) -> [u8] from { b } { b.code[..] }
+
+/// Verify a shrink proof encoded in upstream witness order as canonical little-endian words. Gives its 32 committed public
+/// digest bytes. Rejects malformed encodings, invalid proofs and program mismatches.
+pub fn verify(bytecode: Bytecode, guest: [u32; 8], bytes: [u8]) -> [u8; 32] fails { rvm.RvmError } {
+    let Run { digest, .. } = run(bytecode.code, guest, .Some(bytes), Nothing {})?
+    digest
+}

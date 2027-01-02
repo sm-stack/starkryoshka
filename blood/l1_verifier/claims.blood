@@ -1,0 +1,202 @@
+/// Bind the machine's messages and the folded leaves to the exact rows that the relation hashes.
+///
+/// Every claim is a linear form on the table with a value. All of them are batched by powers of `delta`, and the copies of
+/// the lookup argument by the same powers times a coin of their own.
+namespace l1_verifier
+
+/// Fixed weights of up to four adjacent columns.
+@derive(Copy)
+struct Pattern { start: u64, len: u64, weights: [field.Ef; 4] }
+
+/// One column.
+fn Pattern.unit(col: u64) -> Pattern {
+    Pattern { start: col, len: 1, weights: [field.Ef.ONE, field.Ef.ZERO, field.Ef.ZERO, field.Ef.ZERO] }
+}
+
+/// Three columns in the basis of the extension field.
+fn Pattern.triple(col: u64) -> Pattern { Pattern { start: col, len: 3, weights: [field.Ef.ONE, rvm.U, rvm.U2, field.Ef.ZERO] } }
+
+/// `len` columns with the powers of `base`.
+fn Pattern.powers(start: u64, len: u64, base: field.Ef) -> Pattern requires len <= 4 {
+    let square = base.square()
+    Pattern { start, len, weights: [field.Ef.ONE, base, square, square.mul(base)] }
+}
+
+/// Where the claims go. A dense prover expands every leaf. The verifier can contract the two low bits of a leaf with four
+/// columns once for the entire query vector.
+trait Sink {
+    /// Add `coef` times the pattern at `row` to the linear form.
+    fn term(mut s: Self, row: u64, pattern: Pattern, coef: field.Ef)
+    /// Add to the value.
+    fn value(mut s: Self, v: field.Ef)
+    /// Add the leaves of a BEEP round, each folded at `coins`. The leaf of chain `j` has the weight `weight ratio^(5 + j)`.
+    fn leaf_sum(mut s: Self, round: u64, coins: [field.Ef], ratio: field.Ef, weight: field.Ef) {
+        let (weights, gamma) = (beep.eq_table(coins), weight.mul(ratio.pow(5)))
+        for j in 0..beep.recursive.Q[round] {
+            for i in 0..weights.len() {
+                let (block, pattern) = if round == 0 { (i / 12, Pattern.unit(i % 12)) } else { (i / 4, Pattern.triple(3 * (i % 4))) }
+                s.term(3 * (layout.chain(round, j) + block), pattern, gamma.mul(weights[i]))
+            }
+            gamma = gamma.mul(ratio)
+        }
+    }
+}
+
+/// A sink, the weight of the next claim and the number of powers of `d` used so far.
+struct Claims<S> { sink: S, w: field.Ef, d: field.Ef, used: u64 }
+
+fn Claims.term<S: Sink>(mut c: Claims<S>, row: u64, pattern: Pattern, coef: field.Ef) {
+    let weight = c.w.mul(coef)
+    c.sink.term(row, pattern, weight)
+}
+
+/// End a claim.
+fn Claims.close<S: Sink>(mut c: Claims<S>, value: field.Ef) {
+    let weighted = c.w.mul(value)
+    c.sink.value(weighted)
+    c.w = c.w.mul(c.d)
+    c.used += 1
+}
+
+/// An extension element in three columns.
+fn Claims.element<S: Sink>(mut c: Claims<S>, row: u64, col: u64, x: field.Ef) {
+    c.term(row, Pattern.triple(col), field.Ef.ONE)
+    c.close(x)
+}
+
+/// Pin boundaries, indices and padding with one power per base lane.
+fn Claims.lanes<S: Sink>(mut c: Claims<S>, row: u64, start: u64, values: [field.Fp]) {
+    let (len, value) = (values.len(), field.Ef.ZERO)
+    c.term(row, Pattern.powers(start, len, c.d), field.Ef.ONE)
+    for i in 0..len { value = value.mul(c.d).add_base(values[len - 1 - i]) }
+    let value = c.w.mul(value)
+    c.sink.value(value)
+    c.w = c.w.mul(c.d.pow(len))
+    c.used += len
+}
+
+/// Claim that two ranges of `len` lanes are equal. A range is a row and its first column.
+fn Claims.same<S: Sink>(mut c: Claims<S>, len: u64, a: (u64, u64), b: (u64, u64)) requires len % 3 == 0 {
+    for j in 0..len / 3 {
+        c.term(a.0, Pattern.triple(a.1 + 3 * j), field.Ef.ONE)
+        c.term(b.0, Pattern.triple(b.1 + 3 * j), field.Ef.MINUS_ONE)
+        c.close(field.Ef.ZERO)
+    }
+}
+
+/// Lane range of the first coin of round `j` of a layer.
+fn coin_of(layer: u64, j: u64) -> (u64, u64) { (3 * layout.round(layer, j) + 2, layout.OUT) }
+
+/// Lane range of draw `t` after the nodes of a layer.
+fn after(layer: u64, t: u64) -> (u64, u64) { (3 * (layout.nodes(layer) + 1) + 2, layout.OUT + 3 * t) }
+
+/// The copies of the lookup argument: every layer row against the transcript, and the coordinate of every round against the
+/// coin of the layer above that defines it.
+fn Claims.lookup<S: Sink>(mut c: Claims<S>) {
+    for layer in 0..layout.LAYERS + 1 {
+        let (row, first) = (layout.layer_row(layer), layout.nodes(layer))
+        for half in 0..2u64 { c.same(12, (row, layout.NODES + 12 * half), (3 * (first + half), 0)) }
+        c.same(9, (row, layout.NEXT_COINS), after(layer, 0))
+        if layer == 0 {
+            // The fixed lookup starts with a zero claim and denominator weight.
+            c.element(row, layout.CLAIM_IN, field.Ef.ZERO)
+            c.element(row, layout.LAMBDA, field.Ef.ZERO)
+        } else {
+            c.same(3, (row, layout.CLAIM_IN), (3 * first - 1, layout.CLAIM))
+            c.same(3, (row, layout.LAMBDA), after(layer - 1, 2))
+        }
+        if layer < layout.LAYERS { c.same(3, (row, layout.CLAIM_OUT), (after(layer, 0).0, layout.CLAIM)) }
+        for j in 0..2 * layer {
+            let from = if j < 2 { after(layer - 1, j) } else { coin_of(layer - 1, j - 2) }
+            c.same(3, (3 * layout.round(layer, j) - 1, layout.RHO), from)
+        }
+    }
+    // The zerocheck runs at the row coordinates of the last point.
+    for j in 0..ZC {
+        for half in 0..2u64 {
+            let row = 3 * (layout.ZEROCHECK + 2 * j + half) - 1
+            c.same(3, (row, layout.RHO), coin_of(layout.LAYERS, rvm.gkr.TERM_LOG - 2 + j))
+        }
+    }
+}
+
+/// Pin each query index and the last four zero lanes of every leaf of 128 words. Batch both rounds directly on the inputs of
+/// their sponges.
+fn Claims.leaves<S: Sink>(mut c: Claims<S>, p: beep.recursive.Reduction) {
+    for r in 0..2u64 {
+        for j in 0..beep.recursive.Q[r] {
+            c.lanes(3 * layout.chain(r, j) + 2, layout.REM, [field.Fp.from_u64(p.indices[r][j])])
+        }
+    }
+    let zero = field.Fp.ZERO
+    for j in 0..beep.recursive.Q[0] { c.lanes(3 * (layout.chain(0, j) + 10), 8, [zero, zero, zero, zero]) }
+    // A single linear claim per round. The same leaf weights are used for all draws, including repeated indices.
+    for r in 0..2u64 {
+        let coins = if r == 0 { p.coins[..7] } else { p.coins[7..12] }
+        let weight = c.w
+        c.sink.leaf_sum(r, coins, p.gamma[r], weight)
+        c.close(p.sums[r])
+    }
+}
+
+/// The messages that the reduction publishes, at the rows that absorb or squeeze them.
+fn Claims.machine<S: Sink>(mut c: Claims<S>, replay: Replay, p: beep.recursive.Reduction) {
+    let (start, seed) = ([field.Fp.ZERO; 72], rvm.words_of(p.seed.bytes))
+    for i in 0..17u64 { start[3 * i] = replay.statement[i].c[0] }
+    for i in 0..4u64 { start[60 + i] = seed.lanes[i] }
+    start[66] = field.Fp.from_u64(rvm.fixed.COMMIT_TAG)
+    for i in 0..24u64 {
+        c.element(3 * (i / 4), 3 * (i % 4), field.Ef.new(start[3 * i], start[3 * i + 1], start[3 * i + 2]))
+    }
+    let m = p.machine[..]
+    for i in 0..2u64 { c.element(17, layout.OUT + 3 * i, m[i]) }
+    for j in 0..3u64 { c.element(coin_of(layout.LAYERS, j).0, layout.OUT, m[4 + j]) }
+    for (i, j) in [(0u64, 2u64), (1, 3), (2, 7), (3, 8)] {
+        let (row, col) = after(layout.LAYERS, i)
+        c.element(row, col, m[j])
+    }
+    for j in 0..ZC { c.element(3 * (layout.ZEROCHECK + 2 * j + 1) + 2, layout.OUT, m[9 + j]) }
+    let opened = layout.ZEROCHECK + 2 * ZC
+    for i in 0..84u64 { c.element(3 * (opened + i / 4), 3 * (i % 4), m[22 + i]) }
+    c.element(3 * layout.CLOSING - 1, layout.OUT, m[106])
+}
+
+/// Send all claims to the sink, from the weight `w0` on. Gives the sink, and how many powers of `d` the claims and the copies
+/// use.
+fn emit<S: Sink>(
+    replay: Replay, p: beep.recursive.Reduction, w0: field.Ef, d: field.Ef, group: field.Ef, move sink: S,
+) -> (S, u64, u64) {
+    let (c, zero, m) = (Claims { sink: move sink, w: w0, d, used: 0 }, field.Fp.ZERO, p.machine[..])
+    c.machine(replay, p)
+    c.lanes(0, 12, [rvm.TRANSCRIPT_TAG, zero, zero, zero])
+    c.lanes(3 * layout.NT, 12, layout.LEAF_CAP)
+    c.lanes(
+        3 * layout.NT + 2, layout.A, [field.Fp.from_u64(layout.LEAF_BLOCKS[0] - 1), field.Fp.from_u64(layout.LEVELS[0])],
+    )
+    for col in [layout.FA, layout.FB] { c.lanes(3 * layout.NP - 1, col, [zero]) }
+    c.lanes(3 * layout.NT - 1, layout.OUT + 12, p.closing.lanes)
+    let last = beep.eq_table(p.coins[12..])
+    for i in 0..beep.recursive.LAST { c.term(3 * (layout.CLOSING + i / 4), Pattern.triple(3 * (i % 4)), last[i]) }
+    c.close(p.v)
+    // A fresh coin multiplies the entire group of copies. Both groups use the powers of the same delta from zero on.
+    let (w, used) = (c.w, c.used)
+    c.w = group
+    c.used = 0
+    c.lookup()
+    let copies = c.used
+    c.w = w
+    c.used = used
+    c.term(layout.layer_row(layout.LAYERS), Pattern.triple(layout.CLAIM_OUT), replay.leaf)
+    for i in 0..2 * ZC { c.term(3 * (layout.ZEROCHECK + i) - 1, Pattern.triple(layout.PRODUCT), field.Ef.MINUS_ONE) }
+    for j in 0..ZC {
+        let v = field.Ef.ONE
+        for i in 0..DEGREE {
+            v = v.mul(m[9 + j])
+            c.term(3 * (layout.ZEROCHECK + 2 * j + i / 4), Pattern.triple(3 * (i % 4)), v)
+        }
+    }
+    c.close(replay.air)
+    c.leaves(p)
+    let Claims { sink: out, used, .. } = move c
+    (out, used, copies)
+}

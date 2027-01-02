@@ -1,0 +1,189 @@
+/// Integer lifts of the KoalaBear equations. The physical tables interleave the 36 state columns to fit the two twenty-column
+/// next-row openings.
+namespace sp1_verifier
+
+const P: i64 = 2_130_706_433
+const H: i64 = P / 2
+const B: i64 = 65536
+const MAX_HI: i64 = 32512
+
+// Operations. Four rows of public output start at `PUBLIC`, and two groups of five partial rounds at `PART`.
+const CONST: u64 = 1
+const RANGE: u64 = 2
+const ADD: u64 = 3
+const SUB: u64 = 4
+const MUL: u64 = 5
+const QUARTIC: u64 = 6
+const SELECT: u64 = 7
+const PUBLIC: u64 = 8
+const MIX: u64 = 12
+const DIRECT: u64 = 13
+const SECOND: u64 = 14
+const END: u64 = 15
+const PART: u64 = 16
+const LAST: u64 = 26
+const PERM_ROWS: u64 = 27
+
+const M4: [[i64; 4]; 4] = [[2, 3, 1, 1], [1, 2, 3, 1], [1, 1, 2, 3], [3, 1, 1, 2]]
+
+/// Whether the row holds half of an external round.
+@inline(always)
+fn full(op: u64) -> bool { op >= MIX && op <= SECOND || op == LAST }
+
+/// Column of limb `i`. The rows of external rounds keep the last ones in another place.
+@inline(always)
+fn limb(i: u64, external: bool) -> u64 { if i < 43 { 84 + i } else if external { i - 27 } else { 3 * i - 69 } }
+
+/// Physical column of state lane `i`.
+@inline(always)
+fn raw(i: u64) -> u64 { if i < 20 { i } else { 44 + i } }
+
+@inline(always)
+fn physical(i: u64) -> u64 { if i < 36 { raw(i) } else if i < 80 { i - 16 } else { i } }
+
+/// The representative in `-H..=H`.
+@inline(always)
+fn center(x: i64) -> i64 { std.i64.rem_floor(x + H, P) - H }
+
+/// The low 16 bits, never negative.
+@inline(always)
+fn low(x: i64) -> i64 { x & (B - 1) }
+
+/// `x = low(x) + B high(x)`.
+@inline(always)
+fn high(x: i64) -> i64 { x >> 16 }
+
+@inline(always)
+fn lift(x: i64) -> field.Fp {
+    if x < 0 { field.Fp.from_u64((-x).to_u64()).neg() } else { field.Fp.from_u64(x.to_u64()) }
+}
+
+@inline(always)
+fn coefficient(initial: bool, out: u64, j: u64) -> i64 { CONSTANTS[148 + (if initial { 676u64 } else { 0u64 }) + 26 * j + out] }
+
+/// Each group of products contributes at most `4 H^2` before reduction. Repeated terms express the twist `X^4 = 3`. A group
+/// has `TERMS_OF` of its entries.
+const PRODUCTS: [[(u64, u64); 4]; 8] = [
+    [(1, 3), (1, 3), (1, 3), (0, 0)],
+    [(2, 2), (2, 2), (2, 2), (0, 0)],
+    [(0, 0), (3, 1), (3, 1), (3, 1)],
+    [(0, 1), (2, 3), (2, 3), (2, 3)],
+    [(1, 0), (3, 2), (3, 2), (3, 2)],
+    [(0, 2), (1, 1), (2, 0), (0, 0)],
+    [(3, 3), (3, 3), (3, 3), (0, 0)],
+    [(0, 3), (1, 2), (2, 1), (3, 0)],
+]
+const TERMS_OF: [u64; 8] = [3, 3, 4, 4, 4, 3, 3, 4]
+const LANES: [u64; 8] = [0, 0, 0, 1, 1, 2, 2, 3]
+
+/// A product over `X^4 = 3`.
+fn product(x: [i64; 4], y: [i64; 4]) -> [i64; 4] {
+    let out: [i64; 4] = [0; 4]
+    for i in 0..8u64 { out[LANES[i]] = center(group_sum(i, out[LANES[i]], x, y)) }
+    out
+}
+
+@inline(always)
+fn group_sum(group: u64, start: i64, x: [i64; 4], y: [i64; 4]) -> i64 {
+    let sum = start
+    for j in 0..TERMS_OF[group] { sum += x[PRODUCTS[group][j].0] * y[PRODUCTS[group][j].1] }
+    sum
+}
+
+/// Low and high word of `P^4 - 2`.
+const INVERSION: [u64; 2] = [0x7a06_0001_fbff_ffff, 0x0f81_7e01_7d05_fc01]
+
+/// The reciprocal. Zero gives zero.
+fn inverse(x: [i64; 4]) -> [i64; 4] {
+    let (square, out): ([i64; 4], [i64; 4]) = (x, [1, 0, 0, 0])
+    for word in INVERSION {
+        for i in 0..64u64 {
+            if (word >> i) & 1 == 1 { out = product(out, square) }
+            square = product(square, square)
+        }
+    }
+    out
+}
+
+/// One row of the trace before its columns are placed: the wires of up to 24 operands (zero for none, otherwise one more than
+/// the register), the constants of the instruction, and the values.
+struct Row { op: u64, ids: [u64; 24], aux: [i64; 12], v: [i64; 128] }
+
+fn Row.new(op: u64) -> Row { Row { op, ids: [0; 24], aux: [0; 12], v: [0; 128] } }
+
+/// Commit to a centered value by two limbs.
+@inline(always)
+fn Row.canonical(mut r: Row, i: u64, x: i64) {
+    let offset = x + H
+    r.v[36 + 3 * i] = low(offset)
+    r.v[37 + 3 * i] = high(offset)
+}
+
+/// Write a signed number in `n` limbs. Every caller's bound on `x` keeps it in range.
+@inline(always)
+fn Row.signed(mut r: Row, i: u64, n: u64, x: i64) {
+    let bound = 1i64 << (16 * n - 1).to_i64()
+    assert -bound <= x && x < bound
+    let (z, external) = (x + bound, full(r.op))
+    for j in i..i + n {
+        r.v[limb(j, external)] = low(z)
+        z = high(z)
+    }
+}
+
+/// Reduce `x` modulo `P` to value `k`, with the quotient in `n` limbs.
+@inline(always)
+fn Row.reduce(mut r: Row, k: u64, offset: u64, n: u64, x: i64) -> i64 {
+    let y = center(x)
+    r.canonical(k, y)
+    r.signed(offset, n, (x - y) / P)
+    y
+}
+
+fn Row.quartic(mut r: Row, slot: u64, x: [i64; 4], y: [i64; 4]) -> [i64; 4] {
+    let out: [i64; 4] = [0; 4]
+    for j in 0..8u64 {
+        let k = slot * 8 + j
+        out[LANES[j]] = r.reduce(k, 2 * k, 2, group_sum(j, out[LANES[j]], x, y))
+    }
+    out
+}
+
+fn Row.cube(mut r: Row, j: u64, offset: u64, x: i64) -> i64 {
+    let (square, external) = (center(x * x), full(r.op))
+    r.v[limb(offset, external)] = low(square + H)
+    r.v[limb(offset + 1, external)] = high(square + H)
+    r.signed(offset + 2, 2, (x * x - square) / P)
+    r.reduce(2 * j + 1, offset + 4, 2, square * x)
+}
+
+/// A product of a matrix row with the first 26 values, plus `rc`.
+fn Row.wide(mut r: Row, initial: bool, index: u64, k: u64, q: u64, rc: i64) -> i64 {
+    // Split coefficients so neither integer relation wraps Goldilocks.
+    let (lo, hi) = (rc, 0i64)
+    for j in 0..26u64 {
+        let (c, v) = (coefficient(initial, index, j), r.v[j])
+        lo += low(c) * v
+        hi += high(c) * v
+    }
+    // Divide the high part first so the unreduced 26-term dot product never has to fit in a signed 64-bit accumulator.
+    let residue = center(hi)
+    let small = lo + residue * B
+    let y = center(small)
+    let quotient = (small - y) / P + (hi - residue) / P * B
+    let first = low(quotient)
+    let carry = (lo - y - P * first) / B
+    r.canonical(k, y)
+    r.v[limb(q, false)] = first
+    r.signed(q + 1, 2, high(quotient))
+    r.signed(q + 3, 3, carry)
+    y
+}
+
+/// The external matrix.
+fn mix(s: [i64; 36]) -> [i64; 16] {
+    let (w, out): ([i64; 16], [i64; 16]) = ([0; 16], [0; 16])
+    for i in 0..16u64 { for j in 0..4u64 { w[i] += M4[i % 4][j] * s[4 * (i / 4) + j] } }
+    for i in 0..16u64 { out[i] = w[i] + w[i % 4] + w[4 + i % 4] + w[8 + i % 4] + w[12 + i % 4] }
+    out
+}

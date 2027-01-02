@@ -28,7 +28,7 @@ fn Watch.report(w: Watch, prefix: str, part: str) needs { std.sys.Stdio, std.sys
 }
 
 pub fn run() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder } fails {
-    rvm.RvmError, beep.Error, std.sys.IoError,
+    rvm.RvmError, beep.Error, l1_verifier.Error, std.sys.IoError,
 } {
     provide {
         transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu, interop.machine.Honest,
@@ -148,7 +148,7 @@ priv fn shrink_proof() -> interop.machine.Wrapped needs { std.sys.Fs } fails { s
 priv fn fixed_core() needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder,
     rvm.Accelerator,
-} fails { rvm.RvmError, beep.Error, std.sys.IoError } {
+} fails { rvm.RvmError, beep.Error, l1_verifier.Error, std.sys.IoError } {
     let (prefix, inner, w) = ("rvm_fixed", shrink_proof()?, Watch.new())
     for _ in 0..if selected(prefix, ["witness"]) { 3u64 } else { 0 } {
         w.go()
@@ -172,7 +172,7 @@ priv fn fixed_core() needs {
     for i in 0..if selected(prefix, ["prove"]) { 3u64 } else { 1 } {
         let words = table.clone()
         w.go()
-        proof = interop.rvm.prove_core(public, move words)?
+        proof = l1_verifier.prove_core(public, move words)?
         if i > 0 { w.stop() }
     }
     w.report(prefix, "prove")?

@@ -1,0 +1,313 @@
+/// Expand the fixed upstream program. Each operation appends its result registers, and all operands refer only to earlier
+/// registers.
+namespace sp1_verifier
+
+/// Receives the rows in order.
+trait Sink { fn row(mut s: Self, i: u64, r: Row) }
+
+/// Keeps nothing.
+@derive(Copy)
+struct Nothing {}
+impl Sink for Nothing { fn row(mut s: Nothing, i: u64, r: Row) {} }
+
+/// An execution: the sink, the committed digest and the number of rows.
+struct Run<S> { sink: S, digest: [u8; 32], rows: u64 }
+
+/// Operations that share rows between calls are below this.
+const PACKED: u64 = 8
+/// The register with the constant one. The program starts with zero and one.
+const ONE: u64 = 1
+
+struct Builder<S> {
+    values: Vec<i64>
+    /// A started row for each packed operation, and how many slots it has in use.
+    pending: Vec<Row>
+    used: [u64; 8]
+    sink: S
+    rows: u64
+    /// Only the wiring is wanted, and no check applies.
+    blank: bool
+}
+
+fn Builder.send<S: Sink>(mut b: Builder<S>, r: Row) {
+    b.sink.row(b.rows, r)
+    b.rows += 1
+}
+
+/// Put the operands into the next slot of their row, and give the slot.
+@inline(always)
+fn Builder.place<S: Sink>(mut b: Builder<S>, op: u64, ids: [u64]) -> u64 {
+    let j = b.used[op]
+    for k in 0..ids.len() {
+        let col = j * ids.len() + k
+        b.pending[op].ids[col] = ids[k] + 1
+        b.pending[op].v[col] = b.values[ids[k]]
+    }
+    j
+}
+
+/// End the use of a slot. A full row goes out.
+@inline(always)
+fn Builder.filled<S: Sink>(mut b: Builder<S>, op: u64, limit: u64) {
+    b.used[op] += 1
+    if b.used[op] == limit { b.flush(op) }
+}
+
+fn Builder.flush<S: Sink>(mut b: Builder<S>, op: u64) {
+    b.sink.row(b.rows, b.pending[op])
+    b.rows += 1
+    b.pending[op] = Row.new(op)
+    b.used[op] = 0
+}
+
+fn Builder.bind<S: Sink>(mut b: Builder<S>, id: u64, c: i64) fails { rvm.RvmError } {
+    if !b.blank && b.values[id] != c { fail .Relation }
+    let j = b.place(CONST, [id])
+    b.pending[CONST].aux[j] = c
+    b.filled(CONST, 12)
+}
+
+fn Builder.value<S: Sink>(mut b: Builder<S>, x: i64) -> u64 {
+    b.values.push(x)
+    b.values.len() - 1
+}
+
+fn Builder.input<S: Sink>(mut b: Builder<S>, x: i64) -> u64 {
+    let id = b.value(x)
+    let j = b.place(RANGE, [id])
+    b.pending[RANGE].canonical(j, x)
+    b.filled(RANGE, 16)
+    id
+}
+
+fn Builder.scalar<S: Sink>(mut b: Builder<S>, op: u64, l: u64, r: u64) {
+    let (x, y) = (b.values[l], b.values[r])
+    let raw = if op == ADD { x + y } else if op == SUB { x - y } else { x * y }
+    let out = b.value(center(raw))
+    let j = b.place(op, [l, r, out])
+    let _ = b.pending[op].reduce(j, 2 * j, 2, raw)
+    b.filled(op, 8)
+}
+
+fn Builder.read<S: Sink>(b: Builder<S>, w: [u64; 4]) -> [i64; 4] { [b.values[w[0]], b.values[w[1]], b.values[w[2]], b.values[w[3]]] }
+
+fn Builder.quartic_row<S: Sink>(mut b: Builder<S>, l: [u64; 4], r: [u64; 4], out: [u64; 4], x: [i64; 4], y: [i64; 4]) {
+    let j = b.place(QUARTIC, [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3], out[0], out[1], out[2], out[3]])
+    let _ = b.pending[QUARTIC].quartic(j, x, y)
+    b.filled(QUARTIC, 2)
+}
+
+fn Builder.quartic<S: Sink>(mut b: Builder<S>, l: [u64; 4], r: [u64; 4]) {
+    let (x, y) = (b.read(l), b.read(r))
+    let (z, out): ([i64; 4], [u64; 4]) = (product(x, y), [0; 4])
+    for i in 0..4u64 { out[i] = b.value(z[i]) }
+    b.quartic_row(l, r, out, x, y)
+}
+
+fn Builder.division<S: Sink>(mut b: Builder<S>, l: [u64; 4], r: [u64; 4], extension: bool) fails { rvm.RvmError } {
+    let y = b.read(r)
+    if y == [0i64; 4] && !b.blank { fail .Relation }
+    let (inv, tmp): ([i64; 4], [u64; 4]) = (inverse(y), [0; 4])
+    for i in 0..(if extension { 4u64 } else { 1u64 }) { tmp[i] = b.input(inv[i]) }
+    if extension {
+        b.quartic_row(r, tmp, [ONE, 0, 0, 0], y, inv)
+        b.quartic(l, tmp)
+    } else {
+        let j = b.place(MUL, [r[0], tmp[0], ONE])
+        let _ = b.pending[MUL].reduce(j, 2 * j, 2, y[0] * inv[0])
+        b.filled(MUL, 8)
+        b.scalar(MUL, l[0], tmp[0])
+    }
+}
+
+/// Pad and send the started rows.
+fn Builder.finish<S: Sink>(mut b: Builder<S>) {
+    for op in 0..PACKED {
+        let count = b.used[op]
+        if count == 0 { continue }
+        if op == RANGE { for j in count..16 { b.pending[op].canonical(j, 0) } }
+        if op == ADD || op == SUB || op == MUL { for j in count..8 { let _ = b.pending[op].reduce(j, 2 * j, 2, 0) } }
+        if op == QUARTIC { let _ = b.pending[op].quartic(1, [0; 4], [0; 4]) }
+        b.flush(op)
+    }
+}
+
+/// One permutation in [[PERM_ROWS]] rows. The first has the wires of the inputs and the last those of the results.
+fn Builder.poseidon<S: Sink>(mut b: Builder<S>, inputs: [u64; 16]) {
+    let s: [i64; 36] = [0; 36]
+    for i in 0..16u64 { s[i] = b.values[inputs[i]] }
+    for round in 0..8u64 {
+        if round == 4 { for group in 0..2u64 { for step in 0..5u64 { b.partial(mut s, group, step) } } }
+        for half in 0..2u64 {
+            let op = if half == 1 { if round == 7 { LAST } else { SECOND } } else if round == 4 { DIRECT } else { MIX }
+            let r = Row.new(op)
+            for i in 0..16u64 { r.v[i] = s[i] }
+            if round == 0 && half == 0 { for i in 0..16u64 { r.ids[i] = inputs[i] + 1 } }
+            if op == MIX {
+                let mixed = mix(s)
+                for i in 0..16u64 { s[i] = mixed[i] }
+            }
+            for j in 0..8u64 {
+                let i = 8 * half + j
+                r.aux[j] = CONSTANTS[16 * round + i]
+                let sum = s[i] + r.aux[j]
+                let x = r.reduce(2 * j, 7 * j, 1, sum)
+                s[i] = r.cube(j, 7 * j + 1, x)
+            }
+            b.send(r)
+        }
+    }
+    let (r, mixed) = (Row.new(END), mix(s))
+    for i in 0..16u64 { r.v[16 + i] = s[i] }
+    for i in 0..16u64 {
+        r.v[i] = r.reduce(i, i, 1, mixed[i])
+        r.ids[i] = b.value(r.v[i]) + 1
+    }
+    b.send(r)
+}
+
+/// Five rows do five partial rounds. Three compute the cubes, and two the next state.
+fn Builder.partial<S: Sink>(mut b: Builder<S>, mut s: [i64; 36], group: u64, step: u64) {
+    let r = Row.new(PART + group * 5 + step)
+    if step == 0 { for i in 16..36u64 { s[i] = 0 } }
+    for i in 0..36u64 { r.v[i] = s[i] }
+    if step < 3 {
+        for j in 0..(if step == 2 { 2u64 } else { 4u64 }) {
+            let at = step * 4 + j
+            let rc = CONSTANTS[128 + group * 10 + at]
+            r.aux[j] = rc
+            let x = r.wide(group == 0, at, 2 * j, 12 * j, rc)
+            let cube = r.cube(j, 12 * j + 6, x)
+            // The coefficient of this and every later cube is zero for the current input.
+            s[16 + at] = cube
+            r.v[16 + at] = cube
+        }
+    } else {
+        let offset = if step == 3 { 26u64 } else { 8u64 }
+        for j in 0..8u64 { s[offset + j] = r.wide(group == 0, 10 + (step - 3) * 8 + j, j, 6 * j, 0) }
+        if step == 4 { for i in 0..8u64 { s[i] = s[26 + i] } }
+    }
+    b.send(r)
+}
+
+/// Commit eight bytes of the digest. A word of four full bytes would not be canonical.
+fn Builder.public<S: Sink>(mut b: Builder<S>, ids: [u64; 8], index: u64) -> [u8; 8] fails { rvm.RvmError } {
+    let (bytes, r): ([u8; 8], Row) = ([0; 8], Row.new(PUBLIC + index))
+    for j in 0..8u64 {
+        let x = b.values[ids[j]]
+        if !b.blank {
+            if x < 0 || x > 255 { fail .Relation }
+            bytes[j] = x.to_u8()
+        }
+        let byte = bytes[j].to_i64()
+        r.ids[j] = ids[j] + 1
+        r.v[j] = byte
+        r.v[84 + j] = byte
+        r.v[92 + j] = 256 * byte
+    }
+    if bytes[0] & bytes[1] & bytes[2] & bytes[3] == 255 { fail .Encoding }
+    b.send(r)
+    bytes
+}
+
+/// Order two registers by a bit.
+fn Builder.swap<S: Sink>(mut b: Builder<S>, bit: u64, x: u64, y: u64) fails { rvm.RvmError } {
+    let select = b.values[bit]
+    if select != 0 && select != 1 && !b.blank { fail .Relation }
+    let (lo, hi) = if select == 1 { (b.values[y], b.values[x]) } else { (b.values[x], b.values[y]) }
+    let (lo, hi) = (b.value(lo), b.value(hi))
+    let _ = b.place(SELECT, [bit, x, y, lo, hi])
+    b.filled(SELECT, 4)
+}
+
+/// Words of the bytecode or of a proof.
+struct Words { at: u64 }
+
+@inline(always)
+fn Words.take(mut w: Words, code: [u8]) -> u64 {
+    w.at += 4
+    std.bytes.load_u32_le(code, w.at - 4).to_u64()
+}
+
+fn Words.four(mut w: Words, code: [u8]) -> [u64; 4] { [w.take(code), w.take(code), w.take(code), w.take(code)] }
+
+/// The next word of a proof in centered form. Without a proof it is zero.
+fn Words.input(mut w: Words, proof: Option<[u8]>) -> i64 fails { rvm.RvmError } {
+    let bytes = proof ?? return 0
+    if bytes.len() - w.at < 4 { fail .Encoding }
+    let x = w.take(bytes).to_i64()
+    if x >= P { fail .Encoding }
+    center(x)
+}
+
+/// Run the verifier. Without a proof it gives the same wiring and no digest.
+fn run<S: Sink>(code: [u8], guest: [u32; 8], proof: Option<[u8]>, move sink: S) -> Run<S> fails { rvm.RvmError } {
+    for x in guest { if x.to_i64() >= P { fail .Statement } }
+    let pending = Vec.with_capacity<Row>(PACKED)
+    for op in 0..PACKED { pending.push(Row.new(op)) }
+    let b = Builder {
+        values: Vec.with_capacity<i64>(2_000_000), pending: move pending, used: [0; 8], sink: move sink, rows: 0, blank: proof is .None,
+    }
+    let (digest, offset, ids): ([u8; 32], u64, [u64; 8]) = ([0; 32], 0, [0; 8])
+    let (input, c) = (Words { at: 0 }, Words { at: 0 })
+    while c.at < code.len() {
+        let op = code[c.at]
+        c.at += 1
+        match op {
+            0 => { let _ = b.input(input.input(proof)?) }
+            1 => {
+                let x = center(c.take(code).to_i64())
+                let id = b.value(x)
+                b.bind(id, x)?
+            }
+            2 | 3 | 4 => {
+                let (x, y) = (c.take(code), c.take(code))
+                b.scalar(op.to_u64() + 1, x, y)
+            }
+            5 => {
+                let (x, y) = (c.take(code), c.take(code))
+                b.division([x, 0, 0, 0], [y, 0, 0, 0], false)?
+            }
+            6 => {
+                let (x, y) = (c.four(code), c.four(code))
+                b.quartic(x, y)
+            }
+            7 => {
+                let (x, y) = (c.four(code), c.four(code))
+                b.division(x, y, true)?
+            }
+            8 => {
+                let (bit, x, y) = (c.take(code), c.take(code), c.take(code))
+                b.swap(bit, x, y)?
+            }
+            9 => {
+                // Upstream num2bits emits boolean, reconstruction and canonical high-bit checks immediately after the hint.
+                let (x, n) = (c.take(code), c.take(code))
+                let v = std.i64.rem_floor(b.values[x], P)
+                for i in 0..n { let _ = b.input((v >> i.to_i64()) & 1) }
+            }
+            10 => {
+                let inputs: [u64; 16] = [0; 16]
+                for i in 0..16u64 { inputs[i] = c.take(code) }
+                b.poseidon(inputs)
+            }
+            11 => b.bind(c.take(code), 0)?
+            12 => for i in 0..8u64 { b.bind(c.take(code), center(guest[i].to_i64()))? }
+            13 => {
+                let half = offset % 8
+                for i in 0..4u64 { ids[half + i] = c.take(code) }
+                offset += 4
+                if half == 4 {
+                    let bytes = b.public(ids, offset / 8 - 1)?
+                    for i in 0..8u64 { digest[offset - 8 + i] = bytes[i] }
+                }
+            }
+            _ => fail .Encoding
+        }
+    }
+    if proof is .Some(p) && p.len() != input.at || offset != 32 { fail .Encoding }
+    b.finish()
+    if b.rows > 1 << 20 { fail .Statement }
+    let Builder { sink: out, rows, .. } = move b
+    Run { sink: move out, digest, rows }
+}

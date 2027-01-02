@@ -68,7 +68,7 @@ fn four_chain() -> Chain needs { std.sys.Fs } fails { std.sys.IoError, std.Malfo
 }
 
 fn tally_of(records: str) -> interop.exchange.Tally needs { std.tasks.Tasks } fails { interop.exchange.Refusal } {
-    interop.exchange.verify(records, interop.leanvm.Guest.none(), interop.client.Circuits.none())?
+    interop.exchange.verify(records, interop.exchange.Programs.none())?
 }
 
 fn circuit_keys(text: str) -> str {
@@ -111,7 +111,7 @@ test "the fixed core of every pinned chain is reproduced" {
         ] {
             let (public, table) = rvm.fixed.materialize(c.program, c.public, interop.bridge_bench.fixture("$name.n20")?)?
             assert public == c.l1
-            assert interop.rvm.prove_core(public, move table)? == interop.bridge_bench.fixture("$name.n19")?
+            assert l1_verifier.prove_core(public, move table)? == interop.bridge_bench.fixture("$name.n19")?
         }
     }
 }

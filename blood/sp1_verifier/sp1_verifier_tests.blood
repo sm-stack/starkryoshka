@@ -1,0 +1,353 @@
+/// The pinned upstream proof, the integer arithmetic of the rows and the relation. Tests run in the directory of the workspace.
+namespace sp1_verifier
+
+fn load_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("../adapters/sp1-verifier/$name")? }
+
+fn load_bytecode() -> Bytecode needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } { Bytecode.load(load_file("src/verifier.z")?)? }
+
+const DIGEST: [u8; 32] = [
+    29, 118, 106, 43, 107, 230, 88, 165, 252, 65, 41, 199, 69, 251, 73, 133, 234, 18, 80, 239, 118, 81, 210, 226, 100, 77, 149,
+    191, 175, 156, 122, 46,
+]
+
+fn verdict(bytecode: Bytecode, guest: [u32; 8], proof: [u8]) -> Option<rvm.RvmError> {
+    match try verify(bytecode, guest, proof) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "the tables are those of the Rust crate" {
+    provide { std.sys.Host } {
+        let raw = load_file("src/constants.bin")?
+        assert raw.len() == 4 * CONSTANTS.len()
+        for i in 0..CONSTANTS.len() { assert CONSTANTS[i] == center(std.bytes.load_u32_le(raw, 4 * i).to_i64()) }
+        let file = load_file("src/verifier.z")?
+        // The hash of the output of miniz_oxide and of zlib.
+        assert std.enc.hex_32(std.crypto.sha256(Bytecode.load(file)?.code)) == "c87c23a91c3c8daa99becd9c20845d38ff9ea10c2083a75364351bfb643ce0a4"
+        for i in [0u64, 2, file.len() / 2, file.len() - 1] {
+            file[i] ^= 1
+            assert (try Bytecode.load(file)) is .Err(.Encoding)
+            file[i] ^= 1
+        }
+        assert (try Bytecode.load(file[..file.len() - 1])) is .Err(.Encoding)
+    }
+}
+
+@timeout(ms: 120000)
+test "the shrink proof verifies" {
+    provide { std.sys.Host } {
+        let (bytecode, proof) = (load_bytecode()?, load_file("fixtures/shrink.words")?)
+        assert verify(bytecode, PROGRAM, proof)? == DIGEST
+        let exec = Execution.new(bytecode, PROGRAM, proof)?
+        assert exec.hash() == DIGEST && exec.rows() == 933_524
+        // The binary form of the upstream proof is not the encoding.
+        assert verdict(bytecode, PROGRAM, load_file("fixtures/shrink.bin")?) is .Some(_)
+        let wrong = PROGRAM
+        wrong[0] ^= 1
+        assert verdict(bytecode, wrong, proof) == .Some(.Relation)
+        let wrong = PROGRAM
+        wrong[7] = 2_130_706_433
+        assert verdict(bytecode, wrong, proof) == .Some(.Statement)
+    }
+}
+
+@timeout(ms: 240000)
+test "canonical mutations in each shard region are rejected" {
+    provide { std.sys.Host } {
+        let (bytecode, proof) = (load_bytecode()?, load_file("fixtures/shrink.words")?)
+        // Word offsets are independently derived from SP1's typed Witnessable serialization: committed public values, main
+        // commitment, opened values, Basefold query, Basefold work and batch work.
+        for word in [32u64, 187, 9_076, 60_364, 229_712, 229_713] {
+            proof[4 * word] ^= 1
+            assert verdict(bytecode, PROGRAM, proof) == .Some(.Relation)
+            proof[4 * word] ^= 1
+        }
+    }
+}
+
+@timeout(ms: 240000)
+test "tampering is rejected" {
+    provide { std.sys.Host } {
+        let (bytecode, proof) = (load_bytecode()?, load_file("fixtures/shrink.words")?)
+        let n = proof.len()
+        for i in [0u64, 128, 1024, 4096, n / 3, n / 2, n - 4] {
+            proof[i] ^= 1
+            assert verdict(bytecode, PROGRAM, proof) is .Some(_)
+            proof[i] ^= 1
+        }
+        assert verdict(bytecode, PROGRAM, proof[..n - 1]) == .Some(.Encoding)
+        proof.push(0)
+        assert verdict(bytecode, PROGRAM, proof) == .Some(.Encoding)
+        for i in 0..4u64 { proof[i] = 255 }
+        assert verdict(bytecode, PROGRAM, proof[..n]) == .Some(.Encoding)
+    }
+}
+
+/// An integer modulo `2^64` and modulo the field's prime, which fixes it up to `2^127`.
+@derive(Copy, Eq)
+struct Residues { word: u64, lane: field.Fp }
+
+@overflow(wrap)
+fn Residues.of(x: i64) -> Residues {
+    Residues { word: if x < 0 { 0u64 - (-x).to_u64() } else { x.to_u64() }, lane: lift(x) }
+}
+
+@overflow(wrap)
+fn Residues.add(a: Residues, b: Residues) -> Residues { Residues { word: a.word + b.word, lane: a.lane.add(b.lane) } }
+
+@overflow(wrap)
+fn Residues.mul(a: Residues, b: Residues) -> Residues { Residues { word: a.word * b.word, lane: a.lane.mul(b.lane) } }
+
+/// The signed number in limbs `start..start + n`.
+fn signed_limbs(r: Row, start: u64, n: u64) -> Residues needs { std.test.Asserts } {
+    let out = Residues.of(0)
+    for i in 0..n {
+        let digit = r.v[limb(start + n - 1 - i, false)]
+        assert digit >= 0 && digit < B
+        out = out.mul(Residues.of(B)).add(Residues.of(digit))
+    }
+    let bound = Residues.of(1)
+    for _ in 0..16 * n - 1 { bound = bound.mul(Residues.of(2)) }
+    out.add(bound.mul(Residues.of(-1)))
+}
+
+test "the split matrix matches the integer products" {
+    for first in [true, false] {
+        for i in 0..26u64 {
+            for sign in [-1i64, 1] {
+                let (r, rc) = (Row.new(PART), sign * H)
+                let total = Residues.of(rc)
+                for j in 0..26u64 {
+                    let c = coefficient(first, i, j)
+                    let x = if c < 0 { -sign * H } else if c > 0 { sign * H } else { 0 }
+                    r.v[j] = x
+                    total = total.add(Residues.of(c).mul(Residues.of(x)))
+                }
+                let y = r.wide(first, i, 0, 0, rc)
+                assert -H <= y && y <= H
+                let quotient = Residues.of(r.v[limb(0, false)]).add(Residues.of(B).mul(signed_limbs(r, 1, 2)))
+                assert total == quotient.mul(Residues.of(P)).add(Residues.of(y))
+                // The carry splits the same relation at 16 bits.
+                assert signed_limbs(r, 3, 3).mul(Residues.of(B)).add(Residues.of(y)).add(Residues.of(P * r.v[limb(0, false)])) == low_part(r, first, i, rc)
+            }
+        }
+    }
+}
+
+fn low_part(r: Row, first: bool, i: u64, rc: i64) -> Residues {
+    let out = Residues.of(rc)
+    for j in 0..26u64 { out = out.add(Residues.of(low(coefficient(first, i, j))).mul(Residues.of(r.v[j]))) }
+    out
+}
+
+test "quartic edges match the convolution" {
+    for mask in 0..256u64 {
+        let (left, right, c): ([i64; 4], [i64; 4], [i64; 7]) = ([H; 4], [H; 4], [0; 7])
+        for i in 0..4u64 {
+            if (mask >> i) & 1 == 1 { left[i] = -H }
+            if (mask >> (i + 4)) & 1 == 1 { right[i] = -H }
+        }
+        for i in 0..4u64 { for j in 0..4u64 { c[i + j] = center(c[i + j] + left[i] * right[j]) } }
+        for k in 4..7u64 { c[k - 4] = center(c[k - 4] + 3 * c[k]) }
+        let r = Row.new(QUARTIC)
+        let actual = r.quartic(0, left, right)
+        for i in 0..4u64 { assert actual[i] == c[i] }
+        assert product(left, right) == actual
+    }
+}
+
+test "reciprocals" {
+    assert inverse([0; 4]) == [0i64; 4]
+    for x in [[1i64, 0, 0, 0], [-H, 0, 0, 0], [3, -5, 7, H], [0, 0, 0, 1]] { assert product(x, inverse(x)) == [1i64, 0, 0, 0] }
+    for x in [-H, -65_537, -65_536, -1, 0, 1, 65_535, 65_536, H] {
+        assert low(x) + B * high(x) == x && low(x) >= 0 && low(x) < B
+        assert lift(x).add(lift(-x)) == field.Fp.ZERO
+    }
+}
+
+/// Values of a generator that the Rust test uses as well.
+struct Values { seed: u64 }
+
+@overflow(wrap)
+fn Values.word(mut v: Values) -> field.Fp {
+    v.seed = v.seed * 0x94d0_49bb_1331_11eb + 17
+    field.Fp.from_u64(v.seed)
+}
+
+fn Values.element(mut v: Values) -> field.Ef {
+    let (x, y) = (v.word(), v.word())
+    field.Ef.new(x, y, v.word())
+}
+
+fn Values.lookup(mut v: Values) -> rvm.late.Lookup<field.Ef> {
+    let powers = [field.Ef.ZERO; 193]
+    for i in 0..193u64 { powers[i] = v.element() }
+    rvm.late.Lookup { powers, gamma: v.element() }
+}
+
+fn Values.relation(mut v: Values) -> rvm.late.Relation<field.Ef> {
+    let (bus, second) = (v.lookup(), v.lookup())
+    let early = rvm.late.Early { bus: second, rho: v.element() }
+    let (z, w, quotient) = (v.element(), v.element(), v.element())
+    let (alpha, public) = (v.element(), [field.Ef.ZERO; 9])
+    for i in 0..9u64 { public[i] = v.element() }
+    rvm.late.Relation { point: rvm.late.Point { early, z, w, quotient }, bus, alpha, public }
+}
+
+fn Values.row(mut v: Values) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(rvm.late.ROW)
+    for _ in 0..rvm.late.ROW { out.push(v.element()) }
+    out
+}
+
+test "samples on a line match the full relation" {
+    let v = Values { seed: 47 }
+    let r = v.relation()
+    for omit in 0..3u64 {
+        let (row, step) = (v.row(), v.row())
+        if omit == 2 {
+            // The gate of degree four vanishes at both endpoints: one selector on the left and the other on the right.
+            for j in 48..56u64 { row[j] = field.Ef.ZERO }
+            for j in 56..60u64 { step[j] = row[j].neg() }
+        }
+        let at = row.clone()
+        let samples = Shrink {}.samples(mut at, step, r, omit)
+        for i in 0..9u64 {
+            let skipped = if omit == 2 { i < 2 } else { i == omit }
+            assert skipped || samples[i] == Shrink {}.evaluate(row, r)
+            field.advance(mut row, step)
+        }
+    }
+}
+
+test "four children need more work" {
+    assert !rvm.aggregate.Aggregate4.admits(Shrink {})
+    let strong = rvm.late.MoreWork.new(Shrink {})
+    assert strong is .Some(air) && rvm.aggregate.Aggregate4.admits(air) && air.shape() == Shrink {}.shape()
+}
+
+/// A program that starts with the registers zero and one, as the pinned one does.
+struct Program { code: Vec<u8>, input: Vec<u8>, next: u64 }
+
+fn Program.new() -> Program {
+    let p = Program { code: [], input: [], next: 2 }
+    for x in 0..2u64 { p.op(1, [x]) }
+    p
+}
+
+fn Program.op(mut p: Program, op: u8, words: [u64]) {
+    p.code.push(op)
+    for w in words { p.code.push_u32_le(w.to_u32()) }
+}
+
+/// Read a word of the proof. Gives its register.
+fn Program.read(mut p: Program, x: u64) -> u64 {
+    p.op(0, [])
+    p.input.push_u32_le(x.to_u32())
+    p.next += 1
+    p.next - 1
+}
+
+/// Publish 32 bytes, the first eight of which are given.
+fn Program.publish(mut p: Program, head: [u64; 8]) {
+    let ids: [u64; 32] = [0; 32]
+    for i in 0..8u64 { ids[i] = p.read(head[i]) }
+    for i in 0..8u64 { p.op(13, ids[4 * i..4 * i + 4]) }
+}
+
+fn Program.verdict(p: Program) -> Option<rvm.RvmError> {
+    // Without a proof the program has the same wires and nothing to refuse.
+    if (try run(p.code, [0; 8], .None, Nothing {})) is .Err(e) { return .Some(e) }
+    match try run(p.code, [0; 8], .Some(p.input[..]), Nothing {}) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+// The pinned program reaches most checks only after a transcript that a change has already spoilt. Here each one stands alone.
+test "every instruction refuses what it must" {
+    // Bytes of the digest, where a word of four full ones would not be canonical.
+    for (i, x, want) in [
+        (0u64, 255u64, Option<rvm.RvmError>.None), (0, 256, .Some(.Relation)), (7, 256, .Some(.Relation)),
+        (3, 2_130_706_432, .Some(.Relation)),
+    ] {
+        let (p, head): (Program, [u64; 8]) = (Program.new(), [7; 8])
+        head[i] = x
+        p.publish(head)
+        assert p.verdict() == want
+    }
+    let p = Program.new()
+    p.publish([255, 255, 255, 255, 0, 0, 0, 0])
+    assert p.verdict() == .Some(.Encoding)
+    let p = Program.new()
+    p.publish([0, 0, 0, 0, 255, 255, 255, 255])
+    assert p.verdict() is .None
+    // Twenty-eight or thirty-six bytes.
+    for n in [7u64, 9] {
+        let p = Program.new()
+        for _ in 0..n { p.op(13, [0, 0, 0, 0]) }
+        assert p.verdict() == .Some(.Encoding)
+    }
+    // A selection by a bit, a claim of zero, and divisions.
+    for (x, want) in [(0u64, Option<rvm.RvmError>.None), (1, .None), (2, .Some(.Relation)), (2_130_706_432, .Some(.Relation))] {
+        let p = Program.new()
+        let bit = p.read(x)
+        p.op(8, [bit, 0, 1])
+        p.publish([0; 8])
+        assert p.verdict() == want
+    }
+    for (x, want) in [(0u64, Option<rvm.RvmError>.None), (1, .Some(.Relation))] {
+        let p = Program.new()
+        let id = p.read(x)
+        p.op(11, [id])
+        p.publish([0; 8])
+        assert p.verdict() == want
+    }
+    for x in 0..2u64 {
+        for op in [5u8, 7] {
+            let p = Program.new()
+            let y = p.read(x)
+            if op == 5 { p.op(op, [1, y]) } else { p.op(op, [1, 0, 0, 0, 0, 0, 0, y]) }
+            p.next += if op == 5 { 2 } else { 8 }
+            p.publish([0; 8])
+            assert p.verdict() == (if x == 1 { Option<rvm.RvmError>.None } else { .Some(.Relation) })
+        }
+    }
+    // Words that are missing, left over or not canonical, and an instruction that does not exist.
+    let p = Program.new()
+    p.publish([0; 8])
+    p.input.push_u32_le(0)
+    assert p.verdict() == .Some(.Encoding)
+    p.input.truncate(28)
+    assert p.verdict() == .Some(.Encoding)
+    let p = Program.new()
+    p.publish([2_130_706_433, 0, 0, 0, 0, 0, 0, 0])
+    assert p.verdict() == .Some(.Encoding)
+    let p = Program.new()
+    p.publish([0; 8])
+    p.op(14, [])
+    assert p.verdict() == .Some(.Encoding)
+}
+
+test "a program that is too long is refused" {
+    let p = Program.new()
+    p.publish([0; 8])
+    for _ in 0..HEIGHT / PERM_ROWS { p.op(10, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]) }
+    assert p.verdict() == .Some(.Statement)
+}
+
+test "only the pinned bytecode loads" {
+    // Another stream that is intact.
+    let other: [u8; 64] = [1; 64]
+    assert (try Bytecode.load(std.compress.deflate.deflate_zlib_level(other, 6))) is .Err(.Encoding)
+}
+
+test "limbs out of range are not counted" {
+    let s = Tables {
+        fixed: [], main: [], first: [], sender: [], frequency: Vec.filled(TABLE, 0u64), inverses: inverses()?, invalid: false,
+    }
+    assert s.record(field.Fp.from_u64(65535), 0) && s.record(field.Fp.from_u64(32512), 65536)
+    assert !s.record(field.Fp.from_u64(65536), 0) && !s.record(field.Fp.from_u64(32513), 65536)
+    let values: [field.Fp; 128] = [field.Fp.ZERO; 128]
+    assert s.witnesses(mut values, CONST)
+    values[37 + 3 * 15] = field.Fp.from_u64(32513)
+    assert !s.witnesses(mut values, CONST)
+    let values: [field.Fp; 128] = [field.Fp.ZERO; 128]
+    values[limb(51, true)] = field.Fp.from_u64(32513)
+    assert !s.witnesses(mut values, MIX) && s.witnesses(mut values, CONST)
+}

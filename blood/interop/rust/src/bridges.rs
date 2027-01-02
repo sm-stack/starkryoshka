@@ -129,7 +129,7 @@ pub fn vectors() {
 
 /// Key and program of the first proof, the programs of a leaf of four, and with `both` the two bridges with the machines
 /// above them.
-fn programs(
+pub fn programs(
     name: String,
     air: &impl late::Air,
     key: &late::Key,

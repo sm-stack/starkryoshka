@@ -1,0 +1,128 @@
+/// Replay a VM-less proof against a pinned public statement.
+namespace cli
+
+const ROUTES: [str; 7] = ["production", "counter", "leanvm", "zisk", "sp1", "leanpcs", rvm.registry.GKR_KECCAK]
+const USAGE: str =
+    "usage: starkryoshka verify all | verify <production|counter|leanvm|zisk|sp1|leanpcs|gkr-keccak> [proof.bin]"
+
+/// A command that did not succeed.
+enum Failure {
+    /// The arguments or a pinned statement are wrong.
+    Message(str)
+    Proof(l1_verifier.Error)
+    Io(std.sys.IoError)
+}
+
+impl std.Show for Failure {
+    fn show(f: Failure, mut s: str) {
+        match f {
+            .Message(m) => s.push(m)
+            .Proof(e) => s.push("$e")
+            .Io(e) => s.push(io_text(e))
+        }
+    }
+}
+
+/// The text that Rust has for an error of the system.
+fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotPermitted => "Operation not permitted (os error 1)"
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        .NotDir => "Not a directory (os error 20)"
+        .IsDir => "Is a directory (os error 21)"
+        .Invalid => "Invalid argument (os error 22)"
+        .Other { code } => "os error $code"
+        _ => "$e"
+    }
+}
+
+/// What a registered chain has in its file besides the programs.
+@derive(std.Json)
+struct Route { v: str, pvh: str }
+
+fn word(text: str) -> [u8; 32] fails { Failure } {
+    let hex = std.text.strip_prefix(text, "0x") catch { _ => fail .Message("expected hex") }
+    let bytes = std.enc.hex_decode_vec(hex) catch { _ => fail .Message("expected hex") }
+    lanes(bytes)?
+}
+
+fn lanes(bytes: [u8]) -> [u8; 32] fails { Failure } {
+    if bytes.len() != 32 { fail .Message("expected 32 bytes") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+fn registered(zkvm_id: statement.ZkVmId, json: str) -> statement.PublicInputs fails { Failure } {
+    let route = std.json.decode_bytes<Route>(std.bytes.of_str(json)) catch { e => fail .Message("$e") }
+    statement.PublicInputs { zkvm_id, program_vkey: word(route.v)?, public_values_hash: word(route.pvh)? }
+}
+
+fn core_route(hex: str) -> statement.PublicInputs fails { Failure } {
+    let raw = std.enc.hex_decode_vec(hex) catch { _ => fail .Message("expected hex") }
+    if raw.len() != 65 || raw[0] != statement.ZkVmId.LeanVm.to_u8() { fail .Message("wrong statement ID") }
+    statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: lanes(raw[1..33])?, public_values_hash: lanes(raw[33..])? }
+}
+
+/// The pinned statement of a route and its proof in base64.
+fn fixture(name: str) -> (statement.PublicInputs, str) fails { Failure } {
+    match name {
+        "production" => (core_route(PRODUCTION_STATEMENT)?, PRODUCTION_PROOF)
+        "counter" => (core_route(COUNTER_STATEMENT)?, COUNTER_PROOF)
+        "leanvm" => (core_route(LEANVM_STATEMENT)?, LEANVM_PROOF)
+        "leanpcs" => (core_route(LEANPCS_STATEMENT)?, LEANPCS_PROOF)
+        x if x == rvm.registry.GKR_KECCAK => (core_route(GKR_KECCAK_STATEMENT)?, GKR_KECCAK_PROOF)
+        "zisk" => (registered(.Zisk, ZISK_JSON)?, ZISK_PROOF)
+        "sp1" => (registered(.Sp1, SP1_JSON)?, SP1_PROOF)
+        _ => fail .Message(USAGE)
+    }
+}
+
+fn pinned(proof: str) -> Vec<u8> fails { Failure } {
+    std.enc.base64_decode_vec(std.bytes.of_str(proof), .Standard) catch { _ => fail .Message("expected base64") }
+}
+
+fn replay(route: str, proof: Option<[u8]>) needs { std.sys.Stdio } fails { Failure } {
+    let (public, text) = fixture(route)?
+    let own: Vec<u8> = if proof is .None { pinned(text)? } else { [] }
+    let bytes = proof ?? own[..]
+    l1_verifier.verify(public, bytes) catch { e => fail .Proof(e) }
+    std.sys.Stdio.write_out("$route verified (${bytes.len()} bytes)\n") catch { e => fail .Io(e) }
+}
+
+/// The first bytes of a file, up to the exclusive cap on a proof, which is one more than a valid proof has.
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(fd) }
+    let out = std.bytes.Bytes.new()
+    while out.len() < l1_verifier.MAX_BYTES {
+        if std.sys.Fs.read_some_max(fd, mut out, l1_verifier.MAX_BYTES - out.len())? == 0 { break }
+    }
+    out.view_of().to_vec()
+}
+
+fn execute(args: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out("$USAGE\n") catch { e => fail .Io(e) }
+        return
+    }
+    if args.len() < 2 || args.len() > 3 || args[0] != "verify" { fail .Message(USAGE) }
+    if args.len() == 2 {
+        if args[1] != "all" { return replay(args[1], .None)? }
+        for route in ROUTES { replay(route, .None)? }
+        return
+    }
+    if !std.slice.any(ROUTES, { r => r == args[1] }) { fail .Message(USAGE) }
+    let bytes = read(args[2]) catch { e => fail .Io(e) }
+    replay(args[1], .Some(bytes))?
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        if (try execute(std.os.args())) is .Err(e) {
+            std.sys.Stdio.write_err_bytes("$e\n")?
+            std.sys.Process.exit(1)
+        }
+    }
+}

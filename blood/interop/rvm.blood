@@ -343,7 +343,7 @@ priv fn late_line<A: rvm.late.Air>(
 pub fn proofs(mut out: str, mut rng: interop.vectors.Rng) needs {
     std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains,
     beep.Encoder,
-} fails { rvm.RvmError, beep.Error } {
+} fails { rvm.RvmError, l1_verifier.Error } {
     provide { rvm.Accelerator.Cpu, interop.machine.Honest } {
         let inner = split(mut rng)
         let s = interop.machine.sample(mut inner, 8, { log => rvm.Policy.insecure_test_only(log) })?
@@ -407,7 +407,7 @@ priv fn late_proofs(mut out: str, mut rng: interop.vectors.Rng) needs {
 priv fn chain(mut out: str, mut rng: interop.vectors.Rng) needs {
     std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
     rvm.Accelerator,
-} fails { rvm.RvmError, beep.Error } {
+} fails { rvm.RvmError, l1_verifier.Error } {
     let inner = split(mut rng)
     let inner = adapter(mut inner)?
     generic_record(mut out, "adapter", inner.key, inner.public, inner.bytes)
@@ -419,7 +419,7 @@ priv fn chain(mut out: str, mut rng: interop.vectors.Rng) needs {
         if name == "core" {
             let (public, table) = rvm.fixed.materialize(inner.key.program, inner.public, inner.bytes)?
             interop.vectors.hashed(mut out, "rvm.fixed.table", interop.vectors.encode(table))
-            interop.exchange.record(mut out, "rvm.fixed", [statement_bytes(public), prove_core(public, move table)?])
+            interop.exchange.record(mut out, "rvm.fixed", [statement_bytes(public), l1_verifier.prove_core(public, move table)?])
         }
         inner = interop.machine.Wrapped { key: s.key, public: s.public.clone(), bytes }
     }
@@ -431,179 +431,6 @@ priv fn adapter(mut rng: interop.vectors.Rng) -> interop.machine.Wrapped needs {
     let s = interop.machine.sample(mut rng, 16, { _ => rvm.Policy.BRIDGE_N22 })?
     let bytes = rvm.prove(s.key, s.public, s.trace)?
     interop.machine.Wrapped { key: s.key, public: s.public.clone(), bytes }
-}
-
-/// `vmless::prove_core` of the L1 verifier: commit to the table with BEEP, prove the machine, and open its last claim.
-pub fn prove_core(public: statement.PublicInputs, move table: Vec<field.Fp>) -> Vec<u8> needs {
-    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
-} fails { rvm.RvmError, beep.Error } {
-    let words = table.clone()
-    let oracle = beep.recursive.Commitment.new(statement_bytes(public), move table)?
-    let made = try rvm.fixed.prefix(public, words, rvm.words_of(oracle.seed().bytes))
-    let p = match move made {
-        .Ok(p) => p
-        .Err(e) => {
-            oracle.release()
-            fail e
-        }
-    }
-    let rvm.fixed.OneTreePrefix { bytes, state, public: machine, weights, value } = move p
-    let (out, tape) = oracle.open(machine, state, move weights, value)?
-    out.push_bytes(bytes)
-    out.push_bytes(tape)
-    out
-}
-
-/// Levels of both trees.
-priv const HEIGHT: u64 = 11
-
-/// A cursor over the private tape of the fixed core.
-priv struct Tape { bytes: [u8], at: u64 }
-
-priv fn Tape.take(mut t: Tape, n: u64) -> Option<[u8]> from { t } {
-    if t.bytes.len() - t.at < n { return .None }
-    t.at += n
-    .Some(t.bytes[t.at - n..t.at])
-}
-
-priv fn Tape.bases(mut t: Tape, n: u64) -> Option<Vec<field.Fp>> {
-    let out = Vec.with_capacity<field.Fp>(n)
-    for _ in 0..n { out.push(field.Fp.from_be_bytes(interop.exchange.eight(t.take(8)?)?)?) }
-    .Some(out)
-}
-
-priv fn Tape.cubics(mut t: Tape, n: u64) -> Option<Vec<field.Ef>> {
-    let out = Vec.with_capacity<field.Ef>(n)
-    for _ in 0..n { out.push(interop.exchange.cubic(t.take(24)?)?) }
-    .Some(out)
-}
-
-/// Everything about the proof of the fixed core that the L1 verifier's circuit checks, without that circuit: the public
-/// reduction, the transcript of the machine with its lookup argument and zerocheck, and every opened leaf.
-pub fn core_holds(public: statement.PublicInputs, proof: [u8]) -> Option<bool> {
-    if proof.len() < beep.recursive.PUBLIC { return .None }
-    let reduced = try beep.recursive.reduce(statement_bytes(public), proof[..beep.recursive.PUBLIC], { m, coins =>
-        rvm.functional(m[9..22], m[106], coins)
-    })
-    let .Ok(p) = reduced else { return .Some(false) }
-    let tape = Tape { bytes: proof[beep.recursive.PUBLIC..], at: 0 }
-    let t = machine_transcript(public, p, mut tape)?
-    // The last coefficients follow the leaves of the first round, and end the transcript of the machine.
-    if !leaves(mut tape, p, 0, p.coins[..7])? { return .Some(false) }
-    let (last, sum) = (tape.cubics(beep.recursive.LAST)?, field.Ef.ZERO)
-    let weights = rvm.eq_serial(p.coins[12..])
-    for i in 0..last.len() { sum = sum.add(weights[i].mul(last[i])) }
-    absorb(mut t, last)?
-    .Some(sum == p.v && t.capacity() == p.closing && leaves(mut tape, p, 1, p.coins[7..12])? && tape.at == tape.bytes.len())
-}
-
-priv fn absorb(mut t: transcript.poseidon2.StageA, values: [field.Ef]) -> Option<()> {
-    (try transcript.Coins.absorb_fields(mut t, b"", 0, values)).ok()
-}
-
-priv fn challenge(mut t: transcript.poseidon2.StageA) -> Option<field.Ef> {
-    (try transcript.Coins.challenge_field(mut t, b"", 0)).ok()
-}
-
-/// Whether the next challenges are the claimed ones.
-priv fn drawn(mut t: transcript.poseidon2.StageA, claimed: [field.Ef]) -> Option<()> {
-    for x in claimed { if challenge(mut t)? != x { return .None } }
-    .Some(())
-}
-
-/// Replay the machine up to its openings.
-priv fn machine_transcript(
-    public: statement.PublicInputs, p: beep.recursive.Reduction, mut tape: Tape,
-) -> Option<transcript.poseidon2.StageA> {
-    let (words, zero, m) = (rvm.public_words(public), field.Fp.ZERO, p.machine[..])
-    let t = transcript.poseidon2.StageA.new(transcript.poseidon2.Digest { lanes: [rvm.TRANSCRIPT_TAG, zero, zero, zero] })
-    absorb(mut t, rvm.fixed.message(words))?
-    let seed = rvm.digest_cells(rvm.words_of(p.seed.bytes))
-    absorb(mut t, [seed[0], seed[1], field.Ef.from_u64(rvm.fixed.COMMIT_TAG)])?
-    drawn(mut t, m[..2])?
-    let (point, weight, claim): (Vec<field.Ef>, field.Ef, field.Ef) = ([], field.Ef.ZERO, field.Ef.ZERO)
-    for layer in 0..(try rvm.gkr.layers(rvm.fixed.LOG)).ok()? + 1 {
-        let coins: Vec<field.Ef> = []
-        for j in 0..2 * layer {
-            let message = tape.cubics(rvm.gkr.DEGREE)?
-            absorb(mut t, message)?
-            let r = challenge(mut t)?
-            claim = step(claim, message, point[j], r)
-            coins.push(r)
-        }
-        let v = tape.cubics(rvm.gkr.VALUES)?
-        let (num, den) = rvm.gkr.combine(v)
-        if num.add(weight.mul(den)) != claim || den == field.Ef.ZERO { return .None }
-        absorb(mut t, v)?
-        let u0 = challenge(mut t)?
-        let u1 = challenge(mut t)?
-        weight = challenge(mut t)?
-        claim = rvm.gkr.descend(v, [u0, u1], weight)
-        point = [u0, u1]
-        point.append_copy(coins)
-    }
-    if point[..5] != m[2..7] || weight != m[7] { return .None }
-    drawn(mut t, m[8..9])?
-    claim = claim.mul(rvm.native.leaf_weight(m[8]))
-    for j in 0..rvm.fixed.LOG {
-        let message = tape.cubics(rvm.DEGREE)?
-        absorb(mut t, message)?
-        drawn(mut t, m[9 + j..10 + j])?
-        claim = step(claim, message, point[5 + j], m[9 + j])
-    }
-    if claim != rvm.fixed.terminal(words, m) { return .None }
-    absorb(mut t, m[22..106])?
-    drawn(mut t, m[106..])?
-    .Some(t)
-}
-
-/// The claim after a round: `message` has the coefficients from one on of a polynomial `f` with
-/// `(1 - rho) f(0) + rho f(1) = claim`.
-priv fn step(claim: field.Ef, message: [field.Ef], rho: field.Ef, r: field.Ef) -> field.Ef {
-    let (sum, value) = (field.Ef.ZERO, field.Ef.ZERO)
-    for i in 0..message.len() {
-        sum = sum.add(message[i])
-        value = value.add(message[message.len() - 1 - i]).mul(r)
-    }
-    claim.sub(rho.mul(sum)).add(value)
-}
-
-/// Check the opened leaves of a round against its root and the claimed sum of their folds. The first round opens base
-/// elements and the second one extension elements.
-priv fn leaves(mut tape: Tape, p: beep.recursive.Reduction, round: u64, coins: [field.Ef]) -> Option<bool> {
-    let sorted = p.indices[round].clone()
-    sorted.sort_unstable()
-    sorted.dedup()
-    let (degree, rows): (u64, Vec<Vec<field.Fp>>) = (if round == 0 { 1 } else { 3 }, [])
-    for _ in sorted { rows.push(tape.bases(degree << coins.len())?) }
-    let (level, path): (Vec<u64>, Vec<transcript.poseidon2.Digest>) = (sorted.clone(), [])
-    for _ in 0..HEIGHT {
-        let parents: Vec<u64> = []
-        for i in level { parents.push(i / 4) }
-        parents.dedup()
-        for _ in 0..4 * parents.len() - level.len() { path.push(interop.exchange.lanes(tape.take(32)?)?) }
-        level = move parents
-    }
-    let (views, scratch): (Vec<[field.Fp]>, Vec<merkle.quaternary.Scratch>) = ([], [])
-    for r in rows {
-        views.push(r[..])
-        scratch.push(merkle.quaternary.Scratch.EMPTY)
-    }
-    let tree = merkle.quaternary.Tree { height: HEIGHT.to_u32(), root: p.roots[round] }
-    if (try tree.verify(sorted, views, path, mut scratch)).is_err() { return .Some(false) }
-    let (weights, sum, g) = (rvm.eq_serial(coins), field.Ef.ZERO, p.gamma[round].pow(5))
-    for index in p.indices[round] {
-        let .Ok(i) = try sorted.binary_search(index) else { return .None }
-        let value = field.Ef.ZERO
-        for k in 0..rows[i].len() {
-            let x = field.Ef.ZERO
-            x.c[k % degree] = rows[i][k]
-            value = value.add(weights[k / degree].mul(x))
-        }
-        sum = sum.add(g.mul(value))
-        g = g.mul(p.gamma[round])
-    }
-    .Some(sum == p.sums[round])
 }
 
 fn read_statement(b: [u8]) -> Option<statement.PublicInputs> {
@@ -644,7 +471,7 @@ pub fn holds(kind: str, f: [Vec<u8>]) -> Option<bool> {
     let name = std.text.split(kind, ".")[1]
     match (name, f.len()) {
         ("counter", 2) => .Some((try rvm.verify(counter_key(), read_statement(f[0])?, f[1])).is_ok())
-        ("fixed", 2) => core_holds(read_statement(f[0])?, f[1])
+        ("fixed", 2) => .Some((try l1_verifier.verify_core(read_statement(f[0])?, f[1])).is_ok())
         ("late", 4) => {
             let (air, key) = read_late(f[0], f[2])?
             .Some((try rvm.late.verify(air, key, read_statement(f[1])?, f[3])).is_ok())

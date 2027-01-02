@@ -1,0 +1,285 @@
+/// The L1 verifier and the verifiers of SP1 and ZisK: vectors, and proofs for the other language. `rust/src/verifiers.rs` has
+/// the same halves, and writes the same bytes.
+namespace interop.verifiers
+
+pub const ROM: [u64; 4] = [7_446_428_795_450_488_681, 14_079_471_120_546_152_230, 10_336_116_091_114_721_665, 560_677_452_129_968_275]
+
+/// Outer proofs that are checked in.
+priv const ROUTES: [str; 9] = [
+    "production", "counter", "leanvm", "leanpcs", "gkr_keccak", "sdk_blueprint", "sdk_blueprint_keccak", "aggregate", "aggregate4",
+]
+
+/// A file of a Rust crate. The harness runs in the directory of the Blood workspace.
+pub fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("../$path")? }
+
+priv fn route(name: str) -> (statement.PublicInputs, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let base = "core/l1-verifier/fixtures"
+    let .Some(public) = interop.rvm.read_statement(file("$base/$name.statement")?) else { fail rvm.RvmError.Statement }
+    (public, file("$base/vmless/$name.bin")?)
+}
+
+/// A verifier with everything but the proof.
+priv enum Target { L1(statement.PublicInputs), Sp1(view sp1_verifier.Bytecode), Zisk }
+
+priv fn Target.refusal(t: Target, proof: [u8]) -> Option<str> {
+    match t {
+        .L1(public) => if (try l1_verifier.verify(public, proof)) is .Err(e) { .Some("$e") } else { .None }
+        .Sp1(code) => if (try sp1_verifier.verify(code, sp1_verifier.PROGRAM, proof)) is .Err(e) { .Some("$e") } else { .None }
+        .Zisk => if (try zisk_verifier.verify(ROM, proof)) is .Err(e) { .Some("$e") } else { .None }
+    }
+}
+
+/// What a verifier says about copies with one changed byte each, at up to `count` places.
+priv fn answers(
+    mut out: str, name: str, bytes: [u8], count: u64, target: Target,
+) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (step, places): (u64, Vec<u64>) = ((bytes.len() + count - 1) / count, [])
+    while places.len() * step < bytes.len() { places.push(places.len() * step) }
+    let texts = std.tasks.par_map_dynamic(places, 1) { at =>
+        let copy = bytes.to_vec()
+        copy[at] ^= 1u8 << (at / step % 8).to_u8()
+        target.refusal(copy) ?? "accepted"
+    }
+    if target.refusal(bytes) is .Some(_) { fail .Statement }
+    let all = ""
+    for t in texts {
+        all.push(t)
+        all.push("\n")
+    }
+    interop.vectors.hashed(mut out, name, std.bytes.of_str(all))
+}
+
+/// Deterministic results.
+pub fn vectors(mut out: str) needs { std.tasks.Tasks, std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let rng = interop.vectors.Rng { state: 0x76_6572_6966_79 }
+    l1_layout(mut out)
+    l1_relation(mut out, mut rng)
+    for name in ROUTES {
+        let (public, proof) = route(name)?
+        answers(mut out, "l1.errors.$name", proof, 400, .L1(public))?
+    }
+    let code = sp1_verifier.Bytecode.load(file("adapters/sp1-verifier/src/verifier.z")?)?
+    interop.vectors.line(mut out, "sp1.code.len", interop.rvm.words([code.bytes().len()]))
+    interop.vectors.hashed(mut out, "sp1.code", code.bytes())
+    answers(mut out, "sp1.errors", file("adapters/sp1-verifier/fixtures/shrink.words")?, 48, .Sp1(code))?
+    late_air(mut out, "sp1", sp1_verifier.Shrink {}, mut rng)?
+    answers(mut out, "zisk.errors", file("adapters/zisk-verifier/fixtures/poseidon2_leaf.bin")?, 1000, .Zisk)?
+    let outputs: [u32; 64] = [0; 64]
+    for i in 0..64u64 { outputs[i] = (rng.next() & 0xffff_ffff).to_u32() }
+    interop.vectors.line(mut out, "zisk.outputs", zisk_verifier.outputs_hash(outputs))
+    late_air(mut out, "zisk", zisk_verifier.Vadcop {}, mut rng)?
+}
+
+priv fn l1_layout(mut out: str) {
+    let all: Vec<u64> = [l1_verifier.layout.NT, l1_verifier.layout.NP, l1_verifier.layout.USED, l1_verifier.layout.ZEROCHECK]
+    for layer in 0..=l1_verifier.layout.LAYERS {
+        all.push(l1_verifier.layout.nodes(layer))
+        all.push(l1_verifier.layout.layer_row(layer))
+        for j in 0..2 * layer { all.push(l1_verifier.layout.round(layer, j)) }
+    }
+    for round in 0..2u64 { for j in 0..=beep.recursive.Q[round] { all.push(l1_verifier.layout.chain(round, j)) } }
+    interop.vectors.line(mut out, "l1.layout", interop.rvm.words(all))
+    let rows: Vec<u8> = []
+    for row in 0..l1_verifier.layout.ROWS {
+        for s in l1_verifier.layout.SELECTORS { rows.push(if s.contains(row) { 1 } else { 0 }) }
+    }
+    interop.vectors.hashed(mut out, "l1.selectors", rows)
+}
+
+/// The constraints on random rows, whose selectors are zero half of the time.
+priv fn l1_relation(mut out: str, mut rng: interop.vectors.Rng) {
+    let all: Vec<field.Ef> = []
+    for _ in 0..64u64 {
+        let row = rng.cubics(l1_verifier.layout.OPENINGS)
+        for _ in 0..l1_verifier.layout.sel.COUNT {
+            let x = rng.ef()
+            row.push(if rng.next() % 2 == 0 { field.Ef.ZERO } else { x })
+        }
+        let first = rng.lanes().lanes
+        let second = rng.lanes().lanes
+        all.push(l1_verifier.evaluate(row, [first, second], rng.ef()))
+    }
+    interop.vectors.hashed(mut out, "l1.relation", interop.vectors.encode(all))
+}
+
+/// Programs and keys above a relation, and its values and prover samples on random rows.
+priv fn late_air<A: rvm.late.Air>(mut out: str, name: str, air: A, mut rng: interop.vectors.Rng) fails { rvm.RvmError } {
+    let bytecode = rng.lanes()
+    let iv = rng.digest().bytes
+    let root = rng.lanes()
+    let key = rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root, first: rng.fp() } }
+    out.push(interop.bridges.programs("$name.key", air, key, true)?)
+    let (all, a): (Vec<field.Ef>, rvm.Native) = ([], rvm.Native {})
+    for _ in 0..8u64 {
+        let (beta, gamma) = pair(mut rng)
+        let early = rvm.late.Early { bus: rvm.late.Lookup.new(mut a, beta, gamma), rho: rng.ef() }
+        let (z, w) = pair(mut rng)
+        let point = rvm.late.Point { early, z, w, quotient: rng.ef() }
+        let (beta, gamma) = pair(mut rng)
+        let (bus, alpha, public) = (rvm.late.Lookup.new(mut a, beta, gamma), rng.ef(), [field.Ef.ZERO; 9])
+        for i in 0..9u64 { public[i] = rng.ef() }
+        let r = rvm.late.Relation { point, bus, alpha, public }
+        let start = rng.cubics(4 * rvm.late.OPENINGS)
+        let step = rng.cubics(4 * rvm.late.OPENINGS)
+        all.push(air.evaluate(start, r))
+        for omit in 0..3u64 {
+            let at = start.clone()
+            for x in air.samples(mut at, step, r, omit) { all.push(x) }
+        }
+    }
+    interop.vectors.hashed(mut out, "$name.relation", interop.vectors.encode(all))
+}
+
+priv fn pair(mut rng: interop.vectors.Rng) -> (field.Ef, field.Ef) {
+    let first = rng.ef()
+    (first, rng.ef())
+}
+
+/// Proofs of one chain up to what the L1 contract verifies.
+pub fn proofs(mut out: str, name: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains,
+    beep.Encoder,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    provide { rvm.Accelerator.Cpu } {
+        match name {
+            "l1" => counter(mut out, mut rng)?
+            "sp1" => sp1_chain(mut out)?
+            _ => zisk_chain(mut out)?
+        }
+    }
+}
+
+/// The dedicated example circuit over `2^22` cells, from a random start.
+priv fn counter(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
+    rvm.Accelerator,
+} fails { rvm.RvmError, l1_verifier.Error } {
+    let (log, start) = (rvm.Policy.BRIDGE_N22.row_log(), rng.next() >> 1)
+    let key = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: rvm.example.Counter { row_log: log }, program: rvm.example.PROGRAM }
+    let public = rvm.example.statement_of(start, 1u64 << log)
+    let bytes = rvm.prove(key, public, rvm.example.trace(key.layout, start))?
+    interop.vectors.hashed(mut out, "l1.counter", bytes)
+    let reader = rvm.recursion.ProofReader.new(bytes)
+    let (public, circuit) = rvm.recursion.shrink(key, public, mut reader)?
+    let f = rvm.recursion.complete(rvm.Policy.SHRINK_N20, move circuit)?
+    let key = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: f.layout, program: f.program_digest() }
+    let _ = normalized(mut out, key, public, rvm.prove(key, public, f.trace())?)?
+}
+
+/// Record the n20 proof, the fixed core over it and the outer proof.
+priv fn normalized(
+    mut out: str, key: rvm.Key<rvm.Layout>, public: statement.PublicInputs, bytes: [u8],
+) -> statement.PublicInputs needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { rvm.RvmError, l1_verifier.Error } {
+    interop.rvm.generic_record(mut out, "shrink", key, public, bytes)
+    let (outer, table) = rvm.fixed.materialize(key.program, public, bytes)?
+    interop.vectors.hashed(mut out, "rvm.fixed.table", interop.vectors.encode(table))
+    let (core, checked) = l1_verifier.prove_checked_core(outer, move table)?
+    interop.exchange.record(mut out, "rvm.fixed", [interop.rvm.statement_bytes(outer), core])
+    let last = checked.prove()?
+    interop.exchange.record(mut out, "l1.outer", [interop.rvm.statement_bytes(outer), last])
+    outer
+}
+
+/// Record the first proof and its bridge, and go on with the n20 proof.
+priv fn above<A: rvm.late.Air>(
+    mut out: str, name: str, air: A, key: rvm.late.Key, public: statement.PublicInputs, first: [u8],
+) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
+    rvm.Accelerator,
+} fails { rvm.RvmError, l1_verifier.Error } {
+    registered(mut out, "$name.registered", air, key)?
+    interop.exchange.record(mut out, "$name.first", [interop.rvm.statement_bytes(public), interop.rvm.late_bytes(key), first])
+    let (bound, circuit) = rvm.recursion.late.bridge(air, key, public, .Some(first))?
+    let f = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move circuit)?
+    let adapter = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: f.layout, program: f.program_digest() }
+    let bytes = rvm.prove(adapter, bound, f.trace())?
+    interop.rvm.generic_record(mut out, "adapter", adapter, bound, bytes)
+    let reader = rvm.recursion.ProofReader.new(bytes)
+    let (inner, circuit) = rvm.recursion.shrink(adapter, bound, mut reader)?
+    let f = rvm.recursion.complete(rvm.Policy.SHRINK_N20, move circuit)?
+    let small = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, adapter)?
+    if f.program_digest() != small.program { fail rvm.RvmError.Statement }
+    let outer = normalized(mut out, small, inner, rvm.prove(small, inner, f.trace())?)?
+    let chain = [key.program(air)?, adapter.program, small.program]
+    if outer.program_vkey != rvm.registry.chain_vkey(chain, public.program_vkey) { fail rvm.RvmError.Statement }
+}
+
+priv fn registered<A: rvm.late.Air>(mut out: str, name: str, air: A, key: rvm.late.Key) fails { rvm.RvmError } {
+    let all = key.program(air)?.encode()[..].to_vec()
+    all.push_bytes(key.vk(air)?)
+    interop.vectors.line(mut out, name, all)
+}
+
+/// A first proof with its key and statement.
+priv struct First { key: rvm.late.Key, public: statement.PublicInputs, proof: Vec<u8> }
+
+priv fn sp1_first(mut out: str) -> First needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let (air, proof) = (sp1_verifier.Shrink {}, file("adapters/sp1-verifier/fixtures/shrink.words")?)
+    let code = sp1_verifier.Bytecode.load(file("adapters/sp1-verifier/src/verifier.z")?)?
+    let (e, prepared, key, fixed) = sp1_verifier.Execution.prepare_registered(code, sp1_verifier.PROGRAM, proof)?
+    defer fixed.release()
+    interop.vectors.line(mut out, "sp1.rows", interop.rvm.words([e.rows()]))
+    interop.exchange.record(mut out, "sp1.shrink", [e.hash(), proof])
+    let public = statement.PublicInputs { zkvm_id: .Sp1, program_vkey: key.vk(air)?, public_values_hash: e.hash() }
+    provide { sp1_verifier.Prover(e) } {
+        First { key, public, proof: rvm.late.prove_prepared(air, key, public, .Some(fixed), move prepared)? }
+    }
+}
+
+priv fn sp1_chain(mut out: str) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains,
+    beep.Encoder, rvm.Accelerator,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    let f = sp1_first(mut out)?
+    above(mut out, "sp1", sp1_verifier.Shrink {}, f.key, f.public, f.proof)?
+    let .Some(more) = rvm.late.MoreWork.new(sp1_verifier.Shrink {}) else { fail rvm.RvmError.Statement }
+    registered(mut out, "sp1.more", more, f.key)?
+}
+
+priv fn zisk_first(mut out: str) -> First needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let (air, proof) = (zisk_verifier.Vadcop {}, file("adapters/zisk-verifier/fixtures/poseidon2_leaf.bin")?)
+    let e = zisk_verifier.Execution.new(ROM, proof)?
+    interop.vectors.line(mut out, "zisk.rows", interop.rvm.words(e.counts()))
+    interop.exchange.record(mut out, "zisk.leaf", [e.hash(), proof])
+    let (key, fixed) = e.checked_registration_with_fixed()?
+    defer fixed.release()
+    let public = statement.PublicInputs { zkvm_id: .Zisk, program_vkey: key.vk(air)?, public_values_hash: e.hash() }
+    provide { zisk_verifier.Prover(e) } { First { key, public, proof: rvm.late.prove_with_fixed(air, key, public, fixed)? } }
+}
+
+priv fn zisk_chain(mut out: str) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains,
+    beep.Encoder, rvm.Accelerator,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    let f = zisk_first(mut out)?
+    above(mut out, "zisk", zisk_verifier.Vadcop {}, f.key, f.public, f.proof)?
+}
+
+/// Whether a record of this module holds. None for a malformed one. `code` is the program of the SP1 verifier.
+pub fn holds(kind: str, f: [Vec<u8>], code: Option<view sp1_verifier.Bytecode>) -> Option<bool> {
+    match (kind, f.len()) {
+        ("l1.outer", 2) => .Some((try l1_verifier.verify(interop.rvm.read_statement(f[0])?, f[1])).is_ok())
+        ("sp1.shrink", 2) => match try sp1_verifier.verify(code?, sp1_verifier.PROGRAM, f[1]) {
+            .Ok(hash) => .Some(hash[..] == f[0][..])
+            .Err(_) => .Some(false)
+        }
+        ("zisk.leaf", 2) => match try zisk_verifier.verify(ROM, f[1]) {
+            .Ok(outputs) => .Some(zisk_verifier.outputs_hash(outputs)[..] == f[0][..])
+            .Err(_) => .Some(false)
+        }
+        ("sp1.first", 3) => first_holds(sp1_verifier.Shrink {}, f)
+        ("zisk.first", 3) => first_holds(zisk_verifier.Vadcop {}, f)
+        _ => .None
+    }
+}
+
+priv fn first_holds<A: rvm.late.Air>(air: A, f: [Vec<u8>]) -> Option<bool> {
+    let (public, key) = (interop.rvm.read_statement(f[0])?, interop.rvm.read_late_key(f[1])?)
+    .Some((try rvm.late.verify(air, key, public, f[2])).is_ok())
+}

@@ -27,10 +27,13 @@ starkryoshka-merkle = { path = "../../../core/merkle", features = ["prover"] }
 starkryoshka-whir = { path = "../../../core/whir", features = ["prover"] }
 starkryoshka-beep = { path = "../../../core/beep", features = ["prover"] }
 starkryoshka-rvm = { path = "../../../core/rvm", features = ["prover", "test-vectors", "gkr-keccak"] }
-# Checks everything about the fixed core proof.
 starkryoshka-l1-verifier = { path = "../../../core/l1-verifier", features = ["prover"] }
+starkryoshka-sp1-verifier = { path = "../../../adapters/sp1-verifier", features = ["prover"] }
+starkryoshka-zisk-verifier = { path = "../../../adapters/zisk-verifier", features = ["prover"] }
 starkryoshka-membership = { path = "../../../adapters/membership", features = ["shake", "prover"] }
 rayon = "1.12"
+# What the SP1 verifier decompresses its program with.
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
 # The crates draw their masks from it. `check.sh` swaps its backend for fixed bytes.
 getrandom = "0.3"
 tiny-keccak = { version = "2.0", features = ["keccak"] }

@@ -1,0 +1,346 @@
+/// Check the private tape of a core proof and build the table of 2,048 rows and 64 columns.
+namespace l1_verifier
+
+/// The transcript of the machine, with the input of every permutation.
+struct Duplex { state: [field.Fp; 16], cursor: u64, inputs: Vec<[field.Fp; 16]> }
+
+fn Duplex.new() -> Duplex {
+    let state = [field.Fp.ZERO; 16]
+    state[12] = rvm.TRANSCRIPT_TAG
+    Duplex { state, cursor: 4, inputs: [] }
+}
+
+/// Absorb a message, which takes at least one permutation.
+fn Duplex.block(mut t: Duplex, lanes: [field.Fp]) {
+    let at = 0u64
+    loop {
+        for i in 0..12u64 { t.state[i] = if at + i < lanes.len() { lanes[at + i] } else { field.Fp.ZERO } }
+        t.inputs.push(t.state)
+        transcript.poseidon2.Poseidon2.permute(mut t.state)
+        t.cursor = 0
+        at += 12
+        if at >= lanes.len() { return }
+    }
+}
+
+fn Duplex.fields(mut t: Duplex, values: [field.Ef]) {
+    let lanes = Vec.with_capacity<field.Fp>(3 * values.len())
+    for x in values { for c in x.c { lanes.push(c) } }
+    t.block(lanes)
+}
+
+fn Duplex.draw(mut t: Duplex) -> field.Ef {
+    if t.cursor == 4 {
+        let none: [field.Fp] = []
+        t.block(none)
+    }
+    let i = 3 * t.cursor
+    t.cursor += 1
+    field.Ef.new(t.state[i], t.state[i + 1], t.state[i + 2])
+}
+
+/// The children of every node on the paths through one level.
+struct Level { parents: Vec<u64>, children: Vec<transcript.poseidon2.Digest> }
+
+/// Opened leaves of one tree and the levels above them.
+struct Opened {
+    /// Distinct indices in order.
+    sorted: Vec<u64>
+    width: u64
+    /// `width` lanes per leaf.
+    lanes: Vec<field.Fp>
+    levels: Vec<Level>
+}
+
+/// Read the distinct leaves of a BEEP round and their siblings, and check them against the root.
+fn open(mut r: Reader, drawn: [u64], round: u64, root: transcript.poseidon2.Digest) -> Opened fails { Error } {
+    let (sorted, width) = (drawn.to_vec(), if round == 0 { 128u64 } else { 96 })
+    sorted.sort_unstable()
+    sorted.dedup()
+    let (lanes, levels): (Vec<field.Fp>, Vec<Level>) = (Vec.with_capacity<field.Fp>(width * sorted.len()), [])
+    let (indices, digests): (Vec<u64>, Vec<transcript.poseidon2.Digest>) = (sorted.clone(), [])
+    for i in 0..sorted.len() {
+        for _ in 0..width { lanes.push(r.base()?) }
+        digests.push(merkle.quaternary.leaf<field.Fp>(sorted[i], lanes[width * i..width * (i + 1)]) catch { _ => fail .Inner })
+    }
+    for _ in 0..layout.LEVELS[round] {
+        let (level, above, read): (Level, Vec<transcript.poseidon2.Digest>, u64) = (Level { parents: [], children: [] }, [], 0)
+        while read < indices.len() {
+            let (parent, at) = (indices[read] / 4, level.children.len())
+            for j in 4 * parent..4 * parent + 4 {
+                if read < indices.len() && indices[read] == j {
+                    level.children.push(digests[read])
+                    read += 1
+                } else {
+                    level.children.push(r.digest()?)
+                }
+            }
+            level.parents.push(parent)
+            above.push(merkle.quaternary.node(level.children[at..]))
+        }
+        indices = level.parents.clone()
+        digests = move above
+        levels.push(move level)
+    }
+    if digests.len() != 1 || digests[0] != root { fail .Inner }
+    Opened { sorted: move sorted, width, lanes: move lanes, levels: move levels }
+}
+
+/// Position in a sorted list.
+fn find(list: [u64], x: u64) -> u64 fails { Error } {
+    for i in 0..list.len() { if list[i] == x { return i } }
+    fail .Inner
+}
+
+/// The lanes of the leaf at a query.
+fn Opened.leaf(o: Opened, index: u64) -> [field.Fp] from { o } fails { Error } {
+    let at = find(o.sorted, index)?
+    o.lanes[o.width * at..o.width * (at + 1)]
+}
+
+/// Inputs of the permutations from a leaf to the root.
+fn Opened.chain(o: Opened, index: u64) -> Vec<[field.Fp; 16]> fails { Error } {
+    let (out, state, leaf): (Vec<[field.Fp; 16]>, [field.Fp; 16], Vec<field.Fp>) = ([], [field.Fp.ZERO; 16], o.leaf(index)?.to_vec())
+    for l in 0..4u64 { state[12 + l] = layout.LEAF_CAP[l] }
+    for block in 0..(leaf.len() + 11) / 12 {
+        for l in 0..12u64 { state[l] = if 12 * block + l < leaf.len() { leaf[12 * block + l] } else { field.Fp.ZERO } }
+        out.push(state)
+        transcript.poseidon2.Poseidon2.permute(mut state)
+    }
+    for h in 0..o.levels.len() {
+        let at = 4 * find(o.levels[h].parents, index >> (2 * h + 2))?
+        for k in 0..4u64 { for l in 0..4u64 { state[4 * k + l] = o.levels[h].children[at + k].lanes[l] } }
+        state[15] = state[15].add(layout.NODE)
+        out.push(state)
+    }
+    out
+}
+
+/// The table in column-major order.
+struct Table { cells: Vec<field.Fp> }
+
+@inline(always)
+fn Table.set(mut t: Table, row: u64, col: u64, v: field.Fp) { t.cells[layout.slot(row, col)] = v }
+
+fn Table.sixteen(mut t: Table, row: u64, col: u64, v: [field.Fp; 16]) { for l in 0..16u64 { t.set(row, col + l, v[l]) } }
+
+fn Table.set_ef(mut t: Table, row: u64, col: u64, v: field.Ef) { for k in 0..3u64 { t.set(row, col + k, v.c[k]) } }
+
+fn Table.ef(t: Table, row: u64, col: u64) -> field.Ef {
+    field.Ef.new(t.cells[layout.slot(row, col)], t.cells[layout.slot(row, col + 1)], t.cells[layout.slot(row, col + 2)])
+}
+
+/// All rounds of permutation `p`. Fails if they differ from the permutation of the transcript.
+fn Table.permutation(mut t: Table, p: u64, input: [field.Fp; 16]) fails { Error } {
+    let (row, s) = (3 * p, input)
+    t.sixteen(row, layout.S_IN, input)
+    rvm.external(mut s)
+    for r in 0..3u64 {
+        s = rvm.full(s, r)
+        t.sixteen(row, layout.F1 + 16 * r, s)
+    }
+    s = rvm.full(s, 3)
+    t.sixteen(row + 1, layout.F4, s)
+    for j in 0..22u64 {
+        s[0] = rvm.sbox(s[0].add(rvm.partial_key(j)))
+        t.set(row + 1, layout.PARTIAL + j, s[0])
+        rvm.internal(mut s)
+    }
+    s = rvm.full(s, 4)
+    t.sixteen(row + 1, layout.F5, s)
+    s = rvm.full(s, 5)
+    t.sixteen(row + 2, layout.F6, s)
+    s = rvm.full(s, 6)
+    t.sixteen(row + 2, layout.F7, s)
+    s = rvm.full(s, 7)
+    t.sixteen(row + 2, layout.OUT, s)
+    for l in 0..4u64 {
+        t.set(row + 1, layout.CARRY + l, input[l])
+        t.set(row + 2, layout.CARRY + l, input[l])
+    }
+    let check = input
+    transcript.poseidon2.Poseidon2.permute(mut check)
+    if s != check { fail .Inner }
+}
+
+/// Chain `j` of a BEEP round: the sponge over the leaf, then the path.
+fn Table.path(mut t: Table, round: u64, j: u64, index: u64, chain: [[field.Fp; 16]]) fails { Error } {
+    let (first, absorb, routed) = (layout.chain(round, j), layout.LEAF_BLOCKS[round] - 1, 0u64)
+    for k in 0..chain.len() {
+        t.permutation(first + k, chain[k])?
+        let (row, left) = (3 * (first + k) + 2, index >> (2 * routed))
+        let (fa, fb) = if k < absorb { (1u64, 0u64) } else if k + 1 < layout.chain_len(round) { (0u64, 1u64) } else { (0u64, 0u64) }
+        let bits = if fb == 1 { left & 3 } else { 0 }
+        let cells = [
+            (layout.REM, left), (layout.A, if k < absorb { absorb - k } else { 0 }), (layout.B, layout.LEVELS[round] - routed),
+            (layout.FA, fa), (layout.FB, fb), (layout.B0, bits & 1), (layout.B1, bits >> 1),
+        ]
+        for (col, v) in cells { t.set(row, col, field.Fp.from_u64(v)) }
+        routed += fb
+    }
+}
+
+/// One layer of the lookup argument as the transcript has it.
+struct Layer {
+    /// Four coefficients per round.
+    messages: Vec<field.Ef>
+    /// The first coin of each round.
+    coins: Vec<field.Ef>
+    nodes: [field.Ef; 8]
+    /// The two coordinates and the weight after the layer.
+    after: [field.Ef; 3]
+}
+
+/// Coordinates of the point after a layer.
+fn Layer.point(y: Layer) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(2 + y.coins.len())
+    out.push(y.after[0])
+    out.push(y.after[1])
+    out.append_copy(y.coins)
+    out
+}
+
+fn read_layers(mut r: Reader, mut t: Duplex) -> Vec<Layer> fails { Error } {
+    let out: Vec<Layer> = []
+    for layer in 0..layout.LAYERS + 1 {
+        let (messages, coins, nodes): (Vec<field.Ef>, Vec<field.Ef>, [field.Ef; 8]) = ([], [], [field.Ef.ZERO; 8])
+        for _ in 0..2 * layer {
+            let m = r.exts(4)?
+            t.fields(m)
+            messages.append_copy(m)
+            coins.push(t.draw())
+        }
+        for k in 0..8u64 { nodes[k] = r.ext()? }
+        t.fields(nodes)
+        let (a, b, c) = (t.draw(), t.draw(), t.draw())
+        out.push(Layer { messages: move messages, coins: move coins, nodes, after: [a, b, c] })
+    }
+    out
+}
+
+/// Claims, coins and coordinates of the lookup argument, its layer rows and the products of the zerocheck.
+fn Table.lookup(mut t: Table, layers: [Layer], zerocheck: [field.Ef]) fails { Error } {
+    let (weight, claim) = (field.Ef.ZERO, field.Ef.ZERO)
+    for layer in 0..layout.LAYERS + 1 {
+        if layer > 0 {
+            let (point, coins) = (layers[layer - 1].point(), layers[layer].coins[..])
+            for j in 0..coins.len() {
+                let row = 3 * layout.round(layer, j) + 2
+                t.set_ef(row - 3, layout.RHO, point[j])
+                claim = round(claim, layers[layer].messages[4 * j..4 * j + 4], point[j], coins[j])
+                t.set_ef(row, layout.CLAIM, claim)
+                t.set_ef(row, layout.COIN, coins[j])
+            }
+        }
+        let (v, after) = (layers[layer].nodes, layers[layer].after)
+        let (n, d) = rvm.gkr.combine(v)
+        if n.add(weight.mul(d)) != claim { fail .Relation }
+        let (row, out) = (layout.layer_row(layer), rvm.gkr.descend(v, [after[0], after[1]], after[2]))
+        let .Some(inverse) = d.inv() else { fail .Relation }
+        for k in 0..8u64 { t.set_ef(row, layout.NODES + 3 * k, v[k]) }
+        for k in 0..3u64 { t.set_ef(row, layout.NEXT_COINS + 3 * k, after[k]) }
+        t.set_ef(row, layout.CLAIM_IN, claim)
+        t.set_ef(row, layout.LAMBDA, weight)
+        t.set_ef(row, layout.CLAIM_OUT, out)
+        t.set_ef(row, layout.INVERSE, inverse)
+        if layer < layout.LAYERS {
+            t.node_blocks(layer, v, claim, after[0], out)?
+        } else {
+            // The last constrained row leads here, with a zero coin.
+            t.set_ef(3 * layout.nodes(layer) + 2, layout.CLAIM, claim)
+        }
+        weight = after[2]
+        claim = out
+    }
+    let point = layers[layout.LAYERS].point()
+    for i in 0..2 * ZC {
+        let (row, rho, m) = (3 * (layout.ZEROCHECK + i) - 1, point[rvm.gkr.TERM_LOG + i / 2], zerocheck[4 * i..4 * i + 4])
+        t.set_ef(row, layout.RHO, rho)
+        t.set_ef(row, layout.PRODUCT, rho.mul(m[0].add(m[1]).add(m[2]).add(m[3])))
+    }
+}
+
+/// The blocks of the nodes of a layer look like rounds to the constraint. The first keeps a zero coordinate. The coordinate
+/// before the second leads from its claim to the claim of the next layer.
+fn Table.node_blocks(mut t: Table, layer: u64, v: [field.Ef; 8], claim: field.Ef, u0: field.Ef, out: field.Ef) fails { Error } {
+    let row = 3 * layout.nodes(layer) + 2
+    let coin = t.ef(row, layout.OUT)
+    // The first block of the top nodes follows no claimed row.
+    let middle = if layer == 0 { field.Ef.ZERO } else { round(claim, v[..4], field.Ef.ZERO, coin) }
+    t.set_ef(row, layout.CLAIM, middle)
+    t.set_ef(row, layout.COIN, coin)
+    let .Some(inverse) = v[4].add(v[5]).add(v[6]).add(v[7]).inv() else { fail .Relation }
+    t.set_ef(row, layout.RHO, round(middle, v[4..], field.Ef.ZERO, u0).sub(out).mul(inverse))
+    t.set_ef(row + 3, layout.CLAIM, out)
+    t.set_ef(row + 3, layout.COIN, u0)
+}
+
+/// The inner product of the lanes of a leaf with the weights of its coins.
+fn folded(round: u64, weights: [field.Ef], leaf: [field.Fp]) -> field.Ef {
+    let sum = field.Ef.ZERO
+    for i in 0..weights.len() {
+        sum = sum.add(if round == 0 {
+            weights[i].scale(leaf[i])
+        } else {
+            weights[i].mul(field.Ef.new(leaf[3 * i], leaf[3 * i + 1], leaf[3 * i + 2]))
+        })
+    }
+    sum
+}
+
+/// Replay the machine's transcript up to the coin of its openings. Gives the layers of the lookup argument and the messages of
+/// the zerocheck.
+fn replay_machine(
+    mut r: Reader, mut t: Duplex, p: beep.recursive.Reduction, replay: Replay,
+) -> (Vec<Layer>, Vec<field.Ef>) fails { Error } {
+    let (m, seed, zero) = (p.machine[..], rvm.words_of(p.seed.bytes).lanes, field.Fp.ZERO)
+    t.fields(replay.statement)
+    t.block([seed[0], seed[1], seed[2], seed[3], zero, zero, field.Fp.from_u64(rvm.fixed.COMMIT_TAG)])
+    for i in 0..2u64 { if t.draw() != m[i] { fail .Inner } }
+    let layers = read_layers(mut r, mut t)?
+    let (point, end) = (layers[layout.LAYERS].point(), layers[layout.LAYERS].after)
+    if point[..5] != m[2..7] || end[2] != m[7] || t.draw() != m[8] { fail .Inner }
+    let claim = replay.leaf.mul(rvm.gkr.descend(layers[layout.LAYERS].nodes, [end[0], end[1]], end[2]))
+    let messages = Vec.with_capacity<field.Ef>(ZC * DEGREE)
+    for j in 0..ZC {
+        let v = r.exts(DEGREE)?
+        t.fields(v)
+        let c = t.draw()
+        if c != m[9 + j] { fail .Inner }
+        claim = claim.add(c.mul(beep.horner(v, c))).sub(point[5 + j].mul(field.sum(v)))
+        messages.append_copy(v)
+    }
+    if claim != replay.air { fail .Relation }
+    t.fields(m[22..106])
+    if t.draw() != m[106] { fail .Inner }
+    (layers, messages)
+}
+
+/// Check the tape of a core proof and give the table that proves those checks.
+fn build(p: beep.recursive.Reduction, replay: Replay, tape: [u8]) -> Vec<field.Fp> fails { Error } {
+    let (r, t, table) = (Reader.new(tape), Duplex.new(), Table { cells: Vec.filled(layout.SIZE, field.Fp.ZERO) })
+    let (layers, messages) = replay_machine(mut r, mut t, p, replay)?
+    for i in 0..2u64 {
+        let opened = open(mut r, p.indices[i], i, p.roots[i])?
+        let weights = beep.eq_table(if i == 0 { p.coins[..7] } else { p.coins[7..12] })
+        let (sum, power) = (field.Ef.ZERO, p.gamma[i].pow(5))
+        for j in 0..p.indices[i].len() {
+            let index = p.indices[i][j]
+            sum = sum.add(power.mul(folded(i, weights, opened.leaf(index)?)))
+            power = power.mul(p.gamma[i])
+            table.path(i, j, index, opened.chain(index)?)?
+        }
+        if sum != p.sums[i] { fail .Relation }
+        if i == 0 {
+            let (poly, last, v) = (r.exts(beep.recursive.LAST)?, beep.eq_table(p.coins[12..]), field.Ef.ZERO)
+            for k in 0..poly.len() { v = v.add(last[k].mul(poly[k])) }
+            if v != p.v { fail .Relation }
+            t.fields(poly)
+        }
+    }
+    if !r.done() || t.inputs.len() != layout.NT || t.state[12..] != p.closing.lanes[..] { fail .Inner }
+    for i in 0..layout.NT { table.permutation(i, t.inputs[i])? }
+    table.lookup(layers, messages)?
+    let Table { cells } = move table
+    cells
+}

@@ -118,12 +118,12 @@ fn free(trees: [Option<u64>]) needs { whir.Accelerator } {
 }
 
 /// A zerocheck on the device, for more than [[TAIL]] rows.
-fn start_rows(height: u64, job: Job, handles: [Option<u64>]) -> Option<u64> needs { Accelerator } fails { RvmError } {
+pub fn start_rows(height: u64, job: Job, handles: [Option<u64>]) -> Option<u64> needs { Accelerator } fails { RvmError } {
     if height > TAIL { Accelerator.start(job, handles)? } else { .None }
 }
 
 /// Fold a session over `pairs` pairs. The last fold that the device takes writes the table and closes the session.
-fn fold_session(
+pub fn fold_session(
     mut session: Option<u64>, coin: field.Ef, pairs: u64, mut table: [field.Ef],
 ) needs { Accelerator } fails { RvmError } {
     let .Some(id) = session else { fail .Statement }

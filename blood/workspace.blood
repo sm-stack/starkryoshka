@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.30"
-    members: ["prover_isa", "statement", "field", "transcript", "merkle", "leanvm_verifier", "leanpcs", "whir", "beep", "chacha", "gkr_keccak", "membership", "rvm", "sdk", "sdk_examples", "interop"]
+    members: ["prover_isa", "statement", "field", "transcript", "merkle", "leanvm_verifier", "leanpcs", "whir", "beep", "chacha", "gkr_keccak", "membership", "rvm", "l1_verifier", "sp1_verifier", "zisk_verifier", "cli", "verifier_examples", "sdk", "sdk_examples", "interop"]
 }

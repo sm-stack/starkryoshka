@@ -1,0 +1,44 @@
+/// Regenerate or replay the ZisK chain. Run it in the directory of the Blood workspace with an output directory.
+namespace verifier_examples.zisk
+
+const ROM: [u64; 4] = [7_446_428_795_450_488_681, 14_079_471_120_546_152_230, 10_336_116_091_114_721_665, 560_677_452_129_968_275]
+
+pub fn run(dir: str) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, beep.Domains, beep.Encoder,
+} fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let execution = zisk_verifier.Execution.new(ROM, std.sys.Fs.read("../adapters/zisk-verifier/fixtures/poseidon2_leaf.bin")?)?
+    let (counts, total) = ("", 0u64)
+    for n in execution.counts() {
+        counts.push(" $n")
+        total += n
+    }
+    std.sys.Stdio.write_out("AIR rows$counts total $total\n")?
+    let key = execution.checked_registration()?
+    let air = zisk_verifier.Vadcop {}
+    let public = statement.PublicInputs { zkvm_id: .Zisk, program_vkey: key.vk(air)?, public_values_hash: execution.hash() }
+    let chain = verifier_examples.Chain.new(air, key, public)?
+    let l = verifier_examples.Layer.open("$dir/zisk.n22")?
+    let leaf = match l.found {
+        .Some(p) => p.clone()
+        .None => provide { zisk_verifier.Prover(execution) } { rvm.late.prove(air, key, public)? }
+    }
+    let (bound, circuit) = rvm.recursion.late.bridge(air, key, public, .Some(leaf))?
+    l.close(leaf)?
+    chain.finish(dir, "zisk", "zisk.bridge.n22", bound, move circuit)?
+}
+
+pub fn main() fails { rvm.RvmError, l1_verifier.Error, std.sys.IoError } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.write_err_bytes("usage: zisk OUTPUT\n")?
+            std.sys.Process.exit(1)
+        }
+        run(args[0])?
+    }
+}

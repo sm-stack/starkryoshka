@@ -1,0 +1,140 @@
+/// Poseidon2 over Goldilocks with the matrices of Horizen Labs, as in `proofman-fields`. Width 16 shares its round keys with
+/// [[transcript.poseidon2]], but not its matrices.
+namespace zisk_verifier
+
+const M4: [[u64; 4]; 4] = [[5, 7, 1, 3], [4, 6, 1, 1], [1, 3, 5, 7], [1, 1, 4, 6]]
+
+@inline(always)
+fn seventh(x: field.Fp) -> field.Fp {
+    let square = x.square()
+    square.square().mul(square).mul(x)
+}
+
+/// [[M4]] on each block of four, plus the sums of equal places over all blocks.
+@inline(always)
+fn external(mut s: [field.Fp]) {
+    let sums: [field.Fp; 4] = [field.Fp.ZERO; 4]
+    for b in 0..s.len() / 4 {
+        let (x, y, z, w) = (s[4 * b], s[4 * b + 1], s[4 * b + 2], s[4 * b + 3])
+        let (t0, t1) = (x.add(y), z.add(w))
+        let (t2, t3) = (y.double().add(t1), w.double().add(t0))
+        let (t4, t5) = (t1.double().double().add(t3), t0.double().double().add(t2))
+        s[4 * b] = t3.add(t5)
+        s[4 * b + 1] = t5
+        s[4 * b + 2] = t2.add(t4)
+        s[4 * b + 3] = t4
+        for i in 0..4u64 { sums[i] = sums[i].add(s[4 * b + i]) }
+    }
+    for i in 0..s.len() { s[i] = s[i].add(sums[i % 4]) }
+}
+
+/// The sum of the state. Adding both halves of the words apart takes one reduction instead of one for each word.
+@inline(always)
+fn total(s: [field.Fp]) -> field.Fp {
+    let (low, high) = (0u64, 0u64)
+    for x in s {
+        let word = x.to_u64()
+        low += word & 0xffff_ffff
+        high += word >> 32
+    }
+    field.Fp.from_u64(high).mul(field.Fp.from_u64(1u64 << 32)).add(field.Fp.from_u64(low))
+}
+
+/// Where a part of the permutation records the states after its full rounds. The state at 64 is the result.
+const SLOTS: [[u64; 4]; 3] = [[16, 32, 48, 64], [38, 64, 0, 0], [16, 64, 0, 0]]
+/// Full rounds of each part and their first key. The keys of the partial rounds start at 64.
+const FULL: [(u64, u64); 3] = [(4, 0), (2, 86), (2, 118)]
+
+/// One of the three parts of the permutation, each in one row: four full rounds, the partial ones and two full ones, and the
+/// last two. `row` receives the values that the row commits to after its input.
+@inline(always)
+fn part_of(mut s: [field.Fp; 16], part: u64, mut row: [field.Fp]) requires part < 3 && row.len() == 64 {
+    if part == 0 { external(mut s) }
+    if part == 1 {
+        for j in 0..22u64 {
+            s[0] = seventh(s[0].add(field.Fp.from_u64(field.poseidon2_keys.KEYS_16[64 + j])))
+            row[16 + j] = s[0]
+            let sum = total(s)
+            for i in 0..16u64 { s[i] = s[i].mul(field.Fp.from_u64(DIAG_16[i])).add(sum) }
+        }
+    }
+    let (rounds, keys) = FULL[part]
+    for round in 0..rounds {
+        for i in 0..16u64 { s[i] = seventh(s[i].add(field.Fp.from_u64(field.poseidon2_keys.KEYS_16[keys + 16 * round + i]))) }
+        external(mut s)
+        let at = SLOTS[part][round]
+        if at < 64 { for i in 0..16u64 { row[at + i] = s[i] } }
+    }
+}
+
+fn permute(mut s: [field.Fp; 16]) {
+    let row: [field.Fp; 64] = [field.Fp.ZERO; 64]
+    for part in 0..3u64 { part_of(mut s, part, mut row) }
+}
+
+/// The permutation of width 8, which only the work check uses.
+fn permute8(mut s: [field.Fp; 8]) {
+    let at = 0u64
+    external(mut s)
+    for round in 0..30u64 {
+        let partial = round >= 4 && round < 26
+        for i in 0..(if partial { 1u64 } else { 8u64 }) {
+            s[i] = seventh(s[i].add(field.Fp.from_u64(KEYS_8[at])))
+            at += 1
+        }
+        if partial {
+            let sum = total(s)
+            for i in 0..8u64 { s[i] = s[i].mul(field.Fp.from_u64(DIAG_8[i])).add(sum) }
+        } else {
+            external(mut s)
+        }
+    }
+}
+
+/// Absorb twelve elements at a time, and carry the first four of the state into its last four.
+fn linear_hash(input: [field.Fp]) -> [field.Fp; 4] {
+    let (s, at): ([field.Fp; 16], u64) = ([field.Fp.ZERO; 16], 0)
+    while at < input.len() {
+        for i in 0..4u64 { s[12 + i] = s[i] }
+        for i in 0..12u64 { s[i] = if at + i < input.len() { input[at + i] } else { field.Fp.ZERO } }
+        permute(mut s)
+        at += 12
+    }
+    [s[0], s[1], s[2], s[3]]
+}
+
+/// The transcript of proofman: a sponge that pads a block with zeros when a challenge is drawn.
+struct Sponge { state: [field.Fp; 16], pending: [field.Fp; 12], filled: u64, left: u64 }
+
+fn Sponge.new() -> Sponge { Sponge { state: [field.Fp.ZERO; 16], pending: [field.Fp.ZERO; 12], filled: 0, left: 0 } }
+
+fn Sponge.update(mut t: Sponge) {
+    for i in 0..4u64 { t.state[12 + i] = t.state[i] }
+    for i in 0..12u64 { t.state[i] = if i < t.filled { t.pending[i] } else { field.Fp.ZERO } }
+    permute(mut t.state)
+    t.filled = 0
+    t.left = 16
+}
+
+fn Sponge.put(mut t: Sponge, input: [field.Fp]) {
+    for x in input {
+        t.pending[t.filled] = x
+        t.filled += 1
+        t.left = 0
+        if t.filled == 12 { t.update() }
+    }
+}
+
+fn Sponge.draw(mut t: Sponge) -> field.Fp {
+    if t.left == 0 { t.update() }
+    t.left -= 1
+    t.state[15 - t.left]
+}
+
+fn Sponge.element(mut t: Sponge) -> field.Ef {
+    let (x, y) = (t.draw(), t.draw())
+    field.Ef.new(x, y, t.draw())
+}
+
+/// Absorb the digest of a list.
+fn Sponge.put_hash(mut t: Sponge, input: [field.Fp]) { t.put(linear_hash(input)) }

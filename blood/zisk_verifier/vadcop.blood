@@ -1,0 +1,293 @@
+/// The release verifier of `zisk-verifier` and `proofman-verifier` 1.4.0-alpha for one stage: the uncompressed Poseidon2
+/// `vadcop_final`. Two stages of 48 and 12 columns and the quotient of 21 over 2^16 rows, DEEP-FRI at rate 1/16 with 54 queries
+/// and 22 bits of work, and trees of arity four with a cap of sixteen nodes.
+///
+/// The generated constraint code of upstream is the table [[QUOTIENT]] here, which the circuit also follows.
+namespace zisk_verifier
+
+const QUERIES: u64 = 54
+/// Logarithms of the domains of the folding steps.
+const STEPS: [u64; 5] = [20, 16, 12, 8, 5]
+/// The constants, both stages, the quotient and the four folding steps: words of a leaf, logarithm of the leaves and levels
+/// below the cap.
+const WIDTHS: [u64; 8] = [47, 48, 12, 21, 48, 48, 48, 24]
+const BITS: [u64; 8] = [20, 20, 20, 20, 16, 12, 8, 5]
+const DEPTHS: [u64; 8] = [8, 8, 8, 8, 6, 4, 2, 1]
+/// Openings of each group, from the row two before the point to the one two after it.
+const GROUPS: [u64; 5] = [1, 2, 106, 20, 1]
+const EVALS: u64 = 130
+/// First evaluation of the seven parts of the quotient.
+const PARTS_AT: u64 = 102
+/// Words of the commitments of both stages and the quotient, and of the evaluations.
+const ROOTS: u64 = HEADER
+const EVALS_AT: u64 = ROOTS + 12
+const TREES_AT: u64 = EVALS_AT + 3 * EVALS
+
+/// One tree with its queries.
+@derive(Copy)
+struct Tree { leaves: [u64], paths: [u64], cap: [u64], index: u64 }
+
+/// First word of a tree. The roots of the folding steps come before the fifth one. Number eight is the terminal layer.
+fn tree_at(t: u64) -> u64 {
+    let at = TREES_AT + (if t >= 4 { 16u64 } else { 0u64 })
+    for i in 0..t { at += QUERIES * (WIDTHS[i] + 12 * DEPTHS[i]) + 64 }
+    at
+}
+
+fn Tree.of(words: [u64], t: u64) -> Tree from { words } {
+    let at = tree_at(t)
+    let paths = at + QUERIES * WIDTHS[t]
+    let cap = paths + QUERIES * 12 * DEPTHS[t]
+    Tree { leaves: words[at..paths], paths: words[paths..cap], cap: words[cap..cap + 64], index: t }
+}
+
+fn elements(words: [u64]) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(words.len())
+    for w in words { out.push(field.Fp.from_u64(w)) }
+    out
+}
+
+fn extensions(words: [u64]) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(words.len() / 3)
+    for i in 0..words.len() / 3 { out.push(extension_at(words, 3 * i)) }
+    out
+}
+
+fn extension_at(words: [u64], at: u64) -> field.Ef {
+    field.Ef.new(field.Fp.from_u64(words[at]), field.Fp.from_u64(words[at + 1]), field.Fp.from_u64(words[at + 2]))
+}
+
+fn node_hash(children: [field.Fp; 16]) -> [field.Fp; 4] {
+    let s = children
+    permute(mut s)
+    [s[0], s[1], s[2], s[3]]
+}
+
+/// Whether the cap has this root. An odd tree has only eight nodes there, and the decoder has checked that the rest is zero.
+fn Tree.capped(t: Tree, root: [u64]) -> bool {
+    let (cap, upper): (Vec<field.Fp>, [field.Fp; 16]) = (elements(t.cap), [field.Fp.ZERO; 16])
+    for i in 0..(if BITS[t.index] % 2 == 0 { 4u64 } else { 2u64 }) {
+        let children: [field.Fp; 16] = [field.Fp.ZERO; 16]
+        for j in 0..16u64 { children[j] = cap[16 * i + j] }
+        let node = node_hash(children)
+        for j in 0..4u64 { upper[4 * i + j] = node[j] }
+    }
+    same(node_hash(upper), root)
+}
+
+fn same(node: [field.Fp; 4], words: [u64]) -> bool {
+    for i in 0..4u64 { if node[i].to_u64() != words[i] { return false } }
+    true
+}
+
+fn Tree.leaf(t: Tree, query: u64) -> [u64] from { t } { t.leaves[WIDTHS[t.index] * query..WIDTHS[t.index] * (query + 1)] }
+
+/// Whether the leaf of a query is at `index`.
+fn Tree.opens(t: Tree, query: u64, index: u64) -> bool {
+    let (node, at, depth) = (linear_hash(elements(t.leaf(query))), index, DEPTHS[t.index])
+    for level in 0..depth {
+        let (children, siblings): ([field.Fp; 16], u64) = ([field.Fp.ZERO; 16], 12 * (query * depth + level))
+        for k in 0..16u64 {
+            let child = k / 4
+            children[k] = if child == at % 4 { node[k % 4] } else {
+                field.Fp.from_u64(t.paths[siblings + k - (if child > at % 4 { 4u64 } else { 0u64 })])
+            }
+        }
+        node = node_hash(children)
+        at /= 4
+    }
+    same(node, t.cap[4 * at..4 * at + 4])
+}
+
+/// The coins: two of the first stage, one each of the second and the quotient, two of the evaluations, those of the folding
+/// steps and the one of the queries. Gives the queried places too, and none without the work.
+struct Coins { c: [field.Ef; 11], queries: [u64; 54] }
+
+fn coins_of(words: [u64]) -> Option<Coins> {
+    let (t, c) = (Sponge.new(), [field.Ef.ZERO; 11])
+    t.put(elements(KEY))
+    t.put_hash(elements(words[2..HEADER]))
+    t.put(elements(words[ROOTS..ROOTS + 4]))
+    c[0] = t.element()
+    c[1] = t.element()
+    t.put(elements(words[ROOTS + 4..ROOTS + 8]))
+    c[2] = t.element()
+    t.put(elements(words[ROOTS + 8..ROOTS + 12]))
+    c[3] = t.element()
+    t.put_hash(elements(words[EVALS_AT..TREES_AT]))
+    c[4] = t.element()
+    c[5] = t.element()
+    let (folds, terminal) = (tree_at(4) - 16, tree_at(8))
+    for i in 0..4u64 {
+        t.put(elements(words[folds + 4 * i..folds + 4 * i + 4]))
+        c[6 + i] = t.element()
+    }
+    t.put_hash(elements(words[terminal..terminal + 96]))
+    c[10] = t.element()
+    let (nonce, work) = (field.Fp.from_u64(words[terminal + 96]), [field.Fp.ZERO; 8])
+    for i in 0..3u64 { work[i] = c[10].c[i] }
+    work[3] = nonce
+    let seed = [work[0], work[1], work[2], nonce]
+    permute8(mut work)
+    if work[0].to_u64() >= 1u64 << 42 { return .None }
+    let (draws, queries): (Sponge, [u64; 54]) = (Sponge.new(), [0; 54])
+    draws.put(seed)
+    let (word, bit) = (draws.draw().to_u64(), 0u64)
+    for q in 0..QUERIES {
+        for j in 0..STEPS[0] {
+            // Each element gives 63 bits.
+            if bit == 63 {
+                word = draws.draw().to_u64()
+                bit = 0
+            }
+            queries[q] |= ((word >> bit) & 1) << j
+            bit += 1
+        }
+    }
+    .Some(Coins { c, queries })
+}
+
+/// Evaluate [[QUOTIENT]] on the claimed evaluations.
+fn quotient_at(words: [u64], c: [field.Ef; 11], evals: [field.Ef], inverse: field.Ef) -> field.Ef {
+    let regs = Vec.filled(45, field.Ef.ZERO)
+    for v in evals { regs.push(v) }
+    for w in words[2..HEADER] { regs.push(field.Ef.from_u64(w)) }
+    for v in c { regs.push(v) }
+    regs.push(inverse)
+    for w in LITERALS { regs.push(field.Ef.from_u64(w)) }
+    for code in QUOTIENT {
+        let (x, y, op) = (regs[(code >> 16) & 0xffff], regs[code >> 32], (code >> 8) & 0xff)
+        regs[code & 0xff] = if op == 0 { x.add(y) } else if op == 1 { x.sub(y) } else { x.mul(y) }
+    }
+    regs[0]
+}
+
+/// The coefficients of a polynomial from its `2^log` values at the powers of [[root_of]].
+fn interpolate(values: [field.Ef], log: u64) -> Vec<field.Ef> requires values.len() == 1u64 << log {
+    let out = Vec.with_capacity<field.Ef>(values.len())
+    for i in 0..values.len() { out.push(values[field.reverse_index(i, log.to_u32())]) }
+    for stage in 1..=log {
+        let (half, omega) = (1u64 << (stage - 1), root_of(stage).inv() ?? field.Fp.ZERO)
+        for block in 0..values.len() >> stage {
+            let twiddle = field.Fp.ONE
+            for j in 0..half {
+                let at = 2 * half * block + j
+                let (x, y) = (out[at], out[at + half].scale(twiddle))
+                out[at] = x.add(y)
+                out[at + half] = x.sub(y)
+                twiddle = twiddle.mul(omega)
+            }
+        }
+    }
+    let count = field.Fp.from_u64(values.len()).inv() ?? field.Fp.ZERO
+    for v in mut out { v = v.scale(count) }
+    out
+}
+
+fn horner(coefficients: [field.Ef], x: field.Ef) -> field.Ef {
+    let sum = field.Ef.ZERO
+    for i in 0..coefficients.len() { sum = sum.mul(x).add(coefficients[coefficients.len() - 1 - i]) }
+    sum
+}
+
+/// What the queries share.
+struct Deep { c: [field.Ef; 11], powers: [field.Ef; 130], sums: [field.Ef; 5], points: [field.Ef; 5] }
+
+fn Deep.new(c: [field.Ef; 11], evals: [field.Ef]) -> Deep {
+    let (d, at, root) = (Deep { c, powers: [field.Ef.ONE; 130], sums: [field.Ef.ZERO; 5], points: [field.Ef.ZERO; 5] }, 0u64, root_of(16))
+    for i in 1..EVALS { d.powers[i] = d.powers[i - 1].mul(c[5]) }
+    for g in 0..5u64 {
+        for i in at..at + GROUPS[g] { d.sums[g] = d.sums[g].add(evals[i].mul(d.powers[OPENINGS[i].to_u64() >> 24])) }
+        at += GROUPS[g]
+        d.points[g] = c[3].scale(root.pow((65534 + g) % 65536))
+    }
+    d
+}
+
+/// Generator of the largest domain. Upstream's roots of unity are not the powers of [[field.Fp.PRIMITIVE_ROOT]].
+const ROOT_20: field.Fp = field.Fp.from_u64(0x1b5c0ad6b72db3a1)
+
+/// Generator of the domain with `2^log` elements.
+fn root_of(log: u64) -> field.Fp requires log <= 20 {
+    let root = ROOT_20
+    for _ in log..20 { root = root.square() }
+    root
+}
+
+/// The first folded polynomial at a queried place, from the opened rows. Gives none if the place is an opening point.
+fn Deep.at(d: Deep, trees: [Tree], query: u64, index: u64) -> Option<field.Ef> {
+    let (x, den, scratch) = (field.Ef.from_base(field.Fp.COSET_SHIFT.mul(root_of(20).pow(index))), [field.Ef.ZERO; 5], [field.Ef.ZERO; 5])
+    for g in 0..5u64 { den[g] = x.sub(d.points[g]) }
+    if (try field.batch_inv_in_place(mut den, mut scratch)) is .Err(_) { return .None }
+    let (sum, at) = (field.Ef.ZERO, 0u64)
+    for g in 0..5u64 {
+        let value = field.Ef.ZERO
+        for i in at..at + GROUPS[g] {
+            let o = OPENINGS[i].to_u64()
+            let (leaf, offset, power) = (trees[o & 0xff].leaf(query), (o >> 8) & 0xff, d.powers[o >> 24])
+            value = value.add(if (o >> 16) & 0xff == 1 {
+                power.scale(field.Fp.from_u64(leaf[offset]))
+            } else {
+                power.mul(extension_at(leaf, offset))
+            })
+        }
+        at += GROUPS[g]
+        sum = sum.mul(d.c[4]).add(value.sub(d.sums[g]).mul(den[g]))
+    }
+    .Some(sum)
+}
+
+/// Follow a query through all folding steps to the terminal layer.
+fn Deep.folds(d: Deep, trees: [Tree], terminal: [field.Ef], query: u64, index: u64, first: field.Ef) -> bool {
+    let value = first
+    for s in 0..4u64 {
+        let (bits, place) = (STEPS[s + 1], index % (1u64 << STEPS[s]))
+        let (at, values) = (place % (1u64 << bits), extensions(trees[4 + s].leaf(query)))
+        if values[place >> bits] != value || !trees[4 + s].opens(query, at) { return false }
+        // The leaf is the coset of the shift to the power 2^(20 - step) times the root to the power `at`.
+        let shift = field.Fp.COSET_SHIFT.pow(1u64 << (20 - STEPS[s])).mul(root_of(STEPS[s]).pow(at))
+        value = horner(interpolate(values, STEPS[s] - bits), d.c[6 + s].scale(shift.inv() ?? field.Fp.ZERO))
+    }
+    terminal[index % 32] == value
+}
+
+/// Whether the words of a decoded leaf satisfy the STARK for their own public values.
+fn stark_holds(words: [u64]) -> bool {
+    let coins = coins_of(words) ?? return false
+    holds_at(words, coins)
+}
+
+/// Everything but the draws and their work.
+fn holds_at(words: [u64], coins: Coins) -> bool {
+    let (c, queries) = (coins.c, coins.queries)
+    let (trees, evals) = (Vec.with_capacity<Tree>(8), extensions(words[EVALS_AT..TREES_AT]))
+    for t in 0..8u64 { trees.push(Tree.of(words, t)) }
+    let folds = tree_at(4) - 16
+    for t in 0..8u64 {
+        let root = if t == 0 { KEY[..] } else if t < 4 { words[ROOTS + 4 * (t - 1)..ROOTS + 4 * t] } else {
+            words[folds + 4 * (t - 4)..folds + 4 * (t - 3)]
+        }
+        if !trees[t].capped(root) { return false }
+    }
+    let terminal = extensions(words[tree_at(8)..tree_at(8) + 96])
+    let d = Deep.new(c, evals)
+    for q in 0..QUERIES {
+        for t in 0..4u64 { if !trees[t].opens(q, queries[q]) { return false } }
+        let first = d.at(trees, q, queries[q]) ?? return false
+        if !d.folds(trees, terminal, q, queries[q], first) { return false }
+    }
+    identity_holds(words, c, evals) && terminal_holds(terminal)
+}
+
+/// Whether the constraints on the claimed evaluations give the claimed quotient.
+fn identity_holds(words: [u64], c: [field.Ef; 11], evals: [field.Ef]) -> bool {
+    let power = c[3].pow(65536)
+    let inverse = power.sub(field.Ef.ONE).inv() ?? field.Ef.ZERO
+    quotient_at(words, c, evals, inverse) == horner(evals[PARTS_AT..PARTS_AT + 7], power)
+}
+
+/// Whether the terminal layer, 32 evaluations at rate 1/16, is a line.
+fn terminal_holds(terminal: [field.Ef]) -> bool {
+    for v in interpolate(terminal, 5)[2..] { if v != field.Ef.ZERO { return false } }
+    true
+}

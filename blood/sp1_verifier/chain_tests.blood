@@ -1,0 +1,236 @@
+/// Replay each layer from the checked-in proofs of the Rust crate, and the relation on every row of the trace.
+namespace sp1_verifier
+
+/// The commitment of the pinned JSON file.
+fn first_public(hash: [u8; 32]) -> [field.Ef; 9] {
+    let (out, words) = ([field.Ef.ZERO; 9], rvm.public_words(statement.PublicInputs { zkvm_id: .Sp1, program_vkey: [0; 32], public_values_hash: hash }))
+    for i in 5..9u64 { out[i] = field.Ef.from_base(words[i]) }
+    out
+}
+
+fn test_bus() -> rvm.late.Lookup<field.Ef> {
+    let a = rvm.Native {}
+    rvm.late.Lookup.new(mut a, field.Ef.new(field.Fp.ONE, field.Fp.TWO, field.Fp.ONE), field.Ef.from_u64(79))
+}
+
+/// The openings at one row of the four tables.
+fn open_row(tables: [[field.Fp]; 4], r: u64) -> [field.Ef; 336] {
+    let out: [field.Ef; 336] = [field.Ef.ZERO; 336]
+    for t in 0..4u64 {
+        for c in 0..rvm.late.OPENINGS {
+            let at = r + c / 64
+            if at < HEIGHT { out[rvm.late.OPENINGS * t + c] = field.Ef.from_base(tables[t][c % 64 * HEIGHT + at]) }
+        }
+    }
+    out
+}
+
+/// The first row at which the relation does not vanish, if any.
+fn first_failure(tables: [[field.Fp]; 4], r: rvm.late.Relation<field.Ef>) -> Option<u64> needs { std.tasks.Tasks } {
+    let size = 4096u64
+    let found = Vec.filled(HEIGHT / size, HEIGHT)
+    std.tasks.par_for_chunks_mut(mut found, 1) { part, mut out =>
+        for i in size * part..size * (part + 1) {
+            let value = Shrink {}.evaluate(open_row(tables, i), r)
+            if value != field.Ef.ZERO {
+                out[0] = i
+                break
+            }
+        }
+    }
+    for i in found { if i != HEIGHT { return .Some(i) } }
+    .None
+}
+
+/// The relation of one row, and its changes.
+struct Mutation { open: [field.Ef; 336], op: u64, r: rvm.late.Relation<field.Ef> }
+
+fn Mutation.reject(m: Mutation, table: u64, col: u64) needs { std.test.Asserts } {
+    let changed = m.open
+    changed[rvm.late.OPENINGS * table + col] = changed[rvm.late.OPENINGS * table + col].add(field.Ef.ONE)
+    assert Shrink {}.evaluate(changed, m.r) != field.Ef.ZERO
+}
+
+fn Mutation.witness(m: Mutation, value: u64) needs { std.test.Asserts } { m.reject(1 + physical(value) / 64, physical(value) % 64) }
+
+fn Mutation.check(m: Mutation) needs { std.test.Asserts } {
+    let op = m.op
+    m.reject(3, 3)
+    m.witness(127)
+    let changed = m.open
+    changed[rvm.late.OPENINGS + physical(36)] = field.Ef.ONE
+    changed[rvm.late.OPENINGS + physical(37)] = field.Ef.from_base(lift(MAX_HI))
+    assert Shrink {}.evaluate(changed, m.r) != field.Ef.ZERO
+    // The last partial matrix uses the previous eight lanes at 26..34.
+    if op > 0 { m.witness(if op == PART + 9 { 26 } else { 0 }) }
+    if op == MUL || op == QUARTIC || op == MIX || op == PART {
+        m.witness(36)
+        m.witness(37)
+        m.witness(limb(0, op == MIX))
+    }
+    if op == PART || op == MUL { m.witness(limb(1, false)) }
+    if op == PART { m.witness(limb(3, false)) }
+    if op == MUL { m.reject(0, 24) }
+    if op == MIX {
+        m.witness(limb(1, true))
+        m.witness(limb(2, true))
+    }
+}
+
+@timeout(ms: 600000)
+test "the relation vanishes on every row and sees every change" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (bytecode, proof) = (load_bytecode()?, load_file("fixtures/shrink.words")?)
+        let Replay { fixed, main, first, hash, rows } = replay(bytecode.code, PROGRAM, .Some(proof), ALL)?
+        assert rows == 933_524 && hash == DIGEST
+        let Replay { fixed: blank, .. } = replay(bytecode.code, PROGRAM, .None, WIRING)?
+        assert fixed == blank
+        let bus = test_bus()
+        let second = sums_of(fixed, main, first, bus)?
+        let zero = field.Ef.ZERO
+        let point = rvm.late.Point { early: rvm.late.Early { bus, rho: zero }, z: zero, w: zero, quotient: zero }
+        let r = rvm.late.Relation { point, bus, alpha: field.Ef.new(field.Fp.TWO, field.Fp.ONE, field.Fp.ONE), public: first_public(hash) }
+        let tables = [fixed[..], main[..], first[..], second[..]]
+        assert first_failure(tables, r) is .None
+        let seen: [bool; 27] = [false; 27]
+        for i in 0..HEIGHT {
+            let op = 0u64
+            for j in 1..=LAST {
+                if fixed[(48 + j % 8) * HEIGHT + i] == field.Fp.ONE && fixed[(56 + j / 8) * HEIGHT + i] == field.Fp.ONE { op = j }
+            }
+            if seen[op] { continue }
+            seen[op] = true
+            Mutation { open: open_row(tables, i), op, r }.check()
+        }
+        assert seen == [true; 27]
+        // A changed witness has no balanced bus.
+        main[5] = main[5].add(field.Fp.ONE)
+        assert (try sums_of(fixed, main, first, bus)) is .Err(.Relation)
+    }
+}
+
+fn hex(text: str) -> [u8; 32] needs { std.test.Asserts } fails { std.Malformed } {
+    let (bytes, out): (Vec<u8>, [u8; 32]) = (std.enc.hex_decode_vec(text)?, [0; 32])
+    assert bytes.len() == 32
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+/// The words of `sp1.json` in order: three programs, the key, the hash of the public values, the outer key and the wiring.
+fn pinned() -> Vec<[u8; 32]> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let (out, parts): (Vec<[u8; 32]>, Vec<str>) = ([], std.text.split(std.sys.Fs.read_text("../adapters/sp1-verifier/fixtures/sp1.json")?, "\"0x"))
+    for i in 1..parts.len() { out.push(hex(std.text.split(parts[i], "\"")[0])?) }
+    assert out.len() == 7
+    out
+}
+
+/// The leaf bridge of an aggregate has more work, and its verifier makes more checks. They fit the same shrink machine.
+fn fits_as_leaf(bridge: rvm.Key<rvm.Layout>, public: statement.PublicInputs) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let strong = rvm.Key { policy: rvm.Policy.AGG_BRIDGE_N22, ..bridge }
+    let shrunk = rvm.recursion.shrink_key(rvm.Policy.AGG_SHRINK_N20, strong)?
+    assert shrunk.layout == rvm.Layout.SHRINK_N20 && shrunk != rvm.recursion.shrink_key(rvm.Policy.AGG_SHRINK_N20, bridge)?
+    let reader = rvm.recursion.ProofReader.blank()
+    let (_, circuit) = rvm.recursion.shrink(strong, public, mut reader)?
+    let used = circuit.required_layout(rvm.Policy.AGG_SHRINK_N20.row_log())
+    assert used.used_rows() == 13_819 && used.digits == 158 && used.gates == 897
+}
+
+@timeout(ms: 1_800_000)
+test "the registered leaf and its chain" {
+    provide { std.tasks.PoolTasks, std.sys.Host, whir.Accelerator.Cpu } {
+        let (bytecode, proof, pins) = (load_bytecode()?, load_file("fixtures/shrink.words")?, pinned()?)
+        let key = registration(bytecode, PROGRAM)?
+        assert key.bytecode.encode() == hex("5df256245a94dcff0337120706e4b0cb6e9f28853d4024fd749eaccb35f3cbd9")?
+        assert key.iv == hex("6ddcf57746ec175b1342710d3465988d4215a3c05d074e002f66a9ee108292ac")?
+        assert key.fixed.root.encode() == pins[6] && key.fixed.first == field.Fp.TWO
+        let public = statement.PublicInputs { zkvm_id: .Sp1, program_vkey: pins[3], public_values_hash: pins[4] }
+        assert key.vk(Shrink {})? == public.program_vkey && public.public_values_hash == DIGEST
+        let leaf = load_file("fixtures/sp1.n26")?
+        rvm.late.verify(Shrink {}, key, public, leaf)?
+        for i in [0u64, leaf.len() / 2, leaf.len() - 1] {
+            leaf[i] ^= 1
+            assert (try rvm.late.verify(Shrink {}, key, public, leaf)) is .Err(_)
+            leaf[i] ^= 1
+        }
+        let (statement_n22, blank) = rvm.recursion.late.bridge(Shrink {}, key, public, .None)?
+        let used = blank.required_layout(rvm.Policy.BRIDGE_N22.row_log())
+        assert used.used_rows() == 48_686 && used.memory * 16 == 27_296
+        let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move blank)?
+        let adapter = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: machine.layout, program: machine.program_digest() }
+        rvm.verify(adapter, statement_n22, load_file("fixtures/sp1.n22")?)?
+        let shrink = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, adapter)?
+        assert shrink.layout == rvm.Layout.SHRINK_N20
+        let inner = rvm.recursion.outer_statement(adapter, statement_n22)
+        rvm.verify(shrink, inner, load_file("fixtures/sp1.n20")?)?
+        let outer = rvm.recursion.outer_statement(shrink, inner)
+        let chain = [key.program(Shrink {})?, adapter.program, shrink.program]
+        for i in 0..3u64 { assert chain[i].encode() == pins[i] }
+        fits_as_leaf(adapter, statement_n22)?
+        assert rvm.registry.chain_vkey(chain, public.program_vkey) == outer.program_vkey && outer.program_vkey == pins[5]
+        l1_verifier.verify_core(outer, load_file("fixtures/sp1.n19")?)?
+        let last = load_file("fixtures/sp1.bin")?
+        assert last.len() == 38_976
+        l1_verifier.verify(outer, last)?
+        for zkvm_id in [statement.ZkVmId.Zisk, statement.ZkVmId.LeanVm] {
+            let wrong = statement.PublicInputs { zkvm_id, ..public }
+            assert (try rvm.late.verify(Shrink {}, key, wrong, leaf)) == .Err(.Statement)
+            assert (try rvm.recursion.late.bridge(Shrink {}, key, wrong, .None)) is .Err(.Statement)
+            assert (try l1_verifier.verify(statement.PublicInputs { zkvm_id, ..outer }, last)) is .Err(_)
+        }
+        let wrong = outer.clone()
+        wrong.program_vkey[0] ^= 1
+        assert (try l1_verifier.verify(wrong, last)) is .Err(_)
+        let wrong = outer.clone()
+        wrong.public_values_hash[0] ^= 1
+        assert (try l1_verifier.verify(wrong, last)) is .Err(_)
+        last[5040] ^= 1
+        assert (try l1_verifier.verify(outer, last)) is .Err(_)
+    }
+}
+
+/// The chain down to the input of a layer, from the pinned key and without a new registration.
+struct Chain { leaf: rvm.late.Key, public: statement.PublicInputs, adapter: rvm.Key<rvm.Layout>, statement_n22: statement.PublicInputs }
+
+fn Chain.pinned() -> Chain
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    let pins = pinned()?
+    let root = transcript.poseidon2.Digest.decode(pins[6]) ?? fail .Encoding
+    let leaf = key(PROGRAM, rvm.late.Commitment { root, first: field.Fp.TWO })
+    let public = statement.PublicInputs { zkvm_id: .Sp1, program_vkey: pins[3], public_values_hash: pins[4] }
+    let (statement_n22, blank) = rvm.recursion.late.bridge(Shrink {}, leaf, public, .None)?
+    let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move blank)?
+    let adapter = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: machine.layout, program: machine.program_digest() }
+    Chain { leaf, public, adapter, statement_n22 }
+}
+
+@timeout(ms: 1_800_000)
+test "the bridge reproduces the proof of the Rust crate" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu } {
+        let (c, leaf) = (Chain.pinned()?, load_file("fixtures/sp1.n26")?)
+        let (bound, circuit) = rvm.recursion.late.bridge(Shrink {}, c.leaf, c.public, .Some(leaf))?
+        let machine = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, move circuit)?
+        assert bound == c.statement_n22 && machine.program_digest() == c.adapter.program
+        assert rvm.prove(c.adapter, bound, machine.trace())? == load_file("fixtures/sp1.n22")?
+    }
+}
+
+@timeout(ms: 1_800_000)
+test "the shrink layers reproduce the proofs of the Rust crate" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu
+    } {
+        let (c, bytes) = (Chain.pinned()?, load_file("fixtures/sp1.n22")?)
+        let reader = rvm.recursion.ProofReader.new(bytes)
+        let (inner, circuit) = rvm.recursion.shrink(c.adapter, c.statement_n22, mut reader)?
+        let machine = rvm.recursion.complete(rvm.Policy.SHRINK_N20, move circuit)?
+        let shrink = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, c.adapter)?
+        assert machine.program_digest() == shrink.program
+        let n20 = rvm.prove(shrink, inner, machine.trace())?
+        assert n20 == load_file("fixtures/sp1.n20")?
+        let (outer, table) = rvm.fixed.materialize(shrink.program, inner, n20)?
+        let n19 = l1_verifier.prove_core(outer, move table)?
+        assert n19 == load_file("fixtures/sp1.n19")?
+        assert l1_verifier.prove(outer, n19)? == load_file("fixtures/sp1.bin")?
+    }
+}

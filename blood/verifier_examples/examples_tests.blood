@@ -1,0 +1,56 @@
+namespace verifier_examples
+
+fn rust(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("../$path")? }
+
+// The proofs have no masks, so each route gives the bytes that the Rust crate has checked in.
+@timeout(ms: 1_800_000)
+test "the fixed circuits reproduce the pinned proofs of their routes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        let tmp = std.test.TempDir.with_prefix("starkryoshka")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        provide { std.sys.Stdio.Capture } {
+            for route in ["prepare-counter", "counter", "production", "leanvm"] { verifier_examples.vmless.run(route, dir)? }
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("counter accepted, mutations rejected\n")
+        }
+        for route in ["counter", "production", "leanvm"] {
+            assert std.sys.Fs.read("$dir/$route.bin")? == rust("core/l1-verifier/fixtures/vmless/$route.bin")?
+        }
+    }
+}
+
+@timeout(ms: 1_800_000)
+test "both registered chains replay from their files and prove what is missing" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+        beep.Domains.Hashed, beep.Encoder.Cpu,
+    } {
+        for (name, files) in [
+            ("sp1", ["sp1.n26", "sp1.n22", "sp1.n20", "sp1.n19"]), ("zisk", ["zisk.n22", "zisk.bridge.n22", "zisk.n20", "zisk.n19"]),
+        ] {
+            let tmp = std.test.TempDir.with_prefix("starkryoshka")?
+            defer tmp.close_quiet()
+            let (dir, base) = (tmp.path(), "adapters/$name-verifier/fixtures")
+            for file in files { std.sys.Fs.write("$dir/$file", rust("$base/$file")?)? }
+            provide { std.sys.Stdio.Capture } {
+                // The second run finds every file, and compares the registration.
+                for _ in 0..2u64 {
+                    if name == "sp1" { verifier_examples.sp1.run(dir, false)? } else { verifier_examples.zisk.run(dir)? }
+                }
+            }
+            for file in ["$name.bin", "$name.json"] { assert std.sys.Fs.read("$dir/$file")? == rust("$base/$file")? }
+            // A changed layer is refused, not replaced.
+            let changed = rust("$base/$name.n20")?
+            changed[1000] ^= 1
+            std.sys.Fs.write("$dir/$name.n20", changed)?
+            provide { std.sys.Stdio.Capture } {
+                let result: Option<()> = if name == "sp1" { try verifier_examples.sp1.run(dir, false) } else { try verifier_examples.zisk.run(dir) }
+                assert result is .None
+            }
+            assert std.sys.Fs.read("$dir/$name.n20")? == changed
+        }
+    }
+}

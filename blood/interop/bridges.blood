@@ -76,7 +76,7 @@ priv fn job(i: u64, more: bool, key: rvm.late.Key) -> str fails { rvm.RvmError }
 
 /// Key and program of the first proof, the programs of a leaf of four, and with `both` the two bridges with the machines
 /// above them.
-priv fn programs<A: rvm.late.Air>(name: str, air: A, key: rvm.late.Key, both: bool) -> str fails { rvm.RvmError } {
+fn programs<A: rvm.late.Air>(name: str, air: A, key: rvm.late.Key, both: bool) -> str fails { rvm.RvmError } {
     let (out, vk) = ("", key.vk(air)?)
     let all = vk[..].to_vec()
     all.push_bytes(key.program(air)?.encode())
@@ -199,7 +199,7 @@ pub fn proofs(mut out: str, mut rng: interop.vectors.Rng) needs {
     std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
     leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
 } fails {
-    rvm.RvmError, beep.Error, membership.Error, gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError,
+    rvm.RvmError, l1_verifier.Error, membership.Error, gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError,
     std.sys.IoError, std.Malformed,
 } {
     provide { rvm.Accelerator.Cpu, leanvm_verifier.Trace.Off } {
@@ -217,7 +217,7 @@ priv fn aggregates(
 ) needs {
     std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
     rvm.Accelerator,
-} fails { rvm.RvmError, beep.Error } {
+} fails { rvm.RvmError, l1_verifier.Error } {
     let (claim, m) = rvm.aggregate.aggregate([child(one), child(two)])?
     let proof = rvm.prove(rvm.aggregate.Aggregate.KEY, claim, m.trace())?
     top(mut out, batch_bytes([one, two]), rvm.aggregate.Aggregate.KEY, claim, proof)?
@@ -373,7 +373,7 @@ priv fn top<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
 ) needs {
     std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
     rvm.Accelerator,
-} fails { rvm.RvmError, beep.Error } {
+} fails { rvm.RvmError, l1_verifier.Error } {
     interop.exchange.record(mut out, "bridge.aggregate", [batch, proof])
     let reader = rvm.recursion.ProofReader.new(proof)
     let (outer, circuit) = rvm.recursion.shrink(key, claim, mut reader)?
@@ -383,7 +383,7 @@ priv fn top<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
     interop.exchange.record(mut out, "bridge.normalized", [batch, bytes])
     let (public, table) = rvm.fixed.materialize(above.program, outer, bytes)?
     interop.vectors.hashed(mut out, "bridge.core", interop.vectors.encode(table))
-    interop.exchange.record(mut out, "bridge.l1", [batch, interop.rvm.prove_core(public, move table)?])
+    interop.exchange.record(mut out, "bridge.l1", [batch, l1_verifier.prove_core(public, move table)?])
 }
 
 /// Whether a record of this module holds. None for a malformed one.
@@ -435,7 +435,7 @@ priv fn top_holds<M: rvm.Air + std.Copy>(
             let above = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20, program }
             .Some((try rvm.verify(above, rvm.recursion.outer_statement(key, claim), proof)).is_ok())
         }
-        "l1" => interop.rvm.core_holds(l1, proof)
+        "l1" => .Some((try l1_verifier.verify_core(l1, proof)).is_ok())
         _ => .None
     }
 }

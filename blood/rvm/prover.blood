@@ -100,7 +100,7 @@ fn Zerocheck.samples<M: Air + std.Shareable>(
 }
 
 /// The sum of the partial results of all tasks.
-fn sum_samples(partial: [field.Ef]) -> [field.Ef; 9] {
+pub fn sum_samples(partial: [field.Ef]) -> [field.Ef; 9] {
     let out: [field.Ef; 9] = [field.Ef.ZERO; 9]
     for i in 0..partial.len() { out[i % 9] = out[i % 9].add(partial[i]) }
     out
@@ -133,14 +133,14 @@ fn Zerocheck.fold<M: Air + std.Shareable>(
 struct FinalRow { point: Vec<field.Ef>, claim: field.Ef, opened: [field.Ef; 126] }
 
 /// The weights of the next round: the sums of adjacent pairs.
-fn halve(mut eq: Vec<field.Ef>) {
+pub fn halve(mut eq: Vec<field.Ef>) {
     let n = eq.len() / 2
     for i in 0..n { eq[i] = eq[2 * i].add(eq[2 * i + 1]) }
     eq.truncate(n)
 }
 
 /// Complete the samples of a round with the value that follows from the claim.
-fn complete_samples(mut v: [field.Ef; 9], claim: field.Ef, rho: field.Ef) {
+pub fn complete_samples(mut v: [field.Ef; 9], claim: field.Ef, rho: field.Ef) {
     if rho.inv() is .Some(inv) { v[1] = v[0].add(claim.sub(v[0]).mul(inv)) } else { v[0] = claim }
 }
 

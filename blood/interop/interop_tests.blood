@@ -14,7 +14,7 @@ test "every vector equals the output of Rust" {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
     } {
         let want = std.sys.Fs.read_text("interop/fixtures/vectors.txt")?
-        assert std.text.lines(want).len() == 587
+        assert std.text.lines(want).len() == 614
         same(interop.vectors.all()?, want)
     }
 }
@@ -32,7 +32,7 @@ test "openings and nonces equal the output of Rust" {
 test "proofs from Rust verify and tampered copies do not" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
-        assert interop.exchange.verify(proofs, interop.leanvm.Guest.none(), interop.client.Circuits.none())? == interop.exchange.Tally { records: 36, tampered: 6291 }
+        assert interop.exchange.verify(proofs, interop.exchange.Programs.none())? == interop.exchange.Tally { records: 36, tampered: 6291 }
     }
 }
 
@@ -45,7 +45,7 @@ test "client proofs equal the output of Rust, verify, and tampered copies do not
         let circuits = interop.client.Circuits.load()?
         let proofs = interop.client.prove(1, circuits)?
         same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/client_proofs.txt")?)
-        assert interop.exchange.verify(records_of(proofs), interop.leanvm.Guest.none(), circuits)? == interop.exchange.Tally { records: 30, tampered: 5413 }
+        assert interop.exchange.verify(records_of(proofs), interop.exchange.Programs.of(move circuits))? == interop.exchange.Tally { records: 30, tampered: 5413 }
     }
 }
 
@@ -66,11 +66,12 @@ priv fn check_cores(package: str, tally: interop.exchange.Tally) needs {
     std.test.Asserts, std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
 } fails {
     whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
-    rvm.RvmError, gkr_keccak.ProverError, gkr_keccak.BuildError, interop.exchange.Refusal,
+    rvm.RvmError, gkr_keccak.ProverError, gkr_keccak.BuildError, interop.exchange.Refusal, l1_verifier.Error,
 } {
     let proofs = interop.cores.prove(package, 1)?
     same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/${package}_proofs.txt")?)
-    assert interop.exchange.verify(records_of(proofs), interop.leanvm.Guest.none(), interop.client.Circuits.none())? == tally
+    let records = records_of(proofs)
+    assert interop.exchange.verify(records, interop.exchange.Programs.needed(records)?)? == tally
 }
 
 @timeout(ms: 120000)
@@ -104,6 +105,30 @@ test "proofs of the recursive machine equal the output of Rust, verify, and tamp
     } { check_cores("rvm", interop.exchange.Tally { records: 10, tampered: 1652 })? }
 }
 
+// A chain from a random start, which the verifier of the L1 contract accepts at the end.
+@timeout(ms: 600000)
+test "a chain up to the L1 verifier equals the output of Rust, verifies, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_cores("l1", interop.exchange.Tally { records: 3, tampered: 391 })? }
+}
+
+@timeout(ms: 600000)
+test "the chain of ZisK equals the output of Rust, verifies, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_cores("zisk", interop.exchange.Tally { records: 6, tampered: 835 })? }
+}
+
+// The first proof is over 2^26 cells and needs 3.5 GB.
+@timeout(ms: 1200000)
+@tag("slow")
+test "the chain of SP1 equals the output of Rust, verifies, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_cores("sp1", interop.exchange.Tally { records: 6, tampered: 835 })? }
+}
+
 test "a proof with a wrong root is refused" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
@@ -113,7 +138,7 @@ test "a proof with a wrong root is refused" {
         fields[3] = std.text.split(lines[1], " ")[3].clone()
         assert good != fields[3]
         lines[2] = std.text.join(fields, " ")
-        let refused = try interop.exchange.verify(std.text.join(lines, "\n"), interop.leanvm.Guest.none(), interop.client.Circuits.none())
+        let refused = try interop.exchange.verify(std.text.join(lines, "\n"), interop.exchange.Programs.none())
         assert refused == .Err(interop.exchange.Refusal.Rejected { record: 2 })
     }
 }

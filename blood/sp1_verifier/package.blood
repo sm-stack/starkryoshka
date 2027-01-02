@@ -1,0 +1,12 @@
+Package {
+    name: "sp1_verifier"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "statement" }
+        Dep { name: "transcript" }
+        Dep { name: "whir" }
+        Dep { name: "rvm" }
+        Dep { name: "beep" }
+        Dep { name: "l1_verifier" }
+    ]
+}

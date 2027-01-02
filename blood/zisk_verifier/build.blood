@@ -1,0 +1,317 @@
+/// Compile the release verifier into the fixed and main tables. Index zero is the constrained zero wire. Only ROM and setup
+/// data become constants.
+namespace zisk_verifier
+
+const HEIGHT: u64 = 1 << 16
+// A cubic element is three wires and a digest four.
+const NIL: [u64; 3] = [0; 3]
+const UNIT: [u64; 3] = [1, 0, 0]
+
+/// An instruction with its wires. A row of the permutation has its states instead.
+struct Row { op: u64, inputs: [u64; 24], extra: [field.Fp; 64] }
+
+struct Builder {
+    values: Vec<field.Fp>
+    constants: Map<u64, u64>
+    rows: Vec<Row>
+    /// For each packed operation its last row, and the wires in it. None stands for a full one.
+    open: [(u64, u64); 3]
+    failed: bool
+}
+
+/// Wires zero and one have these values.
+fn Builder.new() -> Builder {
+    let b = Builder { values: [], constants: Map.new(), rows: [], open: [(0, 0); 3], failed: false }
+    let _ = b.constant(0)
+    let _ = b.constant(1)
+    b
+}
+
+fn Builder.wire(mut b: Builder, x: field.Fp) -> u64 {
+    b.values.push(x)
+    b.values.len() - 1
+}
+
+fn Builder.value(b: Builder, x: [u64; 3]) -> field.Ef { field.Ef.new(b.values[x[0]], b.values[x[1]], b.values[x[2]]) }
+
+fn Builder.element(mut b: Builder, x: field.Ef) -> [u64; 3] { [b.wire(x.c[0]), b.wire(x.c[1]), b.wire(x.c[2])] }
+
+/// Start a row. Gives its index.
+fn Builder.row(mut b: Builder, op: u64, inputs: [u64]) -> u64 {
+    let r = Row { op, inputs: [0; 24], extra: [field.Fp.ZERO; 64] }
+    for i in 0..inputs.len() { r.inputs[i] = inputs[i] }
+    b.rows.push(move r)
+    b.rows.len() - 1
+}
+
+/// Append to the row in progress, which takes `limit` wires.
+fn Builder.pack(mut b: Builder, op: u64, wires: [u64], limit: u64) {
+    let (slot, none): (u64, [u64; 0]) = (op - CONST, [])
+    let (at, offset) = b.open[slot]
+    if offset == 0 { at = b.row(op, none) }
+    for i in 0..wires.len() { b.rows[at].inputs[offset + i] = wires[i] }
+    let end = offset + wires.len()
+    b.open[slot] = (at, if end < limit { end } else { 0 })
+}
+
+fn Builder.constant(mut b: Builder, v: u64) -> u64 {
+    if (try b.constants.get(v)) is .Ok(w) { return w }
+    let w = b.wire(field.Fp.from_u64(v))
+    b.constants.insert(v, w)
+    b.pack(CONST, [w], 6)
+    w
+}
+
+/// `x y + z`.
+fn Builder.base(mut b: Builder, x: u64, y: u64, z: u64) -> u64 {
+    let v = b.wire(b.values[x].mul(b.values[y]).add(b.values[z]))
+    b.pack(BASE, [x, y, z, v], PORTS)
+    v
+}
+
+fn Builder.assert_equal(mut b: Builder, x: u64, y: u64) {
+    b.failed = b.failed || b.values[x] != b.values[y]
+    b.pack(BASE, [x, 1, 0, y], PORTS)
+}
+
+fn Builder.equal(mut b: Builder, x: [u64], y: [u64]) requires x.len() == y.len() {
+    for i in 0..x.len() { b.assert_equal(x[i], y[i]) }
+}
+
+/// `x y + z` in the extension field.
+fn Builder.fma(mut b: Builder, x: [u64; 3], y: [u64; 3], z: [u64; 3]) -> [u64; 3] {
+    let out = b.element(b.value(x).mul(b.value(y)).add(b.value(z)))
+    b.pack(CUBIC, [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2], out[0], out[1], out[2]], PORTS)
+    out
+}
+
+fn Builder.mul(mut b: Builder, x: [u64; 3], y: [u64; 3]) -> [u64; 3] { b.fma(x, y, NIL) }
+
+fn Builder.sub(mut b: Builder, x: [u64; 3], y: [u64; 3]) -> [u64; 3] {
+    let minus = b.constant(field.Fp.MINUS_ONE.to_u64())
+    b.fma(y, [minus, 0, 0], x)
+}
+
+fn Builder.inverse(mut b: Builder, x: [u64; 3]) -> [u64; 3] {
+    let v = b.element(b.value(x).inv() ?? field.Ef.ZERO)
+    let product = b.mul(x, v)
+    b.equal(product, UNIT)
+    v
+}
+
+/// The `n` lowest bits, which are all. A draw of 64 bits is below `p - 1`.
+fn Builder.bits(mut b: Builder, x: u64, n: u64) -> Vec<u64> {
+    let (raw, two) = (b.values[x].to_u64(), b.constant(2))
+    let (out, sum) = (Vec.filled(n, 0u64), 0u64)
+    for k in 0..n {
+        let i = n - 1 - k
+        let bit = b.wire(field.Fp.from_u64((raw >> i) & 1))
+        b.pack(BASE, [bit, bit, 0, bit], PORTS)
+        out[i] = bit
+        sum = b.base(sum, two, bit)
+        if n == 64 && i == 32 {
+            // Reject high = 0xffffffff. This also excludes the one canonical draw p-1, as in Track 2.
+            let offset = b.constant(field.Fp.from_u64(0xffff_ffff).neg().to_u64())
+            let delta = b.base(sum, 1, offset)
+            let _ = b.inverse([delta, 0, 0])
+        }
+    }
+    b.assert_equal(sum, x)
+    out
+}
+
+/// The number with these two bits.
+fn Builder.digit(b: Builder, low: u64, high: u64) -> u64 {
+    (if b.values[low] == field.Fp.ONE { 1u64 } else { 0u64 }) + (if b.values[high] == field.Fp.ONE { 2u64 } else { 0u64 })
+}
+
+/// One of four digests.
+fn Builder.select(mut b: Builder, children: [u64; 16], low: u64, high: u64) -> [u64; 4] {
+    let (index, out): (u64, [u64; 4]) = (b.digit(low, high), [0; 4])
+    for j in 0..4u64 { out[j] = b.wire(b.values[children[index * 4 + j]]) }
+    let i = b.row(SELECT, children)
+    b.rows[i].inputs[16] = low
+    b.rows[i].inputs[17] = high
+    for j in 0..4u64 { b.rows[i].inputs[18 + j] = out[j] }
+    out
+}
+
+fn Builder.permute(mut b: Builder, input: [u64; 16]) -> [u64; 16] {
+    let (state, out, none): ([field.Fp; 16], [u64; 16], [u64; 0]) = ([field.Fp.ZERO; 16], [0; 16], [])
+    for i in 0..16u64 { state[i] = b.values[input[i]] }
+    for part in 0..3u64 {
+        let i = if part == 0 { b.row(PERM, input) } else { b.row(PERM + part, none) }
+        for j in 0..16u64 { b.rows[i].extra[j] = state[j] }
+        part_of(mut state, part, mut b.rows[i].extra)
+    }
+    for i in 0..16u64 { out[i] = b.wire(state[i]) }
+    let _ = b.row(0, out)
+    out
+}
+
+/// Ports of an operation that are on the bus.
+fn ports_of(op: u64) -> u64 {
+    match op { PERM | 0 => 16, CONST => 6, PUBLIC => 4, SELECT => 22, _ => if op > PERM { 0 } else { PORTS } }
+}
+
+/// Lay out the rows. Rejects an unsatisfied instruction and a trace that is too long.
+fn Builder.finish(b: Builder, hash: [u64; 4], rom: [u64; 4]) -> Execution fails { rvm.RvmError } {
+    if b.failed || b.rows.len() > HEIGHT { fail .Relation }
+    let (fixed, main) = (Vec.filled(HEIGHT * 64, field.Fp.ZERO), Vec.filled(HEIGHT * 64, field.Fp.ZERO))
+    fixed[FIRST * HEIGHT] = field.Fp.ONE
+    // The cell that counts the uses of each wire. No port has the address zero.
+    let (sender, counts): (Vec<u64>, [u64; 9]) = (Vec.filled(b.values.len(), 0u64), [0; 9])
+    for i in 0..b.rows.len() {
+        let op = b.rows[i].op
+        if op != 0 { fixed[op * HEIGHT + i] = field.Fp.ONE }
+        counts[if op != 0 { op - CONST } else { 8 }] += 1
+        for j in 0..64u64 { main[j * HEIGHT + i] = b.rows[i].extra[j] }
+        for j in 0..ports_of(op) {
+            let (w, at) = (b.rows[i].inputs[j], j * HEIGHT + i)
+            main[at] = b.values[w]
+            fixed[at] = field.Fp.from_u64(w + 1)
+            if op == CONST { fixed[at + 48 * HEIGHT] = b.values[w] }
+            let weight = at + PORTS * HEIGHT
+            if sender[w] == 0 {
+                sender[w] = weight
+            } else {
+                fixed[weight] = field.Fp.ONE
+                fixed[sender[w]] = fixed[sender[w]].sub(field.Fp.ONE)
+            }
+        }
+    }
+    let lanes = [b.values[hash[0]], b.values[hash[1]], b.values[hash[2]], b.values[hash[3]]]
+    Execution { fixed: move fixed, main: move main, rom, counts, hash: transcript.poseidon2.Digest { lanes }.encode() }
+}
+
+/// A complete, fixed-schedule trace for one ZisK ROM.
+pub struct Execution { priv fixed: Vec<field.Fp>, priv main: Vec<field.Fp>, priv rom: [u64; 4], priv counts: [u64; 9], priv hash: [u8; 32] }
+
+/// Compile the proof after native verification. Refuses invalid leaves, inconsistent arithmetic and capacity overflow.
+pub fn Execution.new(rom: [u64; 4], proof: [u8]) -> Execution fails { rvm.RvmError } {
+    let _ = verify(rom, proof) catch { _ => fail .Relation }
+    let words = decode(proof) catch { _ => fail .Encoding }
+    compile(rom, words, false)?
+}
+
+fn compile(rom: [u64; 4], words: [u64], blank: bool) -> Execution fails { rvm.RvmError } {
+    let b = Builder.new()
+    let hash = b.run(rom, words)?
+    let _ = b.row(PUBLIC, hash)
+    if blank { b.failed = false }
+    b.finish(hash, rom)?
+}
+
+fn blank_execution(rom: [u64; 4]) -> Execution fails { rvm.RvmError } { compile(rom, Vec.filled(SIZE / 8, 0u64), true)? }
+
+/// Commit the wiring derived from a blank proof, independent of all prover inputs. Rejects an unsupported shape or failed
+/// commitment.
+pub fn registration(
+    rom: [u64; 4],
+) -> rvm.late.Key needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } { blank_execution(rom)?.key()? }
+
+/// Check the full fixed table against the independently compiled blank program before committing the latter for registration.
+/// Rejects inconsistent wiring or a failed registration.
+pub fn Execution.checked_registration(
+    e: Execution,
+) -> rvm.late.Key needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    let blank = blank_execution(e.rom)?
+    if blank.fixed != e.fixed { fail .Statement }
+    blank.key()?
+}
+
+/// Keep the independently compiled wiring commitment for proving too.
+pub fn Execution.checked_registration_with_fixed(
+    e: Execution,
+) -> (rvm.late.Key, rvm.late.FixedCommitment)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, whir.Accelerator } fails { rvm.RvmError } {
+    let Execution { fixed, .. } = blank_execution(e.rom)?
+    if fixed != e.fixed { fail .Statement }
+    let handle = rvm.late.FixedCommitment.new(Vadcop {}, move fixed, .None)?
+    (key_with(e.rom, handle.commitment()), move handle)
+}
+
+/// Commit this trace's fixed columns for comparison with registration. Rejects a failed commitment.
+pub fn Execution.key(
+    e: Execution,
+) -> rvm.late.Key needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    key_with(e.rom, rvm.late.fixed_commitment(Vadcop {}, e.fixed)?)
+}
+
+fn digest_of(words: [u64; 4]) -> transcript.poseidon2.Digest {
+    transcript.poseidon2.Digest {
+        lanes: [field.Fp.from_u64(words[0]), field.Fp.from_u64(words[1]), field.Fp.from_u64(words[2]), field.Fp.from_u64(words[3])],
+    }
+}
+
+fn key_with(rom: [u64; 4], fixed: rvm.late.Commitment) -> rvm.late.Key {
+    rvm.late.Key { bytecode: digest_of(rom), iv: digest_of(KEY).encode(), fixed }
+}
+
+/// Digest of the 64 checked output words.
+pub fn Execution.hash(e: Execution) -> [u8; 32] { e.hash }
+
+/// Occupied rows by instruction, from constants through permutation outputs.
+pub fn Execution.counts(e: Execution) -> [u64; 9] { e.counts }
+
+fn Execution.base_tables(e: Execution) -> rvm.late.BaseTables {
+    let rows = 0u64
+    for n in e.counts { rows += n }
+    rvm.late.BaseTables { fixed: e.fixed.clone(), main: e.main.clone(), rows, wiring: .None }
+}
+
+/// The sums of two ports each.
+@derive(Copy)
+struct Ports { fixed: [field.Fp], main: [field.Fp], beta: field.Ef, square: field.Ef, gamma: field.Ef }
+
+impl rvm.Filler for Ports {
+    fn fill(f: Ports, start: u64, mut rows: [field.Fp], mut sums: [field.Ef]) fails { rvm.RvmError } {
+        // One inversion per block. Omit zero-count ports even when their unused pole vanishes, just as in the scalar sum.
+        let den = Vec.filled(PORTS * sums.len(), field.Ef.ONE)
+        for i in 0..sums.len() {
+            for k in 0..PORTS {
+                let at = k * HEIGHT + start + i
+                if f.fixed[at + PORTS * HEIGHT] == field.Fp.ZERO { continue }
+                den[PORTS * i + k] = f.gamma.add(f.beta.scale(f.main[at])).add(f.square.scale(f.fixed[at]))
+            }
+        }
+        let scratch = Vec.filled(den.len(), field.Ef.ZERO)
+        field.batch_inv_in_place(mut den, mut scratch) catch { _ => fail .Relation }
+        for i in 0..sums.len() {
+            let sum = field.Ef.ZERO
+            for j in 0..PORTS / 2 {
+                let pair = field.Ef.ZERO
+                for k in 2 * j..2 * j + 2 { pair = pair.add(den[PORTS * i + k].scale(f.fixed[(k + PORTS) * HEIGHT + start + i])) }
+                for c in 0..3u64 { rows[rvm.COLS * i + 3 + 3 * j + c] = pair.c[c] }
+                sum = sum.add(pair)
+            }
+            sums[i] = sum
+        }
+    }
+}
+
+/// The only lookup table. Rejects a bus that does not balance, and a pole.
+fn ports_table(
+    fixed: [field.Fp], main: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+) -> Vec<field.Fp> needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (table, sum) = rvm.lookup_table(HEIGHT, Ports { fixed, main, beta: bus.powers[1], square: bus.powers[2], gamma: bus.gamma })?
+    if sum != field.Ef.ZERO { fail .Relation }
+    table
+}
+
+/// The tables of a verified leaf. Native cubic arithmetic needs no binary quotient or second bus.
+pub layer Prover(e: view Execution): rvm.late.Prover needs { std.tasks.Tasks } {
+    fn cell_count() -> Option<u64> { .None }
+    fn base(registered: Option<rvm.late.Wiring>) -> rvm.late.BaseTables fails { rvm.RvmError } { e.base_tables() }
+    fn prepare() -> rvm.late.Prepared fails { rvm.RvmError } { rvm.late.Prepared { base: e.base_tables(), first: .None } }
+    fn quotient(early: rvm.late.Early<field.Ef>) -> Vec<field.Ef> fails { rvm.RvmError } {
+        Vec.filled(rvm.late.QUOTIENT, field.Ef.ZERO)
+    }
+    fn first(base: rvm.late.Columns, point: rvm.late.Point<field.Ef>) -> Vec<field.Fp> fails { rvm.RvmError } {
+        ports_table(e.fixed, e.main, point.early.bus)?
+    }
+    fn second(
+        base: rvm.late.Columns, point: rvm.late.Point<field.Ef>, first: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+    ) -> Vec<field.Fp> fails { rvm.RvmError } { Vec.filled(HEIGHT * 64, field.Fp.ZERO) }
+    fn release(move base: rvm.late.BaseTables) {}
+}

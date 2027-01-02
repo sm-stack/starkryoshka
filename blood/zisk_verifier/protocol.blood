@@ -1,0 +1,358 @@
+/// PIL2 transcript, cap authentication, OOD quotient and DEEP-FRI in the circuit. The transport order is fixed by the release
+/// verifier.
+///
+/// The order of the instructions fixes the wiring, and so the key. It is that of the Rust crate.
+namespace zisk_verifier
+
+/// Check the shape of the tables before indexing, even when compiling a blank registration.
+fn valid_tables(code: [u64], literals: [u64], openings: [u32]) -> bool {
+    if code.len() != 3378 || literals.len() != 192 || openings.len() != EVALS { return false }
+    for v in literals { if v >= field.MODULUS { return false } }
+    // Only challenges 0..=2 enter the quotient. The sole reciprocal is in the final multiplication.
+    let (written, last): ([bool; 45], u64) = ([false; 45], code.len() - 1)
+    if code[last] != 0x00ff_0000_0200 { return false }
+    for i in 0..last {
+        let (dst, op) = (code[i] & 0xff, (code[i] >> 8) & 0xff)
+        for source in [(code[i] >> 16) & 0xffff, code[i] >> 32] {
+            if source < 45 {
+                if !written[source] { return false }
+            } else if source >= 247 && source < 256 || source >= 256 + literals.len() { return false }
+        }
+        if dst >= 45 || op > 2 { return false }
+        written[dst] = true
+    }
+    if !written[0] { return false }
+    let at = 0u64
+    for count in GROUPS {
+        let seen: [bool; 130] = [false; 130]
+        for i in at..at + count {
+            let o = openings[i].to_u64()
+            let (bucket, offset, dim, col) = (o & 0xff, (o >> 8) & 0xff, (o >> 16) & 0xff, o >> 24)
+            if bucket >= 4 || col >= EVALS || seen[col] || dim != 1 && dim != 3 || offset + dim > WIDTHS[bucket] { return false }
+            seen[col] = true
+        }
+        at += count
+    }
+    at == EVALS
+}
+
+fn four(x: [u64]) -> [u64; 4] requires x.len() >= 4 { [x[0], x[1], x[2], x[3]] }
+
+fn three(x: [u64]) -> [u64; 3] requires x.len() >= 3 { [x[0], x[1], x[2]] }
+
+fn sixteen(x: [u64]) -> [u64; 16] requires x.len() >= 16 {
+    let out: [u64; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = x[i] }
+    out
+}
+
+/// Triples of wires.
+fn triples(x: [u64]) -> Vec<[u64; 3]> {
+    let out = Vec.with_capacity<[u64; 3]>(x.len() / 3)
+    for i in 0..x.len() / 3 { out.push(three(x[3 * i..])) }
+    out
+}
+
+fn Builder.wires(mut b: Builder, words: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(words.len())
+    for w in words { out.push(b.wire(field.Fp.from_u64(w))) }
+    out
+}
+
+fn Builder.absorb(mut b: Builder, capacity: [u64; 4], input: [u64]) -> [u64; 16] {
+    let state: [u64; 16] = [0; 16]
+    for i in 0..input.len() { state[i] = input[i] }
+    for i in 0..4u64 { state[12 + i] = capacity[i] }
+    b.permute(state)
+}
+
+fn Builder.hash(mut b: Builder, words: [u64]) -> [u64; 4] {
+    let (out, at): ([u64; 4], u64) = ([0; 4], 0)
+    while at < words.len() {
+        let end = std.num.min(at + 12, words.len())
+        out = four(b.absorb(out, words[at..end]))
+        at = end
+    }
+    out
+}
+
+/// Open every query of a tree. Gives the wires of the leaves.
+fn Tree.open(t: Tree, mut b: Builder, root: [u64; 4], queries: [u64]) -> Vec<Vec<u64>> {
+    let (bits, depth, width) = (BITS[t.index], DEPTHS[t.index], WIDTHS[t.index])
+    let (cap, upper): (Vec<u64>, [u64; 16]) = (b.wires(t.cap[..if bits % 2 == 0 { 64 } else { 32 }]), [0; 16])
+    for i in 0..cap.len() / 16 {
+        let node = b.permute(sixteen(cap[16 * i..]))
+        for j in 0..4u64 { upper[4 * i + j] = node[j] }
+    }
+    let actual = four(b.permute(upper))
+    b.equal(root, actual)
+    cap.append_move(Vec.filled(64 - cap.len(), 0u64))
+    let out = Vec.with_capacity<Vec<u64>>(QUERIES)
+    for q in 0..QUERIES {
+        let query = queries[20 * q..20 * (q + 1)]
+        let leaf = b.wires(t.leaves[q * width..(q + 1) * width])
+        let node = b.hash(leaf)
+        for j in 0..depth {
+            let (low, high, siblings) = (query[2 * j], query[2 * j + 1], (q * depth + j) * 12)
+            let (index, children): (u64, [u64; 16]) = (b.digit(low, high), [0; 16])
+            // Expand to four children at fixed addresses. SELECT constrains the position of the previous digest.
+            for k in 0..16u64 {
+                let value = if k / 4 == index { b.values[node[k % 4]] } else {
+                    field.Fp.from_u64(t.paths[siblings + k - (if k / 4 > index { 4u64 } else { 0u64 })])
+                }
+                children[k] = b.wire(value)
+            }
+            let selected = b.select(children, low, high)
+            b.equal(selected, node)
+            node = four(b.permute(children))
+        }
+        let (at, groups): (u64, [u64; 16]) = (2 * depth, [0; 16])
+        for i in 0..4u64 {
+            let group = b.select(sixteen(cap[16 * i..]), query[at], query[at + 1])
+            for j in 0..4u64 { groups[4 * i + j] = group[j] }
+        }
+        let expected = b.select(groups, query[at + 2], if at + 3 < bits { query[at + 3] } else { 0 })
+        b.equal(node, expected)
+        out.push(move leaf)
+    }
+    out
+}
+
+/// The external matrix of width 8.
+fn Builder.mix8(mut b: Builder, s: [u64; 8]) -> [u64; 8] {
+    let (blocks, out): ([u64; 8], [u64; 8]) = ([0; 8], [0; 8])
+    for i in 0..8u64 {
+        for j in 0..4u64 {
+            let c = b.constant(M4[i % 4][j])
+            blocks[i] = b.base(s[i / 4 * 4 + j], c, blocks[i])
+        }
+    }
+    let two = b.constant(2)
+    for i in 0..8u64 { out[i] = b.base(blocks[i], two, blocks[i ^ 4]) }
+    out
+}
+
+/// The work of the queries. Rejects a list of round keys of another length.
+fn Builder.grinding(mut b: Builder, input: [u64; 4], keys: [u64]) fails { rvm.RvmError } {
+    if keys.len() != KEYS_8.len() { fail .Encoding }
+    let (s, at) = (b.mix8([input[0], input[1], input[2], input[3], 0, 0, 0, 0]), 0u64)
+    for round in 0..30u64 {
+        let partial = round >= 4 && round < 26
+        for i in 0..(if partial { 1u64 } else { 8u64 }) {
+            let c = b.constant(keys[at])
+            at += 1
+            let x = b.base(s[i], 1, c)
+            let square = b.base(x, x, 0)
+            let cube = b.base(square, x, 0)
+            let sixth = b.base(cube, cube, 0)
+            s[i] = b.base(sixth, x, 0)
+        }
+        if partial {
+            let sum = 0u64
+            for v in s { sum = b.base(v, 1, sum) }
+            for i in 0..8u64 {
+                let c = b.constant(DIAG_8[i])
+                s[i] = b.base(s[i], c, sum)
+            }
+        } else {
+            s = b.mix8(s)
+        }
+    }
+    let _ = b.bits(s[0], 42)
+}
+
+/// The coins as in [[coins_of]] and the bits of the queried places.
+struct Drawn { c: [[u64; 3]; 11], bits: Vec<u64> }
+
+fn Builder.transcript(
+    mut b: Builder, publics: [u64], roots: [[u64; 4]; 8], evals: [u64], terminal: [u64], nonce: u64,
+) -> Drawn fails { rvm.RvmError } {
+    let c: [[u64; 3]; 11] = [[0; 3]; 11]
+    let (head, prefix): ([u64; 4], [u64; 12]) = (b.hash(publics), [0; 12])
+    for i in 0..4u64 {
+        prefix[i] = roots[0][i]
+        prefix[4 + i] = head[i]
+        prefix[8 + i] = roots[1][i]
+    }
+    let state = b.absorb([0; 4], prefix)
+    c[0] = three(state)
+    c[1] = three(state[3..])
+    let evaluations = b.hash(evals)
+    let last = b.hash(terminal)
+    for (slot, root) in [
+        (2u64, roots[2]), (3, roots[3]), (4, evaluations), (6, roots[4]), (7, roots[5]), (8, roots[6]), (9, roots[7]), (10, last),
+    ] {
+        state = b.absorb(four(state), root)
+        c[slot] = three(state)
+        if slot == 4 { c[5] = three(state[3..]) }
+    }
+    let (seed, none): ([u64; 4], [u64; 0]) = ([c[10][0], c[10][1], c[10][2], nonce], [])
+    b.grinding(seed, KEYS_8)?
+    let first = b.absorb([0; 4], seed)
+    let second = b.absorb(four(first), none)
+    let bits = Vec.with_capacity<u64>(18 * 63)
+    for i in 0..18u64 {
+        let word = b.bits(if i < 16 { first[i] } else { second[i - 16] }, 64)
+        for j in 0..63u64 { bits.push(word[j]) }
+    }
+    bits.truncate(STEPS[0] * QUERIES)
+    Drawn { c, bits }
+}
+
+/// The quotient identity. Operations are fixed by the release verifier, never read from the submitted proof.
+fn Builder.quotient(mut b: Builder, publics: [u64], c: [[u64; 3]; 11], evals: [[u64; 3]]) {
+    let power = c[3]
+    for _ in 0..16u64 { power = b.mul(power, power) }
+    let z = b.sub(power, UNIT)
+    let (inverse, regs): ([u64; 3], Vec<[u64; 3]>) = (b.inverse(z), Vec.filled(45, NIL))
+    for v in evals { regs.push(v) }
+    for x in publics { regs.push([x, 0, 0]) }
+    for v in c { regs.push(v) }
+    regs.push(inverse)
+    for v in LITERALS { regs.push([b.constant(v), 0, 0]) }
+    for code in QUOTIENT {
+        let (x, y, op) = (regs[(code >> 16) & 0xffff], regs[code >> 32], (code >> 8) & 0xff)
+        regs[code & 0xff] = if op == 0 { b.fma(x, UNIT, y) } else if op == 1 { b.sub(x, y) } else { b.mul(x, y) }
+    }
+    let claimed = NIL
+    for i in 0..7u64 { claimed = b.fma(claimed, power, evals[PARTS_AT + 6 - i]) }
+    b.equal(regs[0], claimed)
+}
+
+/// The element of a coset with `2^log` elements at the place with these bits, or its reciprocal.
+fn Builder.domain(mut b: Builder, log: u64, bits: [u64], inverse: bool) -> u64 {
+    let (shift, root) = (field.Fp.COSET_SHIFT.pow(1u64 << (20 - log)), root_of(log))
+    if inverse {
+        root = root.inv() ?? field.Fp.ZERO
+        shift = shift.inv() ?? field.Fp.ZERO
+    }
+    let x = b.constant(shift.to_u64())
+    for bit in bits {
+        let delta = b.constant(root.sub(field.Fp.ONE).to_u64())
+        let factor = b.base(bit, delta, 1)
+        x = b.base(x, factor, 0)
+        root = root.square()
+    }
+    x
+}
+
+/// The first folded polynomial at a query.
+fn Builder.deep(
+    mut b: Builder, values: [Vec<Vec<u64>>], q: u64, bits: [u64], c: [[u64; 3]; 11], evals: [[u64; 3]], powers: [[u64; 3]],
+) -> [u64; 3] {
+    let (x, sum, at) = ([b.domain(20, bits, false), 0, 0], NIL, 0u64)
+    for g in 0..5u64 {
+        let acc = NIL
+        for i in at..at + GROUPS[g] {
+            let o = OPENINGS[i].to_u64()
+            let (tree, offset) = (o & 0xff, (o >> 8) & 0xff)
+            let v = if (o >> 16) & 0xff == 1 { [values[tree][q][offset], 0, 0] } else { three(values[tree][q][offset..]) }
+            let delta = b.sub(v, evals[i])
+            acc = b.fma(delta, powers[o >> 24], acc)
+        }
+        at += GROUPS[g]
+        let factor = b.constant(root_of(16).pow((65534 + g) % 65536).to_u64())
+        let point = b.mul(c[3], [factor, 0, 0])
+        let denominator = b.sub(x, point)
+        let inverse = b.inverse(denominator)
+        let scaled = b.mul(acc, inverse)
+        sum = b.fma(sum, c[4], scaled)
+    }
+    sum
+}
+
+/// The coefficients of a polynomial, as [[interpolate]].
+fn Builder.interpolate(mut b: Builder, input: [[u64; 3]], log: u64) -> Vec<[u64; 3]> requires input.len() == 1u64 << log {
+    let v = Vec.with_capacity<[u64; 3]>(input.len())
+    for i in 0..input.len() { v.push(input[field.reverse_index(i, log.to_u32())]) }
+    for stage in 1..=log {
+        let (half, omega) = (1u64 << (stage - 1), root_of(stage).inv() ?? field.Fp.ZERO)
+        for block in 0..input.len() >> stage {
+            let twiddle = field.Fp.ONE
+            for j in 0..half {
+                let (lo, hi) = (2 * half * block + j, 2 * half * block + j + half)
+                let w = b.constant(twiddle.to_u64())
+                let minus = b.constant(twiddle.neg().to_u64())
+                let (x, y) = (v[lo], v[hi])
+                v[lo] = b.fma(y, [w, 0, 0], x)
+                v[hi] = b.fma(y, [minus, 0, 0], x)
+                twiddle = twiddle.mul(omega)
+            }
+        }
+    }
+    let inverse = b.constant((field.Fp.from_u64(input.len()).inv() ?? field.Fp.ZERO).to_u64())
+    for i in 0..v.len() { v[i] = b.mul(v[i], [inverse, 0, 0]) }
+    v
+}
+
+/// The value at the place with these bits.
+fn Builder.pick(mut b: Builder, values: [[u64; 3]], bits: [u64]) -> [u64; 3] {
+    let (level, at): (Vec<u64>, u64) = ([], 0)
+    for v in values {
+        for i in 0..3u64 { level.push(v[i]) }
+        level.push(0)
+    }
+    while at < bits.len() {
+        let (low, high, upper): (u64, u64, Vec<u64>) = (bits[at], if at + 1 < bits.len() { bits[at + 1] } else { 0 }, [])
+        while level.len() % 16 != 0 { level.push(0) }
+        for i in 0..level.len() / 16 {
+            let chosen = b.select(sixteen(level[16 * i..]), low, high)
+            for j in 0..4u64 { upper.push(chosen[j]) }
+        }
+        level = move upper
+        at += 2
+    }
+    three(level)
+}
+
+/// Follow a query through all folding steps to the terminal layer.
+fn Builder.folds(
+    mut b: Builder, values: [Vec<Vec<u64>>], q: u64, bits: [u64], c: [[u64; 3]; 11], terminal: [[u64; 3]], first: [u64; 3],
+) {
+    let value = first
+    for j in 0..4u64 {
+        let (prev, after, leaf) = (STEPS[j], STEPS[j + 1], triples(values[4 + j][q]))
+        let selected = b.pick(leaf, bits[after..prev])
+        b.equal(value, selected)
+        let shift = b.domain(prev, bits[..after], true)
+        let challenge = b.mul(c[6 + j], [shift, 0, 0])
+        let coefficients = b.interpolate(leaf, prev - after)
+        value = NIL
+        for i in 0..coefficients.len() { value = b.fma(value, challenge, coefficients[coefficients.len() - 1 - i]) }
+    }
+    let expected = b.pick(terminal, bits[..5])
+    b.equal(value, expected)
+}
+
+/// Lower the whole verification of the words of a leaf. Gives the hash of the outputs.
+fn Builder.run(mut b: Builder, rom: [u64; 4], words: [u64]) -> [u64; 4] fails { rvm.RvmError } {
+    if !valid_tables(QUOTIENT, LITERALS, OPENINGS) || words.len() != SIZE / 8 { fail .Encoding }
+    let outputs = b.wires(words[OUTPUTS_AT..HEADER])
+    for w in outputs { let _ = b.bits(w, 32) }
+    let publics: Vec<u64> = [1]
+    for v in rom { publics.push(b.constant(v)) }
+    for w in outputs { publics.push(w) }
+    let (roots, folds, last): ([[u64; 4]; 8], u64, u64) = ([[0; 4]; 8], tree_at(4) - 16, tree_at(8))
+    for i in 0..4u64 { roots[0][i] = b.constant(KEY[i]) }
+    for i in 0..3u64 { roots[1 + i] = four(b.wires(words[ROOTS + 4 * i..ROOTS + 4 * i + 4])) }
+    let evals = b.wires(words[EVALS_AT..TREES_AT])
+    for i in 0..4u64 { roots[4 + i] = four(b.wires(words[folds + 4 * i..folds + 4 * i + 4])) }
+    let terminal = b.wires(words[last..last + 96])
+    let nonce = b.wire(field.Fp.from_u64(words[last + 96]))
+    let Drawn { c, bits } = b.transcript(publics, roots, evals, terminal, nonce)?
+    let (evals, terminal) = (triples(evals), triples(terminal))
+    b.quotient(publics, c, evals)
+    let values = Vec.with_capacity<Vec<Vec<u64>>>(8)
+    for t in 0..8u64 { values.push(Tree.of(words, t).open(mut b, roots[t], bits)) }
+    let powers = Vec.filled(EVALS, UNIT)
+    for i in 1..EVALS { powers[i] = b.mul(powers[i - 1], c[5]) }
+    for q in 0..QUERIES {
+        let query = bits[20 * q..20 * (q + 1)]
+        let deep = b.deep(values, q, query, c, evals, powers)
+        b.folds(values, q, query, c, terminal, deep)
+    }
+    for high in b.interpolate(terminal, 5)[2..] { b.equal(high, NIL) }
+    let message: Vec<u64> = [b.constant(OUTPUT_DOMAIN)]
+    for w in outputs { message.push(w) }
+    b.hash(message)
+}

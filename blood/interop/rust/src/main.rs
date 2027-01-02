@@ -20,6 +20,9 @@ mod rvm;
 mod rvm_bench;
 #[cfg(feature = "witness")]
 mod vectors;
+mod verifier_bench;
+#[cfg(feature = "witness")]
+mod verifiers;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +33,7 @@ fn main() {
         ["cores"] | ["cores", _] => core_bench::run(),
         ["rvm"] | ["rvm", _] => rvm_bench::run(),
         ["bridges"] | ["bridges", _] => bridge_bench::run(),
+        ["verifiers"] | ["verifiers", _] => verifier_bench::run(),
         #[cfg(feature = "witness")]
         ["vectors"] => vectors::run(),
         #[cfg(feature = "witness")]
@@ -41,7 +45,7 @@ fn main() {
         #[cfg(feature = "witness")]
         [
             "core-proofs",
-            name @ ("whir" | "beep" | "membership" | "rvm" | "bridges"),
+            name @ ("whir" | "beep" | "membership" | "rvm" | "bridges" | "l1" | "sp1" | "zisk"),
             seed,
         ] => {
             cores::prove(name, seed.parse().expect("seed"));
@@ -52,7 +56,7 @@ fn main() {
         ["verify"] => exchange::verify(),
         _ => {
             eprintln!(
-                "usage: blood-interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | bridges [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm|bridges SEED | digests | verify"
+                "usage: blood-interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | bridges [NAME] | verifiers [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm|bridges|l1|sp1|zisk SEED | digests | verify"
             );
             std::process::exit(2);
         }

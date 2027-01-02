@@ -1,0 +1,44 @@
+/// Multilinear extensions of the selectors over eleven row variables.
+namespace l1_verifier
+
+/// Sums of `eq(r, y)` over the low `j` coordinates, by the residue of the low bits modulo three.
+fn residues(r: [field.Ef]) -> [[field.Ef; 3]; 12] {
+    let t = [[field.Ef.ZERO; 3]; 12]
+    t[0][0] = field.Ef.ONE
+    for j in 0..layout.ROW_LOG {
+        let bit = (1u64 << j) % 3
+        for s in 0..3u64 {
+            t[j + 1][s] = field.Ef.ONE.sub(r[j]).mul(t[j][s]).add(r[j].mul(t[j][(s + 3 - bit) % 3]))
+        }
+    }
+    t
+}
+
+/// Sum of `eq(r, y)` over `y < x` with `y = res` modulo three.
+fn prefix(r: [field.Ef], table: [[field.Ef; 3]], x: u64, res: u64) -> field.Ef {
+    if x >= layout.ROWS { return table[layout.ROW_LOG][res] }
+    let (total, fixed) = (field.Ef.ZERO, field.Ef.ONE)
+    for k in 0..layout.ROW_LOG {
+        let j = layout.ROW_LOG - 1 - k
+        let low = field.Ef.ONE.sub(r[j])
+        if (x >> j) & 1 == 1 {
+            let high = (x >> (j + 1)) << (j + 1)
+            total = total.add(fixed.mul(low).mul(table[j][(res + 3 - high % 3) % 3]))
+            fixed = fixed.mul(r[j])
+        } else {
+            fixed = fixed.mul(low)
+        }
+    }
+    total
+}
+
+/// Every selector at a row point, least significant bit first.
+fn selectors_at(r: [field.Ef]) -> [field.Ef; 11] requires r.len() == layout.ROW_LOG {
+    let (table, out) = (residues(r), [field.Ef.ZERO; 11])
+    for i in 0..layout.sel.COUNT {
+        let s = layout.SELECTORS[i]
+        let res = s.start % 3
+        out[i] = prefix(r, table, s.start + 3 * s.count, res).sub(prefix(r, table, s.start, res))
+    }
+    out
+}

@@ -1,0 +1,200 @@
+/// The release leaf of `fib_mod`, the tables and the hash of upstream. Tests run in the directory of the workspace.
+namespace zisk_verifier
+
+const ROM: [u64; 4] = [7_446_428_795_450_488_681, 14_079_471_120_546_152_230, 10_336_116_091_114_721_665, 560_677_452_129_968_275]
+
+fn load_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("../adapters/zisk-verifier/$name")? }
+
+fn verdict(program: [u64; 4], bytes: [u8]) -> Option<Error> { match try verify(program, bytes) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "the tables are those of the Rust crate" {
+    provide { std.sys.Host } {
+        let (code, literals, openings) = (load_file("src/quotient.bin")?, load_file("src/constants.bin")?, load_file("src/openings.bin")?)
+        let bytes: Vec<u8> = []
+        for v in QUOTIENT { for i in 0..6u64 { bytes.push(((v >> (8 * i)) & 0xff).to_u8()) } }
+        assert bytes == code
+        bytes.clear()
+        for v in LITERALS { for i in 0..8u64 { bytes.push(((v >> (8 * i)) & 0xff).to_u8()) } }
+        assert bytes == literals
+        bytes.clear()
+        for v in GROUPS { bytes.push(v.to_u8()) }
+        for v in OPENINGS { for i in 0..4u64 { bytes.push(((v.to_u64() >> (8 * i)) & 0xff).to_u8()) } }
+        assert bytes == openings
+    }
+}
+
+test "the permutations match proofman" {
+    let (wide, narrow): ([field.Fp; 16], [field.Fp; 8]) = ([field.Fp.ZERO; 16], [field.Fp.ZERO; 8])
+    for i in 0..16u64 { wide[i] = field.Fp.from_u64(i) }
+    for i in 0..8u64 { narrow[i] = field.Fp.from_u64(i) }
+    permute(mut wide)
+    permute8(mut narrow)
+    let want: [u64; 16] = [
+        9639188652563994454, 12273372933164734616, 2905147255612444119, 17581461329934617288, 14390794100096760072,
+        5468485695976078057, 2832370985856357627, 1116111836864400812, 14997632823506024332, 3976503894892102369,
+        14874978986912301676, 12458748982184310703, 103345454961107931, 3354965064850558444, 14413825288474057217,
+        4214638127285300968,
+    ]
+    for i in 0..16u64 { assert wide[i].to_u64() == want[i] }
+    let want: [u64; 8] = [
+        14266028122062624699, 5353147180106052723, 15203350112844181434, 17630919042639565165, 16601551015858213987,
+        10184091939013874068, 16774100645754596496, 12047415603622314780,
+    ]
+    for i in 0..8u64 { assert narrow[i].to_u64() == want[i] }
+}
+
+test "the release leaf verifies" {
+    provide { std.sys.Host } {
+        let proof = load_file("fixtures/poseidon2_leaf.bin")?
+        let outputs: [u32; 64] = [0; 64]
+        outputs[0] = 190_820
+        assert verify(ROM, proof)? == outputs
+        assert std.enc.hex_32(outputs_hash(outputs)) == "ba2c53e6db3c8a96a6a1d88de15681a22b0828bd99a06cc2dc3e7712317ce3d0"
+    }
+}
+
+@timeout(ms: 240000)
+test "the proof and the program are bound" {
+    provide { std.sys.Host } {
+        let (rom, bad) = (ROM, load_file("fixtures/poseidon2_leaf.bin")?)
+        rom[3] ^= 1
+        assert verdict(rom, bad) == .Some(.Verification)
+        let places: Vec<u64> = []
+        for i in 0..75u64 { places.push(8 * i) }
+        let at = 75 * 8u64
+        while at < SIZE {
+            places.push(at)
+            at += 1997
+        }
+        for i in 0..6u64 { places.push(SIZE - 48 + 8 * i) }
+        for i in places {
+            bad[i] ^= 1
+            assert verdict(ROM, bad) is .Some(_)
+            bad[i] ^= 1
+        }
+        assert verdict(ROM, bad[..SIZE - 1]) == .Some(.Encoding)
+        bad.push(0)
+        assert verdict(ROM, bad) == .Some(.Encoding)
+    }
+}
+
+// A change of the proof moves all later coins, so most checks fail together. Here each one sees a change alone.
+test "every part of the leaf has its own check" {
+    provide { std.sys.Host } {
+        let words = decode(load_file("fixtures/poseidon2_leaf.bin")?)?
+        let Coins { c, queries } = coins_of(words) ?? fail Error.Verification
+        let (evals, terminal) = (extensions(words[EVALS_AT..TREES_AT]), extensions(words[tree_at(8)..tree_at(8) + 96]))
+        assert identity_holds(words, c, evals) && terminal_holds(terminal)
+        for i in [0u64, 1, 50, PARTS_AT, PARTS_AT + 6, EVALS - 1] {
+            let changed = evals.clone()
+            changed[i] = changed[i].add(field.Ef.ONE)
+            let d = Deep.new(c, changed)
+            let trees = Vec.with_capacity<Tree>(8)
+            for t in 0..8u64 { trees.push(Tree.of(words, t)) }
+            let first = d.at(trees, 0, queries[0]) ?? fail Error.Verification
+            assert !d.folds(trees, terminal, 0, queries[0], first)
+            if i < PARTS_AT + 7 { assert !identity_holds(words, c, changed) }
+        }
+        let d = Deep.new(c, evals)
+        for t in 0..8u64 {
+            let tree = Tree.of(words, t)
+            let root = if t == 0 { KEY[..] } else if t < 4 { words[ROOTS + 4 * (t - 1)..ROOTS + 4 * t] } else {
+                words[tree_at(4) - 16 + 4 * (t - 4)..tree_at(4) - 16 + 4 * (t - 3)]
+            }
+            assert tree.capped(root) && tree.opens(53, queries[53] % (1u64 << BITS[t]))
+            assert !tree.opens(53, (queries[53] ^ 1) % (1u64 << BITS[t])) && !tree.opens(0, queries[53] % (1u64 << BITS[t]))
+            // The first and the last word of the cap, of a leaf and of a path.
+            let (at, cap, used) = (tree_at(t), tree_at(t) + QUERIES * (WIDTHS[t] + 12 * DEPTHS[t]), if BITS[t] % 2 == 0 { 64u64 } else { 32 })
+            for i in [cap, cap + used - 1] {
+                let changed = words.clone()
+                changed[i] ^= 1
+                assert !Tree.of(changed, t).capped(root)
+            }
+            for i in [at, at + WIDTHS[t] - 1, at + QUERIES * WIDTHS[t], at + QUERIES * WIDTHS[t] + 12 * DEPTHS[t] - 1] {
+                let changed = words.clone()
+                changed[i] ^= 1
+                assert !Tree.of(changed, t).opens(0, queries[0] % (1u64 << BITS[t]))
+            }
+        }
+        // A folded leaf with a changed value, a wrong first value, and a terminal layer that is no line.
+        let trees = Vec.with_capacity<Tree>(8)
+        for t in 0..8u64 { trees.push(Tree.of(words, t)) }
+        for q in 0..QUERIES {
+            let first = d.at(trees, q, queries[q]) ?? fail Error.Verification
+            assert d.folds(trees, terminal, q, queries[q], first)
+            assert !d.folds(trees, terminal, q, queries[q], first.add(field.Ef.ONE))
+            let changed = terminal.clone()
+            changed[queries[q] % 32] = changed[queries[q] % 32].add(field.Ef.ONE)
+            assert !d.folds(trees, changed, q, queries[q], first) && !terminal_holds(changed)
+        }
+        // The work is 22 bits, which no other small nonce has.
+        for i in 1..=8u64 {
+            let changed = words.clone()
+            changed[SIZE / 8 - 6] ^= i
+            assert coins_of(changed) is .None
+        }
+    }
+}
+
+test "every word outside the transcript is pinned" {
+    provide { std.sys.Host } {
+        let (proof, words) = (load_file("fixtures/poseidon2_leaf.bin")?, SIZE / 8)
+        // The header, the key and the flag at the end, and the padding of the last cap.
+        let places: Vec<u64> = [0, 1, 2]
+        for i in words - 5..words { places.push(i) }
+        for i in words - 5 - 97 - 32..words - 5 - 97 { places.push(i) }
+        for i in places {
+            proof[8 * i] ^= 1
+            assert verdict(ROM, proof) == .Some(.Encoding)
+            proof[8 * i] ^= 1
+        }
+        // A word that is not canonical, and an output of more than 32 bits.
+        for i in 0..8u64 { proof[8 * EVALS_AT + i] = 255 }
+        assert verdict(ROM, proof) == .Some(.Encoding)
+        let proof = load_file("fixtures/poseidon2_leaf.bin")?
+        proof[8 * OUTPUTS_AT + 4] = 1
+        assert (try outputs_of(decode(proof)?)) is .Err(.Verification)
+        assert verdict(ROM, proof) == .Some(.Verification) && (try Execution.new(ROM, proof)) is .Err(.Relation)
+    }
+}
+
+// With the coins of the valid proof, changes can be chosen that only one check of the verifier sees.
+test "no check stands in for another" {
+    provide { std.sys.Host } {
+        let words = decode(load_file("fixtures/poseidon2_leaf.bin")?)?
+        let coins = coins_of(words) ?? fail Error.Verification
+        assert holds_at(words, coins)
+        // Two evaluations of one group whose batch stays the same. The quotient is no longer right.
+        let (i, d) = (GROUPS[0] + GROUPS[1], Deep.new(coins.c, extensions(words[EVALS_AT..TREES_AT])))
+        let (x, y) = (d.powers[OPENINGS[i].to_u64() >> 24], d.powers[OPENINGS[i + 1].to_u64() >> 24])
+        let shift = x.mul(y.inv() ?? fail Error.Verification)
+        let changed = words.clone()
+        for (k, add) in [(i, field.Ef.ONE), (i + 1, shift.neg())] {
+            let place = EVALS_AT + 3 * k
+            let value = extension_at(words, place).add(add)
+            for l in 0..3u64 { changed[place + l] = value.c[l].to_u64() }
+        }
+        let evals = extensions(changed[EVALS_AT..TREES_AT])
+        assert Deep.new(coins.c, evals).sums == d.sums && !identity_holds(changed, coins.c, evals) && !holds_at(changed, coins)
+        // A place of the terminal layer, and a node of a cap, that no query reaches.
+        let (places, nodes) = (0u64, 0u64)
+        for k in 0..32u64 {
+            if std.slice.any(coins.queries, { q => q % 32 == k }) { continue }
+            let changed = words.clone()
+            changed[tree_at(8) + 3 * k] ^= 1
+            assert !holds_at(changed, coins)
+            places += 1
+        }
+        for t in 0..8u64 {
+            let cap = tree_at(t) + QUERIES * (WIDTHS[t] + 12 * DEPTHS[t])
+            for k in 0..(if BITS[t] % 2 == 0 { 16u64 } else { 8 }) {
+                if std.slice.any(coins.queries, { q => q % (1u64 << BITS[t]) >> (2 * DEPTHS[t]) == k }) { continue }
+                let changed = words.clone()
+                changed[cap + 4 * k] ^= 1
+                assert !holds_at(changed, coins)
+                nodes += 1
+            }
+        }
+        assert places != 0 && nodes != 0
+    }
+}

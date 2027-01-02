@@ -1,0 +1,242 @@
+/// Build the core proof, then the table of the L1 verifier, and prove its zerocheck and batched claims.
+namespace l1_verifier
+
+/// Rows in one task.
+const PART: u64 = 32
+
+/// The openings of every row with its selectors.
+fn all_rows(table: [field.Fp]) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let rows = Vec.filled(WIDTH * layout.ROWS, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut rows, WIDTH * PART) { part, mut out =>
+        for i in 0..PART {
+            let (row, at) = (PART * part + i, WIDTH * i)
+            for k in 0..layout.OPENINGS {
+                let (col, shift) = offset(k)
+                if row + shift < layout.ROWS { out[at + k] = field.Ef.from_base(table[layout.slot(row + shift, col)]) }
+            }
+            for k in 0..layout.sel.COUNT {
+                if layout.SELECTORS[k].contains(row) { out[at + layout.OPENINGS + k] = field.Ef.ONE }
+            }
+        }
+    }
+    rows
+}
+
+/// Weighted sums of a round at `0, 1, ..., 8`, without the one at `omit`.
+fn round_samples(
+    rows: [field.Ef], eq: [field.Ef], roots: [[field.Fp; 4]; 2], alpha: field.Ef, omit: u64,
+) -> [field.Ef; 9] needs { std.tasks.Tasks } {
+    let size = PART / 4
+    let partial = Vec.filled((DEGREE + 1) * ((eq.len() + size - 1) / size), field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut partial, DEGREE + 1) { part, mut sums =>
+        let (at, step) = ([field.Ef.ZERO; 101], [field.Ef.ZERO; 101])
+        for i in part * size..std.num.min((part + 1) * size, eq.len()) {
+            let base = 2 * WIDTH * i
+            for k in 0..WIDTH {
+                at[k] = rows[base + k]
+                step[k] = rows[base + WIDTH + k].sub(at[k])
+            }
+            for x in 0..DEGREE + 1 {
+                if x > 0 { field.advance(mut at, step) }
+                if x == omit { continue }
+                sums[x] = sums[x].add(eq[i].mul(evaluate(at, roots, alpha)))
+            }
+        }
+    }
+    rvm.sum_samples(partial)
+}
+
+fn fold_rows(mut out: [field.Ef], rows: [field.Ef], r: field.Ef) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, WIDTH * PART) { part, mut out =>
+        for i in 0..out.len() / WIDTH {
+            let at = 2 * WIDTH * (PART * part + i)
+            for k in 0..WIDTH {
+                let low = rows[at + k]
+                out[WIDTH * i + k] = low.add(r.mul(rows[at + WIDTH + k].sub(low)))
+            }
+        }
+    }
+}
+
+/// Prove that the relation vanishes on all rows, and append the messages. Gives the point, the row there, and whether the relation
+/// really holds.
+fn zerocheck(
+    mut t: transcript.Transcript<transcript.Keccak256>, mut out: Vec<u8>, table: [field.Fp], roots: [[field.Fp; 4]; 2],
+    alpha: field.Ef, rho: [field.Ef; 11],
+) -> (Vec<field.Ef>, Vec<field.Ef>, bool) needs { std.tasks.Tasks, rvm.Accelerator } fails { Error } {
+    let session = rvm.start_rows(layout.ROWS, .Outer(table, roots, alpha), []) catch { _ => fail .Inner }
+    let end = try rounds(mut t, mut out, table, roots, alpha, rho, mut session)
+    if session is .Some(id) { rvm.Accelerator.close(id) }
+    end?
+}
+
+fn rounds(
+    mut t: transcript.Transcript<transcript.Keccak256>, mut out: Vec<u8>, table: [field.Fp], roots: [[field.Fp; 4]; 2],
+    alpha: field.Ef, rho: [field.Ef; 11], mut session: Option<u64>,
+) -> (Vec<field.Ef>, Vec<field.Ef>, bool) needs { std.tasks.Tasks, rvm.Accelerator } fails { Error } {
+    let (claim, point, eq) = (field.Ef.ZERO, Vec.with_capacity<field.Ef>(ROUNDS), rvm.eq_table(rho[1..]))
+    let rows = if session.is_some() { Vec.filled(WIDTH * rvm.TAIL, field.Ef.ZERO) } else { all_rows(table) }
+    for j in 0..ROUNDS {
+        if j > 0 { rvm.halve(mut eq) }
+        let omit = if rho[j] != field.Ef.ZERO { 1u64 } else { 0 }
+        let values = if session is .Some(id) {
+            rvm.Accelerator.samples(id, eq, if omit == 1 { 2 } else { 1 }) catch { _ => fail .Inner }
+        } else {
+            round_samples(rows, eq, roots, alpha, omit)
+        }
+        rvm.complete_samples(mut values, claim, rho[j])
+        if rvm.interpolate(mut values).is_none() { fail .Relation }
+        for c in values[1..] { out.push_bytes(c.to_be_bytes()) }
+        bind(mut t, b"round", j, values[1..])?
+        let r = draw(mut t, b"coin", j)?
+        claim = beep.horner(values, r)
+        point.push(r)
+        if session.is_some() {
+            rvm.fold_session(mut session, r, eq.len(), mut rows) catch { _ => fail .Inner }
+        } else {
+            let next = Vec.filled(WIDTH * eq.len(), field.Ef.ZERO)
+            fold_rows(mut next, rows, r)
+            rows = move next
+        }
+    }
+    let holds = evaluate(rows, roots, alpha) == claim
+    (point, rows, holds)
+}
+
+/// The whole linear form and its value.
+struct Dense { weights: Vec<field.Ef>, total: field.Ef }
+
+impl Sink for Dense {
+    fn term(mut s: Dense, row: u64, pattern: Pattern, coef: field.Ef) {
+        for c in 0..pattern.len {
+            let at = layout.slot(row, pattern.start + c)
+            s.weights[at] = s.weights[at].add(coef.mul(pattern.weights[c]))
+        }
+    }
+    fn value(mut s: Dense, v: field.Ef) { s.total = s.total.add(v) }
+}
+
+/// The openings at a point, batched by powers of `delta`.
+fn Dense.openings(point: [field.Ef], open: [field.Ef], delta: field.Ef) -> Dense {
+    let (eq, power) = (beep.eq_table(point), field.Ef.ONE)
+    let s = Dense { weights: Vec.filled(layout.SIZE, field.Ef.ZERO), total: beep.horner(open, delta) }
+    for i in 0..layout.OPENINGS {
+        let (col, shift) = offset(i)
+        for row in shift..layout.ROWS {
+            let at = layout.slot(row, col)
+            s.weights[at] = s.weights[at].add(power.mul(eq[row - shift]))
+        }
+        power = power.mul(delta)
+    }
+    s
+}
+
+/// Commit and open the table of the fixed n19 machine, from `rvm.fixed.materialize`, without checking the result. Rejects an
+/// invalid table, prefix or opening.
+fn core_proof(public: statement.PublicInputs, move table: Vec<field.Fp>) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { Error } {
+    let phase = transcript.phase("beep")
+    defer phase.finish()
+    let cells = table.clone()
+    let oracle = beep.recursive.Commitment.new(encode_statement(public), move table) catch { e => fail .Beep(e) }
+    phase.next("prefix")
+    let made = try rvm.fixed.prefix(public, cells, rvm.words_of(oracle.seed().bytes))
+    let p = match move made {
+        .Ok(p) => p
+        .Err(_) => {
+            oracle.release()
+            fail .Inner
+        }
+    }
+    phase.next("beep")
+    let rvm.fixed.OneTreePrefix { bytes, state, public: machine, weights, value } = move p
+    let (out, tape) = oracle.open(machine, state, move weights, value) catch { e => fail .Beep(e) }
+    out.push_bytes(bytes)
+    out.push_bytes(tape)
+    out
+}
+
+/// Prove the fixed n19 table of `rvm.fixed.materialize`. Rejects an invalid table, prefix or opening.
+pub fn prove_core(public: statement.PublicInputs, move table: Vec<field.Fp>) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { Error } {
+    let bytes = core_proof(public, move table)?
+    let _ = reduce(public, bytes[..beep.recursive.PUBLIC])?
+    bytes
+}
+
+/// [[prove_core]], with the checked reduction and the witness of the outer proof. Also rejects an invalid tape.
+pub fn prove_checked_core(public: statement.PublicInputs, move table: Vec<field.Fp>) -> (Vec<u8>, CheckedCore) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { Error } {
+    let bytes = core_proof(public, move table)?
+    let phase = transcript.phase("verify")
+    defer phase.finish()
+    let checked = CheckedCore.new(public, bytes)?
+    (bytes, checked)
+}
+
+/// Replay a core proof with all paths and transcript draws. Rejects an invalid reduction or private tape.
+pub fn verify_core(public: statement.PublicInputs, bytes: [u8]) fails { Error } { let _ = CheckedCore.new(public, bytes)? }
+
+/// A verified n19 reduction and its authenticated tape, bound to their statement.
+pub struct CheckedCore {
+    priv public: statement.PublicInputs
+    priv raw: Vec<u8>
+    priv reduction: beep.recursive.Reduction
+    priv replay: Replay
+    priv table: Vec<field.Fp>
+}
+
+/// Check a core proof once, and keep the resulting n17 witness. Rejects an invalid reduction or tape.
+pub fn CheckedCore.new(public: statement.PublicInputs, inner: [u8]) -> CheckedCore fails { Error } {
+    if inner.len() < beep.recursive.PUBLIC { fail .Encoding }
+    let (raw, tape) = (inner[..beep.recursive.PUBLIC], inner[beep.recursive.PUBLIC..])
+    let reduction = reduce(public, raw)?
+    let replay = Replay.new(public, reduction)
+    let table = build(reduction, replay, tape)?
+    CheckedCore { public: public.clone(), raw: raw.to_vec(), reduction: move reduction, replay: move replay, table: move table }
+}
+
+/// Wrap this exact checked core. Rejects a failed zerocheck or opening.
+pub fn CheckedCore.prove(c: CheckedCore) -> Vec<u8> needs {
+    std.tasks.Tasks, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { Error } {
+    let (proof, holds) = c.wrap()?
+    if !holds { fail .Relation }
+    proof
+}
+
+/// The proof, and whether the table satisfies the relation. Without it, only the verifier's check of the relation fails.
+fn CheckedCore.wrap(c: CheckedCore) -> (Vec<u8>, bool) needs {
+    std.tasks.Tasks, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { Error } {
+    let phase = transcript.phase("beep")
+    defer phase.finish()
+    let oracle = beep.Committed.new<transcript.Keccak256>(PRODUCTION, c.table, FOLD0) catch { e => fail .Beep(e) }
+    defer oracle.release()
+    let (root, roots) = (oracle.root(), [c.reduction.roots[0].lanes, c.reduction.roots[1].lanes])
+    let t = outer_transcript(c.public, root, c.raw)?
+    let (deep, answers) = oracle.deep(mut t) catch { e => fail .Beep(e) }
+    let (alpha, rho) = relation_coins(mut t)?
+    let out = root.bytes[..].to_vec()
+    out.push_bytes(c.raw)
+    out.push_bytes(answers)
+    phase.next("zc")
+    let (point, row, holds) = zerocheck(mut t, mut out, c.table, roots, alpha, rho)?
+    phase.next("beep")
+    let open = row[..layout.OPENINGS]
+    for x in open { out.push_bytes(x.to_be_bytes()) }
+    let (delta, group) = claim_coins(mut t, open)?
+    let (sink, _, _) = emit(c.replay, c.reduction, delta.pow(layout.OPENINGS), delta, group, Dense.openings(point, open, delta))
+    out.push_bytes(oracle.open_folded(mut t, deep, sink.weights, sink.total) catch { e => fail .Beep(e) })
+    if out.len() >= MAX_BYTES { fail .Encoding }
+    (out, holds)
+}
+
+/// Check the core proof, then wrap its private tape in the n17 proof. Rejects an invalid machine, a tape that is not
+/// authenticated or a failed opening.
+pub fn prove(public: statement.PublicInputs, inner: [u8]) -> Vec<u8> needs {
+    std.tasks.Tasks, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { Error } { CheckedCore.new(public, inner)?.prove()? }

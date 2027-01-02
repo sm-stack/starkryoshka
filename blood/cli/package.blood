@@ -1,0 +1,5 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    deps: [Dep { name: "statement" }, Dep { name: "rvm" }, Dep { name: "l1_verifier" }]
+}

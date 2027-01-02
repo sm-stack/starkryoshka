@@ -17,9 +17,14 @@ Rust crates are unchanged, and every package here has to produce the same bytes.
 | `beep` | `core/beep` | 3,066 | 2,561 |
 | `membership` | `adapters/membership` | 3,080 | 2,596 |
 | `rvm` | `core/rvm`, without its Lean exporters | 20,947 | 16,754 |
+| `l1_verifier` | `core/l1-verifier` | 3,641 | 2,004 |
+| `sp1_verifier` | `adapters/sp1-verifier` | 2,133 | 2,048 |
+| `zisk_verifier` | `adapters/zisk-verifier` | 1,686 | 2,465 |
+| `cli` | `core/cli` | 151 | 251 |
+| `verifier_examples` | the examples of the three verifiers, counted there | | 416 |
 | `chacha` | shared by two crates | | 138 |
 | `sdk`, `sdk_examples` | `sdk/starkryoshka-sdk` | 538 | 636 |
-| total | | 60,138 | 51,133 |
+| total | | 67,749 | 58,317 |
 
 Lines include tests and comments. Part of the difference is x86-64 and AArch64 intrinsics, which Blood replaces with
 `std.simd` and `std.u64.clmul`. `chacha` is the generator of the masks. `gkr_keccak` and `membership` share it, where
@@ -28,26 +33,35 @@ the registry and the fixed n19 core. Its child namespaces `rvm.leanvm`, `rvm.lea
 client's proof into a proof of that machine, and `rvm.aggregate` combines two or four of them (6,785 lines, 8,474
 in Rust). Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its tests and examples.
 
+`l1_verifier` is the proof that the contract checks, with its prover. `sp1_verifier` and `zisk_verifier` turn a proof of
+either zkVM into a first proof of the recursive machine, and `cli` replays pinned or given L1 proofs. `zisk_verifier` also
+has the parts of the upstream crates `zisk-verifier` and `proofman-fields` 1.4.0-alpha that the Rust crate imports, and the
+tables that its build reads from three binary files (579 lines). `cli` has its statements and proofs in `fixtures.blood`. The
+long lines there are the files of the Rust crates in base64. Only `prover/prover-cuda` is left.
+
 ## Commands
 
 Run these from this directory, with `~/.blood/bin` on `PATH`.
 
 ```sh
 blood check && blood lint
-blood test --release            # everything, 427 tests in about nine minutes
+blood test --release            # everything, 486 tests in about 18 minutes, with up to 3.5 GB
 blood test -k 'NAME'            # without optimization, for a few tests only: all of them did not finish in 28 minutes
-interop/check.sh 7 8            # needs cargo: live comparison with Rust, for the given seeds; one seed takes 43 minutes
+interop/check.sh 7 8            # needs cargo: live comparison with Rust, for the given seeds; 23 minutes for one
 blood build interop.main --lto thin -o /tmp/interop && /tmp/interop bench [NAME]
 /tmp/interop client [NAME]      # client proofs: leanPCS, the Keccak GKR and leanSPHINCS
 /tmp/interop cores [NAME]       # WHIR, BEEP and the membership proof
 /tmp/interop rvm [NAME]         # the recursive machine; run it in this directory, as it reads the fixtures of the crate
 /tmp/interop bridges [NAME]     # the bridges and the aggregates, also in this directory
+/tmp/interop verifiers [NAME]   # the L1 verifier and the chains of SP1 and ZisK, also in this directory
+blood build cli.main --lto thin -o /tmp/starkryoshka && /tmp/starkryoshka verify all
+blood build verifier_examples.zisk.main --lto thin -o /tmp/zisk && /tmp/zisk   # also sp1 and vmless, which needs a directory
 blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && /tmp/example
 ```
 
 `interop` has the same commands in both languages (`interop/rust` is a standalone crate):
 
-- `vectors` prints 587 deterministic results of all packages. Among them are the program digest, layout and key of every
+- `vectors` prints 614 deterministic results of all packages. Among them are the program digest, layout and key of every
   bridge, of its leaf programs, of both aggregates and of their shrink programs, compiled in both languages and compared with
   the registered constants.
 - `prove SEED` prints Merkle openings, grinding nonces and openings of binary tables. `verify` checks such records
@@ -70,23 +84,48 @@ blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && 
   circuit at rate 1/4, each as first proof (n25), bridge (n22) and normalized shrink (n20). An aggregate of two and one of
   four of them follow, each with its shrink (n20) and fixed n19 core. `verify` takes the 15 records and rejects 2,304 tampered
   copies. The remaining lines are openings of the recorded tables and keys of five other circuits.
-- `bench [NAME]`, `client [NAME]`, `cores [NAME]`, `rvm [NAME]` and `bridges [NAME]` time the same work under the same names. A `$` in
-  a name stands for its end.
+- `core-proofs l1 SEED` prints a chain from a random start: the n20 proof, the fixed n19 core and the n17 proof that the
+  contract checks. `verify` takes the 3 records and rejects 391 tampered copies.
+- `core-proofs zisk SEED` and `core-proofs sp1 SEED` print the chain of the proof that is checked in for each: the first proof
+  (n22 and n26), the bridge (n22), the shrink layers (n20 and n19), the fixed core and the L1 proof. `verify` takes the 6
+  records of each and rejects 835 tampered copies. The seed only chooses what the remaining lines open. The chain of SP1 needs
+  3.5 GB.
+- `bench [NAME]`, `client [NAME]`, `cores [NAME]`, `rvm [NAME]`, `bridges [NAME]` and `verifiers [NAME]` time the same work
+  under the same names. A `$` in a name stands for its end.
 - `trap KIND` (Blood only) reads a value that the witness recorder tags. It has to exit with 101.
 
 `interop/fixtures` holds Rust's output, so `blood test interop` compares bytes without cargo. `check.sh` repeats it
 live, adds `guest`, and lets each side verify what the other one proved. Of the client and core proofs, which are large,
-the fixtures have only digests. The bridges take four minutes in each language, too long for `blood test`. There, the tests
-verify and tamper the proofs that the Rust crates have checked in, and reproduce the fixed core of each chain.
+the fixtures have only digests. `check.sh` also runs both command lines (`cli_check.py`) on 277 lists of arguments, 260 of
+which have to fail: every route with every other route's proof, changed, cut and extended proofs, and files that cannot be
+read. Output, errors and exit codes have to agree. The bridges take four minutes in each language, too long for `blood test`.
+There, the tests verify and tamper the proofs that the Rust crates have checked in, and reproduce the fixed core of each
+chain.
 
 A client proof has fresh masks, so two of them never agree. `interop/rust` therefore replaces the randomness of the
 operating system (`RUSTFLAGS='--cfg getrandom_backend="custom"'`, see `interop/rust/src/entropy.rs`), and Blood provides
 the layers `interop.client.Seeded` and `interop.cores.Stream` for `std.sys.Random`. Neither touches the crates or packages themselves.
 
+### Checks that the ported tests do not cover
+
+For the L1 verifier, SP1, ZisK and the command line, 96 changes each removed or weakened one check. The tests now notice
+95 of them, the exit code of the command line through `cli_check.py`. The last one is redundant on purpose. It is ZisK's
+native verification before the circuit is filled, and the circuit refuses the same leaves. The tests taken over from
+Rust missed the following. Rust has no other tests for them that reading found, but the changes were not repeated there.
+
+- the comparison of the L1 verifier's final claim with its relation, without which a proof does not show that the relation holds
+- ZisK's checks of the Merkle caps, of the constraint identity and of the last FRI layer, and the range of its output
+- the sizes, coins and unwritten results in the tables of ZisK, and single instructions of the SP1 program
+- the statement that the command line pins
+
+Each has a test here.
+
 ## Speed
 
 Apple M4 Pro, best of three interleaved rounds, one thread. Blood uses `--lto thin`, Rust its release profile
 (fat LTO, one codegen unit). Nanoseconds per operation unless noted.
+
+In the tables with twelve threads, some Rust provers have only eight. [Threads](#threads) says which, and compares them at eight.
 
 | Benchmark | Blood | Rust | Rust / Blood |
 |---|---|---|---|
@@ -171,7 +210,8 @@ For memberships it takes 5 to 6% with Poseidon2 and 12% with SHAKE.
 ### Client proofs
 
 The same machine and builds. Every run alternates between the two languages with nothing else started. Blood's pool and
-Rust's rayon use one thread or all twelve.
+Rust's rayon use one thread or all twelve. Rust's provers for the recursive machine and the L1 verifier are an exception, see
+"Threads" below.
 
 Both provers get the same masks, so they write the same bytes and search the same nonces. This matters: a search takes
 from nothing to several times its mean, and the best of a few proofs with fresh masks differed by a factor of two
@@ -543,6 +583,127 @@ What to read from them:
 - Blood is behind when it fills the tables of the Keccak GKR: 46 instead of 40 ms on one thread and 37 instead of 35 ms on twelve. On
   one thread the n25 provers need 3 to 9% more memory.
 
+### The L1 verifier, SP1 and ZisK
+
+The same machine, builds and method. Each layer starts from the proof that the Rust crate has checked in, and both languages
+reproduce these files. On one thread, both languages ran a row at the same time, each on a core of its own, once. Only the n26
+provers ran one after the other, for their memory. On twelve threads, there were two rounds, and the better run counts.
+
+- The L1 proof (n17, BEEP) covers the checks that the contract does not repeat: the whole private part of a fixed n19 core.
+- The first proof of ZisK (n22) states that its final leaf of 370 KB is valid, and that of SP1 (n26) the same for a shrink proof of
+  919 KB. `register` commits to the fixed columns, once for each program. Both first proofs then have a bridge (n22) and a
+  shrink (n20).
+- Rust's SP1 adapter decompresses its program of 13 MB in every call. So the rows for the native verification, the tables and
+  the registration include loading it in Blood too.
+
+| L1 verifier, ZisK and SP1, ms | 1 thread: Blood | Rust | Rust / Blood | 12 threads: Blood | Rust | Rust / Blood |
+|---|---|---|---|---|---|---|
+| L1 proof, n17: check the core and fill the table | 2.54 | 6.16 | 2.43 | 2.55 | 6.15 | 2.41 |
+| L1 proof, n17: prove | 20,697 | 20,763 | 1.00 | 2,785 | 2,986 | 1.07 |
+| ZisK: verify the leaf natively | 6.36 | 6.49 | 1.02 | 6.32 | 6.42 | 1.02 |
+| ZisK: fill the n22 tables | 40.4 | 91.6 | 2.27 | 40.1 | 91.4 | 2.28 |
+| ZisK: register the program | 1,041 | 1,134 | 1.09 | 160 | 231 | 1.45 |
+| ZisK: prove n22 | 8,240 | 9,647 | 1.17 | 1,072 | 1,389 | 1.30 |
+| ZisK: bridge witness, n22 | 30.4 | 42.1 | 1.39 | 18.6 | 27.0 | 1.45 |
+| ZisK: prove the bridge, n22 | 16,015 | 18,670 | 1.17 | 2,163 | 2,728 | 1.26 |
+| ZisK: shrink witness, n20 | 9.14 | 14.5 | 1.59 | 5.21 | 8.75 | 1.68 |
+| ZisK: prove the shrink, n20 | 54,439 | 59,360 | 1.09 | 6,631 | 8,252 | 1.24 |
+| SP1: verify the shrink proof natively | 117 | 169 | 1.45 | 116 | 168 | 1.44 |
+| SP1: fill the n26 tables | 1,078 | 1,103 | 1.02 | 922 | 970 | 1.05 |
+| SP1: register the program | 16,891 | 17,569 | 1.04 | 2,605 | 2,944 | 1.13 |
+| SP1: prove n26 | 170,015 | 196,985 | 1.16 | 24,625 | 32,696 | 1.33 |
+| SP1: bridge witness, n22 | 37.7 | 53.5 | 1.42 | 23.5 | 31.4 | 1.34 |
+| SP1: prove the bridge, n22 | 16,140 | 19,011 | 1.18 | 2,235 | 2,932 | 1.31 |
+| SP1: shrink witness, n20 | 9.38 | 14.5 | 1.55 | 5.32 | 8.78 | 1.65 |
+| SP1: prove the shrink, n20 | 51,273 | 55,686 | 1.09 | 5,987 | 7,328 | 1.22 |
+
+| Verifier | Blood, ms | Rust, ms | Rust / Blood | Proof, bytes |
+|---|---|---|---|---|
+| L1 proof, n17 | 0.295 | 0.344 | 1.17 | 39,040 |
+| ZisK: first proof, n22 | 5.30 | 5.91 | 1.12 | 615,316 |
+| ZisK: bridge, n22 | 1.96 | 2.09 | 1.07 | 203,208 |
+| ZisK: shrink, n20 | 1.21 | 1.43 | 1.18 | 124,040 |
+| SP1: first proof, n26 | 6.99 | 7.68 | 1.10 | 811,828 |
+| SP1: bridge, n22 | 1.90 | 2.07 | 1.09 | 202,920 |
+| SP1: shrink, n20 | 1.09 | 1.33 | 1.22 | 123,944 |
+
+| Peak memory, MB | 1 thread: Blood | Rust | 12 threads: Blood | Rust |
+|---|---|---|---|---|
+| L1 proof, n17: check the core and fill the table | 10 | 5 | 10 | 5 |
+| L1 proof, n17: prove | 477 | 548 | 527 | 569 |
+| ZisK: verify the leaf natively | 8 | 5 | 8 | 5 |
+| ZisK: fill the n22 tables | 156 | 727 | 156 | 726 |
+| ZisK: register the program | 230 | 254 | 235 | 284 |
+| ZisK: prove n22 | 353 | 329 | 392 | 358 |
+| ZisK: bridge witness, n22 | 85 | 50 | 89 | 51 |
+| ZisK: prove the bridge, n22 | 611 | 609 | 833 | 760 |
+| ZisK: shrink witness, n20 | 33 | 22 | 35 | 22 |
+| ZisK: prove the shrink, n20 | 515 | 516 | 856 | 707 |
+| SP1: verify the shrink proof natively | 37 | 101 | 37 | 101 |
+| SP1: fill the n26 tables | 1,510 | 1,521 | 1,682 | 1,693 |
+| SP1: register the program | 1,449 | 1,266 | 1,450 | 1,258 |
+| SP1: prove n26 | 2,955 | 3,883 | 3,553 | 3,717 |
+| SP1: bridge witness, n22 | 90 | 54 | 93 | 55 |
+| SP1: prove the bridge, n22 | 594 | 609 | 870 | 761 |
+| SP1: shrink witness, n20 | 33 | 23 | 37 | 24 |
+| SP1: prove the shrink, n20 | 541 | 572 | 806 | 715 |
+
+The command line is level. These are whole processes, 150 of each language in turn, and most of their time is the start of a process,
+as `--help` shows. The verifier is serial, so the number of threads only adds noise.
+
+| Command line, best run, ms | 1 thread: Blood | Rust | 12 threads: Blood | Rust | Peak memory, MB: Blood | Rust |
+|---|---|---|---|---|---|---|
+| `--help` | 3.00 | 3.08 | 2.60 | 2.77 | 1.7 | 1.6 |
+| `verify production` | 3.03 | 2.97 | 3.19 | 3.18 | 2.6 | 1.9 |
+| `verify sp1 FILE` | 3.10 | 2.95 | 3.09 | 3.17 | 2.6 | 2.1 |
+| `verify all`, seven proofs | 5.55 | 5.56 | 5.65 | 5.89 | 3.2 | 2.2 |
+
+The program has 1.14 MB in Blood and 0.96 MB in Rust.
+
+Blood builds the command line in 4.6 s, and the whole harness with every package in 17.5 s. Rust takes 8.9 s for its command line
+when the dependencies are already built, and 4 to 5 minutes for the harness with `-j 4`.
+
+What to read from them:
+
+- The provers of SP1 and ZisK are those of the recursive machine, and so are the gains: 8 to 15% less time on one thread.
+- The L1 prover is level on one thread. It is BEEP over a table of 2^17 elements, as in the fixed core.
+- Blood checks a core and fills the table of the L1 proof in 2.5 instead of 6.2 ms, and fills the tables of ZisK in 40 instead of 92
+  ms, with 156 instead of 727 MB. The native check of SP1 takes 31% less time.
+- The native check of ZisK is level. It was 20% slower than Rust's until the sum in each partial round of the
+  permutation took one reduction instead of sixteen.
+- Blood needs more memory in several places. On twelve threads, these are the n20 shrink (13 to 21%) and the bridge (10 to 14%). On
+  any number, they are the registration of SP1 (15%), the n22 proof of ZisK (7 to 9%) and the witnesses of bridges and shrinks, which
+  are small but take 1.4 to 1.7 times as much (33 to 93 MB).
+
+### Threads
+
+Rust's `prover_pool` has at most eight threads, whatever its variables say. The provers of the recursive machine, its late
+protocol and the L1 verifier use it, and so do the trees and openings of the guest. In the rows for these, "12 threads" therefore
+compares twelve threads of Blood with eight of Rust. This holds for the tables of earlier sections as well. leanPCS, the Keccak
+GKR, WHIR, BEEP and the membership proof, when they run on their own, use all twelve in both languages.
+
+With eight threads for each, the better of two rounds. Other programs used some of the cores in the second one:
+
+| 8 threads, ms | Blood | Rust | Rust / Blood |
+|---|---|---|---|
+| leanVM: prove n25 | 22,108 | 25,922 | 1.17 |
+| recursive machine: prove n22 | 2,065 | 2,329 | 1.13 |
+| recursive machine: prove n20 | 6,645 | 7,746 | 1.17 |
+| fixed n19 core: prove | 13,452 | 13,272 | 0.99 |
+| L1 proof, n17: prove | 3,038 | 3,096 | 1.02 |
+| ZisK: register the program | 174 | 233 | 1.33 |
+| ZisK: prove n22 | 1,174 | 1,376 | 1.17 |
+| ZisK: prove the bridge, n22 | 2,226 | 2,927 | 1.31 |
+| ZisK: prove the shrink, n20 | 6,618 | 7,367 | 1.11 |
+| SP1: register the program | 2,669 | 2,803 | 1.05 |
+| SP1: prove n26 | 24,771 | 30,446 | 1.23 |
+| SP1: prove the bridge, n22 | 2,353 | 2,802 | 1.19 |
+| SP1: prove the shrink, n20 | 6,730 | 7,439 | 1.11 |
+
+So part of the gain in the 12-thread columns is the larger pool, although the other four cores of this machine are efficiency cores.
+The fixed core and the L1 proof, which are BEEP, are level at equal threads. For the proofs of the recursive machine, Blood still takes
+10 to 24% less time.
+
 ## What is not ported
 
 - The test of membership with a table of 2^28 words, which Rust ignores by default too, and the example of `beep`, whose
@@ -572,8 +733,14 @@ What to read from them:
   programs. They hold for Blood's as far as `vectors` shows that both are the same.
 - Two tools among the tests of `rvm.leanpcs` that Rust ignores by default: `real_membership_client`, which writes a new client
   proof, and `full_membership_n25`, which needs the membership table of 2^28 words.
-- The Rust crate checks the public part of a fixed core in `core/l1-verifier`, which is not ported. `interop.rvm.core_holds`
-  has that native check in Blood, with every private message replayed.
+- The embedded `verifier.z` of the SP1 adapter. Blood cannot embed a file, and a constant of 13 MB is no option. So
+  `sp1_verifier.Bytecode.load` takes the compressed file from the caller and accepts only the one with the pinned SHA-256.
+  Its result is passed to every function, where Rust decompresses the program in each call.
+- The relation of the L1 verifier over other scalars than `Ef` (`evaluate_with`), which only the GPU prover needs.
+- What `zisk-verifier` and `proofman-fields` have besides the one proof that the adapter admits, the uncompressed Poseidon2 leaf
+  of `vadcop_final`: the hash families BLAKE3 and Poseidon1, Poseidon2 of other widths than 8 and 16, the quintic extension, the
+  compressed stage, aggregates, STIR, multiproofs, the trailers with seeds, and the digests of pilfflonk. The adapter refuses
+  all of these forms, and so does Blood.
 - The re-exports of the Rust SDK, which Blood does not have. `sdk` fixes the type arguments of each suite, and circuits
   keep their names in `gkr_keccak`.
 
@@ -630,7 +797,7 @@ Language:
 - A layer of a `shareable service` cannot hold a view, not even of an atomic. Use `std.sync.Shared`, and release it.
 - Passing `move x` to a parameter that only reads is refused. To free a table early, give it to a helper with a `move`
   parameter, as `membership.copy_words` does.
-- There are no match guards, no mutable bindings in patterns, no `&&=`, and no `std.slice.binary_search`.
+- There are no mutable bindings in patterns, no `&&=`, and no `std.slice.binary_search`.
   `Vec.binary_search` raises `std.NotFound`. `assert` takes no message.
 - `@derive(Show)` fails on structs with slices, and `@derive(Clone)` is refused, as types that are not linear have it.
 - `f(mut xs[..], g(xs))` is refused (`live_view`). Bind the second argument first.
@@ -674,6 +841,16 @@ Language:
 - `.NAME` works for the variants of an enum but not for constants of a struct. `fail .X` needs exactly one error type in the row.
 - A `str` has no `.bytes()`. Use `std.bytes.of_str(s)`. A hole in a string takes one expression. `Vec.pop` raises and `try_pop` gives
   an `Option`. There is no `std.drop`: give a value its own function to end its life early.
+- The package `cli` shares its namespace with `std.cli`, so a function `cli.run` is a `duplicate_definition`. Arguments come from
+  `std.os.args()` or `std.sys.Env.arg(i)`. There is no `std.sys.Args`.
+- A `str` constant is no pattern. A guard works: `x if x == ROUTE => ..`. A struct literal in the condition of an `if` needs
+  parentheses. The count of a shift of an `i64` is an `i64`. `std.i64.rem_floor` and `div_floor` are Euclidean for positive divisors.
+- `Map.get` raises `std.NotFound`. `Option<T>` does not turn into `Option<view T>`: write `if x is .Some(c) { f(.Some(c)) }`.
+- `@derive(Show)` prints the bare name of a variant. Where Rust's `Display` or `Debug` reaches a user, write the implementation.
+- A struct that borrows from two arguments cannot be moved out of another struct that owns something else (`LenderKilled`).
+  Return a tuple, as `sp1_verifier.Execution.prepare_proof` does.
+- A parallel closure can capture an `enum` whose variants hold a `view T`, but no closure.
+- Tests of a program can `provide` `std.sys.MemFs` for its files and `std.sys.Stdio.Capture` for its output.
 
 Performance:
 
@@ -713,3 +890,17 @@ Tools:
 - A mistake that prover and verifier share passes every roundtrip. The transcript of the SHAKE chain took its
   challenges from the wrong bytes, and only a vector from upstream showed it.
 - `blood-lint.json` allows `large_copy_struct`. Vector bundles such as `WidePair` have to be `Copy` to stay in registers.
+- Byte changes alone do not show that a verifier needs each of its checks. A changed proof moves all later coins, so most checks
+  fail together, and one can be missing unnoticed. Call the function that holds the check with one changed value, or run a small
+  program of your own, as the tests of `l1_verifier`, `sp1_verifier` and `zisk_verifier` do.
+- Set the number of threads of both languages in a benchmark. Rust's prover pool never has more than eight, and a wrapper
+  script may set `RAYON_NUM_THREADS`. Compare the processor time of a run with its duration to see what it really used.
+
+For `prover_cuda`, the last crate:
+
+- It records the relations with a symbolic scalar once for each mask of selectors: `rvm.Air`, the fixed machine and the L1
+  verifier. The first works through `rvm.Arith`. `rvm.fixed` and `l1_verifier.evaluate` take `Ef` only and have to become
+  generic over `rvm.Arith`, without changing the order of their operations.
+- The devices plug in through the services `rvm.Accelerator`, `whir.Accelerator`, `beep.Encoder`, `leanvm_verifier.Accelerator`,
+  `leanvm_verifier.NonceFinder` and `transcript.Grinder`. `rvm.start_rows` and `rvm.fold_session` are public for the sessions.
+- `interop verifiers` has the chains that its wrap server proves, with expected bytes for every layer.

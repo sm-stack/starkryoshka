@@ -1,0 +1,15 @@
+/// Programs with a `main`, which a package that others import cannot have.
+Package {
+    name: "verifier_examples"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "statement" }
+        Dep { name: "transcript" }
+        Dep { name: "whir" }
+        Dep { name: "beep" }
+        Dep { name: "rvm" }
+        Dep { name: "l1_verifier" }
+        Dep { name: "sp1_verifier" }
+        Dep { name: "zisk_verifier" }
+    ]
+}

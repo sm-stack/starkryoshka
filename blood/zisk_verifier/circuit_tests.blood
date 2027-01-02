@@ -1,0 +1,194 @@
+/// The circuit of the release leaf, and the relation on its rows.
+namespace zisk_verifier
+
+test "the tables of the release are valid and changed ones are not" {
+    assert valid_tables(QUOTIENT, LITERALS, OPENINGS)
+    let code = Vec.with_capacity<u64>(QUOTIENT.len())
+    for v in QUOTIENT { code.push(v) }
+    // Byte and value, as in the Rust crate: the result, the operation, both halves of an operand, and the last operand.
+    for (i, byte, value) in [(0u64, 0u64, 45u64), (0, 1, 3), (0, 2, 0), (0, 3, 255), (3377, 4, 254)] {
+        let old = code[i]
+        code[i] = old & ~(0xffu64 << (8 * byte)) | value << (8 * byte)
+        assert !valid_tables(code, LITERALS, OPENINGS)
+        code[i] = old
+    }
+    assert valid_tables(code, LITERALS, OPENINGS) && !valid_tables(code[1..], LITERALS, OPENINGS)
+    // A group of another size is not in the table, since the groups are a constant here.
+    let openings = Vec.with_capacity<u32>(OPENINGS.len())
+    for v in OPENINGS { openings.push(v) }
+    for (i, byte, value) in [(0u64, 0u32, 4u32), (0, 1, 47), (0, 2, 2), (2, 2, 2), (0, 3, 130)] {
+        let old = openings[i]
+        openings[i] = old & ~(0xffu32 << (8 * byte)) | value << (8 * byte)
+        assert !valid_tables(QUOTIENT, LITERALS, openings)
+        openings[i] = old
+    }
+    // The second group contains references 1 and 2.
+    openings[2] = openings[2] & 0xff_ffff | openings[1] & 0xff00_0000
+    assert !valid_tables(QUOTIENT, LITERALS, openings) && !valid_tables(QUOTIENT, LITERALS, OPENINGS[1..])
+    let literals = Vec.with_capacity<u64>(LITERALS.len())
+    for v in LITERALS { literals.push(v) }
+    literals[0] = field.MODULUS
+    assert !valid_tables(QUOTIENT, literals, OPENINGS) && !valid_tables(QUOTIENT, LITERALS[1..], OPENINGS)
+    // Tables that are longer but otherwise right, a coin that is not for the quotient, and a result that nothing writes.
+    literals[0] = LITERALS[0]
+    literals.push(0)
+    assert !valid_tables(QUOTIENT, literals, OPENINGS)
+    let long: Vec<u64> = [code[0]]
+    long.append_copy(code)
+    assert !valid_tables(long, LITERALS, OPENINGS)
+    code[0] = code[0] & ~(0xffffu64 << 16) | 250 << 16
+    assert !valid_tables(code, LITERALS, OPENINGS)
+    for (dst, valid) in [(0u64, true), (1, false)] {
+        let simple = Vec.filled(code.len(), 45u64 << 32 | 45 << 16 | dst)
+        simple[code.len() - 1] = code[code.len() - 1]
+        assert valid_tables(simple, LITERALS, OPENINGS) == valid
+    }
+}
+
+test "draws of 64 bits exclude the last element" {
+    let b = Builder.new()
+    let x = b.wire(field.Fp.MINUS_ONE.sub(field.Fp.ONE))
+    let _ = b.bits(x, 64)
+    assert !b.failed
+    let y = b.wire(field.Fp.MINUS_ONE)
+    let _ = b.bits(y, 64)
+    assert b.failed
+    let b = Builder.new()
+    let x = b.wire(field.Fp.from_u64(8))
+    let _ = b.bits(x, 3)
+    assert b.failed
+}
+
+test "the work needs all round keys" {
+    let b = Builder.new()
+    assert (try b.grinding([0; 4], KEYS_8[..85])) is .Err(.Encoding)
+}
+
+test "the circuits of the hashes match the hashes" {
+    let (b, s, wires): (Builder, [field.Fp; 8], [u64; 8]) = (Builder.new(), [field.Fp.ZERO; 8], [0; 8])
+    for i in 0..8u64 {
+        s[i] = field.Fp.from_u64(1000 + i)
+        wires[i] = b.wire(s[i])
+    }
+    external(mut s)
+    let out = b.mix8(wires)
+    for i in 0..8u64 { assert b.values[out[i]] == s[i] }
+    let (list, inputs): (Vec<field.Fp>, Vec<u64>) = ([], [])
+    for i in 0..30u64 {
+        list.push(field.Fp.from_u64(77 * i + 5))
+        inputs.push(b.wire(list[i]))
+        let (want, got) = (linear_hash(list), b.hash(inputs))
+        for j in 0..4u64 { assert b.values[got[j]] == want[j] }
+    }
+    assert !b.failed
+}
+
+test "an aggregate of four needs no more work" {
+    assert rvm.aggregate.Aggregate4.admits(Vadcop {}) && rvm.late.MoreWork.new(Vadcop {}) is .None
+}
+
+fn test_relation(hash: [u8; 32]) -> rvm.late.Relation<field.Ef> {
+    let (a, zero) = (rvm.Native {}, field.Ef.ZERO)
+    let bus = rvm.late.Lookup.new(mut a, field.Ef.new(field.Fp.TWO, field.Fp.ONE, field.Fp.ZERO), field.Ef.from_u64(173))
+    let words = rvm.public_words(statement.PublicInputs { zkvm_id: .Zisk, program_vkey: [0; 32], public_values_hash: hash })
+    let public = [zero; 9]
+    for i in 5..9u64 { public[i] = field.Ef.from_base(words[i]) }
+    let point = rvm.late.Point { early: rvm.late.Early { bus, rho: zero }, z: zero, w: zero, quotient: zero }
+    rvm.late.Relation { point, bus, alpha: field.Ef.new(field.Fp.ONE, field.Fp.TWO, field.Fp.ONE), public }
+}
+
+/// The openings at one row.
+fn open_row(e: Execution, first: [field.Fp], r: u64) -> [field.Ef; 336] {
+    let (out, tables): ([field.Ef; 336], [[field.Fp]; 3]) = ([field.Ef.ZERO; 336], [e.fixed[..], e.main[..], first])
+    for t in 0..3u64 {
+        for c in 0..rvm.late.OPENINGS {
+            let at = r + c / 64
+            if at < HEIGHT { out[rvm.late.OPENINGS * t + c] = field.Ef.from_base(tables[t][c % 64 * HEIGHT + at]) }
+        }
+    }
+    out
+}
+
+/// Whether the relation vanishes on every row, with lookup sums of its own.
+fn satisfied(e: Execution, r: rvm.late.Relation<field.Ef>) -> bool needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (first, size) = (ports_table(e.fixed, e.main, r.point.early.bus)?, 1024u64)
+    let found = Vec.filled(HEIGHT / size, 0u64)
+    std.tasks.par_for_chunks_mut(mut found, 1) { part, mut out =>
+        for i in size * part..size * (part + 1) {
+            let value = Vadcop {}.evaluate(open_row(e, first, i), r)
+            if value != field.Ef.ZERO { out[0] += 1 }
+        }
+    }
+    for n in found { if n != 0 { return false } }
+    true
+}
+
+@timeout(ms: 120000)
+test "the relation vanishes on every row and sees every change" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let proof = load_file("fixtures/poseidon2_leaf.bin")?
+        let e = Execution.new(ROM, proof)?
+        assert e.counts() == [64u64, 4595, 18530, 6156, 1, 3882, 3882, 3882, 3882] && e.hash() == outputs_hash(verify(ROM, proof)?)
+        let r = test_relation(e.hash)
+        assert satisfied(e, r)?
+        let first = ports_table(e.fixed, e.main, r.point.early.bus)?
+        for (op, col) in [
+            (CONST, 0u64), (BASE, 3), (CUBIC, 9), (SELECT, 18), (PUBLIC, 2), (PERM, 19), (PERM + 1, 30), (PERM + 2, 15),
+        ] {
+            let at = 0u64
+            while e.fixed[op * HEIGHT + at] != field.Fp.ONE { at += 1 }
+            let open = open_row(e, first, at)
+            open[rvm.late.OPENINGS + col] = open[rvm.late.OPENINGS + col].add(field.Ef.ONE)
+            assert Vadcop {}.evaluate(open, r) != field.Ef.ZERO
+        }
+        let open = open_row(e, first, 0)
+        open[2 * rvm.late.OPENINGS + 3] = open[2 * rvm.late.OPENINGS + 3].add(field.Ef.ONE)
+        assert Vadcop {}.evaluate(open, r) != field.Ef.ZERO
+        // The blank program has the same wiring, and another trace does not balance the bus.
+        assert blank_execution(ROM)?.fixed == e.fixed
+        provide { whir.Accelerator.Cpu } {
+            let changed = e.clone()
+            changed.fixed[HEIGHT + 1] = changed.fixed[HEIGHT + 1].add(field.Fp.ONE)
+            assert (try changed.checked_registration()) is .Err(.Statement)
+            match try changed.checked_registration_with_fixed() {
+                .Ok((_, handle)) => {
+                    handle.release()
+                    assert false
+                }
+                .Err(failed) => assert failed == .Statement
+            }
+        }
+        e.main[HEIGHT + 1] = e.main[HEIGHT + 1].add(field.Fp.ONE)
+        assert (try ports_table(e.fixed, e.main, r.point.early.bus)) is .Err(.Relation)
+    }
+}
+
+@timeout(ms: 240000)
+test "a changed leaf fails the circuit without the native verifier" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let words = decode(load_file("fixtures/poseidon2_leaf.bin")?)?
+        let valid = compile(ROM, words, false)?
+        let r = test_relation(valid.hash)
+        let (sibling, nonce) = (TREES_AT + 54 * 47, SIZE / 8 - 6)
+        // A root, an evaluation, a leaf, a sibling, a cap, a folded leaf, the terminal layer, the nonce and an output.
+        for i in [ROOTS, EVALS_AT, TREES_AT, sibling, sibling + 54 * 8 * 12, tree_at(4), nonce - 96, nonce, OUTPUTS_AT] {
+            words[i] ^= 1
+            let b = Builder.new()
+            let hash = b.run(ROM, words)?
+            let _ = b.row(PUBLIC, hash)
+            assert b.failed && (try b.finish(hash, ROM)) is .Err(.Relation)
+            b.failed = false
+            let invalid = b.finish(hash, ROM)?
+            assert invalid.fixed == valid.fixed && !satisfied(invalid, r)?
+            words[i] ^= 1
+        }
+    }
+}
+
+test "a trace that is too long is refused" {
+    let (b, none): (Builder, [u64; 0]) = (Builder.new(), [])
+    while b.rows.len() < HEIGHT { let _ = b.row(PERM + 1, none) }
+    assert (try b.finish([0; 4], ROM)).is_ok()
+    let _ = b.row(PERM + 1, none)
+    assert (try b.finish([0; 4], ROM)) is .Err(.Relation)
+}

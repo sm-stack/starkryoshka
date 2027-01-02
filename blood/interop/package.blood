@@ -14,6 +14,9 @@ Package {
         Dep { name: "beep" }
         Dep { name: "membership" }
         Dep { name: "rvm" }
+        Dep { name: "l1_verifier" }
+        Dep { name: "sp1_verifier" }
+        Dep { name: "zisk_verifier" }
         Dep { name: "sdk" }
     ]
 }
