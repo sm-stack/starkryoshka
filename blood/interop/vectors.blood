@@ -122,7 +122,7 @@ pub fn all() -> str needs {
     std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.NonceFinder, leanvm_verifier.Accelerator,
 } fails {
     field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError, gkr_keccak.BuildError,
-    std.sys.IoError, std.Malformed, whir.Error, beep.Error, membership.Error,
+    std.sys.IoError, std.Malformed, whir.Error, beep.Error, membership.Error, rvm.RvmError,
 } {
     let out = ""
     statement_vectors(mut out)
@@ -134,6 +134,7 @@ pub fn all() -> str needs {
     interop.leanvm.vectors(mut out)?
     interop.client.vectors(mut out, interop.client.Circuits.load()?)?
     interop.cores.vectors(mut out)?
+    interop.rvm.vectors(mut out)?
     out
 }
 

@@ -448,10 +448,10 @@ priv fn membership_holds<
     provide { leanvm_verifier.Trace.Off } { .Some((try membership.verify<H, S, A, R>(vk, s, proof)).is_ok()) }
 }
 
-/// Proofs of every kind of one package, `whir`, `beep` or `membership`.
+/// Proofs of every kind of one package, `whir`, `beep`, `membership` or `rvm`.
 pub fn prove(package: str, seed: u64) -> str needs {
-    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
-} fails { whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError } {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError, rvm.RvmError } {
     let (out, rng, masks) = ("", interop.vectors.Rng { state: seed ^ 0x636f_7265_73 }, std.sync.Shared.new_atomic(seed))
     defer masks.release_atomic()
     provide {
@@ -460,6 +460,7 @@ pub fn prove(package: str, seed: u64) -> str needs {
         match package {
             "whir" => prove_whir(mut out, mut rng)?
             "beep" => prove_beep(mut out, mut rng)?
+            "rvm" => interop.rvm.proofs(mut out, mut rng)?
             _ => prove_membership(mut out, mut rng)?
         }
     }

@@ -24,11 +24,13 @@ dependencies = [
  "starkryoshka-beep",
  "starkryoshka-field",
  "starkryoshka-gkr-keccak",
+ "starkryoshka-l1-verifier",
  "starkryoshka-leanpcs",
  "starkryoshka-leanvm-verifier",
  "starkryoshka-membership",
  "starkryoshka-merkle",
  "starkryoshka-prover-isa",
+ "starkryoshka-rvm",
  "starkryoshka-sdk",
  "starkryoshka-transcript",
  "starkryoshka-whir",
@@ -259,6 +261,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "starkryoshka-l1-verifier"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "starkryoshka-adapter-common",
+ "starkryoshka-beep",
+ "starkryoshka-field",
+ "starkryoshka-merkle",
+ "starkryoshka-rvm",
+ "starkryoshka-transcript",
+]
+
+[[package]]
 name = "starkryoshka-leanpcs"
 version = "0.1.0"
 dependencies = [
@@ -303,6 +318,19 @@ dependencies = [
 [[package]]
 name = "starkryoshka-prover-isa"
 version = "0.1.0"
+
+[[package]]
+name = "starkryoshka-rvm"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "starkryoshka-adapter-common",
+ "starkryoshka-field",
+ "starkryoshka-leanvm-verifier",
+ "starkryoshka-merkle",
+ "starkryoshka-transcript",
+ "starkryoshka-whir",
+]
 
 [[package]]
 name = "starkryoshka-sdk"

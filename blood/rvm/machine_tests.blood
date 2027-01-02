@@ -1,0 +1,345 @@
+namespace rvm
+
+/// Selectors at every boolean point equal those of its row: coordinate `b` is bit `b` of the row, least significant first.
+fn selectors_agree<M: Air>(air: M) -> bool {
+    let (log, agree) = (air.row_log(), true)
+    for row in 0..1u64 << log {
+        let point = Vec.with_capacity<field.Ef>(log)
+        for b in 0..log { point.push(field.Ef.from_u64((row >> b) & 1)) }
+        agree = agree && air.selectors_at_point(point) == air.selectors_at_row(row)
+    }
+    agree
+}
+
+test "generic selectors agree on boolean points" { assert selectors_agree(finished(8)?.layout) }
+
+/// The relation of a trace for some coins.
+fn sample_relation<M: Air + std.Copy>(t: Trace<M>, words: [field.Fp; 9]) -> Relation<field.Ef> fails { RvmError } {
+    let .Some(r) = bind(t.layout, lift(t.program), lifted(words), [ext(1000), ext(2000)], ext(3000)) else { fail .Relation }
+    r
+}
+
+/// Violated rows. The last row checks the bus.
+fn failing_rows<M: Air + std.Copy + std.Shareable>(
+    t: Trace<M>, public: statement.PublicInputs,
+) -> Vec<u64> needs { std.tasks.Tasks } fails { RvmError } {
+    let r = sample_relation(t, public_words(public))?
+    violations(t, auxiliary(t, r)?, r)
+}
+
+/// Whether a proof is refused with any error.
+fn refused<M: Air>(key: Key<M>, public: statement.PublicInputs, proof: [u8]) -> bool { (try verify(key, public, proof)) is .Err(_) }
+
+@timeout(ms: 300_000)
+test "every row end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let f = finished(8)?
+        let (key, trace, public) = (insecure_key(f), f.trace(), sample_statement())
+        assert failing_rows(trace, public)?.is_empty()
+        let proof = prove(key, public, trace)?
+        verify(key, public, proof)?
+
+        // Every part of the statement and the key is bound.
+        assert refused(key, other_statement(), proof)
+        let other = public
+        other.program_vkey[31] = other.program_vkey[31] ^ 1
+        assert refused(key, other, proof)
+        let other = key
+        other.program.lanes[3] = other.program.lanes[3].add(field.Fp.ONE)
+        assert refused(other, public, proof)
+        let other = key
+        other.layout.memory += 1
+        assert refused(other, public, proof)
+        let other = Key { policy: Policy.insecure_test_only(key.policy.row_log() + 1), ..key }
+        assert (try verify(other, public, proof)) is .Err(.Statement)
+
+        // So is every byte of the proof.
+        let i = 0u64
+        while i < proof.len() {
+            proof[i] = proof[i] ^ 1
+            assert refused(key, public, proof)
+            proof[i] = proof[i] ^ 1
+            i += 97
+        }
+        assert refused(key, public, proof.view_of()[..proof.len() - 1])
+        proof.push(0)
+        assert refused(key, public, proof)
+    }
+}
+
+@timeout(ms: 300_000)
+test "malformed inputs have their own errors" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let f = finished(8)?
+        let (key, public) = (insecure_key(f), sample_statement())
+        let proof = prove(key, public, f.trace())?
+        for n in [0u64, 7, 39, 79, 200] {
+            assert (try verify(key, public, proof.view_of()[..n])) is .Err(.Encoding)
+        }
+        // The first value of the second table is zero. Its other encoding is the modulus.
+        assert std.bytes.load_u64_be(proof, 72) == 0
+        let (other, word): (Vec<u8>, Vec<u8>) = (proof.clone(), [])
+        word.push_u64_be(field.MODULUS)
+        for i in 0..8u64 { other[72 + i] = word[i] }
+        assert (try verify(key, public, other)) is .Err(.Encoding)
+        // Sizes that do not fit the rows.
+        let other = Key { layout: Layout { memory: 1 << 40, ..key.layout }, ..key }
+        assert (try verify(other, public, proof)) is .Err(.Statement)
+    }
+}
+
+/// The sample on a one-tree machine, the kind of the core.
+fn one_tree() -> (Key<Layout>, Trace<Layout>) needs { std.tasks.Tasks } fails { RvmError } {
+    let f = finished(9)?
+    (Key { policy: Policy.insecure_one_tree_test_only(9), ..insecure_key(f) }, f.trace())
+}
+
+@timeout(ms: 300_000)
+test "one tree end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let ((key, trace), public) = (one_tree()?, sample_statement())
+        let proof = prove(key, public, trace)?
+        verify(key, public, proof)?
+        assert refused(key, other_statement(), proof)
+        let other = key
+        other.program.lanes[3] = other.program.lanes[3].add(field.Fp.ONE)
+        assert refused(other, public, proof)
+        // The two machines of the same size are different.
+        let other = Key { policy: Policy.insecure_test_only(9), ..key }
+        assert other.description()? != key.description()?
+        assert refused(other, public, proof)
+        let i = 0u64
+        while i < proof.len() {
+            proof[i] = proof[i] ^ 1
+            assert refused(key, public, proof)
+            proof[i] = proof[i] ^ 1
+            i += 41
+        }
+        assert refused(key, public, proof.view_of()[..proof.len() - 1])
+        proof.push(0)
+        assert refused(key, public, proof)
+        // An even number of row variables does not fill quaternary layers, and the recursion program verifies two-tree
+        // machines only.
+        let f = finished(8)?
+        let even = Key { policy: Policy.insecure_one_tree_test_only(8), ..insecure_key(f) }
+        assert (try prove(even, public, f.trace())) is .Err(.Statement)
+        let blank = recursion.ProofReader.blank()
+        assert (try recursion.shrink(key, public, mut blank)) is .Err(_)
+    }
+}
+
+/// The last error of a prover or a verifier, if any.
+fn error_of<T>(r: Result<T, RvmError>) -> Option<RvmError> { match r { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+@timeout(ms: 300_000)
+test "false statements do not prove" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let f = finished(8)?
+        let (key, trace, public) = (insecure_key(f), f.trace(), other_statement())
+        assert (try prove(key, public, trace)) is .Err(.Relation)
+        // The verifier rejects whatever a cheating prover sends.
+        let proof = run(key, public, trace, false)?
+        assert (try verify(key, public, proof)) is .Err(.Relation)
+        let at = slot(trace.layout.gates_start(), 0, trace.layout.row_log)
+        trace.main[at] = trace.main[at].add(field.Fp.ONE)
+        let proof = run(key, sample_statement(), trace, false)?
+        assert (try verify(key, sample_statement(), proof)) is .Err(.Relation)
+    }
+}
+
+@timeout(ms: 300_000)
+test "one tree rejects false statements" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let ((key, trace), public) = (one_tree()?, other_statement())
+        assert (try prove(key, public, trace)) is .Err(.Relation)
+        let proof = run(key, public, trace, false)?
+        assert (try verify(key, public, proof)) is .Err(.Relation)
+        let l = trace.layout
+        // A wrong read, a wrong count of reads, and a row that breaks only a chip: the last lane of an idle permutation.
+        for (row, col) in [(l.gates_start(), 0u64), (l.memory_start(), ctl.ADDRESS), (0, p2.F1)] {
+            let (bad, at) = (trace.clone(), slot(row, col, l.row_log))
+            bad.main[at] = bad.main[at].add(field.Fp.ONE)
+            assert (try prove(key, sample_statement(), bad)) is .Err(.Relation)
+            let proof = run(key, sample_statement(), bad, false)?
+            assert (try verify(key, sample_statement(), proof)) is .Err(.Relation)
+        }
+    }
+}
+
+/// The lookup argument on some leaves, in a fresh transcript.
+fn reduce(leaves: Vec<[field.Ef; 2]>, public: field.Ef, honest: bool) -> gkr.Leaf needs { std.tasks.Tasks } fails { RvmError } {
+    let (t, out): (transcript.poseidon2.StageA, Vec<u8>) = (fresh_channel(), [])
+    gkr.prove(mut t, mut out, leaves.clone(), 3, public, honest)?
+}
+
+/// The multilinear extension of the numerators plus `lambda` times the denominators.
+fn extension(leaves: [[field.Ef; 2]], point: [field.Ef], lambda: field.Ef) -> field.Ef {
+    let v = Vec.with_capacity<field.Ef>(leaves.len())
+    for l in leaves { v.push(l[0].add(lambda.mul(l[1]))) }
+    for x in point {
+        let next = Vec.with_capacity<field.Ef>(v.len() / 2)
+        for i in 0..v.len() / 2 { next.push(v[2 * i].add(x.mul(v[2 * i + 1].sub(v[2 * i])))) }
+        v = next
+    }
+    v[0]
+}
+
+// The reduction returns the multilinear extension of the leaves.
+test "gkr ends at the leaves" {
+    provide { std.tasks.PoolTasks } {
+        let (leaves, sum): (Vec<[field.Ef; 2]>, field.Ef) = ([], field.Ef.ZERO)
+        for i in 0..gkr.LEAVES * 8 {
+            leaves.push([ext(3 * i), ext(7 * i + 1)])
+            let .Some(inv) = ext(7 * i + 1).inv() else { fail RvmError.Relation }
+            sum = sum.add(ext(3 * i).mul(inv))
+        }
+        // The public terms enter with a plus.
+        assert (try reduce(leaves, sum, true)) is .Err(.Relation)
+        let leaf = reduce(leaves, sum.neg(), true)?
+        let point: Vec<field.Ef> = []
+        extend(mut point, leaf.term)
+        extend(mut point, leaf.row[..3])
+        assert extension(leaves, point, leaf.lambda) == leaf.claim
+        leaves[77][1] = leaves[77][1].add(field.Ef.ONE)
+        assert extension(leaves, point, leaf.lambda) != leaf.claim
+    }
+}
+
+test "gkr rejects poles and odd trees" {
+    // Two fractions with the denominator zero cancel every public term.
+    let v = [field.Ef.ZERO; 8]
+    assert (try gkr.check_top(v, field.Ef.ZERO)) is .Err(.Relation)
+    assert (try gkr.check_top(v, ext(3))) is .Err(.Relation)
+    for i in 4..8u64 { v[i] = field.Ef.ONE }
+    gkr.check_top(v, field.Ef.ZERO)?
+    assert (try gkr.check_top(v, field.Ef.ONE)) is .Err(.Relation)
+    assert gkr.layers(9)? == 6
+    assert (try gkr.layers(8)) is .Err(.Statement)
+    assert (try gkr.layers(MAX_ROW_LOG + 1)) is .Err(.Statement)
+}
+
+test "a restarted transcript has its own completion" {
+    let restarted = sample()
+    restarted.restart()
+    restarted.absorb([ext(1)])
+    let (target, copy) = (restarted.required_layout(9), restarted.clone())
+    // Zero cells reserved by the padding.
+    target.memory += 1
+    assert sample().finish_restarted(9, 0).is_none()
+    assert sample().finish_restarted(9, 1).is_none()
+    assert restarted.clone().finish_restarted(9, 2).is_none()
+    assert copy.finish(9).is_none()
+    assert restarted.clone().finish_as(target).is_none()
+    let .Some((f, at)) = restarted.finish_restarted(9, 1) else { fail RvmError.Statement }
+    assert at.len() == 1 && at[0] + 2 == f.layout.transcript
+}
+
+test "known nodes do not change the chain" {
+    let levels = 5u64
+    let base = Vec.filled(6, field.Ef.new(field.Fp.TWO, field.Fp.TWO, field.Fp.TWO))
+    base[5] = field.Ef.from_base(field.Fp.TWO)
+    for leaf in [base, sample_extension()] {
+        let (known, root) = sample_opening(leaf, 677, levels)
+        assert known.nodes.len() == levels + 1
+        assert known.nodes[levels] == root
+        let chains: Vec<Vec<[field.Fp; 16]>> = []
+        for nodes in [known.nodes.clone(), []] {
+            let c = Circuit.new([field.Fp.ZERO; 9])
+            let coins = c.witnesses([ext(1), ext(2), ext(3), ext(4)])
+            let generator = c.base(subgroup(2 * levels + 4))
+            let round = Round { coins, generator, batch: c.witness(ext(5)), roots: [.None, .None] }
+            let index = c.witness(field.Ef.from_u64(677))
+            let opening = Opening { leaf: known.leaf.clone(), blocks: known.blocks, path: known.path.clone(), nodes: nodes.clone() }
+            let _ = if leaf.len() == 6 {
+                c.query(round, index, [opening.clone(), opening])
+            } else {
+                c.query(round, index, [opening])
+            }
+            let states: Vec<[field.Fp; 16]> = []
+            for link in c.chain { states.push(link.input) }
+            chains.push(states)
+        }
+        assert chains[0].len() > levels
+        assert chains[0] == chains[1]
+    }
+}
+
+/// The rows that a finished circuit violates on the sample statement.
+fn bad_rows(made: Option<Finished>) -> Vec<u64> needs { std.tasks.Tasks } fails { RvmError } {
+    let .Some(f) = made else { fail .Statement }
+    failing_rows(f.trace(), sample_statement())?
+}
+
+test "short indices use constrained low digits" {
+    provide { std.tasks.PoolTasks } {
+        let c = sample()
+        for value in [0u64, 0x3fff, 0x4000, 0xffff, 0x1_1234, field.MODULUS - 2] {
+            let input = c.base(small(value))
+            let index = c.index(input, 7)
+            let expected = c.base(small(value & 0x3fff))
+            assert c.get(index) == c.get(expected)
+            c.equal(index, expected)
+        }
+        assert bad_rows(c.finish(10))?.is_empty()
+    }
+}
+
+test "padding rejects spare permutations without missing folds" {
+    let target = sample().required_layout(10)
+    // Zero cells reserved by the padding.
+    target.memory += 1
+    assert sample().finish_as(target).is_some()
+    target.chain += 1
+    assert Layout.is_valid(target)
+    assert sample().finish_as(target).is_none()
+}
+
+test "padding rejects odd permutations for the last base fold" {
+    let target = sample().required_layout(10)
+    target.base_folds += 1
+    // Two fold rows and one gate fill a program hash block.
+    target.gates += 1
+    target.hash += 1
+    target.memory += 2
+    target.chain += 2
+    assert sample().finish_as(target).is_some()
+    // The two base chains must have equal length.
+    target.chain += 1
+    assert Layout.is_valid(target)
+    assert sample().finish_as(target).is_none()
+}
+
+test "padding changes only the layout" {
+    provide { std.tasks.PoolTasks } {
+        let own = finished(8)?.layout
+        let l = Layout {
+            row_log: own.row_log + 2, hash: 0, transcript: own.transcript + 3, chain: own.chain + 60,
+            base_folds: own.base_folds + 2, ext_folds: own.ext_folds + 1, digits: own.digits + 2, equality: own.equality + 1,
+            dots: own.dots + 2, sboxes: own.sboxes + 1, gates: own.gates + 3, constants: own.constants + 1,
+            memory: own.memory + 40,
+        }
+        while (l.program_rows() + CHUNK * l.constants) % CHUNKS_PER_PERM != 0 { l.gates += 1 }
+        l.hash = (l.program_rows() + CHUNK * l.constants) / CHUNKS_PER_PERM
+        let .Some(f) = sample().finish_as(l) else { fail RvmError.Statement }
+        assert f.layout == l
+        assert failing_rows(f.trace(), sample_statement())?.is_empty()
+
+        // Four base chains of 16 leave the same 176 permutations for the extension fold as in SHRINK_N20. Its extra blocks
+        // need real cells.
+        let long = l
+        long.row_log += 1
+        long.chain = own.chain + 4 * 16 + 176
+        assert Layout.is_valid(long)
+        assert sample().finish_as(long).is_none()
+        long.memory += 41
+        assert bad_rows(sample().finish_as(long))?.is_empty()
+
+        // A layout that is too small, or without room for the chains, is refused.
+        for small in [
+            Layout { chain: 0, ..l }, Layout { chain: own.chain + 4, ..l }, Layout { chain: l.chain + 1000, ..l }, Layout { ext_folds: 0, ..l },
+            Layout { memory: l.memory - 41, ..l }, Layout { transcript: 1, ..l },
+        ] {
+            assert sample().finish_as(small).is_none()
+        }
+    }
+}

@@ -1,0 +1,71 @@
+namespace rvm
+
+fn example_layout(row_log: u64, scale: u64) -> Layout {
+    let l = Layout {
+        row_log, hash: 1, transcript: 2 * scale, chain: 3 * scale + 1, base_folds: scale, ext_folds: scale + 1, digits: 1,
+        equality: scale, dots: 3, sboxes: 0, gates: 5 * scale, constants: scale, memory: 12 * scale + 2,
+    }
+    fill_hash(mut l)
+    l
+}
+
+/// Complete the last block of the program hash with gates.
+fn fill_hash(mut l: Layout) {
+    while (l.program_rows() + CHUNK * l.constants) % CHUNKS_PER_PERM != 0 { l.gates += 1 }
+    l.hash = (l.program_rows() + CHUNK * l.constants) / CHUNKS_PER_PERM
+}
+
+test "closed forms match the rows" {
+    for (row_log, scale) in [(8u64, 1u64), (8, 2), (9, 4), (10, 9)] {
+        let l = example_layout(row_log, scale)
+        assert Layout.is_valid(l)
+        let point = Vec.with_capacity<field.Ef>(row_log)
+        for i in 0..row_log { point.push(field.Ef.new(small(i * 17 + 3), small(i * 29 + 5), small(i * 41 + 7))) }
+        let (want, weights) = ([field.Ef.ZERO; 24], eq_serial(point))
+        for row in 0..l.rows() {
+            let s = selectors_at_row(l, row)
+            for i in 0..sel.COUNT { want[i] = want[i].add(weights[row].mul(s[i])) }
+        }
+        let a = Native {}
+        let got = selectors_at_point(mut a, l, point)
+        for i in 0..sel.COUNT { assert got[i] == want[i] }
+    }
+}
+
+test "packed entries stay below half their field" {
+    let l = example_layout(18, 1)
+    l.chain = MAX_CELLS
+    assert !Layout.is_valid(l)
+    l.chain = MAX_CELLS - (l.permutations() - l.chain)
+    assert Layout.is_valid(l)
+}
+
+/// One block size by its place.
+fn size_of(mut l: Layout, i: u64, size: u64) {
+    match i {
+        0 => l.hash = size
+        1 => l.transcript = size
+        2 => l.chain = size
+        3 => l.base_folds = size
+        4 => l.ext_folds = size
+        5 => l.digits = size
+        6 => l.equality = size
+        7 => l.dots = size
+        8 => l.sboxes = size
+        9 => l.gates = size
+        10 => l.constants = size
+        _ => l.memory = size
+    }
+}
+
+test "untrusted sizes do not overflow" {
+    let l = example_layout(9, 3)
+    assert Layout.is_valid(l)
+    for size in [0xffff_ffff_ffff_ffffu64, 0x5555_5555_5555_5556, 1 << 31, 1 << 20] {
+        for i in 0..12u64 {
+            let bad = l
+            size_of(mut bad, i, size)
+            assert !Layout.is_valid(bad)
+        }
+    }
+}

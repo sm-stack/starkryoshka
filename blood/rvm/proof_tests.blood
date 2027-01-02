@@ -1,0 +1,63 @@
+namespace rvm
+
+test "schedules are valid" {
+    for policy in [Policy.CORE_SHRINK_N19, Policy.SHRINK_N20, Policy.BRIDGE_N22, Policy.AGG_SHRINK_N20, Policy.AGG_BRIDGE_N22] {
+        policy.schedule()?.validate()?
+    }
+    for row_log in 8..=18u64 { Policy.insecure_test_only(row_log).schedule()?.validate()? }
+    assert (try Policy.insecure_test_only(19).schedule()) is .Err(.Statement)
+}
+
+test "statement lanes are reduced modulo p" {
+    let words = digest_of([1, 2, 3, 4])
+    let canonical = statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: words.encode(), public_values_hash: words.encode() }
+    let out = public_words(canonical)
+    assert out[0] == small(3)
+    for i in 0..4u64 { assert out[1 + i] == words.lanes[i] && out[5 + i] == words.lanes[i] }
+    // A lane at or above `p` reduces: `p + 1` is one, all ones is `2^64 - 1 - p = 2^32 - 2`.
+    let high = canonical
+    put_lane(mut high.program_vkey, 0, field.MODULUS + 1)
+    for i in 24..32u64 { high.public_values_hash[i] = 0xff }
+    let reduced = public_words(high)
+    assert reduced[1] == field.Fp.ONE && reduced[8] == small((1 << 32) - 2)
+    for i in 2..8u64 { assert reduced[i] == out[i] }
+}
+
+/// 32 bytes with one lane.
+fn lane_at(lane: u64, v: u64) -> [u8; 32] {
+    let b: [u8; 32] = [0; 32]
+    put_lane(mut b, lane, v)
+    b
+}
+
+// Field-boundary vectors of the lane reduction, quoted in `docs/architecture.md` (I-6): lane 0 is the most significant
+// eight bytes; `p - 1` stays, `p` is zero, `2^64 - 1` is `2^32 - 2`.
+test "lane vectors" {
+    let p = field.MODULUS
+    for lane in 0..4u64 {
+        for (raw, word) in [(0u64, 0u64), (p - 1, p - 1), (p, 0), (p + 1, 1), (0xffff_ffff_ffff_ffff, (1 << 32) - 2)] {
+            let w = words_of(lane_at(lane, raw))
+            for i in 0..4u64 { assert w.lanes[i].to_u64() == (if i == lane { word } else { 0 }) }
+            assert canonical(lane_at(lane, raw)) == lane_at(lane, word)
+        }
+    }
+    // Lane 0 is the top of the word: bytes 0..8.
+    let b: [u8; 32] = [0; 32]
+    b[0] = 1
+    assert words_of(b).lanes[0].to_u64() == 1 << 56
+    // Aliases: `x` and `x - p` share a canonical form.
+    let alias = lane_at(2, p + 7)
+    assert canonical(alias) == lane_at(2, 7) && alias != lane_at(2, 7)
+}
+
+fn bits_of(v: u64) -> [field.Ef; 3] { [field.Ef.from_u64(v & 1), field.Ef.from_u64((v >> 1) & 1), field.Ef.from_u64(v >> 2)] }
+
+test "shifted kernel does not wrap" {
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let k = kernels(bits_of(y), bits_of(x))
+            assert k[0] == field.Ef.from_u64(if x == y { 1 } else { 0 })
+            assert k[1] == field.Ef.from_u64(if x == y + 1 { 1 } else { 0 })
+        }
+    }
+}

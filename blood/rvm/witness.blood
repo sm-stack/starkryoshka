@@ -1,0 +1,395 @@
+/// Trace of a complete circuit and a row-by-row self check.
+namespace rvm
+
+/// First committed table of a relation: the generic machine by default.
+pub struct Trace<M> {
+    /// Column-major `main` table.
+    pub main: Vec<field.Fp>
+    /// The relation: block sizes of the generic machine, or a dedicated AIR.
+    pub layout: M
+    /// Program digest.
+    pub program: transcript.poseidon2.Digest
+}
+
+/// Columns in one task of a transposition: a cache line of a row.
+const LINE: u64 = 8
+/// Rows that a task copies before it turns to the next column.
+const TILE: u64 = 64
+
+/// Copy row-major `rows` to the places from `at` of the [[LINE]] consecutive columns of `columns`, the first of which is
+/// column `first` of the table.
+fn transpose(mut columns: [field.Fp], height: u64, first: u64, at: u64, rows: [field.Fp]) {
+    let (count, from) = (rows.len() / COLS, 0u64)
+    while from < count {
+        let to = std.num.min(from + TILE, count)
+        for c in 0..LINE {
+            let base = c * height + at
+            for r in from..to { columns[base + r] = rows[COLS * r + first + c] }
+        }
+        from = to
+    }
+}
+
+/// The column-major table of row-major rows.
+fn columns_of(rows: [field.Fp]) -> Vec<field.Fp> needs { std.tasks.Tasks } {
+    let (height, out) = (rows.len() / COLS, Vec.filled(rows.len(), field.Fp.ZERO))
+    std.tasks.par_for_chunks_mut(mut out, LINE * height) { part, mut columns => transpose(mut columns, height, LINE * part, 0, rows) }
+    out
+}
+
+/// The rows of a lookup table.
+pub trait Filler {
+    /// Write the [[COLS]] cells of each row from `start` on and its contribution to the sum, for example with a single
+    /// inversion for all of them. Columns `0..3` receive the running sum afterwards.
+    fn fill(f: Self, start: u64, mut rows: [field.Fp], mut sums: [field.Ef]) fails { RvmError }
+}
+
+/// Rows in one task of [[lookup_table]].
+const LOOKUP_ROWS: u64 = 1024
+/// Tasks between two copies to the columns. They bound the memory next to the table.
+const LOOKUP_TASKS: u64 = 16
+
+/// Build a column-major lookup witness with an exclusive running sum in columns `0..3`, and the total. Callers decide
+/// whether the total must vanish. Rejects an empty table and fails as the filler does.
+pub fn lookup_table<F: Filler + std.Shareable>(
+    height: u64, f: F,
+) -> (Vec<field.Fp>, field.Ef) needs { std.tasks.Tasks } fails { RvmError } {
+    if height == 0 || height > 1 << 40 { fail .Statement }
+    let (table, total, at) = (Vec.filled(COLS * height, field.Fp.ZERO), field.Ef.ZERO, 0u64)
+    // Every task has one more row, for its sum and its failure.
+    let size = COLS * (LOOKUP_ROWS + 1)
+    let tasks = std.num.min(LOOKUP_TASKS, (height + LOOKUP_ROWS - 1) / LOOKUP_ROWS)
+    let scratch = Vec.filled(size * tasks, field.Fp.ZERO)
+    while at < height {
+        let count = std.num.min(tasks, (height - at + LOOKUP_ROWS - 1) / LOOKUP_ROWS)
+        let first = at
+        std.tasks.par_for_chunks_mut(mut scratch[..size * count], size) { part, mut rows =>
+            let start = first + part * LOOKUP_ROWS
+            fill_block(f, start, std.num.min(LOOKUP_ROWS, height - start), mut rows)
+        }
+        // Prefix only the small vector of block totals in row order.
+        let offsets = Vec.with_capacity<field.Ef>(count)
+        for k in 0..count {
+            let end = k * size + COLS * LOOKUP_ROWS
+            if RvmError.of(scratch[end + 3].to_u64()) is .Some(e) { fail e }
+            offsets.push(total)
+            total = total.add(field.Ef.new(scratch[end], scratch[end + 1], scratch[end + 2]))
+        }
+        std.tasks.par_for_chunks_mut(mut table, LINE * height) { part, mut columns =>
+            for k in 0..count {
+                let to = first + k * LOOKUP_ROWS
+                let rows = std.num.min(LOOKUP_ROWS, height - to)
+                transpose(mut columns, height, LINE * part, to, scratch[k * size..k * size + COLS * rows])
+                if part == 0 {
+                    for c in 0..3u64 {
+                        for r in to..to + rows { columns[c * height + r] = columns[c * height + r].add(offsets[k].c[c]) }
+                    }
+                }
+            }
+        }
+        at += count * LOOKUP_ROWS
+    }
+    (table, total)
+}
+
+/// One block with its running sum. The row after it has the total and the failure.
+fn fill_block<F: Filler>(f: F, start: u64, count: u64, mut rows: [field.Fp]) {
+    let (sums, end) = (Vec.filled(count, field.Ef.ZERO), COLS * LOOKUP_ROWS)
+    for i in 0..COLS * count { rows[i] = field.Fp.ZERO }
+    rows[end + 3] = field.Fp.ZERO
+    f.fill(start, mut rows[..COLS * count], mut sums) catch { e => { rows[end + 3] = field.Fp.from_u64(e.code()) } }
+    let sum = field.Ef.ZERO
+    for r in 0..count {
+        for k in 0..3u64 { rows[COLS * r + k] = sum.c[k] }
+        sum = sum.add(sums[r])
+    }
+    for k in 0..3u64 { rows[end + k] = sum.c[k] }
+}
+
+/// A nonzero number for each failure, which a task can leave in its output.
+fn RvmError.code(e: RvmError) -> u64 { match e { .Statement => 1, .Encoding => 2, .Transcript => 3, .Relation => 4, .Whir => 5 } }
+
+fn RvmError.of(code: u64) -> Option<RvmError> {
+    match code {
+        0 => .None
+        1 => .Some(.Statement)
+        2 => .Some(.Encoding)
+        3 => .Some(.Transcript)
+        4 => .Some(.Relation)
+        _ => .Some(.Whir)
+    }
+}
+
+/// Cells of the state after each full round.
+const FULL_ROUNDS: [(u64, u64); 8] = [
+    (0, p2.F1), (0, p2.F1 + 16), (0, p2.F1 + 32), (1, p2.F4), (1, p2.F5), (2, p2.F6), (2, p2.F7), (2, p2.OUT),
+]
+
+/// The three rows of one permutation.
+fn lay_out(mut rows: [field.Fp], input: [field.Fp; 16], states: [[field.Fp; 16]; 8], partial: [field.Fp; 22]) {
+    for i in 0..16u64 { rows[p2.S_IN + i] = input[i] }
+    for k in 0..8u64 {
+        let (row, at) = FULL_ROUNDS[k]
+        for i in 0..16u64 { rows[COLS * row + at + i] = states[k][i] }
+    }
+    for i in 0..22u64 { rows[COLS + p2.PARTIAL + i] = partial[i] }
+    for i in 0..4u64 {
+        rows[COLS + p2.CARRY + i] = input[i]
+        rows[2 * COLS + p2.CARRY + i] = input[i]
+    }
+}
+
+/// A trace in row-major order, the values of the memory and how often each cell is read.
+struct Builder { rows: Vec<field.Fp>, memory: Vec<field.Ef>, reads: Vec<u64> }
+
+@inline
+fn Builder.set(mut b: Builder, row: u64, col: u64, v: field.Fp) { b.rows[COLS * row + col] = v }
+
+@inline
+fn Builder.set_ext(mut b: Builder, row: u64, col: u64, v: field.Ef) { for i in 0..3u64 { b.rows[COLS * row + col + i] = v.c[i] } }
+
+@inline
+fn Builder.port(mut b: Builder, row: u64, k: u64, address: u64) -> field.Ef {
+    let v = b.memory[address]
+    b.reads[address] += 1
+    b.set_ext(row, 3 * k, v)
+    v
+}
+
+/// Count the reads of the block that the next permutation absorbs.
+fn Builder.block(mut b: Builder, address: u64) { for i in 0..4u64 { b.reads[address + i] += 1 } }
+
+/// The state of a chain around one of its permutations.
+fn Builder.link(mut b: Builder, permutation: u64, link: Link, address: u64) {
+    // The previous permutation decides how this one continues.
+    let (row, one) = (3 * permutation - 1, field.Fp.ONE)
+    b.set(row, p2.READ, small(address))
+    if link.read.is_some() {
+        b.block(address)
+        if link.base {
+            b.reads[address + 4] += 1
+            b.reads[address + 5] += 1
+            b.set(row, p2.NEXT_GENERATOR, one)
+        }
+    }
+    if link.node is .Some(child) {
+        b.set(row, p2.NODE, one)
+        b.set(row, p2.BITS, small(child & 1))
+        b.set(row, p2.BITS + 1, small(child >> 1))
+    } else if !link.first {
+        b.set(row, p2.ABSORB, one)
+    }
+    if !link.first {
+        b.set(row, p2.NEXT_POINT, link.point)
+        b.set(row, p2.NEXT_GENERATOR, link.generator)
+    }
+    let row = row + 3
+    b.set(row, p2.ADDRESS, small(address + 4))
+    b.set(row, p2.IN_LEAF, small(if link.node.is_none() && !link.base { 1 } else { 0 }))
+    b.set(row, p2.INDEX, link.index)
+    b.set(row, p2.POINT, link.point)
+    b.set(row, p2.GENERATOR, link.generator)
+    // Overwritten unless the chain ends here.
+    b.set(row, p2.NEXT_POINT, link.point)
+}
+
+fn Builder.fold(mut b: Builder, row: u64, f: Fold, first: [u64; 16], second: [u64; 16]) {
+    if f.leaves[1].is_some() {
+        for k in 0..12u64 { b.port(row, k, first[12 + k / 6] + k % 6) }
+        b.port(row, fold.BATCH_PORT, first[14])
+    } else {
+        for k in 0..PORTS { b.port(row, k, first[12] + k) }
+    }
+    for i in 0..4u64 { b.set_ext(row, fold.MID + 3 * i, f.middle[i]) }
+    let next = row + 1
+    for i in 0..4u64 { b.port(next, fold.COIN_PORT + i, second[12] + i) }
+    b.port(next, fold.OUT_PORT, second[13])
+    b.port(next, fold.POINT_PORT, second[13] + 1)
+    let index = b.port(next, fold.INDEX_PORT, second[14]).c[0].to_u64()
+    let generator = b.port(next, fold.GENERATOR_PORT, second[15]).c[0]
+    for i in 0..2u64 {
+        if f.roots[i].is_some() {
+            for j in 0..2u64 { b.port(next, fold.ROOT_PORT + 2 * i + j, second[i] + j) }
+        }
+    }
+    let x = field.Fp.COSET_SHIFT.mul(generator.pow(index))
+    let inverse = x.inv() ?? field.Fp.ZERO
+    for i in 0..3u64 { b.set(next, fold.INVERSES + i, inverse.pow(1u64 << i)) }
+    b.set(next, fold.INVERSE8, inverse.pow(8))
+    b.set(next, fold.X, x)
+}
+
+fn Builder.digits(mut b: Builder, row: u64, control: [u64; 16]) {
+    let v = b.port(row, 0, control[12]).c[0].to_u64()
+    b.port(row, 1, control[13])
+    for i in 0..32u64 { b.set(row, digits.DIGITS + i, small((v >> (2 * i)) & 3)) }
+    let gap = small(v >> 32).sub(small((1 << 32) - 1))
+    b.set(row, digits.INVERSE, gap.inv() ?? field.Fp.ZERO)
+}
+
+fn Builder.equality(mut b: Builder, row: u64, control: [u64; 16]) {
+    let coins: [field.Ef; 8] = [field.Ef.ZERO; 8]
+    for i in 0..8u64 { coins[i] = b.port(row, i, control[12] + i) }
+    let at = equality.POINT_PORT
+    let x = b.port(row, at, control[13])
+    let w = b.port(row, at + 1, control[14])
+    b.port(row, at + 2, control[15])
+    b.port(row, at + 3, control[15] + 1)
+    for i in 0..3u64 {
+        for c in coins[2 * i..2 * i + 2] {
+            w = w.mul(c.mul(x.sub_base(field.Fp.ONE)).add_base(field.Fp.ONE))
+            x = x.square()
+        }
+        b.set_ext(row, equality.POINTS + 3 * i, x)
+        b.set_ext(row, equality.WEIGHTS + 3 * i, w)
+    }
+}
+
+/// Permutations in one task.
+const PERMUTATIONS: u64 = 64
+
+/// Lay out the whole circuit.
+pub fn Finished.trace(f: Finished) -> Trace<Layout> needs { std.tasks.Tasks } {
+    let (c, l): (view Circuit, Layout) = (f.circuit, f.layout)
+    let (hash, state) = f.hash_states()
+    let memory = f.memory(state)
+    let reads = Vec.filled(memory.len(), 0u64)
+    let b = Builder { rows: Vec.filled(COLS * l.rows(), field.Fp.ZERO), memory, reads }
+    let inputs: Vec<[field.Fp; 16]> = [[field.Fp.ZERO; 16]]
+    extend(mut inputs, hash)
+    extend(mut inputs, c.blocks)
+    for link in c.chain { inputs.push(link.input) }
+    std.tasks.par_for_chunks_mut(mut b.rows[..3 * COLS * inputs.len()], 3 * COLS * PERMUTATIONS) { part, mut rows =>
+        for i in 0..rows.len() / (3 * COLS) {
+            let input = inputs[part * PERMUTATIONS + i]
+            let t = transcript.poseidon2.Poseidon2.trace(input)
+            lay_out(mut rows[3 * COLS * i..3 * COLS * (i + 1)], input, t.states, t.partial)
+        }
+    }
+    for i in 0..l.transcript {
+        b.block(l.tape_in() + 4 * i)
+        b.block(l.tape_out() + 4 * i)
+    }
+    let first = 1 + l.hash + l.transcript
+    for i in 0..c.chain.len() {
+        let link = c.chain[i]
+        b.link(first + i, link, if link.read is .Some(v) { f.address(v) } else { 0 })
+    }
+
+    let (controls, start) = (f.controls(), l.program_start())
+    for i in 0..controls.len() {
+        for k in 0..PORTS { b.set(start + i, ctl.ADDRESS + k, small(controls[i][k])) }
+    }
+    let i = 0u64
+    for kind in c.folds {
+        for x in kind {
+            b.fold(start + 2 * i, x, controls[2 * i], controls[2 * i + 1])
+            i += 1
+        }
+    }
+    for row in l.digits_start()..l.equality_start() { b.digits(row, controls[row - start]) }
+    for row in l.equality_start()..l.dots_start() { b.equality(row, controls[row - start]) }
+    for row in l.dots_start()..l.memory_start() {
+        let (control, wired) = (controls[row - start], PORTS)
+        if row >= l.sboxes_start() && row < l.gates_start() {
+            for i in 0..4u64 {
+                let x = b.memory[control[i]].add(b.memory[control[4 + i]])
+                b.set_ext(row, seventh.CUBE + 3 * i, x.square().mul(x))
+            }
+            wired = 12
+        }
+        for k in 0..wired { b.port(row, k, control[k]) }
+    }
+    for i in 0..PUBLIC_WORDS { b.reads[PUBLIC_CELL + i] += 1 }
+    for i in 0..b.memory.len() {
+        let (row, v, reads) = (l.memory_start() + i / PORTS, b.memory[i], b.reads[i])
+        b.set_ext(row, 3 * (i % PORTS), v)
+        b.set(row, ctl.ADDRESS + i % PORTS, small(reads))
+    }
+    let program = transcript.poseidon2.Digest { lanes: [state[0], state[1], state[2], state[3]] }
+    Trace { main: columns_of(b.rows), layout: l, program }
+}
+
+/// The openings of both tables at one row. An empty `aux` stands for zeros, and so does the row after the last one.
+fn read_row(mut out: [field.Ef], main: [field.Fp], aux: [field.Fp], index: u64, row_log: u64) {
+    let (height, next) = (1u64 << row_log, index + 1)
+    for c in 0..COLS { out[c] = field.Ef.from_base(main[c * height + index]) }
+    for c in 0..NEXT_COLS { out[COLS + c] = if next < height { field.Ef.from_base(main[c * height + next]) } else { field.Ef.ZERO } }
+    if aux.len() == 0 {
+        for c in MAIN_OPENINGS..MAIN_OPENINGS + AUX_OPENINGS { out[c] = field.Ef.ZERO }
+        return
+    }
+    let at = MAIN_OPENINGS
+    for c in 0..3u64 {
+        out[at + c] = field.Ef.from_base(aux[c * height + index])
+        out[at + 3 + 3 * PAIRS + c] = if next < height { field.Ef.from_base(aux[c * height + next]) } else { field.Ef.ZERO }
+    }
+    for c in 0..3 * PAIRS { out[at + 3 + c] = field.Ef.from_base(aux[(INV + c) * height + index]) }
+}
+
+/// The second table of a relation.
+struct Auxiliary<M> { main: [field.Fp], air: M, relation: Relation<field.Ef>, row_log: u64 }
+
+/// Rows that share an inversion.
+const INVERTED: u64 = 16
+
+impl<M: Air> Filler for Auxiliary<M> {
+    fn fill(f: Auxiliary<M>, start: u64, mut rows: [field.Fp], mut sums: [field.Ef]) fails { RvmError } {
+        let (num, den, scratch) = ([field.Ef.ZERO; 384], [field.Ef.ZERO; 384], [field.Ef.ZERO; 384])
+        let (none, values, at): ([field.Fp], [field.Ef; 126], u64) = ([], [field.Ef.ZERO; 126], 0)
+        while at < sums.len() {
+            let count = std.num.min(INVERTED, sums.len() - at)
+            for i in 0..count {
+                let r = start + at + i
+                read_row(mut values, f.main, none, r, f.row_log)
+                let t = f.air.terms(opened_row(values), f.air.selectors_at_row(r), f.relation)
+                for k in 0..TERMS {
+                    num[TERMS * i + k] = t.num[k]
+                    den[TERMS * i + k] = t.den[k]
+                }
+            }
+            field.batch_inv_in_place(mut den[..TERMS * count], mut scratch[..TERMS * count]) catch { _ => fail .Relation }
+            for i in 0..count {
+                let sum = field.Ef.ZERO
+                for k in 0..PAIRS {
+                    let j = TERMS * i + 2 * k
+                    let x = product(num[j], den[j]).add(product(num[j + 1], den[j + 1]))
+                    for c in 0..3u64 { rows[COLS * (at + i) + INV + 3 * k + c] = x.c[c] }
+                    sum = sum.add(x)
+                }
+                sums[at + i] = sum
+            }
+            at += count
+        }
+    }
+}
+
+/// Second table: paired lookup terms and their running sum. An unbalanced bus is not detected here; it violates the
+/// constraint of the last row. Rejects a pole.
+pub fn auxiliary<M: Air + std.Copy + std.Shareable>(
+    t: Trace<M>, relation: Relation<field.Ef>,
+) -> Vec<field.Fp> needs { std.tasks.Tasks } fails { RvmError } {
+    let row_log = t.layout.row_log()
+    lookup_table(1u64 << row_log, Auxiliary { main: t.main, air: t.layout, relation, row_log })?.0
+}
+
+/// Rows in one task of [[violations]].
+const CHECKED_ROWS: u64 = 64
+
+/// Rows whose batched constraint is nonzero.
+pub fn violations<M: Air + std.Copy + std.Shareable>(
+    t: Trace<M>, aux: [field.Fp], relation: Relation<field.Ef>,
+) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (air, main, row_log): (M, [field.Fp], u64) = (t.layout, t.main, t.layout.row_log())
+    let (flags, out): (Vec<bool>, Vec<u64>) = (Vec.filled(1u64 << row_log, false), [])
+    std.tasks.par_for_chunks_mut(mut flags, CHECKED_ROWS) { part, mut flags =>
+        let values: [field.Ef; 126] = [field.Ef.ZERO; 126]
+        for i in 0..flags.len() {
+            let r = part * CHECKED_ROWS + i
+            read_row(mut values, main, aux, r, row_log)
+            flags[i] = air.constraints(opened_row(values), air.selectors_at_row(r), relation, Option.None) != field.Ef.ZERO
+        }
+    }
+    for r in 0..flags.len() { if flags[r] { out.push(r) } }
+    out
+}

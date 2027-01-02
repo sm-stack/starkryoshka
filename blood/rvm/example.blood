@@ -1,0 +1,146 @@
+/// A minimal dedicated [[rvm.Air]]: a counter. It shows what a dedicated circuit supplies to be proved by this proof system
+/// and shrunk by [[rvm.recursion.shrink]] onto the same machines as the generic one.
+///
+/// Column 0 holds `start + r` at row `r`. The first row sends `(FIRST_TAG, x)` and the last row `(LAST_TAG, x)` on the bus,
+/// and the public words receive `(FIRST_TAG, w[5])` and `(LAST_TAG, w[6])`, the first two lanes of the public values hash.
+/// The bus balances, except with negligible probability, only if the trace counts from `w[5]` to `w[6]`. Every other column
+/// is unconstrained.
+namespace rvm.example
+
+/// Bus tag of the first value.
+const FIRST_TAG: u64 = 1
+/// Bus tag of the last value.
+const LAST_TAG: u64 = 2
+
+/// The counter relation over `2^row_log` rows.
+@derive(Copy, Eq, Show)
+pub struct Counter {
+    /// Logarithm of the trace height.
+    pub row_log: u64
+}
+
+/// The program digest of the key. A dedicated circuit has no program table, so this is a fixed constant of the relation.
+pub const PROGRAM: transcript.poseidon2.Digest = transcript.poseidon2.Digest {
+    lanes: [field.Fp.from_u64(0x636f_756e_7465_7201), field.Fp.from_u64(2), field.Fp.from_u64(3), field.Fp.from_u64(4)],
+}
+
+/// `gamma - tag - x beta`, the shifted tuple `(tag, x)`.
+fn shifted<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, beta: [V; 8], gamma: V, tag: u64, x: V) -> V {
+    let less = a.base(field.Fp.MINUS_ONE)
+    let head = a.base(field.Fp.from_u64(tag).neg())
+    let first = a.fma(head, beta[0], gamma)
+    let negated = a.mul(less, x)
+    a.fma(negated, beta[1], first)
+}
+
+fn selectors<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, point: [V]) -> [V; 24] {
+    let (zero, one) = (a.zero(), a.one())
+    let (s, first, last) = ([zero; 24], one, one)
+    for i in 0..point.len() {
+        let less = a.sub(one, point[i])
+        first = a.mul(first, less)
+        last = a.mul(last, point[i])
+    }
+    s[rvm.sel.FIRST] = first
+    s[rvm.sel.LAST] = last
+    s
+}
+
+fn public_terms<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, public: [V; 9], beta: [V; 8], gamma: V,
+) -> Option<V> {
+    let first = shifted(mut a, beta, gamma, FIRST_TAG, public[5])
+    let last = shifted(mut a, beta, gamma, LAST_TAG, public[6])
+    let first = a.inverse(first)?
+    let last = a.inverse(last)?
+    let less = a.base(field.Fp.MINUS_ONE)
+    let sum = a.sum([first, last])
+    .Some(a.mul(less, sum))
+}
+
+fn lookups<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: rvm.Row<V>, s: [V; 24], r: rvm.Relation<V>,
+) -> rvm.Terms<V> {
+    let (zero, one) = (a.zero(), a.one())
+    let t = rvm.Terms { num: [zero; 24], den: [one; 24] }
+    t.num[0] = s[rvm.sel.FIRST]
+    t.den[0] = shifted(mut a, r.beta, r.gamma, FIRST_TAG, row.main[0])
+    t.num[1] = s[rvm.sel.LAST]
+    t.den[1] = shifted(mut a, r.beta, r.gamma, LAST_TAG, row.main[0])
+    t
+}
+
+fn batched<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: rvm.Row<V>, s: [V; 24], r: rvm.Relation<V>, batch: Option<rvm.Batch<V>>,
+) -> V {
+    let t = lookups(mut a, row, s, r)
+    let bus = rvm.look_up(mut a, row, s, t, r, batch)
+    // Every row but the last steps by one.
+    let (one, less) = (a.one(), a.base(field.Fp.MINUS_ONE))
+    let step = a.sub(row.next[0], row.main[0])
+    let step = a.sub(step, one)
+    let not_last = a.fma(less, s[rvm.sel.LAST], one)
+    let e = a.mul(not_last, step)
+    a.fma(r.alpha[0], e, bus)
+}
+
+impl rvm.Air for Counter {
+    fn row_log(m: Counter) -> u64 { m.row_log }
+    fn is_valid(m: Counter) -> bool { m.row_log >= rvm.MIN_ROW_LOG && m.row_log <= rvm.MAX_ROW_LOG }
+    fn id(m: Counter) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(8)
+        out.push_u64_be(m.row_log)
+        out
+    }
+    fn tag(m: Counter) -> str { "starkryoshka/air/counter/v1" }
+    fn selectors_at_row(m: Counter, row: u64) -> [field.Ef; 24] {
+        let s: [field.Ef; 24] = [field.Ef.ZERO; 24]
+        if row == 0 { s[rvm.sel.FIRST] = field.Ef.ONE }
+        if row + 1 == 1u64 << m.row_log { s[rvm.sel.LAST] = field.Ef.ONE }
+        s
+    }
+    fn selectors_at_point(m: Counter, point: [field.Ef]) -> [field.Ef; 24] {
+        let a = rvm.Native {}
+        selectors(mut a, point)
+    }
+    fn selector_cells(m: Counter, mut c: rvm.Circuit, point: [rvm.Var]) -> [rvm.Var; 24] { selectors(mut c, point) }
+    fn public_sum(m: Counter, public: [field.Ef; 9], beta: [field.Ef; 8], gamma: field.Ef) -> Option<field.Ef> {
+        let a = rvm.Native {}
+        public_terms(mut a, public, beta, gamma)
+    }
+    fn public_cell(m: Counter, mut c: rvm.Circuit, public: [rvm.Var; 9], beta: [rvm.Var; 8], gamma: rvm.Var) -> Option<rvm.Var> {
+        public_terms(mut c, public, beta, gamma)
+    }
+    fn terms(m: Counter, row: rvm.Row<field.Ef>, s: [field.Ef; 24], r: rvm.Relation<field.Ef>) -> rvm.Terms<field.Ef> {
+        let a = rvm.Native {}
+        lookups(mut a, row, s, r)
+    }
+    fn constraints(
+        m: Counter, row: rvm.Row<field.Ef>, s: [field.Ef; 24], r: rvm.Relation<field.Ef>, batch: Option<rvm.Batch<field.Ef>>,
+    ) -> field.Ef {
+        let a = rvm.Native {}
+        batched(mut a, row, s, r, batch)
+    }
+    fn constraint_cell(
+        m: Counter, mut c: rvm.Circuit, row: rvm.Row<rvm.Var>, s: [rvm.Var; 24], r: rvm.Relation<rvm.Var>,
+        batch: Option<rvm.Batch<rvm.Var>>,
+    ) -> rvm.Var { batched(mut c, row, s, r, batch) }
+}
+
+/// The statement that `count` values from `start` were counted: the public values hash starts with both ends as big-endian
+/// lanes.
+pub fn statement_of(start: u64, count: u64) -> statement.PublicInputs {
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..8u64 {
+        hash[i] = ((start >> (56 - 8 * i)) & 0xff).to_u8()
+        hash[8 + i] = (((start + count - 1) >> (56 - 8 * i)) & 0xff).to_u8()
+    }
+    statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: [7; 32], public_values_hash: hash }
+}
+
+/// The trace that counts from `start`.
+pub fn trace(air: Counter, start: u64) -> rvm.Trace<Counter> {
+    let main = Vec.filled(rvm.COLS << air.row_log, field.Fp.ZERO)
+    for r in 0..1u64 << air.row_log { main[rvm.slot(r, 0, air.row_log)] = field.Fp.from_u64(start + r) }
+    rvm.Trace { main, layout: air, program: PROGRAM }
+}

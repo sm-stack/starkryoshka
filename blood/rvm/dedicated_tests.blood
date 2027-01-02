@@ -1,0 +1,130 @@
+/// A dedicated relation, proved by the same system and shrunk onto the same machines as the generic one.
+namespace rvm
+
+fn counter_key(policy: Policy) -> Key<example.Counter> {
+    Key { policy, layout: example.Counter { row_log: policy.row_log() }, program: example.PROGRAM }
+}
+
+test "dedicated selectors agree on boolean points" {
+    for row_log in [8u64, 10] { assert selectors_agree(example.Counter { row_log }) }
+}
+
+/// The counter relation without its tag.
+@derive(Copy, Eq)
+struct Untagged { inner: example.Counter }
+
+impl Air for Untagged {
+    fn row_log(m: Untagged) -> u64 { Air.row_log(m.inner) }
+    fn is_valid(m: Untagged) -> bool { Air.is_valid(m.inner) }
+    fn id(m: Untagged) -> Vec<u8> { Air.id(m.inner) }
+    fn tag(m: Untagged) -> str { "" }
+    fn selectors_at_row(m: Untagged, row: u64) -> [field.Ef; 24] { Air.selectors_at_row(m.inner, row) }
+    fn selectors_at_point(m: Untagged, point: [field.Ef]) -> [field.Ef; 24] { Air.selectors_at_point(m.inner, point) }
+    fn selector_cells(m: Untagged, mut c: Circuit, point: [Var]) -> [Var; 24] { Air.selector_cells(m.inner, mut c, point) }
+    fn public_sum(m: Untagged, public: [field.Ef; 9], beta: [field.Ef; 8], gamma: field.Ef) -> Option<field.Ef> {
+        Air.public_sum(m.inner, public, beta, gamma)
+    }
+    fn public_cell(m: Untagged, mut c: Circuit, public: [Var; 9], beta: [Var; 8], gamma: Var) -> Option<Var> {
+        Air.public_cell(m.inner, mut c, public, beta, gamma)
+    }
+    fn terms(m: Untagged, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> Terms<field.Ef> {
+        Air.terms(m.inner, row, s, r)
+    }
+    fn constraints(
+        m: Untagged, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>, batch: Option<Batch<field.Ef>>,
+    ) -> field.Ef { Air.constraints(m.inner, row, s, r, batch) }
+    fn constraint_cell(
+        m: Untagged, mut c: Circuit, row: Row<Var>, s: [Var; 24], r: Relation<Var>, batch: Option<Batch<Var>>,
+    ) -> Var { Air.constraint_cell(m.inner, mut c, row, s, r, batch) }
+}
+
+test "a dedicated air must be tagged" {
+    let key = counter_key(Policy.insecure_test_only(10))
+    let _ = key.description()?
+    let untagged = Key { policy: key.policy, layout: Untagged { inner: key.layout }, program: key.program }
+    assert (try untagged.description()) is .Err(.Statement)
+}
+
+@timeout(ms: 300_000)
+test "a dedicated air proves its statement only" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let key = counter_key(Policy.insecure_test_only(10))
+        let (public, t) = (example.statement_of(5, 1 << 10), example.trace(key.layout, 5))
+        let r = sample_relation(t, public_words(public))?
+        assert violations(t, auxiliary(t, r)?, r).is_empty()
+        let bytes = prove(key, public, t)?
+        verify(key, public, bytes)?
+        // Another end, start or relation is refused.
+        for other in [example.statement_of(5, (1 << 10) - 1), example.statement_of(6, 1 << 10)] {
+            assert refused(key, other, bytes)
+        }
+        let other = Key { layout: example.Counter { row_log: 11 }, ..key }
+        assert (try verify(other, public, bytes)) is .Err(.Statement)
+        // A dedicated description never equals a generic one.
+        let generic = Key { policy: key.policy, layout: finished(10)?.layout, program: key.program }
+        assert key.description()? != generic.description()?
+        // A skipped value violates the step on its row and the one before.
+        let (bad, at) = (t.clone(), slot(7, 0, 10))
+        bad.main[at] = bad.main[at].add(field.Fp.ONE)
+        assert violations(bad, auxiliary(bad, r)?, r) == [6, 7]
+        assert (try prove(key, public, bad)) is .Err(.Relation)
+        let forged = run(key, public, bad, false)?
+        assert refused(key, public, forged)
+    }
+}
+
+@timeout(ms: 300_000)
+test "a dedicated air is shrunk by the recursion program" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let (key, public) = (counter_key(Policy.insecure_test_only(10)), example.statement_of(5, 1 << 10))
+        let bytes = prove(key, public, example.trace(key.layout, 5))?
+        let reader = recursion.ProofReader.new(bytes)
+        let (outer, circuit) = recursion.shrink(key, public, mut reader)?
+        assert outer == recursion.outer_statement(key, public)
+        let policy = Policy.insecure_test_only(12)
+        let f = recursion.complete(policy, circuit)?
+        let next = Key { policy, layout: f.layout, program: f.program_digest() }
+        // The program does not depend on the proof.
+        assert recursion.shrink_key(policy, key)? == next
+        let t = f.trace()
+        assert failing_rows(t, outer)?.is_empty()
+        let bytes = prove(next, outer, t)?
+        verify(next, outer, bytes)?
+    }
+}
+
+// The production shrink of a dedicated adapter-height relation is the fixed n20 machine with its own program, and its
+// verifier is the unchanged core machine.
+test "a dedicated air shrinks onto the fixed machines" {
+    let inner = counter_key(Policy.BRIDGE_N22)
+    let shrunk = recursion.shrink_key(Policy.SHRINK_N20, inner)?
+    assert shrunk.layout == Layout.SHRINK_N20
+    assert shrunk.program != recursion.shrink_key(Policy.SHRINK_N20, adapter_key()?)?.program
+    assert recursion.shrink_key(Policy.CORE_SHRINK_N19, shrunk)? == CORE_SHRINK
+    let blank = recursion.ProofReader.blank()
+    let (_, circuit) = recursion.shrink(inner, example.statement_of(0, 1 << 16), mut blank)?
+    let .Some(f) = circuit.finish(14) else { fail RvmError.Statement }
+    assert f.layout.used_rows() <= Layout.SHRINK_N20.used_rows()
+}
+
+// The I-7 bridge: a generic adapter-height program verifies the dedicated proof, and its own proof takes the generic path.
+// The registry chain is then one program longer.
+test "a dedicated air bridges through a generic adapter" {
+    let inner = counter_key(Policy.BRIDGE_N22)
+    let bridge = recursion.shrink_key(Policy.BRIDGE_N22, inner)?
+    let shrunk = recursion.shrink_key(Policy.SHRINK_N20, bridge)?
+    assert shrunk.layout == Layout.SHRINK_N20
+    assert recursion.shrink_key(Policy.CORE_SHRINK_N19, shrunk)? == CORE_SHRINK
+    let (public, chain) = (example.statement_of(5, 1 << 16), [inner.program, bridge.program, shrunk.program])
+    let outer = public
+    for program in chain {
+        let next = recursion.outer_statement(Key { program, ..inner }, outer)
+        assert registry.step(program, outer.program_vkey) == next.program_vkey
+        outer.program_vkey = next.program_vkey
+    }
+    assert registry.chain_vkey(chain, public.program_vkey) == outer.program_vkey
+    let (r, lean) = (registry.Registry.new(), statement.ZkVmId.LeanVm)
+    assert r.add_chain(lean, chain)? == 0
+    assert r.register(lean, 0, public.program_vkey)? == outer.program_vkey
+    assert r.lookup(outer) == .Some(registry.Entry { zkvm: lean.to_u8(), chain: 0, vkey: public.program_vkey })
+}

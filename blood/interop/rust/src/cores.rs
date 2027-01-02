@@ -493,13 +493,14 @@ fn membership_holds<H: AppSuite>(log_rows: usize, depth: usize, f: &[Vec<u8>]) -
     Some(verify_membership(&vk, &s, &proof).is_ok())
 }
 
-/// Write proofs of every kind of one crate, "whir", "beep" or "membership".
+/// Write proofs of every kind of one crate, "whir", "beep", "membership" or "rvm".
 pub fn prove(crate_name: &str, seed: u64) {
     let mut rng = Rng(seed ^ 0x636f_7265_73);
     entropy::stream(seed);
     match crate_name {
         "whir" => prove_whir(&mut rng),
         "beep" => prove_beep(&mut rng),
+        "rvm" => crate::rvm::proofs(&mut rng),
         _ => prove_membership(&mut rng),
     }
 }

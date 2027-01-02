@@ -1,0 +1,208 @@
+/// The recursive machine. `rust/src/rvm_bench.rs` runs the same work under the same names. Times are milliseconds.
+///
+/// The machines above the adapter start from proofs that are checked in, so that a run of one benchmark has the memory of
+/// that one alone.
+namespace interop.rvm_bench
+
+priv const MS: u64 = 1_000_000
+
+/// Whether the filter on the command line is a part of one of the names.
+priv fn selected(prefix: str, parts: [str]) -> bool needs { std.sys.Env } {
+    let .Some(filter) = std.sys.Env.arg(1) else { return true }
+    for p in parts { if "${prefix}_$p$$".contains(filter) { return true } }
+    false
+}
+
+priv const PARTS: [str; 5] = ["witness", "prove", "verify", "bytes", "prefix"]
+
+/// The best time since the start of each run.
+@derive(Copy)
+priv struct Watch { best: u64, start: u64 }
+
+priv fn Watch.new() -> Watch { Watch { best: std.u64.MAX, start: 0 } }
+priv fn Watch.go(mut w: Watch) { w.start = std.perf.now_ns() }
+priv fn Watch.stop(mut w: Watch) { w.best = std.num.min(w.best, std.perf.now_ns() - w.start) }
+
+priv fn Watch.report(w: Watch, prefix: str, part: str) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if selected(prefix, [part.clone()]) { interop.bench.report("${prefix}_$part", w.best, MS)? }
+}
+
+pub fn run() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder } fails {
+    rvm.RvmError, beep.Error, std.sys.IoError,
+} {
+    provide {
+        transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu, interop.machine.Honest,
+    } {
+        if selected("rvm_small", PARTS) {
+            let rng = interop.vectors.Rng { state: 1 }
+            prover("rvm_small", 20, interop.machine.sample(mut rng, 8, { log => rvm.Policy.insecure_test_only(log) })?)?
+        }
+        if selected("rvm_n22", PARTS) {
+            let w = Watch.new()
+            for _ in 0..if selected("rvm_n22", ["witness"]) { 3u64 } else { 0 } {
+                w.go()
+                let s = adapter()?
+                w.stop()
+                let _ = s.trace.main[0].to_u64().black_box()
+            }
+            w.report("rvm_n22", "witness")?
+            prover("rvm_n22", 2, adapter()?)?
+        }
+        if selected("rvm_n20", PARTS) { wrapped("rvm_n20", 2, rvm.Policy.SHRINK_N20, adapter_proof()?)? }
+        if selected("rvm_n19", PARTS) { wrapped("rvm_n19", 3, rvm.Policy.CORE_SHRINK_N19, shrink_proof()?)? }
+        if selected("rvm_fixed", PARTS) {
+            // The Rust crate keeps the points of both domains, so they are not timed here either.
+            let points = std.sync.Shared.new(beep.Points.new())
+            defer points.release()
+            provide { beep.Domains.Cached(points), beep.Encoder.Cpu } { fixed_core()? }
+        }
+        if selected("rvm_late", PARTS) { late_tables()? }
+    }
+}
+
+priv fn adapter() -> interop.machine.Sample needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let rng = interop.vectors.Rng { state: 1 }
+    interop.machine.sample(mut rng, 16, { _ => rvm.Policy.BRIDGE_N22 })?
+}
+
+priv fn prover(prefix: str, runs: u64, s: interop.machine.Sample) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    if !selected(prefix, ["prove", "verify", "bytes"]) { return }
+    let (w, proof): (Watch, Vec<u8>) = (Watch.new(), [])
+    for _ in 0..if selected(prefix, ["prove"]) { runs } else { 1 } {
+        w.go()
+        proof = rvm.prove(s.key, s.public, s.trace)?
+        w.stop()
+    }
+    w.report(prefix, "prove")?
+    let w = Watch.new()
+    for _ in 0..50u64 {
+        w.go()
+        rvm.verify(s.key, s.public, proof)?
+        w.stop()
+    }
+    w.report(prefix, "verify")?
+    if selected(prefix, ["bytes"]) { std.sys.Stdio.write_out("${prefix}_bytes ${proof.len()}\n")? }
+}
+
+/// A machine that verifies another proof. Its witness is the circuit with the values of that proof, and the trace.
+priv fn wrapped(prefix: str, runs: u64, policy: rvm.Policy, inner: interop.machine.Wrapped) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let w = Watch.new()
+    for _ in 0..if selected(prefix, ["witness"]) { 3u64 } else { 0 } {
+        w.go()
+        let s = interop.machine.wrap(policy, inner)?
+        w.stop()
+        let _ = s.trace.main[0].to_u64().black_box()
+    }
+    w.report(prefix, "witness")?
+    prover(prefix, runs, interop.machine.wrap(policy, inner)?)?
+}
+
+/// A file of the Rust crate. The benchmarks run in the directory of the Blood workspace.
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("../core/rvm/fixtures/$name")? }
+
+priv fn lanes(v: [u64; 4]) -> transcript.poseidon2.Digest {
+    let d = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { d.lanes[i] = field.Fp.from_u64(v[i]) }
+    d
+}
+
+priv const ADAPTER_SIZES: [u64; 13] = [16, 10, 7, 35, 1, 2, 1, 3, 1, 1, 14, 1, 12]
+priv const ADAPTER_PROGRAM: [u64; 4] = [15453465223704734714, 1702905000081724102, 6186053070633337238, 12765057198726839543]
+
+/// The checked-in proof of the adapter, with its key.
+priv fn adapter_proof() -> interop.machine.Wrapped needs { std.sys.Fs } fails { std.sys.IoError } {
+    interop.machine.Wrapped {
+        key: rvm.Key {
+            policy: rvm.Policy.BRIDGE_N22, layout: interop.machine.layout(ADAPTER_SIZES), program: lanes(ADAPTER_PROGRAM),
+        },
+        public: statement.PublicInputs {
+            zkvm_id: .LeanVm, program_vkey: lanes([1, 2, 3, 4]).encode(), public_values_hash: lanes([11, 22, 33, 44]).encode(),
+        },
+        bytes: fixture("adapter_n22.bin")?,
+    }
+}
+
+/// The checked-in proof of the machine above it.
+priv fn shrink_proof() -> interop.machine.Wrapped needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let .Some(public) = interop.rvm.read_statement(fixture("shrink_n20.statement")?) else { fail .Encoding }
+    let .Some(program) = interop.exchange.lanes(fixture("shrink_n20.program")?) else { fail .Encoding }
+    interop.machine.Wrapped {
+        key: rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20, program }, public, bytes: fixture("shrink_n20.bin")?,
+    }
+}
+
+/// The fixed core of the L1 verifier: the table, and its proof with the commitment of BEEP.
+priv fn fixed_core() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder,
+    rvm.Accelerator,
+} fails { rvm.RvmError, beep.Error, std.sys.IoError } {
+    let (prefix, inner, w) = ("rvm_fixed", shrink_proof()?, Watch.new())
+    for _ in 0..if selected(prefix, ["witness"]) { 3u64 } else { 0 } {
+        w.go()
+        let made = rvm.fixed.materialize_proved(inner.key, inner.public, inner.bytes)?
+        w.stop()
+        let _ = made.1[0].to_u64().black_box()
+    }
+    w.report(prefix, "witness")?
+    let (public, table) = rvm.fixed.materialize_proved(inner.key, inner.public, inner.bytes)?
+    let w = Watch.new()
+    for _ in 0..if selected(prefix, ["prefix"]) { 3u64 } else { 0 } {
+        w.go()
+        let p = rvm.fixed.prefix(public, table, rvm.words_of([1; 32]))?
+        w.stop()
+        let _ = p.bytes[0].to_u64().black_box()
+    }
+    w.report(prefix, "prefix")?
+    if !selected(prefix, ["prove", "verify", "bytes"]) { return }
+    let (w, proof): (Watch, Vec<u8>) = (Watch.new(), [])
+    // The first proof computes the points of the domains.
+    for i in 0..if selected(prefix, ["prove"]) { 3u64 } else { 1 } {
+        let words = table.clone()
+        w.go()
+        proof = interop.rvm.prove_core(public, move words)?
+        if i > 0 { w.stop() }
+    }
+    w.report(prefix, "prove")?
+    let (w, words, bytes) = (Watch.new(), rvm.public_words(public), interop.rvm.statement_bytes(public))
+    for _ in 0..50u64 {
+        w.go()
+        let r = beep.recursive.reduce(bytes, proof[..beep.recursive.PUBLIC], { m, coins => rvm.functional(m[9..22], m[106], coins) })?
+        let end = rvm.fixed.terminal(words, r.machine)
+        w.stop()
+        let _ = end.c[0].to_u64().black_box()
+    }
+    w.report(prefix, "verify")?
+    if selected(prefix, ["bytes"]) { std.sys.Stdio.write_out("${prefix}_bytes ${proof.len()}\n")? }
+}
+
+/// The small relation of four tables. Most of the time is the work of its two openings.
+priv fn late_tables() needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, rvm.late.Prover,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let (air, rng) = (interop.machine.Late { shape: 23, schedule: interop.machine.SMALL }, interop.vectors.Rng { state: 1 })
+    let (key, public) = interop.machine.late_key(air, mut rng, .None)?
+    let handle = rvm.late.FixedCommitment.new(air, interop.machine.counters(), .None)?
+    defer handle.release()
+    let (w, proof): (Watch, Vec<u8>) = (Watch.new(), [])
+    for _ in 0..10u64 {
+        w.go()
+        proof = rvm.late.prove_with_fixed(air, key, public, handle)?
+        w.stop()
+    }
+    w.report("rvm_late", "prove")?
+    let w = Watch.new()
+    for _ in 0..50u64 {
+        w.go()
+        rvm.late.verify(air, key, public, proof)?
+        w.stop()
+    }
+    w.report("rvm_late", "verify")?
+    if selected("rvm_late", ["bytes"]) { std.sys.Stdio.write_out("rvm_late_bytes ${proof.len()}\n")? }
+}

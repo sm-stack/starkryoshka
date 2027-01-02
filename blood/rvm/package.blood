@@ -1,0 +1,11 @@
+Package {
+    name: "rvm"
+    deps: [
+        Dep { name: "field" }
+        Dep { name: "statement" }
+        Dep { name: "transcript" }
+        Dep { name: "merkle" }
+        Dep { name: "whir" }
+        Dep { name: "beep" }
+    ]
+}

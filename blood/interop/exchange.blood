@@ -195,12 +195,14 @@ priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest, circuits: in
             interop.leanvm.holds(kind, f, guest)
         } else if kind.starts_with("leanpcs") || kind.starts_with("gkr") {
             interop.client.holds(kind, f, circuits)
+        } else if kind.starts_with("rvm") {
+            interop.rvm.holds(kind, f)
         } else { interop.cores.holds(kind, f) }
     }
     checked ?? false
 }
 
-priv fn eight(bytes: [u8]) -> Option<[u8; 8]> {
+fn eight(bytes: [u8]) -> Option<[u8; 8]> {
     if bytes.len() != 8 { return .None }
     let out: [u8; 8] = [0; 8]
     for i in 0..8u64 { out[i] = bytes[i] }

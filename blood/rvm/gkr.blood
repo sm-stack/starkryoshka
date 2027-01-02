@@ -1,0 +1,232 @@
+/// The lookup bus of a one-tree machine: a quaternary fractional-sum GKR.
+///
+/// A two-tree machine commits the running sum of its lookup terms. A one-tree machine proves the same sum with a circuit of
+/// four-way additions of fractions over [[LEAVES]] terms per row, the last ones `0 / 1`. Its sumcheck messages have four
+/// coefficients, one block of the transcript.
+///
+/// Leaf `t + LEAVES * row` holds term `t` of a row. A node with index `y` has the children `4 y + j`, so a layer is reached
+/// from its two low variables. Layer `i` has `2 i` rounds on `sum_y eq(point, y) (N(y) + lambda D(y))`, where `N / D` is the
+/// sum of the four children, and then sends the children at the new point. The top four nodes are sent first: their sum and
+/// the public terms cancel.
+///
+/// The reduction ends with one claim on the numerators and denominators of all terms at a random row, which the zerocheck
+/// takes over.
+namespace rvm.gkr
+
+/// Logarithm of the leaves of a row.
+pub const TERM_LOG: u64 = 5
+/// Leaves of a row.
+pub const LEAVES: u64 = 1 << TERM_LOG
+/// Coefficients of a round message.
+pub const DEGREE: u64 = 4
+/// Values that end a layer: four numerators, then four denominators.
+pub const VALUES: u64 = 8
+
+/// The claim on the lookup terms at one random row.
+@derive(Copy, Eq, Show)
+pub struct Leaf {
+    /// Coordinates of the term.
+    pub term: [field.Ef; 5]
+    /// Coordinates of the row, padded with zeros.
+    pub row: [field.Ef; 18]
+    /// Weight of the denominators.
+    pub lambda: field.Ef
+    /// The numerator plus `lambda` times the denominator.
+    pub claim: field.Ef
+}
+
+/// Numerator and denominator of the sum of four fractions.
+@inline(always)
+pub fn combine<V: field.Element + std.Copy + std.Storable>(v: [V]) -> (V, V) {
+    let (low, high) = (v[4].mul(v[5]), v[6].mul(v[7]))
+    let (left, right) = (v[0].mul(v[5]).add(v[1].mul(v[4])), v[2].mul(v[7]).add(v[3].mul(v[6])))
+    (left.mul(high).add(right.mul(low)), low.mul(high))
+}
+
+/// The claim on the children at coordinates `u` with weight `lambda`.
+pub fn descend<V: field.Element + std.Copy + std.Storable>(v: [V], u: [V; 2], lambda: V) -> V {
+    at(v[..4], u).add(lambda.mul(at(v[4..8], u)))
+}
+
+/// Four values at the coordinates `u`.
+fn at<V: field.Element + std.Copy + std.Storable>(v: [V], u: [V; 2]) -> V {
+    let low = v[0].add(u[0].mul(v[1].sub(v[0])))
+    let high = v[2].add(u[0].mul(v[3].sub(v[2])))
+    low.add(u[1].mul(high.sub(low)))
+}
+
+/// Number of layers below the top four nodes. Rejects an odd number of variables.
+pub fn layers(row_log: u64) -> u64 fails { rvm.RvmError } {
+    let vars = row_log + TERM_LOG
+    if row_log > rvm.MAX_ROW_LOG || vars % 2 != 0 { fail .Statement }
+    vars / 2 - 1
+}
+
+/// Point, weight and claim between two layers.
+struct State { point: [field.Ef; 24], len: u64, lambda: field.Ef, claim: field.Ef }
+
+const START: State = State { point: [field.Ef.ZERO; 24], len: 0, lambda: field.Ef.ZERO, claim: field.Ef.ZERO }
+
+/// Bind the children of a node and move to a random one.
+fn State.close(mut s: State, mut t: transcript.poseidon2.StageA, v: [field.Ef; 8], coins: [field.Ef]) fails { rvm.RvmError } {
+    rvm.absorb(mut t, v)?
+    let u: [field.Ef; 3] = [field.Ef.ZERO; 3]
+    rvm.challenges(mut t, mut u)?
+    s.len = coins.len() + 2
+    s.point[0] = u[0]
+    s.point[1] = u[1]
+    for i in 0..coins.len() { s.point[2 + i] = coins[i] }
+    s.lambda = u[2]
+    s.claim = descend(v, [u[0], u[1]], u[2])
+}
+
+fn State.leaf(s: State) -> Leaf {
+    let (term, row) = ([field.Ef.ZERO; 5], [field.Ef.ZERO; 18])
+    for i in 0..s.len {
+        if i < TERM_LOG { term[i] = s.point[i] } else { row[i - TERM_LOG] = s.point[i] }
+    }
+    Leaf { term, row, lambda: s.lambda, claim: s.claim }
+}
+
+/// The top four nodes must cancel the `public` terms, without a pole.
+fn check_top(v: [field.Ef; 8], public: field.Ef) fails { rvm.RvmError } {
+    let (n, d) = combine(v)
+    if d == field.Ef.ZERO || n.add(public.mul(d)) != field.Ef.ZERO { fail .Relation }
+}
+
+/// Reduce "all terms and `public` sum to zero" to one claim on the terms.
+fn verify(mut t: transcript.poseidon2.StageA, mut input: rvm.Reader, row_log: u64, public: field.Ef) -> Leaf fails { rvm.RvmError } {
+    let (count, s, v) = (layers(row_log)?, START, [field.Ef.ZERO; 8])
+    input.fields(mut v)?
+    check_top(v, public)?
+    s.close(mut t, v, [])?
+    for i in 1..=count {
+        let (coins, claim) = ([field.Ef.ZERO; 24], s.claim)
+        for j in 0..2 * i {
+            let message: [field.Ef; 4] = [field.Ef.ZERO; 4]
+            input.fields(mut message)?
+            coins[j] = rvm.sumcheck_round(mut t, message, s.point[j], mut claim)?
+        }
+        input.fields(mut v)?
+        let (n, d) = combine(v)
+        if n.add(s.lambda.mul(d)) != claim { fail .Relation }
+        s.close(mut t, v, coins[..2 * i])?
+    }
+    s.leaf()
+}
+
+/// Nodes in one task.
+const NODES: u64 = 256
+
+/// Numerators and denominators of four consecutive nodes.
+@inline
+fn children(nodes: [[field.Ef; 2]], at: u64) -> [field.Ef; 8] {
+    [
+        nodes[at][0], nodes[at + 1][0], nodes[at + 2][0], nodes[at + 3][0],
+        nodes[at][1], nodes[at + 1][1], nodes[at + 2][1], nodes[at + 3][1],
+    ]
+}
+
+/// The layer above `nodes`.
+fn parents(nodes: [[field.Ef; 2]]) -> Vec<[field.Ef; 2]> needs { std.tasks.Tasks } {
+    let out = Vec.filled(nodes.len() / 4, [field.Ef.ZERO; 2])
+    std.tasks.par_for_chunks_mut(mut out, NODES) { part, mut out =>
+        for i in 0..out.len() {
+            let (n, d) = combine(children(nodes, 4 * (part * NODES + i)))
+            out[i] = [n, d]
+        }
+    }
+    out
+}
+
+/// Weighted sums of a round at `first, ..., 4`.
+fn samples(
+    table: [[field.Ef; 8]], eq: [field.Ef], lambda: field.Ef, first: u64,
+) -> [field.Ef; 5] needs { std.tasks.Tasks } {
+    let partial = Vec.filled((DEGREE + 1) * ((eq.len() + NODES - 1) / NODES), field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut partial, DEGREE + 1) { part, mut sums =>
+        for i in part * NODES..std.num.min((part + 1) * NODES, eq.len()) {
+            let (at, step): ([field.Ef; 8], [field.Ef; 8]) = ([field.Ef.ZERO; 8], [field.Ef.ZERO; 8])
+            for k in 0..VALUES {
+                let (low, high) = (table[2 * i][k], table[2 * i + 1][k])
+                at[k] = if first == 0 { low } else { high }
+                step[k] = high.sub(low)
+            }
+            for x in first..=DEGREE {
+                let (n, d) = combine(at)
+                sums[x] = sums[x].add(eq[i].mul(n.add(lambda.mul(d))))
+                if x < DEGREE { for k in 0..VALUES { at[k] = at[k].add(step[k]) } }
+            }
+        }
+    }
+    let out: [field.Ef; 5] = [field.Ef.ZERO; 5]
+    for i in 0..partial.len() { out[i % 5] = out[i % 5].add(partial[i]) }
+    out
+}
+
+/// Prove the sum of `leaves`, pairs of numerator and denominator. With `honest` unset it also runs on a false sum.
+fn prove(
+    mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, move leaves: Vec<[field.Ef; 2]>, row_log: u64, public: field.Ef,
+    honest: bool,
+) -> Leaf needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let count = layers(row_log)?
+    if leaves.len() != 4 << (2 * count) { fail .Statement }
+    let levels: Vec<Vec<[field.Ef; 2]>> = [move leaves]
+    for i in 0..count {
+        let next = parents(levels[i])
+        levels.push(move next)
+    }
+    let (s, v) = (START, children(levels[count], 0))
+    if honest {
+        check_top(v, public)?
+    } else {
+        // The best a cheating prover can do: top nodes that pass.
+        let (n, d) = combine(v)
+        let .Some(scale) = v[5].mul(v[6]).mul(v[7]).inv() else { fail .Relation }
+        v[0] = v[0].sub(n.add(public.mul(d)).mul(scale))
+    }
+    rvm.send_fields(mut out, v)
+    s.close(mut t, v, [])?
+    for i in 1..=count {
+        v = layer(levels[count - i], 2 * i, mut s, mut t, mut out, honest)?
+    }
+    s.leaf()
+}
+
+/// The rounds from one layer to the children below it, in `vars` variables.
+fn layer(
+    nodes: [[field.Ef; 2]], vars: u64, mut s: State, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, honest: bool,
+) -> [field.Ef; 8] needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let table = Vec.filled(nodes.len() / 4, [field.Ef.ZERO; 8])
+    std.tasks.par_for_chunks_mut(mut table, NODES) { part, mut rows =>
+        for i in 0..rows.len() { rows[i] = children(nodes, 4 * (part * NODES + i)) }
+    }
+    let spare = Vec.filled(table.len() / 2, [field.Ef.ZERO; 8])
+    let (coins, claim, eq) = ([field.Ef.ZERO; 24], s.claim, rvm.eq_table(s.point[1..vars]))
+    for j in 0..vars {
+        if j > 0 { rvm.halve(mut eq) }
+        // For large honest layers, recover sample zero from the incoming claim. Keep all five samples for rho = 1, small
+        // layers and the deliberately dishonest test prover.
+        let (rho, inverse): (field.Ef, Option<field.Ef>) = (s.point[j], .None)
+        if honest && eq.len() >= NODES { inverse = field.Ef.ONE.sub(rho).inv() }
+        let values = samples(table, eq, s.lambda, if inverse.is_some() { 1 } else { 0 })
+        if inverse is .Some(inv) { values[0] = claim.sub(rho.mul(values[1])).mul(inv) }
+        rvm.push_message(mut out, mut values)?
+        let r = rvm.sumcheck_round(mut t, values[1..], rho, mut claim)?
+        spare.truncate(eq.len())
+        std.tasks.par_for_chunks_mut(mut spare, NODES) { part, mut rows =>
+            for i in 0..rows.len() {
+                let at = 2 * (part * NODES + i)
+                for k in 0..VALUES { rows[i][k] = table[at][k].add(r.mul(table[at + 1][k].sub(table[at][k]))) }
+            }
+        }
+        std.mem.swap(mut table, mut spare)
+        coins[j] = r
+    }
+    let v = table[0]
+    let (n, d) = combine(v)
+    if honest && n.add(s.lambda.mul(d)) != claim { fail .Relation }
+    rvm.send_fields(mut out, v)
+    s.close(mut t, v, coins[..vars])?
+    v
+}

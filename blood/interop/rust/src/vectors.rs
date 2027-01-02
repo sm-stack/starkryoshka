@@ -101,6 +101,7 @@ pub fn run() {
     crate::leanvm::run();
     crate::client_proofs::vectors();
     crate::cores::vectors();
+    crate::rvm::vectors();
 }
 
 fn statement() {

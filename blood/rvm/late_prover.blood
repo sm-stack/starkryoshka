@@ -1,0 +1,538 @@
+/// Prover of the dedicated four-table protocol. It commits to each table once. Large trees spill to anonymous scratch files
+/// while all four coefficient tables stay available.
+namespace rvm.late
+
+/// Fingerprint of every write to the fixed columns, in program order.
+///
+/// It is a performance hint and no security check. It is not collision resistant, and two programs with equal fingerprints
+/// would share the registered table. The resulting proof is about the registered program, since the verifying key commits to
+/// that table. It need not fail, because the other program's witness may satisfy the registered wiring as well. Callers must
+/// therefore select the registration by the full identity of the program, and offer it only to executions of that program.
+/// The hint then only guards against a compiler that is not deterministic.
+@derive(Copy, Eq, Show)
+pub struct Wiring { pub lanes: [u64; 2], pub rows: u64 }
+
+/// The base columns that feed both late phases, the zerocheck and the opening. Each table has 64 columns in column-major
+/// order.
+pub struct BaseTables {
+    /// Fixed wiring. Empty stands for the registered table, and is valid only together with a [[FixedCommitment]].
+    pub fixed: Vec<field.Fp>
+    pub main: Vec<field.Fp>
+    /// Number of rows before padding.
+    pub rows: u64
+    /// Fingerprint of the fixed table of this program, if its compiler takes one.
+    pub wiring: Option<Wiring>
+}
+
+/// The base columns as the late phases read them.
+@derive(Copy)
+pub struct Columns { pub fixed: [field.Fp], pub main: [field.Fp], pub rows: u64 }
+
+/// Base columns and an optional first late table that does not depend on a challenge.
+pub struct Prepared { pub base: BaseTables, pub first: Option<Vec<field.Fp>> }
+
+/// The phases of one witness. Every table has 64 columns in column-major order. A client is a layer, such as
+/// `layer Prover.Client(w: view Witness): Prover needs { std.tasks.Tasks }`.
+pub service Prover {
+    /// Expected number of completed arithmetic cells for leanVM.
+    fn cell_count() -> Option<u64>
+    /// Fixed wiring and main. The result must be deterministic. A compiler whose fingerprint equals `registered` may leave
+    /// `fixed` empty. Otherwise it builds both tables, and the prover compares them. Rejects an inadmissible witness.
+    fn base(registered: Option<Wiring>) -> BaseTables fails { rvm.RvmError }
+    /// The same tables, if possible with the first late table.
+    fn prepare() -> Prepared fails { rvm.RvmError }
+    /// The [[QUOTIENT]] aggregate quotients in node order, before z and w exist. Rejects an invalid arithmetic witness.
+    fn quotient(early: Early<field.Ef>) -> Vec<field.Ef> fails { rvm.RvmError }
+    /// First lookup sums and point evaluations. Rejects a pole or an invalid witness.
+    fn first(base: Columns, point: Point<field.Ef>) -> Vec<field.Fp> fails { rvm.RvmError }
+    /// Second lookup sums over the now committed late values. Rejects a pole or an invalid witness.
+    fn second(
+        base: Columns, point: Point<field.Ef>, first: [field.Fp], bus: Lookup<field.Ef>,
+    ) -> Vec<field.Fp> fails { rvm.RvmError }
+    /// Take back the base tables of a finished proof.
+    fn release(move base: BaseTables)
+}
+
+/// Commit to the wiring on its own, at registration. Rejects a table of the wrong size.
+pub fn fixed_commitment<A: Air>(
+    air: A, fixed: [field.Fp],
+) -> Commitment needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    let tree = whir.Committed.commit_setup<whir.StageA, transcript.poseidon2.Digest>(air.schedule(), fixed) catch { _ => fail .Whir }
+    let root = tree.root()
+    tree.release()
+    Commitment { root, first: fixed[0] }
+}
+
+/// Whether both trees of a pair stay in memory.
+fn resident(p: whir.WhirParams) -> bool {
+    p.log_degree <= 22 && p.log_degree.to_u64() + p.log_inv_rate.to_u64() <= 26
+}
+
+/// Immutable public wiring for repeated proofs under one schedule, with any work per round. A relation and its [[MoreWork]]
+/// therefore share one handle. Large trees keep one anonymous scratch file until [[FixedCommitment.release]].
+pub linear struct FixedCommitment { priv setup: whir.SharedSetup, priv wiring: Option<Wiring> }
+
+/// Register the fixed columns once, independently of any witness challenges, with the fingerprint that their compiler took.
+/// Rejects malformed tables, invalid parameters or failures of the scratch file.
+pub fn FixedCommitment.new<A: Air>(
+    air: A, move fixed: Vec<field.Fp>, wiring: Option<Wiring>,
+) -> FixedCommitment needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, whir.Accelerator } fails { rvm.RvmError } {
+    let p = air.schedule()
+    let setup = whir.SharedSetup.new(p, move fixed, !resident(p)) catch { _ => fail .Whir }
+    FixedCommitment { setup: move setup, wiring }
+}
+
+/// The same root and first coefficient as [[fixed_commitment]].
+pub fn FixedCommitment.commitment(f: FixedCommitment) -> Commitment needs { std.sys.Fs, whir.Accelerator } {
+    let staged = f.setup.staged()
+    let root = staged.root()
+    staged.release()
+    Commitment { root, first: f.setup.table()[0] }
+}
+
+/// The fingerprint to offer to [[Prover.base]] for a later proof of the same program.
+pub fn FixedCommitment.wiring(f: FixedCommitment) -> Option<Wiring> { f.wiring }
+
+/// The registered columns.
+pub fn FixedCommitment.table(f: FixedCommitment) -> [field.Fp] from { f } { f.setup.table() }
+
+pub fn FixedCommitment.release(move f: FixedCommitment) needs { std.sys.Fs, whir.Accelerator } {
+    let FixedCommitment { setup, .. } = move f
+    setup.release()
+}
+
+/// Zerocheck rounds that are computed from the base-field tables. After five folds, even 336 extension cells per row fit in
+/// 252 MiB.
+const LAZY: u64 = 4
+/// Pairs of rows gathered at once.
+const BLOCK: u64 = 4
+/// Blocks in one task.
+const BLOCKS: u64 = 8
+
+/// Row variables of a schedule. Six variables select the 64 columns. The fifth row fold creates the cache from which the
+/// zerocheck reads the final opening.
+fn row_variables(log_degree: u32) -> u64 fails { rvm.RvmError } {
+    let n = log_degree.to_u64()
+    if n <= rvm.COL_LOG + LAZY { fail .Statement }
+    n - rvm.COL_LOG
+}
+
+/// The relation with its four tables.
+@derive(Copy)
+struct Rows<A> { air: A, relation: Relation<field.Ef>, tables: [[field.Fp]; 4] }
+
+/// Fill consecutive rows from `start` of the table folded with the weights `folds`. Each column is read while its cache lines
+/// are hot. A shifted column has an implicit zero just past its last row.
+fn gather(mut rows: [field.Ef], tables: [[field.Fp]; 4], start: u64, folds: [field.Ef]) {
+    let (count, n) = (rows.len() / ROW, folds.len())
+    for t in 0..4u64 {
+        let height = tables[t].len() / rvm.COLS
+        for c in 0..OPENINGS {
+            let (base, shifted) = (c % rvm.COLS * height, c / rvm.COLS)
+            for r in 0..count {
+                let from = (start + r) * n + shifted
+                let to = std.num.min(from + n, height)
+                rows[ROW * r + OPENINGS * t + c] = if n > 1 {
+                    rvm.weighted(tables[t][base + from..base + to], folds)
+                } else if from < height {
+                    field.Ef.from_base(tables[t][base + from])
+                } else {
+                    field.Ef.ZERO
+                }
+            }
+        }
+    }
+}
+
+/// Add the weighted samples of consecutive pairs of `rows`.
+fn Rows.sample<A: Air>(z: Rows<A>, rows: [field.Ef], weights: [field.Ef], omit: u64, mut sums: [field.Ef]) {
+    let (at, step): ([field.Ef; 336], [field.Ef; 336]) = ([field.Ef.ZERO; 336], [field.Ef.ZERO; 336])
+    for i in 0..weights.len() {
+        let pair = rows[2 * ROW * i..2 * ROW * (i + 1)]
+        // Repeated padding has a constant restriction. Check the entire pair including shifted columns, not only flags.
+        if pair[..ROW] == pair[ROW..] {
+            if omit != 2 {
+                let term = weights[i].mul(z.air.evaluate(pair[..ROW], z.relation))
+                for x in 0..=rvm.DEGREE { sums[x] = sums[x].add(term) }
+            }
+            continue
+        }
+        for c in 0..ROW {
+            at[c] = pair[c]
+            step[c] = pair[ROW + c].sub(pair[c])
+        }
+        let line = z.air.samples(mut at, step, z.relation, omit)
+        for x in 0..=rvm.DEGREE { sums[x] = sums[x].add(weights[i].mul(line[x])) }
+    }
+}
+
+/// Weighted sums of a round at `0, 1, ..., 8`. The rows come from `cache`, or from the tables while it is empty.
+fn Rows.samples<A: Air + std.Shareable>(
+    z: Rows<A>, omit: u64, eq: [field.Ef], folds: [field.Ef], cache: [field.Ef],
+) -> [field.Ef; 9] needs { std.tasks.Tasks } {
+    let (size, points) = (BLOCK * BLOCKS, rvm.DEGREE + 1)
+    let partial = Vec.filled(points * ((eq.len() + size - 1) / size), field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut partial, points) { part, mut sums =>
+        let (from, end) = (part * size, std.num.min((part + 1) * size, eq.len()))
+        if cache.len() != 0 {
+            z.sample(cache[2 * ROW * from..2 * ROW * end], eq[from..end], omit, mut sums)
+        } else {
+            let rows = Vec.filled(2 * ROW * std.num.min(BLOCK, end - from), field.Ef.ZERO)
+            let at = from
+            while at < end {
+                let to = std.num.min(at + BLOCK, end)
+                rows.truncate(2 * ROW * (to - at))
+                gather(mut rows, z.tables, 2 * at, folds)
+                z.sample(rows, eq[at..to], omit, mut sums)
+                at = to
+            }
+        }
+    }
+    rvm.sum_samples(partial)
+}
+
+/// The cache after the fold at `coin`, with one row for each pair.
+fn fold_cache(mut out: [field.Ef], cache: [field.Ef], coin: field.Ef) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, ROW * 2 * BLOCK) { part, mut rows =>
+        for i in 0..rows.len() / ROW {
+            let at = 2 * ROW * (part * 2 * BLOCK + i)
+            for c in 0..ROW {
+                let low = cache[at + c]
+                rows[ROW * i + c] = low.add(coin.mul(cache[at + ROW + c].sub(low)))
+            }
+        }
+    }
+}
+
+/// The end of the zerocheck: its point and the openings of all tables there.
+struct Opened { point: Vec<field.Ef>, open: Vec<field.Ef> }
+
+/// Prove the relation on all rows and append the messages.
+fn Rows.prove<A: Air + std.Shareable>(
+    z: Rows<A>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, handles: [Option<u64>],
+) -> Opened needs { std.tasks.Tasks, rvm.Accelerator } fails { rvm.RvmError } {
+    let height = row_variables(z.air.schedule().log_degree)?
+    let target = Vec.filled(height, field.Ef.ZERO)
+    rvm.challenges(mut t, mut target)?
+    let shape = z.air.shape()
+    let device = rvm.start_rows(1u64 << height, .Late(shape[..], z.relation, z.tables), handles)?
+    let end = try z.rounds(mut t, mut out, target, mut device)
+    if device is .Some(id) { rvm.Accelerator.close(id) }
+    end?
+}
+
+fn Rows.rounds<A: Air + std.Shareable>(
+    z: Rows<A>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, target: [field.Ef], mut device: Option<u64>,
+) -> Opened needs { std.tasks.Tasks, rvm.Accelerator } fails { rvm.RvmError } {
+    if device.is_none() { for v in z.tables { if v.len() == 0 { fail .Relation } } }
+    let (point, claim) = (Vec.with_capacity<field.Ef>(target.len()), field.Ef.ZERO)
+    let (cache, eq): (Vec<field.Ef>, Vec<field.Ef>) = ([], rvm.eq_table(target[1..]))
+    for j in 0..target.len() {
+        if j > 0 { rvm.halve(mut eq) }
+        let rho = target[j]
+        let folds: Vec<field.Ef> = if device.is_none() && cache.is_empty() { rvm.eq_serial(point) } else { [] }
+        if device.is_none() && cache.is_empty() && j == LAZY {
+            // Reuse this gather for the fold. The cache shrinks by half after each challenge.
+            cache = Vec.filled(2 * ROW * eq.len(), field.Ef.ZERO)
+            let tables = z.tables
+            std.tasks.par_for_chunks_mut(mut cache, 2 * ROW * BLOCK) { part, mut rows =>
+                gather(mut rows, tables, 2 * BLOCK * part, folds)
+            }
+        }
+        // Both endpoints of the first round vanish. Later the claim supplies one of them.
+        let omit = if j == 0 { 2u64 } else if rho != field.Ef.ZERO { 1 } else { 0 }
+        let values = if device is .Some(id) {
+            rvm.Accelerator.samples(id, eq, if j == 0 { 3 } else if omit == 1 { 2 } else { 1 })?
+        } else {
+            z.samples(omit, eq, folds, cache)
+        }
+        if j != 0 { rvm.complete_samples(mut values, claim, rho) }
+        rvm.push_message(mut out, mut values)?
+        let coin = rvm.sumcheck_round(mut t, values[1..], rho, mut claim)?
+        if device.is_some() {
+            if eq.len() == rvm.TAIL { cache = Vec.filled(rvm.TAIL * ROW, field.Ef.ZERO) }
+            rvm.fold_session(mut device, coin, eq.len(), mut cache)?
+        } else if !cache.is_empty() {
+            let next = Vec.filled(eq.len() * ROW, field.Ef.ZERO)
+            fold_cache(mut next, cache, coin)
+            cache = move next
+        }
+        point.push(coin)
+    }
+    if cache.len() != ROW || z.air.evaluate(cache, z.relation) != claim { fail .Relation }
+    Opened { point, open: cache }
+}
+
+/// Append a commitment.
+fn send(mut out: Vec<u8>, c: Commitment) {
+    rvm.extend(mut out, c.root.encode())
+    rvm.extend(mut out, c.first.to_be_bytes())
+}
+
+/// Open the tables `index` and `index + 1`.
+fn Batch.prove_pair(
+    b: Batch, index: u64, context: transcript.poseidon2.Digest, weights: rvm.Weights,
+    move trees: whir.Committed<whir.StageA, transcript.poseidon2.Digest>,
+) -> (Vec<u8>, transcript.poseidon2.Digest) needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { rvm.RvmError } {
+    let ((witness, setup), one, two) = (trees.roots(), b.commitments[index], b.commitments[index + 1])
+    if one.root != setup || two.root != witness {
+        trees.release()
+        fail .Statement
+    }
+    let values = whir.DualValues {
+        first_witness: field.Ef.from_base(two.first), first_setup: field.Ef.from_base(one.first),
+        value_witness: b.claim(index + 1), value_setup: b.claim(index),
+    }
+    trees.prove_direct_dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+        context, weights.tensors(), values,
+    ) catch { _ => fail .Whir }
+}
+
+/// Prove the four-table relation with the witness of the [[Prover]]. Rejects an invalid key, a malformed table or an
+/// unsatisfied relation.
+pub fn prove<A: Air + std.Copy + std.Shareable>(
+    air: A, key: Key, public: statement.PublicInputs,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } { prove_inner(air, key, public, .None, .None, { c, mut t, mut out => try send_quotient(c, mut t, mut out) })? }
+
+/// As [[prove]], reusing public wiring from registration. Also rejects a different fixed table, root or first coefficient,
+/// and a schedule that differs in more than its work per round.
+pub fn prove_with_fixed<A: Air + std.Copy + std.Shareable>(
+    air: A, key: Key, public: statement.PublicInputs, fixed: FixedCommitment,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } { prove_inner(air, key, public, .Some(fixed), .None, { c, mut t, mut out => try send_quotient(c, mut t, mut out) })? }
+
+/// Prove from tables that were already built during admission or registration. Supply the result of preparing this same
+/// witness. Shared wiring is checked against the registration just as in [[prove_with_fixed]]. Rejects invalid dimensions,
+/// registration or relation.
+pub fn prove_prepared<A: Air + std.Copy + std.Shareable>(
+    air: A, key: Key, public: statement.PublicInputs, fixed: Option<view FixedCommitment>, move prepared: Prepared,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } { prove_inner(air, key, public, fixed, .Some(move prepared), { c, mut t, mut out => try send_quotient(c, mut t, mut out) })? }
+
+/// Check the sizes of the tables, and the fixed one against the registration. Frees the copy of a registered table.
+fn admit(
+    p: whir.WhirParams, shared: Option<view FixedCommitment>, move prepared: Option<Prepared>,
+) -> Prepared needs { Prover } fails { rvm.RvmError } {
+    let made = if move prepared is .Some(x) { x } else { Prover.prepare()? }
+    let (len, fixed) = (1u64 << p.log_degree, made.base.fixed.len())
+    if made.base.main.len() != len || made.base.rows > len / rvm.COLS { fail .Statement }
+    if made.first is .Some(first) { if first.len() != len { fail .Statement } }
+    if shared is .Some(f) {
+        if fixed != 0 && made.base.fixed[..] != f.table() { fail .Statement }
+        made.base.fixed = []
+    } else if fixed != len {
+        fail .Statement
+    }
+    made
+}
+
+/// One proof: the statement and the base tables.
+struct Run<A> { air: A, key: Key, public: statement.PublicInputs, base: Columns, keep: bool }
+
+fn Run.new<A: Air + std.Copy>(
+    air: A, key: Key, public: statement.PublicInputs, base: BaseTables, shared: Option<view FixedCommitment>,
+) -> Run<A> from { air, base, shared } {
+    let fixed = if shared is .Some(f) { f.table() } else { base.fixed[..] }
+    Run {
+        air: air.clone(), key, public: public.clone(), base: Columns { fixed, main: base.main[..], rows: base.rows },
+        keep: resident(air.schedule()),
+    }
+}
+
+/// Commit to the wiring and to main, and send main.
+fn Run.commit<A: Air + std.Copy>(
+    r: Run<A>, shared: Option<view FixedCommitment>, mut out: Vec<u8>,
+) -> whir.Committed<whir.StageA, transcript.poseidon2.Digest> from { r, shared } needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, whir.Accelerator,
+} fails { rvm.RvmError } {
+    let p = r.air.schedule()
+    let staged = if shared is .Some(f) {
+        f.setup.staged_for(p) catch { _ => fail .Statement }
+    } else {
+        whir.Committed.commit_setup<whir.StageA, transcript.poseidon2.Digest>(p, r.base.fixed) catch { _ => fail .Whir }
+    }
+    if staged.root() != r.key.fixed.root || r.base.fixed[0] != r.key.fixed.first {
+        staged.release()
+        fail .Statement
+    }
+    let trees = if r.keep {
+        staged.attach_stage_a(r.base.main) catch { _ => fail .Whir }
+    } else {
+        staged.attach_spilled(r.base.main) catch { _ => fail .Whir }
+    }
+    send(mut out, Commitment { root: trees.roots().0, first: r.base.main[0] })
+    trees
+}
+
+/// The first coefficient of a late table. That of a table on the device is the empty prefix.
+fn head(table: [field.Fp]) -> field.Fp { if table.len() == 0 { field.Fp.ZERO } else { table[0] } }
+
+/// The claims of both openings and the context of the second.
+struct Ended {
+    opened: Opened
+    eta: field.Ef
+    weights: rvm.Weights
+    commitments: [Commitment; 4]
+    context: transcript.poseidon2.Digest
+}
+
+fn Ended.batch(e: Ended, policy: whir.WhirParams) -> Batch from { e } {
+    Batch { policy, point: e.opened.point[..], eta: e.eta, open: e.opened.open[..], commitments: e.commitments }
+}
+
+/// Everything after the quotient: both late tables, the rows and the openings. Takes over the trees of the base tables.
+fn Run.finish<A: Air + std.Copy + std.Shareable>(
+    r: Run<A>, move trees: whir.Committed<whir.StageA, transcript.poseidon2.Digest>, move ready: Option<Vec<field.Fp>>,
+    point: Point<field.Ef>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, mut phase: transcript.Phase,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } {
+    match try r.late(trees, move ready, point, mut t, mut out, mut phase) {
+        .Err(e) => {
+            trees.release()
+            fail e
+        }
+        .Ok(end) => {
+            let (proof, _) = end.batch(r.air.schedule()).prove_pair(0, end.context, end.weights, move trees)?
+            rvm.extend(mut out, proof)
+        }
+    }
+}
+
+/// Commit to both late tables, prove the rows and open the late tables.
+fn Run.late<A: Air + std.Copy + std.Shareable>(
+    r: Run<A>, trees: whir.Committed<whir.StageA, transcript.poseidon2.Digest>, move ready: Option<Vec<field.Fp>>,
+    point: Point<field.Ef>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, mut phase: transcript.Phase,
+) -> Ended needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } {
+    let (p, base) = (r.air.schedule(), trees.residents())
+    let domain = p.log_degree + p.log_inv_rate
+    phase.next("first")
+    let job: Option<rvm.Lookup> = .None
+    if ready.is_none() && Prover.cell_count() is .Some(cells) { job = .Some(.First(r.base.fixed, r.base.rows, cells, point)) }
+    let tree = rvm.generate(job, base, domain)?
+    let made = [tree]
+    defer rvm.free(made)
+    let first: Vec<field.Fp> = if tree.is_some() { [] } else if move ready is .Some(v) { v } else { Prover.first(r.base, point)? }
+    phase.next("commit")
+    let staged = if tree is .Some(id) {
+        whir.StagedSetup.from_resident(p, id) catch { _ => fail .Whir }
+    } else {
+        whir.Committed.commit_setup<whir.StageA, transcript.poseidon2.Digest>(p, first) catch { _ => fail .Whir }
+    }
+    let one = Commitment { root: staged.root(), first: head(first) }
+    match try r.second(point, one, first, [base[0], base[1], staged.resident()], mut t, mut out, mut phase) {
+        .Err(e) => {
+            staged.release()
+            fail e
+        }
+        .Ok((second, tree, bus)) => {
+            let made = [tree]
+            defer rvm.free(made)
+            phase.next("commit")
+            let pair = if tree is .Some(id) {
+                staged.attach_resident(id) catch { _ => fail .Whir }
+            } else if r.keep {
+                staged.attach_stage_a(second) catch { _ => fail .Whir }
+            } else {
+                staged.attach_spilled(second) catch { _ => fail .Whir }
+            }
+            let two = Commitment { root: pair.roots().0, first: head(second) }
+            let handles = [base[0], base[1], pair.residents()[0], pair.residents()[1]]
+            let tables = [r.base.fixed, r.base.main, first[..], second[..]]
+            let main = Commitment { root: trees.roots().0, first: r.base.main[0] }
+            match try r.rows(point, bus, [r.key.fixed, main, one, two], tables, handles, mut t, mut out, mut phase) {
+                .Err(e) => {
+                    pair.release()
+                    fail e
+                }
+                .Ok(end) => {
+                    let (proof, state) = end.batch(p).prove_pair(2, end.context, end.weights, move pair)?
+                    for b in transcript.be4(proof.len().to_u32()) { out.push(b) }
+                    rvm.extend(mut out, proof)
+                    end.context = continuation(state)
+                    end
+                }
+            }
+        }
+    }
+}
+
+/// Send the first late commitment and build the second table, on the device if it has the others.
+fn Run.second<A: Air + std.Copy>(
+    r: Run<A>, point: Point<field.Ef>, one: Commitment, first: [field.Fp], handles: [Option<u64>],
+    mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, mut phase: transcript.Phase,
+) -> (Vec<field.Fp>, Option<u64>, Lookup<field.Ef>) needs { transcript.Phases, rvm.Accelerator, Prover } fails { rvm.RvmError } {
+    send(mut out, one)
+    let (bus, p, shape) = (second_bus(mut t, one)?, r.air.schedule(), r.air.shape())
+    phase.next("second")
+    let job: Option<rvm.Lookup> = .Some(.Second(shape[..], r.base.rows, point, bus))
+    let tree = rvm.generate(job, handles, p.log_degree + p.log_inv_rate)?
+    if tree.is_some() { return ([], tree, bus) }
+    if first.len() == 0 { fail .Relation }
+    (Prover.second(r.base, point, first, bus)?, .None, bus)
+}
+
+/// Send the second late commitment, prove the rows and send the openings.
+fn Run.rows<A: Air + std.Copy + std.Shareable>(
+    r: Run<A>, point: Point<field.Ef>, bus: Lookup<field.Ef>, commitments: [Commitment; 4], tables: [[field.Fp]; 4],
+    handles: [Option<u64>], mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, mut phase: transcript.Phase,
+) -> Ended needs { std.tasks.Tasks, transcript.Phases, rvm.Accelerator } fails { rvm.RvmError } {
+    send(mut out, commitments[3])
+    let relation = finish(mut t, r.public, point, bus, commitments[3])?
+    phase.next("zc")
+    let opened = (Rows { air: r.air, relation, tables }).prove(mut t, mut out, handles)?
+    rvm.send_fields(mut out, opened.open)
+    phase.next("whir")
+    let (eta, context) = batch(mut t, opened.open)?
+    // Both openings share the point and the batching challenge.
+    let weights = rvm.Weights.new(opened.point, eta)
+    Ended { opened, eta, weights, commitments, context }
+}
+
+/// The prover body. `quotient` is [[send_quotient]] except in a test. Only an inline function can take a closure that calls
+/// the [[Prover]].
+@inline
+fn prove_inner<A: Air + std.Copy + std.Shareable>(
+    air: A, key: Key, public: statement.PublicInputs, shared: Option<view FixedCommitment>, move prepared: Option<Prepared>,
+    quotient: |Commitment, mut transcript.poseidon2.StageA, mut Vec<u8>| -> Result<Point<field.Ef>, rvm.RvmError>,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } {
+    let phase = transcript.phase("prep")
+    defer phase.finish()
+    let (t, out) = (begin(air, key, public)?, Vec.with_capacity<u8>(1 << 20))
+    let Prepared { base, first } = admit(air.schedule(), shared, move prepared)?
+    phase.next("commit")
+    let run = Run.new(air, key, public, base, shared)
+    let trees = run.commit(shared, mut out)?
+    phase.next("quotient")
+    match quotient(Commitment { root: trees.roots().0, first: base.main[0] }, mut t, mut out) {
+        .Err(e) => {
+            trees.release()
+            fail e
+        }
+        .Ok(point) => run.finish(move trees, move first, point, mut t, mut out, mut phase)?
+    }
+    Prover.release(move base)
+    out
+}
+
+/// Bind main, send the quotient and sample the point.
+fn send_quotient(
+    main: Commitment, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>,
+) -> Point<field.Ef> needs { Prover } fails { rvm.RvmError } {
+    let early = main_coins(mut t, main)?
+    let q = Prover.quotient(early)?
+    if q.len() != QUOTIENT { fail .Relation }
+    let (a, at) = (rvm.Native {}, bind_quotient(mut t, q)?)
+    rvm.send_fields(mut out, q)
+    Point.new(mut a, early, at[0], at[1], q)
+}

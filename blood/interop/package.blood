@@ -13,6 +13,7 @@ Package {
         Dep { name: "whir" }
         Dep { name: "beep" }
         Dep { name: "membership" }
+        Dep { name: "rvm" }
         Dep { name: "sdk" }
     ]
 }

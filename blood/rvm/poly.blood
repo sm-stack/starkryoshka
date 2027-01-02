@@ -1,0 +1,68 @@
+/// Polynomial helpers of the provers, shared with outer provers.
+namespace rvm
+
+/// Tasks cost more than they save below this many variables.
+const SERIAL_VARS: u64 = 13
+/// Entries of an equality table in one task.
+const EQ_CHUNK: u64 = 1 << 12
+
+/// Equality weights over the hypercube, least significant variable first.
+pub fn eq_table(point: [field.Ef]) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let n = point.len()
+    if n <= SERIAL_VARS { return eq_serial(point) }
+    // Every weight is a product of one low and one high weight.
+    let bits = n / 2
+    let (low, high) = (eq_serial(point[..bits]), eq_table(point[bits..]))
+    let out = Vec.filled(1u64 << n, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut out, EQ_CHUNK) { part, mut chunk =>
+        let start = part * EQ_CHUNK
+        let mask = low.len() - 1
+        for i in 0..chunk.len() { chunk[i] = low[(start + i) & mask].mul(high[(start + i) >> bits]) }
+    }
+    out
+}
+
+/// [[eq_table]] on the calling thread.
+pub fn eq_serial(point: [field.Ef]) -> Vec<field.Ef> {
+    let t = Vec.filled(1u64 << point.len(), field.Ef.ZERO)
+    t[0] = field.Ef.ONE
+    let size = 1u64
+    for x in point {
+        for i in 0..size {
+            let high = t[i].mul(x)
+            t[i + size] = high
+            t[i] = t[i].sub(high)
+        }
+        size *= 2
+    }
+    t
+}
+
+/// Replace the values of a polynomial at `0, 1, ...` by its monomial coefficients. Gives none for more points than the
+/// field has.
+pub fn interpolate(mut v: [field.Ef]) -> Option<()> {
+    if v.len() == 0 { return .Some(()) }
+    let degree = v.len() - 1
+    for i in 1..degree + 1 {
+        let inverse = if i < 16 { INVERSES[i] } else { field.Fp.from_u64(i).inv()? }
+        for k in i..degree + 1 {
+            let j = degree + i - k
+            v[j] = v[j].sub(v[j - 1]).scale(inverse)
+        }
+    }
+    for k in 0..degree {
+        let i = degree - 1 - k
+        let node = field.Fp.from_u64(i)
+        for j in i..degree { v[j] = v[j].sub(v[j + 1].scale(node)) }
+    }
+    .Some(())
+}
+
+/// Inverses of the first integers, and zero.
+const INVERSES: [field.Fp; 16] = small_inverses()
+
+fn small_inverses() -> [field.Fp; 16] {
+    let out: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 1..16u64 { out[i] = field.Fp.from_u64(i).inv() ?? field.Fp.ZERO }
+    out
+}

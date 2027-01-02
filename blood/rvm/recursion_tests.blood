@@ -1,0 +1,229 @@
+namespace rvm
+
+// Machine regression vectors: the digests of the fixed core key. A change here is a new L1 deployment.
+test "freeze manifest v1" {
+    let shrink = Key { policy: Policy.SHRINK_N20, layout: Layout.SHRINK_N20, program: transcript.poseidon2.Digest.ZERO }
+    assert shown(shrink.description()?) == "b1ccdf07af1373d6b5d37b87b0156fd600a6188f53ee83dacb601a8ab3a0a560"
+    assert shown(CORE_SHRINK.program) == "c3fcc7d05fd0d53c169ad17a2989e1c6597057ca78d4f5e730a05bfcba80c8e4"
+    assert shown(CORE_SHRINK.description()?) == "bfc42d004de95aa93a064a59bbc6b3613501a8101c9707eb1f1d43b772eb2e6e"
+}
+
+@timeout(ms: 300_000)
+test "core shrink machine is fixed" {
+    let shrunk = recursion.shrink_key(Policy.SHRINK_N20, adapter_key()?)?
+    assert shrunk.layout == Layout.SHRINK_N20
+    provide { std.sys.Host } { assert fixture("shrink_n20.program")?.view_of() == shrunk.program.encode()[..] }
+    assert recursion.shrink_key(Policy.CORE_SHRINK_N19, shrunk)? == CORE_SHRINK
+    // Another adapter only changes the statement.
+    let other = adapter_key()?
+    other.layout.memory += 1
+    other.program.lanes[0] = other.program.lanes[0].add(field.Fp.ONE)
+    let other = recursion.shrink_key(Policy.SHRINK_N20, other)?
+    assert other.program != shrunk.program
+    assert recursion.shrink_key(Policy.CORE_SHRINK_N19, other)? == CORE_SHRINK
+    // Occupied rows, before the padding of the first.
+    let blank = recursion.ProofReader.blank()
+    let (_, circuit) = recursion.shrink(adapter_key()?, sample_statement(), mut blank)?
+    let .Some(f) = circuit.finish(14) else { fail RvmError.Statement }
+    assert f.layout.used_rows() == 13_036
+    assert Layout.SHRINK_N20.used_rows() == 16_013
+    assert CORE_SHRINK.layout.used_rows() == 8_146
+}
+
+/// A proof on the insecure machine of the sample.
+fn inner_proof() -> Wrapped
+    needs { std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, Accelerator }
+    fails { RvmError }
+{
+    let f = finished(8)?
+    let (key, public) = (insecure_key(f), sample_statement())
+    Wrapped { key, public, bytes: prove(key, public, f.trace())? }
+}
+
+@timeout(ms: 300_000)
+test "recursion end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let inner = inner_proof()?
+        for _ in 0..2u64 {
+            let policy = Policy.insecure_test_only(12)
+            let (key, outer, trace) = wrap(policy, inner)?
+            // The program does not depend on the proof.
+            assert recursion.shrink_key(policy, inner.key)? == key
+            assert recursion.outer_statement(inner.key, inner.public) == outer
+            assert outer.program_vkey != inner.public.program_vkey
+            inner = Wrapped { key, public: outer, bytes: prove(key, outer, trace)? }
+        }
+        verify(inner.key, inner.public, inner.bytes)?
+    }
+}
+
+@timeout(ms: 300_000)
+test "recursion rejects what the verifier rejects" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let (honest, policy) = (inner_proof()?, Policy.insecure_test_only(12))
+        let (key, public) = (honest.key, honest.public)
+        let (_, outer, trace) = wrap(policy, Wrapped { key, public: public.clone(), bytes: honest.bytes.clone() })?
+        assert failing_rows(trace, outer)?.is_empty()
+        let other = other_statement()
+        let (_, outer, trace) = wrap(policy, Wrapped { key, public: other.clone(), bytes: honest.bytes.clone() })?
+        assert !failing_rows(trace, outer)?.is_empty()
+        // A proof of a false statement by a cheating prover.
+        let forged = run(key, other, finished(8)?.trace(), false)?
+        let (_, outer, trace) = wrap(policy, Wrapped { key, public: other, bytes: forged })?
+        assert !failing_rows(trace, outer)?.is_empty()
+        // One change in every part of the proof.
+        let (step, i, count) = (honest.bytes.len() / 40, 0u64, 0u64)
+        while i < honest.bytes.len() {
+            let bad = honest.bytes.clone()
+            bad[i | 7] = bad[i | 7] ^ 1
+            let (_, outer, trace) = wrap(policy, Wrapped { key, public: public.clone(), bytes: bad })?
+            assert !failing_rows(trace, outer)?.is_empty()
+            i += step
+            count += 1
+        }
+        assert count >= 40
+    }
+}
+
+test "a shrink machine must have room" {
+    let inner = insecure_key(finished(8)?)
+    let small = Policy.insecure_test_only(8)
+    // The verifier has more than 2^8 rows, and a one-tree machine has no verifier.
+    assert (try recursion.shrink_key(small, inner)) is .Err(.Statement)
+    let single = Key { policy: Policy.insecure_one_tree_test_only(9), ..inner }
+    assert (try recursion.shrink_key(Policy.insecure_test_only(12), single)) is .Err(.Statement)
+}
+
+/// Marks the cells that some row determines.
+struct Known { cells: Vec<bool> }
+
+fn Known.fix(mut k: Known, f: Finished, v: Var) { k.cells[f.address(v)] = true }
+
+fn Known.free(k: Known, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for i in from..to { if !k.cells[i] { n += 1 } }
+    n
+}
+
+// The builder computes honest values, so a missing check would go unnoticed. It would leave a cell that the prover may
+// choose. Only the cells of the inner proof are free, and every one of them is used.
+@timeout(ms: 300_000)
+test "only the proof is free" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let inner = inner_proof()?
+        let (key, schedule) = (inner.key, inner.key.policy.schedule()?)
+        let reader = recursion.ProofReader.new(inner.bytes)
+        let (_, circuit) = recursion.shrink(key, sample_statement(), mut reader)?
+        let .Some(f) = circuit.finish(8) else { fail RvmError.Statement }
+        let (c, l): (view Circuit, Layout) = (f.circuit, f.layout)
+
+        // Cells that some row determines. An equality determines both sides.
+        let known = Known { cells: Vec.filled(PORTS * l.memory, false) }
+        for g in c.gates {
+            known.fix(f, g[3])
+            if g[1] == Var.ONE && g[2] == Var.ZERO { known.fix(f, g[0]) }
+        }
+        for d in c.dots { known.fix(f, d[7]) }
+        for s in c.sboxes { known.fix(f, s[2]) }
+        for d in c.digit_rows { known.fix(f, d.output) }
+        for e in c.equalities { for i in 0..2u64 { known.fix(f, e[3].at(i)) } }
+        for kind in 0..2u64 { for x in c.folds[kind] { for i in 0..2u64 { known.fix(f, x.out.at(i)) } } }
+
+        let (n, rounds, folds) = (schedule.log_degree.to_u64(), schedule.num_queries.list().len(), 0u64)
+        for k in schedule.folding_factors.list() { folds += k.to_u64() }
+        // Two roots with their samples, the zerocheck, the openings and the folds, then the later roots with their samples,
+        // the final polynomial and the nonces.
+        let messages = 2 * 3 + DEGREE * key.layout.row_log + (MAIN_OPENINGS + AUX_OPENINGS) + 2 * n + 3 * (rounds - 1)
+            + (1 << (n - folds)) + rounds
+        // The last block is absorbed for nothing.
+        assert known.free(l.tape_in(), l.tape_out() - 4) == messages
+        // Leaves, reciprocals for the public words, and the zeros after the eight compressed cells, which are not hashed.
+        let leaves = 12 * c.folds[0].len() + 16 * (c.folds[1].len() - 1)
+        assert known.free(l.heap(), l.heap() + c.heap_len()) == leaves + PUBLIC_WORDS + 8
+
+        // Every free cell has a second reader besides the hash, but the nonces.
+        let (t, unread) = (f.trace(), 0u64)
+        for i in l.tape_in()..l.tape_out() - 4 {
+            if t.main[slot(l.memory_start() + i / PORTS, ctl.ADDRESS + i % PORTS, l.row_log)].to_u64() < 2 { unread += 1 }
+        }
+        assert unread == rounds
+    }
+}
+
+// The outer statement holds the inner one.
+@timeout(ms: 300_000)
+test "shrink passes the statement on" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let inner = inner_proof()?
+        for word in 0..PUBLIC_WORDS {
+            let reader = recursion.ProofReader.new(inner.bytes)
+            let (outer, circuit) = recursion.shrink(inner.key, inner.public, mut reader)?
+            let words = public_words(outer)
+            words[word] = words[word].add(field.Fp.ONE)
+            circuit.fixed[PUBLIC_CELL + word] = field.Ef.from_base(words[word])
+            let .Some(f) = circuit.finish(8) else { fail RvmError.Statement }
+            let t = f.trace()
+            let r = sample_relation(t, words)?
+            let (rows, l) = (violations(t, auxiliary(t, r)?, r), t.layout)
+            assert rows.len() == 1
+            assert (rows[0] >= l.gates_start() && rows[0] < l.memory_start())
+                || (rows[0] >= l.dots_start() && rows[0] < l.sboxes_start())
+        }
+    }
+}
+
+// The circuit asks for the same work as the native verifier.
+@timeout(ms: 300_000)
+test "missing work is rejected" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let inner = inner_proof()?
+        let (key, words) = (inner.key, public_words(inner.public))
+        for bits in [16u8, 28] {
+            let (c, reader) = (Circuit.new(words), recursion.ProofReader.new(inner.bytes))
+            let schedule = whir.WhirParams { grinding_bits_queries: whir.Rounds.of([bits, bits]), ..key.policy.schedule()? }
+            let _ = recursion.verify(
+                mut c, .Legacy, key.layout, schedule, key.description()?, key.program, words, mut reader,
+            )
+            let .Some(f) = c.finish(8) else { fail RvmError.Statement }
+            let (l, rows) = (f.layout, failing_rows(f.trace(), inner.public)?)
+            // The proof has only 16 bits of work in one of the rounds.
+            assert rows.is_empty() == (bits == 16)
+            for r in rows { assert r >= l.digits_start() && r < l.equality_start() }
+        }
+    }
+}
+
+fn blocks_of(elements: u64) -> u64 { (3 * elements + 11) / 12 }
+
+/// Permutations of the verifier's transcript, without the constant protocol description.
+/// `soundcalc/soundcalc_wrapper/rvm.py` has the same formula.
+fn transcript_permutations(policy: Policy) -> u64 fails { RvmError } {
+    let (p, rows, folds) = (policy.schedule()?, policy.row_log(), 0u64)
+    for k in p.folding_factors.list() { folds += k.to_u64() }
+    let (n, rounds) = (p.log_degree.to_u64(), p.folding_factors.list().len())
+    // Claimed values, folds, roots with their samples, final polynomial, then work, positions and answers. Draws after a
+    // message take the first four from its permutation.
+    let whir = n + 2 * (rounds - 1) + blocks_of(1 << (n - folds))
+    for q in p.num_queries.list() { whir += 1 + (q.to_u64() + 4) / 4 - 1 + blocks_of(q.to_u64()) }
+    let (head, zerocheck) = (blocks_of(8 + PUBLIC_WORDS), rows * blocks_of(DEGREE))
+    if policy.one_tree() {
+        // Statement, root, layers of the lookup argument (the coin of the constraints follows the last), zerocheck,
+        // openings. One claimed value, then as above.
+        let lookup = 2u64
+        for i in 1..=gkr.layers(rows)? { lookup += 2 * i + 2 }
+        return head + 1 + lookup + zerocheck + blocks_of(MAIN_OPENINGS) + 1 + whir
+    }
+    head + 2 + (rows + 4) / 4 - 1 + zerocheck + blocks_of(MAIN_OPENINGS) + blocks_of(AUX_OPENINGS) + 2 + whir
+}
+
+test "transcript cost is exact" {
+    for row_log in [8u64, 11, 12] {
+        let (key, blank) = (insecure_key(finished(row_log)?), recursion.ProofReader.blank())
+        let (_, circuit) = recursion.shrink(key, sample_statement(), mut blank)?
+        assert circuit.blocks.len() == transcript_permutations(key.policy)?
+    }
+    // `soundcalc/tests/test_rvm.py` pins the same counts.
+    assert transcript_permutations(Policy.BRIDGE_N22)? == 202
+    assert transcript_permutations(Policy.SHRINK_N20)? == 201
+    assert transcript_permutations(Policy.CORE_SHRINK_N19)? == 321
+}

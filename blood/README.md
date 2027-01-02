@@ -16,13 +16,16 @@ Rust crates are unchanged, and every package here has to produce the same bytes.
 | `whir` | `core/whir` | 4,999 | 3,983 |
 | `beep` | `core/beep` | 3,066 | 2,561 |
 | `membership` | `adapters/membership` | 3,080 | 2,596 |
+| `rvm` | `core/rvm`, without its four bridges | 12,473 | 9,946 |
 | `chacha` | shared by two crates | | 138 |
 | `sdk`, `sdk_examples` | `sdk/starkryoshka-sdk` | 538 | 636 |
-| total | | 39,191 | 34,376 |
+| total | | 51,664 | 44,322 |
 
 Lines include tests and comments. Part of the difference is x86-64 and AArch64 intrinsics, which Blood replaces
 with `std.simd` and `std.u64.clmul`. `chacha` is the generator of the masks. `gkr_keccak` and `membership` share it, where
-Rust uses `rand_chacha`. Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its
+Rust uses `rand_chacha`. `rvm` is the recursive machine with its provers, its recursion programs, the late protocol, the
+registry and the fixed n19 core. The modules `leanpcs`, `gkr_keccak`, `leanvm` and `aggregate` of `core/rvm` (11,181 lines) are
+not ported yet. Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its
 tests and examples.
 
 ## Commands
@@ -37,12 +40,13 @@ interop/check.sh 7 8            # needs cargo: live comparison with Rust, for th
 blood build interop.main --lto thin -o /tmp/interop && /tmp/interop bench [NAME]
 /tmp/interop client [NAME]      # client proofs: leanPCS, the Keccak GKR and leanSPHINCS
 /tmp/interop cores [NAME]       # WHIR, BEEP and the membership proof
+/tmp/interop rvm [NAME]         # the recursive machine; run it in this directory, as it reads the fixtures of the crate
 blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && /tmp/example
 ```
 
 `interop` has the same commands in both languages (`interop/rust` is a standalone crate):
 
-- `vectors` prints 467 deterministic results of all packages.
+- `vectors` prints 528 deterministic results of all packages.
 - `prove SEED` prints Merkle openings, grinding nonces and openings of binary tables. `verify` checks such records
   from standard input, and checks that about 6,300 tampered copies of them are rejected.
 - `guest SEED` prints what needs the 2^23 words of the leanVM guest: every cell of four aggregate witnesses, the
@@ -55,7 +59,10 @@ blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && 
   terminal prefix, and with univariate terms, in both suites) and of `beep` (6: both row widths, with coefficients or
   folded to the end, and the recursive profile), or proofs of `membership` (4, in all three suites) with every cell of
   the recorded verifications. `verify` takes them and rejects 4,397, 1,185 and 1,332 tampered copies.
-- `bench [NAME]`, `client [NAME]` and `cores [NAME]` time the same work under the same names. A `$` in a name stands for
+- `core-proofs rvm SEED` prints 10 proofs of the recursive machine: both kinds of small machines, a recursion step, the
+  dedicated counter, four late tables and their bridge, and the production chain of adapter (n22), shrink (n20), core
+  shrink (n19) and fixed n19 core. `verify` takes them and rejects 1,652 tampered copies.
+- `bench [NAME]`, `client [NAME]`, `cores [NAME]` and `rvm [NAME]` time the same work under the same names. A `$` in a name stands for
   its end.
 - `trap KIND` (Blood only) reads a value that the witness recorder tags. It has to exit with 101.
 
@@ -400,6 +407,67 @@ What to read from them:
 - WHIR's commitments are level too, and its openings take 10 to 30% less time. They need about half of Rust's memory from
   2^18 on, and three quarters for the dual one.
 
+### The recursive machine
+
+The same machine, builds and method as above. Proofs of this machine have no masks, so both languages always write the same
+bytes and search the same nonces. Grinding is part of every proof.
+
+- The production chain: the adapter (n22, two trees) proves a test program, the shrink machine (n20, two trees) verifies
+  that proof, and the core shrink machine (n19, one tree) verifies the next one. Both recursion steps start from the proofs
+  in `core/rvm/fixtures`. Their `witness` is the compiled and filled circuit.
+- The fixed n19 core is the one-tree machine of 2^13 rows that L1 checks. `witness` lowers the n20 proof to its table,
+  `prefix` is the lookup argument and the zerocheck, and `prove` is everything: the BEEP commitment, the prefix and the
+  recursive BEEP opening. `verify` is the native check of the public part, 5,008 of the bytes, as L1 does it. It does not
+  check the private tape.
+- The two rows of test size show the fixed costs of small proofs. Their schedules are not secure.
+
+| Recursive machine, ms | 1 thread: Blood | Rust | Rust / Blood | 12 threads: Blood | Rust | Rust / Blood |
+|---|---|---|---|---|---|---|
+| two tables, 2^14 (test size): prove | 764 | 831 | 1.09 | 93.9 | 116 | 1.23 |
+| adapter, n22, two trees: witness | 4.72 | 0.39 | 0.08 | 1.14 | 0.40 | 0.35 |
+| adapter, n22, two trees: prove | 13,550 | 15,636 | 1.15 | 1,667 | 2,234 | 1.34 |
+| shrink, n20, two trees: witness | 8.52 | 13.3 | 1.56 | 5.75 | 8.45 | 1.47 |
+| shrink, n20, two trees: prove | 45,646 | 50,919 | 1.12 | 5,845 | 7,335 | 1.25 |
+| core shrink, n19, one tree: witness | 4.43 | 6.99 | 1.58 | 2.88 | 5.06 | 1.76 |
+| core shrink, n19, one tree: prove | 17,613 | 19,319 | 1.10 | 2,091 | 2,720 | 1.30 |
+| fixed n19 core with BEEP: witness | 5.87 | 6.84 | 1.17 | 5.88 | 7.79 | 1.32 |
+| fixed n19 core with BEEP: prefix | 423 | 1,031 | 2.44 | 54.7 | 129 | 2.35 |
+| fixed n19 core with BEEP: prove | 84,468 | 85,831 | 1.02 | 10,198 | 10,866 | 1.07 |
+| four late tables, 2^14 (test size): prove | 1,107 | 1,196 | 1.08 | 132 | 174 | 1.32 |
+
+| Verifier | Blood, ms | Rust, ms | Rust / Blood | Proof, bytes |
+|---|---|---|---|---|
+| two tables, 2^14 (test size) | 0.189 | 0.208 | 1.10 | 16,808 |
+| adapter, n22, two trees | 1.75 | 1.97 | 1.13 | 202,536 |
+| shrink, n20, two trees | 1.18 | 1.32 | 1.13 | 124,424 |
+| core shrink, n19, one tree | 0.780 | 0.945 | 1.21 | 86,784 |
+| fixed n19 core with BEEP | 0.068 | 0.096 | 1.41 | 60,592 |
+| four late tables, 2^14 (test size) | 0.435 | 0.522 | 1.20 | 45,076 |
+
+| Peak memory, MB | 1 thread: Blood | Rust | 12 threads: Blood | Rust |
+|---|---|---|---|---|
+| two tables, 2^14 (test size) | 17 | 25 | 20 | 29 |
+| adapter, n22, two trees | 726 | 735 | 762 | 757 |
+| shrink, n20, two trees | 618 | 610 | 853 | 751 |
+| core shrink, n19, one tree | 164 | 179 | 241 | 254 |
+| fixed n19 core with BEEP | 532 | 514 | 731 | 873 |
+| four late tables, 2^14 (test size) | 26 | 33 | 30 | 34 |
+
+What to read from them:
+
+- Time follows the codewords, which Poseidon2 hashes: two of 2^26 elements for n22, two of 2^28 for n20 and one of
+  2^27 for n19. Both languages are close there, so on one thread Blood takes only 9 to 13% less time. On twelve
+  threads it takes 20 to 25% less.
+- The `prefix` of the fixed core takes less than half of Rust's time. The evaluation there skips blocks whose
+  selectors are zero and reads the powers of `alpha` from a table, where Rust computes them again for each row. Rust
+  could do the same. It is half a percent of the whole proof.
+- The whole fixed core is level, as it is almost only BEEP: 2% less time on one thread and 6% on twelve. On twelve
+  threads this row varies most. Six runs took 10.2 to 11.8 s with Blood and 10.9 to 13.3 s with Rust.
+- Blood is behind in two places. The adapter's `witness` takes up to 5 ms, since Blood fills a table of 32 MB by rows
+  and transposes it. Rust writes the few rows in use straight into columns and gets the zeros from the system. And the
+  n20 proof needs 14% more memory on twelve threads.
+- All verifiers are serial. Blood's take 9 to 29% less time.
+
 ## What is not ported
 
 - The test of membership with a table of 2^28 words, which Rust ignores by default too, and the example of `beep`, whose
@@ -420,6 +488,11 @@ What to read from them:
 - The recorder in the direct verifier of `gkr_keccak`. Rust records only memberships and indexed proofs for its
   recursion, and so does Blood.
 - The checks of their own proofs that the Rust provers do in debug builds. The tests verify every proof anyway.
+- In `rvm`: the log of builder events for the Lean export and the three ignored tools that write fixtures or print sizes.
+  The separate field arithmetic of the prover, whose shortcuts for base factors are part of `Native`. The generic scalar of
+  the fixed machine, which only the symbolic GPU prover needs. The thread that unmaps a large registration in the background.
+- The Rust crate checks the public part of a fixed core in `core/l1-verifier`, which is not ported. `interop.rvm.core_holds`
+  has that native check in Blood, with every private message replayed.
 - The re-exports of the Rust SDK, which Blood does not have. `sdk` fixes the type arguments of each suite, and circuits
   keep their names in `gkr_keccak`.
 
@@ -480,6 +553,27 @@ Language:
   `Vec.binary_search` raises `std.NotFound`. `assert` takes no message.
 - `@derive(Show)` fails on structs with slices, and `@derive(Clone)` is refused, as types that are not linear have it.
 - `f(mut xs[..], g(xs))` is refused (`live_view`). Bind the second argument first.
+- A trait with type parameters and default methods can carry a whole relation: `rvm.Arith<V, L>` runs the same constraints
+  on field elements and on cells of a circuit. A list type `L` of a trait needs `std.Storable` to be passed as `mut`.
+- A parent namespace reaches a child as `recursion.shrink`. The child has to write `rvm.X` for the parent. It may read a
+  private field of a struct of its parent but not write it (`sealed_field_write`), so give the struct a method for that.
+- All files of a namespace, tests too, share one set of names (`duplicate_definition`). `test` and `region` are keywords, and
+  a local variable hides a function of its name.
+- A provider whose methods have effects has to be a service, such as `rvm.late.Prover`, since trait methods have no `needs`.
+  If it is not shareable, a closure that calls it can only go to an `@inline` function.
+- A closure cannot fail with a named failure. Let it return `Result<T, E>`.
+- A generic struct with a slice beside `mut a: A` fails in lowering with `LenderKilled` when `A` owns memory. Copy the slice
+  into an array.
+- A returned struct cannot hold `[]` literals as slices (`view_escapes`). Build it where it is used. A function that returns
+  `A: Copy` in a struct with slices has to name it in `from { air, .. }`.
+- `?` does not turn a failure into `.None`: write `(try f()).ok()?`. An untyped `[]` passed as a slice needs a type,
+  `let none: [u8] = []`, and `b""[..]` has none either.
+- A `for` element is a borrow, and `[part]` moves a parameter: both need `.clone()` to be kept. Only types with
+  `@derive(Copy)` copy, and an enum can derive it only if all its payloads do.
+- A pattern names every payload, `.Outer(_, _, _)`. A tuple field of a call result cannot move: take the tuple apart first.
+- `std.bytes.store_u64_be` wants a `buf<u8>`. For a `Vec<u8>` use `push_u64_be`. Reading is `std.bytes.load_u64_be(b, at)`.
+- State in a `std.sync.Mutex` cannot hold slices, and nothing borrowed leaves `with`. A test device moves its rows out,
+  works without the lock, and moves them back (`rvm/accelerator_tests.blood`).
 
 Performance:
 
@@ -506,6 +600,8 @@ Tools:
 - `blood lint` warns about catch-all arms that drop a failure. Name the failures.
 - `blood test` runs what it can reach and skips the rest, so a green run does not mean that `blood check` passes.
 - `blood map --sig 'std.Vec.*'` lists signatures of the standard library.
+- A path that only a device takes needs a test device, even when no device exists. The one of `rvm` found a condition that
+  the port had lost, which spoilt device proofs of four tables with few rows.
 - A mistake that prover and verifier share passes every roundtrip. The transcript of the SHAKE chain took its
   challenges from the wrong bytes, and only a vector from upstream showed it.
 - `blood-lint.json` allows `large_copy_struct`. Vector bundles such as `WidePair` have to be `Copy` to stay in registers.

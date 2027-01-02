@@ -1,0 +1,136 @@
+/// A device on the CPU. It keeps its own rows and uses the same arithmetic, so proofs must not change.
+namespace rvm
+
+/// What a zerocheck needs besides its rows.
+@derive(Copy)
+enum Kernel {
+    Generic(Layout, Relation<field.Ef>)
+    Fixed(fixed.Coins)
+    Late(late.Relation<field.Ef>)
+}
+
+/// Columns of one row.
+fn Kernel.width(k: Kernel) -> u64 {
+    match k { .Generic(_, _) => WIDTH, .Fixed(_) => fixed.WIDTH, .Late(_) => late.ROW }
+}
+
+/// All sums of a round, without the use of a claim.
+fn Kernel.samples(k: Kernel, rows: [field.Ef], eq: [field.Ef]) -> [field.Ef; 9] needs { std.tasks.Tasks } {
+    match k {
+        .Generic(air, relation) => {
+            let z = Zerocheck { main: [], aux: [], air, relation, batch: .None }
+            z.samples(DEGREE + 1, eq, [], rows)
+        }
+        .Fixed(c) => fixed.samples(rows, eq, c, DEGREE + 1)
+        .Late(relation) => {
+            let z = late.Rows { air: late.Product {}, relation, tables: [[], [], [], []] }
+            z.samples(DEGREE + 1, eq, [], rows)
+        }
+    }
+}
+
+fn Kernel.fold(k: Kernel, mut out: [field.Ef], rows: [field.Ef], coin: field.Ef) needs { std.tasks.Tasks } {
+    match k {
+        .Generic(air, relation) => {
+            let z = Zerocheck { main: [], aux: [], air, relation, batch: .None }
+            z.fold(mut out, coin, [], rows)
+        }
+        .Fixed(_) => fixed.fold_rows(mut out, rows, coin)
+        .Late(_) => late.fold_cache(mut out, rows, coin)
+    }
+}
+
+struct Session { kernel: Option<Kernel>, rows: Vec<field.Ef> }
+
+/// The sessions so far, those still open, and what they did.
+struct Device { sessions: Vec<Session>, live: u64, rounds: u64, tails: u64 }
+
+fn Device.new() -> Device { Device { sessions: [], live: 0, rounds: 0, tails: 0 } }
+
+/// Takes the rows out of a session, to work on them outside of the lock.
+fn taken(d: view std.sync.Mutex<Device>, session: u64) -> (Kernel, Vec<field.Ef>) fails { RvmError } {
+    let (kernel, rows) = d.with({ d => (d.sessions[session].kernel, std.mem.replace(mut d.sessions[session].rows, [])) })
+    let .Some(kernel) = kernel else { fail .Statement }
+    (kernel, rows)
+}
+
+fn returned(d: view std.sync.Mutex<Device>, session: u64, move rows: Vec<field.Ef>) {
+    d.with({ d => d.sessions[session].rows = move rows })
+}
+
+layer Accelerator.Test(d: view std.sync.Mutex<Device>): Accelerator needs { std.tasks.Tasks } {
+    fn lookup(job: Lookup, handles: [u64]) -> Option<u64> fails { RvmError } { .None }
+    fn commit(table: u64, log_domain: u32) -> u64 fails { RvmError } { fail .Statement }
+    fn start(job: Job, handles: [Option<u64>]) -> Option<u64> fails { RvmError } {
+        let (kernel, rows): (Kernel, Vec<field.Ef>) = match job {
+            .Outer(_, _, _) => { return .None }
+            .Generic(m, relation, main, aux) => {
+                let z = Zerocheck { main, aux, air: m.layout(), relation, batch: .None }
+                let rows = Vec.filled(WIDTH * (main.len() / COLS), field.Ef.ZERO)
+                for i in 0..rows.len() / WIDTH { z.row(mut rows[WIDTH * i..WIDTH * (i + 1)], i, [field.Ef.ONE]) }
+                (.Generic(m.layout(), relation), rows)
+            }
+            .Fixed(table, words, bus, alpha, weights) => (.Fixed(fixed.Coins.new(words, bus, alpha, weights)), fixed.extended_rows(table))
+            .Late(_, relation, tables) => {
+                let rows = Vec.filled(late.ROW * (tables[0].len() / COLS), field.Ef.ZERO)
+                late.gather(mut rows, tables, 0, [field.Ef.ONE])
+                (.Late(relation), rows)
+            }
+        }
+        .Some(d.with({ d =>
+            d.live += 1
+            d.sessions.push(Session { kernel: .Some(kernel), rows })
+            d.sessions.len() - 1
+        }))
+    }
+    fn samples(session: u64, eq: [field.Ef], skip: u16) -> [field.Ef; 9] fails { RvmError } {
+        let (kernel, rows) = taken(d, session)?
+        // Compute all sums, so that the host has to reconstruct those it skipped.
+        let sums = kernel.samples(rows, eq)
+        for i in 0..9u64 { if (skip.to_u64() >> i) & 1 == 1 { sums[i] = field.Ef.ZERO } }
+        returned(d, session, move rows)
+        d.with({ d => d.rounds += 1 })
+        sums
+    }
+    fn fold(session: u64, coin: field.Ef, mut tail: [field.Ef]) fails { RvmError } {
+        let (kernel, rows) = taken(d, session)?
+        let next = Vec.filled(rows.len() / 2, field.Ef.ZERO)
+        kernel.fold(mut next, rows, coin)
+        // Only the fold to the last rows gives them back.
+        if tail.len() != if next.len() == TAIL * kernel.width() { next.len() } else { 0 } { fail .Statement }
+        if tail.len() != 0 {
+            tail.copy_from(next)
+            d.with({ d => d.tails += 1 })
+        }
+        returned(d, session, move next)
+    }
+    fn close(session: u64) {
+        d.with({ d =>
+            d.live -= 1
+            d.sessions[session].kernel = .None
+        })
+    }
+}
+
+@timeout(ms: 300_000)
+test "a device gives the same proof of two tables" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu } {
+        let (f, public) = (finished(10)?, sample_statement())
+        let (key, trace) = (insecure_key(f), f.trace())
+        let expected = provide { Accelerator.Cpu } { prove(key, public, trace)? }
+        let m = std.sync.Mutex.new(Device.new())
+        let made = provide { Accelerator.Test(m) } { try prove(key, public, trace) }
+        let d = std.sync.Mutex.into_inner(move m)
+        assert made? == expected
+        // Ten rounds, of which the last eight are on the host.
+        assert d.sessions.len() == 1 && d.live == 0 && d.rounds == 2 && d.tails == 1
+        // A failure closes the session too.
+        let broken = f.trace()
+        broken.main[3] = broken.main[3].add(field.Fp.ONE)
+        let m = std.sync.Mutex.new(Device.new())
+        let made = provide { Accelerator.Test(m) } { try prove(key, public, broken) }
+        let d = std.sync.Mutex.into_inner(move m)
+        assert made is .Err(_)
+        assert d.live == 0
+    }
+}

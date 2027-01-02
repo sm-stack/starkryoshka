@@ -1,0 +1,85 @@
+/// Shared Poseidon2 and extension-field operations for the machine and outer relations.
+namespace rvm
+
+/// Extension basis element `u`.
+pub const U: field.Ef = field.Ef.new(field.Fp.ZERO, field.Fp.ONE, field.Fp.ZERO)
+/// Its square.
+pub const U2: field.Ef = field.Ef.new(field.Fp.ZERO, field.Fp.ZERO, field.Fp.ONE)
+
+/// Recompose three values in the `u` basis.
+@inline(always)
+pub fn triple(v: [field.Ef]) -> field.Ef {
+    let (a, b, c) = (v[0], v[1], v[2])
+    // u^3 = u + 1.
+    field.Ef.new(
+        a.c[0].add(b.c[2]).add(c.c[1]),
+        a.c[1].add(b.c[0]).add(b.c[2]).add(c.c[1]).add(c.c[2]),
+        a.c[2].add(b.c[1]).add(c.c[0]).add(c.c[2]),
+    )
+}
+
+/// External Poseidon2 layer.
+pub fn external<V: field.Element + std.Copy + std.Storable>(mut s: [V; 16]) {
+    for i in 0..4u64 {
+        let at = 4 * i
+        let (a, b, c, d) = (s[at].clone(), s[at + 1].clone(), s[at + 2].clone(), s[at + 3].clone())
+        let (ab, cd) = (a.add(b), c.add(d))
+        let sum = ab.add(cd)
+        let (left, right) = (sum.add(b), sum.add(d))
+        s[at] = left.add(ab)
+        s[at + 1] = left.add(c).add(c)
+        s[at + 2] = right.add(cd)
+        s[at + 3] = right.add(a).add(a)
+    }
+    for j in 0..4u64 {
+        let sum = s[j].add(s[4 + j]).add(s[8 + j]).add(s[12 + j])
+        for i in 0..4u64 { s[4 * i + j] = s[4 * i + j].add(sum) }
+    }
+}
+
+/// Internal Poseidon2 layer.
+pub fn internal<V: field.Element + std.Copy + std.Storable>(mut s: [V; 16]) {
+    let sum = s[0].clone()
+    for i in 1..16u64 { sum = sum.add(s[i]) }
+    for i in 0..16u64 { s[i] = sum.add(s[i].scale(diagonal(i))) }
+}
+
+/// Entry `i` of the internal matrix less one.
+pub fn diagonal(i: u64) -> field.Fp { field.Fp.from_u64(field.poseidon2_keys.DIAG_16[i]) }
+
+/// Seventh power.
+@inline(always)
+pub fn sbox<V: field.Element + std.Copy>(x: V) -> V {
+    let x2 = x.mul(x)
+    let x3 = x2.mul(x)
+    x3.mul(x3).mul(x)
+}
+
+/// Key of full round `r` in `0..8` and lane `l`.
+@inline(always)
+pub fn full_key(r: u64, l: u64) -> field.Fp {
+    field.Fp.from_u64(field.poseidon2_keys.KEYS_16[if r < 4 { 16 * r + l } else { 86 + 16 * (r - 4) + l }])
+}
+
+/// Key of partial round `j`.
+@inline(always)
+pub fn partial_key(j: u64) -> field.Fp { field.Fp.from_u64(field.poseidon2_keys.KEYS_16[64 + j]) }
+
+/// One full round on post-linear states.
+pub fn full<V: field.Element + std.Copy + std.Storable>(state: [V; 16], r: u64) -> [V; 16] {
+    let s = state.clone()
+    for l in 0..16u64 { s[l] = sbox(s[l].add(field.Element.embed<V>(full_key(r, l)))) }
+    external(mut s)
+    s
+}
+
+/// Inverse powers of the primitive sixteenth root, which one coset fold uses.
+const TWIDDLES: [field.Fp; 16] = twiddles()
+
+fn twiddles() -> [field.Fp; 16] {
+    let out: [field.Fp; 16] = [field.Fp.ONE; 16]
+    // The inverse root of order 16.
+    let root = field.Fp.PRIMITIVE_ROOT.pow(field.MODULUS - 1 - ((field.MODULUS - 1) >> FOLD_LOG))
+    for i in 1..16u64 { out[i] = out[i - 1].mul(root) }
+    out
+}

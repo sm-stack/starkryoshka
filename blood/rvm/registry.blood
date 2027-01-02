@@ -1,0 +1,163 @@
+/// Reference model of the L1 program-chain registry, interface I-5 of `docs/architecture.md`.
+///
+/// Every shrink layer replaces the program key of its statement by [[step]]: the digest of the inner program and the inner
+/// key, the same as [[rvm.recursion.outer_statement]]. The statement that the L1 verifier proves therefore carries, for an
+/// inner verification key `vk` and the programs `P_1, ..., P_d` of the layers below the core, innermost first,
+///
+/// ```text
+/// V = step(P_d, ... step(P_2, step(P_1, vk)))
+/// ```
+///
+/// A key's identity is its [[rvm.canonical]] form: the encoding of its four words. `step` reads only the words, so keys with
+/// the same words have the same `V`, and the registry stores and returns the canonical form.
+///
+/// Each zkVM has an append-only list of chains (for example a direct shrink, depth 2, and later an I-7 bridge, depth 3). A
+/// chain never changes once added, and a registered key never changes either.
+///
+/// Entries are keyed by `(zkvm, V)`, so zkVMs that share a chain cannot lock each other out. Within one zkVM no chain may be
+/// a proper suffix of another: if `[P_2, ..., P_d]` and `[P_1, ..., P_d]` were both chains, the key `step(P_1, vk)` behind
+/// the first would have the same `V` as `vk` behind the second.
+namespace rvm.registry
+
+/// Registered depth-32 Rate16 route under VM ID 3, chain index four.
+pub const GKR_KECCAK: str = "gkr-keccak"
+
+/// Longest chain the registry admits.
+pub const MAX_DEPTH: u64 = 8
+
+/// The program key after one layer whose inner program is `program`: the eight-cell Poseidon2 leaf digest of the program's
+/// four lanes and the key's four words, encoded. It is `merkle.quaternary.leaf(0, ..)` of those cells as extension elements:
+/// two blocks of twelve lanes, each cell followed by two zeros, from the capacity [[merkle.quaternary.LEAF]], and the first
+/// four lanes of the second block added to the output.
+pub fn step(program: transcript.poseidon2.Digest, vkey: [u8; 32]) -> [u8; 32] {
+    let (words, s, last) = (rvm.words_of(vkey), [field.Fp.ZERO; 16], transcript.poseidon2.Digest.ZERO)
+    for i in 0..4u64 { s[12 + i] = merkle.quaternary.LEAF.lanes[i] }
+    for cells in [program, words] {
+        for j in 0..4u64 {
+            s[3 * j] = cells.lanes[j]
+            s[3 * j + 1] = field.Fp.ZERO
+            s[3 * j + 2] = field.Fp.ZERO
+        }
+        for i in 0..4u64 { last.lanes[i] = s[i] }
+        transcript.poseidon2.Poseidon2.permute(mut s)
+    }
+    for i in 0..4u64 { last.lanes[i] = last.lanes[i].add(s[i]) }
+    last.encode()
+}
+
+/// The program key that the L1 verifier proves for `vkey` behind `programs`, innermost first.
+pub fn chain_vkey(programs: [transcript.poseidon2.Digest], vkey: [u8; 32]) -> [u8; 32] {
+    let v = vkey
+    for p in programs { v = step(p, v) }
+    v
+}
+
+/// Why a chain or a key was refused.
+@derive(Copy, Eq, Show)
+pub enum RegistryError {
+    /// A chain with no programs or more than [[MAX_DEPTH]].
+    ChainLength
+    /// The zkVM already has this chain.
+    DuplicateChain
+    /// The chain is a proper suffix of one of the zkVM's chains, or one of them is a proper suffix of it.
+    SuffixChain
+    /// The zkVM has no chain of this index.
+    UnknownChain
+    /// This chain key of this zkVM is already registered for another chain or key (a Poseidon2 collision).
+    AlreadyRegistered
+}
+
+/// What a chain key stands for.
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    /// The zkVM.
+    pub zkvm: u8
+    /// The index of the chain in the zkVM's list.
+    pub chain: u32
+    /// The canonical verification key.
+    pub vkey: [u8; 32]
+}
+
+struct Chain { zkvm: u8, programs: Vec<transcript.poseidon2.Digest> }
+
+@derive(Copy)
+struct Registered { key: [u8; 32], entry: Entry }
+
+/// An append-only list of chains per zkVM, and every registered chain key with its entry.
+pub struct Registry { priv chains: Vec<Chain>, priv keys: Vec<Registered> }
+
+/// Whether `a` is a proper suffix of `b`.
+fn proper_suffix(a: [transcript.poseidon2.Digest], b: [transcript.poseidon2.Digest]) -> bool {
+    a.len() < b.len() && a == b[b.len() - a.len()..]
+}
+
+/// An empty registry.
+pub fn Registry.new() -> Registry { Registry { chains: [], keys: [] } }
+
+/// Append a chain for `zkvm` (governance only on L1) and return its index.
+///
+/// Refuses an empty or too long chain, one the zkVM already has, and one that is a proper suffix of another of its chains or
+/// has one as a proper suffix.
+pub fn Registry.add_chain(
+    mut r: Registry, zkvm: statement.ZkVmId, programs: [transcript.poseidon2.Digest],
+) -> u32 fails { RegistryError } {
+    if programs.len() == 0 || programs.len() > MAX_DEPTH { fail .ChainLength }
+    let (id, index, suffix) = (zkvm.to_u8(), 0u32, false)
+    for c in r.chains {
+        if c.zkvm != id { continue }
+        if c.programs[..] == programs { fail .DuplicateChain }
+        suffix = suffix || proper_suffix(c.programs, programs) || proper_suffix(programs, c.programs)
+        index += 1
+    }
+    if suffix { fail .SuffixChain }
+    r.chains.push(Chain { zkvm: id, programs: programs.to_vec() })
+    index
+}
+
+/// The programs of a chain.
+pub fn Registry.chain(r: Registry, zkvm: statement.ZkVmId, index: u32) -> Option<Vec<transcript.poseidon2.Digest>> {
+    let (id, at) = (zkvm.to_u8(), 0u32)
+    for c in r.chains {
+        if c.zkvm != id { continue }
+        if at == index { return .Some(c.programs.clone()) }
+        at += 1
+    }
+    .None
+}
+
+fn Registry.entry(r: Registry, zkvm: u8, key: [u8; 32]) -> Option<Entry> {
+    for k in r.keys { if k.entry.zkvm == zkvm && k.key == key { return .Some(k.entry) } }
+    .None
+}
+
+/// Register `vkey` behind chain `index` of `zkvm` and return its chain key `V`. Anyone may register. The stored key is
+/// canonical, so registering an alias first changes nothing, and registering the same entry again returns the same `V`.
+///
+/// Refuses an unknown chain, and a chain key of this zkVM that is already registered for another chain or key.
+pub fn Registry.register(
+    mut r: Registry, zkvm: statement.ZkVmId, index: u32, vkey: [u8; 32],
+) -> [u8; 32] fails { RegistryError } {
+    let .Some(programs) = r.chain(zkvm, index) else { fail .UnknownChain }
+    let entry = Entry { zkvm: zkvm.to_u8(), chain: index, vkey: rvm.canonical(vkey) }
+    let key = chain_vkey(programs, entry.vkey)
+    if r.entry(entry.zkvm, key) is .Some(stored) {
+        if stored != entry { fail .AlreadyRegistered }
+        return key
+    }
+    r.keys.push(Registered { key, entry })
+    key
+}
+
+/// The entry behind a statement that the L1 verifier accepted, if its program key is registered for its zkVM. The key is read
+/// by its words, as the L1 verifier reads it.
+pub fn Registry.lookup(r: Registry, public: statement.PublicInputs) -> Option<Entry> {
+    r.entry(public.zkvm_id.to_u8(), rvm.canonical(public.program_vkey))
+}
+
+/// The chain key registered for `vkey` behind chain `index` of `zkvm`: what a consumer that pins all three gives the L1
+/// verifier.
+pub fn Registry.key_of(r: Registry, zkvm: statement.ZkVmId, index: u32, vkey: [u8; 32]) -> Option<[u8; 32]> {
+    let entry = Entry { zkvm: zkvm.to_u8(), chain: index, vkey: rvm.canonical(vkey) }
+    for k in r.keys { if k.entry == entry { return .Some(k.key) } }
+    .None
+}

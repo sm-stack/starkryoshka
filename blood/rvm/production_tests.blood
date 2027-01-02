@@ -1,0 +1,48 @@
+/// The chain `n22 -> n20 -> n19` with the checked-in proofs of the Rust crate.
+namespace rvm
+
+/// A proof with its statement.
+struct Wrapped { key: Key<Layout>, public: statement.PublicInputs, bytes: Vec<u8> }
+
+/// The machine that verifies `inner`, its statement and its trace.
+fn wrap(
+    policy: Policy, inner: Wrapped,
+) -> (Key<Layout>, statement.PublicInputs, Trace<Layout>) needs { std.tasks.Tasks } fails { RvmError } {
+    let reader = recursion.ProofReader.new(inner.bytes)
+    let (public, circuit) = recursion.shrink(inner.key, inner.public, mut reader)?
+    let f = recursion.complete(policy, circuit)?
+    (Key { policy, layout: f.layout, program: f.program_digest() }, public, f.trace())
+}
+
+@timeout(ms: 900_000)
+test "production chain verifies" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let inner = Wrapped { key: adapter_key()?, public: sample_statement(), bytes: fixture("adapter_n22.bin")? }
+        for (policy, name) in [(Policy.SHRINK_N20, "shrink_n20.bin"), (Policy.CORE_SHRINK_N19, "core_n19.bin")] {
+            verify(inner.key, inner.public, inner.bytes)?
+            let (key, public, trace) = wrap(policy, inner)?
+            assert failing_rows(trace, public)?.is_empty()
+            inner = Wrapped { key, public, bytes: fixture(name)? }
+        }
+        assert inner.key == CORE_SHRINK
+        verify(inner.key, inner.public, inner.bytes)?
+    }
+}
+
+// Every proof is deterministic, so Blood has to produce the bytes of the Rust prover.
+@timeout(ms: 1_800_000)
+test "production chain reproduces the proofs of the Rust crate" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, Accelerator.Cpu } {
+        let f = finished(Policy.BRIDGE_N22.row_log())?
+        let (key, public) = (adapter_key()?, sample_statement())
+        let first = prove(key, public, f.trace())?
+        assert first == fixture("adapter_n22.bin")?
+        let inner = Wrapped { key, public, bytes: first }
+        for (policy, name) in [(Policy.SHRINK_N20, "shrink_n20.bin"), (Policy.CORE_SHRINK_N19, "core_n19.bin")] {
+            let (key, public, trace) = wrap(policy, inner)?
+            let bytes = prove(key, public, trace)?
+            assert bytes == fixture(name)?
+            inner = Wrapped { key, public, bytes }
+        }
+    }
+}

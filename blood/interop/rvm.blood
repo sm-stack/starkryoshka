@@ -1,0 +1,669 @@
+/// The recursive machine: vectors, and proofs for the other language. `rust/src/rvm.rs` has the same halves, and writes the
+/// same bytes.
+namespace interop.rvm
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in values { out.push_u64_be(x) }
+    out
+}
+
+priv fn sizes(l: rvm.Layout) -> Vec<u8> { words(l.sizes()) }
+
+priv fn cubic(values: [field.Ef]) -> Vec<u8> { interop.vectors.encode(values) }
+
+fn statement_bytes(public: statement.PublicInputs) -> Vec<u8> {
+    let out: Vec<u8> = [public.zkvm_id.to_u8()]
+    out.push_bytes(public.program_vkey)
+    out.push_bytes(public.public_values_hash)
+    out
+}
+
+priv fn late_bytes(key: rvm.late.Key) -> Vec<u8> {
+    let out = key.bytecode.encode()[..].to_vec()
+    out.push_bytes(key.iv)
+    out.push_bytes(key.fixed.root.encode())
+    out.push_bytes(key.fixed.first.to_be_bytes())
+    out
+}
+
+/// A generator of its own for one sample.
+priv fn split(mut rng: interop.vectors.Rng) -> interop.vectors.Rng { interop.vectors.Rng { state: rng.next() } }
+
+/// Deterministic results.
+pub fn vectors(mut out: str) needs { std.tasks.Tasks, std.sys.Fs } fails { rvm.RvmError } {
+    let rng = interop.vectors.Rng { state: 0x72_766d }
+    arithmetic(mut out, mut rng)?
+    layouts(mut out, mut rng)?
+    relations(mut out, mut rng)?
+    programs(mut out, mut rng)?
+    fixed_machine(mut out, mut rng)
+    registries(mut out, mut rng)
+    provide { whir.Accelerator.Cpu } { late_keys(mut out, mut rng)? }
+}
+
+priv fn arithmetic(mut out: str, mut rng: interop.vectors.Rng) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let state: [field.Ef; 16] = [field.Ef.ZERO; 16]
+    draw(mut rng, mut state)
+    let (outer, inner) = (state, state)
+    rvm.external(mut outer)
+    rvm.internal(mut inner)
+    let all = outer[..].to_vec()
+    all.append_copy(inner[..].to_vec())
+    for round in 0..8u64 { all.append_copy(rvm.full(state, round)[..].to_vec()) }
+    for x in state { all.push(rvm.sbox(x)) }
+    interop.vectors.hashed(mut out, "rvm.gadgets", cubic(all))
+    let keys: Vec<field.Fp> = []
+    for r in 0..8u64 { for l in 0..16u64 { keys.push(rvm.full_key(r, l)) } }
+    for j in 0..22u64 { keys.push(rvm.partial_key(j)) }
+    interop.vectors.hashed(mut out, "rvm.round_keys", interop.vectors.encode(keys))
+
+    interop.vectors.hashed(mut out, "rvm.eq_table", cubic(rvm.eq_table(rng.cubics(9))))
+    let values = rng.cubics(9)
+    if rvm.interpolate(mut values) is .None { fail .Relation }
+    interop.vectors.line(mut out, "rvm.interpolate", cubic(values))
+
+    let all: Vec<field.Ef> = []
+    for _ in 0..16u64 {
+        let (v, u) = (rng.cubics(8), [field.Ef.ZERO; 2])
+        draw(mut rng, mut u)
+        let (num, den) = rvm.gkr.combine(v)
+        all.push(num)
+        all.push(den)
+        all.push(rvm.gkr.descend(v, u, rng.ef()))
+    }
+    interop.vectors.hashed(mut out, "rvm.gkr.nodes", cubic(all))
+    let layers: Vec<u64> = []
+    for log in 0..24u64 { layers.push((try rvm.gkr.layers(log)).ok() ?? 99) }
+    interop.vectors.line(mut out, "rvm.gkr.layers", words(layers))
+}
+
+/// Fill a slice with random elements.
+priv fn draw(mut rng: interop.vectors.Rng, mut out: [field.Ef]) { for i in 0..out.len() { out[i] = rng.ef() } }
+
+priv fn layouts(mut out: str, mut rng: interop.vectors.Rng) fails { rvm.RvmError } {
+    let inner = split(mut rng)
+    let .Some(finished) = interop.machine.program(mut inner).1.finish(8) else { fail .Statement }
+    let base = finished.layout
+    interop.vectors.line(mut out, "rvm.layout", sizes(base))
+    let valid: Vec<u8> = []
+    for i in 0..13u64 {
+        let size = base.sizes()[i]
+        for other in [0u64, if size == 0 { std.u64.MAX } else { size - 1 }, size + 1, size + 4, 1 << 20, 1 << 63] {
+            let s = base.sizes()
+            s[i] = other
+            valid.push(if interop.machine.layout(s).is_valid() { 1 } else { 0 })
+        }
+    }
+    interop.vectors.line(mut out, "rvm.layout.valid", valid)
+    for (name, l) in [("sample", base), ("shrink", rvm.Layout.SHRINK_N20), ("core", rvm.CORE_SHRINK.layout)] {
+        interop.vectors.line(mut out, "rvm.layout.$name", words([
+            l.program_start(), l.ext_start(), l.digits_start(), l.equality_start(), l.dots_start(), l.sboxes_start(),
+            l.gates_start(), l.memory_start(), l.used_rows(), l.tape_in(), l.tape_out(), l.heap(),
+        ]))
+        let rows = Vec.with_capacity<field.Ef>(24 * l.rows())
+        for r in 0..l.rows() { for x in rvm.selectors_at_row(l, r) { rows.push(x) } }
+        interop.vectors.hashed(mut out, "rvm.selectors.$name", cubic(rows))
+        let (point, a) = (rng.cubics(l.row_log), rvm.Native {})
+        interop.vectors.hashed(mut out, "rvm.selectors.$name.point", cubic(rvm.selectors_at_point(mut a, l, point)[..]))
+    }
+    for (name, policy, layout) in [
+        ("shrink", rvm.Policy.SHRINK_N20, rvm.Layout.SHRINK_N20), ("aggregate", rvm.Policy.AGG_SHRINK_N20, rvm.Layout.SHRINK_N20),
+        ("core", rvm.Policy.CORE_SHRINK_N19, rvm.CORE_SHRINK.layout), ("mixed", rvm.Policy.CORE_SHRINK_N19, rvm.Layout.SHRINK_N20),
+        ("test", rvm.Policy.insecure_test_only(base.row_log), base),
+    ] {
+        let key = rvm.Key { policy, layout, program: rng.lanes() }
+        let description: Vec<u8> = match try key.description() {
+            .Ok(d) => d.encode()[..].to_vec()
+            .Err(_) => [0]
+        }
+        interop.vectors.line(mut out, "rvm.description.$name", description)
+    }
+}
+
+priv fn push_terms(mut out: Vec<field.Ef>, t: rvm.Terms<field.Ef>) {
+    for x in t.num { out.push(x) }
+    for x in t.den { out.push(x) }
+}
+
+/// Rows of random values, whose selectors are zero half of the time.
+priv fn relations(mut out: str, mut rng: interop.vectors.Rng) fails { rvm.RvmError } {
+    let (layout, counter, core) = (rvm.Layout.SHRINK_N20, rvm.example.Counter { row_log: 9 }, rvm.CORE_SHRINK)
+    let one_tree_counter = rvm.Key {
+        policy: rvm.Policy.insecure_one_tree_test_only(9), layout: counter, program: rvm.example.PROGRAM,
+    }
+    let (generic, dedicated, one_tree): (Vec<field.Ef>, Vec<field.Ef>, Vec<field.Ef>) = ([], [], [])
+    for _ in 0..32u64 {
+        let (v, s) = (rng.cubics(126), [field.Ef.ZERO; 24])
+        let row = rvm.Row { main: v[..64], next: v[64..84], sum: v[84..87], pairs: v[87..123], sum_next: v[123..] }
+        for i in 0..24u64 {
+            let x = rng.ef()
+            s[i] = if rng.next() % 2 == 0 { field.Ef.ZERO } else { x }
+        }
+        let (public, lifted) = ([field.Fp.ZERO; 9], [field.Ef.ZERO; 9])
+        for i in 0..9u64 {
+            public[i] = rng.fp()
+            lifted[i] = field.Ef.from_base(public[i])
+        }
+        let (program, bus) = (rng.lanes(), [field.Ef.ZERO; 2])
+        draw(mut rng, mut bus)
+        let alpha = rng.ef()
+        let .Some(r) = rvm.bind(layout, rvm.lift(program), lifted, bus, alpha) else { fail .Relation }
+        generic.push(r.public)
+        push_terms(mut generic, rvm.Machine.terms(.Generic(layout), row, s, r))
+        generic.push(rvm.Machine.evaluate(.Generic(layout), row, s, r))
+        let .Some(r) = rvm.bind(counter, rvm.lift(program), lifted, bus, alpha) else { fail .Relation }
+        dedicated.push(r.public)
+        push_terms(mut dedicated, counter.terms(row, s, r))
+        dedicated.push(counter.constraints(row, s, r, .None))
+
+        let (term, main) = ([field.Ef.ZERO; 5], [field.Ef.ZERO; 84])
+        draw(mut rng, mut term)
+        let (lambda, point) = (rng.ef(), rng.cubics(13))
+        for i in 0..84u64 { main[i] = v[i] }
+        one_tree.push(rvm.native.air(core, public, bus, alpha, term, lambda, point, main)?)
+        one_tree.push(rvm.native.air(one_tree_counter, public, bus, alpha, term, lambda, point[..9], main)?)
+        one_tree.push(rvm.native.public_sum(core, public, bus)?)
+        one_tree.push(rvm.native.leaf_weight(alpha))
+        one_tree.push(rvm.functional(point, alpha, rng.cubics(19)))
+        one_tree.push(rvm.native.value(main, alpha))
+        for x in rvm.native.statement(core, public)? { one_tree.push(x) }
+    }
+    interop.vectors.hashed(mut out, "rvm.air.generic", cubic(generic))
+    interop.vectors.hashed(mut out, "rvm.air.counter", cubic(dedicated))
+    interop.vectors.hashed(mut out, "rvm.air.one_tree", cubic(one_tree))
+}
+
+/// Both tables of a trace and the rows that violate its relation.
+priv fn trace_lines<M: rvm.Air + std.Copy + std.Shareable>(
+    mut out: str, name: str, t: rvm.Trace<M>, public: statement.PublicInputs, mut rng: interop.vectors.Rng,
+) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    interop.vectors.hashed(mut out, "rvm.trace.$name.main", interop.vectors.encode(t.main))
+    let (own, lifted, bus) = (rvm.public_words(public), [field.Ef.ZERO; 9], [field.Ef.ZERO; 2])
+    for i in 0..9u64 { lifted[i] = field.Ef.from_base(own[i]) }
+    draw(mut rng, mut bus)
+    let .Some(relation) = rvm.bind(t.layout, rvm.lift(t.program), lifted, bus, rng.ef()) else { fail .Relation }
+    let aux = rvm.auxiliary(t, relation)?
+    interop.vectors.hashed(mut out, "rvm.trace.$name.aux", interop.vectors.encode(aux))
+    interop.vectors.line(mut out, "rvm.trace.$name.violations", words([rvm.violations(t, aux, relation).len()]))
+}
+
+priv fn key_line(mut out: str, name: str, key: Result<rvm.Key<rvm.Layout>, rvm.RvmError>) {
+    let bytes: Vec<u8> = match key {
+        .Ok(k) => {
+            let all = sizes(k.layout)
+            all.push_bytes(k.program.encode())
+            all
+        }
+        .Err(_) => [0]
+    }
+    interop.vectors.line(mut out, "rvm.key.$name", bytes)
+}
+
+/// Compiled programs, their traces, and the keys of the machines above them.
+priv fn programs(mut out: str, mut rng: interop.vectors.Rng) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let inner = split(mut rng)
+    let small = interop.machine.sample(mut inner, 8, { log => rvm.Policy.insecure_test_only(log) })?
+    key_line(mut out, "sample", .Ok(small.key))
+    trace_lines(mut out, "sample", small.trace, small.public, mut rng)?
+    let counter = rvm.example.Counter { row_log: 8 }
+    trace_lines(mut out, "counter", rvm.example.trace(counter, 1 << 40), rvm.example.statement_of(1 << 40, 256), mut rng)?
+    let wrong = small.public.clone()
+    wrong.public_values_hash[0] = wrong.public_values_hash[0] ^ 1
+    trace_lines(mut out, "wrong", small.trace, wrong, mut rng)?
+
+    let small_test = rvm.Policy.insecure_test_only(12)
+    key_line(mut out, "recursive", try rvm.recursion.shrink_key(small_test, small.key))
+    key_line(mut out, "too_small", try rvm.recursion.shrink_key(rvm.Policy.insecure_test_only(8), small.key))
+    let dedicated = rvm.Key { policy: rvm.Policy.insecure_test_only(8), layout: counter, program: rvm.example.PROGRAM }
+    key_line(mut out, "dedicated", try rvm.recursion.shrink_key(small_test, dedicated))
+    for (name, adapter, policy) in [
+        ("shrink", rvm.Policy.BRIDGE_N22, rvm.Policy.SHRINK_N20), ("aggregate", rvm.Policy.AGG_BRIDGE_N22, rvm.Policy.AGG_SHRINK_N20),
+    ] {
+        let inner = split(mut rng)
+        let (_, circuit) = interop.machine.program(mut inner)
+        let f = rvm.recursion.complete(adapter, move circuit)?
+        let inner = rvm.Key { policy: adapter, layout: f.layout, program: f.program_digest() }
+        key_line(mut out, "$name.inner", .Ok(inner))
+        let key = rvm.recursion.shrink_key(policy, inner)?
+        key_line(mut out, name, .Ok(key))
+        if name == "shrink" { key_line(mut out, "core", try rvm.recursion.shrink_key(rvm.Policy.CORE_SHRINK_N19, key)) }
+    }
+}
+
+priv fn fixed_machine(mut out: str, mut rng: interop.vectors.Rng) {
+    interop.vectors.line(mut out, "rvm.fixed.image", rvm.fixed.IMAGE.encode())
+    let rows = Vec.with_capacity<field.Ef>(rvm.fixed.COUNT << rvm.fixed.LOG)
+    for i in 0..1u64 << rvm.fixed.LOG { for x in rvm.fixed.at_row(i) { rows.push(x) } }
+    interop.vectors.hashed(mut out, "rvm.fixed.selectors", cubic(rows))
+    let all: Vec<field.Ef> = []
+    for _ in 0..16u64 {
+        let public = [field.Fp.ZERO; 9]
+        for i in 0..9u64 { public[i] = rng.fp() }
+        for x in rvm.fixed.message(public) { all.push(x) }
+        all.push(rvm.fixed.terminal(public, rng.cubics(rvm.fixed.MACHINE)))
+    }
+    interop.vectors.hashed(mut out, "rvm.fixed.terminal", cubic(all))
+}
+
+priv fn refusal(e: rvm.registry.RegistryError) -> u8 {
+    match e {
+        .ChainLength => 1
+        .DuplicateChain => 2
+        .SuffixChain => 3
+        .UnknownChain => 4
+        .AlreadyRegistered => 5
+    }
+}
+
+/// Random operations on few programs and keys, so that every refusal occurs.
+priv fn registries(mut out: str, mut rng: interop.vectors.Rng) {
+    let (programs, vkeys) = ([transcript.poseidon2.Digest.ZERO; 3], [transcript.Digest.ZERO; 3])
+    for i in 0..3u64 { programs[i] = rng.lanes() }
+    for i in 0..3u64 { vkeys[i] = rng.digest() }
+    let all = rvm.registry.step(programs[0], vkeys[0].bytes)[..].to_vec()
+    all.push_bytes(rvm.registry.chain_vkey(programs, vkeys[1].bytes))
+    all.push_bytes(rvm.registry.chain_vkey(programs[..0], vkeys[1].bytes))
+    let r = rvm.registry.Registry.new()
+    for _ in 0..200u64 {
+        let zkvm: statement.ZkVmId = if rng.next() % 2 == 0 { .Zisk } else { .LeanVm }
+        let index = (rng.next() % 6).to_u32()
+        let vkey = vkeys[rng.next() % 3].bytes
+        if rng.next() % 2 == 0 {
+            let (n, chain): (u64, Vec<transcript.poseidon2.Digest>) = (rng.next() % 10, [])
+            for _ in 0..(if n < 6 { n % 4 } else { n }) { chain.push(programs[rng.next() % 3]) }
+            match try r.add_chain(zkvm, chain) {
+                .Ok(at) => {
+                    all.push(0)
+                    all.push(at.to_u8())
+                }
+                .Err(e) => all.push(refusal(e))
+            }
+        } else {
+            match try r.register(zkvm, index, vkey) {
+                .Ok(key) => {
+                    all.push_bytes(key)
+                    let public = statement.PublicInputs { zkvm_id: zkvm, program_vkey: key, public_values_hash: [0; 32] }
+                    if r.lookup(public) is .Some(entry) {
+                        all.push(entry.zkvm)
+                        all.push(entry.chain.to_u8())
+                        all.push_bytes(entry.vkey)
+                    }
+                }
+                .Err(e) => all.push(refusal(e))
+            }
+        }
+        all.push_bytes(r.key_of(zkvm, index, vkey) ?? [0u8; 32])
+        if r.chain(zkvm, index) is .Some(chain) { all.push_bytes(interop.vectors.flatten_lanes(chain)) }
+    }
+    interop.vectors.hashed(mut out, "rvm.registry", all)
+}
+
+/// Keys of relations with four tables, and the programs that verify their proofs.
+priv fn late_keys(
+    mut out: str, mut rng: interop.vectors.Rng,
+) needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    for (name, schedule) in [
+        ("small", interop.machine.SMALL), ("n22", whir.DUAL_N22), ("n25", whir.DUAL_N25), ("n26", whir.DUAL_N26),
+    ] {
+        let air = interop.machine.Late { shape: (rng.next() & 0xff).to_u8(), schedule }
+        let made: Option<rvm.late.Commitment> = .None
+        if name != "small" {
+            let root = rng.lanes()
+            made = .Some(rvm.late.Commitment { root, first: rng.fp() })
+        }
+        let inner = split(mut rng)
+        let (key, public) = interop.machine.late_key(air, mut inner, made)?
+        late_line(mut out, name, air, key, public)?
+        if rvm.late.MoreWork.new(air) is .Some(strong) {
+            public.program_vkey = key.vk(strong)?
+            late_line(mut out, "$name.more", strong, key, public)?
+        } else {
+            interop.vectors.line(mut out, "rvm.late.$name.more", [air.shape])
+        }
+    }
+}
+
+priv fn late_line<A: rvm.late.Air>(
+    mut out: str, name: str, air: A, key: rvm.late.Key, public: statement.PublicInputs,
+) fails { rvm.RvmError } {
+    let all = key.program(air)?.encode()[..].to_vec()
+    all.push_bytes(key.fixed.root.encode())
+    all.push_bytes(key.vk(air)?)
+    interop.vectors.line(mut out, "rvm.late.$name", all)
+    let (outer, circuit) = rvm.recursion.late.bridge(air, key, public, .None)?
+    let .Some(f) = circuit.finish(14) else { fail .Statement }
+    let all = statement_bytes(outer)
+    all.push_bytes(sizes(f.layout))
+    all.push_bytes(f.program_digest().encode())
+    interop.vectors.line(mut out, "rvm.late.$name.bridge", all)
+}
+
+/// Proofs of every kind of machine.
+pub fn proofs(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains,
+    beep.Encoder,
+} fails { rvm.RvmError, beep.Error } {
+    provide { rvm.Accelerator.Cpu, interop.machine.Honest } {
+        let inner = split(mut rng)
+        let s = interop.machine.sample(mut inner, 8, { log => rvm.Policy.insecure_test_only(log) })?
+        let two = interop.machine.Wrapped { key: s.key, public: s.public.clone(), bytes: rvm.prove(s.key, s.public, s.trace)? }
+        generic_record(mut out, "two", two.key, two.public, two.bytes)
+        let s = interop.machine.wrap(rvm.Policy.insecure_test_only(12), two)?
+        generic_record(mut out, "recursive", two.key, two.public, rvm.prove(s.key, s.public, s.trace)?)
+        let inner = split(mut rng)
+        let s = interop.machine.sample(mut inner, 9, { log => rvm.Policy.insecure_one_tree_test_only(log) })?
+        generic_record(mut out, "one", s.key, s.public, rvm.prove(s.key, s.public, s.trace)?)
+
+        let (air, start) = (rvm.example.Counter { row_log: 8 }, rng.next() >> 1)
+        let public = rvm.example.statement_of(start, 256)
+        let bytes = rvm.prove(counter_key(), public, rvm.example.trace(air, start))?
+        interop.exchange.record(mut out, "rvm.counter", [statement_bytes(public), bytes])
+        late_proofs(mut out, mut rng)?
+        chain(mut out, mut rng)?
+    }
+}
+
+priv fn policy_of(name: str, log: u64) -> Option<rvm.Policy> {
+    match name {
+        "two" | "recursive" => .Some(rvm.Policy.insecure_test_only(log))
+        "one" => .Some(rvm.Policy.insecure_one_tree_test_only(log))
+        "adapter" => .Some(rvm.Policy.BRIDGE_N22)
+        "shrink" => .Some(rvm.Policy.SHRINK_N20)
+        "core" => .Some(rvm.Policy.CORE_SHRINK_N19)
+        _ => .None
+    }
+}
+
+priv fn counter_key() -> rvm.Key<rvm.example.Counter> {
+    rvm.Key { policy: rvm.Policy.insecure_test_only(8), layout: rvm.example.Counter { row_log: 8 }, program: rvm.example.PROGRAM }
+}
+
+priv fn generic_record(mut out: str, name: str, key: rvm.Key<rvm.Layout>, public: statement.PublicInputs, bytes: [u8]) {
+    interop.exchange.record(mut out, "rvm.$name", [statement_bytes(public), key.program.encode(), sizes(key.layout), bytes])
+}
+
+priv fn late_proofs(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator, rvm.late.Prover,
+} fails { rvm.RvmError } {
+    let air = interop.machine.Late { shape: (rng.next() & 0xff).to_u8(), schedule: interop.machine.SMALL }
+    let inner = split(mut rng)
+    let (key, public) = interop.machine.late_key(air, mut inner, .None)?
+    let handle = rvm.late.FixedCommitment.new(air, interop.machine.counters(), .None)?
+    defer handle.release()
+    let bytes = rvm.late.prove_with_fixed(air, key, public, handle)?
+    interop.exchange.record(mut out, "rvm.late", [[air.shape], statement_bytes(public), late_bytes(key), bytes])
+    let (outer, circuit) = rvm.recursion.late.bridge(air, key, public, .Some(bytes))?
+    let .Some(f) = circuit.finish(14) else { fail .Statement }
+    let machine = rvm.Key { policy: rvm.Policy.insecure_test_only(14), layout: f.layout, program: f.program_digest() }
+    let bytes = rvm.prove(machine, outer, f.trace())?
+    interop.exchange.record(mut out, "rvm.bridge", [[air.shape], statement_bytes(public), late_bytes(key), bytes])
+}
+
+/// The production machines: an adapter of `2^22` cells, the two machines above it, and the fixed core of the L1 verifier.
+priv fn chain(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
+    rvm.Accelerator,
+} fails { rvm.RvmError, beep.Error } {
+    let inner = split(mut rng)
+    let inner = adapter(mut inner)?
+    generic_record(mut out, "adapter", inner.key, inner.public, inner.bytes)
+    for (name, policy) in [("shrink", rvm.Policy.SHRINK_N20), ("core", rvm.Policy.CORE_SHRINK_N19)] {
+        let s = interop.machine.wrap(policy, inner)?
+        interop.vectors.hashed(mut out, "rvm.$name.trace", interop.vectors.encode(s.trace.main))
+        let bytes = rvm.prove(s.key, s.public, s.trace)?
+        generic_record(mut out, name, s.key, s.public, bytes)
+        if name == "core" {
+            let (public, table) = rvm.fixed.materialize(inner.key.program, inner.public, inner.bytes)?
+            interop.vectors.hashed(mut out, "rvm.fixed.table", interop.vectors.encode(table))
+            interop.exchange.record(mut out, "rvm.fixed", [statement_bytes(public), prove_core(public, move table)?])
+        }
+        inner = interop.machine.Wrapped { key: s.key, public: s.public.clone(), bytes }
+    }
+}
+
+priv fn adapter(mut rng: interop.vectors.Rng) -> interop.machine.Wrapped needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError } {
+    let s = interop.machine.sample(mut rng, 16, { _ => rvm.Policy.BRIDGE_N22 })?
+    let bytes = rvm.prove(s.key, s.public, s.trace)?
+    interop.machine.Wrapped { key: s.key, public: s.public.clone(), bytes }
+}
+
+/// `vmless::prove_core` of the L1 verifier: commit to the table with BEEP, prove the machine, and open its last claim.
+pub fn prove_core(public: statement.PublicInputs, move table: Vec<field.Fp>) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, transcript.Phases, beep.Domains, beep.Encoder, rvm.Accelerator,
+} fails { rvm.RvmError, beep.Error } {
+    let words = table.clone()
+    let oracle = beep.recursive.Commitment.new(statement_bytes(public), move table)?
+    let made = try rvm.fixed.prefix(public, words, rvm.words_of(oracle.seed().bytes))
+    let p = match move made {
+        .Ok(p) => p
+        .Err(e) => {
+            oracle.release()
+            fail e
+        }
+    }
+    let rvm.fixed.OneTreePrefix { bytes, state, public: machine, weights, value } = move p
+    let (out, tape) = oracle.open(machine, state, move weights, value)?
+    out.push_bytes(bytes)
+    out.push_bytes(tape)
+    out
+}
+
+/// Levels of both trees.
+priv const HEIGHT: u64 = 11
+
+/// A cursor over the private tape of the fixed core.
+priv struct Tape { bytes: [u8], at: u64 }
+
+priv fn Tape.take(mut t: Tape, n: u64) -> Option<[u8]> from { t } {
+    if t.bytes.len() - t.at < n { return .None }
+    t.at += n
+    .Some(t.bytes[t.at - n..t.at])
+}
+
+priv fn Tape.bases(mut t: Tape, n: u64) -> Option<Vec<field.Fp>> {
+    let out = Vec.with_capacity<field.Fp>(n)
+    for _ in 0..n { out.push(field.Fp.from_be_bytes(interop.exchange.eight(t.take(8)?)?)?) }
+    .Some(out)
+}
+
+priv fn Tape.cubics(mut t: Tape, n: u64) -> Option<Vec<field.Ef>> {
+    let out = Vec.with_capacity<field.Ef>(n)
+    for _ in 0..n { out.push(interop.exchange.cubic(t.take(24)?)?) }
+    .Some(out)
+}
+
+/// Everything about the proof of the fixed core that the L1 verifier's circuit checks, without that circuit: the public
+/// reduction, the transcript of the machine with its lookup argument and zerocheck, and every opened leaf.
+pub fn core_holds(public: statement.PublicInputs, proof: [u8]) -> Option<bool> {
+    if proof.len() < beep.recursive.PUBLIC { return .None }
+    let reduced = try beep.recursive.reduce(statement_bytes(public), proof[..beep.recursive.PUBLIC], { m, coins =>
+        rvm.functional(m[9..22], m[106], coins)
+    })
+    let .Ok(p) = reduced else { return .Some(false) }
+    let tape = Tape { bytes: proof[beep.recursive.PUBLIC..], at: 0 }
+    let t = machine_transcript(public, p, mut tape)?
+    // The last coefficients follow the leaves of the first round, and end the transcript of the machine.
+    if !leaves(mut tape, p, 0, p.coins[..7])? { return .Some(false) }
+    let (last, sum) = (tape.cubics(beep.recursive.LAST)?, field.Ef.ZERO)
+    let weights = rvm.eq_serial(p.coins[12..])
+    for i in 0..last.len() { sum = sum.add(weights[i].mul(last[i])) }
+    absorb(mut t, last)?
+    .Some(sum == p.v && t.capacity() == p.closing && leaves(mut tape, p, 1, p.coins[7..12])? && tape.at == tape.bytes.len())
+}
+
+priv fn absorb(mut t: transcript.poseidon2.StageA, values: [field.Ef]) -> Option<()> {
+    (try transcript.Coins.absorb_fields(mut t, b"", 0, values)).ok()
+}
+
+priv fn challenge(mut t: transcript.poseidon2.StageA) -> Option<field.Ef> {
+    (try transcript.Coins.challenge_field(mut t, b"", 0)).ok()
+}
+
+/// Whether the next challenges are the claimed ones.
+priv fn drawn(mut t: transcript.poseidon2.StageA, claimed: [field.Ef]) -> Option<()> {
+    for x in claimed { if challenge(mut t)? != x { return .None } }
+    .Some(())
+}
+
+/// Replay the machine up to its openings.
+priv fn machine_transcript(
+    public: statement.PublicInputs, p: beep.recursive.Reduction, mut tape: Tape,
+) -> Option<transcript.poseidon2.StageA> {
+    let (words, zero, m) = (rvm.public_words(public), field.Fp.ZERO, p.machine[..])
+    let t = transcript.poseidon2.StageA.new(transcript.poseidon2.Digest { lanes: [rvm.TRANSCRIPT_TAG, zero, zero, zero] })
+    absorb(mut t, rvm.fixed.message(words))?
+    let seed = rvm.digest_cells(rvm.words_of(p.seed.bytes))
+    absorb(mut t, [seed[0], seed[1], field.Ef.from_u64(rvm.fixed.COMMIT_TAG)])?
+    drawn(mut t, m[..2])?
+    let (point, weight, claim): (Vec<field.Ef>, field.Ef, field.Ef) = ([], field.Ef.ZERO, field.Ef.ZERO)
+    for layer in 0..(try rvm.gkr.layers(rvm.fixed.LOG)).ok()? + 1 {
+        let coins: Vec<field.Ef> = []
+        for j in 0..2 * layer {
+            let message = tape.cubics(rvm.gkr.DEGREE)?
+            absorb(mut t, message)?
+            let r = challenge(mut t)?
+            claim = step(claim, message, point[j], r)
+            coins.push(r)
+        }
+        let v = tape.cubics(rvm.gkr.VALUES)?
+        let (num, den) = rvm.gkr.combine(v)
+        if num.add(weight.mul(den)) != claim || den == field.Ef.ZERO { return .None }
+        absorb(mut t, v)?
+        let u0 = challenge(mut t)?
+        let u1 = challenge(mut t)?
+        weight = challenge(mut t)?
+        claim = rvm.gkr.descend(v, [u0, u1], weight)
+        point = [u0, u1]
+        point.append_copy(coins)
+    }
+    if point[..5] != m[2..7] || weight != m[7] { return .None }
+    drawn(mut t, m[8..9])?
+    claim = claim.mul(rvm.native.leaf_weight(m[8]))
+    for j in 0..rvm.fixed.LOG {
+        let message = tape.cubics(rvm.DEGREE)?
+        absorb(mut t, message)?
+        drawn(mut t, m[9 + j..10 + j])?
+        claim = step(claim, message, point[5 + j], m[9 + j])
+    }
+    if claim != rvm.fixed.terminal(words, m) { return .None }
+    absorb(mut t, m[22..106])?
+    drawn(mut t, m[106..])?
+    .Some(t)
+}
+
+/// The claim after a round: `message` has the coefficients from one on of a polynomial `f` with
+/// `(1 - rho) f(0) + rho f(1) = claim`.
+priv fn step(claim: field.Ef, message: [field.Ef], rho: field.Ef, r: field.Ef) -> field.Ef {
+    let (sum, value) = (field.Ef.ZERO, field.Ef.ZERO)
+    for i in 0..message.len() {
+        sum = sum.add(message[i])
+        value = value.add(message[message.len() - 1 - i]).mul(r)
+    }
+    claim.sub(rho.mul(sum)).add(value)
+}
+
+/// Check the opened leaves of a round against its root and the claimed sum of their folds. The first round opens base
+/// elements and the second one extension elements.
+priv fn leaves(mut tape: Tape, p: beep.recursive.Reduction, round: u64, coins: [field.Ef]) -> Option<bool> {
+    let sorted = p.indices[round].clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    let (degree, rows): (u64, Vec<Vec<field.Fp>>) = (if round == 0 { 1 } else { 3 }, [])
+    for _ in sorted { rows.push(tape.bases(degree << coins.len())?) }
+    let (level, path): (Vec<u64>, Vec<transcript.poseidon2.Digest>) = (sorted.clone(), [])
+    for _ in 0..HEIGHT {
+        let parents: Vec<u64> = []
+        for i in level { parents.push(i / 4) }
+        parents.dedup()
+        for _ in 0..4 * parents.len() - level.len() { path.push(interop.exchange.lanes(tape.take(32)?)?) }
+        level = move parents
+    }
+    let (views, scratch): (Vec<[field.Fp]>, Vec<merkle.quaternary.Scratch>) = ([], [])
+    for r in rows {
+        views.push(r[..])
+        scratch.push(merkle.quaternary.Scratch.EMPTY)
+    }
+    let tree = merkle.quaternary.Tree { height: HEIGHT.to_u32(), root: p.roots[round] }
+    if (try tree.verify(sorted, views, path, mut scratch)).is_err() { return .Some(false) }
+    let (weights, sum, g) = (rvm.eq_serial(coins), field.Ef.ZERO, p.gamma[round].pow(5))
+    for index in p.indices[round] {
+        let .Ok(i) = try sorted.binary_search(index) else { return .None }
+        let value = field.Ef.ZERO
+        for k in 0..rows[i].len() {
+            let x = field.Ef.ZERO
+            x.c[k % degree] = rows[i][k]
+            value = value.add(weights[k / degree].mul(x))
+        }
+        sum = sum.add(g.mul(value))
+        g = g.mul(p.gamma[round])
+    }
+    .Some(sum == p.sums[round])
+}
+
+fn read_statement(b: [u8]) -> Option<statement.PublicInputs> {
+    if b.len() != 65 { return .None }
+    let ids: [statement.ZkVmId; 5] = [.Zisk, .Sp1, .Airbender, .LeanVm, .Aggregate]
+    for id in ids {
+        if id.to_u8() != b[0] { continue }
+        let public = statement.PublicInputs { zkvm_id: id, program_vkey: [0; 32], public_values_hash: [0; 32] }
+        let _ = std.slice.copy_from(mut public.program_vkey, b[1..33])
+        let _ = std.slice.copy_from(mut public.public_values_hash, b[33..])
+        return .Some(public)
+    }
+    .None
+}
+
+priv fn read_layout(b: [u8]) -> Option<rvm.Layout> {
+    if b.len() != 8 * 13 { return .None }
+    let s: [u64; 13] = [0; 13]
+    for i in 0..13u64 { s[i] = std.bytes.load_u64_be(b, 8 * i) }
+    .Some(interop.machine.layout(s))
+}
+
+priv fn read_late(shape: [u8], key: [u8]) -> Option<(interop.machine.Late, rvm.late.Key)> {
+    if shape.len() != 1 || key.len() != 104 { return .None }
+    let (bytecode, iv, root) = (interop.exchange.lanes(key[..32])?, [0u8; 32], interop.exchange.lanes(key[64..96])?)
+    let _ = std.slice.copy_from(mut iv, key[32..64])
+    let first = field.Fp.from_be_bytes(interop.exchange.eight(key[96..])?)?
+    .Some((
+        interop.machine.Late { shape: shape[0], schedule: interop.machine.SMALL },
+        rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root, first } },
+    ))
+}
+
+/// Whether a record of this module holds. None for a malformed one.
+pub fn holds(kind: str, f: [Vec<u8>]) -> Option<bool> {
+    let name = std.text.split(kind, ".")[1]
+    match (name, f.len()) {
+        ("counter", 2) => .Some((try rvm.verify(counter_key(), read_statement(f[0])?, f[1])).is_ok())
+        ("fixed", 2) => core_holds(read_statement(f[0])?, f[1])
+        ("late", 4) => {
+            let (air, key) = read_late(f[0], f[2])?
+            .Some((try rvm.late.verify(air, key, read_statement(f[1])?, f[3])).is_ok())
+        }
+        ("bridge", 4) => {
+            let (air, key) = read_late(f[0], f[2])?
+            let .Ok(built) = try rvm.recursion.late.bridge(air, key, read_statement(f[1])?, .None) else { return .None }
+            let (outer, circuit) = move built
+            let f14 = circuit.finish(14)?
+            let machine = rvm.Key { policy: rvm.Policy.insecure_test_only(14), layout: f14.layout, program: f14.program_digest() }
+            .Some((try rvm.verify(machine, outer, f[3])).is_ok())
+        }
+        (_, 4) => {
+            let (public, layout) = (read_statement(f[0])?, read_layout(f[2])?)
+            let policy = policy_of(name, std.num.min(layout.row_log, 18))?
+            let key = rvm.Key { policy, layout, program: interop.exchange.lanes(f[1])? }
+            if name == "recursive" {
+                let .Ok(outer) = try rvm.recursion.shrink_key(rvm.Policy.insecure_test_only(12), key) else { return .None }
+                return .Some((try rvm.verify(outer, rvm.recursion.outer_statement(key, public), f[3])).is_ok())
+            }
+            if name == "core" && key != rvm.CORE_SHRINK { return .Some(false) }
+            .Some((try rvm.verify(key, public, f[3])).is_ok())
+        }
+        _ => .None
+    }
+}

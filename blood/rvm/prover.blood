@@ -1,0 +1,430 @@
+/// Prover of the two-tree and the one-tree machine.
+namespace rvm
+
+/// Zerocheck rounds that are computed from the committed tables.
+const LAZY_ROUNDS: u64 = 2
+/// Transmitted openings of both tables.
+const OPENED: u64 = MAIN_OPENINGS + AUX_OPENINGS
+/// Columns of the folded evaluation table: the openings of both tables, then the selectors.
+const WIDTH: u64 = OPENED + sel.COUNT
+/// Pairs of rows in one task of a round.
+const ROW_PAIRS: u64 = 16
+
+/// A polynomial whose weighted sum over all rows a zerocheck proves.
+@derive(Copy)
+struct Zerocheck<M> {
+    main: [field.Fp]
+    /// Empty for a one-tree machine.
+    aux: [field.Fp]
+    air: M
+    relation: Relation<field.Ef>
+    /// The lookup terms of a one-tree machine.
+    batch: Option<Batch<field.Ef>>
+}
+
+/// The polynomial at a row of the folded table.
+@inline
+fn Zerocheck.value<M: Air>(z: Zerocheck<M>, at: [field.Ef]) -> field.Ef {
+    let s: [field.Ef; 24] = [field.Ef.ZERO; 24]
+    for i in 0..sel.COUNT { s[i] = at[OPENED + i] }
+    z.air.constraints(opened_row(at), s, z.relation, z.batch)
+}
+
+/// Row `index` of the table folded with the weights `folds`, from the committed tables, where every value is in the base
+/// field.
+fn Zerocheck.row<M: Air>(z: Zerocheck<M>, mut out: [field.Ef], index: u64, folds: [field.Ef]) {
+    let (log, n) = (z.air.row_log(), folds.len())
+    if n == 1 {
+        read_row(mut out, z.main, z.aux, index, log)
+        let s = z.air.selectors_at_row(index)
+        for i in 0..sel.COUNT { out[OPENED + i] = s[i] }
+        return
+    }
+    let (height, at) = (1u64 << log, n * index)
+    for c in 0..COLS { out[c] = weighted(z.main[c * height + at..c * height + at + n], folds) }
+    for c in 0..NEXT_COLS { out[COLS + c] = weighted(z.main[c * height + at + 1..c * height + std.num.min(at + 1 + n, height)], folds) }
+    for c in MAIN_OPENINGS..WIDTH { out[c] = field.Ef.ZERO }
+    if z.aux.len() != 0 {
+        for c in 0..3u64 {
+            out[MAIN_OPENINGS + c] = weighted(z.aux[c * height + at..c * height + at + n], folds)
+            out[MAIN_OPENINGS + 3 + 3 * PAIRS + c] = weighted(z.aux[c * height + at + 1..c * height + std.num.min(at + 1 + n, height)], folds)
+        }
+        for c in 0..3 * PAIRS {
+            let base = (INV + c) * height + at
+            out[MAIN_OPENINGS + 3 + c] = weighted(z.aux[base..base + n], folds)
+        }
+    }
+    for i in 0..n {
+        let s = z.air.selectors_at_row(at + i)
+        for k in 0..sel.COUNT { out[OPENED + k] = out[OPENED + k].add(folds[i].scale(s[k].c[0])) }
+    }
+}
+
+/// `sum w[i] x[i]`, where missing values are zero.
+@inline
+fn weighted(x: [field.Fp], w: [field.Ef]) -> field.Ef {
+    let v = field.Ef.ZERO
+    for i in 0..x.len() { v = v.add(w[i].scale(x[i])) }
+    v
+}
+
+/// Weighted sums of a round at `0, 1, ..., 8`, without the one at `omit`. The rows come from `table`, or from the committed
+/// tables while it is empty.
+fn Zerocheck.samples<M: Air + std.Shareable>(
+    z: Zerocheck<M>, omit: u64, eq: [field.Ef], folds: [field.Ef], table: [field.Ef],
+) -> [field.Ef; 9] needs { std.tasks.Tasks } {
+    let (points, tasks) = (DEGREE + 1, (eq.len() + ROW_PAIRS - 1) / ROW_PAIRS)
+    let partial = Vec.filled(points * tasks, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut partial, points) { part, mut sums =>
+        let (at, step): ([field.Ef; 150], [field.Ef; 150]) = ([field.Ef.ZERO; 150], [field.Ef.ZERO; 150])
+        for i in part * ROW_PAIRS..std.num.min((part + 1) * ROW_PAIRS, eq.len()) {
+            if table.len() == 0 {
+                z.row(mut at, 2 * i, folds)
+                z.row(mut step, 2 * i + 1, folds)
+                for c in 0..WIDTH { step[c] = step[c].sub(at[c]) }
+            } else {
+                let base = 2 * i * WIDTH
+                for c in 0..WIDTH {
+                    at[c] = table[base + c]
+                    step[c] = table[base + WIDTH + c].sub(at[c])
+                }
+            }
+            for x in 0..points {
+                if x != 0 { field.advance(mut at, step) }
+                if x == omit { continue }
+                sums[x] = sums[x].add(eq[i].mul(z.value(at)))
+            }
+        }
+    }
+    sum_samples(partial)
+}
+
+/// The sum of the partial results of all tasks.
+fn sum_samples(partial: [field.Ef]) -> [field.Ef; 9] {
+    let out: [field.Ef; 9] = [field.Ef.ZERO; 9]
+    for i in 0..partial.len() { out[i % 9] = out[i % 9].add(partial[i]) }
+    out
+}
+
+/// The table after the fold at `coin`, with one row for each pair.
+fn Zerocheck.fold<M: Air + std.Shareable>(
+    z: Zerocheck<M>, mut out: [field.Ef], coin: field.Ef, folds: [field.Ef], table: [field.Ef],
+) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, WIDTH * ROW_PAIRS) { part, mut rows =>
+        let (at, step): ([field.Ef; 150], [field.Ef; 150]) = ([field.Ef.ZERO; 150], [field.Ef.ZERO; 150])
+        for i in 0..rows.len() / WIDTH {
+            let pair = part * ROW_PAIRS + i
+            if table.len() == 0 {
+                z.row(mut at, 2 * pair, folds)
+                z.row(mut step, 2 * pair + 1, folds)
+                for c in 0..WIDTH { rows[WIDTH * i + c] = at[c].add(coin.mul(step[c].sub(at[c]))) }
+            } else {
+                let base = 2 * pair * WIDTH
+                for c in 0..WIDTH {
+                    let low = table[base + c]
+                    rows[WIDTH * i + c] = low.add(coin.mul(table[base + WIDTH + c].sub(low)))
+                }
+            }
+        }
+    }
+}
+
+/// The end of a zerocheck. The last fold has evaluated every shifted and unshifted column, so nobody scans the tables again.
+struct FinalRow { point: Vec<field.Ef>, claim: field.Ef, opened: [field.Ef; 126] }
+
+/// The weights of the next round: the sums of adjacent pairs.
+fn halve(mut eq: Vec<field.Ef>) {
+    let n = eq.len() / 2
+    for i in 0..n { eq[i] = eq[2 * i].add(eq[2 * i + 1]) }
+    eq.truncate(n)
+}
+
+/// Complete the samples of a round with the value that follows from the claim.
+fn complete_samples(mut v: [field.Ef; 9], claim: field.Ef, rho: field.Ef) {
+    if rho.inv() is .Some(inv) { v[1] = v[0].add(claim.sub(v[0]).mul(inv)) } else { v[0] = claim }
+}
+
+/// Turn samples into the message of a round and append it.
+fn push_message(mut out: Vec<u8>, mut v: [field.Ef]) fails { RvmError } {
+    if interpolate(mut v).is_none() { fail .Statement }
+    for c in v[1..] { extend(mut out, c.to_be_bytes()) }
+}
+
+/// Prove that the polynomial, weighted by equality with `rho`, sums to `claim`, and append the messages. Takes over
+/// `session`, and closes it on failure too.
+fn Zerocheck.prove<M: Air + std.Shareable>(
+    z: Zerocheck<M>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, claim: field.Ef, rho: [field.Ef], honest: bool,
+    session: Option<u64>,
+) -> FinalRow needs { std.tasks.Tasks, Accelerator } fails { RvmError } {
+    let device = session
+    let end = try z.rounds(mut t, mut out, claim, rho, honest, mut device)
+    if device is .Some(id) { Accelerator.close(id) }
+    end?
+}
+
+fn Zerocheck.rounds<M: Air + std.Shareable>(
+    z: Zerocheck<M>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, sum: field.Ef, rho: [field.Ef], honest: bool,
+    mut device: Option<u64>,
+) -> FinalRow needs { std.tasks.Tasks, Accelerator } fails { RvmError } {
+    let (row_log, claim, point) = (rho.len(), sum, Vec.with_capacity<field.Ef>(rho.len()))
+    if row_log <= LAZY_ROUNDS { fail .Statement }
+    // The folded table is wide. It is stored only once it is small, and computed from the committed tables before that.
+    let (table, spare): (Vec<field.Ef>, Vec<field.Ef>) = ([], [])
+    let eq = eq_table(rho[1..])
+    for j in 0..row_log {
+        if j > 0 { halve(mut eq) }
+        let folds: Vec<field.Ef> = if device.is_none() && table.is_empty() { eq_serial(point) } else { [] }
+        // The one-tree relation can start at a nonzero claim. Recover only one endpoint and retain the terminal native check.
+        let omit = if !honest { DEGREE + 1 } else if rho[j] != field.Ef.ZERO { 1 } else { 0 }
+        let values = if device is .Some(id) {
+            Accelerator.samples(id, eq, if honest { if omit == 1 { 2 } else { 1 } } else { 0 })?
+        } else {
+            z.samples(omit, eq, folds, table)
+        }
+        if honest { complete_samples(mut values, claim, rho[j]) }
+        push_message(mut out, mut values)?
+        let r = sumcheck_round(mut t, values[1..], rho[j], mut claim)?
+        if device.is_some() {
+            if eq.len() == TAIL { table = Vec.filled(TAIL * WIDTH, field.Ef.ZERO) }
+            fold_session(mut device, r, eq.len(), mut table)?
+        } else if table.is_empty() {
+            if j >= LAZY_ROUNDS {
+                let next = Vec.filled(eq.len() * WIDTH, field.Ef.ZERO)
+                z.fold(mut next, r, folds, [])
+                table = move next
+            }
+        } else {
+            if spare.is_empty() { spare = Vec.filled(eq.len() * WIDTH, field.Ef.ZERO) }
+            spare.truncate(eq.len() * WIDTH)
+            z.fold(mut spare, r, [], table)
+            std.mem.swap(mut table, mut spare)
+        }
+        point.push(r)
+    }
+    let opened: [field.Ef; 126] = [field.Ef.ZERO; 126]
+    for i in 0..OPENED { opened[i] = table[i] }
+    FinalRow { point, claim, opened }
+}
+
+/// The weights of a batched opening: of the rows and of the next rows, and of the columns in both.
+struct Weights { rows: Vec<field.Ef>, next: Vec<field.Ef>, columns: Vec<field.Ef>, next_columns: Vec<field.Ef> }
+
+/// The batched opening functional: the columns of this row, then the leading columns of the next one.
+fn Weights.new(point: [field.Ef], eta: field.Ef) -> Weights needs { std.tasks.Tasks } {
+    let rows = eq_table(point)
+    let next = Vec.with_capacity<field.Ef>(rows.len())
+    next.push(field.Ef.ZERO)
+    extend(mut next, rows.view_of()[..rows.len() - 1])
+    let (power, columns, next_columns): (field.Ef, Vec<field.Ef>, Vec<field.Ef>) = (field.Ef.ONE, [], [])
+    for i in 0..MAIN_OPENINGS {
+        if i < COLS { columns.push(power) } else { next_columns.push(power) }
+        power = power.mul(eta)
+    }
+    Weights { rows, next, columns, next_columns }
+}
+
+fn Weights.tensors(w: Weights) -> [whir.Tensor; 2] from { w } {
+    [whir.Tensor { rows: w.rows[..], cols: w.columns[..] }, whir.Tensor { rows: w.next[..], cols: w.next_columns[..] }]
+}
+
+/// The functional of a small table, expanded.
+fn Weights.dense(w: Weights) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let height = w.rows.len()
+    let out = Vec.filled(COLS * height, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut out, height) { c, mut column =>
+        for r in 0..height { column[r] = w.columns[c].mul(w.rows[r]) }
+        if c < NEXT_COLS { for r in 0..height { column[r] = column[r].add(w.next_columns[c].mul(w.next[r])) } }
+    }
+    out
+}
+
+/// Append a root and the first value of its table, and bind them.
+fn send_root(
+    mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, root: transcript.poseidon2.Digest, first: field.Fp,
+) fails { RvmError } {
+    bind_root(mut t, root, first)?
+    extend(mut out, root.encode())
+    extend(mut out, first.to_be_bytes())
+}
+
+/// Append extension elements.
+fn send_fields(mut out: Vec<u8>, values: [field.Ef]) { for v in values { extend(mut out, v.to_be_bytes()) } }
+
+/// Prove one execution. Rejects a trace that does not match the key or violates a constraint.
+pub fn prove<M: Air + std.Copy + std.Eq + std.Shareable>(
+    key: Key<M>, public: statement.PublicInputs, trace: Trace<M>,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, Accelerator,
+} fails { RvmError } { run(key, public, trace, true)? }
+
+/// The prover body. Tests disable `honest` to obtain proofs of false statements.
+fn run<M: Air + std.Copy + std.Eq + std.Shareable>(
+    key: Key<M>, public: statement.PublicInputs, trace: Trace<M>, honest: bool,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, Accelerator,
+} fails { RvmError } {
+    let (schedule, words, row_log) = (key.policy.schedule()?, public_words(public), key.layout.row_log())
+    if honest && (trace.layout != key.layout || trace.program != key.program) || trace.main.len() != COLS << row_log {
+        fail .Statement
+    }
+    if key.policy.single { return run_one_tree(key, words, trace, honest)? }
+    let (out, t) = (Vec.with_capacity<u8>(1 << 17), begin(native.statement(key, words)?)?)
+    let phase = transcript.phase("commit")
+    defer phase.finish()
+    let staged = whir.Committed.commit_setup<whir.StageA, transcript.poseidon2.Digest>(schedule, trace.main) catch { _ => fail .Whir }
+    let made = try second_table(key, words, trace, mut t, mut out, staged.root(), staged.resident(), mut phase)
+    match made {
+        .Err(e) => {
+            staged.release()
+            fail e
+        }
+        .Ok((aux, tree, bus)) => {
+            phase.next("commit")
+            let trees = [tree]
+            defer free(trees)
+            let committed = if tree is .Some(id) {
+                staged.attach_resident(id) catch { _ => fail .Whir }
+            } else {
+                staged.attach_stage_a(aux) catch { _ => fail .Whir }
+            }
+            match try open_rows(key, words, trace, aux, bus, mut t, mut out, committed.roots().0, committed.residents(), honest, mut phase) {
+                .Err(e) => {
+                    committed.release()
+                    fail e
+                }
+                .Ok((weights, values)) => {
+                    let proof = committed.prove_direct_dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+                        t.capacity(), weights.tensors(), values,
+                    ) catch { _ => fail .Whir }
+                    extend(mut out, proof.0)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Send the first commitment and build the second table, on the device if it has the first. Gives the table or its tree, and
+/// the coins of the bus.
+fn second_table<M: Air + std.Copy + std.Shareable>(
+    key: Key<M>, words: [field.Fp; 9], trace: Trace<M>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>,
+    root: transcript.poseidon2.Digest, tree: Option<u64>, mut phase: transcript.Phase,
+) -> (Vec<field.Fp>, Option<u64>, [field.Ef; 2]) needs { std.tasks.Tasks, transcript.Phases, Accelerator } fails { RvmError } {
+    send_root(mut t, mut out, root, trace.main[0])?
+    let bus: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    challenges(mut t, mut bus)?
+    // The auxiliary table does not depend on alpha.
+    let partial = relation(key, words, bus, field.Ef.ZERO)?
+    phase.next("aux")
+    let job: Option<Lookup> = if key.layout.machine() is .Some(m) { .Some(.Auxiliary(m, partial)) } else { .None }
+    let schedule = key.policy.schedule()?
+    let made = generate(job, [tree], schedule.log_degree + schedule.log_inv_rate)?
+    let aux: Vec<field.Fp> = if made.is_some() { [] } else { auxiliary(trace, partial)? }
+    (aux, made, bus)
+}
+
+/// Send the second commitment, prove the rows and send the openings. Gives the functional and its values.
+fn open_rows<M: Air + std.Copy + std.Shareable>(
+    key: Key<M>, words: [field.Fp; 9], trace: Trace<M>, aux: [field.Fp], bus: [field.Ef; 2],
+    mut t: transcript.poseidon2.StageA, mut out: Vec<u8>, root: transcript.poseidon2.Digest, trees: [Option<u64>; 2], honest: bool,
+    mut phase: transcript.Phase,
+) -> (Weights, whir.DualValues) needs { std.tasks.Tasks, transcript.Phases, Accelerator } fails { RvmError } {
+    let first = if aux.len() == 0 { field.Fp.ZERO } else { aux[0] }
+    send_root(mut t, mut out, root, first)?
+    let alpha = challenge(mut t)?
+    let (l, r, row_log) = (key.layout, relation(key, words, bus, alpha)?, key.layout.row_log())
+    let rho = Vec.filled(row_log, field.Ef.ZERO)
+    challenges(mut t, mut rho)?
+    phase.next("zc")
+    let session: Option<u64> = .None
+    if l.machine() is .Some(m) { session = start_rows(1u64 << row_log, .Generic(m, r, trace.main[..], aux), trees)? }
+    if session.is_none() && aux.len() == 0 { fail .Relation }
+    let z = Zerocheck { main: trace.main[..], aux, air: l, relation: r, batch: .None }
+    let end = z.prove(mut t, mut out, field.Ef.ZERO, rho, honest, session)?
+    phase.next("whir")
+    if honest && l.constraints(opened_row(end.opened), l.selectors_at_point(end.point), r, .None) != end.claim { fail .Relation }
+    let (main, opened) = (end.opened[..MAIN_OPENINGS], end.opened[MAIN_OPENINGS..])
+    send_fields(mut out, end.opened)
+    absorb(mut t, main)?
+    absorb(mut t, opened)?
+    let eta = challenge(mut t)?
+    let values = whir.DualValues {
+        first_witness: field.Ef.from_base(first), first_setup: field.Ef.from_base(trace.main[0]),
+        value_witness: aux_value(opened, eta), value_setup: horner(main, eta),
+    }
+    (Weights.new(end.point, eta), values)
+}
+
+/// The prover body of a machine without an `aux` table.
+fn run_one_tree<M: Air + std.Copy + std.Shareable>(
+    key: Key<M>, words: [field.Fp; 9], trace: Trace<M>, honest: bool,
+) -> Vec<u8> needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, Accelerator,
+} fails { RvmError } {
+    let (out, t) = (Vec.with_capacity<u8>(1 << 17), begin(native.statement(key, words)?)?)
+    let phase = transcript.phase("commit")
+    defer phase.finish()
+    let committed = whir.Committed.new<whir.StageA, transcript.poseidon2.Digest>(key.policy.schedule()?, trace.main, .None) catch { _ => fail .Whir }
+    match try one_tree_rows(key, words, trace, mut t, mut out, committed.roots().0, honest, mut phase) {
+        .Err(e) => {
+            committed.release()
+            fail e
+        }
+        .Ok((weights, value)) => {
+            let first = field.Ef.from_base(trace.main[0])
+            let proof = committed.prove_direct_prefix<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+                t.capacity(), weights, first, value, .None,
+            ) catch { _ => fail .Whir }
+            extend(mut out, proof)
+        }
+    }
+    out
+}
+
+/// The leaves of the lookup argument: the terms of every row, then empty ones.
+fn lookup_leaves<M: Air + std.Copy + std.Shareable>(
+    trace: Trace<M>, r: Relation<field.Ef>,
+) -> Vec<[field.Ef; 2]> needs { std.tasks.Tasks } {
+    let (air, main, row_log): (M, [field.Fp], u64) = (trace.layout, trace.main, trace.layout.row_log())
+    let leaves = Vec.filled(gkr.LEAVES << row_log, [field.Ef.ZERO, field.Ef.ONE])
+    std.tasks.par_for_chunks_mut(mut leaves, gkr.LEAVES * CHECKED_ROWS) { part, mut leaves =>
+        let (values, none): ([field.Ef; 126], [field.Fp]) = ([field.Ef.ZERO; 126], [])
+        for i in 0..leaves.len() / gkr.LEAVES {
+            let row = part * CHECKED_ROWS + i
+            read_row(mut values, main, none, row, row_log)
+            let t = air.terms(opened_row(values), air.selectors_at_row(row), r)
+            for k in 0..TERMS { leaves[gkr.LEAVES * i + k] = [t.num[k], t.den[k]] }
+        }
+    }
+    leaves
+}
+
+/// Send the commitment, prove the lookup argument and the rows and send the openings. Gives the functional and its value.
+fn one_tree_rows<M: Air + std.Copy + std.Shareable>(
+    key: Key<M>, words: [field.Fp; 9], trace: Trace<M>, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>,
+    root: transcript.poseidon2.Digest, honest: bool, mut phase: transcript.Phase,
+) -> (Vec<field.Ef>, field.Ef) needs { std.tasks.Tasks, transcript.Phases, Accelerator } fails { RvmError } {
+    let (l, row_log) = (key.layout, key.layout.row_log())
+    send_root(mut t, mut out, root, trace.main[0])?
+    let bus: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    challenges(mut t, mut bus)?
+    phase.next("gkr")
+    // The lookup terms do not depend on alpha.
+    let partial = relation(key, words, bus, field.Ef.ZERO)?
+    let leaf = gkr.prove(mut t, mut out, lookup_leaves(trace, partial), row_log, partial.public, honest)?
+    phase.next("zc")
+    let alpha = challenge(mut t)?
+    let (r, batch) = (relation(key, words, bus, alpha)?, batch_at(leaf.term, leaf.lambda))
+    let none: [field.Fp] = []
+    let z = Zerocheck { main: trace.main[..], aux: none, air: l, relation: r, batch: .Some(batch) }
+    let claim = native.leaf_weight(alpha).mul(leaf.claim)
+    let end = z.prove(mut t, mut out, claim, leaf.row[..row_log], honest, .None)?
+    if honest && l.constraints(opened_row(end.opened), l.selectors_at_point(end.point), r, .Some(batch)) != end.claim { fail .Relation }
+    phase.next("whir")
+    let main = end.opened[..MAIN_OPENINGS]
+    send_fields(mut out, main)
+    absorb(mut t, main)?
+    let eta = challenge(mut t)?
+    // The table is small enough for dense weights.
+    (Weights.new(end.point, eta).dense(), horner(main, eta))
+}

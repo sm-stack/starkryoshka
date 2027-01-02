@@ -1,0 +1,437 @@
+namespace rvm.late
+
+const ROWS: u64 = 256
+const SMALL: whir.WhirParams = whir.WhirParams {
+    log_degree: 14, log_inv_rate: 8, folding_factors: whir.Rounds.of([4, 4]), domain_shrink: whir.Rounds.of([2, 1]),
+    num_queries: whir.Rounds.of([4, 3]), grinding_bits_queries: whir.Rounds.of([16, 16]), num_ood_samples: whir.Rounds.of([1]),
+    ..whir.DUAL_N26
+}
+
+/// A relation with its shape and its schedule, which are independent of each other.
+@derive(Copy)
+struct Sample { shape: u8, schedule: whir.WhirParams }
+
+/// Main and fixed hold the same counter. Each late table holds the tuple of the one before.
+fn constraint<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, row: [V], r: Relation<V>) -> V {
+    let (fixed, main) = (row[..OPENINGS], row[OPENINGS..2 * OPENINGS])
+    let (one, two) = (row[2 * OPENINGS..3 * OPENINGS], row[3 * OPENINGS..])
+    let (z, w, early) = (r.point.z, r.point.w, r.point.early)
+    let z2 = a.mul(z, z)
+    let z3 = a.mul(z2, z)
+    let z4 = a.mul(z2, z2)
+    let z64 = z4
+    for _ in 0..4u64 { z64 = a.mul(z64, z64) }
+    let unit = a.one()
+    let modulus = a.sum([z64, z4, z3, z, unit])
+    let expected = a.mul(early.rho, modulus)
+    let u = a.constant(rvm.U)
+    let square = a.constant(rvm.U2)
+    let first = a.dot([(one[1], u), (one[2], square)], one[0])
+    let second = a.dot([(two[1], u), (two[2], square)], two[0])
+    let offset = a.sum([early.bus.gamma, w, r.point.quotient])
+    let lhs = a.fma(main[0], early.bus.powers[192], offset)
+    let rhs = a.fma(first, r.bus.powers[192], r.bus.gamma)
+    let c0 = a.sub(main[0], fixed[0])
+    let c1 = a.sub(main[rvm.COLS], fixed[rvm.COLS])
+    let c2 = a.sub(r.point.quotient, expected)
+    let c3 = a.sub(first, lhs)
+    let c4 = a.sub(second, rhs)
+    let sum = a.zero()
+    for x in [c4, c3, c2, c1, c0] { sum = a.fma(sum, r.alpha, x) }
+    sum
+}
+
+impl Air for Sample {
+    fn zkvm_id(m: Sample) -> statement.ZkVmId { .LeanVm }
+    fn schedule(m: Sample) -> whir.WhirParams { m.schedule }
+    fn shape(m: Sample) -> Vec<u8> { [m.shape] }
+    fn evaluate(m: Sample, row: [field.Ef], r: Relation<field.Ef>) -> field.Ef {
+        let a = rvm.Native {}
+        constraint(mut a, row, r)
+    }
+    fn evaluate_cell(m: Sample, mut c: rvm.Circuit, row: [rvm.Var], r: Relation<rvm.Var>) -> rvm.Var { constraint(mut c, row, r) }
+}
+
+/// A table with the lanes of `values` in its first three columns.
+fn pack(values: [field.Ef]) -> Vec<field.Fp> {
+    let table = Vec.filled(rvm.COLS * ROWS, field.Fp.ZERO)
+    for i in 0..ROWS { for j in 0..3u64 { table[j * ROWS + i] = values[i].c[j] } }
+    table
+}
+
+fn counters() -> Vec<field.Fp> {
+    let v: Vec<field.Ef> = []
+    for i in 0..ROWS { v.push(field.Ef.from_u64(i)) }
+    pack(v)
+}
+
+/// The honest witness of [[Sample]].
+layer Prover.Sample: Prover {
+    fn cell_count() -> Option<u64> { .None }
+    fn base(registered: Option<Wiring>) -> BaseTables fails { rvm.RvmError } {
+        BaseTables { fixed: counters(), main: counters(), rows: ROWS, wiring: .None }
+    }
+    fn prepare() -> Prepared fails { rvm.RvmError } {
+        Prepared { base: BaseTables { fixed: counters(), main: counters(), rows: ROWS, wiring: .None }, first: .None }
+    }
+    fn quotient(early: Early<field.Ef>) -> Vec<field.Ef> fails { rvm.RvmError } {
+        let q = Vec.filled(QUOTIENT, field.Ef.ZERO)
+        q[0] = early.rho
+        q
+    }
+    fn first(base: Columns, point: Point<field.Ef>) -> Vec<field.Fp> fails { rvm.RvmError } {
+        let (v, offset): (Vec<field.Ef>, field.Ef) = ([], point.early.bus.gamma.add(point.w).add(point.quotient))
+        for i in 0..ROWS { v.push(point.early.bus.powers[192].scale(field.Fp.from_u64(i)).add(offset)) }
+        pack(v)
+    }
+    fn second(
+        base: Columns, point: Point<field.Ef>, first: [field.Fp], bus: Lookup<field.Ef>,
+    ) -> Vec<field.Fp> fails { rvm.RvmError } {
+        let v: Vec<field.Ef> = []
+        for i in 0..ROWS { v.push(field.Ef.new(first[i], first[ROWS + i], first[2 * ROWS + i]).mul(bus.powers[192]).add(bus.gamma)) }
+        pack(v)
+    }
+    fn release(move base: BaseTables) {}
+}
+
+fn digest_from(x: field.Fp) -> transcript.poseidon2.Digest { transcript.poseidon2.Digest { lanes: [x, x, x, x] } }
+
+/// The statement behind a key.
+fn public_of(key: Key, air: Sample) -> statement.PublicInputs fails { rvm.RvmError } {
+    statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: key.vk(air)?, public_values_hash: [5; 32] }
+}
+
+fn sample_key(
+    air: Sample,
+) -> (Key, statement.PublicInputs) needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    let key = Key { bytecode: digest_from(field.Fp.ONE), iv: [7; 32], fixed: fixed_commitment(air, counters())? }
+    (key, public_of(key, air)?)
+}
+
+test "the zerocheck requires five row variables" {
+    assert (try row_variables(5)) is .Err(.Statement)
+    assert (try row_variables(10)) is .Err(.Statement)
+    assert row_variables(11)? == 5
+}
+
+@timeout(ms: 300_000)
+test "tree reuse preserves the proof of four tables" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu,
+        rvm.Accelerator.Cpu, Prover.Sample,
+    } {
+        let air = Sample { shape: 23, schedule: SMALL }
+        let (key, public) = sample_key(air)?
+        let handle = FixedCommitment.new(air, counters(), .None)?
+        defer handle.release()
+        assert handle.commitment() == key.fixed
+        let proof = prove(air, key, public)?
+        verify(air, key, public, proof)?
+        assert prove_with_fixed(air, key, public, handle)? == proof
+        assert prove_prepared(air, key, public, .Some(handle), Prover.prepare()?)? == proof
+        // The compiler may leave out the registered table, but only with a registration.
+        for shared in [true, false] {
+            let prepared = Prover.prepare()?
+            prepared.base.fixed = []
+            let made = try prove_prepared(air, key, public, if shared { .Some(handle) } else { .None }, move prepared)
+            match made {
+                .Ok(bytes) => { assert shared && bytes == proof }
+                .Err(e) => { assert !shared && e == .Statement }
+            }
+        }
+        let prepared = Prover.prepare()?
+        prepared.first = .Some([])
+        assert (try prove_prepared(air, key, public, .Some(handle), move prepared)) is .Err(.Statement)
+        // Spilled trees change nothing.
+        let (again, run, t, out) = (Prover.prepare()?, air, begin(air, key, public)?, Vec.with_capacity<u8>(1 << 18))
+        let spilled = Run { air: run, key, public, base: Columns { fixed: again.base.fixed[..], main: again.base.main[..], rows: ROWS }, keep: false }
+        let trees = spilled.commit(.None, mut out)?
+        let phase = transcript.phase("test")
+        defer phase.finish()
+        match try send_quotient(Commitment { root: trees.roots().0, first: again.base.main[0] }, mut t, mut out) {
+            .Ok(point) => spilled.finish(move trees, .None, point, mut t, mut out, mut phase)?
+            .Err(e) => {
+                trees.release()
+                fail e
+            }
+        }
+        assert out == proof
+    }
+}
+
+/// Another key of the relation fails with its own statement.
+fn refuses(
+    air: Sample, key: Key, handle: FixedCommitment,
+) -> bool needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator, Prover,
+} fails { rvm.RvmError } { (try prove_with_fixed(air, key, public_of(key, air)?, handle)) is .Err(.Statement) }
+
+@timeout(ms: 300_000)
+test "reuse checks the schedule, every coefficient and both key fields" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu,
+        rvm.Accelerator.Cpu, Prover.Sample,
+    } {
+        let air = Sample { shape: 23, schedule: SMALL }
+        let (key, _) = sample_key(air)?
+        let handle = FixedCommitment.new(air, counters(), .None)?
+        defer handle.release()
+        let bad = key
+        bad.fixed.root.lanes[1] = bad.fixed.root.lanes[1].add(field.Fp.ONE)
+        assert refuses(air, bad, handle)?
+        let bad = key
+        bad.fixed.first = bad.fixed.first.add(field.Fp.ONE)
+        assert refuses(air, bad, handle)?
+
+        let changed = counters()
+        changed[rvm.COLS * ROWS - 1] = field.Fp.ONE
+        let other = FixedCommitment.new(air, move changed, .None)?
+        defer other.release()
+        assert refuses(air, Key { fixed: other.commitment(), ..key }, other)?
+
+        // The same shape at another size, and the same tables at another rate.
+        for schedule in [whir.DUAL_N26, whir.WhirParams { log_inv_rate: 6, ..SMALL }] {
+            assert refuses(Sample { shape: 23, schedule }, key, handle)?
+        }
+    }
+}
+
+// Two relations that differ only in the work per round share a registration, whichever of them made it. The proof is the
+// same as without a registration, and it does not verify under the other relation.
+@timeout(ms: 300_000)
+test "a registration serves more and less work" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu,
+        rvm.Accelerator.Cpu, Prover.Sample,
+    } {
+        let weak = Sample { shape: 23, schedule: SMALL }
+        let strong = Sample { shape: 23, schedule: whir.WhirParams { grinding_bits_queries: whir.Rounds.of([17, 16]), ..SMALL } }
+        for (registered, used) in [(weak, strong), (strong, weak)] {
+            let handle = FixedCommitment.new(registered, counters(), .None)?
+            defer handle.release()
+            let (key, public) = sample_key(used)?
+            assert handle.commitment() == key.fixed
+            let proof = prove_with_fixed(used, key, public, handle)?
+            assert proof == prove(used, key, public)?
+            verify(used, key, public, proof)?
+            let (other_key, other) = sample_key(registered)?
+            assert other_key.fixed == key.fixed
+            assert other.program_vkey != public.program_vkey
+            assert (try verify(registered, other_key, other, proof)) is .Err(_)
+        }
+    }
+}
+
+test "more work needs a known schedule" {
+    let air = Sample { shape: 23, schedule: SMALL }
+    assert MoreWork.new(air).is_none()
+    for (own, more) in [(whir.DUAL_N25, whir.DUAL_N25_WORK18), (whir.DUAL_N26, whir.DUAL_N26_WORK22)] {
+        let (weak, key) = (Sample { shape: 23, schedule: own }, Key { bytecode: digest_from(field.Fp.ONE), iv: [7; 32], fixed: Commitment { root: digest_from(field.Fp.TWO), first: field.Fp.ZERO } })
+        let .Some(strong) = MoreWork.new(weak) else { fail rvm.RvmError.Statement }
+        assert strong.schedule() == more
+        assert strong.shape() == weak.shape()
+        assert key.vk(strong)? != key.vk(weak)?
+    }
+}
+
+@timeout(ms: 300_000)
+test "four tables bind key, shape and late values" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu,
+        rvm.Accelerator.Cpu, Prover.Sample,
+    } {
+        let (air, other) = (Sample { shape: 23, schedule: SMALL }, Sample { shape: 22, schedule: SMALL })
+        let (key, public) = sample_key(air)?
+        let proof = prove(air, key, public)?
+        verify(air, key, public, proof)?
+        for (relation, key) in [
+            (air, Key { bytecode: digest_from(field.Fp.TWO), ..key }), (air, Key { iv: [6; 32], ..key }),
+            (air, Key { fixed: Commitment { first: field.Fp.ONE, ..key.fixed }, ..key }), (other, key),
+        ] {
+            assert (try verify(relation, key, public, proof)) is .Err(.Statement)
+            assert (try verify(relation, key, public_of(key, relation)?, proof)) is .Err(_)
+        }
+        // The identifier of another zkVM with the right key.
+        let wrong = public.clone()
+        wrong.zkvm_id = .Zisk
+        assert (try verify(air, key, wrong, proof)) is .Err(.Statement)
+        assert (try rvm.recursion.late.build_bridge(air, key, wrong, .Some(proof))) is .Err(.Statement)
+        let wrong = public.clone()
+        wrong.program_vkey = [6; 32]
+        assert (try rvm.recursion.late.build_bridge(air, key, wrong, .Some(proof))) is .Err(.Statement)
+        let wrong = public.clone()
+        wrong.public_values_hash = [6; 32]
+        assert (try verify(air, key, wrong, proof)) is .Err(_)
+        let roots = 40 + QUOTIENT * 24
+        let split = roots + 80 + (8 * rvm.DEGREE + ROW) * 24
+        for i in [7u64, 63, roots + 7, roots + 47, split, split + 27, proof.len() - 1] {
+            proof[i] = proof[i] ^ 1
+            assert (try verify(air, key, public, proof)) is .Err(_)
+            proof[i] = proof[i] ^ 1
+        }
+        proof.push(0)
+        assert (try verify(air, key, public, proof)) is .Err(_)
+    }
+}
+
+/// [[send_quotient]] in the order of a broken protocol, where the point comes first. Then `Q_m = rho + x - z` satisfies the
+/// sampled equality.
+fn early_point(
+    main: Commitment, mut t: transcript.poseidon2.StageA, mut out: Vec<u8>,
+) -> Point<field.Ef> fails { rvm.RvmError } {
+    let (early, at, a) = (main_coins(mut t, main)?, [field.Ef.ZERO; 2], rvm.Native {})
+    rvm.challenges(mut t, mut at)?
+    let q = Vec.filled(QUOTIENT, field.Ef.ZERO)
+    q[0] = early.rho.sub(at[0])
+    q[1] = field.Ef.ONE
+    if bind_quotient(mut t, q)? == at { fail .Transcript }
+    rvm.send_fields(mut out, q)
+    Point.new(mut a, early, at[0], at[1], q)
+}
+
+// The rest of this proof, including both openings, is genuine.
+@timeout(ms: 300_000)
+test "a point before the quotient is rejected" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu,
+        rvm.Accelerator.Cpu, Prover.Sample,
+    } {
+        let air = Sample { shape: 23, schedule: SMALL }
+        let (key, public) = sample_key(air)?
+        let bad = prove_inner(air, key, public, .None, .None, { c, mut t, mut out => try early_point(c, mut t, mut out) })?
+        assert (try verify(air, key, public, bad)) is .Err(.Relation)
+    }
+}
+
+test "absorption order changes challenges" {
+    provide { std.tasks.PoolTasks, std.sys.Host, whir.Accelerator.Cpu, Prover.Sample } {
+        let air = Sample { shape: 23, schedule: SMALL }
+        let (key, public) = sample_key(air)?
+        let (a, b, reversed) = (begin(air, key, public)?, begin(air, key, public)?, [field.Ef.ZERO; 2])
+        let q = Prover.quotient(main_coins(mut a, key.fixed)?)?
+        let normal = bind_quotient(mut a, q)?
+        bind_quotient(mut b, q)?
+        main_coins(mut b, key.fixed)?
+        rvm.challenges(mut b, mut reversed)?
+        assert normal != reversed
+        assert a.capacity() != b.capacity()
+    }
+}
+
+test "bridge table draws match native zero padding" {
+    let (native, c, minus) = (rvm.fresh_channel(), rvm.Circuit.new([field.Fp.ZERO; 9]), field.Fp.MINUS_ONE)
+    // Start with nonzero lanes, then carry the same capacity through all three tags. Cross the rate boundary to check the
+    // next squeeze too.
+    let prefix = [field.Ef.new(minus, minus, minus); 4]
+    rvm.absorb(mut native, prefix)?
+    c.absorb(prefix)
+    for tag in [1u64, 3, 4] {
+        let root = transcript.poseidon2.Digest { lanes: [field.Fp.ONE, field.Fp.TWO, minus, field.Fp.from_u64(97 + tag)] }
+        let commitment = Commitment { root, first: field.Fp.from_u64(41 * tag) }
+        let bytes: Vec<u8> = []
+        send(mut bytes, commitment)
+        table(mut native, tag, commitment)
+        let reader = rvm.recursion.ProofReader.new(bytes)
+        rvm.recursion.late.table(mut c, mut reader, tag)
+        let block = c.blocks[c.blocks.len() - 1]
+        assert block[9..12] == [field.Fp.from_u64(tag), field.Fp.ZERO, field.Fp.ZERO][..]
+        let expected = [field.Ef.ZERO; 8]
+        rvm.challenges(mut native, mut expected)?
+        for e in expected {
+            let cell = c.draw()
+            assert c.get(cell) == e
+        }
+    }
+}
+
+@timeout(ms: 300_000)
+test "the bridge checks both openings" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu,
+        rvm.Accelerator.Cpu, Prover.Sample,
+    } {
+        let air = Sample { shape: 23, schedule: SMALL }
+        let (key, public) = sample_key(air)?
+        let proof = prove(air, key, public)?
+        let (outer, circuit) = rvm.recursion.late.bridge(air, key, public, .Some(proof))?
+        let (_, blank) = rvm.recursion.late.bridge(air, key, public, .None)?
+        let layout = circuit.required_layout(14)
+        let .Some(finished) = circuit.finish(14) else { fail rvm.RvmError.Statement }
+        assert layout == finished.layout
+        let .Some(blank) = blank.finish(14) else { fail rvm.RvmError.Statement }
+        assert finished.program_digest() == blank.program_digest()
+        assert rvm.failing_rows(finished.trace(), outer)?.is_empty()
+
+        // A change in any part of the proof breaks the circuit, whatever the native verifier says.
+        let (at, count) = (proof.len() / 24, 0u64)
+        for i in 0..24u64 {
+            let (bad, place) = (proof.clone(), (at * i) | 7)
+            bad[place] = bad[place] ^ 1
+            assert (try rvm.recursion.late.bridge(air, key, public, .Some(bad))) is .Err(_)
+            let (outer, circuit) = rvm.recursion.late.build_bridge(air, key, public, .Some(bad))?
+            let .Some(f) = circuit.finish(14) else { fail rvm.RvmError.Statement }
+            if !rvm.failing_rows(f.trace(), outer)?.is_empty() { count += 1 }
+        }
+        assert count == 24
+    }
+}
+
+// The baseline of the production verifier, with the test relation in place of the real constraints.
+@timeout(ms: 300_000)
+test "the n26 bridge fits its machine" {
+    let air = Sample { shape: 26, schedule: whir.DUAL_N26 }
+    let key = Key { bytecode: digest_from(field.Fp.ONE), iv: [7; 32], fixed: Commitment { root: digest_from(field.Fp.TWO), first: field.Fp.ZERO } }
+    let public = public_of(key, air)?
+    let (_, circuit) = rvm.recursion.late.bridge(air, key, public, .None)?
+    let policy = rvm.Policy.BRIDGE_N22
+    let layout = circuit.required_layout(policy.row_log())
+    assert rvm.recursion.complete(policy, circuit)?.layout == layout
+}
+
+/// The third table is the product of the first two.
+@derive(Copy)
+struct Product {}
+
+impl Air for Product {
+    fn zkvm_id(m: Product) -> statement.ZkVmId { .LeanVm }
+    fn schedule(m: Product) -> whir.WhirParams { whir.WhirParams { log_degree: 16, ..SMALL } }
+    fn shape(m: Product) -> Vec<u8> { [1] }
+    fn evaluate(m: Product, row: [field.Ef], r: Relation<field.Ef>) -> field.Ef {
+        row[0].mul(row[OPENINGS]).sub(row[2 * OPENINGS])
+    }
+    fn evaluate_cell(m: Product, mut c: rvm.Circuit, row: [rvm.Var], r: Relation<rvm.Var>) -> rvm.Var { row[0] }
+}
+
+@timeout(ms: 300_000)
+test "a device gives the same zerocheck of four tables" {
+    provide { std.tasks.PoolTasks } {
+        let height = 1u64 << 10
+        let (a, b, c) = (
+            Vec.filled(rvm.COLS * height, field.Fp.ZERO), Vec.filled(rvm.COLS * height, field.Fp.ZERO),
+            Vec.filled(rvm.COLS * height, field.Fp.ZERO),
+        )
+        // Half of the rows are padding.
+        for i in 0..height / 2 {
+            a[i] = field.Fp.from_u64(3 * i + 1)
+            b[i] = field.Fp.from_u64(i * i + 7)
+            c[i] = a[i].mul(b[i])
+        }
+        let (n, zero) = (rvm.Native {}, field.Ef.ZERO)
+        let t = rvm.fresh_channel()
+        let early = main_coins(mut t, Commitment { root: digest_from(field.Fp.ONE), first: field.Fp.ONE })?
+        let relation = Relation {
+            point: Point.new(mut n, early, zero, zero, Vec.filled(QUOTIENT, zero)), bus: early.bus, alpha: zero, public: [zero; 9],
+        }
+        let z = Rows { air: Product {}, relation, tables: [a[..], b[..], c[..], c[..]] }
+        let (t, out) = (rvm.fresh_channel(), Vec.with_capacity<u8>(4096))
+        let expected = provide { rvm.Accelerator.Cpu } { z.prove(mut t, mut out, [])? }
+        let (u, other) = (rvm.fresh_channel(), Vec.with_capacity<u8>(4096))
+        let m = std.sync.Mutex.new(rvm.Device.new())
+        let made = provide { rvm.Accelerator.Test(m) } { try z.prove(mut u, mut other, []) }
+        let d = std.sync.Mutex.into_inner(move m)
+        let end = made?
+        assert end.point == expected.point && end.open == expected.open && out == other
+        assert t.capacity() == u.capacity()
+        assert d.sessions.len() == 1 && d.live == 0 && d.rounds == 2 && d.tails == 1
+    }
+}

@@ -1,0 +1,401 @@
+/// Compiler and prover of the fixed machine. It lowers the straight-line n20 verifier directly into rows. [[rvm.Var]] is
+/// only a compile-time identity. No identity of a variable enters the AIR.
+namespace rvm.fixed
+
+const ROWS: u64 = 1 << LOG
+
+/// An occurrence of the variable `own` in a wired port, on the cycle of `id`. `order` counts all occurrences.
+@derive(Copy, Eq, Ord)
+struct Use { id: rvm.Var, own: rvm.Var, order: u64, slot: u64 }
+
+/// The table in column-major order, and every use of a variable.
+struct Builder { values: Vec<field.Fp>, uses: Vec<Use>, rows: Vec<field.Fp> }
+
+@inline
+fn Builder.set(mut b: Builder, row: u64, col: u64, x: field.Fp) { b.values[rvm.slot(row, col, LOG)] = x }
+
+@inline
+fn Builder.ext(mut b: Builder, row: u64, j: u64, x: field.Ef) { for k in 0..3u64 { b.set(row, 3 * j + k, x.c[k]) } }
+
+fn Builder.wire(mut b: Builder, c: rvm.Circuit, row: u64, j: u64, v: rvm.Var) {
+    b.uses.push(Use { id: v, own: v, order: b.uses.len(), slot: 16 * (row - FIRST) + j })
+    b.ext(row, j, c.get(v))
+}
+
+/// Write permutation `p` and give its output.
+fn Builder.permute(mut b: Builder, p: u64, input: [field.Fp; 16]) -> [field.Fp; 16] {
+    let t = transcript.poseidon2.Poseidon2.trace(input)
+    rvm.lay_out(mut b.rows, input, t.states, t.partial)
+    for r in 0..3u64 { for c in 0..rvm.COLS { b.values[rvm.slot(3 * p + r, c, LOG)] = b.rows[rvm.COLS * r + c] } }
+    t.states[7]
+}
+
+/// The transcript and the Merkle chains.
+fn Builder.hashes(mut b: Builder, c: rvm.Circuit) {
+    b.permute(0, [field.Fp.ZERO; 16])
+    for j in 0..c.blocks.len() {
+        b.permute(TAPE + j, c.blocks[j])
+        for k in 0..4u64 {
+            b.wire(c, FIRST + j / 2, 8 * (j % 2) + k, rvm.Var.new(.TapeIn, 4 * j + k))
+            b.wire(c, FIRST + j / 2, 8 * (j % 2) + 4 + k, rvm.Var.new(.TapeOut, 4 * j + k))
+        }
+    }
+    for j in 0..c.chain.len() {
+        let link = c.chain[j]
+        b.permute(CHAIN + j, link.input)
+        let r = 3 * (CHAIN + j) - 1
+        if link.node is .Some(bits) {
+            b.set(r, rvm.p2.NODE, field.Fp.ONE)
+            b.set(r, rvm.p2.BITS, rvm.small(bits & 1))
+            b.set(r, rvm.p2.BITS + 1, rvm.small(bits >> 1))
+        } else if !link.first {
+            b.set(r, rvm.p2.ABSORB, field.Fp.ONE)
+        }
+        if link.base { b.set(r, rvm.p2.NEXT_GENERATOR, field.Fp.ONE) }
+        if !link.first {
+            b.set(r, rvm.p2.NEXT_POINT, link.point)
+            b.set(r, rvm.p2.NEXT_GENERATOR, link.generator)
+        }
+        b.set(r + 3, rvm.p2.IN_LEAF, if link.node.is_none() && !link.base { field.Fp.ONE } else { field.Fp.ZERO })
+        b.set(r + 3, rvm.p2.INDEX, link.index)
+        b.set(r + 3, rvm.p2.POINT, link.point)
+        b.set(r + 3, rvm.p2.GENERATOR, link.generator)
+        b.set(r + 3, rvm.p2.NEXT_POINT, link.point)
+    }
+}
+
+/// The folds and their mirrored inputs.
+fn Builder.folds(mut b: Builder, c: rvm.Circuit) fails { rvm.RvmError } {
+    for j in 0..c.folds[0].len() + c.folds[1].len() {
+        let (r, base) = (FOLDS + 2 * j, j < 30)
+        let f = if base { c.folds[0][j] } else { c.folds[1][j - 30] }
+        for k in 0..if base { 12u64 } else { 16 } {
+            let (leaf, at) = if base { (k / 6, k % 6) } else { (0u64, k) }
+            let .Some(first) = f.leaves[leaf] else { fail .Statement }
+            b.ext(r, k, c.get(first.at(at)))
+            if j == 75 && k < 8 { b.wire(c, STEP, k, first.at(at)) }
+        }
+        if base { b.ext(r, 12, c.get(f.batch)) }
+        b.wire(c, QUERY + j, 12, if base { f.batch } else { rvm.Var.ZERO })
+        for k in 0..4u64 { b.ext(r, 16 + k, f.middle[k]) }
+        let data = [rvm.Var.ZERO; 12]
+        for k in 0..4u64 { data[k] = f.coins.at(k) }
+        data[4] = f.out
+        data[5] = f.index
+        for k in 0..2u64 {
+            if f.roots[k] is .Some(root) {
+                data[6 + 2 * k] = root
+                data[7 + 2 * k] = root.at(1)
+            }
+        }
+        data[10] = f.generator
+        data[11] = f.out.at(1)
+        for k in 0..12u64 {
+            b.wire(c, QUERY + j, k, data[k])
+            b.ext(r + 1, if k < 5 { k + 1 } else { k + 2 }, c.get(data[k]))
+        }
+        let x = field.Fp.COSET_SHIFT.mul(c.get(f.generator).c[0].pow(c.get(f.index).c[0].to_u64()))
+        b.set(r + 1, rvm.fold.X, x)
+        let .Some(y) = x.inv() else { fail .Relation }
+        for k in [0u64, 1, 2, rvm.fold.INVERSE8] {
+            b.set(r + 1, k, y)
+            y = y.square()
+        }
+    }
+}
+
+/// The digit rows and the powers, with their mirrored inputs.
+fn Builder.chips(mut b: Builder, c: rvm.Circuit) fails { rvm.RvmError } {
+    for j in 0..c.digit_rows.len() {
+        let (r, d) = (DIGITS + j, c.digit_rows[j])
+        b.wire(c, INDEX + j, 0, d.input)
+        b.wire(c, INDEX + j, 1, d.output)
+        b.ext(r, 0, c.get(d.input))
+        b.ext(r, 1, c.get(d.output))
+        let x = c.get(d.input).c[0].to_u64()
+        for k in 0..32u64 { b.set(r, rvm.digits.DIGITS + k, rvm.small((x >> (2 * k)) & 3)) }
+        let .Some(gap) = rvm.small(x >> 32).sub(rvm.small((1 << 32) - 1)).inv() else { fail .Relation }
+        b.set(r, rvm.digits.INVERSE, gap)
+        for k in rvm.digits.MIN..d.width { b.set(r, rvm.digits.WIDTH + k - rvm.digits.MIN, field.Fp.ONE) }
+    }
+    for j in 0..c.equalities.len() {
+        let (r, e) = (POWERS + j, c.equalities[j])
+        let (x, w, ends) = (c.get(e[1]), c.get(e[2]), [e[1], e[2], e[3], e[3].at(1)])
+        for k in 0..12u64 {
+            let v = if k < 8 { e[0].at(k) } else { ends[k - 8] }
+            b.wire(c, EQ + j, k, v)
+            b.ext(r, k, c.get(v))
+            if k >= 6 { continue }
+            w = w.mul(c.get(v).mul(x.sub_base(field.Fp.ONE)).add_base(field.Fp.ONE))
+            x = x.square()
+            if k % 2 == 1 {
+                b.ext(r, 12 + k / 2, x)
+                b.ext(r, 15 + k / 2, w)
+            }
+        }
+    }
+}
+
+fn Builder.arithmetic(mut b: Builder, c: rvm.Circuit) {
+    for j in 0..c.dots.len() { for k in 0..8u64 { b.wire(c, DOT + j / 2, 8 * (j % 2) + k, c.dots[j][k]) } }
+    for j in 0..c.sboxes.len() {
+        let g = c.sboxes[j]
+        let x = c.get(g[0]).add(c.get(g[1]))
+        b.ext(SBOX + j / 4, 12 + j % 4, x.square().mul(x))
+        for k in 0..3u64 { b.wire(c, SBOX + j / 4, 4 * k + j % 4, g[k]) }
+    }
+    for j in 0..c.gates.len() { for k in 0..4u64 { b.wire(c, GATES + j / 4, 4 * (j % 4) + k, c.gates[j][k]) } }
+    for k in 0..16u64 { b.wire(c, PUBLIC, k, rvm.Var.new(.Fixed, k)) }
+    for k in 0..256u64 { b.wire(c, CONST + k / 16, k % 16, rvm.Var.new(.Constant, k)) }
+}
+
+/// Close the cycles, and hash them and the constants. Unused ports are cycles of one slot. Real uses are grouped in their
+/// deterministic order, and every identity of the compiler is forgotten.
+fn Builder.image(mut b: Builder) -> transcript.poseidon2.Digest {
+    let (next, lanes) = (Vec.with_capacity<u64>(16 * (USED - FIRST)), Vec.with_capacity<field.Fp>(12 * HASH))
+    for j in 0..16 * (USED - FIRST) { next.push(j) }
+    let (uses, first) = (std.mem.take(mut b.uses), 0u64)
+    for j in 0..uses.len() {
+        if j + 1 < uses.len() && uses[j + 1].id == uses[first].id {
+            next[uses[j].slot] = uses[j + 1].slot
+        } else {
+            next[uses[j].slot] = uses[first].slot
+            first = j + 1
+        }
+    }
+    for j in 0..next.len() { b.set(FIRST + j / 16, 48 + j % 16, rvm.small(next[j])) }
+    for j in 0..next.len() / 4 {
+        lanes.push(rvm.small(next[4 * j] | next[4 * j + 1] << 16 | next[4 * j + 2] << 32 | next[4 * j + 3] << 48))
+    }
+    for k in 0..256u64 { lanes.push(b.values[rvm.slot(CONST + k / 16, 3 * (k % 16), LOG)]) }
+    let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    state[12] = rvm.HASH_TAG
+    for p in 0..HASH {
+        for i in 0..12u64 { state[i] = lanes[12 * p + i] }
+        state = b.permute(p + 1, state)
+    }
+    // The tape begins on the last permutation of the image. Its rate has no consumers in the circuit and occupies four
+    // cycles of one slot.
+    for k in 0..12u64 { b.set(FIRST, 12 + k, state[k]) }
+    transcript.poseidon2.Digest { lanes: [state[0], state[1], state[2], state[3]] }
+}
+
+/// Place a verifier circuit. Rejects any other shape.
+fn lower(move c: rvm.Circuit) -> (Vec<field.Fp>, transcript.poseidon2.Digest) fails { rvm.RvmError } {
+    // Pure copies of zero, including transcript padding, need no gate here. Every occurrence joins the permanent cycle of
+    // zero. Only identities of the compiler take part, never values of the witness.
+    let zeros = c.take_zero_copies()
+    // A final empty block exposes the last draw on the preceding row.
+    if c.blocks.len() + 1 != CHAIN - TAPE || c.chain.len() != FOLDS / 3 - CHAIN || c.folds[0].len() != 30
+        || c.folds[1].len() != 46 || c.digit_rows.len() != POWERS - DIGITS || c.equalities.len() != FIRST - POWERS
+        || rvm.ceil_div(c.dots.len(), 2) != SBOX - DOT || rvm.ceil_div(c.sboxes.len(), 4) != GATES - SBOX
+        || c.gates.len() > (PUBLIC - GATES) * 4 || c.constant_count() > 16 * (STEP - CONST)
+    {
+        fail .Statement
+    }
+    // Group digit rows by width, so that all index and work checks are contiguous. The wiring keeps every digit linked to
+    // its original draw.
+    c.sort_digits()
+    c.absorb([field.Ef.ZERO; 4])
+    let b = Builder {
+        values: Vec.filled(rvm.COLS * ROWS, field.Fp.ZERO), uses: [], rows: Vec.filled(3 * rvm.COLS, field.Fp.ZERO),
+    }
+    b.hashes(c)
+    b.folds(c)?
+    b.chips(c)?
+    b.arithmetic(c)
+    // The uses of zeros follow those of the constant, in the order of their variables.
+    for i in 0..b.uses.len() {
+        let found: Option<u64> = try zeros.binary_search(b.uses[i].own)
+        if found.is_some() { b.uses[i].id = rvm.Var.ZERO }
+    }
+    b.uses.sort()
+    let digest = b.image()
+    (b.values, digest)
+}
+
+/// Directly lower the n20 verifier, keeping the program digest private. Gives the outer statement and the table. Rejects a
+/// malformed n20 proof or any change in the fixed wiring image.
+pub fn materialize(
+    program: transcript.poseidon2.Digest, public: statement.PublicInputs, bytes: [u8],
+) -> (statement.PublicInputs, Vec<field.Fp>) fails { rvm.RvmError } {
+    let key = rvm.Key { program, policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20 }
+    rvm.verify(key, public, bytes)?
+    materialize_proved(key, public, bytes)?
+}
+
+/// Lower a freshly generated n20 proof for recursive proving. The caller must verify the final proof before releasing it.
+/// Rejects a wrong key, a malformed proof or a changed wiring image.
+pub fn materialize_proved(
+    key: rvm.Key<rvm.Layout>, public: statement.PublicInputs, bytes: [u8],
+) -> (statement.PublicInputs, Vec<field.Fp>) fails { rvm.RvmError } {
+    if key.policy != rvm.Policy.SHRINK_N20 || key.layout != rvm.Layout.SHRINK_N20 { fail .Statement }
+    let reader = rvm.recursion.ProofReader.new(bytes)
+    let (outer, c) = rvm.recursion.shrink(key, public, mut reader)?
+    let (values, digest) = lower(c)?
+    if digest != IMAGE { fail .Statement }
+    (outer, values)
+}
+
+/// Columns of the folded evaluation table: the openings, then the selectors.
+const WIDTH: u64 = rvm.MAIN_OPENINGS + COUNT
+/// Rows in one task.
+const PART: u64 = 32
+
+fn extended(mut a: [field.Ef], table: [field.Fp], i: u64) {
+    for k in 0..rvm.MAIN_OPENINGS {
+        let row = i + k / rvm.COLS
+        a[k] = if row < ROWS { field.Ef.from_base(table[rvm.slot(row, k % rvm.COLS, LOG)]) } else { field.Ef.ZERO }
+    }
+    let s = at_row(i)
+    for k in 0..COUNT { a[rvm.MAIN_OPENINGS + k] = s[k] }
+}
+
+/// The selectors of a row of the folded table.
+@inline
+fn flags_of(a: [field.Ef]) -> [field.Ef; 37] {
+    let s = [field.Ef.ZERO; 37]
+    for k in 0..COUNT { s[k] = a[rvm.MAIN_OPENINGS + k] }
+    s
+}
+
+/// All rows with their selectors.
+fn extended_rows(table: [field.Fp]) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    let rows = Vec.filled(WIDTH * ROWS, field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut rows, WIDTH * PART) { part, mut rows =>
+        for i in 0..PART { extended(mut rows[WIDTH * i..WIDTH * (i + 1)], table, PART * part + i) }
+    }
+    rows
+}
+
+/// The leaves of the lookup argument.
+fn copies(rows: [field.Ef], bus: [field.Ef; 2]) -> Vec<[field.Ef; 2]> needs { std.tasks.Tasks } {
+    let leaves = Vec.filled(ROWS * rvm.gkr.LEAVES, [field.Ef.ZERO, field.Ef.ONE])
+    std.tasks.par_for_chunks_mut(mut leaves, rvm.gkr.LEAVES * PART) { part, mut leaves =>
+        for i in 0..PART {
+            let a = rows[WIDTH * (PART * part + i)..WIDTH * (PART * part + i + 1)]
+            let t = links(rvm.Row.single(a[..rvm.MAIN_OPENINGS]), flags_of(a), bus)
+            for k in 0..24u64 { leaves[rvm.gkr.LEAVES * i + k] = [t.num[k], t.den[k]] }
+        }
+    }
+    leaves
+}
+
+fn fold_rows(mut out: [field.Ef], rows: [field.Ef], r: field.Ef) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, WIDTH * PART) { part, mut out =>
+        for i in 0..out.len() / WIDTH {
+            let at = 2 * WIDTH * (PART * part + i)
+            for k in 0..WIDTH {
+                let low = rows[at + k]
+                out[WIDTH * i + k] = low.add(r.mul(rows[at + WIDTH + k].sub(low)))
+            }
+        }
+    }
+}
+
+/// Weighted sums of a round at `0, 1, ..., 8`, without the one at `omit`.
+fn samples(rows: [field.Ef], eq: [field.Ef], c: Coins, omit: u64) -> [field.Ef; 9] needs { std.tasks.Tasks } {
+    let size = PART / 4
+    let partial = Vec.filled(9 * ((eq.len() + size - 1) / size), field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut partial, 9) { part, mut sums =>
+        let (at, step) = ([field.Ef.ZERO; 121], [field.Ef.ZERO; 121])
+        for i in part * size..std.num.min((part + 1) * size, eq.len()) {
+            let base = 2 * WIDTH * i
+            for k in 0..WIDTH {
+                at[k] = rows[base + k]
+                step[k] = rows[base + WIDTH + k].sub(at[k])
+            }
+            for x in 0..9u64 {
+                if x > 0 { field.advance(mut at, step) }
+                if x == omit { continue }
+                sums[x] = sums[x].add(eq[i].mul(evaluate(rvm.Row.single(at[..rvm.MAIN_OPENINGS]), flags_of(at), c)))
+            }
+        }
+    }
+    rvm.sum_samples(partial)
+}
+
+/// One-tree machine reduction, before opening its commitment.
+pub struct OneTreePrefix {
+    /// Private lookup and zerocheck messages.
+    pub bytes: Vec<u8>
+    /// Capacity after absorbing the openings.
+    pub state: transcript.poseidon2.Digest
+    /// Public challenges and openings in transcript order.
+    pub public: Vec<field.Ef>
+    /// Linear claim coefficients on the table in column-major order.
+    pub weights: Vec<field.Ef>
+    /// Claimed inner product.
+    pub value: field.Ef
+}
+
+/// Prove the copy sum and the row identities. The caller supplies the seed *after* the BEEP commitment and its four DEEP
+/// answers. Only private GKR and zerocheck messages appear in the returned `bytes`. The public PCS reduction already binds
+/// the seed and the 84 openings. Rejects a false trace, a degenerate challenge or malformed input.
+pub fn prefix(
+    public: statement.PublicInputs, table: [field.Fp], seed: transcript.poseidon2.Digest,
+) -> OneTreePrefix needs { std.tasks.Tasks, transcript.Phases, rvm.Accelerator } fails { rvm.RvmError } {
+    if table.len() != rvm.COLS * ROWS { fail .Statement }
+    let (words, t) = (rvm.public_words(public), rvm.fresh_channel())
+    rvm.absorb(mut t, message(words))?
+    let cells = rvm.digest_cells(seed)
+    rvm.absorb(mut t, [cells[0], cells[1], field.Ef.from_u64(COMMIT_TAG)])?
+    let bus = [field.Ef.ZERO; 2]
+    rvm.challenges(mut t, mut bus)?
+    let phase = transcript.phase("gkr")
+    defer phase.finish()
+    let (bytes, rows) = (Vec.with_capacity<u8>(1 << 14), extended_rows(table))
+    let leaf = rvm.gkr.prove(mut t, mut bytes, copies(rows, bus), LOG, field.Ef.ZERO, true)?
+    let alpha = rvm.challenge(mut t)?
+    let coins = Coins.new(words, bus, alpha, rvm.batch_at(leaf.term, leaf.lambda))
+    let published = Vec.with_capacity<field.Ef>(MACHINE)
+    rvm.extend(mut published, bus)
+    rvm.extend(mut published, leaf.term)
+    rvm.extend(mut published, [leaf.lambda, alpha])
+    phase.next("zc")
+    let claim = rvm.native.leaf_weight(alpha).mul(leaf.claim)
+    let job = rvm.Job.Fixed(table, words, bus, alpha, coins.weights)
+    let session = rvm.start_rows(ROWS, job, [])?
+    let made = try zerocheck(mut t, mut bytes, mut published, move rows, leaf.row[..LOG], coins, mut claim, mut session)
+    if session is .Some(id) { rvm.Accelerator.close(id) }
+    let openings = made?
+    rvm.extend(mut published, openings)
+    rvm.absorb(mut t, openings)?
+    let eta = rvm.challenge(mut t)?
+    published.push(eta)
+    if terminal(words, published) != claim { fail .Relation }
+    let weights = rvm.Weights.new(published.view_of()[9..9 + LOG], eta).dense()
+    OneTreePrefix { bytes, state: t.capacity(), public: published, weights, value: rvm.horner(openings, eta) }
+}
+
+/// The rounds over the rows. Publishes the point and gives the openings.
+fn zerocheck(
+    mut t: transcript.poseidon2.StageA, mut bytes: Vec<u8>, mut published: Vec<field.Ef>, move all: Vec<field.Ef>,
+    target: [field.Ef], coins: Coins, mut claim: field.Ef, mut session: Option<u64>,
+) -> Vec<field.Ef> needs { std.tasks.Tasks, rvm.Accelerator } fails { rvm.RvmError } {
+    let (rows, eq) = (all, rvm.eq_table(target[1..]))
+    for j in 0..LOG {
+        if j > 0 { rvm.halve(mut eq) }
+        // The claim supplies one end point. The terminal equation checks it.
+        let omit = if target[j] != field.Ef.ZERO { 1u64 } else { 0 }
+        let values = if session is .Some(id) {
+            rvm.Accelerator.samples(id, eq, if omit == 1 { 2 } else { 1 })?
+        } else {
+            samples(rows, eq, coins, omit)
+        }
+        rvm.complete_samples(mut values, claim, target[j])
+        rvm.push_message(mut bytes, mut values)?
+        let r = rvm.sumcheck_round(mut t, values[1..], target[j], mut claim)?
+        published.push(r)
+        if session.is_some() {
+            rows.truncate(WIDTH * eq.len())
+            rvm.fold_session(mut session, r, eq.len(), mut rows)?
+        } else {
+            let next = Vec.filled(WIDTH * eq.len(), field.Ef.ZERO)
+            fold_rows(mut next, rows, r)
+            rows = move next
+        }
+    }
+    rows.truncate(rvm.MAIN_OPENINGS)
+    rows
+}

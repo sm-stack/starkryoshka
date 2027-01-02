@@ -1,0 +1,298 @@
+/// Dedicated four-table protocol. The fixed program is paired with main, and the two late commitments are paired in a
+/// separate WHIR session. The existing one- and two-table transcripts do not enter this namespace.
+namespace rvm.late
+
+/// `Q_m` has 63 x 3 coefficients followed by `Q_n` with 127 x 2.
+pub const QUOTIENT: u64 = 443
+/// Openings of one table: the columns of a row, then the leading columns of the next one.
+pub const OPENINGS: u64 = rvm.MAIN_OPENINGS
+/// Openings of all tables in a row: fixed, main, late-1 and late-2.
+pub const ROW: u64 = 4 * OPENINGS
+
+/// Root and first coefficient (the WHIR point claim at zero).
+@derive(Copy, Eq, Show)
+pub struct Commitment { pub root: transcript.poseidon2.Digest, pub first: field.Fp }
+
+/// Registration inputs. The admitted shape belongs to the relation, never to the supplied proof.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    /// Binary guest commitment.
+    pub bytecode: transcript.poseidon2.Digest
+    /// Exact upstream IV bytes.
+    pub iv: [u8; 32]
+    /// Authenticated wiring table.
+    pub fixed: Commitment
+}
+
+fn describe(parts: [[u8]]) -> transcript.poseidon2.Digest fails { rvm.RvmError } {
+    transcript.poseidon2.StageA.description(parts) catch { _ => fail .Transcript }
+}
+
+/// Fixed program identity for the innermost I-5 step. Rejects an invalid description.
+pub fn Key.program<A: Air>(k: Key, air: A) -> transcript.poseidon2.Digest fails { rvm.RvmError } {
+    let vk = k.vk(air)?
+    describe([b"starkryoshka/leanvm/program/v2", vk])?
+}
+
+/// Canonical program key for registration. Rejects an invalid description.
+pub fn Key.vk<A: Air>(k: Key, air: A) -> [u8; 32] fails { rvm.RvmError } {
+    let (p, shape, root, first) = (air.schedule(), air.shape(), k.fixed.root.encode(), k.fixed.first.to_be_bytes())
+    let (degree, rate) = (transcript.be4(p.log_degree), transcript.be4(p.log_inv_rate))
+    let policy = describe([
+        b"starkryoshka/leanvm/policy/v2", shape, degree, rate, p.folding_factors.list(), p.domain_shrink.list(),
+        p.num_queries.list(), p.grinding_bits_queries.list(), p.num_ood_samples.list(), root, first,
+    ])?
+    let (bytecode, policy) = (k.bytecode.encode(), policy.encode())
+    describe([b"starkryoshka/leanvm/vk/v2", bytecode, k.iv, policy])?.encode()
+}
+
+/// Lookup challenges, including the powers needed to fingerprint a bit decomposition. The tuple discriminator uses the
+/// constant term.
+@derive(Copy)
+pub struct Lookup<V> {
+    /// `beta^0` through `beta^192`.
+    pub powers: [V; 193]
+    /// Pole.
+    pub gamma: V
+}
+
+pub fn Lookup.new<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, beta: V, gamma: V) -> Lookup<V> {
+    let powers = [a.one(); 193]
+    for i in 1..193u64 { powers[i] = a.mul(powers[i - 1], beta) }
+    Lookup { powers, gamma }
+}
+
+/// Coins available after main, before any quotient coefficient.
+@derive(Copy)
+pub struct Early<V> {
+    /// Main bus.
+    pub bus: Lookup<V>
+    /// Node batching scalar.
+    pub rho: V
+}
+
+/// Coins and public evaluation available for the first late table.
+@derive(Copy)
+pub struct Point<V> {
+    /// Main-table challenges.
+    pub early: Early<V>
+    /// Binary word variable.
+    pub z: V
+    /// Cubic extension variable.
+    pub w: V
+    /// `Q*_m(z,w)m(z) + Q*_n(z,w)n(w)`.
+    pub quotient: V
+}
+
+/// A polynomial in `z` and `w` from its coefficients, rows of `stride` powers of `z`.
+fn bivariate<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, c: [V], stride: u64, z: V, w: V) -> V {
+    let (zero, rows) = (a.zero(), c.len() / stride)
+    let sum = zero
+    for i in 0..rows {
+        let value = zero
+        for j in 0..stride { value = a.fma(value, z, c[(rows - i) * stride - 1 - j]) }
+        sum = a.fma(sum, w, value)
+    }
+    sum
+}
+
+pub fn Point.new<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, early: Early<V>, z: V, w: V, coefficients: [V],
+) -> Point<V> requires coefficients.len() == QUOTIENT {
+    let (zero, one) = (a.zero(), a.one())
+    let qm = bivariate(mut a, coefficients[..189], 63, z, w)
+    let qn = bivariate(mut a, coefficients[189..], 127, z, w)
+    let z2 = a.mul(z, z)
+    let z3 = a.mul(z2, z)
+    let z4 = a.mul(z2, z2)
+    let z64 = z4
+    for _ in 0..4u64 { z64 = a.mul(z64, z64) }
+    let mx = a.sum([z64, z4, z3, z, one])
+    let w2 = a.mul(w, w)
+    let w3 = a.mul(w2, w)
+    let ny = a.sum([w3, w, one])
+    let quotient = a.dot([(qm, mx), (qn, ny)], zero)
+    Point { early, z, w, quotient }
+}
+
+/// Public inputs to the constraint evaluator.
+@derive(Copy)
+pub struct Relation<V> {
+    /// First round and quotient.
+    pub point: Point<V>
+    /// Independent lookup challenges after late-1.
+    pub bus: Lookup<V>
+    /// Constraint batch sampled after late-2.
+    pub alpha: V
+    /// The nine public statement words.
+    pub public: [V; 9]
+}
+
+/// Dedicated relation, fixed by the verifier. Each constraint has row degree at most eight and batch degree below 4096.
+///
+/// A row is a flat slice of [[ROW]] values: table `t` has its column `c` at `OPENINGS * t + c`. As in [[rvm.Air]], write the
+/// two evaluations with one generic function.
+pub trait Air {
+    /// Identifier fixed at circuit construction, checked by both verifiers.
+    fn zkvm_id(m: Self) -> statement.ZkVmId
+    /// Fixed WHIR profile for both pairs, shared by key derivation and verification.
+    fn schedule(m: Self) -> whir.WhirParams
+    /// Canonical, length-framed description of this relation and admitted shapes, and the circuit version.
+    fn shape(m: Self) -> Vec<u8>
+    /// One batched polynomial on the four table openings.
+    fn evaluate(m: Self, row: [field.Ef], r: Relation<field.Ef>) -> field.Ef
+    fn evaluate_cell(m: Self, mut c: rvm.Circuit, row: [rvm.Var], r: Relation<rvm.Var>) -> rvm.Var
+    /// Prover samples on `at + j * step`. At round zero (`omit == 2`) both endpoints vanish. Otherwise Gruen's claim supplies
+    /// the omitted endpoint.
+    fn samples(m: Self, mut at: [field.Ef], step: [field.Ef], r: Relation<field.Ef>, omit: u64) -> [field.Ef; 9] {
+        let out: [field.Ef; 9] = [field.Ef.ZERO; 9]
+        for i in 0..=rvm.DEGREE {
+            if i != 0 { field.advance(mut at, step) }
+            if i == omit && omit < 2 || omit == 2 && i < 2 { continue }
+            out[i] = m.evaluate(at, r)
+        }
+        out
+    }
+}
+
+/// The relation of `A` with more work per query round: `whir.DUAL_N25_WORK18` in place of `whir.DUAL_N25` and
+/// `whir.DUAL_N26_WORK22` in place of `whir.DUAL_N26`. First proofs below an aggregate of four need it.
+///
+/// Tables, constraints and their shape are those of `A`, and so is the fixed commitment. [[Key.vk]] hashes the work of every
+/// round, so the same client has another key and program here. A proof for one never verifies for the other.
+@derive(Copy, Eq)
+pub struct MoreWork<A> { priv air: A, priv schedule: whir.WhirParams }
+
+/// Gives none for a relation with any other schedule.
+pub fn MoreWork.new<A: Air + std.Copy>(air: A) -> Option<MoreWork<A>> {
+    let own = air.schedule()
+    if own == whir.DUAL_N25 { return .Some(MoreWork { air, schedule: whir.DUAL_N25_WORK18 }) }
+    if own == whir.DUAL_N26 { return .Some(MoreWork { air, schedule: whir.DUAL_N26_WORK22 }) }
+    .None
+}
+
+impl<A: Air> Air for MoreWork<A> {
+    fn zkvm_id(m: MoreWork<A>) -> statement.ZkVmId { m.air.zkvm_id() }
+    fn schedule(m: MoreWork<A>) -> whir.WhirParams { m.schedule }
+    fn shape(m: MoreWork<A>) -> Vec<u8> { m.air.shape() }
+    fn evaluate(m: MoreWork<A>, row: [field.Ef], r: Relation<field.Ef>) -> field.Ef { m.air.evaluate(row, r) }
+    fn evaluate_cell(m: MoreWork<A>, mut c: rvm.Circuit, row: [rvm.Var], r: Relation<rvm.Var>) -> rvm.Var {
+        m.air.evaluate_cell(mut c, row, r)
+    }
+    fn samples(
+        m: MoreWork<A>, mut at: [field.Ef], step: [field.Ef], r: Relation<field.Ef>, omit: u64,
+    ) -> [field.Ef; 9] { m.air.samples(mut at, step, r, omit) }
+}
+
+fn begin<A: Air>(air: A, key: Key, public: statement.PublicInputs) -> transcript.poseidon2.StageA fails { rvm.RvmError } {
+    if public.zkvm_id != air.zkvm_id() || public.program_vkey != key.vk(air)? { fail .Statement }
+    let t = rvm.fresh_channel()
+    rvm.absorb(mut t, rvm.lift(key.program(air)?))?
+    rvm.absorb(mut t, rvm.lifted(rvm.public_words(public)))?
+    t
+}
+
+/// Bind a commitment. The backend has no labels, so each phase has its tag in the message.
+fn table(mut t: transcript.poseidon2.StageA, index: u64, c: Commitment) {
+    let (z, d) = (field.Fp.ZERO, c.root.lanes)
+    t.absorb_base_fields([d[0], d[1], d[2], d[3], z, z, c.first, z, z, field.Fp.from_u64(index)])
+}
+
+fn main_coins(mut t: transcript.poseidon2.StageA, main: Commitment) -> Early<field.Ef> fails { rvm.RvmError } {
+    table(mut t, 1, main)
+    let (c, a) = ([field.Ef.ZERO; 3], rvm.Native {})
+    rvm.challenges(mut t, mut c)?
+    Early { bus: Lookup.new(mut a, c[0], c[1]), rho: c[2] }
+}
+
+fn bind_quotient(mut t: transcript.poseidon2.StageA, q: [field.Ef]) -> [field.Ef; 2] fails { rvm.RvmError } {
+    let z = field.Fp.ZERO
+    t.absorb_base_fields([field.Fp.from_u64(2), z, z, field.Fp.from_u64(QUOTIENT)])
+    rvm.absorb(mut t, q)?
+    let c: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    rvm.challenges(mut t, mut c)?
+    c
+}
+
+fn second_bus(mut t: transcript.poseidon2.StageA, late: Commitment) -> Lookup<field.Ef> fails { rvm.RvmError } {
+    table(mut t, 3, late)
+    let (c, a) = ([field.Ef.ZERO; 2], rvm.Native {})
+    rvm.challenges(mut t, mut c)?
+    Lookup.new(mut a, c[0], c[1])
+}
+
+fn finish(
+    mut t: transcript.poseidon2.StageA, public: statement.PublicInputs, point: Point<field.Ef>, bus: Lookup<field.Ef>,
+    late: Commitment,
+) -> Relation<field.Ef> fails { rvm.RvmError } {
+    table(mut t, 4, late)
+    Relation { point, bus, alpha: rvm.challenge(mut t)?, public: rvm.lifted(rvm.public_words(public)) }
+}
+
+/// Bind the openings. Gives the batching coin and the context of the first pair.
+fn batch(mut t: transcript.poseidon2.StageA, open: [field.Ef]) -> (field.Ef, transcript.poseidon2.Digest) fails { rvm.RvmError } {
+    rvm.absorb(mut t, open)?
+    let eta = rvm.challenge(mut t)?
+    t.absorb_base_fields([field.Fp.from_u64(5)])
+    (eta, t.capacity())
+}
+
+/// The context of the second pair, after the state of the first.
+fn continuation(state: transcript.poseidon2.Digest) -> transcript.poseidon2.Digest {
+    let t = transcript.poseidon2.StageA.new(state)
+    t.absorb_base_fields([field.Fp.from_u64(6)])
+    t.capacity()
+}
+
+/// The claims of both openings.
+struct Batch { policy: whir.WhirParams, point: [field.Ef], eta: field.Ef, open: [field.Ef], commitments: [Commitment; 4] }
+
+/// The batched openings of one table.
+fn Batch.claim(b: Batch, index: u64) -> field.Ef { rvm.horner(b.open[OPENINGS * index..OPENINGS * (index + 1)], b.eta) }
+
+fn Batch.verify_pair(
+    b: Batch, index: u64, context: transcript.poseidon2.Digest, bytes: [u8],
+) -> transcript.poseidon2.Digest fails { rvm.RvmError } {
+    let (setup, witness) = (b.commitments[index], b.commitments[index + 1])
+    let dual = whir.Dual {
+        context, witness_root: witness.root, setup_root: setup.root, first_witness: field.Ef.from_base(witness.first),
+        first_setup: field.Ef.from_base(setup.first), value_witness: b.claim(index + 1), value_setup: b.claim(index),
+    }
+    whir.verify_direct_dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+        b.policy, dual, bytes, { coins, poly => Result.Ok(rvm.functional(b.point, b.eta, coins).mul(poly[0])) },
+    ) catch { _ => fail .Whir }
+}
+
+fn read_commitment(mut input: rvm.Reader) -> Commitment fails { rvm.RvmError } {
+    Commitment { root: input.digest()?, first: input.word()? }
+}
+
+/// Verify both commitment pairs and the intervening sumcheck. The verifier alone selects the relation and parameters.
+///
+/// Rejects a different key, malformed input, a failed relation or an invalid opening.
+pub fn verify<A: Air>(air: A, key: Key, public: statement.PublicInputs, proof: [u8]) fails { rvm.RvmError } {
+    let (policy, input) = (air.schedule(), rvm.Reader.new(proof))
+    let t = begin(air, key, public)?
+    let main = read_commitment(mut input)?
+    let early = main_coins(mut t, main)?
+    let q = Vec.filled(QUOTIENT, field.Ef.ZERO)
+    input.fields(mut q)?
+    let (a, at) = (rvm.Native {}, bind_quotient(mut t, q)?)
+    let coins = Point.new(mut a, early, at[0], at[1], q)
+    let first = read_commitment(mut input)?
+    let bus = second_bus(mut t, first)?
+    let second = read_commitment(mut input)?
+    let relation = finish(mut t, public, coins, bus, second)?
+    let (row, n, claim) = ([field.Ef.ZERO; 20], policy.log_degree.to_u64() - rvm.COL_LOG, field.Ef.ZERO)
+    rvm.challenges(mut t, mut row[..n])?
+    rvm.zerocheck_rounds(mut t, mut input, mut row[..n], mut claim)?
+    let open = Vec.filled(ROW, field.Ef.ZERO)
+    input.fields(mut open)?
+    if air.evaluate(open, relation) != claim { fail .Relation }
+    let (eta, context) = batch(mut t, open)?
+    let split = input.length()?
+    if proof.len() - input.at < split { fail .Encoding }
+    let b = Batch { policy, point: row[..n], eta, open: open[..], commitments: [key.fixed, main, first, second] }
+    let state = b.verify_pair(2, context, proof[input.at..input.at + split])?
+    let _ = b.verify_pair(0, continuation(state), proof[input.at + split..])?
+}

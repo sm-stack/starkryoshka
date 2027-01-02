@@ -1,0 +1,29 @@
+namespace rvm
+
+test "helpers agree with their definitions" {
+    provide { std.tasks.PoolTasks } {
+        let point = [field.Ef.from_u64(3), field.Ef.from_u64(5), field.Ef.from_u64(7)]
+        let t = eq_table(point)
+        assert t.len() == 8
+        for i in 0..8u64 {
+            let want = field.Ef.ONE
+            for b in 0..3u64 { want = want.mul(if (i >> b) & 1 == 1 { point[b] } else { field.Ef.ONE.sub(point[b]) }) }
+            assert t[i] == want
+        }
+        // The parallel path extends the serial one by one variable.
+        let point: Vec<field.Ef> = []
+        for i in 0..=SERIAL_VARS { point.push(field.Ef.new(small(3 * i + 2), small(i * i), small(7))) }
+        let half = eq_table(point.view_of()[..SERIAL_VARS])
+        let (full, last) = (eq_table(point), point[SERIAL_VARS])
+        assert full.len() == 2 * half.len()
+        for i in 0..half.len() {
+            assert full[i] == half[i].mul(field.Ef.ONE.sub(last))
+            assert full[half.len() + i] == half[i].mul(last)
+        }
+        // 2 + 3x + 5x^2 at 0, 1, 2, 3.
+        let v: [field.Ef; 4] = [field.Ef.ZERO; 4]
+        for x in 0..4u64 { v[x] = field.Ef.from_u64(2 + 3 * x + 5 * x * x) }
+        assert interpolate(mut v).is_some()
+        for (got, want) in [(v[0], 2u64), (v[1], 3), (v[2], 5), (v[3], 0)] { assert got == field.Ef.from_u64(want) }
+    }
+}

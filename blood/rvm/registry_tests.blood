@@ -1,0 +1,164 @@
+namespace rvm
+
+/// A file with the statement of a proof: the zkVM byte, the program key and the output hash.
+fn statement_file(bytes: [u8]) -> statement.PublicInputs fails { RvmError } {
+    if bytes.len() != 65 || bytes[0] != statement.ZkVmId.LeanVm.to_u8() { fail .Encoding }
+    let p = statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: [0; 32], public_values_hash: [0; 32] }
+    for i in 0..32u64 {
+        p.program_vkey[i] = bytes[1 + i]
+        p.public_values_hash[i] = bytes[33 + i]
+    }
+    p
+}
+
+fn digest_file(bytes: [u8]) -> transcript.poseidon2.Digest fails { RvmError } {
+    if bytes.len() != 32 { fail .Encoding }
+    let b: [u8; 32] = [0; 32]
+    for i in 0..32u64 { b[i] = bytes[i] }
+    words_of(b)
+}
+
+test "chain statement fixtures" {
+    let machine = recursion.shrink_key(Policy.SHRINK_N20, adapter_key()?)?
+    let shrunk = recursion.outer_statement(adapter_key()?, sample_statement())
+    let core = recursion.outer_statement(machine, shrunk)
+    provide { std.sys.Host } {
+        assert statement_file(fixture("shrink_n20.statement")?)? == shrunk
+        assert statement_file(fixture("core_n19.statement")?)? == core
+        assert digest_file(fixture("shrink_n20.program")?)? == machine.program
+    }
+}
+
+/// The key `b` with lane `at` replaced.
+fn with_lane(b: [u8; 32], at: u64, v: u64) -> [u8; 32] {
+    let out = b
+    put_lane(mut out, at, v)
+    out
+}
+
+@overflow(wrap)
+fn xorshift(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+/// Differential vectors of the L1 registry (`tarn/l1-verifier/contracts/registry`): depth 2 and 3 chains from the production
+/// fixtures, an aliased key and field-boundary lanes. The same text as the Rust crate writes.
+fn registry_vectors(shrink: transcript.poseidon2.Digest) -> str fails { RvmError } {
+    let (adapter, third, vk) = (adapter_key()?.program, CORE_SHRINK.program, sample_statement().program_vkey)
+    let (small, alias, top) = (with_lane(vk, 2, 7), with_lane(vk, 2, field.MODULUS + 7), [0xffu8; 32])
+    let (two, three) = ([adapter, shrink], [adapter, shrink, third])
+    assert canonical(alias) == small
+    assert registry.chain_vkey(two, alias) == registry.chain_vkey(two, small)
+    // The dedicated chain of the counter.
+    let counter = example.PROGRAM
+    let counter_key = Key { policy: Policy.BRIDGE_N22, layout: example.Counter { row_log: 16 }, program: counter }
+    let counter_shrink = recursion.shrink_key(Policy.SHRINK_N20, counter_key)?.program
+    let counter_vk = example.statement_of(5, 1 << 16).program_vkey
+    let entries: [(str, [u8; 32])] = [
+        ("adapter", adapter.encode()), ("shrink", shrink.encode()), ("third", third.encode()), ("vk", vk),
+        ("step", registry.step(adapter, vk)), ("v2", registry.chain_vkey(two, vk)), ("v3", registry.chain_vkey(three, vk)),
+        ("small", small), ("alias", alias), ("vSmall", registry.chain_vkey(two, small)), ("top", top),
+        ("topCanonical", canonical(top)), ("vTop", registry.chain_vkey(two, top)), ("counterAdapter", counter.encode()),
+        ("counterShrink", counter_shrink.encode()), ("counterVk", counter_vk),
+        ("vCounter", registry.chain_vkey([counter, counter_shrink], counter_vk)),
+    ]
+    // 256 random steps with canonical programs and keys with any lanes, every fourth with a lane in the aliased range.
+    let (state, lists): (u64, [str; 3]) = (0x9e37_79b9_7f4a_7c15, ["", "", ""])
+    for i in 0..256u64 {
+        let (program, key): (transcript.poseidon2.Digest, [u8; 32]) = (transcript.poseidon2.Digest.ZERO, [0; 32])
+        for k in 0..4u64 { program.lanes[k] = field.Fp.from_u64(xorshift(mut state)) }
+        for k in 0..4u64 { put_lane(mut key, k, xorshift(mut state)) }
+        if i % 4 == 0 { put_lane(mut key, i / 4 % 4, field.MODULUS + xorshift(mut state) % ((1 << 32) - 1)) }
+        let values = [program.encode(), key, registry.step(program, key)]
+        for k in 0..3u64 {
+            if i > 0 { lists[k].push("\", \"") }
+            lists[k].push("0x${std.enc.hex_32(values[k])}")
+        }
+    }
+    let (out, names): (str, [str; 3]) = ("{\n", ["stepPrograms", "stepKeys", "stepOutputs"])
+    for k in 0..3u64 { out.push("  \"${names[k]}\": [\"${lists[k]}\"],\n") }
+    for i in 0..entries.len() {
+        let comma = if i + 1 == entries.len() { "" } else { "," }
+        out.push("  \"${entries[i].0}\": \"0x${std.enc.hex_32(entries[i].1)}\"$comma\n")
+    }
+    out.push("}\n")
+    out
+}
+
+test "registry vectors match the solidity fixture" {
+    provide { std.sys.Host } {
+        let text = registry_vectors(digest_file(fixture("shrink_n20.program")?)?)?
+        let saved = std.sys.Fs.read("../core/l1-verifier/fixtures/registry.json")?
+        assert std.bytes.of_str(text) == saved.view_of()[..]
+        let counter = std.sys.Fs.read("../core/l1-verifier/fixtures/counter.statement")?
+        assert std.text.contains(text, "\"vCounter\": \"0x${std.enc.hex_32(statement_file(counter)?.program_vkey)}\"")
+    }
+}
+
+// The registry model on the production chain fixtures: the generic chain `[adapter, shrink n20]` maps the adapter statement
+// to the statement that the core proves.
+test "the registry chain matches the production fixtures" {
+    provide { std.sys.Host } {
+        let (adapter, shrink) = (adapter_key()?.program, digest_file(fixture("shrink_n20.program")?)?)
+        let middle = statement_file(fixture("shrink_n20.statement")?)?
+        let core = statement_file(fixture("core_n19.statement")?)?
+        let (vk, lean, sp1) = (sample_statement().program_vkey, statement.ZkVmId.LeanVm, statement.ZkVmId.Sp1)
+        assert registry.step(adapter, vk) == middle.program_vkey
+        assert registry.chain_vkey([adapter, shrink], vk) == core.program_vkey
+
+        // The step is the eight-cell leaf digest that the shrink program uses.
+        let (cells, words) = ([field.Ef.ZERO; 8], words_of(vk))
+        for i in 0..4u64 {
+            cells[i] = field.Ef.from_base(adapter.lanes[i])
+            cells[4 + i] = field.Ef.from_base(words.lanes[i])
+        }
+        assert registry.step(adapter, vk) == leaf_digest(cells).encode()
+
+        let r = registry.Registry.new()
+        assert (try r.add_chain(lean, [])) is .Err(.ChainLength)
+        assert (try r.add_chain(lean, [adapter; 9])) is .Err(.ChainLength)
+        assert r.add_chain(lean, [adapter, shrink])? == 0
+        assert (try r.add_chain(lean, [adapter, shrink])) is .Err(.DuplicateChain)
+        // No chain is a proper suffix of another of the same zkVM, either way.
+        assert (try r.add_chain(lean, [shrink])) is .Err(.SuffixChain)
+        assert (try r.add_chain(lean, [shrink, adapter, shrink])) is .Err(.SuffixChain)
+        // Append-only: a second chain gets the next index; the first is kept.
+        assert r.add_chain(lean, [shrink, adapter])? == 1
+        assert r.chain(lean, 0) == .Some([adapter, shrink])
+        assert (try r.register(sp1, 0, vk)) is .Err(.UnknownChain)
+        assert (try r.register(lean, 2, vk)) is .Err(.UnknownChain)
+        assert r.lookup(core).is_none()
+
+        // Front-running with an alias of `vk` (a lane plus `p`) registers the canonical key, so the honest registration finds
+        // it already there and the entry is the one the honest party wanted.
+        assert words_of(vk).lanes[3].to_u64() < (1 << 32) - 1
+        let alias = with_lane(vk, 3, words_of(vk).lanes[3].to_u64() + field.MODULUS)
+        assert alias != vk
+        assert r.register(lean, 0, alias)? == core.program_vkey
+        // Registering the same entry again is idempotent.
+        assert r.register(lean, 0, vk)? == core.program_vkey
+        assert r.lookup(core) == .Some(registry.Entry { zkvm: lean.to_u8(), chain: 0, vkey: vk })
+        assert r.key_of(lean, 0, alias) == .Some(core.program_vkey)
+        assert r.key_of(lean, 1, vk).is_none()
+        // The same key behind the other chain is another chain key.
+        let v1 = r.register(lean, 1, vk)?
+        assert v1 == registry.chain_vkey([shrink, adapter], vk)
+        assert r.key_of(lean, 1, vk) == .Some(v1)
+        // Another zkVM, another key or a noncanonical form of V: the last is read by its words, as the L1 verifier reads it.
+        let other = core
+        other.zkvm_id = sp1
+        assert r.lookup(other).is_none()
+        // A zkVM that shares the chain registers the same key independently: entries are keyed by (zkvm, V), so neither locks
+        // the other out.
+        assert r.add_chain(sp1, [adapter, shrink])? == 0
+        assert r.register(sp1, 0, vk)? == core.program_vkey
+        assert r.lookup(other) == .Some(registry.Entry { zkvm: sp1.to_u8(), chain: 0, vkey: vk })
+        assert r.lookup(core) == .Some(registry.Entry { zkvm: lean.to_u8(), chain: 0, vkey: vk })
+        let wrong = core
+        wrong.program_vkey[31] = wrong.program_vkey[31] ^ 1
+        assert r.lookup(wrong).is_none()
+    }
+}

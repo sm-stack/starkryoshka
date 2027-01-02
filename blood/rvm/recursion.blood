@@ -1,0 +1,564 @@
+/// The verifier of this machine as a program of this machine.
+namespace rvm.recursion
+
+/// Bytes of a proof in protocol order.
+///
+/// The circuit does not depend on the values. A blank reader yields zeros, so it determines a program without any proof.
+@derive(Copy)
+pub struct ProofReader { priv bytes: [u8], priv at: u64, priv blank: bool }
+
+/// Read a proof that the native verifier has accepted.
+pub fn ProofReader.new(bytes: [u8]) -> ProofReader from { bytes } { ProofReader { bytes, at: 0, blank: false } }
+
+/// A proof of zeros.
+pub fn ProofReader.blank() -> ProofReader {
+    let none: [u8] = []
+    ProofReader { bytes: none, at: 0, blank: true }
+}
+
+/// Skip bytes, if there are as many.
+pub fn ProofReader.skip(mut r: ProofReader, count: u64) { if r.bytes.len() - r.at >= count { r.at += count } }
+
+/// The next base element, or zero.
+pub fn ProofReader.base(mut r: ProofReader) -> field.Fp {
+    if r.bytes.len() - r.at < 8 { return field.Fp.ZERO }
+    let x = std.bytes.load_u64_be(r.bytes, r.at)
+    r.at += 8
+    if x < field.MODULUS { field.Fp.from_u64(x) } else { field.Fp.ZERO }
+}
+
+/// The next digest.
+pub fn ProofReader.digest(mut r: ProofReader) -> transcript.poseidon2.Digest {
+    let d = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { d.lanes[i] = r.base() }
+    d
+}
+
+/// The next extension elements.
+pub fn ProofReader.fields(mut r: ProofReader, count: u64) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(count)
+    for _ in 0..count { out.push(field.Ef.new(r.base(), r.base(), r.base())) }
+    out
+}
+
+/// A root and the first value of its table, as the cells of one message.
+fn ProofReader.commitment(mut r: ProofReader) -> [field.Ef; 3] {
+    let d = rvm.digest_cells(r.digest())
+    [d[0], d[1], field.Ef.from_base(r.base())]
+}
+
+/// The distinct nodes of one level that have an opened leaf below them, in order, and all children of each.
+struct Level { at: Vec<u64>, children: Vec<[transcript.poseidon2.Digest; 4]> }
+
+/// Place of `x` in a sorted list that has it.
+fn place(list: [u64], x: u64) -> u64 {
+    let (low, high) = (0u64, list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle] < x { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Leaves of one tree at `draws`, each with its full path. The proof has every leaf and every sibling once, in ascending
+/// order.
+pub fn ProofReader.openings(mut r: ProofReader, draws: [u64], in_base: bool, levels: u64) -> Vec<rvm.Opening> {
+    let indices = draws.to_vec()
+    std.slice.sort_u64(mut indices)
+    indices.dedup()
+    let leaves = Vec.with_capacity<Vec<field.Ef>>(indices.len())
+    for _ in indices {
+        if in_base {
+            let cells = Vec.filled(6, field.Ef.ZERO)
+            for i in 0..1u64 << rvm.FOLD_LOG { cells[i / 3].c[i % 3] = r.base() }
+            leaves.push(cells)
+        } else {
+            leaves.push(r.fields(1 << rvm.FOLD_LOG))
+        }
+    }
+    let tree: Vec<Level> = []
+    // The nodes of the current level that the proof determines.
+    let (at, known) = (indices.clone(), Vec.with_capacity<transcript.poseidon2.Digest>(indices.len()))
+    if !r.blank {
+        for leaf in leaves { known.push(if in_base { rvm.base_digest(leaf) } else { rvm.leaf_digest(leaf) }) }
+        for _ in 0..levels {
+            let level = Level { at: [], children: [] }
+            let (next, i) = (Vec.with_capacity<transcript.poseidon2.Digest>(at.len()), 0u64)
+            while i < at.len() {
+                let (parent, children) = (at[i] / 4, [transcript.poseidon2.Digest.ZERO; 4])
+                for j in 0..4u64 {
+                    if i < at.len() && at[i] == 4 * parent + j {
+                        children[j] = known[i]
+                        i += 1
+                    } else {
+                        children[j] = r.digest()
+                    }
+                }
+                level.at.push(parent)
+                level.children.push(children)
+                next.push(merkle.quaternary.node(children))
+            }
+            at = level.at.clone()
+            known = next
+            tree.push(level)
+        }
+    }
+    let out = Vec.with_capacity<rvm.Opening>(draws.len())
+    for index in draws {
+        let leaf = leaves[place(indices, index)].clone()
+        let path = Vec.filled(levels, [transcript.poseidon2.Digest.ZERO; 3])
+        let nodes: Vec<transcript.poseidon2.Digest> = []
+        for d in 0..tree.len() {
+            let own = index >> (2 * d)
+            let (row, other) = (place(tree[d].at, own / 4), 0u64)
+            for j in 0..4u64 {
+                let child = tree[d].children[row][j]
+                if j == own % 4 { nodes.push(child) } else {
+                    path[d][other] = child
+                    other += 1
+                }
+            }
+        }
+        if !r.blank { nodes.push(known[place(at, index >> (2 * levels))]) }
+        let blocks = if in_base { 1 } else { leaf.len() / 4 }
+        out.push(rvm.Opening { leaf, blocks, path, nodes })
+    }
+    out
+}
+
+/// Checks of the native verifier that the first recursive verifier left out.
+///
+/// The native verifier decodes the last lane of each root, the first value of each table and each nonce as base elements. It
+/// also draws the points out of the domain again until they avoid two small sets. A circuit has cells of the cubic field and
+/// takes the first draw, so it has to constrain both.
+///
+/// The mode follows from the policy of the proof that a program verifies. It is part of the program and never depends on a
+/// proof.
+@derive(Copy, Eq, Show)
+pub enum Checks {
+    /// Neither check. The fixed core and every chain of a single proof are compiled with this mode, and the L1 verifier pins
+    /// the core.
+    Legacy
+    /// Both, with the digit rows of [[Circuit.base_element]]. An aggregate has room for them.
+    Digits
+    /// Both, with the squarings of [[Circuit.base_power]]. The verifier of an n22 proof leaves two digit rows of
+    /// [[Layout.SHRINK_N20]].
+    Powers
+}
+
+/// Mode of a shrink program for a proof under `policy`.
+pub fn Checks.of_shrink(policy: rvm.Policy) -> Checks { if policy.aggregation() { .Powers } else { .Legacy } }
+
+/// Constrain a cell that the native verifier decodes as a base element.
+pub fn Checks.base(k: Checks, mut c: rvm.Circuit, x: rvm.Var) {
+    match k {
+        .Legacy => {}
+        .Digits => c.base_element(x)
+        .Powers => c.base_power(x)
+    }
+}
+
+/// The filter of the points that `whir` draws out of the domain. The point is no root of unity of order `2^degree` and not
+/// in the evaluation domain of the next round, a coset of size `2^domain`.
+pub fn Checks.outside(k: Checks, mut c: rvm.Circuit, point: rvm.Var, degree: u64, domain: u64) {
+    if k == .Legacy { return }
+    let low = squared(mut c, point, degree)
+    let high = squared(mut c, low, domain - degree)
+    let shift = c.base(field.Fp.COSET_SHIFT.pow(1u64 << domain))
+    for (power, excluded) in [(low, rvm.Var.ONE), (high, shift)] {
+        let other = c.sub(power, excluded)
+        c.reciprocal(other)
+    }
+}
+
+fn squared(mut c: rvm.Circuit, x: rvm.Var, times: u64) -> rvm.Var {
+    let v = x
+    for _ in 0..times { v = c.mul(v, v) }
+    v
+}
+
+/// Statement of a verified proof.
+@derive(Copy)
+pub struct Statement {
+    /// Program digest.
+    pub program: [rvm.Var; 4]
+    /// Public words.
+    pub public: [rvm.Var; 9]
+}
+
+/// `sum c[i] x^i`.
+pub fn horner(mut c: rvm.Circuit, terms: [rvm.Var], x: rvm.Var) -> rvm.Var {
+    let n = terms.len()
+    if n == 0 { return rvm.Var.ZERO }
+    let v = terms[n - 1]
+    for i in 1..n { v = c.fma(v, x, terms[n - 1 - i]) }
+    v
+}
+
+/// Consecutive cells.
+pub fn cells(first: rvm.Var, count: u64) -> Vec<rvm.Var> {
+    let out = Vec.with_capacity<rvm.Var>(count)
+    for i in 0..count { out.push(first.at(i)) }
+    out
+}
+
+/// Equality weights, least significant variable first.
+fn eq_cells(mut c: rvm.Circuit, point: [rvm.Var]) -> Vec<rvm.Var> {
+    let t: Vec<rvm.Var> = [rvm.Var.ONE]
+    for x in point {
+        let n = t.len()
+        for i in 0..n {
+            let high = c.mul(t[i], x)
+            t.push(high)
+        }
+        for i in 0..n { t[i] = c.sub(t[i], t[n + i]) }
+    }
+    t
+}
+
+/// Value of a multilinear polynomial given by its table.
+fn multilinear(mut c: rvm.Circuit, table: rvm.Var, point: [rvm.Var]) -> rvm.Var {
+    let half = point.len() / 2
+    let low = eq_cells(mut c, point[..half])
+    let high = eq_cells(mut c, point[half..])
+    let rows = Vec.with_capacity<(rvm.Var, rvm.Var)>(high.len())
+    for i in 0..high.len() {
+        let pairs = Vec.with_capacity<(rvm.Var, rvm.Var)>(low.len())
+        for j in 0..low.len() { pairs.push((low[j], table.at(i * low.len() + j))) }
+        rows.push((high[i], c.dot(pairs, rvm.Var.ZERO)))
+    }
+    c.dot(rows, rvm.Var.ZERO)
+}
+
+/// Batched opening functional at the WHIR folding coins, for either table. `eta` holds its powers `eta^(2^i)`.
+pub fn functional(mut c: rvm.Circuit, point: [rvm.Var], eta: [rvm.Var; 7], coins: [rvm.Var]) -> rvm.Var {
+    // Equality kernel and its shift by one row, without wrap-around.
+    let (equal, carry, shifted) = (rvm.Var.ONE, rvm.Var.ONE, rvm.Var.ZERO)
+    let (minus, unit) = (field.Fp.MINUS_ONE, field.Fp.ONE)
+    for i in 0..point.len() {
+        let (y, x) = (point[i], coins[i])
+        let both = c.mul(y, x)
+        let only_y = c.sub(y, both)
+        let only_x = c.sub(x, both)
+        let same = c.linear([(minus, y), (minus, only_x), (unit, both)], rvm.Var.ONE)
+        shifted = c.dot([(shifted, same), (carry, only_x)], rvm.Var.ZERO)
+        carry = c.mul(carry, only_y)
+        equal = c.mul(equal, same)
+    }
+    // `sum_i eq(i, cols) eta^i` over all columns, and over the leading 20.
+    let cols = coins[point.len()..]
+    let (less, factors) = ([rvm.Var.ZERO; 6], [rvm.Var.ZERO; 6])
+    for b in 0..rvm.COL_LOG { less[b] = c.sub(rvm.Var.ONE, cols[b]) }
+    for b in 0..rvm.COL_LOG { factors[b] = c.fma(cols[b], eta[b], less[b]) }
+    let four = c.mul(factors[0], factors[1])
+    let sixteen = c.mul(four, factors[2])
+    let sixteen = c.mul(sixteen, factors[3])
+    let all = c.mul(sixteen, factors[4])
+    let all = c.mul(all, factors[5])
+    let first = c.mul(less[4], sixteen)
+    let second = c.mul(less[2], less[3])
+    let second = c.mul(second, four)
+    let scale = c.mul(cols[4], eta[4])
+    let leading = c.fma(second, scale, first)
+    let leading = c.mul(leading, less[5])
+    let leading = c.mul(leading, eta[6])
+    c.dot([(equal, all), (shifted, leading)], rvm.Var.ZERO)
+}
+
+/// The powers `x^(2^i)`.
+pub fn squares(mut c: rvm.Circuit, x: rvm.Var) -> [rvm.Var; 7] {
+    let out: [rvm.Var; 7] = [x; 7]
+    for i in 1..7u64 { out[i] = c.mul(out[i - 1], out[i - 1]) }
+    out
+}
+
+/// Draw consecutive challenges.
+fn draws(mut c: rvm.Circuit, count: u64) -> Vec<rvm.Var> {
+    let out = Vec.with_capacity<rvm.Var>(count)
+    for _ in 0..count { out.push(c.draw()) }
+    out
+}
+
+/// Draw the random row and replay the rounds of a zerocheck. Gives the point and the last claim.
+pub fn zerocheck(mut c: rvm.Circuit, mut proof: ProofReader, log: u64) -> (Vec<rvm.Var>, rvm.Var) {
+    let (target, claim, point) = (draws(mut c, log), rvm.Var.ZERO, Vec.with_capacity<rvm.Var>(log))
+    for rho in target {
+        // The constant term of a message follows from the claim.
+        let m = c.absorb(proof.fields(rvm.DEGREE))
+        let r = c.draw()
+        let message = cells(m, rvm.DEGREE)
+        let sum = c.sum(message)
+        let value = horner(mut c, message, r)
+        let less = c.sub(rvm.Var.ZERO, rho)
+        claim = c.dot([(less, sum), (r, value)], claim)
+        point.push(r)
+    }
+    (point, claim)
+}
+
+/// Verify one two-tree proof of the relation `air` with the given schedule. `description` is the digest of its protocol
+/// description.
+///
+/// The program digest and the public words of the proof are read from the transcript, so that the caller constrains them.
+/// `checks` covers the cells of the proof alone.
+pub fn verify<M: rvm.Air>(
+    mut c: rvm.Circuit, checks: Checks, air: M, p: whir.WhirParams, description: transcript.poseidon2.Digest,
+    program: transcript.poseidon2.Digest, public: [field.Fp; 9], mut proof: ProofReader,
+) -> Statement {
+    let message = rvm.lift(description).to_vec()
+    rvm.extend(mut message, rvm.lift(program))
+    rvm.extend(mut message, rvm.lifted(public))
+    let head = c.absorb(message)
+    for i in 0..4u64 {
+        let d = c.base(description.lanes[i])
+        c.equal(d, head.at(i))
+    }
+    let statement = Statement { program: [rvm.Var.ZERO; 4], public: [rvm.Var.ZERO; 9] }
+    for i in 0..4u64 { statement.program[i] = head.at(4 + i) }
+    for i in 0..rvm.PUBLIC_WORDS { statement.public[i] = head.at(8 + i) }
+
+    let main_table = commit(mut c, checks, mut proof)
+    let bus = [c.draw(), c.draw()]
+    let aux_table = commit(mut c, checks, mut proof)
+    let alpha = c.draw()
+    let (point, claim) = zerocheck(mut c, mut proof, air.row_log())
+    let main = c.absorb(proof.fields(rvm.MAIN_OPENINGS))
+    let aux = c.absorb(proof.fields(rvm.AUX_OPENINGS))
+    let eta = c.draw()
+    let (main_cells, aux_cells) = (cells(main, rvm.MAIN_OPENINGS), cells(aux, rvm.AUX_OPENINGS))
+    let pairs = 3 + 3 * rvm.PAIRS
+    if rvm.bind_cells(air, mut c, statement.program, statement.public, bus, alpha) is .Some(relation) {
+        let row = rvm.Row {
+            main: main_cells.view_of()[..rvm.COLS], next: main_cells.view_of()[rvm.COLS..], sum: aux_cells.view_of()[..3],
+            pairs: aux_cells.view_of()[3..pairs], sum_next: aux_cells.view_of()[pairs..],
+        }
+        let selectors = air.selector_cells(mut c, point)
+        let value = air.constraint_cell(mut c, row, selectors, relation, .None)
+        c.equal(value, claim)
+    }
+
+    // Claims on both tables, batched by powers of `eta`.
+    let powers = squares(mut c, eta)
+    let main_value = horner(mut c, main_cells, eta)
+    let sum = horner(mut c, aux_cells.view_of()[..3], eta)
+    let middle = horner(mut c, aux_cells.view_of()[3..pairs], eta)
+    let next = horner(mut c, aux_cells.view_of()[pairs..], eta)
+    let place = c.mul(powers[2], powers[4])
+    let aux_value = c.dot([(place, middle), (powers[6], next)], sum)
+    whir_with(
+        mut c, checks, p, mut proof, [aux_table, main_table], [aux_value, main_value],
+        { mut c, coins => functional(mut c, point, powers, coins) },
+    )
+    statement
+}
+
+/// Absorb a root and the first value of its table.
+fn commit(mut c: rvm.Circuit, checks: Checks, mut proof: ProofReader) -> rvm.Var {
+    let root = c.absorb(proof.commitment())
+    checks.base(mut c, root.at(1))
+    checks.base(mut c, root.at(2))
+    root
+}
+
+/// [[whir_with]] for the tables of a first proof.
+pub fn whir(
+    mut c: rvm.Circuit, p: whir.WhirParams, mut proof: ProofReader, tables: [rvm.Var; 2], values: [rvm.Var; 2],
+    functional: (mut rvm.Circuit, [rvm.Var]) -> rvm.Var,
+) { whir_with(mut c, .Legacy, p, mut proof, tables, values, functional) }
+
+/// Rounds of the sumcheck inside the opening, for the coins `from..to`.
+fn folds(mut c: rvm.Circuit, mut proof: ProofReader, mut claim: rvm.Var, coins: rvm.Var, from: u64, to: u64) {
+    for i in from..to {
+        let m = c.absorb(proof.fields(2))
+        let r = c.draw()
+        c.assign(coins.at(i), r)
+        // With `h1 = claim - h0`, interpolate `h` at `0, 1, 2`.
+        let (half, two) = (field.Fp.HALF, field.Fp.from_u64(2))
+        let (three, seven) = (field.Fp.from_u64(3).mul(half), field.Fp.from_u64(7).mul(half))
+        let second = c.linear([(three, m), (half, m.at(1)), (field.Fp.MINUS_ONE, claim)], rvm.Var.ZERO)
+        let slope = c.linear([(two, claim), (seven.neg(), m), (half.neg(), m.at(1))], rvm.Var.ZERO)
+        let slope = c.fma(r, second, slope)
+        claim = c.fma(r, slope, m)
+    }
+}
+
+/// Open both tables at one functional.
+pub fn whir_with(
+    mut c: rvm.Circuit, checks: Checks, p: whir.WhirParams, mut proof: ProofReader, tables: [rvm.Var; 2], values: [rvm.Var; 2],
+    functional: (mut rvm.Circuit, [rvm.Var]) -> rvm.Var,
+) {
+    for v in values {
+        let value = c.get(v)
+        let cell = c.absorb([value])
+        c.equal(v, cell)
+    }
+    let (alpha, beta) = (c.draw(), c.draw())
+    let first = c.fma(alpha, tables[1].at(2), tables[0].at(2))
+    let value = c.fma(alpha, values[1], values[0])
+    let claim = c.fma(beta, value, first)
+
+    let n = p.log_degree.to_u64()
+    // Folding coins in order. Zeros after them pad the equality products.
+    let coins = c.reserve(n + 7)
+    for i in n..n + 7 { c.equal(rvm.Var.ZERO, coins.at(i)) }
+
+    // The points of the claims, with their weights and the folds before them.
+    let terms: Vec<(rvm.Var, rvm.Var, u64)> = []
+    let (used, root, domain, closing) = (0u64, tables[0], n + p.log_inv_rate.to_u64(), rvm.Var.ZERO)
+    let rounds = p.folding_factors.list().len()
+    for i in 0..rounds {
+        let (k, shrink) = (p.folding_factors.list()[i].to_u64(), p.domain_shrink.list()[i].to_u64())
+        let folding = coins.at(used)
+        folds(mut c, mut proof, mut claim, coins, used, used + k)
+        used += k
+        let (answers, next): (Vec<(rvm.Var, rvm.Var)>, Option<rvm.Var>) = ([], .None)
+        if i + 1 < rounds {
+            let root = c.absorb(rvm.digest_cells(proof.digest()))
+            checks.base(mut c, root.at(1))
+            let point = c.draw()
+            checks.outside(mut c, point, n - used, domain - shrink)
+            answers.push((c.absorb(proof.fields(1)), point))
+            next = .Some(root)
+        } else {
+            closing = c.absorb(proof.fields(1u64 << (n - used)))
+        }
+        let nonce = c.absorb([field.Ef.from_base(proof.base())])
+        checks.base(mut c, nonce)
+        let work = c.draw()
+        let bits = p.grinding_bits_queries.list()[i].to_u64()
+        assert bits % 2 == 0 && bits >= 2 * rvm.digits.MIN
+        c.work(work, bits / 2)
+        let levels = (domain - k) / 2
+        let drawn = draws(mut c, p.num_queries.list()[i].to_u64())
+        let round = rvm.Round {
+            coins: folding, generator: c.base(rvm.subgroup(domain)), batch: alpha,
+            roots: [.Some(root), if i == 0 { .Some(tables[1]) } else { .None }],
+        }
+        let positions = Vec.with_capacity<u64>(drawn.len())
+        for j in 0..drawn.len() {
+            drawn[j] = c.index(drawn[j], levels)
+            positions.push(c.get(drawn[j]).c[0].to_u64())
+        }
+        let witness = proof.openings(positions, i == 0, levels)
+        let setup = if i == 0 { proof.openings(positions, true, levels) } else { [] }
+        let sampled = answers.len()
+        for j in 0..drawn.len() {
+            let out = if i == 0 {
+                c.query(round, drawn[j], [witness[j].clone(), setup[j].clone()])
+            } else {
+                c.query(round, drawn[j], [witness[j].clone()])
+            }
+            answers.push((out, out.at(1)))
+        }
+        let sent = Vec.with_capacity<field.Ef>(drawn.len())
+        for j in sampled..answers.len() { sent.push(c.get(answers[j].0)) }
+        let shift = c.absorb(sent)
+        for j in sampled..answers.len() { c.equal(answers[j].0, shift.at(j - sampled)) }
+        let gamma = c.draw()
+        let (power, batch) = (gamma, Vec.with_capacity<(rvm.Var, rvm.Var)>(answers.len()))
+        for j in 0..answers.len() {
+            if j > 0 { power = c.mul(power, gamma) }
+            let (value, point) = answers[j]
+            batch.push((power, value))
+            terms.push((point, power, used))
+        }
+        claim = c.dot(batch, claim)
+        if next is .Some(next) { root = next }
+        domain -= shrink
+    }
+    folds(mut c, mut proof, mut claim, coins, used, n)
+
+    let all = cells(coins, n)
+    let parts = Vec.with_capacity<rvm.Var>(terms.len())
+    for (point, weight, start) in terms { parts.push(c.equality(coins.at(start), n - start, point, weight)) }
+    let origin = rvm.Var.ONE
+    for r in all {
+        let less = c.sub(rvm.Var.ONE, r)
+        origin = c.mul(origin, less)
+    }
+    let projection = functional(mut c, all)
+    let (total, at) = (c.fma(beta, projection, origin), 0u64)
+    while at < parts.len() {
+        let part = c.sum(parts.view_of()[at..std.num.min(at + 16, parts.len())])
+        total = c.sum([total, part])
+        at += 16
+    }
+    let value = multilinear(mut c, closing, all.view_of()[used..])
+    let check = c.mul(value, total)
+    c.equal(check, claim)
+}
+
+/// Statement of the proof that verifies a proof for `key`. Its program key commits to the program of `key` and to the inner
+/// program key.
+pub fn outer_statement<M: rvm.Air>(key: rvm.Key<M>, public: statement.PublicInputs) -> statement.PublicInputs {
+    let (words, cells) = (rvm.public_words(public), [field.Ef.ZERO; 8])
+    for i in 0..4u64 {
+        cells[i] = field.Ef.from_base(key.program.lanes[i])
+        cells[4 + i] = field.Ef.from_base(words[1 + i])
+    }
+    statement.PublicInputs {
+        zkvm_id: public.zkvm_id, program_vkey: rvm.leaf_digest(cells).encode(), public_values_hash: public.public_values_hash,
+    }
+}
+
+/// The shrink program: verify one proof for `key` and pass its statement on. Returns the outer statement and the circuit. The
+/// relation of `key` is the generic machine or any dedicated [[Air]]; the circuit is the same kind either way, so
+/// [[complete]] places both on the same shrink machine.
+///
+/// The policy of `key` decides the [[Checks]]. Rejects an invalid key and one-tree machines.
+pub fn shrink<M: rvm.Air>(
+    key: rvm.Key<M>, public: statement.PublicInputs, mut proof: ProofReader,
+) -> (statement.PublicInputs, rvm.Circuit) fails { rvm.RvmError } {
+    shrink_with(Checks.of_shrink(key.policy), key, public, mut proof)?
+}
+
+/// [[shrink]] with any [[Checks]].
+fn shrink_with<M: rvm.Air>(
+    checks: Checks, key: rvm.Key<M>, public: statement.PublicInputs, mut proof: ProofReader,
+) -> (statement.PublicInputs, rvm.Circuit) fails { rvm.RvmError } {
+    if key.policy.one_tree() { fail .Statement }
+    let outer = outer_statement(key, public)
+    let c = rvm.Circuit.new(rvm.public_words(outer))
+    let (schedule, description) = (key.policy.schedule()?, key.description()?)
+    let inner = verify(mut c, checks, key.layout, schedule, description, key.program, rvm.public_words(public), mut proof)
+    let lanes: [rvm.Var; 8] = [rvm.Var.ZERO; 8]
+    for i in 0..4u64 {
+        lanes[i] = inner.program[i]
+        lanes[4 + i] = inner.public[1 + i]
+    }
+    // The other public words equal those of the machine, which are base elements, and so does the second cell of the digest.
+    for lane in lanes { checks.base(mut c, lane) }
+    let digest = c.compress(lanes)
+    pass_digest(mut c, digest)
+    for i in [0u64, 5, 6, 7, 8] { c.equal(inner.public[i], rvm.Var.public(i)) }
+    (outer, c)
+}
+
+/// Constrain the program key of the statement to a digest in two cells.
+pub fn pass_digest(mut c: rvm.Circuit, digest: rvm.Var) {
+    let (u, u2) = (c.constant(rvm.U), c.constant(rvm.U2))
+    let first = c.dot([(u, rvm.Var.public(2)), (u2, rvm.Var.public(3))], rvm.Var.public(1))
+    c.equal(first, digest)
+    c.equal(rvm.Var.public(4), digest.at(1))
+}
+
+/// Complete a shrink circuit for its machine. Rejects a circuit that exceeds the machine.
+pub fn complete(policy: rvm.Policy, move circuit: rvm.Circuit) -> rvm.Finished fails { rvm.RvmError } {
+    let done = if policy == rvm.Policy.SHRINK_N20 || policy == rvm.Policy.AGG_SHRINK_N20 {
+        circuit.finish_as(rvm.Layout.SHRINK_N20)
+    } else {
+        circuit.finish(policy.row_log())
+    }
+    let .Some(f) = done else { fail .Statement }
+    if f.layout.row_log != policy.row_log() { fail .Statement }
+    f
+}
+
+/// Key of the machine that verifies proofs for `inner`. Rejects an inner verifier that exceeds the machine.
+pub fn shrink_key<M: rvm.Air>(policy: rvm.Policy, inner: rvm.Key<M>) -> rvm.Key<rvm.Layout> fails { rvm.RvmError } {
+    let public = statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: [0; 32], public_values_hash: [0; 32] }
+    let blank = ProofReader.blank()
+    let (_, circuit) = shrink(inner, public, mut blank)?
+    let f = complete(policy, circuit)?
+    rvm.Key { policy, layout: f.layout, program: f.program_digest() }
+}

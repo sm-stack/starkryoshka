@@ -11,6 +11,10 @@ mod entropy;
 mod exchange;
 #[cfg(feature = "witness")]
 mod leanvm;
+mod machine;
+#[cfg(feature = "witness")]
+mod rvm;
+mod rvm_bench;
 #[cfg(feature = "witness")]
 mod vectors;
 
@@ -21,6 +25,7 @@ fn main() {
         ["bench"] | ["bench", _] => bench::run(),
         ["client"] | ["client", _] => client::run(),
         ["cores"] | ["cores", _] => core_bench::run(),
+        ["rvm"] | ["rvm", _] => rvm_bench::run(),
         #[cfg(feature = "witness")]
         ["vectors"] => vectors::run(),
         #[cfg(feature = "witness")]
@@ -30,7 +35,7 @@ fn main() {
         #[cfg(feature = "witness")]
         ["client-proofs", seed] => client_proofs::prove(seed.parse().expect("seed")),
         #[cfg(feature = "witness")]
-        ["core-proofs", name @ ("whir" | "beep" | "membership"), seed] => {
+        ["core-proofs", name @ ("whir" | "beep" | "membership" | "rvm"), seed] => {
             cores::prove(name, seed.parse().expect("seed"));
         }
         #[cfg(feature = "witness")]
@@ -39,7 +44,7 @@ fn main() {
         ["verify"] => exchange::verify(),
         _ => {
             eprintln!(
-                "usage: blood-interop bench [NAME] | client [NAME] | cores [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership SEED | digests | verify"
+                "usage: blood-interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm SEED | digests | verify"
             );
             std::process::exit(2);
         }

@@ -1,0 +1,123 @@
+/// Optional lookup and row prover. The host checks the terminal AIR evaluation.
+namespace rvm
+
+/// A two-tree machine with the columns and lookup terms of [[Layout]].
+///
+/// Selectors and constraints depend on the variant. A backend must take both from here and must not run one machine as the
+/// other.
+@derive(Copy, Eq, Show)
+pub enum Machine {
+    /// The generic machine.
+    Generic(Layout)
+}
+
+/// Block sizes, which fix the shape of all tables.
+pub fn Machine.layout(m: Machine) -> Layout { match m { .Generic(l) => l } }
+
+/// [[Air.selectors_at_row]] of the machine.
+pub fn Machine.selectors_at_row(m: Machine, row: u64) -> [field.Ef; 24] { match m { .Generic(l) => Air.selectors_at_row(l, row) } }
+
+/// [[Air.terms]] of the machine.
+pub fn Machine.terms(m: Machine, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> Terms<field.Ef> {
+    match m { .Generic(l) => l.terms(row, s, r) }
+}
+
+/// [[Air.constraints]] of the machine with its `aux` table.
+pub fn Machine.evaluate(m: Machine, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> field.Ef {
+    match m { .Generic(l) => l.constraints(row, s, r, .None) }
+}
+
+/// Inputs to a lookup table with an exclusive bus prefix in columns `0..3`.
+@derive(Copy)
+pub enum Lookup {
+    /// Two-tree machine and the challenges known before alpha.
+    Auxiliary(Machine, Relation<field.Ef>)
+    /// leanVM fixed wiring, active rows, expected cells and first challenges.
+    First([field.Fp], u64, u64, late.Point<field.Ef>)
+    /// Dedicated shape, active rows, point and second bus.
+    Second([u8], u64, late.Point<field.Ef>, late.Lookup<field.Ef>)
+}
+
+/// Base tables in commitment order. Each table has 64 columns in column-major order. Shifted openings use the next row, with
+/// zero past the final row.
+@derive(Copy)
+pub enum Job {
+    /// L1 verifier, with its base selectors and its coins. Tail order is current, next, offset-three, selectors.
+    Outer([field.Fp], [[field.Fp; 4]; 2], field.Ef)
+    /// Two-tree machine with main and aux. Tail order is main, next, sum, pairs, next sum, selectors.
+    Generic(Machine, Relation<field.Ef>, [field.Fp], [field.Fp])
+    /// Fixed machine: main, public words, bus, alpha and the batched lookup terms. Tail order is main, next, fixed selectors.
+    Fixed([field.Fp], [field.Fp; 9], [field.Ef; 2], field.Ef, Batch<field.Ef>)
+    /// Dedicated AIR identified by its protocol shape, with its four tables. Tail order is four consecutive groups of main
+    /// and next openings.
+    Late([u8], late.Relation<field.Ef>, [[field.Fp]; 4])
+}
+
+/// Number of rows returned to the host for the final eight rounds.
+pub const TAIL: u64 = 256
+
+/// A device for the lookup tables and the large prefix of a row zerocheck. Tables and sessions are handles that it gives
+/// out. Inputs in `handles` are trees of [[whir.Accelerator]], in the order of the job. Where an operation returns an option,
+/// `.None` selects the CPU, before any dependent operation.
+pub service Accelerator default Accelerator.Cpu {
+    /// Generate a lookup table from committed inputs in protocol order. Coefficient zero is the empty prefix. Rejects
+    /// singular denominators and inconsistent terminal sums.
+    fn lookup(job: Lookup, handles: [u64]) -> Option<u64> fails { RvmError }
+    /// Commit a generated table to width-16 Stage A rows. Takes the table back, also on failure, and gives a tree of [[whir.Accelerator]].
+    fn commit(table: u64, log_domain: u32) -> u64 fails { RvmError }
+    /// Start a zerocheck. Returns none for unsupported shapes, before the first round. Gives a session.
+    fn start(job: Job, handles: [Option<u64>]) -> Option<u64> fails { RvmError }
+    /// Weighted sums at 0 through 8. Set entries selected by the low nine bits of `skip` to zero. The host reconstructs
+    /// omitted endpoints.
+    fn samples(session: u64, eq: [field.Ef], skip: u16) -> [field.Ef; 9] fails { RvmError }
+    /// Fold consecutive rows. On the last device fold write the remaining rows in row-major order to `tail`, which is empty
+    /// on earlier folds.
+    fn fold(session: u64, coin: field.Ef, mut tail: [field.Ef]) fails { RvmError }
+    fn close(session: u64)
+}
+
+/// No device.
+pub layer Accelerator.Cpu: Accelerator {
+    fn lookup(job: Lookup, handles: [u64]) -> Option<u64> fails { RvmError } { .None }
+    fn commit(table: u64, log_domain: u32) -> u64 fails { RvmError } { fail .Statement }
+    fn start(job: Job, handles: [Option<u64>]) -> Option<u64> fails { RvmError } { .None }
+    fn samples(session: u64, eq: [field.Ef], skip: u16) -> [field.Ef; 9] fails { RvmError } { fail .Statement }
+    fn fold(session: u64, coin: field.Ef, mut tail: [field.Ef]) fails { RvmError } { fail .Statement }
+    fn close(session: u64) {}
+}
+
+/// Generate and commit a lookup table on the device, if it takes the job and has all inputs. Gives its tree, which the caller
+/// has to release after the opening.
+fn generate(
+    job: Option<Lookup>, handles: [Option<u64>], log_domain: u32,
+) -> Option<u64> needs { Accelerator } fails { RvmError } {
+    let .Some(known) = job else { return .None }
+    let inputs = Vec.with_capacity<u64>(handles.len())
+    for h in handles { inputs.push(h?) }
+    let .Some(table) = Accelerator.lookup(known, inputs)? else { return .None }
+    .Some(Accelerator.commit(table, log_domain)?)
+}
+
+/// Release the trees of generated tables.
+fn free(trees: [Option<u64>]) needs { whir.Accelerator } {
+    for t in trees { if t is .Some(t) { whir.Accelerator.release(t) } }
+}
+
+/// A zerocheck on the device, for more than [[TAIL]] rows.
+fn start_rows(height: u64, job: Job, handles: [Option<u64>]) -> Option<u64> needs { Accelerator } fails { RvmError } {
+    if height > TAIL { Accelerator.start(job, handles)? } else { .None }
+}
+
+/// Fold a session over `pairs` pairs. The last fold that the device takes writes the table and closes the session.
+fn fold_session(
+    mut session: Option<u64>, coin: field.Ef, pairs: u64, mut table: [field.Ef],
+) needs { Accelerator } fails { RvmError } {
+    let .Some(id) = session else { fail .Statement }
+    if pairs == TAIL {
+        Accelerator.fold(id, coin, mut table)?
+        Accelerator.close(id)
+        session = .None
+    } else {
+        Accelerator.fold(id, coin, mut table[..0])?
+    }
+}

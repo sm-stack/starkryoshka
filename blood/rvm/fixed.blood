@@ -1,0 +1,378 @@
+/// Fixed verifier of the two-tree n20 shrink proof. Arithmetic ports are connected by one permutation of physical
+/// occurrences. There is no addressable memory, no instruction, no multiplicity and no layout of the caller.
+///
+/// The fixed image is the cycle successors and base constants. Its first 483 permutations authenticate 1,449 four-word
+/// records in the same trace as the witness. All remaining links join contiguous blocks by offset.
+namespace rvm.fixed
+
+/// Fixed wiring digest, independent of all shrink keys and public inputs.
+pub const IMAGE: transcript.poseidon2.Digest = transcript.poseidon2.Digest {
+    lanes: [
+        field.Fp.from_u64(12_373_207_478_520_600_421), field.Fp.from_u64(1_781_777_138_079_407_456),
+        field.Fp.from_u64(1_068_165_175_526_358_873), field.Fp.from_u64(15_279_166_033_530_694_417),
+    ],
+}
+/// Domain separator for absorbing the post-DEEP seed.
+pub const COMMIT_TAG: u64 = 0x5643
+/// Core row variables.
+pub const LOG: u64 = 13
+/// End of the last active row.
+pub const USED: u64 = 8114
+
+/// Public challenges and openings of one proof.
+pub const MACHINE: u64 = 107
+
+/// Permutations of the image.
+const HASH: u64 = 483
+const TAPE: u64 = 1 + HASH
+const CHAIN: u64 = TAPE + 202
+const FOLDS: u64 = 3 * (CHAIN + 1436)
+const DIGITS: u64 = FOLDS + 152
+const POWERS: u64 = DIGITS + 78
+/// First row whose ports the permutation wires.
+const FIRST: u64 = POWERS + 133
+const QUERY: u64 = FIRST + 101
+const INDEX: u64 = QUERY + 76
+const EQ: u64 = INDEX + 78
+const DOT: u64 = EQ + 133
+const SBOX: u64 = DOT + 494
+const GATES: u64 = SBOX + 38
+const PUBLIC: u64 = GATES + 447
+const CONST: u64 = PUBLIC + 1
+const STEP: u64 = CONST + 16
+
+/// The message that binds the statement. The context and the image occupy the same fixed number of sponge lanes as the
+/// statement of a one-tree proof.
+pub fn message(words: [field.Fp; 9]) -> [field.Ef; 17] {
+    let (v, image) = ([field.Ef.ZERO; 17], rvm.lift(IMAGE))
+    v[0] = field.Ef.from_u64(0x564d_4c45_5353_0001)
+    v[1] = field.Ef.from_base(rvm.TRANSCRIPT_TAG)
+    v[2] = field.Ef.from_u64(FOLDS)
+    v[3] = field.Ef.from_u64(USED)
+    for i in 0..4u64 { v[4 + i] = image[i] }
+    for i in 0..rvm.PUBLIC_WORDS { v[8 + i] = field.Ef.from_base(words[i]) }
+    v
+}
+
+// The first 24 selector positions are the arithmetic block API. Slot MEMORY is unused by the arithmetic and denotes all
+// cycle rows here.
+const MIRROR_T: u64 = 24
+const MIRROR_Q: u64 = 25
+const MIRROR_D: u64 = 26
+const MIRROR_E: u64 = 27
+const I5: u64 = 28
+const LAST_FOLD: u64 = 29
+const LAST_PAIR: u64 = 30
+const ELEVEN: u64 = 31
+const TWELVE: u64 = 32
+const SHORT: u64 = 33
+const SHORT_PAIR: u64 = 34
+const EIGHT: u64 = 35
+const NINE: u64 = 36
+/// Number of selectors.
+pub const COUNT: u64 = 37
+
+/// A selector: its rows are `start + step * i` for `i < count`, with step 1, 2 or 3. No residue calculation depends on
+/// witness data.
+@derive(Copy)
+struct Block { start: u64, step: u64, count: u64 }
+
+fn Block.of(start: u64, step: u64, count: u64) -> Block { Block { start, step, count } }
+
+const BLOCKS: [Block; 37] = blocks()
+
+fn blocks() -> [Block; 37] {
+    let b = [Block.of(0, 1, 0); 37]
+    b[0] = Block.of(0, 3, FOLDS / 3)
+    b[1] = Block.of(1, 3, FOLDS / 3)
+    b[2] = Block.of(2, 3, FOLDS / 3)
+    b[rvm.sel.HASH] = Block.of(2, 3, HASH)
+    b[rvm.sel.TRANSCRIPT] = Block.of(3 * TAPE - 1, 3, 202)
+    b[rvm.sel.TO_CHAIN] = Block.of(3 * CHAIN - 1, 3, 1436)
+    b[rvm.sel.CHAIN] = Block.of(3 * CHAIN + 2, 3, 1436)
+    b[rvm.sel.HASH_FIRST] = Block.of(2, 1, 1)
+    b[rvm.sel.HASH_LAST] = Block.of(3 * TAPE - 1, 1, 1)
+    b[rvm.sel.BASE] = Block.of(FOLDS, 2, 30)
+    b[rvm.sel.BASE + 1] = Block.of(FOLDS + 1, 2, 30)
+    b[rvm.sel.EXT] = Block.of(FOLDS + 60, 2, 46)
+    b[rvm.sel.EXT + 1] = Block.of(FOLDS + 61, 2, 46)
+    b[rvm.sel.DIGITS] = Block.of(DIGITS, 1, 78)
+    b[rvm.sel.EQUALITY] = Block.of(POWERS, 1, 133)
+    b[rvm.sel.DOT] = Block.of(DOT, 1, 494)
+    b[rvm.sel.SBOX] = Block.of(SBOX, 1, 38)
+    b[rvm.sel.GATE] = Block.of(GATES, 1, 447)
+    b[rvm.sel.MEMORY] = Block.of(FIRST, 1, USED - FIRST)
+    b[rvm.sel.CONSTANT] = Block.of(CONST, 1, 16)
+    b[rvm.sel.FIXED] = Block.of(PUBLIC, 1, 1)
+    b[rvm.sel.FIRST] = Block.of(3 * CHAIN - 1, 1, 1)
+    b[rvm.sel.LAST] = Block.of(FOLDS - 1, 1, 1)
+    b[MIRROR_T] = Block.of(FIRST, 1, 101)
+    b[MIRROR_Q] = Block.of(QUERY, 1, 76)
+    b[MIRROR_D] = Block.of(INDEX, 1, 78)
+    b[MIRROR_E] = Block.of(EQ, 1, 133)
+    b[I5] = Block.of(STEP, 1, 1)
+    b[LAST_FOLD] = Block.of(FOLDS + 150, 1, 1)
+    b[LAST_PAIR] = Block.of(FOLDS + 151, 1, 1)
+    b[ELEVEN] = Block.of(DIGITS + 30, 1, 24)
+    b[TWELVE] = Block.of(DIGITS, 1, 30)
+    b[EIGHT] = Block.of(POWERS - 1, 1, 1)
+    b[NINE] = Block.of(POWERS - 2, 1, 1)
+    b[SHORT] = Block.of(FOLDS + 108, 2, 22)
+    b[SHORT_PAIR] = Block.of(FOLDS + 109, 2, 22)
+    b
+}
+
+/// Fixed selectors at a base row.
+pub fn at_row(i: u64) -> [field.Ef; 37] {
+    let s = [field.Ef.ZERO; 37]
+    for k in 0..COUNT {
+        let b = BLOCKS[k]
+        if i >= b.start && i < b.start + b.step * b.count && (i - b.start) % b.step == 0 { s[k] = field.Ef.ONE }
+    }
+    s[rvm.sel.INDEX] = field.Ef.from_u64(i)
+    s
+}
+
+/// Prefix sums of both halves of an equality table over the row, one for each residue. The row is split at bit six, so all
+/// end points share the two tables, regardless of the step.
+struct Prefixes { low: [[field.Ef; 3]; 65], high: [[field.Ef; 3]; 129] }
+
+/// Sum of the weights of the rows before `x` with residue `r` modulo `step`. The high part `h` contributes `64 h`.
+fn Prefixes.before(p: Prefixes, hi: [field.Ef], step: u64, x: u64, r: u64) -> field.Ef {
+    let (h, l, sum) = (x / 64, x % 64, field.Ef.ZERO)
+    for j in 0..step { sum = sum.add(p.high[h][j].mul(p.low[64][(r + step - j) % step])) }
+    if l == 0 { return sum }
+    sum.add(hi[h].mul(p.low[l][(r + step - 64 * h % step) % step]))
+}
+
+/// [[at_row]] at the point `r`.
+fn selectors(r: [field.Ef]) -> [field.Ef; 37] {
+    let (lo, hi, s) = (rvm.eq_serial(r[..6]), rvm.eq_serial(r[6..]), [field.Ef.ZERO; 37])
+    for step in 1..=3u64 {
+        let p = Prefixes { low: [[field.Ef.ZERO; 3]; 65], high: [[field.Ef.ZERO; 3]; 129] }
+        for j in 0..64u64 {
+            for k in 0..3u64 { p.low[j + 1][k] = p.low[j][k] }
+            p.low[j + 1][j % step] = p.low[j + 1][j % step].add(lo[j])
+        }
+        for j in 0..128u64 {
+            for k in 0..3u64 { p.high[j + 1][k] = p.high[j][k] }
+            p.high[j + 1][64 * j % step] = p.high[j + 1][64 * j % step].add(hi[j])
+        }
+        for k in 0..COUNT {
+            let b = BLOCKS[k]
+            if b.step != step || b.count == 0 { continue }
+            s[k] = if b.count == 1 {
+                hi[b.start / 64].mul(lo[b.start % 64])
+            } else {
+                let residue = b.start % step
+                p.before(hi, step, b.start + step * b.count, residue).sub(p.before(hi, step, b.start, residue))
+            }
+        }
+    }
+    let index = field.Ef.ZERO
+    for i in 0..LOG { index = index.double().add(r[LOG - 1 - i]) }
+    s[rvm.sel.INDEX] = index
+    s
+}
+
+/// Every link compares one tagged packet at the same position in two blocks. The key is (kind, position, payload...) in
+/// increasing powers of beta. Different packet types have distinct kinds.
+struct Links { terms: rvm.Terms<field.Ef>, beta: field.Ef }
+
+/// Add a packet to term `i`, or take it away if `take`.
+fn Links.put(mut l: Links, i: u64, scale: field.Ef, take: bool, kind: u64, position: field.Ef, data: [field.Ef]) {
+    if scale == field.Ef.ZERO { return }
+    let z = l.beta.mul(position.add(l.beta.mul(rvm.horner(data, l.beta)))).add_base(rvm.small(kind))
+    l.terms.num[i] = if take { l.terms.num[i].sub(scale) } else { l.terms.num[i].add(scale) }
+    l.terms.den[i] = l.terms.den[i].sub(scale.mul(z))
+}
+
+/// Three lanes as one value.
+@inline
+fn triple(v: [field.Ef], at: u64) -> field.Ef { rvm.triple(v[at..at + 3]) }
+
+@inline
+fn less(x: field.Ef, n: u64) -> field.Ef { x.sub_base(rvm.small(n)) }
+
+@inline
+fn more(x: field.Ef, n: u64) -> field.Ef { x.add_base(rvm.small(n)) }
+
+@inline
+fn times(x: field.Ef, n: u64) -> field.Ef { x.scale(rvm.small(n)) }
+
+/// One third.
+const THIRD: field.Fp = field.Fp.from_u64(0xaaaa_aaaa_0000_0001)
+
+/// The lookup terms of one row. Eight terms are absent: the fraction zero over one.
+fn links(row: rvm.Row<field.Ef>, s: [field.Ef; 37], bus: [field.Ef; 2]) -> rvm.Terms<field.Ef> {
+    let (m, n, v, i) = (row.main, row.next, [field.Ef.ZERO; 16], s[rvm.sel.INDEX])
+    let (beta, gamma) = (bus[0], bus[1])
+    for j in 0..16u64 { v[j] = triple(m, 3 * j) }
+    let l = Links { terms: rvm.Terms { num: [field.Ef.ZERO; 24], den: [gamma; 24] }, beta }
+    let (wired, at) = (s[rvm.sel.MEMORY], less(i, FIRST))
+    // Paired reciprocal differences for the source and the successor of every slot. Equality of the multisets also range
+    // checks successor labels, so the four 16-bit limbs in each image word are unique.
+    let (square, top, first) = (beta.square(), gamma.sub_base(field.Fp.ONE), times(at, 16))
+    for j in 0..16u64 {
+        let pole = top.sub(square.mul(v[j]))
+        let a = pole.sub(beta.mul(more(first, j)))
+        let b = pole.sub(beta.mul(m[48 + j]))
+        l.terms.num[j] = wired.mul(b.sub(a))
+        l.terms.den[j] = a.mul(b)
+    }
+    if wired != field.Ef.ZERO {
+        let packed = [field.Ef.ZERO; 4]
+        for j in 0..4u64 {
+            for k in 0..4u64 { packed[j] = times(packed[j], 65536).add(m[51 + 4 * j - k]) }
+        }
+        l.put(16, wired, false, 2, at, packed)
+    }
+    for j in 0..4u64 {
+        let position = more(times(less(i, CONST), 4), USED - FIRST + j)
+        l.put(17 + j, s[rvm.sel.CONSTANT], false, 2, position, v[4 * j..4 * j + 4])
+    }
+    for j in 0..3u64 { l.put(16 + j, s[rvm.sel.HASH], true, 2, more(less(i, 2), j), n[4 * j..4 * j + 4]) }
+    let permutation = less(i, 2).scale(THIRD)
+    if s[rvm.sel.TRANSCRIPT] != field.Ef.ZERO {
+        let tape = [triple(n, 0), triple(n, 3), triple(n, 6), triple(n, 9), v[12], v[13], v[14], v[15]]
+        l.put(16, s[rvm.sel.TRANSCRIPT], false, 3, less(permutation, HASH), tape)
+    }
+    for j in 0..2u64 { l.put(17 + j, s[MIRROR_T], true, 3, more(at.double(), j), v[8 * j..8 * j + 8]) }
+    l.put(16, s[rvm.sel.DIGITS], false, 4, less(i, DIGITS), v[..2])
+    l.put(17, s[MIRROR_D], true, 4, less(i, INDEX), v[..2])
+    l.put(16, s[rvm.sel.EQUALITY], false, 5, less(i, POWERS), v[..12])
+    l.put(17, s[MIRROR_E], true, 5, less(i, EQ), v[..12])
+    queries(mut l, row, s, v, permutation)
+    chains(mut l, row, s, permutation)
+    l.terms
+}
+
+/// First permutation of fold `j`, counted from the first of all chains. Base queries have two chains of thirteen
+/// permutations each. Extension chains have fifteen, then fourteen. The final two-block registry leaf has no path.
+fn start(j: field.Ef, base: field.Ef, ext: field.Ef, short: field.Ef) -> field.Ef {
+    let long = more(times(less(j, 30), 15), 780)
+    let last = more(times(less(j, 54), 14), 1140)
+    base.mul(times(j, 26)).add(ext.sub(short).mul(long)).add(short.mul(last))
+}
+
+/// Packets of the folds and their leaves.
+fn queries(mut l: Links, row: rvm.Row<field.Ef>, s: [field.Ef; 37], v: [field.Ef; 16], permutation: field.Ef) {
+    let (m, i, zero) = (row.main, s[rvm.sel.INDEX], field.Ef.ZERO)
+    let (base, ext) = (s[rvm.sel.BASE], s[rvm.sel.EXT])
+    let (b, e) = (s[rvm.sel.BASE + 1], s[rvm.sel.EXT + 1])
+    let j = less(i, FOLDS).scale(field.Fp.HALF)
+    let k = j.sub_base(field.Fp.HALF)
+    let pair = b.add(e)
+    // Fold inputs: four coins, answer, index, both digests, generator and folded point. A separate scalar mixes base leaves.
+    l.put(16, pair, false, 6, k, [v[1], v[2], v[3], v[4], v[5], v[7], v[8], v[9], v[10], v[11], v[12], v[13]])
+    l.put(17, s[MIRROR_Q], true, 6, less(i, QUERY), v[..12])
+    l.put(18, s[MIRROR_Q], true, 7, less(i, QUERY), v[12..13])
+    l.put(20, base.add(ext), false, 7, j, [base.mul(v[12])])
+    l.put(21, s[LAST_FOLD], false, 8, zero, v[..8])
+    l.put(17, s[I5], true, 8, zero, v[..8])
+
+    // Base packets carry five triples, one final lane and a kind flag. Extension and I-5 packets carry four triples per
+    // sponge block.
+    if base != zero || ext != zero {
+        let from = start(j, base, ext, s[SHORT])
+        for h in 0..4u64 {
+            let (block, position, enabled) = ([zero; 7], more(from, h), ext.sub(s[LAST_FOLD]))
+            for r in 0..4u64 { block[r] = ext.mul(v[4 * h + r]) }
+            if h < 2 {
+                for r in 0..5u64 { block[r] = block[r].add(base.mul(v[6 * h + r])) }
+                block[5] = base.mul(m[18 * h + 15])
+                block[6] = base
+                position = position.add(times(base, 12 * h))
+                enabled = base.add(ext)
+            }
+            l.put(16 + h, enabled, false, 9, position, block)
+        }
+    }
+    // Both ends of the chains of a fold.
+    if b != zero || e != zero {
+        let from = start(k, b, e, s[SHORT_PAIR])
+        let length = more(e.double().sub(s[SHORT_PAIR]).sub(times(s[LAST_PAIR], 12)), 12)
+        for h in 0..2u64 {
+            let (on, first, root) = (if h == 0 { pair } else { b }, more(from, 13 * h), 24 + 6 * h)
+            l.put(17 + 2 * h, on, false, 10, first, [e, m[21], field.Ef.from_base(field.Fp.COSET_SHIFT), m[36]])
+            l.put(
+                18 + 2 * h, on, true, 11, first.add(length),
+                [m[19], field.Ef.from_base(rvm.subgroup(4)), m[root], m[root + 1], m[root + 2], m[root + 3]],
+            )
+        }
+    }
+}
+
+/// Packets between the permutations of the Merkle chains.
+fn chains(mut l: Links, row: rvm.Row<field.Ef>, s: [field.Ef; 37], permutation: field.Ef) {
+    let (head, own, m, n, one) = (s[rvm.sel.TO_CHAIN], s[rvm.sel.CHAIN], row.main, row.next, field.Ef.ONE)
+    if head == field.Ef.ZERO && own == field.Ef.ZERO { return }
+    let (absorb, node) = (m[60], m[61])
+    let (stop, next) = (one.sub(absorb).sub(node), less(permutation, CHAIN - 1))
+    let full = stop.mul(m[59])
+    let rate = [
+        triple(n, 0), triple(n, 3), triple(n, 6), triple(n, 9), full.mul(triple(n, 12)),
+        full.mul(n[15].sub_base(merkle.quaternary.LEAF16)), full,
+    ]
+    l.put(16, head.mul(one.sub(node)), true, 9, next, rate)
+
+    // A chain consumes its own state, produced by a unique start or continuation. The final generator determines the exact
+    // path length.
+    l.put(17, own, true, 10, less(next, 1), [m[54], m[55], m[56], m[57]])
+    let quarter = m[55].sub(m[62]).sub(m[63].double()).scale(field.Fp.HALF).scale(field.Fp.HALF)
+    let index = m[55].add(node.mul(quarter.sub(m[55])))
+    l.put(18, head.mul(absorb.add(node)), false, 10, next, [absorb, index, m[58], m[59]])
+    let digest = [m[36].add(m[16]), m[37].add(m[17]), m[38].add(m[18]), m[39].add(m[19])]
+    l.put(19, own.mul(stop), false, 11, less(next, 1), [m[56], m[57], digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// Everything in the relation that depends on the statement and the transcript.
+@derive(Copy)
+struct Coins { words: [field.Fp; 9], bus: [field.Ef; 2], alpha: [field.Ef; 82], weights: rvm.Batch<field.Ef> }
+
+fn Coins.new(words: [field.Fp; 9], bus: [field.Ef; 2], alpha: field.Ef, weights: rvm.Batch<field.Ef>) -> Coins {
+    let (a, powers) = (rvm.Native {}, [field.Ef.ZERO; 82])
+    rvm.powers(mut a, alpha, mut powers)
+    Coins { words, bus, alpha: powers, weights }
+}
+
+/// The batched constraints of one row without its lookup terms.
+fn blocks_at(row: rvm.Row<field.Ef>, s: [field.Ef; 37], c: Coins) -> field.Ef {
+    let (m, flags, alpha, one) = (row.main, [field.Ef.ZERO; 24], c.alpha[1], field.Ef.ONE)
+    for i in 0..24u64 { flags[i] = s[i] }
+    let z = rvm.block_constraints(row, flags, c.alpha, IMAGE)
+    if s[rvm.sel.FIXED] != field.Ef.ZERO {
+        let public = [field.Ef.ZERO; 9]
+        for j in 0..rvm.PUBLIC_WORDS { public[j] = triple(m, 12 + 3 * j).sub_base(c.words[j]) }
+        z = z.add(s[rvm.sel.FIXED].mul(c.alpha[4]).mul(rvm.horner(public, alpha)))
+    }
+    let on = s[rvm.sel.DIGITS]
+    if on != field.Ef.ZERO || s[EIGHT] != field.Ef.ZERO || s[NINE] != field.Ef.ZERO || s[ELEVEN] != field.Ef.ZERO
+        || s[TWELVE] != field.Ef.ZERO
+    {
+        let width = [
+            on.mul(m[48].sub(one)).add(s[EIGHT]), on.mul(m[49].sub(one)).add(s[EIGHT]).add(s[NINE]),
+            on.mul(m[50]).sub(s[ELEVEN]).sub(s[TWELVE]), on.mul(m[51]).sub(s[TWELVE]), on.mul(m[52]), on.mul(m[53]),
+        ]
+        z = z.add(c.alpha[47].mul(rvm.horner(width, alpha)))
+    }
+    let ends = s[rvm.sel.FIRST].add(s[rvm.sel.LAST])
+    if ends != field.Ef.ZERO { z = z.add(c.alpha[60].mul(ends).mul(rvm.horner(m[60..62], alpha))) }
+    z
+}
+
+/// The terminal equation combines the AIR and one claim on the 32 quaternary GKR leaves. The weights include the eight
+/// fixed fractions zero over one.
+fn evaluate(row: rvm.Row<field.Ef>, s: [field.Ef; 37], c: Coins) -> field.Ef {
+    let (terms, leaf) = (links(row, s, c.bus), c.weights.rest)
+    for j in 0..24u64 { leaf = leaf.add(c.weights.num[j].mul(terms.num[j])).add(c.weights.den[j].mul(terms.den[j])) }
+    blocks_at(row, s, c).add(c.alpha[rvm.CHIP_CONSTRAINTS].mul(leaf))
+}
+
+/// Evaluate the public reduction at its claimed openings: the bus, the coordinates of the term and its weight, alpha, the
+/// point and the openings, in the order of the transcript.
+pub fn terminal(words: [field.Fp; 9], m: [field.Ef]) -> field.Ef requires m.len() == MACHINE {
+    let term = [m[2], m[3], m[4], m[5], m[6]]
+    let coins = Coins.new(words, [m[0], m[1]], m[8], rvm.batch_at(term, m[7]))
+    evaluate(rvm.Row.single(m[22..106]), selectors(m[9..22]), coins)
+}

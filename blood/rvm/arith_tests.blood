@@ -1,0 +1,43 @@
+namespace rvm
+
+/// The next word of a fixed sequence, as an element.
+fn next_element(mut state: u64) -> field.Fp {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    field.Fp.from_u64(state)
+}
+
+test "base factors do not change the arithmetic" {
+    let (state, a) = (0x0123_4567_89ab_cdefu64, Native {})
+    let zero = field.Fp.ZERO
+    for _ in 0..64 {
+        let d = field.Ef.new(next_element(mut state), next_element(mut state), next_element(mut state))
+        let values = [
+            field.Ef.ZERO, field.Ef.ONE, field.Ef.from_base(field.Fp.MINUS_ONE), field.Ef.from_base(next_element(mut state)),
+            field.Ef.new(next_element(mut state), zero, next_element(mut state)),
+            field.Ef.new(next_element(mut state), next_element(mut state), zero), d,
+        ]
+        let total = field.Ef.ZERO
+        for x in values {
+            total = total.add(x)
+            let k = next_element(mut state)
+            assert a.seventh(x, k) == x.add_base(k).pow(7)
+            assert a.absent(x) == (x == field.Ef.ZERO)
+            for y in values {
+                // The general product of the field, without the tests for base factors.
+                let (xy, yd) = (x.mul(y), y.mul(d))
+                assert a.mul(x, y) == xy
+                assert a.fma(x, y, d) == xy.add(d)
+                assert a.add(x, y) == x.add(y) && a.sub(x, y) == x.sub(y)
+                assert a.dot([(x, y), (y, d)], d) == xy.add(yd).add(d)
+                assert a.linear([(x.c[0], y), (y.c[0], d)], d) == y.scale(x.c[0]).add(d.scale(y.c[0])).add(d)
+                let l = a.list()
+                a.push(mut l, x, y)
+                a.plus(mut l, y)
+                assert a.total(l, d) == xy.add(y).add(d)
+            }
+        }
+        assert a.sum(values) == total
+    }
+}

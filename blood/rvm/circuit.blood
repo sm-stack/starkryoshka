@@ -1,0 +1,868 @@
+/// Circuit builder. It evaluates every operation as it is added, so one pass over a program yields both its wiring and its
+/// witness.
+namespace rvm
+
+/// Levels of the largest Merkle tree.
+const MAX_LEVELS: u64 = 14
+
+/// Regions of the memory, in order. Their first cells are known only once the circuit is complete.
+@derive(Copy, Eq, Show)
+enum Region { Fixed, Constant, TapeIn, TapeOut, Heap }
+
+fn Region.rank(r: Region) -> u64 {
+    match r { .Fixed => 0, .Constant => 1, .TapeIn => 2, .TapeOut => 3, .Heap => 4 }
+}
+
+/// Bits of a position within a region.
+const PLACE_BITS: u64 = 40
+
+/// A memory cell: its region, then its position there.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Var { priv raw: u64 }
+
+fn Var.new(from: Region, i: u64) -> Var { Var { raw: (from.rank() << PLACE_BITS) + i } }
+
+/// The cell holding zero.
+pub const Var.ZERO: Var = Var { raw: 0 }
+/// The cell holding one.
+pub const Var.ONE: Var = Var { raw: 1 }
+const Var.U: Var = Var { raw: 2 }
+const Var.U2: Var = Var { raw: 3 }
+
+/// Public word `i`.
+pub fn Var.public(i: u64) -> Var { Var { raw: PUBLIC_CELL + i } }
+
+/// The cell `i` places after this one.
+pub fn Var.at(v: Var, i: u64) -> Var { Var { raw: v.raw + i } }
+
+fn Var.area(v: Var) -> Region {
+    match v.raw >> PLACE_BITS { 0 => .Fixed, 1 => .Constant, 2 => .TapeIn, 3 => .TapeOut, _ => .Heap }
+}
+
+fn Var.place(v: Var) -> u64 { v.raw & ((1 << PLACE_BITS) - 1) }
+
+/// Digest of whole sponge blocks as a leaf.
+pub fn leaf_digest(cells: [field.Ef]) -> transcript.poseidon2.Digest {
+    merkle.quaternary.leaf(0, cells) ?? transcript.poseidon2.Digest.ZERO
+}
+
+/// Six cells hold sixteen base values and two canonical zero lanes.
+pub fn base_digest(cells: [field.Ef]) -> transcript.poseidon2.Digest {
+    let values: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..16u64 { values[i] = cells[i / 3].c[i % 3] }
+    merkle.quaternary.leaf(0, values) ?? transcript.poseidon2.Digest.ZERO
+}
+
+/// One permutation of a Merkle chain.
+@derive(Copy)
+struct Link {
+    input: [field.Fp; 16]
+    /// Whether this is the first permutation of its chain.
+    first: bool
+    /// A single full-width base leaf, with no sponge continuation.
+    base: bool
+    /// Whether this is a tree node, with the position of the child.
+    node: Option<u64>
+    /// First cell of the absorbed block.
+    read: Option<Var>
+    index: field.Fp
+    point: field.Fp
+    generator: field.Fp
+}
+
+/// One fold with its chains.
+@derive(Copy)
+struct Fold {
+    /// Leaves of the witness and the setup tree. The second exists for base folds only.
+    leaves: [Option<Var>; 2]
+    batch: Var
+    coins: Var
+    /// Folded value, then its point.
+    out: Var
+    index: Var
+    generator: Var
+    roots: [Option<Var>; 2]
+    /// First and last permutation of each chain, counted from the first.
+    chains: [[u64; 2]; 2]
+    middle: [field.Ef; 4]
+}
+
+/// One digit row, and the digits of its index.
+@derive(Copy)
+struct Digits { input: Var, output: Var, width: u64 }
+
+/// A Merkle opening of one leaf.
+pub struct Opening {
+    /// Six cells for a base leaf, or whole four-cell sponge blocks.
+    pub leaf: Vec<field.Ef>
+    /// Blocks of the leaf that are hashed.
+    pub blocks: u64
+    /// Siblings of every level from the leaves, in order.
+    pub path: Vec<[transcript.poseidon2.Digest; 3]>
+    /// Digests of the leaf and of each node above it, if the reader already hashed them. Otherwise empty.
+    pub nodes: Vec<transcript.poseidon2.Digest>
+}
+
+/// Inputs of a query that all queries of one round share.
+@derive(Copy)
+pub struct Round {
+    /// Four consecutive cells with the folding coins.
+    pub coins: Var
+    /// Cell of the generator of the evaluation domain.
+    pub generator: Var
+    /// Batching coin of a base fold.
+    pub batch: Var
+    /// First cell of each root.
+    pub roots: [Option<Var>; 2]
+}
+
+/// Inputs of a dot row that fix its output.
+@derive(Copy, Eq, Hash)
+struct DotKey { a: Var, b: Var, c: Var, d: Var, e: Var, f: Var, g: Var }
+
+/// A circuit under construction with all its values.
+pub struct Circuit {
+    priv fixed: [field.Ef; 16]
+    priv constants: Vec<field.Fp>
+    priv constant_cells: Map<u64, Var>
+    priv tape_in: Vec<field.Ef>
+    priv tape_out: Vec<field.Ef>
+    priv heap: Vec<field.Ef>
+    priv gate_memo: Map<(Var, Var, Var), Var>
+    priv dot_memo: Map<DotKey, Var>
+    /// Transcript state after the last block.
+    priv state: [field.Fp; 16]
+    priv blocks: Vec<[field.Fp; 16]>
+    /// Blocks that start another transcript.
+    priv restarts: Vec<u64>
+    priv drawn: u64
+    priv gates: Vec<[Var; 4]>
+    priv dots: Vec<[Var; 8]>
+    priv sboxes: Vec<[Var; 3]>
+    priv equalities: Vec<[Var; 4]>
+    priv digit_rows: Vec<Digits>
+    priv folds: [Vec<Fold>; 2]
+    priv chain: Vec<Link>
+}
+
+/// State before the first block of a transcript.
+fn fresh_state() -> [field.Fp; 16] {
+    let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    state[12] = TRANSCRIPT_TAG
+    state
+}
+
+/// An empty circuit for one public statement.
+pub fn Circuit.new(public: [field.Fp; 9]) -> Circuit {
+    let fixed: [field.Ef; 16] = [field.Ef.ZERO; 16]
+    fixed[1] = field.Ef.ONE
+    fixed[2] = U
+    fixed[3] = U2
+    for i in 0..PUBLIC_WORDS { fixed[PUBLIC_CELL + i] = field.Ef.from_base(public[i]) }
+    Circuit {
+        fixed, constants: [], constant_cells: Map.new(), tape_in: [],
+        // The first block of outputs belongs to the program hash.
+        tape_out: Vec.filled(4, field.Ef.ZERO),
+        heap: [], gate_memo: Map.new(), dot_memo: Map.new(), state: fresh_state(), blocks: [], restarts: [], drawn: 4, gates: [],
+        dots: [], sboxes: [], equalities: [], digit_rows: [], folds: [[], []], chain: [],
+    }
+}
+
+/// Value of a cell.
+pub fn Circuit.get(c: Circuit, v: Var) -> field.Ef {
+    let i = v.place()
+    match v.area() {
+        .Fixed => if i < 16 { c.fixed[i] } else { field.Ef.ZERO }
+        .Constant => if i < c.constants.len() { field.Ef.from_base(c.constants[i]) } else { field.Ef.ZERO }
+        .TapeIn => if i < c.tape_in.len() { c.tape_in[i] } else { field.Ef.ZERO }
+        .TapeOut => if i < c.tape_out.len() { c.tape_out[i] } else { field.Ef.ZERO }
+        .Heap => if i < c.heap.len() { c.heap[i] } else { field.Ef.ZERO }
+    }
+}
+
+/// A cell with an unconstrained value.
+pub fn Circuit.witness(mut c: Circuit, value: field.Ef) -> Var {
+    c.heap.push(value)
+    Var.new(.Heap, c.heap.len() - 1)
+}
+
+/// Consecutive cells with unconstrained values.
+pub fn Circuit.witnesses(mut c: Circuit, values: [field.Ef]) -> Var {
+    let v = Var.new(.Heap, c.heap.len())
+    extend(mut c.heap, values)
+    v
+}
+
+/// Constrain two cells to be equal.
+pub fn Circuit.equal(mut c: Circuit, a: Var, b: Var) { c.gates.push([a, Var.ONE, Var.ZERO, b]) }
+
+/// The reciprocal of a cell.
+pub fn Circuit.reciprocal(mut c: Circuit, a: Var) -> Var {
+    let v = c.witness(c.get(a).inv() ?? field.Ef.ZERO)
+    c.gates.push([a, v, Var.ZERO, Var.ONE])
+    v
+}
+
+/// Overwrite a cell, as a cheating prover would. For tests.
+pub fn Circuit.forge(mut c: Circuit, v: Var, value: field.Ef) requires v.area() == .TapeIn || v.area() == .Heap {
+    let i = v.place()
+    if v.area() == .TapeIn { c.tape_in[i] = value } else { c.heap[i] = value }
+}
+
+/// Number of cells with free use.
+pub fn Circuit.heap_len(c: Circuit) -> u64 { c.heap.len() }
+
+/// Consecutive cells to be filled by [[Circuit.assign]].
+pub fn Circuit.reserve(mut c: Circuit, count: u64) -> Var { c.witnesses(Vec.filled(count, field.Ef.ZERO)) }
+
+/// Give a reserved cell the value of another cell.
+pub fn Circuit.assign(mut c: Circuit, to: Var, from: Var) {
+    let (value, i) = (c.get(from), to.place())
+    if to.area() == .Heap && i < c.heap.len() { c.heap[i] = value }
+    c.equal(from, to)
+}
+
+/// Copy cells to consecutive places.
+pub fn Circuit.gather(mut c: Circuit, cells: [Var]) -> Var {
+    let v = Var.new(.Heap, c.heap.len())
+    for x in cells { c.heap.push(c.get(x)) }
+    for i in 0..cells.len() { c.equal(cells[i], v.at(i)) }
+    v
+}
+
+/// Start an independent transcript at the next block. The generic machine has a single transcript, so only
+/// [[Circuit.finish_restarted]] completes such a circuit, for a relation that fixes every restart.
+pub fn Circuit.restart(mut c: Circuit) {
+    c.restarts.push(c.blocks.len())
+    c.state = fresh_state()
+    c.drawn = 4
+}
+
+/// Absorb one message, in whole blocks of four cells.
+///
+/// The padding is constrained to zero. A prover who chose the padding of an empty block could sample the challenges after
+/// it again, without changing those before it. Query positions would then be ground a few at a time.
+pub fn Circuit.absorb(mut c: Circuit, message: [field.Ef]) -> Var {
+    let first = Var.new(.TapeIn, c.tape_in.len())
+    let (n, at) = (message.len(), 0u64)
+    while at < n {
+        c.absorb_block(message[at..std.num.min(at + 4, n)])
+        at += 4
+    }
+    for i in n..round_up(n, 4) { c.equal(Var.ZERO, first.at(i)) }
+    first
+}
+
+/// Absorb one block without a constraint on its padding.
+fn Circuit.absorb_block(mut c: Circuit, block: [field.Ef]) {
+    for i in 0..4u64 {
+        let x = if i < block.len() { block[i] } else { field.Ef.ZERO }
+        c.tape_in.push(x)
+        for j in 0..3u64 { c.state[3 * i + j] = x.c[j] }
+    }
+    c.blocks.push(c.state)
+    transcript.poseidon2.Poseidon2.permute(mut c.state)
+    for i in 0..4u64 { c.tape_out.push(field.Ef.new(c.state[3 * i], c.state[3 * i + 1], c.state[3 * i + 2])) }
+    c.drawn = 0
+}
+
+/// The next challenge.
+pub fn Circuit.draw(mut c: Circuit) -> Var {
+    if c.drawn == 4 {
+        let first = Var.new(.TapeIn, c.tape_in.len())
+        c.absorb_block([])
+        for i in 0..4u64 { c.equal(Var.ZERO, first.at(i)) }
+    }
+    c.drawn += 1
+    Var.new(.TapeOut, c.tape_out.len() - 5 + c.drawn)
+}
+
+/// Low `width` base-four digits of the canonical first lane of a cell.
+pub fn Circuit.index(mut c: Circuit, input: Var, width: u64) -> Var {
+    if width < digits.MIN {
+        // The last ZisK round draws 14 bits. Truncate to 16 first so shifting cannot wrap in Goldilocks, truncate again, then
+        // undo the shift. Both truncations use the existing digit chip.
+        let low = c.index(input, digits.MIN)
+        let shift = 2 * (digits.MIN - width)
+        let scale = c.base(small(1u64 << shift))
+        let shifted = c.mul(low, scale)
+        let truncated = c.index(shifted, digits.MIN)
+        let inverse = c.base(field.Fp.HALF.pow(shift))
+        return c.mul(truncated, inverse)
+    }
+    let mask = (1u64 << (2 * width)) - 1
+    let output = c.witness(field.Ef.from_u64(c.get(input).c[0].to_u64() & mask))
+    c.digit_rows.push(Digits { input, output, width })
+    output
+}
+
+/// Constrain the low `width` base-four digits of a lane to be zero.
+pub fn Circuit.work(mut c: Circuit, input: Var, width: u64) { c.digit_rows.push(Digits { input, output: Var.ZERO, width }) }
+
+/// Constrain a cell to hold a base element below `2^16`.
+pub fn Circuit.short(mut c: Circuit, x: Var) { c.limb(x, digits.MIN) }
+
+/// Constrain a cell to hold a base element. Every element has this decomposition into 28, 28 and 8 bits, including `-1`,
+/// which [[Circuit.index]] refuses.
+pub fn Circuit.base_element(mut c: Circuit, x: Var) {
+    let wide = digits.MIN + digits.FLAGS
+    let rest = c.get(x).c[0].to_u64()
+    let terms: [(field.Fp, Var); 3] = [(field.Fp.ONE, Var.ZERO); 3]
+    for i in 0..3u64 {
+        let width = if i < 2 { wide } else { digits.MIN }
+        let limb = c.witness(field.Ef.from_u64(rest & ((1u64 << (2 * width)) - 1)))
+        c.limb(limb, width)
+        rest = rest >> (2 * wide)
+        terms[i] = (small(1u64 << (2 * wide * i)), limb)
+    }
+    let sum = c.linear(terms, Var.ZERO)
+    c.equal(x, sum)
+}
+
+/// The constraint of [[Circuit.base_element]] without a digit row. The base field is where `x^p = x`. For
+/// `p = 2^64 - 2^32 + 1` that is `x^(2^64) = x^(2^32)`, also at zero. It takes 64 squarings.
+pub fn Circuit.base_power(mut c: Circuit, x: Var) {
+    let half = x
+    for _ in 0..32u64 { half = c.mul(half, half) }
+    let whole = half
+    for _ in 0..32u64 { whole = c.mul(whole, whole) }
+    c.equal(half, whole)
+}
+
+/// The output of a digit row is a base element, so a cell that is its own output is one, with at most `width` digits.
+fn Circuit.limb(mut c: Circuit, x: Var, width: u64) { c.digit_rows.push(Digits { input: x, output: x, width }) }
+
+/// `w prod_i (1 + c_i (x^(2^i) - 1))` for `steps` coins from `coins`. The coins must be followed by zeros up to a multiple
+/// of eight.
+pub fn Circuit.equality(mut c: Circuit, coins: Var, steps: u64, point: Var, weight: Var) -> Var {
+    let (x, w) = (point, weight)
+    for i in 0..(steps + 7) / 8 {
+        let eight = coins.at(8 * i)
+        let (vx, vw) = (c.get(x), c.get(w))
+        for j in 0..8u64 {
+            vw = vw.mul(c.get(eight.at(j)).mul(vx.sub_base(field.Fp.ONE)).add_base(field.Fp.ONE))
+            vx = vx.square()
+        }
+        let out = c.witnesses([vw, vx])
+        c.equalities.push([eight, x, w, out])
+        w = out
+        x = out.at(1)
+    }
+    w
+}
+
+fn Circuit.hash_chain(mut c: Circuit, leaf: Var, base: bool, opening: Opening, index: u64, g: field.Fp) -> [u64; 2] {
+    let first = c.chain.len()
+    let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..4u64 { state[12 + i] = merkle.quaternary.LEAF.lanes[i] }
+    let (rest, point, generator) = (index, field.Fp.COSET_SHIFT, g)
+    let digest = transcript.poseidon2.Digest.ZERO
+    for b in 0..opening.blocks {
+        let read = leaf.at(4 * b)
+        for i in 0..4u64 {
+            let x = c.get(read.at(i))
+            for j in 0..3u64 { state[3 * i + j] = x.c[j] }
+        }
+        if base {
+            let x = c.get(read.at(4))
+            for j in 0..3u64 { state[12 + j] = x.c[j] }
+            state[15] = c.get(read.at(5)).c[0].add(merkle.quaternary.LEAF16)
+        }
+        c.chain.push(Link {
+            input: state, first: b == 0, base, node: .None, read: .Some(read), index: small(rest), point, generator,
+        })
+        if b + 1 == opening.blocks && opening.nodes.len() > 0 {
+            digest = opening.nodes[0]
+        } else {
+            digest = compress_state(mut state)
+        }
+    }
+    for level in 0..opening.path.len() {
+        let b = rest & 3
+        let other = 0u64
+        for i in 0..4u64 {
+            let child = if i == b { digest } else { opening.path[level][other] }
+            if i != b { other += 1 }
+            for j in 0..4u64 { state[4 * i + j] = child.lanes[j] }
+        }
+        state[15] = state[15].add(merkle.quaternary.NODE)
+        rest = rest >> 2
+        point = point.mul(generator.pow(b))
+        generator = generator.pow(4)
+        c.chain.push(Link { input: state, first: false, base: false, node: .Some(b), read: .None, index: small(rest), point, generator })
+        digest = if level + 1 < opening.nodes.len() { opening.nodes[level + 1] } else { compress_state(mut state) }
+    }
+    [first, c.chain.len() - 1]
+}
+
+/// Permute and add the first four lanes of the input.
+fn compress_state(mut state: [field.Fp; 16]) -> transcript.poseidon2.Digest {
+    let d = transcript.poseidon2.Digest { lanes: [state[0], state[1], state[2], state[3]] }
+    transcript.poseidon2.Poseidon2.permute(mut state)
+    for i in 0..4u64 { d.lanes[i] = d.lanes[i].add(state[i]) }
+    d
+}
+
+/// Open one leaf, or two base leaves, authenticate them at the sampled index and fold them. Returns the value. Its point is
+/// the next cell.
+pub fn Circuit.query(
+    mut c: Circuit, round: Round, index: Var, openings: [Opening],
+) -> Var requires openings.len() == 1 || openings.len() == 2 {
+    let (position, generator) = (c.get(index).c[0].to_u64(), c.get(round.generator).c[0])
+    let leaves: [Option<Var>; 2] = [.None, .None]
+    let (first, chains, both) = ([Var.ZERO; 2], [[0u64; 2]; 2], openings.len() == 2)
+    for i in 0..openings.len() {
+        first[i] = c.witnesses(openings[i].leaf)
+        leaves[i] = .Some(first[i])
+        chains[i] = c.hash_chain(first[i], both, openings[i], position, generator)
+    }
+    let (batch, leaf) = (c.get(round.batch), [field.Ef.ZERO; 16])
+    for k in 0..16u64 {
+        leaf[k] = if both {
+            batch.scale(c.get(first[1].at(k / 3)).c[k % 3]).add_base(c.get(first[0].at(k / 3)).c[k % 3])
+        } else {
+            c.get(first[0].at(k))
+        }
+    }
+    let x = field.Fp.COSET_SHIFT.mul(generator.pow(position))
+    let inverse = x.inv() ?? field.Fp.ZERO
+    let (points, coins) = ([field.Ef.ZERO; 4], [field.Ef.ZERO; 4])
+    for i in 0..4u64 {
+        points[i] = field.Ef.from_base(inverse)
+        inverse = inverse.square()
+        coins[i] = c.get(round.coins.at(i))
+    }
+    let a = Native {}
+    let (middle, value) = coset_fold(mut a, leaf, .None, points, coins)
+    let out = c.witnesses([value.scale(SIXTEENTH), field.Ef.from_base(x.pow(1 << FOLD_LOG))])
+    c.folds[if both { 0 } else { 1 }].push(Fold {
+        leaves, batch: round.batch, coins: round.coins, out, index, generator: round.generator, roots: round.roots, chains,
+        middle,
+    })
+    out
+}
+
+/// Digest of eight cells as a Merkle leaf of two blocks. The two returned cells hold its lanes, `[d0, d1, d2]` and
+/// `[d3, 0, 0]`.
+///
+/// This is a query to a tree without levels. The fold of the block has no meaning, but its row drives the chain.
+pub fn Circuit.compress(mut c: Circuit, input: [Var; 8]) -> Var {
+    let leaf = Vec.filled(1 << FOLD_LOG, field.Ef.ZERO)
+    for i in 0..8u64 { leaf[i] = c.get(input[i]) }
+    let generator = c.base(subgroup(FOLD_LOG))
+    let coins = c.gather([Var.ZERO; 4])
+    let digest = leaf_digest(leaf.view_of()[..8])
+    let out = c.witnesses(digest_cells(digest))
+    let round = Round { coins, generator, batch: Var.ZERO, roots: [.Some(out), .None] }
+    let first = Var.new(.Heap, c.heap.len())
+    c.query(round, Var.ZERO, [Opening { leaf, blocks: 2, path: [], nodes: [] }])
+    for i in 0..8u64 { c.equal(input[i], first.at(i)) }
+    out
+}
+
+/// A digest as two cells, `[d0, d1, d2]` and `[d3, 0, 0]`.
+pub fn digest_cells(d: transcript.poseidon2.Digest) -> [field.Ef; 2] {
+    [field.Ef.new(d.lanes[0], d.lanes[1], d.lanes[2]), field.Ef.from_base(d.lanes[3])]
+}
+
+/// Add rows without effect until the circuit has the block sizes of `target`. Programs of different sizes then share one
+/// layout. Gives false if it does not fit.
+fn Circuit.pad(mut c: Circuit, target: Layout) -> bool {
+    if !Layout.is_valid(target) { return false }
+    // Zero cells for the inputs of empty rows.
+    let zeros = c.reserve(8)
+    if target.base_folds < c.folds[0].len() || target.ext_folds < c.folds[1].len() || target.chain < c.chain.len() {
+        return false
+    }
+    let missing: [u64; 2] = [target.base_folds - c.folds[0].len(), target.ext_folds - c.folds[1].len()]
+    let permutations = target.chain - c.chain.len()
+    let chains = 2 * missing[0] + missing[1]
+    for i in 0..2u64 {
+        let trees = 2 - i
+        for _ in 0..missing[i] {
+            // Both chains of a base fold have the same length. Leave excess slots for the final dummy. Its zero leaf can span
+            // extra rate blocks without increasing tree depth.
+            let most = if trees == 2 { 1 + MAX_LEVELS }
+                else if chains == trees { permutations }
+                else { 2 * (i + 1) + MAX_LEVELS }
+            if permutations < chains { return false }
+            let length = std.num.min(1 + (permutations - chains) / trees, most)
+            permutations -= trees * length
+            chains -= trees
+            c.empty_query(zeros, trees, length)
+        }
+    }
+    if permutations != 0 { return false }
+    for _ in c.digit_rows.len()..target.digits { c.work(Var.ZERO, digits.MIN) }
+    for _ in c.equalities.len()..target.equality { c.equality(zeros, 8, Var.ZERO, Var.ZERO) }
+    for _ in c.blocks.len() + 1..target.transcript { c.absorb_block([]) }
+    true
+}
+
+/// Open zero leaves with chains of the given length.
+fn Circuit.empty_query(mut c: Circuit, zeros: Var, trees: u64, length: u64) {
+    let levels = std.num.min(length - 1, MAX_LEVELS)
+    let blocks = length - levels
+    // Only the fold prefix is read by the fold chip. All additional blocks are private to this dummy and have consecutive
+    // addresses.
+    let both = trees == 2
+    let leaf = Vec.filled(if both { 6 } else { std.num.max(16, 4 * blocks) }, field.Ef.ZERO)
+    let zero = transcript.poseidon2.Digest.ZERO
+    let digest = if both { base_digest(leaf) } else { leaf_digest(leaf.view_of()[..4 * blocks]) }
+    for _ in 0..levels { digest = merkle.quaternary.node([digest, zero, zero, zero]) }
+    let root = c.witnesses(digest_cells(digest))
+    let generator = c.base(subgroup(FOLD_LOG + 2 * levels))
+    let round = Round { coins: zeros, generator, batch: Var.ZERO, roots: [.Some(root), if both { .Some(root) } else { .None }] }
+    let opening = Opening { leaf, blocks, path: Vec.filled(levels, [zero; 3]), nodes: [] }
+    let _ = if both {
+        c.query(round, Var.ZERO, [opening.clone(), opening])
+    } else {
+        c.query(round, Var.ZERO, [opening])
+    }
+}
+
+/// Complete the circuit with the block sizes of `target`. Gives none if it does not fit.
+pub fn Circuit.finish_as(move c: Circuit, target: Layout) -> Option<Finished> {
+    if c.restarts.len() != 0 || !c.pad(target) { return .None }
+    c.absorb_block([])
+    complete(move c, target)
+}
+
+/// Complete the circuit. Gives none if it exceeds every supported trace of at least `min_row_log`.
+pub fn Circuit.finish(move c: Circuit, min_row_log: u64) -> Option<Finished> {
+    if c.restarts.len() != 0 { return .None }
+    finish_any(move c, min_row_log)
+}
+
+/// Complete a circuit with exactly `count > 0` restarts and return them too.
+pub fn Circuit.finish_restarted(move c: Circuit, min_row_log: u64, count: u64) -> Option<(Finished, Vec<u64>)> {
+    if count == 0 || c.restarts.len() != count { return .None }
+    let restarts = c.restarts.clone()
+    let done = finish_any(move c, min_row_log)?
+    .Some((done, restarts))
+}
+
+fn finish_any(move c: Circuit, min_row_log: u64) -> Option<Finished> {
+    c.absorb_block([])
+    let l = c.sizes()
+    for row_log in std.num.max(min_row_log, MIN_ROW_LOG)..MAX_ROW_LOG + 1 {
+        l.row_log = row_log
+        if Layout.is_valid(l) { return complete(move c, l) }
+    }
+    .None
+}
+
+/// Exact unpadded footprint, including the terminal transcript block. The requested log is kept even if a resource limit is
+/// exceeded.
+pub fn Circuit.required_layout(c: Circuit, row_log: u64) -> Layout {
+    let l = c.sizes()
+    l.row_log = row_log
+    l.transcript += 1
+    l.memory = ceil_div(l.heap() + c.heap.len(), PORTS)
+    l
+}
+
+fn ceil_div(x: u64, n: u64) -> u64 { (x + n - 1) / n }
+
+/// Smallest block sizes.
+fn Circuit.sizes(c: Circuit) -> Layout {
+    let l = Layout {
+        row_log: 0, hash: 0, transcript: c.blocks.len(), chain: c.chain.len(), base_folds: c.folds[0].len(),
+        ext_folds: c.folds[1].len(), digits: c.digit_rows.len(), equality: c.equalities.len(), dots: ceil_div(c.dots.len(), 2),
+        sboxes: ceil_div(c.sboxes.len(), 4), gates: ceil_div(c.gates.len(), 4), constants: ceil_div(c.constants.len(), PORTS),
+        memory: 0,
+    }
+    // Fill the last block of the program hash with empty gates.
+    while (l.program_rows() + CHUNK * l.constants) % CHUNKS_PER_PERM != 0 { l.gates += 1 }
+    l.hash = (l.program_rows() + CHUNK * l.constants) / CHUNKS_PER_PERM
+    l.memory = ceil_div(l.heap() + c.heap.len(), PORTS)
+    l
+}
+
+fn complete(move c: Circuit, layout: Layout) -> Option<Finished> {
+    // The outputs of the last block are not exported.
+    c.tape_out.truncate(4 * c.blocks.len())
+    let own = c.sizes()
+    if !Layout.is_valid(layout) || own.dots > layout.dots || own.sboxes > layout.sboxes || own.gates > layout.gates
+        || own.constants > layout.constants || layout.heap() + c.heap.len() > PORTS * layout.memory
+        || own.transcript != layout.transcript || own.chain != layout.chain || own.base_folds != layout.base_folds
+        || own.ext_folds != layout.ext_folds || own.digits != layout.digits || own.equality != layout.equality
+    {
+        return .None
+    }
+    let done = Finished { circuit: c, layout, chunks: [] }
+    done.chunks = done.program_words()
+    .Some(done)
+}
+
+/// Remove the gates that copy the constant zero. Gives the cells that they bind, in order.
+fn Circuit.take_zero_copies(mut c: Circuit) -> Vec<Var> {
+    let (gates, zeros): (Vec<[Var; 4]>, Vec<Var>) = ([], [])
+    for g in c.gates {
+        if g[0] == Var.ZERO && g[1] == Var.ONE && g[2] == Var.ZERO { zeros.push(g[3]) } else { gates.push(g) }
+    }
+    c.gates = move gates
+    zeros.sort()
+    zeros
+}
+
+/// Order the digit rows by width, widest first. Rows of one width keep their order.
+fn Circuit.sort_digits(mut c: Circuit) {
+    let rows = Vec.with_capacity<Digits>(c.digit_rows.len())
+    for narrow in 0..digits.FLAGS + 1 {
+        for d in c.digit_rows { if d.width + narrow == digits.MIN + digits.FLAGS { rows.push(d) } }
+    }
+    c.digit_rows = move rows
+}
+
+/// Number of constants in use.
+fn Circuit.constant_count(c: Circuit) -> u64 { c.constants.len() }
+
+impl Arith<Var, Vec<(Var, Var)>> for Circuit {
+    fn constant(mut a: Circuit, c: field.Ef) -> Var {
+        if is_base(c) { return a.base(c.c[0]) }
+        if c == U { return Var.U }
+        if c == U2 { return Var.U2 }
+        let d = a.base(c.c[0])
+        let x = a.base(c.c[1])
+        let y = a.base(c.c[2])
+        a.dot([(x, Var.U), (y, Var.U2)], d)
+    }
+    fn base(mut a: Circuit, c: field.Fp) -> Var {
+        if c == field.Fp.ZERO { return Var.ZERO }
+        if c == field.Fp.ONE { return Var.ONE }
+        if a.constant_cells.get_cloned(c.to_u64()) is .Some(v) { return v }
+        let v = Var.new(.Constant, a.constants.len())
+        a.constants.push(c)
+        a.constant_cells.insert(c.to_u64(), v)
+        v
+    }
+    fn fma(mut a: Circuit, x: Var, y: Var, d: Var) -> Var {
+        if x == Var.ZERO || y == Var.ZERO { return d }
+        if d == Var.ZERO && (x == Var.ONE || y == Var.ONE) { return if x == Var.ONE { y } else { x } }
+        let key = (std.num.min(x, y), std.num.max(x, y), d)
+        if a.gate_memo.get_cloned(key) is .Some(v) { return v }
+        let out = a.witness(a.get(x).mul(a.get(y)).add(a.get(d)))
+        a.gates.push([x, y, d, out])
+        a.gate_memo.insert(key, out)
+        out
+    }
+    fn dot(mut a: Circuit, pairs: [(Var, Var)], d: Var) -> Var {
+        let list: Vec<(Var, Var)> = Vec.with_capacity(pairs.len())
+        for p in pairs {
+            if p.0 != Var.ZERO && p.1 != Var.ZERO { list.push((p.0, p.1)) }
+        }
+        let sum = d
+        if sum == Var.ZERO {
+            for i in 0..list.len() {
+                let (x, y) = list[i]
+                if x == Var.ONE || y == Var.ONE {
+                    sum = if x == Var.ONE { y } else { x }
+                    // The last product takes the place of the one removed.
+                    list[i] = list[list.len() - 1]
+                    list.truncate(list.len() - 1)
+                    break
+                }
+            }
+        }
+        let at = 0u64
+        while at < list.len() {
+            let n = std.num.min(list.len() - at, 3)
+            if n == 1 {
+                let (x, y) = list[at]
+                sum = a.fma(x, y, sum)
+            } else {
+                let (w, value) = ([Var.ZERO; 8], a.get(sum))
+                for i in 0..n {
+                    let (x, y) = list[at + i]
+                    w[2 * i] = std.num.min(x, y)
+                    w[2 * i + 1] = std.num.max(x, y)
+                    value = value.add(a.get(x).mul(a.get(y)))
+                }
+                w[6] = sum
+                let key = DotKey { a: w[0], b: w[1], c: w[2], d: w[3], e: w[4], f: w[5], g: w[6] }
+                if a.dot_memo.get_cloned(key) is .Some(v) {
+                    sum = v
+                } else {
+                    sum = a.witness(value)
+                    w[7] = sum
+                    a.dots.push(w)
+                    a.dot_memo.insert(key, sum)
+                }
+            }
+            at += 3
+        }
+        sum
+    }
+    fn sum(mut a: Circuit, v: [Var]) -> Var {
+        if v.len() == 0 { return Var.ZERO }
+        let list: Vec<(Var, Var)> = Vec.with_capacity(v.len())
+        for x in v[1..] { list.push((Var.ONE, x)) }
+        a.dot(list, v[0])
+    }
+    fn linear(mut a: Circuit, terms: [(field.Fp, Var)], d: Var) -> Var {
+        let list: Vec<(Var, Var)> = Vec.with_capacity(terms.len())
+        for t in terms {
+            let c = a.base(t.0)
+            list.push((c, t.1))
+        }
+        a.dot(list, d)
+    }
+    fn seventh(mut a: Circuit, x: Var, k: field.Fp) -> Var {
+        let value = sbox(a.get(x).add_base(k))
+        let added = a.base(k)
+        let out = a.witness(value)
+        a.sboxes.push([x, added, out])
+        out
+    }
+    fn inverse(mut a: Circuit, x: Var) -> Option<Var> { .Some(a.reciprocal(x)) }
+    fn list(a: Circuit) -> Vec<(Var, Var)> { [] }
+    fn push(a: Circuit, mut l: Vec<(Var, Var)>, x: Var, y: Var) { l.push((x, y)) }
+    fn plus(a: Circuit, mut l: Vec<(Var, Var)>, x: Var) { l.push((Var.ONE, x)) }
+    fn total(mut a: Circuit, l: Vec<(Var, Var)>, d: Var) -> Var { a.dot(l, d) }
+}
+
+/// A complete circuit.
+pub struct Finished {
+    priv circuit: Circuit
+    /// Block sizes.
+    pub layout: Layout
+    /// Program words, four for each row of the program, then the constants.
+    priv chunks: Vec<[field.Fp; 4]>
+}
+
+/// Pack control columns `48..64` of a program row.
+fn pack(c: [u64; 16]) -> [field.Fp; 4] {
+    let (out, at): ([field.Fp; 4], [u64; 4]) = ([field.Fp.ZERO; 4], [12, 0, 4, 8])
+    for i in 0..4u64 {
+        let word = small(c[at[i] + 3])
+        for k in 0..3u64 { word = word.mul(small(1 << ADDRESS_BITS)).add(small(c[at[i] + 2 - k])) }
+        out[i] = word
+    }
+    out
+}
+
+/// Absolute address of a cell.
+fn Finished.address(f: Finished, v: Var) -> u64 {
+    v.place() + match v.area() {
+        .Fixed => 0
+        .Constant => PORTS
+        .TapeIn => f.layout.tape_in()
+        .TapeOut => f.layout.tape_out()
+        .Heap => f.layout.heap()
+    }
+}
+
+/// Control columns of all program rows in order.
+fn Finished.controls(f: Finished) -> Vec<[u64; 16]> {
+    let (c, l): (view Circuit, Layout) = (f.circuit, f.layout)
+    let empty: [u64; 16] = [0; 16]
+    let rows = Vec.with_capacity<[u64; 16]>(l.program_rows())
+    let chain = 1 + l.hash + l.transcript
+    for kind in 0..2u64 {
+        for x in c.folds[kind] {
+            let (first, second) = (empty, empty)
+            for i in 0..2u64 {
+                if x.leaves[i] is .Some(leaf) {
+                    if x.roots[i] is .Some(root) {
+                        first[12 + i] = f.address(leaf)
+                        second[i] = f.address(root)
+                        second[2 + i] = chain + x.chains[i][0]
+                        second[4 + i] = chain + x.chains[i][1]
+                        second[6 + i] = f.address(leaf)
+                    }
+                }
+            }
+            if x.leaves[1].is_some() { first[14] = f.address(x.batch) }
+            second[12] = f.address(x.coins)
+            second[13] = f.address(x.out)
+            second[14] = f.address(x.index)
+            second[15] = f.address(x.generator)
+            rows.push(first)
+            rows.push(second)
+        }
+    }
+    for d in c.digit_rows {
+        let row = empty
+        for i in 0..digits.FLAGS { row[i] = if d.width > digits.MIN + i { 1 } else { 0 } }
+        row[12] = f.address(d.input)
+        row[13] = f.address(d.output)
+        rows.push(row)
+    }
+    for e in c.equalities {
+        let row = empty
+        for i in 0..4u64 { row[12 + i] = f.address(e[i]) }
+        rows.push(row)
+    }
+    for j in 0..l.dots {
+        let row = empty
+        for i in 2 * j..std.num.min(2 * j + 2, c.dots.len()) {
+            for k in 0..8u64 { row[8 * (i - 2 * j) + k] = f.address(c.dots[i][k]) }
+        }
+        rows.push(row)
+    }
+    for j in 0..l.sboxes {
+        let row = empty
+        // An empty lane is `(0 + 0)^7 = 0`.
+        for i in 4 * j..std.num.min(4 * j + 4, c.sboxes.len()) {
+            for k in 0..3u64 { row[4 * k + i - 4 * j] = f.address(c.sboxes[i][k]) }
+        }
+        rows.push(row)
+    }
+    for j in 0..l.gates {
+        let row = empty
+        for i in 4 * j..std.num.min(4 * j + 4, c.gates.len()) {
+            for k in 0..4u64 { row[4 * (i - 4 * j) + k] = f.address(c.gates[i][k]) }
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+fn Finished.program_words(f: Finished) -> Vec<[field.Fp; 4]> {
+    let out = Vec.with_capacity<[field.Fp; 4]>(f.layout.program_rows() + CHUNK * f.layout.constants)
+    for row in f.controls() { out.push(pack(row)) }
+    let c = f.circuit.constants
+    for j in 0..CHUNK * f.layout.constants {
+        let word: [field.Fp; 4] = [field.Fp.ZERO; 4]
+        for i in 0..4u64 {
+            if 4 * j + i < c.len() { word[i] = c[4 * j + i] }
+        }
+        out.push(word)
+    }
+    out
+}
+
+/// Input states of the permutations that hash the program, and the last output.
+fn Finished.hash_states(f: Finished) -> (Vec<[field.Fp; 16]>, [field.Fp; 16]) {
+    let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    state[12] = HASH_TAG
+    let inputs = Vec.with_capacity<[field.Fp; 16]>(f.chunks.len() / CHUNKS_PER_PERM)
+    for p in 0..f.chunks.len() / CHUNKS_PER_PERM {
+        for i in 0..12u64 { state[i] = f.chunks[CHUNKS_PER_PERM * p + i / 4][i % 4] }
+        inputs.push(state)
+        transcript.poseidon2.Poseidon2.permute(mut state)
+    }
+    (inputs, state)
+}
+
+/// Digest of the program.
+pub fn Finished.program_digest(f: Finished) -> transcript.poseidon2.Digest {
+    let (_, s) = f.hash_states()
+    transcript.poseidon2.Digest { lanes: [s[0], s[1], s[2], s[3]] }
+}
+
+/// Values of all memory cells. `state` is the last output of the program hash.
+fn Finished.memory(f: Finished, state: [field.Fp; 16]) -> Vec<field.Ef> {
+    let (c, l): (view Circuit, Layout) = (f.circuit, f.layout)
+    let out = Vec.with_capacity<field.Ef>(PORTS * l.memory)
+    for x in c.fixed { out.push(x) }
+    for x in c.constants { out.push(field.Ef.from_base(x)) }
+    for _ in out.len()..l.tape_in() { out.push(field.Ef.ZERO) }
+    extend(mut out, c.tape_in)
+    for i in 0..4u64 { out.push(field.Ef.new(state[3 * i], state[3 * i + 1], state[3 * i + 2])) }
+    extend(mut out, c.tape_out.view_of()[4..])
+    extend(mut out, c.heap)
+    for _ in out.len()..PORTS * l.memory { out.push(field.Ef.ZERO) }
+    out
+}

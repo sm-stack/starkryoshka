@@ -1,0 +1,561 @@
+/// A machine that proves wired circuits over Goldilocks and its cubic extension, and verifies its own proofs.
+///
+/// A program is a list of rows that read write-once memory cells at fixed addresses. There is no control flow. The rows are
+/// wide enough for the verifier of the machine itself: sums of products, S-boxes, Poseidon2 permutations, coset folds with
+/// their Merkle paths, and equality products. This file has the blocks, `air.blood` the relation.
+///
+/// The digest of the program and the block sizes form the verification key, see [[Key]]. `recursion.blood` holds the verifier
+/// as a program.
+///
+/// **The layout.** One 64-column `main` table holds every chip in contiguous blocks of rows. The block sizes belong to the
+/// verification key. Addresses of the memory table, permutation numbers and positions in the program are affine in the row
+/// index, so none of them is a witness.
+///
+/// | Block | Rows | Contents |
+/// |---|---|---|
+/// | permutations | `3` each | One idle, program hash, transcript, Merkle chains |
+/// | base folds | `2` each | Coset folds of two base-field leaves |
+/// | extension folds | `2` each | Coset folds of one extension-field leaf |
+/// | digits | `1` each | Canonical digits of a transcript lane |
+/// | equality | `1` each | Eight steps of an equality product |
+/// | dots | `1` each | Two sums of three products |
+/// | seventh powers | `1` each | Four Poseidon2 S-boxes |
+/// | gates | `1` each | Four multiply-adds |
+/// | memory | `1` each | Sixteen write-once cells |
+///
+/// Columns `0..48` are sixteen ports. A port is one memory cell, at the same place in every block that uses it.
+namespace rvm
+
+/// Columns of each committed table.
+pub const COLS: u64 = 64
+/// Logarithm of [[COLS]].
+pub const COL_LOG: u64 = 6
+/// Smallest supported trace height.
+pub const MIN_ROW_LOG: u64 = 8
+/// Largest supported trace height.
+pub const MAX_ROW_LOG: u64 = 18
+/// Degree of the constraint polynomial, counting selectors.
+pub const DEGREE: u64 = 8
+/// Leading columns of both tables that are also opened at the next row.
+pub const NEXT_COLS: u64 = 20
+/// Memory ports of a row.
+pub const PORTS: u64 = 16
+/// Lookup terms per row: the ports and eight more.
+pub const TERMS: u64 = 24
+/// Pairs of lookup terms, three `aux` columns each.
+pub const PAIRS: u64 = TERMS / 2
+/// Running sum, three `aux` columns.
+pub const SUM: u64 = 0
+/// First pair of lookup terms. The `aux` columns between [[SUM]] and here and from [[AUX_END]] are zero, so that the columns
+/// opened at the next row hold nothing but the running sum.
+pub const INV: u64 = NEXT_COLS
+/// End of the used `aux` columns.
+pub const AUX_END: u64 = INV + 3 * PAIRS
+/// Bits of one packed address.
+pub const ADDRESS_BITS: u64 = 16
+/// Largest memory, and most permutations. Every packed entry is an address, a permutation number or a flag, so it is below
+/// half of its field. The packed word is then below the modulus and has a unique unpacking.
+pub const MAX_CELLS: u64 = 1 << (ADDRESS_BITS - 1)
+/// Words of one program chunk. A row of the program is one chunk.
+pub const CHUNK: u64 = 4
+/// Chunks absorbed by one permutation.
+pub const CHUNKS_PER_PERM: u64 = 3
+
+/// Domain tags of the lookup bus. Tuples are flat and zero-extended, so two tuples with different tags or entries are
+/// distinct polynomials in `beta`.
+namespace rvm.bus
+
+/// `(MEM, address, value[3])`.
+pub const MEM: u64 = 1
+/// `(WORD, chunk, words[4])`.
+pub const WORD: u64 = 2
+/// `(CHAIN, permutation, address, in leaf, index, point, generator)`.
+pub const CHAIN: u64 = 3
+/// `(START, permutation, address, leaf kind)`, with 1 for base and 0 for extension.
+pub const START: u64 = 4
+/// `(END, permutation, point, digest[4], generator)`.
+pub const END: u64 = 5
+/// Entries of the longest tuple.
+pub const WIDTH: u64 = 8
+
+/// Permutation rows.
+namespace rvm.p2
+
+/// First row: input state.
+pub const S_IN: u64 = 0
+/// First row: states after full rounds one, two and three.
+pub const F1: u64 = 16
+/// Second row: state after the fourth full round.
+pub const F4: u64 = 0
+/// Second and third row: first four lanes of the input.
+pub const CARRY: u64 = 16
+/// Second row: outputs of the 22 partial S-boxes.
+pub const PARTIAL: u64 = 20
+/// Second row: state after the fifth full round.
+pub const F5: u64 = 42
+/// Third row: state after the sixth full round.
+pub const F6: u64 = 0
+/// Third row: state after the seventh full round.
+pub const F7: u64 = 20
+/// Third row: output state. Its rate is the ports from [[OUT_PORT]].
+pub const OUT: u64 = 36
+/// First port of the output rate.
+pub const OUT_PORT: u64 = 12
+/// Third row: address of the next input block.
+pub const READ: u64 = 52
+/// Third row, state of a chain: address after the last leaf block.
+pub const ADDRESS: u64 = 53
+/// Third row, state of a chain: one while a leaf can absorb another block.
+pub const IN_LEAF: u64 = 54
+/// Third row, state of a chain: remaining index.
+pub const INDEX: u64 = 55
+/// Third row, state of a chain: evaluation point.
+pub const POINT: u64 = 56
+/// Third row, state of a chain: generator of this level.
+pub const GENERATOR: u64 = 57
+/// Third row: point passed on.
+pub const NEXT_POINT: u64 = 58
+/// Third row: generator passed on, or a base-leaf flag when a chain starts.
+pub const NEXT_GENERATOR: u64 = 59
+/// Third row: the next permutation absorbs another leaf block.
+pub const ABSORB: u64 = 60
+/// Third row: the next permutation is a tree node.
+pub const NODE: u64 = 61
+/// Third row: two bits of the position of this digest in the node.
+pub const BITS: u64 = 62
+
+/// Pointers and packed addresses.
+namespace rvm.ctl
+
+/// Addresses of rows with free wiring, one for each port.
+pub const ADDRESS: u64 = 48
+/// Four pointers of all other rows. They are the first packed word.
+pub const POINTER: u64 = 60
+
+/// Coset fold rows. The second row is read through the next-row openings.
+namespace rvm.fold
+
+/// First row: four values after two folds.
+pub const MID: u64 = 48
+/// First row of a base fold: port of the batching coin of the two trees.
+pub const BATCH_PORT: u64 = 12
+/// Second row: `x^-1`, `x^-2`, `x^-4`.
+pub const INVERSES: u64 = 0
+/// Second row: `x^-8`.
+pub const INVERSE8: u64 = 18
+/// Second row: `x`.
+pub const X: u64 = 19
+/// Second row: first port of the four coins.
+pub const COIN_PORT: u64 = 1
+/// Second row: port of the folded value.
+pub const OUT_PORT: u64 = 5
+/// Second row: port of the leaf index.
+pub const INDEX_PORT: u64 = 7
+/// Second row: ports of the two cells of either root.
+pub const ROOT_PORT: u64 = 8
+/// Second row: port of the domain generator.
+pub const GENERATOR_PORT: u64 = 12
+/// Second row: port of the point `x^16` of the folded value.
+pub const POINT_PORT: u64 = 13
+/// Second row: addresses of the two roots.
+pub const ROOTS: u64 = 48
+/// Second row: first permutations of the two chains.
+pub const FIRST: u64 = 50
+/// Second row: last permutations of the two chains.
+pub const LAST: u64 = 52
+/// Second row: addresses of the two leaves.
+pub const LEAVES: u64 = 54
+
+/// Digit rows.
+namespace rvm.digits
+
+/// 32 digits in base four.
+pub const DIGITS: u64 = 6
+/// Inverse showing that the high half is not all ones.
+pub const INVERSE: u64 = 38
+/// Whether each digit from [[MIN]] belongs to the index.
+pub const WIDTH: u64 = 48
+/// Digits that always belong to the index.
+pub const MIN: u64 = 8
+/// Digits that may belong to the index.
+pub const FLAGS: u64 = 6
+
+/// Equality rows.
+namespace rvm.equality
+
+/// Ports of the point, the weight, the new weight and the new point.
+pub const POINT_PORT: u64 = 8
+/// Points after two, four and six steps.
+pub const POINTS: u64 = 36
+/// Weights after two, four and six steps.
+pub const WEIGHTS: u64 = 45
+
+/// Seventh power rows.
+namespace rvm.seventh
+
+/// Four cubes.
+pub const CUBE: u64 = 36
+
+/// Selector indices.
+namespace rvm.sel
+
+/// The three permutation rows.
+pub const P: u64 = 0
+/// Third row, the next permutation absorbs the program.
+pub const HASH: u64 = 3
+/// Third row, the next permutation belongs to the transcript.
+pub const TRANSCRIPT: u64 = 4
+/// Third row, the next permutation belongs to a chain.
+pub const TO_CHAIN: u64 = 5
+/// Third row of a chain permutation.
+pub const CHAIN: u64 = 6
+/// Third row of the idle permutation.
+pub const HASH_FIRST: u64 = 7
+/// Third row of the last hash permutation, which the transcript follows. A machine with several transcripts adds the start of
+/// every later one.
+pub const HASH_LAST: u64 = 8
+/// The two rows of a base fold.
+pub const BASE: u64 = 9
+/// The two rows of an extension fold.
+pub const EXT: u64 = 11
+/// Digit rows.
+pub const DIGITS: u64 = 13
+/// Equality rows.
+pub const EQUALITY: u64 = 14
+/// Dot rows.
+pub const DOT: u64 = 15
+/// Seventh power rows.
+pub const SBOX: u64 = 16
+/// Gate rows.
+pub const GATE: u64 = 17
+/// Memory rows.
+pub const MEMORY: u64 = 18
+/// Rows of program constants.
+pub const CONSTANT: u64 = 19
+/// First memory row.
+pub const FIXED: u64 = 20
+/// Row zero.
+pub const FIRST: u64 = 21
+/// The last row of the trace.
+pub const LAST: u64 = 22
+/// The row index.
+pub const INDEX: u64 = 23
+/// Count. Array lengths are literals, so `[V; 24]` stands for it.
+pub const COUNT: u64 = 24
+
+namespace rvm
+
+/// Public block sizes, fixed by the verification key.
+@derive(Copy, Eq, Show)
+pub struct Layout {
+    /// Logarithm of the trace height.
+    pub row_log: u64
+    /// Permutations hashing the program.
+    pub hash: u64
+    /// Transcript permutations.
+    pub transcript: u64
+    /// Permutations of all Merkle chains.
+    pub chain: u64
+    /// Base folds.
+    pub base_folds: u64
+    /// Extension folds.
+    pub ext_folds: u64
+    /// Digit rows.
+    pub digits: u64
+    /// Equality rows.
+    pub equality: u64
+    /// Dot rows.
+    pub dots: u64
+    /// Seventh power rows.
+    pub sboxes: u64
+    /// Gate rows.
+    pub gates: u64
+    /// Rows of program constants.
+    pub constants: u64
+    /// All memory rows. The first holds fixed and public cells, constants follow.
+    pub memory: u64
+}
+
+/// Every machine that verifies an adapter proof. The spare rows leave room for an adapter relation: past the verifier of the
+/// production adapter schedule, about 340 dot, 34 seventh power, 349 gate and 590 memory rows. The core shrink machine has
+/// this layout as a constant, so it does not change with the adapter.
+pub const Layout.SHRINK_N20: Layout = Layout {
+    row_log: 14
+    hash: 931
+    transcript: 264
+    chain: 2856
+    base_folds: 60
+    ext_folds: 96
+    digits: 160
+    equality: 352
+    dots: 840
+    sboxes: 72
+    gates: 961
+    constants: 24
+    memory: 1160
+}
+
+/// Trace height.
+pub fn Layout.rows(l: Layout) -> u64 { 1u64 << l.row_log }
+
+/// All permutations.
+pub fn Layout.permutations(l: Layout) -> u64 { 1 + l.hash + l.transcript + l.chain }
+
+/// First row of the program. It is even.
+pub fn Layout.program_start(l: Layout) -> u64 { round_up(3 * l.permutations(), 2) }
+
+/// First row of the extension folds.
+pub fn Layout.ext_start(l: Layout) -> u64 { l.program_start() + 2 * l.base_folds }
+
+/// First digit row.
+pub fn Layout.digits_start(l: Layout) -> u64 { l.ext_start() + 2 * l.ext_folds }
+
+/// First equality row.
+pub fn Layout.equality_start(l: Layout) -> u64 { l.digits_start() + l.digits }
+
+/// First dot row.
+pub fn Layout.dots_start(l: Layout) -> u64 { l.equality_start() + l.equality }
+
+/// First seventh power row.
+pub fn Layout.sboxes_start(l: Layout) -> u64 { l.dots_start() + l.dots }
+
+/// First gate row.
+pub fn Layout.gates_start(l: Layout) -> u64 { l.sboxes_start() + l.sboxes }
+
+/// First memory row, which ends the program.
+pub fn Layout.memory_start(l: Layout) -> u64 { l.gates_start() + l.gates }
+
+/// End of the occupied rows.
+pub fn Layout.used_rows(l: Layout) -> u64 { l.memory_start() + l.memory }
+
+/// Rows of the program.
+pub fn Layout.program_rows(l: Layout) -> u64 { l.memory_start() - l.program_start() }
+
+/// First cell absorbed by the transcript.
+pub fn Layout.tape_in(l: Layout) -> u64 { PORTS * (1 + l.constants) }
+
+/// First cell of the transcript outputs.
+pub fn Layout.tape_out(l: Layout) -> u64 { l.tape_in() + 4 * l.transcript }
+
+/// First cell with free use.
+pub fn Layout.heap(l: Layout) -> u64 { l.tape_out() + 4 * l.transcript }
+
+/// Sizes in a fixed order, for the protocol description.
+pub fn Layout.sizes(l: Layout) -> [u64; 13] {
+    [
+        l.row_log, l.hash, l.transcript, l.chain, l.base_folds, l.ext_folds, l.digits, l.equality, l.dots, l.sboxes, l.gates,
+        l.constants, l.memory,
+    ]
+}
+
+/// Whether the blocks fit and the program fills its hash exactly.
+pub fn Layout.is_valid(l: Layout) -> bool {
+    if l.row_log < MIN_ROW_LOG || l.row_log > MAX_ROW_LOG { return false }
+    let n = l.rows()
+    // Bound every size before any sum.
+    let sizes = l.sizes()
+    for i in 1..13u64 {
+        if sizes[i] > n { return false }
+    }
+    l.hash > 0 && l.transcript > 0 && l.used_rows() <= n && l.memory > l.constants && PORTS * l.memory >= l.heap()
+        && PORTS * l.memory <= MAX_CELLS
+        // Program words also pack permutation numbers.
+        && l.permutations() <= MAX_CELLS
+        && CHUNKS_PER_PERM * l.hash == l.program_rows() + CHUNK * l.constants
+}
+
+/// Column-major position of one cell.
+@inline(always)
+pub fn slot(row: u64, col: u64, row_log: u64) -> u64 { row + (col << row_log) }
+
+/// Selectors at one row.
+pub fn selectors_at_row(l: Layout, row: u64) -> [field.Ef; 24] {
+    let s: [field.Ef; 24] = [field.Ef.ZERO; 24]
+    let one = field.Ef.ONE
+    if row < 3 * l.permutations() {
+        let (p, j) = (row / 3, row % 3)
+        s[sel.P + j] = one
+        if j == 2 {
+            let chain = l.hash + l.transcript
+            if p < l.hash { s[sel.HASH] = one }
+            if p >= l.hash && p < chain { s[sel.TRANSCRIPT] = one }
+            if p >= chain && p < chain + l.chain { s[sel.TO_CHAIN] = one }
+            if p > chain { s[sel.CHAIN] = one }
+            if p == 0 { s[sel.HASH_FIRST] = one }
+            if p == l.hash { s[sel.HASH_LAST] = one }
+        }
+    } else if row >= l.program_start() {
+        let blocks: [(u64, u64); 8] = [
+            (l.ext_start(), sel.BASE + row % 2),
+            (l.digits_start(), sel.EXT + row % 2),
+            (l.equality_start(), sel.DIGITS),
+            (l.dots_start(), sel.EQUALITY),
+            (l.sboxes_start(), sel.DOT),
+            (l.gates_start(), sel.SBOX),
+            (l.memory_start(), sel.GATE),
+            (l.used_rows(), sel.MEMORY),
+        ]
+        for b in blocks {
+            if row < b.0 {
+                s[b.1] = one
+                break
+            }
+        }
+    }
+    let first = l.memory_start()
+    if row == first { s[sel.FIXED] = one }
+    if row > first && row <= first + l.constants { s[sel.CONSTANT] = one }
+    if row == 0 { s[sel.FIRST] = one }
+    if row + 1 == l.rows() { s[sel.LAST] = one }
+    s[sel.INDEX] = field.Ef.from_u64(row)
+    s
+}
+
+/// Coordinates of a row point with their complements.
+struct RowPoint<V> { len: u64, r: [V; 18], complement: [V; 18] }
+
+fn RowPoint.new<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, r: [V]) -> RowPoint<V> {
+    let one = a.one()
+    let (own, complement) = ([one; 18], [one; 18])
+    for i in 0..r.len() {
+        own[i] = r[i]
+        complement[i] = a.sub(one, r[i])
+    }
+    RowPoint { len: r.len(), r: own, complement }
+}
+
+fn RowPoint.factor<V: std.Copy + std.Storable>(p: RowPoint<V>, row: u64, b: u64) -> V {
+    if (row >> b) & 1 == 1 { p.r[b].clone() } else { p.complement[b].clone() }
+}
+
+/// Indicator of one row.
+fn RowPoint.at<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(p: RowPoint<V>, mut a: A, row: u64) -> V {
+    let v = p.factor(row, 0)
+    for b in 1..p.len { v = a.mul(v, p.factor(row, b)) }
+    v
+}
+
+/// Indicator of the rows from `end`.
+fn RowPoint.rows_from<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(p: RowPoint<V>, mut a: A, end: u64) -> V {
+    let v = a.one()
+    if end >> p.len != 0 { return a.zero() }
+    for b in end.trailing_zeros()..p.len {
+        v = if (end >> b) & 1 == 1 { a.mul(p.r[b], v) } else { a.fma(p.complement[b], v, p.r[b]) }
+    }
+    v
+}
+
+/// Indicator of one row at a verifier point.
+fn row_at_point<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, point: [V], row: u64) -> V {
+    let p = RowPoint.new(mut a, point)
+    p.at(mut a, row)
+}
+
+/// Indicators of the rows below each end, of which there are at most three, by their residue modulo three.
+fn residues<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, p: RowPoint<V>, ends: [u64],
+) -> [[V; 3]; 3] requires ends.len() <= 3 {
+    let zero = a.zero()
+    // After `b` low bits, `all[r]` covers every value congruent to `r` and `below[r]` only those smaller than the low bits of
+    // the end.
+    let one = a.one()
+    let (all, below, weight) = ([one, zero, zero], [[zero; 3]; 3], 1u64)
+    for b in 0..p.len {
+        let (r, c) = (p.r[b], p.complement[b])
+        let more = false
+        for k in 0..ends.len() {
+            let end = ends[k]
+            let low = below[k]
+            if (end >> b) & 1 == 1 {
+                for i in 0..3u64 { below[k][i] = a.dot([(c, all[i]), (r, low[(i + 3 - weight) % 3])], zero) }
+            } else if end & ((1u64 << b) - 1) != 0 {
+                for i in 0..3u64 { below[k][i] = a.mul(c, low[i]) }
+            }
+            more = more || (end >> b) >> 1 != 0
+        }
+        if more {
+            let old = all
+            for i in 0..3u64 { all[i] = a.dot([(c, old[i]), (r, old[(i + 3 - weight) % 3])], zero) }
+        }
+        weight = 2 * weight % 3
+    }
+    below
+}
+
+/// Selectors at a verifier point, for a layout with a valid shape.
+pub fn selectors_at_point<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, l: Layout, point: [V],
+) -> [V; 24] {
+    let zero = a.zero()
+    let s = [zero; 24]
+    let p = RowPoint.new(mut a, point)
+    // Third rows. A chain permutation follows the row that starts it.
+    let chain = l.hash + l.transcript
+    let thirds = residues(mut a, p, [3 * l.hash, 3 * chain, 3 * (chain + l.chain)])
+    let (hash, transcript, last) = (thirds[0][2], thirds[1][2], thirds[2][2])
+    let rows = residues(mut a, p, [3 * l.permutations()])[0]
+    for i in 0..3u64 { s[sel.P + i] = rows[i] }
+    s[sel.HASH] = hash
+    s[sel.TRANSCRIPT] = a.sub(transcript, hash)
+    s[sel.TO_CHAIN] = a.sub(last, transcript)
+    s[sel.HASH_FIRST] = p.at(mut a, 2)
+    s[sel.HASH_LAST] = p.at(mut a, 3 * l.hash + 2)
+    let before = p.at(mut a, 3 * chain + 2)
+    let below = a.sum([transcript, before])
+    s[sel.CHAIN] = a.sub(rows[2], below)
+
+    let ends: [u64; 9] = [
+        l.program_start(), l.ext_start(), l.digits_start(), l.equality_start(), l.dots_start(), l.sboxes_start(),
+        l.gates_start(), l.memory_start(), l.used_rows(),
+    ]
+    let past = [zero; 9]
+    for i in 0..9u64 {
+        past[i] = if i > 0 && ends[i - 1] == ends[i] { past[i - 1] } else { p.rows_from(mut a, ends[i]) }
+    }
+    for i in 0..2u64 {
+        let at = if i == 0 { sel.BASE } else { sel.EXT }
+        let block = a.sub(past[i], past[i + 1])
+        let odd = a.mul(block, point[0])
+        s[at + 1] = odd
+        s[at] = a.sub(block, odd)
+    }
+    let single: [u64; 6] = [sel.DIGITS, sel.EQUALITY, sel.DOT, sel.SBOX, sel.GATE, sel.MEMORY]
+    for i in 0..6u64 { s[single[i]] = a.sub(past[i + 2], past[i + 3]) }
+    let first = l.memory_start()
+    let fixed = p.at(mut a, first)
+    s[sel.FIXED] = fixed
+    if l.constants > 0 {
+        let rest = p.rows_from(mut a, first + 1 + l.constants)
+        let rest = a.sum([rest, fixed])
+        s[sel.CONSTANT] = a.sub(past[7], rest)
+    }
+    s[sel.FIRST] = p.at(mut a, 0)
+    s[sel.LAST] = p.at(mut a, l.rows() - 1)
+    let two = a.base(field.Fp.TWO)
+    let index = zero
+    for i in 0..point.len() { index = a.fma(index, two, point[point.len() - 1 - i]) }
+    s[sel.INDEX] = index
+    s
+}
+
+/// Small integers as base elements.
+@inline(always)
+fn small(x: u64) -> field.Fp { field.Fp.from_u64(x) }
+
+/// The negative of a small integer.
+@inline(always)
+fn minus(x: u64) -> field.Fp { field.Fp.from_u64(x).neg() }
+
+/// Generator of the subgroup of order `2^log`.
+fn subgroup(log: u64) -> field.Fp {
+    if log > 32 { field.Fp.ZERO } else { field.Fp.two_adic_root_of_unity(log.to_u32()) ?? field.Fp.ZERO }
+}
+
+/// The smallest multiple of `n` from `x` on.
+fn round_up(x: u64, n: u64) -> u64 { (x + n - 1) / n * n }
+
+/// Append a slice.
+fn extend<T: std.Copy>(mut v: Vec<T>, more: [T]) {
+    v.reserve(more.len())
+    for x in more { v.push(x) }
+}

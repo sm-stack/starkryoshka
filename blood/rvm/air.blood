@@ -1,0 +1,1402 @@
+/// Batched row constraints and the lookup bus.
+///
+/// The relation is written once over [[Arith]]. The prover and the verifier run it on field elements, the recursion program
+/// on cells of a circuit.
+///
+/// Blocks are disjoint, so at every row at most one chip has a nonzero selector. All chips therefore share the same powers
+/// of `alpha`. The lookup argument is active on every row and uses higher powers.
+///
+/// Every constraint has degree at most [[DEGREE]] in the row variables, counting selectors and the row index.
+///
+/// The order of the operations matters. On a circuit it fixes the cells and the gates, and so the digest of the program.
+namespace rvm
+
+/// Logarithm of the values in one coset fold.
+pub const FOLD_LOG: u64 = 4
+/// Upper bound on the constraints of one chip.
+pub const CHIP_CONSTRAINTS: u64 = 68
+/// Distinct powers of `alpha`: the chips, the pairs, the sum and its start.
+pub const CONSTRAINTS: u64 = CHIP_CONSTRAINTS + PAIRS + 2
+/// Public words of a statement.
+pub const PUBLIC_WORDS: u64 = 9
+/// First public cell. The cells before it hold `0, 1, u, u^2`.
+pub const PUBLIC_CELL: u64 = 4
+/// First capacity lane of the program hash.
+pub const HASH_TAG: field.Fp = field.Fp.from_u64(0x5256_4d5f_5052_4f47)
+/// First capacity lane of the transcript.
+pub const TRANSCRIPT_TAG: field.Fp = field.Fp.from_u64(0x5256_4d5f_4653_0002)
+
+/// Arithmetic of the extension field on values `V`, which are field elements or circuit cells. `L` collects the products of
+/// a longer sum.
+pub trait Arith<V, L> {
+    /// A constant.
+    fn constant(mut a: Self, c: field.Ef) -> V
+    /// A base constant.
+    fn base(mut a: Self, c: field.Fp) -> V
+    /// `x y + d`.
+    fn fma(mut a: Self, x: V, y: V, d: V) -> V
+    /// `d` plus the sum of all products.
+    fn dot(mut a: Self, pairs: [(V, V)], d: V) -> V
+    /// The sum of all values.
+    fn sum(mut a: Self, v: [V]) -> V
+    /// Linear combination with base coefficients.
+    fn linear(mut a: Self, terms: [(field.Fp, V)], d: V) -> V
+    /// `(x + k)^7`.
+    fn seventh(mut a: Self, x: V, k: field.Fp) -> V
+    /// The reciprocal. On values, zero has none. On a circuit, the constraints fail.
+    fn inverse(mut a: Self, x: V) -> Option<V>
+    /// An empty list of products.
+    fn list(a: Self) -> L
+    /// Append `x y`.
+    fn push(a: Self, mut l: L, x: V, y: V)
+    /// Append a value alone.
+    fn plus(a: Self, mut l: L, x: V)
+    /// `d` plus the sum of the list.
+    fn total(mut a: Self, l: L, d: V) -> V
+    /// Whether a selector is known to vanish.
+    fn absent(a: Self, v: V) -> bool { false }
+    /// Zero.
+    fn zero(mut a: Self) -> V { a.constant(field.Ef.ZERO) }
+    /// One.
+    fn one(mut a: Self) -> V { a.constant(field.Ef.ONE) }
+    /// `x y`.
+    fn mul(mut a: Self, x: V, y: V) -> V {
+        let zero = a.zero()
+        a.fma(x, y, zero)
+    }
+    /// `x + y`. The circuit keeps a fused gate.
+    fn add(mut a: Self, x: V, y: V) -> V {
+        let unit = a.one()
+        a.fma(unit, x, y)
+    }
+    /// `x - y`.
+    fn sub(mut a: Self, x: V, y: V) -> V {
+        let minus = a.base(field.Fp.MINUS_ONE)
+        a.fma(minus, y, x)
+    }
+}
+
+/// Direct evaluation. Round zero of the prover starts with base rows, and constants and many selectors stay in the base
+/// field even after folding. So products test for base factors.
+@derive(Copy)
+pub struct Native {}
+
+@inline(always)
+fn is_base(x: field.Ef) -> bool { x.c[1] == field.Fp.ZERO && x.c[2] == field.Fp.ZERO }
+
+@inline(always)
+fn product(a: field.Ef, b: field.Ef) -> field.Ef {
+    if is_base(a) {
+        if is_base(b) { return field.Ef.from_base(a.c[0].mul(b.c[0])) }
+        return b.scale(a.c[0])
+    }
+    if is_base(b) { return a.scale(b.c[0]) }
+    a.mul(b)
+}
+
+impl Arith<field.Ef, field.Ef> for Native {
+    @inline(always)
+    fn constant(mut a: Native, c: field.Ef) -> field.Ef { c }
+    @inline(always)
+    fn base(mut a: Native, c: field.Fp) -> field.Ef { field.Ef.from_base(c) }
+    @inline(always)
+    fn fma(mut a: Native, x: field.Ef, y: field.Ef, d: field.Ef) -> field.Ef { product(x, y).add(d) }
+    @inline(always)
+    fn dot(mut a: Native, pairs: [(field.Ef, field.Ef)], d: field.Ef) -> field.Ef {
+        let s = d
+        for p in pairs { s = s.add(product(p.0, p.1)) }
+        s
+    }
+    @inline(always)
+    fn sum(mut a: Native, v: [field.Ef]) -> field.Ef {
+        let s = field.Ef.ZERO
+        for x in v { s = s.add(x) }
+        s
+    }
+    @inline(always)
+    fn linear(mut a: Native, terms: [(field.Fp, field.Ef)], d: field.Ef) -> field.Ef {
+        let s = d
+        for t in terms { s = s.add(t.1.scale(t.0)) }
+        s
+    }
+    @inline(always)
+    fn seventh(mut a: Native, x: field.Ef, k: field.Fp) -> field.Ef {
+        if is_base(x) { field.Ef.from_base(sbox(x.c[0].add(k))) } else { sbox(x.add_base(k)) }
+    }
+    fn inverse(mut a: Native, x: field.Ef) -> Option<field.Ef> { x.inv() }
+    @inline(always)
+    fn list(a: Native) -> field.Ef { field.Ef.ZERO }
+    @inline(always)
+    fn push(a: Native, mut l: field.Ef, x: field.Ef, y: field.Ef) { l = l.add(product(x, y)) }
+    @inline(always)
+    fn plus(a: Native, mut l: field.Ef, x: field.Ef) { l = l.add(x) }
+    @inline(always)
+    fn total(mut a: Native, l: field.Ef, d: field.Ef) -> field.Ef { l.add(d) }
+    @inline(always)
+    fn absent(a: Native, v: field.Ef) -> bool { v == field.Ef.ZERO }
+    @inline(always)
+    fn zero(mut a: Native) -> field.Ef { field.Ef.ZERO }
+    @inline(always)
+    fn one(mut a: Native) -> field.Ef { field.Ef.ONE }
+    @inline(always)
+    fn mul(mut a: Native, x: field.Ef, y: field.Ef) -> field.Ef { product(x, y) }
+    @inline(always)
+    fn add(mut a: Native, x: field.Ef, y: field.Ef) -> field.Ef { x.add(y) }
+    @inline(always)
+    fn sub(mut a: Native, x: field.Ef, y: field.Ef) -> field.Ef { x.sub(y) }
+}
+
+/// Opened values at one point. The last three parts belong to the second table, and a one-tree machine leaves them empty.
+@derive(Copy)
+pub struct Row<V> {
+    /// Columns fixed before the bus challenges.
+    pub main: [V]
+    /// Leading [[NEXT_COLS]] `main` columns of the next row.
+    pub next: [V]
+    /// Running sum, three columns.
+    pub sum: [V]
+    /// Sums of two lookup terms each, in [[PAIRS]] triples of columns.
+    pub pairs: [V]
+    /// Running sum of the next row.
+    pub sum_next: [V]
+}
+
+/// The row of one table: its [[COLS]] columns, then those of the next row.
+pub fn Row.single<V>(values: [V]) -> Row<V> {
+    Row { main: values[..COLS], next: values[COLS..], sum: values[..0], pairs: values[..0], sum_next: values[..0] }
+}
+
+/// Challenges and public values of the constraint polynomial.
+@derive(Copy)
+pub struct Relation<V> {
+    /// Powers of `alpha`.
+    pub alpha: [V; 82]
+    /// Powers of `beta`.
+    pub beta: [V; 8]
+    /// Pole of the lookup argument.
+    pub gamma: V
+    /// Public side of the bus.
+    pub public: V
+    /// Program digest.
+    pub program: [V; 4]
+}
+
+/// The first powers of `x`, from one on.
+fn powers<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, x: V, mut out: [V]) {
+    let v = a.one()
+    for i in 0..out.len() {
+        if i > 0 { v = a.mul(v, x) }
+        out[i] = v
+    }
+}
+
+/// Bind the statement to the challenges `beta` and `gamma` of the bus and to `alpha`. Gives none if a public tuple hits the
+/// pole.
+pub fn bind<M: Air>(
+    m: M, program: [field.Ef; 4], public: [field.Ef; 9], bus: [field.Ef; 2], alpha: field.Ef,
+) -> Option<Relation<field.Ef>> {
+    let a = Native {}
+    let (alphas, beta): ([field.Ef; 82], [field.Ef; 8]) = ([field.Ef.ZERO; 82], [field.Ef.ZERO; 8])
+    powers(mut a, bus[0], mut beta)
+    let sum = m.public_sum(public, beta, bus[1])?
+    powers(mut a, alpha, mut alphas)
+    .Some(Relation { alpha: alphas, beta, gamma: bus[1], public: sum, program })
+}
+
+/// [[bind]] in a circuit.
+pub fn bind_cells<M: Air>(
+    m: M, mut c: Circuit, program: [Var; 4], public: [Var; 9], bus: [Var; 2], alpha: Var,
+) -> Option<Relation<Var>> {
+    let (alphas, beta): ([Var; 82], [Var; 8]) = ([Var.ZERO; 82], [Var.ZERO; 8])
+    powers(mut c, bus[0], mut beta)
+    let sum = m.public_cell(mut c, public, beta, bus[1])?
+    powers(mut c, alpha, mut alphas)
+    .Some(Relation { alpha: alphas, beta, gamma: bus[1], public: sum, program })
+}
+
+/// A relation that the two-tree proof system proves and the recursion program verifies: one `main` table of [[COLS]]
+/// columns, of which the leading [[NEXT_COLS]] are also read at the next row, constraints of degree at most [[DEGREE]]
+/// batched by the powers of `alpha` below [[CHIP_CONSTRAINTS]], and [[TERMS]] lookup terms per row on a bus that the public
+/// words balance.
+///
+/// Every method on values has a twin on the cells of a circuit. Write both with one generic function over [[Arith]], so the
+/// prover, the verifier and the recursion program evaluate the same relation. Blood has no generic trait methods, so an
+/// implementation repeats one line for each. The generic machine is [[Layout]]. A dedicated circuit implements this trait
+/// and is shrunk by `recursion.shrink` onto the same machines.
+///
+/// Selectors are multilinear in the row bits: `selectors_at_point` is the extension of `selectors_at_row`. Slots `sel.FIRST`
+/// and `sel.LAST` must hold the indicators of the first and last row, which start and end the running sum of the bus.
+pub trait Air {
+    /// Logarithm of the trace height.
+    fn row_log(m: Self) -> u64
+    /// Whether the parameters describe a valid relation.
+    fn is_valid(m: Self) -> bool
+    /// Bytes that identify the relation in the protocol description.
+    fn id(m: Self) -> Vec<u8>
+    /// A tag appended to the protocol description, so that no two relations share a description. Every relation except the
+    /// generic machine, whose tag is empty, must return a nonempty tag, and [[Key.description]] refuses a key that breaks
+    /// this rule either way.
+    fn tag(m: Self) -> str
+    /// The generic machine, or one built on it, which an [[Accelerator]] may know.
+    fn machine(m: Self) -> Option<Machine> { .None }
+    /// Selectors at one row.
+    fn selectors_at_row(m: Self, row: u64) -> [field.Ef; 24]
+    /// Selectors at a verifier point.
+    fn selectors_at_point(m: Self, point: [field.Ef]) -> [field.Ef; 24]
+    fn selector_cells(m: Self, mut c: Circuit, point: [Var]) -> [Var; 24]
+    /// The public side of the bus: minus the sum of the lookup terms of all rows.
+    fn public_sum(m: Self, public: [field.Ef; 9], beta: [field.Ef; 8], gamma: field.Ef) -> Option<field.Ef>
+    fn public_cell(m: Self, mut c: Circuit, public: [Var; 9], beta: [Var; 8], gamma: Var) -> Option<Var>
+    /// Lookup terms of one row.
+    fn terms(m: Self, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> Terms<field.Ef>
+    /// The batched constraints of one row: the chips, and the lookup terms as [[look_up]] batches them.
+    fn constraints(
+        m: Self, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>, batch: Option<Batch<field.Ef>>,
+    ) -> field.Ef
+    fn constraint_cell(m: Self, mut c: Circuit, row: Row<Var>, s: [Var; 24], r: Relation<Var>, batch: Option<Batch<Var>>) -> Var
+}
+
+impl Air for Layout {
+    fn row_log(l: Layout) -> u64 { l.row_log }
+    fn is_valid(l: Layout) -> bool { Layout.is_valid(l) }
+    fn id(l: Layout) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(8 * 13)
+        for x in l.sizes() { out.push_u64_be(x) }
+        out
+    }
+    fn tag(l: Layout) -> str { "" }
+    fn machine(l: Layout) -> Option<Machine> { .Some(.Generic(l)) }
+    fn selectors_at_row(l: Layout, row: u64) -> [field.Ef; 24] { rvm.selectors_at_row(l, row) }
+    fn selectors_at_point(l: Layout, point: [field.Ef]) -> [field.Ef; 24] {
+        let a = Native {}
+        rvm.selectors_at_point(mut a, l, point)
+    }
+    fn selector_cells(l: Layout, mut c: Circuit, point: [Var]) -> [Var; 24] { rvm.selectors_at_point(mut c, l, point) }
+    fn public_sum(l: Layout, public: [field.Ef; 9], beta: [field.Ef; 8], gamma: field.Ef) -> Option<field.Ef> {
+        let a = Native {}
+        generic_public_sum(mut a, public, beta, gamma)
+    }
+    fn public_cell(l: Layout, mut c: Circuit, public: [Var; 9], beta: [Var; 8], gamma: Var) -> Option<Var> {
+        generic_public_sum(mut c, public, beta, gamma)
+    }
+    fn terms(l: Layout, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> Terms<field.Ef> {
+        let a = Native {}
+        generic_terms(mut a, row, s, r, l)
+    }
+    fn constraints(
+        l: Layout, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>, batch: Option<Batch<field.Ef>>,
+    ) -> field.Ef {
+        let a = Native {}
+        generic_constraints(mut a, row, s, r, l, batch, { _ => s[sel.HASH_LAST] })
+    }
+    fn constraint_cell(
+        l: Layout, mut c: Circuit, row: Row<Var>, s: [Var; 24], r: Relation<Var>, batch: Option<Batch<Var>>,
+    ) -> Var {
+        generic_constraints(mut c, row, s, r, l, batch, { _ => s[sel.HASH_LAST] })
+    }
+}
+
+/// The public side of the bus of the generic machine.
+pub fn generic_public_sum<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, public: [V; 9], beta: [V; 8], gamma: V,
+) -> Option<V> {
+    let sum = [a.zero(); 9]
+    for i in 0..PUBLIC_WORDS {
+        // The verifier reads the public cells.
+        let less = a.base(field.Fp.MINUS_ONE)
+        let cell = a.base(minus(PUBLIC_CELL + i))
+        let value = a.mul(beta[2], public[i])
+        let den = a.dot([(cell, beta[1]), (less, value)], gamma)
+        let den = a.fma(less, beta[0], den)
+        sum[i] = a.inverse(den)?
+    }
+    .Some(a.sum(sum))
+}
+
+/// Lookup terms of one row of the generic machine.
+pub fn generic_terms<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], r: Relation<V>, l: Layout,
+) -> Terms<V> {
+    let g = Groups.new(mut a, row, s)
+    terms_with(mut a, row, s, g, r, l)
+}
+
+/// The constraints of the generic machine. `sel.HASH_LAST` marks every row that starts a transcript, and `hash_end` returns
+/// the selector of the one that also ends the program hash.
+pub fn generic_constraints<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], r: Relation<V>, l: Layout, batch: Option<Batch<V>>, hash_end: (mut A) -> V,
+) -> V {
+    let g = Groups.new(mut a, row, s)
+    let t = terms_with(mut a, row, s, g, r, l)
+    let bus = look_up(mut a, row, s, t, r, batch)
+    chips(mut a, row, s, g, r, bus, hash_end)
+}
+
+/// Numerators and denominators of one row.
+@derive(Copy)
+pub struct Terms<V> {
+    /// Signed multiplicities.
+    pub num: [V; 24]
+    /// Shifted tuples.
+    pub den: [V; 24]
+}
+
+/// First term after the ports.
+const NEXT_PORT: u64 = PORTS
+/// First general term.
+const LINK: u64 = PORTS + 4
+
+/// Selector sums that several chips share.
+@derive(Copy)
+struct Groups<V> {
+    /// Rows with one address column for each port.
+    wired: V
+    /// Second row of either fold.
+    fold: V
+    /// First row of either fold.
+    leaf: V
+    /// All rows of the program.
+    program: V
+    /// Third permutation rows followed by the start of a chain: `1 - A - N`.
+    stop: V
+    /// Permutation number of a third row.
+    index: V
+}
+
+/// A third.
+const THIRD: field.Fp = field.Fp.from_u64(3).inv() ?? field.Fp.ZERO
+
+@inline
+fn Groups.new<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, row: Row<V>, s: [V; 24]) -> Groups<V> {
+    let wired = a.sum([s[sel.GATE], s[sel.DOT], s[sel.SBOX]])
+    let fold = a.sum([s[sel.BASE + 1], s[sel.EXT + 1]])
+    let leaf = a.sum([s[sel.BASE], s[sel.EXT]])
+    let program = a.sum([wired, fold, leaf, s[sel.DIGITS], s[sel.EQUALITY]])
+    let one = a.one()
+    let less = field.Fp.MINUS_ONE
+    let stop = a.linear([(less, row.main[p2.ABSORB]), (less, row.main[p2.NODE])], one)
+    let shift = a.base(THIRD.double().neg())
+    let third = a.base(THIRD)
+    let index = a.fma(third, s[sel.INDEX], shift)
+    Groups { wired, fold, leaf, program, stop, index }
+}
+
+/// Lookup terms of one row.
+fn terms_with<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, l: Layout,
+) -> Terms<V> {
+    let zero = a.zero()
+    let t = Terms { num: [zero; 24], den: [r.gamma; 24] }
+    let less = a.base(field.Fp.MINUS_ONE)
+    let negated = [zero; 5]
+    for i in 0..5u64 { negated[i] = a.mul(less, r.beta[i]) }
+
+    ports(mut a, row, s, g, r, l, negated, mut t)
+    let reads = a.sum([s[sel.TRANSCRIPT], s[sel.TO_CHAIN]])
+    if !a.absent(reads) { rate(mut a, row, s, g, r, l, reads, mut t) }
+    if !a.absent(g.fold) { requests(mut a, row, s, g, r, mut t) }
+    if !a.absent(g.program) { instructions(mut a, row, s, g, r, l, mut t) }
+    program_hash(mut a, row, s, r, l, mut t)
+    chains(mut a, row, s, g, r, mut t)
+    t
+}
+
+/// Terms of the ports.
+fn ports<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, l: Layout, negated: [V; 5], mut t: Terms<V>,
+) {
+    let m = row.main
+    let (zero, one) = (a.zero(), a.one())
+    let q = m[ctl.POINTER..ctl.POINTER + 4]
+    let (equality, base, ext) = (s[sel.EQUALITY], s[sel.BASE], s[sel.EXT])
+    let (digits, memory, tape) = (s[sel.DIGITS], s[sel.MEMORY], s[sel.TRANSCRIPT])
+
+    // Each block adds its selector times a pointer to the address.
+    let lead = a.sum([equality, g.leaf])
+    let first = a.mul(lead, q[0])
+    let two_leaves = a.dot([(ext, q[0]), (base, q[1])], zero)
+    let steps = a.fma(equality, q[0], two_leaves)
+    let from_equality = [zero; 3]
+    for i in 0..3u64 { from_equality[i] = a.mul(equality, q[i + 1]) }
+    let from_fold = [zero; 5]
+    for i in 0..5u64 { from_fold[i] = a.mul(g.fold, if i < 4 { q[i] } else { m[fold.ROOTS] }) }
+    let second_root = a.mul(s[sel.BASE + 1], m[fold.ROOTS + 1])
+    let batch = a.mul(base, q[2])
+    let from_digits = [zero; 2]
+    for i in 0..2u64 { from_digits[i] = a.mul(digits, q[i]) }
+    let scale = a.base(small(PORTS))
+    let shift = a.base(minus(PORTS * l.memory_start()))
+    let cells = a.fma(scale, s[sel.INDEX], shift)
+    let cells = a.mul(memory, cells)
+    let block = tape_block(mut a, g, l)
+    let origin = a.base(small(l.tape_out()))
+    let address = a.sum([block, origin])
+    let tape_out = a.mul(tape, address)
+    let fixed = a.sub(r.gamma, one)
+    for k in 0..PORTS {
+        let step = a.base(small(k))
+        let back = a.base(minus(6))
+        let (p, n) = (a.list(), a.list())
+        a.push(mut p, memory, step)
+        a.plus(mut p, cells)
+        if k < 12 {
+            a.push(mut p, g.wired, m[ctl.ADDRESS + k])
+            a.plus(mut n, g.wired)
+            a.plus(mut n, equality)
+        } else {
+            let wired = a.sum([s[sel.GATE], s[sel.DOT]])
+            a.push(mut p, wired, m[ctl.ADDRESS + k])
+            a.plus(mut n, wired)
+            let offset = a.base(small(k - p2.OUT_PORT))
+            a.push(mut p, tape, offset)
+            a.plus(mut p, tape_out)
+            a.plus(mut n, tape)
+        }
+        if k < 6 {
+            a.push(mut p, lead, step)
+            a.plus(mut p, first)
+        } else if k < 8 {
+            a.push(mut p, lead, step)
+            a.push(mut p, base, back)
+            a.plus(mut p, steps)
+        } else if k < 12 {
+            a.push(mut p, g.leaf, step)
+            a.push(mut p, base, back)
+            a.plus(mut p, two_leaves)
+            a.plus(mut p, from_equality[if k < 10 { k - 8 } else { 2 }])
+            if k == 11 { a.plus(mut p, equality) }
+        } else {
+            a.push(mut p, ext, step)
+            a.push(mut p, ext, q[0])
+        }
+        a.plus(mut n, if k < 12 { g.leaf } else { ext })
+        if k == fold.BATCH_PORT {
+            a.plus(mut p, batch)
+            a.plus(mut n, base)
+        }
+        match k {
+            1 | 2 | 3 | 4 => {
+                a.plus(mut p, from_fold[0])
+                let offset = a.base(small(k - fold.COIN_PORT))
+                a.push(mut p, g.fold, offset)
+            }
+            5 => a.plus(mut p, from_fold[1])
+            7 => a.plus(mut p, from_fold[2])
+            8 => a.plus(mut p, from_fold[4])
+            9 => {
+                a.plus(mut p, from_fold[4])
+                a.plus(mut p, g.fold)
+            }
+            10 => a.plus(mut p, second_root)
+            11 => {
+                a.plus(mut p, second_root)
+                a.plus(mut p, s[sel.BASE + 1])
+            }
+            12 => a.plus(mut p, from_fold[3])
+            13 => {
+                a.plus(mut p, from_fold[1])
+                a.plus(mut p, g.fold)
+            }
+            _ => {}
+        }
+        match k {
+            0 | 6 | 14 | 15 => {}
+            10 | 11 => a.plus(mut n, s[sel.BASE + 1])
+            _ => a.plus(mut n, g.fold)
+        }
+        if k < 2 {
+            a.plus(mut p, from_digits[k])
+            a.plus(mut n, digits)
+        }
+        let address = a.total(p, zero)
+        t.den[k] = a.dot([
+            (negated[1], address), (negated[2], m[3 * k]), (negated[3], m[3 * k + 1]), (negated[4], m[3 * k + 2]),
+        ], fixed)
+        let less = a.base(field.Fp.MINUS_ONE)
+        let count = a.mul(less, m[ctl.ADDRESS + k])
+        a.push(mut n, memory, count)
+        t.num[k] = a.total(n, zero)
+    }
+}
+
+/// First cell of the tape block of a third row, from the start of the tape. Block `i` belongs to third row `hash + i`.
+@inline
+fn tape_block<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, g: Groups<V>, l: Layout) -> V {
+    let four = a.base(small(4))
+    let shift = a.base(minus(4 * l.hash))
+    a.fma(four, g.index, shift)
+}
+
+/// Rate of the next permutation, read from memory.
+fn rate<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, l: Layout, reads: V, mut t: Terms<V>,
+) {
+    let (m, one) = (row.main, a.one())
+    let chain = s[sel.TO_CHAIN]
+    // A base opening reads two extra cells. Slots 0 and 1 have no ordinary users on a chain transition, including the last
+    // tape row. Their ordinary denominator here is gamma - 1 - beta^2 * value. Replace the value with the two remaining
+    // triples, removing the capacity tag and enforcing zero padding after the sixteenth lane.
+    let fresh = a.mul(chain, g.stop)
+    let base = a.mul(fresh, m[p2.NEXT_GENERATOR])
+    let tag = a.base(merkle.quaternary.LEAF16)
+    let tail = a.sub(row.next[15], tag)
+    let z = a.zero()
+    for k in 0..2u64 {
+        let delta = [z; 3]
+        for i in 0..3u64 {
+            let cell = if k == 0 { row.next[12 + i] } else if i == 0 { tail } else { z }
+            delta[i] = a.sub(m[3 * k + i], cell)
+        }
+        let offset = a.base(small(4 + k))
+        let address = a.sum([offset, m[p2.READ]])
+        let less = a.base(field.Fp.MINUS_ONE)
+        let address = a.mul(less, address)
+        let correction = a.dot([(r.beta[1], address), (r.beta[2], delta[0]), (r.beta[3], delta[1]), (r.beta[4], delta[2])], z)
+        t.num[k] = a.sum([t.num[k], base])
+        t.den[k] = a.fma(chain, correction, t.den[k])
+    }
+    let block = tape_block(mut a, g, l)
+    let first = a.base(small(l.tape_in()))
+    let address = a.sum([block, first])
+    let tape_in = a.mul(s[sel.TRANSCRIPT], address)
+    let less = a.base(field.Fp.MINUS_ONE)
+    let node = a.mul(chain, m[p2.NODE])
+    let count = a.fma(less, node, reads)
+    let address = a.fma(chain, m[p2.READ], tape_in)
+    for j in 0..4u64 {
+        let v = row.next[3 * j..3 * j + 3]
+        let offset = a.base(small(j))
+        let tuple = a.dot([(r.beta[1], offset), (r.beta[2], v[0]), (r.beta[3], v[1]), (r.beta[4], v[2])], one)
+        t.num[NEXT_PORT + j] = count
+        let on = a.mul(less, reads)
+        let place = a.mul(less, r.beta[1])
+        t.den[NEXT_PORT + j] = a.dot([(place, address), (on, tuple)], r.gamma)
+    }
+}
+
+/// Requests of the second fold row to its chains.
+fn requests<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, mut t: Terms<V>,
+) {
+    let m = row.main
+    let (zero, one) = (a.zero(), a.one())
+    let four = a.base(small(4))
+    let shift = a.base(field.Fp.COSET_SHIFT)
+    let tag = a.base(small(bus.CHAIN))
+    let base = s[sel.BASE + 1]
+    let sponge = a.sub(one, base)
+    let begins = a.dot([
+        (r.beta[2], four), (r.beta[3], sponge), (r.beta[4], m[3 * fold.INDEX_PORT]), (r.beta[5], shift),
+        (r.beta[6], m[3 * fold.GENERATOR_PORT]),
+    ], tag)
+    let tag = a.base(small(bus.END))
+    let root = a.base(subgroup(FOLD_LOG))
+    let ends = a.dot([(r.beta[2], m[fold.X]), (r.beta[7], root)], tag)
+    let less = a.base(field.Fp.MINUS_ONE)
+    for i in 0..2u64 {
+        let on = if i == 0 { g.fold } else { base }
+        let at = if i == 0 { LINK + 1 } else { NEXT_PORT }
+        let off = a.mul(less, on)
+        let place = a.dot([(r.beta[1], m[fold.FIRST + i]), (r.beta[2], m[fold.LEAVES + i])], zero)
+        let begin = a.sum([begins, place])
+        let d = m[3 * (fold.ROOT_PORT + 2 * i)..]
+        let end = a.dot([
+            (r.beta[1], m[fold.LAST + i]), (r.beta[3], d[0]), (r.beta[4], d[1]), (r.beta[5], d[2]), (r.beta[6], d[3]),
+        ], ends)
+        // A stop starts the indicated leaf kind at this address.
+        let start = a.sum([place, four])
+        let start = a.fma(r.beta[3], base, start)
+        for k in 0..3u64 {
+            t.num[at + k] = a.sum([t.num[at + k], if k == 0 { on } else { off }])
+            t.den[at + k] = a.fma(off, match k { 0 => begin, 1 => end, _ => start }, t.den[at + k])
+        }
+    }
+}
+
+/// Program rows send their packed columns.
+fn instructions<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, l: Layout, mut t: Terms<V>,
+) {
+    let m = row.main
+    let zero = a.zero()
+    let words = [zero; 4]
+    for i in 0..4u64 {
+        let at = if i == 0 { ctl.POINTER } else { ctl.ADDRESS + 4 * (i - 1) }
+        words[i] = a.linear([
+            (small(1 << ADDRESS_BITS), m[at + 1]), (small(1 << (2 * ADDRESS_BITS)), m[at + 2]),
+            (small(1 << (3 * ADDRESS_BITS)), m[at + 3]),
+        ], m[at])
+    }
+    let tag = a.base(small(bus.WORD))
+    let position = a.base(minus(l.program_start()))
+    let position = a.sum([s[sel.INDEX], position])
+    let tuple = a.dot([(r.beta[1], position), (r.beta[2], words[0])], tag)
+    let second = a.sum([g.wired, g.fold, s[sel.DIGITS]])
+    let less = a.base(field.Fp.MINUS_ONE)
+    let off = a.mul(less, g.program)
+    let parts = [zero; 3]
+    for i in 0..3u64 { parts[i] = a.mul(r.beta[3 + i], if i < 2 { second } else { g.wired }) }
+    let rest = a.dot([(parts[0], words[1]), (parts[1], words[2]), (parts[2], words[3])], zero)
+    t.num[LINK] = a.sum([t.num[LINK], g.program])
+    t.den[LINK] = a.dot([(off, tuple), (less, rest)], t.den[LINK])
+}
+
+/// Program constants are also sent, and the program hash receives both.
+fn program_hash<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], r: Relation<V>, l: Layout, mut t: Terms<V>,
+) {
+    let m = row.main
+    let two = a.base(small(bus.WORD))
+    let constant = s[sel.CONSTANT]
+    if !a.absent(constant) {
+        let less = a.base(field.Fp.MINUS_ONE)
+        let off = a.mul(less, constant)
+        let four = a.base(small(CHUNK))
+        let first = small(l.program_rows()).sub(small(CHUNK * (l.memory_start() + 1)))
+        for j in 0..CHUNK {
+            let shift = a.base(first.add(small(j)))
+            let chunk = a.fma(four, s[sel.INDEX], shift)
+            let v = m[3 * CHUNK * j..]
+            let tuple = a.dot([
+                (r.beta[1], chunk), (r.beta[2], v[0]), (r.beta[3], v[3]), (r.beta[4], v[6]), (r.beta[5], v[9]),
+            ], two)
+            t.num[LINK + j] = a.sum([t.num[LINK + j], constant])
+            t.den[LINK + j] = a.fma(off, tuple, t.den[LINK + j])
+        }
+    }
+    let hash = s[sel.HASH]
+    if !a.absent(hash) {
+        let less = a.base(field.Fp.MINUS_ONE)
+        let off = a.mul(less, hash)
+        for j in 0..CHUNKS_PER_PERM {
+            // Third row `3p + 2` absorbs chunks `3p` to `3p + 2`.
+            let shift = a.base(small(j).sub(field.Fp.TWO))
+            let chunk = a.sum([s[sel.INDEX], shift])
+            let v = row.next[CHUNK * j..]
+            let tuple = a.dot([
+                (r.beta[1], chunk), (r.beta[2], v[0]), (r.beta[3], v[1]), (r.beta[4], v[2]), (r.beta[5], v[3]),
+            ], two)
+            t.num[LINK + j] = a.sum([t.num[LINK + j], off])
+            t.den[LINK + j] = a.fma(off, tuple, t.den[LINK + j])
+        }
+    }
+}
+
+/// Chains receive their state, pass it on, start and end.
+fn chains<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, mut t: Terms<V>,
+) {
+    let m = row.main
+    let (zero, one) = (a.zero(), a.one())
+    let (chain, own) = (s[sel.TO_CHAIN], s[sel.CHAIN])
+    if !a.absent(own) {
+        let less = a.base(field.Fp.MINUS_ONE)
+        let off = a.mul(less, own)
+        let tag = a.base(small(bus.CHAIN))
+        let state = a.dot([
+            (r.beta[1], g.index), (r.beta[2], m[p2.ADDRESS]), (r.beta[3], m[p2.IN_LEAF]), (r.beta[4], m[p2.INDEX]),
+            (r.beta[5], m[p2.POINT]), (r.beta[6], m[p2.GENERATOR]),
+        ], tag)
+        t.num[LINK] = a.sum([t.num[LINK], off])
+        t.den[LINK] = a.fma(off, state, t.den[LINK])
+        let tag = a.base(small(bus.END))
+        let digest = [zero; 4]
+        for i in 0..4u64 { digest[i] = a.sum([m[p2.OUT + i], m[p2.CARRY + i]]) }
+        let end = a.dot([
+            (r.beta[1], g.index), (r.beta[2], m[p2.POINT]), (r.beta[3], digest[0]), (r.beta[4], digest[1]),
+            (r.beta[5], digest[2]), (r.beta[6], digest[3]), (r.beta[7], m[p2.GENERATOR]),
+        ], tag)
+        t.num[LINK + 2] = a.fma(own, g.stop, t.num[LINK + 2])
+        t.den[LINK + 2] = a.fma(off, end, t.den[LINK + 2])
+    }
+    if !a.absent(chain) {
+        let less = a.base(field.Fp.MINUS_ONE)
+        let off = a.mul(less, chain)
+        let quarter = field.Fp.HALF.square()
+        // The remaining index loses the two bits of this level.
+        let change = a.linear([
+            (quarter.sub(field.Fp.ONE), m[p2.INDEX]), (quarter.neg(), m[p2.BITS]), (field.Fp.HALF.neg(), m[p2.BITS + 1]),
+        ], zero)
+        let index = a.fma(m[p2.NODE], change, m[p2.INDEX])
+        let next = a.sum([g.index, one])
+        let place = a.dot([(r.beta[1], next), (r.beta[2], m[p2.READ])], zero)
+        let four = a.base(small(4))
+        let tag = a.base(small(bus.CHAIN))
+        let state = a.dot([
+            (r.beta[2], four), (r.beta[3], m[p2.ABSORB]), (r.beta[4], index), (r.beta[5], m[p2.NEXT_POINT]),
+            (r.beta[6], m[p2.NEXT_GENERATOR]), (one, place),
+        ], tag)
+        let go = a.sub(one, g.stop)
+        t.num[LINK + 1] = a.fma(chain, go, t.num[LINK + 1])
+        t.den[LINK + 1] = a.fma(off, state, t.den[LINK + 1])
+        let start = a.sum([place, four])
+        let start = a.fma(r.beta[3], m[p2.NEXT_GENERATOR], start)
+        t.num[LINK + 3] = a.fma(chain, g.stop, t.num[LINK + 3])
+        t.den[LINK + 3] = a.fma(off, start, t.den[LINK + 3])
+    }
+}
+
+/// Recompose three base lanes.
+@inline(always)
+fn lanes<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, v: [V]) -> V {
+    let u = a.constant(U)
+    let u2 = a.constant(U2)
+    a.dot([(u, v[1]), (u2, v[2])], v[0])
+}
+
+/// Coefficients of one block of the external layer, by output lane.
+const BLOCK: [[u64; 4]; 4] = [[2, 3, 1, 1], [1, 2, 3, 1], [1, 1, 2, 3], [3, 1, 1, 2]]
+
+fn external_layer<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, x: [V]) -> [V; 16] {
+    let zero = a.zero()
+    let (y, sums) = ([zero; 16], [zero; 4])
+    for i in 0..16u64 {
+        let (c, at) = (BLOCK[i % 4], i / 4 * 4)
+        y[i] = a.linear([(small(c[0]), x[at]), (small(c[1]), x[at + 1]), (small(c[2]), x[at + 2]), (small(c[3]), x[at + 3])], zero)
+    }
+    for j in 0..4u64 { sums[j] = a.sum([y[j], y[j + 4], y[j + 8], y[j + 12]]) }
+    for i in 0..16u64 { y[i] = a.sum([y[i], sums[i % 4]]) }
+    y
+}
+
+/// Weights `-w` with `<w, z> = <weights, external(z)>` for powers of `alpha`.
+fn external_transposed<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V]) -> [V; 16] {
+    let zero = a.zero()
+    let (sums, own, shared, out) = ([zero; 4], [zero; 4], [zero; 4], [zero; 16])
+    for j in 0..4u64 { sums[j] = a.sum([alpha[j], alpha[j + 4], alpha[j + 8], alpha[j + 12]]) }
+    for i in 0..4u64 { own[i] = transposed_lane(mut a, alpha, i) }
+    for i in 0..4u64 { shared[i] = transposed_lane(mut a, sums, i) }
+    for i in 0..16u64 { out[i] = a.fma(alpha[i / 4 * 4], own[i % 4], shared[i % 4]) }
+    out
+}
+
+/// Minus the product of `v` with column `i` of [[BLOCK]].
+@inline
+fn transposed_lane<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, v: [V], i: u64) -> V {
+    let zero = a.zero()
+    a.linear([
+        (minus(BLOCK[0][i]), v[0]), (minus(BLOCK[1][i]), v[1]), (minus(BLOCK[2][i]), v[2]), (minus(BLOCK[3][i]), v[3]),
+    ], zero)
+}
+
+/// Batched constraints of full round `r` from `state` to `out`.
+@inline
+fn round<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, alpha: [V], weights: [V; 16], r: u64, state: [V], out: [V],
+) -> V {
+    let (zero, p) = (a.zero(), a.list())
+    for i in 0..16u64 {
+        a.push(mut p, alpha[i], out[i])
+        let z = a.seventh(state[i], full_key(r, i))
+        a.push(mut p, weights[i], z)
+    }
+    a.total(p, zero)
+}
+
+/// `sum alpha^i e[i]`.
+@inline
+fn batched<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V], e: [V]) -> V {
+    let (zero, p) = (a.zero(), a.list())
+    for i in 0..e.len() { a.push(mut p, alpha[i], e[i]) }
+    a.total(p, zero)
+}
+
+/// The first row of a permutation.
+fn first_row<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V], w: [V; 16], row: Row<V>) -> V {
+    let m = row.main
+    let s = external_layer(mut a, m[p2.S_IN..p2.S_IN + 16])
+    let rounds = [a.zero(); 4]
+    for r in 0..4u64 {
+        let at = p2.F1 + 16 * r
+        let state = if r == 0 { s[..] } else { m[at - 16..at] }
+        let out = if r < 3 { m[at..at + 16] } else { row.next[p2.F4..p2.F4 + 16] }
+        rounds[r] = round(mut a, alpha, w, r, state, out)
+    }
+    let carry = carried(mut a, alpha, row, p2.S_IN)
+    a.dot([(alpha[16], rounds[1]), (alpha[32], rounds[2]), (alpha[48], rounds[3]), (alpha[64], carry)], rounds[0])
+}
+
+/// The next row repeats four lanes.
+@inline
+fn carried<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V], row: Row<V>, at: u64) -> V {
+    let e = [a.zero(); 4]
+    for i in 0..4u64 { e[i] = a.sub(row.next[p2.CARRY + i], row.main[at + i]) }
+    batched(mut a, alpha, e)
+}
+
+/// The powers `d^0` to `d^3` of each diagonal entry `d`.
+const DIAGONAL_POWERS: [[field.Fp; 4]; 16] = diagonal_powers()
+/// Sums of those powers over all lanes but the first.
+const DIAGONAL_SUMS: [field.Fp; 2] = [diagonal_sum(0), diagonal_sum(1)]
+
+fn diagonal_powers() -> [[field.Fp; 4]; 16] {
+    let out: [[field.Fp; 4]; 16] = [[field.Fp.ONE; 4]; 16]
+    for i in 0..16u64 {
+        for e in 1..4u64 { out[i][e] = out[i][e - 1].mul(diagonal(i)) }
+    }
+    out
+}
+
+fn diagonal_sum(e: u64) -> field.Fp {
+    let sum = field.Fp.ZERO
+    for i in 1..16u64 { sum = sum.add(diagonal(i).pow(e)) }
+    sum
+}
+
+/// The second row of a permutation.
+fn second_row<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V], w: [V; 16], row: Row<V>) -> V {
+    let rounds = 22u64
+    let m = row.main
+    let y = m[p2.PARTIAL..p2.PARTIAL + rounds]
+    let zero = a.zero()
+    let s = [zero; 16]
+    for i in 0..16u64 { s[i] = m[p2.F4 + i] }
+    let all = a.list()
+    let less = a.base(field.Fp.MINUS_ONE)
+    let d0 = a.base(DIAGONAL_POWERS[0][1])
+    // Lanes other than the first are linear in the S-box outputs. They advance by three rounds at a time.
+    let j = 0u64
+    while j < rounds {
+        let steps = std.num.min(rounds - j, 3)
+        let sums = [zero; 3]
+        for t in 0..steps {
+            let z = a.seventh(s[0], partial_key(j + t))
+            let weight = a.mul(less, alpha[j + t])
+            a.push(mut all, alpha[j + t], y[j + t])
+            a.push(mut all, weight, z)
+            let p = a.list()
+            for i in 1..16u64 {
+                let c = a.base(DIAGONAL_POWERS[i][t])
+                if t == 0 { a.plus(mut p, s[i]) } else { a.push(mut p, c, s[i]) }
+            }
+            for u in 0..t {
+                let c = a.base(DIAGONAL_SUMS[t - 1 - u])
+                a.push(mut p, c, sums[u])
+            }
+            sums[t] = a.total(p, y[j + t])
+            s[0] = a.fma(d0, y[j + t], sums[t])
+        }
+        for i in 1..16u64 {
+            let p = a.list()
+            let c = a.base(DIAGONAL_POWERS[i][steps])
+            a.push(mut p, c, s[i])
+            for u in 0..steps - 1 {
+                let c = a.base(DIAGONAL_POWERS[i][steps - 1 - u])
+                a.push(mut p, c, sums[u])
+            }
+            s[i] = a.total(p, sums[steps - 1])
+        }
+        j += steps
+    }
+    let partial = a.total(all, zero)
+    let fifth = m[p2.F5..p2.F5 + 16]
+    let x = round(mut a, alpha, w, 4, s, fifth)
+    let z = round(mut a, alpha, w, 5, fifth, row.next[p2.F6..p2.F6 + 16])
+    let carry = carried(mut a, alpha, row, p2.CARRY)
+    a.dot([(alpha[22], x), (alpha[38], z), (alpha[54], carry)], partial)
+}
+
+/// `1 + bit (g - 1)`.
+@inline
+fn chosen<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, bit: V, g: V) -> V {
+    let one = a.one()
+    let less = a.sub(g, one)
+    a.fma(bit, less, one)
+}
+
+/// `f (f - 1)`.
+@inline
+fn boolean<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, f: V) -> V {
+    let one = a.one()
+    let less = a.sub(f, one)
+    a.mul(f, less)
+}
+
+/// The third row of a permutation, including the outgoing chain transition.
+fn third_row<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, alpha: [V], w: [V; 16], row: Row<V>, s: [V; 24], g: Groups<V>, program: [V; 4], hash_end: (mut A) -> V,
+) -> V {
+    let m = row.main
+    let (zero, one) = (a.zero(), a.one())
+    let less = a.base(field.Fp.MINUS_ONE)
+    let seventh = m[p2.F7..p2.F7 + 16]
+    let out = m[p2.OUT..p2.OUT + 16]
+    let x = round(mut a, alpha, w, 6, m[p2.F6..p2.F6 + 16], seventh)
+    let y = round(mut a, alpha, w, 7, seventh, out)
+
+    let digest = batched(mut a, alpha, out[..4])
+    let blocks = [zero; 4]
+    for b in 0..4u64 { blocks[b] = batched(mut a, alpha, row.next[4 * b..4 * b + 4]) }
+    let (absorb, node) = (m[p2.ABSORB], m[p2.NODE])
+    let (b0, b1) = (m[p2.BITS], m[p2.BITS + 1])
+
+    // Capacity of the next permutation: carried on, or a domain tag.
+    let chain = s[sel.TO_CHAIN]
+    let (start, turn) = (s[sel.HASH_FIRST], s[sel.HASH_LAST])
+    let sponge = a.sum([s[sel.HASH], s[sel.TRANSCRIPT]])
+    let capacity = batched(mut a, alpha, out[12..])
+    let not_node = a.sub(one, node)
+    let known = a.fma(chain, not_node, sponge)
+    let starts = a.sum([start, turn])
+    let kept = a.fma(chain, absorb, sponge)
+    let kept = a.fma(less, kept, starts)
+    // On a chain start the outgoing generator slot holds the authenticated leaf kind. Full-width starts carry four payload
+    // lanes here. Their packet checks the tagged input instead.
+    let fresh = a.mul(chain, g.stop)
+    let base = a.mul(fresh, m[p2.NEXT_GENERATOR])
+    let known = a.sub(known, base)
+    let fresh = a.sub(fresh, base)
+    let capacity = a.dot([(known, blocks[3]), (kept, capacity)], zero)
+    let capacity = a.linear([
+        (HASH_TAG.neg(), start), (TRANSCRIPT_TAG.neg(), turn), (merkle.quaternary.LEAF.lanes[0].neg(), fresh),
+    ], capacity)
+    // Last block of the program hash.
+    let claimed = batched(mut a, alpha, program)
+    let claimed = a.sub(digest, claimed)
+    let last = hash_end(mut a)
+    let claimed = a.mul(last, claimed)
+
+    // A node holds the digest at the position of its two bits.
+    let both = a.mul(b0, b1)
+    let only0 = a.sub(b0, both)
+    let only1 = a.sub(b1, both)
+    let none = a.linear([(field.Fp.MINUS_ONE, b0), (field.Fp.MINUS_ONE, only1)], one)
+    let carry = batched(mut a, alpha, m[p2.CARRY..p2.CARRY + 4])
+    let tag = a.base(merkle.quaternary.NODE.neg())
+    let tag = a.fma(tag, alpha[3], blocks[3])
+    let placed = a.dot([
+        (none, blocks[0]), (only0, blocks[1]), (only1, blocks[2]), (both, tag), (less, carry), (less, digest),
+    ], zero)
+    let placed = a.mul(node, placed)
+
+    // State of the chain.
+    let g1 = m[p2.GENERATOR]
+    let square = a.mul(g1, g1)
+    let fourth = a.mul(square, square)
+    let point = chosen(mut a, b0, g1)
+    let high = chosen(mut a, b1, square)
+    let point = a.mul(point, high)
+    let point = a.mul(point, m[p2.POINT])
+    let generator = a.dot([(absorb, g1), (node, fourth)], base)
+    let not_leaf = a.sub(one, m[p2.IN_LEAF])
+    let moved = a.sub(m[p2.READ], m[p2.ADDRESS])
+    let flags = [zero; 12]
+    flags[0] = boolean(mut a, absorb)
+    flags[1] = boolean(mut a, node)
+    flags[2] = a.mul(absorb, node)
+    flags[3] = boolean(mut a, b0)
+    flags[4] = boolean(mut a, b1)
+    flags[5] = a.mul(not_node, b0)
+    flags[6] = a.mul(not_node, b1)
+    flags[7] = a.mul(absorb, not_leaf)
+    flags[8] = a.mul(absorb, moved)
+    flags[9] = a.mul(g.stop, m[p2.INDEX])
+    flags[10] = a.sub(m[p2.NEXT_POINT], point)
+    flags[11] = a.sub(m[p2.NEXT_GENERATOR], generator)
+    let flags = batched(mut a, alpha[40..], flags)
+    let whole = a.dot([(alpha[16], y), (alpha[36], placed), (one, flags)], x)
+    // The first two have selectors of their own.
+    a.dot([(s[sel.P + 2], whole), (alpha[52], capacity), (alpha[56], claimed)], zero)
+}
+
+/// `y - x^2`.
+@inline
+fn less_square<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, y: V, x: V) -> V {
+    let less = a.base(field.Fp.MINUS_ONE)
+    let negated = a.mul(less, x)
+    a.fma(negated, x, y)
+}
+
+/// First and second rows of both kinds of folds.
+fn fold_rows<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, alpha: [V], row: Row<V>, s: [V; 24], cells: [V; 16],
+) -> V {
+    let (m, n) = (row.main, row.next)
+    let (zero, one) = (a.zero(), a.one())
+    let less = a.base(field.Fp.MINUS_ONE)
+    let (base, ext) = (s[sel.BASE], s[sel.EXT])
+    // Selected leaf values.
+    let batch = a.mul(base, cells[fold.BATCH_PORT])
+    let leaf = [zero; 16]
+    for i in 0..16u64 { leaf[i] = a.dot([(ext, cells[i]), (base, m[i]), (batch, m[18 + i])], zero) }
+    let (middle, coins) = ([zero; 4], [zero; 4])
+    for i in 0..4u64 { middle[i] = lanes(mut a, m[fold.MID + 3 * i..]) }
+    let x = [n[fold.INVERSES], n[fold.INVERSES + 1], n[fold.INVERSES + 2], n[fold.INVERSE8]]
+    for i in 0..4u64 { coins[i] = lanes(mut a, n[3 * (fold.COIN_PORT + i)..]) }
+    let out = lanes(mut a, n[3 * fold.OUT_PORT..])
+    let leaves = a.sum([base, ext])
+    let (first, last) = coset_fold(mut a, leaf, .Some(middle), x, coins)
+    let e = [zero; 5]
+    for i in 0..4u64 {
+        let off = a.mul(less, leaves)
+        e[i] = a.fma(off, middle[i], first[i])
+    }
+    let sixteenth = a.base(SIXTEENTH)
+    let last = a.fma(sixteenth, last, zero)
+    let last = a.sub(last, out)
+    e[4] = a.mul(leaves, last)
+    let first_row = batched(mut a, alpha, e)
+    // Pointers that a row does not use are zero.
+    let q = ctl.POINTER
+    let unused = [zero; 3]
+    unused[0] = a.mul(ext, m[q + 1])
+    unused[1] = a.mul(ext, m[q + 2])
+    unused[2] = a.mul(leaves, m[q + 3])
+    let unused = batched(mut a, alpha[5..], unused)
+
+    let (x1, x2, x4, x8) = (m[fold.INVERSES], m[fold.INVERSES + 1], m[fold.INVERSES + 2], m[fold.INVERSE8])
+    let point = m[3 * fold.POINT_PORT..]
+    let x16 = a.mul(x8, x8)
+    let e = [zero; 7]
+    e[0] = less_square(mut a, x2, x1)
+    e[1] = less_square(mut a, x4, x2)
+    e[2] = less_square(mut a, x8, x4)
+    e[3] = a.fma(x1, m[fold.X], less)
+    e[4] = a.fma(x16, point[0], less)
+    e[5] = point[1]
+    e[6] = point[2]
+    let second = batched(mut a, alpha, e)
+    let single = batched(mut a, alpha[7..], [m[fold.ROOTS + 1], m[fold.FIRST + 1], m[fold.LAST + 1], m[fold.LEAVES + 1]])
+    let both = a.sum([s[sel.BASE + 1], s[sel.EXT + 1]])
+    a.dot([(one, unused), (both, second), (s[sel.EXT + 1], single)], first_row)
+}
+
+/// Normalisation of one coset fold.
+const SIXTEENTH: field.Fp = field.Fp.HALF.pow(FOLD_LOG)
+
+/// Combine base-four digits.
+@inline
+fn weighed<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, d: [V]) -> V {
+    let (zero, p) = (a.zero(), a.list())
+    for i in 0..d.len() {
+        let c = a.base(small(1u64 << (2 * i)))
+        a.push(mut p, c, d[i])
+    }
+    a.total(p, zero)
+}
+
+fn digit_row<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V], row: Row<V>) -> V {
+    let m = row.main
+    let zero = a.zero()
+    let d = m[digits.DIGITS..digits.DIGITS + 32]
+    let e = [zero; 47]
+    let minus3 = a.base(minus(3))
+    let two = a.base(small(2))
+    for i in 0..32u64 {
+        // `d (d - 1) (d - 2) (d - 3)`
+        let less = a.sum([d[i], minus3])
+        let w = a.mul(d[i], less)
+        let more = a.sum([w, two])
+        e[i] = a.mul(w, more)
+    }
+    let index = weighed(mut a, d[..digits.MIN])
+    let middle = weighed(mut a, d[digits.MIN..16])
+    let high = weighed(mut a, d[16..])
+    e[32] = a.linear([
+        (field.Fp.ONE, index), (small(1 << (2 * digits.MIN)), middle), (small(1 << 32), high), (field.Fp.MINUS_ONE, m[0]),
+    ], zero)
+    // The high half is not all ones: the value is canonical, and not -1.
+    let ones = a.base(minus(0xffff_ffff))
+    let gap = a.sum([high, ones])
+    let less = a.base(field.Fp.MINUS_ONE)
+    e[33] = a.fma(gap, m[digits.INVERSE], less)
+    let p = a.list()
+    for i in 0..digits.FLAGS {
+        let on = m[digits.WIDTH + i]
+        let c = a.base(small(1u64 << (2 * (digits.MIN + i))))
+        let v = a.mul(c, on)
+        a.push(mut p, v, d[digits.MIN + i])
+        let without = a.sum([on, less])
+        e[35 + i] = a.mul(on, without)
+    }
+    a.push(mut p, less, m[3])
+    e[34] = a.total(p, index)
+    // The output is a base element. Unused program columns are zero.
+    let rest = digits.WIDTH + digits.FLAGS
+    let unused: [u64; 6] = [4, 5, rest, rest + 1, ctl.POINTER + 2, ctl.POINTER + 3]
+    for i in 0..6u64 { e[41 + i] = m[unused[i]] }
+    batched(mut a, alpha, e)
+}
+
+fn equality_row<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, alpha: [V], row: Row<V>, cells: [V; 16],
+) -> V {
+    let (m, at) = (row.main, equality.POINT_PORT)
+    let (zero, one) = (a.zero(), a.one())
+    let less = a.base(field.Fp.MINUS_ONE)
+    let (x, w) = (cells[at].clone(), cells[at + 1].clone())
+    let e = [zero; 8]
+    for i in 0..4u64 {
+        let new_x = if i < 3 { lanes(mut a, m[equality.POINTS + 3 * i..]) } else { cells[at + 3].clone() }
+        let new_w = if i < 3 { lanes(mut a, m[equality.WEIGHTS + 3 * i..]) } else { cells[at + 2].clone() }
+        let square = a.mul(x, x)
+        for k in 0..2u64 {
+            let without = a.sum([if k == 0 { x } else { square }, less])
+            let factor = a.fma(cells[2 * i + k], without, one)
+            w = a.mul(w, factor)
+        }
+        e[2 * i] = a.sub(w, new_w)
+        let fourth = a.mul(square, square)
+        e[2 * i + 1] = a.sub(fourth, new_x)
+        x = new_x
+        w = new_w
+    }
+    batched(mut a, alpha, e)
+}
+
+fn sbox_row<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(mut a: A, alpha: [V], m: [V], cells: [V; 16]) -> V {
+    let zero = a.zero()
+    let less = a.base(field.Fp.MINUS_ONE)
+    let e = [zero; 8]
+    for i in 0..4u64 {
+        let x = a.sum([cells[i], cells[4 + i]])
+        let cube = lanes(mut a, m[seventh.CUBE + 3 * i..])
+        let negated = a.mul(less, x)
+        let square = a.mul(x, x)
+        e[2 * i] = a.fma(negated, square, cube)
+        let square = a.mul(cube, cube)
+        e[2 * i + 1] = a.fma(negated, square, cells[8 + i])
+    }
+    batched(mut a, alpha, e)
+}
+
+/// One fold of two values: `(left + step) lo + (left - step) hi` with `step = right twiddle`.
+@inline
+fn halved<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, left: V, right: V, twiddle: field.Fp, lo: V, hi: V,
+) -> V {
+    let zero = a.zero()
+    let t = a.base(twiddle)
+    let step = a.mul(right, t)
+    let plus = a.sum([left, step])
+    let less = a.sub(left, step)
+    a.dot([(plus, lo), (less, hi)], zero)
+}
+
+/// Two folds of four values, before normalisation.
+@inline
+fn fold4<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, v: [V; 4], x: [V], r: [V], twiddles: [field.Fp; 3],
+) -> V {
+    let one = a.one()
+    let left0 = a.sub(one, r[0])
+    let left1 = a.sub(one, r[1])
+    let right0 = a.mul(r[0], x[0])
+    let right1 = a.mul(r[1], x[1])
+    let p = halved(mut a, left0, right0, twiddles[0], v[0], v[2])
+    let q = halved(mut a, left0, right0, twiddles[1], v[1], v[3])
+    halved(mut a, left1, right1, twiddles[2], p, q)
+}
+
+/// Middle values and result of one coset fold, before normalisation by `2^-4`. The second step uses `middle` if it is
+/// given.
+fn coset_fold<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, leaf: [V; 16], middle: Option<[V; 4]>, x: [V; 4], coins: [V; 4],
+) -> ([V; 4], V) {
+    let first = [a.zero(); 4]
+    for g in 0..4u64 {
+        first[g] = fold4(mut a, [leaf[g], leaf[g + 4], leaf[g + 8], leaf[g + 12]], x[..2], coins[..2], [
+            TWIDDLES[g], TWIDDLES[g + 4], TWIDDLES[2 * g],
+        ])
+    }
+    let from = if middle is .Some(m) { m.clone() } else { first }
+    let last = fold4(mut a, from, x[2..], coins[2..], [field.Fp.ONE, TWIDDLES[4], field.Fp.ONE])
+    (first, last)
+}
+
+/// The claim that ends the lookup argument of a one-tree machine: all terms of a random row, batched. See `gkr.blood`.
+@derive(Copy)
+pub struct Batch<V> {
+    /// Weight of each numerator.
+    pub num: [V; 24]
+    /// Weight of each denominator.
+    pub den: [V; 24]
+    /// Weighted denominators of the empty terms.
+    pub rest: V
+}
+
+/// The lookup argument at one row. Without a batch, the constraints of the pairs and of the running sum, which are zero at
+/// every row of an accepted trace. With one, `alpha^CHIP_CONSTRAINTS` times the batched terms: the sum over all rows,
+/// weighted by equality with the random row, is that power times the claim of the argument, and the second table is not
+/// read.
+pub fn look_up<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], t: Terms<V>, r: Relation<V>, batch: Option<Batch<V>>,
+) -> V {
+    if batch is .Some(b) {
+        let (den, num) = (a.list(), a.list())
+        for i in 0..TERMS { a.push(mut den, b.den[i], t.den[i]) }
+        let den = a.total(den, b.rest)
+        for i in 0..TERMS { a.push(mut num, b.num[i], t.num[i]) }
+        let sum = a.total(num, den)
+        return a.mul(r.alpha[CHIP_CONSTRAINTS], sum)
+    }
+    let (zero, all) = (a.zero(), a.list())
+    let less = a.base(field.Fp.MINUS_ONE)
+    let change = [zero; 14]
+    for k in 0..PAIRS {
+        let x = lanes(mut a, row.pairs[3 * k..])
+        let (n, d) = (t.num[2 * k..2 * k + 2], t.den[2 * k..2 * k + 2])
+        let left = a.mul(less, d[1])
+        let left = a.mul(left, n[0])
+        let right = a.mul(less, n[1])
+        let partial = a.fma(x, d[1], right)
+        let e = a.fma(partial, d[0], left)
+        a.push(mut all, r.alpha[CHIP_CONSTRAINTS + k], e)
+        change[k] = x
+    }
+    let sum = lanes(mut a, row.sum)
+    change[PAIRS] = sum
+    change[PAIRS + 1] = a.mul(s[sel.LAST], r.public)
+    let change = a.sum(change)
+    let sum_next = lanes(mut a, row.sum_next)
+    let e = a.sub(sum_next, change)
+    a.push(mut all, r.alpha[CHIP_CONSTRAINTS + PAIRS], e)
+    let e = a.mul(s[sel.FIRST], sum)
+    a.push(mut all, r.alpha[CHIP_CONSTRAINTS + PAIRS + 1], e)
+    a.total(all, zero)
+}
+
+/// Whether one of the selectors in `list` may be nonzero.
+@inline(always)
+fn active<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(a: A, s: [V; 24], list: [u64]) -> bool {
+    for i in list {
+        if !a.absent(s[i]) { return true }
+    }
+    false
+}
+
+/// The chips, and first the given evaluation of the lookup argument.
+fn chips<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, row: Row<V>, s: [V; 24], g: Groups<V>, r: Relation<V>, bus: V, hash_end: (mut A) -> V,
+) -> V {
+    let (zero, m, alpha) = (a.zero(), row.main, r.alpha[..])
+    let all = a.list()
+    let less = a.base(field.Fp.MINUS_ONE)
+    a.plus(mut all, bus)
+    if active(a, s, [sel.P, sel.P + 1, sel.P + 2]) {
+        let w = external_transposed(mut a, alpha[..16])
+        if !a.absent(s[sel.P]) {
+            let e = first_row(mut a, alpha, w, row)
+            a.push(mut all, s[sel.P], e)
+        }
+        if !a.absent(s[sel.P + 1]) {
+            let e = second_row(mut a, alpha, w, row)
+            a.push(mut all, s[sel.P + 1], e)
+        }
+        if !a.absent(s[sel.P + 2]) {
+            let e = third_row(mut a, alpha, w, row, s, g, r.program, hash_end)
+            a.plus(mut all, e)
+        }
+    }
+    let folds = active(a, s, [sel.BASE, sel.BASE + 1, sel.EXT, sel.EXT + 1])
+    if folds || active(a, s, [sel.EQUALITY, sel.DOT, sel.SBOX, sel.GATE, sel.FIXED, sel.CONSTANT]) {
+        let cells = [zero; 16]
+        for k in 0..PORTS { cells[k] = lanes(mut a, m[3 * k..]) }
+        if folds {
+            let e = fold_rows(mut a, alpha, row, s, cells)
+            a.plus(mut all, e)
+        }
+        if !a.absent(s[sel.EQUALITY]) {
+            let e = equality_row(mut a, alpha, row, cells)
+            a.push(mut all, s[sel.EQUALITY], e)
+        }
+        if !a.absent(s[sel.DOT]) {
+            let half = [zero; 2]
+            for i in 0..2u64 {
+                let p = cells[8 * i..8 * i + 8]
+                let end = a.mul(less, p[7])
+                let start = a.sum([p[6], end])
+                half[i] = a.dot([(p[0], p[1]), (p[2], p[3]), (p[4], p[5])], start)
+            }
+            let e = a.dot([(alpha[0], half[0]), (alpha[1], half[1])], zero)
+            a.push(mut all, s[sel.DOT], e)
+        }
+        if !a.absent(s[sel.SBOX]) {
+            let e = sbox_row(mut a, alpha, m, cells)
+            a.push(mut all, s[sel.SBOX], e)
+        }
+        if !a.absent(s[sel.GATE]) {
+            let e = [zero; 4]
+            for i in 0..4u64 {
+                let d = a.sub(cells[4 * i + 2], cells[4 * i + 3])
+                e[i] = a.fma(cells[4 * i], cells[4 * i + 1], d)
+            }
+            let e = batched(mut a, alpha, e)
+            a.push(mut all, s[sel.GATE], e)
+        }
+        if !a.absent(s[sel.FIXED]) {
+            let e = [zero; 4]
+            let fixed: [field.Ef; 4] = [field.Ef.ZERO, field.Ef.ONE, U, U2]
+            for i in 0..4u64 {
+                let c = a.constant(fixed[i].neg())
+                e[i] = a.sum([cells[i], c])
+            }
+            let e = batched(mut a, alpha, e)
+            a.push(mut all, s[sel.FIXED], e)
+        }
+        if !a.absent(s[sel.CONSTANT]) {
+            // Constants are base elements.
+            let e = a.list()
+            for k in 0..PORTS {
+                let high = a.sub(cells[k], m[3 * k])
+                a.push(mut e, alpha[k], high)
+            }
+            let e = a.total(e, zero)
+            a.push(mut all, s[sel.CONSTANT], e)
+        }
+    }
+    if !a.absent(s[sel.DIGITS]) {
+        let e = digit_row(mut a, alpha, row)
+        a.push(mut all, s[sel.DIGITS], e)
+    }
+    a.total(all, zero)
+}
+
+/// Digest lanes as values.
+pub fn lift(d: transcript.poseidon2.Digest) -> [field.Ef; 4] {
+    [
+        field.Ef.from_base(d.lanes[0]), field.Ef.from_base(d.lanes[1]), field.Ef.from_base(d.lanes[2]),
+        field.Ef.from_base(d.lanes[3]),
+    ]
+}
+
+/// The three Poseidon2 row constraints without the generic machine's Merkle-chain instructions, for a dedicated relation
+/// that wires all sixteen lanes. `values` are the columns, then those of the next row.
+pub fn permutation_rows<V: std.Copy + std.Storable, L: std.Storable, A: Arith<V, L>>(
+    mut a: A, values: [V], flags: [V; 3], alpha: V,
+) -> V {
+    let zero = a.zero()
+    if a.absent(flags[0]) && a.absent(flags[1]) && a.absent(flags[2]) { return zero }
+    let row = Row.single(values)
+    let alphas = [zero; 82]
+    powers(mut a, alpha, mut alphas)
+    let w = external_transposed(mut a, alphas[..16])
+    let result = zero
+    if !a.absent(flags[0]) {
+        let first = first_row(mut a, alphas, w, row)
+        result = a.fma(first, flags[0], result)
+    }
+    if !a.absent(flags[1]) {
+        let second = second_row(mut a, alphas, w, row)
+        result = a.fma(second, flags[1], result)
+    }
+    if !a.absent(flags[2]) {
+        let middle = values[p2.F7..p2.F7 + 16]
+        let x = round(mut a, alphas, w, 6, values[p2.F6..p2.F6 + 16], middle)
+        let y = round(mut a, alphas, w, 7, middle, values[p2.OUT..p2.OUT + 16])
+        let third = a.fma(alphas[16], y, x)
+        result = a.fma(third, flags[2], result)
+    }
+    result
+}
+
+/// Shared arithmetic and permutation polynomials without the memory, program or chain lookups, for a dedicated relation
+/// that supplies its own wiring.
+pub fn block_constraints(
+    row: Row<field.Ef>, s: [field.Ef; 24], alpha: [field.Ef; 82], image: transcript.poseidon2.Digest,
+) -> field.Ef {
+    let (a, zero) = (Native {}, field.Ef.ZERO)
+    let r = Relation { alpha, beta: [zero; 8], gamma: zero, public: zero, program: lift(image) }
+    let g = Groups.new(mut a, row, s)
+    chips(mut a, row, s, g, r, zero, { _ => s[sel.HASH_LAST] })
+}

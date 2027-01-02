@@ -1,0 +1,104 @@
+/// I-7 bridge for the four-table protocol. The registered key is fixed when compiling the program. The public values hash
+/// varies per proof.
+namespace rvm.recursion.late
+
+/// Absorb words that the program fixes.
+fn fixed(mut c: rvm.Circuit, words: [field.Ef]) {
+    let first = c.absorb(words)
+    for i in 0..words.len() {
+        let value = c.constant(words[i])
+        c.equal(value, first.at(i))
+    }
+}
+
+/// Absorb a commitment with its tag. Four extension cells fill the rate. The native message stops after lane 9, the tag, and
+/// the transcript clears lanes 10 and 11.
+fn table(mut c: rvm.Circuit, mut proof: rvm.recursion.ProofReader, tag: u64) -> rvm.Var {
+    let cells = rvm.digest_cells(proof.digest())
+    let (first, t) = (field.Ef.from_base(proof.base()), field.Ef.from_u64(tag))
+    let root = c.absorb([cells[0], cells[1], first, t])
+    let expected = c.constant(t)
+    c.equal(root.at(3), expected)
+    root
+}
+
+fn lookup(mut c: rvm.Circuit) -> rvm.late.Lookup<rvm.Var> {
+    let beta = c.draw()
+    let gamma = c.draw()
+    rvm.late.Lookup.new(mut c, beta, gamma)
+}
+
+/// Build the generic bridge circuit for a trusted key. `.None` compiles the same program with an empty witness for key
+/// generation. Gives the outer statement too. Refuses the wrong statement and malformed or invalid proof bytes.
+pub fn bridge<A: rvm.late.Air>(
+    air: A, key: rvm.late.Key, public: statement.PublicInputs, bytes: Option<[u8]>,
+) -> (statement.PublicInputs, rvm.Circuit) fails { rvm.RvmError } {
+    if bytes is .Some(b) { rvm.late.verify(air, key, public, b)? }
+    build_bridge(air, key, public, bytes)?
+}
+
+/// Build a recursive witness from a freshly generated proof. The caller must verify the final recursive proof before
+/// releasing it. Rejects mismatched statements.
+pub fn build_bridge<A: rvm.late.Air>(
+    air: A, key: rvm.late.Key, public: statement.PublicInputs, bytes: Option<[u8]>,
+) -> (statement.PublicInputs, rvm.Circuit) fails { rvm.RvmError } {
+    let (program, vk, policy) = (key.program(air)?, key.vk(air)?, air.schedule())
+    if public.zkvm_id != air.zkvm_id() || public.program_vkey != vk { fail .Statement }
+    let proof = if bytes is .Some(b) { rvm.recursion.ProofReader.new(b) } else { rvm.recursion.ProofReader.blank() }
+    let outer = public.clone()
+    outer.program_vkey = rvm.registry.step(program, vk)
+    let (outer_words, words) = (rvm.public_words(outer), rvm.public_words(public))
+    let c = rvm.Circuit.new(outer_words)
+    // Both I-5 inputs belong to this fixed program. Constrain the outer key to their precomputed step and the inner key to
+    // its trusted lanes.
+    for i in 0..5u64 {
+        let expected = c.base(outer_words[i])
+        c.equal(expected, rvm.Var.public(i))
+    }
+    fixed(mut c, rvm.lift(program))
+    let head = c.absorb(rvm.lifted(words))
+    for i in 0..rvm.PUBLIC_WORDS {
+        let expected = if i < 5 { c.base(words[i]) } else { rvm.Var.public(i) }
+        c.equal(expected, head.at(i))
+    }
+
+    let main = table(mut c, mut proof, 1)
+    let bus = lookup(mut c)
+    let early = rvm.late.Early { bus, rho: c.draw() }
+    fixed(mut c, [field.Ef.from_u64(2), field.Ef.from_u64(rvm.late.QUOTIENT)])
+    let q = c.absorb(proof.fields(rvm.late.QUOTIENT))
+    let z = c.draw()
+    let w = c.draw()
+    let point = rvm.late.Point.new(mut c, early, z, w, rvm.recursion.cells(q, rvm.late.QUOTIENT))
+    let first = table(mut c, mut proof, 3)
+    let bus = lookup(mut c)
+    let second = table(mut c, mut proof, 4)
+    let public_cells: [rvm.Var; 9] = [rvm.Var.ZERO; 9]
+    for i in 0..rvm.PUBLIC_WORDS { public_cells[i] = head.at(i) }
+    let relation = rvm.late.Relation { point, bus, alpha: c.draw(), public: public_cells }
+
+    let (at, claim) = rvm.recursion.zerocheck(mut c, mut proof, policy.log_degree.to_u64() - rvm.COL_LOG)
+    let values = c.absorb(proof.fields(rvm.late.ROW))
+    let open = rvm.recursion.cells(values, rvm.late.ROW)
+    let eta = c.draw()
+    let evaluated = air.evaluate_cell(mut c, open, relation)
+    c.equal(evaluated, claim)
+    let powers = rvm.recursion.squares(mut c, eta)
+    let cells = rvm.digest_cells(key.fixed.root)
+    let trusted = [c.constant(cells[0]), c.constant(cells[1]), c.constant(field.Ef.from_base(key.fixed.first))]
+    let wiring = c.gather(trusted)
+    // The prefix is transport framing only. The circuit reads a fixed number of authenticated values from each expanded
+    // opening.
+    proof.skip(4)
+    for (tag, roots, index) in [(5u64, [second, first], 2u64), (6, [main, wiring], 0)] {
+        fixed(mut c, [field.Ef.from_u64(tag)])
+        let size = rvm.late.OPENINGS
+        let upper = rvm.recursion.horner(mut c, open[size * (index + 1)..size * (index + 2)], eta)
+        let lower = rvm.recursion.horner(mut c, open[size * index..size * (index + 1)], eta)
+        rvm.recursion.whir(
+            mut c, policy, mut proof, roots, [upper, lower],
+            { mut c, coins => rvm.recursion.functional(mut c, at, powers, coins) },
+        )
+    }
+    (outer, c)
+}

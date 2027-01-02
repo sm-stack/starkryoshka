@@ -1,0 +1,495 @@
+/// Proof system: one or two committed tables, one zerocheck, one WHIR opening.
+///
+/// A two-tree machine, which the recursion program can verify:
+///
+/// 0. Absorb the statement: the digest of [[Key.description]], the program digest and the nine public words, one element
+///    each.
+/// 1. Commit `main`, which holds every multiplicity. Draw `beta`, `gamma`.
+/// 2. Commit `aux`. Draw `alpha` and the zerocheck point.
+/// 3. Run the zerocheck and send all openings at its point.
+/// 4. Batch the openings with `eta` and open both tables together.
+///
+/// The one-tree core, which only the L1 verifier checks, has no `aux`. After step 1 it reduces the lookup argument as in
+/// `gkr.blood` to a claim on the terms at a random row, draws `alpha` and runs the zerocheck at that row.
+///
+/// The transcript has no labels. The description fixes the order of the messages.
+namespace rvm
+
+/// Transmitted openings of `main`: every column, then the leading columns of the next row.
+pub const MAIN_OPENINGS: u64 = COLS + NEXT_COLS
+/// Transmitted openings of `aux`: the running sum, the pairs, and the running sum of the next row. All other opened columns
+/// are zero.
+pub const AUX_OPENINGS: u64 = 3 + 3 * PAIRS + 3
+
+/// Proving or verification failure.
+@derive(Copy, Eq)
+pub enum RvmError {
+    /// Unsupported policy, block sizes or public inputs.
+    Statement
+    /// Truncated or noncanonical proof.
+    Encoding
+    /// Challenge derivation failed.
+    Transcript
+    /// The constraint polynomial does not vanish.
+    Relation
+    /// The commitment opening failed.
+    Whir
+}
+
+impl std.Show for RvmError {
+    fn show(e: RvmError, mut s: str) {
+        s.push(match e {
+            .Statement => "RVM Statement"
+            .Encoding => "RVM Encoding"
+            .Transcript => "RVM Transcript"
+            .Relation => "RVM Relation"
+            .Whir => "RVM Whir"
+        })
+    }
+}
+
+/// Trace height and commitment schedule.
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    priv log_rows: u64
+    priv production: bool
+    priv single: bool
+    /// More work per query round, for the proofs of an aggregate.
+    priv aggregate: bool
+}
+
+/// Core shrink machine, `2^13` rows in one tree.
+pub const Policy.CORE_SHRINK_N19: Policy = Policy { log_rows: 13, production: true, single: true, aggregate: false }
+/// Shrink machine between the adapter and the core, `2^14` rows.
+pub const Policy.SHRINK_N20: Policy = Policy { log_rows: 14, production: true, single: false, aggregate: false }
+/// Bridge and generic adapter machine, `2^16` rows.
+pub const Policy.BRIDGE_N22: Policy = Policy { log_rows: 16, production: true, single: false, aggregate: false }
+/// [[Policy.BRIDGE_N22]] with more work: the bridges below an aggregate and the aggregate itself. All of them share one
+/// error budget.
+pub const Policy.AGG_BRIDGE_N22: Policy = Policy { log_rows: 16, production: true, single: false, aggregate: true }
+/// [[Policy.SHRINK_N20]] with more work: every child of an aggregate. The proof above the aggregate keeps
+/// [[Policy.SHRINK_N20]].
+pub const Policy.AGG_SHRINK_N20: Policy = Policy { log_rows: 14, production: true, single: false, aggregate: true }
+
+/// A schedule with a handful of queries, for tests only. It has no security.
+pub fn Policy.insecure_test_only(row_log: u64) -> Policy {
+    Policy { log_rows: row_log, production: false, single: false, aggregate: false }
+}
+
+/// The same schedule with one tree, for odd `row_log`, for tests only. It has no security.
+pub fn Policy.insecure_one_tree_test_only(row_log: u64) -> Policy {
+    Policy { log_rows: row_log, production: false, single: true, aggregate: false }
+}
+
+/// Whether the machine has no `aux` table. The recursion program verifies two-tree machines only.
+pub fn Policy.one_tree(p: Policy) -> bool { p.single }
+
+/// Whether the proof belongs to the chain of an aggregate: a leaf bridge, a child or the aggregate itself.
+pub fn Policy.aggregation(p: Policy) -> bool { p.aggregate }
+
+/// Logarithm of the trace height.
+pub fn Policy.row_log(p: Policy) -> u64 { p.log_rows }
+
+/// The inverse rate, the folds and the domain shrinks, the queries and the work of each round.
+@derive(Copy)
+struct Schedule { log_inv_rate: u64, folds: whir.Rounds, shrink: whir.Rounds, queries: whir.Rounds, work: whir.Rounds }
+
+fn Policy.rounds(p: Policy) -> Schedule fails { RvmError } {
+    let n = p.log_rows
+    if p.production {
+        let three = Schedule {
+            log_inv_rate: 8, folds: whir.Rounds.of([4, 4, 4]), shrink: whir.Rounds.of([2, 2, 1]),
+            queries: whir.Rounds.of([30, 24, 21]), work: whir.Rounds.of([20, 18, 16]),
+        }
+        let four = Schedule {
+            log_inv_rate: 4, folds: whir.Rounds.of([4, 4, 4, 4]), shrink: whir.Rounds.of([2, 2, 2, 1]),
+            queries: whir.Rounds.of([60, 40, 30, 24]), work: whir.Rounds.of([18, 18, 18, 18]),
+        }
+        // The same geometry and queries with more work, so the verifiers have the same size.
+        return match (n, p.aggregate) {
+            (13, false) => Schedule {
+                log_inv_rate: 8, folds: whir.Rounds.of([5, 5]), shrink: whir.Rounds.of([2, 1]),
+                queries: whir.Rounds.of([29, 21]), work: whir.Rounds.of([20, 20]),
+            }
+            (14, false) => three
+            (14, true) => Schedule { work: whir.Rounds.of([24, 24, 20]), ..three }
+            (16, false) => four
+            (16, true) => Schedule { work: whir.Rounds.of([24, 22, 22, 22]), ..four }
+            _ => fail .Statement
+        }
+    }
+    if n < 8 || n > 18 || p.aggregate { fail .Statement }
+    // Quaternary trees need an even height, and the digit rows of a recursive verifier need eight levels.
+    if n <= 10 {
+        return Schedule {
+            log_inv_rate: 16 - n, folds: whir.Rounds.of([4, 4]), shrink: whir.Rounds.of([2, 1]), queries: whir.Rounds.of([4, 3]),
+            work: whir.Rounds.of([16, 16]),
+        }
+    }
+    if n <= 14 {
+        return Schedule {
+            log_inv_rate: 18 - n, folds: whir.Rounds.of([4, 4, 4]), shrink: whir.Rounds.of([2, 2, 1]),
+            queries: whir.Rounds.of([4, 3, 2]), work: whir.Rounds.of([16, 16, 16]),
+        }
+    }
+    Schedule {
+        log_inv_rate: 20 - n, folds: whir.Rounds.of([4, 4, 4, 4]), shrink: whir.Rounds.of([2, 2, 2, 1]),
+        queries: whir.Rounds.of([4, 3, 2, 2]), work: whir.Rounds.of([16, 16, 16, 16]),
+    }
+}
+
+/// Commitment schedule, checked by `soundcalc`. Rejects a height without one.
+pub fn Policy.schedule(p: Policy) -> whir.WhirParams fails { RvmError } {
+    let s = p.rounds()?
+    let ones: [u8; 4] = [1; 4]
+    whir.WhirParams {
+        log_degree: (p.log_rows + COL_LOG).to_u32(), log_inv_rate: s.log_inv_rate.to_u32(), folding_factors: s.folds,
+        domain_shrink: s.shrink, num_queries: s.queries, grinding_bits_queries: s.work,
+        num_ood_samples: whir.Rounds.of(ones[..s.folds.list().len() - 1]), batch_size: if p.single { 1 } else { 2 },
+        constraint_degree: 3, hash_size_bits: 256, wrap_mode: .NonZk, frontier_depth: 0, min_zk_blinding_dof: 0,
+    }
+}
+
+/// Verification key: a relation and its program. The relation is the generic machine, whose block sizes are a [[Layout]],
+/// or a dedicated [[Air]].
+@derive(Copy, Eq, Show)
+pub struct Key<M> {
+    /// Trace height and commitment schedule.
+    pub policy: Policy
+    /// The relation: block sizes of the generic machine, or a dedicated relation.
+    pub layout: M
+    /// Program digest.
+    pub program: transcript.poseidon2.Digest
+}
+
+/// The immutable machine that verifies every shrink proof. Its program follows from the verifier and
+/// [[Layout.SHRINK_N20]].
+pub const CORE_SHRINK: Key<Layout> = Key {
+    policy: Policy.CORE_SHRINK_N19
+    layout: Layout {
+        row_log: 13
+        hash: 483
+        transcript: 202
+        chain: 1436
+        base_folds: 30
+        ext_folds: 46
+        digits: 78
+        equality: 133
+        dots: 494
+        sboxes: 38
+        gates: 490
+        constants: 16
+        memory: 395
+    }
+    program: transcript.poseidon2.Digest {
+        lanes: [
+            field.Fp.from_u64(14_122_382_229_301_679_420), field.Fp.from_u64(1_628_844_537_860_972_998),
+            field.Fp.from_u64(6_444_747_593_889_412_583), field.Fp.from_u64(3_503_901_651_113_134_308),
+        ],
+    }
+}
+
+/// Digest of the protocol, its parameters and the relation: the block sizes of the generic machine, or the identifier and
+/// tag of a dedicated relation. The transcript has no labels, so this binds the script. A recursive verifier has it as a
+/// constant. Rejects a relation that does not match the policy.
+pub fn Key.description<M: Air>(key: Key<M>) -> transcript.poseidon2.Digest fails { RvmError } {
+    let p = key.policy.schedule()?
+    if key.layout.row_log() != key.policy.log_rows || !key.layout.is_valid() { fail .Statement }
+    let shape = Vec.with_capacity<u8>(40)
+    for x in [COLS, NEXT_COLS, PAIRS, DEGREE, PUBLIC_WORDS] { shape.push_u64_be(x) }
+    // Only the generic machine is untagged.
+    let (id, tag) = (key.layout.id(), std.bytes.of_str(key.layout.tag()))
+    let generic = if key.layout.machine() is .Some(.Generic(_)) { true } else { false }
+    if generic != tag.is_empty() { fail .Statement }
+    let flags: [u8; 2] = [if key.policy.production { 1 } else { 0 }, p.batch_size]
+    let (degree, rate, leaves) = (transcript.be4(p.log_degree), transcript.be4(p.log_inv_rate), [gkr.TERM_LOG.to_u8()])
+    let parts: Vec<[u8]> = [
+        b"starkryoshka/rvm/v2", flags, shape, id, degree, rate, p.folding_factors.list(), p.domain_shrink.list(), p.num_queries.list(),
+        p.grinding_bits_queries.list(), p.num_ood_samples.list(),
+    ]
+    // Two-tree descriptions are constants of the recursion programs.
+    if key.policy.single {
+        parts.push(b"gkr4"[..])
+        parts.push(leaves[..])
+    }
+    if !generic { parts.push(tag.view_of()) }
+    transcript.poseidon2.StageA.description(parts) catch { _ => fail .Transcript }
+}
+
+/// The four words of 32 bytes: eight-byte big-endian lanes, lane 0 the most significant, each reduced modulo `p`. On the
+/// EVM, lane `i` of the word `x` is `uint64(x >> (192 - 64 * i)) % p`. This is the layout of a digest's encoding, which so
+/// maps back to the digest, and every byte string has words.
+pub fn words_of(bytes: [u8; 32]) -> transcript.poseidon2.Digest {
+    let d = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { d.lanes[i] = field.Fp.from_u64(std.bytes.load_u64_be(bytes, 8 * i)) }
+    d
+}
+
+/// The canonical form of 32 bytes: the encoding of their [[words_of]]. Two byte strings with the same words have the same
+/// canonical form. It is the identity of a key in the statement and in the registry.
+pub fn canonical(bytes: [u8; 32]) -> [u8; 32] { words_of(bytes).encode() }
+
+/// The public words of a statement: the zkVM identifier, then the [[words_of]] the program key and of the public values
+/// hash. An outer verifier (the L1 contract) reduces the same way.
+pub fn public_words(public: statement.PublicInputs) -> [field.Fp; 9] {
+    let (key, hash) = (words_of(public.program_vkey).lanes, words_of(public.public_values_hash).lanes)
+    [small(public.zkvm_id.to_u8().to_u64()), key[0], key[1], key[2], key[3], hash[0], hash[1], hash[2], hash[3]]
+}
+
+/// The public words as extension elements.
+fn lifted(public: [field.Fp; 9]) -> [field.Ef; 9] {
+    let out: [field.Ef; 9] = [field.Ef.ZERO; 9]
+    for i in 0..PUBLIC_WORDS { out[i] = field.Ef.from_base(public[i]) }
+    out
+}
+
+/// Absorb one message of the prover.
+fn absorb(mut t: transcript.poseidon2.StageA, values: [field.Ef]) fails { RvmError } {
+    t.absorb_fields(b"", 0, values) catch { _ => fail .Transcript }
+}
+
+/// Draw one coin.
+fn challenge(mut t: transcript.poseidon2.StageA) -> field.Ef fails { RvmError } {
+    t.challenge_field(b"", 0) catch { _ => fail .Transcript }
+}
+
+/// Draw several coins.
+fn challenges(mut t: transcript.poseidon2.StageA, mut out: [field.Ef]) fails { RvmError } {
+    t.challenge_fields(b"", 0, mut out) catch { _ => fail .Transcript }
+}
+
+/// The transcript of a statement: the digest of the description, the program digest and the public words.
+fn begin(message: [field.Ef; 17]) -> transcript.poseidon2.StageA fails { RvmError } {
+    let t = fresh_channel()
+    absorb(mut t, message)?
+    t
+}
+
+/// An empty transcript.
+fn fresh_channel() -> transcript.poseidon2.StageA {
+    let z = field.Fp.ZERO
+    transcript.poseidon2.StageA.new(transcript.poseidon2.Digest { lanes: [TRANSCRIPT_TAG, z, z, z] })
+}
+
+/// Bind one root and the first value of its table.
+fn bind_root(mut t: transcript.poseidon2.StageA, root: transcript.poseidon2.Digest, first: field.Fp) fails { RvmError } {
+    let d = digest_cells(root)
+    absorb(mut t, [d[0], d[1], field.Ef.from_base(first)])?
+}
+
+@inline
+fn horner(c: [field.Ef], x: field.Ef) -> field.Ef {
+    let (v, n) = (field.Ef.ZERO, c.len())
+    for i in 0..n { v = v.mul(x).add(c[n - 1 - i]) }
+    v
+}
+
+/// One sumcheck round. The message holds the coefficients from one on of the round polynomial `p` without its equality
+/// factor. The constant term follows from `(1 - rho) p(0) + rho p(1) = claim`.
+fn sumcheck_round(
+    mut t: transcript.poseidon2.StageA, message: [field.Ef], rho: field.Ef, mut claim: field.Ef,
+) -> field.Ef fails { RvmError } {
+    absorb(mut t, message)?
+    let r = challenge(mut t)?
+    let sum = field.Ef.ZERO
+    for c in message { sum = sum.add(c) }
+    claim = claim.sub(rho.mul(sum)).add(r.mul(horner(message, r)))
+    r
+}
+
+/// Equality kernel and its shift by one row, for `point` and folding `coins`. The shifted kernel is the extension of
+/// `y + 1 = x` without wrap-around.
+fn kernels(point: [field.Ef], coins: [field.Ef]) -> [field.Ef; 2] {
+    let (equal, carry, shifted, one) = (field.Ef.ONE, field.Ef.ONE, field.Ef.ZERO, field.Ef.ONE)
+    for i in 0..point.len() {
+        let (y, x) = (point[i], coins[i])
+        let (ny, nx) = (one.sub(y), one.sub(x))
+        let same = ny.mul(nx).add(y.mul(x))
+        // A pending carry is absorbed by a zero bit and passed on by a one.
+        shifted = shifted.mul(same).add(carry.mul(ny).mul(x))
+        carry = carry.mul(y.mul(nx))
+        equal = equal.mul(same)
+    }
+    [equal, shifted]
+}
+
+/// Batched opening functional at the WHIR folding coins, for either table.
+pub fn functional(point: [field.Ef], eta: field.Ef, coins: [field.Ef]) -> field.Ef {
+    let (rows, columns) = (coins[..point.len()], eq_serial(coins[point.len()..]))
+    let k = kernels(point, rows)
+    k[0].mul(horner(columns, eta)).add(k[1].mul(eta.pow(COLS)).mul(horner(columns.view_of()[..NEXT_COLS], eta)))
+}
+
+/// The openings of both tables as a row.
+fn opened_row(values: [field.Ef]) -> Row<field.Ef> {
+    let aux = values[MAIN_OPENINGS..]
+    Row {
+        main: values[..COLS], next: values[COLS..MAIN_OPENINGS], sum: aux[..3], pairs: aux[3..3 + 3 * PAIRS],
+        sum_next: aux[3 + 3 * PAIRS..AUX_OPENINGS],
+    }
+}
+
+/// Batched openings of `aux`, including the columns known to be zero.
+fn aux_value(aux: [field.Ef], eta: field.Ef) -> field.Ef {
+    let pairs = eta.pow(INV).mul(horner(aux[3..3 + 3 * PAIRS], eta))
+    horner(aux[..3], eta).add(pairs).add(eta.pow(COLS).mul(horner(aux[3 + 3 * PAIRS..], eta)))
+}
+
+/// The relation of `key` with the coins of its bus and `alpha`. Rejects degenerate coins.
+fn relation<M: Air>(key: Key<M>, public: [field.Fp; 9], bus: [field.Ef; 2], alpha: field.Ef) -> Relation<field.Ef> fails { RvmError } {
+    let .Some(r) = bind(key.layout, lift(key.program), lifted(public), bus, alpha) else { fail .Relation }
+    r
+}
+
+/// A cursor over a proof.
+struct Reader { bytes: [u8], at: u64 }
+
+fn Reader.new(bytes: [u8]) -> Reader from { bytes } { Reader { bytes, at: 0 } }
+
+fn Reader.word(mut r: Reader) -> field.Fp fails { RvmError } {
+    if r.bytes.len() - r.at < 8 { fail .Encoding }
+    let x = std.bytes.load_u64_be(r.bytes, r.at)
+    if x >= field.MODULUS { fail .Encoding }
+    r.at += 8
+    field.Fp.from_u64(x)
+}
+
+/// A length in four bytes.
+fn Reader.length(mut r: Reader) -> u64 fails { RvmError } {
+    if r.bytes.len() - r.at < 4 { fail .Encoding }
+    let v = 0u64
+    for i in 0..4u64 { v = (v << 8) | r.bytes[r.at + i].to_u64() }
+    r.at += 4
+    v
+}
+
+fn Reader.digest(mut r: Reader) -> transcript.poseidon2.Digest fails { RvmError } {
+    let d = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { d.lanes[i] = r.word()? }
+    d
+}
+
+fn Reader.fields(mut r: Reader, mut out: [field.Ef]) fails { RvmError } {
+    for i in 0..out.len() { out[i] = field.Ef.new(r.word()?, r.word()?, r.word()?) }
+}
+
+/// Verify that the program of `key` accepts `public`. Rejects an unsupported key, a malformed proof or a false claim.
+pub fn verify<M: Air>(key: Key<M>, public: statement.PublicInputs, proof: [u8]) fails { RvmError } {
+    if key.policy.single { return verify_one_tree(key, public, proof)? }
+    let (schedule, words, input) = (key.policy.schedule()?, public_words(public), Reader.new(proof))
+    let t = begin(native.statement(key, words)?)?
+    let (main_root, main_first) = (input.digest()?, input.word()?)
+    bind_root(mut t, main_root, main_first)?
+    let bus: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    challenges(mut t, mut bus)?
+    let (aux_root, aux_first) = (input.digest()?, input.word()?)
+    bind_root(mut t, aux_root, aux_first)?
+    let alpha = challenge(mut t)?
+    let (coins, claim) = ([field.Ef.ZERO; 18], field.Ef.ZERO)
+    let n = key.layout.row_log()
+    challenges(mut t, mut coins[..n])?
+    zerocheck_rounds(mut t, mut input, mut coins[..n], mut claim)?
+    let point = coins[..n]
+    let opened: [field.Ef; 126] = [field.Ef.ZERO; 126]
+    input.fields(mut opened)?
+    let (main, aux) = (opened[..MAIN_OPENINGS], opened[MAIN_OPENINGS..])
+    absorb(mut t, main)?
+    absorb(mut t, aux)?
+    let r = relation(key, words, bus, alpha)?
+    if key.layout.constraints(opened_row(opened), key.layout.selectors_at_point(point), r, .None) != claim { fail .Relation }
+    let eta = challenge(mut t)?
+    let dual = whir.Dual {
+        context: t.capacity(), witness_root: aux_root, setup_root: main_root, first_witness: field.Ef.from_base(aux_first),
+        first_setup: field.Ef.from_base(main_first), value_witness: aux_value(aux, eta), value_setup: horner(main, eta),
+    }
+    let _ = whir.verify_direct_dual<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+        schedule, dual, proof[input.at..], { coins, poly => Result.Ok(functional(point, eta, coins).mul(poly[0])) },
+    ) catch { _ => fail .Whir }
+}
+
+/// Replay the rounds of a zerocheck. `point` has the random row, and then the coins.
+fn zerocheck_rounds(
+    mut t: transcript.poseidon2.StageA, mut input: Reader, mut point: [field.Ef], mut claim: field.Ef,
+) fails { RvmError } {
+    for j in 0..point.len() {
+        let message: [field.Ef; 8] = [field.Ef.ZERO; 8]
+        input.fields(mut message)?
+        point[j] = sumcheck_round(mut t, message, point[j], mut claim)?
+    }
+}
+
+/// Weights of the lookup terms in the claim that ends the lookup argument, at the coordinates `term`.
+pub fn batch_at(term: [field.Ef; 5], lambda: field.Ef) -> Batch<field.Ef> {
+    let (eq, b) = (eq_serial(term), Batch { num: [field.Ef.ZERO; 24], den: [field.Ef.ZERO; 24], rest: field.Ef.ZERO })
+    for i in 0..TERMS {
+        b.num[i] = eq[i]
+        b.den[i] = lambda.mul(eq[i])
+    }
+    for i in TERMS..gkr.LEAVES { b.rest = b.rest.add(eq[i]) }
+    b.rest = lambda.mul(b.rest)
+    b
+}
+
+/// [[verify]] for a machine without an `aux` table.
+fn verify_one_tree<M: Air>(key: Key<M>, public: statement.PublicInputs, proof: [u8]) fails { RvmError } {
+    let (schedule, words, input) = (key.policy.schedule()?, public_words(public), Reader.new(proof))
+    let t = begin(native.statement(key, words)?)?
+    let (root, first) = (input.digest()?, input.word()?)
+    bind_root(mut t, root, first)?
+    let bus: [field.Ef; 2] = [field.Ef.ZERO; 2]
+    challenges(mut t, mut bus)?
+    let sum = native.public_sum(key, words, bus)?
+    let leaf = gkr.verify(mut t, mut input, key.layout.row_log(), sum)?
+    let alpha = challenge(mut t)?
+    let (coins, claim, n) = (leaf.row, native.leaf_weight(alpha).mul(leaf.claim), key.layout.row_log())
+    zerocheck_rounds(mut t, mut input, mut coins[..n], mut claim)?
+    let point = coins[..n]
+    let main: [field.Ef; 84] = [field.Ef.ZERO; 84]
+    input.fields(mut main)?
+    absorb(mut t, main)?
+    if native.air(key, words, bus, alpha, leaf.term, leaf.lambda, point, main)? != claim { fail .Relation }
+    let eta = challenge(mut t)?
+    whir.verify_direct_prefix<whir.StageA, transcript.poseidon2.Digest, transcript.poseidon2.StageA>(
+        schedule, t.capacity(), root, field.Ef.from_base(first), horner(main, eta), proof[input.at..], .None,
+        { coins, poly => Result.Ok(functional(point, eta, coins).mul(poly[0])) },
+    ) catch { _ => fail .Whir }
+}
+
+/// The arithmetic of [[rvm.verify]] without its hashing, for an outer verifier that receives every challenge and prover value
+/// as a public field element and proves the transcript and the Merkle paths itself (L1 verifier).
+namespace rvm.native
+
+/// The statement message: description digest, program digest and the public words, absorbed first from capacity
+/// `[TRANSCRIPT_TAG, 0, 0, 0]`. Rejects an unsupported key.
+pub fn statement<M: rvm.Air>(key: rvm.Key<M>, public: [field.Fp; 9]) -> [field.Ef; 17] fails { rvm.RvmError } {
+    let (out, d, p) = ([field.Ef.ZERO; 17], rvm.lift(key.description()?), rvm.lift(key.program))
+    for i in 0..4u64 {
+        out[i] = d[i]
+        out[4 + i] = p[i]
+    }
+    for i in 0..9u64 { out[8 + i] = field.Ef.from_base(public[i]) }
+    out
+}
+
+/// The public terms of the bus: the lookup terms of all rows sum to their negative. Rejects degenerate bus challenges.
+pub fn public_sum<M: rvm.Air>(key: rvm.Key<M>, public: [field.Fp; 9], bus: [field.Ef; 2]) -> field.Ef fails { rvm.RvmError } {
+    rvm.relation(key, public, bus, field.Ef.ZERO)?.public
+}
+
+/// Weight of the claim of the lookup argument in the zerocheck.
+pub fn leaf_weight(alpha: field.Ef) -> field.Ef { alpha.pow(rvm.CHIP_CONSTRAINTS) }
+
+/// The last claim of the zerocheck: the constraint polynomial at its point `point` and the openings, with the lookup terms
+/// batched at the coordinates `term` and the weight `lambda`. Rejects a two-tree key, degenerate bus challenges and a point
+/// of the wrong length.
+pub fn air<M: rvm.Air>(
+    key: rvm.Key<M>, public: [field.Fp; 9], bus: [field.Ef; 2], alpha: field.Ef, term: [field.Ef; 5], lambda: field.Ef,
+    point: [field.Ef], main: [field.Ef; 84],
+) -> field.Ef fails { rvm.RvmError } {
+    if !key.policy.one_tree() || point.len() != key.layout.row_log() { fail .Statement }
+    let r = rvm.relation(key, public, bus, alpha)?
+    key.layout.constraints(rvm.Row.single(main), key.layout.selectors_at_point(point), r, .Some(rvm.batch_at(term, lambda)))
+}
+
+/// The batched value that opens `main`.
+pub fn value(main: [field.Ef; 84], eta: field.Ef) -> field.Ef { rvm.horner(main, eta) }

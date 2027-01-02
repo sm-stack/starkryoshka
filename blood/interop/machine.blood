@@ -1,0 +1,253 @@
+/// Programs and relations of the recursive machine, from its public interface alone: a program with every kind of row, the
+/// chain of machines above it, and a relation of four late tables. `rust/src/machine.rs` has the same ones. Vectors, proofs
+/// and benchmarks share them.
+namespace interop.machine
+
+priv fn base(mut rng: interop.vectors.Rng) -> field.Fp { field.Fp.from_u64(rng.next()) }
+
+priv fn ext(mut rng: interop.vectors.Rng) -> field.Ef {
+    let a = base(mut rng)
+    let b = base(mut rng)
+    field.Ef.new(a, b, base(mut rng))
+}
+
+/// Any bytes. A word at or above the modulus is an alias.
+pub fn public_of(mut rng: interop.vectors.Rng) -> statement.PublicInputs {
+    let program_vkey = rng.digest().bytes
+    statement.PublicInputs { zkvm_id: .LeanVm, program_vkey, public_values_hash: rng.digest().bytes }
+}
+
+priv const LEVELS: u64 = 9
+
+/// A leaf below made-up siblings, and the root. The reader of a base leaf already hashed its path.
+priv fn opening(
+    mut rng: interop.vectors.Rng, move leaf: Vec<field.Ef>, index: u64,
+) -> (rvm.Opening, transcript.poseidon2.Digest) {
+    let known = leaf.len() == 6
+    let digest = if known { rvm.base_digest(leaf) } else { rvm.leaf_digest(leaf) }
+    let (nodes, path): (Vec<transcript.poseidon2.Digest>, Vec<[transcript.poseidon2.Digest; 3]>) = ([digest], [])
+    for level in 0..LEVELS {
+        let (siblings, children) = ([transcript.poseidon2.Digest.ZERO; 3], [digest; 4])
+        for i in 0..3u64 { for j in 0..4u64 { siblings[i].lanes[j] = base(mut rng) } }
+        let (at, other) = ((index >> (2 * level)) & 3, 0u64)
+        for i in 0..4u64 {
+            if i != at {
+                children[i] = siblings[other]
+                other += 1
+            }
+        }
+        digest = merkle.quaternary.node(children)
+        nodes.push(digest)
+        path.push(siblings)
+    }
+    if !known { nodes = [] }
+    let blocks = leaf.len() / 4
+    (rvm.Opening { leaf: move leaf, blocks, path: move path, nodes: move nodes }, digest)
+}
+
+/// A statement and a program with every kind of row.
+pub fn program(mut rng: interop.vectors.Rng) -> (statement.PublicInputs, rvm.Circuit) {
+    let public = public_of(mut rng)
+    let c = rvm.Circuit.new(rvm.public_words(public))
+    let message: [field.Ef; 5] = [field.Ef.ZERO; 5]
+    for i in 0..5u64 { message[i] = ext(mut rng) }
+    let head = c.absorb(message)
+    let draws: [rvm.Var; 6] = [rvm.Var.ZERO; 6]
+    for i in 0..6u64 { draws[i] = c.draw() }
+    let x = c.fma(draws[0], draws[1], head)
+    let y = c.dot([(x, draws[2]), (draws[3], x), (head.at(1), head.at(4)), (x, x)], draws[4])
+    let z = c.seventh(y, base(mut rng))
+    c.reciprocal(z)
+    c.equal(rvm.Var.public(3), rvm.Var.public(3))
+    let scales: [field.Fp; 3] = [field.Fp.ZERO; 3]
+    for i in 0..3u64 { scales[i] = base(mut rng) }
+    let mixed = c.linear([(scales[0], x), (scales[1], y), (scales[2], z)], head)
+    let sum = c.sum([mixed, x, y])
+
+    // Range checks: a canonical word, sixteen bits, and zeros in front.
+    let word = c.witness(field.Ef.from_base(base(mut rng)))
+    c.base_element(word)
+    c.base_power(word)
+    let limb = c.witness(field.Ef.from_u64(rng.next() & 0xffff))
+    c.short(limb)
+    let even = c.witness(field.Ef.from_u64((rng.next() & 0xffff_ffff) << 18))
+    c.work(even, 9)
+    c.index(draws[5], 7)
+    let place = c.reserve(1)
+    c.assign(place, limb)
+
+    let index = c.index(draws[5], LEVELS)
+    let position = c.get(index).c[0].to_u64()
+    let coins = c.gather(draws[..4])
+    let generator = c.base((try field.Fp.two_adic_root_of_unity(2 * LEVELS.to_u32() + 4)).ok() ?? field.Fp.ZERO)
+    let (openings, roots): (Vec<rvm.Opening>, [rvm.Var; 3]) = ([], [rvm.Var.ZERO; 3])
+    for i in 0..3u64 {
+        let leaf: Vec<field.Ef> = []
+        for _ in 0..(if i < 2 { 6u64 } else { 16 }) { leaf.push(ext(mut rng)) }
+        if i < 2 { leaf[5] = field.Ef.from_base(leaf[5].c[0]) }
+        let (o, root) = opening(mut rng, move leaf, position)
+        openings.push(move o)
+        roots[i] = c.absorb(rvm.digest_cells(root))
+    }
+    let round = rvm.Round { coins, generator, batch: draws[1], roots: [.Some(roots[0]), .Some(roots[1])] }
+    let v = c.query(round, index, openings[..2])
+    let w = c.query(rvm.Round { roots: [.Some(roots[2]), .None], ..round }, index, openings[2..])
+    let digest = c.compress([head, head.at(1), head.at(2), v, v, v, v, sum])
+    let coins = [rvm.Var.ZERO; 16]
+    coins[0] = x
+    coins[1] = y
+    coins[2] = z
+    coins[3] = w
+    coins[4] = digest
+    let coins = c.gather(coins)
+    c.equality(coins, 5, draws[0], y)
+    c.equality(coins, 13, draws[0], y)
+    c.constant(ext(mut rng))
+    (public, move c)
+}
+
+/// A proof of a generic machine with its statement.
+pub struct Wrapped { pub key: rvm.Key<rvm.Layout>, pub public: statement.PublicInputs, pub bytes: Vec<u8> }
+
+/// A machine, a statement and its trace.
+pub struct Sample { pub key: rvm.Key<rvm.Layout>, pub public: statement.PublicInputs, pub trace: rvm.Trace<rvm.Layout> }
+
+/// The program on a machine of at least `2^row_log` rows. The policy follows from the number of rows.
+pub fn sample(
+    mut rng: interop.vectors.Rng, row_log: u64, policy: (u64) -> rvm.Policy,
+) -> Sample needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (public, circuit) = program(mut rng)
+    let .Some(f) = circuit.finish(row_log) else { fail .Statement }
+    let key = rvm.Key { policy: policy(f.layout.row_log), layout: f.layout, program: f.program_digest() }
+    Sample { key, public, trace: f.trace() }
+}
+
+/// The machine that verifies `inner`, its statement and its trace.
+pub fn wrap(policy: rvm.Policy, inner: Wrapped) -> Sample needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let reader = rvm.recursion.ProofReader.new(inner.bytes)
+    let (public, circuit) = rvm.recursion.shrink(inner.key, inner.public, mut reader)?
+    let f = rvm.recursion.complete(policy, circuit)?
+    Sample { key: rvm.Key { policy, layout: f.layout, program: f.program_digest() }, public, trace: f.trace() }
+}
+
+/// Block sizes in the order of [[rvm.Layout.sizes]].
+pub fn layout(s: [u64; 13]) -> rvm.Layout {
+    rvm.Layout {
+        row_log: s[0], hash: s[1], transcript: s[2], chain: s[3], base_folds: s[4], ext_folds: s[5], digits: s[6], equality: s[7],
+        dots: s[8], sboxes: s[9], gates: s[10], constants: s[11], memory: s[12],
+    }
+}
+
+/// A relation of four tables with its shape and its schedule.
+@derive(Copy)
+pub struct Late { pub shape: u8, pub schedule: whir.WhirParams }
+
+pub const SMALL: whir.WhirParams = whir.WhirParams {
+    log_degree: 14, log_inv_rate: 8, folding_factors: whir.Rounds.of([4, 4]), domain_shrink: whir.Rounds.of([2, 1]),
+    num_queries: whir.Rounds.of([4, 3]), grinding_bits_queries: whir.Rounds.of([16, 16]), num_ood_samples: whir.Rounds.of([1]),
+    ..whir.DUAL_N26
+}
+priv const ROWS: u64 = 256
+
+/// A table with the lanes of `values` in its first three columns.
+priv fn pack(values: [field.Ef]) -> Vec<field.Fp> {
+    let table = Vec.filled(rvm.COLS * ROWS, field.Fp.ZERO)
+    for i in 0..ROWS { for j in 0..3u64 { table[j * ROWS + i] = values[i].c[j] } }
+    table
+}
+
+pub fn counters() -> Vec<field.Fp> {
+    let v: Vec<field.Ef> = []
+    for i in 0..ROWS { v.push(field.Ef.from_u64(i)) }
+    pack(v)
+}
+
+/// Main and fixed hold the same counter. Each late table holds the tuple of the one before.
+priv fn constraint<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: [V], r: rvm.late.Relation<V>,
+) -> V {
+    let n = rvm.late.OPENINGS
+    let (fixed, main, one, two) = (row[..n], row[n..2 * n], row[2 * n..3 * n], row[3 * n..])
+    let (z, w, early) = (r.point.z, r.point.w, r.point.early)
+    let z2 = a.mul(z, z)
+    let z3 = a.mul(z2, z)
+    let z4 = a.mul(z2, z2)
+    let z64 = z4
+    for _ in 0..4u64 { z64 = a.mul(z64, z64) }
+    let unit = a.one()
+    let modulus = a.sum([z64, z4, z3, z, unit])
+    let expected = a.mul(early.rho, modulus)
+    let u = a.constant(rvm.U)
+    let square = a.constant(rvm.U2)
+    let first = a.dot([(one[1], u), (one[2], square)], one[0])
+    let second = a.dot([(two[1], u), (two[2], square)], two[0])
+    let offset = a.sum([early.bus.gamma, w, r.point.quotient])
+    let lhs = a.fma(main[0], early.bus.powers[192], offset)
+    let rhs = a.fma(first, r.bus.powers[192], r.bus.gamma)
+    let c0 = a.sub(main[0], fixed[0])
+    let c1 = a.sub(main[rvm.COLS], fixed[rvm.COLS])
+    let c2 = a.sub(r.point.quotient, expected)
+    let c3 = a.sub(first, lhs)
+    let c4 = a.sub(second, rhs)
+    let sum = a.zero()
+    for x in [c4, c3, c2, c1, c0] { sum = a.fma(sum, r.alpha, x) }
+    sum
+}
+
+impl rvm.late.Air for Late {
+    fn zkvm_id(m: Late) -> statement.ZkVmId { .LeanVm }
+    fn schedule(m: Late) -> whir.WhirParams { m.schedule }
+    fn shape(m: Late) -> Vec<u8> { [m.shape] }
+    fn evaluate(m: Late, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+        let a = rvm.Native {}
+        constraint(mut a, row, r)
+    }
+    fn evaluate_cell(m: Late, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>) -> rvm.Var {
+        constraint(mut c, row, r)
+    }
+}
+
+/// The honest witness of [[Late]].
+pub layer Honest: rvm.late.Prover {
+    fn cell_count() -> Option<u64> { .None }
+    fn base(registered: Option<rvm.late.Wiring>) -> rvm.late.BaseTables fails { rvm.RvmError } {
+        rvm.late.BaseTables { fixed: counters(), main: counters(), rows: ROWS, wiring: .None }
+    }
+    fn prepare() -> rvm.late.Prepared fails { rvm.RvmError } {
+        rvm.late.Prepared {
+            base: rvm.late.BaseTables { fixed: counters(), main: counters(), rows: ROWS, wiring: .None }, first: .None,
+        }
+    }
+    fn quotient(early: rvm.late.Early<field.Ef>) -> Vec<field.Ef> fails { rvm.RvmError } {
+        let q = Vec.filled(rvm.late.QUOTIENT, field.Ef.ZERO)
+        q[0] = early.rho
+        q
+    }
+    fn first(base: rvm.late.Columns, point: rvm.late.Point<field.Ef>) -> Vec<field.Fp> fails { rvm.RvmError } {
+        let (v, bus): (Vec<field.Ef>, rvm.late.Lookup<field.Ef>) = ([], point.early.bus)
+        let offset = bus.gamma.add(point.w).add(point.quotient)
+        for i in 0..ROWS { v.push(bus.powers[192].scale(field.Fp.from_u64(i)).add(offset)) }
+        pack(v)
+    }
+    fn second(
+        base: rvm.late.Columns, point: rvm.late.Point<field.Ef>, first: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+    ) -> Vec<field.Fp> fails { rvm.RvmError } {
+        let v: Vec<field.Ef> = []
+        for i in 0..ROWS { v.push(field.Ef.new(first[i], first[ROWS + i], first[2 * ROWS + i]).mul(bus.powers[192]).add(bus.gamma)) }
+        pack(v)
+    }
+    fn release(move base: rvm.late.BaseTables) {}
+}
+
+/// A key with this fixed commitment, and a statement behind it.
+pub fn late_key(
+    air: Late, mut rng: interop.vectors.Rng, fixed: Option<rvm.late.Commitment>,
+) -> (rvm.late.Key, statement.PublicInputs) needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    let public = public_of(mut rng)
+    let bytecode = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { bytecode.lanes[i] = base(mut rng) }
+    let commitment = if fixed is .Some(f) { f } else { rvm.late.fixed_commitment(air, counters())? }
+    let key = rvm.late.Key { bytecode, iv: public.program_vkey, fixed: commitment }
+    public.program_vkey = key.vk(air)?
+    (key, public)
+}

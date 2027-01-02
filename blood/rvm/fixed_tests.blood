@@ -1,0 +1,198 @@
+namespace rvm.fixed
+
+test "the blocks fill the machine" {
+    assert USED <= ROWS && STEP + 1 == USED
+    assert USED - FIRST + 64 == 3 * HASH
+    assert 16 * (USED - FIRST) < 32768
+    assert THIRD.mul(field.Fp.from_u64(3)) == field.Fp.ONE
+}
+
+fn sample_weights(x: field.Ef) -> rvm.Batch<field.Ef> {
+    rvm.batch_at([x.pow(2), x.pow(3), x.pow(4), x.pow(5), x.pow(6)], x.pow(11))
+}
+
+test "degree eight on affine rows" {
+    // Include selectors in the interpolation, exactly as in the zerocheck.
+    let (x, values) = (field.Ef.new(field.Fp.from_u64(13), field.Fp.ONE, field.Fp.TWO), [field.Ef.ZERO; 10])
+    let two = field.Fp.TWO
+    let coins = Coins.new([two, two, two, two, two, two, two, two, two], [x.pow(7), x.pow(17)], x, sample_weights(x))
+    for k in 0..10u64 {
+        let line = [field.Ef.ZERO; 121]
+        for j in 0..WIDTH { line[j] = x.pow(j + 1).add(field.Ef.from_u64(k).mul(x.pow(2 * j + 3))) }
+        values[k] = evaluate(rvm.Row.single(line[..rvm.MAIN_OPENINGS]), flags_of(line), coins)
+    }
+    // The differences of order eight are constant and not zero.
+    for order in 1..10u64 {
+        for j in 0..10 - order { values[j] = values[j + 1].sub(values[j]) }
+        if order == 8 { assert values[0] != field.Ef.ZERO }
+    }
+    assert values[0] == field.Ef.ZERO
+}
+
+test "interpolated flags" {
+    let (r, want, one) = ([field.Ef.ZERO; 13], [field.Ef.ZERO; 37], field.Ef.ONE)
+    for i in 0..LOG { r[i] = field.Ef.new(field.Fp.from_u64(37 + i), field.Fp.ONE, field.Fp.TWO) }
+    for i in 0..ROWS {
+        let (w, s) = (one, at_row(i))
+        for j in 0..LOG { w = w.mul(if (i >> j) & 1 == 0 { one.sub(r[j]) } else { r[j] }) }
+        for k in 0..COUNT { if s[k] != field.Ef.ZERO { want[k] = want[k].add(w.mul(s[k])) } }
+    }
+    assert selectors(r) == want
+}
+
+/// The sizes of all parts of a circuit.
+fn shape_of(c: rvm.Circuit) -> [u64; 10] {
+    [
+        c.blocks.len(), c.chain.len(), c.folds[0].len(), c.folds[1].len(), c.digit_rows.len(), c.equalities.len(), c.dots.len(),
+        c.sboxes.len(), c.gates.len(), c.constant_count(),
+    ]
+}
+
+/// The cycle successors of a table.
+fn wiring_of(table: [field.Fp]) -> Vec<field.Fp> {
+    let out = Vec.with_capacity<field.Fp>(16 * (USED - FIRST))
+    for row in FIRST..USED { for col in 48..64u64 { out.push(table[rvm.slot(row, col, LOG)]) } }
+    out
+}
+
+@timeout(ms: 300_000)
+test "fixed image and geometry across guests" {
+    // Blank readers compile the verifier without requiring a proof for each synthetic key. Exercise the real lowering and
+    // image hash.
+    let (shape, wiring, state): ([u64; 10], Vec<field.Fp>, [field.Fp; 16]) = ([0; 10], [], [field.Fp.ZERO; 16])
+    for round in 0..17u64 {
+        // Start with the zero program, then reproducible pseudorandom digests.
+        let program = transcript.poseidon2.Digest { lanes: [state[0], state[1], state[2], state[3]] }
+        let key = rvm.Key { program, policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20 }
+        for (id, number) in [(statement.ZkVmId.Zisk, 0u8), (statement.ZkVmId.Sp1, 1), (statement.ZkVmId.LeanVm, 3)] {
+            assert id.to_u8() == number
+            let public = statement.PublicInputs { zkvm_id: id, program_vkey: [7; 32], public_values_hash: [11; 32] }
+            let blank = rvm.recursion.ProofReader.blank()
+            let (outer, c) = rvm.recursion.shrink(key, public, mut blank)?
+            assert outer.zkvm_id == id
+            assert outer.program_vkey == rvm.registry.step(program, public.program_vkey)
+            let sizes = shape_of(c)
+            let (table, digest) = lower(c)?
+            assert digest == IMAGE
+            assert table.len() == 1 << 19
+            // Compare the actual cycle successors independently of the digest. The public row still carries the guest's own
+            // words.
+            if round == 0 && number == 0 {
+                shape = sizes
+                wiring = wiring_of(table)
+            } else {
+                assert sizes == shape
+                assert wiring_of(table) == wiring
+            }
+            let words = rvm.public_words(outer)
+            for i in 0..rvm.PUBLIC_WORDS { assert table[rvm.slot(PUBLIC, 12 + 3 * i, LOG)] == words[i] }
+        }
+        transcript.poseidon2.Poseidon2.permute(mut state)
+    }
+}
+
+/// The table of the checked-in n20 proof.
+fn production() -> (statement.PublicInputs, Vec<field.Fp>) needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let program = rvm.digest_file(rvm.fixture("shrink_n20.program")?)?
+    let public = rvm.statement_file(rvm.fixture("shrink_n20.statement")?)?
+    materialize(program, public, rvm.fixture("shrink_n20.bin")?)?
+}
+
+fn seed() -> transcript.poseidon2.Digest {
+    transcript.poseidon2.Digest { lanes: [field.Fp.ONE, field.Fp.TWO, field.Fp.ZERO, field.Fp.ONE] }
+}
+
+@timeout(ms: 300_000)
+test "altered wires do not balance" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Phases.Off, rvm.Accelerator.Cpu } {
+        let (public, table) = production()?
+        // A successor, an input of I-5, a query index, and lane 15 of the first base leaf each break a different link.
+        for (row, col) in [(FIRST, 48u64), (STEP, 0), (QUERY, 15), (FOLDS, 15)] {
+            let at = rvm.slot(row, col, LOG)
+            let old = table[at]
+            table[at] = old.add(field.Fp.ONE)
+            assert (try prefix(public, table, seed())) is .Err(.Relation)
+            table[at] = old
+        }
+        // Here every link holds, but a product inside the fold is wrong. Only the terminal equation sees it.
+        let at = rvm.slot(FOLDS, 50, LOG)
+        table[at] = table[at].add(field.Fp.ONE)
+        assert (try prefix(public, table, seed())) is .Err(.Relation)
+        // A table of another height.
+        assert (try prefix(public, table.view_of()[..rvm.COLS * ROWS / 2], seed())) is .Err(.Statement)
+    }
+}
+
+test "only the n20 shrink machine has the fixed wiring" {
+    let public = rvm.sample_statement()
+    let key = rvm.Key { program: seed(), policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20 }
+    assert (try materialize_proved(rvm.Key { policy: rvm.Policy.AGG_SHRINK_N20, ..key }, public, [])) is .Err(.Statement)
+    let other = rvm.Key { layout: rvm.Layout { memory: key.layout.memory - 1, ..key.layout }, ..key }
+    assert (try materialize_proved(other, public, [])) is .Err(.Statement)
+}
+
+/// A packet and its multiplicity.
+@derive(Copy, Eq, Ord)
+struct Packet { key: [u64; 3], row: u64, term: u64 }
+
+@timeout(ms: 300_000)
+test "production rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Phases.Off, rvm.Accelerator.Cpu } {
+        let (outer, t) = production()?
+        let a = field.Ef.new(field.Fp.from_u64(27), field.Fp.ONE, field.Fp.TWO)
+        let bus = [a.square(), a.pow(13)]
+        let none = rvm.Batch { num: [field.Ef.ZERO; 24], den: [field.Ef.ZERO; 24], rest: field.Ef.ZERO }
+        let (coins, rows) = (Coins.new(rvm.public_words(outer), bus, a, none), extended_rows(t))
+        let (sums, packets): ([field.Ef; 2], Vec<Packet>) = ([field.Ef.ZERO; 2], [])
+        for i in 0..ROWS {
+            let line = rows[WIDTH * i..WIDTH * (i + 1)]
+            let (row, s) = (rvm.Row.single(line[..rvm.MAIN_OPENINGS]), flags_of(line))
+            assert evaluate(row, s, coins) == field.Ef.ZERO
+            let terms = links(row, s, bus)
+            for j in 0..24u64 {
+                if terms.num[j] == field.Ef.ZERO { continue }
+                let (kind, d) = (if j >= 16 { 1u64 } else { 0 }, terms.den[j])
+                if kind == 1 { packets.push(Packet { key: [d.c[0].to_u64(), d.c[1].to_u64(), d.c[2].to_u64()], row: i, term: j }) }
+                let .Some(inv) = d.inv() else { fail rvm.RvmError.Relation }
+                sums[kind] = sums[kind].add(terms.num[j].mul(inv))
+            }
+        }
+        // Every packet has its partner.
+        packets.sort()
+        let (i, count) = (0u64, 0u64)
+        while i < packets.len() {
+            let (from, sum) = (i, field.Ef.ZERO)
+            while i < packets.len() && packets[i].key == packets[from].key {
+                let (line, j) = (rows[WIDTH * packets[i].row..WIDTH * (packets[i].row + 1)], packets[i].term)
+                sum = sum.add(links(rvm.Row.single(line[..rvm.MAIN_OPENINGS]), flags_of(line), bus).num[j])
+                i += 1
+            }
+            assert sum == field.Ef.ZERO
+            count += 1
+        }
+        assert count > 3000
+        assert sums == [field.Ef.ZERO; 2]
+        let p = prefix(outer, t, seed())?
+        assert p.public.len() == MACHINE
+        assert p.bytes.len() == (90 * 4 + 13 * 8) * 24
+        let inner = field.Ef.ZERO
+        for i in 0..t.len() { inner = inner.add(p.weights[i].scale(t[i])) }
+        assert p.value == inner
+        assert terminal(rvm.public_words(outer), p.public) != field.Ef.ZERO
+    }
+}
+
+@timeout(ms: 300_000)
+test "a device gives the same prefix" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Phases.Off } {
+        let (outer, t) = production()?
+        let expected = provide { rvm.Accelerator.Cpu } { prefix(outer, t, seed())? }
+        let m = std.sync.Mutex.new(rvm.Device.new())
+        let made = provide { rvm.Accelerator.Test(m) } { try prefix(outer, t, seed()) }
+        let d = std.sync.Mutex.into_inner(move m)
+        let p = made?
+        assert p.bytes == expected.bytes && p.state == expected.state && p.public == expected.public
+        assert p.weights == expected.weights && p.value == expected.value
+        assert d.sessions.len() == 1 && d.live == 0 && d.rounds == LOG - 8 && d.tails == 1
+    }
+}
