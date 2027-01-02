@@ -75,10 +75,36 @@ priv fn words(n: u64) -> Vec<u64> {
     out
 }
 
+priv fn triples(n: u64) -> Vec<[u64; 3]> {
+    let w = words(3 * n)
+    let out = Vec.with_capacity<[u64; 3]>(n)
+    for i in 0..n { out.push([w[3 * i], w[3 * i + 1], w[3 * i + 2]]) }
+    out
+}
+
 priv fn isa_benches() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let twist = (0x1234_5678_9abc_def1u64).black_box()
     time("butterfly_pmull_64k", 9, 1 << 15, { => (words(1 << 15), words(1 << 15)) }, { mut s =>
         let _ = prover_isa.butterfly_pmull(mut s.0, mut s.1, twist).black_box()
+    })?
+    // Throughput, as in the opening prover: a fold by one coin, and two inner products. Every limb of a
+    // result must be used, or the compiler drops the work for the others.
+    time("cubic_fold_32k", 9, 1 << 14, { => triples(1 << 15) }, { mut v =>
+        let out: Vec<[u64; 3]> = Vec.filled(v.len() / 2, [0u64; 3])
+        prover_isa.fold_pairs(v, prover_isa.Factor.new([twist, 7, 11]), mut out)
+        v = out
+    })?
+    time("cubic_inner_32k", 9, 1 << 15, { => (triples(1 << 15), triples(1 << 15)) }, { mut s =>
+        let sum = prover_isa.WidePair.zero()
+        for i in 0..s.0.len() / 2 {
+            sum = sum.xor(prover_isa.WidePair.product(prover_isa.Pair.load(s.0, 2 * i), prover_isa.Pair.load(s.1, 2 * i)))
+        }
+        let r = sum.total().reduce()
+        let _ = (r[0] ^ r[1] ^ r[2]).black_box()
+    })?
+    time("cubic_scaled_inner_32k", 9, 1 << 15, { => (prover_isa.WeightPair.prepare(triples(1 << 15)), words(1 << 15)) }, { mut s =>
+        let r = prover_isa.weighted_sum(s.1, s.0).reduce()
+        let _ = (r[0] ^ r[1] ^ r[2]).black_box()
     })?
     time("cubic_wide_chain", 5, 5_000_000, { => [twist, 3u64, 5u64] }, { mut a =>
         for _ in 0..5_000_000u64 { a = prover_isa.Wide.product(a, [7, twist, 11]).reduce() }
@@ -156,8 +182,97 @@ priv fn pool_benches() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks
     })?
 }
 
+/// Whether the second program argument selects `name`.
+priv fn selected(name: str) -> bool needs { std.sys.Env } { if std.sys.Env.arg(1) is .Some(part) { name.contains(part) } else { true } }
+
+/// The leanVM verifier and its fields.
+priv fn leanvm_benches() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, leanvm_verifier.VerifierError } {
+    let word = (0x1234_5678_9abc_def1u64).black_box()
+    provide { leanvm_verifier.Trace.Off } {
+        let k = leanvm_verifier.K.new(word)
+        time("gf64_mul_chain", 5, 20_000_000, { => k }, { mut a =>
+            for _ in 0..20_000_000u64 { a = a.mul(k) }
+            let _ = a.limb().black_box()
+        })?
+        let e = leanvm_verifier.E.new(word, 3, 5)
+        time("gf192_mul_chain", 5, 5_000_000, { => e }, { mut a =>
+            for _ in 0..5_000_000u64 { a = a.mul(e) }
+            let _ = (a.limbs()[0]).black_box()
+        })?
+        time("gf192_square_chain", 5, 5_000_000, { => e }, { mut a =>
+            for _ in 0..5_000_000u64 { a = a.square() }
+            let _ = (a.limbs()[0]).black_box()
+        })?
+        time("gf192_inv_chain", 5, 50_000, { => e }, { mut a =>
+            for _ in 0..50_000u64 { a = a.inv().add(e) }
+            let _ = (a.limbs()[0]).black_box()
+        })?
+        let point: Vec<leanvm_verifier.E> = []
+        for i in 0..16u64 { point.push(leanvm_verifier.E.new(i.black_box(), i * i, 7)) }
+        time("gf192_eq_kernel_2e16", 9, 1 << 16, { => 0u64 }, { mut x =>
+            let table = leanvm_verifier.eq_kernel(point)
+            x = (table[table.len() - 1].limbs()[0]).black_box()
+        })?
+        if selected("leanvm_verify_aggregate_us") {
+            let guest = leanvm_verifier.guest()?
+            let (claims, proof) = (leanvm_verifier.claims_of("leanvm.claims")?, leanvm_verifier.fixture("leanvm.proof")?)
+            // Ten verifications, in microseconds each.
+            time("leanvm_verify_aggregate_us", 9, 10_000, { => 0u64 }, { mut x =>
+                for _ in 0..10u64 {
+                    leanvm_verifier.verify_aggregate(guest, claims, proof)?
+                    x += 1
+                }
+            })?
+        }
+    }
+}
+
+/// The additive NTT and the base oracle of the binary opening. Times are per word of codeword. Then the
+/// opening of the guest's 2^23 words and the witness of the whole verification, in milliseconds.
+priv fn opening_benches() needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { std.sys.IoError, leanvm_verifier.VerifierError } {
+    // One message of 64 lanes, encoded in place: the unit of work of a streamed coset.
+    for mu in 14..=18u64 {
+        time("encode_rows_$mu", 5, 64u64 << mu, { => words(64u64 << mu) }, { mut v => leanvm_verifier.encode_rows(mut v, 64, mu, 0) })?
+    }
+    time("encode_rows_16_coset5", 5, 64 << 16, { => words(64 << 16) }, { mut v => leanvm_verifier.encode_rows(mut v, 64, 16, 5) })?
+    // A whole oracle with its tree, at the two rates of leanPCS.
+    for (mu, rate) in [(12u64, 4u64), (14, 4), (14, 2), (16, 2)] {
+        let len = 64u64 << (mu + rate)
+        time("encode_base_${mu}_rate${1u64 << rate}", 3, len, { =>
+            let v = words(64u64 << mu)
+            v.append_copy(Vec.filled(len - v.len(), 0))
+            v
+        }, { mut v =>
+            let tree = leanvm_verifier.Merkle.encode_base<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut v, mu)
+            let _ = tree.root().lanes[0].to_u64().black_box()
+        })?
+    }
+    if !selected("leanvm_guest") { return }
+    provide { leanvm_verifier.Trace.Off } {
+        let .Some(code) = leanvm_verifier.guest_words(leanvm_verifier.fixture("guest.zz")?) else { fail leanvm_verifier.VerifierError.BytecodeShape }
+        let (iv, claims, proof) = (leanvm_verifier.guest_iv()?, leanvm_verifier.claims_of("leanvm.claims")?, leanvm_verifier.fixture("leanvm.proof")?)
+        let .Some(split) = leanvm_verifier.AggregateProof.from_bytes(proof, 23) else { fail leanvm_verifier.VerifierError.ProofExhausted }
+        let remaining = split.reduce(iv, claims)?
+        time("leanvm_guest_tree_ms", 2, 1_000_000, { => code.clone() }, { mut w =>
+            let _ = leanvm_verifier.Guest.new(w.clone(), iv)?.root().lanes[0].to_u64().black_box()
+        })?
+        let guest = leanvm_verifier.Guest.new(move code, iv)?
+        time("leanvm_guest_open_ms", 5, 1_000_000, { => 0u64 }, { mut x => x = guest.prove(remaining)?.len().black_box() })?
+        let opening = guest.prove(remaining)?
+        time("leanvm_guest_witness_ms", 5, 1_000_000, { => 0u64 }, { mut x =>
+            x = leanvm_verifier.generate(proof, claims, iv, guest.root(), opening, false)?.cells.len().black_box()
+        })?
+    }
+}
+
 /// Run everything that the second program argument selects.
-pub fn run() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, transcript.Grinder } fails { std.sys.IoError, field.FieldError, transcript.TranscriptError, merkle.MerkleError } {
+pub fn run() needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { std.sys.IoError, field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError } {
+    leanvm_benches()?
+    opening_benches()?
     field_benches()?
     isa_benches()?
     hash_benches()?

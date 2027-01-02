@@ -1,0 +1,85 @@
+/// Ring switching: the 64 slice claims a reduction leaves become one claim on the committed column.
+namespace leanvm_verifier
+
+/// Phi's challenges come in two rows of this many: `f_p` then `g_b`.
+const RING_MAP_WIDTH: u64 = 8
+
+/// `value^(2^(8 p))`.
+priv fn frobenius_8(value: E, p: u64) -> E needs { Trace } {
+    let v = value
+    for _ in 0..RING_MAP_WIDTH * p { v = v.square() }
+    v
+}
+
+/// The inner stage `Psi(v) = sum_b g_b v^(2^b)`. Then `Phi(v) = sum_p f_p Psi(v)^(2^(8p))`.
+priv fn ring_psi(value: E, g: [E]) -> E needs { Trace } {
+    let (psi, power) = (E.ZERO, value)
+    for g_b in g {
+        psi = psi.add(g_b.mul(power))
+        power = power.square()
+    }
+    psi
+}
+
+/// `T = sum_i x^i Phi(s_i) = sum_p f_p (sum_i z_p^i Psi(s_i))^(2^(8p))`, with `z_p = x^(2^(64 - 8p))` in
+/// K, so each slice takes `Psi` alone.
+priv fn ring_target(s: [E], f: [E], g: [E]) -> E needs { Trace } {
+    let images = Vec.with_capacity<E>(s.len())
+    for v in s { images.push(ring_psi(v, g)) }
+    let (target, z) = (E.ZERO, E.GEN)
+    for down in 1..=RING_MAP_WIDTH {
+        let p = RING_MAP_WIDTH - down
+        z = frobenius_8(z, 1)
+        target = target.add(f[p].mul(frobenius_8(poly_eval(images, z), p)))
+    }
+    target
+}
+
+/// The same map as a Frobenius sum, `Phi(v) = sum_k c_k v^(2^k)` for `k < 64`: `c_(8p+b) = f_p
+/// g_b^(2^(8p))`.
+priv fn ring_coefficients(f: [E], g: [E]) -> Vec<E> needs { Trace } {
+    let out = Vec.with_capacity<E>(K_BITS)
+    let powers_of_g = g.to_vec()
+    for f_p in f {
+        for g_b in powers_of_g { out.push(f_p.mul(g_b)) }
+        for b in 0..powers_of_g.len() { powers_of_g[b] = frobenius_8(powers_of_g[b], 1) }
+    }
+    out
+}
+
+/// The weight `W(u) = Phi(eq(r, u))` of a switched claim, a multilinear extension.
+pub struct RingWeight { priv point: Vec<E>, priv coefficients: Vec<E> }
+
+/// Its value at `at`: `sum_k c_k prod_n (1 + r_n^(2^k) + at_n)`. Fails on another number of variables.
+pub fn RingWeight.at(w: RingWeight, at: [E]) -> E needs { Trace } fails { VerifierError } {
+    require(w.point.len() == at.len(), .LengthMismatch)?
+    let total = E.ZERO
+    let frobenius = w.point.clone()
+    for c in w.coefficients {
+        let product = c
+        for n in 0..frobenius.len() {
+            product = product.mul(E.ONE.add(frobenius[n]).add(at[n]))
+            frobenius[n] = frobenius[n].square()
+        }
+        total = total.add(product)
+    }
+    total
+}
+
+/// The one dense claim `sum_u W(u) q(u) = target`.
+pub struct Switched { pub target: E, pub weight: RingWeight }
+
+/// The 64 claims `s[i] = z(i, point)` become one. Draw Phi once they are fixed, then take the target `T =
+/// sum_i x^i Phi(s_i)` against the MLE-friendly weight `W(u) = Phi(eq(point, u))`.
+priv fn ring_switch(move point: Vec<E>, s: [E], mut t: Transcript<Sponge>) -> Switched needs { Trace } {
+    let coins: [E; 16] = [E.ZERO; 16]
+    for i in 0..16u64 { coins[i] = t.sample() }
+    ring_switch_challenges(move point, s, coins)
+}
+
+/// Ring switch with externally sampled coins for application transcripts.
+pub fn ring_switch_challenges(move point: Vec<E>, s: [E], coins: [E; 16]) -> Switched needs { Trace } {
+    let (f, g) = (coins[..RING_MAP_WIDTH], coins[RING_MAP_WIDTH..])
+    let coefficients = ring_coefficients(f, g)
+    Switched { target: ring_target(s, f, g), weight: RingWeight { point: move point, coefficients: move coefficients } }
+}

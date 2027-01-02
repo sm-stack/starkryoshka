@@ -1,0 +1,157 @@
+/// The statement of an aggregate and its verification: upstream's `claims` and `aggregation` crates, the
+/// parts a verifier runs.
+namespace leanvm_verifier
+
+/// Bytes of a hash value: a key's root or its public parameter.
+const HASH: u64 = 20
+/// Bytes of a key: the public parameter, then the root.
+pub const KEY_BYTES: u64 = 40
+/// Bytes of a message.
+pub const MESSAGE_BYTES: u64 = 40
+/// Bytes of a claim.
+pub const CLAIM_BYTES: u64 = 80
+
+/// What an aggregate proves: a valid signature for every claim of two strictly sorted lists, and, if there is
+/// a root, that it commits to a well-formed matrix of blobs.
+///
+/// A claim is 80 bytes: a key and the message it signed. The order of claims is that of these bytes.
+@derive(Default, Eq)
+pub struct AggregateClaims {
+    /// leanXMSS claims.
+    pub lean_xmss: Vec<[u8; 80]>
+    /// leanSPHINCS claims.
+    pub lean_sphincs: Vec<[u8; 80]>
+    /// Root of the blob matrix.
+    pub da_commitment: Option<[u8; 32]>
+}
+
+/// The list that starts at `at` and where it ends.
+priv fn claim_list(bytes: [u8], at: u64) -> Option<(Vec<[u8; 80]>, u64)> {
+    if bytes.len() - at < 8 { return .None }
+    let count = std.bytes.load_u64_le(bytes, at)
+    let start = at + 8
+    if count > (bytes.len() - start) / CLAIM_BYTES { return .None }
+    let out = Vec.with_capacity<[u8; 80]>(count)
+    for i in 0..count {
+        let claim: [u8; 80] = [0; 80]
+        let from = start + CLAIM_BYTES * i
+        let _ = std.slice.copy_from(mut claim[..], bytes[from..from + CLAIM_BYTES])
+        out.push(claim)
+    }
+    .Some((move out, start + CLAIM_BYTES * count))
+}
+
+/// Decode upstream's encoding, none if the bytes are not exactly one.
+pub fn AggregateClaims.from_bytes(bytes: [u8]) -> Option<AggregateClaims> {
+    let .Some((lean_xmss, at)) = claim_list(bytes, 0) else { return .None }
+    let .Some((lean_sphincs, end)) = claim_list(bytes, at) else { return .None }
+    let tail = bytes[end..]
+    let root: [u8; 32] = [0; 32]
+    let da_commitment: Option<[u8; 32]> = if tail.len() == 1 && tail[0] == 0 {
+        Option.None
+    } else if tail.len() == 33 && tail[0] == 1 {
+        let _ = std.slice.copy_from(mut root[..], tail[1..])
+        Option.Some(root)
+    } else {
+        return .None
+    }
+    .Some(AggregateClaims { lean_xmss: move lean_xmss, lean_sphincs: move lean_sphincs, da_commitment })
+}
+
+priv fn AggregateClaims.is_sorted(c: AggregateClaims) -> bool { strictly_sorted(c.lean_xmss) && strictly_sorted(c.lean_sphincs) }
+
+priv fn strictly_sorted(list: [[u8; 80]]) -> bool {
+    for i in 1..list.len() {
+        if !less(list[i - 1], list[i]) { return false }
+    }
+    true
+}
+
+/// Lexicographic order of bytes.
+priv fn less(a: [u8; 80], b: [u8; 80]) -> bool {
+    for i in 0..CLAIM_BYTES {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// The hash of a list: the root, the public parameter and the message of each claim.
+priv fn list_digest(claims: [[u8; 80]]) -> Digest needs { Trace } {
+    let bytes = Vec.with_capacity<u8>(claims.len() * CLAIM_BYTES)
+    for c in claims {
+        bytes.append_copy(c[HASH..KEY_BYTES].to_vec())
+        bytes.append_copy(c[..HASH].to_vec())
+        bytes.append_copy(c[KEY_BYTES..].to_vec())
+    }
+    keccak_hash(bytes)
+}
+
+/// The public input of the guest: the hash of its own IV, the claims and the bytecode claim it defers.
+pub fn statement_digest(
+    iv: [u8; 32], claims: AggregateClaims, deferred: BytecodeClaim,
+) -> [u8; 32] needs { Trace } {
+    let bytes = iv.to_vec()
+    bytes.append_copy(list_digest(claims.lean_xmss).bytes.to_vec())
+    bytes.append_copy(list_digest(claims.lean_sphincs).bytes.to_vec())
+    bytes.append_copy(da_digest(claims.da_commitment).to_vec())
+    for x in deferred.point { bytes.append_copy(x.released(.Deferred).to_bytes().to_vec()) }
+    bytes.append_copy(deferred.value.released(.Deferred).to_bytes().to_vec())
+    while bytes.len() % 16 != 0 { bytes.push(0) }
+    keccak_hash(bytes).bytes
+}
+
+/// An aggregate proof: the claim on the bytecode that the guest defers and the proof of its execution.
+@derive(Eq, Show)
+pub struct AggregateProof {
+    /// The deferred claim.
+    pub deferred: BytecodeClaim
+    /// The execution proof.
+    pub execution: Vec<u8>
+}
+
+/// Split upstream's encoding, for a guest whose stacked bytecode has `variables` variables. None if it is
+/// shorter than the deferred claim.
+pub fn AggregateProof.from_bytes(bytes: [u8], variables: u64) -> Option<AggregateProof> {
+    // `variables + 1` scalars.
+    if variables >= bytes.len() / 24 { return .None }
+    let deferred = BytecodeClaim { point: Vec.with_capacity(variables), value: scalar_at(bytes, 24 * variables) }
+    for i in 0..variables { deferred.point.push(scalar_at(bytes, 24 * i)) }
+    .Some(AggregateProof { deferred: move deferred, execution: bytes[24 * (variables + 1)..].to_vec() })
+}
+
+priv fn scalar_at(bytes: [u8], at: u64) -> E {
+    E.new(std.bytes.load_u64_le(bytes, at), std.bytes.load_u64_le(bytes, at + 8), std.bytes.load_u64_le(bytes, at + 16))
+}
+
+/// The two claims on the guest's bytecode that remain of an execution.
+@derive(Eq, Show)
+pub struct Remaining {
+    /// The one the execution raises.
+    pub raised: BytecodeClaim
+    /// The one the guest defers.
+    pub deferred: BytecodeClaim
+}
+
+/// Verify the execution and return the two claims that remain. The proof is valid only if both hold. Fails on
+/// unsorted lists and an invalid execution proof.
+pub fn AggregateProof.reduce(
+    p: AggregateProof, iv: [u8; 32], claims: AggregateClaims,
+) -> Remaining needs { Trace } fails { VerifierError } {
+    require(claims.is_sorted(), .UnsortedClaims)?
+    let input = statement_digest(iv, claims, p.deferred)
+    let raised = reduce_execution(iv, p.deferred.point.len(), input, p.execution)?
+    Remaining { raised: move raised, deferred: p.deferred.clone() }
+}
+
+/// Verify an aggregate `proof` of `claims` by the program `guest`. Fails on unsorted lists, an invalid
+/// execution proof and a false deferred claim.
+pub fn verify_aggregate(
+    guest: Bytecode, claims: AggregateClaims, proof: [u8],
+) needs { Trace } fails { VerifierError } {
+    let .Some(p) = AggregateProof.from_bytes(proof, guest.variables()) else { fail .ProofExhausted }
+    require(claims.is_sorted(), .UnsortedClaims)?
+    let input = statement_digest(guest.fiat_shamir_iv(), claims, p.deferred)
+    verify_execution(guest, input, p.execution)?
+    // Last, so that only a valid proof buys this pass over the bytecode, at a point the sender chose.
+    guest.check(p.deferred)?
+}

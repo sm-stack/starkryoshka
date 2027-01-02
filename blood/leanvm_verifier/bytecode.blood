@@ -1,0 +1,176 @@
+/// The program a proof is about, prepared once so that verifying many proofs of it hashes its bytecode
+/// once.
+namespace leanvm_verifier
+
+/// A distinct word of a block and where it occurs.
+@derive(Copy)
+priv struct Member { word: u64, from: u64, count: u64 }
+
+/// The distinct nonzero values of `2^BLOCK_LOG` consecutive words, each with the positions where it occurs.
+/// Zeros are left out.
+priv struct Block { members: Vec<Member>, positions: Vec<u16> }
+
+/// The stacked bytecode multilinear, prepared to be evaluated, and the Fiat-Shamir IV it gives every
+/// transcript.
+///
+/// The multilinear is fixed while the points vary, so its values on the hypercube are grouped once. A
+/// block's index is the high coordinates, a position within it the low ones.
+pub struct Bytecode { priv len: u64, priv iv: [u8; 32], priv blocks: Vec<Block> }
+
+/// How many low coordinates one block of [[Bytecode.evaluate]] spans: their eq table stays in cache. At most
+/// 16, as a position within a block is a `u16`.
+const BLOCK_LOG: u64 = 14
+
+/// The Fiat-Shamir IV every transcript of this program starts from.
+pub fn Bytecode.fiat_shamir_iv(b: Bytecode) -> [u8; 32] { b.iv }
+
+/// From the multilinear's values on the hypercube, LSB-first. Fails on a bytecode that is not the encoding
+/// of a program.
+pub fn Bytecode.new(words: [u64]) -> Bytecode needs { Trace } fails { VerifierError } {
+    let iv = validated_iv(words)?
+    let out = Bytecode { len: words.len(), iv: iv.bytes, blocks: Vec.new() }
+    let from = 0u64
+    while from < words.len() {
+        let to = std.num.min(words.len(), from + (1u64 << BLOCK_LOG))
+        out.blocks.push(grouped(words[from..to]))
+        from = to
+    }
+    out
+}
+
+/// Group a block's positions by value.
+priv fn grouped(words: [u64]) -> Block {
+    // The distinct values in order of appearance, and each position's.
+    let index: Map<u64, u64> = Map.new()
+    let counts: Vec<u64> = Vec.new()
+    let (values, at): (Vec<u64>, Vec<u64>) = (Vec.new(), Vec.filled(words.len(), 0))
+    for i in 0..words.len() {
+        if words[i] == 0 { continue }
+        let id = index.lookup(words[i]) ?? counts.len()
+        if id == counts.len() {
+            index.insert(words[i], id)
+            values.push(words[i])
+            counts.push(0)
+        }
+        counts[id] += 1
+        at[i] = id
+    }
+    // Fewest positions first: the sum over a value's positions then runs one length many times over, so its
+    // loop exit is predicted.
+    let order: Vec<u64> = Vec.new()
+    for id in 0..counts.len() { order.push(counts[id] << 32 | id) }
+    std.slice.sort_u64(mut order)
+    let out = Block { members: Vec.new(), positions: Vec.new() }
+    let next: Vec<u64> = Vec.filled(counts.len(), 0)
+    let from = 0u64
+    for key in order {
+        let id = key & 0xffff_ffff
+        out.members.push(Member { word: values[id], from, count: counts[id] })
+        next[id] = from
+        from += counts[id]
+    }
+    out.positions = Vec.filled(from, 0u16)
+    for i in 0..words.len() {
+        if words[i] == 0 { continue }
+        out.positions[next[at[i]]] = i.to_u16()
+        next[at[i]] += 1
+    }
+    out
+}
+
+/// Variables of the stacked multilinear.
+pub fn Bytecode.variables(b: Bytecode) -> u64 { b.len.trailing_zeros() }
+
+/// Whether a claim on this bytecode holds. Fails on a false claim, and on a point of the wrong size.
+pub fn Bytecode.check(b: Bytecode, claim: BytecodeClaim) needs { Trace } fails { VerifierError } {
+    require(b.evaluate(claim.point)? == claim.value, .BytecodeValue)?
+}
+
+/// The multilinear at an LSB-first `point`, equal to [[multilinear_eval]] of its values.
+///
+/// The low coordinates' eq table weighs the values of a block, and the high coordinates' weighs the blocks.
+/// Within a block, the weights of a value's positions are summed before it multiplies them, once per
+/// distinct value. Fails on a point of the wrong size.
+pub fn Bytecode.evaluate(b: Bytecode, point: [E]) -> E needs { Trace } fails { VerifierError } {
+    require(point.len() < 64 && b.len == 1u64 << point.len(), .MultilinearSize)?
+    let split = std.num.min(point.len(), BLOCK_LOG)
+    let (low, high) = (eq_kernel(point[..split]), eq_kernel(point[split..]))
+    let out = E.ZERO
+    for k in 0..b.blocks.len() { out = out.add(high[k].mul(b.blocks[k].value(low))) }
+    out
+}
+
+priv fn Block.value(b: Block, weights: [E]) -> E needs { Trace } {
+    let out = E.ZERO
+    for m in b.members {
+        let sum = E.ZERO
+        for i in b.positions[m.from..m.from + m.count] { sum = sum.add(weights[i.to_u64()]) }
+        out = out.add(sum.scale(K.new(m.word)))
+    }
+    out
+}
+
+/// Validate the encoding before deriving its IV. The opening only needs this stream, not the index used to
+/// answer repeated multilinear evaluations.
+priv fn validated_iv(words: [u64]) -> Digest needs { Trace } fails { VerifierError } {
+    require(is_program(words), .BytecodeShape)?
+    let hash = transcript.Hasher.fresh<transcript.Keccak256>()
+    hash.update(std.bytes.of_str(TAG))
+    let buffer: Vec<u8> = Vec.with_capacity(8192)
+    for word in words {
+        buffer.push_u64_le(word)
+        if buffer.len() == 8192 {
+            hash.update(buffer)
+            buffer.clear()
+        }
+    }
+    hash.update(buffer)
+    Digest { bytes: transcript.Hasher.finalize(move hash).bytes }
+}
+
+/// Whether `words` is the valid encoding of a leanISA program.
+priv fn is_program(words: [u64]) -> bool {
+    let n = words.len() >> BUS_BITS
+    if n == 0 || n.popcount() != 1 || words.len() != n << BUS_BITS || n > 1u64 << MAX_LOG_BYTECODE { return false }
+    for pc in 0..n {
+        for s in 0..3u64 {
+            if words[s * n + pc] != 0 { return false }
+        }
+        let opcode = words[3 * n + pc]
+        let first = if opcode == 1u64 << OP_DEREF {
+            let (to_pc, to_fp) = (words[7 * n + pc], words[8 * n + pc])
+            if to_pc > 1 || to_fp > 1 || to_pc + to_fp > 1 { return false }
+            9u64
+        } else if opcode == 1u64 << OP_KECCAK {
+            if !keccak_flags_are_valid(words[KECCAK_BYTECODE_FLAG_SLOT * n + pc]) { return false }
+            KECCAK_BYTECODE_FLAG_SLOT + 1
+        } else if opcode == 1u64 << OP_SET {
+            8
+        } else if opcode == 1u64 << OP_XOR || opcode == 1u64 << OP_MUL || opcode == 1u64 << OP_JUMP {
+            7
+        } else {
+            return false
+        }
+        for s in first..1u64 << BUS_BITS {
+            if words[s * n + pc] != 0 { return false }
+        }
+    }
+    true
+}
+
+/// The bytecode slot of a `KECCAK`'s flag word: after the opcode and the ten offsets.
+pub const KECCAK_BYTECODE_FLAG_SLOT: u64 = 14
+
+/// A `KECCAK`'s flag operand, bit `k` its flag `k` (`g = x`): no bit from [[KECCAK_FLAGS]] on, exactly one
+/// write mode (the state, its first two cells or a placed write), the odd output layout only for the state,
+/// and the value slots read on an even row.
+pub fn keccak_flags_are_valid(word: u64) -> bool {
+    let flag = low_flags(word)
+    let modes = (word >> KECCAK_FLAG_PLACE).popcount() + flag[KECCAK_FLAG_STATE] + flag[KECCAK_FLAG_TWO]
+    word >> KECCAK_FLAGS == 0 && modes == 1
+        && (flag[KECCAK_FLAG_OUT_ODD] == 0 || flag[KECCAK_FLAG_STATE] == 1)
+        && (flag[KECCAK_FLAG_VAL] == 0 || flag[KECCAK_FLAG_IN_ODD] == 0)
+}
+
+/// The five flags below the placed writes.
+priv fn low_flags(word: u64) -> [u64; 5] { [word & 1, word >> 1 & 1, word >> 2 & 1, word >> 3 & 1, word >> 4 & 1] }

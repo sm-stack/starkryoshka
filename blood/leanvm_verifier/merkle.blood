@@ -1,0 +1,93 @@
+/// Binary Merkle trees over interleaved encoded rows.
+namespace leanvm_verifier
+
+/// A complete tree, its leaves first and its root last.
+pub struct Merkle<R> { pub levels: Vec<Vec<R>> }
+
+/// Encode a complete base oracle of 64-lane rows and hash it.
+pub fn Merkle.encode_base<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    mut table: [u64], mu: u64,
+) -> Merkle<R> needs { std.tasks.Tasks } {
+    encode_rows(mut table, LANES, mu, 0)
+    Merkle.build<S, R>(table, LANES)
+}
+
+/// Hash the rows of `table`, a power of two of them.
+pub fn Merkle.build<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    table: [u64], width: u64,
+) -> Merkle<R> needs { std.tasks.Tasks } {
+    let rows = table.len() / width
+    let leaves: Vec<R> = Vec.filled(rows, Duplex.leaf<S>([]))
+    if rows <= TILE_ROWS {
+        hash_rows<S, R>(table, width, mut leaves[..])
+    } else {
+        std.tasks.par_for_chunks_mut(mut leaves, TILE_ROWS) { i, mut out =>
+            let from = i * TILE_ROWS * width
+            hash_rows<S, R>(table[from..from + out.len() * width], width, mut out)
+        }
+    }
+    Merkle.parents<S, R>([move leaves])
+}
+
+/// Hash every row.
+priv fn hash_rows<S: Duplex<R>, R: std.Copy + std.Storable>(rows: [u64], width: u64, mut leaves: [R]) {
+    let packed = leaves.len() / 8
+    for k in 0..packed {
+        let out = Duplex.leaves_x8<S>(rows[8 * width * k..8 * width * (k + 1)], width)
+        for i in 0..8u64 { leaves[8 * k + i] = out[i].clone() }
+    }
+    for i in 8 * packed..leaves.len() { leaves[i] = Duplex.leaf<S>(rows[width * i..width * (i + 1)]) }
+}
+
+/// Add the levels above the last one of `levels`, up to the root.
+pub fn Merkle.parents<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    move levels: Vec<Vec<R>>,
+) -> Merkle<R> needs { std.tasks.Tasks } {
+    while levels[levels.len() - 1].len() > 1 {
+        let n = levels[levels.len() - 1].len() / 2
+        let parents: Vec<R> = Vec.filled(n, Duplex.leaf<S>([]))
+        {
+            let children = levels[levels.len() - 1][..]
+            if n < TILE_ROWS {
+                hash_level<S, R>(children, mut parents[..])
+            } else {
+                std.tasks.par_for_chunks_mut(mut parents, TILE_ROWS / 4) { i, mut out =>
+                    let from = i * TILE_ROWS / 2
+                    hash_level<S, R>(children[from..from + 2 * out.len()], mut out)
+                }
+            }
+        }
+        levels.push(move parents)
+    }
+    Merkle { levels: move levels }
+}
+
+priv fn hash_level<S: Duplex<R>, R: std.Copy + std.Storable>(children: [R], mut parents: [R]) {
+    let packed = parents.len() / 8
+    for k in 0..packed {
+        let out = Duplex.pairs_x8<S>(children[16 * k..16 * (k + 1)])
+        for i in 0..8u64 { parents[8 * k + i] = out[i].clone() }
+    }
+    for i in 8 * packed..parents.len() { parents[i] = Duplex.pair<S>(children[2 * i], children[2 * i + 1]) }
+}
+
+pub fn Merkle.root<R: std.Clone>(m: Merkle<R>) -> R { m.levels[m.levels.len() - 1][0].clone() }
+
+/// Append every sibling that the sorted distinct `positions` leave out to a proof written backwards: bottom
+/// level first, ascending.
+pub fn Merkle.siblings<S: Duplex<R>, R: std.Copy>(m: Merkle<R>, move positions: Vec<u64>, mut back: Vec<u8>) {
+    for level in 0..m.levels.len() - 1 {
+        for k in 0..positions.len() {
+            let sibling = positions[k] ^ 1
+            let given = (k > 0 && positions[k - 1] == sibling) || (k + 1 < positions.len() && positions[k + 1] == sibling)
+            if !given { push_reversed(mut back, Duplex.encode<S>(m.levels[level][sibling])) }
+        }
+        for k in 0..positions.len() { positions[k] >>= 1 }
+        positions.dedup()
+    }
+}
+
+priv fn push_reversed(mut back: Vec<u8>, bytes: [u8]) {
+    for i in 1..=bytes.len() { back.push(bytes[bytes.len() - i]) }
+}
+const LANES: u64 = 64

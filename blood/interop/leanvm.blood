@@ -1,0 +1,723 @@
+/// Vectors and exchange records of the leanVM adapter. `rust/src/leanvm.rs` has the same halves. Lists are
+/// hashed with Keccak-256, each number as 8 little-endian bytes.
+namespace interop.leanvm
+
+/// A word, with the edge values over-represented.
+priv fn word(mut r: interop.vectors.Rng) -> u64 {
+    let x = r.next()
+    match x % 11 {
+        0 => 0
+        1 => 1
+        2 => std.u64.MAX
+        3 => 1u64 << 63
+        _ => x
+    }
+}
+
+priv fn cubic(mut r: interop.vectors.Rng) -> leanvm_verifier.E {
+    let a = word(mut r)
+    let b = word(mut r)
+    let c = word(mut r)
+    leanvm_verifier.E.new(a, b, c)
+}
+
+priv fn cubics(mut r: interop.vectors.Rng, n: u64) -> Vec<leanvm_verifier.E> {
+    let out = Vec.with_capacity<leanvm_verifier.E>(n)
+    for _ in 0..n { out.push(cubic(mut r)) }
+    out
+}
+
+priv fn table(mut r: interop.vectors.Rng, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for _ in 0..n { out.push(r.next()) }
+    out
+}
+
+/// A list of numbers.
+priv struct Text { bytes: Vec<u8> }
+
+priv fn Text.new() -> Text { Text { bytes: [] } }
+priv fn Text.push(mut t: Text, x: u64) { t.bytes.push_bytes(le8(x)) }
+priv fn Text.words(mut t: Text, xs: [u64]) { for x in xs { t.push(x) } }
+priv fn Text.cubic(mut t: Text, x: leanvm_verifier.E) { t.words(x.limbs()) }
+priv fn Text.cubics(mut t: Text, xs: [leanvm_verifier.E]) { for x in xs { t.cubic(x) } }
+priv fn Text.option(mut t: Text, x: Option<u64>) { t.push(if x is .Some(v) { v + 1 } else { 0 }) }
+priv fn Text.flag(mut t: Text, x: bool) { t.push(if x { 1 } else { 0 }) }
+priv fn Text.digest(mut t: Text, d: transcript.poseidon2.Digest) { t.bytes.push_bytes(d.encode()) }
+
+priv fn le8(x: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8u64 { out[i] = ((x >> (8 * i)) & 0xff).to_u8() }
+    out
+}
+
+/// The hash of the numbers that `fill` lists.
+priv fn listed(mut out: str, name: str, fill: (mut Text) -> () fails E) fails { E } {
+    let t = Text.new()
+    fill(mut t)?
+    interop.vectors.hashed(mut out, name, t.bytes)
+}
+
+/// What `vectors` prints.
+pub fn vectors(mut out: str) needs { std.tasks.Tasks, leanvm_verifier.NonceFinder } fails { leanvm_verifier.VerifierError } {
+    provide { leanvm_verifier.Trace.Off } {
+        field_vectors(mut out)?
+        encoding_vectors(mut out)
+        sponge_vectors(mut out)?
+        keccak_vectors(mut out)?
+        layout_vectors(mut out)?
+    }
+}
+
+priv fn field_vectors(mut out: str) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let rng = interop.vectors.Rng { state: 6 }
+    let t = Text.new()
+    for _ in 0..200u64 {
+        let a = word(mut rng)
+        let wide = leanvm_verifier.clmul(a, word(mut rng))
+        t.words([wide.lo, wide.hi])
+    }
+    interop.vectors.hashed(mut out, "leanvm.clmul", t.bytes)
+    let (a, b): (Vec<leanvm_verifier.K>, Vec<leanvm_verifier.K>) = ([], [])
+    for _ in 0..200u64 {
+        a.push(leanvm_verifier.K.new(word(mut rng)))
+        b.push(leanvm_verifier.K.new(word(mut rng)))
+    }
+    listed(mut out, "leanvm.k.add") { mut t => for i in 0..200u64 { t.push(a[i].add(b[i]).limb()) } }
+    listed(mut out, "leanvm.k.mul") { mut t => for i in 0..200u64 { t.push(a[i].mul(b[i]).limb()) } }
+    listed(mut out, "leanvm.k.square") { mut t => for x in a { t.push(x.square().limb()) } }
+    listed(mut out, "leanvm.k.inv") { mut t => for x in a { t.push(x.inv().limb()) } }
+    let (x, y): (Vec<leanvm_verifier.E>, Vec<leanvm_verifier.E>) = ([], [])
+    for _ in 0..200u64 {
+        x.push(cubic(mut rng))
+        y.push(cubic(mut rng))
+    }
+    listed(mut out, "leanvm.e.add") { mut t => for i in 0..200u64 { t.cubic(x[i].add(y[i])) } }
+    listed(mut out, "leanvm.e.mul") { mut t => for i in 0..200u64 { t.cubic(x[i].mul(y[i])) } }
+    listed(mut out, "leanvm.e.scale") { mut t => for i in 0..200u64 { t.cubic(x[i].scale(b[i])) } }
+    listed(mut out, "leanvm.e.square") { mut t => for v in x { t.cubic(v.square()) } }
+    listed(mut out, "leanvm.e.inv") { mut t => for v in x { t.cubic(v.inv()) } }
+    listed(mut out, "leanvm.e.pow") { mut t => for i in 0..40u64 { t.cubic(x[i].pow(b[i].limb())) } }
+    listed(mut out, "leanvm.e.powers") { mut t => t.cubics(leanvm_verifier.powers(y[3], 70)) }
+    listed(mut out, "leanvm.e.full_rank") { mut t =>
+        // Every bit with the first one, without the last row, in full, and with a repeated row instead.
+        let rows: Vec<leanvm_verifier.E> = []
+        for i in 0..192u64 {
+            let limbs: [u64; 3] = [1, 0, 0]
+            limbs[i / 64] |= 1u64 << (i % 64)
+            rows.push(leanvm_verifier.E.from_limbs(limbs))
+        }
+        t.flag(leanvm_verifier.full_rank(rows[..191]))
+        t.flag(leanvm_verifier.full_rank(rows))
+        rows[191] = rows[100]
+        t.flag(leanvm_verifier.full_rank(rows))
+    }
+
+    let point = cubics(mut rng, 10)
+    let other = cubics(mut rng, 10)
+    listed(mut out, "leanvm.multilinear.eq_kernel") { mut t =>
+        for n in 0..=10u64 { t.cubics(leanvm_verifier.eq_kernel(point[..n])) }
+    }
+    listed(mut out, "leanvm.multilinear.eq_eval") { mut t =>
+        for n in 0..=10u64 { t.cubic(leanvm_verifier.eq_eval(point[..n], other[..n])?) }
+    }?
+    let values = cubics(mut rng, 1 << 10)
+    listed(mut out, "leanvm.multilinear.eval") { mut t =>
+        for n in 0..=10u64 { t.cubic(leanvm_verifier.multilinear_eval(values[..1u64 << n], point[..n])?) }
+        t.cubic(leanvm_verifier.dot(values[..500], values[500..1000])?)
+    }?
+    let sizes: [Vec<u64>; 4] = [[3, 5, 5, 0, 7], [1], [10, 9, 9, 9, 2], [20, 20, 20]]
+    listed(mut out, "leanvm.multilinear.stack") { mut t =>
+        for s in sizes {
+            let stacked = leanvm_verifier.stack_offsets(s)?
+            t.words(stacked.offsets)
+            t.push(stacked.log)
+        }
+    }?
+    let t = Text.new()
+    for mu in [0u64, 1, 2, 5, 9, 14, 26] {
+        for root in leanvm_verifier.subspace_roots(mu) { t.push(root.limb()) }
+        let space = leanvm_verifier.Subspace.new(mu)
+        for _ in 0..4u64 {
+            for value in space.at(leanvm_verifier.K.new(word(mut rng))) { t.push(value.limb()) }
+        }
+    }
+    interop.vectors.hashed(mut out, "leanvm.subspace", t.bytes)
+    let coins: [leanvm_verifier.E; 16] = [leanvm_verifier.E.ZERO; 16]
+    for i in 0..16u64 { coins[i] = cubic(mut rng) }
+    let switched = leanvm_verifier.ring_switch_challenges(point.clone(), values[..64], coins)
+    listed(mut out, "leanvm.ring_switch") { mut t =>
+        t.cubic(switched.target)
+        t.cubic(switched.weight.at(other)?)
+    }?
+}
+
+/// Rows with a transform to run: `2^mu` random ones, and zeros up to `2^rate` times as many.
+priv fn message(mut rng: interop.vectors.Rng, width: u64, mu: u64, rate: u64) -> Vec<u64> {
+    let rows = table(mut rng, width << mu)
+    rows.append_copy(Vec.filled(rows.len() * ((1u64 << rate) - 1), 0))
+    rows
+}
+
+/// The transform at many shapes, and the trees over its rows.
+priv fn encoding_vectors(mut out: str) needs { std.tasks.Tasks } {
+    let rng = interop.vectors.Rng { state: 7 }
+    let shapes: [(u64, u64, u64, u64); 14] = [
+        (1, 0, 0, 0), (1, 11, 1, 2), (3, 5, 2, 0), (8, 1, 0, 1), (8, 12, 0, 5), (32, 9, 2, 0), (32, 10, 0, 65_537), (48, 8, 1, 0),
+        (48, 10, 3, 0), (64, 3, 1, 6), (64, 8, 0, 1), (64, 9, 4, 0), (64, 11, 1, 2), (64, 13, 0, 5),
+    ]
+    for (width, mu, rate, coset) in shapes {
+        let rows = message(mut rng, width, mu, rate)
+        leanvm_verifier.encode_rows(mut rows, width, mu, coset)
+        listed(mut out, "leanvm.encode.$width.$mu.$rate.$coset") { mut t => t.words(rows) }
+        // Rust's trees have at least four leaves.
+        if mu + rate < 2 { continue }
+        let tree = leanvm_verifier.Merkle.build<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(rows, width)
+        interop.vectors.line(mut out, "leanvm.tree.$width.$mu.$rate.$coset", tree.root().encode())
+    }
+    for (mu, rate) in [(2u64, 0u64), (4, 1), (8, 1), (10, 2), (12, 1)] {
+        let rows = message(mut rng, 64, mu, rate)
+        let name = "leanvm.encode_base.$mu.$rate"
+        let tree = leanvm_verifier.Merkle.encode_base<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut rows, mu)
+        listed(mut out, "$name.rows") { mut t => t.words(rows) }
+        interop.vectors.line(mut out, "$name.root", tree.root().encode())
+        // Rust keeps a heap: the root first and the leaves last.
+        listed(mut out, "$name.hashes") { mut t =>
+            for level in 1..=tree.levels.len() { for d in tree.levels[tree.levels.len() - level] { t.digest(d) } }
+        }
+        let back: Vec<u8> = []
+        tree.siblings<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(interop.vectors.spread(1u64 << (mu + rate)), mut back)
+        interop.vectors.hashed(mut out, "$name.siblings", back)
+    }
+    for (mu, coset) in [(8u64, 3u64), (10, 0), (11, 9)] {
+        let rows = table(mut rng, 64u64 << mu)
+        let include: Vec<bool> = []
+        for i in 0..1u64 << (mu - 8) { include.push(i % 3 == 0) }
+        let tiles = leanvm_verifier.base_tiles(mut rows, mu, coset, include)
+        listed(mut out, "leanvm.tiles.$mu.$coset") { mut t =>
+            for i in 0..include.len() {
+                if include[i] {
+                    t.push(i)
+                    t.words(tiles.load(rows, i))
+                }
+            }
+        }
+    }
+}
+
+priv fn squeezed(mut out: str, name: str, move s: leanvm_verifier.Sponge, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let t = Text.new()
+    for i in 0..30u64 {
+        for _ in 0..i % 7 { s.observe(cubic(mut rng)) }
+        for _ in 0..i % 4 { t.cubic(s.sample()) }
+        if i % 5 == 0 { t.push(s.absorb_nonce(cubic(mut rng))) }
+        if i % 10 == 0 {
+            let mask = (1u64 << (i / 3 + 1)) - 1
+            let .Some(nonce) = leanvm_verifier.grind<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut s, mask) else {
+                fail .GrindingNonce
+            }
+            t.cubic(nonce)
+        }
+    }
+    t.cubic(s.sample())
+    interop.vectors.hashed(mut out, "leanvm.sponge.$name", t.bytes)
+}
+
+priv fn four(mut rng: interop.vectors.Rng) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = rng.next() }
+    out
+}
+
+priv fn sponge_vectors(mut out: str) needs {
+    std.tasks.Tasks, leanvm_verifier.NonceFinder, leanvm_verifier.Trace,
+} fails { leanvm_verifier.VerifierError } {
+    let rng = interop.vectors.Rng { state: 8 }
+    let input = table(mut rng, 200)
+    listed(mut out, "leanvm.sponge.leaves") { mut t => for n in 0..200u64 { t.digest(leanvm_verifier.hash_leaf(input[..n])) } }
+    let (left, right) = (rng.lanes(), rng.lanes())
+    listed(mut out, "leanvm.sponge.pair") { mut t =>
+        t.digest(leanvm_verifier.hash_pair(left, right))
+        t.words(leanvm_verifier.digest_words(left))
+    }
+    let (iv, public) = (four(mut rng), four(mut rng))
+    squeezed(mut out, "new", leanvm_verifier.Sponge.new(iv, public), mut rng)?
+    squeezed(mut out, "tagged", leanvm_verifier.Sponge.tagged(0x4c45_414e_0000_0004, 77), mut rng)?
+    let point = cubics(mut rng, 5)
+    let value = cubic(mut rng)
+    squeezed(mut out, "claim", leanvm_verifier.Sponge.claim(right, point, value, 2), mut rng)?
+
+    let bytes: Vec<u8> = []
+    for i in 0..500u64 { bytes.push(((i * 7 + 1) & 0xff).to_u8()) }
+    listed(mut out, "leanvm.keccak.hash") { mut t =>
+        for n in [0u64, 1, 135, 136, 137, 272, 500] { t.bytes.push_bytes(leanvm_verifier.keccak_hash(bytes[..n]).bytes) }
+    }
+    let root: [u8; 32] = [0; 32]
+    for i in 0..32u64 { root[i] = bytes[i] }
+    listed(mut out, "leanvm.da") { mut t =>
+        t.cubic(leanvm_verifier.membership_challenge(root))
+        t.bytes.push_bytes(leanvm_verifier.da_digest(.Some(root)))
+        t.bytes.push_bytes(leanvm_verifier.da_digest(.None))
+        let (low, high) = leanvm_verifier.Digest { bytes: root }.halves()
+        t.cubics([low, high])
+    }
+}
+
+priv fn Text.windows(mut t: Text, w: leanvm_verifier.Windows) {
+    t.push(w.count())
+    for i in 0..w.count() { t.words([w.at[i].slot, w.at[i].from, w.at[i].len, w.at[i].to]) }
+}
+
+priv fn keccak_vectors(mut out: str) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let rng = interop.vectors.Rng { state: 9 }
+    let t = Text.new()
+    for _ in 0..10u64 {
+        let lanes: [u64; 25] = [0; 25]
+        for i in 0..25u64 { lanes[i] = rng.next() }
+        let flags = rng.next()
+        let b = rng.next()
+        let a = rng.next()
+        t.words(leanvm_verifier.output_words(lanes))
+        t.words(leanvm_verifier.input_words(lanes, flags, b, a))
+    }
+    interop.vectors.hashed(mut out, "leanvm.keccak.words", t.bytes)
+    listed(mut out, "leanvm.keccak.windows") { mut t =>
+        for w in 0..leanvm_verifier.OUTPUT_WORDS { t.windows(leanvm_verifier.output_word_windows(w)) }
+        for v in 0..leanvm_verifier.INPUT_WORDS { t.windows(leanvm_verifier.input_word_windows(v)) }
+    }
+    let t = Text.new()
+    t.cubics(leanvm_verifier.output_weights(cubics(mut rng, leanvm_verifier.OUTPUT_WORDS)))
+    t.cubics(leanvm_verifier.input_weights(cubics(mut rng, 5)))
+    let rho = cubics(mut rng, 5)
+    t.cubics(leanvm_verifier.input_slice_weights(rho, cubics(mut rng, 5)))
+    t.cubics(leanvm_verifier.linear_transpose(cubics(mut rng, 1600))?)
+    for _ in 0..20u64 { t.cubic(leanvm_verifier.layer_point(cubic(mut rng))) }
+    interop.vectors.hashed(mut out, "leanvm.keccak.weights", t.bytes)
+    let t = Text.new()
+    for _ in 0..200u64 {
+        let w = rng.next()
+        for x in [w, w & 0xff, w & 0xffff, 1u64 << (w % 64)] { t.flag(leanvm_verifier.keccak_flags_are_valid(x)) }
+    }
+    interop.vectors.hashed(mut out, "leanvm.keccak.flags", t.bytes)
+}
+
+priv fn Text.form(mut t: Text, f: leanvm_verifier.Form) {
+    t.push(f.len())
+    for i in 0..f.len() {
+        let (columns, coefficient) = f.monomial(i)
+        t.push(columns.degree)
+        for k in 0..columns.degree { t.push(columns.at[k]) }
+        t.cubic(coefficient)
+    }
+}
+
+priv fn Text.forms(mut t: Text, lists: [Vec<leanvm_verifier.Form>]) {
+    t.push(lists.len())
+    for list in lists { t.form_list(list) }
+}
+
+priv fn Text.form_list(mut t: Text, list: [leanvm_verifier.Form]) {
+    t.push(list.len())
+    for f in list { t.form(f) }
+}
+
+priv fn Text.side(mut t: Text, blocks: [leanvm_verifier.BusBlock]) {
+    t.push(blocks.len())
+    for b in blocks {
+        t.words([b.log_rows, b.rows, b.owner, 1])
+        t.form_list(b.coordinates)
+    }
+}
+
+priv fn Text.layout(mut t: Text, l: leanvm_verifier.Layout) {
+    t.words([l.log_memory, l.log_bytecode, l.stack_log, l.stack_lanes, l.keccak.log_steps, l.keccak.depth])
+    for table in l.tables {
+        t.push(table.opcode)
+        for name in table.columns {
+            t.push(name.len())
+            t.bytes.append_move(std.bytes.of_str(name))
+        }
+        t.cubics(table.padding)
+        t.forms(table.flushes.push)
+        t.forms(table.flushes.pull)
+    }
+    t.side(l.push)
+    t.side(l.pull)
+    t.side(l.count)
+    for p in l.placements {
+        match p {
+            .Some(at) => t.words([at.variables + 1, at.index])
+            .None => t.words([0, 0])
+        }
+    }
+    t.words(l.table_log_heights)
+}
+
+priv fn Text.kappa(mut t: Text, k: Option<leanvm_verifier.Kappa>) {
+    match k {
+        .Some(kappa) => t.words([kappa.source + 1, kappa.add])
+        .None => t.words([0, 0])
+    }
+}
+
+/// Every table, bus block and column placement at several announced sizes, and the opening ladders.
+priv fn layout_vectors(mut out: str) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let shapes: [(u64, u64, [u64; 7]); 5] = [
+        (23, 18, [69915, 54276, 20476, 47896, 1444, 3662, 4]),
+        (4, 1, [0; 7]),
+        (20, 9, [1, 2, 3, 4, 5, 6, 7]),
+        (34, 30, [1u64 << 30, 1, 0, 5000, 1u64 << 20, 513, 511]),
+        (23, 22, [1u64 << 16, 1u64 << 17, 1u64 << 18, 1u64 << 19, 1u64 << 12, 1u64 << 11, 1u64 << 9]),
+    ]
+    for i in 0..shapes.len() {
+        let (bytecode, memory, rows) = shapes[i]
+        match try leanvm_verifier.build_layout(bytecode, memory, rows) {
+            .Ok(l) => listed(mut out, "leanvm.layout.$i") { mut t => t.layout(l) }
+            .Err(_) => interop.vectors.line(mut out, "leanvm.layout.$i", b"refused")
+        }
+    }
+    listed(mut out, "leanvm.layout.kappas") { mut t =>
+        for log in [0u64, 10, 19, 30] {
+            for k in leanvm_verifier.column_kappa_sources(log) { t.kappa(k) }
+            for k in leanvm_verifier.block_kappa_sources(log) { t.kappa(.Some(k)) }
+            t.push(leanvm_verifier.min_execution_stacked_log(log)?)
+        }
+    }?
+    listed(mut out, "leanvm.whir.configs") { mut t =>
+        for log in 0..=34u64 {
+            for rate in 0..=5u64 {
+                t.option(if leanvm_verifier.whir_queries(log, rate) is .Some(q) { Option.Some(q.len()) } else { Option.None })
+                match try leanvm_verifier.derive_config(log, rate) {
+                    .Ok(c) => {
+                        for list in [c.log_inv_rates.clone(), c.folds.clone(), c.queries.clone()] {
+                            t.push(list.len())
+                            t.words(list)
+                        }
+                        t.push(c.fold_grind.len())
+                        for x in c.fold_grind { t.push(x.to_u64()) }
+                    }
+                    .Err(_) => t.push(std.u64.MAX)
+                }
+            }
+        }
+    }
+}
+
+/// Every cell of a witness, in order.
+priv fn witness_lines(mut out: str, name: str, w: leanvm_verifier.Witness) {
+    let prefix = "leanvm.witness.$name"
+    listed(mut out, "$prefix.quotients") { mut t => for q in w.quotients { for x in q { t.bytes.push_bytes(le4(x)) } } }
+    listed(mut out, "$prefix.cells") { mut t =>
+        for c in w.cells {
+            t.words(c.word)
+            t.words([c.width, source(c.input), c.uses])
+            match c.carries {
+                .Some(carries) => {
+                    t.push(carries.len() + 1)
+                    for x in carries {
+                        let bits = le4(x.to_i32())
+                        t.bytes.push_bytes(bits[..2])
+                    }
+                }
+                .None => t.push(0)
+            }
+        }
+    }
+    listed(mut out, "$prefix.wires") { mut t =>
+        for x in w.wires {
+            t.push(x.left)
+            t.option(x.right)
+            t.push(x.output)
+        }
+    }
+    listed(mut out, "$prefix.checks") { mut t => for (a, b) in w.checks { t.words([a, b]) } }
+    listed(mut out, "$prefix.sponge") { mut t => for s in w.sponge { for x in s { t.push(x.to_u64()) } } }
+    listed(mut out, "$prefix.digests") { mut t => for d in w.digests { t.digest(d) } }
+    listed(mut out, "$prefix.messages") { mut t =>
+        for m in w.messages {
+            match m {
+                .Start => t.push(0)
+                .Duplex(ids) => {
+                    t.words([1, ids.len()])
+                    for id in ids { t.option(id) }
+                }
+                .Nonce(id) => t.words([2, id])
+            }
+        }
+    }
+    listed(mut out, "$prefix.tags") { mut t => for x in w.tags { t.words([x.at, x.domain, x.header]) } }
+    listed(mut out, "$prefix.draws") { mut t => for x in w.draws { t.words([x.permutation, x.lane]) } }
+    listed(mut out, "$prefix.queries") { mut t => for x in w.queries { t.words([x.sample, x.offset, x.bits]) } }
+    listed(mut out, "$prefix.keccak") { mut t => for s in w.keccak { t.words(s) } }
+    listed(mut out, "$prefix.paths") { mut t =>
+        for p in w.paths {
+            t.words([p.position, p.zeros, p.words.len()])
+            t.words(p.words)
+            t.push(p.siblings.len())
+            for d in p.siblings { t.digest(d) }
+        }
+    }
+}
+
+priv fn le4(x: i32) -> [u8; 4] {
+    let bits = (x.to_i64() & 0xffff_ffff).to_u64()
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = ((bits >> (8 * i)) & 0xff).to_u8() }
+    out
+}
+
+priv fn source(input: Option<leanvm_verifier.Input>) -> u64 {
+    let .Some(kind) = input else { return 0 }
+    match kind {
+        .Scalar => 1
+        .Challenge => 2
+        .Leaf => 3
+        .Query => 4
+        .Public => 5
+        .Deferred => 6
+        .Claim => 7
+        .Inverse => 8
+    }
+}
+
+/// What `guest` prints: all that needs the guest's program. These are the fixture proofs with their statements
+/// and witnesses, operation counts, and an opening of the whole program at points from `seed`.
+pub fn prove_guest(seed: u64) -> str needs {
+    std.tasks.Tasks, std.sys.Fs, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError, std.sys.IoError } {
+    let out = ""
+    provide { leanvm_verifier.Trace.Off } {
+        let rng = interop.vectors.Rng { state: seed }
+        let .Some(words) = leanvm_verifier.guest_words(leanvm_verifier.fixture("guest.zz")?) else {
+            fail leanvm_verifier.VerifierError.BytecodeShape
+        }
+        let guest = leanvm_verifier.Bytecode.new(words)?
+        let iv = leanvm_verifier.guest_iv()?
+        let point = cubics(mut rng, 23)
+        interop.vectors.line(mut out, "leanvm.guest.iv", guest.fiat_shamir_iv())
+        interop.vectors.line(mut out, "leanvm.guest.value", guest.evaluate(point)?.to_bytes())
+        let prover = leanvm_verifier.Guest.new(move words, iv)?
+        interop.vectors.line(mut out, "leanvm.guest.root", prover.root().encode())
+        for (name, file) in [("first", "leanvm"), ("second", "leanvm_second")] {
+            let (proof, claims) = (leanvm_verifier.fixture("$file.proof")?, leanvm_verifier.claims_of("$file.claims")?)
+            let .Some(split) = leanvm_verifier.AggregateProof.from_bytes(proof, 23) else {
+                fail leanvm_verifier.VerifierError.ProofExhausted
+            }
+            interop.vectors.line(mut out, "leanvm.statement.$name", leanvm_verifier.statement_digest(iv, claims, split.deferred))
+            let made = leanvm_verifier.generate_opening(proof, claims, prover)?
+            witness_lines(mut out, name, made.witness)
+            witness_lines(mut out, "$name.synthetic", leanvm_verifier.generate(proof, claims, iv, prover.root(), made.opening, true)?)
+            interop.exchange.record(mut out, "leanvm.aggregate", [leanvm_verifier.fixture("$file.claims")?, proof])
+            opening_record(mut out, prover.root(), split.reduce(iv, claims)?, made.opening)
+        }
+        let second = cubics(mut rng, 23)
+        let (at_first, at_second) = (guest.evaluate(point)?, guest.evaluate(second)?)
+        let claims = leanvm_verifier.Remaining {
+            raised: leanvm_verifier.BytecodeClaim { point: move point, value: at_first },
+            deferred: leanvm_verifier.BytecodeClaim { point: move second, value: at_second },
+        }
+        opening_record(mut out, prover.root(), claims, prover.prove(claims)?)
+        let (proof, statement) = (leanvm_verifier.fixture("leanvm.proof")?, leanvm_verifier.claims_of("leanvm.claims")?)
+        let counter = std.sync.Mutex.new(leanvm_verifier.Counter.new())
+        let verified = provide { leanvm_verifier.Trace.Count(counter) } {
+            try leanvm_verifier.verify_aggregate(guest, statement, proof)
+        }
+        let counter = std.sync.Mutex.into_inner(move counter)
+        verified?
+        listed(mut out, "leanvm.counts") { mut t => t.words(counter.counts()) }
+    }
+    out
+}
+
+priv fn flat(xs: [leanvm_verifier.E]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(24 * xs.len())
+    for x in xs { out.push_bytes(x.to_bytes()) }
+    out
+}
+
+priv fn opening_record(
+    mut out: str, root: transcript.poseidon2.Digest, claims: leanvm_verifier.Remaining, proof: [u8],
+) {
+    let points = flat(claims.raised.point)
+    points.push_bytes(flat(claims.deferred.point))
+    interop.exchange.record(
+        mut out, "leanvm.guest_opening", [root.encode(), points, flat([claims.raised.value, claims.deferred.value]), proof])
+}
+
+/// The ladder of leanPCS, with little work.
+const SHAPE: leanvm_verifier.Shape = leanvm_verifier.Shape {
+    initial_fold: 6, initial_reduction: 4, fold: 5, reduction: 1, residual_max: 6, grind: 3, order: .Descending,
+}
+
+priv fn config(log: u64) -> Option<leanvm_verifier.WhirConfig> needs { leanvm_verifier.Trace } {
+    let queries: Vec<u64> = if log < 7 || log > 22 { return .None } else if log < 13 { [9] } else if log < 18 { [9, 7] } else { [9, 7, 5] }
+    let grinds: Vec<u32> = Vec.filled(queries.len(), 2)
+    (try leanvm_verifier.derive_config_with(SHAPE, log, 2, queries, grinds)).ok()
+}
+
+priv fn value(words: [u64], point: [leanvm_verifier.E]) -> leanvm_verifier.E needs {
+    leanvm_verifier.Trace,
+} fails { leanvm_verifier.VerifierError } {
+    leanvm_verifier.multilinear_eval(leanvm_verifier.base_table(words), point)?
+}
+
+/// The tree of a table of `2^log` words that is stored lane by lane, each reversed in its row.
+priv fn committed(words: [u64], log: u64) -> leanvm_verifier.Tree<transcript.poseidon2.Digest> needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    let rows = words.len() / 64
+    let table: Vec<u64> = Vec.filled(words.len(), 0)
+    for lane in 0..64u64 { for i in 0..rows { table[i * 64 + 63 - lane] = words[lane * rows + i] } }
+    leanvm_verifier.Tree.build<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move table, 64, log - 6, 2)?
+}
+
+/// Open a table at two points, or two tables at a point each.
+priv fn table_opening(mut out: str, mut rng: interop.vectors.Rng, log: u64, paired: bool) needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, leanvm_verifier.Trace,
+} fails { leanvm_verifier.VerifierError } {
+    let .Some(policy) = config(log) else { fail .WhirShape }
+    let first = table(mut rng, 1u64 << log)
+    let second = table(mut rng, 1u64 << log)
+    let at_first = cubics(mut rng, log)
+    let at_second = cubics(mut rng, log)
+    let scale = if paired { leanvm_verifier.E.ONE } else { cubic(mut rng) }
+    let values = flat([value(first, at_first)?, value(if paired { second[..] } else { first[..] }, at_second)?])
+    let points = flat(at_first)
+    points.push_bytes(flat(at_second))
+    let claims: Vec<leanvm_verifier.PointClaim> = [
+        leanvm_verifier.PointClaim { point: move at_first, scale: leanvm_verifier.E.ONE },
+        leanvm_verifier.PointClaim { point: move at_second, scale },
+    ]
+    let w = leanvm_verifier.Writer.new<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(leanvm_verifier.Sponge.tagged(3, log))
+    let (a, b) = (committed(first, log)?, committed(second, log)?)
+    let roots = a.root.encode().to_vec()
+    if paired {
+        roots.push_bytes(b.root.encode())
+        let made = leanvm_verifier.Writer.prove_batched<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+            move w, first, a, second, b, claims, policy)?
+        interop.exchange.record(mut out, "leanvm.paired", [[log.to_u8()], roots, points, values, made.bytes])
+    } else {
+        let proof = leanvm_verifier.Writer.prove<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move w, first, claims, a, policy)?
+        interop.exchange.record(mut out, "leanvm.single", [[log.to_u8()], roots, points, values, scale.to_bytes(), proof])
+    }
+}
+
+/// What `prove` adds: openings of tables from `seed`.
+pub fn prove(mut out: str, seed: u64) needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let rng = interop.vectors.Rng { state: seed ^ 0x6c65_616e }
+    provide { leanvm_verifier.Trace.Off } {
+        for (log, paired) in [(8u64, false), (13, false), (13, true), (16, true)] { table_opening(mut out, mut rng, log, paired)? }
+    }
+}
+
+/// The program that aggregate proofs are about, if it was needed.
+pub struct Guest { priv code: Option<leanvm_verifier.Bytecode>, priv iv: [u8; 32] }
+
+pub fn Guest.load() -> Guest needs { std.sys.Fs } fails { leanvm_verifier.VerifierError, std.sys.IoError } {
+    provide { leanvm_verifier.Trace.Off } { Guest { code: .Some(leanvm_verifier.guest()?), iv: leanvm_verifier.guest_iv()? } }
+}
+
+pub fn Guest.none() -> Guest { Guest { code: .None, iv: [0; 32] } }
+
+/// Whether a record of this module holds. None for a malformed one.
+pub fn holds(kind: str, f: [Vec<u8>], guest: Guest) -> Option<bool> {
+    provide { leanvm_verifier.Trace.Off } {
+        match (kind, f.len()) {
+            ("leanvm.single", 6) => if f[1].len() == 32 { table_holds(f[0], f[1], f[2], f[3], f[4], f[5]) } else { .None }
+            ("leanvm.paired", 5) => if f[1].len() == 64 { table_holds(f[0], f[1], f[2], f[3], leanvm_verifier.E.ONE.to_bytes(), f[4]) } else { .None }
+            ("leanvm.aggregate", 2) => aggregate_holds(f[0], f[1], guest)
+            ("leanvm.guest_opening", 4) => guest_holds(f[0], f[1], f[2], f[3], guest.iv)
+            _ => .None
+        }
+    }
+}
+
+priv fn scalars(bytes: [u8]) -> Option<Vec<leanvm_verifier.E>> {
+    if bytes.len() % 24 != 0 { return .None }
+    let out: Vec<leanvm_verifier.E> = []
+    for i in 0..bytes.len() / 24 {
+        let at = 24 * i
+        out.push(leanvm_verifier.E.new(
+            std.bytes.load_u64_le(bytes, at), std.bytes.load_u64_le(bytes, at + 8), std.bytes.load_u64_le(bytes, at + 16)))
+    }
+    .Some(move out)
+}
+
+priv fn aggregate_holds(claims: [u8], proof: [u8], guest: Guest) -> Option<bool> needs { leanvm_verifier.Trace } {
+    let .Some(code) = guest.code else { return .None }
+    let statement = leanvm_verifier.AggregateClaims.from_bytes(claims)?
+    .Some((try leanvm_verifier.verify_aggregate(code, statement, proof)).is_ok())
+}
+
+priv fn guest_holds(
+    root: [u8], points: [u8], values: [u8], proof: [u8], iv: [u8; 32],
+) -> Option<bool> needs { leanvm_verifier.Trace } {
+    let commitment = leanvm_verifier.outer_digest(root)?
+    let (x, y) = (scalars(points)?, scalars(values)?)
+    if x.len() % 2 != 0 || y.len() != 2 { return .None }
+    let half = x.len() / 2
+    let claims = leanvm_verifier.Remaining {
+        raised: leanvm_verifier.BytecodeClaim { point: x[..half].to_vec(), value: y[0] },
+        deferred: leanvm_verifier.BytecodeClaim { point: x[half..].to_vec(), value: y[1] },
+    }
+    .Some((try leanvm_verifier.verify_opening(iv, commitment, claims, proof)).is_ok())
+}
+
+priv fn table_holds(
+    log: [u8], roots: [u8], points: [u8], values: [u8], scale: [u8], proof: [u8],
+) -> Option<bool> needs { leanvm_verifier.Trace } {
+    if log.len() != 1 { return .None }
+    let n = log[0].to_u64()
+    let policy = config(n)?
+    let (x, y, by) = (scalars(points)?, scalars(values)?, scalars(scale)?)
+    if x.len() != 2 * n || y.len() != 2 || by.len() != 1 { return .None }
+    let first = leanvm_verifier.outer_digest(roots[..32])?
+    let second: Option<transcript.poseidon2.Digest> = if roots.len() == 64 { .Some(leanvm_verifier.outer_digest(roots[32..])?) } else { .None }
+    .Some((try table_check(n, first, second, x, y, by[0], proof, policy)).is_ok())
+}
+
+priv fn table_check(
+    log: u64, root: transcript.poseidon2.Digest, other: Option<transcript.poseidon2.Digest>, points: [leanvm_verifier.E],
+    values: [leanvm_verifier.E], scale: leanvm_verifier.E, proof: [u8], policy: leanvm_verifier.WhirConfig,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let t = leanvm_verifier.Transcript.seeded<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+        proof, leanvm_verifier.Sponge.tagged(3, log))
+    let (target, eta) = (values[0].add(scale.mul(values[1])), scale)
+    let second: Option<leanvm_verifier.Paired<transcript.poseidon2.Digest>> = .None
+    if other is .Some(partner) {
+        let cross_ab = t.next_scalar()?
+        let cross_ba = t.next_scalar()?
+        let gamma = t.sample()
+        eta = t.sample()
+        target = values[0].add(gamma.mul(cross_ba)).add(eta.mul(cross_ab.add(gamma.mul(values[1]))))
+        second = .Some(leanvm_verifier.Paired { root: partner, gamma })
+    }
+    leanvm_verifier.verify_roots(mut t, log, 64, target, root, second, policy) { x =>
+        try { leanvm_verifier.eq_eval(x, points[..log])?.add(eta.mul(leanvm_verifier.eq_eval(x, points[log..])?)) }
+    }?
+    t.finish()?
+}
+
+/// Read a value that the witness recorder tags, outside the recorder. Each `kind` must trap, which a test
+/// cannot catch, so `check.sh` runs them.
+pub fn read_tagged(kind: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+    let (k, e) = provide { leanvm_verifier.Trace.Record(m) } {
+        (leanvm_verifier.K.ONE.sourced(.Leaf), leanvm_verifier.E.ONE.sourced(.Scalar))
+    }
+    let _ = std.sync.Mutex.into_inner(move m)
+    std.sys.Stdio.write_out("reading\n")?
+    let read = match kind {
+        "limb" => k.limb()
+        "limbs" => e.limbs()[0]
+        "bytes" => e.to_bytes()[0].to_u64()
+        "equal" => if e == leanvm_verifier.E.ONE { 1 } else { 0 }
+        "inverse" => provide { leanvm_verifier.Trace.Off } { e.inv().limbs()[0] }
+        _ => 0
+    }
+    std.sys.Stdio.write_out("read $read\n")?
+}

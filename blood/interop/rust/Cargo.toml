@@ -7,11 +7,18 @@ publish = false
 # Standalone, so the root workspace and its lockfile stay as they are.
 [workspace]
 
+[features]
+default = ["witness"]
+# The recorder and the counters slow the verifier of leanVM, so a fair baseline for it is a build with
+# `--no-default-features`. It has only `bench`.
+witness = ["starkryoshka-leanvm-verifier/witness", "starkryoshka-leanvm-verifier/count"]
+
 [dependencies]
 starkryoshka-prover-isa = { path = "../../../prover/prover-isa" }
 starkryoshka-adapter-common = { path = "../../../adapters/statement" }
 starkryoshka-field = { path = "../../../core/field", features = ["std", "prover"] }
 starkryoshka-transcript = { path = "../../../core/transcript", features = ["prover"] }
+starkryoshka-leanvm-verifier = { path = "../../../adapters/leanvm-verifier", features = ["leanpcs", "test-vectors"] }
 starkryoshka-merkle = { path = "../../../core/merkle", features = ["prover"] }
 rayon = "1.12"
 

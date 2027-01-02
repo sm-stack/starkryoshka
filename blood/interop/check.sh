@@ -15,6 +15,17 @@ same() {
     "$blood" "$@" > "$out/blood.txt"
     cmp "$out/rust.txt" "$out/blood.txt"
 }
+# Each side checks the records in the other one's output, at the same time. Other lines are vectors.
+cross() {
+    grep -E "$2" "$out/rust.txt" > "$out/rust_records.txt"
+    grep -E "$2" "$out/blood.txt" > "$out/blood_records.txt"
+    "$blood" verify < "$out/rust_records.txt" > "$out/to_blood.txt" &
+    job=$!
+    "$rust" verify < "$out/blood_records.txt" > "$out/to_rust.txt"
+    wait "$job"
+    echo "$1, Rust to Blood: $(cat "$out/to_blood.txt")"
+    echo "$1, Blood to Rust: $(cat "$out/to_rust.txt")"
+}
 same vectors
 cmp "$out/rust.txt" interop/fixtures/vectors.txt
 echo "vectors: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
@@ -22,6 +33,16 @@ same prove 1
 cmp "$out/rust.txt" interop/fixtures/proofs.txt
 for seed in "${@:-2027}"; do
     same prove "$seed"
-    echo "seed $seed, Rust to Blood: $("$blood" verify < "$out/rust.txt")"
-    echo "seed $seed, Blood to Rust: $("$rust" verify < "$out/blood.txt")"
+    cross "seed $seed" .
+    # Everything about the leanVM guest's 2^23 words: witnesses, counts, aggregate proofs and openings.
+    same guest "$seed"
+    echo "guest: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
+    cross "guest, seed $seed" '^leanvm\.(aggregate|guest_opening) '
 done
+# A value that the witness recorder tags must not be read outside it. Blood cannot catch a trap in a test.
+for kind in limb limbs bytes equal inverse; do
+    status=0
+    "$blood" trap "$kind" > "$out/trap.txt" 2> /dev/null || status=$?
+    [ "$status" -eq 101 ] && [ "$(cat "$out/trap.txt")" = reading ] || { echo "reading a tagged value ($kind) exits with $status"; exit 1; }
+done
+echo "untracked reads of tagged values trap"

@@ -1,0 +1,177 @@
+namespace leanvm_verifier
+
+/// Blood has no compile-time name lookup, so the layout spells these indices out.
+test "the literal column indices are those of the names" {
+    provide { Trace.Off } {
+        let named = cols(KECCAK_HEAD, "F part_b part_a fill fill_b fill_a")
+        assert named == [
+            KECCAK_FLAG_COL, KECCAK_PART_B_COL, KECCAK_PART_A_COL, KECCAK_FILL_COL, KECCAK_FILL_B_COL, KECCAK_FILL_A_COL,
+        ].to_vec()
+        assert names_of(KECCAK_HEAD).len() == KECCAK_IN
+        let (all, base) = (tables(), NUM_GLOBAL_COLUMNS)
+        assert all.len() == N_TABLES
+        for i in 0..N_TABLES {
+            assert all[i].opcode == i && all[i].width() == TABLE_WIDTHS[i] && GLOBAL_COLUMN_BASES[i] == base
+            assert all[i].padding.len() == TABLE_WIDTHS[i]
+            base += all[i].width()
+        }
+        assert base == N_COLUMNS
+        let names = all[OP_KECCAK].columns[..]
+        assert names[KECCAK_OUT] == "out_0" && names[KECCAK_INW] == "inw_0" && names[KECCAK_CNT] == "cnt_0"
+        assert names[KECCAK_CNT_BC] == "cnt_bc"
+        // The spare slots of `q_keccak` carry columns in order, and the three that the input words read are
+        // the columns themselves.
+        for k in 1..QKECCAK_SPARE { assert spare_local(k - 1) < spare_local(k) }
+        assert spare_local(QKECCAK_SPARE - 1) < TABLE_WIDTHS[OP_KECCAK]
+        assert FLAG_SLOT - QKECCAK_SLOTS == KECCAK_FLAG_COL && spare_local(KECCAK_FLAG_COL) == KECCAK_FLAG_COL
+        assert spare_local(PART_B_SLOT - QKECCAK_SLOTS) == KECCAK_PART_B_COL
+        assert spare_local(PART_A_SLOT - QKECCAK_SLOTS) == KECCAK_PART_A_COL
+    }
+}
+
+test "the constraints of JUMP pin the indicator" {
+    // Its last flush vanishes exactly on the rows whose indicator is `[cond != 0]`, with `w = cond^-1` when
+    // `cond != 0`, and its pull is zero.
+    provide { Trace.Off } {
+        let flushes = flushes_jump()
+        let (push, pull) = (flushes.push[flushes.push.len() - 1][..], flushes.pull[flushes.pull.len() - 1][..])
+        assert push[0].evaluate([]) == SEP_CONSTRAINT && pull[0].evaluate([]) == SEP_CONSTRAINT
+        let at = cols(JUMP_COLUMNS, "v_cond w b")
+        let c = E.new(0x9e37_79b9_7f4a_7c15, 0, 0)
+        for v_cond in [E.ZERO, c] {
+            for v_w in [E.ZERO, c.inv(), E.GEN] {
+                for v_b in [E.ZERO, E.ONE, E.GEN] {
+                    let row: Vec<E> = Vec.filled(TABLE_WIDTHS[OP_JUMP], E.ZERO)
+                    row[at[0]] = v_cond
+                    row[at[1]] = v_w
+                    row[at[2]] = v_b
+                    let taken = v_cond != E.ZERO
+                    let honest = v_b == (if taken { E.ONE } else { E.ZERO }) && (!taken || v_w == v_cond.inv())
+                    let vanishes = true
+                    for form in push[1..] { vanishes = vanishes && form.evaluate(row) == E.ZERO }
+                    for form in pull[1..] { assert form.evaluate(row) == E.ZERO }
+                    assert vanishes == honest
+                }
+            }
+        }
+    }
+}
+
+test "slot zero of every tuple is a separator" {
+    // The bus's padding leaves are nonzero only because of it (Proposition prop:pad).
+    provide { Trace.Off } {
+        for t in tables() {
+            assert t.flushes.push.len() == t.flushes.pull.len()
+            for i in 0..t.flushes.push.len() {
+                let (push, pull) = (t.flushes.push[i][0].clone(), t.flushes.pull[i][0].clone())
+                for form in [push.clone(), pull.clone()] { assert form.len() == 1 && form.monomial(0).0.degree == 0 }
+                assert push.evaluate([]) == pull.evaluate([]) && push.evaluate([]) != E.ZERO
+            }
+        }
+    }
+}
+
+/// The values that a [[Kappa]] refers to.
+priv fn source_values(log_memory: u64, heights: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [0, log_memory]
+    for h in heights { out.push(h) }
+    out
+}
+
+test "the column sources are the stack" {
+    // The guest's sources evaluate to the stack's log sizes on the stacked columns, and to none on the others.
+    // The placements tile the stack from 0, the stack is the least power of two holding them, at least the PCS
+    // minimum, and its commitment the fewest lanes that hold them.
+    provide { Trace.Off } {
+        // Every table at its floor (the smallest stack), a mixed run, and every size at its limit.
+        let mixed = table_log_heights([1u64 << 20, 3, 40, 1u64 << 12, 700, 1u64 << 11])
+        let limits = table_log_heights([1u64 << MAX_TABLE_LOG; 6])
+        for shape in 0..3u64 {
+            let (log_memory, log_bytecode, heights) = match shape {
+                0 => (MIN_LOG_MEMORY, 0u64, TABLE_LOG_FLOORS.to_vec())
+                1 => (21u64, 9u64, mixed.clone())
+                _ => (MAX_LOG_MEMORY, MAX_LOG_BYTECODE, limits.clone())
+            }
+            let values = source_values(log_memory, heights)
+            let placed = stacked_placements(log_memory, log_bytecode, heights)?
+            let sources = column_kappa_sources(log_bytecode)
+            assert placed.columns.len() == N_COLUMNS && sources.len() == N_COLUMNS
+            let (starts, sizes): (Vec<u64>, Map<u64, u64>) = ([], Map.new())
+            for c in 0..N_COLUMNS {
+                match (placed.columns[c], sources[c]) {
+                    (.Some(p), .Some(k)) => {
+                        assert p.variables == values[k.source] + k.add && keccak_column(c).is_none()
+                        starts.push(p.index)
+                        sizes.insert(p.index, 1u64 << p.variables)
+                    }
+                    (.None, .None) => { assert keccak_column(c).is_some() }
+                    _ => { assert false }
+                }
+            }
+            starts.sort()
+            let end = 0u64
+            for start in starts {
+                assert start == end
+                end += sizes.lookup(start) ?? 0
+            }
+            assert placed.stack_log == std.num.max(MIN_STACKED_LOG, log2_ceil(end))
+            assert placed.lanes == committed_lanes(end, placed.stack_log)?
+            if shape == 0 { assert min_execution_stacked_log(0)? == placed.stack_log }
+        }
+        assert (try min_execution_stacked_log(MAX_LOG_BYTECODE + 1)) is .Err(.AnnouncedTableSizes)
+    }
+}
+
+test "committed lanes are the fewest that hold the placed words" {
+    // Too few leaves a placed word outside the commitment, one more is a lane of zeros. A power-of-two total,
+    // one word over and one under it, a stack at the PCS minimum far from full, and one word.
+    for (placed, log) in [
+        (1u64 << 21, 21u64), ((1u64 << 21) + 1, 22), ((1u64 << 21) - 1, 21), (12, MIN_STACKED_LOG), (1, MIN_STACKED_LOG),
+    ] {
+        let (lanes, lane) = (committed_lanes(placed, log)?, 1u64 << (log - INITIAL_FOLDING_FACTOR))
+        assert lanes >= 1 && lanes <= LANES
+        assert lanes * lane >= placed && (lanes - 1) * lane < placed
+    }
+}
+
+test "the block sources follow the bus blocks" {
+    // Distinct table heights, so a block attributed to the wrong table changes its value.
+    provide { Trace.Off } {
+        let (log_memory, log_bytecode) = (21u64, 9u64)
+        let rows = [1u64 << 20, 3, 40, 1u64 << 12, 700, 1u64 << 11]
+        let heights = table_log_heights(rows)
+        let (values, blocks) = (source_values(log_memory, heights), table_bus_blocks(tables(), heights, rows))
+        let expected: Vec<u64> = []
+        for h in framework_log_rows(log_memory, log_bytecode) { expected.push(h) }
+        for b in blocks.push { expected.push(b.log_rows) }
+        for h in framework_log_rows(log_memory, log_bytecode) { expected.push(h) }
+        for b in blocks.pull { expected.push(b.log_rows) }
+        for b in blocks.count { expected.push(b.log_rows) }
+        let actual: Vec<u64> = []
+        for k in block_kappa_sources(log_bytecode) { actual.push(values[k.source] + k.add) }
+        assert actual == expected
+    }
+}
+
+test "the stacks fit at the size limits" {
+    // Block sizes only grow with the size limits, so the limits are the worst case for `stack_offsets`.
+    provide { Trace.Off } {
+        let rows = [1u64 << MAX_TABLE_LOG; 6]
+        let heights = table_log_heights(rows)
+        let kappas = column_kappas(TABLE_WIDTHS, MAX_LOG_MEMORY, MAX_LOG_BYTECODE, heights)?
+        let columns: Vec<u64> = []
+        for c in stacked_blocks(kappas.len()) { columns.push(kappas[c]) }
+        let framework = framework_log_rows(MAX_LOG_MEMORY, MAX_LOG_BYTECODE)
+        let blocks = table_bus_blocks(tables(), heights, rows)
+        let sides = [
+            move columns, bus_block_sizes(framework, blocks.push), bus_block_sizes(framework, blocks.pull),
+            bus_block_sizes([], blocks.count),
+        ]
+        for sizes in sides {
+            assert sizes.len() >= 2
+            let total = 0u64
+            for s in sizes { total = checked_add(total, pow2(s)?)? }
+            assert stack_offsets(sizes)?.log == log2_ceil(total)
+        }
+    }
+}

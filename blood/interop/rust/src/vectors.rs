@@ -67,10 +67,10 @@ impl Rng {
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn line(name: &str, bytes: &[u8]) {
+pub fn line(name: &str, bytes: &[u8]) {
     println!("{name} {}", hex(bytes));
 }
-fn hashed(name: &str, bytes: &[u8]) {
+pub fn hashed(name: &str, bytes: &[u8]) {
     let mut h = K::default();
     h.update(bytes);
     line(name, &h.finalize());
@@ -101,6 +101,7 @@ pub fn run() {
     permutations();
     transcripts();
     merkle();
+    crate::leanvm::run();
 }
 
 fn statement() {

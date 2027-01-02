@@ -92,3 +92,111 @@ test "cubic products match shift and xor" {
         assert sum.reduce() == expected
     }
 }
+
+/// One butterfly layer over blocks of two units, by shift and xor.
+priv fn slow_layer(mut x: [u64], at: u64, len: u64, twist: u64) {
+    for i in at..at + len / 2 {
+        x[i] ^= slow_product(twist, x[i + len / 2])
+        x[i + len / 2] ^= x[i]
+    }
+}
+
+test "merged layers match single layers" {
+    let rng = XorShift { state: 0x5bd1_e995_9d1b_58a7 }
+    for round in 0..96u64 {
+        let twists: [u64; 3] = [0; 3]
+        for i in 0..3u64 { twists[i] = edge_or_random(mut rng) }
+        // The first block of a layer pair, and single layers without a product.
+        if round % 4 == 0 {
+            twists[0] = 0
+            twists[1] = 0
+        }
+        let x: [u64; 64] = [0; 64]
+        for i in 0..64u64 { x[i] = edge_or_random(mut rng) }
+        let (single, slow) = (x, x)
+        radix4(mut x, twists[0], twists[1], twists[2])
+        radix2(mut single, twists[0])
+        radix2(mut single[..32], twists[1])
+        radix2(mut single[32..], twists[2])
+        slow_layer(mut slow, 0, 64, twists[0])
+        slow_layer(mut slow, 0, 32, twists[1])
+        slow_layer(mut slow, 32, 32, twists[2])
+        assert x == slow && single == slow
+    }
+}
+
+test "paired cubic products match single ones" {
+    let rng = XorShift { state: 0x2545_f491_4f6c_dd1d }
+    let weights: Vec<[u64; 3]> = Vec.new()
+    let words: Vec<u64> = Vec.new()
+    let (sum, expected) = (WidePair.zero(), Wide.default())
+    let inner: [u64; 3] = [0; 3]
+    for _ in 0..256u64 {
+        let v: [[u64; 3]; 4] = [[0; 3]; 4]
+        for i in 0..4u64 {
+            for j in 0..3u64 { v[i][j] = edge_or_random(mut rng) }
+        }
+        let (a, b) = (Pair.load(v, 0), Pair.load(v, 2))
+        let (c, d) = (slow_cubic(v[0], v[2]), slow_cubic(v[1], v[3]))
+        assert a.get() == (v[0], v[1])
+        assert a.xor(b).get() == (xor3(v[0], v[2]), xor3(v[1], v[3]))
+        assert WidePair.product(a, b).reduce().get() == (c, d)
+        assert Factor.new(v[3]).times(a).get() == (slow_cubic(v[0], v[3]), d)
+        sum = sum.xor(WidePair.product(a, b))
+        expected = expected.xor(Wide.product(v[0], v[2])).xor(Wide.product(v[1], v[3]))
+        weights.push(v[0])
+        words.push(v[1][0])
+        inner = xor3(inner, slow_cubic(v[0], [v[1][0], 0, 0]))
+    }
+    assert sum.total().reduce() == expected.reduce()
+    assert weighted_sum(words, WeightPair.prepare(weights)).reduce() == inner
+}
+
+priv fn elements(mut rng: XorShift, n: u64) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = []
+    for _ in 0..n {
+        let v: [u64; 3] = [0; 3]
+        for j in 0..3u64 { v[j] = edge_or_random(mut rng) }
+        out.push(v)
+    }
+    out
+}
+
+test "table kernels match one product at a time" {
+    let rng = XorShift { state: 0x0bad_cafe_f00d_1234 }
+    for n in [4u64, 8, 12, 64] {
+        let (a, b, x) = (elements(mut rng, n), elements(mut rng, n), elements(mut rng, 1)[0])
+        let (zero, factor): ([u64; 3], Factor) = ([0; 3], Factor.new(x))
+        let out: Vec<[u64; 3]> = Vec.filled(n / 2, zero)
+        fold_pairs(a, factor, mut out)
+        for i in 0..n / 2 { assert out[i] == xor3(a[2 * i], slow_cubic(x, xor3(a[2 * i], a[2 * i + 1]))) }
+        let split = a.clone()
+        split_tensor(mut split, factor)
+        let scaled = a.clone()
+        scale_half(mut scaled, x[0])
+        for i in 0..n / 2 {
+            let high = slow_cubic(x, a[i])
+            assert split[i + n / 2] == high && split[i] == xor3(a[i], high)
+            assert scaled[i] == a[i] && scaled[i + n / 2] == slow_cubic(a[i], [x[0], 0, 0])
+        }
+        let sum = b.clone()
+        add_scaled(a, factor, mut sum)
+        let (inner, constant, quadratic) = (zero, zero, zero)
+        for i in 0..n {
+            assert sum[i] == xor3(b[i], slow_cubic(x, a[i]))
+            inner = xor3(inner, slow_cubic(a[i], b[i]))
+            if i % 2 == 0 {
+                constant = xor3(constant, slow_cubic(a[i], b[i]))
+                quadratic = xor3(quadratic, slow_cubic(xor3(a[i], a[i + 1]), xor3(b[i], b[i + 1])))
+            }
+        }
+        assert inner_product(a, b).reduce() == inner
+        let round = pair_messages(a, b)
+        assert round[0].reduce() == constant && round[1].reduce() == quadratic
+    }
+    // The smallest tables that the prover scales.
+    let two = elements(mut rng, 2)
+    let first = two[0]
+    scale_half(mut two, 0x1b)
+    assert two[0] == first && two[1] == slow_cubic(first, [0x1b, 0, 0])
+}

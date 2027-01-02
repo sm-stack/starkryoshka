@@ -1,0 +1,874 @@
+/// The instruction tables, their bus flushes, and where every committed column sits in the stack.
+namespace leanvm_verifier
+
+/// The bus communicates tuples of `2^BUS_BITS` field elements.
+pub const BUS_BITS: u64 = 4
+
+/// A polynomial of degree at most 2 in a table's columns, sorted by monomial.
+@derive(Default, Show)
+pub struct Form { priv terms: Vec<Monomial> }
+
+/// A coefficient with its monomial: no column, one or two. The key orders 1 first, then `x_i` before
+/// every `x_i x_j`.
+@derive(Copy, Show)
+priv struct Monomial { key: u64, coefficient: E }
+
+/// The columns of a monomial.
+@derive(Copy, Eq, Show)
+pub struct Columns { pub at: [u64; 2], pub degree: u64 }
+
+priv fn Form.term(key: u64, coefficient: E) -> Form { Form { terms: [Monomial { key, coefficient }] } }
+
+pub fn Form.add_scaled(mut f: Form, other: Form, weight: E) needs { Trace } {
+    let (out, at) = (Vec.with_capacity<Monomial>(f.terms.len() + other.terms.len()), 0u64)
+    for term in other.terms {
+        while at < f.terms.len() && f.terms[at].key < term.key {
+            out.push(f.terms[at])
+            at += 1
+        }
+        let old = E.ZERO
+        if at < f.terms.len() && f.terms[at].key == term.key {
+            old = f.terms[at].coefficient
+            at += 1
+        }
+        out.push(Monomial { key: term.key, coefficient: old.add(weight.mul(term.coefficient)) })
+    }
+    for i in at..f.terms.len() { out.push(f.terms[i]) }
+    f.terms = move out
+}
+
+/// The sum of two forms.
+priv fn Form.plus(move f: Form, other: Form) -> Form needs { Trace } {
+    f.add_scaled(other, E.ONE)
+    f
+}
+
+/// The sum of the forms, the zero polynomial if there is none.
+priv fn Form.sum(forms: [Form]) -> Form needs { Trace } {
+    let out = Form.default()
+    for f in forms { out.add_scaled(f, E.ONE) }
+    out
+}
+
+/// How many monomials it has.
+pub fn Form.len(f: Form) -> u64 { f.terms.len() }
+
+/// The columns and the coefficient of monomial `i`.
+pub fn Form.monomial(f: Form, i: u64) -> (Columns, E) {
+    let term = f.terms[i]
+    let (high, low) = (term.key >> 32, term.key & 0xffff_ffff)
+    let degree = if high == 0 { 0u64 } else if low == 0 { 1 } else { 2 }
+    (Columns { at: [high.saturating_sub(1), low.saturating_sub(1)], degree }, term.coefficient)
+}
+
+pub fn Form.evaluate(f: Form, column: [E]) -> E needs { Trace } {
+    let out = E.ZERO
+    for i in 0..f.len() {
+        let (columns, acc) = f.monomial(i)
+        for k in 0..columns.degree { acc = acc.mul(column[columns.at[k]]) }
+        out = out.add(acc)
+    }
+    out
+}
+
+/// One block of a bus side, always owned by a table. The three blocks no table owns are the framework.
+pub struct BusBlock {
+    /// The owner's height: the block spans `2^log_rows` rows.
+    pub log_rows: u64
+    /// Of which the first `rows` flush, the rest being padding rows, whose leaves are 1.
+    pub rows: u64
+    /// The tuple flushed, over the owner's own local column indices. It stays symbolic until its table
+    /// sumcheck.
+    pub coordinates: Vec<Form>
+    /// Whose block it is, by opcode.
+    pub owner: u64
+}
+
+/// The proof system's version, leading the Fiat-Shamir IV's preimage so that no two versions share a
+/// transcript. Its length is fixed and Keccak's padding binds the preimage's, so the bytecode that
+/// follows needs no length field of its own. Nothing derives it from the constants below. It stays
+/// `leanvm-v1` until leanVM ships on Ethereum.
+pub const TAG: str = "leanvm-v1"
+
+// The columns no instruction table owns. They come first in the global column numbering, the tables
+// after.
+pub const NUM_GLOBAL_COLUMNS: u64 = 6
+pub const MEMORY_0: u64 = 0
+pub const MEMORY_1: u64 = 1
+pub const MEMORY_2: u64 = 2
+pub const MEMORY_FINAL_COUNTERS: u64 = 3
+pub const BYTECODE_FINAL_COUNTERS: u64 = 4
+pub const QKECCAK: u64 = 5
+
+pub const K_BITS: u64 = 64
+
+/// The Keccak reduction commits a step's state every `KECCAK_DEPTH` rounds but the output, a lane per
+/// slot of `q_keccak` and a word per step: lane `l` of the state after `KECCAK_DEPTH * m` rounds is slot
+/// `25 m + l`.
+pub const KECCAK_DEPTH: u64 = 12
+/// The reduction is sized for at least one block of 512 steps.
+pub const KECCAK_MIN_STEPS_LOG: u64 = 9
+
+/// Every size a proof announces or commits is at most `2^30`: a table's rows, the memory, the bytecode
+/// and the stack.
+pub const MAX_TABLE_LOG: u64 = 30
+/// The least memory a proof announces, as a log: the public input's two cells.
+pub const MIN_LOG_MEMORY: u64 = 1
+pub const MAX_LOG_MEMORY: u64 = 30
+/// The largest bytecode, as a log of its instructions.
+pub const MAX_LOG_BYTECODE: u64 = 30
+/// The PCS's least stack, as a log.
+pub const MIN_STACKED_LOG: u64 = 16
+pub const MAX_STACKED_LOG: u64 = 30
+
+pub struct Layout {
+    pub log_memory: u64
+    pub log_bytecode: u64
+    pub tables: Vec<Table>
+    pub push: Vec<BusBlock>
+    pub pull: Vec<BusBlock>
+    pub count: Vec<BusBlock>
+    /// Where each column sits, none for a column nothing commits: the `KECCAK` output and input words.
+    pub placements: Vec<Option<Placement>>
+    pub stack_log: u64
+    /// The level-0 lanes the commitment encodes ([[committed_lanes]]).
+    pub stack_lanes: u64
+    pub table_log_heights: Vec<u64>
+    pub keccak: KeccakShape
+}
+
+/// The names of a space-separated list.
+priv fn names_of(list: str) -> Vec<str> { list.split(" ") }
+
+/// The index of the column `name` in a space-separated list. Traps if it is not there.
+priv fn column(list: str, name: str) -> u64 {
+    let (names, i) = (names_of(list), 0u64)
+    while names[i] != name { i += 1 }
+    i
+}
+
+/// The indices of the columns `names`, both lists separated by spaces.
+priv fn cols(list: str, names: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for name in names_of(names) { out.push(column(list, name)) }
+    out
+}
+
+pub fn gpow(index: u64) -> E needs { Trace } { E.GEN.pow(index) }
+
+pub fn constant(value: E) -> Form { Form.term(0, value) }
+
+priv fn col(index: u64, exponent: u64) -> Form needs { Trace } { Form.term((index + 1) << 32, gpow(exponent)) }
+
+priv fn prod(a: u64, b: u64, exponent: u64) -> Form needs { Trace } {
+    Form.term((std.num.min(a, b) + 1) << 32 | (std.num.max(a, b) + 1), gpow(exponent))
+}
+
+/// The VM state's domain separator, the first coordinate of its bus tuples: `g^0` (sec:arith).
+pub const SEP_STATE: E = E.ONE
+/// Memory's domain separator, the first coordinate of its bus tuples: `g^1` (sec:arith).
+pub const SEP_MEM: E = E.GEN
+/// Bytecode's domain separator, the first coordinate of its bus tuples: `g^2` (sec:arith).
+pub const SEP_BYTECODE: E = E.new(4, 0, 0)
+/// The constraints' domain separator: `g^3` (sec:m3).
+pub const SEP_CONSTRAINT: E = E.new(8, 0, 0)
+
+/// A table's pushed and pulled tuples, each a coordinate list, in one order.
+@derive(Default)
+pub struct Flushes { pub push: Vec<Vec<Form>>, pub pull: Vec<Vec<Form>> }
+
+priv fn Flushes.pair(mut f: Flushes, move push: Vec<Form>, move pull: Vec<Form>) {
+    f.push.push(move push)
+    f.pull.push(move pull)
+}
+
+priv fn Flushes.state_derived(mut f: Flushes, pc: u64, fp: u64, move npc: Form, move nfp: Form) needs { Trace } {
+    f.pair([constant(SEP_STATE), move npc, move nfp], [constant(SEP_STATE), col(pc, 0), col(fp, 0)])
+}
+
+priv fn Flushes.state_step(mut f: Flushes, pc: u64, fp: u64) needs { Trace } {
+    f.state_derived(pc, fp, col(pc, 1), col(fp, 0))
+}
+
+/// A push of `constraints` and a pull of as many zeros, under their own separator: the bus balances only
+/// if every constraint vanishes on every executed row (sec:constraints).
+priv fn Flushes.constraints(mut f: Flushes, constraints: [Form]) {
+    let (push, pull): (Vec<Form>, Vec<Form>) = ([constant(SEP_CONSTRAINT)], [constant(SEP_CONSTRAINT)])
+    for c in constraints {
+        push.push(c.clone())
+        pull.push(constant(E.ZERO))
+    }
+    f.pair(move push, move pull)
+}
+
+/// A pull at `count` and a push at `counter`, the same otherwise.
+priv fn Flushes.counted(
+    mut f: Flushes, separator: E, address: Form, move counter: Form, count: u64, suffix: [Form],
+) needs { Trace } {
+    let push: Vec<Form> = [constant(separator), address.clone(), move counter]
+    let pull: Vec<Form> = [constant(separator), address.clone(), col(count, 0)]
+    for x in suffix {
+        push.push(x.clone())
+        pull.push(x.clone())
+    }
+    f.pair(move push, move pull)
+}
+
+priv fn Flushes.bytecode(mut f: Flushes, pc: u64, count: u64, opcode: u64, operands: [Form]) needs { Trace } {
+    let suffix: Vec<Form> = [constant(gpow(opcode))]
+    for x in operands { suffix.push(x.clone()) }
+    f.counted(SEP_BYTECODE, col(pc, 0), col(count, 1), count, suffix)
+}
+
+priv fn Flushes.memory(mut f: Flushes, address: Form, count: u64, values: [Form]) needs { Trace } {
+    f.counted(SEP_MEM, address, col(count, 1), count, values)
+}
+
+/// `memory` when one of the columns `flags`, at most one of which is 1, is: the push's counter is
+/// `count (1 + flag (g + 1))`, `g count`, an access, or `count`, which cancels the pull and touches no
+/// cell.
+priv fn Flushes.memory_if_any(mut f: Flushes, flags: [u64], address: Form, count: u64, values: [Form]) needs { Trace } {
+    let terms: Vec<Form> = [col(count, 0)]
+    for flag in flags {
+        terms.push(prod(flag, count, 1))
+        terms.push(prod(flag, count, 0))
+    }
+    f.counted(SEP_MEM, address, Form.sum(terms), count, values)
+}
+
+/// The cell's limbs are the named columns, the missing high ones zero.
+priv fn Flushes.memory_cols(mut f: Flushes, address: Form, count: u64, columns: [u64]) needs { Trace } {
+    let values: Vec<Form> = Vec.new()
+    for limb in 0..3u64 { values.push(if limb < columns.len() { col(columns[limb], 0) } else { constant(E.ZERO) }) }
+    f.memory(address, count, values)
+}
+
+/// One instruction's table: its columns and its bus flushes.
+pub struct Table {
+    /// Also its index in the table list, so `g^opcode` is its bytecode tag.
+    pub opcode: u64
+    pub columns: Vec<str>
+    /// The row a padding row holds.
+    pub padding: Vec<E>
+    pub flushes: Flushes
+}
+
+pub fn Table.width(t: Table) -> u64 { t.columns.len() }
+
+priv fn Table.count_columns(t: Table) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..t.width() {
+        if t.columns[i].starts_with("cnt") { out.push(i) }
+    }
+    out
+}
+
+/// Each product lane's terms `va_j vb_k`, as `3 j + k`: `y^3 = y + 1`.
+priv fn tower_lane(lane: u64) -> Vec<u64> {
+    if lane == 0 { [0, 5, 7] } else if lane == 1 { [1, 3, 5, 7, 8] } else { [2, 4, 6, 8] }
+}
+
+priv fn flushes_arith(opcode: u64, multiply: bool) -> Flushes needs { Trace } {
+    let c = cols(ARITH_COLUMNS, "pc fp o_a o_b o_c cnt_a cnt_b cnt_c cnt_bc")
+    let (pc, fp) = (c[0], c[1])
+    let va = cols(ARITH_COLUMNS, "va_0 va_1 va_2")
+    let vb = cols(ARITH_COLUMNS, "vb_0 vb_1 vb_2")
+    let f = Flushes.default()
+    f.state_step(pc, fp)
+    f.bytecode(pc, c[8], opcode, [col(c[2], 0), col(c[3], 0), col(c[4], 0), constant(E.ZERO), constant(E.ZERO)])
+    f.memory_cols(prod(fp, c[2], 0), c[5], va)
+    f.memory_cols(prod(fp, c[3], 0), c[6], vb)
+    let result: Vec<Form> = Vec.new()
+    for i in 0..3u64 {
+        if multiply {
+            let terms: Vec<Form> = Vec.new()
+            for jk in tower_lane(i) { terms.push(prod(va[jk / 3], vb[jk % 3], 0)) }
+            result.push(Form.sum(terms))
+        } else {
+            result.push(col(va[i], 0).plus(col(vb[i], 0)))
+        }
+    }
+    f.memory(prod(fp, c[4], 0), c[7], result)
+    f
+}
+
+priv fn flushes_set() -> Flushes needs { Trace } {
+    let c = cols(SET_COLUMNS, "pc fp o cnt cnt_bc")
+    let k = cols(SET_COLUMNS, "k_0 k_1 k_2")
+    let f = Flushes.default()
+    f.state_step(c[0], c[1])
+    f.bytecode(c[0], c[4], OP_SET, [col(c[2], 0), col(k[0], 0), col(k[1], 0), col(k[2], 0), constant(E.ZERO)])
+    f.memory_cols(prod(c[1], c[2], 0), c[3], k)
+    f
+}
+
+priv fn flushes_deref() -> Flushes needs { Trace } {
+    let c = cols(DEREF_COLUMNS, "pc fp o1 o2 o3 f_pc f_fp ptr")
+    let (pc, fp, f_pc, f_fp, ptr) = (c[0], c[1], c[5], c[6], c[7])
+    let n = cols(DEREF_COLUMNS, "cnt_ptr cnt_target cnt_local cnt_bc")
+    let v3 = cols(DEREF_COLUMNS, "v3_0 v3_1 v3_2")
+    // v2 = (1 + f_pc + f_fp) v3 + f_pc (g^2 pc) + f_fp fp, lane-wise: only the low lane takes the two
+    // K-valued sources.
+    let store: Vec<Form> = Vec.new()
+    for i in 0..3u64 {
+        let terms: Vec<Form> = [col(v3[i], 0), prod(f_pc, v3[i], 0), prod(f_fp, v3[i], 0)]
+        if i == 0 {
+            terms.push(prod(f_pc, pc, 2))
+            terms.push(prod(f_fp, fp, 0))
+        }
+        store.push(Form.sum(terms))
+    }
+    let f = Flushes.default()
+    f.state_step(pc, fp)
+    f.bytecode(pc, n[3], OP_DEREF, [col(c[2], 0), col(c[3], 0), col(c[4], 0), col(f_pc, 0), col(f_fp, 0)])
+    f.memory_cols(prod(fp, c[2], 0), n[0], [ptr])
+    f.memory(prod(ptr, c[3], 0), n[1], store)
+    f.memory_cols(prod(fp, c[4], 0), n[2], v3)
+    f
+}
+
+priv fn flushes_jump() -> Flushes needs { Trace } {
+    let c = cols(JUMP_COLUMNS, "pc fp o_c o_d o_f v_cond v_pc v_fp b")
+    let (pc, fp, cond, dest, frame, b) = (c[0], c[1], c[5], c[6], c[7], c[8])
+    let n = cols(JUMP_COLUMNS, "cnt_c cnt_d cnt_f cnt_bc w")
+    let f = Flushes.default()
+    // next_pc = b dest + (b+1) g pc, next_fp = b frame + (b+1) fp, both derived.
+    f.state_derived(
+        pc, fp,
+        prod(b, dest, 0).plus(prod(b, pc, 1)).plus(col(pc, 1)),
+        prod(b, frame, 0).plus(prod(b, fp, 0)).plus(col(fp, 0)),
+    )
+    f.bytecode(pc, n[3], OP_JUMP, [col(c[2], 0), col(c[3], 0), col(c[4], 0), constant(E.ZERO), constant(E.ZERO)])
+    f.memory_cols(prod(fp, c[2], 0), n[0], [cond])
+    f.memory_cols(prod(fp, c[3], 0), n[1], [dest])
+    f.memory_cols(prod(fp, c[4], 0), n[2], [frame])
+    // b + cond w and cond (b+1) force b = [cond != 0]: cond != 0 gives b = 1 by the second, cond = 0
+    // gives b = 0 by the first.
+    f.constraints([col(b, 0).plus(prod(cond, n[4], 0)), prod(cond, b, 0).plus(col(cond, 0))])
+    f
+}
+
+/// The lanes of a memory cell's two limbs, none marking a limb that holds no lane.
+@derive(Copy, Eq, Show)
+pub struct CellLanes { pub lo: Option<u64>, pub hi: Option<u64> }
+
+/// The lanes cell `cell` of a state's thirteen holds: the rate in the even layout or the odd one, then
+/// the capacity, lanes 17..25 two to a cell. The even layout is lanes 0..16 two to a cell then lane 16 in
+/// a low limb, the odd one lane 0 in a high limb then lanes 1..17 two to a cell. A `KECCAK` reads its
+/// message cells and its capacity cells as such a state's, and writes one under `state`.
+pub fn keccak_cell_lanes(odd: bool, cell: u64) -> CellLanes {
+    if !odd && cell < 8 { return CellLanes { lo: .Some(2 * cell), hi: .Some(2 * cell + 1) } }
+    if !odd && cell == 8 { return CellLanes { lo: .Some(16), hi: .None } }
+    if cell == 0 { return CellLanes { lo: .None, hi: .Some(0) } }
+    CellLanes { lo: .Some(2 * cell - 1), hi: .Some(2 * cell) }
+}
+
+/// The local column holding input bytes `[from, to)` under `val` from its byte `at`: the input lane if it
+/// is the whole lane, else a value word. None for an empty run.
+priv fn value_column(from: u64, to: u64, at: u64) -> Option<u64> {
+    if from >= to { return .None }
+    if from % 8 == 0 && to == from + 8 && at == 0 { return .Some(KECCAK_IN + from / 8) }
+    .Some(KECCAK_INW + value_word(from, to, at))
+}
+
+/// What limb `high` of message cell `cell` adds under `val` to the lane its layout puts there: the column
+/// of the lane's value bytes ([[VALUE_AT]]), which cancel, so memory holds zero there. `val` is only on
+/// even rows.
+pub fn keccak_limb_terms(cell: u64, high: bool) -> Option<u64> {
+    let lanes = keccak_cell_lanes(false, cell)
+    let .Some(lane) = (if high { lanes.hi } else { lanes.lo }) else { return .None }
+    let from = std.num.max(8 * lane, VALUE_AT[0])
+    value_column(from, std.num.min(8 * lane + 8, VALUE_AT[1] + VALUE_BYTES), from % 8)
+}
+
+/// The column limb `high` of cell `k` of the two value slots holds under `val`, none for zero: slot `x_s`
+/// (cells `2s`, `2s + 1`) holds input bytes `VALUE_AT[s]..` at its bytes `0..VALUE_BYTES`, zero from there
+/// to byte 32.
+pub fn keccak_slot_limb(k: u64, high: bool) -> Option<u64> {
+    let from = VALUE_AT[k / 2] + 16 * (k % 2) + (if high { 8u64 } else { 0 })
+    value_column(from, std.num.min(from + 8, VALUE_AT[k / 2] + VALUE_BYTES), 0)
+}
+
+/// The cells a placed write at byte `o` writes: those holding its bytes `o..o + VALUE_BYTES`.
+pub fn placed_cells(o: u64) -> u64 { (o + VALUE_BYTES + 15) / 16 }
+
+/// Under the placed write `place = 2c`, the local columns whose sum is limb `k` of the cells written,
+/// value byte `j` at their byte `2c + j`: the output's window over the limb, and its other bytes: below the
+/// value `fill_b` (a whole limb) or `part_b`'s low bytes, past it `part_a` less its low bytes or `fill_a`
+/// (a whole limb).
+pub fn keccak_place_limb(c: u64, k: u64) -> Vec<u64> {
+    let (o, from, to) = (2 * c, 8 * k, 8 * k + 8)
+    if to <= o { return [KECCAK_FILL_B_COL] }
+    if from >= o + VALUE_BYTES { return [KECCAK_FILL_A_COL] }
+    let (below, past) = (o.saturating_sub(from), to.saturating_sub(o + VALUE_BYTES))
+    let out: Vec<u64> = [KECCAK_OUT + window_word(from + 8 - o)]
+    if below > 0 { out.push(KECCAK_INW + IW_PART_LO + below / 2 - 1) }
+    if past > 0 {
+        out.push(KECCAK_PART_A_COL)
+        if past < 8 { out.push(KECCAK_INW + IW_PART_LO + 3 + (8 - past) / 2 - 1) }
+    }
+    out
+}
+
+/// A cell limb holding the column `even` in the even layout and `odd` in the odd one, as `flag` selects:
+/// `a + flag (a + b)`, a missing lane being the column `missing`, or zero.
+priv fn layout_limb(even: Option<u64>, odd: Option<u64>, flag: u64, missing: Option<u64>) -> Form needs { Trace } {
+    let (a, b) = (if even.is_some() { even } else { missing }, if odd.is_some() { odd } else { missing })
+    if a == b { return zero_or(a) }
+    let terms: Vec<Form> = Vec.new()
+    if a is .Some(x) {
+        terms.push(col(x, 0))
+        terms.push(prod(flag, x, 0))
+    }
+    if b is .Some(x) { terms.push(prod(flag, x, 0)) }
+    Form.sum(terms)
+}
+
+/// The column, or zero.
+priv fn zero_or(a: Option<u64>) -> Form needs { Trace } {
+    match a {
+        .Some(x) => col(x, 0)
+        .None => constant(E.ZERO)
+    }
+}
+
+/// `base` past the lane, if there is one.
+priv fn past(base: u64, lane: Option<u64>) -> Option<u64> {
+    match lane {
+        .Some(l) => Option.Some(base + l)
+        .None => Option.None
+    }
+}
+
+/// A lane read under the input layout, plus what `val` adds.
+priv fn read_limb(even: Option<u64>, odd: Option<u64>, cell: u64, high: bool) -> Form needs { Trace } {
+    let base = layout_limb(past(KECCAK_IN, even), past(KECCAK_IN, odd), KECCAK_INW + KECCAK_FLAG_IN_ODD, .Some(KECCAK_FILL_COL))
+    let terms: Vec<Form> = Vec.new()
+    if keccak_limb_terms(cell, high) is .Some(c) { terms.push(prod(KECCAK_INW + KECCAK_FLAG_VAL, c, 0)) }
+    base.plus(Form.sum(terms))
+}
+
+/// Limb `k` written, which trades its default, `base`, for [[keccak_place_limb]]'s terms under a placed
+/// write. Those assume the even layout: [[keccak_flags_are_valid]] allows `out_odd` only with `state`.
+priv fn placed(move base: Form, k: u64) -> Form needs { Trace } {
+    for c in 0..8u64 {
+        if k >= 2 * placed_cells(2 * c) { continue }
+        let flag = KECCAK_INW + KECCAK_FLAG_PLACE + c
+        base = base.plus(prod(flag, KECCAK_OUT + k, 0))
+        let terms: Vec<Form> = Vec.new()
+        for x in keccak_place_limb(c, k) { terms.push(prod(flag, x, 0)) }
+        base = base.plus(Form.sum(terms))
+    }
+    base
+}
+
+priv fn flushes_keccak() -> Flushes needs { Trace } {
+    let c = cols(KECCAK_HEAD, "pc fp F fill o_tail o_b8 o_cap o_out o_x0 o_x1 o_m0 o_m1 o_m2 o_m3")
+    let (pc, fp) = (c[0], c[1])
+    let (o_tail, o_b8, o_cap, o_out) = (c[4], c[5], c[6], c[7])
+    let f = Flushes.default()
+    f.state_step(pc, fp)
+    let operands: Vec<Form> = Vec.new()
+    for i in [c[10], c[11], c[12], c[13], o_tail, o_b8, o_cap, o_out, c[8], c[9], c[2]] { operands.push(col(i, 0)) }
+    f.bytecode(pc, KECCAK_CNT_BC, OP_KECCAK, operands)
+    // The cells read: the nine message cells, each holding its lanes in the layout `in_odd` names (a limb
+    // with no lane `fill`) plus `keccak_limb_terms`, then the four capacity cells, then the two value
+    // slots' four cells.
+    for cell in 0..KECCAK_STATE_CELLS {
+        let (even, odd) = (keccak_cell_lanes(false, cell), keccak_cell_lanes(true, cell))
+        let address = if cell < 4 {
+            prod(fp, c[10 + cell], 0)
+        } else if cell < 8 {
+            prod(fp, o_tail, cell - 4)
+        } else if cell == 8 {
+            prod(fp, o_b8, 0)
+        } else {
+            prod(fp, o_cap, cell - KECCAK_READS)
+        }
+        let (lo, hi) = (read_limb(even.lo, odd.lo, cell, false), read_limb(even.hi, odd.hi, cell, true))
+        f.memory(address, KECCAK_CNT + cell, [move lo, move hi, constant(E.ZERO)])
+    }
+    for k in 0..KECCAK_SLOT_CELLS {
+        let values: Vec<Form> = Vec.new()
+        for high in [false, true] {
+            values.push(match keccak_slot_limb(k, high) {
+                .Some(x) => prod(KECCAK_INW + KECCAK_FLAG_VAL, x, 0)
+                .None => constant(E.ZERO)
+            })
+        }
+        values.push(constant(E.ZERO))
+        f.memory(prod(fp, c[8 + k / 2], k % 2), KECCAK_CNT + KECCAK_STATE_CELLS + k, values)
+    }
+    // The writes, in one mode: under `state` all thirteen cells and under `two` the first two, in the
+    // layout `out_odd` names, a limb with no lane zero. Under a placed write `place = 2c` the output's 20
+    // bytes at byte 2c and the cells' other bytes from the fills. Cells 0 and 1 always, cell 2 under
+    // `state` or a three-cell placed write, the rest under `state`.
+    let state = KECCAK_INW + KECCAK_FLAG_STATE
+    let three: Vec<u64> = [state]
+    for k in 0..8u64 {
+        if placed_cells(2 * k) == 3 { three.push(KECCAK_INW + KECCAK_FLAG_PLACE + k) }
+    }
+    let base = KECCAK_CNT + KECCAK_READ_CELLS
+    let out_odd = KECCAK_INW + KECCAK_FLAG_OUT_ODD
+    for cell in 0..KECCAK_STATE_CELLS {
+        let (even, odd) = (keccak_cell_lanes(false, cell), keccak_cell_lanes(true, cell))
+        let lo = layout_limb(past(KECCAK_OUT, even.lo), past(KECCAK_OUT, odd.lo), out_odd, .None)
+        let hi = layout_limb(past(KECCAK_OUT, even.hi), past(KECCAK_OUT, odd.hi), out_odd, .None)
+        let address = prod(fp, o_out, cell)
+        let values: Vec<Form> = [placed(move lo, 2 * cell), placed(move hi, 2 * cell + 1), constant(E.ZERO)]
+        if cell < 2 {
+            f.memory(address, base + cell, values)
+        } else if cell == 2 {
+            f.memory_if_any(three, address, base + cell, values)
+        } else {
+            f.memory_if_any([state], address, base + cell, values)
+        }
+    }
+    f
+}
+
+pub const OP_XOR: u64 = 0
+pub const OP_MUL: u64 = 1
+pub const OP_SET: u64 = 2
+pub const OP_DEREF: u64 = 3
+pub const OP_JUMP: u64 = 4
+pub const OP_KECCAK: u64 = 5
+pub const N_TABLES: u64 = 6
+
+const ARITH_COLUMNS: str = "pc fp o_a o_b o_c va_0 va_1 va_2 vb_0 vb_1 vb_2 cnt_a cnt_b cnt_c cnt_bc"
+const SET_COLUMNS: str = "pc fp o k_0 k_1 k_2 cnt cnt_bc"
+const DEREF_COLUMNS: str = "pc fp o1 o2 o3 f_pc f_fp ptr v3_0 v3_1 v3_2 cnt_ptr cnt_target cnt_local cnt_bc"
+const JUMP_COLUMNS: str = "pc fp o_c o_d o_f v_cond v_pc v_fp cnt_c cnt_d cnt_f cnt_bc w b"
+/// KECCAK's columns: these, then the input lanes `in_l` (q_keccak's slots), the output words
+/// ([[output_words]]), the input words ([[input_words]]: the flags, bits of `F`, then words of the input
+/// lanes, `part_b` and `part_a`), a read count `cnt_c` for each cell read (the nine message cells, the four
+/// capacity cells, the two value slots' four) then each written, and `cnt_bc`. Only the head and the counts
+/// are committed: an input lane is a slot of q_keccak, and the output and input words' claims go to the
+/// Keccak reduction. The first 14 head columns ride q_keccak's spare slots, `F`, `part_b` and `part_a` at
+/// [[FLAG_SLOT]], [[PART_B_SLOT]] and [[PART_A_SLOT]]. A placed write's other bytes: `fill_b` and `part_b`
+/// below the value, `part_a` and `fill_a` past it ([[keccak_place_limb]]). `fill` is a read's limb with no
+/// lane.
+const KECCAK_HEAD: str = "pc fp F part_b part_a o_m0 o_m1 o_m2 o_m3 o_tail o_b8 o_cap o_out o_x0 o_x1 fill fill_b fill_a"
+/// The message cells a `KECCAK` reads: a block's nine.
+pub const KECCAK_READS: u64 = 9
+/// The capacity cells a `KECCAK` reads, lanes 17..25 two to a cell.
+pub const KECCAK_CAP_CELLS: u64 = 4
+/// The cells a state takes in memory, which a `KECCAK` under `state` writes: its rate in a layout, then its
+/// capacity.
+pub const KECCAK_STATE_CELLS: u64 = KECCAK_READS + KECCAK_CAP_CELLS
+/// The cells of a `KECCAK`'s two value slots, two each.
+pub const KECCAK_SLOT_CELLS: u64 = 4
+/// The cells a `KECCAK` reads: a state's, then the value slots'.
+pub const KECCAK_READ_CELLS: u64 = KECCAK_STATE_CELLS + KECCAK_SLOT_CELLS
+/// `KECCAK`'s flags, bit `k` of its flag word `F`: the message cells' layout, the written state's, the value
+/// slots read, then the write mode, exactly one: the state, its first two cells (`two`), or one of the eight
+/// placed writes, `place = 2c` at `KECCAK_FLAG_PLACE + c`.
+pub const KECCAK_FLAG_IN_ODD: u64 = 0
+pub const KECCAK_FLAG_OUT_ODD: u64 = 1
+/// Input bytes 42 to 62 and 62 to 82 are the values in the slots `o_x0` and `o_x1`.
+pub const KECCAK_FLAG_VAL: u64 = 2
+pub const KECCAK_FLAG_STATE: u64 = 3
+pub const KECCAK_FLAG_TWO: u64 = 4
+pub const KECCAK_FLAG_PLACE: u64 = 5
+pub const KECCAK_FLAGS: u64 = 13
+// Indices in KECCAK_HEAD. A test checks them.
+/// The columns of the flag word and of a placed write's partial fills.
+pub const KECCAK_FLAG_COL: u64 = 2
+pub const KECCAK_PART_B_COL: u64 = 3
+pub const KECCAK_PART_A_COL: u64 = 4
+/// The columns of the read limb with no lane and of a placed write's whole limbs below and past its value.
+pub const KECCAK_FILL_COL: u64 = 15
+pub const KECCAK_FILL_B_COL: u64 = 16
+pub const KECCAK_FILL_A_COL: u64 = 17
+pub const KECCAK_IN: u64 = 18
+pub const KECCAK_OUT: u64 = KECCAK_IN + STATE_LANES
+pub const KECCAK_INW: u64 = KECCAK_OUT + OUTPUT_WORDS
+pub const KECCAK_CNT: u64 = KECCAK_INW + INPUT_WORDS
+/// Read counts: the cells read (the message cells, the capacity cells, the value slots'), then a state's
+/// cells written.
+pub const KECCAK_COUNTS: u64 = KECCAK_READ_CELLS + KECCAK_STATE_CELLS
+const KECCAK_CNT_BC: u64 = KECCAK_CNT + KECCAK_COUNTS
+
+/// The local KECCAK column riding spare slot `k` ([[keccak_column]]): its committed columns in local order,
+/// the head's then the read counts.
+pub fn spare_local(k: u64) -> u64 { if k < KECCAK_IN { k } else { KECCAK_CNT + (k - KECCAK_IN) } }
+
+/// Slots of the run the committed states occupy, and the ones they leave over.
+pub const QKECCAK_SLOTS: u64 = STATE_LANES * (ROUNDS / KECCAK_DEPTH)
+pub const QKECCAK_SPARE: u64 = 64 - QKECCAK_SLOTS
+
+/// The slot of `q_keccak` the global column `column` is, if it is one: an input lane (slot = lane), or one of
+/// the KECCAK table's own columns riding a slot past the committed states. The layers weigh none of those
+/// spare slots, and the input-word claim weighs only the three holding `F`, `part_b` and `part_a`, each
+/// exactly its column. So the stack carries those columns there rather than a block of zeros and a block of
+/// its own.
+pub fn qkeccak_slot(column: u64) -> Option<u64> {
+    if column < GLOBAL_COLUMN_BASES[OP_KECCAK] { return .None }
+    let local = column - GLOBAL_COLUMN_BASES[OP_KECCAK]
+    for k in 0..QKECCAK_SPARE {
+        if spare_local(k) == local { return .Some(QKECCAK_SLOTS + k) }
+    }
+    if local >= KECCAK_IN && local < KECCAK_OUT { .Some(local - KECCAK_IN) } else { .None }
+}
+
+/// A KECCAK column with no block of its own in the stack.
+@derive(Copy, Eq, Show)
+pub enum KeccakColumn {
+    /// A column whose words are `q_keccak`'s slot `s`, so a claim on it is a claim on that slot: an input lane
+    /// (slot = lane), or one of the columns riding the spare slots ([[qkeccak_slot]]).
+    Slot(u64)
+    /// A column with no words in the commitment: an output word or an input word, whose claims the Keccak
+    /// reduction takes on.
+    Virtual
+}
+
+pub fn KeccakColumn.is_virtual(c: KeccakColumn) -> bool { c == .Virtual }
+
+/// The global column `column` as a KECCAK column with no block of its own in the stack, if it is one: the
+/// columns [[stacked_blocks]] leaves out.
+pub fn keccak_column(column: u64) -> Option<KeccakColumn> {
+    if qkeccak_slot(column) is .Some(slot) { return .Some(.Slot(slot)) }
+    let base = GLOBAL_COLUMN_BASES[OP_KECCAK]
+    if column >= base + KECCAK_OUT && column < base + KECCAK_CNT { .Some(.Virtual) } else { .None }
+}
+
+priv fn keccak_columns() -> Vec<str> {
+    let out = names_of(KECCAK_HEAD)
+    for i in 0..STATE_LANES { out.push("in_$i") }
+    for i in 0..OUTPUT_WORDS { out.push("out_$i") }
+    for i in 0..INPUT_WORDS { out.push("inw_$i") }
+    for i in 0..KECCAK_COUNTS { out.push("cnt_$i") }
+    out.push("cnt_bc")
+    out
+}
+
+priv fn table(opcode: u64, move columns: Vec<str>, move flushes: Flushes) -> Table {
+    Table { opcode, padding: Vec.filled(columns.len(), E.ZERO), columns: move columns, flushes: move flushes }
+}
+
+pub fn tables() -> Vec<Table> needs { Trace } {
+    let keccak = table(OP_KECCAK, keccak_columns(), flushes_keccak())
+    // A padding row is zero, but for KECCAK's output words: a padding row permutes zeros.
+    let output: [u64; 25] = [0; 25]
+    keccak_f(mut output)
+    let words = output_words(output)
+    for w in 0..OUTPUT_WORDS { keccak.padding[KECCAK_OUT + w] = E.new(words[w], 0, 0) }
+    [
+        table(OP_XOR, names_of(ARITH_COLUMNS), flushes_arith(OP_XOR, false)),
+        table(OP_MUL, names_of(ARITH_COLUMNS), flushes_arith(OP_MUL, true)),
+        table(OP_SET, names_of(SET_COLUMNS), flushes_set()),
+        table(OP_DEREF, names_of(DEREF_COLUMNS), flushes_deref()),
+        table(OP_JUMP, names_of(JUMP_COLUMNS), flushes_jump()),
+        move keccak,
+    ]
+}
+
+pub const TABLE_WIDTHS: [u64; 6] = [15, 15, 8, 15, 14, KECCAK_CNT_BC + 1]
+pub const GLOBAL_COLUMN_BASES: [u64; 6] = [6, 21, 36, 44, 59, 73]
+
+/// Every column, the shared ones then each table's, at [[GLOBAL_COLUMN_BASES]].
+pub const N_COLUMNS: u64 = 73 + KECCAK_CNT_BC + 1
+
+/// Each table's least log height: 0, but the Keccak reduction's block of steps for KECCAK.
+pub const TABLE_LOG_FLOORS: [u64; 6] = [0, 0, 0, 0, 0, KECCAK_MIN_STEPS_LOG]
+
+priv fn keccak_shape(table_log_heights: [u64]) -> KeccakShape fails { VerifierError } {
+    if table_log_heights.len() <= OP_KECCAK { fail .AnnouncedTableSizes }
+    KeccakShape { log_steps: table_log_heights[OP_KECCAK], depth: KECCAK_DEPTH }
+}
+
+/// A table's height is the least power of two holding its rows, floored at its minimum.
+pub fn table_log_heights(table_rows: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..std.num.min(table_rows.len(), N_TABLES) {
+        out.push(std.num.max(log2_ceil(table_rows[i]), TABLE_LOG_FLOORS[i]))
+    }
+    out
+}
+
+/// The tables' blocks on the three sides of the bus.
+priv struct TableBlocks { push: Vec<BusBlock>, pull: Vec<BusBlock>, count: Vec<BusBlock> }
+
+priv fn table_bus_blocks(tables: [Table], heights: [u64], counts: [u64]) -> TableBlocks needs { Trace } {
+    let out = TableBlocks { push: Vec.new(), pull: Vec.new(), count: Vec.new() }
+    for i in 0..std.num.min(tables.len(), std.num.min(heights.len(), counts.len())) {
+        let (log_rows, rows, owner) = (heights[i], counts[i], tables[i].opcode)
+        for tuple in tables[i].flushes.push { out.push.push(BusBlock { log_rows, rows, coordinates: tuple.clone(), owner }) }
+        for tuple in tables[i].flushes.pull { out.pull.push(BusBlock { log_rows, rows, coordinates: tuple.clone(), owner }) }
+        for local in tables[i].count_columns() {
+            out.count.push(BusBlock { log_rows, rows, coordinates: [col(local, 0)], owner })
+        }
+    }
+    out
+}
+
+/// Every column's log size, in global order: the framework's, `q_keccak`'s, then each table's block. Fails
+/// unless there is one height per table.
+priv fn column_kappas(
+    widths: [u64], log_memory: u64, log_bytecode: u64, heights: [u64],
+) -> Vec<u64> needs { Trace } fails { VerifierError } {
+    require(heights.len() == N_TABLES && widths.len() == N_TABLES, .AnnouncedTableSizes)?
+    let keccak = keccak_shape(heights)?
+    let out: Vec<u64> = [
+        log_memory, log_memory, log_memory, log_memory, log_bytecode, keccak.log_steps + keccak.slot_bits(),
+    ]
+    for t in 0..N_TABLES {
+        for _ in 0..widths[t] { out.push(heights[t]) }
+    }
+    out
+}
+
+/// The columns with a block of their own in the stack, out of `columns`. A column `q_keccak` carries gets
+/// none: it is one of its slots, `2^height` words, whether an input lane or a KECCAK column riding a spare
+/// slot ([[qkeccak_slot]]). An output word and an input word are not committed at all, nothing ever opening
+/// them.
+priv fn stacked_blocks(columns: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for c in 0..columns {
+        if keccak_column(c) is .None { out.push(c) }
+    }
+    out
+}
+
+/// The stack of columns.
+priv struct ColumnStack {
+    /// Each stacked column's offset.
+    offsets: Vec<Option<u64>>
+    /// Its log size, floored at the PCS minimum.
+    log: u64
+    /// The lanes its commitment encodes.
+    lanes: u64
+}
+
+/// The stack of columns of these log sizes.
+priv fn stack(kappas: [u64]) -> ColumnStack fails { VerifierError } {
+    let blocks = stacked_blocks(kappas.len())
+    let sizes: Vec<u64> = Vec.new()
+    for c in blocks { sizes.push(kappas[c]) }
+    let stacked = stack_offsets(sizes)?
+    let log = std.num.max(MIN_STACKED_LOG, stacked.log)
+    // `stack_offsets` summed the same sizes without overflow.
+    let words = 0u64
+    for s in sizes { words = checked_add(words, pow2(s)?)? }
+    let offsets: Vec<Option<u64>> = Vec.filled(kappas.len(), Option.None)
+    for i in 0..blocks.len() { offsets[blocks[i]] = .Some(stacked.offsets[i]) }
+    ColumnStack { offsets: move offsets, log, lanes: committed_lanes(words, log)? }
+}
+
+/// The level-0 lanes a commitment to the first `words` words of a `2^stack_log`-word stack encodes: lane `l`
+/// holds words `l 2^(stack_log - INITIAL_FOLDING_FACTOR)` on, and the lanes past the placed words are zero.
+/// Fails if the stack is smaller than one word per lane.
+pub fn committed_lanes(words: u64, stack_log: u64) -> u64 fails { VerifierError } {
+    let lane = pow2(checked_sub(stack_log, INITIAL_FOLDING_FACTOR, .ArithmeticOverflow)?)?
+    words / lane + (if words % lane == 0 { 0u64 } else { 1 })
+}
+
+/// Where the columns sit.
+pub struct Placements { pub columns: Vec<Option<Placement>>, pub stack_log: u64, pub lanes: u64 }
+
+/// Each column's place in the stack at the announced sizes, none for a column with no block of its own
+/// ([[keccak_column]]), with the stack's log size and the lanes its commitment encodes: [[build_layout]]'s
+/// stack. Fails unless there is one height per table, and the stack fits in `2^64` words.
+pub fn stacked_placements(
+    log_memory: u64, log_bytecode: u64, heights: [u64],
+) -> Placements needs { Trace } fails { VerifierError } {
+    let kappas = column_kappas(TABLE_WIDTHS, log_memory, log_bytecode, heights)?
+    let stacked = stack(kappas)?
+    let columns: Vec<Option<Placement>> = Vec.new()
+    for c in 0..kappas.len() {
+        columns.push(match stacked.offsets[c] {
+            .Some(index) => Option.Some(Placement { variables: kappas[c], index })
+            .None => Option.None
+        })
+    }
+    Placements { columns: move columns, stack_log: stacked.log, lanes: stacked.lanes }
+}
+
+/// A log size as `value(source) + add`.
+@derive(Copy, Eq, Show)
+pub struct Kappa { pub source: u64, pub add: u64 }
+
+/// Each column's log size as a source and an offset, for the recursion guest's in-circuit certification of the
+/// stack's size: source 0 is the constant 0 (the bytecode's count column adds `log_bytecode`), source 1 is
+/// `log_memory`, and source `2 + t` is table `t`'s log height. None marks a column with no block of its own
+/// ([[keccak_column]]). It evaluates to [[column_kappas]] on the stacked columns.
+pub fn column_kappa_sources(log_bytecode: u64) -> Vec<Option<Kappa>> {
+    let memory = Option.Some(Kappa { source: 1, add: 0 })
+    // `q_keccak` is a slot of `2^log_steps` words for each of its slots, and the KECCAK table is
+    // `2^log_steps` rows.
+    let out: Vec<Option<Kappa>> = [
+        memory, memory, memory, memory, .Some(Kappa { source: 0, add: log_bytecode }),
+        .Some(Kappa { source: 2 + OP_KECCAK, add: log2_ceil(QKECCAK_SLOTS) }),
+    ]
+    for t in 0..N_TABLES {
+        for _ in 0..TABLE_WIDTHS[t] {
+            out.push(if keccak_column(out.len()) is .Some(_) { Option.None } else { Option.Some(Kappa { source: 2 + t, add: 0 }) })
+        }
+    }
+    out
+}
+
+/// The bus blocks' kappa sources, as [[column_kappa_sources]] numbers them, flattened in side order (push,
+/// pull, count), the framework's blocks (state, memory, bytecode) then each table's: for the recursion guest's
+/// in-circuit pin of every hinted block kappa.
+pub fn block_kappa_sources(log_bytecode: u64) -> Vec<Kappa> needs { Trace } {
+    let all = tables()
+    let out: Vec<Kappa> = Vec.new()
+    for side in 0..3u64 {
+        if side < 2 {
+            out.push(Kappa { source: 0, add: 0 })
+            out.push(Kappa { source: 1, add: 0 })
+            out.push(Kappa { source: 0, add: log_bytecode })
+        }
+        for t in all {
+            let blocks = if side == 0 { t.flushes.push.len() } else if side == 1 { t.flushes.pull.len() } else { t.count_columns().len() }
+            for _ in 0..blocks { out.push(Kappa { source: 2 + t.opcode, add: 0 }) }
+        }
+    }
+    out
+}
+
+/// The stack of the smallest execution of a bytecode of `2^log_bytecode` instructions: the least memory, every
+/// table at its floor. A recursion guest, whose children are proofs of its own bytecode, need open no smaller
+/// one. Fails if the bytecode is larger than [[MAX_LOG_BYTECODE]].
+pub fn min_execution_stacked_log(log_bytecode: u64) -> u64 needs { Trace } fails { VerifierError } {
+    require(log_bytecode <= MAX_LOG_BYTECODE, .AnnouncedTableSizes)?
+    stack(column_kappas(TABLE_WIDTHS, MIN_LOG_MEMORY, log_bytecode, TABLE_LOG_FLOORS)?)?.log
+}
+
+/// The layout of an execution of a bytecode whose stacked multilinear has `log_stacked_bytecode` variables, at
+/// the announced memory size and table rows. Fails on announced sizes outside the limits, and on a count of
+/// table rows other than one per table.
+pub fn build_layout(
+    log_stacked_bytecode: u64, log_memory: u64, table_rows: [u64],
+) -> Layout needs { Trace } fails { VerifierError } {
+    let valid = log_memory >= MIN_LOG_MEMORY && log_memory <= MAX_LOG_MEMORY && table_rows.len() == N_TABLES
+        && log_stacked_bytecode >= BUS_BITS && log_stacked_bytecode <= MAX_LOG_BYTECODE + BUS_BITS
+    for rows in table_rows { valid = valid && rows <= 1u64 << MAX_TABLE_LOG }
+    require(valid, .AnnouncedTableSizes)?
+    let log_bytecode = log_stacked_bytecode - BUS_BITS
+    let heights = table_log_heights(table_rows)
+    let all = tables()
+    let blocks = table_bus_blocks(all, heights, table_rows)
+    let keccak = keccak_shape(heights)?
+    let widths: Vec<u64> = Vec.new()
+    for t in all { widths.push(t.width()) }
+    let kappas = column_kappas(widths, log_memory, log_bytecode, heights)?
+    let stacked = stack(kappas)?
+    let .Some(qkeccak_offset) = stacked.offsets[QKECCAK] else { fail .UncommittedColumn }
+    let placements: Vec<Option<Placement>> = Vec.new()
+    for c in 0..kappas.len() {
+        let index = match qkeccak_slot(c) {
+            .Some(slot) => Option.Some(checked_add(checked_mul(slot, pow2(kappas[c])?)?, qkeccak_offset)?)
+            .None => stacked.offsets[c]
+        }
+        placements.push(match index {
+            .Some(index) => Option.Some(Placement { variables: kappas[c], index })
+            .None => Option.None
+        })
+    }
+    Layout {
+        log_memory, log_bytecode, tables: move all, push: move blocks.push, pull: move blocks.pull, count: move blocks.count,
+        placements: move placements, stack_log: stacked.log, stack_lanes: stacked.lanes, table_log_heights: move heights, keccak,
+    }
+}

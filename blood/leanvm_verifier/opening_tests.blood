@@ -1,0 +1,363 @@
+namespace leanvm_verifier
+
+/// The claims that the first real proof leaves on the guest.
+priv fn remaining_of(name: str) -> Remaining needs { Trace, std.sys.Fs } fails { VerifierError, std.sys.IoError } {
+    let .Some(proof) = AggregateProof.from_bytes(fixture("$name.proof")?, GUEST_VARIABLES) else { fail VerifierError.ProofExhausted }
+    proof.reduce(guest_iv()?, claims_of("$name.claims")?)?
+}
+
+// `witness_tests.blood` proves them again, byte for byte.
+test "the checked-in openings verify, and not for the other claims" {
+    provide { std.sys.Host, Trace.Off } {
+        for (name, other) in [("leanvm", "leanvm_second"), ("leanvm_second", "leanvm")] {
+            let record = fixture("$name.opening")?
+            let .Some(root) = outer_digest(record[..32]) else { fail VerifierError.DigestEncoding }
+            verify_opening(guest_iv()?, root, remaining_of(name)?, record[32..])?
+            assert (try verify_opening(guest_iv()?, root, remaining_of(other)?, record[32..])) is .Err(_)
+        }
+    }
+}
+
+/// The reference transform: every twist straight from the subspace polynomials at the block's first row.
+priv fn encode_scalar(message: [u64], width: u64, mu: u64, coset: u64, count: u64) -> Vec<u64> needs { Trace } {
+    let (subspace, out) = (Subspace.new(mu), Vec.with_capacity<u64>(message.len() * count))
+    for c in 0..count {
+        let values = message.to_vec()
+        for down in 1..=mu {
+            let bit = mu - down
+            let half = width << bit
+            for i in 0..values.len() / (2 * half) {
+                let twist = subspace.at(K.new((coset + c) << mu | i << (bit + 1)))[bit].limb()
+                for j in 2 * half * i..2 * half * i + half {
+                    values[j] ^= base_mul(values[j + half], twist)
+                    values[j + half] ^= values[j]
+                }
+            }
+        }
+        out.append_copy(values)
+    }
+    out
+}
+
+/// A message with zeros behind it, for `count` cosets.
+priv fn message_for(width: u64, mu: u64, count: u64) -> Vec<u64> {
+    let out = spread(width << mu)
+    out.append_copy(Vec.filled((width << mu) * (count - 1), 0))
+    out
+}
+
+test "both layouts of the additive transform match the scalar one" {
+    provide { std.tasks.PoolTasks, Trace.Off } {
+        for (width, mu, coset, count) in [
+            (64u64, 9u64, 0u64, 2u64), (48, 9, 0, 2), (64, 11, 5, 1), (8, 10, 2, 3), (32, 10, 1, 1), (3, 10, 0, 4),
+            (1, 12, 7, 2), (2, 5, 1, 2), (64, 1, 3, 2), (64, 0, 6, 2), (4, 8, 0, 16),
+        ] {
+            let want = encode_scalar(spread(width << mu), width, mu, coset, count)
+            let (values, basis) = (message_for(width, mu, count), Basis.new(mu, mu + 5))
+            encode_rows(mut values, width, mu, coset)
+            assert values == want
+            let values = message_for(width, mu, count)
+            encode_in_place(mut values, width, mu, coset, basis)
+            assert values == want
+            if mu <= TILE_BITS { continue }
+            let values = message_for(width, mu, count)
+            encode_strips(mut values, width, mu, coset, basis)
+            assert values == want
+        }
+    }
+}
+
+test "included tiles are finished one by one" {
+    provide { std.tasks.PoolTasks, Trace.Off } {
+        for (mu, coset) in [(11u64, 3u64), (10, 0), (8, 2), (5, 1)] {
+            let want = encode_scalar(spread(LANES << mu), LANES, mu, coset, 1)
+            let count = (1u64 << mu) / std.num.min(TILE_ROWS, 1u64 << mu)
+            let len = want.len() / count
+            for every in [1u64, 3] {
+                let include: Vec<bool> = []
+                if every > 1 { for i in 0..count { include.push(i % every == 0) } }
+                let values = spread(LANES << mu)
+                let tiles = base_tiles(mut values, mu, coset, include)
+                for i in 0..count {
+                    if include.len() > 0 && !include[i] { continue }
+                    assert tiles.load(values, i) == want[i * len..(i + 1) * len]
+                    tiles.finish(i, mut values[i * len..(i + 1) * len])
+                    assert values[i * len..(i + 1) * len] == want[i * len..(i + 1) * len]
+                }
+            }
+        }
+    }
+}
+
+/// The tree of `table`, one hash at a time, leaves first.
+priv fn scalar_levels(table: [u64], width: u64) -> Vec<Vec<transcript.poseidon2.Digest>> {
+    let levels: Vec<Vec<transcript.poseidon2.Digest>> = [[]]
+    for i in 0..table.len() / width { levels[0].push(hash_leaf(table[i * width..(i + 1) * width])) }
+    while levels[levels.len() - 1].len() > 1 {
+        let up: Vec<transcript.poseidon2.Digest> = []
+        {
+            let last = levels[levels.len() - 1][..]
+            for i in 0..last.len() / 2 { up.push(hash_pair(last[2 * i], last[2 * i + 1])) }
+        }
+        levels.push(move up)
+    }
+    levels
+}
+
+test "trees and their openings match the scalar ones" {
+    provide { std.tasks.PoolTasks, Trace.Off, Accelerator.Cpu } {
+        // Nine crosses the eight-bit tile boundary.
+        let mu = 9u64
+        for width in [LANES, 48] {
+            let rows = spread(width << mu)
+            // The zero words of a stack with unused lanes.
+            if width == LANES { for i in 0..rows.len() { if i % width < 4 || i % width >= 52 { rows[i] = 0 } } }
+            let want = encode_scalar(rows, width, mu, 0, 2)
+            let levels = scalar_levels(want, width)
+            let tree = Tree.build<Sponge, transcript.poseidon2.Digest>(move rows, width, mu, 1)?
+            assert tree.table == want && tree.merkle.levels == levels && tree.root == levels[mu + 1][0]
+            let (positions, back): ([u64; 6], Vec<u8>) = ([1023, 0, 513, 512, 513, 17], [])
+            tree.open<Sponge, transcript.poseidon2.Digest>(positions, mut back)?
+            let proof: Vec<u8> = []
+            for i in 1..=back.len() { proof.push(back[back.len() - i]) }
+            let read = opened(proof, tree.root, mu + 1, positions, width, width)?
+            for i in 0..positions.len() {
+                for w in 0..width { assert read[i][w].limb() == want[positions[i] * width + w] }
+            }
+            Tree.release(move tree)
+        }
+        let table = spread(LANES << 6)
+        table.append_copy(Vec.filled(3 * (LANES << 6), 0))
+        let want = encode_scalar(spread(LANES << 6), LANES, 6, 0, 4)
+        let tree = Merkle.encode_base<Sponge, transcript.poseidon2.Digest>(mut table, 6)
+        assert table == want && tree.levels == scalar_levels(want, LANES)
+    }
+}
+
+priv fn limbs_e(x: [u64; 3]) -> E { E.from_limbs(x) }
+
+test "the prover's table kernels match field arithmetic" {
+    provide { std.tasks.PoolTasks, Trace.Off } {
+        // Enough pairs for the parallel reduction and fold to split, and the smallest tables.
+        for log in [13u64, 12, 3, 2, 1] {
+            let point: Vec<E> = []
+            for i in 0..log { point.push(E.new(i + 2, i * i, i + 5)) }
+            let (table, weights): (Vec<[u64; 3]>, Vec<[u64; 3]>) = ([], eq_table(limbs_of(point), [1, 0, 0]))
+            for i in 0..1u64 << log { table.push([i, i * i, i + 1]) }
+            let kernel = eq_kernel(point)
+            for i in 0..kernel.len() { assert limbs_e(weights[i]) == kernel[i] }
+            let (constant, quadratic, total) = (E.ZERO, E.ZERO, E.ZERO)
+            for i in 0..table.len() / 2 {
+                let (a, b) = (limbs_e(table[2 * i]), limbs_e(table[2 * i + 1]))
+                let (c, d) = (kernel[2 * i], kernel[2 * i + 1])
+                constant = constant.add(a.mul(c))
+                quadratic = quadratic.add(a.add(b).mul(c.add(d)))
+                total = total.add(a.mul(c)).add(b.mul(d))
+            }
+            let round = messages(table, weights)
+            assert limbs_e(round[0]) == constant && limbs_e(round[1]) == quadratic
+            assert limbs_e(weighted_total(table, weights)) == total
+            let coin = E.new(3, 1u64 << 63, 0x1b)
+            let folded = fold(table, coin.limbs())
+            assert folded.len() == table.len() / 2
+            for i in 0..folded.len() {
+                let (a, b) = (limbs_e(table[2 * i]), limbs_e(table[2 * i + 1]))
+                assert limbs_e(folded[i]) == a.add(coin.mul(a.add(b)))
+            }
+        }
+    }
+}
+
+test "glued weights are the sample's and the queries' columns" {
+    provide { std.tasks.PoolTasks, Trace.Off } {
+        for mu in [13u64, 4] {
+            let (point, lambda): (Vec<E>, E) = ([], E.new(5, 6, 7))
+            let queries = [3u64, 0, 1u64 << mu, (1u64 << (mu + 2)) - 1]
+            for i in 0..mu { point.push(E.new(i + 9, 1, i * i)) }
+            let weights: Vec<[u64; 3]> = Vec.filled(1u64 << mu, [0u64, 0, 1])
+            glue(mut weights, limbs_of(point), lambda.limbs(), queries)
+            let (want, subspace, power): (Vec<E>, Subspace, E) = ([], Subspace.new(mu), lambda)
+            for x in eq_kernel(point) { want.push(x.mul(lambda).add(E.new(0, 0, 1))) }
+            for q in queries {
+                power = power.mul(lambda)
+                let column = novel_basis(subspace.at(K.new(q)), want.len())?
+                for i in 0..want.len() { want[i] = want[i].add(power.scale(column[i])) }
+            }
+            for i in 0..want.len() { assert limbs_e(weights[i]) == want[i] }
+        }
+    }
+}
+
+/// A device that keeps trees in memory, as the CUDA one does. It declines messages and takes encoded rows if
+/// `rows_only`.
+priv layer Accelerator.Kept(
+    trees: view std.sync.Mutex<Vec<Option<Tree<transcript.poseidon2.Digest>>>>, rows_only: bool,
+): Accelerator needs { std.tasks.Tasks } {
+    fn encode_tree(message: [u64], width: u64, mu: u64, rate: u64, basis: [u64]) -> Option<u64> {
+        if rows_only { return .None }
+        // The basis is enough to encode: row `i` has `What_j(x^i)` for each layer `j`.
+        assert basis.len() == (mu + rate) * mu
+        let table = message.to_vec()
+        table.append_copy(Vec.filled(message.len() * ((1u64 << rate) - 1), 0))
+        encode_rows(mut table, width, mu, 0)
+        keep(trees, move table, width)
+    }
+    fn tree(rows: [u64], width: u64) -> Option<u64> { if rows_only { keep(trees, rows.to_vec(), width) } else { .None } }
+    fn root(tree: u64) -> transcript.poseidon2.Digest {
+        trees.with { mut t => if t[tree] is .Some(x) { x.root } else { transcript.poseidon2.Digest.ZERO } }
+    }
+    fn rows(tree: u64, positions: [u64]) -> Vec<u64> {
+        trees.with { mut t =>
+            let out: Vec<u64> = []
+            if t[tree] is .Some(x) { for p in positions { out.append_copy(x.table[p * x.width..(p + 1) * x.width].to_vec()) } }
+            out
+        }
+    }
+    fn siblings(tree: u64, positions: [u64]) -> Vec<transcript.poseidon2.Digest> {
+        trees.with { mut t =>
+            let (out, back): (Vec<transcript.poseidon2.Digest>, Vec<u8>) = ([], [])
+            if t[tree] is .Some(x) { x.merkle.siblings<Sponge, transcript.poseidon2.Digest>(positions.to_vec(), mut back) }
+            for i in 0..back.len() / 32 {
+                let bytes: [u8; 32] = [0; 32]
+                for k in 0..32u64 { bytes[k] = back[32 * i + 31 - k] }
+                out.push(outer_digest(bytes) ?? transcript.poseidon2.Digest.ZERO)
+            }
+            out
+        }
+    }
+    fn release(tree: u64) { trees.with { mut t => t[tree] = .None } }
+}
+
+priv fn keep(
+    trees: view std.sync.Mutex<Vec<Option<Tree<transcript.poseidon2.Digest>>>>, move table: Vec<u64>, width: u64,
+) -> Option<u64> needs { std.tasks.Tasks } {
+    let merkle = Merkle.build<Sponge, transcript.poseidon2.Digest>(table, width)
+    let root = merkle.root()
+    trees.with { mut t =>
+        t.push(.Some(Tree { width, table: table.clone(), merkle: merkle.clone(), resident: .None, root }))
+        .Some(t.len() - 1)
+    }
+}
+
+/// The ladder of leanPCS, with little work.
+const SMALL_SHAPE: Shape = Shape {
+    initial_fold: 6, initial_reduction: 4, fold: 5, reduction: 1, residual_max: 6, grind: 3, order: .Descending,
+}
+
+/// The rows of a table that is stored lane by lane, each reversed.
+priv fn interleaved(words: [u64]) -> Vec<u64> {
+    let (rows, out): (u64, Vec<u64>) = (words.len() / LANES, Vec.filled(words.len(), 0))
+    for lane in 0..LANES { for i in 0..rows { out[i * LANES + LANES - 1 - lane] = words[lane * rows + i] } }
+    out
+}
+
+/// Two tables of `2^log` words with a point each.
+priv struct Small { config: WhirConfig, words: [Vec<u64>; 2], points: [Vec<E>; 2] }
+
+priv fn small(log: u64) -> Small needs { Trace } fails { VerifierError } {
+    let queries = if log < 17 { [9u64, 7].to_vec() } else { [9u64, 7, 5].to_vec() }
+    let grinds: Vec<u32> = Vec.filled(queries.len(), 2)
+    let (a, b): (Vec<E>, Vec<E>) = ([], [])
+    for i in 0..log {
+        a.push(E.new(i, 3, 1))
+        b.push(E.new(7, i * i, i))
+    }
+    let all = spread(2u64 << log)
+    Small {
+        config: derive_config_with(SMALL_SHAPE, log, 2, queries, grinds)?,
+        words: [all[..1u64 << log].to_vec(), all[1u64 << log..].to_vec()], points: [move a, move b],
+    }
+}
+
+/// Open the first table at both points, or both tables at a point each.
+priv fn small_opening(
+    s: Small, log: u64, paired: bool,
+) -> Opening needs { std.tasks.Tasks, Accelerator, NonceFinder } fails { VerifierError } {
+    let points: Vec<PointClaim> = [
+        PointClaim { point: s.points[0].clone(), scale: E.ONE },
+        PointClaim { point: s.points[1].clone(), scale: if paired { E.ONE } else { E.new(0, 5, 0) } },
+    ]
+    let first = Tree.build<Sponge, transcript.poseidon2.Digest>(interleaved(s.words[0]), LANES, log - 6, 2)?
+    let second = Tree.build<Sponge, transcript.poseidon2.Digest>(interleaved(s.words[1]), LANES, log - 6, 2)?
+    let w = Writer.new<Sponge, transcript.poseidon2.Digest>(Sponge.tagged(3, 4))
+    let out = if paired {
+        Writer.prove_batched<Sponge, transcript.poseidon2.Digest>(move w, s.words[0], first, s.words[1], second, points, s.config)?
+    } else {
+        Opening {
+            bytes: Writer.prove<Sponge, transcript.poseidon2.Digest>(move w, s.words[0], points, first, s.config)?,
+            view_: OpeningView { coins: [E.ZERO; 6], queries: [] },
+        }
+    }
+    Tree.release(move first)
+    Tree.release(move second)
+    out
+}
+
+/// Verify what [[small_opening]] gives.
+priv fn small_check(
+    s: Small, log: u64, paired: bool, roots: [transcript.poseidon2.Digest; 2], proof: [u8],
+) needs { Trace } fails { VerifierError } {
+    let t = Transcript.seeded<Sponge, transcript.poseidon2.Digest>(proof, Sponge.tagged(3, 4))
+    let first = multilinear_eval(base_table(s.words[0]), s.points[0])?
+    let other = multilinear_eval(base_table(s.words[if paired { 1 } else { 0 }]), s.points[1])?
+    let (target, eta, second): (E, E, Option<Paired<transcript.poseidon2.Digest>>) = (first, E.new(0, 5, 0), .None)
+    if paired {
+        let (cross_ab, cross_ba) = (t.next_scalar()?, t.next_scalar()?)
+        let gamma = t.sample()
+        eta = t.sample()
+        target = first.add(gamma.mul(cross_ba)).add(eta.mul(cross_ab.add(gamma.mul(other))))
+        second = .Some(Paired { root: roots[1], gamma })
+    } else {
+        target = first.add(eta.mul(other))
+    }
+    verify_roots(mut t, log, LANES, target, roots[0], second, s.config) { x =>
+        try { eq_eval(x, s.points[0])?.add(eta.mul(eq_eval(x, s.points[1])?)) }
+    }?
+    t.finish()?
+}
+
+@timeout(ms: 600000)
+test "single and paired openings verify, and not when changed" {
+    provide { std.tasks.PoolTasks, Trace.Off, Accelerator.Cpu, NonceFinder.Cpu } {
+        for (log, paired) in [(14u64, false), (14, true), (18, true)] {
+            let s = small(log)?
+            let roots = [root_of(s.words[0], log)?, root_of(s.words[1], log)?]
+            let opening = small_opening(s, log, paired)?
+            small_check(s, log, paired, roots, opening.bytes)?
+            assert opening.view_.queries.len() == (if paired { s.config.queries[0] } else { 0 })
+            for i in 0..40u64 {
+                let bad = opening.bytes.clone()
+                bad[i * (bad.len() - 1) / 39] ^= 1
+                assert (try small_check(s, log, paired, roots, bad)) is .Err(_)
+            }
+            assert (try small_check(s, log, paired, [roots[1], roots[0]], opening.bytes)) is .Err(_)
+        }
+        // One table cannot be paired with a table of another size, nor opened at a point of another one.
+        let s = small(14)?
+        s.words[1].truncate(1u64 << 13)
+        s.points[1].truncate(13)
+        assert (try small_opening(s, 14, true)) is .Err(.WhirShape)
+    }
+}
+
+priv fn root_of(words: [u64], log: u64) -> transcript.poseidon2.Digest needs { std.tasks.Tasks } fails { VerifierError } {
+    provide { Accelerator.Cpu } {
+        Tree.build<Sponge, transcript.poseidon2.Digest>(interleaved(words), LANES, log - 6, 2)?.root
+    }
+}
+
+test "a device's trees give the same openings" {
+    provide { std.tasks.PoolTasks, Trace.Off, NonceFinder.Cpu } {
+        let s = small(14)?
+        let want = provide { Accelerator.Cpu } { small_opening(s, 14, true)? }
+        for rows_only in [false, true] {
+            let trees: std.sync.Mutex<Vec<Option<Tree<transcript.poseidon2.Digest>>>> = std.sync.Mutex.new([])
+            let result = provide { Accelerator.Kept(trees, rows_only) } { try small_opening(s, 14, true) }
+            let trees = std.sync.Mutex.into_inner(move trees)
+            // Two base trees and one folded tree, all released.
+            assert trees.len() == 3
+            for t in trees { assert t is .None }
+            assert result?.bytes == want.bytes
+        }
+    }
+}

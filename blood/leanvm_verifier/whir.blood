@@ -1,0 +1,487 @@
+/// The WHIR opening.
+namespace leanvm_verifier
+
+/// The smallest `log_inv_rate` a proof can use, its code rate being `2^-log_inv_rate`.
+pub const MIN_LOG_INV_RATE: u64 = 1
+/// The largest `log_inv_rate` a proof can use.
+pub const MAX_LOG_INV_RATE: u64 = 4
+/// Level 0's fold count. A level-0 leaf holds `2^INITIAL_FOLDING_FACTOR` lanes.
+pub const INITIAL_FOLDING_FACTOR: u64 = 6
+/// Every later level's fold count.
+pub const SUBSEQUENT_FOLDING_FACTOR: u64 = 4
+/// Bits the domain shrinks by after level 0's fold.
+pub const RS_DOMAIN_INITIAL_REDUCTION_FACTOR: u64 = 3
+/// Bits the domain shrinks by after every later fold.
+pub const RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR: u64 = 1
+/// Folding stops once at most this many variables remain: the final level is sent in clear. The
+/// recursion guest needs it to be at most the initial fold.
+pub const RESIDUAL_MAX_LOG: u64 = 5
+/// Before each level's query message: its positions and, below the final level, the level's lambda.
+pub const QUERY_GRINDING_BITS: u32 = 17
+
+/// Query counts per rate and stacked size from [[MIN_STACKED_LOG]], padded with zeros.
+const WHIR_QUERIES: [[[u64; 6]; 15]; 4] = [
+    [
+        [223, 56, 30, 0, 0, 0], [223, 56, 31, 0, 0, 0], [223, 56, 32, 0, 0, 0], [223, 56, 32, 0, 0, 0],
+        [223, 56, 32, 22, 0, 0], [223, 56, 32, 22, 0, 0], [224, 56, 32, 23, 0, 0], [224, 56, 32, 23, 0, 0],
+        [224, 56, 32, 23, 17, 0], [224, 56, 32, 23, 17, 0], [224, 56, 32, 23, 18, 0], [225, 56, 32, 23, 18, 0],
+        [225, 56, 32, 23, 18, 14], [225, 56, 32, 23, 18, 14], [226, 56, 32, 23, 18, 14],
+    ],
+    [
+        [112, 45, 27, 0, 0, 0], [112, 45, 28, 0, 0, 0], [112, 45, 28, 0, 0, 0], [112, 45, 28, 0, 0, 0],
+        [112, 45, 28, 20, 0, 0], [112, 45, 28, 20, 0, 0], [112, 45, 28, 21, 0, 0], [112, 45, 28, 21, 0, 0],
+        [112, 45, 28, 21, 16, 0], [112, 45, 28, 21, 16, 0], [112, 45, 28, 21, 16, 0], [112, 45, 28, 21, 16, 0],
+        [112, 45, 28, 21, 16, 13], [113, 45, 28, 21, 16, 14], [113, 45, 28, 21, 17, 14],
+    ],
+    [
+        [75, 37, 24, 0, 0, 0], [75, 37, 25, 0, 0, 0], [75, 38, 25, 0, 0, 0], [75, 38, 25, 0, 0, 0],
+        [75, 38, 25, 18, 0, 0], [75, 38, 25, 19, 0, 0], [75, 38, 25, 19, 0, 0], [75, 38, 25, 19, 0, 0],
+        [75, 38, 25, 19, 15, 0], [75, 38, 25, 19, 15, 0], [75, 38, 25, 19, 15, 0], [75, 38, 25, 19, 15, 0],
+        [75, 38, 25, 19, 15, 13], [75, 38, 25, 19, 15, 13], [75, 38, 25, 19, 16, 13],
+    ],
+    [
+        [56, 32, 22, 0, 0, 0], [56, 32, 22, 0, 0, 0], [56, 32, 23, 0, 0, 0], [56, 32, 23, 0, 0, 0],
+        [56, 32, 23, 17, 0, 0], [56, 32, 23, 17, 0, 0], [56, 32, 23, 18, 0, 0], [56, 32, 23, 18, 0, 0],
+        [56, 32, 23, 18, 14, 0], [56, 32, 23, 18, 14, 0], [56, 32, 23, 18, 14, 0], [56, 32, 23, 18, 15, 0],
+        [56, 32, 23, 18, 15, 12], [57, 32, 23, 18, 15, 12], [57, 33, 23, 18, 15, 12],
+    ],
+]
+
+/// The ladder's geometry.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub initial_fold: u64
+    pub initial_reduction: u64
+    pub fold: u64
+    pub reduction: u64
+    pub residual_max: u64
+    pub grind: u32
+    pub order: LeafOrder
+}
+
+pub const Shape.LEANVM: Shape = Shape {
+    initial_fold: INITIAL_FOLDING_FACTOR,
+    initial_reduction: RS_DOMAIN_INITIAL_REDUCTION_FACTOR,
+    fold: SUBSEQUENT_FOLDING_FACTOR,
+    reduction: RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR,
+    residual_max: RESIDUAL_MAX_LOG,
+    grind: QUERY_GRINDING_BITS,
+    order: .Descending,
+}
+
+@derive(Eq, Show)
+pub struct WhirConfig {
+    pub shape: Shape
+    pub fold_grind: Vec<u32>
+    pub log_inv_rates: Vec<u64>
+    pub folds: Vec<u64>
+    pub queries: Vec<u64>
+}
+
+/// The tabulated query counts at stacked size `log_n` and rate, none outside the admitted shapes.
+pub fn whir_queries(log_n: u64, log_inv_rate: u64) -> Option<Vec<u64>> {
+    if log_inv_rate < MIN_LOG_INV_RATE || log_inv_rate > MAX_LOG_INV_RATE { return .None }
+    if log_n < MIN_STACKED_LOG || log_n > MAX_STACKED_LOG { return .None }
+    let out: Vec<u64> = Vec.new()
+    for count in WHIR_QUERIES[log_inv_rate - MIN_LOG_INV_RATE][log_n - MIN_STACKED_LOG] {
+        if count != 0 { out.push(count) }
+    }
+    .Some(out)
+}
+
+/// The opening shape at this size and rate: the ladder geometry, then the tabulated query counts.
+/// Fails outside the tabulated shapes.
+pub fn derive_config(log_n: u64, log_inv_rate: u64) -> WhirConfig needs { Trace } fails { VerifierError } {
+    let .Some(queries) = whir_queries(log_n, log_inv_rate) else { fail .WhirShape }
+    derive_config_with(Shape.LEANVM, log_n, log_inv_rate, queries, [])?
+}
+
+/// An empty grind table denotes zero work before all folds. Fails on inconsistent ladders and work
+/// factors.
+pub fn derive_config_with(
+    shape: Shape, log_n: u64, log_inv_rate: u64, queries: [u64], grinds: [u32],
+) -> WhirConfig needs { Trace } fails { VerifierError } {
+    let valid = log_n <= 32 && log_inv_rate >= 1 && log_inv_rate <= 4
+        && shape.initial_fold >= 1 && shape.initial_fold <= 6 && shape.fold >= 1 && shape.fold <= 6
+        && shape.residual_max <= 6 && shape.grind < 64
+        && shape.initial_reduction <= shape.initial_fold && shape.reduction <= shape.fold
+    for q in queries { valid = valid && q != 0 }
+    for g in grinds { valid = valid && g < 64 }
+    require(valid, .WhirShape)?
+    let config = WhirConfig {
+        shape,
+        fold_grind: grinds.to_vec(),
+        log_inv_rates: [log_inv_rate].to_vec(),
+        folds: [shape.initial_fold].to_vec(),
+        queries: queries.to_vec(),
+    }
+    let remaining = checked_sub(log_n, shape.initial_fold, .WhirShape)?
+    // The previous level's rate and fold: a fold raises the rate by its size less the domain's
+    // reduction.
+    let (rate, fold) = (log_inv_rate, shape.initial_fold)
+    while remaining > shape.residual_max {
+        let reduction = if config.folds.len() == 1 { shape.initial_reduction } else { shape.reduction }
+        rate = checked_sub(rate + fold, reduction, .WhirShape)?
+        config.log_inv_rates.push(rate)
+        fold = std.num.min(shape.fold, remaining)
+        remaining -= fold
+        config.folds.push(fold)
+    }
+    let levels = config.folds.len()
+    require(queries.len() == levels, .QueryCountLadder)?
+    require(grinds.len() == 0 || grinds.len() == levels, .QueryCountLadder)?
+    if grinds.len() == 0 { config.fold_grind = Vec.filled(levels, 0u32) }
+    config
+}
+
+/// Bits `offset..offset + depth` of a challenge. Offsets can straddle limbs. `depth` is in `1..64`
+/// and `offset + depth <= 192`.
+priv fn position(c: [u64; 3], offset: u64, depth: u64) -> u64 {
+    let (limb, shift) = (offset / 64, offset % 64)
+    let high = if shift == 0 || limb == 2 { 0 } else { c[limb + 1] << (64 - shift) }
+    (c[limb] >> shift | high) & ((1u64 << depth) - 1)
+}
+
+/// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge. Fails on a
+/// depth outside `1..64`.
+priv fn sample_queries<S: Duplex<R>, R>(
+    mut t: Transcript<S>, depth: u64, count: u64,
+) -> Vec<K> needs { Trace } fails { VerifierError } {
+    require(depth >= 1 && depth < 64, .WhirShape)?
+    let per_word = 192 / depth
+    add_count(.Queries, count)
+    add_count(.QueryBits, count * depth)
+    let out = Vec.with_capacity<K>(count)
+    while out.len() < count {
+        let sample = t.sample()
+        for chunk in 0..std.num.min(per_word, count - out.len()) {
+            let offset = chunk * depth
+            if Trace.active() { Trace.query(sample.term(), offset, depth) }
+            out.push(K.new(position(sample.word, offset, depth)).sourced(.Query))
+        }
+    }
+    out
+}
+
+/// The subspace polynomials' normalizers `W_i(beta_i)`. The subspaces are spanned by powers of x, so
+/// every one lies in K.
+pub fn subspace_roots(log_n: u64) -> Vec<K> needs { Trace } {
+    let roots = [K.ONE].to_vec()
+    let layer: Vec<K> = Vec.new()
+    for i in 1..=log_n { layer.push(K.new(1u64 << i)) }
+    for n in 0..log_n {
+        let root = roots[n]
+        for i in n..log_n { layer[i] = layer[i].square().add(root.mul(layer[i])) }
+        roots.push(layer[n])
+    }
+    roots
+}
+
+/// The normalized subspace polynomials `What_i = W_i / W_i(beta_i)` for `i <= mu`, at points of the
+/// RS domain.
+pub struct Subspace { priv roots: Vec<K>, priv inverses: Vec<K> }
+
+pub fn Subspace.new(mu: u64) -> Subspace needs { Trace } {
+    let roots = subspace_roots(mu)
+    let inverses = Vec.with_capacity<K>(roots.len())
+    for r in roots { inverses.push(r.inv()) }
+    Subspace { roots: move roots, inverses: move inverses }
+}
+
+/// `What_i(x)` for `i <= mu`, by `W_(i+1) = W_i^2 + W_i(beta_i) W_i`.
+pub fn Subspace.at(s: Subspace, x: K) -> Vec<K> needs { Trace } {
+    let out = Vec.with_capacity<K>(s.roots.len())
+    let basis = x
+    for i in 0..s.roots.len() {
+        out.push(basis.mul(s.inverses[i]))
+        basis = basis.square().add(s.roots[i].mul(basis))
+    }
+    out
+}
+
+/// `X_c(x) = prod_{i: c_i = 1} What_i(x)` for every `c < count`, from `What_i(x)` (Annex D's novel
+/// basis). Fails without a `What_i` for every bit of the indices.
+priv fn novel_basis(what: [K], count: u64) -> Vec<K> needs { Trace } fails { VerifierError } {
+    let basis = [K.ONE].to_vec()
+    for value in what {
+        if basis.len() >= count { break }
+        for i in 0..basis.len() { basis.push(basis[i].mul(value)) }
+    }
+    require(basis.len() >= count, .WhirShape)?
+    basis.truncate(count)
+    basis
+}
+
+/// `P(x) = sum_c p_c X_c(x)`. The residual is split into blocks of eight: for the largest one the two
+/// bases have lengths eight and four, instead of one table of 32.
+priv fn novel_eval(coefficients: [E], what: [K]) -> E needs { Trace } fails { VerifierError } {
+    let value = E.ZERO
+    if Trace.dense() {
+        let basis = novel_basis(what, coefficients.len())?
+        for i in 0..coefficients.len() { value = value.add(coefficients[i].scale(basis[i])) }
+    } else {
+        let split = std.num.min(what.len(), 3)
+        let inner = novel_basis(what[..split], std.num.min(coefficients.len(), 8))?
+        let outer = novel_basis(what[split..], (coefficients.len() + 7) / 8)?
+        for k in 0..outer.len() {
+            let sum = E.ZERO
+            for i in 0..std.num.min(coefficients.len() - 8 * k, 8) { sum = sum.add(coefficients[8 * k + i].scale(inner[i])) }
+            value = value.add(sum.scale(outer[k]))
+        }
+    }
+    if Trace.active() { Trace.kernel(.Novel, value) }
+    value
+}
+
+/// The same multilinear functional folds every authenticated row of a level.
+priv fn fold_row(values: [E], kernel: [E]) -> E needs { Trace } fails { VerifierError } {
+    require(values.len() == kernel.len(), .WhirShape)?
+    dot(values, kernel)?
+}
+
+/// One opened row folded round by round as the prover folds the lanes: round `j` takes lanes `2m` and
+/// `2m + 1` to `(1 + alpha_j) v_2m + alpha_j v_(2m+1)`. Fails unless there is one round per lane
+/// variable. The reference of [[fold_row]].
+priv fn fold_rounds(move values: Vec<E>, alphas: [E]) -> E needs { Trace } fails { VerifierError } {
+    for alpha in alphas {
+        let half = values.len() / 2
+        for i in 0..half { values[i] = values[2 * i].add(alpha.mul(values[2 * i].add(values[2 * i + 1]))) }
+        values.truncate(half)
+    }
+    if values.len() != 1 { fail .WhirShape }
+    values[0]
+}
+
+/// The level's batched query claims, as one weight at `point`, of `message_log` coordinates. For
+/// consecutive coordinates, expand `(a + b W_i)(c + d W_(i+1))`. The two normalizers go into b and d
+/// once for the entire level. Only the unnormalized subspace recurrence and `W_i W_(i+1)` use K per
+/// query.
+priv fn induced_weight(message_log: u64, queries: [K], weights: [E], point: [E]) -> E needs { Trace } {
+    let total = E.ZERO
+    if Trace.dense() {
+        total = induced_products(message_log, queries, weights, point)
+    } else {
+        let space = Subspace.new(message_log)
+        let coefficients: Vec<[E; 4]> = Vec.new()
+        for i in 0..(point.len() + 1) / 2 {
+            let first = point[2 * i]
+            let a = E.ONE.add(first)
+            let b = first.scale(space.inverses[2 * i])
+            let second = if 2 * i + 1 < point.len() { point[2 * i + 1] } else { E.ZERO }
+            let c = E.ONE.add(second)
+            let d = second.scale(space.inverses[2 * i + 1])
+            coefficients.push([a.mul(c), b.mul(c), a.mul(d), b.mul(d)])
+        }
+        for q in 0..std.num.min(queries.len(), weights.len()) {
+            let x = queries[q]
+            let product = weights[q]
+            for i in 0..coefficients.len() {
+                let c = coefficients[i]
+                let y = x.square().add(space.roots[2 * i].mul(x))
+                product = product.mul(c[0].add(c[1].scale(x)).add(c[2].scale(y)).add(c[3].scale(x.mul(y))))
+                x = y.square().add(space.roots[2 * i + 1].mul(y))
+            }
+            total = total.add(product)
+        }
+    }
+    if Trace.active() { Trace.kernel(.Induced, total) }
+    total
+}
+
+/// Each query's novel-basis column weight (Annex D, `lem:colweight`), `prod_k (1 + p_k (1 +
+/// What_k(x_q)))`, scaled by its power of the level's batching challenge. The reference of
+/// [[induced_weight]].
+priv fn induced_products(message_log: u64, queries: [K], weights: [E], point: [E]) -> E needs { Trace } {
+    let space = Subspace.new(message_log)
+    let total = E.ZERO
+    for q in 0..std.num.min(queries.len(), weights.len()) {
+        let what = space.at(queries[q])
+        let product = weights[q]
+        for k in 0..std.num.min(point.len(), what.len()) {
+            product = product.mul(E.ONE.add(point[k].scale(K.ONE.add(what[k]))))
+        }
+        total = total.add(product)
+    }
+    total
+}
+
+/// The weight of a claim at the terminal point.
+priv enum Owed {
+    /// An out-of-domain sample at a point.
+    Sample(Vec<E>)
+    /// A level's batched queries.
+    Queries { log: u64, queries: Vec<K>, weights: Vec<E> }
+}
+
+/// One claim glued into the running claim, and the weight it owes back.
+///
+/// A level's batched queries and its OOD claim differ only in that weight: both are a power of the
+/// level's lambda times a function of the terminal point, restricted to the level's own message
+/// coordinates.
+priv struct Glued {
+    /// The power of lambda it was glued with.
+    scalar: E
+    /// How many folds preceded the level.
+    start: u64
+    owed: Owed
+}
+
+priv fn Owed.at(w: Owed, point: [E]) -> E needs { Trace } fails { VerifierError } {
+    match w {
+        .Sample(z) => eq_eval(z, point)?
+        .Queries { log, queries, weights } => induced_weight(log, queries, weights, point)
+    }
+}
+
+/// The opened row's lanes in `eq_kernel` order. Level 0 holds one word per lane, every deeper level
+/// three.
+priv fn lanes_of(level: u64, row: [K], order: LeafOrder) -> Vec<E> needs { Trace } {
+    let out: Vec<E> = Vec.new()
+    if level == 0 {
+        for i in 0..row.len() { out.push(E.from_base(row[order.lane(i, row.len())].sourced(.Leaf))) }
+    } else {
+        for i in 0..row.len() / 3 {
+            out.push(E.new(row[3 * i].limb(), row[3 * i + 1].limb(), row[3 * i + 2].limb()).sourced(.Leaf))
+        }
+    }
+    out
+}
+
+/// What a level opens: rows below `root`, folded with `folds`.
+priv struct Level<R> {
+    index: u64
+    root: R
+    depth: u64
+    row_words: u64
+    leaf_words: u64
+    order: LeafOrder
+    folds: Vec<E>
+    kernel: Vec<E>
+}
+
+priv fn Level.fold<R>(l: Level<R>, row: [K]) -> E needs { Trace } fails { VerifierError } {
+    let values = lanes_of(l.index, row, l.order)
+    let x = if Trace.dense() { fold_rounds(move values, l.folds)? } else { fold_row(values, l.kernel)? }
+    if Trace.active() { Trace.kernel(.Fold, x) }
+    x
+}
+
+/// The weighted sum of the folded rows below `root`.
+priv fn Level.batch<S: Duplex<R>, R: std.Copy + std.Storable + std.Eq>(
+    l: Level<R>, mut t: Transcript<S>, root: R, positions: [u64], weights: [E],
+) -> E needs { Trace } fails { VerifierError } {
+    let rows = t.merkle(root, l.depth, positions, l.row_words, l.leaf_words)?
+    let sum = E.ZERO
+    for i in 0..rows.len() { sum = sum.add(weights[i].mul(l.fold(rows[i])?)) }
+    sum
+}
+
+/// A second base oracle and its combination coefficient.
+@derive(Copy)
+pub struct Paired<R> { pub root: R, pub gamma: E }
+
+/// Verify the base-field multilevel opening with a one-point terminal check, with the caller's pinned
+/// shape.
+///
+/// Each fold round is a degree-2 sumcheck round, its challenge folding the next lane variable of the
+/// oracle and of the weight, so the folds are the weight's point. A non-final level then commits the
+/// folded polynomial, and glues its OOD claim and its queries, each opened row folded as the lanes
+/// were. The final level sends the folded polynomial, checks the queries against it, and closes with a
+/// sumcheck over it. Level 0 commits the first `lanes` of its lanes, the others zero.
+///
+/// A second base oracle shares every query position and lane challenge. The caller binds both roots
+/// before sampling the combination coefficient. `basis` evaluates the claims' weight at the terminal
+/// point.
+///
+/// Fails on invalid openings, malformed transcripts and single-level schedules for paired roots.
+pub fn verify_roots<S: Duplex<R>, R: std.Copy + std.Storable + std.Eq>(
+    mut t: Transcript<S>, log_n: u64, lanes: u64, target: E, root: R, second: Option<Paired<R>>, config: WhirConfig,
+    basis: [E] -> Result<E, VerifierError>,
+) needs { Trace } fails { VerifierError } {
+    let levels = config.folds.len()
+    require(second is .None || levels > 1, .WhirShape)?
+    let claim = target
+    let folds: Vec<E> = Vec.new()
+    let glued: Vec<Glued> = Vec.new()
+    let current = root.clone()
+    for level in 0..levels {
+        let fold_count = config.folds[level]
+        let message = sumcheck_ground(mut t, claim, 3, no_factors(fold_count), config.fold_grind[level])?
+        claim = message.claim
+        for x in message.point { folds.push(x) }
+        let mu = checked_sub(log_n, folds.len(), .WhirShape)?
+        let depth = mu + config.log_inv_rates[level]
+        // Level 0 committed the K witness, one leaf word per lane, its row behind the zero words of the
+        // lanes the commitment leaves out. Every deeper level committed a folded E one, three words per
+        // lane.
+        let leaf_words = if level == 0 { 1u64 << fold_count } else { 3u64 << fold_count }
+        let row_words = if level == 0 { lanes } else { leaf_words }
+        let kernel = eq_kernel(message.point)
+        let opened = Level { index: level, root: current.clone(), depth, row_words, leaf_words, order: config.shape.order, folds: message.point.clone(), kernel: move kernel }
+        if level + 1 == levels {
+            let residual = t.next_scalars(1u64 << mu)?
+            t.grind_check(config.shape.grind)?
+            let queries = sample_queries(mut t, depth, config.queries[level])?
+            let rows = t.merkle(current, depth, positions_of(queries), row_words, leaf_words)?
+            let space = Subspace.new(mu)
+            for i in 0..queries.len() {
+                let folded = opened.fold(rows[i])?
+                require(folded.matches(novel_eval(residual, space.at(queries[i]))?), .WhirFinalQuery)?
+            }
+            let tail = sumcheck(mut t, claim, 3, no_factors(mu))?
+            // Each glued claim is rebound at the terminal point: the folds drawn after it was made, then
+            // the tail.
+            let point = joined(folds, tail.point)
+            let split = config.shape.initial_fold
+            if split > point.len() { fail .WhirShape }
+            let weight = basis(joined(point[split..], point[..split]))?
+            for g in glued {
+                if g.start > point.len() { fail .WhirShape }
+                weight = weight.add(g.scalar.mul(g.owed.at(point[g.start..])?))
+            }
+            let terminal = weight.mul(multilinear_eval(residual, tail.point)?)
+            if Trace.active() { Trace.kernel(.Terminal, terminal) }
+            require(terminal.matches(tail.claim), .WhirTerminal)?
+            return
+        }
+        let next = t.next_digest()?
+        let ood_point = t.samples(mu)
+        let ood_value = t.next_scalar()?
+        // The queries and lambda, one message.
+        t.grind_check(config.shape.grind)?
+        let queries = sample_queries(mut t, depth, config.queries[level])?
+        let lambda = t.sample()
+        let weights = powers(lambda, queries.len())
+        let positions = positions_of(queries)
+        let batched = opened.batch(mut t, current, positions, weights)?
+        // Linearity lets us multiply by gamma once after the weighted sum.
+        if level == 0 {
+            if second is .Some(other) {
+                batched = batched.add(other.gamma.mul(opened.batch(mut t, other.root, positions, weights)?))
+            }
+        }
+        // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.
+        claim = claim.add(lambda.mul(ood_value))
+        glued.push(Glued { scalar: lambda, start: folds.len(), owed: .Sample(move ood_point) })
+        let lambda2 = lambda.mul(lambda)
+        claim = claim.add(lambda2.mul(batched))
+        glued.push(Glued { scalar: lambda2, start: folds.len(), owed: .Queries { log: mu, queries: move queries, weights: move weights } })
+        current = next
+    }
+    fail .WhirNoTerminalLevel
+}
+
+/// [[verify_roots]] for one oracle.
+pub fn verify_config<S: Duplex<R>, R: std.Copy + std.Storable + std.Eq>(
+    mut t: Transcript<S>, log_n: u64, lanes: u64, target: E, root: R, config: WhirConfig, basis: [E] -> Result<E, VerifierError>,
+) needs { Trace } fails { VerifierError } {
+    verify_roots(mut t, log_n, lanes, target, root, .None, config, basis)?
+}
+
+priv fn no_factors(count: u64) -> Vec<Option<E>> { Vec.filled(count, Option.None) }
+
+priv fn positions_of(queries: [K]) -> Vec<u64> needs { Trace } {
+    let out = Vec.with_capacity<u64>(queries.len())
+    for q in queries { out.push(q.position()) }
+    out
+}

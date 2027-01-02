@@ -1,0 +1,195 @@
+namespace leanvm_verifier
+
+priv fn transcript_over(proof: [u8]) -> Transcript<Sponge> needs { Trace } {
+    Transcript.new(proof, Digest { bytes: [0; 32] }, Digest { bytes: [0; 32] })
+}
+
+priv fn push_words(mut out: Vec<u8>, words: [u64]) { for w in words { out.push_u64_le(w) } }
+
+/// Open a tree with `proof`, which has to end there.
+priv fn opened(
+    proof: [u8], root: transcript.poseidon2.Digest, height: u64, queries: [u64], row_words: u64, leaf_words: u64,
+) -> Vec<Vec<K>> needs { Trace } fails { VerifierError } {
+    let t = transcript_over(proof)
+    let rows = t.merkle(root, height, queries, row_words, leaf_words)?
+    t.finish()?
+    rows
+}
+
+priv fn test_leaf(q: u64) -> [u64; 3] { [0, q + 1, 7 * q + 3] }
+
+test "the Merkle reader takes the opening that the document gives" {
+    // Every query set of trees of up to 8 leaves: the opening reads back, and a changed, short or long one
+    // fails.
+    provide { Trace.Off } {
+        for height in 0..=3u64 {
+            let n = 1u64 << height
+            let levels: Vec<Vec<transcript.poseidon2.Digest>> = [[]]
+            for q in 0..n { levels[0].push(hash_leaf(test_leaf(q))) }
+            for level in 0..height {
+                let up: Vec<transcript.poseidon2.Digest> = []
+                for i in 0..levels[level].len() / 2 { up.push(hash_pair(levels[level][2 * i], levels[level][2 * i + 1])) }
+                levels.push(move up)
+            }
+            let root = levels[height][0]
+            for mask in 1..1u64 << n {
+                let set: Vec<u64> = []
+                for q in 0..n { if mask >> q & 1 == 1 { set.push(q) } }
+                let queries: Vec<u64> = []
+                for i in 1..=set.len() { queries.push(set[set.len() - i]) }
+                queries.push(set[0])
+                // The tokens in the order they are read, then the proof that carries them last first.
+                let tokens: Vec<Vec<u8>> = []
+                for q in set {
+                    let row: Vec<u8> = []
+                    push_words(mut row, test_leaf(q)[1..])
+                    tokens.push(move row)
+                }
+                let known = set.clone()
+                for level in 0..height {
+                    for i in 0..1u64 << (height - level) {
+                        if known.contains(i ^ 1) && !known.contains(i) { tokens.push(levels[level][i].encode().to_vec()) }
+                    }
+                    for k in 0..known.len() { known[k] >>= 1 }
+                    known.dedup()
+                }
+                let proof: Vec<u8> = []
+                for i in 1..=tokens.len() { proof.append_copy(tokens[tokens.len() - i].clone()) }
+                let rows = opened(proof, root, height, queries, 2, 3)?
+                assert rows.len() == queries.len()
+                for i in 0..rows.len() {
+                    for w in 0..3u64 { assert rows[i][w].limb() == test_leaf(queries[i])[w] }
+                }
+                for at in 0..proof.len() {
+                    let bad = proof.clone()
+                    bad[at] ^= 1
+                    let result = try opened(bad, root, height, queries, 2, 3)
+                    assert result is .Err(.MerkleRootMismatch) | .Err(.DigestEncoding)
+                }
+                assert (try opened(proof[1..], root, height, queries, 2, 3)) is .Err(.ProofExhausted)
+                let long: Vec<u8> = [0]
+                long.append_copy(proof.clone())
+                assert (try opened(long, root, height, queries, 2, 3)) is .Err(.ProofNotConsumed)
+            }
+        }
+    }
+}
+
+test "a leaf with a nonzero word where the opening puts a zero does not open" {
+    provide { Trace.Off } {
+        let honest = hash_leaf(test_leaf(0))
+        let other = hash_leaf([1, 2, 10])
+        let root = hash_pair(honest, other)
+        for q in 0..2u64 {
+            let proof = (if q == 0 { other } else { honest }).encode().to_vec()
+            push_words(mut proof, test_leaf(q)[1..])
+            let result = try opened(proof, root, 1, [q], 2, 3)
+            assert (if q == 0 { result is .Ok(_) } else { result is .Err(.MerkleRootMismatch) })
+        }
+    }
+}
+
+// The first version of the leanVM patch hashed any pair with a noncanonical digest to `[0xff; 32]`, which is
+// noncanonical as well. With that root, one such sibling opened any row. Neither digest is accepted here.
+test "noncanonical digests are rejected" {
+    provide { Trace.Off } {
+        let proof: Vec<u8> = Vec.filled(32, 0xff)
+        let t = transcript_over(proof)
+        assert (try t.next_digest()) is .Err(.DigestEncoding)
+        proof.push_u64_le(5)
+        assert (try opened(proof, hash_leaf([5]), 1, [0], 1, 1)) is .Err(.DigestEncoding)
+    }
+}
+
+test "an opening of no query is refused before any byte is read" {
+    provide { Trace.Off } {
+        let root = hash_leaf([5])
+        let proof: Vec<u8> = []
+        proof.push_u64_le(5)
+        let t = transcript_over(proof)
+        assert (try t.merkle(root, 0, [], 1, 1)) is .Err(.EmptyOpening)
+        // Nothing was consumed: the honest single-leaf opening still reads back.
+        assert t.merkle(root, 0, [0], 1, 1)?[0][0] == K.new(5)
+        t.finish()?
+    }
+}
+
+test "a row wider than its leaf is refused" {
+    provide { Trace.Off } {
+        let proof: Vec<u8> = []
+        push_words(mut proof, [5, 6])
+        assert (try opened(proof, hash_leaf([5]), 0, [0], 2, 1)) is .Err(.ArithmeticOverflow)
+        assert (try opened(proof, hash_leaf([5]), 0, [0], std.u64.MAX, std.u64.MAX)) is .Err(.ArithmeticOverflow)
+    }
+}
+
+// A round polynomial of too few coefficients for its form underflows the count the proof is read for.
+test "sumcheck rounds reject underflowing degrees" {
+    provide { Trace.Off } {
+        let proof: Vec<u8> = Vec.filled(24 * 4, 0)
+        for count in 0..3u64 {
+            let t = transcript_over(proof)
+            let factor: Option<E> = if count == 2 { .Some(E.ONE) } else { .None }
+            assert (try t.sumcheck_round_poly(count % 2, E.ZERO, factor)) is .Err(.ArithmeticOverflow)
+        }
+        let t = transcript_over(proof)
+        assert t.sumcheck_round_poly(2, E.ZERO, .None)?.len() == 2
+        let t = transcript_over(proof)
+        assert t.sumcheck_round_poly(1, E.ZERO, .Some(E.ONE))?.len() == 1
+    }
+}
+
+test "work below the required bits is refused" {
+    provide { Trace.Off } {
+        let (good, bad) = (0u64, 0u64)
+        for nonce in 0..64u64 {
+            let proof: Vec<u8> = []
+            push_words(mut proof, [nonce, 0, 0])
+            let fresh = transcript_over([])
+            let lane = fresh.sponge.absorb_nonce(E.new(nonce, 0, 0))
+            for bits in [1u32, 3, 20] {
+                let t = transcript_over(proof)
+                let checked = try t.grind_check(bits)
+                if lane.trailing_zeros() >= bits.to_u64() {
+                    assert checked is .Ok(_)
+                    good += 1
+                } else {
+                    assert checked is .Err(.GrindingNonce)
+                    bad += 1
+                }
+            }
+            // No work has no nonce.
+            let t = transcript_over(proof)
+            t.grind_check(0)?
+            assert (try t.finish()) is .Err(.ProofNotConsumed)
+        }
+        assert good > 20 && bad > 100
+        let t = transcript_over([])
+        assert (try t.grind_check(1)) is .Err(.ProofExhausted)
+    }
+}
+
+test "size arithmetic is checked" {
+    provide { Trace.Off } {
+        assert (try dot([E.ONE], [])) is .Err(.LengthMismatch)
+        assert (try eq_eval([E.ONE, E.ONE], [E.ONE])) is .Err(.LengthMismatch)
+        assert pow2(63)? == 1u64 << 63 && (try pow2(64)) is .Err(.ArithmeticOverflow)
+        assert (try stack_offsets([64])) is .Err(.ArithmeticOverflow)
+        assert (try stack_offsets([63, 63])) is .Err(.ArithmeticOverflow)
+        let s = stack_offsets([1, 0])?
+        assert s.offsets == [0u64, 2].to_vec() && s.log == 2
+        assert (try committed_lanes(1, 5)) is .Err(.ArithmeticOverflow)
+        assert committed_lanes(1, 6)? == 1
+        let wide = Placement { variables: 8, index: std.u64.MAX }
+        assert (try wide.stack_point([], 7)) is .Err(.ArithmeticOverflow)
+        assert (try wide.eq_above([E.ONE; 7])) is .Err(.LengthMismatch)
+        let rows: [u64; 6] = [0; 6]
+        assert (try build_layout(4, 1, rows[..5])) is .Err(.AnnouncedTableSizes)
+        assert (try build_layout(3, 1, rows)) is .Err(.AnnouncedTableSizes)
+        assert (try build_layout(4, std.u64.MAX, rows)) is .Err(.AnnouncedTableSizes)
+        assert (try build_layout(4, 1, rows)) is .Ok(_)
+        assert (try linear_transpose([E.ONE; 3])) is .Err(.LengthMismatch)
+        // A guest of `2^64 - 1` variables overflows the deferred claim's length: no aggregate, not a trap.
+        assert AggregateProof.from_bytes([0; 48], std.u64.MAX).is_none()
+    }
+}

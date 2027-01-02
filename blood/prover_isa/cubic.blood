@@ -47,7 +47,8 @@ pub fn Packed.xor(a: Packed, b: Packed) -> Packed {
 ///
 /// `mirror` holds the high halves bit-reversed: only the low word of a carry-less product is a
 /// machine operation, and the low word of the product of mirrored factors is the mirrored high
-/// half. Reversal is linear, so a sum needs it once, in [[Wide.reduce]].
+/// half, off by one place. Shifting one mirrored factor corrects that. Reversal is linear, so a sum
+/// needs it once, in [[Wide.reduce]].
 @derive(Copy, Default)
 pub struct Wide {
     priv low: [u64; 3]
@@ -72,10 +73,13 @@ priv fn mirrored(a: [u64; 3]) -> [u64; 3] {
     [a[0].reverse_bits(), a[1].reverse_bits(), a[2].reverse_bits()]
 }
 
+@inline(always)
+priv fn doubled(a: [u64; 3]) -> [u64; 3] { [a[0] << 1, a[1] << 1, a[2] << 1] }
+
 /// The product of two extension elements.
 @inline(always)
 pub fn Wide.product(a: [u64; 3], b: [u64; 3]) -> Wide {
-    Wide { low: karatsuba(a, b), mirror: karatsuba(mirrored(a), mirrored(b)) }
+    Wide { low: karatsuba(a, b), mirror: karatsuba(mirrored(a), doubled(mirrored(b))) }
 }
 
 /// The product of two packed elements.
@@ -86,8 +90,9 @@ pub fn Wide.packed(a: Packed, b: Packed) -> Wide { Wide.product(a.words, b.words
 @inline(always)
 pub fn Wide.square(a: [u64; 3]) -> Wide {
     let m = mirrored(a)
+    let n = doubled(m)
     let (p, q, r) = (a[0].clmul(a[0]), a[1].clmul(a[1]), a[2].clmul(a[2]))
-    let (x, y, z) = (m[0].clmul(m[0]), m[1].clmul(m[1]), m[2].clmul(m[2]))
+    let (x, y, z) = (m[0].clmul(n[0]), m[1].clmul(n[1]), m[2].clmul(n[2]))
     Wide { low: [p, r, q ^ r], mirror: [x, z, y ^ z] }
 }
 
@@ -95,7 +100,7 @@ pub fn Wide.square(a: [u64; 3]) -> Wide {
 @inline(always)
 pub fn Wide.scaled(a: [u64; 3], k: u64) -> Wide {
     let m = mirrored(a)
-    let n = k.reverse_bits()
+    let n = k.reverse_bits() << 1
     Wide {
         low: [a[0].clmul(k), a[1].clmul(k), a[2].clmul(k)]
         mirror: [m[0].clmul(n), m[1].clmul(n), m[2].clmul(n)]
@@ -115,8 +120,275 @@ pub fn Wide.xor(a: Wide, b: Wide) -> Wide {
 @inline(always)
 pub fn Wide.reduce(a: Wide) -> [u64; 3] {
     [
-        a.low[0] ^ fold_high(a.mirror[0].reverse_bits() >> 1),
-        a.low[1] ^ fold_high(a.mirror[1].reverse_bits() >> 1),
-        a.low[2] ^ fold_high(a.mirror[2].reverse_bits() >> 1),
+        a.low[0] ^ fold_word(a.mirror[0].reverse_bits()), a.low[1] ^ fold_word(a.mirror[1].reverse_bits()),
+        a.low[2] ^ fold_word(a.mirror[2].reverse_bits()),
     ]
+}
+
+/// The fold of one high word, whose top bit is zero.
+@inline(always)
+priv fn fold_word(h: u64) -> u64 {
+    let v = h ^ (h >> 60) ^ (h >> 61)
+    let t = v ^ (v << 1)
+    t ^ (t << 3)
+}
+
+/// Fold mirrored high words into low words. A product of two words has degree at most 126, so the
+/// top bit of its high word is zero, and the fold of the remaining bits spills over by X^60 and
+/// X^61 only.
+@inline(always)
+priv fn reduce2(low: simd<u64, 2>, mirror: simd<u64, 2>) -> simd<u64, 2> {
+    let h = mirror2(mirror)
+    let v = h ^ (h >> 60) ^ (h >> 61)
+    let t = v ^ v.rotate_left(1)
+    low ^ t ^ (t << 3)
+}
+
+/// Two extension elements side by side, one vector per coefficient.
+@derive(Copy)
+pub struct Pair { priv c: [simd<u64, 2>; 3] }
+
+/// Elements `at` and `at + 1` of `values`.
+@inline(always)
+pub fn Pair.load(values: [[u64; 3]], at: u64) -> Pair { Pair.of(values[at], values[at + 1]) }
+
+/// The pair of `a` and `b`.
+@inline(always)
+pub fn Pair.of(a: [u64; 3], b: [u64; 3]) -> Pair {
+    Pair {
+        c: [
+            std.simd.u64x2.from_array([a[0], b[0]]), std.simd.u64x2.from_array([a[1], b[1]]),
+            std.simd.u64x2.from_array([a[2], b[2]]),
+        ]
+    }
+}
+
+/// Both elements.
+@inline(always)
+pub fn Pair.get(p: Pair) -> ([u64; 3], [u64; 3]) {
+    ([p.c[0].lane(0), p.c[1].lane(0), p.c[2].lane(0)], [p.c[0].lane(1), p.c[1].lane(1), p.c[2].lane(1)])
+}
+
+/// The sum of each side.
+@inline(always)
+pub fn Pair.xor(a: Pair, b: Pair) -> Pair { Pair { c: [a.c[0] ^ b.c[0], a.c[1] ^ b.c[1], a.c[2] ^ b.c[2]] } }
+
+@inline(always)
+priv fn Pair.mirrored(a: Pair) -> Pair { Pair { c: [mirror2(a.c[0]), mirror2(a.c[1]), mirror2(a.c[2])] } }
+
+/// As [[karatsuba]], on both sides.
+@inline(always)
+priv fn karatsuba2(a: Pair, b: Pair) -> Pair {
+    let p = clmul2(a.c[0], b.c[0])
+    let q = clmul2(a.c[1], b.c[1])
+    let r = clmul2(a.c[2], b.c[2])
+    let s = clmul2(a.c[0] ^ a.c[1], b.c[0] ^ b.c[1])
+    let t = clmul2(a.c[0] ^ a.c[2], b.c[0] ^ b.c[2])
+    let u = clmul2(a.c[1] ^ a.c[2], b.c[1] ^ b.c[2])
+    let pu = p ^ u
+    Pair { c: [pu ^ q ^ r, pu ^ s, t ^ p ^ q] }
+}
+
+/// Two sums of products before reduction.
+pub struct WidePair { priv low: Pair, priv mirror: Pair }
+
+/// Two empty sums.
+@inline(always)
+pub fn WidePair.zero() -> WidePair {
+    let z = std.simd.u64x2.splat(0)
+    WidePair { low: Pair { c: [z, z, z] }, mirror: Pair { c: [z, z, z] } }
+}
+
+/// The product on each side.
+@inline(always)
+pub fn WidePair.product(a: Pair, b: Pair) -> WidePair {
+    let m = b.mirrored()
+    WidePair {
+        low: karatsuba2(a, b)
+        mirror: karatsuba2(a.mirrored(), Pair { c: [m.c[0] << 1, m.c[1] << 1, m.c[2] << 1] })
+    }
+}
+
+/// The sum on each side.
+@inline(always)
+pub fn WidePair.xor(a: WidePair, b: WidePair) -> WidePair {
+    WidePair { low: a.low.xor(b.low), mirror: a.mirror.xor(b.mirror) }
+}
+
+/// Reduce each side.
+@inline(always)
+pub fn WidePair.reduce(a: WidePair) -> Pair {
+    Pair {
+        c: [
+            reduce2(a.low.c[0], a.mirror.c[0]), reduce2(a.low.c[1], a.mirror.c[1]),
+            reduce2(a.low.c[2], a.mirror.c[2]),
+        ]
+    }
+}
+
+/// The sum of both sides.
+@inline(always)
+pub fn WidePair.total(a: WidePair) -> Wide {
+    let (x, y) = a.low.get()
+    let (u, v) = a.mirror.get()
+    Wide { low: [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]], mirror: [u[0] ^ v[0], u[1] ^ v[1], u[2] ^ v[2]] }
+}
+
+/// A fixed extension element as a factor of many pairs. Its quotient factors are precomputed, see
+/// [[quotient_factor]], and sum in Karatsuba's products because they are linear.
+pub struct Factor { priv low: Pair, priv mirror: Pair }
+
+/// Prepare `f`.
+@inline(always)
+pub fn Factor.new(f: [u64; 3]) -> Factor {
+    let q = [quotient_factor(f[0]), quotient_factor(f[1]), quotient_factor(f[2])]
+    Factor { low: Pair.of(f, f), mirror: Pair.of(q, q) }
+}
+
+/// `f * a` on each side, reduced.
+@inline(always)
+pub fn Factor.times(f: Factor, a: Pair) -> Pair {
+    let low = karatsuba2(a, f.low)
+    let mirror = karatsuba2(a.mirrored(), f.mirror)
+    Pair {
+        c: [
+            low.c[0] ^ fold_mirrored(mirror.c[0]), low.c[1] ^ fold_mirrored(mirror.c[1]),
+            low.c[2] ^ fold_mirrored(mirror.c[2]),
+        ]
+    }
+}
+
+/// Fold by a coin: `out[i] = v + coin (v + w)` with v, w the elements 2i and 2i + 1 of `values`.
+@inline(never)
+pub fn fold_pairs(values: [[u64; 3]], coin: Factor, mut out: [[u64; 3]])
+requires values.len() == 2 * out.len() && out.len() % 2 == 0
+{
+    for i in 0..out.len() / 2 {
+        let a = Pair.of(values[4 * i], values[4 * i + 2])
+        let b = Pair.of(values[4 * i + 1], values[4 * i + 3])
+        let (x, y) = a.xor(coin.times(a.xor(b))).get()
+        out[2 * i] = x
+        out[2 * i + 1] = y
+    }
+}
+
+/// One variable of a tensor: the second half becomes `x` times the first, which loses that part.
+@inline(never)
+pub fn split_tensor(mut values: [[u64; 3]], x: Factor) requires values.len() % 4 == 0 {
+    let h = values.len() / 2
+    for i in 0..h / 2 {
+        let a = Pair.load(values, 2 * i)
+        let b = x.times(a)
+        let (p, q) = b.get()
+        values[h + 2 * i] = p
+        values[h + 2 * i + 1] = q
+        let (r, s) = a.xor(b).get()
+        values[2 * i] = r
+        values[2 * i + 1] = s
+    }
+}
+
+/// The second half becomes `k` times the first, for a base element `k`.
+@inline(never)
+pub fn scale_half(mut values: [[u64; 3]], k: u64) requires values.len() % 2 == 0 {
+    scale_kernel(mut values, std.simd.u64x2.splat(k), std.simd.u64x2.splat(quotient_factor(k)))
+}
+
+@inline(never)
+priv fn scale_kernel(mut values: [[u64; 3]], low: simd<u64, 2>, mirror: simd<u64, 2>) {
+    let h = values.len() / 2
+    for i in 0..h / 2 {
+        let (a, b) = (values[2 * i], values[2 * i + 1])
+        let x = times_fixed(std.simd.u64x2.from_array([a[0], a[1]]), low, mirror)
+        let y = times_fixed(std.simd.u64x2.from_array([a[2], b[0]]), low, mirror)
+        let z = times_fixed(std.simd.u64x2.from_array([b[1], b[2]]), low, mirror)
+        values[h + 2 * i] = [x.lane(0), x.lane(1), y.lane(0)]
+        values[h + 2 * i + 1] = [y.lane(1), z.lane(0), z.lane(1)]
+    }
+    if h % 2 == 1 {
+        let a = values[h - 1]
+        let x = times_fixed(std.simd.u64x2.from_array([a[0], a[1]]), low, mirror)
+        let y = times_fixed(std.simd.u64x2.from_array([a[2], 0]), low, mirror)
+        values[2 * h - 1] = [x.lane(0), x.lane(1), y.lane(0)]
+    }
+}
+
+@inline(always)
+priv fn times_fixed(v: simd<u64, 2>, low: simd<u64, 2>, mirror: simd<u64, 2>) -> simd<u64, 2> {
+    clmul2(v, low) ^ fold_mirrored(clmul2(mirror2(v), mirror))
+}
+
+/// Add `x * values[i]` to every `out[i]`.
+@inline(never)
+pub fn add_scaled(values: [[u64; 3]], x: Factor, mut out: [[u64; 3]]) requires values.len() == out.len() {
+    for i in 0..out.len() / 2 {
+        let (p, q) = Pair.load(out, 2 * i).xor(x.times(Pair.load(values, 2 * i))).get()
+        out[2 * i] = p
+        out[2 * i + 1] = q
+    }
+    if out.len() % 2 == 1 {
+        let last = out.len() - 1
+        out[last] = Pair.of(out[last], out[last]).xor(x.times(Pair.of(values[last], values[last]))).get().0
+    }
+}
+
+/// The unreduced inner product.
+@inline(never)
+pub fn inner_product(a: [[u64; 3]], b: [[u64; 3]]) -> Wide requires a.len() == b.len() && a.len() % 2 == 0 {
+    let sum = WidePair.zero()
+    for i in 0..a.len() / 2 { sum = sum.xor(WidePair.product(Pair.load(a, 2 * i), Pair.load(b, 2 * i))) }
+    sum.total()
+}
+
+/// The unreduced inner product of the even elements, and that of the sums of neighbours.
+@inline(never)
+pub fn pair_messages(table: [[u64; 3]], weights: [[u64; 3]]) -> [Wide; 2]
+requires table.len() == weights.len() && table.len() % 4 == 0
+{
+    let (even, both) = (WidePair.zero(), WidePair.zero())
+    for i in 0..table.len() / 4 {
+        let a = Pair.of(table[4 * i], table[4 * i + 2])
+        let b = Pair.of(table[4 * i + 1], table[4 * i + 3])
+        let c = Pair.of(weights[4 * i], weights[4 * i + 2])
+        let d = Pair.of(weights[4 * i + 1], weights[4 * i + 3])
+        even = even.xor(WidePair.product(a, c))
+        both = both.xor(WidePair.product(a.xor(b), c.xor(d)))
+    }
+    [even.total(), both.total()]
+}
+
+/// Two extension elements as weights of base words, already mirrored.
+pub struct WeightPair { priv low: [simd<u64, 2>; 3], priv mirror: [simd<u64, 2>; 3] }
+
+/// Prepare an even number of weights.
+pub fn WeightPair.prepare(weights: [[u64; 3]]) -> Vec<WeightPair> requires weights.len() % 2 == 0 {
+    let out = Vec.with_capacity<WeightPair>(weights.len() / 2)
+    for i in 0..weights.len() / 2 {
+        let low = Pair.load(weights, 2 * i)
+        let m = low.mirrored()
+        out.push(WeightPair { low: low.c, mirror: [m.c[0] << 1, m.c[1] << 1, m.c[2] << 1] })
+    }
+    out
+}
+
+/// The unreduced sum of `words[i] * w_i`, with `w_i` the prepared weights.
+@inline(never)
+pub fn weighted_sum(words: [u64], weights: [WeightPair]) -> Wide requires words.len() == 2 * weights.len() {
+    let z = std.simd.u64x2.splat(0)
+    let (l0, l1, l2) = (z, z, z)
+    let (m0, m1, m2) = (z, z, z)
+    for i in 0..weights.len() {
+        let v = std.simd.u64x2.load_slice(words, 2 * i)
+        let r = mirror2(v)
+        l0 = l0 ^ clmul2(v, weights[i].low[0])
+        l1 = l1 ^ clmul2(v, weights[i].low[1])
+        l2 = l2 ^ clmul2(v, weights[i].low[2])
+        m0 = m0 ^ clmul2(r, weights[i].mirror[0])
+        m1 = m1 ^ clmul2(r, weights[i].mirror[1])
+        m2 = m2 ^ clmul2(r, weights[i].mirror[2])
+    }
+    Wide {
+        low: [l0.lane(0) ^ l0.lane(1), l1.lane(0) ^ l1.lane(1), l2.lane(0) ^ l2.lane(1)]
+        mirror: [m0.lane(0) ^ m0.lane(1), m1.lane(0) ^ m1.lane(1), m2.lane(0) ^ m2.lane(1)]
+    }
 }

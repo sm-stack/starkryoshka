@@ -1,0 +1,27 @@
+/// Operation counts of the leanVM verifier, the input of `docs/architecture.md`.
+namespace leanvm_verifier
+
+test "the operation counts are those of the design note" {
+    provide { std.sys.Host } {
+        let .Some(proof) = AggregateProof.from_bytes(fixture("leanvm.proof")?, GUEST_VARIABLES) else { fail VerifierError.ProofExhausted }
+        let (iv, claims) = (guest_iv()?, claims_of("leanvm.claims")?)
+        let statement = std.sync.Mutex.new(Counter.new())
+        provide { Trace.Count(statement) } { let _ = statement_digest(iv, claims, proof.deferred) }
+        let statement = std.sync.Mutex.into_inner(move statement)
+        let execution = std.sync.Mutex.new(Counter.new())
+        let result = provide { Trace.Count(execution) } { try proof.reduce(iv, claims) }
+        let execution = std.sync.Mutex.into_inner(move execution)
+        assert result is .Ok(_)
+        let counts = execution.counts()
+        let want: [u64; 22] = [
+            3229, 2098, 48, 2098, 37084, 8104, 2651, 0, 60446, 1909, 886, 1276, 13, 574, 2246, 7088, 129, 1784, 129,
+            2577, 4, 68,
+        ]
+        for i in 0..OPS.len() { std.test.assert_eq("${OPS[i]}", counts[i], want[i]) }
+        assert statement.counts()[12] == 12 && OPS[12] == .KeccakF
+        assert execution.nodes() == (16094, 2857)
+        let nodes: Vec<u64> = []
+        for p in execution.phases() { nodes.push(p[22]) }
+        assert nodes == [5u64, 1503, 552, 5630, 1726, 9535].to_vec()
+    }
+}

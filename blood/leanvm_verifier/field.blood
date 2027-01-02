@@ -1,0 +1,304 @@
+/// Field arithmetic: K = GF(2)[x] / (x^64 + x^4 + x^3 + x + 1) and E = K[y] / (y^3 + y + 1).
+namespace leanvm_verifier
+
+/// The low 64 bits of a product in K, unobserved.
+@inline(always)
+priv fn base_mul(a: u64, b: u64) -> u64 {
+    base_reduce(a.clmul(b), a.reverse_bits().clmul(b.reverse_bits() << 1).reverse_bits())
+}
+
+/// Reduce a carry-less product of degree at most 126. The bits of `hi * 0x1b` shifted past x^63
+/// wrap around once more, and that second fold is final.
+@inline(always)
+priv fn base_reduce(lo: u64, hi: u64) -> u64 {
+    let v = hi ^ (hi >> 61) ^ (hi >> 60)
+    let t = v ^ (v << 1)
+    lo ^ t ^ (t << 3)
+}
+
+/// The low 64 bits of a 128-bit carry-less product and its high ones.
+pub fn clmul(a: u64, b: u64) -> std.u64.Wide {
+    std.u64.Wide { hi: a.reverse_bits().clmul(b.reverse_bits() << 1).reverse_bits(), lo: a.clmul(b) }
+}
+
+/// An element of K. A recorder may tag it with the expression it came from. Only an untagged
+/// element gives up its value: everything else a verifier does with one has to be recorded.
+@derive(Copy, Default)
+pub struct K { priv word: u64, priv origin: Origin }
+
+pub const K.ZERO: K = K { word: 0, origin: Origin.LITERAL }
+pub const K.ONE: K = K { word: 1, origin: Origin.LITERAL }
+
+@inline
+pub fn K.new(word: u64) -> K { K { word, origin: Origin.LITERAL } }
+
+impl std.Eq for K {
+    fn eq(a: K, b: K) -> bool { a.limb() == b.limb() }
+}
+
+impl std.Show for K {
+    fn show(a: K, mut out: str) { out.push("K(${a.word})") }
+}
+
+/// Its word. Traps on a tagged element.
+@inline
+pub fn K.limb(a: K) -> u64 {
+    assert a.origin.is_literal()
+    a.word
+}
+
+/// Its transport image: one little-endian word.
+pub fn K.to_bytes(a: K) -> [u8; 8] { le8(a.limb()) }
+
+@inline
+pub fn K.term(a: K) -> Term { Term { word: [a.word, 0, 0], width: 1, origin: a.origin } }
+
+/// `out` with the origin of the operation that gave it.
+@inline
+priv fn K.traced(out: u64, op: Op, a: K, b: K) -> K needs { Trace } {
+    let r = K.new(out)
+    if Trace.active() { r.origin = Trace.arithmetic(op, a.term(), b.term(), [out, 0, 0]) }
+    r
+}
+
+@inline
+pub fn K.add(a: K, b: K) -> K needs { Trace } { K.traced(a.word ^ b.word, .KAdd, a, b) }
+
+@inline
+pub fn K.mul(a: K, b: K) -> K needs { Trace } { K.traced(base_mul(a.word, b.word), .KMul, a, b) }
+
+@inline
+pub fn K.square(a: K) -> K needs { Trace } { K.traced(base_mul(a.word, a.word), .KSquare, a, a) }
+
+/// The inverse of an untagged element. Zero maps to zero.
+pub fn K.inv(a: K) -> K needs { Trace } {
+    let out = base_inv(a.limb())
+    if Trace.active() { let _ = Trace.arithmetic(.KInv, a.term(), a.term(), [out, 0, 0]) }
+    K.new(out)
+}
+
+priv fn base_squares(x: u64, n: u64) -> u64 {
+    let v = x
+    for _ in 0..n { v = base_mul(v, v) }
+    v
+}
+
+/// `a^(2^64 - 2)` by Itoh-Tsujii, each `t_k = a^(2^k - 1)`.
+priv fn base_inv(t1: u64) -> u64 {
+    let t2 = base_mul(base_squares(t1, 1), t1)
+    let t3 = base_mul(base_squares(t2, 1), t1)
+    let t6 = base_mul(base_squares(t3, 3), t3)
+    let t12 = base_mul(base_squares(t6, 6), t6)
+    let t24 = base_mul(base_squares(t12, 12), t12)
+    let t48 = base_mul(base_squares(t24, 24), t24)
+    let t60 = base_mul(base_squares(t48, 12), t12)
+    let t63 = base_mul(base_squares(t60, 3), t3)
+    base_squares(t63, 1)
+}
+
+/// An element of E, the challenge field. Tagged like [[K]].
+@derive(Copy, Default)
+pub struct E { priv word: [u64; 3], priv origin: Origin }
+
+pub const E.ZERO: E = E { word: [0, 0, 0], origin: Origin.LITERAL }
+pub const E.ONE: E = E { word: [1, 0, 0], origin: Origin.LITERAL }
+/// The generator `g = x` of `K^*`, of order `2^64 - 1`.
+pub const E.GEN: E = E { word: [2, 0, 0], origin: Origin.LITERAL }
+
+@inline
+pub fn E.new(c0: u64, c1: u64, c2: u64) -> E { E { word: [c0, c1, c2], origin: Origin.LITERAL } }
+
+@inline
+pub fn E.from_limbs(c: [u64; 3]) -> E { E { word: c, origin: Origin.LITERAL } }
+
+/// The embedding of K, which keeps the tag.
+@inline
+pub fn E.from_base(a: K) -> E { E { word: [a.word, 0, 0], origin: a.origin } }
+
+impl std.Eq for E {
+    fn eq(a: E, b: E) -> bool { a.limbs() == b.limbs() }
+}
+
+impl std.Show for E {
+    fn show(a: E, mut out: str) { out.push("E(${a.word[0]}, ${a.word[1]}, ${a.word[2]})") }
+}
+
+/// Its three words. Traps on a tagged element.
+@inline
+pub fn E.limbs(a: E) -> [u64; 3] {
+    assert a.origin.is_literal()
+    a.word
+}
+
+/// Its transport image: its three words, `c0` first.
+pub fn E.to_bytes(a: E) -> [u8; 24] { limb_bytes(a.limbs()) }
+
+priv fn limb_bytes(c: [u64; 3]) -> [u8; 24] {
+    let out: [u8; 24] = [0; 24]
+    for i in 0..3u64 { let _ = std.slice.copy_from(mut out[8 * i..8 * i + 8], le8(c[i])) }
+    out
+}
+
+/// Little-endian bytes of a word.
+@inline
+priv fn le8(x: u64) -> [u8; 8] { transcript.be8(x.swap_bytes()) }
+
+@inline
+pub fn E.term(a: E) -> Term { Term { word: a.word, width: 3, origin: a.origin } }
+
+@inline
+priv fn E.traced(out: [u64; 3], op: Op, a: Term, b: Term) -> E needs { Trace } {
+    let r = E.from_limbs(out)
+    if Trace.active() { r.origin = Trace.arithmetic(op, a, b, out) }
+    r
+}
+
+@inline
+pub fn E.add(a: E, b: E) -> E needs { Trace } {
+    E.traced([a.word[0] ^ b.word[0], a.word[1] ^ b.word[1], a.word[2] ^ b.word[2]], .EAdd, a.term(), b.term())
+}
+
+@inline
+pub fn E.mul(a: E, b: E) -> E needs { Trace } {
+    E.traced(prover_isa.Wide.product(a.word, b.word).reduce(), .EMul, a.term(), b.term())
+}
+
+/// The product with an element of K.
+@inline
+pub fn E.scale(a: E, k: K) -> E needs { Trace } {
+    E.traced(prover_isa.Wide.scaled(a.word, k.word).reduce(), .EMulK, a.term(), k.term())
+}
+
+@inline
+pub fn E.square(a: E) -> E needs { Trace } {
+    E.traced(prover_isa.Wide.square(a.word).reduce(), .ESquare, a.term(), a.term())
+}
+
+/// `a^(2^64)`: K is fixed, and y maps to y^2.
+priv fn frobenius(a: [u64; 3]) -> [u64; 3] { [a[0], a[2], a[1] ^ a[2]] }
+
+priv fn cubic(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { prover_isa.Wide.product(a, b).reduce() }
+
+pub fn E.pow(a: E, exponent: u64) -> E needs { Trace } {
+    let (base, out, n) = (a, E.ONE, exponent)
+    while n != 0 {
+        if n & 1 == 1 { out = out.mul(base) }
+        base = base.square()
+        n >>= 1
+    }
+    out
+}
+
+/// The inverse of an untagged element, through the norm to K: with `m` the product of the two
+/// conjugates, `a * m` lies in K. Zero maps to zero. A recorder takes an inverse as a source of its
+/// own, with a constraint.
+pub fn E.inv(a: E) -> E needs { Trace } {
+    let out = cubic_inv(a.limbs())
+    if Trace.active() { let _ = Trace.arithmetic(.EInv, a.term(), a.term(), out) }
+    E.from_limbs(out)
+}
+
+priv fn cubic_inv(a: [u64; 3]) -> [u64; 3] {
+    let conjugate = frobenius(a)
+    let m = cubic(conjugate, frobenius(conjugate))
+    prover_isa.Wide.scaled(m, base_inv(cubic(a, m)[0])).reduce()
+}
+
+/// Whether two values are equal, as a recorded check.
+pub fn E.matches(a: E, b: E) -> bool needs { Trace } {
+    if Trace.active() { Trace.equal(a.term(), b.term()) }
+    a.word == b.word
+}
+
+/// Whether a value is not zero, as a recorded check.
+pub fn E.nonzero(a: E) -> bool needs { Trace } {
+    if !a.origin.is_literal() {
+        let inverse = E.from_limbs(cubic_inv(a.word)).sourced(.Inverse)
+        let _ = a.mul(inverse).matches(E.ONE)
+    }
+    a.word != [0u64, 0, 0]
+}
+
+/// The element as a recorded source of kind `kind`. Traps on a tagged element.
+@inline
+pub fn E.sourced(a: E, kind: Input) -> E needs { Trace } {
+    assert a.origin.is_literal()
+    let r = a
+    if Trace.active() { r.origin = Trace.source(a.term(), kind) }
+    r
+}
+
+/// The element as a recorded source of kind `kind`. Traps on a tagged element.
+@inline
+pub fn K.sourced(a: K, kind: Input) -> K needs { Trace } {
+    assert a.origin.is_literal()
+    let r = a
+    if Trace.active() { r.origin = Trace.source(a.term(), kind) }
+    r
+}
+
+// The exact uses of a value that no recorded expression covers: fixed shapes, statement bytes,
+// sponge messages and query routing. Each checks that the value came straight from such a source.
+@inline
+priv fn check_input(origin: Origin, expected: Input) needs { Trace } {
+    if !origin.is_literal() { assert Trace.kind(origin) == .Some(expected) }
+}
+
+/// The untagged value of a source of kind `expected`.
+pub fn E.released(a: E, expected: Input) -> E needs { Trace } {
+    check_input(a.origin, expected)
+    E.from_limbs(a.word)
+}
+
+/// The word of a recorded query position.
+pub fn K.position(a: K) -> u64 needs { Trace } {
+    check_input(a.origin, .Query)
+    a.word
+}
+
+/// The sum, one addition per element.
+pub fn E.sum(values: [E]) -> E needs { Trace } {
+    let out = E.ZERO
+    for v in values { out = out.add(v) }
+    out
+}
+
+/// The product, one multiplication per element.
+pub fn E.product(values: [E]) -> E needs { Trace } {
+    let out = E.ONE
+    for v in values { out = out.mul(v) }
+    out
+}
+
+/// `[1, base, base^2, ...]`, `count` terms at one product each.
+pub fn powers(base: E, count: u64) -> Vec<E> needs { Trace } {
+    let out = Vec.with_capacity<E>(count)
+    let power = E.ONE
+    for _ in 0..count {
+        out.push(power)
+        power = power.mul(base)
+    }
+    out
+}
+
+/// Whether the bits of `words` span all of E over GF(2). Privacy admission only: the rank of a
+/// masking map is not a field equality.
+pub fn full_rank(words: [E]) -> bool {
+    let pivots: Vec<[u64; 3]> = Vec.filled(192, [0u64; 3])
+    let rank = 0u64
+    for v in words {
+        let x = v.word
+        loop {
+            let j = if x[0] != 0 { 0u64 } else if x[1] != 0 { 1 } else if x[2] != 0 { 2 } else { break }
+            let i = 64 * j + x[j].trailing_zeros()
+            if pivots[i] == [0u64, 0, 0] {
+                pivots[i] = x
+                rank += 1
+                if rank == 192 { return true }
+                break
+            }
+            for k in 0..3u64 { x[k] ^= pivots[i][k] }
+        }
+    }
+    false
+}

@@ -1,0 +1,77 @@
+namespace leanvm_verifier
+
+/// `prod_(u in span(1, x, ..., x^(i-1))) (x + u)`, straight from the definition.
+priv fn vanishing(i: u64, x: u64) -> u64 {
+    let out = 1u64
+    for u in 0..1u64 << i { out = base_mul(out, x ^ u) }
+    out
+}
+
+priv fn reference_what(i: u64, x: u64) -> u64 { base_mul(vanishing(i, x), base_inv(vanishing(i, 1u64 << i))) }
+
+test "the novel basis matches the vanishing products" {
+    provide { Trace.Off } {
+        let (seed, mu) = (0x2545_f491_4f6c_dd1du64, 4u64)
+        let subspace = Subspace.new(mu)
+        let coefficients: Vec<E> = []
+        for _ in 0..(1u64 << mu) + 3 { coefficients.push(draw_e(mut seed)) }
+        for x in [0u64, 5, 1u64 << mu, draw(mut seed)] {
+            let what = subspace.at(K.new(x))
+            for i in 0..what.len() { assert what[i].limb() == reference_what(i, x) }
+            let expected = E.ZERO
+            for c in 0..coefficients.len() {
+                let term = coefficients[c]
+                for i in 0..=mu { if c >> i & 1 == 1 { term = term.scale(K.new(reference_what(i, x))) } }
+                expected = expected.add(term)
+            }
+            assert novel_eval(coefficients, what)? == expected
+        }
+    }
+}
+
+test "a row of lane values folds to the folded lane's value" {
+    provide { Trace.Off } {
+        let (seed, mu, k) = (0x2545_f491_4f6c_dd1du64, 4u64, 3u64)
+        let subspace = Subspace.new(mu)
+        let lanes: Vec<Vec<E>> = []
+        for _ in 0..1u64 << k {
+            let lane: Vec<E> = []
+            for _ in 0..1u64 << mu { lane.push(draw_e(mut seed)) }
+            lanes.push(move lane)
+        }
+        let (alphas, points): (Vec<E>, Vec<K>) = ([], [])
+        for _ in 0..k { alphas.push(draw_e(mut seed)) }
+        for _ in 0..4u64 { points.push(K.new(draw(mut seed))) }
+        let rows: Vec<Vec<E>> = []
+        for x in points {
+            let row: Vec<E> = []
+            for lane in lanes { row.push(novel_eval(lane, subspace.at(x))?) }
+            rows.push(move row)
+        }
+        for alpha in alphas {
+            let next: Vec<Vec<E>> = []
+            for i in 0..lanes.len() / 2 {
+                let lane: Vec<E> = []
+                for c in 0..1u64 << mu {
+                    let (a, b) = (lanes[2 * i][c], lanes[2 * i + 1][c])
+                    lane.push(a.add(alpha.mul(a.add(b))))
+                }
+                next.push(move lane)
+            }
+            lanes = move next
+        }
+        for i in 0..points.len() {
+            let folded = fold_row(rows[i], eq_kernel(alphas))?
+            assert folded == novel_eval(lanes[0], subspace.at(points[i]))?
+            assert folded == fold_rounds(rows[i].clone(), alphas)?
+        }
+        // One round per lane variable: a row of another width is an error.
+        assert (try fold_rounds(rows[0].clone(), alphas[1..])) is .Err(.WhirShape)
+    }
+}
+
+test "query positions are cut out of a challenge" {
+    let c: [u64; 3] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x0f1e_2d3c_4b5a_6978]
+    assert position(c, 0, 16) == 0xcdef && position(c, 60, 8) == 0x00 && position(c, 48, 24) == 0x10_0123
+    assert position(c, 128, 63) == 0x0f1e_2d3c_4b5a_6978 && position(c, 129, 63) == 0x0f1e_2d3c_4b5a_6978 >> 1
+}

@@ -1,0 +1,134 @@
+/// Verifier for leanVM (Poseidon2 outer) aggregate proofs, with the separate opening of its
+/// bytecode claims.
+///
+/// A port of `adapters/leanvm-verifier`, which ports the `verifier` crate of leanVM at `521e2b2` and
+/// what its `claims` and `aggregation` crates check. Copyright (c) 2026 leanEthereum, MIT or
+/// Apache-2.0. Functions keep upstream's names and order.
+///
+/// - The outer Merkle tree and the Fiat-Shamir sponge are Goldilocks Poseidon2. Everything inside
+///   the virtual machine is Keccak-256. Only proofs of the patched leanVM verify here.
+/// - A digest with a noncanonical lane is rejected.
+/// - The claim on the program's bytecode can be returned instead of checked.
+/// - A malformed proof is a failure, never a trap.
+///
+/// Rust's `count`, `witness` and test oracle hook into the arithmetic through features and
+/// thread-locals. Here they are layers of the service [[Trace]], and nothing is compiled out.
+namespace leanvm_verifier
+
+/// Why a proof was rejected.
+@derive(Copy, Eq, Show)
+pub enum VerifierError {
+    MultilinearSize
+    NotPowerOfTwo
+    ProofExhausted
+    GrindingNonce
+    MerkleRootMismatch
+    ProofNotConsumed
+    /// The GKR layer whose children do not match its sumcheck.
+    GkrLayer(u64)
+    BusCountZero
+    BytecodeValue
+    TableSumcheckTerminal
+    AnnouncedTableSizes
+    WhirShape
+    QueryCountLadder
+    WhirFinalQuery
+    WhirTerminal
+    WhirNoTerminalLevel
+    KeccakProduct
+    KeccakLayer
+    KeccakOpening
+    AnnouncedHighLimb
+    PcsInverseRate
+    CommittedSize
+    StackedClaims
+    BytecodeShape
+    /// A digest of the outer tree has a lane that is not canonical.
+    DigestEncoding
+    /// A list of claims is not strictly sorted.
+    UnsortedClaims
+    /// A Merkle opening of no query, which would authenticate nothing.
+    EmptyOpening
+    /// Two operands that must have the same length do not.
+    LengthMismatch
+    /// Size or index arithmetic out of range.
+    ArithmeticOverflow
+    /// A column the protocol opens has no place in the stack.
+    UncommittedColumn
+    /// Unsupported circuit dimensions.
+    InvalidCircuitShape
+    /// Wrong number of public words.
+    PublicInputCount
+    /// Claim digest does not match the statement.
+    StatementMismatch
+    /// A required challenge or evaluation is zero.
+    ZeroChallenge
+    /// Masking rank check failed.
+    MaskRank
+    /// Serialized bytes of another type or version.
+    EncodingVersion
+}
+
+/// A sentence for people.
+pub fn VerifierError.message(e: VerifierError) -> str {
+    match e {
+        .MultilinearSize => "multilinear table has the wrong size"
+        .NotPowerOfTwo => "expected a power of two"
+        .ProofExhausted => "proof too short"
+        .GrindingNonce => "invalid grinding nonce"
+        .MerkleRootMismatch => "Merkle root mismatch"
+        .ProofNotConsumed => "proof longer than the protocol reads"
+        .GkrLayer(layer) => "GKR layer $layer: children do not match the sumcheck"
+        .BusCountZero => "a bus count is zero"
+        .BytecodeValue => "bytecode evaluation mismatch"
+        .TableSumcheckTerminal => "table sumcheck terminal mismatch"
+        .AnnouncedTableSizes => "invalid announced table sizes"
+        .WhirShape => "invalid WHIR shape"
+        .QueryCountLadder => "tabulated query count does not match the ladder"
+        .WhirFinalQuery => "WHIR final query does not match the final polynomial"
+        .WhirTerminal => "WHIR terminal check failed"
+        .WhirNoTerminalLevel => "WHIR verification ended without a terminal level"
+        .KeccakProduct => "Keccak product polynomial does not carry the claim"
+        .KeccakLayer => "Keccak layer evaluations do not match the sumcheck"
+        .KeccakOpening => "Keccak opening ends on the wrong value"
+        .AnnouncedHighLimb => "announced size has a nonzero high limb"
+        .PcsInverseRate => "invalid PCS inverse rate"
+        .CommittedSize => "committed size outside the PCS window"
+        .StackedClaims => "invalid number of stacked claims"
+        .BytecodeShape => "bytecode is not the encoding of a program"
+        .DigestEncoding => "noncanonical digest"
+        .UnsortedClaims => "a list of claims is not strictly sorted"
+        .EmptyOpening => "Merkle opening of no query"
+        .LengthMismatch => "operands of mismatched lengths"
+        .ArithmeticOverflow => "size or index arithmetic out of range"
+        .UncommittedColumn => "an opened column is not committed"
+        .InvalidCircuitShape => "unsupported circuit dimensions"
+        .PublicInputCount => "wrong number of public words"
+        .StatementMismatch => "claim digest does not match the statement"
+        .ZeroChallenge => "a required challenge or evaluation is zero"
+        .MaskRank => "masking rank check failed"
+        .EncodingVersion => "unsupported encoding type or version"
+    }
+}
+
+/// Fail with `error` unless `condition` holds.
+@inline
+pub fn require(condition: bool, error: VerifierError) needs { Trace } fails { VerifierError } {
+    if Trace.active() { Trace.predicate(error) }
+    if !condition { fail error }
+}
+
+/// `a + b`, or the failure for sizes out of range.
+@inline
+priv fn checked_add(a: u64, b: u64) -> u64 fails { VerifierError } { a.checked_add(b) catch { std.Overflow { .. } => fail .ArithmeticOverflow } }
+
+/// `a * b`, or the failure for sizes out of range.
+@inline
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { VerifierError } { a.checked_mul(b) catch { std.Overflow { .. } => fail .ArithmeticOverflow } }
+
+/// `a - b`, or `error` if it is negative.
+@inline
+priv fn checked_sub(a: u64, b: u64, error: VerifierError) -> u64 fails { VerifierError } {
+    if b > a { fail error }
+    a - b
+}

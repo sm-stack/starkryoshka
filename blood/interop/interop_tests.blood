@@ -8,25 +8,31 @@ priv fn same(got: str, want: str) needs { std.test.Asserts } {
     std.test.assert_eq("number of lines", a.len(), b.len())
 }
 
+@timeout(ms: 120000)
 test "every vector equals the output of Rust" {
-    provide { std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
         let want = std.sys.Fs.read_text("interop/fixtures/vectors.txt")?
-        assert std.text.lines(want).len() == 263
+        assert std.text.lines(want).len() == 349
         same(interop.vectors.all()?, want)
     }
 }
 
 // Rust has verified these proofs, so Blood's are good for Rust when they are the same bytes.
 test "openings and nonces equal the output of Rust" {
-    provide { std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
         same(interop.exchange.prove(1)?, std.sys.Fs.read_text("interop/fixtures/proofs.txt")?)
     }
 }
 
+@timeout(ms: 120000)
 test "proofs from Rust verify and tampered copies do not" {
     provide { std.sys.Host } {
         let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
-        assert interop.exchange.verify(proofs)? == interop.exchange.Tally { records: 32, tampered: 5301 }
+        assert interop.exchange.verify(proofs, interop.leanvm.Guest.none())? == interop.exchange.Tally { records: 36, tampered: 6291 }
     }
 }
 
@@ -39,7 +45,7 @@ test "a proof with a wrong root is refused" {
         fields[3] = std.text.split(lines[1], " ")[3].clone()
         assert good != fields[3]
         lines[2] = std.text.join(fields, " ")
-        let refused = try interop.exchange.verify(std.text.join(lines, "\n"))
+        let refused = try interop.exchange.verify(std.text.join(lines, "\n"), interop.leanvm.Guest.none())
         assert refused == .Err(interop.exchange.Refusal.Rejected { record: 2 })
     }
 }

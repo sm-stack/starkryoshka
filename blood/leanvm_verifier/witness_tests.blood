@@ -1,0 +1,200 @@
+namespace leanvm_verifier
+
+// Total absolute multiplicity in the integer remainder of all pairs of monomials. The two independent
+// reductions give a tensor product.
+priv fn multiplicity(degree: u64, low: [u64]) -> u64 {
+    let sums: Vec<u64> = Vec.filled(degree, 0)
+    for i in 0..degree {
+        for j in 0..degree {
+            let v: Vec<i64> = Vec.filled(2 * degree, 0)
+            v[i + j] = 1
+            for down in 1..=degree {
+                let k = 2 * degree - down
+                for s in low { v[k - degree + s] -= v[k] }
+            }
+            for k in 0..degree { sums[k] += (if v[k] < 0 { -v[k] } else { v[k] }).to_u64() }
+        }
+    }
+    let out = 0u64
+    for s in sums { out = std.num.max(out, s) }
+    out
+}
+
+test "a node of full fan-in does not wrap" {
+    let (x, y) = (multiplicity(64, [0, 1, 3, 4]), multiplicity(3, [0, 1]))
+    assert (x, y) == (257, 5)
+    let height = PRODUCTS * x * y + ADDENDS + 1
+    assert height < RANGE && RANGE == 2 * BIAS.to_u64()
+    assert QUOTIENT == 189 + 254
+    // The actual maximum by number of operands, then the compiler's cap.
+    lifts(14)
+    lifts(ADDENDS)
+}
+
+/// A polynomial in `w` whose coefficients are polynomials of `width` terms in `z`.
+priv fn polynomial(v: [i64], width: u64, z: i64, w: i64) -> i64 {
+    let (out, rows) = (0i64, v.len() / width)
+    for r in 1..=rows {
+        let row = 0i64
+        for i in 1..=width { row = row * z + v[(rows - r + 1) * width - i] }
+        out = out * w + row
+    }
+    out
+}
+
+priv fn bits_of(v: [u64; 3]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..192u64 { out.push((v[i / 64] >> (i % 64) & 1).to_i64()) }
+    out
+}
+
+/// Check the integer identity of a full node with `linear` addends at three points, and its value in E.
+priv fn lifts(linear: u64) {
+    let word: [u64; 3] = [std.u64.MAX; 3]
+    let other: [u64; 3] = [1, 0xcccc_3333_ffff_cccc, 0xaaaa_aaaa_aaaa_aaaa]
+    let products: Vec<([u64; 3], [u64; 3])> = Vec.filled(PRODUCTS, (word, word))
+    products[0] = (other, word)
+    let addends: Vec<[u64; 3]> = Vec.filled(linear, word)
+    addends[0] = other
+    let l = lift(products, addends)
+    let sum: [u64; 3] = [0; 3]
+    for (a, b) in products { sum = xor3(sum, cubic(a, b)) }
+    for a in addends { sum = xor3(sum, a) }
+    assert l.output == sum
+    let (quotient, carries): (Vec<i64>, Vec<i64>) = ([], [])
+    for c in l.quotient { quotient.push(c.to_i64()) }
+    for c in l.carries { carries.push(c.to_i64()) }
+    for (z, w) in [(1i64, 1i64), (-1, 2), (1, -2)] {
+        let left = 0i64
+        for (a, b) in products { left += polynomial(bits_of(a), 64, z, w) * polynomial(bits_of(b), 64, z, w) }
+        for a in addends { left += polynomial(bits_of(a), 64, z, w) }
+        // `z^64 + z^4 + z^3 + z + 1` at 1 and -1.
+        let modulus = if z == 1 { 5i64 } else { 1 }
+        let right = polynomial(bits_of(l.output), 64, z, w) + 2 * polynomial(carries, 64, z, w)
+            + modulus * polynomial(quotient[..189], 63, z, w) + (w * w * w + w + 1) * polynomial(quotient[189..], 127, z, w)
+        assert left == right
+    }
+}
+
+/// Nodes, constants, products and other summands, and how often the fullest node occurs.
+priv fn census(w: Witness) -> ((u64, u64, u64, u64), u64) {
+    let (nodes, constants, products, adds) = (0u64, 0u64, 0u64, 0u64)
+    for c in w.cells {
+        if c.carries.is_some() { nodes += 1 } else if c.input.is_none() { constants += 1 }
+    }
+    let counts: Vec<(u64, u64)> = Vec.filled(w.cells.len(), (0u64, 0u64))
+    for x in w.wires {
+        if x.right.is_some() {
+            products += 1
+            counts[x.output].0 += 1
+        } else {
+            adds += 1
+            counts[x.output].1 += 1
+        }
+    }
+    let (full, times) = (0u64, 0u64)
+    for (p, l) in counts {
+        full = std.num.max(full, 2 * p + l)
+        if (p, l) == (6, 14) { times += 1 }
+    }
+    assert full == 26
+    ((nodes, constants, products, adds), times)
+}
+
+@timeout(ms: 120000)
+test "the leanVM witness has its pinned size" {
+    provide { std.sys.Host } {
+        let (record, proof, claims, iv) = (fixture("leanvm.opening")?, fixture("leanvm.proof")?, claims_of("leanvm.claims")?, guest_iv()?)
+        let .Some(root) = outer_digest(record[..32]) else { fail VerifierError.DigestEncoding }
+        for synthetic in [false, true] {
+            let w = generate(proof, claims, iv, root, record[32..], synthetic)?
+            assert w.checks.len() == 79
+            assert census(w) == ((27_836, 170, 57_317, 18_698), 1)
+            for (a, b) in w.checks { assert synthetic || w.cells[a].word == w.cells[b].word }
+        }
+        let bad = proof.clone()
+        bad[bad.len() - 1] ^= 1
+        assert (try generate(bad, claims, iv, root, record[32..], false)) is .Err(_)
+        assert (try generate(proof, claims, iv, root, record[33..], false)) is .Err(_)
+        proof[24 * 24] ^= 1
+        let refused = try generate(proof, claims, iv, root, record[32..], false)
+        assert refused is .Err(.AnnouncedTableSizes)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "fresh openings have the bytes of the checked-in ones, and recording them changes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Trace.Off, Accelerator.Cpu, NonceFinder.Cpu } {
+        let .Some(words) = guest_words(fixture("guest.zz")?) else { fail VerifierError.BytecodeShape }
+        let guest = Guest.new(move words, guest_iv()?)?
+        for name in ["leanvm", "leanvm_second"] {
+            let (proof, claims, record) = (fixture("$name.proof")?, claims_of("$name.claims")?, fixture("$name.opening")?)
+            assert guest.root().encode() == record[..32]
+            let out = generate_opening(proof, claims, guest)?
+            assert out.opening == record[32..]
+            let w = generate(proof, claims, guest_iv()?, guest.root(), out.opening, false)?
+            assert w.wires == out.witness.wires && w.checks == out.witness.checks
+            assert w.queries == out.witness.queries && w.draws == out.witness.draws
+        }
+    }
+}
+
+test "checks outside the verifier are recorded and equal inputs stay distinct" {
+    let m = std.sync.Mutex.new(Graph.new(false))
+    provide { Trace.Record(m) } {
+        let (a, b) = (E.ONE.sourced(.Scalar), E.ONE.sourced(.Scalar))
+        assert !a.term().origin.is_literal() && a.term().origin != b.term().origin
+        // Identities keep the tag, a zero factor and a doubled value lose it.
+        assert a.add(E.ZERO).term().origin == a.term().origin && E.ONE.mul(a).term().origin == a.term().origin
+        assert a.mul(E.ZERO) == E.ZERO && a.add(a) == E.ZERO
+        // The same operation is recorded once, in either order.
+        assert a.mul(b).term().origin == b.mul(a).term().origin
+        assert a.add(b).term().origin != a.mul(b).term().origin
+        let k = K.ONE.sourced(.Leaf)
+        assert E.from_base(k).checked_equal(a)
+        assert a.add(b).claimed().term().origin != a.term().origin
+        assert a.checked_nonzero() && !a.add(b).checked_equal(E.ONE)
+        let inverse = E.new(2, 0, 0).sourced(.Challenge).checked_inverse() ?? E.ZERO
+        assert cubic([2, 0, 0], inverse.term().word) == [1u64, 0, 0]
+        assert E.ZERO.sourced(.Challenge).checked_inverse().is_none()
+    }
+    let w = Graph.finish(move m, .Ok(()), false)?
+    assert w.checks.len() == 5
+    let kinds: Vec<Input> = []
+    for c in w.cells { if c.input is .Some(kind) { kinds.push(kind) } }
+    assert kinds == [Input.Scalar, .Scalar, .Leaf, .Claim, .Inverse, .Challenge, .Inverse, .Challenge].to_vec()
+}
+
+/// Six products of sums by one factor, in both lowerings.
+priv fn products_of_sums(compact: bool) -> Witness fails { VerifierError } {
+    let m = std.sync.Mutex.new(Graph.new(compact))
+    provide { Trace.Record(m) } {
+        let (total, last) = (E.ZERO, E.new(9, 8, 7).sourced(.Challenge))
+        for i in 0..3u64 {
+            let (a, b) = (E.new(i, 1, 2).sourced(.Scalar), E.new(3, i, 5).sourced(.Scalar))
+            total = total.add(a.add(b).mul(last))
+        }
+        let copy = total.claimed()
+        assert copy.term().word == total.term().word
+    }
+    Graph.finish(move m, .Ok(()), false)?
+}
+
+test "compact lowering spends product slots on sums" {
+    let (plain, compact) = (products_of_sums(false)?, products_of_sums(true)?)
+    // Each sum is a node of its own, or its two terms use two of the six slots.
+    assert plain.cells.len() == compact.cells.len() + 3
+    assert compact.wires.len() == 6 && plain.wires.len() == 9
+}
+
+test "a failed or skipping verification has no witness" {
+    let failed = try Graph.finish(std.sync.Mutex.new(Graph.new(false)), .Err(.WhirTerminal), false)
+    assert failed is .Err(.WhirTerminal)
+    let m = std.sync.Mutex.new(Graph.new(false))
+    provide { Trace.Record(m) } {
+        Trace.sponge(.Duplex { state: [field.Fp.ZERO; 16], absorbed: [], start: true })
+        Trace.sponge(.Draw { lane: 3, skipped: true })
+    }
+    assert (try Graph.finish(move m, .Ok(()), false)) is .Err(.WhirShape)
+}

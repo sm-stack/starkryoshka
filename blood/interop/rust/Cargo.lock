@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "bitflags"
 version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15,6 +21,7 @@ dependencies = [
  "rayon",
  "starkryoshka-adapter-common",
  "starkryoshka-field",
+ "starkryoshka-leanvm-verifier",
  "starkryoshka-merkle",
  "starkryoshka-prover-isa",
  "starkryoshka-transcript",
@@ -92,6 +99,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -139,6 +155,17 @@ name = "starkryoshka-field"
 version = "0.1.0"
 dependencies = [
  "wide",
+]
+
+[[package]]
+name = "starkryoshka-leanvm-verifier"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "rayon",
+ "starkryoshka-field",
+ "starkryoshka-prover-isa",
+ "starkryoshka-transcript",
 ]
 
 [[package]]

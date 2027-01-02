@@ -1,0 +1,123 @@
+/// Operation counts of one verification, for sizing a circuit of this verifier.
+///
+/// An inversion counts as one operation: a circuit takes the result as a witness and checks one product, so
+/// the operations inside it are not counted.
+///
+/// The counter also follows values through the arithmetic, to count the values that a circuit must commit.
+/// Additions and squares are linear over GF(2), so a circuit carries them as linear forms of committed bits
+/// until a product needs them. A value is live if it is a product, a square, or a sum with a live term. A live
+/// operand of a product, square or inversion is a node, which the circuit commits. An inverse is a node too,
+/// its witness. Values are keyed by their limbs, so equal values are one node. 0 and 1 are never live.
+namespace leanvm_verifier
+
+/// Every operation, in the order of the counts.
+pub const OPS: [Op; 22] = [
+    .KMul, .KSquare, .KInv, .KAdd, .EMul, .EMulK, .ESquare, .EInv, .EAdd, .Poseidon2Node, .Poseidon2Leaf,
+    .Poseidon2Sponge, .KeccakF, .Squeeze, .Observe, .LeafWords, .Leaves, .Siblings, .Queries, .QueryBits, .Grinds,
+    .GrindBits,
+]
+/// Every phase, in order.
+pub const PHASES: [Phase; 6] = [.Setup, .Bus, .Tables, .Keccak, .RingSwitch, .Opening]
+
+/// What one verification did. Use one counter per verification.
+pub struct Counter {
+    priv counts: [u64; 22]
+    priv live: Set<(u64, u64, u64)>
+    priv nodes: Set<(u64, u64, u64)>
+    /// The counts and nodes at the end of the last phase.
+    priv before: [u64; 23]
+    priv phases: [[u64; 23]; 6]
+}
+
+pub fn Counter.new() -> Counter {
+    Counter { counts: [0; 22], live: Set.new(), nodes: Set.new(), before: [0; 23], phases: [[0; 23]; 6] }
+}
+
+/// The counts, in the order of [[OPS]].
+pub fn Counter.counts(c: Counter) -> [u64; 22] { c.counts }
+
+/// The counts of each phase, in the order of [[OPS]], then its nodes.
+pub fn Counter.phases(c: Counter) -> [[u64; 23]; 6] { c.phases }
+
+/// Nodes with a nonzero high limb, then those in the base field.
+pub fn Counter.nodes(c: Counter) -> (u64, u64) {
+    let base = 0u64
+    c.nodes.for_each { v => if v.1 == 0 && v.2 == 0 { base += 1 } }
+    (c.nodes.len() - base, base)
+}
+
+priv fn Counter.add(mut c: Counter, op: Op, n: u64) {
+    for i in 0..OPS.len() {
+        if OPS[i] == op { c.counts[i] += n }
+    }
+}
+
+/// The limbs as a key, since arrays have no hash.
+priv fn key_of(v: [u64; 3]) -> (u64, u64, u64) { (v[0], v[1], v[2]) }
+
+priv fn Counter.operand(mut c: Counter, v: [u64; 3]) {
+    if c.live.contains(key_of(v)) { let _ = c.nodes.insert(key_of(v)) }
+}
+
+priv fn is_bit(v: [u64; 3]) -> bool { v[1] == 0 && v[2] == 0 && v[0] < 2 }
+
+priv fn Counter.operation(mut c: Counter, op: Op, a: [u64; 3], b: [u64; 3], out: [u64; 3]) {
+    c.add(op, 1)
+    match op {
+        .KAdd | .EAdd => {
+            if !c.live.contains(key_of(a)) && !c.live.contains(key_of(b)) { return }
+        }
+        .KInv | .EInv => {
+            c.operand(a)
+            if !is_bit(out) { let _ = c.nodes.insert(key_of(out)) }
+            return
+        }
+        _ => {
+            c.operand(a)
+            c.operand(b)
+        }
+    }
+    if !is_bit(out) { let _ = c.live.insert(key_of(out)) }
+}
+
+/// Charge everything since the last phase to `phase`.
+priv fn Counter.end(mut c: Counter, phase: Phase) {
+    for p in 0..PHASES.len() {
+        if PHASES[p] != phase { continue }
+        for i in 0..23u64 {
+            let now = if i < 22 { c.counts[i] } else { c.nodes.len() }
+            c.phases[p][i] += now - c.before[i]
+            c.before[i] = now
+        }
+    }
+}
+
+/// Counts into `c`.
+pub layer Trace.Count(c: view std.sync.Mutex<Counter>): Trace {
+    fn active() -> bool { true }
+    fn count(op: Op, n: u64) { c.with { mut c => c.add(op, n) } }
+    fn arithmetic(op: Op, a: Term, b: Term, out: [u64; 3]) -> Origin {
+        c.with { mut c => c.operation(op, a.word, b.word, out) }
+        Origin.LITERAL
+    }
+    fn source(value: Term, kind: Input) -> Origin { Origin.LITERAL }
+    fn kind(o: Origin) -> Option<Input> { .None }
+    fn equal(a: Term, b: Term) {}
+    fn predicate(error: VerifierError) {}
+    fn sponge(event: Event) {
+        let op: Op = match event {
+            .Duplex { .. } | .Nonce { .. } => .Poseidon2Sponge
+            .Observed => .Observe
+            .Squeezed => .Squeeze
+            .Draw { .. } | .Tagged { .. } => return
+        }
+        c.with { mut c => c.add(op, 1) }
+    }
+    fn query(sample: Term, offset: u64, bits: u64) {}
+    fn digest(root: transcript.poseidon2.Digest) {}
+    fn keccak(state: [u64; 25]) {}
+    fn paths(zeros: u64, positions: [u64], levels: [Map<u64, transcript.poseidon2.Digest>], rows: [Vec<K>]) {}
+    fn end(phase: Phase) { c.with { mut c => c.end(phase) } }
+    fn dense() -> bool { false }
+    fn kernel(which: Kernel, value: E) {}
+}

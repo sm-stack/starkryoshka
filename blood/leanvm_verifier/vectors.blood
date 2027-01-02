@@ -1,0 +1,73 @@
+/// A real aggregate proof, exported from our patched leanVM
+/// (`patches/leanvm-521e2b2-poseidon2-outer.patch`, feature `poseidon2-outer`: a Poseidon2 outer Merkle tree
+/// and Fiat-Shamir sponge), not from vanilla upstream, which uses Keccak there. The program that its guest
+/// runs comes with it.
+///
+/// The proof covers four leanXMSS signatures, one leanSPHINCS signature and one blob, at rate `2^-4`. Blood
+/// embeds no file, so the fixtures of the Rust crate are read at run time, relative to `blood/`.
+///
+/// `guest.zz` is a zlib stream: the number of distinct words and of instructions, 32 bits each, the words, then
+/// for each of the twelve populated bus coordinates the low bytes and the high bytes of the word indices. The
+/// rest of the program is padding. `patches/guest_zz.py` packs and checks it.
+namespace leanvm_verifier
+
+const FIXTURES: str = "../adapters/leanvm-verifier/fixtures/"
+
+/// Variables of the guest's stacked bytecode.
+pub const GUEST_VARIABLES: u64 = 23
+/// Instructions, padding included.
+const GUEST_ROWS: u64 = 1u64 << 19
+/// The first populated bus coordinate.
+const FIRST_COORDINATE: u64 = 3
+/// How many are populated.
+const COORDINATES: u64 = 12
+
+/// The fixture `name`: `leanvm.proof`, `leanvm.opening` (our separate two-claim opening, prefixed with the
+/// 32-byte guest commitment), `leanvm.claims` in upstream's encoding, the same for `leanvm_second`, a different
+/// blob aggregate for the same guest and shape, `guest.iv` and `guest.zz`.
+pub fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$FIXTURES$name")?
+}
+
+/// The Fiat-Shamir IV that upstream computes for the guest.
+pub fn guest_iv() -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut out[..], fixture("guest.iv")?)
+    out
+}
+
+/// The guest's stacked bytecode, `2^23` words, from `guest.zz`. None if it is damaged.
+pub fn guest_words(packed: [u8]) -> Option<Vec<u64>> {
+    let options = std.compress.deflate.Options.default()
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(packed, options) else { return .None }
+    if raw.len() < 8 { return .None }
+    let distinct = std.bytes.load_u32_le(raw, 0).to_u64()
+    let code = std.bytes.load_u32_le(raw, 4).to_u64()
+    let columns = 8 + 8 * distinct
+    if code == 0 || code > GUEST_ROWS || raw.len() != columns + 2 * code * COORDINATES { return .None }
+    let words: Vec<u64> = Vec.filled(1u64 << GUEST_VARIABLES, 0)
+    for c in 0..COORDINATES {
+        let (low, out) = (columns + 2 * code * c, (FIRST_COORDINATE + c) * GUEST_ROWS)
+        for i in 0..code {
+            let index = raw[low + i].to_u64() | raw[low + code + i].to_u64() << 8
+            if index >= distinct { return .None }
+            words[out + i] = std.bytes.load_u64_le(raw, 8 + 8 * index)
+        }
+        // The opcode and the first operand of the padding.
+        let padding = if c == 0 { 4u64 } else if c == 1 { 1 } else { 0 }
+        for i in code..GUEST_ROWS { words[out + i] = padding }
+    }
+    .Some(move words)
+}
+
+/// The guest, prepared for the verifier.
+pub fn guest() -> Bytecode needs { Trace, std.sys.Fs } fails { VerifierError, std.sys.IoError } {
+    let .Some(words) = guest_words(fixture("guest.zz")?) else { fail VerifierError.BytecodeShape }
+    Bytecode.new(words)?
+}
+
+/// Aggregate claims from the fixture `name`.
+pub fn claims_of(name: str) -> AggregateClaims needs { std.sys.Fs } fails { VerifierError, std.sys.IoError } {
+    let .Some(claims) = AggregateClaims.from_bytes(fixture(name)?) else { fail VerifierError.ProofExhausted }
+    claims
+}

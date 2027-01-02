@@ -1,0 +1,210 @@
+/// The additive NTT in the normalized novel basis, over interleaved rows.
+///
+/// Layer `b` of a transform of `2^mu` rows pairs rows that differ in bit `b`, from the top bit down. Its
+/// twist is `What_b` at the block's first point, which is linear over GF(2) in the block index. The layers go
+/// in pairs, as [[prover_isa.radix4]] saves one in four folds.
+///
+/// Two layouts compute the same words. On one thread every layer pair runs in place. On several threads the
+/// high layers would stream every coset through memory twice. So each worker gathers a strip of a few adjacent
+/// rows from every tile, runs all high layers on it, and a second pass scatters the strips back into tiles of
+/// 256 rows, which fit the first-level cache, for the low layers.
+namespace leanvm_verifier
+
+const TILE_BITS: u64 = 8
+/// A base tile occupies 128 KiB at 64 lanes per row.
+pub const TILE_ROWS: u64 = 256
+/// Words of a row group that a strip takes from a tile.
+const GROUP_WORDS: u64 = 512
+
+/// `rows[i][j]` is the normalized subspace polynomial `What_j` at `x^i`.
+pub struct Basis { priv rows: Vec<[u64; 32]> }
+
+/// For `mu` layers, at the first `count` powers.
+pub fn Basis.new(mu: u64, count: u64) -> Basis requires mu <= 32 && count <= 64 {
+    let roots: [u64; 32] = [0; 32]
+    let inverses: [u64; 32] = [0; 32]
+    for i in 0..mu {
+        let x = 1u64 << i
+        for j in 0..i { x = base_mul(x, x ^ roots[j]) }
+        roots[i] = x
+        inverses[i] = base_inv(x)
+    }
+    let rows = Vec.with_capacity<[u64; 32]>(count)
+    for i in 0..count {
+        let x = 1u64 << i
+        let row: [u64; 32] = [0; 32]
+        for j in 0..mu {
+            row[j] = base_mul(x, inverses[j])
+            x = base_mul(x, x ^ roots[j])
+        }
+        rows.push(row)
+    }
+    Basis { rows: move rows }
+}
+
+/// The basis that encodes whole cosets below `cosets`.
+priv fn Basis.of(mu: u64, cosets: u64) -> Basis { Basis.new(mu, mu + (64 - (cosets - 1).leading_zeros())) }
+
+/// The twist of layer `bit` in block `block`, which starts at row `block << (bit + 1)`.
+@inline
+pub fn Basis.twist(b: Basis, bit: u64, block: u64) -> u64 {
+    let (out, bits) = (0u64, block)
+    while bits != 0 {
+        out ^= b.rows[bit + 1 + bits.trailing_zeros()][bit]
+        bits &= bits - 1
+    }
+    out
+}
+
+/// The normalized subspace polynomial `What_j` at `x`, which is linear over GF(2).
+pub fn Basis.value(b: Basis, j: u64, x: u64) -> u64 {
+    let (out, bits) = (0u64, x)
+    while bits != 0 {
+        out ^= b.rows[bits.trailing_zeros()][j]
+        bits &= bits - 1
+    }
+    out
+}
+
+/// Run `depth` layers of blocks of `2^depth` units of `unit` words. Bit 0 of a unit's index is row bit `base`.
+/// The first block has index `first`.
+priv fn Basis.layers(b: Basis, mut rows: [u64], unit: u64, depth: u64, base: u64, first: u64) {
+    let (left, index) = (depth, first)
+    while left >= 2 {
+        let len = unit << left
+        let bit = base + left - 1
+        for i in 0..rows.len() / len {
+            let n = index + i
+            let (outer, low, high) = (b.twist(bit, n), b.twist(bit - 1, 2 * n), b.twist(bit - 1, 2 * n + 1))
+            if len % 8 == 0 {
+                prover_isa.radix4(mut rows[i * len..(i + 1) * len], outer, low, high)
+            } else {
+                butterfly(mut rows[i * len..(i + 1) * len], outer)
+                butterfly(mut rows[i * len..i * len + len / 2], low)
+                butterfly(mut rows[i * len + len / 2..(i + 1) * len], high)
+            }
+        }
+        index <<= 2
+        left -= 2
+    }
+    if left == 1 {
+        let len = 2 * unit
+        for i in 0..rows.len() / len { butterfly(mut rows[i * len..(i + 1) * len], b.twist(base, index + i)) }
+    }
+}
+
+/// One butterfly between the halves of a block.
+priv fn butterfly(mut block: [u64], twist: u64) {
+    if block.len() % 4 == 0 {
+        prover_isa.radix2(mut block, twist)
+        return
+    }
+    let half = block.len() / 2
+    for i in 0..half {
+        block[i] ^= base_mul(block[half + i], twist)
+        block[half + i] ^= block[i]
+    }
+}
+
+/// Encode whole consecutive cosets, beginning at the given coset number. The first `width << mu` words hold
+/// the message. Rows are interleaved and every lane is active.
+pub fn encode_rows(mut values: [u64], width: u64, mu: u64, coset: u64) needs { std.tasks.Tasks }
+requires values.len() % (width << mu) == 0 && values.len() > 0
+{
+    let count = values.len() / (width << mu)
+    let basis = Basis.of(mu, coset + count)
+    if mu <= TILE_BITS || std.tasks.Tasks.width() == 1 {
+        encode_in_place(mut values, width, mu, coset, basis)
+    } else {
+        encode_strips(mut values, width, mu, coset, basis)
+    }
+}
+
+/// Layer pair by layer pair.
+priv fn encode_in_place(mut values: [u64], width: u64, mu: u64, coset: u64, basis: Basis) needs { std.tasks.Tasks } {
+    let size = width << mu
+    for c in 1..values.len() / size { std.slice.copy_within(mut values, c * size, 0, size) }
+    high_layers(mut values, width, mu, coset, basis, [])
+    let low = std.num.min(mu, TILE_BITS)
+    let first = coset << (mu - low)
+    std.tasks.par_for_chunks_mut(mut values, width << low) { i, mut out => basis.layers(mut out, width, low, 0, first + i) }
+}
+
+/// The layers that mix tiles, in place. A block without an included tile feeds none and stays unfinished.
+/// Every tile is included if the list is empty.
+priv fn high_layers(
+    mut values: [u64], width: u64, mu: u64, coset: u64, basis: Basis, include: [bool],
+) needs { std.tasks.Tasks } {
+    let left = mu
+    while left > TILE_BITS {
+        let step = std.num.min(left - TILE_BITS, 2)
+        let (base, first, tiles) = (left - step, coset << (mu - left), 1u64 << (left - TILE_BITS))
+        std.tasks.par_for_chunks_mut(mut values, width << left) { i, mut out =>
+            if include.len() == 0 || any(include[i * tiles..(i + 1) * tiles]) {
+                basis.layers(mut out, width << base, step, base, first + i)
+            }
+        }
+        left = base
+    }
+}
+
+priv fn any(flags: [bool]) -> bool {
+    for f in flags { if f { return true } }
+    false
+}
+
+/// Through strips, coset by coset. The last coset comes first, so that the message is read before its own coset
+/// overwrites it.
+priv fn encode_strips(mut values: [u64], width: u64, mu: u64, coset: u64, basis: Basis) needs { std.tasks.Tasks } {
+    let (size, high) = (width << mu, mu - TILE_BITS)
+    let group = 1u64
+    while 2 * group * width <= GROUP_WORDS && 2 * group <= TILE_ROWS { group *= 2 }
+    let (piece, tile) = (width * group, width << TILE_BITS)
+    let strip = piece << high
+    let temp: Vec<u64> = Vec.filled(size, 0)
+    for down in 1..=values.len() / size {
+        let c = values.len() / size - down
+        {
+            let message = values[..size]
+            std.tasks.par_for_chunks_mut(mut temp, strip) { s, mut out =>
+                for i in 0..1u64 << high {
+                    let from = i * tile + s * piece
+                    let _ = std.slice.copy_from(mut out[i * piece..(i + 1) * piece], message[from..from + piece])
+                }
+                basis.layers(mut out, piece, high, TILE_BITS, coset + c)
+            }
+        }
+        let strips = temp[..]
+        std.tasks.par_for_chunks_mut(mut values[c * size..(c + 1) * size], tile) { i, mut out =>
+            for s in 0..TILE_ROWS / group {
+                let from = s * strip + i * piece
+                let _ = std.slice.copy_from(mut out[s * piece..(s + 1) * piece], strips[from..from + piece])
+            }
+            basis.layers(mut out, width, TILE_BITS, 0, ((coset + c) << high) + i)
+        }
+    }
+}
+
+/// A coset of 64-lane rows whose high layers are done. Each tile's low transform is independent, so a consumer
+/// can run it just before it reads the rows, on the same core.
+pub struct Tiles { priv basis: Basis, priv first: u64, priv low: u64 }
+
+/// Encode only the requested low subtrees of a streamed 64-lane coset: run the high layers in place. Tile
+/// indices are relative to the coset. An empty list includes every tile.
+pub fn base_tiles(mut values: [u64], mu: u64, coset: u64, include: [bool]) -> Tiles needs { std.tasks.Tasks } {
+    let low = std.num.min(mu, TILE_BITS)
+    let basis = Basis.of(mu, coset + 1)
+    high_layers(mut values, LANES, mu, coset, basis, include)
+    Tiles { basis: move basis, first: coset << (mu - low), low }
+}
+
+/// Finish the rows of tile `index`.
+pub fn Tiles.finish(t: Tiles, index: u64, mut rows: [u64]) { t.basis.layers(mut rows, LANES, t.low, 0, t.first + index) }
+
+/// A finished copy of tile `index` of `values`.
+pub fn Tiles.load(t: Tiles, values: [u64], index: u64) -> Vec<u64> {
+    let len = LANES << t.low
+    let rows = values[index * len..(index + 1) * len].to_vec()
+    t.finish(index, mut rows)
+    rows
+}

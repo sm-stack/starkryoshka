@@ -1,0 +1,609 @@
+/// Keccak, by GKR over its rounds: a claim on the permutation's output, `depth` layers down to one
+/// opening of the committed states.
+///
+/// The claim on the output weighs its bits. The VM's weighs its words ([[output_words]]): the 25
+/// lanes, the piece of its bytes 16 to 19, then the value windows a placed write writes.
+///
+/// A claim is a weighted sum of the bits of one state per segment: the weight of bit `j` of instance
+/// `i` of pack `y` in segment `m` is `eq(point, (y, m)) * weights[j] * mu[i]`. A pack is sixteen
+/// consecutive steps.
+namespace leanvm_verifier
+
+const PACK_BITS: u64 = 4
+pub const PACK: u64 = 16
+pub const EMBED_BITS: u64 = 24
+pub const PRODUCT_BITS: u64 = 47
+/// The state's bit positions: `j = z + 64 * (x + 5 * y)` is bit `z` of lane `x + 5 * y`.
+pub const BITS: u64 = 1600
+/// The variables of the cube a bit position embeds in, `z` low, then the lane.
+pub const LOCAL_BITS: u64 = 11
+/// The variables of a lane's index.
+pub const LANE_BITS: u64 = 5
+/// The lane holding the value's bytes 16 to 19, the piece: its low 32 bits.
+const PIECE_LANE: u64 = 2
+/// A value's bytes: the output's first 20, lanes 0 and 1 then the piece. A value slot holds them at
+/// its bytes `0..20`, in its first cell's two limbs and its second cell's low 32 bits.
+pub const VALUE_BYTES: u64 = 20
+/// Under `val`, the value slot `x_s` gives input bytes `VALUE_AT[s]..VALUE_AT[s] + VALUE_BYTES`, one
+/// run over both cells, after a hash's 20-byte parameter and 22-byte address.
+pub const VALUE_AT: [u64; 2] = [42, 62]
+
+/// A word's run of bits: `len` bits of `slot` (a lane, or a committed slot of `q_keccak`) from bit
+/// `from`, placed at bit `to` of the word.
+@derive(Copy, Eq, Show)
+pub struct Window { pub slot: u64, pub from: u64, pub len: u64, pub to: u64 }
+
+/// A word as the sum of at most two windows. A window of no bits is none.
+@derive(Copy, Eq, Show)
+pub struct Windows { pub at: [Window; 2] }
+
+/// How many windows there are.
+pub fn Windows.count(w: Windows) -> u64 { if w.at[0].len == 0 { 0 } else if w.at[1].len == 0 { 1 } else { 2 } }
+
+const NO_WINDOW: Window = Window { slot: 0, from: 0, len: 0, to: 0 }
+
+priv fn one_window(slot: u64, from: u64, len: u64, to: u64) -> Windows {
+    Windows { at: [Window { slot, from, len, to }, NO_WINDOW] }
+}
+
+/// The windows of state bytes `[from, to)`, a run over at most two lanes, placed from byte `at` of a
+/// word.
+priv fn byte_windows(from: u64, to: u64, at: u64) -> Windows {
+    let out = Windows { at: [NO_WINDOW; 2] }
+    let b = from
+    while b < to {
+        let lane_end = (b / 8 + 1) * 8
+        let end = if lane_end < to { lane_end } else { to }
+        out.at[out.count()] = Window { slot: b / 8, from: 8 * (b % 8), len: 8 * (end - b), to: 8 * (at + b - from) }
+        b = end
+    }
+    out
+}
+
+/// The value's windows, its bytes `[s, s + 8)` placed at the same bytes of a word, a byte outside
+/// `0..VALUE_BYTES` zero: the value is the output's first bytes. `s` is biased by 8.
+priv fn value_windows(biased: u64) -> Windows {
+    let from = if biased > 8 { biased - 8 } else { 0 }
+    let to = if biased < VALUE_BYTES { biased } else { VALUE_BYTES }
+    byte_windows(from, if to > from { to } else { from }, from + 8 - biased)
+}
+
+/// The output words' value windows past the piece, by their byte offset `s` plus 8: limb `k` of a
+/// placed write at byte `o` is window `8 k - o`, for every even `o` below 16. The offsets are -6, -4,
+/// -2, 2, 4, 6, 10, 12, 14 and 18.
+pub const WINDOW_OFFSETS: [u64; 10] = [2, 4, 6, 10, 12, 14, 18, 20, 22, 26]
+/// The words a claim on the output weighs: its 25 lanes, the piece (its bytes 16 to 19), then the
+/// value windows.
+pub const OUTPUT_WORDS: u64 = 36
+
+/// The output word of value window `s`, given `s + 8`: `s = 0` is lane 0, 8 lane 1, 16 the piece.
+pub fn window_word(biased: u64) -> u64 {
+    match biased {
+        8 => 0
+        16 => 1
+        24 => STATE_LANES
+        _ => {
+            let k = 0u64
+            while WINDOW_OFFSETS[k] != biased { k += 1 }
+            STATE_LANES + 1 + k
+        }
+    }
+}
+
+const OUTPUT_WINDOWS: [Windows; 36] = output_windows()
+
+priv fn output_windows() -> [Windows; 36] {
+    let out: [Windows; 36] = [Windows { at: [NO_WINDOW; 2] }; 36]
+    for w in 0..STATE_LANES { out[w] = one_window(w, 0, 64, 0) }
+    out[STATE_LANES] = one_window(PIECE_LANE, 0, 32, 0)
+    for k in 0..10u64 { out[STATE_LANES + 1 + k] = value_windows(WINDOW_OFFSETS[k]) }
+    out
+}
+
+/// Output word `w`'s windows over the output's lanes.
+pub fn output_word_windows(w: u64) -> Windows { OUTPUT_WINDOWS[w] }
+
+/// The value of a word of windows over `slots`.
+pub fn word_of(windows: Windows, slots: u64 -> u64) -> u64 {
+    let out = 0u64
+    for i in 0..windows.count() {
+        let w = windows.at[i]
+        let bits = slots(w.slot) >> w.from
+        if w.len < 64 { bits &= (1u64 << w.len) - 1 }
+        out ^= bits << w.to
+    }
+    out
+}
+
+/// A step's output words, as field words.
+pub fn output_words(output: [u64; 25]) -> [u64; 36] {
+    let out: [u64; 36] = [0; 36]
+    for w in 0..OUTPUT_WORDS { out[w] = word_of(OUTPUT_WINDOWS[w]) { l => output[l] } }
+    out
+}
+
+/// `q_keccak`'s slot holding the KECCAK flag word `F`, and the ones holding a placed write's partial
+/// fills `part_b` and `part_a`: the spare slots carry the table's head columns in order.
+pub const FLAG_SLOT: u64 = QKECCAK_SLOTS + KECCAK_FLAG_COL
+pub const PART_B_SLOT: u64 = QKECCAK_SLOTS + KECCAK_PART_B_COL
+pub const PART_A_SLOT: u64 = QKECCAK_SLOTS + KECCAK_PART_A_COL
+/// The input words holding value bytes, as runs `[from, to)` of input bytes no lane holds whole, placed
+/// from byte `at` of the word: the value bytes of the lanes the values start and end in, where their
+/// lanes hold them, then the limbs holding slot `x0`'s value (its first cell's two and its second
+/// cell's low one), then `x1`'s, from byte 0.
+const VALUE_WORDS: [[u64; 3]; 8] = [
+    [42, 48, 2], [80, 82, 0], [42, 50, 0], [50, 58, 0], [58, 62, 0], [62, 70, 0], [70, 78, 0], [78, 82, 0],
+]
+/// The input words: the flags, bits of `F`, then the value words ([[value_word]]), then `lo16`, `lo32`,
+/// `lo48` of `part_b`, then of `part_a` (a placed write's partial fills).
+pub const INPUT_WORDS: u64 = 27
+/// `lo_(16 b)(part_b)` for `b = 1, 2, 3` at `IW_PART_LO + b - 1`, then `part_a`'s at `IW_PART_LO + 2 +
+/// b`.
+pub const IW_PART_LO: u64 = 21
+
+/// The input word holding input bytes `[from, to)` from its byte `at`, one of the values' runs no lane
+/// holds whole.
+pub fn value_word(from: u64, to: u64, at: u64) -> u64 {
+    let k = 0u64
+    while VALUE_WORDS[k] != [from, to, at] { k += 1 }
+    KECCAK_FLAGS + k
+}
+
+const INPUT_WINDOWS: [Windows; 27] = input_windows()
+
+priv fn input_windows() -> [Windows; 27] {
+    let out: [Windows; 27] = [Windows { at: [NO_WINDOW; 2] }; 27]
+    for v in 0..KECCAK_FLAGS { out[v] = one_window(FLAG_SLOT, v, 1, 0) }
+    for k in 0..8u64 { out[KECCAK_FLAGS + k] = byte_windows(VALUE_WORDS[k][0], VALUE_WORDS[k][1], VALUE_WORDS[k][2]) }
+    for b in 1..4u64 {
+        out[IW_PART_LO + b - 1] = one_window(PART_B_SLOT, 0, 16 * b, 0)
+        out[IW_PART_LO + b + 2] = one_window(PART_A_SLOT, 0, 16 * b, 0)
+    }
+    out
+}
+
+/// Input word `v`'s windows over `q_keccak`'s slots.
+pub fn input_word_windows(v: u64) -> Windows { INPUT_WINDOWS[v] }
+
+/// A row's input words, from its input lanes, its flag word and its partial fills `part_b` and
+/// `part_a`.
+pub fn input_words(lanes: [u64; 25], flags: u64, part_b: u64, part_a: u64) -> [u64; 27] {
+    let out: [u64; 27] = [0; 27]
+    for v in 0..INPUT_WORDS {
+        out[v] = word_of(INPUT_WINDOWS[v]) { s =>
+            if s == FLAG_SLOT { flags } else if s == PART_B_SLOT { part_b } else if s == PART_A_SLOT { part_a } else { lanes[s] }
+        }
+    }
+    out
+}
+
+/// Sixteen bits embed in a binary polynomial of degree at most 23, and a product of two embeddings
+/// projects to the AND of what they embed: each unit vector's embedding, and per bit of the projection
+/// the product coefficients it is the parity of.
+pub const RMFE_EMBED: [u64; 16] = [
+    0x40c50b, 0x7f79f2, 0x4b4e0a, 0x72740c, 0x5357da, 0x1d1c9e, 0x04be6e, 0x785246, 0x097cdc, 0x109e7e, 0x1f1454,
+    0x213cfc, 0x4cfcc8, 0x775770, 0x187386, 0x818a16,
+]
+pub const RMFE_PROJECT: [u64; 16] = [
+    0x1, 0x7fffffffffff, 0x274e9d3a74e9, 0x1d3a74e9d3a7, 0x65cb972e5cb9, 0x5cb972e5cb97, 0x6690aec7cd21,
+    0x5d8f9a42bb1f, 0x73485763e690, 0x3750967c6ea1, 0x12cf8dd4259f, 0x1ba84b3e3750, 0x0ad0c9f715a1,
+    0x064fb8ad0c9f, 0x456864fb8ad0, 0x400000000000,
+]
+
+/// A batch: `2^log_steps` permutations, a state committed every `depth` rounds.
+@derive(Copy, Eq, Show)
+pub struct KeccakShape { pub log_steps: u64, pub depth: u64 }
+
+/// The committed segments, zero for a depth of zero.
+pub fn KeccakShape.segments(s: KeccakShape) -> u64 { if s.depth == 0 { 0 } else { ROUNDS / s.depth } }
+
+priv fn KeccakShape.pack_bits(s: KeccakShape) -> u64 { s.log_steps - PACK_BITS }
+
+/// The slot index bits of `q_keccak`: lane `l` of the state segment `m` starts from is slot `25 m + l`.
+pub fn KeccakShape.slot_bits(s: KeccakShape) -> u64 { log2_ceil(STATE_LANES * s.segments()) }
+
+/// A batched claim on a layer's states.
+priv struct LayerClaim { value: E, mu: Instances, point: Vec<E>, weights: Weights }
+
+/// The weight of each instance of a pack. The initial pack has arbitrary equality weights. Later packs
+/// use a shared power basis, so XOR the binary masks before evaluating a sum. The reference uses the
+/// plain table everywhere.
+priv enum Instances {
+    Table(Vec<E>)
+    Embedded(Vec<E>)
+}
+
+/// The instances' weights at the polynomial point `s`: each unit vector's embedding at `s`.
+priv fn instances_at(s: E) -> Instances needs { Trace } {
+    let powers_of_s = powers(s, EMBED_BITS)
+    if !Trace.dense() { return .Embedded(move powers_of_s) }
+    let out = Vec.with_capacity<E>(PACK)
+    for e in RMFE_EMBED { out.push(masked_sum(powers_of_s, e)) }
+    .Table(move out)
+}
+
+/// The sum of the entries whose bit in `mask` is one.
+priv fn masked_sum(values: [E], mask: u64) -> E needs { Trace } {
+    let out = E.ZERO
+    for i in 0..values.len() {
+        if mask >> i & 1 != 0 { out = out.add(values[i]) }
+    }
+    out
+}
+
+priv fn Instances.sum(mu: Instances, mask: u64) -> E needs { Trace } {
+    match mu {
+        .Table(weights) => masked_sum(weights, mask)
+        .Embedded(powers_of_s) => {
+            let bits = 0u64
+            for i in 0..PACK {
+                if mask >> i & 1 != 0 { bits ^= RMFE_EMBED[i] }
+            }
+            masked_sum(powers_of_s, bits)
+        }
+    }
+}
+
+const ALL_INSTANCES: u64 = 0xffff
+
+/// The weight of each bit position.
+priv enum Weights {
+    /// By output words.
+    Words(Vec<E>)
+    /// Before applying the transpose, `weight(l, z) = lanes[l] lo[z % 8] hi[z / 8]`.
+    Round { lanes: Vec<E>, lo: Vec<E>, hi: Vec<E> }
+    /// Bit by bit, for the reference.
+    Dense(Vec<E>)
+}
+
+/// Contract the transpose of theta/rho/pi with an arbitrary lane vector and slice vector. `C(r)` pairs
+/// slice `z` with the previous slice `z + r`.
+priv fn contract(lanes: [E], next: [E], correlation: u64 -> E) -> E needs { Trace } {
+    let columns: [E; 5] = [E.ZERO; 5]
+    for x in 0..5u64 {
+        for y in 0..5u64 { columns[x] = columns[x].add(next[x + 5 * y]) }
+    }
+    let out = E.ZERO
+    for l in 0..STATE_LANES {
+        let r = KECCAK_RHO[l]
+        let own = correlation(r).mul(next[l].add(columns[(l + 4) % 5]))
+        out = out.add(lanes[KECCAK_PI[l]].mul(own.add(correlation((r + 1) % 64).mul(columns[(l + 1) % 5]))))
+    }
+    out
+}
+
+/// Correlate two factored equality tables. A low digit can overflow into the next high digit, including
+/// wraparound from 63 back to 0.
+priv fn correlate(lo: [E], hi: [E], low: [E], high: [E]) -> [E; 64] needs { Trace } {
+    let a: [[E; 2]; 8] = [[E.ZERO; 2]; 8]
+    for r in 0..8u64 {
+        for z in 0..8u64 { a[r][(z + r) / 8] = a[r][(z + r) / 8].add(low[z].mul(lo[(z + r) % 8])) }
+    }
+    let b: [E; 8] = [E.ZERO; 8]
+    for r in 0..8u64 {
+        for z in 0..8u64 { b[r] = b[r].add(high[z].mul(hi[(z + r) % 8])) }
+    }
+    let out: [E; 64] = [E.ZERO; 64]
+    for r in 0..64u64 { out[r] = a[r % 8][0].mul(b[r / 8]).add(a[r % 8][1].mul(b[(r / 8 + 1) % 8])) }
+    out
+}
+
+/// Evaluate word windows directly against lane and slice functionals. The same runs of powers of x occur
+/// in many words.
+priv fn words_at(windows: [Windows], words: [E], lanes: [E], slices: [E]) -> E needs { Trace } {
+    let out = E.ZERO
+    for w in 0..words.len() {
+        let word = E.ZERO
+        for k in 0..windows[w].count() {
+            let win = windows[w].at[k]
+            let run = E.ZERO
+            for i in 0..win.len { run = run.add(slices[win.from + i].scale(K.new(1u64 << (win.to + i)))) }
+            word = word.add(lanes[win.slot].mul(run))
+        }
+        out = out.add(words[w].mul(word))
+    }
+    out
+}
+
+/// `low[i % 8] * high[i / 8]`.
+priv fn slices_of(low: [E], high: [E]) -> [E; 64] needs { Trace } {
+    let out: [E; 64] = [E.ZERO; 64]
+    for i in 0..64u64 { out[i] = low[i % 8].mul(high[i / 8]) }
+    out
+}
+
+/// The weights at a local point, given by its lanes' equality table and its slices' two factors.
+priv fn Weights.local(weights: Weights, next: [E], low: [E], high: [E]) -> E needs { Trace } fails { VerifierError } {
+    match weights {
+        .Words(words) => words_at(OUTPUT_WINDOWS, words, next, slices_of(low, high))
+        .Round { lanes, lo, hi } => {
+            let c = correlate(lo, hi, low, high)
+            contract(lanes, next) { r => c[r] }
+        }
+        .Dense(bits) => {
+            let z = slices_of(low, high)
+            let out = E.ZERO
+            for lane in 0..STATE_LANES { out = out.add(next[lane].mul(dot(z, bits[64 * lane..64 * lane + 64])?)) }
+            out
+        }
+    }
+}
+
+/// The weight of a round constant's bits.
+priv fn Weights.iota(weights: Weights, constant: u64) -> E needs { Trace } {
+    match weights {
+        .Words(words) => {
+            let out = E.ZERO
+            for w in 0..words.len() {
+                let mask = 0u64
+                for k in 0..OUTPUT_WINDOWS[w].count() {
+                    let win = OUTPUT_WINDOWS[w].at[k]
+                    if win.slot != 0 { continue }
+                    for z in win.from..win.from + win.len {
+                        if constant >> z & 1 != 0 { mask ^= 1u64 << (win.to + z - win.from) }
+                    }
+                }
+                out = out.add(words[w].scale(K.new(mask)))
+            }
+            out
+        }
+        .Round { lanes, lo, hi } => {
+            // Lane zero sees itself, column 1 and column 4 rotated by one.
+            let sum = E.ZERO
+            let own = iota_term(lanes, lo, hi, constant, 0, 0)
+            for y in 0..5u64 {
+                let pair = iota_term(lanes, lo, hi, constant, 5 * y + 1, 0).add(iota_term(lanes, lo, hi, constant, 5 * y + 4, 1))
+                sum = sum.add(pair)
+            }
+            own.add(sum)
+        }
+        .Dense(bits) => masked_sum(bits[..64], constant)
+    }
+}
+
+priv fn iota_term(lanes: [E], lo: [E], hi: [E], constant: u64, l: u64, offset: u64) -> E needs { Trace } {
+    let r = KECCAK_RHO[l] + offset
+    let sum = E.ZERO
+    for z in 0..64u64 {
+        if constant >> z & 1 != 0 { sum = sum.add(lo[(z + r) % 8].mul(hi[((z + r) / 8) % 8])) }
+    }
+    lanes[KECCAK_PI[l]].mul(sum)
+}
+
+/// The value of a claim's weights at a slot point and the slices there, on the slots of the states the
+/// claim speaks of: segment `m` holds lane `l` at slot `25 (first + m) + l`, for the first `count`
+/// segments. The sum over segments is in the lane factor first. The final slices need not factor, so the
+/// full cyclic dot product is used only here.
+priv fn slot_row(
+    shape: KeccakShape, claim: LayerClaim, first: u64, count: u64, slots: [E], slices: [E],
+) -> E needs { Trace } {
+    let segments = eq_kernel(claim.point[shape.pack_bits()..])
+    if claim.weights is .Dense(bits) {
+        let row: [E; 64] = [E.ZERO; 64]
+        for m in 0..count {
+            for lane in 0..STATE_LANES {
+                let scale = segments[m].mul(slots[STATE_LANES * (first + m) + lane])
+                for z in 0..64u64 { row[z] = row[z].add(scale.mul(bits[64 * lane + z])) }
+            }
+        }
+        let out = E.ZERO
+        for z in 0..64u64 { out = out.add(row[z].mul(slices[z])) }
+        return out
+    }
+    let next: [E; 25] = [E.ZERO; 25]
+    for l in 0..STATE_LANES {
+        for m in 0..count { next[l] = next[l].add(segments[m].mul(slots[STATE_LANES * (first + m) + l])) }
+    }
+    match claim.weights {
+        .Words(words) => words_at(OUTPUT_WINDOWS, words, next, slices)
+        .Round { lanes, lo, hi } => {
+            let z = slices_of(lo, hi)
+            contract(lanes, next) { r =>
+                let out = E.ZERO
+                for i in 0..64u64 { out = out.add(slices[i].mul(z[(i + r) % 64])) }
+                out
+            }
+        }
+        .Dense(_) => E.ZERO
+    }
+}
+
+/// The position `k` columns along from `j`, in the same row and slice.
+@inline
+pub fn along(j: u64, k: u64) -> u64 {
+    let lane = j / 64
+    64 * ((lane % 5 + k) % 5 + 5 * (lane / 5)) + j % 64
+}
+
+/// The transpose of theta, rho, pi on weight vectors: `<w, L(a)> = <L^T(w), a>`. Fails if `w` is not one
+/// weight per bit of the state.
+pub fn linear_transpose(w: [E]) -> Vec<E> needs { Trace } fails { VerifierError } {
+    if w.len() != BITS { fail .LengthMismatch }
+    // The weight each position of theta's output carries.
+    let g: Vec<E> = Vec.with_capacity(BITS)
+    for lane in 0..STATE_LANES {
+        for z in 0..64u64 { g.push(w[64 * KECCAK_PI[lane] + (z + KECCAK_RHO[lane]) % 64]) }
+    }
+    let columns: Vec<E> = Vec.filled(5 * 64, E.ZERO)
+    for j in 0..BITS {
+        let at = 64 * (j / 64 % 5) + j % 64
+        columns[at] = columns[at].add(g[j])
+    }
+    let out: Vec<E> = Vec.with_capacity(BITS)
+    for j in 0..BITS {
+        let (x, z) = (j / 64 % 5, j % 64)
+        out.push(g[j].add(columns[64 * ((x + 1) % 5) + z]).add(columns[64 * ((x + 4) % 5) + (z + 1) % 64]))
+    }
+    out
+}
+
+/// `x^61`, the first power of `x` of absolute trace one.
+pub const POINT_OFFSET: E = E.new(1u64 << 61, 0, 0)
+/// `1 / y = 1 + y^2`.
+pub const Y_INV: E = E.new(1, 0, 1)
+
+/// A layer's point `s = (t^2 + t + POINT_OFFSET) / y` from its challenge `t`, a 2-to-1 map. `y s` has
+/// absolute trace one, while `y u` has trace zero for `u` in `K` or `GF(2^96)` (`y` has trace zero to
+/// both), which hold every proper subfield of `E`. So `s` generates `E` and has a power basis.
+pub fn layer_point(t: E) -> E needs { Trace } { t.square().add(t).add(POINT_OFFSET).mul(Y_INV) }
+
+/// A claim on the states `step` layers below the committed outputs becomes one on the states a layer
+/// further down.
+priv fn verify_layer(
+    mut t: Transcript<Sponge>, shape: KeccakShape, step: u64, claim: LayerClaim,
+) -> LayerClaim needs { Trace } fails { VerifierError } {
+    // 1] The product polynomial: the claim's weighted sum of the packs' unprojected chi.
+    let product = t.next_scalars(PRODUCT_BITS)?
+    let projected = E.ZERO
+    for c in 0..PRODUCT_BITS {
+        let mask = 0u64
+        for i in 0..PACK { mask |= (RMFE_PROJECT[i] >> c & 1) << i }
+        projected = projected.add(claim.mu.sum(mask).mul(product[c]))
+    }
+    // iota flips known positions of lane 0 in every instance.
+    let segments = eq_kernel(claim.point[shape.pack_bits()..])
+    let iota = E.ZERO
+    for m in 0..std.num.min(segments.len(), shape.segments()) {
+        iota = iota.add(segments[m].mul(claim.weights.iota(KECCAK_RC[shape.depth * (m + 1) - step - 1])))
+    }
+    let check = projected.add(iota.mul(claim.mu.sum(ALL_INSTANCES)))
+    if Trace.active() { Trace.kernel(.Keccak, check) }
+    require(check.matches(claim.value), .KeccakProduct)?
+
+    // 2] At a random point a pack is one field element, and the polynomial's value a sumcheck claim.
+    let s = layer_point(t.sample())
+    let mu = instances_at(s)
+    let kappa = mu.sum(ALL_INSTANCES)
+    let value = poly_eval(product, s)
+
+    // 3] The pack and the segment.
+    let equalities: Vec<Option<E>> = Vec.with_capacity(claim.point.len())
+    for x in claim.point { equalities.push(.Some(x)) }
+    let outer = sumcheck(mut t, value, 3, equalities)?
+
+    // 4] The bit position: `sum_j w[j] (kappa T[j] + (kappa + T[j + 1]) T[j + 2])`, the weights one more
+    // multilinear factor.
+    let inner = sumcheck(mut t, outer.claim, 4, no_factors(LOCAL_BITS))?
+    let v = t.next_scalars(3)?
+    // Position `j = 64 lane + z` splits the point in two, so `eq(local, j) = eq_z[z] * eq_lane[lane]`.
+    let (lo, hi) = (eq_kernel(inner.point[..3]), eq_kernel(inner.point[3..6]))
+    let eq_lane = eq_kernel(inner.point[6..])
+    let at_local = claim.weights.local(eq_lane, lo, hi)?
+    if Trace.active() { Trace.kernel(.Keccak, at_local) }
+    require(at_local.mul(kappa.mul(v[0]).add(kappa.add(v[1]).mul(v[2]))).matches(inner.claim), .KeccakLayer)?
+
+    // 5] `v[k] = sum_j eq[j] T[j + k]`: one claim on the state before chi, then on the round's input
+    // through the linear map. Position `j` is `k` columns along from `along(j, 5 - k)`, which moves the
+    // lane and keeps `z`.
+    let beta = t.sample()
+    let lanes = Vec.with_capacity<E>(STATE_LANES)
+    for lane in 0..STATE_LANES {
+        let (third, fourth) = (eq_lane[along(64 * lane, 3) / 64], eq_lane[along(64 * lane, 4) / 64])
+        lanes.push(eq_lane[lane].add(beta.mul(fourth.add(beta.mul(third)))))
+    }
+    let weights = if Trace.dense() {
+        let z = slices_of(lo, hi)
+        let bits = Vec.with_capacity<E>(BITS)
+        for j in 0..BITS { bits.push(lanes[j / 64].mul(z[j % 64])) }
+        Weights.Dense(linear_transpose(bits)?)
+    } else {
+        Weights.Round { lanes: move lanes, lo: move lo, hi: move hi }
+    }
+    LayerClaim { value: v[0].add(beta.mul(v[1].add(beta.mul(v[2])))), mu: move mu, point: move outer.point, weights: move weights }
+}
+
+/// The weights per `64 slot + bit` of a claim combining by `words` the words of `windows`: bit `z` of a
+/// word weighs `x^z`.
+priv fn weights_of(windows: [Windows], words: [E], len: u64) -> Vec<E> needs { Trace } {
+    let out: Vec<E> = Vec.filled(len, E.ZERO)
+    for w in 0..std.num.min(words.len(), windows.len()) {
+        for k in 0..windows[w].count() {
+            let win = windows[w].at[k]
+            for z in 0..win.len {
+                let at = 64 * win.slot + win.from + z
+                out[at] = out[at].add(words[w].scale(K.new(1u64 << (win.to + z))))
+            }
+        }
+    }
+    out
+}
+
+/// The bit weights of a claim combining the output words by `words`.
+pub fn output_weights(words: [E]) -> Vec<E> needs { Trace } { weights_of(OUTPUT_WINDOWS, words, BITS) }
+
+/// The weights per slot of `q_keccak` and bit, `64 slot + bit`, of a claim combining the input words by
+/// `rho`.
+pub fn input_weights(rho: [E]) -> Vec<E> needs { Trace } {
+    weights_of(INPUT_WINDOWS, rho, 64 * (QKECCAK_SLOTS + QKECCAK_SPARE))
+}
+
+/// The weight a claim combining the input words by `rho` puts on each slice at the slot point whose eq
+/// table is `slots`.
+pub fn input_slice_weights(rho: [E], slots: [E]) -> [E; 64] needs { Trace } {
+    let weights = input_weights(rho)
+    let out: [E; 64] = [E.ZERO; 64]
+    for z in 0..64u64 {
+        for s in 0..std.num.min(slots.len(), weights.len() / 64) { out[z] = out[z].add(slots[s].mul(weights[64 * s + z])) }
+    }
+    out
+}
+
+/// A claim on words: their weights and the weighted sum.
+pub struct WordClaim { pub weights: Vec<E>, pub value: E }
+
+/// An opening of `q_keccak`'s bits: the point and its 64 slices there.
+pub struct KeccakOpening { pub point: Vec<E>, pub slices: Vec<E> }
+
+/// The reduction: a claim on every segment's output at `instance`, `depth` layers down to the committed
+/// states, then one opening of them. The last segment's output is the permutation's: `output` weighs its
+/// words and claims the weighted sum at `instance`. The other segments' outputs are committed. `inputs`
+/// weighs the input words ([[input_words]]) and claims their weighted sum at `instance`, opened at bit
+/// level with the committed states.
+priv fn verify_keccak(
+    mut t: Transcript<Sponge>, shape: KeccakShape, instance: [E], output: WordClaim, inputs: WordClaim,
+) -> KeccakOpening needs { Trace } fails { VerifierError } {
+    // A child's announced shape gets here, where the contract is a failure and never a trap. The pack bound
+    // keeps `pack_bits` from underflowing, and the depth one keeps the round constants' and the segments'
+    // indices in range.
+    let valid = instance.len() == shape.log_steps && output.weights.len() == OUTPUT_WORDS
+        && inputs.weights.len() <= INPUT_WORDS && shape.log_steps >= PACK_BITS
+        && shape.depth > 0 && ROUNDS % shape.depth == 0
+    require(valid, .AnnouncedTableSizes)?
+    let weights = if Trace.dense() { Weights.Dense(output_weights(output.weights)) } else { Weights.Words(output.weights.clone()) }
+    // The first claim, at a random segment, is multilinear in it.
+    let segment = t.samples(log2_ceil(shape.segments()))
+    let committed = t.next_scalar()?
+    let first = LayerClaim {
+        value: committed.add(eq_kernel(segment)[shape.segments() - 1].mul(output.value)),
+        mu: .Table(eq_kernel(instance[..PACK_BITS])),
+        point: joined(instance[PACK_BITS..], segment),
+        weights: move weights,
+    }
+    let claim = verify_layer(mut t, shape, 0, first)?
+    for step in 1..shape.depth { claim = verify_layer(mut t, shape, step, claim)? }
+
+    // Three claims on q_keccak: the inputs' the layers leave, and at `instance` the committed outputs' and
+    // the input words'. Batched by the powers of gamma, one sumcheck over the step then the slot, then the
+    // 64 slices there.
+    let gamma = t.sample()
+    let value = claim.value.add(gamma.mul(committed.add(gamma.mul(inputs.value))))
+    let at = sumcheck(mut t, value, 3, no_factors(shape.log_steps + shape.slot_bits()))?
+    let slices = t.next_scalars(K_BITS)?
+    let step = at.point[..shape.log_steps]
+    let slots = eq_kernel(at.point[shape.log_steps..])
+    let mu = Vec.with_capacity<E>(PACK)
+    for i in 0..PACK { mu.push(claim.mu.sum(1u64 << i)) }
+    let on_inputs = multilinear_eval(mu, step[..PACK_BITS])?.mul(eq_eval(claim.point[..shape.pack_bits()], step[PACK_BITS..])?)
+    let on_instance = eq_eval(instance, step)?
+    let inputs_row = slot_row(shape, claim, 0, shape.segments(), slots, slices)
+    let committed_row = slot_row(shape, first, 1, shape.segments() - 1, slots, slices)
+    let words_row = if Trace.dense() {
+        dot(input_slice_weights(inputs.weights, slots), slices)?
+    } else {
+        words_at(INPUT_WINDOWS, inputs.weights, slots, slices)
+    }
+    let check = on_inputs.mul(inputs_row).add(on_instance.mul(gamma).mul(committed_row.add(gamma.mul(words_row))))
+    if Trace.active() { Trace.kernel(.Keccak, check) }
+    require(check.matches(at.claim), .KeccakOpening)?
+    KeccakOpening { point: move at.point, slices: move slices }
+}

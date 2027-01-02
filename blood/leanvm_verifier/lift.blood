@@ -1,0 +1,79 @@
+/// The signed integer lift of a bounded node, which reduces y before x. Both quotients and the carries have
+/// the low degree first within a coefficient of y.
+namespace leanvm_verifier
+
+/// Products that one node sums.
+pub const PRODUCTS: u64 = 6
+/// Other summands of one node.
+pub const ADDENDS: u64 = 16
+/// Carries lie in `-BIAS..BIAS`.
+pub const BIAS: i32 = 4096
+pub const RANGE: u64 = 8192
+/// Quotient coefficients: 189 of the reduction of x, then 254 of that of y.
+pub const QUOTIENT: u64 = 443
+
+/// A node over the integers: `sum = output + 2 carries + quotients * moduli`.
+pub struct Lift { pub quotient: [i32; 443], pub carries: [i16; 192], pub output: [u64; 3] }
+
+/// Add a carry-less product to its coefficients, before taking parity.
+@overflow(wrap)
+priv fn convolution(a: u64, b: u64, mut out: [i32; 127]) {
+    let bits: [i32; 64] = [0; 64]
+    for i in 0..64u64 { bits[i] = (b >> i & 1).to_i32() }
+    let left = a
+    while left != 0 {
+        let offset = left.trailing_zeros()
+        add_bits(mut out[offset..offset + 64], bits)
+        left &= left - 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn add_bits(mut out: [i32], bits: [i32; 64]) requires out.len() == 64 {
+    for i in 0..64u64 { out[i] += bits[i] }
+}
+
+/// Reduce one bounded node over the integers. Traps beyond either fan-in limit and on a carry out of range.
+pub fn lift(products: [([u64; 3], [u64; 3])], addends: [[u64; 3]]) -> Lift
+requires products.len() <= PRODUCTS && addends.len() <= ADDENDS
+{
+    let terms: [[i32; 127]; 5] = [[0; 127]; 5]
+    for (a, b) in products {
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                if a[i] != 0 && b[j] != 0 { convolution(a[i], b[j], mut terms[i + j]) }
+            }
+        }
+    }
+    for word in addends {
+        for j in 0..3u64 {
+            for i in 0..64u64 { terms[j][i] += (word[j] >> i & 1).to_i32() }
+        }
+    }
+    let out = Lift { quotient: [0; 443], carries: [0; 192], output: [0; 3] }
+    for j in [4u64, 3] {
+        for i in 0..127u64 {
+            let c = terms[j][i]
+            out.quotient[189 + 127 * (j - 3) + i] = c
+            terms[j - 2][i] -= c
+            terms[j - 3][i] -= c
+        }
+    }
+    for j in 0..3u64 {
+        for k in 1..=63u64 {
+            let i = 127 - k
+            let c = terms[j][i]
+            out.quotient[63 * j + i - 64] = c
+            for offset in [0u64, 1, 3, 4] { terms[j][i - 64 + offset] -= c }
+        }
+        for i in 0..64u64 {
+            let c = terms[j][i]
+            out.output[j] |= (c & 1).to_u64() << i
+            let carry = c >> 1
+            assert carry >= -BIAS && carry < BIAS
+            out.carries[64 * j + i] = carry.to_i16()
+        }
+    }
+    out
+}

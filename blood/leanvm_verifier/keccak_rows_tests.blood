@@ -1,0 +1,291 @@
+/// The KECCAK table's flushes on rows of a model that is built from the instruction's description,
+/// independently of the layout: the accesses a row makes, and that its reads pin every input bit.
+namespace leanvm_verifier
+
+/// A state's value: its first 20 bytes.
+priv fn value_of(h: [u64; 25]) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    for i in 0..20u64 { out[i] = (h[i / 8] >> (8 * (i % 8)) & 255).to_u8() }
+    out
+}
+
+/// Up to eight bytes, little endian.
+priv fn little(bytes: [u8]) -> u64 {
+    let out = 0u64
+    for i in 0..bytes.len() { out |= bytes[i].to_u64() << (8 * i) }
+    out
+}
+
+/// The lanes of message cell `cell`'s low and high limbs. In the even layout cell `c < 8` holds lanes `2c` and
+/// `2c + 1` and cell 8 lane 16, in the odd one cell 0's high limb holds lane 0 and cell `c >= 1` lanes `2c - 1`
+/// and `2c`.
+priv fn model_lanes(odd: bool, cell: u64) -> (Option<u64>, Option<u64>) {
+    match (odd, cell) {
+        (true, 0) => (.None, .Some(0))
+        (true, c) => (.Some(2 * c - 1), .Some(2 * c))
+        (false, 8) => (.Some(16), .None)
+        (false, c) => (.Some(2 * c), .Some(2 * c + 1))
+    }
+}
+
+/// A flag word, read by name: bit 0 `odd`, 1 `out_odd`, 2 `val`, 3 `state`, 4 `two`, 5 to 12 `place = 2c`.
+@derive(Copy)
+priv struct Flags { odd: bool, out_odd: bool, val: bool, state: bool, two: bool, place: Option<u64> }
+
+priv fn flags_of(word: u64) -> Flags {
+    let out = Flags {
+        odd: word & 1 == 1, out_odd: word >> 1 & 1 == 1, val: word >> 2 & 1 == 1, state: word >> 3 & 1 == 1,
+        two: word >> 4 & 1 == 1, place: .None,
+    }
+    for down in 1..=8u64 { if word >> (13 - down) & 1 == 1 { out.place = .Some(2 * (8 - down)) } }
+    out
+}
+
+/// The description's validity rule: no bit from 13 on, exactly one write mode, the odd output layout only for
+/// the state, the value slots read only on an even row.
+priv fn model_valid(word: u64) -> bool {
+    let (x, modes) = (flags_of(word), 0u64)
+    for k in 5..13u64 { modes += word >> k & 1 }
+    if x.state { modes += 1 }
+    if x.two { modes += 1 }
+    word >> 13 == 0 && modes == 1 && !(x.out_odd && !x.state) && !(x.val && x.odd)
+}
+
+/// The limb on `lane` of a message cell that a row of `fl` with input `a` reads. A limb with no lane is the
+/// fill limb. Under `val` the input's bytes 42 to 82 are the value slots', zero in the message cells.
+priv fn message_limb(fl: Flags, a: [u64; 25], lane: Option<u64>, fill: u64) -> u64 {
+    let .Some(l) = lane else { return fill }
+    let out = a[l]
+    for k in 0..8u64 {
+        let at = 8 * l + k
+        if fl.val && at >= 42 && at < 82 { out &= ~(255u64 << (8 * k)) }
+    }
+    out
+}
+
+/// The four cells that the value slots `o_x0` and `o_x1` read: under `val` input bytes 42 to 62 and 62 to 82,
+/// each at a slot's bytes 0 to 20, and zero otherwise.
+priv fn slot_cells(fl: Flags, a: [u64; 25]) -> [[u64; 2]; 4] {
+    let out: [[u64; 2]; 4] = [[0; 2]; 4]
+    if !fl.val { return out }
+    for s in 0..2u64 {
+        for k in 0..20u64 {
+            let at = 42 + 20 * s + k
+            out[2 * s + k / 16][k / 8 % 2] |= (a[at / 8] >> (8 * (at % 8)) & 255) << (8 * (k % 8))
+        }
+    }
+    out
+}
+
+/// The cells that a placed write at byte `o` writes: two, or three when the value passes byte 32.
+priv fn model_placed_cells(o: u64) -> u64 { if o + 20 > 32 { 3 } else { 2 } }
+
+/// The cells that a row of `fl` writes from `out` on, with the output `h` and a placed write's cells' prior
+/// bytes `prior`.
+priv fn writes_of(fl: Flags, h: [u64; 25], prior: [u64; 6]) -> Vec<[u64; 2]> {
+    let out: Vec<[u64; 2]> = []
+    if fl.place is .Some(o) {
+        let bytes: Vec<u8> = []
+        for limb in prior { bytes.push_u64_le(limb) }
+        let value = value_of(h)
+        for k in 0..20u64 { bytes[o + k] = value[k] }
+        for c in 0..model_placed_cells(o) { out.push([little(bytes[16 * c..16 * c + 8]), little(bytes[16 * c + 8..16 * c + 16])]) }
+        return out
+    }
+    for k in 0..if fl.two { 2u64 } else { 13 } {
+        let (lo, hi) = if k < 9 { model_lanes(fl.out_odd, k) } else { (Option.Some(2 * k - 1), Option.Some(2 * k)) }
+        out.push([if lo is .Some(l) { h[l] } else { 0 }, if hi is .Some(l) { h[l] } else { 0 }])
+    }
+    out
+}
+
+/// Every valid flag word, of the `2^13`.
+priv fn valid_words() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in 0..1u64 << KECCAK_FLAGS { if keccak_flags_are_valid(w) { out.push(w) } }
+    out
+}
+
+test "the flag words' validity is the model's" {
+    for word in 0..1u64 << 16 { assert keccak_flags_are_valid(word) == model_valid(word) }
+    for h in [1u64 << 20, 1u64 << 40, 1u64 << 63] {
+        for word in [h, h | 1, h | 1u64 << KECCAK_FLAG_VAL, h | 1u64 << KECCAK_FLAG_STATE] {
+            assert !keccak_flags_are_valid(word) && !model_valid(word)
+        }
+    }
+    assert valid_words().len() == 33
+}
+
+/// A memory access.
+@derive(Eq, Show)
+priv struct Access { address: E, value: [E; 3] }
+
+/// A KECCAK row as the description has it, and what it reads and writes.
+priv struct ModelRow { columns: Vec<E>, accesses: Vec<Access> }
+
+priv fn head(name: str) -> u64 { column(KECCAK_HEAD, name) }
+
+priv fn base(x: u64) -> E { E.new(x, 0, 0) }
+
+/// The input lanes and the input words of a row of flag word `word`.
+priv fn set_input(mut columns: Vec<E>, a: [u64; 25], word: u64, part_b: u64, part_a: u64) {
+    for l in 0..25u64 { columns[KECCAK_IN + l] = base(a[l]) }
+    let words = input_words(a, word, part_b, part_a)
+    for v in 0..INPUT_WORDS { columns[KECCAK_INW + v] = base(words[v]) }
+}
+
+/// A random row of flag word `word`, every count `g^7`.
+priv fn model_row(mut seed: u64, word: u64, names: [str]) -> ModelRow needs { Trace } {
+    let fl = flags_of(word)
+    let a: [u64; 25] = [0; 25]
+    for l in 0..25u64 { a[l] = draw(mut seed) }
+    let fill = draw(mut seed)
+    // A placed write's other bytes: whole limbs below and past the value, and partial ones.
+    let other: [u64; 4] = [0; 4]
+    if fl.place.is_some() { for i in 0..4u64 { other[i] = draw(mut seed) } }
+    let (fill_b, fill_a, part_b, part_a) = (other[0], other[1], other[2], other[3])
+    let fp = 1000u64
+    let columns: Vec<E> = Vec.filled(names.len(), E.ZERO)
+    columns[head("pc")] = gpow(5)
+    columns[head("fp")] = gpow(fp)
+    columns[head("F")] = base(word)
+    columns[head("part_b")] = base(part_b)
+    columns[head("part_a")] = base(part_a)
+    columns[head("fill_b")] = base(fill_b)
+    columns[head("fill_a")] = base(fill_a)
+    columns[head("fill")] = base(fill)
+    for c in 0..4u64 { columns[head("o_m$c")] = gpow(10 + c) }
+    columns[head("o_tail")] = gpow(20)
+    columns[head("o_b8")] = gpow(30)
+    columns[head("o_cap")] = gpow(40)
+    columns[head("o_out")] = gpow(50)
+    columns[head("o_x0")] = gpow(60)
+    columns[head("o_x1")] = gpow(70)
+    set_input(mut columns, a, word, part_b, part_a)
+    let h = a
+    keccak_f(mut h)
+    let words = output_words(h)
+    for w in 0..OUTPUT_WORDS { columns[KECCAK_OUT + w] = base(words[w]) }
+    for i in 0..names.len() { if names[i].starts_with("cnt") { columns[i] = gpow(7) } }
+
+    let accesses: Vec<Access> = []
+    for c in 0..KECCAK_READS {
+        let (lo, hi) = model_lanes(fl.odd, c)
+        let offset = if c < 4 { 10 + c } else if c < 8 { 20 + c - 4 } else { 30 }
+        accesses.push(access(fp + offset, [message_limb(fl, a, lo, fill), message_limb(fl, a, hi, fill)]))
+    }
+    for k in 0..4u64 { accesses.push(access(fp + 40 + k, [a[17 + 2 * k], a[18 + 2 * k]])) }
+    let slots = slot_cells(fl, a)
+    for k in 0..4u64 { accesses.push(access(fp + 60 + 10 * (k / 2) + k % 2, slots[k])) }
+    // A placed write's limbs wholly below its value are `fill_b`, wholly past it `fill_a`. A limb it covers in
+    // part has `part_b`'s bytes below it and `part_a`'s past it, at their own byte positions.
+    let prior: [u64; 6] = [0; 6]
+    if fl.place is .Some(o) {
+        for k in 0..2 * model_placed_cells(o) {
+            let (from, to) = (8 * k, 8 * k + 8)
+            if to <= o {
+                prior[k] = fill_b
+            } else if from >= o + 20 {
+                prior[k] = fill_a
+            } else {
+                for j in 0..8u64 {
+                    let mask = 255u64 << (8 * j)
+                    if from + j < o { prior[k] |= part_b & mask } else if from + j >= o + 20 { prior[k] |= part_a & mask }
+                }
+            }
+        }
+    }
+    let written = writes_of(fl, h, prior)
+    for k in 0..written.len() { accesses.push(access(fp + 50 + k, written[k])) }
+    ModelRow { columns: move columns, accesses: move accesses }
+}
+
+priv fn access(offset: u64, limbs: [u64; 2]) -> Access needs { Trace } {
+    Access { address: gpow(offset), value: [base(limbs[0]), base(limbs[1]), E.ZERO] }
+}
+
+priv fn values_of(forms: [Form], columns: [E]) -> Vec<E> needs { Trace } {
+    let out: Vec<E> = []
+    for f in forms { out.push(f.evaluate(columns)) }
+    out
+}
+
+test "KECCAK rows make the model's accesses" {
+    provide { Trace.Off } {
+        let all = tables()
+        let t = view_table(all)
+        let seed = 0xdead_beef_1234_5678u64
+        for word in valid_words() {
+            for _ in 0..4u64 {
+                let row = model_row(mut seed, word, t.columns)
+                // The pairs whose push and pull differ, those of a cancelled access being equal.
+                let made: Vec<Access> = []
+                for i in 0..t.flushes.push.len() {
+                    let (p, q) = (values_of(t.flushes.push[i], row.columns), values_of(t.flushes.pull[i], row.columns))
+                    if p[0] == SEP_MEM && p != q { made.push(Access { address: p[1], value: [p[3], p[4], p[5]] }) }
+                }
+                assert made.len() == row.accesses.len()
+                // The addresses are distinct, so this is equality of sets.
+                for x in row.accesses { assert made.contains(x) }
+            }
+        }
+    }
+}
+
+priv fn view_table(all: [Table]) -> view Table { all[OP_KECCAK] }
+
+/// The limbs of the cells that a row reads: the thirteen and the value slots' four.
+priv fn reads_of(t: Table, columns: [E]) -> Vec<u64> needs { Trace } {
+    let (out, cells): (Vec<u64>, u64) = ([], 0)
+    for tuple in t.flushes.push {
+        if cells == KECCAK_READ_CELLS { break }
+        if tuple[0].evaluate([]) != SEP_MEM { continue }
+        cells += 1
+        for limb in 3..5u64 { for x in tuple[limb].evaluate(columns).limbs() { out.push(x) } }
+    }
+    out
+}
+
+test "KECCAK reads pin every input bit" {
+    // In every configuration of a row's reads, the bit flips' effects on the cells read are linearly
+    // independent, so no input is the execution's to choose.
+    provide { Trace.Off } {
+        let all = tables()
+        let t = view_table(all)
+        // The written cells' flags change no read.
+        let writes = 1u64 << KECCAK_FLAG_OUT_ODD | 1u64 << KECCAK_FLAG_STATE | 1u64 << KECCAK_FLAG_TWO | 0xffu64 << KECCAK_FLAG_PLACE
+        let (seen, seed): (Vec<u64>, u64) = ([], 0x0bad_cafe_f00d_1234)
+        for word in valid_words() {
+            if seen.contains(word & ~writes) { continue }
+            seen.push(word & ~writes)
+            let row = model_row(mut seed, word, t.columns)
+            let (part_b, part_a) = (row.columns[head("part_b")].limbs()[0], row.columns[head("part_a")].limbs()[0])
+            let a: [u64; 25] = [0; 25]
+            for l in 0..25u64 { a[l] = row.columns[KECCAK_IN + l].limbs()[0] }
+            let (unflipped, columns) = (reads_of(t, row.columns), row.columns.clone())
+            // A basis of the bit flips' effects, each with the position of its lowest bit.
+            let basis: Map<u64, Vec<u64>> = Map.new()
+            for bit in 0..1600u64 {
+                let flipped = a
+                flipped[bit / 64] ^= 1u64 << (bit % 64)
+                set_input(mut columns, flipped, word, part_b, part_a)
+                let v = reads_of(t, columns)
+                for i in 0..v.len() { v[i] ^= unflipped[i] }
+                let i = 0u64
+                loop {
+                    while i < v.len() && v[i] == 0 { i += 1 }
+                    // An input bit without an effect of its own would end here.
+                    assert i < v.len()
+                    let pivot = 64 * i + v[i].trailing_zeros()
+                    match basis.get_view(pivot) {
+                        .Some(known) => { for k in i..v.len() { v[k] ^= known[k] } }
+                        .None => break
+                    }
+                }
+                basis.insert(64 * i + v[i].trailing_zeros(), move v)
+            }
+            assert basis.len() == 1600
+        }
+        assert seen.len() == 3
+    }
+}

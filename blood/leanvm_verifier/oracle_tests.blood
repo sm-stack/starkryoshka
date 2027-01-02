@@ -1,0 +1,81 @@
+/// Replays the same proofs with both sets of arithmetic.
+namespace leanvm_verifier
+
+/// The results of every rewritten kernel, in order.
+@derive(Eq)
+priv struct Kernels { keccak: Vec<E>, folds: Vec<E>, induced: Vec<E>, novel: Vec<E>, terminal: Vec<E> }
+
+priv fn no_kernels() -> Kernels { Kernels { keccak: [], folds: [], induced: [], novel: [], terminal: [] } }
+
+/// Records the kernels of a replay with the reference arithmetic if `dense`.
+priv layer Trace.Oracle(log: view std.sync.Mutex<Kernels>, reference: bool): Trace {
+    fn active() -> bool { true }
+    fn count(op: Op, n: u64) {}
+    fn arithmetic(op: Op, a: Term, b: Term, out: [u64; 3]) -> Origin { Origin.LITERAL }
+    fn source(value: Term, kind: Input) -> Origin { Origin.LITERAL }
+    fn kind(o: Origin) -> Option<Input> { .None }
+    fn equal(a: Term, b: Term) {}
+    fn predicate(error: VerifierError) {}
+    fn sponge(event: Event) {}
+    fn query(sample: Term, offset: u64, bits: u64) {}
+    fn digest(root: transcript.poseidon2.Digest) {}
+    fn keccak(state: [u64; 25]) {}
+    fn paths(zeros: u64, positions: [u64], levels: [Map<u64, transcript.poseidon2.Digest>], rows: [Vec<K>]) {}
+    fn end(phase: Phase) {}
+    fn dense() -> bool { reference }
+    fn kernel(which: Kernel, value: E) {
+        log.with { mut k =>
+            match which {
+                .Keccak => k.keccak.push(value)
+                .Fold => k.folds.push(value)
+                .Induced => k.induced.push(value)
+                .Novel => k.novel.push(value)
+                .Terminal => k.terminal.push(value)
+            }
+        }
+    }
+}
+
+/// A replay: its reduced claims and its kernels.
+priv struct Replay { result: Result<Remaining, VerifierError>, kernels: Kernels }
+
+priv fn replay(
+    reference: bool, iv: [u8; 32], root: transcript.poseidon2.Digest, claims: AggregateClaims, proof: [u8], opening: [u8],
+) -> Replay {
+    let log = std.sync.Mutex.new(no_kernels())
+    let result = provide { Trace.Oracle(log, reference) } {
+        try {
+            let .Some(p) = AggregateProof.from_bytes(proof, GUEST_VARIABLES) else { fail VerifierError.ProofExhausted }
+            let remaining = p.reduce(iv, claims)?
+            verify_opening(iv, root, remaining, opening)?
+            remaining
+        }
+    }
+    Replay { result: move result, kernels: std.sync.Mutex.into_inner(move log) }
+}
+
+@timeout(ms: 120000)
+test "both sets of arithmetic give the same transcripts" {
+    provide { std.sys.Host } {
+        let iv = guest_iv()?
+        for name in ["leanvm", "leanvm_second"] {
+            let (proof, claims, record) = (fixture("$name.proof")?, claims_of("$name.claims")?, fixture("$name.opening")?)
+            let .Some(root) = outer_digest(record[..32]) else { fail VerifierError.DigestEncoding }
+            let opening = record[32..].to_vec()
+            for change in 0..3u64 {
+                let (p, o) = (proof.clone(), opening.clone())
+                if change == 1 { p[p.len() - 1] ^= 1 }
+                if change == 2 { o[o.len() - 1] ^= 1 }
+                let fast = replay(false, iv, root, claims, p, o)
+                let reference = replay(true, iv, root, claims, p, o)
+                assert fast.result == reference.result && fast.kernels == reference.kernels
+                assert fast.result.is_ok() == (change == 0)
+                if change > 0 { continue }
+                let (k, queries) = (fast.kernels.clone(), 129u64)
+                for q in GUEST_QUERIES { queries += q }
+                assert k.keccak.len() == 25 && k.terminal.len() == 2 && k.folds.len() == queries
+                assert k.induced.len() == 6 && k.novel.len() == 18 + 21
+            }
+        }
+    }
+}

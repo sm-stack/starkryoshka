@@ -1,0 +1,543 @@
+/// Independent opening of the two remaining claims on the guest bytecode, and the WHIR prover behind it.
+///
+/// The first six folds select the high six (lane) bits. All other coefficients are LSB first in the additive
+/// novel basis. Nothing that the prover computes is recorded or counted.
+namespace leanvm_verifier
+
+pub const GUEST_QUERIES: [u64; 4] = [66, 38, 26, 21]
+const GUEST_LOG: u64 = 23
+const OPENING_LABEL: str = "starkryoshka/leanvm/bytecode/v2"
+
+priv fn guest_config() -> WhirConfig needs { Trace } fails { VerifierError } {
+    let config = derive_config(GUEST_LOG, 4)?
+    config.queries = GUEST_QUERIES.to_vec()
+    config
+}
+
+/// What the sponge absorbs before the mixing challenge.
+priv struct Header { domain: Digest, inputs: Vec<E> }
+
+priv fn header(
+    iv: [u8; 32], root: transcript.poseidon2.Digest, claims: Remaining,
+) -> Header needs { Trace } fails { VerifierError } {
+    let w = digest_words(root)
+    let inputs: Vec<E> = [E.new(w[0], w[1], 0), E.new(w[2], w[3], 0)]
+    for k in 0..2u64 {
+        let point = if k == 0 { claims.raised.point[..] } else { claims.deferred.point[..] }
+        require(point.len() == GUEST_LOG, .BytecodeShape)?
+        for x in point { inputs.push(x) }
+        inputs.push(if k == 0 { claims.raised.value } else { claims.deferred.value })
+    }
+    let label = std.bytes.of_str(OPENING_LABEL)
+    for b in iv { label.push(b) }
+    Header { domain: keccak_hash(label), inputs: move inputs }
+}
+
+/// Check the separate opening at the trusted root. Fails on malformed, unconsumed or invalid openings of either
+/// claim.
+pub fn verify_opening(
+    iv: [u8; 32], root: transcript.poseidon2.Digest, claims: Remaining, proof: [u8],
+) needs { Trace } fails { VerifierError } {
+    let head = header(iv, root, claims)?
+    let t = Transcript.new(proof, head.domain, Digest { bytes: [0; 32] })
+    for x in head.inputs { t.observe(x) }
+    let mix = t.sample()
+    let target = claims.raised.value.add(mix.mul(claims.deferred.value))
+    let config = guest_config()?
+    verify_config(mut t, GUEST_LOG, LANES, target, root, config) { point => try mixed_weight(claims, mix, point) }?
+    t.finish()?
+}
+
+priv fn mixed_weight(claims: Remaining, mix: E, point: [E]) -> E needs { Trace } fails { VerifierError } {
+    let raised = eq_eval(point, claims.raised.point)?
+    raised.add(mix.mul(eq_eval(point, claims.deferred.point)?))
+}
+
+/// An optional device that keeps whole encoded trees. A tree is known by a handle until it is released.
+pub service Accelerator default Accelerator.Cpu {
+    /// Encode an unreplicated message of `2^mu` rows and retain the tree of its `2^rate` cosets, or decline.
+    /// `basis` is flattened in `[mu + rate][mu]` order.
+    fn encode_tree(message: [u64], width: u64, mu: u64, rate: u64, basis: [u64]) -> Option<u64> fails { VerifierError }
+    /// Retain the tree of encoded rows, or decline.
+    fn tree(rows: [u64], width: u64) -> Option<u64> fails { VerifierError }
+    fn root(tree: u64) -> transcript.poseidon2.Digest
+    /// The rows at sorted distinct positions, before lane reversal.
+    fn rows(tree: u64, positions: [u64]) -> Vec<u64> fails { VerifierError }
+    /// The siblings that sorted distinct positions leave out, ascending within each level, bottom up.
+    fn siblings(tree: u64, positions: [u64]) -> Vec<transcript.poseidon2.Digest> fails { VerifierError }
+    fn release(tree: u64)
+}
+
+/// No device.
+pub layer Accelerator.Cpu: Accelerator {
+    fn encode_tree(message: [u64], width: u64, mu: u64, rate: u64, basis: [u64]) -> Option<u64> { .None }
+    fn tree(rows: [u64], width: u64) -> Option<u64> { .None }
+    fn root(tree: u64) -> transcript.poseidon2.Digest { transcript.poseidon2.Digest.ZERO }
+    fn rows(tree: u64, positions: [u64]) -> Vec<u64> { [] }
+    fn siblings(tree: u64, positions: [u64]) -> Vec<transcript.poseidon2.Digest> { [] }
+    fn release(tree: u64) {}
+}
+
+/// An encoded oracle: its rows and their tree, here or on the device.
+pub struct Tree<R> { pub width: u64, pub table: Vec<u64>, pub merkle: Merkle<R>, pub resident: Option<u64>, pub root: R }
+
+/// Encode a message of interleaved rows at rate `2^-rate`.
+pub fn Tree.build<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    move table: Vec<u64>, width: u64, mu: u64, rate: u64,
+) -> Tree<R> needs { std.tasks.Tasks, Accelerator } fails { VerifierError } {
+    // Only the outer suite has a device.
+    let outer = Duplex.outer<S>(Duplex.leaf<S>([])) is .Some(_)
+    if outer {
+        let basis = Basis.new(mu, mu + rate)
+        let flat: Vec<u64> = Vec.new()
+        for row in basis.rows { for j in 0..mu { flat.push(row[j]) } }
+        if Accelerator.encode_tree(table, width, mu, rate, flat)? is .Some(handle) { return resident<S, R>(width, handle)? }
+    }
+    table.append_copy(Vec.filled(table.len() * ((1u64 << rate) - 1), 0))
+    encode_rows(mut table, width, mu, 0)
+    if outer {
+        if Accelerator.tree(table, width)? is .Some(handle) { return resident<S, R>(width, handle)? }
+    }
+    let merkle = Merkle.build<S, R>(table, width)
+    let root = merkle.root()
+    Tree { width, table: move table, merkle: move merkle, resident: .None, root }
+}
+
+priv fn resident<S: Duplex<R>, R>(width: u64, handle: u64) -> Tree<R> needs { Accelerator } fails { VerifierError } {
+    let .Some(root) = Duplex.decode<S>(Accelerator.root(handle).encode()) else { fail .DigestEncoding }
+    Tree { width, table: [], merkle: Merkle { levels: [] }, resident: .Some(handle), root: move root }
+}
+
+/// The oracle of a folded polynomial: sixteen extension lanes of `2^mu` rows.
+priv fn Tree.extension<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    coefficients: [[u64; 3]], mu: u64, rate: u64,
+) -> Tree<R> needs { std.tasks.Tasks, Accelerator } fails { VerifierError } {
+    let width = 3 * (coefficients.len() >> mu)
+    let table = Vec.with_capacity<u64>((width << mu) << rate)
+    for c in coefficients { for x in c { table.push(x) } }
+    Tree.build<S, R>(move table, width, mu, rate)?
+}
+
+/// Append the rows at `positions` and their missing siblings to a proof written backwards.
+pub fn Tree.open<S: Duplex<R>, R: std.Copy>(
+    t: Tree<R>, positions: [u64], mut back: Vec<u8>,
+) needs { Accelerator } fails { VerifierError } {
+    let active = positions.to_vec()
+    std.slice.sort_u64(mut active)
+    active.dedup()
+    match t.resident {
+        .Some(handle) => {
+            let rows = Accelerator.rows(handle, active)?
+            if rows.len() != active.len() * t.width { fail .BytecodeShape }
+            for j in 0..active.len() { push_row(mut back, rows[j * t.width..(j + 1) * t.width]) }
+            for d in Accelerator.siblings(handle, active)? { push_reversed(mut back, d.encode()) }
+        }
+        .None => {
+            for i in active { push_row(mut back, t.table[i * t.width..(i + 1) * t.width]) }
+            t.merkle.siblings<S, R>(move active, mut back)
+        }
+    }
+}
+
+/// Give a device tree back.
+pub fn Tree.release<R>(move t: Tree<R>) needs { Accelerator } {
+    if t.resident is .Some(handle) { Accelerator.release(handle) }
+}
+
+priv fn push_row(mut back: Vec<u8>, row: [u64]) {
+    for i in 1..=row.len() { back.push_u64_be(row[row.len() - i]) }
+}
+
+/// A proof under construction: what the front cursor will read, and what the back cursor will, reversed.
+pub struct Writer<S> { priv sponge: S, priv front: Vec<u8>, priv back: Vec<u8> }
+
+/// Public transcript coordinates used by application masking checks.
+pub struct OpeningView { pub coins: [E; 6], pub queries: Vec<u64> }
+
+/// A claimed evaluation with its batching scale.
+pub struct PointClaim { pub point: Vec<E>, pub scale: E }
+
+pub fn Writer.new<S: Duplex<R>, R>(move sponge: S) -> Writer<S> {
+    // A prover's events are never reported.
+    let _ = sponge.events(false)
+    Writer { sponge: move sponge, front: Vec.new(), back: Vec.new() }
+}
+
+priv fn Writer.scalar<S: Duplex<R>, R>(mut w: Writer<S>, x: [u64; 3]) {
+    for c in x { w.front.push_u64_le(c) }
+    w.sponge.observe(E.from_limbs(x))
+}
+
+priv fn Writer.commit<S: Duplex<R>, R>(mut w: Writer<S>, root: R) {
+    for b in Duplex.encode<S>(root) { w.front.push(b) }
+    for _ in 0..Duplex.root_padding<S>() { w.front.push(0) }
+    w.sponge.observe_root(root)
+}
+
+priv fn Writer.grind<S: Duplex<R> + std.Storable, R>(
+    mut w: Writer<S>, bits: u32,
+) needs { std.tasks.Tasks, NonceFinder } fails { VerifierError } {
+    if bits == 0 { return }
+    let .Some(nonce) = grind(mut w.sponge, (1u64 << bits) - 1) else { fail .GrindingNonce }
+    for c in nonce.limbs() { w.front.push_u64_le(c) }
+}
+
+priv fn Writer.queries<S: Duplex<R> + std.Storable, R>(
+    mut w: Writer<S>, depth: u64, count: u64, bits: u32,
+) -> Vec<u64> needs { std.tasks.Tasks, NonceFinder } fails { VerifierError } {
+    w.grind(bits)?
+    let out = Vec.with_capacity<u64>(count)
+    while out.len() < count {
+        let words = w.sponge.sample().limbs()
+        for j in 0..std.num.min(192 / depth, count - out.len()) { out.push(position(words, j * depth, depth)) }
+    }
+    out
+}
+
+/// Send a round message and draw its challenge.
+priv fn Writer.coin<S: Duplex<R> + std.Storable, R>(
+    mut w: Writer<S>, message: [[u64; 3]; 2], bits: u32,
+) -> [u64; 3] needs { std.tasks.Tasks, NonceFinder } fails { VerifierError } {
+    w.scalar(message[0])
+    w.scalar(message[1])
+    w.grind(bits)?
+    w.sponge.sample().limbs()
+}
+
+/// One sumcheck round over a table and its weights.
+priv fn Writer.fold<S: Duplex<R> + std.Storable, R>(
+    mut w: Writer<S>, mut pair: Weighted, bits: u32,
+) needs { std.tasks.Tasks, NonceFinder } fails { VerifierError } {
+    let coin = w.coin(messages(pair.table, pair.weights), bits)?
+    pair.table = fold(pair.table, coin)
+    pair.weights = fold(pair.weights, coin)
+}
+
+/// A table and the weights of its claimed sum.
+priv struct Weighted { table: Vec<[u64; 3]>, weights: Vec<[u64; 3]> }
+
+/// A claim during the lane rounds: the columns contracted by its row weights, and its lane weights.
+priv struct Opened { columns: Vec<[u64; 3]>, lanes: Vec<[u64; 3]>, rows: Vec<[u64; 3]> }
+
+/// The six lane rounds, over one table or, if `other` is not empty, two. Contract each row kernel once. For paired roots retain the two K tables separately
+/// until the cross evaluations have been absorbed.
+priv fn Writer.lanes<S: Duplex<R> + std.Storable, R>(
+    mut w: Writer<S>, words: [u64], claims: [PointClaim], other: [u64], bits: u32, mut view_: OpeningView,
+) -> Weighted needs { std.tasks.Tasks, NonceFinder } fails { VerifierError } {
+    let rows = words.len() / LANES
+    let log = rows.trailing_zeros()
+    let terms: Vec<Opened> = Vec.new()
+    for c in claims {
+        let weights = eq_table(limbs_of(c.point[..log]), [1, 0, 0])
+        terms.push(Opened {
+            columns: contract_columns(words, weights), lanes: eq_table(limbs_of(c.point[log..]), c.scale.limbs()), rows: move weights,
+        })
+    }
+    let gamma: [u64; 3] = [0; 3]
+    if other.len() > 0 {
+        let public = [contract_columns(other, terms[0].rows), contract_columns(other, terms[1].rows)]
+        w.scalar(prover_isa.inner_product(terms[1].columns, terms[1].lanes).reduce())
+        w.scalar(prover_isa.inner_product(public[0], terms[0].lanes).reduce())
+        gamma = w.sponge.sample().limbs()
+        let eta = w.sponge.sample().limbs()
+        for t in 0..2u64 {
+            for i in 0..LANES { terms[t].columns[i] = xor3(terms[t].columns[i], cubic(gamma, public[t][i])) }
+        }
+        for i in 0..LANES { terms[1].lanes[i] = cubic(terms[1].lanes[i], eta) }
+    }
+    for r in 0..INITIAL_FOLDING_FACTOR {
+        let sum: [[u64; 3]; 2] = [[0; 3]; 2]
+        for t in terms {
+            let m = messages(t.columns, t.lanes)
+            sum = [xor3(sum[0], m[0]), xor3(sum[1], m[1])]
+        }
+        let coin = w.coin(sum, bits)?
+        view_.coins[r] = E.from_limbs(coin)
+        for t in 0..terms.len() {
+            terms[t].columns = fold(terms[t].columns, coin)
+            terms[t].lanes = fold(terms[t].lanes, coin)
+        }
+    }
+    // The folded table is the lanes' combination by the challenges' equality table.
+    let coefficients = eq_table(limbs_of(view_.coins), [1, 0, 0])
+    let on_words = prover_isa.WeightPair.prepare(coefficients)
+    let scaled: Vec<[u64; 3]> = Vec.new()
+    for c in coefficients { scaled.push(cubic(c, gamma)) }
+    let on_second = prover_isa.WeightPair.prepare(scaled)
+    let table: Vec<[u64; 3]> = Vec.filled(rows, [0u64; 3])
+    std.tasks.par_for_chunks_mut(mut table, LANE_BLOCK) { k, mut out =>
+        combine(words, on_words, k * LANE_BLOCK, mut out)
+        if other.len() > 0 { combine(other, on_second, k * LANE_BLOCK, mut out) }
+    }
+    let weights: Vec<[u64; 3]> = Vec.filled(rows, [0u64; 3])
+    let terms_ = terms[..]
+    std.tasks.par_for_chunks_mut(mut weights, PAR_BLOCK) { k, mut out =>
+        for t in terms_ {
+            let scale = prover_isa.Factor.new(t.lanes[0])
+            prover_isa.add_scaled(t.rows[k * PAR_BLOCK..k * PAR_BLOCK + out.len()], scale, mut out)
+        }
+    }
+    Weighted { table: move table, weights: move weights }
+}
+
+/// Rows per job when 64 lanes are combined.
+const LANE_BLOCK: u64 = 1024
+/// Elements per job of the other loops.
+const PAR_BLOCK: u64 = 2048
+
+/// Add the combination of the lanes of `words` at rows `first..` to `out`. Small blocks are transposed first,
+/// since 64 separate streams defeat the prefetcher.
+priv fn combine(words: [u64], coefficients: [prover_isa.WeightPair], first: u64, mut out: [[u64; 3]]) {
+    let rows = words.len() / LANES
+    let block: Vec<u64> = Vec.filled(32 * LANES, 0)
+    let from = 0u64
+    while from < out.len() {
+        let count = std.num.min(out.len() - from, 32)
+        for lane in 0..LANES {
+            let column = words[lane * rows + first + from..lane * rows + first + from + count]
+            for i in 0..count { block[i * LANES + lane] = column[i] }
+        }
+        for i in 0..count {
+            let sum = prover_isa.weighted_sum(block[i * LANES..(i + 1) * LANES], coefficients).reduce()
+            out[from + i] = xor3(out[from + i], sum)
+        }
+        from += count
+    }
+}
+
+/// The inner product of each of the 64 columns of `words` with the row weights.
+priv fn contract_columns(words: [u64], weights: [[u64; 3]]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let rows = weights.len()
+    let out: Vec<[u64; 3]> = Vec.filled(words.len() / rows, [0u64; 3])
+    if rows % 2 == 1 {
+        for c in 0..out.len() { out[c] = prover_isa.Wide.scaled(weights[0], words[c]).reduce() }
+        return out
+    }
+    let on_rows = prover_isa.WeightPair.prepare(weights)
+    std.tasks.par_for_chunks_mut(mut out, 1) { c, mut sum =>
+        let column = words[c * rows..(c + 1) * rows]
+        sum[0] = prover_isa.weighted_sum(column, on_rows).reduce()
+    }
+    out
+}
+
+/// The constant and the quadratic coefficient of a round.
+priv fn messages(table: [[u64; 3]], weights: [[u64; 3]]) -> [[u64; 3]; 2] needs { std.tasks.Tasks } {
+    if table.len() % 4 != 0 {
+        let (a, b, c, d) = (table[0], table[1], weights[0], weights[1])
+        return [cubic(a, c), cubic(xor3(a, b), xor3(c, d))]
+    }
+    let out: [[u64; 3]; 2] = [[0; 3]; 2]
+    let blocks = (table.len() + PAR_BLOCK - 1) / PAR_BLOCK
+    if blocks == 1 {
+        let sums = prover_isa.pair_messages(table, weights)
+        return [sums[0].reduce(), sums[1].reduce()]
+    }
+    let parts: Vec<[[u64; 3]; 2]> = Vec.filled(blocks, [[0u64; 3]; 2])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut part =>
+        let (from, to) = (k * PAR_BLOCK, std.num.min((k + 1) * PAR_BLOCK, table.len()))
+        let sums = prover_isa.pair_messages(table[from..to], weights[from..to])
+        part[0] = [sums[0].reduce(), sums[1].reduce()]
+    }
+    for p in parts { out = [xor3(out[0], p[0]), xor3(out[1], p[1])] }
+    out
+}
+
+/// Fold neighbours by a challenge.
+priv fn fold(values: [[u64; 3]], coin: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let out: Vec<[u64; 3]> = Vec.filled(values.len() / 2, [0u64; 3])
+    if out.len() == 1 {
+        out[0] = xor3(values[0], cubic(coin, xor3(values[0], values[1])))
+        return out
+    }
+    let factor = prover_isa.Factor.new(coin)
+    if out.len() <= PAR_BLOCK {
+        prover_isa.fold_pairs(values, factor, mut out[..])
+        return out
+    }
+    std.tasks.par_for_chunks_mut(mut out, PAR_BLOCK) { k, mut part =>
+        prover_isa.fold_pairs(values[2 * k * PAR_BLOCK..2 * (k * PAR_BLOCK + part.len())], factor, mut part)
+    }
+    out
+}
+
+/// `scalar * eq(i, point)` for every `i`. Large tables are a parallel product of the table of the high
+/// coordinates and that of the low ones.
+priv fn eq_table(point: [[u64; 3]], scalar: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let low = 11u64
+    if point.len() <= low { return tensor(point, scalar) }
+    let high = tensor(point[low..], scalar)
+    let out: Vec<[u64; 3]> = Vec.filled(1u64 << point.len(), [0u64; 3])
+    std.tasks.par_for_chunks_mut(mut out, 1u64 << low) { k, mut part => tensor_into(mut part, point[..low], high[k]) }
+    out
+}
+
+/// Add the weights of the out-of-domain sample and the queries of a level, by the powers of `lambda`.
+///
+/// Split by coefficient, not by query: a query-parallel reduction needs two full columns per worker.
+priv fn glue(mut weights: [[u64; 3]], point: [[u64; 3]], lambda: [u64; 3], queries: [u64]) needs { std.tasks.Tasks } {
+    let (mu, low) = (point.len(), std.num.min(point.len(), 11))
+    let basis = Basis.new(mu, 64)
+    let scales = Vec.with_capacity<[u64; 3]>(queries.len())
+    let values = Vec.with_capacity<[u64; 32]>(queries.len())
+    let power = lambda
+    for q in queries {
+        power = cubic(power, lambda)
+        scales.push(power)
+        let at: [u64; 32] = [0; 32]
+        for j in 0..mu { at[j] = basis.value(j, q) }
+        values.push(at)
+    }
+    let high = tensor(point[low..], lambda)
+    let (scales, values, high) = (scales[..], values[..], high[..])
+    std.tasks.par_for_chunks_mut(mut weights, 1u64 << low) { index, mut part =>
+        let temp: Vec<[u64; 3]> = Vec.filled(part.len(), [0u64; 3])
+        for q in 0..scales.len() {
+            let scale = scales[q]
+            for bit in 0..mu - low {
+                if index >> bit & 1 == 1 { scale = prover_isa.Wide.scaled(scale, values[q][low + bit]).reduce() }
+            }
+            temp[0] = scale
+            for bit in 0..low { prover_isa.scale_half(mut temp[..2u64 << bit], values[q][bit]) }
+            add_into(temp, mut part)
+        }
+        tensor_into(mut temp[..], point[..low], high[index])
+        add_into(temp, mut part)
+    }
+}
+
+priv fn add_into(values: [[u64; 3]], mut out: [[u64; 3]]) {
+    for i in 0..out.len() { out[i] = xor3(out[i], values[i]) }
+}
+
+/// Immutable bytecode, validated IV and level-zero oracle for one guest.
+pub struct Guest { priv words: Vec<u64>, priv iv: [u8; 32], priv tree: Tree<transcript.poseidon2.Digest> }
+
+/// Validate and encode the public program once. Fails on an invalid IV or shape, or a failed commitment.
+pub fn Guest.new(
+    move words: Vec<u64>, iv: [u8; 32],
+) -> Guest needs { Trace, std.tasks.Tasks, Accelerator } fails { VerifierError } {
+    require(words.len() == 1u64 << GUEST_LOG, .BytecodeShape)?
+    require(validated_iv(words)?.bytes == iv, .BytecodeShape)?
+    let table: Vec<u64> = Vec.filled(words.len(), 0)
+    let (rows, source) = (words.len() / LANES, words[..])
+    std.tasks.par_for_chunks_mut(mut table, 64 * LANES) { k, mut out =>
+        for lane in 0..LANES {
+            let column = source[lane * rows + 64 * k..lane * rows + 64 * (k + 1)]
+            for i in 0..64u64 { out[i * LANES + LANES - 1 - lane] = column[i] }
+        }
+    }
+    let tree = Tree.build<Sponge, transcript.poseidon2.Digest>(move table, LANES, GUEST_LOG - INITIAL_FOLDING_FACTOR, 4)?
+    Guest { words: move words, iv, tree: move tree }
+}
+
+pub fn Guest.iv(g: Guest) -> [u8; 32] { g.iv }
+
+pub fn Guest.root(g: Guest) -> transcript.poseidon2.Digest { g.tree.root }
+
+/// Generate a fresh opening and verify it. Only the first tree is shared. Callers must supply the guest words
+/// corresponding to the registered IV. Fails on invalid claims or a failed opening.
+pub fn Guest.prove(
+    g: Guest, claims: Remaining,
+) -> Vec<u8> needs { Trace, std.tasks.Tasks, Accelerator, NonceFinder } fails { VerifierError } {
+    let config = guest_config()?
+    let head = header(g.iv, g.tree.root, claims)?
+    let w = Writer.new<Sponge, transcript.poseidon2.Digest>(Sponge.new(head.domain.words(), [0; 4]))
+    for x in head.inputs { w.sponge.observe(x) }
+    let mix = w.sponge.sample()
+    let points: Vec<PointClaim> = [
+        PointClaim { point: claims.raised.point.clone(), scale: E.ONE },
+        PointClaim { point: claims.deferred.point.clone(), scale: mix },
+    ]
+    let bytes = Writer.prove<Sponge, transcript.poseidon2.Digest>(move w, g.words, points, g.tree, config)?
+    verify_opening(g.iv, g.tree.root, claims, bytes)?
+    bytes
+}
+
+/// Open `words` at the claims' points. Fails on invalid dimensions, a failed work search or an oracle failure.
+pub fn Writer.prove<S: Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    move w: Writer<S>, words: [u64], claims: [PointClaim], first: Tree<R>, config: WhirConfig,
+) -> Vec<u8> needs { std.tasks.Tasks, Accelerator, NonceFinder } fails { VerifierError } {
+    Writer.chain<S, R>(move w, words, claims, first, [], first, config)?.bytes
+}
+
+/// A finished proof and its public coordinates.
+pub struct Opening { pub bytes: Vec<u8>, pub view_: OpeningView }
+
+/// Open two same-size tables, each at its point, using one extension-field folding chain. Fails on invalid
+/// dimensions, a failed work search or an oracle failure.
+pub fn Writer.prove_batched<S: Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    move w: Writer<S>, words: [u64], tree: Tree<R>, other: [u64], other_tree: Tree<R>, points: [PointClaim], config: WhirConfig,
+) -> Opening needs { std.tasks.Tasks, Accelerator, NonceFinder } fails { VerifierError } {
+    if words.len() != other.len() || config.folds.len() <= 1 || points.len() != 2 { fail .WhirShape }
+    Writer.chain<S, R>(move w, words, points, tree, other, other_tree, config)?
+}
+
+/// The folding chain over one table or, if `other` is not empty, two. It retains only adjacent trees.
+priv fn Writer.chain<S: Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    move w: Writer<S>, words: [u64], claims: [PointClaim], first: Tree<R>, other: [u64], other_tree: Tree<R>,
+    config: WhirConfig,
+) -> Opening needs { std.tasks.Tasks, Accelerator, NonceFinder } fails { VerifierError } {
+    let log = words.len().trailing_zeros()
+    let valid = words.len() >= LANES && words.len() == 1u64 << log && config.shape.initial_fold == INITIAL_FOLDING_FACTOR
+    for c in claims { valid = valid && c.point.len() == log }
+    if !valid { fail .WhirShape }
+    let view_ = OpeningView { coins: [E.ZERO; 6], queries: Vec.new() }
+    let pair = w.lanes(words, claims, other, config.fold_grind[0], mut view_)?
+    // The oracle of the current level, if it is not the first one.
+    let current: Vec<Tree<R>> = Vec.new()
+    let levels = config.folds.len()
+    for i in 0..levels {
+        if i > 0 {
+            for _ in 0..config.folds[i] { w.fold(mut pair, config.fold_grind[i])? }
+        }
+        let mu = pair.table.len().trailing_zeros()
+        let depth = mu + config.log_inv_rates[i]
+        if i + 1 == levels {
+            for x in pair.table { w.scalar(x) }
+            let queries = w.queries(depth, config.queries[i], config.shape.grind)?
+            open_last<S, R>(current, first, queries, mut w.back)?
+            for _ in 0..mu { w.fold(mut pair, 0)? }
+        } else {
+            let next = Tree.extension<S, R>(pair.table, mu - config.folds[i + 1], config.log_inv_rates[i + 1])?
+            w.commit(next.root)
+            let point: Vec<[u64; 3]> = Vec.new()
+            for _ in 0..mu { point.push(w.sponge.sample().limbs()) }
+            w.scalar(weighted_total(pair.table, eq_table(point, [1, 0, 0])))
+            let queries = w.queries(depth, config.queries[i], config.shape.grind)?
+            open_last<S, R>(current, first, queries, mut w.back)?
+            let lambda = w.sponge.sample().limbs()
+            glue(mut pair.weights[..], point, lambda, queries)
+            if i == 0 && other.len() > 0 {
+                other_tree.open<S, R>(queries, mut w.back)?
+                view_.queries = move queries
+            }
+            for t in move std.mem.take(mut current) { Tree.release(move t) }
+            current.push(move next)
+        }
+    }
+    for t in move current { Tree.release(move t) }
+    let bytes = move w.front
+    for i in 1..=w.back.len() { bytes.push(w.back[w.back.len() - i]) }
+    Opening { bytes: move bytes, view_: move view_ }
+}
+
+/// Open the one tree of `current`, or `first`.
+priv fn open_last<S: Duplex<R>, R: std.Copy>(
+    current: [Tree<R>], first: Tree<R>, queries: [u64], mut back: Vec<u8>,
+) needs { Accelerator } fails { VerifierError } {
+    if current.len() > 0 { current[0].open<S, R>(queries, mut back)? } else { first.open<S, R>(queries, mut back)? }
+}
+
+/// The inner product of two tables.
+priv fn weighted_total(values: [[u64; 3]], weights: [[u64; 3]]) -> [u64; 3] needs { std.tasks.Tasks } {
+    if values.len() == 1 { return cubic(values[0], weights[0]) }
+    let parts: Vec<[u64; 3]> = Vec.filled((values.len() + PAR_BLOCK - 1) / PAR_BLOCK, [0u64; 3])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut part =>
+        let (from, to) = (k * PAR_BLOCK, std.num.min((k + 1) * PAR_BLOCK, values.len()))
+        part[0] = prover_isa.inner_product(values[from..to], weights[from..to]).reduce()
+    }
+    let out: [u64; 3] = [0; 3]
+    for p in parts { out = xor3(out, p) }
+    out
+}

@@ -1,0 +1,100 @@
+namespace leanvm_verifier
+
+/// `v^(2^n)`.
+priv fn conjugate(v: E, n: u64) -> E needs { Trace } {
+    let out = v
+    for _ in 0..n { out = out.square() }
+    out
+}
+
+priv fn trace_of(v: E) -> E needs { Trace } {
+    let (out, power) = (E.ZERO, v)
+    for _ in 0..192u64 {
+        out = out.add(power)
+        power = power.square()
+    }
+    out
+}
+
+test "the point constants have their traces" {
+    provide { Trace.Off } {
+        assert trace_of(POINT_OFFSET) == E.ONE
+        for k in 0..61u64 { assert trace_of(E.new(1u64 << k, 0, 0)) == E.ZERO }
+        let y = E.new(0, 1, 0)
+        assert y.mul(Y_INV) == E.ONE
+        assert y.add(conjugate(y, 64)).add(conjugate(y, 128)) == E.ZERO
+        assert y.add(conjugate(y, 96)) == E.ZERO
+    }
+}
+
+test "layer points generate the field" {
+    // For challenges in K, in GF(2^96) (norms `u^(2^96 + 1)`) and random ones.
+    provide { Trace.Off } {
+        let challenges: Vec<E> = [E.ZERO, E.ONE, E.GEN, E.new(0, 1, 0), E.new(0, 0, 1)]
+        let seed = 2u64
+        for _ in 0..20u64 {
+            let u = draw_e(mut seed)
+            challenges.push(E.new(u.limbs()[0], 0, 0))
+            challenges.push(u.mul(conjugate(u, 96)))
+            challenges.push(draw_e(mut seed))
+        }
+        for t in challenges { assert full_rank(powers(layer_point(t), 192)) }
+    }
+}
+
+test "the embedding projects products to the bitwise and" {
+    let x = 0x9e37_79b9_7f4a_7c15u64
+    for _ in 0..1000u64 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let (a, b) = (x >> 16 & 0xffff, x >> 40 & 0xffff)
+        let (left, right) = (0u64, 0u64)
+        for i in 0..PACK {
+            if a >> i & 1 == 1 { left ^= RMFE_EMBED[i] }
+            if b >> i & 1 == 1 { right ^= RMFE_EMBED[i] }
+        }
+        let product = clmul(left, right).lo
+        let projected = 0u64
+        for i in 0..PACK { projected |= (product & RMFE_PROJECT[i]).popcount() % 2 << i }
+        assert projected == a & b
+    }
+}
+
+test "the word windows agree with their dense weights" {
+    provide { Trace.Off } {
+        let seed = 77u64
+        let (words_out, words_in): (Vec<E>, Vec<E>) = ([], [])
+        for _ in 0..OUTPUT_WORDS { words_out.push(draw_e(mut seed)) }
+        for _ in 0..INPUT_WORDS { words_in.push(draw_e(mut seed)) }
+        let state: [u64; 25] = [0; 25]
+        for i in 0..25u64 { state[i] = draw(mut seed) }
+        // A claim on words equals the claim on their bits, each word being a GF(2)-linear map of the state.
+        let weights = output_weights(words_out)
+        let (on_bits, on_words) = (E.ZERO, E.ZERO)
+        for j in 0..BITS { if state[j / 64] >> (j % 64) & 1 == 1 { on_bits = on_bits.add(weights[j]) } }
+        let words = output_words(state)
+        for w in 0..OUTPUT_WORDS {
+            for b in 0..64u64 { if words[w] >> b & 1 == 1 { on_words = on_words.add(words_out[w].mul(E.new(1u64 << b, 0, 0))) } }
+        }
+        assert on_bits == on_words
+        let (flags, part_b, part_a) = (draw(mut seed), draw(mut seed), draw(mut seed))
+        let words = input_words(state, flags, part_b, part_a)
+        let claim = E.ZERO
+        for v in 0..INPUT_WORDS { claim = claim.add(words_in[v].scale(K.new(words[v]))) }
+        let slots: Vec<E> = []
+        for _ in 0..64u64 { slots.push(draw_e(mut seed)) }
+        // The slots as unit vectors: each picks its own word's weights.
+        let held: [u64; 64] = [0; 64]
+        for i in 0..25u64 { held[i] = state[i] }
+        held[FLAG_SLOT] = flags
+        held[PART_B_SLOT] = part_b
+        held[PART_A_SLOT] = part_a
+        let total = E.ZERO
+        for s in 0..64u64 {
+            let unit: Vec<E> = Vec.filled(64, E.ZERO)
+            unit[s] = E.ONE
+            let row = input_slice_weights(words_in, unit)
+            for z in 0..64u64 { if held[s] >> z & 1 == 1 { total = total.add(row[z]) } }
+        }
+        assert total == claim
+    }
+}

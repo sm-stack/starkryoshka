@@ -1,0 +1,173 @@
+/// The real leanVM proof of the real guest, accepted as exported and rejected after any change.
+namespace leanvm_verifier
+
+test "the real proof verifies" {
+    provide { std.sys.Host, Trace.Off } {
+        let guest = guest()?
+        assert guest.fiat_shamir_iv() == guest_iv()?
+        assert guest.variables() == GUEST_VARIABLES
+        for name in ["leanvm", "leanvm_second"] {
+            let claims = claims_of("$name.claims")?
+            assert claims.lean_xmss.len() == 4 && claims.lean_sphincs.len() == 1 && claims.da_commitment.is_some()
+            verify_aggregate(guest, claims, fixture("$name.proof")?)?
+        }
+        // The proofs are of different blobs.
+        assert (try verify_aggregate(guest, claims_of("leanvm.claims")?, fixture("leanvm_second.proof")?)) is .Err(_)
+    }
+}
+
+test "the reduction leaves two true claims" {
+    provide { std.sys.Host, Trace.Off } {
+        let guest = guest()?
+        let .Some(proof) = AggregateProof.from_bytes(fixture("leanvm.proof")?, GUEST_VARIABLES) else { fail VerifierError.ProofExhausted }
+        let reduced = proof.reduce(guest_iv()?, claims_of("leanvm.claims")?)?
+        for claim in [reduced.raised.clone(), reduced.deferred.clone()] {
+            guest.check(claim)?
+            let bad = claim.clone()
+            bad.value = bad.value.add(E.ONE)
+            assert (try guest.check(bad)) is .Err(.BytecodeValue)
+        }
+        // A leaf defers the point zero.
+        for x in reduced.deferred.point { assert x == E.ZERO }
+    }
+}
+
+/// Without the bytecode pass a changed proof must fail, or raise a false claim.
+priv fn rejected(guest: Bytecode, iv: [u8; 32], claims: AggregateClaims, bytes: [u8]) -> bool {
+    provide { Trace.Off } {
+        let .Some(proof) = AggregateProof.from_bytes(bytes, GUEST_VARIABLES) else { return true }
+        match try proof.reduce(iv, claims) {
+            .Ok(r) => (try guest.check(r.raised)) is .Err(_) || (try guest.check(r.deferred)) is .Err(_)
+            .Err(_) => true
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "every region of the proof is bound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Trace.Off } {
+        let (guest, iv, claims, proof) = (guest()?, guest_iv()?, claims_of("leanvm.claims")?, fixture("leanvm.proof")?)
+        // Every word of the deferred claim, the announced shape and the first messages, then a stride over the
+        // rest.
+        let (positions, len): (Vec<u64>, u64) = ([], proof.len())
+        for i in 0..150u64 { positions.push(8 * i) }
+        for i in 0..(len - 1200 + 1008) / 1009 { positions.push(1200 + 1009 * i) }
+        for at in len - 40..len { positions.push(at) }
+        let verdicts: Vec<bool> = Vec.filled(positions.len(), false)
+        std.tasks.par_for_chunks_mut(mut verdicts, 1) { i, mut out =>
+            let (bad, at) = (proof.clone(), positions[i])
+            bad[at] ^= (1u64 << (at % 8)).to_u8()
+            out[0] = rejected(guest, iv, claims, bad)
+        }
+        for i in 0..positions.len() { std.test.assert_eq("byte ${positions[i]}", verdicts[i], true) }
+    }
+}
+
+test "a proof of another length is rejected" {
+    provide { std.sys.Host, Trace.Off } {
+        let (guest, claims, proof) = (guest()?, claims_of("leanvm.claims")?, fixture("leanvm.proof")?)
+        for n in [0u64, 575, 576, 600, proof.len() / 2, proof.len() - 1] {
+            assert (try verify_aggregate(guest, claims, proof[..n])) is .Err(_)
+        }
+        proof.push(0)
+        assert (try verify_aggregate(guest, claims, proof)) is .Err(_)
+    }
+}
+
+/// The claims of the fixture after change `edit`.
+priv fn edited(claims: AggregateClaims, edit: u64) -> AggregateClaims {
+    let c = claims.clone()
+    match edit {
+        0 => c.lean_xmss[0][0] ^= 1
+        1 => c.lean_xmss[3][39] ^= 1
+        2 => c.lean_sphincs[0][79] ^= 1
+        3 => c.lean_xmss.truncate(3)
+        4 => {
+            c.lean_sphincs.push(c.lean_xmss[3])
+            c.lean_xmss.truncate(3)
+            if less(c.lean_sphincs[1], c.lean_sphincs[0]) {
+                let first = c.lean_sphincs[0]
+                c.lean_sphincs[0] = c.lean_sphincs[1]
+                c.lean_sphincs[1] = first
+            }
+        }
+        5 => {
+            let root = c.da_commitment ?? [0; 32]
+            root[31] ^= 1
+            c.da_commitment = .Some(root)
+        }
+        6 => c.da_commitment = .None
+        7 => c = AggregateClaims { lean_xmss: [], lean_sphincs: [], da_commitment: .None }
+        8 => {
+            let first = c.lean_xmss[0]
+            c.lean_xmss[0] = c.lean_xmss[1]
+            c.lean_xmss[1] = first
+        }
+        _ => c.lean_xmss.push(c.lean_xmss[3])
+    }
+    c
+}
+
+test "other claims are rejected" {
+    provide { std.sys.Host, Trace.Off } {
+        let (guest, claims, proof) = (guest()?, claims_of("leanvm.claims")?, fixture("leanvm.proof")?)
+        for edit in 0..10u64 {
+            let result = try verify_aggregate(guest, edited(claims, edit), proof)
+            assert (if edit < 8 { result is .Err(_) } else { result is .Err(.UnsortedClaims) })
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "another guest is rejected" {
+    // The public input binds the guest itself.
+    provide { std.sys.Host, Trace.Off } {
+        let .Some(words) = guest_words(fixture("guest.zz")?) else { fail VerifierError.BytecodeShape }
+        let (claims, bytes, iv) = (claims_of("leanvm.claims")?, fixture("leanvm.proof")?, guest_iv()?)
+        let guest = Bytecode.new(words)?
+        // The first operand of the last padding instruction.
+        let at = (4u64 << 19) + (1u64 << 19) - 1
+        assert words[at] == 1
+        words[at] = 2
+        let other = Bytecode.new(words)?
+        assert other.fiat_shamir_iv() != iv
+        assert (try verify_aggregate(other, claims, bytes)) is .Err(_)
+        let .Some(proof) = AggregateProof.from_bytes(bytes, GUEST_VARIABLES) else { fail VerifierError.ProofExhausted }
+        let input = statement_digest(iv, claims, proof.deferred)
+        verify_execution(guest, input, proof.execution)?
+        assert (try verify_execution(other, input, proof.execution)) is .Err(_)
+    }
+}
+
+test "another deferred claim is rejected" {
+    // It is part of the statement, so a true claim at another point does not fit the proof either.
+    provide { std.sys.Host, Trace.Off } {
+        let (guest, proof) = (guest()?, fixture("leanvm.proof")?)
+        let point: Vec<E> = Vec.filled(GUEST_VARIABLES, E.ZERO)
+        point[0] = E.GEN
+        let claim = BytecodeClaim { value: guest.evaluate(point)?, point: move point }
+        guest.check(claim)?
+        let bytes: Vec<u8> = []
+        for x in claim.point { bytes.push_bytes(x.to_bytes()) }
+        bytes.push_bytes(claim.value.to_bytes())
+        bytes.push_bytes(proof[bytes.len()..])
+        assert (try verify_aggregate(guest, claims_of("leanvm.claims")?, bytes)) is .Err(_)
+    }
+}
+
+test "claims decode canonically" {
+    provide { std.sys.Host } {
+        let bytes = fixture("leanvm.claims")?
+        let n = bytes.len()
+        assert n == 16 + 5 * 80 + 33 && AggregateClaims.from_bytes(bytes).is_some()
+        assert AggregateClaims.from_bytes(bytes[..n - 1]).is_none()
+        let long = bytes.clone()
+        long.push(0)
+        assert AggregateClaims.from_bytes(long).is_none()
+        let flag = bytes.clone()
+        flag[n - 33] = 2
+        assert AggregateClaims.from_bytes(flag).is_none()
+        for i in 0..8u64 { bytes[i] = 0xff }
+        assert AggregateClaims.from_bytes(bytes).is_none()
+    }
+}

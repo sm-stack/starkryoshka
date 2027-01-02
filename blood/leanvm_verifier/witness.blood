@@ -1,0 +1,510 @@
+/// The host witness of a circuit for this verifier. Under [[Trace.Record]] the field elements carry an
+/// expression id besides their limbs. Equal input slots remain distinct even for zero, one or repeated
+/// authentication paths. Only literals and identical operations on identical ids are shared.
+///
+/// To record a verification, run it in `provide { Trace.Record(graph) } { .. }` over a
+/// `std.sync.Mutex<Graph>` and give both to [[Graph.finish]].
+namespace leanvm_verifier
+
+/// What an admitted aggregate announces: memory log-size, table rows and the log-inverse rate.
+pub const ANNOUNCED: [u64; 8] = [18, 69915, 54276, 20476, 47896, 1444, 3662, 4]
+
+@derive(Copy)
+priv enum Expr {
+    Source(Input)
+    Constant
+    Sum(u64, u64)
+    Product(u64, u64)
+}
+
+@derive(Copy)
+priv struct ExprNode { expr: Expr, word: [u64; 3], width: u64 }
+
+/// An opened row with its path. `zeros` of its words come from no proof.
+pub struct Path { pub position: u64, pub zeros: u64, pub words: Vec<u64>, pub siblings: Vec<transcript.poseidon2.Digest> }
+
+/// Source coordinates of a duplex block. Untagged observations are the two halves of each outer digest.
+pub enum Message {
+    Start
+    Duplex(Vec<Option<u64>>)
+    Nonce(u64)
+}
+
+/// A tagged start before message `at`, without a permutation.
+@derive(Copy, Eq, Show)
+pub struct Tag { pub at: u64, pub domain: u64, pub header: u64 }
+
+/// A query of `bits` bits at `offset` of the challenge in cell `sample`.
+@derive(Copy, Eq, Show)
+pub struct QuerySlot { pub sample: u64, pub offset: u64, pub bits: u64 }
+
+/// A lane of output that permutation `permutation` gave.
+@derive(Copy, Eq, Show)
+pub struct Draw { pub permutation: u64, pub lane: u64 }
+
+/// What a verification did, as one graph of expressions.
+pub struct Graph {
+    priv distribute: bool
+    priv nodes: Vec<ExprNode>
+    priv constants: Map<(u64, u64, u64), u64>
+    priv intern: Map<(bool, u64, u64), u64>
+    priv checks: Vec<(u64, u64)>
+    priv native_checks: u64
+    priv sponge: Vec<[field.Fp; 16]>
+    priv digests: Vec<transcript.poseidon2.Digest>
+    priv messages: Vec<Message>
+    priv tags: Vec<Tag>
+    priv draws: Vec<Draw>
+    priv skipped: bool
+    priv queries: Vec<QuerySlot>
+    priv keccak: Vec<[u64; 25]>
+    priv paths: Vec<Path>
+}
+
+/// An empty graph. With `compact`, products distribute over short sums within the bounds of [[lift]]. The
+/// existing fixed programs keep their original lowering, without it.
+pub fn Graph.new(compact: bool) -> Graph {
+    Graph {
+        distribute: compact, nodes: [], constants: Map.new(), intern: Map.new(), checks: [], native_checks: 0,
+        sponge: [], digests: [], messages: [], tags: [], draws: [], skipped: false, queries: [], keccak: [], paths: [],
+    }
+}
+
+priv fn Graph.push(mut g: Graph, expr: Expr, word: [u64; 3], width: u64) -> u64 {
+    g.nodes.push(ExprNode { expr, word, width })
+    g.nodes.len() - 1
+}
+
+priv fn Graph.id(mut g: Graph, t: Term) -> u64 {
+    if !t.origin.is_literal() { return t.origin.id - 1 }
+    if g.constants.lookup(key_of(t.word)) is .Some(id) { return id }
+    let id = g.push(.Constant, t.word, if t.word[1] == 0 && t.word[2] == 0 { 1 } else { 3 })
+    g.constants.insert(key_of(t.word), id)
+    id
+}
+
+/// The origin of `a * b` or `a + b`.
+priv fn Graph.binary(mut g: Graph, a: Term, b: Term, out: [u64; 3], product: bool) -> Origin {
+    let (left, right) = (a.origin, b.origin)
+    if left.is_literal() && right.is_literal() { return Origin.LITERAL }
+    let identity: [u64; 3] = [if product { 1 } else { 0 }, 0, 0]
+    if left.is_literal() && a.word == identity { return right }
+    if right.is_literal() && b.word == identity { return left }
+    if product {
+        let zero: [u64; 3] = [0; 3]
+        if left.is_literal() && a.word == zero || right.is_literal() && b.word == zero { return Origin.LITERAL }
+    } else if left == right {
+        return Origin.LITERAL
+    }
+    let (i, j) = (g.id(a), g.id(b))
+    let (first, second) = (std.num.min(i, j), std.num.max(i, j))
+    if g.intern.lookup((product, first, second)) is .Some(id) { return Origin { id: id + 1 } }
+    let expr = if product { Expr.Product(first, second) } else { Expr.Sum(first, second) }
+    let id = g.push(expr, out, std.num.max(g.nodes[first].width, g.nodes[second].width))
+    g.intern.insert((product, first, second), id)
+    Origin { id: id + 1 }
+}
+
+priv fn Graph.kind(g: Graph, o: Origin) -> Option<Input> {
+    if o.is_literal() { return .None }
+    match g.nodes[o.id - 1].expr {
+        .Source(kind) => .Some(kind)
+        _ => .None
+    }
+}
+
+priv fn Graph.event(mut g: Graph, move event: Event) {
+    match move event {
+        .Duplex { state, absorbed, start } => {
+            g.sponge.push(state)
+            if start {
+                g.messages.push(.Start)
+                return
+            }
+            let slots: Vec<Option<u64>> = []
+            for x in absorbed { slots.push(if x.origin.is_literal() { Option.None } else { Option.Some(x.origin.id - 1) }) }
+            g.messages.push(.Duplex(move slots))
+        }
+        .Nonce { state, nonce } => {
+            g.sponge.push(state)
+            let id = g.id(nonce.term())
+            g.messages.push(.Nonce(id))
+        }
+        .Draw { lane, skipped } => {
+            g.skipped = g.skipped || skipped
+            g.draws.push(Draw { permutation: g.sponge.len() - 1, lane })
+        }
+        .Tagged { domain, header } => g.tags.push(Tag { at: g.messages.len(), domain, header })
+        .Observed | .Squeezed => {}
+    }
+}
+
+priv fn Graph.path(
+    mut g: Graph, zeros: u64, position: u64, levels: [Map<u64, transcript.poseidon2.Digest>], row: [K],
+) {
+    let siblings = Vec.with_capacity<transcript.poseidon2.Digest>(levels.len())
+    for i in 0..levels.len() {
+        // Every level holds the siblings of its paths, and the index traps otherwise.
+        siblings.push(levels[i].values_view()[levels[i].index_of((position >> i) ^ 1) ?? std.u64.MAX])
+    }
+    let words = Vec.with_capacity<u64>(row.len())
+    for x in row { words.push(x.limb()) }
+    g.paths.push(Path { position, zeros, words: move words, siblings: move siblings })
+}
+
+/// Records into `g`.
+pub layer Trace.Record(g: view std.sync.Mutex<Graph>): Trace {
+    fn active() -> bool { true }
+    fn count(op: Op, n: u64) {}
+    fn arithmetic(op: Op, a: Term, b: Term, out: [u64; 3]) -> Origin {
+        match op {
+            // Only literals are inverted.
+            .KInv | .EInv => Origin.LITERAL
+            .KAdd | .EAdd => g.with { mut g => g.binary(a, b, out, false) }
+            _ => g.with { mut g => g.binary(a, b, out, true) }
+        }
+    }
+    fn source(value: Term, kind: Input) -> Origin {
+        g.with { mut g => Origin { id: g.push(.Source(kind), value.word, value.width) + 1 } }
+    }
+    fn kind(o: Origin) -> Option<Input> { g.with { mut g => g.kind(o) } }
+    fn equal(a: Term, b: Term) {
+        g.with { mut g =>
+            let pair = (g.id(a), g.id(b))
+            g.checks.push(pair)
+        }
+    }
+    // Counted independently of the recorded comparisons, and compared with their number in the end. This
+    // includes the nonzero predicate, which is lowered to `x * inverse = 1`.
+    fn predicate(error: VerifierError) {
+        let native = match error {
+            .GkrLayer(_) | .BusCountZero | .TableSumcheckTerminal | .KeccakProduct | .KeccakLayer | .KeccakOpening
+                | .WhirFinalQuery | .WhirTerminal => true
+            _ => false
+        }
+        if native { g.with { mut g => g.native_checks += 1 } }
+    }
+    fn sponge(event: Event) { g.with { mut g => g.event(event.clone()) } }
+    fn query(sample: Term, offset: u64, bits: u64) {
+        g.with { mut g =>
+            assert g.kind(sample.origin) == .Some(Input.Challenge)
+            g.queries.push(QuerySlot { sample: sample.origin.id - 1, offset, bits })
+        }
+    }
+    fn digest(root: transcript.poseidon2.Digest) { g.with { mut g => g.digests.push(root) } }
+    fn keccak(state: [u64; 25]) { g.with { mut g => g.keccak.push(state) } }
+    fn paths(zeros: u64, positions: [u64], levels: [Map<u64, transcript.poseidon2.Digest>], rows: [Vec<K>]) {
+        g.with { mut g =>
+            for i in 0..positions.len() { g.path(zeros, positions[i], levels, rows[i]) }
+        }
+    }
+    fn end(phase: Phase) {}
+    fn dense() -> bool { false }
+    fn kernel(which: Kernel, value: E) {}
+}
+
+/// A summand of node `output`: cell `left`, times cell `right` if there is one.
+@derive(Copy, Eq, Show)
+pub struct Wire { pub left: u64, pub right: Option<u64>, pub output: u64 }
+
+/// A committed value. It is an input, a constant, or a node with its carries.
+pub struct Cell {
+    pub word: [u64; 3]
+    pub width: u64
+    pub input: Option<Input>
+    pub carries: Option<Vec<i16>>
+    pub uses: u64
+}
+
+/// Everything that the circuit's tables need.
+pub struct Witness {
+    pub quotients: Vec<[i32; 443]>
+    pub cells: Vec<Cell>
+    pub wires: Vec<Wire>
+    pub checks: Vec<(u64, u64)>
+    pub sponge: Vec<[field.Fp; 16]>
+    pub digests: Vec<transcript.poseidon2.Digest>
+    pub messages: Vec<Message>
+    pub tags: Vec<Tag>
+    pub draws: Vec<Draw>
+    pub queries: Vec<QuerySlot>
+    pub keccak: Vec<[u64; 25]>
+    pub paths: Vec<Path>
+}
+
+/// The lowering of a graph to cells and wires. `slots` holds the cell of each materialized expression.
+priv struct Compiler { quotients: Vec<[i32; 443]>, cells: Vec<Cell>, wires: Vec<Wire>, slots: Vec<Option<u64>> }
+
+priv fn Compiler.push(mut c: Compiler, word: [u64; 3], width: u64, input: Option<Input>, move carries: Option<Vec<i16>>) -> u64 {
+    c.cells.push(Cell { word, width, input, carries: move carries, uses: 0 })
+    c.cells.len() - 1
+}
+
+/// A node that sums `terms`.
+priv fn Compiler.emit(mut c: Compiler, terms: [(u64, Option<u64>)]) -> u64 {
+    let linear: Vec<[u64; 3]> = []
+    let products: Vec<([u64; 3], [u64; 3])> = []
+    let (width, output) = (1u64, c.cells.len())
+    for (left, right) in terms {
+        c.wires.push(Wire { left, right, output })
+        c.cells[left].uses += 1
+        width = std.num.max(width, c.cells[left].width)
+        match right {
+            .Some(r) => {
+                c.cells[r].uses += 1
+                width = std.num.max(width, c.cells[r].width)
+                products.push((c.cells[left].word, c.cells[r].word))
+            }
+            .None => linear.push(c.cells[left].word)
+        }
+    }
+    let lifted = lift(products, linear)
+    c.quotients.push(lifted.quotient)
+    c.push(lifted.output, width, .None, .Some(lifted.carries[..width * 64].to_vec()))
+}
+
+/// Collect the cells of a factor that is a sum of cells, to use them in spare product slots. Never expands a
+/// nested product. False if there is no such sum within the bound.
+priv fn Compiler.linear(c: Compiler, g: Graph, id: u64, mut out: Vec<u64>) -> bool {
+    if out.len() >= PRODUCTS { return false }
+    if c.slots[id] is .Some(slot) {
+        out.push(slot)
+        return true
+    }
+    match g.nodes[id].expr {
+        .Sum(a, b) => c.linear(g, a, mut out) && c.linear(g, b, mut out)
+        _ => false
+    }
+}
+
+/// Add `(i + ..) * other` term by term, if one factor is a short sum and the slots suffice.
+priv fn Compiler.distributed(
+    mut c: Compiler, g: Graph, i: u64, j: u64, products: u64, mut terms: Vec<(u64, Option<u64>)>,
+) -> u64 {
+    if !g.distribute || products + 2 > PRODUCTS { return 0 }
+    for swap in [false, true] {
+        let (factor, other) = if swap { (j, i) } else { (i, j) }
+        if c.slots[factor].is_some() { continue }
+        let linear: Vec<u64> = []
+        if c.linear(g, factor, mut linear) && products + linear.len() <= PRODUCTS {
+            let b = c.compile(g, other)
+            for a in linear { terms.push((a, .Some(b))) }
+            return linear.len()
+        }
+    }
+    0
+}
+
+/// The cell of expression `id`. Flattens additive subexpressions up to a product or a materialized node, and
+/// spills at the limits of the signed carry.
+priv fn Compiler.compile(mut c: Compiler, g: Graph, id: u64) -> u64 {
+    if c.slots[id] is .Some(slot) { return slot }
+    let pending: Vec<u64> = [id]
+    let terms: Vec<(u64, Option<u64>)> = []
+    let (products, adds) = (0u64, 0u64)
+    while pending.len() > 0 {
+        let k = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        let term: (u64, Option<u64>) = (0, .None)
+        match c.slots[k] {
+            .Some(slot) => term = (slot, .None)
+            .None => match g.nodes[k].expr {
+                .Sum(i, j) => {
+                    pending.push(j)
+                    pending.push(i)
+                    continue
+                }
+                .Product(i, j) => {
+                    let added = c.distributed(g, i, j, products, mut terms)
+                    products += added
+                    if added > 0 { continue }
+                    let left = c.compile(g, i)
+                    term = (left, .Some(c.compile(g, j)))
+                }
+                // Every input has a cell already, and this index traps.
+                .Source(_) | .Constant => term = (std.u64.MAX, .None)
+            }
+        }
+        let product = term.1.is_some()
+        if product && products == PRODUCTS || !product && adds == ADDENDS {
+            let slot = c.emit(terms)
+            terms.clear()
+            terms.push((slot, .None))
+            products = 0
+            adds = 1
+        }
+        if product { products += 1 } else { adds += 1 }
+        terms.push(term)
+    }
+    let slot = c.emit(terms)
+    assert c.cells[slot].word == g.nodes[id].word
+    c.slots[id] = .Some(slot)
+    slot
+}
+
+/// The node's word when every source has all its bits set.
+priv fn Graph.dense_word(g: Graph, i: u64) -> [u64; 3] {
+    match g.nodes[i].expr {
+        .Source(_) => if g.nodes[i].width == 1 { [std.u64.MAX, 0, 0] } else { [std.u64.MAX; 3] }
+        .Constant => g.nodes[i].word
+        .Sum(a, b) => xor3(g.nodes[a].word, g.nodes[b].word)
+        .Product(a, b) => cubic(g.nodes[a].word, g.nodes[b].word)
+    }
+}
+
+/// Every query as a distinct leaf, and every sibling slot filled, those that the compressed proof shared
+/// with another path included.
+priv fn Graph.fill_paths(mut g: Graph) {
+    for i in 0..g.paths.len() {
+        let height = g.paths[i].siblings.len()
+        g.paths[i].position = i.reverse_bits() >> (64 - height)
+        for k in 0..g.paths[i].words.len() { g.paths[i].words[k] = std.u64.MAX }
+        for k in 0..height { g.paths[i].siblings[k] = transcript.poseidon2.Digest { lanes: [field.Fp.MINUS_ONE; 4] } }
+    }
+}
+
+/// Lower the graph. Traps if the recorded comparisons are not as many as the predicates reached.
+pub fn Graph.compile(move g: Graph, synthetic: bool) -> Witness {
+    assert g.native_checks == g.checks.len()
+    if synthetic { g.fill_paths() }
+    let c = Compiler { quotients: [], cells: [], wires: [], slots: Vec.filled(g.nodes.len(), Option.None) }
+    for i in 0..g.nodes.len() {
+        if synthetic { g.nodes[i].word = g.dense_word(i) }
+        let node = g.nodes[i]
+        let input: Option<Input> = match node.expr {
+            .Constant => .None
+            .Source(kind) => .Some(kind)
+            .Sum(_, _) | .Product(_, _) => continue
+        }
+        c.slots[i] = .Some(c.push(node.word, node.width, input, .None))
+    }
+    let checks = Vec.with_capacity<(u64, u64)>(g.checks.len())
+    for (a, b) in g.checks {
+        let left = c.compile(g, a)
+        checks.push((left, c.compile(g, b)))
+    }
+    let messages = Vec.with_capacity<Message>(g.messages.len())
+    for m in g.messages {
+        messages.push(match m {
+            .Start => Message.Start
+            .Nonce(id) => Message.Nonce(c.source(id))
+            .Duplex(inputs) => {
+                let slots = Vec.with_capacity<Option<u64>>(inputs.len())
+                for x in inputs { slots.push(if x is .Some(id) { Option.Some(c.source(id)) } else { Option.None }) }
+                Message.Duplex(move slots)
+            }
+        })
+    }
+    let queries = Vec.with_capacity<QuerySlot>(g.queries.len())
+    for q in g.queries { queries.push(QuerySlot { sample: c.source(q.sample), offset: q.offset, bits: q.bits }) }
+    Witness {
+        quotients: move c.quotients, cells: move c.cells, wires: move c.wires, checks: move checks, sponge: move g.sponge,
+        digests: move g.digests, messages: move messages, tags: move g.tags, draws: move g.draws, queries: move queries,
+        keccak: move g.keccak, paths: move g.paths,
+    }
+}
+
+/// The cell of a sponge input, which is a source.
+priv fn Compiler.source(c: Compiler, id: u64) -> u64 {
+    let slot = c.slots[id] ?? std.u64.MAX
+    assert slot < c.cells.len()
+    slot
+}
+
+/// The witness of a recorded verification with this `result`. Fails if it failed, and on a skipped transcript
+/// lane: the fixed schedule has no retry slots. The circuit requires each used lane to be below `p - 1`, which
+/// binds this restriction even for a custom prover.
+pub fn Graph.finish(
+    move g: std.sync.Mutex<Graph>, result: Result<(), VerifierError>, synthetic: bool,
+) -> Witness fails { VerifierError } {
+    let graph = std.sync.Mutex.into_inner(move g)
+    result?
+    if graph.skipped { fail .WhirShape }
+    Graph.compile(move graph, synthetic)
+}
+
+/// The reduction of an admitted aggregate, whose deferred claim is a source. The circuit must also bind
+/// these fixed shapes, in its table and key.
+priv fn admitted_reduction(
+    proof: [u8], claims: AggregateClaims, iv: [u8; 32],
+) -> Remaining needs { Trace } fails { VerifierError } {
+    require(
+        claims.lean_xmss.len() == 4 && claims.lean_sphincs.len() == 1 && claims.da_commitment.is_some(), .AnnouncedTableSizes,
+    )?
+    let .Some(p) = AggregateProof.from_bytes(proof, GUEST_LOG) else { fail .ProofExhausted }
+    for i in 0..ANNOUNCED.len() {
+        let same = p.execution.len() >= 24 * (i + 1) && p.execution[24 * i..24 * (i + 1)] == E.new(ANNOUNCED[i], 0, 0).to_bytes()
+        require(same, .AnnouncedTableSizes)?
+    }
+    for i in 0..p.deferred.point.len() { p.deferred.point[i] = p.deferred.point[i].sourced(.Deferred) }
+    p.deferred.value = p.deferred.value.sourced(.Deferred)
+    p.reduce(iv, claims)?
+}
+
+/// Record an aggregate verification with its guest opening. Synthetic mode runs the same graph with dense
+/// bits and independent paths, and its output is for sizing only. Fails on inadmissible shapes, failed
+/// reductions and false openings.
+pub fn generate(
+    proof: [u8], claims: AggregateClaims, iv: [u8; 32], root: transcript.poseidon2.Digest, opening: [u8], synthetic: bool,
+) -> Witness fails { VerifierError } {
+    let g = std.sync.Mutex.new(Graph.new(false))
+    let result = provide { Trace.Record(g) } {
+        try { verify_opening(iv, root, admitted_reduction(proof, claims, iv)?, opening)? }
+    }
+    Graph.finish(move g, result, synthetic)?
+}
+
+/// A witness and the guest opening that it covers.
+pub struct Generated { pub witness: Witness, pub opening: Vec<u8> }
+
+/// Record the execution reduction once, then the verification of a fresh opening of the same tagged claims.
+/// Only literal copies go to the opening prover, whose intermediate values must never enter the circuit. Fails
+/// on failed reductions, openings and inadmissible shapes.
+pub fn generate_opening(
+    proof: [u8], claims: AggregateClaims, guest: Guest,
+) -> Generated needs { std.tasks.Tasks, Accelerator, NonceFinder } fails { VerifierError } {
+    let g = std.sync.Mutex.new(Graph.new(false))
+    let opening: Vec<u8> = []
+    let (iv, root) = (guest.iv(), guest.root())
+    let result = try {
+        let remaining = provide { Trace.Record(g) } { admitted_reduction(proof, claims, iv)? }
+        let plain = Remaining { raised: untagged(remaining.raised), deferred: untagged(remaining.deferred) }
+        opening = provide { Trace.Off } { guest.prove(plain)? }
+        provide { Trace.Record(g) } { verify_opening(iv, root, remaining, opening)? }
+    }
+    Generated { witness: Graph.finish(move g, result, false)?, opening: move opening }
+}
+
+priv fn untagged(claim: BytecodeClaim) -> BytecodeClaim {
+    let point = Vec.with_capacity<E>(claim.point.len())
+    for x in claim.point { point.push(E.from_limbs(x.word)) }
+    BytecodeClaim { point: move point, value: E.from_limbs(claim.value.word) }
+}
+
+/// A reduced value as a source of its own, constrained to be equal.
+pub fn E.claimed(x: E) -> E needs { Trace } {
+    let copy = E.from_limbs(x.word).sourced(.Claim)
+    let _ = E.checked_equal(x, copy)
+    copy
+}
+
+/// [[E.nonzero]] outside [[require]]: it counts as a predicate itself.
+pub fn E.checked_nonzero(x: E) -> bool needs { Trace } {
+    if !x.origin.is_literal() { Trace.predicate(.BusCountZero) }
+    x.nonzero()
+}
+
+/// A checked division witness. None for zero.
+pub fn E.checked_inverse(x: E) -> Option<E> needs { Trace } {
+    let plain = E.from_limbs(x.word)
+    if plain == E.ZERO { return .None }
+    let inverse = E.from_limbs(cubic_inv(x.word)).sourced(.Inverse)
+    let _ = E.checked_equal(x.mul(inverse), E.ONE)
+    .Some(inverse)
+}
+
+/// Constrain the terminal equality of a public reduction, and check it.
+pub fn E.checked_equal(left: E, right: E) -> bool needs { Trace } {
+    if Trace.active() { Trace.predicate(.WhirTerminal) }
+    left.matches(right)
+}

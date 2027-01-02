@@ -1,0 +1,251 @@
+/// Bus balance and decomposition, then the table sumcheck.
+namespace leanvm_verifier
+
+/// The trees the bus GKR batches, in its order: push, pull, then the count tree, weighing the count alone
+/// at `beta = 0`.
+pub const N_BUS_TREES: u64 = 3
+
+/// What the bus GKR leaves: the count root, the point zeta and the trees' leaf values there.
+priv struct Products { count: E, point: Vec<E>, values: Vec<E> }
+
+/// The batched GKR over the [[N_BUS_TREES]] trees. It reads the push and pull trees' one root, then the
+/// count root. Then each layer from the root down: the combiner, the sumcheck rounds (each its coefficients
+/// and its challenge), every tree's children, and `y`.
+priv fn verify_gkr_grand_products(
+    depth: u64, mut t: Transcript<Sponge>,
+) -> Products needs { Trace } fails { VerifierError } {
+    let shared = t.next_scalar()?
+    let count = t.next_scalar()?
+    let out = Products { count, point: Vec.new(), values: [shared, shared, count] }
+    let layer = depth
+    while layer > 0 {
+        // Two levels a step. An odd depth starts with one.
+        let step = if layer % 2 == 1 { 1u64 } else { 2 }
+        // The combiner batches the trees' claims.
+        let combiner = t.sample()
+        let claim = poly_eval(out.values, combiner)
+        // The product is degree 2^step, so one more coefficient than that per round.
+        let equalities: Vec<Option<E>> = Vec.with_capacity(out.point.len())
+        for x in out.point { equalities.push(.Some(x)) }
+        let reduced = sumcheck(mut t, claim, (1u64 << step) + 1, equalities)?
+        let children: Vec<Vec<E>> = Vec.new()
+        for _ in 0..N_BUS_TREES { children.push(t.next_scalars(1u64 << step)?) }
+        let products: Vec<E> = Vec.new()
+        for c in children { products.push(E.product(c)) }
+        require(reduced.claim.matches(poly_eval(products, combiner)), .GkrLayer(layer))?
+        // `y`: the last layer's are zeta's first coordinates, which the table sumcheck also reads.
+        let y = t.samples(step)
+        for i in 0..N_BUS_TREES { out.values[i] = multilinear_eval(children[i], y)? }
+        out.point = joined(y, reduced.point)
+        layer -= step
+    }
+    out
+}
+
+/// Where a side's blocks sit in the stacked leaf cube. Split by kind because framework coordinates are
+/// public, so the verifier evaluates their fingerprints outright, while a table's stay symbolic until its
+/// sumcheck.
+priv struct BusLayout {
+    /// `log2` of the padded cube, so how many layers the side's GKR walks.
+    depth: u64
+    /// The blocks no table owns, stacked first: boundary state, memory, bytecode (none on the count side).
+    framework: Vec<Placement>
+    /// One per block a table owns, in the side's own block order.
+    tables: Vec<Placement>
+}
+
+/// State, memory, bytecode.
+priv fn framework_log_rows(log_memory: u64, log_bytecode: u64) -> [u64; 3] { [0, log_memory, log_bytecode] }
+
+priv fn bus_block_sizes(framework: [u64], blocks: [BusBlock]) -> Vec<u64> {
+    let out = framework.to_vec()
+    for b in blocks { out.push(b.log_rows) }
+    out
+}
+
+priv fn bus_layout(framework: [u64], blocks: [BusBlock]) -> BusLayout fails { VerifierError } {
+    let sizes = bus_block_sizes(framework, blocks)
+    let stacked = stack_offsets(sizes)?
+    let out = BusLayout { depth: stacked.log, framework: Vec.new(), tables: Vec.new() }
+    for i in 0..sizes.len() {
+        let place = Placement { variables: sizes[i], index: stacked.offsets[i] }
+        if i < framework.len() { out.framework.push(place) } else { out.tables.push(place) }
+    }
+    out
+}
+
+/// A claimed evaluation of a committed column.
+pub struct ColumnClaim { pub column: u64, pub point: Vec<E>, pub value: E }
+
+/// Its claim on the stack, none for a column nothing commits, whose claim never reaches the stack.
+priv fn on_stack(claim: ColumnClaim, layout: Layout) -> Option<StackClaim> fails { VerifierError } {
+    if claim.column >= layout.placements.len() { fail .LengthMismatch }
+    let .Some(place) = layout.placements[claim.column] else { return .None }
+    .Some(StackClaim { weight: .Point(place.stack_point(claim.point, layout.stack_log)?), value: claim.value })
+}
+
+/// Each block's eq weight at `point` of the coordinates above it.
+priv fn selectors(places: [Placement], point: [E]) -> Vec<E> needs { Trace } fails { VerifierError } {
+    let out: Vec<E> = Vec.new()
+    for p in places { out.push(p.eq_above(point)?) }
+    out
+}
+
+pub struct BusResult {
+    pub claims: Vec<ColumnClaim>
+    /// The stacked bytecode's point: zeta's low coordinates, then the slot point.
+    pub bytecode_point: Vec<E>
+    /// The value the proof claims there, checked last.
+    pub bytecode_value: E
+    /// The GKR point zeta, which the table sumcheck reuses.
+    pub point: Vec<E>
+    /// By table, then tree.
+    pub forms: Vec<Vec<Form>>
+    /// What the tables owe each tree, derived.
+    pub totals: Vec<E>
+}
+
+/// What a bus tree adds: its tuple weights, its beta and its framework fingerprints.
+priv struct Side { weights: Vec<E>, beta: E, framework: Vec<E> }
+
+/// The committed columns of the framework blocks at zeta, and the public ones.
+priv struct Framework { memory: Vec<E>, memory_index: E, bytecode_index: E, bytecode_value: E }
+
+/// The three framework tuples, each its coordinates weighted by the slots' weights. Slots past the ones
+/// named are zero. A side differs only here: push seeds each array at count one, pull finalizes it with the
+/// committed final count and ends at the last pc. Both boundaries sit in frame 0.
+priv fn Framework.tuples(
+    f: Framework, weights: [E], pc: E, memory_count: E, bytecode_count: E,
+) -> Vec<E> needs { Trace } fails { VerifierError } {
+    [
+        dot(weights[..3], [SEP_STATE, pc, gpow(0)])?,
+        dot(weights[..6], [SEP_MEM, f.memory_index, memory_count, f.memory[0], f.memory[1], f.memory[2]])?,
+        dot(weights[..3], [SEP_BYTECODE, f.bytecode_index, bytecode_count])?.add(f.bytecode_value),
+    ]
+}
+
+/// The bus, in the proof's order: the fingerprint `(weights, beta)`, the weight of tuple slot `x` being
+/// `eq(slot_point, x)`. Then the batched GKR, the framework blocks' committed columns at zeta and the
+/// bytecode's share.
+pub fn verify_bus_balance(
+    layout: Layout, mut t: Transcript<Sponge>,
+) -> BusResult needs { Trace } fails { VerifierError } {
+    let framework_rows = framework_log_rows(layout.log_memory, layout.log_bytecode)
+    let push_layout = bus_layout(framework_rows, layout.push)?
+    let pull_layout = bus_layout(framework_rows, layout.pull)?
+    let count_layout = bus_layout([], layout.count)?
+    // Each push block is the size of a committed column, so the tree is no deeper than the stack.
+    require(push_layout.depth <= layout.stack_log, .AnnouncedTableSizes)?
+
+    let slot_point = t.samples(BUS_BITS)
+    let weights = eq_kernel(slot_point)
+    let beta = t.sample()
+    let gkr = verify_gkr_grand_products(push_layout.depth, mut t)?
+    require(gkr.count.nonzero(), .BusCountZero)?
+    let point = move gkr.point
+    if layout.log_memory > point.len() || layout.log_bytecode > point.len() { fail .AnnouncedTableSizes }
+    let (memory_low, bytecode_low) = (point[..layout.log_memory], point[..layout.log_bytecode])
+
+    // The framework blocks' committed columns, in the order the trees first name them: the memory image on
+    // push, then each array's final count on pull.
+    let memory = t.next_scalars(3)?
+    let memory_final = t.next_scalar()?
+    let bytecode_final = t.next_scalar()?
+    let claims: Vec<ColumnClaim> = Vec.new()
+    for c in [MEMORY_0, MEMORY_1, MEMORY_2] {
+        claims.push(ColumnClaim { column: c, point: memory_low.to_vec(), value: memory[c] })
+    }
+    claims.push(ColumnClaim { column: MEMORY_FINAL_COUNTERS, point: memory_low.to_vec(), value: memory_final })
+    claims.push(ColumnClaim { column: BYTECODE_FINAL_COUNTERS, point: bytecode_low.to_vec(), value: bytecode_final })
+    let memory_index = index_mle(memory_low)
+    let bytecode_index = index_mle(bytecode_low)
+
+    // The program's share of a bytecode leaf, `sum_x weights[x] P(bytecode_low, x)` over the stacked
+    // bytecode's slots, is `P(bytecode_low, slot_point)`, the weights being `eq(slot_point, x)`: the claim an
+    // aggregate defers, checked last.
+    let bytecode_value = t.next_scalar()?
+    let bytecode_point = joined(bytecode_low, slot_point)
+    let framework = Framework { memory: move memory, memory_index, bytecode_index, bytecode_value }
+
+    // The execution ends at the bytecode's last instruction.
+    let final_pc = gpow(pow2(layout.log_bytecode)? - 1)
+    let pushed = framework.tuples(weights, gpow(0), E.ONE, E.ONE)?
+    let pulled = framework.tuples(weights, final_pc, memory_final, bytecode_final)?
+    let sides: Vec<Side> = [
+        Side { weights: weights.clone(), beta, framework: move pushed },
+        Side { weights: move weights, beta, framework: move pulled },
+        // The count channel owns no framework block and weighs its count alone, at beta = 0.
+        Side { weights: [E.ONE], beta: E.ZERO, framework: [] },
+    ]
+    // What remains to be proven by the table sumcheck.
+    let totals: Vec<E> = Vec.new()
+    let forms: Vec<Vec<Form>> = Vec.new()
+    for _ in layout.tables { forms.push([Form.default(), Form.default(), Form.default()]) }
+    for s in 0..N_BUS_TREES {
+        let places = if s == 0 { view_of(push_layout) } else if s == 1 { view_of(pull_layout) } else { view_of(count_layout) }
+        let blocks = if s == 0 { layout.push[..] } else if s == 1 { layout.pull[..] } else { layout.count[..] }
+        let on_framework = selectors(places.framework, point)?
+        let on_tables = selectors(places.tables, point)?
+        let shifted: Vec<E> = Vec.new()
+        for f in sides[s].framework { shifted.push(sides[s].beta.add(f)) }
+        let known = dot(on_framework, shifted)?
+        // A table's blocks stay symbolic: they accumulate into the form its sumcheck settles over its own
+        // columns. That form is summed over the padding rows too, whose leaves hold 1 instead: the difference
+        // is public.
+        let padding_rows = E.ZERO
+        for i in 0..blocks.len() {
+            let (owner, selector) = (blocks[i].owner, on_tables[i])
+            let block = constant(sides[s].beta)
+            // The fingerprint, one tuple slot at a time.
+            for slot in 0..blocks[i].coordinates.len() {
+                block.add_scaled(blocks[i].coordinates[slot], sides[s].weights[slot])
+            }
+            forms[owner][s].add_scaled(block, selector)
+            if blocks[i].log_rows > point.len() { fail .AnnouncedTableSizes }
+            let weight = padding_weight(point[..blocks[i].log_rows], blocks[i].rows)
+            let owed = selector.mul(weight).mul(block.evaluate(layout.tables[owner].padding).add(E.ONE))
+            padding_rows = padding_rows.add(owed)
+        }
+        // The leaves outside every block hold 1.
+        let ones = E.sum(joined(on_framework, on_tables)).add(E.ONE)
+        // What the forms owe: the GKR value, less framework and padding.
+        totals.push(gkr.values[s].add(known).add(ones).add(padding_rows))
+    }
+    BusResult { claims: move claims, bytecode_point: move bytecode_point, bytecode_value, point: move point, forms: move forms, totals: move totals }
+}
+
+priv fn view_of(x: BusLayout) -> view BusLayout { x }
+
+/// A table's point, and its columns' evaluations there.
+pub struct TableEvaluations { pub point: Vec<E>, pub values: Vec<E> }
+
+/// One batched, back-loaded sumcheck over every table at the bus point `zeta`.
+priv fn table_sumcheck(
+    layout: Layout, bus: BusResult, form_powers: [E], target: E, mut t: Transcript<Sponge>,
+) -> Vec<TableEvaluations> needs { Trace } fails { VerifierError } {
+    let (tables, heights) = (layout.tables.len(), layout.table_log_heights[..])
+    let rounds = 0u64
+    for h in heights { rounds = std.num.max(rounds, h) }
+    let reduced = sumcheck(mut t, target, 4, no_factors(rounds))?
+    let point = Vec.with_capacity<E>(rounds)
+    for i in 1..=rounds { point.push(reduced.point[rounds - i]) }
+    if rounds > bus.point.len() { fail .AnnouncedTableSizes }
+    let weights: Vec<E> = Vec.filled(tables, E.ONE)
+    for v in 0..rounds {
+        let equality = E.ONE.add(bus.point[v]).add(point[v])
+        for i in 0..tables { weights[i] = weights[i].mul(if heights[i] > v { equality } else { point[v] }) }
+    }
+    let out: Vec<TableEvaluations> = Vec.new()
+    for i in 0..tables {
+        let values = t.next_scalars(layout.tables[i].width())?
+        out.push(TableEvaluations { point: point[..heights[i]].to_vec(), values: move values })
+    }
+    let terminal = E.ZERO
+    for i in 0..tables {
+        let values: Vec<E> = Vec.new()
+        for form in bus.forms[i] { values.push(form.evaluate(out[i].values)) }
+        terminal = terminal.add(weights[i].mul(dot(form_powers, values)?))
+    }
+    require(terminal.matches(reduced.claim), .TableSumcheckTerminal)?
+    out
+}

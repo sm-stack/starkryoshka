@@ -9,27 +9,166 @@ namespace prover_isa
 /// caller ever needs a second code path.
 pub fn has_products() -> bool { true }
 
+@inline(always)
+priv fn swap_bits(v: simd<u64, 2>, mask: u64, by: u64) -> simd<u64, 2> {
+    let m = std.simd.u64x2.splat(mask)
+    ((v >> by) & m) | ((v & m) << by)
+}
+
+/// Each lane bit-reversed. LLVM recognizes this network and emits `rev64` and `rbit`. Reversing
+/// the lanes one by one instead moves them through general registers.
+@inline(always)
+priv fn mirror2(v: simd<u64, 2>) -> simd<u64, 2> {
+    let a = swap_bits(v, 0x5555_5555_5555_5555, 1)
+    let b = swap_bits(a, 0x3333_3333_3333_3333, 2)
+    let c = swap_bits(b, 0x0f0f_0f0f_0f0f_0f0f, 4)
+    let d = swap_bits(c, 0x00ff_00ff_00ff_00ff, 8)
+    let e = swap_bits(d, 0x0000_ffff_0000_ffff, 16)
+    (e >> 32) | (e << 32)
+}
+
+/// The low words of two carry-less products.
+@inline(always)
+priv fn clmul2(a: simd<u64, 2>, b: simd<u64, 2>) -> simd<u64, 2> {
+    std.simd.u64x2.from_array([a.lane(0).clmul(b.lane(0)), a.lane(1).clmul(b.lane(1))])
+}
+
+/// The low words of `q * (X^4 + X^3 + X + 1)`, given `q` bit-reversed and of degree at most 62.
+/// The modulus tail is (1 + X)(1 + X^3). The top bit of `q` is zero, so the rotation is a shift,
+/// and `rax1` does it together with the sum.
+@inline(always)
+priv fn fold_mirrored(z: simd<u64, 2>) -> simd<u64, 2> {
+    let q = mirror2(z)
+    let t = q ^ q.rotate_left(1)
+    t ^ (t << 3)
+}
+
+/// The mirrored quotient factor of a fixed `t`.
+///
+/// For any `y`, floor(y t / P) is the high word of `y t'` with t' = floor(t X^64 / P): in
+/// characteristic two the estimate is exact. So `y t mod P` is the low word of `y t + q P`, and no
+/// bits spill into a second fold. The high word is the mirrored low word of the product of mirrored
+/// factors, off by one place, which the shift of the constant absorbs. Linear in `t`.
+@inline(always)
+priv fn quotient_factor(t: u64) -> u64 { (t ^ (t >> 63) ^ (t >> 61) ^ (t >> 60)).reverse_bits() << 1 }
+
+/// A fixed factor of GF(2^64) on both lanes.
+@derive(Copy)
+priv struct Twist { low: simd<u64, 2>, mirror: simd<u64, 2> }
+
+@inline(always)
+priv fn Twist.new(t: u64) -> Twist {
+    Twist { low: std.simd.u64x2.splat(t), mirror: std.simd.u64x2.splat(quotient_factor(t)) }
+}
+
 /// Apply `lo ^= hi * twist; hi ^= lo` over GF(2^64) to a whole butterfly.
 /// Returns false without writing on mismatched or odd lengths.
 pub fn butterfly_pmull(mut lo: [u64], mut hi: [u64], twist: u64) -> bool {
     if lo.len() != hi.len() || lo.len() % 2 != 0 { return false }
-    let mirrored = twist.reverse_bits()
-    for i in 0..lo.len() {
-        let y = hi[i]
-        let low = y.clmul(twist)
-        let high = y.reverse_bits().clmul(mirrored).reverse_bits() >> 1
-        let out = lo[i] ^ low ^ fold_high(high)
-        lo[i] = out
-        hi[i] = y ^ out
-    }
+    let t = Twist.new(twist)
+    butterfly_kernel(mut lo, mut hi, t.low, t.mirror)
     true
 }
 
-/// The high half of a product, folded into the low word. It wraps by 1 + X + X^3 + X^4, and its
-/// four overflow bits wrap once more. Fold both at once, using (1 + X)(1 + X^3).
-@inline(always)
-priv fn fold_high(high: u64) -> u64 {
-    let v = high ^ (high >> 63) ^ (high >> 61) ^ (high >> 60)
-    let t = v ^ (v << 1)
-    t ^ (t << 3)
+// The kernels take their factors as vectors and are never inlined. If LLVM sees that both lanes
+// are equal, it moves every factor in from a general register again for each product.
+@inline(never)
+priv fn butterfly_kernel(mut lo: [u64], mut hi: [u64], low: simd<u64, 2>, mirror: simd<u64, 2>) {
+    for i in 0..lo.len() / 2 {
+        let a = std.simd.u64x2.load_slice(lo, 2 * i)
+        let b = std.simd.u64x2.load_slice(hi, 2 * i)
+        let out = a ^ clmul2(b, low) ^ fold_mirrored(clmul2(mirror2(b), mirror))
+        out.store_slice(mut lo, 2 * i)
+        (b ^ out).store_slice(mut hi, 2 * i)
+    }
+}
+
+/// One layer of the additive transform: the butterfly between the halves of `block`.
+/// Requires a length divisible by four.
+pub fn radix2(mut block: [u64], twist: u64) requires block.len() % 4 == 0 {
+    if twist == 0 {
+        sum_halves(mut block)
+    } else {
+        let t = Twist.new(twist)
+        radix2_kernel(mut block, t.low, t.mirror)
+    }
+}
+
+@inline(never)
+priv fn sum_halves(mut x: [u64]) {
+    let h = x.len() / 2
+    for i in 0..h / 2 {
+        (std.simd.u64x2.load_slice(x, h + 2 * i) ^ std.simd.u64x2.load_slice(x, 2 * i)).store_slice(mut x, h + 2 * i)
+    }
+}
+
+@inline(never)
+priv fn radix2_kernel(mut x: [u64], low: simd<u64, 2>, mirror: simd<u64, 2>) {
+    let h = x.len() / 2
+    for i in 0..h / 2 {
+        let a = std.simd.u64x2.load_slice(x, 2 * i)
+        let b = std.simd.u64x2.load_slice(x, h + 2 * i)
+        let out = a ^ clmul2(b, low) ^ fold_mirrored(clmul2(mirror2(b), mirror))
+        out.store_slice(mut x, 2 * i)
+        (b ^ out).store_slice(mut x, h + 2 * i)
+    }
+}
+
+/// Two layers at once: the butterfly between the halves of `block` by `outer`, then those within
+/// the halves by `left` and `right`. Requires a length divisible by eight.
+pub fn radix4(mut block: [u64], outer: u64, left: u64, right: u64) requires block.len() % 8 == 0 {
+    let c = Twist.new(right)
+    if outer == 0 && left == 0 {
+        radix4_first(mut block, c.low, c.mirror)
+    } else {
+        let (a, b) = (Twist.new(outer), Twist.new(left))
+        radix4_kernel(mut block, a.low, a.mirror, b.low, b.mirror, c.low, c.mirror)
+    }
+}
+
+// A mirrored product stays mirrored until all its summands are in. That saves one of the four
+// folds and two of the eight reversals of separate layers, besides the memory traffic.
+@inline(never)
+priv fn radix4_kernel(
+    mut x: [u64],
+    low1: simd<u64, 2>, mirror1: simd<u64, 2>,
+    low2: simd<u64, 2>, mirror2_: simd<u64, 2>,
+    low3: simd<u64, 2>, mirror3: simd<u64, 2>,
+) {
+    let q = x.len() / 4
+    for i in 0..q / 2 {
+        let a = std.simd.u64x2.load_slice(x, 2 * i)
+        let b = std.simd.u64x2.load_slice(x, q + 2 * i)
+        let c = std.simd.u64x2.load_slice(x, 2 * q + 2 * i)
+        let d = std.simd.u64x2.load_slice(x, 3 * q + 2 * i)
+        let d_mirror = mirror2(d)
+        let b1 = b ^ clmul2(d, low1) ^ fold_mirrored(clmul2(d_mirror, mirror1))
+        let b1_mirror = mirror2(b1)
+        let d1 = d ^ b1
+        // The first layer's `a` and `c`, without the fold of this product.
+        let pending = clmul2(mirror2(c), mirror1)
+        let a1 = a ^ clmul2(c, low1)
+        let a2 = a1 ^ clmul2(b1, low2) ^ fold_mirrored(pending ^ clmul2(b1_mirror, mirror2_))
+        let c2 = c ^ a1 ^ clmul2(d1, low3) ^ fold_mirrored(pending ^ clmul2(d_mirror ^ b1_mirror, mirror3))
+        a2.store_slice(mut x, 2 * i)
+        (b1 ^ a2).store_slice(mut x, q + 2 * i)
+        c2.store_slice(mut x, 2 * q + 2 * i)
+        (d1 ^ c2).store_slice(mut x, 3 * q + 2 * i)
+    }
+}
+
+/// The first block of a layer pair of coset zero, where both other factors vanish.
+@inline(never)
+priv fn radix4_first(mut x: [u64], low: simd<u64, 2>, mirror: simd<u64, 2>) {
+    let q = x.len() / 4
+    for i in 0..q / 2 {
+        let a = std.simd.u64x2.load_slice(x, 2 * i)
+        let b = std.simd.u64x2.load_slice(x, q + 2 * i)
+        let c = std.simd.u64x2.load_slice(x, 2 * q + 2 * i) ^ a
+        let d = std.simd.u64x2.load_slice(x, 3 * q + 2 * i) ^ b
+        let c2 = c ^ clmul2(d, low) ^ fold_mirrored(clmul2(mirror2(d), mirror))
+        (b ^ a).store_slice(mut x, q + 2 * i)
+        c2.store_slice(mut x, 2 * q + 2 * i)
+        (d ^ c2).store_slice(mut x, 3 * q + 2 * i)
+    }
 }

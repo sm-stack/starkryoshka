@@ -1,0 +1,168 @@
+/// What may watch the verifier's arithmetic: operation counters, the witness recorder and the test
+/// oracle.
+namespace leanvm_verifier
+
+/// A counted operation.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    /// `K * K`.
+    KMul
+    /// `K^2`.
+    KSquare
+    /// `K^-1`.
+    KInv
+    /// `K + K`.
+    KAdd
+    /// `E * E`, products by a prepared factor included.
+    EMul
+    /// `E * K`.
+    EMulK
+    /// `E^2`.
+    ESquare
+    /// `E^-1`.
+    EInv
+    /// `E + E`.
+    EAdd
+    /// Poseidon2 permutations of Merkle nodes.
+    Poseidon2Node
+    /// Poseidon2 permutations of Merkle leaves.
+    Poseidon2Leaf
+    /// Poseidon2 permutations of the Fiat-Shamir sponge.
+    Poseidon2Sponge
+    /// Keccak-f[1600] permutations.
+    KeccakF
+    /// Challenges squeezed: six 32-bit truncations of lanes each.
+    Squeeze
+    /// Scalars observed: three words packed into four 48-bit lanes each.
+    Observe
+    /// Words hashed into Merkle leaves, packed three to four lanes.
+    LeafWords
+    /// Merkle leaves opened.
+    Leaves
+    /// Merkle siblings read from the proof.
+    Siblings
+    /// Query positions sampled.
+    Queries
+    /// Bits of the sampled query positions.
+    QueryBits
+    /// Proof-of-work checks.
+    Grinds
+    /// Bits of the proof-of-work checks.
+    GrindBits
+}
+
+/// A phase of [[reduce_execution]], in order.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Sizes, the commitment and its OOD sample.
+    Setup
+    /// The batched GKR of the bus.
+    Bus
+    /// The table sumcheck and the public input.
+    Tables
+    /// The KECCAK claims and their opening.
+    Keccak
+    /// Ring switching.
+    RingSwitch
+    /// The stacked WHIR opening.
+    Opening
+}
+
+/// Where a field element came from: 0 for a literal, else one more than its recorded expression.
+@derive(Copy, Eq, Default)
+pub struct Origin { priv id: u64 }
+
+/// The origin of every value that no recorder produced.
+pub const Origin.LITERAL: Origin = Origin { id: 0 }
+
+@inline
+pub fn Origin.is_literal(o: Origin) -> bool { o.id == 0 }
+
+/// What a recorded source stands for.
+@derive(Copy, Eq, Show)
+pub enum Input { Scalar, Challenge, Leaf, Query, Public, Deferred, Claim, Inverse }
+
+/// An operand as a recorder sees it: three limbs, whether only the first is used, and its origin.
+@derive(Copy)
+pub struct Term { pub word: [u64; 3], pub width: u64, pub origin: Origin }
+
+/// An event of the Poseidon2 duplex. The sponge is pure, so it logs events for the transcript to
+/// report.
+pub enum Event {
+    /// A permutation of `state`, which holds the initial block or the pending scalars.
+    Duplex { state: [field.Fp; 16], absorbed: Vec<E>, start: bool }
+    /// A permutation of `state`, which holds a nonce.
+    Nonce { state: [field.Fp; 16], nonce: E }
+    /// Output lane `lane` of the last permutation was used, or skipped as too large.
+    Draw { lane: u64, skipped: bool }
+    /// A tagged start, without a permutation.
+    Tagged { domain: u64, header: u64 }
+    /// A scalar was observed.
+    Observed
+    /// A challenge was squeezed.
+    Squeezed
+}
+
+/// A rewritten kernel that the test oracle compares with its reference.
+@derive(Copy, Eq, Show)
+pub enum Kernel { Keccak, Fold, Induced, Novel, Terminal }
+
+/// Observers of a verification. Every default layer operation is empty.
+pub service Trace default Trace.Off {
+    /// Whether anything listens. The verifier skips all other calls if not.
+    fn active() -> bool
+    /// `n` operations `op`.
+    fn count(op: Op, n: u64)
+    /// An arithmetic operation with its result. Returns the result's origin.
+    fn arithmetic(op: Op, a: Term, b: Term, out: [u64; 3]) -> Origin
+    /// A value that enters the computation. Returns its origin.
+    fn source(value: Term, kind: Input) -> Origin
+    /// The kind of a source, if `o` is one.
+    fn kind(o: Origin) -> Option<Input>
+    /// The verifier compared two values.
+    fn equal(a: Term, b: Term)
+    /// The verifier reached the check that fails with `error`.
+    fn predicate(error: VerifierError)
+    /// The duplex sponge advanced.
+    fn sponge(event: Event)
+    /// A query of `bits` bits was cut out of `sample` at `offset`.
+    fn query(sample: Term, offset: u64, bits: u64)
+    /// A digest was read from the proof.
+    fn digest(root: transcript.poseidon2.Digest)
+    /// Keccak-f permutes `state`.
+    fn keccak(state: [u64; 25])
+    /// Rows were opened at `positions` below authenticated `levels`, bottom up. Each level maps
+    /// node indices to digests.
+    fn paths(zeros: u64, positions: [u64], levels: [Map<u64, transcript.poseidon2.Digest>], rows: [Vec<K>])
+    /// A phase ended.
+    fn end(phase: Phase)
+    /// Whether to run the reference arithmetic instead of the rewritten kernels.
+    fn dense() -> bool
+    /// A kernel's result.
+    fn kernel(which: Kernel, value: E)
+}
+
+/// No observer.
+pub layer Trace.Off: Trace {
+    fn active() -> bool { false }
+    fn count(op: Op, n: u64) {}
+    fn arithmetic(op: Op, a: Term, b: Term, out: [u64; 3]) -> Origin { Origin.LITERAL }
+    fn source(value: Term, kind: Input) -> Origin { Origin.LITERAL }
+    fn kind(o: Origin) -> Option<Input> { .None }
+    fn equal(a: Term, b: Term) {}
+    fn predicate(error: VerifierError) {}
+    fn sponge(event: Event) {}
+    fn query(sample: Term, offset: u64, bits: u64) {}
+    fn digest(root: transcript.poseidon2.Digest) {}
+    fn keccak(state: [u64; 25]) {}
+    fn paths(zeros: u64, positions: [u64], levels: [Map<u64, transcript.poseidon2.Digest>], rows: [Vec<K>]) {}
+    fn end(phase: Phase) {}
+    fn dense() -> bool { false }
+    fn kernel(which: Kernel, value: E) {}
+}
+
+/// Count `n` operations `op`.
+@inline
+priv fn add_count(op: Op, n: u64) needs { Trace } {
+    if Trace.active() { Trace.count(op, n) }
+}

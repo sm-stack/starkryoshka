@@ -7,5 +7,6 @@ Package {
         Dep { name: "field" }
         Dep { name: "transcript" }
         Dep { name: "merkle" }
+        Dep { name: "leanvm_verifier" }
     ]
 }

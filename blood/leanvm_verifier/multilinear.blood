@@ -1,0 +1,207 @@
+/// Multilinear and stacking helpers.
+namespace leanvm_verifier
+
+/// Products by one factor from which the packed kernels repay their conversion.
+const PACKED: u64 = 64
+
+/// `eq(i, point)` for every index `i`, LSB-first, at one product per entry: `v (1 + r) = v + v r`.
+pub fn eq_kernel(point: [E]) -> Vec<E> needs { Trace } {
+    if !Trace.active() && 1u64 << point.len() >= PACKED { return lifted(tensor(limbs_of(point), [1, 0, 0])) }
+    let out: Vec<E> = Vec.filled(1u64 << point.len(), E.ZERO)
+    out[0] = E.ONE
+    for k in 0..point.len() {
+        let half = 1u64 << k
+        for i in 0..half {
+            let h = out[i].mul(point[k])
+            out[half + i] = h
+            out[i] = out[i].add(h)
+        }
+    }
+    out
+}
+
+/// The words of untagged elements.
+priv fn limbs_of(values: [E]) -> Vec<[u64; 3]> {
+    let out = Vec.with_capacity<[u64; 3]>(values.len())
+    for v in values { out.push(v.limbs()) }
+    out
+}
+
+priv fn lifted(values: [[u64; 3]]) -> Vec<E> {
+    let out = Vec.with_capacity<E>(values.len())
+    for v in values { out.push(E.from_limbs(v)) }
+    out
+}
+
+/// `scalar * eq(i, point)` for every `i`.
+priv fn tensor(point: [[u64; 3]], scalar: [u64; 3]) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = Vec.filled(1u64 << point.len(), [0u64; 3])
+    tensor_into(mut out[..], point, scalar)
+    out
+}
+
+/// [[tensor]] in place.
+priv fn tensor_into(mut out: [[u64; 3]], point: [[u64; 3]], scalar: [u64; 3]) {
+    out[0] = scalar
+    for k in 0..point.len() {
+        let half = 1u64 << k
+        if half % 2 == 0 {
+            prover_isa.split_tensor(mut out[..2 * half], prover_isa.Factor.new(point[k]))
+        } else {
+            out[1] = cubic(scalar, point[k])
+            out[0] = xor3(scalar, out[1])
+        }
+    }
+}
+
+@inline(always)
+priv fn xor3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2]] }
+
+/// A table of `2^len(point)` values at `point`, LSB first. Fails on another size.
+pub fn multilinear_eval(mle: [E], point: [E]) -> E needs { Trace } fails { VerifierError } {
+    require(point.len() < 64 && mle.len() == 1u64 << point.len(), .MultilinearSize)?
+    if !Trace.active() && mle.len() >= PACKED { return E.from_limbs(folded(limbs_of(mle), limbs_of(point))) }
+    let cur = mle.to_vec()
+    let half = cur.len()
+    for r in point {
+        half /= 2
+        for i in 0..half { cur[i] = cur[2 * i].add(cur[2 * i].add(cur[2 * i + 1]).mul(r)) }
+    }
+    cur[0]
+}
+
+/// Fold a table by every coordinate of `point`.
+priv fn folded(move table: Vec<[u64; 3]>, point: [[u64; 3]]) -> [u64; 3] {
+    for r in point {
+        let out: Vec<[u64; 3]> = Vec.filled(table.len() / 2, [0u64; 3])
+        if out.len() >= 2 {
+            prover_isa.fold_pairs(table, prover_isa.Factor.new(r), mut out)
+        } else {
+            out[0] = xor3(table[0], cubic(r, xor3(table[0], table[1])))
+        }
+        table = move out
+    }
+    table[0]
+}
+
+/// The embedding of a table over K.
+pub fn base_table(words: [u64]) -> Vec<E> {
+    let out = Vec.with_capacity<E>(words.len())
+    for w in words { out.push(E.new(w, 0, 0)) }
+    out
+}
+
+/// The smallest `n` with `value <= 2^n`.
+pub fn log2_ceil(value: u64) -> u64 { 64 - value.saturating_sub(1).leading_zeros() }
+
+/// `2^log`, a failure if it does not fit a word.
+pub fn pow2(log: u64) -> u64 fails { VerifierError } {
+    if log >= 64 { fail .ArithmeticOverflow }
+    1u64 << log
+}
+
+/// Bit `k` of `value`, zero past its 64 bits.
+priv fn bit_of(value: u64, k: u64) -> u64 { if k >= 64 { 0 } else { (value >> k) & 1 } }
+
+/// `prod (1 + x + y)`. Fails on different lengths.
+pub fn eq_eval(left: [E], right: [E]) -> E needs { Trace } fails { VerifierError } {
+    require(left.len() == right.len(), .LengthMismatch)?
+    let out = E.ONE
+    for i in 0..left.len() { out = out.mul(E.ONE.add(left[i]).add(right[i])) }
+    out
+}
+
+/// The inner product. Fails on different lengths.
+pub fn dot(left: [E], right: [E]) -> E needs { Trace } fails { VerifierError } {
+    require(left.len() == right.len(), .LengthMismatch)?
+    let out = E.ZERO
+    for i in 0..left.len() { out = out.add(left[i].mul(right[i])) }
+    out
+}
+
+/// The multilinear extension of `[z >= n]` at `point`, for `n <= 2^len(point)`.
+pub fn padding_weight(point: [E], n: u64) -> E needs { Trace } {
+    let pad = E.ONE
+    for k in 0..point.len() {
+        let bit = E.new(bit_of(n, k), 0, 0)
+        let r = point[k]
+        pad = E.ONE.add(bit).mul(r).add(E.ONE.add(bit).add(r).mul(pad))
+    }
+    E.ONE.add(E.new(bit_of(n, point.len()), 0, 0)).mul(pad)
+}
+
+/// The multilinear extension of `[1, g, g^2, ...]` at an LSB-first point.
+pub fn index_mle(point: [E]) -> E needs { Trace } {
+    let (out, generator_power) = (E.ONE, E.GEN)
+    for challenge in point {
+        out = out.mul(E.ONE.add(challenge.mul(E.ONE.add(generator_power))))
+        generator_power = generator_power.square()
+    }
+    out
+}
+
+/// A polynomial at `point`, by Horner over its coefficients, constant first.
+pub fn poly_eval(coefficients: [E], point: E) -> E needs { Trace } {
+    let acc = E.ZERO
+    for i in 0..coefficients.len() { acc = acc.mul(point).add(coefficients[coefficients.len() - 1 - i]) }
+    acc
+}
+
+/// Where something sits in the stacked cube: a claim's point fills the low `variables` coordinates,
+/// the bits of `index` fixing the rest.
+@derive(Copy, Eq, Show)
+pub struct Placement { pub variables: u64, pub index: u64 }
+
+/// The index's bits above the window.
+priv fn Placement.selector(p: Placement) -> u64 { if p.variables >= 64 { 0 } else { p.index >> p.variables } }
+
+/// `point` in the window, then the index's bits up to `stack_log`. Fails if the window is wider
+/// than the stack.
+pub fn Placement.stack_point(p: Placement, point: [E], stack_log: u64) -> Vec<E> fails { VerifierError } {
+    let length = checked_sub(stack_log, p.variables, .ArithmeticOverflow)?
+    joined(point, selector_point(p.selector(), length))
+}
+
+/// The eq weight of the coordinates above the window. Fails if `point` is shorter than the window.
+pub fn Placement.eq_above(p: Placement, point: [E]) -> E needs { Trace } fails { VerifierError } {
+    if p.variables > point.len() { fail .LengthMismatch }
+    let above = point[p.variables..]
+    eq_eval(selector_point(p.selector(), above.len()), above)?
+}
+
+/// `a`, then `b`.
+priv fn joined(a: [E], b: [E]) -> Vec<E> {
+    let out = Vec.with_capacity<E>(a.len() + b.len())
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+/// Offsets of stacked blocks, and the `log2` of their total, rounded up.
+@derive(Eq, Show)
+pub struct Stack { pub offsets: Vec<u64>, pub log: u64 }
+
+/// Blocks of `2^size` laid end to end, largest first, ties by index. Fails if they do not fit in
+/// `2^64` words.
+pub fn stack_offsets(sizes: [u64]) -> Stack fails { VerifierError } {
+    let out = Stack { offsets: Vec.filled(sizes.len(), 0u64), log: 0 }
+    let largest = 0u64
+    for s in sizes { largest = std.num.max(largest, s) }
+    let total = 0u64
+    for down in 0..=largest {
+        for i in 0..sizes.len() {
+            if sizes[i] == largest - down {
+                out.offsets[i] = total
+                total = checked_add(total, pow2(sizes[i])?)?
+            }
+        }
+    }
+    out.log = log2_ceil(total)
+    out
+}
+
+priv fn selector_point(selector: u64, length: u64) -> Vec<E> {
+    let out = Vec.with_capacity<E>(length)
+    for bit in 0..length { out.push(E.new(bit_of(selector, bit), 0, 0)) }
+    out
+}

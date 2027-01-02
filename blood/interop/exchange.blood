@@ -15,7 +15,8 @@ pub enum Refusal {
     TamperedAccepted { record: u64, field: u64 }
 }
 
-priv fn record(mut out: str, kind: str, fields: [[u8]]) {
+/// Write one record.
+pub fn record(mut out: str, kind: str, fields: [[u8]]) {
     out.push(kind)
     for f in fields {
         out.push(" ")
@@ -46,7 +47,9 @@ priv fn pack(mut out: Vec<u8>, payload: [u8]) {
 }
 
 /// Records for everything that a proof of this workspace opens.
-pub fn prove(seed: u64) -> str needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder } fails { transcript.TranscriptError, merkle.MerkleError } {
+pub fn prove(seed: u64) -> str needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError } {
     let rng = interop.vectors.Rng { state: seed }
     let out = ""
     for height in [0u32, 1, 3, 6, 10] { binary(mut out, mut rng, height)? }
@@ -60,6 +63,7 @@ pub fn prove(seed: u64) -> str needs { std.tasks.Tasks, std.sys.Fs, transcript.G
         ground<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
             mut out, "grind.stage_a", bits, rng.lanes(), { s => s.encode().to_vec() })?
     }
+    interop.leanvm.prove(mut out, seed)?
     out
 }
 
@@ -125,7 +129,7 @@ priv fn ground<D: std.Copy, C: transcript.Coins<D> + std.Storable, S: transcript
 }
 
 /// Check every record, and that no tampered copy passes.
-pub fn verify(text: str) -> Tally fails { Refusal } {
+pub fn verify(text: str, guest: interop.leanvm.Guest) -> Tally fails { Refusal } {
     let tally = Tally { records: 0, tampered: 0 }
     for line in std.text.lines(text) {
         let parts = std.text.split(line, " ")
@@ -136,14 +140,14 @@ pub fn verify(text: str) -> Tally fails { Refusal } {
                 std.text.from_hex(p) catch { std.Malformed { .. } => fail .Malformed { record: tally.records } }
             })
         }
-        if !holds(kind, fields) { fail .Rejected { record: tally.records } }
+        if !holds(kind, fields, guest) { fail .Rejected { record: tally.records } }
         // A verifier fixes the difficulty, so a nonce says nothing about that field.
         let first = if kind.starts_with("grind") { 1u64 } else { 0 }
         for at in first..fields.len() {
             let original = fields[at].clone()
             for copy in changed(original) {
                 fields[at] = copy.clone()
-                if holds(kind, fields) { fail .TamperedAccepted { record: tally.records, field: at } }
+                if holds(kind, fields, guest) { fail .TamperedAccepted { record: tally.records, field: at } }
                 tally.tampered += 1
             }
             fields[at] = move original
@@ -169,7 +173,7 @@ priv fn changed(bytes: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn holds(kind: str, f: [Vec<u8>]) -> bool {
+priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest) -> bool {
     let checked: Option<bool> = match (kind, f.len()) {
         ("binary", 6) => binary_holds(f, .None)
         ("frontier", 7) => binary_holds(f, .Some(f[6]))
@@ -180,7 +184,7 @@ priv fn holds(kind: str, f: [Vec<u8>]) -> bool {
             f, { b => digest(b) })
         ("grind.stage_a", 4) => ground_holds<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
             f, { b => lanes(b) })
-        _ => .None
+        _ => interop.leanvm.holds(kind, f, guest)
     }
     checked ?? false
 }

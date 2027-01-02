@@ -1,7 +1,10 @@
 //! Openings and grinding nonces that one language proves and the other verifies.
 //! `interop/exchange.blood` has the same two halves. A record is a line `kind field field ...` with
 //! every field in hexadecimal and `-` for an empty one.
-use crate::vectors::{Rng, encode, hex};
+use crate::{
+    leanvm,
+    vectors::{Rng, encode, hex},
+};
 use starkryoshka_field::{Ef, Element, Fp};
 use starkryoshka_merkle::{
     FRONTIER_DEPTH, MerkleMultiProof, MerkleTree, MerkleVerifier, ScratchNode,
@@ -14,7 +17,7 @@ use starkryoshka_transcript::{
     protocol::{Coins, Suite},
 };
 
-fn record(kind: &str, fields: &[&[u8]]) {
+pub fn record(kind: &str, fields: &[&[u8]]) {
     print!("{kind}");
     for f in fields {
         print!(" {}", if f.is_empty() { "-".into() } else { hex(f) });
@@ -103,6 +106,7 @@ pub fn prove(seed: u64) {
             poseidon2::encode(d).to_vec()
         });
     }
+    leanvm::prove(seed);
 }
 
 fn quaternary<T: Element>(rng: &mut Rng, name: &str, height: u32, draw: impl Fn(&mut Rng) -> T) {
@@ -229,7 +233,7 @@ fn holds(kind: &str, fields: &[Vec<u8>]) -> bool {
         ("grind.stage_a", &[bits, base, nonce, state]) => lanes(base)
             .zip(lanes(state))
             .and_then(|(b, s)| works::<Poseidon2>(bits, b, nonce, s)),
-        _ => None,
+        _ => leanvm::holds(kind, fields),
     }
     .unwrap_or(false)
 }

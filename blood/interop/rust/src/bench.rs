@@ -59,10 +59,184 @@ fn words(n: u64) -> Vec<u64> {
 }
 
 pub fn run() {
+    leanvm_benches();
+    #[cfg(feature = "witness")]
+    opening_benches();
     field_benches();
     isa_benches();
     hash_benches();
     pool_benches();
+}
+
+/// The leanVM verifier and its fields.
+fn leanvm_benches() {
+    use starkryoshka_leanvm_verifier::{E, K, pcs::eq_kernel, vectors, verify_aggregate};
+    let k = K(black_box(0x1234_5678_9abc_def1));
+    time(
+        "gf64_mul_chain",
+        5,
+        20_000_000,
+        || k,
+        |a| {
+            for _ in 0..20_000_000 {
+                *a = *a * k;
+            }
+        },
+    );
+    let e = E::new(black_box(0x1234_5678_9abc_def1), 3, 5);
+    time(
+        "gf192_mul_chain",
+        5,
+        5_000_000,
+        || e,
+        |a| {
+            for _ in 0..5_000_000 {
+                *a = *a * e;
+            }
+        },
+    );
+    time(
+        "gf192_square_chain",
+        5,
+        5_000_000,
+        || e,
+        |a| {
+            for _ in 0..5_000_000 {
+                *a = a.square();
+            }
+        },
+    );
+    time(
+        "gf192_inv_chain",
+        5,
+        50_000,
+        || e,
+        |a| {
+            for _ in 0..50_000 {
+                *a = a.inv() + e;
+            }
+        },
+    );
+    let point: Vec<E> = (0..16).map(|i| E::new(black_box(i), i * i, 7)).collect();
+    time(
+        "gf192_eq_kernel_2e16",
+        9,
+        1 << 16,
+        || point.clone(),
+        |p| {
+            black_box(eq_kernel(p));
+        },
+    );
+    if std::env::args()
+        .nth(2)
+        .is_none_or(|part| "leanvm_verify_aggregate_us".contains(&part))
+    {
+        let guest = vectors::guest().unwrap();
+        let claims = vectors::claims().unwrap();
+        // Ten verifications, in microseconds each.
+        time(
+            "leanvm_verify_aggregate_us",
+            9,
+            10_000,
+            || (),
+            |()| {
+                for _ in 0..10 {
+                    verify_aggregate(&guest, &claims, black_box(vectors::PROOF)).unwrap();
+                }
+            },
+        );
+    }
+}
+
+/// The additive NTT and the base oracle of the binary opening. Times are per word of codeword. Then the
+/// opening of the guest's 2^23 words and the witness of the whole verification, in milliseconds.
+#[cfg(feature = "witness")]
+fn opening_benches() {
+    use starkryoshka_leanvm_verifier::{
+        AggregateProof,
+        opening::{Guest, Merkle, encode_rows},
+        sponge::Sponge,
+        vectors, witness,
+    };
+    // One message of 64 lanes, encoded in place: the unit of work of a streamed coset.
+    for mu in 14..=18 {
+        let len = 64u64 << mu;
+        time(
+            &format!("encode_rows_{mu}"),
+            5,
+            len,
+            || words(len),
+            |v| encode_rows(v, 64, mu, 0),
+        );
+    }
+    time(
+        "encode_rows_16_coset5",
+        5,
+        64 << 16,
+        || words(64 << 16),
+        |v| encode_rows(v, 64, 16, 5),
+    );
+    // A whole oracle with its tree, at the two rates of leanPCS.
+    for (mu, rate) in [(12, 4), (14, 4), (14, 2), (16, 2)] {
+        let len = 64u64 << (mu + rate);
+        time(
+            &format!("encode_base_{mu}_rate{}", 1 << rate),
+            3,
+            len,
+            || {
+                let mut v = words(64 << mu);
+                v.resize(len as usize, 0);
+                v
+            },
+            |v| {
+                black_box(Merkle::<Sponge>::encode_base(v, mu).hashes[1]);
+            },
+        );
+    }
+    if std::env::args()
+        .nth(2)
+        .is_some_and(|part| !"leanvm_guest".contains(&part))
+    {
+        return;
+    }
+    let (words, iv) = (vectors::guest_words().unwrap(), vectors::GUEST_IV);
+    let claims = vectors::claims().unwrap();
+    let remaining = AggregateProof::from_bytes(vectors::PROOF, 23)
+        .unwrap()
+        .reduce(iv, &claims)
+        .unwrap();
+    time(
+        "leanvm_guest_tree_ms",
+        2,
+        1_000_000,
+        || Some(words.clone()),
+        |w| {
+            black_box(Guest::new(w.take().unwrap(), *iv).unwrap().root());
+        },
+    );
+    let guest = Guest::new(words, *iv).unwrap();
+    time(
+        "leanvm_guest_open_ms",
+        5,
+        1_000_000,
+        || (),
+        |()| {
+            black_box(guest.prove(&remaining).unwrap());
+        },
+    );
+    let opening = guest.prove(&remaining).unwrap();
+    time(
+        "leanvm_guest_witness_ms",
+        5,
+        1_000_000,
+        || (),
+        |()| {
+            black_box(
+                witness::generate(vectors::PROOF, &claims, iv, guest.root(), &opening, false)
+                    .unwrap(),
+            );
+        },
+    );
 }
 
 fn isa_benches() {
@@ -74,6 +248,54 @@ fn isa_benches() {
         || (words(1 << 15), words(1 << 15)),
         |(lo, hi)| {
             assert!(black_box(isa::butterfly_pmull(lo, hi, twist)));
+        },
+    );
+    // Throughput, as in the opening prover: a fold by one coin, and two inner products.
+    let values = |n: u64| -> Vec<[u64; 3]> { words(3 * n).as_chunks::<3>().0.to_vec() };
+    time(
+        "cubic_fold_32k",
+        9,
+        1 << 14,
+        || values(1 << 15),
+        |v| {
+            let coin = black_box([twist, 7, 11]);
+            let out: Vec<[u64; 3]> = v
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[a, b]| {
+                    let d = core::array::from_fn(|i| a[i] ^ b[i]);
+                    let p = isa::Wide::product(coin, d).reduce();
+                    core::array::from_fn(|i| a[i] ^ p[i])
+                })
+                .collect();
+            *v = out;
+        },
+    );
+    time(
+        "cubic_inner_32k",
+        9,
+        1 << 15,
+        || (values(1 << 15), values(1 << 15)),
+        |(a, b)| {
+            let mut sum = isa::Wide::default();
+            for (x, y) in a.iter().zip(b.iter()) {
+                sum ^= isa::Wide::product(*x, *y);
+            }
+            black_box(sum.reduce());
+        },
+    );
+    time(
+        "cubic_scaled_inner_32k",
+        9,
+        1 << 15,
+        || (values(1 << 15), words(1 << 15)),
+        |(a, b)| {
+            let mut sum = isa::Wide::default();
+            for (x, y) in a.iter().zip(b.iter()) {
+                sum ^= isa::Wide::scaled(*x, *y);
+            }
+            black_box(sum.reduce());
         },
     );
     time(

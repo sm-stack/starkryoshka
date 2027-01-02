@@ -1,1 +1,1 @@
-{ "affine": ["transcript.Transcript"] }
+{ "affine": ["transcript.Transcript", "leanvm_verifier.Transcript"] }

@@ -1,0 +1,440 @@
+/// Outer Merkle tree and Fiat-Shamir sponge for leanVM over Goldilocks Poseidon2.
+///
+/// This replaces upstream's Keccak in those two places and nowhere else. It follows
+/// `patches/leanvm-521e2b2-poseidon2-outer.patch`, except that a digest with a noncanonical lane is a
+/// failure here.
+namespace leanvm_verifier
+
+const WIDTH: u64 = 16
+const RATE: u64 = 12
+/// Scalars a permutation absorbs, five lanes each: four of the value and a tag.
+const RATE_SCALARS: u64 = 2
+const DOMAIN_LEAF: u64 = 0x4c45_414e_0000_0001
+const DOMAIN_NODE: u64 = 0x4c45_414e_0000_0002
+const DOMAIN_SPONGE: u64 = 0x4c45_414e_0000_0003
+pub const DOMAIN_LEANPCS_SEED: u64 = 0x4c45_414e_0000_0004
+pub const DOMAIN_MEMBERSHIP: u64 = 0x4c45_414e_0000_0005
+const DS_OBSERVE: u64 = 1
+const DS_POW_NONCE: u64 = 4
+const MASK48: u64 = 0xffff_ffff_ffff
+const MASK32: u64 = 0xffff_ffff
+const MASK16: u64 = 0xffff
+
+/// Four 48-bit lanes that hold 192 bits.
+@inline(always)
+pub fn pack(c: [u64; 3]) -> [field.Fp; 4] {
+    [
+        field.Fp.from_u64(c[0] & MASK48),
+        field.Fp.from_u64((c[0] >> 48) | ((c[1] & MASK32) << 16)),
+        field.Fp.from_u64((c[1] >> 32) | ((c[2] & MASK16) << 32)),
+        field.Fp.from_u64(c[2] >> 16),
+    ]
+}
+
+/// The digest that 32 bytes encode, none if their number is wrong or a lane is not canonical.
+pub fn outer_digest(bytes: [u8]) -> Option<transcript.poseidon2.Digest> {
+    if bytes.len() != 32 { return .None }
+    let word: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut word, bytes)
+    transcript.poseidon2.Digest.decode(word)
+}
+
+/// The words the transcript observes for a digest: those of its encoding.
+pub fn digest_words(d: transcript.poseidon2.Digest) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = d.lanes[i].to_u64().swap_bytes() }
+    out
+}
+
+priv fn feed_forward(state: [field.Fp; 16], input: [field.Fp; 4]) -> transcript.poseidon2.Digest {
+    let out = transcript.poseidon2.Digest.ZERO
+    for i in 0..4u64 { out.lanes[i] = state[i].add(input[i]) }
+    out
+}
+
+/// Merkle pair compression.
+pub fn hash_pair(left: transcript.poseidon2.Digest, right: transcript.poseidon2.Digest) -> transcript.poseidon2.Digest {
+    let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..4u64 {
+        state[i] = left.lanes[i]
+        state[4 + i] = right.lanes[i]
+    }
+    state[RATE] = field.Fp.from_u64(DOMAIN_NODE)
+    transcript.poseidon2.Poseidon2.permute(mut state)
+    feed_forward(state, left.lanes)
+}
+
+/// Permutations of a leaf of `words` words.
+priv fn leaf_permutations(words: u64) -> u64 { (words + 8) / 9 }
+
+/// A leaf of `words`, nine to a permutation. The capacity holds their number.
+pub fn hash_leaf(words: [u64]) -> transcript.poseidon2.Digest {
+    let state: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    state[RATE] = field.Fp.from_u64(DOMAIN_LEAF)
+    state[RATE + 1] = field.Fp.from_u64(words.len())
+    let input: [field.Fp; 4] = [field.Fp.ZERO; 4]
+    for b in 0..leaf_permutations(words.len()) {
+        for g in 0..3u64 {
+            let c: [u64; 3] = [0; 3]
+            for i in 0..3u64 {
+                let at = 9 * b + 3 * g + i
+                if at < words.len() { c[i] = words[at] }
+            }
+            let lanes = pack(c)
+            for i in 0..4u64 { state[4 * g + i] = lanes[i] }
+        }
+        for i in 0..4u64 { input[i] = state[i] }
+        transcript.poseidon2.Poseidon2.permute(mut state)
+    }
+    feed_forward(state, input)
+}
+
+/// Eight leaves of `width` words. The rate is overwritten in every block, so only the capacity and
+/// the final digest leave the permutation.
+pub fn hash_leaves_x8(rows: [u64], width: u64) -> [transcript.poseidon2.Digest; 8] requires rows.len() == 8 * width {
+    if width == 0 { return [hash_leaf([]); 8] }
+    let s: [[field.Fp; 8]; 16] = [[field.Fp.ZERO; 8]; 16]
+    s[RATE] = [field.Fp.from_u64(DOMAIN_LEAF); 8]
+    s[RATE + 1] = [field.Fp.from_u64(width); 8]
+    let blocks = leaf_permutations(width)
+    for b in 0..blocks {
+        for lane in 0..8u64 {
+            let row = rows[lane * width..(lane + 1) * width]
+            for g in 0..3u64 {
+                let at = 9 * b + 3 * g
+                let c = if at + 3 <= width { [row[at], row[at + 1], row[at + 2]] } else { short_group(row, at) }
+                let lanes = pack(c)
+                for i in 0..4u64 { s[4 * g + i][lane] = lanes[i] }
+            }
+        }
+        if b + 1 < blocks {
+            let capacity = transcript.poseidon2.Poseidon2.permute_x8(s, RATE)
+            for i in 0..4u64 { s[RATE + i] = capacity[i] }
+        }
+    }
+    added(transcript.poseidon2.Poseidon2.permute_x8(s, 0), [s[0], s[1], s[2], s[3]])
+}
+
+/// The words of `row` from `at` on, padded with zeros.
+priv fn short_group(row: [u64], at: u64) -> [u64; 3] {
+    let c: [u64; 3] = [0; 3]
+    for i in 0..3u64 {
+        if at + i < row.len() { c[i] = row[at + i] }
+    }
+    c
+}
+
+/// Eight feed-forwards on transposed lanes.
+@inline
+priv fn added(out: [[field.Fp; 8]; 4], input: [[field.Fp; 8]; 4]) -> [transcript.poseidon2.Digest; 8] {
+    let digests: [transcript.poseidon2.Digest; 8] = [transcript.poseidon2.Digest.ZERO; 8]
+    for l in 0..8u64 {
+        for i in 0..4u64 { digests[l].lanes[i] = out[i][l].add(input[i][l]) }
+    }
+    digests
+}
+
+/// Eight parents of sixteen adjacent children.
+pub fn hash_pairs_x8(children: [transcript.poseidon2.Digest]) -> [transcript.poseidon2.Digest; 8] requires children.len() == 16 {
+    let s: [[field.Fp; 8]; 16] = [[field.Fp.ZERO; 8]; 16]
+    for l in 0..8u64 {
+        for i in 0..4u64 {
+            s[i][l] = children[2 * l].lanes[i]
+            s[4 + i][l] = children[2 * l + 1].lanes[i]
+        }
+    }
+    s[RATE] = [field.Fp.from_u64(DOMAIN_NODE); 8]
+    added(transcript.poseidon2.Poseidon2.permute_x8(s, 0), [s[0], s[1], s[2], s[3]])
+}
+
+/// Order of the base-field lanes in a leaf's wire image.
+@derive(Copy, Eq, Show)
+pub enum LeafOrder { Descending, Ascending }
+
+pub fn LeafOrder.lane(order: LeafOrder, index: u64, width: u64) -> u64 {
+    match order {
+        .Ascending => index
+        .Descending => width - 1 - index
+    }
+}
+
+/// How a prover can search for a nonce of this sponge.
+@derive(Copy)
+pub enum Search {
+    /// Try nonces one by one on copies.
+    Trial
+    /// The Poseidon2 nonce block over this capacity.
+    Poseidon2([field.Fp; 4])
+}
+
+/// Hash and transcript operations shared by the two WHIR transports, with roots `R`.
+///
+/// Implementations are pure. One whose permutations a recorder must see logs [[Event]]s.
+pub trait Duplex<R> {
+    fn root_bytes() -> u64
+    /// Zero bytes after a root in a proof.
+    fn root_padding() -> u64 { 0 }
+    fn encode(root: R) -> Vec<u8>
+    fn decode(bytes: [u8]) -> Option<R>
+    /// The root as a digest of the outer Poseidon2 tree, if it is one.
+    fn outer(root: R) -> Option<transcript.poseidon2.Digest> { .None }
+    fn leaf(words: [u64]) -> R
+    fn pair(left: R, right: R) -> R
+    /// Eight leaves of `width` words each.
+    fn leaves_x8(rows: [u64], width: u64) -> [R; 8]
+    /// The parents of sixteen nodes.
+    fn pairs_x8(nodes: [R]) -> [R; 8]
+    fn observe(mut s: Self, x: E)
+    fn observe_root(mut s: Self, root: R)
+    fn sample(mut s: Self) -> E
+    /// Absorb a nonce in a block of its own and return the lane of the work check.
+    fn absorb_nonce(mut s: Self, x: E) -> u64
+    /// Absorb pending scalars and describe the search for the next nonce.
+    fn search(mut s: Self) -> Search { .Trial }
+    /// A copy that continues on its own.
+    fn fork(s: Self) -> Self
+    /// The events since the last call. Later events are logged only if `keep`.
+    fn events(mut s: Self, keep: bool) -> Vec<Event> { Vec.new() }
+}
+
+/// Give the sponge's events to the recorder.
+priv fn report(move events: Vec<Event>) needs { Trace } {
+    if !Trace.active() { return }
+    for event in move events { Trace.sponge(event) }
+}
+
+/// The duplex sponge, in overwrite mode.
+///
+/// A challenge takes six lanes, 32 bits of each. A lane of `p - 1` is skipped: the low bits of the
+/// others are uniform.
+pub struct Sponge {
+    priv state: [field.Fp; 16]
+    priv pending: [E; 2]
+    priv n_pending: u64
+    /// Output lanes already used, `RATE` when none is left.
+    priv cursor: u64
+    /// The challenge that a grind's permutation drew.
+    priv ground: Option<E>
+    priv keep: bool
+    priv log: Vec<Event>
+}
+
+priv fn Sponge.start(state: [field.Fp; 16], cursor: u64) -> Sponge {
+    Sponge { state, pending: [E.ZERO; 2], n_pending: 0, cursor, ground: .None, keep: true, log: Vec.new() }
+}
+
+/// One permutation of 512 bits, the IV and the public input.
+pub fn Sponge.new(iv: [u64; 4], input: [u64; 4]) -> Sponge {
+    let s = Sponge.start([field.Fp.ZERO; 16], 0)
+    let groups: [[u64; 3]; 3] = [[iv[0], iv[1], iv[2]], [iv[3], input[0], input[1]], [input[2], input[3], 0]]
+    for g in 0..3u64 { s.place(4 * g, groups[g]) }
+    s.state[RATE] = field.Fp.from_u64(DOMAIN_SPONGE)
+    s.log.push(.Duplex { state: s.state, absorbed: Vec.new(), start: true })
+    transcript.poseidon2.Poseidon2.permute(mut s.state)
+    s
+}
+
+/// Fixed-length application transcripts start with their own capacity tag.
+pub fn Sponge.tagged(tag: u64, header: u64) -> Sponge {
+    let s = Sponge.start([field.Fp.ZERO; 16], RATE)
+    s.state[RATE] = field.Fp.from_u64(tag)
+    s.state[RATE + 1] = field.Fp.from_u64(header)
+    s.log.push(.Tagged { domain: tag, header })
+    s
+}
+
+/// Bind version, dimensions, rate and the entire claim before any proof messages.
+pub fn Sponge.claim(root: transcript.poseidon2.Digest, point: [E], value: E, rate: u64) -> Sponge {
+    let s = Sponge.tagged(DOMAIN_LEANPCS_SEED, 1 | (point.len() << 8) | (rate << 16))
+    s.observe_root(root)
+    for x in point { s.observe(x) }
+    s.observe(value)
+    s
+}
+
+/// Pack a value into the four lanes from `at` on.
+@inline
+priv fn Sponge.place(mut s: Sponge, at: u64, words: [u64; 3]) {
+    let lanes = pack(words)
+    for i in 0..4u64 { s.state[at + i] = lanes[i] }
+}
+
+priv fn Sponge.clear(mut s: Sponge) {
+    for i in 0..RATE { s.state[i] = field.Fp.ZERO }
+}
+
+/// Absorb the pending scalars.
+priv fn Sponge.duplex(mut s: Sponge) {
+    s.clear()
+    for i in 0..s.n_pending {
+        s.place(5 * i, s.pending[i].word)
+        s.state[5 * i + 4] = field.Fp.from_u64(DS_OBSERVE)
+    }
+    if s.keep { s.log.push(.Duplex { state: s.state, absorbed: s.pending[..s.n_pending].to_vec(), start: false }) }
+    transcript.poseidon2.Poseidon2.permute(mut s.state)
+    s.n_pending = 0
+    s.cursor = 0
+}
+
+priv fn Sponge.limb(mut s: Sponge) -> u64 {
+    loop {
+        if s.cursor == RATE { s.duplex() }
+        let lane = s.state[s.cursor]
+        let skipped = lane == field.Fp.MINUS_ONE
+        if s.keep { s.log.push(.Draw { lane: s.cursor, skipped }) }
+        s.cursor += 1
+        if !skipped { return lane.to_u64() & MASK32 }
+    }
+}
+
+priv fn Sponge.squeeze(mut s: Sponge) -> E {
+    if s.keep { s.log.push(.Squeezed) }
+    let c: [u64; 3] = [0; 3]
+    for i in 0..3u64 {
+        let low = s.limb()
+        c[i] = low | (s.limb() << 32)
+    }
+    E.from_limbs(c)
+}
+
+impl Duplex<transcript.poseidon2.Digest> for Sponge {
+    fn root_bytes() -> u64 { 32 }
+    fn encode(root: transcript.poseidon2.Digest) -> Vec<u8> { root.encode().to_vec() }
+    fn decode(bytes: [u8]) -> Option<transcript.poseidon2.Digest> { outer_digest(bytes) }
+    fn outer(root: transcript.poseidon2.Digest) -> Option<transcript.poseidon2.Digest> { .Some(root) }
+    fn leaf(words: [u64]) -> transcript.poseidon2.Digest { hash_leaf(words) }
+    fn pair(left: transcript.poseidon2.Digest, right: transcript.poseidon2.Digest) -> transcript.poseidon2.Digest {
+        hash_pair(left, right)
+    }
+    fn leaves_x8(rows: [u64], width: u64) -> [transcript.poseidon2.Digest; 8] { hash_leaves_x8(rows, width) }
+    fn pairs_x8(nodes: [transcript.poseidon2.Digest]) -> [transcript.poseidon2.Digest; 8] { hash_pairs_x8(nodes) }
+
+    /// Absorb a scalar. The outputs drawn so far are the last of their permutation.
+    fn observe(mut s: Sponge, x: E) {
+        if s.keep { s.log.push(.Observed) }
+        s.ground = .None
+        if s.n_pending == RATE_SCALARS { s.duplex() }
+        s.pending[s.n_pending] = x
+        s.n_pending += 1
+    }
+
+    fn observe_root(mut s: Sponge, root: transcript.poseidon2.Digest) {
+        let w = digest_words(root)
+        s.observe(E.new(w[0], w[1], 0))
+        s.observe(E.new(w[2], w[3], 0))
+    }
+
+    fn sample(mut s: Sponge) -> E {
+        if s.ground is .Some(challenge) {
+            s.ground = .None
+            return challenge
+        }
+        if s.n_pending > 0 { s.duplex() }
+        s.squeeze()
+    }
+
+    /// The work lane is used by no challenge. Keeps the next challenge.
+    fn absorb_nonce(mut s: Sponge, x: E) -> u64 {
+        if s.n_pending > 0 { s.duplex() }
+        s.clear()
+        s.place(0, x.word)
+        s.state[4] = field.Fp.from_u64(DS_POW_NONCE)
+        if s.keep { s.log.push(.Nonce { state: s.state, nonce: x }) }
+        transcript.poseidon2.Poseidon2.permute(mut s.state)
+        s.cursor = 1
+        let work = s.state[0].to_u64()
+        s.ground = .Some(s.squeeze())
+        work
+    }
+
+    fn search(mut s: Sponge) -> Search {
+        if s.n_pending > 0 { s.duplex() }
+        .Poseidon2([s.state[RATE], s.state[RATE + 1], s.state[RATE + 2], s.state[RATE + 3]])
+    }
+
+    fn fork(s: Sponge) -> Sponge {
+        Sponge {
+            state: s.state, pending: s.pending, n_pending: s.n_pending, cursor: s.cursor, ground: s.ground, keep: false,
+            log: Vec.new(),
+        }
+    }
+
+    fn events(mut s: Sponge, keep: bool) -> Vec<Event> {
+        s.keep = keep
+        std.mem.take(mut s.log)
+    }
+}
+
+/// An optional accelerated search for a nonce of the outer sponge.
+pub shareable service NonceFinder default NonceFinder.Cpu {
+    /// The smallest nonce whose work lane has the bits of `mask` clear, or none to decline.
+    fn find(capacity: [field.Fp; 4], mask: u64) -> Option<u64>
+}
+
+/// Leaves every search to the CPU workers.
+pub layer NonceFinder.Cpu: NonceFinder {
+    fn find(capacity: [field.Fp; 4], mask: u64) -> Option<u64> { .None }
+}
+
+/// Nonces per parallel window.
+const GRIND_WINDOW: u64 = 1u64 << 14
+
+/// Find the smallest valid nonce and absorb it. The winning nonce is replayed on the sponge, so its
+/// cursor and its saved challenge are exact. None if the last nonce fails too.
+pub fn grind<S: Duplex<R> + std.Storable, R>(mut sponge: S, mask: u64) -> Option<E> needs { std.tasks.Tasks, NonceFinder } {
+    match sponge.search() {
+        .Trial => {
+            let i = 0u64
+            loop {
+                let trial = sponge.fork()
+                let nonce = E.new(i, 0, 0)
+                if trial.absorb_nonce(nonce) & mask == 0 {
+                    sponge = move trial
+                    return .Some(nonce)
+                }
+                i = i.checked_add(1) catch { std.Overflow { .. } => return .None }
+            }
+        }
+        .Poseidon2(capacity) => {
+            let n = if NonceFinder.find(capacity, mask) is .Some(n) { n } else { search_nonce(capacity, mask)? }
+            let nonce = E.new(n, 0, 0)
+            if sponge.absorb_nonce(nonce) & mask == 0 { .Some(nonce) } else { .None }
+        }
+    }
+}
+
+/// Search in increasing windows.
+priv fn search_nonce(capacity: [field.Fp; 4], mask: u64) -> Option<u64> needs { std.tasks.Tasks } {
+    let template: [[field.Fp; 8]; 16] = [[field.Fp.ZERO; 8]; 16]
+    for i in 0..4u64 { template[RATE + i] = [capacity[i]; 8] }
+    template[4] = [field.Fp.from_u64(DS_POW_NONCE); 8]
+    for window in 0..=std.u64.MAX / GRIND_WINDOW {
+        let best = std.sync.Atomic.new<u64>(std.u64.MAX)
+        std.tasks.for_n_unordered(64, std.tasks.Tasks.width()) { job =>
+            let span = GRIND_WINDOW / 64
+            let first = window * GRIND_WINDOW + job * span
+            scan_nonces(template, mask, first, span, best)
+        }
+        let found = best.load(.Relaxed)
+        if found != std.u64.MAX { return .Some(found) }
+    }
+    .None
+}
+
+/// Lower `best` to the first valid nonce of a span, unless another job has found less.
+priv fn scan_nonces(template: [[field.Fp; 8]; 16], mask: u64, first: u64, span: u64, best: std.sync.Atomic<u64>) {
+    let s = template
+    for i in 0..span / 8 {
+        let base = first + 8 * i
+        if base >= best.load(.Relaxed) { return }
+        for l in 0..8u64 { s[0][l] = field.Fp.from_u64((base + l) & MASK48) }
+        s[1] = [field.Fp.from_u64(base >> 48); 8]
+        let out = transcript.poseidon2.Poseidon2.permute_x8(s, 0)[0]
+        for l in 0..8u64 {
+            if out[l].to_u64() & mask == 0 {
+                transcript.lower(best, base + l)
+                return
+            }
+        }
+    }
+}

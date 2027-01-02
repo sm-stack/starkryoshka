@@ -1,0 +1,194 @@
+/// The execution verifier.
+namespace leanvm_verifier
+
+/// The stacked opening's batching is accounted for up to this many claims, the ring-switched one included.
+/// The count follows from the announced shape, so a replay checks it too, like the committed size.
+pub const MAX_STACKED_CLAIMS: u64 = 512
+
+/// The weight a claim puts on the stack.
+priv enum StackWeight {
+    /// The equality weight of a point.
+    Point(Vec<E>)
+    /// A ring-switched claim on the column at a placement.
+    Ring { place: Placement, weight: RingWeight }
+}
+
+/// The weight a claim puts on the stack, and the value it claims for it.
+pub struct StackClaim { priv weight: StackWeight, priv value: E }
+
+/// The weight at `point`.
+priv fn StackWeight.at(w: StackWeight, point: [E]) -> E needs { Trace } fails { VerifierError } {
+    match w {
+        .Point(z) => eq_eval(z, point)?
+        .Ring { place, weight } => {
+            if place.variables > point.len() { fail .LengthMismatch }
+            place.eq_above(point)?.mul(weight.at(point[..place.variables])?)
+        }
+    }
+}
+
+/// Discharge every claim on the committed stack in one opening: the same powers of one challenge batch the
+/// values into the target, and the weights into the basis WHIR evaluates at its terminal point.
+priv fn verify_stacked_opening(
+    mut t: Transcript<Sponge>, root: transcript.poseidon2.Digest, layout: Layout, log_inv_rate: u64, claims: [StackClaim],
+) needs { Trace } fails { VerifierError } {
+    let values = Vec.with_capacity<E>(claims.len())
+    for c in claims { values.push(c.value) }
+    require(claims.len() <= MAX_STACKED_CLAIMS, .StackedClaims)?
+    let scales = powers(t.sample(), claims.len())
+    let target = dot(scales, values)?
+    let config = derive_config(layout.stack_log, log_inv_rate)?
+    verify_config(mut t, layout.stack_log, layout.stack_lanes, target, root, config) { point =>
+        try stacked_weight(claims, scales, point)
+    }?
+}
+
+priv fn stacked_weight(claims: [StackClaim], scales: [E], point: [E]) -> E needs { Trace } fails { VerifierError } {
+    let weights = Vec.with_capacity<E>(claims.len())
+    for c in claims { weights.push(c.weight.at(point)?) }
+    dot(scales, weights)?
+}
+
+/// The OOD sample read right after the root commitment, which makes the PCS binding: a point `z` of the
+/// committed variables, then the committed multilinear at `z`. Its claim follows every other stacked claim.
+/// Two candidates of the list agree at a random `z` with probability at most `mu / |E|`, so it takes no
+/// grind.
+priv fn read_ood(mut t: Transcript<Sponge>, vars: u64) -> StackClaim needs { Trace } fails { VerifierError } {
+    let z = t.samples(vars)
+    let value = t.next_scalar()?
+    StackClaim { weight: .Point(move z), value }
+}
+
+/// A claim on the stacked bytecode of a program: its multilinear extension at `point`, least significant bit
+/// first.
+@derive(Eq, Show)
+pub struct BytecodeClaim { pub point: Vec<E>, pub value: E }
+
+/// Verify that `proof` shows an execution of `bytecode` (the stacked bytecode multilinear) on the 256-bit
+/// `public_input`. Fails on any other proof.
+pub fn verify_execution(
+    bytecode: Bytecode, public_input: [u8; 32], proof: [u8],
+) needs { Trace } fails { VerifierError } {
+    let claim = reduce_execution(bytecode.fiat_shamir_iv(), bytecode.variables(), public_input, proof)?
+    // 8] The bus's bytecode claim, last: a pass over the bytecode.
+    bytecode.check(claim)?
+}
+
+/// The KECCAK table's claims at its point on the output words, `out`, and the input words, `input`, as one
+/// claim on the output words and one on the input words, batched by the powers of one challenge `r_word`,
+/// output word `w` weighing `r_word^w` and input word `v` weighing `r_word^(OUTPUT_WORDS + v)`
+/// (sec:e2e-keccak): what the Keccak reduction takes.
+priv fn keccak_claims(
+    mut t: Transcript<Sponge>, out: [E], input: [E],
+) -> (WordClaim, WordClaim) needs { Trace } fails { VerifierError } {
+    let weights = powers(t.sample(), OUTPUT_WORDS + INPUT_WORDS)
+    let (w_out, w_in) = (weights[..OUTPUT_WORDS].to_vec(), weights[OUTPUT_WORDS..].to_vec())
+    let (on_out, on_in) = (dot(w_out, out)?, dot(w_in, input)?)
+    (WordClaim { weights: move w_out, value: on_out }, WordClaim { weights: move w_in, value: on_in })
+}
+
+/// End a count phase.
+@inline
+priv fn end(phase: Phase) needs { Trace } {
+    if Trace.active() { Trace.end(phase) }
+}
+
+/// [[verify_execution]] up to its claim on the bytecode, whose stacked multilinear has `variables` variables
+/// and gives the Fiat-Shamir IV `iv`. The proof is valid only if the claim holds. Fails if the transcript does
+/// not reduce to a claim on the bytecode.
+pub fn reduce_execution(
+    iv: [u8; 32], variables: u64, public_input: [u8; 32], proof: [u8],
+) -> BytecodeClaim needs { Trace } fails { VerifierError } {
+    let input = Digest { bytes: public_input }
+    let t = Transcript.new(proof, Digest { bytes: iv }, input)
+
+    // 1] memory log-size, table row counts, and log-inv-rate in WHIR
+    let announced = t.next_scalars(2 + N_TABLES)?
+    let (sizes, low): (Vec<u64>, bool) = (Vec.new(), true)
+    for x in announced {
+        let c = x.released(.Scalar).limbs()
+        sizes.push(c[0])
+        low = low && c[1] == 0 && c[2] == 0
+    }
+    require(low, .AnnouncedHighLimb)?
+    let log_inverse_rate = sizes[1 + N_TABLES]
+    require(log_inverse_rate >= MIN_LOG_INV_RATE && log_inverse_rate <= MAX_LOG_INV_RATE, .PcsInverseRate)?
+    let layout = build_layout(variables, sizes[0], sizes[1..1 + N_TABLES])?
+    require(layout.stack_log >= MIN_STACKED_LOG && layout.stack_log <= MAX_STACKED_LOG, .CommittedSize)?
+
+    // 2] parse WHIR commitment: one Merkle root, then its OOD sample, which binds the commitment to one
+    // polynomial.
+    let root = t.next_digest()?
+    let ood = read_ood(mut t, layout.stack_log)?
+    end(.Setup)
+
+    // 3] Bus: one batched GKR over the push, pull and count trees, then the leaf decomposition, which leaves
+    // each table a degree-2 claim per tree.
+    let bus = verify_bus_balance(layout, mut t)?
+    end(.Bus)
+
+    // 4] One batched (back-loaded) "table sumcheck" over every table, at the bus point, proving the target the
+    // trees' leaf claims derive. Each bus tree takes one power of xi, shared by every table.
+    let xi = t.sample()
+    let form_powers = powers(xi, N_BUS_TREES)
+    let target = dot(form_powers, bus.totals)?
+    let evaluations = table_sumcheck(layout, bus, form_powers, target, mut t)?
+
+    // 5] binding the public input: each memory limb's claim is that limb's public line at the challenge, which
+    // the verifier evaluates itself, so the prover sends nothing. The public input's words are 128-bit, so the
+    // top limb's claim is zero.
+    let public_challenge = t.sample()
+    let (first, second) = input.halves()
+    let .Some(memory) = layout.placements[MEMORY_0] else { fail .UncommittedColumn }
+    let public_point: Vec<E> = Vec.filled(memory.variables, E.ZERO)
+    if public_point.len() == 0 { fail .AnnouncedTableSizes }
+    public_point[0] = public_challenge
+    let public_claims: Vec<ColumnClaim> = Vec.new()
+    for limb in 0..3u64 {
+        let words = [public_word(first.limbs()[limb]), public_word(second.limbs()[limb])]
+        public_claims.push(ColumnClaim {
+            column: MEMORY_0 + limb, point: public_point.clone(), value: multilinear_eval(words, [public_challenge])?,
+        })
+    }
+    end(.Tables)
+
+    // 6] KECCAK validity. The table's claims on its output and input words become a claim on the output and one
+    // on the input words at the table's point (`keccak_claims`), which the reduction takes: they leave the
+    // batch, their columns having no placement.
+    let words = evaluations[OP_KECCAK].values[KECCAK_OUT..KECCAK_CNT]
+    let (output, inputs) = keccak_claims(mut t, words[..OUTPUT_WORDS], words[OUTPUT_WORDS..])?
+    let opening = verify_keccak(mut t, layout.keccak, evaluations[OP_KECCAK].point, output, inputs)?
+    end(.Keccak)
+
+    // 7] Ring-switching: the opening's slices. Its claim is supported on q_keccak's region of the stack, so its
+    // weight carries the placement's selector, and it leads the batch, taking the first power.
+    let .Some(qkeccak) = layout.placements[QKECCAK] else { fail .UncommittedColumn }
+    let switched = ring_switch(move opening.point, opening.slices, mut t)
+    end(.RingSwitch)
+    let claims: Vec<StackClaim> = [
+        StackClaim { weight: .Ring { place: qkeccak, weight: move switched.weight }, value: switched.target },
+    ]
+    for c in bus.claims { push_claim(mut claims, c, layout)? }
+    for i in 0..evaluations.len() {
+        for local in 0..evaluations[i].values.len() {
+            let claim = ColumnClaim {
+                column: GLOBAL_COLUMN_BASES[i] + local, point: evaluations[i].point.clone(), value: evaluations[i].values[local],
+            }
+            push_claim(mut claims, claim, layout)?
+        }
+    }
+    for c in public_claims { push_claim(mut claims, c, layout)? }
+    claims.push(move ood)
+    verify_stacked_opening(mut t, root, layout, log_inverse_rate, claims)?
+    end(.Opening)
+
+    t.finish()?
+    BytecodeClaim { point: move bus.bytecode_point, value: bus.bytecode_value }
+}
+
+/// A word of the public input.
+priv fn public_word(x: u64) -> E needs { Trace } { E.from_base(K.new(x).sourced(.Public)) }
+
+priv fn push_claim(mut claims: Vec<StackClaim>, claim: ColumnClaim, layout: Layout) fails { VerifierError } {
+    if on_stack(claim, layout)? is .Some(c) { claims.push(move c) }
+}

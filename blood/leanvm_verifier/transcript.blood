@@ -1,0 +1,256 @@
+// CREDIT: the pruning idea is scaraven's (https://github.com/scaraven).
+
+/// Proof transport and Fiat-Shamir.
+///
+/// A proof is bytes read by two cursors until they meet: 24 bytes a scalar, 32 a digest, 8 a word.
+/// The front cursor reads every absorbed value, in transcript order. The back cursor reads the Merkle
+/// openings from the end, a token at a time: a row, its words little-endian, or a 32-byte sibling,
+/// each the last bytes left. An opening is the rows at the distinct positions, ascending, then each
+/// sibling no path gives, bottom level first, left to right.
+namespace leanvm_verifier
+
+/// Round-by-round target in bits: every verifier message's error is at most `2^-SECURITY_BITS`.
+/// Outside the PCS an error is `N / |E|`, with no list factor as the root's OOD sample binds the
+/// commitment to one polynomial: `N < 2^64` (at most the bus fingerprint's `2^(mu + 2)`) and
+/// `|E| = 2^192`, so no such message grinds.
+pub const SECURITY_BITS: u32 = 128
+
+pub struct Transcript<S> {
+    priv proof: view [u8]
+    /// The bytes between the cursors.
+    priv front: u64
+    priv end: u64
+    priv sponge: S
+}
+
+/// The transcript of the outer sponge, seeded with an IV and the public input.
+pub fn Transcript.new(
+    proof: [u8], fiat_shamir_iv: Digest, public_input: Digest,
+) -> Transcript<Sponge> needs { Trace } {
+    Transcript.seeded<Sponge, transcript.poseidon2.Digest>(proof, Sponge.new(fiat_shamir_iv.words(), public_input.words()))
+}
+
+pub fn Transcript.seeded<S: Duplex<R>, R>(proof: [u8], move sponge: S) -> Transcript<S> needs { Trace } {
+    let t = Transcript { proof, front: 0, end: proof.len(), sponge: move sponge }
+    report(t.sponge.events(Trace.active()))
+    t
+}
+
+/// Observe a value that the proof does not carry.
+pub fn Transcript.observe<S: Duplex<R>, R>(mut t: Transcript<S>, x: E) needs { Trace } {
+    t.sponge.observe(x)
+    if Trace.active() { report(t.sponge.events(true)) }
+}
+
+pub fn Transcript.sample<S: Duplex<R>, R>(mut t: Transcript<S>) -> E needs { Trace } {
+    let x = t.sponge.sample()
+    if Trace.active() { report(t.sponge.events(true)) }
+    x.sourced(.Challenge)
+}
+
+pub fn Transcript.samples<S: Duplex<R>, R>(mut t: Transcript<S>, count: u64) -> Vec<E> needs { Trace } {
+    let out = Vec.with_capacity<E>(count)
+    for _ in 0..count { out.push(t.sample()) }
+    out
+}
+
+/// Bytes between the cursors.
+priv fn Transcript.left<S>(t: Transcript<S>) -> u64 { t.end - t.front }
+
+/// Take the last `n` bytes left, for the back cursor. They start at the new end.
+priv fn Transcript.back<S>(mut t: Transcript<S>, n: u64) fails { VerifierError } {
+    if n > t.left() { fail .ProofExhausted }
+    t.end -= n
+}
+
+priv fn Transcript.next<S>(mut t: Transcript<S>) -> E needs { Trace } fails { VerifierError } {
+    if t.left() < 24 { fail .ProofExhausted }
+    let c: [u64; 3] = [0; 3]
+    for i in 0..3u64 { c[i] = std.bytes.load_u64_le(t.proof, t.front + 8 * i) }
+    t.front += 24
+    E.from_limbs(c).sourced(.Scalar)
+}
+
+/// A root, with its padding. Fails on a truncated or malformed message.
+pub fn Transcript.next_digest<S: Duplex<R>, R>(mut t: Transcript<S>) -> R needs { Trace } fails { VerifierError } {
+    let (size, padding) = (Duplex.root_bytes<S>(), Duplex.root_padding<S>())
+    if size > t.left() || padding > t.left() - size { fail .ProofExhausted }
+    let root = Duplex.decode<S>(t.proof[t.front..t.front + size])
+    for x in t.proof[t.front + size..t.front + size + padding] { require(x == 0, .DigestEncoding)? }
+    t.front += size + padding
+    let .Some(value) = root else { fail .DigestEncoding }
+    if Trace.active() {
+        if Duplex.outer<S>(value) is .Some(d) { Trace.digest(d) }
+    }
+    t.sponge.observe_root(value)
+    if Trace.active() { report(t.sponge.events(true)) }
+    value
+}
+
+/// A scalar, observed. Fails on a truncated message.
+pub fn Transcript.next_scalar<S: Duplex<R>, R>(mut t: Transcript<S>) -> E needs { Trace } fails { VerifierError } {
+    let value = t.next()?
+    t.observe(value)
+    value
+}
+
+/// `count` scalars. Fails on a truncated message.
+pub fn Transcript.next_scalars<S: Duplex<R>, R>(
+    mut t: Transcript<S>, count: u64,
+) -> Vec<E> needs { Trace } fails { VerifierError } {
+    let out: Vec<E> = Vec.new()
+    for _ in 0..count { out.push(t.next_scalar()?) }
+    out
+}
+
+/// The nonce is absorbed with its own tag, and the permutation that draws the next challenge must
+/// leave its first lane with the low `bits` bits zero. A grind of zero bits is nothing: no nonce, no
+/// permutation. Fails on absent or invalid work.
+pub fn Transcript.grind_check<S: Duplex<R>, R>(
+    mut t: Transcript<S>, bits: u32,
+) needs { Trace } fails { VerifierError } {
+    if bits == 0 { return }
+    let nonce = t.next()?
+    let work = t.sponge.absorb_nonce(nonce)
+    if Trace.active() {
+        report(t.sponge.events(true))
+        Trace.count(.Grinds, 1)
+        Trace.count(.GrindBits, bits.to_u64())
+    }
+    let mask = if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+    require(work & mask == 0, .GrindingNonce)?
+}
+
+/// An authenticated node on its way up.
+@derive(Copy)
+priv struct Node<R> { index: u64, hash: R }
+
+/// The leaves at `queries` in a tree of `2^height` leaves, authenticated against `root`: each leaf is
+/// `leaf_words - row_words` zeros, then the row the proof carries. Every query is below `2^height`, as
+/// sampling makes it: a larger one would open the leaf at its residue. An empty list of queries
+/// fails: it would read nothing and authenticate nothing. Fails on invalid paths and missing rows.
+pub fn Transcript.merkle<S: Duplex<R>, R: std.Copy + std.Storable + std.Eq>(
+    mut t: Transcript<S>, root: R, height: u64, queries: [u64], row_words: u64, leaf_words: u64,
+) -> Vec<Vec<K>> needs { Trace } fails { VerifierError } {
+    require(queries.len() > 0, .EmptyOpening)?
+    let zeros = checked_sub(leaf_words, row_words, .ArithmeticOverflow)?
+    let row_bytes = checked_mul(row_words, 8)?
+    let positions = queries.to_vec()
+    std.slice.sort_u64(mut positions)
+    positions.dedup()
+    let size = Duplex.root_bytes<S>()
+    let outer = Duplex.outer<S>(root) is .Some(_)
+    if Trace.active() {
+        Trace.count(.Leaves, positions.len())
+        if outer {
+            Trace.count(.LeafWords, positions.len() * leaf_words)
+            Trace.count(.Poseidon2Leaf, positions.len() * leaf_permutations(leaf_words))
+        }
+    }
+    let leaves = Vec.with_capacity<Vec<u64>>(positions.len())
+    for _ in 0..positions.len() {
+        t.back(row_bytes)?
+        let leaf: Vec<u64> = Vec.filled(zeros, 0)
+        for i in 0..row_words { leaf.push(std.bytes.load_u64_le(t.proof, t.end + 8 * i)) }
+        leaves.push(move leaf)
+    }
+    // Level by level, ascending, every node the paths climb through beside its sibling, read where no
+    // path gives it.
+    let nodes = Vec.with_capacity<Node<R>>(positions.len())
+    for i in 0..positions.len() { nodes.push(Node { index: positions[i], hash: Duplex.leaf<S>(leaves[i]) }) }
+    let levels: Vec<Map<u64, transcript.poseidon2.Digest>> = Vec.new()
+    for _ in 0..height {
+        let level: Map<u64, transcript.poseidon2.Digest> = Map.new()
+        let parents = Vec.with_capacity<Node<R>>(nodes.len())
+        let i = 0u64
+        while i < nodes.len() {
+            let node = nodes[i]
+            i += 1
+            let sibling = node.hash.clone()
+            if i < nodes.len() && nodes[i].index == node.index ^ 1 {
+                sibling = nodes[i].hash.clone()
+                i += 1
+            } else {
+                add_count(.Siblings, 1)
+                t.back(size)?
+                let .Some(d) = Duplex.decode<S>(t.proof[t.end..t.end + size]) else { fail .DigestEncoding }
+                sibling = d
+            }
+            if Trace.active() {
+                if Duplex.outer<S>(node.hash) is .Some(d) { level.insert(node.index, d) }
+                if Duplex.outer<S>(sibling) is .Some(d) { level.insert(node.index ^ 1, d) }
+                if outer { Trace.count(.Poseidon2Node, 1) }
+            }
+            let parent = if node.index % 2 == 0 { Duplex.pair<S>(node.hash, sibling) } else { Duplex.pair<S>(sibling, node.hash) }
+            parents.push(Node { index: node.index >> 1, hash: parent })
+        }
+        if Trace.active() { levels.push(move level) }
+        nodes = move parents
+    }
+    let same = true
+    for node in nodes { same = same && node.hash == root }
+    require(same, .MerkleRootMismatch)?
+    let rows = Vec.with_capacity<Vec<K>>(queries.len())
+    for q in queries {
+        let at = positions.binary_search(q) catch { std.NotFound { .. } => fail .MerkleRootMismatch }
+        let row = Vec.with_capacity<K>(leaf_words)
+        for word in leaves[at] { row.push(K.new(word)) }
+        rows.push(move row)
+    }
+    if Trace.active() && outer { Trace.paths(zeros, queries, levels, rows) }
+    rows
+}
+
+/// The round polynomial `c0 + c1 X + c2 X^2 + ...` of `count` coefficients. Fails on a truncated
+/// message.
+///
+/// Without an equality factor, `q(0) + q(1) == claim`, and the transcript holds c0, c2, c3, ...
+/// With the factor `r`, `(1 + r) q(0) + r q(1) == claim`, and it holds c1, c2, c3, ...
+pub fn Transcript.sumcheck_round_poly<S: Duplex<R>, R>(
+    mut t: Transcript<S>, count: u64, claim: E, eq_factor: Option<E>,
+) -> Vec<E> needs { Trace } fails { VerifierError } {
+    let out: Vec<E> = Vec.new()
+    match eq_factor {
+        .None => {
+            out.push(t.next_scalar()?)
+            let tail = t.next_scalars(checked_sub(count, 2, .ArithmeticOverflow)?)?
+            out.push(claim.add(E.sum(tail)))
+            for c in tail { out.push(c) }
+        }
+        .Some(r) => {
+            let tail = t.next_scalars(checked_sub(count, 1, .ArithmeticOverflow)?)?
+            out.push(claim.add(r.mul(E.sum(tail))))
+            for c in tail { out.push(c) }
+        }
+    }
+    out
+}
+
+/// The cursors meet, nothing of the proof left unread.
+pub fn Transcript.finish<S>(t: Transcript<S>) needs { Trace } fails { VerifierError } {
+    require(t.left() == 0, .ProofNotConsumed)?
+}
+
+/// The challenges of a sumcheck and its final claim.
+pub struct Reduced { pub point: Vec<E>, pub claim: E }
+
+/// One round per entry of `equalities`, without work.
+pub fn sumcheck<S: Duplex<R>, R>(
+    mut t: Transcript<S>, claim: E, count: u64, equalities: [Option<E>],
+) -> Reduced needs { Trace } fails { VerifierError } {
+    sumcheck_ground(mut t, claim, count, equalities, 0)?
+}
+
+priv fn sumcheck_ground<S: Duplex<R>, R>(
+    mut t: Transcript<S>, claim: E, count: u64, equalities: [Option<E>], bits: u32,
+) -> Reduced needs { Trace } fails { VerifierError } {
+    let out = Reduced { point: Vec.with_capacity<E>(equalities.len()), claim }
+    for equality in equalities {
+        let message = t.sumcheck_round_poly(count, out.claim, equality)?
+        t.grind_check(bits)?
+        let challenge = t.sample()
+        out.point.push(challenge)
+        out.claim = poly_eval(message, challenge)
+    }
+    out
+}

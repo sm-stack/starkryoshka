@@ -1,0 +1,90 @@
+namespace leanvm_verifier
+
+/// A program of XORs with random operands: distinct words, a repeated one (the opcode) and zero slots.
+priv fn xor_program(variables: u64, mut seed: u64) -> Vec<u64> {
+    let n = 1u64 << (variables - BUS_BITS)
+    let out: Vec<u64> = Vec.filled(1u64 << variables, 0)
+    for i in 3 * n..4 * n { out[i] = 1u64 << OP_XOR }
+    for i in 4 * n..7 * n { out[i] = draw(mut seed) }
+    out
+}
+
+test "the grouped evaluation matches the fold" {
+    // The largest size has zero blocks (slots 7 to 15), and the sizes lie on both sides of the block split.
+    provide { Trace.Off } {
+        let seed = 0x9e37_79b9_7f4a_7c15u64
+        for variables in [BUS_BITS, BUS_BITS + 3, BLOCK_LOG, BLOCK_LOG + 2] {
+            let words = xor_program(variables, mut seed)
+            let point: Vec<E> = []
+            for _ in 0..variables { point.push(draw_e(mut seed)) }
+            let bytecode = Bytecode.new(words)?
+            assert bytecode.variables() == variables
+            let value = bytecode.evaluate(point)?
+            assert value == multilinear_eval(base_table(words), point)?
+            bytecode.check(BytecodeClaim { point: point.clone(), value })?
+            assert (try bytecode.check(BytecodeClaim { point: point.clone(), value: value.add(E.ONE) })) is .Err(.BytecodeValue)
+            assert (try bytecode.evaluate(point[1..])) is .Err(_)
+        }
+    }
+}
+
+test "only encodings of programs are bytecode" {
+    provide { Trace.Off } {
+        let seed = 5u64
+        let words = xor_program(8, mut seed)
+        assert (try Bytecode.new(words)) is .Ok(_)
+        let n = 1u64 << 4
+        // A nonzero slot without a meaning, no opcode, two opcodes, and sizes that are no program's.
+        for (at, value) in [(0u64, 1u64), (3 * n, 0), (3 * n + 5, 3), (7 * n, 1)] {
+            let bad = words.clone()
+            bad[at] = value
+            assert (try Bytecode.new(bad)) is .Err(.BytecodeShape)
+        }
+        assert (try Bytecode.new(words[..8])) is .Err(.BytecodeShape)
+        assert (try Bytecode.new(words[..255])) is .Err(.BytecodeShape)
+    }
+}
+
+test "the switched target and coefficients expand the map" {
+    // Against `sum_i x^i sum_k c_k s_i^(2^k)`, with `c_k` from the two stages written out.
+    provide { Trace.Off } {
+        let seed = 0x9e37_79b9_7f4a_7c15u64
+        let coins: [E; 16] = [E.ZERO; 16]
+        for i in 0..16u64 { coins[i] = draw_e(mut seed) }
+        let (f, g) = (coins[..RING_MAP_WIDTH], coins[RING_MAP_WIDTH..])
+        let coefficients = ring_coefficients(f, g)
+        let (s, expanded): (Vec<E>, Vec<E>) = ([], [])
+        for _ in 0..K_BITS {
+            let value = draw_e(mut seed)
+            let (power, image) = (value, E.ZERO)
+            for c in coefficients {
+                image = image.add(c.mul(power))
+                power = power.square()
+            }
+            let (psi, phi) = (ring_psi(value, g), E.ZERO)
+            for p in 0..RING_MAP_WIDTH { phi = phi.add(f[p].mul(frobenius_8(psi, p))) }
+            assert phi == image
+            s.push(value)
+            expanded.push(image)
+        }
+        let target = ring_target(s, f, g)
+        assert target == poly_eval(expanded, E.GEN)
+        // The weight is the map of the equality table: on a cube vertex, of one entry.
+        let point: Vec<E> = []
+        for _ in 0..3u64 { point.push(draw_e(mut seed)) }
+        let switched = ring_switch_challenges(point.clone(), s, coins)
+        assert switched.target == target
+        let table = eq_kernel(point)
+        for i in 0..8u64 {
+            let vertex: Vec<E> = []
+            for b in 0..3u64 { vertex.push(if i >> b & 1 == 1 { E.ONE } else { E.ZERO }) }
+            let (want, power) = (E.ZERO, table[i])
+            for c in coefficients {
+                want = want.add(c.mul(power))
+                power = power.square()
+            }
+            assert switched.weight.at(vertex)? == want
+        }
+        assert (try switched.weight.at(point[1..])) is .Err(.LengthMismatch)
+    }
+}
