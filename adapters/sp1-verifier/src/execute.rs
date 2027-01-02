@@ -212,6 +212,11 @@ fn read_word(proof: &mut &[u8], blank: bool) -> Result<i64> {
     Ok(center(x))
 }
 
+fn decompress_program() -> Result<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(include_bytes!("verifier.z"), 32 << 20)
+        .map_err(|_| RvmError::Encoding)
+}
+
 pub(crate) fn run(
     guest: [u32; 8],
     mut proof: &[u8],
@@ -221,11 +226,18 @@ pub(crate) fn run(
     if guest.iter().any(|&x| i64::from(x) >= P) {
         return Err(RvmError::Statement);
     }
-    let program = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
-        include_bytes!("verifier.z"),
-        32 << 20,
-    )
-    .map_err(|_| RvmError::Encoding)?;
+    #[cfg(feature = "std")]
+    let mut code = {
+        static PROGRAM: std::sync::OnceLock<Result<Vec<u8>>> = std::sync::OnceLock::new();
+        PROGRAM
+            .get_or_init(decompress_program)
+            .as_deref()
+            .map_err(|&error| error)?
+    };
+    #[cfg(not(feature = "std"))]
+    let program = decompress_program()?;
+    #[cfg(not(feature = "std"))]
+    let mut code = program.as_slice();
     let mut b = Builder {
         values: Vec::with_capacity(2_000_000),
         pending: core::array::from_fn(|_| None),
@@ -236,7 +248,6 @@ pub(crate) fn run(
     let mut digest = [0; 32];
     let mut offset = 0;
     let mut ids = [0; 8];
-    let mut code = program.as_slice();
     while let Some((&op, rest)) = code.split_first() {
         code = rest;
         match op {

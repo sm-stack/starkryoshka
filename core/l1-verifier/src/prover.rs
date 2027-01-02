@@ -76,7 +76,7 @@ fn zerocheck(
     alpha: Ef,
     rho: &[Ef; ROUNDS],
     mut coin: impl FnMut(&[Ef; DEGREE]) -> Result<Ef>,
-) -> Result<Zerocheck> {
+) -> Result<(Zerocheck, bool)> {
     let mut device = ACCELERATOR
         .get()
         .map(|a| a.start(Job::Outer(table, consts, alpha)))
@@ -158,16 +158,17 @@ fn zerocheck(
     }
     let row: Vec<Ef> = cols.iter().map(|c| c[0]).collect();
     let (cur, next, shift, s) = split(&row);
-    if evaluate(&cur, &next, &shift, &s, consts, alpha) != claim {
-        return Err(Error::Relation);
-    }
+    let holds = evaluate(&cur, &next, &shift, &s, consts, alpha) == claim;
     let mut openings = [Ef::ZERO; OPENINGS];
     openings.copy_from_slice(&row[..OPENINGS]);
-    Ok(Zerocheck {
-        messages,
-        point,
-        openings,
-    })
+    Ok((
+        Zerocheck {
+            messages,
+            point,
+            openings,
+        },
+        holds,
+    ))
 }
 
 struct Dense<'a>(&'a mut [Ef], Ef);
@@ -221,11 +222,23 @@ impl CheckedCore {
     /// # Errors
     /// Rejects a failed zerocheck or PCS opening.
     pub fn prove(self) -> Result<Vec<u8>> {
-        starkryoshka_transcript::prover_pool()?.install(|| wrap(self))
+        starkryoshka_transcript::prover_pool()?
+            .install(|| wrap(self, true))
+            .map(|(out, _)| out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_mut(&mut self) -> &mut [Fp] {
+        &mut self.table
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wrap_unchecked(self) -> Result<(Vec<u8>, bool)> {
+        starkryoshka_transcript::prover_pool()?.install(|| wrap(self, false))
     }
 }
 
-fn wrap(core: CheckedCore) -> Result<Vec<u8>> {
+fn wrap(core: CheckedCore, check_relation: bool) -> Result<(Vec<u8>, bool)> {
     let CheckedCore {
         public,
         raw,
@@ -243,12 +256,15 @@ fn wrap(core: CheckedCore) -> Result<Vec<u8>> {
 
     let mut j = 0u32;
     timer.next("zc");
-    let z = zerocheck(&table, &p.roots, alpha, &rho, |msg| {
+    let (z, holds) = zerocheck(&table, &p.roots, alpha, &rho, |msg| {
         t.absorb_fields(b"round", j, msg)?;
         let r = t.challenge_field(b"coin", j)?;
         j += 1;
         Ok(r)
     })?;
+    if check_relation && !holds {
+        return Err(Error::Relation);
+    }
     timer.next("beep");
     t.absorb_fields(b"stage-b-rvm/opening", 0, &z.openings)?;
     let (delta, group) = Outer::batching(&mut t)?;
@@ -282,5 +298,5 @@ fn wrap(core: CheckedCore) -> Result<Vec<u8>> {
     if out.len() >= MAX_BYTES {
         return Err(Error::Encoding);
     }
-    Ok(out)
+    Ok((out, holds))
 }

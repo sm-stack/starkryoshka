@@ -2,6 +2,8 @@
 //! All protocol operations are compiled from the upstream recursive verifier.
 #![no_std]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 mod air;
 mod execute;
